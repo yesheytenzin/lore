@@ -1,0 +1,141 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Lang",
+  "scopeName": "source.lang",
+  "fileTypes": [
+    "lore"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#functions"
+    },
+    {
+      "include": "#operators"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.lang",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.lang",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.lang",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.lang",
+              "match": "\\\\(?:\\\\|\"|n|r|t|0|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]{1,6}\\})"
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.lang",
+          "match": "\\b0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*(?:i8|i16|i32|i64|u8|u16|u32|u64|isize|usize)?\\b"
+        },
+        {
+          "name": "constant.numeric.bin.lang",
+          "match": "\\b0[bB][01](?:_?[01])*(?:i8|i16|i32|i64|u8|u16|u32|u64|isize|usize)?\\b"
+        },
+        {
+          "name": "constant.numeric.oct.lang",
+          "match": "\\b0[oO][0-7](?:_?[0-7])*(?:i8|i16|i32|i64|u8|u16|u32|u64|isize|usize)?\\b"
+        },
+        {
+          "name": "constant.numeric.float.lang",
+          "match": "\\b[0-9](?:_?[0-9])*(?:\\.[0-9](?:_?[0-9])*|[eE][+-]?[0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?(?:f32|f64)?\\b"
+        },
+        {
+          "name": "constant.numeric.decimal.lang",
+          "match": "\\b[0-9](?:_?[0-9])*(?:i8|i16|i32|i64|u8|u16|u32|u64|isize|usize)?\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.lang",
+          "match": "\\b(return|if|else|match|while|for|in|loop|break|continue)\\b"
+        },
+        {
+          "name": "storage.modifier.lang",
+          "match": "\\b(view|mut|move|linear|copy|pub)\\b"
+        },
+        {
+          "name": "constant.language.lang",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "keyword.other.lang",
+          "match": "\\b(fn|struct|enum|trait|impl|type|const|global|import|extern|defer|errdefer|drop|unchecked|test|as|where)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.lang",
+          "match": "\\b(void|bool|str|i8|i16|i32|i64|u8|u16|u32|u64|isize|usize|f32|f64)\\b"
+        },
+        {
+          "name": "entity.name.type.lang",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.lang",
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)"
+        },
+        {
+          "name": "support.function.lang",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.lang",
+          "match": "(==|!=|<=|>=|&&|\\|\\||<<|>>|->|=>|::|[+\\-*/%&|^!~<>=])"
+        },
+        {
+          "name": "punctuation.lang",
+          "match": "[{}\\[\\]();:,.]"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "name": "tree-sitter-lang",
+  "version": "0.0.1-scaffold",
+  "description": "Tree-sitter grammar and editor queries for the Lang programming language",
+  "license": "MIT",
+  "keywords": [
+    "tree-sitter",
+    "lang",
+    "parser",
+    "syntax-highlighting"
+  ],
+  "files": [
+    "grammar.js",
+    "tree-sitter.json",
+    "queries",
+    "editors",
+    "src",
+    "test"
+  ],
+  "scripts": {
+    "validate": "python3 ../../scripts/check-tree-sitter.py --root ../..",
+    "test": "npm run validate && tree-sitter test",
+    "generate": "tree-sitter generate",
+    "parse": "tree-sitter parse"
+  },
+  "devDependencies": {
+    "tree-sitter-cli": "^0.26.0"
+  },
+  "tree-sitter": [
+    {
+      "scope": "source.lang",
+      "file-types": [
+        "lore"
+      ],
+      "highlights": "queries/highlights.scm",
+      "locals": "queries/locals.scm",
+      "outline": "queries/outline.scm",
+      "injection-regex": "^lang$"
+    }
+  ]
+}

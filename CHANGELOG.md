@@ -25,3 +25,6 @@ scaffold version and date.
 - 35 reserved keywords; primitive type names moved to prelude type identifiers;
   contextual `needs` effect clause; `as` casts and `unchecked` blocks.
 - CI workflow running the full gate and Python tooling suites.
+- Tree-sitter grammar and editor integrations under `editors/tree-sitter-lang/`
+  (highlights/locals/outline queries, Neovim/VSCode highlighting files) with a
+  keyword-coverage validator wired into `make gate` and `make python-tests`.

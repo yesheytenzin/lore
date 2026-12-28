@@ -76,9 +76,12 @@ documented honestly in the Status section.
     spec-check.py          spec/grammar/features/diagnostics/budgets lockstep
     run_conformance.py     runs conformance directives through the CLI
     release.sh / release.py deterministic release bundle + SBOM + signing
-    gate.sh                definition-of-done gate (12 steps)
+    check-tree-sitter.py   tree-sitter grammar/keyword validation
+    gate.sh                definition-of-done gate (13 steps)
   docs/                    query-engine.md, store.md, backend-elf.md, build.md,
                            lsp.md, releases.md, scale.md, stdlib.md
+  editors/tree-sitter-lang/ Tree-sitter grammar, queries, Neovim/VSCode
+                           highlighting files, and validation metadata
   build/, .lang/           generated (git-ignored)
 ```
 
@@ -158,6 +161,7 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] compile-scale gate (`benchmarks/scale/scale_gate.py`): cold/warm/leaf-edit check receipts, quick/standard/full modes
 - [x] `make gate` running all of the above (12 steps)
 - [x] release tooling (`scripts/release.sh`): deterministic source/binary tarballs, SPDX + CycloneDX SBOMs, provenance, `SHA256SUMS`, optional minisign/GPG signing, offline self-test; `SECURITY.md` + `docs/releases.md`
+- [x] Tree-sitter grammar + editor highlighting (Neovim/VSCode), validated against the 35 reserved keywords
 - [ ] LLVM release backend + PGO/BOLT, TPDE-style fast baseline backend; full runtime benchmark corpus vs Rust/C
 - [ ] 100M-LOC scale run on 64+ cores (script supports `--full`; not run in CI); concurrency/async runtime + TSan suite
 - [x] `lang check` single-file import resolution/linking (`E0340`/`E0341`, imported modules checked)

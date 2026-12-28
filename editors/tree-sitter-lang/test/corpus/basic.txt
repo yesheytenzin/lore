@@ -1,0 +1,20 @@
+==================
+Function and return
+==================
+
+fn main() -> i32 { return 0; }
+
+---
+
+(source_file
+  (item
+    (function_item
+      name: (identifier)
+      parameters: (parameters)
+      return_type: (type
+        (identifier))
+      body: (block
+        (statement
+          (return_statement
+            (expression
+              (integer_literal))))))))

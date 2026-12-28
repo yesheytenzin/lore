@@ -1,0 +1,31 @@
+{
+  "name": "lang-lore",
+  "displayName": "Lang",
+  "description": "Syntax highlighting for the Lang programming language (.lore files)",
+  "version": "0.0.1-scaffold",
+  "publisher": "lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "lang",
+        "aliases": ["Lang", "lang"],
+        "extensions": [".lore"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "lang",
+        "scopeName": "source.lang",
+        "path": "./syntaxes/lang.tmLanguage.json"
+      }
+    ]
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "grammars": [
+    {
+      "name": "lang",
+      "camelcase": "Lang",
+      "scope": "source.lang",
+      "path": ".",
+      "file-types": ["lore"],
+      "highlights": "queries/highlights.scm",
+      "locals": "queries/locals.scm",
+      "outline": "queries/outline.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.0.1-scaffold",
+    "license": "MIT",
+    "description": "Tree-sitter grammar for the Lang programming language",
+    "links": {
+      "repository": "https://github.com/lang-lang/lang"
+    }
+  }
+}

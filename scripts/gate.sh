@@ -18,9 +18,15 @@ step() {
 
 step "python syntax check"
 "$PYTHON" -m py_compile scripts/spec-check.py scripts/run_conformance.py \
-  scripts/release.py benchmarks/scale/gen.py benchmarks/harness/bbench.py \
+  scripts/check-tree-sitter.py scripts/release.py \
+  benchmarks/scale/gen.py benchmarks/harness/bbench.py \
   benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
-  tests/lsp/test_lsp.py tests/release/test_release.py
+  tests/lsp/test_lsp.py tests/release/test_release.py \
+  tests/editors/test_tree_sitter.py
+
+step "tree-sitter grammar validation"
+"$PYTHON" scripts/check-tree-sitter.py --root .
+"$PYTHON" tests/editors/test_tree_sitter.py
 
 step "build"
 make -s all

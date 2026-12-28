@@ -156,11 +156,14 @@ conformance: $(BIN)
 
 python-tests:
 	"$(PYTHON)" -m py_compile scripts/spec-check.py scripts/run_conformance.py \
-		scripts/release.py benchmarks/scale/gen.py benchmarks/scale/scale_gate.py \
+		scripts/check-tree-sitter.py scripts/release.py \
+		benchmarks/scale/gen.py benchmarks/scale/scale_gate.py \
 		benchmarks/scale/test_scale_gate.py benchmarks/harness/bbench.py \
 		benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
 		tests/stdlib/test_stdlib.py tests/lsp/test_lsp.py \
-		tests/release/test_release.py
+		tests/release/test_release.py tests/editors/test_tree_sitter.py
+	"$(PYTHON)" scripts/check-tree-sitter.py --root .
+	"$(PYTHON)" tests/editors/test_tree_sitter.py
 	"$(PYTHON)" benchmarks/harness/bbench.py self-test
 	"$(PYTHON)" benchmarks/harness/test_bench_gate.py
 	"$(PYTHON)" benchmarks/scale/test_scale_gate.py
