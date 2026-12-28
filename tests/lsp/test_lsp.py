@@ -56,6 +56,7 @@ def build_harness(out_path):
         os.path.join("src", "lsp", "lsp.c"),
         *frontend,
         os.path.join("src", "tools", "fmt.c"),
+        os.path.join("src", "tools", "lint.c"),
         os.path.join("tests", "lsp", "driver.c"),
     ]
     cmd = ["cc", *STRICT_FLAGS, *sources, "-o", out_path]
@@ -224,7 +225,7 @@ def test_full_session(binary):
         assert resp.get("jsonrpc") == "2.0", resp
         result = resp["result"]
         caps = result["capabilities"]
-        assert caps["textDocumentSync"] == 1, caps
+        assert caps["textDocumentSync"] == 2, caps
         assert caps["hoverProvider"] is True, caps
         assert caps["definitionProvider"] is True, caps
         assert caps["documentSymbolProvider"] is True, caps
@@ -671,6 +672,361 @@ def test_completion(binary):
         client.close()
 
 
+def test_incremental_sync(binary):
+    client = Client([binary])
+    uri = "file:///incremental.lore"
+    try:
+        client.request("initialize", {"capabilities": {}})
+        client.notify("initialized", {})
+
+        base = (
+            "fn add(a: i32, b: i32) -> i32 {\n"
+            "    return a + b;\n"
+            "}\n"
+        )
+        client.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "lore",
+                    "version": 1,
+                    "text": base,
+                }
+            },
+        )
+        msg = client.read_message()
+        assert msg["params"]["diagnostics"] == [], msg["params"]
+
+        # Ranged replacement of the function name (ASCII positions).
+        line, char = position_of(base, "add")
+        client.notify(
+            "textDocument/didChange",
+            {
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [
+                    {
+                        "range": {
+                            "start": {"line": line, "character": char},
+                            "end": {"line": line, "character": char + 3},
+                        },
+                        "text": "sum",
+                    }
+                ],
+            },
+        )
+        msg = client.read_message()
+        assert msg["params"]["uri"] == uri, msg["params"]
+        assert msg["params"].get("version") == 2, msg["params"]
+        assert msg["params"]["diagnostics"] == [], msg["params"]
+        resp = client.request(
+            "textDocument/documentSymbol", {"textDocument": {"uri": uri}}
+        )
+        names = [s["name"] for s in resp["result"]]
+        assert "sum" in names and "add" not in names, names
+
+        # Multiple changes apply sequentially against the evolving buffer.
+        seq = "fn f() -> i32 {\n    return 0;\n}\n"
+        client.notify(
+            "textDocument/didChange",
+            {
+                "textDocument": {"uri": uri, "version": 3},
+                "contentChanges": [{"text": seq}],
+            },
+        )
+        msg = client.read_message()
+        assert msg["params"]["diagnostics"] == [], msg["params"]
+        shifted = "\n" + seq
+        zero_line, zero_char = position_of(shifted, "0")
+        client.notify(
+            "textDocument/didChange",
+            {
+                "textDocument": {"uri": uri, "version": 4},
+                "contentChanges": [
+                    {
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": 0},
+                        },
+                        "text": "\n",
+                    },
+                    {
+                        "range": {
+                            "start": {
+                                "line": zero_line,
+                                "character": zero_char,
+                            },
+                            "end": {
+                                "line": zero_line,
+                                "character": zero_char + 1,
+                            },
+                        },
+                        "text": "\"bad\"",
+                    },
+                ],
+            },
+        )
+        msg = client.read_message()
+        assert_diag(
+            msg, uri, "E0200", zero_line, zero_char, zero_line, zero_char + 5,
+            version=4,
+        )
+
+        # Full-change fallback (no range) still replaces the whole buffer.
+        full = "fn ok() -> i32 { return 0; }\n"
+        client.notify(
+            "textDocument/didChange",
+            {
+                "textDocument": {"uri": uri, "version": 5},
+                "contentChanges": [{"text": full}],
+            },
+        )
+        msg = client.read_message()
+        assert msg["params"]["diagnostics"] == [], msg["params"]
+        resp = client.request(
+            "textDocument/documentSymbol", {"textDocument": {"uri": uri}}
+        )
+        assert [s["name"] for s in resp["result"]] == ["ok"], resp
+
+        # Ranged edit with UTF-16 columns after a supplementary scalar emoji.
+        unicode = (
+            "fn f() -> i32 {\n"
+            "    /* \U0001F600 */ return 1;\n"
+            "}\n"
+        )
+        client.notify(
+            "textDocument/didChange",
+            {
+                "textDocument": {"uri": uri, "version": 6},
+                "contentChanges": [{"text": unicode}],
+            },
+        )
+        msg = client.read_message()
+        assert msg["params"]["diagnostics"] == [], msg["params"]
+        uline, uchar = position_of(unicode, "1")
+        client.notify(
+            "textDocument/didChange",
+            {
+                "textDocument": {"uri": uri, "version": 7},
+                "contentChanges": [
+                    {
+                        "range": {
+                            "start": {"line": uline, "character": uchar},
+                            "end": {"line": uline, "character": uchar + 1},
+                        },
+                        "text": "\"bad\"",
+                    }
+                ],
+            },
+        )
+        msg = client.read_message()
+        assert_diag(
+            msg, uri, "E0200", uline, uchar, uline, uchar + 5, version=7
+        )
+
+        client.request("shutdown")
+        client.notify("exit")
+        assert client.wait() == 0
+    finally:
+        client.close()
+
+
+def test_diagnostics_warnings(binary):
+    client = Client([binary])
+    uri = "file:///warnings.lore"
+    try:
+        client.request("initialize", {"capabilities": {}})
+        client.notify("initialized", {})
+        text = "fn main() -> i32 {\n    1 + 2;\n    return 0;\n}\n"
+        client.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "lore",
+                    "version": 1,
+                    "text": text,
+                }
+            },
+        )
+        msg = client.read_message()
+        assert msg["method"] == "textDocument/publishDiagnostics", msg
+        assert msg["params"]["uri"] == uri, msg["params"]
+        assert msg["params"].get("version") == 1, msg["params"]
+        diags = msg["params"]["diagnostics"]
+        assert len(diags) == 1, diags
+        d = diags[0]
+        assert d["code"] == "W0101", d
+        assert d["severity"] == 2, d
+        assert d["source"] == "lang", d
+        line, char = position_of(text, "1 + 2")
+        assert d["range"]["start"] == {"line": line, "character": char}, d
+        assert d["range"]["end"] == {
+            "line": line,
+            "character": char + 5,
+        }, d
+
+        # Suppression directives silence lint warnings.
+        suppressed = (
+            "fn main() -> i32 {\n"
+            "    // @allow(W0101)\n"
+            "    1 + 2;\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        client.notify(
+            "textDocument/didChange",
+            {
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [{"text": suppressed}],
+            },
+        )
+        msg = client.read_message()
+        assert msg["params"]["diagnostics"] == [], msg["params"]
+
+        client.request("shutdown")
+        client.notify("exit")
+        assert client.wait() == 0
+    finally:
+        client.close()
+
+
+def test_cross_file_index(binary):
+    workdir = tempfile.mkdtemp(prefix="lang_lsp_index_")
+    client = Client([binary])
+    try:
+        lib_path = os.path.join(workdir, "lib.lore")
+        lib_text = (
+            "pub fn helper(x: i32) -> i32 {\n"
+            "    return x + 1;\n"
+            "}\n"
+            "struct Widget {\n"
+            "    w: i32,\n"
+            "}\n"
+        )
+        with open(lib_path, "w", encoding="utf-8") as f:
+            f.write(lib_text)
+        lib_uri = "file://" + lib_path
+        main_uri = "file://" + os.path.join(workdir, "main.lore")
+        other_uri = "file://" + os.path.join(workdir, "other.lore")
+        main_text = (
+            "import lib;\n"
+            "fn local() -> i32 {\n"
+            "    return helper(41) + opened();\n"
+            "}\n"
+        )
+        other_text = "pub fn opened() -> i32 { return 7; }\n"
+
+        client.request(
+            "initialize",
+            {"rootUri": "file://" + workdir, "capabilities": {}},
+        )
+        client.notify("initialized", {})
+
+        # Imported-but-not-open file is indexed from disk via `import lib;`.
+        client.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": main_uri,
+                    "languageId": "lore",
+                    "version": 1,
+                    "text": main_text,
+                }
+            },
+        )
+        msg = client.read_message()
+        assert msg["method"] == "textDocument/publishDiagnostics", msg
+
+        line, char = position_of(main_text, "helper")
+        resp = client.request(
+            "textDocument/definition",
+            {
+                "textDocument": {"uri": main_uri},
+                "position": {"line": line, "character": char + 1},
+            },
+        )
+        loc = resp["result"]
+        assert loc is not None and loc["uri"] == lib_uri, (loc, resp)
+        lib_line, lib_char = position_of(lib_text, "helper")
+        assert loc["range"]["start"] == {
+            "line": lib_line,
+            "character": lib_char,
+        }, loc
+
+        # Hover on a cross-file symbol resolves through the index.
+        resp = client.request(
+            "textDocument/hover",
+            {
+                "textDocument": {"uri": main_uri},
+                "position": {"line": line, "character": char + 1},
+            },
+        )
+        hover = resp["result"]
+        assert hover is not None, resp
+        assert "fn helper" in hover["contents"]["value"], hover
+        assert "i32" in hover["contents"]["value"], hover
+
+        # Another open file is indexed for cross-file definition/completion.
+        client.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": other_uri,
+                    "languageId": "lore",
+                    "version": 1,
+                    "text": other_text,
+                }
+            },
+        )
+        msg = client.read_message()
+        assert msg["method"] == "textDocument/publishDiagnostics", msg
+        line, char = position_of(main_text, "opened")
+        resp = client.request(
+            "textDocument/definition",
+            {
+                "textDocument": {"uri": main_uri},
+                "position": {"line": line, "character": char + 1},
+            },
+        )
+        loc = resp["result"]
+        assert loc is not None and loc["uri"] == other_uri, (loc, resp)
+        assert loc["range"]["start"] == {"line": 0, "character": 7}, loc
+
+        resp = client.request(
+            "textDocument/completion",
+            {
+                "textDocument": {"uri": main_uri},
+                "position": {"line": 0, "character": 0},
+            },
+        )
+        items = {it["label"]: it for it in resp["result"]["items"]}
+        assert "helper" in items and items["helper"]["kind"] == 3, items.get(
+            "helper"
+        )
+        assert "Widget" in items and items["Widget"]["kind"] == 22, items.get(
+            "Widget"
+        )
+        assert "opened" in items and items["opened"]["kind"] == 3, items.get(
+            "opened"
+        )
+
+        # workspace/symbol searches the same open/imported index.
+        resp = client.request("workspace/symbol", {"query": "help"})
+        syms = resp["result"]
+        assert any(
+            s["name"] == "helper" and s["location"]["uri"] == lib_uri
+            for s in syms
+        ), syms
+
+        client.request("shutdown")
+        client.notify("exit")
+        assert client.wait() == 0
+    finally:
+        client.close()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def main():
     workdir = tempfile.mkdtemp(prefix="lang_lsp_", dir="/tmp/opencode"
                                if os.path.isdir("/tmp/opencode") else None)
@@ -684,6 +1040,9 @@ def main():
             test_full_session,
             test_formatting,
             test_completion,
+            test_incremental_sync,
+            test_diagnostics_warnings,
+            test_cross_file_index,
             test_exit_without_shutdown,
             test_oversized_content_length,
             test_missing_content_length,

@@ -3,6 +3,7 @@
 #include "json.h"
 #include "../frontend/frontend.h"
 #include "../tools/fmt.h"
+#include "../tools/lint.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -116,6 +117,7 @@ typedef struct LspSession {
   LspDoc *docs;
   size_t n_docs;
   size_t cap_docs;
+  char *workspace_root;
   int shutdown_seen;
   int exit_requested;
   int exit_code;
@@ -137,6 +139,7 @@ static void session_free(LspSession *s) {
     free(s->docs[i].text);
   }
   free(s->docs);
+  free(s->workspace_root);
   memset(s, 0, sizeof(*s));
 }
 
@@ -415,6 +418,114 @@ static void lsp_pos_from_offset(const char *src, size_t len, size_t offset,
   *out_char = (long long)chars;
 }
 
+/* Convert an LSP 0-based line / UTF-16 character position into a byte
+ * offset. Out-of-range lines/characters clamp to the document end or line
+ * end. A character inside a surrogate pair snaps to the scalar start. */
+static size_t lsp_offset_from_pos(const char *src, size_t len, long long line,
+                                  long long character) {
+  size_t line_start = 0;
+  size_t line_end = 0;
+  if (line < 0 || !find_line0_bounds(src, len, line, &line_start,
+                                     &line_end)) {
+    return len;
+  }
+  if (character <= 0) {
+    return line_start;
+  }
+  const unsigned char *s = (const unsigned char *)src;
+  size_t p = line_start;
+  uint64_t units = 0;
+  uint64_t target = (uint64_t)character;
+  while (p < line_end && units < target) {
+    uint32_t cp = 0;
+    size_t width = utf8_next(s, len, p, &cp);
+    uint64_t w = (cp > 0xFFFFu) ? 2u : 1u;
+    if (units + w > target) {
+      break; /* cursor inside surrogate pair: snap to scalar start */
+    }
+    units += w;
+    p += width;
+  }
+  return p;
+}
+
+/* Apply one LSP contentChanges entry to the text/len buffer. A missing or
+ * range falls back to replacing the whole buffer with the change text.
+ * Ranged edits use UTF-16 positions converted to byte offsets. Returns 0 on
+ * success, 1 on invalid params, -1 on allocation failure. */
+static int apply_text_change(char **text, size_t *len, const JsonValue *ch) {
+  size_t tlen = 0;
+  const char *t = json_as_string(json_get(ch, "text"), &tlen);
+  if (t == NULL) {
+    return 1;
+  }
+  JsonValue *range = json_get(ch, "range");
+  int full = (range == NULL || range->type != JSON_OBJECT);
+  size_t start_off = 0;
+  size_t end_off = *len;
+  if (!full) {
+    JsonValue *start = json_get(range, "start");
+    JsonValue *end = json_get(range, "end");
+    long long sl = 0, sc = 0, el = 0, ec = 0;
+    if (!json_as_int(json_get(start, "line"), &sl) ||
+        !json_as_int(json_get(start, "character"), &sc) ||
+        !json_as_int(json_get(end, "line"), &el) ||
+        !json_as_int(json_get(end, "character"), &ec) || sl < 0 || sc < 0 ||
+        el < 0 || ec < 0) {
+      full = 1;
+    } else {
+      start_off = lsp_offset_from_pos(*text, *len, sl, sc);
+      end_off = lsp_offset_from_pos(*text, *len, el, ec);
+      if (start_off > end_off) {
+        /* Reversed positions are malformed; fall back to a full replace. */
+        full = 1;
+      }
+    }
+  }
+  if (full) {
+    char *nt = dup_bytes(t, tlen);
+    if (nt == NULL) {
+      return -1;
+    }
+    free(*text);
+    *text = nt;
+    *len = tlen;
+    return 0;
+  }
+  if (start_off > *len) {
+    start_off = *len;
+  }
+  if (end_off > *len) {
+    end_off = *len;
+  }
+  if (end_off < start_off) {
+    end_off = start_off;
+  }
+  size_t tail = *len - end_off;
+  if (tlen > SIZE_MAX - start_off - tail - 1u) {
+    return -1;
+  }
+  size_t nlen = start_off + tlen + tail;
+  char *nt = (char *)malloc(nlen + 1u);
+  if (nt == NULL) {
+    return -1;
+  }
+  if (start_off > 0) {
+    memcpy(nt, *text, start_off);
+  }
+  if (tlen > 0) {
+    memcpy(nt + start_off, t, tlen);
+  }
+  if (tail > 0) {
+    memcpy(nt + start_off + tlen, *text + end_off, tail);
+  }
+  nt[nlen] = '\0';
+  free(*text);
+  *text = nt;
+  *len = nlen;
+  return 0;
+}
+
 static int append_range_from_pos(StrBuf *sb, long long sl, long long sc,
                                  long long el, long long ec) {
   if (el < sl || (el == sl && ec < sc)) {
@@ -453,11 +564,43 @@ static int append_offset_range(StrBuf *sb, const char *src, size_t len,
 
 /* ---- diagnostics ----------------------------------------------------- */
 
+static int append_diag_item(StrBuf *sb, const char *src, size_t len,
+                            const LangSpan *span, int severity,
+                            const char *code, const char *message) {
+  long long sl = 0;
+  long long sc = 0;
+  long long el = 0;
+  long long ec = 0;
+  lsp_pos_from_span(src, len, span->line, span->column, &sl, &sc);
+  uint32_t eline = span->end_line != 0 ? span->end_line : span->line;
+  uint32_t ecol = span->end_column != 0 ? span->end_column : span->column;
+  lsp_pos_from_span(src, len, eline, ecol, &el, &ec);
+  if (sb_puts(sb, "{\"range\":") != 0 ||
+      append_range_from_pos(sb, sl, sc, el, ec) != 0 ||
+      sb_printf(sb, ",\"severity\":%d,\"code\":", severity) != 0 ||
+      json_append_cstr(sb, code != NULL ? code : "") != 0 ||
+      sb_puts(sb, ",\"source\":\"lang\",\"message\":") != 0 ||
+      json_append_cstr(sb, message != NULL ? message : "") != 0 ||
+      sb_putc(sb, '}') != 0) {
+    return -1;
+  }
+  return 0;
+}
+
 static int publish_diagnostics(LspSession *s, LspDoc *doc, MsgList *out) {
   (void)s;
   LangDiag diag;
   lang_diag_init(&diag);
   (void)lang_check_source(doc->uri, doc->text, doc->len, &diag);
+
+  LangLintFinding *findings = NULL;
+  size_t n_findings = 0;
+  LangDiag lint_diag;
+  lang_diag_init(&lint_diag);
+  if (lang_lint_findings(doc->text, doc->len, doc->uri, &findings,
+                         &n_findings, &lint_diag) != 0) {
+    n_findings = 0;
+  }
 
   StrBuf sb;
   sb_init(&sb);
@@ -465,41 +608,47 @@ static int publish_diagnostics(LspSession *s, LspDoc *doc, MsgList *out) {
               "{\"jsonrpc\":\"2.0\",\"method\":"
               "\"textDocument/publishDiagnostics\",\"params\":{\"uri\":") != 0 ||
       json_append_cstr(&sb, doc->uri) != 0) {
+    lang_lint_findings_free(findings);
     sb_free(&sb);
     return -1;
   }
   if (doc->has_version) {
     if (sb_printf(&sb, ",\"version\":%lld", doc->version) != 0) {
+      lang_lint_findings_free(findings);
       sb_free(&sb);
       return -1;
     }
   }
   if (sb_puts(&sb, ",\"diagnostics\":[") != 0) {
+    lang_lint_findings_free(findings);
     sb_free(&sb);
     return -1;
   }
+  size_t emitted = 0;
   if (diag.has_error) {
-    long long sl = 0;
-    long long sc = 0;
-    long long el = 0;
-    long long ec = 0;
-    lsp_pos_from_span(doc->text, doc->len, diag.span.line, diag.span.column,
-                      &sl, &sc);
-    uint32_t eline =
-        diag.span.end_line != 0 ? diag.span.end_line : diag.span.line;
-    uint32_t ecol =
-        diag.span.end_column != 0 ? diag.span.end_column : diag.span.column;
-    lsp_pos_from_span(doc->text, doc->len, eline, ecol, &el, &ec);
-    if (sb_puts(&sb, "{\"range\":") != 0 ||
-        append_range_from_pos(&sb, sl, sc, el, ec) != 0 ||
-        sb_puts(&sb, ",\"severity\":1,\"code\":") != 0 ||
-        json_append_cstr(&sb, diag.code) != 0 ||
-        sb_puts(&sb, ",\"source\":\"lang\",\"message\":") != 0 ||
-        json_append_cstr(&sb, diag.message) != 0 || sb_putc(&sb, '}') != 0) {
+    if (append_diag_item(&sb, doc->text, doc->len, &diag.span, 1, diag.code,
+                         diag.message) != 0) {
+      lang_lint_findings_free(findings);
       sb_free(&sb);
       return -1;
     }
+    emitted++;
   }
+  for (size_t i = 0; i < n_findings; i++) {
+    if (emitted > 0 && sb_putc(&sb, ',') != 0) {
+      lang_lint_findings_free(findings);
+      sb_free(&sb);
+      return -1;
+    }
+    if (append_diag_item(&sb, doc->text, doc->len, &findings[i].span, 2,
+                         findings[i].code, findings[i].message) != 0) {
+      lang_lint_findings_free(findings);
+      sb_free(&sb);
+      return -1;
+    }
+    emitted++;
+  }
+  lang_lint_findings_free(findings);
   if (sb_puts(&sb, "]}}") != 0) {
     sb_free(&sb);
     return -1;
@@ -836,12 +985,569 @@ static int get_td_version(const JsonValue *params, int *has_out,
   return 0;
 }
 
-static int handle_initialize(MsgList *out, const JsonValue *id) {
+/* ---- workspace / cross-file index ------------------------------------ */
+
+typedef struct IndexSymbol {
+  char *name;
+  char *sig;
+  char *uri;
+  const char *text;
+  size_t text_len;
+  LangSpan name_span;
+  LangSpan item_span;
+  LangItemKind kind;
+} IndexSymbol;
+
+typedef struct IndexFile {
+  char *uri;
+  char *text;
+  size_t len;
+} IndexFile;
+
+typedef struct WorkspaceIndex {
+  IndexFile *files;
+  size_t n_files;
+  size_t cap_files;
+  IndexSymbol *syms;
+  size_t n_syms;
+  size_t cap_syms;
+  char **seen;
+  size_t n_seen;
+  size_t cap_seen;
+} WorkspaceIndex;
+
+static void workspace_index_init(WorkspaceIndex *idx) {
+  memset(idx, 0, sizeof(*idx));
+}
+
+static void workspace_index_free(WorkspaceIndex *idx) {
+  for (size_t i = 0; i < idx->n_syms; i++) {
+    free(idx->syms[i].name);
+    free(idx->syms[i].sig);
+    free(idx->syms[i].uri);
+  }
+  free(idx->syms);
+  for (size_t i = 0; i < idx->n_files; i++) {
+    free(idx->files[i].uri);
+    free(idx->files[i].text);
+  }
+  free(idx->files);
+  for (size_t i = 0; i < idx->n_seen; i++) {
+    free(idx->seen[i]);
+  }
+  free(idx->seen);
+  workspace_index_init(idx);
+}
+
+static int hex_val(int c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  return -1;
+}
+
+static char *uri_to_path(const char *uri) {
+  if (uri == NULL || strncmp(uri, "file://", 7u) != 0) {
+    return NULL;
+  }
+  const char *p = uri + 7;
+  if (*p == '\0') {
+    return NULL;
+  }
+  /* Accept file:///path and file://localhost/path; percent-decode bytes. */
+  if (*p != '/') {
+    const char *slash = strchr(p, '/');
+    if (slash == NULL) {
+      return NULL;
+    }
+    p = slash;
+  }
+  size_t n = strlen(p);
+  char *out = (char *)malloc(n + 1u);
+  if (out == NULL) {
+    return NULL;
+  }
+  size_t w = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (p[i] == '%' && i + 2u < n) {
+      int hi = hex_val((unsigned char)p[i + 1u]);
+      int lo = hex_val((unsigned char)p[i + 2u]);
+      if (hi >= 0 && lo >= 0) {
+        out[w++] = (char)((hi << 4) | lo);
+        i += 2u;
+        continue;
+      }
+    }
+    out[w++] = p[i];
+  }
+  out[w] = '\0';
+  return out;
+}
+
+static char *path_to_uri(const char *path) {
+  if (path == NULL) {
+    return NULL;
+  }
+  size_t n = strlen(path);
+  if (n > SIZE_MAX - 8u) {
+    return NULL;
+  }
+  char *out = (char *)malloc(7u + n + 1u);
+  if (out == NULL) {
+    return NULL;
+  }
+  memcpy(out, "file://", 7u);
+  memcpy(out + 7u, path, n + 1u);
+  return out;
+}
+
+static char *canonical_path_dup(const char *path) {
+  if (path == NULL) {
+    return NULL;
+  }
+  char *rp = realpath(path, NULL);
+  if (rp != NULL) {
+    return rp;
+  }
+  return dup_bytes(path, strlen(path));
+}
+
+static int path_is_regular_file(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) {
+    return 0;
+  }
+  fclose(f);
+  return 1;
+}
+
+#define LSP_INDEX_MAX_FILE (4u * 1024u * 1024u)
+
+static int read_index_file(const char *path, char **out, size_t *out_len) {
+  *out = NULL;
+  *out_len = 0;
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) {
+    return -1;
+  }
+  if (fseek(f, 0, SEEK_END) != 0) {
+    fclose(f);
+    return -1;
+  }
+  long sz = ftell(f);
+  if (sz < 0 || (unsigned long long)sz > (unsigned long long)LSP_INDEX_MAX_FILE) {
+    fclose(f);
+    return -1;
+  }
+  if (fseek(f, 0, SEEK_SET) != 0) {
+    fclose(f);
+    return -1;
+  }
+  size_t len = (size_t)sz;
+  char *buf = (char *)malloc(len + 1u);
+  if (buf == NULL) {
+    fclose(f);
+    return -1;
+  }
+  size_t got = len > 0 ? fread(buf, 1u, len, f) : 0;
+  if (got != len || ferror(f)) {
+    free(buf);
+    fclose(f);
+    return -1;
+  }
+  fclose(f);
+  buf[len] = '\0';
+  *out = buf;
+  *out_len = len;
+  return 0;
+}
+
+static char *join_import_candidate(const char *dir,
+                                   const char *const *parts, size_t start,
+                                   size_t n) {
+  StrBuf sb;
+  sb_init(&sb);
+  if (dir != NULL && dir[0] != '\0') {
+    if (sb_puts(&sb, dir) != 0) {
+      sb_free(&sb);
+      return NULL;
+    }
+    if (dir[strlen(dir) - 1u] != '/') {
+      if (sb_putc(&sb, '/') != 0) {
+        sb_free(&sb);
+        return NULL;
+      }
+    }
+  }
+  for (size_t i = start; i < n; i++) {
+    if (i > start && sb_putc(&sb, '/') != 0) {
+      sb_free(&sb);
+      return NULL;
+    }
+    if (sb_puts(&sb, parts[i]) != 0) {
+      sb_free(&sb);
+      return NULL;
+    }
+  }
+  if (sb_puts(&sb, ".lore") != 0) {
+    sb_free(&sb);
+    return NULL;
+  }
+  return sb_take(&sb);
+}
+
+static char *try_import_candidate(const char *dir,
+                                  const char *const *parts, size_t start,
+                                  size_t n) {
+  char *cand = join_import_candidate(dir, parts, start, n);
+  if (cand == NULL) {
+    return NULL;
+  }
+  char *found = NULL;
+  if (path_is_regular_file(cand)) {
+    found = canonical_path_dup(cand);
+  }
+  free(cand);
+  return found;
+}
+
+static char *dirname_dup_simple(const char *path) {
+  const char *slash = strrchr(path, '/');
+  if (slash == NULL) {
+    return dup_bytes(".", 1u);
+  }
+  if (slash == path) {
+    return dup_bytes("/", 1u);
+  }
+  return dup_bytes(path, (size_t)(slash - path));
+}
+
+/* Resolve an import path from `from_path`, matching the loader's relative
+ * and stdlib search order closely enough for indexing. */
+static char *resolve_import_for_index(const char *from_path,
+                                      const char *workspace_root,
+                                      const LangImport *imp) {
+  if (imp == NULL || imp->path.parts == NULL || imp->path.count == 0) {
+    return NULL;
+  }
+  const char *const *parts = imp->path.parts;
+  size_t n = imp->path.count;
+  char *from_dir = from_path != NULL ? dirname_dup_simple(from_path) : NULL;
+  char *found = NULL;
+  if (from_dir != NULL) {
+    found = try_import_candidate(from_dir, parts, 0, n);
+    if (found == NULL && n > 1) {
+      found = try_import_candidate(from_dir, parts, 0, 1);
+    }
+    if (found == NULL) {
+      size_t dn = strlen(from_dir);
+      char *srcdir = (char *)malloc(dn + 6u);
+      if (srcdir != NULL) {
+        memcpy(srcdir, from_dir, dn);
+        memcpy(srcdir + dn, "/src", 5u);
+        found = try_import_candidate(srcdir, parts, 0, n);
+        if (found == NULL && n > 1) {
+          found = try_import_candidate(srcdir, parts, 0, 1);
+        }
+        free(srcdir);
+      }
+    }
+  }
+  if (found == NULL && strcmp(parts[0], "std") == 0 && n >= 2) {
+    const char *env = getenv("LANG_STDLIB");
+    if (env != NULL && env[0] != '\0') {
+      found = try_import_candidate(env, parts, 1, n);
+    }
+    if (found == NULL) {
+      found = try_import_candidate("stdlib", parts, 1, n);
+    }
+  }
+  if (found == NULL && workspace_root != NULL && workspace_root[0] != '\0') {
+    found = try_import_candidate(workspace_root, parts, 0, n);
+  }
+  if (found == NULL && from_dir == NULL) {
+    found = try_import_candidate(".", parts, 0, n);
+  }
+  free(from_dir);
+  return found;
+}
+
+static int index_mark_seen(WorkspaceIndex *idx, const char *key,
+                           int *already_seen) {
+  *already_seen = 0;
+  for (size_t i = 0; i < idx->n_seen; i++) {
+    if (strcmp(idx->seen[i], key) == 0) {
+      *already_seen = 1;
+      return 0;
+    }
+  }
+  if (idx->n_seen == idx->cap_seen) {
+    size_t ncap = idx->cap_seen == 0 ? 8u : idx->cap_seen * 2u;
+    if (ncap > SIZE_MAX / sizeof(char *)) {
+      return -1;
+    }
+    char **grown = (char **)realloc(idx->seen, ncap * sizeof(char *));
+    if (grown == NULL) {
+      return -1;
+    }
+    idx->seen = grown;
+    idx->cap_seen = ncap;
+  }
+  char *copy = dup_bytes(key, strlen(key));
+  if (copy == NULL) {
+    return -1;
+  }
+  idx->seen[idx->n_seen++] = copy;
+  return 0;
+}
+
+static int index_add_file(WorkspaceIndex *idx, const char *uri,
+                          const char *text, size_t len,
+                          const char **out_text) {
+  if (idx->n_files == idx->cap_files) {
+    size_t ncap = idx->cap_files == 0 ? 8u : idx->cap_files * 2u;
+    if (ncap > SIZE_MAX / sizeof(IndexFile)) {
+      return -1;
+    }
+    IndexFile *grown = (IndexFile *)realloc(idx->files, ncap * sizeof(IndexFile));
+    if (grown == NULL) {
+      return -1;
+    }
+    idx->files = grown;
+    idx->cap_files = ncap;
+  }
+  char *u = dup_bytes(uri, strlen(uri));
+  char *t = dup_bytes(text, len);
+  if (u == NULL || t == NULL) {
+    free(u);
+    free(t);
+    return -1;
+  }
+  idx->files[idx->n_files].uri = u;
+  idx->files[idx->n_files].text = t;
+  idx->files[idx->n_files].len = len;
+  if (out_text != NULL) {
+    *out_text = t;
+  }
+  idx->n_files++;
+  return 0;
+}
+
+static int index_add_symbol(WorkspaceIndex *idx, const LangItem *it,
+                            const char *uri, const char *text, size_t len) {
+  if (it == NULL || it->name == NULL) {
+    return 0;
+  }
+  if (idx->n_syms == idx->cap_syms) {
+    size_t ncap = idx->cap_syms == 0 ? 16u : idx->cap_syms * 2u;
+    if (ncap > SIZE_MAX / sizeof(IndexSymbol)) {
+      return -1;
+    }
+    IndexSymbol *grown =
+        (IndexSymbol *)realloc(idx->syms, ncap * sizeof(IndexSymbol));
+    if (grown == NULL) {
+      return -1;
+    }
+    idx->syms = grown;
+    idx->cap_syms = ncap;
+  }
+  StrBuf sig;
+  sb_init(&sig);
+  if (format_item_signature(&sig, it) != 0) {
+    sb_free(&sig);
+    return -1;
+  }
+  char *name = dup_bytes(it->name, strlen(it->name));
+  char *s = sb_take(&sig);
+  char *u = dup_bytes(uri, strlen(uri));
+  if (name == NULL || s == NULL || u == NULL) {
+    free(name);
+    free(s);
+    free(u);
+    return -1;
+  }
+  IndexSymbol *sym = &idx->syms[idx->n_syms++];
+  memset(sym, 0, sizeof(*sym));
+  sym->name = name;
+  sym->sig = s;
+  sym->uri = u;
+  sym->text = text;
+  sym->text_len = len;
+  sym->name_span = it->name_span;
+  sym->item_span = it->span;
+  sym->kind = it->kind;
+  return 0;
+}
+
+static LspDoc *session_find_doc_by_path(LspSession *s, const char *path) {
+  for (size_t i = 0; i < s->n_docs; i++) {
+    char *p = uri_to_path(s->docs[i].uri);
+    if (p == NULL) {
+      continue;
+    }
+    int match = (strcmp(p, path) == 0);
+    if (!match) {
+      char *cp = canonical_path_dup(p);
+      if (cp != NULL) {
+        match = (strcmp(cp, path) == 0);
+        free(cp);
+      }
+    }
+    free(p);
+    if (match) {
+      return &s->docs[i];
+    }
+  }
+  return NULL;
+}
+
+static int index_add_buffer(LspSession *s, WorkspaceIndex *idx,
+                            const char *uri, const char *text, size_t len,
+                            const char *base_path, unsigned depth) {
+  if (depth > 12u || idx->n_files >= 128u) {
+    return 0;
+  }
+  char *path = NULL;
+  if (base_path != NULL) {
+    path = canonical_path_dup(base_path);
+  } else {
+    char *up = uri_to_path(uri);
+    if (up != NULL) {
+      path = canonical_path_dup(up);
+      free(up);
+    }
+  }
+  const char *key = path != NULL ? path : uri;
+  int already = 0;
+  if (index_mark_seen(idx, key, &already) != 0) {
+    free(path);
+    return -1;
+  }
+  if (already) {
+    free(path);
+    return 0;
+  }
+  LangModule *mod = NULL;
+  LangDiag diag;
+  lang_diag_init(&diag);
+  if (lang_parse_source(uri, text, len, &mod, &diag) != 0 || mod == NULL) {
+    free(path);
+    lang_module_free(mod);
+    return 0;
+  }
+  const char *stored_text = NULL;
+  if (index_add_file(idx, uri, text, len, &stored_text) != 0) {
+    free(path);
+    lang_module_free(mod);
+    return -1;
+  }
+  for (size_t i = 0; i < mod->n_items; i++) {
+    if (index_add_symbol(idx, mod->items[i], uri, stored_text, len) != 0) {
+      free(path);
+      lang_module_free(mod);
+      return -1;
+    }
+  }
+  for (size_t i = 0; i < mod->n_imports; i++) {
+    char *resolved =
+        resolve_import_for_index(path, s->workspace_root, &mod->imports[i]);
+    if (resolved == NULL) {
+      continue;
+    }
+    LspDoc *open_doc = session_find_doc_by_path(s, resolved);
+    int rc = 0;
+    if (open_doc != NULL) {
+      rc = index_add_buffer(s, idx, open_doc->uri, open_doc->text,
+                            open_doc->len, resolved, depth + 1u);
+    } else {
+      char *buf = NULL;
+      size_t blen = 0;
+      if (read_index_file(resolved, &buf, &blen) == 0) {
+        char *iuri = path_to_uri(resolved);
+        if (iuri != NULL) {
+          rc = index_add_buffer(s, idx, iuri, buf, blen, resolved, depth + 1u);
+          free(iuri);
+        }
+        free(buf);
+      }
+    }
+    free(resolved);
+    if (rc != 0) {
+      free(path);
+      lang_module_free(mod);
+      return rc;
+    }
+  }
+  free(path);
+  lang_module_free(mod);
+  return 0;
+}
+
+static int workspace_index_build(LspSession *s, WorkspaceIndex *idx) {
+  workspace_index_init(idx);
+  for (size_t i = 0; i < s->n_docs; i++) {
+    LspDoc *doc = &s->docs[i];
+    char *path = uri_to_path(doc->uri);
+    int rc = index_add_buffer(s, idx, doc->uri, doc->text, doc->len, path, 0u);
+    free(path);
+    if (rc != 0) {
+      workspace_index_free(idx);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static const IndexSymbol *workspace_index_find(const WorkspaceIndex *idx,
+                                                const char *name,
+                                                size_t name_len,
+                                                const char *exclude_uri) {
+  for (size_t i = 0; i < idx->n_syms; i++) {
+    const IndexSymbol *sym = &idx->syms[i];
+    if (exclude_uri != NULL && strcmp(sym->uri, exclude_uri) == 0) {
+      continue;
+    }
+    if (strlen(sym->name) == name_len &&
+        memcmp(sym->name, name, name_len) == 0) {
+      return sym;
+    }
+  }
+  return NULL;
+}
+
+static int handle_initialize(LspSession *s, const JsonValue *params,
+                             MsgList *out, const JsonValue *id) {
+  char *root_path = NULL;
+  const char *root_uri = json_as_cstr(json_get(params, "rootUri"), NULL);
+  if (root_uri != NULL) {
+    root_path = uri_to_path(root_uri);
+  }
+  if (root_path == NULL) {
+    const char *rp = json_as_cstr(json_get(params, "rootPath"), NULL);
+    if (rp != NULL) {
+      root_path = dup_bytes(rp, strlen(rp));
+    }
+  }
+  if (root_path != NULL) {
+    char *canon = canonical_path_dup(root_path);
+    free(root_path);
+    if (canon != NULL) {
+      free(s->workspace_root);
+      s->workspace_root = canon;
+    }
+  }
   static const char kCaps[] =
-      "{\"capabilities\":{\"textDocumentSync\":1,"
+      "{\"capabilities\":{\"textDocumentSync\":2,"
       "\"hoverProvider\":true,"
       "\"definitionProvider\":true,"
       "\"documentSymbolProvider\":true,"
+      "\"workspaceSymbolProvider\":true,"
       "\"documentFormattingProvider\":true,"
       "\"completionProvider\":{\"resolveProvider\":false}},"
       "\"serverInfo\":{\"name\":\"lang-lsp\",\"version\":\"0.1.0\"}}";
@@ -897,24 +1603,28 @@ static int handle_did_change(LspSession *s, const JsonValue *params,
       changes->as.array.count == 0) {
     return has_id ? push_error(out, id, -32602, "Invalid params") : 0;
   }
-  const char *new_text = NULL;
-  size_t new_len = 0;
-  for (size_t i = changes->as.array.count; i > 0; i--) {
-    JsonValue *ch = changes->as.array.items[i - 1u];
-    JsonValue *tv = json_get(ch, "text");
-    const char *t = json_as_string(tv, &new_len);
-    if (t != NULL) {
-      new_text = t;
-      break;
-    }
+  char *cur = dup_bytes(doc->text, doc->len);
+  if (cur == NULL) {
+    return -1;
   }
-  if (new_text == NULL) {
-    return has_id ? push_error(out, id, -32602, "Invalid params") : 0;
+  size_t cur_len = doc->len;
+  for (size_t i = 0; i < changes->as.array.count; i++) {
+    int rc = apply_text_change(&cur, &cur_len,
+                               changes->as.array.items[i]);
+    if (rc != 0) {
+      free(cur);
+      if (rc < 0) {
+        return -1;
+      }
+      return has_id ? push_error(out, id, -32602, "Invalid params") : 0;
+    }
   }
   int has_version = 0;
   long long version = 0;
   get_td_version(params, &has_version, &version);
-  if (session_set_doc(s, uri, new_text, new_len, has_version, version) != 0) {
+  int sr = session_set_doc(s, uri, cur, cur_len, has_version, version);
+  free(cur);
+  if (sr != 0) {
     return -1;
   }
   doc = session_find_doc(s, uri);
@@ -997,12 +1707,35 @@ static int handle_hover(LspSession *s, const JsonValue *params,
   int parse_ok = 0;
   LangModule *mod = parse_doc(doc, &parse_ok);
   LangItem *item = parse_ok ? find_item_named(mod, name, name_len) : NULL;
+  WorkspaceIndex widx;
+  int have_index = 0;
+  const IndexSymbol *sym = NULL;
+  if (item == NULL) {
+    if (workspace_index_build(s, &widx) != 0) {
+      lang_module_free(mod);
+      return -1;
+    }
+    have_index = 1;
+    sym = workspace_index_find(&widx, name, name_len, doc->uri);
+  }
 
   StrBuf sig;
   sb_init(&sig);
   if (item != NULL) {
     if (format_item_signature(&sig, item) != 0) {
       sb_free(&sig);
+      if (have_index) {
+        workspace_index_free(&widx);
+      }
+      lang_module_free(mod);
+      return -1;
+    }
+  } else if (sym != NULL) {
+    if (sb_puts(&sig, sym->sig) != 0) {
+      sb_free(&sig);
+      if (have_index) {
+        workspace_index_free(&widx);
+      }
       lang_module_free(mod);
       return -1;
     }
@@ -1011,6 +1744,9 @@ static int handle_hover(LspSession *s, const JsonValue *params,
         sb_append(&sig, name, name_len) != 0 ||
         sb_puts(&sig, "`") != 0) {
       sb_free(&sig);
+      if (have_index) {
+        workspace_index_free(&widx);
+      }
       lang_module_free(mod);
       return -1;
     }
@@ -1023,7 +1759,7 @@ static int handle_hover(LspSession *s, const JsonValue *params,
       sb_puts(&sb, "{\"contents\":{\"kind\":\"") != 0) {
     goto done;
   }
-  if (item != NULL) {
+  if (item != NULL || sym != NULL) {
     if (sb_puts(&sb, "markdown\",\"value\":") != 0) {
       goto done;
     }
@@ -1043,8 +1779,14 @@ static int handle_hover(LspSession *s, const JsonValue *params,
     if (sb_puts(&sb, "},\"range\":") != 0) {
       goto done;
     }
-    if (append_span_range(&sb, &item->name_span, doc->text, doc->len) != 0) {
-      goto done;
+    if (item != NULL) {
+      if (append_span_range(&sb, &item->name_span, doc->text, doc->len) != 0) {
+        goto done;
+      }
+    } else {
+      if (append_offset_range(&sb, doc->text, doc->len, start, end) != 0) {
+        goto done;
+      }
     }
   } else {
     if (sb_puts(&sb, "plaintext\",\"value\":") != 0 ||
@@ -1060,6 +1802,9 @@ static int handle_hover(LspSession *s, const JsonValue *params,
   ok = 1;
 done:
   sb_free(&sig);
+  if (have_index) {
+    workspace_index_free(&widx);
+  }
   lang_module_free(mod);
   if (!ok) {
     sb_free(&sb);
@@ -1090,14 +1835,39 @@ static int handle_definition(LspSession *s, const JsonValue *params,
   }
   int parse_ok = 0;
   LangModule *mod = parse_doc(doc, &parse_ok);
-  if (!parse_ok) {
-    lang_module_free(mod);
-    return push_result_null(out, id);
-  }
   LangItem *item =
-      find_item_named(mod, doc->text + start, end - start);
-  if (item == NULL) {
+      parse_ok ? find_item_named(mod, doc->text + start, end - start) : NULL;
+  if (item != NULL) {
+    StrBuf sb;
+    sb_init(&sb);
+    int ok = 0;
+    if (response_head(&sb, id) != 0 ||
+        sb_puts(&sb, "{\"uri\":") != 0 ||
+        json_append_cstr(&sb, doc->uri) != 0 ||
+        sb_puts(&sb, ",\"range\":") != 0 ||
+        append_span_range(&sb, &item->name_span, doc->text, doc->len) != 0 ||
+        sb_puts(&sb, "}}") != 0) {
+      goto same_done;
+    }
+    ok = 1;
+  same_done:
     lang_module_free(mod);
+    if (!ok) {
+      sb_free(&sb);
+      return -1;
+    }
+    return msglist_push(out, sb_take(&sb));
+  }
+  lang_module_free(mod);
+
+  WorkspaceIndex widx;
+  if (workspace_index_build(s, &widx) != 0) {
+    return -1;
+  }
+  const IndexSymbol *sym =
+      workspace_index_find(&widx, doc->text + start, end - start, doc->uri);
+  if (sym == NULL) {
+    workspace_index_free(&widx);
     return push_result_null(out, id);
   }
   StrBuf sb;
@@ -1105,15 +1875,15 @@ static int handle_definition(LspSession *s, const JsonValue *params,
   int ok = 0;
   if (response_head(&sb, id) != 0 ||
       sb_puts(&sb, "{\"uri\":") != 0 ||
-      json_append_cstr(&sb, doc->uri) != 0 ||
+      json_append_cstr(&sb, sym->uri) != 0 ||
       sb_puts(&sb, ",\"range\":") != 0 ||
-      append_span_range(&sb, &item->name_span, doc->text, doc->len) != 0 ||
+      append_span_range(&sb, &sym->name_span, sym->text, sym->text_len) != 0 ||
       sb_puts(&sb, "}}") != 0) {
     goto done;
   }
   ok = 1;
 done:
-  lang_module_free(mod);
+  workspace_index_free(&widx);
   if (!ok) {
     sb_free(&sb);
     return -1;
@@ -1142,6 +1912,89 @@ static int symbol_kind_for_item(LangItemKind kind) {
     default:
       return 0;
   }
+}
+
+static int index_ascii_lower(int c) {
+  if (c >= 'A' && c <= 'Z') {
+    return c - 'A' + 'a';
+  }
+  return c;
+}
+
+static int index_name_matches(const char *name, const char *query,
+                              size_t qlen) {
+  if (query == NULL || qlen == 0) {
+    return 1;
+  }
+  size_t nlen = strlen(name);
+  if (qlen > nlen) {
+    return 0;
+  }
+  for (size_t i = 0; i + qlen <= nlen; i++) {
+    size_t j = 0;
+    while (j < qlen &&
+           index_ascii_lower((unsigned char)name[i + j]) ==
+               index_ascii_lower((unsigned char)query[j])) {
+      j++;
+    }
+    if (j == qlen) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int handle_workspace_symbol(LspSession *s, const JsonValue *params,
+                                   const JsonValue *id, MsgList *out) {
+  size_t qlen = 0;
+  const char *query = NULL;
+  JsonValue *qv = json_get(params, "query");
+  if (qv != NULL && qv->type == JSON_STRING) {
+    query = json_as_string(qv, &qlen);
+  }
+  WorkspaceIndex idx;
+  if (workspace_index_build(s, &idx) != 0) {
+    return -1;
+  }
+  StrBuf sb;
+  sb_init(&sb);
+  int ok = 0;
+  if (response_head(&sb, id) != 0 || sb_putc(&sb, '[') != 0) {
+    goto done;
+  }
+  size_t emitted = 0;
+  for (size_t i = 0; i < idx.n_syms; i++) {
+    const IndexSymbol *sym = &idx.syms[i];
+    int kind = symbol_kind_for_item(sym->kind);
+    if (kind == 0 || !index_name_matches(sym->name, query, qlen)) {
+      continue;
+    }
+    if (emitted > 0 && sb_putc(&sb, ',') != 0) {
+      goto done;
+    }
+    if (sb_puts(&sb, "{\"name\":") != 0 ||
+        json_append_cstr(&sb, sym->name) != 0 ||
+        sb_printf(&sb, ",\"kind\":%d,\"location\":{\"uri\":", kind) != 0 ||
+        json_append_cstr(&sb, sym->uri) != 0 ||
+        sb_puts(&sb, ",\"range\":") != 0 ||
+        append_span_range(&sb, &sym->name_span, sym->text, sym->text_len) !=
+            0 ||
+        sb_puts(&sb, "}}") != 0) {
+      goto done;
+    }
+    emitted++;
+  }
+  if (sb_puts(&sb, "]}") != 0) {
+    goto done;
+  }
+  ok = 1;
+done:
+  workspace_index_free(&idx);
+  if (!ok) {
+    sb_free(&sb);
+    return -1;
+  }
+  return msglist_push(out, sb_take(&sb));
 }
 
 static int handle_document_symbol(LspSession *s, const JsonValue *params,
@@ -1457,6 +2310,30 @@ static int handle_completion(LspSession *s, const JsonValue *params,
       sb_free(&sig);
     }
   }
+  if (!fail) {
+    WorkspaceIndex widx;
+    if (workspace_index_build(s, &widx) != 0) {
+      lang_tokens_free(tokens);
+      lang_module_free(mod);
+      comp_free(&list);
+      return -1;
+    }
+    for (size_t i = 0; i < widx.n_syms && !fail; i++) {
+      const IndexSymbol *sym = &widx.syms[i];
+      if (strcmp(sym->uri, doc->uri) == 0) {
+        continue;
+      }
+      int kind = completion_kind_for_item(sym->kind);
+      if (kind == 0) {
+        continue;
+      }
+      if (comp_add(&list, sym->name, strlen(sym->name), kind, sym->sig, 1) !=
+          0) {
+        fail = 1;
+      }
+    }
+    workspace_index_free(&widx);
+  }
   if (!fail && lex_ok) {
     for (size_t i = 0; i < n_tokens; i++) {
       const LangToken *t = &tokens[i];
@@ -1574,7 +2451,7 @@ static int process_message(LspSession *s, const char *text, size_t len,
 
   if (json_is_str(mv, "initialize")) {
     if (has_id) {
-      rc = handle_initialize(out, idv);
+      rc = handle_initialize(s, params, out, idv);
     }
     json_free(root);
     return rc;
@@ -1633,6 +2510,15 @@ static int process_message(LspSession *s, const char *text, size_t len,
       return 0;
     }
     rc = handle_document_symbol(s, params, idv, out);
+    json_free(root);
+    return rc;
+  }
+  if (json_is_str(mv, "workspace/symbol")) {
+    if (!has_id) {
+      json_free(root);
+      return 0;
+    }
+    rc = handle_workspace_symbol(s, params, idv, out);
     json_free(root);
     return rc;
   }

@@ -46,7 +46,7 @@ static int run_self_tests(void) {
       "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\","
       "\"params\":{}}",
       &out);
-  if (rc != 0 || out == NULL || strstr(out, "\"textDocumentSync\":1") == NULL ||
+  if (rc != 0 || out == NULL || strstr(out, "\"textDocumentSync\":2") == NULL ||
       strstr(out, "\"id\":7") == NULL) {
     fprintf(stderr, "single-message initialize test failed\n");
     failures++;

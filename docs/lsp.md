@@ -1,9 +1,9 @@
 # Lang Language Server (LSP)
 
 The LSP implementation lives in `src/lsp/` and is a self-contained C11,
-POSIX, stdlib-only library. It links against the frontend (`src/frontend/`)
-and the formatter (`src/tools/fmt.c`) and speaks JSON-RPC 2.0 over stdio
-using LSP base-protocol framing.
+POSIX, stdlib-only library. It links against the frontend (`src/frontend/`),
+the formatter (`src/tools/fmt.c`), and the lint engine (`src/tools/lint.c`)
+and speaks JSON-RPC 2.0 over stdio using LSP base-protocol framing.
 
 ## API
 
@@ -66,10 +66,11 @@ Content-Length: <bytes>\r\n
 
   | Capability | Value | Notes |
   | --- | --- | --- |
-  | `textDocumentSync` | `1` | Full document sync |
+  | `textDocumentSync` | `2` | Incremental document sync |
   | `hoverProvider` | `true` | Signature / identifier hover |
-  | `definitionProvider` | `true` | Same-file top-level definitions |
+  | `definitionProvider` | `true` | Same-file and indexed cross-file definitions |
   | `documentSymbolProvider` | `true` | Flat list of top-level items |
+  | `workspaceSymbolProvider` | `true` | Search open/imported file symbols |
   | `documentFormattingProvider` | `true` | Full-document canonical format edit |
   | `completionProvider` | `{"resolveProvider": false}` | Basic keyword/item/local completion |
 
@@ -84,15 +85,21 @@ Content-Length: <bytes>\r\n
 
 ### `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didClose`
 
-- The server keeps an in-memory document overlay keyed by URI; files are never
-  read from or written to disk.
+- The server keeps an in-memory document overlay keyed by URI. Open documents
+  are never modified on disk; imported `.lore` files referenced by open
+  documents may be read from disk for workspace indexing.
 - `didOpen` stores `textDocument.text` and `version`.
-- `didChange` uses full-text sync: the last entry of `contentChanges` with a
-  `text` field replaces the entire buffer. `textDocument.version` is updated
-  when present.
+- `didChange` applies `contentChanges` entries in order. Each entry with a
+  `range` replaces the UTF-16-addressed byte range (`start` inclusive, `end`
+  exclusive) with its `text`; a change without a range (or with malformed
+  positions) falls back to replacing the entire buffer. Ranges in later
+  entries address the buffer after earlier entries have been applied.
+  `textDocument.version` is updated when present.
 - After `didOpen`/`didChange`, the server runs the frontend
-  `lang_check_source` on the in-memory buffer and emits
-  `textDocument/publishDiagnostics`:
+  `lang_check_source` and the lint engine `lang_lint_findings` on the
+  in-memory buffer and emits `textDocument/publishDiagnostics` with all
+  errors (severity 1) followed by lint warnings (severity 2, for example
+  `W0101` unused value):
 
 ```json
 {
@@ -117,9 +124,10 @@ Content-Length: <bytes>\r\n
 }
 ```
 
-  The frontend reports at most one diagnostic per run, so the array contains
-  zero or one entry. Diagnostic codes/messages are the same as
-  `lang check --json` for the same document state.
+  The frontend reports at most one error per run; lint warnings from
+  `lang lint` follow it (suppression directives such as `// @allow(W0101)`
+  are honored). Diagnostic codes/messages match `lang check --json` and
+  `lang lint --json` for the same document state.
 - `didClose` drops the buffer and publishes an empty `diagnostics` array to
   clear editor diagnostics (no `version` field).
 
@@ -131,7 +139,8 @@ Params: `textDocument.uri`, `position {line, character}`.
   multibyte scalar to its start, and accepting a cursor immediately after an
   identifier).
 - If the document parses, a matching top-level item (function, struct, enum,
-  trait, type alias, const/global, extern, test) returns a markdown hover
+  trait, type alias, const/global, extern, test) — or, failing that, a
+  symbol from the open/imported-file index — returns a markdown hover
   whose value is a fenced `lang` code block containing its signature (for
   example `fn add(a: i32, b: i32) -> i32`), with the identifier's range.
 - Other identifiers return minimal plaintext token info
@@ -142,8 +151,11 @@ Params: `textDocument.uri`, `position {line, character}`.
 ### `textDocument/definition`
 
 Params as for hover. A same-file top-level item matching the identifier under
-the cursor returns a `Location` (`uri` plus the item name's range); otherwise
-`null`. Only the same open document is searched (no cross-file resolution).
+the cursor returns a `Location` (`uri` plus the item name's range). Otherwise
+the open/imported-file index is searched and the first matching symbol from
+another file is returned; if nothing matches, `null`. The index covers all
+open documents plus `.lore` files transitively resolved from their `import`
+statements (open overlays take precedence over disk files).
 
 ### `textDocument/documentSymbol`
 
@@ -194,6 +206,8 @@ returned regardless of cursor/prefix).
     structs, enums, traits, type aliases, consts, globals) with item
     signature as `detail`; completion kinds: function 3, struct 22, enum 13,
     interface 8, type parameter 25, constant 21, variable 6;
+  - top-level items from other open/imported files in the workspace index,
+    same kinds and details;
   - language keywords (lexer keywords plus contextual `in`, `extern`,
     `requires`, `ensures`, `invariant`, `decreases`), kind 14, detail
     `"keyword"`;
@@ -206,6 +220,15 @@ returned regardless of cursor/prefix).
   an error.
 - Unknown document URIs return `{"isIncomplete": false, "items": []}` (no
   JSON-RPC error). Missing `textDocument.uri` returns `-32602`.
+
+### `workspace/symbol`
+
+Params: optional `query` string. Returns an array of `SymbolInformation`
+objects (`name`, `kind`, `location {uri, range}`) for all top-level symbols
+in the open/imported-file index whose names contain `query`
+(case-insensitive; empty/absent query matches all). Results follow index
+order: open documents in open order, then imported files in discovery order.
+Malformed/missing query fields simply match all symbols.
 
 ## UTF-16 position mapping
 
@@ -232,8 +255,8 @@ UTF-16 units).
 ## Testing
 
 The test suite is `tests/lsp/test_lsp.py` (Python stdlib only). It compiles
-`tests/lsp/driver.c`, `src/lsp/*.c`, `src/frontend/*.c`, and
-`src/tools/fmt.c` with strict flags:
+`tests/lsp/driver.c`, `src/lsp/*.c`, `src/frontend/*.c`, `src/tools/fmt.c`,
+and `src/tools/lint.c` with strict flags:
 
 ```sh
 python3 tests/lsp/test_lsp.py
@@ -276,27 +299,26 @@ cc -std=c11 -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
   -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wcast-qual \
   -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wformat=2 -fno-common \
   -Werror=implicit-function-declaration -Werror -Wno-error=shadow \
-  src/lsp/*.c src/frontend/*.c src/tools/fmt.c tests/lsp/driver.c \
+  src/lsp/*.c src/frontend/*.c src/tools/fmt.c src/tools/lint.c \
+  tests/lsp/driver.c \
   -o /tmp/lsp_test
 ```
 
 ## Limitations
 
-- Full document sync only; incremental `contentChanges` ranges are not
-  applied (the full `text` is used).
-- Diagnostics are produced from the current frontend, which reports at most
-  one error per document; warnings/lints are not published yet.
+- Diagnostics come from the single-error frontend plus the W0101 lint pass;
+  additional sema/ownership diagnostics and fixes are not published yet.
+- The workspace index is a per-request scan of open documents and their
+  transitively imported `.lore` files (bounded depth/file count). It does not
+  crawl the whole workspace, cache across edits, or resolve package manifests.
 - Hover/definition/document symbols require the document to parse cleanly
   with the current frontend; completion degrades to keyword/token items on
   parse errors. Completion is not context-sensitive: it ignores the cursor
-  position and typed prefix, does not resolve imported modules or stdlib
-  symbols, and returns all items with `isIncomplete: false`.
+  position and typed prefix and returns all items with `isIncomplete: false`.
 - Formatting ignores editor `options` and only works on one whole document;
   range formatting, on-type formatting, and organizing imports are not
   implemented.
-- No cross-file/workspace index, references, rename, code actions, signature
-  help, or document links yet.
+- No references, rename, code actions, signature help, or document links yet.
 - Requests are processed synchronously; there is no cancellation or
   background query prioritization.
-- Only one diagnostic-severity level (error, severity 1) is emitted.
 - No tracing/log configuration; protocol output is the only stdout traffic.
