@@ -103,7 +103,7 @@ func 24 name=result_is_err_ref flags=0 nparams=0 locals=0 ret=0
   0000: return_void 0 0 @0:0
 func 25 name=result_unwrap_or_ref flags=0 nparams=0 locals=0 ret=0
   0000: return_void 0 0 @0:0
-func 26 name=__ag_drop flags=0 nparams=1 locals=1 ret=0
+func 26 name=__lore_drop flags=0 nparams=1 locals=1 ret=0
   local 0 type=16
   0000: load 0 0 @53:10
   0001: enum_tag 16 0 @53:10

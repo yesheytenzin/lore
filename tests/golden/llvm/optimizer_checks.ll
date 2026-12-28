@@ -1370,7 +1370,7 @@ lore_return:
 !94 = !DILocation(line: 1, column: 1, scope: !93)
 !95 = distinct !DISubprogram(name: "result_unwrap_or_ref", scope: !4, file: !4, line: 1, type: !6, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
 !96 = !DILocation(line: 1, column: 1, scope: !95)
-!97 = distinct !DISubprogram(name: "__ag_drop", scope: !4, file: !4, line: 53, type: !6, scopeLine: 53, spFlags: DISPFlagDefinition, unit: !0)
+!97 = distinct !DISubprogram(name: "__lore_drop", scope: !4, file: !4, line: 53, type: !6, scopeLine: 53, spFlags: DISPFlagDefinition, unit: !0)
 !98 = !DILocation(line: 53, column: 1, scope: !97)
 !99 = !DILocation(line: 53, column: 10, scope: !97)
 !100 = !DILocation(line: 53, column: 10, scope: !97)

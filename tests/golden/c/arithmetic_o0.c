@@ -287,7 +287,7 @@ static void lore_fn_25(void) {
 }
 
 static void lore_fn_26(lore_ty_16 lore_l0) {
-    rt_frame_enter("__ag_drop", "examples/tour/arithmetic.lore");
+    rt_frame_enter("__lore_drop", "examples/tour/arithmetic.lore");
 #line 53 "examples/tour/arithmetic.lore"
     if (!(lore_l0.tag == UINT32_C(0))) goto L9;
     rt_str_release_fast(lore_l0.u.v0.f0.ptr, lore_l0.u.v0.f0.len);

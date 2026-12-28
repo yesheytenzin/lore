@@ -933,7 +933,7 @@ All notable changes to Lore are documented here. Versions use
     `Thread`, non-Send types, and references/drop-managed globals in spawning
     programs are `E0358`). Pure bool/integer constant initializers still fold
     statically; every other initializer runs before `main` in a hidden
-    `__ag_init` function ordered by direct and transitive mutable-global
+    `__lore_init` function ordered by direct and transitive mutable-global
     dependencies (ties by combined declaration/load order across modules),
     with self/cyclic dependencies and reachable `spawn` rejected (`E0358`).
     Runtime loads/stores use seq-cst atomics for atomic scalars (including
@@ -943,7 +943,7 @@ All notable changes to Lore are documented here. Versions use
     (`E0401`); field/index/whole assignments copy back correctly. Drop-managed
     struct globals replace by destroying the old live value and on normal
     `main` return run their destructor once in reverse initialization order
-    via hidden `__ag_fini` (single-threaded programs only). `lang run`,
+    via hidden `__lore_fini` (single-threaded programs only). `lang run`,
     native C, and the Python reference interpreter share initialization/
     cleanup/synchronization parity.
   * **Borrows/reference globals:** temporary `&g`/`&mut g` borrows of mutable

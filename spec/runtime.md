@@ -292,11 +292,11 @@ atomic load/store (floats via 32/64-bit bit atoms); non-scalar globals copy
 cells under the runtime global mutex; `@thread_local` scalar globals
 (`BC_GLOBAL_TLS`) use per-thread storage without locks (`_Thread_local` in
 native C, per-thread VM/reference arrays) and are excluded from the shared
-global cell and `__ag_fini` drop table. The verifier checks global indices,
+global cell and `__lore_fini` drop table. The verifier checks global indices,
 flags, hidden function indices, reference targets, and operand stack types;
 optimizer passes never reorder or leave unordered sibling copies of them.
 Hidden `init_index`/`fini_index` functions are ordinary void/direct-call
-functions (internal names `__ag_init`/`__ag_fini`) executed before/after
+functions (internal names `__lore_init`/`__lore_fini`) executed before/after
 `main`; if absent they are `UINT32_MAX`.
 pushes the global's declared scalar type) and `global_store` (operand = global
 index, imm = 0; pops the global's declared scalar type). Both execute
@@ -645,9 +645,9 @@ installed/linked as `librt.a`; public ABI version `LORE_RT_ABI_VERSION = 7`):
   these symbols; FFI `str` maps to `lore_str { const uint8_t *ptr; uint32_t len; }`
   and slices to `lore_slice { void *ptr; uint64_t len; }`.
 * **Startup/exit:** generated C defines `int main(int argc, char **argv)`,
-  calls the hidden generated `__ag_init` function when `init_index` is
+  calls the hidden generated `__lore_init` function when `init_index` is
   present, calls the generated `i32 main` function, then calls hidden
-  `__ag_fini` when `fini_index` is present; non-scalar global values are
+  `__lore_fini` when `fini_index` is present; non-scalar global values are
   plain static variables copied under `rt_global_lock`/`rt_global_unlock`
   and scalar atoms use `__atomic_load_n`/`__atomic_store_n` with runtime
   float-bit helpers. The `main` return value is masked with `0xFF` like

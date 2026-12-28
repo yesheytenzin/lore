@@ -1374,10 +1374,10 @@ static bool emit_closure_support(Buf *b, const BcModule *mod,
         emit_fn_name(b, target, i);
         buf_str(b, "(");
         for (j = 0; j < nexp; j++) {
-            buf_fmt(b, "%sag_a%u", j == 0 ? "" : ", ", (unsigned)j);
+            buf_fmt(b, "%slore_a%u", j == 0 ? "" : ", ", (unsigned)j);
         }
         for (j = 0; j < ncap; j++) {
-            buf_fmt(b, "%sag_c%u", (nexp == 0 && j == 0) ? "" : ", ",
+            buf_fmt(b, "%slore_c%u", (nexp == 0 && j == 0) ? "" : ", ",
                     (unsigned)j);
         }
         buf_str(b, ");\n");
@@ -4413,7 +4413,7 @@ static bool emit_spawn_support(Buf *b, const BcModule *mod,
             buf_str(b, "");
         } else {
             for (j = 0; j < fn->nparams; j++) {
-                buf_fmt(b, "%sag_a->a%u", j == 0 ? "" : ", ", (unsigned)j);
+                buf_fmt(b, "%slore_a->a%u", j == 0 ? "" : ", ", (unsigned)j);
             }
         }
         buf_str(b, ");\n");

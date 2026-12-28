@@ -604,7 +604,7 @@ top-level forms remain `E0204` at the identifier.
   unconstrained (no Send/reference/global-borrow restrictions apply to these
   scalar cells), and reference globals cannot alias thread-local globals
   (`E0441`). Thread-local globals are not drop-managed and do not participate
-  in `__ag_fini`. Native builds emit `_Thread_local` storage; VM per-thread
+  in `__lore_fini`. Native builds emit `_Thread_local` storage; VM per-thread
   state and the Python reference interpreter provide identical observable
   behavior. Async task fibers see the per-OS-worker thread storage (tasks may
   migrate between workers).
@@ -622,7 +622,7 @@ top-level forms remain `E0204` at the identifier.
     arithmetic wraps). Its folded value is installed in the global table
     before runtime initialization starts.
   * **Runtime initialization:** every other global initializer runs once,
-    before `main`, in the hidden module initializer function `__ag_init`.
+    before `main`, in the hidden module initializer function `__lore_init`.
     This includes all `f32`/`f64`/`str`/handle/aggregate/array/reference
     globals and any `bool`/integer initializer that contains calls, mutable
     globals, constructors, fields, indexing, borrows, `?`, or other runtime
@@ -671,7 +671,7 @@ top-level forms remain `E0204` at the identifier.
     it evaluates the RHS first, runs the old value's destructor once while the
     old value is still stored, then stores the new value. On normal `main`
     return (after `main`'s own locals/defers/destructors), the hidden cleanup
-    function `__ag_fini` runs each drop-managed global's destructor exactly
+    function `__lore_fini` runs each drop-managed global's destructor exactly
     once in reverse initialization order. Traps (including during
     initialization, `main`, or cleanup) abort with exit 101 and do not run
     remaining global destructors.
@@ -718,7 +718,7 @@ top-level forms remain `E0204` at the identifier.
   `(type, flags, init_bits)` where flags mark `atomic`, `static`, and `drop`;
   the header carries hidden `init_index`/`fini_index` entries and the
   `make_global_ref` opcode creates static-lifetime global references.
-  `__ag_init`/`__ag_fini` are ordinary verified/lowered functions executed
+  `__lore_init`/`__lore_fini` are ordinary verified/lowered functions executed
   before/after `main` by the VM, native C wrapper, and reference interpreter.
   Native C emits plain file-scope variables, `__atomic_load_n`/`__atomic_store_n`
   (runtime float-bit helpers) for atomic scalars, and `rt_global_lock`/

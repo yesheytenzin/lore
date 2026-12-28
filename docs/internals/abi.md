@@ -167,7 +167,7 @@ signature (and rejects unjustified waivers).
 Generated C is pure C11 with no GNU extensions required. Lore `main` returns
 `i32`; the runtime `main` wrapper returns `(int)(value & 0xFF)`. The direct
 native backend emits the same wrapper in machine code (calling
-`rt_set_program_args`, hidden `__ag_init`/`__ag_fini`, checking pending
+`rt_set_program_args`, hidden `__lore_init`/`__lore_fini`, checking pending
 exceptions, and returning `value & 0xFF`). Evaluation is
 strict left-to-right; short-circuit `&&`/`||` preserve side effects. Arrays
 store elements inline; indexing computes `base + index * sizeof(T)` with a

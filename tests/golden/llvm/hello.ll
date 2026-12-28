@@ -1195,7 +1195,7 @@ lore_return:
 !62 = !DILocation(line: 1, column: 1, scope: !61)
 !63 = distinct !DISubprogram(name: "result_unwrap_or_ref", scope: !4, file: !4, line: 1, type: !6, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
 !64 = !DILocation(line: 1, column: 1, scope: !63)
-!65 = distinct !DISubprogram(name: "__ag_drop", scope: !4, file: !4, line: 53, type: !6, scopeLine: 53, spFlags: DISPFlagDefinition, unit: !0)
+!65 = distinct !DISubprogram(name: "__lore_drop", scope: !4, file: !4, line: 53, type: !6, scopeLine: 53, spFlags: DISPFlagDefinition, unit: !0)
 !66 = !DILocation(line: 53, column: 1, scope: !65)
 !67 = !DILocation(line: 53, column: 10, scope: !65)
 !68 = !DILocation(line: 53, column: 10, scope: !65)

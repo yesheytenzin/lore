@@ -23706,7 +23706,7 @@ static bool global_init_pass(Sema *s) {
             init_fn = (FunctionDecl *)arena_alloc(s->arena,
                                                   sizeof(FunctionDecl));
             memset(init_fn, 0, sizeof(*init_fn));
-            init_fn->name = sema_internal_ident(s, "__ag_init", 9u);
+            init_fn->name = sema_internal_ident(s, "__lore_init", 9u);
             init_fn->ret_type_id = TID_VOID;
             init_fn->nparams = 0;
             init_fn->result_slot = UINT32_MAX;
@@ -23973,7 +23973,7 @@ static void sema_append_hidden_functions(Sema *s) {
         FunctionDecl *fini = (FunctionDecl *)arena_alloc(
             s->arena, sizeof(FunctionDecl));
         memset(fini, 0, sizeof(*fini));
-        fini->name = sema_internal_ident(s, "__ag_fini", 9u);
+        fini->name = sema_internal_ident(s, "__lore_fini", 9u);
         fini->ret_type_id = TID_VOID;
         fini->nparams = 0;
         fini->result_slot = UINT32_MAX;
@@ -24089,7 +24089,7 @@ static void sema_append_drop_glue(Sema *s) {
             FunctionDecl *fn = (FunctionDecl *)arena_alloc(
                 s->arena, sizeof(FunctionDecl));
             memset(fn, 0, sizeof(*fn));
-            fn->name = sema_internal_ident(s, "__ag_drop", 9u);
+            fn->name = sema_internal_ident(s, "__lore_drop", 9u);
             fn->name_offset = off;
             fn->ret_type_id = TID_VOID;
             fn->nparams = 1;
@@ -24110,7 +24110,7 @@ static void sema_append_drop_glue(Sema *s) {
             FunctionDecl *rfn = (FunctionDecl *)arena_alloc(
                 s->arena, sizeof(FunctionDecl));
             memset(rfn, 0, sizeof(*rfn));
-            rfn->name = sema_internal_ident(s, "__ag_retain", 11u);
+            rfn->name = sema_internal_ident(s, "__lore_retain", 11u);
             rfn->name_offset = off;
             rfn->ret_type_id = (TypeId)i;
             rfn->nparams = 1;

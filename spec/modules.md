@@ -77,7 +77,7 @@ import collections::vec;
   pure bool/integer constants are installed statically, while all other
   initializers run in deterministic dependency order (ties by combined
   declaration/load order across modules) with self/cyclic dependencies and
-  reachable `spawn` rejected (`E0358`); hidden `__ag_init`/`__ag_fini`
+  reachable `spawn` rejected (`E0358`); hidden `__lore_init`/`__lore_fini`
   functions run before `main` and after normal return (§06.14), and
   initializers cannot reference any mutable global. Block-scope constants
   (§06.13) are always local to their block/function, never exported, and never

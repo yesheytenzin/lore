@@ -3921,9 +3921,9 @@ initialization, or concurrency rules:
 
 Globals are initialized before `main` in deterministic dependency order
 (pure bool/integer constants statically; all other initializers in the hidden
-`__ag_init` function, ties broken by combined declaration order). On normal
+`__lore_init` function, ties broken by combined declaration order). On normal
 `main` return, drop-managed globals are destroyed in reverse initialization
-order in `__ag_fini`. Duplicate names (`E0302`), initializer type mismatches
+order in `__lore_fini`. Duplicate names (`E0302`), initializer type mismatches
 (`E0304`), borrow conflicts (`E0402`/`E0403`), global-borrow restrictions
 (`E0405`/`E0408`), and contract references (`E0333`) use their existing
 codes.

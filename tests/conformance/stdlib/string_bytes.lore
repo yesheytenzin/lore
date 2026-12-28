@@ -11,10 +11,10 @@
 // expect: 0
 // expect: lore
 // expect: true
+// expect: 111
+// expect: lxre
+// expect: rxle
 // expect: 101
-// expect: axgir
-// expect: gxair
-// expect: 114
 // expect: 1
 // expect: 255
 import collections::vec;
@@ -43,11 +43,10 @@ i32 main() {
     Vec[u8] none = vec_new[u8]();
     print_i64(str_len(str_from_bytes_vec(&none))); print_nl();
     Vec[u8] word = vec_new[u8]();
-    vec_push[u8](&mut word, 97);
-    vec_push[u8](&mut word, 101);
-    vec_push[u8](&mut word, 103);
-    vec_push[u8](&mut word, 105);
+    vec_push[u8](&mut word, 108);
+    vec_push[u8](&mut word, 111);
     vec_push[u8](&mut word, 114);
+    vec_push[u8](&mut word, 101);
     str ws = str_from_bytes_vec(&word);
     print_str(ws); print_nl();
     print_bool(ws == "lore"); print_nl();

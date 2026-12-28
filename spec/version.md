@@ -109,7 +109,7 @@ Versions use `MAJOR.MINOR.PATCH-mN` for pre-1.0 milestone builds:
   * **Bytecode/IR is version 9** (v8 and older modules are rejected by the
     decoder; the header adds hidden `init_index`/`fini_index`, the global
     table records `type`/`flags`/canonical `init_bits`, `make_global_ref` is
-    appended, hidden `__ag_init`/`__ag_fini` functions carry runtime global
+    appended, hidden `__lore_init`/`__lore_fini` functions carry runtime global
     initialization/cleanup, concurrency `scope_enter`/`scope_exit`/
     `scope_track` and `select_begin`/`select_arm`/`select_run` opcodes and the
     spawn async flag plus generic-handle/ordering builtin imm encoding are

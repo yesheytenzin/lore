@@ -41,7 +41,7 @@ primitives define the cost model.
 * A struct's destructor destroys its own droppable fields through a cleanup
   entry that reads the live `self`, so a field replaced in the body is not
   destroyed twice. Structs without `drop` and enums that own droppable values
-  get a hidden `__ag_drop` function, appended by sema
+  get a hidden `__lore_drop` function, appended by sema
   (`sema_append_drop_glue`) and lowered by `lower_drop_glue`; programs without
   `drop` get none.
 * A `match` whose arms bind droppable payloads owns its scrutinee: it has its
