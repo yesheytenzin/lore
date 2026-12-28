@@ -2798,7 +2798,7 @@ static LangItem *parse_impl_item(Parser *p, int is_pub,
   if (name == NULL) {
     return NULL;
   }
-  if (!match_contextual(p, "for")) {
+  if (!match(p, LANG_TOK_KW_FOR)) {
     parse_error_at(p, peek(p), "E0001", "expected 'for' in impl, found %s",
                    lang_token_kind_name(peek(p)->kind));
     return NULL;

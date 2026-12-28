@@ -1,0 +1,19 @@
+// test: impl Trait for Type parses with `for` as a reserved keyword
+// expect: ok
+trait Named {
+  fn name() -> i32;
+}
+
+struct Point {
+  x: i32,
+}
+
+impl Named for Point {
+  fn name() -> i32 {
+    return 1;
+  }
+}
+
+fn main() -> i32 {
+  return 0;
+}
