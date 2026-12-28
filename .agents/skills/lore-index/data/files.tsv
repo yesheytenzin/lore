@@ -84,6 +84,8 @@ path	area	lines	summary
 .agents/skills/lexer-and-parser/SKILL.md	.agents	53	Lexer and Parser
 .agents/skills/linkers-lto/SKILL.md	.agents	178	Linkers and LTO
 .agents/skills/linkers-lto/references/flags.md	.agents	270	Linker and LTO Flags Reference
+.agents/skills/linus-review/SKILL.md	.agents	598	Linus Torvalds Review Method
+.agents/skills/linus-review/references/kernel-c-style.md	.agents	61	Linux Kernel C Style — Quick Reference
 .agents/skills/linux-perf/SKILL.md	.agents	200	Linux perf
 .agents/skills/linux-perf/references/events.md	.agents	115	Linux perf Events Reference
 .agents/skills/lldb/SKILL.md	.agents	228	LLDB
@@ -131,7 +133,7 @@ path	area	lines	summary
 .github/workflows/ci.yml	.github	157	
 .github/workflows/nightly.yml	.github	110	
 .gitignore	root	25	
-CHANGELOG.md	root	1754	Changelog
+CHANGELOG.md	root	1792	Changelog
 CODE_OF_CONDUCT.md	root	83	Code of Conduct
 CONTRIBUTING.md	root	150	Contributing to Lore
 LICENSE	root	21	
@@ -168,7 +170,7 @@ benchmarks/map/bench.c	benchmarks/map	48	out = 0; return 0;
 benchmarks/map/bench.lore	benchmarks/map	39	
 benchmarks/map/bench.rs	benchmarks/map	37	
 benchmarks/map/expected.txt	benchmarks/map	2	
-benchmarks/realworld/FINDINGS.md	benchmarks/realworld	576	Findings from the real-world programs
+benchmarks/realworld/FINDINGS.md	benchmarks/realworld	589	Findings from the real-world programs
 benchmarks/realworld/README.md	benchmarks/realworld	88	Real-world benchmarks
 benchmarks/realworld/checksum/bench.c	benchmarks/realworld	132	SHA-256 and CRC-32 over a generated buffer. See bench.lore.
 benchmarks/realworld/checksum/bench.go	benchmarks/realworld	141	
@@ -295,9 +297,9 @@ docs/internals/debugging.md	docs/internals	147	Debugging Lore programs and the c
 docs/internals/design-review.md	docs/internals	62	Design review and simplicity guard
 docs/internals/lean-verification.md	docs/internals	201	Lean formal verification and proof-carrying Lore
 docs/internals/lsp.md	docs/internals	38	Internals: `lore lsp`
-docs/internals/memory.md	docs/internals	162	Internals: memory, heap, and layout (M5 + production safety)
+docs/internals/memory.md	docs/internals	176	Internals: memory, heap, and layout (M5 + production safety)
 docs/internals/modules.md	docs/internals	104	Internals: modules, imports, generics, and the standard library
-docs/internals/optimizer.md	docs/internals	461	Lore optimizer and verified check elision
+docs/internals/optimizer.md	docs/internals	471	Lore optimizer and verified check elision
 docs/internals/packages.md	docs/internals	161	Internals: packages, separate compilation, lockfile, vendor, and cache
 docs/internals/pipeline.md	docs/internals	214	Lore M5 compiler pipeline
 docs/internals/platforms.md	docs/internals	85	Supported platforms and build prerequisites
@@ -321,7 +323,7 @@ docs/reference/stdlib/collections/key.md	docs/reference	200	`collections::key`
 docs/reference/stdlib/collections/lockfree.md	docs/reference	196	`collections::lockfree`
 docs/reference/stdlib/collections/map.md	docs/reference	418	`collections::map`
 docs/reference/stdlib/collections/set.md	docs/reference	244	`collections::set`
-docs/reference/stdlib/collections/vec.md	docs/reference	563	`collections::vec`
+docs/reference/stdlib/collections/vec.md	docs/reference	565	`collections::vec`
 docs/reference/stdlib/core.md	docs/reference	135	`core`
 docs/reference/stdlib/index.md	docs/reference	22	Lore standard library reference
 docs/reference/stdlib/io.md	docs/reference	103	`io`
@@ -330,7 +332,7 @@ docs/reference/stdlib/os.md	docs/reference	247	`os`
 docs/reference/stdlib/prelude.md	docs/reference	470	`prelude`
 docs/reference/stdlib/sync.md	docs/reference	68	`sync`
 docs/reference/stdlib/testing.md	docs/reference	110	`testing`
-docs/reference/stdlib/text/string.md	docs/reference	200	`text::string`
+docs/reference/stdlib/text/string.md	docs/reference	202	`text::string`
 docs/reference/stdlib/text/stringbuf.md	docs/reference	314	`text::stringbuf`
 docs/rfcs/0000-template.md	docs/rfcs	41	NNNN: <Title>
 docs/rfcs/0001-ownership-lifetimes-drop.md	docs/rfcs	296	0001: Ownership, Lifetimes, and `Drop`
@@ -612,11 +614,11 @@ spec/compatibility.md	spec	109	Lore M5 — Compatibility, Deprecation, and Migra
 spec/concurrency.md	spec	497	Lore M2 — Concurrency Model
 spec/contracts.md	spec	340	Lore M3 — Contracts, Runtime Checks, and `lore verify`
 spec/diagnostics.md	spec	328	Lore M5 — Diagnostic Registry
-spec/features.toml	spec	3170	Lore M5 feature matrix and conformance-test index.
+spec/features.toml	spec	3175	Lore M5 feature matrix and conformance-test index.
 spec/ffi.md	spec	219	Lore M2 — Foreign Function Interface
 spec/modules.md	spec	157	Lore M5 — Modules and Imports
 spec/packages.md	spec	388	Lore — Packages, Separate Compilation, and Build Cache
-spec/runtime.md	spec	1059	Lore M5 — Native Backend, Runtime ABI, and IR
+spec/runtime.md	spec	1074	Lore M5 — Native Backend, Runtime ABI, and IR
 spec/stdlib.md	spec	229	Lore M5 — Standard Library
 spec/style.md	spec	63	Lore M5 — Canonical Style and Formatter
 spec/tooling.md	spec	408	Lore M5 — Tooling Command Contracts
@@ -626,7 +628,7 @@ src/ast/ast.c	src/ast	74
 src/ast/ast.h	src/ast	1027	
 src/codegen/bc_analysis.c	src/codegen	1064	
 src/codegen/bc_analysis.h	src/codegen	24	
-src/codegen/emit_c.c	src/codegen	5162	
+src/codegen/emit_c.c	src/codegen	5210	
 src/codegen/emit_c.h	src/codegen	41	Optional per-function definition mask for one part of a split program.
 src/codegen/emit_native.c	src/codegen	563	Direct machine-code backend: module setup, the choice of what to emit, and
 src/codegen/emit_native.h	src/codegen	39	The concrete target of this host, or NATIVE_TARGET_HOST when the direct
@@ -669,32 +671,32 @@ src/driver/driver.c	src/driver	5933
 src/driver/driver.h	src/driver	6	
 src/driver/frontend.c	src/driver	736	
 src/driver/frontend.h	src/driver	92	
-src/ir/analyze.c	src/ir	4104	Bounds for bounded compile-time analysis. Functions larger than these get
+src/ir/analyze.c	src/ir	4105	Bounds for bounded compile-time analysis. Functions larger than these get
 src/ir/analyze.h	src/ir	23	Proof bits produced by the range/flow analysis and required by the
 src/ir/builtins.c	src/ir	471	out_kind = TY_CHAN;
 src/ir/builtins.h	src/ir	38	Every builtin whose operand types depend on a concurrency handle's payload
-src/ir/bytecode.c	src/ir	1189	
-src/ir/bytecode.h	src/ir	408	Encoded module layout (all multi-byte values little-endian):
+src/ir/bytecode.c	src/ir	1250	
+src/ir/bytecode.h	src/ir	412	Encoded module layout (all multi-byte values little-endian):
 src/ir/cfg.c	src/ir	3027	------------------------------------------------------------------
 src/ir/cfg.h	src/ir	141	Deterministic CFG/SSA view derived from verified typed bytecode. The view
 src/ir/layout.c	src/ir	526	out = value;
 src/ir/layout.h	src/ir	44	Shared Lore M2 memory layout (LP64 target: 64-bit pointers and 64-bit
-src/ir/lower.c	src/ir	4907	
+src/ir/lower.c	src/ir	4913	
 src/ir/lower.h	src/ir	15	Lower a semantically checked program to typed bytecode. Returns true on
-src/ir/optimize.c	src/ir	4234	
+src/ir/optimize.c	src/ir	4222	
 src/ir/optimize.h	src/ir	60	Check-site accounting for the final bytecode of one function. Elided sites
 src/ir/proof.c	src/ir	726	
 src/ir/proof.h	src/ir	45	Emit a deterministic, machine-readable JSON certificate for a verified
-src/ir/verify.c	src/ir	2904	
+src/ir/verify.c	src/ir	2892	
 src/lexer/lexer.c	src/lexer	1139	
 src/lexer/lexer.h	src/lexer	27	Lex the entire source. On success appends a trailing TK_EOF token (offset ==
 src/lexer/token.h	src/lexer	133	
 src/main.c	src	5	
 src/parser/parser.c	src/parser	4609	
 src/parser/parser.h	src/parser	26	Parse a complete token stream. On success stores an arena-allocated Program
-src/runtime/rt.c	src/runtime	5790	ThreadSanitizer rejects C11 atomic_thread_fence (GCC -Werror=tsan) even
-src/runtime/rt.h	src/runtime	1194	Public runtime ABI (versioned). Generated release programs and the
-src/sema/sema.c	src/sema	25919	
+src/runtime/rt.c	src/runtime	5647	ThreadSanitizer rejects C11 atomic_thread_fence (GCC -Werror=tsan) even
+src/runtime/rt.h	src/runtime	1203	Public runtime ABI (versioned). Generated release programs and the
+src/sema/sema.c	src/sema	25904	
 src/sema/sema.h	src/sema	137	
 src/tools/doc.c	src/tools	1269	
 src/tools/doc.h	src/tools	7	CLI: lore doc [check|build] [--check] [--build] [--json]
@@ -716,7 +718,7 @@ src/tools/testcmd.c	src/tools	1216
 src/tools/testcmd.h	src/tools	7	CLI: lore test [paths...] [-run regex] [--docs] [--json] [--native]
 src/verify/verify.c	src/verify	5728	
 src/verify/verify.h	src/verify	97	
-src/vm/vm.c	src/vm	5962	
+src/vm/vm.c	src/vm	6073	
 src/vm/vm.h	src/vm	47	
 stdlib/README.md	stdlib	73	Lore standard library (`stdlib/`)
 stdlib/collections/arena.lore	stdlib/collections	244	@module collections::arena
@@ -725,7 +727,7 @@ stdlib/collections/key.lore	stdlib/collections	502	@module collections::key
 stdlib/collections/lockfree.lore	stdlib/collections	335	@module collections::lockfree
 stdlib/collections/map.lore	stdlib/collections	568	@module collections::map
 stdlib/collections/set.lore	stdlib/collections	288	@module collections::set
-stdlib/collections/vec.lore	stdlib/collections	832	@module collections::vec
+stdlib/collections/vec.lore	stdlib/collections	842	@module collections::vec
 stdlib/core/mod.lore	stdlib/core	165	@module core
 stdlib/io/mod.lore	stdlib/io	114	@module io
 stdlib/math/mod.lore	stdlib/math	455	@module math
@@ -733,7 +735,7 @@ stdlib/os/mod.lore	stdlib/os	270	@module os
 stdlib/prelude.lore	stdlib	688	@module prelude
 stdlib/sync.lore	stdlib	62	@module sync
 stdlib/testing/mod.lore	stdlib/testing	113	@module testing
-stdlib/text/string.lore	stdlib/text	379	@module text::string
+stdlib/text/string.lore	stdlib/text	392	@module text::string
 stdlib/text/stringbuf.lore	stdlib/text	383	@module text::stringbuf
 tests/agent/run_agent_tests.py	tests/agent	251	Deterministic agent-ergonomics evaluation harness (offline, no LLM calls).
 tests/bootstrap/cases/bad_arg_type.lore	tests/bootstrap	7	bootstrap-expect-error: E0306
@@ -1547,6 +1549,7 @@ tests/conformance/diagnostics/support/privacy_api.lore	tests/conformance	36	Supp
 tests/conformance/errors/thread_exception_join.lore	tests/conformance	33	test: child thread and async task exceptions propagate deterministically through join and await
 tests/conformance/errors/thread_exception_scope.lore	tests/conformance	21	test: scoped spawned thread exceptions propagate at scope exit to enclosing catch
 tests/conformance/errors/throw_frame_scope.lore	tests/conformance	23	test: exception frame tracking applies only to functions that can throw
+tests/conformance/errors/throw_method_call.lore	tests/conformance	28	test: throwing method calls propagate exceptions and get exception checks in callers
 tests/conformance/errors/throw_return_in_try.lore	tests/conformance	17	test: return inside try bypasses catch and runs ensures/drop cleanup
 tests/conformance/errors/throw_skips_ensures.lore	tests/conformance	17	test: ensures clauses are skipped when a function exits by throw
 tests/conformance/errors/throw_try.lore	tests/conformance	83	test: typed throw/try/catch propagation, cleanup order, loops, nesting, and ? interaction
@@ -1609,6 +1612,8 @@ tests/conformance/memory/array_element_borrow.lore	tests/conformance	31	test: lo
 tests/conformance/memory/array_element_borrow_ref.lore	tests/conformance	26	test: local array element borrows can initialize reference locals and borrow temporary array elements
 tests/conformance/memory/borrows.lore	tests/conformance	64	test: borrows
 tests/conformance/memory/buf_free_idempotent.lore	tests/conformance	25	test: buf_free is idempotent and aliases observe an empty reusable buffer
+tests/conformance/memory/compact_u8_mut_ref_promotion.lore	tests/conformance	52	test: mutable references promote compact u8/i8 buffers without losing values
+tests/conformance/memory/compact_u8_shared_refs.lore	tests/conformance	81	test: shared references to compact u8/i8 slots use stable shadow cells
 tests/conformance/memory/defer_drop_order.lore	tests/conformance	34	test: defer and destructor cleanup execute interleaved in reverse registration order
 tests/conformance/memory/defer_index_paths.lore	tests/conformance	17	test: defer observes literal array index paths precisely for reference storage
 tests/conformance/memory/defer_outer_drop_order.lore	tests/conformance	30	test: defer referencing a drop-managed outer value runs before its automatic destructor in LIFO order
@@ -1744,6 +1749,7 @@ tests/conformance/runtime/trap_array_element_borrow_oob.lore	tests/conformance	1
 tests/conformance/runtime/trap_array_oob.lore	tests/conformance	8	test: array index out of bounds trap
 tests/conformance/runtime/trap_assert.lore	tests/conformance	7	test: assertion failed trap
 tests/conformance/runtime/trap_call_depth.lore	tests/conformance	15	test: trap_call_depth
+tests/conformance/runtime/trap_compact_reserve_overflow.lore	tests/conformance	10	test: compact u8 reserve rejects out-of-range capacity with R0013
 tests/conformance/runtime/trap_defer_abort.lore	tests/conformance	11	test: a trap in normal code aborts without running registered defers
 tests/conformance/runtime/trap_defer_body.lore	tests/conformance	13	test: a trap in a defer body skips remaining deferred actions
 tests/conformance/runtime/trap_div_min_neg_one.lore	tests/conformance	9	test: trap_div_min_neg_one
@@ -1774,6 +1780,7 @@ tests/conformance/runtime/trap_slot_len_negative.lore	tests/conformance	11	test:
 tests/conformance/runtime/trap_slot_len_oob.lore	tests/conformance	12	test: slot_load_len past its explicit length traps R0010
 tests/conformance/runtime/trap_span_match.lore	tests/conformance	19	test: trap_span_match
 tests/conformance/runtime/trap_span_nested.lore	tests/conformance	16	test: trap_span_nested
+tests/conformance/runtime/trap_str_digit_oob.lore	tests/conformance	8	test: str_digit traps R0006 for a digit outside 0..9
 tests/conformance/runtime/trap_string_index_empty.lore	tests/conformance	7	test: empty string index trap
 tests/conformance/runtime/trap_string_index_negative.lore	tests/conformance	7	test: string index negative trap
 tests/conformance/runtime/trap_string_index_oob.lore	tests/conformance	7	test: string index out of bounds trap (index == length)
@@ -1856,6 +1863,7 @@ tests/conformance/stdlib/os_exit.lore	tests/conformance	11	test: os_exit termina
 tests/conformance/stdlib/os_list_dir.lore	tests/conformance	32	test: directory listing yields newline-separated entry names
 tests/conformance/stdlib/string_buf.lore	tests/conformance	43	test: text::string StringBuf builder and long result
 tests/conformance/stdlib/string_bytes.lore	tests/conformance	64	test: text::string bytes to text helpers
+tests/conformance/stdlib/string_digit.lore	tests/conformance	14	test: str_digit formats 0, 9, and every decimal digit
 tests/conformance/stdlib/string_math.lore	tests/conformance	22	test: stdlib text::string and math
 tests/conformance/stdlib/vec.lore	tests/conformance	22	test: stdlib collections::vec
 tests/conformance/stdlib/vec_fast_access.lore	tests/conformance	18	test: Vec fast read helpers preserve None/fallback and trapping bounds
@@ -1993,7 +2001,7 @@ tests/platform/run_platform_tests.sh	tests/platform	99	Platform matrix/toolchain
 tests/properties/gen.py	tests/properties	102	Typed-by-construction random Lore program generator for M2 property tests.
 tests/properties/run-properties.sh	tests/properties	51	Deterministic property tests: generator -> reference vs VM vs native.
 tests/release/run_release_tests.sh	tests/release	213	Release engineering tests: reproducible tarball/SBOM/provenance, checksums,
-tests/run-tests.sh	tests	823	Deterministic conformance test runner for Lore M0.
+tests/run-tests.sh	tests	942	Deterministic conformance test runner for Lore M0.
 tests/security/harness.c	tests/security	64	Security harness: decode/verify untrusted bytecode bytes and report whether
 tests/security/run-security-tests.sh	tests/security	17	Security regression suite. Usage: run-security-tests.sh <lore> [harness]
 tests/security/run_security_tests.py	tests/security	359	Adversarial/security regression suite for Lore M4.
@@ -2008,8 +2016,9 @@ tests/tools/run_pkg_cache_tests.py	tests/tools	401	Package manager, manifest/loc
 tests/tools/run_pkg_lto_tests.py	tests/tools	315	Cross-package/module LTO tests: multi-unit package builds, deterministic
 tests/tools/run_pkg_phase3_tests.py	tests/tools	1003	Phase 3 package artifacts, parallel/incremental builds, monomorphization
 tests/tools/run_pkg_registry_tests.py	tests/tools	504	Hosted registry protocol tests: strict index metadata, cache integrity,
-tests/tools/run_tool_tests.sh	tests/tools	2022	Tool/CLI contract tests: CLI flags/help/JSON/colors, fmt, lint, doc, test
+tests/tools/run_tool_tests.sh	tests/tools	2064	Tool/CLI contract tests: CLI flags/help/JSON/colors, fmt, lint, doc, test
 tests/unit/test_core.c	tests/unit	4729	
+tests/unit/test_core_fixes.c	tests/unit	408	Regression tests for core review fixes. Compiled into the unit-test binary;
 tests/unit/test_verify.c	tests/unit	537	
 tests/verify/run-verify-tests.sh	tests/verify	8	Run lore verify contract annotation, soundness, solver, cache, and CLI tests.
 tests/verify/run_verify_tests.py	tests/verify	382	Verify-gate tests: contract annotations, soundness mutations, cache,

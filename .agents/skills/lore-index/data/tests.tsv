@@ -846,6 +846,7 @@ tests/conformance	tests/conformance/diagnostics/support/privacy_api.lore	Support
 tests/conformance	tests/conformance/errors/thread_exception_join.lore	expect: start; expect: caught 42
 tests/conformance	tests/conformance/errors/thread_exception_scope.lore	expect: body; expect: caught scope boom
 tests/conformance	tests/conformance/errors/throw_frame_scope.lore	expect: 42
+tests/conformance	tests/conformance/errors/throw_method_call.lore	expect: 41; expect: caught method-boom
 tests/conformance	tests/conformance/errors/throw_return_in_try.lore	expect: drop 5; expect: 5
 tests/conformance	tests/conformance/errors/throw_skips_ensures.lore	expect: caught 1
 tests/conformance	tests/conformance/errors/throw_try.lore	expect: before; expect: normal 0
@@ -908,6 +909,8 @@ tests/conformance	tests/conformance/memory/array_element_borrow.lore	expect: 4; 
 tests/conformance	tests/conformance/memory/array_element_borrow_ref.lore	expect: 5; expect: 1
 tests/conformance	tests/conformance/memory/borrows.lore	expect: 2; expect: 15
 tests/conformance	tests/conformance/memory/buf_free_idempotent.lore	expect: 42; expect: true
+tests/conformance	tests/conformance/memory/compact_u8_mut_ref_promotion.lore	expect: 3 45 45 45 99; expect: 77 76
+tests/conformance	tests/conformance/memory/compact_u8_shared_refs.lore	expect: 10 14 205 207 200 57 16; expect: 122 -5 27 -100
 tests/conformance	tests/conformance/memory/defer_drop_order.lore	expect: body drop2 D2 D1 drop1; expect: breakDef drop3
 tests/conformance	tests/conformance/memory/defer_index_paths.lore	expect: 3 3 9; expect: 1 1
 tests/conformance	tests/conformance/memory/defer_outer_drop_order.lore	expect: body c=3 3 D2 2 D1 1
@@ -1043,6 +1046,7 @@ tests/conformance	tests/conformance/runtime/trap_array_element_borrow_oob.lore	t
 tests/conformance	tests/conformance/runtime/trap_array_oob.lore	test: array index out of bounds trap
 tests/conformance	tests/conformance/runtime/trap_assert.lore	test: assertion failed trap
 tests/conformance	tests/conformance/runtime/trap_call_depth.lore	expect: start
+tests/conformance	tests/conformance/runtime/trap_compact_reserve_overflow.lore	test: compact u8 reserve rejects out-of-range capacity with R0013
 tests/conformance	tests/conformance/runtime/trap_defer_abort.lore	expect: before
 tests/conformance	tests/conformance/runtime/trap_defer_body.lore	expect: body; expect: never1
 tests/conformance	tests/conformance/runtime/trap_div_min_neg_one.lore	test: trap_div_min_neg_one
@@ -1073,6 +1077,7 @@ tests/conformance	tests/conformance/runtime/trap_slot_len_negative.lore	test: sl
 tests/conformance	tests/conformance/runtime/trap_slot_len_oob.lore	test: slot_load_len past its explicit length traps R0010
 tests/conformance	tests/conformance/runtime/trap_span_match.lore	test: trap_span_match
 tests/conformance	tests/conformance/runtime/trap_span_nested.lore	test: trap_span_nested
+tests/conformance	tests/conformance/runtime/trap_str_digit_oob.lore	test: str_digit traps R0006 for a digit outside 0..9
 tests/conformance	tests/conformance/runtime/trap_string_index_empty.lore	test: empty string index trap
 tests/conformance	tests/conformance/runtime/trap_string_index_negative.lore	test: string index negative trap
 tests/conformance	tests/conformance/runtime/trap_string_index_oob.lore	test: string index out of bounds trap (index == length)
@@ -1155,6 +1160,7 @@ tests/conformance	tests/conformance/stdlib/os_exit.lore	expect: bye
 tests/conformance	tests/conformance/stdlib/os_list_dir.lore	expect: true; expect: true
 tests/conformance	tests/conformance/stdlib/string_buf.lore	expect: true; expect: 9
 tests/conformance	tests/conformance/stdlib/string_bytes.lore	expect: 5; expect: 72
+tests/conformance	tests/conformance/stdlib/string_digit.lore	expect: 0; expect: 9
 tests/conformance	tests/conformance/stdlib/string_math.lore	expect: true; expect: ababab
 tests/conformance	tests/conformance/stdlib/vec.lore	expect: 45; expect: 9
 tests/conformance	tests/conformance/stdlib/vec_fast_access.lore	expect: 22 -1 -1 11
@@ -1223,4 +1229,5 @@ tests/conformance	tests/conformance/types/string_max.lore	expect: ok
 tests/conformance	tests/conformance/types/structs.lore	expect: 40; expect: 12
 tests/conformance	tests/conformance/types/unary.lore	expect: -1; expect: 1
 tests/unit	tests/unit/test_core.c	
+tests/unit	tests/unit/test_core_fixes.c	
 tests/unit	tests/unit/test_verify.c	
