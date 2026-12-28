@@ -18,9 +18,9 @@ step() {
 
 step "python syntax check"
 "$PYTHON" -m py_compile scripts/spec-check.py scripts/run_conformance.py \
-  benchmarks/scale/gen.py benchmarks/harness/bbench.py \
+  scripts/release.py benchmarks/scale/gen.py benchmarks/harness/bbench.py \
   benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
-  tests/lsp/test_lsp.py
+  tests/lsp/test_lsp.py tests/release/test_release.py
 
 step "build"
 make -s all
@@ -193,6 +193,10 @@ step "benchmark harness + scale + stdlib + LSP self-tests"
 
 step "native build integration tests"
 tests/build/run_build_tests.sh
+
+step "release tooling self-test"
+"$PYTHON" scripts/release.py self-test
+"$PYTHON" tests/release/test_release.py
 
 step "scale generator determinism"
 rm -rf build/gate-corpus-a build/gate-corpus-b

@@ -1,4 +1,5 @@
 /build/
+/dist/
 .lang/
 benchmarks/scale/out/
 benchmarks/results/local/

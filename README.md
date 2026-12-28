@@ -75,9 +75,10 @@ documented honestly in the Status section.
   scripts/
     spec-check.py          spec/grammar/features/diagnostics/budgets lockstep
     run_conformance.py     runs conformance directives through the CLI
-    gate.sh                definition-of-done gate (11 steps)
+    release.sh / release.py deterministic release bundle + SBOM + signing
+    gate.sh                definition-of-done gate (12 steps)
   docs/                    query-engine.md, store.md, backend-elf.md, build.md,
-                           lsp.md
+                           lsp.md, releases.md, scale.md, stdlib.md
   build/, .lang/           generated (git-ignored)
 ```
 
@@ -88,7 +89,8 @@ make                                # build build/lang + all unit test binaries
 make unit                           # query/frontend/store/driver/vm/ir/verify/tools/pkg/ownership
 make spec-check                     # spec/features/diagnostics/budgets lockstep
 make conformance                    # tests/conformance via check/run/lint
-make python-tests                   # bbench + bench_gate + LSP self-tests
+make python-tests                   # bbench + bench_gate + LSP + release tests
+make release-test                   # release tool self-test + unit tests
 make build-tests                    # IR/C/native build integration tests
 make elf-test                       # freestanding ELF backend test
 make gate                           # full definition-of-done gate
@@ -154,7 +156,8 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] 35 reserved keywords; primitive type names (`i32`, `str`, ...) are prelude type identifiers; `as` casts and `unchecked "reason" { ... }` blocks run on VM + native build
 - [x] `lang doc` (doc-comment check + Markdown), `lang audit` (unchecked/extern/raw-ptr/waiver scan), `lang bench` (scale gate)
 - [x] compile-scale gate (`benchmarks/scale/scale_gate.py`): cold/warm/leaf-edit check receipts, quick/standard/full modes
-- [x] `make gate` running all of the above (11 steps)
+- [x] `make gate` running all of the above (12 steps)
+- [x] release tooling (`scripts/release.sh`): deterministic source/binary tarballs, SPDX + CycloneDX SBOMs, provenance, `SHA256SUMS`, optional minisign/GPG signing, offline self-test; `SECURITY.md` + `docs/releases.md`
 - [ ] LLVM release backend + PGO/BOLT, TPDE-style fast baseline backend; full runtime benchmark corpus vs Rust/C
 - [ ] 100M-LOC scale run on 64+ cores (script supports `--full`; not run in CI); concurrency/async runtime + TSan suite
 - [x] `lang check` single-file import resolution/linking (`E0340`/`E0341`, imported modules checked)

@@ -6,6 +6,7 @@
 #   make spec-check      validate spec/grammar/features/diagnostics/budgets
 #   make conformance     run tests/conformance/*.lore via `lang check/run/lint`
 #   make python-tests    bbench + bench_gate + LSP self-tests
+#   make release-test    release tooling self-test + unit tests (offline)
 #   make build-tests     IR/C native build integration tests
 #   make elf-test        freestanding ELF backend test (hello <= 4 KiB)
 #   make bench-smoke     generated-corpus determinism + timed receipt smoke
@@ -74,8 +75,8 @@ DEPS := $(DEPS:.o=.d)
 COMPILE = $(CC) $(CPPFLAGS) $(CFLAGS) $(PROJECT_CFLAGS) $(THREAD_FLAGS) -MMD -MP -c
 LINK = $(CC) $(CFLAGS) $(THREAD_FLAGS) $(LDFLAGS)
 
-.PHONY: all unit spec-check conformance python-tests build-tests elf-test gate \
-	bench-smoke clean help
+.PHONY: all unit spec-check conformance python-tests release-test \
+	build-tests elf-test gate bench-smoke clean help
 
 all: $(BIN) $(ALL_BINS)
 
@@ -155,15 +156,22 @@ conformance: $(BIN)
 
 python-tests:
 	"$(PYTHON)" -m py_compile scripts/spec-check.py scripts/run_conformance.py \
-		benchmarks/scale/gen.py benchmarks/scale/scale_gate.py \
+		scripts/release.py benchmarks/scale/gen.py benchmarks/scale/scale_gate.py \
 		benchmarks/scale/test_scale_gate.py benchmarks/harness/bbench.py \
 		benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
-		tests/stdlib/test_stdlib.py tests/lsp/test_lsp.py
+		tests/stdlib/test_stdlib.py tests/lsp/test_lsp.py \
+		tests/release/test_release.py
 	"$(PYTHON)" benchmarks/harness/bbench.py self-test
 	"$(PYTHON)" benchmarks/harness/test_bench_gate.py
 	"$(PYTHON)" benchmarks/scale/test_scale_gate.py
 	"$(PYTHON)" tests/stdlib/test_stdlib.py
 	"$(PYTHON)" tests/lsp/test_lsp.py
+	"$(PYTHON)" tests/release/test_release.py
+
+release-test:
+	"$(PYTHON)" -m py_compile scripts/release.py tests/release/test_release.py
+	"$(PYTHON)" scripts/release.py self-test
+	"$(PYTHON)" tests/release/test_release.py
 
 build-tests: $(BIN)
 	tests/build/run_build_tests.sh
