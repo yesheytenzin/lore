@@ -1,0 +1,52 @@
+// test: mutable references promote compact u8/i8 buffers without losing values
+// expect: 3 45 45 45 99
+// expect: 77 76
+import collections::vec;
+
+void set_u8(&mut u8 x, u8 val) {
+    *x = val;
+}
+
+void set_i8(&mut i8 x, i8 val) {
+    *x = val;
+}
+
+i32 sum2(&u8 a, &u8 b) {
+    return (*a as i32) + (*b as i32);
+}
+
+i32 main() {
+    Vec[u8] v = vec_new[u8]();
+    vec_push[u8](&mut v, 1);
+    vec_push[u8](&mut v, 2);
+    vec_push[u8](&mut v, 3);
+    // Shared refs allocate shadows on the compact buffer.
+    print_i32(sum2(vec_at[u8](&v, 0), vec_at[u8](&v, 1)));
+    print_str(" ");
+    // A mutable ref promotes the whole buffer to tagged Value slots.
+    set_u8(vec_at_mut[u8](&mut v, 1), 44);
+    print_i32(sum2(vec_at[u8](&v, 0), vec_at[u8](&v, 1)));
+    print_str(" ");
+    &[u8] view = &v[..];
+    print_i32(view[0] as i32 + view[1] as i32);
+    print_str(" ");
+    print_i32(sum2(&view[0], &view[1]));
+    print_str(" ");
+    vec_set[u8](&mut v, 2, 99);
+    print_u8(*vec_at[u8](&v, 2));
+    print_nl();
+    vec_free[u8](&mut v);
+
+    Vec[i8] w = vec_new[i8]();
+    vec_push[i8](&mut w, -1);
+    vec_push[i8](&mut w, -2);
+    set_i8(vec_at_mut[i8](&mut w, 0), 77);
+    print_i8(*vec_at[i8](&w, 0));
+    print_str(" ");
+    set_i8(vec_at_mut[i8](&mut w, 1), 1);
+    print_i32((*vec_at[i8](&w, 0) as i32) -
+              (*vec_at[i8](&w, 1) as i32));
+    print_nl();
+    vec_free[i8](&mut w);
+    return 0;
+}
