@@ -44,14 +44,16 @@ What still limits ordinary programs most, in order:
    arithmetic overflow on field-derived lengths, bounds across repeated field
    `Vec.len` loads, capacity/length tests on push/pop, element stride, and the
    VM's tagged slot width remain (30).
-3. Some conservative restrictions remain (9, 10): non-Copy temporary borrows
-   of local fixed-array elements (`&a[i]`) are still `E0405` (temporary
-   field/index places are accepted), moving nested fields (`o.i.x` out as a
-   value) remains `E0407` (nested assignment/compound update are accepted),
-   and reference values observed by `defer` must target locals declared before
-   the defer statement or external/parameter storage (`E0408` otherwise),
-   with observed paths deeper than eight fields or through an index coalescing
-   to the containing path.
+Sound ownership restrictions remain by design (9, 10): moving a non-Copy field
+through a reference/global/non-local root is `E0407` and out of a
+destructor-managed aggregate is `E0349` (direct/nested local field moves are
+accepted), reference-typed fixed-array elements and global-array elements are
+`E0405`, deferred bodies must still observe references targeting locals
+declared before the defer or external/parameter storage (`E0408` otherwise),
+and a dynamic fixed-array index observed by a deferred body conservatively
+overlaps every element at that level (literal indexes are exact; field/index
+paths are tracked up to 64 segments, with deeper paths protecting their
+prefix).
 
 ## Fixed on this branch
 
@@ -84,7 +86,10 @@ Each has a regression test.
 | Generic constructors and calls needed explicit type arguments (item 11) | `E0342` | context/argument inference for omitted type arguments (`Result::Ok(1)`, `vec_push(&mut v, 1)`, `vec_new()`) | `semantics/generic_inference.lore` |
 | Nested field assignment/compound update required a direct `&mut` borrow | rejected/needed workaround | `o.i.x = v`, `o.i.x += v` through locals, `&mut` refs, globals, and non-Copy fields write back once with single destruction across VM/C/LLVM/native/reference | `memory/nested_field_assignment.lore` |
 | Temporary borrows accepted only Copy values (item 9) | `E0405` | non-Copy call/method/struct-literal/enum-variant, parenthesized, match-result, and nested field/index temporaries are materialized, borrowed, mutated through `&mut`, bounds-checked, and destroyed at full-expression end (traps skip cleanup) | `memory/temp_borrow_noncopy.lore`, `memory/temp_borrow_extended.lore`, `memory/temp_borrow_index.lore`, `runtime/trap_temp_borrow_index_oob.lore` |
+| Local fixed-array elements could not be borrowed (`&a[i]`/`&mut a[i]`) | `E0405` | local, field, and reference-rooted fixed-array element borrows with `R0010` bounds traps, root borrow conflict tracking, reference-local init, and temporary array cleanup/mutation; reference-typed and global array elements stay `E0405` | `memory/array_element_borrow.lore`, `memory/array_element_borrow_ref.lore`, `runtime/trap_array_element_borrow_oob.lore`, `diagnostics/e0402_array_element_borrow_conflict.lore`, `diagnostics/e0405_array_ref_element.lore`, `diagnostics/e0405_global_array_element.lore` |
+| Nested fields could not be moved out by value (`o.m.inner`) | `E0407` | direct-local nested field moves track nested move paths across snapshots/control flow, keep disjoint siblings usable/borrowable, clear moved paths recursively on reassignment, and clear the moved source subobject so no double drop occurs across VM/C/LLVM/native NIR/reference; moves through references/globals and out of drop-managed aggregates keep `E0407`/`E0349` | `memory/nested_field_move.lore`, `memory/nested_field_move_cleanup.lore`, `diagnostics/e0401_nested_field_use_after.lore`, `diagnostics/e0349_nested_field_move_drop.lore`, `diagnostics/e0407_nested_field_through_ref.lore`, `diagnostics/e0407_nested_field_global.lore` |
 | `defer` could not reference non-Copy outer values (item 10) | `E0357` | read/borrow/mutate/overwrite/move non-Copy outer values including reference-containing aggregates whose references outlive the defer (unsound references `E0408`), precise observed field/index paths so disjoint moves/mutations are allowed while overlapping moves stay `E0357`, LIFO destructor interleaving and drop-flag clearing on moves | `memory/defer_outer_vec.lore`, `memory/defer_outer_drop_order.lore`, `memory/defer_outer_move.lore`, `memory/defer_outer_mutate.lore`, `memory/defer_ref_aggregate.lore`, `memory/defer_path_precision.lore` |
+| `defer` paths coalesced after eight fields or at any index | disjoint deep/sibling paths or elements were treated as overlapping | observed paths track field and index segments up to 64 levels, constant literal indexes are exact, dynamic indexes conservatively overlap all elements at that level, and reference-store overlap uses the same rules | `memory/defer_path_deep.lore`, `memory/defer_index_paths.lore`, `diagnostics/e0357_defer_deep_field_move.lore`, `diagnostics/e0408_defer_index_unknown.lore` |
 | All modules shared one namespace, including private helpers (item 18) | `E0302` for same-named private declarations in different modules | non-`pub` declarations are independently scoped per module; `pub` keeps the shared namespace; own-private lookup precedes visible `pub`/prelude/builtins | `modules/private_helpers.lore` |
 | No view of part of a `Vec` (item 15) | functions took the vector plus start and end; slices existed only for arrays | `&v[..]`/`&mut v[..]` and `&v[lo..hi]`/`&mut v[lo..hi]` return checked `&[T]`/`&mut [T]` views over the vector's live slots, with open ranges and borrow checking | `memory/vec_slices.lore`, `memory/vec_slice_trap_*.lore`, `diagnostics/*vec_slice*.lore` |
 | Recursive enums could only be consumed by value (item 6) | `match (e)` on `&E` was `E0326`, `match (*e)` was `E0407` | reference matches read the enum where it lives; Copy payloads bind by copied value, other payloads bind as arm-scoped `&P` views, so a recursive enum is walked repeatedly | `memory/match_reference_walk.lore`, `memory/match_reference_payloads.lore` |
@@ -181,15 +186,34 @@ remain move-only.
 **9. A temporary cannot be borrowed** — **fixed** for Copy and non-Copy call,
 method, struct-literal, enum-variant, parenthesized, and match-result
 temporaries, plus nested field/index places of temporaries (for example
-`&mk().f`, `&mk().inner.f`, and `&mut mk().a[i]`), including `rd(&mk())`
+`&mk().f`, `&mk().inner.f`, and `&mut mk().a[i]`), and for local/field/reference
+fixed-array elements (`&a[i]`/`&mut a[i]`, with `R0010` bounds checks and root
+borrow tracking; reference-typed elements and global-array elements stay
+`E0405`), including `rd(&mk())`
 (`tests/conformance/semantics/temp_borrow.lore`,
 `tests/conformance/memory/temp_borrow_noncopy.lore`,
 `temp_borrow_extended.lore`, `temp_borrow_index.lore`,
-`runtime/trap_temp_borrow_index_oob.lore`). A borrowed non-Copy temporary lives
-through the enclosing call/statement, can be mutated in place through `&mut`
-nested places, traps `R0010` on an out-of-bounds index borrow, and is
+`array_element_borrow.lore`, `array_element_borrow_ref.lore`,
+`runtime/trap_temp_borrow_index_oob.lore`,
+`runtime/trap_array_element_borrow_oob.lore`). A borrowed non-Copy temporary
+lives through the enclosing call/statement, can be mutated in place through
+`&mut` nested places, traps `R0010` on an out-of-bounds index borrow, and is
 destroyed at the end of the full expression in reverse creation order,
 including `?`/exception cleanup while traps skip destructors.
+
+**Nested field moves** — **fixed** for nested non-Copy field paths rooted at a
+direct local aggregate (`o.m.inner`, reassignment, sibling reads/moves/borrows,
+and cleanup-bearing fields): sema records nested move paths in snapshots and
+control-flow merges, lowering clears the exact moved subobject recursively and
+VM zero values are typed zero aggregates so no double drop occurs; VM/C/LLVM/
+native NIR and the reference interpreter agree. Moves through references,
+globals, or other non-local roots stay `E0407` and moving fields out of
+destructor-managed aggregates stays `E0349`
+(`tests/conformance/memory/nested_field_move.lore`,
+`nested_field_move_cleanup.lore`, `diagnostics/e0401_nested_field_use_after.lore`,
+`diagnostics/e0349_nested_field_move_drop.lore`,
+`diagnostics/e0407_nested_field_through_ref.lore`,
+`diagnostics/e0407_nested_field_global.lore`).
 
 **10. `defer vec_free[i64](&mut v);` is `E0357`** — **fixed**. Deferred bodies
 may read, borrow, mutate, overwrite, or move non-Copy outer values, while LIFO
@@ -200,11 +224,19 @@ drop flag (`tests/conformance/memory/defer_outer_vec.lore`,
 allowed when their observed references point to storage declared before the
 defer (or parameters/external storage) so they outlive deferred execution;
 local/temporary references stored into observed values unsoundly are `E0408`.
-Observed field/index paths are tracked precisely: later moves overlapping an
-observed path are `E0357`, while moves/mutations of disjoint fields are
-allowed (`tests/conformance/memory/defer_ref_aggregate.lore`,
-`defer_path_precision.lore`, `diagnostics/e0408_defer_ref_reassign.lore`,
-`diagnostics/e0357_defer_nested_field_move.lore`).
+Observed field/index paths are tracked precisely: field paths deeper than
+eight levels and fixed-array index segments are recorded (constant literal
+indexes exactly; dynamic indexes conservatively overlap every element at that
+level, and paths deeper than 64 segments keep their protected prefix). Later
+moves overlapping an observed path are `E0357`, while moves/mutations of
+disjoint fields or provably distinct constant indexes are allowed, and
+reference-store checks use the same overlap
+(`tests/conformance/memory/defer_ref_aggregate.lore`,
+`defer_path_precision.lore`, `defer_path_deep.lore`, `defer_index_paths.lore`,
+`diagnostics/e0408_defer_ref_reassign.lore`,
+`diagnostics/e0357_defer_nested_field_move.lore`,
+`diagnostics/e0357_defer_deep_field_move.lore`,
+`diagnostics/e0408_defer_index_unknown.lore`).
 
 ## Types and expressions
 

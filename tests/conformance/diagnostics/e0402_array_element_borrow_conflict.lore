@@ -1,0 +1,8 @@
+// test: mutable array element borrows of the same array conflict in one call
+// expect-error: E0402
+void mut2(&mut i64 a, &mut i64 b) { *a = 1; *b = 2; }
+i32 main() {
+    i64[2] x = [1, 2];
+    mut2(&mut x[0], &mut x[1]);
+    return 0;
+}

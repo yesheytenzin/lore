@@ -117,7 +117,10 @@ forms are:
      value of a drop-managed final field is destroyed exactly once, and the new
      value is written back through the chain (through a hidden `&mut` place for
      a nested non-variable base). Moving or assigning a non-Copy final field
-     transfers ownership without double destruction; a global nested field
+     transfers ownership without double destruction; assigning a field clears
+     that field's moved state recursively (including any nested child paths
+     below it) while leaving moved siblings/ancestors intact, so a moved nested
+     field can be moved again after reinitialization. A global nested field
      write loads and writes back the global struct atomically under its lock.
      Storing a reference-containing RHS through a reference-typed base or into
      an outer binding is `E0408` (§07.2); `&mut` fields consume capabilities.
@@ -742,13 +745,22 @@ are required (a local declaration directly as the defer body is `E0204`).
     temporaries or to locals declared at/after the defer statement, or
     otherwise unknown local-origin references, are rejected with `E0408` at
     the reference or assignment site. A deferred body records the precise
-    observed outer paths (root local plus field-index prefixes up to depth 8;
-    an index observes its containing base path). Later whole-value or
-    overlapping field moves of an observed path in the same lexical scope
-    (normal code or another deferred body) are `E0357` at the move, while
-    mutations and moves of disjoint fields remain allowed. Assignments that
-    reinitialize a live binding remain allowed when any resulting stored
-    references satisfy the lifetime rule above (otherwise `E0408`).
+    observed outer paths: root local plus field segments and fixed-array index
+    segments, up to 64 segments per path (a deeper path keeps the prefix it
+    reached, protecting that subobject as a whole). Constant literal indexes
+    are tracked exactly, so observing `arr[0]` does not protect `arr[1]`; a
+    non-constant index is conservative and overlaps every index at that level.
+    Later whole-value or overlapping field/index moves of an observed path in
+    the same lexical scope (normal code or another deferred body) are `E0357`
+    at the move, while mutations and moves of disjoint fields or provably
+    distinct constant indexes remain allowed. Assignments that reinitialize a
+    live binding remain allowed when any resulting stored references satisfy
+    the lifetime rule above (otherwise `E0408`); storing a local reference
+    into a provably unobserved element (such as `arr[1]` while only `arr[0]` is
+    observed) uses the same path-overlap rule, while an unknown index
+    conservatively overlaps. Defer path segments form a sound conservative
+    bound: dynamic index and deeper-than-64 prefixes are intentionally treated
+    as their immediate containing path rather than guessed.
   * All other type, name-resolution, borrow, and expression rules of ordinary
     statements apply when the deferred body is checked at its source position
     (`E0301`, `E0302`, `E0304`, `E0314`, `E0333` if it contains a contract

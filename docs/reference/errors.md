@@ -2257,19 +2257,22 @@ Expected output:
 **Base message:** `invalid borrow target`
 
 **Meaning:** the operand of `&`/`&mut` is not a local variable identifier, a
-field path rooted at a local/reference/call-returned reference, or a temporary
-place (a call, method call, struct literal, enum variant constructor, match
-expression result, parenthesized allowed place, or nested field/index path of
-such a temporary) of a non-reference non-void non-slice non-array type; the
-target variable itself has a reference type; the temporary result is `void`,
-a reference, or a whole array/reference/slice field; or the target is a
-constant, a reference global, a global already statically aliased by a
-reference global, or any global in a program containing `spawn`.
-Parenthesized places such as `&(a)` and nested temporary places such as
-`&made().field` or `&made().a[i]` are accepted; a literal such as `&1` is not.
-In single-threaded programs `&g`/`&mut g` may temporarily borrow a mutable
-non-reference global (§06.14). Reported at the `&` token (unresolved names use
-`E0301`/`E0316`). Spec: §04.5, §07.2, §06.14.
+field path rooted at a local/reference/call-returned reference, a local
+fixed-array element (`a[i]` / `s.h[i]` including array fields and through a
+reference), or a temporary place (a call, method call, struct literal, enum
+variant constructor, match expression result, parenthesized allowed place, or
+nested field/index path of such a temporary) of a non-reference non-void
+non-slice non-array type; the target variable itself has a reference type; a
+fixed-array element is itself a reference (`&&T`) or belongs to a global
+array; the temporary result is `void`, a reference, or a whole
+array/reference/slice field; or the target is a constant, a reference global,
+a global already statically aliased by a reference global, or any global in a
+program containing `spawn`. Parenthesized places such as `&(a)`, local
+fixed-array elements such as `&a[i]`/`&mut a[i]`, and nested temporary places
+such as `&made().field` or `&made().a[i]` are accepted; a literal such as `&1`
+is not. In single-threaded programs `&g`/`&mut g` may temporarily borrow a
+mutable non-reference global (§06.14). Reported at the `&` token (unresolved
+names use `E0301`/`E0316`). Spec: §04.5, §07.2, §06.14.
 
 **When it fires:** during semantic checking of a borrow expression.
 
@@ -2284,7 +2287,7 @@ i32 main() {
 }
 ```
 
-**Fix:** borrow a local place or a supported temporary place (including a parenthesized or nested field/index temporary place).
+**Fix:** borrow a local place, a local fixed-array element (`&a[i]`/`&mut a[i]`), or a supported temporary place (including a parenthesized or nested field/index temporary place).
 
 ```lore
 i32 read(&i32 x) {
@@ -2351,17 +2354,20 @@ Expected output:
 
 **Meaning:** dereferencing a `&T`/`&mut T` reference whose inner type is
 non-Copy (struct/enum) in value-reading position, moving a non-Copy element
-value out of a slice/Vec-slice view (`Point p = s[i]`), moving a nested field
-(`o.i.x` out of `o.i`) or other field root that is not a direct local variable
-identifier, or moving out of a non-Copy payload binding that a reference match
-bound as `&P`. Reported at the `*` token, the `[` token of the slice index, or
-the offending field/payload expression. Spec: §04.5, §05.12, §07.2, §07.10,
-§07.12.
+value out of a slice/Vec-slice view (`Point p = s[i]`), moving a non-Copy
+field through a reference (`o.m.leaf` when the root is `&Outer`), through a
+reference field, out of a global/temporary/non-local field root, or moving out
+of a non-Copy payload binding that a reference match bound as `&P`. Moving a
+nested field from a direct local aggregate (`o.m.leaf`) is accepted and tracks
+a nested moved field path. Reported at the `*` token, the `[` token of the
+slice index, or the offending field/payload expression. Spec: §04.5, §05.12,
+§07.2, §07.10, §07.12.
 
 **When it fires:** when checking `*r` value use of a non-Copy pointee, a
-consuming read of a non-Copy element from a slice view, or a move of a `&P`
-payload binding (for example `Res moved = *r;` inside a match arm that read
-`r` through a reference).
+consuming read of a non-Copy element from a slice view, a move of a non-Copy
+nested field whose root is not a direct local aggregate (for example through a
+reference), or a move of a `&P` payload binding (for example `Res moved = *r;`
+inside a match arm that read `r` through a reference).
 
 **Trigger:**
 
@@ -2376,7 +2382,8 @@ i32 main() {
 ```
 
 **Fix:** read or copy Copy fields through the reference or slice element
-(`s[i].x`), take an element reference `&s[i]`, or match on `&s[i]`.
+(`s[i].x`), take an element reference `&s[i]`, move fields from a direct local
+aggregate, or match on `&s[i]`.
 
 ```lore
 struct Point { i32 x; }
@@ -2413,8 +2420,9 @@ lifetime exceeds the borrow or through a reference-typed base/pointee; a
 reference local/aggregate initializer stored a reference to a temporary; or a
 deferred body observes a value that may hold a reference to shorter-lived
 storage (a local reference declared at/after the defer, an unknown local
-origin, or a local reference stored into the observed path after the defer).
-A local slice initialized from a slice-returning call whose borrowed arguments
+origin, or a local reference stored into an overlapping observed path after the
+defer; distinct constant literal indexes are disjoint while a dynamic index
+overlaps every element at that level). A local slice initialized from a slice-returning call whose borrowed arguments
 are local places is sound and gets lexical argument borrows, so it is accepted
 and only rejected here when that local slice or a local-origin result escapes.
 Reported at the return expression start, local initializer start, assignment
@@ -3496,9 +3504,12 @@ non-generic struct, duplicates an existing destructor for that type, moves
 `self` in its body, moves a field out of a drop-typed value, or a struct
 field/enum payload directly or transitively (nested aggregates, generic
 instantiations, or a recursive aggregate's own cycle) stores a type that has a
-destructor, or a drop-managed struct contains a reference directly or
-transitively (drop-typed values live in locals, parameters, and returns in
-this model; references cannot be destructor fields).
+destructor, a nested field move attempts to move a non-Copy field out of a
+destructor-managed aggregate (including one whose destructor comes from
+drop-managed fields or recursive boxes), or a drop-managed struct contains a
+reference directly or transitively (drop-typed values live in locals,
+parameters, and returns in this model; references cannot be destructor
+fields).
 
 **Fix:** declare one destructor per non-generic struct; in the destructor read
 fields through `self.field` and call helpers with Copy fields; keep drop-typed
@@ -3845,10 +3856,14 @@ block-item position (an unbraced control-flow body, match arm, `for`
 initializer, or as the unbraced body of another `defer`), a deferred body
 contains `return`, `?`, `goto`, or `break`/`continue` targeting a loop outside
 that deferred body, or code in the same lexical scope moves a non-Copy outer
-binding/field path overlapping one that a defer body observes (a later
-whole-value or overlapping field move would leave the deferred body reading a
-moved-from value; moves/mutations of disjoint fields are allowed, and
-assignments that reinitialize a live binding remain allowed). Deferred bodies
+binding/field/index path overlapping one that a defer body observes (a later
+whole-value or overlapping field/index move would leave the deferred body
+reading a moved-from value; moves/mutations of disjoint fields and of
+provably distinct constant literal indexes are allowed, and assignments that
+reinitialize a live binding remain allowed). Observed paths record field and
+fixed-array index segments deeper than eight levels; a non-constant index
+conservatively overlaps every index at that level, and paths deeper than 64
+segments keep their protected prefix. Deferred bodies
 may otherwise read, borrow, mutate, overwrite, or move non-Copy outer locals
 and parameters, including reference-containing outer aggregates whose
 references are sound for the defer; unsound reference lifetimes/escapes are

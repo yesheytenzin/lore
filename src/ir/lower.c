@@ -1877,6 +1877,13 @@ static void lower_expr(Lower *l, Expr *e) {
                 (void)emit(l, BC_FIELD_SET_LOCAL, (uint32_t)struct_id,
                            ((uint64_t)e->field_index << 32) |
                                (uint64_t)bexpr->local_slot);
+            } else {
+                /* Nested field move: clear the exact moved subobject in
+                 * place so enclosing cleanup cannot observe or drop it. */
+                set_loc(l, e->u.field.dot_offset);
+                lower_place_ref(l, e, 1u, e->u.field.dot_offset);
+                (void)emit(l, BC_ZERO, (uint32_t)e->resolved_type, 0);
+                (void)emit(l, BC_DEREF_STORE, 0, 0);
             }
         } else if (lower_has_copy_str(l, e->resolved_type)) {
             lower_emit_retain(l, e->resolved_type);

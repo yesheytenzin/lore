@@ -219,30 +219,69 @@ typedef struct BorrowRec {
     uint32_t release_after_stmt;
 } BorrowRec;
 
-#define SEMA_DEFER_PATH_MAX 8u
+#define SEMA_DEFER_PATH_MAX 64u
+#define SEMA_MOVE_PATH_MAX 32u
+
+/* One segment of a place path observed by a checked defer body.
+ * Field segments name a struct field; index segments name a fixed-array
+ * element (constant literals keep the exact index, other expressions stay
+ * dynamic and conserve overlap against every other index at that level). */
+typedef enum DeferSegKind {
+    DEFER_SEG_FIELD = 1,
+    DEFER_SEG_INDEX_CONST = 2,
+    DEFER_SEG_INDEX_UNKNOWN = 3
+} DeferSegKind;
+
+typedef struct DeferSeg {
+    uint8_t kind;
+    int64_t value; /* field ordinal or constant index */
+} DeferSeg;
 
 /* One path of a non-Copy outer variable observed by a checked defer body.
- * `len == 0` observes the whole binding; otherwise fields are listed from the
- * root local outward. An index or deeper-than-max path keeps the prefix it
- * reached, protecting that subobject as a whole. */
+ * `len == 0` observes the whole binding; otherwise segments are listed from
+ * the root local outward. A path deeper than SEMA_DEFER_PATH_MAX keeps the
+ * prefix it reached, protecting that subobject as a whole. */
 typedef struct DeferPath {
     uint32_t slot;
     uint8_t len;
-    uint32_t fields[SEMA_DEFER_PATH_MAX];
+    DeferSeg segs[SEMA_DEFER_PATH_MAX];
 } DeferPath;
 
 /* A non-Copy outer variable a checked defer body observes. It is protected
- * from whole/field moves until the end of the defer's enclosing lexical scope,
- * because those defers run after normal body code. `cutoff` is the local slot
- * count at the defer statement: references stored into an observed value after
- * the defer must not point to locals allocated at or after it. */
+ * from whole/overlapping moves until the end of the defer's enclosing lexical
+ * scope, because those defers run after normal body code. `cutoff` is the
+ * local slot count at the defer statement: references stored into an observed
+ * value after the defer must not point to locals allocated at or after it. */
 typedef struct DeferProt {
     uint32_t slot;
     uint32_t scope_depth;
     size_t cutoff;
     uint8_t len;
-    uint32_t fields[SEMA_DEFER_PATH_MAX];
+    DeferSeg segs[SEMA_DEFER_PATH_MAX];
 } DeferProt;
+
+/* One nested field path moved out of a local aggregate. Direct field moves
+ * use the per-slot bitmask in Sema.moved; paths of depth >= 2 use this list so
+ * disjoint nested siblings remain usable. Snapshots copy both. */
+typedef struct MovedPath {
+    uint32_t slot;
+    uint8_t len;
+    uint32_t fields[SEMA_MOVE_PATH_MAX];
+} MovedPath;
+
+typedef struct MovedPathVec {
+    MovedPath *items;
+    size_t len;
+    size_t cap;
+} MovedPathVec;
+
+typedef struct MoveSnap {
+    size_t len;
+    uint32_t *items;
+    MovedPath *paths;
+    size_t npaths;
+    size_t paths_cap;
+} MoveSnap;
 
 /* Deterministic open-addressing indexes over source declarations and
  * monomorphized instances. They replace linear scans in the typechecking hot
@@ -362,6 +401,7 @@ typedef struct Sema {
     size_t scope_count;
     TypeVec local_types;
     U32Vec moved;
+    MovedPathVec moved_paths;
     U8Vec ref_ext;
     /* Per slot: maximum (local target slot + 1) referenced by a value that a
      * reference-containing slot may hold, 0 for none/external, UINT32_MAX for
@@ -405,6 +445,8 @@ typedef struct Sema {
     size_t ndefer_prots;
     size_t defer_prots_cap;
     bool defer_field_observe_hold;
+    bool field_path_base;
+    bool borrow_path_base;
     bool lvalue_observe_hold;
     size_t scope_cutoff[SEMA_MAX_THREAD_SCOPES];
     uint32_t scope_borrow_depth[SEMA_MAX_THREAD_SCOPES];
@@ -1486,16 +1528,64 @@ static bool type_is_slice_elem(const Sema *s, TypeId id);
 
 static uint32_t slot_ref_order_get(const Sema *s, uint32_t slot);
 
+static bool defer_seg_equal(const DeferSeg *a, const DeferSeg *b) {
+    if (a->kind != b->kind) {
+        return false;
+    }
+    if (a->kind == DEFER_SEG_INDEX_UNKNOWN) {
+        return true;
+    }
+    return a->value == b->value;
+}
+
+/* Two segments overlap unless they are known to name disjoint locations. */
+static bool defer_seg_overlaps(const DeferSeg *a, const DeferSeg *b) {
+    bool af = a->kind == DEFER_SEG_FIELD;
+    bool bf = b->kind == DEFER_SEG_FIELD;
+    if (af != bf) {
+        return false;
+    }
+    if (af) {
+        return a->value == b->value;
+    }
+    if (a->kind == DEFER_SEG_INDEX_UNKNOWN ||
+        b->kind == DEFER_SEG_INDEX_UNKNOWN) {
+        return true;
+    }
+    return a->value == b->value;
+}
+
+static bool defer_paths_overlap(const DeferSeg *a, uint8_t alen,
+                                const DeferSeg *b, uint8_t blen) {
+    uint8_t min;
+    uint8_t i;
+    if (alen == 0 || blen == 0) {
+        return true;
+    }
+    min = alen < blen ? alen : blen;
+    for (i = 0; i < min; i++) {
+        if (!defer_seg_overlaps(&a[i], &b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool defer_path_equal(const DeferPath *p, uint32_t slot,
-                             const uint32_t *fields, uint8_t len) {
+                             const DeferSeg *segs, uint8_t len) {
+    uint8_t i;
     if (p->slot != slot || p->len != len) {
         return false;
     }
-    return len == 0 || memcmp(p->fields, fields,
-                              (size_t)len * sizeof(uint32_t)) == 0;
+    for (i = 0; i < len; i++) {
+        if (!defer_seg_equal(&p->segs[i], &segs[i])) {
+            return false;
+        }
+    }
+    return true;
 }
 
-static void defer_path_add(Sema *s, uint32_t slot, const uint32_t *fields,
+static void defer_path_add(Sema *s, uint32_t slot, const DeferSeg *segs,
                            uint8_t len) {
     size_t fi;
     DeferPath *refs;
@@ -1510,7 +1600,7 @@ static void defer_path_add(Sema *s, uint32_t slot, const uint32_t *fields,
     n = s->defers[fi].nrefs;
     cap = s->defers[fi].refs_cap;
     for (i = 0; i < n; i++) {
-        if (defer_path_equal(&refs[i], slot, fields, len)) {
+        if (defer_path_equal(&refs[i], slot, segs, len)) {
             return;
         }
     }
@@ -1525,13 +1615,14 @@ static void defer_path_add(Sema *s, uint32_t slot, const uint32_t *fields,
     refs[n].slot = slot;
     refs[n].len = len;
     if (len > 0) {
-        memcpy(refs[n].fields, fields, (size_t)len * sizeof(uint32_t));
+        memcpy(refs[n].segs, segs,
+               (size_t)len * sizeof(DeferSeg));
     }
     s->defers[fi].nrefs = n + 1u;
 }
 
 static bool sema_defer_check_ref_path(Sema *s, uint32_t slot, TypeId ty,
-                                      const uint32_t *fields, uint8_t len,
+                                      const DeferSeg *segs, uint8_t len,
                                       size_t offset) {
     size_t cutoff;
     if (s->defer_top == 0) {
@@ -1549,7 +1640,7 @@ static bool sema_defer_check_ref_path(Sema *s, uint32_t slot, TypeId ty,
             return false;
         }
     }
-    defer_path_add(s, slot, fields, len);
+    defer_path_add(s, slot, segs, len);
     return true;
 }
 
@@ -1558,29 +1649,23 @@ static bool sema_defer_check_ref(Sema *s, uint32_t slot, TypeId ty,
     return sema_defer_check_ref_path(s, slot, ty, NULL, 0, offset);
 }
 
-/* True when an observed defer path overlaps a move of `fields[0..len)`.
- * Moving the whole binding (len == 0) touches every observed field; moving a
- * field touches an observation of the whole binding, the same path, a parent
- * path, or a descendant path. */
+/* True when an observed defer path overlaps a move of `segs[0..len)`.
+ * Moving the whole binding (len == 0) touches every observed path; moving a
+ * path touches an observation of the whole binding, the same path, a parent
+ * path, or a descendant path, unless an index segment is provably disjoint. */
 static bool defer_move_overlaps(const DeferProt *p, uint32_t slot,
-                                const uint32_t *fields, uint8_t len) {
-    uint8_t min;
+                                const DeferSeg *segs, uint8_t len) {
     if (p->slot != slot) {
         return false;
     }
-    if (len == 0 || p->len == 0) {
-        return true;
-    }
-    min = p->len < len ? p->len : len;
-    return memcmp(p->fields, fields,
-                  (size_t)min * sizeof(uint32_t)) == 0;
+    return defer_paths_overlap(p->segs, p->len, segs, len);
 }
 
 static bool sema_defer_path_protected(const Sema *s, uint32_t slot,
-                                      const uint32_t *fields, uint8_t len) {
+                                      const DeferSeg *segs, uint8_t len) {
     size_t i;
     for (i = 0; i < s->ndefer_prots; i++) {
-        if (defer_move_overlaps(&s->defer_prots[i], slot, fields, len)) {
+        if (defer_move_overlaps(&s->defer_prots[i], slot, segs, len)) {
             return true;
         }
     }
@@ -1600,12 +1685,20 @@ static void sema_defer_protect(Sema *s, const DeferPath *path,
     DeferProt *p;
     size_t i;
     for (i = 0; i < s->ndefer_prots; i++) {
-        if (s->defer_prots[i].slot == path->slot &&
-            s->defer_prots[i].scope_depth == depth &&
-            s->defer_prots[i].len == path->len &&
-            (path->len == 0 ||
-             memcmp(s->defer_prots[i].fields, path->fields,
-                    (size_t)path->len * sizeof(uint32_t)) == 0)) {
+        bool same = s->defer_prots[i].slot == path->slot &&
+                    s->defer_prots[i].scope_depth == depth &&
+                    s->defer_prots[i].len == path->len;
+        size_t si;
+        if (same) {
+            for (si = 0; si < path->len; si++) {
+                if (!defer_seg_equal(&s->defer_prots[i].segs[si],
+                                     &path->segs[si])) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if (same) {
             if (s->defer_prots[i].cutoff > cutoff) {
                 s->defer_prots[i].cutoff = cutoff;
             }
@@ -1627,8 +1720,8 @@ static void sema_defer_protect(Sema *s, const DeferPath *path,
     p->cutoff = cutoff;
     p->len = path->len;
     if (path->len > 0) {
-        memcpy(p->fields, path->fields,
-               (size_t)path->len * sizeof(uint32_t));
+        memcpy(p->segs, path->segs,
+               (size_t)path->len * sizeof(DeferSeg));
     }
 }
 
@@ -1656,7 +1749,7 @@ static void sema_defer_merge_refs(Sema *s, const DeferPath *refs, size_t n,
         size_t cap = s->defers[target].refs_cap;
         size_t j;
         for (j = 0; j < dn; j++) {
-            if (defer_path_equal(&dst[j], refs[i].slot, refs[i].fields,
+            if (defer_path_equal(&dst[j], refs[i].slot, refs[i].segs,
                                  refs[i].len)) {
                 break;
             }
@@ -9102,23 +9195,307 @@ static void nll_pin_rhs_borrow_owners(Sema *s, const Expr *e) {
     }
 }
 
-static uint32_t *moved_snapshot(const Sema *s, size_t n) {
-    uint32_t *snap;
+static bool moved_paths_overlap(const MovedPath *p, uint32_t slot,
+                                const uint32_t *fields, uint8_t len) {
+    uint8_t min;
+    if (p->slot != slot) {
+        return false;
+    }
+    if (p->len == 0 || len == 0) {
+        return true;
+    }
+    min = p->len < len ? p->len : len;
+    return memcmp(p->fields, fields,
+                  (size_t)min * sizeof(uint32_t)) == 0;
+}
+
+static bool moved_slot_moved(const Sema *s, uint32_t slot) {
+    size_t i;
+    if ((size_t)slot >= s->moved.len) {
+        return false;
+    }
+    if (s->moved.items[slot] != 0) {
+        return true;
+    }
+    for (i = 0; i < s->moved_paths.len; i++) {
+        if (s->moved_paths.items[i].slot == slot) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* True when the path `fields[0..len)` (len == 0 for the whole binding) has
+ * been moved out of `slot`. Direct fields use the bitmask; nested paths are
+ * checked by prefix overlap. */
+static bool moved_path_is_moved(const Sema *s, uint32_t slot,
+                                const uint32_t *fields, uint8_t len) {
+    uint32_t bits;
+    size_t i;
+    if ((size_t)slot >= s->moved.len) {
+        return false;
+    }
+    bits = s->moved.items[slot];
+    if ((bits & SEMA_MOVED_WHOLE) != 0) {
+        return true;
+    }
+    if (len == 0) {
+        if (bits != 0) {
+            return true;
+        }
+        for (i = 0; i < s->moved_paths.len; i++) {
+            if (s->moved_paths.items[i].slot == slot) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (fields[0] < 16u && (bits & (1u << fields[0])) != 0) {
+        return true;
+    }
+    for (i = 0; i < s->moved_paths.len; i++) {
+        if (moved_paths_overlap(&s->moved_paths.items[i], slot, fields,
+                                len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void moved_path_remove_slot(Sema *s, uint32_t slot) {
+    size_t i;
+    size_t w = 0;
+    for (i = 0; i < s->moved_paths.len; i++) {
+        if (s->moved_paths.items[i].slot == slot) {
+            continue;
+        }
+        if (w != i) {
+            s->moved_paths.items[w] = s->moved_paths.items[i];
+        }
+        w++;
+    }
+    s->moved_paths.len = w;
+}
+
+static void moved_path_append(Sema *s, const MovedPath *path) {
+    size_t i;
+    for (i = 0; i < s->moved_paths.len; i++) {
+        const MovedPath *p = &s->moved_paths.items[i];
+        if (p->slot == path->slot && p->len == path->len &&
+            memcmp(p->fields, path->fields,
+                   (size_t)path->len * sizeof(uint32_t)) == 0) {
+            return;
+        }
+    }
+    if (s->moved_paths.len == s->moved_paths.cap) {
+        size_t next = s->moved_paths.cap == 0 ? 4u
+                                              : s->moved_paths.cap * 2u;
+        s->moved_paths.items = (MovedPath *)arena_grow(
+            s->arena, s->moved_paths.items, s->moved_paths.len, next,
+            sizeof(MovedPath));
+        s->moved_paths.cap = next;
+    }
+    s->moved_paths.items[s->moved_paths.len++] = *path;
+}
+
+static void moved_path_record(Sema *s, uint32_t slot,
+                              const uint32_t *fields, uint8_t len) {
+    if ((size_t)slot >= s->moved.len) {
+        internal_error_fatal("bad local slot in move path");
+    }
+    if (len == 0) {
+        s->moved.items[slot] = SEMA_MOVED_WHOLE;
+        moved_path_remove_slot(s, slot);
+        return;
+    }
+    if (len == 1) {
+        if (fields[0] < 16u) {
+            s->moved.items[slot] |= 1u << fields[0];
+        } else {
+            s->moved.items[slot] |= SEMA_MOVED_WHOLE;
+        }
+        return;
+    }
+    {
+        MovedPath path;
+        size_t n = len;
+        memset(&path, 0, sizeof(path));
+        path.slot = slot;
+        if (n > SEMA_MOVE_PATH_MAX) {
+            n = SEMA_MOVE_PATH_MAX;
+        }
+        path.len = (uint8_t)n;
+        memcpy(path.fields, fields, n * sizeof(uint32_t));
+        moved_path_append(s, &path);
+    }
+}
+
+/* Clear the moved state of `fields[0..len)` after an assignment reinitializes
+ * that place. Assigning a whole binding (len == 0) clears everything; a field
+ * or nested path also clears any deeper moved path below it, while leaving
+ * moved ancestors intact. */
+static void moved_path_clear(Sema *s, uint32_t slot,
+                             const uint32_t *fields, uint8_t len) {
+    size_t i;
+    size_t w = 0;
+    if ((size_t)slot >= s->moved.len) {
+        return;
+    }
+    if (len == 0) {
+        s->moved.items[slot] = 0;
+        moved_path_remove_slot(s, slot);
+        return;
+    }
+    if (len == 1) {
+        if (fields[0] < 16u) {
+            s->moved.items[slot] &= ~(1u << fields[0]);
+        } else {
+            s->moved.items[slot] &= ~SEMA_MOVED_WHOLE;
+        }
+    }
+    for (i = 0; i < s->moved_paths.len; i++) {
+        const MovedPath *p = &s->moved_paths.items[i];
+        bool remove = false;
+        if (p->slot == slot && p->len >= len &&
+            memcmp(p->fields, fields,
+                   (size_t)len * sizeof(uint32_t)) == 0) {
+            remove = true;
+        }
+        if (!remove) {
+            if (w != i) {
+                s->moved_paths.items[w] = s->moved_paths.items[i];
+            }
+            w++;
+        }
+    }
+    s->moved_paths.len = w;
+}
+
+static MoveSnap *moved_snapshot(const Sema *s, size_t n) {
+    MoveSnap *snap;
+    size_t i;
+    size_t count = 0;
+    snap = (MoveSnap *)xmalloc_or_fatal(sizeof(MoveSnap));
+    memset(snap, 0, sizeof(*snap));
+    snap->len = n;
     if (n > SIZE_MAX / sizeof(uint32_t)) {
         internal_error_fatal("moved snapshot size overflow");
     }
-    snap = (uint32_t *)xmalloc_or_fatal(n == 0 ? sizeof(uint32_t)
-                                               : n * sizeof(uint32_t));
+    snap->items = (uint32_t *)xmalloc_or_fatal(
+        n == 0 ? sizeof(uint32_t) : n * sizeof(uint32_t));
+    memset(snap->items, 0, n == 0 ? sizeof(uint32_t)
+                                  : n * sizeof(uint32_t));
     if (n > 0) {
-        memcpy(snap, s->moved.items, n * sizeof(uint32_t));
+        memcpy(snap->items, s->moved.items, n * sizeof(uint32_t));
+    }
+    for (i = 0; i < s->moved_paths.len; i++) {
+        if ((size_t)s->moved_paths.items[i].slot < n) {
+            count++;
+        }
+    }
+    snap->npaths = count;
+    snap->paths_cap = count;
+    if (count > 0) {
+        size_t j = 0;
+        snap->paths = (MovedPath *)xmalloc_or_fatal(
+            count * sizeof(MovedPath));
+        for (i = 0; i < s->moved_paths.len; i++) {
+            if ((size_t)s->moved_paths.items[i].slot < n) {
+                snap->paths[j++] = s->moved_paths.items[i];
+            }
+        }
     }
     return snap;
 }
 
-static void moved_restore(Sema *s, size_t n, const uint32_t *snap) {
-    if (n > 0) {
-        memcpy(s->moved.items, snap, n * sizeof(uint32_t));
+static void moved_snap_free(MoveSnap *snap) {
+    if (snap == NULL) {
+        return;
     }
+    free(snap->items);
+    free(snap->paths);
+    free(snap);
+}
+
+static void moved_restore(Sema *s, size_t n, const MoveSnap *snap) {
+    size_t i;
+    size_t w = 0;
+    if (n > 0) {
+        memcpy(s->moved.items, snap->items, n * sizeof(uint32_t));
+    }
+    for (i = 0; i < s->moved_paths.len; i++) {
+        if ((size_t)s->moved_paths.items[i].slot < n) {
+            continue;
+        }
+        if (w != i) {
+            s->moved_paths.items[w] = s->moved_paths.items[i];
+        }
+        w++;
+    }
+    s->moved_paths.len = w;
+    for (i = 0; i < snap->npaths; i++) {
+        moved_path_append(s, &snap->paths[i]);
+    }
+}
+
+static void moved_merge_snap_into_current(Sema *s, const MoveSnap *snap) {
+    size_t i;
+    for (i = 0; i < snap->len; i++) {
+        s->moved.items[i] |= snap->items[i];
+    }
+    for (i = 0; i < snap->npaths; i++) {
+        moved_path_append(s, &snap->paths[i]);
+    }
+}
+
+static void moved_snap_append_path(MoveSnap *snap, const MovedPath *path) {
+    size_t i;
+    for (i = 0; i < snap->npaths; i++) {
+        const MovedPath *p = &snap->paths[i];
+        if (p->slot == path->slot && p->len == path->len &&
+            memcmp(p->fields, path->fields,
+                   (size_t)path->len * sizeof(uint32_t)) == 0) {
+            return;
+        }
+    }
+    if (snap->npaths == snap->paths_cap) {
+        size_t next = snap->paths_cap == 0 ? 4u : snap->paths_cap * 2u;
+        MovedPath *fresh = (MovedPath *)realloc(
+            snap->paths, next * sizeof(MovedPath));
+        if (fresh == NULL) {
+            internal_error_fatal("out of memory in move snapshot");
+        }
+        snap->paths = fresh;
+        snap->paths_cap = next;
+    }
+    snap->paths[snap->npaths++] = *path;
+}
+
+/* OR the current move state (for slots < n) into `snap`. */
+static void moved_merge_current_into_snap(const Sema *s, size_t n,
+                                          MoveSnap *snap) {
+    size_t i;
+    size_t limit = n < snap->len ? n : snap->len;
+    for (i = 0; i < limit; i++) {
+        snap->items[i] |= s->moved.items[i];
+    }
+    for (i = 0; i < s->moved_paths.len; i++) {
+        if ((size_t)s->moved_paths.items[i].slot < limit) {
+            moved_snap_append_path(snap, &s->moved_paths.items[i]);
+        }
+    }
+}
+
+/* A zero move-state snapshot with room for `n` slots. */
+static MoveSnap *moved_snapshot_empty(size_t n) {
+    MoveSnap *snap = (MoveSnap *)xmalloc_or_fatal(sizeof(MoveSnap));
+    memset(snap, 0, sizeof(*snap));
+    snap->len = n;
+    snap->items = (uint32_t *)xmalloc_or_fatal(
+        n == 0 ? sizeof(uint32_t) : n * sizeof(uint32_t));
+    memset(snap->items, 0, n == 0 ? sizeof(uint32_t)
+                                  : n * sizeof(uint32_t));
+    return snap;
 }
 
 static bool report_mismatch(Sema *s, Expr *e, DiagCode mismatch,
@@ -9455,6 +9832,95 @@ static bool check_block_items(Sema *s, Stmt *block);
 static bool sema_has_goto_or_label(const Stmt *st);
 static bool sema_prepare_gotos(Sema *s, FunctionDecl *fn);
 static bool guarantees_return(const Stmt *st);
+static void ensure_field_place_ref_types(Sema *s, Expr *place);
+
+typedef enum FieldPathStatus {
+    FIELD_PATH_OK = 0,
+    FIELD_PATH_NO_LOCAL_ROOT,
+    FIELD_PATH_THROUGH_REF,
+    FIELD_PATH_BAD_STRUCT,
+    FIELD_PATH_TOO_DEEP
+} FieldPathStatus;
+
+/* Collect a field-only path rooted at a local variable binding, root first.
+ * Paths through references, globals, calls, or other roots are rejected; the
+ * caller reports the appropriate E0407/E0322 diagnostic. */
+static FieldPathStatus field_chain_path(Sema *s, const Expr *e,
+                                        uint32_t *slot, TypeId *root_ty,
+                                        uint32_t *fields, uint8_t *out_len,
+                                        size_t *root_offset,
+                                        size_t *through_offset) {
+    const Expr *nodes[SEMA_DEFER_PATH_MAX];
+    size_t nn = 0;
+    uint32_t len = 0;
+    TypeId cur_ty;
+    ScopeEntry *ent;
+    const Expr *cur = e;
+    size_t i;
+    while (cur != NULL && cur->kind == EX_GROUP) {
+        cur = cur->u.group.inner;
+    }
+    while (cur != NULL && cur->kind == EX_FIELD) {
+        if (nn >= SEMA_DEFER_PATH_MAX) {
+            return FIELD_PATH_TOO_DEEP;
+        }
+        nodes[nn++] = cur;
+        cur = cur->u.field.base;
+        while (cur != NULL && cur->kind == EX_GROUP) {
+            cur = cur->u.group.inner;
+        }
+    }
+    if (nn == 0) {
+        return FIELD_PATH_BAD_STRUCT;
+    }
+    *root_offset = nodes[nn - 1u]->u.field.dot_offset;
+    *through_offset = *root_offset;
+    if (cur == NULL || cur->kind != EX_VAR || cur->is_global) {
+        return FIELD_PATH_NO_LOCAL_ROOT;
+    }
+    ent = lookup_scope_value(s, cur->u.var.name);
+    if (ent == NULL || ent->cd != NULL) {
+        return FIELD_PATH_NO_LOCAL_ROOT;
+    }
+    *slot = ent->slot;
+    cur_ty = ent->type;
+    *root_ty = cur_ty;
+    for (i = nn; i > 0; i--) {
+        const Expr *node = nodes[i - 1u];
+        uint32_t idx = node->field_index;
+        const StructDecl *sd;
+        if (type_is_ref_id(s, cur_ty)) {
+            *through_offset = node->u.field.dot_offset;
+            return FIELD_PATH_THROUGH_REF;
+        }
+        if (type_kind(s, cur_ty) != TY_STRUCT) {
+            return FIELD_PATH_BAD_STRUCT;
+        }
+        sd = struct_of_type(s, cur_ty);
+        if (sd == NULL || idx >= sd->nfields) {
+            return FIELD_PATH_BAD_STRUCT;
+        }
+        if (len >= SEMA_MOVE_PATH_MAX) {
+            /* Keep the prefix as a conservative moved subtree. */
+            *out_len = (uint8_t)len;
+            return FIELD_PATH_OK;
+        }
+        fields[len++] = idx;
+        cur_ty = sd->fields[idx].type.resolved;
+    }
+    *out_len = (uint8_t)len;
+    return FIELD_PATH_OK;
+}
+
+static void moved_fields_to_segs(const uint32_t *fields, uint8_t len,
+                                 DeferSeg *segs) {
+    uint8_t i;
+    for (i = 0; i < len; i++) {
+        memset(&segs[i], 0, sizeof(segs[i]));
+        segs[i].kind = DEFER_SEG_FIELD;
+        segs[i].value = (int64_t)fields[i];
+    }
+}
 
 static bool consume_value(Sema *s, Expr *e) {
     switch (e->kind) {
@@ -9479,7 +9945,7 @@ static bool consume_value(Sema *s, Expr *e) {
         if ((size_t)slot >= s->moved.len) {
             internal_error_fatal("bad local slot in move check");
         }
-        if (s->moved.items[slot] != 0) {
+        if (moved_slot_moved(s, slot)) {
             diag_set(s->diag, E0401, e->span.offset, NULL);
             return false;
         }
@@ -9506,7 +9972,7 @@ static bool consume_value(Sema *s, Expr *e) {
             diag_set(s->diag, E0402, e->span.offset, NULL);
             return false;
         }
-        s->moved.items[slot] = SEMA_MOVED_WHOLE;
+        moved_path_record(s, slot, NULL, 0);
         e->moved_out = true;
         return true;
     }
@@ -9519,27 +9985,24 @@ static bool consume_value(Sema *s, Expr *e) {
         }
         return true;
     case EX_FIELD: {
-        Expr *base = e->u.field.base;
         TypeId fty = e->resolved_type;
-        TypeId rty;
-        uint32_t slot;
-        uint32_t fidx;
-        uint32_t fbit;
+        TypeId rty = TID_INVALID;
+        uint32_t slot = 0;
+        uint32_t fields[SEMA_MOVE_PATH_MAX];
+        uint8_t plen = 0;
+        size_t root_off = 0;
+        size_t through_off = 0;
+        FieldPathStatus st;
         if (type_is_copy_id(s, fty)) {
             return true;
         }
-        while (base != NULL && base->kind == EX_GROUP) {
-            base = base->u.group.inner;
-        }
-        if (base == NULL || base->kind != EX_VAR) {
-            diag_set(s->diag, E0407, e->u.field.dot_offset, NULL);
+        st = field_chain_path(s, e, &slot, &rty, fields, &plen, &root_off,
+                              &through_off);
+        if (st == FIELD_PATH_THROUGH_REF) {
+            diag_set(s->diag, E0407, through_off, NULL);
             return false;
         }
-        if (!lookup_local(s, base->u.var.name, &rty, &slot)) {
-            diag_set(s->diag, E0407, e->u.field.dot_offset, NULL);
-            return false;
-        }
-        if (type_is_ref_id(s, rty)) {
+        if (st != FIELD_PATH_OK) {
             diag_set(s->diag, E0407, e->u.field.dot_offset, NULL);
             return false;
         }
@@ -9551,9 +10014,7 @@ static bool consume_value(Sema *s, Expr *e) {
         if ((size_t)slot >= s->moved.len) {
             internal_error_fatal("bad local slot in field move check");
         }
-        fidx = e->field_index;
-        fbit = (fidx < 16u) ? (1u << fidx) : SEMA_MOVED_WHOLE;
-        if ((s->moved.items[slot] & (SEMA_MOVED_WHOLE | fbit)) != 0) {
+        if (moved_path_is_moved(s, slot, fields, plen)) {
             diag_set(s->diag, E0401, e->span.offset, NULL);
             return false;
         }
@@ -9572,8 +10033,9 @@ static bool consume_value(Sema *s, Expr *e) {
             return false;
         }
         {
-            uint32_t fpath = fidx;
-            if (sema_defer_path_protected(s, slot, &fpath, 1)) {
+            DeferSeg segs[SEMA_MOVE_PATH_MAX];
+            moved_fields_to_segs(fields, plen, segs);
+            if (sema_defer_path_protected(s, slot, segs, plen)) {
                 diag_set(s->diag, E0357, e->span.offset,
                          "a deferred body observes this variable, so it cannot be moved later");
                 return false;
@@ -9583,9 +10045,20 @@ static bool consume_value(Sema *s, Expr *e) {
             diag_set(s->diag, E0402, e->span.offset, NULL);
             return false;
         }
-        base->local_slot = slot;
-        s->moved.items[slot] |= fbit;
+        {
+            Expr *base = e->u.field.base;
+            while (base != NULL && base->kind == EX_GROUP) {
+                base = base->u.group.inner;
+            }
+            if (base != NULL && base->kind == EX_VAR && !base->is_global) {
+                base->local_slot = slot;
+            }
+        }
+        moved_path_record(s, slot, fields, plen);
         if (type_needs_flag(s, fty)) {
+            if (plen > 1) {
+                ensure_field_place_ref_types(s, e);
+            }
             e->moved_box = true;
         }
         return true;
@@ -10942,6 +11415,8 @@ typedef struct InferSnap {
     size_t local_len;
     size_t moved_len;
     uint32_t *moved_items;
+    MovedPath *moved_paths;
+    size_t moved_npaths;
     size_t slot_scope_len;
     size_t slot_ref_scope_len;
     size_t slot_ref_src_len;
@@ -10962,6 +11437,13 @@ static void infer_snap_save(Sema *s, InferSnap *sp) {
             s->moved.len * sizeof(uint32_t));
         memcpy(sp->moved_items, s->moved.items,
                s->moved.len * sizeof(uint32_t));
+    }
+    if (s->moved_paths.len > 0) {
+        sp->moved_npaths = s->moved_paths.len;
+        sp->moved_paths = (MovedPath *)xmalloc_or_fatal(
+            s->moved_paths.len * sizeof(MovedPath));
+        memcpy(sp->moved_paths, s->moved_paths.items,
+               s->moved_paths.len * sizeof(MovedPath));
     }
     sp->slot_scope_len = s->slot_scope.len;
     sp->slot_ref_scope_len = s->slot_ref_scope.len;
@@ -10986,9 +11468,19 @@ static void infer_snap_restore(Sema *s, InferSnap *sp) {
                sp->moved_len * sizeof(uint32_t));
     }
     s->moved.len = sp->moved_len;
+    s->moved_paths.len = 0;
+    {
+        size_t i;
+        for (i = 0; i < sp->moved_npaths; i++) {
+            moved_path_append(s, &sp->moved_paths[i]);
+        }
+    }
     s->shared_view_field = sp->shared_view_field;
     free(sp->moved_items);
     sp->moved_items = NULL;
+    free(sp->moved_paths);
+    sp->moved_paths = NULL;
+    sp->moved_npaths = 0;
 }
 
 /* Structural unification of a written parameter/return type against a
@@ -12496,8 +12988,45 @@ static bool synth_method_call(Sema *s, Expr *e, SType *out) {
 }
 
 static bool expr_path_roots_in_slice(const Expr *e);
+
+static bool expr_index_const_value(const Expr *idx, int64_t *out) {
+    while (idx != NULL && idx->kind == EX_GROUP) {
+        idx = idx->u.group.inner;
+    }
+    if (idx == NULL || !idx->has_int_const) {
+        return false;
+    }
+    if (idx->int_const_neg) {
+        if (idx->int_const_mag > (uint64_t)INT64_MAX + 1u) {
+            return false;
+        }
+        if (idx->int_const_mag == (uint64_t)INT64_MAX + 1u) {
+            *out = INT64_MIN;
+        } else {
+            *out = -(int64_t)idx->int_const_mag;
+        }
+    } else {
+        if (idx->int_const_mag > (uint64_t)INT64_MAX) {
+            return false;
+        }
+        *out = (int64_t)idx->int_const_mag;
+    }
+    return true;
+}
+
+static void defer_index_seg(const Expr *index, DeferSeg *seg) {
+    int64_t value = 0;
+    memset(seg, 0, sizeof(*seg));
+    if (expr_index_const_value(index, &value)) {
+        seg->kind = DEFER_SEG_INDEX_CONST;
+        seg->value = value;
+    } else {
+        seg->kind = DEFER_SEG_INDEX_UNKNOWN;
+    }
+}
+
 static bool defer_place_collect(Sema *s, const Expr *e,
-                               uint32_t *slot, uint32_t *fields,
+                               uint32_t *slot, DeferSeg *segs,
                                uint8_t *len, TypeId *root_ty) {
     while (e != NULL && e->kind == EX_GROUP) {
         e = e->u.group.inner;
@@ -12519,49 +13048,58 @@ static bool defer_place_collect(Sema *s, const Expr *e,
         return true;
     }
     if (e->kind == EX_FIELD) {
-        if (!defer_place_collect(s, e->u.field.base, slot, fields, len,
+        if (!defer_place_collect(s, e->u.field.base, slot, segs, len,
                                  root_ty)) {
             return false;
         }
         if (*len < SEMA_DEFER_PATH_MAX) {
-            fields[(*len)++] = e->field_index;
+            DeferSeg *seg = &segs[(*len)++];
+            memset(seg, 0, sizeof(*seg));
+            seg->kind = DEFER_SEG_FIELD;
+            seg->value = (int64_t)e->field_index;
         }
         return true;
     }
     if (e->kind == EX_INDEX) {
-        return defer_place_collect(s, e->u.index.base, slot, fields, len,
-                                   root_ty);
+        if (!defer_place_collect(s, e->u.index.base, slot, segs, len,
+                                 root_ty)) {
+            return false;
+        }
+        if (*len < SEMA_DEFER_PATH_MAX) {
+            defer_index_seg(e->u.index.index, &segs[(*len)++]);
+        }
+        return true;
     }
     if (e->kind == EX_UNARY && e->u.unary.op == UNARY_DEREF) {
-        return defer_place_collect(s, e->u.unary.operand, slot, fields, len,
+        return defer_place_collect(s, e->u.unary.operand, slot, segs, len,
                                    root_ty);
     }
     if (e->kind == EX_SLICE) {
-        return defer_place_collect(s, e->u.slice.base, slot, fields, len,
+        return defer_place_collect(s, e->u.slice.base, slot, segs, len,
                                    root_ty);
     }
     if (e->kind == EX_BORROW) {
-        return defer_place_collect(s, e->u.borrow.operand, slot, fields, len,
+        return defer_place_collect(s, e->u.borrow.operand, slot, segs, len,
                                    root_ty);
     }
     return false;
 }
 
-/* Record that a checked defer body observes `place` (a variable or field
- * path rooted at a local variable). */
+/* Record that a checked defer body observes `place` (a variable, field, or
+ * indexed path rooted at a local variable). */
 static bool sema_defer_observe_place(Sema *s, const Expr *place,
                                      size_t offset) {
     uint32_t slot = 0;
-    uint32_t fields[SEMA_DEFER_PATH_MAX];
+    DeferSeg segs[SEMA_DEFER_PATH_MAX];
     uint8_t len = 0;
     TypeId root_ty = TID_INVALID;
     if (s->defer_top == 0) {
         return true;
     }
-    if (!defer_place_collect(s, place, &slot, fields, &len, &root_ty)) {
+    if (!defer_place_collect(s, place, &slot, segs, &len, &root_ty)) {
         return true;
     }
-    return sema_defer_check_ref_path(s, slot, root_ty, fields, len, offset);
+    return sema_defer_check_ref_path(s, slot, root_ty, segs, len, offset);
 }
 
 static bool synth_field(Sema *s, Expr *e, SType *out) {
@@ -12611,12 +13149,15 @@ static bool synth_field(Sema *s, Expr *e, SType *out) {
     if (!handled_local_struct) {
         Expr *ub = unwrap_group_expr(e->u.field.base);
         bool old_hold = s->defer_field_observe_hold;
+        bool old_base = s->field_path_base;
         bool synth_ok;
-        if (ub != NULL && ub->kind == EX_FIELD) {
+        if (ub != NULL && (ub->kind == EX_FIELD || ub->kind == EX_INDEX)) {
             s->defer_field_observe_hold = true;
         }
+        s->field_path_base = true;
         synth_ok = synth(s, e->u.field.base, &base_st);
         s->defer_field_observe_hold = old_hold;
+        s->field_path_base = old_base;
         if (!synth_ok) {
             return false;
         }
@@ -12649,10 +13190,9 @@ static bool synth_field(Sema *s, Expr *e, SType *out) {
                                       e->u.field.field.offset)) {
                 return false;
             }
-            if (handled_local_struct) {
-                uint32_t fbit =
-                    (i < 16u) ? (1u << (uint32_t)i) : SEMA_MOVED_WHOLE;
-                if ((s->moved.items[local_struct_slot] & fbit) != 0) {
+            if (handled_local_struct && !s->field_path_base) {
+                uint32_t fpath = (uint32_t)i;
+                if (moved_path_is_moved(s, local_struct_slot, &fpath, 1)) {
                     diag_set(s->diag, E0401, e->span.offset, NULL);
                     return false;
                 }
@@ -12682,6 +13222,21 @@ static bool synth_field(Sema *s, Expr *e, SType *out) {
             }
             e->field_index = (uint32_t)i;
             set_real(e, fty);
+            if (!handled_local_struct && !s->field_path_base) {
+                uint32_t pslot = 0;
+                TypeId prty = TID_INVALID;
+                uint32_t pfields[SEMA_MOVE_PATH_MAX];
+                uint8_t plen = 0;
+                size_t root_off = 0;
+                size_t through_off = 0;
+                if (field_chain_path(s, e, &pslot, &prty, pfields, &plen,
+                                     &root_off, &through_off) ==
+                        FIELD_PATH_OK &&
+                    moved_path_is_moved(s, pslot, pfields, plen)) {
+                    diag_set(s->diag, E0401, e->span.offset, NULL);
+                    return false;
+                }
+            }
             if (expr_path_roots_in_slice(e->u.field.base)) {
                 (void)intern_ref(s, fty, false);
                 (void)intern_ref(s, fty, true);
@@ -12707,8 +13262,30 @@ typedef struct BorrowPathInfo {
     bool root_external;
 } BorrowPathInfo;
 
-/* Resolve `&s[i]` / `&mut s[i]` for a slice view `s`. The borrowed place is
- * the element in the slice's backing storage. */
+static bool resolve_borrow_path_ext(Sema *s, Expr *p, bool is_mut, size_t amp,
+                                    bool allow_global, TypeId *out_ty,
+                                    uint32_t *root, BorrowPathInfo *info);
+
+static void intern_place_path_refs(Sema *s, Expr *e, bool is_mut) {
+    Expr *cur = unwrap_group_expr(e);
+    while (cur != NULL) {
+        if (cur->resolved_type != TID_INVALID &&
+            !type_is_ref_like_id(s, cur->resolved_type)) {
+            (void)intern_ref(s, cur->resolved_type, is_mut);
+        }
+        if (cur->kind == EX_FIELD) {
+            cur = unwrap_group_expr(cur->u.field.base);
+        } else if (cur->kind == EX_INDEX) {
+            cur = unwrap_group_expr(cur->u.index.base);
+        } else {
+            break;
+        }
+    }
+}
+
+/* Resolve `&s[i]` / `&mut s[i]` for a slice view or a fixed-array place. The
+ * borrowed place is the element in the slice backing storage or the fixed
+ * array element itself. */
 static bool resolve_slice_index_borrow(Sema *s, Expr *p, bool is_mut,
                                        size_t amp, TypeId *out_ty,
                                        uint32_t *root, BorrowPathInfo *info) {
@@ -12724,6 +13301,46 @@ static bool resolve_slice_index_borrow(Sema *s, Expr *p, bool is_mut,
         return false;
     }
     bk = type_kind(s, bst.type);
+    if (bk == TY_ARRAY) {
+        TypeId bty = TID_INVALID;
+        uint32_t eroot = UINT32_MAX;
+        BorrowPathInfo binfo;
+        Expr *raw_base = unwrap_group_expr(p->u.index.base);
+        if (raw_base != NULL && raw_base->kind == EX_VAR &&
+            raw_base->is_global) {
+            diag_set(s->diag, E0405, amp,
+                     "cannot borrow an element of a global array");
+            return false;
+        }
+        if (!resolve_borrow_path_ext(s, p->u.index.base, is_mut, amp, false,
+                                     &bty, &eroot, &binfo)) {
+            return false;
+        }
+        if (bty != bst.type || type_kind(s, bty) != TY_ARRAY) {
+            diag_set(s->diag, E0405, amp, NULL);
+            return false;
+        }
+        if (!check_expr(s, p->u.index.index, TID_I64, E0344, SIZE_MAX)) {
+            return false;
+        }
+        elem = type_def(s, bst.type)->base;
+        if (type_is_ref_like_id(s, elem) ||
+            type_kind(s, elem) == TY_ARRAY) {
+            diag_set(s->diag, E0405, amp,
+                     "cannot borrow a reference, slice, or array element");
+            return false;
+        }
+        p->array_type = (uint32_t)bst.type;
+        p->index_is_slice = false;
+        p->index_is_str = false;
+        set_real(p, elem);
+        intern_place_path_refs(s, p->u.index.base, is_mut);
+        (void)intern_ref(s, bst.type, is_mut);
+        *out_ty = elem;
+        *info = binfo;
+        *root = eroot;
+        return true;
+    }
     if (bk != TY_SLICE_SHARED && bk != TY_SLICE_MUT) {
         diag_set(s->diag, E0405, amp, NULL);
         return false;
@@ -12882,9 +13499,16 @@ static bool resolve_borrow_path_ext(Sema *s, Expr *p, bool is_mut, size_t amp,
                  "a borrow must name a variable or a field path of one");
         return false;
     }
-    if (!resolve_borrow_path_ext(s, p->u.field.base, is_mut, amp,
-                                 allow_global, &bty, root, info)) {
-        return false;
+    {
+        bool old_bp = s->borrow_path_base;
+        bool ok;
+        s->borrow_path_base = true;
+        ok = resolve_borrow_path_ext(s, p->u.field.base, is_mut, amp,
+                                     allow_global, &bty, root, info);
+        s->borrow_path_base = old_bp;
+        if (!ok) {
+            return false;
+        }
     }
     sty = bty;
     if (type_is_ref_id(s, bty)) {
@@ -12913,18 +13537,24 @@ static bool resolve_borrow_path_ext(Sema *s, Expr *p, bool is_mut, size_t amp,
                                       p->u.field.field.offset)) {
                 return false;
             }
-            if (base->kind == EX_VAR && !base->is_global &&
-                base->local_slot != UINT32_MAX && !type_is_ref_id(s, bty)) {
-                uint32_t fbit =
-                    (i < 16u) ? (1u << (uint32_t)i) : SEMA_MOVED_WHOLE;
-                if ((size_t)base->local_slot < s->moved.len &&
-                    (s->moved.items[base->local_slot] & fbit) != 0) {
+            (void)base;
+            p->field_index = (uint32_t)i;
+            set_real(p, fty);
+            if (!s->borrow_path_base) {
+                uint32_t pslot = 0;
+                TypeId prty = TID_INVALID;
+                uint32_t pfields[SEMA_MOVE_PATH_MAX];
+                uint8_t plen = 0;
+                size_t root_off = 0;
+                size_t through_off = 0;
+                if (field_chain_path(s, p, &pslot, &prty, pfields, &plen,
+                                     &root_off, &through_off) ==
+                        FIELD_PATH_OK &&
+                    moved_path_is_moved(s, pslot, pfields, plen)) {
                     diag_set(s->diag, E0401, p->span.offset, NULL);
                     return false;
                 }
             }
-            p->field_index = (uint32_t)i;
-            set_real(p, fty);
             *out_ty = fty;
             return true;
         }
@@ -12985,6 +13615,9 @@ static bool synth_index_borrow(Sema *s, Expr *e, SType *out) {
                                     &info)) {
         return false;
     }
+    if (!sema_defer_observe_place(s, op, e->u.borrow.amp_offset)) {
+        return false;
+    }
     if (root != UINT32_MAX) {
         if (is_mut ? has_borrow_any(s, root) : has_mut_borrow(s, root)) {
             diag_set(s->diag, E0402, e->u.borrow.amp_offset, NULL);
@@ -13043,7 +13676,7 @@ static bool resolve_vec_slice_base(Sema *s, Expr *base, bool is_mut,
                 }
                 out->origin_external = ref_slot_external(s, slot);
             } else {
-                if ((size_t)slot < s->moved.len && s->moved.items[slot] != 0) {
+                if (moved_slot_moved(s, slot)) {
                     diag_set(s->diag, E0401, base->u.var.name.offset, NULL);
                     *matched = true;
                     return false;
@@ -13677,7 +14310,7 @@ static bool synth_borrow(Sema *s, Expr *e, SType *out) {
                          "cannot mutably borrow through a shared reference");
                 return false;
             }
-            if (!vi.base_is_ref && s->moved.items[slot]) {
+            if (!vi.base_is_ref && moved_slot_moved(s, slot)) {
                 diag_set(s->diag, E0401, base_var->u.var.name.offset, NULL);
                 return false;
             }
@@ -13722,7 +14355,7 @@ static bool synth_borrow(Sema *s, Expr *e, SType *out) {
         diag_set(s->diag, E0405, e->u.borrow.amp_offset, NULL);
         return false;
     }
-    if (s->moved.items[slot]) {
+    if (moved_slot_moved(s, slot)) {
         diag_set(s->diag, E0401, base_var->u.var.name.offset, NULL);
         return false;
     }
@@ -15051,6 +15684,7 @@ static bool sema_check_lambda_body(Sema *s, FunctionDecl *lf) {
     size_t saved_scope_count = s->scope_count;
     TypeVec saved_locals = s->local_types;
     U32Vec saved_moved = s->moved;
+    MovedPathVec saved_moved_paths = s->moved_paths;
     U8Vec saved_ref_ext = s->ref_ext;
     TypeVec saved_slot_scope = s->slot_scope;
     TypeVec saved_slot_ref_scope = s->slot_ref_scope;
@@ -15100,6 +15734,7 @@ static bool sema_check_lambda_body(Sema *s, FunctionDecl *lf) {
     memset(s->contract_counts, 0, sizeof(s->contract_counts));
     memset(&s->local_types, 0, sizeof(s->local_types));
     memset(&s->moved, 0, sizeof(s->moved));
+    memset(&s->moved_paths, 0, sizeof(s->moved_paths));
     memset(&s->ref_ext, 0, sizeof(s->ref_ext));
     memset(&s->slot_scope, 0, sizeof(s->slot_scope));
     memset(&s->slot_ref_scope, 0, sizeof(s->slot_ref_scope));
@@ -15117,6 +15752,8 @@ static bool sema_check_lambda_body(Sema *s, FunctionDecl *lf) {
     s->nll_collecting_local = false;
     s->in_global_init = false;
     s->const_mode = false;
+    s->field_path_base = false;
+    s->borrow_path_base = false;
 
     push_scope(s);
     for (pi = 0; pi < lf->nparams; pi++) {
@@ -15167,6 +15804,7 @@ static bool sema_check_lambda_body(Sema *s, FunctionDecl *lf) {
     s->scope_count = saved_scope_count;
     s->local_types = saved_locals;
     s->moved = saved_moved;
+    s->moved_paths = saved_moved_paths;
     s->ref_ext = saved_ref_ext;
     s->slot_scope = saved_slot_scope;
     s->slot_ref_scope = saved_slot_ref_scope;
@@ -15389,7 +16027,8 @@ static bool synth(Sema *s, Expr *e, SType *out) {
             }
             ty = ent->type;
             slot = ent->slot;
-            if (!sema_defer_check_ref(s, slot, ty,
+            if (!s->defer_field_observe_hold &&
+                !sema_defer_check_ref(s, slot, ty,
                                       e->u.var.name.offset)) {
                 return false;
             }
@@ -15397,7 +16036,7 @@ static bool synth(Sema *s, Expr *e, SType *out) {
             if ((size_t)slot >= s->moved.len) {
                 internal_error_fatal("bad local slot");
             }
-            if (s->moved.items[slot]) {
+            if (moved_slot_moved(s, slot)) {
                 diag_set(s->diag, E0401, e->u.var.name.offset, NULL);
                 return false;
             }
@@ -15555,7 +16194,12 @@ static bool synth(Sema *s, Expr *e, SType *out) {
         SType base_st;
         TypeId elem;
         TypeKind bk;
-        if (!synth(s, e->u.index.base, &base_st)) {
+        bool old_hold = s->defer_field_observe_hold;
+        bool synth_ok;
+        s->defer_field_observe_hold = true;
+        synth_ok = synth(s, e->u.index.base, &base_st);
+        s->defer_field_observe_hold = old_hold;
+        if (!synth_ok) {
             return false;
         }
         if (base_st.kind != SK_REAL) {
@@ -15576,6 +16220,10 @@ static bool synth(Sema *s, Expr *e, SType *out) {
         if (bk == TY_STR) {
             e->index_is_str = true;
             set_real(e, TID_I32);
+            if (!old_hold &&
+                !sema_defer_observe_place(s, e, e->span.offset)) {
+                return false;
+            }
             *out = make_real(TID_I32);
             return true;
         }
@@ -15601,6 +16249,10 @@ static bool synth(Sema *s, Expr *e, SType *out) {
             }
         }
         set_real(e, elem);
+        if (!old_hold &&
+            !sema_defer_observe_place(s, e, e->span.offset)) {
+            return false;
+        }
         *out = make_real(elem);
         return true;
     }
@@ -17976,7 +18628,7 @@ static bool check_local_decl(Sema *s, Stmt *st) {
             RefOrigin bo = expr_ref_origin(s, root);
             if (op == NULL ||
                 (op->kind != EX_VAR && op->kind != EX_FIELD &&
-                 !(op->kind == EX_INDEX && op->index_is_slice))) {
+                 op->kind != EX_INDEX)) {
                 diag_set(s->diag, E0408,
                          st->u.local.init->span.offset,
                          "reference initializer has no valid target");
@@ -18547,7 +19199,7 @@ static bool check_lvalue(Sema *s, Expr *target, TypeId *out_type) {
                     diag_set(s->diag, E0402, target->u.unary.op_offset, NULL);
                     return false;
                 }
-                if (!operand->is_global && s->moved.items[oslot]) {
+                if (!operand->is_global && moved_slot_moved(s, oslot)) {
                     diag_set(s->diag, E0401, operand->u.var.name.offset, NULL);
                     return false;
                 }
@@ -18576,7 +19228,7 @@ static bool check_lvalue(Sema *s, Expr *target, TypeId *out_type) {
                              "cannot write through *T; use *mut T");
                     return false;
                 }
-                if (!operand->is_global && s->moved.items[oslot]) {
+                if (!operand->is_global && moved_slot_moved(s, oslot)) {
                     diag_set(s->diag, E0401, operand->u.var.name.offset, NULL);
                     return false;
                 }
@@ -18646,7 +19298,7 @@ static void ref_slot_takes_local(Sema *s, uint32_t slot, uint32_t scope,
 
 /* Collect the local root slot and field path of an assignment target. */
 static bool defer_target_collect(Sema *s, const Expr *e,
-                                 uint32_t *slot, uint32_t *fields,
+                                 uint32_t *slot, DeferSeg *segs,
                                  uint8_t *len, bool *through_ref) {
     while (e != NULL && e->kind == EX_GROUP) {
         e = e->u.group.inner;
@@ -18667,8 +19319,21 @@ static bool defer_target_collect(Sema *s, const Expr *e,
         return true;
     }
     if (e->kind == EX_INDEX) {
-        return defer_target_collect(s, e->u.index.base, slot, fields, len,
-                                    through_ref);
+        const Expr *base = e->u.index.base;
+        while (base != NULL && base->kind == EX_GROUP) {
+            base = base->u.group.inner;
+        }
+        if (base != NULL && type_is_ref_id(s, base->resolved_type)) {
+            *through_ref = true;
+        }
+        if (!defer_target_collect(s, e->u.index.base, slot, segs, len,
+                                  through_ref)) {
+            return false;
+        }
+        if (*len < SEMA_DEFER_PATH_MAX) {
+            defer_index_seg(e->u.index.index, &segs[(*len)++]);
+        }
+        return true;
     }
     if (e->kind == EX_FIELD) {
         const Expr *base = e->u.field.base;
@@ -18678,12 +19343,15 @@ static bool defer_target_collect(Sema *s, const Expr *e,
         if (base != NULL && type_is_ref_id(s, base->resolved_type)) {
             *through_ref = true;
         }
-        if (!defer_target_collect(s, e->u.field.base, slot, fields, len,
+        if (!defer_target_collect(s, e->u.field.base, slot, segs, len,
                                   through_ref)) {
             return false;
         }
         if (*len < SEMA_DEFER_PATH_MAX) {
-            fields[(*len)++] = e->field_index;
+            DeferSeg *seg = &segs[(*len)++];
+            memset(seg, 0, sizeof(*seg));
+            seg->kind = DEFER_SEG_FIELD;
+            seg->value = (int64_t)e->field_index;
         }
         return true;
     }
@@ -18695,21 +19363,15 @@ static bool defer_target_collect(Sema *s, const Expr *e,
 }
 
 static bool defer_assign_overlaps(const DeferProt *p, uint32_t slot,
-                                  const uint32_t *fields, uint8_t len) {
-    uint8_t min;
+                                  const DeferSeg *segs, uint8_t len) {
     if (p->slot != slot) {
         return false;
     }
-    if (len == 0 || p->len == 0) {
-        return true;
-    }
-    min = p->len < len ? p->len : len;
-    return memcmp(p->fields, fields,
-                  (size_t)min * sizeof(uint32_t)) == 0;
+    return defer_paths_overlap(p->segs, p->len, segs, len);
 }
 
 static bool sema_defer_ref_store_ok(Sema *s, uint32_t slot,
-                                    const uint32_t *fields, uint8_t len,
+                                    const DeferSeg *segs, uint8_t len,
                                     const RefOrigin *o, size_t offset) {
     size_t i;
     if (!o->has_ref || !o->local) {
@@ -18717,7 +19379,7 @@ static bool sema_defer_ref_store_ok(Sema *s, uint32_t slot,
     }
     for (i = 0; i < s->ndefer_prots; i++) {
         const DeferProt *p = &s->defer_prots[i];
-        if (!defer_assign_overlaps(p, slot, fields, len)) {
+        if (!defer_assign_overlaps(p, slot, segs, len)) {
             continue;
         }
         if (o->ephemeral || o->local_order == UINT32_MAX ||
@@ -18796,10 +19458,10 @@ static bool check_ref_assignment_storage(Sema *s, Stmt *st,
     }
     if (o.has_ref && o.local) {
         uint32_t slot = 0;
-        uint32_t fields[SEMA_DEFER_PATH_MAX];
+        DeferSeg segs[SEMA_DEFER_PATH_MAX];
         uint8_t len = 0;
         bool through_ref = false;
-        bool local_target = defer_target_collect(s, target, &slot, fields,
+        bool local_target = defer_target_collect(s, target, &slot, segs,
                                                  &len, &through_ref);
         if (target->kind == EX_VAR) {
             if (target->is_global || type_is_ref_id(s, target_type)) {
@@ -18827,7 +19489,7 @@ static bool check_ref_assignment_storage(Sema *s, Stmt *st,
             return false;
         }
         if (!local_target) {
-            local_target = defer_target_collect(s, target, &slot, fields,
+            local_target = defer_target_collect(s, target, &slot, segs,
                                                 &len, &through_ref);
         }
         if (!local_target) {
@@ -18840,7 +19502,7 @@ static bool check_ref_assignment_storage(Sema *s, Stmt *st,
                      "reference may outlive its target");
             return false;
         }
-        if (!sema_defer_ref_store_ok(s, slot, fields, len, &o,
+        if (!sema_defer_ref_store_ok(s, slot, segs, len, &o,
                                      rhs->span.offset)) {
             return false;
         }
@@ -18857,14 +19519,14 @@ static bool check_ref_assignment_storage(Sema *s, Stmt *st,
                 target->kind == EX_FIELD ? target->u.field.base
                                          : target->u.index.base);
             uint32_t slot = 0;
-            uint32_t fields[SEMA_DEFER_PATH_MAX];
+            DeferSeg segs[SEMA_DEFER_PATH_MAX];
             uint8_t len = 0;
             if (base != NULL && expr_path_roots_in_slice(base)) {
                 diag_set(s->diag, E0408, rhs->span.offset,
                          "cannot store a reference through a slice element");
                 return false;
             }
-            if (!defer_target_collect(s, target, &slot, fields, &len,
+            if (!defer_target_collect(s, target, &slot, segs, &len,
                                       &through_ref) ||
                 through_ref) {
                 diag_set(s->diag, E0408, rhs->span.offset,
@@ -18903,7 +19565,7 @@ static bool field_lvalue_is_nested_path(const Sema *s, const Expr *target) {
 /* Intern the reference types lowering needs to materialize `&mut` places for
  * a field chain rooted at `place`. */
 static void ensure_field_place_ref_types(Sema *s, Expr *place) {
-    Expr *nodes[SEMA_MAX_AGG];
+    Expr *nodes[SEMA_DEFER_PATH_MAX];
     size_t n = 0;
     Expr *cur = place;
     size_t i;
@@ -18911,7 +19573,7 @@ static void ensure_field_place_ref_types(Sema *s, Expr *place) {
         cur = cur->u.group.inner;
     }
     while (cur != NULL && cur->kind == EX_FIELD) {
-        if (n < SEMA_MAX_AGG) {
+        if (n < SEMA_DEFER_PATH_MAX) {
             nodes[n++] = cur;
         }
         cur = cur->u.field.base;
@@ -19080,20 +19742,18 @@ static bool check_assign(Sema *s, Stmt *st) {
     if (st->u.assign.target->kind == EX_VAR &&
         !st->u.assign.target->is_global) {
         uint32_t slot = st->u.assign.target->local_slot;
-        if ((size_t)slot < s->moved.len) {
-            s->moved.items[slot] = 0;
-        }
+        moved_path_clear(s, slot, NULL, 0);
     } else if (st->u.assign.target->kind == EX_FIELD) {
-        Expr *fb = unwrap_group_expr(st->u.assign.target->u.field.base);
-        if (fb != NULL && fb->kind == EX_VAR && !fb->is_global &&
-            !type_is_ref_id(s, fb->resolved_type) &&
-            type_kind(s, fb->resolved_type) == TY_STRUCT) {
-            uint32_t fidx = st->u.assign.target->field_index;
-            uint32_t fbit = (fidx < 16u) ? (1u << fidx) : SEMA_MOVED_WHOLE;
-            uint32_t slot = fb->local_slot;
-            if ((size_t)slot < s->moved.len) {
-                s->moved.items[slot] &= ~fbit;
-            }
+        uint32_t slot = 0;
+        TypeId root_ty = TID_INVALID;
+        uint32_t fields[SEMA_MOVE_PATH_MAX];
+        uint8_t plen = 0;
+        size_t root_off = 0;
+        size_t through_off = 0;
+        if (field_chain_path(s, st->u.assign.target, &slot, &root_ty,
+                             fields, &plen, &root_off, &through_off) ==
+            FIELD_PATH_OK) {
+            moved_path_clear(s, slot, fields, plen);
         }
     }
     return true;
@@ -19537,7 +20197,7 @@ static bool prepare_match_scrutinee(Sema *s, Expr *scr, size_t kw_offset,
             }
             scr->local_slot = slot;
             set_real(scr, ty);
-            if (s->moved.items[slot]) {
+            if (moved_slot_moved(s, slot)) {
                 diag_set(s->diag, E0401, scr->u.var.name.offset, NULL);
                 return false;
             }
@@ -19694,22 +20354,20 @@ static void match_arm_bind(Sema *s, MatchArm *arm, TypeId scrut_ty,
  * payload it inspects, and whatever it moves from outer scopes stays moved in
  * every later arm. */
 static bool check_match_guard(Sema *s, MatchArm *arm, size_t pre_len,
-                              uint32_t *pre_snap) {
+                              MoveSnap *pre_snap) {
     uint32_t mark = s->next_borrow_id;
     size_t i;
     if (!check_expr(s, arm->guard, TID_BOOL, E0307, SIZE_MAX)) {
         return false;
     }
     for (i = 0; i < arm->nbinds && arm->bind_slots != NULL; i++) {
-        if (s->moved.items[arm->bind_slots[i]] != 0) {
+        if (moved_slot_moved(s, arm->bind_slots[i])) {
             diag_set(s->diag, E0401, arm->guard->span.offset,
                      "cannot move a pattern binding in a match guard");
             return false;
         }
     }
-    for (i = 0; i < pre_len; i++) {
-        pre_snap[i] |= s->moved.items[i];
-    }
+    moved_merge_current_into_snap(s, pre_len, pre_snap);
     clear_temp_borrows_since(s, mark);
     return true;
 }
@@ -19765,8 +20423,8 @@ static bool check_match(Sema *s, Stmt *st) {
     MatchCoverage cov;
     RefOrigin scr_orig;
     size_t pre_len;
-    uint32_t *pre_snap;
-    uint32_t *accum;
+    MoveSnap *pre_snap;
+    MoveSnap *accum;
     size_t ai;
     uint32_t mark = s->next_borrow_id;
     uint32_t arms_mark;
@@ -19798,12 +20456,10 @@ static bool check_match(Sema *s, Stmt *st) {
     match_cov_init(&cov, s, sty);
     pre_len = s->local_types.len;
     pre_snap = moved_snapshot(s, pre_len);
-    accum = (uint32_t *)xcalloc_or_fatal(pre_len == 0 ? 1 : pre_len,
-                                         sizeof(uint32_t));
+    accum = moved_snapshot_empty(pre_len);
 
     for (ai = 0; ai < st->u.match_s.narms; ai++) {
         MatchArm *arm = &st->u.match_s.arms[ai];
-        size_t bi;
         bool body_ok;
         moved_restore(s, pre_len, pre_snap);
         if (!check_match_pattern(s, arm, &cov, owned)) {
@@ -19829,13 +20485,9 @@ static bool check_match(Sema *s, Stmt *st) {
         if (!body_ok) {
             goto cleanup;
         }
-        for (bi = 0; bi < pre_len; bi++) {
-            accum[bi] |= s->moved.items[bi];
-        }
+        moved_merge_current_into_snap(s, pre_len, accum);
     }
-    for (ai = 0; ai < pre_len; ai++) {
-        s->moved.items[ai] |= accum[ai];
-    }
+    moved_merge_snap_into_current(s, accum);
     if (!match_cov_complete(&cov)) {
         diag_set(s->diag, E0325, st->u.match_s.kw_offset, NULL);
         goto cleanup;
@@ -19843,8 +20495,8 @@ static bool check_match(Sema *s, Stmt *st) {
     ok = true;
 
 cleanup:
-    free(pre_snap);
-    free(accum);
+    moved_snap_free(pre_snap);
+    moved_snap_free(accum);
     match_cov_free(&cov);
     if (is_temp) {
         s->active_matches = active.outer;
@@ -19903,8 +20555,8 @@ static bool check_match_expr(Sema *s, Expr *e, TypeId want, SType *out) {
     size_t deferred_cap = 0;
     TypeId rty = want;
     size_t pre_len;
-    uint32_t *pre_snap;
-    uint32_t *accum;
+    MoveSnap *pre_snap;
+    MoveSnap *accum;
     size_t ai;
     uint32_t mark = s->next_borrow_id;
     bool owned = false;
@@ -19937,13 +20589,11 @@ static bool check_match_expr(Sema *s, Expr *e, TypeId want, SType *out) {
     match_cov_init(&cov, s, sty);
     pre_len = s->local_types.len;
     pre_snap = moved_snapshot(s, pre_len);
-    accum = (uint32_t *)xcalloc_or_fatal(pre_len == 0 ? 1 : pre_len,
-                                         sizeof(uint32_t));
+    accum = moved_snapshot_empty(pre_len);
 
     for (ai = 0; ai < e->u.match_e.narms; ai++) {
         MatchArm *arm = &e->u.match_e.arms[ai];
         uint32_t arm_mark = s->next_borrow_id;
-        size_t bi;
         moved_restore(s, pre_len, pre_snap);
         if (!check_match_pattern(s, arm, &cov, owned)) {
             goto cleanup;
@@ -20019,9 +20669,7 @@ static bool check_match_expr(Sema *s, Expr *e, TypeId want, SType *out) {
         stash_arm_borrows(s, arm_mark,
                           type_contains_ref(s, arm->value->resolved_type),
                           &stash, &nstash, &stash_cap);
-        for (bi = 0; bi < pre_len; bi++) {
-            accum[bi] |= s->moved.items[bi];
-        }
+        moved_merge_current_into_snap(s, pre_len, accum);
     }
     if (type_contains_ref(s, rty)) {
         for (ai = 0; ai < nstash; ai++) {
@@ -20063,17 +20711,15 @@ static bool check_match_expr(Sema *s, Expr *e, TypeId want, SType *out) {
             }
         }
     }
-    for (ai = 0; ai < pre_len; ai++) {
-        s->moved.items[ai] |= accum[ai];
-    }
+    moved_merge_snap_into_current(s, accum);
     set_real(e, rty);
     *out = make_real(rty);
     ok = true;
 
 cleanup:
     resume_borrows(s, lifted, mark, arms_mark);
-    free(pre_snap);
-    free(accum);
+    moved_snap_free(pre_snap);
+    moved_snap_free(accum);
     free(stash);
     free(deferred);
     match_cov_free(&cov);
@@ -20594,7 +21240,7 @@ static bool sema_resolve_jump(Sema *s, Stmt *st) {
 
 static bool check_defer(Sema *s, Stmt *st) {
     size_t cutoff = s->local_types.len;
-    uint32_t *snap = moved_snapshot(s, cutoff);
+    MoveSnap *snap = moved_snapshot(s, cutoff);
     NllBlockCtx *saved_nll = s->nll_ctx;
     size_t fi = s->defer_top;
     size_t depth = s->scope_count;
@@ -20627,16 +21273,16 @@ static bool check_defer(Sema *s, Stmt *st) {
     s->defers[fi].nrefs = 0;
     s->defers[fi].refs_cap = 0;
     moved_restore(s, cutoff, snap);
-    free(snap);
+    moved_snap_free(snap);
     return ok;
 }
 
 static bool check_select_stmt(Sema *s, Stmt *st) {
     size_t i;
     size_t pre_len;
-    uint32_t *base_snap;
-    uint32_t *pre_snap;
-    uint32_t *accum;
+    MoveSnap *base_snap;
+    MoveSnap *pre_snap;
+    MoveSnap *accum;
     bool seen_default = false;
     if (st->u.select_s.narms == 0) {
         diag_set(s->diag, E0372, st->u.select_s.kw_offset,
@@ -20716,38 +21362,23 @@ static bool check_select_stmt(Sema *s, Stmt *st) {
     pre_len = s->local_types.len;
     base_snap = moved_snapshot(s, pre_len);
     pre_snap = moved_snapshot(s, pre_len);
-    accum = (uint32_t *)calloc(pre_len == 0 ? 1u : pre_len, sizeof(uint32_t));
-    if (accum == NULL) {
-        free(base_snap);
-        free(pre_snap);
-        internal_error_fatal("out of memory checking select");
-    }
+    accum = moved_snapshot_empty(pre_len);
     for (i = 0; i < st->u.select_s.narms; i++) {
         SelectArm *arm = &st->u.select_s.arms[i];
         moved_restore(s, pre_len, pre_snap);
         if (!check_stmt(s, arm->body)) {
-            free(base_snap);
-            free(pre_snap);
-            free(accum);
+            moved_snap_free(base_snap);
+            moved_snap_free(pre_snap);
+            moved_snap_free(accum);
             return false;
         }
-        {
-            size_t bi;
-            for (bi = 0; bi < pre_len; bi++) {
-                accum[bi] |= s->moved.items[bi];
-            }
-        }
+        moved_merge_current_into_snap(s, pre_len, accum);
     }
     moved_restore(s, pre_len, base_snap);
-    {
-        size_t bi;
-        for (bi = 0; bi < pre_len; bi++) {
-            s->moved.items[bi] |= accum[bi];
-        }
-    }
-    free(base_snap);
-    free(pre_snap);
-    free(accum);
+    moved_merge_snap_into_current(s, accum);
+    moved_snap_free(base_snap);
+    moved_snap_free(pre_snap);
+    moved_snap_free(accum);
     return true;
 }
 
@@ -20818,11 +21449,10 @@ static bool check_stmt_inner(Sema *s, Stmt *st) {
         return check_const_stmt(s, st);
     case ST_IF: {
         size_t pre_len;
-        uint32_t *pre_snap;
-        uint32_t *then_moved;
+        MoveSnap *pre_snap;
+        MoveSnap *then_moved;
         bool then_exits;
         bool else_exits = false;
-        size_t i;
         if (!check_expr(s, st->u.if_s.cond, TID_BOOL, E0307, SIZE_MAX)) {
             return false;
         }
@@ -20831,7 +21461,7 @@ static bool check_stmt_inner(Sema *s, Stmt *st) {
         pre_snap = moved_snapshot(s, pre_len);
         then_exits = stmt_definitely_exits(st->u.if_s.then_stmt);
         if (!check_stmt(s, st->u.if_s.then_stmt)) {
-            free(pre_snap);
+            moved_snap_free(pre_snap);
             return false;
         }
         then_moved = moved_snapshot(s, pre_len);
@@ -20839,8 +21469,8 @@ static bool check_stmt_inner(Sema *s, Stmt *st) {
         if (st->u.if_s.else_stmt != NULL) {
             else_exits = stmt_definitely_exits(st->u.if_s.else_stmt);
             if (!check_stmt(s, st->u.if_s.else_stmt)) {
-                free(pre_snap);
-                free(then_moved);
+                moved_snap_free(pre_snap);
+                moved_snap_free(then_moved);
                 return false;
             }
         }
@@ -20848,21 +21478,17 @@ static bool check_stmt_inner(Sema *s, Stmt *st) {
             /* Only the else path (or no path, without else) continues. */
         } else if (!then_exits && else_exits) {
             /* Only the then path continues. */
-            for (i = 0; i < pre_len; i++) {
-                s->moved.items[i] = then_moved[i];
-            }
+            moved_restore(s, pre_len, then_moved);
         } else if (!then_exits && !else_exits) {
-            for (i = 0; i < pre_len; i++) {
-                s->moved.items[i] |= then_moved[i];
-            }
+            moved_merge_snap_into_current(s, then_moved);
         }
-        free(pre_snap);
-        free(then_moved);
+        moved_snap_free(pre_snap);
+        moved_snap_free(then_moved);
         return true;
     }
     case ST_FOR: {
         size_t pre_len;
-        uint32_t *pre_snap;
+        MoveSnap *pre_snap;
         size_t ci;
         pre_len = s->local_types.len;
         if (!sema_enter_loop(s, pre_len, st->u.for_s.has_label,
@@ -20886,7 +21512,7 @@ static bool check_stmt_inner(Sema *s, Stmt *st) {
             if (!ok_init) {
                 sema_leave_loop(s);
                 pop_scope(s);
-                free(pre_snap);
+                moved_snap_free(pre_snap);
                 return false;
             }
             clear_temp_borrows(s);
@@ -20899,7 +21525,7 @@ static bool check_stmt_inner(Sema *s, Stmt *st) {
             if (!check_contract_clause(s, cl, false, false)) {
                 sema_leave_loop(s);
                 pop_scope(s);
-                free(pre_snap);
+                moved_snap_free(pre_snap);
                 return false;
             }
             cl->index = s->contract_counts[cl->kind]++;
@@ -20912,33 +21538,33 @@ static bool check_stmt_inner(Sema *s, Stmt *st) {
         if (!check_expr(s, st->u.for_s.cond, TID_BOOL, E0307, SIZE_MAX)) {
             sema_leave_loop(s);
             pop_scope(s);
-            free(pre_snap);
+            moved_snap_free(pre_snap);
             return false;
         }
         clear_temp_borrows(s);
         if (!check_stmt(s, st->u.for_s.body)) {
             sema_leave_loop(s);
             pop_scope(s);
-            free(pre_snap);
+            moved_snap_free(pre_snap);
             return false;
         }
         if (st->u.for_s.step != NULL) {
             if (!check_stmt(s, st->u.for_s.step)) {
                 sema_leave_loop(s);
                 pop_scope(s);
-                free(pre_snap);
+                moved_snap_free(pre_snap);
                 return false;
             }
         }
         sema_leave_loop(s);
         pop_scope(s);
         moved_restore(s, pre_len, pre_snap);
-        free(pre_snap);
+        moved_snap_free(pre_snap);
         return true;
     }
     case ST_WHILE: {
         size_t pre_len;
-        uint32_t *pre_snap;
+        MoveSnap *pre_snap;
         size_t ci;
         pre_len = s->local_types.len;
         if (!sema_enter_loop(s, pre_len, st->u.while_s.has_label,
@@ -20967,23 +21593,23 @@ static bool check_stmt_inner(Sema *s, Stmt *st) {
         pre_snap = moved_snapshot(s, pre_len);
         if (!check_expr(s, st->u.while_s.cond, TID_BOOL, E0307, SIZE_MAX)) {
             sema_leave_loop(s);
-            free(pre_snap);
+            moved_snap_free(pre_snap);
             return false;
         }
         clear_temp_borrows(s);
         if (!check_stmt(s, st->u.while_s.body)) {
             sema_leave_loop(s);
-            free(pre_snap);
+            moved_snap_free(pre_snap);
             return false;
         }
         sema_leave_loop(s);
         moved_restore(s, pre_len, pre_snap);
-        free(pre_snap);
+        moved_snap_free(pre_snap);
         return true;
     }
     case ST_LOOP: {
         size_t pre_len = s->local_types.len;
-        uint32_t *pre_snap;
+        MoveSnap *pre_snap;
         if (!sema_enter_loop(s, pre_len, st->u.loop_s.has_label,
                              st->u.loop_s.label, st->u.loop_s.loop_id)) {
             return false;
@@ -20997,17 +21623,17 @@ static bool check_stmt_inner(Sema *s, Stmt *st) {
         pre_snap = moved_snapshot(s, pre_len);
         if (!check_stmt(s, st->u.loop_s.body)) {
             sema_leave_loop(s);
-            free(pre_snap);
+            moved_snap_free(pre_snap);
             return false;
         }
         sema_leave_loop(s);
         moved_restore(s, pre_len, pre_snap);
-        free(pre_snap);
+        moved_snap_free(pre_snap);
         return true;
     }
     case ST_DO_WHILE: {
         size_t pre_len = s->local_types.len;
-        uint32_t *pre_snap;
+        MoveSnap *pre_snap;
         if (!sema_enter_loop(s, pre_len, st->u.do_s.has_label,
                              st->u.do_s.label, st->u.do_s.loop_id)) {
             return false;
@@ -21021,18 +21647,18 @@ static bool check_stmt_inner(Sema *s, Stmt *st) {
         pre_snap = moved_snapshot(s, pre_len);
         if (!check_stmt(s, st->u.do_s.body)) {
             sema_leave_loop(s);
-            free(pre_snap);
+            moved_snap_free(pre_snap);
             return false;
         }
         if (!check_expr(s, st->u.do_s.cond, TID_BOOL, E0307, SIZE_MAX)) {
             sema_leave_loop(s);
-            free(pre_snap);
+            moved_snap_free(pre_snap);
             return false;
         }
         clear_temp_borrows(s);
         sema_leave_loop(s);
         moved_restore(s, pre_len, pre_snap);
-        free(pre_snap);
+        moved_snap_free(pre_snap);
         return true;
     }
     case ST_RETURN:
@@ -21223,11 +21849,9 @@ static bool check_stmt_inner(Sema *s, Stmt *st) {
     case ST_TRY: {
         TypeId err;
         size_t pre_len;
-        uint32_t *pre_snap;
-        uint32_t *try_snap;
-        uint32_t *catch_snap;
+        MoveSnap *pre_snap;
+        MoveSnap *try_snap;
         uint32_t slot;
-        size_t mi;
         if (s->defer_top > 0) {
             diag_set(s->diag, E0357, st->u.try_s.kw_offset,
                      "try cannot transfer control out of a defer body");
@@ -21244,7 +21868,7 @@ static bool check_stmt_inner(Sema *s, Stmt *st) {
         pre_len = s->local_types.len;
         pre_snap = moved_snapshot(s, pre_len);
         if (!check_stmt(s, st->u.try_s.body)) {
-            free(pre_snap);
+            moved_snap_free(pre_snap);
             return false;
         }
         try_snap = moved_snapshot(s, pre_len);
@@ -21256,18 +21880,14 @@ static bool check_stmt_inner(Sema *s, Stmt *st) {
                   st->u.try_s.catch_name, err, slot);
         if (!check_stmt(s, st->u.try_s.catch_body)) {
             pop_scope(s);
-            free(pre_snap);
-            free(try_snap);
+            moved_snap_free(pre_snap);
+            moved_snap_free(try_snap);
             return false;
         }
         pop_scope(s);
-        catch_snap = moved_snapshot(s, pre_len);
-        for (mi = 0; mi < pre_len; mi++) {
-            s->moved.items[mi] |= try_snap[mi] | catch_snap[mi];
-        }
-        free(pre_snap);
-        free(try_snap);
-        free(catch_snap);
+        moved_merge_snap_into_current(s, try_snap);
+        moved_snap_free(pre_snap);
+        moved_snap_free(try_snap);
         return true;
     }
     case ST_SCOPE: {
@@ -23938,6 +24558,7 @@ static bool global_init_pass(Sema *s) {
             s->moved.items = NULL;
             s->moved.len = 0;
             s->moved.cap = 0;
+            memset(&s->moved_paths, 0, sizeof(s->moved_paths));
             s->ref_ext.items = NULL;
             s->ref_ext.len = 0;
             s->ref_ext.cap = 0;
@@ -24417,6 +25038,7 @@ static bool body_pass(Sema *s) {
         s->moved.items = NULL;
         s->moved.len = 0;
         s->moved.cap = 0;
+        memset(&s->moved_paths, 0, sizeof(s->moved_paths));
         s->ref_ext.items = NULL;
         s->ref_ext.len = 0;
         s->ref_ext.cap = 0;

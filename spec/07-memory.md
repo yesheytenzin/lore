@@ -219,10 +219,13 @@ only in mutable reference types `&mut T` and mutable borrow expressions
     allowed only when the referent was declared before the defer; a
     temporary or local reference declared at/after the defer, or an unknown
     local-origin reference, is `E0408` at the assignment/reference site. A
-    deferred body observes precise field/index paths: later moves overlapping
-    an observed path are `E0357`, while disjoint field moves and mutations
-    are allowed (assignments that reinitialize an observed binding are allowed
-    if any stored references remain sound).
+    deferred body observes precise field/index paths (up to 64 segments:
+    constant literal indexes are exact and dynamic indexes conservatively
+    overlap every index at that level; deeper paths keep their protected
+    prefix): later moves overlapping an observed path are `E0357`, while
+    disjoint field moves and mutations are allowed (assignments that
+    reinitialize an observed binding are allowed if any stored references
+    remain sound).
     Types containing references are **not Send**, so they cannot cross
     `spawn` (`E0332`); in FFI contexts references map to borrowed C pointers
     (`const T *`/`T *`) and require `unchecked` (§11).
@@ -263,14 +266,18 @@ only in mutable reference types `&mut T` and mutable borrow expressions
   a field path rooted at a local/reference/call-returning-reference, or a
   temporary place: a call, method call, struct literal, enum variant
   constructor, or match expression result, a parenthesized expression whose
-  inner place is allowed, or a nested field/index path rooted at such a
-  temporary (for example `&mk().f`, `&mk().inner.f`, or `&mk().a[i]`). A
-  literal, arithmetic value, unparenthesized invalid expression, or whole
-  reference/slice/array field is `E0405` at the `&` token. The target variable
-  must be in scope (`E0301`/`E0316`), must have a non-reference non-void type
-  (`E0405` for a reference variable), and must not be moved (`E0401` at the
-  target identifier). Constants and mutable module globals are not borrowable
-  (`E0405` at the `&` token); copy them into a local first. A borrowed
+  inner place is allowed, a local fixed-array element (`a[i]`, `s.h[i]`,
+  including nested field paths and references), or a nested field/index path
+  rooted at such a temporary (for example `&mk().f`, `&mk().inner.f`, or
+  `&mk().a[i]`). A literal, arithmetic value, unparenthesized invalid
+  expression, or whole reference/slice/array field is `E0405` at the `&`
+  token. The target variable must be in scope (`E0301`/`E0316`), must have a
+  non-reference non-void type (`E0405` for a reference variable), and must not
+  be moved (`E0401` at the target identifier). A fixed-array element borrow
+  checks its `i64` index and traps `R0010` out of bounds at runtime; borrowing
+  a reference-typed array element (`&&T`) or an element of a global array is
+  `E0405`. Constants and mutable module globals are not borrowable (`E0405`
+  at the `&` token); copy them into a local first. A borrowed
   temporary value is materialized in a hidden slot for the lifetime of the
   enclosing statement/call and destroyed at the end of the enclosing full
   expression in reverse creation order; a `&mut` borrow may mutate it (or a
@@ -285,10 +292,13 @@ only in mutable reference types `&mut T` and mutable borrow expressions
   `x` cannot be assigned or moved while either lives. `&mut` through a shared
   reference is `E0404`, a moved field is `E0401`, and a field that is itself a
   reference, slice, or array, a value returned by a call, and a global are
-  `E0405`. A temporary path may also traverse fixed-array element indexes
-  (`&mk().a[i]`), each checked as `R0010`; the materialized temporary root is
-  writable through `&mut` and destroyed at full-expression end. The reference
-  inherits the root's origin.
+  `E0405`. A local fixed-array element path (`&a[i]`, `&s.h[i]`, and through
+  a reference) borrows the root binding as a whole under the same conflict
+  rules and checks each index as `R0010`; its element type must itself be
+  non-reference. A temporary path may also traverse fixed-array element
+  indexes (`&mk().a[i]`), each checked as `R0010`; the materialized temporary
+  root is writable through `&mut` and destroyed at full-expression end. The
+  reference inherits the root's origin.
 * The result type is the interned reference type `&T` or `&mut T` for the
   target's declared type `T`. A borrow expression is well-typed as a call
   argument expecting the exact reference type or as the initializer of a
@@ -715,30 +725,46 @@ fields, plus a whole-binding bit `1u << 16`):
 
 * Moving field `f` sets bit `1u << f`. Sibling fields whose bits remain `0`
   may still be read, moved, or reassigned.
-* Reading or moving a field whose bit is set, or accessing any field of a
-  whole-moved struct, reports `E0401`.
+* Nested field paths (`o.m.inner`) rooted at a direct local binding are
+  tracked as an ordered field-index path (stored separately from the direct
+  field bitset, in snapshots and control-flow merges just like the bitmask;
+  paths longer than 32 unwind to a conservative moved prefix). Moving a nested
+  path marks exactly that subpath and prevents whole-parent/ancestor uses and
+  overlapping descendant moves, while disjoint sibling paths remain readable,
+  movable, and borrowable.
+* Reading or moving a field whose path overlaps a moved bit/path, or accessing
+  any field of a whole-moved struct, reports `E0401`. Using a parent field as a
+  whole value is an overlap with a moved child and reports `E0401`.
 * Using the struct binding as a whole (value move, borrow `&p`/`&mut p`,
-  `match`, or deref lvalue) while **any** field bit or the whole-binding bit
-  is set reports `E0401`.
-* Assigning to a moved field (`p.f = val;`) is allowed as long as `p` is not
-  whole-moved and clears bit `1u << f`; once all moved field bits are cleared,
-  the whole binding is unmoved again. Assigning to the whole binding
-  (`p = val;`) clears the entire bitmask.
+  `match`, or deref lvalue) while **any** field bit, nested path, or the
+  whole-binding bit is set reports `E0401` (except borrowing a disjoint direct
+  field path, which checks its own path).
+* Assigning to a moved field (`p.f = val;`) or nested field (`o.m.inner =
+  val;`) is allowed as long as the target root is not whole-moved and clears
+  the target's direct bit/path recursively (all moved descendant paths below
+  the assigned place), leaving moved ancestors/siblings intact; once all moved
+  bits/paths are cleared the binding is unmoved again. Assigning to the whole
+  binding (`p = val;`) clears the entire bitmask and path list.
 * Control-flow merges (`if`, `match`, `select`, `try`/`catch`) combine move
-  bitmasks with bitwise OR so a field moved on any path is treated as moved
-  after the merge. Moving a field out of an outer binding inside a loop or
-  across a backward `goto` remains `E0401` (§07.3); moving while the root is
-  borrowed remains `E0402`.
+  bitmasks with bitwise OR and path sets by union so a field or nested path
+  moved on any path is treated as moved after the merge. Moving a field out of
+  an outer binding inside a loop or across a backward `goto` remains `E0401`
+  (§07.3); moving while the root is borrowed remains `E0402`.
 
 Moving a field out of a reference (`&T`/`&mut T`) is `E0407`; moving a field
-out of a drop-managed struct is `E0349`; nested/indirect field roots other
-than a local variable identifier are `E0407`. Copy-scalar fields (`bool`,
-integers, `f32`/`f64`, `str`, handles, arrays of Copy scalars) never move the
-aggregate. Nested field assignment and compound update (`o.i.x = v`,
-`o.i.x += v`, also through references, globals, and non-Copy fields) are
-ordinary place writes rather than moves: they resolve the place once, write
-back through the chain, and destroy a replaced drop-managed final field once.
-The reference interpreter applies the same compile-time checks in lockstep.
+out of a drop-managed aggregate is `E0349`; field roots that are not a direct
+local variable chain (temporary/call roots, globals, reference fields) are
+`E0407`. For an accepted nested move of a cleanup-bearing value, lowering
+clears the exact moved subobject in place (recursively zeroing its value slot)
+so the enclosing aggregate's destructor cannot drop or release it a second
+time; VM zero values are materialized as typed zero aggregates for the same
+reason. Copy-scalar fields (`bool`, integers, `f32`/`f64`, `str`, handles,
+arrays of Copy scalars) never move the aggregate. Nested field assignment and
+compound update (`o.i.x = v`, `o.i.x += v`, also through references, globals,
+and non-Copy fields) are ordinary place writes rather than moves: they resolve
+the place once, write back through the chain, and destroy a replaced
+drop-managed final field once. The reference interpreter applies the same
+compile-time checks in lockstep.
 
 ## §07.11 Unchecked boundary, waivers, and audit
 

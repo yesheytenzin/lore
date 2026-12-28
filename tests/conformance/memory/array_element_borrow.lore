@@ -1,0 +1,31 @@
+// test: local fixed-array elements can be borrowed shared and mutably through locals, fields, and references
+// expect: 4
+// expect: 7
+// expect: 25
+// expect: 35
+// expect: 5
+// expect: hello
+struct Box { i64[3] h; i32 tag; }
+i64 get(&i64 x) { return *x; }
+void bump(&mut i64 x) { *x += 5; }
+i64 sum2(&i64 a, &i64 b) { return *a + *b; }
+void bump_box(&mut Box b) { bump(&mut b.h[1]); }
+i64 rdstr(&str s) { return str_len(*s) as i64; }
+void setstr(&mut str s, str v) { *s = v; }
+i32 main() {
+    i64[3] a = [1, 2, 3];
+    print_i64(sum2(&a[0], &a[2])); print_nl();
+    bump(&mut a[1]);
+    print_i64(get(&a[1])); print_nl();
+    Box b = Box { h: [10, 20, 30], tag: 1 };
+    bump_box(&mut b);
+    print_i64(get(&b.h[1])); print_nl();
+    &mut Box rb = &mut b;
+    bump(&mut rb.h[2]);
+    print_i64(get(&rb.h[2])); print_nl();
+    str[2] ss = ["abc", "de"];
+    print_i64(rdstr(&ss[0]) + rdstr(&ss[1])); print_nl();
+    setstr(&mut ss[1], "hello");
+    print_str(ss[1]); print_nl();
+    return 0;
+}

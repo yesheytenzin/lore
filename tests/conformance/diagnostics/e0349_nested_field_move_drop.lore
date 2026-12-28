@@ -1,0 +1,13 @@
+// test: moving a nested field out of a destructor-managed aggregate is E0349
+// expect-error: E0349
+struct Leaf { i64 a; }
+struct Res { i64 id; }
+drop Res { print_i64(self.id); }
+struct Mid { Leaf leaf; Res r; }
+struct Outer { Mid m; }
+i64 take(Leaf v) { return v.a; }
+i32 main() {
+    Outer o = Outer { m: Mid { leaf: Leaf { a: 1 }, r: Res { id: 2 } } };
+    print_i64(take(o.m.leaf));
+    return 0;
+}

@@ -4450,12 +4450,14 @@ class Sema:
         self.loop_depth = 0
         self.loop_labels = []
         self.moved = {}
+        self.moved_paths = {}
         self.borrow_s = {}
         self.shared_view_field = None
         self.borrow_m = {}
         self.defer_prots = []
         self.defer_refs = []
         self.defer_field_observe_hold = False
+        self.field_path_base = False
         self.lvalue_observe_hold = False
         self.slot_ref_order = {}
         self.reserved_m = {}
@@ -5857,13 +5859,130 @@ class Sema:
 
     # -- state helpers -----------------------------------------------------
 
+    def copy_moved_state(self):
+        return (dict(self.moved),
+                {k: list(v) for k, v in self.moved_paths.items()})
+
+    def restore_moved_state(self, state):
+        self.moved = dict(state[0])
+        self.moved_paths = {k: list(v) for k, v in state[1].items()}
+
     def snap(self):
-        return dict(self.moved)
+        return self.copy_moved_state()
 
     def restore(self, snap):
-        self.moved = dict(snap)
+        self.restore_moved_state(snap)
 
-    def defer_check_ref_path(self, sid, fields, root_ty, pos):
+    @staticmethod
+    def moved_path_overlap(p, fields):
+        if not p or not fields:
+            return True
+        m = min(len(p), len(fields))
+        return p[:m] == tuple(fields[:m])
+
+    def moved_any(self, sid):
+        if self.moved.get(sid, 0) != 0:
+            return True
+        return bool(self.moved_paths.get(sid))
+
+    def moved_path_is_moved(self, sid, fields):
+        bits = self.moved.get(sid, 0)
+        if bits & MOVED_WHOLE:
+            return True
+        fields = tuple(fields)
+        if not fields:
+            return bits != 0 or bool(self.moved_paths.get(sid))
+        if fields[0] < 16 and (bits & (1 << fields[0])) != 0:
+            return True
+        return any(self.moved_path_overlap(p, fields)
+                   for p in self.moved_paths.get(sid, []))
+
+    def moved_path_record(self, sid, fields):
+        fields = tuple(fields)
+        if len(fields) == 0:
+            self.moved[sid] = MOVED_WHOLE
+            self.moved_paths.pop(sid, None)
+            return
+        if len(fields) == 1:
+            if fields[0] < 16:
+                self.moved[sid] = (self.moved.get(sid, 0) |
+                                   (1 << fields[0]))
+            else:
+                self.moved[sid] = self.moved.get(sid, 0) | MOVED_WHOLE
+            return
+        fields = fields[:32]
+        paths = self.moved_paths.setdefault(sid, [])
+        if fields not in paths:
+            paths.append(fields)
+
+    def moved_path_clear(self, sid, fields):
+        fields = tuple(fields)
+        if len(fields) == 0:
+            self.moved[sid] = 0
+            self.moved_paths.pop(sid, None)
+            return
+        if len(fields) == 1:
+            if fields[0] < 16:
+                self.moved[sid] = (self.moved.get(sid, 0) &
+                                   ~(1 << fields[0]))
+            else:
+                self.moved[sid] = self.moved.get(sid, 0) & ~MOVED_WHOLE
+        paths = self.moved_paths.get(sid)
+        if paths:
+            kept = [p for p in paths
+                    if not (len(p) >= len(fields) and
+                            p[:len(fields)] == fields)]
+            if kept:
+                self.moved_paths[sid] = kept
+            else:
+                self.moved_paths.pop(sid, None)
+
+    def moved_merge_pre(self, pre, *states):
+        bits = {k: pre[0].get(k, 0) for k in pre[0]}
+        paths = {k: list(v) for k, v in pre[1].items() if k in bits}
+        for st in states:
+            for k in bits:
+                bits[k] = bits[k] | st[0].get(k, 0)
+                for p in st[1].get(k, []):
+                    cur = paths.setdefault(k, [])
+                    if p not in cur:
+                        cur.append(p)
+        return (bits, paths)
+
+    def moved_merge_into_current(self, state):
+        for k, v in state[0].items():
+            self.moved[k] = self.moved.get(k, 0) | v
+        for k, pl in state[1].items():
+            cur = self.moved_paths.setdefault(k, [])
+            for p in pl:
+                if p not in cur:
+                    cur.append(p)
+
+    def defer_const_index(self, e):
+        e = unwrap_expr(e)
+        if e is None:
+            return None
+        if isinstance(e, IntLit):
+            return e.value
+        if isinstance(e, Unary) and e.op == "-":
+            inner = unwrap_expr(e.operand)
+            if isinstance(inner, IntLit):
+                return -inner.value
+        if isinstance(e, Var):
+            obj, kind = self.lookup_lexical(e.name)
+            if kind == "const" and obj is not None:
+                cd = obj
+                if cd.state != 2:
+                    self.eval_const_decl(cd)
+                if is_int_type(cd.typ):
+                    return cd.value
+        return None
+
+    def defer_index_seg(self, e):
+        v = self.defer_const_index(e)
+        return ("i", v)
+
+    def defer_check_ref_path(self, sid, segs, root_ty, pos):
         if not self.defer_cutoffs:
             return
         cutoff = self.defer_cutoffs[-1]
@@ -5876,17 +5995,17 @@ class Sema:
                     "E0408", pos,
                     detail="deferred body observes a value that may hold a reference to shorter-lived storage")
         refs = self.defer_refs[-1]
-        key = (sid, tuple(fields[:8]))
+        key = (sid, tuple(segs))
         if key not in refs:
             refs.append(key)
 
-    def defer_check_ref(self, sym, tok, fields=(), root_ty=None):
+    def defer_check_ref(self, sym, tok, segs=(), root_ty=None):
         if not self.defer_cutoffs:
             return
         pos = tok if isinstance(tok, tuple) else (tok.line, tok.col)
         if root_ty is None:
             root_ty = sym.typ
-        self.defer_check_ref_path(sym.id, fields, root_ty, pos)
+        self.defer_check_ref_path(sym.id, segs, root_ty, pos)
 
     def defer_place_collect(self, e):
         e = unwrap_expr(e)
@@ -5903,12 +6022,18 @@ class Sema:
             r = self.defer_place_collect(e.base)
             if r is None:
                 return None
-            sid, fields, root_ty = r
-            if len(fields) < 8 and e.field_index is not None:
-                fields = fields + [e.field_index]
-            return (sid, fields, root_ty)
+            sid, segs, root_ty = r
+            if len(segs) < 64 and e.field_index is not None:
+                segs = segs + [("f", e.field_index)]
+            return (sid, segs, root_ty)
         if isinstance(e, Index):
-            return self.defer_place_collect(e.base)
+            r = self.defer_place_collect(e.base)
+            if r is None:
+                return None
+            sid, segs, root_ty = r
+            if len(segs) < 64:
+                segs = segs + [self.defer_index_seg(e.idx)]
+            return (sid, segs, root_ty)
         if isinstance(e, Unary) and e.op == "*":
             return self.defer_place_collect(e.operand)
         if isinstance(e, SliceExpr):
@@ -5923,36 +6048,45 @@ class Sema:
         r = self.defer_place_collect(place)
         if r is None:
             return
-        sid, fields, root_ty = r
+        sid, segs, root_ty = r
         pos = where if isinstance(where, tuple) else (where.line, where.col)
-        self.defer_check_ref_path(sid, fields, root_ty, pos)
+        self.defer_check_ref_path(sid, segs, root_ty, pos)
 
     @staticmethod
-    def defer_overlaps(p, sid, fields):
+    def defer_seg_overlap(a, b):
+        if a[0] != b[0]:
+            return False
+        if a[0] == "f":
+            return a[1] == b[1]
+        return a[1] is None or b[1] is None or a[1] == b[1]
+
+    @classmethod
+    def defer_paths_overlap(cls, a, b):
+        if len(a) == 0 or len(b) == 0:
+            return True
+        return all(cls.defer_seg_overlap(x, y)
+                   for x, y in zip(a, b))
+
+    def defer_overlaps(self, p, sid, segs):
         if p[0] != sid:
             return False
-        pf = p[1]
-        f = tuple(fields)
-        if len(f) == 0 or len(pf) == 0:
-            return True
-        minlen = min(len(pf), len(f))
-        return pf[:minlen] == f[:minlen]
+        return self.defer_paths_overlap(p[1], tuple(segs))
 
-    def defer_path_protected(self, sid, fields):
-        return any(self.defer_overlaps(p, sid, fields)
+    def defer_path_protected(self, sid, segs):
+        return any(self.defer_overlaps(p, sid, segs)
                    for p in self.defer_prots)
 
     def defer_slot_protected(self, sid):
         return self.defer_path_protected(sid, ())
 
-    def defer_protect(self, sid, fields, depth, cutoff):
-        fields = tuple(fields)
+    def defer_protect(self, sid, segs, depth, cutoff):
+        segs = tuple(segs)
         for i, p in enumerate(self.defer_prots):
-            if p[0] == sid and p[1] == fields and p[2] == depth:
+            if p[0] == sid and p[1] == segs and p[2] == depth:
                 if p[3] > cutoff:
-                    self.defer_prots[i] = (sid, fields, depth, cutoff)
+                    self.defer_prots[i] = (sid, segs, depth, cutoff)
                 return
-        self.defer_prots.append((sid, fields, depth, cutoff))
+        self.defer_prots.append((sid, segs, depth, cutoff))
 
     def defer_target_collect(self, e):
         e = unwrap_expr(e)
@@ -5966,32 +6100,73 @@ class Sema:
                 return None
             return (sym.id, [], False)
         if isinstance(e, Index):
-            return self.defer_target_collect(e.base)
+            base = unwrap_expr(e.base)
+            through = is_ref_type(getattr(base, "typ", None))
+            r = self.defer_target_collect(e.base)
+            if r is None:
+                return None
+            sid, segs, tr = r
+            if through:
+                tr = True
+            if len(segs) < 64:
+                segs = segs + [self.defer_index_seg(e.idx)]
+            return (sid, segs, tr)
         if isinstance(e, Field):
             base = unwrap_expr(e.base)
             through = is_ref_type(getattr(base, "typ", None))
             r = self.defer_target_collect(e.base)
             if r is None:
                 return None
-            sid, fields, tr = r
+            sid, segs, tr = r
             if through:
                 tr = True
-            if len(fields) < 8 and e.field_index is not None:
-                fields = fields + [e.field_index]
-            return (sid, fields, tr)
+            if len(segs) < 64 and e.field_index is not None:
+                segs = segs + [("f", e.field_index)]
+            return (sid, segs, tr)
         return None
 
-    def defer_ref_store_ok(self, sid, fields, origin, pos):
+    def defer_ref_store_ok(self, sid, segs, origin, pos):
         if not origin[0] or not origin[1]:
             return
         for p in self.defer_prots:
-            if not self.defer_overlaps(p, sid, fields):
+            if not self.defer_overlaps(p, sid, segs):
                 continue
             if (origin[3] or origin[4] == -1 or
                     origin[4] > p[3]):
                 self.fail_pos(
                     "E0408", pos,
                     detail="reference would outlive a deferred body's observed value")
+
+    def field_path_collect(self, e):
+        """Collect a field-only path rooted at a local binding.
+        Returns (status, symbol, root_type, fields, ref_node)."""
+        nodes = []
+        cur = unwrap_expr(e)
+        while isinstance(cur, Field):
+            nodes.append(cur)
+            cur = unwrap_expr(cur.base)
+        if not isinstance(cur, Var) or getattr(cur, "is_global", False):
+            return ("no_root", None, None, (), None)
+        sym, kind = self.lookup_lexical(cur.name)
+        if kind is None and cur.name in self.globals:
+            return ("global", None, None, (), None)
+        if kind != "sym" or sym is None:
+            return ("no_root", None, None, (), None)
+        cur_ty = sym.typ
+        root_ty = cur_ty
+        fields = []
+        for node in reversed(nodes):
+            if is_ref_type(cur_ty):
+                return ("ref", sym, root_ty, tuple(fields), node)
+            if not is_struct_type(cur_ty):
+                return ("bad", sym, root_ty, tuple(fields), None)
+            sd = self.structs[cur_ty[1]]
+            idx = node.field_index
+            if idx is None or idx >= len(sd.fields):
+                return ("bad", sym, root_ty, tuple(fields), None)
+            fields.append(idx)
+            cur_ty = sd.fields[idx].type_ref.resolved
+        return ("ok", sym, root_ty, tuple(fields), None)
 
     def active_m(self, sid):
         return (self.borrow_m.get(sid, 0) -
@@ -6583,6 +6758,7 @@ class Sema:
             self.slot_ref_order = {}
             self.slot_types = {}
             self.moved = {}
+            self.moved_paths = {}
             self.borrow_s = {}
             self.borrow_m = {}
             self.reserved_m = {}
@@ -6601,6 +6777,7 @@ class Sema:
             self.defer_prots = []
             self.defer_refs = []
             self.defer_field_observe_hold = False
+            self.field_path_base = False
             self.lvalue_observe_hold = False
             self.current_fn = None
             self.contract_mode = False
@@ -9758,6 +9935,7 @@ class Sema:
         self.active_matches = []
         self.carry = []
         self.moved = {}
+        self.moved_paths = {}
         self.borrow_s = {}
         self.borrow_m = {}
         self.reserved_m = {}
@@ -9780,6 +9958,7 @@ class Sema:
         self.defer_prots = []
         self.defer_refs = []
         self.defer_field_observe_hold = False
+        self.field_path_base = False
         self.lvalue_observe_hold = False
         self.contract_mode = False
         self.contract_ensures = False
@@ -9888,25 +10067,23 @@ class Sema:
             self.release_marks(mark_n)
             pre = self.snap()
             self.check_stmt(item.then_stmt)
-            then_moved = dict(self.moved)
+            then_moved = self.copy_moved_state()
             self.restore(pre)
             if item.else_stmt is not None:
                 self.check_stmt(item.else_stmt)
-            else_moved = dict(self.moved)
+            else_moved = self.copy_moved_state()
             then_exits = self.stmt_definitely_exits(item.then_stmt)
             else_exits = (item.else_stmt is not None and
                           self.stmt_definitely_exits(item.else_stmt))
             if then_exits and not else_exits:
-                self.moved = else_moved
+                self.restore(else_moved)
             elif not then_exits and else_exits:
-                self.moved = then_moved
+                self.restore(then_moved)
             elif not then_exits and not else_exits:
-                self.moved = {
-                    k: then_moved.get(k, pre[k]) | else_moved.get(k, pre[k])
-                    for k in pre
-                }
+                self.restore(self.moved_merge_pre(pre, then_moved,
+                                                 else_moved))
             else:
-                self.moved = else_moved
+                self.restore(else_moved)
         elif isinstance(item, WhileStmt):
             self.push_loop_label(item)
             if item.backward_target:
@@ -9925,7 +10102,7 @@ class Sema:
             self.loop_limits.pop()
             self.carry.pop()
             self.loop_labels.pop()
-            self.moved = dict(pre)
+            self.restore(pre)
         elif isinstance(item, ForStmt):
             self.push_loop_label(item)
             if item.backward_target:
@@ -9960,7 +10137,7 @@ class Sema:
             self.carry.pop()
             self.pop_scope()
             self.loop_labels.pop()
-            self.moved = dict(pre)
+            self.restore(pre)
         elif isinstance(item, LoopStmt):
             self.push_loop_label(item)
             if item.backward_target:
@@ -9974,7 +10151,7 @@ class Sema:
             self.loop_limits.pop()
             self.carry.pop()
             self.loop_labels.pop()
-            self.moved = dict(pre)
+            self.restore(pre)
         elif isinstance(item, DoWhileStmt):
             self.push_loop_label(item)
             if item.backward_target:
@@ -9991,7 +10168,7 @@ class Sema:
             self.loop_limits.pop()
             self.carry.pop()
             self.loop_labels.pop()
-            self.moved = dict(pre)
+            self.restore(pre)
         elif isinstance(item, ThrowStmt):
             if self.defer_cutoffs:
                 self.fail_tok(
@@ -10013,23 +10190,20 @@ class Sema:
             err = self.error_type(item.kw_tok)
             pre = self.snap()
             self.check_stmt(item.body)
-            try_moved = dict(self.moved)
-            self.moved = dict(pre)
+            try_moved = self.copy_moved_state()
+            self.restore(pre)
             self.push_scope()
             sym = Symbol(item.catch_name.text, err)
             item.catch_sym = sym
             self.moved[sym.id] = 0
+            self.moved_paths.pop(sym.id, None)
             self.borrow_s[sym.id] = 0
             self.borrow_m[sym.id] = 0
             self.scopes[-1][item.catch_name.text] = sym
             self.check_stmt(item.catch_body)
             self.pop_scope()
-            catch_moved = dict(self.moved)
-            self.moved = {
-                k: (pre[k] | try_moved.get(k, pre[k]) |
-                    catch_moved.get(k, pre[k]))
-                for k in pre
-            }
+            catch_moved = self.copy_moved_state()
+            self.restore(self.moved_merge_pre(pre, try_moved, catch_moved))
         elif isinstance(item, DeferStmt):
             cutoff = Symbol.next_id
             watermark = len(self.loop_labels)
@@ -10049,7 +10223,7 @@ class Sema:
                 refs = self.defer_refs.pop()
                 self.defer_cutoffs.pop()
                 self.defer_loop_watermarks.pop()
-                self.moved = snap
+                self.restore(snap)
             if ok:
                 for sid, fields in refs:
                     self.defer_protect(sid, fields, depth, cutoff)
@@ -10230,14 +10404,14 @@ class Sema:
             self.fail_pos(
                 "E0372", act.pos,
                 detail="select arm must be chan_recv(c, &mut v), chan_send(c, v), chan_closed(c), or default")
-        base = dict(self.moved)
-        accum = dict(base)
+        base = self.snap()
+        accum = self.snap()
         for arm in item.arms:
-            self.moved = dict(base)
+            self.restore(base)
             self.check_stmt(arm.body)
-            for k in base:
-                accum[k] = accum[k] | self.moved.get(k, base[k])
-        self.moved = dict(accum)
+            accum = self.moved_merge_pre(base, accum,
+                                         self.copy_moved_state())
+        self.restore(accum)
 
     def stmt_definitely_exits(self, st):
         if st is None:
@@ -10616,9 +10790,7 @@ class Sema:
                         self.fail_pos(
                             "E0408", decl.init.pos,
                             detail="cannot store a reference to a temporary value")
-                    if not isinstance(op, (Var, Field)) and not (
-                            isinstance(op, Index) and
-                            getattr(op, "index_is_slice", False)):
+                    if not isinstance(op, (Var, Field, Index)):
                         self.fail_pos("E0408", decl.init.pos,
                                       detail="reference initializer has no valid target")
                     if getattr(op, "is_global", False):
@@ -10950,7 +11122,7 @@ class Sema:
             target.sym = sym
             target.typ = sym.typ
             self.check_ref_assignment_storage(target, sym.typ, rhs)
-            self.moved[sym.id] = 0
+            self.moved_path_clear(sym.id, ())
             return
         if isinstance(target, Field):
             base = target.base
@@ -10995,12 +11167,15 @@ class Sema:
                     self.fail_pos("E0408", target.pos,
                                   detail="cannot assign through a returned reference")
                 old_hold = self.defer_field_observe_hold
+                old_base = self.field_path_base
                 if isinstance(unwrap_expr(target.base), Field):
                     self.defer_field_observe_hold = True
+                self.field_path_base = True
                 try:
                     bst = self.synth(target.base)
                 finally:
                     self.defer_field_observe_hold = old_hold
+                    self.field_path_base = old_base
                 if bst[0] != "real":
                     self.fail_tok("E0322", target.field_tok)
                 bty = bst[1]
@@ -11127,18 +11302,21 @@ class Sema:
             if not self.lvalue_observe_hold:
                 self.defer_observe_place(target, target.pos)
             self.check_ref_assignment_storage(target, ftype, rhs)
-            if (isinstance(base, Var) and root is not None and
-                    not getattr(base, "is_global", False) and
-                    is_struct_type(root.typ)):
-                fbit = (1 << idx) if idx < 16 else MOVED_WHOLE
-                self.moved[root.id] = self.moved.get(root.id, 0) & ~fbit
+            st, sym, _root_ty, fields, _rn = self.field_path_collect(target)
+            if st == "ok" and sym is not None:
+                self.moved_path_clear(sym.id, fields)
             return
         if isinstance(target, Index):
             base = target.base
             while isinstance(base, Group):
                 base = base.inner
             if isinstance(base, Field):
-                bst = self.synth(base)
+                old_base = self.field_path_base
+                self.field_path_base = True
+                try:
+                    bst = self.synth(base)
+                finally:
+                    self.field_path_base = old_base
                 if bst[0] != "real":
                     self.fail_tok("E0322", base.field_tok)
                 bty = bst[1]
@@ -11459,7 +11637,7 @@ class Sema:
                 sym = None
             if sym is not None:
                 self.defer_check_ref(sym, scrut.tok)
-                if is_move_type(sym.typ) and self.moved.get(sym.id, 0) != 0:
+                if is_move_type(sym.typ) and self.moved_any(sym.id):
                     self.fail_tok("E0401", scrut.tok)
                 if not self.is_match_scrut_type(sym.typ):
                     self.fail_pos("E0326", scrut.pos)
@@ -11566,7 +11744,7 @@ class Sema:
             return False
 
         pre = self.snap()
-        accum = dict(pre)
+        accum = self.snap()
         rty = want if is_expr else None
         deferred = []
         stash = []
@@ -11685,6 +11863,7 @@ class Sema:
                     pat.bind_by_ref.append(as_ref)
                     bsym = Symbol(btok.text, btyp)
                     self.moved[bsym.id] = 0
+                    self.moved_paths.pop(bsym.id, None)
                     self.borrow_s[bsym.id] = 0
                     self.borrow_m[bsym.id] = 0
                     self.slot_scopes[bsym.id] = len(self.scopes)
@@ -11701,12 +11880,11 @@ class Sema:
             if arm.guard is not None:
                 self.check(arm.guard, "bool", "E0307")
                 for bsym in pat.bind_syms:
-                    if self.moved.get(bsym.id, 0) != 0:
+                    if self.moved_any(bsym.id):
                         self.fail_pos(
                             "E0401", arm.guard.pos,
                             detail="cannot move a pattern binding in a match guard")
-                for k in pre:
-                    pre[k] |= self.moved.get(k, 0)
+                pre = self.moved_merge_pre(pre, self.copy_moved_state())
                 self.release_marks(mark_n)
             lifted = [] if binds_ref else list(
                 scrut_borrows if is_expr else active["held"])
@@ -11738,8 +11916,8 @@ class Sema:
                 stash.extend(self.marks[mark_n:])
             self.release_marks(mark_n)
             self.pop_scope()
-            for k in pre:
-                accum[k] = accum[k] | self.moved.get(k, pre[k])
+            accum = self.moved_merge_pre(pre, accum,
+                                         self.copy_moved_state())
         if is_expr:
             if self.type_contains_ref(rty):
                 for sid, is_mut, _seq, field in stash:
@@ -11750,7 +11928,7 @@ class Sema:
             self.borrow_s[local_sym.id] -= 1
         if not cov_complete():
             self.fail_tok("E0325", kw_tok)
-        self.moved = accum
+        self.restore(accum)
         if not is_expr:
             return None
         if rty is None:
@@ -12182,7 +12360,8 @@ class Sema:
                         detail="local variable is not a compile-time constant")
                 sym = obj
                 ty = sym.typ
-                self.defer_check_ref(sym, e.tok)
+                if not self.defer_field_observe_hold:
+                    self.defer_check_ref(sym, e.tok)
                 if self.active_m(sym.id) > 0:
                     self.fail_tok("E0402", e.tok)
                 if not is_ref_type(ty) and is_move_type(ty):
@@ -12191,7 +12370,7 @@ class Sema:
                             sym is self.current_fn.params[0].sym):
                         self.fail_tok("E0349", e.tok,
                                       detail="cannot move self in a drop body")
-                    if self.moved.get(sym.id, 0) != 0:
+                    if self.moved_any(sym.id):
                         self.fail_tok("E0401", e.tok)
                     if (self.loop_limits and
                             sym.id < self.loop_limits[-1] and
@@ -12209,7 +12388,7 @@ class Sema:
                             detail="a deferred body observes this variable, so it cannot be moved later")
                     if self.borrow_s.get(sym.id, 0) > 0 or self.borrow_m.get(sym.id, 0) > 0:
                         self.fail_tok("E0402", e.tok)
-                    self.moved[sym.id] = MOVED_WHOLE
+                    self.moved_path_record(sym.id, ())
                     e.moved_out = True
                 e.sym = sym
                 e.typ = ty
@@ -12547,7 +12726,7 @@ class Sema:
                         self.fail_tok("E0404", e.amp_tok,
                                       detail="cannot mutably borrow through a shared reference")
                     if (not base_is_ref and is_move_type(sym.typ) and
-                            self.moved.get(sym.id, 0) != 0):
+                            self.moved_any(sym.id)):
                         self.fail_tok("E0401", base_var.tok)
                     if e.is_mut:
                         if self.borrow_m.get(sym.id, 0) > 0 or self.borrow_s.get(sym.id, 0) > 0:
@@ -12578,7 +12757,7 @@ class Sema:
                     return ("real", rtyp)
             if is_ref_like_type(sym.typ):
                 self.fail_tok("E0405", e.amp_tok)
-            if is_move_type(sym.typ) and self.moved.get(sym.id, 0) != 0:
+            if is_move_type(sym.typ) and self.moved_any(sym.id):
                 self.fail_tok("E0401", base_var.tok)
             if e.is_mut:
                 if self.borrow_m.get(sym.id, 0) > 0 or self.borrow_s.get(sym.id, 0) > 0:
@@ -12675,22 +12854,27 @@ class Sema:
         if isinstance(e, SliceExpr):
             return self.synth_slice(e)
         if isinstance(e, Index):
-            if isinstance(e.base, Var):
-                base = e.base
-                sym, kind = self.lookup_lexical(base.name)
-                if kind == "sym":
-                    self.defer_check_ref(sym, base.tok)
-                    if is_move_type(sym.typ) and self.moved.get(sym.id, 0) != 0:
-                        self.fail_tok("E0401", base.tok)
-                    if self.active_m(sym.id) > 0:
-                        self.fail_tok("E0402", base.tok)
-                    base.sym = sym
-                    base.typ = sym.typ
-                    bst = ("real", sym.typ)
+            old_hold = self.defer_field_observe_hold
+            self.defer_field_observe_hold = True
+            try:
+                if isinstance(e.base, Var):
+                    base = e.base
+                    sym, kind = self.lookup_lexical(base.name)
+                    if kind == "sym":
+                        if (is_move_type(sym.typ) and
+                                self.moved_any(sym.id)):
+                            self.fail_tok("E0401", base.tok)
+                        if self.active_m(sym.id) > 0:
+                            self.fail_tok("E0402", base.tok)
+                        base.sym = sym
+                        base.typ = sym.typ
+                        bst = ("real", sym.typ)
+                    else:
+                        bst = self.synth(e.base)
                 else:
                     bst = self.synth(e.base)
-            else:
-                bst = self.synth(e.base)
+            finally:
+                self.defer_field_observe_hold = old_hold
             if bst[0] != "real" or not (is_array_type(bst[1]) or
                                         bst[1] == "str" or
                                         is_slice_type(bst[1])):
@@ -12711,6 +12895,8 @@ class Sema:
                             (self.borrow_s.get(holder.id, 0) > 0 or
                              self.borrow_m.get(holder.id, 0) > 0)):
                         self.fail_pos("E0402", e.base.pos)
+            if not old_hold:
+                self.defer_observe_place(e, e.pos)
             return ("real", e.typ)
         if isinstance(e, ArrayLit):
             self.fail_tok("E0344", e.tok)
@@ -12757,7 +12943,7 @@ class Sema:
                 want_mut = want[0] == "&mut"
                 if root.is_mut != want_mut or sym.typ != want[1]:
                     self.fail_pos("E0306", arg.pos)
-                if is_move_type(sym.typ) and self.moved.get(sym.id, 0) != 0:
+                if is_move_type(sym.typ) and self.moved_any(sym.id):
                     self.fail_tok("E0401", op.tok)
                 if root.is_mut:
                     if (self.borrow_m.get(sym.id, 0) > 0 or
@@ -12913,7 +13099,7 @@ class Sema:
                 self.fail_tok("E0301", bv.tok)
             vtype = sym.typ
             if is_ref_type(vtype):
-                if self.moved.get(sym.id, 0) != 0:
+                if self.moved_any(sym.id):
                     self.fail_tok("E0401", bv.tok)
                 struct_tid = vtype[1]
             else:
@@ -12929,12 +13115,15 @@ class Sema:
             base.typ = vtype
         else:
             old_hold = self.defer_field_observe_hold
-            if isinstance(unwrap_expr(base), Field):
+            old_base = self.field_path_base
+            if isinstance(unwrap_expr(base), (Field, Index)):
                 self.defer_field_observe_hold = True
+            self.field_path_base = True
             try:
                 bst = self.synth(base)
             finally:
                 self.defer_field_observe_hold = old_hold
+                self.field_path_base = old_base
             if bst[0] != "real":
                 self.fail_tok("E0322", e.field_tok)
             vtype = bst[1]
@@ -12952,11 +13141,6 @@ class Sema:
         if idx is None:
             self.fail_tok("E0320", e.field_tok)
         self.require_field_access(sd, idx, False, e.field_tok)
-        if (isinstance(bv, Var) and bv.sym is not None and
-                not is_ref_type(vtype) and is_struct_type(vtype)):
-            fbit = (1 << idx) if idx < 16 else MOVED_WHOLE
-            if (self.moved.get(bv.sym.id, 0) & fbit) != 0:
-                self.fail_pos("E0401", e.pos)
         ftype = sd.fields[idx].type_ref.resolved
         if (is_ref_type(vtype) and vtype[0] == "&" and
                 self.type_contains_mut_ref(ftype) and
@@ -12971,16 +13155,22 @@ class Sema:
                 self.fail_tok("E0402", e.field_tok)
         e.field_index = idx
         e.typ = ftype
+        if not self.field_path_base:
+            st, psym, _prty, pfields, _rn = self.field_path_collect(e)
+            if (st == "ok" and psym is not None and
+                    self.moved_path_is_moved(psym.id, pfields)):
+                self.fail_pos("E0401", e.pos)
         if not self.defer_field_observe_hold:
             self.defer_observe_place(e, e.pos)
         return ("real", ftype)
 
-    def resolve_borrow_path(self, p, is_mut, amp, allow_global=False):
+    def resolve_borrow_path(self, p, is_mut, amp, allow_global=False,
+                            _check_moved=True):
         """Type and borrow-checked root variable of the field path of `&p`,
         without moving anything out of it."""
         if isinstance(p, Group):
             typ, root = self.resolve_borrow_path(
-                p.inner, is_mut, amp, allow_global)
+                p.inner, is_mut, amp, allow_global, _check_moved)
             p.typ = typ
             return typ, root
         if isinstance(p, Var):
@@ -13021,8 +13211,39 @@ class Sema:
             base = p.base
             while isinstance(base, Group):
                 base = base.inner
-            bst = self.synth(p.base)
-            if (bst[0] != "real") or not is_slice_type(bst[1]):
+            if isinstance(base, Var):
+                sym, kind = self.lookup_lexical(base.name)
+                if kind == "sym" and sym is not None:
+                    if is_move_type(sym.typ) and self.moved_any(sym.id):
+                        self.fail_tok("E0401", base.tok)
+                    if self.active_m(sym.id) > 0:
+                        self.fail_tok("E0402", base.tok)
+                    base.sym = sym
+                    base.typ = sym.typ
+                    bst = ("real", sym.typ)
+                else:
+                    bst = self.synth(p.base)
+            else:
+                bst = self.synth(p.base)
+            if bst[0] != "real":
+                self.fail_tok("E0405", amp)
+            if is_array_type(bst[1]):
+                bty, root = self.resolve_borrow_path(p.base, is_mut, amp)
+                if bty != bst[1]:
+                    self.fail_tok("E0405", amp)
+                self.check(p.idx, "i64", "E0344")
+                elem = bst[1][1]
+                if is_ref_like_type(elem) or is_array_type(elem):
+                    self.fail_tok(
+                        "E0405", amp,
+                        detail="cannot borrow a reference, slice, or array element")
+                p.index_is_slice = False
+                p.str_index = False
+                p.array_type = bst[1]
+                p.sym = None
+                p.typ = elem
+                return elem, root
+            if not is_slice_type(bst[1]):
                 self.fail_tok("E0405", amp)
             if is_mut and not is_slice_mut_type(bst[1]):
                 self.fail_tok(
@@ -13041,7 +13262,7 @@ class Sema:
             self.fail_tok("E0405", amp,
                           detail="a borrow must name a variable or a field path of one")
         bty, root = self.resolve_borrow_path(
-            p.base, is_mut, amp, allow_global)
+            p.base, is_mut, amp, allow_global, False)
         sty = bty
         if is_ref_type(bty):
             if is_mut and bty[0] != "&mut":
@@ -13055,16 +13276,13 @@ class Sema:
             if fd.name_tok.text != p.field_tok.text:
                 continue
             self.require_field_access(sd, i, is_mut, p.field_tok)
-            base = p.base
-            while isinstance(base, Group):
-                base = base.inner
-            if (isinstance(base, Var) and not getattr(base, "is_global", False)
-                    and base.sym is not None and not is_ref_type(bty)):
-                fbit = (1 << i) if i < 16 else MOVED_WHOLE
-                if (self.moved.get(base.sym.id, 0) & fbit) != 0:
-                    self.fail_pos("E0401", p.pos)
             p.field_index = i
             p.typ = fd.type_ref.resolved
+            if _check_moved:
+                st, psym, _prty, pfields, _rn = self.field_path_collect(p)
+                if (st == "ok" and psym is not None and
+                        self.moved_path_is_moved(psym.id, pfields)):
+                    self.fail_pos("E0401", p.pos)
             return p.typ, root
         self.fail_tok("E0320", p.field_tok)
 
@@ -13109,7 +13327,7 @@ class Sema:
                             detail="cannot mutably borrow through a shared reference")
                     ext = bool(self.ref_external.get(sym.id, False))
                 else:
-                    if self.moved.get(sym.id, 0) != 0:
+                    if self.moved_any(sym.id):
                         self.fail_tok("E0401", base.tok)
                     ext = False
                 return True, {
@@ -13287,6 +13505,7 @@ class Sema:
     def synth_index_borrow(self, e):
         typ, root = self.resolve_borrow_path(
             e.operand, e.is_mut, e.amp_tok)
+        self.defer_observe_place(e.operand, e.pos)
         if root is not None:
             key = self.borrow_root_key(root)
             if e.is_mut:
@@ -13398,27 +13617,35 @@ class Sema:
     def consume_field_value(self, e):
         if not is_move_type(e.typ):
             return
-        b = e.base
-        while isinstance(b, Group):
-            b = b.inner
-        if not isinstance(b, Var):
-            self.fail_pos("E0407", e.pos)
-        sym, kind = self.lookup_lexical(b.name)
-        if kind is None and b.name in self.globals:
-            self.fail_pos("E0407", e.pos,
+        st, sym, root_ty, fields, ref_node = self.field_path_collect(e)
+        dot_pos = (e.dot_tok.line, e.dot_tok.col)
+        if st == "global":
+            self.fail_pos("E0407", dot_pos,
                           detail="cannot move a field out of a global variable")
-        if kind != "sym":
-            self.fail_tok("E0301", b.tok)
-        if not is_struct_type(sym.typ):
-            if is_ref_type(sym.typ):
-                self.fail_pos("E0407", e.pos)
-            self.fail_tok("E0322", e.field_tok)
-        if self.type_needs_drop(sym.typ):
+        if st == "ref":
+            rpos = dot_pos
+            if ref_node is not None:
+                rpos = (ref_node.dot_tok.line, ref_node.dot_tok.col)
+            self.fail_pos("E0407", rpos)
+        if st == "bad":
+            cur = unwrap_expr(e)
+            while isinstance(cur, Field):
+                cur = unwrap_expr(cur.base)
+            if isinstance(cur, Var):
+                rsym, rkind = self.lookup_lexical(cur.name)
+                if rkind == "sym" and is_ref_type(rsym.typ):
+                    self.fail_pos("E0407", dot_pos)
+                if rkind == "sym":
+                    self.fail_tok("E0322", e.field_tok)
+                if rkind is None:
+                    self.fail_tok("E0301", cur.tok)
+            self.fail_pos("E0407", dot_pos)
+        if st != "ok" or sym is None:
+            self.fail_pos("E0407", dot_pos)
+        if self.type_needs_drop(root_ty):
             self.fail_tok("E0349", e.field_tok,
                           detail="cannot move a field out of a type with a destructor")
-        fidx = e.field_index
-        fbit = (1 << fidx) if (fidx is not None and fidx < 16) else MOVED_WHOLE
-        if (self.moved.get(sym.id, 0) & (MOVED_WHOLE | fbit)) != 0:
+        if self.moved_path_is_moved(sym.id, fields):
             self.fail_pos("E0401", e.pos)
         if self.loop_limits and sym.id < self.loop_limits[-1]:
             self.fail_pos("E0401", e.pos)
@@ -13426,14 +13653,15 @@ class Sema:
             self.fail_pos(
                 "E0401", e.pos,
                 detail="cannot move outer value across a backward goto")
-        if self.defer_path_protected(sym.id, (fidx,)):
+        segs = tuple(("f", f) for f in fields)
+        if self.defer_path_protected(sym.id, segs):
             self.fail_pos(
                 "E0357", e.pos,
                 detail="a deferred body observes this variable, so it cannot be moved later")
         if (self.borrow_s.get(sym.id, 0) > 0 or
                 self.borrow_m.get(sym.id, 0) > 0):
             self.fail_pos("E0402", e.pos)
-        self.moved[sym.id] = self.moved.get(sym.id, 0) | fbit
+        self.moved_path_record(sym.id, fields)
         e.moved_sym = sym
 
     def synth_cast(self, e):
@@ -13614,7 +13842,7 @@ class Sema:
             if is_ref_type(sym.typ):
                 self.fail_tok("E0405", arg.amp_tok)
             self.defer_check_ref(sym, op.tok)
-            if is_move_type(sym.typ) and self.moved.get(sym.id, 0) != 0:
+            if is_move_type(sym.typ) and self.moved_any(sym.id):
                 self.fail_tok("E0401", op.tok)
             if arg.is_mut:
                 if self.borrow_m.get(sym.id, 0) > 0 or self.borrow_s.get(sym.id, 0) > 0:
@@ -14109,6 +14337,8 @@ class Sema:
     def _infer_snapshot(self):
         return {
             "moved": dict(self.moved),
+            "moved_paths": {k: list(v)
+                            for k, v in self.moved_paths.items()},
             "borrow_s": dict(self.borrow_s),
             "borrow_m": dict(self.borrow_m),
             "reserved_m": dict(self.reserved_m),
@@ -14131,13 +14361,16 @@ class Sema:
             "defer_prots": list(self.defer_prots),
             "defer_refs": [list(r) for r in self.defer_refs],
             "defer_field_observe_hold": self.defer_field_observe_hold,
+            "field_path_base": self.field_path_base,
             "lvalue_observe_hold": self.lvalue_observe_hold,
             "lambda_len": len(self.lambda_fns),
             "pending_len": len(self.pending_fns),
         }
 
     def _infer_restore(self, snap):
-        self.moved = snap["moved"]
+        self.moved = dict(snap["moved"])
+        self.moved_paths = {k: list(v)
+                            for k, v in snap["moved_paths"].items()}
         self.borrow_s = snap["borrow_s"]
         self.borrow_m = snap["borrow_m"]
         self.reserved_m = snap["reserved_m"]
@@ -14160,6 +14393,7 @@ class Sema:
         self.defer_prots = snap["defer_prots"]
         self.defer_refs = snap["defer_refs"]
         self.defer_field_observe_hold = snap["defer_field_observe_hold"]
+        self.field_path_base = snap["field_path_base"]
         self.lvalue_observe_hold = snap["lvalue_observe_hold"]
         del self.lambda_fns[snap["lambda_len"]:]
         # Keep method/function instances created by a trial typecheck queued

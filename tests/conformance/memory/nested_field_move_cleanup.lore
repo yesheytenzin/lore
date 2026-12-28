@@ -1,0 +1,23 @@
+// test: moving a nested str-bearing field clears the source subobject without double release
+// expect: 7
+// expect: 2
+// expect: xy
+// expect: 8
+// expect: done
+struct Inner { str s; i64 n; }
+struct Mid { Inner inner; i64 tag; }
+struct Outer { Mid m; str keep; }
+i64 take_len(Inner v) { return str_len(v.s) as i64 + v.n; }
+i32 main() {
+    {
+        Outer o = Outer { m: Mid { inner: Inner { s: str_concat("abc", "def"), n: 1 }, tag: 2 }, keep: str_concat("x", "y") };
+        Inner moved = o.m.inner;
+        print_i64(str_len(moved.s) as i64 + moved.n); print_nl();
+        print_i64(o.m.tag); print_nl();
+        print_str(o.keep); print_nl();
+        o.m.inner = Inner { s: str_concat("hi", "!"), n: 5 };
+        print_i64(take_len(o.m.inner)); print_nl();
+    }
+    print_str("done"); print_nl();
+    return 0;
+}

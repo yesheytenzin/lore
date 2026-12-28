@@ -105,7 +105,7 @@ M4 additions (unchanged in M5) are explained in `spec/02-grammar.md` §02.10.
 | `struct`, `enum` | user product/sum types, generic/nested/recursive (recursive cycles require a terminating enum base case and use pointer-sized boxed values); fields/payloads may hold references with §07.2 lexical-origin rules (drop-managed structs cannot contain references, `E0349`); move-only |
 | `Option[T]`, `Result[T, E]` | prelude generic enums (auto-imported) |
 | `&T`, `&mut T` | shared/mutable references (parameters, lexically scoped locals, non-escaping returns, struct fields, enum payloads, reference arrays, and generic arguments; §07.2 lexical-origin rules) |
-| `&[T]`, `&mut [T]` | fat-pointer slice views (16 bytes `{ptr, len}`; `T` any non-`void` value type without references, slices, or `Thread` — Copy scalars/`str`/handles/pointers/functions/arrays/structs/enums/nested collections/drop-managed types); bounds-checked indexing, `&s[i]`/`&mut s[i]` element references, range slicing, `slice_len`, Copy field/element reads without moving, element/field writes with §07.1 destruction, slice literals, array borrows, and Vec borrows (`&v[..]`, `&v[lo..hi]`, `&mut v[..]`) over local/field/global/reference/stable Vec places; parameters/locals/returns only (not fields/payloads) |
+| `&[T]`, `&mut [T]` | fat-pointer slice views (16 bytes `{ptr, len}`; `T` any non-`void` value type without references, slices, or `Thread` — Copy scalars/`str`/handles/pointers/functions/arrays/structs/enums/nested collections/drop-managed types); bounds-checked indexing, `&s[i]`/`&mut s[i]` element references, fixed-array element borrows (`&a[i]`/`&mut a[i]` over local/field/reference array places with `R0010` bounds), range slicing, `slice_len`, Copy field/element reads without moving, element/field writes with §07.1 destruction, slice literals, array borrows, and Vec borrows (`&v[..]`, `&v[lo..hi]`, `&mut v[..]`) over local/field/global/reference/stable Vec places; parameters/locals/returns only (not fields/payloads) |
 | `*T`, `*mut T` | nullable Copy raw pointers to Copy scalar/`str`; creation/deref/store/arithmetic require a lexical `unchecked` block (`E0368`); null dereference/arithmetic traps `R0014`; non-null OOB/dangling deref is the documented unchecked UB boundary |
 
 * Struct fields and enum payloads may be nested aggregates/arrays/generic
@@ -514,8 +514,11 @@ i32 main() {
   they outlive deferred execution; unsound local/temporary references stored
   into observed values are `E0408`. Observed field/index paths are tracked
   precisely: a later move overlapping an observed path is `E0357`, while
-  disjoint field moves and mutations are allowed; a move in a deferred body
-  clears the binding's drop flag. A deferred body may not transfer control out
+  disjoint field moves and mutations are allowed; observed paths track field
+  segments deeper than eight levels and constant literal fixed-array element
+  indexes exactly (dynamic indexes conservatively overlap every element at
+  that level, and paths deeper than 64 segments keep their protected prefix);
+  a move in a deferred body clears the binding's drop flag. A deferred body may not transfer control out
   (`return`/`?`/`break`/`continue` targeting outside), and `defer` outside a
   direct block item is `E0357`.
 * `match (scrutinee) { pattern [if guard] => stmt ... }` is an exhausted
@@ -623,7 +626,11 @@ support; single-file programs need no manifest. See
   through `&mut` nested places update it in place, and temporary array index
   borrows check `R0010`) and is destroyed at the end of the full expression in
   reverse creation order (traps skip cleanup; storing a temporary reference in
-  a local/aggregate is `E0408`). A value moved in a branch that definitely exits
+  a local/aggregate is `E0408`). Local fixed-array elements are borrowable
+  places too (`&a[i]`/`&mut a[i]`, including array fields and references) with
+  `R0010` bounds checks, root-borrow conflict tracking, and the same temporary
+  cleanup when the array root is a call result; reference-typed array elements
+  and global-array elements remain `E0405`. A value moved in a branch that definitely exits
   (for example an early `return`) is not considered moved afterward. Outer
   non-Copy values cannot move inside loops except as the right-hand side of
   an assignment that reinitializes that same local (`d = push(d, i)`).
@@ -735,8 +742,13 @@ These additions extend M5 without changing existing programs:
   (including moves in deferred bodies) clear the drop flag. Drop-managed types
   cannot be stored in aggregate fields or payloads (`E0349`).
 * **Field move-out and nested assignment:** reading a non-Copy struct field as
-  a value consumes the root binding conservatively (`E0401` on reuse); moving
-  a field out of a `drop` type is `E0349`. Nested field assignment and compound
+  a value moves that field (direct or nested field path such as `o.m.leaf`
+  rooted at a direct local aggregate) and tracks nested moved paths so
+  siblings stay usable while overlapping uses are `E0401`; moving a nested
+  field clears its source subobject recursively so enclosing cleanup never
+  double-drops it. Moving a field through a reference/global/non-local root is
+  `E0407`; moving a field out of a `drop` type or destructor-managed aggregate
+  is `E0349`. Nested field assignment and compound
   update (`o.i.x = v`, `o.i.x += v`, through locals, references, and globals,
   including non-Copy fields) resolve the place once, write back through the
   chain, and destroy a replaced drop-managed field exactly once (sharing

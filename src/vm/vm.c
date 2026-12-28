@@ -693,6 +693,88 @@ static Agg *vm_alloc_agg(VmState *vm, TypeId type_id, uint32_t nfields,
     return vm_alloc_agg_head(&vm->aggs, type_id, nfields, trap);
 }
 
+/* Build the zero value of a type. Structs/enums/arrays need valid zeroed
+ * aggregates so later field reads and drop glue observe typed zeros; a
+ * recursive type is represented by a null box (matching the C/LLVM/native
+ * zero pointer layout). */
+static bool vm_zero_type(VmState *vm, TypeId id, const TypeId *stack,
+                         uint32_t depth, Value *out, TrapCode *trap) {
+    const BcTypeDef *td;
+    uint32_t i;
+    memset(out, 0, sizeof(*out));
+    out->type = id;
+    td = vm_type(vm->mod, id);
+    if (td == NULL || depth >= 64u) {
+        return true;
+    }
+    for (i = 0; i < depth; i++) {
+        if (stack[i] == id) {
+            return true; /* recursive edge: null box */
+        }
+    }
+    if (td->kind == (uint32_t)TY_STRUCT) {
+        Agg *agg;
+        TypeId next[64];
+        memcpy(next, stack, depth * sizeof(TypeId));
+        next[depth] = id;
+        agg = vm_alloc_agg(vm, id, td->nfields, trap);
+        if (agg == NULL) {
+            return false;
+        }
+        for (i = 0; i < td->nfields; i++) {
+            if (!vm_zero_type(vm, td->field_types[i], next, depth + 1u,
+                              &agg->fields[i], trap)) {
+                return false;
+            }
+        }
+        *out = make_agg(id, agg);
+        return true;
+    }
+    if (td->kind == (uint32_t)TY_ENUM) {
+        Agg *agg;
+        const BcVariantDef *vd;
+        TypeId next[64];
+        memcpy(next, stack, depth * sizeof(TypeId));
+        next[depth] = id;
+        if (td->nvariants == 0) {
+            return true;
+        }
+        vd = &td->variants[0];
+        agg = vm_alloc_agg(vm, id, vd->nfields, trap);
+        if (agg == NULL) {
+            return false;
+        }
+        agg->tag = 0;
+        for (i = 0; i < vd->nfields; i++) {
+            if (!vm_zero_type(vm, vd->field_types[i], next, depth + 1u,
+                              &agg->fields[i], trap)) {
+                return false;
+            }
+        }
+        *out = make_agg(id, agg);
+        return true;
+    }
+    if (td->kind == (uint32_t)TY_ARRAY) {
+        Agg *agg;
+        TypeId next[64];
+        memcpy(next, stack, depth * sizeof(TypeId));
+        next[depth] = id;
+        agg = vm_alloc_agg(vm, id, td->array_len, trap);
+        if (agg == NULL) {
+            return false;
+        }
+        for (i = 0; i < td->array_len; i++) {
+            if (!vm_zero_type(vm, td->base, next, depth + 1u,
+                              &agg->fields[i], trap)) {
+                return false;
+            }
+        }
+        *out = make_agg(id, agg);
+        return true;
+    }
+    return true;
+}
+
 static bool vm_write_stdout(const void *data, size_t len, TrapCode *trap) {
     if (len == 0) {
         return true;
@@ -5264,13 +5346,15 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
         case BC_ZERO: {
             TypeId zt = (TypeId)ins.operand;
             Value z;
+            TypeId stack[64];
             if (zt >= module->ntypes || ins.imm != 0 ||
                 vm_kind(module, zt) == TY_VOID) {
                 trap = VM_TRAP_R0000;
                 goto finish;
             }
-            memset(&z, 0, sizeof(z));
-            z.type = zt;
+            if (!vm_zero_type(&vm, zt, stack, 0u, &z, &trap)) {
+                goto finish;
+            }
             if (!vm_push(&vm, z, &trap)) {
                 goto finish;
             }

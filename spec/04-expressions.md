@@ -255,13 +255,19 @@ normally or after a trap (§08).
   call, struct literal, enum variant constructor, or match expression result,
   a parenthesized expression whose inner place is allowed, or a field/index
   path rooted at such a fresh temporary expression (for example
-  `&made().n`, `&made().inner.n`, or `&made().a[i]`). A literal, arithmetic
-  value without a place, or unparenthesized invalid expression is `E0405` at
-  the `&` token (or `E0401` if the target is moved; undeclared/function
-  targets use `E0301`/`E0316`). The target's final type must be a
-  non-reference, non-void, non-slice, non-array type (§07.2); borrowing a
-  whole reference, slice, or array field is `E0405`, as is a target rooted at
-  a reference through a temporary or a global constant. The result type is
+  `&made().n`, `&made().inner.n`, or `&made().a[i]`). Local fixed-array
+  elements are borrowable places too: `&a[i]`/`&mut a[i]` (including an array
+  field path such as `&s.h[i]` or through a reference) name the inline
+  element in place and trap `R0010` when the index is outside `[0, N)`. A
+  literal, arithmetic value without a place, or unparenthesized invalid
+  expression is `E0405` at the `&` token (or `E0401` if the target is moved;
+  undeclared/function targets use `E0301`/`E0316`). The target's final type
+  must be a non-reference, non-void, non-slice, non-array type (§07.2);
+  borrowing a whole reference, slice, or array field, a reference-typed
+  array element (`&&T`), or an element of a global array is `E0405`, as is a
+  target rooted at a reference through a temporary or a global constant. The
+  borrow of an array element borrows the root array binding under §07.2
+  (`E0402` on conflicting element/root borrows). The result type is
   `&T` (shared, read-only) or `&mut T` (unique, mutable) where `T` is the
   target's type. Borrow creation checks conflicts per §07.2 (`E0402` at the
   `&` token) and creates a temporary borrow (lifetime §07.2) or, when used
@@ -1105,7 +1111,11 @@ method_call = "." , identifier , [ type_args ] ,
   stores the result.
 * **Slice element references.** `&s[i]`/`&mut s[i]` evaluate `s`, then the
   `i64` index, trap `R0010` at `[` unless `0 <= i < slice_len(s)`, and yield a
-  reference to the element in the slice's backing storage. `&mut s[i]`
+  reference to the element in the slice's backing storage. Local fixed-array
+  elements use the same checked element reference form (`&a[i]`/`&mut a[i]`,
+  including array fields and through references): the index is checked against
+  the array length with `R0010` and the root array binding is borrowed under
+  §07.2. `&mut s[i]`
   requires a `&mut [T]` base (a shared slice is `E0404`); the borrow is
   tracked against the slice/root binding under §07.2 (`E0402` on conflicting
   element/root borrows). A reference to a slice parameter element has external

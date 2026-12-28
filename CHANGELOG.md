@@ -32,6 +32,29 @@ All notable changes to Lore are documented here. Versions use
   report `E0315`, and a wrong-signature or `extern` `main` remains `E0315` in
   library mode (`tests/tools/run_tool_tests.sh`,
   `tests/lsp/run_lsp_tests.py`).
+- Split-C units now recognize the `lore_buf_zero` sentinel name when deciding
+  whether to emit its declaration, fixing C compilation of split units that
+  use `slot_get_opt`.
+- Local fixed-array elements (`&a[i]` / `&mut a[i]`, including array fields and
+  arrays reached through references) are now borrowable places with `R0010`
+  index checks, root-borrow conflict tracking, reference-local initialization,
+  and temporary array cleanup/mutation on the same terms as other temporary
+  borrows. Reference-typed array elements and global-array elements remain
+  `E0405`.
+- Non-Copy nested fields (`o.m.inner`) can now be moved out by value when the
+  root is a direct local aggregate (not a reference, global, temporary, or
+  destructor-managed aggregate). Move state tracks nested field paths in
+  snapshots and control-flow merges, siblings stay readable/movable/borrowable,
+  reassignment clears the moved path recursively, and lowering clears the exact
+  moved source subobject so enclosing cleanup cannot double-drop it; VM zero
+  values materialize typed zero aggregates for the same reason. Moving through
+  references/globals stays `E0407`, and destructor-managed roots stay `E0349`.
+- `defer` observed-path tracking now records field paths deeper than eight
+  levels and fixed-array index segments (constant literal indexes are exact,
+  while dynamic indexes conservatively overlap every element at that level;
+  paths deeper than 64 segments keep their protected prefix). Reference-store
+  checks use the same path overlap, allowing updates to provably unobserved
+  indices while keeping observed references sound.
 - Nested field assignment and compound update (`o.i.x = v`, `o.i.x += v`,
   including chains through locals, `&mut` references, and globals) now resolve
   the place once and write back through a hidden mutable reference to the final

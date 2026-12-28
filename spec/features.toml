@@ -170,10 +170,10 @@ status = "accepted"
 
 [[feature]]
 id = "semantics.defer_execution"
-summary = "Deferred execution at lexical block exit in reverse registration order interleaved with destructors; return/break/continue/?/loop-iteration cleanup; traps abort without running remaining defer/drops; deferred bodies may read, borrow, mutate, overwrite, or move non-Copy outer values before their destructors (moves clear drop flags), including reference-containing outer aggregates when their observed references outlive the deferred execution (unsound reference lifetimes/assignments are E0408); observed field/index paths are tracked precisely so disjoint field moves and mutations are allowed while moving an observed path is E0357; control-transfer restrictions"
+summary = "Deferred execution at lexical block exit in reverse registration order interleaved with destructors; return/break/continue/?/loop-iteration cleanup; traps abort without running remaining defer/drops; deferred bodies may read, borrow, mutate, overwrite, or move non-Copy outer values before their destructors (moves clear drop flags), including reference-containing outer aggregates when their observed references outlive the deferred execution (unsound reference lifetimes/assignments are E0408); observed field/index paths deeper than eight levels and literal fixed-array indexes are tracked precisely so disjoint field moves, mutations, and unobserved constant indexes are allowed while overlapping moves/observed stale references are E0357/E0408 and dynamic indexes conservatively overlap that level; control-transfer restrictions"
 spec = ["05.17", "05.8", "05.9", "07.9", "13.4", "02.14"]
 grammar_rules = []
-tests = ["tests/conformance/semantics/defer_control_flow.lore", "tests/conformance/memory/defer_drop_order.lore", "tests/conformance/memory/defer_outer_vec.lore", "tests/conformance/memory/defer_outer_drop_order.lore", "tests/conformance/memory/defer_outer_move.lore", "tests/conformance/memory/defer_outer_mutate.lore", "tests/conformance/memory/defer_ref_aggregate.lore", "tests/conformance/memory/defer_path_precision.lore", "tests/conformance/runtime/trap_defer_abort.lore", "tests/conformance/runtime/trap_defer_body.lore", "tests/conformance/optimizer/defer_cleanup.lore", "tests/conformance/semantics/defer_nested_inner_loop.lore"]
+tests = ["tests/conformance/semantics/defer_control_flow.lore", "tests/conformance/memory/defer_drop_order.lore", "tests/conformance/memory/defer_outer_vec.lore", "tests/conformance/memory/defer_outer_drop_order.lore", "tests/conformance/memory/defer_outer_move.lore", "tests/conformance/memory/defer_outer_mutate.lore", "tests/conformance/memory/defer_ref_aggregate.lore", "tests/conformance/memory/defer_path_precision.lore", "tests/conformance/memory/defer_path_deep.lore", "tests/conformance/memory/defer_index_paths.lore", "tests/conformance/diagnostics/e0357_defer_deep_field_move.lore", "tests/conformance/diagnostics/e0408_defer_index_unknown.lore", "tests/conformance/runtime/trap_defer_abort.lore", "tests/conformance/runtime/trap_defer_body.lore", "tests/conformance/optimizer/defer_cleanup.lore", "tests/conformance/semantics/defer_nested_inner_loop.lore"]
 status = "accepted"
 
 [[feature]]
@@ -733,7 +733,7 @@ status = "accepted"
 
 [[feature]]
 id = "memory.borrows"
-summary = "Shared/unique borrow conflicts, temporary and lexical borrow lifetimes, non-Copy temporary borrows (calls, methods, literals, variants, parenthesized expressions, match results, and nested field/index places of temporaries) with expression-end destruction and trap semantics, reborrow of reference parameters (including &mut as shared) and reference fields/arrays, match scrutinee shared borrow and reference matches, and stored-reference capability exchange"
+summary = "Shared/unique borrow conflicts, temporary and lexical borrow lifetimes, non-Copy temporary borrows (calls, methods, literals, variants, parenthesized expressions, match results, nested field/index places of temporaries, and local/field/reference fixed-array elements with R0010 bounds checks) with expression-end destruction and trap semantics, reborrow of reference parameters (including &mut as shared) and reference fields/arrays, match scrutinee shared borrow and reference matches, and stored-reference capability exchange"
 spec = ["04.5", "04.15", "07.2"]
 grammar_rules = []
 tests = [
@@ -761,7 +761,7 @@ tests = [
   "tests/conformance/diagnostics/e0402_match_ref_mut_payload.lore",
   "tests/conformance/memory/shared_view_fields.lore",
   "tests/conformance/diagnostics/e0402_shared_then_mut_field.lore",
-  "tests/conformance/diagnostics/e0404_mut_field_through_shared.lore", "tests/conformance/semantics/temp_borrow.lore", "tests/conformance/memory/temp_borrow_noncopy.lore", "tests/conformance/memory/temp_borrow_extended.lore", "tests/conformance/memory/temp_borrow_index.lore" ]
+  "tests/conformance/diagnostics/e0404_mut_field_through_shared.lore", "tests/conformance/semantics/temp_borrow.lore", "tests/conformance/memory/temp_borrow_noncopy.lore", "tests/conformance/memory/temp_borrow_extended.lore", "tests/conformance/memory/temp_borrow_index.lore", "tests/conformance/memory/array_element_borrow.lore", "tests/conformance/memory/array_element_borrow_ref.lore", "tests/conformance/diagnostics/e0402_array_element_borrow_conflict.lore", "tests/conformance/diagnostics/e0405_array_ref_element.lore", "tests/conformance/diagnostics/e0405_global_array_element.lore" ]
 status = "accepted"
 
 [[feature]]
@@ -1187,6 +1187,7 @@ tests = [
   "tests/conformance/diagnostics/e0401_field_borrow_moved.lore",
   "tests/conformance/diagnostics/e0401_lambda_loop_in_loop.lore",
   "tests/conformance/diagnostics/e0401_vec_use_after_move.lore",
+  "tests/conformance/diagnostics/e0401_nested_field_use_after.lore",
 ]
 status = "accepted"
 
@@ -1294,6 +1295,8 @@ tests = [
   "tests/conformance/diagnostics/e0405_global_borrow.lore",
   "tests/conformance/diagnostics/e0405_field_of_call_value.lore",
   "tests/conformance/diagnostics/e0405_field_of_global.lore",
+  "tests/conformance/diagnostics/e0405_array_ref_element.lore",
+  "tests/conformance/diagnostics/e0405_global_array_element.lore",
 ]
 status = "accepted"
 
@@ -1316,6 +1319,8 @@ tests = [
   "tests/conformance/diagnostics/e0407_move_out_of_ref_generic.lore",
   "tests/conformance/diagnostics/e0407_vec_deref_mut_move.lore",
   "tests/conformance/diagnostics/e0407_vec_move_out_of_at.lore",
+  "tests/conformance/diagnostics/e0407_nested_field_through_ref.lore",
+  "tests/conformance/diagnostics/e0407_nested_field_global.lore",
 ]
 status = "accepted"
 
@@ -1349,6 +1354,7 @@ tests = [
   "tests/conformance/diagnostics/e0408_vec_ref_outlives.lore",
   "tests/conformance/diagnostics/reference_storage_defer_noncopy.lore",
   "tests/conformance/diagnostics/e0408_defer_ref_reassign.lore",
+  "tests/conformance/diagnostics/e0408_defer_index_unknown.lore",
 ]
 status = "accepted"
 
@@ -2028,6 +2034,7 @@ grammar_rules = []
 tests = [
   "tests/conformance/runtime/trap_array_oob.lore",
   "tests/conformance/runtime/trap_temp_borrow_index_oob.lore",
+  "tests/conformance/runtime/trap_array_element_borrow_oob.lore",
   "tests/conformance/runtime/trap_map_value_oob.lore",
   "tests/conformance/runtime/trap_set_remove_at_oob.lore",
   "tests/conformance/runtime/trap_vec_at_mut_negative.lore",
@@ -2272,10 +2279,10 @@ status = "accepted"
 
 [[feature]]
 id = "memory.field_move"
-summary = "Move-out of non-Copy aggregate fields consumes the root conservatively (E0401 on reuse); moving a field out of a Drop type is rejected (E0349)"
+summary = "Move-out of non-Copy aggregate fields (direct and nested local field paths) tracks per-field move paths (E0401 on reuse, siblings stay usable), clears moved source fields without double drops, rejects moves through references/globals (E0407) and out of drop-managed aggregates (E0349)"
 spec = ["07.10", "07.1"]
 grammar_rules = []
-tests = ["tests/conformance/memory/field_move.lore", "tests/conformance/diagnostics/e0401_field_move_use_after.lore", "tests/conformance/diagnostics/e0349_field_move_drop.lore"]
+tests = ["tests/conformance/memory/field_move.lore", "tests/conformance/memory/nested_field_move.lore", "tests/conformance/memory/nested_field_move_cleanup.lore", "tests/conformance/diagnostics/e0401_field_move_use_after.lore", "tests/conformance/diagnostics/e0401_nested_field_use_after.lore", "tests/conformance/diagnostics/e0349_field_move_drop.lore", "tests/conformance/diagnostics/e0349_nested_field_move_drop.lore", "tests/conformance/diagnostics/e0407_nested_field_through_ref.lore", "tests/conformance/diagnostics/e0407_nested_field_global.lore"]
 status = "accepted"
 
 [[feature]]
@@ -2475,7 +2482,7 @@ id = "diag.E0349"
 summary = "Invalid drop declaration/destructor restriction (including generic drop headers, recursion, and references)"
 spec = ["09.2", "07.9", "07.10"]
 grammar_rules = []
-tests = ["tests/conformance/diagnostics/e0349_drop_non_struct.lore", "tests/conformance/diagnostics/e0349_drop_duplicate.lore", "tests/conformance/diagnostics/e0349_drop_in_aggregate.lore", "tests/conformance/diagnostics/e0349_generic_drop_aggregate.lore", "tests/conformance/diagnostics/e0349_field_move_drop.lore", "tests/conformance/diagnostics/e0349_recursive_drop.lore", "tests/conformance/diagnostics/reference_storage_drop_ref.lore", "tests/conformance/diagnostics/e0349_generic_drop_args.lore", "tests/conformance/diagnostics/e0349_drop_replace_self.lore"]
+tests = ["tests/conformance/diagnostics/e0349_drop_non_struct.lore", "tests/conformance/diagnostics/e0349_drop_duplicate.lore", "tests/conformance/diagnostics/e0349_drop_in_aggregate.lore", "tests/conformance/diagnostics/e0349_generic_drop_aggregate.lore", "tests/conformance/diagnostics/e0349_field_move_drop.lore", "tests/conformance/diagnostics/e0349_recursive_drop.lore", "tests/conformance/diagnostics/reference_storage_drop_ref.lore", "tests/conformance/diagnostics/e0349_generic_drop_args.lore", "tests/conformance/diagnostics/e0349_drop_replace_self.lore", "tests/conformance/diagnostics/e0349_nested_field_move_drop.lore"]
 status = "accepted"
 
 [[feature]]
