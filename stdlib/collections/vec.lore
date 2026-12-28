@@ -120,9 +120,11 @@ pub void vec_reserve[T](&mut Vec[T] self, i64 capacity) {
     }
 }
 
-// Double the capacity of a full vector.
-void vec_grow[T](&mut Vec[T] self) {
-    i64 cap = self.cap;
+// Double the capacity of a full vector with the already-loaded `cap`.
+void vec_grow[T](&mut Vec[T] self, i64 cap) {
+    if (cap < 0) {
+        assert(false);
+    }
     if (cap > 1073741824) {
         assert(false);
     }
@@ -152,8 +154,12 @@ void vec_grow[T](&mut Vec[T] self) {
 // ```
 pub void vec_push[T](&mut Vec[T] self, T value) {
     i64 len = self.len;
-    if (len == self.cap) {
-        vec_grow[T](self);
+    i64 cap = self.cap;
+    if (len >= cap) {
+        if (len != cap) {
+            assert(false);
+        }
+        vec_grow[T](self, cap);
     }
     unchecked "invariant: len < cap, so slot len exists and holds no value yet" {
         slot_store[T](self.data, len, value);
@@ -183,8 +189,7 @@ pub Option[T] vec_get[T: Copy](&Vec[T] self, i64 index) {
     i64 len = self.len;
     if (index < 0) {
         return Option[T]::None;
-    }
-    if (index >= len) {
+    } else if (index >= len) {
         return Option[T]::None;
     }
     unchecked "invariant: slots 0..len hold initialized Copy values" {
@@ -216,8 +221,7 @@ pub T vec_get_or[T: Copy](&Vec[T] self, i64 index, T fallback) {
     i64 len = self.len;
     if (index < 0) {
         return fallback;
-    }
-    if (index >= len) {
+    } else if (index >= len) {
         return fallback;
     }
     unchecked "invariant: slots 0..len hold initialized Copy values" {
@@ -245,12 +249,7 @@ pub T vec_get_or[T: Copy](&Vec[T] self, i64 index, T fallback) {
 // ```
 pub &T vec_at[T](&Vec[T] self, i64 index) {
     i64 len = self.len;
-    if (index >= len) {
-        unchecked "invariant: out-of-range access traps R0010" {
-            return slot_load_len[&T](self.data, index, len);
-        }
-    }
-    unchecked "invariant: slots 0..len hold initialized T values that this Vec owns" {
+    unchecked "invariant: out-of-range access traps R0010; slots 0..len hold initialized T values" {
         return slot_load_len[&T](self.data, index, len);
     }
 }
@@ -276,12 +275,7 @@ pub &T vec_at[T](&Vec[T] self, i64 index) {
 // ```
 pub T vec_at_copy[T: Copy](&Vec[T] self, i64 index) {
     i64 len = self.len;
-    if (index >= len) {
-        unchecked "invariant: out-of-range access traps R0010" {
-            return slot_load_len[T](self.data, index, len);
-        }
-    }
-    unchecked "invariant: slots 0..len hold initialized T values that this Vec owns" {
+    unchecked "invariant: out-of-range access traps R0010; slots 0..len hold initialized T values" {
         return slot_load_len[T](self.data, index, len);
     }
 }
@@ -339,12 +333,7 @@ pub Option[&T] vec_ref[T](&Vec[T] self, i64 index) {
 // ```
 pub &mut T vec_at_mut[T](&mut Vec[T] self, i64 index) {
     i64 len = self.len;
-    if (index >= len) {
-        unchecked "invariant: out-of-range access traps R0010" {
-            return slot_load_len[&mut T](self.data, index, len);
-        }
-    }
-    unchecked "invariant: slots 0..len hold initialized T values that this Vec owns" {
+    unchecked "invariant: out-of-range access traps R0010; slots 0..len hold initialized T values" {
         return slot_load_len[&mut T](self.data, index, len);
     }
 }
@@ -404,8 +393,7 @@ pub bool vec_set[T](&mut Vec[T] self, i64 index, T value) {
     i64 len = self.len;
     if (index < 0) {
         return false;
-    }
-    if (index >= len) {
+    } else if (index >= len) {
         return false;
     }
     unchecked "invariant: slots 0..len hold initialized T values that this Vec owns" {
@@ -434,12 +422,8 @@ pub bool vec_set[T](&mut Vec[T] self, i64 index, T value) {
 // ```
 pub T vec_replace[T](&mut Vec[T] self, i64 index, T value) {
     i64 len = self.len;
-    if (index >= len) {
-        unchecked "invariant: out-of-range replacement traps R0010" {
-            return slot_replace_len[T](self.data, index, len, value);
-        }
-    }
-    unchecked "invariant: slots 0..len hold initialized T values that this Vec owns" {
+    unchecked
+        "invariant: out-of-range replacement traps R0010; slots 0..len hold initialized T values" {
         return slot_replace_len[T](self.data, index, len, value);
     }
 }
@@ -491,12 +475,14 @@ pub void vec_swap[T](&mut Vec[T] self, i64 a, i64 b) {
 // }
 // ```
 pub Option[T] vec_pop[T](&mut Vec[T] self) {
-    if (self.len == 0) {
+    i64 len = self.len;
+    if (len <= 0) {
         return Option[T]::None;
     }
-    self.len = self.len - 1;
+    len = len - 1;
+    self.len = len;
     unchecked "invariant: slots 0..len hold initialized T values that this Vec owns" {
-        return Option[T]::Some(slot_load[T](self.data, self.len));
+        return Option[T]::Some(slot_load[T](self.data, len));
     }
 }
 
@@ -519,9 +505,11 @@ pub Option[T] vec_pop[T](&mut Vec[T] self) {
 // }
 // ```
 pub void vec_insert[T](&mut Vec[T] self, i64 index, T value) {
-    i64 at = self.len;
-    if (at == self.cap) {
-        vec_grow[T](self);
+    i64 len = self.len;
+    i64 at = len;
+    i64 cap = self.cap;
+    if (at == cap) {
+        vec_grow[T](self, cap);
     }
     if (index < 0 || index > at) {
         at = -1;
@@ -534,7 +522,7 @@ pub void vec_insert[T](&mut Vec[T] self, i64 index, T value) {
         }
         slot_store[T](self.data, index, value);
     }
-    self.len = self.len + 1;
+    self.len = len + 1;
 }
 
 // Remove and return the element at `index`, keeping the order of the rest.

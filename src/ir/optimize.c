@@ -1386,7 +1386,7 @@ fail:
 /* Small-function inlining                                             */
 /* ------------------------------------------------------------------ */
 
-#define INLINE_MAX_CODE 64u
+#define INLINE_MAX_CODE 96u
 #define INLINE_MAX_CALLEE_LOCALS 32u
 #define INLINE_MAX_TOTAL_LOCALS 512u
 #define INLINE_MAX_CALLER_CODE 4096u
@@ -3811,7 +3811,10 @@ static bool pass_check_elision(const BcModule *mod, BcFunction *fn,
             }
         }
     }
-    free(flags);
+    free(fn->check_flags);
+    fn->check_flags = flags;
+    fn->check_flags_len = fn->code_len;
+    fn->check_flags_hash = bc_function_fingerprint(fn);
     *out_changed = changed;
     return true;
 }

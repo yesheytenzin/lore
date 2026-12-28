@@ -283,10 +283,14 @@ and `u8` work end-to-end (literals/ranges, arithmetic with `R0002` overflow or
 byte wrapping, bitwise/shift/compound operators, casts, `print_i8`/`print_u8`,
 interpolation, constants/globals, handles, structs/arrays/slices/`Vec`, FFI),
 with 1-byte compact `Vec[u8]`/`Vec[i8]` slot layout on the C, LLVM, and direct
-native backends (the tagged VM still uses its fixed `Value` slot width).
-`text::string` adds `str_from_byte(u8)` and `str_from_bytes(&[u8])`, and
-`text::stringbuf` adds `str_from_bytes_vec(&Vec[u8])`
+native backends. The VM also stores compact byte payloads with a written
+bitset for u8/i8 buffers (unwritten slots still trap `R0000`, and references,
+slice views, or mixed-type accesses promote the buffer to tagged `Value`
+slots), so its `Vec[u8]`/`Vec[i8]` memory is byte-sized until tagged identity
+is needed. `text::string` adds `str_from_byte(u8)` and `str_from_bytes(&[u8])`,
+and `text::stringbuf` adds `str_from_bytes_vec(&Vec[u8])`
 (`tests/conformance/types/i8_u8.lore`,
+`tests/conformance/memory/vec_u8_slots.lore`,
 `tests/conformance/stdlib/string_bytes.lore`).
 
 **15. No view of part of a `Vec`** — **fixed** (see table above): `&v[..]`,
@@ -458,37 +462,42 @@ the old whole-module tracking and is 0.609 vs 0.611 s now.
 to 2.24x C (`render` 50.5x to 1.4x, `json` 42.2x to 1.6x, `query` 54.9x to 2.1x,
 `script` 162.7x to 8.9x), compiling at 0.32x C.
 
-**30. `Vec` access costs more than the bounds check** — **improved, with
-dynamic-length proof elision**. Earlier fixes stopped treating slot/field/scope
-opcodes as exception-capable so `vec_at`-style helpers inline and receive
-check-elision/SSA passes, lowered `assert` to an inline trap branch, and added
-`vec_get_or`/`vec_at_copy` fast reads. This branch adds length-bounded raw slot
-operations (`slot_load_len`, `slot_ref_len`, `slot_replace_len`), including a
-proven `_nc` form, and moves the `Vec` hot paths onto them: `vec_get` and
-`vec_get_or` use local index/len guards instead of `slot_get_opt`'s
-`min(len, cap)` plus `Option` construction/match (the latter is now a direct
-copying read), `vec_at`/`vec_at_copy`/`vec_at_mut` drop their separate
-`index >= len` sentinel and capacity check, `vec_replace` is one bounds check
-instead of three, and `vec_set` replaces its load+store pair with a single
-length-checked replacement (keeping the old value's destructor). The range
-analysis now tracks path-sensitive strict relations between non-escaped
-integer locals (`index < len`, invalidated by stores and intersected at CFG
-joins), so in-function guards prove `0 <= index < len` and the verifier-gated
-optimizer rewrites the length opcode to `*_len_nc`; `--no-check-elision`
-leaves every check in place and the verifier re-runs the analysis for every
-elided form. Measured on full-size real-world inputs on this machine (best of
-7 CPU seconds, baseline commit -> this branch): `lz` 0.227→0.213 (-6%),
-`query` 0.199→0.191 (-4%), `roads` 0.614→0.572 (-7%), `json` 0.301→0.292
-(-3%); the `benchmarks/vec` microbenchmark median fell 26.7→25.6 ms (-4%).
-Remaining cost is checked signed arithmetic (`vec_push`'s `len + 1` and other
-field-derived lengths), bounds against repeated struct-field `Vec.len` loads
-that are not tied to one local relation, capacity/length tests around
-push/pop/growth, element stride (`Vec[i32]` elements are 4 bytes, `i64` 8,
-`str` 16), and C/Rust compiling to unchecked arithmetic; Rust with bounds
-checks is 0.8-1.3x C. The VM still stores every slot as a tagged `Value`
-(32 bytes), so compact `u8`/`i8` `Vec` elements pay that width in the VM while
-C/LLVM/native use 1-byte strides; compact VM slot packing would need per-buffer
-element metadata and mixed-type checks and remains documented work.
+**30. `Vec` access costs more than the bounds check** — **improved**. Earlier
+fixes stopped treating slot/field/scope opcodes as exception-capable so
+`vec_at`-style helpers inline and receive check-elision/SSA passes, lowered
+`assert` to an inline trap branch, added length-bounded raw slot operations
+(`slot_load_len`, `slot_ref_len`, `slot_replace_len`, with proof-elided `_nc`
+forms), and moved `Vec` hot paths onto them. This branch extends the range/
+flow analysis with interned memory places: repeated struct-field loads such as
+`Vec.len` share a tracked field-cell identity (local/parameter/global roots,
+field paths, and reference-field dereferences), field stores and unknown
+pointer/call mutations invalidate affected or all cells, relations between
+locals and cells are carried through copies/equality closure, and CFG joins
+keep only facts supported by every actually propagated predecessor (dead
+`assert` paths no longer block single-predecessor replacement). Loop widening
+is delayed 4 visits, the analysis budget covers functions up to 512 locals,
+and final proof flags are cached with a function fingerprint so verification
+does not re-run the analysis. This proves field-derived loop increments
+(`i + 1` bounded by `v.len`), bounds across repeated `v.len` loads, and hot
+`vec_push`/`vec_pop`/`vec_grow`/`vec_at`/`vec_replace` paths (combined
+`if`/`else if` guards, single length-bounded access, no duplicate growth
+overflow check). The default inlining threshold is 96 instructions, keeping
+the small `Vec` helpers inline in the real-world programs. Measured on
+full-size real-world inputs (paired best-of-11 CPU seconds on this machine,
+baseline commit → this branch): `lz` 0.1976→0.1959 (-0.9%), `query`
+0.1855→0.1816 (-2.1%), `roads` 0.5579→0.5562 (-0.3%), `json`
+0.2821→0.2704 (-4.2%); the `benchmarks/vec` median fell relative to C from
+1.067x to 1.049x (23.95/22.45 ms → 24.87/23.71 ms on the two runs; absolute
+times vary with host noise). Remaining cost is capacity/growth checks around
+push/pop/insert, element stride (`Vec[i32]` 4 bytes, `i64` 8, `str` 16),
+conservative field-cell invalidation across calls/unknown pointer writes, and
+checked user arithmetic not bounded by intervals; C/Rust still compile to
+unchecked arithmetic and Rust with bounds checks is 0.8-1.3x C. VM u8/i8
+buffers now use compact byte payloads plus a written bitset, promoting to
+tagged `Value` slots on reference/slice/mixed-type use. Field/optimizer
+regression fixtures: `tests/conformance/optimizer/field_len_bounds.lore`,
+`field_len_mutation.lore`, `vec_len_bounds.lore`, `vec_slot_ref.lore`, and
+`tests/conformance/memory/vec_u8_slots.lore`.
 
 **31. Compile time grows faster than program size** — **improved** (see
 `benchmarks/results/realworld.md`). Default C builds emit only functions

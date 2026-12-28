@@ -5,7 +5,6 @@ All notable changes to Lore are documented here. Versions use
 
 ### Changed
 
-<<<<<<< HEAD
 - Fixed Lore-rename regressions in tooling: default build output now strips
   the full `.lore` extension, split-C units again detect `lore_buf_zero`,
   `lore test --docs` collects ```` ```lore ```` blocks, LSP diagnostics emit
@@ -56,7 +55,6 @@ All notable changes to Lore are documented here. Versions use
   paths deeper than 64 segments keep their protected prefix). Reference-store
   checks use the same path overlap, allowing updates to provably unobserved
   indices while keeping observed references sound.
-=======
 - C compile time is lower across the real-world programs. Exception-effect
   analysis now treats throws and throwing calls in a `try` body as caught
   locally, so only the catch body contributes to `may_throw`; callers no longer
@@ -74,7 +72,23 @@ All notable changes to Lore are documented here. Versions use
   `logs` from 0.435 s to 0.290 s; `script` runtime also fell from 1.21 s to
   0.99 s CPU. Added large-function isolation, per-unit cache, caught-exception
   effect, and frame-pointer refresh tests in `tests/tools/run_c_units_tests.py`.
->>>>>>> afcf426 (Improve C compile time: caught exception effects, frame loc caching, split units)
+- Extended derived range/relation analysis with tracked struct-field cells:
+  repeated `Vec.len` loads and field-derived lengths are related to index
+  locals, invalidated on field/call/unknown-pointer mutation, propagated
+  through copy/equality facts, and intersected at CFG joins using actual
+  propagated predecessor sets (with a cached per-function proof result for
+  verification). The analysis budget now covers 512 locals, loop widening is
+  delayed 4 visits, and the small-function inlining threshold is 96
+  instructions. Hot `Vec` paths no longer repeat redundant guards/growth
+  checks (`vec_get`/`vec_get_or`/`vec_set` combined guards, `vec_at`/
+  `vec_at_copy`/`vec_at_mut`/`vec_replace` single length-bounded ops,
+  `vec_pop` single field load and safe decrement, `vec_grow` shared cap).
+  VM `u8`/`i8` slot buffers use compact byte payloads with a written bitset
+  and promote to tagged `Value` slots on reference/slice/mixed-type access,
+  preserving traps and `--no-check-elision`/reference parity. Measured paired
+  real-world CPU reductions of 0.3-4.2% (`lz`, `query`, `roads`, `json`) and
+  `benchmarks/vec` relative gap to C 1.067x→1.049x; added field-length,
+  mutation-invalidation, and VM compact-slot conformance/optimizer fixtures.
 - Nested field assignment and compound update (`o.i.x = v`, `o.i.x += v`,
   including chains through locals, `&mut` references, and globals) now resolve
   the place once and write back through a hidden mutable reference to the final

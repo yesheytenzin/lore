@@ -2761,8 +2761,34 @@ static bool verify_proofs(const BcModule *mod, const BcFunction *fn,
     if (!needed) {
         return true;
     }
-    if (!bc_analyze_checks(mod, fn, &flags, err)) {
-        return false;
+    {
+        bool cached = fn->check_flags != NULL &&
+                      fn->check_flags_len == fn->code_len &&
+                      fn->check_flags_hash == bc_function_fingerprint(fn);
+        if (cached) {
+            flags = fn->check_flags;
+        } else if (!bc_analyze_checks(mod, fn, &flags, err)) {
+            return false;
+        }
+        if (cached) {
+            for (pc = 0; pc < fn->code_len; pc++) {
+                const BcInstr *ins = &fn->code[pc];
+                BcOp op = (BcOp)ins->op;
+                uint8_t need = 0u;
+                if (op == BC_ARRAY_GET_NC || op == BC_ARRAY_SET_LOCAL_NC ||
+                    op == BC_SLOT_LOAD_LEN_NC || op == BC_SLOT_REF_LEN_NC ||
+                    op == BC_SLOT_REPLACE_LEN_NC) {
+                    need = BC_PROOF_BOUNDS;
+                } else if (op_required_proof(op) != 0u &&
+                           (ins->operand & BC_OPF_NOCHECK) != 0) {
+                    need = op_required_proof(op);
+                }
+                if (need != 0u && (flags[pc] & need) == 0u) {
+                    return vfail(err, "unproven check elision");
+                }
+            }
+            return true;
+        }
     }
     for (pc = 0; pc < fn->code_len; pc++) {
         const BcInstr *ins = &fn->code[pc];

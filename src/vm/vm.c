@@ -27,9 +27,18 @@ typedef struct VmBuf VmBuf;
 typedef struct VmSliceBuf VmSliceBuf;
 typedef struct VmClosure VmClosure;
 
+enum {
+    VM_BUF_VALUES = 0,
+    VM_BUF_U8 = 1,
+    VM_BUF_I8 = 2
+};
+
 struct VmBuf {
     Value *items;
+    uint8_t *bytes;   /* compact u8/i8 payload when elem_kind != VM_BUF_VALUES */
+    uint8_t *written; /* compact-element written bitset */
     uint32_t cap;
+    uint8_t elem_kind;
     bool shared; /* on vm_shared_bufs: may outlive the thread that made it */
     VmBuf *next;
     VmBuf *spare; /* next released handle of this thread */
@@ -608,6 +617,179 @@ static Value make_closure(TypeId type, VmClosure *cl) {
     return out;
 }
 
+static uint8_t vm_buf_compact_kind(TypeId t) {
+    if (t == (TypeId)TID_U8) return (uint8_t)VM_BUF_U8;
+    if (t == (TypeId)TID_I8) return (uint8_t)VM_BUF_I8;
+    return (uint8_t)VM_BUF_VALUES;
+}
+
+static bool vm_buf_bit(const VmBuf *b, uint32_t idx) {
+    if (b == NULL || b->written == NULL) {
+        return false;
+    }
+    return (b->written[idx >> 3u] &
+            (uint8_t)(1u << (idx & 7u))) != 0u;
+}
+
+static void vm_buf_set_bit(VmBuf *b, uint32_t idx) {
+    b->written[idx >> 3u] |= (uint8_t)(1u << (idx & 7u));
+}
+
+static void vm_buf_release_storage(VmBuf *b) {
+    if (b == NULL) {
+        return;
+    }
+    free(b->items);
+    free(b->bytes);
+    free(b->written);
+    b->items = NULL;
+    b->bytes = NULL;
+    b->written = NULL;
+    b->cap = 0;
+    b->elem_kind = (uint8_t)VM_BUF_VALUES;
+}
+
+static Value vm_buf_compact_value(const VmBuf *b, uint32_t idx,
+                                  uint8_t kind) {
+    if (kind == (uint8_t)VM_BUF_U8) {
+        return make_u8(b->bytes[idx]);
+    }
+    return make_i8((int8_t)b->bytes[idx]);
+}
+
+static bool vm_buf_promote(VmBuf *b, TrapCode *trap) {
+    Value *items = NULL;
+    uint32_t cap;
+    uint32_t i;
+    uint8_t kind;
+    if (b == NULL || b->elem_kind == (uint8_t)VM_BUF_VALUES) {
+        return true;
+    }
+    cap = b->cap;
+    kind = b->elem_kind;
+    if ((uint64_t)cap > (uint64_t)UINT32_MAX / sizeof(Value)) {
+        *trap = VM_TRAP_R0013;
+        return false;
+    }
+    if (cap > 0u) {
+        items = (Value *)calloc((size_t)cap, sizeof(Value));
+        if (items == NULL) {
+            *trap = VM_TRAP_R0013;
+            return false;
+        }
+        for (i = 0; i < cap; i++) {
+            if (vm_buf_bit(b, i)) {
+                items[i] = vm_buf_compact_value(b, i, kind);
+            }
+        }
+    }
+    free(b->bytes);
+    free(b->written);
+    b->bytes = NULL;
+    b->written = NULL;
+    b->items = items;
+    b->elem_kind = (uint8_t)VM_BUF_VALUES;
+    return true;
+}
+
+static bool vm_buf_grow_values(VmBuf *b, uint32_t new_cap, TrapCode *trap) {
+    Value *items;
+    if ((uint64_t)new_cap > (uint64_t)UINT32_MAX / sizeof(Value)) {
+        *trap = VM_TRAP_R0013;
+        return false;
+    }
+    items = (Value *)calloc((size_t)new_cap, sizeof(Value));
+    if (items == NULL) {
+        *trap = VM_TRAP_R0013;
+        return false;
+    }
+    if (b->items != NULL && b->cap > 0u) {
+        memcpy(items, b->items, (size_t)b->cap * sizeof(Value));
+    }
+    free(b->items);
+    b->items = items;
+    b->bytes = NULL;
+    b->written = NULL;
+    b->elem_kind = (uint8_t)VM_BUF_VALUES;
+    b->cap = new_cap;
+    return true;
+}
+
+static bool vm_buf_grow_compact(VmBuf *b, uint32_t new_cap, uint8_t kind,
+                                TrapCode *trap) {
+    uint8_t *bytes;
+    uint8_t *written;
+    size_t old_words = ((size_t)b->cap + 7u) / 8u;
+    size_t new_words = ((size_t)new_cap + 7u) / 8u;
+    bytes = (uint8_t *)calloc((size_t)new_cap, 1u);
+    written = (uint8_t *)calloc(new_words == 0u ? 1u : new_words, 1u);
+    if (bytes == NULL || written == NULL) {
+        free(bytes);
+        free(written);
+        *trap = VM_TRAP_R0013;
+        return false;
+    }
+    if (b->bytes != NULL && b->cap > 0u) {
+        memcpy(bytes, b->bytes, (size_t)b->cap);
+    }
+    if (b->written != NULL && old_words > 0u) {
+        memcpy(written, b->written, old_words);
+    }
+    free(b->bytes);
+    free(b->written);
+    free(b->items);
+    b->items = NULL;
+    b->bytes = bytes;
+    b->written = written;
+    b->elem_kind = kind;
+    b->cap = new_cap;
+    return true;
+}
+
+static bool vm_buf_reserve_typed(VmBuf *b, int64_t cap, TypeId elem,
+                                 TrapCode *trap) {
+    uint32_t new_cap;
+    uint8_t kind;
+    if (b == NULL) {
+        *trap = VM_TRAP_R0000;
+        return false;
+    }
+    if (cap < 0) {
+        *trap = VM_TRAP_R0010;
+        return false;
+    }
+    if ((uint64_t)cap <= (uint64_t)b->cap) {
+        return true;
+    }
+    if (cap > (int64_t)UINT32_MAX) {
+        *trap = VM_TRAP_R0013;
+        return false;
+    }
+    new_cap = (uint32_t)cap;
+    kind = vm_buf_compact_kind(elem);
+    if (kind != (uint8_t)VM_BUF_VALUES) {
+        if (b->elem_kind == kind) {
+            return vm_buf_grow_compact(b, new_cap, kind, trap);
+        }
+        if (b->elem_kind != (uint8_t)VM_BUF_VALUES) {
+            if (!vm_buf_promote(b, trap)) {
+                return false;
+            }
+        }
+        if (b->items == NULL) {
+            /* Empty buffer: start compact for u8/i8 elements. */
+            return vm_buf_grow_compact(b, new_cap, kind, trap);
+        }
+    }
+    if (b->elem_kind != (uint8_t)VM_BUF_VALUES) {
+        if (!vm_buf_promote(b, trap)) {
+            return false;
+        }
+    }
+    return vm_buf_grow_values(b, new_cap, trap);
+}
+
+
 static int64_t bits_to_i64(uint64_t u) {
     int64_t v;
     memcpy(&v, &u, sizeof(v));
@@ -862,7 +1044,7 @@ static void vm_shared_cleanup(void) {
     (void)pthread_mutex_unlock(&vm_shared_mu);
     while (b != NULL) {
         VmBuf *next = b->next;
-        free(b->items);
+        vm_buf_release_storage(b);
         free(b);
         b = next;
     }
@@ -949,8 +1131,10 @@ static void vm_buf_share_tree(VmState *vm, VmBuf *b) {
         }
         vm_shared_link_buf(b);
     }
-    for (i = 0; i < b->cap; i++) {
-        vm_value_share_tree(vm, &b->items[i]);
+    if (b->elem_kind == (uint8_t)VM_BUF_VALUES && b->items != NULL) {
+        for (i = 0; i < b->cap; i++) {
+            vm_value_share_tree(vm, &b->items[i]);
+        }
     }
 }
 
@@ -1011,34 +1195,7 @@ static bool vm_value_clone_shared(const BcModule *mod, const Value *src,
 }
 
 static bool vm_buf_reserve(VmBuf *b, int64_t cap, TrapCode *trap) {
-    Value *items;
-    if (b == NULL) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    if (cap < 0) {
-        *trap = VM_TRAP_R0010;
-        return false;
-    }
-    if ((uint64_t)cap <= (uint64_t)b->cap) {
-        return true;
-    }
-    if ((uint64_t)cap > (uint64_t)UINT32_MAX / sizeof(Value)) {
-        *trap = VM_TRAP_R0013;
-        return false;
-    }
-    items = (Value *)calloc((size_t)cap, sizeof(Value));
-    if (items == NULL) {
-        *trap = VM_TRAP_R0013;
-        return false;
-    }
-    if (b->items != NULL && b->cap > 0) {
-        memcpy(items, b->items, (size_t)b->cap * sizeof(Value));
-    }
-    free(b->items);
-    b->items = items;
-    b->cap = (uint32_t)cap;
-    return true;
+    return vm_buf_reserve_typed(b, cap, TID_VOID, trap);
 }
 
 static bool vm_payload_prepare(VmState *vm, Value *v) {
@@ -1625,9 +1782,7 @@ static bool vm_do_builtin(VmState *vm, const Frame *fr, uint32_t bid,
     case BI_BUF_FREE: {
         VmBuf *b = args[0].v.vbuf;
         if (b != NULL) {
-            free(b->items);
-            b->items = NULL;
-            b->cap = 0;
+            vm_buf_release_storage(b);
             if (imm != 0 && !b->shared) {
                 b->spare = vm->spare_bufs;
                 vm->spare_bufs = b;
@@ -4514,8 +4669,30 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             }
             b = bv.v.vbuf;
             if (b == NULL || idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap ||
-                b->items == NULL) {
+                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (b->elem_kind != (uint8_t)VM_BUF_VALUES) {
+                uint8_t ck = vm_buf_compact_kind(t);
+                if (b->elem_kind == ck) {
+                    if (!vm_buf_bit(b, (uint32_t)idxv.v.i64)) {
+                        trap = VM_TRAP_R0000;
+                        goto finish;
+                    }
+                    if (!vm_push(&vm,
+                                 vm_buf_compact_value(
+                                     b, (uint32_t)idxv.v.i64, ck),
+                                 &trap)) {
+                        goto finish;
+                    }
+                    break;
+                }
+                if (!vm_buf_promote(b, &trap)) {
+                    goto finish;
+                }
+            }
+            if (b->items == NULL) {
                 trap = VM_TRAP_R0010;
                 goto finish;
             }
@@ -4557,8 +4734,30 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
                 goto finish;
             }
             if (idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap ||
-                b->items == NULL) {
+                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (b->elem_kind != (uint8_t)VM_BUF_VALUES) {
+                uint8_t ck = vm_buf_compact_kind(t);
+                if (b->elem_kind == ck) {
+                    if (!vm_buf_bit(b, (uint32_t)idxv.v.i64)) {
+                        trap = VM_TRAP_R0000;
+                        goto finish;
+                    }
+                    if (!vm_push(&vm,
+                                 vm_buf_compact_value(
+                                     b, (uint32_t)idxv.v.i64, ck),
+                                 &trap)) {
+                        goto finish;
+                    }
+                    break;
+                }
+                if (!vm_buf_promote(b, &trap)) {
+                    goto finish;
+                }
+            }
+            if (b->items == NULL) {
                 trap = VM_TRAP_R0010;
                 goto finish;
             }
@@ -4597,8 +4796,15 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
                 goto finish;
             }
             if (idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap ||
-                b->items == NULL) {
+                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (b->elem_kind != (uint8_t)VM_BUF_VALUES &&
+                !vm_buf_promote(b, &trap)) {
+                goto finish;
+            }
+            if (b->items == NULL) {
                 trap = VM_TRAP_R0010;
                 goto finish;
             }
@@ -4641,8 +4847,32 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
                 goto finish;
             }
             if (idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap ||
-                b->items == NULL) {
+                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (b->elem_kind != (uint8_t)VM_BUF_VALUES) {
+                uint8_t ck = vm_buf_compact_kind(t);
+                if (b->elem_kind == ck) {
+                    uint32_t at = (uint32_t)idxv.v.i64;
+                    if (!vm_buf_bit(b, at)) {
+                        trap = VM_TRAP_R0000;
+                        goto finish;
+                    }
+                    oldv = vm_buf_compact_value(b, at, ck);
+                    b->bytes[at] = (uint8_t)(ck == (uint8_t)VM_BUF_U8
+                                                 ? sval.v.u8
+                                                 : (uint8_t)sval.v.i8);
+                    if (!vm_push(&vm, oldv, &trap)) {
+                        goto finish;
+                    }
+                    break;
+                }
+                if (!vm_buf_promote(b, &trap)) {
+                    goto finish;
+                }
+            }
+            if (b->items == NULL) {
                 trap = VM_TRAP_R0010;
                 goto finish;
             }
@@ -4702,7 +4932,8 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             Value bv;
             if (!vm_pop_typed(&vm, fr, TID_I64, &capv, &trap) ||
                 !vm_pop_typed(&vm, fr, TID_BUF, &bv, &trap) ||
-                !vm_buf_reserve(bv.v.vbuf, capv.v.i64, &trap)) {
+                !vm_buf_reserve_typed(bv.v.vbuf, capv.v.i64,
+                                      (TypeId)ins.operand, &trap)) {
                 goto finish;
             }
             break;
@@ -4723,7 +4954,11 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
                 trap = VM_TRAP_R0010;
                 goto finish;
             }
-            if (ref_ty == TID_INVALID ||
+            if (b->elem_kind != (uint8_t)VM_BUF_VALUES &&
+                !vm_buf_promote(b, &trap)) {
+                goto finish;
+            }
+            if (b->items == NULL || ref_ty == TID_INVALID ||
                 b->items[(size_t)idxv.v.i64].type != t) {
                 trap = VM_TRAP_R0000;
                 goto finish;
@@ -4828,8 +5063,25 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             }
             b = bv.v.vbuf;
             if (b == NULL || idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap ||
-                b->items == NULL) {
+                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (b->elem_kind != (uint8_t)VM_BUF_VALUES) {
+                uint8_t ck = vm_buf_compact_kind(t);
+                if (b->elem_kind == ck) {
+                    uint32_t at = (uint32_t)idxv.v.i64;
+                    b->bytes[at] = (uint8_t)(ck == (uint8_t)VM_BUF_U8
+                                                 ? sval.v.u8
+                                                 : (uint8_t)sval.v.i8);
+                    vm_buf_set_bit(b, at);
+                    break;
+                }
+                if (!vm_buf_promote(b, &trap)) {
+                    goto finish;
+                }
+            }
+            if (b->items == NULL) {
                 trap = VM_TRAP_R0010;
                 goto finish;
             }
@@ -4844,6 +5096,7 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             VmBuf *b;
             int64_t push_result = -1;
             TypeId t = (TypeId)ins.operand;
+            uint8_t ck;
             if (t >= module->ntypes) {
                 trap = VM_TRAP_R0000;
                 goto finish;
@@ -4855,11 +5108,29 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
                 goto finish;
             }
             b = bv.v.vbuf;
-            if (b != NULL && b->items != NULL && capv.v.i64 > 0 &&
-                idxv.v.i64 >= 0 &&
+            ck = vm_buf_compact_kind(t);
+            if (b != NULL && b->elem_kind != (uint8_t)VM_BUF_VALUES &&
+                b->elem_kind != ck) {
+                if (!vm_buf_promote(b, &trap)) {
+                    goto finish;
+                }
+            }
+            if (b != NULL &&
+                (b->elem_kind != (uint8_t)VM_BUF_VALUES ||
+                 b->items != NULL) &&
+                capv.v.i64 > 0 && idxv.v.i64 >= 0 &&
                 (uint64_t)idxv.v.i64 < (uint64_t)capv.v.i64 &&
                 (uint64_t)idxv.v.i64 < (uint64_t)b->cap) {
-                b->items[(size_t)idxv.v.i64] = sval;
+                if (b->elem_kind == ck &&
+                    ck != (uint8_t)VM_BUF_VALUES) {
+                    uint32_t at = (uint32_t)idxv.v.i64;
+                    b->bytes[at] = (uint8_t)(ck == (uint8_t)VM_BUF_U8
+                                                 ? sval.v.u8
+                                                 : (uint8_t)sval.v.i8);
+                    vm_buf_set_bit(b, at);
+                } else {
+                    b->items[(size_t)idxv.v.i64] = sval;
+                }
                 push_result = idxv.v.i64 + 1;
             }
             if (!vm_push(&vm, make_i64(push_result), &trap)) {
@@ -4871,11 +5142,13 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             Value lenv;
             Value idxv;
             Value bv;
+            Value elem;
             VmBuf *b;
             Agg *agg;
             TypeId t = (TypeId)ins.operand;
             TypeId opt = (TypeId)ins.imm;
             bool some = false;
+            memset(&elem, 0, sizeof(elem));
             if (t >= module->ntypes || opt >= module->ntypes) {
                 trap = VM_TRAP_R0000;
                 goto finish;
@@ -4886,15 +5159,43 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
                 goto finish;
             }
             b = bv.v.vbuf;
-            if (b != NULL && b->items != NULL &&
+            if (b != NULL &&
+                (b->elem_kind != (uint8_t)VM_BUF_VALUES ||
+                 b->items != NULL) &&
                 idxv.v.i64 >= 0 && lenv.v.i64 > 0 &&
                 (uint64_t)idxv.v.i64 < (uint64_t)lenv.v.i64 &&
                 (uint64_t)idxv.v.i64 < (uint64_t)b->cap) {
-                if (b->items[(size_t)idxv.v.i64].type != t) {
+                uint32_t at = (uint32_t)idxv.v.i64;
+                if (b->elem_kind != (uint8_t)VM_BUF_VALUES) {
+                    uint8_t ck = vm_buf_compact_kind(t);
+                    if (b->elem_kind == ck) {
+                        if (!vm_buf_bit(b, at)) {
+                            trap = VM_TRAP_R0000;
+                            goto finish;
+                        }
+                        elem = vm_buf_compact_value(b, at, ck);
+                        some = true;
+                    } else {
+                        if (!vm_buf_promote(b, &trap)) {
+                            goto finish;
+                        }
+                        if (b->items == NULL) {
+                            some = false;
+                        } else if (b->items[at].type != t) {
+                            trap = VM_TRAP_R0000;
+                            goto finish;
+                        } else {
+                            elem = b->items[at];
+                            some = true;
+                        }
+                    }
+                } else if (b->items[at].type != t) {
                     trap = VM_TRAP_R0000;
                     goto finish;
+                } else {
+                    elem = b->items[at];
+                    some = true;
                 }
-                some = true;
             }
             agg = vm_alloc_agg(&vm, opt, some ? 1u : 0u, &trap);
             if (agg == NULL) {
@@ -4902,7 +5203,7 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             }
             agg->tag = some ? 1u : 0u;
             if (some) {
-                agg->fields[0] = b->items[(size_t)idxv.v.i64];
+                agg->fields[0] = elem;
             }
             if (!vm_push(&vm, make_agg(opt, agg), &trap)) {
                 goto finish;
@@ -5058,6 +5359,11 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             if (b == NULL) {
                 trap = VM_TRAP_R0000;
                 goto finish;
+            }
+            if (hi > lo && b->elem_kind != (uint8_t)VM_BUF_VALUES) {
+                if (!vm_buf_promote(b, &trap)) {
+                    goto finish;
+                }
             }
             items = b->items == NULL ? NULL
                                      : b->items + (size_t)lo;
@@ -5508,7 +5814,7 @@ static void vm_cleanup(VmState *vm) {
     }
     while (vm->bufs != NULL) {
         VmBuf *next = vm->bufs->next;
-        free(vm->bufs->items);
+        vm_buf_release_storage(vm->bufs);
         free(vm->bufs);
         vm->bufs = next;
     }

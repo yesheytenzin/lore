@@ -3,7 +3,7 @@
 import collections::vec;
 
 i64 bump_at(&Vec[i64] v, i64 i) {
-    if (i >= 0 && i < 4) {
+    if (i >= 0 && i < vec_len[i64](v)) {
         i64 x = *vec_at[i64](v, i);
         if (x >= 0) {
             return i + 1;

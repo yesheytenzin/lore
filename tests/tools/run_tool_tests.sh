@@ -48,7 +48,7 @@ check_rc audit-stdlib 0 "$LORE_BIN" audit stdlib/collections/vec.lore --json
 "$PYTHON" - "$TMP/out" <<'PY' && pass audit-stdlib-json || fail audit-stdlib-json "$(cat "$TMP/out")"
 import json,sys
 d=json.load(open(sys.argv[1]))
-assert d["schema_version"]==1 and d["count"]==23 and d["waived"]==1
+assert d["schema_version"]==1 and d["count"]==19 and d["waived"]==1
 assert d["annotated"]==22 and d["invalid"]==0 and d["ok"] is True
 assert all(s["path"].endswith("stdlib/collections/vec.lore") for s in d["sites"])
 waived=[s for s in d["sites"] if s["kind"]=="waiver"]
@@ -109,7 +109,7 @@ check_rc audit-stdlib-all 0 "$LORE_BIN" audit stdlib --json
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["schema_version"] == 1 and d["ok"] is True
-assert d["count"] == 64 and d["annotated"] == 63 and d["waived"] == 1 and d["invalid"] == 0
+assert d["count"] == 60 and d["annotated"] == 59 and d["waived"] == 1 and d["invalid"] == 0
 sites = {(s["path"].split("stdlib/")[-1], s["kind"], s["waiver"]) for s in d["sites"]}
 assert ("collections/arena.lore", "annotation", None) in sites
 assert ("collections/vec.lore", "waiver", "stdlib-vec-free-001") in sites
@@ -119,7 +119,7 @@ assert not any(p == "collections/set.lore" for p, _, _ in sites)
 assert ("collections/lockfree.lore", "annotation", None) in sites
 PY
 check_rc audit-stdlib-text 0 "$LORE_BIN" audit stdlib
-if grep -q "unchecked report: sites=64 annotated=63 waived=1 invalid=0 ok=true" "$TMP/out"; then pass audit-stdlib-text-report; else fail audit-stdlib-text-report "$(cat "$TMP/out")"; fi
+if grep -q "unchecked report: sites=60 annotated=59 waived=1 invalid=0 ok=true" "$TMP/out"; then pass audit-stdlib-text-report; else fail audit-stdlib-text-report "$(cat "$TMP/out")"; fi
 "$LORE_BIN" audit stdlib --json > "$TMP/audit1.json"
 "$LORE_BIN" audit stdlib --json > "$TMP/audit2.json"
 if cmp -s "$TMP/audit1.json" "$TMP/audit2.json"; then pass audit-stdlib-deterministic; else fail audit-stdlib-deterministic; fi
@@ -432,6 +432,20 @@ assert fns["bump_at"]["overflow_elided"] >= 1, fns["bump_at"]
 assert fns["bump_at"]["bounds_elided"] >= 1, fns["bump_at"]
 assert fns["vec_get_or"]["bounds_elided"] >= 1, fns["vec_get_or"]
 assert o["totals"]["bounds_elided"] >= 2, o["totals"]
+PY
+FIELD_OPT_SRC="$ROOT/tests/conformance/optimizer/field_len_bounds.lore"
+check_rc optimizer-field-len-stats 0 "$LORE_BIN" build -v --json -O2 --no-cache "$FIELD_OPT_SRC" -o "$TMP/field_opt_bin"
+cp "$TMP/err" "$TMP/field_opt.err"
+"$PYTHON" - "$TMP/field_opt.err" <<'PY' && pass optimizer-field-len-stats-schema || fail optimizer-field-len-stats-schema "$(head -c 400 "$TMP/field_opt.err")"
+import json, sys
+lines = [l for l in open(sys.argv[1]).read().splitlines() if l.strip()]
+o = json.loads(lines[0])["optimizer"]
+fns = {f["name"]: f for f in o["functions"]}
+assert fns["sum_direct"]["bounds_elided"] >= 1, fns["sum_direct"]
+assert fns["sum_direct"]["bounds_retained"] == 0, fns["sum_direct"]
+assert fns["sum_saved_len"]["bounds_elided"] >= 1, fns["sum_saved_len"]
+assert fns["sum_record"]["overflow_elided"] >= 1, fns["sum_record"]
+assert o["totals"]["bounds_elided"] >= 4, o["totals"]
 PY
 FRAME_SRC="$ROOT/tests/conformance/errors/throw_frame_scope.lore"
 check_rc throw-frame-scope-c-emit 0 "$LORE_BIN" build -O2 --no-cache --emit=c "$FRAME_SRC"

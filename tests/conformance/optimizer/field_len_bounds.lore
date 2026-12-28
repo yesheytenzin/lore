@@ -1,0 +1,72 @@
+// test: optimizer proves bounds and loop increments from repeated struct-field lengths
+// expect: 21 21 6 21 3
+import collections::vec;
+
+struct Record {
+    i64 len;
+}
+
+i64 sum_direct(&Vec[i64] v) {
+    i64 s = 0;
+    for (i64 i = 0; i < v.len; i += 1) {
+        s += vec_at_copy[i64](v, i);
+    }
+    return s;
+}
+
+i64 sum_saved_len(&Vec[i64] v) {
+    i64 n = v.len;
+    i64 s = 0;
+    for (i64 i = 0; i < n; i += 1) {
+        s += *vec_at[i64](v, i);
+    }
+    return s;
+}
+
+i64 sum_record(&Record r) {
+    i64 s = 0;
+    for (i64 i = 0; i < r.len; i += 1) {
+        s += i;
+    }
+    return s;
+}
+
+i64 sum_guarded(&Vec[i64] v) {
+    i64 s = 0;
+    i64 i = 0;
+    while (i < v.len) {
+        s += vec_at_copy[i64](v, i);
+        i += 1;
+    }
+    return s;
+}
+
+i64 count_to_limit(&Record r) {
+    i64 s = 0;
+    for (i64 i = 0; i < r.len && i < 3; i += 1) {
+        s += 1;
+    }
+    return s;
+}
+
+i32 main() {
+    Vec[i64] v = vec_with_capacity[i64](6);
+    for (i64 i = 1; i <= 6; i += 1) {
+        vec_push[i64](&mut v, i);
+    }
+    Record r = Record {
+        len: 4
+    };
+    print_i64(sum_direct(&v));
+    print_str(" ");
+    print_i64(sum_saved_len(&v));
+    print_str(" ");
+    print_i64(sum_record(&r));
+    print_str(" ");
+    print_i64(sum_guarded(&v));
+    print_str(" ");
+    print_i64(count_to_limit(&r));
+    print_nl();
+    vec_free[i64](&mut v);
+    return 0;
+}

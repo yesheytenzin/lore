@@ -448,7 +448,7 @@ function, and no artifact is emitted.
 1. **Reachability cleanup:** unreachable instructions and `BC_NOP`s are
    removed and jump targets remapped (DCE), after which the module is verified.
 2. **Small-function inlining:** direct calls to non-extern, non-recursive
-   callees with at most 64 instructions and 32 locals are inlined when the
+   callees with at most 96 instructions and 32 locals are inlined when the
    caller remains within 4096 instructions and 512 locals. Callee locals are
    appended/remapped, jumps patched, and returns converted to jumps to the
    continuation. Inlining preserves traps and contracts and never crosses
@@ -508,8 +508,13 @@ function, and no artifact is emitted.
      operations (conservatively full result intervals; float opcodes always
      produce conservative top values and never receive proof bits),
      comparisons, branch
-     refinements, and fixed-array accesses. Loop fixpoints use delayed
-     sign-aware widening at back edges (threshold 12 visits; widening to
+     refinements, fixed-array accesses, and tracked struct-field cells. Memory
+     places are interned from local/parameter/global roots, field paths, and
+     reference-field dereferences so repeated field loads such as `Vec.len`
+     share one cell identity; field stores, unknown pointer writes, mutations,
+     and calls invalidate affected/untracked facts, and CFG joins keep only
+     facts supported by every actual predecessor. Loop fixpoints use delayed
+     sign-aware widening at back edges (threshold 4 visits; widening to
      signed type minima/maxima, preserving nonnegative lower bounds and
      nonpositive upper bounds) and retain comparison/origin metadata across
      joins only when each incoming path's origin is fresh for its local
@@ -528,12 +533,14 @@ function, and no artifact is emitted.
      * `array_get`/`array_set_local` whose index interval proves
        `0 <= i < array_len` (`BC_PROOF_BOUNDS`);
      * `slot_load_len`/`slot_ref_len`/`slot_replace_len` whose index local is
-       nonnegative and a path-sensitive relation fact (from an in-function
-       guard such as `if (i >= len)`, intersected at CFG joins with slot-version
+       nonnegative and a path-sensitive relation fact (between locals and/or
+       tracked field cells, e.g. `i < v.len` from an in-function guard or loop
+       condition, propagated through equality/copy facts, invalidated on
+       mutation, and intersected at CFG joins with slot/cell-version
        invalidation) proves `i < len` (`BC_PROOF_BOUNDS`). Each analysis state
-       carries at most 8 relation facts between non-escaped integer locals, and
-       only single-predecessor targets replace stale facts so loop bodies
-       re-establish them after widening.
+       carries at most 16 relation facts, and targets with one actual
+       propagated predecessor replace stale facts so loop bodies re-establish
+       them after widening.
 
      Only these proven sites are rewritten: checked arithmetic/division uses
      the `BC_OPF_NOCHECK` operand flag (`BC_OPF_NOCHECK = 1`), proven array
@@ -544,9 +551,12 @@ function, and no artifact is emitted.
      `*_NC` instruction, `bc_verify` re-runs `bc_analyze_checks` and rejects
      the module unless the matching proof bit is present at that instruction
      (`unproven check elision`). Unproven operations keep checked runtime
-     helpers and traps. Analysis capacity is bounded (128 locals, 64 stack
-     slots, 2,000,000 state cells, bounded fixpoint iterations); functions
-     over the limits keep all checks. Optimized C emits signed elided operations
+     helpers and traps. Analysis capacity is bounded (512 locals, 64 stack
+     slots, 16 relation and 16 field facts, 4096 places, 2,000,000 state
+     cells, bounded fixpoint iterations); functions over the limits keep all
+     checks. The optimizer caches final proof flags keyed by a function
+     fingerprint so verification of rewritten instructions does not re-run
+     the analysis, while any code change invalidates the cache. Optimized C emits signed elided operations
      as defined unsigned wrapping bit operations and direct division/modulo
      only after the verifier accepted the proof; the VM continues to execute
      the checked operation as defense in depth.
@@ -584,8 +594,9 @@ full optimization). Expensive passes such as loop-invariant
 code motion, cross-function inlining beyond the small-function threshold,
 global value numbering, SSA scalar replacement of aggregates, escape/alias
 analysis, auto-vectorization, and slot-capacity elision across aggregate alias
-state remain deferred; dynamic `Vec.len` relation proofs cover in-function
-index/len local guards, not repeated field loads across separate expressions; the host C compiler performs the remaining local
+state remain deferred; field-cell proofs conservatively invalidate on calls
+and unknown pointer writes and assume the borrow checker's non-aliasing of
+reachable references, while the host C compiler performs the remaining local
 optimization. Backend tiering is opt-in and documented in
 `docs/internals/backend-tiering.md`: `--backend=llvm` lowers the verified
 bytecode directly to LLVM IR and compiles/links that IR with clang, `--emit=llvm`
@@ -844,7 +855,12 @@ invariant `0 <= len <= capacity`; the proof-elided `_nc` forms skip the length
 comparison after the verifier accepts the range proof. All accesses to one buffer must use the same element type `T`:
 the `unchecked` block that contains them promises it (§07.7). The VM traps
 `R0000` when a load observes a stored element of another type; generated code
-does not check it. `buf_free(b)` releases storage idempotently;
+does not check it. VM slot buffers whose typed reserve/first use is `u8` or
+`i8` keep a compact byte payload with a written bitset; `slot_load_len`
+copying reads, stores, and `slot_replace_len` operate on bytes directly and
+unwritten slots still trap `R0000`, while taking a reference, viewing a Vec
+slice, or accessing a mixed element type promotes the buffer to tagged
+`Value` slots without changing observable semantics. `buf_free(b)` releases storage idempotently;
 `buf_free[T](b)` calls `rt_buf_release`, which also recycles the handle. These
 layouts are internal to generated C and `librt` (runtime ABI 7).
 

@@ -330,6 +330,11 @@ typedef struct BcFunction {
     uint32_t opt_scalar_replaced;
     uint32_t opt_const_propagated;
     uint32_t opt_dead_stores;
+    /* Non-serialized cached analysis flags for verification of the final
+     * optimized function (validated by fingerprint). */
+    uint8_t *check_flags;
+    uint32_t check_flags_len;
+    uint64_t check_flags_hash;
 } BcFunction;
 
 typedef struct BcGlobal {
@@ -372,6 +377,10 @@ void bc_module_index_types(BcModule *mod);
 TypeId bc_ref_type(const BcModule *mod, TypeId base, bool is_mut);
 
 const char *bc_op_name(BcOp op);
+
+/* Stable fingerprint of a function's code and local types for analysis cache
+ * validation (not serialized). */
+uint64_t bc_function_fingerprint(const BcFunction *fn);
 
 /* Encode a module to its deterministic byte representation. Returns false with
  * *err set to a static description when the module is invalid or allocation

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+
 #include "common/util.h"
 #include "ir/builtins.h"
 #include "sema/sema.h"
@@ -12,7 +13,7 @@
  * no proof facts (and therefore keep all runtime checks). */
 #define ANALYZE_MAX_STATE_VALUES 2000000u
 #define ANALYZE_MAX_STACK 64u
-#define ANALYZE_MAX_LOCALS 128u
+#define ANALYZE_MAX_LOCALS 512u
 #define ANALYZE_MAX_ITERS 512u
 
 typedef enum ArgKind {
@@ -29,7 +30,10 @@ typedef struct Interval {
 } Interval;
 
 #define ANALYZE_MAX_COND_BOUNDS 8u
-#define ANALYZE_MAX_RELS 8u
+#define ANALYZE_MAX_RELS 16u
+#define ANALYZE_MAX_FIELD_FACTS 16u
+#define ANALYZE_MAX_PLACES 4096u
+#define ANALYZE_PLACE_HASH 8192u
 
 typedef struct CondBound {
     uint32_t slot;
@@ -50,21 +54,58 @@ enum {
     REL_NE
 };
 
+#define ANALYZE_ORIGIN_NONE 0u
+#define ANALYZE_ORIGIN_LOCAL 1u
+#define ANALYZE_ORIGIN_CELL 2u
+#define ANALYZE_PLACE_NONE UINT32_MAX
+
+typedef struct Origin {
+    uint8_t kind; /* ANALYZE_ORIGIN_* */
+    uint32_t id;  /* local slot or place id */
+    uint32_t ver; /* local version; 0 for cells */
+} Origin;
+
 typedef struct RelFact {
-    uint32_t lhs_slot;
-    uint32_t lhs_ver;
-    uint32_t rhs_slot;
-    uint32_t rhs_ver;
+    Origin lhs;
+    Origin rhs;
     uint8_t rel;
     uint8_t kind; /* ArgKind */
 } RelFact;
 
+/* Abstract place identity for memory-location tracking. Root places identify
+ * local/parameter/global objects; field places extend a parent place and
+ * intern (parent, struct, field) so repeated field accesses share one cell. */
+enum {
+    PLACE_LOCAL = 1,
+    PLACE_REF_PARAM,
+    PLACE_GLOBAL,
+    PLACE_FIELD,
+    PLACE_DEREF
+};
+
+typedef struct PlaceNode {
+    uint8_t kind;
+    uint32_t parent;
+    uint32_t root_id;
+    uint32_t struct_id;
+    uint32_t field;
+} PlaceNode;
+
+typedef struct FieldFact {
+    uint32_t place;
+    uint32_t kind; /* ArgKind */
+    Interval iv;
+} FieldFact;
+
 typedef struct Val {
     TypeId type;
     Interval iv;
+    uint32_t place; /* abstract location of aggregate/reference value, or cell */
     bool has_origin;
     uint32_t origin_slot;
     uint32_t origin_ver;
+    bool has_cell;
+    uint32_t cell;
     bool has_bool_const;
     bool bool_const;
     bool has_cmp;
@@ -74,9 +115,13 @@ typedef struct Val {
     bool cmp_lhs_origin;
     uint32_t cmp_lhs_slot;
     uint32_t cmp_lhs_ver;
+    bool cmp_lhs_cell;
+    uint32_t cmp_lhs_cell_id;
     bool cmp_rhs_origin;
     uint32_t cmp_rhs_slot;
     uint32_t cmp_rhs_ver;
+    bool cmp_rhs_cell;
+    uint32_t cmp_rhs_cell_id;
     CondBound true_bounds[ANALYZE_MAX_COND_BOUNDS];
     uint8_t ntrue;
     CondBound false_bounds[ANALYZE_MAX_COND_BOUNDS];
@@ -90,6 +135,9 @@ typedef struct Work {
     uint32_t sp;
     RelFact *rels;
     uint8_t *nrels;
+    FieldFact *ffacts;
+    uint8_t *nffacts;
+    uint32_t *lplace; /* per-local referent/cell place, or PLACE_NONE */
 } Work;
 
 typedef struct Analyzer {
@@ -106,7 +154,20 @@ typedef struct Analyzer {
     uint32_t *sp;        /* [npc] */
     RelFact *rels;       /* [npc * ANALYZE_MAX_RELS] */
     uint8_t *nrels;      /* [npc] */
+    FieldFact *ffacts;   /* [npc * ANALYZE_MAX_FIELD_FACTS] */
+    uint8_t *nffacts;    /* [npc] */
+    uint32_t *lplace;    /* [npc * nloc] */
+    PlaceNode *places;   /* [ANALYZE_MAX_PLACES] */
+    uint32_t nplaces;
+    uint32_t *place_hash; /* [ANALYZE_PLACE_HASH], id + 1 */
+    uint32_t *local_root; /* [nloc] */
+    uint32_t *param_root; /* [nloc] */
+    uint32_t *global_root; /* [nglobals] */
+    uint32_t *int_slots; /* [nint] local slots carrying tracked integer intervals */
+    uint32_t nint;
     uint32_t *pred_count; /* [npc] */
+    uint32_t *first_pred; /* [npc] dynamic first propagated predecessor */
+    uint8_t *multi_pred;  /* [npc] more than one predecessor propagated */
     uint8_t *visited;    /* [npc] */
     uint8_t *in_queue;   /* [npc] */
     uint32_t *queue;     /* [npc] */
@@ -240,6 +301,10 @@ static void val_clear(Val *v, TypeId type) {
     memset(v, 0, sizeof(*v));
     v->type = type;
     v->iv = iv_full(kind_of_int_type(type));
+    v->place = ANALYZE_PLACE_NONE;
+    v->cell = ANALYZE_PLACE_NONE;
+    v->cmp_lhs_cell_id = ANALYZE_PLACE_NONE;
+    v->cmp_rhs_cell_id = ANALYZE_PLACE_NONE;
 }
 
 static Val val_top(TypeId type) {
@@ -255,6 +320,223 @@ static Val val_int(TypeId type, Interval iv) {
     return v;
 }
 
+/* ------------------------------------------------------------------ */
+/* Abstract places and field-cell facts                                */
+/* ------------------------------------------------------------------ */
+
+static uint32_t place_add(Analyzer *a, PlaceNode node) {
+    uint32_t id;
+    if (a->nplaces >= ANALYZE_MAX_PLACES) {
+        return ANALYZE_PLACE_NONE;
+    }
+    id = a->nplaces++;
+    a->places[id] = node;
+    return id;
+}
+
+static uint32_t place_root(Analyzer *a, uint32_t *cache, uint32_t count,
+                           uint32_t id, uint8_t kind) {
+    PlaceNode n;
+    if (id >= count || cache == NULL) {
+        return ANALYZE_PLACE_NONE;
+    }
+    if (cache[id] != ANALYZE_PLACE_NONE) {
+        return cache[id];
+    }
+    memset(&n, 0, sizeof(n));
+    n.kind = kind;
+    n.parent = ANALYZE_PLACE_NONE;
+    n.root_id = id;
+    cache[id] = place_add(a, n);
+    return cache[id];
+}
+
+static uint32_t place_local_root(Analyzer *a, uint32_t slot) {
+    return place_root(a, a->local_root, a->nloc, slot, (uint8_t)PLACE_LOCAL);
+}
+
+static uint32_t place_param_root(Analyzer *a, uint32_t slot) {
+    return place_root(a, a->param_root, a->nloc, slot,
+                      (uint8_t)PLACE_REF_PARAM);
+}
+
+static uint32_t place_global_root(Analyzer *a, uint32_t gi) {
+    return place_root(a, a->global_root, a->mod->nglobals, gi,
+                      (uint8_t)PLACE_GLOBAL);
+}
+
+static uint32_t place_hash_slot(const PlaceNode *n) {
+    uint32_t h = (uint32_t)n->kind * UINT32_C(374761393) ^
+                 n->parent * UINT32_C(2654435761) ^
+                 n->struct_id * UINT32_C(2246822519) ^
+                 n->field * UINT32_C(3266489917);
+    return h & (ANALYZE_PLACE_HASH - 1u);
+}
+
+static uint32_t place_intern(Analyzer *a, const PlaceNode *n) {
+    uint32_t slot;
+    uint32_t probe;
+    if (a->place_hash == NULL) {
+        return ANALYZE_PLACE_NONE;
+    }
+    slot = place_hash_slot(n);
+    for (probe = 0; probe < ANALYZE_PLACE_HASH; probe++) {
+        uint32_t cur = (slot + probe) & (ANALYZE_PLACE_HASH - 1u);
+        uint32_t entry = a->place_hash[cur];
+        if (entry == 0u) {
+            uint32_t id = place_add(a, *n);
+            if (id == ANALYZE_PLACE_NONE) {
+                return ANALYZE_PLACE_NONE;
+            }
+            a->place_hash[cur] = id + 1u;
+            return id;
+        }
+        {
+            const PlaceNode *pn = &a->places[entry - 1u];
+            if (pn->kind == n->kind && pn->parent == n->parent &&
+                pn->struct_id == n->struct_id && pn->field == n->field &&
+                pn->root_id == n->root_id) {
+                return entry - 1u;
+            }
+        }
+    }
+    return ANALYZE_PLACE_NONE;
+}
+
+static uint32_t place_field(Analyzer *a, uint32_t parent, uint32_t struct_id,
+                            uint32_t field) {
+    PlaceNode n;
+    if (parent == ANALYZE_PLACE_NONE) {
+        return ANALYZE_PLACE_NONE;
+    }
+    memset(&n, 0, sizeof(n));
+    n.kind = (uint8_t)PLACE_FIELD;
+    n.parent = parent;
+    n.struct_id = struct_id;
+    n.field = field;
+    return place_intern(a, &n);
+}
+
+static uint32_t place_deref(Analyzer *a, uint32_t storage) {
+    PlaceNode n;
+    if (storage == ANALYZE_PLACE_NONE) {
+        return ANALYZE_PLACE_NONE;
+    }
+    memset(&n, 0, sizeof(n));
+    n.kind = (uint8_t)PLACE_DEREF;
+    n.parent = storage;
+    return place_intern(a, &n);
+}
+
+static bool place_is_within(const Analyzer *a, uint32_t place,
+                            uint32_t ancestor) {
+    uint32_t cur = place;
+    uint32_t steps = 0;
+    if (place == ANALYZE_PLACE_NONE || ancestor == ANALYZE_PLACE_NONE ||
+        a == NULL) {
+        return false;
+    }
+    while (cur != ANALYZE_PLACE_NONE && steps++ < a->nplaces) {
+        if (cur == ancestor) {
+            return true;
+        }
+        if (cur >= a->nplaces) {
+            return false;
+        }
+        cur = a->places[cur].parent;
+    }
+    return false;
+}
+
+static int field_fact_find(const Work *w, uint32_t place) {
+    uint8_t i;
+    if (w == NULL || w->ffacts == NULL || w->nffacts == NULL) {
+        return -1;
+    }
+    for (i = 0; i < *w->nffacts; i++) {
+        if (w->ffacts[i].place == place) {
+            return (int)i;
+        }
+        if (w->ffacts[i].place > place) {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+static bool field_fact_get(const Work *w, uint32_t place, ArgKind k,
+                           Interval *out) {
+    int idx;
+    if (place == ANALYZE_PLACE_NONE) {
+        return false;
+    }
+    idx = field_fact_find(w, place);
+    if (idx < 0) {
+        return false;
+    }
+    if (w->ffacts[idx].kind != (uint32_t)k) {
+        return false;
+    }
+    *out = w->ffacts[idx].iv;
+    return true;
+}
+
+static void field_fact_remove(Work *w, uint32_t place) {
+    int idx;
+    uint8_t i;
+    if (w == NULL || w->ffacts == NULL || w->nffacts == NULL) {
+        return;
+    }
+    idx = field_fact_find(w, place);
+    if (idx < 0) {
+        return;
+    }
+    for (i = (uint8_t)idx; i + 1u < *w->nffacts; i++) {
+        w->ffacts[i] = w->ffacts[i + 1u];
+    }
+    (*w->nffacts)--;
+}
+
+static void field_fact_set(Work *w, uint32_t place, ArgKind k, Interval iv) {
+    int idx;
+    uint8_t i;
+    FieldFact f;
+    if (w == NULL || w->ffacts == NULL || w->nffacts == NULL ||
+        place == ANALYZE_PLACE_NONE || k == AK_NONE) {
+        return;
+    }
+    iv = iv_clamp(iv, k);
+    if (iv_empty(iv, k) || iv_equal(iv, iv_full(k))) {
+        field_fact_remove(w, place);
+        return;
+    }
+    idx = field_fact_find(w, place);
+    if (idx >= 0) {
+        w->ffacts[idx].kind = (uint32_t)k;
+        w->ffacts[idx].iv = iv;
+        return;
+    }
+    if (*w->nffacts >= ANALYZE_MAX_FIELD_FACTS) {
+        return;
+    }
+    f.place = place;
+    f.kind = (uint32_t)k;
+    f.iv = iv;
+    i = *w->nffacts;
+    while (i > 0u && w->ffacts[i - 1u].place > place) {
+        w->ffacts[i] = w->ffacts[i - 1u];
+        i--;
+    }
+    w->ffacts[i] = f;
+    (*w->nffacts)++;
+}
+
+static void field_facts_clear(Work *w) {
+    if (w != NULL && w->nffacts != NULL) {
+        *w->nffacts = 0;
+    }
+}
+
 static void work_init(Analyzer *a, Work *w, uint32_t pc) {
     w->locs = &a->locs[(size_t)pc * a->nloc];
     w->vers = &a->vers[(size_t)pc * a->nloc];
@@ -262,6 +544,9 @@ static void work_init(Analyzer *a, Work *w, uint32_t pc) {
     w->sp = a->sp[pc];
     w->rels = &a->rels[(size_t)pc * ANALYZE_MAX_RELS];
     w->nrels = &a->nrels[pc];
+    w->ffacts = &a->ffacts[(size_t)pc * ANALYZE_MAX_FIELD_FACTS];
+    w->nffacts = &a->nffacts[pc];
+    w->lplace = &a->lplace[(size_t)pc * a->nloc];
 }
 
 static void work_copy_rels(Work *dst, const Work *src) {
@@ -273,6 +558,14 @@ static void work_copy_rels(Work *dst, const Work *src) {
                (size_t)(*src->nrels) * sizeof(RelFact));
     }
     *dst->nrels = *src->nrels;
+    if (dst->ffacts != NULL && dst->nffacts != NULL &&
+        src->nffacts != NULL && src->ffacts != NULL) {
+        if (*src->nffacts > 0u) {
+            memcpy(dst->ffacts, src->ffacts,
+                   (size_t)(*src->nffacts) * sizeof(FieldFact));
+        }
+        *dst->nffacts = *src->nffacts;
+    }
 }
 
 static void work_copy(Work *dst, const Work *src, uint32_t nloc,
@@ -281,10 +574,14 @@ static void work_copy(Work *dst, const Work *src, uint32_t nloc,
         memcpy(dst->locs, src->locs, (size_t)nloc * sizeof(Interval));
         memcpy(dst->vers, src->vers, (size_t)nloc * sizeof(uint32_t));
     }
-    if (maxd > 0) {
-        memcpy(dst->stack, src->stack, (size_t)maxd * sizeof(Val));
+    (void)maxd;
+    if (src->sp > 0u) {
+        memcpy(dst->stack, src->stack, (size_t)src->sp * sizeof(Val));
     }
     dst->sp = src->sp;
+    if (nloc > 0 && dst->lplace != NULL && src->lplace != NULL) {
+        memcpy(dst->lplace, src->lplace, (size_t)nloc * sizeof(uint32_t));
+    }
     work_copy_rels(dst, src);
 }
 
@@ -891,23 +1188,52 @@ static uint8_t cmp_rel_code(BcOp op, bool truth) {
     return r;
 }
 
+static bool origin_local_valid(const Analyzer *a, const Work *w,
+                               const Origin *o, uint8_t kind) {
+    if (o->kind != (uint8_t)ANALYZE_ORIGIN_LOCAL) {
+        return false;
+    }
+    if (o->id >= a->nloc || a->escaped[o->id]) {
+        return false;
+    }
+    if (w->vers == NULL || w->vers[o->id] != o->ver) {
+        return false;
+    }
+    return (uint8_t)kind_of_int_type(a->fn->local_types[o->id]) == kind;
+}
+
+static bool origin_cell_valid(const Analyzer *a, const Origin *o) {
+    if (o->kind != (uint8_t)ANALYZE_ORIGIN_CELL) {
+        return false;
+    }
+    return o->id < a->nplaces && a->places != NULL;
+}
+
+static bool origin_valid(const Analyzer *a, const Work *w,
+                         const Origin *o, uint8_t kind) {
+    if (o->kind == (uint8_t)ANALYZE_ORIGIN_LOCAL) {
+        return origin_local_valid(a, w, o, kind);
+    }
+    if (o->kind == (uint8_t)ANALYZE_ORIGIN_CELL) {
+        return origin_cell_valid(a, o);
+    }
+    return false;
+}
+
+static bool origin_equal(const Origin *a, const Origin *b) {
+    if (a->kind != b->kind) return false;
+    if (a->kind == (uint8_t)ANALYZE_ORIGIN_NONE) return true;
+    if (a->kind == (uint8_t)ANALYZE_ORIGIN_LOCAL) {
+        return a->id == b->id && a->ver == b->ver;
+    }
+    return a->id == b->id;
+}
+
 static bool rel_fact_holds(const Analyzer *a, const Work *w,
                            const RelFact *f) {
     if (w->rels == NULL || w->nrels == NULL) return false;
-    if (f->lhs_slot >= a->nloc || f->rhs_slot >= a->nloc) return false;
-    if (a->escaped[f->lhs_slot] || a->escaped[f->rhs_slot]) return false;
-    if (w->vers[f->lhs_slot] != f->lhs_ver ||
-        w->vers[f->rhs_slot] != f->rhs_ver) {
-        return false;
-    }
-    if ((uint8_t)kind_of_int_type(a->fn->local_types[f->lhs_slot]) !=
-        f->kind) {
-        return false;
-    }
-    if ((uint8_t)kind_of_int_type(a->fn->local_types[f->rhs_slot]) !=
-        f->kind) {
-        return false;
-    }
+    if (!origin_valid(a, w, &f->lhs, f->kind)) return false;
+    if (!origin_valid(a, w, &f->rhs, f->kind)) return false;
     return f->rel != REL_NONE;
 }
 
@@ -916,9 +1242,13 @@ static void rels_strip_slot(Work *w, uint32_t slot) {
     uint8_t wr = 0;
     if (w->rels == NULL || w->nrels == NULL) return;
     for (rd = 0; rd < *w->nrels; rd++) {
-        if (w->rels[rd].lhs_slot != slot &&
-            w->rels[rd].rhs_slot != slot) {
-            w->rels[wr++] = w->rels[rd];
+        const RelFact *f = &w->rels[rd];
+        bool lhs_slot = f->lhs.kind == (uint8_t)ANALYZE_ORIGIN_LOCAL &&
+                        f->lhs.id == slot;
+        bool rhs_slot = f->rhs.kind == (uint8_t)ANALYZE_ORIGIN_LOCAL &&
+                        f->rhs.id == slot;
+        if (!lhs_slot && !rhs_slot) {
+            w->rels[wr++] = *f;
         }
     }
     *w->nrels = wr;
@@ -927,10 +1257,13 @@ static void rels_strip_slot(Work *w, uint32_t slot) {
 static bool rels_add(Work *w, const RelFact *f) {
     uint8_t i;
     if (w->rels == NULL || w->nrels == NULL) return false;
+    if (origin_equal(&f->lhs, &f->rhs)) {
+        return true;
+    }
     for (i = 0; i < *w->nrels; i++) {
         const RelFact *e = &w->rels[i];
-        if (e->lhs_slot == f->lhs_slot && e->lhs_ver == f->lhs_ver &&
-            e->rhs_slot == f->rhs_slot && e->rhs_ver == f->rhs_ver &&
+        if (origin_equal(&e->lhs, &f->lhs) &&
+            origin_equal(&e->rhs, &f->rhs) &&
             e->rel == f->rel && e->kind == f->kind) {
             return true;
         }
@@ -942,46 +1275,166 @@ static bool rels_add(Work *w, const RelFact *f) {
     return true;
 }
 
+static void add_origin_relation(Work *w, Origin lhs, Origin rhs,
+                                uint8_t rel, ArgKind k) {
+    RelFact f;
+    if (rel == REL_NONE || k == AK_NONE ||
+        lhs.kind == (uint8_t)ANALYZE_ORIGIN_NONE ||
+        rhs.kind == (uint8_t)ANALYZE_ORIGIN_NONE) {
+        return;
+    }
+    f.lhs = lhs;
+    f.rhs = rhs;
+    f.rel = rel;
+    f.kind = (uint8_t)k;
+    (void)rels_add(w, &f);
+}
+
+static uint8_t val_origins(const Analyzer *a, const Work *w,
+                           bool has_local, uint32_t origin_slot,
+                           uint32_t origin_ver, bool has_cell,
+                           uint32_t cell, ArgKind k, Origin out[2]) {
+    uint8_t n = 0;
+    if (has_local && origin_slot < a->nloc &&
+        !a->escaped[origin_slot] &&
+        kind_of_int_type(a->fn->local_types[origin_slot]) == k &&
+        w->vers != NULL && w->vers[origin_slot] == origin_ver) {
+        out[n].kind = (uint8_t)ANALYZE_ORIGIN_LOCAL;
+        out[n].id = origin_slot;
+        out[n].ver = origin_ver;
+        n++;
+    }
+    if (has_cell && cell < a->nplaces && a->places != NULL) {
+        out[n].kind = (uint8_t)ANALYZE_ORIGIN_CELL;
+        out[n].id = cell;
+        out[n].ver = 0;
+        n++;
+    }
+    return n;
+}
+
 static void add_cond_relation(Analyzer *a, Work *w, const Val *cond,
                               bool truth) {
     ArgKind k;
     uint8_t rel;
-    RelFact f;
-    if (!cond->has_cmp || !cond->cmp_lhs_origin ||
-        !cond->cmp_rhs_origin) {
+    Origin l[2];
+    Origin r[2];
+    uint8_t nl;
+    uint8_t nr;
+    uint8_t i;
+    uint8_t j;
+    if (!cond->has_cmp) {
         return;
     }
     k = cmp_arg_kind(cond->cmp_op);
     if (k == AK_NONE) return;
     rel = cmp_rel_code(cond->cmp_op, truth);
     if (rel == REL_NONE) return;
-    if (cond->cmp_lhs_slot >= a->nloc ||
-        cond->cmp_rhs_slot >= a->nloc ||
-        a->escaped[cond->cmp_lhs_slot] ||
-        a->escaped[cond->cmp_rhs_slot]) {
-        return;
+    nl = val_origins(a, w, cond->cmp_lhs_origin, cond->cmp_lhs_slot,
+                     cond->cmp_lhs_ver, cond->cmp_lhs_cell,
+                     cond->cmp_lhs_cell_id, k, l);
+    nr = val_origins(a, w, cond->cmp_rhs_origin, cond->cmp_rhs_slot,
+                     cond->cmp_rhs_ver, cond->cmp_rhs_cell,
+                     cond->cmp_rhs_cell_id, k, r);
+    for (i = 0; i < nl; i++) {
+        for (j = 0; j < nr; j++) {
+            add_origin_relation(w, l[i], r[j], rel, k);
+        }
     }
-    if (w->vers[cond->cmp_lhs_slot] != cond->cmp_lhs_ver ||
-        w->vers[cond->cmp_rhs_slot] != cond->cmp_rhs_ver) {
-        return;
+}
+
+#define ANALYZE_MAX_ORIGIN_ALIASES (ANALYZE_MAX_RELS * 2u + 2u)
+
+static uint8_t collect_eq_origins(const Analyzer *a, const Work *w,
+                                  const Origin *start, ArgKind k,
+                                  Origin *out) {
+    uint8_t n = 0;
+    uint8_t i;
+    bool changed = true;
+    if (w->rels == NULL || w->nrels == NULL) {
+        return 0;
     }
-    if (kind_of_int_type(a->fn->local_types[cond->cmp_lhs_slot]) != k ||
-        kind_of_int_type(a->fn->local_types[cond->cmp_rhs_slot]) != k) {
-        return;
+    out[n++] = *start;
+    while (changed) {
+        changed = false;
+        for (i = 0; i < *w->nrels; i++) {
+            const RelFact *f = &w->rels[i];
+            bool has_l = false;
+            bool has_r = false;
+            uint8_t j;
+            if (f->kind != (uint8_t)k || f->rel != REL_EQ ||
+                !rel_fact_holds(a, w, f)) {
+                continue;
+            }
+            for (j = 0; j < n; j++) {
+                if (origin_equal(&out[j], &f->lhs)) has_l = true;
+                if (origin_equal(&out[j], &f->rhs)) has_r = true;
+            }
+            if (has_l && !has_r &&
+                n < ANALYZE_MAX_ORIGIN_ALIASES &&
+                !origin_equal(&f->rhs, start)) {
+                out[n++] = f->rhs;
+                changed = true;
+            }
+            if (has_r && !has_l &&
+                n < ANALYZE_MAX_ORIGIN_ALIASES &&
+                !origin_equal(&f->lhs, start)) {
+                out[n++] = f->lhs;
+                changed = true;
+            }
+        }
     }
-    f.lhs_slot = cond->cmp_lhs_slot;
-    f.lhs_ver = cond->cmp_lhs_ver;
-    f.rhs_slot = cond->cmp_rhs_slot;
-    f.rhs_ver = cond->cmp_rhs_ver;
-    f.rel = rel;
-    f.kind = (uint8_t)k;
-    (void)rels_add(w, &f);
+    return n;
+}
+
+static bool rel_proves_lt(const Analyzer *a, const Work *w,
+                          const Origin *lhs, const Origin *rhs, ArgKind k) {
+    Origin al[ANALYZE_MAX_ORIGIN_ALIASES];
+    Origin rl[ANALYZE_MAX_ORIGIN_ALIASES];
+    uint8_t na;
+    uint8_t nr;
+    uint8_t ii;
+    uint8_t li;
+    uint8_t i;
+    if (w->rels == NULL || w->nrels == NULL) return false;
+    na = collect_eq_origins(a, w, lhs, k, al);
+    nr = collect_eq_origins(a, w, rhs, k, rl);
+    for (i = 0; i < *w->nrels; i++) {
+        const RelFact *f = &w->rels[i];
+        if (f->kind != (uint8_t)k || !rel_fact_holds(a, w, f)) {
+            continue;
+        }
+        if (f->rel != REL_LT && f->rel != REL_GT) {
+            continue;
+        }
+        for (ii = 0; ii < na; ii++) {
+            for (li = 0; li < nr; li++) {
+                if (f->rel == REL_LT &&
+                    origin_equal(&f->lhs, &al[ii]) &&
+                    origin_equal(&f->rhs, &rl[li])) {
+                    return true;
+                }
+                if (f->rel == REL_GT &&
+                    origin_equal(&f->lhs, &rl[li]) &&
+                    origin_equal(&f->rhs, &al[ii])) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 static bool prove_len_bounds(const Analyzer *a, const Work *w,
                              const Val *idx, const Val *len) {
     Interval ii;
     Interval li;
+    Origin il[2];
+    Origin ll[2];
+    uint8_t nil;
+    uint8_t nll;
+    uint8_t i;
+    uint8_t j;
     if (idx->type != (TypeId)TID_I64 || len->type != (TypeId)TID_I64) {
         return false;
     }
@@ -991,38 +1444,146 @@ static bool prove_len_bounds(const Analyzer *a, const Work *w,
     if (!iv_empty(li, AK_I64) && iv_shi(ii) < iv_slo(li)) {
         return true;
     }
-    if (idx->has_origin && len->has_origin &&
-        idx->origin_slot < a->nloc && len->origin_slot < a->nloc &&
-        !a->escaped[idx->origin_slot] && !a->escaped[len->origin_slot] &&
-        a->fn->local_types[idx->origin_slot] == (TypeId)TID_I64 &&
-        a->fn->local_types[len->origin_slot] == (TypeId)TID_I64 &&
-        w->vers[idx->origin_slot] == idx->origin_ver &&
-        w->vers[len->origin_slot] == len->origin_ver &&
-        w->rels != NULL && w->nrels != NULL) {
-        uint8_t i;
-        for (i = 0; i < *w->nrels; i++) {
-            const RelFact *f = &w->rels[i];
-            bool forward;
-            bool reverse;
-            if (f->kind != (uint8_t)AK_I64 || !rel_fact_holds(a, w, f)) {
-                continue;
-            }
-            forward = f->lhs_slot == idx->origin_slot &&
-                      f->lhs_ver == idx->origin_ver &&
-                      f->rhs_slot == len->origin_slot &&
-                      f->rhs_ver == len->origin_ver &&
-                      f->rel == REL_LT;
-            reverse = f->lhs_slot == len->origin_slot &&
-                      f->lhs_ver == len->origin_ver &&
-                      f->rhs_slot == idx->origin_slot &&
-                      f->rhs_ver == idx->origin_ver &&
-                      f->rel == REL_GT;
-            if (forward || reverse) {
+    nil = val_origins(a, w, idx->has_origin, idx->origin_slot,
+                      idx->origin_ver, idx->has_cell, idx->cell,
+                      AK_I64, il);
+    nll = val_origins(a, w, len->has_origin, len->origin_slot,
+                      len->origin_ver, len->has_cell, len->cell,
+                      AK_I64, ll);
+    for (i = 0; i < nil; i++) {
+        for (j = 0; j < nll; j++) {
+            if (rel_proves_lt(a, w, &il[i], &ll[j], AK_I64)) {
                 return true;
             }
         }
     }
     return false;
+}
+
+/* Drop field facts, cell relations, and local/stack cell bindings for the
+ * written place and any nested fields under it. target == NONE forgets all
+ * cells (an aliasing write of unknown destination). */
+static void invalidate_cells(Analyzer *a, Work *w, uint32_t target) {
+    uint8_t i;
+    uint8_t wr;
+    uint32_t s;
+    if (w == NULL || a == NULL) {
+        return;
+    }
+    if (target == ANALYZE_PLACE_NONE) {
+        field_facts_clear(w);
+    } else if (w->ffacts != NULL && w->nffacts != NULL) {
+        wr = 0;
+        for (i = 0; i < *w->nffacts; i++) {
+            if (!place_is_within(a, w->ffacts[i].place, target)) {
+                w->ffacts[wr++] = w->ffacts[i];
+            }
+        }
+        *w->nffacts = wr;
+    }
+    if (w->rels != NULL && w->nrels != NULL) {
+        wr = 0;
+        for (i = 0; i < *w->nrels; i++) {
+            const RelFact *f = &w->rels[i];
+            bool lcell = f->lhs.kind == (uint8_t)ANALYZE_ORIGIN_CELL &&
+                         (target == ANALYZE_PLACE_NONE ||
+                          place_is_within(a, f->lhs.id, target));
+            bool rcell = f->rhs.kind == (uint8_t)ANALYZE_ORIGIN_CELL &&
+                         (target == ANALYZE_PLACE_NONE ||
+                          place_is_within(a, f->rhs.id, target));
+            if (!lcell && !rcell) {
+                w->rels[wr++] = *f;
+            }
+        }
+        *w->nrels = wr;
+    }
+    if (w->lplace != NULL) {
+        for (s = 0; s < a->nloc; s++) {
+            ArgKind k = kind_of_int_type(a->fn->local_types[s]);
+            uint32_t p = w->lplace[s];
+            if (k == AK_NONE || p == ANALYZE_PLACE_NONE) {
+                continue;
+            }
+            if (target == ANALYZE_PLACE_NONE ||
+                place_is_within(a, p, target)) {
+                w->lplace[s] = ANALYZE_PLACE_NONE;
+            }
+        }
+    }
+    for (s = 0; s < w->sp; s++) {
+        Val *v = &w->stack[s];
+        bool hit_cell = v->has_cell &&
+            (target == ANALYZE_PLACE_NONE ||
+             place_is_within(a, v->cell, target));
+        if (hit_cell) {
+            v->has_cell = false;
+            v->cell = ANALYZE_PLACE_NONE;
+        }
+        if (v->has_cmp) {
+            if (v->cmp_lhs_cell &&
+                (target == ANALYZE_PLACE_NONE ||
+                 place_is_within(a, v->cmp_lhs_cell_id, target))) {
+                v->cmp_lhs_cell = false;
+                v->cmp_lhs_cell_id = ANALYZE_PLACE_NONE;
+            }
+            if (v->cmp_rhs_cell &&
+                (target == ANALYZE_PLACE_NONE ||
+                 place_is_within(a, v->cmp_rhs_cell_id, target))) {
+                v->cmp_rhs_cell = false;
+                v->cmp_rhs_cell_id = ANALYZE_PLACE_NONE;
+            }
+        }
+        if (v->place != ANALYZE_PLACE_NONE &&
+            (target == ANALYZE_PLACE_NONE ||
+             place_is_within(a, v->place, target))) {
+            v->place = ANALYZE_PLACE_NONE;
+        }
+    }
+}
+
+static TypeKind value_type_kind(const Analyzer *a, TypeId t) {
+    if (t < a->mod->ntypes) {
+        return (TypeKind)a->mod->types[t].kind;
+    }
+    return TY_VOID;
+}
+
+static void write_cell(Analyzer *a, Work *w, uint32_t target, TypeId type,
+                       const Val *value) {
+    ArgKind k = kind_of_int_type(type);
+    if (target == ANALYZE_PLACE_NONE) {
+        invalidate_cells(a, w, ANALYZE_PLACE_NONE);
+        return;
+    }
+    invalidate_cells(a, w, target);
+    if (k == AK_NONE) {
+        return;
+    }
+    {
+        Interval iv = iv_full(k);
+        Origin src[2];
+        uint8_t ns = 0;
+        uint8_t si;
+        if (value != NULL &&
+            kind_of_int_type(value->type) == k) {
+            iv = iv_clamp(value->iv, k);
+            ns = val_origins(a, w, value->has_origin, value->origin_slot,
+                             value->origin_ver, value->has_cell, value->cell,
+                             k, src);
+        }
+        field_fact_set(w, target, k, iv);
+        for (si = 0; si < ns; si++) {
+            Origin dst;
+            if (src[si].kind == (uint8_t)ANALYZE_ORIGIN_CELL &&
+                place_is_within(a, src[si].id, target)) {
+                continue;
+            }
+            dst.kind = (uint8_t)ANALYZE_ORIGIN_CELL;
+            dst.id = target;
+            dst.ver = 0;
+            add_origin_relation(w, dst, src[si], (uint8_t)REL_EQ, k);
+        }
+    }
 }
 
 static void cond_bounds_strip_slot(CondBound *bounds, uint8_t *count,
@@ -1200,6 +1761,142 @@ static bool refine_one(Analyzer *a, Work *w, uint32_t slot, uint32_t ver,
     return true;
 }
 
+static BcOp rel_bc_op(uint8_t rel, ArgKind k) {
+    bool u = !kind_is_signed(k);
+    bool b32 = (k == AK_I32 || k == AK_U32);
+    switch (rel) {
+    case REL_LT: return u ? (b32 ? BC_LT_U32 : BC_LT_U64)
+                          : (b32 ? BC_LT_I32 : BC_LT_I64);
+    case REL_LE: return u ? (b32 ? BC_LE_U32 : BC_LE_U64)
+                          : (b32 ? BC_LE_I32 : BC_LE_I64);
+    case REL_GT: return u ? (b32 ? BC_GT_U32 : BC_GT_U64)
+                          : (b32 ? BC_GT_I32 : BC_GT_I64);
+    case REL_GE: return u ? (b32 ? BC_GE_U32 : BC_GE_U64)
+                          : (b32 ? BC_GE_I32 : BC_GE_I64);
+    case REL_EQ: return u ? (b32 ? BC_EQ_U32 : BC_EQ_U64)
+                          : (b32 ? BC_EQ_I32 : BC_EQ_I64);
+    case REL_NE: return u ? (b32 ? BC_NE_U32 : BC_NE_U64)
+                          : (b32 ? BC_NE_I32 : BC_NE_I64);
+    default: return BC_NOP;
+    }
+}
+
+static bool endpoint_interval(const Analyzer *a, const Work *w,
+                              const Origin *e, ArgKind k, Interval *out) {
+    if (!origin_valid(a, w, e, (uint8_t)k)) {
+        return false;
+    }
+    if (e->kind == (uint8_t)ANALYZE_ORIGIN_LOCAL) {
+        *out = iv_clamp(w->locs[e->id], k);
+        return !iv_empty(*out, k);
+    }
+    if (!field_fact_get(w, e->id, k, out)) {
+        *out = iv_full(k);
+    }
+    return !iv_empty(*out, k);
+}
+
+static bool apply_endpoint_interval(Analyzer *a, Work *w, const Origin *e,
+                                    ArgKind k, Interval iv, bool *changed) {
+    Interval next;
+    if (!origin_valid(a, w, e, (uint8_t)k)) {
+        return true;
+    }
+    if (e->kind == (uint8_t)ANALYZE_ORIGIN_LOCAL) {
+        next = iv_intersect(w->locs[e->id], iv_clamp(iv, k), k);
+        if (iv_empty(next, k)) {
+            return false;
+        }
+        if (!iv_equal(next, w->locs[e->id])) {
+            w->locs[e->id] = next;
+            *changed = true;
+        }
+        return true;
+    }
+    {
+        Interval cur;
+        bool had = field_fact_get(w, e->id, k, &cur);
+        if (!had) {
+            cur = iv_full(k);
+        }
+        next = iv_intersect(cur, iv_clamp(iv, k), k);
+        if (iv_empty(next, k)) {
+            return false;
+        }
+        if (had && iv_equal(next, cur)) {
+            return true;
+        }
+        if (!had && iv_equal(next, iv_full(k))) {
+            return true;
+        }
+        field_fact_set(w, e->id, k, next);
+        *changed = true;
+        return true;
+    }
+}
+
+/* Propagate interval constraints through relation facts (equality copies and
+ * comparisons) so branch-narrowed locals and field cells stay consistent. */
+static bool propagate_relations(Analyzer *a, Work *w) {
+    uint32_t iter;
+    if (w->rels == NULL || w->nrels == NULL) {
+        return true;
+    }
+    for (iter = 0; iter < ANALYZE_MAX_RELS + 4u; iter++) {
+        bool changed = false;
+        uint8_t i;
+        for (i = 0; i < *w->nrels; i++) {
+            const RelFact *f = &w->rels[i];
+            ArgKind k = (ArgKind)f->kind;
+            Interval li;
+            Interval ri;
+            Interval nl;
+            Interval nr;
+            BcOp op;
+            if (k == AK_NONE || !rel_fact_holds(a, w, f)) {
+                continue;
+            }
+            if (!endpoint_interval(a, w, &f->lhs, k, &li) ||
+                !endpoint_interval(a, w, &f->rhs, k, &ri)) {
+                continue;
+            }
+            if (f->rel == REL_EQ) {
+                nl = iv_intersect(li, ri, k);
+                if (iv_empty(nl, k)) {
+                    return false;
+                }
+                if (!apply_endpoint_interval(a, w, &f->lhs, k, nl,
+                                             &changed) ||
+                    !apply_endpoint_interval(a, w, &f->rhs, k, nl,
+                                             &changed)) {
+                    return false;
+                }
+                continue;
+            }
+            op = rel_bc_op(f->rel, k);
+            if (op == BC_NOP) {
+                continue;
+            }
+            if (!refine_interval(li, ri, k, op, true, &nl)) {
+                return false;
+            }
+            if (!apply_endpoint_interval(a, w, &f->lhs, k, nl, &changed)) {
+                return false;
+            }
+            if (!refine_interval(ri, li, k, op, false, &nr)) {
+                return false;
+            }
+            if (!apply_endpoint_interval(a, w, &f->rhs, k, nr, &changed)) {
+                return false;
+            }
+        }
+        if (!changed) {
+            break;
+        }
+    }
+    return true;
+}
+
 /* Extract sound local interval bounds implied when `val` evaluates to
  * `truth` under state `w`. Returns false if that truth value is provably
  * infeasible under `w` and `val`. */
@@ -1214,7 +1911,7 @@ static bool extract_cond_bounds(const Analyzer *a, const Work *w,
     if (val->has_bool_const && val->bool_const != truth) {
         return false;
     }
-    /* Apply val->has_cmp first so comparison operand slots get priority. */
+    /* Apply the comparison fact first so operand slots get priority. */
     if (val->has_cmp) {
         ArgKind ck = cmp_arg_kind(val->cmp_op);
         if (ck != AK_NONE) {
@@ -1337,11 +2034,13 @@ static bool refine_state(Analyzer *a, Work *w, const Val *cond, bool truth) {
             }
         }
     }
-    if (!cond->has_cmp) return true;
+    if (!cond->has_cmp) {
+        return propagate_relations(a, w);
+    }
     op = cond->cmp_op;
     k = cmp_arg_kind(op);
     if (k == AK_NONE) {
-        return true;
+        return propagate_relations(a, w);
     }
     if (!truth) {
         op = cmp_rel_negate(op);
@@ -1354,14 +2053,52 @@ static bool refine_state(Analyzer *a, Work *w, const Val *cond, bool truth) {
         if (!ok) return false;
     }
     if (cond->cmp_rhs_origin) {
-        l = cond->cmp_lhs_iv;
-        r = cond->cmp_rhs_iv;
-        ok = refine_one(a, w, cond->cmp_rhs_slot, cond->cmp_rhs_ver,
-                        iv_clamp(l, k), k, op, false);
+        ok = refine_one(a, w, cond->cmp_rhs_slot, cond->cmp_rhs_ver, l, k,
+                        op, false);
         if (!ok) return false;
     }
+    if (cond->cmp_lhs_cell) {
+        Origin e;
+        Interval next;
+        Interval cur;
+        e.kind = (uint8_t)ANALYZE_ORIGIN_CELL;
+        e.id = cond->cmp_lhs_cell_id;
+        e.ver = 0;
+        if (origin_valid(a, w, &e, (uint8_t)k)) {
+            if (!field_fact_get(w, e.id, k, &cur)) {
+                cur = iv_full(k);
+            }
+            if (!refine_interval(cur, r, k, op, true, &next) ||
+                iv_empty(next, k)) {
+                return false;
+            }
+            if (!apply_endpoint_interval(a, w, &e, k, next, &ok)) {
+                return false;
+            }
+        }
+    }
+    if (cond->cmp_rhs_cell) {
+        Origin e;
+        Interval next;
+        Interval cur;
+        e.kind = (uint8_t)ANALYZE_ORIGIN_CELL;
+        e.id = cond->cmp_rhs_cell_id;
+        e.ver = 0;
+        if (origin_valid(a, w, &e, (uint8_t)k)) {
+            if (!field_fact_get(w, e.id, k, &cur)) {
+                cur = iv_full(k);
+            }
+            if (!refine_interval(cur, l, k, op, false, &next) ||
+                iv_empty(next, k)) {
+                return false;
+            }
+            if (!apply_endpoint_interval(a, w, &e, k, next, &ok)) {
+                return false;
+            }
+        }
+    }
     add_cond_relation(a, w, cond, truth);
-    return true;
+    return propagate_relations(a, w);
 }
 
 /* Widen an interval whose bound moved on a delayed loop back edge. This
@@ -1391,7 +2128,7 @@ static Interval iv_widen(Interval old_iv, Interval joined, ArgKind k) {
     return r;
 }
 
-#define ANALYZE_WIDEN_AFTER 12u
+#define ANALYZE_WIDEN_AFTER 4u
 
 /* Keep only relation facts known on every incoming path and still valid for
  * the merged local versions. */
@@ -1437,10 +2174,8 @@ static bool merge_relations(Analyzer *a, Work *dst, const Work *src,
             if (!rel_fact_holds(a, src, g)) {
                 continue;
             }
-            if (f->lhs_slot == g->lhs_slot &&
-                f->lhs_ver == g->lhs_ver &&
-                f->rhs_slot == g->rhs_slot &&
-                f->rhs_ver == g->rhs_ver &&
+            if (origin_equal(&f->lhs, &g->lhs) &&
+                origin_equal(&f->rhs, &g->rhs) &&
                 f->rel == g->rel && f->kind == g->kind) {
                 found = true;
                 break;
@@ -1457,6 +2192,61 @@ static bool merge_relations(Analyzer *a, Work *dst, const Work *src,
             memcpy(dst->rels, keep, (size_t)on * sizeof(RelFact));
         }
         *dst->nrels = on;
+        *changed = true;
+    }
+    return true;
+}
+
+static bool merge_field_facts(Analyzer *a, Work *dst, const Work *src,
+                             bool widen, bool *changed) {
+    FieldFact merged[ANALYZE_MAX_FIELD_FACTS];
+    uint8_t dn;
+    uint8_t sn;
+    uint8_t di = 0;
+    uint8_t si = 0;
+    uint8_t out = 0;
+    (void)a;
+    if (dst->ffacts == NULL || dst->nffacts == NULL ||
+        src->ffacts == NULL || src->nffacts == NULL) {
+        return true;
+    }
+    dn = *dst->nffacts;
+    sn = *src->nffacts;
+    while (di < dn && si < sn) {
+        const FieldFact *df = &dst->ffacts[di];
+        const FieldFact *sf = &src->ffacts[si];
+        if (df->place < sf->place) {
+            di++;
+            continue;
+        }
+        if (sf->place < df->place) {
+            si++;
+            continue;
+        }
+        if (df->kind == sf->kind) {
+            ArgKind k = (ArgKind)df->kind;
+            Interval joined = iv_join(df->iv, sf->iv, k);
+            if (widen) {
+                joined = iv_widen(df->iv, joined, k);
+            }
+            if (!iv_equal(joined, iv_full(k)) &&
+                out < ANALYZE_MAX_FIELD_FACTS) {
+                merged[out].place = df->place;
+                merged[out].kind = df->kind;
+                merged[out].iv = joined;
+                out++;
+            }
+        }
+        di++;
+        si++;
+    }
+    if (out != dn ||
+        (out > 0u && memcmp(merged, dst->ffacts,
+                            (size_t)out * sizeof(FieldFact)) != 0)) {
+        if (out > 0u) {
+            memcpy(dst->ffacts, merged, (size_t)out * sizeof(FieldFact));
+        }
+        *dst->nffacts = out;
         *changed = true;
     }
     return true;
@@ -1524,6 +2314,33 @@ static bool merge_state(Analyzer *a, uint32_t pc, const Work *src,
                 dv->has_origin = false;
                 *changed = true;
             }
+            if (dv->has_cell &&
+                (!sv->has_cell || dv->cell != sv->cell)) {
+                dv->has_cell = false;
+                dv->cell = ANALYZE_PLACE_NONE;
+                *changed = true;
+            }
+            if (dv->place != ANALYZE_PLACE_NONE &&
+                dv->place != sv->place) {
+                dv->place = ANALYZE_PLACE_NONE;
+                *changed = true;
+            }
+            if (dv->has_cmp) {
+                if (dv->cmp_lhs_cell &&
+                    (!sv->cmp_lhs_cell ||
+                     dv->cmp_lhs_cell_id != sv->cmp_lhs_cell_id)) {
+                    dv->cmp_lhs_cell = false;
+                    dv->cmp_lhs_cell_id = ANALYZE_PLACE_NONE;
+                    *changed = true;
+                }
+                if (dv->cmp_rhs_cell &&
+                    (!sv->cmp_rhs_cell ||
+                     dv->cmp_rhs_cell_id != sv->cmp_rhs_cell_id)) {
+                    dv->cmp_rhs_cell = false;
+                    dv->cmp_rhs_cell_id = ANALYZE_PLACE_NONE;
+                    *changed = true;
+                }
+            }
             if (dv->type == (TypeId)TID_BOOL) {
                 /* Merge asymmetric when_true/when_false conditional bounds
                  * BEFORE dst.locs/dst.vers are mutated by the locals loop. */
@@ -1531,7 +2348,6 @@ static bool merge_state(Analyzer *a, uint32_t pc, const Work *src,
                 bool s_can_t = !sv->has_bool_const || sv->bool_const;
                 bool d_can_f = !dv->has_bool_const || !dv->bool_const;
                 bool s_can_f = !sv->has_bool_const || !sv->bool_const;
-                bool either_const = dv->has_bool_const || sv->has_bool_const;
                 uint32_t side;
                 for (side = 0; side < 2u; side++) {
                     bool truth = (side == 0u);
@@ -1604,7 +2420,8 @@ static bool merge_state(Analyzer *a, uint32_t pc, const Work *src,
                         *changed = true;
                     }
                 }
-                if (either_const && dv->has_cmp) {
+                if (dv->has_cmp &&
+                    (dv->has_bool_const || sv->has_bool_const)) {
                     /* Short-circuit &&/|| merges must rely on asymmetric
                      * true_bounds/false_bounds, never symmetric has_cmp. */
                     dv->has_cmp = false;
@@ -1679,26 +2496,39 @@ static bool merge_state(Analyzer *a, uint32_t pc, const Work *src,
                 }
             }
         }
-        for (i = 0; i < a->nloc; i++) {
-            TypeId lt = a->fn->local_types[i];
-            ArgKind k = kind_of_int_type(lt);
+        for (i = 0; i < a->nint; i++) {
+            uint32_t slot = a->int_slots[i];
+            ArgKind k = (ArgKind)kind_of_int_type(a->fn->local_types[slot]);
             Interval joined;
-            if (k == AK_NONE) {
+            if (dst.locs[slot].lo == src->locs[slot].lo &&
+                dst.locs[slot].hi == src->locs[slot].hi &&
+                dst.vers[slot] == src->vers[slot]) {
                 continue;
             }
-            joined = iv_join(dst.locs[i], src->locs[i], k);
+            joined = iv_join(dst.locs[slot], src->locs[slot], k);
             if (widen) {
-                joined = iv_widen(dst.locs[i], joined, k);
+                joined = iv_widen(dst.locs[slot], joined, k);
             }
-            if (!iv_equal(joined, dst.locs[i])) {
-                dst.locs[i] = joined;
+            if (!iv_equal(joined, dst.locs[slot])) {
+                dst.locs[slot] = joined;
                 *changed = true;
             }
-            if (dst.vers[i] != src->vers[i] &&
-                dst.vers[i] != UINT32_MAX) {
-                dst.vers[i] = UINT32_MAX;
+            if (dst.vers[slot] != src->vers[slot] &&
+                dst.vers[slot] != UINT32_MAX) {
+                dst.vers[slot] = UINT32_MAX;
                 *changed = true;
             }
+        }
+        for (i = 0; i < a->nloc; i++) {
+            if (dst.lplace != NULL && src->lplace != NULL &&
+                dst.lplace[i] != src->lplace[i] &&
+                dst.lplace[i] != ANALYZE_PLACE_NONE) {
+                dst.lplace[i] = ANALYZE_PLACE_NONE;
+                *changed = true;
+            }
+        }
+        if (!merge_field_facts(a, &dst, src, widen, changed)) {
+            return false;
         }
         /* Prune any conditional bounds whose version no longer matches
          * dst.vers[slot] after the locals merge. */
@@ -1727,8 +2557,7 @@ static bool merge_state(Analyzer *a, uint32_t pc, const Work *src,
                 }
             }
         }
-        if (!merge_relations(a, &dst, src,
-                             a->pred_count[pc] == 1u, changed)) {
+        if (!merge_relations(a, &dst, src, !a->multi_pred[pc], changed)) {
             return false;
         }
     }
@@ -1751,6 +2580,11 @@ static bool propagate(Analyzer *a, uint32_t from, uint32_t to, const Work *w) {
     bool changed = false;
     bool widen;
     if (to >= a->npc) return false;
+    if (a->first_pred[to] == UINT32_MAX) {
+        a->first_pred[to] = from;
+    } else if (a->first_pred[to] != from) {
+        a->multi_pred[to] = 1;
+    }
     widen = to <= from && a->visits[to] >= ANALYZE_WIDEN_AFTER;
     if (!merge_state(a, to, w, widen, &changed)) {
         (void)from;
@@ -1772,9 +2606,13 @@ static void val_set_binary_cmp(Val *out, BcOp op, const Val *lhs,
     out->cmp_lhs_origin = lhs->has_origin;
     out->cmp_lhs_slot = lhs->origin_slot;
     out->cmp_lhs_ver = lhs->origin_ver;
+    out->cmp_lhs_cell = lhs->has_cell;
+    out->cmp_lhs_cell_id = lhs->cell;
     out->cmp_rhs_origin = rhs->has_origin;
     out->cmp_rhs_slot = rhs->origin_slot;
     out->cmp_rhs_ver = rhs->origin_ver;
+    out->cmp_rhs_cell = rhs->has_cell;
+    out->cmp_rhs_cell_id = rhs->cell;
 }
 
 static bool exec_step(Analyzer *a, uint32_t pc, Work *w) {
@@ -1824,42 +2662,86 @@ static bool exec_step(Analyzer *a, uint32_t pc, Work *w) {
     case BC_LOAD: {
         TypeId t;
         Val v;
+        TypeKind tk;
         slot = ins->operand;
         if (slot >= a->nloc) return false;
         t = fn->local_types[slot];
         v = val_top(t);
-        if (kind_of_int_type(t) != AK_NONE && !a->escaped[slot]) {
-            v.iv = w->locs[slot];
-            v.has_origin = true;
-            v.origin_slot = slot;
-            v.origin_ver = w->vers[slot];
+        tk = value_type_kind(a, t);
+        if (kind_of_int_type(t) != AK_NONE) {
+            if (!a->escaped[slot]) {
+                v.iv = w->locs[slot];
+                v.has_origin = true;
+                v.origin_slot = slot;
+                v.origin_ver = w->vers[slot];
+                if (w->lplace != NULL &&
+                    w->lplace[slot] != ANALYZE_PLACE_NONE) {
+                    v.has_cell = true;
+                    v.cell = w->lplace[slot];
+                    v.place = w->lplace[slot];
+                }
+            }
+        } else if (tk == TY_REF_SHARED || tk == TY_REF_MUT) {
+            if (w->lplace != NULL) {
+                v.place = w->lplace[slot];
+            }
+        } else if (tk == TY_STRUCT || tk == TY_ENUM || tk == TY_ARRAY) {
+            v.place = place_local_root(a, slot);
         }
         return push_val(w, v, a->maxd);
     }
     case BC_STORE: {
         TypeId t;
         ArgKind k;
+        TypeKind tk;
         uint32_t si;
+        uint32_t new_ver;
         slot = ins->operand;
         if (slot >= a->nloc || !pop_val(w, &lhs)) return false;
         t = fn->local_types[slot];
         k = kind_of_int_type(t);
+        tk = value_type_kind(a, t);
         if (k != AK_NONE) {
             if (a->escaped[slot]) {
+                invalidate_cells(a, w, place_local_root(a, slot));
                 w->locs[slot] = iv_full(k);
+                if (w->lplace != NULL) {
+                    w->lplace[slot] = ANALYZE_PLACE_NONE;
+                }
             } else if (kind_of_int_type(lhs.type) == k) {
                 w->locs[slot] = iv_clamp(lhs.iv, k);
+                if (w->lplace != NULL) {
+                    uint32_t c = lhs.has_cell &&
+                        lhs.cell < a->nplaces ? lhs.cell
+                                              : ANALYZE_PLACE_NONE;
+                    w->lplace[slot] = c;
+                }
             } else {
                 w->locs[slot] = iv_full(k);
+                if (w->lplace != NULL) {
+                    w->lplace[slot] = ANALYZE_PLACE_NONE;
+                }
             }
+        } else if (tk == TY_REF_SHARED || tk == TY_REF_MUT) {
+            if (w->lplace != NULL) {
+                w->lplace[slot] = lhs.place;
+            }
+        } else if (tk == TY_STRUCT || tk == TY_ENUM || tk == TY_ARRAY) {
+            invalidate_cells(a, w, place_local_root(a, slot));
+            if (w->lplace != NULL) {
+                w->lplace[slot] = ANALYZE_PLACE_NONE;
+            }
+        } else if (w->lplace != NULL) {
+            w->lplace[slot] = ANALYZE_PLACE_NONE;
         }
         if (w->vers[slot] == UINT32_MAX) {
-            /* Saturated merged version: keep it distinct from concrete
-             * versions and rely on origin clearing below. */
+            new_ver = UINT32_MAX;
         } else if (w->vers[slot] >= UINT32_MAX - 1u) {
             w->vers[slot] = UINT32_MAX;
+            new_ver = UINT32_MAX;
         } else {
             w->vers[slot]++;
+            new_ver = w->vers[slot];
         }
         /* Storing invalidates any stack value still claiming to be the
          * local's current value or a comparison of it, regardless of
@@ -1881,18 +2763,56 @@ static bool exec_step(Analyzer *a, uint32_t pc, Work *w) {
             cond_bounds_strip_slot(v->false_bounds, &v->nfalse, slot);
         }
         rels_strip_slot(w, slot);
+        if (k != AK_NONE && !a->escaped[slot] &&
+            kind_of_int_type(lhs.type) == k) {
+            Origin dst;
+            Origin src[2];
+            uint8_t ns;
+            uint8_t oi;
+            dst.kind = (uint8_t)ANALYZE_ORIGIN_LOCAL;
+            dst.id = slot;
+            dst.ver = new_ver;
+            ns = val_origins(a, w, lhs.has_origin, lhs.origin_slot,
+                             lhs.origin_ver, lhs.has_cell, lhs.cell, k,
+                             src);
+            for (oi = 0; oi < ns; oi++) {
+                if (src[oi].kind == (uint8_t)ANALYZE_ORIGIN_LOCAL &&
+                    src[oi].id == slot) {
+                    continue;
+                }
+                add_origin_relation(w, dst, src[oi], (uint8_t)REL_EQ, k);
+            }
+        }
         return true;
     }
     case BC_POP:
         return pop_any(w);
     case BC_GLOBAL_LOAD: {
         uint32_t gi = ins->operand;
+        TypeId t;
+        TypeKind tk;
+        Val v;
         if (gi >= mod->nglobals) return false;
-        return push_val(w, val_top(mod->globals[gi].type), a->maxd);
+        t = mod->globals[gi].type;
+        tk = value_type_kind(a, t);
+        v = val_top(t);
+        if (tk == TY_STRUCT || tk == TY_ENUM || tk == TY_ARRAY) {
+            v.place = place_global_root(a, gi);
+        }
+        return push_val(w, v, a->maxd);
     }
     case BC_GLOBAL_STORE: {
+        TypeId t;
+        TypeKind tk;
         if (ins->operand >= mod->nglobals) return false;
         if (!pop_val(w, &lhs)) return false;
+        t = mod->globals[ins->operand].type;
+        tk = value_type_kind(a, t);
+        if (tk == TY_STRUCT || tk == TY_ENUM || tk == TY_ARRAY) {
+            invalidate_cells(a, w, place_global_root(a, ins->operand));
+        } else if (tk == TY_REF_SHARED || tk == TY_REF_MUT) {
+            invalidate_cells(a, w, place_global_root(a, ins->operand));
+        }
         return true;
     }
     case BC_NEG_I32:
@@ -2075,8 +2995,25 @@ static bool exec_step(Analyzer *a, uint32_t pc, Work *w) {
         ArgKind dk = kind_of_int_type(dst);
         ArgKind sk;
         Interval iv;
+        TypeKind dkt;
+        TypeKind skt;
         if (!pop_val(w, &lhs)) return false;
         out = val_top(dst);
+        dkt = value_type_kind(a, dst);
+        skt = value_type_kind(a, lhs.type);
+        if ((dkt == TY_REF_SHARED || dkt == TY_REF_MUT ||
+             dkt == TY_PTR || dkt == TY_PTR_MUT) &&
+            (skt == TY_REF_SHARED || skt == TY_REF_MUT ||
+             skt == TY_PTR || skt == TY_PTR_MUT)) {
+            out.place = lhs.place;
+        } else if (dst == lhs.type) {
+            out.place = lhs.place;
+            out.has_cell = lhs.has_cell;
+            out.cell = lhs.cell;
+            out.has_origin = lhs.has_origin;
+            out.origin_slot = lhs.origin_slot;
+            out.origin_ver = lhs.origin_ver;
+        }
         sk = kind_of_int_type(lhs.type);
         if (dk != AK_NONE && sk != AK_NONE) {
             iv = iv_clamp(lhs.iv, sk);
@@ -2150,17 +3087,75 @@ static bool exec_step(Analyzer *a, uint32_t pc, Work *w) {
         (void)td;
         return true;
     }
-    case BC_FIELD_GET:
-    case BC_ENUM_PAYLOAD:
-    case BC_ENUM_TAG:
+    case BC_FIELD_GET: {
+        TypeId st = (TypeId)ins->operand;
+        uint32_t field = (uint32_t)ins->imm;
+        TypeId t;
+        TypeKind tk;
+        ArgKind ik;
+        uint32_t target = ANALYZE_PLACE_NONE;
+        if (ins->operand >= mod->ntypes ||
+            ins->imm >= mod->types[st].nfields) {
+            return false;
+        }
+        if (!pop_val(w, &lhs)) return false;
+        t = mod->types[st].field_types[field];
+        tk = value_type_kind(a, t);
+        ik = kind_of_int_type(t);
+        out = val_top(t);
+        if (lhs.place != ANALYZE_PLACE_NONE) {
+            target = place_field(a, lhs.place, (uint32_t)st, field);
+        }
+        if (ik != AK_NONE) {
+            if (target != ANALYZE_PLACE_NONE) {
+                Interval civ;
+                out.place = target;
+                out.has_cell = true;
+                out.cell = target;
+                if (field_fact_get(w, target, ik, &civ)) {
+                    out.iv = civ;
+                }
+            }
+        } else if (tk == TY_STRUCT || tk == TY_ENUM || tk == TY_ARRAY) {
+            out.place = target;
+        } else if (tk == TY_REF_SHARED || tk == TY_REF_MUT ||
+                   tk == TY_PTR || tk == TY_PTR_MUT) {
+            out.place = place_deref(a, target);
+        }
+        return push_val(w, out, a->maxd);
+    }
     case BC_DEREF_LOAD: {
+        TypeId t;
+        TypeKind tk;
+        ArgKind ik;
+        if (!pop_val(w, &lhs)) return false;
+        if (lhs.type >= mod->ntypes) return false;
+        t = mod->types[lhs.type].base;
+        tk = value_type_kind(a, t);
+        ik = kind_of_int_type(t);
+        out = val_top(t);
+        if (ik != AK_NONE) {
+            if (lhs.place != ANALYZE_PLACE_NONE) {
+                Interval civ;
+                out.place = lhs.place;
+                out.has_cell = true;
+                out.cell = lhs.place;
+                if (field_fact_get(w, lhs.place, ik, &civ)) {
+                    out.iv = civ;
+                }
+            }
+        } else if (tk == TY_STRUCT || tk == TY_ENUM || tk == TY_ARRAY) {
+            out.place = lhs.place;
+        } else if (tk == TY_REF_SHARED || tk == TY_REF_MUT) {
+            out.place = place_deref(a, lhs.place);
+        }
+        return push_val(w, out, a->maxd);
+    }
+    case BC_ENUM_PAYLOAD:
+    case BC_ENUM_TAG: {
         TypeId t = (TypeId)TID_VOID;
         if (!pop_val(w, &lhs)) return false;
-        if (op == BC_FIELD_GET) {
-            if (ins->operand >= mod->ntypes ||
-                ins->imm >= mod->types[ins->operand].nfields) return false;
-            t = mod->types[ins->operand].field_types[ins->imm];
-        } else if (op == BC_ENUM_PAYLOAD) {
+        if (op == BC_ENUM_PAYLOAD) {
             uint32_t variant = (uint32_t)(ins->imm & UINT32_MAX);
             uint32_t field = (uint32_t)(ins->imm >> 32);
             if (ins->operand >= mod->ntypes ||
@@ -2168,22 +3163,61 @@ static bool exec_step(Analyzer *a, uint32_t pc, Work *w) {
                 field >= mod->types[ins->operand].variants[variant].nfields)
                 return false;
             t = mod->types[ins->operand].variants[variant].field_types[field];
-        } else if (op == BC_ENUM_TAG) {
-            t = (TypeId)TID_U32;
         } else {
-            if (lhs.type >= mod->ntypes) return false;
-            t = mod->types[lhs.type].base;
+            t = (TypeId)TID_U32;
         }
         return push_val(w, val_top(t), a->maxd);
     }
     case BC_FIELD_SET:
-    case BC_DEREF_STORE:
-    case BC_FIELD_SET_REF:
+    case BC_FIELD_SET_REF: {
+        TypeId st = (TypeId)ins->operand;
+        uint32_t field = (uint32_t)(op == BC_FIELD_SET ? ins->imm
+                                                       : ins->imm);
+        TypeId ft;
+        uint32_t target = ANALYZE_PLACE_NONE;
+        if (ins->operand >= mod->ntypes ||
+            field >= mod->types[st].nfields) {
+            return false;
+        }
         if (!pop_val(w, &rhs) || !pop_val(w, &lhs)) return false;
+        ft = mod->types[st].field_types[field];
+        if (lhs.place != ANALYZE_PLACE_NONE) {
+            target = place_field(a, lhs.place, (uint32_t)st, field);
+        }
+        write_cell(a, w, target, ft, &rhs);
         return true;
-    case BC_FIELD_SET_LOCAL:
+    }
+    case BC_DEREF_STORE: {
+        TypeId t;
+        TypeKind rk;
+        if (!pop_val(w, &rhs) || !pop_val(w, &lhs)) return false;
+        if (lhs.type >= mod->ntypes) return false;
+        rk = value_type_kind(a, lhs.type);
+        t = mod->types[lhs.type].base;
+        if (rk != TY_REF_MUT) {
+            invalidate_cells(a, w, ANALYZE_PLACE_NONE);
+        } else {
+            write_cell(a, w, lhs.place, t, &rhs);
+        }
+        return true;
+    }
+    case BC_FIELD_SET_LOCAL: {
+        uint32_t field = (uint32_t)(ins->imm >> 32);
+        uint32_t local_slot = (uint32_t)(ins->imm & UINT32_MAX);
+        TypeId st = (TypeId)ins->operand;
+        TypeId ft;
+        uint32_t target = ANALYZE_PLACE_NONE;
+        if (ins->operand >= mod->ntypes ||
+            field >= mod->types[st].nfields || local_slot >= a->nloc) {
+            return false;
+        }
         if (!pop_val(w, &lhs)) return false;
+        ft = mod->types[st].field_types[field];
+        target = place_field(a, place_local_root(a, local_slot), (uint32_t)st,
+                             field);
+        write_cell(a, w, target, ft, &lhs);
         return true;
+    }
     case BC_ZERO:
         if (ins->operand >= mod->ntypes) return false;
         return push_val(w, val_top((TypeId)ins->operand), a->maxd);
@@ -2208,19 +3242,25 @@ static bool exec_step(Analyzer *a, uint32_t pc, Work *w) {
     }
     case BC_MAKE_REF: {
         TypeId found;
+        Val v;
         if (ins->operand >= a->nloc) return false;
         found = bc_ref_type(mod, fn->local_types[ins->operand],
                             (ins->imm & 1u) != 0u);
         if (found == (TypeId)TID_INVALID) return false;
-        return push_val(w, val_top(found), a->maxd);
+        v = val_top(found);
+        v.place = place_local_root(a, ins->operand);
+        return push_val(w, v, a->maxd);
     }
     case BC_MAKE_GLOBAL_REF: {
         TypeId found;
+        Val v;
         if (ins->operand >= mod->nglobals) return false;
         found = bc_ref_type(mod, mod->globals[ins->operand].type,
                             (ins->imm & 1u) != 0u);
         if (found == (TypeId)TID_INVALID) return false;
-        return push_val(w, val_top(found), a->maxd);
+        v = val_top(found);
+        v.place = place_global_root(a, ins->operand);
+        return push_val(w, v, a->maxd);
     }
     case BC_MAKE_SLICE:
         return push_val(w, val_top((TypeId)ins->operand), a->maxd);
@@ -2304,6 +3344,7 @@ static bool exec_step(Analyzer *a, uint32_t pc, Work *w) {
         for (i = 0; i < callee->nparams; i++) {
             if (!pop_any(w)) return false;
         }
+        invalidate_cells(a, w, ANALYZE_PLACE_NONE);
         if (callee->ret_type != (TypeId)TID_VOID) {
             if (!push_val(w, val_top(callee->ret_type), a->maxd)) return false;
         }
@@ -2319,6 +3360,9 @@ static bool exec_step(Analyzer *a, uint32_t pc, Work *w) {
         }
         for (i = 0; i < np; i++) {
             if (!pop_any(w)) return false;
+        }
+        if (ins->operand != (uint32_t)BI_ASSERT) {
+            invalidate_cells(a, w, ANALYZE_PLACE_NONE);
         }
         if (rty != (TypeId)TID_VOID) {
             if (!push_val(w, val_top(rty), a->maxd)) return false;
@@ -2338,6 +3382,7 @@ static bool exec_step(Analyzer *a, uint32_t pc, Work *w) {
             if (!pop_any(w)) return false;
         }
         if (!pop_any(w)) return false;
+        invalidate_cells(a, w, ANALYZE_PLACE_NONE);
         if (td->base != (TypeId)TID_VOID) {
             return push_val(w, val_top(td->base), a->maxd);
         }
@@ -2349,6 +3394,7 @@ static bool exec_step(Analyzer *a, uint32_t pc, Work *w) {
         for (i = 0; i < n; i++) {
             if (!pop_any(w)) return false;
         }
+        invalidate_cells(a, w, ANALYZE_PLACE_NONE);
         return push_val(w, val_top((TypeId)TID_THREAD), a->maxd);
     }
     case BC_SCOPE_ENTER:
@@ -2389,6 +3435,7 @@ static bool exec_step(Analyzer *a, uint32_t pc, Work *w) {
         for (i = 0; i < mod->types[ft].nfields; i++) {
             if (!pop_any(w)) return false;
         }
+        invalidate_cells(a, w, ANALYZE_PLACE_NONE);
         if (mod->types[ft].base != (TypeId)TID_VOID) {
             if (!push_val(w, val_top(mod->types[ft].base), a->maxd)) {
                 return false;
@@ -2484,12 +3531,23 @@ static bool exec_step(Analyzer *a, uint32_t pc, Work *w) {
         return push_val(w, val_top(ref_ty), a->maxd);
     }
     case BC_FIELD_REF: {
-        TypeId ref_ty = bc_ref_type(
-            mod,
-            mod->types[ins->operand].field_types[(uint32_t)(ins->imm >> 32)],
+        uint32_t field = (uint32_t)(ins->imm >> 32);
+        TypeId ref_ty;
+        Val v;
+        if (ins->operand >= mod->ntypes ||
+            field >= mod->types[ins->operand].nfields) {
+            return false;
+        }
+        ref_ty = bc_ref_type(
+            mod, mod->types[ins->operand].field_types[field],
             (ins->imm & 1u) != 0u);
         if (ref_ty == (TypeId)TID_INVALID || !pop_val(w, &lhs)) return false;
-        return push_val(w, val_top(ref_ty), a->maxd);
+        v = val_top(ref_ty);
+        if (lhs.place != ANALYZE_PLACE_NONE) {
+            v.place = place_field(a, lhs.place, (uint32_t)ins->operand,
+                                  field);
+        }
+        return push_val(w, v, a->maxd);
     }
     case BC_ENUM_PAYLOAD_REF: {
         TypeId ref_ty;
@@ -2546,7 +3604,15 @@ static bool analyze_function(const BcModule *mod, const BcFunction *fn,
     Val *cur_stack = NULL;
     RelFact cur_rels[ANALYZE_MAX_RELS];
     uint8_t cur_nrel = 0;
+    FieldFact cur_ffacts[ANALYZE_MAX_FIELD_FACTS];
+    uint8_t cur_nf = 0;
+    uint32_t *cur_lplace = NULL;
+    Interval *t_locs = NULL, *f_locs = NULL;
+    uint32_t *t_vers = NULL, *f_vers = NULL;
+    Val *t_stack = NULL, *f_stack = NULL;
+    uint32_t *t_lplace = NULL, *f_lplace = NULL;
     uint8_t *flags = NULL;
+
 
     *out_flags = NULL;
     memset(&a, 0, sizeof(a));
@@ -2604,7 +3670,27 @@ static bool analyze_function(const BcModule *mod, const BcFunction *fn,
     a.rels = (RelFact *)calloc((size_t)a.npc * ANALYZE_MAX_RELS,
                                sizeof(RelFact));
     a.nrels = (uint8_t *)calloc((size_t)a.npc, sizeof(uint8_t));
+    a.ffacts = (FieldFact *)calloc((size_t)a.npc * ANALYZE_MAX_FIELD_FACTS,
+                                   sizeof(FieldFact));
+    a.nffacts = (uint8_t *)calloc((size_t)a.npc, sizeof(uint8_t));
+    a.lplace = (uint32_t *)malloc((size_t)a.npc *
+                                  (size_t)(a.nloc == 0 ? 1u : a.nloc) *
+                                  sizeof(uint32_t));
+    a.places = (PlaceNode *)calloc(ANALYZE_MAX_PLACES,
+                                   sizeof(PlaceNode));
+    a.place_hash = (uint32_t *)calloc(ANALYZE_PLACE_HASH,
+                                      sizeof(uint32_t));
+    a.local_root = (uint32_t *)calloc((size_t)(a.nloc == 0 ? 1u : a.nloc),
+                                      sizeof(uint32_t));
+    a.param_root = (uint32_t *)calloc((size_t)(a.nloc == 0 ? 1u : a.nloc),
+                                      sizeof(uint32_t));
+    a.global_root = (uint32_t *)calloc((size_t)(mod->nglobals == 0u
+                                                    ? 1u
+                                                    : mod->nglobals),
+                                       sizeof(uint32_t));
     a.pred_count = (uint32_t *)calloc((size_t)a.npc, sizeof(uint32_t));
+    a.first_pred = (uint32_t *)malloc((size_t)a.npc * sizeof(uint32_t));
+    a.multi_pred = (uint8_t *)calloc((size_t)a.npc, 1u);
     a.visited = (uint8_t *)calloc((size_t)a.npc, 1u);
     a.in_queue = (uint8_t *)calloc((size_t)a.npc, 1u);
     a.queue = (uint32_t *)malloc((size_t)a.npc * sizeof(uint32_t));
@@ -2614,14 +3700,58 @@ static bool analyze_function(const BcModule *mod, const BcFunction *fn,
     cur_vers = (uint32_t *)calloc((size_t)(a.nloc == 0 ? 1u : a.nloc),
                                   sizeof(uint32_t));
     cur_stack = (Val *)calloc((size_t)a.maxd, sizeof(Val));
+    cur_lplace = (uint32_t *)malloc((size_t)(a.nloc == 0 ? 1u : a.nloc) *
+                                    sizeof(uint32_t));
+    a.int_slots = (uint32_t *)malloc((size_t)(a.nloc == 0 ? 1u : a.nloc) *
+                                     sizeof(uint32_t));
+    t_locs = (Interval *)calloc((size_t)(a.nloc == 0 ? 1u : a.nloc),
+                                sizeof(Interval));
+    f_locs = (Interval *)calloc((size_t)(a.nloc == 0 ? 1u : a.nloc),
+                                sizeof(Interval));
+    t_vers = (uint32_t *)calloc((size_t)(a.nloc == 0 ? 1u : a.nloc),
+                                sizeof(uint32_t));
+    f_vers = (uint32_t *)calloc((size_t)(a.nloc == 0 ? 1u : a.nloc),
+                                sizeof(uint32_t));
+    t_stack = (Val *)calloc((size_t)a.maxd, sizeof(Val));
+    f_stack = (Val *)calloc((size_t)a.maxd, sizeof(Val));
+    t_lplace = (uint32_t *)malloc((size_t)(a.nloc == 0 ? 1u : a.nloc) *
+                                  sizeof(uint32_t));
+    f_lplace = (uint32_t *)malloc((size_t)(a.nloc == 0 ? 1u : a.nloc) *
+                                  sizeof(uint32_t));
     if (a.escaped == NULL || a.locs == NULL || a.vers == NULL ||
         a.stack == NULL || a.sp == NULL || a.rels == NULL ||
-        a.nrels == NULL || a.pred_count == NULL || a.visited == NULL ||
+        a.nrels == NULL || a.ffacts == NULL || a.nffacts == NULL ||
+        a.lplace == NULL || a.places == NULL || a.place_hash == NULL ||
+        a.local_root == NULL || a.param_root == NULL ||
+        a.global_root == NULL || a.int_slots == NULL ||
+        a.pred_count == NULL || a.first_pred == NULL ||
+        a.multi_pred == NULL || a.visited == NULL ||
         a.in_queue == NULL || a.queue == NULL || a.visits == NULL ||
-        cur_locs == NULL ||
-        cur_vers == NULL || cur_stack == NULL) {
+        cur_locs == NULL || cur_lplace == NULL ||
+        cur_vers == NULL || cur_stack == NULL ||
+        t_locs == NULL || f_locs == NULL || t_vers == NULL ||
+        f_vers == NULL || t_stack == NULL || f_stack == NULL ||
+        t_lplace == NULL || f_lplace == NULL) {
         *err = "out of memory in range analysis";
         goto done;
+    }
+    memset(a.local_root, 0xFF, (size_t)(a.nloc == 0 ? 1u : a.nloc) *
+                               sizeof(uint32_t));
+    memset(a.param_root, 0xFF, (size_t)(a.nloc == 0 ? 1u : a.nloc) *
+                               sizeof(uint32_t));
+    memset(a.global_root, 0xFF, (size_t)(mod->nglobals == 0u ? 1u
+                                                             : mod->nglobals) *
+                                sizeof(uint32_t));
+    memset(a.lplace, 0xFF, (size_t)a.npc *
+                           (size_t)(a.nloc == 0 ? 1u : a.nloc) *
+                           sizeof(uint32_t));
+    memset(cur_lplace, 0xFF, (size_t)(a.nloc == 0 ? 1u : a.nloc) *
+                             sizeof(uint32_t));
+    {
+        uint32_t pi;
+        for (pi = 0; pi < a.npc; pi++) {
+            a.first_pred[pi] = UINT32_MAX;
+        }
     }
     for (i = 0; i < a.npc; i++) {
         BcOp iop = (BcOp)fn->code[i].op;
@@ -2665,16 +3795,27 @@ static bool analyze_function(const BcModule *mod, const BcFunction *fn,
             cur_locs[i] = iv_full(AK_I64);
         }
         cur_vers[i] = 0;
+        if (k != AK_NONE) {
+            a.int_slots[a.nint++] = i;
+        }
+        if (i < fn->nparams &&
+            (lk == TY_REF_SHARED || lk == TY_REF_MUT)) {
+            cur_lplace[i] = place_param_root(&a, i);
+        }
     }
     {
         Work init;
         cur_nrel = 0;
+        cur_nf = 0;
         init.locs = cur_locs;
         init.vers = cur_vers;
         init.stack = cur_stack;
         init.sp = 0;
         init.rels = cur_rels;
         init.nrels = &cur_nrel;
+        init.ffacts = cur_ffacts;
+        init.nffacts = &cur_nf;
+        init.lplace = cur_lplace;
         if (!merge_state(&a, 0, &init, false, &ok) || !ok) {
             *err = "range analysis initialization failed";
             goto done;
@@ -2715,15 +3856,26 @@ static bool analyze_function(const BcModule *mod, const BcFunction *fn,
         }
         cur.rels = cur_rels;
         cur.nrels = &cur_nrel;
+        cur_nf = a.nffacts[pc];
+        if (cur_nf > 0u) {
+            memcpy(cur_ffacts,
+                   &a.ffacts[(size_t)pc * ANALYZE_MAX_FIELD_FACTS],
+                   (size_t)cur_nf * sizeof(FieldFact));
+        }
+        cur.ffacts = cur_ffacts;
+        cur.nffacts = &cur_nf;
         if (a.nloc > 0) {
             memcpy(cur_locs, &a.locs[(size_t)pc * a.nloc],
                    (size_t)a.nloc * sizeof(Interval));
             memcpy(cur_vers, &a.vers[(size_t)pc * a.nloc],
                    (size_t)a.nloc * sizeof(uint32_t));
+            memcpy(cur_lplace, &a.lplace[(size_t)pc * a.nloc],
+                   (size_t)a.nloc * sizeof(uint32_t));
         }
-        if (a.maxd > 0) {
+        cur.lplace = cur_lplace;
+        if (cur.sp > 0u) {
             memcpy(cur_stack, &a.stack[(size_t)pc * a.maxd],
-                   (size_t)a.maxd * sizeof(Val));
+                   (size_t)cur.sp * sizeof(Val));
         }
         ins = &fn->code[pc];
         op = (BcOp)ins->op;
@@ -2731,31 +3883,15 @@ static bool analyze_function(const BcModule *mod, const BcFunction *fn,
             Val cond;
             Work tw;
             Work fw;
-            Interval *t_locs = (Interval *)calloc(
-                (size_t)(a.nloc == 0 ? 1u : a.nloc), sizeof(Interval));
-            uint32_t *t_vers = (uint32_t *)calloc(
-                (size_t)(a.nloc == 0 ? 1u : a.nloc), sizeof(uint32_t));
-            Val *t_stack = (Val *)calloc((size_t)a.maxd, sizeof(Val));
-            Interval *f_locs = (Interval *)calloc(
-                (size_t)(a.nloc == 0 ? 1u : a.nloc), sizeof(Interval));
-            uint32_t *f_vers = (uint32_t *)calloc(
-                (size_t)(a.nloc == 0 ? 1u : a.nloc), sizeof(uint32_t));
-            Val *f_stack = (Val *)calloc((size_t)a.maxd, sizeof(Val));
             RelFact t_rels[ANALYZE_MAX_RELS];
             RelFact f_rels[ANALYZE_MAX_RELS];
+            FieldFact t_ffacts[ANALYZE_MAX_FIELD_FACTS];
+            FieldFact f_ffacts[ANALYZE_MAX_FIELD_FACTS];
             uint8_t t_nrel = 0;
             uint8_t f_nrel = 0;
-            if (t_locs == NULL || t_vers == NULL || t_stack == NULL ||
-                f_locs == NULL || f_vers == NULL || f_stack == NULL) {
-                free(t_locs); free(t_vers); free(t_stack);
-                free(f_locs); free(f_vers); free(f_stack);
-                *err = "out of memory in range analysis";
-                ok = false;
-                goto done;
-            }
+            uint8_t t_nf = 0;
+            uint8_t f_nf = 0;
             if (!pop_val(&cur, &cond)) {
-                free(t_locs); free(t_vers); free(t_stack);
-                free(f_locs); free(f_vers); free(f_stack);
                 *err = "range analysis stack underflow";
                 ok = false;
                 goto done;
@@ -2763,32 +3899,52 @@ static bool analyze_function(const BcModule *mod, const BcFunction *fn,
             tw.locs = t_locs; tw.vers = t_vers; tw.stack = t_stack;
             tw.sp = cur.sp;
             tw.rels = t_rels; tw.nrels = &t_nrel;
+            tw.ffacts = t_ffacts; tw.nffacts = &t_nf;
+            tw.lplace = t_lplace;
             if (a.nloc > 0) {
                 memcpy(t_locs, cur.locs, (size_t)a.nloc * sizeof(Interval));
                 memcpy(t_vers, cur.vers, (size_t)a.nloc * sizeof(uint32_t));
+                memcpy(t_lplace, cur.lplace,
+                       (size_t)a.nloc * sizeof(uint32_t));
             }
-            memcpy(t_stack, cur.stack, (size_t)a.maxd * sizeof(Val));
+            if (cur.sp > 0u) {
+                memcpy(t_stack, cur.stack, (size_t)cur.sp * sizeof(Val));
+            }
             if (cur.nrels != NULL && *cur.nrels > 0u) {
                 t_nrel = *cur.nrels;
                 memcpy(t_rels, cur.rels, (size_t)t_nrel * sizeof(RelFact));
             }
+            if (cur.nffacts != NULL && *cur.nffacts > 0u) {
+                t_nf = *cur.nffacts;
+                memcpy(t_ffacts, cur.ffacts,
+                       (size_t)t_nf * sizeof(FieldFact));
+            }
             fw.locs = f_locs; fw.vers = f_vers; fw.stack = f_stack;
             fw.sp = cur.sp;
             fw.rels = f_rels; fw.nrels = &f_nrel;
+            fw.ffacts = f_ffacts; fw.nffacts = &f_nf;
+            fw.lplace = f_lplace;
             if (a.nloc > 0) {
                 memcpy(f_locs, cur.locs, (size_t)a.nloc * sizeof(Interval));
                 memcpy(f_vers, cur.vers, (size_t)a.nloc * sizeof(uint32_t));
+                memcpy(f_lplace, cur.lplace,
+                       (size_t)a.nloc * sizeof(uint32_t));
             }
-            memcpy(f_stack, cur.stack, (size_t)a.maxd * sizeof(Val));
+            if (cur.sp > 0u) {
+                memcpy(f_stack, cur.stack, (size_t)cur.sp * sizeof(Val));
+            }
             if (cur.nrels != NULL && *cur.nrels > 0u) {
                 f_nrel = *cur.nrels;
                 memcpy(f_rels, cur.rels, (size_t)f_nrel * sizeof(RelFact));
             }
+            if (cur.nffacts != NULL && *cur.nffacts > 0u) {
+                f_nf = *cur.nffacts;
+                memcpy(f_ffacts, cur.ffacts,
+                       (size_t)f_nf * sizeof(FieldFact));
+            }
             if (refine_state(&a, &tw, &cond, true)) {
                 uint32_t to = op == BC_JMP_IF_TRUE ? ins->operand : pc + 1u;
                 if (!propagate(&a, pc, to, &tw)) {
-                    free(t_locs); free(t_vers); free(t_stack);
-                    free(f_locs); free(f_vers); free(f_stack);
                     *err = "range analysis merge failed";
                     ok = false;
                     goto done;
@@ -2797,21 +3953,22 @@ static bool analyze_function(const BcModule *mod, const BcFunction *fn,
             if (refine_state(&a, &fw, &cond, false)) {
                 uint32_t to = op == BC_JMP_IF_FALSE ? ins->operand : pc + 1u;
                 if (!propagate(&a, pc, to, &fw)) {
-                    free(t_locs); free(t_vers); free(t_stack);
-                    free(f_locs); free(f_vers); free(f_stack);
                     *err = "range analysis merge failed";
                     ok = false;
                     goto done;
                 }
             }
-            free(t_locs); free(t_vers); free(t_stack);
-            free(f_locs); free(f_vers); free(f_stack);
             continue;
         }
         if (op == BC_CONTRACT_CHECK ||
             (op == BC_CALL_BUILTIN && ins->operand == (uint32_t)BI_ASSERT)) {
             Val cond;
             Interval *saved_locs = NULL;
+            uint32_t *saved_lplace = NULL;
+            RelFact saved_rels[ANALYZE_MAX_RELS];
+            FieldFact saved_ffacts[ANALYZE_MAX_FIELD_FACTS];
+            uint8_t saved_nrel = 0;
+            uint8_t saved_nf = 0;
             if (!pop_val(&cur, &cond)) {
                 *err = "range analysis stack underflow";
                 ok = false;
@@ -2819,17 +3976,41 @@ static bool analyze_function(const BcModule *mod, const BcFunction *fn,
             }
             if (a.nloc > 0) {
                 saved_locs = (Interval *)malloc((size_t)a.nloc * sizeof(Interval));
-                if (saved_locs == NULL) {
+                saved_lplace = (uint32_t *)malloc((size_t)a.nloc *
+                                                  sizeof(uint32_t));
+                if (saved_locs == NULL || saved_lplace == NULL) {
+                    free(saved_locs); free(saved_lplace);
                     *err = "out of memory in range analysis";
                     ok = false;
                     goto done;
                 }
                 memcpy(saved_locs, cur.locs, (size_t)a.nloc * sizeof(Interval));
+                memcpy(saved_lplace, cur.lplace,
+                       (size_t)a.nloc * sizeof(uint32_t));
             }
-            if (!refine_state(&a, &cur, &cond, true) && saved_locs != NULL) {
-                memcpy(cur.locs, saved_locs, (size_t)a.nloc * sizeof(Interval));
+            if (cur.nrels != NULL) {
+                saved_nrel = *cur.nrels;
+                if (saved_nrel > 0u) {
+                    memcpy(saved_rels, cur.rels,
+                           (size_t)saved_nrel * sizeof(RelFact));
+                }
+            }
+            if (cur.nffacts != NULL) {
+                saved_nf = *cur.nffacts;
+                if (saved_nf > 0u) {
+                    memcpy(saved_ffacts, cur.ffacts,
+                           (size_t)saved_nf * sizeof(FieldFact));
+                }
+            }
+            if (!refine_state(&a, &cur, &cond, true)) {
+                /* The asserted condition cannot hold on this path: the
+                 * assertion/contract traps here, so no fallthrough state. */
+                free(saved_locs);
+                free(saved_lplace);
+                continue;
             }
             free(saved_locs);
+            free(saved_lplace);
             if (pc + 1u < a.npc) {
                 if (!propagate(&a, pc, pc + 1u, &cur)) {
                     *err = "range analysis merge failed";
@@ -2873,7 +4054,18 @@ done:
     free(a.sp);
     free(a.rels);
     free(a.nrels);
+    free(a.ffacts);
+    free(a.nffacts);
+    free(a.lplace);
+    free(a.places);
+    free(a.place_hash);
+    free(a.local_root);
+    free(a.param_root);
+    free(a.global_root);
+    free(a.int_slots);
     free(a.pred_count);
+    free(a.first_pred);
+    free(a.multi_pred);
     free(a.visited);
     free(a.in_queue);
     free(a.queue);
@@ -2881,6 +4073,11 @@ done:
     free(cur_locs);
     free(cur_vers);
     free(cur_stack);
+    free(cur_lplace);
+    free(t_locs); free(f_locs);
+    free(t_vers); free(f_vers);
+    free(t_stack); free(f_stack);
+    free(t_lplace); free(f_lplace);
     if (!ok) {
         free(flags);
         return false;

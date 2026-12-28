@@ -8,9 +8,11 @@ primitives define the cost model.
 ## Value layout
 
 * Built-in scalars are LP64-sized (`bool`/`i8`/`u8` 1 byte, `i32`/`u32` 4, `i64`/`u64` 8);
-  `Vec[u8]` therefore uses 1-byte compact slots in C, LLVM, and native layout
-  (the VM stores tagged `Value` slots, so its internal vector storage is not
-  byte-packed; this is an implementation detail, not observable layout);
+  `Vec[u8]`/`Vec[i8]` therefore use 1-byte compact slots in C, LLVM, and native
+  layout; the VM keeps a compact byte payload plus written bitset for such
+  element buffers and promotes to its normal tagged `Value` slots when a
+  reference, slice view, or mixed element type needs `Value*` identity (this is
+  an implementation detail, not observable layout);
   `str` is a `(ptr,len)` descriptor with immutable bytes (length ≤ 65,535);
   handles (`chan`/`mutex`/`atomic`/`buf`) are pointer-sized Copy handles;
   `Thread` is a move-only pointer-sized handle.

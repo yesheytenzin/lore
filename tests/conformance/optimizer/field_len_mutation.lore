@@ -1,0 +1,26 @@
+// test: optimizer invalidates field-length facts when a vector field is mutated
+// expect: 5
+// expect-exit: 101
+// expect-stderr: runtime error[R0010]: array index out of bounds
+import collections::vec;
+
+i64 read_until_mutation(&mut Vec[i64] v, bool mutate, i64 i) {
+    if (i < v.len) {
+        if (mutate) {
+            Option[i64] _old = vec_pop[i64](v);
+        }
+        return vec_at_copy[i64](v, i);
+    }
+    return -1;
+}
+
+i32 main() {
+    Vec[i64] v = vec_new[i64]();
+    vec_push[i64](&mut v, 5);
+    print_i64(read_until_mutation(&mut v, false, 0));
+    print_nl();
+    print_i64(read_until_mutation(&mut v, true, 0));
+    print_nl();
+    vec_free[i64](&mut v);
+    return 0;
+}

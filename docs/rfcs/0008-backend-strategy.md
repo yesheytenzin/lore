@@ -192,7 +192,7 @@ version 9 and runtime ABI 7 are recorded in
    observable IR/bytecode versioning changes.
 3. **Optimizer and proof-backed elision.** Passes: reachability cleanup/DCE;
    small-function inlining (direct calls to non-extern, non-recursive callees
-   with ≤64 instructions and ≤32 locals when the caller remains ≤4096
+   with ≤96 instructions and ≤32 locals when the caller remains ≤4096
    instructions and ≤512 locals; disabled under `--trap-frames`); verified
    module rounds (at most 8) covering peephole constant folding/copy reduction
    (only non-trapping operations; signed overflow/div/mod/out-of-range shift
@@ -209,7 +209,7 @@ version 9 and runtime ABI 7 are recorded in
    rejects unproven/forged elision (`E0000`). Unproven operations keep checked
    runtime helpers/traps; the VM executes checked operations as defense in
    depth; contracts always remain runtime-checked. Analysis capacity is bounded
-   (128 locals, 64 stack slots, 2,000,000 state cells, bounded fixpoint
+   (512 locals, 64 stack slots, 2,000,000 state cells, bounded fixpoint
    iterations); over-limit functions keep all checks. Final-module elided/
    retained counts are exposed by `lore build -v` and `-v --json`.
    Expensive passes (loop-invariant code motion, broader cross-function

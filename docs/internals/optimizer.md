@@ -20,7 +20,7 @@ module:
    unreachable trap blocks from creating stack-depth joins when a callee is
    inlined.
 3. **Small-function inlining:** up to three module rounds. Direct `BC_CALL`
-   sites to non-extern, non-recursive callees with at most 64 instructions and
+   sites to non-extern, non-recursive callees with at most 96 instructions and
    32 locals are inlined when the caller stays within 4096 instructions and 512
    locals. Callees containing exception operations or scope/select delimiters
    stay out of line so exception trace frames and lexical runtime state remain
@@ -169,9 +169,13 @@ for one function. Functions containing typed-exception operations
 operations (including slot references, field references, reservations, box
 checks, string retain/release, closures, scopes, and selects) are analyzed:
 
-* **Domain:** signed/unsigned integer intervals for local slots and stack
-  values; comparisons carry a refinement fact (`op`, operand intervals, and
-  operand local-origin/version when the value came from a local load). Boolean
+* **Domain:** signed/unsigned integer intervals for local slots, stack values,
+  and tracked struct-field cells; comparisons carry a refinement fact (`op`,
+  operand intervals, and operand local/cell origin and version). Memory places
+  are interned as local/parameter/global roots, field paths, and reference-field
+  dereference places, so repeated loads of a field such as `v.len` share one
+  cell identity. A local loaded from a field keeps a cell association, and
+  stores record equality relations between copies and field loads. Boolean
   stack values additionally carry bounded asymmetric `when_true`/`when_false`
   local-interval bounds (`CondBound`, up to 8 entries per polarity) so
   short-circuit `&&`, `||`, and `!` preserve precise bounds on the active
@@ -188,10 +192,14 @@ checks, string retain/release, closures, scopes, and selects) are analyzed:
   version no longer matches after the locals merge. `BC_NOT_BOOL` swaps
   extracted `true_bounds` and `false_bounds` and clears `has_cmp`; `BC_STORE`
   strips bounds referencing the overwritten slot. Intervals are clamped to the
-  operand type. Memory/alias updates from references remain conservative:
-  locals referenced by `&`/`&mut` (`BC_MAKE_REF`) or reference parameters are
-  marked escaped and stay at full type range; builtins/calls also never refine
-  through escaped state.
+  operand type. Address-taken integer locals stay at full type range. Field
+  cell facts and relations are updated by known field stores, invalidated for
+  writes to the same place/subtree or all cells on unknown/call/pointer writes,
+  and joined across CFG joins (only facts present on every actual predecessor
+  survive). Relations (up to 16 per state) connect locals and field cells,
+  propagate through equality/comparison closure, and are intersected with the
+  actual propagated predecessor set (dead paths such as a failing `assert` do
+  not block replacement on a single live predecessor).
 * **Transfer functions:** constant pushes, loads/stores, casts, arithmetic,
   bitwise/shift and float operations (conservatively full result intervals,
   never proof-elided), comparisons, arrays (including fixed-length index
@@ -213,7 +221,7 @@ checks, string retain/release, closures, scopes, and selects) are analyzed:
     (`a/b` in `[a.lo/b.hi, a.hi/b.lo]`, `a%b` in `[0, min(a.hi, b.hi-1)]`).
     Negative signed division/remainder stays conservative (`TID` full range).
   * **Loop fixpoint widening:** backward edges use delayed sign-aware
-    widening after 12 visits (`ANALYZE_WIDEN_AFTER`): growing signed upper
+    widening after 4 visits (`ANALYZE_WIDEN_AFTER`): growing signed upper
     bounds widen to type max (or 0 when both old/joined bounds are
     nonpositive), decreasing lower bounds widen to type min (or 0 when both
     are nonnegative), bounding fixpoint iterations for large induction loops
@@ -227,10 +235,14 @@ checks, string retain/release, closures, scopes, and selects) are analyzed:
     instruction is re-evaluated so flags reflect only the converged fixpoint
     state, never an early narrower iteration (regression-covered by wide-loop
     overflow trap fixtures).
-* **Limits:** functions over 128 locals, 64 stack slots, or 2,000,000
-  state-value cells are skipped (no proofs), and long fixpoint iterations drop
-  all proof bits for that function so compile time stays bounded. Skipped
-  functions keep every runtime check.
+* **Limits:** functions over 512 locals, 64 stack slots, 16 live relation
+  facts, 16 field facts, 4096 interned places, or 2,000,000 state-value cells
+  are skipped/bounded conservatively, and long fixpoint iterations drop all
+  proof bits for that function so compile time stays bounded. Skipped
+  functions keep every runtime check. The optimizer caches the final per-
+  function proof flags with a function fingerprint so the verifier reuses
+  them for rewritten `*_NC`/flagged instructions instead of re-running the
+  analysis; any code/local change invalidates the cache.
 
 ### Proof-carrying IR and verifier checks
 
@@ -422,11 +434,16 @@ reference, escaping-aggregate, and array storage stays outside SSA. Still
 deferred: general alias analysis, SROA for nested/aggregate-field structs,
 auto-vectorization, broader cross-block check-elision proofs, ownership-lowering
 IR, and cross-function inlining beyond the small-function threshold. Slot
-bounds proofs cover fixed arrays plus in-function dynamic local-length guards;
-bounds against repeated struct-field `Vec.len` loads across separate
-expressions, signed arithmetic overflow checks on field-derived lengths, and
-the VM's tagged 32-byte slot representation for compact `u8`/`i8` elements
-remain runtime overhead. The optional direct verified-bytecode→LLVM IR tier
+bounds proofs cover fixed arrays plus in-function dynamic local-length and
+struct-field-cell facts (repeated `Vec.len` loads, field-derived loop bounds
+and increments), invalidated on known field mutation and intersected at joins;
+field facts are conservative across calls/unknown pointer writes and assume
+non-aliasing of referenced roots permitted by the borrow checker. Remaining
+runtime overhead is element stride (`Vec[i32]` 4 bytes, `i64` 8, `str` 16),
+capacity/length and growth checks around push/pop/insert, and user signed
+arithmetic/division not bounded by intervals; VM buffers now store compact
+`u8`/`i8` byte payloads with written bitsets and promote to tagged `Value`
+slots on references/slices/mixed-type access. The optional direct verified-bytecode→LLVM IR tier
 (`--emit=llvm`/`--backend=llvm`), cross-package/module package LTO, and opt-in
 PGO flags are implemented with deterministic cache behavior as documented in
 [`backend-tiering.md`](backend-tiering.md); LLVM is still not part of the

@@ -220,6 +220,28 @@ void bc_buffer_free(BcBuffer *buf) {
     buf->len = 0;
 }
 
+uint64_t bc_function_fingerprint(const BcFunction *fn) {
+    uint64_t h = UINT64_C(0x9E3779B97F4A7C15) ^ fn->code_len ^
+                 ((uint64_t)fn->local_count << 32);
+    uint32_t i;
+    for (i = 0; i < fn->local_count; i++) {
+        h = (h ^ fn->local_types[i]) * UINT64_C(0xFF51AFD7ED558CCD);
+        h ^= h >> 32;
+    }
+    for (i = 0; i < fn->code_len; i++) {
+        const BcInstr *ins = &fn->code[i];
+        h = (h ^ ins->op ^ ((uint64_t)ins->operand << 16)) *
+            UINT64_C(0xFF51AFD7ED558CCD);
+        h ^= h >> 32;
+        h = (h ^ ins->imm) * UINT64_C(0xC4CEB9FE1A85EC53);
+        h ^= h >> 32;
+        h = (h ^ ins->line ^ ((uint64_t)ins->col << 32)) *
+            UINT64_C(0x9FB21C651E98DF25);
+        h ^= h >> 32;
+    }
+    return h;
+}
+
 void bc_module_destroy(BcModule *mod) {
     uint32_t i;
     if (mod == NULL) {
@@ -251,6 +273,7 @@ void bc_module_destroy(BcModule *mod) {
             free(mod->funcs[i].name);
             free(mod->funcs[i].local_types);
             free(mod->funcs[i].code);
+            free(mod->funcs[i].check_flags);
         }
     }
     free(mod->funcs);
