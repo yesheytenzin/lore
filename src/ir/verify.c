@@ -234,10 +234,8 @@ static bool is_slice_elem_type_depth(const BcModule *mod, TypeId id,
                                      uint8_t *seen) {
     const BcTypeDef *td;
     uint32_t i;
-    if (!type_id_valid(mod, id) || id < (TypeId)LORE_BUILTIN_TYPE_COUNT) {
-        if (!type_id_valid(mod, id)) {
-            return false;
-        }
+    if (!type_id_valid(mod, id)) {
+        return false;
     }
     td = &mod->types[id];
     switch ((TypeKind)td->kind) {
@@ -2741,19 +2739,41 @@ static uint8_t op_required_proof(BcOp op) {
     }
 }
 
+static uint8_t proof_required_at(const BcInstr *ins) {
+    BcOp op = (BcOp)ins->op;
+    if (op == BC_ARRAY_GET_NC || op == BC_ARRAY_SET_LOCAL_NC ||
+        op == BC_SLOT_LOAD_LEN_NC || op == BC_SLOT_REF_LEN_NC ||
+        op == BC_SLOT_REPLACE_LEN_NC) {
+        return BC_PROOF_BOUNDS;
+    }
+    if (op_required_proof(op) != 0u &&
+        (ins->operand & BC_OPF_NOCHECK) != 0) {
+        return op_required_proof(op);
+    }
+    return 0u;
+}
+
+static bool verify_proof_flags(const BcFunction *fn, const uint8_t *flags,
+                               const char **err) {
+    uint32_t pc;
+    for (pc = 0; pc < fn->code_len; pc++) {
+        uint8_t need = proof_required_at(&fn->code[pc]);
+        if (need != 0u && (flags == NULL || (flags[pc] & need) == 0u)) {
+            return vfail(err, "unproven check elision");
+        }
+    }
+    return true;
+}
+
 static bool verify_proofs(const BcModule *mod, const BcFunction *fn,
                           uint64_t module_hash, const char **err) {
     uint32_t pc;
     bool needed = false;
     uint8_t *flags = NULL;
+    bool cached;
+    bool ok;
     for (pc = 0; pc < fn->code_len; pc++) {
-        const BcInstr *ins = &fn->code[pc];
-        BcOp op = (BcOp)ins->op;
-        if (op == BC_ARRAY_GET_NC || op == BC_ARRAY_SET_LOCAL_NC ||
-            op == BC_SLOT_LOAD_LEN_NC || op == BC_SLOT_REF_LEN_NC ||
-            op == BC_SLOT_REPLACE_LEN_NC ||
-            (op_required_proof(op) != 0u &&
-             (ins->operand & BC_OPF_NOCHECK) != 0)) {
+        if (proof_required_at(&fn->code[pc]) != 0u) {
             needed = true;
             break;
         }
@@ -2761,55 +2781,19 @@ static bool verify_proofs(const BcModule *mod, const BcFunction *fn,
     if (!needed) {
         return true;
     }
-    {
-        bool cached = fn->check_flags != NULL &&
-                      fn->check_flags_len == fn->code_len &&
-                      fn->check_flags_hash == bc_function_fingerprint(fn) &&
-                      fn->check_flags_module_hash == module_hash;
-        if (cached) {
-            flags = fn->check_flags;
-        } else if (!bc_analyze_checks(mod, fn, &flags, err)) {
-            return false;
-        }
-        if (cached) {
-            for (pc = 0; pc < fn->code_len; pc++) {
-                const BcInstr *ins = &fn->code[pc];
-                BcOp op = (BcOp)ins->op;
-                uint8_t need = 0u;
-                if (op == BC_ARRAY_GET_NC || op == BC_ARRAY_SET_LOCAL_NC ||
-                    op == BC_SLOT_LOAD_LEN_NC || op == BC_SLOT_REF_LEN_NC ||
-                    op == BC_SLOT_REPLACE_LEN_NC) {
-                    need = BC_PROOF_BOUNDS;
-                } else if (op_required_proof(op) != 0u &&
-                           (ins->operand & BC_OPF_NOCHECK) != 0) {
-                    need = op_required_proof(op);
-                }
-                if (need != 0u && (flags[pc] & need) == 0u) {
-                    return vfail(err, "unproven check elision");
-                }
-            }
-            return true;
-        }
+    cached = fn->check_flags != NULL &&
+             fn->check_flags_len == fn->code_len &&
+             fn->check_flags_hash == bc_function_fingerprint(fn) &&
+             fn->check_flags_module_hash == module_hash;
+    if (cached) {
+        return verify_proof_flags(fn, fn->check_flags, err);
     }
-    for (pc = 0; pc < fn->code_len; pc++) {
-        const BcInstr *ins = &fn->code[pc];
-        BcOp op = (BcOp)ins->op;
-        uint8_t need = 0u;
-        if (op == BC_ARRAY_GET_NC || op == BC_ARRAY_SET_LOCAL_NC ||
-            op == BC_SLOT_LOAD_LEN_NC || op == BC_SLOT_REF_LEN_NC ||
-            op == BC_SLOT_REPLACE_LEN_NC) {
-            need = BC_PROOF_BOUNDS;
-        } else if (op_required_proof(op) != 0u &&
-                   (ins->operand & BC_OPF_NOCHECK) != 0) {
-            need = op_required_proof(op);
-        }
-        if (need != 0u && (flags == NULL || (flags[pc] & need) == 0u)) {
-            free(flags);
-            return vfail(err, "unproven check elision");
-        }
+    if (!bc_analyze_checks(mod, fn, &flags, err)) {
+        return false;
     }
+    ok = verify_proof_flags(fn, flags, err);
     free(flags);
-    return true;
+    return ok;
 }
 
 bool bc_verify_except(const BcModule *mod, bool require_main,
