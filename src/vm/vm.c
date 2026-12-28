@@ -86,6 +86,8 @@ typedef struct LangVm {
   size_t cap_len;
   size_t cap_cap;
   Binding *env;
+  Binding *module_env;
+  unsigned const_depth;
   const char *fn_name;
   const LangItem *cur_fn;
   unsigned depth;
@@ -435,6 +437,40 @@ static void env_pop(LangVm *vm, Binding *marker) {
     vm->env = b->next;
     free(b);
   }
+}
+
+static Binding *module_find(LangVm *vm, const char *name) {
+  Binding *b = vm->module_env;
+  while (b != NULL) {
+    if (b->name != NULL && strcmp(b->name, name) == 0) {
+      return b;
+    }
+    b = b->next;
+  }
+  return NULL;
+}
+
+static Binding *lookup_binding(LangVm *vm, const char *name) {
+  Binding *b = env_find(vm, name);
+  if (b != NULL) {
+    return b;
+  }
+  return module_find(vm, name);
+}
+
+static int module_push(LangVm *vm, const char *name, Value val,
+                       const LangType *decl_type) {
+  Binding *b = (Binding *)malloc(sizeof(Binding));
+  if (b == NULL) {
+    vm_oom(vm);
+    return -1;
+  }
+  b->name = name;
+  b->val = val;
+  b->decl_type = decl_type;
+  b->next = vm->module_env;
+  vm->module_env = b;
+  return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -949,7 +985,7 @@ static const LangType *static_target_type(LangVm *vm, const LangExpr *e) {
     return NULL;
   }
   if (e->kind == LANG_EXPR_IDENT) {
-    Binding *b = env_find(vm, e->as.ident.name);
+    Binding *b = lookup_binding(vm, e->as.ident.name);
     return b != NULL ? b->decl_type : NULL;
   }
   if (e->kind == LANG_EXPR_INDEX) {
@@ -1446,10 +1482,15 @@ static int index_value(LangVm *vm, const Value *idx, size_t len,
 
 static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
   if (e->kind == LANG_EXPR_IDENT) {
-    Binding *b = env_find(vm, e->as.ident.name);
+    Binding *b = lookup_binding(vm, e->as.ident.name);
     if (b == NULL) {
-      vm_error(vm, "E0100", e->span, "undefined name '%s'",
-               e->as.ident.name);
+      if (find_item(vm, e->as.ident.name, LANG_ITEM_CONST) != NULL) {
+        vm_error(vm, "E0200", e->span, "cannot assign to constant '%s'",
+                 e->as.ident.name);
+      } else {
+        vm_error(vm, "E0100", e->span, "undefined name '%s'",
+                 e->as.ident.name);
+      }
       return -1;
     }
     *out = &b->val;
@@ -2412,6 +2453,40 @@ static int eval_cast(LangVm *vm, const LangExpr *e, Value *out) {
   return EVAL_ABORT;
 }
 
+static int eval_const_item(LangVm *vm, const LangItem *ci,
+                           const LangExpr *use, Value *out) {
+  if (ci == NULL || ci->as.const_decl.init == NULL) {
+    vm_error(vm, "E0001", use->span, "constant '%s' has no initializer",
+             ci != NULL && ci->name != NULL ? ci->name : "?");
+    return -1;
+  }
+  if (vm->const_depth >= 64u) {
+    vm_error(vm, "E0200", use->span,
+             "constant expression nesting too deep");
+    return -1;
+  }
+  vm->const_depth++;
+  Binding *saved_env = vm->env;
+  vm->env = NULL;
+  Value v = unit_value();
+  int rc = eval_expr(vm, ci->as.const_decl.init, ci->as.const_decl.type, &v);
+  if (rc == EVAL_OK) {
+    if (vm_coerce(vm, &v, ci->as.const_decl.type,
+                  ci->as.const_decl.init->span) != 0) {
+      rc = EVAL_ABORT;
+    }
+  } else if (rc == EVAL_FLOW) {
+    rc = EVAL_ABORT;
+  }
+  vm->env = saved_env;
+  vm->const_depth--;
+  if (rc != EVAL_OK) {
+    return -1;
+  }
+  *out = v;
+  return 0;
+}
+
 static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
                      Value *out) {
   if (vm->aborted) {
@@ -2455,16 +2530,23 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
       out->as.str.len = e->as.string_lit.length;
       return EVAL_OK;
     case LANG_EXPR_IDENT: {
-      Binding *b = env_find(vm, e->as.ident.name);
-      if (b == NULL) {
-        vm_error(vm, "E0100", e->span, "undefined name '%s'",
-                 e->as.ident.name);
-        return EVAL_ABORT;
+      Binding *b = lookup_binding(vm, e->as.ident.name);
+      if (b != NULL) {
+        if (value_copy(vm, &b->val, out) != 0) {
+          return EVAL_ABORT;
+        }
+        return EVAL_OK;
       }
-      if (value_copy(vm, &b->val, out) != 0) {
-        return EVAL_ABORT;
+      const LangItem *ci = find_item(vm, e->as.ident.name, LANG_ITEM_CONST);
+      if (ci != NULL) {
+        if (eval_const_item(vm, ci, e, out) != 0) {
+          return EVAL_ABORT;
+        }
+        return EVAL_OK;
       }
-      return EVAL_OK;
+      vm_error(vm, "E0100", e->span, "undefined name '%s'",
+               e->as.ident.name);
+      return EVAL_ABORT;
     }
     case LANG_EXPR_PATH: {
       const LangNamePath *p = &e->as.path.path;
@@ -3154,6 +3236,81 @@ static int find_main(LangVm *vm, const LangItem **out_fn, int *out_kind,
   return 0;
 }
 
+static Value zero_value(LangVm *vm, const LangType *raw_t) {
+  const LangType *t = resolve_type(vm, raw_t);
+  if (t != NULL) {
+    VKind k = VK_UNIT;
+    if (langtype_to_vkind(t, &k)) {
+      if (k == VK_BOOL) {
+        return bool_value(0);
+      }
+      if (k == VK_F32 || k == VK_F64) {
+        Value v;
+        memset(&v, 0, sizeof(v));
+        v.kind = k;
+        v.as.f = 0.0;
+        return v;
+      }
+      if (vk_is_int(k)) {
+        return int_from_bits(k, 0);
+      }
+      if (k == VK_STR) {
+        Value v;
+        memset(&v, 0, sizeof(v));
+        v.kind = VK_STR;
+        v.as.str.data = "";
+        v.as.str.len = 0;
+        return v;
+      }
+    }
+  }
+  return unit_value();
+}
+
+static int vm_init_module(LangVm *vm) {
+  /* Create zeroed bindings for all globals first so forward references see
+   * the same default as the native initializer. */
+  for (size_t i = 0; i < vm->mod->n_items; i++) {
+    const LangItem *it = vm->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_GLOBAL || it->name == NULL) {
+      continue;
+    }
+    Value zero = zero_value(vm, it->as.const_decl.type);
+    if (module_push(vm, it->name, zero, it->as.const_decl.type) != 0) {
+      return -1;
+    }
+  }
+  for (size_t i = 0; i < vm->mod->n_items; i++) {
+    const LangItem *it = vm->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_GLOBAL || it->name == NULL) {
+      continue;
+    }
+    Binding *b = module_find(vm, it->name);
+    if (b == NULL || it->as.const_decl.init == NULL) {
+      continue;
+    }
+    Value v = unit_value();
+    int rc = eval_expr(vm, it->as.const_decl.init, it->as.const_decl.type,
+                       &v);
+    if (rc == EVAL_FLOW) {
+      rc = EVAL_ABORT;
+    }
+    if (rc != EVAL_OK) {
+      return -1;
+    }
+    if (vm_coerce(vm, &v, it->as.const_decl.type,
+                  it->as.const_decl.init->span) != 0) {
+      return -1;
+    }
+    Value copy;
+    if (value_copy(vm, &v, &copy) != 0) {
+      return -1;
+    }
+    b->val = copy;
+  }
+  return 0;
+}
+
 static int vm_execute(LangVm *vm, int *out_exit_code) {
   const LangItem *main_fn = NULL;
   int main_kind = VK_UNIT;
@@ -3161,6 +3318,10 @@ static int vm_execute(LangVm *vm, int *out_exit_code) {
   if (find_main(vm, &main_fn, &main_kind, &main_void) != 0) {
     *out_exit_code = 1;
     return 1;
+  }
+  if (vm_init_module(vm) != 0) {
+    *out_exit_code = vm->result == 101 ? 101 : 1;
+    return vm->result == 101 ? 101 : 1;
   }
   Value result = unit_value();
   if (invoke_function(vm, main_fn, NULL, NULL, 0, &result) != 0) {
@@ -3206,6 +3367,11 @@ static void vm_init(LangVm *vm, LangModule *mod, const char *path,
 
 static void vm_cleanup(LangVm *vm) {
   env_pop(vm, NULL);
+  while (vm->module_env != NULL) {
+    Binding *b = vm->module_env;
+    vm->module_env = b->next;
+    free(b);
+  }
   for (size_t i = 0; i < vm->n_allocs; i++) {
     free(vm->allocs[i]);
   }

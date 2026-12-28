@@ -372,6 +372,53 @@ int main(void) {
          "}\n",
          "17\n");
 
+  /* Module constants and globals load and evaluate before main. */
+  run_case_ex("const_globals_repro",
+              "const X: i32 = 5;\n"
+              "global Y: i32 = 7;\n"
+              "fn main() -> i32 { return X + Y; }\n",
+              0, 12, "", NULL);
+  run_ok("const_globals_types",
+         "const S: str = \"hi\";\n"
+         "const B: bool = true;\n"
+         "const U: u64 = 42;\n"
+         "const I: i64 = -3;\n"
+         "global GS: str = \"glob\";\n"
+         "global GB: bool = false;\n"
+         "global G32: u32 = 4000000000u32;\n"
+         "global G64: u64 = 9000000000;\n"
+         "fn main() -> i32 {\n"
+         "  print_str(S); print_nl();\n"
+         "  print_bool(B); print_nl();\n"
+         "  print_u64(U); print_nl();\n"
+         "  print_i64(I); print_nl();\n"
+         "  print_str(GS); print_nl();\n"
+         "  print_bool(GB); print_nl();\n"
+         "  print_u32(G32); print_nl();\n"
+         "  print_u64(G64); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "hi\ntrue\n42\n-3\nglob\nfalse\n4000000000\n9000000000\n");
+  run_ok("const_global_dynamic",
+         "global A: i32 = B + 1;\n"
+         "global B: i32 = 4;\n"
+         "global G: i32 = 5;\n"
+         "const K: i32 = G + 1;\n"
+         "const C: i32 = D + 1;\n"
+         "const D: i32 = 9;\n"
+         "fn read() -> i32 { return K + C; }\n"
+         "fn main() -> i32 {\n"
+         "  print_i32(A); print_nl();\n"
+         "  print_i32(K); print_nl();\n"
+         "  print_i32(C); print_nl();\n"
+         "  G = 10;\n"
+         "  print_i32(read()); print_nl();\n"
+         "  i32 K = 100;\n"
+         "  print_i32(K); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "1\n6\n10\n21\n100\n");
+
   /* Non-zero main exit code is surfaced through out_exit_code. */
   run_case_ex("exit7",
               "fn main() -> i32 {\n"
