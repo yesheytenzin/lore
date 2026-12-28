@@ -114,16 +114,16 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 
 ## Tooling
 
-- [~] 92. fmt: config file, width/style options, comment/CST preservation, organize imports (in progress)
+- [x] 92. fmt: config file, width/style options, comment/CST preservation, organize imports
 - [ ] 93. lint: rules beyond W0101, structured fixes, W0200 deprecation
 - [ ] 94. fix: migration/deprecation codemods, compatibility corpus
 - [x] 95. doc: full reference tree generation, doc-tests (`lang doc --out DIR`, `--test`)
-- [~] 96. audit: policy config, waiver enforcement, improve raw-pointer heuristics (in progress)
+- [x] 96. audit: policy config, waiver enforcement, improve raw-pointer heuristics
 - [ ] 97. test: execute in-language tests, reachability selection, `--native`/engine flags
 - [x] 98. LSP: incremental sync, warnings/lints, cross-file/workspace index
 - [ ] 99. LSP: references, rename, code actions, signature help, semantic tokens
 - [ ] 100. LSP: context-aware completion, resolve, cancellation, tracing/config
-- [~] 101. Tree-sitter grammar + editor integrations/highlighting (in progress)
+- [x] 101. Tree-sitter grammar + editor integrations/highlighting
 - [ ] 102. Package manager: git/registry/network/signed registry protocol
 - [ ] 103. Package manager: add/remove/update, workspaces, richer TOML, symlink policy
 - [x] 104. Register E0345 in diagnostics registry
