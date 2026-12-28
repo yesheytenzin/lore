@@ -87,7 +87,8 @@ def main(argv: list[str]) -> int:
   files: list[str] = []
   for p in args.paths:
     if os.path.isdir(p):
-      files.extend(sorted(glob.glob(os.path.join(p, "*.lore"))))
+      files.extend(sorted(glob.glob(os.path.join(p, "**", "*.lore"),
+                                     recursive=True)))
     else:
       files.append(p)
   passed = skipped = failed = 0

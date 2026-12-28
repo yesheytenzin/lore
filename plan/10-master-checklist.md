@@ -142,7 +142,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [~] 114. Property/mutation testing in gate (fuzz + differential harnesses added)
 - [~] 115. Differential harness VM vs direct vs LLVM over full corpus (VM vs native C backend harness added)
 - [ ] 116. Golden diagnostics/IR/asm/obj/ELF snapshots
-- [~] 117. Expand conformance suite; run `tests/conformance/codes/*`
+- [x] 117. Expand conformance suite; run `tests/conformance/codes/*`
 - [x] 118. Remove/make testable skipped E0000 fixture
 
 ## Bootstrap / proofs / compatibility / platform

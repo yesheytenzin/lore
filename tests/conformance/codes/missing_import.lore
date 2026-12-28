@@ -1,3 +1,7 @@
 // Registry fixture: E0341 missing module (driver-level diagnostic).
 // expect-error: E0341
-// (not executed by the top-level conformance runner)
+import does_not_exist;
+
+fn main() -> i32 {
+  return 0;
+}
