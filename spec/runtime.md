@@ -1,6 +1,6 @@
 # Lore M5 — Native Backend, Runtime ABI, and IR
 
-This section is normative for M5 (superseding M3/M4 additions; bytecode v9
+This section is normative for M5 (superseding M3/M4 additions; bytecode v10
 and ABI 7 extend the same contract; v7 added IEEE-754 float types/opcodes and
 `print_f32`/`print_f64`; v8 added the module global table and
 `global_load`/`global_store`; v9 adds global flags, hidden init/fini indices,
@@ -10,7 +10,7 @@ globals, concurrency extension opcodes (`scope_enter`/`scope_exit`/
 flag, plus ABI 6 typed/generic concurrency entry points and additive
 typed-exception frame/thread-exception helpers (present in ABI 7); M5 adds
 file/argument runtime helpers; the concurrency-advanced slice is additive over
-bytecode v9 (global `BC_GLOBAL_TLS` flag) and bumps runtime ABI to 7 with
+bytecode v10 (global `BC_GLOBAL_TLS` flag) and bumps runtime ABI to 7 with
 stackful task/timer, raw-pointer, thread-local storage, and per-thread
 allocator entry points).
 
@@ -20,7 +20,7 @@ allocator entry points).
 `lore run`/`lore check` (on the first diagnostic it exits 1 with no backend
 artifacts), then:
 
-1. **Lower** the typed AST to the typed module/bytecode version 9 (adds
+1. **Lower** the typed AST to the typed module/bytecode version 10 (adds
    `scope_enter`/`scope_exit`/`scope_track`, `select_begin`/`select_arm`/
    `select_run` opcodes, a spawn async flag, and generic builtin imm payload/
    ordering encoding)
@@ -51,7 +51,7 @@ same verified/optimized `BcModule` and emits a real ELF64 relocatable
 object (`emit_native_object` in `src/codegen/emit_native.c`; deterministic
 assembler/ELF writer in `src/codegen/native_x64.c`, A64 encoder in
 `src/codegen/native_arm64.c`). Lowering emits baseline x86-64 (SSE2, SysV AMD64
-ABI) or ARM64 (AAPCS64) machine code for every accepted bytecode v9
+ABI) or ARM64 (AAPCS64) machine code for every accepted bytecode v10
 opcode and runtime ABI call: checked/unchecked integer arithmetic and
 overflow/division traps, floats with canonical NaN/division semantics, casts,
 struct/enum/array layout and field/payload access, recursive aggregate boxes,
@@ -151,12 +151,12 @@ temporary files. Native and VM/ref observables (stdout bytes,
 stderr bytes, exit code) MUST agree for every conformance program; observance
 of `R0005` is the documented VM limitation for `extern` calls.
 
-## §12.2 IR / bytecode version 9
+## §12.2 IR / bytecode version 10
 
-Bytecode v9 uses magic `AGRM`, version `9`, and extends the v8 header/layout
+Bytecode v10 uses magic `AGRM`, version `10`, and extends the v9 header/layout
 with hidden `init_index`/`fini_index` entries, the `nglobals` global table
 (`global_load`/`global_store`), global `flags`/`init_bits`, and the
-`make_global_ref` opcode; v8 and older modules are rejected by the decoder.
+`make_global_ref` opcode; v9 and older modules are rejected by the decoder.
 The concurrency extension appends `scope_enter`/`scope_exit`/`scope_track`
 and `select_begin`/`select_arm`/`select_run` opcodes and the spawn async flag
 to the same v9 encoding. The slices/pointers slice appends four type kinds
@@ -304,7 +304,7 @@ index, imm = 0; pops the global's declared scalar type). Both execute
 sequentially consistent atomic load/store on shared synchronized storage; the
 verifier checks the global index/type and operand stack type, and optimizer
 passes never reorder or leave unordered sibling copies of them. Error-value
-extensions append four opcodes to bytecode v9 without a further version bump: `throw` (operand = `Error` TypeId, imm = 0; pops an `Error`
+extensions append four opcodes to bytecode v10 without a further version bump: `throw` (operand = `Error` TypeId, imm = 0; pops an `Error`
 enum value and records it in the current thread's pending-exception state),
 `exc_check` (operand = byte offset of the function's exception epilogue, imm =
 0; branches there when the current thread has a pending exception and falls
@@ -314,7 +314,7 @@ the local for a catch binding), and `zero` (operand = TypeId, imm = 0; pushes a
 canonical zero value of that type, used only to keep the exceptional return
 stack well-typed before a function returns with a pending exception).
 First-class function values use type-definition kind `TY_FN` (base = return
-TypeId, field_types = parameter TypeIds) and append two opcodes in bytecode v9:
+TypeId, field_types = parameter TypeIds) and append two opcodes in bytecode v10:
 `make_closure` (operand = target function index, imm = `BC_CLOSURE_IMM(fn
 TypeId, ncap)`) and `call_fn` (operand = fn TypeId, imm = 0). `make_closure`
 pops `ncap` captured values (topmost last, matching the hidden lambda target's
@@ -374,14 +374,14 @@ values; hidden slots never appear in source syntax. The verifier validates:
 * decoder bounds/limits on arbitrary byte input (counts validated against
   remaining input, string/name limits, trailing-byte rejection).
 
-The disassembler format is `ir version 9 main=<m> nfuncs=<n> ntypes=<t> nstrings=<s> nglobals=<g>`, `type ...`,
+The disassembler format is `ir version 10 main=<m> nfuncs=<n> ntypes=<t> nstrings=<s> nglobals=<g>`, `type ...`,
 `string ...`, `global <i> type=<t> init=<bits>` (init bits of zero for runtime globals), `func ...`, `local ...`, and
 `%04u: <op> <operand> <imm> @<line>:<col>` lines; it is deterministic and used
 for goldens (`tests/golden/ir/`).
 
 ### CFG/SSA IR layer (`src/ir/cfg.c`)
 
-The typed bytecode remains the encoded/executable artifact and bytecode v9 is
+The typed bytecode remains the encoded/executable artifact and bytecode v10 is
 unchanged. `ir_cfg_build`, `ir_cfg_verify`, and `ir_cfg_format_module`
 construct, structurally verify, and deterministically dump a derived CFG/SSA
 view consumed by the optimizer and `--emit=cfg`:
@@ -423,7 +423,7 @@ view consumed by the optimizer and `--emit=cfg`:
   `ssa.available` is false and no SSA optimization runs (the CFG is still
   built and verified, and all runtime checks remain). This keeps compile time
   bounded and deterministic.
-* **Dump (`--emit=cfg`):** prints `cfg version 1 ir_version 9 main=<i>
+* **Dump (`--emit=cfg`):** prints `cfg version 1 ir_version 10 main=<i>
   nfuncs=<n>`, then per defined function `func <i> name=<name> flags=<f>
   nparams=<n> locals=<n> ret=<r> blocks=<b> loops=<l> ssa=<0|1> versions=<n>`,
   `ssa_entry slot=<s> v=<v> param=<0|1>` lines, `block <id> pc=<start>..<end>
@@ -962,7 +962,7 @@ removed on failure. Source/temp inputs remain bounded by §01.9 limits.
 
 ## §12.7 Debug information and source mapping
 
-Bytecode v9 instructions carry source line/column spans from lowering through
+Bytecode v10 instructions carry source line/column spans from lowering through
 verification, optimization, the VM, and the native emitter.
 
 * **Direct native backend:** emits no DWARF line tables; when trap-frame
@@ -1040,7 +1040,7 @@ model, TCB, and audit scope.
   `BC_ENUM_NEW`/`BC_JMP_IF_*`/`BC_RETURN_VALUE`, guarded `BC_CALL` drops with
   hidden `bool` locals, and v9 appended `make_closure`/`call_fn` for
   closures/indirect calls). Typed exceptions append
-  `throw`/`exc_check`/`exc_take`/`zero` (bytecode v9 remains, additive) with
+  `throw`/`exc_check`/`exc_take`/`zero` (bytecode v10 remains, additive) with
   inline cleanup handlers emitted during lowering and verified by the stack
   checker; functions containing exception or closure/indirect-call opcodes are
   excluded from optimizer rewrites (§12.3). Exported functions are ordinary

@@ -833,7 +833,7 @@ static void test_optimizer_and_emitter(void) {
     CHECK(bc_format_ir(&m, &ir1, &in1, &err));
     CHECK(bc_format_ir(&m, &ir2, &in2, &err));
     CHECK(in1 == in2 && memcmp(ir1, ir2, in1) == 0);
-    CHECK(strstr(ir1, "ir version 9") != NULL);
+    CHECK(strstr(ir1, "ir version 10") != NULL);
     free(c1);
     free(c2);
     free(ir1);

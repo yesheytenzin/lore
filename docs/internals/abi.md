@@ -178,7 +178,7 @@ unbuffered before exiting 101.
 ## Direct native backend ABI (x86-64 and ARM64 Linux)
 
 `--backend=native` emits SysV AMD64 or AAPCS64 machine code directly from the
-verified bytecode v9 module and links with system `ld`, the system CRT objects
+verified bytecode v10 module and links with system `ld`, the system CRT objects
 (`crt1.o`/`Scrt1.o`, `crti.o`, `crtn.o`), the dynamic linker, `libc`, and
 optional `libpthread`, without invoking a C compiler or LLVM. Parameter and
 return classification follows the C ABI for every Lore value. On x86-64, scalar

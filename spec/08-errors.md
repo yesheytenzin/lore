@@ -20,7 +20,7 @@ order:
    `build`, `lint`, and LSP accept any semantically valid mainless module as a
    library (§06.5).
 5. **Lower/encode/verify** to the typed module with its type table and
-   bytecode version 9 (internal errors `E0000`); for native builds, optimize
+   bytecode version 10 (internal errors `E0000`); for native builds, optimize
    (verified before/after passes) and emit C or direct x86-64/ARM64 machine code
    (`spec/runtime.md` §12).
 6. For **`lore run` (VM):** execute the bytecode VM. For **`lore build`** /

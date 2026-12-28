@@ -67,7 +67,7 @@ Helix, VS Code TextMate fallback, Zed, and Emacs) covering the current
 language surface.
 
 The implementation is a C11 compiler with the M1–M4 front end extended for M5,
-a typed bytecode v9 VM (`lore run`), a native C emitter compiled by the system
+a typed bytecode v10 VM (`lore run`), a native C emitter compiled by the system
 `cc` (`lore build`), an independent Python reference interpreter, a `librt`
 runtime shared by the VM and native code, a verifier module (`src/verify`),
 tool modules (`src/tools`), an in-repo stdlib written in Lore (`stdlib/`),
@@ -182,10 +182,10 @@ A program is compiled in-process as follows (normative details in §08.1,
    the first semantic error, report it and stop.
 5. **Lower** the typed AST to a typed module with its type table, global
    table, function names/flags, contract checks, source line/column spans, and
-   bytecode version 9 (including hidden global init/fini functions, concurrency scope/select/task opcodes, and the additive `BC_GLOBAL_TLS` global flag).
+   bytecode version 10 (including hidden global init/fini functions, concurrency scope/select/task opcodes, and the additive `BC_GLOBAL_TLS` global flag).
 6. **Verify** the module; run the cheap verified optimizer at `-O1` or above
    (default `-O2` for native builds, verifier around every pass).
-7. **Dev path (`lore run`):** encode the module to bytecode v9, decode it
+7. **Dev path (`lore run`):** encode the module to bytecode v10, decode it
    (bounds-checked), verify the decoded module, and execute it on the
    stack-based VM starting at `main`.
 8. **Native path (`lore build`, `lore run --release`):** emit deterministic
@@ -328,7 +328,7 @@ arbitrary cross-function or irreducible CFG jumps remain outside the language.
 | `spec/08-errors.md` | diagnostic rendering, streams, exit codes, traps, build/backend errors |
 | `spec/concurrency.md` | threads, generic channel/mutex/atomic payloads, orderings/fences, select, scoped threads, stackful work-stealing async/M:N tasks/timers, unchecked wait/wake and raw-pointer lock-free nodes, Send/Share marker impls, thread-local state/allocators, trap-in-thread policy (§10) |
 | `spec/ffi.md` | `extern "C"` declarations/exports, values, pointers, references, slices, `str`/C strings, callbacks, ownership helpers, `@repr(c)`, headers, and safety (§11) |
-| `spec/runtime.md` | native pipeline, bytecode v9, optimizer, librt ABI, layout, debug info, timing, security/gates (§12) |
+| `spec/runtime.md` | native pipeline, bytecode v10, optimizer, librt ABI, layout, debug info, timing, security/gates (§12) |
 | `spec/contracts.md` | contracts, runtime enforcement, verification obligations, solvers, waivers, cache, `lore verify` (§13) |
 | `spec/modules.md` | modules/imports, resolver search order, prelude auto-import, module limits (§14) |
 | `spec/packages.md` | `lore.toml`, `lore.lock`, resolution/vendor/offline, package commands, build cache (§15) |

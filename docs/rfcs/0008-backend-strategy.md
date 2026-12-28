@@ -11,7 +11,7 @@
 Lore's default development path is the verified bytecode VM (`lore run`), and
 its default release backend is the deterministic C11 emitter compiled by the
 host C compiler (`cc -O2`) with the `librt` runtime. The typed bytecode/module
-version 9 is the single semantic contract: it is verified before execution,
+version 10 is the single semantic contract: it is verified before execution,
 verified before/after every optimizer pass, and decoded with total bounds
 checks. Check elision is proof-backed only; unproven/forged elision is rejected
 by the verifier, and the VM keeps checked operations as defense in depth.
@@ -53,10 +53,10 @@ the invariants any optional backend must satisfy.
 Use the VM for fast checks/runs and the default native path for release:
 
 ```sh
-lore run prog.lore              # verified bytecode v9 on the dev VM
+lore run prog.lore              # verified bytecode v10 on the dev VM
 lore build prog.lore            # default release: deterministic C11 + cc -O2 + librt
 lore build prog.lore --emit=c   # inspect deterministic generated C (no cc)
-lore build prog.lore --emit=ir  # deterministic bytecode v9 disassembly
+lore build prog.lore --emit=ir  # deterministic bytecode v10 disassembly
 lore build prog.lore --emit=proof
 lore build prog.lore --backend=native    # direct x86-64 machine code + ld (no C compiler)
 lore build prog.lore --emit=obj          # deterministic ELF64 object preview
@@ -146,11 +146,11 @@ Normative rules: [`spec/runtime.md`](../../spec/runtime.md) §12.1–§12.10,
 [`docs/internals/abi.md`](../internals/abi.md), and
 [`docs/internals/backend-tiering.md`](../internals/backend-tiering.md).
 CLI options are in [`docs/reference/cli.md`](../reference/cli.md); bytecode
-version 9 and runtime ABI 7 are recorded in
+version 10 and runtime ABI 7 are recorded in
 [`spec/version.md`](../../spec/version.md) §V.1.
 
 1. **Pipeline and CLI.** `lore check` stops after semantic analysis. `lore
-   build` lowers the typed AST to the typed module/bytecode version 9, verifies
+   build` lowers the typed AST to the typed module/bytecode version 10, verifies
    it (`bc_verify`; failure is `E0000`), optimizes at level ≥1 (default `-O2`;
    `--release` implies `-O2`; verifier before and after every pass), emits
    plain deterministic C11 with `#include "rt.h"` and `_Static_assert` layout
@@ -175,7 +175,7 @@ version 9 and runtime ABI 7 are recorded in
    deterministic ELF64 object/textual section-symbol-relocation listing, and
    the single-file/package cache keys include the native backend identity
    without `$CC --version`.
-2. **Bytecode/IR and verifier.** Bytecode v9 uses magic `AGRM`, version `9`,
+2. **Bytecode/IR and verifier.** Bytecode v10 uses magic `AGRM`, version `10`,
    24-byte instruction records (`op`, operand, `imm`, line, col), function
    names/flags (`BC_FUNC_EXTERN`, `BC_FUNC_EXPORT`), and 14 builtin type
    descriptors plus user struct/enum/array/reference types. The verifier
@@ -184,7 +184,7 @@ version 9 and runtime ABI 7 are recorded in
    operand/imm ranges and opcode type rules, CFG stack-depth/type consistency,
    terminators/returns, `spawn` target/argument/Send shape, reference/`&mut`
    requirements, and module decode bounds/limits on arbitrary byte input
-   (trailing-byte rejection, string/name limits). Disassembly (`ir version 9
+   (trailing-byte rejection, string/name limits). Disassembly (`ir version 10
    ...`, `%04u: <op> <operand> <imm> @<line>:<col>`) is deterministic and
    golden-tested. The current IR is a verified stack-machine CFG (not SSA and
    without global analyses); moving to an SSA/CFG IR and adding range/flow/
@@ -280,7 +280,7 @@ version 9 and runtime ABI 7 are recorded in
    verified/optimized `BcModule` directly to baseline x86-64 (SSE2, SysV
    AMD64 ABI) machine code and an ELF64 relocatable object in C
    (`src/codegen/emit_native.c`, `src/codegen/native_x64.c`) without a host C
-   compiler, assembler, or LLVM. Every accepted bytecode v9 opcode is lowered:
+   compiler, assembler, or LLVM. Every accepted bytecode v10 opcode is lowered:
    checked/unchecked integer arithmetic and trap/overflow/division checks,
    floats with canonical NaN/division semantics, casts, aggregates/arrays/
    enum layouts and recursive boxes, strings/interpolation/format specs,
@@ -380,7 +380,7 @@ backends cannot bypass verified IR; no check is disabled for speed.
   unsupported-host diagnostics; `tests/conformance/runtime/native_backend_features.lore`
   exercises globals, contracts, slices, structs/drop, enums/match, exceptions,
   strings/interpolation, floats, and concurrency across VM/reference/C/native.
-* Verifier/optimizer/unit/fuzz: host unit tests cover bytecode v9 codec,
+* Verifier/optimizer/unit/fuzz: host unit tests cover bytecode v10 codec,
   verifier/analyzer/optimizer accounting and direct LLVM emitter
   determinism/opcode/split-unit coverage; `fuzz_bytecode_load` and
   `fuzz_verify_ir` fuzz decoding/verification; `tests/optimizer` fixtures

@@ -327,7 +327,7 @@ selected `-On` level (`-O0` shows unoptimized CFG/SSA; `-O2` shows the
 optimized CFG/SSA after SSA constant propagation/dead-store elimination).
 
 * **Identity:** `{"schema_version":1,"format":"lore-proof-certificate",
-  "compiler_version":"<version>","ir_version":9,"ir_sha256":"<hex>",
+  "compiler_version":"<version>","ir_version":10,"ir_sha256":"<hex>",
   "module":{"functions":N,"main_index":M},
   "optimization":{"opt_level":N,"check_elision":bool},"verified":true,...}`.
   For a mainless library build `M` is `4294967295` (`UINT32_MAX`).

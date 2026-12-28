@@ -669,7 +669,7 @@ def test_generic_handle_interfaces(td: pathlib.Path) -> None:
         (app / "build/release/artifacts/interfaces").glob("*.iface")))
     check("generic_handle_interface_types",
           "export fn msg_sum(chan[Msg], mutex[i64], atomic[i64]) -> i64"
-          in iface_txt and "\nir 9\n" in iface_txt, iface_txt[:300])
+          in iface_txt and "\nir 10\n" in iface_txt, iface_txt[:300])
     if r.returncode == 0:
         out = run([str(app / "build/release/main")])
         check("generic_handle_pkg_output", out.stdout == "9\n", out.stdout)

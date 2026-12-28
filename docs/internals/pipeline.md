@@ -1,7 +1,7 @@
 # Lore M5 compiler pipeline
 
 This page explains how an M5 `.lore` source file (or package) becomes observable
-program behavior: the stages, module boundaries, IR/bytecode v9, native C and
+program behavior: the stages, module boundaries, IR/bytecode v10, native C and
 direct machine-code backends, runtime, toolkit, and caching. The normative details live in
 [`spec/runtime.md`](../../spec/runtime.md) §12,
 [`spec/modules.md`](../../spec/modules.md) §14,
@@ -70,11 +70,11 @@ tables are built with `memchr` and a single exact allocation (retaining
 BOM/CRLF/trailing-newline positions). Phase 3 item 3 still tracks parser/lexer
 throughput, arena/interner churn, and generic body-clone/typecheck caching.
 
-## IR, optimizer, bytecode v9
+## IR, optimizer, bytecode v10
 
 ```text
 typed AST
-  [ir/lower]   → BcModule v9 (type table incl. Option/Result/Error/generic instances, slice/pointer kinds,
+  [ir/lower]   → BcModule v10 (type table incl. Option/Result/Error/generic instances, slice/pointer kinds,
                  globals table/flags/init-fini indices and array types, function name table,
                  module/block constants folded to literals, static/runtime globals,
                  line/column tables, contract check descriptors, extern decls,
@@ -95,8 +95,8 @@ typed AST
                  abstract stack, local/field indices, string/type refs, call
                  arity/type signatures, extern/contract shapes, exception
                  operands/handler stack consistency
-  [ir/bytecode] → deterministic encoder/decoder/disassembler (`AGRM`, v9);
-                 decode is bounds-checked/total; disassembly `ir version 9`
+  [ir/bytecode] → deterministic encoder/decoder/disassembler (`AGRM`, v10);
+                 decode is bounds-checked/total; disassembly `ir version 10`
 ```
 
 `lore check` stops after sema. `lore run` builds/verifies the module and runs
@@ -192,7 +192,7 @@ off Linux) and task waiters use per-channel task wait lists under `task_mu`;
 ## Tests and gates
 
 * `make unit` — host unit tests (including manifest/lock/SHA-256/LSP/frontend
-  helpers, bytecode v9, CFG/SSA structural validation and malformed-view
+  helpers, bytecode v10, CFG/SSA structural validation and malformed-view
   rejection, optimizer, solver).
 * `make spec-check` — feature/grammar/keyword/builtin/diagnostic/trap/warning
   budgets, docs anchors, deferred probes, docs-mode check.

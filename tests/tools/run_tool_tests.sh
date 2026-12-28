@@ -297,7 +297,7 @@ d = json.load(open(sys.argv[1]))
 assert d["schema_version"] == 1
 assert d["format"] == "lore-proof-certificate"
 assert d["compiler_version"] == open("VERSION").read().strip()
-assert d["ir_version"] == 9
+assert d["ir_version"] == 10
 sha = d["ir_sha256"]
 assert isinstance(sha, str) and len(sha) == 64
 assert all(c in "0123456789abcdef" for c in sha)
@@ -388,7 +388,7 @@ check_rc cfg-o2 0 "$LORE_BIN" build --emit=cfg -O2 --no-cache "$CFG_SRC"
 cp "$TMP/out" "$TMP/cfg_o2.txt"
 check_rc cfg-o2-repeat 0 "$LORE_BIN" build --emit=cfg -O2 --no-cache "$CFG_SRC"
 if cmp -s "$TMP/out" "$TMP/cfg_o2.txt"; then pass cfg-deterministic; else fail cfg-deterministic; fi
-if head -n 1 "$TMP/cfg_o2.txt" | grep -q '^cfg version 1 ir_version 9 ' && \
+if head -n 1 "$TMP/cfg_o2.txt" | grep -q '^cfg version 1 ir_version 10 ' && \
    grep -q 'phi slot=' "$TMP/cfg_o2.txt" && \
    grep -q 'loop header=' "$TMP/cfg_o2.txt" && \
    grep -q 'ssa_entry slot=' "$TMP/cfg_o2.txt"; then

@@ -15,7 +15,7 @@ under the existing design-review process.
 ## Current baseline
 
 Lore M5 plus the production-track additions has a working lexer/parser/sema
-pipeline, typed IR and verifier, bytecode v9 VM, native C backend (`cc -O2`),
+pipeline, typed IR and verifier, bytecode v10 VM, native C backend (`cc -O2`),
 runtime ABI 7, contracts and
 `lore verify`, deterministic formatting/linting/fix/LSP/tooling, source
 packages with lock/vendor/offline/cache plus per-package interfaces/artifacts,
