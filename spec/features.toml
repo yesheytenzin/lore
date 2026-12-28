@@ -164,3 +164,55 @@ tests = [
   "tests/ownership/err_view_escape.lore",
   "tests/ownership/err_uninit.lore",
 ]
+
+[[feature]]
+id = "compound-assignment"
+status = "accepted"
+spec = "spec/05-statements.md"
+section = "§05.3"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/compound_assignment.lore",
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_vm.c",
+]
+
+[[feature]]
+id = "effects-needs-clause"
+status = "accepted"
+spec = "spec/06-declarations.md"
+section = "§06.13"
+grammar = "grammar/grammar.ebnf"
+tests = ["tests/conformance/needs_clause.lore"]
+
+[[feature]]
+id = "traits-impl-parsing"
+status = "accepted"
+spec = "spec/06-declarations.md"
+section = "§06.8"
+grammar = "grammar/grammar.ebnf"
+tests = ["tests/conformance/impl_trait.lore"]
+
+[[feature]]
+id = "module-const-global-vm"
+status = "accepted"
+spec = "spec/06-declarations.md"
+section = "§06.7"
+grammar = "grammar/grammar.ebnf"
+tests = ["tests/unit/test_vm.c"]
+
+[[feature]]
+id = "differential-parity-harness"
+status = "accepted"
+spec = "spec/runtime.md"
+section = "§12.1"
+grammar = "grammar/grammar.ebnf"
+tests = ["tests/differential/run_diff.py"]
+
+[[feature]]
+id = "frontend-fuzz-harness"
+status = "accepted"
+spec = "spec/08-errors.md"
+section = "§08.1"
+grammar = "grammar/grammar.ebnf"
+tests = ["tests/fuzz/run_fuzz.py"]
