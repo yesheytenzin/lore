@@ -182,6 +182,9 @@ typedef struct TypeVec {
 #define SEMA_MOVED_WHOLE (1u << 16)
 #define BORROW_OWNER_PENDING UINT32_MAX
 #define BORROW_SUSPENDED (UINT32_MAX - 1u) /* target of a lifted borrow */
+/* High bit of a synthetic borrow-slot id identifying a module global (index
+ * in the low bits), disjoint from local slots. */
+#define SEMA_GLOBAL_BORROW_BIT UINT32_C(0x80000000)
 
 typedef struct U8Vec {
     uint8_t *items;
@@ -220,7 +223,7 @@ typedef struct BorrowRec {
 } BorrowRec;
 
 #define SEMA_DEFER_PATH_MAX 64u
-#define SEMA_MOVE_PATH_MAX 32u
+#define SEMA_MOVE_PATH_MAX 64u
 
 /* One segment of a place path observed by a checked defer body.
  * Field segments name a struct field; index segments name a fixed-array
@@ -1356,12 +1359,6 @@ static bool type_is_ref_mut_id(const Sema *s, TypeId id) {
 static bool type_is_slice_id(const Sema *s, TypeId id) {
     TypeKind k = type_kind(s, id);
     return k == TY_SLICE_SHARED || k == TY_SLICE_MUT;
-}
-
-/* Element kinds currently representable in a slice view. */
-static bool type_is_slice_elem_kind(TypeKind k) {
-    return typekind_is_copy_scalar(k) || k == TY_CHAN || k == TY_MUTEX ||
-           k == TY_ATOMIC;
 }
 
 static bool type_is_slice_mut_id(const Sema *s, TypeId id) {
@@ -8449,7 +8446,7 @@ static void release_scrutinee_borrows(Sema *s, uint32_t slot) {
 }
 
 static uint32_t global_borrow_slot(uint32_t index) {
-    return UINT32_C(0x80000000) | index;
+    return SEMA_GLOBAL_BORROW_BIT | index;
 }
 
 typedef struct RefOrigin {
@@ -9901,15 +9898,28 @@ static FieldPathStatus field_chain_path(Sema *s, const Expr *e,
             return FIELD_PATH_BAD_STRUCT;
         }
         if (len >= SEMA_MOVE_PATH_MAX) {
-            /* Keep the prefix as a conservative moved subtree. */
-            *out_len = (uint8_t)len;
-            return FIELD_PATH_OK;
+            return FIELD_PATH_TOO_DEEP;
         }
         fields[len++] = idx;
         cur_ty = sd->fields[idx].type.resolved;
     }
     *out_len = (uint8_t)len;
     return FIELD_PATH_OK;
+}
+
+/* A too-deep field path cannot be tracked precisely; conservatively treat it
+ * as overlapping any moved part of the root slot instead of skipping the
+ * moved-state check. */
+static bool field_path_overlaps_moved(const Sema *s, FieldPathStatus st,
+                                      uint32_t slot, const uint32_t *fields,
+                                      uint8_t len) {
+    if (st == FIELD_PATH_OK) {
+        return moved_path_is_moved(s, slot, fields, len);
+    }
+    if (st == FIELD_PATH_TOO_DEEP) {
+        return moved_slot_moved(s, slot);
+    }
+    return false;
 }
 
 static void moved_fields_to_segs(const uint32_t *fields, uint8_t len,
@@ -13229,10 +13239,11 @@ static bool synth_field(Sema *s, Expr *e, SType *out) {
                 uint8_t plen = 0;
                 size_t root_off = 0;
                 size_t through_off = 0;
-                if (field_chain_path(s, e, &pslot, &prty, pfields, &plen,
-                                     &root_off, &through_off) ==
-                        FIELD_PATH_OK &&
-                    moved_path_is_moved(s, pslot, pfields, plen)) {
+                FieldPathStatus fst = field_chain_path(
+                    s, e, &pslot, &prty, pfields, &plen, &root_off,
+                    &through_off);
+                if (field_path_overlaps_moved(s, fst, pslot, pfields,
+                                              plen)) {
                     diag_set(s->diag, E0401, e->span.offset, NULL);
                     return false;
                 }
@@ -13547,10 +13558,11 @@ static bool resolve_borrow_path_ext(Sema *s, Expr *p, bool is_mut, size_t amp,
                 uint8_t plen = 0;
                 size_t root_off = 0;
                 size_t through_off = 0;
-                if (field_chain_path(s, p, &pslot, &prty, pfields, &plen,
-                                     &root_off, &through_off) ==
-                        FIELD_PATH_OK &&
-                    moved_path_is_moved(s, pslot, pfields, plen)) {
+                FieldPathStatus fst = field_chain_path(
+                    s, p, &pslot, &prty, pfields, &plen, &root_off,
+                    &through_off);
+                if (field_path_overlaps_moved(s, fst, pslot, pfields,
+                                              plen)) {
                     diag_set(s->diag, E0401, p->span.offset, NULL);
                     return false;
                 }
@@ -13757,7 +13769,7 @@ static bool resolve_vec_slice_base(Sema *s, Expr *base, bool is_mut,
             return false;
         }
         if (info.root_is_global && root != UINT32_MAX) {
-            uint32_t gidx = root & ~UINT32_C(0x80000000);
+            uint32_t gidx = root & ~SEMA_GLOBAL_BORROW_BIT;
             size_t gi;
             GlobalDecl *gd = NULL;
             for (gi = 0; gi < s->prog->nglobals; gi++) {
@@ -14301,56 +14313,6 @@ static bool synth_borrow(Sema *s, Expr *e, SType *out) {
     }
     base_var->local_slot = slot;
     set_real(base_var, ty);
-    if (ranged && op != NULL && op->kind == EX_SLICE) {
-        VecSliceInfo vi;
-        if (vec_slice_info(s, ty, &vi)) {
-            if (vi.base_is_ref && e->u.borrow.is_mut &&
-                type_kind(s, ty) == TY_REF_SHARED) {
-                diag_set(s->diag, E0404, e->u.borrow.amp_offset,
-                         "cannot mutably borrow through a shared reference");
-                return false;
-            }
-            if (!vi.base_is_ref && moved_slot_moved(s, slot)) {
-                diag_set(s->diag, E0401, base_var->u.var.name.offset, NULL);
-                return false;
-            }
-            if (e->u.borrow.is_mut) {
-                if (has_borrow_any(s, slot)) {
-                    diag_set(s->diag, E0402, e->u.borrow.amp_offset, NULL);
-                    return false;
-                }
-            } else if (has_mut_borrow(s, slot)) {
-                diag_set(s->diag, E0402, e->u.borrow.amp_offset, NULL);
-                return false;
-            }
-            (void)add_borrow(s, slot, e->u.borrow.is_mut, false);
-            borrow_set_offset(s, e->u.borrow.amp_offset);
-            if (!type_is_slice_elem_kind(type_kind(s, vi.elem))) {
-                diag_set(s->diag, E0343, base_var->span.offset,
-                         "slice element type must be a Copy scalar, str, or handle");
-                return false;
-            }
-            if (op->u.slice.lo != NULL &&
-                !check_expr(s, op->u.slice.lo, TID_I64, E0344, SIZE_MAX)) {
-                return false;
-            }
-            if (op->u.slice.hi != NULL &&
-                !check_expr(s, op->u.slice.hi, TID_I64, E0344, SIZE_MAX)) {
-                return false;
-            }
-            result_ty = intern_slice(s, vi.elem, e->u.borrow.is_mut);
-            op->slice_from_vec = true;
-            op->array_type = (uint32_t)vi.vec_type;
-            op->local_slot = slot;
-            op->u.slice.data_field = vi.data_field;
-            op->u.slice.len_field = vi.len_field;
-            op->u.slice.vec_type = (uint32_t)vi.vec_type;
-            set_real(op, result_ty);
-            set_real(e, result_ty);
-            *out = make_real(result_ty);
-            return true;
-        }
-    }
     if (type_is_ref_like_id(s, ty)) {
         diag_set(s->diag, E0405, e->u.borrow.amp_offset, NULL);
         return false;

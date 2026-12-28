@@ -368,6 +368,7 @@ static uint32_t place_global_root(Analyzer *a, uint32_t gi) {
 static uint32_t place_hash_slot(const PlaceNode *n) {
     uint32_t h = (uint32_t)n->kind * UINT32_C(374761393) ^
                  n->parent * UINT32_C(2654435761) ^
+                 n->root_id * UINT32_C(668265263) ^
                  n->struct_id * UINT32_C(2246822519) ^
                  n->field * UINT32_C(3266489917);
     return h & (ANALYZE_PLACE_HASH - 1u);
