@@ -5,8 +5,13 @@ Checks:
   1. Required files exist (VERSION, spec/, grammar, features, budgets).
   2. spec/diagnostics.md defines unique codes E####/R####/W####; [current]
      counts in budgets.toml match the registry exactly and stay <= [caps].
-  3. Draft grammar productions stay <= caps.grammar_productions (skeleton
-     counts as not-yet-frozen implemented surface = 0).
+     Keyword, builtin, prelude-item, and grammar production counts are derived
+     from their source-of-truth tables/files (lexer.c, ir.c, stdlib/prelude.lore,
+     grammar.ebnf) and must match [current] and stay <= [caps].
+  3. grammar/grammar.ebnf is machine-validated as EBNF: well-formed balanced
+     productions, no duplicate/undefined/unreachable productions, terminals
+     agree with the lexer keyword/punctuation set, and every lexer keyword is
+     wired into both grammar and parser.
   4. spec/features.toml: every feature has an allowed status and references
      existing spec/grammar/test files (and sections exist in the spec file).
   5. Every diagnostic code in the registry is exercised by at least one
@@ -42,7 +47,12 @@ DIRECTIVE_RE = re.compile(
     r"//\s*(expect-error|expect-trap|expect-lint)\s*:\s*([ERW]\d{4})\b")
 ANY_DIRECTIVE_RE = re.compile(
     r"//\s*expect(?:-exit)?\s*:|//\s*expect-(?:error|trap|lint)\s*:")
-PROD_RE = re.compile(r"^([a-z_][a-z0-9_]*)\s*=")
+EBNF_TOKEN_RE = re.compile(
+    r'\s*(?:(?P<string>"[^"\\]*(?:\\.[^"\\]*)*")'
+    r'|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)'
+    r'|(?P<op>[=;,\|{}\[\]()?*+]))')
+TOKEN_CLASSES = {"IDENT", "INT", "FLOAT", "STRING"}
+CONTEXTUAL_KEYWORDS = {"needs", "requires", "ensures", "invariant", "decreases"}
 
 
 def read_text(path: str) -> str:
@@ -58,6 +68,204 @@ def section_exists(text: str, section: str) -> bool:
   if section == "diagnostics":
     return "diagnostics" in text.lower()
   return section in text
+
+
+def lexer_keywords_and_punctuation(lexer_text: str) -> tuple[set[str], set[str]]:
+  m = re.search(r"kKeywords\[\]\s*=\s*\{(.*?)\};", lexer_text, re.S)
+  keywords = set(re.findall(r'\{"([a-z0-9_]+)"\s*,', m.group(1))) if m else set()
+  punct: set[str] = set()
+  two = re.search(r"two_char_kind\([^)]*\)\s*\{(.*?)\n\}",
+                  lexer_text, re.S)
+  if two:
+    for a, b in re.findall(
+        r"a\s*==\s*'(.?)'\s*&&\s*b\s*==\s*'(.?)'", two.group(1)):
+      punct.add(a + b)
+  one = re.search(r"one_char_kind\([^)]*\)\s*\{(.*?)\n\}",
+                  lexer_text, re.S)
+  if one:
+    punct.update(re.findall(r"case\s+'(.?)'\s*:", one.group(1)))
+  return keywords, punct
+
+
+def tokenize_ebnf(text: str, errors: list[str]) -> list[tuple[str, str, int]]:
+  tokens: list[tuple[str, str, int]] = []
+  i = 0
+  while i < len(text):
+    m = EBNF_TOKEN_RE.match(text, i)
+    if not m:
+      if not text[i:].strip():
+        break
+      line = text.count("\n", 0, i) + 1
+      fail(errors, f"grammar.ebnf:{line}: unexpected character {text[i]!r}")
+      return tokens
+    line = text.count("\n", 0, m.start()) + 1
+    if m.group("string") is not None:
+      raw = m.group("string")
+      tokens.append(("string", raw[1:-1], line))
+    elif m.group("ident") is not None:
+      tokens.append(("ident", m.group("ident"), line))
+    else:
+      tokens.append(("op", m.group("op"), line))
+    i = m.end()
+  return tokens
+
+
+def parse_grammar(text: str, errors: list[str]) -> tuple[
+    dict[str, list[tuple[str, str, int]]], list[str]]:
+  clean = re.sub(r"\(\*.*?\*\)", " ", text, flags=re.S)
+  clean = re.sub(r"(?m)^\s*%.*$", "", clean)
+  tokens = tokenize_ebnf(clean, errors)
+  productions: dict[str, list[tuple[str, str, int]]] = {}
+  order: list[str] = []
+  i = 0
+  while i < len(tokens):
+    kind, val, line = tokens[i]
+    if kind != "ident":
+      fail(errors, f"grammar.ebnf:{line}: expected production name, "
+                   f"found {val!r}")
+      break
+    name = val
+    i += 1
+    if i >= len(tokens) or tokens[i][:2] != ("op", "="):
+      fail(errors, f"grammar.ebnf:{line}: expected '=' after production "
+                   f"'{name}'")
+      break
+    i += 1
+    rhs: list[tuple[str, str, int]] = []
+    depth = 0
+    terminated = False
+    while i < len(tokens):
+      k, v, ln = tokens[i]
+      if k == "op" and v in "([{":
+        depth += 1
+      elif k == "op" and v in ")]}":
+        depth -= 1
+        if depth < 0:
+          fail(errors, f"grammar.ebnf:{ln}: unbalanced '{v}' in '{name}'")
+          depth = 0
+      if k == "op" and v == ";" and depth == 0:
+        i += 1
+        terminated = True
+        break
+      rhs.append(tokens[i])
+      i += 1
+    if not terminated:
+      fail(errors, f"grammar.ebnf:{line}: production '{name}' is missing "
+                   f"terminating ';'")
+    if depth != 0:
+      fail(errors, f"grammar.ebnf:{line}: unbalanced delimiters in "
+                   f"production '{name}'")
+    if not rhs:
+      fail(errors, f"grammar.ebnf:{line}: production '{name}' has an empty "
+                   f"right-hand side")
+    if name in productions:
+      fail(errors, f"grammar.ebnf:{line}: duplicate production '{name}'")
+    else:
+      order.append(name)
+    productions[name] = rhs
+  return productions, order
+
+
+def validate_grammar(productions: dict[str, list[tuple[str, str, int]]],
+                     order: list[str], lexer_keywords: set[str],
+                     lexer_punct: set[str], parser_text: str | None,
+                     errors: list[str]) -> None:
+  refs: set[str] = set()
+  quoted: set[str] = set()
+  token_classes: set[str] = set()
+  for name in order:
+    rhs = productions[name]
+    stack: list[tuple[str, int]] = []
+    prev: tuple[str, str] | None = None
+    for kind, val, line in rhs:
+      if kind == "op":
+        if val in "([{":
+          stack.append((val, line))
+        elif val in ")]}":
+          pairs = {")": "(", "]": "[", "}": "{"}
+          if not stack or stack[-1][0] != pairs[val]:
+            fail(errors, f"grammar.ebnf:{line}: mismatched '{val}' in '{name}'")
+          else:
+            stack.pop()
+        if val in ",|":
+          if prev is None or (prev[0] == "op" and prev[1] in ",|([{"):
+            fail(errors, f"grammar.ebnf:{line}: empty alternative in '{name}'")
+        elif val in ")]}":
+          if prev is None or (prev[0] == "op" and prev[1] in ",|(["):
+            fail(errors, f"grammar.ebnf:{line}: empty group in '{name}'")
+        elif val in "?*+":
+          if prev is None or (prev[0] == "op" and
+                              prev[1] in ",|?*+([{"):
+            fail(errors, f"grammar.ebnf:{line}: quantifier without operand "
+                         f"in '{name}'")
+        elif val not in "([{":
+          fail(errors, f"grammar.ebnf:{line}: unexpected '{val}' in "
+                       f"production '{name}'")
+      elif kind == "ident":
+        if val[0].isupper():
+          token_classes.add(val)
+        else:
+          refs.add(val)
+      elif kind == "string":
+        quoted.add(val)
+      prev = (kind, val)
+    if stack:
+      ln = stack[-1][1]
+      fail(errors, f"grammar.ebnf:{ln}: unclosed delimiter in '{name}'")
+    if prev is not None and prev[0] == "op" and prev[1] in ",|":
+      fail(errors, f"grammar.ebnf:{name}: trailing '{prev[1]}'")
+
+  if "file" not in productions:
+    fail(errors, "grammar.ebnf: start production 'file' is missing")
+  else:
+    reachable = {"file"}
+    todo = ["file"]
+    while todo:
+      cur = todo.pop()
+      for kind, val, _ in productions.get(cur, []):
+        if kind == "ident" and val and val[0].islower() and \
+            val not in reachable:
+          reachable.add(val)
+          todo.append(val)
+    for name in order:
+      if name not in reachable:
+        fail(errors, f"grammar.ebnf: production '{name}' is unreachable "
+                     f"from 'file'")
+
+  for ref in sorted(refs - set(productions)):
+    fail(errors, f"grammar.ebnf: undefined production reference '{ref}'")
+  for tok in sorted(token_classes - TOKEN_CLASSES):
+    fail(errors, f"grammar.ebnf: unknown token class '{tok}'")
+
+  grammar_keywords = {s for s in quoted
+                      if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", s)}
+  for s in sorted(quoted):
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", s):
+      if s not in lexer_keywords and s not in CONTEXTUAL_KEYWORDS:
+        fail(errors, f'grammar.ebnf: keyword terminal "{s}" is not a '
+                     f"recognized keyword or contextual identifier")
+    elif s == "_":
+      continue
+    elif lexer_punct and s not in lexer_punct:
+      fail(errors, f'grammar.ebnf: terminal "{s}" is not a lexer token')
+  for kw in sorted(lexer_keywords - grammar_keywords):
+    fail(errors, f"grammar.ebnf: lexer keyword '{kw}' has no grammar "
+                 f"terminal")
+
+  if parser_text is not None:
+    parser_keywords = {
+        m.lower() for m in re.findall(r"LANG_TOK_KW_([A-Z0-9_]+)",
+                                      parser_text)}
+    for kw in sorted(lexer_keywords - parser_keywords):
+      fail(errors, f"parser.c: lexer keyword '{kw}' is not handled by the "
+                   f"parser")
+    for kw in sorted(parser_keywords - lexer_keywords):
+      fail(errors, f"parser.c: references keyword '{kw}' missing from lexer")
+    for kw in sorted((grammar_keywords - lexer_keywords) &
+                     CONTEXTUAL_KEYWORDS):
+      if f'"{kw}"' not in parser_text:
+        fail(errors, f"parser.c: contextual keyword '{kw}' from grammar is "
+                     f"not handled by the parser")
 
 
 def main(argv: list[str]) -> int:
@@ -103,18 +311,56 @@ def main(argv: list[str]) -> int:
 
   lexer_path = os.path.join(root, "src/frontend/lexer.c")
   keyword_count = 0
+  lexer_keywords: set[str] = set()
+  lexer_punct: set[str] = set()
   if os.path.isfile(lexer_path):
-    lexer_text = read_text(lexer_path)
-    m = re.search(r"kKeywords\[\]\s*=\s*\{(.*?)\};", lexer_text, re.S)
+    lexer_keywords, lexer_punct = lexer_keywords_and_punctuation(
+        read_text(lexer_path))
+    keyword_count = len(lexer_keywords)
+
+  parser_path = os.path.join(root, "src/frontend/parser.c")
+  parser_text = read_text(parser_path) if os.path.isfile(parser_path) else None
+
+  # Builtins: count entries in the canonical IR builtin table.
+  builtin_count = 0
+  ir_path = os.path.join(root, "src/ir/ir.c")
+  if os.path.isfile(ir_path):
+    ir_text = read_text(ir_path)
+    m = re.search(r"k_builtins\[LIR_B_COUNT\]\s*=\s*\{(.*?)\};",
+                  ir_text, re.S)
     if m:
-      keyword_count = len(re.findall(r'\{"[a-z0-9_]+"\s*,', m.group(1)))
+      builtin_count = len(re.findall(
+          r'\{\s*"[A-Za-z0-9_]+"\s*,', m.group(1)))
+
+  # Prelude items: top-level public declarations in stdlib/prelude.lore.
+  prelude_count = 0
+  prelude_path = os.path.join(root, "stdlib/prelude.lore")
+  if os.path.isfile(prelude_path):
+    prelude_text = re.sub(r"/\*.*?\*/", " ", read_text(prelude_path),
+                          flags=re.S)
+    prelude_text = re.sub(r"//[^\n]*", "", prelude_text)
+    prelude_count = len(re.findall(
+        r"(?m)^\s*pub\s+(?:fn|struct|enum|trait|type|const|global|extern|"
+        r"drop|test)\b", prelude_text))
+
+  # ---- grammar -----------------------------------------------------------
+  grammar_rel = "grammar/grammar.ebnf"
+  grammar_text = read_text(os.path.join(root, grammar_rel))
+  grammar_productions, grammar_order = parse_grammar(grammar_text, errors)
+  validate_grammar(grammar_productions, grammar_order, lexer_keywords,
+                   lexer_punct, parser_text, errors)
+  draft_productions = len(grammar_productions)
+  if draft_productions == 0:
+    fail(errors, "grammar.ebnf defines no productions")
+
   computed = {
       "compile_diagnostics": sum(1 for c in codes if c.startswith("E")),
       "runtime_traps": sum(1 for c in codes if c.startswith("R")),
       "lint_warnings": sum(1 for c in codes if c.startswith("W")),
       "keywords": keyword_count,
-      "builtins": 0,
-      "prelude_items": 0,
+      "builtins": builtin_count,
+      "prelude_items": prelude_count,
+      "grammar_productions": draft_productions,
   }
 
   for key, cap in caps.items():
@@ -134,25 +380,6 @@ def main(argv: list[str]) -> int:
   for key, val in computed.items():
     if val > caps.get(key, 0):
       fail(errors, f"computed {key}={val} exceeds caps.{key}={caps.get(key)}")
-
-  # ---- grammar -----------------------------------------------------------
-  grammar_rel = "grammar/grammar.ebnf"
-  grammar_text = read_text(os.path.join(root, grammar_rel))
-  draft_productions = 0
-  for line in grammar_text.splitlines():
-    s = line.strip()
-    if not s or s.startswith("%") or s.startswith("(*"):
-      continue
-    if PROD_RE.match(line):
-      draft_productions += 1
-  if draft_productions == 0:
-    fail(errors, "grammar.ebnf defines no productions")
-  if draft_productions > caps.get("grammar_productions", 0):
-    fail(errors, f"grammar has {draft_productions} draft productions, "
-                 f"exceeds caps.grammar_productions={caps.get('grammar_productions')}")
-  if current.get("grammar_productions", 0) != 0:
-    fail(errors, "scaffold expects budgets.current.grammar_productions = 0 "
-                 "(no frozen/implemented grammar yet)")
 
   # ---- features matrix ---------------------------------------------------
   with open(os.path.join(root, "spec/features.toml"), "rb") as fh:

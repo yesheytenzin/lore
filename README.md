@@ -14,7 +14,7 @@ documented honestly in the Status section.
   spec/                    normative spec: 00-08 + concurrency, ffi, runtime,
                            contracts, modules, packages, tooling, stdlib,
                            bootstrap, diagnostics, features, budgets, version
-  grammar/grammar.ebnf     draft grammar (54 productions, cap 110)
+  grammar/grammar.ebnf     draft grammar (57 productions, cap 110)
   src/
     main.c                 CLI dispatcher
     frontend/              lexer, arena AST, recursive-descent parser, minimal

@@ -14,12 +14,12 @@ prelude_items = 30
 
 [current]
 keywords = 35
-grammar_productions = 0
-builtins = 0
+grammar_productions = 57
+builtins = 12
 compile_diagnostics = 15
 runtime_traps = 3
 lint_warnings = 1
-prelude_items = 0
+prelude_items = 10
 
 # Compile-time targets. All are gates in CI on the committed corpora.
 [compile.targets]

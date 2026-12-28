@@ -1,15 +1,17 @@
-(* Lang grammar — skeleton, frozen in Phase 1.
+(* Lang grammar — frozen in Phase 1.
    Authoritative syntax; spec/02-grammar.md MUST agree with this file.
-   Not yet machine-validated against a parser (no parser in the scaffold). *)
+   Machine-validated by spec-check against lexer/parser terminals,
+   references, reachability, and the production budget. *)
 
 file            = { import } , { item } ;
 
 import          = "import" , path , ";" ;
 path            = IDENT , { "::" , IDENT } ;
 
-item            = [ "pub" ] , ( fn_decl | struct_decl | enum_decl
-                | trait_decl | impl_decl | type_decl | const_decl
-                | global_decl | extern_decl | drop_decl | test_decl ) ;
+item            = [ "pub" ] , [ "linear" | "copy" ] , ( fn_decl
+                | struct_decl | enum_decl | trait_decl | impl_decl
+                | type_decl | const_decl | global_decl | extern_decl
+                | drop_decl | test_decl ) ;
 
 fn_decl         = "fn" , IDENT , [ generics ] , "(" , [ params ] , ")"
                 , [ "->" , type ] , [ needs_clause ] , [ contract ] , block ;
@@ -49,7 +51,8 @@ extern_decl     = "extern" , STRING , "fn" , IDENT , "(" , [ params ] , ")"
 drop_decl       = "drop" , type , block ;
 test_decl       = "test" , STRING , [ "(" , params , ")" ] , block ;
 
-type            = [ "view" , [ "mut" ] ] , base_type , { type_suffix } ;
+type            = { "linear" | "copy" } , [ "view" , [ "mut" ] ]
+                , base_type , { type_suffix } ;
 base_type       = IDENT (* includes prelude primitive type names:
                   void, bool, str, i8..i64, u8..u64, isize, usize, f32, f64 *)
                 | "fn" , "(" , [ type_list ] , ")" , [ "->" , type ] ;
@@ -78,15 +81,16 @@ loop_stmt       = "loop" , block ;
 match_stmt      = "match" , expr , "{" , { match_arm } , "}" ;
 match_arm       = pattern , [ "if" , expr ] , "=>" , ( block | expr ) , [ "," ] ;
 pattern         = "_" | IDENT | path | literal ;
+literal         = INT | FLOAT | STRING | "true" | "false" ;
 
-expr            = unary , { binary_op , unary } ;
+expr            = cast , { binary_op , cast } ;
 unary           = [ unary_op ] , postfix ;
 postfix         = primary , { call_args | index | "." , IDENT } ;
 cast            = unary , { "as" , type } ;
 call_args       = "(" , [ expr , { "," , expr } ] , ")" ;
 index           = "[" , expr , "]" ;
-primary         = INT | FLOAT | STRING | "true" | "false" | IDENT
-                | path | "(" , expr , ")" | "{" , expr , "}" | block ;
+primary         = literal | IDENT | path | "(" , expr , ")"
+                | "{" , expr , "}" | block ;
 
 binary_op       = "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^"
                 | "<<" | ">>" | "==" | "!=" | "<" | "<=" | ">" | ">="
