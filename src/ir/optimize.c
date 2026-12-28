@@ -100,15 +100,23 @@ static bool is_exception_op(BcOp op) {
     return op == BC_THROW || op == BC_EXC_CHECK || op == BC_EXC_TAKE;
 }
 
-/* Exception-capable functions are left for the verifier/backend unchanged:
- * stack resets at handlers and unwind cleanup paths are not modeled by the
- * scalar optimizer. */
-static bool fn_has_exception_ops(const BcFunction *fn) {
+/* Operations whose runtime exception/trap behavior the scalar optimizer does
+ * not model: typed exceptions (with stack resets and unwind cleanup paths),
+ * checked narrowing casts, and the 8-bit helper opcodes (which carry implicit
+ * range/shift traps). Functions containing any of them are left for the
+ * verifier/backend unchanged. */
+static bool op_guards_optimizer(BcOp op, uint64_t imm) {
+    return is_exception_op(op) ||
+           op == BC_PUSH_I8 || op == BC_PUSH_U8 ||
+           op == BC_CHK_SHIFT8 || op == BC_I8_MOD ||
+           (op == BC_CAST && imm != 0);
+}
+
+static bool fn_has_guarded_ops(const BcFunction *fn) {
     uint32_t i;
     for (i = 0; i < fn->code_len; i++) {
-        BcOp op = (BcOp)fn->code[i].op;
-        if (is_exception_op(op) ||
-            (op == BC_CAST && fn->code[i].imm != 0)) {
+        if (op_guards_optimizer((BcOp)fn->code[i].op,
+                                fn->code[i].imm)) {
             return true;
         }
     }
@@ -129,7 +137,7 @@ static bool pass_dce(const BcModule *mod, BcFunction *fn, OptStats *stats,
     (void)mod;
     (void)stats;
     (void)err;
-    if (fn_has_exception_ops(fn)) {
+    if (fn_has_guarded_ops(fn)) {
         return true;
     }
     reach = (uint8_t *)calloc(n == 0 ? 1u : n, 1u);
@@ -955,7 +963,7 @@ static bool pass_peephole(BcModule *mod, BcFunction *fn, bool check_elision,
     (void)check_elision;
     (void)stats;
     (void)err;
-    if (fn_has_exception_ops(fn)) {
+    if (fn_has_guarded_ops(fn)) {
         return true;
     }
     target = (uint8_t *)calloc(n == 0 ? 1u : n, 1u);
@@ -1473,11 +1481,10 @@ static bool fn_can_be_inlined(const BcFunction *fn) {
     uint32_t i;
     for (i = 0; i < fn->code_len; i++) {
         BcOp op = (BcOp)fn->code[i].op;
-        if (is_exception_op(op) || op == BC_SCOPE_ENTER ||
-            op == BC_SCOPE_EXIT || op == BC_SCOPE_TRACK ||
-            op == BC_SELECT_BEGIN || op == BC_SELECT_ARM ||
-            op == BC_SELECT_RUN ||
-            (op == BC_CAST && fn->code[i].imm != 0)) {
+        if (op_guards_optimizer(op, fn->code[i].imm) ||
+            op == BC_SCOPE_ENTER || op == BC_SCOPE_EXIT ||
+            op == BC_SCOPE_TRACK || op == BC_SELECT_BEGIN ||
+            op == BC_SELECT_ARM || op == BC_SELECT_RUN) {
             return false;
         }
     }
@@ -1731,7 +1738,7 @@ static bool pass_local_copy(const BcModule *mod, BcFunction *fn,
     (void)mod;
     (void)stats;
     (void)err;
-    if (fn_has_exception_ops(fn)) {
+    if (fn_has_guarded_ops(fn)) {
         return true;
     }
     target = (uint8_t *)calloc(n == 0 ? 1u : n, 1u);
@@ -2100,7 +2107,7 @@ static bool pass_ssa_cfg(const BcModule *mod, BcFunction *fn,
         err = &dummy;
     }
     *err = NULL;
-    if (fn_has_exception_ops(fn)) {
+    if (fn_has_guarded_ops(fn)) {
         return true;
     }
     if (!ir_cfg_build(mod, fn, &cfg, &ssa, err)) {
@@ -2656,7 +2663,7 @@ static bool pass_ssa_gvn(const BcModule *mod, BcFunction *fn,
     memset(&ssa, 0, sizeof(ssa));
     memset(&out, 0, sizeof(out));
     *out_changed = false;
-    if (fn_has_exception_ops(fn)) {
+    if (fn_has_guarded_ops(fn)) {
         return true;
     }
     if (!ir_cfg_build(mod, fn, &cfg, &ssa, err)) {
@@ -2963,7 +2970,8 @@ static bool pass_licm(const BcModule *mod, BcFunction *fn,
     memset(&ssa, 0, sizeof(ssa));
     memset(&out, 0, sizeof(out));
     *out_changed = false;
-    if (fn_has_exception_ops(fn) || fn->local_count >= IR_SSA_MAX_LOCALS) {
+    if (fn_has_guarded_ops(fn) ||
+        fn->local_count >= IR_SSA_MAX_LOCALS) {
         return true;
     }
     if (!ir_cfg_build(mod, fn, &cfg, &ssa, err)) {
@@ -3313,7 +3321,7 @@ static bool pass_sroa(const BcModule *mod, BcFunction *fn,
     memset(&ssa, 0, sizeof(ssa));
     memset(&out, 0, sizeof(out));
     *out_changed = false;
-    if (fn_has_exception_ops(fn) || nl == 0u || n == 0u ||
+    if (fn_has_guarded_ops(fn) || nl == 0u || n == 0u ||
         nl >= IR_SSA_MAX_LOCALS) {
         return true;
     }
@@ -3760,7 +3768,7 @@ static bool pass_check_elision(const BcModule *mod, BcFunction *fn,
     uint32_t pc;
     bool changed = false;
     *out_changed = false;
-    if (fn_has_exception_ops(fn)) {
+    if (fn_has_guarded_ops(fn)) {
         return true;
     }
     if (!bc_analyze_checks(mod, fn, &flags, err)) {

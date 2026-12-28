@@ -22,10 +22,11 @@ module:
 3. **Small-function inlining:** up to three module rounds. Direct `BC_CALL`
    sites to non-extern, non-recursive callees with at most 96 instructions and
    32 locals are inlined when the caller stays within 4096 instructions and 512
-   locals. Callees containing exception operations or scope/select delimiters
-   stay out of line so exception trace frames and lexical runtime state remain
-   per-function; slot/field/box/string-ownership/closure operations inline
-   normally. Locals are appended and remapped; jumps are patched; callee returns
+   locals. Callees containing exception operations, checked narrowing casts,
+   8-bit helper opcodes, or scope/select delimiters stay out of line so
+   exception trace frames, runtime range/trap checks, and lexical runtime
+   state remain per-function; slot/field/box/string-ownership/closure
+   operations inline normally. Locals are appended and remapped; jumps are patched; callee returns
    become jumps to the continuation. `--trap-frames` builds disable inlining so
    trap reports retain exact function frames (VM/reference parity). The module
    is verified before and after every round.
@@ -41,10 +42,12 @@ module:
    lowers to a field load; `load; pop` is deleted; and `field_set_local`
    lowers to a field store. Counts are recorded in `scalar_replaced`.
 5. **Verified module rounds (at most 8):** each pass runs over every defined
-   function (skipping only functions containing typed-exception operations:
-   `throw`/`exc_check`/`exc_take`; slot/field references, reservations, box
-   checks, string retain/release, closures, scopes, and selects are optimized
-   normally) and the whole module is verified before and after the pass. A verification failure returns false
+   function (skipping functions containing typed-exception operations
+   `throw`/`exc_check`/`exc_take`, checked narrowing casts, or the 8-bit
+   helper opcodes in §8-bit integer safety; slot/field references,
+   reservations, box checks, string retain/release, closures, scopes, and
+   selects are optimized normally) and the whole module is verified before
+   and after the pass. A verification failure returns false
    with an error naming the phase, pass, and function; the driver (and package
    artifact builder) aborts with `E0000` and emits no artifact.
    * **Peephole** (`pass_peephole`): constant folding (with overflow- and
@@ -165,9 +168,11 @@ bytecode and consumed by the optimizer and `lore build --emit=cfg`:
 
 `bc_analyze_checks(mod, fn, &flags, &err)` computes per-instruction proof bits
 for one function. Functions containing typed-exception operations
-(`throw`/`exc_check`/`exc_take`) keep all checks; all other bytecode-v10
-operations (including slot references, field references, reservations, box
-checks, string retain/release, closures, scopes, and selects) are analyzed:
+(`throw`/`exc_check`/`exc_take`) keep all checks, and optimizer check elision
+is also skipped for checked narrowing casts and 8-bit helper opcodes (see
+§8-bit integer safety); all other bytecode-v10 operations (including slot
+references, field references, reservations, box checks, string
+retain/release, closures, scopes, and selects) are analyzed:
 
 * **Domain:** signed/unsigned integer intervals for local slots, stack values,
   and tracked struct-field cells; comparisons carry a refinement fact (`op`,
