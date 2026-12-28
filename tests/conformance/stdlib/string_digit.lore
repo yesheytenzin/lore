@@ -1,0 +1,14 @@
+// test: str_digit formats 0, 9, and every decimal digit
+// expect: 0
+// expect: 9
+// expect: 0123456789
+import text::string;
+i32 main() {
+    print_str(str_digit(0)); print_nl();
+    print_str(str_digit(9)); print_nl();
+    for (i32 d = 0; d <= 9; d = d + 1) {
+        print_str(str_digit(d));
+    }
+    print_nl();
+    return 0;
+}

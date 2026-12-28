@@ -162,9 +162,13 @@ pub str str_repeat(str text, i64 count) requires (count >= 0);
 pub str str_trim(str text) {
     i64 start = 0;
     i64 end = str_len(text);
+    i32 ascii_tab = 9;
+    i32 ascii_lf = 10;
+    i32 ascii_cr = 13;
+    i32 ascii_space = 32;
     while (start < end) {
         i32 c = str_byte(text, start);
-        if (c == 32 || c == 9 || c == 10 || c == 13) {
+        if (c == ascii_space || c == ascii_tab || c == ascii_lf || c == ascii_cr) {
             start = start + 1;
         } else {
             break;
@@ -172,7 +176,7 @@ pub str str_trim(str text) {
     }
     while (end > start) {
         i32 c = str_byte(text, end - 1);
-        if (c == 32 || c == 9 || c == 10 || c == 13) {
+        if (c == ascii_space || c == ascii_tab || c == ascii_lf || c == ascii_cr) {
             end = end - 1;
         } else {
             break;
@@ -182,10 +186,12 @@ pub str str_trim(str text) {
 }
 
 // Return the single-character ASCII decimal string for digit 0..9.
+// Requires `digit` in 0..9 (contract R0006).
 //
 // Stability: stable.
 // @param digit digit value 0..9
 // @returns one-byte string
+// @panics traps R0006 when digit is outside 0..9
 // @cost O(1), no allocation
 // @example
 // ```lore
@@ -194,7 +200,8 @@ pub str str_trim(str text) {
 //     return 0;
 // }
 // ```
-pub str str_digit(i32 digit) {
+pub str str_digit(i32 digit) requires (digit >= 0 && digit <= 9);
+{
     if (digit == 0) {
         return "0";
     }
@@ -282,25 +289,31 @@ pub Option[i64] str_parse_i64(str text) {
     }
     i64 pos = 0;
     bool negative = false;
-    if (str_byte(text, 0) == 45) {
+    i32 ascii_minus = 45;
+    i32 ascii_zero = 48;
+    i32 ascii_nine = 57;
+    if (str_byte(text, 0) == ascii_minus) {
         negative = true;
         pos = 1;
         if (n == 1) {
             return Option[i64]::None;
         }
     }
-    u64 limit = 9223372036854775807;
+    u64 i64_max = 9223372036854775807;
+    u64 i64_min_magnitude = 9223372036854775808;
+    u64 max_before_scale = 922337203685477580;
+    u64 limit = i64_max;
     if (negative) {
-        limit = 9223372036854775808;
+        limit = i64_min_magnitude;
     }
     u64 mag = 0;
     while (pos < n) {
         i32 c = str_byte(text, pos);
-        if (c < 48 || c > 57) {
+        if (c < ascii_zero || c > ascii_nine) {
             return Option[i64]::None;
         }
-        u64 digit = (c - 48) as u64;
-        if (mag > 922337203685477580) {
+        u64 digit = (c - ascii_zero) as u64;
+        if (mag > max_before_scale) {
             return Option[i64]::None;
         }
         mag = mag * 10 + digit;
@@ -310,7 +323,7 @@ pub Option[i64] str_parse_i64(str text) {
         pos = pos + 1;
     }
     if (negative) {
-        if (mag == 9223372036854775808) {
+        if (mag == i64_min_magnitude) {
             i64 minv = -9223372036854775807 - 1;
             return Option[i64]::Some(minv);
         }

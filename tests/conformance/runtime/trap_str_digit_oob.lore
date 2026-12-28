@@ -1,0 +1,8 @@
+// test: str_digit traps R0006 for a digit outside 0..9
+// expect-exit: 101
+// expect-stderr: runtime error[R0006]: precondition failed
+import text::string;
+i32 main() {
+    print_str(str_digit(10));
+    return 0;
+}

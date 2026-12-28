@@ -115,10 +115,12 @@ i32 main() {
 ### `str str_digit(i32 digit)`
 
 Return the single-character ASCII decimal string for digit 0..9.
+Requires `digit` in 0..9 (contract R0006).
 
 Stability: stable.
 - `digit`: digit value 0..9
 Returns: one-byte string
+Panics: traps R0006 when digit is outside 0..9
 Note: O(1), no allocation
 ```lore
 i32 main() {
