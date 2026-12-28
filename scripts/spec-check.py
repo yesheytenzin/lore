@@ -321,16 +321,25 @@ def main(argv: list[str]) -> int:
   parser_path = os.path.join(root, "src/frontend/parser.c")
   parser_text = read_text(parser_path) if os.path.isfile(parser_path) else None
 
-  # Builtins: count entries in the canonical IR builtin table.
+  # Builtins: count entries in the shared frontend builtin signature table
+  # (fallback: legacy IR table if present).
   builtin_count = 0
-  ir_path = os.path.join(root, "src/ir/ir.c")
-  if os.path.isfile(ir_path):
-    ir_text = read_text(ir_path)
-    m = re.search(r"k_builtins\[LIR_B_COUNT\]\s*=\s*\{(.*?)\};",
-                  ir_text, re.S)
+  ast_path = os.path.join(root, "src/frontend/ast.c")
+  if os.path.isfile(ast_path):
+    ast_text = read_text(ast_path)
+    m = re.search(r"k_builtin_fns\[\]\s*=\s*\{(.*?)\};", ast_text, re.S)
     if m:
       builtin_count = len(re.findall(
           r'\{\s*"[A-Za-z0-9_]+"\s*,', m.group(1)))
+  if builtin_count == 0:
+    ir_path = os.path.join(root, "src/ir/ir.c")
+    if os.path.isfile(ir_path):
+      ir_text = read_text(ir_path)
+      m = re.search(r"k_builtins\[LIR_B_COUNT\]\s*=\s*\{(.*?)\};",
+                    ir_text, re.S)
+      if m:
+        builtin_count = len(re.findall(
+            r'\{\s*"[A-Za-z0-9_]+"\s*,', m.group(1)))
 
   # Prelude items: top-level public declarations in stdlib/prelude.lore.
   prelude_count = 0
