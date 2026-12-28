@@ -9,9 +9,10 @@
 // (spec/03-types.md §03.22).
 //
 // Allocation: `vec_new` allocates no slots; `vec_push` grows geometrically
-// (4, 8, 16, ... slots). A vector destroys its elements and releases its buffer
-// when it goes out of scope; `vec_free` does it earlier. No global state;
-// mutating functions require exclusive access.
+// (4, 8, 16, ... slots), capped at 2^30 slots; growth beyond that limit traps
+// R0012. A vector destroys its elements and releases its buffer when it goes
+// out of scope; `vec_free` does it earlier. No global state; mutating
+// functions require exclusive access.
 //
 // Stability: stable.
 
@@ -34,6 +35,12 @@ pub struct Vec[T] {
     pub i64 len;
     pub i64 cap;
 }
+
+// Maximum capacity in slots (2^30) that geometric growth may reach.
+const VEC_MAX_CAPACITY: i64 = 1073741824;
+
+// First capacity used when growing a small vector.
+const VEC_INITIAL_CAPACITY: i64 = 4;
 
 // Destroy the remaining elements, last first, and release the buffer.
 //
@@ -120,17 +127,19 @@ pub void vec_reserve[T](&mut Vec[T] self, i64 capacity) {
     }
 }
 
-// Double the capacity of a full vector with the already-loaded `cap`.
+// Double the capacity of a full vector with the already-loaded `cap`. Reject
+// growth before doubling when the next capacity would exceed 2^30 slots; a
+// full vector at exactly 2^29 slots may grow once to the 2^30-slot maximum.
 void vec_grow[T](&mut Vec[T] self, i64 cap) {
     if (cap < 0) {
         assert(false);
     }
-    if (cap > 1073741824) {
+    if (cap > VEC_MAX_CAPACITY / 2) {
         assert(false);
     }
     i64 next_cap = cap * 2;
-    if (next_cap < 4) {
-        next_cap = 4;
+    if (next_cap < VEC_INITIAL_CAPACITY) {
+        next_cap = VEC_INITIAL_CAPACITY;
     }
     vec_reserve[T](self, next_cap);
 }
@@ -140,8 +149,9 @@ void vec_grow[T](&mut Vec[T] self, i64 cap) {
 // Stability: stable.
 // @param self vector to mutate
 // @param value value to append
-// @panics traps R0012 if capacity growth would exceed 2^30 slots;
-//         traps R0013 if allocation fails
+// @panics traps R0012 if capacity growth would exceed 2^30 slots (the
+//         maximum; a full vector with capacity above 2^29 traps before
+//         allocating); traps R0013 if allocation fails
 // @cost amortized O(1); may allocate and copy on growth
 // @example
 // ```lore

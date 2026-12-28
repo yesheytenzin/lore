@@ -12,9 +12,10 @@ elements, and blocks conflicting vector operations while it is live
 (spec/03-types.md §03.22).
 
 Allocation: `vec_new` allocates no slots; `vec_push` grows geometrically
-(4, 8, 16, ... slots). A vector destroys its elements and releases its buffer
-when it goes out of scope; `vec_free` does it earlier. No global state;
-mutating functions require exclusive access.
+(4, 8, 16, ... slots), capped at 2^30 slots; growth beyond that limit traps
+R0012. A vector destroys its elements and releases its buffer when it goes
+out of scope; `vec_free` does it earlier. No global state; mutating
+functions require exclusive access.
 
 Stability: stable.
 Growable vector of `T`. It owns its elements: dropping the vector destroys
@@ -106,8 +107,9 @@ Append a value to the end of the vector, growing if needed.
 Stability: stable.
 - `self`: vector to mutate
 - `value`: value to append
-Panics: traps R0012 if capacity growth would exceed 2^30 slots;
-        traps R0013 if allocation fails
+Panics: traps R0012 if capacity growth would exceed 2^30 slots (the
+        maximum; a full vector with capacity above 2^29 traps before
+        allocating); traps R0013 if allocation fails
 Note: amortized O(1); may allocate and copy on growth
 ```lore
 i32 main() {
