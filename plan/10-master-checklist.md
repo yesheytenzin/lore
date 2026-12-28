@@ -54,7 +54,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 44. `unchecked` requires cond precondition, `unchecked impl`, unsafe-op gating enforcement
 - [ ] 45. Module privacy E0371 / `pub` enforcement
 - [ ] 46. `self::`/`super::`, import aliases, wildcards, re-exports
-- [~] 47. `lang check` single-file import linking (in progress)
+- [x] 47. `lang check` single-file import linking
 - [x] 48. Machine-validate grammar against parser; parser keyword/grammar validation added, drift checks ongoing
 
 ## Compiler architecture / incremental / optimizer
@@ -137,7 +137,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 109. Binary-size suite vs Zig/C/Rust; real-program hello ≤ 4 KiB
 - [ ] 110. Pinned-host receipts and gates for runtime/memory/size/compile
 - [x] 111. CI workflows (`.github/workflows/ci.yml`)
-- [ ] 112. Nightly full suite + sanitizer matrix (ASan/UBSan/TSan)
+- [~] 112. Nightly full suite + sanitizer matrix; nightly workflow + ASan/UBSan build tests added, TSan suite pending
 - [~] 113. Fuzz targets/corpora (mutation fuzz smoke harness added)
 - [~] 114. Property/mutation testing in gate (fuzz + differential harnesses added)
 - [~] 115. Differential harness VM vs direct vs LLVM over full corpus (VM vs native C backend harness added)
