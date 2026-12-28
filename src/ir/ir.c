@@ -261,35 +261,47 @@ void lang_ir_type_format(const LangIrModule *mod, uint32_t type, char *buf,
   }
 }
 
-typedef struct BuiltinInfo {
-  const char *name;
-  int arity;
-  uint32_t arg0;
-  uint32_t arg1;
-  uint32_t ret;
-  LangTypeKind ret_lang;
-} BuiltinInfo;
-
-static const BuiltinInfo k_builtins[LIR_B_COUNT] = {
-    {"print_str", 1, LIR_T_STR, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
-    {"print_i32", 1, LIR_T_I32, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
-    {"print_i64", 1, LIR_T_I64, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
-    {"print_u32", 1, LIR_T_U32, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
-    {"print_u64", 1, LIR_T_U64, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
-    {"print_bool", 1, LIR_T_BOOL, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
-    {"print_nl", 0, LIR_T_VOID, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
-    {"eprint_str", 1, LIR_T_STR, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
-    {"eprint_nl", 0, LIR_T_VOID, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
-    {"assert", 1, LIR_T_BOOL, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
-    {"str_len", 1, LIR_T_STR, LIR_T_VOID, LIR_T_U64, LANG_TYPE_USIZE},
-    {"str_concat", 2, LIR_T_STR, LIR_T_STR, LIR_T_STR, LANG_TYPE_STR},
-};
-
-const char *lang_ir_builtin_name(unsigned id) {
+/* Builtin signatures live in the frontend (ast.c) so the type checker and IR
+ * lowering share one prelude surface table. Ordering here must match
+ * LangIrBuiltin in ir.h. */
+static const LangBuiltinFnSig *builtin_sig(unsigned id) {
   if (id >= (unsigned)LIR_B_COUNT) {
     return NULL;
   }
-  return k_builtins[id].name;
+  return lang_builtin_fn(id);
+}
+
+static uint32_t lang_kind_to_ir_prim(LangTypeKind kind) {
+  switch (kind) {
+    case LANG_TYPE_BOOL:
+      return LIR_T_BOOL;
+    case LANG_TYPE_I32:
+    case LANG_TYPE_I8:
+    case LANG_TYPE_I16:
+      return LIR_T_I32;
+    case LANG_TYPE_I64:
+    case LANG_TYPE_ISIZE:
+      return LIR_T_I64;
+    case LANG_TYPE_U32:
+    case LANG_TYPE_U8:
+    case LANG_TYPE_U16:
+      return LIR_T_U32;
+    case LANG_TYPE_U64:
+    case LANG_TYPE_USIZE:
+      return LIR_T_U64;
+    case LANG_TYPE_F64:
+    case LANG_TYPE_F32:
+      return LIR_T_F64;
+    case LANG_TYPE_STR:
+      return LIR_T_STR;
+    default:
+      return LIR_T_VOID;
+  }
+}
+
+const char *lang_ir_builtin_name(unsigned id) {
+  const LangBuiltinFnSig *sig = builtin_sig(id);
+  return sig != NULL ? sig->name : NULL;
 }
 
 int lang_ir_builtin_lookup(const char *name) {
@@ -297,7 +309,8 @@ int lang_ir_builtin_lookup(const char *name) {
     return -1;
   }
   for (int i = 0; i < (int)LIR_B_COUNT; i++) {
-    if (strcmp(name, k_builtins[i].name) == 0) {
+    const LangBuiltinFnSig *sig = builtin_sig((unsigned)i);
+    if (sig != NULL && strcmp(name, sig->name) == 0) {
       return i;
     }
   }
@@ -305,45 +318,24 @@ int lang_ir_builtin_lookup(const char *name) {
 }
 
 int lang_ir_builtin_arity(unsigned id) {
-  if (id >= (unsigned)LIR_B_COUNT) {
-    return -1;
-  }
-  return k_builtins[id].arity;
+  const LangBuiltinFnSig *sig = builtin_sig(id);
+  return sig != NULL ? sig->arity : -1;
 }
 
 uint32_t lang_ir_builtin_arg_type(unsigned id, unsigned arg) {
-  if (id >= (unsigned)LIR_B_COUNT || arg >= (unsigned)k_builtins[id].arity) {
+  const LangBuiltinFnSig *sig = builtin_sig(id);
+  if (sig == NULL || arg >= (unsigned)sig->arity) {
     return LIR_T_VOID;
   }
-  return arg == 0u ? k_builtins[id].arg0 : k_builtins[id].arg1;
+  return lang_kind_to_ir_prim(arg == 0u ? sig->arg0 : sig->arg1);
 }
 
 uint32_t lang_ir_builtin_ret_type(unsigned id) {
-  if (id >= (unsigned)LIR_B_COUNT) {
+  const LangBuiltinFnSig *sig = builtin_sig(id);
+  if (sig == NULL) {
     return LIR_T_VOID;
   }
-  return k_builtins[id].ret;
-}
-
-static LangTypeKind ir_prim_to_lang_kind(uint32_t type) {
-  switch (type) {
-    case LIR_T_BOOL:
-      return LANG_TYPE_BOOL;
-    case LIR_T_I32:
-      return LANG_TYPE_I32;
-    case LIR_T_I64:
-      return LANG_TYPE_I64;
-    case LIR_T_U32:
-      return LANG_TYPE_U32;
-    case LIR_T_U64:
-      return LANG_TYPE_U64;
-    case LIR_T_F64:
-      return LANG_TYPE_F64;
-    case LIR_T_STR:
-      return LANG_TYPE_STR;
-    default:
-      return LANG_TYPE_VOID;
-  }
+  return lang_kind_to_ir_prim(sig->ret);
 }
 
 #define LANG_CTOR_PREFIX "__lang_ctor_"
@@ -1006,7 +998,12 @@ int lang_ir_inject_builtins(LangModule *mod) {
   }
   size_t n_add = 0;
   for (int b = 0; b < (int)LIR_B_COUNT; b++) {
-    const char *name = k_builtins[b].name;
+    const LangBuiltinFnSig *sig = builtin_sig((unsigned)b);
+    if (sig == NULL) {
+      free(add);
+      return 1;
+    }
+    const char *name = sig->name;
     if (mod_has_item_name(mod, add, n_add, name, 0)) {
       continue;
     }
@@ -1028,7 +1025,7 @@ int lang_ir_inject_builtins(LangModule *mod) {
       free(add);
       return 1;
     }
-    int arity = k_builtins[b].arity;
+    int arity = sig->arity;
     LangParam *params = NULL;
     if (arity > 0) {
       params = (LangParam *)lang_arena_alloc(
@@ -1046,8 +1043,7 @@ int lang_ir_inject_builtins(LangModule *mod) {
           return 1;
         }
         memset(pt, 0, sizeof(*pt));
-        pt->kind = ir_prim_to_lang_kind(
-            pi == 0 ? k_builtins[b].arg0 : k_builtins[b].arg1);
+        pt->kind = pi == 0 ? sig->arg0 : sig->arg1;
         pt->array_len = -1;
         char pname[16];
         (void)snprintf(pname, sizeof(pname), "arg%d", pi);
@@ -1069,14 +1065,14 @@ int lang_ir_inject_builtins(LangModule *mod) {
     it->as.extern_decl.params = params;
     it->as.extern_decl.n_params = (size_t)arity;
     LangType *rt = NULL;
-    if (k_builtins[b].ret_lang != LANG_TYPE_VOID) {
+    if (sig->ret != LANG_TYPE_VOID) {
       rt = (LangType *)lang_arena_alloc(&mod->arena, sizeof(LangType));
       if (rt == NULL) {
         free(add);
         return 1;
       }
       memset(rt, 0, sizeof(*rt));
-      rt->kind = k_builtins[b].ret_lang;
+      rt->kind = sig->ret;
       rt->array_len = -1;
     }
     it->as.extern_decl.return_type = rt;

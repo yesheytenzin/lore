@@ -288,14 +288,129 @@ class LanguageFeatureTest(unittest.TestCase):
             self.assertIn("E0100", chk.stdout + chk.stderr)
 
 
+class StructConstructorTest(unittest.TestCase):
+    def test_constructor_check_own_run_build(self):
+        src = (
+            "struct Point { x: i32, y: i32 }\n"
+            "fn norm(p: Point) -> i32 { return p.x + p.y; }\n"
+            "fn main() -> i32 {\n"
+            "  Point p = Point(3, 4);\n"
+            "  print_i32(norm(p));\n"
+            "  print_nl();\n"
+            "  return 0;\n"
+            "}\n"
+        )
+        with make_temp_dir() as tmp:
+            path = Path(tmp) / "ctor.lore"
+            path.write_text(src, encoding="utf-8")
+            chk = run_lang("check", path)
+            self.assertEqual(chk.returncode, 0, f"{chk.stdout}{chk.stderr}")
+            own = run_lang("own", path)
+            self.assertEqual(own.returncode, 0, f"{own.stdout}{own.stderr}")
+            proc = run_lang("run", path)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, "7\n")
+            exe = Path(tmp) / "ctor"
+            bld = run_lang("build", path, "-o", exe)
+            self.assertEqual(bld.returncode, 0, f"{bld.stdout}{bld.stderr}")
+            nproc = subprocess.run(
+                [str(exe)], text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(nproc.returncode, 0, nproc.stderr)
+            self.assertEqual(nproc.stdout, "7\n")
+
+    def test_constructor_diagnostics(self):
+        cases = [
+            (
+                "bad_arity.lore",
+                "struct Point { x: i32, y: i32 }\n"
+                "fn main() -> i32 { Point p = Point(1); return p.x; }\n",
+                "E0201",
+            ),
+            (
+                "bad_field.lore",
+                "struct Point { x: i32, y: i32 }\n"
+                "fn main() -> i32 { Point p = Point(1, true); return p.x; }\n",
+                "E0200",
+            ),
+            (
+                "enum_call.lore",
+                "enum E { A, B }\n"
+                "fn main() -> i32 { E e = E(1); return 0; }\n",
+                "E0200",
+            ),
+        ]
+        with make_temp_dir() as tmp:
+            root = Path(tmp)
+            for name, src, code in cases:
+                with self.subTest(file=name):
+                    path = root / name
+                    path.write_text(src, encoding="utf-8")
+                    chk = run_lang("check", path)
+                    self.assertEqual(chk.returncode, 1)
+                    self.assertIn(code, chk.stdout + chk.stderr)
+
+
+class BuiltinPreludeSurfaceTest(unittest.TestCase):
+    def test_check_accepts_undeclared_builtins(self):
+        src = (
+            "fn main() -> i32 {\n"
+            "  i32 x = 1;\n"
+            "  print_i32(x);\n"
+            "  print_i64(x as i64);\n"
+            "  print_u32(x as u32);\n"
+            "  print_u64(x as u64);\n"
+            "  print_bool(true);\n"
+            "  print_nl();\n"
+            "  eprint_str(\"e\");\n"
+            "  eprint_nl();\n"
+            "  assert(true);\n"
+            "  usize n = str_len(\"abc\");\n"
+            "  str s = str_concat(\"a\", \"b\");\n"
+            "  return (n as i32) - 3 + (str_len(s) as i32) - 2;\n"
+            "}\n"
+        )
+        with make_temp_dir() as tmp:
+            path = Path(tmp) / "prelude_surface.lore"
+            path.write_text(src, encoding="utf-8")
+            chk = run_lang("check", path)
+            self.assertEqual(chk.returncode, 0, f"{chk.stdout}{chk.stderr}")
+            proc = run_lang("run", path)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, "1111true\n")
+            self.assertIn("e", proc.stderr)
+
+    def test_builtin_signature_errors(self):
+        cases = [
+            (
+                "bad_arg.lore",
+                'fn main() -> i32 { print_i32("x"); return 0; }\n',
+                "E0200",
+            ),
+            (
+                "bad_arity.lore",
+                "fn main() -> i32 { print_nl(1); return 0; }\n",
+                "E0201",
+            ),
+        ]
+        with make_temp_dir() as tmp:
+            root = Path(tmp)
+            for name, src, code in cases:
+                with self.subTest(file=name):
+                    path = root / name
+                    path.write_text(src, encoding="utf-8")
+                    chk = run_lang("check", path)
+                    self.assertEqual(chk.returncode, 1)
+                    self.assertIn(code, chk.stdout + chk.stderr)
+
+
 class IdiomsTest(unittest.TestCase):
     IDIOMS = {
         "idioms_loops_recursion.lore": ("55\n120\n43\n", 0, True),
         "idioms_arrays_strings.lore": ("30\n9\n37\n", 0, True),
         "idioms_enum_match.lore": ("10\n200\n", 0, True),
-        # Struct constructor calls are executable on the VM but not yet
-        # accepted by the type checker (see docs/stdlib.md).
-        "idioms_struct.lore": ("10\n14\n", 0, False),
+        "idioms_struct.lore": ("10\n14\n", 0, True),
     }
 
     def test_idioms(self):

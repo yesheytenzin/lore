@@ -423,6 +423,19 @@ struct LangModule {
  * sets *out on success, 0 when the name is not a built-in primitive type. */
 int lang_builtin_type_kind(const char *name, LangTypeKind *out);
 
+/* Builtin (prelude) function surface shared by the frontend type checker and
+ * IR lowering. The declaration order matches LangIrBuiltin in ir.h. */
+typedef struct LangBuiltinFnSig {
+  const char *name;
+  int arity;
+  LangTypeKind arg0;
+  LangTypeKind arg1;
+  LangTypeKind ret; /* LANG_TYPE_VOID when the builtin returns nothing */
+} LangBuiltinFnSig;
+
+int lang_builtin_fn_count(void);
+const LangBuiltinFnSig *lang_builtin_fn(unsigned index);
+
 /* Format a type for diagnostics into buf; always NUL-terminated. */
 void lang_type_format(const LangType *type, char *buf, size_t cap);
 /* Whether the type is one of the integer primitives. */

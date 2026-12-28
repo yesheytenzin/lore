@@ -199,9 +199,8 @@ The harness (`tests/stdlib/test_stdlib.py`, Python stdlib `unittest`) checks:
    `assertion failed`.
 6. Standalone idiom programs (`tests/stdlib/idioms_*.lore`) exercise arrays,
    strings, enums/match/guards, loops, recursion, and structs directly on the
-   VM. All are `lang run`-clean; all except the struct idiom are also
-   `lang check`-clean (struct constructor calls are executable in the VM but
-   are not yet accepted by the type checker).
+   VM. All are `lang run`-clean and `lang check`-clean, including struct
+   constructor calls such as `Point(3, 4)`.
 
 Manual verification commands:
 
@@ -223,17 +222,20 @@ the project does not have yet:
   and does not load imported modules; use `lang run` or `lang build` for full
   linked checking. Module privacy `E0371`, import aliases, and wildcard imports
   are not implemented yet.
-- **Builtins vs checker**: VM builtins (`print_*`, `assert`, `str_len`,
-  `str_concat`) are not pre-registered by `lang check` on a single file. Stdlib
-  modules declare them with `extern "lang" fn ...;`; the native build injects
-  builtins before type checking, and the VM resolves them at run time.
+- **Builtins vs checker**: the type checker pre-registers the builtin prelude
+  surface (`print_*`, `eprint_*`, `assert`, `str_len`, `str_concat`), so
+  single-file `lang check` accepts calls to them without an
+  `extern "lang" fn ...;` declaration. A module-level declaration of the same
+  name takes precedence; stdlib modules still declare the externs explicitly
+  for documentation. The IR build injects declarations for undeclared
+  builtins before lowering, and the VM resolves them at run time.
 - **Generic enum payloads**: generic enum declarations parse/check, but
   constructor instantiation and payload pattern matching are not implemented.
   Concrete `OptionI32`/`ResultI32` shims provide executable tag helpers.
-- **Structs**: struct declarations and field access check, and the VM executes
-  `Point(3, 4)` constructor calls, but `lang check` does not accept struct
-  constructor-call expressions (`E0100` undefined name). This is why the struct
-  idiom test is run-only.
+- **Structs**: struct declarations, field access, and constructor calls
+  `Point(3, 4)` check; the constructor must supply every field in declaration
+  order with matching types, and generic struct constructors are not supported
+  yet (`E0201`). The VM and native build execute constructor calls.
 - **Unsized arrays**: `T[]` is accepted in parameter declarations but does not
   unify with fixed arrays at call sites, so collection helpers are monomorphic
   over lengths 4 and 8.

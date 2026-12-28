@@ -1,6 +1,6 @@
 // Standalone VM idiom test: structs, field access, field assignment.
-// NOTE: this is VM-only (run, not check): the current type checker does not
-// register struct constructor calls like `Point(3, 4)`. See docs/stdlib.md.
+// Struct constructor calls like `Point(3, 4)` are accepted by both the type
+// checker and the VM/native build pipeline.
 extern "lang" fn print_i32(x: i32);
 extern "lang" fn print_nl();
 extern "lang" fn assert(cond: bool);

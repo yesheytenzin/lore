@@ -837,6 +837,23 @@ static void test_sema_valid(void) {
   CHECK(expect_ok("fn f() -> i32 { u8[3] a = [1, 2, 3]; return 0; }"));
   CHECK(expect_ok("struct P { x: i32, y: i32 }\n"
                   "fn f(p: P) -> i32 { return p.x + p.y; }"));
+  /* Struct constructor calls and the builtin prelude surface. */
+  CHECK(expect_ok("struct P { x: i32, y: i32 }\n"
+                  "fn f() -> P { return P(1, 2); }"));
+  CHECK(expect_ok("fn f() { print_i32(1); print_nl(); assert(true); "
+                  "str s = str_concat(\"a\", \"b\"); "
+                  "usize n = str_len(s); }"));
+  expect_error("struct P { x: i32 }\nfn f() -> P { return P(); }",
+               "E0201");
+  expect_error("struct P { x: i32 }\nfn f() -> P { return P(true); }",
+               "E0200");
+  expect_error("struct Box[T] { v: T }\n"
+               "fn g() { Box[i32] b = Box(1); }",
+               "E0201");
+  expect_error("enum E { A }\nfn f() -> i32 { E e = E(); return 0; }",
+               "E0200");
+  expect_error("fn f() { print_i32(\"x\"); }", "E0200");
+  expect_error("fn f() { print_nl(1); }", "E0201");
   CHECK(expect_ok("struct S { a: i32 b: bool }\n"
                   "enum E { A B(i32) }\n"
                   "fn f(s: S) -> i32 { return s.a; }"));

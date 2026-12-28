@@ -1075,21 +1075,36 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       }
       LangExpr *callee = e->as.call.callee;
       LangItem *fn_item = NULL;
+      LangItem *struct_ctor = NULL;
       LangVariant *enum_variant = NULL;
       LangType *enum_type = NULL;
       if (callee->kind == LANG_EXPR_IDENT) {
         SemaSymbol *sym = find_value_symbol(s, callee->as.ident.name);
         if (sym == NULL) {
-          sema_error(s, callee->span, "E0100", "undefined name '%s'",
-                     callee->as.ident.name);
-          return NULL;
-        }
-        if (sym->kind != SYM_FN || sym->item == NULL) {
+          /* Struct constructor call: `Point(3, 4)` is sugar for building the
+           * struct from its fields in declaration order. IR lowering turns it
+           * into a dedicated constructor op; sema only validates the fields. */
+          SemaSymbol *tsym = find_type_symbol(s, callee->as.ident.name);
+          if (tsym != NULL && tsym->kind == SYM_STRUCT &&
+              tsym->item != NULL) {
+            struct_ctor = tsym->item;
+          } else if (tsym != NULL && tsym->kind == SYM_ENUM) {
+            sema_error(s, callee->span, "E0200",
+                       "cannot call enum type '%s'; use '%s::Variant'",
+                       callee->as.ident.name, callee->as.ident.name);
+            return NULL;
+          } else {
+            sema_error(s, callee->span, "E0100", "undefined name '%s'",
+                       callee->as.ident.name);
+            return NULL;
+          }
+        } else if (sym->kind != SYM_FN || sym->item == NULL) {
           sema_error(s, callee->span, "E0200",
                      "cannot call non-function '%s'", callee->as.ident.name);
           return NULL;
+        } else {
+          fn_item = sym->item;
         }
-        fn_item = sym->item;
       } else if (callee->kind == LANG_EXPR_PATH) {
         LangNamePath *cpath = &callee->as.path.path;
         if (cpath->count == 2) {
@@ -1129,6 +1144,46 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         sema_error(s, callee->span, "E0200",
                    "expression is not callable");
         return NULL;
+      }
+      if (struct_ctor != NULL) {
+        if (n_targs > 0) {
+          sema_error(s, e->span, "E0201",
+                     "struct constructor takes no type arguments");
+          return NULL;
+        }
+        if (struct_ctor->n_generics > 0) {
+          sema_error(s, e->span, "E0201",
+                     "generic struct constructor '%s' is not supported yet",
+                     struct_ctor->name);
+          return NULL;
+        }
+        size_t n_fields = struct_ctor->as.struct_decl.n_fields;
+        if (e->as.call.n_args != n_fields) {
+          sema_error(s, e->span, "E0201",
+                     "struct '%s' expects %zu field value(s), got %zu",
+                     struct_ctor->name, n_fields, e->as.call.n_args);
+          return NULL;
+        }
+        for (size_t i = 0; i < n_fields; i++) {
+          LangType *ftype = struct_ctor->as.struct_decl.fields[i].type;
+          if (ftype == NULL) {
+            sema_error(s, e->span, "E0200", "field has unknown type");
+            return NULL;
+          }
+          LangType *at = check_expr(s, e->as.call.args[i], ftype);
+          if (at == NULL) {
+            return NULL;
+          }
+          if (!sema_check_expected(s, ftype, at, e->as.call.args[i]->span,
+                                   "field type mismatch")) {
+            return NULL;
+          }
+        }
+        result = sema_make_named(s, struct_ctor->name, e->span);
+        if (result == NULL) {
+          return NULL;
+        }
+        break;
       }
       if (enum_variant != NULL) {
         if (n_targs > 0) {
@@ -1787,6 +1842,67 @@ static int check_fn_body(Sema *s, LangItem *it, LangParam *params,
   return ok;
 }
 
+/* Pre-register the VM/native builtins (print_*, assert, str_len, str_concat)
+ * as prelude functions so single-file `lang check` accepts them without an
+ * explicit `extern "lang" fn ...;` declaration. A module-level declaration of
+ * the same name already registered in pass 1 wins. */
+static void register_prelude_builtins(Sema *s) {
+  int count = lang_builtin_fn_count();
+  for (int i = 0; i < count; i++) {
+    const LangBuiltinFnSig *sig = lang_builtin_fn((unsigned)i);
+    if (sig == NULL || sig->name == NULL) {
+      continue;
+    }
+    const char *name = sig->name;
+    if (find_value_symbol(s, name) != NULL) {
+      continue;
+    }
+    LangSpan sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.line = 1;
+    sp.column = 1;
+    sp.end_line = 1;
+    sp.end_column = 1;
+    LangItem *it = (LangItem *)sema_alloc(s, sizeof(LangItem));
+    if (it == NULL) {
+      return;
+    }
+    it->kind = LANG_ITEM_EXTERN;
+    it->name = name;
+    it->name_span = sp;
+    int arity = sig->arity;
+    if (arity > 0) {
+      LangParam *params = (LangParam *)sema_alloc(
+          s, (size_t)arity * sizeof(LangParam));
+      if (params == NULL) {
+        return;
+      }
+      for (int p = 0; p < arity; p++) {
+        LangType *pt = sema_prim(s, p == 0 ? sig->arg0 : sig->arg1);
+        if (pt == NULL) {
+          return;
+        }
+        params[p].name = p == 0 ? "value" : "other";
+        params[p].span = sp;
+        params[p].type = pt;
+      }
+      it->as.extern_decl.params = params;
+      it->as.extern_decl.n_params = (size_t)arity;
+    }
+    if (sig->ret != LANG_TYPE_VOID) {
+      LangType *rt = sema_prim(s, sig->ret);
+      if (rt == NULL) {
+        return;
+      }
+      it->as.extern_decl.return_type = rt;
+    }
+    it->as.extern_decl.extern_name = "lang";
+    if (!sema_push_symbol(s, name, SYM_FN, sp, it, NULL)) {
+      return;
+    }
+  }
+}
+
 int lang_check_module(LangModule *module, LangDiag *diag) {
   if (module == NULL) {
     return 0;
@@ -1846,6 +1962,9 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
     if (!sema_push_symbol(&s, nm, kind, it->name_span, it, NULL)) {
       break;
     }
+  }
+  if (!s.failed) {
+    register_prelude_builtins(&s);
   }
   if (!s.failed) {
     /* Duplicate fields and enum variants. */

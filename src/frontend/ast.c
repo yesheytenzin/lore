@@ -88,6 +88,32 @@ void lang_arena_free(LangArena *arena) {
   arena->head = NULL;
 }
 
+static const LangBuiltinFnSig k_builtin_fns[] = {
+    {"print_str", 1, LANG_TYPE_STR, LANG_TYPE_VOID, LANG_TYPE_VOID},
+    {"print_i32", 1, LANG_TYPE_I32, LANG_TYPE_VOID, LANG_TYPE_VOID},
+    {"print_i64", 1, LANG_TYPE_I64, LANG_TYPE_VOID, LANG_TYPE_VOID},
+    {"print_u32", 1, LANG_TYPE_U32, LANG_TYPE_VOID, LANG_TYPE_VOID},
+    {"print_u64", 1, LANG_TYPE_U64, LANG_TYPE_VOID, LANG_TYPE_VOID},
+    {"print_bool", 1, LANG_TYPE_BOOL, LANG_TYPE_VOID, LANG_TYPE_VOID},
+    {"print_nl", 0, LANG_TYPE_VOID, LANG_TYPE_VOID, LANG_TYPE_VOID},
+    {"eprint_str", 1, LANG_TYPE_STR, LANG_TYPE_VOID, LANG_TYPE_VOID},
+    {"eprint_nl", 0, LANG_TYPE_VOID, LANG_TYPE_VOID, LANG_TYPE_VOID},
+    {"assert", 1, LANG_TYPE_BOOL, LANG_TYPE_VOID, LANG_TYPE_VOID},
+    {"str_len", 1, LANG_TYPE_STR, LANG_TYPE_VOID, LANG_TYPE_USIZE},
+    {"str_concat", 2, LANG_TYPE_STR, LANG_TYPE_STR, LANG_TYPE_STR},
+};
+
+int lang_builtin_fn_count(void) {
+  return (int)(sizeof(k_builtin_fns) / sizeof(k_builtin_fns[0]));
+}
+
+const LangBuiltinFnSig *lang_builtin_fn(unsigned index) {
+  if (index >= (unsigned)lang_builtin_fn_count()) {
+    return NULL;
+  }
+  return &k_builtin_fns[index];
+}
+
 int lang_builtin_type_kind(const char *name, LangTypeKind *out) {
   if (name == NULL) {
     return 0;

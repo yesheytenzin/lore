@@ -190,10 +190,11 @@ compiles cleanly with `cc -std=c11 -O0/-O2 -Wall -Wextra -Werror`.
   (unlabeled), `for v in array`, `for v in str`, `return`, block expressions.
 - Fixed-size arrays with literals, indexing, indexed assignment, `for`
   iteration, and runtime bounds checking.
-- Structs: constructor calls `Pair(a, b)` (sema-call compatibility is
-  synthesized in `lang_ir_inject_builtins`), field reads `p.a`, and field
-  writes `p.a = v` including nested field lvalue chains. Structs are
-  passed/returned by value.
+- Structs: constructor calls `Pair(a, b)` (the type checker validates field
+  count/types directly, and `lang_ir_inject_builtins` synthesizes a matching
+  extern signature before lowering), field reads `p.a`, and field writes
+  `p.a = v` including nested field lvalue chains. Structs are passed/returned
+  by value.
 - Enums with payloads: unit variants `Shape::Empty`, payload constructors
   `Shape::Circle(r)` / `Shape::Rect(w, h)`, and `match` statements with
   enum-path patterns, wildcard `_`, binding patterns (`k`), integer/bool
@@ -206,8 +207,8 @@ compiles cleanly with `cc -std=c11 -O0/-O2 -Wall -Wextra -Werror`.
   internal calls before sema so checked source matches VM semantics.
 - Builtins: `print_str`, `print_i32`, `print_i64`, `print_u32`, `print_u64`,
   `print_bool`, `print_nl`, `eprint_str`, `eprint_nl`, `assert`, `str_len`,
-  `str_concat` (injected as declarations before type checking when not
-  already declared).
+  `str_concat` (pre-registered as a prelude surface by the type checker and
+  injected as declarations before IR lowering when not already declared).
 - Casts: numeric/bool `expr as T` is lowered to `LIR_CAST`; the VM wraps
   integer narrowing and the C emitter masks narrow integer targets
   (`i8/i16/u8/u16`). `unchecked { ... }` blocks execute their body normally on
