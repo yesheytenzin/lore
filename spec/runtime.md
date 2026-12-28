@@ -791,13 +791,19 @@ installed/linked as `librt.a`; public ABI version `LORE_RT_ABI_VERSION = 7`):
 * **Concurrency:** channel/mutex/atomic/thread primitives are implemented in
   the runtime and shared by native code and the VM; see §10. Thread creation
   failure traps `R0004`; bounded channels are lock-free cache-line aligned
-  MPMC rings with CAS positions, release/acquire slot sequence tags, and a
-  closed bit in the enqueue position (close/drain linearizes with in-flight
-  sends), unbounded queues serialize linked-node push/pop/close with a
-  per-channel mutex and an atomic count/closed flag, OS waiters spin briefly
-  then park on per-direction futex wait words on Linux (POSIX condition
-  fallback elsewhere) with waiter counts and fences avoiding lost wakeups, and
-  async tasks park through per-channel task wait lists; channel/close
+  MPMC rings with CAS positions, release/acquire slot sequence tags (the
+  8-byte `RT_CHAN_HDR` cell header), and a closed bit in the enqueue position
+  (close/drain linearizes with in-flight sends). Typed channel element payload
+  sizes are 1..1 MiB (`RT_CHAN_MAX_ELEM_SIZE`; explicit size 0 is normalized
+  to 1), cells are cache-line padded for capacities up to 4096
+  (`RT_CHAN_PAD_MAX_CAP`, at most 256 KiB of ring storage) and use an
+  8-byte-rounded `8 + elem_size` stride above that, and bounded capacities
+  are positive `int32_t` values. Unbounded queues serialize linked-node
+  push/pop/close with a per-channel mutex and an atomic count/closed flag, OS
+  waiters spin up to 64 relaxations (`RT_CHAN_SPIN`) then park on per-direction
+  futex wait words on Linux (POSIX condition fallback elsewhere) with waiter
+  counts and fences avoiding lost wakeups, and async tasks park through
+  per-channel task wait lists; channel/close
   notifications touch the global select generation/condition only while a
   selector is active and skip futex wakes when no OS waiter is registered;
   atomics use C11 `_Atomic` `uint64_t` with sequential consistency
@@ -857,10 +863,19 @@ the `unchecked` block that contains them promises it (§07.7). The VM traps
 `R0000` when a load observes a stored element of another type; generated code
 does not check it. VM slot buffers whose typed reserve/first use is `u8` or
 `i8` keep a compact byte payload with a written bitset; `slot_load_len`
-copying reads, stores, and `slot_replace_len` operate on bytes directly and
-unwritten slots still trap `R0000`, while taking a reference, viewing a Vec
-slice, or accessing a mixed element type promotes the buffer to tagged
-`Value` slots without changing observable semantics. `buf_free(b)` releases storage idempotently;
+copying reads, stores, and `slot_replace_len` operate on bytes directly,
+unwritten slots still trap `R0000`, and shared `&T` references use one stable
+shadow `Value` cell per referenced index (reused for the same index, updated
+by compact stores/replaces/pushes, and freed when buffer storage is released;
+shadows are retained until release if a promotion happens while another shared
+borrow such as a slice view is live), so shared references do not promote the
+buffer. Mutable references, slice views, or mixed element types promote the
+buffer to tagged `Value` slots without changing observable semantics. Compact
+capacity is bounded by `UINT32_MAX - 7` (one payload byte plus one written bit
+per element, with headroom so bitset rounding cannot wrap a 32-bit `size_t`;
+exceeding it or allocation failure traps `R0013`), intentionally larger than
+the tagged `Value[]` promotion limit of `UINT32_MAX / sizeof(Value)` elements.
+`buf_free(b)` releases storage idempotently;
 `buf_free[T](b)` calls `rt_buf_release`, which also recycles the handle. These
 layouts are internal to generated C and `librt` (runtime ABI 7).
 

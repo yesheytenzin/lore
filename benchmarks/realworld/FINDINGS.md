@@ -284,13 +284,21 @@ byte wrapping, bitwise/shift/compound operators, casts, `print_i8`/`print_u8`,
 interpolation, constants/globals, handles, structs/arrays/slices/`Vec`, FFI),
 with 1-byte compact `Vec[u8]`/`Vec[i8]` slot layout on the C, LLVM, and direct
 native backends. The VM also stores compact byte payloads with a written
-bitset for u8/i8 buffers (unwritten slots still trap `R0000`, and references,
-slice views, or mixed-type accesses promote the buffer to tagged `Value`
-slots), so its `Vec[u8]`/`Vec[i8]` memory is byte-sized until tagged identity
-is needed. `text::string` adds `str_from_byte(u8)` and `str_from_bytes(&[u8])`,
-and `text::stringbuf` adds `str_from_bytes_vec(&Vec[u8])`
-(`tests/conformance/types/i8_u8.lore`,
+bitset for u8/i8 buffers: unwritten slots still trap `R0000`, shared `&T`
+references use one stable shadow `Value` cell per referenced index (reused per
+index and updated by compact stores/replaces/pushes), while slice views,
+mixed-type accesses, and mutable references promote the buffer to tagged
+`Value` slots. Compact capacity is guarded at `UINT32_MAX - 7` (headroom so
+bitset rounding cannot wrap a 32-bit `size_t`; overflow/oversized promotion
+traps `R0013`), intentionally larger than the tagged `Value[]` limit of
+`UINT32_MAX / sizeof(Value)` elements, so its `Vec[u8]`/`Vec[i8]` memory is
+byte-sized until tagged identity is needed. `text::string` adds
+`str_from_byte(u8)` and `str_from_bytes(&[u8])`, and `text::stringbuf` adds
+`str_from_bytes_vec(&Vec[u8])` (`tests/conformance/types/i8_u8.lore`,
 `tests/conformance/memory/vec_u8_slots.lore`,
+`tests/conformance/memory/compact_u8_shared_refs.lore`,
+`tests/conformance/memory/compact_u8_mut_ref_promotion.lore`,
+`tests/conformance/runtime/trap_compact_reserve_overflow.lore`,
 `tests/conformance/stdlib/string_bytes.lore`).
 
 **15. No view of part of a `Vec`** — **fixed** (see table above): `&v[..]`,
@@ -398,14 +406,18 @@ and wall, beats Go on wall, still about 2x Go CPU). Bounded channels are now
 lock-free multi-producer/multi-consumer rings: enqueue and dequeue positions
 live on separate cache lines, each slot carries a release/acquire sequence tag
 alternating `2*pos` (free) and `2*pos+1` (filled) so wrap is unambiguous even
-at capacity 1 and non-power-of-two capacities, small-capacity cells are
-cache-line padded, and the closed bit lives in the high bit of the enqueue
-position so close linearizes with bounded send CASes and drain waits for
-already-reserved in-flight slots. Unbounded queues keep their linked nodes
+at capacity 1 and non-power-of-two capacities, cells are cache-line padded for
+capacities up to 4096 (`RT_CHAN_PAD_MAX_CAP`, at most 256 KiB of ring storage)
+and otherwise use an 8-byte-rounded `8 + elem_size` stride, element payloads
+are limited to 1 MiB (`RT_CHAN_MAX_ELEM_SIZE`; valid typed sizes are 1..1 MiB
+with explicit size 0 normalized to 1), and the closed bit lives in the high
+bit of the enqueue position so close linearizes with bounded send CASes and
+drain waits for already-reserved in-flight slots. Unbounded queues keep their linked nodes
 under a per-channel mutex with an atomic count/closed bit, and popped nodes are
-still freed under that mutex. OS waiters spin briefly on the next cell tag (or
-count/closed for unbounded), register with a sequential-consistency fence,
-then park on per-direction futex wait words on Linux (POSIX condition fallback
+still freed under that mutex. OS waiters spin up to 64 relaxations
+(`RT_CHAN_SPIN`) on the next cell tag (or count/closed for unbounded), register
+with a sequential-consistency fence, then park on per-direction futex wait
+words on Linux (POSIX condition fallback
 elsewhere); wake calls are skipped when no waiter is registered, condition
 variables and per-channel mutexes are off the bounded fast path, and async task
 waiters use per-channel task wait lists under `task_mu` with the same
@@ -493,8 +505,9 @@ push/pop/insert, element stride (`Vec[i32]` 4 bytes, `i64` 8, `str` 16),
 conservative field-cell invalidation across calls/unknown pointer writes, and
 checked user arithmetic not bounded by intervals; C/Rust still compile to
 unchecked arithmetic and Rust with bounds checks is 0.8-1.3x C. VM u8/i8
-buffers now use compact byte payloads plus a written bitset, promoting to
-tagged `Value` slots on reference/slice/mixed-type use. Field/optimizer
+buffers now use compact byte payloads plus a written bitset, with shared
+references served by per-index shadow `Value` cells and promotion only for
+slice/mixed-type/mutable use. Field/optimizer
 regression fixtures: `tests/conformance/optimizer/field_len_bounds.lore`,
 `field_len_mutation.lore`, `vec_len_bounds.lore`, `vec_slot_ref.lore`, and
 `tests/conformance/memory/vec_u8_slots.lore`.

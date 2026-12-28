@@ -10,9 +10,18 @@ primitives define the cost model.
 * Built-in scalars are LP64-sized (`bool`/`i8`/`u8` 1 byte, `i32`/`u32` 4, `i64`/`u64` 8);
   `Vec[u8]`/`Vec[i8]` therefore use 1-byte compact slots in C, LLVM, and native
   layout; the VM keeps a compact byte payload plus written bitset for such
-  element buffers and promotes to its normal tagged `Value` slots when a
-  reference, slice view, or mixed element type needs `Value*` identity (this is
-  an implementation detail, not observable layout);
+  element buffers. Compact capacity is bounded by `UINT32_MAX - 7` (headroom
+  so rounding the bitset to bytes cannot wrap a 32-bit `size_t`; exceeding it
+  or an allocation failure traps `R0013`), intentionally larger than the
+  tagged `Value[]` limit of `UINT32_MAX / sizeof(Value)` elements. Shared `&T`
+  references to compact u8/i8 elements use one stable shadow `Value` cell per
+  referenced index (reused for the same index), updated by compact
+  stores/replaces/pushes and freed when buffer storage is released; shadows
+  are retained until release if a promotion happens while another shared
+  borrow such as a slice view is live. Mutable references, slice views, and
+  mixed element types promote to normal tagged `Value` slots (trapping `R0013`
+  if the capacity exceeds the `Value[]` limit). This is an implementation
+  detail, not observable layout;
   `str` is a `(ptr,len)` descriptor with immutable bytes (length ≤ 65,535);
   handles (`chan`/`mutex`/`atomic`/`buf`) are pointer-sized Copy handles;
   `Thread` is a move-only pointer-sized handle.
@@ -79,17 +88,22 @@ primitives define the cost model.
   a cache-line aligned channel header (enqueue and dequeue positions on
   separate lines from the wait state) and per-slot `(tag, payload)` cells whose
   tag alternates `2*pos` (free) and `2*pos+1` (filled), which is unambiguous
-  across wrap even for capacity 1; cells are 64-byte padded for capacities up
-  to 4096 and use an `8 + elem_size` rounded-to-8 stride above that. Send and
-  receive reserve positions with CAS and copy payloads before/after
+  across wrap even for capacity 1; cell tags occupy the 8-byte `RT_CHAN_HDR`
+  header, cells are 64-byte padded for capacities up to 4096
+  (`RT_CHAN_PAD_MAX_CAP`, at most 256 KiB of ring storage) and use an
+  `8 + elem_size` rounded-to-8 stride above that. Typed channel element
+  payloads are 1..1 MiB (`RT_CHAN_MAX_ELEM_SIZE`, with explicit size 0
+  normalized to 1), and bounded capacities are positive `int32_t` values.
+  Send and receive reserve positions with CAS and copy payloads before/after
   release/acquire tag publication, with the closed bit in the high bit of the
   enqueue position so close linearizes against bounded sends and drain waits
   for already-reserved in-flight slots. Unbounded push/pop/close serialize on a
   per-channel mutex, keep popped-node freeing under that mutex, and publish an
   atomic count plus the same closed bit so waiters can probe without the lock.
-  OS waiters spin briefly on the next cell tag (or count/closed for unbounded)
-  and then park on a per-direction futex wait word on Linux (POSIX condition
-  fallback elsewhere), updating the wait word only while waiters are
+  OS waiters spin up to 64 relaxations (`RT_CHAN_SPIN`) on the next cell tag
+  (or count/closed for unbounded) and then park on a per-direction futex wait
+  word on Linux (POSIX condition fallback elsewhere), updating the wait word
+  only while waiters are
   registered; parked async tasks use separate per-channel task wait lists
   under `task_mu` with the same spin-register-recheck protocol. Channel objects
   and their bounded ring storage remain reachable from the process-lifetime
