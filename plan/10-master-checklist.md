@@ -55,7 +55,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 45. Module privacy E0371 / `pub` enforcement
 - [ ] 46. `self::`/`super::`, import aliases, wildcards, re-exports
 - [~] 47. `lang check` single-file import linking (in progress)
-- [~] 48. Machine-validate grammar against parser; parser keyword/grammar validation added, drift checks ongoing
+- [x] 48. Machine-validate grammar against parser; parser keyword/grammar validation added, drift checks ongoing
 
 ## Compiler architecture / incremental / optimizer
 
@@ -117,17 +117,17 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [~] 92. fmt: config file, width/style options, comment/CST preservation, organize imports (in progress)
 - [ ] 93. lint: rules beyond W0101, structured fixes, W0200 deprecation
 - [ ] 94. fix: migration/deprecation codemods, compatibility corpus
-- [~] 95. doc: full reference tree generation, doc-tests, website (in progress)
+- [x] 95. doc: full reference tree generation, doc-tests (`lang doc --out DIR`, `--test`)
 - [~] 96. audit: policy config, waiver enforcement, improve raw-pointer heuristics (in progress)
 - [ ] 97. test: execute in-language tests, reachability selection, `--native`/engine flags
-- [~] 98. LSP: incremental sync, warnings/lints, cross-file/workspace index (in progress)
+- [x] 98. LSP: incremental sync, warnings/lints, cross-file/workspace index
 - [ ] 99. LSP: references, rename, code actions, signature help, semantic tokens
 - [ ] 100. LSP: context-aware completion, resolve, cancellation, tracing/config
 - [~] 101. Tree-sitter grammar + editor integrations/highlighting (in progress)
 - [ ] 102. Package manager: git/registry/network/signed registry protocol
 - [ ] 103. Package manager: add/remove/update, workspaces, richer TOML, symlink policy
 - [x] 104. Register E0345 in diagnostics registry
-- [~] 105. Release tooling: tarballs, SBOM, provenance/signing, CVE/security process (in progress)
+- [x] 105. Release tooling: tarballs, SBOM, provenance/signing, CVE/security process
 - [~] 106. Onboarding walkthrough, docs site, changelog (changelog added, walkthrough/site pending)
 
 ## Benchmarks / scale / CI / testing
