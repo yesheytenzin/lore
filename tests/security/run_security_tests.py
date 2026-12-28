@@ -55,8 +55,9 @@ def main():
         big_ok = work / "big_ok.lore"
         big_ok.write_bytes(b" " * lim)
         r = run([LANG, "check", big_ok], work, timeout=60)
-        check("limit-file-ok", r.returncode == 1 and b"E0315" in r.stderr and
-              b"E0205" not in r.stderr, f"rc={r.returncode} stderr={r.stderr[:80]!r}")
+        check("limit-file-ok", r.returncode == 0 and r.stderr == b"" and
+              b"E0205" not in r.stderr,
+              f"rc={r.returncode} stderr={r.stderr[:80]!r}")
         big_bad = work / "big_bad.lore"
         big_bad.write_bytes(b" " * (lim + 1))
         r = run([LANG, "check", big_bad], work, timeout=60)
