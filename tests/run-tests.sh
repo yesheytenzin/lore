@@ -31,6 +31,8 @@ NATIVE_BACKEND=${NATIVE_BACKEND:-}
 FILTER=""
 SINGLE=""
 CMD_PARTS=""
+JOBS=${JOBS:-1}
+TEST_SHARD=""
 TIMEOUT_BIN=""
 if command -v timeout >/dev/null 2>&1; then
     TIMEOUT_BIN=timeout
@@ -47,9 +49,10 @@ Options:
                  three: dev VM, native backend, and (with --ref) reference
   --backend <b>  native build backend passed to lore build (default: default)
   -run <regex>   run only tests whose path matches the extended regex
+  -j, --jobs N   run test files in N parallel shards (default 1; JOBS env)
   <test.lore>     run a single test file (when no command is given)
   --             end option parsing
-Environment: LORE_BIN (command), CONFIG (build/$CONFIG/lore), REF=1.
+Environment: LORE_BIN (command), CONFIG (build/$CONFIG/lore), REF=1, JOBS=N.
 EOF
 }
 
@@ -73,6 +76,22 @@ while [ $# -gt 0 ]; do
             ;;
         --backend=*)
             NATIVE_BACKEND=${1#--backend=}
+            shift
+            ;;
+        -j|--jobs)
+            if [ $# -lt 2 ]; then
+                echo "tests/run-tests.sh: --jobs requires a number" >&2
+                exit 2
+            fi
+            JOBS=$2
+            shift 2
+            ;;
+        --jobs=*)
+            JOBS=${1#--jobs=}
+            shift
+            ;;
+        --shard=*)
+            TEST_SHARD=${1#--shard=}
             shift
             ;;
         -run|--run)
@@ -451,6 +470,17 @@ invoke() {
     return $?
 }
 
+case "$JOBS" in
+    ''|*[!0-9]*)
+        echo "tests/run-tests.sh: --jobs must be a positive integer" >&2
+        exit 2
+        ;;
+esac
+if [ "$JOBS" -lt 1 ]; then
+    echo "tests/run-tests.sh: --jobs must be a positive integer" >&2
+    exit 2
+fi
+
 # Collect test files deterministically.
 if [ -n "$SINGLE" ]; then
     TEST_LIST=$SINGLE
@@ -465,6 +495,52 @@ if [ -z "$TEST_LIST" ]; then
     exit 0
 fi
 
+if [ -z "$TEST_SHARD" ] && [ "$JOBS" -gt 1 ] && [ -z "$SINGLE" ]; then
+    SHARD_DIR="$TMPROOT/shards"
+    mkdir -p "$SHARD_DIR" || exit 2
+    set --
+    [ "$REF" = "1" ] && set -- "$@" --ref
+    [ "$NATIVE" = "1" ] && set -- "$@" --native
+    [ -n "$NATIVE_BACKEND" ] && set -- "$@" --backend "$NATIVE_BACKEND"
+    [ -n "$FILTER" ] && set -- "$@" -run "$FILTER"
+    si=0
+    while [ "$si" -lt "$JOBS" ]; do
+        (LORE_BIN="$CMD" sh "$0" "$@" --jobs 1 --shard="$si/$JOBS" \
+            > "$SHARD_DIR/$si.log" 2>&1; echo $? > "$SHARD_DIR/$si.rc") &
+        si=$((si + 1))
+    done
+    wait
+    TP=0
+    TF=0
+    TS=0
+    TFAIL=0
+    si=0
+    while [ "$si" -lt "$JOBS" ]; do
+        cat "$SHARD_DIR/$si.log"
+        sm=$(grep -E '^[0-9]+ passed, [0-9]+ failed, [0-9]+ skipped$' "$SHARD_DIR/$si.log" | tail -n 1)
+        if [ -z "$sm" ]; then
+            TFAIL=$((TFAIL + 1))
+        else
+            sp=$(printf '%s' "$sm" | awk '{print $1}')
+            sf=$(printf '%s' "$sm" | awk '{print $3}')
+            ss=$(printf '%s' "$sm" | awk '{print $5}')
+            TP=$((TP + sp))
+            TF=$((TF + sf))
+            TS=$((TS + ss))
+        fi
+        rc=$(cat "$SHARD_DIR/$si.rc" 2>/dev/null || echo 1)
+        if [ "$rc" != "0" ] && [ "$TF" -eq 0 ]; then
+            TFAIL=$((TFAIL + 1))
+        fi
+        si=$((si + 1))
+    done
+    printf '%d passed, %d failed, %d skipped\n' "$TP" "$TF" "$TS"
+    if [ "$TF" -eq 0 ] && [ "$TFAIL" -eq 0 ]; then
+        exit 0
+    fi
+    exit 1
+fi
+
 # Process newline-separated list (paths contain no newlines).
 OLDIFS=$IFS
 IFS='
@@ -472,6 +548,15 @@ IFS='
 for TEST_FILE in $TEST_LIST; do
     IFS=$OLDIFS
     TEST_INDEX=$((TEST_INDEX + 1))
+    if [ -n "$TEST_SHARD" ]; then
+        SHARD_I=${TEST_SHARD%%/*}
+        SHARD_N=${TEST_SHARD#*/}
+        if [ "$((TEST_INDEX % SHARD_N))" -ne "$SHARD_I" ]; then
+            IFS='
+'
+            continue
+        fi
+    fi
     TEST_DIR=$(mktemp -d "$TMPROOT/t.XXXXXX") || exit 2
     REL=${TEST_FILE#"$ROOT"/}
 

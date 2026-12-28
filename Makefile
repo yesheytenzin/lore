@@ -23,6 +23,7 @@ CC ?= cc
 AR ?= ar
 PYTHON ?= python3
 CONFIG ?= release
+TEST_JOBS ?= $(shell nproc)
 ROOT := $(CURDIR)
 
 CFLAGS ?= -std=c11
@@ -128,7 +129,7 @@ spec-check: $(BIN) ## Validate spec/feature/grammar/diagnostic/simplicity gates
 	"$(PYTHON)" tools/complexity-report.py --check
 
 test: spec-check $(BIN) $(LIBRT) $(SECURITY_HARNESS) ## Run full M5 gates (parity, FFI, goldens, optimizer, properties, verify, security, debug, examples, tools, LSP, compat, fix, agent, docs)
-	tests/run-tests.sh --ref --native "$(BIN)"
+	tests/run-tests.sh --ref --native --jobs "$(TEST_JOBS)" "$(BIN)"
 	tests/ffi/run-ffi-tests.sh "$(BIN)"
 	tests/golden/check-goldens.sh "$(BIN)"
 	tests/optimizer/run-optimizer-tests.sh "$(BIN)"
@@ -151,10 +152,10 @@ test: spec-check $(BIN) $(LIBRT) $(SECURITY_HARNESS) ## Run full M5 gates (parit
 	scripts/check-docs.sh
 
 test-vm: $(BIN) ## Run VM conformance suite with reference differential
-	tests/run-tests.sh --ref "$(BIN)"
+	tests/run-tests.sh --ref --jobs "$(TEST_JOBS)" "$(BIN)"
 
 test-native: $(BIN) $(LIBRT) ## Run native+VM+reference conformance differential
-	tests/run-tests.sh --ref --native "$(BIN)"
+	tests/run-tests.sh --ref --native --jobs "$(TEST_JOBS)" "$(BIN)"
 
 test-ffi: $(BIN) $(LIBRT) ## Run native FFI interop tests
 	tests/ffi/run-ffi-tests.sh "$(BIN)"
@@ -286,7 +287,7 @@ realworld-test: $(BIN) $(LIBRT) ## Run the real-world programs on small inputs w
 
 tsan-test: ## Run concurrency conformance under ThreadSanitizer (VM and native)
 	@$(MAKE) CONFIG=tsan all
-	tests/run-tests.sh --native -run 'concurrency/' build/tsan/lore
+	tests/run-tests.sh --native --jobs "$(TEST_JOBS)" -run 'concurrency/' build/tsan/lore
 
 $(UNIT_BIN): $(UNIT_OBJS) $(LIB_OBJS)
 	@mkdir -p "$(dir $@)"

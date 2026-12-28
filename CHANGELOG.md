@@ -5,6 +5,16 @@ All notable changes to Lore are documented here. Versions use
 
 ### Changed
 
+- Renamed the project and language from Aegir to Lore: the CLI/binary is
+  `lore` (`build/<config>/lore`), source files use `.lore`, package manifests
+  and caches use `lore.toml`/`lore.lock` and formatter config uses
+  `lore.fmt.toml`, environment variables use `LORE_*`, internal C/runtime
+  prefixes use `lore_`/`__lore_`, and docs/editors/grammar/Lean verification
+  use Lore names. The GitHub repository is `yesheytenzin/lore`.
+- The conformance runner accepts `-j`/`--jobs N` to shard test files across
+  parallel processes; `make test` and `make test-native` default to
+  `TEST_JOBS=$(nproc)` (full 1032-test triple-engine suite in ~46s instead of
+  ~4 minutes). Incremental release builds are ~5s (clean ~12s on 12 cores).
 - Fixed Lore-rename regressions in tooling: default build output now strips
   the full `.lore` extension, split-C units again detect `lore_buf_zero`,
   `lore test --docs` collects ```` ```lore ```` blocks, LSP diagnostics emit

@@ -6,7 +6,7 @@
 // expect: 11
 struct P { i64 n; }
 str[2] mks() { return [str_concat("a", "b"), str_concat("c", "d")]; }
-i64 rdstr(&str s) { return str_len(*s) as i64; }
+i64 rdstr(&str s) { return str_len(*s); }
 void setstr(&mut str s, str v) { *s = v; }
 void bump(&mut i64 x) { *x += 10; }
 i64 rd64(&i64 x) { return *x; }

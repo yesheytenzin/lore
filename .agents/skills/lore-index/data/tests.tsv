@@ -1,28 +1,28 @@
 area	path	info
-benchmarks/realworld	benchmarks/realworld/checksum/bench.lore	SHA-256 and CRC-32 over a generated buffer.
 benchmarks/realworld	benchmarks/realworld/checksum/bench.c	
-benchmarks/realworld	benchmarks/realworld/exchange/bench.lore	Order matching engine: price-time priority limit order book.
+benchmarks/realworld	benchmarks/realworld/checksum/bench.lore	SHA-256 and CRC-32 over a generated buffer.
 benchmarks/realworld	benchmarks/realworld/exchange/bench.c	
-benchmarks/realworld	benchmarks/realworld/http/bench.lore	HTTP/1.1 request parser, trie router and handlers.
+benchmarks/realworld	benchmarks/realworld/exchange/bench.lore	Order matching engine: price-time priority limit order book.
 benchmarks/realworld	benchmarks/realworld/http/bench.c	
-benchmarks/realworld	benchmarks/realworld/json/bench.lore	JSON parser, validator and serializer over a generated document.
+benchmarks/realworld	benchmarks/realworld/http/bench.lore	HTTP/1.1 request parser, trie router and handlers.
 benchmarks/realworld	benchmarks/realworld/json/bench.c	
-benchmarks/realworld	benchmarks/realworld/kvstore/bench.lore	Ordered key-value store: a B-tree index with a checksummed write-ahead log.
+benchmarks/realworld	benchmarks/realworld/json/bench.lore	JSON parser, validator and serializer over a generated document.
 benchmarks/realworld	benchmarks/realworld/kvstore/bench.c	
-benchmarks/realworld	benchmarks/realworld/logs/bench.lore	Web server log analyser: generate log lines, parse them, aggregate per path
+benchmarks/realworld	benchmarks/realworld/kvstore/bench.lore	Ordered key-value store: a B-tree index with a checksummed write-ahead log.
 benchmarks/realworld	benchmarks/realworld/logs/bench.c	
-benchmarks/realworld	benchmarks/realworld/lz/bench.lore	LZ77 compressor with hash chains and an LZ4-style byte format.
+benchmarks/realworld	benchmarks/realworld/logs/bench.lore	Web server log analyser: generate log lines, parse them, aggregate per path
 benchmarks/realworld	benchmarks/realworld/lz/bench.c	
-benchmarks/realworld	benchmarks/realworld/pipeline/bench.lore	Payment pipeline: threads connected by bounded channels.
+benchmarks/realworld	benchmarks/realworld/lz/bench.lore	LZ77 compressor with hash chains and an LZ4-style byte format.
 benchmarks/realworld	benchmarks/realworld/pipeline/bench.c	
-benchmarks/realworld	benchmarks/realworld/query/bench.lore	SQL-like query engine over an in-memory shop database.
+benchmarks/realworld	benchmarks/realworld/pipeline/bench.lore	Payment pipeline: threads connected by bounded channels.
 benchmarks/realworld	benchmarks/realworld/query/bench.c	
-benchmarks/realworld	benchmarks/realworld/render/bench.lore	Ray tracer with a worker pool: reflective spheres on a checkered floor.
+benchmarks/realworld	benchmarks/realworld/query/bench.lore	SQL-like query engine over an in-memory shop database.
 benchmarks/realworld	benchmarks/realworld/render/bench.c	
-benchmarks/realworld	benchmarks/realworld/roads/bench.lore	Route finder: Dijkstra and A* on a generated road network.
+benchmarks/realworld	benchmarks/realworld/render/bench.lore	Ray tracer with a worker pool: reflective spheres on a checkered floor.
 benchmarks/realworld	benchmarks/realworld/roads/bench.c	
-benchmarks/realworld	benchmarks/realworld/script/bench.lore	Script language: a tokenizer, a one-pass compiler and a stack machine.
+benchmarks/realworld	benchmarks/realworld/roads/bench.lore	Route finder: Dijkstra and A* on a generated road network.
 benchmarks/realworld	benchmarks/realworld/script/bench.c	
+benchmarks/realworld	benchmarks/realworld/script/bench.lore	Script language: a tokenizer, a one-pass compiler and a stack machine.
 examples/projects	examples/projects/marksite/blocks.lore	Block structure: headings, paragraphs, lists, quotes, code and tables.
 examples/projects	examples/projects/marksite/inline.lore	Text inside blocks: emphasis, code, links, images and escapes.
 examples/projects	examples/projects/marksite/inline_test.lore	expect: a &lt;b&gt; &amp; &quot;c&quot;; expect: *a* _b_ `c` <em>x</em>
@@ -186,6 +186,7 @@ tests/conformance	tests/conformance/concurrency/atomic_ops.lore	expect: 10; expe
 tests/conformance	tests/conformance/concurrency/atomic_orderings.lore	expect: 1; expect: 1
 tests/conformance	tests/conformance/concurrency/chan_basic.lore	expect: true; expect: true
 tests/conformance	tests/conformance/concurrency/chan_close_worker.lore	expect: true; expect: 0
+tests/conformance	tests/conformance/concurrency/chan_mpmc_stress.lore	expect: true; expect: 500
 tests/conformance	tests/conformance/concurrency/chan_multiple.lore	expect: 180
 tests/conformance	tests/conformance/concurrency/chan_producer.lore	expect: 5050
 tests/conformance	tests/conformance/concurrency/chan_recv_opt.lore	expect: none; expect: 42
@@ -429,6 +430,7 @@ tests/conformance	tests/conformance/diagnostics/e0341_module_not_found.lore	expe
 tests/conformance	tests/conformance/diagnostics/e0342_generic_args.lore	expect-error: E0342
 tests/conformance	tests/conformance/diagnostics/e0342_method_explicit_arity.lore	expect-error: E0342
 tests/conformance	tests/conformance/diagnostics/e0342_method_inference.lore	expect-error: E0342
+tests/conformance	tests/conformance/diagnostics/e0342_nested_generic_inference.lore	expect-error: E0342
 tests/conformance	tests/conformance/diagnostics/e0343_array_type.lore	expect-error: E0343
 tests/conformance	tests/conformance/diagnostics/e0343_atomic_payload_str.lore	expect-error: E0343
 tests/conformance	tests/conformance/diagnostics/e0343_invalid_pointer_target.lore	expect-error: E0343
@@ -457,6 +459,7 @@ tests/conformance	tests/conformance/diagnostics/e0349_field_move_drop.lore	expec
 tests/conformance	tests/conformance/diagnostics/e0349_generic_drop_aggregate.lore	expect-error: E0349
 tests/conformance	tests/conformance/diagnostics/e0349_generic_drop_args.lore	expect-error: E0349
 tests/conformance	tests/conformance/diagnostics/e0349_mutex_payload_drop.lore	expect-error: E0349
+tests/conformance	tests/conformance/diagnostics/e0349_nested_field_move_drop.lore	expect-error: E0349
 tests/conformance	tests/conformance/diagnostics/e0349_recursive_drop.lore	expect-error: E0349
 tests/conformance	tests/conformance/diagnostics/e0350_atomic_wait_outside_unchecked.lore	expect-error: E0350
 tests/conformance	tests/conformance/diagnostics/e0350_unchecked_control.lore	expect-error: E0350
@@ -501,6 +504,7 @@ tests/conformance	tests/conformance/diagnostics/e0356_match_arm_void.lore	expect
 tests/conformance	tests/conformance/diagnostics/e0356_match_expr_context.lore	expect-error: E0356
 tests/conformance	tests/conformance/diagnostics/e0357_defer_break.lore	expect-error: E0357
 tests/conformance	tests/conformance/diagnostics/e0357_defer_continue.lore	expect-error: E0357
+tests/conformance	tests/conformance/diagnostics/e0357_defer_deep_field_move.lore	expect-error: E0357
 tests/conformance	tests/conformance/diagnostics/e0357_defer_misplaced.lore	expect-error: E0357
 tests/conformance	tests/conformance/diagnostics/e0357_defer_move_after.lore	expect-error: E0357
 tests/conformance	tests/conformance/diagnostics/e0357_defer_nested_field_move.lore	expect-error: E0357
@@ -652,9 +656,11 @@ tests/conformance	tests/conformance/diagnostics/e0401_loop_move.lore	expect-erro
 tests/conformance	tests/conformance/diagnostics/e0401_match_arm_move.lore	expect-error: E0401
 tests/conformance	tests/conformance/diagnostics/e0401_match_guard_move.lore	expect-error: E0401
 tests/conformance	tests/conformance/diagnostics/e0401_match_takes_drop_payload.lore	expect-error: E0401
+tests/conformance	tests/conformance/diagnostics/e0401_nested_field_use_after.lore	expect-error: E0401
 tests/conformance	tests/conformance/diagnostics/e0401_payload_move.lore	expect-error: E0401
 tests/conformance	tests/conformance/diagnostics/e0401_use_after_move.lore	expect-error: E0401
 tests/conformance	tests/conformance/diagnostics/e0401_vec_use_after_move.lore	expect-error: E0401
+tests/conformance	tests/conformance/diagnostics/e0402_array_element_borrow_conflict.lore	expect-error: E0402
 tests/conformance	tests/conformance/diagnostics/e0402_borrow_conflict.lore	expect-error: E0402
 tests/conformance	tests/conformance/diagnostics/e0402_copy_mut_ref_local.lore	expect-error: E0402
 tests/conformance	tests/conformance/diagnostics/e0402_field_borrow_two_mut.lore	expect-error: E0402
@@ -728,11 +734,13 @@ tests/conformance	tests/conformance/diagnostics/e0404_vec_shared_element.lore	ex
 tests/conformance	tests/conformance/diagnostics/e0404_vec_slice_element_shared.lore	expect-error: E0404
 tests/conformance	tests/conformance/diagnostics/e0404_vec_slice_field_write.lore	expect-error: E0404
 tests/conformance	tests/conformance/diagnostics/e0404_vec_slice_shared_mut.lore	expect-error: E0404
+tests/conformance	tests/conformance/diagnostics/e0405_array_ref_element.lore	expect-error: E0405
 tests/conformance	tests/conformance/diagnostics/e0405_block_const_borrow.lore	expect-error: E0405
 tests/conformance	tests/conformance/diagnostics/e0405_borrow_ref_param.lore	expect-error: E0405
 tests/conformance	tests/conformance/diagnostics/e0405_const_borrow.lore	expect-error: E0405
 tests/conformance	tests/conformance/diagnostics/e0405_field_of_call_value.lore	expect-error: E0405
 tests/conformance	tests/conformance/diagnostics/e0405_field_of_global.lore	expect-error: E0405
+tests/conformance	tests/conformance/diagnostics/e0405_global_array_element.lore	expect-error: E0405
 tests/conformance	tests/conformance/diagnostics/e0405_global_borrow.lore	expect-error: E0405
 tests/conformance	tests/conformance/diagnostics/e0405_invalid_borrow_target.lore	expect-error: E0405
 tests/conformance	tests/conformance/diagnostics/e0406_cannot_assign_reference.lore	expect-error: E0406
@@ -741,11 +749,14 @@ tests/conformance	tests/conformance/diagnostics/e0406_slice_binding_assign.lore	
 tests/conformance	tests/conformance/diagnostics/e0407_match_ref_payload.lore	expect-error: E0407
 tests/conformance	tests/conformance/diagnostics/e0407_move_out_of_borrowed.lore	expect-error: E0407
 tests/conformance	tests/conformance/diagnostics/e0407_move_out_of_ref_generic.lore	expect-error: E0407
+tests/conformance	tests/conformance/diagnostics/e0407_nested_field_global.lore	expect-error: E0407
+tests/conformance	tests/conformance/diagnostics/e0407_nested_field_through_ref.lore	expect-error: E0407
 tests/conformance	tests/conformance/diagnostics/e0407_vec_deref_mut_move.lore	expect-error: E0407
 tests/conformance	tests/conformance/diagnostics/e0407_vec_move_out_of_at.lore	expect-error: E0407
 tests/conformance	tests/conformance/diagnostics/e0407_vec_slice_move_enum.lore	expect-error: E0407
 tests/conformance	tests/conformance/diagnostics/e0407_vec_slice_move_struct.lore	expect-error: E0407
 tests/conformance	tests/conformance/diagnostics/e0408_conditional_external.lore	expect-error: E0408
+tests/conformance	tests/conformance/diagnostics/e0408_defer_index_unknown.lore	expect-error: E0408
 tests/conformance	tests/conformance/diagnostics/e0408_defer_ref_reassign.lore	expect-error: E0408
 tests/conformance	tests/conformance/diagnostics/e0408_field_borrow_outlives.lore	expect-error: E0408
 tests/conformance	tests/conformance/diagnostics/e0408_global_ref_local.lore	expect-error: E0408
@@ -846,6 +857,7 @@ tests/conformance	tests/conformance/errors/trap_uncaught_exception.lore	expect: 
 tests/conformance	tests/conformance/errors/trap_uncaught_exception_backtrace.lore	expect: start
 tests/conformance	tests/conformance/errors/trap_uncaught_exception_detached.lore	expect: start
 tests/conformance	tests/conformance/errors/trap_uncaught_exception_thread.lore	expect: start
+tests/conformance	tests/conformance/errors/try_catch_caught_effect.lore	expect: body; expect: deferred 41
 tests/conformance	tests/conformance/errors/try_from_conversion.lore	expect: 42; expect: 107
 tests/conformance	tests/conformance/errors/try_operator.lore	expect: 9; expect: -1
 tests/conformance	tests/conformance/errors/try_option_custom.lore	expect: 5; expect: false
@@ -892,13 +904,17 @@ tests/conformance	tests/conformance/m5/globals_initialization.lore	expect: 43; e
 tests/conformance	tests/conformance/m5/globals_runtime.lore	expect: 1; expect: 4
 tests/conformance	tests/conformance/m5/prototypes_basic.lore	expect: 10; expect: 55
 tests/conformance	tests/conformance/m5/prototypes_ext.lore	expect: 7; expect: ok
+tests/conformance	tests/conformance/memory/array_element_borrow.lore	expect: 4; expect: 7
+tests/conformance	tests/conformance/memory/array_element_borrow_ref.lore	expect: 5; expect: 1
 tests/conformance	tests/conformance/memory/borrows.lore	expect: 2; expect: 15
 tests/conformance	tests/conformance/memory/buf_free_idempotent.lore	expect: 42; expect: true
 tests/conformance	tests/conformance/memory/defer_drop_order.lore	expect: body drop2 D2 D1 drop1; expect: breakDef drop3
+tests/conformance	tests/conformance/memory/defer_index_paths.lore	expect: 3 3 9; expect: 1 1
 tests/conformance	tests/conformance/memory/defer_outer_drop_order.lore	expect: body c=3 3 D2 2 D1 1
 tests/conformance	tests/conformance/memory/defer_outer_move.lore	expect: ~1 body take2 ~2; expect: x=3 y=3 ~3
 tests/conformance	tests/conformance/memory/defer_outer_mutate.lore	expect: 6 16
 tests/conformance	tests/conformance/memory/defer_outer_vec.lore	expect: body; expect: s=ab
+tests/conformance	tests/conformance/memory/defer_path_deep.lore	expect: 43; expect: 1
 tests/conformance	tests/conformance/memory/defer_path_precision.lore	expect: 27; expect: 9
 tests/conformance	tests/conformance/memory/defer_ref_aggregate.lore	expect: 7; expect: 5
 tests/conformance	tests/conformance/memory/drop_compositional.lore	expect: scope; expect: 12
@@ -920,6 +936,8 @@ tests/conformance	tests/conformance/memory/match_reference_walk.lore	expect: 3 3
 tests/conformance	tests/conformance/memory/match_through_reference.lore	expect: 4 5 -1 9 -1 9 0 9 end; expect: ~3
 tests/conformance	tests/conformance/memory/moves.lore	expect: 1; expect: 2
 tests/conformance	tests/conformance/memory/nested_field_assignment.lore	expect: 15; expect: 22
+tests/conformance	tests/conformance/memory/nested_field_move.lore	expect: 12; expect: 3
+tests/conformance	tests/conformance/memory/nested_field_move_cleanup.lore	expect: 7; expect: 2
 tests/conformance	tests/conformance/memory/owned_slots.lore	expect: 182 1.5 ~77 ~1 ~12 ~2 | ~10 ~0; expect: 10 ~1 ~3
 tests/conformance	tests/conformance/memory/path_sensitive_moves.lore	expect: 3; expect: 7
 tests/conformance	tests/conformance/memory/recursive_box_free.lore	expect: 20000; expect: 15
@@ -953,14 +971,17 @@ tests/conformance	tests/conformance/memory/vec_slices_drop.lore	expect: 1 c3; ex
 tests/conformance	tests/conformance/memory/vec_slices_enum.lore	expect: line 7; expect: dot
 tests/conformance	tests/conformance/memory/vec_slices_nested_collections.lore	expect: 2 4; expect: 3 7 0
 tests/conformance	tests/conformance/memory/vec_slices_struct.lore	expect: 1 2; expect: 3
+tests/conformance	tests/conformance/memory/vec_u8_slots.lore	expect: 4 250 0 true 255 42 200 9 true 200 3; expect: -5 127 -128 3
 tests/conformance	tests/conformance/migration/e0347_defer_identifier.lore	expect-error: E0347
 tests/conformance	tests/conformance/migration/e0347_do_identifier.lore	expect-error: E0347
 tests/conformance	tests/conformance/migration/e0347_fn_keyword.lore	expect-error: E0347
 tests/conformance	tests/conformance/migration/e0347_goto_identifier.lore	expect-error: E0347
 tests/conformance	tests/conformance/migration/e0347_loop_identifier.lore	expect-error: E0347
 tests/conformance	tests/conformance/migration/e0347_reserved_keyword.lore	expect-error: E0347
+tests/conformance	tests/conformance/modules/generic_constructor_ambiguity.lore	expect: 5; expect: 6
 tests/conformance	tests/conformance/modules/private_helpers.lore	expect: 51; expect: 94
 tests/conformance	tests/conformance/modules/private_trap_frames.lore	test: colliding private function names keep source names in trap frames
+tests/conformance	tests/conformance/modules/support/generic_pub_types.lore	
 tests/conformance	tests/conformance/modules/support/private_a.lore	Support module for per-module private namespace tests.
 tests/conformance	tests/conformance/modules/support/private_b.lore	Support module for per-module private namespace tests.
 tests/conformance	tests/conformance/modules/support/private_pub.lore	Support module for per-module private namespace tests.
@@ -973,6 +994,8 @@ tests/conformance	tests/conformance/optimizer/check_elision.lore	expect: 31; exp
 tests/conformance	tests/conformance/optimizer/check_elision_edges.lore	expect: 30; expect: -1
 tests/conformance	tests/conformance/optimizer/defer_cleanup.lore	expect: a b D2 D1; expect: D2 D1 7
 tests/conformance	tests/conformance/optimizer/divmod_ranges.lore	expect: 661597; expect: 932
+tests/conformance	tests/conformance/optimizer/field_len_bounds.lore	expect: 21 21 6 21 3
+tests/conformance	tests/conformance/optimizer/field_len_mutation.lore	expect: 5
 tests/conformance	tests/conformance/optimizer/float_folding.lore	expect: 7.5; expect: 0.300000012
 tests/conformance	tests/conformance/optimizer/for_contracts.lore	expect: 0; expect: 1
 tests/conformance	tests/conformance/optimizer/globals_ext.lore	expect: 5; expect: 10
@@ -1016,6 +1039,7 @@ tests/conformance	tests/conformance/runtime/remainder_sign.lore	expect: 1; expec
 tests/conformance	tests/conformance/runtime/slot_len_access.lore	expect: 30 20 40 25 99
 tests/conformance	tests/conformance/runtime/string_over_65535.lore	expect: 131072; expect: 131080
 tests/conformance	tests/conformance/runtime/trap_alloc.lore	test: allocation failed trap
+tests/conformance	tests/conformance/runtime/trap_array_element_borrow_oob.lore	test: borrowing an out-of-bounds local fixed-array element traps R0010
 tests/conformance	tests/conformance/runtime/trap_array_oob.lore	test: array index out of bounds trap
 tests/conformance	tests/conformance/runtime/trap_assert.lore	test: assertion failed trap
 tests/conformance	tests/conformance/runtime/trap_call_depth.lore	expect: start
@@ -1085,6 +1109,7 @@ tests/conformance	tests/conformance/semantics/float_compound_assignment.lore	exp
 tests/conformance	tests/conformance/semantics/generic_annotation_inference.lore	expect: 7; expect: pair 1 2
 tests/conformance	tests/conformance/semantics/generic_inference.lore	expect: 7; expect: 5
 tests/conformance	tests/conformance/semantics/generic_method_inference.lore	expect: 7; expect: 9
+tests/conformance	tests/conformance/semantics/generic_nested_inference.lore	expect: 1; expect: 2
 tests/conformance	tests/conformance/semantics/generic_traits.lore	expect: 7; expect: true
 tests/conformance	tests/conformance/semantics/goto_basic.lore	expect: 4; expect: 10
 tests/conformance	tests/conformance/semantics/goto_cleanup.lore	expect: d1;f1;; expect: d20;f1;d21;f2;

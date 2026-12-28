@@ -2,7 +2,6 @@ path	area	lines	summary
 .agents/skills/ROADMAP.md	.agents	79	Lore Skills Inventory
 .agents/skills/UPSTREAM-ATTRIBUTION.md	.agents	49	Imported Skills Attribution
 .agents/skills/abi-and-calling-conventions/SKILL.md	.agents	111	ABI and Calling Conventions
-.agents/skills/lore-index/SKILL.md	.agents	70	Lore Project Index
 .agents/skills/agent-ergonomics/SKILL.md	.agents	47	Agent Ergonomics
 .agents/skills/assembly-arm/SKILL.md	.agents	230	ARM / AArch64 Assembly
 .agents/skills/assembly-arm/references/reference.md	.agents	184	AArch64 / ARM Assembly Reference
@@ -91,6 +90,7 @@ path	area	lines	summary
 .agents/skills/lldb/references/gdb-lldb-map.md	.agents	142	GDB to LLDB Command Map
 .agents/skills/llvm-ir-and-passes/SKILL.md	.agents	106	LLVM IR and Passes
 .agents/skills/llvm-passes/SKILL.md	.agents	240	LLVM Passes
+.agents/skills/lore-index/SKILL.md	.agents	70	Lore Project Index
 .agents/skills/lsp-and-editors/SKILL.md	.agents	40	Language Server and Editor Support
 .agents/skills/makefile/SKILL.md	.agents	72	Makefiles for Building a Language
 .agents/skills/makefile/references/gotchas.md	.agents	66	Makefile Gotchas for Language Projects
@@ -131,114 +131,114 @@ path	area	lines	summary
 .github/workflows/ci.yml	.github	157	
 .github/workflows/nightly.yml	.github	110	
 .gitignore	root	25	
-CHANGELOG.md	root	1625	Changelog
+CHANGELOG.md	root	1754	Changelog
 CODE_OF_CONDUCT.md	root	83	Code of Conduct
 CONTRIBUTING.md	root	150	Contributing to Lore
 LICENSE	root	21	
-Makefile	root	368	
+Makefile	root	369	
 README.md	root	333	Lore
 SECURITY.md	root	140	Security policy
 VERSION	root	1	
 benchmarks/README.md	benchmarks	91	Lore Benchmarks
-benchmarks/arith/bench.lore	benchmarks/arith	15	
 benchmarks/arith/bench.c	benchmarks/arith	15	
+benchmarks/arith/bench.lore	benchmarks/arith	15	
 benchmarks/arith/bench.rs	benchmarks/arith	10	
 benchmarks/arith/expected.txt	benchmarks/arith	1	
-benchmarks/drop/bench.lore	benchmarks/drop	34	
 benchmarks/drop/bench.c	benchmarks/drop	35	
+benchmarks/drop/bench.lore	benchmarks/drop	34	
 benchmarks/drop/bench.rs	benchmarks/drop	33	
 benchmarks/drop/expected.txt	benchmarks/drop	2	
-benchmarks/fib/bench.lore	benchmarks/fib	15	
 benchmarks/fib/bench.c	benchmarks/fib	13	
+benchmarks/fib/bench.lore	benchmarks/fib	15	
 benchmarks/fib/bench.rs	benchmarks/fib	7	
 benchmarks/fib/expected.txt	benchmarks/fib	1	
-benchmarks/generics/bench.lore	benchmarks/generics	22	
 benchmarks/generics/bench.c	benchmarks/generics	23	
+benchmarks/generics/bench.lore	benchmarks/generics	22	
 benchmarks/generics/bench.rs	benchmarks/generics	22	
 benchmarks/generics/expected.txt	benchmarks/generics	1	
-benchmarks/hash/bench.lore	benchmarks/hash	16	
 benchmarks/hash/bench.c	benchmarks/hash	16	
+benchmarks/hash/bench.lore	benchmarks/hash	16	
 benchmarks/hash/bench.rs	benchmarks/hash	11	
 benchmarks/hash/expected.txt	benchmarks/hash	1	
-benchmarks/json/bench.lore	benchmarks/json	81	
 benchmarks/json/bench.c	benchmarks/json	65	
+benchmarks/json/bench.lore	benchmarks/json	81	
 benchmarks/json/bench.rs	benchmarks/json	61	
 benchmarks/json/expected.txt	benchmarks/json	1	
-benchmarks/map/bench.lore	benchmarks/map	39	
 benchmarks/map/bench.c	benchmarks/map	48	out = 0; return 0;
+benchmarks/map/bench.lore	benchmarks/map	39	
 benchmarks/map/bench.rs	benchmarks/map	37	
 benchmarks/map/expected.txt	benchmarks/map	2	
-benchmarks/realworld/FINDINGS.md	benchmarks/realworld	471	Findings from the real-world programs
+benchmarks/realworld/FINDINGS.md	benchmarks/realworld	576	Findings from the real-world programs
 benchmarks/realworld/README.md	benchmarks/realworld	88	Real-world benchmarks
-benchmarks/realworld/checksum/bench.lore	benchmarks/realworld	185	SHA-256 and CRC-32 over a generated buffer.
 benchmarks/realworld/checksum/bench.c	benchmarks/realworld	132	SHA-256 and CRC-32 over a generated buffer. See bench.lore.
 benchmarks/realworld/checksum/bench.go	benchmarks/realworld	141	
+benchmarks/realworld/checksum/bench.lore	benchmarks/realworld	185	SHA-256 and CRC-32 over a generated buffer.
 benchmarks/realworld/checksum/bench.rs	benchmarks/realworld	114	
 benchmarks/realworld/checksum/expected_full.txt	benchmarks/realworld	3	
 benchmarks/realworld/checksum/expected_small.txt	benchmarks/realworld	3	
-benchmarks/realworld/exchange/bench.lore	benchmarks/realworld	303	Order matching engine: price-time priority limit order book.
 benchmarks/realworld/exchange/bench.c	benchmarks/realworld	223	Order matching engine: price-time priority limit order book. See bench.lore.
 benchmarks/realworld/exchange/bench.go	benchmarks/realworld	215	
+benchmarks/realworld/exchange/bench.lore	benchmarks/realworld	303	Order matching engine: price-time priority limit order book.
 benchmarks/realworld/exchange/bench.rs	benchmarks/realworld	229	
 benchmarks/realworld/exchange/expected_full.txt	benchmarks/realworld	13	
 benchmarks/realworld/exchange/expected_small.txt	benchmarks/realworld	13	
-benchmarks/realworld/http/bench.lore	benchmarks/realworld	605	HTTP/1.1 request parser, trie router and handlers.
 benchmarks/realworld/http/bench.c	benchmarks/realworld	510	HTTP/1.1 request parser, trie router and handlers. See bench.lore.
 benchmarks/realworld/http/bench.go	benchmarks/realworld	387	
+benchmarks/realworld/http/bench.lore	benchmarks/realworld	605	HTTP/1.1 request parser, trie router and handlers.
 benchmarks/realworld/http/bench.rs	benchmarks/realworld	321	
 benchmarks/realworld/http/expected_full.txt	benchmarks/realworld	10	
 benchmarks/realworld/http/expected_small.txt	benchmarks/realworld	10	
-benchmarks/realworld/json/bench.lore	benchmarks/realworld	570	JSON parser, validator and serializer over a generated document.
 benchmarks/realworld/json/bench.c	benchmarks/realworld	462	JSON parser, validator and serializer. See bench.lore.
 benchmarks/realworld/json/bench.go	benchmarks/realworld	441	
+benchmarks/realworld/json/bench.lore	benchmarks/realworld	570	JSON parser, validator and serializer over a generated document.
 benchmarks/realworld/json/bench.rs	benchmarks/realworld	397	
 benchmarks/realworld/json/expected_full.txt	benchmarks/realworld	13	
 benchmarks/realworld/json/expected_small.txt	benchmarks/realworld	13	
-benchmarks/realworld/kvstore/bench.lore	benchmarks/realworld	434	Ordered key-value store: a B-tree index with a checksummed write-ahead log.
 benchmarks/realworld/kvstore/bench.c	benchmarks/realworld	309	Ordered key-value store: B-tree index plus write-ahead log. See bench.lore.
 benchmarks/realworld/kvstore/bench.go	benchmarks/realworld	286	
+benchmarks/realworld/kvstore/bench.lore	benchmarks/realworld	434	Ordered key-value store: a B-tree index with a checksummed write-ahead log.
 benchmarks/realworld/kvstore/bench.rs	benchmarks/realworld	271	
 benchmarks/realworld/kvstore/expected_full.txt	benchmarks/realworld	4	
 benchmarks/realworld/kvstore/expected_small.txt	benchmarks/realworld	4	
-benchmarks/realworld/logs/bench.lore	benchmarks/realworld	242	Web server log analyser: generate log lines, parse them, aggregate per path
 benchmarks/realworld/logs/bench.c	benchmarks/realworld	248	Web server log analyser. See bench.lore. C has no standard hash map, so this
 benchmarks/realworld/logs/bench.go	benchmarks/realworld	196	
+benchmarks/realworld/logs/bench.lore	benchmarks/realworld	242	Web server log analyser: generate log lines, parse them, aggregate per path
 benchmarks/realworld/logs/bench.rs	benchmarks/realworld	149	
 benchmarks/realworld/logs/expected_full.txt	benchmarks/realworld	31	
 benchmarks/realworld/logs/expected_small.txt	benchmarks/realworld	31	
-benchmarks/realworld/lz/bench.lore	benchmarks/realworld	271	LZ77 compressor with hash chains and an LZ4-style byte format.
 benchmarks/realworld/lz/bench.c	benchmarks/realworld	206	LZ77 compressor with hash chains. See bench.lore.
 benchmarks/realworld/lz/bench.go	benchmarks/realworld	195	
+benchmarks/realworld/lz/bench.lore	benchmarks/realworld	271	LZ77 compressor with hash chains and an LZ4-style byte format.
 benchmarks/realworld/lz/bench.rs	benchmarks/realworld	176	
 benchmarks/realworld/lz/expected_full.txt	benchmarks/realworld	2	
 benchmarks/realworld/lz/expected_small.txt	benchmarks/realworld	2	
-benchmarks/realworld/pipeline/bench.lore	benchmarks/realworld	230	Payment pipeline: threads connected by bounded channels.
 benchmarks/realworld/pipeline/bench.c	benchmarks/realworld	225	Payment pipeline: threads connected by bounded channels. See bench.lore.
 benchmarks/realworld/pipeline/bench.go	benchmarks/realworld	130	
+benchmarks/realworld/pipeline/bench.lore	benchmarks/realworld	230	Payment pipeline: threads connected by bounded channels.
 benchmarks/realworld/pipeline/bench.rs	benchmarks/realworld	127	
 benchmarks/realworld/pipeline/expected_full.txt	benchmarks/realworld	2	
 benchmarks/realworld/pipeline/expected_small.txt	benchmarks/realworld	2	
-benchmarks/realworld/query/bench.lore	benchmarks/realworld	891	SQL-like query engine over an in-memory shop database.
 benchmarks/realworld/query/bench.c	benchmarks/realworld	655	SQL-like query engine over an in-memory shop database. See bench.lore.
 benchmarks/realworld/query/bench.go	benchmarks/realworld	681	
+benchmarks/realworld/query/bench.lore	benchmarks/realworld	891	SQL-like query engine over an in-memory shop database.
 benchmarks/realworld/query/bench.rs	benchmarks/realworld	533	
 benchmarks/realworld/query/expected_full.txt	benchmarks/realworld	60	
 benchmarks/realworld/query/expected_small.txt	benchmarks/realworld	60	
-benchmarks/realworld/render/bench.lore	benchmarks/realworld	306	Ray tracer with a worker pool: reflective spheres on a checkered floor.
 benchmarks/realworld/render/bench.c	benchmarks/realworld	287	Ray tracer with a worker pool. See bench.lore.
 benchmarks/realworld/render/bench.go	benchmarks/realworld	200	
+benchmarks/realworld/render/bench.lore	benchmarks/realworld	306	Ray tracer with a worker pool: reflective spheres on a checkered floor.
 benchmarks/realworld/render/bench.rs	benchmarks/realworld	208	
 benchmarks/realworld/render/expected_full.txt	benchmarks/realworld	19	
 benchmarks/realworld/render/expected_small.txt	benchmarks/realworld	19	
-benchmarks/realworld/roads/bench.lore	benchmarks/realworld	332	Route finder: Dijkstra and A* on a generated road network.
 benchmarks/realworld/roads/bench.c	benchmarks/realworld	236	Route finder: Dijkstra and A* on a generated road network. See bench.lore.
 benchmarks/realworld/roads/bench.go	benchmarks/realworld	219	
+benchmarks/realworld/roads/bench.lore	benchmarks/realworld	332	Route finder: Dijkstra and A* on a generated road network.
 benchmarks/realworld/roads/bench.rs	benchmarks/realworld	211	
 benchmarks/realworld/roads/expected_full.txt	benchmarks/realworld	11	
 benchmarks/realworld/roads/expected_small.txt	benchmarks/realworld	11	
-benchmarks/realworld/script/bench.lore	benchmarks/realworld	572	Script language: a tokenizer, a one-pass compiler and a stack machine.
 benchmarks/realworld/script/bench.c	benchmarks/realworld	489	Script language: tokenizer, one-pass compiler and stack machine. See bench.lore.
 benchmarks/realworld/script/bench.go	benchmarks/realworld	522	
+benchmarks/realworld/script/bench.lore	benchmarks/realworld	572	Script language: a tokenizer, a one-pass compiler and a stack machine.
 benchmarks/realworld/script/bench.rs	benchmarks/realworld	490	
 benchmarks/realworld/script/expected_full.txt	benchmarks/realworld	12	
 benchmarks/realworld/script/expected_small.txt	benchmarks/realworld	12	
@@ -246,20 +246,20 @@ benchmarks/results/realworld.json	benchmarks/results	567
 benchmarks/results/realworld.md	benchmarks/results	115	Real-world benchmark results
 benchmarks/results/summary.json	benchmarks/results	157	
 benchmarks/results/summary.md	benchmarks/results	48	Lore benchmark summary (0.6.0-m5)
-benchmarks/strings/bench.lore	benchmarks/strings	18	
 benchmarks/strings/bench.c	benchmarks/strings	17	
+benchmarks/strings/bench.lore	benchmarks/strings	18	
 benchmarks/strings/bench.rs	benchmarks/strings	13	
 benchmarks/strings/expected.txt	benchmarks/strings	2	
-benchmarks/struct/bench.lore	benchmarks/struct	26	
 benchmarks/struct/bench.c	benchmarks/struct	22	
+benchmarks/struct/bench.lore	benchmarks/struct	26	
 benchmarks/struct/bench.rs	benchmarks/struct	18	
 benchmarks/struct/expected.txt	benchmarks/struct	2	
-benchmarks/threads/bench.lore	benchmarks/threads	25	
 benchmarks/threads/bench.c	benchmarks/threads	30	
+benchmarks/threads/bench.lore	benchmarks/threads	25	
 benchmarks/threads/bench.rs	benchmarks/threads	20	
 benchmarks/threads/expected.txt	benchmarks/threads	1	
-benchmarks/vec/bench.lore	benchmarks/vec	21	
 benchmarks/vec/bench.c	benchmarks/vec	25	
+benchmarks/vec/bench.lore	benchmarks/vec	21	
 benchmarks/vec/bench.rs	benchmarks/vec	12	
 benchmarks/vec/expected.txt	benchmarks/vec	1	
 bootstrap/codegen.lore	bootstrap	2617	Lore self-hosting subset compiler: C backend.
@@ -282,7 +282,7 @@ docs/guide/migration/0.5.0-m4.md	docs/guide	88	Migrating to Lore 0.5.0-m4 (M4)
 docs/guide/migration/0.6.0-m5.md	docs/guide	112	Migrating to Lore 0.6.0-m5 (M5)
 docs/guide/migration/0.6.0-m6.md	docs/guide	111	Migrating to the production-track safety additions (M6 work)
 docs/guide/migration/README.md	docs/guide	15	Migration notes
-docs/guide/modules.md	docs/guide	101	Modules, imports, and packages
+docs/guide/modules.md	docs/guide	104	Modules, imports, and packages
 docs/guide/stdlib.md	docs/guide	60	Standard library
 docs/guide/tooling.md	docs/guide	127	Tooling guide
 docs/internals/abi.md	docs/internals	229	Lore runtime and FFI ABI (M5)
@@ -291,15 +291,15 @@ docs/internals/backend-tiering.md	docs/internals	179	Backend tiering design
 docs/internals/bootstrap.md	docs/internals	259	Bootstrap and self-hosting (M5)
 docs/internals/complexity.md	docs/internals	371	Complexity and feature inventory (M5 + production safety)
 docs/internals/contributing-guide.md	docs/internals	125	Contributor guide: where changes go and a tested first change
-docs/internals/debugging.md	docs/internals	143	Debugging Lore programs and the compiler (M5)
+docs/internals/debugging.md	docs/internals	147	Debugging Lore programs and the compiler (M5)
 docs/internals/design-review.md	docs/internals	62	Design review and simplicity guard
 docs/internals/lean-verification.md	docs/internals	201	Lean formal verification and proof-carrying Lore
 docs/internals/lsp.md	docs/internals	38	Internals: `lore lsp`
-docs/internals/memory.md	docs/internals	144	Internals: memory, heap, and layout (M5 + production safety)
-docs/internals/modules.md	docs/internals	99	Internals: modules, imports, generics, and the standard library
-docs/internals/optimizer.md	docs/internals	444	Lore optimizer and verified check elision
+docs/internals/memory.md	docs/internals	162	Internals: memory, heap, and layout (M5 + production safety)
+docs/internals/modules.md	docs/internals	104	Internals: modules, imports, generics, and the standard library
+docs/internals/optimizer.md	docs/internals	461	Lore optimizer and verified check elision
 docs/internals/packages.md	docs/internals	161	Internals: packages, separate compilation, lockfile, vendor, and cache
-docs/internals/pipeline.md	docs/internals	198	Lore M5 compiler pipeline
+docs/internals/pipeline.md	docs/internals	214	Lore M5 compiler pipeline
 docs/internals/platforms.md	docs/internals	85	Supported platforms and build prerequisites
 docs/internals/production-plan.md	docs/internals	533	Production readiness plan (post-M5)
 docs/internals/release-process.md	docs/internals	158	Lore release process (M5)
@@ -308,11 +308,11 @@ docs/internals/security.md	docs/internals	180	Lore security and threat model (M5
 docs/internals/selfhosting-guide.md	docs/internals	91	How to add a feature to the bootstrap compiler
 docs/internals/tools.md	docs/internals	71	M5 tools (`src/tools`)
 docs/internals/trusted-core.md	docs/internals	82	Lore trusted computing base (TCB) — M5
-docs/internals/unsafe-audit.md	docs/internals	215	Lore M5 unsafe / FFI / input-boundary audit
-docs/reference/cli.md	docs/reference	530	`lore` CLI reference (M5)
+docs/internals/unsafe-audit.md	docs/internals	219	Lore M5 unsafe / FFI / input-boundary audit
+docs/reference/cli.md	docs/reference	532	`lore` CLI reference (M5)
 docs/reference/coverage.md	docs/reference	60	Specification, grammar, diagnostics, and documentation coverage
-docs/reference/errors.md	docs/reference	5286	Lore M5 error and warning reference
-docs/reference/language.md	docs/reference	891	Lore M5 language reference
+docs/reference/errors.md	docs/reference	5306	Lore M5 error and warning reference
+docs/reference/language.md	docs/reference	911	Lore M5 language reference
 docs/reference/packages.md	docs/reference	36	Packages, manifests, and cache (M5)
 docs/reference/stability.md	docs/reference	103	Stability and compatibility policy
 docs/reference/stdlib/collections/arena.md	docs/reference	185	`collections::arena`
@@ -349,9 +349,9 @@ editors/emacs/lore-mode.el	editors	103
 editors/helix/README.md	editors	10	Lore for Helix
 editors/helix/languages.toml	editors	21	Copy into your Helix languages.toml (or merge into config/languages.toml).
 editors/vim/README.md	editors	27	Lore for Vim / Neovim
-editors/vim/lore.vim	editors	34	
 editors/vim/ftdetect/lore.vim	editors	5	
 editors/vim/ftplugin/lore.vim	editors	2	
+editors/vim/lore.vim	editors	34	
 editors/vim/syntax/lore.vim	editors	45	
 editors/vscode/README.md	editors	15	Lore for VS Code
 editors/vscode/extension.js	editors	23	Minimal VS Code client wiring `lore lsp --stdio` (tree-sitter grammar lives
@@ -460,9 +460,9 @@ examples/projects/minikv/util_test.lore	examples/projects	38	Checksums and sorti
 examples/projects/minikv/wal.lore	examples/projects	88	The write-ahead log.
 examples/projects/tinylang/ast.lore	examples/projects	249	Syntax tree storage shared by the parser and the interpreter.
 examples/projects/tinylang/interp.lore	examples/projects	478	Tree-walking interpreter.
-examples/projects/tinylang/lore.toml	examples/projects	3	
 examples/projects/tinylang/lexer.lore	examples/projects	153	Turns source text into tokens, one at a time.
 examples/projects/tinylang/lexer_test.lore	examples/projects	31	Unit tests for the lexer.
+examples/projects/tinylang/lore.toml	examples/projects	3	
 examples/projects/tinylang/main.lore	examples/projects	71	Interpreter for a small scripting language.
 examples/projects/tinylang/parser.lore	examples/projects	362	Recursive-descent parser: tokens to syntax tree.
 examples/projects/tinylang/tests/algorithms.args	examples/projects	2	
@@ -599,34 +599,34 @@ scripts/stage0-hash.sh	scripts	39	Deterministic source pin for stage0 (the host 
 scripts/verify-release.sh	scripts	228	Verify release artifacts: checksums, SBOM, provenance, optional signature,
 spec/00-overview.md	spec	395	Lore M5 — Overview
 spec/01-lexical.md	spec	562	Lore M3 — Lexical Structure
-spec/02-grammar.md	spec	998	Lore M3 — Grammar
-spec/03-types.md	spec	2067	Lore M5 — Types and Type Checking
-spec/04-expressions.md	spec	1232	Lore M2 — Expressions and Evaluation
-spec/05-statements.md	spec	948	Lore M3 — Statements and Control Flow
-spec/06-declarations.md	spec	936	Lore M2 — Declarations, Functions, and Entry Point
-spec/07-memory.md	spec	887	Lore M2 — Ownership, Moves, References, and Memory Model
-spec/08-errors.md	spec	314	Lore M5 — Errors, Diagnostics, Traps, and Exit Codes
+spec/02-grammar.md	spec	1000	Lore M3 — Grammar
+spec/03-types.md	spec	2083	Lore M5 — Types and Type Checking
+spec/04-expressions.md	spec	1242	Lore M2 — Expressions and Evaluation
+spec/05-statements.md	spec	960	Lore M3 — Statements and Control Flow
+spec/06-declarations.md	spec	944	Lore M2 — Declarations, Functions, and Entry Point
+spec/07-memory.md	spec	913	Lore M2 — Ownership, Moves, References, and Memory Model
+spec/08-errors.md	spec	315	Lore M5 — Errors, Diagnostics, Traps, and Exit Codes
 spec/bootstrap.md	spec	422	Lore M5 — Bootstrap and Self-Hosting Subset
 spec/budgets.toml	spec	557	Lore simplicity-guard and compile-time budgets (checked by
 spec/compatibility.md	spec	109	Lore M5 — Compatibility, Deprecation, and Migration
 spec/concurrency.md	spec	497	Lore M2 — Concurrency Model
 spec/contracts.md	spec	340	Lore M3 — Contracts, Runtime Checks, and `lore verify`
 spec/diagnostics.md	spec	328	Lore M5 — Diagnostic Registry
-spec/features.toml	spec	3162	Lore M5 feature matrix and conformance-test index.
+spec/features.toml	spec	3170	Lore M5 feature matrix and conformance-test index.
 spec/ffi.md	spec	219	Lore M2 — Foreign Function Interface
-spec/modules.md	spec	156	Lore M5 — Modules and Imports
+spec/modules.md	spec	157	Lore M5 — Modules and Imports
 spec/packages.md	spec	388	Lore — Packages, Separate Compilation, and Build Cache
-spec/runtime.md	spec	1036	Lore M5 — Native Backend, Runtime ABI, and IR
+spec/runtime.md	spec	1059	Lore M5 — Native Backend, Runtime ABI, and IR
 spec/stdlib.md	spec	229	Lore M5 — Standard Library
 spec/style.md	spec	63	Lore M5 — Canonical Style and Formatter
-spec/tooling.md	spec	407	Lore M5 — Tooling Command Contracts
+spec/tooling.md	spec	408	Lore M5 — Tooling Command Contracts
 spec/unchecked-waivers.toml	spec	18	Approved unchecked-boundary waivers (Phase 1 / M6 safety model).
 spec/version.md	spec	226	Lore Versions and Compatibility
 src/ast/ast.c	src/ast	74	
 src/ast/ast.h	src/ast	1027	
 src/codegen/bc_analysis.c	src/codegen	1064	
 src/codegen/bc_analysis.h	src/codegen	24	
-src/codegen/emit_c.c	src/codegen	5055	
+src/codegen/emit_c.c	src/codegen	5162	
 src/codegen/emit_c.h	src/codegen	41	Optional per-function definition mask for one part of a split program.
 src/codegen/emit_native.c	src/codegen	563	Direct machine-code backend: module setup, the choice of what to emit, and
 src/codegen/emit_native.h	src/codegen	39	The concrete target of this host, or NATIVE_TARGET_HOST when the direct
@@ -665,36 +665,36 @@ src/common/source.c	src/common	273
 src/common/source.h	src/common	70	Owns the raw source bytes and the line-start table. If the file begins with
 src/common/util.c	src/common	45	
 src/common/util.h	src/common	45	Checked size arithmetic.
-src/driver/driver.c	src/driver	5928	
+src/driver/driver.c	src/driver	5933	
 src/driver/driver.h	src/driver	6	
 src/driver/frontend.c	src/driver	736	
 src/driver/frontend.h	src/driver	92	
-src/ir/analyze.c	src/ir	2907	Bounds for bounded compile-time analysis. Functions larger than these get
+src/ir/analyze.c	src/ir	4104	Bounds for bounded compile-time analysis. Functions larger than these get
 src/ir/analyze.h	src/ir	23	Proof bits produced by the range/flow analysis and required by the
 src/ir/builtins.c	src/ir	471	out_kind = TY_CHAN;
 src/ir/builtins.h	src/ir	38	Every builtin whose operand types depend on a concurrency handle's payload
-src/ir/bytecode.c	src/ir	1166	
-src/ir/bytecode.h	src/ir	399	Encoded module layout (all multi-byte values little-endian):
+src/ir/bytecode.c	src/ir	1189	
+src/ir/bytecode.h	src/ir	408	Encoded module layout (all multi-byte values little-endian):
 src/ir/cfg.c	src/ir	3027	------------------------------------------------------------------
 src/ir/cfg.h	src/ir	141	Deterministic CFG/SSA view derived from verified typed bytecode. The view
 src/ir/layout.c	src/ir	526	out = value;
 src/ir/layout.h	src/ir	44	Shared Lore M2 memory layout (LP64 target: 64-bit pointers and 64-bit
-src/ir/lower.c	src/ir	4900	
+src/ir/lower.c	src/ir	4907	
 src/ir/lower.h	src/ir	15	Lower a semantically checked program to typed bytecode. Returns true on
-src/ir/optimize.c	src/ir	4231	
+src/ir/optimize.c	src/ir	4234	
 src/ir/optimize.h	src/ir	60	Check-site accounting for the final bytecode of one function. Elided sites
 src/ir/proof.c	src/ir	726	
 src/ir/proof.h	src/ir	45	Emit a deterministic, machine-readable JSON certificate for a verified
-src/ir/verify.c	src/ir	2878	
+src/ir/verify.c	src/ir	2904	
 src/lexer/lexer.c	src/lexer	1139	
 src/lexer/lexer.h	src/lexer	27	Lex the entire source. On success appends a trailing TK_EOF token (offset ==
 src/lexer/token.h	src/lexer	133	
 src/main.c	src	5	
 src/parser/parser.c	src/parser	4609	
 src/parser/parser.h	src/parser	26	Parse a complete token stream. On success stores an arena-allocated Program
-src/runtime/rt.c	src/runtime	5437	------------------------------------------------------------------
-src/runtime/rt.h	src/runtime	1179	Public runtime ABI (versioned). Generated release programs and the
-src/sema/sema.c	src/sema	25107	
+src/runtime/rt.c	src/runtime	5790	ThreadSanitizer rejects C11 atomic_thread_fence (GCC -Werror=tsan) even
+src/runtime/rt.h	src/runtime	1194	Public runtime ABI (versioned). Generated release programs and the
+src/sema/sema.c	src/sema	25919	
 src/sema/sema.h	src/sema	137	
 src/tools/doc.c	src/tools	1269	
 src/tools/doc.h	src/tools	7	CLI: lore doc [check|build] [--check] [--build] [--json]
@@ -716,7 +716,7 @@ src/tools/testcmd.c	src/tools	1216
 src/tools/testcmd.h	src/tools	7	CLI: lore test [paths...] [-run regex] [--docs] [--json] [--native]
 src/verify/verify.c	src/verify	5728	
 src/verify/verify.h	src/verify	97	
-src/vm/vm.c	src/vm	5572	
+src/vm/vm.c	src/vm	5962	
 src/vm/vm.h	src/vm	47	
 stdlib/README.md	stdlib	73	Lore standard library (`stdlib/`)
 stdlib/collections/arena.lore	stdlib/collections	244	@module collections::arena
@@ -725,7 +725,7 @@ stdlib/collections/key.lore	stdlib/collections	502	@module collections::key
 stdlib/collections/lockfree.lore	stdlib/collections	335	@module collections::lockfree
 stdlib/collections/map.lore	stdlib/collections	568	@module collections::map
 stdlib/collections/set.lore	stdlib/collections	288	@module collections::set
-stdlib/collections/vec.lore	stdlib/collections	844	@module collections::vec
+stdlib/collections/vec.lore	stdlib/collections	832	@module collections::vec
 stdlib/core/mod.lore	stdlib/core	165	@module core
 stdlib/io/mod.lore	stdlib/io	114	@module io
 stdlib/math/mod.lore	stdlib/math	455	@module math
@@ -887,6 +887,7 @@ tests/conformance/concurrency/atomic_ops.lore	tests/conformance	37
 tests/conformance/concurrency/atomic_orderings.lore	tests/conformance	57	test: explicit atomic memory orderings, fences, and release/acquire litmus
 tests/conformance/concurrency/chan_basic.lore	tests/conformance	30	
 tests/conformance/concurrency/chan_close_worker.lore	tests/conformance	25	
+tests/conformance/concurrency/chan_mpmc_stress.lore	tests/conformance	107	test: bounded/unbounded channel multi-producer/multi-consumer stress, non-power-of-two and capacity-1 rings, FIFO, tr...
 tests/conformance/concurrency/chan_multiple.lore	tests/conformance	31	
 tests/conformance/concurrency/chan_producer.lore	tests/conformance	22	
 tests/conformance/concurrency/chan_recv_opt.lore	tests/conformance	45	test: value-returning channel receive returns Option without a dummy out local
@@ -1053,7 +1054,7 @@ tests/conformance/diagnostics/e0314_pointer_arith_rhs.lore	tests/conformance	10	
 tests/conformance/diagnostics/e0314_string_order_bool.lore	tests/conformance	8	test: e0314_string_order_bool
 tests/conformance/diagnostics/e0314_string_order_mixed.lore	tests/conformance	8	test: e0314_string_order_mixed
 tests/conformance/diagnostics/e0315_main_signature.lore	tests/conformance	6	test: e0315_main_signature
-tests/conformance/diagnostics/e0315_missing_main.lore	tests/conformance	6	test: e0315_missing_main
+tests/conformance/diagnostics/e0315_missing_main.lore	tests/conformance	4	test: an extern declaration named main is not a main definition
 tests/conformance/diagnostics/e0316_assign_function.lore	tests/conformance	7	test: e0316_assign_function
 tests/conformance/diagnostics/e0316_function_as_value.lore	tests/conformance	7	test: e0316_function_as_value
 tests/conformance/diagnostics/e0316_slot_builtin_value.lore	tests/conformance	8	test: a raw slot operation cannot become a function value
@@ -1130,6 +1131,7 @@ tests/conformance/diagnostics/e0341_module_not_found.lore	tests/conformance	7	te
 tests/conformance/diagnostics/e0342_generic_args.lore	tests/conformance	8	test: e0342_generic_args
 tests/conformance/diagnostics/e0342_method_explicit_arity.lore	tests/conformance	14	test: explicit generic method type arguments must match the declared count
 tests/conformance/diagnostics/e0342_method_inference.lore	tests/conformance	14	test: uninferrable generic method call reports E0342
+tests/conformance/diagnostics/e0342_nested_generic_inference.lore	tests/conformance	9	test: uninferrable nested generic struct field reports E0342
 tests/conformance/diagnostics/e0343_array_type.lore	tests/conformance	8	test: e0343_array_type
 tests/conformance/diagnostics/e0343_atomic_payload_str.lore	tests/conformance	6	test: atomic payload must be bool or an integer type
 tests/conformance/diagnostics/e0343_invalid_pointer_target.lore	tests/conformance	7	test: pointer target type must be a Copy scalar
@@ -1158,6 +1160,7 @@ tests/conformance/diagnostics/e0349_field_move_drop.lore	tests/conformance	20	te
 tests/conformance/diagnostics/e0349_generic_drop_aggregate.lore	tests/conformance	27	test: a generic aggregate cannot become recursive and drop-managed at once
 tests/conformance/diagnostics/e0349_generic_drop_args.lore	tests/conformance	12	test: generic drop must pass its own type parameters through in order
 tests/conformance/diagnostics/e0349_mutex_payload_drop.lore	tests/conformance	14	test: drop types cannot be stored in concurrency payloads
+tests/conformance/diagnostics/e0349_nested_field_move_drop.lore	tests/conformance	13	test: moving a nested field out of a destructor-managed aggregate is E0349
 tests/conformance/diagnostics/e0349_recursive_drop.lore	tests/conformance	8	test: drop-managed recursive type cannot store itself in its field
 tests/conformance/diagnostics/e0350_atomic_wait_outside_unchecked.lore	tests/conformance	7	test: atomic wait/wake are restricted to unchecked boundaries
 tests/conformance/diagnostics/e0350_unchecked_control.lore	tests/conformance	7	test: unchecked annotation must be printable
@@ -1202,6 +1205,7 @@ tests/conformance/diagnostics/e0356_match_arm_void.lore	tests/conformance	11	tes
 tests/conformance/diagnostics/e0356_match_expr_context.lore	tests/conformance	10	test: e0356_match_expr_context
 tests/conformance/diagnostics/e0357_defer_break.lore	tests/conformance	8	test: e0357_defer_break
 tests/conformance/diagnostics/e0357_defer_continue.lore	tests/conformance	8	test: e0357_defer_continue
+tests/conformance/diagnostics/e0357_defer_deep_field_move.lore	tests/conformance	21	test: moving a deep observed field path after a defer is E0357
 tests/conformance/diagnostics/e0357_defer_misplaced.lore	tests/conformance	6	test: e0357_defer_misplaced
 tests/conformance/diagnostics/e0357_defer_move_after.lore	tests/conformance	17	test: moving an outer value after a defer references it is E0357
 tests/conformance/diagnostics/e0357_defer_nested_field_move.lore	tests/conformance	13	test: moving an observed nested field after a defer is E0357
@@ -1353,9 +1357,11 @@ tests/conformance/diagnostics/e0401_loop_move.lore	tests/conformance	12	test: e0
 tests/conformance/diagnostics/e0401_match_arm_move.lore	tests/conformance	15	test: e0401_match_arm_move
 tests/conformance/diagnostics/e0401_match_guard_move.lore	tests/conformance	20	test: a guard cannot consume the payload it inspects
 tests/conformance/diagnostics/e0401_match_takes_drop_payload.lore	tests/conformance	23	test: binding a drop-managed payload moves the matched variable
+tests/conformance/diagnostics/e0401_nested_field_use_after.lore	tests/conformance	12	test: using an overlapping nested moved field path after a move is E0401
 tests/conformance/diagnostics/e0401_payload_move.lore	tests/conformance	10	test: non-Copy channel payload is moved into chan_send
 tests/conformance/diagnostics/e0401_use_after_move.lore	tests/conformance	10	test: e0401_use_after_move
 tests/conformance/diagnostics/e0401_vec_use_after_move.lore	tests/conformance	11	test: a pushed value belongs to the Vec
+tests/conformance/diagnostics/e0402_array_element_borrow_conflict.lore	tests/conformance	8	test: mutable array element borrows of the same array conflict in one call
 tests/conformance/diagnostics/e0402_borrow_conflict.lore	tests/conformance	10	test: e0402_borrow_conflict
 tests/conformance/diagnostics/e0402_copy_mut_ref_local.lore	tests/conformance	9	test: e0402_copy_mut_ref_local
 tests/conformance/diagnostics/e0402_field_borrow_two_mut.lore	tests/conformance	16	test: two mutable borrows of one struct cannot be live together
@@ -1429,11 +1435,13 @@ tests/conformance/diagnostics/e0404_vec_shared_element.lore	tests/conformance	16
 tests/conformance/diagnostics/e0404_vec_slice_element_shared.lore	tests/conformance	16	test: cannot mutably borrow an element of a shared slice
 tests/conformance/diagnostics/e0404_vec_slice_field_write.lore	tests/conformance	15	test: cannot write a field through a shared Vec slice
 tests/conformance/diagnostics/e0404_vec_slice_shared_mut.lore	tests/conformance	12	test: cannot mutably slice through a shared vector reference
+tests/conformance/diagnostics/e0405_array_ref_element.lore	tests/conformance	8	test: borrowing a reference element of a fixed array is E0405
 tests/conformance/diagnostics/e0405_block_const_borrow.lore	tests/conformance	8	test: e0405_block_const_borrow
 tests/conformance/diagnostics/e0405_borrow_ref_param.lore	tests/conformance	10	test: e0405_borrow_ref_param
 tests/conformance/diagnostics/e0405_const_borrow.lore	tests/conformance	8	test: e0405_const_borrow
 tests/conformance/diagnostics/e0405_field_of_call_value.lore	tests/conformance	14	test: an array field of a returned value cannot be borrowed
 tests/conformance/diagnostics/e0405_field_of_global.lore	tests/conformance	14	test: a field of a global cannot be borrowed
+tests/conformance/diagnostics/e0405_global_array_element.lore	tests/conformance	8	test: borrowing an element of a global fixed array is E0405
 tests/conformance/diagnostics/e0405_global_borrow.lore	tests/conformance	10	test: e0405_global_borrow
 tests/conformance/diagnostics/e0405_invalid_borrow_target.lore	tests/conformance	9	test: e0405_invalid_borrow_target
 tests/conformance/diagnostics/e0406_cannot_assign_reference.lore	tests/conformance	9	test: e0406_cannot_assign_reference
@@ -1442,11 +1450,14 @@ tests/conformance/diagnostics/e0406_slice_binding_assign.lore	tests/conformance	
 tests/conformance/diagnostics/e0407_match_ref_payload.lore	tests/conformance	14	test: a match through a reference cannot move a non-Copy payload out
 tests/conformance/diagnostics/e0407_move_out_of_borrowed.lore	tests/conformance	10	test: e0407_move_out_of_borrowed
 tests/conformance/diagnostics/e0407_move_out_of_ref_generic.lore	tests/conformance	14	test: without a Copy bound a value cannot be read out of a reference
+tests/conformance/diagnostics/e0407_nested_field_global.lore	tests/conformance	9	test: moving a nested non-Copy field out of a global is E0407
+tests/conformance/diagnostics/e0407_nested_field_through_ref.lore	tests/conformance	11	test: moving a nested non-Copy field through a reference is E0407
 tests/conformance/diagnostics/e0407_vec_deref_mut_move.lore	tests/conformance	12	test: a Vec cannot be moved out of a mutable reference
 tests/conformance/diagnostics/e0407_vec_move_out_of_at.lore	tests/conformance	16	test: an element cannot be moved out through a reference
 tests/conformance/diagnostics/e0407_vec_slice_move_enum.lore	tests/conformance	16	test: an enum element cannot move out of a Vec slice view
 tests/conformance/diagnostics/e0407_vec_slice_move_struct.lore	tests/conformance	15	test: a struct element cannot move out of a Vec slice view
 tests/conformance/diagnostics/e0408_conditional_external.lore	tests/conformance	10	test: a conditional assignment does not clear a reference to a local
+tests/conformance/diagnostics/e0408_defer_index_unknown.lore	tests/conformance	11	test: defer observing a dynamic index keeps reference storage sound for all elements
 tests/conformance/diagnostics/e0408_defer_ref_reassign.lore	tests/conformance	12	test: reassigning an observed reference aggregate after a defer is E0408
 tests/conformance/diagnostics/e0408_field_borrow_outlives.lore	tests/conformance	14	test: a reference to a field of a local cannot be returned
 tests/conformance/diagnostics/e0408_global_ref_local.lore	tests/conformance	7	test: e0408_global_ref_local
@@ -1547,6 +1558,7 @@ tests/conformance/errors/trap_uncaught_exception.lore	tests/conformance	19	test:
 tests/conformance/errors/trap_uncaught_exception_backtrace.lore	tests/conformance	17	test: uncaught exception backtrace keeps 32 frames and reports truncation marker
 tests/conformance/errors/trap_uncaught_exception_detached.lore	tests/conformance	20	test: uncaught exception in detached thread traps R0015 from that thread
 tests/conformance/errors/trap_uncaught_exception_thread.lore	tests/conformance	20	test: uncaught exception in spawned thread propagates through join and traps R0015 with child backtrace
+tests/conformance/errors/try_catch_caught_effect.lore	tests/conformance	55	test: a function whose try body catches its own throws is not may_throw
 tests/conformance/errors/try_from_conversion.lore	tests/conformance	94	test: ? error conversion via prelude From[E] trait, custom result-like enums, and generic From impls
 tests/conformance/errors/try_operator.lore	tests/conformance	52	test: Result ? propagation
 tests/conformance/errors/try_option_custom.lore	tests/conformance	52	test: ? propagation on Option[T] and custom result-like enums
@@ -1593,13 +1605,17 @@ tests/conformance/m5/globals_initialization.lore	tests/conformance	27	test: glob
 tests/conformance/m5/globals_runtime.lore	tests/conformance	31	test: global initialization before main, mutation in control flow, blocks, calls
 tests/conformance/m5/prototypes_basic.lore	tests/conformance	43	test: non-extern function prototypes before/after definitions and recursion
 tests/conformance/m5/prototypes_ext.lore	tests/conformance	19	test: generic and contract-bearing prototypes matching definitions
+tests/conformance/memory/array_element_borrow.lore	tests/conformance	31	test: local fixed-array elements can be borrowed shared and mutably through locals, fields, and references
+tests/conformance/memory/array_element_borrow_ref.lore	tests/conformance	26	test: local array element borrows can initialize reference locals and borrow temporary array elements
 tests/conformance/memory/borrows.lore	tests/conformance	64	test: borrows
 tests/conformance/memory/buf_free_idempotent.lore	tests/conformance	25	test: buf_free is idempotent and aliases observe an empty reusable buffer
 tests/conformance/memory/defer_drop_order.lore	tests/conformance	34	test: defer and destructor cleanup execute interleaved in reverse registration order
+tests/conformance/memory/defer_index_paths.lore	tests/conformance	17	test: defer observes literal array index paths precisely for reference storage
 tests/conformance/memory/defer_outer_drop_order.lore	tests/conformance	30	test: defer referencing a drop-managed outer value runs before its automatic destructor in LIFO order
 tests/conformance/memory/defer_outer_move.lore	tests/conformance	51	test: moving or replacing a drop-managed outer value in a deferred body clears its drop flag once
 tests/conformance/memory/defer_outer_mutate.lore	tests/conformance	26	test: a deferred body can mutate borrowed non-Copy outer values before their destructors observe them
 tests/conformance/memory/defer_outer_vec.lore	tests/conformance	37	test: defer can borrow and read outer Vec, heap str, and str-owning struct values before automatic destruction
+tests/conformance/memory/defer_path_deep.lore	tests/conformance	23	test: defer tracks field paths deeper than eight levels precisely
 tests/conformance/memory/defer_path_precision.lore	tests/conformance	18	test: defer observes field paths precisely so moves and mutations of disjoint fields are allowed
 tests/conformance/memory/defer_ref_aggregate.lore	tests/conformance	17	test: defer bodies may reference non-Copy outer aggregates containing references when lifetimes are sound
 tests/conformance/memory/drop_compositional.lore	tests/conformance	147	test: aggregates destroy the drop-managed values they own, own drop first then fields in reverse
@@ -1621,6 +1637,8 @@ tests/conformance/memory/match_reference_walk.lore	tests/conformance	97	test: ma
 tests/conformance/memory/match_through_reference.lore	tests/conformance	30	test: match reads an enum through a reference when no arm takes a payload that is not Copy
 tests/conformance/memory/moves.lore	tests/conformance	44	test: moves
 tests/conformance/memory/nested_field_assignment.lore	tests/conformance	61	test: nested field assignment and compound update work through locals, references, globals, and non-Copy fields
+tests/conformance/memory/nested_field_move.lore	tests/conformance	28	test: nested fields move out by value from a local aggregate with sibling access and reinitialization
+tests/conformance/memory/nested_field_move_cleanup.lore	tests/conformance	23	test: moving a nested str-bearing field clears the source subobject without double release
 tests/conformance/memory/owned_slots.lore	tests/conformance	97	test: raw slots hold any type and are destroyed by range
 tests/conformance/memory/path_sensitive_moves.lore	tests/conformance	27	test: path-sensitive move state after a branch that returns
 tests/conformance/memory/recursive_box_free.lore	tests/conformance	69	test: recursive boxed enums and structs are freed automatically across loops, Vec, match, and reassignment
@@ -1654,14 +1672,17 @@ tests/conformance/memory/vec_slices_drop.lore	tests/conformance	68	test: Vec sli
 tests/conformance/memory/vec_slices_enum.lore	tests/conformance	59	test: Vec slices of enums support reference reads, matches, mutation, and assignment
 tests/conformance/memory/vec_slices_nested_collections.lore	tests/conformance	59	test: Vec slices of nested Vecs and fixed-array elements
 tests/conformance/memory/vec_slices_struct.lore	tests/conformance	110	test: Vec slices of structs with Copy field reads, helpers, loops, mutation, and nested fields
+tests/conformance/memory/vec_u8_slots.lore	tests/conformance	76	test: compact VM storage preserves u8/i8 Vec and raw slot operations
 tests/conformance/migration/e0347_defer_identifier.lore	tests/conformance	6	test: identifier named defer now reserved (migration diagnostic)
 tests/conformance/migration/e0347_do_identifier.lore	tests/conformance	7	test: identifier named do now reserved (migration diagnostic)
 tests/conformance/migration/e0347_fn_keyword.lore	tests/conformance	4	test: fn is reserved and identifiers named fn report E0347
 tests/conformance/migration/e0347_goto_identifier.lore	tests/conformance	7	test: e0347_goto_identifier
 tests/conformance/migration/e0347_loop_identifier.lore	tests/conformance	7	test: identifier named loop now reserved (migration diagnostic)
 tests/conformance/migration/e0347_reserved_keyword.lore	tests/conformance	6	test: M3 identifier now reserved (migration diagnostic)
+tests/conformance/modules/generic_constructor_ambiguity.lore	tests/conformance	31	test: same-named private enum/struct constructors shadow visible pub generic templates by kind and declaration
 tests/conformance/modules/private_helpers.lore	tests/conformance	76	test: private declarations are independently scoped per module
 tests/conformance/modules/private_trap_frames.lore	tests/conformance	16	test: colliding private function names keep source names in trap frames
+tests/conformance/modules/support/generic_pub_types.lore	tests/conformance	21	
 tests/conformance/modules/support/private_a.lore	tests/conformance	67	Support module for per-module private namespace tests.
 tests/conformance/modules/support/private_b.lore	tests/conformance	67	Support module for per-module private namespace tests.
 tests/conformance/modules/support/private_pub.lore	tests/conformance	8	Support module for per-module private namespace tests.
@@ -1674,6 +1695,8 @@ tests/conformance/optimizer/check_elision.lore	tests/conformance	29	test: optimi
 tests/conformance/optimizer/check_elision_edges.lore	tests/conformance	70	test: optimizer check-elision edge cases (branch guards, unsigned division, identity side effects, bool folding)
 tests/conformance/optimizer/defer_cleanup.lore	tests/conformance	24	test: optimizer preserves deferred cleanup ordering across exits
 tests/conformance/optimizer/divmod_ranges.lore	tests/conformance	49	test: loop range widening and div/mod result intervals elide checks soundly
+tests/conformance/optimizer/field_len_bounds.lore	tests/conformance	72	test: optimizer proves bounds and loop increments from repeated struct-field lengths
+tests/conformance/optimizer/field_len_mutation.lore	tests/conformance	26	test: optimizer invalidates field-length facts when a vector field is mutated
 tests/conformance/optimizer/float_folding.lore	tests/conformance	46	test: optimizer float constant folding preserves IEEE NaN, -0, inf, and div-by-zero
 tests/conformance/optimizer/for_contracts.lore	tests/conformance	21	test: optimizer preserves for loop contracts and defaults
 tests/conformance/optimizer/globals_ext.lore	tests/conformance	21	test: optimizer preserves runtime globals, references, and cleanup order
@@ -1717,6 +1740,7 @@ tests/conformance/runtime/remainder_sign.lore	tests/conformance	16	test: remaind
 tests/conformance/runtime/slot_len_access.lore	tests/conformance	23	test: length-bounded slot load/ref/replace operations preserve slot values
 tests/conformance/runtime/string_over_65535.lore	tests/conformance	16	test: runtime string concatenation and interpolation grow beyond 65535 bytes
 tests/conformance/runtime/trap_alloc.lore	tests/conformance	10	test: allocation failed trap
+tests/conformance/runtime/trap_array_element_borrow_oob.lore	tests/conformance	10	test: borrowing an out-of-bounds local fixed-array element traps R0010
 tests/conformance/runtime/trap_array_oob.lore	tests/conformance	8	test: array index out of bounds trap
 tests/conformance/runtime/trap_assert.lore	tests/conformance	7	test: assertion failed trap
 tests/conformance/runtime/trap_call_depth.lore	tests/conformance	15	test: trap_call_depth
@@ -1786,6 +1810,7 @@ tests/conformance/semantics/float_compound_assignment.lore	tests/conformance	49	
 tests/conformance/semantics/generic_annotation_inference.lore	tests/conformance	95	test: generic local annotations and method calls infer omitted type arguments
 tests/conformance/semantics/generic_inference.lore	tests/conformance	46	test: enum constructors and generic calls infer omitted type arguments
 tests/conformance/semantics/generic_method_inference.lore	tests/conformance	108	test: generic method calls infer omitted type arguments; local annotations infer from initializers
+tests/conformance/semantics/generic_nested_inference.lore	tests/conformance	101	test: nested contextual generic inference for struct literals, enums, calls, methods, and explicit arguments
 tests/conformance/semantics/generic_traits.lore	tests/conformance	79	test: generic traits, trait arguments, generic supertraits, generic impl dispatch, multiple trait args
 tests/conformance/semantics/goto_basic.lore	tests/conformance	34	test: goto forward/backward and general statement labels
 tests/conformance/semantics/goto_cleanup.lore	tests/conformance	41	test: goto runs defer/drop cleanup for exited scopes and preserves late binding
@@ -1830,7 +1855,7 @@ tests/conformance/stdlib/os_channels.lore	tests/conformance	16	test: stdlib os c
 tests/conformance/stdlib/os_exit.lore	tests/conformance	11	test: os_exit terminates with the requested status after flushing output
 tests/conformance/stdlib/os_list_dir.lore	tests/conformance	32	test: directory listing yields newline-separated entry names
 tests/conformance/stdlib/string_buf.lore	tests/conformance	43	test: text::string StringBuf builder and long result
-tests/conformance/stdlib/string_bytes.lore	tests/conformance	65	test: text::string bytes to text helpers
+tests/conformance/stdlib/string_bytes.lore	tests/conformance	64	test: text::string bytes to text helpers
 tests/conformance/stdlib/string_math.lore	tests/conformance	22	test: stdlib text::string and math
 tests/conformance/stdlib/vec.lore	tests/conformance	22	test: stdlib collections::vec
 tests/conformance/stdlib/vec_fast_access.lore	tests/conformance	18	test: Vec fast read helpers preserve None/fallback and trapping bounds
@@ -1931,11 +1956,11 @@ tests/fuzz/fuzz_pkg_manifest.c	tests/fuzz	36
 tests/fuzz/fuzz_typecheck.c	tests/fuzz	44	
 tests/fuzz/fuzz_verify_ir.c	tests/fuzz	35	
 tests/golden/c/aggregate_array_access.c	tests/golden	292	Generated by Lore M3 C backend. Do not edit.
-tests/golden/c/arithmetic_o0.c	tests/golden	334	Generated by Lore M3 C backend. Do not edit.
+tests/golden/c/arithmetic_o0.c	tests/golden	388	Generated by Lore M3 C backend. Do not edit.
 tests/golden/c/hello.c	tests/golden	238	Generated by Lore M3 C backend. Do not edit.
 tests/golden/c/optimizer_checks.c	tests/golden	265	Generated by Lore M3 C backend. Do not edit.
 tests/golden/c/optimizer_checks_noelide.c	tests/golden	272	Generated by Lore M3 C backend. Do not edit.
-tests/golden/c/optimizer_checks_o0.c	tests/golden	321	Generated by Lore M3 C backend. Do not edit.
+tests/golden/c/optimizer_checks_o0.c	tests/golden	377	Generated by Lore M3 C backend. Do not edit.
 tests/golden/cfg/cfg_ssa_o0.cfg	tests/golden	131	
 tests/golden/cfg/cfg_ssa_o2.cfg	tests/golden	147	
 tests/golden/check-goldens.sh	tests/golden	46	Verify deterministic IR/C golden snapshots.
@@ -1953,7 +1978,7 @@ tests/golden/llvm/hello.ll	tests/golden	1211
 tests/golden/llvm/optimizer_checks.ll	tests/golden	1386	
 tests/golden/update-goldens.sh	tests/golden	26	Regenerate deterministic IR/C golden snapshots. Usage: update-goldens.sh [lore]
 tests/lsp/run-lsp-tests.sh	tests/lsp	9	
-tests/lsp/run_lsp_tests.py	tests/lsp	1799	LSP JSON-RPC transcript, UTF-16, diagnostics parity, and robustness tests.
+tests/lsp/run_lsp_tests.py	tests/lsp	1801	LSP JSON-RPC transcript, UTF-16, diagnostics parity, and robustness tests.
 tests/mutation/run-mutation-tests.sh	tests/mutation	15	Run the deterministic conformance/negative mutation harness.
 tests/mutation/run_mutation_tests.py	tests/mutation	555	Deterministic mutation harness for the conformance/negative corpus.
 tests/mutation/test_harness.py	tests/mutation	243	Tests for the deterministic mutation harness itself.
@@ -1968,14 +1993,14 @@ tests/platform/run_platform_tests.sh	tests/platform	99	Platform matrix/toolchain
 tests/properties/gen.py	tests/properties	102	Typed-by-construction random Lore program generator for M2 property tests.
 tests/properties/run-properties.sh	tests/properties	51	Deterministic property tests: generator -> reference vs VM vs native.
 tests/release/run_release_tests.sh	tests/release	213	Release engineering tests: reproducible tarball/SBOM/provenance, checksums,
-tests/run-tests.sh	tests	738	Deterministic conformance test runner for Lore M0.
+tests/run-tests.sh	tests	823	Deterministic conformance test runner for Lore M0.
 tests/security/harness.c	tests/security	64	Security harness: decode/verify untrusted bytecode bytes and report whether
 tests/security/run-security-tests.sh	tests/security	17	Security regression suite. Usage: run-security-tests.sh <lore> [harness]
 tests/security/run_security_tests.py	tests/security	359	Adversarial/security regression suite for Lore M4.
 tests/stdlib/stdlib_test.lore	tests/stdlib	61	
 tests/tools/check_bench_corpus.py	tests/tools	112	Validate the committed benchmark corpus files, outputs, and budgets.
 tests/tools/check_corpus.py	tests/tools	189	Validate tree-sitter grammar/queries/corpus and editor configs.
-tests/tools/run_c_units_tests.py	tests/tools	223	Tests for programs compiled as several C units: same behaviour as one unit,
+tests/tools/run_c_units_tests.py	tests/tools	402	Tests for programs compiled as several C units: same behaviour as one unit,
 tests/tools/run_fix_tests.sh	tests/tools	123	lore fix / deprecation codemod tests: deterministic rules, --check dry-run,
 tests/tools/run_native_backend_tests.sh	tests/tools	294	Direct machine-code native backend tests: conformance, determinism, no-CC
 tests/tools/run_native_cache_tests.py	tests/tools	609	Single-file native object cache tests: hit/miss, invalidation, corruption,
@@ -1983,8 +2008,8 @@ tests/tools/run_pkg_cache_tests.py	tests/tools	401	Package manager, manifest/loc
 tests/tools/run_pkg_lto_tests.py	tests/tools	315	Cross-package/module LTO tests: multi-unit package builds, deterministic
 tests/tools/run_pkg_phase3_tests.py	tests/tools	1003	Phase 3 package artifacts, parallel/incremental builds, monomorphization
 tests/tools/run_pkg_registry_tests.py	tests/tools	504	Hosted registry protocol tests: strict index metadata, cache integrity,
-tests/tools/run_tool_tests.sh	tests/tools	1948	Tool/CLI contract tests: CLI flags/help/JSON/colors, fmt, lint, doc, test
-tests/unit/test_core.c	tests/unit	4695	
+tests/tools/run_tool_tests.sh	tests/tools	2022	Tool/CLI contract tests: CLI flags/help/JSON/colors, fmt, lint, doc, test
+tests/unit/test_core.c	tests/unit	4729	
 tests/unit/test_verify.c	tests/unit	537	
 tests/verify/run-verify-tests.sh	tests/verify	8	Run lore verify contract annotation, soundness, solver, cache, and CLI tests.
 tests/verify/run_verify_tests.py	tests/verify	382	Verify-gate tests: contract annotations, soundness mutations, cache,
@@ -1996,7 +2021,7 @@ tools/complexity-report.py	tools	131	Deterministic language/tooling complexity i
 tools/deprecations.py	tools	52	List documented deprecations from stdlib @deprecated doc markers (deterministic).
 tools/docs/check_stdlib_dag.py	tools	106	Check the Lore stdlib module dependency DAG and doc coverage.
 tools/index/build_index.py	tools	603	Build or check the prebuilt file/symbol index for the Lore repository.
-tools/reference/refinterp.py	tools	18636	Reference interpreter for Lore M5 (spec version 0.6.0-m5).
+tools/reference/refinterp.py	tools	18954	Reference interpreter for Lore M5 (spec version 0.6.0-m5).
 tools/spec-check/check_spec.py	tools	382	Lore M3 spec/feature/grammar/diagnostic/version coverage and simplicity gate.
 verification/lean/Lore.lean	verification	11	
 verification/lean/Lore/Audit.lean	verification	43	
