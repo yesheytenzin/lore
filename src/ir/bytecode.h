@@ -10,7 +10,7 @@
 /* Encoded module layout (all multi-byte values little-endian):
  *
  *   "AGRM"            4 bytes magic
- *   version           u32 (currently 9)
+ *   version           u32 (currently 10)
  *   nstrings          u32
  *   nfuncs            u32
  *   main_index        u32
@@ -50,7 +50,7 @@
  *       imm           u64
  */
 
-#define BC_VERSION 9u
+#define BC_VERSION 10u
 #define BC_SPAWN_ASYNC_FLAG (UINT64_C(1) << 63)
 #define BC_SPAWN_NARGS_MASK UINT64_C(0xFF)
 #define BC_INSTR_SIZE 24u

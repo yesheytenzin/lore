@@ -129,7 +129,7 @@ host C compiler flag to `-O3`.
 
 ## CFG/SSA IR layer (`src/ir/cfg.c`)
 
-Typed bytecode v9 remains the encoded executable artifact; the CFG/SSA layer
+Typed bytecode v10 remains the encoded executable artifact; the CFG/SSA layer
 is a deterministic, verifier-checked analysis view constructed from verified
 bytecode and consumed by the optimizer and `lore build --emit=cfg`:
 
@@ -165,7 +165,7 @@ bytecode and consumed by the optimizer and `lore build --emit=cfg`:
 
 `bc_analyze_checks(mod, fn, &flags, &err)` computes per-instruction proof bits
 for one function. Functions containing typed-exception operations
-(`throw`/`exc_check`/`exc_take`) keep all checks; all other bytecode-v9
+(`throw`/`exc_check`/`exc_take`) keep all checks; all other bytecode-v10
 operations (including slot references, field references, reservations, box
 checks, string retain/release, closures, scopes, and selects) are analyzed:
 
@@ -249,7 +249,7 @@ checks, string retain/release, closures, scopes, and selects) are analyzed:
 Elided arithmetic/division uses the `BC_OPF_NOCHECK` operand flag on the
 original instruction. Elided fixed-array accesses use the dedicated
 `BC_ARRAY_GET_NC` and `BC_ARRAY_SET_LOCAL_NC` opcodes (still typed by the
-array `TypeId`). The opcode names are appended to bytecode v9 (global table/opcodes/flags, make_global_ref, concurrency opcodes/async spawn flag, float opcodes
+array `TypeId`). The opcode names are appended to bytecode v10 (global table/opcodes/flags, make_global_ref, concurrency opcodes/async spawn flag, float opcodes
 are also appended); existing opcode numbers and encoded module layout are
 unchanged for earlier instructions.
 
