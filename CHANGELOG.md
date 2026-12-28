@@ -28,3 +28,13 @@ scaffold version and date.
 - Tree-sitter grammar and editor integrations under `editors/tree-sitter-lang/`
   (highlights/locals/outline queries, Neovim/VSCode highlighting files) with a
   keyword-coverage validator wired into `make gate` and `make python-tests`.
+- Parallel implementation batch: compound assignments (`+= -= *= /= %=`);
+  `impl Trait for Type` keyword fix; VM `const`/global loading; struct
+  constructor and builtin prelude type checking; single-file `lang check`
+  import linking; formatter config/width/indent/import organization; audit
+  policy config and raw-pointer heuristics; doc reference-tree generation and
+  doc-tests; LSP incremental sync, lint warnings, and workspace indexing;
+  deterministic release tooling (tarballs, SBOM, provenance, signing) and
+  security policy; grammar/builtin/prelude budget validation in `spec-check`;
+  VM-vs-native differential harness; deterministic frontend fuzz harness;
+  nightly CI workflow; master checklist status file.

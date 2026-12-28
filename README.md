@@ -149,7 +149,7 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] contract/refinement verifier (`lang verify`): obligations + interval/linear analysis + waivers
 - [x] tools: fmt, lint (W0101 + suppression), fix (`unused-value`, `format`, `all`)
 - [x] package manager: manifest, lock, vendor, fetch, audit (`E0345`)
-- [x] LSP server (diagnostics/hover/definition/symbols, UTF-16)
+- [x] LSP server (diagnostics/hover/definition/symbols, incremental sync, lint warnings, workspace index, UTF-16)
 - [x] conformance runner + fixtures (11 pass; E0000 internal covered by `tests/unit/test_ir.c`)
 - [x] freestanding ELF64 x86-64 emitter: 166-byte hello, no libc, deterministic
 - [x] native parser/sema support for `linear`/`copy`; ownership wired into `lang check` by default
@@ -159,14 +159,14 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] 35 reserved keywords; primitive type names (`i32`, `str`, ...) are prelude type identifiers; `as` casts and `unchecked "reason" { ... }` blocks run on VM + native build
 - [x] `lang doc` (doc-comment check + Markdown), `lang audit` (unchecked/extern/raw-ptr/waiver scan), `lang bench` (scale gate)
 - [x] compile-scale gate (`benchmarks/scale/scale_gate.py`): cold/warm/leaf-edit check receipts, quick/standard/full modes
-- [x] `make gate` running all of the above (12 steps)
+- [x] `make gate` running all of the above (13 steps)
 - [x] release tooling (`scripts/release.sh`): deterministic source/binary tarballs, SPDX + CycloneDX SBOMs, provenance, `SHA256SUMS`, optional minisign/GPG signing, offline self-test; `SECURITY.md` + `docs/releases.md`
 - [x] Tree-sitter grammar + editor highlighting (Neovim/VSCode), validated against the 35 reserved keywords
 - [ ] LLVM release backend + PGO/BOLT, TPDE-style fast baseline backend; full runtime benchmark corpus vs Rust/C
 - [ ] 100M-LOC scale run on 64+ cores (script supports `--full`; not run in CI); concurrency/async runtime + TSan suite
 - [x] `lang check` single-file import resolution/linking (`E0340`/`E0341`, imported modules checked)
 - [ ] generics payloads in IR/VM, traits/impls + effects (`needs`/`provide`) checking
-- [ ] runtime contract checks, FFI execution, package git/registry deps, LSP cross-file/rename, self-hosting subset (Phase 6)
+- [ ] runtime contract checks, FFI execution, package git/registry deps, LSP rename/semantic tokens, self-hosting subset (Phase 6)
 
 ## Non-negotiables (from `../plan/`)
 
