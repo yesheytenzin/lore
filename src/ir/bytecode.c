@@ -220,24 +220,85 @@ void bc_buffer_free(BcBuffer *buf) {
     buf->len = 0;
 }
 
+/* Non-cryptographic 64-bit mixing constants (SplitMix64/FNV-style) for the
+ * analysis-cache fingerprints below. They only need to reject accidental
+ * stale flags; forged proofs are still rejected by verifier re-analysis. */
+#define LORE_FP_INIT UINT64_C(0x9E3779B97F4A7C15)
+#define LORE_FP_MIX_1 UINT64_C(0xFF51AFD7ED558CCD)
+#define LORE_FP_MIX_2 UINT64_C(0xC4CEB9FE1A85EC53)
+#define LORE_FP_MIX_3 UINT64_C(0x9FB21C651E98DF25)
+#define LORE_FP_MODULE_SALT UINT64_C(0xD6E8FEB86659FD93)
+
+static uint64_t fp_mix(uint64_t h, uint64_t value, uint64_t mul) {
+    h = (h ^ value) * mul;
+    return h ^ (h >> 32);
+}
+
 uint64_t bc_function_fingerprint(const BcFunction *fn) {
-    uint64_t h = UINT64_C(0x9E3779B97F4A7C15) ^ fn->code_len ^
+    uint64_t h = LORE_FP_INIT ^ fn->code_len ^
                  ((uint64_t)fn->local_count << 32);
     uint32_t i;
     for (i = 0; i < fn->local_count; i++) {
-        h = (h ^ fn->local_types[i]) * UINT64_C(0xFF51AFD7ED558CCD);
-        h ^= h >> 32;
+        h = fp_mix(h, fn->local_types[i], LORE_FP_MIX_1);
     }
     for (i = 0; i < fn->code_len; i++) {
         const BcInstr *ins = &fn->code[i];
-        h = (h ^ ins->op ^ ((uint64_t)ins->operand << 16)) *
-            UINT64_C(0xFF51AFD7ED558CCD);
-        h ^= h >> 32;
-        h = (h ^ ins->imm) * UINT64_C(0xC4CEB9FE1A85EC53);
-        h ^= h >> 32;
-        h = (h ^ ins->line ^ ((uint64_t)ins->col << 32)) *
-            UINT64_C(0x9FB21C651E98DF25);
-        h ^= h >> 32;
+        h = fp_mix(h, ins->op ^ ((uint64_t)ins->operand << 16),
+                   LORE_FP_MIX_1);
+        h = fp_mix(h, ins->imm, LORE_FP_MIX_2);
+        h = fp_mix(h, ins->line ^ ((uint64_t)ins->col << 32),
+                   LORE_FP_MIX_3);
+    }
+    return h;
+}
+
+uint64_t bc_module_analysis_fingerprint(const BcModule *mod) {
+    uint64_t h = LORE_FP_INIT ^ LORE_FP_MODULE_SALT;
+    uint32_t i;
+    h = fp_mix(h, ((uint64_t)mod->ntypes << 32) | mod->nglobals,
+               LORE_FP_MIX_1);
+    h = fp_mix(h, mod->nfuncs, LORE_FP_MIX_2);
+    if (mod->types != NULL) {
+        for (i = 0; i < mod->ntypes; i++) {
+            const BcTypeDef *td = &mod->types[i];
+            uint32_t j;
+            uint32_t vi;
+            h = fp_mix(h, td->kind, LORE_FP_MIX_1);
+            h = fp_mix(h, td->base, LORE_FP_MIX_2);
+            h = fp_mix(h, td->array_len, LORE_FP_MIX_3);
+            h = fp_mix(h, td->nfields, LORE_FP_MIX_1);
+            h = fp_mix(h, td->nvariants, LORE_FP_MIX_2);
+            if (td->field_types != NULL) {
+                for (j = 0; j < td->nfields; j++) {
+                    h = fp_mix(h, td->field_types[j], LORE_FP_MIX_3);
+                }
+            }
+            if (td->variants != NULL) {
+                for (vi = 0; vi < td->nvariants; vi++) {
+                    const BcVariantDef *vd = &td->variants[vi];
+                    h = fp_mix(h, vd->nfields, LORE_FP_MIX_1);
+                    if (vd->field_types != NULL) {
+                        for (j = 0; j < vd->nfields; j++) {
+                            h = fp_mix(h, vd->field_types[j], LORE_FP_MIX_2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (mod->globals != NULL) {
+        for (i = 0; i < mod->nglobals; i++) {
+            h = fp_mix(h, mod->globals[i].type, LORE_FP_MIX_1);
+            h = fp_mix(h, mod->globals[i].flags, LORE_FP_MIX_3);
+        }
+    }
+    if (mod->funcs != NULL) {
+        for (i = 0; i < mod->nfuncs; i++) {
+            const BcFunction *fn = &mod->funcs[i];
+            h = fp_mix(h, ((uint64_t)fn->nparams << 32) | fn->flags,
+                       LORE_FP_MIX_1);
+            h = fp_mix(h, fn->ret_type, LORE_FP_MIX_2);
+        }
     }
     return h;
 }

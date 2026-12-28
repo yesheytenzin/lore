@@ -3754,8 +3754,8 @@ void optimize_check_stats(const BcFunction *fn, OptCheckStats *out) {
 }
 
 static bool pass_check_elision(const BcModule *mod, BcFunction *fn,
-                               OptStats *stats, bool *out_changed,
-                               const char **err) {
+                               uint64_t module_hash, OptStats *stats,
+                               bool *out_changed, const char **err) {
     uint8_t *flags = NULL;
     uint32_t pc;
     bool changed = false;
@@ -3815,6 +3815,7 @@ static bool pass_check_elision(const BcModule *mod, BcFunction *fn,
     fn->check_flags = flags;
     fn->check_flags_len = fn->code_len;
     fn->check_flags_hash = bc_function_fingerprint(fn);
+    fn->check_flags_module_hash = module_hash;
     *out_changed = changed;
     return true;
 }
@@ -3862,29 +3863,6 @@ static LORE_THREAD_LOCAL char opt_verify_err[512];
 
 static const char *stats_phase_name(const char *phase) {
     return phase != NULL ? phase : "after";
-}
-
-/* Identifies the code and locals of a function between rounds. */
-static uint64_t function_fingerprint(const BcFunction *fn) {
-    uint64_t h = UINT64_C(0x9E3779B97F4A7C15) ^ fn->code_len ^
-                 ((uint64_t)fn->local_count << 32);
-    uint32_t i;
-    for (i = 0; i < fn->local_count; i++) {
-        h = (h ^ fn->local_types[i]) * UINT64_C(0xFF51AFD7ED558CCD);
-        h ^= h >> 32;
-    }
-    for (i = 0; i < fn->code_len; i++) {
-        const BcInstr *ins = &fn->code[i];
-        h = (h ^ ins->op ^ ((uint64_t)ins->operand << 16)) *
-            UINT64_C(0xFF51AFD7ED558CCD);
-        h ^= h >> 32;
-        h = (h ^ ins->imm) * UINT64_C(0xC4CEB9FE1A85EC53);
-        h ^= h >> 32;
-        h = (h ^ ins->line ^ ((uint64_t)ins->col << 32)) *
-            UINT64_C(0x9FB21C651E98DF25);
-        h ^= h >> 32;
-    }
-    return h;
 }
 
 /* Fail closed with a pass/function context when a pass leaves invalid IR.
@@ -4018,7 +3996,7 @@ static bool optimize_module_impl(BcModule *mod, int opt_level,
         if ((mod->funcs[fi].flags & BC_FUNC_EXTERN) != 0) {
             settled[fi] = true;
         } else {
-            prints[fi] = function_fingerprint(&mod->funcs[fi]);
+            prints[fi] = bc_function_fingerprint(&mod->funcs[fi]);
         }
     }
     for (round = 0; round < 8; round++) {
@@ -4173,7 +4151,7 @@ static bool optimize_module_impl(BcModule *mod, int opt_level,
             if (settled[fi]) {
                 continue;
             }
-            print = function_fingerprint(&mod->funcs[fi]);
+            print = bc_function_fingerprint(&mod->funcs[fi]);
             settled[fi] = print == prints[fi];
             prints[fi] = print;
         }
@@ -4182,6 +4160,7 @@ static bool optimize_module_impl(BcModule *mod, int opt_level,
     free(prints);
     /* Run proof-backed check elision once on the final optimized IR. */
     if (check_elision) {
+        uint64_t module_hash = bc_module_analysis_fingerprint(mod);
         for (fi = 0; fi < mod->nfuncs; fi++) {
             BcFunction *fn = &mod->funcs[fi];
             OptStats before;
@@ -4191,7 +4170,8 @@ static bool optimize_module_impl(BcModule *mod, int opt_level,
                 continue;
             }
             before = local;
-            if (!pass_check_elision(mod, fn, &local, &elided_changed, err)) {
+            if (!pass_check_elision(mod, fn, module_hash, &local,
+                                    &elided_changed, err)) {
                 return false;
             }
             delta = stats_delta(&local, &before);

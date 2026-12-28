@@ -240,9 +240,11 @@ checks, string retain/release, closures, scopes, and selects) are analyzed:
   are skipped/bounded conservatively, and long fixpoint iterations drop all
   proof bits for that function so compile time stays bounded. Skipped
   functions keep every runtime check. The optimizer caches the final per-
-  function proof flags with a function fingerprint so the verifier reuses
-  them for rewritten `*_NC`/flagged instructions instead of re-running the
-  analysis; any code/local change invalidates the cache.
+  function proof flags with a function fingerprint and a module analysis
+  fingerprint (type/global tables and function signatures) so the verifier
+  reuses them for rewritten `*_NC`/flagged instructions instead of re-running
+  the analysis; any code/local or module analysis-input change invalidates
+  the cache.
 
 ### Proof-carrying IR and verifier checks
 

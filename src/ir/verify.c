@@ -2742,7 +2742,7 @@ static uint8_t op_required_proof(BcOp op) {
 }
 
 static bool verify_proofs(const BcModule *mod, const BcFunction *fn,
-                          const char **err) {
+                          uint64_t module_hash, const char **err) {
     uint32_t pc;
     bool needed = false;
     uint8_t *flags = NULL;
@@ -2764,7 +2764,8 @@ static bool verify_proofs(const BcModule *mod, const BcFunction *fn,
     {
         bool cached = fn->check_flags != NULL &&
                       fn->check_flags_len == fn->code_len &&
-                      fn->check_flags_hash == bc_function_fingerprint(fn);
+                      fn->check_flags_hash == bc_function_fingerprint(fn) &&
+                      fn->check_flags_module_hash == module_hash;
         if (cached) {
             flags = fn->check_flags;
         } else if (!bc_analyze_checks(mod, fn, &flags, err)) {
@@ -2880,16 +2881,19 @@ bool bc_verify_except(const BcModule *mod, bool require_main,
             return vfail(err, "invalid main signature in module");
         }
     }
-    for (i = 0; i < mod->nfuncs; i++) {
-        if ((mod->funcs[i].flags & BC_FUNC_EXTERN) != 0 ||
-            (unchanged != NULL && unchanged[i])) {
-            continue;
-        }
-        if (!verify_cfg(mod, &mod->funcs[i], err)) {
-            return false;
-        }
-        if (!verify_proofs(mod, &mod->funcs[i], err)) {
-            return false;
+    {
+        uint64_t module_hash = bc_module_analysis_fingerprint(mod);
+        for (i = 0; i < mod->nfuncs; i++) {
+            if ((mod->funcs[i].flags & BC_FUNC_EXTERN) != 0 ||
+                (unchanged != NULL && unchanged[i])) {
+                continue;
+            }
+            if (!verify_cfg(mod, &mod->funcs[i], err)) {
+                return false;
+            }
+            if (!verify_proofs(mod, &mod->funcs[i], module_hash, err)) {
+                return false;
+            }
         }
     }
     return true;
