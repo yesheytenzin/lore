@@ -2822,12 +2822,12 @@ bool bc_verify_except(const BcModule *mod, bool require_main,
     if (mod == NULL) {
         return vfail(err, "null module");
     }
-    if (mod->nfuncs == 0 || mod->funcs == NULL) {
-        if (!require_main && mod != NULL && mod->nfuncs == 0) {
-            return true;
-        }
+    if ((mod->nfuncs == 0 && require_main) ||
+        (mod->nfuncs > 0 && mod->funcs == NULL)) {
         return vfail(err, "module has no functions");
     }
+    /* A zero-function library module is valid, but its string, type, and
+     * global tables must still be verified like any other module. */
     if (mod->main_index >= mod->nfuncs) {
         if (require_main || mod->main_index != UINT32_MAX) {
             return vfail(err, "main index out of range");
