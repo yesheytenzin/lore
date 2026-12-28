@@ -58,7 +58,8 @@ static void print_help(FILE *out) {
           "                                   lower, verify, emit C, compile\n"
           "  verify [--list] [--json] [--waivers FILE] <file>\n"
           "                                   contract/refinement obligations\n"
-          "  fmt [--check] [--write] [--json] <file>...\n"
+          "  fmt [--check] [--write] [--json] [--config FILE] [--width N]\n"
+          "      [--indent N] [--organize-imports] <file>...\n"
           "                                   canonical formatter\n"
           "  lint [--json] <file>...          typed-AST lint (W0101)\n"
           "  fix [--rule NAME] [--check] [--write] [--json] <file>...\n"
@@ -359,6 +360,24 @@ static int cmd_verify(int argc, char **argv) {
   return lang_verify_file_ex(path, json, list, waivers);
 }
 
+static int fmt_parse_int_arg(const char *s, int maxv, int *out) {
+  if (s == NULL || *s == '\0') {
+    return 0;
+  }
+  long v = 0;
+  for (const char *p = s; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9') {
+      return 0;
+    }
+    v = v * 10 + (long)(*p - '0');
+    if (v > (long)maxv) {
+      return 0;
+    }
+  }
+  *out = (int)v;
+  return 1;
+}
+
 static int cmd_fmt(int argc, char **argv) {
   int json = 0;
   int check = 0;
@@ -366,6 +385,15 @@ static int cmd_fmt(int argc, char **argv) {
   int rc = 0;
   const char *files[64];
   size_t nfiles = 0;
+  const char *config_path = NULL;
+  int width_set = 0;
+  int width = 0;
+  int indent_set = 0;
+  int indent = 0;
+  int organize_set = 0;
+  int organize = 0;
+  int trailing_set = 0;
+  int trailing = 1;
   for (int i = 0; i < argc; i++) {
     const char *a = argv[i];
     if (is_flag(a, "--json")) {
@@ -374,6 +402,64 @@ static int cmd_fmt(int argc, char **argv) {
       check = 1;
     } else if (is_flag(a, "--write") || is_flag(a, "-w")) {
       write = 1;
+    } else if (strcmp(a, "--config") == 0) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "lang: error: '--config' requires a value\n");
+        return 2;
+      }
+      config_path = argv[++i];
+    } else if (strncmp(a, "--config=", 9) == 0) {
+      config_path = a + 9;
+      if (*config_path == '\0') {
+        fprintf(stderr, "lang: error: '--config' requires a value\n");
+        return 2;
+      }
+    } else if (strcmp(a, "--width") == 0 ||
+               strncmp(a, "--width=", 8) == 0) {
+      const char *val = NULL;
+      if (a[7] == '=') {
+        val = a + 8;
+      } else {
+        if (i + 1 >= argc) {
+          fprintf(stderr, "lang: error: '--width' requires a value\n");
+          return 2;
+        }
+        val = argv[++i];
+      }
+      if (!fmt_parse_int_arg(val, 10000, &width)) {
+        fprintf(stderr, "lang: error: invalid --width '%s'\n", val);
+        return 2;
+      }
+      width_set = 1;
+    } else if (strcmp(a, "--indent") == 0 ||
+               strncmp(a, "--indent=", 9) == 0) {
+      const char *val = NULL;
+      if (a[8] == '=') {
+        val = a + 9;
+      } else {
+        if (i + 1 >= argc) {
+          fprintf(stderr, "lang: error: '--indent' requires a value\n");
+          return 2;
+        }
+        val = argv[++i];
+      }
+      if (!fmt_parse_int_arg(val, 16, &indent)) {
+        fprintf(stderr, "lang: error: invalid --indent '%s'\n", val);
+        return 2;
+      }
+      indent_set = 1;
+    } else if (is_flag(a, "--organize-imports")) {
+      organize_set = 1;
+      organize = 1;
+    } else if (is_flag(a, "--no-organize-imports")) {
+      organize_set = 1;
+      organize = 0;
+    } else if (is_flag(a, "--trailing-newline")) {
+      trailing_set = 1;
+      trailing = 1;
+    } else if (is_flag(a, "--no-trailing-newline")) {
+      trailing_set = 1;
+      trailing = 0;
     } else if (a[0] == '-') {
       fprintf(stderr, "lang: error: unknown option '%s' for fmt\n", a);
       return 2;
@@ -388,8 +474,45 @@ static int cmd_fmt(int argc, char **argv) {
     fprintf(stderr, "lang: error: missing file for 'fmt'\n");
     return 2;
   }
+
+  LangFmtOptions opts;
+  lang_fmt_options_init(&opts);
+  if (config_path == NULL) {
+    static const char *const kCandidates[2] = {".langfmt.toml",
+                                               "langfmt.toml"};
+    for (size_t ci = 0; ci < 2u; ci++) {
+      if (access(kCandidates[ci], R_OK) == 0) {
+        config_path = kCandidates[ci];
+        break;
+      }
+    }
+  }
+  if (config_path != NULL) {
+    char cfg_err[512];
+    cfg_err[0] = '\0';
+    int cr = lang_fmt_load_config(config_path, &opts, cfg_err,
+                                  sizeof(cfg_err));
+    if (cr != 0) {
+      fprintf(stderr, "lang: error: %s\n",
+              cfg_err[0] != '\0' ? cfg_err : "cannot load config");
+      return 2;
+    }
+  }
+  if (width_set) {
+    opts.line_width = width;
+  }
+  if (indent_set) {
+    opts.indent_width = indent;
+  }
+  if (organize_set) {
+    opts.organize_imports = organize;
+  }
+  if (trailing_set) {
+    opts.trailing_newline = trailing;
+  }
   for (size_t i = 0; i < nfiles; i++) {
-    int r = lang_fmt_file(files[i], check, write && !check, json);
+    int r = lang_fmt_file_with_options(files[i], check, write && !check, json,
+                                       &opts);
     if (r == 2) {
       rc = 2;
     } else if (r == 1 && rc == 0) {

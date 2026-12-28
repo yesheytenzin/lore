@@ -305,6 +305,273 @@ static void test_fmt_source(void) {
   free(out);
 }
 
+static void test_fmt_config_and_options(void) {
+  LangFmtOptions opts;
+  lang_fmt_options_init(&opts);
+  CHECK(opts.line_width == 0);
+  CHECK(opts.indent_width == 4);
+  CHECK(opts.organize_imports == 0);
+  CHECK(opts.trailing_newline == 1);
+
+  /* Strict config parser: supported keys/section/comments and aliases. */
+  char err[256];
+  const char *cfg =
+      "# langfmt config\r\n[fmt]\r\nline_width = 60 # inline\r\n"
+      "indent = 2\norganize_imports = true\ntrailing_newline = false\n";
+  CHECK(lang_fmt_parse_config(cfg, strlen(cfg), &opts, err,
+                              sizeof(err)) == 0);
+  CHECK(opts.line_width == 60);
+  CHECK(opts.indent_width == 2);
+  CHECK(opts.organize_imports == 1);
+  CHECK(opts.trailing_newline == 0);
+
+  LangFmtOptions alias;
+  lang_fmt_options_init(&alias);
+  const char *cfg_alias =
+      "[format]\nwidth = 72\nindent_width = 8\n"
+      "organize_imports = false\ntrailing_newline = true\n";
+  CHECK(lang_fmt_parse_config(cfg_alias, strlen(cfg_alias), &alias, err,
+                              sizeof(err)) == 0);
+  CHECK(alias.line_width == 72);
+  CHECK(alias.indent_width == 8);
+  CHECK(alias.organize_imports == 0);
+  CHECK(alias.trailing_newline == 1);
+
+  /* Malformed/unknown/duplicate config entries are rejected deterministically
+   * and leave the target options unchanged. */
+  const char *bad_configs[] = {
+      "line_width = many\n",
+      "line_width = 10\nwidth = 20\n",
+      "indent = 99\n",
+      "organize_imports = yes\n",
+      "unknown_option = 1\n",
+      "[other]\nwidth = 80\n",
+      "width\n",
+      "= 10\n",
+  };
+  for (size_t i = 0; i < sizeof(bad_configs) / sizeof(bad_configs[0]); i++) {
+    LangFmtOptions bad;
+    lang_fmt_options_init(&bad);
+    err[0] = '\0';
+    CHECK(lang_fmt_parse_config(bad_configs[i], strlen(bad_configs[i]),
+                                &bad, err, sizeof(err)) == -1);
+    CHECK(err[0] != '\0');
+    CHECK(bad.line_width == 0);
+    CHECK(bad.indent_width == 4);
+    CHECK(bad.organize_imports == 0);
+    CHECK(bad.trailing_newline == 1);
+  }
+
+  /* Config file loading (and explicit I/O / parse errors). */
+  const char *cfg_file_text =
+      "width = 25\nindent_width = 2\norganize_imports = true\n";
+  char *cfg_path = make_temp_from(cfg_file_text, strlen(cfg_file_text));
+  CHECK(cfg_path != NULL);
+  if (cfg_path != NULL) {
+    LangFmtOptions loaded;
+    lang_fmt_options_init(&loaded);
+    CHECK(lang_fmt_load_config(cfg_path, &loaded, err, sizeof(err)) == 0);
+    CHECK(loaded.line_width == 25);
+    CHECK(loaded.indent_width == 2);
+    CHECK(loaded.organize_imports == 1);
+    CHECK(loaded.trailing_newline == 1);
+
+    const char *bad_file_text = "line_width = nope\n";
+    char *bad_path = make_temp_from(bad_file_text, strlen(bad_file_text));
+    CHECK(bad_path != NULL);
+    if (bad_path != NULL) {
+      LangFmtOptions bad_loaded;
+      lang_fmt_options_init(&bad_loaded);
+      CHECK(lang_fmt_load_config(bad_path, &bad_loaded, err, sizeof(err)) ==
+            -2);
+      CHECK(err[0] != '\0');
+      CHECK(bad_loaded.line_width == 0);
+      unlink(bad_path);
+      free(bad_path);
+    }
+    unlink(cfg_path);
+    free(cfg_path);
+  }
+  CHECK(lang_fmt_load_config(
+            "/tmp/opencode/definitely_missing_langfmt.toml", &opts, err,
+            sizeof(err)) == -1);
+
+  /* Indent width option. */
+  LangFmtOptions indent2;
+  lang_fmt_options_init(&indent2);
+  indent2.indent_width = 2;
+  const char *inline_fn = "fn main()->i32{ if true { return 1; } return 0; }\n";
+  size_t olen = 0;
+  int changed = 1;
+  char *out = lang_fmt_source_with_options(inline_fn, strlen(inline_fn),
+                                           &indent2, &olen, &changed);
+  const char *want_indent =
+      "fn main() -> i32 {\n  if true {\n    return 1;\n  }\n  return 0;\n}\n";
+  CHECK(out != NULL);
+  CHECK(changed == 1);
+  if (out != NULL) {
+    CHECK(strcmp(out, want_indent) == 0);
+    size_t olen2 = 0;
+    int changed2 = 1;
+    char *out2 = lang_fmt_source_with_options(out, olen, &indent2, &olen2,
+                                              &changed2);
+    CHECK(out2 != NULL && changed2 == 0 && olen2 == olen &&
+          memcmp(out2, out, olen) == 0);
+    free(out2);
+  }
+  free(out);
+
+  /* Line width soft wrapping into deterministic continuation indentation. */
+  LangFmtOptions width30;
+  lang_fmt_options_init(&width30);
+  width30.line_width = 30;
+  const char *long_call =
+      "fn main() -> i32 { return add(111111, 222222, 333333); }\n";
+  out = lang_fmt_source_with_options(long_call, strlen(long_call), &width30,
+                                     &olen, &changed);
+  const char *want_wrap =
+      "fn main() -> i32 {\n    return add(111111, 222222,\n"
+      "        333333);\n}\n";
+  CHECK(out != NULL);
+  if (out != NULL) {
+    CHECK(strcmp(out, want_wrap) == 0);
+    size_t olen2 = 0;
+    int changed2 = 1;
+    char *out2 = lang_fmt_source_with_options(out, olen, &width30, &olen2,
+                                              &changed2);
+    CHECK(out2 != NULL && changed2 == 0 && olen2 == olen &&
+          memcmp(out2, out, olen) == 0);
+    free(out2);
+  }
+  free(out);
+
+  /* Trailing newline toggle. */
+  LangFmtOptions no_nl;
+  lang_fmt_options_init(&no_nl);
+  no_nl.trailing_newline = 0;
+  const char *fn_nl = "fn main() -> i32 { return 0; }\n";
+  out = lang_fmt_source_with_options(fn_nl, strlen(fn_nl), &no_nl, &olen,
+                                     &changed);
+  CHECK(out != NULL);
+  if (out != NULL) {
+    CHECK(strcmp(out, "fn main() -> i32 {\n    return 0;\n}") == 0);
+    size_t olen2 = 0;
+    int changed2 = 1;
+    char *out2 = lang_fmt_source_with_options(out, olen, &no_nl, &olen2,
+                                              &changed2);
+    CHECK(out2 != NULL && changed2 == 0 && olen2 == olen &&
+          memcmp(out2, out, olen) == 0);
+    free(out2);
+  }
+  free(out);
+
+  /* Comment preservation combined with non-default indent width. */
+  const char *commented =
+      "// lead\nfn main()->i32{\n\t// inside\n\ti32 x=1+2; // trail\n"
+      "\t/* block */\n\treturn x;\n}\n";
+  out = lang_fmt_source_with_options(commented, strlen(commented), &indent2,
+                                     &olen, &changed);
+  const char *want_commented =
+      "// lead\nfn main() -> i32 {\n  // inside\n  i32 x = 1 + 2; // trail\n"
+      "  /* block */\n  return x;\n}\n";
+  CHECK(out != NULL);
+  if (out != NULL) {
+    CHECK(strcmp(out, want_commented) == 0);
+    CHECK(strstr(out, "// lead") != NULL);
+    CHECK(strstr(out, "// inside") != NULL);
+    CHECK(strstr(out, "// trail") != NULL);
+    CHECK(strstr(out, "/* block */") != NULL);
+  }
+  free(out);
+
+  /* Import organization: sort + dedupe leading contiguous block, preserving
+   * header and following comments and blank lines, idempotently. */
+  LangFmtOptions org;
+  lang_fmt_options_init(&org);
+  org.organize_imports = 1;
+  const char *imports =
+      "// header\nimport z::b;\nimport a::c;\nimport z::b;\n\n"
+      "// note\nfn main() -> i32 { return 0; }\n";
+  out = lang_fmt_source_with_options(imports, strlen(imports), &org, &olen,
+                                     &changed);
+  const char *want_imports =
+      "// header\nimport a::c;\nimport z::b;\n\n// note\n"
+      "fn main() -> i32 {\n    return 0;\n}\n";
+  CHECK(out != NULL);
+  CHECK(changed == 1);
+  if (out != NULL) {
+    CHECK(strcmp(out, want_imports) == 0);
+    size_t olen2 = 0;
+    int changed2 = 1;
+    char *out2 = lang_fmt_source_with_options(out, olen, &org, &olen2,
+                                              &changed2);
+    CHECK(out2 != NULL && changed2 == 0 && olen2 == olen &&
+          memcmp(out2, out, olen) == 0);
+    free(out2);
+  }
+  free(out);
+
+  /* A comment between imports makes the block unsafe to reorder. */
+  const char *unsafe_imports =
+      "import z;\n// keep grouping\nimport a;\n";
+  out = lang_fmt_source_with_options(unsafe_imports, strlen(unsafe_imports),
+                                     &org, &olen, &changed);
+  CHECK(out != NULL);
+  CHECK(changed == 0);
+  if (out != NULL) {
+    CHECK(strcmp(out, "import z;\n// keep grouping\nimport a;\n") == 0);
+    CHECK(strstr(out, "import z;") < strstr(out, "import a;"));
+  }
+  free(out);
+
+  /* Trailing comments inside the import region also block reordering. */
+  const char *trailing_import_comment =
+      "import z; // keep\nimport a;\n";
+  out = lang_fmt_source_with_options(trailing_import_comment,
+                                     strlen(trailing_import_comment), &org,
+                                     &olen, &changed);
+  CHECK(out != NULL);
+  if (out != NULL) {
+    CHECK(strcmp(out, "import z; // keep\nimport a;\n") == 0);
+  }
+  free(out);
+
+  /* Dedupe-only case (already sorted with a duplicate). */
+  const char *dup_imports = "import a;\nimport b;\nimport a;\n";
+  out = lang_fmt_source_with_options(dup_imports, strlen(dup_imports), &org,
+                                     &olen, &changed);
+  CHECK(out != NULL);
+  CHECK(changed == 1);
+  if (out != NULL) {
+    CHECK(strcmp(out, "import a;\nimport b;\n") == 0);
+  }
+  free(out);
+
+  /* File-level API honors options (config-driven style). */
+  const char *file_src = "import z;\nimport a;\nimport z;\nfn main()->i32{return 0;}\n";
+  char *tmp = make_temp_from(file_src, strlen(file_src));
+  CHECK(tmp != NULL);
+  if (tmp != NULL) {
+    LangFmtOptions file_opts;
+    lang_fmt_options_init(&file_opts);
+    file_opts.indent_width = 2;
+    file_opts.organize_imports = 1;
+    CHECK(lang_fmt_file_with_options(tmp, 1, 0, 0, &file_opts) == 1);
+    CHECK(lang_fmt_file_with_options(tmp, 0, 1, 0, &file_opts) == 0);
+    size_t got_len = 0;
+    char *got = read_file(tmp, &got_len);
+    CHECK(got != NULL);
+    if (got != NULL) {
+      CHECK(strcmp(got, "import a;\nimport z;\nfn main() -> i32 {\n"
+                        "  return 0;\n}\n") == 0);
+    }
+    free(got);
+    CHECK(lang_fmt_file_with_options(tmp, 1, 0, 0, &file_opts) == 0);
+    unlink(tmp);
+    free(tmp);
+  }
+}
+
 static void test_fmt_file(void) {
   char path[512];
   fixture_path(path, sizeof(path), "formatted.lore");
@@ -662,6 +929,7 @@ int main(int argc, char **argv) {
     g_fixture_dir = argv[1];
   }
   test_fmt_source();
+  test_fmt_config_and_options();
   test_fmt_file();
   test_lint();
   test_fix();
