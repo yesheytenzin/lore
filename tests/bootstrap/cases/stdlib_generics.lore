@@ -29,7 +29,7 @@ i32 main() {
     print_u64(math_gcd_u64(48, 18)); print_nl();
     print_u64(math_isqrt_u64(99)); print_nl();
     print_str(str_repeat("ab", 3)); print_nl();
-    print_bool(str_contains("lore", "egi")); print_nl();
+    print_bool(str_contains("lore", "ore")); print_nl();
     print_str(str_from_i64(-123)); print_nl();
     Option[i64] parsed = str_parse_i64("321");
     print_i64(option_unwrap_or[i64](parsed, 0)); print_nl();

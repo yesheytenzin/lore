@@ -1042,12 +1042,12 @@ status = "accepted"
 
 [[feature]]
 id = "diag.E0315"
-summary = "Missing or invalid main signature; main required by run/verify and accepted mainless libraries exempt for check/build/lint/LSP"
+summary = "Missing or invalid main signature (including extern main); main required by run/verify while check/build/lint/LSP accept any valid mainless module as a library"
 spec = ["09.2", "06.5"]
 grammar_rules = []
 tests = ["tests/conformance/diagnostics/e0315_main_signature.lore", "tests/conformance/diagnostics/e0315_missing_main.lore"]
 status = "accepted"
-note = "Mainless library behavior (check/build/lint/LSP accept entry modules with pub or @test; build emits library object/emit views; run still E0315) is covered by tests/tools/run_tool_tests.sh mainless library builds."
+note = "Mainless library behavior (check/build/lint/LSP accept any semantically valid mainless module including private-only/empty; build emits library object/emit views; run/verify still E0315) is covered by tests/tools/run_tool_tests.sh mainless library builds, tests/lsp/run_lsp_tests.py, and docs/reference/cli.md."
 
 [[feature]]
 id = "diag.E0316"
@@ -1646,12 +1646,12 @@ note = "Covered by host unit tests in tests/unit/test_core.c (allocator counters
 
 [[feature]]
 id = "tooling.cli_build"
-summary = "CLI build/run --release/emit (c|ir|header|proof|proof-lean|cfg|llvm|obj|asm)/optimization/check-elision/trap-frames/backend(c|llvm|native)/lto/pgo/link flags, mainless library object/emit builds (run still requires main), diagnostics and exit-code behavior"
+summary = "CLI build/run --release/emit (c|ir|header|proof|proof-lean|cfg|llvm|obj|asm)/optimization/check-elision/trap-frames/backend(c|llvm|native)/lto/pgo/link flags, mainless library object/emit builds for any valid module including private-only/empty (run still requires main), diagnostics and exit-code behavior"
 spec = ["12.1", "08.4"]
 grammar_rules = []
 tests = []
 status = "accepted"
-note = "Covered by tests/tools/run_tool_tests.sh (flag selection, --emit=c|ir|cfg|llvm, direct LLVM IR shape/determinism/no-tool behavior, LLVM/LTO/PGO diagnostics, trap-frame parity, help snapshot, mainless library builds with default C/native objects, all --emit views, proof check, and run E0315), tests/tools/run_native_cache_tests.py, tests/tools/run_pkg_lto_tests.py, tests/tools/run_native_backend_tests.sh (--backend=native, --emit=obj|asm, no-compiler checks and conflicts), tests/ffi/run-ffi-tests.sh, tests/golden/check-goldens.sh, and tests/run-tests.sh --native."
+note = "Covered by tests/tools/run_tool_tests.sh (flag selection, --emit=c|ir|cfg|llvm, direct LLVM IR shape/determinism/no-tool behavior, LLVM/LTO/PGO diagnostics, trap-frame parity, help snapshot, mainless library builds for pub, private-only, types-only/global-only, and empty modules with default C/native objects, all --emit views, proof check, and run E0315), tests/lsp/run_lsp_tests.py (private-only/empty mainless libraries), tests/tools/run_native_cache_tests.py, tests/tools/run_pkg_lto_tests.py, tests/tools/run_native_backend_tests.sh (--backend=native, --emit=obj|asm, no-compiler checks and conflicts), tests/ffi/run-ffi-tests.sh, tests/golden/check-goldens.sh, and tests/run-tests.sh --native."
 
 [[feature]]
 id = "tooling.fuzz_property_bench"
@@ -1754,10 +1754,10 @@ status = "accepted"
 
 [[feature]]
 id = "syntax.generics"
-summary = "Generic structs/enums/functions with generic_params (optional trait bounds and higher-kinded constructor holes), explicit type_args plus contextual inference of omitted type args for enum/struct contexts, generic function and method calls (with bounds/E0342), and local variable annotations (documented rules), cached monomorphization"
+summary = "Generic structs/enums/functions with generic_params (optional trait bounds and higher-kinded constructor holes), explicit type_args plus recursive contextual inference of omitted type args for nested enum/struct contexts, generic function and method calls (with bounds/E0342), and local variable annotations (documented rules), cached monomorphization"
 spec = ["03.16", "06.12", "02.10"]
 grammar_rules = ["generic_params", "type_args"]
-tests = ["tests/conformance/m4/generics_option_result.lore", "tests/conformance/diagnostics/e0342_generic_args.lore", "tests/conformance/diagnostics/e0342_method_inference.lore", "tests/conformance/semantics/higher_kinded_generics.lore", "tests/conformance/semantics/generic_inference.lore", "tests/conformance/semantics/generic_method_inference.lore", "tests/conformance/semantics/generic_annotation_inference.lore"]
+tests = ["tests/conformance/m4/generics_option_result.lore", "tests/conformance/diagnostics/e0342_generic_args.lore", "tests/conformance/diagnostics/e0342_method_inference.lore", "tests/conformance/semantics/higher_kinded_generics.lore", "tests/conformance/semantics/generic_inference.lore", "tests/conformance/semantics/generic_method_inference.lore", "tests/conformance/semantics/generic_annotation_inference.lore", "tests/conformance/semantics/generic_nested_inference.lore"]
 status = "accepted"
 
 [[feature]]
@@ -1952,9 +1952,9 @@ id = "semantics.module_privacy"
 summary = "Explicit top-level pub visibility/exports, independent per-module private namespaces, and the intentional shared pub namespace; unmarked declarations are module-private (E0371), pub prototypes must match definitions (E0359), package interfaces export pub declarations only"
 spec = ["14.1", "15.5"]
 grammar_rules = ["top_decl"]
-tests = ["tests/conformance/diagnostics/module_privacy_positive.lore", "tests/conformance/modules/private_helpers.lore"]
+tests = ["tests/conformance/diagnostics/module_privacy_positive.lore", "tests/conformance/modules/private_helpers.lore", "tests/conformance/modules/generic_constructor_ambiguity.lore"]
 status = "accepted"
-note = "Module identity follows source-map module boundaries; non-pub functions, prototypes, drop declarations, structs, enums, constants, globals, traits, impls, and same-name items in different modules coexist independently and own-private lookup resolves before visible pub/prelude/builtins; pub items keep the intentional shared public namespace with duplicate pub names E0302 (imports have no qualifiers/aliases, so public exports must have distinct names). Generic instances inherit their template visibility; same-module private references remain valid. Covered by host/reference conformance, tests/tools/run_pkg_phase3_tests.py interface pub-only/invalidation tests, tests/tools/run_tool_tests.sh pub fmt/lint/run parity, tests/lsp/run_lsp_tests.py pub hover/completion/symbols, tree-sitter grammar/query/corpus, and formatter logic preservation."
+note = "Module identity follows source-map module boundaries; non-pub functions, prototypes, drop declarations, structs, enums, constants, globals, traits, impls, and same-name items in different modules coexist independently and own-private lookup resolves before visible pub/prelude/builtins; pub items keep the intentional shared public namespace with duplicate pub names E0302 (imports have no qualifiers/aliases and module-qualified names are not part of M5, so public exports must have distinct names). Generic instances inherit their template visibility; same-module private references remain valid, and same-named private enum/struct constructors resolve by declaration/kind rather than aliasing visible pub generic templates. Covered by host/reference conformance, tests/tools/run_pkg_phase3_tests.py interface pub-only/invalidation tests, tests/tools/run_tool_tests.sh pub fmt/lint/run parity, tests/lsp/run_lsp_tests.py pub hover/completion/symbols, tree-sitter grammar/query/corpus, and formatter logic preservation."
 
 [[feature]]
 id = "diag.E0340"
@@ -1974,10 +1974,10 @@ status = "accepted"
 
 [[feature]]
 id = "diag.E0342"
-summary = "Generic argument mismatch (wrong explicit arity, missing args in explicit-only type positions, uninferrable calls/methods/local annotations, args on non-generic names)"
+summary = "Generic argument mismatch (wrong explicit arity, missing args in explicit-only type positions, uninferrable calls/methods/local annotations including nested recursive literals, args on non-generic names)"
 spec = ["09.2", "03.16"]
 grammar_rules = []
-tests = ["tests/conformance/diagnostics/e0342_generic_args.lore", "tests/conformance/diagnostics/e0342_method_inference.lore", "tests/conformance/diagnostics/e0342_method_explicit_arity.lore"]
+tests = ["tests/conformance/diagnostics/e0342_generic_args.lore", "tests/conformance/diagnostics/e0342_method_inference.lore", "tests/conformance/diagnostics/e0342_method_explicit_arity.lore", "tests/conformance/diagnostics/e0342_nested_generic_inference.lore"]
 status = "accepted"
 
 [[feature]]

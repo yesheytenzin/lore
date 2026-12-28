@@ -1,6 +1,4 @@
-// test: e0315_missing_main
+// test: an extern declaration named main is not a main definition
 // expect-error: E0315
-// expect-error-span: 1:1-1:2
-i32 helper() {
-    return 0;
-}
+// expect-error-span: 4:16-4:17
+extern "C" i32 main();

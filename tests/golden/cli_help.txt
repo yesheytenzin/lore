@@ -36,7 +36,7 @@ commands:
   run      compile and execute an .lore file or package (VM by default;
            --release builds and runs the native C backend; requires main)
   build    compile an .lore file or package to a native executable (C, direct LLVM IR, or native machine code),
-           or to a library object/--emit view for an accepted mainless library module
+           or to a library object/--emit view for any valid mainless module
   check    parse and typecheck without lowering or executing
   verify   extract and discharge contract proof obligations
   fmt      format sources to the canonical style (--check/--stdin/--config)

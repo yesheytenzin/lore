@@ -11140,47 +11140,99 @@ static TypeId infer_actual_type(const SType *st) {
     return TID_INVALID;
 }
 
-/* Infer omitted type arguments of a generic call from the expected result
- * type and the argument expressions. The trial typecheck of arguments is
- * rolled back completely (borrows, moves, slots, diagnostics). */
-static bool infer_call_type_args(Sema *s, FunctionDecl *tmpl, Expr *call,
-                                 TypeId hint, TypeId *args) {
-    bool have[LORE_MAX_GENERIC_PARAMS];
+/* Replace template type-parameter names in a TypeRef with the expected
+ * type-argument TypeRefs supplied by an enclosing expected type. */
+static void typeref_subst_params(Sema *s, const TypeRef *src,
+                                 GenericParamDecl *params, size_t nparams,
+                                 const TypeRef *args, size_t nargs,
+                                 TypeRef *out) {
     size_t i;
-    InferSnap snap;
-    bool ok = true;
-    memset(args, 0, tmpl->ntype_params * sizeof(TypeId));
-    memset(have, 0, sizeof(have));
-    if (hint != TID_INVALID && hint != TID_VOID) {
-        infer_unify(s, &tmpl->ret_type, hint, tmpl->type_params,
-                    tmpl->ntype_params, args, have);
-    }
-    infer_snap_save(s, &snap);
-    for (i = 0; i < call->u.call.nargs && i < tmpl->nparams && ok; i++) {
-        SType ast;
-        TypeId actual;
-        if (!synth(s, call->u.call.args[i], &ast)) {
-            ok = false;
-            break;
+    if (src == NULL || out == NULL) {
+        if (out != NULL) {
+            memset(out, 0, sizeof(*out));
         }
-        actual = infer_actual_type(&ast);
-        if (actual == TID_INVALID) {
-            ok = false;
-            break;
+        return;
+    }
+    if (src->is_fn) {
+        *out = *src;
+        out->resolved = TID_INVALID;
+        out->is_resolved = false;
+        if (src->nfn_params > 0) {
+            out->fn_params = (TypeRef *)arena_alloc(
+                s->arena, src->nfn_params * sizeof(TypeRef));
+            for (i = 0; i < src->nfn_params; i++) {
+                typeref_subst_params(s, &src->fn_params[i], params, nparams,
+                                     args, nargs, &out->fn_params[i]);
+            }
         }
-        infer_unify(s, &tmpl->params[i].type, actual, tmpl->type_params,
-                    tmpl->ntype_params, args, have);
+        if (src->fn_ret != NULL) {
+            out->fn_ret = (TypeRef *)arena_alloc(s->arena, sizeof(TypeRef));
+            typeref_subst_params(s, src->fn_ret, params, nparams, args,
+                                 nargs, out->fn_ret);
+        }
+        return;
     }
-    infer_snap_restore(s, &snap);
-    if (!ok) {
-        return false;
+    if (src->is_slice && src->slice_elem != NULL) {
+        TypeRef elem;
+        TypeRef *copy;
+        typeref_subst_params(s, src->slice_elem, params, nparams, args,
+                             nargs, &elem);
+        *out = elem;
+        out->is_ref = src->is_ref;
+        out->is_slice = true;
+        out->ref_mut = src->ref_mut;
+        out->span = src->span;
+        out->base_span = src->base_span;
+        copy = (TypeRef *)arena_alloc(s->arena, sizeof(TypeRef));
+        *copy = elem;
+        out->slice_elem = copy;
+        return;
     }
-    for (i = 0; i < tmpl->ntype_params; i++) {
-        if (!have[i]) {
-            return false;
+    if ((src->is_ref || src->is_slice || src->is_ptr || src->is_array) &&
+        src->is_named && !src->is_projection && src->ntype_args == 0) {
+        int gi = generic_param_index(params, nparams, src->name);
+        if (gi >= 0 && (size_t)gi < nargs) {
+            *out = args[gi];
+            if (src->is_ref) {
+                out->is_ref = true;
+                out->ref_mut = src->ref_mut;
+            }
+            if (src->is_slice) {
+                out->is_slice = true;
+                out->ref_mut = src->ref_mut;
+            }
+            if (src->is_ptr) {
+                out->is_ptr = true;
+                out->ptr_mut = src->ptr_mut;
+            }
+            if (src->is_array) {
+                out->is_array = true;
+                out->array_len = src->array_len;
+            }
+            out->resolved = TID_INVALID;
+            out->is_resolved = false;
+            return;
         }
     }
-    return true;
+    if (!src->is_ref && !src->is_slice && !src->is_ptr && !src->is_array &&
+        !src->is_projection && src->is_named && src->ntype_args == 0) {
+        int gi = generic_param_index(params, nparams, src->name);
+        if (gi >= 0 && (size_t)gi < nargs) {
+            *out = args[gi];
+            return;
+        }
+    }
+    *out = *src;
+    out->resolved = TID_INVALID;
+    out->is_resolved = false;
+    if (src->ntype_args > 0) {
+        out->type_args = (TypeRef *)arena_alloc(
+            s->arena, src->ntype_args * sizeof(TypeRef));
+        for (i = 0; i < src->ntype_args; i++) {
+            typeref_subst_params(s, &src->type_args[i], params, nparams,
+                                 args, nargs, &out->type_args[i]);
+        }
+    }
 }
 
 /* Trial typecheck one expression, mapping its surface type to a concrete
@@ -11204,6 +11256,292 @@ static bool infer_probe_expr_type(Sema *s, Expr *e, TypeId *out) {
         return false;
     }
     *out = actual;
+    return true;
+}
+
+static bool infer_call_type_args(Sema *s, FunctionDecl *tmpl, Expr *call,
+                                 TypeId hint, TypeId *args);
+static bool infer_expr_type_standalone(Sema *s, Expr *e, TypeId *out);
+static bool infer_expr_against_type(Sema *s, Expr *e, const TypeRef *want,
+                                    GenericParamDecl *params, size_t nparams,
+                                    TypeId *inferred, bool *have);
+
+static bool infer_instantiate_struct_type(Sema *s, StructDecl *sd,
+                                          const TypeId *args, size_t nargs,
+                                          size_t off, TypeId *out) {
+    InferSnap snap;
+    bool ok;
+    infer_snap_save(s, &snap);
+    ok = instantiate_struct(s, sd, args, nargs, off, out);
+    infer_snap_restore(s, &snap);
+    return ok;
+}
+
+static bool infer_instantiate_enum_type(Sema *s, EnumDecl *ed,
+                                        const TypeId *args, size_t nargs,
+                                        size_t off, TypeId *out) {
+    InferSnap snap;
+    bool ok;
+    infer_snap_save(s, &snap);
+    ok = instantiate_enum(s, ed, args, nargs, off, out);
+    infer_snap_restore(s, &snap);
+    return ok;
+}
+
+/* Infer the concrete type of an expression without an expected type. Omitted
+ * generic struct literals and enum variant constructors recursively infer
+ * their own arguments from their field/payload expressions; generic calls
+ * infer from their arguments before resolving the return type. */
+static bool infer_expr_type_standalone(Sema *s, Expr *e, TypeId *out) {
+    Expr *root = unwrap_group_expr(e);
+    if (root == NULL) {
+        return false;
+    }
+    if (root->kind == EX_STRUCT_LIT &&
+        root->u.struct_lit.ntype_args == 0) {
+        StructDecl *sd = NULL;
+        EnumDecl *ed = NULL;
+        bool is_struct = false;
+        if (type_decl_lookup(s, root->u.struct_lit.type_name, &sd, &ed,
+                             &is_struct) &&
+            is_struct && sd != NULL && sd->origin == NULL &&
+            sd->ntype_params > 0 &&
+            sd->ntype_params <= LORE_MAX_GENERIC_PARAMS) {
+            TypeId args[LORE_MAX_GENERIC_PARAMS];
+            bool have[LORE_MAX_GENERIC_PARAMS];
+            size_t i;
+            memset(args, 0, sizeof(args));
+            memset(have, 0, sizeof(have));
+            for (i = 0; i < root->u.struct_lit.nfields; i++) {
+                FieldInit *fi = &root->u.struct_lit.fields[i];
+                size_t fj;
+                for (fj = 0; fj < sd->nfields; fj++) {
+                    if (ident_eq(sd->fields[fj].name, fi->name)) {
+                        if (!infer_expr_against_type(
+                                s, fi->value, &sd->fields[fj].type,
+                                sd->type_params, sd->ntype_params, args,
+                                have)) {
+                            return false;
+                        }
+                        break;
+                    }
+                }
+            }
+            for (i = 0; i < sd->ntype_params; i++) {
+                if (!have[i]) {
+                    return false;
+                }
+            }
+            return infer_instantiate_struct_type(
+                s, sd, args, sd->ntype_params,
+                root->u.struct_lit.name_offset, out);
+        }
+    }
+    if (root->kind == EX_VARIANT && root->u.variant.ntype_args == 0) {
+        StructDecl *sd = NULL;
+        EnumDecl *ed = NULL;
+        bool is_struct = false;
+        if (type_decl_lookup(s, root->u.variant.type_name, &sd, &ed,
+                             &is_struct) &&
+            !is_struct && ed != NULL && ed->origin == NULL &&
+            ed->ntype_params > 0 &&
+            ed->ntype_params <= LORE_MAX_GENERIC_PARAMS) {
+            const VariantDecl *vd = NULL;
+            TypeId args[LORE_MAX_GENERIC_PARAMS];
+            bool have[LORE_MAX_GENERIC_PARAMS];
+            size_t i;
+            for (i = 0; i < ed->nvariants; i++) {
+                if (ident_eq(ed->variants[i].name,
+                             root->u.variant.variant)) {
+                    vd = &ed->variants[i];
+                    break;
+                }
+            }
+            if (vd == NULL ||
+                root->u.variant.nargs != vd->npayload) {
+                return false;
+            }
+            memset(args, 0, sizeof(args));
+            memset(have, 0, sizeof(have));
+            for (i = 0; i < vd->npayload; i++) {
+                if (!infer_expr_against_type(
+                        s, root->u.variant.args[i], &vd->payload[i],
+                        ed->type_params, ed->ntype_params, args, have)) {
+                    return false;
+                }
+            }
+            for (i = 0; i < ed->ntype_params; i++) {
+                if (!have[i]) {
+                    return false;
+                }
+            }
+            return infer_instantiate_enum_type(
+                s, ed, args, ed->ntype_params,
+                root->u.variant.name_offset, out);
+        }
+    }
+    if (root->kind == EX_CALL && root->u.call.ntype_args == 0) {
+        FunctionDecl *ftmpl = function_template_lookup(
+            s, root->u.call.callee);
+        if (ftmpl != NULL && ftmpl->ntype_params > 0) {
+            TypeId fargs[LORE_MAX_GENERIC_PARAMS];
+            TypeRef ret;
+            InferSnap snap;
+            bool ok;
+            if (!infer_call_type_args(s, ftmpl, root, TID_INVALID,
+                                      fargs)) {
+                return false;
+            }
+            ret = clone_typeref(s, &ftmpl->ret_type);
+            infer_snap_save(s, &snap);
+            sema_push_bind(s, ftmpl->type_params, fargs,
+                           ftmpl->ntype_params);
+            ok = resolve_type(s, &ret, true);
+            sema_pop_bind(s);
+            if (ok) {
+                *out = ret.resolved;
+                ok = *out != TID_INVALID;
+            }
+            infer_snap_restore(s, &snap);
+            return ok;
+        }
+    }
+    return infer_probe_expr_type(s, root, out);
+}
+
+/* Infer type parameters of `params` from expression `e` against an expected
+ * template TypeRef. Matching omitted-argument generic struct literals and
+ * enum variant constructors recurse through their field/payload types, so
+ * expected field types can determine nested generic arguments. */
+static bool infer_expr_against_type(Sema *s, Expr *e, const TypeRef *want,
+                                    GenericParamDecl *params, size_t nparams,
+                                    TypeId *inferred, bool *have) {
+    Expr *root = unwrap_group_expr(e);
+    if (root == NULL) {
+        return false;
+    }
+    if (want != NULL && want->is_named && !want->is_ref &&
+        !want->is_slice && !want->is_ptr && !want->is_array &&
+        !want->is_fn && !want->is_projection && want->ntype_args > 0 &&
+        want->ntype_args <= LORE_MAX_GENERIC_PARAMS) {
+        if (root->kind == EX_STRUCT_LIT &&
+            root->u.struct_lit.ntype_args == 0 &&
+            ident_eq(want->name, root->u.struct_lit.type_name)) {
+            StructDecl *sd = NULL;
+            EnumDecl *ed = NULL;
+            bool is_struct = false;
+            size_t i;
+            if (!type_decl_lookup(s, want->name, &sd, &ed, &is_struct) ||
+                !is_struct || sd == NULL || sd->origin != NULL ||
+                sd->ntype_params != want->ntype_args) {
+                return false;
+            }
+            for (i = 0; i < root->u.struct_lit.nfields; i++) {
+                FieldInit *fi = &root->u.struct_lit.fields[i];
+                size_t fj;
+                for (fj = 0; fj < sd->nfields; fj++) {
+                    if (ident_eq(sd->fields[fj].name, fi->name)) {
+                        TypeRef expected;
+                        typeref_subst_params(
+                            s, &sd->fields[fj].type, sd->type_params,
+                            sd->ntype_params, want->type_args,
+                            want->ntype_args, &expected);
+                        if (!infer_expr_against_type(
+                                s, fi->value, &expected, params, nparams,
+                                inferred, have)) {
+                            return false;
+                        }
+                        break;
+                    }
+                }
+            }
+            return true;
+        }
+        if (root->kind == EX_VARIANT &&
+            root->u.variant.ntype_args == 0 &&
+            ident_eq(want->name, root->u.variant.type_name)) {
+            StructDecl *sd = NULL;
+            EnumDecl *ed = NULL;
+            bool is_struct = false;
+            const VariantDecl *vd = NULL;
+            size_t i;
+            if (!type_decl_lookup(s, want->name, &sd, &ed, &is_struct) ||
+                is_struct || ed == NULL || ed->origin != NULL ||
+                ed->ntype_params != want->ntype_args) {
+                return false;
+            }
+            for (i = 0; i < ed->nvariants; i++) {
+                if (ident_eq(ed->variants[i].name,
+                             root->u.variant.variant)) {
+                    vd = &ed->variants[i];
+                    break;
+                }
+            }
+            if (vd == NULL ||
+                root->u.variant.nargs != vd->npayload) {
+                return false;
+            }
+            for (i = 0; i < vd->npayload; i++) {
+                TypeRef expected;
+                typeref_subst_params(
+                    s, &vd->payload[i], ed->type_params,
+                    ed->ntype_params, want->type_args, want->ntype_args,
+                    &expected);
+                if (!infer_expr_against_type(
+                        s, root->u.variant.args[i], &expected, params,
+                        nparams, inferred, have)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    {
+        TypeId actual;
+        if (!infer_expr_type_standalone(s, root, &actual)) {
+            return false;
+        }
+        if (want != NULL) {
+            infer_unify(s, want, actual, params, nparams, inferred, have);
+        }
+        return true;
+    }
+}
+
+/* Infer omitted type arguments of a generic call from the expected result
+ * type and the argument expressions. Each argument is matched against its
+ * declared parameter shape (recursing into nested generic literals); the
+ * trial typecheck is rolled back completely. */
+static bool infer_call_type_args(Sema *s, FunctionDecl *tmpl, Expr *call,
+                                 TypeId hint, TypeId *args) {
+    bool have[LORE_MAX_GENERIC_PARAMS];
+    size_t i;
+    InferSnap snap;
+    bool ok = true;
+    memset(args, 0, tmpl->ntype_params * sizeof(TypeId));
+    memset(have, 0, sizeof(have));
+    if (hint != TID_INVALID && hint != TID_VOID) {
+        infer_unify(s, &tmpl->ret_type, hint, tmpl->type_params,
+                    tmpl->ntype_params, args, have);
+    }
+    infer_snap_save(s, &snap);
+    for (i = 0; i < call->u.call.nargs && i < tmpl->nparams && ok; i++) {
+        if (!infer_expr_against_type(
+                s, call->u.call.args[i], &tmpl->params[i].type,
+                tmpl->type_params, tmpl->ntype_params, args, have)) {
+            ok = false;
+            break;
+        }
+    }
+    infer_snap_restore(s, &snap);
+    if (!ok) {
+        return false;
+    }
+    for (i = 0; i < tmpl->ntype_params; i++) {
+        if (!have[i]) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -11803,6 +12141,8 @@ static bool infer_method_call_type_args(Sema *s, FunctionDecl *tm,
     GenericParamDecl *params = im->type_params;
     size_t n = tm->ntype_params;
     size_t i;
+    InferSnap snap;
+    bool ok = true;
     if (im->ntype_params != n || n > LORE_MAX_GENERIC_PARAMS) {
         internal_error_fatal("impl method type parameter mismatch");
     }
@@ -11814,15 +12154,19 @@ static bool infer_method_call_type_args(Sema *s, FunctionDecl *tm,
     if (im->nparams > 0) {
         infer_unify(s, &im->params[0].type, recv_ty, params, n, args, have);
     }
+    infer_snap_save(s, &snap);
     for (i = 0; i < call->u.method_call.nargs &&
-                i + 1u < im->nparams; i++) {
-        TypeId actual;
-        if (!infer_probe_expr_type(s, call->u.method_call.args[i],
-                                   &actual)) {
-            return false;
+                i + 1u < im->nparams && ok; i++) {
+        if (!infer_expr_against_type(
+                s, call->u.method_call.args[i], &im->params[i + 1u].type,
+                params, n, args, have)) {
+            ok = false;
+            break;
         }
-        infer_unify(s, &im->params[i + 1u].type, actual, params, n, args,
-                    have);
+    }
+    infer_snap_restore(s, &snap);
+    if (!ok) {
+        return false;
     }
     for (i = 0; i < n; i++) {
         if (!have[i]) {
@@ -17339,14 +17683,25 @@ static bool annotation_have_all(size_t nparams, const bool *have) {
     return true;
 }
 
-/* Unify a concrete initializer type against the template shape of an
- * annotation with omitted arguments (`Vec` -> `Vec[?]`, `Box` -> `Box[?]`). */
-static void infer_annotation_shape_unify(Sema *s, const TypeRef *ann,
-                                         GenericParamDecl *params,
-                                         size_t nparams, TypeId actual,
-                                         TypeId *inferred, bool *have) {
-    TypeRef shape = *ann;
+/* Infer omitted top-level type arguments of a generic local annotation from
+ * its initializer. The annotation is treated as an expected template shape
+ * (`Outer[P0]`) and matched recursively against constructors/literals and
+ * ordinary expressions, so nested omitted generic literals are unified through
+ * their expected field/payload types. */
+static bool infer_annotation_expr(Sema *s, const TypeRef *ann,
+                                  StructDecl *ann_sd, EnumDecl *ann_ed,
+                                  bool ann_is_struct, Expr *init,
+                                  TypeId *inferred, bool *have) {
+    GenericParamDecl *params = ann_is_struct ? ann_sd->type_params
+                                             : ann_ed->type_params;
+    size_t nparams = ann_is_struct ? ann_sd->ntype_params
+                                   : ann_ed->ntype_params;
+    TypeRef shape;
     size_t i;
+    if (nparams == 0 || nparams > LORE_MAX_GENERIC_PARAMS) {
+        return false;
+    }
+    shape = *ann;
     shape.type_args = (TypeRef *)arena_alloc(
         s->arena, nparams * sizeof(TypeRef));
     shape.ntype_args = nparams;
@@ -17361,149 +17716,11 @@ static void infer_annotation_shape_unify(Sema *s, const TypeRef *ann,
         arg->base_span = ann->base_span;
         arg->resolved = TID_INVALID;
     }
-    infer_unify(s, &shape, actual, params, nparams, inferred, have);
-}
-
-/* Infer omitted top-level type arguments of a generic local annotation from
- * its initializer. Supports matching generic constructors (`Box b =
- * Box::Full(1)`) and initializer expressions whose concrete type (including
- * generic calls inferred from their arguments) determines the annotation. */
-static bool infer_annotation_expr(Sema *s, const TypeRef *ann,
-                                  StructDecl *ann_sd, EnumDecl *ann_ed,
-                                  bool ann_is_struct, Expr *init,
-                                  TypeId *inferred, bool *have) {
-    Expr *root = unwrap_group_expr(init);
-    GenericParamDecl *params = ann_is_struct ? ann_sd->type_params
-                                             : ann_ed->type_params;
-    size_t nparams = ann_is_struct ? ann_sd->ntype_params
-                                   : ann_ed->ntype_params;
-    if (root == NULL) {
+    if (!infer_expr_against_type(s, init, &shape, params, nparams,
+                                 inferred, have)) {
         return false;
     }
-    if (root->kind == EX_VARIANT && ann_ed != NULL &&
-        root->u.variant.ntype_args == 0 &&
-        ident_eq(root->u.variant.type_name, ann->name)) {
-        StructDecl *vs = NULL;
-        EnumDecl *ve = NULL;
-        bool vst = false;
-        const VariantDecl *vd = NULL;
-        TypeId vargs[LORE_MAX_GENERIC_PARAMS];
-        bool vhave[LORE_MAX_GENERIC_PARAMS];
-        size_t vi;
-        size_t j;
-        if (!type_decl_lookup(s, root->u.variant.type_name, &vs, &ve,
-                              &vst) ||
-            vst || ve != ann_ed) {
-            return false;
-        }
-        for (vi = 0; vi < ve->nvariants; vi++) {
-            if (ident_eq(ve->variants[vi].name,
-                         root->u.variant.variant)) {
-                vd = &ve->variants[vi];
-                break;
-            }
-        }
-        if (vd == NULL || root->u.variant.nargs != vd->npayload) {
-            return false;
-        }
-        memset(vargs, 0, sizeof(vargs));
-        memset(vhave, 0, sizeof(vhave));
-        for (j = 0; j < vd->npayload; j++) {
-            TypeId actual;
-            if (!infer_probe_expr_type(s, root->u.variant.args[j],
-                                       &actual)) {
-                return false;
-            }
-            infer_unify(s, &vd->payload[j], actual, ve->type_params,
-                        ve->ntype_params, vargs, vhave);
-        }
-        for (vi = 0; vi < nparams; vi++) {
-            if (vhave[vi]) {
-                inferred[vi] = vargs[vi];
-                have[vi] = true;
-            }
-        }
-        return annotation_have_all(nparams, have);
-    }
-    if (root->kind == EX_STRUCT_LIT && ann_sd != NULL &&
-        root->u.struct_lit.ntype_args == 0 &&
-        ident_eq(root->u.struct_lit.type_name, ann->name)) {
-        StructDecl *ss = NULL;
-        EnumDecl *se = NULL;
-        bool sst = false;
-        TypeId sargs[LORE_MAX_GENERIC_PARAMS];
-        bool shave[LORE_MAX_GENERIC_PARAMS];
-        size_t fi;
-        if (!type_decl_lookup(s, root->u.struct_lit.type_name, &ss, &se,
-                              &sst) ||
-            !sst || ss != ann_sd) {
-            return false;
-        }
-        memset(sargs, 0, sizeof(sargs));
-        memset(shave, 0, sizeof(shave));
-        for (fi = 0; fi < root->u.struct_lit.nfields; fi++) {
-            FieldInit *finit = &root->u.struct_lit.fields[fi];
-            size_t sj;
-            for (sj = 0; sj < ss->nfields; sj++) {
-                if (ident_eq(ss->fields[sj].name, finit->name)) {
-                    TypeId actual;
-                    if (!infer_probe_expr_type(s, finit->value,
-                                               &actual)) {
-                        return false;
-                    }
-                    infer_unify(s, &ss->fields[sj].type, actual,
-                                ss->type_params, ss->ntype_params, sargs,
-                                shave);
-                    break;
-                }
-            }
-        }
-        for (fi = 0; fi < nparams; fi++) {
-            if (shave[fi]) {
-                inferred[fi] = sargs[fi];
-                have[fi] = true;
-            }
-        }
-        return annotation_have_all(nparams, have);
-    }
-    if (root->kind == EX_CALL) {
-        FunctionDecl *ftmpl = function_template_lookup(
-            s, root->u.call.callee);
-        if (ftmpl != NULL && ftmpl->ntype_params > 0 &&
-            root->u.call.ntype_args == 0) {
-            TypeId fargs[LORE_MAX_GENERIC_PARAMS];
-            TypeRef ret;
-            InferSnap snap;
-            bool ok;
-            if (!infer_call_type_args(s, ftmpl, root, TID_INVALID,
-                                      fargs)) {
-                return false;
-            }
-            ret = clone_typeref(s, &ftmpl->ret_type);
-            infer_snap_save(s, &snap);
-            sema_push_bind(s, ftmpl->type_params, fargs,
-                           ftmpl->ntype_params);
-            ok = resolve_type(s, &ret, true);
-            sema_pop_bind(s);
-            if (!ok) {
-                infer_snap_restore(s, &snap);
-                return false;
-            }
-            infer_snap_restore(s, &snap);
-            infer_annotation_shape_unify(s, ann, params, nparams,
-                                         ret.resolved, inferred, have);
-            return annotation_have_all(nparams, have);
-        }
-    }
-    {
-        TypeId actual;
-        if (!infer_probe_expr_type(s, root, &actual)) {
-            return false;
-        }
-        infer_annotation_shape_unify(s, ann, params, nparams, actual,
-                                     inferred, have);
-        return annotation_have_all(nparams, have);
-    }
+    return annotation_have_all(nparams, have);
 }
 
 static bool infer_omitted_local_annotation(Sema *s, TypeRef *tr, Expr *init) {
@@ -24146,56 +24363,11 @@ static bool main_check(Sema *s, bool require_main) {
     }
     if (main_fn == NULL) {
         if (!require_main) {
-            bool library_like = false;
-            size_t k;
-            size_t entry_mod = 0;
-            bool found_entry = false;
-            const SourceMap *smap = s->prog->srcmap;
-            if (smap != NULL) {
-                for (k = 0; k < smap->nmods; k++) {
-                    if (smap->mods[k].src == s->src) {
-                        entry_mod = k;
-                        found_entry = true;
-                        break;
-                    }
-                }
-            }
-            for (k = 0; k < s->prog->nfuncs && !library_like; k++) {
-                FunctionDecl *f = s->prog->funcs[k];
-                if ((f->is_pub || f->is_test) &&
-                    (!found_entry ||
-                     sema_module_of_offset(s, f->name_offset) == entry_mod)) {
-                    library_like = true;
-                }
-            }
-            for (k = 0; k < s->prog->nstructs && !library_like; k++) {
-                if (s->prog->structs[k]->is_pub &&
-                    (!found_entry ||
-                     sema_module_of_offset(s, s->prog->structs[k]->name.offset) ==
-                         entry_mod)) library_like = true;
-            }
-            for (k = 0; k < s->prog->nenums && !library_like; k++) {
-                if (s->prog->enums[k]->is_pub &&
-                    (!found_entry ||
-                     sema_module_of_offset(s, s->prog->enums[k]->name.offset) ==
-                         entry_mod)) library_like = true;
-            }
-            for (k = 0; k < s->prog->nconsts && !library_like; k++) {
-                if (s->prog->consts[k]->is_pub &&
-                    (!found_entry ||
-                     sema_module_of_offset(s, s->prog->consts[k]->name.offset) ==
-                         entry_mod)) library_like = true;
-            }
-            for (k = 0; k < s->prog->nglobals && !library_like; k++) {
-                if (s->prog->globals[k]->is_pub &&
-                    (!found_entry ||
-                     sema_module_of_offset(s, s->prog->globals[k]->name.offset) ==
-                         entry_mod)) library_like = true;
-            }
-            if (library_like) {
-                s->prog->main_index = UINT32_MAX;
-                return true;
-            }
+            /* Library mode: every valid module without `main` is accepted.
+             * Commands that execute or verify a program (run/verify) pass
+             * require_main=true and still report E0315. */
+            s->prog->main_index = UINT32_MAX;
+            return true;
         }
         diag_set(s->diag, E0315, source_line1_offset(s->src), "missing main");
         return false;

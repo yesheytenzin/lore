@@ -597,8 +597,8 @@ body), or two top-level functions share a name, or a function has a builtin's
 name, or a module constant duplicates a function/builtin/module constant name,
 or two modules export the same `pub` declaration into the shared public
 namespace (`spec/modules.md` §14.1; this flat public namespace is intentional,
-not a defect—imports introduce no qualifiers/aliases). Reported at the second
-declaration's identifier. Private declarations with the same name in different
+not a defect—imports introduce no qualifiers/aliases, and module-qualified
+names are not part of M5). Reported at the second declaration's identifier. Private declarations with the same name in different
 modules coexist; inner-block shadowing (including a block constant shadowing a
 module constant or outer local) is **allowed** and is not E0302.
 
@@ -1132,23 +1132,26 @@ Spec: §03.3, §04.5–§04.8, §04.18, §04.20.
 
 **Base message:** `invalid main function`
 
-**Meaning:** the file has no `main` function (reported at 1:1), or `main`
-does not have exactly the signature `i32 main()` with no parameters (reported
-at the `main` identifier). `void main()` and `i32 main(i32 x)` are E0315; a
-duplicate `main` is E0302 first. `lore run`/`verify` always require `main`;
-`lore check`, `build`, `lint`, and LSP accept a mainless library module whose
-entry module exports a `pub` declaration or contains a `@test` function, and
-`lore build` emits a library object/`--emit` artifact instead of an
-executable (`spec/06-declarations.md` §06.5).
+**Meaning:** the file has no `main` function (reported at 1:1 by commands that
+require an entry point), or `main` does not have exactly the signature
+`i32 main()` with no parameters (reported at the `main` identifier),
+including an `extern`/exported `main`. `void main()` and `i32 main(i32 x)` are
+E0315; a duplicate `main` is E0302 first. `lore run`/`verify` always require
+`main`; `lore check`, `build`, `lint`, and LSP accept any semantically valid
+mainless module as a library (including all-private or empty modules; `pub`
+exports and `@test` are not required), and `lore build` emits a library
+object/`--emit` artifact instead of an executable
+(`spec/06-declarations.md` §06.5). A wrong-signature or `extern` `main` is
+still E0315 in library mode.
 
 **When it fires:** after the signature pass: missing `main` is reported at
-1:1; a resolved `main` signature other than `i32 main()` is reported at the
-`main` identifier.
+1:1 for `lore run`/`verify`; a resolved `main` signature other than
+`i32 main()` is reported at the `main` identifier.
 
-**Trigger (no `main`):**
+**Trigger (invalid `main` signature):**
 
 ```lore,expect_error=E0315
-i32 not_main() { return 0; }
+void main() { return; }
 ```
 
 **Fix:** define `i32 main()` with no parameters and a guaranteed `return` of
@@ -2867,10 +2870,12 @@ Spec: §14.1.
 variable annotation) is used without type arguments, explicit type arguments
 have the wrong number, a generic function/method call's or local annotation's
 type arguments cannot be inferred from the expected result type, receiver,
-arguments, or initializer, type arguments are given to a non-generic name,
-`Thread`/`buf` take type arguments, or `slot_load`/`slot_store`/
-`slot_load_len`/`slot_ref_len`/`slot_replace_len` lack exactly one type
-argument. Reported at the type name, callee, or method name.
+arguments, or initializer (inference recurses through nested omitted generic
+struct literals and enum variant constructors using expected field/payload
+types and matches templates by declaration and kind), type arguments are given
+to a non-generic name, `Thread`/`buf` take type arguments, or `slot_load`/
+`slot_store`/`slot_load_len`/`slot_ref_len`/`slot_replace_len` lack exactly
+one type argument. Reported at the type name, callee, or method name.
 
 **Fix:** supply exactly the declared number of explicit type arguments to
 generic declarations, or omit them on generic constructors/calls/methods and

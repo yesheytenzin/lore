@@ -17,7 +17,8 @@ order:
 4. **Sema:** type declaration pass, signature pass, main check, body pass
    (`E03xx`/`E04xx`, §03.7). On the first semantic error, emit it and stop with
    exit 1. Main check requires `main` for `lore run`/`verify`; `check`,
-   `build`, `lint`, and LSP accept an accepted mainless library module (§06.5).
+   `build`, `lint`, and LSP accept any semantically valid mainless module as a
+   library (§06.5).
 5. **Lower/encode/verify** to the typed module with its type table and
    bytecode version 9 (internal errors `E0000`); for native builds, optimize
    (verified before/after passes) and emit C or direct x86-64/ARM64 machine code

@@ -8,7 +8,7 @@
 import text::string;
 import math;
 i32 main() {
-    print_bool(str_starts_with("lore", "ae")); print_nl();
+    print_bool(str_starts_with("lore", "lo")); print_nl();
     print_str(str_repeat("ab", 3)); print_nl();
     print_str(str_trim("  hi \n")); print_nl();
     print_str(str_from_i64(option_unwrap_or[i64](str_parse_i64("-123"), 0))); print_nl();

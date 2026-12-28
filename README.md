@@ -155,8 +155,8 @@ are Copy values; references `&T`/`&mut T` are parameter-only views.
 | Command | Purpose |
 |---|---|
 | `lore run <file> [--release] [--backend=c\|llvm\|native] [--json] [-v] [-- args...]` | compile/execute (VM default, native `--release`; direct machine-code `--release --backend=native`); `--json` emits a deterministic result envelope with captured stdout/stderr |
-| `lore build [<file>] [-o P] [--emit=c\|ir\|header\|proof\|cfg\|llvm\|obj\|asm] [--backend=c\|llvm\|native] [-O0..-O3] ...` | default native C backend build (or direct x86-64/ARM64 machine-code `--backend=native` without a C compiler); mainless library modules (entry module with `pub` or `@test`) emit a relocatable library object/requested `--emit` view; package executable cache and single-file object cache |
-| `lore check [<file>] [--json] [-v]` | parse + typecheck only; accepts mainless library modules with `pub`/`@test` |
+| `lore build [<file>] [-o P] [--emit=c\|ir\|header\|proof\|cfg\|llvm\|obj\|asm] [--backend=c\|llvm\|native] [-O0..-O3] ...` | default native C backend build (or direct x86-64/ARM64 machine-code `--backend=native` without a C compiler); any valid mainless module emits a relocatable library object/requested `--emit` view; package executable cache and single-file object cache |
+| `lore check [<file>] [--json] [-v]` | parse + typecheck only; accepts any valid mainless module as a library |
 | `lore verify <file> [--list] [--json] [--no-cache] [--solver P]` | contract proof obligations, waivers, proof cache |
 | `lore fmt [files...] [--check] [--stdin] [--json] [--line-width=N] [--config=PATH] [--no-config]` | canonical comment-preserving formatter with versioned `lore.fmt.toml` width config |
 | `lore lint <files...> [--json] [--fix] [--allow W####] [--deny W####]` | typed-AST lint + deprecation rules and structured fixes |

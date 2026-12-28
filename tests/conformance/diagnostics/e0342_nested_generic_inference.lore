@@ -1,0 +1,9 @@
+// test: uninferrable nested generic struct field reports E0342
+// expect-error: E0342
+// expect-error-span: 7:5-7:11
+enum Maybe[T] { None, Some(T) }
+struct Holder[T] { Maybe[T] m; }
+i32 main() {
+    Holder h = Holder { m: Maybe::None };
+    return 0;
+}

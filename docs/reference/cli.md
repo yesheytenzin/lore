@@ -82,8 +82,8 @@ suggestions for near-miss command names).
   unknown option before `--` is exit 2; extra operands are exit 2.
 * Compile diagnostics go to stderr (or versioned JSON diagnostics to stdout
   with `--json`), exit 1, no program execution. `lore run` (VM or `--release`)
-  requires `main`; a mainless module reports `E0315` unless it is an accepted
-  library for `check`/`build` (§06.5). Runtime traps print the trap
+  requires `main`; a mainless module reports `E0315` unless it is checked as a
+  library for `check`/`build`/`lint`/LSP (§06.5). Runtime traps print the trap
   report to stderr, flush stdout, exit 101. Normal exit code is `main`'s
   returned `i32 & 0xFF`.
 * `-v` writes stage timings to stderr (`lex`, `parse`, `sema`, `ir`, `lower`,
@@ -113,14 +113,15 @@ in-process ELF64 emission linked with system `ld` and no C compiler); package
 builds with `--lto` compile dependency/root modules as separate LTO units (C
 or direct LLVM IR) and link them together.
 
-For an accepted mainless library module (entry module with a `pub` declaration
-or `@test`; `lore check` accepts the same set), `lore build` emits a
-relocatable library object instead of an executable: default builds with all
-three backends keep every defined function in the object and omit the `main`
-wrapper/symbol, no linker runs, and `--emit=c|ir|header|proof|proof-lean|cfg|
-llvm|obj|asm` produce their normal artifacts without `main` (proof
-certificates carry `"main_index":4294967295`). Mainless library builds do not
-use the executable/object cache. `lore run` still requires `main` (`E0315`).
+For any semantically valid mainless module (including modules with only
+private declarations or no declarations at all; `lore check` accepts the same
+set), `lore build` emits a relocatable library object instead of an executable:
+default builds with all three backends keep every defined function in the
+object and omit the `main` wrapper/symbol, no linker runs, and
+`--emit=c|ir|header|proof|proof-lean|cfg|llvm|obj|asm` produce their normal
+artifacts without `main` (proof certificates carry `"main_index":4294967295`).
+Mainless library builds do not use the executable/object cache. `lore run`
+still requires `main` (`E0315`).
 
 Options:
 
@@ -230,9 +231,10 @@ diagnostics and exit 1 without installing partial output.
 
 Parses and typechecks (including module loading, prelude, generics, arrays,
 `for`, contracts `E0333`, `extern` FFI and `spawn` Send rules, `main` check;
-mainless entry modules with a `pub` declaration or `@test` are accepted as
-libraries; `lore build` emits a library object for them and `lore run` still
-reports `E0315`) without lowering, executing, or invoking `cc`. Success: exit 0, stdout/stderr
+any semantically valid mainless module (including all-private or empty
+modules; `pub`/`@test` are not required) is accepted as a library, `lore build`
+emits a library object for it, and `lore run` still reports `E0315`) without
+lowering, executing, or invoking `cc`. Success: exit 0, stdout/stderr
 empty (except `--json` empty diagnostics object on stdout, `-v` timings on
 stderr). Failure: exit 1, one diagnostic; never traps. `lore check` stops
 after semantics.

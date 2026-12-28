@@ -129,7 +129,8 @@ staged under the stable basename `gen.o` before linking so fresh and cached
 native executables are byte-identical. `--link` may be repeated up to 16
 times.
 
-When the entry module is an accepted mainless library (§06.5), `main_index` is
+When the entry module is a valid mainless module built as a library (§06.5),
+`main_index` is
 `UINT32_MAX` (`4294967295`) and `lore build` skips executable linking and
 installs a relocatable library object: C emission replaces the `main` entry
 wrapper with a library-root block that references every defined function (so

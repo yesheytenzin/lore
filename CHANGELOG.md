@@ -5,6 +5,33 @@ All notable changes to Lore are documented here. Versions use
 
 ### Changed
 
+- Fixed Lore-rename regressions in tooling: default build output now strips
+  the full `.lore` extension, split-C units again detect `lore_buf_zero`,
+  `lore test --docs` collects ```` ```lore ```` blocks, LSP diagnostics emit
+  valid JSON for the `"lore"` source name, and stdlib/doc prefix examples use
+  matching `lore` strings and expectations.
+- Generic inference now recurses through nested contextual omitted local
+  annotations and generic struct literals/enum constructors: `Box b = Box {
+  value: 1 };`, `Outer o = Outer { inner: Inner { x: 1 } };`, nested
+  constructors such as `Holder h = Holder { m: Maybe::Some(1) };`, and nested
+  omitted literals passed to generic functions/methods infer every type
+  argument from expected field/payload types in both compiler sema and the
+  reference interpreter. Matching uses declaration/kind (struct vs enum) so
+  same-named private constructors do not alias visible generic templates;
+  explicit type arguments keep working and uninferrable nested forms report
+  `E0342` (`tests/conformance/semantics/generic_nested_inference.lore`,
+  `modules/generic_constructor_ambiguity.lore`,
+  `diagnostics/e0342_nested_generic_inference.lore`).
+- `lore check`/`lore build`/`lore lint`/LSP now accept any semantically valid
+  mainless module as a library (including private-only modules and empty
+  files; `pub` exports or `@test` are no longer required), and `lore build`
+  emits a library object/`--emit` artifact for them across default C, LLVM,
+  and native backends (library-root blocks reference defined functions and
+  globals so private-only, types-only, and global-only modules compile
+  cleanly); `lore run`/`lore verify` still require `main` and
+  report `E0315`, and a wrong-signature or `extern` `main` remains `E0315` in
+  library mode (`tests/tools/run_tool_tests.sh`,
+  `tests/lsp/run_lsp_tests.py`).
 - Nested field assignment and compound update (`o.i.x = v`, `o.i.x += v`,
   including chains through locals, `&mut` references, and globals) now resolve
   the place once and write back through a hidden mutable reference to the final
@@ -200,6 +227,20 @@ All notable changes to Lore are documented here. Versions use
   items or `@test` functions); `lore build` now emits a relocatable library
   object or requested `--emit` artifact for those modules, while `lore run`
   still requires `main`.
+- Runtime scheduling/channel hand-off: channel state is cache-line aligned,
+  publishes atomic `count`/`closed` for unlocked waiter polling, spins briefly
+  before parking on its condition variable, skips condition signals when no OS
+  thread waits, and skips global select generation/condition updates unless a
+  selector is active; the task scheduler only scans timers when active and only
+  signals idle workers. On this branch `pipeline 200000` CPU time dropped from
+  1.88 s to ~1.00 s (0.66x C; wall 0.12 s vs C 0.39 s, Go 0.059 s) and
+  `lore-native` measures 1.07 s. `spawn` remains 1:1 OS threads; the stackful
+  M:N async executor is unchanged and opt-in (FINDINGS 27).
+- `lore check`/`lore build`/`lore lint`/LSP accept any semantically valid
+  module that defines no `main` (including private-only modules and empty
+  files); `lore build` emits a relocatable library object or requested
+  `--emit` artifact for those modules, while `lore run`/`lore verify` still
+  require `main`.
 - `@test` marks zero-parameter `void` functions; `lore test` runs them in a
   mainless file through a generated entry. Files in a package's `tests/`
   directory can import package root/`src/` modules, `lore run` accepts

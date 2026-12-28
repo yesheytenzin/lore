@@ -167,6 +167,8 @@ def main() -> int:
         )
         for name, text, codes in (
             ("library-without-main", lib_text, []),
+            ("library-private-only", "i32 helper() { return 1; }\nstruct Local { i32 x; }\n", []),
+            ("library-empty", "", []),
             ("library-type-error", "pub i32 f() { return true; }\n", None),
             ("library-bad-main", "void main() {}\n", ["E0315"]),
         ):

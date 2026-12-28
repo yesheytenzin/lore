@@ -93,7 +93,9 @@ authoritative and this file is defective. Terminal spellings are defined in
   at least one). Trailing commas are not accepted in struct literals, variant
   payloads, parameter lists, or argument lists.
 * An empty file is syntactically valid (`{ top_decl }` with zero declarations);
-  it is then rejected semantically with `E0315` (missing `main`).
+  as an executable it is rejected semantically with `E0315` (missing `main`)
+  by `lore run`/`verify`, while `lore check`/`build`/`lint`/LSP accept it as a
+  valid mainless library (§06.5).
 
 ## §02.2 Program structure
 

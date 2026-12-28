@@ -175,8 +175,9 @@ in-memory front end (`lore_compile_load_text`) and never shells out.
   on every open/change with `textDocument/publishDiagnostics` matching the
   compiler diagnostic (code, base message + detail, severity 1) at UTF-16
   line/character ranges (0-based), using `path`/`file://` URI normalization.
-  A document without `main` is checked as a library, so a missing `main`
-  (`E0315`) is reported only by commands that need an entry point.
+  A document without `main` is checked as a library (any semantically valid
+  module, including all-private or empty), so a missing `main` (`E0315`) is
+  reported only by commands that need an entry point.
   Incomplete/malformed source must never crash the server; it publishes the
   compile diagnostic or an empty array.
 * Positions in all LSP requests/results are UTF-16 code-unit based (lines

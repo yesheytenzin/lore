@@ -203,10 +203,10 @@ A program is compiled in-process as follows (normative details in §08.1,
 invoke an external compiler. `lore build`/`run --release` invoke `cc` via
 `fork`/`execvp` with no shell. A runnable program's entry point MUST be
 `i32 main()` with no parameters and a body (an `extern` declaration of `main`
-is `E0315`). `lore check`/`build` also accept an accepted mainless library
-module (entry module with a `pub` declaration or `@test`), and `lore build`
+is `E0315`). `lore check`/`build`/`lint`/LSP also accept any semantically valid mainless
+module as a library (including all-private or empty modules), and `lore build`
 emits a relocatable library object/`--emit` artifact for it instead of an
-executable (§06.5); `lore run` still requires `main`. Output is produced by
+executable (§06.5); `lore run` and `lore verify` still require `main`. Output is produced by
 the print/eprint builtins (and FFI calls under native); the process exit code
 for normal completion is the low 8 bits of `main`'s return value; traps exit
 with code `101` (§08).

@@ -27,7 +27,7 @@ Returns: true when text starts with prefix
 Note: O(prefix length)
 ```lore
 i32 main() {
-    print_bool(str_starts_with("lore", "ae")); print_nl(); // expect: true
+    print_bool(str_starts_with("lore", "lo")); print_nl(); // expect: true
     return 0;
 }
 ```
@@ -43,7 +43,7 @@ Returns: true when text ends with suffix
 Note: O(suffix length)
 ```lore
 i32 main() {
-    print_bool(str_ends_with("lore", "ir")); print_nl(); // expect: true
+    print_bool(str_ends_with("lore", "re")); print_nl(); // expect: true
     return 0;
 }
 ```
@@ -59,7 +59,7 @@ Returns: byte index or -1
 Note: O(text length)
 ```lore
 i32 main() {
-    print_i64(str_find_byte("lore", 103)); print_nl(); // expect: 2
+    print_i64(str_find_byte("lore", 114)); print_nl(); // expect: 2
     return 0;
 }
 ```
@@ -75,7 +75,7 @@ Returns: true when found
 Note: O(haystack * needle)
 ```lore
 i32 main() {
-    print_bool(str_contains("lore", "egi")); print_nl(); // expect: true
+    print_bool(str_contains("lore", "ore")); print_nl(); // expect: true
     return 0;
 }
 ```

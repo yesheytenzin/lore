@@ -4659,6 +4659,9 @@ static void emit_library_roots(Buf *b, const BcModule *mod) {
         emit_fn_name(b, &mod->funcs[i], i);
         buf_str(b, ";\n");
     }
+    for (i = 0; i < mod->nglobals; i++) {
+        buf_fmt(b, "    (void)&lore_g_%u;\n", (unsigned)i);
+    }
     buf_str(b, "}\n");
 }
 

@@ -13,7 +13,7 @@ import math;
 
 i32 main() {
     print_str(str_from_i64(21 as i64)); print_nl(); // expect: 21
-    print_bool(str_starts_with("lore", "ae")); print_nl(); // expect: true
+    print_bool(str_starts_with("lore", "lo")); print_nl(); // expect: true
     print_u64(math_gcd_u64(48, 18)); print_nl(); // expect: 6
     return 0;
 }
@@ -29,15 +29,18 @@ i32 main() {
 * Non-`pub` declarations are module-private and may share names across
   modules; `pub` declarations share one public namespace, so two loaded
   modules cannot export the same public name (`E0302`). This flat public
-  namespace is intentional: imports do not create module qualifiers/aliases,
-  and public names are used unqualified, so public exports use distinct names
-  (often module-prefixed) when libraries are combined.
+  namespace is intentional: imports do not create module qualifiers/aliases
+  (module-qualified names are not part of M5), and public names are used
+  unqualified, so public exports use distinct names (often module-prefixed)
+  when libraries are combined; duplicate `pub` names remain `E0302`.
 
 ## Generics across modules
 
 Generic structs/enums/functions are declared with bracket type parameters and
 instantiated with explicit type arguments or contextual inference where the
-expected type, receiver, arguments, or local initializer determine them
+expected type, receiver, arguments, or local initializer determine them,
+including nested omitted struct literals/enum constructors inferred through
+expected field/payload types (`Outer o = Outer { inner: Inner { x: 1 } };`)
 (`spec/03-types.md` §03.16). Repeated instantiations are cached.
 
 ```lore

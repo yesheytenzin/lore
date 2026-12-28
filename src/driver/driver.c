@@ -96,7 +96,7 @@ static const char *const HELP_TEXT =
     "  run      compile and execute an .lore file or package (VM by default;\n"
     "           --release builds and runs the native C backend; requires main)\n"
     "  build    compile an .lore file or package to a native executable (C, direct LLVM IR, or native machine code),\n"
-    "           or to a library object/--emit view for an accepted mainless library module\n"
+    "           or to a library object/--emit view for any valid mainless module\n"
     "  check    parse and typecheck without lowering or executing\n"
     "  verify   extract and discharge contract proof obligations\n"
     "  fmt      format sources to the canonical style (--check/--stdin/--config)\n"
@@ -1562,7 +1562,7 @@ static char *default_output_path(const char *input, int opt_level) {
     base = base == NULL ? input : base + 1;
     len = strlen(base);
     if (len >= 5 && strcmp(base + len - 5, ".lore") == 0) {
-        len -= 4;
+        len -= 5;
     }
     if (len == 0) {
         len = 1;

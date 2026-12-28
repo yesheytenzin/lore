@@ -1,0 +1,31 @@
+// test: same-named private enum/struct constructors shadow visible pub generic templates by kind and declaration
+// expect: 5
+// expect: 6
+// expect: 11
+// expect: 12
+import support::generic_pub_types;
+
+struct Box[T] { T value; }
+enum Crate[T] { Nothing, Thing(T) }
+
+i32 main() {
+    Box b = Box { value: 5 };
+    print_i32(b.value);
+    print_nl();
+    Crate c = Crate::Thing(6);
+    match (c) {
+        Crate::Thing(v) => {
+            print_i32(v);
+            print_nl();
+        }
+        Crate::Nothing => {
+            print_i32(0);
+            print_nl();
+        }
+    }
+    print_i32(pub_enum_value());
+    print_nl();
+    print_i32(pub_struct_value());
+    print_nl();
+    return 0;
+}

@@ -147,18 +147,25 @@ and may be omitted only where they are determined (never guessed):
 
 * Enum constructors and struct literals with no explicit arguments use the
 expected same-template type (`Maybe::Present(3)` in a `Maybe[i32]` context,
-`Pair { a: 1, b: 2 }` in a `Pair[i32, i32]` context).
+`Pair { a: 1, b: 2 }` in a `Pair[i32, i32]` context). Matching uses the
+declaration and kind (enum template vs struct template), so same-named private
+types across modules do not alias. Nested omitted literals are inferred
+recursively from expected field/payload types (`Outer[i32] o = Outer { inner:
+Inner { x: 1 } };`).
 * Generic function calls unify from the expected result type and argument
-expressions; generic method calls additionally unify from the receiver type,
-with trial argument checks rolled back. Untyped integer/float literal
-arguments contribute `i32`/`f64` defaults.
+expressions matched against parameter templates; generic method calls
+additionally unify from the receiver type, with trial argument checks rolled
+back. Nested omitted generic literals in arguments infer through the expected
+parameter/field types (`unbox(Box { value: 1 })`). Untyped integer/float
+literal arguments contribute `i32`/`f64` defaults.
 * A local variable declaration may spell a bare generic struct/enum name with
 all type arguments omitted (`Box b = ...;`, `Vec v = ...;`); its arguments are
 inferred from the initializer only. Other type positions (parameters,
 returns, fields, payloads, constants, globals, casts) still require explicit
-arguments. Inference requires every type parameter to be determined; nested
-initializers whose own generic type depends on the outer annotation need
-explicit inner arguments or an explicit outer annotation.
+arguments. Inference recurses through nested omitted literals
+(`Outer o = Outer { inner: Inner { x: 1 } };`, `Box b = Box { value: 1 };`)
+and requires every type parameter to be determined; explicit type arguments
+continue to work at every level, and uninferrable forms remain `E0342`.
 
 Trait bounds are checked after inference (`E0363`); wrong explicit counts or
 uninferrable omitted arguments are `E0342`. Type parameters may carry static
@@ -570,9 +577,9 @@ then visible `pub` declarations (including prelude), then builtins. `pub`
 items inhabit the shared cross-module namespace; duplicate names in one
 module and duplicate `pub` names across modules are `E0302`. The shared
 public namespace is an intentional design choice (imports introduce no module
-qualifier/alias, and public names are referenced unqualified), so libraries
-loaded together give public exports distinct names. Prototypes and
-definitions must agree on `pub` (`E0359`).
+qualifier/alias, module-qualified names are not part of M5, and public names
+are referenced unqualified), so libraries loaded together give public exports
+distinct names. Prototypes and definitions must agree on `pub` (`E0359`).
 
 
 Top-level `import a::b;` loads modules from the entry directory, stdlib root,
@@ -746,10 +753,11 @@ These additions extend M5 without changing existing programs:
 * **Tests and library modules:** `@test` marks a top-level zero-parameter
   `void` function for `lore test`; `lore test` runs test functions in a
   mainless module by synthesizing an entry that calls each one in declaration
-  order. `lore check` and `lore build` accept a mainless module as a library
-  when its entry module has a `pub` declaration or `@test`; `lore build`
-  emits a relocatable library object/requested `--emit` view instead of an
-  executable, while `lore run` still requires `main` (`E0315`).
+  order. `lore check`, `lore build`, `lore lint`, and the LSP accept any
+  semantically valid mainless module as a library (including all-private or
+  empty modules); `lore build` emits a relocatable library object/requested
+  `--emit` view instead of an executable, while `lore run`/`verify` still
+  require `main` (`E0315`).
 * **C ABI:** `@repr(c)` marks a non-generic struct as C-layout (fields checked
   with `E0351`, size/alignment/offset `_Static_assert`s emitted);
   `extern "C" Ret name(params) { body }` exports an Lore function under the

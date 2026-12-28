@@ -8654,18 +8654,10 @@ class Sema:
         ok = True
         try:
             for arg, p in zip(e.args, im.params[1:]):
-                r = self.synth(arg)
-                if r[0] == "real":
-                    actual = r[1]
-                elif r[0] in ("lit", "untyped"):
-                    actual = "i32"
-                elif r[0] in ("flit", "ufloat"):
-                    actual = "f64"
-                else:
+                if not self._infer_expr_against_type(
+                        arg, p.type_ref, im.type_params, inferred):
                     ok = False
                     break
-                self.infer_unify(p.type_ref, actual, im.type_params,
-                                 inferred)
         except CompileError:
             ok = False
         finally:
@@ -8824,7 +8816,7 @@ class Sema:
         e.typ = inst.resolved_ret
         return ("real", inst.resolved_ret)
 
-    def check_program(self, program):
+    def check_program(self, program, require_main=True):
         self.program = program
         self.has_spawn = program_has_spawn(program)
         self.global_names = {gd.name_tok.text for gd in program.globals}
@@ -9002,9 +8994,12 @@ class Sema:
         self.check_drop_restrictions()
 
         main_fn = self.funcs.get("main")
-        if main_fn is None or main_fn.type_params:
-            self.fail("E0315", 1, 1)
-        if (main_fn.is_extern or main_fn.resolved_ret != "i32"
+        if main_fn is not None and main_fn.type_params:
+            main_fn = None
+        if main_fn is None:
+            if require_main:
+                self.fail("E0315", 1, 1)
+        elif (main_fn.is_extern or main_fn.resolved_ret != "i32"
                 or len(main_fn.params) != 0):
             self.fail_tok("E0315", main_fn.name_tok)
 
@@ -10378,70 +10373,117 @@ class Sema:
             self._infer_restore(snap)
         return actual if ok else None
 
-    def _infer_annotation_shape_unify(self, ann_tr, params, actual, inferred):
-        shape = TypeRef(False, False, False, ann_tr.name, ann_tr.token,
-                        ann_tr.start_tok,
-                        type_args=[TypeRef(False, False, False, gp.name,
-                                           ann_tr.token, ann_tr.start_tok)
-                                   for gp in params])
-        self.infer_unify(shape, actual, params, inferred)
+    def _subst_typeref(self, tr, params, args):
+        """Substitute template type-parameter names with expected TypeRefs."""
+        if tr is None:
+            return None
+        tmap = {gp.name: a for gp, a in zip(params, args)}
+        if (not tr.is_ref and not tr.is_slice and not tr.is_ptr and
+                not tr.array_len and not tr.is_projection and
+                not getattr(tr, "is_fn", False) and not tr.is_builtin and
+                not tr.type_args and tr.name in tmap):
+            return copy.copy(tmap[tr.name])
+        if getattr(tr, "is_fn", False):
+            out = copy.copy(tr)
+            out.resolved = None
+            out.is_resolved = False
+            out.fn_params = [self._subst_typeref(x, params, args)
+                             for x in tr.fn_params]
+            out.fn_ret = self._subst_typeref(tr.fn_ret, params, args)
+            return out
+        if tr.is_slice and getattr(tr, "slice_elem", None) is not None:
+            elem = self._subst_typeref(tr.slice_elem, params, args)
+            out = copy.copy(elem)
+            out.is_ref = tr.is_ref
+            out.is_slice = True
+            out.ref_mut = tr.ref_mut
+            out.slice_elem = copy.deepcopy(elem)
+            out.resolved = None
+            out.is_resolved = False
+            return out
+        if ((tr.is_ref or tr.is_slice or tr.is_ptr or tr.array_len) and
+                not tr.is_builtin and not tr.is_projection and
+                not tr.type_args and tr.name in tmap):
+            out = copy.copy(tmap[tr.name])
+            if tr.is_ref:
+                out.is_ref = True
+                out.ref_mut = tr.ref_mut
+            if tr.is_slice:
+                out.is_slice = True
+                out.ref_mut = tr.ref_mut
+            if tr.is_ptr:
+                out.is_ptr = True
+                out.ptr_mut = tr.ptr_mut
+            if tr.array_len:
+                out.array_len = tr.array_len
+            out.resolved = None
+            out.is_resolved = False
+            return out
+        out = copy.copy(tr)
+        out.resolved = None
+        out.is_resolved = False
+        out.type_args = [self._subst_typeref(a, params, args)
+                         for a in tr.type_args]
+        if getattr(tr, "slice_elem", None) is not None:
+            out.slice_elem = copy.deepcopy(tr.slice_elem)
+        return out
 
-    def _infer_annotation_expr(self, ann_tr, tmpl, is_struct, init):
-        root = init
-        while isinstance(root, Group):
-            root = root.inner
-        params = tmpl.type_params
-        nparams = len(params)
-        if (isinstance(root, VariantCtor) and not is_struct and
-                isinstance(tmpl, EnumDecl) and not root.type_args and
-                root.name_tok.text == ann_tr.name):
-            vtmpl = self.type_templates.get(root.name_tok.text)
-            if vtmpl is not tmpl:
-                return None
-            vd = None
-            for cand in tmpl.variants:
-                if cand.name_tok.text == root.variant_tok.text:
-                    vd = cand
-                    break
-            if vd is None or len(root.args) != len(vd.payload):
-                return None
-            vargs = [None] * nparams
-            for arg, ptr in zip(root.args, vd.payload):
-                actual = self._infer_probe_expr_type(arg)
-                if actual is None:
+    def _find_field_decl(self, tmpl, name):
+        for fd in tmpl.fields:
+            if fd.name_tok.text == name:
+                return fd
+        return None
+
+    def _find_variant_decl(self, tmpl, name):
+        for vd in tmpl.variants:
+            if vd.name_tok.text == name:
+                return vd
+        return None
+
+    def _infer_expr_type_standalone(self, e):
+        root = unwrap_expr(e)
+        if isinstance(root, StructLit) and not root.type_args:
+            tmpl = self.type_templates.get(root.name_tok.text)
+            if isinstance(tmpl, StructDecl) and tmpl.type_params:
+                args = [None] * len(tmpl.type_params)
+                for fi in root.fields:
+                    fd = self._find_field_decl(tmpl, fi.name_tok.text)
+                    if fd is None:
+                        continue
+                    if not self._infer_expr_against_type(
+                            fi.value, fd.type_ref, tmpl.type_params, args):
+                        return None
+                if any(x is None for x in args):
                     return None
-                self.infer_unify(ptr, actual, params, vargs)
-            if any(x is None for x in vargs):
-                return None
-            return vargs
-        if (isinstance(root, StructLit) and is_struct and
-                isinstance(tmpl, StructDecl) and not root.type_args and
-                root.name_tok.text == ann_tr.name):
-            stmpl = self.type_templates.get(root.name_tok.text)
-            if stmpl is not tmpl:
-                return None
-            sargs = [None] * nparams
-            for fi in root.fields:
-                fd = None
-                for cand in tmpl.fields:
-                    if cand.name_tok.text == fi.name_tok.text:
-                        fd = cand
-                        break
-                if fd is None:
-                    continue
-                actual = self._infer_probe_expr_type(fi.value)
-                if actual is None:
+                try:
+                    return self.instantiate_type(
+                        root.name_tok.text, tuple(args), root.name_tok)
+                except CompileError:
                     return None
-                self.infer_unify(fd.type_ref, actual, params, sargs)
-            if any(x is None for x in sargs):
-                return None
-            return sargs
-        if isinstance(root, Call):
+        if isinstance(root, VariantCtor) and not root.type_args:
+            tmpl = self.type_templates.get(root.name_tok.text)
+            if isinstance(tmpl, EnumDecl) and tmpl.type_params:
+                vd = self._find_variant_decl(tmpl,
+                                             root.variant_tok.text)
+                if vd is None or len(root.args) != len(vd.payload):
+                    return None
+                args = [None] * len(tmpl.type_params)
+                for arg, ptr in zip(root.args, vd.payload):
+                    if not self._infer_expr_against_type(
+                            arg, ptr, tmpl.type_params, args):
+                        return None
+                if any(x is None for x in args):
+                    return None
+                try:
+                    return self.instantiate_type(
+                        root.name_tok.text, tuple(args), root.name_tok)
+                except CompileError:
+                    return None
+        if isinstance(root, Call) and not root.type_args:
             obj, kind = self.lookup_lexical(root.name)
-            ftmpl = None if kind is not None else self.func_templates.get(
-                root.name)
-            if (ftmpl is not None and ftmpl.type_params and
-                    not root.type_args):
+            ftmpl = (None if kind is not None
+                     else self.func_templates.get(root.name))
+            if (ftmpl is not None and ftmpl.type_params):
                 fargs = self.infer_call_type_args(ftmpl, root, None)
                 if fargs is None:
                     return None
@@ -10453,24 +10495,71 @@ class Sema:
                     self.cur_module = getattr(ftmpl, "module",
                                               self.cur_module)
                     ret_tr = copy.deepcopy(ftmpl.ret_type)
-                    ret = self.resolve_type_ref(ret_tr, True, True, False)
+                    return self.resolve_type_ref(ret_tr, True, True, False)
                 except CompileError:
                     return None
                 finally:
                     self.pop_bind()
                     self.cur_module = saved_mod
-                inferred = [None] * nparams
-                self._infer_annotation_shape_unify(
-                    ann_tr, params, ret, inferred)
-                if any(x is None for x in inferred):
-                    return None
-                return inferred
-        actual = self._infer_probe_expr_type(root)
+        return self._infer_probe_expr_type(root)
+
+    def _infer_expr_against_type(self, e, want_tr, params, inferred):
+        root = unwrap_expr(e)
+        if (want_tr is not None and not want_tr.is_ref and
+                not want_tr.is_slice and not want_tr.is_ptr and
+                not want_tr.array_len and not want_tr.is_projection and
+                not getattr(want_tr, "is_fn", False) and
+                want_tr.name in self.type_templates and
+                len(want_tr.type_args) > 0 and
+                len(want_tr.type_args) <= 8):
+            wtmpl = self.type_templates[want_tr.name]
+            if (isinstance(root, StructLit) and not root.type_args and
+                    isinstance(wtmpl, StructDecl) and
+                    root.name_tok.text == want_tr.name and
+                    len(wtmpl.type_params) == len(want_tr.type_args)):
+                for fi in root.fields:
+                    fd = self._find_field_decl(wtmpl, fi.name_tok.text)
+                    if fd is None:
+                        continue
+                    expected = self._subst_typeref(
+                        fd.type_ref, wtmpl.type_params,
+                        want_tr.type_args)
+                    if not self._infer_expr_against_type(
+                            fi.value, expected, params, inferred):
+                        return False
+                return True
+            if (isinstance(root, VariantCtor) and not root.type_args and
+                    isinstance(wtmpl, EnumDecl) and
+                    root.name_tok.text == want_tr.name and
+                    len(wtmpl.type_params) == len(want_tr.type_args)):
+                vd = self._find_variant_decl(wtmpl, root.variant_tok.text)
+                if vd is None or len(root.args) != len(vd.payload):
+                    return False
+                for arg, ptr in zip(root.args, vd.payload):
+                    expected = self._subst_typeref(
+                        ptr, wtmpl.type_params, want_tr.type_args)
+                    if not self._infer_expr_against_type(
+                            arg, expected, params, inferred):
+                        return False
+                return True
+        actual = self._infer_expr_type_standalone(root)
         if actual is None:
-            return None
-        inferred = [None] * nparams
-        self._infer_annotation_shape_unify(ann_tr, params, actual, inferred)
-        if any(x is None for x in inferred):
+            return False
+        if want_tr is not None:
+            self.infer_unify(want_tr, actual, params, inferred)
+        return True
+
+    def _infer_annotation_expr(self, ann_tr, tmpl, is_struct, init):
+        params = tmpl.type_params
+        shape = TypeRef(
+            False, False, False, ann_tr.name, ann_tr.token,
+            ann_tr.start_tok,
+            type_args=[TypeRef(False, False, False, gp.name,
+                               ann_tr.token, ann_tr.start_tok)
+                       for gp in params])
+        inferred = [None] * len(params)
+        if not self._infer_expr_against_type(init, shape, params,
+                                             inferred):
             return None
         return inferred
 
@@ -14086,18 +14175,10 @@ class Sema:
         ok = True
         try:
             for arg, p in zip(e.args, tmpl.params):
-                r = self.synth(arg)
-                if r[0] == "real":
-                    actual = r[1]
-                elif r[0] in ("lit", "untyped"):
-                    actual = "i32"
-                elif r[0] in ("flit", "ufloat"):
-                    actual = "f64"
-                else:
+                if not self._infer_expr_against_type(
+                        arg, p.type_ref, tmpl.type_params, inferred):
                     ok = False
                     break
-                self.infer_unify(p.type_ref, actual, tmpl.type_params,
-                                 inferred)
         except CompileError:
             ok = False
         finally:
@@ -18448,7 +18529,7 @@ def mangle_private_namespaces(program):
     m.rewrite_program()
 
 
-def compile_source(path, data):
+def compile_source(path, data, require_main=True):
     if len(data) > MAX_FILE_SIZE:
         fail("E0205", 1, 1, "source file exceeds 16777216 bytes")
     entry_canon = os.path.realpath(path)
@@ -18521,7 +18602,7 @@ def compile_source(path, data):
     stack.pop()
     mangle_private_namespaces(program)
     sema = Sema()
-    sema.check_program(program)
+    sema.check_program(program, require_main=require_main)
     return program, sema
 
 
@@ -18610,7 +18691,7 @@ def main(argv):
         if rc is not None:
             return rc
         try:
-            compile_source(path, data)
+            compile_source(path, data, require_main=False)
         except CompileError as err:
             sys.stderr.buffer.write(render_diagnostic(path, data, err))
             sys.stderr.buffer.flush()

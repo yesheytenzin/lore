@@ -25,6 +25,8 @@ modules coexist. The flat shared public namespace is intentional design, not
 an unfinished namespace feature: loaded modules form one program with
 unqualified public lookup, so an exported name must be unique across the
 program (private helpers are already module-scoped and need no prefix).
+Module-qualified names/import aliases are not part of M5; duplicate `pub`
+declarations remain `E0302` by design.
 Lex/syntax errors report the module's path and local span. The source map maps
 global offsets for diagnostics and LSP.
 
@@ -66,8 +68,11 @@ without exposing `$pN` keys.
   (expected result, receiver, argument probes with rolled-back side effects),
   and local variable annotations from their initializers (`infer_unify`,
   `infer_call_type_args`/`infer_method_call_type_args`,
-  `infer_annotation_expr`); inferred arguments are bounds-checked (`E0363`)
-  and uninferrable uses report `E0342`. The body pass typechecks each concrete
+  `infer_annotation_expr`); argument/annotation inference recurses through
+  nested omitted generic struct literals and enum variant constructors using
+  expected field/payload types (`infer_expr_against_type`,
+  `infer_expr_type_standalone`, `typeref_subst_params`); inferred arguments
+  are bounds-checked (`E0363`) and uninferrable uses report `E0342`. The body pass typechecks each concrete
   instance with its parameter bindings (`sema_push_bind`); recursion depth is
   capped at 32.
 * **Traits/impls:** top-level `TraitDecl`/`ImplDecl` metadata is validated

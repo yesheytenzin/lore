@@ -73,10 +73,10 @@ Each has a regression test.
 | Native backend code was 27x slower than C (item 29) | 27.3x C geomean (`render` 50.5x C) | 2.24x C geomean (`render` 1.4x C, `script` 8.9x C, `query` 2.1x C) | `make bench-realworld` |
 | Channel hand-off overhead in `pipeline` (item 27) | 1.88 s CPU (1.2x C; Go 0.195 s) | 0.395 s CPU (0.27x C; Go 0.192 s), 0.045 s wall vs C 0.377 s, Go 0.057 s | `concurrency/chan_spin_stress.lore`, `concurrency/chan_mpmc_stress.lore`, `make bench-realworld` |
 | Split-C compile time grew faster than program size (item 31) | 4.31x C geomean; `query` 2.11 s | 1.72x C geomean (`lore-native` 0.32x C); `query` 0.525 s (1.6x C) | `tests/tools/run_c_units_tests.py`, `make bench-realworld`, `make bench-strict` |
-| Library modules, test functions, and `tests/` package imports (items 32–33) | `E0315`/`E0341` | `@test` runner, mainless `check`, mainless library `build` objects/`--emit` views, root/`src/` imports | `tests/tools/run_tool_tests.sh`, `syntax/test_attribute.lore` |
+| Library modules, test functions, and `tests/` package imports (items 32–33) | `E0315`/`E0341` | `@test` runner, mainless `check`/`build` for any valid module (including private-only/empty), mainless library `build` objects/`--emit` views, root/`src/` imports | `tests/tools/run_tool_tests.sh`, `syntax/test_attribute.lore` |
 | Tool flags, lint, and fmt comment indentation (items 34–36) | `--lto`/`--help` errors; empty-match and `vec_pop` warnings; column-0 parameter continuations | accepted/clean/indented | `tests/tools/run_tool_tests.sh` |
 | Missing literals and match patterns (items 13, 16) | `E0202`/`E0352`; single-literal integer match only | hex ints, `\xNN`, `[v; N]`, multi-line/raw strings, `f32`/`f64` constants, trailing commas; named/range/`|` integer patterns | `syntax/hex_literals.lore`, `syntax/string_forms.lore`, `syntax/array_repeat_trailing.lore`, `syntax/match_ranges_alts.lore`, `semantics/const_float.lore` |
-| Generic constructors, calls, methods, and local annotations needed explicit type arguments (item 11) | `E0342` | context/argument inference for omitted type arguments, including generic method calls (expected result/receiver/args, bounds, `E0342` when uninferrable) and local generic type annotations from initializers (`Result::Ok(1)`, `vec_push(&mut v, 1)`, `Box b = Box::Full(7)`, `x.to_i64(true)`) | `semantics/generic_inference.lore`, `semantics/generic_method_inference.lore`, `semantics/generic_annotation_inference.lore`, `diagnostics/e0342_method_inference.lore`, `diagnostics/e0363_inferred_method_bound.lore` |
+| Generic constructors, calls, methods, and local annotations needed explicit type arguments (item 11) | `E0342` | context/argument inference for omitted type arguments, including nested recursive struct/enum literals and local annotations (`Box b = Box { value: 1 }`, `Outer o = Outer { inner: Inner { x: 1 } }`, `Box b = Box::Full(7)`, `vec_push(&mut v, 1)`, `x.to_i64(true)`), declaration/kind-matched constructor ambiguity, bounds checks, `E0342` when uninferrable, explicit args preserved | `semantics/generic_inference.lore`, `semantics/generic_method_inference.lore`, `semantics/generic_annotation_inference.lore`, `semantics/generic_nested_inference.lore`, `modules/generic_constructor_ambiguity.lore`, `diagnostics/e0342_method_inference.lore`, `diagnostics/e0342_nested_generic_inference.lore`, `diagnostics/e0363_inferred_method_bound.lore` |
 | Temporary borrows accepted only Copy values (item 9) | `E0405` | non-Copy call/method/struct-literal/enum-variant temporaries are materialized, borrowed, and destroyed at full-expression end | `memory/temp_borrow_noncopy.lore` |
 | `defer` could not reference non-Copy outer values (item 10) | `E0357` | read/borrow/mutate/overwrite/move non-Copy outer values with LIFO destructor interleaving and drop-flag clearing on moves | `memory/defer_outer_vec.lore`, `memory/defer_outer_drop_order.lore`, `memory/defer_outer_move.lore`, `memory/defer_outer_mutate.lore` |
 | All modules shared one namespace, including private helpers (item 18) | `E0302` for same-named private declarations in different modules | non-`pub` declarations are independently scoped per module; own-private lookup precedes visible `pub`/prelude/builtins; flat shared `pub` namespace is intentional design (duplicate `pub` names remain `E0302`) | `modules/private_helpers.lore`, `diagnostics/e0302_public_duplicate_module.lore` |
@@ -220,10 +220,18 @@ vec_one(4);` inferring omitted annotation arguments from their initializer
 (`tests/conformance/semantics/generic_inference.lore`,
 `generic_method_inference.lore`, `generic_annotation_inference.lore`,
 `diagnostics/e0342_method_inference.lore`,
-`diagnostics/e0363_inferred_method_bound.lore`). Explicit type arguments keep
-working. Except for local variable annotations, type positions still require
-explicit arguments; inference is never guessed, so uninferrable calls or
-annotations report `E0342` (rules in `spec/03-types.md` §03.16).
+`diagnostics/e0363_inferred_method_bound.lore`). Nested omitted annotations and
+struct/enum literals infer recursively through expected field/payload types:
+`Box b = Box { value: 1 };`, `Outer o = Outer { inner: Inner { x: 1 } };`,
+nested enum constructors, and nested generic call/method arguments
+(`tests/conformance/semantics/generic_nested_inference.lore`), while
+same-named private enum/struct constructors match their declaration/kind rather
+than aliasing visible `pub` templates
+(`tests/conformance/modules/generic_constructor_ambiguity.lore`). Explicit type
+arguments keep working at every level; uninferrable forms report `E0342`
+(`tests/conformance/diagnostics/e0342_nested_generic_inference.lore`), and
+except for local variable annotations, type positions still require explicit
+arguments (rules in `spec/03-types.md` §03.16).
 
 **12. `?` needs equal success types** — **fixed**: only the error type must
 convert via `From` (`tests/conformance/errors/try_success_mismatch.lore`).
@@ -291,9 +299,11 @@ namespace is **intentional design, not a remaining bug**: imports introduce no
 module qualifier or alias, all loaded modules form one program with unqualified
 public lookup, so two modules cannot export the same public name; the second
 `pub` declaration is `E0302`
-(`tests/conformance/diagnostics/e0302_public_duplicate_module.lore`). Libraries
-that may be loaded together give public exports distinct (commonly
-module-prefixed) names; private helpers need no prefix. Reference
+(`tests/conformance/diagnostics/e0302_public_duplicate_module.lore`).
+Module-qualified names and import aliases are not part of M5, so this remains
+intentional design rather than a deferred namespace feature. Libraries that
+may be loaded together give public exports distinct (commonly module-prefixed)
+names; private helpers need no prefix. Reference
 trap/exception backtrace frames now preserve source names too
 (`tests/conformance/modules/private_trap_frames.lore`).
 
@@ -469,12 +479,13 @@ C to compile at `-O2`.
 **32. `lore check`/`lore test`/`lore build` on a module without `main`** —
 **fixed**: `@test` marks a void zero-argument function; `lore test`
 synthesizes an entry calling each `@test` function in declaration order, and
-`lore check` accepts mainless library modules exporting `pub` items or
-containing `@test`. `lore build` now accepts the same mainless library modules
-and emits a relocatable library object (default C/LLVM/native backends, no
-`main` wrapper/symbol, no link step) or the requested `--emit` view (`c`, `ir`,
-`header`, `proof`, `proof-lean`, `cfg`, `llvm`, `obj`, `asm`), bypassing the
-executable/object cache; `lore run` (VM and `--release`) still requires `main`
+`lore check`/`lore build`/`lore lint`/LSP accept any semantically valid
+mainless module as a library (including all-private modules and empty files;
+`pub` exports and `@test` are not required). `lore build` emits a relocatable
+library object (default C/LLVM/native backends, no `main` wrapper/symbol, no
+link step) or the requested `--emit` view (`c`, `ir`, `header`, `proof`,
+`proof-lean`, `cfg`, `llvm`, `obj`, `asm`), bypassing the executable/object
+cache; `lore run` (VM and `--release`) and `lore verify` still require `main`
 (`E0315`) (`tests/conformance/syntax/test_attribute.lore`,
 `tests/tools/run_tool_tests.sh`).
 

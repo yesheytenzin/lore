@@ -2617,7 +2617,7 @@ static void append_diag_for_module(const LoreCompile *c, const Diag *diag,
     jw_int(arr, c1);
     sb_add(arr, "}},\"severity\":1,\"code\":", 23);
     jw_string(arr, diag_code_str(diag->code));
-    sb_add(arr, ",\"source\":\"lore\",\"message\":", 28);
+    sb_add(arr, ",\"source\":\"lore\",\"message\":", 27);
     {
         StrBuf msg;
         memset(&msg, 0, sizeof(msg));

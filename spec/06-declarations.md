@@ -190,9 +190,11 @@ i32 main() { ... }
 
 Requirements:
 
-* A top-level defined function named `main` MUST exist. If absent (including
-  an empty file or a file defining only other functions), report `E0315` at
-  line 1, column 1, with a message indicating missing `main`. An `extern`
+* A runnable program MUST define a top-level function named `main`. If absent
+  (including an empty file or a file defining only other functions), report
+  `E0315` at line 1, column 1, with a message indicating missing `main` when
+  the command requires an entry point (`lore run`/`verify`); library-mode
+  commands accept mainless modules as described below. An `extern`
   declaration named `main` is not a definition and reports `E0315` at the
   `main` identifier.
 * `main` MUST return `i32` and MUST take **zero** parameters. Any other
@@ -225,13 +227,16 @@ Requirements:
 ### Library modules without `main`
 
 `lore check`, `lore build`, `lore lint`, and the LSP check a mainless entry
-module as a library when the entry module exports at least one `pub`
-declaration or contains a `@test` function; a mainless entry module with
-neither still reports `E0315`. `lore run` (VM and `--release`) and `lore
-verify` require `main` and report `E0315` on any mainless module. `lore test`
-behavior is unchanged: it synthesizes an entry for `@test` functions.
+module as a library for any semantically valid module without `main`:
+exports and `@test` functions are not required, so modules containing only
+private declarations (or no declarations at all, such as an empty file) are
+accepted after the normal semantic checks. A defined `main` is still validated
+in library mode, so an `extern`/exported `main` or a wrong `main` signature
+reports `E0315`. `lore run` (VM and `--release`) and `lore verify` require
+`main` and report `E0315` on any mainless module. `lore test` behavior is
+unchanged: it synthesizes an entry for `@test` functions.
 
-`lore build` on an accepted mainless library module emits a library artifact
+`lore build` on a valid mainless module emits a library artifact
 instead of an executable. Default builds (default C, `--backend=llvm`, and
 `--backend=native`) produce a relocatable object containing the defined
 functions: C and LLVM emission omit the `main` entry wrapper (C retains all
@@ -308,7 +313,7 @@ Rules:
 | uninhabited recursive aggregate cycle (infinite-size field/payload graph) | `E0328` | field/payload type token closing the cycle |
 | duplicate type name/field/variant | `E0302` | second name token |
 | `void` parameter type | `E0319` | `void` token |
-| missing `main` | `E0315` | 1:1 |
+| missing `main` (commands requiring an entry point; library-mode check/build/lint/LSP accept mainless modules) | `E0315` | 1:1 |
 | wrong `main` signature | `E0315` | `main` identifier |
 | legacy global variable or nested function/prototype or block `global` | `E0204` | identifier/`global`/first token per §02.7 |
 | invalid global declaration or use | `E0358` | type token, offending initializer/alias/call/cycle identifier per §06.14 |
@@ -413,8 +418,10 @@ A bodyless non-extern prototype remains `E0204`.
   arguments must match the declared parameter count exactly (`E0342`).
 * Imports (`import a;`, `import a::b;`) are top-level declarations parsed
   before/among declarations and resolved by the front end before semantic
-  analysis (§14.1). All declarations from imported modules share the single
-  program namespace; duplicate top-level names across modules are `E0302`.
+  analysis (§14.1). Loaded modules form one program with per-module private
+  namespaces: same-named non-`pub` declarations coexist, while duplicate `pub`
+  declarations across modules are `E0302` in the intentional shared public
+  namespace (module-qualified names/import aliases are not part of M5).
 * The prelude module is auto-imported for every compilation when available
   and provides `Option[T]`, `Result[T, E]`, the typed `Error` enum, the generic
   `From[E]` conversion trait, their predicate/unwrap helpers, and the 13
@@ -588,10 +595,11 @@ top-level forms remain `E0204` at the identifier.
 * **Test functions (`@test`):** `@test void name() { ... }` marks a top-level
   function for `lore test`. The function MUST have no parameters and return
   `void` (otherwise `E0351` at the attribute). Test functions otherwise behave
-  as ordinary functions and may be called directly. A mainless module with
-  `@test` functions is accepted by `lore check` and `lore build` as a
-  library (`lore build` emits a library object/`--emit` artifact; §06.5);
-  `lore test` synthesizes an entry that calls each test function.
+  as ordinary functions and may be called directly. Any semantically valid
+  mainless module (with or without `@test` functions or `pub` exports) is
+  accepted by `lore check` and `lore build` as a library (`lore build` emits a
+  library object/`--emit` artifact; §06.5); `lore test` synthesizes an entry
+  that calls each test function.
 * **Thread-local globals (`@thread_local`):** `@thread_local global NAME:
   Type = expr;` declares per-OS-thread mutable scalar storage. `@thread_local`
   may only precede a top-level `global` declaration (`E0441` at the attribute

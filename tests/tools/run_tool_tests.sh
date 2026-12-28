@@ -1859,6 +1859,67 @@ if grep -q 'missing main' "$TMP/err"; then
 else
     fail run-library-missing-main "$(cat "$TMP/err")"
 fi
+cat > "$TMP/privatelib.lore" <<'EOF'
+i32 internal_helper(i32 x) { return x + 1; }
+struct Hidden { i32 v; }
+EOF
+check_rc check-private-library 0 "$LORE_BIN" check "$TMP/privatelib.lore"
+check_rc lint-private-library 0 "$LORE_BIN" lint "$TMP/privatelib.lore"
+for mode in c ir header proof proof-lean cfg llvm obj asm; do
+    check_rc "build-private-library-emit-$mode" 0 "$LORE_BIN" build "--emit=$mode" "$TMP/privatelib.lore"
+    if [ -s "$TMP/out" ]; then
+        pass "build-private-library-emit-nonempty-$mode"
+    else
+        fail "build-private-library-emit-nonempty-$mode" "empty output"
+    fi
+done
+check_rc build-private-library-object 0 "$LORE_BIN" build --no-cache "$TMP/privatelib.lore" -o "$TMP/privatelib.o"
+if "$PYTHON" - "$TMP/privatelib.o" <<'PYLIB'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert data[:4] == b"\x7fELF" and data[4] == 2
+PYLIB
+then
+    pass build-private-library-elf
+else
+    fail build-private-library-elf "private-only library output is not an ELF object"
+fi
+check_rc build-private-library-native 0 "$LORE_BIN" build --backend=native --no-cache "$TMP/privatelib.lore" -o "$TMP/privatelib-native.o"
+if "$PYTHON" - "$TMP/privatelib-native.o" <<'PYLIB'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert data[:4] == b"\x7fELF" and data[4] == 2
+PYLIB
+then
+    pass build-private-library-native-elf
+else
+    fail build-private-library-native-elf "private-only native library output is not an ELF object"
+fi
+check_rc run-private-library-requires-main 1 "$LORE_BIN" run "$TMP/privatelib.lore"
+if grep -q 'missing main' "$TMP/err"; then
+    pass run-private-library-missing-main
+else
+    fail run-private-library-missing-main "$(cat "$TMP/err")"
+fi
+: > "$TMP/emptylib.lore"
+check_rc check-empty-library 0 "$LORE_BIN" check "$TMP/emptylib.lore"
+check_rc build-empty-library-object 0 "$LORE_BIN" build --no-cache "$TMP/emptylib.lore" -o "$TMP/emptylib.o"
+check_rc run-empty-library-requires-main 1 "$LORE_BIN" run "$TMP/emptylib.lore"
+if grep -q 'missing main' "$TMP/err"; then
+    pass run-empty-library-missing-main
+else
+    fail run-empty-library-missing-main "$(cat "$TMP/err")"
+fi
+cat > "$TMP/typesonlylib.lore" <<'EOF'
+const LIMIT: i32 = 3;
+struct S { i32 v; }
+enum E { A, B }
+global counter: i32 = 1;
+EOF
+check_rc check-types-only-library 0 "$LORE_BIN" check "$TMP/typesonlylib.lore"
+check_rc build-types-only-library 0 "$LORE_BIN" build --no-cache "$TMP/typesonlylib.lore" -o "$TMP/typesonlylib.o"
+check_rc build-types-only-library-native 0 "$LORE_BIN" build --backend=native --no-cache "$TMP/typesonlylib.lore" -o "$TMP/typesonlylib-native.o"
+check_rc run-types-only-library-requires-main 1 "$LORE_BIN" run "$TMP/typesonlylib.lore"
 
 # ---------------- test functions, tests/ imports, run options, fmt comments ----------------
 mkdir -p "$TMP/pkgtest/src" "$TMP/pkgtest/tests"

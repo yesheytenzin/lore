@@ -62,8 +62,9 @@ import collections::vec;
   private definition in the same module, while pub prototypes pair with pub
   definitions in the shared public namespace. The single shared public
   namespace is an intentional M5 design choice, not a defect: imports do not
-  introduce module qualifiers or aliases, all loaded modules compile as one
-  program, and public declarations are referenced by unqualified name. Two
+  introduce module qualifiers or aliases (module-qualified names are not part
+  of M5), all loaded modules compile as one program, and public declarations
+  are referenced by unqualified name. Two
   modules therefore cannot export the same `pub` name into one program; the
   second declaration is diagnosed as `E0302` rather than being shadowed,
   overloaded, or qualified. Programs and libraries that may be loaded together

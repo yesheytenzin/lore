@@ -220,8 +220,8 @@ static void collect_doc_blocks(const char *path, TestList *out) {
         line_len = i - ls;
         while (p < line_len && (src[ls + p] == ' ' || src[ls + p] == '\t')) p++;
         if (line_len - p >= 7 && memcmp(src + ls + p, "```lore", 7) == 0 &&
-            (line_len - p == 6 || src[ls + p + 6] == ' ' ||
-             src[ls + p + 6] == '\t' || src[ls + p + 6] == '\r')) {
+            (line_len - p == 7 || src[ls + p + 7] == ' ' ||
+             src[ls + p + 7] == '\t' || src[ls + p + 7] == '\r')) {
             size_t block_start = line_no + 1;
             StrBuf code;
             memset(&code, 0, sizeof(code));

@@ -639,9 +639,9 @@ codes deterministic for tests and agents.
    function named `main` with return type `i32` and zero parameters (`E0315`;
    §06.5). Missing `main` is reported at line 1, column 1; a wrong signature is
    reported at the `main` identifier. `lore run`/`verify` always require
-   `main`; `lore check`, `build`, `lint`, and LSP accept an accepted mainless
-   library module (§06.5) whose entry module exports a `pub` declaration or
-   contains a `@test` function.
+   `main`; `lore check`, `build`, `lint`, and LSP accept any semantically valid
+   mainless module as a library (§06.5), including modules with only private
+   declarations or no declarations at all.
 4. **Body pass:** for each function body in top-level source order, check the
    body block's statements top to bottom. Non-Copy move state and borrow
    records are per function and per binding. Within a statement:
@@ -703,7 +703,7 @@ body errors are reported).
 | `E0312` | non-`void` function may finish without returning | function body closing `}` |
 | `E0313` | duplicate parameter name | second parameter identifier |
 | `E0314` | invalid operand type(s) for an operator | operator token |
-| `E0315` | missing or invalid `main` | 1:1 (missing) or `main` identifier (wrong signature) |
+| `E0315` | missing or invalid `main` (missing is reported by run/verify; check/build/lint/LSP accept valid mainless libraries) | 1:1 (missing) or `main` identifier (wrong signature) |
 | `E0316` | function/builtin name used as value or assignment target | identifier |
 | `E0317` | integer literal value out of range for its contextual type | literal start |
 | `E0318` | unknown function (call target not in function namespace) | callee identifier |
@@ -1187,22 +1187,34 @@ monomorphization**:
     call argument, field value, match/expression context), uses the expected
     type's arguments when the expected type is the same struct/enum template
     (`Result::Ok(v)` in a `Result[i32, str]` context, `Pair { a: 1, b: 2 }` in
-    a `Pair[i32, i32]` context). Without an expected same-template type the
-    omitted arguments are uninferrable `E0342`.
+    a `Pair[i32, i32]` context). Matching is by declaration and kind (an enum
+    variant constructor only matches an enum template and a struct literal
+    only a struct template, including when private declarations with the same
+    source name coexist across modules). Nested omitted generic literals are
+    inferred recursively through the expected field/payload types, e.g. with
+    `struct Outer[T] { Inner[T] inner; }`, `Outer[i32] o = Outer { inner:
+    Inner { x: 1 } };` propagates `Inner[i32]` into the inner literal. Without
+    an expected same-template type the omitted arguments are uninferrable
+    `E0342`.
   * **Generic function calls:** type parameters are unified structurally from
     the expected result type when present, then from each argument expression
-    left to right (`vec_push(&mut v, 1)`, `vec_len(&v)`). Untyped integer
-    literals contribute `i32` and untyped float literals `f64`. Every type
-    parameter must be determined; trait bounds are checked after inference
-    (`E0363`); otherwise the call reports `E0342` "cannot infer type
-    arguments" at the callee.
+    matched against its declared parameter template left to right
+    (`vec_push(&mut v, 1)`, `vec_len(&v)`). Argument matching recurses into
+    omitted-argument generic struct literals and enum variant constructors, so
+    `unbox(Box { value: 1 })` infers both the argument literal and the call's
+    type parameter from the expected field type. Untyped integer literals
+    contribute `i32` and untyped float literals `f64`. Every type parameter
+    must be determined; trait bounds are checked after inference (`E0363`);
+    otherwise the call reports `E0342` "cannot infer type arguments" at the
+    callee.
   * **Generic method calls:** method type parameters are unified structurally
     from the expected result type when present, from the receiver type
     against the method receiver parameter, and from each argument expression
-    left to right (with the same untyped literal defaults). Trial argument
-    checks are rolled back completely. Every method type parameter must be
-    determined; trait bounds are checked after inference (`E0363` at the
-    method name); otherwise the call reports `E0342` "cannot infer type
+    matched against its declared parameter template left to right (with the
+    same recursive literal handling and untyped literal defaults). Trial
+    argument checks are rolled back completely. Every method type parameter
+    must be determined; trait bounds are checked after inference (`E0363` at
+    the method name); otherwise the call reports `E0342` "cannot infer type
     arguments for generic method call" at the method name. Receiver
     implementation type arguments continue to be found by impl target
     matching; explicit method type arguments are checked for exact count and
@@ -1212,20 +1224,22 @@ monomorphization**:
     (`Box b = ...;`, `Pair p = ...;`, `Vec v = ...;`) infers its annotation
     arguments from the initializer only (never from later uses): matching
     omitted-argument enum constructors or struct literals unify their
-    payload/field expression types against the template, generic calls are
-    first inferred from their own arguments, and any other initializer uses
-    its concrete expression type; untyped literals use the `i32`/`f64`
-    defaults. All parameters must be determined or the declaration reports
-    `E0342` at the type name, and the resulting annotation is checked for
-    trait bounds (`E0363`) and against the initializer (`E0304`) as usual.
-    Inference is not performed for reference/slice/pointer/array/function/
-    projection annotations, partially supplied arguments, type-parameter
-    names, unknown/non-generic names, or non-local type positions. A nested
-    initializer whose own generic type depends on the outer annotation (for
-    example `Outer o = Outer { inner: Inner { x: 1 } }`) is uninferrable
-    `E0342`; supply explicit inner arguments or an explicit outer annotation
-    (with an explicit outer annotation, expected-type propagation infers the
-    nested literal).
+    payload/field expression types against the template recursively, generic
+    calls are first inferred from their own arguments, and any other
+    initializer uses its concrete expression type; untyped literals use the
+    `i32`/`f64` defaults. All parameters must be determined or the declaration
+    reports `E0342` at the type name, and the resulting annotation is checked
+    for trait bounds (`E0363`) and against the initializer (`E0304`) as usual.
+    Nested initializers infer recursively through expected field/payload types:
+    `Box b = Box { value: 1 };`, `Outer o = Outer { inner: Inner { x: 1 } };`,
+    and `Holder h = Holder { m: Maybe::Some(1) };` all infer their omitted
+    outer and inner arguments. Explicit arguments continue to work at any
+    level. Inference is not performed for reference/slice/pointer/array/
+    function/projection annotations, partially supplied arguments,
+    type-parameter names, unknown/non-generic names, or non-local type
+    positions. An omitted argument that no field/payload determines (for
+    example `Outer o = Outer { m: Maybe::None };` where `Maybe[T]` has no
+    payload value to infer `T` from) is uninferrable `E0342`.
 * Using a generic type in a type position without arguments remains `E0342`
   at the type name (except the local-variable annotation rule above); a
   generic call whose type parameters cannot be inferred is `E0342` "cannot
