@@ -370,6 +370,40 @@ grep -q "assertion failed" "$TMP/assert.err" || fail "assert failure message"
 if grep -q "R000" "$TMP/assert.err"; then fail "assert used unregistered R code"; fi
 pass "string bounds R0001 trap + assert failure"
 
+# ---- compound assignments: local/field/array/float ---------------------
+cat > "$TMP/compound.lore" <<'EOF'
+struct Pair { a: i32, b: i32 }
+fn main() -> i32 {
+    i32 x = 10;
+    x += 5;
+    x -= 3;
+    x *= 2;
+    x /= 4;
+    x %= 4;
+    print_i32(x); print_nl();
+    Pair p = Pair(4, 7);
+    p.a *= 3;
+    p.b -= 2;
+    print_i32(p.a); print_nl();
+    print_i32(p.b); print_nl();
+    i32[3] a = [1, 2, 3];
+    a[1] += 7;
+    print_i32(a[1]); print_nl();
+    f64 f = 1.5;
+    f += 0.25;
+    f *= 2.0;
+    print_bool(f == 3.5); print_nl();
+    return 0;
+}
+EOF
+for opt in 0 1 2; do
+  "$DRIVER" build "$TMP/compound.lore" "$TMP/compound$opt" "$opt"
+  "$TMP/compound$opt" > "$TMP/compound$opt.out"
+  expected=$'2\n12\n5\n9\ntrue'
+  [ "$(cat "$TMP/compound$opt.out")" = "$expected" ] || fail "compound -O$opt stdout: $(cat "$TMP/compound$opt.out")"
+done
+pass "compound assignments local/field/array/float (-O0..-O2)"
+
 # ---- run helper ---------------------------------------------------------
 "$DRIVER" run "$TMP/hello.lore" > "$TMP/run.out"
 [ "$(cat "$TMP/run.out")" = "hello, world!" ] || fail "run helper stdout"

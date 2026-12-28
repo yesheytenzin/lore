@@ -453,6 +453,28 @@ static void test_precedence(void) {
   lang_module_free(mod);
 
   mod = parse_module_ok(
+      "fn f() { i32 x = 1; x += 2; x -= 3; x *= 4; x /= 5; x %= 6; }");
+  CHECK(mod != NULL);
+  if (mod != NULL) {
+    static const LangBinaryOp want_ops[5] = {
+        LANG_BIN_ADD, LANG_BIN_SUB, LANG_BIN_MUL, LANG_BIN_DIV, LANG_BIN_MOD};
+    for (size_t i = 0; i < 5; i++) {
+      LangStmt *st = mod->items[0]->as.fn.body->stmts[i + 1u];
+      CHECK(st->kind == LANG_STMT_EXPR);
+      LangExpr *e = st->as.expr_stmt.expr;
+      CHECK(e->kind == LANG_EXPR_ASSIGN);
+      if (e->kind == LANG_EXPR_ASSIGN) {
+        CHECK(e->as.assign.target->kind == LANG_EXPR_IDENT);
+        LangExpr *v = e->as.assign.value;
+        CHECK(v->kind == LANG_EXPR_BINARY && v->as.binary.op == want_ops[i]);
+        CHECK(v->as.binary.lhs->kind == LANG_EXPR_IDENT);
+        CHECK(v->as.binary.rhs->kind == LANG_EXPR_INT);
+      }
+    }
+  }
+  lang_module_free(mod);
+
+  mod = parse_module_ok(
       "fn f() -> i32 { return -a * !b + ~c * 2; }");
   CHECK(mod != NULL);
   if (mod != NULL) {

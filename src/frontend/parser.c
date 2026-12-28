@@ -1521,12 +1521,47 @@ static LangExpr *parse_expr(Parser *p) {
     return NULL;
   }
   LangTokenKind k = peek(p)->kind;
-  if (k == LANG_TOK_EQ) {
+  LangBinaryOp compound = LANG_BIN_ADD;
+  int is_compound = 1;
+  switch (k) {
+    case LANG_TOK_PLUSEQ:
+      compound = LANG_BIN_ADD;
+      break;
+    case LANG_TOK_MINUSEQ:
+      compound = LANG_BIN_SUB;
+      break;
+    case LANG_TOK_STAREQ:
+      compound = LANG_BIN_MUL;
+      break;
+    case LANG_TOK_SLASHEQ:
+      compound = LANG_BIN_DIV;
+      break;
+    case LANG_TOK_PERCENTEQ:
+      compound = LANG_BIN_MOD;
+      break;
+    default:
+      is_compound = 0;
+      break;
+  }
+  if (k == LANG_TOK_EQ || is_compound) {
     advance(p);
     LangExpr *rhs = parse_expr(p); /* right-associative */
     if (rhs == NULL) {
       depth_pop(p);
       return NULL;
+    }
+    LangExpr *value = rhs;
+    if (is_compound) {
+      /* Desugar `place op= rhs` to `place = place op rhs`, preserving the
+       * existing assignment, trap, VM, IR, and C-backend semantics. */
+      value = new_expr(p, LANG_EXPR_BINARY, span_join(lhs->span, rhs->span));
+      if (value == NULL) {
+        depth_pop(p);
+        return NULL;
+      }
+      value->as.binary.op = compound;
+      value->as.binary.lhs = lhs;
+      value->as.binary.rhs = rhs;
     }
     LangExpr *e =
         new_expr(p, LANG_EXPR_ASSIGN, span_join(lhs->span, rhs->span));
@@ -1535,15 +1570,8 @@ static LangExpr *parse_expr(Parser *p) {
       return NULL;
     }
     e->as.assign.target = lhs;
-    e->as.assign.value = rhs;
+    e->as.assign.value = value;
     return e;
-  }
-  if (k == LANG_TOK_PLUSEQ || k == LANG_TOK_MINUSEQ || k == LANG_TOK_STAREQ ||
-      k == LANG_TOK_SLASHEQ || k == LANG_TOK_PERCENTEQ) {
-    parse_error_at(p, peek(p), "E0001",
-                   "compound assignment is not supported");
-    depth_pop(p);
-    return NULL;
   }
   depth_pop(p);
   return lhs;

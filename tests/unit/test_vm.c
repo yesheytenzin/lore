@@ -171,6 +171,27 @@ int main(void) {
          "}\n",
          "14\n3\n2\n-8\n-1\n9000000001\n4000000001\n");
 
+  /* Compound assignments: locals, fields, arrays, floats, and traps. */
+  run_ok("compound_assignment",
+         "struct Pair { a: i32, b: i32 }\n"
+         "fn main() -> i32 {\n"
+         "  i32 x = 10;\n"
+         "  x += 5; print_i32(x); print_nl();\n"
+         "  x -= 3; print_i32(x); print_nl();\n"
+         "  x *= 2; print_i32(x); print_nl();\n"
+         "  x /= 6; print_i32(x); print_nl();\n"
+         "  x %= 3; print_i32(x); print_nl();\n"
+         "  Pair p = Pair(4, 7);\n"
+         "  p.a *= 3; p.b -= 2;\n"
+         "  print_i32(p.a); print_nl();\n"
+         "  print_i32(p.b); print_nl();\n"
+         "  i32[2] a = [1, 2];\n"
+         "  a[1] += 7; print_i32(a[1]); print_nl();\n"
+         "  f64 f = 1.5; f += 0.25; f *= 2.0;\n"
+         "  print_bool(f == 3.5); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "15\n12\n24\n4\n1\n12\n5\n9\ntrue\n");
   /* Logical operators and short-circuit. */
   run_ok("logic",
          "fn main() -> i32 {\n"
@@ -429,6 +450,27 @@ int main(void) {
                            "}\n"
                            "fn main() -> i32 { return f(3); }\n",
            "R0003", "test.lore:2:22 in f");
+  run_trap("trap_compound_overflow",
+           "fn main() -> i32 {\n"
+           "  i32 x = 2147483647;\n"
+           "  x += 1;\n"
+           "  return x;\n"
+           "}\n",
+           "R0002", "trap: R0002 overflow at test.lore:3:3 in main");
+  run_trap("trap_compound_div_zero",
+           "fn main() -> i32 {\n"
+           "  i32 x = 9;\n"
+           "  x /= 0;\n"
+           "  return x;\n"
+           "}\n",
+           "R0003", "trap: R0003 divide by zero at test.lore:3:3 in main");
+  run_trap("trap_compound_mod_zero",
+           "fn main() -> i32 {\n"
+           "  i32 x = 9;\n"
+           "  x %= 0;\n"
+           "  return x;\n"
+           "}\n",
+           "R0003", "test.lore:3:3 in main");
 
   /* Assert success and failure diagnostic (not an unregistered trap). */
   run_ok("assert_true",
@@ -453,6 +495,9 @@ int main(void) {
   run_case_ex("type_mismatch",
               "fn main() -> i32 { bool b = 1; return 0; }\n", 1, 1, "",
               "E0200");
+  run_case_ex("compound_type_mismatch",
+              "fn main() -> i32 { i32 x = 1; x += true; return x; }\n",
+              1, 1, "", "E0200");
   run_case_ex("bad_main_sig", "fn main(x: i32) -> i32 { return x; }\n", 1, 1,
               "", "'main' must not take parameters");
 

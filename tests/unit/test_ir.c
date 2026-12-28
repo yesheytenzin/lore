@@ -272,7 +272,7 @@ static void test_struct_enum_strings_lower(void) {
       "}\n"
       "fn main() -> i32 {\n"
       "  Pair p = Pair(1, 2);\n"
-      "  p.a = p.a + 5;\n"
+      "  p.a += 5;\n"
       "  str a = \"ab\";\n"
       "  str b = \"cd\";\n"
       "  str c = str_concat(a, b);\n"
@@ -314,6 +314,39 @@ static void test_struct_enum_strings_lower(void) {
             issues.count == 0,
         "aggregate/string program optimizes");
   lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+}
+
+static void test_compound_assignment_lowers(void) {
+  const char *src =
+      "struct Box { v: i32 }\n"
+      "fn main() -> i32 {\n"
+      "  i32 x = 10;\n"
+      "  x += 5; x -= 3; x *= 2; x /= 4; x %= 4;\n"
+      "  Box b = Box(7);\n"
+      "  b.v += x;\n"
+      "  i32[2] a = [1, 2];\n"
+      "  a[1] *= 3;\n"
+      "  assert(b.v == 11 && a[1] == 6);\n"
+      "  return x;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  int rc = parse_check_lower(src, &irm, &issues);
+  check(rc == 0 && irm != NULL, "compound assignment lowers");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+        "compound assignment IR verifies");
+  lang_ir_issues_free(&issues);
+  size_t clen = 0;
+  char *c = emit_c_to_string(irm, &clen);
+  check(c != NULL, "compound assignment C emits");
+  free(c);
   lang_ir_module_free(irm);
 }
 
@@ -410,6 +443,7 @@ int main(void) {
   test_verifier_rejects_corruption();
   test_deterministic_dumps();
   test_struct_enum_strings_lower();
+  test_compound_assignment_lowers();
   test_optimizer_passes();
   printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
