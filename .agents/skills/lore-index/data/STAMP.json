@@ -2,9 +2,9 @@
   "builtins": 91,
   "diagnostics": 125,
   "file_count": 2049,
-  "fingerprint": "16efffd70b1896ff8670b91f0c3d8d4463ded8e38ff426b6d0f5095f002ccd6d",
+  "fingerprint": "211b1664be27aefffe8c9842a2d9b5e2a20cee03088c4abb0cb0db6e626ff7cc",
   "opcodes": 345,
   "symbols": 5103,
   "tests": 1232,
-  "total_bytes": 12116845
+  "total_bytes": 12116859
 }

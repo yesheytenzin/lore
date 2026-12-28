@@ -1860,7 +1860,7 @@ tests/conformance/stdlib/option_ref_helpers.lore	tests/conformance	24	test: borr
 tests/conformance/stdlib/order_book.lore	tests/conformance	307	test: an order book over nested collections of structs
 tests/conformance/stdlib/os_channels.lore	tests/conformance	16	test: stdlib os channel wrappers
 tests/conformance/stdlib/os_exit.lore	tests/conformance	11	test: os_exit terminates with the requested status after flushing output
-tests/conformance/stdlib/os_list_dir.lore	tests/conformance	32	test: directory listing yields newline-separated entry names
+tests/conformance/stdlib/os_list_dir.lore	tests/conformance	32	test: directory listing yields a non-empty newline-separated listing and None for missing paths
 tests/conformance/stdlib/string_buf.lore	tests/conformance	43	test: text::string StringBuf builder and long result
 tests/conformance/stdlib/string_bytes.lore	tests/conformance	64	test: text::string bytes to text helpers
 tests/conformance/stdlib/string_digit.lore	tests/conformance	14	test: str_digit formats 0, 9, and every decimal digit
@@ -2004,7 +2004,7 @@ tests/release/run_release_tests.sh	tests/release	213	Release engineering tests: 
 tests/run-tests.sh	tests	942	Deterministic conformance test runner for Lore M0.
 tests/security/harness.c	tests/security	64	Security harness: decode/verify untrusted bytecode bytes and report whether
 tests/security/run-security-tests.sh	tests/security	17	Security regression suite. Usage: run-security-tests.sh <lore> [harness]
-tests/security/run_security_tests.py	tests/security	359	Adversarial/security regression suite for Lore M4.
+tests/security/run_security_tests.py	tests/security	360	Adversarial/security regression suite for Lore M4.
 tests/stdlib/stdlib_test.lore	tests/stdlib	61	
 tests/tools/check_bench_corpus.py	tests/tools	112	Validate the committed benchmark corpus files, outputs, and budgets.
 tests/tools/check_corpus.py	tests/tools	189	Validate tree-sitter grammar/queries/corpus and editor configs.
