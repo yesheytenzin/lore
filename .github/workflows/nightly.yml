@@ -1,0 +1,30 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full-gate:
+    name: Nightly full gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential binutils
+      - name: Build
+        run: make -s all
+      - name: Full gate
+        run: scripts/gate.sh
+      - name: Python tooling suites
+        run: make -s python-tests
+      - name: Sanitized build/IR tests (ASan + UBSan)
+        run: tests/build/run_build_tests.sh
