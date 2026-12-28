@@ -65,6 +65,7 @@ documented honestly in the Status section.
     conformance/           self-describing .lore tests (expect-error, expect-trap,
                            expect-lint, expect) + codes/ registry fixtures
     differential/          VM-vs-native parity harness and corpus
+    fuzz/                  deterministic mutation fuzz smoke harness
   benchmarks/
     scale/gen.py           deterministic 1K..100M-LOC corpus generator
     harness/bbench.py      timing/RSS receipt harness
