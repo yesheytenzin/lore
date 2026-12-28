@@ -228,10 +228,10 @@ lowering unrelated helpers the C backend cannot handle yet.
 
 ## Limitations (current baseline)
 
-- `lang check` on a single file checks that file's own syntax/types without
-  loading imports; `lang run` and `lang build` perform full linked checking.
-  Module privacy diagnostics, import aliases, and wildcard imports are not
-  implemented yet.
+- `lang check` on a single file links imports and checks imported modules
+  (`E0340` cycles, `E0341` missing imports); import-free files keep the
+  driver's incremental cache/stats. Module privacy diagnostics, import
+  aliases, and wildcard imports are not implemented yet.
 - No generics/monomorphization, traits, impls, views/references/pointers,
   `defer`, `test` declarations, or `for` over non-array/str iterables.
 - Parser grammar has no payload-binding pattern syntax (e.g.

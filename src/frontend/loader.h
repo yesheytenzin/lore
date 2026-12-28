@@ -28,6 +28,10 @@ LangModule *lang_program_module(const LangProgram *prog);
 const char *lang_program_path(const LangProgram *prog);
 /* Whether the root module declared any imports. */
 int lang_program_has_imports(const LangProgram *prog);
+/* Number of modules loaded for the program (root included). */
+size_t lang_program_module_count(const LangProgram *prog);
+/* Number of import declarations across all loaded modules. */
+size_t lang_program_import_count(const LangProgram *prog);
 
 void lang_program_free(LangProgram *prog);
 

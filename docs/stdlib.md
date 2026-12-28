@@ -27,9 +27,8 @@ fn main() -> i32 {
 The VM and native build linker resolve `std::<module>` to `stdlib/<module>.lore`
 and local imports (`import util;`, `import pkg::util;`) relative to the
 importing file. Imports must form an acyclic graph; missing modules report
-`E0341` and cycles report `E0340`. `lang check` on a single file checks that
-file's own syntax and types without loading imports; `lang run` and
-`lang build` load and link the full program.
+`E0341` and cycles report `E0340`. `lang check` on a single file, `lang run`,
+and `lang build` load and link the full program.
 
 | Module | File | Public surface |
 | --- | --- | --- |
@@ -215,13 +214,11 @@ build/lang build tests/stdlib/driver_math.lore -o /tmp/math_demo && /tmp/math_de
 These are recorded so stdlib work does not appear to require language features
 the project does not have yet:
 
-- **Imports / linking**: VM and native build resolve imports (`import
-  std::math;`, relative `import util;`), detect missing imports (`E0341`) and
-  cycles (`E0340`), and flatten modules with module-qualified internal names.
-  `lang check` on a single file still checks only that file's own declarations
-  and does not load imported modules; use `lang run` or `lang build` for full
-  linked checking. Module privacy `E0371`, import aliases, and wildcard imports
-  are not implemented yet.
+- **Imports / linking**: `lang check` on a single file, `lang run`, and
+  native build resolve imports (`import std::math;`, relative `import util;`),
+  detect missing imports (`E0341`) and cycles (`E0340`), and flatten modules
+  with module-qualified internal names. Module privacy `E0371`, import aliases,
+  and wildcard imports are not implemented yet.
 - **Builtins vs checker**: the type checker pre-registers the builtin prelude
   surface (`print_*`, `eprint_*`, `assert`, `str_len`, `str_concat`), so
   single-file `lang check` accepts calls to them without an
@@ -239,8 +236,8 @@ the project does not have yet:
 - **Unsized arrays**: `T[]` is accepted in parameter declarations but does not
   unify with fixed arrays at call sites, so collection helpers are monomorphic
   over lengths 4 and 8.
-- **Constants**: `const`/`global` declarations check, but the VM does not load
-  them into scope. Limits are functions instead.
+- **Constants**: `const`/`global` declarations check and the VM loads them into
+  scope; the stdlib limit helpers remain functions for the current API shape.
 - **String operators**: `str + str` and relational `str` comparisons are
   rejected by the single-file checker even though the VM/native build rewrite
   and support them; use `text::concat`.

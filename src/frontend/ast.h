@@ -353,6 +353,7 @@ struct LangItem {
   int is_copy;   /* `copy struct/enum/type` marker */
   const char *name;
   LangSpan name_span;
+  const char *src_path; /* originating module path after loader merge */
   LangGenericParam *generics;
   size_t n_generics;
   union {

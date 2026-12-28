@@ -1041,6 +1041,9 @@ static LangModule *merge_program(Loader *L, ModuleRec *root) {
         if (it == NULL) {
           continue;
         }
+        if (it->src_path == NULL) {
+          it->src_path = rec->mod->path;
+        }
         if (it->kind == LANG_ITEM_EXTERN &&
             extern_exists(items, count, it->name)) {
           continue;
@@ -1109,6 +1112,9 @@ static int link_program(Loader *L, ModuleRec *root, LangProgram **out) {
     free(prog);
     return -1;
   }
+  /* ModuleRec paths are freed once loading finishes; point the merged module
+   * at the program-owned copy so diagnostics never reference freed memory. */
+  prog->module->path = prog->root_path;
   /* Transfer ownership of module records to the program. */
   prog->owned = (LangModule **)calloc(L->n_recs == 0 ? 1u : L->n_recs,
                                       sizeof(LangModule *));
@@ -1223,6 +1229,23 @@ const char *lang_program_path(const LangProgram *prog) {
 
 int lang_program_has_imports(const LangProgram *prog) {
   return prog != NULL ? prog->root_has_imports : 0;
+}
+
+size_t lang_program_module_count(const LangProgram *prog) {
+  return prog != NULL ? prog->n_owned : 0;
+}
+
+size_t lang_program_import_count(const LangProgram *prog) {
+  if (prog == NULL || prog->owned == NULL) {
+    return 0;
+  }
+  size_t n = 0;
+  for (size_t i = 0; i < prog->n_owned; i++) {
+    if (prog->owned[i] != NULL) {
+      n += prog->owned[i]->n_imports;
+    }
+  }
+  return n;
 }
 
 void lang_program_free(LangProgram *prog) {

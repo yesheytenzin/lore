@@ -40,6 +40,7 @@ typedef struct Sema {
   unsigned loop_depth;
   LangItem *cur_fn;
   LangType *cur_return;
+  const char *cur_path;
   LangType *prims[LANG_TYPE_NAMED];
 } Sema;
 
@@ -77,7 +78,8 @@ static void sema_error(Sema *s, LangSpan span, const char *code,
   } else if ((size_t)n >= sizeof(buf)) {
     buf[sizeof(buf) - 1u] = '\0';
   }
-  (void)lang_diag_set(s->diag, code, s->mod->path, span, "%s", buf);
+  const char *file = s->cur_path != NULL ? s->cur_path : s->mod->path;
+  (void)lang_diag_set(s->diag, code, file, span, "%s", buf);
 }
 
 static void sema_oom(Sema *s) {
@@ -1922,6 +1924,7 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
   /* Pass 1: register top-level names (forward references allowed). */
   for (size_t i = 0; i < module->n_items; i++) {
     LangItem *it = module->items[i];
+    s.cur_path = it->src_path;
     const char *nm = it->name != NULL ? it->name : "";
     SemaSymKind kind;
     switch (it->kind) {
@@ -1970,6 +1973,7 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
     /* Duplicate fields and enum variants. */
     for (size_t i = 0; i < module->n_items && !s.failed; i++) {
       LangItem *it = module->items[i];
+      s.cur_path = it->src_path;
       if (it->kind == LANG_ITEM_STRUCT) {
         for (size_t f = 0; f < it->as.struct_decl.n_fields && !s.failed;
              f++) {
@@ -2003,6 +2007,7 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
   /* Pass 2: resolve declaration signatures and aliases. */
   for (size_t i = 0; i < module->n_items && !s.failed; i++) {
     LangItem *it = module->items[i];
+    s.cur_path = it->src_path;
     switch (it->kind) {
       case LANG_ITEM_FN:
       case LANG_ITEM_EXTERN:
@@ -2042,6 +2047,7 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
   /* Pass 3: check initializers and bodies. */
   for (size_t i = 0; i < module->n_items && !s.failed; i++) {
     LangItem *it = module->items[i];
+    s.cur_path = it->src_path;
     switch (it->kind) {
       case LANG_ITEM_FN: {
         if (it->as.fn.body != NULL) {

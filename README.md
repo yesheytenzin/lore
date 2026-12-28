@@ -157,7 +157,8 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] `make gate` running all of the above (11 steps)
 - [ ] LLVM release backend + PGO/BOLT, TPDE-style fast baseline backend; full runtime benchmark corpus vs Rust/C
 - [ ] 100M-LOC scale run on 64+ cores (script supports `--full`; not run in CI); concurrency/async runtime + TSan suite
-- [ ] generics payloads in IR/VM, traits/impls + effects (`needs`/`provide`) checking; `lang check` single-file import resolution
+- [x] `lang check` single-file import resolution/linking (`E0340`/`E0341`, imported modules checked)
+- [ ] generics payloads in IR/VM, traits/impls + effects (`needs`/`provide`) checking
 - [ ] runtime contract checks, FFI execution, package git/registry deps, LSP cross-file/rename, self-hosting subset (Phase 6)
 
 ## Non-negotiables (from `../plan/`)

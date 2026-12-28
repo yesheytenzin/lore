@@ -198,6 +198,41 @@ class ModuleLinkingTest(unittest.TestCase):
             self.assertEqual(nproc.returncode, 0)
             self.assertEqual(nproc.stdout, "16\n")
 
+    def test_check_single_file_links_imports(self):
+        for driver_name, _expected_out, _expected_rc in StdlibExecutionTest.DRIVERS.values():
+            with self.subTest(module=driver_name):
+                proc = run_lang("check", TESTS / driver_name, "--json")
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"check failed for {driver_name}:\n{proc.stdout}{proc.stderr}",
+                )
+
+    def test_check_single_file_missing_and_cycle(self):
+        with make_temp_dir() as tmp:
+            root = Path(tmp)
+            missing = root / "missing.lore"
+            missing.write_text(
+                "import nope::thing;\n"
+                "fn main() -> i32 { return 0; }\n",
+                encoding="utf-8",
+            )
+            proc = run_lang("check", missing, "--json")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("E0341", proc.stdout)
+
+            (root / "a.lore").write_text(
+                "import b;\nfn main() -> i32 { return 0; }\n",
+                encoding="utf-8",
+            )
+            (root / "b.lore").write_text(
+                "import a;\nfn helper() -> i32 { return 1; }\n",
+                encoding="utf-8",
+            )
+            proc = run_lang("check", root / "a.lore", "--json")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("E0340", proc.stdout)
+
     def test_missing_import_and_cycle_diagnostics(self):
         with make_temp_dir() as tmp:
             root = Path(tmp)

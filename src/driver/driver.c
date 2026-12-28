@@ -12,6 +12,7 @@
 
 #include "check/ownership.h"
 #include "frontend/frontend.h"
+#include "frontend/loader.h"
 #include "store/sha256.h"
 #include "store/store.h"
 
@@ -2630,6 +2631,74 @@ static void collect_diagnostics(Run *run, DiagList *out) {
 
 /* ---- single-file setup ------------------------------------------------ */
 
+/* Linked check for a single root file with imports. The driver graph does not
+ * rewrite qualified imported names, so hand the source to the module loader;
+ * it resolves relative and stdlib imports, links namespaces, and reports
+ * E0340/E0341 before the merged module is checked. */
+static int check_single_file_linked(Run *run, Module *root_mod,
+                                    const char *canon, int json) {
+  LangProgram *prog = NULL;
+  LangDiag ldiag;
+  lang_diag_init(&ldiag);
+  int lrc = lang_program_load_source(canon, (const char *)root_mod->src,
+                                     root_mod->src_len, &prog, &ldiag);
+  run->stats.files_total = 1;
+  run->stats.modules = 1;
+  if (lrc != 0) {
+    DiagList diags;
+    memset(&diags, 0, sizeof(diags));
+    if (ldiag.has_error) {
+      (void)diaglist_push(&diags, &ldiag);
+    }
+    run->stats.files_checked = ldiag.has_error ? 1 : 0;
+    emit_results(run, &diags, json);
+    g_stats = run->stats;
+    int rc = diags.n == 0 ? (lrc == 2 ? 2 : 1) : 1;
+    diaglist_free(&diags);
+    lang_program_free(prog);
+    return rc;
+  }
+  size_t nmods = lang_program_module_count(prog);
+  if (nmods == 0) {
+    nmods = 1;
+  }
+  run->stats.files_total = (uint64_t)nmods;
+  run->stats.modules = (uint64_t)nmods;
+  run->stats.imports_resolved = (uint64_t)lang_program_import_count(prog);
+  DiagList diags;
+  memset(&diags, 0, sizeof(diags));
+  LangModule *merged = lang_program_module(prog);
+  LangDiag d;
+  lang_diag_init(&d);
+  int crc = lang_check_module(merged, &d);
+  if (crc != 0 && d.has_error) {
+    (void)diaglist_push(&diags, &d);
+  } else {
+    LangOwnResult ores;
+    lang_own_result_init(&ores);
+    int orc = lang_own_check_module(merged, canon,
+                                    (const char *)root_mod->src,
+                                    root_mod->src_len, &ores);
+    if (orc == 1 || orc == 0) {
+      for (size_t i = 0; i < ores.count; i++) {
+        if (ores.diags[i].has_error) {
+          LangDiag od = ores.diags[i];
+          od.has_error = 1;
+          (void)snprintf(od.file, sizeof(od.file), "%s", canon);
+          (void)diaglist_push(&diags, &od);
+        }
+      }
+    }
+  }
+  run->stats.files_checked = (uint64_t)nmods;
+  emit_results(run, &diags, json);
+  g_stats = run->stats;
+  int rc = diags.n == 0 ? 0 : 1;
+  diaglist_free(&diags);
+  lang_program_free(prog);
+  return rc;
+}
+
 static int check_single_file(Run *run, const char *path, int json) {
   char *canon = canonical_or_dup(path);
   if (canon == NULL) {
@@ -2649,6 +2718,13 @@ static int check_single_file(Run *run, const char *path, int json) {
     free(dup);
   }
   strlist_free(&roots);
+  if (run->n_mods == 1 && run->mods[0]->n_imports > 0 &&
+      !run->mods[0]->parse_failed) {
+    int irc = check_single_file_linked(run, run->mods[0], canon, json);
+    free(canon);
+    run_finish_store(run);
+    return irc;
+  }
   free(canon);
   run->stats.files_total = (uint64_t)run->n_mods;
   run->stats.modules = (uint64_t)run->n_mods;

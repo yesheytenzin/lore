@@ -279,6 +279,79 @@ static void test_single_file(void) {
   free(err);
 }
 
+static void test_single_file_imports(void) {
+  char root[PATH_MAX];
+  join_path(root, sizeof(root), g_tmp, "single_imports");
+  write_rel(root, "helper.lore", "pub fn helper() -> i32 { return 7; }\n");
+  write_rel(root, "main.lore",
+            "import helper;\n"
+            "fn main() -> i32 { return helper::helper(); }\n");
+  char mainp[PATH_MAX];
+  join_path(mainp, sizeof(mainp), root, "main.lore");
+
+  lang_driver_reset();
+  char *out = NULL;
+  char *err = NULL;
+  int rc = run_capture(mainp, 1, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"ok\":true"));
+  CHECK(contains(out, "\"files_total\":2"));
+  CHECK(contains(out, "\"files_checked\":2"));
+  CHECK(contains(out, "\"diagnostics\":[]"));
+  free(out);
+  free(err);
+  LangDriverStats s = lang_driver_stats();
+  CHECK_EQ_U64(s.files_total, 2);
+  CHECK_EQ_U64(s.files_checked, 2);
+  CHECK_EQ_U64(s.imports_resolved, 1);
+
+  /* imported module bodies are checked */
+  write_rel(root, "badlib.lore",
+            "pub fn helper() -> i32 { return \"no\"; }\n");
+  write_rel(root, "use_bad.lore",
+            "import badlib;\n"
+            "fn main() -> i32 { return badlib::helper(); }\n");
+  char usebad[PATH_MAX];
+  join_path(usebad, sizeof(usebad), root, "use_bad.lore");
+  lang_driver_reset();
+  rc = run_capture(usebad, 1, &out, &err);
+  CHECK(rc == 1);
+  CHECK(contains(out, "\"ok\":false"));
+  CHECK(contains(out, "\"code\":\"E0200\""));
+  CHECK(contains(out, "badlib.lore"));
+  free(out);
+  free(err);
+
+  /* missing import on a single file */
+  write_rel(root, "missing.lore",
+            "import nope::thing;\n"
+            "fn main() -> i32 { return 0; }\n");
+  char missing[PATH_MAX];
+  join_path(missing, sizeof(missing), root, "missing.lore");
+  lang_driver_reset();
+  rc = run_capture(missing, 1, &out, &err);
+  CHECK(rc == 1);
+  CHECK(contains(out, "\"code\":\"E0341\""));
+  CHECK(contains(out, "cannot resolve import"));
+  free(out);
+  free(err);
+
+  /* cycle on a single-file root */
+  write_rel(root, "ca.lore",
+            "import cb;\nfn main() -> i32 { return 0; }\n");
+  write_rel(root, "cb.lore",
+            "import ca;\nfn helper() -> i32 { return 1; }\n");
+  char ca[PATH_MAX];
+  join_path(ca, sizeof(ca), root, "ca.lore");
+  lang_driver_reset();
+  rc = run_capture(ca, 1, &out, &err);
+  CHECK(rc == 1);
+  CHECK(contains(out, "\"code\":\"E0340\""));
+  CHECK(contains(out, "import cycle"));
+  free(out);
+  free(err);
+}
+
 static void test_package_chain(void) {
   char root[PATH_MAX];
   join_path(root, sizeof(root), g_tmp, "pkg_chain");
@@ -825,6 +898,7 @@ static void test_dependency_package(void) {
 int main(void) {
   make_tmpdir();
   test_single_file();
+  test_single_file_imports();
   test_package_chain();
   test_missing_import();
   test_import_cycle();
