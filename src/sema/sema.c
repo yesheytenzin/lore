@@ -25484,7 +25484,29 @@ static bool effect_scan_expr(Sema *s, const Expr *e, bool in_cleanup,
                effect_scan_match_arms(s, e->u.match_e.arms,
                                       e->u.match_e.narms, in_cleanup,
                                       collect, saw_throw);
-    case EX_METHOD_CALL:
+    case EX_METHOD_CALL: {
+        bool maybe_throw = false;
+        if ((size_t)e->call_target < s->prog->nfuncs) {
+            FunctionDecl *target = s->prog->funcs[e->call_target];
+            if (target != NULL && target->may_throw) {
+                maybe_throw = true;
+            }
+            if (s->effect_calls != NULL) {
+                effect_call_add(s->effect_calls, e->call_target);
+            }
+        }
+        if (maybe_throw) {
+            if (!collect) {
+                if (in_cleanup) {
+                    diag_set(s->diag, E0369,
+                             e->u.method_call.method_offset,
+                             "cannot call a throwing function from a destructor or defer body");
+                    return false;
+                }
+            } else {
+                *saw_throw = true;
+            }
+        }
         if (!effect_scan_expr(s, e->u.method_call.receiver, in_cleanup,
                               collect, saw_throw)) {
             return false;
@@ -25496,6 +25518,7 @@ static bool effect_scan_expr(Sema *s, const Expr *e, bool in_cleanup,
             }
         }
         return true;
+    }
     case EX_SLICE:
         return effect_scan_expr(s, e->u.slice.base, in_cleanup, collect,
                                 saw_throw) &&

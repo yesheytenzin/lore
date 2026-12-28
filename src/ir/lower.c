@@ -2074,6 +2074,12 @@ static void lower_expr(Lower *l, Expr *e) {
         }
         set_loc(l, e->u.method_call.method_offset);
         (void)emit(l, BC_CALL, e->call_target, 0);
+        if ((size_t)e->call_target < l->prog->nfuncs &&
+            l->prog->funcs[e->call_target] != NULL &&
+            l->prog->funcs[e->call_target]->may_throw) {
+            set_loc(l, e->span.offset);
+            emit_exception_check(l);
+        }
         break;
     }
     case EX_UNARY:

@@ -1,0 +1,28 @@
+// test: throwing method calls propagate exceptions and get exception checks in callers
+// expect: 41
+// expect: caught method-boom
+// expect: done
+struct Meter { i32 v; }
+impl Meter {
+    i32 inc(Meter m) { return m.v + 1; }
+    void boom(Meter m) { throw Error::Message("method-boom"); }
+}
+i32 main() {
+    Meter m = Meter { v: 40 };
+    Meter b = Meter { v: 0 };
+    try {
+        i32 r = m.inc();
+        print_i32(r); print_nl();
+        b.boom();
+        print_str("unreachable"); print_nl();
+    } catch (e) {
+        match (e) {
+            Error::Message(msg) => {
+                print_str("caught "); print_str(msg); print_nl();
+            }
+            Error::Code(_c) => { print_str("bad"); print_nl(); }
+        }
+    }
+    print_str("done"); print_nl();
+    return 0;
+}
