@@ -5,6 +5,8 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -189,12 +191,86 @@ static void audit_error_add(AuditErrorList *l, const char *file,
   l->items[l->count++] = e;
 }
 
+typedef struct AuditViolation {
+  char *rule;
+  char *message;
+} AuditViolation;
+
+typedef struct AuditViolationList {
+  AuditViolation *items;
+  size_t count;
+  size_t cap;
+  int oom;
+} AuditViolationList;
+
+static void audit_violations_free(AuditViolationList *l) {
+  if (l->items != NULL) {
+    for (size_t i = 0; i < l->count; i++) {
+      free(l->items[i].rule);
+      free(l->items[i].message);
+    }
+    free(l->items);
+  }
+  memset(l, 0, sizeof(*l));
+}
+
+static void audit_violation_add(AuditViolationList *l, const char *rule,
+                                const char *message) {
+  if (l->oom) {
+    return;
+  }
+  if (l->count == l->cap) {
+    size_t cap = l->cap == 0 ? 4u : l->cap * 2u;
+    if (cap < l->cap) {
+      l->oom = 1;
+      return;
+    }
+    AuditViolation *grown =
+        (AuditViolation *)realloc(l->items, cap * sizeof(*grown));
+    if (grown == NULL) {
+      l->oom = 1;
+      return;
+    }
+    l->items = grown;
+    l->cap = cap;
+  }
+  AuditViolation v;
+  memset(&v, 0, sizeof(v));
+  v.rule = audit_strdup_n(rule != NULL ? rule : "", strlen(rule != NULL ? rule : ""));
+  v.message = audit_strdup_n(message != NULL ? message : "",
+                             strlen(message != NULL ? message : ""));
+  if (v.rule == NULL || v.message == NULL) {
+    free(v.rule);
+    free(v.message);
+    l->oom = 1;
+    return;
+  }
+  l->items[l->count++] = v;
+}
+
 typedef struct AuditReport {
   AuditSiteList sites;
   AuditErrorList errors;
+  AuditViolationList violations;
+  const LangAuditPolicy *policy;
   size_t unjustified;
   size_t malformed_waivers;
 } AuditReport;
+
+static int audit_policy_has_waiver_id(const LangAuditPolicy *policy,
+                                      const char *id, size_t id_len) {
+  if (policy == NULL || policy->waiver_id_count == 0) {
+    return 1;
+  }
+  for (size_t i = 0; i < policy->waiver_id_count; i++) {
+    const char *allowed = policy->waiver_ids[i];
+    if (allowed != NULL && strlen(allowed) == id_len &&
+        memcmp(allowed, id, id_len) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
 
 /* ---- comment scanner --------------------------------------------------- */
 
@@ -600,6 +676,17 @@ static void audit_scan_comment_directives(const char *src,
     } else {
       audit_detail_set(detail, sizeof(detail), trim, trim_len);
       an.kind = ANNOT_WAIVER_VALID;
+      if (report->policy != NULL && report->policy->waiver_id_count > 0 &&
+          !audit_policy_has_waiver_id(report->policy, rest, id_len)) {
+        char idbuf[96];
+        audit_detail_set(idbuf, sizeof(idbuf), rest, id_len);
+        char msg[320];
+        (void)snprintf(msg, sizeof(msg),
+                       "%s:%lu: waiver id '%s' is not allowed by policy",
+                       file != NULL ? file : "", (unsigned long)c->start_line,
+                       idbuf);
+        audit_violation_add(&report->violations, "waiver_id", msg);
+      }
     }
     audit_annots_push(annots, an);
     audit_site_add(&report->sites, AUDIT_KIND_WAIVER, file, c->start_line,
@@ -668,40 +755,6 @@ static int audit_is_type_start(const LangToken *tok) {
   return tok->kind == LANG_TOK_IDENT || tok->kind == LANG_TOK_KW_FN;
 }
 
-static int audit_is_expr_end(const LangToken *tok) {
-  if (tok == NULL) {
-    return 0;
-  }
-  switch (tok->kind) {
-    case LANG_TOK_IDENT:
-    case LANG_TOK_INT:
-    case LANG_TOK_FLOAT:
-    case LANG_TOK_STRING:
-    case LANG_TOK_RPAREN:
-    case LANG_TOK_RBRACKET:
-    case LANG_TOK_RBRACE:
-    case LANG_TOK_KW_TRUE:
-    case LANG_TOK_KW_FALSE:
-      return 1;
-    default:
-      return 0;
-  }
-}
-
-static int audit_is_strong_type_prev(const LangToken *tok) {
-  if (tok == NULL) {
-    return 0;
-  }
-  switch (tok->kind) {
-    case LANG_TOK_COLON:
-    case LANG_TOK_ARROW:
-    case LANG_TOK_KW_AS:
-      return 1;
-    default:
-      return 0;
-  }
-}
-
 static void audit_token_slice_text(const char *src, size_t len,
                                    const LangToken *tok, char *dst,
                                    size_t cap) {
@@ -725,87 +778,155 @@ static void audit_token_slice_text(const char *src, size_t len,
   dst[n] = '\0';
 }
 
-static int audit_tok_is_primitive_name(const char *src, size_t len,
+static int audit_tok_name_is_container(const char *src, size_t len,
                                        const LangToken *tok) {
   if (tok == NULL || tok->kind != LANG_TOK_IDENT) {
     return 0;
   }
-  static const char *const names[] = {
-      "void", "bool", "i8", "i16", "i32", "i64", "u8", "u16",
-      "u32", "u64", "isize", "usize", "f32", "f64", "str", "fn"};
   size_t off = (size_t)tok->offset;
   size_t n = (size_t)tok->length;
-  if (off > len || n > len - off) {
+  if (off > len || n == 0 || n > len - off) {
     return 0;
   }
+  unsigned char c0 = (unsigned char)src[off];
+  if (c0 >= 'A' && c0 <= 'Z') {
+    return 1;
+  }
+  static const char *const names[] = {"buf", "vec", "box", "array", "slice"};
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-    if (strlen(names[i]) == n && memcmp(src + off, names[i], n) == 0) {
+    size_t nl = strlen(names[i]);
+    if (nl == n && memcmp(src + off, names[i], n) == 0) {
       return 1;
     }
   }
   return 0;
 }
 
-/* Raw pointer heuristic: `*` followed by `mut <type>`, a primitive builtin
- * type, or a PascalCase type name in non-expression position; lowercase named
- * types are accepted after strong type position tokens (`:`, `->`, `as`). */
+/* True when the `*` at star_idx sits inside `fn(...)` parameter types or a
+ * generic type-argument list `Type[...]`.  Expression calls/arrays are not
+ * treated as type lists. */
+static int audit_list_is_type_context(const char *src, size_t len,
+                                      const LangToken *tokens,
+                                      size_t star_idx) {
+  size_t pdepth = 0;
+  size_t bdepth = 0;
+  for (size_t j = star_idx; j > 0; j--) {
+    const LangToken *t = &tokens[j - 1u];
+    switch (t->kind) {
+      case LANG_TOK_RPAREN:
+        pdepth++;
+        break;
+      case LANG_TOK_RBRACKET:
+        bdepth++;
+        break;
+      case LANG_TOK_LPAREN:
+        if (pdepth == 0) {
+          return j >= 2u && tokens[j - 2u].kind == LANG_TOK_KW_FN;
+        }
+        pdepth--;
+        break;
+      case LANG_TOK_LBRACKET:
+        if (bdepth == 0) {
+          return j >= 2u &&
+                 audit_tok_name_is_container(src, len, &tokens[j - 2u]);
+        }
+        bdepth--;
+        break;
+      case LANG_TOK_SEMI:
+      case LANG_TOK_LBRACE:
+      case LANG_TOK_RBRACE:
+        return 0;
+      default:
+        break;
+    }
+    if (pdepth > 64u || bdepth > 64u) {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+static int audit_is_type_context(const char *src, size_t len,
+                                 const LangToken *tokens, size_t star_idx) {
+  if (star_idx == 0) {
+    return 0;
+  }
+  const LangToken *prev = &tokens[star_idx - 1u];
+  switch (prev->kind) {
+    case LANG_TOK_COLON:
+    case LANG_TOK_ARROW:
+    case LANG_TOK_KW_AS:
+      return 1;
+    case LANG_TOK_EQ:
+      for (size_t j = star_idx; j > 0; j--) {
+        const LangToken *t = &tokens[j - 1u];
+        if (t->kind == LANG_TOK_SEMI || t->kind == LANG_TOK_LBRACE ||
+            t->kind == LANG_TOK_RBRACE) {
+          break;
+        }
+        if (t->kind == LANG_TOK_KW_TYPE) {
+          return 1;
+        }
+      }
+      return 0;
+    case LANG_TOK_COMMA:
+    case LANG_TOK_LPAREN:
+    case LANG_TOK_LBRACKET:
+      return audit_list_is_type_context(src, len, tokens, star_idx);
+    default:
+      return 0;
+  }
+}
+
+/* Raw pointer heuristic: `*` in a type position followed by one or more
+ * `*`/`mut` markers and a type name (including `fn`).  Type positions are
+ * annotations (`:`), returns (`->`), casts (`as`), type aliases
+ * (`type X = *T`), `fn(...)` parameter types, and generic type arguments.
+ * Unary deref and multiplication (`*p`, `*Ptr`, `a * b`, `**Ptr`) are not
+ * counted.  Inner stars of a chain (`**T`) are skipped so a chain yields one
+ * site. */
 static int audit_raw_ptr_at(const char *src, size_t len,
                             const LangToken *tokens, size_t n_tokens,
-                            size_t i, int *out_is_mut, size_t *out_type_idx) {
+                            size_t i, int *out_is_mut, size_t *out_stars,
+                            size_t *out_type_idx) {
   if (i + 1u >= n_tokens) {
     return 0;
   }
   const LangToken *prev = i > 0 ? &tokens[i - 1u] : NULL;
-  const LangToken *next = &tokens[i + 1u];
-  if (next->kind == LANG_TOK_KW_MUT) {
-    size_t ti = i + 2u;
-    if (ti < n_tokens && audit_is_type_start(&tokens[ti])) {
-      *out_is_mut = 1;
-      *out_type_idx = ti;
-      return 1;
-    }
+  if (prev != NULL && prev->kind == LANG_TOK_STAR) {
     return 0;
   }
-  if (next->kind == LANG_TOK_STAR) {
-    if (audit_is_expr_end(prev)) {
-      return 0;
-    }
-    size_t ti = i + 2u;
-    if (ti < n_tokens &&
-        (audit_is_type_start(&tokens[ti]) ||
-         tokens[ti].kind == LANG_TOK_KW_MUT)) {
-      *out_is_mut = 0;
-      *out_type_idx = i + 1u;
-      return 1;
-    }
+  if (!audit_is_type_context(src, len, tokens, i)) {
     return 0;
   }
-  if (next->kind == LANG_TOK_KW_FN) {
-    *out_is_mut = 0;
-    *out_type_idx = i + 1u;
-    return 1;
+  size_t ti = i + 1u;
+  size_t stars = 1u;
+  int is_mut = 0;
+  while (ti < n_tokens) {
+    const LangToken *t = &tokens[ti];
+    if (t->kind == LANG_TOK_STAR) {
+      stars++;
+      ti++;
+      continue;
+    }
+    if (t->kind == LANG_TOK_KW_MUT) {
+      is_mut = 1;
+      ti++;
+      continue;
+    }
+    break;
   }
-  if (next->kind != LANG_TOK_IDENT) {
+  if (ti >= n_tokens) {
     return 0;
   }
-  if (audit_tok_is_primitive_name(src, len, next)) {
-    *out_is_mut = 0;
-    *out_type_idx = i + 1u;
-    return 1;
+  const LangToken *base = &tokens[ti];
+  if (!audit_is_type_start(base)) {
+    return 0;
   }
-  unsigned char c0 = (unsigned char)src[next->offset];
-  int upper = c0 >= 'A' && c0 <= 'Z';
-  if (upper && !audit_is_expr_end(prev)) {
-    *out_is_mut = 0;
-    *out_type_idx = i + 1u;
-    return 1;
-  }
-  if (audit_is_strong_type_prev(prev)) {
-    *out_is_mut = 0;
-    *out_type_idx = i + 1u;
-    return 1;
-  }
-  return 0;
+  *out_is_mut = is_mut;
+  *out_stars = stars;
+  *out_type_idx = ti;
+  return 1;
 }
 
 static const AuditAnnot *audit_find_annotation(const AuditAnnots *annots,
@@ -995,23 +1116,26 @@ static int audit_scan_source(const char *src, size_t len,
     }
     if (tok->kind == LANG_TOK_STAR) {
       int is_mut = 0;
+      size_t stars = 0;
       size_t type_idx = 0;
-      if (audit_raw_ptr_at(src, len, tokens, n_tokens, i, &is_mut,
+      if (audit_raw_ptr_at(src, len, tokens, n_tokens, i, &is_mut, &stars,
                            &type_idx)) {
-        char detail[128];
+        char detail[160];
         char type_text[80];
+        char stars_buf[17];
+        size_t ns = stars < sizeof(stars_buf) - 1u ? stars
+                                                   : sizeof(stars_buf) - 1u;
+        for (size_t si = 0; si < ns; si++) {
+          stars_buf[si] = '*';
+        }
+        stars_buf[ns] = '\0';
         type_text[0] = '\0';
         if (type_idx < n_tokens && tokens[type_idx].kind != LANG_TOK_EOF) {
           audit_token_slice_text(src, len, &tokens[type_idx], type_text,
                                  sizeof(type_text));
         }
-        if (is_mut) {
-          (void)snprintf(detail, sizeof(detail), "*mut %s", type_text);
-        } else if (tokens[i + 1u].kind == LANG_TOK_STAR) {
-          (void)snprintf(detail, sizeof(detail), "**%s", type_text);
-        } else {
-          (void)snprintf(detail, sizeof(detail), "*%s", type_text);
-        }
+        (void)snprintf(detail, sizeof(detail), "%s%s%s", stars_buf,
+                       is_mut ? "mut " : "", type_text);
         audit_site_add(&report->sites, AUDIT_KIND_RAW_PTR, display_path,
                        tok->line, tok->column, detail);
       }
@@ -1246,6 +1370,45 @@ static void audit_json_string(FILE *out, const char *s) {
   fputc('"', out);
 }
 
+static int audit_policy_is_default(const LangAuditPolicy *policy) {
+  if (policy == NULL) {
+    return 1;
+  }
+  return policy->require_justifications != 0 &&
+         policy->allow_unproved_unchecked == 0 &&
+         policy->waiver_budget < 0 && policy->waiver_id_count == 0;
+}
+
+static void audit_emit_policy_json(const LangAuditPolicy *policy) {
+  int require = 1;
+  int allow = 0;
+  long budget = -1;
+  size_t nids = 0;
+  char *const *ids = NULL;
+  if (policy != NULL) {
+    require = policy->require_justifications != 0;
+    allow = policy->allow_unproved_unchecked != 0;
+    budget = policy->waiver_budget;
+    nids = policy->waiver_id_count;
+    ids = policy->waiver_ids;
+  }
+  fputs(",\"policy\":{\"require_justifications\":", stdout);
+  fputs(require ? "true" : "false", stdout);
+  fputs(",\"allow_unproved_unchecked\":", stdout);
+  fputs(allow ? "true" : "false", stdout);
+  fprintf(stdout, ",\"waiver_budget\":%ld,\"waiver_ids\":[",
+          budget);
+  for (size_t i = 0; i < nids; i++) {
+    if (i > 0) {
+      fputc(',', stdout);
+    }
+    audit_json_string(stdout, ids[i]);
+  }
+  fputs("],\"non_default\":", stdout);
+  fputs(audit_policy_is_default(policy) ? "false" : "true", stdout);
+  fputc('}', stdout);
+}
+
 static void audit_emit_json(const AuditReport *report, int ok) {
   size_t n_unchecked = 0;
   size_t n_extern = 0;
@@ -1269,6 +1432,7 @@ static void audit_emit_json(const AuditReport *report, int ok) {
   }
   fputs("{\"schema_version\":1,\"command\":\"audit\",\"ok\":", stdout);
   fputs(ok ? "true" : "false", stdout);
+  audit_emit_policy_json(report->policy);
   fputs(",\"sites\":[", stdout);
   for (size_t i = 0; i < report->sites.count; i++) {
     const AuditSite *s = &report->sites.items[i];
@@ -1289,6 +1453,21 @@ static void audit_emit_json(const AuditReport *report, int ok) {
           "\"waivers\":%lu}",
           (unsigned long)n_unchecked, (unsigned long)n_extern,
           (unsigned long)n_raw, (unsigned long)n_waivers);
+  if (report->violations.count > 0) {
+    fputs(",\"policy_violations\":[", stdout);
+    for (size_t i = 0; i < report->violations.count; i++) {
+      const AuditViolation *v = &report->violations.items[i];
+      if (i > 0) {
+        fputc(',', stdout);
+      }
+      fputs("{\"rule\":", stdout);
+      audit_json_string(stdout, v->rule);
+      fputs(",\"message\":", stdout);
+      audit_json_string(stdout, v->message);
+      fputc('}', stdout);
+    }
+    fputc(']', stdout);
+  }
   if (report->errors.count > 0) {
     fputs(",\"diagnostics\":[", stdout);
     for (size_t i = 0; i < report->errors.count; i++) {
@@ -1336,6 +1515,22 @@ static void audit_emit_human(const AuditReport *report, int ok) {
             (unsigned long)s->column, audit_kind_name(s->kind),
             s->detail != NULL ? s->detail : "");
   }
+  if (!audit_policy_is_default(report->policy)) {
+    const LangAuditPolicy *p = report->policy;
+    fprintf(stderr,
+            "audit: policy: require_justifications=%s "
+            "allow_unproved_unchecked=%s waiver_budget=%ld waiver_ids=%lu "
+            "(non-default)\n",
+            p->require_justifications ? "true" : "false",
+            p->allow_unproved_unchecked ? "true" : "false", p->waiver_budget,
+            (unsigned long)p->waiver_id_count);
+  }
+  for (size_t i = 0; i < report->violations.count; i++) {
+    const AuditViolation *v = &report->violations.items[i];
+    fprintf(stderr, "audit: policy violation [%s]: %s\n",
+            v->rule != NULL ? v->rule : "",
+            v->message != NULL ? v->message : "");
+  }
   fprintf(stderr,
           "audit: unchecked=%lu extern=%lu raw_ptr=%lu waivers=%lu (%s)\n",
           (unsigned long)n_unchecked, (unsigned long)n_extern,
@@ -1343,17 +1538,404 @@ static void audit_emit_human(const AuditReport *report, int ok) {
           ok ? "ok" : "failed");
 }
 
+/* ---- audit policy config ----------------------------------------------- */
+
+static void audit_set_err(char *err, size_t cap, const char *fmt, ...) {
+  if (err == NULL || cap == 0) {
+    return;
+  }
+  va_list ap;
+  va_start(ap, fmt);
+  (void)vsnprintf(err, cap, fmt, ap);
+  va_end(ap);
+}
+
+void lang_audit_policy_init(LangAuditPolicy *policy) {
+  if (policy == NULL) {
+    return;
+  }
+  memset(policy, 0, sizeof(*policy));
+  policy->require_justifications = 1;
+  policy->allow_unproved_unchecked = 0;
+  policy->waiver_budget = -1;
+}
+
+void lang_audit_policy_free(LangAuditPolicy *policy) {
+  if (policy == NULL) {
+    return;
+  }
+  if (policy->waiver_ids != NULL) {
+    for (size_t i = 0; i < policy->waiver_id_count; i++) {
+      free(policy->waiver_ids[i]);
+    }
+    free(policy->waiver_ids);
+  }
+  lang_audit_policy_init(policy);
+}
+
+static void audit_policy_clear_waiver_ids(LangAuditPolicy *policy) {
+  if (policy->waiver_ids != NULL) {
+    for (size_t i = 0; i < policy->waiver_id_count; i++) {
+      free(policy->waiver_ids[i]);
+    }
+    free(policy->waiver_ids);
+  }
+  policy->waiver_ids = NULL;
+  policy->waiver_id_count = 0;
+  policy->waiver_id_cap = 0;
+}
+
+int lang_audit_policy_add_waiver_id(LangAuditPolicy *policy, const char *id) {
+  if (policy == NULL || id == NULL || id[0] == '\0') {
+    return -1;
+  }
+  if (policy->waiver_id_count == policy->waiver_id_cap) {
+    size_t cap = policy->waiver_id_cap == 0 ? 4u : policy->waiver_id_cap * 2u;
+    if (cap < policy->waiver_id_cap) {
+      return -1;
+    }
+    char **grown =
+        (char **)realloc(policy->waiver_ids, cap * sizeof(*grown));
+    if (grown == NULL) {
+      return -1;
+    }
+    policy->waiver_ids = grown;
+    policy->waiver_id_cap = cap;
+  }
+  char *copy = audit_strdup_n(id, strlen(id));
+  if (copy == NULL) {
+    return -1;
+  }
+  policy->waiver_ids[policy->waiver_id_count++] = copy;
+  return 0;
+}
+
+static char *audit_trim_inplace(char *s) {
+  while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') {
+    s++;
+  }
+  size_t n = strlen(s);
+  while (n > 0 && (s[n - 1u] == ' ' || s[n - 1u] == '\t' ||
+                   s[n - 1u] == '\r' || s[n - 1u] == '\n')) {
+    s[--n] = '\0';
+  }
+  return s;
+}
+
+static void audit_strip_line_comment(char *line) {
+  int in_str = 0;
+  int esc = 0;
+  for (char *p = line; *p != '\0'; p++) {
+    char c = *p;
+    if (in_str) {
+      if (esc) {
+        esc = 0;
+      } else if (c == '\\') {
+        esc = 1;
+      } else if (c == '"') {
+        in_str = 0;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_str = 1;
+    } else if (c == '#') {
+      *p = '\0';
+      break;
+    }
+  }
+}
+
+static int audit_parse_bool_value(const char *value, int *out) {
+  if (strcmp(value, "true") == 0) {
+    *out = 1;
+    return 0;
+  }
+  if (strcmp(value, "false") == 0) {
+    *out = 0;
+    return 0;
+  }
+  return -1;
+}
+
+static int audit_parse_budget_value(const char *value, long *out) {
+  if (value[0] == '\0') {
+    return -1;
+  }
+  errno = 0;
+  char *end = NULL;
+  long v = strtol(value, &end, 10);
+  if (errno != 0 || end == value || *end != '\0') {
+    return -1;
+  }
+  if (v < -1) {
+    return -1;
+  }
+  *out = v;
+  return 0;
+}
+
+static int audit_parse_waiver_ids(LangAuditPolicy *policy, const char *value,
+                                  const char *path, size_t lineno,
+                                  char *errbuf, size_t errcap) {
+  const char *p = value;
+  while (*p == ' ' || *p == '\t') {
+    p++;
+  }
+  if (*p != '[') {
+    audit_set_err(errbuf, errcap, "%s:%lu: expected '[' for waiver_ids", path,
+                  (unsigned long)lineno);
+    return -2;
+  }
+  p++;
+  audit_policy_clear_waiver_ids(policy);
+  while (*p == ' ' || *p == '\t') {
+    p++;
+  }
+  if (*p == ']') {
+    p++;
+  } else {
+    for (;;) {
+      while (*p == ' ' || *p == '\t') {
+        p++;
+      }
+      if (*p != '"') {
+        audit_set_err(errbuf, errcap,
+                      "%s:%lu: expected quoted string in waiver_ids", path,
+                      (unsigned long)lineno);
+        return -2;
+      }
+      p++;
+      char id[256];
+      size_t id_len = 0;
+      int closed = 0;
+      while (*p != '\0') {
+        char c = *p;
+        if (c == '"') {
+          p++;
+          closed = 1;
+          break;
+        }
+        if (c == '\\') {
+          p++;
+          if (*p == '\0') {
+            break;
+          }
+          char esc = *p;
+          if (esc != '\\' && esc != '"') {
+            audit_set_err(errbuf, errcap,
+                          "%s:%lu: unsupported escape in waiver_ids", path,
+                          (unsigned long)lineno);
+            return -2;
+          }
+          c = esc;
+        }
+        if (id_len + 1u >= sizeof(id)) {
+          audit_set_err(errbuf, errcap,
+                        "%s:%lu: waiver id too long", path,
+                        (unsigned long)lineno);
+          return -2;
+        }
+        id[id_len++] = c;
+        p++;
+      }
+      if (!closed) {
+        audit_set_err(errbuf, errcap,
+                      "%s:%lu: unterminated string in waiver_ids", path,
+                      (unsigned long)lineno);
+        return -2;
+      }
+      id[id_len] = '\0';
+      if (id_len == 0) {
+        audit_set_err(errbuf, errcap, "%s:%lu: empty waiver id", path,
+                      (unsigned long)lineno);
+        return -2;
+      }
+      if (lang_audit_policy_add_waiver_id(policy, id) != 0) {
+        audit_set_err(errbuf, errcap, "out of memory");
+        return -1;
+      }
+      while (*p == ' ' || *p == '\t') {
+        p++;
+      }
+      if (*p == ',') {
+        p++;
+        while (*p == ' ' || *p == '\t') {
+          p++;
+        }
+        if (*p == ']') {
+          p++;
+          break;
+        }
+        continue;
+      }
+      if (*p == ']') {
+        p++;
+        break;
+      }
+      audit_set_err(errbuf, errcap,
+                    "%s:%lu: expected ',' or ']' in waiver_ids", path,
+                    (unsigned long)lineno);
+      return -2;
+    }
+  }
+  while (*p == ' ' || *p == '\t') {
+    p++;
+  }
+  if (*p != '\0') {
+    audit_set_err(errbuf, errcap, "%s:%lu: trailing text after waiver_ids",
+                  path, (unsigned long)lineno);
+    return -2;
+  }
+  return 0;
+}
+
+int lang_audit_policy_load_file(LangAuditPolicy *policy, const char *path,
+                                char *errbuf, size_t errcap) {
+  if (policy == NULL || path == NULL) {
+    audit_set_err(errbuf, errcap, "invalid policy path");
+    return -1;
+  }
+  char *buf = NULL;
+  size_t len = 0;
+  int rr = audit_read_file(path, &buf, &len);
+  if (rr == -2) {
+    audit_set_err(errbuf, errcap, "%s: file exceeds maximum size", path);
+    return -1;
+  }
+  if (rr != 0) {
+    audit_set_err(errbuf, errcap, "%s: %s", path, strerror(errno));
+    return -1;
+  }
+  (void)len;
+  int rc = 0;
+  size_t lineno = 0;
+  char *p = buf;
+  while (*p != '\0') {
+    char *line = p;
+    while (*p != '\0' && *p != '\n') {
+      p++;
+    }
+    if (*p == '\n') {
+      *p++ = '\0';
+    }
+    lineno++;
+    audit_strip_line_comment(line);
+    line = audit_trim_inplace(line);
+    if (*line == '\0') {
+      continue;
+    }
+    if (*line == '[') {
+      size_t n = strlen(line);
+      if (n < 2u || line[n - 1u] != ']') {
+        audit_set_err(errbuf, errcap, "%s:%lu: malformed section header", path,
+                      (unsigned long)lineno);
+        rc = -2;
+        break;
+      }
+      line[n - 1u] = '\0';
+      char *section = audit_trim_inplace(line + 1);
+      if (strcmp(section, "audit") != 0) {
+        audit_set_err(errbuf, errcap, "%s:%lu: unknown section '[%s]'", path,
+                      (unsigned long)lineno, section);
+        rc = -2;
+        break;
+      }
+      continue;
+    }
+    char *eq = strchr(line, '=');
+    if (eq == NULL) {
+      audit_set_err(errbuf, errcap, "%s:%lu: expected 'key = value'", path,
+                    (unsigned long)lineno);
+      rc = -2;
+      break;
+    }
+    *eq = '\0';
+    char *key = audit_trim_inplace(line);
+    char *value = audit_trim_inplace(eq + 1);
+    if (*key == '\0' || *value == '\0') {
+      audit_set_err(errbuf, errcap, "%s:%lu: empty key or value", path,
+                    (unsigned long)lineno);
+      rc = -2;
+      break;
+    }
+    if (strcmp(key, "require_justifications") == 0) {
+      int v = 0;
+      if (audit_parse_bool_value(value, &v) != 0) {
+        audit_set_err(errbuf, errcap,
+                      "%s:%lu: expected true or false for %s", path,
+                      (unsigned long)lineno, key);
+        rc = -2;
+        break;
+      }
+      policy->require_justifications = v;
+    } else if (strcmp(key, "allow_unproved_unchecked") == 0) {
+      int v = 0;
+      if (audit_parse_bool_value(value, &v) != 0) {
+        audit_set_err(errbuf, errcap,
+                      "%s:%lu: expected true or false for %s", path,
+                      (unsigned long)lineno, key);
+        rc = -2;
+        break;
+      }
+      policy->allow_unproved_unchecked = v;
+    } else if (strcmp(key, "waiver_budget") == 0) {
+      long v = -1;
+      if (audit_parse_budget_value(value, &v) != 0) {
+        audit_set_err(errbuf, errcap,
+                      "%s:%lu: expected integer >= 0 or -1 for %s", path,
+                      (unsigned long)lineno, key);
+        rc = -2;
+        break;
+      }
+      policy->waiver_budget = v;
+    } else if (strcmp(key, "waiver_ids") == 0) {
+      rc = audit_parse_waiver_ids(policy, value, path, lineno, errbuf, errcap);
+      if (rc != 0) {
+        break;
+      }
+    } else {
+      audit_set_err(errbuf, errcap, "%s:%lu: unknown key '%s'", path,
+                    (unsigned long)lineno, key);
+      rc = -2;
+      break;
+    }
+  }
+  free(buf);
+  return rc;
+}
+
+int lang_audit_policy_load_default(LangAuditPolicy *policy, char *errbuf,
+                                   size_t errcap) {
+  const char *path = ".langaudit.toml";
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    if (errno == ENOENT) {
+      return 0;
+    }
+    audit_set_err(errbuf, errcap, "%s: %s", path, strerror(errno));
+    return -1;
+  }
+  return lang_audit_policy_load_file(policy, path, errbuf, errcap);
+}
+
 /* ---- public API -------------------------------------------------------- */
 
-int lang_audit_file(const char *path, int json) {
+int lang_audit_file_with_policy(const char *path, int json,
+                                const LangAuditPolicy *policy) {
   if (path == NULL) {
     fprintf(stderr, "lang: error: missing input path for 'audit'\n");
     return 2;
   }
+  LangAuditPolicy default_policy;
+  lang_audit_policy_init(&default_policy);
+  const LangAuditPolicy *effective =
+      policy != NULL ? policy : &default_policy;
   struct stat st;
   if (stat(path, &st) != 0) {
     fprintf(stderr, "lang: error: cannot access '%s': %s\n", path,
             strerror(errno));
+    lang_audit_policy_free(&default_policy);
     return 2;
   }
   PathList paths;
@@ -1363,6 +1945,7 @@ int lang_audit_file(const char *path, int json) {
       fprintf(stderr, "lang: error: cannot scan directory '%s': %s\n", path,
               strerror(errno));
       pathlist_free(&paths);
+      lang_audit_policy_free(&default_policy);
       return 2;
     }
     qsort(paths.items, paths.count, sizeof(paths.items[0]), audit_path_cmp);
@@ -1371,16 +1954,19 @@ int lang_audit_file(const char *path, int json) {
     if (paths.oom) {
       fprintf(stderr, "lang: error: out of memory\n");
       pathlist_free(&paths);
+      lang_audit_policy_free(&default_policy);
       return 2;
     }
   } else {
     fprintf(stderr, "lang: error: '%s' is not a regular file or directory\n",
             path);
+    lang_audit_policy_free(&default_policy);
     return 2;
   }
 
   AuditReport report;
   memset(&report, 0, sizeof(report));
+  report.policy = effective;
   int io_error = 0;
   for (size_t i = 0; i < paths.count; i++) {
     const char *file = paths.items[i];
@@ -1404,7 +1990,7 @@ int lang_audit_file(const char *path, int json) {
     }
     (void)audit_scan_source(src, len, file, json, &report);
     free(src);
-    if (report.sites.oom || report.errors.oom) {
+    if (report.sites.oom || report.errors.oom || report.violations.oom) {
       fprintf(stderr, "lang: error: out of memory\n");
       break;
     }
@@ -1414,22 +2000,68 @@ int lang_audit_file(const char *path, int json) {
     qsort(report.sites.items, report.sites.count,
           sizeof(report.sites.items[0]), audit_site_cmp);
   }
-  int ok = !io_error && report.unjustified == 0 &&
-           report.malformed_waivers == 0 && report.errors.count == 0 &&
-           !report.sites.oom && !report.errors.oom;
+
+  size_t n_waivers = 0;
+  for (size_t i = 0; i < report.sites.count; i++) {
+    if (report.sites.items[i].kind == AUDIT_KIND_WAIVER) {
+      n_waivers++;
+    }
+  }
+  if (effective->waiver_budget >= 0 &&
+      (unsigned long)n_waivers > (unsigned long)effective->waiver_budget) {
+    char msg[160];
+    (void)snprintf(msg, sizeof(msg),
+                   "waiver count %lu exceeds budget %ld",
+                   (unsigned long)n_waivers, effective->waiver_budget);
+    audit_violation_add(&report.violations, "waiver_budget", msg);
+  }
+  int unproved_denied = report.unjustified > 0 &&
+                        effective->require_justifications != 0 &&
+                        effective->allow_unproved_unchecked == 0;
+  if (unproved_denied) {
+    char msg[160];
+    (void)snprintf(msg, sizeof(msg),
+                   "%lu unchecked block(s) lack justification",
+                   (unsigned long)report.unjustified);
+    audit_violation_add(&report.violations, "require_justifications", msg);
+  }
+  if (report.violations.oom) {
+    fprintf(stderr, "lang: error: out of memory\n");
+  }
+  int ok = !io_error && !unproved_denied && report.malformed_waivers == 0 &&
+           report.errors.count == 0 && report.violations.count == 0 &&
+           !report.sites.oom && !report.errors.oom && !report.violations.oom;
   if (json) {
     audit_emit_json(&report, ok);
   } else {
     audit_emit_human(&report, ok);
   }
   int rc;
-  if (io_error || report.sites.oom || report.errors.oom) {
+  if (io_error || report.sites.oom || report.errors.oom ||
+      report.violations.oom) {
     rc = 2;
   } else {
     rc = ok ? 0 : 1;
   }
   audit_sites_free(&report.sites);
   audit_errors_free(&report.errors);
+  audit_violations_free(&report.violations);
   pathlist_free(&paths);
+  lang_audit_policy_free(&default_policy);
+  return rc;
+}
+
+int lang_audit_file(const char *path, int json) {
+  LangAuditPolicy policy;
+  lang_audit_policy_init(&policy);
+  char errbuf[256];
+  errbuf[0] = '\0';
+  if (lang_audit_policy_load_default(&policy, errbuf, sizeof(errbuf)) != 0) {
+    fprintf(stderr, "lang: error: audit config: %s\n", errbuf);
+    lang_audit_policy_free(&policy);
+    return 2;
+  }
+  int rc = lang_audit_file_with_policy(path, json, &policy);
+  lang_audit_policy_free(&policy);
   return rc;
 }

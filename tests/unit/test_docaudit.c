@@ -895,6 +895,256 @@ static void test_audit(void) {
   }
 }
 
+static void test_audit_policy(void) {
+  char path[512];
+  Cap cap;
+  char *json = NULL;
+  int rc = 0;
+  LangAuditPolicy policy;
+  lang_audit_policy_init(&policy);
+  CHECK(policy.require_justifications == 1);
+  CHECK(policy.allow_unproved_unchecked == 0);
+  CHECK(policy.waiver_budget == -1);
+  CHECK(policy.waiver_id_count == 0);
+
+  /* allow_unproved_unchecked permits unjustified unchecked blocks and is
+   * reported as non-default in JSON. */
+  policy.allow_unproved_unchecked = 1;
+  fixture_path(path, sizeof(path), "audit_unjustified.lore");
+  CHECK(cap_begin(&cap, STDOUT_FILENO));
+  rc = lang_audit_file_with_policy(path, 1, &policy);
+  json = cap_end(&cap);
+  CHECK(rc == 0);
+  CHECK(json != NULL);
+  if (json != NULL) {
+    CHECK(strstr(json, "\"ok\":true") != NULL);
+    CHECK(strstr(json, "\"allow_unproved_unchecked\":true") != NULL);
+    CHECK(strstr(json, "\"non_default\":true") != NULL);
+    CHECK(strstr(json, "\"detail\":\"unjustified\"") != NULL);
+    CHECK(strstr(json, "policy_violations") == NULL);
+  }
+  free(json);
+  lang_audit_policy_free(&policy);
+
+  /* Disabling require_justifications also permits unproved blocks. */
+  lang_audit_policy_init(&policy);
+  policy.require_justifications = 0;
+  CHECK(cap_begin(&cap, STDOUT_FILENO));
+  rc = lang_audit_file_with_policy(path, 1, &policy);
+  json = cap_end(&cap);
+  CHECK(rc == 0);
+  CHECK(json != NULL);
+  if (json != NULL) {
+    CHECK(strstr(json, "\"ok\":true") != NULL);
+    CHECK(strstr(json, "\"require_justifications\":false") != NULL);
+    CHECK(strstr(json, "\"non_default\":true") != NULL);
+  }
+  free(json);
+  lang_audit_policy_free(&policy);
+
+  /* Waiver budget is enforced against summary.waivers. */
+  fixture_path(path, sizeof(path), "audit_justified.lore");
+  lang_audit_policy_init(&policy);
+  policy.waiver_budget = 3;
+  CHECK(cap_begin(&cap, STDOUT_FILENO));
+  rc = lang_audit_file_with_policy(path, 1, &policy);
+  json = cap_end(&cap);
+  CHECK(rc == 1);
+  CHECK(json != NULL);
+  if (json != NULL) {
+    CHECK(strstr(json, "\"ok\":false") != NULL);
+    CHECK(strstr(json, "\"waiver_budget\":3") != NULL);
+    CHECK(strstr(json, "\"rule\":\"waiver_budget\"") != NULL);
+    CHECK(strstr(json, "waiver count 4 exceeds budget 3") != NULL);
+  }
+  free(json);
+  lang_audit_policy_free(&policy);
+
+  lang_audit_policy_init(&policy);
+  policy.waiver_budget = 4;
+  CHECK(cap_begin(&cap, STDOUT_FILENO));
+  rc = lang_audit_file_with_policy(path, 1, &policy);
+  json = cap_end(&cap);
+  CHECK(rc == 0);
+  CHECK(json != NULL && strstr(json, "\"ok\":true") != NULL);
+  free(json);
+
+  /* Waiver ID allowlist restricts source `// waiver: <id>` directives. */
+  CHECK(lang_audit_policy_add_waiver_id(&policy, "UNCHK-1") == 0);
+  CHECK(lang_audit_policy_add_waiver_id(&policy, "UNCHK-2") == 0);
+  CHECK(cap_begin(&cap, STDOUT_FILENO));
+  rc = lang_audit_file_with_policy(path, 1, &policy);
+  json = cap_end(&cap);
+  CHECK(rc == 0);
+  CHECK(json != NULL && strstr(json, "\"ok\":true") != NULL);
+  free(json);
+  lang_audit_policy_free(&policy);
+
+  lang_audit_policy_init(&policy);
+  CHECK(lang_audit_policy_add_waiver_id(&policy, "UNCHK-1") == 0);
+  CHECK(cap_begin(&cap, STDOUT_FILENO));
+  rc = lang_audit_file_with_policy(path, 1, &policy);
+  json = cap_end(&cap);
+  CHECK(rc == 1);
+  CHECK(json != NULL);
+  if (json != NULL) {
+    CHECK(strstr(json, "\"ok\":false") != NULL);
+    CHECK(strstr(json, "\"rule\":\"waiver_id\"") != NULL);
+    CHECK(strstr(json, "UNCHK-2") != NULL);
+    CHECK(strstr(json, "not allowed by policy") != NULL);
+  }
+  free(json);
+  lang_audit_policy_free(&policy);
+
+  /* Deterministic config file parsing and application. */
+  const char *cfg =
+      "# audit policy\n"
+      "[audit]\n"
+      "require_justifications = false\n"
+      "allow_unproved_unchecked = true\n"
+      "waiver_budget = 4\n"
+      "waiver_ids = [\"UNCHK-1\", \"UNCHK-2\"]\n";
+  char *cfg_path = make_temp_from(cfg, strlen(cfg));
+  CHECK(cfg_path != NULL);
+  if (cfg_path != NULL) {
+    lang_audit_policy_init(&policy);
+    char err[256];
+    err[0] = '\0';
+    CHECK(lang_audit_policy_load_file(&policy, cfg_path, err, sizeof(err)) ==
+          0);
+    CHECK(policy.require_justifications == 0);
+    CHECK(policy.allow_unproved_unchecked == 1);
+    CHECK(policy.waiver_budget == 4);
+    CHECK(policy.waiver_id_count == 2);
+    CHECK(policy.waiver_id_count == 2 &&
+          strcmp(policy.waiver_ids[0], "UNCHK-1") == 0 &&
+          strcmp(policy.waiver_ids[1], "UNCHK-2") == 0);
+
+    fixture_path(path, sizeof(path), "audit_unjustified.lore");
+    CHECK(cap_begin(&cap, STDOUT_FILENO));
+    rc = lang_audit_file_with_policy(path, 1, &policy);
+    json = cap_end(&cap);
+    CHECK(rc == 0);
+    CHECK(json != NULL && strstr(json, "\"ok\":true") != NULL);
+    free(json);
+
+    fixture_path(path, sizeof(path), "audit_justified.lore");
+    CHECK(cap_begin(&cap, STDOUT_FILENO));
+    rc = lang_audit_file_with_policy(path, 1, &policy);
+    json = cap_end(&cap);
+    CHECK(rc == 0);
+    CHECK(json != NULL && strstr(json, "\"ok\":true") != NULL);
+    free(json);
+    lang_audit_policy_free(&policy);
+    unlink(cfg_path);
+    free(cfg_path);
+  }
+
+  /* Malformed config fails deterministically with a diagnostic. */
+  const char *bad_cfg = "allow_unproved_unchecked = maybe\n";
+  char *bad_path = make_temp_from(bad_cfg, strlen(bad_cfg));
+  CHECK(bad_path != NULL);
+  if (bad_path != NULL) {
+    lang_audit_policy_init(&policy);
+    char err[256];
+    err[0] = '\0';
+    CHECK(lang_audit_policy_load_file(&policy, bad_path, err, sizeof(err)) ==
+          -2);
+    CHECK(err[0] != '\0');
+    lang_audit_policy_free(&policy);
+    unlink(bad_path);
+    free(bad_path);
+  }
+  const char *unknown_cfg = "strict_mode = true\n";
+  char *unknown_path = make_temp_from(unknown_cfg, strlen(unknown_cfg));
+  CHECK(unknown_path != NULL);
+  if (unknown_path != NULL) {
+    lang_audit_policy_init(&policy);
+    char err[256];
+    err[0] = '\0';
+    CHECK(lang_audit_policy_load_file(&policy, unknown_path, err,
+                                      sizeof(err)) == -2);
+    CHECK(strstr(err, "unknown key") != NULL);
+    lang_audit_policy_free(&policy);
+    unlink(unknown_path);
+    free(unknown_path);
+  }
+}
+
+static void test_audit_raw_ptr_heuristics(void) {
+  Cap cap;
+  char *json = NULL;
+  LangAuditPolicy policy;
+  lang_audit_policy_init(&policy);
+
+  const char *src =
+      "type NodePtr = *Node;\n"
+      "struct Holder {\n"
+      "    next: *Node,\n"
+      "}\n"
+      "fn takes(p: *i32, q: *mut Node,\n"
+      "         cb: fn(*i32, *mut Node) -> *Node) -> *Node {\n"
+      "    i32 a = 1 * 2;\n"
+      "    i32 b = *p;\n"
+      "    i32 c = *Ptr;\n"
+      "    i32 d = **Ptr;\n"
+      "    i32 e = (a) * Ptr;\n"
+      "    call(*Ptr);\n"
+      "    return *Ptr;\n"
+      "}\n";
+  char *tmp = make_temp_from(src, strlen(src));
+  CHECK(tmp != NULL);
+  if (tmp != NULL) {
+    CHECK(cap_begin(&cap, STDOUT_FILENO));
+    int rc = lang_audit_file_with_policy(tmp, 1, &policy);
+    json = cap_end(&cap);
+    CHECK(rc == 0);
+    CHECK(json != NULL);
+    if (json != NULL) {
+      /* 8 genuine raw pointer types in type positions; no deref/mul hits. */
+      CHECK(strstr(json, "\"summary\":{\"unchecked\":0,\"extern\":0,"
+                         "\"raw_ptr\":8,\"waivers\":0}") != NULL);
+      CHECK(count_substr(json, "\"kind\":\"raw_ptr\"") == 8);
+      CHECK(strstr(json, "\"detail\":\"*mut Node\"") != NULL);
+      CHECK(strstr(json, "\"detail\":\"*Node\"") != NULL);
+      CHECK(strstr(json, "**Ptr") == NULL);
+      CHECK(strstr(json, "*Ptr") == NULL);
+    }
+    free(json);
+    unlink(tmp);
+    free(tmp);
+  }
+
+  const char *chain =
+      "fn chains(p: **Node, q: **mut i32) -> *fn(i32) -> i32;\n"
+      "fn generic(b: buf[*Node]) -> i32 {\n"
+      "    i32 x = arr[*Ptr];\n"
+      "    return x;\n"
+      "}\n";
+  tmp = make_temp_from(chain, strlen(chain));
+  CHECK(tmp != NULL);
+  if (tmp != NULL) {
+    CHECK(cap_begin(&cap, STDOUT_FILENO));
+    int rc = lang_audit_file_with_policy(tmp, 1, &policy);
+    json = cap_end(&cap);
+    CHECK(rc == 0);
+    CHECK(json != NULL);
+    if (json != NULL) {
+      /* **Node, **mut i32, *fn, and buf[*Node] count; arr[*Ptr] does not. */
+      CHECK(strstr(json, "\"summary\":{\"unchecked\":0,\"extern\":0,"
+                         "\"raw_ptr\":4,\"waivers\":0}") != NULL);
+      CHECK(strstr(json, "\"detail\":\"**Node\"") != NULL);
+      CHECK(strstr(json, "\"detail\":\"**mut i32\"") != NULL);
+      CHECK(strstr(json, "\"detail\":\"*fn\"") != NULL);
+      CHECK(strstr(json, "*Ptr") == NULL);
+    }
+    free(json);
+    unlink(tmp);
+    free(tmp);
+  }
+  lang_audit_policy_free(&policy);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     g_fixture_dir = argv[1];
@@ -904,6 +1154,8 @@ int main(int argc, char **argv) {
   test_doc_reference_tree();
   test_doc_tests();
   test_audit();
+  test_audit_policy();
+  test_audit_raw_ptr_heuristics();
   printf("doc/audit tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -20,6 +20,7 @@
 #include "verify/verify.h"
 #include "vm/vm.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,7 +69,9 @@ static void print_help(FILE *out) {
           "                                   package manager (path deps)\n"
           "  lsp [--stdio]                    JSON-RPC language server\n"
           "  doc [--check] [--json] [--test] [--out DIR] <path>\n"
-          "  audit [--json] <path>            scan unchecked/extern/raw-ptr sites\n"
+          "  audit [--json] [--config FILE] [--waiver-budget N] [--waiver-id ID]\n"
+          "        [--allow-unproved-unchecked] <path>\n"
+          "                                   scan unchecked/extern/raw-ptr sites\n"
           "  bench [options]                  compile-scale gate (delegates)\n"
           "  test [--json] [paths...]         conformance runner (delegates)\n"
           "  qe-demo [--json]                 query-engine smoke demo\n"
@@ -723,17 +726,55 @@ static int cmd_doc(int argc, char **argv) {
   return lang_doc_file(path, json);
 }
 
+static int parse_audit_budget(const char *value, long *out) {
+  if (value == NULL || value[0] == '\0') {
+    return -1;
+  }
+  errno = 0;
+  char *end = NULL;
+  long v = strtol(value, &end, 10);
+  if (errno != 0 || end == value || *end != '\0' || v < -1) {
+    return -1;
+  }
+  *out = v;
+  return 0;
+}
+
 static int cmd_audit(int argc, char **argv) {
   int json = 0;
+  int no_config = 0;
+  const char *config_path = NULL;
   const char *path = NULL;
   for (int i = 0; i < argc; i++) {
-    if (is_flag(argv[i], "--json")) {
+    const char *a = argv[i];
+    if (is_flag(a, "--json")) {
       json = 1;
-    } else if (argv[i][0] == '-') {
-      fprintf(stderr, "lang: error: unknown option '%s' for audit\n", argv[i]);
+      continue;
+    } else if (strcmp(a, "--no-config") == 0) {
+      no_config = 1;
+    } else if (strcmp(a, "--config") == 0) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "lang: error: --config requires a file for audit\n");
+        return 2;
+      }
+      config_path = argv[++i];
+    } else if (strcmp(a, "--require-justifications") == 0 ||
+               strcmp(a, "--no-require-justifications") == 0 ||
+               strcmp(a, "--allow-unproved-unchecked") == 0 ||
+               strcmp(a, "--no-allow-unproved-unchecked") == 0) {
+      continue;
+    } else if (strcmp(a, "--waiver-budget") == 0 ||
+               strcmp(a, "--waiver-id") == 0) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "lang: error: %s requires a value for audit\n", a);
+        return 2;
+      }
+      i++;
+    } else if (a[0] == '-') {
+      fprintf(stderr, "lang: error: unknown option '%s' for audit\n", a);
       return 2;
     } else if (!path) {
-      path = argv[i];
+      path = a;
     } else {
       fprintf(stderr, "lang: error: audit accepts one path\n");
       return 2;
@@ -743,7 +784,63 @@ static int cmd_audit(int argc, char **argv) {
     fprintf(stderr, "lang: error: missing input path for 'audit'\n");
     return 2;
   }
-  return lang_audit_file(path, json);
+  if (config_path != NULL && no_config) {
+    fprintf(stderr,
+            "lang: error: --config and --no-config cannot be combined\n");
+    return 2;
+  }
+  LangAuditPolicy policy;
+  lang_audit_policy_init(&policy);
+  char errbuf[256];
+  errbuf[0] = '\0';
+  if (config_path != NULL) {
+    if (lang_audit_policy_load_file(&policy, config_path, errbuf,
+                                    sizeof(errbuf)) != 0) {
+      fprintf(stderr, "lang: error: audit config '%s': %s\n", config_path,
+              errbuf);
+      lang_audit_policy_free(&policy);
+      return 2;
+    }
+  } else if (!no_config) {
+    if (lang_audit_policy_load_default(&policy, errbuf, sizeof(errbuf)) != 0) {
+      fprintf(stderr, "lang: error: audit config: %s\n", errbuf);
+      lang_audit_policy_free(&policy);
+      return 2;
+    }
+  }
+  for (int i = 0; i < argc; i++) {
+    const char *a = argv[i];
+    if (strcmp(a, "--config") == 0) {
+      i++;
+    } else if (strcmp(a, "--waiver-budget") == 0) {
+      long v = -1;
+      if (parse_audit_budget(argv[++i], &v) != 0) {
+        fprintf(stderr,
+                "lang: error: invalid --waiver-budget value '%s' for audit\n",
+                argv[i]);
+        lang_audit_policy_free(&policy);
+        return 2;
+      }
+      policy.waiver_budget = v;
+    } else if (strcmp(a, "--waiver-id") == 0) {
+      if (lang_audit_policy_add_waiver_id(&policy, argv[++i]) != 0) {
+        fprintf(stderr, "lang: error: invalid --waiver-id for audit\n");
+        lang_audit_policy_free(&policy);
+        return 2;
+      }
+    } else if (strcmp(a, "--require-justifications") == 0) {
+      policy.require_justifications = 1;
+    } else if (strcmp(a, "--no-require-justifications") == 0) {
+      policy.require_justifications = 0;
+    } else if (strcmp(a, "--allow-unproved-unchecked") == 0) {
+      policy.allow_unproved_unchecked = 1;
+    } else if (strcmp(a, "--no-allow-unproved-unchecked") == 0) {
+      policy.allow_unproved_unchecked = 0;
+    }
+  }
+  int rc = lang_audit_file_with_policy(path, json, &policy);
+  lang_audit_policy_free(&policy);
+  return rc;
 }
 
 static int cmd_bench(int argc, char **argv) {

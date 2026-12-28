@@ -108,6 +108,26 @@ build/lang audit tests/tools/doc/audit_unjustified.lore >/dev/null 2>&1
 rc_audit=$?
 set -e
 test "$rc_audit" -eq 1
+build/lang audit --json --allow-unproved-unchecked \
+  tests/tools/doc/audit_unjustified.lore | "$PYTHON" -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True, d
+assert d["policy"]["allow_unproved_unchecked"] is True, d
+assert d["policy"]["non_default"] is True, d
+'
+set +e
+build/lang audit --json --waiver-budget 3 \
+  tests/tools/doc/audit_justified.lore > build/audit_budget.json
+rc_audit_budget=$?
+set -e
+test "$rc_audit_budget" -eq 1
+"$PYTHON" -c '
+import json
+d = json.load(open("build/audit_budget.json"))
+assert d["ok"] is False, d
+assert any(v["rule"] == "waiver_budget" for v in d["policy_violations"]), d
+'
 # bench delegate (quick compile-scale gate)
 build/lang bench --quick --workdir build/gate-scale --json build/gate-scale.json >/dev/null
 "$PYTHON" -c '
