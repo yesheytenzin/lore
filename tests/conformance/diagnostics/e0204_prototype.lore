@@ -1,7 +1,0 @@
-// test: e0204_prototype
-// expect-error: E0204
-// expect-error-span: 5:9-5:10
-i32 main() {
-    i32 f();
-    return 0;
-}

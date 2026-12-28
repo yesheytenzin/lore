@@ -1,6 +1,0 @@
-// test: formatted interpolation can exceed 65535 bytes
-// expect: 65536
-i32 main() {
-    print_i64(str_len($"{1:65535}{2}")); print_nl();
-    return 0;
-}

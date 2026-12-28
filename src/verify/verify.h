@@ -1,97 +1,83 @@
-#ifndef LORE_VERIFY_VERIFY_H
-#define LORE_VERIFY_VERIFY_H
+#ifndef LANG_VERIFY_VERIFY_H
+#define LANG_VERIFY_VERIFY_H
 
-#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
-#include "ast/ast.h"
-#include "common/source.h"
-#include "ir/bytecode.h"
+/* Contract / refinement verifier (`lang verify`) for the Lang scaffold.
+ *
+ * Obligations are collected from:
+ *   - function `requires`, `ensures`, `invariant`, `decreases` clauses
+ *     (structured LangContractClause nodes in the AST);
+ *   - `type T = Base where pred;` refinement predicates. The frontend parser
+ *     parses and then discards the predicate expression, so the predicate
+ *     source text is recovered from the item span using the lexer and parsed
+ *     by a small dedicated expression parser inside the verifier.
+ *
+ * Statuses:
+ *   proved           - the interval/abstract analysis shows the clause always
+ *                      holds (requires: holds for every input; ensures: holds
+ *                      on every return path; refinement: tautology over Base).
+ *   runtime-checked  - well-formed, undecided; a runtime check is available
+ *                      in debug/test builds and kept.
+ *   unproved         - the clause could not be analysed (unsupported/malformed
+ *                      predicate, unsupported contract form) or policy could
+ *                      not discharge it. Counted as a failure.
+ *   failed           - the analysis definitely shows a violation (for example
+ *                      `requires 1 == 2`, or an `ensures` known false on a
+ *                      return path). Counted as a failure.
+ *   waived           - a matching obligation ID was listed in the JSON waiver
+ *                      file passed as waivers_path (map id -> reason string).
+ *                      Waived obligations are not counted as failures.
+ *
+ * Exit/return codes: 0 when there are no failed/unproved obligations (all
+ * proved, runtime-checked or waived), 1 when at least one obligation is
+ * failed/unproved or the source has a lex/parse/sema diagnostic, 2 on
+ * I/O or usage errors (unreadable file, malformed waiver file, etc.).
+ */
 
-typedef enum VerifyStatus {
-    VERIFY_PROVED = 0,
-    VERIFY_FAILED = 1,
-    VERIFY_UNKNOWN = 2,
-    VERIFY_RUNTIME = 3
-} VerifyStatus;
+typedef struct LangVerifyObligation {
+  char id[256];
+  char kind[24];    /* requires | ensures | refinement | invariant | decreases */
+  char status[24];  /* proved | runtime-checked | unproved | failed | waived */
+  char subject[128]; /* function or type name */
+  char file[512];
+  uint32_t line;
+  uint32_t column;
+  char message[256];
+} LangVerifyObligation;
 
-typedef struct VerifyOptions {
-    bool list;
-    bool json;
-    bool emit_lean;
-    bool no_cache;
-    bool allow_runtime;
-    long timeout_ms;
-    const char *solver;      /* NULL or "builtin" = built-in solver */
-    const char *build_dir;   /* default "build/verify" */
-} VerifyOptions;
+typedef struct LangVerifyReport {
+  LangVerifyObligation *obligations;
+  size_t count;
+  size_t proved;
+  size_t runtime_checked;
+  size_t unproved;
+  size_t failed;
+  size_t waived;
+  int ok;
+} LangVerifyReport;
 
-typedef struct VerifyModelEntry {
-    char *name;
-    char *value;
-} VerifyModelEntry;
+/* Verify a source file. `json` prints the schema_version 1 JSON report to
+ * stdout; otherwise a human report goes to stderr. `list` requests the full
+ * obligation table (without it only non-proved entries and the summary are
+ * shown, though JSON always includes every obligation). waivers_path may be
+ * NULL; when set it names a JSON object mapping obligation id to a reason
+ * string. Returns 0/1/2 as documented above. */
+int lang_verify_file(const char *path, int json, int list);
+int lang_verify_file_ex(const char *path, int json, int list,
+                        const char *waivers_path);
+int lang_verify_source(const char *path, const char *src, size_t len, int json,
+                       int list, const char *waivers_path);
 
-typedef struct VerifyObligation {
-    char *id;
-    char *kind;
-    char *func;
-    char *callee;
-    char *file;
-    char *hash;
-    char *note;
-    size_t line;
-    size_t col;
-    VerifyStatus status;
-    long solver_time_ms;
-    const char *solver;
-    VerifyModelEntry *model;
-    size_t nmodel;
-} VerifyObligation;
+/* Collect only, without rendering. On source diagnostics returns 1 and leaves
+ * a zeroed report; on I/O/waiver errors returns 2. Free with
+ * lang_verify_report_free. */
+int lang_verify_collect(const char *path, const char *waivers_path,
+                        LangVerifyReport *out_report);
+int lang_verify_collect_source(const char *path, const char *src, size_t len,
+                               const char *waivers_path,
+                               LangVerifyReport *out_report);
+void lang_verify_report_free(LangVerifyReport *report);
 
-typedef struct VerifyWaiver {
-    char *kind;
-    char *name;
-    char *file;
-    char *justification;
-    size_t line;
-    size_t col;
-    bool justified;
-} VerifyWaiver;
-
-typedef struct VerifyReport {
-    char *source;
-    VerifyObligation *obligations;
-    size_t nobligations;
-    VerifyWaiver *waivers;
-    size_t nwaivers;
-    size_t proved;
-    size_t failed;
-    size_t unknown;
-    size_t runtime;
-    bool waivers_ok;
-    bool ok;
-} VerifyReport;
-
-/* Run contract verification on a semantically checked program. Writes
- * <build_dir>/obligations.json, <build_dir>/waivers.json, and cache entries.
- * Returns 0 when verification succeeds in static mode, 1 otherwise. */
-int verify_run(const Program *prog, const SourceFile *src, const char *path,
-               const VerifyOptions *opts, VerifyReport **out);
-
-void verify_report_free(VerifyReport *report);
-void verify_print_human(const VerifyReport *report, const VerifyOptions *opts);
-void verify_print_json(const VerifyReport *report, const VerifyOptions *opts);
-
-/* Emit a deterministic Lean 4 module summarizing verification obligations,
- * waivers, and decidable count theorems proved by `rfl`. Caller owns
- * *out_data (free()). */
-bool verify_format_lean(const VerifyReport *report, char **out_data,
-                        size_t *out_len, const char **err);
-
-/* Re-check that an extern declaration is justified by the value-only FFI
- * contract (used for waivers.json and unit tests). */
-bool verify_extern_waiver_justified(const Program *prog,
-                                    const FunctionDecl *fn);
-
-
-#endif
+#endif /* LANG_VERIFY_VERIFY_H */

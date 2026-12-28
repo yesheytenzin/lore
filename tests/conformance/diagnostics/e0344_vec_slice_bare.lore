@@ -1,9 +1,0 @@
-// test: Vec slicing requires an explicit borrow
-// expect-error: E0344
-import collections::vec;
-
-i32 main() {
-    Vec[i32] v = vec_new[i32]();
-    &[i32] s = v[..];
-    return 0;
-}

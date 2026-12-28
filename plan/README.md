@@ -30,12 +30,12 @@ must trace to a committed receipt in `benchmarks/`.
 | [`08-roadmap.md`](08-roadmap.md) | Phased execution plan with deliverables, durations, exit gates, and staffing assumptions. |
 | [`09-risks.md`](09-risks.md) | Risks and mitigations, conflicts between goals, explicit non-promises, open decisions. |
 
-## Runnable scaffold
+## Implementation
 
-[`../lang/`](../lang/README.md) contains the concrete skeleton: spec/budget/
-diagnostic/feature files, grammar draft, deterministic scale-corpus generator,
-benchmark receipt harness, query-engine prototype with unit tests, spec-check
-validator, and `make gate`.
+[`README.md`](../README.md) documents the implemented compiler and tooling at
+the repository root: spec/budget/diagnostic/feature files, grammar draft,
+deterministic scale-corpus generator, benchmark receipt harness, query-engine
+prototype with unit tests, spec-check validator, and `make gate`.
 
 ## One-page summary
 

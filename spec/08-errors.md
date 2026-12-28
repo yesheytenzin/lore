@@ -1,315 +1,178 @@
-# Lore M5 — Errors, Diagnostics, Traps, and Exit Codes
+# 08 — Errors, Diagnostics, Traps, and Exit Status
 
-This section is normative. The registry of every diagnostic and trap code is
-`spec/diagnostics.md` (numbered `§09`).
+Normative keywords follow RFC 2119. `spec/diagnostics.md` is the single
+registry of emitted codes (`E####`, `R####`, `W####`); this file defines
+rendering, process behavior, JSON shape, determinism, and robustness rules.
+A code MUST NOT be emitted until registered in `diagnostics.md` with at
+least one conformance test (`spec-check` enforces this).
 
-## §08.1 Compilation phases and reporting order
+## §08.1 Diagnostic model
 
-For `lore check`, `lore run`, and `lore build`, compilation runs in this
-order:
+- Diagnostics have: a stable code (`E####` compile error, `R####` runtime
+  trap, `W####` lint warning), a severity (`error`, `warning`, `note`), a
+  primary span (file, byte range, line, column), zero or more secondary
+  spans/labels, a message, and optional structured fix suggestions.
+- Every diagnostic MUST carry a source span unless it is a phase/tool error
+  with no source location (e.g. usage error); spans use byte offsets plus
+  line/column from `§01.1`.
+- Message wording is normative and covered by golden fixtures; the code and
+  span are the machine contract, the rendered message is the human contract.
+  Messages MUST be actionable: name the offending identifier/type and
+  suggest a fix when one is known and tested.
+- Ownership/borrow errors MUST include dual spans (borrow creation and
+  conflicting use/escape) plus an origin note where applicable (`§07.3`).
+- Warnings (`W####`) do not change exit status by default; `--deny-warnings`
+  promotes them to failure (usage/tooling flag, `tooling.md` §17).
+- One diagnostic per phase/invocation by default (the first error in fixed
+  phase/span order); `--max-errors N` collects up to a bounded number and
+  always remains deterministic. Error recovery MUST NOT emit bogus cascading
+  semantic errors from a syntax error.
 
-1. **Driver:** check CLI arguments and file extension, read the file (CLI usage
-   errors exit 2, §08.4); check file-size limit (`E0205` at 1:1).
-2. **Lex:** lex the entire file. On the first lexical error (`E01xx`), emit it
-   and stop with exit 1.
-3. **Parse:** parse the token stream. On the first syntax error (`E02xx`), emit
-   it and stop with exit 1.
-4. **Sema:** type declaration pass, signature pass, main check, body pass
-   (`E03xx`/`E04xx`, §03.7). On the first semantic error, emit it and stop with
-   exit 1. Main check requires `main` for `lore run`/`verify`; `check`,
-   `build`, `lint`, and LSP accept any semantically valid mainless module as a
-   library (§06.5).
-5. **Lower/encode/verify** to the typed module with its type table and
-   bytecode version 10 (internal errors `E0000`); for native builds, optimize
-   (verified before/after passes) and emit C or direct x86-64/ARM64 machine code
-   (`spec/runtime.md` §12).
-6. For **`lore run` (VM):** execute the bytecode VM. For **`lore build`** /
-   **`lore run --release`:** invoke the selected backend with explicit argv:
-   the default C/LLVM tiers invoke a host C compiler and link `librt`;
-   `--backend=native` emits ELF64 machine code in-process and links with the
-   system `ld` (never a C compiler); a compiler/linker/toolchain failure
-   prints `lore: error: ...` and exits 1. A mainless library `lore build`
-   instead stops after producing the requested relocatable object/`--emit`
-   artifact with no link step or executable entry point (§06.5, §12.1).
-   Runtime traps are `R####` (§08.2).
-7. **`lore verify`** stops after sema, extracts and discharges contract proof
-   obligations (`spec/contracts.md` §13), writes `build/verify/` reports, and
-   exits 0/1 (or 2 on usage/report-write errors).
+## §08.2 Phase order and exit codes
 
-A conforming implementation MUST report **at most one diagnostic per
-invocation** and MUST use the phase order above. A lexical error anywhere in
-the file takes precedence over syntax errors; a syntax error takes precedence
-over semantic errors. `lore check` stops after step 4 and never executes code,
-so it never emits `R####` traps and its exit code is only 0, 1, or 2.
+- Phase order is fixed: ingest/limits → parse → resolve → typecheck →
+  ownership/borrow/linear/effects/contracts → lower/verify IR → codegen/link
+  → run. The first failing phase stops compilation unless `--max-errors`
+  requests more per phase.
+- Process exit codes:
+  - `0` — success (check passed, build succeeded, tests passed, verify green).
+  - `1` — compile/verify/build failure or a failed check (conformance/test
+    failure, audit failure, usage of unproved waiver as failure).
+  - `2` — usage error (unknown flag, missing argument, conflicting flags,
+    unreadable path supplied by CLI misuse).
+  - `101` — runtime trap (defined runtime failure `R####`), including
+    `lang run` of a program that traps; traps flush stderr and exit 101 in
+    every backend.
+- A failed test that reported a normal error result (not a trap) exits `1`;
+  a trap during a test reports the `R####` and exits `101` per the run.
+- Human-readable output goes to stderr by default; structured JSON requested
+  with `--json` goes to stdout. Program output (`lang run`) is the program's
+  own stdout/stderr, with compiler diagnostics on stderr.
+- Errors MUST NOT panic/abort the compiler process; internal invariant
+  violations emit `E0000` with phase context and exit `1` (or `2` only if the
+  failure is a usage error). Compiler panic/abort is always a bug.
 
-## §08.2 Runtime traps
+## §08.3 Runtime traps
 
-A **trap** aborts program execution immediately. On a trap the VM, native
-runtime, and reference interpreter MUST:
+- Registered traps (initial registry in `diagnostics.md`):
+  - `R0001` `bounds_error` — index/slice range out of bounds (`§04.7`).
+  - `R0002` `overflow` — checked arithmetic overflow/underflow, invalid
+    shift/div edge (`MIN / -1`), (`§04.3`).
+  - `R0003` `divide_by_zero` — integer division/remainder by zero (`§04.3`).
+- Traps are **defined runtime failures**, never undefined behavior. A trap
+  reports code, message, and a source-located frame (module, function, line,
+  column). Debug/dev builds include full frames; release builds flush stderr
+  and exit 101 with at least the trap code and location (`plan/06-safety.md`
+  §3). All backends (reference interpreter, VM, native dev, native release)
+  produce identical trap code/report shape and exit status.
+- Untrapping arithmetic/access is possible only in `unchecked` with a proof
+  or documented invariant; disabling checks globally is not a language
+  feature (profile flags that alter checks MUST be documented and tested for
+  parity where allowed).
+- Planned/reserved trap codes (NOT yet in `diagnostics.md`; each must be
+  added with conformance tests before emission):
+  - invalid unwrap of `None`/`Err`;
+  - contract violation (`requires`/`ensures`/`invariant`/`decreases`);
+  - invalid integer/float/bool cast;
+  - allocation/capacity failure (checked abort/result boundary);
+  - unreachable statement reached (`unreachable`);
+  - invalid enum tag / corrupted value in unchecked paths;
+  - concurrency boundary violations (e.g. mutex misuse detected in debug);
+  - null-like pointer dereference in an unchecked path where detectable;
+  - error-result boundary (uncaught error crossing a non-result boundary).
+- Tests use directives `// expect-trap: R####`,
+  `// expect-trap-location: L:C func`, and `// expect-trap-frames: N`
+  (`plan/06-safety.md` §3). A trap frame's source span MUST fall within the
+  originating expression's span; trap rendering is deterministic.
 
-1. flush standard output (all bytes written by print builtins before the trap
-   remain on stdout; no extra newline is added);
-2. write to standard error a trap report consisting of the first line
-   `runtime error[R####]: <message>` followed by LF (`0x0A`) and zero or more
-   deterministic stack frame lines (innermost to outermost):
-   `  at <file>:<line>:<col> in <func>` followed by LF, capped at 32 frame
-   lines; when more than 32 Lore activations are active, a final line
-   `  ... <N> more frames` where `N = total_frames - 32` follows. `<file>` is
-   the source path string passed to the compiler/interpreter (or `<unknown>`
-   when unavailable), and `<func>` is the enclosing Lore function name. Only
-   Lore frames appear; C/runtime frames are filtered. Frame locations are the
-   active instruction/expression location carrying the source line and byte
-   column;
-3. exit with process exit code **101**.
+## §08.4 JSON output (`schema_version: 1`)
 
-The first line's message text is exact:
+- `--json` structured outputs MUST include `"schema_version": 1` at the top
+  level and be emitted as a single deterministic JSON document on stdout
+  (pretty-printing optional, stable key order preferred; arrays ordered by
+  the deterministic rules in `§08.5`).
+- Diagnostic object fields (minimum schema):
+  ```json
+  {
+    "schema_version": 1,
+    "kind": "diagnostic",
+    "code": "E0200",
+    "severity": "error",
+    "phase": "typecheck",
+    "message": "type mismatch: expected i32, found bool",
+    "spans": [
+      {"file": "main.lore", "start": 42, "end": 47,
+       "line": 3, "column": 5, "label": "expected i32"}
+    ],
+    "fixes": [],
+    "notes": []
+  }
+  ```
+- Runs/tests/verify reports have their own documented top-level fields but
+  MUST include `schema_version: 1`, `status`, and ordered results; verify
+  obligations include `id`, `status` (`proved`/`runtime-checked`/`unproved`/
+  `waived`), span, and solver time (`contracts.md` §13.8).
+- JSON MUST be valid UTF-8, MUST escape control characters, and MUST NOT
+  include host-dependent timestamps, absolute paths when a project-relative
+  path is stable, or hash-map iteration order. Field additions are additive
+  within schema v1; breaking changes bump the schema version.
+- Usage errors with `--json` MAY emit a JSON error with `"code": "usage"`
+  (not a diagnostic code) and exit `2`; compile/trap diagnostics use the
+  registered codes and exit `1`/`101`.
 
-| Code | Message (exact after `runtime error[CODE]: `) | Trigger |
-|---|---|---|
-| `R0000` | `internal VM error` | VM/runtime detects malformed bytecode/type table/aggregate/reference state or an internal invariant failure (implementation bug); no valid source program triggers this deliberately. Detail MAY be appended as `: <detail>` for implementation bugs. |
-| `R0001` | `division by zero` (for `/`); `modulo by zero` (for `%`) | integer `/` or `%` by zero |
-| `R0002` | `integer overflow` | signed `i32`/`i64` overflow in `+`, `-`, `*`, unary `-`, or `min / -1`, `min % -1` |
-| `R0003` | `call depth limit exceeded` | a user-function call would create active activation 1025 (max 1024) |
-| `R0004` | `thread creation failed` | `pthread_create` fails in a `spawn` |
-| `R0005` | `external call unavailable in VM` | VM/reference execution reaches an `extern "C"` call (native links it) |
-| `R0006` | `precondition failed` | a `requires` clause evaluated false on function entry |
-| `R0007` | `postcondition failed` | an `ensures` clause evaluated false before return |
-| `R0008` | `loop invariant failed` | a `while`/`for` `invariant` clause evaluated false at entry or after an iteration |
-| `R0009` | `decreases violation` | a `while`/`for` `decreases` measure was negative or did not strictly decrease |
-| `R0010` | `array index out of bounds` | array/slice/Vec-slice index or range out of bounds, or negative `buf_reserve` capacity |
-| `R0011` | `string index out of bounds` | string index/byte/slice offset or count out of bounds |
-| `R0012` | `assertion failed` | `assert` or a stdlib test expectation evaluated false |
-| `R0013` | `allocation failed` | allocation/size/formatting failure (strings, interpolation, buffers, slices, collections) |
-| `R0014` | `null pointer dereference` | raw pointer load/store or pointer arithmetic on a null pointer |
-| `R0015` | `uncaught exception` | a `throw Error` value reaches `main` or a thread entry without a matching `try`/`catch` after cross-thread join/await/scope propagation, or an uncaught exception occurs in a detached thread; the report is followed by the preserved throw-site backtrace frames (§05.18) |
+## §08.5 Ordering and determinism
 
-Exact first lines:
+- Diagnostics are ordered deterministically: by phase order, then by file
+  path (lexicographic normalized path), then primary span start byte, then
+  code. Ties are broken by a stable secondary key to avoid parallel
+  nondeterminism; parallel checking MUST gather and sort results (or
+  reproduce the sequential order) before output.
+- Cache hits, clean builds, single-threaded and multi-threaded runs MUST
+  emit byte-identical structured outputs for the same inputs, compiler build,
+  flags, and target (`plan/04-compiler.md` §2.2). Any nondeterministic
+  ordering is a bug (`E0000` only if detected internally).
+- Fix suggestions have deterministic order (source order then edit offset);
+  overlapping fixes are not emitted together; applying all suggested fixes
+  in one pass must converge (`fix` idempotence rules in `tooling.md` §17.7).
+- Stream separation: stdout is reserved for structured output or program
+  output; diagnostics and progress go to stderr. Progress/coloring MUST be
+  disabled for non-TTY/JSON and never changes machine output.
 
-```text
-runtime error[R0001]: division by zero
-runtime error[R0001]: modulo by zero
-runtime error[R0002]: integer overflow
-runtime error[R0003]: call depth limit exceeded
-runtime error[R0004]: thread creation failed
-runtime error[R0005]: external call unavailable in VM
-runtime error[R0006]: precondition failed
-runtime error[R0007]: postcondition failed
-runtime error[R0008]: loop invariant failed
-runtime error[R0009]: decreases violation
-runtime error[R0010]: array index out of bounds
-runtime error[R0011]: string index out of bounds
-runtime error[R0012]: assertion failed
-runtime error[R0013]: allocation failed
-runtime error[R0014]: null pointer dereference
-runtime error[R0015]: uncaught exception
-runtime error[R0000]: internal VM error
-```
+## §08.6 Fuzzing, limits, and robustness
 
-All traps, including `R0014` and `R0015`, are process-aborting and uncatchable.
-Typed exceptions are ordinary `throw Error`/`try`/`catch` values handled in
-§05.18 and §03.22. A child thread/task stores its thrown `Error` and throw-site
-frame snapshot on its handle; `join`/`await` and scope exit re-raise it in the
-parent (first child exception in spawn order for scopes), where `try`/`catch`
-can handle it. An uncaught exception runs scoped cleanup before `R0015` is
-reported and exits 101; the report retains the structured frame snapshot
-captured at the original `throw` (across join/await/scope propagation) and
-prints those frames after the `runtime error[R0015]: uncaught exception` first
-line, subject to the same 32-frame cap and `... N more frames` marker. A
-detached thread's uncaught exception traps from that child thread with its
-throw-site frames.
+- Every input surface is parsed by total, bounds-checked code with explicit
+  limits: source files (`§01.7`), manifest/lock (toml parser), store entries,
+  IR/bytecode, JSON options, package archives, and network-free inputs.
+- Exceeding a limit emits `E0001` (source limits) or the appropriate declared
+  limit diagnostic with the limit named; it MUST NOT crash, stack-overflow,
+  hang, or allocate unboundedly. Parser nesting/recursion is explicitly
+  bounded (e.g. depth 512 per `§01.7`).
+- Fuzz targets MUST exist for lexer, parser, typechecker, borrow/linear
+  checker, IR verifier, bytecode/IR codecs, store reader, manifest/lockfile
+  parser, and diagnostic JSON serializers. Sanitizer configurations
+  (ASan/UBSan/TSan for runtime) run in CI (`plan/04-compiler.md` §5,
+  `plan/06-safety.md` §6).
+- Malformed store/cache entries are dropped and recomputed, never trusted;
+  malformed external artifacts (objects/IR from disk) fail verification with
+  `E0000` context or a dedicated input diagnostic, never execute.
+- Diagnostics themselves are bounded: message length caps, bounded number of
+  notes/fixes/spans, and `--max-errors` bound prevents output flooding on
+  hostile input.
 
-R0000 is the only trap whose message may carry an optional `: <detail>` suffix;
-the other messages MUST match exactly. A trap in any thread (main, spawned, or
-detached) uses this same process-wide behavior and exit code 101 (§10.4),
-reporting the trapping thread's or preserved throw-site Lore frames when
-frame tracking is active. Traps do not print a diagnostic block with source
-line/caret; source location is carried by the frame lines. No value is returned
-to `main` on a trap; exit code is always 101. VM bytecode carries a
-per-instruction source line/column table (version 9); the VM and reference
-interpreter always track equivalent frames and exception snapshots. Native C
-emits `#line` directives and ordinary trap frame/location calls at `-O0` or
-with `--trap-frames`; additionally, modules containing `throw` track
-exception backtraces independently of those flags so `R0015` frame lines are
-identical in VM, reference, and optimized native execution. Optimized native
-builds without `--trap-frames` still omit frame lines for non-exception traps
-and print only the exact first line.
+## §08.7 Error handling in the language vs the compiler
 
-## §08.3 Compile-time diagnostic rendering
-
-Compile-time diagnostics (`E####`) are written to **standard error** in this
-exact three-line form:
-
-```text
-<path>:<line>:<col>: error[E####]: <message>
-  <source line text>
-  <prefix>^
-```
-
-Rules:
-
-* `<path>` is exactly the file operand string passed to `lore run`/`lore
-  check`, unchanged (not canonicalized, not prefixed).
-* `<line>` and `<col>` are the 1-based line and **byte column** defined in
-  §01.2 of the position specified by the registry/spec for that code.
-* `<message>` is the registered base message from `spec/diagnostics.md`,
-  optionally followed by `: <detail>` where `<detail>` is non-empty human text
-  (e.g. `expected token: expected ';'`). The base message MUST be present
-  verbatim at the start of `<message>`.
-* The second line is two ASCII spaces followed by the source line containing
-  `<line>`, verbatim except that the trailing LF/CR is not printed and no
-  leading/trailing bytes are trimmed. For EOF diagnostics, the source line is
-  the last line if EOF is on it at `line_length+1`, or the empty line if EOF
-  is on the line after a trailing LF.
-* The third line is two ASCII spaces followed by a prefix and a single `^`
-  (`0x5E`). The prefix represents the first `col-1` bytes of the displayed
-  line: for each byte before the reported column, emit a TAB byte (`0x09`) if
-  that byte was TAB, otherwise emit one space (`0x20`). Byte columns count
-  UTF-8 bytes, so a multi-byte character before the span contributes one space
-  per byte. Then emit `^`. The caret marks the first byte of the span.
-* Every line ends with LF. A diagnostic has exactly three lines (or four if the
-  displayed source line itself is empty: the second line is still the two-space
-  prefix plus an empty line).
-* If multiple diagnostics were ever emitted they would appear in source order,
-  but M1 emits at most one per invocation.
-
-Example (`bad.lore`):
-
-```text
-bad.lore:2:9: error[E0304]: type mismatch in initializer
-  i32 x = true;
-          ^
-```
-
-## §08.4 Exit codes and standard streams
-
-| Exit code | Meaning |
-|---|---|
-| `0` | `lore check`: no diagnostics. `lore build`: artifact installed (including a mainless library object). `lore run`: program returned from `main` with low 8 bits equal to 0. `lore version` / `lore --help`: success. |
-| `1` | Compile-time diagnostic (`E01xx`/`E02xx`/`E03xx`/`E04xx`) from `lore check`/`lore run`/`lore build`/`lore verify`, internal compiler error `E0000`, native C compiler/link failure (`lore: error: ...`), or an `lore verify` failed/unknown/unjustified-waiver result. Nothing was executed. |
-| `2` | CLI usage/environment error: unknown command or option, wrong number of operands, missing/extra argument, file extension not `.lore`, file cannot be opened/read, invalid `--timeout`, or inability to create/read verify report directories. Printed as `lore: error: <message>` plus a usage line to stderr; no source diagnostic and no code. |
-| `101` | Runtime trap (`R####`) from `lore run`. |
-| `0..255` | Normal `lore run` completion: `main`'s returned `i32 & 0xFF` (so 1, 2, and 101 are also possible normal results; they are distinguishable by stderr and by the absence of compile diagnostic/trap output). |
-
-Stream rules:
-
-* `lore check` prints **nothing** to stdout on success. On failure the
-  diagnostic block (§08.3) goes to stderr; stdout remains empty.
-* `lore build` behaves like `lore check` for diagnostics; on success it prints
-  nothing (unless `--emit=c|ir|header|proof|cfg` writes the generated C/IR/header/
-  certificate/CFG-SSA dump to stdout) and exits 0 on successful native installation
-  (or on writing a mainless library object/`--emit` artifact, §06.5).
-* `lore run` compiles first; on compile failure the diagnostic goes to stderr
-  (`stdout` empty) and exit is 1. On success only program output goes to stdout
-  (from print builtins); a runtime trap prints its `runtime error[R####]` line
-  to stderr and exits 101.
-* `lore version` and `lore --help` print to stdout and exit 0.
-* CLI usage errors print to stderr and exit 2.
-* With `--json`, compile diagnostics are emitted as the versioned JSON object
-  of §08.9 on **stdout** instead of the three-line human rendering, and
-  stderr remains empty for the diagnostic. `lore check --json` emits the JSON
-  object on success with an empty `diagnostics` array; `lore build --json`
-  does so on success unless combined with `--emit` (disallowed); `lore run
-  --json` emits it on compile failure, while successful program output remains
-  on stdout; `lore verify --json` emits the verification JSON schema on
-  success and the diagnostics schema on compile failure. `-v` timing output
-  and native-build optimizer statistics always go to stderr and never alter
-  emitted artifacts (see §12.8).
-
-## §08.5 Internal compiler errors
-
-If the compiler detects an internal invariant violation (including an
-internal failure before code generation), it MUST emit to stderr a first line
-
-```text
-lore: internal error[E0000]: <detail>
-```
-
-followed by LF and MAY include stable diagnostic context lines identifying the
-compiler version, input file, and command line (`  compiler: lore <version>`,
-`  input: <path>`, `  command: <argv joined by spaces>`), then exit with code
-1. No partially generated output is allowed. `E0000` is not a source-located
-diagnostic and does not use the three-line caret format. Context lines never
-include environment variables or other secret data. Host-language crashes,
-assertions aborting on user input, or sanitizer findings are implementation
-defects and MUST NOT be reachable from any input within the limits of §01.9.
-
-## §08.6 Runtime VM internal errors
-
-If the VM receives malformed bytecode or detects an internal invariant
-failure, it MUST trap with `R0000` as specified in §08.2 (stderr line, exit
-101). A verified bytecode stream from a conforming compiler MUST NOT trigger
-`R0000` on any well-typed program.
-
-## §08.7 Specification of no undefined behavior
-
-For a well-typed M1 program that stays within the documented limits:
-
-* Every operation either has a defined result (§04) or traps with a registered
-  `R####` code.
-* There is no uninitialized read, no use-after-scope, no out-of-bounds access,
-  no null dereference, no use-after-move, no dangling/aliasing mutable
-  reference, no data race in safe code (Send/Share + move semantics +
-  synchronized handle types, §10), and no undefined numeric result. Value-only
-  FFI calls use C-compatible layouts; pointer/slice/string/callback FFI calls
-  and callback invocations require the audited `unchecked` boundary (§07.11,
-  §11) where provenance/lifetime/ownership obligations are the caller's.
-* Memory exhaustion or host resource limits during compilation/execution are
-  outside the language semantics; an implementation MUST reject inputs beyond
-  the normative limits with the specified diagnostics (`E0205`, `R0003`) and
-  MUST keep its own memory use bounded by those limits. A host allocation
-  failure may terminate with an internal error (`E0000` at compile time or
-  `R0000` at runtime), never silently miscompile.
-
-## §08.8 Exit code summary for CLI operations
-
-| Invocation result | `lore check` | `lore run` / `lore build` |
-|---|---|---|
-| success | 0 (stdout empty) | `lore run`: `main & 0xFF` (stdout = program output); `lore build`: 0 (artifact written; no output unless `--emit`/`--json`) |
-| lexical/syntax/semantic error | 1 (diagnostic to stderr) | 1 (diagnostic to stderr, no execution) |
-| internal compiler error | 1 (`lore: internal error[E0000]: ...`) | 1 (same) |
-| runtime trap | n/a (no execution) | 101 (trap line to stderr) |
-| CLI usage/IO error | 2 (`lore: error: ...` to stderr) | 2 (same) |
-
-`lore version` and `lore --help` always exit 0 on success; extra/unknown
-arguments are usage errors exiting 2. `lore build` options (`-o`,
-`--emit=c|ir|header|proof|cfg|llvm|obj|asm`, `-O0..-O3`, `--release`,
-`--no-check-elision`, `--backend=c|llvm|native`, `--link <input>`) and
-`lore run --release` are specified in §12.1 and `docs/reference/cli.md`.
-
-## §08.9 JSON diagnostics
-
-`--json` on `lore check`, `lore build`, `lore run`, `lore verify`,
-`lore lint`, `lore fmt`, `lore doc`, `lore test`, `lore bench`, and package
-commands (schemas in `spec/tooling.md`/`spec/packages.md`) emits one deterministic JSON object on **stdout**:
-
-```json
-{
-  "schema_version": 1,
-  "diagnostics": [
-    {
-      "severity": "error",
-      "code": "E0304",
-      "message": "type mismatch in initializer",
-      "spans": [
-        {"file": "bad.lore", "start": 19, "end": 20, "line": 2, "col": 9,
-         "endLine": 2, "endCol": 10}
-      ],
-      "notes": [],
-      "help": "see docs/reference/errors.md#E0304"
-    }
-  ]
-}
-```
-
-* `schema_version` is `1`; fields appear in the stable order shown.
-* `message` is the same base message plus optional `: <detail>` used by the
-  human renderer; there is a single diagnostic representation with human and
-  JSON renderers.
-* `spans` contains the primary span with `start`/`end` byte offsets and
-  1-based `line`/`col`/`endLine`/`endCol` byte positions; the current
-  implementation uses a 1-byte token span at the reported position.
-* `notes` is an array of strings (empty in M4); `help` points to the error
-  reference anchor; an optional `fix` object may be added by future versions.
-* At most one diagnostic is present (the fixed single-error pipeline), and the
-  object is emitted exactly once per invocation. CLI usage errors still use
-  human stderr text (exit 2) and do not emit a JSON diagnostics object.
+- Language-level errors are values: `Result[T, E]` and `Option[T]` from the
+  prelude, propagated with `?` and defaulted with `??` (`§04.9`); there are
+  no exceptions and no unwinding in safe code. Runtime traps are reserved for
+  defined failures (bounds/overflow/div-zero, contract violation, unwrap
+  policy) and cannot be caught as values.
+- Compiler diagnostics are not catchable values; tools consume the JSON
+  schema and stable codes. A fix that changes code must be validated by
+  re-running the frontend and round-trip tests.
+- Contract/verification failures (`§13`) are compile/verify diagnostics with
+  stable obligation IDs and exit `1`; runtime contract checks in debug/test
+  builds trap with the reserved contract-violation trap code once registered.
+- Reserved compile diagnostic ranges documented in `diagnostics.md`
+  (ownership `E03xx`, modules `E0340/E0341/E0371`, linear `E0303/E0304`,
+  effects, refinement, FFI converter codes, etc.) remain reserved until
+  registered with tests; implementations MUST NOT emit unregistered codes.

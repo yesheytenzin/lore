@@ -1,557 +1,60 @@
-# Lore simplicity-guard and compile-time budgets (checked by
-# tools/spec-check/check_spec.py and tools/bench/run_bench.py).
-# An increase requires an explicit RFC/complexity-report justification per
-# .agents/skills/simplicity-guard/SKILL.md.
-#
-# Trait/constraint slice update justification (language-blueprint, type-system,
-# spec-and-grammar, diagnostics-and-errors, compiler-frontend, simplicity-guard):
-#   - +2 reserved keywords (`trait`, `impl`) => 42. They introduce the minimal
-#     top-level explicit static trait and implementation declarations
-#     (`trait Name [: Super+...] { ... }`, `impl[P: B+...] Trait for Type
-#     { ... }`) with no inference, dynamic dispatch, or operator overloading.
-#   - +4 grammar productions (`trait_decl`, `impl_decl`, `bound_list`,
-#     `method_call`) => 86, extending `generic_params` with optional `: bounds`
-#     and `postfix_expr` with static method calls in place; trait/impl method
-#     bodies reuse `function_decl`.
-#   - +6 compile diagnostics (`E0362` invalid trait declaration, `E0363`
-#     unsatisfied trait bound, `E0364` conflicting trait implementation,
-#     `E0365` invalid trait implementation/method, `E0366` unsupported trait/
-#     constraint form, `E0367` recursive trait constraint) => 80. No new
-#     builtins, traps, lint warnings, or prelude items are added; lowering
-#     emits ordinary direct calls with no new bytecode opcode or ABI change.
+# Versioned simplicity, compile-time, runtime, memory, and binary-size budgets.
+# spec-check verifies that [current] <= [caps]; raising a cap requires an RFC.
 
-# Reference-storage slice (0.6.0-m5) update justification:
-#   - accepts reference fields/payloads, fixed reference arrays
-#     (&T[N]/&mut T[N] as move-only values), and generic reference storage with
-#     lexical-origin/lifetime checks; no new keyword, grammar production,
-#     builtin, diagnostic, trap, warning, or prelude item is added.
-#   - removes deferred.reference_storage and adds accepted
-#     memory.reference_storage, reusing &/&mut/type syntax and
-#     E0327/E0342/E0349/E0357/E0401-E0408.
-#
-# Deferred declarations slice (globals/prototypes) update justification
-# (compiler-frontend, type-system, spec-and-grammar, diagnostics-and-errors,
-# simplicity-guard):
-#   - +1 reserved keyword (`global`) => 40 (with defer also accepted). `global` is the minimum explicit
-#     syntax for mutable module-scope globals `global NAME: Type = expr;`
-#     (restricted to atomic bool/integer scalars with constant initializers);
-#     non-extern prototypes reuse `function_decl` ending in `;` with no new
-#     keyword, and the bootstrap subset still excludes both.
-#   - +1 grammar production (`global_decl`) => 82 (budget 82).
-#     Prototypes extend `function_decl` in place with `( block | ";" )`.
-#   - +2 compile diagnostics: `E0358` invalid global declaration/use => 73 and
-#     `E0359` invalid function prototype => 74. Type/duplicate/range/borrow/
-#     contract diagnostics reuse E0302/E0303/E0304/E0317/E0319/E0327/E0333/
-#     E0352/E0405.
-#   - no new builtins, runtime traps, lint warnings, or prelude items. Bytecode
-#     v8 adds the globals table and two opcodes; VM/native/reference parity and
-#     LSP/formatter/tree-sitter coverage are tested under tests/.
-#
-# Deferred loop forms and match extensions update justifications
-# (compiler-frontend, type-system, spec-and-grammar, diagnostics-and-errors,
-# simplicity-guard):
-#   - +2 reserved keywords (`loop`, `do`) => 38. They are the minimum syntax
-#     for the unconditional `loop { ... }` and post-test `do { ... } while
-#     (...)` loops with no contextual-keyword parsing; `break`/`continue`
-#     reuse existing keywords, and labels are contextual `IDENT ":"` before a
-#     loop. The bootstrap subset still excludes these forms. Match extensions
-#     add no new keywords (wildcard `_` is an identifier in pattern position;
-#     `if` already exists for guards).
-#   - +3 grammar productions (`loop_label`, `loop_stmt`, `do_stmt`) => 76 plus
-#     +2 match productions (`match_expr`, `match_expr_arm`) => 78 (budget 80).
-#     `while_stmt`, `for_stmt`, `break_stmt`, and `continue_stmt` are extended
-#     in place for optional labels; `pattern` and `match_arm` are extended in
-#     place for wildcard/bool/integer/enum patterns and guards.
-#   - +3 compile diagnostics: `E0354` invalid loop label => 69, `E0355`
-#     contracts only on while loops => 70 (later extended to while/for), and `E0356` match arm type mismatch
-#     => 71. Match guards reuse `E0307`, pattern integer range reuses `E0317`,
-#     wrong enum patterns reuse `E0323`, duplicate/unreachable/incompatible
-#     arms and binding arity reuse `E0326`, non-exhaustiveness reuses `E0325`,
-#     and duplicate bindings reuse `E0302`. E0309 keeps its meaning for
-#     unlabeled break/continue outside loops.
-#   - no new builtins, runtime traps, lint warnings, or prelude items.
-#
-# Deferred declarations and floats update justifications
-# (compiler-frontend, type-system, spec-and-grammar, native-codegen,
-# simplicity-guard):
-#   - +1 reserved keyword (`const`) => 34; +2 float keywords (`f32`, `f64`)
-#     => 36. `const` is the minimum syntax for immutable module-scope and
-#     block-scope compile-time constants `const NAME: Type = expr;` with
-#     mandatory explicit types; mutable globals and non-extern prototypes
-#     remain deferred (E0204), and the bootstrap subset still rejects const.
-#     Block-scope constants reuse the same keyword, production, and E0352
-#     diagnostics with no additional budget surface. `f32`/`f64` mirror the
-#     integer scalar type keywords with no contextual parsing.
-#   - +1 grammar production (`const_decl`) => 72; +1 float production
-#     (`float_literal`) => 73 (budget 80). `const_decl` is used at top level
-#     and as a `block_item`; all other syntax reuses existing `expression`,
-#     `type`, `primary_expr`, and identifier productions.
-#   - +2 builtin functions (`print_f32`, `print_f64`) => 43. They are the
-#     minimal explicit output primitives needed to observe float values;
-#     formatting is canonical and shared by VM/native/ref.
-#   - +2 compile diagnostics: `E0352` invalid constant declaration or use =>
-#     67, and `E0353` float literal out of range for type => 68. `E0352` covers
-#     non-constant initializers, cycles, unsupported constant types,
-#     compile-time arithmetic traps, and assignment to constants; duplicate,
-#     unknown-type, mismatch, range, void, and reference errors reuse
-#     E0302/E0303/E0304/E0317/E0319/E0327/E0405/E0329. `E0353` covers float
-#     overflow/underflow-to-zero; E0314 and E0324 cover float operands/casts.
-#   - no new traps (`R####`), lint warnings, or prelude items: floats follow
-#     IEEE division-by-zero/NaN semantics without traps and are not accepted in
-#     contract clauses (E0333).
-#
-# Deferred reference-storage subset update justification
-# (ownership-and-memory-model, type-system, simplicity-guard):
-#   - +1 compile diagnostic (`E0408` reference may outlive its target) => 66.
-#     It covers escaping returns and reference-local initializers whose target
-#     lifetime cannot be proven; reference locals/returns reuse E0401-E0407 and
-#     E0327 for still-deferred fields/payloads. No keyword/grammar/builtin
-#     budget change: `&`/`&mut` type syntax already existed.
-#
-# Production-track Phase 1 (M6 safety) update justification
-# (ownership-and-memory-model, security-and-threat-model, simplicity-guard):
-#   - +2 reserved keywords (`drop`, `unchecked`) => 33. They introduce the
-#     canonical destructor declaration (`drop Type { ... }`) and the explicit
-#     audit-gated boundary (`unchecked "invariant/proof" { ... }`); `?` and
-#     `@repr(c)` reuse punctuation/attribute syntax.
-#   - +3 grammar productions (`attribute`, `drop_decl`, `unchecked_stmt`) => 66
-#     (budget 80); compound assignment adds `compound_op` => 67; bitwise/shift
-#     precedence adds `bit_or_expr`, `bit_xor_expr`, `bit_and_expr`, and
-#     `shift_expr` => 71, while reusing `unary_expr` (`~`) and the existing
-#     `compound_op` production and `E0314`/`R0002` diagnostics with no new
-#     keywords, builtins, diagnostics, or traps. `?` extends `postfix_expr`;
-#     exported `extern "C"` adds an optional block body on `extern_decl`.
-#   - +4 compile diagnostics (`E0348` invalid `?`, `E0349` invalid drop,
-#     `E0350` invalid unchecked boundary, `E0351` invalid attribute/layout)
-#     => 65. Builtins stay 39, traps 14, warnings 8, prelude 8.
-#
-# Phase 3 update justification (production compile/package architecture):
-#   - Tightened compile budgets to production targets measured on the
-#     reference workstation (hello check <10 ms, native hello build <100 ms,
-#     cold stdlib/medium/generic builds <1 s, cache hit <100 ms, incremental
-#     one-file edit <200 ms). Package interface descriptors, per-package IR
-#     artifacts, monomorphization caching, and parallel DAG scheduling keep
-#     these bounds with headroom for CI noise; no new language surface or
-#     grammar/diagnostic budget is added by Phase 3.
-#
-# Deferred compat_tooling slice (formatter configuration and editor packages):
-#   - No keyword, grammar production, builtin, compile diagnostic, runtime
-#     trap, lint warning, or prelude budget change. `lore.fmt.toml` is a
-#     bounded strict config (schema 1, optional line_width) validated as a
-#     CLI usage/environment error (exit 2); the canonical style stays fixed.
-#     Editor packages are source-only tree-sitter/Vim/VS Code/Zed/Emacs
-#     syntax and LSP wiring with validator checks in tests/tools.
-#
-# M5 update justification (bootstrap-and-self-hosting, compatibility-and-migration,
-# agent-ergonomics, simplicity-guard):
-#   - +5 builtin functions (fs_read_file, fs_write_file, fs_exists, arg_count,
-#     arg_at) => 39. They are the minimal explicit runtime primitives required
-#     for the bootstrap compiler's file/argument access; no compiler-private C
-#     helpers are added. Channel/mutex/atomic operations reuse existing
-#     builtins. No new keywords or grammar productions are added in M5.
-#   - +1 compile diagnostic (`E0347` removed or changed syntax) => 61, with a
-#     migration hint for prior-milestone identifiers that became reserved.
-#   - +1 lint warning (`W0200` use of deprecated item) => 8 (tracked in
-#     max_lint_warnings), driven by the `@deprecated` doc marker and shared
-#     structured fixes.
-#   - prelude item budget set to the existing 8 items (Option, Result, and six
-#     helpers); M5 adds no prelude surface.
-#
-# Deferred string-index/ordering slice update justification
-# (language-blueprint, type-system, spec-and-grammar, simplicity-guard):
-#   - No keyword, grammar production, builtin, compile diagnostic, runtime
-#     trap, lint warning, or prelude budget change. String indexing `s[i]` and
-#     ordering `< <= > >=` reuse existing postfix/relational syntax and the
-#     existing E0344/E0314/R0011 diagnostics/traps; they add appended bytecode
-#     opcodes (`str_get`, `lt_str`/`le_str`/`gt_str`/`ge_str`) and
-#     `rt_str_byte_fast`/`rt_str_cmp` helpers. One accepted feature row
-#     (`semantics.string_index_ops`) is added; `deferred.string_index_ops`
-#     shrinks to interpolation/format macros (interpolation is accepted by the
-#     next slice below). The bootstrap subset continues to exclude the new
-#     string operators.
-#
-# Deferred string interpolation slice update justification
-# (language-blueprint, compiler-frontend, type-system, spec-and-grammar,
-# diagnostics-and-errors, native-codegen, simplicity-guard):
-#   - No keyword, builtin, compile diagnostic, runtime trap, lint warning, or
-#     prelude budget change. String interpolation `$"..."` reuses existing
-#     `str`/print formatting rules, `E0101`/`E0102`/`E0104`/`E0107`/`E0202`/
-#     `E0203`/`E0205`/`E0306`/`E0352`/`E0333`/`R0013` diagnostics/traps, and
-#     existing `str_concat` allocation (`R0013` bounded at 65,535 bytes).
-#   - +2 grammar productions (`interpolated_string`, `interpolation`) => 80,
-#     extending `string_literal` in
-#     place. It adds one appended bytecode opcode (`str_from`), runtime
-#     format/conversion helpers (`rt_format_bool/i32/i64/u32/u64` and
-#     `rt_str_from_*`; additive ABI, no version bump), and optimizer folding
-#     of constant scalar conversions/concatenations <= 65,535 bytes. One
-#     accepted feature row (`semantics.string_interpolation`) is added;
-#     `deferred.string_index_ops` narrows to printf-style format macros/
-#     specifiers. The bootstrap subset continues to exclude interpolation.
-#
-# Deferred loop-control-flow slice (defer + for loop contracts) update
-# justification (compiler-frontend, contracts-and-proofs, diagnostics-and-errors,
-# simplicity-guard):
-#   - +1 reserved keyword (`defer`) => 39. It is the minimum syntax for a
-#     deferred statement executed at lexical block exit (`defer statement`);
-#     `goto` remained deferred at this slice (completed by the goto slice
-#     justification below).
-#   - +1 grammar production (`defer_stmt`) => 81 (budget 81), extending
-#     `for_stmt` in place with `{ loop_clause }` after the header and reusing
-#     `statement`, `block`, and `loop_clause` elsewhere.
-#   - +1 compile diagnostic (`E0357` invalid defer statement) => 72. It covers
-#     defer outside a direct block, control transfer out of a defer body
-#     (`return`/`break`/`continue`/`?`), referencing non-Copy outer
-#     aggregates containing references/arrays, and later moves of an observed
-#     outer binding; for loop contracts reuse `E0333`/`E0355` and
-#     `R0008`/`R0009`. No new builtins, traps, lint warnings, or prelude items;
-#     host bytecode/ABI versions are unchanged (cleanup lowering uses existing
-#     jumps/calls/contract checks). The bootstrap subset continues to exclude
-#     defer and for loop contracts; goto remained deferred at this slice
-#     (completed by the goto slice justification above).
-#
-# M4 update justification (stdlib-design, formatter-and-lint, lsp-and-editors,
-# examples-and-benchmarks-corpus, language-docs, package-manager,
-# simplicity-guard):
-#   - +2 reserved keywords (`import`, `for`) => 31. They are the minimum
-#     syntax for the M4 module and C-style loop features; `buf`/`Thread` are
-#     predeclared type identifiers and Option/Result are prelude source types,
-#     so no further keywords are added.
-#   - +5 grammar productions (`import_decl`, `generic_params`, `type_args`,
-#     `for_stmt`, `array_literal`) => 63 (budget 80). All other M4 syntax is
-#     expressed by extending existing productions in place (arrays, indexing,
-#     generic declarations/calls, generic struct/enum literals).
-#   - +13 builtin functions (string/assert/eprint/buf/slot primitives) => 34.
-#     These are the minimal explicit runtime primitives needed for the
-#     in-language stdlib collections, string helpers, tests, and stderr I/O;
-#     all higher-level APIs are Lore source in stdlib/.
-#   - +7 compile diagnostics (`E0340`–`E0346`: cyclic import, module not
-#     found, generic mismatch, invalid array/aggregate type, invalid index/
-#     size, invalid package manifest, package resolution) => 60.
-#   - +4 runtime traps (`R0010` array bounds, `R0011` string bounds, `R0012`
-#     assertion, `R0013` allocation failure) => 14.
-#   - +7 lint warning codes (`W0101`–`W0106`, `W0199`) are tracked separately
-#     below and do not count as compile diagnostics (the compiler never emits
-#     them; only `lore lint` does).
-#   - compile-time budgets unchanged: M4 adds module loading and optional
-#     package hashing/caching outside the cold hello path; `lore check` still
-#     stays well under 500 ms and native hello build under 5000 ms.
-# Deferred string format-specifier and goto/general-label slice update
-# justification (language-blueprint, compiler-frontend, type-system,
-# spec-and-grammar, diagnostics-and-errors, native-codegen, simplicity-guard):
-#   - +1 reserved keyword (`goto`) => 41 (interpolation/format adds none).
-#   - +3 grammar productions (`format_spec`, `goto_stmt`, `labeled_stmt`) => 85
-#     (budget 85). `format_spec` extends `interpolation` in place; `goto_stmt`
-#     adds `goto identifier ;`; `labeled_stmt` adds `identifier ":" statement`
-#     for non-loop statements, while `while_stmt`/`for_stmt`/`loop_stmt`/
-#     `do_stmt` keep their optional `loop_label` prefix. The bootstrap subset
-#     remains excluded.
-#   - +2 compile diagnostics: `E0360` invalid format specifier => 75 and
-#     `E0361` invalid goto statement => 76. Goto scope/declaration violations
-#     cover nesting and bypass/re-entry; unknown/ambiguous/duplicate/conflicting
-#     labels reuse `E0354`, goto in a defer body reuses `E0357`, and backward
-#     goto move-state violations reuse `E0401`.
-#   - Format specifiers reuse `E0101`/`E0102`/`E0306`/`E0352`/`E0333`/`R0013`;
-#     interpolation remains non-constant (`E0352`) and excluded from contracts
-#     (`E0333`). No new builtins, traps, warnings, or prelude items are added.
-#   - Bytecode stays version 9 and runtime ABI is version 6: `BC_STR_FROM`
-#     reuses its imm operand for packed `FormatSpec` bits (0 = canonical
-#     default), additive runtime helpers `rt_format_spec_*`/`rt_str_fmt_*`
-#     support formatting, and goto lowers to existing `jmp` plus cleanup/drop
-#     calls. Optimizer constant folding extends the interpolation slice without
-#     new opcodes or version bumps.
-# Error values (typed exceptions + static fn combinators) update justification
-# (language-blueprint, compiler-frontend, type-system, spec-and-grammar,
-# diagnostics-and-errors, simplicity-guard):
-#   - +4 reserved keywords (`fn`, `throw`, `try`, `catch`) => 47. `fn` is the
-#     minimum type syntax for non-capturing static function parameters used by
-#     generic Option/Result combinators; `throw`/`try`/`catch` are the minimum
-#     explicit typed exception statements over the prelude Error enum. No
-#     closures, function values, or implicit conversion syntax is added.
-#   - +3 grammar productions (`function_type`, `throw_stmt`, `try_stmt`) => 92
-#     (budget 92). Generic combinators reuse existing `generic_params`,
-#     `param_list`, `call_expr`; exceptions reuse `block`/`statement`.
-#   - +2 compile diagnostics (`E0369` invalid exception operation, `E0370`
-#     invalid function type parameter) => 85. `?`/Result errors retain E0348;
-#     defer/drop control restrictions reuse E0357/E0349.
-#   - +1 runtime trap (`R0015` uncaught exception) => 16. Uncaught typed
-#     exceptions are distinct from traps; `R0001`-`R0015` remain uncatchable.
-#   - +14 prelude items (`Error` plus 13 Option/Result combinators) => 22
-#     (budget 22). They are zero-allocation generic source functions in the
-#     auto-imported prelude; no new builtins, lint warnings, or bytecode
-#     version bump (v9 appends throw/exc_check/exc_take/zero opcodes; ABI 6).
-#
-# Production Phase 3 registry/privacy/build-policy slice justification
-# (compiler-frontend, package-manager, security-and-threat-model,
-# spec-and-grammar, diagnostics-and-errors, simplicity-guard):
-#   - +1 reserved keyword (`pub`) => 48. It is the minimum explicit visibility
-#     modifier for top-level module exports; unmarked top-level declarations
-#     become module-private. No new grammar production is added (`top_decl`
-#     gains `[ "pub" ]`), and no builtins/traps/opcodes/ABI changes are added.
-#   - +1 compile diagnostic (`E0371` module-private declaration) => 86, with
-#     existing E0302/E0359 reused for duplicate/visibility-mismatched
-#     prototypes and E0201/E0204 for misplaced `pub`.
-#   - Registry protocol/auth/TLS and build-script rejection reuse E0345/E0346
-#     and add no keywords, grammar, builtins, diagnostics, or runtime surface.
-# Deferred concurrency extension slice update justification
-# (compiler-frontend, type-system, spec-and-grammar, diagnostics-and-errors,
-# native-codegen, runtime-and-ffi, concurrency-model, simplicity-guard):
-#   - +3 reserved keywords (`select`, `scope`, `async`) => 51.
-#   - +3 grammar productions (`scope_stmt`, `select_stmt`, `select_arm`) => 95
-#     (budget 95); `spawn_expr` is extended in place to accept `async`, and
-#     `type` already has `type_args` extended to `chan`/`mutex`/`atomic`.
-#   - +19 builtin functions (channel try/closed ops, payload mutex get/swap,
-#     ordered atomic load/store/add/cas/fence, atomic wait/wake, await/task
-#     cancellation/sleep/workers/yield) => 63.
-#   - +2 compile diagnostics (`E0372` invalid select, `E0373` invalid atomic
-#     ordering) => 88 (budget 88). Payload bounds reuse E0332/E0343/E0349/
-#     E0319/E0327; unchecked gating reuses E0350; scope detach/scoped-borrow
-#     rules reuse E0331/E0332/E0402/E0401.
-#   - no new runtime traps, lint warnings, prelude items, or bootstrap subset
-#     surface (bytecode version 9 adds select/scope opcodes and a spawn async
-#     flag; runtime ABI 6 adds generic payload/select/scope/task/wait/wake
-#     entry points).
-#
-# Concurrency advanced slice update justification (compiler-frontend,
-# type-system, spec-and-grammar, diagnostics-and-errors, native-codegen,
-# runtime-and-ffi, concurrency-model, simplicity-guard):
-#   - No new reserved keywords or grammar productions: `impl !Trait` extends
-#     `impl_decl` in place and `@thread_local` extends `attribute` with an
-#     optional argument; keyword count stays 51 and production count stays 101
-#     (with the generic-constraints additions above).
-#   - +19 builtin functions (clock/timer wheel queries, cancellation-aware
-#     timer wait, task_await_timeout, raw allocation/free, pointer address
-#     round-trip, pointer-level atomic load/store/cas/add, and per-thread
-#     allocator setup/reset/active/count/bytes) => 82 (budget 82).
-#   - +3 compile diagnostics (`E0439` invalid Send/Share trait implementation,
-#     `E0440` conflicting Send/Share implementation, `E0441` invalid
-#     thread-local declaration) => 97 at this slice (final merged 100; budget 100) with the
-#     generic-constraints codes above; raw allocation/pointer builtins outside `unchecked` reuse
-#     E0368 and Send/Share bound failures reuse E0332/E0363.
-#   - Adds accepted feature rows concurrency.send_share_markers,
-#     concurrency.thread_local, concurrency.stackful_timers,
-#     concurrency.raw_lockfree, and diag.E0439–E0441; narrows
-#     deferred.concurrency_advanced to forced preemption of pure-compute task
-#     loops and distributed/remote task surfaces.
-#   - No new runtime trap codes (raw allocation failure reuses R0013, null
-#     pointer operations reuse R0014), no new lint warnings, and no prelude
-#     items; stdlib gains `collections::lockfree` with eight annotated
-#     `unchecked` sites, bytecode stays v9 (the `BC_GLOBAL_TLS` global flag is
-#     additive), and runtime ABI bumps to 7 for the additive entry points.
+schema_version = 1
 
-# Generic constraints completion slice update justification
-# (language-blueprint, type-system, spec-and-grammar, diagnostics-and-errors,
-# compiler-frontend, simplicity-guard):
-#   - no new keywords (`trait`, `impl`, `type`, `_`, constructor brackets all
-#     reuse existing tokens) or builtins/traps/warnings/prelude items.
-#   - +6 grammar productions: `assoc_type_decl`, `assoc_type_binding`,
-#     `trait_item`, `impl_item`, `bound`, `generic_param` => 101 (budget 101);
-#     `trait_decl`/`impl_decl`/`generic_params`/`bound_list`/`type` extend in
-#     place for generic traits, associated types, inherent impls, trait
-#     arguments, HKT kind holes, and `::` projections.
-#   - +6 compile diagnostics (`E0419` invalid associated type declaration/
-#     binding, `E0420` invalid associated type projection, `E0421` invalid
-#     generic trait declaration/argument, `E0422` invalid higher-kinded type
-#     parameter/application, `E0423` duplicate/conflicting inherent method,
-#     `E0424` invalid inherent implementation/method) => 94 before the
-#     concurrency-advanced additions (final merged 100; budget 100);
-#     duplicate/arity/visibility/recursive diagnostics reuse E0302/E0304/
-#     E0342/E0362/E0363/E0364/E0365/E0366/E0367/E0371/E0401-E0408.
-#   - no new bytecode opcode or version bump; the existing type table carries
-#     an opaque TY_CTOR descriptor (template-name hash + arity) for
-#     higher-kinded constructor arguments and cache keys, and method calls
-#     lower to ordinary direct calls. Runtime ABI unchanged.
-# Direct LLVM IR lowering and cross-package/module LTO slice (backend.direct_llvm,
-# backend.cross_package_lto, compiler backend, runtime/ABI, packages,
-# simplicity-guard):
-#   - no new keywords, grammar productions, builtins, compile diagnostics,
-#     runtime traps, lint warnings, or prelude items: the direct textual LLVM
-#     IR emitter consumes verified bytecode v9/runtime ABI 7 unchanged, and
-#     package LTO splits the same verified module into deterministic per-module
-#     compilation units (C or direct LLVM IR) linked with full bitcode/objects.
-#   - adds accepted feature rows backend.direct_llvm (tests:
-#     tests/conformance/backend/llvm_lowering.lore plus tool/unit/golden tests)
-#     and backend.cross_package_lto (tests/tools/run_pkg_lto_tests.py), and
-#     narrows deferred.self_hosting to full-language self-hosting, full host C
-#     compiler retirement, and ARM64 direct codegen. No language/budget changes.
+[caps]
+keywords = 55
+grammar_productions = 110
+builtins = 90
+compile_diagnostics = 110
+runtime_traps = 20
+lint_warnings = 10
+prelude_items = 30
 
-# Error-values completion slice (first-class function values/closures,
-# cross-thread exception propagation/backtraces, Option/custom ? and From
-# conversion) update justification (compiler-frontend, type-system,
-# spec-and-grammar, diagnostics-and-errors, runtime-and-ffi, simplicity-guard):
-#   - no new keywords or builtins: `fn` already existed and `From`/`impl`/
-#     `trait` reuse existing keyword/trait syntax; `?` reuses `postfix_expr`.
-#   - +1 grammar production (`lambda_expr`: `fn(params) -> type { block }`)
-#     => 102 (budget 102). `trait_decl` gains optional `generic_params` and
-#     `impl_decl` gains optional trait `type_args` in place for `From[E]`.
-#   - +3 compile diagnostics (`E0409` invalid error conversion, `E0410`
-#     invalid function value, `E0411` invalid lambda expression) => 100
-#     (budget 100); capture/type/arity/diagnostic cases reuse E0313/E0317/
-#     E0327/E0332/E0333/E0342/E0345/E0346/E0348/E0352/E0370/E0401/E0402.
-#   - no new runtime trap codes (R0015 extends to cross-thread propagation,
-#     detached-thread uncaught exceptions, and structured backtrace lines).
-#   - no new prelude items (From[E] is a trait, not counted as a prelude
-#     value/function row); bytecode v9 appends make_closure/call_fn and TY_FN
-#     type definitions; runtime ABI 7 includes the additive exception-frame/
-#     thread-exception helpers and tracked closure-environment allocation.
-#   - adds accepted feature rows types.function_values, errors.try_option_custom,
-#     errors.error_conversion, errors.cross_thread_exceptions,
-#     errors.exception_backtraces, and diag.E0409-E0411; removes
-#     deferred.error_values and narrows deferred.generic_constraints to trait
-#     objects/dynamic dispatch, blanket impls, operator overloading/where
-#     clauses, and unsupported higher-order HKT forms.
+[current]
+keywords = 0
+grammar_productions = 0
+builtins = 0
+compile_diagnostics = 15
+runtime_traps = 3
+lint_warnings = 1
+prelude_items = 0
 
-# Value-returning channel receive ergonomics slice (channel-receive ergonomics,
-# compiler-frontend, type-system, spec-and-grammar, simplicity-guard):
-#   - +2 builtin functions (`chan_recv_opt`, `chan_try_recv_opt`) => 86
-#     (budget 86). They reuse generic payload inference from `chan[T]`, the
-#     prelude `Option[T]` enum, and existing channel receive/option
-#     construction paths; no new keyword, grammar production, compile
-#     diagnostic, runtime trap, lint warning, opcode, runtime ABI, or prelude
-#     item is added. Adds the accepted feature row
-#     concurrency.chan_recv_opt and one E0372 select diagnostic test.
+# Compile-time targets. All are gates in CI on the committed corpora.
+[compile.targets]
+hello_check_ms = 1
+hello_build_dev_ms = 30
+incremental_check_1m_loc_ms = 20
+incremental_check_100m_loc_ms = 100
+cold_check_100m_loc_s = 3
+incremental_check_100m_sig_ms = 500
+noop_check_ms = 10
+cold_dev_build_100m_s = 10
+incremental_dev_build_100m_ms = 500
+test_selection_100m_ms = 200
+parallel_scaling_64_cores_min = 40
 
-# Vec/slot dynamic-length slice: +2 builtin functions (`slot_load_len`,
-# `slot_replace_len`) => 90 (budget 90); `slot_ref_len` is a lowering opcode
-# variant selected by the type argument, not a separate source builtin. No new
-# keywords, grammar productions, diagnostics, traps, lint warnings, prelude
-# items, or runtime ABI changes are added; bytecode v9 appends length-aware slot
-# opcodes plus proof-elided `_nc` forms.
-schema = 1
-max_keywords = 53
-max_grammar_productions = 102
-max_builtin_functions = 90
-max_compile_diagnostics = 100
-max_runtime_traps = 16
-max_lint_warnings = 8
-# Production-track compile/startup/footprint budgets (Phase 0 baseline,
-# measured on the reference workstation; keep generous enough for CI noise).
-max_hello_build_ms = 100
-max_hello_check_ms = 10
-max_native_startup_ms = 50
-max_native_binary_bytes = 1000000
-max_prelude_items = 28
-max_stdlib_check_ms = 100
-max_stdlib_build_ms = 1000
-max_medium_check_ms = 250
-max_medium_build_ms = 1000
-max_cached_build_ms = 100
-max_incremental_build_ms = 200
-max_generic_check_ms = 250
-max_generic_build_ms = 1000
-# Multi-package dependency DAG (10 path dependencies) cold build bounds; -j4
-# exercises parallel package artifact scheduling and must stay deterministic.
-max_pkg_dag_build_ms = 1000
-max_pkg_dag_parallel_build_ms = 1000
+# Runtime targets: ratio = rival_median / lang_median (higher = Lang faster).
+[runtime.targets]
+min_ratio_every_benchmark = 0.952381   # <= 1.05x Rust
+min_geomean_ratio = 1.052632           # >= 1 / 0.95, i.e. >= 5% faster
+max_loss_fraction = 0.10
 
-# Runtime production targets enforced by `make bench-strict` / `--strict`.
-# `make bench` / `--check` uses the transitional regression ceilings below and
-# reports remaining strict-target gaps (known Phase 2 work: optimizer check
-# elision and collection-specific lowering).
-strict_runtime_ratio_c = 1.10
-strict_runtime_ratio_rust = 1.15
+[memory.targets]
+max_rss_geomean_ratio_vs_rust = 0.90   # Lang RSS / Rust RSS
+max_alloc_bytes_geomean_ratio_vs_rust = 0.85
+max_rss_any_benchmark_ratio = 1.05
+max_startup_allocations = 1
 
-[runtime_regression_ratio_c]
-arith = 1.25
-fib = 1.25
-struct = 1.25
-threads = 1.25
-vec = 3.50
-strings = 1.25
-generics = 1.25
-hash = 1.25
-json = 1.25
-drop = 1.25
-map = 1.25
+[size.targets]
+hello_freestanding_bytes = 4096
+hello_dynamic_bytes = 16384
+vs_zig_geomean_max = 0.90
+vs_rust_geomean_max = 0.25
+vs_go_geomean_max = 0.10
 
-[runtime_regression_ratio_rust]
-arith = 1.25
-fib = 1.25
-struct = 1.50
-threads = 1.25
-vec = 3.20
-strings = 1.25
-generics = 1.25
-hash = 1.25
-json = 1.25
-drop = 1.25
-map = 1.25
-
-# M6 slices/pointers/unchecked boundary update justification
-# (compiler-frontend, type-system, language-blueprint, ownership-and-memory-
-# model, simplicity-guard):
-#   - No new keywords or grammar productions: slice types `&[T]`/`&mut [T]` and
-#     raw pointer types `*T`/`*mut T` extend `type` in place; `a[lo..hi]` range
-#     slicing adds the `..` punctuation token inside `postfix_expr`; pointer
-#     dereference lvalues reuse `lvalue`/`unary_expr` (merged grammar
-#     productions total 89, budget 89).
-#   - +1 builtin function (`slice_len(&[T] or &mut [T]) -> i64`) => 44. It is
-#     the minimal explicit length query for fat-pointer slices; no other
-#     pointer/slice intrinsics are added (deref/arithmetic/casting use syntax).
-#   - +1 compile diagnostic (`E0368` operation requires unchecked; merged
-#     compile diagnostics total 83). It
-#     gates raw pointer creation, dereference, stores, and arithmetic to a
-#     lexical `unchecked` block; bad slice/pointer element types reuse E0343/
-#     E0319/E0327, casts reuse E0324, borrow rules reuse E0402/E0403/E0404/
-#     E0406/E0408, and index/range errors reuse E0344/E0306/E0314.
-#   - +1 runtime trap (`R0014` null pointer dereference) => 15. Slice bounds
-#     reuse R0010 and allocation failure reuses R0013; out-of-bounds or
-#     dangling non-null raw pointer dereference is the documented unchecked UB
-#     boundary. No lint warnings or prelude items are added. Bytecode v9 gains
-#     nine appended opcodes and four appended type kinds without changing the
-#     instruction/header encoding size.
-
-# Direct machine-code native backend slice update justification
-# (compiler-frontend, native-codegen, runtime-and-ffi, security-and-threat-
-# model, tooling-and-release, simplicity-guard):
-#   - No new keywords, grammar productions, builtin functions, compile
-#     diagnostics (`E####`), runtime traps (`R####`), lint warnings, or
-#     prelude items. `--backend=native` and the deterministic `--emit=obj|asm`
-#     modes are additive CLI/backend tiers over the same verified bytecode v9
-#     and runtime ABI 7; unsupported hosts/linkers/runtime use existing
-#     driver exit-1 diagnostics rather than new compile codes.
-#   - Bytecode v9, ABI 7, and the default C backend are unchanged;
-#     `rt_native_frame_enter`/`rt_native_frame_leave`/`rt_native_set_loc` and
-#     `rt_exc_pending_any` are additive runtime symbols (like other additive
-#     entry points). Adds accepted backend.native_machine and
-#     tooling.native_emit feature rows and narrows deferred.self_hosting to
-#     full-language self-hosting, full host C compiler retirement, and ARM64
-#     direct codegen.
-#   - `make bench-strict` and its default C `-O2` compile/runtime budgets are
-#     unchanged; the direct backend is measured only by its deterministic
-#     output/parity/no-CC gates.
-
-# Extended C FFI slice (ffi.pointer_slice_ref_abi, ffi.string_cstr,
-# ffi.callbacks, ffi.ownership_alloc; compiler-frontend, type-system,
-# native-codegen, runtime, simplicity-guard):
-#   - No new keywords or grammar productions: `*T`/`*mut T`, `&T`/`&mut T`,
-#     `&[T]`/`&mut [T]`, `str`, and `fn(...) -> ...` reuse the existing `type`
-#     and `function_type` productions; callback typedefs/headers are emitted
-#     deterministically.
-#   - No new builtins, compile diagnostics, runtime traps, lint warnings, or
-#     prelude items: E0330/E0351/E0368/E0369 are updated/reused for FFI ABI,
-#     @repr(c) field, unchecked boundary, and throwing-export/callback rules;
-#     budgets remain 51 keywords, 101 grammar productions, 82 builtins, 97
-#     compile diagnostics, 16 traps, 8 warnings, 22 prelude items.
-#   - Bytecode stays v9 with additive TY_FN_PTR type metadata and appended
-#     push_fn/call_indirect opcodes; runtime ABI remains 7 with additive
-#     rt_ffi_alloc/rt_ffi_free/rt_ffi_strlen/rt_ffi_str_copy/rt_ffi_str_to_cstr
-#     helpers; C headers expose lore_alloc/lore_free/C-string inline helpers.
-#   - Removes deferred.ffi_pointers and adds four accepted feature rows
-#     (ffi.pointer_slice_ref_abi, ffi.string_cstr, ffi.callbacks,
-#     ffi.ownership_alloc), yielding 320 accepted / 4 deferred rows (324 total)
-#     with conformance, C-interop, layout/header, and unit test coverage.
-
-
-# 8-bit integer and bytes-to-text slice update justification
-# (compiler-frontend, type-system, lexicon, diagnostics, runtime, stdlib,
-# native-codegen, spec-and-grammar, simplicity-guard):
-#   - +2 keywords (`i8`, `u8` type names) => 53 (budget 53); `builtin_type`
-#     adds two choices without adding a grammar production (102 unchanged).
-#   - +2 builtin functions (`print_i8`, `print_u8`) => 86 (budget 86);
-#     no new compile diagnostics, runtime traps, lint warnings, or prelude
-#     items. `i8`/`u8` reuse E0314/E0317/E0324 and R0001/R0002; 8-bit
-#     arithmetic uses existing checked bytecode ops plus cast/select helper
-#     opcodes appended to bytecode v9. Layout adds 1/1 i8/u8 scalar entries.
-#   - text::string gains str_from_byte/str_from_bytes/str_from_bytes_vec
-#     implemented in-language with proof-carrying stdlib code; docs/DAG
-#     updated, no new runtime ABI entry points.
+[safety.targets]
+max_safe_code_ub = 0
+# Every diagnostic code must have at least one conformance test.
+min_tests_per_diagnostic = 1

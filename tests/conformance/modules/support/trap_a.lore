@@ -1,7 +1,0 @@
-// Support module for private trap-frame name tests (not standalone).
-i32 trap_boom(i32 x) {
-    return x / 0;
-}
-pub i32 run_trap_a() {
-    return trap_boom(3);
-}

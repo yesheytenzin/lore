@@ -1,8 +1,0 @@
-// bootstrap-expect-error: E0311
-// bootstrap-expect-span: 6:9
-// bootstrap-expect-message: assignment type mismatch
-i32 main() {
-    i32 x = 1;
-    x = "no";
-    return 0;
-}

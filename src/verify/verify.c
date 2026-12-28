@@ -1,5728 +1,3135 @@
-#include "verify/verify.h"
+/* Contract / refinement verifier for the Lang scaffold.
+ *
+ * No external solver: obligations are discharged by a small residual
+ * symbolic/interval analysis over integers, floats and booleans.
+ *
+ * See verify.h for the obligation model and exit codes. */
+#include "verify.h"
+
+#include "frontend/frontend.h"
 
 #include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <poll.h>
-#include <signal.h>
-#include <stdbool.h>
-#include <stdint.h>
+#include <float.h>
+#include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
 
-#include "common/arena.h"
-#include "common/diag.h"
-#include "common/io.h"
-#include "common/util.h"
-#include "sema/sema.h"
-
-__extension__ typedef __int128 i128;
-__extension__ typedef unsigned __int128 u128;
-
-#ifndef LORE_VERSION
-#define LORE_VERSION "0.6.0-m5"
-#endif
-
-#define V_MAX_VARS 32u
-#define V_MAX_ATOMS 24u
-#define V_MAX_DISJUNCTS 96u
-#define V_MAX_CONSTRAINTS 256u
-#define V_MAX_STATES 64u
-#define V_AXIOMS_VERSION "lore-m3-axioms-1"
-#define V_SOLVER_BUILTIN "lore-builtin-solver-1"
-#define V_CACHE_SCHEMA "1"
+__extension__ typedef __int128 lang_i128;
 
 /* ------------------------------------------------------------------ */
-/* Small utilities                                                     */
+/* Boolean abstract masks                                              */
 /* ------------------------------------------------------------------ */
 
-static char *vstrdup(const char *s) {
-    size_t n;
-    char *p;
-    if (s == NULL) {
+#define BM_FALSE 1u
+#define BM_TRUE 2u
+#define BM_BOTH 3u
+
+static unsigned bm_not(unsigned m) {
+  return ((m & BM_FALSE) ? BM_TRUE : 0u) | ((m & BM_TRUE) ? BM_FALSE : 0u);
+}
+
+/* ------------------------------------------------------------------ */
+/* Expression representation                                           */
+/* ------------------------------------------------------------------ */
+
+typedef enum VExprKind {
+  VE_INT,
+  VE_FLOAT,
+  VE_BOOL,
+  VE_IDENT,
+  VE_UNARY,
+  VE_BINARY,
+  VE_UNKNOWN
+} VExprKind;
+
+typedef struct VExpr {
+  VExprKind kind;
+  const char *name;
+  LangUnaryOp uop;
+  LangBinaryOp bop;
+  lang_i128 ival;
+  double fval;
+  int bval;
+  struct VExpr *lhs;
+  struct VExpr *rhs;
+} VExpr;
+
+typedef struct VArena {
+  VExpr **items;
+  size_t count;
+  size_t cap;
+}
+VArena;
+
+static void varena_init(VArena *a) {
+  a->items = NULL;
+  a->count = 0;
+  a->cap = 0;
+}
+
+static void varena_free(VArena *a) {
+  for (size_t i = 0; i < a->count; i++) {
+    free(a->items[i]);
+  }
+  free(a->items);
+  a->items = NULL;
+  a->count = 0;
+  a->cap = 0;
+}
+
+static VExpr *vnew(VArena *a, VExprKind kind) {
+  if (a->count == a->cap) {
+    size_t nc = a->cap == 0 ? 32u : a->cap * 2u;
+    VExpr **ni = (VExpr **)realloc(a->items, nc * sizeof(*ni));
+    if (ni == NULL) {
+      return NULL;
+    }
+    a->items = ni;
+    a->cap = nc;
+  }
+  VExpr *e = (VExpr *)calloc(1u, sizeof(*e));
+  if (e == NULL) {
+    return NULL;
+  }
+  e->kind = kind;
+  a->items[a->count++] = e;
+  return e;
+}
+
+static const char *vstrdup(VArena *a, const char *s, size_t n) {
+  char *p = (char *)malloc(n + 1u);
+  if (p == NULL) {
+    return NULL;
+  }
+  memcpy(p, s, n);
+  p[n] = '\0';
+  /* Stored as an arena item so it is freed with the expression arena. */
+  if (a->count == a->cap) {
+    size_t nc = a->cap == 0 ? 32u : a->cap * 2u;
+    VExpr **ni = (VExpr **)realloc(a->items, nc * sizeof(*ni));
+    if (ni == NULL) {
+      free(p);
+      return NULL;
+    }
+    a->items = ni;
+    a->cap = nc;
+  }
+  a->items[a->count++] = (VExpr *)p;
+  return p;
+}
+
+static VExpr *vint(VArena *a, lang_i128 v) {
+  VExpr *e = vnew(a, VE_INT);
+  if (e != NULL) {
+    e->ival = v;
+  }
+  return e;
+}
+
+static VExpr *vbool(VArena *a, int v) {
+  VExpr *e = vnew(a, VE_BOOL);
+  if (e != NULL) {
+    e->bval = v ? 1 : 0;
+  }
+  return e;
+}
+
+static VExpr *vbin(VArena *a, LangBinaryOp op, VExpr *lhs, VExpr *rhs) {
+  if (lhs == NULL || rhs == NULL) {
+    return NULL;
+  }
+  VExpr *e = vnew(a, VE_BINARY);
+  if (e != NULL) {
+    e->bop = op;
+    e->lhs = lhs;
+    e->rhs = rhs;
+  }
+  return e;
+}
+
+static int is_ord_cmp(LangBinaryOp op) {
+  return op == LANG_BIN_LT || op == LANG_BIN_LE || op == LANG_BIN_GT ||
+         op == LANG_BIN_GE;
+}
+
+static int is_cmp_op(LangBinaryOp op) {
+  return is_ord_cmp(op) || op == LANG_BIN_EQ || op == LANG_BIN_NE;
+}
+
+/* ---- conversion from frontend AST expressions --------------------- */
+
+static VExpr *conv_ast(VArena *a, const LangExpr *e);
+
+static int collect_cmp_ast(const LangExpr *e, const LangExpr **operands,
+                           LangBinaryOp *ops, size_t *nops, size_t cap) {
+  if (e->kind == LANG_EXPR_BINARY && is_ord_cmp(e->as.binary.op) &&
+      e->as.binary.lhs->kind == LANG_EXPR_BINARY &&
+      is_ord_cmp(e->as.binary.lhs->as.binary.op)) {
+    if (!collect_cmp_ast(e->as.binary.lhs, operands, ops, nops, cap)) {
+      return 0;
+    }
+    if (*nops >= cap) {
+      return 0;
+    }
+    ops[*nops] = e->as.binary.op;
+    (*nops)++;
+    operands[*nops] = e->as.binary.rhs;
+    return 1;
+  }
+  if (e->kind == LANG_EXPR_BINARY && is_ord_cmp(e->as.binary.op)) {
+    if (cap < 2u) {
+      return 0;
+    }
+    operands[0] = e->as.binary.lhs;
+    ops[0] = e->as.binary.op;
+    operands[1] = e->as.binary.rhs;
+    *nops = 1u;
+    return 1;
+  }
+  return 0;
+}
+
+static VExpr *conv_ast_binary(VArena *a, const LangExpr *e) {
+  LangBinaryOp op = e->as.binary.op;
+  if (is_ord_cmp(op) && e->as.binary.lhs->kind == LANG_EXPR_BINARY &&
+      is_ord_cmp(e->as.binary.lhs->as.binary.op)) {
+    const LangExpr *operands[33];
+    LangBinaryOp ops[32];
+    size_t nops = 0;
+    if (!collect_cmp_ast(e, operands, ops, &nops, 32u)) {
+      return vnew(a, VE_UNKNOWN);
+    }
+    VExpr *acc = NULL;
+    for (size_t i = 0; i < nops; i++) {
+      VExpr *lo = conv_ast(a, operands[i]);
+      VExpr *ro = conv_ast(a, operands[i + 1u]);
+      VExpr *pair = vbin(a, ops[i], lo, ro);
+      if (pair == NULL) {
         return NULL;
+      }
+      if (acc == NULL) {
+        acc = pair;
+      } else {
+        acc = vbin(a, LANG_BIN_AND, acc, pair);
+        if (acc == NULL) {
+          return NULL;
+        }
+      }
     }
-    n = strlen(s) + 1u;
-    p = (char *)malloc(n);
-    if (p == NULL) {
-        internal_error_fatal("out of memory in verifier");
-    }
-    memcpy(p, s, n);
-    return p;
+    return acc != NULL ? acc : vnew(a, VE_UNKNOWN);
+  }
+  return vbin(a, op, conv_ast(a, e->as.binary.lhs),
+              conv_ast(a, e->as.binary.rhs));
 }
 
-static char *vstrndup(const char *s, size_t n) {
-    char *p = (char *)malloc(n + 1u);
-    if (p == NULL) {
-        internal_error_fatal("out of memory in verifier");
+static VExpr *conv_ast(VArena *a, const LangExpr *e) {
+  if (e == NULL) {
+    return vnew(a, VE_UNKNOWN);
+  }
+  switch (e->kind) {
+    case LANG_EXPR_INT: {
+      VExpr *v = vnew(a, VE_INT);
+      if (v != NULL) {
+        v->ival = (lang_i128)e->as.int_lit.value;
+      }
+      return v;
     }
-    if (n > 0) {
-        memcpy(p, s, n);
+    case LANG_EXPR_FLOAT: {
+      /* The scaffold AST discards the float literal value; keep the
+       * expression well-formed but abstract it as unknown. */
+      VExpr *v = vnew(a, VE_FLOAT);
+      if (v != NULL) {
+        v->fval = 0.0;
+        v->bval = 0; /* bval=0 marks opaque float literal from AST */
+      }
+      return v;
     }
-    p[n] = '\0';
-    return p;
-}
-
-static void i128_to_str(i128 x, char *buf, size_t cap) {
-    char tmp[64];
-    size_t n = 0;
-    u128 mag;
-    bool neg = x < 0;
-    size_t i;
-    if (cap == 0) {
-        return;
+    case LANG_EXPR_BOOL:
+      return vbool(a, e->as.bool_lit.value);
+    case LANG_EXPR_IDENT: {
+      VExpr *v = vnew(a, VE_IDENT);
+      if (v != NULL) {
+        v->name = e->as.ident.name;
+      }
+      return v;
     }
-    if (neg) {
-        mag = (u128)(-(x + 1)) + 1u;
-    } else {
-        mag = (u128)x;
+    case LANG_EXPR_UNARY: {
+      if (e->as.unary.op == LANG_UN_MOVE) {
+        return conv_ast(a, e->as.unary.operand);
+      }
+      VExpr *v = vnew(a, VE_UNARY);
+      if (v != NULL) {
+        v->uop = e->as.unary.op;
+        v->lhs = conv_ast(a, e->as.unary.operand);
+      }
+      return v;
     }
-    if (mag == 0) {
-        tmp[n++] = '0';
-    }
-    while (mag > 0) {
-        tmp[n++] = (char)('0' + (int)(mag % 10u));
-        mag /= 10u;
-    }
-    i = 0;
-    if (neg && i + 1u < cap) {
-        buf[i++] = '-';
-    }
-    while (n > 0 && i + 1u < cap) {
-        buf[i++] = tmp[--n];
-    }
-    buf[i] = '\0';
-}
-
-static uint64_t fnv1a_bytes(uint64_t h, const void *data, size_t len) {
-    const uint8_t *p = (const uint8_t *)data;
-    if (p == NULL) {
-        return h;
-    }
-    while (len > 0) {
-        h ^= (uint64_t)*p++;
-        h *= UINT64_C(1099511628211);
-        len--;
-    }
-    return h;
-}
-
-static uint64_t fnv1a_str(uint64_t h, const char *s) {
-    if (s == NULL) {
-        return h;
-    }
-    while (*s != '\0') {
-        h ^= (uint64_t)(unsigned char)*s++;
-        h *= UINT64_C(1099511628211);
-    }
-    return h;
-}
-
-/* ------------------------------------------------------------------ */
-/* Types, variables, linear expressions, formulas                      */
-/* ------------------------------------------------------------------ */
-
-typedef struct VVar {
-    char *name;
-    TypeId type;
-    bool is_bool;
-    i128 lo;
-    i128 hi;
-} VVar;
-
-typedef struct LinTerm {
-    uint32_t var;
-    i128 coef;
-} LinTerm;
-
-typedef struct LinExpr {
-    i128 c;
-    LinTerm *terms;
-    size_t n;
-} LinExpr;
-
-typedef enum FKind {
-    F_TRUE = 0,
-    F_FALSE,
-    F_NOT,
-    F_AND,
-    F_OR,
-    F_CMP
-} FKind;
-
-typedef enum FCmpOp {
-    FCMP_EQ = 0,
-    FCMP_NE,
-    FCMP_LT,
-    FCMP_LE,
-    FCMP_GT,
-    FCMP_GE
-} FCmpOp;
-
-typedef struct FNode {
-    FKind kind;
-    FCmpOp op;
-    struct FNode *a;
-    struct FNode *b;
-    LinExpr *lhs;
-    LinExpr *rhs;
-} FNode;
-
-typedef struct SymVal {
-    bool valid;
-    bool is_bool;
-    LinExpr *lin;
-    FNode *bf;
-} SymVal;
-
-typedef struct Verifier {
-    const Program *prog;
-    const SourceFile *src;
-    const char *path;
-    Arena arena;
-    VVar vars[V_MAX_VARS];
-    size_t nvars;
-    const char *unsup;
-    bool overflow;
-} Verifier;
-
-static void vunsup(Verifier *v, const char *reason) {
-    if (v->unsup == NULL) {
-        v->unsup = reason;
-    }
-}
-
-static TypeKind vtype_kind(const Verifier *v, TypeId t) {
-    if ((size_t)t >= v->prog->ntypes) {
-        return TY_VOID;
-    }
-    return v->prog->types[t].kind;
-}
-
-static bool vtype_is_bool(const Verifier *v, TypeId t) {
-    return vtype_kind(v, t) == TY_BOOL;
-}
-
-static bool vtype_is_signed_int(const Verifier *v, TypeId t) {
-    TypeKind k = vtype_kind(v, t);
-    return k == TY_I8 || k == TY_I32 || k == TY_I64;
-}
-
-static bool vtype_is_contract_scalar(const Verifier *v, TypeId t) {
-    TypeKind k = vtype_kind(v, t);
-    return k == TY_BOOL || k == TY_I8 || k == TY_I32 || k == TY_I64 ||
-           k == TY_U8 || k == TY_U32 || k == TY_U64;
-}
-
-static bool vtype_range(const Verifier *v, TypeId t, i128 *lo, i128 *hi) {
-    TypeKind k = vtype_kind(v, t);
-    switch (k) {
-    case TY_BOOL:
-        *lo = 0;
-        *hi = 1;
-        return true;
-    case TY_I8:
-        *lo = -((i128)1 << 7);
-        *hi = ((i128)1 << 7) - 1;
-        return true;
-    case TY_U8:
-        *lo = 0;
-        *hi = ((i128)1 << 8) - 1;
-        return true;
-    case TY_I32:
-        *lo = -((i128)1 << 31);
-        *hi = ((i128)1 << 31) - 1;
-        return true;
-    case TY_I64:
-        *lo = -((i128)1 << 63);
-        *hi = ((i128)1 << 63) - 1;
-        return true;
-    case TY_U32:
-        *lo = 0;
-        *hi = ((i128)1 << 32) - 1;
-        return true;
-    case TY_U64:
-        *lo = 0;
-        *hi = ((i128)1 << 64) - 1;
-        return true;
+    case LANG_EXPR_BINARY:
+      return conv_ast_binary(a, e);
     default:
-        return false;
-    }
-}
-
-static LinExpr *lin_new(Verifier *v, i128 c, LinTerm *terms, size_t n) {
-    LinExpr *e = (LinExpr *)arena_alloc(&v->arena, sizeof(LinExpr));
-    e->c = c;
-    e->terms = NULL;
-    e->n = 0;
-    if (n > 0) {
-        LinTerm *copy =
-            (LinTerm *)arena_alloc(&v->arena, n * sizeof(LinTerm));
-        size_t i;
-        size_t out = 0;
-        for (i = 0; i < n; i++) {
-            if (terms[i].coef != 0) {
-                size_t j;
-                bool merged = false;
-                for (j = 0; j < out; j++) {
-                    if (copy[j].var == terms[i].var) {
-                        copy[j].coef += terms[i].coef;
-                        merged = true;
-                        break;
-                    }
-                }
-                if (!merged) {
-                    copy[out].var = terms[i].var;
-                    copy[out].coef = terms[i].coef;
-                    out++;
-                }
-            }
-        }
-        {
-            size_t w = 0;
-            for (i = 0; i < out; i++) {
-                if (copy[i].coef != 0) {
-                    if (w != i) {
-                        copy[w] = copy[i];
-                    }
-                    w++;
-                }
-            }
-            out = w;
-        }
-        e->terms = copy;
-        e->n = out;
-    }
-    return e;
-}
-
-static LinExpr *lin_const(Verifier *v, i128 c) {
-    return lin_new(v, c, NULL, 0);
-}
-
-static LinExpr *lin_var(Verifier *v, uint32_t var) {
-    LinTerm term;
-    term.var = var;
-    term.coef = 1;
-    return lin_new(v, 0, &term, 1);
-}
-
-static LinExpr *lin_neg(Verifier *v, const LinExpr *a) {
-    LinTerm *terms = NULL;
-    size_t i;
-    if (a->n > 0) {
-        terms = (LinTerm *)arena_alloc(&v->arena,
-                                       a->n * sizeof(LinTerm));
-        for (i = 0; i < a->n; i++) {
-            terms[i].var = a->terms[i].var;
-            terms[i].coef = -a->terms[i].coef;
-        }
-    }
-    return lin_new(v, -a->c, terms, a->n);
-}
-
-static LinExpr *lin_add2(Verifier *v, const LinExpr *a, const LinExpr *b,
-                         bool subtract) {
-    size_t n = a->n + b->n;
-    LinTerm *terms = NULL;
-    size_t i;
-    if (n > 0) {
-        terms = (LinTerm *)arena_alloc(&v->arena, n * sizeof(LinTerm));
-        for (i = 0; i < a->n; i++) {
-            terms[i] = a->terms[i];
-        }
-        for (i = 0; i < b->n; i++) {
-            terms[a->n + i].var = b->terms[i].var;
-            terms[a->n + i].coef =
-                subtract ? -b->terms[i].coef : b->terms[i].coef;
-        }
-    }
-    return lin_new(v, subtract ? a->c - b->c : a->c + b->c, terms, n);
-}
-
-static LinExpr *lin_scale(Verifier *v, const LinExpr *a, i128 k) {
-    LinTerm *terms = NULL;
-    size_t i;
-    if (k == 0) {
-        return lin_const(v, 0);
-    }
-    if (a->n > 0) {
-        terms = (LinTerm *)arena_alloc(&v->arena,
-                                       a->n * sizeof(LinTerm));
-        for (i = 0; i < a->n; i++) {
-            terms[i].var = a->terms[i].var;
-            terms[i].coef = a->terms[i].coef * k;
-        }
-    }
-    return lin_new(v, a->c * k, terms, a->n);
-}
-
-static bool lin_is_const(const LinExpr *a) {
-    return a->n == 0;
-}
-
-static i128 lin_const_value(const LinExpr *a) {
-    return a->c;
-}
-
-static bool vnew_var(Verifier *v, const char *name, TypeId type,
-                     bool is_bool, uint32_t *out_idx) {
-    i128 lo;
-    i128 hi;
-    size_t i;
-    char unique[96];
-    const char *use_name = name;
-    if (v->nvars >= V_MAX_VARS) {
-        vunsup(v, "variable budget exceeded");
-        return false;
-    }
-    if (!vtype_range(v, type, &lo, &hi)) {
-        vunsup(v, "contract variable type is not bool or integer");
-        return false;
-    }
-    for (i = 0; i < v->nvars; i++) {
-        if (strcmp(v->vars[i].name, use_name) == 0) {
-            (void)snprintf(unique, sizeof(unique), "%s_%zu", use_name,
-                           v->nvars);
-            use_name = unique;
-            break;
-        }
-    }
-    *out_idx = (uint32_t)v->nvars;
-    v->vars[v->nvars].name = vstrdup(use_name);
-    v->vars[v->nvars].type = type;
-    v->vars[v->nvars].is_bool = is_bool;
-    v->vars[v->nvars].lo = lo;
-    v->vars[v->nvars].hi = hi;
-    v->nvars++;
-    return true;
-}
-
-static FNode *fnode_new(Verifier *v, FKind kind) {
-    FNode *f = (FNode *)arena_alloc(&v->arena, sizeof(FNode));
-    f->kind = kind;
-    return f;
-}
-
-static FNode *f_true(Verifier *v) {
-    return fnode_new(v, F_TRUE);
-}
-
-static FNode *f_false(Verifier *v) {
-    return fnode_new(v, F_FALSE);
-}
-
-static FNode *f_bool_const(Verifier *v, bool b) {
-    return b ? f_true(v) : f_false(v);
-}
-
-static FNode *f_not(Verifier *v, FNode *a) {
-    if (a->kind == F_TRUE) {
-        return f_false(v);
-    }
-    if (a->kind == F_FALSE) {
-        return f_true(v);
-    }
-    if (a->kind == F_NOT) {
-        return a->a;
-    }
-    {
-        FNode *n = fnode_new(v, F_NOT);
-        n->a = a;
-        return n;
-    }
-}
-
-static FNode *f_and(Verifier *v, FNode *a, FNode *b) {
-    if (a->kind == F_FALSE || b->kind == F_FALSE) {
-        return f_false(v);
-    }
-    if (a->kind == F_TRUE) {
-        return b;
-    }
-    if (b->kind == F_TRUE) {
-        return a;
-    }
-    if (a == b) {
-        return a;
-    }
-    {
-        FNode *n = fnode_new(v, F_AND);
-        n->a = a;
-        n->b = b;
-        return n;
-    }
-}
-
-static FNode *f_or(Verifier *v, FNode *a, FNode *b) {
-    if (a->kind == F_TRUE || b->kind == F_TRUE) {
-        return f_true(v);
-    }
-    if (a->kind == F_FALSE) {
-        return b;
-    }
-    if (b->kind == F_FALSE) {
-        return a;
-    }
-    if (a == b) {
-        return a;
-    }
-    {
-        FNode *n = fnode_new(v, F_OR);
-        n->a = a;
-        n->b = b;
-        return n;
-    }
-}
-
-static FNode *f_cmp(Verifier *v, FCmpOp op, LinExpr *lhs, LinExpr *rhs) {
-    FNode *n = fnode_new(v, F_CMP);
-    n->op = op;
-    n->lhs = lhs;
-    n->rhs = rhs;
-    return n;
-}
-
-static FNode *f_int_cmp(Verifier *v, BinOp op, LinExpr *lhs, LinExpr *rhs) {
-    FCmpOp cop;
-    switch (op) {
-    case BIN_EQ: cop = FCMP_EQ; break;
-    case BIN_NE: cop = FCMP_NE; break;
-    case BIN_LT: cop = FCMP_LT; break;
-    case BIN_LE: cop = FCMP_LE; break;
-    case BIN_GT: cop = FCMP_GT; break;
-    default: cop = FCMP_GE; break;
-    }
-    return f_cmp(v, cop, lhs, rhs);
-}
-
-static FNode *f_bool_eq2(Verifier *v, FNode *a, FNode *b, bool is_eq) {
-    FNode *both = f_and(v, a, b);
-    FNode *neither = f_and(v, f_not(v, a), f_not(v, b));
-    FNode *eq = f_or(v, both, neither);
-    return is_eq ? eq : f_not(v, eq);
+      return vnew(a, VE_UNKNOWN);
+  }
 }
 
 /* ------------------------------------------------------------------ */
-/* Contract expression conversion                                      */
+/* Dedicated parser for refinement predicates recovered from source    */
 /* ------------------------------------------------------------------ */
 
-static bool eval_sym_expr(Verifier *v, Expr *e, SymVal *env, size_t env_n,
-                          SymVal *out);
+typedef enum MTokKind { MT_EOF, MT_INT, MT_FLOAT, MT_IDENT, MT_OP } MTokKind;
 
-static SymVal sym_invalid(void) {
-    SymVal s;
-    memset(&s, 0, sizeof(s));
-    return s;
+typedef struct MTok {
+  MTokKind kind;
+  lang_i128 ival;
+  double fval;
+  char text[24];
+  uint32_t line;
+  uint32_t col;
+} MTok;
+
+typedef struct MiniParser {
+  const char *s;
+  size_t len;
+  size_t pos;
+  uint32_t line;
+  uint32_t col;
+  MTok cur;
+  int error;
+  int depth;
+  VArena *arena;
+} MiniParser;
+
+static void mp_advance(MiniParser *m) {
+  if (m->pos >= m->len) {
+    return;
+  }
+  char c = m->s[m->pos++];
+  if (c == '\n') {
+    m->line++;
+    m->col = 1u;
+  } else {
+    m->col++;
+  }
 }
 
-static bool eval_sym_chain(Verifier *v, Expr *e, SymVal *env, size_t env_n,
-                           SymVal *out) {
-    Expr *first = e->u.chain.first;
-    SymVal cur;
-    size_t i;
-    if (!eval_sym_expr(v, first, env, env_n, &cur)) {
-        return false;
-    }
-    for (i = 0; i < e->u.chain.count; i++) {
-        Expr *rhs_e = e->u.chain.rest[i];
-        BinOp op = e->u.chain.ops[i].op;
-        SymVal rhs;
-        if (!eval_sym_expr(v, rhs_e, env, env_n, &rhs)) {
-            return false;
-        }
-        if (op == BIN_AND || op == BIN_OR) {
-            if (!cur.is_bool || !rhs.is_bool) {
-                vunsup(v, "non-boolean logical operand in contract");
-                return false;
-            }
-            cur.bf = (op == BIN_AND) ? f_and(v, cur.bf, rhs.bf)
-                                     : f_or(v, cur.bf, rhs.bf);
-            cur.lin = NULL;
-            continue;
-        }
-        if (op == BIN_BITAND || op == BIN_BITOR || op == BIN_BITXOR ||
-            op == BIN_SHL || op == BIN_SHR) {
-            vunsup(v, "bitwise and shift operators are not supported in the verified fragment");
-            return false;
-        }
-        if (op == BIN_ADD || op == BIN_SUB || op == BIN_MUL ||
-            op == BIN_DIV || op == BIN_MOD) {
-            TypeId ty = first->resolved_type;
-            if (cur.is_bool || rhs.is_bool ||
-                !vtype_is_signed_int(v, ty)) {
-                vunsup(v, "unsigned or non-integer arithmetic in contract");
-                return false;
-            }
-            if (op == BIN_ADD) {
-                cur.lin = lin_add2(v, cur.lin, rhs.lin, false);
-            } else if (op == BIN_SUB) {
-                cur.lin = lin_add2(v, cur.lin, rhs.lin, true);
-            } else if (op == BIN_MUL) {
-                if (lin_is_const(cur.lin)) {
-                    cur.lin = lin_scale(v, rhs.lin,
-                                        lin_const_value(cur.lin));
-                } else if (lin_is_const(rhs.lin)) {
-                    cur.lin = lin_scale(v, cur.lin,
-                                        lin_const_value(rhs.lin));
-                } else {
-                    vunsup(v, "nonlinear multiplication in contract");
-                    return false;
-                }
-            } else {
-                i128 a;
-                i128 b;
-                i128 r;
-                if (!lin_is_const(cur.lin) || !lin_is_const(rhs.lin)) {
-                    vunsup(v, "symbolic division or modulo in contract");
-                    return false;
-                }
-                a = lin_const_value(cur.lin);
-                b = lin_const_value(rhs.lin);
-                if (b == 0) {
-                    vunsup(v, "contract division by zero");
-                    return false;
-                }
-                if (op == BIN_DIV) {
-                    if ((a == -((i128)1 << 63) && b == -1)) {
-                        vunsup(v, "contract division overflow");
-                        return false;
-                    }
-                    r = a / b;
-                } else {
-                    if ((a == -((i128)1 << 63) && b == -1)) {
-                        vunsup(v, "contract modulo overflow");
-                        return false;
-                    }
-                    r = a % b;
-                }
-                cur.lin = lin_const(v, r);
-            }
-            cur.is_bool = false;
-            continue;
-        }
-        /* Comparison or equality. */
-        if (op == BIN_EQ || op == BIN_NE) {
-            bool is_eq = (op == BIN_EQ);
-            if (cur.is_bool && rhs.is_bool) {
-                cur.bf = f_bool_eq2(v, cur.bf, rhs.bf, is_eq);
-                cur.lin = NULL;
-                continue;
-            }
-            if (cur.is_bool != rhs.is_bool) {
-                vunsup(v, "contract comparison between bool and integer");
-                return false;
-            }
-            cur.bf = f_int_cmp(v, op, cur.lin, rhs.lin);
-            cur.is_bool = true;
-            cur.lin = NULL;
-            continue;
-        }
-        if (cur.is_bool || rhs.is_bool) {
-            vunsup(v, "relational comparison on bool in contract");
-            return false;
-        }
-        cur.bf = f_int_cmp(v, op, cur.lin, rhs.lin);
-        cur.is_bool = true;
-        cur.lin = NULL;
-    }
-    *out = cur;
-    return true;
-}
-
-static bool eval_sym_expr(Verifier *v, Expr *e, SymVal *env, size_t env_n,
-                          SymVal *out) {
-    *out = sym_invalid();
-    if (e == NULL) {
-        return false;
-    }
-    if (e->has_int_const) {
-        i128 mag = (i128)e->int_const_mag;
-        LinExpr *lin = lin_const(v, e->int_const_neg ? -mag : mag);
-        out->valid = true;
-        out->is_bool = false;
-        out->lin = lin;
-        return true;
-    }
-    if (e->is_const && e->const_kind == CONST_BOOL) {
-        out->valid = true;
-        out->is_bool = true;
-        out->bf = f_bool_const(v, e->const_bool);
-        return true;
-    }
-    switch (e->kind) {
-    case EX_INT: {
-        LinExpr *lin = lin_const(v, (i128)e->u.int_lit.value);
-        out->valid = true;
-        out->is_bool = false;
-        out->lin = lin;
-        return true;
-    }
-    case EX_BOOL:
-        out->valid = true;
-        out->is_bool = true;
-        out->bf = f_bool_const(v, e->u.bool_lit.value);
-        return true;
-    case EX_VAR: {
-        uint32_t slot = e->local_slot;
-        if (e->is_const) {
-            vunsup(v, "contract constant is outside the verified fragment");
-            return false;
-        }
-        if ((size_t)slot >= env_n || !env[slot].valid) {
-            vunsup(v, "contract references a value outside the verified fragment");
-            return false;
-        }
-        *out = env[slot];
-        if (vtype_is_bool(v, e->resolved_type) != out->is_bool) {
-            vunsup(v, "contract variable type mismatch");
-            return false;
-        }
-        return true;
-    }
-    case EX_GROUP:
-        if (!eval_sym_expr(v, e->u.group.inner, env, env_n, out)) {
-            return false;
-        }
-        return true;
-    case EX_UNARY: {
-        SymVal in;
-        if (!eval_sym_expr(v, e->u.unary.operand, env, env_n, &in)) {
-            return false;
-        }
-        if (e->u.unary.op == UNARY_NEG) {
-            if (in.is_bool) {
-                vunsup(v, "arithmetic negation on bool in contract");
-                return false;
-            }
-            out->valid = true;
-            out->is_bool = false;
-            out->lin = lin_neg(v, in.lin);
-            return true;
-        }
-        if (e->u.unary.op == UNARY_NOT) {
-            if (!in.is_bool) {
-                vunsup(v, "logical negation on integer in contract");
-                return false;
-            }
-            out->valid = true;
-            out->is_bool = true;
-            out->bf = f_not(v, in.bf);
-            return true;
-        }
-        if (e->u.unary.op == UNARY_BITNOT) {
-            vunsup(v, "bitwise not is not supported in the verified fragment");
-            return false;
-        }
-        vunsup(v, "dereference is not supported in the verified fragment");
-        return false;
-    }
-    case EX_CHAIN:
-        return eval_sym_chain(v, e, env, env_n, out);
-    case EX_CALL:
-        vunsup(v, "function calls are not supported in the verified fragment");
-        return false;
-    case EX_METHOD_CALL:
-        vunsup(v, "method calls are not supported in the verified fragment");
-        return false;
-    case EX_STR:
-        vunsup(v, "string expressions are not supported in the verified fragment");
-        return false;
-    default:
-        vunsup(v, "unsupported contract expression in the verified fragment");
-        return false;
-    }
-}
-
-/* ------------------------------------------------------------------ */
-/* NNF, DNF, Fourier-Motzkin feasibility and model extraction          */
-/* ------------------------------------------------------------------ */
-
-static FNode *nnf(Verifier *v, FNode *f, bool neg) {
-    switch (f->kind) {
-    case F_TRUE:
-        return f_bool_const(v, !neg);
-    case F_FALSE:
-        return f_bool_const(v, neg);
-    case F_NOT:
-        return nnf(v, f->a, !neg);
-    case F_AND: {
-        FNode *a = nnf(v, f->a, neg);
-        FNode *b = nnf(v, f->b, neg);
-        return neg ? f_or(v, a, b) : f_and(v, a, b);
-    }
-    case F_OR: {
-        FNode *a = nnf(v, f->a, neg);
-        FNode *b = nnf(v, f->b, neg);
-        return neg ? f_and(v, a, b) : f_or(v, a, b);
-    }
-    case F_CMP: {
-        FCmpOp op = f->op;
-        if (!neg) {
-            if (op == FCMP_NE) {
-                return f_or(v, f_cmp(v, FCMP_LT, f->lhs, f->rhs),
-                            f_cmp(v, FCMP_GT, f->lhs, f->rhs));
-            }
-            return f;
-        }
-        switch (op) {
-        case FCMP_EQ:
-            return f_or(v, f_cmp(v, FCMP_LT, f->lhs, f->rhs),
-                        f_cmp(v, FCMP_GT, f->lhs, f->rhs));
-        case FCMP_NE:
-            return f_cmp(v, FCMP_EQ, f->lhs, f->rhs);
-        case FCMP_LT:
-            return f_cmp(v, FCMP_GE, f->lhs, f->rhs);
-        case FCMP_LE:
-            return f_cmp(v, FCMP_GT, f->lhs, f->rhs);
-        case FCMP_GT:
-            return f_cmp(v, FCMP_LE, f->lhs, f->rhs);
-        case FCMP_GE:
-            return f_cmp(v, FCMP_LT, f->lhs, f->rhs);
-        }
-        return f_false(v);
-    }
-    }
-    return f_false(v);
-}
-
-typedef struct AtomList {
-    FNode *atoms[V_MAX_ATOMS];
-    size_t n;
-} AtomList;
-
-typedef struct Dnf {
-    AtomList *items;
-    size_t n;
-    size_t cap;
-} Dnf;
-
-static void dnf_init(Dnf *d) {
-    memset(d, 0, sizeof(*d));
-}
-
-static void dnf_free(Dnf *d) {
-    free(d->items);
-    memset(d, 0, sizeof(*d));
-}
-
-static bool dnf_push(Dnf *d, const AtomList *list) {
-    if (d->n >= V_MAX_DISJUNCTS) {
-        return false;
-    }
-    if (d->n == d->cap) {
-        size_t new_cap = d->cap == 0 ? 8u : d->cap * 2u;
-        AtomList *tmp;
-        if (new_cap > V_MAX_DISJUNCTS) {
-            new_cap = V_MAX_DISJUNCTS;
-        }
-        tmp = (AtomList *)realloc(d->items, new_cap * sizeof(AtomList));
-        if (tmp == NULL) {
-            internal_error_fatal("out of memory in verifier DNF");
-        }
-        d->items = tmp;
-        d->cap = new_cap;
-    }
-    d->items[d->n++] = *list;
-    return true;
-}
-
-static bool dnf_expand(Verifier *v, FNode *f, const Dnf *in, Dnf *out) {
-    switch (f->kind) {
-    case F_TRUE: {
-        size_t i;
-        for (i = 0; i < in->n; i++) {
-            if (!dnf_push(out, &in->items[i])) {
-                vunsup(v, "boolean disjunction budget exceeded");
-                return false;
-            }
-        }
-        return true;
-    }
-    case F_FALSE:
-        return true;
-    case F_AND: {
-        Dnf tmp;
-        bool ok;
-        dnf_init(&tmp);
-        if (!dnf_expand(v, f->a, in, &tmp)) {
-            dnf_free(&tmp);
-            return false;
-        }
-        ok = dnf_expand(v, f->b, &tmp, out);
-        dnf_free(&tmp);
-        return ok;
-    }
-    case F_OR:
-        if (!dnf_expand(v, f->a, in, out)) {
-            return false;
-        }
-        return dnf_expand(v, f->b, in, out);
-    case F_CMP: {
-        size_t i;
-        for (i = 0; i < in->n; i++) {
-            AtomList copy = in->items[i];
-            if (copy.n >= V_MAX_ATOMS) {
-                vunsup(v, "boolean atom budget exceeded");
-                return false;
-            }
-            copy.atoms[copy.n++] = f;
-            if (!dnf_push(out, &copy)) {
-                vunsup(v, "boolean disjunction budget exceeded");
-                return false;
-            }
-        }
-        return true;
-    }
-    case F_NOT:
-        return dnf_expand(v, nnf(v, f, false), in, out);
-    }
-    return false;
-}
-
-typedef struct FmC {
-    i128 a[V_MAX_VARS];
-    i128 b;
-} FmC;
-
-typedef struct FmSys {
-    FmC *cs;
-    size_t n;
-    size_t cap;
-} FmSys;
-
-static void fm_free(FmSys *s) {
-    free(s->cs);
-    memset(s, 0, sizeof(*s));
-}
-
-static bool fm_add(FmSys *s, const FmC *c, bool *contradiction) {
-    bool all_zero = true;
-    size_t i;
-    for (i = 0; i < V_MAX_VARS; i++) {
-        if (c->a[i] != 0) {
-            all_zero = false;
-            break;
-        }
-    }
-    if (all_zero) {
-        if (c->b < 0) {
-            *contradiction = true;
-        }
-        return true;
-    }
-    if (s->n >= V_MAX_CONSTRAINTS) {
-        return false;
-    }
-    if (s->n == s->cap) {
-        size_t new_cap = s->cap == 0 ? 16u : s->cap * 2u;
-        FmC *tmp;
-        if (new_cap > V_MAX_CONSTRAINTS) {
-            new_cap = V_MAX_CONSTRAINTS;
-        }
-        tmp = (FmC *)realloc(s->cs, new_cap * sizeof(FmC));
-        if (tmp == NULL) {
-            internal_error_fatal("out of memory in verifier solver");
-        }
-        s->cs = tmp;
-        s->cap = new_cap;
-    }
-    s->cs[s->n++] = *c;
-    return true;
-}
-
-#define I128_LIMIT (((i128)1) << 120)
-
-static bool i128_abs_safe(i128 x, i128 *out) {
-    if (x == -I128_LIMIT) {
-        return false;
-    }
-    *out = x < 0 ? -x : x;
-    return true;
-}
-
-static bool safe_mul(i128 a, i128 b, i128 *out) {
-    i128 aa;
-    i128 bb;
-    if (a == 0 || b == 0) {
-        *out = 0;
-        return true;
-    }
-    if (!i128_abs_safe(a, &aa) || !i128_abs_safe(b, &bb)) {
-        return false;
-    }
-    if (aa > I128_LIMIT / bb) {
-        return false;
-    }
-    *out = a * b;
-    if (*out > I128_LIMIT || *out < -I128_LIMIT) {
-        return false;
-    }
-    return true;
-}
-
-static bool safe_add(i128 a, i128 b, i128 *out) {
-    i128 r;
-    if ((b > 0 && a > I128_LIMIT - b) ||
-        (b < 0 && a < -I128_LIMIT - b)) {
-        return false;
-    }
-    r = a + b;
-    *out = r;
-    return true;
-}
-
-static bool atom_to_conj(Verifier *v, FNode *atom, FmSys *sys,
-                         bool *contradiction) {
-    LinExpr *diff;
-    LinExpr *neg = NULL;
-    FmC c;
-    memset(&c, 0, sizeof(c));
-    if (atom->kind != F_CMP) {
-        vunsup(v, "internal verifier formula error");
-        return false;
-    }
-    diff = lin_add2(v, atom->lhs, atom->rhs, true);
-    switch (atom->op) {
-    case FCMP_EQ:
-        neg = lin_neg(v, diff);
-        if (!atom_to_conj(v, f_cmp(v, FCMP_LE, diff, lin_const(v, 0)),
-                          sys, contradiction)) {
-            return false;
-        }
-        if (*contradiction) {
-            return true;
-        }
-        return atom_to_conj(v, f_cmp(v, FCMP_LE, neg, lin_const(v, 0)),
-                            sys, contradiction);
-    case FCMP_LE:
-    case FCMP_LT: {
-        size_t i;
-        LinExpr *zero;
-        if (diff->n > V_MAX_VARS) {
-            vunsup(v, "contract expression too large");
-            return false;
-        }
-        for (i = 0; i < diff->n; i++) {
-            if (diff->terms[i].var >= v->nvars) {
-                vunsup(v, "internal verifier variable error");
-                return false;
-            }
-            c.a[diff->terms[i].var] = diff->terms[i].coef;
-        }
-        zero = lin_const(v, 0);
-        c.b = (atom->op == FCMP_LT ? (i128)-1 : (i128)0) - diff->c;
-        (void)zero;
-        return fm_add(sys, &c, contradiction);
-    }
-    case FCMP_GE:
-    case FCMP_GT:
-        neg = lin_neg(v, diff);
-        return atom_to_conj(
-            v, f_cmp(v, atom->op == FCMP_GT ? FCMP_LT : FCMP_LE, neg,
-                     lin_const(v, 0)),
-            sys, contradiction);
-    case FCMP_NE:
-        vunsup(v, "internal verifier NE atom");
-        return false;
-    }
-    return false;
-}
-
-static bool fm_build_initial(Verifier *v, const AtomList *atoms, FmSys *sys,
-                             bool *contradiction) {
-    size_t i;
-    for (i = 0; i < v->nvars; i++) {
-        FmC c;
-        memset(&c, 0, sizeof(c));
-        c.a[i] = 1;
-        c.b = v->vars[i].hi;
-        if (!fm_add(sys, &c, contradiction) || *contradiction) {
-            return !*contradiction;
-        }
-        memset(&c, 0, sizeof(c));
-        c.a[i] = -1;
-        c.b = -v->vars[i].lo;
-        if (!fm_add(sys, &c, contradiction) || *contradiction) {
-            return !*contradiction;
-        }
-    }
-    for (i = 0; i < atoms->n; i++) {
-        if (!atom_to_conj(v, atoms->atoms[i], sys, contradiction)) {
-            return false;
-        }
-        if (*contradiction) {
-            return false;
-        }
-    }
-    return true;
-}
-
-/* Returns false on solver budget/overflow error; *contradiction is set on
- * exact unsatisfiability. */
-static bool fm_eliminate(Verifier *v, const FmSys *cur, size_t k,
-                         FmSys *next, bool *contradiction) {
-    size_t i;
-    size_t j;
-    size_t *pos;
-    size_t *neg;
-    size_t npos = 0;
-    size_t nneg = 0;
-    if (cur->n > 0) {
-        pos = (size_t *)malloc(cur->n * sizeof(size_t));
-        neg = (size_t *)malloc(cur->n * sizeof(size_t));
-        if (pos == NULL || neg == NULL) {
-            free(pos);
-            free(neg);
-            internal_error_fatal("out of memory in verifier solver");
-        }
-    } else {
-        pos = NULL;
-        neg = NULL;
-    }
-    for (i = 0; i < cur->n; i++) {
-        i128 a = cur->cs[i].a[k];
-        if (a > 0) {
-            pos[npos++] = i;
-        } else if (a < 0) {
-            neg[nneg++] = i;
-        } else {
-            if (!fm_add(next, &cur->cs[i], contradiction)) {
-                free(pos);
-                free(neg);
-                vunsup(v, "solver constraint budget exceeded");
-                return false;
-            }
-            if (*contradiction) {
-                free(pos);
-                free(neg);
-                return true;
-            }
-        }
-    }
-    for (i = 0; i < nneg; i++) {
-        const FmC *L = &cur->cs[neg[i]];
-        for (j = 0; j < npos; j++) {
-            const FmC *U = &cur->cs[pos[j]];
-            FmC nc;
-            i128 mult_l = U->a[k];
-            i128 mult_u = -L->a[k];
-            size_t t;
-            bool ok = true;
-            memset(&nc, 0, sizeof(nc));
-            for (t = 0; t < V_MAX_VARS; t++) {
-                i128 p1;
-                i128 p2;
-                i128 sum;
-                if (!safe_mul(mult_l, L->a[t], &p1) ||
-                    !safe_mul(mult_u, U->a[t], &p2) ||
-                    !safe_add(p1, p2, &sum)) {
-                    ok = false;
-                    break;
-                }
-                nc.a[t] = (t == k) ? 0 : sum;
-            }
-            if (ok) {
-                i128 b1;
-                i128 b2;
-                i128 bsum;
-                if (!safe_mul(mult_l, L->b, &b1) ||
-                    !safe_mul(mult_u, U->b, &b2) ||
-                    !safe_add(b1, b2, &bsum)) {
-                    ok = false;
-                } else {
-                    nc.b = bsum;
-                }
-            }
-            if (!ok) {
-                free(pos);
-                free(neg);
-                vunsup(v, "solver arithmetic budget exceeded");
-                return false;
-            }
-            if (!fm_add(next, &nc, contradiction)) {
-                free(pos);
-                free(neg);
-                vunsup(v, "solver constraint budget exceeded");
-                return false;
-            }
-            if (*contradiction) {
-                free(pos);
-                free(neg);
-                return true;
-            }
-        }
-    }
-    free(pos);
-    free(neg);
-    return true;
-}
-
-static i128 floor_div(i128 n, i128 d) {
-    i128 q = n / d;
-    i128 r = n % d;
-    if (r != 0 && ((r < 0) != (d < 0))) {
-        q--;
-    }
-    return q;
-}
-
-static i128 ceil_div(i128 n, i128 d) {
-    i128 q = n / d;
-    i128 r = n % d;
-    if (r != 0 && ((r > 0) == (d > 0))) {
-        q++;
-    }
-    return q;
-}
-
-static bool f_eval(const FNode *f, const i128 *vals);
-
-static i128 lin_eval(const LinExpr *e, const i128 *vals) {
-    i128 r = e->c;
-    size_t i;
-    for (i = 0; i < e->n; i++) {
-        r += e->terms[i].coef * vals[e->terms[i].var];
-    }
-    return r;
-}
-
-static bool f_eval(const FNode *f, const i128 *vals) {
-    switch (f->kind) {
-    case F_TRUE:
-        return true;
-    case F_FALSE:
-        return false;
-    case F_NOT:
-        return !f_eval(f->a, vals);
-    case F_AND:
-        return f_eval(f->a, vals) && f_eval(f->b, vals);
-    case F_OR:
-        return f_eval(f->a, vals) || f_eval(f->b, vals);
-    case F_CMP: {
-        i128 l = lin_eval(f->lhs, vals);
-        i128 r = lin_eval(f->rhs, vals);
-        switch (f->op) {
-        case FCMP_EQ: return l == r;
-        case FCMP_NE: return l != r;
-        case FCMP_LT: return l < r;
-        case FCMP_LE: return l <= r;
-        case FCMP_GT: return l > r;
-        case FCMP_GE: return l >= r;
-        }
-        return false;
-    }
-    }
-    return false;
-}
-
-typedef enum SolveStatus {
-    SOLVE_UNSAT = 0,
-    SOLVE_SAT,
-    SOLVE_UNKNOWN
-} SolveStatus;
-
-typedef struct SolveModel {
-    bool has;
-    i128 vals[V_MAX_VARS];
-} SolveModel;
-
-static SolveStatus fm_solve_conj(Verifier *v, const AtomList *atoms,
-                                 SolveModel *out_model, const char **note) {
-    FmSys *levels;
-    size_t k;
-    FmC initial;
-    FmSys start;
-    bool contradiction = false;
-    bool ok = true;
-    SolveStatus status = SOLVE_UNKNOWN;
-    memset(&initial, 0, sizeof(initial));
-    (void)initial;
-    memset(&start, 0, sizeof(start));
-    if (v->nvars == 0) {
-        if (!fm_build_initial(v, atoms, &start, &contradiction)) {
-            fm_free(&start);
-            return SOLVE_UNSAT;
-        }
-        fm_free(&start);
-        out_model->has = true;
-        memset(out_model->vals, 0, sizeof(out_model->vals));
-        return SOLVE_SAT;
-    }
-    levels = (FmSys *)calloc(v->nvars + 1u, sizeof(FmSys));
-    if (levels == NULL) {
-        internal_error_fatal("out of memory in verifier solver");
-    }
-    if (!fm_build_initial(v, atoms, &levels[0], &contradiction)) {
-        fm_free(&levels[0]);
-        free(levels);
-        *note = contradiction ? NULL : v->unsup;
-        return SOLVE_UNSAT;
-    }
-    if (contradiction) {
-        fm_free(&levels[0]);
-        free(levels);
-        return SOLVE_UNSAT;
-    }
-    for (k = 0; k < v->nvars; k++) {
-        contradiction = false;
-        if (!fm_eliminate(v, &levels[k], k, &levels[k + 1],
-                          &contradiction)) {
-            ok = false;
-            break;
-        }
-        if (contradiction) {
-            status = SOLVE_UNSAT;
-            ok = false;
-            break;
-        }
-    }
-    if (ok) {
-        for (k = 0; k < levels[v->nvars].n; k++) {
-            if (levels[v->nvars].cs[k].b < 0) {
-                status = SOLVE_UNSAT;
-                ok = false;
-                break;
-            }
-        }
-        if (ok) {
-            i128 vals[V_MAX_VARS];
-            bool has_val[V_MAX_VARS];
-            bool model_ok = true;
-            memset(vals, 0, sizeof(vals));
-            memset(has_val, 0, sizeof(has_val));
-            for (k = v->nvars; k > 0; k--) {
-                size_t idx = k - 1u;
-                bool has_lo = false;
-                bool has_hi = false;
-                i128 lo = 0;
-                i128 hi = 0;
-                size_t ci;
-                for (ci = 0; ci < levels[idx].n; ci++) {
-                    const FmC *c = &levels[idx].cs[ci];
-                    i128 rhs = c->b;
-                    i128 a = c->a[idx];
-                    size_t j;
-                    bool sub_ok = true;
-                    for (j = idx + 1u; j < v->nvars; j++) {
-                        i128 prod;
-                        if (c->a[j] == 0) {
-                            continue;
-                        }
-                        if (!has_val[j] ||
-                            !safe_mul(c->a[j], vals[j], &prod) ||
-                            !safe_add(rhs, -prod, &rhs)) {
-                            sub_ok = false;
-                            break;
-                        }
-                    }
-                    if (!sub_ok) {
-                        model_ok = false;
-                        break;
-                    }
-                    if (a > 0) {
-                        i128 ub = floor_div(rhs, a);
-                        if (!has_hi || ub < hi) {
-                            hi = ub;
-                            has_hi = true;
-                        }
-                    } else if (a < 0) {
-                        i128 lb = ceil_div(-rhs, -a);
-                        if (!has_lo || lb > lo) {
-                            lo = lb;
-                            has_lo = true;
-                        }
-                    } else if (rhs < 0) {
-                        model_ok = false;
-                        break;
-                    }
-                }
-                if (!model_ok) {
-                    break;
-                }
-                if (has_lo && has_hi && lo > hi) {
-                    model_ok = false;
-                    break;
-                }
-                {
-                    i128 vchosen = 0;
-                    if (has_lo && vchosen < lo) {
-                        vchosen = lo;
-                    }
-                    if (has_hi && vchosen > hi) {
-                        vchosen = hi;
-                    }
-                    vals[idx] = vchosen;
-                    has_val[idx] = true;
-                }
-            }
-            if (model_ok) {
-                size_t ci;
-                for (ci = 0; ci < levels[0].n; ci++) {
-                    const FmC *c = &levels[0].cs[ci];
-                    i128 sum = c->b;
-                    size_t j;
-                    for (j = 0; j < v->nvars; j++) {
-                        sum -= c->a[j] * vals[j];
-                    }
-                    if (sum < 0) {
-                        model_ok = false;
-                        break;
-                    }
-                }
-            }
-            if (model_ok) {
-                out_model->has = true;
-                memcpy(out_model->vals, vals, sizeof(vals));
-                status = SOLVE_SAT;
-            } else {
-                vunsup(v, "integer model reconstruction failed");
-                status = SOLVE_UNKNOWN;
-            }
-        }
-    }
-    for (k = 0; k <= v->nvars; k++) {
-        fm_free(&levels[k]);
-    }
-    free(levels);
-    return status;
-}
-
-static SolveStatus solve_formula(Verifier *v, FNode *f, SolveModel *out_model,
-                                 const char **note) {
-    FNode *nn;
-    Dnf input;
-    Dnf disj;
-    size_t i;
-    bool ok;
-    bool any_unknown = false;
-    const char *why = NULL;
-    memset(out_model, 0, sizeof(*out_model));
-    *note = NULL;
-    nn = nnf(v, f, false);
-    dnf_init(&input);
-    dnf_init(&disj);
-    {
-        AtomList empty;
-        memset(&empty, 0, sizeof(empty));
-        if (!dnf_push(&input, &empty)) {
-            dnf_free(&input);
-            return SOLVE_UNKNOWN;
-        }
-    }
-    ok = dnf_expand(v, nn, &input, &disj);
-    dnf_free(&input);
-    if (!ok) {
-        dnf_free(&disj);
-        *note = v->unsup != NULL ? v->unsup : "formula budget exceeded";
-        return SOLVE_UNKNOWN;
-    }
-    if (disj.n == 0) {
-        dnf_free(&disj);
-        return SOLVE_UNSAT;
-    }
-    for (i = 0; i < disj.n; i++) {
-        SolveModel model;
-        const char *cn = NULL;
-        SolveStatus st = fm_solve_conj(v, &disj.items[i], &model, &cn);
-        if (st == SOLVE_SAT) {
-            if (f_eval(f, model.vals)) {
-                *out_model = model;
-                dnf_free(&disj);
-                return SOLVE_SAT;
-            }
-            any_unknown = true;
-            why = "solver model failed validation";
-        } else if (st == SOLVE_UNKNOWN) {
-            any_unknown = true;
-            why = cn != NULL ? cn : v->unsup;
-        }
-    }
-    dnf_free(&disj);
-    if (any_unknown) {
-        *note = why != NULL ? why : "verifier solver budget exceeded";
-        return SOLVE_UNKNOWN;
-    }
-    return SOLVE_UNSAT;
-}
-
-/* ------------------------------------------------------------------ */
-/* SMT-LIB2 rendering for hashes and external solvers                  */
-/* ------------------------------------------------------------------ */
-
-typedef struct StrBuf {
-    char *data;
-    size_t len;
-    size_t cap;
-    bool failed;
-} StrBuf;
-
-static void sb_init(StrBuf *b) {
-    memset(b, 0, sizeof(*b));
-}
-
-static void sb_free(StrBuf *b) {
-    free(b->data);
-    memset(b, 0, sizeof(*b));
-}
-
-static void sb_reserve(StrBuf *b, size_t extra) {
-    size_t need;
-    size_t new_cap;
-    char *tmp;
-    if (b->failed) {
-        return;
-    }
-    if (util_add_overflow(b->len, extra, &need) ||
-        util_add_overflow(need, 1u, &need)) {
-        b->failed = true;
-        return;
-    }
-    if (need <= b->cap) {
-        return;
-    }
-    new_cap = b->cap == 0 ? 512u : b->cap;
-    while (new_cap < need) {
-        new_cap *= 2u;
-    }
-    tmp = (char *)realloc(b->data, new_cap);
-    if (tmp == NULL) {
-        b->failed = true;
-        return;
-    }
-    b->data = tmp;
-    b->cap = new_cap;
-}
-
-static void sb_bytes(StrBuf *b, const char *s, size_t n) {
-    if (b->failed || n == 0) {
-        return;
-    }
-    sb_reserve(b, n);
-    if (b->failed) {
-        return;
-    }
-    memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-}
-
-static void sb_str(StrBuf *b, const char *s) {
-    sb_bytes(b, s, strlen(s));
-}
-
-static void sb_i128(StrBuf *b, i128 x) {
-    char buf[80];
-    i128_to_str(x, buf, sizeof(buf));
-    sb_str(b, buf);
-}
-
-static void sb_smt_lin(StrBuf *b, const LinExpr *e, const Verifier *v) {
-    size_t i;
-    bool any = false;
-    if (e->n == 0) {
-        sb_i128(b, e->c);
-        return;
-    }
-    sb_str(b, "(+");
-    if (e->c != 0) {
-        sb_str(b, " ");
-        sb_i128(b, e->c);
-    }
-    for (i = 0; i < e->n; i++) {
-        const LinTerm *t = &e->terms[i];
-        i128 coef = t->coef;
-        sb_str(b, " ");
-        if (coef == 1) {
-            sb_str(b, v->vars[t->var].name);
-        } else if (coef == -1) {
-            sb_str(b, "(- ");
-            sb_str(b, v->vars[t->var].name);
-            sb_str(b, ")");
-        } else {
-            sb_str(b, "(* ");
-            sb_i128(b, coef);
-            sb_str(b, " ");
-            sb_str(b, v->vars[t->var].name);
-            sb_str(b, ")");
-        }
-        any = true;
-    }
-    (void)any;
-    sb_str(b, ")");
-}
-
-static void sb_smt_formula(StrBuf *b, const FNode *f, const Verifier *v) {
-    switch (f->kind) {
-    case F_TRUE:
-        sb_str(b, "true");
+static void mp_skip_ws(MiniParser *m) {
+  for (;;) {
+    while (m->pos < m->len) {
+      unsigned char c = (unsigned char)m->s[m->pos];
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        mp_advance(m);
+      } else {
         break;
-    case F_FALSE:
-        sb_str(b, "false");
+      }
+    }
+    if (m->pos + 1u < m->len && m->s[m->pos] == '/' &&
+        m->s[m->pos + 1u] == '/') {
+      while (m->pos < m->len && m->s[m->pos] != '\n') {
+        mp_advance(m);
+      }
+      continue;
+    }
+    if (m->pos + 1u < m->len && m->s[m->pos] == '/' &&
+        m->s[m->pos + 1u] == '*') {
+      mp_advance(m);
+      mp_advance(m);
+      while (m->pos + 1u < m->len &&
+             !(m->s[m->pos] == '*' && m->s[m->pos + 1u] == '/')) {
+        mp_advance(m);
+      }
+      if (m->pos + 1u < m->len) {
+        mp_advance(m);
+        mp_advance(m);
+      }
+      continue;
+    }
+    break;
+  }
+}
+
+static int mp_is_ident_start(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int mp_is_ident_cont(unsigned char c) {
+  return mp_is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static int mp_digit_val(unsigned char c) {
+  if (c >= '0' && c <= '9') {
+    return (int)(c - '0');
+  }
+  if (c >= 'a' && c <= 'f') {
+    return 10 + (int)(c - 'a');
+  }
+  if (c >= 'A' && c <= 'F') {
+    return 10 + (int)(c - 'A');
+  }
+  return -1;
+}
+
+static void mp_next(MiniParser *m) {
+  memset(&m->cur, 0, sizeof(m->cur));
+  mp_skip_ws(m);
+  m->cur.line = m->line;
+  m->cur.col = m->col;
+  if (m->pos >= m->len) {
+    m->cur.kind = MT_EOF;
+    return;
+  }
+  unsigned char c = (unsigned char)m->s[m->pos];
+  if ((c >= '0' && c <= '9') ||
+      (c == '.' && m->pos + 1u < m->len &&
+       (unsigned char)m->s[m->pos + 1u] >= '0' &&
+       (unsigned char)m->s[m->pos + 1u] <= '9')) {
+    size_t start = m->pos;
+    int is_float = 0;
+    int base = 10;
+    if (c == '0' && m->pos + 1u < m->len &&
+        (m->s[m->pos + 1u] == 'x' || m->s[m->pos + 1u] == 'X')) {
+      base = 16;
+      mp_advance(m);
+      mp_advance(m);
+    } else if (c == '0' && m->pos + 1u < m->len &&
+               (m->s[m->pos + 1u] == 'b' || m->s[m->pos + 1u] == 'B')) {
+      base = 2;
+      mp_advance(m);
+      mp_advance(m);
+    }
+    lang_i128 acc = 0;
+    int any = 0;
+    int overflow = 0;
+    while (m->pos < m->len) {
+      unsigned char d = (unsigned char)m->s[m->pos];
+      if (d == '_') {
+        mp_advance(m);
+        continue;
+      }
+      if (base == 10 && d == '.' && !is_float) {
+        is_float = 1;
+        mp_advance(m);
+        continue;
+      }
+      if (base == 10 && (d == 'e' || d == 'E')) {
+        is_float = 1;
+        mp_advance(m);
+        if (m->pos < m->len &&
+            (m->s[m->pos] == '+' || m->s[m->pos] == '-')) {
+          mp_advance(m);
+        }
+        continue;
+      }
+      int dv = base == 10 ? ((d >= '0' && d <= '9') ? (int)(d - '0') : -1)
+                          : mp_digit_val(d);
+      if (dv < 0 || dv >= base) {
         break;
-    case F_NOT:
-        sb_str(b, "(not ");
-        sb_smt_formula(b, f->a, v);
-        sb_str(b, ")");
-        break;
-    case F_AND:
-        sb_str(b, "(and ");
-        sb_smt_formula(b, f->a, v);
-        sb_str(b, " ");
-        sb_smt_formula(b, f->b, v);
-        sb_str(b, ")");
-        break;
-    case F_OR:
-        sb_str(b, "(or ");
-        sb_smt_formula(b, f->a, v);
-        sb_str(b, " ");
-        sb_smt_formula(b, f->b, v);
-        sb_str(b, ")");
-        break;
-    case F_CMP: {
-        const char *op;
-        bool neg = false;
-        switch (f->op) {
-        case FCMP_EQ: op = "="; break;
-        case FCMP_NE: op = "="; neg = true; break;
-        case FCMP_LT: op = "<"; break;
-        case FCMP_LE: op = "<="; break;
-        case FCMP_GT: op = ">"; break;
-        case FCMP_GE: op = ">="; break;
-        default: op = "="; break;
-        }
-        if (neg) {
-            sb_str(b, "(not ");
-        }
-        sb_str(b, "(");
-        sb_str(b, op);
-        sb_str(b, " ");
-        sb_smt_lin(b, f->lhs, v);
-        sb_str(b, " ");
-        sb_smt_lin(b, f->rhs, v);
-        sb_str(b, ")");
-        if (neg) {
-            sb_str(b, ")");
-        }
-        break;
-    }
-    }
-}
-
-static char *smt_problem(Verifier *v, FNode *f, size_t *out_len) {
-    StrBuf b;
-    size_t i;
-    sb_init(&b);
-    sb_str(&b, "(set-logic QF_LIA)\n");
-    for (i = 0; i < v->nvars; i++) {
-        sb_str(&b, "(declare-const ");
-        sb_str(&b, v->vars[i].name);
-        sb_str(&b, " Int)\n");
-    }
-    for (i = 0; i < v->nvars; i++) {
-        sb_str(&b, "(assert (and (<= ");
-        sb_i128(&b, v->vars[i].lo);
-        sb_str(&b, " ");
-        sb_str(&b, v->vars[i].name);
-        sb_str(&b, ") (<= ");
-        sb_str(&b, v->vars[i].name);
-        sb_str(&b, " ");
-        sb_i128(&b, v->vars[i].hi);
-        sb_str(&b, ")))\n");
-    }
-    sb_str(&b, "(assert ");
-    sb_smt_formula(&b, f, v);
-    sb_str(&b, ")\n(check-sat)\n");
-    if (b.failed) {
-        sb_free(&b);
-        return NULL;
-    }
-    if (out_len != NULL) {
-        *out_len = b.len;
-    }
-    return b.data;
-}
-
-/* ------------------------------------------------------------------ */
-/* Filesystem helpers, cache, and external solver invocation           */
-/* ------------------------------------------------------------------ */
-
-static long now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
-    }
-    return (long)ts.tv_sec * 1000L + (long)(ts.tv_nsec / 1000000L);
-}
-
-static bool ensure_dir(const char *path) {
-    char *tmp = vstrdup(path);
-    size_t len = strlen(tmp);
-    size_t i;
-    bool ok = true;
-    for (i = 1; i < len; i++) {
-        if (tmp[i] == '/') {
-            tmp[i] = '\0';
-            if (tmp[0] != '\0' &&
-                mkdir(tmp, 0755) != 0 && errno != EEXIST) {
-                ok = false;
-                break;
-            }
-            tmp[i] = '/';
-        }
-    }
-    if (ok && mkdir(tmp, 0755) != 0 && errno != EEXIST) {
-        ok = false;
-    }
-    free(tmp);
-    return ok;
-}
-
-static char *path_join2(const char *a, const char *b) {
-    size_t la = strlen(a);
-    size_t lb = strlen(b);
-    bool slash = la > 0 && a[la - 1u] != '/';
-    size_t need = la + lb + (slash ? 2u : 1u);
-    char *out = (char *)malloc(need);
-    if (out == NULL) {
-        internal_error_fatal("out of memory in verifier");
-    }
-    memcpy(out, a, la);
-    if (slash) {
-        out[la] = '/';
-        memcpy(out + la + 1u, b, lb);
-    } else {
-        memcpy(out + la, b, lb);
-    }
-    out[need - 1u] = '\0';
-    return out;
-}
-
-#ifndef O_NOFOLLOW
-#define O_NOFOLLOW 0
-#endif
-
-static bool write_text_file(const char *path, const char *data, size_t len) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
-    size_t off = 0;
-    if (fd < 0) {
-        return false;
-    }
-    while (off < len) {
-        ssize_t n = write(fd, data + off, len - off);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            (void)close(fd);
-            return false;
-        }
-        if (n == 0) {
-            (void)close(fd);
-            return false;
-        }
-        off += (size_t)n;
-    }
-    return close(fd) == 0;
-}
-
-static char *read_text_file(const char *path, size_t *out_len) {
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
-    struct stat st;
-    char *buf;
-    size_t off = 0;
-    if (fd < 0) {
-        return NULL;
-    }
-    if (fstat(fd, &st) != 0 || st.st_size < 0 ||
-        (uint64_t)st.st_size > (uint64_t)1024u * 1024u) {
-        (void)close(fd);
-        return NULL;
-    }
-    buf = (char *)malloc((size_t)st.st_size + 1u);
-    if (buf == NULL) {
-        (void)close(fd);
-        internal_error_fatal("out of memory in verifier");
-    }
-    while (off < (size_t)st.st_size) {
-        ssize_t n = read(fd, buf + off, (size_t)st.st_size - off);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            free(buf);
-            (void)close(fd);
-            return NULL;
-        }
-        if (n == 0) {
-            break;
-        }
-        off += (size_t)n;
-    }
-    (void)close(fd);
-    buf[off] = '\0';
-    if (out_len != NULL) {
-        *out_len = off;
-    }
-    return buf;
-}
-
-static const char *solver_identity(const VerifyOptions *opts) {
-    if (opts->solver != NULL && opts->solver[0] != '\0' &&
-        strcmp(opts->solver, "builtin") != 0) {
-        return opts->solver;
-    }
-    return V_SOLVER_BUILTIN;
-}
-
-static bool solver_is_external(const VerifyOptions *opts) {
-    return opts->solver != NULL && opts->solver[0] != '\0' &&
-           strcmp(opts->solver, "builtin") != 0;
-}
-
-static char *cache_key_for(const char *ob_hash, const VerifyOptions *opts) {
-    char keybuf[1024];
-    char hex[17];
-    uint64_t h = UINT64_C(1469598103934665603);
-    int n;
-    n = snprintf(keybuf, sizeof(keybuf), "%s|%s|%s|%s|%s", ob_hash,
-                 solver_identity(opts), LORE_VERSION, V_AXIOMS_VERSION,
-                 V_CACHE_SCHEMA);
-    if (n < 0 || (size_t)n >= sizeof(keybuf)) {
-        return vstrdup("permanent");
-    }
-    h = fnv1a_bytes(h, keybuf, (size_t)n);
-    snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)h);
-    return vstrdup(hex);
-}
-
-static void sanitize_note(char *s) {
-    size_t i;
-    if (s == NULL) {
-        return;
-    }
-    for (i = 0; s[i] != '\0'; i++) {
-        if (s[i] == '\n' || s[i] == '\r') {
-            s[i] = ' ';
-        }
-    }
-}
-
-static bool cache_load(const char *path, const char *key,
-                       VerifyObligation *ob) {
-    char *data = read_text_file(path, NULL);
-    char *line;
-    char *save = NULL;
-    bool header = false;
-    bool key_ok = false;
-    bool status_ok = false;
-    VerifyStatus status = VERIFY_UNKNOWN;
-    long time_ms = 0;
-    char *note = NULL;
-    VerifyModelEntry *model = NULL;
-    size_t nmodel = 0;
-    size_t mcap = 0;
-    if (data == NULL) {
-        return false;
-    }
-    line = strtok_r(data, "\n", &save);
-    if (line != NULL && strcmp(line, "lore-verify-cache-1") == 0) {
-        header = true;
-        line = strtok_r(NULL, "\n", &save);
-    }
-    while (header && line != NULL) {
-        if (strncmp(line, "key=", 4) == 0) {
-            key_ok = (strcmp(line + 4, key) == 0);
-        } else if (strncmp(line, "status=", 7) == 0) {
-            const char *s = line + 7;
-            if (strcmp(s, "proved") == 0) {
-                status = VERIFY_PROVED;
-                status_ok = true;
-            } else if (strcmp(s, "failed") == 0) {
-                status = VERIFY_FAILED;
-                status_ok = true;
-            } else if (strcmp(s, "unknown") == 0) {
-                status = VERIFY_UNKNOWN;
-                status_ok = true;
-            } else if (strcmp(s, "runtime") == 0) {
-                status = VERIFY_RUNTIME;
-                status_ok = true;
-            }
-        } else if (strncmp(line, "time_ms=", 8) == 0) {
-            time_ms = strtol(line + 8, NULL, 10);
-        } else if (strncmp(line, "note=", 5) == 0) {
-            free(note);
-            note = vstrdup(line + 5);
-        } else if (strncmp(line, "model=", 6) == 0) {
-            char *eq = strchr(line + 6, '=');
-            if (eq != NULL && eq > line + 6) {
-                if (nmodel == mcap) {
-                    size_t new_cap = mcap == 0 ? 4u : mcap * 2u;
-                    VerifyModelEntry *tmp = (VerifyModelEntry *)realloc(
-                        model, new_cap * sizeof(VerifyModelEntry));
-                    if (tmp == NULL) {
-                        internal_error_fatal("out of memory in verifier cache");
-                    }
-                    model = tmp;
-                    mcap = new_cap;
-                }
-                *eq = '\0';
-                model[nmodel].name = vstrdup(line + 6);
-                model[nmodel].value = vstrdup(eq + 1);
-                nmodel++;
-            }
-        }
-        line = strtok_r(NULL, "\n", &save);
-    }
-    free(data);
-    if (!header || !key_ok || !status_ok) {
-        free(note);
-        {
-            size_t i;
-            for (i = 0; i < nmodel; i++) {
-                free(model[i].name);
-                free(model[i].value);
-            }
-        }
-        free(model);
-        return false;
-    }
-    ob->status = status;
-    ob->solver_time_ms = time_ms;
-    ob->note = note;
-    ob->model = model;
-    ob->nmodel = nmodel;
-    return true;
-}
-
-static bool cache_store(const char *path, const char *key,
-                        const VerifyObligation *ob) {
-    StrBuf b;
-    size_t i;
-    char num[64];
-    bool ok;
-    sb_init(&b);
-    sb_str(&b, "lore-verify-cache-1\nkey=");
-    sb_str(&b, key);
-    sb_str(&b, "\nstatus=");
-    sb_str(&b, ob->status == VERIFY_PROVED ? "proved" :
-                ob->status == VERIFY_FAILED ? "failed" :
-                ob->status == VERIFY_RUNTIME ? "runtime" : "unknown");
-    sb_str(&b, "\ntime_ms=");
-    snprintf(num, sizeof(num), "%ld", ob->solver_time_ms);
-    sb_str(&b, num);
-    sb_str(&b, "\nnote=");
-    if (ob->note != NULL) {
-        char *n = vstrdup(ob->note);
-        sanitize_note(n);
-        sb_str(&b, n);
-        free(n);
-    }
-    sb_str(&b, "\n");
-    for (i = 0; i < ob->nmodel; i++) {
-        char *n = vstrdup(ob->model[i].name);
-        sanitize_note(n);
-        sb_str(&b, "model=");
-        sb_str(&b, n);
-        sb_str(&b, "=");
-        sb_str(&b, ob->model[i].value);
-        sb_str(&b, "\n");
-        free(n);
-    }
-    ok = !b.failed && write_text_file(path, b.data, b.len);
-    sb_free(&b);
-    return ok;
-}
-
-static int parse_solver_verdict(const char *out, size_t len) {
-    size_t i = 0;
-    while (i < len && (out[i] == ' ' || out[i] == '\t' ||
-                       out[i] == '\r' || out[i] == '\n')) {
-        i++;
-    }
-    if (i + 5u <= len && memcmp(out + i, "unsat", 5) == 0 &&
-        (i + 5u == len || !((out[i + 5u] >= 'a' && out[i + 5u] <= 'z') ||
-                            (out[i + 5u] >= 'A' && out[i + 5u] <= 'Z') ||
-                            (out[i + 5u] >= '0' && out[i + 5u] <= '9')))) {
-        return 0;
-    }
-    if (i + 3u <= len && memcmp(out + i, "sat", 3) == 0 &&
-        (i + 3u == len || !((out[i + 3u] >= 'a' && out[i + 3u] <= 'z') ||
-                            (out[i + 3u] >= 'A' && out[i + 3u] <= 'Z') ||
-                            (out[i + 3u] >= '0' && out[i + 3u] <= '9')))) {
-        return 1;
-    }
-    if (i + 7u <= len && memcmp(out + i, "unknown", 7) == 0) {
-        return 2;
-    }
-    return 3;
-}
-
-static void parse_z3_model(Verifier *v, const char *out, size_t len,
-                           VerifyObligation *ob) {
-    size_t pos = 0;
-    while (pos + 12u < len) {
-        const char *found = NULL;
-        size_t i;
-        for (i = pos; i + 12u <= len; i++) {
-            if (memcmp(out + i, "(define-fun ", 12) == 0) {
-                found = out + i;
-                break;
-            }
-        }
-        if (found == NULL) {
-            break;
-        }
-        i = (size_t)(found - out) + 12u;
-        {
-            size_t name_start = i;
-            size_t name_end;
-            size_t p;
-            char *name;
-            while (i < len && out[i] != ' ' && out[i] != '\t' &&
-                   out[i] != '\n' && out[i] != '\r' && out[i] != ')') {
-                i++;
-            }
-            name_end = i;
-            name = vstrndup(out + name_start, name_end - name_start);
-            p = i;
-            while (p + 7u <= len && memcmp(out + p, "() Int ", 7) != 0 &&
-                   memcmp(out + p, "() Bool ", 8) != 0) {
-                p++;
-            }
-            if (p + 7u <= len) {
-                bool is_bool = (memcmp(out + p, "() Bool", 7) == 0);
-                size_t val_start;
-                size_t val_end;
-                char *val;
-                uint32_t vi;
-                p += is_bool ? 8u : 7u;
-                while (p < len && (out[p] == ' ' || out[p] == '\t')) {
-                    p++;
-                }
-                val_start = p;
-                while (p < len && out[p] != ')' && out[p] != '\n' &&
-                       out[p] != '\r' && out[p] != ' ') {
-                    p++;
-                }
-                val_end = p;
-                val = vstrndup(out + val_start, val_end - val_start);
-                for (vi = 0; vi < v->nvars; vi++) {
-                    if (strcmp(v->vars[vi].name, name) == 0) {
-                        VerifyModelEntry *tmp = (VerifyModelEntry *)realloc(
-                            ob->model,
-                            (ob->nmodel + 1u) * sizeof(VerifyModelEntry));
-                        if (tmp == NULL) {
-                            internal_error_fatal("out of memory in verifier");
-                        }
-                        ob->model = tmp;
-                        ob->model[ob->nmodel].name = vstrdup(name);
-                        if (is_bool) {
-                            ob->model[ob->nmodel].value =
-                                vstrdup(strcmp(val, "true") == 0 ? "1" : "0");
-                        } else {
-                            ob->model[ob->nmodel].value = vstrdup(val);
-                        }
-                        ob->nmodel++;
-                        break;
-                    }
-                }
-                free(val);
-            }
-            free(name);
-        }
-        pos = i + 1u;
-    }
-}
-
-static int run_external_solver(const char *solver, const char *smt,
-                               long timeout_ms, char **out_stdout,
-                               size_t *out_len, long *elapsed_ms) {
-    int in_pipe[2];
-    int out_pipe[2];
-    int devnull;
-    pid_t pid;
-    char *solver_arg = vstrdup(solver);
-    size_t total = strlen(smt);
-    size_t written = 0;
-    StrBuf out;
-    long start = now_ms();
-    bool timed_out = false;
-    bool write_failed = false;
-    int status = 0;
-    sb_init(&out);
-    *out_stdout = NULL;
-    *out_len = 0;
-    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) {
-        if (in_pipe[0] >= 0) {
-            (void)close(in_pipe[0]);
-            (void)close(in_pipe[1]);
-        }
-        free(solver_arg);
-        return -1;
-    }
-    devnull = open("/dev/null", O_WRONLY);
-    pid = fork();
-    if (pid < 0) {
-        (void)close(in_pipe[0]);
-        (void)close(in_pipe[1]);
-        (void)close(out_pipe[0]);
-        (void)close(out_pipe[1]);
-        if (devnull >= 0) {
-            (void)close(devnull);
-        }
-        free(solver_arg);
-        return -1;
-    }
-    if (pid == 0) {
-        char *argv[4];
-        (void)close(in_pipe[1]);
-        (void)close(out_pipe[0]);
-        if (dup2(in_pipe[0], 0) < 0 || dup2(out_pipe[1], 1) < 0) {
-            _exit(127);
-        }
-        if (devnull >= 0 && dup2(devnull, 2) < 0) {
-            _exit(127);
-        }
-        if (devnull >= 0) {
-            (void)close(devnull);
-        }
-        (void)close(in_pipe[0]);
-        (void)close(out_pipe[1]);
-        argv[0] = solver_arg;
-        argv[1] = (char *)"-smt2";
-        argv[2] = (char *)"-in";
-        argv[3] = NULL;
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    free(solver_arg);
-    if (devnull >= 0) {
-        (void)close(devnull);
-    }
-    (void)close(in_pipe[0]);
-    (void)close(out_pipe[1]);
-    while (written < total) {
-        ssize_t n = write(in_pipe[1], smt + written, total - written);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            write_failed = true;
-            break;
-        }
-        written += (size_t)n;
-    }
-    (void)close(in_pipe[1]);
-    (void)write_failed;
-    for (;;) {
-        long now = now_ms();
-        long remain = timeout_ms - (now - start);
-        struct pollfd pfd;
-        int pr;
-        char buf[4096];
-        ssize_t n;
-        if (remain <= 0) {
-            timed_out = true;
-            break;
-        }
-        pfd.fd = out_pipe[0];
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        pr = poll(&pfd, 1, remain > 1000000 ? 1000000 : (int)remain);
-        if (pr < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        if (pr == 0) {
-            continue;
-        }
-        n = read(out_pipe[0], buf, sizeof(buf));
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        if (n == 0) {
-            break;
-        }
-        sb_bytes(&out, buf, (size_t)n);
-        if (out.failed) {
-            break;
-        }
-    }
-    (void)close(out_pipe[0]);
-    if (timed_out) {
-        (void)kill(pid, SIGKILL);
-    }
-    for (;;) {
-        pid_t r = waitpid(pid, &status, 0);
-        if (r < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            status = -1;
-            break;
-        }
-        break;
-    }
-    *elapsed_ms = now_ms() - start;
-    if (timed_out || (WIFEXITED(status) && WEXITSTATUS(status) != 0) ||
-        WIFSIGNALED(status)) {
-        sb_free(&out);
-        return -1;
-    }
-    *out_stdout = out.data;
-    *out_len = out.len;
-    return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* Obligation context and construction                                 */
-/* ------------------------------------------------------------------ */
-
-typedef struct ExtractCtx {
-    Verifier *v;
-    const VerifyOptions *opts;
-    VerifyReport *rep;
-    char *module;
-    const char *file;
-    char *build_dir;
-    uint32_t call_req_count;
-    uint32_t loop_inv_count;
-    uint32_t loop_dec_count;
-    bool had_error;
-} ExtractCtx;
-
-static void report_push_obligation(VerifyReport *rep, VerifyObligation *ob) {
-    VerifyObligation *tmp = (VerifyObligation *)realloc(
-        rep->obligations, (rep->nobligations + 1u) * sizeof(VerifyObligation));
-    if (tmp == NULL) {
-        internal_error_fatal("out of memory in verifier report");
-    }
-    rep->obligations = tmp;
-    rep->obligations[rep->nobligations++] = *ob;
-}
-
-static char *span_text_copy(const Verifier *v, Span sp) {
-    if (v->src == NULL || sp.offset > v->src->len ||
-        sp.len > v->src->len - sp.offset) {
-        return vstrdup("");
-    }
-    return vstrndup((const char *)(v->src->data + sp.offset), sp.len);
-}
-
-static bool resolve_solver_status(Verifier *v, const VerifyOptions *opts,
-                                  FNode *formula, const char *smt, size_t smt_len,
-                                  ExtractCtx *x, const char *solver_name,
-                                  VerifyStatus *out_status, char **out_note,
-                                  long *out_ms, VerifyModelEntry **out_model,
-                                  size_t *out_nmodel, bool downgrade_sat) {
-    long start = now_ms();
-    (void)x;
-    *out_note = NULL;
-    *out_ms = 0;
-    *out_model = NULL;
-    *out_nmodel = 0;
-    if (!solver_is_external(opts)) {
-        SolveModel model;
-        const char *note = NULL;
-        SolveStatus st = solve_formula(v, formula, &model, &note);
-        *out_ms = now_ms() - start;
-        if (st == SOLVE_UNSAT) {
-            *out_status = VERIFY_PROVED;
-            return true;
-        }
-        if (st == SOLVE_UNKNOWN) {
-            *out_status = VERIFY_UNKNOWN;
-            *out_note = vstrdup(note != NULL ? note : "solver could not decide");
-            return true;
-        }
-        if (downgrade_sat) {
-            *out_status = VERIFY_UNKNOWN;
-            *out_note = vstrdup("caller contract supports only part of the verified fragment");
-            return true;
-        }
-        *out_status = VERIFY_FAILED;
-        if (model.has) {
-            size_t i;
-            for (i = 0; i < v->nvars; i++) {
-                VerifyModelEntry *tmp;
-                char buf[80];
-                i128_to_str(model.vals[i], buf, sizeof(buf));
-                tmp = (VerifyModelEntry *)realloc(
-                    *out_model, (*out_nmodel + 1u) * sizeof(VerifyModelEntry));
-                if (tmp == NULL) {
-                    internal_error_fatal("out of memory in verifier");
-                }
-                *out_model = tmp;
-                (*out_model)[*out_nmodel].name = vstrdup(v->vars[i].name);
-                (*out_model)[*out_nmodel].value = vstrdup(buf);
-                (*out_nmodel)++;
-            }
-        }
-        return true;
-    }
-    {
-        char *sout = NULL;
-        size_t sout_len = 0;
-        long elapsed = 0;
-        int rc;
-        if (smt == NULL || smt_len == 0) {
-            *out_status = VERIFY_UNKNOWN;
-            *out_note = vstrdup("external solver has no SMT problem");
-            return true;
-        }
-        rc = run_external_solver(solver_name, smt, opts->timeout_ms, &sout,
-                                 &sout_len, &elapsed);
-        *out_ms = elapsed;
-        if (rc != 0) {
-            free(sout);
-            *out_status = VERIFY_UNKNOWN;
-            *out_note = vstrdup("external solver failed or timed out");
-            return true;
-        }
-        {
-            int verdict = parse_solver_verdict(sout, sout_len);
-            if (verdict == 0) {
-                *out_status = VERIFY_PROVED;
-            } else if (verdict == 1) {
-                if (downgrade_sat) {
-                    *out_status = VERIFY_UNKNOWN;
-                    *out_note = vstrdup("caller contract supports only part of the verified fragment");
-                } else {
-                    *out_status = VERIFY_FAILED;
-                }
-            } else {
-                *out_status = VERIFY_UNKNOWN;
-                *out_note = vstrdup(verdict == 2 ? "solver returned unknown"
-                                                 : "unrecognized solver output");
-            }
-            if (verdict == 1 && *out_status == VERIFY_FAILED) {
-                VerifyObligation tmp_ob;
-                memset(&tmp_ob, 0, sizeof(tmp_ob));
-                parse_z3_model(v, sout, sout_len, &tmp_ob);
-                *out_model = tmp_ob.model;
-                *out_nmodel = tmp_ob.nmodel;
-            }
-        }
-        free(sout);
-        return true;
-    }
-}
-
-static void add_obligation(ExtractCtx *x, const char *kind, const char *func,
-                           const char *callee, const char *id,
-                           size_t offset, FNode *formula, bool formula_ok,
-                           const char *unsup_reason, const char *desc,
-                           bool downgrade_sat) {
-    VerifyObligation ob;
-    Verifier *v = x->v;
-    size_t line = 1;
-    size_t col = 1;
-    char *smt = NULL;
-    size_t smt_len = 0;
-    char *key = NULL;
-    char *note = NULL;
-    long time_ms = 0;
-    VerifyModelEntry *model = NULL;
-    size_t nmodel = 0;
-    bool cache_ok = false;
-    memset(&ob, 0, sizeof(ob));
-    if (v->prog != NULL && v->prog->srcmap != NULL &&
-        source_map_lookup(v->prog->srcmap, offset, &line, &col, NULL)) {
-        /* mapped */
-    } else {
-        source_position(v->src, offset, &line, &col);
-    }
-    ob.id = vstrdup(id);
-    ob.kind = vstrdup(kind);
-    ob.func = vstrdup(func);
-    ob.callee = callee != NULL ? vstrdup(callee) : NULL;
-    ob.file = vstrdup(x->file);
-    ob.line = line;
-    ob.col = col;
-    ob.solver = solver_is_external(x->opts) ? x->opts->solver : "builtin";
-    if (formula_ok && formula != NULL) {
-        uint64_t h = UINT64_C(1469598103934665603);
-        smt = smt_problem(v, formula, &smt_len);
-        if (smt == NULL) {
-            formula_ok = false;
-            vunsup(v, "SMT problem emission failed");
-        } else {
-            h = fnv1a_str(h, V_AXIOMS_VERSION);
-            h = fnv1a_bytes(h, smt, smt_len);
-            {
-                char hex[17];
-                snprintf(hex, sizeof(hex), "%016llx",
-                         (unsigned long long)h);
-                ob.hash = vstrdup(hex);
-            }
-        }
-    }
-    if (!formula_ok) {
-        uint64_t h = UINT64_C(1469598103934665603);
-        const char *reason = unsup_reason != NULL ? unsup_reason
-                                                  : (v->unsup != NULL
-                                                         ? v->unsup
-                                                         : "outside verified fragment");
-        const char *d = desc != NULL ? desc : "";
-        h = fnv1a_str(h, V_AXIOMS_VERSION);
-        h = fnv1a_str(h, kind);
-        h = fnv1a_str(h, func);
-        h = fnv1a_str(h, callee != NULL ? callee : "");
-        h = fnv1a_bytes(h, d, strlen(d));
-        {
-            char hex[17];
-            snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)h);
-            ob.hash = vstrdup(hex);
-        }
-        ob.status = VERIFY_UNKNOWN;
-        note = vstrdup(reason);
-    } else {
-        key = cache_key_for(ob.hash, x->opts);
-        if (!x->opts->no_cache && x->build_dir != NULL) {
-            char *cache_dir = path_join2(x->build_dir, "cache");
-            char *fname = (char *)malloc(strlen(key) + 5u);
-            char *cpath;
-            if (fname == NULL) {
-                internal_error_fatal("out of memory in verifier");
-            }
-            sprintf(fname, "%s.txt", key);
-            cpath = path_join2(cache_dir, fname);
-            if (cache_load(cpath, key, &ob)) {
-                ob.solver = solver_is_external(x->opts) ? x->opts->solver
-                                                         : "builtin";
-                cache_ok = true;
-            }
-            free(cpath);
-            free(fname);
-            free(cache_dir);
-        }
-        if (!cache_ok) {
-            (void)resolve_solver_status(v, x->opts, formula, smt, smt_len, x,
-                                        solver_identity(x->opts), &ob.status,
-                                        &note, &time_ms, &model, &nmodel,
-                                        downgrade_sat);
-            ob.solver_time_ms = time_ms;
-            ob.note = note;
-            note = NULL;
-            ob.model = model;
-            ob.nmodel = nmodel;
-            if (!x->opts->no_cache && x->build_dir != NULL) {
-                char *cache_dir = path_join2(x->build_dir, "cache");
-                char *fname = (char *)malloc(strlen(key) + 5u);
-                char *cpath;
-                if (fname == NULL) {
-                    internal_error_fatal("out of memory in verifier");
-                }
-                sprintf(fname, "%s.txt", key);
-                cpath = path_join2(cache_dir, fname);
-                (void)cache_store(cpath, key, &ob);
-                free(cpath);
-                free(fname);
-                free(cache_dir);
-            }
-        }
-    }
-    if (ob.status == VERIFY_UNKNOWN && x->opts->allow_runtime) {
-        ob.status = VERIFY_RUNTIME;
-    }
-    if (ob.hash == NULL) {
-        ob.hash = vstrdup("0");
-    }
-    if (note != NULL) {
-        if (ob.note == NULL) {
-            ob.note = note;
-        } else {
-            free(note);
-        }
-        note = NULL;
-    }
-    free(key);
-    free(smt);
-    report_push_obligation(x->rep, &ob);
-}
-
-
-/* ------------------------------------------------------------------ */
-/* Symbolic environments and statement execution                       */
-/* ------------------------------------------------------------------ */
-
-typedef struct EntryEnv {
-    SymVal *env;
-    size_t nslots;
-    FNode *pre;
-    bool pre_ok;
-} EntryEnv;
-
-static char *fn_name_str(const FunctionDecl *fn);
-
-typedef struct Outcome {
-    SymVal *env;
-    FNode *path;
-    bool unsupported;
-    bool returned;
-    bool has_result;
-    SymVal result;
-} Outcome;
-
-typedef struct OutcomeList {
-    Outcome *items;
-    size_t n;
-    size_t cap;
-} OutcomeList;
-
-static void olist_init(OutcomeList *l) {
-    memset(l, 0, sizeof(*l));
-}
-
-static void olist_free(OutcomeList *l) {
-    free(l->items);
-    memset(l, 0, sizeof(*l));
-}
-
-static bool olist_push(OutcomeList *l, const Outcome *o) {
-    if (l->n >= V_MAX_STATES) {
-        return false;
-    }
-    if (l->n == l->cap) {
-        size_t new_cap = l->cap == 0 ? 8u : l->cap * 2u;
-        Outcome *tmp;
-        if (new_cap > V_MAX_STATES) {
-            new_cap = V_MAX_STATES;
-        }
-        tmp = (Outcome *)realloc(l->items, new_cap * sizeof(Outcome));
-        if (tmp == NULL) {
-            internal_error_fatal("out of memory in verifier state list");
-        }
-        l->items = tmp;
-        l->cap = new_cap;
-    }
-    l->items[l->n++] = *o;
-    return true;
-}
-
-static SymVal *env_copy(Verifier *v, const SymVal *src, size_t n) {
-    SymVal *copy;
-    if (n == 0) {
-        return NULL;
-    }
-    copy = (SymVal *)arena_alloc(&v->arena, n * sizeof(SymVal));
-    memcpy(copy, src, n * sizeof(SymVal));
-    return copy;
-}
-
-static void env_invalidate_all(SymVal *env, size_t n) {
-    size_t i;
-    for (i = 0; i < n; i++) {
-        env[i].valid = false;
-        env[i].lin = NULL;
-        env[i].bf = NULL;
-    }
-}
-
-static bool make_slot_sym(Verifier *v, const char *display, TypeId ty,
-                          SymVal *out) {
-    bool is_bool;
-    uint32_t idx;
-    memset(out, 0, sizeof(*out));
-    if (!vtype_is_contract_scalar(v, ty)) {
-        return false;
-    }
-    is_bool = vtype_is_bool(v, ty);
-    if (!vnew_var(v, display, ty, is_bool, &idx)) {
-        return false;
-    }
-    out->valid = true;
-    out->is_bool = is_bool;
-    if (is_bool) {
-        out->bf = f_cmp(v, FCMP_NE, lin_var(v, idx), lin_const(v, 0));
-    } else {
-        out->lin = lin_var(v, idx);
-    }
-    return true;
-}
-
-static bool build_entry_env(Verifier *v, FunctionDecl *fn, EntryEnv *out) {
-    size_t i;
-    size_t nslots = fn->local_count;
-    memset(out, 0, sizeof(*out));
-    out->nslots = nslots;
-    out->env = nslots > 0 ? (SymVal *)arena_alloc(
-                                &v->arena, nslots * sizeof(SymVal))
-                          : NULL;
-    for (i = 0; i < fn->nparams && i < nslots; i++) {
-        char *nm = vstrndup(fn->params[i].name.data,
-                            fn->params[i].name.len);
-        TypeId ty = fn->local_types[i];
-        (void)make_slot_sym(v, nm, ty, &out->env[i]);
-        free(nm);
-    }
-    if (fn->old_slots != NULL) {
-        for (i = 0; i < fn->nparams && i < nslots; i++) {
-            uint32_t os = fn->old_slots[i];
-            if (os != UINT32_MAX && (size_t)os < nslots &&
-                out->env[i].valid) {
-                out->env[os] = out->env[i];
-            }
-        }
-    }
-    out->pre = f_true(v);
-    out->pre_ok = true;
-    v->unsup = NULL;
-    for (i = 0; i < fn->nclauses; i++) {
-        ContractClause *cl = &fn->clauses[i];
-        SymVal sv;
-        if (cl->kind != CONTRACT_REQUIRES) {
-            continue;
-        }
-        if (eval_sym_expr(v, cl->expr, out->env, nslots, &sv) &&
-            sv.valid && sv.is_bool) {
-            out->pre = f_and(v, out->pre, sv.bf);
-        } else {
-            out->pre_ok = false;
-        }
-        v->unsup = NULL;
-    }
-    return true;
-}
-
-static Outcome state_to_outcome(const Outcome *s, bool returned,
-                                bool has_result, SymVal result) {
-    Outcome o = *s;
-    o.returned = returned;
-    o.has_result = has_result;
-    o.result = result;
-    return o;
-}
-
-static bool fn_has_ref_param_forward(const Program *prog,
-                                     const FunctionDecl *fn) {
-    size_t i;
-    for (i = 0; i < fn->nparams; i++) {
-        TypeId t = fn->params[i].type.resolved;
-        if ((size_t)t < prog->ntypes) {
-            TypeKind k = prog->types[t].kind;
-            if (k == TY_REF_SHARED || k == TY_REF_MUT) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-static bool expr_mutating_call(Verifier *v, Expr *e) {
-    size_t i;
-    if (e == NULL) {
-        return false;
-    }
-    switch (e->kind) {
-    case EX_METHOD_CALL:
-        if (e->call_target < v->prog->nfuncs &&
-            fn_has_ref_param_forward(v->prog,
-                                     v->prog->funcs[e->call_target])) {
-            return true;
-        }
-        if (expr_mutating_call(v, e->u.method_call.receiver)) {
-            return true;
-        }
-        for (i = 0; i < e->u.method_call.nargs; i++) {
-            if (expr_mutating_call(v, e->u.method_call.args[i])) {
-                return true;
-            }
-        }
-        return false;
-    case EX_CALL:
-        if (e->call_is_builtin) {
-            if (e->call_target < (uint32_t)BI_COUNT) {
-                const BuiltinSig *sig = &SEMA_BUILTINS[e->call_target];
-                size_t pi;
-                for (pi = 0; pi < sig->nparams; pi++) {
-                    if (sig->params[pi].is_ref) {
-                        return true;
-                    }
-                }
-            }
-        } else if (e->call_target < v->prog->nfuncs) {
-            if (fn_has_ref_param_forward(v->prog,
-                                         v->prog->funcs[e->call_target])) {
-                return true;
-            }
-        }
-        for (i = 0; i < e->u.call.nargs; i++) {
-            if (expr_mutating_call(v, e->u.call.args[i])) {
-                return true;
-            }
-        }
-        return false;
-    case EX_SPAWN:
-        for (i = 0; i < e->u.spawn.nargs; i++) {
-            if (expr_mutating_call(v, e->u.spawn.args[i])) {
-                return true;
-            }
-        }
-        return false;
-    case EX_GROUP:
-        return expr_mutating_call(v, e->u.group.inner);
-    case EX_UNARY:
-        return expr_mutating_call(v, e->u.unary.operand);
-    case EX_CHAIN:
-        if (expr_mutating_call(v, e->u.chain.first)) {
-            return true;
-        }
-        for (i = 0; i < e->u.chain.count; i++) {
-            if (expr_mutating_call(v, e->u.chain.rest[i])) {
-                return true;
-            }
-        }
-        return false;
-    case EX_FIELD:
-        return expr_mutating_call(v, e->u.field.base);
-    case EX_BORROW:
-        return expr_mutating_call(v, e->u.borrow.operand);
-    case EX_CAST:
-        return expr_mutating_call(v, e->u.cast.operand);
-    case EX_VARIANT:
-        for (i = 0; i < e->u.variant.nargs; i++) {
-            if (expr_mutating_call(v, e->u.variant.args[i])) {
-                return true;
-            }
-        }
-        return false;
-    case EX_STRUCT_LIT:
-        for (i = 0; i < e->u.struct_lit.nfields; i++) {
-            if (expr_mutating_call(v, e->u.struct_lit.fields[i].value)) {
-                return true;
-            }
-        }
-        return false;
-    case EX_INDEX:
-        return expr_mutating_call(v, e->u.index.base) ||
-               expr_mutating_call(v, e->u.index.index);
-    case EX_SLICE:
-        return expr_mutating_call(v, e->u.slice.base) ||
-               (e->u.slice.lo != NULL &&
-                expr_mutating_call(v, e->u.slice.lo)) ||
-               (e->u.slice.hi != NULL &&
-                expr_mutating_call(v, e->u.slice.hi));
-    case EX_ARRAY_LIT:
-        for (i = 0; i < e->u.array_lit.count; i++) {
-            if (expr_mutating_call(v, e->u.array_lit.items[i])) {
-                return true;
-            }
-        }
-        return false;
-    case EX_TRY:
-        return true;
-    case EX_MATCH:
-        if (expr_mutating_call(v, e->u.match_e.scrutinee)) {
-            return true;
-        }
-        for (i = 0; i < e->u.match_e.narms; i++) {
-            MatchArm *arm = &e->u.match_e.arms[i];
-            if (arm->guard != NULL &&
-                expr_mutating_call(v, arm->guard)) {
-                return true;
-            }
-            if (expr_mutating_call(v, arm->value)) {
-                return true;
-            }
-        }
-        return false;
-    case EX_INTERP:
-        for (i = 0; i < e->u.interp.nparts; i++) {
-            if (e->u.interp.parts[i].is_expr &&
-                expr_mutating_call(v, e->u.interp.parts[i].expr)) {
-                return true;
-            }
-        }
-        return false;
-    default:
-        return false;
-    }
-}
-
-static bool bind_fresh_scalar(Verifier *v, FunctionDecl *fn, uint32_t slot,
-                              SymVal *env, size_t nslots) {
-    char name[64];
-    if ((size_t)slot >= nslots || (size_t)slot >= fn->local_count) {
-        return false;
-    }
-    if (!vtype_is_contract_scalar(v, fn->local_types[slot])) {
-        return false;
-    }
-    snprintf(name, sizeof(name), "l%u", (unsigned)slot);
-    return make_slot_sym(v, name, fn->local_types[slot], &env[slot]);
-}
-
-static SymVal apply_compound_op(Verifier *v, BinOp op, TypeId op_ty,
-                                SymVal *lhs, SymVal *rhs) {
-    SymVal out;
-    memset(&out, 0, sizeof(out));
-    if (!lhs->valid || !rhs->valid || lhs->is_bool || rhs->is_bool) {
-        return out;
-    }
-    if (op == BIN_BITAND || op == BIN_BITOR || op == BIN_BITXOR ||
-        op == BIN_SHL || op == BIN_SHR) {
-        return out;
-    }
-    if (!vtype_is_signed_int(v, op_ty)) {
-        return out;
-    }
-    if (op == BIN_ADD) {
-        out.valid = true;
-        out.lin = lin_add2(v, lhs->lin, rhs->lin, false);
-    } else if (op == BIN_SUB) {
-        out.valid = true;
-        out.lin = lin_add2(v, lhs->lin, rhs->lin, true);
-    } else if (op == BIN_MUL) {
-        if (lin_is_const(lhs->lin)) {
-            out.valid = true;
-            out.lin = lin_scale(v, rhs->lin, lin_const_value(lhs->lin));
-        } else if (lin_is_const(rhs->lin)) {
-            out.valid = true;
-            out.lin = lin_scale(v, lhs->lin, lin_const_value(rhs->lin));
-        }
-    } else if (lin_is_const(lhs->lin) && lin_is_const(rhs->lin) &&
-               lin_const_value(rhs->lin) != 0) {
-        i128 a = lin_const_value(lhs->lin);
-        i128 b = lin_const_value(rhs->lin);
-        out.valid = true;
-        out.lin = lin_const(v, op == BIN_DIV ? a / b : a % b);
-    }
-    return out;
-}
-
-static bool assign_compound_env(Verifier *v, FunctionDecl *fn, Stmt *st,
-                                SymVal *env, size_t nslots) {
-    Expr *target = st->u.assign.target;
-    if (target->kind != EX_VAR ||
-        (size_t)target->local_slot >= nslots) {
-        return false;
-    }
-    {
-        uint32_t slot = target->local_slot;
-        SymVal rhs;
-        SymVal out;
-        v->unsup = NULL;
-        if (eval_sym_expr(v, st->u.assign.value, env, nslots, &rhs) &&
-            rhs.valid && env[slot].valid &&
-            !expr_mutating_call(v, st->u.assign.value)) {
-            out = apply_compound_op(v, st->u.assign.op,
-                                    target->resolved_type, &env[slot],
-                                    &rhs);
-            if (out.valid) {
-                env[slot] = out;
-                return true;
-            }
-        }
-        memset(&env[slot], 0, sizeof(SymVal));
-        if (!expr_mutating_call(v, st->u.assign.value)) {
-            (void)bind_fresh_scalar(v, fn, slot, env, nslots);
-            return false;
-        }
-        return false;
-    }
-}
-
-/* Execute a statement for function ensures analysis. Active states flow
- * through; returns are appended to done. */
-static void exec_ensures_stmt(Verifier *v, FunctionDecl *fn, Stmt *st,
-                              size_t nslots, OutcomeList *active,
-                              OutcomeList *done) {
-    size_t i;
-    if (st == NULL) {
-        return;
-    }
-    switch (st->kind) {
-    case ST_BLOCK:
-        for (i = 0; i < st->u.block.count && active->n > 0; i++) {
-            exec_ensures_stmt(v, fn, st->u.block.items[i], nslots, active,
-                              done);
-        }
-        return;
-    case ST_UNCHECKED:
-        exec_ensures_stmt(v, fn, st->u.unchecked_s.body, nslots, active,
-                          done);
-        return;
-    case ST_LABEL:
-        exec_ensures_stmt(v, fn, st->u.label_s.body, nslots, active, done);
-        break;
-    case ST_THROW:
-    case ST_TRY:
-        for (i = 0; i < active->n; i++) {
-            active->items[i].unsupported = true;
-        }
-        return;
-    case ST_EMPTY:
-    case ST_CONST:
-        return;
-    case ST_LOCAL:
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            uint32_t slot = st->u.local.slot;
-            SymVal val;
-            v->unsup = NULL;
-            if (eval_sym_expr(v, st->u.local.init, s->env, nslots, &val) &&
-                val.valid && (size_t)slot < nslots) {
-                s->env[slot] = val;
-            } else if ((size_t)slot < nslots &&
-                       !expr_mutating_call(v, st->u.local.init) &&
-                       bind_fresh_scalar(v, fn, slot, s->env, nslots)) {
-                /* Pure call/unsupported value: represented by a fresh value. */
-            } else if ((size_t)slot < nslots) {
-                memset(&s->env[slot], 0, sizeof(SymVal));
-                if (expr_mutating_call(v, st->u.local.init)) {
-                    s->unsupported = true;
-                }
-            }
-            v->unsup = NULL;
-        }
-        return;
-    case ST_ASSIGN:
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal val;
-            v->unsup = NULL;
-            if (st->u.assign.is_compound) {
-                if (st->u.assign.target->kind == EX_VAR) {
-                    (void)assign_compound_env(v, fn, st, s->env, nslots);
-                    if (expr_mutating_call(v, st->u.assign.value)) {
-                        s->unsupported = true;
-                    }
-                } else {
-                    s->unsupported = true;
-                }
-                v->unsup = NULL;
-                continue;
-            }
-            if (st->u.assign.target->kind == EX_VAR) {
-                uint32_t slot = st->u.assign.target->local_slot;
-                if (eval_sym_expr(v, st->u.assign.value, s->env, nslots,
-                                  &val) &&
-                    val.valid) {
-                    if ((size_t)slot < nslots) {
-                        s->env[slot] = val;
-                    }
-                } else if (!expr_mutating_call(v, st->u.assign.value) &&
-                           bind_fresh_scalar(v, fn, slot, s->env, nslots)) {
-                    /* Pure call/unknown value: fresh symbolic value. */
-                } else if ((size_t)slot < nslots) {
-                    memset(&s->env[slot], 0, sizeof(SymVal));
-                    if (expr_mutating_call(v, st->u.assign.value)) {
-                        s->unsupported = true;
-                    }
-                }
-            } else if (expr_mutating_call(v, st->u.assign.value)) {
-                s->unsupported = true;
-            }
-            v->unsup = NULL;
-        }
-        return;
-    case ST_EXPR:
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            if (expr_mutating_call(v, st->u.expr_s.expr)) {
-                s->unsupported = true;
-            }
-        }
-        return;
-    case ST_IF: {
-        OutcomeList then_a;
-        OutcomeList else_a;
-        OutcomeList next;
-        bool overflow = false;
-        olist_init(&then_a);
-        olist_init(&else_a);
-        olist_init(&next);
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal cond;
-            bool ok = eval_sym_expr(v, st->u.if_s.cond, s->env, nslots,
-                                    &cond) &&
-                      cond.valid && cond.is_bool;
-            v->unsup = NULL;
-            if (ok) {
-                Outcome t = *s;
-                Outcome e = *s;
-                t.env = env_copy(v, s->env, nslots);
-                e.env = env_copy(v, s->env, nslots);
-                t.path = f_and(v, s->path, cond.bf);
-                e.path = f_and(v, s->path, f_not(v, cond.bf));
-                if (!olist_push(&then_a, &t) || !olist_push(&else_a, &e)) {
-                    overflow = true;
-                }
-            } else {
-                Outcome t = *s;
-                Outcome e = *s;
-                t.env = env_copy(v, s->env, nslots);
-                e.env = env_copy(v, s->env, nslots);
-                t.unsupported = true;
-                e.unsupported = true;
-                if (!olist_push(&then_a, &t) || !olist_push(&else_a, &e)) {
-                    overflow = true;
-                }
-            }
-        }
-        if (overflow) {
-            v->overflow = true;
-            olist_free(&then_a);
-            olist_free(&else_a);
-            active->n = 0;
-            return;
-        }
-        exec_ensures_stmt(v, fn, st->u.if_s.then_stmt, nslots, &then_a,
-                          done);
-        if (st->u.if_s.else_stmt != NULL) {
-            exec_ensures_stmt(v, fn, st->u.if_s.else_stmt, nslots, &else_a,
-                              done);
-        }
-        for (i = 0; i < then_a.n; i++) {
-            if (!olist_push(&next, &then_a.items[i])) {
-                v->overflow = true;
-                break;
-            }
-        }
-        if (!v->overflow) {
-            for (i = 0; i < else_a.n; i++) {
-                if (!olist_push(&next, &else_a.items[i])) {
-                    v->overflow = true;
-                    break;
-                }
-            }
-        }
-        olist_free(&then_a);
-        olist_free(&else_a);
-        olist_free(active);
-        *active = next;
-        return;
-    }
-    case ST_RETURN: {
-        OutcomeList next;
-        olist_init(&next);
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal val;
-            bool has_result = st->u.return_s.value != NULL;
-            bool val_ok = true;
-            SymVal retv;
-            memset(&retv, 0, sizeof(retv));
-            if (has_result) {
-                val_ok = eval_sym_expr(v, st->u.return_s.value, s->env,
-                                       nslots, &val) &&
-                         val.valid;
-                v->unsup = NULL;
-                if (val_ok) {
-                    retv = val;
-                } else if (!expr_mutating_call(v, st->u.return_s.value) &&
-                           vtype_is_contract_scalar(v,
-                                                    fn->ret_type_id)) {
-                    char rname[32];
-                    snprintf(rname, sizeof(rname), "result");
-                    if (make_slot_sym(v, rname, fn->ret_type_id, &retv)) {
-                        val_ok = true;
-                    }
-                }
-            }
-            {
-                Outcome o = state_to_outcome(s, true, has_result, retv);
-                if (!val_ok) {
-                    o.unsupported = true;
-                }
-                if (!olist_push(done, &o)) {
-                    v->overflow = true;
-                }
-            }
-        }
-        olist_free(active);
-        *active = next;
-        return;
-    }
-    default:
-        for (i = 0; i < active->n; i++) {
-            active->items[i].unsupported = true;
-            env_invalidate_all(active->items[i].env, nslots);
-        }
-        return;
-    }
-}
-
-static bool build_entry_slot_env(Verifier *v, FunctionDecl *fn,
-                                 SymVal *env) {
-    size_t i;
-    size_t nslots = fn->local_count;
-    for (i = 0; i < nslots; i++) {
-        char name[64];
-        if (i < fn->nparams) {
-            char *nm = vstrndup(fn->params[i].name.data,
-                                fn->params[i].name.len);
-            char *tmp = (char *)malloc(strlen(nm) + 8u);
-            if (tmp == NULL) {
-                internal_error_fatal("out of memory in verifier");
-            }
-            sprintf(tmp, "cur_%s", nm);
-            (void)make_slot_sym(v, tmp, fn->local_types[i], &env[i]);
-            free(tmp);
-            free(nm);
-        } else {
-            snprintf(name, sizeof(name), "cur_l%zu", i);
-            (void)make_slot_sym(v, name, fn->local_types[i], &env[i]);
-        }
-    }
-    return true;
-}
-
-static bool extract_ensures_obligation(ExtractCtx *x, FunctionDecl *fn,
-                                       EntryEnv *ent, Outcome *outcomes,
-                                       size_t noutcomes, ContractClause *cl,
-                                       const char *func_name, uint32_t idx) {
-    Verifier *v = x->v;
-    size_t nslots = fn->local_count;
-    FNode *goal_all = f_true(v);
-    bool unsupported = false;
-    bool used_fallback = false;
-    const char *reason = "ensures expression outside verified fragment";
-    size_t oi;
-    FNode *formula = NULL;
-    bool formula_ok = false;
-    char *desc;
-    char idbuf[512];
-    char *expr_text;
-    char *clause_text;
-    for (oi = 0; oi < noutcomes; oi++) {
-        Outcome *o = &outcomes[oi];
-        if (o->unsupported) {
-            unsupported = true;
-            break;
-        }
-    }
-    if (!unsupported && !v->overflow) {
-        for (oi = 0; oi < noutcomes; oi++) {
-            Outcome *o = &outcomes[oi];
-            SymVal *env = env_copy(v, o->env, nslots);
-            SymVal goal;
-            FNode *imp;
-            if (fn->result_slot != UINT32_MAX) {
-                if ((size_t)fn->result_slot < nslots && o->has_result &&
-                    o->result.valid) {
-                    env[fn->result_slot] = o->result;
-                } else if ((size_t)fn->result_slot < nslots) {
-                    memset(&env[fn->result_slot], 0, sizeof(SymVal));
-                }
-            }
-            v->unsup = NULL;
-            if (!eval_sym_expr(v, cl->expr, env, nslots, &goal) ||
-                !goal.valid || !goal.is_bool) {
-                reason = v->unsup != NULL ? v->unsup
-                                         : "ensures expression outside verified fragment";
-                v->unsup = NULL;
-                unsupported = true;
-                break;
-            }
-            imp = f_or(v, f_not(v, o->path), goal.bf);
-            goal_all = f_and(v, goal_all, imp);
-        }
-    } else {
-        unsupported = true;
-    }
-    if (unsupported || v->overflow) {
-        /* Universal fallback: current/old/result values are independent of
-         * the unanalyzed body. Tautologies can still be proved. */
-        SymVal *env = nslots > 0 ? (SymVal *)arena_alloc(
-                                       &v->arena, nslots * sizeof(SymVal))
-                                 : NULL;
-        SymVal goal;
-        used_fallback = true;
-        v->overflow = false;
-        v->unsup = NULL;
-        build_entry_slot_env(v, fn, env);
-        if (eval_sym_expr(v, cl->expr, env, nslots, &goal) &&
-            goal.valid && goal.is_bool) {
-            formula = f_and(v, ent->pre, f_not(v, goal.bf));
-            formula_ok = true;
-        } else {
-            reason = v->unsup != NULL ? v->unsup
-                                     : "ensures expression outside verified fragment";
-            v->unsup = NULL;
-            formula_ok = false;
-        }
-    } else {
-        formula = f_and(v, ent->pre, f_not(v, goal_all));
-        formula_ok = true;
-    }
-    (void)used_fallback;
-    clause_text = span_text_copy(v, cl->span);
-    expr_text = span_text_copy(v, cl->expr->span);
-    (void)expr_text;
-    desc = (char *)malloc(strlen(func_name) + strlen(clause_text) + 8u);
-    if (desc == NULL) {
-        internal_error_fatal("out of memory in verifier");
-    }
-    sprintf(desc, "%s:%s", func_name, clause_text);
-    snprintf(idbuf, sizeof(idbuf), "V%s.%s.ensures.%u", x->module,
-             func_name, (unsigned)idx);
-    v->unsup = reason;
-    add_obligation(x, "ensures", func_name, NULL, idbuf, cl->kw_offset,
-                   formula, formula_ok, reason, desc,
-                   !ent->pre_ok || used_fallback);
-    free(desc);
-    free(expr_text);
-    free(clause_text);
-    return true;
-}
-
-/* ------------------------------------------------------------------ */
-/* Loop invariant / decreases extraction                               */
-/* ------------------------------------------------------------------ */
-
-static void exec_loop_body_stmt(Verifier *v, FunctionDecl *fn, Stmt *st,
-                                size_t nslots, OutcomeList *active,
-                                OutcomeList *cont) {
-    size_t i;
-    if (st == NULL) {
-        return;
-    }
-    switch (st->kind) {
-    case ST_BLOCK:
-        for (i = 0; i < st->u.block.count && active->n > 0; i++) {
-            exec_loop_body_stmt(v, fn, st->u.block.items[i], nslots, active,
-                                cont);
-        }
-        return;
-    case ST_UNCHECKED:
-        exec_loop_body_stmt(v, fn, st->u.unchecked_s.body, nslots, active,
-                            cont);
-        return;
-    case ST_LABEL:
-        exec_loop_body_stmt(v, fn, st->u.label_s.body, nslots, active,
-                            cont);
-        break;
-    case ST_THROW:
-    case ST_TRY:
-        for (i = 0; i < active->n; i++) {
-            active->items[i].unsupported = true;
-        }
-        return;
-    case ST_EMPTY:
-    case ST_CONST:
-        return;
-    case ST_LOCAL:
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal val;
-            uint32_t slot = st->u.local.slot;
-            if (expr_mutating_call(v, st->u.local.init)) {
-                s->unsupported = true;
-            }
-            if (eval_sym_expr(v, st->u.local.init, s->env, nslots, &val) &&
-                val.valid && (size_t)slot < nslots) {
-                s->env[slot] = val;
-            } else if ((size_t)slot < nslots) {
-                memset(&s->env[slot], 0, sizeof(SymVal));
-            }
-            v->unsup = NULL;
-        }
-        return;
-    case ST_ASSIGN:
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal val;
-            if (st->u.assign.is_compound) {
-                if (st->u.assign.target->kind == EX_VAR) {
-                    (void)assign_compound_env(v, fn, st, s->env, nslots);
-                    if (expr_mutating_call(v, st->u.assign.value)) {
-                        s->unsupported = true;
-                    }
-                } else {
-                    s->unsupported = true;
-                }
-                v->unsup = NULL;
-                continue;
-            }
-            if (st->u.assign.target->kind == EX_VAR &&
-                eval_sym_expr(v, st->u.assign.value, s->env, nslots,
-                              &val) &&
-                val.valid) {
-                uint32_t slot = st->u.assign.target->local_slot;
-                if ((size_t)slot < nslots) {
-                    s->env[slot] = val;
-                }
-            } else {
-                s->unsupported = true;
-            }
-            v->unsup = NULL;
-        }
-        return;
-    case ST_IF: {
-        OutcomeList then_a;
-        OutcomeList else_a;
-        OutcomeList next;
-        bool overflow = false;
-        olist_init(&then_a);
-        olist_init(&else_a);
-        olist_init(&next);
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal cond;
-            bool ok = eval_sym_expr(v, st->u.if_s.cond, s->env, nslots,
-                                    &cond) &&
-                      cond.valid && cond.is_bool;
-            v->unsup = NULL;
-            if (ok) {
-                Outcome t = *s;
-                Outcome e = *s;
-                t.env = env_copy(v, s->env, nslots);
-                e.env = env_copy(v, s->env, nslots);
-                t.path = f_and(v, s->path, cond.bf);
-                e.path = f_and(v, s->path, f_not(v, cond.bf));
-                if (!olist_push(&then_a, &t) || !olist_push(&else_a, &e)) {
-                    overflow = true;
-                }
-            } else {
-                Outcome t = *s;
-                Outcome e = *s;
-                t.env = env_copy(v, s->env, nslots);
-                e.env = env_copy(v, s->env, nslots);
-                t.unsupported = true;
-                e.unsupported = true;
-                if (!olist_push(&then_a, &t) || !olist_push(&else_a, &e)) {
-                    overflow = true;
-                }
-            }
-        }
-        if (overflow) {
-            v->overflow = true;
-            olist_free(&then_a);
-            olist_free(&else_a);
-            active->n = 0;
-            return;
-        }
-        exec_loop_body_stmt(v, fn, st->u.if_s.then_stmt, nslots, &then_a,
-                            cont);
-        if (st->u.if_s.else_stmt != NULL) {
-            exec_loop_body_stmt(v, fn, st->u.if_s.else_stmt, nslots,
-                                &else_a, cont);
-        }
-        for (i = 0; i < then_a.n; i++) {
-            if (!olist_push(&next, &then_a.items[i])) {
-                v->overflow = true;
-                break;
-            }
-        }
-        if (!v->overflow) {
-            for (i = 0; i < else_a.n; i++) {
-                if (!olist_push(&next, &else_a.items[i])) {
-                    v->overflow = true;
-                    break;
-                }
-            }
-        }
-        olist_free(&then_a);
-        olist_free(&else_a);
-        olist_free(active);
-        *active = next;
-        return;
-    }
-    case ST_CONTINUE:
-        for (i = 0; i < active->n; i++) {
-            if (!olist_push(cont, &active->items[i])) {
-                v->overflow = true;
-            }
-        }
-        active->n = 0;
-        return;
-    case ST_BREAK:
-        active->n = 0;
-        return;
-    case ST_RETURN:
-        active->n = 0;
-        return;
-    default:
-        for (i = 0; i < active->n; i++) {
-            active->items[i].unsupported = true;
-        }
-        return;
-    }
-}
-
-typedef struct LoopView {
-    ContractClause *clauses;
-    size_t nclauses;
-    Expr *cond;
-    Stmt *body;
-    Stmt *step;
-} LoopView;
-
-static LoopView loop_view(Stmt *w) {
-    LoopView lv;
-    memset(&lv, 0, sizeof(lv));
-    if (w->kind == ST_WHILE) {
-        lv.clauses = w->u.while_s.clauses;
-        lv.nclauses = w->u.while_s.nclauses;
-        lv.cond = w->u.while_s.cond;
-        lv.body = w->u.while_s.body;
-    } else {
-        lv.clauses = w->u.for_s.clauses;
-        lv.nclauses = w->u.for_s.nclauses;
-        lv.cond = w->u.for_s.cond;
-        lv.body = w->u.for_s.body;
-        lv.step = w->u.for_s.step;
-    }
-    return lv;
-}
-
-static FNode *loop_invariants_conj(Verifier *v, Stmt *w, SymVal *env,
-                                   size_t nslots, bool *ok) {
-    FNode *all = f_true(v);
-    LoopView lv = loop_view(w);
-    size_t ci;
-    for (ci = 0; ci < lv.nclauses; ci++) {
-        ContractClause *cl = &lv.clauses[ci];
-        SymVal sv;
-        if (cl->kind != CONTRACT_INVARIANT) {
-            continue;
-        }
-        v->unsup = NULL;
-        if (!eval_sym_expr(v, cl->expr, env, nslots, &sv) || !sv.valid ||
-            !sv.is_bool) {
-            *ok = false;
-            return all;
-        }
-        all = f_and(v, all, sv.bf);
-    }
-    return all;
-}
-
-static void collect_loops_stmt(ExtractCtx *x, FunctionDecl *fn,
-                               EntryEnv *ent, Stmt *st,
-                               OutcomeList *active);
-
-static void collect_loop_obligation(ExtractCtx *x, FunctionDecl *fn,
-                                    EntryEnv *ent, Stmt *w,
-                                    OutcomeList *active, ContractClause *cl,
-                                    const char *func_name, uint32_t idx,
-                                    ContractClause *all_clauses,
-                                    size_t nclauses) {
-    Verifier *v = x->v;
-    size_t nslots = fn->local_count;
-    FNode *goal_all = f_true(v);
-    bool unsupported = false;
-    size_t si;
-    FNode *formula = NULL;
-    bool formula_ok = false;
-    char idbuf[512];
-    char *clause_text;
-    char *desc;
-    const char *kind_name =
-        cl->kind == CONTRACT_INVARIANT ? "invariant" : "decreases";
-    LoopView lv = loop_view(w);
-    for (si = 0; si < active->n; si++) {
-        Outcome *s = &active->items[si];
-        SymVal base_val;
-        FNode *base_target;
-        FNode *base_imp;
-        FNode *goal_state;
-        FNode *inv_all;
-        bool inv_ok = true;
-        SymVal cond_val;
-        bool cond_ok;
-        FNode *condF;
-        OutcomeList body_states;
-        OutcomeList cont;
-        FNode *pres_all;
-        bool pres_ok = true;
-        SymVal entry_measure;
-        bool have_entry_measure = false;
-        if (s->unsupported) {
-            unsupported = true;
-            break;
-        }
-        v->unsup = NULL;
-        if (cl->kind == CONTRACT_INVARIANT) {
-            if (!eval_sym_expr(v, cl->expr, s->env, nslots, &base_val) ||
-                !base_val.valid || !base_val.is_bool) {
-                unsupported = true;
-                break;
-            }
-            base_target = base_val.bf;
-        } else {
-            if (!eval_sym_expr(v, cl->expr, s->env, nslots, &entry_measure) ||
-                !entry_measure.valid || entry_measure.is_bool) {
-                unsupported = true;
-                break;
-            }
-            have_entry_measure = true;
-            base_target = f_int_cmp(v, BIN_GE, entry_measure.lin,
-                                    lin_const(v, 0));
-        }
-        base_imp = f_or(v, f_not(v, s->path), base_target);
-        inv_all = loop_invariants_conj(v, w, s->env, nslots, &inv_ok);
-        if (!inv_ok) {
-            unsupported = true;
-            break;
-        }
-        v->unsup = NULL;
-        cond_ok = eval_sym_expr(v, lv.cond, s->env, nslots,
-                                &cond_val) &&
-                  cond_val.valid && cond_val.is_bool;
-        if (!cond_ok) {
-            unsupported = true;
-            break;
-        }
-        condF = cond_val.bf;
-        olist_init(&body_states);
-        olist_init(&cont);
-        {
-            Outcome start;
-            memset(&start, 0, sizeof(start));
-            start.env = env_copy(v, s->env, nslots);
-            start.path = f_true(v);
-            if (!olist_push(&body_states, &start)) {
-                unsupported = true;
-            }
-        }
-        if (!unsupported) {
-            exec_loop_body_stmt(v, fn, lv.body, nslots,
-                                &body_states, &cont);
-        }
-        for (si = 0; si < body_states.n; si++) {
-            if (!olist_push(&cont, &body_states.items[si])) {
-                v->overflow = true;
-            }
-        }
-        olist_free(&body_states);
-        if (!unsupported && lv.step != NULL) {
-            OutcomeList step_cont;
-            olist_init(&step_cont);
-            exec_loop_body_stmt(v, fn, lv.step, nslots, &cont, &step_cont);
-            olist_free(&step_cont);
-        }
-        if (v->overflow) {
-            v->overflow = false;
-            unsupported = true;
-        }
-        pres_all = f_true(v);
-        if (!unsupported) {
-            FNode *full = f_and(v, f_and(v, s->path, inv_all), condF);
-            size_t pi;
-            for (pi = 0; pi < cont.n; pi++) {
-                Outcome *p = &cont.items[pi];
-                SymVal target_val;
-                FNode *target;
-                FNode *imp;
-                if (p->unsupported) {
-                    pres_ok = false;
-                    break;
-                }
-                v->unsup = NULL;
-                if (cl->kind == CONTRACT_INVARIANT) {
-                    if (!eval_sym_expr(v, cl->expr, p->env, nslots,
-                                       &target_val) ||
-                        !target_val.valid || !target_val.is_bool) {
-                        pres_ok = false;
-                        break;
-                    }
-                    target = target_val.bf;
-                } else {
-                    SymVal post_measure;
-                    if (!eval_sym_expr(v, cl->expr, p->env, nslots,
-                                       &post_measure) ||
-                        !post_measure.valid || post_measure.is_bool ||
-                        !have_entry_measure) {
-                        pres_ok = false;
-                        break;
-                    }
-                    target = f_and(
-                        v,
-                        f_int_cmp(v, BIN_GE, post_measure.lin,
-                                  lin_const(v, 0)),
-                        f_int_cmp(v, BIN_LT, post_measure.lin,
-                                  entry_measure.lin));
-                }
-                imp = f_or(v, f_not(v, f_and(v, full, p->path)), target);
-                pres_all = f_and(v, pres_all, imp);
-            }
-        }
-        olist_free(&cont);
-        if (!pres_ok) {
-            unsupported = true;
-        }
-        if (!unsupported) {
-            goal_state = f_and(v, base_imp, pres_all);
-            goal_all = f_and(v, goal_all, goal_state);
-        } else {
-            break;
-        }
-    }
-    if (unsupported || v->overflow) {
-        v->overflow = false;
-        formula_ok = false;
-    } else {
-        formula = f_and(v, ent->pre, f_not(v, goal_all));
-        formula_ok = true;
-    }
-    clause_text = span_text_copy(v, cl->span);
-    desc = (char *)malloc(strlen(func_name) + strlen(clause_text) + 8u);
-    if (desc == NULL) {
-        internal_error_fatal("out of memory in verifier");
-    }
-    sprintf(desc, "%s:%s", func_name, clause_text);
-    snprintf(idbuf, sizeof(idbuf), "V%s.%s.%s.%u", x->module, func_name,
-             kind_name, (unsigned)idx);
-    add_obligation(x, kind_name, func_name, NULL, idbuf, cl->kw_offset,
-                   formula, formula_ok,
-                   "loop contract expression outside verified fragment", desc,
-                   !ent->pre_ok);
-    free(desc);
-    free(clause_text);
-    (void)all_clauses;
-    (void)nclauses;
-}
-
-static void collect_loops_stmt(ExtractCtx *x, FunctionDecl *fn,
-                               EntryEnv *ent, Stmt *st,
-                               OutcomeList *active) {
-    Verifier *v = x->v;
-    size_t nslots = fn->local_count;
-    size_t i;
-    if (st == NULL) {
-        return;
-    }
-    for (i = 0; i < active->n; i++) {
-        if (active->items[i].unsupported) {
-            /* still walk to emit unknown obligations below */
-        }
-    }
-    switch (st->kind) {
-    case ST_BLOCK:
-        for (i = 0; i < st->u.block.count && active->n > 0; i++) {
-            collect_loops_stmt(x, fn, ent, st->u.block.items[i], active);
-        }
-        return;
-    case ST_UNCHECKED:
-        collect_loops_stmt(x, fn, ent, st->u.unchecked_s.body, active);
-        return;
-    case ST_LABEL:
-        collect_loops_stmt(x, fn, ent, st->u.label_s.body, active);
-        return;
-    case ST_DEFER:
-        collect_loops_stmt(x, fn, ent, st->u.defer_s.body, active);
-        return;
-    case ST_EMPTY:
-    case ST_CONST:
-        return;
-    case ST_LOCAL:
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal val;
-            uint32_t slot = st->u.local.slot;
-            if (expr_mutating_call(v, st->u.local.init)) {
-                s->unsupported = true;
-            }
-            if (eval_sym_expr(v, st->u.local.init, s->env, nslots, &val) &&
-                val.valid && (size_t)slot < nslots) {
-                s->env[slot] = val;
-            } else if ((size_t)slot < nslots) {
-                memset(&s->env[slot], 0, sizeof(SymVal));
-            }
-            v->unsup = NULL;
-        }
-        return;
-    case ST_ASSIGN:
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal val;
-            if (st->u.assign.is_compound) {
-                if (st->u.assign.target->kind == EX_VAR) {
-                    (void)assign_compound_env(v, fn, st, s->env, nslots);
-                    if (expr_mutating_call(v, st->u.assign.value)) {
-                        s->unsupported = true;
-                    }
-                } else {
-                    s->unsupported = true;
-                }
-                v->unsup = NULL;
-                continue;
-            }
-            if (st->u.assign.target->kind == EX_VAR &&
-                eval_sym_expr(v, st->u.assign.value, s->env, nslots,
-                              &val) &&
-                val.valid) {
-                uint32_t slot = st->u.assign.target->local_slot;
-                if ((size_t)slot < nslots) {
-                    s->env[slot] = val;
-                }
-            } else if (st->u.assign.target->kind == EX_VAR) {
-                uint32_t slot = st->u.assign.target->local_slot;
-                if ((size_t)slot < nslots) {
-                    memset(&s->env[slot], 0, sizeof(SymVal));
-                }
-            } else {
-                s->unsupported = true;
-            }
-            v->unsup = NULL;
-        }
-        return;
-    case ST_IF: {
-        OutcomeList then_a;
-        OutcomeList else_a;
-        OutcomeList next;
-        bool overflow = false;
-        olist_init(&then_a);
-        olist_init(&else_a);
-        olist_init(&next);
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal cond;
-            bool ok = eval_sym_expr(v, st->u.if_s.cond, s->env, nslots,
-                                    &cond) &&
-                      cond.valid && cond.is_bool;
-            v->unsup = NULL;
-            if (ok) {
-                Outcome t = *s;
-                Outcome e = *s;
-                t.env = env_copy(v, s->env, nslots);
-                e.env = env_copy(v, s->env, nslots);
-                t.path = f_and(v, s->path, cond.bf);
-                e.path = f_and(v, s->path, f_not(v, cond.bf));
-                if (!olist_push(&then_a, &t) || !olist_push(&else_a, &e)) {
-                    overflow = true;
-                }
-            } else {
-                Outcome t = *s;
-                Outcome e = *s;
-                t.env = env_copy(v, s->env, nslots);
-                e.env = env_copy(v, s->env, nslots);
-                t.unsupported = true;
-                e.unsupported = true;
-                if (!olist_push(&then_a, &t) || !olist_push(&else_a, &e)) {
-                    overflow = true;
-                }
-            }
-        }
-        if (overflow) {
-            v->overflow = true;
-            olist_free(&then_a);
-            olist_free(&else_a);
-            active->n = 0;
-            return;
-        }
-        collect_loops_stmt(x, fn, ent, st->u.if_s.then_stmt, &then_a);
-        if (st->u.if_s.else_stmt != NULL) {
-            collect_loops_stmt(x, fn, ent, st->u.if_s.else_stmt, &else_a);
-        }
-        for (i = 0; i < then_a.n; i++) {
-            if (!olist_push(&next, &then_a.items[i])) {
-                v->overflow = true;
-                break;
-            }
-        }
-        if (!v->overflow) {
-            for (i = 0; i < else_a.n; i++) {
-                if (!olist_push(&next, &else_a.items[i])) {
-                    v->overflow = true;
-                    break;
-                }
-            }
-        }
-        olist_free(&then_a);
-        olist_free(&else_a);
-        olist_free(active);
-        *active = next;
-        return;
-    }
-    case ST_RETURN:
-        active->n = 0;
-        return;
-    case ST_BREAK:
-    case ST_CONTINUE:
-        active->n = 0;
-        return;
-    case ST_WHILE: {
-        size_t ci;
-        OutcomeList nested;
-        OutcomeList invalid;
-        char *fname = fn_name_str(fn);
-        for (ci = 0; ci < st->u.while_s.nclauses; ci++) {
-            ContractClause *cl = &st->u.while_s.clauses[ci];
-            uint32_t idx;
-            if (cl->kind == CONTRACT_INVARIANT) {
-                idx = x->loop_inv_count++;
-            } else {
-                idx = x->loop_dec_count++;
-            }
-            collect_loop_obligation(x, fn, ent, st, active, cl, fname, idx,
-                                    st->u.while_s.clauses,
-                                    st->u.while_s.nclauses);
-        }
-        free(fname);
-        /* Walk nested loops with an unsupported state. */
-        olist_init(&nested);
-        {
-            Outcome s;
-            memset(&s, 0, sizeof(s));
-            s.env = nslots > 0 ? (SymVal *)arena_alloc(
-                                     &v->arena, nslots * sizeof(SymVal))
-                               : NULL;
-            s.path = f_true(v);
-            s.unsupported = true;
-            (void)olist_push(&nested, &s);
-        }
-        collect_loops_stmt(x, fn, ent, st->u.while_s.body, &nested);
-        olist_free(&nested);
-        /* Subsequent statements execute with unknown loop-modified state. */
-        olist_init(&invalid);
-        for (i = 0; i < active->n; i++) {
-            Outcome s = active->items[i];
-            s.env = env_copy(v, active->items[i].env, nslots);
-            env_invalidate_all(s.env, nslots);
-            s.unsupported = true;
-            if (!olist_push(&invalid, &s)) {
-                v->overflow = true;
-            }
-        }
-        olist_free(active);
-        *active = invalid;
-        return;
-    }
-    case ST_MATCH: {
-        size_t ai;
-        OutcomeList nested;
-        olist_init(&nested);
-        {
-            Outcome s;
-            memset(&s, 0, sizeof(s));
-            s.env = nslots > 0 ? (SymVal *)arena_alloc(
-                                     &v->arena, nslots * sizeof(SymVal))
-                               : NULL;
-            s.path = f_true(v);
-            s.unsupported = true;
-            (void)olist_push(&nested, &s);
-        }
-        for (ai = 0; ai < st->u.match_s.narms; ai++) {
-            OutcomeList one;
-            olist_init(&one);
-            for (i = 0; i < nested.n; i++) {
-                (void)olist_push(&one, &nested.items[i]);
-            }
-            collect_loops_stmt(x, fn, ent, st->u.match_s.arms[ai].body,
-                               &one);
-            olist_free(&one);
-        }
-        olist_free(&nested);
-        for (i = 0; i < active->n; i++) {
-            active->items[i].unsupported = true;
-        }
-        return;
-    }
-    case ST_FOR: {
-        OutcomeList nested;
-        OutcomeList entry_states;
-        size_t ci;
-        char *fname;
-        olist_init(&entry_states);
-        for (i = 0; i < active->n; i++) {
-            Outcome s = active->items[i];
-            s.env = env_copy(v, active->items[i].env, nslots);
-            if (!olist_push(&entry_states, &s)) {
-                v->overflow = true;
-            }
-        }
-        if (!v->overflow && st->u.for_s.init != NULL) {
-            collect_loops_stmt(x, fn, ent, st->u.for_s.init,
-                               &entry_states);
-        }
-        if (st->u.for_s.nclauses > 0 && !v->overflow) {
-            fname = fn_name_str(fn);
-            for (ci = 0; ci < st->u.for_s.nclauses; ci++) {
-                ContractClause *cl = &st->u.for_s.clauses[ci];
-                uint32_t idx;
-                if (cl->kind == CONTRACT_INVARIANT) {
-                    idx = x->loop_inv_count++;
-                } else {
-                    idx = x->loop_dec_count++;
-                }
-                collect_loop_obligation(
-                    x, fn, ent, st, &entry_states, cl, fname, idx,
-                    st->u.for_s.clauses, st->u.for_s.nclauses);
-            }
-            free(fname);
-        }
-        olist_free(&entry_states);
-        olist_init(&nested);
-        {
-            Outcome s;
-            memset(&s, 0, sizeof(s));
-            s.env = nslots > 0 ? (SymVal *)arena_alloc(
-                                     &v->arena, nslots * sizeof(SymVal))
-                               : NULL;
-            s.path = f_true(v);
-            s.unsupported = true;
-            (void)olist_push(&nested, &s);
-        }
-        if (st->u.for_s.init != NULL) {
-            collect_loops_stmt(x, fn, ent, st->u.for_s.init, &nested);
-        }
-        collect_loops_stmt(x, fn, ent, st->u.for_s.body, &nested);
-        if (st->u.for_s.step != NULL) {
-            collect_loops_stmt(x, fn, ent, st->u.for_s.step, &nested);
-        }
-        olist_free(&nested);
-        for (i = 0; i < active->n; i++) {
-            Outcome s = active->items[i];
-            s.env = env_copy(v, active->items[i].env, nslots);
-            env_invalidate_all(s.env, nslots);
-            s.unsupported = true;
-            active->items[i] = s;
-        }
-        return;
-    }
-    case ST_LOOP:
-    case ST_DO_WHILE: {
-        OutcomeList nested;
-        olist_init(&nested);
-        {
-            Outcome s;
-            memset(&s, 0, sizeof(s));
-            s.env = nslots > 0 ? (SymVal *)arena_alloc(
-                                     &v->arena, nslots * sizeof(SymVal))
-                               : NULL;
-            s.path = f_true(v);
-            s.unsupported = true;
-            (void)olist_push(&nested, &s);
-        }
-        if (st->kind == ST_LOOP) {
-            collect_loops_stmt(x, fn, ent, st->u.loop_s.body, &nested);
-        } else {
-            collect_loops_stmt(x, fn, ent, st->u.do_s.body, &nested);
-        }
-        olist_free(&nested);
-        for (i = 0; i < active->n; i++) {
-            Outcome s = active->items[i];
-            s.env = env_copy(v, active->items[i].env, nslots);
-            env_invalidate_all(s.env, nslots);
-            s.unsupported = true;
-            active->items[i] = s;
-        }
-        return;
-    }
-    default:
-        for (i = 0; i < active->n; i++) {
-            active->items[i].unsupported = true;
-        }
-        return;
-    }
-}
-
-
-/* ------------------------------------------------------------------ */
-/* Call-site requires extraction                                       */
-/* ------------------------------------------------------------------ */
-
-static char *fn_name_str(const FunctionDecl *fn) {
-    if (fn->name.data == NULL) {
-        return vstrdup("fn");
-    }
-    return vstrndup(fn->name.data, fn->name.len);
-}
-
-static bool fn_has_ref_param(const Program *prog, const FunctionDecl *fn) {
-    size_t i;
-    for (i = 0; i < fn->nparams; i++) {
-        TypeId t = fn->params[i].type.resolved;
-        if ((size_t)t < prog->ntypes) {
-            TypeKind k = prog->types[t].kind;
-            if (k == TY_REF_SHARED || k == TY_REF_MUT) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-static void state_invalidate_all(Outcome *st, size_t nslots) {
-    env_invalidate_all(st->env, nslots);
-}
-
-static void emit_call_requires(ExtractCtx *x, FunctionDecl *caller,
-                               EntryEnv *ent, Outcome *st,
-                               FunctionDecl *callee, SymVal *args,
-                               size_t nargs, size_t call_offset) {
-    Verifier *v = x->v;
-    size_t i;
-    bool any = false;
-    char *caller_name;
-    char *callee_name;
-    for (i = 0; i < callee->nclauses; i++) {
-        if (callee->clauses[i].kind == CONTRACT_REQUIRES) {
-            any = true;
-            break;
-        }
+      }
+      any = 1;
+      if (acc > ((((lang_i128)1) << 120) - 1)) {
+        overflow = 1;
+      } else {
+        acc = acc * (lang_i128)base + (lang_i128)dv;
+      }
+      mp_advance(m);
     }
     if (!any) {
-        return;
+      m->error = 1;
+      m->cur.kind = MT_EOF;
+      return;
     }
-    caller_name = fn_name_str(caller);
-    callee_name = fn_name_str(callee);
-    for (i = 0; i < callee->nclauses; i++) {
-        ContractClause *cl = &callee->clauses[i];
-        SymVal *cenv;
-        SymVal req;
-        FNode *formula = NULL;
-        bool formula_ok = false;
-        uint32_t idx = x->call_req_count++;
-        char idbuf[512];
-        char *clause_text;
-        char *desc;
-        size_t pi;
-        if (cl->kind != CONTRACT_REQUIRES) {
-            continue;
-        }
-        cenv = callee->local_count > 0
-                   ? (SymVal *)arena_alloc(
-                         &v->arena,
-                         callee->local_count * sizeof(SymVal))
-                   : NULL;
-        for (pi = 0; pi < callee->nparams && pi < nargs; pi++) {
-            if (cenv != NULL && pi < callee->local_count) {
-                cenv[pi] = args[pi];
-            }
-        }
-        v->unsup = NULL;
-        if (eval_sym_expr(v, cl->expr, cenv, callee->local_count, &req) &&
-            req.valid && req.is_bool) {
-            FNode *assume = f_and(v, ent->pre, st->path);
-            formula = f_and(v, assume, f_not(v, req.bf));
-            formula_ok = true;
-        }
-        clause_text = span_text_copy(v, cl->span);
-        desc = (char *)malloc(strlen(caller_name) + strlen(callee_name) +
-                              strlen(clause_text) + 8u);
-        if (desc == NULL) {
-            internal_error_fatal("out of memory in verifier");
-        }
-        sprintf(desc, "%s->%s:%s", caller_name, callee_name, clause_text);
-        snprintf(idbuf, sizeof(idbuf), "V%s.%s.requires.%u", x->module,
-                 caller_name, (unsigned)idx);
-        add_obligation(x, "requires", caller_name, callee_name, idbuf,
-                       call_offset, formula, formula_ok,
-                       "callee precondition outside verified fragment", desc,
-                       !ent->pre_ok || st->unsupported);
-        free(desc);
-        free(clause_text);
+    /* Skip numeric type suffix (u8, i32, f64, ...). */
+    while (m->pos < m->len &&
+           mp_is_ident_cont((unsigned char)m->s[m->pos])) {
+      mp_advance(m);
     }
-    free(caller_name);
-    free(callee_name);
+    if (is_float) {
+      char buf[128];
+      size_t n = m->pos - start;
+      if (n >= sizeof(buf)) {
+        n = sizeof(buf) - 1u;
+      }
+      for (size_t i = 0; i < n; i++) {
+        char ch = m->s[start + i];
+        buf[i] = ch == '_' ? '\0' : ch;
+      }
+      /* rebuild without underscores */
+      size_t j = 0;
+      for (size_t i = 0; i < n; i++) {
+        char ch = m->s[start + i];
+        if (ch != '_') {
+          buf[j++] = ch;
+        }
+      }
+      buf[j] = '\0';
+      m->cur.kind = MT_FLOAT;
+      m->cur.fval = strtod(buf, NULL);
+      return;
+    }
+    m->cur.kind = MT_INT;
+    m->cur.ival = overflow ? 0 : acc;
+    if (overflow) {
+      m->error = 1;
+    }
+    return;
+  }
+  if (mp_is_ident_start(c)) {
+    size_t n = 0;
+    while (m->pos < m->len &&
+           mp_is_ident_cont((unsigned char)m->s[m->pos])) {
+      if (n + 1u < sizeof(m->cur.text)) {
+        m->cur.text[n++] = m->s[m->pos];
+      }
+      mp_advance(m);
+    }
+    m->cur.text[n] = '\0';
+    m->cur.kind = MT_IDENT;
+    return;
+  }
+  /* Operators (two-char first). */
+  char a = m->s[m->pos];
+  char b = m->pos + 1u < m->len ? m->s[m->pos + 1u] : '\0';
+  const char *two = NULL;
+  if (a == '<' && (b == '=' || b == '<')) {
+    two = b == '=' ? "<=" : "<<";
+  } else if (a == '>' && (b == '=' || b == '>')) {
+    two = b == '=' ? ">=" : ">>";
+  } else if (a == '=' && b == '=') {
+    two = "==";
+  } else if (a == '!' && b == '=') {
+    two = "!=";
+  } else if (a == '&' && b == '&') {
+    two = "&&";
+  } else if (a == '|' && b == '|') {
+    two = "||";
+  }
+  if (two != NULL) {
+    m->cur.text[0] = two[0];
+    m->cur.text[1] = two[1];
+    m->cur.text[2] = '\0';
+    mp_advance(m);
+    mp_advance(m);
+    m->cur.kind = MT_OP;
+    return;
+  }
+  if (strchr("+-*/%!~&|^<>()", a) != NULL) {
+    m->cur.text[0] = a;
+    m->cur.text[1] = '\0';
+    mp_advance(m);
+    m->cur.kind = MT_OP;
+    return;
+  }
+  m->error = 1;
+  m->cur.kind = MT_EOF;
 }
 
-static void combine_sym_bin(Verifier *v, BinOp op, TypeId op_ty,
-                            SymVal *lhs, SymVal *rhs, SymVal *out) {
-    memset(out, 0, sizeof(*out));
-    if (!lhs->valid || !rhs->valid) {
-        return;
+static int mp_is_op(MiniParser *m, const char *op) {
+  return m->cur.kind == MT_OP && strcmp(m->cur.text, op) == 0;
+}
+
+static VExpr *mp_parse_or(MiniParser *m);
+
+static VExpr *mp_parse_primary(MiniParser *m) {
+  if (m->error) {
+    return NULL;
+  }
+  if (m->cur.kind == MT_INT) {
+    lang_i128 v = m->cur.ival;
+    mp_next(m);
+    return vint(m->arena, v);
+  }
+  if (m->cur.kind == MT_FLOAT) {
+    double fv = m->cur.fval;
+    mp_next(m);
+    VExpr *v = vnew(m->arena, VE_FLOAT);
+    if (v != NULL) {
+      v->fval = fv;
+      v->bval = 1;
     }
-    if (op == BIN_AND || op == BIN_OR) {
-        if (!lhs->is_bool || !rhs->is_bool) {
-            return;
-        }
-        out->valid = true;
-        out->is_bool = true;
-        out->bf = op == BIN_AND ? f_and(v, lhs->bf, rhs->bf)
-                                : f_or(v, lhs->bf, rhs->bf);
-        return;
+    return v;
+  }
+  if (m->cur.kind == MT_IDENT) {
+    char text[24];
+    memcpy(text, m->cur.text, sizeof(text));
+    mp_next(m);
+    if (strcmp(text, "true") == 0) {
+      return vbool(m->arena, 1);
     }
-    if (op == BIN_EQ || op == BIN_NE) {
-        bool is_eq = op == BIN_EQ;
-        if (lhs->is_bool && rhs->is_bool) {
-            out->valid = true;
-            out->is_bool = true;
-            out->bf = f_bool_eq2(v, lhs->bf, rhs->bf, is_eq);
-            return;
-        }
-        if (lhs->is_bool != rhs->is_bool) {
-            return;
-        }
-        out->valid = true;
-        out->is_bool = true;
-        out->bf = f_int_cmp(v, op, lhs->lin, rhs->lin);
-        return;
+    if (strcmp(text, "false") == 0) {
+      return vbool(m->arena, 0);
     }
-    if (op == BIN_LT || op == BIN_LE || op == BIN_GT || op == BIN_GE) {
-        if (lhs->is_bool || rhs->is_bool) {
-            return;
-        }
-        out->valid = true;
-        out->is_bool = true;
-        out->bf = f_int_cmp(v, op, lhs->lin, rhs->lin);
-        return;
+    VExpr *v = vnew(m->arena, VE_IDENT);
+    if (v != NULL) {
+      v->name = vstrdup(m->arena, text, strlen(text));
     }
-    if (lhs->is_bool || rhs->is_bool || !vtype_is_signed_int(v, op_ty)) {
-        return;
+    return v;
+  }
+  if (mp_is_op(m, "(")) {
+    mp_next(m);
+    VExpr *e = mp_parse_or(m);
+    if (e == NULL || m->error) {
+      return NULL;
     }
-    if (op == BIN_BITAND || op == BIN_BITOR || op == BIN_BITXOR ||
-        op == BIN_SHL || op == BIN_SHR) {
-        return;
+    if (!mp_is_op(m, ")")) {
+      m->error = 1;
+      return NULL;
     }
-    if (op == BIN_ADD) {
-        out->valid = true;
-        out->is_bool = false;
-        out->lin = lin_add2(v, lhs->lin, rhs->lin, false);
-    } else if (op == BIN_SUB) {
-        out->valid = true;
-        out->is_bool = false;
-        out->lin = lin_add2(v, lhs->lin, rhs->lin, true);
-    } else if (op == BIN_MUL) {
-        if (lin_is_const(lhs->lin)) {
-            out->valid = true;
-            out->is_bool = false;
-            out->lin = lin_scale(v, rhs->lin, lin_const_value(lhs->lin));
-        } else if (lin_is_const(rhs->lin)) {
-            out->valid = true;
-            out->is_bool = false;
-            out->lin = lin_scale(v, lhs->lin, lin_const_value(rhs->lin));
-        }
+    mp_next(m);
+    return e;
+  }
+  m->error = 1;
+  return NULL;
+}
+
+static VExpr *mp_parse_unary(MiniParser *m) {
+  if (m->error) {
+    return NULL;
+  }
+  if (m->depth > 256) {
+    m->error = 1;
+    return NULL;
+  }
+  if (mp_is_op(m, "!")) {
+    mp_next(m);
+    m->depth++;
+    VExpr *o = mp_parse_unary(m);
+    m->depth--;
+    if (o == NULL) {
+      return NULL;
+    }
+    VExpr *v = vnew(m->arena, VE_UNARY);
+    if (v != NULL) {
+      v->uop = LANG_UN_NOT;
+      v->lhs = o;
+    }
+    return v;
+  }
+  if (mp_is_op(m, "~")) {
+    mp_next(m);
+    m->depth++;
+    VExpr *o = mp_parse_unary(m);
+    m->depth--;
+    if (o == NULL) {
+      return NULL;
+    }
+    VExpr *v = vnew(m->arena, VE_UNARY);
+    if (v != NULL) {
+      v->uop = LANG_UN_BITNOT;
+      v->lhs = o;
+    }
+    return v;
+  }
+  if (mp_is_op(m, "-")) {
+    mp_next(m);
+    m->depth++;
+    VExpr *o = mp_parse_unary(m);
+    m->depth--;
+    if (o == NULL) {
+      return NULL;
+    }
+    VExpr *v = vnew(m->arena, VE_UNARY);
+    if (v != NULL) {
+      v->uop = LANG_UN_NEG;
+      v->lhs = o;
+    }
+    return v;
+  }
+  if (mp_is_op(m, "+")) {
+    mp_next(m);
+    m->depth++;
+    VExpr *o = mp_parse_unary(m);
+    m->depth--;
+    return o;
+  }
+  return mp_parse_primary(m);
+}
+
+typedef VExpr *(*MParseFn)(MiniParser *m);
+
+static VExpr *mp_parse_left(MiniParser *m, MParseFn sub,
+                            const char *const *ops, const LangBinaryOp *bops,
+                            size_t nops) {
+  VExpr *lhs = sub(m);
+  if (lhs == NULL) {
+    return NULL;
+  }
+  while (!m->error && m->cur.kind == MT_OP) {
+    int found = -1;
+    for (size_t i = 0; i < nops; i++) {
+      if (strcmp(m->cur.text, ops[i]) == 0) {
+        found = (int)i;
+        break;
+      }
+    }
+    if (found < 0) {
+      break;
+    }
+    mp_next(m);
+    VExpr *rhs = sub(m);
+    if (rhs == NULL) {
+      return NULL;
+    }
+    lhs = vbin(m->arena, bops[found], lhs, rhs);
+    if (lhs == NULL) {
+      return NULL;
+    }
+  }
+  return lhs;
+}
+
+static VExpr *mp_parse_mul(MiniParser *m) {
+  static const char *const ops[] = {"*", "/", "%"};
+  static const LangBinaryOp bops[] = {LANG_BIN_MUL, LANG_BIN_DIV,
+                                      LANG_BIN_MOD};
+  return mp_parse_left(m, mp_parse_unary, ops, bops, 3u);
+}
+
+static VExpr *mp_parse_add(MiniParser *m) {
+  static const char *const ops[] = {"+", "-"};
+  static const LangBinaryOp bops[] = {LANG_BIN_ADD, LANG_BIN_SUB};
+  return mp_parse_left(m, mp_parse_mul, ops, bops, 2u);
+}
+
+static VExpr *mp_parse_shift(MiniParser *m) {
+  static const char *const ops[] = {"<<", ">>"};
+  static const LangBinaryOp bops[] = {LANG_BIN_SHL, LANG_BIN_SHR};
+  return mp_parse_left(m, mp_parse_add, ops, bops, 2u);
+}
+
+static VExpr *mp_parse_rel(MiniParser *m) {
+  VExpr *first = mp_parse_shift(m);
+  if (first == NULL) {
+    return NULL;
+  }
+  if (!(m->cur.kind == MT_OP &&
+        (strcmp(m->cur.text, "<") == 0 || strcmp(m->cur.text, "<=") == 0 ||
+         strcmp(m->cur.text, ">") == 0 || strcmp(m->cur.text, ">=") == 0))) {
+    return first;
+  }
+  VExpr *operands[33];
+  LangBinaryOp ops[32];
+  size_t nops = 0;
+  operands[0] = first;
+  while (!m->error && m->cur.kind == MT_OP) {
+    LangBinaryOp bo;
+    if (strcmp(m->cur.text, "<") == 0) {
+      bo = LANG_BIN_LT;
+    } else if (strcmp(m->cur.text, "<=") == 0) {
+      bo = LANG_BIN_LE;
+    } else if (strcmp(m->cur.text, ">") == 0) {
+      bo = LANG_BIN_GT;
+    } else if (strcmp(m->cur.text, ">=") == 0) {
+      bo = LANG_BIN_GE;
     } else {
-        i128 a;
-        i128 b;
-        if (lin_is_const(lhs->lin) && lin_is_const(rhs->lin)) {
-            a = lin_const_value(lhs->lin);
-            b = lin_const_value(rhs->lin);
-            if (b != 0) {
-                out->valid = true;
-                out->is_bool = false;
-                out->lin = lin_const(v, op == BIN_DIV ? a / b : a % b);
-            }
-        }
+      break;
     }
+    mp_next(m);
+    VExpr *rhs = mp_parse_shift(m);
+    if (rhs == NULL) {
+      return NULL;
+    }
+    if (nops >= 32u) {
+      m->error = 1;
+      return NULL;
+    }
+    ops[nops++] = bo;
+    operands[nops] = rhs;
+  }
+  VExpr *acc = NULL;
+  for (size_t i = 0; i < nops; i++) {
+    VExpr *pair = vbin(m->arena, ops[i], operands[i], operands[i + 1u]);
+    if (pair == NULL) {
+      return NULL;
+    }
+    if (acc == NULL) {
+      acc = pair;
+    } else {
+      acc = vbin(m->arena, LANG_BIN_AND, acc, pair);
+      if (acc == NULL) {
+        return NULL;
+      }
+    }
+  }
+  return acc;
 }
 
-static void weval_expr(ExtractCtx *x, FunctionDecl *caller, EntryEnv *ent,
-                       Outcome *st, Expr *e, SymVal *out) {
-    Verifier *v = x->v;
-    size_t nslots = caller->local_count;
-    memset(out, 0, sizeof(*out));
-    if (e == NULL) {
-        return;
-    }
-    if (e->has_int_const) {
-        out->valid = true;
-        out->is_bool = false;
-        out->lin = lin_const(v, e->int_const_neg
-                                   ? -(i128)e->int_const_mag
-                                   : (i128)e->int_const_mag);
-        return;
-    }
-    if (e->is_const && e->const_kind == CONST_BOOL) {
-        out->valid = true;
-        out->is_bool = true;
-        out->bf = f_bool_const(v, e->const_bool);
-        return;
-    }
-    switch (e->kind) {
-    case EX_INT:
-        out->valid = true;
-        out->is_bool = false;
-        out->lin = lin_const(v, (i128)e->u.int_lit.value);
-        return;
-    case EX_BOOL:
-        out->valid = true;
-        out->is_bool = true;
-        out->bf = f_bool_const(v, e->u.bool_lit.value);
-        return;
-    case EX_VAR: {
-        uint32_t slot = e->local_slot;
-        if (e->is_const) {
-            return;
-        }
-        if ((size_t)slot < nslots) {
-            *out = st->env[slot];
-        }
-        return;
-    }
-    case EX_GROUP:
-        weval_expr(x, caller, ent, st, e->u.group.inner, out);
-        return;
-    case EX_UNARY: {
-        SymVal in;
-        weval_expr(x, caller, ent, st, e->u.unary.operand, &in);
-        if (!in.valid) {
-            return;
-        }
-        if (e->u.unary.op == UNARY_NEG && !in.is_bool) {
-            out->valid = true;
-            out->is_bool = false;
-            out->lin = lin_neg(v, in.lin);
-        } else if (e->u.unary.op == UNARY_NOT && in.is_bool) {
-            out->valid = true;
-            out->is_bool = true;
-            out->bf = f_not(v, in.bf);
-        } else if (e->u.unary.op == UNARY_DEREF) {
-            state_invalidate_all(st, nslots);
-        }
-        return;
-    }
-    case EX_CHAIN: {
-        Expr *first = e->u.chain.first;
-        SymVal cur;
-        bool logical = e->u.chain.count > 0 &&
-                       (e->u.chain.ops[0].op == BIN_AND ||
-                        e->u.chain.ops[0].op == BIN_OR);
-        size_t i;
-        weval_expr(x, caller, ent, st, first, &cur);
-        if (logical) {
-            bool is_and = e->u.chain.ops[0].op == BIN_AND;
-            FNode *orig_path = st->path;
-            FNode *eval_cond = cur.valid && cur.is_bool
-                                   ? (is_and ? cur.bf : f_not(v, cur.bf))
-                                   : f_true(v);
-            for (i = 0; i < e->u.chain.count; i++) {
-                SymVal rhs;
-                FNode *before = st->path;
-                st->path = f_and(v, orig_path, eval_cond);
-                weval_expr(x, caller, ent, st, e->u.chain.rest[i], &rhs);
-                st->path = before;
-                if (cur.valid && rhs.valid && cur.is_bool && rhs.is_bool) {
-                    cur.bf = is_and ? f_and(v, cur.bf, rhs.bf)
-                                    : f_or(v, cur.bf, rhs.bf);
-                } else {
-                    cur.valid = false;
-                }
-                if (eval_cond->kind != F_TRUE) {
-                    if (rhs.valid && rhs.is_bool) {
-                        eval_cond = f_and(v, eval_cond,
-                                          is_and ? rhs.bf
-                                                 : f_not(v, rhs.bf));
-                    } else {
-                        eval_cond = f_true(v);
-                    }
-                }
-            }
-            st->path = orig_path;
-            *out = cur;
-            return;
-        }
-        for (i = 0; i < e->u.chain.count; i++) {
-            SymVal rhs;
-            SymVal next;
-            weval_expr(x, caller, ent, st, e->u.chain.rest[i], &rhs);
-            combine_sym_bin(v, e->u.chain.ops[i].op,
-                            first->resolved_type, &cur, &rhs, &next);
-            cur = next;
-        }
-        *out = cur;
-        return;
-    }
-    case EX_METHOD_CALL: {
-        SymVal tmp;
-        size_t di;
-        weval_expr(x, caller, ent, st, e->u.method_call.receiver, &tmp);
-        for (di = 0; di < e->u.method_call.nargs; di++) {
-            weval_expr(x, caller, ent, st, e->u.method_call.args[di], &tmp);
-        }
-        state_invalidate_all(st, nslots);
-        st->unsupported = true;
-        memset(out, 0, sizeof(*out));
-        return;
-    }
-    case EX_CALL: {
-        SymVal argvals[256];
-        size_t nargs = e->u.call.nargs;
-        size_t i;
-        if (nargs > 256u) {
-            nargs = 256u;
-        }
-        for (i = 0; i < nargs; i++) {
-            weval_expr(x, caller, ent, st, e->u.call.args[i],
-                       &argvals[i]);
-        }
-        if (e->call_is_builtin) {
-            if (e->call_target < (uint32_t)BI_COUNT) {
-                const BuiltinSig *sig = &SEMA_BUILTINS[e->call_target];
-                size_t pi;
-                for (pi = 0; pi < sig->nparams && pi < nargs; pi++) {
-                    if (sig->params[pi].is_ref) {
-                        Expr *ae = e->u.call.args[pi];
-                        if (ae->kind == EX_BORROW &&
-                            ae->u.borrow.operand != NULL &&
-                            ae->u.borrow.operand->kind == EX_VAR) {
-                            uint32_t slot =
-                                ae->u.borrow.operand->local_slot;
-                            if ((size_t)slot < nslots) {
-                                memset(&st->env[slot], 0, sizeof(SymVal));
-                            }
-                        } else {
-                            state_invalidate_all(st, nslots);
-                        }
-                    }
-                }
-            }
-        } else if (e->call_target < x->v->prog->nfuncs) {
-            FunctionDecl *callee = x->v->prog->funcs[e->call_target];
-            emit_call_requires(x, caller, ent, st, callee, argvals, nargs,
-                               e->u.call.callee.offset);
-            if (fn_has_ref_param(x->v->prog, callee)) {
-                /* Conservatively forget scalar locals that may alias a
-                 * reference argument. */
-                state_invalidate_all(st, nslots);
-            }
-        }
-        return;
-    }
-    case EX_SPAWN: {
-        SymVal argvals[256];
-        size_t nargs = e->u.spawn.nargs;
-        size_t i;
-        if (nargs > 256u) {
-            nargs = 256u;
-        }
-        for (i = 0; i < nargs; i++) {
-            weval_expr(x, caller, ent, st, e->u.spawn.args[i],
-                       &argvals[i]);
-        }
-        if (e->call_target < x->v->prog->nfuncs) {
-            FunctionDecl *callee = x->v->prog->funcs[e->call_target];
-            emit_call_requires(x, caller, ent, st, callee, argvals, nargs,
-                               e->u.spawn.kw_offset);
-        }
-        return;
-    }
-    case EX_FIELD:
-        weval_expr(x, caller, ent, st, e->u.field.base, out);
-        memset(out, 0, sizeof(*out));
-        return;
-    case EX_BORROW:
-        if (e->u.borrow.operand != NULL &&
-            e->u.borrow.operand->kind != EX_VAR) {
-            weval_expr(x, caller, ent, st, e->u.borrow.operand, out);
-        }
-        memset(out, 0, sizeof(*out));
-        return;
-    case EX_CAST:
-        weval_expr(x, caller, ent, st, e->u.cast.operand, out);
-        memset(out, 0, sizeof(*out));
-        return;
-    case EX_VARIANT: {
-        size_t i;
-        for (i = 0; i < e->u.variant.nargs; i++) {
-            SymVal tmp;
-            weval_expr(x, caller, ent, st, e->u.variant.args[i], &tmp);
-        }
-        return;
-    }
-    case EX_STRUCT_LIT: {
-        size_t i;
-        for (i = 0; i < e->u.struct_lit.nfields; i++) {
-            SymVal tmp;
-            weval_expr(x, caller, ent, st,
-                       e->u.struct_lit.fields[i].value, &tmp);
-        }
-        return;
-    }
-    case EX_INDEX: {
-        SymVal tmp;
-        weval_expr(x, caller, ent, st, e->u.index.base, &tmp);
-        weval_expr(x, caller, ent, st, e->u.index.index, &tmp);
-        return;
-    }
-    case EX_SLICE: {
-        SymVal tmp;
-        weval_expr(x, caller, ent, st, e->u.slice.base, &tmp);
-        if (e->u.slice.lo != NULL) {
-            weval_expr(x, caller, ent, st, e->u.slice.lo, &tmp);
-        }
-        if (e->u.slice.hi != NULL) {
-            weval_expr(x, caller, ent, st, e->u.slice.hi, &tmp);
-        }
-        memset(out, 0, sizeof(*out));
-        state_invalidate_all(st, nslots);
-        st->unsupported = true;
-        return;
-    }
-    case EX_ARRAY_LIT: {
-        size_t i;
-        for (i = 0; i < e->u.array_lit.count; i++) {
-            SymVal tmp;
-            weval_expr(x, caller, ent, st, e->u.array_lit.items[i], &tmp);
-        }
-        return;
-    }
-    case EX_TRY: {
-        SymVal tmp;
-        weval_expr(x, caller, ent, st, e->u.try_expr.operand, &tmp);
-        state_invalidate_all(st, nslots);
-        st->unsupported = true;
-        return;
-    }
-    case EX_MATCH: {
-        SymVal tmp;
-        size_t ai;
-        weval_expr(x, caller, ent, st, e->u.match_e.scrutinee, &tmp);
-        for (ai = 0; ai < e->u.match_e.narms; ai++) {
-            MatchArm *arm = &e->u.match_e.arms[ai];
-            if (arm->guard != NULL) {
-                weval_expr(x, caller, ent, st, arm->guard, &tmp);
-            }
-            weval_expr(x, caller, ent, st, arm->value, &tmp);
-        }
-        memset(out, 0, sizeof(*out));
-        state_invalidate_all(st, nslots);
-        st->unsupported = true;
-        return;
-    }
-    case EX_INTERP: {
-        size_t pi;
-        for (pi = 0; pi < e->u.interp.nparts; pi++) {
-            if (e->u.interp.parts[pi].is_expr) {
-                SymVal tmp;
-                weval_expr(x, caller, ent, st, e->u.interp.parts[pi].expr,
-                           &tmp);
-            }
-        }
-        memset(out, 0, sizeof(*out));
-        return;
-    }
-    case EX_STR:
-    default:
-        return;
-    }
+static VExpr *mp_parse_eq(MiniParser *m) {
+  static const char *const ops[] = {"==", "!="};
+  static const LangBinaryOp bops[] = {LANG_BIN_EQ, LANG_BIN_NE};
+  return mp_parse_left(m, mp_parse_rel, ops, bops, 2u);
 }
 
-static void walk_calls_stmt(ExtractCtx *x, FunctionDecl *caller,
-                            EntryEnv *ent, OutcomeList *active, Stmt *st);
-
-static void walk_calls_block(ExtractCtx *x, FunctionDecl *caller,
-                             EntryEnv *ent, OutcomeList *active,
-                             Stmt *block) {
-    size_t i;
-    for (i = 0; i < block->u.block.count && active->n > 0; i++) {
-        walk_calls_stmt(x, caller, ent, active, block->u.block.items[i]);
-    }
+static VExpr *mp_parse_band(MiniParser *m) {
+  static const char *const ops[] = {"&"};
+  static const LangBinaryOp bops[] = {LANG_BIN_BITAND};
+  return mp_parse_left(m, mp_parse_eq, ops, bops, 1u);
 }
 
-static void collapse_states(OutcomeList *active, size_t nslots) {
-    if (active->n <= 1) {
-        return;
-    }
-    active->items[0].unsupported = true;
-    active->items[0].path = active->items[0].path;
-    if (nslots > 0) {
-        env_invalidate_all(active->items[0].env, nslots);
-    }
-    active->n = 1;
+static VExpr *mp_parse_bxor(MiniParser *m) {
+  static const char *const ops[] = {"^"};
+  static const LangBinaryOp bops[] = {LANG_BIN_BITXOR};
+  return mp_parse_left(m, mp_parse_band, ops, bops, 1u);
 }
 
-static void walk_calls_stmt(ExtractCtx *x, FunctionDecl *caller,
-                            EntryEnv *ent, OutcomeList *active, Stmt *st) {
-    Verifier *v = x->v;
-    size_t nslots = caller->local_count;
-    size_t i;
-    if (st == NULL) {
-        return;
-    }
-    switch (st->kind) {
-    case ST_BLOCK:
-        walk_calls_block(x, caller, ent, active, st);
-        return;
-    case ST_UNCHECKED:
-        walk_calls_stmt(x, caller, ent, active, st->u.unchecked_s.body);
-        return;
-    case ST_LABEL:
-        walk_calls_stmt(x, caller, ent, active, st->u.label_s.body);
-        return;
-    case ST_GOTO:
-        for (i = 0; i < active->n; i++) {
-            active->items[i].unsupported = true;
-        }
-        return;
-    case ST_DEFER:
-        walk_calls_stmt(x, caller, ent, active, st->u.defer_s.body);
-        return;
-    case ST_THROW:
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal tmp;
-            weval_expr(x, caller, ent, s, st->u.throw_s.value, &tmp);
-            state_invalidate_all(s, nslots);
-            s->unsupported = true;
-        }
-        return;
-    case ST_TRY:
-        for (i = 0; i < active->n; i++) {
-            state_invalidate_all(&active->items[i], nslots);
-            active->items[i].unsupported = true;
-        }
-        return;
-    case ST_SCOPE:
-        walk_calls_stmt(x, caller, ent, active, st->u.scope_s.body);
-        return;
-    case ST_SELECT:
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            s->unsupported = true;
-            env_invalidate_all(s->env, nslots);
-        }
-        return;
-    case ST_EMPTY:
-    case ST_CONST:
-        return;
-    case ST_LOCAL:
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal val;
-            uint32_t slot = st->u.local.slot;
-            weval_expr(x, caller, ent, s, st->u.local.init, &val);
-            if (val.valid && (size_t)slot < nslots) {
-                s->env[slot] = val;
-            } else if ((size_t)slot < nslots) {
-                memset(&s->env[slot], 0, sizeof(SymVal));
-            }
-        }
-        return;
-    case ST_ASSIGN:
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal val;
-            Expr *tgt = st->u.assign.target;
-            if (st->u.assign.is_compound) {
-                weval_expr(x, caller, ent, s, st->u.assign.value, &val);
-                if (tgt->kind == EX_VAR &&
-                    (size_t)tgt->local_slot < nslots &&
-                    !expr_mutating_call(v, st->u.assign.value)) {
-                    SymVal out;
-                    combine_sym_bin(v, st->u.assign.op,
-                                    tgt->resolved_type,
-                                    &s->env[tgt->local_slot], &val, &out);
-                    if (out.valid) {
-                        s->env[tgt->local_slot] = out;
-                    } else {
-                        memset(&s->env[tgt->local_slot], 0, sizeof(SymVal));
-                    }
-                } else {
-                    state_invalidate_all(s, nslots);
-                    s->unsupported = true;
-                }
-                continue;
-            }
-            if (tgt->kind == EX_VAR) {
-                weval_expr(x, caller, ent, s, st->u.assign.value, &val);
-                if (val.valid &&
-                    (size_t)tgt->local_slot < nslots) {
-                    s->env[tgt->local_slot] = val;
-                } else if ((size_t)tgt->local_slot < nslots) {
-                    memset(&s->env[tgt->local_slot], 0, sizeof(SymVal));
-                }
-            } else if (tgt->kind == EX_UNARY) {
-                weval_expr(x, caller, ent, s, st->u.assign.value, &val);
-                state_invalidate_all(s, nslots);
-            } else {
-                weval_expr(x, caller, ent, s, st->u.assign.value, &val);
-            }
-        }
-        return;
-    case ST_EXPR:
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal tmp;
-            weval_expr(x, caller, ent, s, st->u.expr_s.expr, &tmp);
-        }
-        return;
-    case ST_IF: {
-        OutcomeList then_a;
-        OutcomeList else_a;
-        OutcomeList next;
-        bool overflow = false;
-        olist_init(&then_a);
-        olist_init(&else_a);
-        olist_init(&next);
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal cond;
-            bool ok;
-            weval_expr(x, caller, ent, s, st->u.if_s.cond, &cond);
-            ok = cond.valid && cond.is_bool;
-            if (!ok) {
-                state_invalidate_all(s, nslots);
-            }
-            {
-                Outcome t = *s;
-                Outcome e = *s;
-                t.env = env_copy(v, s->env, nslots);
-                e.env = env_copy(v, s->env, nslots);
-                if (ok) {
-                    t.path = f_and(v, s->path, cond.bf);
-                    e.path = f_and(v, s->path, f_not(v, cond.bf));
-                } else {
-                    t.unsupported = true;
-                    e.unsupported = true;
-                }
-                if (!olist_push(&then_a, &t) || !olist_push(&else_a, &e)) {
-                    overflow = true;
-                }
-            }
-        }
-        if (overflow) {
-            collapse_states(active, nslots);
-            olist_free(&then_a);
-            olist_free(&else_a);
-            return;
-        }
-        walk_calls_stmt(x, caller, ent, &then_a, st->u.if_s.then_stmt);
-        if (st->u.if_s.else_stmt != NULL) {
-            walk_calls_stmt(x, caller, ent, &else_a, st->u.if_s.else_stmt);
-        }
-        for (i = 0; i < then_a.n; i++) {
-            if (!olist_push(&next, &then_a.items[i])) {
-                overflow = true;
-                break;
-            }
-        }
-        if (!overflow) {
-            for (i = 0; i < else_a.n; i++) {
-                if (!olist_push(&next, &else_a.items[i])) {
-                    overflow = true;
-                    break;
-                }
-            }
-        }
-        olist_free(&then_a);
-        olist_free(&else_a);
-        olist_free(active);
-        *active = next;
-        if (overflow) {
-            collapse_states(active, nslots);
-        }
-        return;
-    }
-    case ST_RETURN:
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            if (st->u.return_s.value != NULL) {
-                SymVal tmp;
-                weval_expr(x, caller, ent, s, st->u.return_s.value, &tmp);
-            }
-        }
-        active->n = 0;
-        return;
-    case ST_WHILE: {
-        OutcomeList body;
-        olist_init(&body);
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal cond;
-            FNode *orig_path = s->path;
-            state_invalidate_all(s, nslots);
-            weval_expr(x, caller, ent, s, st->u.while_s.cond, &cond);
-            if (st->u.while_s.nclauses > 0) {
-                /* Contract expressions themselves are verified by the loop
-                 * obligation pass; calls inside them are not permitted. */
-            }
-            {
-                Outcome b = *s;
-                b.env = env_copy(v, s->env, nslots);
-                if (cond.valid && cond.is_bool) {
-                    b.path = f_and(v, orig_path, cond.bf);
-                } else {
-                    b.path = orig_path;
-                }
-                if (!olist_push(&body, &b)) {
-                    v->overflow = true;
-                }
-            }
-            s->path = orig_path;
-            s->unsupported = true;
-        }
-        if (!v->overflow) {
-            walk_calls_stmt(x, caller, ent, &body, st->u.while_s.body);
-        } else {
-            v->overflow = false;
-        }
-        olist_free(&body);
-        return;
-    }
-    case ST_FOR: {
-        OutcomeList body;
-        olist_init(&body);
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            Outcome b = *s;
-            SymVal cond;
-            b.env = env_copy(v, s->env, nslots);
-            state_invalidate_all(s, nslots);
-            weval_expr(x, caller, ent, s, st->u.for_s.cond, &cond);
-            b.unsupported = true;
-            if (!olist_push(&body, &b)) {
-                v->overflow = true;
-            }
-            s->unsupported = true;
-        }
-        if (!v->overflow) {
-            if (st->u.for_s.init != NULL) {
-                walk_calls_stmt(x, caller, ent, &body, st->u.for_s.init);
-            }
-            walk_calls_stmt(x, caller, ent, &body, st->u.for_s.body);
-            if (st->u.for_s.step != NULL) {
-                walk_calls_stmt(x, caller, ent, &body, st->u.for_s.step);
-            }
-        } else {
-            v->overflow = false;
-        }
-        olist_free(&body);
-        return;
-    }
-    case ST_LOOP: {
-        OutcomeList body;
-        olist_init(&body);
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            Outcome b = *s;
-            b.env = env_copy(v, s->env, nslots);
-            state_invalidate_all(&b, nslots);
-            b.unsupported = true;
-            if (!olist_push(&body, &b)) {
-                v->overflow = true;
-            }
-            s->unsupported = true;
-        }
-        if (!v->overflow) {
-            walk_calls_stmt(x, caller, ent, &body, st->u.loop_s.body);
-        } else {
-            v->overflow = false;
-        }
-        olist_free(&body);
-        return;
-    }
-    case ST_DO_WHILE: {
-        OutcomeList body;
-        olist_init(&body);
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            Outcome b = *s;
-            b.env = env_copy(v, s->env, nslots);
-            state_invalidate_all(&b, nslots);
-            b.unsupported = true;
-            if (!olist_push(&body, &b)) {
-                v->overflow = true;
-            }
-            state_invalidate_all(s, nslots);
-            s->unsupported = true;
-        }
-        if (!v->overflow) {
-            walk_calls_stmt(x, caller, ent, &body, st->u.do_s.body);
-        } else {
-            v->overflow = false;
-        }
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal cond;
-            weval_expr(x, caller, ent, s, st->u.do_s.cond, &cond);
-        }
-        olist_free(&body);
-        return;
-    }
-    case ST_MATCH: {
-        OutcomeList arm_a;
-        OutcomeList arm_next;
-        size_t ai;
-        olist_init(&arm_a);
-        olist_init(&arm_next);
-        for (i = 0; i < active->n; i++) {
-            Outcome *s = &active->items[i];
-            SymVal tmp;
-            weval_expr(x, caller, ent, s, st->u.match_s.scrutinee, &tmp);
-            state_invalidate_all(s, nslots);
-            s->unsupported = true;
-        }
-        for (ai = 0; ai < st->u.match_s.narms; ai++) {
-            for (i = 0; i < active->n; i++) {
-                Outcome a = active->items[i];
-                a.env = env_copy(v, active->items[i].env, nslots);
-                a.unsupported = true;
-                if (!olist_push(&arm_a, &a)) {
-                    v->overflow = true;
-                }
-            }
-            if (!v->overflow) {
-                MatchArm *arm = &st->u.match_s.arms[ai];
-                if (arm->guard != NULL) {
-                    for (i = 0; i < arm_a.n; i++) {
-                        SymVal tmp;
-                        weval_expr(x, caller, ent, &arm_a.items[i],
-                                   arm->guard, &tmp);
-                    }
-                }
-                walk_calls_stmt(x, caller, ent, &arm_a, arm->body);
-            }
-            v->overflow = false;
-            olist_free(&arm_a);
-            olist_init(&arm_a);
-        }
-        olist_free(&arm_a);
-        olist_free(&arm_next);
-        return;
-    }
-    case ST_BREAK:
-    case ST_CONTINUE:
-        active->n = 0;
-        return;
-    }
+static VExpr *mp_parse_bor(MiniParser *m) {
+  static const char *const ops[] = {"|"};
+  static const LangBinaryOp bops[] = {LANG_BIN_BITOR};
+  return mp_parse_left(m, mp_parse_bxor, ops, bops, 1u);
 }
 
+static VExpr *mp_parse_and(MiniParser *m) {
+  static const char *const ops[] = {"&&"};
+  static const LangBinaryOp bops[] = {LANG_BIN_AND};
+  return mp_parse_left(m, mp_parse_bor, ops, bops, 1u);
+}
+
+static VExpr *mp_parse_or(MiniParser *m) {
+  static const char *const ops[] = {"||"};
+  static const LangBinaryOp bops[] = {LANG_BIN_OR};
+  return mp_parse_left(m, mp_parse_and, ops, bops, 1u);
+}
+
+static VExpr *parse_predicate(VArena *arena, const char *text, size_t len,
+                              uint32_t line, uint32_t col) {
+  MiniParser m;
+  memset(&m, 0, sizeof(m));
+  m.s = text;
+  m.len = len;
+  m.line = line;
+  m.col = col;
+  m.arena = arena;
+  mp_next(&m);
+  VExpr *e = mp_parse_or(&m);
+  if (e == NULL || m.error || m.cur.kind != MT_EOF) {
+    return NULL;
+  }
+  return e;
+}
 
 /* ------------------------------------------------------------------ */
-/* Waivers, reporting, and public entry points                         */
+/* Abstract values, environments and the interval analysis             */
 /* ------------------------------------------------------------------ */
 
-static bool type_ffi_safe_prog_depth(const Program *prog, TypeId t,
-                                     uint8_t *visiting) {
-    const TypeDef *td;
-    if ((size_t)t >= prog->ntypes) {
-        return false;
+typedef enum VKind { VK_UNKNOWN, VK_INT, VK_FLOAT, VK_BOOL } VKind;
+
+typedef struct Val {
+  VKind kind;
+  lang_i128 lo;
+  lang_i128 hi;
+  double flo;
+  double fhi;
+  unsigned mask;
+} Val;
+
+static Val val_unknown(void) {
+  Val v;
+  memset(&v, 0, sizeof(v));
+  v.kind = VK_UNKNOWN;
+  return v;
+}
+
+static Val val_int(lang_i128 lo, lang_i128 hi) {
+  Val v = val_unknown();
+  v.kind = VK_INT;
+  v.lo = lo;
+  v.hi = hi;
+  return v;
+}
+
+static Val val_bool(unsigned mask) {
+  Val v = val_unknown();
+  v.kind = VK_BOOL;
+  v.mask = mask;
+  return v;
+}
+
+static Val val_float(double lo, double hi) {
+  Val v = val_unknown();
+  v.kind = VK_FLOAT;
+  v.flo = lo;
+  v.fhi = hi;
+  return v;
+}
+
+static unsigned val_bool_mask(Val v) {
+  if (v.kind == VK_BOOL) {
+    return v.mask;
+  }
+  return BM_BOTH;
+}
+
+static int i128_add(lang_i128 a, lang_i128 b, lang_i128 *out) {
+  return !__builtin_add_overflow(a, b, out);
+}
+
+static int i128_sub(lang_i128 a, lang_i128 b, lang_i128 *out) {
+  return !__builtin_sub_overflow(a, b, out);
+}
+
+static int i128_mul(lang_i128 a, lang_i128 b, lang_i128 *out) {
+  return !__builtin_mul_overflow(a, b, out);
+}
+
+#define MAX_VARS 64
+
+typedef struct EnvVar {
+  const char *name;
+  Val val;
+} EnvVar;
+
+typedef struct Env {
+  EnvVar vars[MAX_VARS];
+  size_t count;
+  int impossible;
+} Env;
+
+static void env_init(Env *e) {
+  memset(e, 0, sizeof(*e));
+}
+
+static EnvVar *env_find(Env *e, const char *name) {
+  for (size_t i = 0; i < e->count; i++) {
+    if (strcmp(e->vars[i].name, name) == 0) {
+      return &e->vars[i];
     }
-    td = &prog->types[t];
-    switch (td->kind) {
-    case TY_BOOL:
-    case TY_I8:
-    case TY_I32:
-    case TY_I64:
-    case TY_U8:
-    case TY_U32:
-    case TY_U64:
-    case TY_F32:
-    case TY_F64:
-    case TY_STR:
-        return true;
-    case TY_SLICE_SHARED:
-    case TY_SLICE_MUT:
-        return true;
-    case TY_PTR:
-    case TY_PTR_MUT:
-    case TY_REF_SHARED:
-    case TY_REF_MUT: {
-        TypeKind bk;
-        if ((size_t)td->base >= prog->ntypes) {
-            return false;
-        }
-        if (td->base == TID_VOID) {
-            return td->kind == TY_PTR || td->kind == TY_PTR_MUT;
-        }
-        bk = prog->types[td->base].kind;
-        if (bk == TY_BOOL || typekind_is_integer(bk) ||
-            typekind_is_float(bk) || bk == TY_STR) {
-            return true;
-        }
-        if (bk == TY_STRUCT) {
-            if (visiting[td->base] != 0u) {
-                return true;
-            }
-            return type_ffi_safe_prog_depth(prog, td->base, visiting);
-        }
-        return false;
+  }
+  return NULL;
+}
+
+static const EnvVar *env_find_const(const Env *e, const char *name) {
+  for (size_t i = 0; i < e->count; i++) {
+    if (strcmp(e->vars[i].name, name) == 0) {
+      return &e->vars[i];
     }
-    case TY_FN_PTR: {
-        uint32_t pi;
-        if ((size_t)td->base >= prog->ntypes || td->nfn_params > 16u ||
-            (td->nfn_params > 0 && td->fn_params == NULL)) {
-            return false;
-        }
-        if (td->base != TID_VOID &&
-            !type_ffi_safe_prog_depth(prog, td->base, visiting)) {
-            return false;
-        }
-        for (pi = 0; pi < td->nfn_params; pi++) {
-            if (td->fn_params[pi] == TID_VOID ||
-                !type_ffi_safe_prog_depth(prog, td->fn_params[pi],
-                                          visiting)) {
-                return false;
-            }
-        }
-        return true;
+  }
+  return NULL;
+}
+
+static void env_set(Env *e, const char *name, Val v) {
+  EnvVar *slot = env_find(e, name);
+  if (slot != NULL) {
+    slot->val = v;
+    return;
+  }
+  if (e->count < MAX_VARS) {
+    e->vars[e->count].name = name;
+    e->vars[e->count].val = v;
+    e->count++;
+  }
+}
+
+static void env_remove(Env *e, const char *name) {
+  for (size_t i = 0; i < e->count; i++) {
+    if (strcmp(e->vars[i].name, name) == 0) {
+      e->vars[i] = e->vars[e->count - 1u];
+      e->count--;
+      return;
     }
-    case TY_STRUCT: {
-        size_t i;
-        if (td->st == NULL || visiting[t] != 0u) {
-            return false;
-        }
-        visiting[t] = 1u;
-        for (i = 0; i < td->st->nfields; i++) {
-            if (!type_ffi_safe_prog_depth(
-                    prog, td->st->fields[i].type.resolved, visiting)) {
-                visiting[t] = 0u;
-                return false;
-            }
-        }
-        visiting[t] = 0u;
-        return true;
+  }
+}
+
+static Val val_join(Val a, Val b) {
+  if (a.kind != b.kind) {
+    return val_unknown();
+  }
+  switch (a.kind) {
+    case VK_INT: {
+      lang_i128 lo = a.lo < b.lo ? a.lo : b.lo;
+      lang_i128 hi = a.hi > b.hi ? a.hi : b.hi;
+      return val_int(lo, hi);
+    }
+    case VK_FLOAT: {
+      double lo = a.flo < b.flo ? a.flo : b.flo;
+      double hi = a.fhi > b.fhi ? a.fhi : b.fhi;
+      return val_float(lo, hi);
+    }
+    case VK_BOOL:
+      return val_bool(a.mask | b.mask);
+    case VK_UNKNOWN:
+    default:
+      return val_unknown();
+  }
+}
+
+static void env_join(Env *out, const Env *a, const Env *b) {
+  Env res;
+  env_init(&res);
+  for (size_t i = 0; i < a->count; i++) {
+    const EnvVar *bv = env_find_const(b, a->vars[i].name);
+    Val v = bv != NULL ? val_join(a->vars[i].val, bv->val) : val_unknown();
+    env_set(&res, a->vars[i].name, v);
+  }
+  for (size_t i = 0; i < b->count; i++) {
+    if (env_find(&res, b->vars[i].name) == NULL) {
+      env_set(&res, b->vars[i].name, val_unknown());
+    }
+  }
+  res.impossible = a->impossible && b->impossible;
+  *out = res;
+}
+
+static unsigned cmp_int_mask(lang_i128 alo, lang_i128 ahi, lang_i128 blo,
+                             lang_i128 bhi, LangBinaryOp op) {
+  switch (op) {
+    case LANG_BIN_LT:
+      if (ahi < blo) {
+        return BM_TRUE;
+      }
+      if (alo >= bhi) {
+        return BM_FALSE;
+      }
+      return BM_BOTH;
+    case LANG_BIN_LE:
+      if (ahi <= blo) {
+        return BM_TRUE;
+      }
+      if (alo > bhi) {
+        return BM_FALSE;
+      }
+      return BM_BOTH;
+    case LANG_BIN_GT:
+      if (alo > bhi) {
+        return BM_TRUE;
+      }
+      if (ahi <= blo) {
+        return BM_FALSE;
+      }
+      return BM_BOTH;
+    case LANG_BIN_GE:
+      if (alo >= bhi) {
+        return BM_TRUE;
+      }
+      if (ahi < blo) {
+        return BM_FALSE;
+      }
+      return BM_BOTH;
+    case LANG_BIN_EQ:
+      if (ahi < blo || bhi < alo) {
+        return BM_FALSE;
+      }
+      if (alo == ahi && blo == bhi) {
+        return BM_TRUE;
+      }
+      return BM_BOTH;
+    case LANG_BIN_NE: {
+      unsigned eq = cmp_int_mask(alo, ahi, blo, bhi, LANG_BIN_EQ);
+      return bm_not(eq);
     }
     default:
-        return false;
-    }
+      return BM_BOTH;
+  }
 }
 
-static bool type_ffi_safe_prog(const Program *prog, TypeId t) {
-    uint8_t *visiting;
-    bool ok;
-    if (prog == NULL || prog->ntypes == 0 || (size_t)t >= prog->ntypes) {
-        return false;
+static unsigned cmp_float_mask(double alo, double ahi, double blo, double bhi,
+                               LangBinaryOp op) {
+  switch (op) {
+    case LANG_BIN_LT:
+      if (ahi < blo) {
+        return BM_TRUE;
+      }
+      if (alo >= bhi) {
+        return BM_FALSE;
+      }
+      return BM_BOTH;
+    case LANG_BIN_LE:
+      if (ahi <= blo) {
+        return BM_TRUE;
+      }
+      if (alo > bhi) {
+        return BM_FALSE;
+      }
+      return BM_BOTH;
+    case LANG_BIN_GT:
+      if (alo > bhi) {
+        return BM_TRUE;
+      }
+      if (ahi <= blo) {
+        return BM_FALSE;
+      }
+      return BM_BOTH;
+    case LANG_BIN_GE:
+      if (alo >= bhi) {
+        return BM_TRUE;
+      }
+      if (ahi < blo) {
+        return BM_FALSE;
+      }
+      return BM_BOTH;
+    case LANG_BIN_EQ:
+      if (ahi < blo || bhi < alo) {
+        return BM_FALSE;
+      }
+      if (alo == ahi && blo == bhi) {
+        return BM_TRUE;
+      }
+      return BM_BOTH;
+    case LANG_BIN_NE: {
+      unsigned eq = cmp_float_mask(alo, ahi, blo, bhi, LANG_BIN_EQ);
+      return bm_not(eq);
     }
-    visiting = (uint8_t *)calloc(prog->ntypes, sizeof(uint8_t));
-    if (visiting == NULL) {
-        return false;
-    }
-    ok = type_ffi_safe_prog_depth(prog, t, visiting);
-    free(visiting);
-    return ok;
+    default:
+      return BM_BOTH;
+  }
 }
 
-bool verify_extern_waiver_justified(const Program *prog,
-                                    const FunctionDecl *fn) {
-    size_t i;
-    if (prog == NULL || fn == NULL || !fn->is_extern) {
-        return false;
+static unsigned cmp_val_mask(Val a, Val b, LangBinaryOp op) {
+  if (a.kind == VK_UNKNOWN || b.kind == VK_UNKNOWN) {
+    return BM_BOTH;
+  }
+  if (a.kind == VK_INT && b.kind == VK_INT) {
+    return cmp_int_mask(a.lo, a.hi, b.lo, b.hi, op);
+  }
+  if (a.kind == VK_FLOAT && b.kind == VK_FLOAT) {
+    /* Opaque AST float literals carry bval=0; comparisons stay unknown. */
+    if (a.fhi == 0.0 && b.fhi == 0.0 && a.flo == 0.0 && b.flo == 0.0) {
+      /* indistinguishable from exact 0.0; safe to compare normally */
     }
-    if (fn->abi_len != 1u || fn->abi_data == NULL ||
-        fn->abi_data[0] != (uint8_t)'C') {
-        return false;
+    return cmp_float_mask(a.flo, a.fhi, b.flo, b.fhi, op);
+  }
+  if (a.kind == VK_BOOL && b.kind == VK_BOOL &&
+      (op == LANG_BIN_EQ || op == LANG_BIN_NE)) {
+    unsigned true_possible = ((a.mask & BM_FALSE) && (b.mask & BM_FALSE)) ||
+                             ((a.mask & BM_TRUE) && (b.mask & BM_TRUE));
+    unsigned false_possible = ((a.mask & BM_FALSE) && (b.mask & BM_TRUE)) ||
+                              ((a.mask & BM_TRUE) && (b.mask & BM_FALSE));
+    unsigned m = 0;
+    if (false_possible) {
+      m |= BM_FALSE;
     }
-    if (fn->ret_type_id != TID_VOID &&
-        !type_ffi_safe_prog(prog, fn->ret_type_id)) {
-        return false;
+    if (true_possible) {
+      m |= BM_TRUE;
     }
-    for (i = 0; i < fn->nparams; i++) {
-        TypeId pt = fn->params[i].type.resolved;
-        if ((size_t)pt >= prog->ntypes ||
-            prog->types[pt].kind == TY_VOID ||
-            !type_ffi_safe_prog(prog, pt)) {
-            return false;
+    if (m == 0) {
+      m = BM_BOTH;
+    }
+    return op == LANG_BIN_EQ ? m : bm_not(m);
+  }
+  return BM_BOTH;
+}
+
+static Val eval_vexpr(const VExpr *e, const Env *env);
+
+/* ---- small linear form analysis (handles x+1 > x etc.) ------------- */
+
+#define LIN_MAX_TERMS 16
+
+typedef struct LinForm {
+  const char *names[LIN_MAX_TERMS];
+  lang_i128 coeff[LIN_MAX_TERMS];
+  size_t n;
+  lang_i128 c;
+} LinForm;
+
+static void lin_zero(LinForm *f) {
+  memset(f, 0, sizeof(*f));
+  f->n = 0;
+  f->c = 0;
+}
+
+static int lin_add_term(LinForm *f, const char *name, lang_i128 coeff) {
+  for (size_t i = 0; i < f->n; i++) {
+    if (strcmp(f->names[i], name) == 0) {
+      lang_i128 nc;
+      if (!i128_add(f->coeff[i], coeff, &nc)) {
+        return 0;
+      }
+      f->coeff[i] = nc;
+      return 1;
+    }
+  }
+  if (f->n >= LIN_MAX_TERMS) {
+    return 0;
+  }
+  f->names[f->n] = name;
+  f->coeff[f->n] = coeff;
+  f->n++;
+  return 1;
+}
+
+static int lin_combine(const LinForm *a, const LinForm *b, int subtract,
+                       LinForm *out) {
+  lin_zero(out);
+  for (size_t i = 0; i < a->n; i++) {
+    if (!lin_add_term(out, a->names[i], a->coeff[i])) {
+      return 0;
+    }
+  }
+  for (size_t i = 0; i < b->n; i++) {
+    lang_i128 cb = subtract ? -b->coeff[i] : b->coeff[i];
+    if (!lin_add_term(out, b->names[i], cb)) {
+      return 0;
+    }
+  }
+  lang_i128 cc;
+  if (!i128_add(a->c, subtract ? -b->c : b->c, &cc)) {
+    return 0;
+  }
+  out->c = cc;
+  return 1;
+}
+
+static int lin_scale(LinForm *f, lang_i128 k) {
+  lang_i128 nc;
+  if (!i128_mul(f->c, k, &nc)) {
+    return 0;
+  }
+  f->c = nc;
+  for (size_t i = 0; i < f->n; i++) {
+    if (!i128_mul(f->coeff[i], k, &nc)) {
+      return 0;
+    }
+    f->coeff[i] = nc;
+  }
+  return 1;
+}
+
+static int linearize(const VExpr *e, const Env *env, LinForm *out, int depth) {
+  if (e == NULL || depth > 64) {
+    return 0;
+  }
+  switch (e->kind) {
+    case VE_INT:
+      lin_zero(out);
+      out->c = e->ival;
+      return 1;
+    case VE_IDENT: {
+      lin_zero(out);
+      if (e->name == NULL) {
+        return 0;
+      }
+      const EnvVar *v = env_find_const(env, e->name);
+      if (v == NULL || v->val.kind != VK_INT) {
+        return 0;
+      }
+      if (!lin_add_term(out, e->name, 1)) {
+        return 0;
+      }
+      return 1;
+    }
+    case VE_UNARY: {
+      if (e->uop != LANG_UN_NEG) {
+        return 0;
+      }
+      if (!linearize(e->lhs, env, out, depth + 1)) {
+        return 0;
+      }
+      return lin_scale(out, -1);
+    }
+    case VE_BINARY: {
+      if (e->bop == LANG_BIN_ADD || e->bop == LANG_BIN_SUB) {
+        LinForm a;
+        LinForm b;
+        if (!linearize(e->lhs, env, &a, depth + 1) ||
+            !linearize(e->rhs, env, &b, depth + 1)) {
+          return 0;
         }
-    }
-    return true;
-}
-
-static void report_push_waiver(VerifyReport *rep, VerifyWaiver *w) {
-    VerifyWaiver *tmp = (VerifyWaiver *)realloc(
-        rep->waivers, (rep->nwaivers + 1u) * sizeof(VerifyWaiver));
-    if (tmp == NULL) {
-        internal_error_fatal("out of memory in verifier report");
-    }
-    rep->waivers = tmp;
-    rep->waivers[rep->nwaivers++] = *w;
-}
-
-static char *module_from_path(const char *path) {
-    const char *base = strrchr(path, '/');
-    const char *dot;
-    size_t len;
-    char *out;
-    size_t i;
-    base = base == NULL ? path : base + 1;
-    dot = strrchr(base, '.');
-    len = (dot != NULL && strcmp(dot, ".lore") == 0)
-              ? (size_t)(dot - base)
-              : strlen(base);
-    if (len == 0) {
-        return vstrdup("module");
-    }
-    out = (char *)malloc(len + 1u);
-    if (out == NULL) {
-        internal_error_fatal("out of memory in verifier");
-    }
-    for (i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)base[i];
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-            (c >= '0' && c <= '9') || c == '_') {
-            out[i] = (char)c;
-        } else {
-            out[i] = '_';
+        return lin_combine(&a, &b, e->bop == LANG_BIN_SUB, out);
+      }
+      if (e->bop == LANG_BIN_MUL) {
+        LinForm a;
+        LinForm b;
+        if (!linearize(e->lhs, env, &a, depth + 1) ||
+            !linearize(e->rhs, env, &b, depth + 1)) {
+          return 0;
         }
-    }
-    out[len] = '\0';
-    return out;
-}
-
-static void free_vars(Verifier *v) {
-    size_t i;
-    for (i = 0; i < v->nvars; i++) {
-        free(v->vars[i].name);
-        v->vars[i].name = NULL;
-    }
-    v->nvars = 0;
-}
-
-static void reset_verifier(Verifier *v) {
-    free_vars(v);
-    arena_destroy(&v->arena);
-    arena_init(&v->arena);
-    v->unsup = NULL;
-    v->overflow = false;
-}
-
-static const char *status_name(VerifyStatus st) {
-    switch (st) {
-    case VERIFY_PROVED: return "proved";
-    case VERIFY_FAILED: return "failed";
-    case VERIFY_RUNTIME: return "runtime";
-    default: return "unknown";
-    }
-}
-
-static void sb_json_str(StrBuf *b, const char *s) {
-    size_t i;
-    sb_str(b, "\"");
-    if (s != NULL) {
-        for (i = 0; s[i] != '\0'; i++) {
-            unsigned char c = (unsigned char)s[i];
-            if (c == '"' || c == '\\') {
-                char esc[2];
-                esc[0] = '\\';
-                esc[1] = (char)c;
-                sb_bytes(b, esc, 2);
-            } else if (c == '\n') {
-                sb_str(b, "\\n");
-            } else if (c == '\r') {
-                sb_str(b, "\\r");
-            } else if (c == '\t') {
-                sb_str(b, "\\t");
-            } else if (c < 0x20u) {
-                char hex[8];
-                snprintf(hex, sizeof(hex), "\\u%04x", (unsigned)c);
-                sb_str(b, hex);
-            } else {
-                sb_bytes(b, (const char *)&c, 1);
-            }
+        if (a.n == 0) {
+          *out = b;
+          return lin_scale(out, a.c);
         }
+        if (b.n == 0) {
+          *out = a;
+          return lin_scale(out, b.c);
+        }
+        return 0;
+      }
+      return 0;
     }
-    sb_str(b, "\"");
+    default:
+      return 0;
+  }
 }
 
-static void sb_obligation_fields(StrBuf *b, const VerifyObligation *ob,
-                                 bool for_report) {
-    size_t i;
-    sb_str(b, "{\"id\":");
-    sb_json_str(b, ob->id);
-    if (!for_report) {
-        sb_str(b, ",\"kind\":");
-        sb_json_str(b, ob->kind);
-        sb_str(b, ",\"func\":");
-        sb_json_str(b, ob->func);
-        if (ob->callee != NULL) {
-            sb_str(b, ",\"callee\":");
-            sb_json_str(b, ob->callee);
-        } else {
-            sb_str(b, ",\"callee\":null");
-        }
-        sb_str(b, ",\"file\":");
-        sb_json_str(b, ob->file);
-        sb_str(b, ",\"status\":");
-        sb_json_str(b, status_name(ob->status));
-        sb_str(b, ",\"hash\":");
-        sb_json_str(b, ob->hash);
-        sb_str(b, ",\"solver\":");
-        sb_json_str(b, ob->solver != NULL ? ob->solver : "builtin");
+static int try_linear_cmp(const VExpr *lhs, const VExpr *rhs, const Env *env,
+                          LangBinaryOp op, unsigned *out_mask) {
+  LinForm a;
+  LinForm b;
+  if (!linearize(lhs, env, &a, 0) || !linearize(rhs, env, &b, 0)) {
+    return 0;
+  }
+  LinForm d;
+  if (!lin_combine(&a, &b, 1, &d)) {
+    return 0;
+  }
+  lang_i128 lo = d.c;
+  lang_i128 hi = d.c;
+  for (size_t i = 0; i < d.n; i++) {
+    const EnvVar *v = env_find_const(env, d.names[i]);
+    if (v == NULL || v->val.kind != VK_INT) {
+      return 0;
     }
-    {
-        char num[64];
-        sb_str(b, ",\"line\":");
-        snprintf(num, sizeof(num), "%zu", ob->line);
-        sb_str(b, num);
-        sb_str(b, ",\"col\":");
-        snprintf(num, sizeof(num), "%zu", ob->col);
-        sb_str(b, num);
-        sb_str(b, ",\"solver_time_ms\":");
-        snprintf(num, sizeof(num), "%ld", ob->solver_time_ms);
-        sb_str(b, num);
+    lang_i128 p1;
+    lang_i128 p2;
+    if (!i128_mul(d.coeff[i], v->val.lo, &p1) ||
+        !i128_mul(d.coeff[i], v->val.hi, &p2)) {
+      return 0;
     }
-    if (ob->note != NULL) {
-        sb_str(b, ",\"note\":");
-        sb_json_str(b, ob->note);
+    lang_i128 tlo = p1 < p2 ? p1 : p2;
+    lang_i128 thi = p1 > p2 ? p1 : p2;
+    lang_i128 nlo;
+    lang_i128 nhi;
+    if (!i128_add(lo, tlo, &nlo) || !i128_add(hi, thi, &nhi)) {
+      return 0;
+    }
+    lo = nlo;
+    hi = nhi;
+  }
+  *out_mask = cmp_int_mask(lo, hi, 0, 0, op);
+  return 1;
+}
+
+static Val eval_unary(const VExpr *e, const Env *env) {
+  if (e->uop == LANG_UN_ADDR || e->uop == LANG_UN_ADDR_MUT ||
+      e->uop == LANG_UN_DEREF || e->uop == LANG_UN_MUT ||
+      e->uop == LANG_UN_MOVE) {
+    return val_unknown();
+  }
+  Val o = eval_vexpr(e->lhs, env);
+  if (e->uop == LANG_UN_NEG) {
+    if (o.kind == VK_INT) {
+      lang_i128 nlo;
+      lang_i128 nhi;
+      if (i128_sub(0, o.hi, &nlo) && i128_sub(0, o.lo, &nhi)) {
+        return val_int(nlo, nhi);
+      }
+      return val_unknown();
+    }
+    if (o.kind == VK_FLOAT) {
+      return val_float(-o.fhi, -o.flo);
+    }
+    return val_unknown();
+  }
+  if (e->uop == LANG_UN_NOT) {
+    return val_bool(bm_not(val_bool_mask(o)));
+  }
+  if (e->uop == LANG_UN_BITNOT) {
+    if (o.kind == VK_INT && o.lo == o.hi) {
+      return val_int(~o.lo, ~o.lo);
+    }
+    return val_unknown();
+  }
+  return val_unknown();
+}
+
+static Val eval_binary(const VExpr *e, const Env *env) {
+  LangBinaryOp op = e->bop;
+  Val a = eval_vexpr(e->lhs, env);
+  Val b = eval_vexpr(e->rhs, env);
+  if (op == LANG_BIN_AND || op == LANG_BIN_OR) {
+    if (a.kind == VK_INT && b.kind == VK_INT) {
+      if (op == LANG_BIN_AND && a.lo == a.hi && b.lo == b.hi) {
+        lang_i128 v = a.lo & b.lo;
+        return val_int(v, v);
+      }
+      if (op == LANG_BIN_OR && a.lo == a.hi && b.lo == b.hi) {
+        lang_i128 v = a.lo | b.lo;
+        return val_int(v, v);
+      }
+      return val_unknown();
+    }
+    unsigned am = val_bool_mask(a);
+    unsigned bm = val_bool_mask(b);
+    if (op == LANG_BIN_AND) {
+      unsigned false_p = (am & BM_FALSE) || (bm & BM_FALSE);
+      unsigned true_p = (am & BM_TRUE) && (bm & BM_TRUE);
+      return val_bool((false_p ? BM_FALSE : 0u) | (true_p ? BM_TRUE : 0u));
     } else {
-        sb_str(b, ",\"note\":null");
+      unsigned false_p = (am & BM_FALSE) && (bm & BM_FALSE);
+      unsigned true_p = (am & BM_TRUE) || (bm & BM_TRUE);
+      return val_bool((false_p ? BM_FALSE : 0u) | (true_p ? BM_TRUE : 0u));
     }
-    if (ob->nmodel > 0) {
-        sb_str(b, ",\"counterexample\":{");
-        for (i = 0; i < ob->nmodel; i++) {
-            if (i > 0) {
-                sb_str(b, ",");
-            }
-            sb_json_str(b, ob->model[i].name);
-            sb_str(b, ":");
-            sb_json_str(b, ob->model[i].value);
-        }
-        sb_str(b, "}");
-    } else {
-        sb_str(b, ",\"counterexample\":null");
+  }
+  if (is_cmp_op(op)) {
+    unsigned lm;
+    if (try_linear_cmp(e->lhs, e->rhs, env, op, &lm)) {
+      return val_bool(lm);
     }
-    if (for_report) {
-        char num[64];
-        sb_str(b, ",\"kind\":");
-        sb_json_str(b, ob->kind);
-        sb_str(b, ",\"func\":");
-        sb_json_str(b, ob->func);
-        sb_str(b, ",\"callee\":");
-        if (ob->callee != NULL) {
-            sb_json_str(b, ob->callee);
-        } else {
-            sb_str(b, "null");
-        }
-        sb_str(b, ",\"file\":");
-        sb_json_str(b, ob->file);
-        sb_str(b, ",\"status\":");
-        sb_json_str(b, status_name(ob->status));
-        sb_str(b, ",\"hash\":");
-        sb_json_str(b, ob->hash);
-        sb_str(b, ",\"solver\":");
-        sb_json_str(b, ob->solver != NULL ? ob->solver : "builtin");
-        (void)num;
+    return val_bool(cmp_val_mask(a, b, op));
+  }
+  if (op == LANG_BIN_BITAND || op == LANG_BIN_BITOR ||
+      op == LANG_BIN_BITXOR) {
+    if (a.kind == VK_INT && b.kind == VK_INT && a.lo == a.hi &&
+        b.lo == b.hi) {
+      lang_i128 v = op == LANG_BIN_BITAND
+                        ? (a.lo & b.lo)
+                        : (op == LANG_BIN_BITOR ? (a.lo | b.lo)
+                                                : (a.lo ^ b.lo));
+      return val_int(v, v);
     }
-    sb_str(b, "}");
+    return val_unknown();
+  }
+  if (op == LANG_BIN_SHL || op == LANG_BIN_SHR) {
+    if (a.kind == VK_INT && b.kind == VK_INT && a.lo == a.hi &&
+        b.lo == b.hi && b.lo >= 0 && b.lo < 127) {
+      int sh = (int)b.lo;
+      lang_i128 v = op == LANG_BIN_SHL ? (a.lo << sh) : (a.lo >> sh);
+      return val_int(v, v);
+    }
+    return val_unknown();
+  }
+  if (a.kind == VK_FLOAT && b.kind == VK_FLOAT) {
+    double alo = a.flo;
+    double ahi = a.fhi;
+    double blo = b.flo;
+    double bhi = b.fhi;
+    if (op == LANG_BIN_ADD) {
+      return val_float(alo + blo, ahi + bhi);
+    }
+    if (op == LANG_BIN_SUB) {
+      return val_float(alo - bhi, ahi - blo);
+    }
+    if (op == LANG_BIN_MUL) {
+      double p1 = alo * blo, p2 = alo * bhi, p3 = ahi * blo, p4 = ahi * bhi;
+      double lo = p1 < p2 ? p1 : p2;
+      lo = lo < p3 ? lo : p3;
+      lo = lo < p4 ? lo : p4;
+      double hi = p1 > p2 ? p1 : p2;
+      hi = hi > p3 ? hi : p3;
+      hi = hi > p4 ? hi : p4;
+      return val_float(lo, hi);
+    }
+    if (op == LANG_BIN_DIV) {
+      if (blo <= 0.0 && bhi >= 0.0) {
+        return val_unknown();
+      }
+      double q1 = alo / blo, q2 = alo / bhi, q3 = ahi / blo, q4 = ahi / bhi;
+      double lo = q1 < q2 ? q1 : q2;
+      lo = lo < q3 ? lo : q3;
+      lo = lo < q4 ? lo : q4;
+      double hi = q1 > q2 ? q1 : q2;
+      hi = hi > q3 ? hi : q3;
+      hi = hi > q4 ? hi : q4;
+      return val_float(lo, hi);
+    }
+    return val_unknown();
+  }
+  if (a.kind != VK_INT || b.kind != VK_INT) {
+    return val_unknown();
+  }
+  if (op == LANG_BIN_ADD) {
+    lang_i128 lo, hi;
+    if (i128_add(a.lo, b.lo, &lo) && i128_add(a.hi, b.hi, &hi)) {
+      return val_int(lo, hi);
+    }
+    return val_unknown();
+  }
+  if (op == LANG_BIN_SUB) {
+    lang_i128 lo, hi;
+    if (i128_sub(a.lo, b.hi, &lo) && i128_sub(a.hi, b.lo, &hi)) {
+      return val_int(lo, hi);
+    }
+    return val_unknown();
+  }
+  if (op == LANG_BIN_MUL) {
+    lang_i128 p[4];
+    if (!i128_mul(a.lo, b.lo, &p[0]) || !i128_mul(a.lo, b.hi, &p[1]) ||
+        !i128_mul(a.hi, b.lo, &p[2]) || !i128_mul(a.hi, b.hi, &p[3])) {
+      return val_unknown();
+    }
+    lang_i128 lo = p[0], hi = p[0];
+    for (int i = 1; i < 4; i++) {
+      if (p[i] < lo) {
+        lo = p[i];
+      }
+      if (p[i] > hi) {
+        hi = p[i];
+      }
+    }
+    return val_int(lo, hi);
+  }
+  if (op == LANG_BIN_DIV || op == LANG_BIN_MOD) {
+    if (b.lo == b.hi && b.lo != 0) {
+      if (a.lo == a.hi) {
+        lang_i128 v = op == LANG_BIN_DIV ? (a.lo / b.lo) : (a.lo % b.lo);
+        return val_int(v, v);
+      }
+      if (op == LANG_BIN_DIV) {
+        lang_i128 q1 = a.lo / b.lo, q2 = a.hi / b.lo;
+        lang_i128 lo = q1 < q2 ? q1 : q2;
+        lang_i128 hi = q1 < q2 ? q2 : q1;
+        return val_int(lo, hi);
+      }
+    }
+    return val_unknown();
+  }
+  return val_unknown();
 }
 
-static void sb_waiver_fields(StrBuf *b, const VerifyWaiver *w) {
-    char num[64];
-    sb_str(b, "{\"kind\":");
-    sb_json_str(b, w->kind);
-    sb_str(b, ",\"name\":");
-    sb_json_str(b, w->name);
-    sb_str(b, ",\"file\":");
-    sb_json_str(b, w->file);
-    sb_str(b, ",\"line\":");
-    snprintf(num, sizeof(num), "%zu", w->line);
-    sb_str(b, num);
-    sb_str(b, ",\"col\":");
-    snprintf(num, sizeof(num), "%zu", w->col);
-    sb_str(b, num);
-    sb_str(b, ",\"justification\":");
-    sb_json_str(b, w->justification);
-    sb_str(b, ",\"justified\":");
-    sb_str(b, w->justified ? "true" : "false");
-    sb_str(b, "}");
+static Val eval_vexpr(const VExpr *e, const Env *env) {
+  if (e == NULL) {
+    return val_unknown();
+  }
+  switch (e->kind) {
+    case VE_INT:
+      return val_int(e->ival, e->ival);
+    case VE_FLOAT:
+      if (e->bval == 0) {
+        return val_unknown();
+      }
+      return val_float(e->fval, e->fval);
+    case VE_BOOL:
+      return val_bool(e->bval ? BM_TRUE : BM_FALSE);
+    case VE_IDENT: {
+      if (e->name == NULL) {
+        return val_unknown();
+      }
+      const EnvVar *v = env_find_const(env, e->name);
+      return v != NULL ? v->val : val_unknown();
+    }
+    case VE_UNARY:
+      return eval_unary(e, env);
+    case VE_BINARY:
+      return eval_binary(e, env);
+    case VE_UNKNOWN:
+    default:
+      return val_unknown();
+  }
 }
 
-static char *build_obligations_json(const VerifyReport *rep) {
-    StrBuf b;
-    size_t i;
-    char num[64];
-    sb_init(&b);
-    sb_str(&b, "{\n  \"schema_version\": 1,\n  \"compiler_version\": ");
-    sb_json_str(&b, LORE_VERSION);
-    sb_str(&b, ",\n  \"source\": ");
-    sb_json_str(&b, rep->source);
-    sb_str(&b, ",\n  \"summary\": {");
-    sb_str(&b, "\"proved\": ");
-    snprintf(num, sizeof(num), "%zu", rep->proved);
-    sb_str(&b, num);
-    sb_str(&b, ", \"failed\": ");
-    snprintf(num, sizeof(num), "%zu", rep->failed);
-    sb_str(&b, num);
-    sb_str(&b, ", \"unknown\": ");
-    snprintf(num, sizeof(num), "%zu", rep->unknown);
-    sb_str(&b, num);
-    sb_str(&b, ", \"runtime\": ");
-    snprintf(num, sizeof(num), "%zu", rep->runtime);
-    sb_str(&b, num);
-    sb_str(&b, "},\n  \"obligations\": [");
-    for (i = 0; i < rep->nobligations; i++) {
-        if (i > 0) {
-            sb_str(&b, ",");
-        }
-        sb_str(&b, "\n    ");
-        sb_obligation_fields(&b, &rep->obligations[i], false);
-    }
-    if (rep->nobligations > 0) {
-        sb_str(&b, "\n  ");
-    }
-    sb_str(&b, "]\n}\n");
-    if (b.failed) {
-        sb_free(&b);
-        return NULL;
-    }
-    return b.data;
+/* ---- condition refinement ----------------------------------------- */
+
+static LangBinaryOp invert_cmp(LangBinaryOp op) {
+  switch (op) {
+    case LANG_BIN_EQ:
+      return LANG_BIN_NE;
+    case LANG_BIN_NE:
+      return LANG_BIN_EQ;
+    case LANG_BIN_LT:
+      return LANG_BIN_GE;
+    case LANG_BIN_LE:
+      return LANG_BIN_GT;
+    case LANG_BIN_GT:
+      return LANG_BIN_LE;
+    case LANG_BIN_GE:
+      return LANG_BIN_LT;
+    default:
+      return op;
+  }
 }
 
-static char *build_waivers_json(const VerifyReport *rep) {
-    StrBuf b;
-    size_t i;
-    char num[64];
-    sb_init(&b);
-    sb_str(&b, "{\n  \"schema_version\": 1,\n  \"compiler_version\": ");
-    sb_json_str(&b, LORE_VERSION);
-    sb_str(&b, ",\n  \"source\": ");
-    sb_json_str(&b, rep->source);
-    sb_str(&b, ",\n  \"waivers\": [");
-    for (i = 0; i < rep->nwaivers; i++) {
-        if (i > 0) {
-            sb_str(&b, ",");
-        }
-        sb_str(&b, "\n    ");
-        sb_waiver_fields(&b, &rep->waivers[i]);
-    }
-    if (rep->nwaivers > 0) {
-        sb_str(&b, "\n  ");
-    }
-    sb_str(&b, "]\n}\n");
-    (void)num;
-    if (b.failed) {
-        sb_free(&b);
-        return NULL;
-    }
-    return b.data;
+static LangBinaryOp swap_cmp(LangBinaryOp op) {
+  switch (op) {
+    case LANG_BIN_LT:
+      return LANG_BIN_GT;
+    case LANG_BIN_LE:
+      return LANG_BIN_GE;
+    case LANG_BIN_GT:
+      return LANG_BIN_LT;
+    case LANG_BIN_GE:
+      return LANG_BIN_LE;
+    default:
+      return op;
+  }
 }
 
-int verify_run(const Program *prog, const SourceFile *src, const char *path,
-               const VerifyOptions *opts_in, VerifyReport **out) {
-    VerifyOptions defaults;
-    const VerifyOptions *opts = opts_in;
-    VerifyReport *rep;
-    ExtractCtx x;
-    Verifier v;
-    size_t fi;
-    char *build_dir;
-    char *ob_path;
-    char *wa_path;
-    char *ob_json;
-    char *wa_json;
-    bool write_ok = true;
-
-    if (opts == NULL) {
-        memset(&defaults, 0, sizeof(defaults));
-        defaults.timeout_ms = 2000;
-        defaults.build_dir = "build/verify";
-        opts = &defaults;
-    }
-    memset(&defaults, 0, sizeof(defaults));
-    (void)defaults;
-    *out = NULL;
-    rep = (VerifyReport *)calloc(1, sizeof(VerifyReport));
-    if (rep == NULL) {
-        internal_error_fatal("out of memory in verifier");
-    }
-    rep->source = vstrdup(path);
-    build_dir = vstrdup(opts->build_dir != NULL ? opts->build_dir
-                                                : "build/verify");
-    if (!ensure_dir(build_dir)) {
-        fprintf(stderr, "lore: error: cannot create verify output directory '%s'\n",
-                build_dir);
-        free(build_dir);
-        verify_report_free(rep);
-        return 2;
-    }
-    if (!opts->no_cache) {
-        char *cache_dir = path_join2(build_dir, "cache");
-        if (!ensure_dir(cache_dir)) {
-            fprintf(stderr, "lore: error: cannot create verify cache directory\n");
-            free(cache_dir);
-            free(build_dir);
-            verify_report_free(rep);
-            return 2;
+static void refine_ident_cmp(Env *env, const char *name, LangBinaryOp op,
+                             Val c, int truth) {
+  EnvVar *var = env_find(env, name);
+  if (var == NULL) {
+    return;
+  }
+  if (!truth) {
+    op = invert_cmp(op);
+  }
+  if (var->val.kind == VK_INT && c.kind == VK_INT && c.lo == c.hi) {
+    lang_i128 k = c.lo;
+    lang_i128 lo = var->val.lo;
+    lang_i128 hi = var->val.hi;
+    switch (op) {
+      case LANG_BIN_LT:
+        if (k - 1 < hi) {
+          hi = k - 1;
         }
-        free(cache_dir);
-    }
-    memset(&v, 0, sizeof(v));
-    v.prog = prog;
-    v.src = src;
-    v.path = path;
-    arena_init(&v.arena);
-    memset(&x, 0, sizeof(x));
-    x.v = &v;
-    x.opts = opts;
-    x.rep = rep;
-    x.module = module_from_path(path);
-    x.file = path;
-    x.build_dir = build_dir;
-
-    /* Waivers for extern "C" declarations. */
-    for (fi = 0; fi < prog->nfuncs; fi++) {
-        FunctionDecl *fn = prog->funcs[fi];
-        if (!fn->is_extern) {
-            continue;
+        break;
+      case LANG_BIN_LE:
+        if (k < hi) {
+          hi = k;
         }
-        {
-            VerifyWaiver w;
-            size_t line = 1;
-            size_t col = 1;
-            char *nm = fn_name_str(fn);
-            memset(&w, 0, sizeof(w));
-            if (prog != NULL && prog->srcmap != NULL &&
-                source_map_lookup(prog->srcmap, fn->name_offset, &line,
-                                  &col, NULL)) {
-                /* mapped */
-            } else {
-                source_position(src, fn->name_offset, &line, &col);
-            }
-            w.kind = vstrdup("extern");
-            w.name = nm;
-            w.file = vstrdup(path);
-            w.line = line;
-            w.col = col;
-            w.justified = verify_extern_waiver_justified(prog, fn);
-            if (w.justified) {
-                w.justification = vstrdup(
-                    "C-compatible extern \"C\" declaration checked by sema "
-                    "(E0330) and spec/ffi.md §11.2-§11.3; pointer/slice/"
-                    "string/callback calls require audited unchecked blocks");
-            } else {
-                w.justification = vstrdup(
-                    "UNJUSTIFIED: extern declaration is not covered by the "
-                    "C FFI contract");
-            }
-            if (!w.justified) {
-                rep->waivers_ok = false;
-            }
-            report_push_waiver(rep, &w);
+        break;
+      case LANG_BIN_GT:
+        if (k + 1 > lo) {
+          lo = k + 1;
         }
-    }
-    rep->waivers_ok = true;
-    for (fi = 0; fi < rep->nwaivers; fi++) {
-        if (!rep->waivers[fi].justified) {
-            rep->waivers_ok = false;
+        break;
+      case LANG_BIN_GE:
+        if (k > lo) {
+          lo = k;
         }
-    }
-
-    for (fi = 0; fi < prog->nfuncs; fi++) {
-        FunctionDecl *fn = prog->funcs[fi];
-        char *fname;
-        EntryEnv ent;
-        OutcomeList active;
-        OutcomeList done;
-        size_t ci;
-        if (fn->is_extern || fn->is_template || fn->body == NULL) {
-            continue;
+        break;
+      case LANG_BIN_EQ:
+        if (k > lo) {
+          lo = k;
         }
-        reset_verifier(&v);
-        x.call_req_count = 0;
-        x.loop_inv_count = 0;
-        x.loop_dec_count = 0;
-        fname = fn_name_str(fn);
-        build_entry_env(&v, fn, &ent);
-        /* Ensure clauses. */
-        olist_init(&active);
-        olist_init(&done);
-        {
-            Outcome start;
-            memset(&start, 0, sizeof(start));
-            start.env = env_copy(&v, ent.env, ent.nslots);
-            start.path = f_true(&v);
-            start.unsupported = false;
-            (void)olist_push(&active, &start);
+        if (k < hi) {
+          hi = k;
         }
-        exec_ensures_stmt(&v, fn, fn->body, ent.nslots, &active, &done);
-        for (ci = 0; ci < active.n; ci++) {
-            Outcome o = active.items[ci];
-            o.returned = false;
-            o.has_result = false;
-            memset(&o.result, 0, sizeof(o.result));
-            if (!olist_push(&done, &o)) {
-                v.overflow = true;
-            }
+        break;
+      case LANG_BIN_NE:
+        if (lo == hi && lo == k) {
+          env->impossible = 1;
+          return;
         }
-        olist_free(&active);
-        {
-            uint32_t eidx = 0;
-            for (ci = 0; ci < fn->nclauses; ci++) {
-                ContractClause *cl = &fn->clauses[ci];
-                if (cl->kind != CONTRACT_ENSURES) {
-                    continue;
-                }
-                v.unsup = NULL;
-                extract_ensures_obligation(&x, fn, &ent, done.items,
-                                           done.n, cl, fname, eidx++);
-            }
+        if (lo == k) {
+          lo = k + 1;
         }
-        olist_free(&done);
-
-        /* Loop clauses. */
-        olist_init(&active);
-        {
-            Outcome start;
-            memset(&start, 0, sizeof(start));
-            reset_verifier(&v);
-            build_entry_env(&v, fn, &ent);
-            start.env = env_copy(&v, ent.env, ent.nslots);
-            start.path = f_true(&v);
-            (void)olist_push(&active, &start);
-            collect_loops_stmt(&x, fn, &ent, fn->body, &active);
-            olist_free(&active);
+        if (hi == k) {
+          hi = k - 1;
         }
-
-        /* Call-site precondition obligations. */
-        olist_init(&active);
-        {
-            Outcome start;
-            memset(&start, 0, sizeof(start));
-            reset_verifier(&v);
-            build_entry_env(&v, fn, &ent);
-            start.env = env_copy(&v, ent.env, ent.nslots);
-            start.path = f_true(&v);
-            (void)olist_push(&active, &start);
-            walk_calls_stmt(&x, fn, &ent, &active, fn->body);
-            olist_free(&active);
-        }
-        free(fname);
-    }
-    reset_verifier(&v);
-    arena_destroy(&v.arena);
-    free_vars(&v);
-    free(x.module);
-
-    rep->proved = 0;
-    rep->failed = 0;
-    rep->unknown = 0;
-    rep->runtime = 0;
-    for (fi = 0; fi < rep->nobligations; fi++) {
-        switch (rep->obligations[fi].status) {
-        case VERIFY_PROVED: rep->proved++; break;
-        case VERIFY_FAILED: rep->failed++; break;
-        case VERIFY_RUNTIME: rep->runtime++; break;
-        default: rep->unknown++; break;
-        }
-    }
-    rep->ok = (rep->failed == 0 && rep->unknown == 0 && rep->waivers_ok);
-
-    ob_path = path_join2(build_dir, "obligations.json");
-    wa_path = path_join2(build_dir, "waivers.json");
-    ob_json = build_obligations_json(rep);
-    wa_json = build_waivers_json(rep);
-    if (ob_json == NULL || wa_json == NULL ||
-        !write_text_file(ob_path, ob_json != NULL ? ob_json : "",
-                         ob_json != NULL ? strlen(ob_json) : 0) ||
-        !write_text_file(wa_path, wa_json != NULL ? wa_json : "",
-                         wa_json != NULL ? strlen(wa_json) : 0)) {
-        write_ok = false;
-    }
-    free(ob_json);
-    free(wa_json);
-    free(ob_path);
-    free(wa_path);
-    free(build_dir);
-    if (!write_ok) {
-        fprintf(stderr, "lore: error: cannot write verify report files\n");
-        verify_report_free(rep);
-        return 2;
-    }
-    *out = rep;
-    return rep->ok ? 0 : 1;
-}
-
-void verify_report_free(VerifyReport *report) {
-    size_t i;
-    size_t j;
-    if (report == NULL) {
+        break;
+      default:
         return;
     }
-    free(report->source);
-    for (i = 0; i < report->nobligations; i++) {
-        VerifyObligation *ob = &report->obligations[i];
-        free(ob->id);
-        free(ob->kind);
-        free(ob->func);
-        free(ob->callee);
-        free(ob->file);
-        free(ob->hash);
-        free(ob->note);
-        for (j = 0; j < ob->nmodel; j++) {
-            free(ob->model[j].name);
-            free(ob->model[j].value);
+    if (lo > hi) {
+      env->impossible = 1;
+      return;
+    }
+    var->val.lo = lo;
+    var->val.hi = hi;
+    return;
+  }
+  if (var->val.kind == VK_FLOAT && c.kind == VK_FLOAT &&
+      c.flo == c.fhi) {
+    double k = c.flo;
+    double lo = var->val.flo;
+    double hi = var->val.fhi;
+    switch (op) {
+      case LANG_BIN_LT:
+      case LANG_BIN_LE:
+        if (k < hi) {
+          hi = k;
         }
-        free(ob->model);
-    }
-    free(report->obligations);
-    for (i = 0; i < report->nwaivers; i++) {
-        free(report->waivers[i].kind);
-        free(report->waivers[i].name);
-        free(report->waivers[i].file);
-        free(report->waivers[i].justification);
-    }
-    free(report->waivers);
-    free(report);
-}
-
-static void print_counterexample(const VerifyObligation *ob) {
-    size_t i;
-    if (ob->nmodel == 0) {
+        break;
+      case LANG_BIN_GT:
+      case LANG_BIN_GE:
+        if (k > lo) {
+          lo = k;
+        }
+        break;
+      case LANG_BIN_EQ:
+        lo = k;
+        hi = k;
+        break;
+      case LANG_BIN_NE:
+        if (lo == hi && lo == k) {
+          env->impossible = 1;
+          return;
+        }
+        break;
+      default:
         return;
     }
-    printf("  counterexample:");
-    for (i = 0; i < ob->nmodel; i++) {
-        printf("%s %s = %s", i == 0 ? "" : ",", ob->model[i].name,
-               ob->model[i].value);
+    if (lo > hi) {
+      env->impossible = 1;
+      return;
     }
-    printf("\n");
+    var->val.flo = lo;
+    var->val.fhi = hi;
+    return;
+  }
+  if (var->val.kind == VK_BOOL && c.kind == VK_BOOL) {
+    if (op == LANG_BIN_EQ) {
+      var->val.mask &= c.mask;
+      if (var->val.mask == 0) {
+        env->impossible = 1;
+      }
+    }
+  }
 }
 
-void verify_print_human(const VerifyReport *rep, const VerifyOptions *opts) {
-    size_t i;
-    char *mod = module_from_path(rep->source);
-    (void)opts;
-    if (opts != NULL && opts->list) {
-        printf("%-36s %-8s %-10s %s\n", "ID", "STATUS", "KIND", "LOCATION");
-        for (i = 0; i < rep->nobligations; i++) {
-            const VerifyObligation *ob = &rep->obligations[i];
-            printf("%-36s %-8s %-10s %s:%zu:%zu in %s", ob->id,
-                   status_name(ob->status), ob->kind, ob->file, ob->line,
-                   ob->col, ob->func);
-            if (ob->callee != NULL) {
-                printf(" (calls %s)", ob->callee);
-            }
-            printf("\n");
-            if (ob->status == VERIFY_FAILED) {
-                print_counterexample(ob);
-            } else if (ob->note != NULL &&
-                       (ob->status == VERIFY_UNKNOWN ||
-                        ob->status == VERIFY_RUNTIME)) {
-                printf("  note: %s\n", ob->note);
-            }
+static void refine_condition(Env *env, const VExpr *e, int truth) {
+  if (e == NULL || env->impossible) {
+    return;
+  }
+  if (e->kind == VE_BINARY && e->bop == LANG_BIN_AND) {
+    if (truth) {
+      refine_condition(env, e->lhs, 1);
+      refine_condition(env, e->rhs, 1);
+    }
+    return;
+  }
+  if (e->kind == VE_BINARY && e->bop == LANG_BIN_OR) {
+    if (!truth) {
+      refine_condition(env, e->lhs, 0);
+      refine_condition(env, e->rhs, 0);
+    }
+    return;
+  }
+  if (e->kind == VE_UNARY && e->uop == LANG_UN_NOT) {
+    refine_condition(env, e->lhs, !truth);
+    return;
+  }
+  if (e->kind == VE_IDENT && truth) {
+    EnvVar *v = env_find(env, e->name);
+    if (v != NULL && v->val.kind == VK_BOOL) {
+      v->val.mask = BM_TRUE;
+    }
+    return;
+  }
+  if (e->kind == VE_IDENT && !truth) {
+    EnvVar *v = env_find(env, e->name);
+    if (v != NULL && v->val.kind == VK_BOOL) {
+      v->val.mask = BM_FALSE;
+    }
+    return;
+  }
+  if (e->kind == VE_BINARY && is_cmp_op(e->bop)) {
+    if (e->lhs->kind == VE_IDENT && e->rhs->kind != VE_IDENT) {
+      Val c = eval_vexpr(e->rhs, env);
+      if (c.kind == VK_INT || c.kind == VK_FLOAT || c.kind == VK_BOOL) {
+        refine_ident_cmp(env, e->lhs->name, e->bop, c, truth);
+      }
+    } else if (e->rhs->kind == VE_IDENT && e->lhs->kind != VE_IDENT) {
+      Val c = eval_vexpr(e->lhs, env);
+      if (c.kind == VK_INT || c.kind == VK_FLOAT || c.kind == VK_BOOL) {
+        refine_ident_cmp(env, e->rhs->name, swap_cmp(e->bop), c, truth);
+      }
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Reporting and waivers                                               */
+/* ------------------------------------------------------------------ */
+
+typedef struct OblBuilder {
+  LangVerifyObligation *items;
+  size_t count;
+  size_t cap;
+} OblBuilder;
+
+static LangVerifyObligation *ob_add(OblBuilder *b, const char *id,
+                                    const char *kind, const char *subject,
+                                    const char *file, uint32_t line,
+                                    uint32_t col, const char *status,
+                                    const char *message) {
+  if (b->count == b->cap) {
+    size_t nc = b->cap == 0 ? 16u : b->cap * 2u;
+    LangVerifyObligation *ni =
+        (LangVerifyObligation *)realloc(b->items, nc * sizeof(*ni));
+    if (ni == NULL) {
+      return NULL;
+    }
+    b->items = ni;
+    b->cap = nc;
+  }
+  LangVerifyObligation *o = &b->items[b->count++];
+  memset(o, 0, sizeof(*o));
+  (void)snprintf(o->id, sizeof(o->id), "%s", id);
+  (void)snprintf(o->kind, sizeof(o->kind), "%s", kind);
+  (void)snprintf(o->subject, sizeof(o->subject), "%s", subject);
+  (void)snprintf(o->file, sizeof(o->file), "%s", file != NULL ? file : "");
+  o->line = line;
+  o->column = col;
+  (void)snprintf(o->status, sizeof(o->status), "%s", status);
+  (void)snprintf(o->message, sizeof(o->message), "%s", message);
+  return o;
+}
+
+typedef struct Waiver {
+  char *id;
+  char *reason;
+} Waiver;
+
+typedef struct WaiverMap {
+  Waiver *items;
+  size_t count;
+  size_t cap;
+} WaiverMap;
+
+static void waiver_free(WaiverMap *w) {
+  for (size_t i = 0; i < w->count; i++) {
+    free(w->items[i].id);
+    free(w->items[i].reason);
+  }
+  free(w->items);
+  w->items = NULL;
+  w->count = 0;
+  w->cap = 0;
+}
+
+static int waiver_add(WaiverMap *w, const char *id, const char *reason) {
+  if (w->count == w->cap) {
+    size_t nc = w->cap == 0 ? 8u : w->cap * 2u;
+    Waiver *ni = (Waiver *)realloc(w->items, nc * sizeof(*ni));
+    if (ni == NULL) {
+      return 0;
+    }
+    w->items = ni;
+    w->cap = nc;
+  }
+  char *idc = (char *)malloc(strlen(id) + 1u);
+  char *rc = (char *)malloc(strlen(reason) + 1u);
+  if (idc == NULL || rc == NULL) {
+    free(idc);
+    free(rc);
+    return 0;
+  }
+  memcpy(idc, id, strlen(id) + 1u);
+  memcpy(rc, reason, strlen(reason) + 1u);
+  w->items[w->count].id = idc;
+  w->items[w->count].reason = rc;
+  w->count++;
+  return 1;
+}
+
+/* Minimal JSON object-of-strings parser for waiver files. */
+static void jskip(const char **p) {
+  while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r') {
+    (*p)++;
+  }
+}
+
+static char *jparse_string(const char **p) {
+  jskip(p);
+  if (**p != '"') {
+    return NULL;
+  }
+  (*p)++;
+  size_t cap = 32u;
+  size_t n = 0;
+  char *out = (char *)malloc(cap);
+  if (out == NULL) {
+    return NULL;
+  }
+  while (**p != '\0' && **p != '"') {
+    char c = **p;
+    if (c == '\\') {
+      (*p)++;
+      char e = **p;
+      if (e == '\0') {
+        free(out);
+        return NULL;
+      }
+      switch (e) {
+        case 'n':
+          c = '\n';
+          break;
+        case 't':
+          c = '\t';
+          break;
+        case 'r':
+          c = '\r';
+          break;
+        case 'b':
+          c = '\b';
+          break;
+        case 'f':
+          c = '\f';
+          break;
+        default:
+          c = e;
+          break;
+      }
+    }
+    (*p)++;
+    if (n + 1u >= cap) {
+      cap *= 2u;
+      char *grown = (char *)realloc(out, cap);
+      if (grown == NULL) {
+        free(out);
+        return NULL;
+      }
+      out = grown;
+    }
+    out[n++] = c;
+  }
+  if (**p != '"') {
+    free(out);
+    return NULL;
+  }
+  (*p)++;
+  out[n] = '\0';
+  return out;
+}
+
+static int parse_waivers_buffer(const char *text, WaiverMap *out) {
+  const char *p = text;
+  jskip(&p);
+  if (*p != '{') {
+    return 0;
+  }
+  p++;
+  jskip(&p);
+  if (*p == '}') {
+    return 1;
+  }
+  for (;;) {
+    char *id = jparse_string(&p);
+    if (id == NULL) {
+      return 0;
+    }
+    jskip(&p);
+    if (*p != ':') {
+      free(id);
+      return 0;
+    }
+    p++;
+    char *reason = jparse_string(&p);
+    if (reason == NULL) {
+      free(id);
+      return 0;
+    }
+    int ok = waiver_add(out, id, reason);
+    free(id);
+    free(reason);
+    if (!ok) {
+      return 0;
+    }
+    jskip(&p);
+    if (*p == ',') {
+      p++;
+      jskip(&p);
+      continue;
+    }
+    if (*p == '}') {
+      p++;
+      jskip(&p);
+      return *p == '\0';
+    }
+    return 0;
+  }
+}
+
+static int load_waivers(const char *path, WaiverMap *out) {
+  if (path == NULL) {
+    return 1;
+  }
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) {
+    fprintf(stderr, "lang verify: cannot read waivers '%s': %s\n", path,
+            strerror(errno));
+    return 0;
+  }
+  if (fseek(f, 0, SEEK_END) != 0) {
+    fclose(f);
+    return 0;
+  }
+  long sz = ftell(f);
+  if (sz < 0 || (unsigned long long)sz > (unsigned long long)LANG_MAX_FILE_SIZE) {
+    fclose(f);
+    return 0;
+  }
+  if (fseek(f, 0, SEEK_SET) != 0) {
+    fclose(f);
+    return 0;
+  }
+  size_t len = (size_t)sz;
+  char *buf = (char *)malloc(len + 1u);
+  if (buf == NULL) {
+    fclose(f);
+    return 0;
+  }
+  size_t got = len > 0 ? fread(buf, 1, len, f) : 0;
+  fclose(f);
+  if (got != len) {
+    free(buf);
+    return 0;
+  }
+  buf[len] = '\0';
+  int ok = parse_waivers_buffer(buf, out);
+  free(buf);
+  if (!ok) {
+    waiver_free(out);
+    fprintf(stderr, "lang verify: malformed waiver file '%s'\n", path);
+  }
+  return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* Module analysis state                                               */
+/* ------------------------------------------------------------------ */
+
+typedef struct RefineInfo {
+  const char *name;
+  const LangType *base_type;
+  VExpr *pred;
+  int has_pred;
+  int parse_ok;
+  uint32_t line;
+  uint32_t column;
+} RefineInfo;
+
+typedef struct EnsAcc {
+  int any;
+  int definite_false;
+  int all_true;
+} EnsAcc;
+
+typedef struct VerifyCtx {
+  const char *path;
+  LangModule *mod;
+  VArena *arena;
+  RefineInfo *refs;
+  size_t n_refs;
+  OblBuilder *ob;
+} VerifyCtx;
+
+static Val type_domain(const VerifyCtx *ctx, const LangType *t, int depth);
+
+static const RefineInfo *find_ref(const VerifyCtx *ctx, const char *name) {
+  if (name == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < ctx->n_refs; i++) {
+    if (ctx->refs[i].name != NULL && strcmp(ctx->refs[i].name, name) == 0) {
+      return &ctx->refs[i];
+    }
+  }
+  return NULL;
+}
+
+static Val type_domain(const VerifyCtx *ctx, const LangType *t, int depth) {
+  if (t == NULL || depth > 32) {
+    return val_unknown();
+  }
+  switch (t->kind) {
+    case LANG_TYPE_BOOL:
+      return val_bool(BM_BOTH);
+    case LANG_TYPE_I8:
+      return val_int(-128, 127);
+    case LANG_TYPE_I16:
+      return val_int(-32768, 32767);
+    case LANG_TYPE_I32:
+      return val_int(-2147483648LL, 2147483647LL);
+    case LANG_TYPE_I64:
+    case LANG_TYPE_ISIZE:
+      return val_int(-(((lang_i128)1) << 63), (((lang_i128)1) << 63) - 1);
+    case LANG_TYPE_U8:
+      return val_int(0, 255);
+    case LANG_TYPE_U16:
+      return val_int(0, 65535);
+    case LANG_TYPE_U32:
+      return val_int(0, 4294967295LL);
+    case LANG_TYPE_U64:
+    case LANG_TYPE_USIZE:
+      return val_int(0, (((lang_i128)1) << 64) - 1);
+    case LANG_TYPE_F32:
+      return val_float(-3.402823466e38, 3.402823466e38);
+    case LANG_TYPE_F64:
+      return val_float(-DBL_MAX, DBL_MAX);
+    case LANG_TYPE_NAMED: {
+      if (t->path.count == 1 && t->path.parts != NULL) {
+        const RefineInfo *r = find_ref(ctx, t->path.parts[0]);
+        if (r != NULL) {
+          return type_domain(ctx, r->base_type, depth + 1);
         }
-        for (i = 0; i < rep->nwaivers; i++) {
-            const VerifyWaiver *w = &rep->waivers[i];
-            printf("WAIVER %-10s %s at %s:%zu:%zu (%s)\n", w->kind, w->name,
-                   w->file, w->line, w->col,
-                   w->justified ? "justified" : "UNJUSTIFIED");
+      }
+      return val_unknown();
+    }
+    default:
+      return val_unknown();
+  }
+}
+
+static void apply_refinement_to_var(Env *env, const char *varname,
+                                    const RefineInfo *r) {
+  if (r == NULL || !r->has_pred || !r->parse_ok || r->pred == NULL) {
+    return;
+  }
+  EnvVar *target = env_find(env, varname);
+  if (target == NULL) {
+    return;
+  }
+  Val saved = target->val;
+  int was_impossible = env->impossible;
+  env_set(env, "self", saved);
+  refine_condition(env, r->pred, 1);
+  EnvVar *selfv = env_find(env, "self");
+  if (selfv != NULL) {
+    target = env_find(env, varname);
+    if (target != NULL && strcmp(varname, "self") != 0) {
+      target->val = selfv->val;
+    }
+  }
+  if (strcmp(varname, "self") != 0) {
+    env_remove(env, "self");
+  }
+  if (env->impossible && !was_impossible) {
+    /* An unsatisfiable refinement gives no usable fact; keep entry bound. */
+    target = env_find(env, varname);
+    if (target != NULL) {
+      target->val = saved;
+    }
+    env->impossible = was_impossible;
+  }
+}
+
+/* ---- body analysis ------------------------------------------------- */
+
+typedef struct BodyCtx {
+  VerifyCtx *vctx;
+  VExpr **ensures;
+  EnsAcc *acc;
+  size_t n_ensures;
+} BodyCtx;
+
+/* Replace `result` with the returned expression so linear relations such as
+ * `result >= x` after `return x;` cancel symbolically.  Shared child nodes
+ * are fine because the expression arena frees every node at most once. */
+static VExpr *subst_result(VArena *a, VExpr *e, VExpr *ret, int depth) {
+  if (e == NULL || ret == NULL || depth > 128) {
+    return e;
+  }
+  if (e->kind == VE_IDENT && e->name != NULL &&
+      strcmp(e->name, "result") == 0) {
+    return ret;
+  }
+  if (e->kind == VE_UNARY) {
+    VExpr *n = vnew(a, VE_UNARY);
+    if (n == NULL) {
+      return e;
+    }
+    n->uop = e->uop;
+    n->lhs = subst_result(a, e->lhs, ret, depth + 1);
+    return n;
+  }
+  if (e->kind == VE_BINARY) {
+    VExpr *n = vnew(a, VE_BINARY);
+    if (n == NULL) {
+      return e;
+    }
+    n->bop = e->bop;
+    n->lhs = subst_result(a, e->lhs, ret, depth + 1);
+    n->rhs = subst_result(a, e->rhs, ret, depth + 1);
+    return n;
+  }
+  return e;
+}
+
+static void check_ensures_at_return(BodyCtx *ctx, Env *env,
+                                    VExpr *ret_expr, Val result) {
+  Env tmp = *env;
+  tmp.impossible = 0;
+  env_set(&tmp, "result", result);
+  for (size_t i = 0; i < ctx->n_ensures; i++) {
+    VExpr *expr =
+        subst_result(ctx->vctx->arena, ctx->ensures[i], ret_expr, 0);
+    Val v = eval_vexpr(expr, &tmp);
+    unsigned m = val_bool_mask(v);
+    ctx->acc[i].any = 1;
+    if (m == BM_FALSE) {
+      ctx->acc[i].definite_false = 1;
+    }
+    if (m != BM_TRUE) {
+      ctx->acc[i].all_true = 0;
+    }
+  }
+}
+
+static int analyze_block(BodyCtx *ctx, Env *env, const LangBlock *b);
+static int analyze_stmt(BodyCtx *ctx, Env *env, const LangStmt *st);
+
+static void mark_assigned_expr(Env *env, const LangExpr *e) {
+  if (e == NULL) {
+    return;
+  }
+  if (e->kind == LANG_EXPR_ASSIGN && e->as.assign.target != NULL &&
+      e->as.assign.target->kind == LANG_EXPR_IDENT) {
+    EnvVar *v = env_find(env, e->as.assign.target->as.ident.name);
+    if (v != NULL) {
+      v->val = val_unknown();
+    }
+  }
+}
+
+static void mark_assigned_block(Env *env, const LangBlock *b);
+
+static void mark_assigned_stmt(Env *env, const LangStmt *st) {
+  if (st == NULL) {
+    return;
+  }
+  switch (st->kind) {
+    case LANG_STMT_LOCAL:
+      if (st->as.local.init != NULL &&
+          st->as.local.init->kind == LANG_EXPR_BINARY &&
+          st->as.local.init->as.binary.op == LANG_BIN_ADD) {
+        /* nothing */
+      }
+      if (env_find(env, st->as.local.name) != NULL) {
+        EnvVar *v = env_find(env, st->as.local.name);
+        if (v != NULL) {
+          v->val = val_unknown();
         }
+      }
+      mark_assigned_expr(env, st->as.local.init);
+      break;
+    case LANG_STMT_EXPR:
+      mark_assigned_expr(env, st->as.expr_stmt.expr);
+      break;
+    case LANG_STMT_IF:
+      mark_assigned_expr(env, st->as.if_stmt.cond);
+      mark_assigned_block(env, st->as.if_stmt.then_block);
+      if (st->as.if_stmt.else_if != NULL) {
+        mark_assigned_stmt(env, st->as.if_stmt.else_if);
+      }
+      mark_assigned_block(env, st->as.if_stmt.else_block);
+      break;
+    case LANG_STMT_WHILE:
+      mark_assigned_expr(env, st->as.while_stmt.cond);
+      mark_assigned_block(env, st->as.while_stmt.body);
+      break;
+    case LANG_STMT_FOR:
+      mark_assigned_block(env, st->as.for_stmt.body);
+      break;
+    case LANG_STMT_LOOP:
+      mark_assigned_block(env, st->as.loop_stmt.body);
+      break;
+    case LANG_STMT_MATCH:
+      for (size_t i = 0; i < st->as.match_stmt.n_arms; i++) {
+        mark_assigned_block(env, st->as.match_stmt.arms[i].block);
+      }
+      break;
+    case LANG_STMT_DEFER:
+      mark_assigned_block(env, st->as.defer_stmt.body);
+      break;
+    default:
+      break;
+  }
+}
+
+static void mark_assigned_block(Env *env, const LangBlock *b) {
+  if (b == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < b->count; i++) {
+    mark_assigned_stmt(env, b->stmts[i]);
+  }
+}
+
+static int analyze_if(BodyCtx *ctx, Env *env, const LangStmt *st) {
+  const LangExpr *cond = st->as.if_stmt.cond;
+  VExpr *vcond = conv_ast(ctx->vctx->arena, cond);
+  Env tenv = *env;
+  if (vcond != NULL) {
+    refine_condition(&tenv, vcond, 1);
+  }
+  int tfall = 0;
+  if (!tenv.impossible) {
+    tfall = analyze_block(ctx, &tenv, st->as.if_stmt.then_block);
+  }
+  Env eenv = *env;
+  if (vcond != NULL) {
+    refine_condition(&eenv, vcond, 0);
+  }
+  int efall = 0;
+  if (!eenv.impossible) {
+    if (st->as.if_stmt.else_block != NULL) {
+      efall = analyze_block(ctx, &eenv, st->as.if_stmt.else_block);
+    } else if (st->as.if_stmt.else_if != NULL) {
+      efall = analyze_stmt(ctx, &eenv, st->as.if_stmt.else_if);
     } else {
-        for (i = 0; i < rep->nobligations; i++) {
-            const VerifyObligation *ob = &rep->obligations[i];
-            if (ob->status == VERIFY_FAILED) {
-                printf("verify: FAILED %s at %s:%zu:%zu in %s\n", ob->id,
-                       ob->file, ob->line, ob->col, ob->func);
-                print_counterexample(ob);
-            } else if (ob->status == VERIFY_UNKNOWN ||
-                       ob->status == VERIFY_RUNTIME) {
-                printf("verify: %s %s at %s:%zu:%zu in %s: %s\n",
-                       ob->status == VERIFY_UNKNOWN ? "UNKNOWN" : "RUNTIME",
-                       ob->id, ob->file, ob->line, ob->col, ob->func,
-                       ob->note != NULL ? ob->note : "");
-            }
-        }
-        for (i = 0; i < rep->nwaivers; i++) {
-            if (!rep->waivers[i].justified) {
-                printf("verify: UNJUSTIFIED waiver %s at %s:%zu:%zu\n",
-                       rep->waivers[i].name, rep->waivers[i].file,
-                       rep->waivers[i].line, rep->waivers[i].col);
-            }
-        }
+      efall = 1;
     }
-    printf("verify: %s: %zu proved, %zu failed, %zu unknown, %zu runtime, "
-           "%zu obligation(s), %zu waiver(s) -> %s\n",
-           mod, rep->proved, rep->failed, rep->unknown, rep->runtime,
-           rep->nobligations, rep->nwaivers, rep->ok ? "OK" : "FAILED");
-    free(mod);
+  }
+  if (!tfall && !efall) {
+    return 0;
+  }
+  if (tenv.impossible && !eenv.impossible) {
+    *env = eenv;
+  } else if (eenv.impossible && !tenv.impossible) {
+    *env = tenv;
+  } else if (tfall && efall) {
+    env_join(env, &tenv, &eenv);
+  } else if (tfall) {
+    *env = tenv;
+  } else {
+    *env = eenv;
+  }
+  return 1;
 }
 
-void verify_print_json(const VerifyReport *rep, const VerifyOptions *opts) {
-    StrBuf b;
-    size_t i;
-    char num[64];
-    sb_init(&b);
-    sb_str(&b, "{\"schema_version\":1,\"tool\":\"lore-verify\","
-               "\"compiler_version\":");
-    sb_json_str(&b, LORE_VERSION);
-    sb_str(&b, ",\"mode\":");
-    sb_json_str(&b, (opts != NULL && opts->allow_runtime)
-                        ? "allow-runtime" : "static");
-    sb_str(&b, ",\"source\":");
-    sb_json_str(&b, rep->source);
-    sb_str(&b, ",\"ok\":");
-    sb_str(&b, rep->ok ? "true" : "false");
-    sb_str(&b, ",\"summary\":{\"proved\":");
-    snprintf(num, sizeof(num), "%zu", rep->proved);
-    sb_str(&b, num);
-    sb_str(&b, ",\"failed\":");
-    snprintf(num, sizeof(num), "%zu", rep->failed);
-    sb_str(&b, num);
-    sb_str(&b, ",\"unknown\":");
-    snprintf(num, sizeof(num), "%zu", rep->unknown);
-    sb_str(&b, num);
-    sb_str(&b, ",\"runtime\":");
-    snprintf(num, sizeof(num), "%zu", rep->runtime);
-    sb_str(&b, num);
-    sb_str(&b, ",\"obligations\":");
-    snprintf(num, sizeof(num), "%zu", rep->nobligations);
-    sb_str(&b, num);
-    sb_str(&b, ",\"waivers\":");
-    snprintf(num, sizeof(num), "%zu", rep->nwaivers);
-    sb_str(&b, num);
-    sb_str(&b, "},\"obligations\":[");
-    for (i = 0; i < rep->nobligations; i++) {
-        if (i > 0) {
-            sb_str(&b, ",");
+static int analyze_stmt(BodyCtx *ctx, Env *env, const LangStmt *st) {
+  if (st == NULL || env->impossible) {
+    return 0;
+  }
+  switch (st->kind) {
+    case LANG_STMT_LOCAL: {
+      Val v = val_unknown();
+      if (st->as.local.init != NULL) {
+        v = eval_vexpr(conv_ast(ctx->vctx->arena, st->as.local.init), env);
+      }
+      env_set(env, st->as.local.name, v);
+      return 1;
+    }
+    case LANG_STMT_EXPR: {
+      const LangExpr *e = st->as.expr_stmt.expr;
+      if (e != NULL && e->kind == LANG_EXPR_ASSIGN &&
+          e->as.assign.target != NULL &&
+          e->as.assign.target->kind == LANG_EXPR_IDENT) {
+        Val v = eval_vexpr(conv_ast(ctx->vctx->arena, e->as.assign.value), env);
+        env_set(env, e->as.assign.target->as.ident.name, v);
+      }
+      return 1;
+    }
+    case LANG_STMT_RETURN: {
+      Val v = val_unknown();
+      VExpr *re = NULL;
+      if (st->as.return_stmt.value != NULL) {
+        re = conv_ast(ctx->vctx->arena, st->as.return_stmt.value);
+        v = eval_vexpr(re, env);
+      }
+      check_ensures_at_return(ctx, env, re, v);
+      return 0;
+    }
+    case LANG_STMT_IF:
+      return analyze_if(ctx, env, st);
+    case LANG_STMT_WHILE: {
+      VExpr *vcond = conv_ast(ctx->vctx->arena, st->as.while_stmt.cond);
+      Env benv = *env;
+      if (vcond != NULL) {
+        refine_condition(&benv, vcond, 1);
+      }
+      if (!benv.impossible) {
+        (void)analyze_block(ctx, &benv, st->as.while_stmt.body);
+      }
+      Env post = *env;
+      if (vcond != NULL) {
+        refine_condition(&post, vcond, 0);
+      }
+      mark_assigned_block(&post, st->as.while_stmt.body);
+      if (post.impossible) {
+        return 0;
+      }
+      *env = post;
+      return 1;
+    }
+    case LANG_STMT_FOR: {
+      Env benv = *env;
+      env_set(&benv, st->as.for_stmt.var, val_unknown());
+      (void)analyze_block(ctx, &benv, st->as.for_stmt.body);
+      Env post = *env;
+      mark_assigned_block(&post, st->as.for_stmt.body);
+      *env = post;
+      return 1;
+    }
+    case LANG_STMT_LOOP: {
+      Env benv = *env;
+      (void)analyze_block(ctx, &benv, st->as.loop_stmt.body);
+      Env post = *env;
+      mark_assigned_block(&post, st->as.loop_stmt.body);
+      *env = post;
+      return 1;
+    }
+    case LANG_STMT_BREAK:
+    case LANG_STMT_CONTINUE:
+      return 0;
+    case LANG_STMT_DEFER:
+      return 1;
+    case LANG_STMT_MATCH: {
+      int any_fall = 0;
+      Env merged;
+      env_init(&merged);
+      int have = 0;
+      for (size_t i = 0; i < st->as.match_stmt.n_arms; i++) {
+        const LangMatchArm *arm = &st->as.match_stmt.arms[i];
+        Env aenv = *env;
+        if (arm->guard != NULL) {
+          VExpr *g = conv_ast(ctx->vctx->arena, arm->guard);
+          if (g != NULL) {
+            refine_condition(&aenv, g, 1);
+          }
         }
-        sb_obligation_fields(&b, &rep->obligations[i], true);
-    }
-    sb_str(&b, "],\"waivers\":[");
-    for (i = 0; i < rep->nwaivers; i++) {
-        if (i > 0) {
-            sb_str(&b, ",");
+        if (aenv.impossible) {
+          continue;
         }
-        sb_waiver_fields(&b, &rep->waivers[i]);
+        int fall = 0;
+        if (arm->block != NULL) {
+          fall = analyze_block(ctx, &aenv, arm->block);
+        } else {
+          fall = 1;
+        }
+        if (fall) {
+          any_fall = 1;
+          if (!have) {
+            merged = aenv;
+            have = 1;
+          } else {
+            Env tmp;
+            env_join(&tmp, &merged, &aenv);
+            merged = tmp;
+          }
+        }
+      }
+      if (!any_fall) {
+        return 0;
+      }
+      *env = merged;
+      return 1;
     }
-    sb_str(&b, "],\"diagnostics\":[]}\n");
-    if (!b.failed) {
-        (void)io_write_all(1, b.data, b.len);
-    }
-    sb_free(&b);
+    default:
+      return 1;
+  }
 }
 
-static void sb_lean_str(StrBuf *b, const char *s) {
-    size_t i;
-    sb_str(b, "\"");
-    if (s != NULL) {
-        for (i = 0; s[i] != '\0'; i++) {
-            unsigned char c = (unsigned char)s[i];
-            if (c == '"' || c == '\\') {
-                char esc[2];
-                esc[0] = '\\';
-                esc[1] = (char)c;
-                sb_bytes(b, esc, 2);
-            } else if (c == '\n') {
-                sb_str(b, "\\n");
-            } else if (c == '\r') {
-                sb_str(b, "\\r");
-            } else if (c == '\t') {
-                sb_str(b, "\\t");
-            } else if (c < 0x20u || c == 0x7Fu) {
-                char hex[8];
-                snprintf(hex, sizeof(hex), "\\x%02x", (unsigned)c);
-                sb_str(b, hex);
-            } else {
-                sb_bytes(b, (const char *)&c, 1);
-            }
-        }
+static int analyze_block(BodyCtx *ctx, Env *env, const LangBlock *b) {
+  if (b == NULL || env->impossible) {
+    return 0;
+  }
+  int fall = 1;
+  for (size_t i = 0; i < b->count; i++) {
+    if (!fall) {
+      break;
     }
-    sb_str(b, "\"");
+    fall = analyze_stmt(ctx, env, b->stmts[i]);
+  }
+  return fall;
 }
 
-bool verify_format_lean(const VerifyReport *rep, char **out_data,
-                        size_t *out_len, const char **err) {
-    StrBuf b;
-    char num[64];
-    size_t i;
-    const char *dummy = NULL;
-    if (err == NULL) {
-        err = &dummy;
+/* ---- obligation generation ---------------------------------------- */
+
+static void add_status_obligation(VerifyCtx *ctx, const char *id,
+                                  const char *kind, const char *subject,
+                                  const char *file, uint32_t line,
+                                  uint32_t col, const char *status,
+                                  const char *message) {
+  (void)ob_add(ctx->ob, id, kind, subject, file, line, col, status, message);
+}
+
+static void verify_requires(VerifyCtx *ctx, const char *fn_name,
+                            const LangContractClause *cl, const char *id,
+                            Env *env) {
+  uint32_t line = cl->span.line;
+  uint32_t col = cl->span.column;
+  VExpr *expr = conv_ast(ctx->arena, cl->expr);
+  Val v = eval_vexpr(expr, env);
+  unsigned m = val_bool_mask(v);
+  if (m == BM_TRUE) {
+    add_status_obligation(ctx, id, "requires", fn_name, ctx->path, line, col,
+                          "proved",
+                          "precondition holds for all inputs in parameter "
+                          "domain");
+  } else if (m == BM_FALSE) {
+    add_status_obligation(ctx, id, "requires", fn_name, ctx->path, line, col,
+                          "failed", "precondition is unsatisfiable");
+  } else {
+    add_status_obligation(ctx, id, "requires", fn_name, ctx->path, line, col,
+                          "runtime-checked",
+                          "precondition checked at function entry");
+  }
+  if (expr != NULL) {
+    refine_condition(env, expr, 1);
+  }
+}
+
+static void verify_contract_clause(VerifyCtx *ctx, const char *fn_name,
+                                   const LangContractClause *cl,
+                                   const char *kind, const char *id,
+                                   const Env *env) {
+  VExpr *expr = conv_ast(ctx->arena, cl->expr);
+  Val v = eval_vexpr(expr, env);
+  unsigned m = val_bool_mask(v);
+  const char *status;
+  const char *msg;
+  if (m == BM_TRUE) {
+    status = "proved";
+    msg = "clause holds under assumptions";
+  } else if (m == BM_FALSE) {
+    status = "failed";
+    msg = "clause is false under assumptions";
+  } else {
+    status = "runtime-checked";
+    msg = "clause checked at runtime";
+  }
+  add_status_obligation(ctx, id, kind, fn_name, ctx->path, cl->span.line,
+                        cl->span.column, status, msg);
+}
+
+static void verify_function(VerifyCtx *ctx, LangItem *it,
+                            const Env *global_consts) {
+  const char *fn_name = it->name != NULL ? it->name : "<anonymous>";
+  size_t n_contracts = it->as.fn.n_contracts;
+  LangContractClause *contracts = it->as.fn.contracts;
+
+  /* Stable IDs use source-order ordinals per clause kind. */
+  char **ids = NULL;
+  size_t *ord = NULL;
+  if (n_contracts > 0) {
+    ids = (char **)calloc(n_contracts, sizeof(*ids));
+    ord = (size_t *)calloc(n_contracts, sizeof(*ord));
+    if (ids == NULL || ord == NULL) {
+      free(ids);
+      free(ord);
+      return;
     }
-    *out_data = NULL;
-    *out_len = 0;
-    *err = NULL;
-    if (rep == NULL) {
-        *err = "null verify report";
-        return false;
-    }
-    sb_init(&b);
-    sb_str(&b, "/-\n"
-               "Generated Lore verification obligation summary for Lean 4.\n"
-               "-/\n"
-               "namespace Lore.Generated.VerifyObligations\n\n");
-    sb_str(&b, "def sourcePath : String := ");
-    sb_lean_str(&b, rep->source);
-    snprintf(num, sizeof(num), "%zu", rep->nobligations);
-    sb_str(&b, "\ndef obligationCount : Nat := ");
-    sb_str(&b, num);
-    snprintf(num, sizeof(num), "%zu", rep->proved);
-    sb_str(&b, "\ndef provedCount : Nat := ");
-    sb_str(&b, num);
-    snprintf(num, sizeof(num), "%zu", rep->failed);
-    sb_str(&b, "\ndef failedCount : Nat := ");
-    sb_str(&b, num);
-    snprintf(num, sizeof(num), "%zu", rep->unknown);
-    sb_str(&b, "\ndef unknownCount : Nat := ");
-    sb_str(&b, num);
-    snprintf(num, sizeof(num), "%zu", rep->runtime);
-    sb_str(&b, "\ndef runtimeCount : Nat := ");
-    sb_str(&b, num);
-    sb_str(&b, "\ndef waiversOk : Bool := ");
-    sb_str(&b, rep->waivers_ok ? "true" : "false");
-    sb_str(&b, "\ndef allOk : Bool := ");
-    sb_str(&b, rep->ok ? "true" : "false");
-    sb_str(&b, "\n\nstructure Obligation where\n"
-               "  id : String\n"
-               "  kind : String\n"
-               "  func : String\n"
-               "  status : String\n"
-               "  line : Nat\n"
-               "  col : Nat\n"
-               "  hash : String\n"
-               "  deriving DecidableEq, Repr\n\n"
-               "structure Waiver where\n"
-               "  kind : String\n"
-               "  name : String\n"
-               "  justified : Bool\n"
-               "  line : Nat\n"
-               "  col : Nat\n"
-               "  deriving DecidableEq, Repr\n\n"
-               "def obligations : List Obligation := [\n");
-    for (i = 0; i < rep->nobligations; i++) {
-        const VerifyObligation *ob = &rep->obligations[i];
-        if (i > 0) {
-            sb_str(&b, ",\n");
+    for (size_t i = 0; i < n_contracts; i++) {
+      const char *kw = contracts[i].keyword != NULL ? contracts[i].keyword
+                                                    : "requires";
+      size_t n = 0;
+      for (size_t j = 0; j < i; j++) {
+        const char *kj = contracts[j].keyword != NULL ? contracts[j].keyword
+                                                      : "requires";
+        if (strcmp(kj, kw) == 0) {
+          n++;
         }
-        sb_str(&b, "  { id := ");
-        sb_lean_str(&b, ob->id);
-        sb_str(&b, ", kind := ");
-        sb_lean_str(&b, ob->kind);
-        sb_str(&b, ", func := ");
-        sb_lean_str(&b, ob->func);
-        sb_str(&b, ", status := ");
-        sb_lean_str(&b, status_name(ob->status));
-        snprintf(num, sizeof(num), ", line := %zu, col := %zu, hash := ",
-                 ob->line, ob->col);
-        sb_str(&b, num);
-        sb_lean_str(&b, ob->hash);
-        sb_str(&b, " }");
+      }
+      ord[i] = n;
+      ids[i] = (char *)malloc(256u);
+      if (ids[i] != NULL) {
+        (void)snprintf(ids[i], 256u, "fn.%s.%s.%zu", fn_name, kw, n);
+      }
     }
-    if (rep->nobligations > 0) {
-        sb_str(&b, "\n");
+  }
+
+  Env env;
+  env_init(&env);
+  for (size_t i = 0; i < it->as.fn.n_params; i++) {
+    const LangParam *p = &it->as.fn.params[i];
+    Val domain = type_domain(ctx, p->type, 0);
+    env_set(&env, p->name, domain);
+  }
+  for (size_t i = 0; i < it->as.fn.n_params; i++) {
+    const LangParam *p = &it->as.fn.params[i];
+    if (p->type != NULL && p->type->kind == LANG_TYPE_NAMED &&
+        p->type->path.count == 1 && p->type->path.parts != NULL) {
+      const RefineInfo *r = find_ref(ctx, p->type->path.parts[0]);
+      apply_refinement_to_var(&env, p->name, r);
     }
-    sb_str(&b, "]\n\ndef waivers : List Waiver := [\n");
-    for (i = 0; i < rep->nwaivers; i++) {
-        const VerifyWaiver *w = &rep->waivers[i];
-        if (i > 0) {
-            sb_str(&b, ",\n");
-        }
-        sb_str(&b, "  { kind := ");
-        sb_lean_str(&b, w->kind);
-        sb_str(&b, ", name := ");
-        sb_lean_str(&b, w->name);
-        sb_str(&b, ", justified := ");
-        sb_str(&b, w->justified ? "true" : "false");
-        snprintf(num, sizeof(num), ", line := %zu, col := %zu }",
-                 w->line, w->col);
-        sb_str(&b, num);
+  }
+  for (size_t i = 0; i < global_consts->count; i++) {
+    if (env_find(&env, global_consts->vars[i].name) == NULL) {
+      env_set(&env, global_consts->vars[i].name, global_consts->vars[i].val);
     }
-    if (rep->nwaivers > 0) {
-        sb_str(&b, "\n");
+  }
+
+  /* Requires first: they are assumptions for the rest of the function. */
+  for (size_t i = 0; i < n_contracts; i++) {
+    const char *kw = contracts[i].keyword;
+    if (kw != NULL && strcmp(kw, "requires") == 0 && ids[i] != NULL) {
+      verify_requires(ctx, fn_name, &contracts[i], ids[i], &env);
     }
-    sb_str(&b, "]\n\n");
-    snprintf(num, sizeof(num), "%zu", rep->nobligations);
-    sb_str(&b, "theorem obligations_length_ok : obligations.length = ");
-    sb_str(&b, num);
-    sb_str(&b, " := rfl\n");
-    snprintf(num, sizeof(num), "%zu", rep->proved);
-    sb_str(&b, "theorem proved_count_ok : (obligations.filter (fun o => o.status == \"proved\")).length = ");
-    sb_str(&b, num);
-    sb_str(&b, " := rfl\n");
-    snprintf(num, sizeof(num), "%zu", rep->failed);
-    sb_str(&b, "theorem failed_count_ok : (obligations.filter (fun o => o.status == \"failed\")).length = ");
-    sb_str(&b, num);
-    sb_str(&b, " := rfl\n");
-    snprintf(num, sizeof(num), "%zu", rep->nwaivers);
-    sb_str(&b, "theorem waivers_length_ok : waivers.length = ");
-    sb_str(&b, num);
-    sb_str(&b, " := rfl\n\nend Lore.Generated.VerifyObligations\n");
-    if (b.failed) {
-        sb_free(&b);
-        *err = "out of memory formatting Lean verification summary";
-        return false;
+  }
+  for (size_t i = 0; i < n_contracts; i++) {
+    const char *kw = contracts[i].keyword;
+    if (kw != NULL && strcmp(kw, "requires") != 0 && ids[i] != NULL) {
+      if (strcmp(kw, "ensures") == 0) {
+        continue;
+      }
+      if (strcmp(kw, "invariant") == 0 || strcmp(kw, "decreases") == 0) {
+        verify_contract_clause(ctx, fn_name, &contracts[i], kw, ids[i], &env);
+      } else {
+        add_status_obligation(ctx, ids[i], kw, fn_name, ctx->path,
+                              contracts[i].span.line,
+                              contracts[i].span.column, "unproved",
+                              "unsupported contract clause");
+      }
     }
-    *out_data = b.data;
-    *out_len = b.len;
-    return true;
+  }
+
+  /* Collect ensures clauses for return-path analysis. */
+  size_t n_ensures = 0;
+  for (size_t i = 0; i < n_contracts; i++) {
+    if (contracts[i].keyword != NULL &&
+        strcmp(contracts[i].keyword, "ensures") == 0) {
+      n_ensures++;
+    }
+  }
+  VExpr **ensure_exprs = NULL;
+  EnsAcc *acc = NULL;
+  size_t *ensure_idx = NULL;
+  if (n_ensures > 0) {
+    ensure_exprs = (VExpr **)calloc(n_ensures, sizeof(*ensure_exprs));
+    acc = (EnsAcc *)calloc(n_ensures, sizeof(*acc));
+    ensure_idx = (size_t *)calloc(n_ensures, sizeof(*ensure_idx));
+    if (ensure_exprs == NULL || acc == NULL || ensure_idx == NULL) {
+      free(ensure_exprs);
+      free(acc);
+      free(ensure_idx);
+      free(ids);
+      free(ord);
+      return;
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < n_contracts; i++) {
+      if (contracts[i].keyword != NULL &&
+          strcmp(contracts[i].keyword, "ensures") == 0) {
+        ensure_exprs[k] = conv_ast(ctx->arena, contracts[i].expr);
+        acc[k].any = 0;
+        acc[k].definite_false = 0;
+        acc[k].all_true = 1;
+        ensure_idx[k] = i;
+        k++;
+      }
+    }
+  }
+
+  BodyCtx bctx;
+  bctx.vctx = ctx;
+  bctx.ensures = ensure_exprs;
+  bctx.acc = acc;
+  bctx.n_ensures = n_ensures;
+
+  int fall = 1;
+  if (it->as.fn.body != NULL) {
+    Env body_env = env;
+    body_env.impossible = 0;
+    fall = analyze_block(&bctx, &body_env, it->as.fn.body);
+  }
+  if (n_ensures > 0 && (fall || it->as.fn.body == NULL)) {
+    Env tmp = env;
+    tmp.impossible = 0;
+    check_ensures_at_return(&bctx, &tmp, NULL, val_unknown());
+  }
+  for (size_t k = 0; k < n_ensures; k++) {
+    size_t i = ensure_idx[k];
+    if (ids[i] == NULL) {
+      continue;
+    }
+    const char *status;
+    const char *msg;
+    if (acc[k].definite_false) {
+      status = "failed";
+      msg = "postcondition is definitely violated on a return path";
+    } else if (acc[k].all_true) {
+      status = "proved";
+      msg = "postcondition proved on all return paths";
+    } else {
+      status = "runtime-checked";
+      msg = "postcondition checked at return";
+    }
+    add_status_obligation(ctx, ids[i], "ensures", fn_name, ctx->path,
+                          contracts[i].span.line, contracts[i].span.column,
+                          status, msg);
+  }
+
+  free(ensure_exprs);
+  free(acc);
+  free(ensure_idx);
+  if (ids != NULL) {
+    for (size_t i = 0; i < n_contracts; i++) {
+      free(ids[i]);
+    }
+  }
+  free(ids);
+  free(ord);
+}
+
+static void verify_item_recursive(VerifyCtx *ctx, LangItem *it,
+                                  const Env *global_consts) {
+  if (it == NULL) {
+    return;
+  }
+  if (it->kind == LANG_ITEM_FN) {
+    verify_function(ctx, it, global_consts);
+  } else if (it->kind == LANG_ITEM_IMPL || it->kind == LANG_ITEM_TRAIT) {
+    for (size_t i = 0; i < it->as.methods.n_methods; i++) {
+      verify_item_recursive(ctx, it->as.methods.methods[i], global_consts);
+    }
+  }
+}
+
+/* Recover the `where` predicate text from the source span of a type item.
+ * Returns 1 when a predicate was found (pred_text/pred_len/line/col set). */
+static int extract_where_predicate(const char *path, const char *src,
+                                   size_t len, const LangItem *it,
+                                   char **out_text, size_t *out_len,
+                                   uint32_t *out_line, uint32_t *out_col) {
+  *out_text = NULL;
+  *out_len = 0;
+  *out_line = it->name_span.line;
+  *out_col = it->name_span.column;
+  LangToken *toks = NULL;
+  size_t n_toks = 0;
+  LangDiag d;
+  lang_diag_init(&d);
+  if (lang_lex_all(src, len, path, &toks, &n_toks, &d) != 0) {
+    return 0;
+  }
+  size_t start = it->span.offset;
+  size_t end = start + it->span.length;
+  size_t where_i = 0;
+  int found = 0;
+  for (size_t i = 0; i < n_toks; i++) {
+    if (toks[i].kind == LANG_TOK_EOF) {
+      break;
+    }
+    size_t off = toks[i].offset;
+    if (off < start) {
+      continue;
+    }
+    if (off >= end) {
+      break;
+    }
+    if (toks[i].kind == LANG_TOK_KW_WHERE) {
+      where_i = i;
+      found = 1;
+      break;
+    }
+  }
+  if (!found) {
+    lang_tokens_free(toks);
+    return 0;
+  }
+  size_t j = where_i + 1u;
+  if (j < n_toks && toks[j].kind != LANG_TOK_EOF &&
+      toks[j].kind != LANG_TOK_SEMI) {
+    size_t pstart = toks[j].offset;
+    size_t k = j;
+    while (k < n_toks && toks[k].kind != LANG_TOK_SEMI &&
+           toks[k].kind != LANG_TOK_EOF) {
+      k++;
+    }
+    size_t pend = k < n_toks ? toks[k].offset : len;
+    if (pend > len) {
+      pend = len;
+    }
+    if (pend >= pstart) {
+      size_t plen = pend - pstart;
+      char *text = (char *)malloc(plen + 1u);
+      if (text != NULL) {
+        memcpy(text, src + pstart, plen);
+        text[plen] = '\0';
+        *out_text = text;
+        *out_len = plen;
+        *out_line = toks[j].line;
+        *out_col = toks[j].column;
+      }
+    }
+  }
+  lang_tokens_free(toks);
+  return *out_text != NULL;
+}
+
+static void collect_refinements(VerifyCtx *ctx, const char *src, size_t len) {
+  size_t n = 0;
+  for (size_t i = 0; i < ctx->mod->n_items; i++) {
+    if (ctx->mod->items[i]->kind == LANG_ITEM_TYPE &&
+        ctx->mod->items[i]->name != NULL) {
+      n++;
+    }
+  }
+  if (n == 0) {
+    return;
+  }
+  ctx->refs = (RefineInfo *)calloc(n, sizeof(*ctx->refs));
+  if (ctx->refs == NULL) {
+    return;
+  }
+  ctx->n_refs = n;
+  size_t k = 0;
+  for (size_t i = 0; i < ctx->mod->n_items; i++) {
+    LangItem *it = ctx->mod->items[i];
+    if (it->kind != LANG_ITEM_TYPE || it->name == NULL) {
+      continue;
+    }
+    RefineInfo *r = &ctx->refs[k++];
+    r->name = it->name;
+    r->base_type = it->as.type_decl.type;
+    char *pred_text = NULL;
+    size_t pred_len = 0;
+    uint32_t line = it->name_span.line;
+    uint32_t col = it->name_span.column;
+    if (extract_where_predicate(ctx->path, src, len, it, &pred_text,
+                                &pred_len, &line, &col)) {
+      r->has_pred = 1;
+      r->line = line;
+      r->column = col;
+      r->pred = parse_predicate(ctx->arena, pred_text, pred_len, line, col);
+      r->parse_ok = r->pred != NULL ? 1 : 0;
+      free(pred_text);
+    }
+  }
+}
+
+static void verify_refinements(VerifyCtx *ctx) {
+  for (size_t i = 0; i < ctx->n_refs; i++) {
+    RefineInfo *r = &ctx->refs[i];
+    if (!r->has_pred) {
+      continue;
+    }
+    char id[256];
+    (void)snprintf(id, sizeof(id), "type.%s.where.0", r->name);
+    if (!r->parse_ok || r->pred == NULL) {
+      add_status_obligation(ctx, id, "refinement", r->name, ctx->path,
+                            r->line, r->column, "unproved",
+                            "unsupported refinement predicate");
+      continue;
+    }
+    Env env;
+    env_init(&env);
+    Val domain = type_domain(ctx, r->base_type, 0);
+    env_set(&env, "self", domain);
+    Val v = eval_vexpr(r->pred, &env);
+    unsigned m = val_bool_mask(v);
+    if (m == BM_TRUE) {
+      add_status_obligation(ctx, id, "refinement", r->name, ctx->path,
+                            r->line, r->column, "proved",
+                            "refinement predicate holds for all values of "
+                            "the base type");
+    } else if (m == BM_FALSE) {
+      add_status_obligation(ctx, id, "refinement", r->name, ctx->path,
+                            r->line, r->column, "failed",
+                            "refinement predicate is unsatisfiable for the "
+                            "base type");
+    } else {
+      add_status_obligation(ctx, id, "refinement", r->name, ctx->path,
+                            r->line, r->column, "runtime-checked",
+                            "refinement predicate checked at "
+                            "construction/boundary");
+    }
+  }
+}
+
+static void collect_consts(VerifyCtx *ctx, Env *consts) {
+  env_init(consts);
+  for (size_t i = 0; i < ctx->mod->n_items; i++) {
+    LangItem *it = ctx->mod->items[i];
+    if (it->kind == LANG_ITEM_CONST && it->name != NULL &&
+        it->as.const_decl.init != NULL) {
+      VExpr *v = conv_ast(ctx->arena, it->as.const_decl.init);
+      env_set(consts, it->name, eval_vexpr(v, consts));
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Waiver application and rendering                                    */
+/* ------------------------------------------------------------------ */
+
+static void apply_waivers_and_summarize(LangVerifyReport *rep, OblBuilder *b,
+                                        WaiverMap *waivers) {
+  for (size_t i = 0; i < b->count; i++) {
+    LangVerifyObligation *o = &b->items[i];
+    for (size_t w = 0; w < waivers->count; w++) {
+      if (strcmp(waivers->items[w].id, o->id) == 0) {
+        char msg[sizeof(o->message)];
+        (void)snprintf(msg, sizeof(msg), "waived: %s",
+                       waivers->items[w].reason);
+        (void)snprintf(o->status, sizeof(o->status), "%s", "waived");
+        (void)snprintf(o->message, sizeof(o->message), "%s", msg);
+        break;
+      }
+    }
+  }
+  rep->obligations = b->items;
+  rep->count = b->count;
+  rep->proved = 0;
+  rep->runtime_checked = 0;
+  rep->unproved = 0;
+  rep->failed = 0;
+  rep->waived = 0;
+  for (size_t i = 0; i < b->count; i++) {
+    const char *st = b->items[i].status;
+    if (strcmp(st, "proved") == 0) {
+      rep->proved++;
+    } else if (strcmp(st, "runtime-checked") == 0) {
+      rep->runtime_checked++;
+    } else if (strcmp(st, "unproved") == 0) {
+      rep->unproved++;
+    } else if (strcmp(st, "failed") == 0) {
+      rep->failed++;
+    } else if (strcmp(st, "waived") == 0) {
+      rep->waived++;
+    }
+  }
+  rep->ok = (rep->failed == 0 && rep->unproved == 0) ? 1 : 0;
+  b->items = NULL;
+  b->count = 0;
+  b->cap = 0;
+}
+
+static void json_string(FILE *out, const char *s) {
+  fputc('"', out);
+  if (s != NULL) {
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+      unsigned char c = *p;
+      switch (c) {
+        case '"':
+          fputs("\\\"", out);
+          break;
+        case '\\':
+          fputs("\\\\", out);
+          break;
+        case '\n':
+          fputs("\\n", out);
+          break;
+        case '\r':
+          fputs("\\r", out);
+          break;
+        case '\t':
+          fputs("\\t", out);
+          break;
+        default:
+          if (c < 0x20u) {
+            fprintf(out, "\\u%04x", (unsigned)c);
+          } else {
+            fputc((int)c, out);
+          }
+          break;
+      }
+    }
+  }
+  fputc('"', out);
+}
+
+static void render_json(FILE *out, const LangVerifyReport *rep) {
+  fputs("{\"schema_version\":1,\"ok\":", out);
+  fputs(rep->ok ? "true" : "false", out);
+  fputs(",\"obligations\":[", out);
+  for (size_t i = 0; i < rep->count; i++) {
+    const LangVerifyObligation *o = &rep->obligations[i];
+    if (i > 0) {
+      fputc(',', out);
+    }
+    fputs("{\"id\":", out);
+    json_string(out, o->id);
+    fputs(",\"kind\":", out);
+    json_string(out, o->kind);
+    fputs(",\"status\":", out);
+    json_string(out, o->status);
+    fputs(",\"file\":", out);
+    json_string(out, o->file);
+    fprintf(out, ",\"line\":%" PRIu32 ",\"column\":%" PRIu32, o->line,
+            o->column);
+    fputs(",\"message\":", out);
+    json_string(out, o->message);
+    fputc('}', out);
+  }
+  fputs("],\"summary\":{\"proved\":", out);
+  fprintf(out, "%zu,\"runtime_checked\":%zu,\"unproved\":%zu,\"failed\":%zu,"
+               "\"waived\":%zu}",
+          rep->proved, rep->runtime_checked, rep->unproved, rep->failed,
+          rep->waived);
+  fputs("}\n", out);
+}
+
+static void render_human(FILE *out, const LangVerifyReport *rep, int list) {
+  for (size_t i = 0; i < rep->count; i++) {
+    const LangVerifyObligation *o = &rep->obligations[i];
+    if (!list && (strcmp(o->status, "proved") == 0 ||
+                  strcmp(o->status, "runtime-checked") == 0)) {
+      continue;
+    }
+    fprintf(out, "%-15s %-34s %s:%" PRIu32 ":%" PRIu32 " %s - %s\n",
+            o->status, o->id, o->file, o->line, o->column, o->kind,
+            o->message);
+  }
+  fprintf(out,
+          "verify: %s (obligations=%zu proved=%zu runtime-checked=%zu "
+          "unproved=%zu failed=%zu waived=%zu)\n",
+          rep->ok ? "ok" : "failed", rep->count, rep->proved,
+          rep->runtime_checked, rep->unproved, rep->failed, rep->waived);
+}
+
+/* ------------------------------------------------------------------ */
+/* Top-level pipeline                                                  */
+/* ------------------------------------------------------------------ */
+
+static char *read_source_file(const char *path, size_t *out_len) {
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) {
+    fprintf(stderr, "lang verify: cannot read '%s': %s\n", path,
+            strerror(errno));
+    return NULL;
+  }
+  if (fseek(f, 0, SEEK_END) != 0) {
+    fclose(f);
+    return NULL;
+  }
+  long sz = ftell(f);
+  if (sz < 0 ||
+      (unsigned long long)sz > (unsigned long long)LANG_MAX_FILE_SIZE) {
+    fclose(f);
+    return NULL;
+  }
+  if (fseek(f, 0, SEEK_SET) != 0) {
+    fclose(f);
+    return NULL;
+  }
+  size_t len = (size_t)sz;
+  char *buf = (char *)malloc(len + 1u);
+  if (buf == NULL) {
+    fclose(f);
+    return NULL;
+  }
+  size_t got = len > 0 ? fread(buf, 1, len, f) : 0;
+  fclose(f);
+  if (got != len) {
+    free(buf);
+    return NULL;
+  }
+  buf[len] = '\0';
+  *out_len = len;
+  return buf;
+}
+
+/* Core. Returns 0 ok, 1 source diagnostic (diag filled), 2 io/usage. */
+static int verify_run(const char *path, const char *src, size_t len,
+                      const char *waivers_path, LangVerifyReport *out,
+                      LangDiag *diag) {
+  memset(out, 0, sizeof(*out));
+  lang_diag_init(diag);
+
+  /* 1. Validate with the frontend (separate parse so the verifier can keep
+   *    the original, unresolved type names for refinement facts). */
+  LangModule *check_mod = NULL;
+  if (lang_parse_source(path, src, len, &check_mod, diag) != 0) {
+    return 1;
+  }
+  int sema_rc = lang_check_module(check_mod, diag);
+  lang_module_free(check_mod);
+  if (sema_rc != 0) {
+    return 1;
+  }
+
+  /* 2. Load waivers early so malformed files fail with exit code 2. */
+  WaiverMap waivers;
+  memset(&waivers, 0, sizeof(waivers));
+  if (!load_waivers(waivers_path, &waivers)) {
+    waiver_free(&waivers);
+    return 2;
+  }
+
+  /* 3. Parse an untouched module for verifier analysis. */
+  LangModule *mod = NULL;
+  if (lang_parse_source(path, src, len, &mod, diag) != 0) {
+    waiver_free(&waivers);
+    return 1;
+  }
+
+  VArena arena;
+  varena_init(&arena);
+  OblBuilder ob;
+  memset(&ob, 0, sizeof(ob));
+
+  VerifyCtx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.path = path;
+  ctx.mod = mod;
+  ctx.arena = &arena;
+  ctx.ob = &ob;
+
+  collect_refinements(&ctx, src, len);
+  verify_refinements(&ctx);
+
+  Env consts;
+  collect_consts(&ctx, &consts);
+  for (size_t i = 0; i < mod->n_items; i++) {
+    verify_item_recursive(&ctx, mod->items[i], &consts);
+  }
+
+  apply_waivers_and_summarize(out, &ob, &waivers);
+
+  free(ob.items);
+  free(ctx.refs);
+  varena_free(&arena);
+  lang_module_free(mod);
+  waiver_free(&waivers);
+  return 0;
+}
+
+/* Public printing wrapper. */
+static int verify_public(const char *path, const char *src, size_t len,
+                         int json, int list, const char *waivers_path) {
+  LangVerifyReport rep;
+  LangDiag diag;
+  int rc = verify_run(path, src, len, waivers_path, &rep, &diag);
+  if (rc == 1) {
+    if (json) {
+      lang_diag_render_json(stdout, &diag);
+    } else {
+      lang_diag_render_human(stderr, &diag, src, len);
+    }
+    lang_verify_report_free(&rep);
+    return 1;
+  }
+  if (rc != 0) {
+    lang_verify_report_free(&rep);
+    return rc;
+  }
+  if (json) {
+    render_json(stdout, &rep);
+  } else {
+    render_human(stderr, &rep, list);
+  }
+  int status = rep.ok ? 0 : 1;
+  lang_verify_report_free(&rep);
+  return status;
+}
+
+int lang_verify_file(const char *path, int json, int list) {
+  return lang_verify_file_ex(path, json, list, NULL);
+}
+
+int lang_verify_file_ex(const char *path, int json, int list,
+                        const char *waivers_path) {
+  if (path == NULL) {
+    fprintf(stderr, "lang verify: missing input file\n");
+    return 2;
+  }
+  const char *env_waivers = getenv("LANG_VERIFY_WAIVERS");
+  if (waivers_path == NULL && env_waivers != NULL && env_waivers[0] != '\0') {
+    waivers_path = env_waivers;
+  }
+  size_t len = 0;
+  char *src = read_source_file(path, &len);
+  if (src == NULL) {
+    return 2;
+  }
+  int rc = verify_public(path, src, len, json, list, waivers_path);
+  free(src);
+  return rc;
+}
+
+int lang_verify_source(const char *path, const char *src, size_t len, int json,
+                       int list, const char *waivers_path) {
+  if (path == NULL || src == NULL) {
+    return 2;
+  }
+  if (waivers_path == NULL) {
+    const char *env_waivers = getenv("LANG_VERIFY_WAIVERS");
+    if (env_waivers != NULL && env_waivers[0] != '\0') {
+      waivers_path = env_waivers;
+    }
+  }
+  return verify_public(path, src, len, json, list, waivers_path);
+}
+
+int lang_verify_collect_source(const char *path, const char *src, size_t len,
+                               const char *waivers_path,
+                               LangVerifyReport *out_report) {
+  if (path == NULL || src == NULL || out_report == NULL) {
+    return 2;
+  }
+  LangDiag diag;
+  int rc = verify_run(path, src, len, waivers_path, out_report, &diag);
+  if (rc != 0) {
+    return rc;
+  }
+  return out_report->ok ? 0 : 1;
+}
+
+int lang_verify_collect(const char *path, const char *waivers_path,
+                        LangVerifyReport *out_report) {
+  if (path == NULL || out_report == NULL) {
+    return 2;
+  }
+  size_t len = 0;
+  char *src = read_source_file(path, &len);
+  if (src == NULL) {
+    return 2;
+  }
+  LangDiag diag;
+  int rc = verify_run(path, src, len, waivers_path, out_report, &diag);
+  free(src);
+  if (rc != 0) {
+    return rc;
+  }
+  return out_report->ok ? 0 : 1;
+}
+
+void lang_verify_report_free(LangVerifyReport *report) {
+  if (report == NULL) {
+    return;
+  }
+  free(report->obligations);
+  memset(report, 0, sizeof(*report));
 }

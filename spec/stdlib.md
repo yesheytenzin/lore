@@ -1,229 +1,208 @@
-# Lore M5 — Standard Library
+# 18 — Standard Library Layout and API Sketch
 
-The standard library lives in `stdlib/` and is written in Lore source
-(`.lore`), compiled by the same compiler and prelude as user code. Only the
-documented runtime primitives (`librt` and the builtins in §03.2/§03.17) are
-implemented in C. Every public item carries a validated doc comment
-(`lore doc --check`), and the module import graph is an acyclic DAG enforced
-by CI (`tools/docs/check_stdlib_dag.py`).
+Normative keywords follow RFC 2119. The standard library is written in Lang
+itself, documented with validated doc comments and executable doc examples,
+and shipped precompiled/interface-hashed with the toolchain
+(`plan/03-language.md` §6). This file fixes module layout, ownership/effect
+conventions, and API sketches; exact signatures are added in lockstep with
+grammar/spec/diagnostic/test features and capped by
+`spec/budgets.toml` (`prelude_items = 30`, stdlib public-item caps).
+Syntax shown here is intended API shape; until a feature is accepted it does
+not add grammar productions.
 
-## §18.1 Module layout and stability
+## §18.1 Principles and conventions
 
-| Module | File | Stability | Responsibility |
-|---|---|---|---|
-| `prelude` (auto-imported) | `prelude.lore` | stable | `Option[T]`, `Result[T, E]`, `Error`, predicates/unwrap/combinator helpers |
-| `core` | `core/mod.lore` | stable | integer `min`, `max`, `clamp`, `abs`, checked/truncating conversions |
-| `collections::vec` | `collections/vec.lore` | stable | growable `Vec[T]` over explicit slot buffers |
-| `collections::map` | `collections/map.lore` | stable | insertion-ordered `Map[K, V]` (linear scan) |
-| `collections::set` | `collections/set.lore` | stable | `Set[T]` over explicit slot buffers |
-| `collections::lockfree` | `collections/lockfree.lore` | stable | unchecked-gated raw-pointer `i64` Treiber stack and Michael-Scott queue |
-| `collections::arena` | `collections/arena.lore` | stable | growable RAII region allocator `Arena` for `i64` slots |
-| `collections::heap` | `collections/heap.lore` | stable | generic binary min-heap `BinaryHeap<T>` over `Ordered` values |
-| `text::string` | `text/string.lore` | stable | prefix/suffix/find/contains, repeat, trim, digit/from_i64/parse_i64 |
-| `text::stringbuf` | `text/stringbuf.lore` | stable | `StringBuf` balanced-chunk builder over appended strings/numbers |
-| `io` | `io/mod.lore` | stable | stdout/stderr line and label helpers |
-| `math` | `math/mod.lore` | stable | `gcd_u64`, `lcm_u64`, `clamp_i64`, `isqrt_u64`, seedable `Rng` |
-| `os` | `os/mod.lore` | stable | platform/path constants and channel/mutex/atomic wrappers |
-| `testing` | `testing/mod.lore` | stable | assertion helpers (`testing_expect_*`) |
-| `sync` | `sync.lore` | stable | RAII `MutexGuard` over `mutex` handles (`mutex_guard`) |
+- No hidden allocation, no ambient global mutable state, no network at
+  import/init time; capabilities (fs, clock, net, random) are explicit
+  `needs { ... }` effects and replaceable via `provide` in tests
+  (`§06.13`, `plan/03-language.md` §1).
+- Ownership is explicit in signatures: read borrow by default (`x: T`),
+  `mut x: T` for mutation, `move x: T` for transfer. Views (`view T`,
+  `view mut T`) are non-owning and origin-tracked (`07-memory.md` §07.3);
+  owned buffers are `buf[T]`/`Vec[T]`/`str`.
+- Errors are values (`Result[T, E]`, `Option[T]`); APIs document error
+  types/sets and never trap for recoverable conditions (`§04.9`). Allocation
+  failures/precondition violations use defined policies (`§08.3`).
+- Containers support explicit arenas/allocators where performance-sensitive
+  (`core::Arena`, `Vec::with_allocator`-style planned) and avoid hidden RC;
+  iteration is static/zero-cost (`§05.6`, `§06.8`) with no trait objects.
+- Naming: modules snake_case, types PascalCase, functions snake_case,
+  constants UPPER_SNAKE; all public items documented and covered by doc
+  examples. `unchecked` in stdlib requires a tested invariant and appears in
+  the audit report (`§13.6`).
 
-Dependency DAG: `prelude` has no imports; `math -> core`; all other modules
-have no stdlib module imports (`sync` uses only builtins and `drop`). Importing a module outside this graph or a
-non-existent module is `E0341`/`E0342` as appropriate; cycles are rejected by
-the front end (`E0340`). `lore doc --check` validates doc completeness and
-generated references; `tools/docs/check_stdlib_dag.py` checks edges.
+## §18.2 `prelude` (≤ 30 items)
 
-## §18.2 Prelude API
+- Auto-imported into every module at lowest precedence (`§14.3`); contains:
+  `Option[T]` (`Some`, `None`), `Result[T, E]` (`Ok`, `Err`), core marker
+  traits (`Copy`, `Eq`, `Ord`, `Send`, `Share`), minimal error/format traits
+  needed by `?`/`From`, and small helpers for option/result combinators that
+  do not require collections.
+- Prelude items are the only names available without an import; no I/O,
+  collections, or formatting implementation lives in prelude. Adding items
+  needs budget/design review (`plan/03-language.md` §8).
 
-`Option[T]` = `None | Some(T)` and `Result[T, E]` = `Ok(T) | Err(E)` are
-generic move-only enums (nested payloads allowed). `Error` is the non-generic
-prelude enum `Message(str) | Code(i64)`; `throw Error` values propagate to
-`try`/`catch` (§03.22, §05.18). `From[E]` is the prelude generic conversion
-trait `pub trait From[E] { Self from(E value); }`; implementations
-`impl From[Source] for Target { Target from(Source e) { ... } }` let `?`
-convert differing error types statically (`E0409` when none/multiple/invalid;
-§03.18, §03.22). All helpers consume their argument (move) and are generic
-over `T`/`E`/`U`/`F`:
+## §18.3 `core` (memory, allocation, arenas, regions)
 
-* Predicates and fallback unwrap:
-  `option_is_some[T](Option[T]) -> bool`, `option_is_none[T](Option[T]) -> bool`,
-  `option_unwrap_or[T](Option[T], T) -> T`,
-  `result_is_ok[T, E](Result[T, E]) -> bool`,
-  `result_is_err[T, E](Result[T, E]) -> bool`,
-  `result_unwrap_or[T, E](Result[T, E], T) -> T`.
-* `Option` combinators (combinator bodies allocate nothing; `fn` parameters
-  are first-class function values §03.22, so each call may pass a defined
-  top-level function name or a lambda/closure; capture-free lambdas/named
-  functions allocate nothing while closures allocate only their captured
-  environment at creation):
-  `option_map[T, U](Option[T], fn(T) -> U) -> Option[U]` applies `f` only to
-  `Some` values; `option_and_then[T, U](Option[T], fn(T) -> Option[U]) ->
-  Option[U]` chains another `Option`-returning step; `option_or_else[T]
-  (Option[T], fn() -> Option[T]) -> Option[T]` calls `f` only on `None`;
-  `option_unwrap_or_else[T](Option[T], fn() -> T) -> T` calls `f` only on
-  `None`; `option_ok_or[T, E](Option[T], E) -> Result[T, E]` converts `Some(v)`
-  to `Ok(v)` and `None` to `Err(err)`; `option_ok_or_else[T, E](Option[T],
-  fn() -> E) -> Result[T, E]` computes the error with `f` only on `None`.
-* `Result` combinators: `result_map[T, U, E](Result[T, E], fn(T) -> U) ->
-  Result[U, E]` maps `Ok`; `result_map_err[T, E, F](Result[T, E], fn(E) -> F)
-  -> Result[T, F]` maps `Err`; `result_and_then[T, U, E](Result[T, E],
-  fn(T) -> Result[U, E]) -> Result[U, E]` chains `Ok`; `result_or_else[T, E, F]
-  (Result[T, E], fn(E) -> Result[T, F]) -> Result[T, F]` recovers `Err`;
-  `result_unwrap_or_else[T, E](Result[T, E], fn(E) -> T) -> T` returns the `Ok`
-  payload or calls `f` with the error; `result_ok[T, E](Result[T, E]) ->
-  Option[T]` and `result_err[T, E](Result[T, E]) -> Option[E]` convert to
-  `Option`, discarding the other payload. Callbacks are never invoked when the
-  combinator's short-circuit branch is not taken, so side effects and moves
-  follow the same rules as `match`.
+- `core::mem`: size/align queries (const where possible), `swap`, `replace`,
+  `take`, zeroed/default initialization bounds, `copy`/`copy_nonoverlapping`
+  unchecked primitives (with requires/invariants).
+- `core::alloc`: allocator trait/interface (static dispatch), global
+  allocator configuration for hosted programs, `AllocError`, explicit
+  allocation APIs used by `Vec`/`buf`; no implicit allocator calls in language
+  operations (`§07.8`).
+- `core::arena` / `core::region`: lexical arena/region allocators with
+  `alloc`/`reset`/`drop` and origin-tracked views (`§07.6`); deterministic
+  bulk free; used by parsers/builders for low peak memory.
+- `core::ptr` (unchecked primitives only): raw pointer type(s), null-checked
+  constructors, offset/read/write within `unchecked` (`ffi.md` §11.3);
+  safe wrappers expose checked/slice-based APIs.
+- `core::ops`: arithmetic/marker traits (no operator overloading in the
+  language; traits exist for generic numeric bounds like `Add`, `Ord`).
 
-## §18.3 Collections
+## §18.4 `io`, `fs`, `os`, `time`
 
-Collections use explicit slot buffers (`buf_new`/`buf_reserve`/`slot_load`/
-`slot_store`/`buf_free`) to store `i64`-encoded values; elements/keys are Copy
-scalar types or `str`, and `Map`/`Set` keys must support `==` (bool,
-integers, `str`). All collection functions are generic and monomorphized by
-the compiler. Allocation is explicit: callers must call `vec_free`,
-`map_free`, or `set_free`; operations that could exceed capacity reallocate,
-and failures trap `R0013`; invalid indices/slots trap `R0010`.
+- `io`: `Read`/`Write`-style static traits (`read(mut self, view mut [u8]) ->
+  Result[usize, IoError]`), buffered readers/writers, `Cursor` over
+  buffers/views, standard streams via capabilities; errors are values
+  (`IoError` with kind/path context, no hidden allocation in byte loops).
+- `fs`: file/dir handles as linear resources (`Fd`-like, `File`,
+  directory iteration, metadata, open/create/read/write/append/rename/remove)
+  with explicit `needs { Fs }`; paths as `str`/`Path` with checked UTF-8
+  boundary helpers; RAII-style `drop` closes handles deterministically
+  (`§07.5`), and `defer` closes on error paths.
+- `os`: process args/env (`Args`/`Env` explicit capability), exit status
+  helpers, process spawn with explicit ownership/IO handles (planned; no
+  shell interpolation in safe APIs), platform-conditional modules documented
+  per target.
+- `time`: `Instant`/`Duration` monotonic clock, wall `DateTime`/calendar
+  helpers in `time` with explicit `needs { Clock }`; timers/sleep integrate
+  with structured concurrency (`concurrency.md` §10.6) and can be provided
+  deterministically in tests (`provide`).
 
-* `Vec[T]`: `vec_new[T]()`, `vec_with_capacity[T](i64)`, `vec_push[T](&mut
-  Vec[T], T)`, `vec_get[T](&Vec[T], i64) -> Option[T]`,
-  `vec_get_or[T](&Vec[T], i64, T) -> T`, `vec_at_copy[T](&Vec[T], i64) -> T`,
-  `vec_set[T](&mut
-  Vec[T], i64, T) -> bool`, `vec_pop[T](&mut Vec[T]) -> Option[T]`,
-  `vec_clear[T](&mut Vec[T])`, `vec_len[T](&Vec[T]) -> i64`,
-  `vec_is_empty[T](&Vec[T]) -> bool`, `vec_free[T](&mut Vec[T])`.
-  `vec_get`/`vec_pop` return `None` for out-of-range; `vec_set` returns false
-  for out-of-range and true after storing.
-* `Map[K, V]`: `map_new[K, V]()`, `map_insert[K, V](&mut Map[K, V], K, V) ->
-  bool` (replaces the value in place and returns false when the key already
-  exists, preserving the original insertion position; returns true when a new
-  entry is added),
-  `map_get[K, V](&Map[K, V], K) -> Option[V]`,
-  `map_contains[K, V](&Map[K, V], K) -> bool`,
-  `map_remove[K, V](&mut Map[K, V], K) -> bool`,
-  `map_key_at`/`map_value_at` `(…, i64) -> Option[…]`, `map_len`,
-  `map_clear`, `map_free`, and `map_find_index` (public helper returning
-  slot index or -1).
-* `Set[T]`: `set_new[T]()`, `set_contains[T](&Set[T], T) -> bool`,
-  `set_insert[T](&mut Set[T], T) -> bool` (false if present),
-  `set_remove[T](&mut Set[T], T) -> bool`, `set_len`, `set_clear`,
-  `set_free`, and `set_find_index`.
-* `collections::lockfree` (§10.11): `LfStack` (`lf_stack_new() -> LfStack`,
-  `lf_stack_push(&LfStack, i64)`, `lf_stack_pop(&LfStack) -> Option[i64]`,
-  `lf_stack_destroy(&mut LfStack)`) and `LfQueue` (`lf_queue_new() ->
-  LfQueue`, `lf_queue_push(&LfQueue, i64)`, `lf_queue_pop(&LfQueue) ->
-  Option[i64]`, `lf_queue_destroy(&mut LfQueue)`). Nodes are raw-allocated
-  immutable `i64` words linked with pointer-level seq_cst atomics;
-  popped nodes remain in a retirement list until quiescent destroy (no ABA).
-  `LfStack`/`LfQueue` declare explicit `impl Send`/`impl Share` so scoped
-  borrows can share a handle with workers. The module's eight raw-node sites
-  carry inline `unchecked` invariant annotations and are reported by
-  `lore audit`; no unsafe operation is hidden outside those sites.
-* `collections::arena`: `Arena` (`arena_new(i64) -> Arena`,
-  `arena_alloc_i64(&mut Arena, i64) -> i64`,
-  `arena_get_i64(&Arena, i64) -> i64`,
-  `arena_set_i64(&mut Arena, i64, i64)`,
-  `arena_used(&Arena) -> i64`, `arena_cap(&Arena) -> i64`,
-  `arena_reset(&mut Arena)`, `arena_free(Arena)`). Backed by an explicit slot
-  buffer released deterministically by `drop Arena` inside a single inline
-  `unchecked` invariant site. Out-of-range `idx` in `arena_get_i64`/
-  `arena_set_i64` traps `R0012`; `arena_reset` resets `used` to 0 without
-  freeing capacity.
+## §18.5 `math`
 
-## §18.4 Text, math, I/O, OS, and testing APIs
+- Integer checked/saturating/wrapping/overflowing operation families
+  (safe checked default is language-level `+`; explicit helpers exist for
+  intentional wrapping with documented semantics and tests), min/max/abs
+  checked edge cases, gcd/lcm, bit operations (`leading_zeros`, rotates with
+  shift-amount rules `§04.3`).
+- Float helpers: sqrt/abs/floor/ceil/round/trig/exp/log/pow with documented
+  IEEE edge behavior; constants (`PI`, etc.); no implicit fast-math. Numeric
+  parsing/formatting lives in `text`/`json` with explicit error types.
+- Random: `math::rng` deterministic generator types (`needs { Random }` for
+  OS seeding; seeded PRNGs are values for reproducible tests/property tests).
+- Fixed-point/decimal/big-int are not initially included; documented as
+  future stdlib modules if needed.
 
-* `text::string`: `str_starts_with`, `str_ends_with`, `str_find_byte(str,
-  i32) -> i64` (-1 if absent), `str_contains(str, str)`, `str_repeat(str,
-  i64)` (negative count traps `R0013`), `str_trim(str)` (ASCII whitespace),
-  `str_digit(i32) -> str`, `str_from_i64(i64) -> str`, `str_parse_i64(str)
-  -> Option[i64]` (strict decimal with optional leading `-`, handles i64 min),
-  and the byte-to-text helpers `str_from_byte(u8) -> str` (one-byte view into
-  a static table) and `str_from_bytes(&[u8]) -> str` (copy every byte
-  verbatim, including NUL and bytes `>= 0x80`; no UTF-8 validation because
-  `str` is an arbitrary byte string; empty input returns `""`; results over
-  2,147,483,647 bytes or allocation failure trap `R0013`). These build on the
-  builtin string primitives and may trap `R0013` on allocation/size overflow.
-* `text::stringbuf`: `StringBuf` (`sb_new`, `sb_push`, `sb_push_nl`,
-  `sb_push_i64`, `sb_push_i32`, `sb_push_u32`, `sb_push_u64`, `sb_push_bool`,
-  `sb_push_f32`, `sb_push_f64`, `sb_len`, `sb_is_empty`, `sb_clear`,
-  `sb_free`, `sb_to_str`) stores appended pieces as chunks and joins them in
-  balanced pairs, so long generated text (including results over 65,535
-  bytes) is built without quadratic copying; the builder owns its chunks and
-  releases them on drop. `str_from_bytes_vec(&Vec[u8]) -> str` builds a string
-  from all bytes of a byte vector with the same verbatim-byte,
-  empty-input, and `R0013` limits as `str_from_bytes`.
-* `math`: `math_gcd_u64`, `math_lcm_u64`, `math_clamp_i64(value, lo, hi)`
-  (requires `lo <= hi`, `R0006` otherwise), `math_isqrt_u64`, `struct Rng {
-  u64 state; }`, `rng_new(u64) -> Rng`, `rng_next(&mut Rng) -> u64` (LCG),
-  `rng_range_i64(&mut Rng, i64, i64) -> i64`; floating-point helpers
-  `math_abs_f64`, `math_floor`, `math_ceil`, `math_sqrt`, `math_pow`,
-  `math_sin`, `math_cos`, `math_ln`, and `math_exp` (pure Lore, no libm
-  dependency).
-* `collections::vec` sorting/search beyond the core vector API:
-  `vec_sort_i64(&mut Vec[i64])` (in-place heapsort), `vec_at_i64(&Vec[i64],
-  i64) -> i64`, and `vec_binary_search_i64(&Vec[i64], i64) -> i64` (-1 when
-  absent).
-* `collections::heap`: trait `Ordered { bool is_less(&Self, &Self); }`
-  implemented for integer/float scalars and `str`; `BinaryHeap[T]` with
-  `heap_new`, `heap_push`, `heap_pop -> Option[T]`, `heap_peek -> Option[&T]`,
-  `heap_len`, `heap_is_empty`, and `heap_free` (min-heap, O(log n) push/pop).
-* `core`: `core_min_i64`, `core_max_i64`, `core_clamp_i64`, `core_abs_i64`,
-  `core_i64_to_i32(i64) -> Option[i32]`,
-  `core_i64_to_i32_trunc(i64) -> i32`, `core_i64_checked_add(i64, i64) ->
-  Option[i64]`.
-* `io`: `io_print_line(str)`, `io_print_i64_line(i64)`,
-  `io_print_i32_line(i32)`, `io_print_bool_line(bool)`,
-  `io_print_label_i64(str, i64)`, `io_eprint_line(str)`; all unbuffered.
-* `os`: `os_platform() -> str` (`"linux"`/`"macos"`/`"unix"`/`"unknown"` per
-  compile target), `os_path_separator() -> str`, channel wrappers
-  `os_channel_create/send/recv/close`, mutex wrappers
-  `os_mutex_create/lock/unlock`, atomic wrappers
-  `os_atomic_create/load/store/add/cas`, mirroring the builtins.
-* `testing`: `testing_expect_true(bool)`, `testing_expect_false(bool)`,
-  `testing_expect_eq_i32/i64/bool/str(actual, expected)`; failures trap via
-  `assert` (`R0012`) with no stdout output; pass silently.
+## §18.6 `text` (UTF-8, formatting, parsing helpers)
 
-## §18.5 Tests and doc examples
+- `text`: UTF-8 validation/decoding over `str`/`view [u8]` with error
+  positions, char/codepoint iteration, grapheme/word helpers (Unicode data
+  version pinned), case/trim/search/replace/case conversions with explicit
+  allocation or view results.
+- `text::format`: compile-time-checked format strings/formatting trait
+  (static dispatch); formatting writes into caller-provided buffer/writer or
+  returns an owned `str`; no hidden allocation in write-to-buffer APIs.
+- Parsing: integer/float/bool/path/escaped-string parsers returning
+  `Result` with precise offsets; no locale-dependent parsing (locale only in
+  explicit localized APIs if added).
+- `buf`/string builder (`collections::StringBuilder`) shares APIs with
+  `text`; UTF-8 small-string layout is `str` runtime property (`§03.1`).
 
-* Conformance: `tests/conformance/stdlib/*.lore`, `tests/conformance/m5/combinators.lore`,
-  and `tests/stdlib/stdlib_test.lore`.
-* Doc tests: `lore test --docs` compiles and runs every `@example` in
-  generated `docs/reference/stdlib/*.md`; `lore doc --check` ensures generated
-  markdown matches source doc comments.
-* `lore lint` and `lore fmt --check` are clean on the stdlib (or contain an
-  explicit justified `// lint: allow(...): reason` suppression).
+## §18.7 `collections`
 
+- `Vec[T]` (owned growable array, `buf[T]` alias/underlying buffer), `Map[K,
+  V]`, `Set[K]`, `Deque[T]`, `Arena[T]` (typed arena handles/indexes),
+  `StringBuilder`. Ownership/moves are explicit; iteration (`iter`,
+  `iter_mut`, `into_iter`) is statically dispatched and deterministic;
+  capacity/reserve/shrink APIs expose allocation behavior (`§07.8`).
+- `Vec` operations include push/pop/insert/remove/get (checked `Option`),
+  slice views (`view [T]`, `view mut [T]`), sort (deterministic; requires
+  `Ord`/comparator static), binary search, drain/retain/truncate/resize,
+  extend from iterables, and `with_capacity`/arena variants.
+- `Map`/`Set` use deterministic hashing (documented hash function; default
+  map iteration order deterministic or explicitly ordered `BTreeMap` variant)
+  to avoid nondeterministic output; `Map[K,V]` requires `Eq + Hash` static
+  bounds from stdlib traits. `collections::BTreeMap/BTreeSet` provide ordered
+  maps/sets for deterministic sorted iteration.
+- No hidden clones when moving elements; `drain`/`take` yield moved values;
+  view-returning accessors tie origins to the container (`§07.3`).
 
-## §18.9 Deprecations (M5)
+## §18.8 `json`, `compress`, `regex`, `csv`, `toml`
 
-The `os_channel_create`, `os_channel_send`, `os_channel_recv`, and
-`os_channel_close` wrappers in `stdlib/os` are deprecated in M5 in favor of the
-existing `chan_create`, `chan_send`, `chan_recv`, and `chan_close` builtins.
-They remain stable-accepted during the deprecation window and carry
-`@deprecated 0.6.0-m5 <replacement>` doc markers, which drive lint warning
-`W0200` and the structured `lore fix --rule deprecated-item` rewrite
-(`spec/compatibility.md` §20.2).
+- `json`: `Value` tree with explicit allocation/arena options, streaming
+  parser/encoder (`parse(view [u8]) -> Result[Value, JsonError]`, write to
+  writer/buffer), typed extraction helpers (mapper/deserializer static over
+  fields, documented; no hidden reflection tables in size mode). Numbers
+  preserve exact integer/float representation rules and error on malformed
+  UTF-8/escapes with offsets.
+- `compress`: `deflate`/`gzip`/`zstd` encode/decode over readers/writers/
+  buffers with explicit allocation and error codes (corrupt stream/truncated
+  input), checked against reference vectors; performance benchmarks
+  (`plan/07-benchmarks.md`).
+- `regex`: compiled pattern handle (linear resource/owned value with explicit
+  drop) using a bounded engine (no exponential backtracking; documented
+  grammar/flags), captures returned as views/ranges into input or owned
+  strings, `Result` compile errors with pattern offsets. Regex syntax/feature
+  set pinned and documented.
+- `csv`: streaming reader/writer over `Read`/`Write` or buffers, RFC 4180
+  compatible with documented quoting/error rules, field views valid until
+  next row (documented) or owned copies; error offsets; no hidden full-file
+  load for streaming APIs.
+- `toml`: parser/serializer for manifests and general config with schema
+  helpers, strict/typed errors with line/column spans; used by `lang pkg`
+  manifest parsing (same limits/parser discipline, `packages.md` §15).
 
-## §18.6 Synchronization (`sync`)
+## §18.9 `hash`
 
-`import sync;` exposes:
+- `hash`: BLAKE3 and SHA-256 (initial), incremental `Hasher` state objects
+  with update/finalize (explicit value moves, deterministic, no hidden
+  allocation in fixed-size state), hex/base64 helpers in `text` or `space`
+  module; constant-time comparison helpers for MAC/digest checks where added.
+- Hashing for `Map`/`Set` uses stdlib `Hash` trait with documented default
+  (e.g. SipHash/FxHash documented; randomized seeding only via explicit
+  `needs { Random }` and never silently changing test determinism).
+- Crypto primitives added only with audited implementation/tests and
+  published known-answer test vectors; no custom crypto in safe code.
 
-* `struct MutexGuard { mutex m; }` — move-only RAII guard for one held
-  `mutex` (field `m` public, Copy; no interior mutability or hidden threads).
-* `drop MutexGuard` — calls `mutex_unlock(self.m)`; runs deterministically at
-  scope exit/early return/`?` early return/temporary discard (§07.9).
-* `MutexGuard mutex_guard(mutex m)` — `mutex_lock(m)` then returns
-  `MutexGuard { m: m }`; `m` must not already be held by the calling thread
-  (non-reentrant per §10.3), and the returned guard owns the unlock.
+## §18.10 `sync` and `tasks`
 
-`MutexGuard` wraps the payload-less `mutex`; generic `mutex[T]` handles use
-`mutex_get`/`mutex_swap` (under an optional explicit `mutex_lock`/
-`mutex_unlock`) per §10.6. No generic guard is provided because `drop` targets
-must be non-generic (`E0349`).
+- `sync`: `Mutex[T]`/`MutexGuard[T]`, `RwLock[T]`, `atomic[T]` with explicit
+  `Ordering`, `chan[T]` bounded channels, `Once`/wait-group primitives for
+  one-time init and structured joins (linear/structured per
+  `concurrency.md` §10.7–10.9). All generic over `Send`/`Share` bounds.
+- `tasks`: `scope`, `async`/spawn handles `Task[T]`, combinators `race`,
+  `parallel`, `timeout`, timers/sleep with `needs { Clock }`, cancellation
+  tokens/checks, task-local-free structured APIs. All tasks join/cancel at
+  scope exit; no detached tasks in initial stdlib (`concurrency.md` §10.1).
+- `sync`/`tasks` APIs are thin, documented wrappers over runtime primitives
+  (`runtime.md` §12.4); semantics identical across VM/native; TSan tests
+  mandatory (`concurrency.md` §10.13).
 
-Example (doc-tested by `lore doc --check`/`lore test --docs`):
-`import sync; { MutexGuard g = mutex_guard(m); ... } mutex_lock(m);
-mutex_unlock(m);` demonstrates deterministic release. `sync` is independent
-of the bootstrap subset dual-stdlib trio (`io`/`testing`/`os`) and does not
-use `unchecked`.
+## §18.11 `testing` and `verify`
+
+- `testing`: test assertion helpers producing structured failure messages
+  (expected/actual with `view`/format, no hidden abort except test runner
+  failure), property-test hooks with deterministic seeded random tape and
+  automatic shrinking (`test "..." (seed: u64, mut r: Tape)` per
+  `plan/03-language.md` §4), model-checking hooks for finite-state systems,
+  benchmark helpers (`bench` timing harness).
+- `verify`: finite model-checking library (state spaces with bounded/exhaustive
+  exploration, invariant checks, counterexample traces), assumption/assertion
+  helpers usable inside contracts; integrates with `lang verify` obligations
+  (`contracts.md` §13).
+- Test-only visibility/provide helpers documented with modules/tests phases;
+  no test framework code may require network or nondeterministic scheduling.
+
+## §18.12 Optional and deferred modules
+
+- `net`: HTTP client/server and TLS via an audited library (planned; explicit
+  `needs { Net }` and capability-scoped APIs), async I/O integrated with
+  `tasks`; no hidden global network state.
+- `sql` and `ui` are optional/later modules per `plan/03-language.md` §6;
+  not part of the initial stdlib surface or feature matrix.
+- Module-level lints forbid `unchecked` without tested invariants and
+  document every public item (`§13.6`, `§18.1`). New stdlib modules/items
+  follow the design-review process with budget accounting, feature rows, doc
+  examples, and tests in the same change.

@@ -1,8 +1,0 @@
-// test: array fields are not C-compatible in repr(c) structs
-// expect-error: E0351
-@repr(c) struct Bufers {
-    i32[2] xs;
-}
-i32 main() {
-    return 0;
-}

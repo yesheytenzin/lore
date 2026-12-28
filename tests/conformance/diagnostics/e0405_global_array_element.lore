@@ -1,8 +1,0 @@
-// test: borrowing an element of a global fixed array is E0405
-// expect-error: E0405
-global ga: i64[2] = [1, 2];
-i64 rd(&i64 x) { return *x; }
-i32 main() {
-    print_i64(rd(&ga[0]));
-    return 0;
-}

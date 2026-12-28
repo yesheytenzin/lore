@@ -1,4 +1,0 @@
-// Support module for duplicate public declaration tests (not standalone).
-pub i32 shared_dup() {
-    return 1;
-}

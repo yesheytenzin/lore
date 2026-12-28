@@ -1,7 +1,0 @@
-// test: unchecked requires a non-empty proof/invariant annotation
-// expect-error: E0350
-i32 main() {
-    unchecked "" {
-        return 0;
-    }
-}

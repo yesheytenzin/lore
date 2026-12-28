@@ -1,8 +1,0 @@
-// bootstrap-expect-error: E0304
-// bootstrap-expect-span: 6:13
-// bootstrap-expect-message: type mismatch in initializer
-// test: bootstrap subset type error (not run; compiled with expect-error)
-i32 main() {
-    i32 x = "no";
-    return x;
-}

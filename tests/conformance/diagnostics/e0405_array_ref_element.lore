@@ -1,8 +1,0 @@
-// test: borrowing a reference element of a fixed array is E0405
-// expect-error: E0405
-i32 main() {
-    i32 x = 1;
-    &i32[2] a = [&x, &x];
-    &i32 p = &a[0];
-    return 0;
-}

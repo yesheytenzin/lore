@@ -1,286 +1,94 @@
-(* Lore M4 — normative EBNF grammar.
-   Version: 0.6.0-m5
-   Authority: this file is authoritative for syntax; spec/02-grammar.md
-   explains it and MUST agree with it. Terminal classes are defined in
-   spec/01-lexical.md.
+(* Lang grammar — skeleton, frozen in Phase 1.
+   Authoritative syntax; spec/02-grammar.md MUST agree with this file.
+   Not yet machine-validated against a parser (no parser in the scaffold). *)
 
-   Notation:
-     { X }  zero or more X        [ X ]  optional X
-     ,      concatenation         |      alternation
-     "..."  literal token/keyword
+file            = { import } , { item } ;
 
-   Lookahead: at most two tokens. At top level `import` starts an import_decl,
-   `struct` and `enum` start type declarations, `extern` starts an extern_decl,
-   `drop` starts a drop_decl, `const` starts a const_decl, `global` starts a
-   global_decl, `trait` starts a trait_decl, `impl` starts an impl_decl, and a
-   builtin type keyword, `&`, or `IDENT` starts a function declaration (or
-   prototype when the parameter list is followed by `;`). `@thread_local`
-   before `global` marks a per-thread scalar global (spec/06.14).
-   After a function's `)` or a while's `)` the clause keywords
-   `requires`/`ensures` or `invariant`/`decreases` start contract clauses
-   (all clauses precede the body/statement); after a `for` header `)` the
-   `invariant`/`decreases` keywords start loop clauses before the body. In a
-   block item position a builtin type keyword, `fn` (function type), a reference
-   type declaration shape `& [mut] TYPE IDENT "="`, `* [mut] TYPE IDENT "="`,
-   `& [mut] [TYPE] IDENT "="`, or `IDENT IDENT` starts local_decl; `IDENT "="`
-   and lvalue assignments start assign_stmt; `IDENT ":"` starts a labeled loop
-   (the label MUST be followed by `while`, `for`, `loop`, or `do`, otherwise
-   E0354); `defer` starts defer_stmt (valid only as a direct block item,
-   E0357 otherwise); other IDENT, `(` starts expr_stmt; `[`, `if`, `while`,
-   `for`, `loop`, `do`, `match`, `return`, `break`, `continue`, `;` select
-   their productions. In expression position
-   `IDENT "("` is a call, `IDENT "::"` is an enum variant constructor,
-   `IDENT "{"` is a struct literal, `IDENT "[" TYPE... "]"` followed by
-   `(`, `{`, or `::` supplies explicit generic type arguments (and `chan`,
-   `mutex`, or `atomic` followed by `[` TYPE... `]` names a payload handle
-   type), `async` starts an asynchronous spawn expression like `spawn`, `[` starts an
-   array literal, `spawn` starts a spawn_expr, `match "("` starts a
-   match_expr, `fn "("` starts a lambda_expr, and `$"` starts an
-   interpolated string literal (with nested
-   expressions lexed/parsed as ordinary expressions; see spec 01.7/01.12). In pattern position a bare `_` identifier is the wildcard
-   pattern, `true`/`false` are bool patterns, an integer literal or `-`
-   integer literal is an integer pattern, and `IDENT "::"` starts an enum
-   pattern. Local and constant declarations are not statements of their own:
-   they are block_items and are rejected as unbraced if/else/while/for bodies
-   (E0204).
-   `buf` is a predeclared type identifier and `Thread` is a predeclared handle
-   type identifier (neither is a keyword). `Option`/`Result` come from the
-   auto-imported prelude module (spec/modules.md §14). `type` also covers
-   slices `&[T]`/`&mut [T]`, raw pointers `*T`/`*mut T`, and `function_type`
-   `fn(T...) -> R`; the latter are accepted in `extern "C"`/exported
-   signatures, `@repr(c)` fields, local declarations, and static generic
-   `fn` parameters (spec/ffi.md §11, spec/03-types.md §03.22).
-   Limits (identifier length, literal size, nesting depth, parameter count,
-   file size, aggregate/field/variant/generic/array limits) are normative in
-   spec/01.9 and spec/02.6; they are not expressible in plain EBNF. *)
+import          = "import" , path , ";" ;
+path            = IDENT , { "::" , IDENT } ;
 
-program            = { import_decl | top_decl } , ? end of input (position per spec/01.2) ? ;
+item            = [ "pub" ] , ( fn_decl | struct_decl | enum_decl
+                | trait_decl | impl_decl | type_decl | const_decl
+                | global_decl | extern_decl | drop_decl | test_decl ) ;
 
-import_decl        = "import" , identifier , { "::" , identifier } , ";" ;
-top_decl           = [ "pub" ] , ( function_decl | extern_decl
-                   | struct_decl | enum_decl | drop_decl | const_decl
-                   | global_decl | trait_decl | impl_decl ) ;
-const_decl         = "const" , identifier , ":" , type , "=" , expression , ";" ;
-global_decl        = [ attribute ] , "global" , identifier , ":" , type , "=" , expression , ";" ;
-extern_decl        = "extern" , string_literal , type , identifier ,
-                     "(" , [ param_list ] , ")" , ( ";" | block ) ;
-attribute          = "@" , identifier , [ "(" , identifier , ")" ] ;
-struct_decl        = [ attribute ] , "struct" , identifier ,
-                     [ generic_params ] , "{" ,
-                     [ field_decl , { field_decl } ] , [ "," ] , "}" ;
-drop_decl          = "drop" , [ generic_params ] , identifier ,
-                     [ type_args ] , block ;
-field_decl         = [ "pub" ] , type , identifier , ";" ;
-enum_decl          = "enum" , identifier , [ generic_params ] , "{" ,
-                     variant_decl , { "," , variant_decl } , [ "," ] , "}" ;
-variant_decl       = identifier ,
-                     [ "(" , type , { "," , type } , ")" ] ;
-trait_decl         = "trait" , identifier , [ generic_params ] ,
-                     [ ":" , bound_list ] , "{" , { trait_item } , "}" ;
-impl_decl          = "impl" , [ generic_params ] ,
-                     [ [ "!" ] , identifier , [ type_args ] , "for" ] , type ,
-                     "{" , { impl_item } , "}" ;
-trait_item         = assoc_type_decl | function_decl ;
-impl_item          = assoc_type_binding | function_decl ;
-assoc_type_decl    = "type" , identifier , ";" ;
-assoc_type_binding = "type" , identifier , "=" , type , ";" ;
-bound              = identifier , [ type_args ] ;
-bound_list         = bound , { "+" , bound } ;
+fn_decl         = "fn" , IDENT , [ generics ] , "(" , [ params ] , ")"
+                , [ "->" , type ] , [ needs_clause ] , [ contract ] , block ;
 
-generic_param      = identifier , [ "[" , "_" , { "," , "_" } , "]" ] ,
-                     [ ":" , bound_list ] ;
-generic_params     = "[" , generic_param , { "," , generic_param } , "]" ;
-type_args          = "[" , type , { "," , type } , [ "," ] , "]" ;
+generics        = "[" , generic_param , { "," , generic_param } , "]" ;
+generic_param   = IDENT , [ ":" , bound_list ] ;
+bound_list      = IDENT , { "+" , IDENT } ;
 
-function_decl      = [ attribute ] , type , identifier , [ generic_params ] , "(" ,
-                     [ param_list ] , ")" , { contract_clause } ,
-                     ( block | ";" ) ;
-contract_clause    = ( "requires" | "ensures" ) , expression , ";" ;
-param_list         = param , { "," , param } , [ "," ] ;
-param              = type , identifier ;
-type               = "&" , [ "mut" ] , "[" , type , "]"
-                   | "*" , [ "mut" ] , ( builtin_type | identifier ,
-                     [ type_args ] )
-                   | [ "&" , [ "mut" ] ] ,
-                     ( ( ( builtin_type | identifier ) , [ type_args ] ,
-                         [ "::" , identifier ] ,
-                         [ "[" , int_literal , "]" ] )
-                       | function_type ) ;
-function_type      = "fn" , "(" , [ type , { "," , type } ] , ")" ,
-                     "->" , type ;
-builtin_type       = "void" | "bool" | "i8" | "i32" | "i64" | "u8" | "u32" | "u64"
-                   | "f32" | "f64" | "str" | "chan" | "mutex" | "atomic" ;
+params          = param , { "," , param } ;
+param           = [ "mut" | "move" ] , IDENT , ":" , type ;
 
-block              = "{" , { block_item } , "}" ;
-block_item         = statement | local_decl | const_decl ;
-statement          = block
-                   | if_stmt
-                   | while_stmt
-                   | for_stmt
-                   | loop_stmt
-                   | do_stmt
-                   | match_stmt
-                   | unchecked_stmt
-                   | defer_stmt
-                   | goto_stmt
-                   | labeled_stmt
-                   | throw_stmt
-                   | try_stmt
-                   | scope_stmt
-                   | select_stmt
-                   | return_stmt
-                   | break_stmt
-                   | continue_stmt
-                   | assign_stmt
-                   | expr_stmt
-                   | empty_stmt ;
+needs_clause    = "needs" , "{" , [ path , { "," , path } ] , "}" ;
 
-local_decl         = type , identifier , "=" , expression , ";" ;
-if_stmt            = "if" , "(" , expression , ")" , statement ,
-                     [ "else" , statement ] ;
-loop_label         = identifier , ":" ;
-while_stmt         = [ loop_label ] , "while" , "(" , expression , ")" ,
-                     { loop_clause } , statement ;
-loop_clause        = ( "invariant" | "decreases" ) , expression , ";" ;
-for_stmt           = [ loop_label ] , "for" , "(" , ( local_decl | ";" ) ,
-                     expression , ";" ,
-                     [ ( lvalue , ( "=" | compound_op ) , expression )
-                     | expression ] , ")" , { loop_clause } , statement ;
-loop_stmt          = [ loop_label ] , "loop" , statement ;
-do_stmt            = [ loop_label ] , "do" , block , "while" , "(" ,
-                     expression , ")" , ";" ;
-match_stmt         = "match" , "(" , expression , ")" , "{" ,
-                     { match_arm } , "}" ;
-unchecked_stmt     = "unchecked" , string_literal , block ;
-defer_stmt         = "defer" , statement ;
-goto_stmt          = "goto" , identifier , ";" ;
-labeled_stmt       = identifier , ":" , statement ;
-throw_stmt         = "throw" , expression , ";" ;
-try_stmt           = "try" , block , "catch" , "(" , identifier , ")" ,
-                     block ;
-scope_stmt         = "scope" , block ;
-select_stmt        = "select" , "{" , { select_arm , [ "," ] } , "}" ;
-select_arm         = expression , "=>" , statement ;
-match_arm          = pattern , [ "if" , expression ] , "=>" , statement ;
-match_expr         = "match" , "(" , expression , ")" , "{" ,
-                     [ match_expr_arm , { "," , match_expr_arm } , [ "," ] ] , "}" ;
-match_expr_arm     = pattern , [ "if" , expression ] , "=>" , expression ;
-pattern            = "_" | bool_literal
-                   | identifier
-                   | identifier , "::" , identifier ,
-                     [ "(" , identifier , { "," , identifier } , ")" ]
-                   | [ "-" ] , int_literal ,
-                     [ ".." , [ "=" ] , [ "-" ] , int_literal ] ,
-                     { "|" , ( identifier
-                             | [ "-" ] , int_literal ,
-                               [ ".." , [ "=" ] , [ "-" ] , int_literal ] ) } ;
-return_stmt        = "return" , [ expression ] , ";" ;
-break_stmt         = "break" , [ identifier ] , ";" ;
-continue_stmt      = "continue" , [ identifier ] , ";" ;
-assign_stmt        = lvalue , ( "=" | compound_op ) , expression , ";" ;
-compound_op        = "+=" | "-=" | "*=" | "/=" | "%="
-                   | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
-lvalue             = identifier , { "." , identifier | "[" , expression , "]" }
-                   | "*" , unary_expr ;
-expr_stmt          = expression , ";" ;
-empty_stmt         = ";" ;
+contract        = { contract_clause } ;
+contract_clause = ( "requires" | "ensures" | "invariant" | "decreases" )
+                , expr ;
 
-expression         = or_expr ;
-or_expr            = and_expr , { "||" , and_expr } ;
-and_expr           = equality_expr , { "&&" , equality_expr } ;
-equality_expr      = relational_expr , { ( "==" | "!=" ) , relational_expr } ;
-relational_expr    = bit_or_expr , { ( "<" | "<=" | ">" | ">=" ) , bit_or_expr } ;
-bit_or_expr        = bit_xor_expr , { "|" , bit_xor_expr } ;
-bit_xor_expr       = bit_and_expr , { "^" , bit_and_expr } ;
-bit_and_expr       = shift_expr , { "&" , shift_expr } ;
-shift_expr         = additive_expr , { ( "<<" | ">>" ) , additive_expr } ;
-additive_expr      = multiplicative_expr , { ( "+" | "-" ) , multiplicative_expr } ;
-multiplicative_expr = cast_expr , { ( "*" | "/" | "%" ) , cast_expr } ;
-cast_expr          = unary_expr , { "as" , type } ;
-unary_expr         = "-" , unary_expr
-                   | "!" , unary_expr
-                   | "~" , unary_expr
-                   | "*" , unary_expr
-                   | "&" , [ "mut" ] , unary_expr
-                   | postfix_expr ;
-postfix_expr       = primary_expr ,
-                     { method_call | "." , identifier
-                     | "[" , ( expression , [ ".." , [ expression ] ]
-                             | ".." , [ expression ] ) , "]" | "?" } ;
-method_call        = "." , identifier , [ type_args ] ,
-                     "(" , [ argument_list ] , ")" ;
-primary_expr       = int_literal
-                   | float_literal
-                   | bool_literal
-                   | string_literal
-                   | array_literal
-                   | call_expr
-                   | variant_expr
-                   | struct_lit
-                   | spawn_expr
-                   | match_expr
-                   | lambda_expr
-                   | identifier
-                   | "(" , expression , ")" ;
-lambda_expr        = "fn" , "(" , [ param_list ] , ")" , "->" , type ,
-                     block ;
-array_literal      = "[" , [ [ expression , { "," , expression } , [ "," ] ]
-                       | expression , ";" , int_literal , [ "," ] ] , "]" ;
-call_expr          = identifier , [ type_args ] , "(" , [ argument_list ] , ")" ;
-variant_expr       = identifier , [ type_args ] , "::" , identifier ,
-                     [ "(" , [ argument_list ] , ")" ] ;
-spawn_expr         = ( "spawn" | "async" ) , identifier , "(" , [ argument_list ] , ")" ;
-struct_lit         = identifier , [ type_args ] , "{" ,
-                     [ field_init , { "," , field_init } , [ "," ] ] , "}" ;
-field_init         = identifier , ":" , expression ;
-argument_list      = expression , { "," , expression } , [ "," ] ;
+struct_decl     = "struct" , IDENT , [ generics ] , "{" , fields , "}" ;
+fields          = { field , [ "," ] } ;
+field           = IDENT , ":" , type ;
 
-(* ---------- lexical productions (defined normatively in spec/01) ---------- *)
+enum_decl       = "enum" , IDENT , [ generics ] , "{" , variants , "}" ;
+variants        = { IDENT , [ "(" , type_list , ")" ] , [ "," ] } ;
 
-identifier         = letter , { letter | digit } ;
-letter             = "A" .. "Z" | "a" .. "z" | "_" ;
-digit              = "0" .. "9" ;
+trait_decl      = "trait" , IDENT , [ generics ] , "{" , { trait_item } , "}" ;
+trait_item      = "fn" , IDENT , [ generics ] , "(" , [ params ] , ")"
+                , [ "->" , type ] , ";" ;
 
-int_literal        = "0" , ( "x" | "X" ) ,
-                       ( digit | "a" .. "f" | "A" .. "F" ) ,
-                       { [ "_" ] , ( digit | "a" .. "f" | "A" .. "F" ) }
-                   | digit , { [ "_" ] , digit } ;
-(* decimal or hexadecimal; underscores only between digits; value 0..2^64-1 *)
+impl_decl       = "impl" , [ generics ] , IDENT , "for" , type , "{" , { fn_decl } , "}" ;
+% note: "for" trait impl form is provisional; may use bracket syntax.
 
-float_literal      = digit , { [ "_" ] , digit } ,
-                     ( "." , digit , { [ "_" ] , digit }
-                       , [ ( "e" | "E" ) , [ "+" | "-" ] , digit ,
-                           { [ "_" ] , digit } ]
-                     | ( "e" | "E" ) , [ "+" | "-" ] , digit ,
-                       { [ "_" ] , digit } ) ;
-(* decimal only; at least a fractional digit or exponent; underscores only
-   between digits; resolved contextually to f32/f64 (spec 01.11) *)
+type_decl       = "type" , IDENT , "=" , type , [ "where" , expr ] , ";" ;
+const_decl      = "const" , IDENT , ":" , type , "=" , expr , ";" ;
+global_decl     = "global" , IDENT , ":" , type , "=" , expr , ";" ;
+extern_decl     = "extern" , STRING , "fn" , IDENT , "(" , [ params ] , ")"
+                , [ "->" , type ] , ";" ;
+drop_decl       = "drop" , type , block ;
+test_decl       = "test" , STRING , [ "(" , params , ")" ] , block ;
 
-bool_literal       = "true" | "false" ;
+type            = [ "view" , [ "mut" ] ] , base_type , { type_suffix } ;
+base_type       = IDENT | "void" | "bool" | "str"
+                | "i8" | "i16" | "i32" | "i64"
+                | "u8" | "u16" | "u32" | "u64"
+                | "isize" | "usize" | "f32" | "f64"
+                | "fn" , "(" , [ type_list ] , ")" , [ "->" , type ] ;
+type_suffix     = "[" , [ INT ] , "]" | "[" , type_list , "]" ;
 
-string_literal     = '"' , { string_char | escape } , '"'
-                   | '"""' , { ? any Unicode scalar value, tab, LF, or CR,
-                                 except the closing unescaped '"""', and
-                                 except other C0 controls 0x00..0x1F, 0x7F ? | escape } , '"""'
-                   | ? raw string: 'r' , { '#' } , '"' , verbatim bytes
-                       (no escapes; tab/LF/CR allowed) up to '"' followed by
-                       the same number of '#' ?
-                   | interpolated_string ;
-string_char        = ? any Unicode scalar value except '"', '\', LF, CR,
-                       and C0 control bytes 0x00..0x1F, 0x7F ?
-interpolated_string = '$' , '"' ,
-                      { ? interp_char: any Unicode scalar value except '"', '\', '{', '}', LF, CR, and C0 control bytes 0x00..0x1F, 0x7F ?
-                      | escape | "{{" | "}}" | interpolation } , '"' ;
-interpolation      = "{" , expression , [ ":" , format_spec ] , "}" ;
-format_spec        = [ "<" | ">" | "^" ] , [ "+" | "-" ] , [ "0" ] ,
-                     [ digit , { digit } ] ,
-                     [ "." , digit , { digit } ] ,
-                     [ "s" | "d" | "x" | "X" | "o" | "b"
-                     | "f" | "e" | "E" | "g" | "G" ] ;
-escape             = "\\" , ( "n" | "t" | "r" | "\\" | "\"" | "0"
-                           | "x" , ( digit | "a" .. "f" | "A" .. "F" )
-                                 , ( digit | "a" .. "f" | "A" .. "F" ) ) ;
+type_list       = type , { "," , type } ;
 
-whitespace         = " " | "\t" | "\r" | "\n" ;
-line_comment       = "//" , { ? any byte except LF ? } ;
-block_comment      = "/*" , { ? any bytes, non-nested, until first "*/" ? } , "*/" ;
+block           = "{" , { statement } , "}" ;
+
+statement       = decl_stmt | expr_stmt | if_stmt | match_stmt
+                | while_stmt | for_stmt | loop_stmt | return_stmt
+                | break_stmt | continue_stmt | defer_stmt ;
+
+decl_stmt       = type , IDENT , [ "=" , expr ] , ";" ;
+expr_stmt       = expr , ";" ;
+return_stmt     = "return" , [ expr ] , ";" ;
+break_stmt      = "break" , [ IDENT ] , ";" ;
+continue_stmt   = "continue" , [ IDENT ] , ";" ;
+defer_stmt      = ( "defer" | "errdefer" ) , block ;
+
+if_stmt         = "if" , expr , block , [ "else" , ( if_stmt | block ) ] ;
+while_stmt      = "while" , expr , block ;
+for_stmt        = "for" , IDENT , "in" , expr , block ;
+loop_stmt       = "loop" , block ;
+match_stmt      = "match" , expr , "{" , { match_arm } , "}" ;
+match_arm       = pattern , [ "if" , expr ] , "=>" , ( block | expr ) , [ "," ] ;
+pattern         = "_" | IDENT | path | literal ;
+
+expr            = unary , { binary_op , unary } ;
+unary           = [ unary_op ] , postfix ;
+postfix         = primary , { call_args | index | "." , IDENT } ;
+call_args       = "(" , [ expr , { "," , expr } ] , ")" ;
+index           = "[" , expr , "]" ;
+primary         = INT | FLOAT | STRING | "true" | "false" | IDENT
+                | path | "(" , expr , ")" | "{" , expr , "}" | block ;
+
+binary_op       = "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^"
+                | "<<" | ">>" | "==" | "!=" | "<" | "<=" | ">" | ">="
+                | "&&" | "||" | "=" ;
+unary_op        = "-" | "!" | "~" | "&" | "&" , "mut" | "*" ;

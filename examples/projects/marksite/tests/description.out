@@ -1,2 +1,0 @@
-problem: tests/broken/description.txt:2: expected a new .md file but found `not-a-page.txt`
-problem: tests/broken/description.txt:4: expected a new .md file but found `index.md`

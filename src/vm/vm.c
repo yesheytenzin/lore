@@ -1,6073 +1,3361 @@
-#include "vm/vm.h"
+#include "vm.h"
+
+#include "frontend/frontend.h"
 
 #include <errno.h>
-#include <pthread.h>
-#include <stdatomic.h>
 #include <inttypes.h>
-#include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
-#include <pthread.h>
+/* ------------------------------------------------------------------ */
+/* Values                                                              */
+/* ------------------------------------------------------------------ */
 
-#include "common/io.h"
-#include "common/util.h"
-#include "ir/builtins.h"
-#include "runtime/rt.h"
-#include "sema/sema.h"
-
-#define VM_MAX_CALL_DEPTH 1024u
-#define VM_INITIAL_STACK 256u
+typedef enum VKind {
+  VK_UNIT = 0,
+  VK_BOOL,
+  VK_I8,
+  VK_I16,
+  VK_I32,
+  VK_I64,
+  VK_ISIZE,
+  VK_U8,
+  VK_U16,
+  VK_U32,
+  VK_U64,
+  VK_USIZE,
+  VK_F32,
+  VK_F64,
+  VK_INT_ANY, /* unsuffixed integer literal, signed 64-bit payload */
+  VK_STR,
+  VK_ARRAY,
+  VK_STRUCT,
+  VK_ENUM
+} VKind;
 
 typedef struct Value Value;
-typedef struct Agg Agg;
-typedef struct VmBuf VmBuf;
-typedef struct VmBufShadow VmBufShadow;
-typedef struct VmSliceBuf VmSliceBuf;
-typedef struct VmClosure VmClosure;
-
-enum {
-    VM_BUF_VALUES = 0,
-    VM_BUF_U8 = 1,
-    VM_BUF_I8 = 2
-};
-
-/* Compact u8/i8 buffers store one byte per element plus a written bit per
- * element (1/8 byte). The capacity stays a uint32_t, but leaves 7 slots of
- * headroom below UINT32_MAX so `(size_t)cap + 7` cannot wrap a 32-bit size_t
- * when rounding the bitset up to whole bytes. This is intentionally much
- * larger than Value[] storage's UINT32_MAX / sizeof(Value) element limit;
- * compact buffers can exceed that until a promotion needs Value[] and traps
- * R0013. */
-#define VM_BUF_COMPACT_MAX_CAP (UINT32_MAX - 7u)
-
-struct VmBuf {
-    Value *items;
-    uint8_t *bytes;   /* compact u8/i8 payload when elem_kind != VM_BUF_VALUES */
-    uint8_t *written; /* compact-element written bitset */
-    uint32_t cap;
-    uint8_t elem_kind;
-    VmBufShadow *shadows; /* per-index cells for shared refs to compact slots */
-    bool shared; /* on vm_shared_bufs: may outlive the thread that made it */
-    VmBuf *next;
-    VmBuf *spare; /* next released handle of this thread */
-};
-
-struct VmSliceBuf {
-    Value *items;
-    VmSliceBuf *next;
-};
-
 struct Value {
-    TypeId type;
-    union {
-        int8_t i8;
-        int32_t i32;
-        int64_t i64;
-        uint8_t u8;
-        uint32_t u32;
-        uint64_t u64;
-        float f32;
-        double f64;
-        bool b;
-        struct {
-            const uint8_t *data;
-            uint32_t len;
-        } str;
-        Agg *agg;
-        Value *ref;
-        struct {
-            Value *items;
-            uint64_t len;
-        } slice;
-        struct {
-            Value *base;
-            int64_t index;
-            void *raw_base;
-        } ptr;
-        RtChan *chan;
-        RtMutex *mutex;
-        RtAtomic *atomic;
-        RtThread *thread;
-        VmBuf *vbuf;
-        uint32_t fn_idx;
-        VmClosure *fn;
-    } v;
+  VKind kind;
+  union {
+    int b;
+    uint64_t u; /* bit pattern; signed values are sign-extended in u */
+    double f;
+    struct {
+      const char *data;
+      size_t len;
+    } str;
+    struct {
+      Value *elems;
+      size_t len;
+      VKind elem_kind;
+      const LangType *elem_type;
+    } arr;
+    struct {
+      const LangItem *decl;
+      Value *fields;
+    } st;
+    struct {
+      const LangItem *decl;
+      int tag;
+      Value *payload;
+      size_t npayload;
+    } en;
+  } as;
 };
 
-struct VmBufShadow {
-    uint32_t idx;
-    Value val;
-    VmBufShadow *next;
-};
+typedef struct Binding {
+  const char *name;
+  Value val;
+  const LangType *decl_type;
+  struct Binding *next;
+} Binding;
 
-struct VmClosure {
-    uint32_t func_idx;
-    uint32_t nenv;
-    Value *env;
-};
+typedef struct LangVm {
+  LangModule *mod;
+  const char *path;
+  const char *src;
+  size_t src_len;
+  FILE *out;
+  FILE *err;
+  int capture;
+  char *cap_buf;
+  size_t cap_len;
+  size_t cap_cap;
+  Binding *env;
+  const char *fn_name;
+  const LangItem *cur_fn;
+  unsigned depth;
+  unsigned max_depth;
+  uint64_t steps;
+  uint64_t max_steps;
+  int aborted;
+  int result; /* 0 ok, 1 error, 101 trap */
+  int pending_flow; /* Flow returned from a block expression */
+  Value ret_val;
+  void **allocs;
+  size_t n_allocs;
+  size_t cap_allocs;
+} LangVm;
 
-struct Agg {
-    Agg *next;
-    Agg *gnext;
-    bool shared;
-    TypeId type_id;
-    uint32_t tag;
-    uint32_t nfields;
-    Value fields[];
-};
+typedef enum Flow {
+  FLOW_NORMAL = 0,
+  FLOW_RETURN = 1,
+  FLOW_BREAK = 2,
+  FLOW_CONTINUE = 3,
+  FLOW_ABORT = 4
+} Flow;
 
-typedef struct Frame {
-    uint32_t func_idx;
-    uint32_t pc;
-    size_t base;
-    Value *locals;
-    uint32_t local_count;
-} Frame;
+#define EVAL_OK 0
+#define EVAL_ABORT (-1)
+#define EVAL_FLOW 1
 
-typedef struct VmModuleRef {
-    atomic_uint refs;
-    BcModule mod;
-    Value *global_vals;
-    Agg *global_aggs;
-    pthread_mutex_t global_lock;
-    bool global_lock_init;
-} VmModuleRef;
+static Flow take_pending(LangVm *vm);
 
-typedef struct VmState {
-    const BcModule *mod;
-    VmModuleRef *mod_ref;
-    const char *source_path;
-    uint32_t cur_pc;
-    Value *stack;
-    size_t sp;
-    size_t stack_cap;
-    Frame *frames;
-    size_t depth;
-    Agg *aggs;
-    VmBuf *bufs;
-    VmBuf *spare_bufs;
-    VmSliceBuf *slices;
-    Value *tls_vals;
-    bool thread_entry;
-} VmState;
+static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
+                     Value *out);
+static Flow exec_block(LangVm *vm, const LangBlock *blk);
+static Flow exec_stmt(LangVm *vm, const LangStmt *st);
+static int vm_coerce(LangVm *vm, Value *v, const LangType *t, LangSpan span);
+static int value_copy(LangVm *vm, const Value *src, Value *dst);
 
-const char *vm_trap_line(TrapCode trap) {
-    switch (trap) {
-    case VM_TRAP_R0000:
-        return "runtime error[R0000]: internal VM error";
-    case VM_TRAP_R0001_DIV:
-        return "runtime error[R0001]: division by zero";
-    case VM_TRAP_R0001_MOD:
-        return "runtime error[R0001]: modulo by zero";
-    case VM_TRAP_R0002:
-        return "runtime error[R0002]: integer overflow";
-    case VM_TRAP_R0003:
-        return "runtime error[R0003]: call depth limit exceeded";
-    case VM_TRAP_R0004:
-        return "runtime error[R0004]: thread creation failed";
-    case VM_TRAP_R0005:
-        return "runtime error[R0005]: external call unavailable in VM";
-    case VM_TRAP_R0006:
-        return "runtime error[R0006]: precondition failed";
-    case VM_TRAP_R0007:
-        return "runtime error[R0007]: postcondition failed";
-    case VM_TRAP_R0008:
-        return "runtime error[R0008]: loop invariant failed";
-    case VM_TRAP_R0009:
-        return "runtime error[R0009]: decreases violation";
-    case VM_TRAP_R0010:
-        return "runtime error[R0010]: array index out of bounds";
-    case VM_TRAP_R0011:
-        return "runtime error[R0011]: string index out of bounds";
-    case VM_TRAP_R0012:
-        return "runtime error[R0012]: assertion failed";
-    case VM_TRAP_R0013:
-        return "runtime error[R0013]: allocation failed";
-    case VM_TRAP_R0014:
-        return "runtime error[R0014]: null pointer dereference";
-    case VM_TRAP_R0015:
-        return "runtime error[R0015]: uncaught exception";
-    case VM_TRAP_NONE:
+static Flow take_pending(LangVm *vm) {
+  Flow f = (Flow)vm->pending_flow;
+  vm->pending_flow = (int)FLOW_NORMAL;
+  return f;
+}
+
+static Value unit_value(void) {
+  Value v;
+  memset(&v, 0, sizeof(v));
+  v.kind = VK_UNIT;
+  return v;
+}
+
+static Value bool_value(int b) {
+  Value v;
+  memset(&v, 0, sizeof(v));
+  v.kind = VK_BOOL;
+  v.as.b = b ? 1 : 0;
+  return v;
+}
+
+static Value int_signed_value(VKind k, int64_t x) {
+  Value v;
+  memset(&v, 0, sizeof(v));
+  v.kind = k;
+  v.as.u = (uint64_t)x;
+  return v;
+}
+
+static Value int_unsigned_value(VKind k, uint64_t x) {
+  Value v;
+  memset(&v, 0, sizeof(v));
+  v.kind = k;
+  v.as.u = x;
+  return v;
+}
+
+static const char *vkind_name(VKind k) {
+  switch (k) {
+    case VK_UNIT:
+      return "void";
+    case VK_BOOL:
+      return "bool";
+    case VK_I8:
+      return "i8";
+    case VK_I16:
+      return "i16";
+    case VK_I32:
+      return "i32";
+    case VK_I64:
+      return "i64";
+    case VK_ISIZE:
+      return "isize";
+    case VK_U8:
+      return "u8";
+    case VK_U16:
+      return "u16";
+    case VK_U32:
+      return "u32";
+    case VK_U64:
+      return "u64";
+    case VK_USIZE:
+      return "usize";
+    case VK_F32:
+      return "f32";
+    case VK_F64:
+      return "f64";
+    case VK_INT_ANY:
+      return "integer literal";
+    case VK_STR:
+      return "str";
+    case VK_ARRAY:
+      return "array";
+    case VK_STRUCT:
+      return "struct";
+    case VK_ENUM:
+      return "enum";
+  }
+  return "value";
+}
+
+static int vk_is_signed_int(VKind k) {
+  return k == VK_I8 || k == VK_I16 || k == VK_I32 || k == VK_I64 ||
+         k == VK_ISIZE || k == VK_INT_ANY;
+}
+
+static int vk_is_unsigned_int(VKind k) {
+  return k == VK_U8 || k == VK_U16 || k == VK_U32 || k == VK_U64 ||
+         k == VK_USIZE;
+}
+
+static int vk_is_int(VKind k) {
+  return vk_is_signed_int(k) || vk_is_unsigned_int(k);
+}
+
+static unsigned vk_int_bits(VKind k) {
+  switch (k) {
+    case VK_I8:
+    case VK_U8:
+      return 8;
+    case VK_I16:
+    case VK_U16:
+      return 16;
+    case VK_I32:
+    case VK_U32:
+      return 32;
+    case VK_I64:
+    case VK_U64:
+    case VK_ISIZE:
+    case VK_USIZE:
+    case VK_INT_ANY:
+      return 64;
     default:
-        return "";
-    }
+      return 0;
+  }
 }
 
-static void vm_module_release(VmModuleRef *ref) {
-    if (ref == NULL) {
-        return;
+static unsigned vk_int_bits_checked(VKind k) {
+  unsigned b = vk_int_bits(k);
+  return b == 0 ? 32u : b;
+}
+
+static uint64_t width_mask(VKind k) {
+  unsigned bits = vk_int_bits_checked(k);
+  if (bits >= 64u) {
+    return UINT64_MAX;
+  }
+  return (1ULL << bits) - 1ULL;
+}
+
+static int signed_range_ok(VKind k, int64_t v) {
+  unsigned bits = vk_int_bits_checked(k);
+  if (bits >= 64u) {
+    return 1;
+  }
+  int64_t min = -(int64_t)(1ULL << (bits - 1u));
+  int64_t max = (int64_t)((1ULL << (bits - 1u)) - 1ULL);
+  return v >= min && v <= max;
+}
+
+static int unsigned_range_ok(VKind k, uint64_t v) {
+  unsigned bits = vk_int_bits_checked(k);
+  if (bits >= 64u) {
+    return 1;
+  }
+  return v <= ((1ULL << bits) - 1ULL);
+}
+
+static int64_t int_min_of(VKind k) {
+  unsigned bits = vk_int_bits_checked(k);
+  if (bits >= 64u) {
+    return INT64_MIN;
+  }
+  return -(int64_t)(1ULL << (bits - 1u));
+}
+
+/* Build an integer value of kind k from a raw bit pattern. */
+static Value int_from_bits(VKind k, uint64_t bits) {
+  bits &= width_mask(k);
+  if (vk_is_signed_int(k) && k != VK_INT_ANY) {
+    unsigned b = vk_int_bits_checked(k);
+    if (b < 64u && (bits & (1ULL << (b - 1u))) != 0) {
+      bits |= ~width_mask(k);
     }
-    if (atomic_fetch_sub(&ref->refs, 1u) == 1u) {
-        Agg *ag = ref->global_aggs;
-        bc_module_destroy(&ref->mod);
-        free(ref->global_vals);
-        while (ag != NULL) {
-            Agg *next = ag->next;
-            free(ag);
-            ag = next;
+    return int_signed_value(k, (int64_t)bits);
+  }
+  if (k == VK_INT_ANY) {
+    return int_signed_value(k, (int64_t)bits);
+  }
+  return int_unsigned_value(k, bits);
+}
+
+/* ------------------------------------------------------------------ */
+/* Diagnostics, traps, allocation                                      */
+/* ------------------------------------------------------------------ */
+
+static void vm_error(LangVm *vm, const char *code, LangSpan span,
+                     const char *fmt, ...) {
+  if (vm->aborted) {
+    return;
+  }
+  vm->aborted = 1;
+  vm->result = 1;
+  char msg[256];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  if (n < 0) {
+    msg[0] = '\0';
+  } else if ((size_t)n >= sizeof(msg)) {
+    msg[sizeof(msg) - 1u] = '\0';
+  }
+  if (span.line == 0) {
+    span.line = 1;
+  }
+  if (span.column == 0) {
+    span.column = 1;
+  }
+  fprintf(vm->err, "%s:%u:%u: error: %s [%s]\n", vm->path, span.line,
+          span.column, msg, code);
+  fflush(vm->err);
+}
+
+static void vm_trap(LangVm *vm, const char *code, const char *msg,
+                    LangSpan span) {
+  if (vm->aborted) {
+    return;
+  }
+  vm->aborted = 1;
+  vm->result = 101;
+  if (span.line == 0) {
+    span.line = 1;
+  }
+  if (span.column == 0) {
+    span.column = 1;
+  }
+  fprintf(vm->err, "trap: %s %s at %s:%u:%u in %s\n", code, msg, vm->path,
+          span.line, span.column, vm->fn_name != NULL ? vm->fn_name : "main");
+  fflush(vm->err);
+}
+
+static void vm_oom(LangVm *vm) {
+  if (vm->aborted) {
+    return;
+  }
+  vm->aborted = 1;
+  vm->result = 1;
+  fprintf(vm->err, "%s:1:1: error: out of memory [E0001]\n", vm->path);
+  fflush(vm->err);
+}
+
+static void *vm_alloc(LangVm *vm, size_t size) {
+  if (size == 0) {
+    size = 1;
+  }
+  void *p = malloc(size);
+  if (p == NULL) {
+    vm_oom(vm);
+    return NULL;
+  }
+  if (vm->n_allocs == vm->cap_allocs) {
+    size_t nc = vm->cap_allocs == 0 ? 64u : vm->cap_allocs * 2u;
+    if (nc > SIZE_MAX / sizeof(void *)) {
+      free(p);
+      vm_oom(vm);
+      return NULL;
+    }
+    void **grown = (void **)realloc(vm->allocs, nc * sizeof(void *));
+    if (grown == NULL) {
+      free(p);
+      vm_oom(vm);
+      return NULL;
+    }
+    vm->allocs = grown;
+    vm->cap_allocs = nc;
+  }
+  vm->allocs[vm->n_allocs++] = p;
+  return p;
+}
+
+static int vm_step(LangVm *vm, LangSpan span) {
+  if (vm->aborted) {
+    return -1;
+  }
+  vm->steps++;
+  if (vm->steps > vm->max_steps) {
+    vm_error(vm, "E0001", span, "execution step limit exceeded (%" PRIu64 ")",
+             vm->max_steps);
+    return -1;
+  }
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Environment                                                         */
+/* ------------------------------------------------------------------ */
+
+static Binding *env_find(LangVm *vm, const char *name) {
+  Binding *b = vm->env;
+  while (b != NULL) {
+    if (b->name != NULL && strcmp(b->name, name) == 0) {
+      return b;
+    }
+    b = b->next;
+  }
+  return NULL;
+}
+
+static int env_push(LangVm *vm, const char *name, Value val,
+                    const LangType *decl_type) {
+  Binding *b = (Binding *)malloc(sizeof(Binding));
+  if (b == NULL) {
+    vm_oom(vm);
+    return -1;
+  }
+  b->name = name;
+  b->val = val;
+  b->decl_type = decl_type;
+  b->next = vm->env;
+  vm->env = b;
+  return 0;
+}
+
+static void env_pop(LangVm *vm, Binding *marker) {
+  while (vm->env != marker) {
+    Binding *b = vm->env;
+    if (b == NULL) {
+      break;
+    }
+    vm->env = b->next;
+    free(b);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Value copying, coercion helpers                                     */
+/* ------------------------------------------------------------------ */
+
+static int value_copy(LangVm *vm, const Value *src, Value *dst) {
+  *dst = *src;
+  if (src->kind == VK_ARRAY) {
+    dst->as.arr.elems = NULL;
+    if (src->as.arr.len > 0) {
+      if (src->as.arr.len > SIZE_MAX / sizeof(Value)) {
+        vm_oom(vm);
+        return -1;
+      }
+      Value *ne = (Value *)vm_alloc(vm, src->as.arr.len * sizeof(Value));
+      if (ne == NULL) {
+        return -1;
+      }
+      for (size_t i = 0; i < src->as.arr.len; i++) {
+        if (value_copy(vm, &src->as.arr.elems[i], &ne[i]) != 0) {
+          return -1;
         }
-        if (ref->global_lock_init) {
-            pthread_mutex_destroy(&ref->global_lock);
+      }
+      dst->as.arr.elems = ne;
+    }
+  } else if (src->kind == VK_STRUCT) {
+    dst->as.st.fields = NULL;
+    const LangItem *decl = src->as.st.decl;
+    size_t nf = decl != NULL ? decl->as.struct_decl.n_fields : 0;
+    if (nf > 0) {
+      if (nf > SIZE_MAX / sizeof(Value)) {
+        vm_oom(vm);
+        return -1;
+      }
+      Value *nfr = (Value *)vm_alloc(vm, nf * sizeof(Value));
+      if (nfr == NULL) {
+        return -1;
+      }
+      for (size_t i = 0; i < nf; i++) {
+        if (value_copy(vm, &src->as.st.fields[i], &nfr[i]) != 0) {
+          return -1;
         }
-        free(ref);
+      }
+      dst->as.st.fields = nfr;
     }
-}
-
-static VmModuleRef *vm_module_retain(VmModuleRef *ref) {
-    atomic_fetch_add(&ref->refs, 1u);
-    return ref;
-}
-
-static VmModuleRef *vm_module_clone(const BcModule *src, TrapCode *trap) {
-    VmModuleRef *ref;
-    BcBuffer buf;
-    const char *err = NULL;
-    memset(&buf, 0, sizeof(buf));
-    ref = (VmModuleRef *)calloc(1, sizeof(VmModuleRef));
-    if (ref == NULL) {
-        *trap = VM_TRAP_R0000;
-        return NULL;
-    }
-    atomic_init(&ref->refs, 1u);
-    bc_module_init(&ref->mod);
-    if (!bc_encode(src, &buf, &err) ||
-        !bc_decode(buf.data, buf.len, &ref->mod, &err)) {
-        bc_buffer_free(&buf);
-        bc_module_destroy(&ref->mod);
-        free(ref);
-        *trap = VM_TRAP_R0000;
-        return NULL;
-    }
-    bc_buffer_free(&buf);
-    if (pthread_mutex_init(&ref->global_lock, NULL) != 0) {
-        bc_module_destroy(&ref->mod);
-        free(ref);
-        *trap = VM_TRAP_R0000;
-        return NULL;
-    }
-    ref->global_lock_init = true;
-    if (ref->mod.nglobals > 0) {
-        uint32_t gi;
-        ref->global_vals = (Value *)calloc((size_t)ref->mod.nglobals,
-                                            sizeof(Value));
-        if (ref->global_vals == NULL) {
-            vm_module_release(ref);
-            *trap = VM_TRAP_R0000;
-            return NULL;
+  } else if (src->kind == VK_ENUM) {
+    dst->as.en.payload = NULL;
+    if (src->as.en.npayload > 0) {
+      if (src->as.en.npayload > SIZE_MAX / sizeof(Value)) {
+        vm_oom(vm);
+        return -1;
+      }
+      Value *np =
+          (Value *)vm_alloc(vm, src->as.en.npayload * sizeof(Value));
+      if (np == NULL) {
+        return -1;
+      }
+      for (size_t i = 0; i < src->as.en.npayload; i++) {
+        if (value_copy(vm, &src->as.en.payload[i], &np[i]) != 0) {
+          return -1;
         }
-        for (gi = 0; gi < ref->mod.nglobals; gi++) {
-            const BcGlobal *g = &ref->mod.globals[gi];
-            Value *v = &ref->global_vals[gi];
-            TypeKind gk = (g->type < ref->mod.ntypes)
-                              ? (TypeKind)ref->mod.types[g->type].kind
-                              : TY_VOID;
-            v->type = g->type;
-            if ((g->flags & BC_GLOBAL_STATIC) != 0) {
-                uint64_t bits = g->init_bits;
-                switch (gk) {
-                case TY_BOOL: v->v.b = bits != 0; break;
-                case TY_I8: v->v.i8 = (int8_t)(uint8_t)bits; break;
-                case TY_I32: v->v.i32 = (int32_t)(uint32_t)bits; break;
-                case TY_I64: {
-                    int64_t x;
-                    memcpy(&x, &bits, sizeof(x));
-                    v->v.i64 = x;
-                    break;
-                }
-                case TY_U8: v->v.u8 = (uint8_t)bits; break;
-                case TY_U32: v->v.u32 = (uint32_t)bits; break;
-                case TY_U64: v->v.u64 = bits; break;
-                default: break;
-                }
-            }
+      }
+      dst->as.en.payload = np;
+    }
+  }
+  return 0;
+}
+
+static const LangItem *find_item(LangVm *vm, const char *name,
+                                 LangItemKind kind) {
+  if (name == NULL || vm->mod == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < vm->mod->n_items; i++) {
+    const LangItem *it = vm->mod->items[i];
+    if (it == NULL) {
+      continue;
+    }
+    if (it->kind != kind || it->name == NULL) {
+      continue;
+    }
+    if (strcmp(it->name, name) == 0) {
+      return it;
+    }
+  }
+  return NULL;
+}
+
+static const LangItem *find_item_any(LangVm *vm, const char *name) {
+  if (name == NULL || vm->mod == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < vm->mod->n_items; i++) {
+    const LangItem *it = vm->mod->items[i];
+    if (it == NULL || it->name == NULL) {
+      continue;
+    }
+    if (strcmp(it->name, name) == 0) {
+      return it;
+    }
+  }
+  return NULL;
+}
+
+static const LangType *resolve_type(LangVm *vm, const LangType *t) {
+  for (int d = 0; d < 16 && t != NULL; d++) {
+    if (t->kind != LANG_TYPE_NAMED) {
+      return t;
+    }
+    if (t->path.count == 0) {
+      return t;
+    }
+    const char *name = t->path.parts[t->path.count - 1u];
+    const LangItem *it = find_item_any(vm, name);
+    if (it == NULL) {
+      return t;
+    }
+    if (it->kind == LANG_ITEM_TYPE && it->as.type_decl.type != NULL) {
+      t = it->as.type_decl.type;
+      continue;
+    }
+    return t;
+  }
+  return t;
+}
+
+static int langtype_to_vkind(const LangType *t, VKind *out) {
+  switch (t->kind) {
+    case LANG_TYPE_VOID:
+      *out = VK_UNIT;
+      return 1;
+    case LANG_TYPE_BOOL:
+      *out = VK_BOOL;
+      return 1;
+    case LANG_TYPE_I8:
+      *out = VK_I8;
+      return 1;
+    case LANG_TYPE_I16:
+      *out = VK_I16;
+      return 1;
+    case LANG_TYPE_I32:
+      *out = VK_I32;
+      return 1;
+    case LANG_TYPE_I64:
+      *out = VK_I64;
+      return 1;
+    case LANG_TYPE_ISIZE:
+      *out = VK_ISIZE;
+      return 1;
+    case LANG_TYPE_U8:
+      *out = VK_U8;
+      return 1;
+    case LANG_TYPE_U16:
+      *out = VK_U16;
+      return 1;
+    case LANG_TYPE_U32:
+      *out = VK_U32;
+      return 1;
+    case LANG_TYPE_U64:
+      *out = VK_U64;
+      return 1;
+    case LANG_TYPE_USIZE:
+      *out = VK_USIZE;
+      return 1;
+    case LANG_TYPE_F32:
+      *out = VK_F32;
+      return 1;
+    case LANG_TYPE_F64:
+      *out = VK_F64;
+      return 1;
+    case LANG_TYPE_STR:
+      *out = VK_STR;
+      return 1;
+    case LANG_TYPE_ARRAY:
+      *out = VK_ARRAY;
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+static int expect_int_kind(LangVm *vm, const LangType *expect, VKind *out) {
+  if (expect == NULL) {
+    return 0;
+  }
+  const LangType *t = resolve_type(vm, expect);
+  if (t == NULL) {
+    return 0;
+  }
+  VKind k;
+  if (!langtype_to_vkind(t, &k)) {
+    return 0;
+  }
+  if (vk_is_int(k)) {
+    *out = k;
+    return 1;
+  }
+  return 0;
+}
+
+static int expect_float_kind(LangVm *vm, const LangType *expect, VKind *out) {
+  if (expect == NULL) {
+    return 0;
+  }
+  const LangType *t = resolve_type(vm, expect);
+  if (t == NULL) {
+    return 0;
+  }
+  if (t->kind == LANG_TYPE_F32) {
+    *out = VK_F32;
+    return 1;
+  }
+  if (t->kind == LANG_TYPE_F64) {
+    *out = VK_F64;
+    return 1;
+  }
+  return 0;
+}
+
+static const char *path_last(const LangNamePath *p) {
+  if (p == NULL || p->count == 0 || p->parts == NULL) {
+    return "";
+  }
+  return p->parts[p->count - 1u] != NULL ? p->parts[p->count - 1u] : "";
+}
+
+static int vm_coerce(LangVm *vm, Value *v, const LangType *raw_t,
+                     LangSpan span) {
+  const LangType *t = resolve_type(vm, raw_t);
+  if (t == NULL) {
+    return 0;
+  }
+  switch (t->kind) {
+    case LANG_TYPE_VOID:
+      if (v->kind == VK_UNIT) {
+        return 0;
+      }
+      break;
+    case LANG_TYPE_BOOL:
+      if (v->kind == VK_BOOL) {
+        return 0;
+      }
+      break;
+    case LANG_TYPE_I8:
+    case LANG_TYPE_I16:
+    case LANG_TYPE_I32:
+    case LANG_TYPE_I64:
+    case LANG_TYPE_ISIZE:
+    case LANG_TYPE_U8:
+    case LANG_TYPE_U16:
+    case LANG_TYPE_U32:
+    case LANG_TYPE_U64:
+    case LANG_TYPE_USIZE: {
+      VKind tk = VK_I32;
+      (void)langtype_to_vkind(t, &tk);
+      if (v->kind == tk) {
+        return 0;
+      }
+      if (v->kind == VK_INT_ANY) {
+        if (vk_is_signed_int(tk)) {
+          int64_t sv = (int64_t)v->as.u;
+          if (signed_range_ok(tk, sv)) {
+            v->kind = tk;
+            v->as.u = (uint64_t)sv;
+            return 0;
+          }
+        } else {
+          int64_t sv = (int64_t)v->as.u;
+          if (sv >= 0 && unsigned_range_ok(tk, (uint64_t)sv)) {
+            v->kind = tk;
+            v->as.u = (uint64_t)sv;
+            return 0;
+          }
         }
+        vm_error(vm, "E0001", span, "integer literal out of range for %s",
+                 vkind_name(tk));
+        return -1;
+      }
+      break;
     }
-    return ref;
-}
-
-static const BcTypeDef *vm_type(const BcModule *mod, TypeId id) {
-    if ((size_t)id >= (size_t)mod->ntypes) {
-        return NULL;
-    }
-    return &mod->types[id];
-}
-
-static TypeKind vm_kind(const BcModule *mod, TypeId id) {
-    const BcTypeDef *td = vm_type(mod, id);
-    if (td == NULL) {
-        return TY_VOID;
-    }
-    return (TypeKind)td->kind;
-}
-
-static Value make_i8(int8_t v) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_I8;
-    out.v.i8 = v;
-    return out;
-}
-
-static Value make_u8(uint8_t v) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_U8;
-    out.v.u8 = v;
-    return out;
-}
-
-static Value make_i32(int32_t v) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_I32;
-    out.v.i32 = v;
-    return out;
-}
-
-static Value make_i64(int64_t v) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_I64;
-    out.v.i64 = v;
-    return out;
-}
-
-static Value make_u32(uint32_t v) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_U32;
-    out.v.u32 = v;
-    return out;
-}
-
-static Value make_u64(uint64_t v) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_U64;
-    out.v.u64 = v;
-    return out;
-}
-
-static Value make_f32(float v) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_F32;
-    out.v.f32 = v;
-    return out;
-}
-
-static Value make_f64(double v) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_F64;
-    out.v.f64 = v;
-    return out;
-}
-
-static Value make_bool(bool v) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_BOOL;
-    out.v.b = v;
-    return out;
-}
-
-static Value make_str(const uint8_t *data, uint32_t len) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_STR;
-    out.v.str.data = data;
-    out.v.str.len = len;
-    return out;
-}
-
-static Value make_agg(TypeId type, Agg *agg) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = type;
-    out.v.agg = agg;
-    return out;
-}
-
-static Value make_ref(TypeId type, Value *target) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = type;
-    out.v.ref = target;
-    return out;
-}
-
-static Value make_slice(TypeId type, Value *items, uint64_t len) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = type;
-    out.v.slice.items = items;
-    out.v.slice.len = len;
-    return out;
-}
-
-static Value make_ptr(TypeId type, Value *base, int64_t index) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = type;
-    out.v.ptr.base = base;
-    out.v.ptr.index = index;
-    out.v.ptr.raw_base = NULL;
-    return out;
-}
-
-static Value make_raw_ptr(TypeId type, void *raw_base, int64_t index) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = type;
-    out.v.ptr.base = NULL;
-    out.v.ptr.index = index;
-    out.v.ptr.raw_base = raw_base;
-    return out;
-}
-
-typedef struct VmRawRegion {
-    void *base;
-    size_t size;
-    struct VmRawRegion *next;
-} VmRawRegion;
-
-static pthread_mutex_t vm_raw_mu = PTHREAD_MUTEX_INITIALIZER;
-static VmRawRegion *vm_raw_regions = NULL;
-
-static void vm_raw_register(void *base, size_t size) {
-    VmRawRegion *r = (VmRawRegion *)malloc(sizeof(VmRawRegion));
-    if (r == NULL) {
-        return;
-    }
-    r->base = base;
-    r->size = size;
-    (void)pthread_mutex_lock(&vm_raw_mu);
-    r->next = vm_raw_regions;
-    vm_raw_regions = r;
-    (void)pthread_mutex_unlock(&vm_raw_mu);
-}
-
-static bool vm_raw_unregister(void *base) {
-    VmRawRegion **pp;
-    bool found = false;
-    (void)pthread_mutex_lock(&vm_raw_mu);
-    pp = &vm_raw_regions;
-    while (*pp != NULL) {
-        if ((*pp)->base == base) {
-            VmRawRegion *r = *pp;
-            *pp = r->next;
-            free(r);
-            found = true;
-            break;
+    case LANG_TYPE_F32:
+    case LANG_TYPE_F64: {
+      VKind tk = t->kind == LANG_TYPE_F32 ? VK_F32 : VK_F64;
+      if (v->kind == VK_F32 || v->kind == VK_F64) {
+        if (tk == VK_F32) {
+          v->as.f = (double)(float)v->as.f;
         }
-        pp = &(*pp)->next;
+        v->kind = tk;
+        return 0;
+      }
+      break;
     }
-    (void)pthread_mutex_unlock(&vm_raw_mu);
-    return found;
-}
-
-static void *vm_raw_lookup(uint64_t addr, void **out_base, int64_t *out_index) {
-    VmRawRegion *r;
-    bool found = false;
-    (void)pthread_mutex_lock(&vm_raw_mu);
-    for (r = vm_raw_regions; r != NULL; r = r->next) {
-        uintptr_t b = (uintptr_t)r->base;
-        if ((addr >= (uint64_t)b &&
-             addr < (uint64_t)b + (uint64_t)r->size) ||
-            (r->size == 0 && addr == (uint64_t)b)) {
-            uint64_t off = addr - (uint64_t)b;
-            if ((off % 8u) != 0u) {
-                break;
-            }
-            *out_base = r->base;
-            *out_index = (int64_t)(off / 8u);
-            found = true;
-            break;
+    case LANG_TYPE_STR:
+      if (v->kind == VK_STR) {
+        return 0;
+      }
+      break;
+    case LANG_TYPE_ARRAY: {
+      if (v->kind != VK_ARRAY) {
+        break;
+      }
+      if (t->array_len >= 0 &&
+          (uint64_t)t->array_len != (uint64_t)v->as.arr.len) {
+        vm_error(vm, "E0200", span, "array length mismatch: expected %" PRId64
+                                      ", found %zu",
+                 t->array_len, v->as.arr.len);
+        return -1;
+      }
+      VKind ek = VK_I32;
+      const LangType *et = resolve_type(vm, t->elem);
+      if (et != NULL && langtype_to_vkind(et, &ek)) {
+        v->as.arr.elem_kind = ek;
+      }
+      v->as.arr.elem_type = t->elem;
+      for (size_t i = 0; i < v->as.arr.len; i++) {
+        if (vm_coerce(vm, &v->as.arr.elems[i], t->elem, span) != 0) {
+          return -1;
         }
+      }
+      return 0;
     }
-    (void)pthread_mutex_unlock(&vm_raw_mu);
-    return found ? (void *)1 : NULL;
+    case LANG_TYPE_NAMED: {
+      const char *name = path_last(&t->path);
+      const LangItem *it = find_item_any(vm, name);
+      if (it == NULL) {
+        vm_error(vm, "E0100", span, "undefined type '%s'", name);
+        return -1;
+      }
+      if (it->kind == LANG_ITEM_STRUCT && v->kind == VK_STRUCT &&
+          v->as.st.decl == it) {
+        return 0;
+      }
+      if (it->kind == LANG_ITEM_ENUM && v->kind == VK_ENUM &&
+          v->as.en.decl == it) {
+        return 0;
+      }
+      break;
+    }
+    default:
+      vm_error(vm, "E0001", span, "unsupported type in this VM");
+      return -1;
+  }
+  char tb[128];
+  lang_type_format(raw_t, tb, sizeof(tb));
+  vm_error(vm, "E0200", span, "type mismatch: expected %s, found %s", tb,
+           vkind_name(v->kind));
+  return -1;
 }
 
-static void *vm_raw_check_access(const Value *pv, size_t access_bytes,
-                                 bool allow_end, TrapCode *trap) {
-    VmRawRegion *r;
-    uintptr_t base;
-    uint64_t off;
-    void *result = NULL;
-    if (pv->v.ptr.raw_base == NULL) {
-        *trap = VM_TRAP_R0014;
-        return NULL;
+/* Coerce a value to a runtime kind (used when no static type is available). */
+static int coerce_to_kind(LangVm *vm, Value *v, VKind k, LangSpan span) {
+  if (v->kind == k) {
+    return 0;
+  }
+  if (v->kind == VK_INT_ANY) {
+    if (vk_is_signed_int(k)) {
+      int64_t sv = (int64_t)v->as.u;
+      if (!signed_range_ok(k, sv)) {
+        vm_error(vm, "E0001", span, "integer literal out of range for %s",
+                 vkind_name(k));
+        return -1;
+      }
+      v->kind = k;
+      v->as.u = (uint64_t)sv;
+      return 0;
     }
-    if (pv->v.ptr.index < 0) {
-        *trap = VM_TRAP_R0010;
-        return NULL;
+    if (vk_is_unsigned_int(k)) {
+      int64_t sv = (int64_t)v->as.u;
+      if (sv < 0 || !unsigned_range_ok(k, (uint64_t)sv)) {
+        vm_error(vm, "E0001", span, "integer literal out of range for %s",
+                 vkind_name(k));
+        return -1;
+      }
+      v->kind = k;
+      v->as.u = (uint64_t)sv;
+      return 0;
     }
-    if (pv->v.ptr.index > INT64_MAX / 8) {
-        *trap = VM_TRAP_R0002;
-        return NULL;
+  }
+  if ((v->kind == VK_F32 || v->kind == VK_F64) &&
+      (k == VK_F32 || k == VK_F64)) {
+    if (k == VK_F32) {
+      v->as.f = (double)(float)v->as.f;
     }
-    off = (uint64_t)pv->v.ptr.index * 8u;
-    (void)pthread_mutex_lock(&vm_raw_mu);
-    for (r = vm_raw_regions; r != NULL; r = r->next) {
-        if (r->base == pv->v.ptr.raw_base) {
-            break;
+    v->kind = k;
+    return 0;
+  }
+  vm_error(vm, "E0200", span, "type mismatch: expected %s, found %s",
+           vkind_name(k), vkind_name(v->kind));
+  return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Strings and output                                                  */
+/* ------------------------------------------------------------------ */
+
+static int concat_strings(LangVm *vm, const char *a, size_t alen,
+                          const char *b, size_t blen, Value *out) {
+  if (alen > SIZE_MAX - blen) {
+    vm_oom(vm);
+    return -1;
+  }
+  size_t total = alen + blen;
+  char *p = (char *)vm_alloc(vm, total + 1u);
+  if (p == NULL) {
+    return -1;
+  }
+  if (alen > 0) {
+    memcpy(p, a, alen);
+  }
+  if (blen > 0) {
+    memcpy(p + alen, b, blen);
+  }
+  p[total] = '\0';
+  memset(out, 0, sizeof(*out));
+  out->kind = VK_STR;
+  out->as.str.data = p;
+  out->as.str.len = total;
+  return 0;
+}
+
+static int vm_write(LangVm *vm, const char *data, size_t len, int to_err) {
+  if (len == 0) {
+    return 0;
+  }
+  if (to_err) {
+    if (fwrite(data, 1, len, vm->err) != len) {
+      return -1;
+    }
+    fflush(vm->err);
+    return 0;
+  }
+  if (vm->capture) {
+    if (vm->cap_len > SIZE_MAX - len - 1u) {
+      vm_oom(vm);
+      return -1;
+    }
+    size_t need = vm->cap_len + len + 1u;
+    if (need > vm->cap_cap) {
+      size_t nc = vm->cap_cap == 0 ? 64u : vm->cap_cap;
+      while (nc < need) {
+        if (nc > SIZE_MAX / 2u) {
+          nc = need;
+          break;
         }
+        nc *= 2u;
+      }
+      char *grown = (char *)realloc(vm->cap_buf, nc);
+      if (grown == NULL) {
+        vm_oom(vm);
+        return -1;
+      }
+      vm->cap_buf = grown;
+      vm->cap_cap = nc;
     }
-    if (r == NULL) {
-        (void)pthread_mutex_unlock(&vm_raw_mu);
-        *trap = VM_TRAP_R0000;
-        return NULL;
+    memcpy(vm->cap_buf + vm->cap_len, data, len);
+    vm->cap_len += len;
+    vm->cap_buf[vm->cap_len] = '\0';
+    return 0;
+  }
+  if (fwrite(data, 1, len, vm->out) != len) {
+    return -1;
+  }
+  return 0;
+}
+
+static int vm_printf_stdout(LangVm *vm, const char *s) {
+  return vm_write(vm, s, strlen(s), 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Types of expressions / values                                       */
+/* ------------------------------------------------------------------ */
+
+static int str_eq(const char *a, const char *b) {
+  if (a == NULL || b == NULL) {
+    return 0;
+  }
+  return strcmp(a, b) == 0;
+}
+
+static int find_struct_field(const LangItem *decl, const char *name,
+                             size_t *out_idx) {
+  if (decl == NULL || decl->kind != LANG_ITEM_STRUCT) {
+    return 0;
+  }
+  for (size_t i = 0; i < decl->as.struct_decl.n_fields; i++) {
+    if (str_eq(decl->as.struct_decl.fields[i].name, name)) {
+      *out_idx = i;
+      return 1;
     }
-    if (allow_end) {
-        if (off > (uint64_t)r->size) {
-            (void)pthread_mutex_unlock(&vm_raw_mu);
-            *trap = VM_TRAP_R0010;
-            return NULL;
-        }
-    } else {
-        if ((uint64_t)access_bytes > (uint64_t)r->size ||
-            off > (uint64_t)r->size - (uint64_t)access_bytes) {
-            (void)pthread_mutex_unlock(&vm_raw_mu);
-            *trap = VM_TRAP_R0010;
-            return NULL;
-        }
+  }
+  return 0;
+}
+
+static int find_enum_variant(const LangItem *decl, const char *name,
+                             int *out_tag) {
+  if (decl == NULL || decl->kind != LANG_ITEM_ENUM) {
+    return 0;
+  }
+  for (size_t i = 0; i < decl->as.enum_decl.n_variants; i++) {
+    if (str_eq(decl->as.enum_decl.variants[i].name, name)) {
+      *out_tag = (int)i;
+      return 1;
     }
-    base = (uintptr_t)r->base;
-    if (off > (uint64_t)(UINTPTR_MAX - base)) {
-        (void)pthread_mutex_unlock(&vm_raw_mu);
-        *trap = VM_TRAP_R0002;
-        return NULL;
+  }
+  return 0;
+}
+
+static const LangType *static_target_type(LangVm *vm, const LangExpr *e) {
+  if (e == NULL) {
+    return NULL;
+  }
+  if (e->kind == LANG_EXPR_IDENT) {
+    Binding *b = env_find(vm, e->as.ident.name);
+    return b != NULL ? b->decl_type : NULL;
+  }
+  if (e->kind == LANG_EXPR_INDEX) {
+    const LangType *bt = static_target_type(vm, e->as.index.base);
+    if (bt == NULL) {
+      return NULL;
     }
-    result = (void *)(base + (uintptr_t)off);
-    (void)pthread_mutex_unlock(&vm_raw_mu);
-    return result;
-}
-
-static Value *vm_alloc_slice_items(VmState *vm, uint64_t count,
-                                   TrapCode *trap) {
-    size_t bytes = 0;
-    Value *items;
-    VmSliceBuf *node;
-    if (count == 0) {
-        return NULL;
-    }
-    if (count > SIZE_MAX / sizeof(Value) ||
-        util_mul_overflow((size_t)count, sizeof(Value), &bytes)) {
-        *trap = VM_TRAP_R0013;
-        return NULL;
-    }
-    items = (Value *)calloc(1, bytes);
-    if (items == NULL) {
-        *trap = VM_TRAP_R0013;
-        return NULL;
-    }
-    node = (VmSliceBuf *)malloc(sizeof(VmSliceBuf));
-    if (node == NULL) {
-        free(items);
-        *trap = VM_TRAP_R0013;
-        return NULL;
-    }
-    node->items = items;
-    node->next = vm->slices;
-    vm->slices = node;
-    return items;
-}
-
-static Value make_chan(RtChan *c) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_CHAN;
-    out.v.chan = c;
-    return out;
-}
-
-static Value make_mutex(RtMutex *m) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_MUTEX;
-    out.v.mutex = m;
-    return out;
-}
-
-static Value make_atomic(RtAtomic *a) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_ATOMIC;
-    out.v.atomic = a;
-    return out;
-}
-
-static Value make_thread(RtThread *t) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_THREAD;
-    out.v.thread = t;
-    return out;
-}
-
-static Value make_fn(TypeId type, uint32_t fn_idx) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = type;
-    out.v.fn_idx = fn_idx;
-    return out;
-}
-
-static Value make_buf(VmBuf *b) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = TID_BUF;
-    out.v.vbuf = b;
-    return out;
-}
-
-static Value make_closure(TypeId type, VmClosure *cl) {
-    Value out;
-    memset(&out, 0, sizeof(out));
-    out.type = type;
-    out.v.fn = cl;
-    return out;
-}
-
-static uint8_t vm_buf_compact_kind(TypeId t) {
-    if (t == (TypeId)TID_U8) return (uint8_t)VM_BUF_U8;
-    if (t == (TypeId)TID_I8) return (uint8_t)VM_BUF_I8;
-    return (uint8_t)VM_BUF_VALUES;
-}
-
-static bool vm_buf_bit(const VmBuf *b, uint32_t idx) {
-    if (b == NULL || b->written == NULL) {
-        return false;
-    }
-    return (b->written[idx >> 3u] &
-            (uint8_t)(1u << (idx & 7u))) != 0u;
-}
-
-static void vm_buf_set_bit(VmBuf *b, uint32_t idx) {
-    b->written[idx >> 3u] |= (uint8_t)(1u << (idx & 7u));
-}
-
-static void vm_buf_shadow_free(VmBuf *b) {
-    VmBufShadow *s = b->shadows;
-    while (s != NULL) {
-        VmBufShadow *next = s->next;
-        free(s);
-        s = next;
-    }
-    b->shadows = NULL;
-}
-
-static Value *vm_buf_shadow_find(VmBuf *b, uint32_t idx) {
-    VmBufShadow *s;
-    for (s = b->shadows; s != NULL; s = s->next) {
-        if (s->idx == idx) {
-            return &s->val;
-        }
+    bt = resolve_type(vm, bt);
+    if (bt != NULL && bt->kind == LANG_TYPE_ARRAY) {
+      return bt->elem;
     }
     return NULL;
-}
-
-/* Shared references to compact u8/i8 slots point at one stable shadow Value
- * cell per referenced index; the cell is reused for repeated references to
- * the same index. */
-static Value *vm_buf_shadow_cell(VmBuf *b, uint32_t idx, Value init,
-                                 TrapCode *trap) {
-    Value *cell = vm_buf_shadow_find(b, idx);
-    VmBufShadow *s;
-    if (cell != NULL) {
-        return cell;
+  }
+  if (e->kind == LANG_EXPR_FIELD) {
+    const LangType *bt = static_target_type(vm, e->as.field.base);
+    if (bt == NULL) {
+      return NULL;
     }
-    s = (VmBufShadow *)malloc(sizeof(*s));
-    if (s == NULL) {
-        *trap = VM_TRAP_R0013;
-        return NULL;
-    }
-    s->idx = idx;
-    s->val = init;
-    s->next = b->shadows;
-    b->shadows = s;
-    return &s->val;
-}
-
-static void vm_buf_shadow_update(VmBuf *b, uint32_t idx, Value val) {
-    Value *cell;
-    if (b->shadows == NULL) {
-        return;
-    }
-    cell = vm_buf_shadow_find(b, idx);
-    if (cell != NULL) {
-        *cell = val;
-    }
-}
-
-static void vm_buf_release_storage(VmBuf *b) {
-    if (b == NULL) {
-        return;
-    }
-    free(b->items);
-    free(b->bytes);
-    free(b->written);
-    vm_buf_shadow_free(b);
-    b->items = NULL;
-    b->bytes = NULL;
-    b->written = NULL;
-    b->cap = 0;
-    b->elem_kind = (uint8_t)VM_BUF_VALUES;
-}
-
-static Value vm_buf_compact_value(const VmBuf *b, uint32_t idx,
-                                  uint8_t kind) {
-    if (kind == (uint8_t)VM_BUF_U8) {
-        return make_u8(b->bytes[idx]);
-    }
-    return make_i8((int8_t)b->bytes[idx]);
-}
-
-static void vm_buf_compact_write(VmBuf *b, uint32_t at, uint8_t kind,
-                                 Value val) {
-    b->bytes[at] = (uint8_t)(kind == (uint8_t)VM_BUF_U8
-                                 ? val.v.u8
-                                 : (uint8_t)val.v.i8);
-    vm_buf_set_bit(b, at);
-    vm_buf_shadow_update(b, at, val);
-}
-
-static bool vm_buf_promote(VmBuf *b, TrapCode *trap) {
-    Value *items = NULL;
-    uint32_t cap;
-    uint32_t i;
-    uint8_t kind;
-    if (b == NULL || b->elem_kind == (uint8_t)VM_BUF_VALUES) {
-        return true;
-    }
-    cap = b->cap;
-    kind = b->elem_kind;
-    if ((uint64_t)cap > (uint64_t)UINT32_MAX / sizeof(Value)) {
-        *trap = VM_TRAP_R0013;
-        return false;
-    }
-    if (cap > 0u) {
-        items = (Value *)calloc((size_t)cap, sizeof(Value));
-        if (items == NULL) {
-            *trap = VM_TRAP_R0013;
-            return false;
+    bt = resolve_type(vm, bt);
+    if (bt != NULL && bt->kind == LANG_TYPE_NAMED) {
+      const LangItem *it = find_item_any(vm, path_last(&bt->path));
+      if (it != NULL && it->kind == LANG_ITEM_STRUCT) {
+        size_t idx = 0;
+        if (find_struct_field(it, e->as.field.field, &idx)) {
+          return it->as.struct_decl.fields[idx].type;
         }
-        for (i = 0; i < cap; i++) {
-            if (vm_buf_bit(b, i)) {
-                items[i] = vm_buf_compact_value(b, i, kind);
-            }
+      }
+    }
+    return NULL;
+  }
+  return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Integer arithmetic                                                  */
+/* ------------------------------------------------------------------ */
+
+static int checked_binary_int(LangVm *vm, LangBinaryOp op, VKind k,
+                              Value a, Value b, LangSpan span, Value *out) {
+  if (vk_is_signed_int(k) && k != VK_INT_ANY) {
+    int64_t x = (int64_t)a.as.u;
+    int64_t y = (int64_t)b.as.u;
+    int64_t r = 0;
+    switch (op) {
+      case LANG_BIN_ADD:
+        if (__builtin_add_overflow(x, y, &r) || !signed_range_ok(k, r)) {
+          vm_trap(vm, "R0002", "overflow", span);
+          return -1;
         }
-    }
-    free(b->bytes);
-    free(b->written);
-    b->bytes = NULL;
-    b->written = NULL;
-    b->items = items;
-    b->elem_kind = (uint8_t)VM_BUF_VALUES;
-    /* Shadow cells stay allocated until buffer release: a valid program may
-     * hold a shared element reference alongside a shared slice view that
-     * triggers promotion, and existing references still point at shadows.
-     * Promoted buffers never consult or add shadows. */
-    return true;
-}
-
-static bool vm_buf_grow_values(VmBuf *b, uint32_t new_cap, TrapCode *trap) {
-    Value *items;
-    if ((uint64_t)new_cap > (uint64_t)UINT32_MAX / sizeof(Value)) {
-        *trap = VM_TRAP_R0013;
-        return false;
-    }
-    items = (Value *)calloc((size_t)new_cap, sizeof(Value));
-    if (items == NULL) {
-        *trap = VM_TRAP_R0013;
-        return false;
-    }
-    if (b->items != NULL && b->cap > 0u) {
-        memcpy(items, b->items, (size_t)b->cap * sizeof(Value));
-    }
-    free(b->items);
-    b->items = items;
-    b->bytes = NULL;
-    b->written = NULL;
-    b->elem_kind = (uint8_t)VM_BUF_VALUES;
-    b->cap = new_cap;
-    return true;
-}
-
-/* Compact buffers need at most VM_BUF_COMPACT_MAX_CAP elements: one payload
- * byte per element plus one written bit per element. That is an intentional
- * difference from Value[] storage, which is limited to UINT32_MAX /
- * sizeof(Value) elements so byte offsets stay in uint32_t; promoting a very
- * large compact buffer therefore traps R0013, while compact shared
- * references still work. The guard runs before the bitset word count and
- * allocations, so 32-bit targets cannot wrap at new_cap + 7 and failure
- * traps R0013 without changing the buffer. */
-static bool vm_buf_grow_compact(VmBuf *b, uint32_t new_cap, uint8_t kind,
-                                TrapCode *trap) {
-    uint8_t *bytes;
-    uint8_t *written;
-    size_t old_words;
-    size_t new_words;
-    if (new_cap > (uint32_t)VM_BUF_COMPACT_MAX_CAP) {
-        *trap = VM_TRAP_R0013;
-        return false;
-    }
-    old_words = ((size_t)b->cap + 7u) / 8u;
-    new_words = ((size_t)new_cap + 7u) / 8u;
-    bytes = (uint8_t *)calloc((size_t)new_cap, 1u);
-    written = (uint8_t *)calloc(new_words == 0u ? 1u : new_words, 1u);
-    if (bytes == NULL || written == NULL) {
-        free(bytes);
-        free(written);
-        *trap = VM_TRAP_R0013;
-        return false;
-    }
-    if (b->bytes != NULL && b->cap > 0u) {
-        memcpy(bytes, b->bytes, (size_t)b->cap);
-    }
-    if (b->written != NULL && old_words > 0u) {
-        memcpy(written, b->written, old_words);
-    }
-    free(b->bytes);
-    free(b->written);
-    free(b->items);
-    b->items = NULL;
-    b->bytes = bytes;
-    b->written = written;
-    b->elem_kind = kind;
-    b->cap = new_cap;
-    return true;
-}
-
-static bool vm_buf_reserve_typed(VmBuf *b, int64_t cap, TypeId elem,
-                                 TrapCode *trap) {
-    uint32_t new_cap;
-    uint8_t kind;
-    if (b == NULL) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    if (cap < 0) {
-        *trap = VM_TRAP_R0010;
-        return false;
-    }
-    if ((uint64_t)cap <= (uint64_t)b->cap) {
-        return true;
-    }
-    if (cap > (int64_t)UINT32_MAX) {
-        *trap = VM_TRAP_R0013;
-        return false;
-    }
-    new_cap = (uint32_t)cap;
-    kind = vm_buf_compact_kind(elem);
-    if (kind != (uint8_t)VM_BUF_VALUES) {
-        if (b->elem_kind == kind) {
-            return vm_buf_grow_compact(b, new_cap, kind, trap);
+        break;
+      case LANG_BIN_SUB:
+        if (__builtin_sub_overflow(x, y, &r) || !signed_range_ok(k, r)) {
+          vm_trap(vm, "R0002", "overflow", span);
+          return -1;
         }
-        if (b->elem_kind != (uint8_t)VM_BUF_VALUES) {
-            if (!vm_buf_promote(b, trap)) {
-                return false;
-            }
+        break;
+      case LANG_BIN_MUL:
+        if (__builtin_mul_overflow(x, y, &r) || !signed_range_ok(k, r)) {
+          vm_trap(vm, "R0002", "overflow", span);
+          return -1;
         }
-        if (b->items == NULL) {
-            /* Empty buffer: start compact for u8/i8 elements. */
-            return vm_buf_grow_compact(b, new_cap, kind, trap);
+        break;
+      case LANG_BIN_DIV:
+        if (y == 0) {
+          vm_trap(vm, "R0003", "divide by zero", span);
+          return -1;
         }
+        if (x == int_min_of(k) && y == -1) {
+          vm_trap(vm, "R0002", "overflow", span);
+          return -1;
+        }
+        r = x / y;
+        if (!signed_range_ok(k, r)) {
+          vm_trap(vm, "R0002", "overflow", span);
+          return -1;
+        }
+        break;
+      case LANG_BIN_MOD:
+        if (y == 0) {
+          vm_trap(vm, "R0003", "divide by zero", span);
+          return -1;
+        }
+        if (x == int_min_of(k) && y == -1) {
+          vm_trap(vm, "R0002", "overflow", span);
+          return -1;
+        }
+        r = x % y;
+        break;
+      default:
+        vm_error(vm, "E0001", span, "unsupported integer operator");
+        return -1;
     }
-    if (b->elem_kind != (uint8_t)VM_BUF_VALUES) {
-        if (!vm_buf_promote(b, trap)) {
-            return false;
+    *out = int_signed_value(k, r);
+    return 0;
+  }
+  if (vk_is_unsigned_int(k)) {
+    uint64_t x = a.as.u;
+    uint64_t y = b.as.u;
+    uint64_t r = 0;
+    switch (op) {
+      case LANG_BIN_ADD:
+        if (__builtin_add_overflow(x, y, &r) || !unsigned_range_ok(k, r)) {
+          vm_trap(vm, "R0002", "overflow", span);
+          return -1;
         }
+        break;
+      case LANG_BIN_SUB:
+        if (x < y) {
+          vm_trap(vm, "R0002", "overflow", span);
+          return -1;
+        }
+        r = x - y;
+        if (!unsigned_range_ok(k, r)) {
+          vm_trap(vm, "R0002", "overflow", span);
+          return -1;
+        }
+        break;
+      case LANG_BIN_MUL:
+        if (__builtin_mul_overflow(x, y, &r) || !unsigned_range_ok(k, r)) {
+          vm_trap(vm, "R0002", "overflow", span);
+          return -1;
+        }
+        break;
+      case LANG_BIN_DIV:
+        if (y == 0) {
+          vm_trap(vm, "R0003", "divide by zero", span);
+          return -1;
+        }
+        r = x / y;
+        break;
+      case LANG_BIN_MOD:
+        if (y == 0) {
+          vm_trap(vm, "R0003", "divide by zero", span);
+          return -1;
+        }
+        r = x % y;
+        break;
+      default:
+        vm_error(vm, "E0001", span, "unsupported integer operator");
+        return -1;
     }
-    return vm_buf_grow_values(b, new_cap, trap);
+    *out = int_unsigned_value(k, r & width_mask(k));
+    return 0;
+  }
+  vm_error(vm, "E0001", span, "unsupported integer type");
+  return -1;
 }
 
-/* Read one element after bounds checks. Compact matching u8/i8 reads stay on
- * the byte payload; other element types promote first. *present is false
- * only for a promoted buffer with no items array (callers choose R0010 or
- * Option::None). */
-static bool vm_buf_read_elem(VmBuf *b, uint32_t at, TypeId t, Value *out,
-                             bool *present, TrapCode *trap) {
-    *present = false;
-    if (b->elem_kind != (uint8_t)VM_BUF_VALUES) {
-        uint8_t ck = vm_buf_compact_kind(t);
-        if (b->elem_kind == ck) {
-            if (!vm_buf_bit(b, at)) {
-                *trap = VM_TRAP_R0000;
-                return false;
-            }
-            *out = vm_buf_compact_value(b, at, ck);
-            *present = true;
-            return true;
-        }
-        if (!vm_buf_promote(b, trap)) {
-            return false;
-        }
-    }
-    if (b->items == NULL) {
-        return true;
-    }
-    if (b->items[at].type != t) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    *out = b->items[at];
-    *present = true;
-    return true;
+/* ------------------------------------------------------------------ */
+/* Builtins                                                            */
+/* ------------------------------------------------------------------ */
+
+typedef enum Builtin {
+  BI_NONE = -1,
+  BI_PRINT_STR = 0,
+  BI_PRINT_I32,
+  BI_PRINT_I64,
+  BI_PRINT_U32,
+  BI_PRINT_U64,
+  BI_PRINT_BOOL,
+  BI_PRINT_NL,
+  BI_EPRINT_STR,
+  BI_EPRINT_NL,
+  BI_ASSERT,
+  BI_STR_LEN,
+  BI_STR_CONCAT
+} Builtin;
+
+static Builtin builtin_id(const char *name) {
+  if (name == NULL) {
+    return BI_NONE;
+  }
+  if (strcmp(name, "print_str") == 0) {
+    return BI_PRINT_STR;
+  }
+  if (strcmp(name, "print_i32") == 0) {
+    return BI_PRINT_I32;
+  }
+  if (strcmp(name, "print_i64") == 0) {
+    return BI_PRINT_I64;
+  }
+  if (strcmp(name, "print_u32") == 0) {
+    return BI_PRINT_U32;
+  }
+  if (strcmp(name, "print_u64") == 0) {
+    return BI_PRINT_U64;
+  }
+  if (strcmp(name, "print_bool") == 0) {
+    return BI_PRINT_BOOL;
+  }
+  if (strcmp(name, "print_nl") == 0) {
+    return BI_PRINT_NL;
+  }
+  if (strcmp(name, "eprint_str") == 0) {
+    return BI_EPRINT_STR;
+  }
+  if (strcmp(name, "eprint_nl") == 0) {
+    return BI_EPRINT_NL;
+  }
+  if (strcmp(name, "assert") == 0) {
+    return BI_ASSERT;
+  }
+  if (strcmp(name, "str_len") == 0) {
+    return BI_STR_LEN;
+  }
+  if (strcmp(name, "str_concat") == 0) {
+    return BI_STR_CONCAT;
+  }
+  return BI_NONE;
 }
 
-static bool vm_buf_load_elem(VmBuf *b, uint32_t at, TypeId t, Value *out,
-                             TrapCode *trap) {
-    bool present = false;
-    if (!vm_buf_read_elem(b, at, t, out, &present, trap)) {
-        return false;
+static int print_integer(LangVm *vm, Builtin bi, const Value *v,
+                         LangSpan span) {
+  if (!vk_is_int(v->kind)) {
+    vm_error(vm, "E0200", span, "%s expects an integer, found %s",
+             bi == BI_PRINT_I32   ? "print_i32"
+             : bi == BI_PRINT_I64 ? "print_i64"
+             : bi == BI_PRINT_U32 ? "print_u32"
+                                  : "print_u64",
+             vkind_name(v->kind));
+    return -1;
+  }
+  int is_signed_print = (bi == BI_PRINT_I32 || bi == BI_PRINT_I64 ||
+                         bi == BI_PRINT_U32 || bi == BI_PRINT_U64);
+  (void)is_signed_print;
+  char buf[64];
+  int n = 0;
+  if (bi == BI_PRINT_I32 || bi == BI_PRINT_I64) {
+    if (vk_is_unsigned_int(v->kind)) {
+      n = snprintf(buf, sizeof(buf), "%" PRIu64, v->as.u);
+    } else {
+      n = snprintf(buf, sizeof(buf), "%" PRId64, (int64_t)v->as.u);
     }
-    if (!present) {
-        *trap = VM_TRAP_R0010;
-        return false;
+  } else {
+    uint64_t uv = v->as.u;
+    if (vk_is_signed_int(v->kind)) {
+      uv = (uint64_t)v->as.u;
     }
-    return true;
+    if (bi == BI_PRINT_U32) {
+      uv &= 0xFFFFFFFFULL;
+    }
+    n = snprintf(buf, sizeof(buf), "%" PRIu64, uv);
+  }
+  if (n < 0) {
+    return -1;
+  }
+  size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1u;
+  return vm_write(vm, buf, len, 0);
 }
 
-static bool vm_buf_store_elem(VmBuf *b, uint32_t at, TypeId t, Value val,
-                              TrapCode *trap) {
-    if (b->elem_kind != (uint8_t)VM_BUF_VALUES) {
-        uint8_t ck = vm_buf_compact_kind(t);
-        if (b->elem_kind == ck) {
-            vm_buf_compact_write(b, at, ck, val);
-            return true;
-        }
-        if (!vm_buf_promote(b, trap)) {
-            return false;
-        }
-    }
-    if (b->items == NULL) {
-        *trap = VM_TRAP_R0010;
-        return false;
-    }
-    b->items[at] = val;
-    return true;
-}
-
-static bool vm_buf_replace_elem(VmBuf *b, uint32_t at, TypeId t, Value val,
-                                Value *old, TrapCode *trap) {
-    if (b->elem_kind != (uint8_t)VM_BUF_VALUES) {
-        uint8_t ck = vm_buf_compact_kind(t);
-        if (b->elem_kind == ck) {
-            if (!vm_buf_bit(b, at)) {
-                *trap = VM_TRAP_R0000;
-                return false;
-            }
-            *old = vm_buf_compact_value(b, at, ck);
-            vm_buf_compact_write(b, at, ck, val);
-            return true;
-        }
-        if (!vm_buf_promote(b, trap)) {
-            return false;
-        }
-    }
-    if (b->items == NULL) {
-        *trap = VM_TRAP_R0010;
-        return false;
-    }
-    if (b->items[at].type != t) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    *old = b->items[at];
-    b->items[at] = val;
-    return true;
-}
-
-/* Resolve a slot reference cell. Shared (&T) references to compact u8/i8
- * slots use the per-index shadow cell instead of promoting the whole buffer
- * to Value[cap]; mutable references and mismatched element types promote.
- */
-static bool vm_buf_ref_cell(VmBuf *b, uint32_t at, TypeId t, TypeId ref_ty,
-                            bool want_mut, TrapCode empty_trap, Value **out,
-                            TrapCode *trap) {
-    if (b->elem_kind != (uint8_t)VM_BUF_VALUES) {
-        uint8_t ck = vm_buf_compact_kind(t);
-        if (!want_mut && b->elem_kind == ck) {
-            if (ref_ty == TID_INVALID || !vm_buf_bit(b, at)) {
-                *trap = VM_TRAP_R0000;
-                return false;
-            }
-            *out = vm_buf_shadow_cell(
-                b, at, vm_buf_compact_value(b, at, ck), trap);
-            return *out != NULL;
-        }
-        if (!vm_buf_promote(b, trap)) {
-            return false;
-        }
-    }
-    if (b->items == NULL) {
-        *trap = empty_trap;
-        return false;
-    }
-    if (ref_ty == TID_INVALID || b->items[at].type != t) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    *out = &b->items[at];
-    return true;
-}
-
-/* slot_try_push: write into slot `idx` when 0 <= idx < min(cap, b->cap),
- * returning idx+1 or -1. A NULL handle is a no-op. */
-static bool vm_buf_try_push(VmBuf *b, TypeId t, int64_t cap, int64_t idx,
-                            Value val, int64_t *result, TrapCode *trap) {
-    uint8_t ck = vm_buf_compact_kind(t);
-    *result = -1;
-    if (b != NULL && b->elem_kind != (uint8_t)VM_BUF_VALUES &&
-        b->elem_kind != ck) {
-        if (!vm_buf_promote(b, trap)) {
-            return false;
-        }
-    }
-    if (b != NULL &&
-        (b->elem_kind != (uint8_t)VM_BUF_VALUES || b->items != NULL) &&
-        cap > 0 && idx >= 0 &&
-        (uint64_t)idx < (uint64_t)cap &&
-        (uint64_t)idx < (uint64_t)b->cap) {
-        if (!vm_buf_store_elem(b, (uint32_t)idx, t, val, trap)) {
-            return false;
-        }
-        *result = idx + 1;
-    }
-    return true;
-}
-
-
-static int64_t bits_to_i64(uint64_t u) {
-    int64_t v;
-    memcpy(&v, &u, sizeof(v));
-    return v;
-}
-
-static bool vm_push(VmState *vm, Value val, TrapCode *trap) {
-    if (vm->sp == vm->stack_cap) {
-        size_t new_cap = vm->stack_cap == 0 ? VM_INITIAL_STACK
-                                            : vm->stack_cap * 2u;
-        size_t bytes = 0;
-        Value *tmp;
-        if (new_cap < vm->stack_cap ||
-            util_mul_overflow(new_cap, sizeof(Value), &bytes)) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        tmp = (Value *)realloc(vm->stack, bytes);
-        if (tmp == NULL) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        vm->stack = tmp;
-        vm->stack_cap = new_cap;
-    }
-    vm->stack[vm->sp++] = val;
-    return true;
-}
-
-static bool vm_pop_any(VmState *vm, const Frame *fr, Value *out,
-                       TrapCode *trap) {
-    if (vm->sp <= fr->base) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    vm->sp--;
-    if (out != NULL) {
-        *out = vm->stack[vm->sp];
-    }
-    return true;
-}
-
-static bool vm_pop_typed(VmState *vm, const Frame *fr, TypeId expect,
-                         Value *out, TrapCode *trap) {
-    Value v;
-    if (!vm_pop_any(vm, fr, &v, trap)) {
-        return false;
-    }
-    if (v.type != expect) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    *out = v;
-    return true;
-}
-
-static Agg *vm_alloc_agg_head(Agg **head, TypeId type_id, uint32_t nfields,
-                              TrapCode *trap) {
-    size_t extra = 0;
-    size_t total = 0;
-    Agg *agg;
-    if (util_mul_overflow((size_t)nfields, sizeof(Value), &extra) ||
-        util_add_overflow(sizeof(Agg), extra, &total)) {
-        *trap = VM_TRAP_R0000;
-        return NULL;
-    }
-    agg = (Agg *)malloc(total);
-    if (agg == NULL) {
-        *trap = VM_TRAP_R0000;
-        return NULL;
-    }
-    memset(agg, 0, total);
-    agg->next = *head;
-    agg->type_id = type_id;
-    agg->nfields = nfields;
-    agg->tag = 0;
-    *head = agg;
-    return agg;
-}
-
-static Agg *vm_alloc_agg(VmState *vm, TypeId type_id, uint32_t nfields,
-                         TrapCode *trap) {
-    return vm_alloc_agg_head(&vm->aggs, type_id, nfields, trap);
-}
-
-/* Build the zero value of a type. Structs/enums/arrays need valid zeroed
- * aggregates so later field reads and drop glue observe typed zeros; a
- * recursive type is represented by a null box (matching the C/LLVM/native
- * zero pointer layout). */
-static bool vm_zero_type(VmState *vm, TypeId id, const TypeId *stack,
-                         uint32_t depth, Value *out, TrapCode *trap) {
-    const BcTypeDef *td;
-    uint32_t i;
-    memset(out, 0, sizeof(*out));
-    out->type = id;
-    td = vm_type(vm->mod, id);
-    if (td == NULL || depth >= 64u) {
-        return true;
-    }
-    for (i = 0; i < depth; i++) {
-        if (stack[i] == id) {
-            return true; /* recursive edge: null box */
-        }
-    }
-    if (td->kind == (uint32_t)TY_STRUCT) {
-        Agg *agg;
-        TypeId next[64];
-        memcpy(next, stack, depth * sizeof(TypeId));
-        next[depth] = id;
-        agg = vm_alloc_agg(vm, id, td->nfields, trap);
-        if (agg == NULL) {
-            return false;
-        }
-        for (i = 0; i < td->nfields; i++) {
-            if (!vm_zero_type(vm, td->field_types[i], next, depth + 1u,
-                              &agg->fields[i], trap)) {
-                return false;
-            }
-        }
-        *out = make_agg(id, agg);
-        return true;
-    }
-    if (td->kind == (uint32_t)TY_ENUM) {
-        Agg *agg;
-        const BcVariantDef *vd;
-        TypeId next[64];
-        memcpy(next, stack, depth * sizeof(TypeId));
-        next[depth] = id;
-        if (td->nvariants == 0) {
-            return true;
-        }
-        vd = &td->variants[0];
-        agg = vm_alloc_agg(vm, id, vd->nfields, trap);
-        if (agg == NULL) {
-            return false;
-        }
-        agg->tag = 0;
-        for (i = 0; i < vd->nfields; i++) {
-            if (!vm_zero_type(vm, vd->field_types[i], next, depth + 1u,
-                              &agg->fields[i], trap)) {
-                return false;
-            }
-        }
-        *out = make_agg(id, agg);
-        return true;
-    }
-    if (td->kind == (uint32_t)TY_ARRAY) {
-        Agg *agg;
-        TypeId next[64];
-        memcpy(next, stack, depth * sizeof(TypeId));
-        next[depth] = id;
-        agg = vm_alloc_agg(vm, id, td->array_len, trap);
-        if (agg == NULL) {
-            return false;
-        }
-        for (i = 0; i < td->array_len; i++) {
-            if (!vm_zero_type(vm, td->base, next, depth + 1u,
-                              &agg->fields[i], trap)) {
-                return false;
-            }
-        }
-        *out = make_agg(id, agg);
-        return true;
-    }
-    return true;
-}
-
-static bool vm_write_stdout(const void *data, size_t len, TrapCode *trap) {
-    if (len == 0) {
-        return true;
-    }
-    if (data == NULL || !rt_write_stdout(data, len)) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return true;
-}
-
-static bool vm_print_i64(int64_t v, TrapCode *trap) {
-    char buf[32];
-    int n = snprintf(buf, sizeof(buf), "%" PRId64, v);
-    if (n < 0 || (size_t)n >= sizeof(buf)) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_write_stdout(buf, (size_t)n, trap);
-}
-
-static bool vm_print_i32(int32_t v, TrapCode *trap) {
-    char buf[32];
-    int n = snprintf(buf, sizeof(buf), "%" PRId32, v);
-    if (n < 0 || (size_t)n >= sizeof(buf)) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_write_stdout(buf, (size_t)n, trap);
-}
-
-static bool vm_print_u32(uint32_t v, TrapCode *trap) {
-    char buf[32];
-    int n = snprintf(buf, sizeof(buf), "%" PRIu32, v);
-    if (n < 0 || (size_t)n >= sizeof(buf)) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_write_stdout(buf, (size_t)n, trap);
-}
-
-static bool vm_print_u64(uint64_t v, TrapCode *trap) {
-    char buf[32];
-    int n = snprintf(buf, sizeof(buf), "%" PRIu64, v);
-    if (n < 0 || (size_t)n >= sizeof(buf)) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_write_stdout(buf, (size_t)n, trap);
-}
-
-static bool vm_print_f32(float v, TrapCode *trap) {
-    char buf[64];
-    size_t n = rt_format_f32(v, buf, sizeof(buf));
-    if (n == 0) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_write_stdout(buf, n, trap);
-}
-
-static bool vm_print_f64(double v, TrapCode *trap) {
-    char buf[64];
-    size_t n = rt_format_f64(v, buf, sizeof(buf));
-    if (n == 0) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_write_stdout(buf, n, trap);
-}
-
-static pthread_mutex_t vm_shared_mu = PTHREAD_MUTEX_INITIALIZER;
-static Agg *vm_shared_head = NULL;
-static VmBuf *vm_shared_bufs = NULL;
-static pthread_once_t vm_shared_once = PTHREAD_ONCE_INIT;
-
-static void vm_shared_cleanup(void) {
-    Agg *n;
-    VmBuf *b;
-    (void)pthread_mutex_lock(&vm_shared_mu);
-    n = vm_shared_head;
-    b = vm_shared_bufs;
-    vm_shared_head = NULL;
-    vm_shared_bufs = NULL;
-    (void)pthread_mutex_unlock(&vm_shared_mu);
-    while (b != NULL) {
-        VmBuf *next = b->next;
-        vm_buf_release_storage(b);
-        free(b);
-        b = next;
-    }
-    while (n != NULL) {
-        Agg *next = n->gnext;
-        free(n);
-        n = next;
-    }
-}
-
-static void vm_shared_register_cleanup(void) {
-    (void)atexit(vm_shared_cleanup);
-}
-
-static void vm_shared_link(Agg *a) {
-    (void)pthread_once(&vm_shared_once, vm_shared_register_cleanup);
-    (void)pthread_mutex_lock(&vm_shared_mu);
-    a->shared = true;
-    a->gnext = vm_shared_head;
-    vm_shared_head = a;
-    (void)pthread_mutex_unlock(&vm_shared_mu);
-}
-
-static void vm_shared_link_buf(VmBuf *b) {
-    (void)pthread_once(&vm_shared_once, vm_shared_register_cleanup);
-    (void)pthread_mutex_lock(&vm_shared_mu);
-    b->shared = true;
-    b->next = vm_shared_bufs;
-    vm_shared_bufs = b;
-    (void)pthread_mutex_unlock(&vm_shared_mu);
-}
-
-/* A thread that wrote through a borrowed reference may have stored values it
- * created, so they must survive it. */
-static void vm_share_all(VmState *vm) {
-    vm->spare_bufs = NULL;
-    while (vm->aggs != NULL) {
-        Agg *a = vm->aggs;
-        vm->aggs = a->next;
-        a->next = NULL;
-        vm_shared_link(a);
-    }
-    while (vm->bufs != NULL) {
-        VmBuf *b = vm->bufs;
-        vm->bufs = b->next;
-        vm_shared_link_buf(b);
-    }
-}
-
-static void vm_value_share_tree(VmState *vm, Value *v);
-
-static void vm_agg_share_tree(VmState *vm, Agg *a) {
-    uint32_t i;
-    if (a == NULL) {
-        return;
-    }
-    if (!a->shared) {
-        Agg **pp = &vm->aggs;
-        while (*pp != NULL && *pp != a) {
-            pp = &(*pp)->next;
-        }
-        if (*pp == a) {
-            *pp = a->next;
-        }
-        a->next = NULL;
-        vm_shared_link(a);
-    }
-    for (i = 0; i < a->nfields; i++) {
-        vm_value_share_tree(vm, &a->fields[i]);
-    }
-}
-
-/* A buffer that moves to another thread leaves this thread's cleanup list,
- * together with every value stored in it. */
-static void vm_buf_share_tree(VmState *vm, VmBuf *b) {
-    uint32_t i;
-    if (!b->shared) {
-        VmBuf **pp = &vm->bufs;
-        while (*pp != NULL && *pp != b) {
-            pp = &(*pp)->next;
-        }
-        if (*pp == b) {
-            *pp = b->next;
-        }
-        vm_shared_link_buf(b);
-    }
-    if (b->elem_kind == (uint8_t)VM_BUF_VALUES && b->items != NULL) {
-        for (i = 0; i < b->cap; i++) {
-            vm_value_share_tree(vm, &b->items[i]);
-        }
-    }
-}
-
-static void vm_value_share_tree(VmState *vm, Value *v) {
-    TypeKind k;
-    if (v == NULL || v->type == (TypeId)TID_VOID) {
-        return;
-    }
-    k = vm_kind(vm->mod, v->type);
-    if (k == TY_BUF && v->v.vbuf != NULL) {
-        vm_buf_share_tree(vm, v->v.vbuf);
-    }
-    if ((k == TY_STRUCT || k == TY_ENUM || k == TY_ARRAY) &&
-        v->v.agg != NULL) {
-        vm_agg_share_tree(vm, v->v.agg);
-    }
-}
-
-static bool vm_value_clone_shared(const BcModule *mod, const Value *src,
-                                  Value *dst) {
-    TypeKind k;
-    if (src == NULL || dst == NULL) {
-        return false;
-    }
-    memset(dst, 0, sizeof(*dst));
-    dst->type = src->type;
-    k = vm_kind(mod, src->type);
-    if ((k == TY_STRUCT || k == TY_ENUM || k == TY_ARRAY) &&
-        src->v.agg != NULL) {
-        const Agg *sa = src->v.agg;
-        size_t extra = 0;
-        size_t total = 0;
-        Agg *na;
-        uint32_t i;
-        if (util_mul_overflow((size_t)sa->nfields, sizeof(Value), &extra) ||
-            util_add_overflow(sizeof(Agg), extra, &total)) {
-            return false;
-        }
-        na = (Agg *)calloc(1, total);
-        if (na == NULL) {
-            return false;
-        }
-        na->type_id = sa->type_id;
-        na->tag = sa->tag;
-        na->nfields = sa->nfields;
-        vm_shared_link(na);
-        for (i = 0; i < sa->nfields; i++) {
-            if (!vm_value_clone_shared(mod, &sa->fields[i],
-                                       &na->fields[i])) {
-                return false;
-            }
-        }
-        dst->v.agg = na;
-        return true;
-    }
-    *dst = *src;
-    return true;
-}
-
-static bool vm_buf_reserve(VmBuf *b, int64_t cap, TrapCode *trap) {
-    return vm_buf_reserve_typed(b, cap, TID_VOID, trap);
-}
-
-static bool vm_payload_prepare(VmState *vm, Value *v) {
-    TypeKind k = vm_kind(vm->mod, v->type);
-    if (k == TY_ARRAY && v->v.agg != NULL) {
-        Value tmp;
-        if (!vm_value_clone_shared(vm->mod, v, &tmp)) {
-            return false;
-        }
-        *v = tmp;
-    } else if ((k == TY_STRUCT || k == TY_ENUM) && v->v.agg != NULL) {
-        vm_agg_share_tree(vm, v->v.agg);
-    }
-    return true;
-}
-
-static bool vm_scalar_bits_of(const Value *v, uint64_t *out) {
-    if (v == NULL || out == NULL) {
-        return false;
-    }
-    switch (v->type) {
-    case TID_BOOL: *out = v->v.b ? 1u : 0u; return true;
-    case TID_I8: *out = (uint64_t)(uint8_t)v->v.i8; return true;
-    case TID_I32: *out = (uint64_t)(uint32_t)v->v.i32; return true;
-    case TID_I64: memcpy(out, &v->v.i64, sizeof(*out)); return true;
-    case TID_U8: *out = (uint64_t)v->v.u8; return true;
-    case TID_U32: *out = (uint64_t)v->v.u32; return true;
-    case TID_U64: *out = v->v.u64; return true;
-    default: return false;
-    }
-}
-
-static bool vm_scalar_from_bits(TypeId t, uint64_t bits, Value *out) {
-    memset(out, 0, sizeof(*out));
-    out->type = t;
-    switch ((TypeKind)t) {
-    case TY_BOOL: out->v.b = bits != 0u; return true;
-    case TY_I8: out->v.i8 = (int8_t)(uint8_t)bits; return true;
-    case TY_I32: out->v.i32 = (int32_t)(uint32_t)bits; return true;
-    case TY_I64: memcpy(&out->v.i64, &bits, sizeof(bits)); return true;
-    case TY_U8: out->v.u8 = (uint8_t)bits; return true;
-    case TY_U32: out->v.u32 = (uint32_t)bits; return true;
-    case TY_U64: out->v.u64 = bits; return true;
-    default: return false;
-    }
-}
-
-static uint32_t vm_atomic_width_of(TypeId t) {
-    switch ((TypeKind)t) {
-    case TY_BOOL: case TY_I8: case TY_U8: return 8u;
-    case TY_I32: case TY_U32: return 32u;
-    case TY_I64: case TY_U64: return 64u;
-    default: return 0u;
-    }
-}
-
-static bool vm_do_builtin(VmState *vm, const Frame *fr, uint32_t bid,
-                          uint64_t imm, TrapCode *trap) {
-    uint32_t np = 0;
-    TypeId rty = TID_VOID;
-    BcBuiltinParam bp;
-    Value args[4];
-    uint32_t i;
-    TypeId h;
-    TypeId t;
-    uint32_t aux;
-    memset(args, 0, sizeof(args));
-    if (bid >= (uint32_t)BI_COUNT ||
-        !bc_builtin_shape(vm->mod, bid, imm, &np, &rty) || np > 4u) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    for (i = np; i > 0; i--) {
-        TypeId want;
-        if (!bc_builtin_param(vm->mod, bid, imm, i - 1u, &bp)) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        want = bp.type;
-        if (bp.is_ref) {
-            want = bc_ref_type(vm->mod, bp.type, bp.is_mut);
-            if (want == TID_INVALID) {
-                *trap = VM_TRAP_R0000;
-                return false;
-            }
-        }
-        if (!vm_pop_typed(vm, fr, want, &args[i - 1u], trap)) {
-            return false;
-        }
-    }
-    h = (TypeId)BC_BUILTIN_IMM_H(imm);
-    aux = BC_BUILTIN_IMM_AUX(imm);
-    t = bc_builtin_is_generic_shape(bid) && bid != (uint32_t)BI_ATOMIC_FENCE_ORD
-            ? bc_handle_payload(vm->mod, h) : TID_INVALID;
-    switch ((BuiltinId)bid) {
-    case BI_PRINT_I32:
-        return vm_print_i32(args[0].v.i32, trap);
-    case BI_PRINT_I64:
-        return vm_print_i64(args[0].v.i64, trap);
-    case BI_PRINT_U32:
-        return vm_print_u32(args[0].v.u32, trap);
-    case BI_PRINT_U64:
-        return vm_print_u64(args[0].v.u64, trap);
-    case BI_PRINT_F32:
-        return vm_print_f32(args[0].v.f32, trap);
-    case BI_PRINT_F64:
-        return vm_print_f64(args[0].v.f64, trap);
+static int eval_builtin(LangVm *vm, Builtin bi, const LangExpr *call,
+                        const Value *args, size_t nargs, Value *out) {
+  LangSpan span = call->span;
+  switch (bi) {
     case BI_PRINT_STR:
-        return vm_write_stdout(args[0].v.str.data,
-                               args[0].v.str.len & RT_STR_LEN_MASK, trap);
-    case BI_PRINT_BOOL:
-        if (args[0].v.b) {
-            return vm_write_stdout("true", 4, trap);
-        }
-        return vm_write_stdout("false", 5, trap);
+    case BI_EPRINT_STR: {
+      if (nargs != 1) {
+        vm_error(vm, "E0201", span, "expected 1 argument, got %zu", nargs);
+        return -1;
+      }
+      if (args[0].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "expected str, found %s",
+                 vkind_name(args[0].kind));
+        return -1;
+      }
+      int to_err = bi == BI_EPRINT_STR ? 1 : 0;
+      if (vm_write(vm, args[0].as.str.data, args[0].as.str.len, to_err) != 0) {
+        return -1;
+      }
+      *out = unit_value();
+      return 0;
+    }
+    case BI_PRINT_I32:
+    case BI_PRINT_I64:
+    case BI_PRINT_U32:
+    case BI_PRINT_U64: {
+      if (nargs != 1) {
+        vm_error(vm, "E0201", span, "expected 1 argument, got %zu", nargs);
+        return -1;
+      }
+      if (print_integer(vm, bi, &args[0], span) != 0) {
+        return -1;
+      }
+      *out = unit_value();
+      return 0;
+    }
+    case BI_PRINT_BOOL: {
+      if (nargs != 1) {
+        vm_error(vm, "E0201", span, "expected 1 argument, got %zu", nargs);
+        return -1;
+      }
+      if (args[0].kind != VK_BOOL) {
+        vm_error(vm, "E0200", span, "expected bool, found %s",
+                 vkind_name(args[0].kind));
+        return -1;
+      }
+      if (vm_printf_stdout(vm, args[0].as.b ? "true" : "false") != 0) {
+        return -1;
+      }
+      *out = unit_value();
+      return 0;
+    }
     case BI_PRINT_NL:
-        return vm_write_stdout("\n", 1, trap);
-    case BI_PRINT_I8:
-        return vm_print_i32((int32_t)args[0].v.i8, trap);
-    case BI_PRINT_U8:
-        return vm_print_u32((uint32_t)args[0].v.u8, trap);
-    case BI_CHAN_CREATE: {
-        RtChan *c = rt_chan_create_typed(args[0].v.i32,
-                                         (uint32_t)sizeof(Value));
-        Value cv = make_chan(c);
-        cv.type = h;
-        return vm_push(vm, cv, trap);
+    case BI_EPRINT_NL: {
+      if (nargs != 0) {
+        vm_error(vm, "E0201", span, "expected 0 arguments, got %zu", nargs);
+        return -1;
+      }
+      if (vm_write(vm, "\n", 1, bi == BI_EPRINT_NL ? 1 : 0) != 0) {
+        return -1;
+      }
+      *out = unit_value();
+      return 0;
     }
-    case BI_CHAN_SEND:
-    case BI_CHAN_TRY_SEND: {
-        bool ok;
-        if (args[0].v.chan == NULL ||
-            !vm_payload_prepare(vm, &args[1])) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        if (bid == (uint32_t)BI_CHAN_SEND) {
-            ok = rt_chan_send_bytes(args[0].v.chan, &args[1]);
-        } else {
-            ok = rt_chan_try_send_bytes(args[0].v.chan, &args[1]);
-        }
-        return vm_push(vm, make_bool(ok), trap);
+    case BI_ASSERT: {
+      if (nargs != 1) {
+        vm_error(vm, "E0201", span, "expected 1 argument, got %zu", nargs);
+        return -1;
+      }
+      if (args[0].kind != VK_BOOL) {
+        vm_error(vm, "E0200", span, "expected bool, found %s",
+                 vkind_name(args[0].kind));
+        return -1;
+      }
+      if (!args[0].as.b) {
+        vm_error(vm, "E0001", span, "assertion failed");
+        return -1;
+      }
+      *out = unit_value();
+      return 0;
     }
-    case BI_CHAN_RECV:
-    case BI_CHAN_TRY_RECV: {
-        Value recv;
-        Value *ref = args[1].v.ref;
-        bool ok;
-        memset(&recv, 0, sizeof(recv));
-        if (args[0].v.chan == NULL || ref == NULL || ref->type != t) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        if (bid == (uint32_t)BI_CHAN_RECV) {
-            ok = rt_chan_recv_bytes(args[0].v.chan, &recv);
-        } else {
-            ok = rt_chan_try_recv_bytes(args[0].v.chan, &recv);
-        }
-        if (ok) {
-            if (recv.type != t) {
-                *trap = VM_TRAP_R0000;
-                return false;
-            }
-            *ref = recv;
-        }
-        return vm_push(vm, make_bool(ok), trap);
-    }
-    case BI_CHAN_CLOSE:
-        if (args[0].v.chan == NULL) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        rt_chan_close(args[0].v.chan);
-        return true;
-    case BI_CHAN_IS_CLOSED:
-        if (args[0].v.chan == NULL) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        return vm_push(vm, make_bool(rt_chan_is_closed(args[0].v.chan)),
-                       trap);
-    case BI_MUTEX_CREATE: {
-        RtMutex *m;
-        if (h == TID_MUTEX) {
-            m = rt_mutex_create();
-        } else {
-            if (!vm_payload_prepare(vm, &args[0])) {
-                *trap = VM_TRAP_R0000;
-                return false;
-            }
-            m = rt_mutex_create_payload(sizeof(Value), &args[0]);
-        }
-        {
-            Value mv = make_mutex(m);
-            mv.type = h;
-            return vm_push(vm, mv, trap);
-        }
-    }
-    case BI_MUTEX_LOCK:
-        if (args[0].v.mutex == NULL) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        rt_mutex_lock(args[0].v.mutex);
-        return true;
-    case BI_MUTEX_UNLOCK:
-        if (args[0].v.mutex == NULL) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        rt_mutex_unlock(args[0].v.mutex);
-        return true;
-    case BI_MUTEX_GET: {
-        Value tmp;
-        Value outv;
-        Value *ref = args[1].v.ref;
-        memset(&tmp, 0, sizeof(tmp));
-        if (args[0].v.mutex == NULL || ref == NULL || ref->type != t) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        rt_mutex_get(args[0].v.mutex, &tmp);
-        if (tmp.type != t ||
-            !vm_value_clone_shared(vm->mod, &tmp, &outv)) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        *ref = outv;
-        return true;
-    }
-    case BI_MUTEX_SWAP: {
-        Value in = args[1];
-        Value outv;
-        memset(&outv, 0, sizeof(outv));
-        if (args[0].v.mutex == NULL || !vm_payload_prepare(vm, &in)) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        rt_mutex_swap(args[0].v.mutex, &in, &outv);
-        if (outv.type != t) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        return vm_push(vm, outv, trap);
-    }
-    case BI_ATOMIC_CREATE: {
-        uint64_t bits;
-        uint32_t width = vm_atomic_width_of(t);
-        if (width == 0u || !vm_scalar_bits_of(&args[0], &bits)) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        {
-            Value av = make_atomic(rt_atomic_create_typed(bits, width));
-            av.type = h;
-            return vm_push(vm, av, trap);
-        }
-    }
-    case BI_ATOMIC_LOAD:
-    case BI_ATOMIC_LOAD_ORD: {
-        uint64_t bits;
-        Value outv;
-        int32_t order = bid == (uint32_t)BI_ATOMIC_LOAD ? 4 : (int32_t)aux;
-        if (args[0].v.atomic == NULL) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        bits = rt_atomic_load_ord(args[0].v.atomic, order);
-        if (!vm_scalar_from_bits(t, bits, &outv)) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        return vm_push(vm, outv, trap);
-    }
-    case BI_ATOMIC_STORE:
-    case BI_ATOMIC_STORE_ORD: {
-        uint64_t bits;
-        int32_t order = bid == (uint32_t)BI_ATOMIC_STORE ? 4 : (int32_t)aux;
-        if (args[0].v.atomic == NULL ||
-            !vm_scalar_bits_of(&args[1], &bits)) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        rt_atomic_store_ord(args[0].v.atomic, bits, order);
-        return true;
-    }
-    case BI_ATOMIC_ADD:
-    case BI_ATOMIC_ADD_ORD: {
-        uint64_t bits;
-        uint64_t prev;
-        Value outv;
-        int32_t order = bid == (uint32_t)BI_ATOMIC_ADD ? 4 : (int32_t)aux;
-        if (args[0].v.atomic == NULL ||
-            !vm_scalar_bits_of(&args[1], &bits)) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        prev = rt_atomic_add_ord(args[0].v.atomic, bits, order);
-        if (!vm_scalar_from_bits(t, prev, &outv)) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        return vm_push(vm, outv, trap);
-    }
-    case BI_ATOMIC_CAS:
-    case BI_ATOMIC_CAS_ORD: {
-        uint64_t eb;
-        uint64_t db;
-        uint64_t prev;
-        Value outv;
-        int32_t order = bid == (uint32_t)BI_ATOMIC_CAS ? 4 : (int32_t)aux;
-        if (args[0].v.atomic == NULL ||
-            !vm_scalar_bits_of(&args[1], &eb) ||
-            !vm_scalar_bits_of(&args[2], &db)) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        prev = rt_atomic_cas_ord(args[0].v.atomic, eb, db, order);
-        if (!vm_scalar_from_bits(t, prev, &outv)) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        return vm_push(vm, outv, trap);
-    }
-    case BI_ATOMIC_FENCE_ORD:
-        rt_atomic_fence_ord((int32_t)aux);
-        return true;
-    case BI_ATOMIC_WAIT: {
-        uint64_t eb;
-        bool ok;
-        if (args[0].v.atomic == NULL ||
-            !vm_scalar_bits_of(&args[1], &eb)) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        ok = rt_atomic_wait(args[0].v.atomic, eb, args[2].v.i64);
-        return vm_push(vm, make_bool(ok), trap);
-    }
-    case BI_ATOMIC_WAKE_ONE:
-        if (args[0].v.atomic == NULL) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        rt_atomic_wake_one(args[0].v.atomic);
-        return true;
-    case BI_ATOMIC_WAKE_ALL:
-        if (args[0].v.atomic == NULL) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        rt_atomic_wake_all(args[0].v.atomic);
-        return true;
-    case BI_JOIN:
-    case BI_AWAIT:
-        if (args[0].v.thread == NULL) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        rt_thread_join(args[0].v.thread);
-        return true;
-    case BI_DETACH:
-        if (args[0].v.thread == NULL) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        rt_thread_detach(args[0].v.thread);
-        return true;
-    case BI_TASK_CANCEL: {
-        Value *ref = args[0].v.ref;
-        bool ok;
-        if (ref == NULL || ref->type != TID_THREAD) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        ok = rt_task_cancel(ref->v.thread);
-        return vm_push(vm, make_bool(ok), trap);
-    }
-    case BI_TASK_CANCELLED:
-        return vm_push(vm, make_bool(rt_task_cancelled()), trap);
-    case BI_TASK_SLEEP_MS:
-        return vm_push(vm, make_bool(rt_task_sleep_ms(args[0].v.i64)),
-                       trap);
-    case BI_TASK_SET_WORKERS:
-        rt_task_set_workers(args[0].v.i32);
-        return true;
-    case BI_THREAD_YIELD:
-        rt_thread_yield();
-        return true;
-    case BI_EXIT:
-        rt_exit(args[0].v.i32);
-        return true;
-    case BI_CLOCK_NOW_MS:
-        return vm_push(vm, make_i64(rt_clock_now_ms()), trap);
-    case BI_TIMER_AFTER:
-        return vm_push(vm, make_i64(rt_timer_after(args[0].v.i64)), trap);
-    case BI_TIMER_EXPIRED:
-        return vm_push(vm,
-                       make_bool(rt_timer_expired(args[0].v.i64)), trap);
-    case BI_TIMER_REMAINING_MS:
-        return vm_push(vm, make_i64(rt_timer_remaining_ms(args[0].v.i64)),
-                       trap);
-    case BI_TIMER_WAIT:
-        return vm_push(vm, make_bool(rt_timer_wait(args[0].v.i64)), trap);
-    case BI_TASK_AWAIT_TIMEOUT: {
-        Value *ref = args[0].v.ref;
-        bool ok;
-        if (ref == NULL || ref->type != TID_THREAD) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        ok = rt_task_await_timeout(ref->v.thread, args[1].v.i64);
-        return vm_push(vm, make_bool(ok), trap);
-    }
-    case BI_RAW_ALLOC: {
-        void *base;
-        if (args[0].v.i64 < 0 || (uint64_t)args[0].v.i64 > (uint64_t)SIZE_MAX) {
-            *trap = VM_TRAP_R0013;
-            return false;
-        }
-        base = rt_raw_alloc(args[0].v.i64);
-        vm_raw_register(base, (size_t)args[0].v.i64);
-        return vm_push(vm, make_raw_ptr(h, base, 0), trap);
-    }
-    case BI_RAW_FREE: {
-        if (args[0].v.ptr.raw_base != NULL) {
-            if (args[0].v.ptr.index != 0) {
-                *trap = VM_TRAP_R0000;
-                return false;
-            }
-            if (!vm_raw_unregister(args[0].v.ptr.raw_base)) {
-                *trap = VM_TRAP_R0000;
-                return false;
-            }
-            rt_raw_free(args[0].v.ptr.raw_base);
-            return true;
-        }
-        if (args[0].v.ptr.base == NULL) {
-            return true;
-        }
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    case BI_PTR_ADDR: {
-        uint64_t addr = 0;
-        if (args[0].v.ptr.raw_base != NULL) {
-            void *ap = vm_raw_check_access(&args[0], 0u, true, trap);
-            if (ap == NULL) {
-                return false;
-            }
-            addr = (uint64_t)(uintptr_t)ap;
-        } else if (args[0].v.ptr.base != NULL) {
-            addr = (uint64_t)(uintptr_t)&args[0].v.ptr.base[
-                args[0].v.ptr.index];
-        }
-        return vm_push(vm, make_u64(addr), trap);
-    }
-    case BI_PTR_FROM_ADDR: {
-        uint64_t addr = args[0].v.u64;
-        void *raw_base = NULL;
-        int64_t index = 0;
-        if (addr == 0u) {
-            return vm_push(vm, make_raw_ptr(h, NULL, 0), trap);
-        }
-        if (vm_raw_lookup(addr, &raw_base, &index) == NULL) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        return vm_push(vm, make_raw_ptr(h, raw_base, index), trap);
-    }
-    case BI_PTR_ATOMIC_LOAD:
-    case BI_PTR_ATOMIC_STORE:
-    case BI_PTR_ATOMIC_CAS:
-    case BI_PTR_ATOMIC_ADD: {
-        void *ap;
-        if (args[0].v.ptr.raw_base == NULL) {
-            if (args[0].v.ptr.base == NULL) {
-                *trap = VM_TRAP_R0014;
-            } else {
-                *trap = VM_TRAP_R0000;
-            }
-            return false;
-        }
-        ap = vm_raw_check_access(&args[0], sizeof(int64_t), false, trap);
-        if (ap == NULL) {
-            return false;
-        }
-        if (bid == (uint32_t)BI_PTR_ATOMIC_LOAD) {
-            return vm_push(vm, make_i64(rt_ptr_atomic_load(ap)), trap);
-        }
-        if (bid == (uint32_t)BI_PTR_ATOMIC_STORE) {
-            rt_ptr_atomic_store(ap, args[1].v.i64);
-            return true;
-        }
-        if (bid == (uint32_t)BI_PTR_ATOMIC_CAS) {
-            return vm_push(vm, make_i64(rt_ptr_atomic_cas(
-                                     ap, args[1].v.i64, args[2].v.i64)),
-                           trap);
-        }
-        return vm_push(vm, make_i64(rt_ptr_atomic_add(ap, args[1].v.i64)),
-                       trap);
-    }
-    case BI_THREAD_ALLOC_SETUP:
-        rt_thread_allocator_enable();
-        return true;
-    case BI_THREAD_ALLOC_RESET:
-        rt_thread_allocator_reset();
-        return true;
-    case BI_THREAD_ALLOC_ACTIVE:
-        return vm_push(vm, make_bool(rt_thread_allocator_active()), trap);
-    case BI_THREAD_ALLOC_COUNT:
-        return vm_push(vm,
-                       make_i64((int64_t)rt_thread_alloc_count()), trap);
-    case BI_THREAD_ALLOC_BYTES:
-        return vm_push(vm,
-                       make_i64((int64_t)rt_thread_alloc_bytes()), trap);
-    case BI_STR_LEN:
-        return vm_push(vm, make_i64((int64_t)(args[0].v.str.len &
-                                              RT_STR_LEN_MASK)), trap);
-    case BI_STR_BYTE:
-        if (args[1].v.i64 < 0 ||
-            (uint64_t)args[1].v.i64 >=
-                (uint64_t)(args[0].v.str.len & RT_STR_LEN_MASK)) {
-            *trap = VM_TRAP_R0011;
-            return false;
-        }
-        return vm_push(vm, make_i32(
-            (int32_t)args[0].v.str.data[(size_t)args[1].v.i64]), trap);
-    case BI_STR_SLICE: {
-        int64_t start = args[1].v.i64;
-        int64_t count = args[2].v.i64;
-        uint32_t real_len = args[0].v.str.len & RT_STR_LEN_MASK;
-        const uint8_t *p = NULL;
-        uint32_t n = 0;
-        if (start < 0 || count < 0 ||
-            (uint64_t)start > (uint64_t)real_len ||
-            (uint64_t)count > (uint64_t)real_len - (uint64_t)start) {
-            *trap = VM_TRAP_R0011;
-            return false;
-        }
-        rt_str_slice(args[0].v.str.data, args[0].v.str.len, start, count,
-                     &p, &n);
-        return vm_push(vm, make_str(p, n), trap);
+    case BI_STR_LEN: {
+      if (nargs != 1) {
+        vm_error(vm, "E0201", span, "expected 1 argument, got %zu", nargs);
+        return -1;
+      }
+      if (args[0].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "expected str, found %s",
+                 vkind_name(args[0].kind));
+        return -1;
+      }
+      *out = int_unsigned_value(VK_USIZE, (uint64_t)args[0].as.str.len);
+      return 0;
     }
     case BI_STR_CONCAT: {
-        const uint8_t *p = NULL;
-        uint32_t n = 0;
-        if ((uint64_t)(args[0].v.str.len & RT_STR_LEN_MASK) +
-                (uint64_t)(args[1].v.str.len & RT_STR_LEN_MASK) >
-            (uint64_t)RT_STR_LEN_MASK) {
-            *trap = VM_TRAP_R0013;
-            return false;
-        }
-        rt_str_concat(args[0].v.str.data, args[0].v.str.len,
-                      args[1].v.str.data, args[1].v.str.len, &p, &n);
-        return vm_push(vm, make_str(p, n), trap);
+      if (nargs != 2) {
+        vm_error(vm, "E0201", span, "expected 2 arguments, got %zu", nargs);
+        return -1;
+      }
+      if (args[0].kind != VK_STR || args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "expected str, found %s",
+                 args[0].kind != VK_STR ? vkind_name(args[0].kind)
+                                        : vkind_name(args[1].kind));
+        return -1;
+      }
+      if (concat_strings(vm, args[0].as.str.data, args[0].as.str.len,
+                         args[1].as.str.data, args[1].as.str.len,
+                         out) != 0) {
+        return -1;
+      }
+      return 0;
     }
-    case BI_STR_EQ:
-        return vm_push(vm, make_bool(rt_str_eq(
-            args[0].v.str.data, args[0].v.str.len,
-            args[1].v.str.data, args[1].v.str.len)), trap);
-    case BI_ASSERT:
-        if (!args[0].v.b) {
-            *trap = VM_TRAP_R0012;
-            return false;
-        }
-        return true;
-    case BI_BUF_NEW: {
-        VmBuf *b = vm->spare_bufs;
-        if (b != NULL) {
-            vm->spare_bufs = b->spare;
-            return vm_push(vm, make_buf(b), trap);
-        }
-        b = (VmBuf *)calloc(1, sizeof(VmBuf));
-        if (b == NULL) {
-            *trap = VM_TRAP_R0013;
-            return false;
-        }
-        b->next = vm->bufs;
-        vm->bufs = b;
-        return vm_push(vm, make_buf(b), trap);
+    case BI_NONE:
+      break;
+  }
+  vm_error(vm, "E0001", span, "unknown builtin");
+  return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Function invocation                                                 */
+/* ------------------------------------------------------------------ */
+
+static Flow exec_block(LangVm *vm, const LangBlock *blk);
+
+static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
+                           const Value *args, size_t nargs, Value *out) {
+  LangSpan span = call != NULL ? call->span : fn->name_span;
+  if (fn->kind != LANG_ITEM_FN || fn->as.fn.body == NULL) {
+    vm_error(vm, "E0100", span, "function '%s' has no body",
+             fn->name != NULL ? fn->name : "?");
+    return -1;
+  }
+  if (nargs != fn->as.fn.n_params) {
+    vm_error(vm, "E0201", span, "function '%s' expects %zu arguments, got %zu",
+             fn->name != NULL ? fn->name : "?",
+             fn->as.fn.n_params, nargs);
+    return -1;
+  }
+  if (vm->depth >= vm->max_depth) {
+    vm_error(vm, "E0001", span, "call depth limit exceeded (%u)",
+             vm->max_depth);
+    return -1;
+  }
+  vm->depth++;
+  Binding *saved_env = vm->env;
+  const char *saved_fn = vm->fn_name;
+  const LangItem *saved_cur = vm->cur_fn;
+  vm->env = NULL;
+  vm->fn_name = fn->name != NULL ? fn->name : "?";
+  vm->cur_fn = fn;
+
+  for (size_t i = 0; i < nargs; i++) {
+    Value copy;
+    if (value_copy(vm, &args[i], &copy) != 0) {
+      goto fail;
     }
-    case BI_BUF_RESERVE:
-        return vm_buf_reserve(args[0].v.vbuf, args[1].v.i64, trap);
-    case BI_BUF_FREE: {
-        VmBuf *b = args[0].v.vbuf;
-        if (b != NULL) {
-            vm_buf_release_storage(b);
-            if (imm != 0 && !b->shared) {
-                b->spare = vm->spare_bufs;
-                vm->spare_bufs = b;
+    if (env_push(vm, fn->as.fn.params[i].name, copy,
+                 fn->as.fn.params[i].type) != 0) {
+      goto fail;
+    }
+  }
+  Flow flow = exec_block(vm, fn->as.fn.body);
+  Value result = unit_value();
+  if (flow == FLOW_ABORT || vm->aborted) {
+    goto fail;
+  }
+  if (flow == FLOW_RETURN) {
+    result = vm->ret_val;
+    vm->ret_val = unit_value();
+    if (fn->as.fn.return_type != NULL &&
+        fn->as.fn.return_type->kind != LANG_TYPE_VOID) {
+      if (vm_coerce(vm, &result, fn->as.fn.return_type, span) != 0) {
+        goto fail;
+      }
+    } else {
+      result = unit_value();
+    }
+  } else if (flow == FLOW_NORMAL) {
+    if (fn->as.fn.return_type != NULL &&
+        fn->as.fn.return_type->kind != LANG_TYPE_VOID) {
+      vm_error(vm, "E0001", span,
+               "function '%s' reached end without returning a value",
+               fn->name != NULL ? fn->name : "?");
+      goto fail;
+    }
+    result = unit_value();
+  } else {
+    vm_error(vm, "E0001", span, "'break'/'continue' outside a loop");
+    goto fail;
+  }
+  env_pop(vm, NULL);
+  vm->env = saved_env;
+  vm->fn_name = saved_fn;
+  vm->cur_fn = saved_cur;
+  vm->depth--;
+  if (value_copy(vm, &result, out) != 0) {
+    return -1;
+  }
+  return 0;
+
+fail:
+  env_pop(vm, NULL);
+  vm->env = saved_env;
+  vm->fn_name = saved_fn;
+  vm->cur_fn = saved_cur;
+  vm->depth--;
+  return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Indexing / places                                                   */
+/* ------------------------------------------------------------------ */
+
+static int index_value(LangVm *vm, const Value *idx, size_t len,
+                       LangSpan span, size_t *out) {
+  if (!vk_is_int(idx->kind)) {
+    vm_error(vm, "E0200", span, "index must be an integer, found %s",
+             vkind_name(idx->kind));
+    return -1;
+  }
+  if (vk_is_signed_int(idx->kind)) {
+    int64_t sv = (int64_t)idx->as.u;
+    if (sv < 0) {
+      vm_trap(vm, "R0001", "bounds error", span);
+      return -1;
+    }
+    uint64_t uv = (uint64_t)sv;
+    if (uv >= (uint64_t)len) {
+      vm_trap(vm, "R0001", "bounds error", span);
+      return -1;
+    }
+    *out = (size_t)uv;
+    return 0;
+  }
+  uint64_t uv = idx->as.u;
+  if (uv >= (uint64_t)len) {
+    vm_trap(vm, "R0001", "bounds error", span);
+    return -1;
+  }
+  *out = (size_t)uv;
+  return 0;
+}
+
+static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
+  if (e->kind == LANG_EXPR_IDENT) {
+    Binding *b = env_find(vm, e->as.ident.name);
+    if (b == NULL) {
+      vm_error(vm, "E0100", e->span, "undefined name '%s'",
+               e->as.ident.name);
+      return -1;
+    }
+    *out = &b->val;
+    return 0;
+  }
+  if (e->kind == LANG_EXPR_FIELD) {
+    Value *base = NULL;
+    if (resolve_place(vm, e->as.field.base, &base) != 0) {
+      return -1;
+    }
+    if (base->kind != VK_STRUCT) {
+      vm_error(vm, "E0200", e->span, "field access requires a struct, found %s",
+               vkind_name(base->kind));
+      return -1;
+    }
+    size_t idx = 0;
+    if (!find_struct_field(base->as.st.decl, e->as.field.field, &idx)) {
+      vm_error(vm, "E0001", e->span, "unknown field '%s'",
+               e->as.field.field);
+      return -1;
+    }
+    *out = &base->as.st.fields[idx];
+    return 0;
+  }
+  if (e->kind == LANG_EXPR_INDEX) {
+    Value *base = NULL;
+    if (resolve_place(vm, e->as.index.base, &base) != 0) {
+      return -1;
+    }
+    if (base->kind != VK_ARRAY) {
+      vm_error(vm, "E0200", e->span,
+               "cannot assign to index of %s", vkind_name(base->kind));
+      return -1;
+    }
+    Value idx;
+    int rc = eval_expr(vm, e->as.index.index, NULL, &idx);
+    if (rc == EVAL_FLOW) {
+      return EVAL_FLOW;
+    }
+    if (rc != EVAL_OK) {
+      return -1;
+    }
+    size_t pos = 0;
+    if (index_value(vm, &idx, base->as.arr.len, e->span, &pos) != 0) {
+      return -1;
+    }
+    *out = &base->as.arr.elems[pos];
+    return 0;
+  }
+  vm_error(vm, "E0001", e->span, "invalid assignment target");
+  return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Expression evaluation                                               */
+/* ------------------------------------------------------------------ */
+
+static int parse_float_literal(LangVm *vm, const LangExpr *e, double *out) {
+  if (vm->src == NULL) {
+    vm_error(vm, "E0001", e->span,
+             "floating-point literal cannot be decoded without source");
+    return -1;
+  }
+  uint64_t start = (uint64_t)e->span.offset;
+  uint64_t len = (uint64_t)e->span.length;
+  if (start > (uint64_t)vm->src_len ||
+      len > (uint64_t)vm->src_len - start || len == 0 || len >= 128ULL) {
+    vm_error(vm, "E0001", e->span, "invalid floating-point literal span");
+    return -1;
+  }
+  char buf[128];
+  memcpy(buf, vm->src + (size_t)start, (size_t)len);
+  buf[(size_t)len] = '\0';
+  char *end = NULL;
+  errno = 0;
+  double d = strtod(buf, &end);
+  if (end == buf) {
+    vm_error(vm, "E0001", e->span, "invalid floating-point literal");
+    return -1;
+  }
+  *out = d;
+  return 0;
+}
+
+static int eval_int_literal(LangVm *vm, const LangExpr *e,
+                            const LangType *expect, Value *out) {
+  uint64_t raw = e->as.int_lit.value;
+  LangIntSuffix suf = e->as.int_lit.suffix;
+  if (suf != LANG_INT_SUFFIX_NONE) {
+    VKind k = VK_I32;
+    switch (suf) {
+      case LANG_INT_SUFFIX_I8:
+        k = VK_I8;
+        break;
+      case LANG_INT_SUFFIX_I16:
+        k = VK_I16;
+        break;
+      case LANG_INT_SUFFIX_I32:
+        k = VK_I32;
+        break;
+      case LANG_INT_SUFFIX_I64:
+        k = VK_I64;
+        break;
+      case LANG_INT_SUFFIX_U8:
+        k = VK_U8;
+        break;
+      case LANG_INT_SUFFIX_U16:
+        k = VK_U16;
+        break;
+      case LANG_INT_SUFFIX_U32:
+        k = VK_U32;
+        break;
+      case LANG_INT_SUFFIX_U64:
+        k = VK_U64;
+        break;
+      case LANG_INT_SUFFIX_ISIZE:
+        k = VK_ISIZE;
+        break;
+      case LANG_INT_SUFFIX_USIZE:
+        k = VK_USIZE;
+        break;
+      case LANG_INT_SUFFIX_NONE:
+      default:
+        k = VK_I32;
+        break;
+    }
+    if (vk_is_signed_int(k)) {
+      int64_t sv = (int64_t)raw;
+      if (raw > (uint64_t)INT64_MAX || !signed_range_ok(k, sv)) {
+        vm_error(vm, "E0001", e->span, "integer literal out of range for %s",
+                 vkind_name(k));
+        return -1;
+      }
+      *out = int_signed_value(k, sv);
+    } else {
+      if (!unsigned_range_ok(k, raw)) {
+        vm_error(vm, "E0001", e->span, "integer literal out of range for %s",
+                 vkind_name(k));
+        return -1;
+      }
+      *out = int_unsigned_value(k, raw);
+    }
+    return 0;
+  }
+  VKind hint = VK_I32;
+  if (expect_int_kind(vm, expect, &hint)) {
+    if (vk_is_signed_int(hint)) {
+      if (raw > (uint64_t)INT64_MAX) {
+        vm_error(vm, "E0001", e->span, "integer literal out of range for %s",
+                 vkind_name(hint));
+        return -1;
+      }
+      int64_t sv = (int64_t)raw;
+      if (!signed_range_ok(hint, sv)) {
+        vm_error(vm, "E0001", e->span, "integer literal out of range for %s",
+                 vkind_name(hint));
+        return -1;
+      }
+      *out = int_signed_value(hint, sv);
+      return 0;
+    }
+    if (!unsigned_range_ok(hint, raw)) {
+      vm_error(vm, "E0001", e->span, "integer literal out of range for %s",
+               vkind_name(hint));
+      return -1;
+    }
+    *out = int_unsigned_value(hint, raw);
+    return 0;
+  }
+  if (raw > (uint64_t)INT64_MAX) {
+    vm_error(vm, "E0001", e->span, "integer literal out of range");
+    return -1;
+  }
+  *out = int_signed_value(VK_INT_ANY, (int64_t)raw);
+  return 0;
+}
+
+static int eval_unary(LangVm *vm, const LangExpr *e, const LangType *expect,
+                      Value *out) {
+  const LangExpr *operand = e->as.unary.operand;
+  switch (e->as.unary.op) {
+    case LANG_UN_NEG: {
+      Value v;
+      int rc = eval_expr(vm, operand, NULL, &v);
+      if (rc != EVAL_OK) {
+        return rc == EVAL_FLOW ? EVAL_FLOW : -1;
+      }
+      if (v.kind == VK_INT_ANY) {
+        int64_t sv = (int64_t)v.as.u;
+        if (sv == INT64_MIN) {
+          vm_trap(vm, "R0002", "overflow", e->span);
+          return -1;
+        }
+        int64_t r = -sv;
+        VKind hint = VK_I32;
+        if (expect_int_kind(vm, expect, &hint)) {
+          if (vk_is_signed_int(hint)) {
+            if (!signed_range_ok(hint, r)) {
+              vm_error(vm, "E0001", e->span,
+                       "integer literal out of range for %s",
+                       vkind_name(hint));
+              return -1;
             }
+            *out = int_signed_value(hint, r);
+          } else {
+            if (r < 0 || !unsigned_range_ok(hint, (uint64_t)r)) {
+              vm_error(vm, "E0001", e->span,
+                       "integer literal out of range for %s",
+                       vkind_name(hint));
+              return -1;
+            }
+            *out = int_unsigned_value(hint, (uint64_t)r);
+          }
+          return 0;
         }
-        return true;
-    }
-    case BI_SLOT_LOAD:
-    case BI_SLOT_STORE:
-    case BI_SLOT_GET_OPT:
-    case BI_SLOT_TRY_PUSH:
-    case BI_SLOT_LOAD_LEN:
-    case BI_SLOT_REPLACE_LEN:
-        *trap = VM_TRAP_R0000;
-        return false;
-    case BI_EPRINT_STR:
-        (void)rt_write_stderr(args[0].v.str.data,
-                              args[0].v.str.len & RT_STR_LEN_MASK);
-        return true;
-    case BI_EPRINT_NL:
-        (void)rt_write_stderr("\n", 1);
-        return true;
-    case BI_FS_READ_FILE:
-    case BI_FS_LIST_DIR: {
-        const uint8_t *data = NULL;
-        uint32_t len = 0;
-        Value *ref = args[1].v.ref;
-        const BcTypeDef *td = vm_type(vm->mod, args[1].type);
-        bool ok;
-        if (td == NULL || td->base != TID_STR || ref == NULL ||
-            ref->type != TID_STR) {
-            *trap = VM_TRAP_R0000;
-            return false;
+        *out = int_signed_value(VK_INT_ANY, r);
+        return 0;
+      }
+      if (vk_is_int(v.kind)) {
+        if (vk_is_signed_int(v.kind)) {
+          int64_t x = (int64_t)v.as.u;
+          VKind k = v.kind;
+          if (k == VK_INT_ANY) {
+            k = VK_I32;
+          }
+          if (x == int_min_of(k)) {
+            vm_trap(vm, "R0002", "overflow", e->span);
+            return -1;
+          }
+          *out = int_signed_value(k, -x);
+          return 0;
         }
-        ok = (bid == BI_FS_LIST_DIR)
-                 ? rt_fs_list_dir(args[0].v.str.data, args[0].v.str.len,
-                                  &data, &len)
-                 : rt_fs_read_file(args[0].v.str.data, args[0].v.str.len,
-                                   &data, &len);
-        if (ok) {
-            *ref = make_str(data, len);
+        if (v.as.u != 0) {
+          vm_trap(vm, "R0002", "overflow", e->span);
+          return -1;
         }
-        return vm_push(vm, make_bool(ok), trap);
+        *out = int_unsigned_value(v.kind, 0);
+        return 0;
+      }
+      if (v.kind == VK_F32 || v.kind == VK_F64) {
+        Value r = v;
+        r.as.f = -v.as.f;
+        *out = r;
+        return 0;
+      }
+      vm_error(vm, "E0200", e->span,
+               "unary '-' requires a numeric operand, found %s",
+               vkind_name(v.kind));
+      return -1;
     }
-    case BI_FS_WRITE_FILE: {
-        bool ok = rt_fs_write_file(args[0].v.str.data, args[0].v.str.len,
-                                   args[1].v.str.data, args[1].v.str.len);
-        return vm_push(vm, make_bool(ok), trap);
+    case LANG_UN_NOT: {
+      Value v;
+      int rc = eval_expr(vm, operand, NULL, &v);
+      if (rc != EVAL_OK) {
+        return rc == EVAL_FLOW ? EVAL_FLOW : -1;
+      }
+      if (v.kind != VK_BOOL) {
+        vm_error(vm, "E0200", e->span, "'!' requires bool, found %s",
+                 vkind_name(v.kind));
+        return -1;
+      }
+      *out = bool_value(!v.as.b);
+      return 0;
     }
-    case BI_FS_EXISTS: {
-        bool ok = rt_fs_exists(args[0].v.str.data, args[0].v.str.len);
-        return vm_push(vm, make_bool(ok), trap);
+    case LANG_UN_BITNOT: {
+      Value v;
+      int rc = eval_expr(vm, operand, NULL, &v);
+      if (rc != EVAL_OK) {
+        return rc == EVAL_FLOW ? EVAL_FLOW : -1;
+      }
+      if (!vk_is_int(v.kind)) {
+        vm_error(vm, "E0200", e->span, "'~' requires an integer, found %s",
+                 vkind_name(v.kind));
+        return -1;
+      }
+      VKind k = v.kind == VK_INT_ANY ? VK_I32 : v.kind;
+      *out = int_from_bits(k, ~v.as.u);
+      return 0;
     }
-    case BI_ARG_COUNT:
-        return vm_push(vm, make_i32(rt_arg_count()), trap);
-    case BI_ARG_AT: {
-        const uint8_t *p = NULL;
-        uint32_t n = 0;
-        rt_arg_at(args[0].v.i32, &p, &n);
-        return vm_push(vm, make_str(p, n), trap);
+    case LANG_UN_MOVE: {
+      return eval_expr(vm, operand, expect, out);
     }
-    case BI_SLICE_LEN:
-    case BI_COUNT:
+    case LANG_UN_MUT: {
+      return eval_expr(vm, operand, expect, out);
+    }
+    case LANG_UN_ADDR:
+    case LANG_UN_ADDR_MUT:
+    case LANG_UN_DEREF:
     default:
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
+      vm_error(vm, "E0001", e->span,
+               "unary operator is not supported by the VM");
+      return -1;
+  }
 }
 
-static bool vm_arith_signed32(VmState *vm, const Frame *fr, BcOp op,
-                              TrapCode *trap) {
-    Value lv;
-    Value rv;
-    int32_t a;
-    int32_t b;
-    int32_t res = 0;
-    if (!vm_pop_typed(vm, fr, TID_I32, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_I32, &lv, trap)) {
-        return false;
+static int unify_int_pair(LangVm *vm, Value *a, Value *b, LangSpan span,
+                          VKind *out_kind) {
+  if (a->kind == VK_INT_ANY && b->kind == VK_INT_ANY) {
+    *out_kind = VK_I32;
+    if (coerce_to_kind(vm, a, VK_I32, span) != 0 ||
+        coerce_to_kind(vm, b, VK_I32, span) != 0) {
+      return -1;
     }
-    a = lv.v.i32;
-    b = rv.v.i32;
-    switch (op) {
-    case BC_ADD_I32: {
-        int64_t r = (int64_t)a + (int64_t)b;
-        if (r < INT32_MIN || r > INT32_MAX) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        res = (int32_t)r;
-        break;
+    return 0;
+  }
+  if (a->kind == VK_INT_ANY) {
+    if (coerce_to_kind(vm, a, b->kind, span) != 0) {
+      return -1;
     }
-    case BC_SUB_I32: {
-        int64_t r = (int64_t)a - (int64_t)b;
-        if (r < INT32_MIN || r > INT32_MAX) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        res = (int32_t)r;
-        break;
+    *out_kind = b->kind;
+    return 0;
+  }
+  if (b->kind == VK_INT_ANY) {
+    if (coerce_to_kind(vm, b, a->kind, span) != 0) {
+      return -1;
     }
-    case BC_MUL_I32: {
-        int64_t r = (int64_t)a * (int64_t)b;
-        if (r < INT32_MIN || r > INT32_MAX) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        res = (int32_t)r;
-        break;
-    }
-    case BC_DIV_I32:
-        if (b == 0) {
-            *trap = VM_TRAP_R0001_DIV;
-            return false;
-        }
-        if (a == INT32_MIN && b == -1) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        res = a / b;
-        break;
-    case BC_MOD_I32:
-        if (b == 0) {
-            *trap = VM_TRAP_R0001_MOD;
-            return false;
-        }
-        if (a == INT32_MIN && b == -1) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        res = a % b;
-        break;
-    case BC_AND_I32:
-        res = (int32_t)((uint32_t)a & (uint32_t)b);
-        break;
-    case BC_OR_I32:
-        res = (int32_t)((uint32_t)a | (uint32_t)b);
-        break;
-    case BC_XOR_I32:
-        res = (int32_t)((uint32_t)a ^ (uint32_t)b);
-        break;
-    case BC_SHL_I32:
-        if (b < 0 || b >= 32) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        res = (int32_t)((uint32_t)a << (uint32_t)b);
-        break;
-    case BC_SHR_I32: {
-        uint32_t u = (uint32_t)a;
-        uint32_t k;
-        if (b < 0 || b >= 32) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        k = (uint32_t)b;
-        if (k == 0u) {
-            res = (int32_t)u;
-        } else if ((u >> 31) != 0u) {
-            res = (int32_t)((u >> k) | (UINT32_MAX << (32u - k)));
-        } else {
-            res = (int32_t)(u >> k);
-        }
-        break;
-    }
-    default:
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_push(vm, make_i32(res), trap);
+    *out_kind = a->kind;
+    return 0;
+  }
+  if (a->kind != b->kind) {
+    vm_error(vm, "E0200", span, "type mismatch in binary operator: %s and %s",
+             vkind_name(a->kind), vkind_name(b->kind));
+    return -1;
+  }
+  *out_kind = a->kind;
+  return 0;
 }
 
-static bool vm_arith_signed64(VmState *vm, const Frame *fr, BcOp op,
-                              TrapCode *trap) {
-    Value lv;
-    Value rv;
-    int64_t a;
-    int64_t b;
-    int64_t res = 0;
-    if (!vm_pop_typed(vm, fr, TID_I64, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_I64, &lv, trap)) {
-        return false;
+static int eval_binary(LangVm *vm, const LangExpr *e, const LangType *expect,
+                       Value *out) {
+  LangBinaryOp op = e->as.binary.op;
+  LangSpan span = e->span;
+  if (op == LANG_BIN_AND || op == LANG_BIN_OR) {
+    Value l;
+    int rc = eval_expr(vm, e->as.binary.lhs, NULL, &l);
+    if (rc != EVAL_OK) {
+      return rc == EVAL_FLOW ? EVAL_FLOW : -1;
     }
-    a = lv.v.i64;
-    b = rv.v.i64;
-    switch (op) {
-    case BC_ADD_I64:
-        if (__builtin_add_overflow(a, b, &res)) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        break;
-    case BC_SUB_I64:
-        if (__builtin_sub_overflow(a, b, &res)) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        break;
-    case BC_MUL_I64:
-        if (__builtin_mul_overflow(a, b, &res)) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        break;
-    case BC_DIV_I64:
-        if (b == 0) {
-            *trap = VM_TRAP_R0001_DIV;
-            return false;
-        }
-        if (a == INT64_MIN && b == -1) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        res = a / b;
-        break;
-    case BC_MOD_I64:
-        if (b == 0) {
-            *trap = VM_TRAP_R0001_MOD;
-            return false;
-        }
-        if (a == INT64_MIN && b == -1) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        res = a % b;
-        break;
-    case BC_AND_I64:
-        res = (int64_t)((uint64_t)a & (uint64_t)b);
-        break;
-    case BC_OR_I64:
-        res = (int64_t)((uint64_t)a | (uint64_t)b);
-        break;
-    case BC_XOR_I64:
-        res = (int64_t)((uint64_t)a ^ (uint64_t)b);
-        break;
-    case BC_SHL_I64:
-        if (b < 0 || b >= 64) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        res = (int64_t)((uint64_t)a << (uint32_t)b);
-        break;
-    case BC_SHR_I64: {
-        uint64_t u = (uint64_t)a;
-        uint32_t k;
-        if (b < 0 || b >= 64) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        k = (uint32_t)b;
-        if (k == 0u) {
-            res = (int64_t)u;
-        } else if ((u >> 63) != 0u) {
-            res = (int64_t)((u >> k) | (UINT64_MAX << (64u - k)));
-        } else {
-            res = (int64_t)(u >> k);
-        }
-        break;
+    if (l.kind != VK_BOOL) {
+      vm_error(vm, "E0200", span, "logical operator requires bool, found %s",
+               vkind_name(l.kind));
+      return -1;
     }
-    default:
-        *trap = VM_TRAP_R0000;
-        return false;
+    if (op == LANG_BIN_AND && !l.as.b) {
+      *out = bool_value(0);
+      return 0;
     }
-    return vm_push(vm, make_i64(res), trap);
-}
+    if (op == LANG_BIN_OR && l.as.b) {
+      *out = bool_value(1);
+      return 0;
+    }
+    Value r;
+    rc = eval_expr(vm, e->as.binary.rhs, NULL, &r);
+    if (rc != EVAL_OK) {
+      return rc == EVAL_FLOW ? EVAL_FLOW : -1;
+    }
+    if (r.kind != VK_BOOL) {
+      vm_error(vm, "E0200", span, "logical operator requires bool, found %s",
+               vkind_name(r.kind));
+      return -1;
+    }
+    *out = bool_value(op == LANG_BIN_AND ? r.as.b : r.as.b);
+    (void)out;
+    return 0;
+  }
 
-static bool vm_arith_unsigned32(VmState *vm, const Frame *fr, BcOp op,
-                                TrapCode *trap) {
-    Value lv;
-    Value rv;
-    uint32_t a;
-    uint32_t b;
-    uint32_t res = 0;
-    if (!vm_pop_typed(vm, fr, TID_U32, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_U32, &lv, trap)) {
-        return false;
-    }
-    a = lv.v.u32;
-    b = rv.v.u32;
-    switch (op) {
-    case BC_ADD_U32:
-        res = (uint32_t)(a + b);
-        break;
-    case BC_SUB_U32:
-        res = (uint32_t)(a - b);
-        break;
-    case BC_MUL_U32:
-        res = (uint32_t)(a * b);
-        break;
-    case BC_DIV_U32:
-        if (b == 0) {
-            *trap = VM_TRAP_R0001_DIV;
-            return false;
-        }
-        res = a / b;
-        break;
-    case BC_MOD_U32:
-        if (b == 0) {
-            *trap = VM_TRAP_R0001_MOD;
-            return false;
-        }
-        res = a % b;
-        break;
-    case BC_AND_U32:
-        res = a & b;
-        break;
-    case BC_OR_U32:
-        res = a | b;
-        break;
-    case BC_XOR_U32:
-        res = a ^ b;
-        break;
-    case BC_SHL_U32:
-        if (b >= 32u) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        res = (uint32_t)(a << b);
-        break;
-    case BC_SHR_U32:
-        if (b >= 32u) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        res = a >> b;
-        break;
-    default:
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_push(vm, make_u32(res), trap);
-}
+  int is_arith = op == LANG_BIN_ADD || op == LANG_BIN_SUB ||
+                 op == LANG_BIN_MUL || op == LANG_BIN_DIV ||
+                 op == LANG_BIN_MOD || op == LANG_BIN_BITAND ||
+                 op == LANG_BIN_BITOR || op == LANG_BIN_BITXOR;
+  const LangType *hint = is_arith ? expect : NULL;
+  if (op == LANG_BIN_SHL || op == LANG_BIN_SHR) {
+    hint = expect;
+  }
+  Value l;
+  Value r;
+  int rc = eval_expr(vm, e->as.binary.lhs, hint, &l);
+  if (rc != EVAL_OK) {
+    return rc == EVAL_FLOW ? EVAL_FLOW : -1;
+  }
+  rc = eval_expr(vm, e->as.binary.rhs, op == LANG_BIN_SHL || op == LANG_BIN_SHR
+                                              ? NULL
+                                              : hint,
+                 &r);
+  if (rc != EVAL_OK) {
+    return rc == EVAL_FLOW ? EVAL_FLOW : -1;
+  }
 
-static bool vm_arith_unsigned64(VmState *vm, const Frame *fr, BcOp op,
-                                TrapCode *trap) {
-    Value lv;
-    Value rv;
-    uint64_t a;
-    uint64_t b;
+  if (op == LANG_BIN_SHL || op == LANG_BIN_SHR) {
+    if (!vk_is_int(l.kind) || !vk_is_int(r.kind)) {
+      vm_error(vm, "E0200", span, "shift requires integer operands, found %s "
+                                  "and %s",
+               vkind_name(l.kind), vkind_name(r.kind));
+      return -1;
+    }
+    VKind k = l.kind == VK_INT_ANY ? VK_I32 : l.kind;
+    if (l.kind == VK_INT_ANY) {
+      if (coerce_to_kind(vm, &l, k, span) != 0) {
+        return -1;
+      }
+    }
+    uint64_t shift = 0;
+    if (vk_is_signed_int(r.kind)) {
+      int64_t sv = (int64_t)r.as.u;
+      if (sv < 0) {
+        vm_trap(vm, "R0002", "overflow", span);
+        return -1;
+      }
+      shift = (uint64_t)sv;
+    } else {
+      shift = r.as.u;
+    }
+    unsigned bits = vk_int_bits_checked(k);
+    if (shift >= (uint64_t)bits) {
+      vm_trap(vm, "R0002", "overflow", span);
+      return -1;
+    }
+    uint64_t lbits = l.as.u & width_mask(k);
     uint64_t res = 0;
-    if (!vm_pop_typed(vm, fr, TID_U64, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_U64, &lv, trap)) {
-        return false;
-    }
-    a = lv.v.u64;
-    b = rv.v.u64;
-    switch (op) {
-    case BC_ADD_U64:
-        res = a + b;
-        break;
-    case BC_SUB_U64:
-        res = a - b;
-        break;
-    case BC_MUL_U64:
-        res = a * b;
-        break;
-    case BC_DIV_U64:
-        if (b == 0) {
-            *trap = VM_TRAP_R0001_DIV;
-            return false;
-        }
-        res = a / b;
-        break;
-    case BC_MOD_U64:
-        if (b == 0) {
-            *trap = VM_TRAP_R0001_MOD;
-            return false;
-        }
-        res = a % b;
-        break;
-    case BC_AND_U64:
-        res = a & b;
-        break;
-    case BC_OR_U64:
-        res = a | b;
-        break;
-    case BC_XOR_U64:
-        res = a ^ b;
-        break;
-    case BC_SHL_U64:
-        if (b >= 64u) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        res = a << b;
-        break;
-    case BC_SHR_U64:
-        if (b >= 64u) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
-        res = a >> b;
-        break;
-    default:
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_push(vm, make_u64(res), trap);
-}
-
-static bool vm_cmp_signed32(VmState *vm, const Frame *fr, BcOp op,
-                            TrapCode *trap) {
-    Value lv;
-    Value rv;
-    bool res = false;
-    if (!vm_pop_typed(vm, fr, TID_I32, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_I32, &lv, trap)) {
-        return false;
-    }
-    switch (op) {
-    case BC_EQ_I32: res = lv.v.i32 == rv.v.i32; break;
-    case BC_NE_I32: res = lv.v.i32 != rv.v.i32; break;
-    case BC_LT_I32: res = lv.v.i32 < rv.v.i32; break;
-    case BC_LE_I32: res = lv.v.i32 <= rv.v.i32; break;
-    case BC_GT_I32: res = lv.v.i32 > rv.v.i32; break;
-    case BC_GE_I32: res = lv.v.i32 >= rv.v.i32; break;
-    default:
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_push(vm, make_bool(res), trap);
-}
-
-static bool vm_cmp_signed64(VmState *vm, const Frame *fr, BcOp op,
-                            TrapCode *trap) {
-    Value lv;
-    Value rv;
-    bool res = false;
-    if (!vm_pop_typed(vm, fr, TID_I64, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_I64, &lv, trap)) {
-        return false;
-    }
-    switch (op) {
-    case BC_EQ_I64: res = lv.v.i64 == rv.v.i64; break;
-    case BC_NE_I64: res = lv.v.i64 != rv.v.i64; break;
-    case BC_LT_I64: res = lv.v.i64 < rv.v.i64; break;
-    case BC_LE_I64: res = lv.v.i64 <= rv.v.i64; break;
-    case BC_GT_I64: res = lv.v.i64 > rv.v.i64; break;
-    case BC_GE_I64: res = lv.v.i64 >= rv.v.i64; break;
-    default:
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_push(vm, make_bool(res), trap);
-}
-
-static bool vm_cmp_unsigned32(VmState *vm, const Frame *fr, BcOp op,
-                              TrapCode *trap) {
-    Value lv;
-    Value rv;
-    bool res = false;
-    if (!vm_pop_typed(vm, fr, TID_U32, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_U32, &lv, trap)) {
-        return false;
-    }
-    switch (op) {
-    case BC_EQ_U32: res = lv.v.u32 == rv.v.u32; break;
-    case BC_NE_U32: res = lv.v.u32 != rv.v.u32; break;
-    case BC_LT_U32: res = lv.v.u32 < rv.v.u32; break;
-    case BC_LE_U32: res = lv.v.u32 <= rv.v.u32; break;
-    case BC_GT_U32: res = lv.v.u32 > rv.v.u32; break;
-    case BC_GE_U32: res = lv.v.u32 >= rv.v.u32; break;
-    default:
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_push(vm, make_bool(res), trap);
-}
-
-static bool vm_cmp_unsigned64(VmState *vm, const Frame *fr, BcOp op,
-                              TrapCode *trap) {
-    Value lv;
-    Value rv;
-    bool res = false;
-    if (!vm_pop_typed(vm, fr, TID_U64, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_U64, &lv, trap)) {
-        return false;
-    }
-    switch (op) {
-    case BC_EQ_U64: res = lv.v.u64 == rv.v.u64; break;
-    case BC_NE_U64: res = lv.v.u64 != rv.v.u64; break;
-    case BC_LT_U64: res = lv.v.u64 < rv.v.u64; break;
-    case BC_LE_U64: res = lv.v.u64 <= rv.v.u64; break;
-    case BC_GT_U64: res = lv.v.u64 > rv.v.u64; break;
-    case BC_GE_U64: res = lv.v.u64 >= rv.v.u64; break;
-    default:
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_push(vm, make_bool(res), trap);
-}
-
-static bool vm_cmp_bool(VmState *vm, const Frame *fr, BcOp op,
-                        TrapCode *trap) {
-    Value lv;
-    Value rv;
-    bool res;
-    if (!vm_pop_typed(vm, fr, TID_BOOL, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_BOOL, &lv, trap)) {
-        return false;
-    }
-    if (op == BC_EQ_BOOL) {
-        res = (lv.v.b == rv.v.b);
-    } else if (op == BC_NE_BOOL) {
-        res = (lv.v.b != rv.v.b);
+    if (op == LANG_BIN_SHL) {
+      res = (lbits << (unsigned)shift) & width_mask(k);
     } else {
-        *trap = VM_TRAP_R0000;
-        return false;
+      int negative = vk_is_signed_int(k) && (int64_t)l.as.u < 0;
+      res = lbits >> (unsigned)shift;
+      if (negative && shift > 0 && bits <= 64u) {
+        unsigned sh = (unsigned)shift;
+        uint64_t fill = ~((1ULL << (bits - sh)) - 1ULL);
+        if (bits == 64u && sh == 64u) {
+          fill = UINT64_MAX;
+        }
+        res |= fill & width_mask(k);
+      }
     }
-    return vm_push(vm, make_bool(res), trap);
-}
+    *out = int_from_bits(k, res);
+    return 0;
+  }
 
-static bool vm_cmp_str(VmState *vm, const Frame *fr, BcOp op,
-                       TrapCode *trap) {
-    Value lv;
-    Value rv;
-    int32_t cmp;
-    bool res;
-    if (!vm_pop_typed(vm, fr, TID_STR, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_STR, &lv, trap)) {
-        return false;
+  if (op == LANG_BIN_ADD && l.kind == VK_STR && r.kind == VK_STR) {
+    if (concat_strings(vm, l.as.str.data, l.as.str.len, r.as.str.data,
+                       r.as.str.len, out) != 0) {
+      return -1;
     }
-    cmp = rt_str_cmp(lv.v.str.data, lv.v.str.len,
-                     rv.v.str.data, rv.v.str.len);
+    return 0;
+  }
+
+  int is_cmp = op == LANG_BIN_EQ || op == LANG_BIN_NE || op == LANG_BIN_LT ||
+               op == LANG_BIN_LE || op == LANG_BIN_GT || op == LANG_BIN_GE;
+
+  if (l.kind == VK_STR || r.kind == VK_STR) {
+    if (l.kind != VK_STR || r.kind != VK_STR) {
+      vm_error(vm, "E0200", span, "type mismatch in binary operator: %s and %s",
+               vkind_name(l.kind), vkind_name(r.kind));
+      return -1;
+    }
+    if (!is_cmp) {
+      vm_error(vm, "E0200", span, "operator not supported for str");
+      return -1;
+    }
+    size_t minlen = l.as.str.len < r.as.str.len ? l.as.str.len : r.as.str.len;
+    int c = minlen > 0 ? memcmp(l.as.str.data, r.as.str.data, minlen) : 0;
+    if (c == 0) {
+      if (l.as.str.len < r.as.str.len) {
+        c = -1;
+      } else if (l.as.str.len > r.as.str.len) {
+        c = 1;
+      }
+    }
+    int res = 0;
     switch (op) {
-    case BC_LT_STR: res = cmp < 0; break;
-    case BC_LE_STR: res = cmp <= 0; break;
-    case BC_GT_STR: res = cmp > 0; break;
-    case BC_GE_STR: res = cmp >= 0; break;
-    default:
-        *trap = VM_TRAP_R0000;
-        return false;
+      case LANG_BIN_EQ:
+        res = c == 0;
+        break;
+      case LANG_BIN_NE:
+        res = c != 0;
+        break;
+      case LANG_BIN_LT:
+        res = c < 0;
+        break;
+      case LANG_BIN_LE:
+        res = c <= 0;
+        break;
+      case LANG_BIN_GT:
+        res = c > 0;
+        break;
+      case LANG_BIN_GE:
+        res = c >= 0;
+        break;
+      default:
+        break;
     }
-    return vm_push(vm, make_bool(res), trap);
-}
+    *out = bool_value(res);
+    return 0;
+  }
 
-static bool vm_neg_signed32(VmState *vm, const Frame *fr, TrapCode *trap) {
-    Value v;
-    int32_t a;
-    if (!vm_pop_typed(vm, fr, TID_I32, &v, trap)) {
-        return false;
+  if (l.kind == VK_BOOL || r.kind == VK_BOOL) {
+    if (l.kind != VK_BOOL || r.kind != VK_BOOL ||
+        (op != LANG_BIN_EQ && op != LANG_BIN_NE)) {
+      vm_error(vm, "E0200", span, "type mismatch in binary operator: %s and %s",
+               vkind_name(l.kind), vkind_name(r.kind));
+      return -1;
     }
-    a = v.v.i32;
-    if (a == INT32_MIN) {
-        *trap = VM_TRAP_R0002;
-        return false;
-    }
-    return vm_push(vm, make_i32(-a), trap);
-}
+    int eq = l.as.b == r.as.b;
+    *out = bool_value(op == LANG_BIN_EQ ? eq : !eq);
+    return 0;
+  }
 
-static bool vm_neg_signed64(VmState *vm, const Frame *fr, TrapCode *trap) {
-    Value v;
-    int64_t a;
-    if (!vm_pop_typed(vm, fr, TID_I64, &v, trap)) {
-        return false;
+  if ((l.kind == VK_F32 || l.kind == VK_F64) ||
+      (r.kind == VK_F32 || r.kind == VK_F64)) {
+    if (!((l.kind == VK_F32 || l.kind == VK_F64) &&
+          (r.kind == VK_F32 || r.kind == VK_F64))) {
+      vm_error(vm, "E0200", span, "type mismatch in binary operator: %s and %s",
+               vkind_name(l.kind), vkind_name(r.kind));
+      return -1;
     }
-    a = v.v.i64;
-    if (a == INT64_MIN) {
-        *trap = VM_TRAP_R0002;
-        return false;
+    if (l.kind != r.kind) {
+      VKind target = l.kind == VK_F64 || r.kind == VK_F64 ? VK_F64 : VK_F32;
+      if (coerce_to_kind(vm, &l, target, span) != 0 ||
+          coerce_to_kind(vm, &r, target, span) != 0) {
+        return -1;
+      }
     }
-    return vm_push(vm, make_i64(-a), trap);
-}
+    double x = l.as.f;
+    double y = r.as.f;
+    if (op == LANG_BIN_ADD) {
+      l.as.f = x + y;
+      *out = l;
+      return 0;
+    }
+    if (op == LANG_BIN_SUB) {
+      l.as.f = x - y;
+      *out = l;
+      return 0;
+    }
+    if (op == LANG_BIN_MUL) {
+      l.as.f = x * y;
+      *out = l;
+      return 0;
+    }
+    if (op == LANG_BIN_DIV) {
+      l.as.f = x / y;
+      *out = l;
+      return 0;
+    }
+    if (is_cmp) {
+      int res = 0;
+      switch (op) {
+        case LANG_BIN_EQ:
+          res = x == y;
+          break;
+        case LANG_BIN_NE:
+          res = x != y;
+          break;
+        case LANG_BIN_LT:
+          res = x < y;
+          break;
+        case LANG_BIN_LE:
+          res = x <= y;
+          break;
+        case LANG_BIN_GT:
+          res = x > y;
+          break;
+        case LANG_BIN_GE:
+          res = x >= y;
+          break;
+        default:
+          break;
+      }
+      *out = bool_value(res);
+      return 0;
+    }
+    vm_error(vm, "E0200", span, "operator not supported for floating point");
+    return -1;
+  }
 
-static bool vm_not_bool(VmState *vm, const Frame *fr, TrapCode *trap) {
-    Value v;
-    if (!vm_pop_typed(vm, fr, TID_BOOL, &v, trap)) {
-        return false;
-    }
-    return vm_push(vm, make_bool(!v.v.b), trap);
-}
+  if (!vk_is_int(l.kind) || !vk_is_int(r.kind)) {
+    vm_error(vm, "E0200", span, "type mismatch in binary operator: %s and %s",
+             vkind_name(l.kind), vkind_name(r.kind));
+    return -1;
+  }
 
-static bool vm_bitnot_i32(VmState *vm, const Frame *fr, TrapCode *trap) {
-    Value v;
-    if (!vm_pop_typed(vm, fr, TID_I32, &v, trap)) {
-        return false;
-    }
-    return vm_push(vm, make_i32((int32_t)(~(uint32_t)v.v.i32)), trap);
-}
-
-static bool vm_bitnot_i64(VmState *vm, const Frame *fr, TrapCode *trap) {
-    Value v;
-    if (!vm_pop_typed(vm, fr, TID_I64, &v, trap)) {
-        return false;
-    }
-    return vm_push(vm, make_i64((int64_t)(~(uint64_t)v.v.i64)), trap);
-}
-
-static bool vm_bitnot_u32(VmState *vm, const Frame *fr, TrapCode *trap) {
-    Value v;
-    if (!vm_pop_typed(vm, fr, TID_U32, &v, trap)) {
-        return false;
-    }
-    return vm_push(vm, make_u32(~v.v.u32), trap);
-}
-
-static bool vm_bitnot_u64(VmState *vm, const Frame *fr, TrapCode *trap) {
-    Value v;
-    if (!vm_pop_typed(vm, fr, TID_U64, &v, trap)) {
-        return false;
-    }
-    return vm_push(vm, make_u64(~v.v.u64), trap);
-}
-
-static bool vm_arith_float32(VmState *vm, const Frame *fr, BcOp op,
-                             TrapCode *trap) {
-    Value lv;
-    Value rv;
-    float a;
-    float b;
-    float r;
-    if (!vm_pop_typed(vm, fr, TID_F32, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_F32, &lv, trap)) {
-        return false;
-    }
-    a = lv.v.f32;
-    b = rv.v.f32;
-    if (op == BC_ADD_F32) {
-        r = rt_add_f32(a, b);
-    } else if (op == BC_SUB_F32) {
-        r = rt_sub_f32(a, b);
-    } else if (op == BC_MUL_F32) {
-        r = rt_mul_f32(a, b);
-    } else if (op == BC_DIV_F32) {
-        r = rt_div_f32(a, b);
+  VKind k = VK_I32;
+  if (unify_int_pair(vm, &l, &r, span, &k) != 0) {
+    return -1;
+  }
+  if (is_cmp) {
+    int res = 0;
+    int c = 0;
+    if (vk_is_signed_int(k)) {
+      int64_t x = (int64_t)l.as.u;
+      int64_t y = (int64_t)r.as.u;
+      c = x < y ? -1 : (x > y ? 1 : 0);
     } else {
-        *trap = VM_TRAP_R0000;
-        return false;
+      uint64_t x = l.as.u;
+      uint64_t y = r.as.u;
+      c = x < y ? -1 : (x > y ? 1 : 0);
     }
-    return vm_push(vm, make_f32(r), trap);
+    switch (op) {
+      case LANG_BIN_EQ:
+        res = c == 0;
+        break;
+      case LANG_BIN_NE:
+        res = c != 0;
+        break;
+      case LANG_BIN_LT:
+        res = c < 0;
+        break;
+      case LANG_BIN_LE:
+        res = c <= 0;
+        break;
+      case LANG_BIN_GT:
+        res = c > 0;
+        break;
+      case LANG_BIN_GE:
+        res = c >= 0;
+        break;
+      default:
+        break;
+    }
+    *out = bool_value(res);
+    return 0;
+  }
+  if (op == LANG_BIN_BITAND) {
+    *out = int_from_bits(k, l.as.u & r.as.u);
+    return 0;
+  }
+  if (op == LANG_BIN_BITOR) {
+    *out = int_from_bits(k, l.as.u | r.as.u);
+    return 0;
+  }
+  if (op == LANG_BIN_BITXOR) {
+    *out = int_from_bits(k, l.as.u ^ r.as.u);
+    return 0;
+  }
+  if (checked_binary_int(vm, op, k, l, r, span, out) != 0) {
+    return -1;
+  }
+  return 0;
 }
 
-static bool vm_arith_float64(VmState *vm, const Frame *fr, BcOp op,
-                             TrapCode *trap) {
-    Value lv;
-    Value rv;
-    double a;
-    double b;
-    double r;
-    if (!vm_pop_typed(vm, fr, TID_F64, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_F64, &lv, trap)) {
-        return false;
+static int eval_array_literal(LangVm *vm, const LangExpr *e,
+                              const LangType *expect, Value *out) {
+  const LangType *at = expect != NULL ? resolve_type(vm, expect) : NULL;
+  size_t count = e->as.array.count;
+  Value *elems = NULL;
+  if (count > 0) {
+    if (count > SIZE_MAX / sizeof(Value)) {
+      vm_oom(vm);
+      return -1;
     }
-    a = lv.v.f64;
-    b = rv.v.f64;
-    if (op == BC_ADD_F64) {
-        r = rt_add_f64(a, b);
-    } else if (op == BC_SUB_F64) {
-        r = rt_sub_f64(a, b);
-    } else if (op == BC_MUL_F64) {
-        r = rt_mul_f64(a, b);
-    } else if (op == BC_DIV_F64) {
-        r = rt_div_f64(a, b);
+    elems = (Value *)vm_alloc(vm, count * sizeof(Value));
+    if (elems == NULL) {
+      return -1;
+    }
+  }
+  VKind ek = VK_I32;
+  const LangType *et = NULL;
+  if (at != NULL && at->kind == LANG_TYPE_ARRAY) {
+    if (at->array_len >= 0 && (uint64_t)at->array_len != (uint64_t)count) {
+      vm_error(vm, "E0200", e->span,
+               "array length mismatch: expected %" PRId64 ", found %zu",
+               at->array_len, count);
+      return -1;
+    }
+    et = at->elem;
+    const LangType *ret = resolve_type(vm, et);
+    VKind tmp;
+    if (ret != NULL && langtype_to_vkind(ret, &tmp)) {
+      ek = tmp;
+    }
+    for (size_t i = 0; i < count; i++) {
+      int rc = eval_expr(vm, e->as.array.elems[i], et, &elems[i]);
+      if (rc == EVAL_FLOW) {
+        return EVAL_FLOW;
+      }
+      if (rc != EVAL_OK) {
+        return -1;
+      }
+      if (vm_coerce(vm, &elems[i], et, e->as.array.elems[i]->span) != 0) {
+        return -1;
+      }
+    }
+  } else {
+    int have_kind = 0;
+    for (size_t i = 0; i < count; i++) {
+      int rc = eval_expr(vm, e->as.array.elems[i], NULL, &elems[i]);
+      if (rc == EVAL_FLOW) {
+        return EVAL_FLOW;
+      }
+      if (rc != EVAL_OK) {
+        return -1;
+      }
+      if (!vk_is_int(elems[i].kind)) {
+        if (!have_kind) {
+          ek = elems[i].kind;
+          have_kind = 1;
+        } else if (ek != elems[i].kind) {
+          vm_error(vm, "E0200", e->as.array.elems[i]->span,
+                   "array element type mismatch: %s and %s",
+                   vkind_name(ek), vkind_name(elems[i].kind));
+          return -1;
+        }
+      } else if (elems[i].kind != VK_INT_ANY) {
+        if (!have_kind) {
+          ek = elems[i].kind;
+          have_kind = 1;
+        } else if (ek != elems[i].kind) {
+          vm_error(vm, "E0200", e->as.array.elems[i]->span,
+                   "array element type mismatch: %s and %s",
+                   vkind_name(ek), vkind_name(elems[i].kind));
+          return -1;
+        }
+      }
+    }
+    if (!have_kind) {
+      ek = VK_I32;
+    }
+    for (size_t i = 0; i < count; i++) {
+      if (elems[i].kind != ek) {
+        if (coerce_to_kind(vm, &elems[i], ek, e->as.array.elems[i]->span) !=
+            0) {
+          return -1;
+        }
+      }
+    }
+  }
+  memset(out, 0, sizeof(*out));
+  out->kind = VK_ARRAY;
+  out->as.arr.elems = elems;
+  out->as.arr.len = count;
+  out->as.arr.elem_kind = ek;
+  out->as.arr.elem_type = et;
+  return 0;
+}
+
+static int eval_call(LangVm *vm, const LangExpr *e, Value *out) {
+  const LangExpr *callee = e->as.call.callee;
+  size_t nargs = e->as.call.n_args;
+
+  if (callee->kind == LANG_EXPR_PATH) {
+    const LangNamePath *p = &callee->as.path.path;
+    if (p->count < 2) {
+      vm_error(vm, "E0001", e->span, "invalid enum path call");
+      return -1;
+    }
+    const char *ename = p->parts[p->count - 2u];
+    const char *vname = p->parts[p->count - 1u];
+    const LangItem *en = find_item(vm, ename, LANG_ITEM_ENUM);
+    if (en == NULL) {
+      vm_error(vm, "E0100", e->span, "undefined enum '%s'", ename);
+      return -1;
+    }
+    int tag = -1;
+    if (!find_enum_variant(en, vname, &tag)) {
+      vm_error(vm, "E0100", e->span, "undefined enum variant '%s::%s'", ename,
+               vname);
+      return -1;
+    }
+    const LangVariant *var = &en->as.enum_decl.variants[(size_t)tag];
+    if (var->n_payload != nargs) {
+      vm_error(vm, "E0201", e->span,
+               "enum variant '%s::%s' expects %zu payload values, got %zu",
+               ename, vname, var->n_payload, nargs);
+      return -1;
+    }
+    Value *payload = NULL;
+    if (nargs > 0) {
+      if (nargs > SIZE_MAX / sizeof(Value)) {
+        vm_oom(vm);
+        return -1;
+      }
+      payload = (Value *)vm_alloc(vm, nargs * sizeof(Value));
+      if (payload == NULL) {
+        return -1;
+      }
+      for (size_t i = 0; i < nargs; i++) {
+        int rc = eval_expr(vm, e->as.call.args[i], var->payload[i],
+                           &payload[i]);
+        if (rc == EVAL_FLOW) {
+          return EVAL_FLOW;
+        }
+        if (rc != EVAL_OK) {
+          return -1;
+        }
+        if (vm_coerce(vm, &payload[i], var->payload[i],
+                      e->as.call.args[i]->span) != 0) {
+          return -1;
+        }
+      }
+    }
+    memset(out, 0, sizeof(*out));
+    out->kind = VK_ENUM;
+    out->as.en.decl = en;
+    out->as.en.tag = tag;
+    out->as.en.payload = payload;
+    out->as.en.npayload = nargs;
+    return 0;
+  }
+
+  if (callee->kind != LANG_EXPR_IDENT) {
+    vm_error(vm, "E0001", e->span,
+             "unsupported call target (method/indirect calls are not in the VM)");
+    return -1;
+  }
+  const char *name = callee->as.ident.name;
+  const LangItem *fn = find_item(vm, name, LANG_ITEM_FN);
+  if (fn != NULL && fn->as.fn.body != NULL) {
+    if (nargs != fn->as.fn.n_params) {
+      vm_error(vm, "E0201", e->span,
+               "function '%s' expects %zu arguments, got %zu", name,
+               fn->as.fn.n_params, nargs);
+      return -1;
+    }
+    Value *args = NULL;
+    if (nargs > 0) {
+      if (nargs > SIZE_MAX / sizeof(Value)) {
+        vm_oom(vm);
+        return -1;
+      }
+      args = (Value *)vm_alloc(vm, nargs * sizeof(Value));
+      if (args == NULL) {
+        return -1;
+      }
+      for (size_t i = 0; i < nargs; i++) {
+        const LangType *pt = fn->as.fn.params[i].type;
+        int rc = eval_expr(vm, e->as.call.args[i], pt, &args[i]);
+        if (rc == EVAL_FLOW) {
+          return EVAL_FLOW;
+        }
+        if (rc != EVAL_OK) {
+          return -1;
+        }
+        if (vm_coerce(vm, &args[i], pt, e->as.call.args[i]->span) != 0) {
+          return -1;
+        }
+      }
+    }
+    return invoke_function(vm, fn, e, args, nargs, out);
+  }
+
+  Builtin bi = builtin_id(name);
+  if (bi != BI_NONE) {
+    Value *args = NULL;
+    if (nargs > 0) {
+      if (nargs > SIZE_MAX / sizeof(Value)) {
+        vm_oom(vm);
+        return -1;
+      }
+      args = (Value *)vm_alloc(vm, nargs * sizeof(Value));
+      if (args == NULL) {
+        return -1;
+      }
+      for (size_t i = 0; i < nargs; i++) {
+        int rc = eval_expr(vm, e->as.call.args[i], NULL, &args[i]);
+        if (rc == EVAL_FLOW) {
+          return EVAL_FLOW;
+        }
+        if (rc != EVAL_OK) {
+          return -1;
+        }
+      }
+    }
+    return eval_builtin(vm, bi, e, args, nargs, out);
+  }
+
+  const LangItem *st = find_item(vm, name, LANG_ITEM_STRUCT);
+  if (st != NULL) {
+    if (nargs != st->as.struct_decl.n_fields) {
+      vm_error(vm, "E0201", e->span,
+               "struct '%s' expects %zu field values, got %zu", name,
+               st->as.struct_decl.n_fields, nargs);
+      return -1;
+    }
+    size_t nf = st->as.struct_decl.n_fields;
+    Value *fields = NULL;
+    if (nf > 0) {
+      if (nf > SIZE_MAX / sizeof(Value)) {
+        vm_oom(vm);
+        return -1;
+      }
+      fields = (Value *)vm_alloc(vm, nf * sizeof(Value));
+      if (fields == NULL) {
+        return -1;
+      }
+      for (size_t i = 0; i < nf; i++) {
+        const LangType *ft = st->as.struct_decl.fields[i].type;
+        int rc = eval_expr(vm, e->as.call.args[i], ft, &fields[i]);
+        if (rc == EVAL_FLOW) {
+          return EVAL_FLOW;
+        }
+        if (rc != EVAL_OK) {
+          return -1;
+        }
+        if (vm_coerce(vm, &fields[i], ft, e->as.call.args[i]->span) != 0) {
+          return -1;
+        }
+      }
+    }
+    memset(out, 0, sizeof(*out));
+    out->kind = VK_STRUCT;
+    out->as.st.decl = st;
+    out->as.st.fields = fields;
+    return 0;
+  }
+
+  vm_error(vm, "E0100", e->span, "undefined function '%s'", name);
+  return -1;
+}
+
+static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
+                     Value *out) {
+  if (vm->aborted) {
+    return EVAL_ABORT;
+  }
+  if (vm_step(vm, e->span) != 0) {
+    return EVAL_ABORT;
+  }
+  switch (e->kind) {
+    case LANG_EXPR_INT:
+      return eval_int_literal(vm, e, expect, out) == 0 ? EVAL_OK : EVAL_ABORT;
+    case LANG_EXPR_FLOAT: {
+      double d = 0.0;
+      if (parse_float_literal(vm, e, &d) != 0) {
+        return EVAL_ABORT;
+      }
+      VKind fk = VK_F64;
+      VKind hk = VK_F64;
+      if (e->as.float_lit.suffix == LANG_FLOAT_SUFFIX_F32) {
+        fk = VK_F32;
+      } else if (e->as.float_lit.suffix == LANG_FLOAT_SUFFIX_F64) {
+        fk = VK_F64;
+      } else if (expect_float_kind(vm, expect, &hk)) {
+        fk = hk;
+      }
+      if (fk == VK_F32) {
+        d = (double)(float)d;
+      }
+      memset(out, 0, sizeof(*out));
+      out->kind = fk;
+      out->as.f = d;
+      return EVAL_OK;
+    }
+    case LANG_EXPR_BOOL:
+      *out = bool_value(e->as.bool_lit.value != 0);
+      return EVAL_OK;
+    case LANG_EXPR_STRING:
+      memset(out, 0, sizeof(*out));
+      out->kind = VK_STR;
+      out->as.str.data = e->as.string_lit.data;
+      out->as.str.len = e->as.string_lit.length;
+      return EVAL_OK;
+    case LANG_EXPR_IDENT: {
+      Binding *b = env_find(vm, e->as.ident.name);
+      if (b == NULL) {
+        vm_error(vm, "E0100", e->span, "undefined name '%s'",
+                 e->as.ident.name);
+        return EVAL_ABORT;
+      }
+      if (value_copy(vm, &b->val, out) != 0) {
+        return EVAL_ABORT;
+      }
+      return EVAL_OK;
+    }
+    case LANG_EXPR_PATH: {
+      const LangNamePath *p = &e->as.path.path;
+      if (p->count < 2) {
+        vm_error(vm, "E0100", e->span, "undefined name");
+        return EVAL_ABORT;
+      }
+      const char *ename = p->parts[p->count - 2u];
+      const char *vname = p->parts[p->count - 1u];
+      const LangItem *en = find_item(vm, ename, LANG_ITEM_ENUM);
+      if (en == NULL) {
+        vm_error(vm, "E0100", e->span, "undefined enum '%s'", ename);
+        return EVAL_ABORT;
+      }
+      int tag = -1;
+      if (!find_enum_variant(en, vname, &tag)) {
+        vm_error(vm, "E0100", e->span, "undefined enum variant '%s::%s'",
+                 ename, vname);
+        return EVAL_ABORT;
+      }
+      const LangVariant *var = &en->as.enum_decl.variants[(size_t)tag];
+      if (var->n_payload != 0) {
+        vm_error(vm, "E0201", e->span,
+                 "enum variant '%s::%s' requires %zu payload values", ename,
+                 vname, var->n_payload);
+        return EVAL_ABORT;
+      }
+      memset(out, 0, sizeof(*out));
+      out->kind = VK_ENUM;
+      out->as.en.decl = en;
+      out->as.en.tag = tag;
+      out->as.en.payload = NULL;
+      out->as.en.npayload = 0;
+      return EVAL_OK;
+    }
+    case LANG_EXPR_UNARY: {
+      int rc = eval_unary(vm, e, expect, out);
+      return rc == EVAL_FLOW ? EVAL_FLOW : (rc == 0 ? EVAL_OK : EVAL_ABORT);
+    }
+    case LANG_EXPR_BINARY: {
+      int rc = eval_binary(vm, e, expect, out);
+      return rc == EVAL_FLOW ? EVAL_FLOW : (rc == 0 ? EVAL_OK : EVAL_ABORT);
+    }
+    case LANG_EXPR_ASSIGN: {
+      const LangType *tt = static_target_type(vm, e->as.assign.target);
+      Value rhs;
+      int rc = eval_expr(vm, e->as.assign.value, tt, &rhs);
+      if (rc != EVAL_OK) {
+        return rc;
+      }
+      Value *slot = NULL;
+      int prc = resolve_place(vm, e->as.assign.target, &slot);
+      if (prc == EVAL_FLOW) {
+        return EVAL_FLOW;
+      }
+      if (prc != 0) {
+        return EVAL_ABORT;
+      }
+      if (tt != NULL) {
+        if (vm_coerce(vm, &rhs, tt, e->span) != 0) {
+          return EVAL_ABORT;
+        }
+      } else {
+        if (slot->kind != VK_UNIT) {
+          if (coerce_to_kind(vm, &rhs, slot->kind, e->span) != 0) {
+            return EVAL_ABORT;
+          }
+        }
+      }
+      Value copy;
+      if (value_copy(vm, &rhs, &copy) != 0) {
+        return EVAL_ABORT;
+      }
+      *slot = copy;
+      *out = unit_value();
+      return EVAL_OK;
+    }
+    case LANG_EXPR_CALL: {
+      int rc = eval_call(vm, e, out);
+      return rc == EVAL_FLOW ? EVAL_FLOW : (rc == 0 ? EVAL_OK : EVAL_ABORT);
+    }
+    case LANG_EXPR_INDEX: {
+      Value base;
+      int rc = eval_expr(vm, e->as.index.base, NULL, &base);
+      if (rc != EVAL_OK) {
+        return rc;
+      }
+      Value idx;
+      rc = eval_expr(vm, e->as.index.index, NULL, &idx);
+      if (rc != EVAL_OK) {
+        return rc;
+      }
+      if (base.kind == VK_ARRAY) {
+        size_t pos = 0;
+        if (index_value(vm, &idx, base.as.arr.len, e->span, &pos) != 0) {
+          return EVAL_ABORT;
+        }
+        if (value_copy(vm, &base.as.arr.elems[pos], out) != 0) {
+          return EVAL_ABORT;
+        }
+        return EVAL_OK;
+      }
+      if (base.kind == VK_STR) {
+        size_t pos = 0;
+        if (index_value(vm, &idx, base.as.str.len, e->span, &pos) != 0) {
+          return EVAL_ABORT;
+        }
+        unsigned char b = (unsigned char)base.as.str.data[pos];
+        *out = int_unsigned_value(VK_U8, (uint64_t)b);
+        return EVAL_OK;
+      }
+      vm_error(vm, "E0200", e->span, "cannot index a value of type %s",
+               vkind_name(base.kind));
+      return EVAL_ABORT;
+    }
+    case LANG_EXPR_FIELD: {
+      Value base;
+      int rc = eval_expr(vm, e->as.field.base, NULL, &base);
+      if (rc != EVAL_OK) {
+        return rc;
+      }
+      if (base.kind != VK_STRUCT) {
+        vm_error(vm, "E0200", e->span,
+                 "field access requires a struct, found %s",
+                 vkind_name(base.kind));
+        return EVAL_ABORT;
+      }
+      size_t idx = 0;
+      if (!find_struct_field(base.as.st.decl, e->as.field.field, &idx)) {
+        vm_error(vm, "E0001", e->span, "unknown field '%s'",
+                 e->as.field.field);
+        return EVAL_ABORT;
+      }
+      if (value_copy(vm, &base.as.st.fields[idx], out) != 0) {
+        return EVAL_ABORT;
+      }
+      return EVAL_OK;
+    }
+    case LANG_EXPR_ARRAY: {
+      int rc = eval_array_literal(vm, e, expect, out);
+      return rc == EVAL_FLOW ? EVAL_FLOW : (rc == 0 ? EVAL_OK : EVAL_ABORT);
+    }
+    case LANG_EXPR_BLOCK: {
+      Flow flow = exec_block(vm, e->as.block.block);
+      if (flow == FLOW_ABORT || vm->aborted) {
+        return EVAL_ABORT;
+      }
+      if (flow != FLOW_NORMAL) {
+        vm->pending_flow = flow;
+        return EVAL_FLOW;
+      }
+      *out = unit_value();
+      return EVAL_OK;
+    }
+  }
+  vm_error(vm, "E0001", e->span, "unsupported expression kind");
+  return EVAL_ABORT;
+}
+
+/* ------------------------------------------------------------------ */
+/* Patterns and match                                                  */
+/* ------------------------------------------------------------------ */
+
+static int match_pattern(LangVm *vm, const LangPattern *pat, const Value *val,
+                         int *matched) {
+  *matched = 0;
+  switch (pat->kind) {
+    case LANG_PAT_WILD:
+      *matched = 1;
+      return 0;
+    case LANG_PAT_IDENT: {
+      Value copy;
+      if (value_copy(vm, val, &copy) != 0) {
+        return -1;
+      }
+      if (env_push(vm, pat->name, copy, NULL) != 0) {
+        return -1;
+      }
+      *matched = 1;
+      return 0;
+    }
+    case LANG_PAT_BOOL:
+      if (val->kind == VK_BOOL &&
+          (val->as.b != 0) == (pat->bool_value != 0)) {
+        *matched = 1;
+      }
+      return 0;
+    case LANG_PAT_INT:
+      if (vk_is_int(val->kind)) {
+        if (vk_is_signed_int(val->kind)) {
+          *matched = (uint64_t)(int64_t)val->as.u == pat->int_value;
+        } else {
+          *matched = val->as.u == pat->int_value;
+        }
+      }
+      return 0;
+    case LANG_PAT_PATH: {
+      if (val->kind != VK_ENUM || val->as.en.decl == NULL) {
+        return 0;
+      }
+      const LangNamePath *p = &pat->path;
+      if (p->count < 2) {
+        return 0;
+      }
+      const char *ename = p->parts[p->count - 2u];
+      const char *vname = p->parts[p->count - 1u];
+      if (!str_eq(val->as.en.decl->name, ename)) {
+        return 0;
+      }
+      int tag = val->as.en.tag;
+      if (tag >= 0 &&
+          (size_t)tag < val->as.en.decl->as.enum_decl.n_variants) {
+        const LangVariant *var =
+            &val->as.en.decl->as.enum_decl.variants[(size_t)tag];
+        if (str_eq(var->name, vname)) {
+          *matched = 1;
+        }
+      }
+      return 0;
+    }
+    case LANG_PAT_STRING:
+      vm_error(vm, "E0001", pat->span,
+               "string patterns are not supported by the VM");
+      return -1;
+  }
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Statements and blocks                                               */
+/* ------------------------------------------------------------------ */
+
+typedef struct DeferEntry {
+  const LangStmt *st;
+} DeferEntry;
+
+static Flow exec_block(LangVm *vm, const LangBlock *blk) {
+  if (vm->aborted) {
+    return FLOW_ABORT;
+  }
+  Binding *marker = vm->env;
+  DeferEntry *defers = NULL;
+  size_t n_defers = 0;
+  size_t cap_defers = 0;
+  Flow flow = FLOW_NORMAL;
+  for (size_t i = 0; blk != NULL && i < blk->count; i++) {
+    if (vm_step(vm, blk->stmts[i]->span) != 0) {
+      flow = FLOW_ABORT;
+      break;
+    }
+    const LangStmt *st = blk->stmts[i];
+    if (st->kind == LANG_STMT_DEFER) {
+      if (n_defers == cap_defers) {
+        size_t nc = cap_defers == 0 ? 8u : cap_defers * 2u;
+        if (nc > SIZE_MAX / sizeof(DeferEntry)) {
+          vm_oom(vm);
+          flow = FLOW_ABORT;
+          break;
+        }
+        DeferEntry *grown =
+            (DeferEntry *)realloc(defers, nc * sizeof(DeferEntry));
+        if (grown == NULL) {
+          vm_oom(vm);
+          flow = FLOW_ABORT;
+          break;
+        }
+        defers = grown;
+        cap_defers = nc;
+      }
+      defers[n_defers].st = st;
+      n_defers++;
+      continue;
+    }
+    flow = exec_stmt(vm, st);
+    if (flow != FLOW_NORMAL) {
+      break;
+    }
+  }
+  if (flow != FLOW_ABORT && !vm->aborted) {
+    for (size_t i = n_defers; i > 0; i--) {
+      const LangStmt *dst = defers[i - 1u].st;
+      if (dst->as.defer_stmt.is_errdefer) {
+        continue;
+      }
+      Flow dflow = exec_block(vm, dst->as.defer_stmt.body);
+      if (dflow == FLOW_ABORT || vm->aborted) {
+        flow = FLOW_ABORT;
+        break;
+      }
+      if (dflow != FLOW_NORMAL) {
+        vm_error(vm, "E0001", dst->span,
+                 "control flow inside a defer block is not allowed");
+        flow = FLOW_ABORT;
+        break;
+      }
+    }
+  }
+  free(defers);
+  env_pop(vm, marker);
+  return flow;
+}
+
+static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
+  if (vm->aborted) {
+    return FLOW_ABORT;
+  }
+  if (vm_step(vm, st->span) != 0) {
+    return FLOW_ABORT;
+  }
+  switch (st->kind) {
+    case LANG_STMT_LOCAL: {
+      const LangType *lt = st->as.local.type;
+      if (st->as.local.init == NULL) {
+        vm_error(vm, "E0001", st->span,
+                 "local declaration requires an initializer");
+        return FLOW_ABORT;
+      }
+      Value v;
+      int rc = eval_expr(vm, st->as.local.init, lt, &v);
+      if (rc == EVAL_FLOW) {
+        return take_pending(vm);
+      }
+      if (rc != EVAL_OK) {
+        return FLOW_ABORT;
+      }
+      if (vm_coerce(vm, &v, lt, st->as.local.init->span) != 0) {
+        return FLOW_ABORT;
+      }
+      Value copy;
+      if (value_copy(vm, &v, &copy) != 0) {
+        return FLOW_ABORT;
+      }
+      if (env_push(vm, st->as.local.name, copy, lt) != 0) {
+        return FLOW_ABORT;
+      }
+      return FLOW_NORMAL;
+    }
+    case LANG_STMT_EXPR: {
+      Value v;
+      int rc = eval_expr(vm, st->as.expr_stmt.expr, NULL, &v);
+      if (rc == EVAL_FLOW) {
+        return take_pending(vm);
+      }
+      if (rc != EVAL_OK) {
+        return FLOW_ABORT;
+      }
+      return FLOW_NORMAL;
+    }
+    case LANG_STMT_IF: {
+      Value cond;
+      int rc = eval_expr(vm, st->as.if_stmt.cond, NULL, &cond);
+      if (rc == EVAL_FLOW) {
+        return take_pending(vm);
+      }
+      if (rc != EVAL_OK) {
+        return FLOW_ABORT;
+      }
+      if (cond.kind != VK_BOOL) {
+        vm_error(vm, "E0200", st->as.if_stmt.cond->span,
+                 "if condition must be bool, found %s",
+                 vkind_name(cond.kind));
+        return FLOW_ABORT;
+      }
+      if (cond.as.b) {
+        return exec_block(vm, st->as.if_stmt.then_block);
+      }
+      if (st->as.if_stmt.else_if != NULL) {
+        return exec_stmt(vm, st->as.if_stmt.else_if);
+      }
+      if (st->as.if_stmt.else_block != NULL) {
+        return exec_block(vm, st->as.if_stmt.else_block);
+      }
+      return FLOW_NORMAL;
+    }
+    case LANG_STMT_WHILE: {
+      for (;;) {
+        if (vm_step(vm, st->span) != 0) {
+          return FLOW_ABORT;
+        }
+        Value cond;
+        int rc = eval_expr(vm, st->as.while_stmt.cond, NULL, &cond);
+        if (rc == EVAL_FLOW) {
+          return take_pending(vm);
+        }
+        if (rc != EVAL_OK) {
+          return FLOW_ABORT;
+        }
+        if (cond.kind != VK_BOOL) {
+          vm_error(vm, "E0200", st->as.while_stmt.cond->span,
+                   "while condition must be bool, found %s",
+                   vkind_name(cond.kind));
+          return FLOW_ABORT;
+        }
+        if (!cond.as.b) {
+          return FLOW_NORMAL;
+        }
+        Flow f = exec_block(vm, st->as.while_stmt.body);
+        if (f == FLOW_RETURN) {
+          return FLOW_RETURN;
+        }
+        if (f == FLOW_BREAK) {
+          return FLOW_NORMAL;
+        }
+        if (f == FLOW_CONTINUE) {
+          continue;
+        }
+        if (f == FLOW_ABORT) {
+          return FLOW_ABORT;
+        }
+      }
+    }
+    case LANG_STMT_LOOP: {
+      for (;;) {
+        if (vm_step(vm, st->span) != 0) {
+          return FLOW_ABORT;
+        }
+        Flow f = exec_block(vm, st->as.loop_stmt.body);
+        if (f == FLOW_RETURN) {
+          return FLOW_RETURN;
+        }
+        if (f == FLOW_BREAK) {
+          return FLOW_NORMAL;
+        }
+        if (f == FLOW_CONTINUE) {
+          continue;
+        }
+        if (f == FLOW_ABORT) {
+          return FLOW_ABORT;
+        }
+      }
+    }
+    case LANG_STMT_FOR: {
+      Value iter;
+      int rc = eval_expr(vm, st->as.for_stmt.iter, NULL, &iter);
+      if (rc == EVAL_FLOW) {
+        return take_pending(vm);
+      }
+      if (rc != EVAL_OK) {
+        return FLOW_ABORT;
+      }
+      if (iter.kind == VK_ARRAY) {
+        for (size_t i = 0; i < iter.as.arr.len; i++) {
+          if (vm_step(vm, st->span) != 0) {
+            return FLOW_ABORT;
+          }
+          Binding *marker = vm->env;
+          Value elem;
+          if (value_copy(vm, &iter.as.arr.elems[i], &elem) != 0) {
+            env_pop(vm, marker);
+            return FLOW_ABORT;
+          }
+          if (env_push(vm, st->as.for_stmt.var, elem,
+                       iter.as.arr.elem_type) != 0) {
+            env_pop(vm, marker);
+            return FLOW_ABORT;
+          }
+          Flow f = exec_block(vm, st->as.for_stmt.body);
+          env_pop(vm, marker);
+          if (f == FLOW_RETURN) {
+            return FLOW_RETURN;
+          }
+          if (f == FLOW_BREAK) {
+            return FLOW_NORMAL;
+          }
+          if (f == FLOW_ABORT) {
+            return FLOW_ABORT;
+          }
+        }
+        return FLOW_NORMAL;
+      }
+      if (iter.kind == VK_STR) {
+        for (size_t i = 0; i < iter.as.str.len; i++) {
+          if (vm_step(vm, st->span) != 0) {
+            return FLOW_ABORT;
+          }
+          Binding *marker = vm->env;
+          unsigned char b = (unsigned char)iter.as.str.data[i];
+          if (env_push(vm, st->as.for_stmt.var,
+                       int_unsigned_value(VK_U8, (uint64_t)b), NULL) != 0) {
+            env_pop(vm, marker);
+            return FLOW_ABORT;
+          }
+          Flow f = exec_block(vm, st->as.for_stmt.body);
+          env_pop(vm, marker);
+          if (f == FLOW_RETURN) {
+            return FLOW_RETURN;
+          }
+          if (f == FLOW_BREAK) {
+            return FLOW_NORMAL;
+          }
+          if (f == FLOW_ABORT) {
+            return FLOW_ABORT;
+          }
+        }
+        return FLOW_NORMAL;
+      }
+      if (vk_is_int(iter.kind)) {
+        int64_t n = 0;
+        if (vk_is_signed_int(iter.kind)) {
+          n = (int64_t)iter.as.u;
+        } else {
+          if (iter.as.u > (uint64_t)INT64_MAX) {
+            vm_error(vm, "E0001", st->as.for_stmt.iter->span,
+                     "for loop bound out of range");
+            return FLOW_ABORT;
+          }
+          n = (int64_t)iter.as.u;
+        }
+        if (n < 0) {
+          vm_error(vm, "E0001", st->as.for_stmt.iter->span,
+                   "for loop bound must be non-negative");
+          return FLOW_ABORT;
+        }
+        for (int64_t i = 0; i < n; i++) {
+          if (vm_step(vm, st->span) != 0) {
+            return FLOW_ABORT;
+          }
+          Binding *marker = vm->env;
+          if (env_push(vm, st->as.for_stmt.var,
+                       int_signed_value(VK_I64, i), NULL) != 0) {
+            env_pop(vm, marker);
+            return FLOW_ABORT;
+          }
+          Flow f = exec_block(vm, st->as.for_stmt.body);
+          env_pop(vm, marker);
+          if (f == FLOW_RETURN) {
+            return FLOW_RETURN;
+          }
+          if (f == FLOW_BREAK) {
+            return FLOW_NORMAL;
+          }
+          if (f == FLOW_ABORT) {
+            return FLOW_ABORT;
+          }
+        }
+        return FLOW_NORMAL;
+      }
+      vm_error(vm, "E0200", st->as.for_stmt.iter->span,
+               "for loop requires an array, str, or integer iterable, found %s",
+               vkind_name(iter.kind));
+      return FLOW_ABORT;
+    }
+    case LANG_STMT_RETURN: {
+      const LangType *ret_t = NULL;
+      if (vm->cur_fn != NULL) {
+        ret_t = vm->cur_fn->as.fn.return_type;
+      }
+      if (st->as.return_stmt.value != NULL) {
+        Value v;
+        int rc = eval_expr(vm, st->as.return_stmt.value, ret_t, &v);
+        if (rc == EVAL_FLOW) {
+          return take_pending(vm);
+        }
+        if (rc != EVAL_OK) {
+          return FLOW_ABORT;
+        }
+        if (ret_t != NULL && ret_t->kind != LANG_TYPE_VOID) {
+          if (vm_coerce(vm, &v, ret_t,
+                        st->as.return_stmt.value->span) != 0) {
+            return FLOW_ABORT;
+          }
+        }
+        vm->ret_val = v;
+      } else {
+        vm->ret_val = unit_value();
+      }
+      return FLOW_RETURN;
+    }
+    case LANG_STMT_BREAK:
+      return FLOW_BREAK;
+    case LANG_STMT_CONTINUE:
+      return FLOW_CONTINUE;
+    case LANG_STMT_DEFER:
+      return FLOW_NORMAL;
+    case LANG_STMT_MATCH: {
+      Value scrut;
+      int rc = eval_expr(vm, st->as.match_stmt.scrutinee, NULL, &scrut);
+      if (rc == EVAL_FLOW) {
+        return take_pending(vm);
+      }
+      if (rc != EVAL_OK) {
+        return FLOW_ABORT;
+      }
+      for (size_t i = 0; i < st->as.match_stmt.n_arms; i++) {
+        const LangMatchArm *arm = &st->as.match_stmt.arms[i];
+        Binding *marker = vm->env;
+        int matched = 0;
+        if (match_pattern(vm, &arm->pattern, &scrut, &matched) != 0) {
+          env_pop(vm, marker);
+          return FLOW_ABORT;
+        }
+        if (matched && arm->guard != NULL) {
+          Value g;
+          int grc = eval_expr(vm, arm->guard, NULL, &g);
+          if (grc == EVAL_FLOW) {
+            Flow f = take_pending(vm);
+            env_pop(vm, marker);
+            return f;
+          }
+          if (grc != EVAL_OK) {
+            env_pop(vm, marker);
+            return FLOW_ABORT;
+          }
+          if (g.kind != VK_BOOL) {
+            vm_error(vm, "E0200", arm->guard->span,
+                     "match guard must be bool, found %s",
+                     vkind_name(g.kind));
+            env_pop(vm, marker);
+            return FLOW_ABORT;
+          }
+          if (!g.as.b) {
+            matched = 0;
+          }
+        }
+        if (matched) {
+          Flow f = FLOW_NORMAL;
+          if (arm->block != NULL) {
+            f = exec_block(vm, arm->block);
+          } else if (arm->expr != NULL) {
+            Value discarded;
+            int erc = eval_expr(vm, arm->expr, NULL, &discarded);
+            if (erc == EVAL_FLOW) {
+              f = take_pending(vm);
+            } else if (erc != EVAL_OK) {
+              f = FLOW_ABORT;
+            }
+          }
+          env_pop(vm, marker);
+          return f;
+        }
+        env_pop(vm, marker);
+      }
+      vm_error(vm, "E0001", st->span, "non-exhaustive match");
+      return FLOW_ABORT;
+    }
+  }
+  vm_error(vm, "E0001", st->span, "unsupported statement kind");
+  return FLOW_ABORT;
+}
+
+/* ------------------------------------------------------------------ */
+/* Program entry and public API                                        */
+/* ------------------------------------------------------------------ */
+
+static int find_main(LangVm *vm, const LangItem **out_fn, int *out_kind,
+                     int *out_void) {
+  const LangItem *main_fn = find_item(vm, "main", LANG_ITEM_FN);
+  if (main_fn == NULL || main_fn->as.fn.body == NULL) {
+    LangSpan sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.line = 1;
+    sp.column = 1;
+    vm_error(vm, "E0001", sp, "no top-level 'fn main()' found");
+    return -1;
+  }
+  if (main_fn->as.fn.n_params != 0) {
+    vm_error(vm, "E0001", main_fn->name_span,
+             "'main' must not take parameters in this VM");
+    return -1;
+  }
+  *out_void = 0;
+  *out_kind = VK_UNIT;
+  if (main_fn->as.fn.return_type == NULL ||
+      main_fn->as.fn.return_type->kind == LANG_TYPE_VOID) {
+    *out_void = 1;
+    *out_fn = main_fn;
+    return 0;
+  }
+  const LangType *rt = resolve_type(vm, main_fn->as.fn.return_type);
+  if (rt == NULL || rt->kind == LANG_TYPE_NAMED) {
+    vm_error(vm, "E0001", main_fn->name_span,
+             "'main' must return i32, i64, u32, u64, isize, usize, or void");
+    return -1;
+  }
+  VKind k = VK_UNIT;
+  if (!langtype_to_vkind(rt, &k) || !vk_is_int(k) || k == VK_INT_ANY) {
+    vm_error(vm, "E0001", main_fn->name_span,
+             "'main' must return i32, i64, u32, u64, isize, usize, or void");
+    return -1;
+  }
+  *out_kind = k;
+  *out_fn = main_fn;
+  return 0;
+}
+
+static int vm_execute(LangVm *vm, int *out_exit_code) {
+  const LangItem *main_fn = NULL;
+  int main_kind = VK_UNIT;
+  int main_void = 0;
+  if (find_main(vm, &main_fn, &main_kind, &main_void) != 0) {
+    *out_exit_code = 1;
+    return 1;
+  }
+  Value result = unit_value();
+  if (invoke_function(vm, main_fn, NULL, NULL, 0, &result) != 0) {
+    *out_exit_code = vm->result == 101 ? 101 : 1;
+    return vm->result == 101 ? 101 : 1;
+  }
+  if (vm->aborted) {
+    *out_exit_code = vm->result == 101 ? 101 : 1;
+    return vm->result == 101 ? 101 : 1;
+  }
+  int exit_code = 0;
+  if (!main_void) {
+    if (vm_coerce(vm, &result, main_fn->as.fn.return_type,
+                  main_fn->name_span) != 0) {
+      *out_exit_code = 1;
+      return 1;
+    }
+    if (vk_is_signed_int(main_kind)) {
+      exit_code = (int)((uint64_t)(int64_t)result.as.u & 0xFFu);
     } else {
-        *trap = VM_TRAP_R0000;
-        return false;
+      exit_code = (int)(result.as.u & 0xFFu);
     }
-    return vm_push(vm, make_f64(r), trap);
+  }
+  *out_exit_code = exit_code;
+  return 0;
 }
 
-static bool vm_cmp_float32(VmState *vm, const Frame *fr, BcOp op,
-                           TrapCode *trap) {
-    Value lv;
-    Value rv;
-    float a;
-    float b;
-    bool res;
-    if (!vm_pop_typed(vm, fr, TID_F32, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_F32, &lv, trap)) {
-        return false;
-    }
-    a = lv.v.f32;
-    b = rv.v.f32;
-    switch (op) {
-    case BC_EQ_F32: res = a == b; break;
-    case BC_NE_F32: res = a != b; break;
-    case BC_LT_F32: res = a < b; break;
-    case BC_LE_F32: res = a <= b; break;
-    case BC_GT_F32: res = a > b; break;
-    case BC_GE_F32: res = a >= b; break;
-    default:
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_push(vm, make_bool(res), trap);
+static void vm_init(LangVm *vm, LangModule *mod, const char *path,
+                    const char *src, size_t src_len, int capture) {
+  memset(vm, 0, sizeof(*vm));
+  vm->mod = mod;
+  vm->path = path != NULL ? path : "<input>";
+  vm->src = src;
+  vm->src_len = src_len;
+  vm->out = stdout;
+  vm->err = stderr;
+  vm->capture = capture;
+  vm->max_depth = LANG_VM_MAX_CALL_DEPTH;
+  vm->max_steps = LANG_VM_MAX_STEPS;
+  vm->fn_name = "main";
+  vm->ret_val = unit_value();
 }
 
-static bool vm_cmp_float64(VmState *vm, const Frame *fr, BcOp op,
-                           TrapCode *trap) {
-    Value lv;
-    Value rv;
-    double a;
-    double b;
-    bool res;
-    if (!vm_pop_typed(vm, fr, TID_F64, &rv, trap) ||
-        !vm_pop_typed(vm, fr, TID_F64, &lv, trap)) {
-        return false;
-    }
-    a = lv.v.f64;
-    b = rv.v.f64;
-    switch (op) {
-    case BC_EQ_F64: res = a == b; break;
-    case BC_NE_F64: res = a != b; break;
-    case BC_LT_F64: res = a < b; break;
-    case BC_LE_F64: res = a <= b; break;
-    case BC_GT_F64: res = a > b; break;
-    case BC_GE_F64: res = a >= b; break;
-    default:
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    return vm_push(vm, make_bool(res), trap);
+static void vm_cleanup(LangVm *vm) {
+  env_pop(vm, NULL);
+  for (size_t i = 0; i < vm->n_allocs; i++) {
+    free(vm->allocs[i]);
+  }
+  free(vm->allocs);
+  vm->allocs = NULL;
+  vm->n_allocs = 0;
+  vm->cap_allocs = 0;
 }
 
-static bool vm_neg_float32(VmState *vm, const Frame *fr, TrapCode *trap) {
-    Value v;
-    if (!vm_pop_typed(vm, fr, TID_F32, &v, trap)) {
-        return false;
-    }
-    return vm_push(vm, make_f32(rt_neg_f32(v.v.f32)), trap);
+/* Read whole file; returns 0 ok, -1 I/O, -2 too large. */
+static int read_source_file(const char *path, char **out_buf, size_t *out_len) {
+  *out_buf = NULL;
+  *out_len = 0;
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) {
+    return -1;
+  }
+  if (fseek(f, 0, SEEK_END) != 0) {
+    fclose(f);
+    return -1;
+  }
+  long sz = ftell(f);
+  if (sz < 0) {
+    fclose(f);
+    return -1;
+  }
+  if ((unsigned long long)sz > (unsigned long long)LANG_MAX_FILE_SIZE) {
+    fclose(f);
+    return -2;
+  }
+  if (fseek(f, 0, SEEK_SET) != 0) {
+    fclose(f);
+    return -1;
+  }
+  size_t len = (size_t)sz;
+  char *buf = (char *)malloc(len + 1u);
+  if (buf == NULL) {
+    fclose(f);
+    return -1;
+  }
+  size_t got = 0;
+  if (len > 0) {
+    got = fread(buf, 1, len, f);
+  }
+  if (got != len || ferror(f)) {
+    free(buf);
+    fclose(f);
+    return -1;
+  }
+  fclose(f);
+  buf[len] = '\0';
+  *out_buf = buf;
+  *out_len = len;
+  return 0;
 }
 
-static bool vm_neg_float64(VmState *vm, const Frame *fr, TrapCode *trap) {
-    Value v;
-    if (!vm_pop_typed(vm, fr, TID_F64, &v, trap)) {
-        return false;
+int lang_vm_run_source(const char *path, const char *src, size_t len,
+                       int *out_exit_code, char **out_stdout) {
+  if (out_exit_code != NULL) {
+    *out_exit_code = 1;
+  }
+  if (out_stdout != NULL) {
+    *out_stdout = NULL;
+  }
+  if ((src == NULL && len > 0) || (path == NULL)) {
+    fprintf(stderr, "lang: error: invalid source buffer or path\n");
+    if (out_exit_code != NULL) {
+      *out_exit_code = 2;
     }
-    return vm_push(vm, make_f64(rt_neg_f64(v.v.f64)), trap);
+    return 2;
+  }
+  if (src == NULL) {
+    src = "";
+    len = 0;
+  }
+  LangModule *mod = NULL;
+  LangDiag diag;
+  lang_diag_init(&diag);
+  int pr = lang_parse_source(path, src, len, &mod, &diag);
+  if (pr != 0) {
+    if (diag.has_error) {
+      lang_diag_print(stderr, &diag, src, len, 0);
+    } else {
+      fprintf(stderr, "%s: error: parse failed\n", path);
+    }
+    if (out_exit_code != NULL) {
+      *out_exit_code = 1;
+    }
+    if (out_stdout != NULL) {
+      char *empty = (char *)malloc(1);
+      if (empty != NULL) {
+        empty[0] = '\0';
+      }
+      *out_stdout = empty;
+    }
+    return 1;
+  }
+  LangVm vm;
+  vm_init(&vm, mod, path, src, len, 1);
+  int exit_code = 0;
+  int status = vm_execute(&vm, &exit_code);
+  char *captured = vm.cap_buf;
+  if (captured == NULL) {
+    captured = (char *)malloc(1);
+    if (captured != NULL) {
+      captured[0] = '\0';
+    }
+  } else if (vm.cap_cap > vm.cap_len) {
+    captured[vm.cap_len] = '\0';
+  }
+  vm.cap_buf = NULL;
+  vm_cleanup(&vm);
+  lang_module_free(mod);
+  if (out_stdout != NULL) {
+    *out_stdout = captured;
+  } else {
+    free(captured);
+  }
+  if (out_exit_code != NULL) {
+    *out_exit_code = exit_code;
+  }
+  return status;
 }
 
-static bool vm_cast(VmState *vm, const Frame *fr, TypeId target,
-                    bool checked, TrapCode *trap) {
-    Value v;
-    uint64_t raw = 0;
-    TypeKind tk;
-    TypeKind sk;
-    if (!vm_pop_any(vm, fr, &v, trap)) {
-        return false;
+int lang_vm_run_file_ex(const char *path, int json, int *out_exit_code) {
+  if (out_exit_code != NULL) {
+    *out_exit_code = 1;
+  }
+  if (path == NULL) {
+    fprintf(stderr, "lang: error: missing input file\n");
+    if (out_exit_code != NULL) {
+      *out_exit_code = 2;
     }
-    sk = vm_kind(vm->mod, v.type);
-    tk = vm_kind(vm->mod, target);
-    if (checked && (tk == TY_I8 || tk == TY_U8) &&
-        typekind_is_integer(sk)) {
-        bool ok = true;
-        if (typekind_is_signed_int(sk)) {
-            int64_t sv = 0;
-            switch (sk) {
-            case TY_I8: sv = (int64_t)v.v.i8; break;
-            case TY_I32: sv = (int64_t)v.v.i32; break;
-            case TY_I64: sv = v.v.i64; break;
-            default: ok = false; break;
-            }
-            if (ok) {
-                if (tk == TY_I8) {
-                    ok = sv >= -128 && sv <= 127;
-                } else {
-                    ok = sv >= 0 && sv <= 255;
-                }
-            }
-        } else {
-            uint64_t uv = 0;
-            switch (sk) {
-            case TY_U8: uv = (uint64_t)v.v.u8; break;
-            case TY_U32: uv = (uint64_t)v.v.u32; break;
-            case TY_U64: uv = v.v.u64; break;
-            default: ok = false; break;
-            }
-            if (ok) {
-                ok = tk == TY_I8 ? uv <= 127u : uv <= 255u;
-            }
-        }
-        if (!ok) {
-            *trap = VM_TRAP_R0002;
-            return false;
-        }
+    return 2;
+  }
+  char *src = NULL;
+  size_t len = 0;
+  int rr = read_source_file(path, &src, &len);
+  if (rr == -1) {
+    fprintf(stderr, "lang: error: cannot read '%s': %s\n", path,
+            strerror(errno));
+    if (out_exit_code != NULL) {
+      *out_exit_code = 2;
     }
-    if (tk == TY_PTR || tk == TY_PTR_MUT) {
-        const BcTypeDef *std = vm_type(vm->mod, v.type);
-        const BcTypeDef *dtd = vm_type(vm->mod, target);
-        Value out;
-        if (std == NULL || dtd == NULL) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        if (!(sk == TY_REF_SHARED || sk == TY_REF_MUT ||
-              sk == TY_SLICE_SHARED || sk == TY_SLICE_MUT ||
-              sk == TY_PTR || sk == TY_PTR_MUT)) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        if (sk != TY_PTR && sk != TY_PTR_MUT && std->base != dtd->base) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        memset(&out, 0, sizeof(out));
-        out.type = target;
-        if (sk == TY_REF_SHARED || sk == TY_REF_MUT) {
-            out.v.ptr.base = v.v.ref;
-            out.v.ptr.index = 0;
-        } else if (sk == TY_SLICE_SHARED || sk == TY_SLICE_MUT) {
-            out.v.ptr.base = v.v.slice.items;
-            out.v.ptr.index = 0;
-        } else {
-            out.v.ptr = v.v.ptr;
-        }
-        return vm_push(vm, out, trap);
+    return 2;
+  }
+  if (rr == -2) {
+    LangModule *mod = NULL;
+    LangDiag diag;
+    lang_diag_init(&diag);
+    int pr = lang_parse_file(path, &mod, &diag);
+    if (pr == 1 && diag.has_error) {
+      if (json) {
+        lang_diag_render_json(stdout, &diag);
+      } else {
+        lang_diag_print(stderr, &diag, NULL, 0, 0);
+      }
     }
-    if (typekind_is_shared_reborrow(sk, tk)) {
-        v.type = target;
-        return vm_push(vm, v, trap);
+    if (mod != NULL) {
+      lang_module_free(mod);
     }
-    if (sk == TY_F32) {
-        float f = v.v.f32;
-        if (tk == TY_F32) return vm_push(vm, make_f32(f), trap);
-        if (tk == TY_F64) {
-            return vm_push(vm, make_f64(rt_f64_from_f32(f)), trap);
-        }
-        if (tk == TY_I8) {
-            return vm_push(vm, make_i8(rt_f32_to_i8(f)), trap);
-        }
-        if (tk == TY_U8) {
-            return vm_push(vm, make_u8(rt_f32_to_u8(f)), trap);
-        }
-        if (tk == TY_I32) {
-            return vm_push(vm, make_i32(rt_f32_to_i32(f)), trap);
-        }
-        if (tk == TY_U32) {
-            return vm_push(vm, make_u32(rt_f32_to_u32(f)), trap);
-        }
-        if (tk == TY_I64) {
-            return vm_push(vm, make_i64(rt_f32_to_i64(f)), trap);
-        }
-        if (tk == TY_U64) {
-            return vm_push(vm, make_u64(rt_f32_to_u64(f)), trap);
-        }
-        *trap = VM_TRAP_R0000;
-        return false;
+    if (out_exit_code != NULL) {
+      *out_exit_code = 1;
     }
-    if (sk == TY_F64) {
-        double d = v.v.f64;
-        if (tk == TY_F64) return vm_push(vm, make_f64(d), trap);
-        if (tk == TY_F32) {
-            return vm_push(vm, make_f32(rt_f32_from_f64(d)), trap);
-        }
-        if (tk == TY_I8) {
-            return vm_push(vm, make_i8(rt_f64_to_i8(d)), trap);
-        }
-        if (tk == TY_U8) {
-            return vm_push(vm, make_u8(rt_f64_to_u8(d)), trap);
-        }
-        if (tk == TY_I32) {
-            return vm_push(vm, make_i32(rt_f64_to_i32(d)), trap);
-        }
-        if (tk == TY_U32) {
-            return vm_push(vm, make_u32(rt_f64_to_u32(d)), trap);
-        }
-        if (tk == TY_I64) {
-            return vm_push(vm, make_i64(rt_f64_to_i64(d)), trap);
-        }
-        if (tk == TY_U64) {
-            return vm_push(vm, make_u64(rt_f64_to_u64(d)), trap);
-        }
-        *trap = VM_TRAP_R0000;
-        return false;
+    return 1;
+  }
+  LangModule *mod = NULL;
+  LangDiag diag;
+  lang_diag_init(&diag);
+  int pr = lang_parse_file(path, &mod, &diag);
+  if (pr == 2) {
+    free(src);
+    fprintf(stderr, "lang: error: cannot read '%s'\n", path);
+    if (out_exit_code != NULL) {
+      *out_exit_code = 2;
     }
-    switch (sk) {
-    case TY_BOOL:
-        raw = v.v.b ? 1u : 0u;
-        break;
-    case TY_I8:
-        raw = (uint64_t)(int64_t)v.v.i8;
-        break;
-    case TY_U8:
-        raw = (uint64_t)v.v.u8;
-        break;
-    case TY_I32:
-        raw = (uint64_t)(int64_t)v.v.i32;
-        break;
-    case TY_I64: {
-        int64_t s = v.v.i64;
-        memcpy(&raw, &s, sizeof(raw));
-        break;
+    return 2;
+  }
+  if (pr != 0) {
+    if (diag.has_error) {
+      if (json) {
+        lang_diag_render_json(stdout, &diag);
+      } else {
+        lang_diag_print(stderr, &diag, src, len, 0);
+      }
     }
-    case TY_U32:
-        raw = (uint64_t)v.v.u32;
-        break;
-    case TY_U64:
-        raw = v.v.u64;
-        break;
-    default:
-        *trap = VM_TRAP_R0000;
-        return false;
+    free(src);
+    if (out_exit_code != NULL) {
+      *out_exit_code = 1;
     }
-    if (tk == TY_F32 || tk == TY_F64) {
-        bool is32 = (tk == TY_F32);
-        float fv;
-        double dv;
-        switch (sk) {
-        case TY_BOOL:
-            fv = v.v.b ? 1.0f : 0.0f;
-            dv = v.v.b ? 1.0 : 0.0;
-            break;
-        case TY_I8:
-            fv = rt_f32_from_i32((int32_t)v.v.i8);
-            dv = rt_f64_from_i32((int32_t)v.v.i8);
-            break;
-        case TY_U8:
-            fv = rt_f32_from_u32((uint32_t)v.v.u8);
-            dv = rt_f64_from_u32((uint32_t)v.v.u8);
-            break;
-        case TY_I32:
-            fv = rt_f32_from_i32(v.v.i32);
-            dv = rt_f64_from_i32(v.v.i32);
-            break;
-        case TY_I64:
-            fv = rt_f32_from_i64(v.v.i64);
-            dv = rt_f64_from_i64(v.v.i64);
-            break;
-        case TY_U32:
-            fv = rt_f32_from_u32(v.v.u32);
-            dv = rt_f64_from_u32(v.v.u32);
-            break;
-        default:
-            fv = rt_f32_from_u64(v.v.u64);
-            dv = rt_f64_from_u64(v.v.u64);
-            break;
-        }
-        return vm_push(vm, is32 ? make_f32(fv) : make_f64(dv), trap);
-    }
-    if (tk == TY_I8) {
-        return vm_push(vm, make_i8((int8_t)(uint8_t)(raw & UINT64_C(0xFF))),
-                       trap);
-    }
-    if (tk == TY_U8) {
-        return vm_push(vm, make_u8((uint8_t)(raw & UINT64_C(0xFF))), trap);
-    }
-    if (tk == TY_I32) {
-        uint32_t low = (uint32_t)(raw & UINT32_MAX);
-        int32_t s;
-        memcpy(&s, &low, sizeof(s));
-        return vm_push(vm, make_i32(s), trap);
-    }
-    if (tk == TY_I64) {
-        int64_t s;
-        memcpy(&s, &raw, sizeof(s));
-        return vm_push(vm, make_i64(s), trap);
-    }
-    if (tk == TY_U32) {
-        return vm_push(vm, make_u32((uint32_t)(raw & UINT32_MAX)), trap);
-    }
-    if (tk == TY_U64) {
-        return vm_push(vm, make_u64(raw), trap);
-    }
-    *trap = VM_TRAP_R0000;
-    return false;
+    return 1;
+  }
+  LangVm vm;
+  vm_init(&vm, mod, path, src, len, 0);
+  int exit_code = 0;
+  int status = vm_execute(&vm, &exit_code);
+  vm_cleanup(&vm);
+  lang_module_free(mod);
+  free(src);
+  if (out_exit_code != NULL) {
+    *out_exit_code = exit_code;
+  }
+  return status;
 }
 
-static bool vm_struct_new(VmState *vm, const Frame *fr, uint32_t type_id,
-                          TrapCode *trap) {
-    const BcTypeDef *td = vm_type(vm->mod, (TypeId)type_id);
-    Agg *agg;
-    uint32_t i;
-    if (td == NULL || td->kind != (uint32_t)TY_STRUCT) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    agg = vm_alloc_agg(vm, (TypeId)type_id, td->nfields, trap);
-    if (agg == NULL) {
-        return false;
-    }
-    for (i = td->nfields; i > 0; i--) {
-        Value fv;
-        if (!vm_pop_typed(vm, fr, td->field_types[i - 1u], &fv, trap)) {
-            return false;
-        }
-        agg->fields[i - 1u] = fv;
-    }
-    return vm_push(vm, make_agg((TypeId)type_id, agg), trap);
-}
-
-static bool vm_enum_new(VmState *vm, const Frame *fr, uint32_t type_id,
-                        uint64_t imm, TrapCode *trap) {
-    const BcTypeDef *td = vm_type(vm->mod, (TypeId)type_id);
-    uint32_t variant = (uint32_t)(imm & UINT32_MAX);
-    uint32_t nargs = (uint32_t)(imm >> 32);
-    const BcVariantDef *vd;
-    Agg *agg;
-    uint32_t i;
-    if (td == NULL || td->kind != (uint32_t)TY_ENUM ||
-        variant >= td->nvariants) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    vd = &td->variants[variant];
-    if (nargs != vd->nfields) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    agg = vm_alloc_agg(vm, (TypeId)type_id, nargs, trap);
-    if (agg == NULL) {
-        return false;
-    }
-    agg->tag = variant;
-    for (i = nargs; i > 0; i--) {
-        Value pv;
-        if (!vm_pop_typed(vm, fr, vd->field_types[i - 1u], &pv, trap)) {
-            return false;
-        }
-        agg->fields[i - 1u] = pv;
-    }
-    return vm_push(vm, make_agg((TypeId)type_id, agg), trap);
-}
-
-static void vm_exc_capture(VmState *vm) {
-    const BcModule *module = vm->mod;
-    RtExcFrame rf[RT_EXC_MAX_FRAMES];
-    uint32_t total = (uint32_t)vm->depth;
-    uint32_t n = 0;
-    uint32_t i;
-    for (i = 0; i < total && n < RT_EXC_MAX_FRAMES; i++) {
-        uint32_t fi = total - 1u - i;
-        Frame *f = &vm->frames[fi];
-        const BcFunction *bfn = NULL;
-        uint32_t show_pc = 0;
-        uint32_t flen = 0;
-        if (f->func_idx < module->nfuncs) {
-            bfn = &module->funcs[f->func_idx];
-        }
-        if (fi == total - 1u) {
-            show_pc = vm->cur_pc;
-        } else if (f->pc > 0u) {
-            show_pc = f->pc - 1u;
-        }
-        memset(&rf[n], 0, sizeof(rf[n]));
-        rf[n].file = vm->source_path;
-        if (bfn != NULL) {
-            flen = bfn->name_len;
-            if (flen > sizeof(rf[n].func) - 1u) {
-                flen = (uint32_t)(sizeof(rf[n].func) - 1u);
-            }
-            memcpy(rf[n].func, bfn->name, (size_t)flen);
-            rf[n].func_len = flen;
-            if (show_pc < bfn->code_len) {
-                rf[n].line = bfn->code[show_pc].line;
-                rf[n].col = bfn->code[show_pc].col;
-            }
-        }
-        n++;
-    }
-    rt_exc_set_frames(rf, n, total);
-}
-
-static VmResult vm_exec(VmState *vmp, bool require_i32);
-
-static bool vm_clone_value_head(VmState *vm, Agg **head, const Value *src,
-                                Value *out, TrapCode *trap) {
-    if (src->type == TID_STR) {
-        *out = *src;
-        return true;
-    }
-    {
-        const BcTypeDef *td = vm_type(vm->mod, src->type);
-        if (td != NULL && (td->kind == (uint32_t)TY_STRUCT ||
-                           td->kind == (uint32_t)TY_ENUM ||
-                           td->kind == (uint32_t)TY_ARRAY)) {
-            Agg *agg;
-            uint32_t k;
-            if (src->v.agg == NULL) {
-                *trap = VM_TRAP_R0000;
-                return false;
-            }
-            agg = vm_alloc_agg_head(head, src->type, src->v.agg->nfields,
-                                    trap);
-            if (agg == NULL) {
-                return false;
-            }
-            agg->tag = src->v.agg->tag;
-            for (k = 0; k < agg->nfields; k++) {
-                if (!vm_clone_value_head(vm, head, &src->v.agg->fields[k],
-                                         &agg->fields[k], trap)) {
-                    return false;
-                }
-            }
-            memset(out, 0, sizeof(*out));
-            out->type = src->type;
-            out->v.agg = agg;
-            return true;
-        }
-    }
-    *out = *src;
-    return true;
-}
-
-static bool vm_clone_value(VmState *vm, const Value *src, Value *out,
-                           TrapCode *trap) {
-    return vm_clone_value_head(vm, &vm->aggs, src, out, trap);
-}
-
-typedef struct VmSpawnCtx {
-    const BcModule *mod;
-    VmModuleRef *ref;
-    const char *source_path;
-    uint32_t func_idx;
-    uint32_t nargs;
-    Value args[];
-} VmSpawnCtx;
-
-static RtTrap vm_rt_trap(TrapCode trap) {
-    switch (trap) {
-    case VM_TRAP_R0001_DIV: return RT_TRAP_R0001_DIV;
-    case VM_TRAP_R0001_MOD: return RT_TRAP_R0001_MOD;
-    case VM_TRAP_R0002: return RT_TRAP_R0002;
-    case VM_TRAP_R0003: return RT_TRAP_R0003;
-    case VM_TRAP_R0004: return RT_TRAP_R0004;
-    case VM_TRAP_R0005: return RT_TRAP_R0005;
-    case VM_TRAP_R0006: return RT_TRAP_R0006;
-    case VM_TRAP_R0007: return RT_TRAP_R0007;
-    case VM_TRAP_R0008: return RT_TRAP_R0008;
-    case VM_TRAP_R0009: return RT_TRAP_R0009;
-    case VM_TRAP_R0010: return RT_TRAP_R0010;
-    case VM_TRAP_R0011: return RT_TRAP_R0011;
-    case VM_TRAP_R0012: return RT_TRAP_R0012;
-    case VM_TRAP_R0013: return RT_TRAP_R0013;
-    case VM_TRAP_R0014: return RT_TRAP_R0014;
-    case VM_TRAP_R0015: return RT_TRAP_R0015;
-    case VM_TRAP_R0000:
-    case VM_TRAP_NONE:
-    default:
-        return RT_TRAP_R0000;
-    }
-}
-
-static void vm_cleanup(VmState *vm);
-
-static bool vm_tls_init(VmState *vm) {
-    const BcModule *mod = vm->mod;
-    uint32_t gi;
-    if (mod == NULL || mod->nglobals == 0) {
-        return true;
-    }
-    vm->tls_vals = (Value *)calloc((size_t)mod->nglobals, sizeof(Value));
-    if (vm->tls_vals == NULL) {
-        return false;
-    }
-    for (gi = 0; gi < mod->nglobals; gi++) {
-        const BcGlobal *g = &mod->globals[gi];
-        TypeKind gk = (g->type < mod->ntypes)
-                          ? (TypeKind)mod->types[g->type].kind
-                          : TY_VOID;
-        Value *v = &vm->tls_vals[gi];
-        v->type = g->type;
-        if ((g->flags & BC_GLOBAL_STATIC) != 0) {
-            uint64_t bits = g->init_bits;
-            switch (gk) {
-            case TY_BOOL: v->v.b = bits != 0; break;
-            case TY_I8: v->v.i8 = (int8_t)(uint8_t)bits; break;
-            case TY_I32: v->v.i32 = (int32_t)(uint32_t)bits; break;
-            case TY_I64: {
-                int64_t x;
-                memcpy(&x, &bits, sizeof(x));
-                v->v.i64 = x;
-                break;
-            }
-            case TY_U8: v->v.u8 = (uint8_t)bits; break;
-            case TY_U32: v->v.u32 = (uint32_t)bits; break;
-            case TY_U64: v->v.u64 = bits; break;
-            default: break;
-            }
-        }
-    }
-    return true;
-}
-
-static void vm_thread_entry(void *p) {
-    VmSpawnCtx *ctx = (VmSpawnCtx *)p;
-    VmState *vm = (VmState *)calloc(1, sizeof(VmState));
-    const BcFunction *fn;
-    Value *locals = NULL;
-    uint32_t k;
-    VmResult r;
-    TrapCode trap = VM_TRAP_NONE;
-    if (vm == NULL) {
-        rt_trap(RT_TRAP_R0000);
-    }
-    vm->mod = ctx->mod;
-    vm->mod_ref = ctx->ref;
-    vm->source_path = ctx->source_path;
-    vm->frames = (Frame *)calloc(VM_MAX_CALL_DEPTH, sizeof(Frame));
-    vm->stack = (Value *)calloc(VM_INITIAL_STACK, sizeof(Value));
-    if (vm->frames == NULL || vm->stack == NULL) {
-        free(vm->frames);
-        free(vm->stack);
-        free(vm);
-        rt_trap(RT_TRAP_R0000);
-    }
-    vm->stack_cap = VM_INITIAL_STACK;
-    if (!vm_tls_init(vm)) {
-        rt_trap(RT_TRAP_R0000);
-    }
-    fn = &ctx->mod->funcs[ctx->func_idx];
-    if (fn->nparams > fn->local_count) {
-        rt_trap(RT_TRAP_R0000);
-    }
-    if (fn->local_count > 0) {
-        size_t bytes = 0;
-        if (util_mul_overflow((size_t)fn->local_count, sizeof(Value),
-                              &bytes)) {
-            rt_trap(RT_TRAP_R0000);
-        }
-        locals = (Value *)calloc(1, bytes);
-        if (locals == NULL) {
-            rt_trap(RT_TRAP_R0000);
-        }
-        for (k = 0; k < fn->local_count; k++) {
-            locals[k].type = fn->local_types[k];
-        }
-    }
-    for (k = 0; k < fn->nparams; k++) {
-        if (!vm_clone_value(vm, &ctx->args[k], &locals[k], &trap)) {
-            vm->frames[0].locals = locals;
-            vm->depth = 0;
-            rt_trap(RT_TRAP_R0000);
-        }
-    }
-    vm->frames[0].func_idx = ctx->func_idx;
-    vm->frames[0].pc = 0;
-    vm->frames[0].base = 0;
-    vm->frames[0].locals = locals;
-    vm->frames[0].local_count = fn->local_count;
-    vm->depth = 1;
-    vm->thread_entry = true;
-    r = vm_exec(vm, false);
-    for (k = 0; k < fn->nparams; k++) {
-        if (vm_kind(vm->mod, fn->local_types[k]) == TY_REF_MUT) {
-            vm_share_all(vm);
-            break;
-        }
-    }
-    vm_cleanup(vm);
-    free(vm);
-    vm_module_release(ctx->ref);
-    free(ctx);
-    if (r.trapped) {
-        _Exit(101);
-    }
-}
-
-static void vm_spawn_ctx_discard(VmSpawnCtx *ctx, uint32_t copied) {
-    (void)copied;
-    vm_module_release(ctx->ref);
-    free(ctx);
-}
-
-static bool vm_do_spawn(VmState *vm, const Frame *fr, const BcInstr *ins,
-                        TrapCode *trap) {
-    const BcFunction *callee;
-    Value *args;
-    VmSpawnCtx *ctx;
-    uint32_t nargs = (uint32_t)(ins->imm & BC_SPAWN_NARGS_MASK);
-    bool is_async = (ins->imm & BC_SPAWN_ASYNC_FLAG) != 0;
-    uint32_t k;
-    RtThread *th;
-    size_t bytes = 0;
-    if (ins->operand >= vm->mod->nfuncs || nargs > 255u) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    callee = &vm->mod->funcs[ins->operand];
-    if ((callee->flags & BC_FUNC_EXTERN) != 0 ||
-        callee->ret_type != TID_VOID || nargs != callee->nparams ||
-        vm->sp < fr->base || (size_t)nargs > vm->sp - fr->base) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    args = &vm->stack[vm->sp - (size_t)nargs];
-    for (k = 0; k < nargs; k++) {
-        TypeKind pk = vm_kind(vm->mod, callee->local_types[k]);
-        if (args[k].type != callee->local_types[k] ||
-            pk == TY_SLICE_SHARED || pk == TY_SLICE_MUT ||
-            pk == TY_PTR || pk == TY_PTR_MUT ||
-            (is_async && (pk == TY_REF_SHARED || pk == TY_REF_MUT)) ||
-            pk == TY_THREAD || pk == TY_VOID) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-    }
-    if (util_add_overflow(sizeof(VmSpawnCtx),
-                          (size_t)nargs * sizeof(Value), &bytes)) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    ctx = (VmSpawnCtx *)malloc(bytes);
-    if (ctx == NULL) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    ctx->mod = vm->mod;
-    ctx->ref = vm_module_retain(vm->mod_ref);
-    ctx->source_path = vm->source_path;
-    ctx->func_idx = ins->operand;
-    ctx->nargs = nargs;
-    for (k = 0; k < nargs; k++) {
-        TypeKind ak = vm_kind(vm->mod, args[k].type);
-        if ((ak == TY_STRUCT || ak == TY_ENUM || ak == TY_ARRAY) &&
-            args[k].v.agg != NULL) {
-            if (!vm_value_clone_shared(vm->mod, &args[k], &ctx->args[k])) {
-                vm_spawn_ctx_discard(ctx, k);
-                *trap = VM_TRAP_R0000;
-                return false;
-            }
-            /* Buffers inside are moved, not cloned. */
-            vm_value_share_tree(vm, &ctx->args[k]);
-        } else {
-            ctx->args[k] = args[k];
-        }
-    }
-    vm->sp -= (size_t)nargs;
-    th = is_async ? rt_task_spawn(vm_thread_entry, ctx)
-                  : rt_thread_spawn(vm_thread_entry, ctx);
-    if (!vm_push(vm, make_thread(th), trap)) {
-        return false;
-    }
-    return true;
-}
-
-static bool vm_global_load(VmState *vm, uint32_t idx, Value *out,
-                           TrapCode *trap) {
-    const BcModule *mod = vm->mod;
-    const BcGlobal *g;
-    TypeKind k;
-    Value *cell;
-    if (mod == NULL || idx >= mod->nglobals || vm->mod_ref == NULL ||
-        vm->mod_ref->global_vals == NULL) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    g = &mod->globals[idx];
-    if ((g->flags & BC_GLOBAL_TLS) != 0) {
-        if (vm->tls_vals == NULL || vm->tls_vals[idx].type != g->type) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        *out = vm->tls_vals[idx];
-        return true;
-    }
-    cell = &vm->mod_ref->global_vals[idx];
-    k = vm_kind(mod, g->type);
-    if (cell->type != g->type) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    if ((g->flags & BC_GLOBAL_ATOMIC) != 0) {
-        switch (k) {
-        case TY_BOOL: {
-            bool b = __atomic_load_n(&cell->v.b, __ATOMIC_SEQ_CST);
-            *out = make_bool(b);
-            return true;
-        }
-        case TY_I8: {
-            int8_t x = __atomic_load_n(&cell->v.i8, __ATOMIC_SEQ_CST);
-            *out = make_i8(x);
-            return true;
-        }
-        case TY_U8: {
-            uint8_t x = __atomic_load_n(&cell->v.u8, __ATOMIC_SEQ_CST);
-            *out = make_u8(x);
-            return true;
-        }
-        case TY_I32: {
-            int32_t x = __atomic_load_n(&cell->v.i32, __ATOMIC_SEQ_CST);
-            *out = make_i32(x);
-            return true;
-        }
-        case TY_I64: {
-            int64_t x = __atomic_load_n(&cell->v.i64, __ATOMIC_SEQ_CST);
-            *out = make_i64(x);
-            return true;
-        }
-        case TY_U32: {
-            uint32_t x = __atomic_load_n(&cell->v.u32, __ATOMIC_SEQ_CST);
-            *out = make_u32(x);
-            return true;
-        }
-        case TY_U64: {
-            uint64_t x = __atomic_load_n(&cell->v.u64, __ATOMIC_SEQ_CST);
-            *out = make_u64(x);
-            return true;
-        }
-        case TY_F32: {
-            uint32_t bits = 0;
-            float f;
-            __atomic_load((const uint32_t *)(const void *)&cell->v.f32,
-                          &bits, __ATOMIC_SEQ_CST);
-            memcpy(&f, &bits, sizeof(f));
-            *out = make_f32(f);
-            return true;
-        }
-        case TY_F64: {
-            uint64_t bits = 0;
-            double d;
-            __atomic_load((const uint64_t *)(const void *)&cell->v.f64,
-                          &bits, __ATOMIC_SEQ_CST);
-            memcpy(&d, &bits, sizeof(d));
-            *out = make_f64(d);
-            return true;
-        }
-        default:
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-    }
-    {
-        Value snap;
-        if (pthread_mutex_lock(&vm->mod_ref->global_lock) != 0) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        snap = *cell;
-        (void)pthread_mutex_unlock(&vm->mod_ref->global_lock);
-        if (!vm_clone_value(vm, &snap, out, trap) || out->type != g->type) {
-            if (*trap == VM_TRAP_NONE) {
-                *trap = VM_TRAP_R0000;
-            }
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool vm_global_store(VmState *vm, const Frame *fr, uint32_t idx,
-                            TrapCode *trap) {
-    const BcModule *mod = vm->mod;
-    const BcGlobal *g;
-    TypeKind k;
-    Value *cell;
-    Value val;
-    if (mod == NULL || idx >= mod->nglobals || vm->mod_ref == NULL ||
-        vm->mod_ref->global_vals == NULL) {
-        *trap = VM_TRAP_R0000;
-        return false;
-    }
-    g = &mod->globals[idx];
-    if (!vm_pop_typed(vm, fr, g->type, &val, trap)) {
-        return false;
-    }
-    if ((g->flags & BC_GLOBAL_TLS) != 0) {
-        if (vm->tls_vals == NULL || vm->tls_vals[idx].type != g->type) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        vm->tls_vals[idx] = val;
-        vm->tls_vals[idx].type = g->type;
-        return true;
-    }
-    cell = &vm->mod_ref->global_vals[idx];
-    k = vm_kind(mod, g->type);
-    if ((g->flags & BC_GLOBAL_ATOMIC) != 0) {
-        switch (k) {
-        case TY_BOOL:
-            __atomic_store_n(&cell->v.b, val.v.b, __ATOMIC_SEQ_CST);
-            return true;
-        case TY_I8:
-            __atomic_store_n(&cell->v.i8, val.v.i8, __ATOMIC_SEQ_CST);
-            return true;
-        case TY_U8:
-            __atomic_store_n(&cell->v.u8, val.v.u8, __ATOMIC_SEQ_CST);
-            return true;
-        case TY_I32:
-            __atomic_store_n(&cell->v.i32, val.v.i32, __ATOMIC_SEQ_CST);
-            return true;
-        case TY_I64:
-            __atomic_store_n(&cell->v.i64, val.v.i64, __ATOMIC_SEQ_CST);
-            return true;
-        case TY_U32:
-            __atomic_store_n(&cell->v.u32, val.v.u32, __ATOMIC_SEQ_CST);
-            return true;
-        case TY_U64:
-            __atomic_store_n(&cell->v.u64, val.v.u64, __ATOMIC_SEQ_CST);
-            return true;
-        case TY_F32: {
-            uint32_t bits;
-            memcpy(&bits, &val.v.f32, sizeof(bits));
-            __atomic_store((uint32_t *)(void *)&cell->v.f32, &bits,
-                           __ATOMIC_SEQ_CST);
-            return true;
-        }
-        case TY_F64: {
-            uint64_t bits;
-            memcpy(&bits, &val.v.f64, sizeof(bits));
-            __atomic_store((uint64_t *)(void *)&cell->v.f64, &bits,
-                           __ATOMIC_SEQ_CST);
-            return true;
-        }
-        default:
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-    }
-    {
-        Value stored;
-        if (!vm_clone_value_head(vm, &vm->mod_ref->global_aggs, &val,
-                                 &stored, trap)) {
-            return false;
-        }
-        if (stored.type != g->type) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        if (pthread_mutex_lock(&vm->mod_ref->global_lock) != 0) {
-            *trap = VM_TRAP_R0000;
-            return false;
-        }
-        *cell = stored;
-        cell->type = g->type;
-        (void)pthread_mutex_unlock(&vm->mod_ref->global_lock);
-    }
-    return true;
-}
-
-static VmResult vm_exec(VmState *vmp, bool require_i32) {
-#define vm (*vmp)
-    VmResult result;
-    TrapCode trap = VM_TRAP_NONE;
-    size_t i;
-    const BcModule *module = vmp->mod;
-    memset(&result, 0, sizeof(result));
-    for (;;) {
-        Frame *fr;
-        const BcFunction *fn;
-        uint32_t pc;
-        BcInstr ins;
-        BcOp op;
-        Value val;
-
-        if (vm.depth == 0) {
-            trap = VM_TRAP_R0000;
-            goto finish;
-        }
-        fr = &vm.frames[vm.depth - 1u];
-        if (fr->func_idx >= module->nfuncs) {
-            trap = VM_TRAP_R0000;
-            goto finish;
-        }
-        fn = &module->funcs[fr->func_idx];
-        if (fr->pc >= fn->code_len) {
-            trap = VM_TRAP_R0000;
-            goto finish;
-        }
-        pc = fr->pc;
-        fr->pc = pc + 1u;
-        vm.cur_pc = pc;
-        ins = fn->code[pc];
-        op = (BcOp)ins.op;
-
-        switch (op) {
-        case BC_NOP:
-            break;
-        case BC_PUSH_I32: {
-            int64_t s = bits_to_i64(ins.imm);
-            if (s < INT32_MIN || s > INT32_MAX) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_i32((int32_t)s), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_PUSH_I64:
-            if (!vm_push(&vm, make_i64(bits_to_i64(ins.imm)), &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_PUSH_U32:
-            if (ins.imm > UINT32_MAX) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_u32((uint32_t)ins.imm), &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_PUSH_U64:
-            if (!vm_push(&vm, make_u64(ins.imm), &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_PUSH_I8:
-            if (ins.imm > 255u) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm,
-                         make_i8((int8_t)(uint8_t)ins.imm), &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_PUSH_U8:
-            if (ins.imm > 255u) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_u8((uint8_t)ins.imm), &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_CHK_SHIFT8: {
-            Value cv;
-            if (!vm_pop_typed(&vm, fr, TID_I32, &cv, &trap)) {
-                goto finish;
-            }
-            if (cv.v.i32 < 0 || cv.v.i32 >= 8) {
-                trap = VM_TRAP_R0002;
-                goto finish;
-            }
-            if (!vm_push(&vm, cv, &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_I8_MOD: {
-            Value rv;
-            Value lv;
-            if (!vm_pop_typed(&vm, fr, TID_I32, &rv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_I32, &lv, &trap)) {
-                goto finish;
-            }
-            if (rv.v.i32 == 0) {
-                trap = VM_TRAP_R0001_MOD;
-                goto finish;
-            }
-            if (lv.v.i32 == -128 && rv.v.i32 == -1) {
-                trap = VM_TRAP_R0002;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_i32(lv.v.i32 % rv.v.i32), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_PUSH_F32:
-            if (ins.imm > UINT64_C(0xFFFFFFFF)) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_f32(rt_f32_from_bits((uint32_t)ins.imm)),
-                         &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_PUSH_F64:
-            if (!vm_push(&vm, make_f64(rt_f64_from_bits(ins.imm)), &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_PUSH_BOOL:
-            if (ins.imm > 1u) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_bool(ins.imm != 0), &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_PUSH_STR:
-            if (ins.operand >= module->nstrings ||
-                module->strings == NULL) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_str(module->strings[ins.operand].data,
-                                       module->strings[ins.operand].len),
-                         &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_LOAD:
-            if (ins.operand >= fr->local_count || fr->locals == NULL) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            {
-                const BcTypeDef *ltd =
-                    vm_type(module, fn->local_types[ins.operand]);
-                if (ltd != NULL && ltd->kind == (uint32_t)TY_ARRAY) {
-                    Value copy;
-                    if (!vm_clone_value(&vm, &fr->locals[ins.operand],
-                                        &copy, &trap)) {
-                        goto finish;
-                    }
-                    if (!vm_push(&vm, copy, &trap)) {
-                        goto finish;
-                    }
-                } else if (!vm_push(&vm, fr->locals[ins.operand], &trap)) {
-                    goto finish;
-                }
-            }
-            break;
-        case BC_STORE:
-            if (ins.operand >= fr->local_count || fr->locals == NULL ||
-                ins.operand >= fn->local_count) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, fn->local_types[ins.operand], &val,
-                              &trap)) {
-                goto finish;
-            }
-            fr->locals[ins.operand] = val;
-            break;
-        case BC_GLOBAL_LOAD:
-            if (!vm_global_load(&vm, ins.operand, &val, &trap)) {
-                goto finish;
-            }
-            if (!vm_push(&vm, val, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_GLOBAL_STORE:
-            if (!vm_global_store(&vm, fr, ins.operand, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_POP:
-            if (!vm_pop_any(&vm, fr, NULL, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_NEG_I32:
-            if (!vm_neg_signed32(&vm, fr, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_NEG_I64:
-            if (!vm_neg_signed64(&vm, fr, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_NEG_F32:
-            if (!vm_neg_float32(&vm, fr, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_NEG_F64:
-            if (!vm_neg_float64(&vm, fr, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_NOT_BOOL:
-            if (!vm_not_bool(&vm, fr, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_BITNOT_I32:
-            if (!vm_bitnot_i32(&vm, fr, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_BITNOT_I64:
-            if (!vm_bitnot_i64(&vm, fr, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_BITNOT_U32:
-            if (!vm_bitnot_u32(&vm, fr, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_BITNOT_U64:
-            if (!vm_bitnot_u64(&vm, fr, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_ADD_I32:
-        case BC_SUB_I32:
-        case BC_MUL_I32:
-        case BC_DIV_I32:
-        case BC_MOD_I32:
-        case BC_AND_I32:
-        case BC_OR_I32:
-        case BC_XOR_I32:
-        case BC_SHL_I32:
-        case BC_SHR_I32:
-            if (!vm_arith_signed32(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_ADD_I64:
-        case BC_SUB_I64:
-        case BC_MUL_I64:
-        case BC_DIV_I64:
-        case BC_MOD_I64:
-        case BC_AND_I64:
-        case BC_OR_I64:
-        case BC_XOR_I64:
-        case BC_SHL_I64:
-        case BC_SHR_I64:
-            if (!vm_arith_signed64(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_ADD_U32:
-        case BC_SUB_U32:
-        case BC_MUL_U32:
-        case BC_DIV_U32:
-        case BC_MOD_U32:
-        case BC_AND_U32:
-        case BC_OR_U32:
-        case BC_XOR_U32:
-        case BC_SHL_U32:
-        case BC_SHR_U32:
-            if (!vm_arith_unsigned32(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_ADD_U64:
-        case BC_SUB_U64:
-        case BC_MUL_U64:
-        case BC_DIV_U64:
-        case BC_MOD_U64:
-        case BC_AND_U64:
-        case BC_OR_U64:
-        case BC_XOR_U64:
-        case BC_SHL_U64:
-        case BC_SHR_U64:
-            if (!vm_arith_unsigned64(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_EQ_I32:
-        case BC_NE_I32:
-        case BC_LT_I32:
-        case BC_LE_I32:
-        case BC_GT_I32:
-        case BC_GE_I32:
-            if (!vm_cmp_signed32(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_EQ_I64:
-        case BC_NE_I64:
-        case BC_LT_I64:
-        case BC_LE_I64:
-        case BC_GT_I64:
-        case BC_GE_I64:
-            if (!vm_cmp_signed64(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_EQ_U32:
-        case BC_NE_U32:
-        case BC_LT_U32:
-        case BC_LE_U32:
-        case BC_GT_U32:
-        case BC_GE_U32:
-            if (!vm_cmp_unsigned32(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_EQ_U64:
-        case BC_NE_U64:
-        case BC_LT_U64:
-        case BC_LE_U64:
-        case BC_GT_U64:
-        case BC_GE_U64:
-            if (!vm_cmp_unsigned64(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_ADD_F32:
-        case BC_SUB_F32:
-        case BC_MUL_F32:
-        case BC_DIV_F32:
-            if (!vm_arith_float32(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_ADD_F64:
-        case BC_SUB_F64:
-        case BC_MUL_F64:
-        case BC_DIV_F64:
-            if (!vm_arith_float64(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_EQ_F32:
-        case BC_NE_F32:
-        case BC_LT_F32:
-        case BC_LE_F32:
-        case BC_GT_F32:
-        case BC_GE_F32:
-            if (!vm_cmp_float32(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_EQ_F64:
-        case BC_NE_F64:
-        case BC_LT_F64:
-        case BC_LE_F64:
-        case BC_GT_F64:
-        case BC_GE_F64:
-            if (!vm_cmp_float64(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_EQ_BOOL:
-        case BC_NE_BOOL:
-            if (!vm_cmp_bool(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_LT_STR:
-        case BC_LE_STR:
-        case BC_GT_STR:
-        case BC_GE_STR:
-            if (!vm_cmp_str(&vm, fr, op, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_JMP:
-            if (ins.operand >= fn->code_len) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            fr->pc = ins.operand;
-            break;
-        case BC_JMP_IF_FALSE:
-        case BC_JMP_IF_TRUE:
-            if (!vm_pop_typed(&vm, fr, TID_BOOL, &val, &trap)) {
-                goto finish;
-            }
-            if (ins.operand >= fn->code_len) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if ((op == BC_JMP_IF_FALSE && !val.v.b) ||
-                (op == BC_JMP_IF_TRUE && val.v.b)) {
-                fr->pc = ins.operand;
-            }
-            break;
-        case BC_CALL: {
-            const BcFunction *callee;
-            uint32_t nparams;
-            size_t loc_count;
-            Value *locals = NULL;
-            size_t k;
-            Frame *nf;
-            if (ins.operand >= module->nfuncs) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            callee = &module->funcs[ins.operand];
-            if ((callee->flags & BC_FUNC_EXTERN) != 0) {
-                trap = VM_TRAP_R0005;
-                goto finish;
-            }
-            if (vm.depth >= (size_t)VM_MAX_CALL_DEPTH) {
-                trap = VM_TRAP_R0003;
-                goto finish;
-            }
-            nparams = callee->nparams;
-            if (nparams > callee->local_count ||
-                vm.sp < fr->base ||
-                (size_t)nparams > vm.sp - fr->base) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            loc_count = (size_t)callee->local_count;
-            if (loc_count > 0) {
-                size_t bytes = 0;
-                if (callee->local_types == NULL ||
-                    util_mul_overflow(loc_count, sizeof(Value), &bytes)) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                locals = (Value *)calloc(1, bytes);
-                if (locals == NULL) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                for (k = 0; k < loc_count; k++) {
-                    locals[k].type = callee->local_types[k];
-                }
-            }
-            for (k = 0; k < (size_t)nparams; k++) {
-                Value arg = vm.stack[vm.sp - (size_t)nparams + k];
-                if (arg.type != callee->local_types[k]) {
-                    free(locals);
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                locals[k] = arg;
-            }
-            vm.sp -= (size_t)nparams;
-            nf = &vm.frames[vm.depth];
-            nf->func_idx = ins.operand;
-            nf->pc = 0;
-            nf->base = vm.sp;
-            nf->locals = locals;
-            nf->local_count = callee->local_count;
-            vm.depth++;
-            break;
-        }
-        case BC_PUSH_FN: {
-            const BcTypeDef *ftd;
-            if (ins.operand >= module->nfuncs || ins.imm >= module->ntypes) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            ftd = vm_type(module, (TypeId)ins.imm);
-            if (ftd == NULL || ftd->kind != (uint32_t)TY_FN_PTR) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_fn((TypeId)ins.imm, ins.operand), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_CALL_INDIRECT: {
-            const BcTypeDef *ftd;
-            const BcFunction *callee;
-            uint32_t nargs;
-            uint32_t fidx;
-            size_t loc_count;
-            Value *locals = NULL;
-            size_t k;
-            Frame *nf;
-            if (ins.operand >= module->ntypes ||
-                ins.imm > 255u) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            ftd = vm_type(module, (TypeId)ins.operand);
-            if (ftd == NULL || ftd->kind != (uint32_t)TY_FN_PTR ||
-                ins.imm != (uint64_t)ftd->nfields ||
-                (ftd->nfields > 0 && ftd->field_types == NULL)) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            nargs = (uint32_t)ins.imm;
-            if (vm.sp < fr->base ||
-                (size_t)nargs + 1u > vm.sp - fr->base) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            {
-                Value fval = vm.stack[vm.sp - (size_t)nargs - 1u];
-                if (fval.type != (TypeId)ins.operand) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                fidx = fval.v.fn_idx;
-            }
-            if (fidx == UINT32_MAX) {
-                trap = VM_TRAP_R0014;
-                goto finish;
-            }
-            if (fidx >= module->nfuncs) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            callee = &module->funcs[fidx];
-            if ((callee->flags & BC_FUNC_EXTERN) != 0) {
-                trap = VM_TRAP_R0005;
-                goto finish;
-            }
-            if (callee->nparams != nargs ||
-                callee->nparams > callee->local_count) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (vm.depth >= (size_t)VM_MAX_CALL_DEPTH) {
-                trap = VM_TRAP_R0003;
-                goto finish;
-            }
-            loc_count = (size_t)callee->local_count;
-            if (loc_count > 0) {
-                size_t bytes = 0;
-                if (callee->local_types == NULL ||
-                    util_mul_overflow(loc_count, sizeof(Value), &bytes)) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                locals = (Value *)calloc(1, bytes);
-                if (locals == NULL) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                for (k = 0; k < loc_count; k++) {
-                    locals[k].type = callee->local_types[k];
-                }
-            }
-            for (k = 0; k < (size_t)nargs; k++) {
-                Value arg = vm.stack[vm.sp - (size_t)nargs + k];
-                if (arg.type != ftd->field_types[k] ||
-                    arg.type != callee->local_types[k]) {
-                    free(locals);
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                locals[k] = arg;
-            }
-            vm.sp -= (size_t)nargs + 1u;
-            nf = &vm.frames[vm.depth];
-            nf->func_idx = fidx;
-            nf->pc = 0;
-            nf->base = vm.sp;
-            nf->locals = locals;
-            nf->local_count = callee->local_count;
-            vm.depth++;
-            break;
-        }
-        case BC_CALL_BUILTIN:
-            if (!vm_do_builtin(&vm, fr, ins.operand, ins.imm, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_STRUCT_NEW:
-            if (!vm_struct_new(&vm, fr, ins.operand, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_ENUM_NEW:
-            if (!vm_enum_new(&vm, fr, ins.operand, ins.imm, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_FIELD_GET: {
-            const BcTypeDef *td = vm_type(module, (TypeId)ins.operand);
-            uint32_t fi = (uint32_t)ins.imm;
-            if (td == NULL || td->kind != (uint32_t)TY_STRUCT ||
-                ins.imm >= td->nfields) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, (TypeId)ins.operand, &val,
-                              &trap)) {
-                goto finish;
-            }
-            if (val.v.agg == NULL ||
-                val.v.agg->type_id != (TypeId)ins.operand ||
-                fi >= val.v.agg->nfields) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, val.v.agg->fields[fi], &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_FIELD_SET_LOCAL: {
-            const BcTypeDef *td = vm_type(module, (TypeId)ins.operand);
-            uint32_t field = (uint32_t)(ins.imm >> 32);
-            uint32_t slot = (uint32_t)(ins.imm & UINT32_MAX);
-            Value fv;
-            if (td == NULL || td->kind != (uint32_t)TY_STRUCT ||
-                field >= td->nfields || slot >= fr->local_count ||
-                fr->locals == NULL ||
-                fr->locals[slot].type != (TypeId)ins.operand) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, td->field_types[field], &fv,
-                              &trap)) {
-                goto finish;
-            }
-            if (fr->locals[slot].v.agg == NULL ||
-                fr->locals[slot].v.agg->type_id != (TypeId)ins.operand ||
-                field >= fr->locals[slot].v.agg->nfields) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            fr->locals[slot].v.agg->fields[field] = fv;
-            break;
-        }
-        case BC_FIELD_SET_REF: {
-            const BcTypeDef *td = vm_type(module, (TypeId)ins.operand);
-            uint32_t field = (uint32_t)ins.imm;
-            Value fv;
-            Value rv;
-            const BcTypeDef *rtd;
-            if (td == NULL || td->kind != (uint32_t)TY_STRUCT ||
-                field >= td->nfields) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, td->field_types[field], &fv,
-                              &trap) ||
-                !vm_pop_any(&vm, fr, &rv, &trap)) {
-                goto finish;
-            }
-            rtd = vm_type(module, rv.type);
-            if (rtd == NULL || rtd->kind != (uint32_t)TY_REF_MUT ||
-                rtd->base != (TypeId)ins.operand || rv.v.ref == NULL ||
-                rv.v.ref->type != (TypeId)ins.operand ||
-                rv.v.ref->v.agg == NULL ||
-                field >= rv.v.ref->v.agg->nfields) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            rv.v.ref->v.agg->fields[field] = fv;
-            break;
-        }
-        case BC_FIELD_SET: {
-            const BcTypeDef *td = vm_type(module, (TypeId)ins.operand);
-            uint32_t fi = (uint32_t)ins.imm;
-            Value fv;
-            Value bv;
-            if (td == NULL || td->kind != (uint32_t)TY_STRUCT ||
-                ins.imm >= td->nfields) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, td->field_types[fi], &fv, &trap) ||
-                !vm_pop_typed(&vm, fr, (TypeId)ins.operand, &bv, &trap)) {
-                goto finish;
-            }
-            if (bv.v.agg == NULL ||
-                bv.v.agg->type_id != (TypeId)ins.operand ||
-                fi >= bv.v.agg->nfields) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            bv.v.agg->fields[fi] = fv;
-            break;
-        }
-        case BC_ENUM_TAG: {
-            if (!vm_pop_typed(&vm, fr, (TypeId)ins.operand, &val,
-                              &trap)) {
-                goto finish;
-            }
-            if (val.v.agg == NULL ||
-                val.v.agg->type_id != (TypeId)ins.operand) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_u32(val.v.agg->tag), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_ENUM_PAYLOAD: {
-            const BcTypeDef *td = vm_type(module, (TypeId)ins.operand);
-            uint32_t variant = (uint32_t)(ins.imm & UINT32_MAX);
-            uint32_t field = (uint32_t)(ins.imm >> 32);
-            if (td == NULL || td->kind != (uint32_t)TY_ENUM ||
-                variant >= td->nvariants ||
-                field >= td->variants[variant].nfields) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, (TypeId)ins.operand, &val,
-                              &trap)) {
-                goto finish;
-            }
-            if (val.v.agg == NULL ||
-                val.v.agg->type_id != (TypeId)ins.operand ||
-                val.v.agg->tag != variant ||
-                field >= val.v.agg->nfields) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, val.v.agg->fields[field], &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_ENUM_PAYLOAD_REF: {
-            const BcTypeDef *td;
-            uint32_t variant = (uint32_t)(ins.imm & UINT32_MAX);
-            uint32_t field = (uint32_t)(ins.imm >> 32);
-            TypeId et;
-            TypeId pty;
-            TypeId ref_ty;
-            if (ins.operand >= fn->local_count || fr->locals == NULL ||
-                ins.operand >= fr->local_count) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            et = fn->local_types[ins.operand];
-            td = vm_type(module, et);
-            if (td == NULL || td->kind != (uint32_t)TY_ENUM ||
-                variant >= td->nvariants ||
-                field >= td->variants[variant].nfields) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            pty = td->variants[variant].field_types[field];
-            ref_ty = bc_ref_type(module, pty, false);
-            if (ref_ty == TID_INVALID ||
-                fr->locals[ins.operand].type != et ||
-                fr->locals[ins.operand].v.agg == NULL ||
-                fr->locals[ins.operand].v.agg->type_id != et ||
-                fr->locals[ins.operand].v.agg->tag != variant ||
-                field >= fr->locals[ins.operand].v.agg->nfields) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm,
-                         make_ref(ref_ty,
-                                  &fr->locals[ins.operand]
-                                       .v.agg->fields[field]),
-                         &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_MAKE_REF: {
-            TypeId local_ty;
-            TypeId ref_ty;
-            if (ins.operand >= fr->local_count || fr->locals == NULL ||
-                ins.operand >= fn->local_count) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            local_ty = fn->local_types[ins.operand];
-            ref_ty = bc_ref_type(module, local_ty, ins.imm != 0);
-            if (ref_ty == TID_INVALID) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_ref(ref_ty, &fr->locals[ins.operand]),
-                         &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_MAKE_GLOBAL_REF: {
-            TypeId target_ty;
-            TypeId ref_ty;
-            const BcTypeDef *gtd;
-            if (vmp->mod_ref == NULL || vmp->mod_ref->global_vals == NULL ||
-                ins.operand >= module->nglobals || ins.imm > 1u) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            target_ty = module->globals[ins.operand].type;
-            gtd = vm_type(module, target_ty);
-            if (gtd == NULL || gtd->kind == (uint32_t)TY_VOID ||
-                gtd->kind == (uint32_t)TY_REF_SHARED ||
-                gtd->kind == (uint32_t)TY_REF_MUT) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            ref_ty = bc_ref_type(module, target_ty, ins.imm != 0);
-            if (ref_ty == TID_INVALID) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_ref(ref_ty,
-                                       &vmp->mod_ref->global_vals[ins.operand]),
-                         &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_DEREF_LOAD: {
-            const BcTypeDef *td;
-            if (!vm_pop_any(&vm, fr, &val, &trap)) {
-                goto finish;
-            }
-            td = vm_type(module, val.type);
-            if (td == NULL) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (td->kind == (uint32_t)TY_REF_SHARED ||
-                td->kind == (uint32_t)TY_REF_MUT) {
-                if (val.v.ref == NULL || val.v.ref->type != td->base) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                if (!vm_push(&vm, *val.v.ref, &trap)) {
-                    goto finish;
-                }
-            } else if (td->kind == (uint32_t)TY_PTR ||
-                       td->kind == (uint32_t)TY_PTR_MUT) {
-                if (val.v.ptr.raw_base != NULL) {
-                    int64_t rawv = 0;
-                    Value *ap = vm_raw_check_access(&val, sizeof(int64_t),
-                                                    false, &trap);
-                    if (ap == NULL) {
-                        goto finish;
-                    }
-                    if (td->base != TID_I64) {
-                        trap = VM_TRAP_R0000;
-                        goto finish;
-                    }
-                    memcpy(&rawv, ap, sizeof(rawv));
-                    if (!vm_push(&vm, make_i64(rawv), &trap)) {
-                        goto finish;
-                    }
-                } else if (val.v.ptr.base == NULL) {
-                    trap = VM_TRAP_R0014;
-                    goto finish;
-                } else if (!vm_push(&vm, val.v.ptr.base[val.v.ptr.index],
-                                    &trap)) {
-                    goto finish;
-                }
-            } else {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            break;
-        }
-        case BC_DEREF_STORE: {
-            Value rv;
-            const BcTypeDef *td;
-            if (!vm_pop_any(&vm, fr, &val, &trap) ||
-                !vm_pop_any(&vm, fr, &rv, &trap)) {
-                goto finish;
-            }
-            td = vm_type(module, rv.type);
-            if (td == NULL || val.type != td->base) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (td->kind == (uint32_t)TY_REF_MUT) {
-                if (rv.v.ref == NULL || rv.v.ref->type != td->base) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                *rv.v.ref = val;
-            } else if (td->kind == (uint32_t)TY_PTR_MUT) {
-                if (rv.v.ptr.raw_base != NULL) {
-                    Value *ap = vm_raw_check_access(&rv, sizeof(int64_t),
-                                                    false, &trap);
-                    if (ap == NULL) {
-                        goto finish;
-                    }
-                    if (td->base != TID_I64 || val.type != TID_I64) {
-                        trap = VM_TRAP_R0000;
-                        goto finish;
-                    }
-                    memcpy(ap, &val.v.i64, sizeof(val.v.i64));
-                } else if (rv.v.ptr.base == NULL) {
-                    trap = VM_TRAP_R0014;
-                    goto finish;
-                } else {
-                    rv.v.ptr.base[rv.v.ptr.index] = val;
-                }
-            } else {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            break;
-        }
-        case BC_CAST:
-            if (!vm_cast(&vm, fr, (TypeId)ins.operand,
-                         (ins.imm & 1u) != 0u, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_SPAWN:
-            if (!vm_do_spawn(&vm, fr, &ins, &trap)) {
-                goto finish;
-            }
-            break;
-        case BC_SCOPE_ENTER:
-            rt_scope_enter();
-            break;
-        case BC_SCOPE_EXIT:
-            rt_scope_exit();
-            break;
-        case BC_SCOPE_TRACK: {
-            Value *tv;
-            if (vm.sp <= fr->base) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            tv = &vm.stack[vm.sp - 1u];
-            if (tv->type != TID_THREAD || tv->v.thread == NULL) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            rt_scope_track(tv->v.thread);
-            break;
-        }
-        case BC_SELECT_BEGIN:
-            rt_select_begin();
-            break;
-        case BC_SELECT_ARM: {
-            Value a;
-            Value b;
-            if (ins.operand == 0u) {
-                const BcTypeDef *rtd;
-                if (!vm_pop_any(&vm, fr, &a, &trap) ||
-                    !vm_pop_any(&vm, fr, &b, &trap)) {
-                    goto finish;
-                }
-                rtd = vm_type(module, a.type);
-                if (rtd == NULL ||
-                    rtd->kind != (uint32_t)TY_REF_MUT ||
-                    a.v.ref == NULL || a.v.ref->type != rtd->base ||
-                    b.v.chan == NULL ||
-                    vm_kind(module, b.type) != TY_CHAN) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                rt_select_add_recv(b.v.chan, a.v.ref);
-            } else if (ins.operand == 1u) {
-                if (!vm_pop_any(&vm, fr, &a, &trap) ||
-                    !vm_pop_any(&vm, fr, &b, &trap)) {
-                    goto finish;
-                }
-                if (b.v.chan == NULL ||
-                    vm_kind(module, b.type) != TY_CHAN) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                if (!vm_payload_prepare(&vm, &a)) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                rt_select_add_send(b.v.chan, &a);
-            } else if (ins.operand == 2u) {
-                if (!vm_pop_any(&vm, fr, &a, &trap)) {
-                    goto finish;
-                }
-                if (a.v.chan == NULL ||
-                    vm_kind(module, a.type) != TY_CHAN) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                rt_select_add_closed(a.v.chan);
-            } else if (ins.operand == 3u) {
-                rt_select_add_default();
-            } else {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            break;
-        }
-        case BC_SELECT_RUN: {
-            int64_t idx = rt_select_run();
-            if (!vm_push(&vm, make_i64(idx), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_MAKE_CLOSURE: {
-            uint32_t target = ins.operand;
-            TypeId ft = BC_CLOSURE_IMM_TYPE(ins.imm);
-            uint32_t ncap = BC_CLOSURE_IMM_NCAP(ins.imm);
-            const BcFunction *callee;
-            const BcTypeDef *ftd;
-            VmClosure *cl;
-            uint32_t k;
-            if (target >= module->nfuncs || ft >= module->ntypes ||
-                (size_t)target >= (size_t)module->nfuncs) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            callee = &module->funcs[target];
-            ftd = vm_type(module, ft);
-            if ((callee->flags & BC_FUNC_EXTERN) != 0 || ftd == NULL ||
-                ftd->kind != (uint32_t)TY_FN ||
-                ncap > LORE_MAX_PARAMS ||
-                ftd->nfields + ncap != callee->nparams ||
-                callee->ret_type != ftd->base) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            cl = (VmClosure *)rt_box_alloc(sizeof(VmClosure));
-            cl->func_idx = target;
-            cl->nenv = ncap;
-            if (ncap > 0) {
-                cl->env = (Value *)rt_box_alloc((size_t)ncap * sizeof(Value));
-                for (k = ncap; k > 0; k--) {
-                    Value cv;
-                    if (!vm_pop_any(&vm, fr, &cv, &trap)) {
-                        goto finish;
-                    }
-                    if (cv.type != callee->local_types[ftd->nfields + k - 1u]) {
-                        trap = VM_TRAP_R0000;
-                        goto finish;
-                    }
-                    cl->env[k - 1u] = cv;
-                }
-            }
-            if (!vm_push(&vm, make_closure(ft, cl), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_CALL_FN: {
-            TypeId ft = (TypeId)ins.operand;
-            const BcTypeDef *ftd = vm_type(module, ft);
-            Value fv;
-            VmClosure *cl;
-            const BcFunction *callee;
-            uint32_t nargs;
-            uint32_t k;
-            size_t loc_count;
-            Value *locals = NULL;
-            Frame *nf;
-            if (ftd == NULL || ftd->kind != (uint32_t)TY_FN ||
-                ins.imm != 0 ||
-                !vm_pop_typed(&vm, fr, ft, &fv, &trap)) {
-                if (trap == VM_TRAP_NONE) {
-                    trap = VM_TRAP_R0000;
-                }
-                goto finish;
-            }
-            cl = fv.v.fn;
-            if (cl == NULL || cl->func_idx >= module->nfuncs) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            callee = &module->funcs[cl->func_idx];
-            nargs = ftd->nfields;
-            if ((callee->flags & BC_FUNC_EXTERN) != 0 ||
-                callee->nparams != nargs + cl->nenv ||
-                callee->ret_type != ftd->base ||
-                vm.sp < fr->base ||
-                (size_t)nargs > vm.sp - fr->base) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (vm.depth >= (size_t)VM_MAX_CALL_DEPTH) {
-                trap = VM_TRAP_R0003;
-                goto finish;
-            }
-            loc_count = (size_t)callee->local_count;
-            if (loc_count > 0) {
-                size_t bytes = 0;
-                if (callee->local_types == NULL ||
-                    util_mul_overflow(loc_count, sizeof(Value), &bytes)) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                locals = (Value *)calloc(1, bytes);
-                if (locals == NULL) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                for (k = 0; k < loc_count; k++) {
-                    locals[k].type = callee->local_types[k];
-                }
-            }
-            for (k = 0; k < nargs; k++) {
-                Value arg = vm.stack[vm.sp - (size_t)nargs + k];
-                if (arg.type != ftd->field_types[k]) {
-                    free(locals);
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                locals[k] = arg;
-            }
-            for (k = 0; k < cl->nenv; k++) {
-                Value ev = cl->env[k];
-                if (ev.type != callee->local_types[nargs + k]) {
-                    free(locals);
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                locals[nargs + k] = ev;
-            }
-            vm.sp -= (size_t)nargs;
-            nf = &vm.frames[vm.depth];
-            nf->func_idx = cl->func_idx;
-            nf->pc = 0;
-            nf->base = vm.sp;
-            nf->locals = locals;
-            nf->local_count = callee->local_count;
-            vm.depth++;
-            break;
-        }
-        case BC_RETURN_VALUE:
-        case BC_RETURN_VOID: {
-            bool has_value = (op == BC_RETURN_VALUE);
-            Value rv;
-            Value *locals;
-            memset(&rv, 0, sizeof(rv));
-            if (has_value) {
-                if (vm_kind(module, fn->ret_type) == TY_VOID ||
-                    !vm_pop_typed(&vm, fr, fn->ret_type, &rv, &trap)) {
-                    if (trap == VM_TRAP_NONE) {
-                        trap = VM_TRAP_R0000;
-                    }
-                    goto finish;
-                }
-            } else if (vm_kind(module, fn->ret_type) != TY_VOID) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (vm.sp != fr->base) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            locals = fr->locals;
-            fr->locals = NULL;
-            free(locals);
-            vm.depth--;
-            if (vm.depth == 0) {
-                if (rt_exc_pending()) {
-                    if (vm.thread_entry) {
-                        result.trapped = false;
-                        result.trap = VM_TRAP_NONE;
-                        result.exit_value = 0;
-                        goto finish;
-                    }
-                    trap = VM_TRAP_R0015;
-                    goto finish;
-                }
-                if (require_i32 &&
-                    (!has_value || rv.type != TID_I32)) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                result.trapped = false;
-                result.exit_value =
-                    (has_value && rv.type == TID_I32) ? rv.v.i32 : 0;
-                goto finish;
-            }
-            if (has_value) {
-                if (!vm_push(&vm, rv, &trap)) {
-                    goto finish;
-                }
-            }
-            break;
-        }
-        case BC_EQ_STR:
-        case BC_NE_STR: {
-            Value rv;
-            Value lv;
-            bool eq;
-            if (!vm_pop_typed(&vm, fr, TID_STR, &rv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_STR, &lv, &trap)) {
-                goto finish;
-            }
-            eq = rt_str_eq(lv.v.str.data, lv.v.str.len,
-                           rv.v.str.data, rv.v.str.len);
-            if (op == BC_NE_STR) {
-                eq = !eq;
-            }
-            if (!vm_push(&vm, make_bool(eq), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_ARRAY_NEW: {
-            const BcTypeDef *td = vm_type(module, (TypeId)ins.operand);
-            Agg *agg;
-            uint32_t ai;
-            if (td == NULL || td->kind != (uint32_t)TY_ARRAY ||
-                ins.imm != td->array_len) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            agg = vm_alloc_agg(&vm, (TypeId)ins.operand, td->array_len,
-                               &trap);
-            if (agg == NULL) {
-                goto finish;
-            }
-            for (ai = td->array_len; ai > 0; ai--) {
-                Value item;
-                if (!vm_pop_typed(&vm, fr, td->base, &item, &trap)) {
-                    goto finish;
-                }
-                agg->fields[ai - 1u] = item;
-            }
-            if (!vm_push(&vm, make_agg((TypeId)ins.operand, agg), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_ARRAY_GET:
-        case BC_ARRAY_GET_NC: {
-            const BcTypeDef *td = vm_type(module, (TypeId)ins.operand);
-            Value idxv;
-            Value arr;
-            if (td == NULL || td->kind != (uint32_t)TY_ARRAY) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_typed(&vm, fr, (TypeId)ins.operand, &arr, &trap)) {
-                goto finish;
-            }
-            if (arr.v.agg == NULL || idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)td->array_len ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)arr.v.agg->nfields) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            if (!vm_push(&vm, arr.v.agg->fields[(size_t)idxv.v.i64],
-                         &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_STR_FROM: {
-            TypeId src = (TypeId)ins.operand;
-            Value v;
-            const uint8_t *p = NULL;
-            uint32_t n = 0;
-            if (!vm_pop_typed(&vm, fr, src, &v, &trap)) {
-                goto finish;
-            }
-            if (src == TID_STR) {
-                rt_str_fmt_str(v.v.str.data, v.v.str.len, ins.imm, &p, &n);
-            } else if (src == TID_BOOL) {
-                rt_str_fmt_bool(v.v.b, ins.imm, &p, &n);
-            } else if (src == TID_I32) {
-                rt_str_fmt_i32(v.v.i32, ins.imm, &p, &n);
-            } else if (src == TID_I64) {
-                rt_str_fmt_i64(v.v.i64, ins.imm, &p, &n);
-            } else if (src == TID_U32) {
-                rt_str_fmt_u32(v.v.u32, ins.imm, &p, &n);
-            } else if (src == TID_U64) {
-                rt_str_fmt_u64(v.v.u64, ins.imm, &p, &n);
-            } else if (src == TID_F32) {
-                rt_str_fmt_f32(v.v.f32, ins.imm, &p, &n);
-            } else if (src == TID_F64) {
-                rt_str_fmt_f64(v.v.f64, ins.imm, &p, &n);
-            } else {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_str(p, n), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_STR_GET: {
-            Value idxv;
-            Value sv;
-            if (!vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_STR, &sv, &trap)) {
-                goto finish;
-            }
-            if (sv.v.str.data == NULL || idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >=
-                    (uint64_t)(sv.v.str.len & RT_STR_LEN_MASK)) {
-                trap = VM_TRAP_R0011;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_i32(
-                    (int32_t)sv.v.str.data[(size_t)idxv.v.i64]), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_ARRAY_SET_LOCAL:
-        case BC_ARRAY_SET_LOCAL_NC: {
-            const BcTypeDef *td = vm_type(module, (TypeId)ins.operand);
-            uint64_t slot = ins.imm;
-            Value idxv;
-            Value aval;
-            if (td == NULL || td->kind != (uint32_t)TY_ARRAY ||
-                slot >= fr->local_count || fr->locals == NULL ||
-                slot >= fn->local_count ||
-                fn->local_types[slot] != (TypeId)ins.operand) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, td->base, &aval, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap)) {
-                goto finish;
-            }
-            if (fr->locals[slot].v.agg == NULL || idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)td->array_len ||
-                fr->locals[slot].v.agg->type_id != (TypeId)ins.operand) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            fr->locals[slot].v.agg->fields[(size_t)idxv.v.i64] = aval;
-            break;
-        }
-        case BC_SLOT_LOAD: {
-            Value idxv;
-            Value bv;
-            VmBuf *b;
-            TypeId t = (TypeId)ins.operand;
-            if (t >= module->ntypes || module->types[t].kind == 0u) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_BUF, &bv, &trap)) {
-                goto finish;
-            }
-            b = bv.v.vbuf;
-            if (b == NULL || idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            {
-                Value elem;
-                if (!vm_buf_load_elem(b, (uint32_t)idxv.v.i64, t, &elem,
-                                      &trap)) {
-                    goto finish;
-                }
-                if (!vm_push(&vm, elem, &trap)) {
-                    goto finish;
-                }
-            }
-            break;
-        }
-        case BC_SLOT_LOAD_LEN:
-        case BC_SLOT_LOAD_LEN_NC: {
-            Value lenv;
-            Value idxv;
-            Value bv;
-            VmBuf *b;
-            TypeId t = (TypeId)ins.operand;
-            bool checked = op == BC_SLOT_LOAD_LEN;
-            if (t >= module->ntypes || module->types[t].kind == 0u) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, TID_I64, &lenv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_BUF, &bv, &trap)) {
-                goto finish;
-            }
-            b = bv.v.vbuf;
-            if (b == NULL) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (checked &&
-                (lenv.v.i64 <= 0 ||
-                 (uint64_t)idxv.v.i64 >= (uint64_t)lenv.v.i64)) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            if (idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            {
-                Value elem;
-                if (!vm_buf_load_elem(b, (uint32_t)idxv.v.i64, t, &elem,
-                                      &trap)) {
-                    goto finish;
-                }
-                if (!vm_push(&vm, elem, &trap)) {
-                    goto finish;
-                }
-            }
-            break;
-        }
-        case BC_SLOT_REF_LEN:
-        case BC_SLOT_REF_LEN_NC: {
-            Value lenv;
-            Value idxv;
-            Value bv;
-            Value *cell = NULL;
-            VmBuf *b;
-            TypeId t = (TypeId)ins.operand;
-            TypeId ref_ty = bc_ref_type(module, t, ins.imm != 0);
-            bool checked = op == BC_SLOT_REF_LEN;
-            if (!vm_pop_typed(&vm, fr, TID_I64, &lenv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_BUF, &bv, &trap)) {
-                goto finish;
-            }
-            b = bv.v.vbuf;
-            if (b == NULL) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (checked &&
-                (lenv.v.i64 <= 0 ||
-                 (uint64_t)idxv.v.i64 >= (uint64_t)lenv.v.i64)) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            if (idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            if (!vm_buf_ref_cell(b, (uint32_t)idxv.v.i64, t, ref_ty,
-                                 ins.imm != 0, VM_TRAP_R0010, &cell,
-                                 &trap)) {
-                goto finish;
-            }
-            if (!vm_push(&vm, make_ref(ref_ty, cell), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_SLOT_REPLACE_LEN:
-        case BC_SLOT_REPLACE_LEN_NC: {
-            Value sval;
-            Value lenv;
-            Value idxv;
-            Value bv;
-            Value oldv;
-            VmBuf *b;
-            TypeId t = (TypeId)ins.operand;
-            bool checked = op == BC_SLOT_REPLACE_LEN;
-            if (!vm_pop_typed(&vm, fr, t, &sval, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_I64, &lenv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_BUF, &bv, &trap)) {
-                goto finish;
-            }
-            b = bv.v.vbuf;
-            if (b == NULL) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (checked &&
-                (lenv.v.i64 <= 0 ||
-                 (uint64_t)idxv.v.i64 >= (uint64_t)lenv.v.i64)) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            if (idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            if (!vm_buf_replace_elem(b, (uint32_t)idxv.v.i64, t, sval,
-                                     &oldv, &trap)) {
-                goto finish;
-            }
-            if (!vm_push(&vm, oldv, &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_BOX_FREE: {
-            Value bv;
-            if (!vm_pop_typed(&vm, fr, (TypeId)ins.operand, &bv, &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_BOX_NONNULL: {
-            Value bv;
-            Value out;
-            if (!vm_pop_typed(&vm, fr, (TypeId)ins.operand, &bv, &trap)) {
-                goto finish;
-            }
-            memset(&out, 0, sizeof(out));
-            out.type = TID_BOOL;
-            out.v.b = bv.v.agg != NULL;
-            if (!vm_push(&vm, out, &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_STR_RETAIN: {
-            Value sv;
-            if (!vm_pop_typed(&vm, fr, TID_STR, &sv, &trap)) {
-                goto finish;
-            }
-            rt_str_retain_fast(sv.v.str.data, sv.v.str.len);
-            if (!vm_push(&vm, sv, &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_STR_RELEASE: {
-            Value sv;
-            if (!vm_pop_typed(&vm, fr, TID_STR, &sv, &trap)) {
-                goto finish;
-            }
-            rt_str_release_fast(sv.v.str.data, sv.v.str.len);
-            break;
-        }
-        case BC_SLOT_RESERVE: {
-            Value capv;
-            Value bv;
-            if (!vm_pop_typed(&vm, fr, TID_I64, &capv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_BUF, &bv, &trap) ||
-                !vm_buf_reserve_typed(bv.v.vbuf, capv.v.i64,
-                                      (TypeId)ins.operand, &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_SLOT_REF: {
-            Value idxv;
-            Value bv;
-            Value *cell = NULL;
-            VmBuf *b;
-            TypeId t = (TypeId)ins.operand;
-            TypeId ref_ty = bc_ref_type(module, t, ins.imm != 0);
-            if (!vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_BUF, &bv, &trap)) {
-                goto finish;
-            }
-            b = bv.v.vbuf;
-            if (b == NULL || idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            if (!vm_buf_ref_cell(b, (uint32_t)idxv.v.i64, t, ref_ty,
-                                 ins.imm != 0, VM_TRAP_R0000, &cell,
-                                 &trap)) {
-                goto finish;
-            }
-            if (!vm_push(&vm, make_ref(ref_ty, cell), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_ARRAY_REF: {
-            const BcTypeDef *td = vm_type(module, (TypeId)ins.operand);
-            const BcTypeDef *rtd;
-            TypeId arr_ty = (TypeId)ins.operand;
-            bool want_mut = (ins.imm & 1u) != 0u;
-            TypeId ref_ty;
-            Value idxv;
-            Value rv;
-            if (td == NULL || td->kind != (uint32_t)TY_ARRAY ||
-                ins.imm > 1u) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            ref_ty = bc_ref_type(module, td->base, want_mut);
-            if (ref_ty == TID_INVALID ||
-                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_any(&vm, fr, &rv, &trap)) {
-                goto finish;
-            }
-            rtd = vm_type(module, rv.type);
-            if (rtd == NULL ||
-                (rtd->kind != (uint32_t)TY_REF_SHARED &&
-                 rtd->kind != (uint32_t)TY_REF_MUT) ||
-                (want_mut && rtd->kind != (uint32_t)TY_REF_MUT) ||
-                rtd->base != arr_ty || rv.v.ref == NULL ||
-                rv.v.ref->type != arr_ty ||
-                rv.v.ref->v.agg == NULL ||
-                rv.v.ref->v.agg->type_id != arr_ty) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)td->array_len ||
-                (uint64_t)idxv.v.i64 >=
-                    (uint64_t)rv.v.ref->v.agg->nfields) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_ref(
-                                  ref_ty,
-                                  &rv.v.ref->v.agg
-                                       ->fields[(size_t)idxv.v.i64]),
-                         &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_FIELD_REF: {
-            const BcTypeDef *td = vm_type(module, (TypeId)ins.operand);
-            uint32_t field = (uint32_t)(ins.imm >> 32);
-            const BcTypeDef *rtd;
-            TypeId ref_ty;
-            Value rv;
-            if (td == NULL || td->kind != (uint32_t)TY_STRUCT ||
-                field >= td->nfields) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            ref_ty = bc_ref_type(module, td->field_types[field],
-                                      (ins.imm & 1u) != 0);
-            if (!vm_pop_any(&vm, fr, &rv, &trap)) {
-                goto finish;
-            }
-            rtd = vm_type(module, rv.type);
-            if (ref_ty == TID_INVALID || rtd == NULL ||
-                (rtd->kind != (uint32_t)TY_REF_MUT &&
-                 rtd->kind != (uint32_t)TY_REF_SHARED) ||
-                rtd->base != (TypeId)ins.operand || rv.v.ref == NULL ||
-                rv.v.ref->type != (TypeId)ins.operand ||
-                rv.v.ref->v.agg == NULL ||
-                field >= rv.v.ref->v.agg->nfields) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_ref(ref_ty,
-                                       &rv.v.ref->v.agg->fields[field]),
-                         &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_SLOT_STORE: {
-            Value sval;
-            Value idxv;
-            Value bv;
-            VmBuf *b;
-            TypeId t = (TypeId)ins.operand;
-            if (!vm_pop_typed(&vm, fr, t, &sval, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_BUF, &bv, &trap)) {
-                goto finish;
-            }
-            b = bv.v.vbuf;
-            if (b == NULL || idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            if (!vm_buf_store_elem(b, (uint32_t)idxv.v.i64, t, sval,
-                                   &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_SLOT_TRY_PUSH: {
-            Value sval;
-            Value capv;
-            Value idxv;
-            Value bv;
-            int64_t push_result = -1;
-            TypeId t = (TypeId)ins.operand;
-            if (t >= module->ntypes) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, t, &sval, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_I64, &capv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_BUF, &bv, &trap)) {
-                goto finish;
-            }
-            if (!vm_buf_try_push(bv.v.vbuf, t, capv.v.i64, idxv.v.i64,
-                                 sval, &push_result, &trap)) {
-                goto finish;
-            }
-            if (!vm_push(&vm, make_i64(push_result), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_SLOT_GET_OPT: {
-            Value lenv;
-            Value idxv;
-            Value bv;
-            Value elem;
-            VmBuf *b;
-            Agg *agg;
-            TypeId t = (TypeId)ins.operand;
-            TypeId opt = (TypeId)ins.imm;
-            bool some = false;
-            memset(&elem, 0, sizeof(elem));
-            if (t >= module->ntypes || opt >= module->ntypes) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, TID_I64, &lenv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_BUF, &bv, &trap)) {
-                goto finish;
-            }
-            b = bv.v.vbuf;
-            if (b != NULL &&
-                (b->elem_kind != (uint8_t)VM_BUF_VALUES ||
-                 b->items != NULL) &&
-                idxv.v.i64 >= 0 && lenv.v.i64 > 0 &&
-                (uint64_t)idxv.v.i64 < (uint64_t)lenv.v.i64 &&
-                (uint64_t)idxv.v.i64 < (uint64_t)b->cap) {
-                bool present = false;
-                if (!vm_buf_read_elem(b, (uint32_t)idxv.v.i64, t, &elem,
-                                      &present, &trap)) {
-                    goto finish;
-                }
-                some = present;
-            }
-            agg = vm_alloc_agg(&vm, opt, some ? 1u : 0u, &trap);
-            if (agg == NULL) {
-                goto finish;
-            }
-            agg->tag = some ? 1u : 0u;
-            if (some) {
-                agg->fields[0] = elem;
-            }
-            if (!vm_push(&vm, make_agg(opt, agg), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_MAKE_SLICE: {
-            const BcTypeDef *std = vm_type(module, (TypeId)ins.operand);
-            const BcTypeDef *atd;
-            TypeId at;
-            Value av;
-            if (std == NULL ||
-                (std->kind != (uint32_t)TY_SLICE_SHARED &&
-                 std->kind != (uint32_t)TY_SLICE_MUT) ||
-                ins.imm >= fr->local_count ||
-                ins.imm >= fn->local_count || fr->locals == NULL) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            at = fn->local_types[ins.imm];
-            atd = vm_type(module, at);
-            if (atd == NULL || atd->kind != (uint32_t)TY_ARRAY ||
-                atd->base != std->base) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            av = fr->locals[ins.imm];
-            if (av.type != at || av.v.agg == NULL ||
-                av.v.agg->type_id != at ||
-                av.v.agg->nfields != atd->array_len) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_slice((TypeId)ins.operand,
-                                         av.v.agg->fields,
-                                         (uint64_t)atd->array_len),
-                         &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_SLICE_NEW: {
-            const BcTypeDef *std = vm_type(module, (TypeId)ins.operand);
-            uint32_t count = (uint32_t)ins.imm;
-            Value *items;
-            uint32_t ai;
-            if (std == NULL ||
-                (std->kind != (uint32_t)TY_SLICE_SHARED &&
-                 std->kind != (uint32_t)TY_SLICE_MUT) ||
-                count > LORE_MAX_ARRAY_LEN) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            items = vm_alloc_slice_items(&vm, (uint64_t)count, &trap);
-            if (count > 0 && items == NULL) {
-                goto finish;
-            }
-            for (ai = count; ai > 0; ai--) {
-                Value ev;
-                if (!vm_pop_typed(&vm, fr, std->base, &ev, &trap)) {
-                    goto finish;
-                }
-                items[ai - 1u] = ev;
-            }
-            if (!vm_push(&vm, make_slice((TypeId)ins.operand, items,
-                                         (uint64_t)count),
-                         &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_SLICE_RANGE: {
-            Value hiv;
-            Value lov;
-            Value slv;
-            const BcTypeDef *std;
-            uint64_t lo;
-            uint64_t hi;
-            Value *items;
-            if (!vm_pop_typed(&vm, fr, TID_I64, &hiv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_I64, &lov, &trap) ||
-                !vm_pop_any(&vm, fr, &slv, &trap)) {
-                goto finish;
-            }
-            std = vm_type(module, slv.type);
-            if (std == NULL ||
-                (std->kind != (uint32_t)TY_SLICE_SHARED &&
-                 std->kind != (uint32_t)TY_SLICE_MUT)) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (lov.v.i64 < 0 || hiv.v.i64 < lov.v.i64 ||
-                (uint64_t)hiv.v.i64 > slv.v.slice.len) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            lo = (uint64_t)lov.v.i64;
-            hi = (uint64_t)hiv.v.i64;
-            items = (slv.v.slice.items == NULL)
-                        ? NULL
-                        : slv.v.slice.items + (size_t)lo;
-            if (!vm_push(&vm, make_slice(slv.type, items, hi - lo), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_VEC_SLICE: {
-            Value hiv;
-            Value lov;
-            Value lenv;
-            Value bufv;
-            const BcTypeDef *std = vm_type(module, (TypeId)ins.operand);
-            VmBuf *b;
-            Value *items;
-            int64_t lo = 0;
-            int64_t hi;
-            int64_t len;
-            uint64_t flags = ins.imm;
-            if (std == NULL ||
-                (std->kind != (uint32_t)TY_SLICE_SHARED &&
-                 std->kind != (uint32_t)TY_SLICE_MUT) ||
-                (flags & ~UINT64_C(3)) != 0) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if ((flags & 2u) != 0) {
-                if (!vm_pop_typed(&vm, fr, TID_I64, &hiv, &trap)) {
-                    goto finish;
-                }
-                hi = hiv.v.i64;
-            } else {
-                hi = 0;
-            }
-            if ((flags & 1u) != 0) {
-                if (!vm_pop_typed(&vm, fr, TID_I64, &lov, &trap)) {
-                    goto finish;
-                }
-                lo = lov.v.i64;
-            }
-            if (!vm_pop_typed(&vm, fr, TID_I64, &lenv, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_BUF, &bufv, &trap)) {
-                goto finish;
-            }
-            len = lenv.v.i64;
-            if ((flags & 2u) == 0) {
-                hi = len;
-            }
-            if (len < 0 || lo < 0 || hi < lo || hi > len) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            b = bufv.v.vbuf;
-            if (b == NULL) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (hi > lo && b->elem_kind != (uint8_t)VM_BUF_VALUES) {
-                if (!vm_buf_promote(b, &trap)) {
-                    goto finish;
-                }
-            }
-            items = b->items == NULL ? NULL
-                                     : b->items + (size_t)lo;
-            if (hi > lo && items == NULL) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            if (!vm_push(&vm,
-                         make_slice((TypeId)ins.operand, items,
-                                    (uint64_t)(hi - lo)), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_SLICE_GET: {
-            Value idxv;
-            Value slv;
-            const BcTypeDef *std;
-            if (!vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_any(&vm, fr, &slv, &trap)) {
-                goto finish;
-            }
-            std = vm_type(module, slv.type);
-            if (std == NULL ||
-                (std->kind != (uint32_t)TY_SLICE_SHARED &&
-                 std->kind != (uint32_t)TY_SLICE_MUT)) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= slv.v.slice.len ||
-                slv.v.slice.items == NULL) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            if (!vm_push(&vm,
-                         slv.v.slice.items[(size_t)idxv.v.i64], &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_SLICE_REF: {
-            Value idxv;
-            Value slv;
-            const BcTypeDef *std;
-            TypeId ref_ty;
-            if ((ins.imm & ~UINT64_C(1)) != 0 ||
-                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_any(&vm, fr, &slv, &trap)) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            std = vm_type(module, slv.type);
-            if (std == NULL ||
-                (std->kind != (uint32_t)TY_SLICE_SHARED &&
-                 std->kind != (uint32_t)TY_SLICE_MUT) ||
-                ((ins.imm & 1u) != 0 &&
-                 std->kind != (uint32_t)TY_SLICE_MUT)) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            ref_ty = bc_ref_type(module, std->base, (ins.imm & 1u) != 0);
-            if (ref_ty == TID_INVALID) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= slv.v.slice.len ||
-                slv.v.slice.items == NULL) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_ref(ref_ty,
-                                       &slv.v.slice.items[(size_t)idxv.v.i64]),
-                         &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_SLICE_SET: {
-            Value slv;
-            Value idxv;
-            const BcTypeDef *std;
-            if (!vm_pop_any(&vm, fr, &val, &trap) ||
-                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
-                !vm_pop_any(&vm, fr, &slv, &trap)) {
-                goto finish;
-            }
-            std = vm_type(module, slv.type);
-            if (std == NULL || std->kind != (uint32_t)TY_SLICE_MUT ||
-                val.type != std->base) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (idxv.v.i64 < 0 ||
-                (uint64_t)idxv.v.i64 >= slv.v.slice.len ||
-                slv.v.slice.items == NULL) {
-                trap = VM_TRAP_R0010;
-                goto finish;
-            }
-            slv.v.slice.items[(size_t)idxv.v.i64] = val;
-            break;
-        }
-        case BC_SLICE_LEN: {
-            Value slv;
-            const BcTypeDef *std;
-            if (!vm_pop_any(&vm, fr, &slv, &trap)) {
-                goto finish;
-            }
-            std = vm_type(module, slv.type);
-            if (std == NULL ||
-                (std->kind != (uint32_t)TY_SLICE_SHARED &&
-                 std->kind != (uint32_t)TY_SLICE_MUT)) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_i64((int64_t)slv.v.slice.len), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_PTR_NULL: {
-            const BcTypeDef *ptd = vm_type(module, (TypeId)ins.operand);
-            if (ptd == NULL ||
-                (ptd->kind != (uint32_t)TY_PTR &&
-                 ptd->kind != (uint32_t)TY_PTR_MUT)) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_push(&vm, make_ptr((TypeId)ins.operand, NULL, 0),
-                         &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_PTR_ADD:
-        case BC_PTR_SUB: {
-            Value nv;
-            Value pv;
-            const BcTypeDef *ptd;
-            int64_t delta;
-            int64_t new_index;
-            if (!vm_pop_typed(&vm, fr, TID_I64, &nv, &trap) ||
-                !vm_pop_any(&vm, fr, &pv, &trap)) {
-                goto finish;
-            }
-            ptd = vm_type(module, pv.type);
-            if (ptd == NULL ||
-                (ptd->kind != (uint32_t)TY_PTR &&
-                 ptd->kind != (uint32_t)TY_PTR_MUT) ||
-                pv.type != (TypeId)ins.operand) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (pv.v.ptr.base == NULL && pv.v.ptr.raw_base == NULL) {
-                trap = VM_TRAP_R0014;
-                goto finish;
-            }
-            delta = (op == BC_PTR_ADD) ? nv.v.i64
-                      : (nv.v.i64 == INT64_MIN ? INT64_MAX : -nv.v.i64);
-            if (op == BC_PTR_SUB && nv.v.i64 == INT64_MIN) {
-                trap = VM_TRAP_R0002;
-                goto finish;
-            }
-            if (__builtin_add_overflow(pv.v.ptr.index, delta,
-                                       &new_index)) {
-                trap = VM_TRAP_R0002;
-                goto finish;
-            }
-            if (pv.v.ptr.raw_base != NULL) {
-                if (!vm_push(&vm, make_raw_ptr(pv.type, pv.v.ptr.raw_base,
-                                               new_index), &trap)) {
-                    goto finish;
-                }
-            } else if (!vm_push(&vm, make_ptr(pv.type, pv.v.ptr.base,
-                                              new_index), &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_CONTRACT_CHECK: {
-            if (ins.operand > (uint32_t)CONTRACT_DECREASES ||
-                ins.imm != 0u) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, TID_BOOL, &val, &trap)) {
-                goto finish;
-            }
-            if (!val.v.b) {
-                switch ((ContractKind)ins.operand) {
-                case CONTRACT_REQUIRES:
-                    trap = VM_TRAP_R0006;
-                    break;
-                case CONTRACT_ENSURES:
-                    trap = VM_TRAP_R0007;
-                    break;
-                case CONTRACT_INVARIANT:
-                    trap = VM_TRAP_R0008;
-                    break;
-                case CONTRACT_DECREASES:
-                    trap = VM_TRAP_R0009;
-                    break;
-                }
-                goto finish;
-            }
-            break;
-        }
-        case BC_TRAP_INTERNAL:
-            trap = VM_TRAP_R0000;
-            goto finish;
-        case BC_THROW: {
-            TypeId et = (TypeId)ins.operand;
-            Agg *agg;
-            if (et >= module->ntypes || ins.imm != 0 ||
-                vm_kind(module, et) != TY_ENUM || rt_exc_pending()) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_pop_typed(&vm, fr, et, &val, &trap)) {
-                goto finish;
-            }
-            agg = val.v.agg;
-            if (agg == NULL || agg->tag > 1u || agg->nfields < 1u) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (agg->tag == 0u) {
-                if (agg->fields[0].type != TID_STR) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                rt_exc_throw_str(0u, agg->fields[0].v.str.data,
-                                 agg->fields[0].v.str.len);
-            } else {
-                if (agg->fields[0].type != TID_I64) {
-                    trap = VM_TRAP_R0000;
-                    goto finish;
-                }
-                rt_exc_throw_i64(1u, agg->fields[0].v.i64);
-            }
-            vm_exc_capture(&vm);
-            break;
-        }
-        case BC_EXC_CHECK:
-            if (ins.imm != 0 || ins.operand >= fn->code_len) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (rt_exc_pending()) {
-                vm.sp = fr->base;
-                fr->pc = ins.operand;
-            }
-            break;
-        case BC_EXC_TAKE: {
-            uint32_t slot = ins.operand;
-            TypeId et = (TypeId)ins.imm;
-            RtException ex;
-            Agg *agg;
-            Value ev;
-            if (slot >= fr->local_count || fr->locals == NULL ||
-                et >= module->ntypes || vm_kind(module, et) != TY_ENUM ||
-                fr->locals[slot].type != et || !rt_exc_pending()) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            ex = rt_exc_take();
-            if (ex.tag > 1u) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            agg = vm_alloc_agg(&vm, et, 1u, &trap);
-            if (agg == NULL) {
-                goto finish;
-            }
-            agg->tag = ex.tag;
-            if (ex.tag == 0u) {
-                agg->fields[0] = make_str(ex.str, ex.str_len);
-            } else {
-                agg->fields[0] = make_i64(ex.i64);
-            }
-            ev = make_agg(et, agg);
-            fr->locals[slot] = ev;
-            break;
-        }
-        case BC_ZERO: {
-            TypeId zt = (TypeId)ins.operand;
-            Value z;
-            TypeId stack[64];
-            if (zt >= module->ntypes || ins.imm != 0 ||
-                vm_kind(module, zt) == TY_VOID) {
-                trap = VM_TRAP_R0000;
-                goto finish;
-            }
-            if (!vm_zero_type(&vm, zt, stack, 0u, &z, &trap)) {
-                goto finish;
-            }
-            if (!vm_push(&vm, z, &trap)) {
-                goto finish;
-            }
-            break;
-        }
-        case BC_OP_COUNT:
-        default:
-            trap = VM_TRAP_R0000;
-            goto finish;
-        }
-    }
-
-finish:
-    if (trap != VM_TRAP_NONE) {
-        RtTrapFrame rf[RT_REPORT_MAX_FRAMES];
-        size_t total = vm.depth;
-        size_t nf = 0;
-        if (trap == VM_TRAP_R0015) {
-            uint32_t n = rt_exc_nframes;
-            if (n > RT_REPORT_MAX_FRAMES) {
-                n = RT_REPORT_MAX_FRAMES;
-            }
-            for (i = 0; i < n; i++) {
-                rf[i].file = rt_exc_frames[i].file;
-                rf[i].func = rt_exc_frames[i].func;
-                rf[i].func_len = rt_exc_frames[i].func_len;
-                rf[i].line = rt_exc_frames[i].line;
-                rf[i].col = rt_exc_frames[i].col;
-            }
-            rt_emit_trap_report(vm_rt_trap(trap), NULL, rf, n,
-                                (size_t)rt_exc_total_frames);
-        } else {
-            for (i = 0; i < total && nf < RT_REPORT_MAX_FRAMES; i++) {
-                size_t fi = total - 1u - i;
-                Frame *f = &vm.frames[fi];
-                const BcFunction *bfn = NULL;
-                uint32_t show_pc = 0;
-                if (f->func_idx < module->nfuncs) {
-                    bfn = &module->funcs[f->func_idx];
-                }
-                if (fi == total - 1u) {
-                    show_pc = vm.cur_pc;
-                } else if (f->pc > 0u) {
-                    show_pc = f->pc - 1u;
-                }
-                rf[nf].file = vm.source_path;
-                rf[nf].func = bfn != NULL ? (const char *)bfn->name : NULL;
-                rf[nf].func_len = bfn != NULL ? bfn->name_len : 0u;
-                rf[nf].line = 0u;
-                rf[nf].col = 0u;
-                if (bfn != NULL && show_pc < bfn->code_len) {
-                    rf[nf].line = bfn->code[show_pc].line;
-                    rf[nf].col = bfn->code[show_pc].col;
-                }
-                nf++;
-            }
-            rt_emit_trap_report(vm_rt_trap(trap), NULL, rf, nf, total);
-        }
-    }
-    if (trap != VM_TRAP_NONE) {
-        result.trapped = true;
-        result.trap = trap;
-        result.exit_value = 0;
-        return result;
-    }
-    result.trapped = false;
-    result.trap = VM_TRAP_NONE;
-    return result;
-#undef vm
-}
-typedef struct VmStrSeen {
-    const uint8_t **items;
-    size_t len;
-    size_t cap;
-} VmStrSeen;
-
-static void vm_release_owned_str_once(const Value *v, VmStrSeen *seen) {
-    size_t k;
-    const uint8_t *p;
-    if (v == NULL || v->type != TID_STR) {
-        return;
-    }
-    if ((v->v.str.len & RT_STR_OWNED_BIT) == 0u || v->v.str.data == NULL) {
-        return;
-    }
-    p = v->v.str.data;
-    for (k = 0; k < seen->len; k++) {
-        if (seen->items[k] == p) {
-            return;
-        }
-    }
-    if (seen->len == seen->cap) {
-        size_t ncap = seen->cap == 0 ? 16u : seen->cap * 2u;
-        const uint8_t **fresh = (const uint8_t **)realloc(
-            seen->items, ncap * sizeof(const uint8_t *));
-        if (fresh == NULL) {
-            return;
-        }
-        seen->items = fresh;
-        seen->cap = ncap;
-    }
-    seen->items[seen->len++] = p;
-    rt_str_free_slow(p);
-}
-
-static void vm_free_owned_strs_on_trap(VmState *vm) {
-    VmStrSeen seen = {NULL, 0, 0};
-    size_t i;
-    size_t j;
-    if (vm == NULL) {
-        return;
-    }
-    if (vm->frames != NULL) {
-        for (i = 0; i < vm->depth; i++) {
-            const Frame *f = &vm->frames[i];
-            if (f->locals != NULL) {
-                for (j = 0; j < f->local_count; j++) {
-                    vm_release_owned_str_once(&f->locals[j], &seen);
-                }
-            }
-        }
-    }
-    if (vm->stack != NULL) {
-        for (i = 0; i < vm->sp; i++) {
-            vm_release_owned_str_once(&vm->stack[i], &seen);
-        }
-    }
-    free(seen.items);
-}
-
-static void vm_cleanup(VmState *vm) {
-    size_t i;
-    if (vm == NULL) {
-        return;
-    }
-    if (vm->frames != NULL) {
-        for (i = 0; i < vm->depth; i++) {
-            free(vm->frames[i].locals);
-        }
-        free(vm->frames);
-        vm->frames = NULL;
-    }
-    free(vm->stack);
-    vm->stack = NULL;
-    free(vm->tls_vals);
-    vm->tls_vals = NULL;
-    while (vm->aggs != NULL) {
-        Agg *next = vm->aggs->next;
-        free(vm->aggs);
-        vm->aggs = next;
-    }
-    while (vm->bufs != NULL) {
-        VmBuf *next = vm->bufs->next;
-        vm_buf_release_storage(vm->bufs);
-        free(vm->bufs);
-        vm->bufs = next;
-    }
-    while (vm->slices != NULL) {
-        VmSliceBuf *next = vm->slices->next;
-        free(vm->slices->items);
-        free(vm->slices);
-        vm->slices = next;
-    }
-    vm->depth = 0;
-    vm->sp = 0;
-}
-
-static VmResult vm_run_phase(VmState *vm, uint32_t func_idx,
-                             bool require_i32) {
-    const BcFunction *fn;
-    Value *locals = NULL;
-    VmResult result;
-    size_t i;
-    memset(&result, 0, sizeof(result));
-    if (vm->mod == NULL || func_idx >= vm->mod->nfuncs ||
-        vm->frames == NULL || vm->stack == NULL) {
-        rt_emit_trap_report(vm_rt_trap(VM_TRAP_R0000), NULL, NULL, 0, 0);
-        result.trapped = true;
-        result.trap = VM_TRAP_R0000;
-        return result;
-    }
-    fn = &vm->mod->funcs[func_idx];
-    if (fn->local_count > 0) {
-        size_t bytes = 0;
-        if (util_mul_overflow((size_t)fn->local_count, sizeof(Value),
-                              &bytes)) {
-            rt_emit_trap_report(vm_rt_trap(VM_TRAP_R0000), NULL, NULL, 0, 0);
-            result.trapped = true;
-            result.trap = VM_TRAP_R0000;
-            return result;
-        }
-        locals = (Value *)calloc(1, bytes);
-        if (locals == NULL) {
-            rt_emit_trap_report(vm_rt_trap(VM_TRAP_R0000), NULL, NULL, 0, 0);
-            result.trapped = true;
-            result.trap = VM_TRAP_R0000;
-            return result;
-        }
-        for (i = 0; i < (size_t)fn->local_count; i++) {
-            locals[i].type = fn->local_types[i];
-        }
-    }
-    memset(&vm->frames[0], 0, sizeof(vm->frames[0]));
-    vm->frames[0].func_idx = func_idx;
-    vm->frames[0].pc = 0;
-    vm->frames[0].base = 0;
-    vm->frames[0].locals = locals;
-    vm->frames[0].local_count = fn->local_count;
-    vm->depth = 1;
-    vm->sp = 0;
-    vm->cur_pc = 0;
-    return vm_exec(vm, require_i32);
-}
-
-VmResult vm_run(const BcModule *module) {
-    return vm_run_ex(module, NULL);
-}
-
-VmResult vm_run_ex(const BcModule *module, const char *source_path) {
-    VmState vm;
-    VmResult result;
-    TrapCode trap = VM_TRAP_NONE;
-
-    memset(&vm, 0, sizeof(vm));
-    memset(&result, 0, sizeof(result));
-    vm.mod = module;
-    vm.source_path = source_path;
-    if (module == NULL || module->nfuncs == 0 || module->funcs == NULL ||
-        module->main_index >= module->nfuncs) {
-        trap = VM_TRAP_R0000;
-        goto setup_fail;
-    }
-    {
-        TrapCode ctrap = VM_TRAP_NONE;
-        VmModuleRef *ref = vm_module_clone(module, &ctrap);
-        if (ref == NULL) {
-            trap = ctrap == VM_TRAP_NONE ? VM_TRAP_R0000 : ctrap;
-            goto setup_fail;
-        }
-        vm.mod = &ref->mod;
-        vm.mod_ref = ref;
-        module = vm.mod;
-    }
-    vm.frames = (Frame *)calloc(VM_MAX_CALL_DEPTH, sizeof(Frame));
-    vm.stack = (Value *)calloc(VM_INITIAL_STACK, sizeof(Value));
-    if (vm.frames == NULL || vm.stack == NULL) {
-        trap = VM_TRAP_R0000;
-        goto setup_fail;
-    }
-    vm.stack_cap = VM_INITIAL_STACK;
-    if (!vm_tls_init(&vm)) {
-        trap = VM_TRAP_R0000;
-        goto setup_fail;
-    }
-
-    if (module->init_index != UINT32_MAX) {
-        result = vm_run_phase(&vm, module->init_index, false);
-        if (result.trapped) {
-            goto done;
-        }
-    }
-    {
-        int32_t main_exit;
-        result = vm_run_phase(&vm, module->main_index, true);
-        if (result.trapped) {
-            goto done;
-        }
-        main_exit = result.exit_value;
-        if (module->fini_index != UINT32_MAX) {
-            VmResult fini_res = vm_run_phase(&vm, module->fini_index, false);
-            if (fini_res.trapped) {
-                result = fini_res;
-                goto done;
-            }
-        }
-        result.trapped = false;
-        result.trap = VM_TRAP_NONE;
-        result.exit_value = main_exit;
-    }
-
-done:
-    if (result.trapped) {
-        vm_free_owned_strs_on_trap(&vm);
-    }
-    vm_cleanup(&vm);
-    vm_module_release(vm.mod_ref);
-    return result;
-
-setup_fail:
-    {
-        vm_cleanup(&vm);
-        vm_module_release(vm.mod_ref);
-        result.trapped = true;
-        result.trap = trap;
-        result.exit_value = 0;
-        rt_emit_trap_report(vm_rt_trap(trap), NULL, NULL, 0, 0);
-        return result;
-    }
+int lang_vm_run_file(const char *path, int json) {
+  int exit_code = 1;
+  int status = lang_vm_run_file_ex(path, json, &exit_code);
+  if (status == 0) {
+    return exit_code & 0xFF;
+  }
+  return status;
 }

@@ -1,9 +1,0 @@
-(block) @fold
-(struct_decl) @fold
-(enum_decl) @fold
-(trait_decl) @fold
-(impl_decl) @fold
-(drop_decl) @fold
-(match_stmt) @fold
-(match_expr) @fold
-(block_comment) @fold

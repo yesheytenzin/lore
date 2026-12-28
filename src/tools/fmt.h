@@ -1,31 +1,37 @@
-#ifndef LORE_TOOLS_FMT_H
-#define LORE_TOOLS_FMT_H
+#ifndef LANG_TOOLS_FMT_H
+#define LANG_TOOLS_FMT_H
 
-#include <stdbool.h>
 #include <stddef.h>
 
-#define LORE_FMT_DEFAULT_WIDTH 100
-#define LORE_FMT_CONFIG_NAME "lore.fmt.toml"
+/* Format a Lang source buffer in memory.
+ *
+ * Returns a newly allocated, NUL-terminated canonical source string on
+ * success (caller frees with free()), or NULL when the input cannot be lexed
+ * or parsed (syntax error / invalid UTF-8).  *out_len receives the byte length
+ * of the result when non-NULL.  *changed receives 1 when the result differs
+ * from the input, 0 when the input was already formatted (non-NULL required
+ * safe to pass NULL).
+ *
+ * Formatting is token-stream driven: tokens and string/character literals are
+ * emitted verbatim, comments are preserved, and no semantic change is made.
+ * The function is deterministic and idempotent:
+ *   lang_fmt_source(lang_fmt_source(x)) == lang_fmt_source(x). */
+char *lang_fmt_source(const char *src, size_t len, size_t *out_len,
+                      int *changed);
 
-/* Format a lexically valid UTF-8 source buffer to canonical style. Returns
- * true on success and stores a malloc'd result in *out (length *out_len).
- * width is the maximum line width (<=0 selects 100). */
-bool lore_format_buffer(const char *input, size_t len, int width,
-                         char **out, size_t *out_len);
+/* Format one file.
+ *
+ * check:  if non-zero, do not write; return 1 when the file would change and
+ *         0 when it is already formatted.
+ * write:  if non-zero (and check is zero), atomically replace the file with
+ *         its formatted form via a temporary file + rename; return 0.
+ * json:   emit a schema_version 1 JSON object to stdout:
+ *           {"schema_version":1,"command":"fmt","ok":bool,
+ *            "changed":bool,"files":[{"path":"...","changed":bool}]}
+ *         otherwise human messages go to stderr.
+ *
+ * Returns 0 on success/unchanged, 1 when a checked file would change or a
+ * source diagnostic was produced, and 2 on I/O or usage errors. */
+int lang_fmt_file(const char *path, int check, int write, int json);
 
-/* Resolve the effective formatter line width for file_path (NULL selects the
- * current directory for stdin). Precedence is defaults (100) < config file
- * < LORE_FMT_LINE_WIDTH < cli_width (>0). A config file is either
- * explicit_config, LORE_FMT_CONFIG, or the nearest ancestor lore.fmt.toml
- * when no_config is false. On failure returns false and writes a bounded
- * message into errbuf (when non-NULL). */
-bool lore_fmt_resolve_width(const char *file_path,
-                             const char *explicit_config, bool no_config,
-                             int cli_width, int *out_width, char *errbuf,
-                             size_t errcap);
-
-/* CLI entry point: lore fmt [files...] [--check] [--stdin] [--json]
- * [--line-width=N] [--config <path>] [--no-config]. Returns 0/1/2. */
-int cmd_fmt(int argc, char **argv);
-
-#endif
+#endif /* LANG_TOOLS_FMT_H */

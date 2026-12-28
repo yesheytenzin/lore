@@ -1,25 +1,8 @@
-build/
-dist/
-.pi/
+/build/
+.lang/
+benchmarks/scale/out/
+benchmarks/results/local/
 *.o
 *.d
-*.a
-*.so
-/core
-/core.*
-!stdlib/core/
-!stdlib/core/mod.lore
-!docs/reference/stdlib/core.md
-vgcore.*
-*.swp
-*.tmp
-.DS_Store
 __pycache__/
-
-# stdlib core module is source, not a crash core dump
-!stdlib/core/
-!stdlib/core/mod.lore
-!docs/reference/stdlib/core.md
-
-# Lean verification build cache
-verification/lean/.lake/
+*.pyc

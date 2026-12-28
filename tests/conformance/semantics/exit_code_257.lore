@@ -1,5 +1,0 @@
-// test: exit_code_257
-// expect-exit: 1
-i32 main() {
-    return 257;
-}

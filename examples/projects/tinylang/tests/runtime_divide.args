@@ -1,2 +1,0 @@
-eval
-let zero = 0; print 10 / zero;

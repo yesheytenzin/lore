@@ -1,6 +1,0 @@
-// test: e0317_i8_range
-// expect-error: E0317
-i32 main() {
-    i8 x = 128;
-    return 0;
-}

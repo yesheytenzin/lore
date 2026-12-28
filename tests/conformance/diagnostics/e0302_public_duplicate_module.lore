@@ -1,7 +1,0 @@
-// expect-error: E0302
-import support::dup_pub_a;
-import support::dup_pub_b;
-
-i32 main() {
-    return shared_dup();
-}

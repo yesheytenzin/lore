@@ -1,408 +1,210 @@
-# Lore M5 — Tooling Command Contracts
+# 17 — Command-Line Tooling, Formatter, Linter, Docs, LSP
 
-This section defines the `lore` subcommands added in M4. All commands use the
-common CLI rules in §08.4/§08.8 and `docs/reference/cli.md`: stdout carries
-success/structured output, stderr carries human diagnostics, exit codes are
-0 success, 1 compile/lint/doc/test/format-check failure, 2 usage/environment
-error, and 101 is reserved for runtime traps in executed programs.
+Normative keywords follow RFC 2119. The CLI is a stable machine interface:
+deterministic structured output (`schema_version: 1`), stable exit codes
+(`0` success, `1` failure, `2` usage error, `101` runtime trap), and no
+network access during check/build/run/test/verify/fmt/lint/doc/lsp/bench
+(`08-errors.md` §08.2, `plan/04-compiler.md` §5).
 
-## §17.1 `lore fmt`
+## §17.1 Command surface
 
-`lore fmt [files...] [--check] [--stdin] [--json] [--line-width=N]
-[--config <path>] [--no-config]` formats source files to the canonical style
-of `spec/style.md`.
+- `lang <command> [options] [paths...]`. Commands:
+  `check`, `build`, `run`, `test`, `verify`, `fmt`, `lint`, `fix`, `doc`,
+  `lsp`, `bench`, `pkg`, `audit`, `version` (`plan/04-compiler.md` §5,
+  `plan/05-backends.md` §6).
+- Default target selection: with no path, the current package/file per
+  discovery rules; explicit paths may be files, directories, or packages.
+  Missing/ambiguous target is a usage error (`2`) or diagnostic (`1` as
+  appropriate) documented per command; conflicts (e.g. `--release` with
+  `--min-size`) are usage errors (`2`).
+- All commands accept `--json` where structured output is defined (`check`,
+  `build`, `run`, `test`, `verify`, `lint`, `fix`, `doc --json`, `bench`,
+  `pkg`, `audit`, `version`); human output goes to stderr, structured output
+  to stdout. `--quiet`/`--verbose`/color control never alter machine JSON.
+- Shared engine: commands share the query engine/store and respect
+  `--store DIR`/`LANG_STORE`, `--no-store`, `--threads N`, `--target`,
+  `--profile` flags as documented; store/cache is an optimization only and
+  `--no-store` must produce identical semantics (`§12.7`).
+- Commands MUST NOT modify source files except explicit mutating commands
+  (`fmt` without `--check`, `fix`, `pkg add/remove/update/fetch/vendor`).
+  `check`/`verify` are strictly read-only on sources.
 
-* `--stdin` reads source from standard input; without `--stdin` at least one
-  file is required. Multiple file arguments are accepted; all are formatted in
-  argument order. `--check` never writes and prints a deterministic unified
-  diff (`--- path`, `+++ path`) for each changed file; exit 1 if any file
-  differs. Without `--check`, changed files are replaced atomically.
-* **Formatter configuration (`lore.fmt.toml`):** a versioned, strict,
-  line-oriented TOML subset (64 KiB maximum file size, 1023-byte maximum
-  line, NUL rejected, no tables/arrays) with required `schema = 1` and
-  optional `line_width` integer in `1..2147483647` (default 100). Only those
-  two keys are accepted; unknown keys, duplicate keys, wrong types (string/
-  boolean/array/table/float syntax), malformed lines, unsupported schemas,
-  and oversized/non-regular/symlinked config files are clear configuration
-  errors (exit 2, no files modified). Without `--config`/`--no-config`, the
-  formatter searches upward from each input file's directory (or the current
-  directory for `--stdin`) for the nearest `lore.fmt.toml`; the first regular
-  file found applies. `--config <path>`/`--config=<path>` (or
-  `$LORE_FMT_CONFIG`) selects an explicit config, and `--no-config` disables
-  config-file loading (`--config` with `--no-config` is exit 2). Precedence
-  is defaults (100) < config `line_width` < `$LORE_FMT_LINE_WIDTH` <
-  `--line-width=N`. Configuration is validated for every input before any
-  file is read or written; config errors print `lore: error: <message>` to
-  stderr (no JSON) and exit 2. The canonical style (indentation, LF, spacing,
-  comments) is not configurable; only the line width may vary.
-* Parse/lex errors are reported with the normal diagnostic format (or JSON
-  diagnostics with `--json`), the file is not modified, and exit is 1.
-  Unreadable files are usage/environment errors (exit 2).
-* `--json` emits one line on stdout with schema version 1:
-  `{"schema_version":1,"files":[{"path":"...","changed":bool,"ok":bool,
-  "line_width":N}],"changed":bool,"ok":bool}`. For `--stdin --json`, the
-  single file path is `"<stdin>"`; without `--check` and with `--stdin`,
-  formatted source goes to stdout instead of JSON (the JSON form reports
-  `changed`). Each file's `line_width` is its effective resolved width.
-* The same `lore_format_buffer` library API is used by the LSP
-  `textDocument/formatting` handler; no shelling to external formatters. The
-  LSP resolves `lore.fmt.toml` from the document path and returns no edits
-  (logging the error) when the config is invalid.
+## §17.2 Command semantics
 
-## §17.2 `lore lint`
+- `lang check [paths]`: parse/resolve/typecheck/ownership/effects/contracts
+  only (no codegen); exit `0` if no errors, `1` on diagnostics/limit errors.
+  Supports `--max-errors N`, `--deny-warnings`, `--json`.
+- `lang build [paths]`: build dev profile default; `--release` selects LLVM
+  tier (requires toolchain; error if missing); `--min-size` selects
+  freestanding size profile and reports size breakdown; `--emit=ir|obj|asm|c`
+  writes deterministic inspection output without touching caches;
+  `--emit=c-header` for FFI headers; output location via `--out-dir`/config.
+- `lang run [file]`: build (dev or flags selected like `build`, `--release`
+  allowed) and execute; program exit code is propagated (`101` for traps),
+  program stdout/stderr passed through, compiler output on stderr.
+- `lang test [paths]`: discover and run tests using the query engine's
+  reachability selection (`plan/04-compiler.md` §2.4); supports directed/
+  sharded runs (`--filter`, `--seed`, `--native`, `--json`), test directives
+  per `08-errors.md`; exit `0` all pass, `1` test failure, `101` trap.
+- `lang verify [paths]`: obligation extraction/discharge, `--list`,
+  `--json`, policy/module selection, `--no-cache`; behavior in
+  `contracts.md` §13.8. `lang audit`: read-only report of `unchecked` blocks
+  and waivers, fails on unjustified entries (`§13.6`).
+- `lang fmt [paths]`: canonical formatter (§17.6); `--check` reports
+  unformatted files without writing (exit `1` if any differ); idempotent.
+  `lang lint`: runs registered lints (`W####`) with structured fixes;
+  `--deny-warnings`/config controls exit behavior.
+- `lang fix [paths]`: applies lint/codemod fixes deterministically, supports
+  `--apply`/dry-run and conflict detection; round-trips must converge and
+  preserve semantics (`§17.7`). `lang doc [paths]`: doc generation and doc
+  example tests (`§17.8`); no network.
+- `lang lsp`: language server over stdio/JSON-RPC (§17.9). `lang bench`:
+  benchmark harness/runner integration (`plan/07-benchmarks.md`); receipts
+  JSON `schema_version: 1`. `lang pkg`: manifest/lock/vendor/registry
+  operations (`packages.md` §15), explicit network only for fetch/update/
+  publish-style subcommands.
+- `lang version`: prints compiler/build version, spec/version info, target
+  defaults, and store format; `--json` includes `schema_version: 1` and
+  version fields; no work besides reporting.
 
-`lore lint <files...> [--json] [--fix] [--allow W####] [--deny W####]`
-runs typed-AST lint rules on compiled programs (with imports/prelude checked
-and imports resolved the same way as `lore check`). A code that fails to load
-or check reports its compile diagnostic and exits 1; unreadable files exit 2.
+## §17.3 Common flags and targets
 
-Rules (warning codes registered in §09.6 of `spec/diagnostics.md`):
+- Profile/target: `--release`, `--min-size`, `--target=<triple>`,
+  `--emit=<kind>`, `--out-dir DIR`, `--profile NAME`; profile selection
+  follows `plan/05-backends.md` §6 (dev default; missing release/size
+  toolchain is exit `1`; conflicting flags exit `2`).
+- Build/config overrides for tests/benchmarks: `--threads N`, `--store DIR`,
+  `--no-store`, `--max-errors N`, `--deny-warnings`, `--json`,
+  `--color=auto|always|never`. Environment variables are documented,
+  minimal, and never required for semantics; any env affecting output joins
+  cache keys.
+- Deterministic tool resolution: external LLVM/linker/C compiler paths
+  discovered via documented rules and recorded in build receipts; missing
+  toolchain gives actionable error and exit `1`, never silent fallback to a
+  different profile.
+- All flags with values validate syntax/types; unknown flags/commands are
+  usage errors (`2`) with usage text on stderr and no source side effects.
+  `--json` on usage error emits a minimal JSON error if stdout contract is
+  requested (per `§08.4`).
 
-| Code | Condition | Fix |
-|---|---|---|
-| `W0101` | local variable declared and never read/assigned after declaration (names starting `_` exempt) | delete declaration or use it |
-| `W0102` | statement(s) after a statement that always transfers control (`return`/`break`/`continue`/`goto`, labeled terminating statement, terminating block/if/match) in the same block | remove unreachable statements (structured fix) |
-| `W0103` | expression statement whose value type is `Option` or `Result` (ignored fallible value), excluding discarded `vec_pop` | inspect/match and handle explicitly |
-| `W0104` | cast `x as T` where operand already has type `T` | remove the cast (structured fix replacing the cast with its operand text) |
-| `W0105` | local or match binding shadows a variable declared in an outer scope | rename one (no auto-fix) |
-| `W0106` | empty block `{}` as a statement/body (excluding an empty function body and empty match arms) | remove or fill the block |
-| `W0199` | malformed/unknown lint suppression: unknown code, bad syntax, or missing reason after `:` | correct the suppression comment |
+## §17.4 Formatter contract
 
-* Suppression comments are line comments of the form
-  `// lint: allow(W0101): reason` on the same line as the finding or on the
-  preceding line. The reason (`:` followed by non-empty text) is required;
-  unknown codes or malformed suppressions produce `W0199`. Suppressed findings
-  are omitted from output (`--allow` additionally filters listed codes).
-* Human output: `path:line:col: warning[W####]: <message>` (severity becomes
-  `error[W####]` for codes passed to `--deny`), followed by the source line
-  and caret line. `--deny W####` marks that code as an error severity (still
-  exit 1); `--allow W####` suppresses the listed code entirely. Unknown
-  option arguments are usage errors (exit 2).
-* `--json` emits `{"schema_version":1,"diagnostics":[{"severity":"warning"|
-  "error","code":"W####","message":"...","spans":[{"file":...,"start":N,
-  "end":N,"line":N,"col":N}],"fix":{...}?}],"count":N,"ok":bool}` on stdout,
-  with findings sorted by (offset, code) and deduplicated.
-* `--fix` applies all structured fixes atomically to each file where
-  `has_fix` is true (fixes sorted by offset, non-overlapping), reports no
-  findings for fixed files and exits 0 when fixes succeed; fixed code must
-  still parse/check. Files without fixes are left unchanged.
+- `lang fmt` preserves semantics and comments, parses via the same CST/parser
+  with trivia attached, and is **idempotent**: `fmt(fmt(x)) == fmt(x)` tested
+  across the conformance corpus. Formatting never changes token meaning,
+  evaluation order, or source spans in a way that changes diagnostics
+  semantics (re-check after format).
+- Deterministic style: fixed indentation (spaces, width configured), LF line
+  endings, canonical spacing/punctuation, preserved blank-line policy
+  documented and tested, trailing newline; configuration is a small strict
+  schema (width, maybe indent) with no arbitrary code. Default style is
+  documented in tooling reference and golden tests.
+- Comment preservation: line/block/doc comments stay attached to the same
+  syntactic element; formatting does not drop, duplicate, or reorder
+  comments; `fmt --check` reports diffs deterministically with spans.
+- `fmt` refuses to rewrite files with syntax errors (or leaves them
+  unchanged with diagnostics, exit `1`), preserves CRLF/encoding policy per
+  `§01.1` and warning on non-normalized input as configured; writes are
+  atomic per file to avoid partial output.
+- Format-on-save/LSP formatting uses the same API and output; CI can enforce
+  `fmt --check` as a gate without needing a separate implementation.
 
-## §17.3 `lore doc`
+## §17.5 Linter contract
 
-`lore doc [check|build] [--check] [--build] [--json]` reads all
-`stdlib/**/*.lore` sources, validates their doc comments, and generates
-`docs/reference/stdlib/*.md` (module ids map `::` to directory separators).
+- Lints are registered `W####` diagnostics (`diagnostics.md`) with stable
+  code, message golden, span, and optional structured fix (edits with byte
+  ranges replacement text, conflict/label metadata). Lints must be
+  deterministic, side-effect-free, and bounded (no unbounded traversal; run
+  on parsed/checked AST per query).
+- Suppression: `W0199` suppression directive with reason (inline/attribute
+  form frozen with lint feature); suppressed diagnostics are counted and
+  available in JSON/report, never silently hide errors (errors are never
+  suppressible this way).
+- Baseline severity: `W0101` unused value in non-void context
+  (`diagnostics.md`). `--deny-warnings` promotes warnings to failure exit
+  `1`; lint config is strict/documented and does not allow loading arbitrary
+  code.
+- Structured fixes are shared with `fix` and LSP quick-fixes: applying a fix
+  must parse/typecheck cleanly in isolation or be marked suggested/safe vs
+  interactive accordingly; all suggested fixes are tested for convergence
+  (`fix(fix(x)) == fix(x)`).
+- `lang lint`/LSP diagnostics ordering and dedup follow `§08.5`
+  (span/code ordering); no lint may depend on hash iteration order or timing.
 
-* Every public declaration (function/struct/enum) must have a `//` doc block
-  directly above it
-  with a non-empty summary and an `@example` containing a fenced `lore` block;
-  every parameter needs `@param <name> ...`; non-void functions need
-  `@returns ...`; other documented tags are `@panics`, `@cost`, `@module`
-  (module doc must start with `@module <id>` and have a summary). Violations
-  are reported as `path:line:col: doc error: <message>` on stderr and exit 1.
-* `check` (default) verifies generated files are byte-identical to what
-  `build` would write; missing/stale files are errors. `build` writes files
-  atomically with deterministic LF markdown. Without a mode, `check` runs.
-* `--json` prints `{"schema_version":1,"ok":bool,"modules":N,"errors":N,
-  "files":["module",...]}` on stdout; human success prints
-  `doc: OK (<N> modules)`.
-* Doc examples are executable: `lore test --docs` collects fenced `lore`
-  blocks from `docs/**/*.md` and `README.md` (and generated stdlib docs),
-  including `// expect:`/`// expect-error:` directives and adjacent
-  `Expected output:` fenced text blocks.
+## §17.6 Documentation tooling
 
-## §17.4 `lore test`
+- `///` doc comments attach to declarations (lexer keeps trivia; doc tooling
+  reads before formatting strips nothing) and support Markdown text plus
+  fenced runnable Lang examples. Doc comments on `pub` items are required by
+  lint only when enabled (not default error) and recorded in docs output.
+- `lang doc` generates deterministic HTML/text/JSON (schema versioned)
+  documentation from module public interfaces; output has no timestamps/host
+  paths and sorted stable ordering. Missing/broken doc references produce
+  warnings/diagnostics with spans.
+- Doc examples are executable and tested by `lang test --doc` (or `doc
+  --test`): each example compiles/runs with expected output assertions
+  (`// expect:` directives per `08-errors.md`), offline and deterministic.
+  Failing doc example is a test failure (`1`).
+- Doc links to spec sections/other modules resolve deterministically and are
+  checked for broken targets in CI (`plan/03-language.md` §8 docs in same
+  change as feature).
 
-`lore test [paths...] [-run <regex>] [--docs] [--json] [--native]` runs
-self-describing `.lore` tests and doc examples.
+## §17.7 LSP contract
 
-* With no paths, discovers `.lore` files recursively under `tests/conformance`,
-  `tests/stdlib`, and `examples` (sorted deterministically). With paths
-  (files or directories), the `.lore` files under them are collected. A file
-  found in a directory is a test when one of its lines starts with a test
-  directive or its name ends in `_test.lore`; a file named on the command line
-  always is. `-run
-  <regex>`/`--run` filters by path/name extended regex (invalid regex is usage
-  error 2). `--docs` instead collects fenced `lore` blocks from `docs/` and
-  `README.md` as synthetic tests (non-main illustrative fragments become
-  `no_run` and report skipped).
-* A file under a package's `tests/` directory resolves imports first beside
-  it, then from the package root and the package's `src/` directory, before
-  the stdlib/dependency roots; thus tests can import their package modules.
-* `@test` attaches to a top-level zero-parameter `void` function. For a file
-  containing `@test` functions and no `main`, the test runner generates a
-  temporary `main` in the same directory that calls every test function in
-  declaration order; a trapped assertion or runtime failure fails the test.
-* Each test file is compiled in place, so it may import the modules beside it,
-  and runs in an isolated temporary directory. Doc examples are written there
-  as `test.lore`. Tests use the `// expect`,
-  `// expect-exit`, `// expect-error`, `// expect-error-span`,
-  `// expect-stderr`, `// expect-lint`, and `// no_run` directives parsed as
-  in §00.8. Valid tests run via `lore run` and compare stdout, stderr, exit
-  code; invalid tests run `lore check` and compare the diagnostic code/span;
-  `expect-lint` tests run `lore lint` and require exit 1 with the named
-  `W####` diagnostic. `lore test --native` also runs the native `--release`
-  path for valid tests and compares stdout/stderr/exit code.
-  `--native` additionally builds/runs `lore run --release` and compares
-  stdout/stderr/exit.
-* Per-test timeout defaults to 20,000 ms and is overridden by
-  `$LORE_TEST_TIMEOUT_MS`; timed-out tests fail deterministically. A test
-  failure does not stop subsequent tests; exit 1 if any failed, 0 if all
-  passed/skipped.
-* Human summary is `N passed, M failed, K skipped` on stdout after
-  `PASS/FAIL/SKIP <path>` lines. `--json` emits
-  `{"schema_version":1,"tests":[{"name":...,"status":"pass"|"fail"|"skip",
-  "reason":...}],"passed":N,"failed":M,"skipped":K,"ok":bool}`.
+- `lang lsp` speaks JSON-RPC/LSP over stdio using the shared query engine
+  and incremental store (`plan/04-compiler.md` §2.4). Capabilities at minimum:
+  publishDiagnostics, hover, definition, references, completion, document
+  symbols, workspace symbols, formatting, code actions (structured fixes),
+  and cancellation/priority for interactive queries.
+- Positions/encodings follow LSP UTF-16 code units for protocol fields,
+  converting from byte/line/column spans deterministically; multi-byte/
+  invalid UTF-8 boundary handling is tested. LSP never blocks interactive
+  requests behind long batch work (cancellable queries, priority).
+- Diagnostics pushed to the editor are identical to `check --json` codes/
+  spans/messages for the same document state; stale results are cancelled on
+  edit (generation counters), never shown as current. Document state is
+  in-memory overlay, not necessarily written to disk.
+- Code actions from `W####` fixes and `lang fix` share the same edit data and
+  conflict rules; applying a code action respects editor ranges and revalidates
+  before applying. Formatting uses `lang fmt` canonical style.
+- Server is crash-safe and total over malformed client messages: invalid
+  JSON-RPC requests return standard errors, not panics; logs go to stderr
+  (configurable) and never corrupt protocol stdout.
 
-## §17.5 `lore lsp`
+## §17.8 Bench, audit, package, and version tooling
 
-`lore lsp [--stdio]` implements the Language Server Protocol (JSON-RPC 2.0)
-over stdin/stdout with `Content-Length` framing. It uses the compiler's public
-in-memory front end (`lore_compile_load_text`) and never shells out.
+- `lang bench`: runs benchmark targets with the pinned harness rules
+  (`plan/07-benchmarks.md`): parity check before timing, deterministic seeds,
+  receipts JSON `schema_version: 1` with command/versions/host/runs/medians/
+  parity fields, median/stddev, and no network. Fails overhead budgets only
+  via explicit gates, not hidden heuristics.
+- `lang audit`: lists every `unchecked` block/waiver with file/span/reason/
+  justification status and `lang verify` obligation summary; `--json` schema
+  versioned; exit `1` when unjustified entries exist or required policy is
+  unmet (`§13.6`). Never mutates sources; report paths deterministic.
+- `lang pkg` subcommands: `add`, `remove`, `update`, `tree`, `fetch`,
+  `vendor`, later `publish`/registry auth; all mutate manifest/lock/vendor
+  atomically and deterministically (`packages.md` §15). Lockfile/manifest
+  output formatting is canonical and stable.
+- `lang version --json`: includes compiler version/build id, spec/version
+  schema, store format version, supported targets, and default profile;
+  stable field names, no host-specific nondeterminism except documented host
+  tuple fields.
 
-* Lifecycle: `initialize` returns capabilities (`textDocumentSync` full
-  changes, `hoverProvider`, `definitionProvider`, `declarationProvider`,
-  `completionProvider`, `documentSymbolProvider`, `workspaceSymbolProvider`,
-  `documentFormattingProvider`, `codeActionProvider`), `shutdown` marks
-  shutdown, `exit` ends the process (exit 0 if shutdown was requested, 1
-  otherwise). Unknown requests return JSON-RPC `-32601`; malformed JSON returns
-  `-32700` parse error; unknown notifications are ignored. Logging goes only
-  to `$LORE_LSP_LOG` (never stdout).
-* Documents: `textDocument/didOpen` reads content from `textDocument.text`
-  (unsaved/in-memory), `didChange` applies full-document `contentChanges`
-  (the last change's text), `didClose` drops the buffer and publishes an
-  empty diagnostics array, `didSave` re-diagnoses. Diagnostics are published
-  on every open/change with `textDocument/publishDiagnostics` matching the
-  compiler diagnostic (code, base message + detail, severity 1) at UTF-16
-  line/character ranges (0-based), using `path`/`file://` URI normalization.
-  A document without `main` is checked as a library (any semantically valid
-  module, including all-private or empty), so a missing `main` (`E0315`) is
-  reported only by commands that need an entry point.
-  Incomplete/malformed source must never crash the server; it publishes the
-  compile diagnostic or an empty array.
-* Positions in all LSP requests/results are UTF-16 code-unit based (lines
-  0-based); the server converts to/from byte offsets with UTF-8 decoding and
-  handles surrogate pairs for astral code points. Out-of-range positions
-  clamp to the buffer.
-* Features: `textDocument/hover` returns the type and doc comment of the
-  identifier/declaration at the position (`contents: {kind:"markdown",
-  value:...}`), or null; `textDocument/definition`/`declaration` return the
-  declaration location across modules; `textDocument/completion` returns
-  locals, functions, structs/enums, and keywords; `textDocument/documentSymbol`
-  and `workspace/symbol` list declarations in the entry file/all open docs;
-  `textDocument/formatting` uses `lore_format_buffer` (returns one edit whose
-  application yields the canonical formatted text, or `[]` when unchanged/
-  parse error);
-  `textDocument/codeAction` returns quick fixes derived from structured lint
-  diagnostics/fixes when available, or `[]`.
-* Requests/responses use deterministic compact JSON; cancellation and
-  malformed requests are handled without stdout pollution.
+## §17.9 Determinism and CI integration
 
-## §17.6 `lore bench`
-
-`lore bench [--check] [--strict] [--compile] [--iterations N] [--json] [--out <path>]`
-runs the repository benchmark runner (`tools/bench/run_bench.py`) with the
-invoking `lore` binary. It builds each `benchmarks/<name>/bench.lore` at `-O2`,
-compiles the C and Rust baselines on runtime-opaque inputs, verifies expected
-stdout, and times interleaved rounds (medians plus per-run standard
-deviations). `--check` enforces
-transitional regression ceilings from `spec/budgets.toml` and reports remaining
-strict-target gaps; `--strict` enforces the production runtime targets (within
-10% of C and 15% of Rust with no absolute floor). `--compile` measures hello,
-stdlib, 40-module package (cold/cache-hit/one-file edit), and generic-heavy
-compile budgets from `spec/budgets.toml`. Single-file cold budget builds pass
-`--no-cache` so native object-cache hits do not mask cold compiler speed; cache
-hit behavior is covered by the tool suite and package budgets. `--json` passes JSON-oriented output
-through (summary is written to `--out`, default
-`benchmarks/results/summary.json`). Exit codes: 0 all pass (or report mode), 1
-budget/tolerance/benchmark failure, 2 usage or missing tools. `make bench`
-invokes the same script plus `--lang --check --compile`; `make bench-strict`
-adds `--strict` and is run by `make gate` and CI.
-
-`lore version` and `lore --help` are defined in §12.1/`docs/reference/cli.md`;
-`--version` remains a usage error (exit 2). Color handling: `--color=auto|
-always|never`, `--no-color`, and `NO_COLOR` are accepted globally; `auto`
-emits ANSI only when stderr/stdout is a TTY and `NO_COLOR` is unset; current
-diagnostics are already plain text and never fail under any color mode.
-`--max-errors <N>` is accepted globally for forward compatibility with the
-single-diagnostic pipeline (must be a positive integer; usage error otherwise;
-the compiler still emits at most one diagnostic per invocation).
-
-## §17.7 `lore fix`
-
-`lore fix [files...] [--rule <name>] [--check] [--json] [--write]` applies
-deterministic codemod/migration rules shared with `lore lint`'s structured
-fixes (registered warnings `W0102` unreachable statement, `W0104` redundant
-cast, and `W0200` deprecated item). Rules are selected by name
-(`unreachable-statement`, `redundant-cast`, `deprecated-item`) through
-`--rule <name>` or `--rule=<name>` (repeatable); unknown rules are usage errors
-(exit 2). Full preconditions and JSON schema are normative in
-`spec/compatibility.md` §20.3. Parse/type errors are reported (human stderr or
-standard JSON diagnostics) and all writes are skipped safely; `--check` is a
-non-mutating dry run exiting 1 when changes are pending; `--json` emits
-`{"schema_version":1,"files":[{"path":...,"changed":bool,"ok":bool,
-"fixes":N}],"changed":bool,"ok":bool,"diagnostics":[]}`; fixes apply in
-deterministic order and writes are atomic (temp+rename).
-
-## §17.8 Agent ergonomics and deterministic JSON
-
-* Every command accepting `--json` writes one deterministic JSON value to
-  stdout (`schema_version: 1`), never timestamps, absolute temporary names,
-  locale-dependent text, or random ids; human diagnostics/timings go to
-  stderr. Repeated runs, parallel invocations, clean caches, and
-  `--no-cache` produce identical bytes. Unknown commands and options exit 2
-  with a nearest-match suggestion when available.
-* Compile diagnostics use one JSON representation:
-  `{"severity":"error","code":"E####","message":"<base>[: <detail>]",
-  "spans":[{"file":...,"start":N,"end":N,"line":N,"col":N,"endLine":N,
-  "endCol":N}],"notes":[],"help":"see docs/reference/errors.md#<code>"}`
-  (byte offsets; 1-based line/column). Lint uses the same fields with
-  `severity: "warning"|"error"` for `W####`, plus `fix:{start,end,text}` where
-  safe; `--fix`/`lore fix` apply those fixes atomically. `lore version
-  --json` emits `{"schema_version":1,"version":"<version>",
-  "compiler":"lore <version>"}`.
-* `lore run --json` captures program stdout/stderr into a deterministic
-  envelope on stdout: `{"schema_version":1,"diagnostics":[],"exit_code":N,
-  "ok":bool,"trapped":bool,"stdout":"...","stderr":"..."}` (compile errors use
-  the diagnostics object). `run` without `--json` keeps raw program output.
-* One definition-of-done gate command exists: `make gate` (mirrors CI via
-  `scripts/ci-local.sh`), documented in README/CONTRIBUTING and CI; all checks
-  are offline and deterministic. `--check`/dry-run modes never mutate source;
-  cache state never changes semantics (`--no-cache` equivalence); test
-  timeouts kill child processes and emit deterministic failure reasons.
-* The deterministic agent evaluation harness (`tests/agent/run_agent_tests.py`,
-  `make agent-test`) exercises gate/version/JSON diagnostics/fix/non-mutation/
-  suggestions/emission determinism/cache equivalence/timeouts and tracks
-  mistake categories from `.agents/skills/learn-from-mistakes/lessons.md`.
-
-## §17.9 `lore audit` (unchecked site report and waiver validation)
-
-`lore audit [paths...] [--json] [--waivers <path>]` scans `.lore` files under
-each path (recursively for directories, sorted deterministically; default
-path is the current directory) using the lexer, and reports every
-`unchecked "annotation"` boundary site. It does not require a `main` function
-and does not modify files.
-
-* **Registry:** with `--waivers <path>` (or default
-  `spec/unchecked-waivers.toml` when present in the current directory), the
-  file is parsed as a bounded TOML-like registry (schema 1 required): each
-  `[[waiver]]` entry has a unique `id`, `path`, and `reason` (all required,
-  non-empty), plus optional `owner`. Malformed, incomplete, duplicate-id, or
-  missing explicit registry files are exit 2.
-* **Classification:** each site's annotation is `annotation` when non-empty
-  and not starting with `waiver:`; `waiver` when `waiver: <id>` matches a
-  registry entry whose normalized `path` equals the site file path (or whose
-  `realpath` resolves to the same file); `missing-waiver` when a waiver
-  id/path does not match or the registry is absent; `invalid` when the
-  annotation is missing/empty or contains NUL or a non-printable control byte.
-  `missing-waiver` and `invalid` sites make the command exit 1;
-  all valid sites exit 0.
-* **Text output:** one line per site:
-  `<path>:<line>:<col>: unchecked [<kind>] "<escaped annotation>"`, followed
-  by `unchecked report: sites=N annotated=A waived=W invalid=I ok=bool`.
-* **JSON output:** one deterministic line on stdout:
-  `{"schema_version":1,"sites":[{"path":"...","line":N,"col":N,"kind":"annotation"|"waiver"|"missing-waiver"|"invalid","annotation":"...","waiver":"<id>"|null,"ok":bool},...],"count":N,"annotated":A,"waived":W,"invalid":I,"ok":bool}`.
-  `lore audit --help` prints its usage line and exits 0; unknown options are
-  usage errors (exit 2).
-
-## §17.10 Proof-carrying IR certificate (`--emit=proof`)
-
-`lore build <file.lore> --emit=proof [-O0..-O3] [--no-check-elision]` runs the
-normal frontend, lowering, verified optimizer pipeline, and final `bc_verify`
-(including proof re-verification; unproven or forged check elision still fails
-with internal `E0000`), then writes one deterministic JSON value plus newline
-to stdout instead of C/IR/header output and without invoking `cc`, a toolchain,
-or creating a temporary executable. It cannot combine with `-o` or `--json`,
-and `--emit proof` is accepted. Mainless library modules (§06.5) are supported:
-the certificate reports `module.main_index` as `4294967295` (`UINT32_MAX`) and
-`--check-proof` validates the mainless module without requiring an entry point.
-
-**CFG/SSA dump (`--emit=cfg`):** runs the same verified pipeline, then prints
-the deterministic textual CFG/SSA view of §12.2 to stdout, verifying each
-defined function's CFG/SSA against verified bytecode before printing. It is
-byte-identical across runs, invokes no `cc`, creates no temp executable, does
-not read or write the build cache, cannot combine with `-o`/`--json`, and
-`--emit cfg` is accepted. The view is derived from the final bytecode at the
-selected `-On` level (`-O0` shows unoptimized CFG/SSA; `-O2` shows the
-optimized CFG/SSA after SSA constant propagation/dead-store elimination).
-
-* **Identity:** `{"schema_version":1,"format":"lore-proof-certificate",
-  "compiler_version":"<version>","ir_version":10,"ir_sha256":"<hex>",
-  "module":{"functions":N,"main_index":M},
-  "optimization":{"opt_level":N,"check_elision":bool},"verified":true,...}`.
-  For a mainless library build `M` is `4294967295` (`UINT32_MAX`).
-  `ir_sha256` is the lowercase SHA-256 of the canonical encoded optimized
-  module (`bc_encode`), making the certificate content-addressed and
-  reproducible across runs, caches, and working directories.
-* **Summary:** `"summary":{"functions_with_elisions":N,"elided_sites":S,
-  "overflow":O,"div":D,"bounds":B}` where `S = O + D + B` counts elided
-  instructions in the final module (not optimizer attempt counters).
-* **Sites:** `"functions":[{"name":"<fn>","index":<module-index>,
-  "elided_sites":[{"pc":<index>,"opcode":"<emitted>",
-  "checked_opcode":"<original>","proof":"overflow"|"div"|"bounds",
-  "elision":"no_check_flag"|"unchecked_opcode","operand":<u32>,
-  "line":<N>|null,"col":<N>|null},...]},...]` in module function order and
-  instruction order. Overflow/div sites keep the checked opcode with the
-  `BC_OPF_NOCHECK` operand bit (`elision:"no_check_flag"`); bounds sites show
-  `array_get`/`array_set_local` rewritten to
-  `array_get_nc`/`array_set_local_nc` (`elision:"unchecked_opcode"`).
-  `line`/`col` are 1-based source positions when present, otherwise `null`.
-  Functions without elided sites are omitted; at `-O0`, with
-  `--no-check-elision`, or when no check was proven, `functions` is `[]` and
-  the summary counts are zero. Fields are ordered deterministically and no
-  timestamps, temporary paths, or random identifiers are emitted.
-
-## §17.11 Native build cache (single-file object cache)
-
-Non-package `lore build`/`lore run --release` invocations (an `.lore` input
-with no `lore.toml`) use a content-addressed native **object** cache when
-`--emit` is unset and `--no-cache` is not given. Package builds continue to
-use the executable cache in §15.4 of `spec/packages.md`. Mainless library
-builds (§06.5) bypass both caches and produce a relocatable object/`--emit`
-artifact instead of an executable.
-
-* **Key:** SHA-256 hex of a domain-separated, length-prefixed record covering:
-  the canonical encoded optimized module (`bc_encode`, including line/column
-  spans), the source path used for `#line`/trap frames, optimization level,
-  check-elision and trap-frames flags, backend name (`c`/`llvm`/`native`), LTO
-  flag, PGO generate/use paths and `--pgo-use` profile SHA-256, config
-  (`debug`/`release`), compiler version, IR version, runtime ABI version,
-  target identifier, content identity of the running compiler executable (ELF
-  GNU build-id, falling back to its SHA-256), selected compiler (`$CC` or
-  `$LLVM_CC`/`clang`) identity and `--version` output for the C/LLVM tiers (or
-  the fixed `lore-native-backend-v1` identity for `--backend=native`, which
-  never invokes a host C compiler), compile flags
-  (sanitizer configuration, optional `-flto`/PGO flags, and the normalized
-  `-ffile-prefix-map=<tmpdir>=lore-build` mapping), absolute runtime include
-  directory, and SHA-256 of the runtime `rt.h`. Output paths, `--link` inputs,
-  and run/build mode are excluded because linking and installation always run
-  fresh.
-* **Location and layout:** `<cwd>/build/<config>/cache/<key>.o` and
-  `<key>.meta` (`schema=1`, `key`, `sha256`, `size`); `$LORE_CACHE` overrides
-  the cache directory. `--emit=c|ir|header|proof|cfg|llvm|obj|asm` neither
-  reads nor writes the cache and creates no build artifacts: `c`/`ir`/
-  `header`/`proof`/`cfg` invoke no C compiler/toolchain, `llvm` renders
-  deterministic textual LLVM IR in-process with no C compiler/clang/`$CC`,
-  and `obj`/`asm` are produced in-process by the native emitter without any
-  external tool.
-  `--no-cache` bypasses all cache reads and
-  writes and leaves the cache directory untouched.
-* **Hit/miss semantics:** a hit requires readable regular (non-symlink) files,
-  metadata naming the requested key, and matching SHA-256 and byte size for
-  the object. Hits skip C emission and `cc` compilation and link the cached
-  object with current runtime/link inputs into a temporary sibling of the
-  output path, then `rename` it into place (`--backend=native` stages the
-  cached object under the stable basename `gen.o` and links with `ld`, never a
-  C compiler). Misses, corrupt/truncated/missing/
-  symlinked/unreadable entries, and cache I/O failures fall back to a fresh
-  compile; corrupt entries are removed when possible. Cache directories are
-  created on demand and cache failures never change build success or
-  diagnostics.
-* **Atomicity and determinism:** cache writes use a unique temporary name in
-  the cache directory plus `rename`. Concurrent builds sharing a cache may
-  duplicate compilation work but only publish complete entries. Cached and
-  fresh (`--no-cache`) builds produce byte-identical executables for identical
-  inputs; default/`-o` output paths, overwrite behavior, and executable
-  permissions are preserved. Debug info remains valid because temporary
-  compile directories are normalized by the prefix map and the source path is
-  part of the key, so cached objects never embed stale temporary paths.
+- Tool outputs (diagnostics JSON, formatted files, lint fixes, doc output,
+  benchmarks receipts metadata, audit/verify reports) MUST be deterministic
+  for identical inputs/compiler/flags (`§08.5`). `--json` documents every
+  object with `schema_version: 1`; schema additions are additive within v1.
+- Exit codes are uniform across commands per `§08.2`; tests assert exact
+  exit codes and stdout/stderr separation for success, compile error, usage
+  error, test failure, and trap.
+- `make gate` runs spec-check, formatter check, lint, doc tests, conformance/
+  differential/fuzz/sanitizer/verify/bench gates (`plan/06-safety.md` §8,
+  `plan/02-targets.md` §4); tooling changes must keep all gate commands
+  offline and bounded.
+- No command may hang on hostile/oversized input: all file/JSON/doc/package
+  parsing respects limits and emits diagnostics (`§08.6`). Tooling output
+  limits (max errors, bounded fixes/diagnostics) are enforced consistently
+  across CLI and LSP.

@@ -1,6 +1,0 @@
-// test: chan payload must be Send (buf is not Send)
-// expect-error: E0332
-i32 main() {
-    chan[buf] c = chan_create[buf](1);
-    return 0;
-}

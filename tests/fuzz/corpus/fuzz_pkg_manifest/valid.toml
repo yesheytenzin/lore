@@ -1,8 +1,0 @@
-name = "demo"
-version = "0.1.0"
-entry = "main.lore"
-features = ["fast"]
-[dependencies]
-lib = { path = "../lib" }
-[features]
-fast = []

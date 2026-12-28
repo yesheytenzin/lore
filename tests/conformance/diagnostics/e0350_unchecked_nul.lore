@@ -1,7 +1,0 @@
-// test: unchecked annotation must not contain NUL
-// expect-error: E0350
-i32 main() {
-    unchecked "proof\0bad" {
-        return 0;
-    }
-}

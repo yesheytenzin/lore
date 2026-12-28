@@ -1,91 +1,129 @@
-# Lore Benchmarks
+# Benchmarks
 
-The benchmark corpus measures release native programs built with
-`lore build -O2` against equivalent C (`cc -O2`) and Rust (`rustc -O`)
-baselines. Each benchmark directory contains `bench.lore`, `bench.c`, `bench.rs`,
-and `expected.txt`; every program prints the same result and the harness
-verifies stdout before timing.
+Benchmark harness, corpora, and gate checks for Lang. See
+[`METHODOLOGY.md`](METHODOLOGY.md) for how measurements are produced and
+[`../plan/07-benchmarks.md`](../plan/07-benchmarks.md) /
+[`../plan/02-targets.md`](../plan/02-targets.md) for the full suite and
+targets. Budgets live in [`../spec/budgets.toml`](../spec/budgets.toml).
 
-`benchmarks/realworld` is separate: twelve larger programs (parsers, stores, an
-order book, a query engine, a ray tracer) in Lore, C, Rust and Go, with their
-own runner and rules. See [`realworld/README.md`](realworld/README.md).
+## Layout
+
+```
+benchmarks/
+  README.md                  this file
+  METHODOLOGY.md             measurement, receipt, verdict, and waiver rules
+  harness/
+    bbench.py                timing/RSS harness -> JSON receipts (schema v1)
+    bench_gate.py            receipt validator + runtime/memory budget gate
+    test_bench_gate.py       stdlib unittest suite for bench_gate.py
+  scale/
+    gen.py                   deterministic synthetic corpus generator
+  runtime/<workload>/        (pending) lang/c/rust/zig/go/blood impls,
+                             bench.toml, expected.txt, notes.md
+  size/<app>/                (pending) size profiles
+  results/<date>/            (pending) receipts + REPORT.md + host.json
+```
+
+## Current status
+
+- [x] `bbench.py`: wall/CPU/peak-RSS receipt writer (`kind="time"`,
+      `schema_version=1`) with self-test.
+- [x] `bench_gate.py`: validates receipts and evaluates
+      `[runtime.targets]` and `[memory.targets]`; supports waivers, human
+      table, and deterministic JSON.
+- [x] `test_bench_gate.py`: synthetic-receipt unit tests.
+- [x] `scale/gen.py`: synthetic corpus generator scaffold.
+- [ ] Runtime benchmark implementations and corpora (25–35 workloads, all
+      rival languages) — **pending**.
+- [ ] Size suite and compile-scale receipts — **pending**.
+- [ ] `runtime/<workload>/bench.toml` manifests and pinned `toolchains.toml`.
+- [ ] CI wiring for `bench-full` / `bench-quick` and stored baselines.
+
+## How to add a benchmark
+
+1. Create `runtime/<name>/` with an idiomatic implementation per language
+   (`lang/`, `c/`, `rust/`, `zig/`, `go/`, `blood/` as available), shared
+   inputs (or a pinned generator + seed/hash), `expected.txt` (normalized
+   stdout hash + exit code), `bench.toml` (compile/run commands, flags,
+   input hash), and `notes.md` documenting any algorithmic deviation or unsafe
+   usage.
+2. Verify parity first: every implementation must produce identical
+   normalized output and exit code.
+3. Ensure inputs are runtime-opaque so the compiler cannot fold the workload.
+4. Add the benchmark to the suite manifest; do not remove existing benchmarks
+   because Lang loses.
+5. Produce receipts with `bbench.py` and run `bench_gate.py`; publish results
+   (including losses and waivers) under `results/<date>/REPORT.md`.
 
 ## Running
 
+Time a command into a receipt:
+
 ```sh
-make bench          # build release compiler/runtime; regression + compile budgets
-make bench-strict   # enforce production runtime targets (C/Rust parity)
-make bench-report   # report timings/ratios without failing thresholds
-python3 tools/bench/run_bench.py --lang build/release/lore --out /tmp/summary.json --compile  # local run without overwriting reference results
+python3 benchmarks/harness/bbench.py time --runs 10 --warmups 1 \
+  --label nbody --json benchmarks/results/local/rust/nbody-rust.json -- \
+  ./runtime/nbody/rust/nbody < runtime/nbody/input.txt
 ```
 
-`tools/bench/run_bench.py` builds each Lore program with `lore build -O2`,
-compiles the C baseline with `cc -O2` and the Rust baseline with `rustc -O`
-(`-pthread` where needed), verifies stdout, runs a warmup per binary plus
-interleaved timed rounds (default 9, rotating binary order to cancel host
-drift; median), and records per-run standard deviation in
-`benchmarks/results/summary.json`. Workloads are scaled above process-startup
-noise, and baseline inputs are runtime-opaque (`volatile` in C,
-`std::hint::black_box` in Rust, and a non-foldable `arg_count()` guard in
-Lore) so compilers cannot constant-fold the benchmark loops away.
+Evaluate receipts against budgets:
 
-## Gate rules
+```sh
+python3 benchmarks/harness/bench_gate.py \
+  --budgets spec/budgets.toml \
+  --lang-receipts benchmarks/results/local/lang \
+  --rival-receipts benchmarks/results/local/rust \
+  --rival-name rust \
+  --waivers benchmarks/waivers.json \
+  --json          # or --table (default)
+```
 
-- **Correctness first:** a wrong/missing stdout, stderr, or exit status fails
-  the benchmark and is never timed as a valid result.
-- **Production runtime target (`--strict`):** Lore release binary is within
-  **10%** of the C `-O2` baseline and within **15%** of the Rust `-O` baseline,
-  with no absolute timing floor.
-- **Transitional regression gate (`--check`):** enforces the per-benchmark
-  ceilings in `spec/budgets.toml` and prints remaining strict-target gaps
-  (currently the Phase 2 optimizer/collection-lowering work). The ceilings
-  ratchet down as those gaps close.
-- **Compile-time budgets** (from `spec/budgets.toml`):
-  hello check/build, native binary size/startup, stdlib probe check/build, a
-  40-module package (check, cold build, cache-hit build, one-file edit
-  rebuild), a generic-heavy probe (check/build), and a 10-dependency package
-  DAG cold build timed at `-j1` and `-j4` (isolated `LORE_CACHE`).
-- **Startup/footprint:** the hello-world native binary links only `librt` +
-  libc/pthread and contains no VM/compiler symbols (checked by
-  `tests/ffi/run-ffi-tests.sh`).
-- No network access and no wall-clock-dependent program output.
+Discovery rules (flat directory, non-recursive):
 
-## Runtime corpus
+- Lang receipts: `<name>.json` or `<name>-lang.json`.
+- Rival receipts: `<name>.json` or `<name>-<rival-name>.json`.
+- The Lang and rival benchmark-name sets must match exactly; duplicate names
+  are rejected. Single receipt files are accepted in place of a directory
+  (the same filename rules apply).
 
-| Area | Benchmark | Workload |
-|---|---|---|
-| Arithmetic loops | `benchmarks/arith` | 100M unsigned wrapping recurrence iterations |
-| Function calls / recursion | `benchmarks/fib` | recursive `fib(36)` |
-| Struct/field access | `benchmarks/struct` | 20M mutable field updates through `&mut` with bounded state |
-| Atomics/threads | `benchmarks/threads` | 4 threads, 2M seq_cst atomic adds |
-| Stdlib Vec/collections | `benchmarks/vec` | 8M pre-sized `Vec[i64]` push/get/iterate operations |
-| Strings | `benchmarks/strings` | 40M byte scans over a concatenated immutable `str` |
-| Generic dispatch | `benchmarks/generics` | 5M monomorphized generic struct/function operations |
-| Hashing / modulo | `benchmarks/hash` | 4.5M multiply-add-modulo recurrence iterations |
-| JSON-like parsing | `benchmarks/json` | 120k scans of a 144-byte token stream (strings, numbers, literals, nesting) with fixed-array bounds-check elision |
-| RC/drop (deterministic RAII) | `benchmarks/drop` | 1.5M move-into-parameter constructions/destructor calls updating a seq_cst global |
-| Generic data structure | `benchmarks/map` | 80k generic `Map[i64,i64]` lookups/updates over 16 keys plus checksum mixing |
-| Compile/package workloads | `tools/bench/run_bench.py --compile` | hello, stdlib probe, 40-module package cold/cached/incremental, generic-heavy probe, and 10-dependency package DAG `-j1`/`-j4` |
+Alternatively pass a JSON manifest (paths relative to the manifest):
 
-The corpus uses the same scaled-workload and runtime-opaque-input rules for
-all entries; each directory has `bench.lore`, `bench.c`, `bench.rs`, and
-`expected.txt`, and `tests/tools/check_bench_corpus.py` validates files,
-expected outputs, and budgets without timing. `benchmarks/results/summary.md`
-records the reference-workstation release summary; local bare-metal runs
-(especially without `rustc`) should use `--out <path>` rather than overwriting
-those reference results. Optional backend tiers (`--backend=llvm`/`--emit=llvm`,
-`--lto`, `--pgo-generate`/`--pgo-use`) are performance/flag tests outside the
-default release corpus gate.
+```json
+{
+  "nbody": {
+    "lang": "receipts/nbody-lang.json",
+    "rivals": {"rust": "receipts/nbody-rust.json", "c": "receipts/nbody-c.json"}
+  }
+}
+```
 
-## Platform and release notes
+```sh
+python3 benchmarks/harness/bench_gate.py --budgets spec/budgets.toml \
+  --pairs benchmarks/pairs.json --json
+```
 
-Committed benchmark numbers are measured on the Tier 1 reference platform
-(Linux x86-64, glibc, Ubuntu 24.04-class toolchain) using release artifacts
-built by `make bench`. The supported platform matrix and CI mapping are in
-[`docs/internals/platforms.md`](../docs/internals/platforms.md); ARM64 CI
-reports benchmarks from the `ubuntu-24.04-arm` job when run, and timings are
-not compared numerically across architectures. `make platform-test` checks the
-host platform/toolchain and VM/native parity; `make release-test` verifies that
-source tarballs/SBOM/provenance are reproducible and signed/verified with the
-release workflow documented in
-[`docs/internals/release-process.md`](../docs/internals/release-process.md).
+Primary rival selection in a manifest: `--rival-name` (default `rust`) if
+present, else `rust`, else the lexicographically first rival key.
+
+Exit codes: `0` suite PASS, `1` gate FAIL, `2` usage/input/schema error.
+`--json` prints deterministic key-sorted JSON with `schema_version: 1`,
+`suite: "runtime"`, `ok`, `committed_wall_ms_median`, `lang_ms_median`,
+`geomean_ratio`, `loss_fraction`, per-benchmark verdicts, and failure reasons.
+`committed_wall_ms_median` and `lang_ms_median` are the suite median of Lang's
+per-benchmark `wall_ms_median` values.
+
+## Waivers
+
+`--waivers FILE` accepts a JSON mapping benchmark name to
+`{"reason": "...", "issue": "https://..."}` (both non-empty, benchmark must
+exist). A waiver excuses a per-benchmark runtime ratio or RSS-ratio failure
+and excludes that benchmark from the unwaived loss fraction, while still
+reporting it as a loss/waived failure in the table and JSON. Suite geomeans
+cannot be waived. See [`METHODOLOGY.md`](METHODOLOGY.md#waivers-and-honesty-policy).
+
+## Tests
+
+```sh
+python3 -m py_compile benchmarks/harness/bench_gate.py \
+  benchmarks/harness/test_bench_gate.py
+python3 benchmarks/harness/test_bench_gate.py -v
+```

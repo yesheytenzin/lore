@@ -1,9 +1,0 @@
-// test: trap_i8_shift
-// expect-exit: 101
-// expect-stderr: runtime error[R0002]: integer overflow
-i32 main() {
-    u8 x = 1;
-    u8 k = 8;
-    u8 r = x << k;
-    return r as i32;
-}

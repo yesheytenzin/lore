@@ -1,7 +1,0 @@
-// test: hello
-// expect: hello, world!
-i32 main() {
-    print_str("hello, world!");
-    print_nl();
-    return 0;
-}

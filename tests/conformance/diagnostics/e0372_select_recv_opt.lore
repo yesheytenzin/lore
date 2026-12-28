@@ -1,9 +1,0 @@
-// test: select arms only accept chan_recv with an out-parameter, not chan_recv_opt
-// expect-error: E0372
-i32 main() {
-    chan c = chan_create(1);
-    select {
-        chan_recv_opt(c) => { }
-    }
-    return 0;
-}

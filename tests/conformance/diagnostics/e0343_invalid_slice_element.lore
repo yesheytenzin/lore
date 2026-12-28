@@ -1,6 +1,0 @@
-// test: slice element type cannot be Thread or contain references
-// expect-error: E0343
-i32 main() {
-    &[Thread] s = [];
-    return 0;
-}
