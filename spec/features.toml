@@ -18,7 +18,7 @@ status = "planned"
 spec = "spec/02-grammar.md"
 section = "§02.1"
 grammar = "grammar/grammar.ebnf"
-tests = []
+tests = ["tests/conformance/needs_clause.lore"]
 
 [[feature]]
 id = "hello-program"

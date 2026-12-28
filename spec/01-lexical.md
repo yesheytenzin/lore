@@ -32,6 +32,11 @@ type namespace, like user-defined type names. They are lexed as identifiers and
 cannot be redefined as user types. This keeps the keyword budget for syntax
 while leaving room for future primitive types.
 
+`needs` is likewise a contextual identifier, recognized only for the optional
+function effect clause (`needs { ... }`); it remains usable as a local or
+parameter name elsewhere. `requires`, `ensures`, `invariant`, and `decreases`
+are contextual identifiers for contracts.
+
 (`Grammar/current keyword counts are validated by `spec-check`.)
 
 ## §01.4 Identifiers

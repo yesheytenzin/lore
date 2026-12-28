@@ -265,66 +265,6 @@ static const LangToken *expect_tok(Parser *p, LangTokenKind kind,
   return tok;
 }
 
-static int token_is_primitive_type(LangTokenKind kind) {
-  switch (kind) {
-    case LANG_TOK_KW_VOID:
-    case LANG_TOK_KW_BOOL:
-    case LANG_TOK_KW_I8:
-    case LANG_TOK_KW_I16:
-    case LANG_TOK_KW_I32:
-    case LANG_TOK_KW_I64:
-    case LANG_TOK_KW_U8:
-    case LANG_TOK_KW_U16:
-    case LANG_TOK_KW_U32:
-    case LANG_TOK_KW_U64:
-    case LANG_TOK_KW_ISIZE:
-    case LANG_TOK_KW_USIZE:
-    case LANG_TOK_KW_F32:
-    case LANG_TOK_KW_F64:
-    case LANG_TOK_KW_STR:
-      return 1;
-    default:
-      return 0;
-  }
-}
-
-static LangTypeKind primitive_type_kind(LangTokenKind kind) {
-  switch (kind) {
-    case LANG_TOK_KW_VOID:
-      return LANG_TYPE_VOID;
-    case LANG_TOK_KW_BOOL:
-      return LANG_TYPE_BOOL;
-    case LANG_TOK_KW_I8:
-      return LANG_TYPE_I8;
-    case LANG_TOK_KW_I16:
-      return LANG_TYPE_I16;
-    case LANG_TOK_KW_I32:
-      return LANG_TYPE_I32;
-    case LANG_TOK_KW_I64:
-      return LANG_TYPE_I64;
-    case LANG_TOK_KW_U8:
-      return LANG_TYPE_U8;
-    case LANG_TOK_KW_U16:
-      return LANG_TYPE_U16;
-    case LANG_TOK_KW_U32:
-      return LANG_TYPE_U32;
-    case LANG_TOK_KW_U64:
-      return LANG_TYPE_U64;
-    case LANG_TOK_KW_ISIZE:
-      return LANG_TYPE_ISIZE;
-    case LANG_TOK_KW_USIZE:
-      return LANG_TYPE_USIZE;
-    case LANG_TOK_KW_F32:
-      return LANG_TYPE_F32;
-    case LANG_TOK_KW_F64:
-      return LANG_TYPE_F64;
-    case LANG_TOK_KW_STR:
-      return LANG_TYPE_STR;
-    default:
-      return LANG_TYPE_ERROR;
-  }
-}
-
 static LangType *new_type(Parser *p, LangTypeKind kind, LangSpan span) {
   LangType *t = (LangType *)p_alloc(p, sizeof(LangType));
   if (t == NULL) {
@@ -502,15 +442,6 @@ static LangType *parse_type(Parser *p) {
     cur->elem = elem;
     cur->array_len = -1;
     cur->is_view = 1;
-    cur->view_mut = view_mut;
-  } else if (token_is_primitive_type(tok->kind)) {
-    advance(p);
-    cur = new_type(p, primitive_type_kind(tok->kind), tok_span(tok));
-    if (cur == NULL) {
-      depth_pop(p);
-      return NULL;
-    }
-    cur->is_view = is_view;
     cur->view_mut = view_mut;
   } else if (tok->kind == LANG_TOK_KW_FN) {
     advance(p);
@@ -1692,9 +1623,8 @@ static int looks_like_local_decl(Parser *p) {
     return 0;
   }
   LangTokenKind k = p->tokens[i].kind;
-  if (token_is_primitive_type(k) || k == LANG_TOK_KW_VIEW ||
-      k == LANG_TOK_KW_FN || k == LANG_TOK_KW_LINEAR ||
-      k == LANG_TOK_KW_COPY) {
+  if (k == LANG_TOK_KW_VIEW || k == LANG_TOK_KW_FN ||
+      k == LANG_TOK_KW_LINEAR || k == LANG_TOK_KW_COPY) {
     return 1;
   }
   if (k != LANG_TOK_IDENT) {
@@ -2221,7 +2151,7 @@ static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
   LangNamePath *needs = NULL;
   size_t n_needs = 0;
   LangSpan end_span = ret != NULL ? ret->span : tok_span(rp);
-  if (match(p, LANG_TOK_KW_NEEDS)) {
+  if (match_contextual(p, "needs")) {
     if (expect_tok(p, LANG_TOK_LBRACE, "'{'") == NULL) {
       return NULL;
     }

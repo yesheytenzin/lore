@@ -315,7 +315,6 @@ static int is_unary_start_prev(LangTokenKind prev) {
     case LANG_TOK_KW_MUT:
     case LANG_TOK_KW_DEFER:
     case LANG_TOK_KW_ERRDEFER:
-    case LANG_TOK_KW_NEEDS:
     case LANG_TOK_KW_WHERE:
     case LANG_TOK_KW_AS:
       return 1;

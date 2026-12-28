@@ -19,8 +19,8 @@ typedef enum LangTokenKind {
 
   /* Reserved keywords (spec/01-lexical.md §01.3, 35 keywords). Primitive
    * type names ("i32", "str", ...) are prelude type identifiers resolved by
-   * the type checker; "requires", "ensures", "invariant", and "decreases"
-   * remain contextual identifiers. */
+   * the type checker; "needs", "requires", "ensures", "invariant", and
+   * "decreases" remain contextual identifiers. */
   LANG_TOK_KW_FN,
   LANG_TOK_KW_STRUCT,
   LANG_TOK_KW_ENUM,
@@ -31,7 +31,6 @@ typedef enum LangTokenKind {
   LANG_TOK_KW_GLOBAL,
   LANG_TOK_KW_IMPORT,
   LANG_TOK_KW_PUB,
-  LANG_TOK_KW_USE,
   LANG_TOK_KW_RETURN,
   LANG_TOK_KW_IF,
   LANG_TOK_KW_ELSE,
@@ -45,28 +44,11 @@ typedef enum LangTokenKind {
   LANG_TOK_KW_ERRDEFER,
   LANG_TOK_KW_DROP,
   LANG_TOK_KW_UNCHECKED,
-  LANG_TOK_KW_NEEDS,
-  LANG_TOK_KW_PROVIDE,
   LANG_TOK_KW_IN,
   LANG_TOK_KW_EXTERN,
   LANG_TOK_KW_TEST,
   LANG_TOK_KW_TRUE,
   LANG_TOK_KW_FALSE,
-  LANG_TOK_KW_VOID,
-  LANG_TOK_KW_BOOL,
-  LANG_TOK_KW_I8,
-  LANG_TOK_KW_I16,
-  LANG_TOK_KW_I32,
-  LANG_TOK_KW_I64,
-  LANG_TOK_KW_U8,
-  LANG_TOK_KW_U16,
-  LANG_TOK_KW_U32,
-  LANG_TOK_KW_U64,
-  LANG_TOK_KW_ISIZE,
-  LANG_TOK_KW_USIZE,
-  LANG_TOK_KW_F32,
-  LANG_TOK_KW_F64,
-  LANG_TOK_KW_STR,
   LANG_TOK_KW_VIEW,
   LANG_TOK_KW_MUT,
   LANG_TOK_KW_MOVE,

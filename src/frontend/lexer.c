@@ -1030,8 +1030,6 @@ const char *lang_token_kind_name(LangTokenKind kind) {
       return "'import'";
     case LANG_TOK_KW_PUB:
       return "'pub'";
-    case LANG_TOK_KW_USE:
-      return "'use'";
     case LANG_TOK_KW_RETURN:
       return "'return'";
     case LANG_TOK_KW_IF:
@@ -1062,46 +1060,12 @@ const char *lang_token_kind_name(LangTokenKind kind) {
       return "'drop'";
     case LANG_TOK_KW_UNCHECKED:
       return "'unchecked'";
-    case LANG_TOK_KW_NEEDS:
-      return "'needs'";
-    case LANG_TOK_KW_PROVIDE:
-      return "'provide'";
     case LANG_TOK_KW_TEST:
       return "'test'";
     case LANG_TOK_KW_TRUE:
       return "'true'";
     case LANG_TOK_KW_FALSE:
       return "'false'";
-    case LANG_TOK_KW_VOID:
-      return "'void'";
-    case LANG_TOK_KW_BOOL:
-      return "'bool'";
-    case LANG_TOK_KW_I8:
-      return "'i8'";
-    case LANG_TOK_KW_I16:
-      return "'i16'";
-    case LANG_TOK_KW_I32:
-      return "'i32'";
-    case LANG_TOK_KW_I64:
-      return "'i64'";
-    case LANG_TOK_KW_U8:
-      return "'u8'";
-    case LANG_TOK_KW_U16:
-      return "'u16'";
-    case LANG_TOK_KW_U32:
-      return "'u32'";
-    case LANG_TOK_KW_U64:
-      return "'u64'";
-    case LANG_TOK_KW_ISIZE:
-      return "'isize'";
-    case LANG_TOK_KW_USIZE:
-      return "'usize'";
-    case LANG_TOK_KW_F32:
-      return "'f32'";
-    case LANG_TOK_KW_F64:
-      return "'f64'";
-    case LANG_TOK_KW_STR:
-      return "'str'";
     case LANG_TOK_KW_VIEW:
       return "'view'";
     case LANG_TOK_KW_MUT:

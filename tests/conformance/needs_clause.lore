@@ -1,0 +1,14 @@
+// test: needs clause is contextual while `needs` remains usable as an identifier
+// expect: ok
+fn helper() needs { Clock, Fs } {
+  return;
+}
+
+fn main() -> i32 {
+  i32 needs = 3;
+  helper();
+  if needs != 3 {
+    return 1;
+  }
+  return 0;
+}

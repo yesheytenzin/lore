@@ -664,35 +664,8 @@ static int audit_tok_ident_eq(const char *src, size_t len,
   return memcmp(src + tok->offset, text, n) == 0;
 }
 
-static int audit_is_primitive_type(LangTokenKind k) {
-  switch (k) {
-    case LANG_TOK_KW_VOID:
-    case LANG_TOK_KW_BOOL:
-    case LANG_TOK_KW_I8:
-    case LANG_TOK_KW_I16:
-    case LANG_TOK_KW_I32:
-    case LANG_TOK_KW_I64:
-    case LANG_TOK_KW_U8:
-    case LANG_TOK_KW_U16:
-    case LANG_TOK_KW_U32:
-    case LANG_TOK_KW_U64:
-    case LANG_TOK_KW_ISIZE:
-    case LANG_TOK_KW_USIZE:
-    case LANG_TOK_KW_F32:
-    case LANG_TOK_KW_F64:
-    case LANG_TOK_KW_STR:
-    case LANG_TOK_KW_FN:
-      return 1;
-    default:
-      return 0;
-  }
-}
-
 static int audit_is_type_start(const LangToken *tok) {
-  if (tok->kind == LANG_TOK_IDENT) {
-    return 1;
-  }
-  return audit_is_primitive_type(tok->kind);
+  return tok->kind == LANG_TOK_IDENT || tok->kind == LANG_TOK_KW_FN;
 }
 
 static int audit_is_expr_end(const LangToken *tok) {
@@ -807,7 +780,7 @@ static int audit_raw_ptr_at(const char *src, size_t len,
     }
     return 0;
   }
-  if (audit_is_primitive_type(next->kind)) {
+  if (next->kind == LANG_TOK_KW_FN) {
     *out_is_mut = 0;
     *out_type_idx = i + 1u;
     return 1;
