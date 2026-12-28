@@ -209,11 +209,190 @@ def single_unit_live(tmp: pathlib.Path) -> None:
           f"{text.count('lore_fn_')} references")
 
 
+def large_function_handling(tmp: pathlib.Path) -> None:
+    """A single oversized function is isolated in its own unit; a tiny final
+    block does not merge into that isolated unit, splitting is deterministic,
+    and cache entries stay per unit."""
+    src = tmp / "large.lore"
+    lines = ["// large function unit handling", "i64 giant(i64 x) {"]
+    giant_line = len(lines) + 1
+    for k in range(80):
+        lines.append(
+            f"    if (x > {k + 3}) {{ x = x - {(k % 5) + 1}; }}"
+            f" else {{ x = x + {(k % 3) + 1}; }}")
+    lines.append("    return x;")
+    lines.append("}")
+    lines.append("i64 tiny(i64 x) {")
+    tiny_line = len(lines) + 1
+    for k in range(8):
+        lines.append(
+            f"    if (x > {k + 2}) {{ x = x - {(k % 2) + 1}; }}"
+            f" else {{ x = x + {(k % 3) + 2}; }}")
+    lines.append("    return x;")
+    lines.append("}")
+    lines += [
+        "i32 main() {",
+        "    print_i64(giant(tiny(7)));",
+        "    print_nl();",
+        "    return 0;",
+        "}",
+    ]
+    src.write_text("\n".join(lines) + "\n")
+    expected = run([LANG, "run", src]).stdout
+
+    cap = tmp / "large-units"
+    cap.mkdir()
+    log = tmp / "large-cc.log"
+    cc = tmp / "cc-large"
+    cc.write_text(
+        "#!/bin/sh\n"
+        'for a in "$@"; do case $a in unit_*.c|gen.c) echo "$a" >> '
+        f'"{log}"; cp "$a" "{cap}/$(basename "$a")";; esac; done\n'
+        f'exec {os.environ.get("CC", "cc")} "$@"\n')
+    cc.chmod(0o755)
+
+    def compiled() -> int:
+        n = len(log.read_text().splitlines()) if log.exists() else 0
+        log.unlink(missing_ok=True)
+        return n
+
+    env = {"LORE_C_UNIT_CODE": "200", "CC": str(cc),
+           "LORE_CACHE": str(tmp / "large-cache")}
+    log.unlink(missing_ok=True)
+    j2 = tmp / "large-j2"
+    r = run([LANG, "build", "-O2", "--no-cache", "-j", "2", src, "-o", j2],
+            env=env)
+    check("large/builds", r.returncode == 0, r.stderr)
+    if not j2.is_file():
+        return
+    check("large/output", run([j2]).stdout == expected)
+    total = compiled()
+    check("large/divided", total >= 2, f"{total} units")
+    giant_units = set()
+    tiny_units = set()
+    for path in cap.glob("*.c"):
+        text = path.read_text()
+        if f"#line {giant_line} " in text:
+            giant_units.add(path.name)
+        if f"#line {tiny_line} " in text:
+            tiny_units.add(path.name)
+    check("large/isolation-marker", bool(giant_units) and bool(tiny_units),
+          f"giant={sorted(giant_units)} tiny={sorted(tiny_units)}")
+    check("large/oversized-not-merged", not (giant_units & tiny_units),
+          f"shared {sorted(giant_units & tiny_units)}")
+
+    j1 = tmp / "large-j1"
+    j3 = tmp / "large-j3"
+    r1 = run([LANG, "build", "-O2", "--no-cache", "-j", "1", src, "-o", j1],
+             env=env)
+    r3 = run([LANG, "build", "-O2", "--no-cache", "-j", "3", src, "-o", j3],
+             env=env)
+    check("large/j1-j3-build", r1.returncode == 0 and r3.returncode == 0,
+          r1.stderr + r3.stderr)
+    if j1.is_file() and j3.is_file() and j2.is_file():
+        check("large/same-for-every-j",
+              j1.read_bytes() == j2.read_bytes() == j3.read_bytes())
+
+    cold = tmp / "large-cold"
+    log.unlink(missing_ok=True)
+    rcold = run([LANG, "build", "-O2", "-j", "2", src, "-o", cold], env=env)
+    check("large/cold-build", rcold.returncode == 0, rcold.stderr)
+    check("large/cold-compiles-all", compiled() == total, f"{total} units")
+    again = tmp / "large-again"
+    ra = run([LANG, "build", "-O2", "-j", "2", src, "-o", again], env=env)
+    check("large/cache-hit", ra.returncode == 0 and compiled() == 0, ra.stderr)
+    edited_src = tmp / "large-edit.lore"
+    text = src.read_text()
+    edited_src.write_text(text.replace("x = x - 1;", "x = x - 2;", 1))
+    edited = tmp / "large-edited"
+    re = run([LANG, "build", "-O2", "-j", "2", edited_src, "-o", edited],
+             env={**env, "LORE_CACHE": str(tmp / "large-cache-edit")})
+    # A cold build of the edited copy compiles all units once, then a warm
+    # build compiles none; changing one body recompiles exactly one unit.
+    check("large/edit-builds", re.returncode == 0, re.stderr)
+    log.unlink(missing_ok=True)
+    cache_dir = tmp / "large-cache"
+    # Touch only the giant body line in a single cached source build.
+    src.write_text(text.replace("x = x - 1;", "x = x - 2;", 1))
+    redit = run([LANG, "build", "-O2", "-j", "2", src, "-o", edited], env=env)
+    n = compiled()
+    check("large/edit-recompiles-one", redit.returncode == 0 and n == 1,
+          f"{n} of {total} units: {redit.stderr}")
+    src.write_text(text)
+
+
+def caught_throw_not_propagated(tmp: pathlib.Path) -> None:
+    src = tmp / "caught.lore"
+    src.write_text(
+        "i64 safe(i64 x) {\n"
+        "    try {\n"
+        "        if (x < 0) { throw Error::Code(1); }\n"
+        "        return x + 1;\n"
+        "    } catch (e) {\n"
+        "        match (e) {\n"
+        "            Error::Message(_m) => { return -1; }\n"
+        "            Error::Code(c) => { return c; }\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "i32 main() {\n"
+        "    print_i64(safe(4));\n"
+        "    print_nl();\n"
+        "    return 0;\n"
+        "}\n")
+    r = run([LANG, "build", "-O2", "--no-cache", "--emit=c", src])
+    check("caught/emit", r.returncode == 0, r.stderr)
+    # A function that catches its own throws does not make callers may_throw:
+    # the caller has no exception propagation branch after the call.
+    check("caught/caller-no-check", "if (rt_exc_pending()) goto" not in r.stdout,
+          r.stdout[:400])
+    out = tmp / "caught.bin"
+    rb = run([LANG, "build", "-O2", "--no-cache", src, "-o", out])
+    check("caught/builds", rb.returncode == 0, rb.stderr)
+    if out.is_file():
+        check("caught/output", run([out]).stdout == "5\n")
+
+
+def frame_pointer_refresh(tmp: pathlib.Path) -> None:
+    src = tmp / "migrate.lore"
+    src.write_text(
+        "i64 hop(i64 x) {\n"
+        "    try {\n"
+        "        thread_yield();\n"
+        "        if (x < 0) { throw Error::Code(1); }\n"
+        "        return x + 1;\n"
+        "    } catch (e) {\n"
+        "        match (e) {\n"
+        "            Error::Message(_m) => { return -1; }\n"
+        "            Error::Code(c) => { return c; }\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "i32 main() {\n"
+        "    print_i64(hop(4));\n"
+        "    print_nl();\n"
+        "    return 0;\n"
+        "}\n")
+    r = run([LANG, "build", "-O2", "--no-cache", "--emit=c", src])
+    check("refresh/emit", r.returncode == 0, r.stderr)
+    check("refresh/after-yield",
+          "rt_thread_yield();\n    lore_loc = rt_frame_current();" in r.stdout,
+          r.stdout[:600])
+    out = tmp / "migrate.bin"
+    rb = run([LANG, "build", "-O2", "--no-cache", src, "-o", out])
+    check("refresh/builds", rb.returncode == 0, rb.stderr)
+    if out.is_file():
+        check("refresh/output", run([out]).stdout == "5\n")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="lore-cunits-") as td:
         tmp = pathlib.Path(td)
         package_builds(tmp)
         single_unit_live(tmp)
+        large_function_handling(tmp)
+        caught_throw_not_propagated(tmp)
+        frame_pointer_refresh(tmp)
         same_behaviour(tmp)
     print(f"cunits: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1

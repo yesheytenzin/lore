@@ -118,14 +118,27 @@ atomically install it; misses compile and store atomically. C builds emit
 only live functions reachable from entry points, exports, and initializers
 (`mark_live_functions`). Large programs are divided into units of neighbouring
 live functions (`build_size_split_plan`), with oversized functions isolated and
-at most 64 units; each unit declares only the names its own text mentions and
-units are compiled largest-first by up to `-j` child processes (default the
-number of processors, at most 16). Each unit object has its own cache entry,
-keyed by its C text. `LORE_C_UNIT_CODE=<instructions>` lowers the unit size
-for tests. Within a
+at most 64 units; a small final block is never merged back into an isolated
+oversized unit, so a huge routine stays in its own compile unit. Each unit
+declares only the names its own text mentions and units are compiled
+largest-first by up to `-j` child processes (default the number of processors,
+at most 16). Each unit object has its own cache entry, keyed by its C text.
+`LORE_C_UNIT_CODE=<instructions>` lowers the unit size for tests. Within a
 function, pure operations become typed C expressions and calls, traps and
 memory effects become statements with single-assignment temporaries, in bytecode
-order. Runtime
+order. `try` body throws and throwing calls are caught locally and do not mark
+the enclosing function `may_throw` or emit exception-propagation checks in its
+callers; only the catch body propagates. Functions with exception frames cache
+the current `RtTrapFrame *` after `rt_frame_enter` and update `line`/`col`
+directly instead of inlining `rt_set_loc` at every potentially trapping
+instruction, which cuts generated C size and frame-tracking runtime overhead.
+The cached pointer is refreshed through `rt_frame_current()` after any
+operation that can park a stackful task (channel/mutex/atomic waits, joins,
+timers, yields, select/scope exits, and indirect/suspending calls), because a
+migrated task resumes with another worker thread's TLS frame stack. The C
+prologue declares the empty-buffer sentinel only when a unit's text
+actually mentions `lore_buf_zero`; the name scan uses the full
+`lore_buf_zero` length. Runtime
 `[runtime/rt.c]` implements traps, printing, allocation/string/buffer
 primitives, threads/channels/mutex/atomics, threaded exception state and throw-site frame snapshots (`rt_exception`/`rt_exc_*`/`rt_exc_frames`, `rt_thread_*` exception transfer for join/await/scope/detached `R0015`), generic payload/select/scope/task/wait/wake runtime entry points, tracked closure-environment/box allocation, float/add IEEE helpers, and trap frames (ABI version 7). Exception frame tracking is per function that can
 throw/propagate (`throw`/`exc_check`); assert traps are inline; select wakeup

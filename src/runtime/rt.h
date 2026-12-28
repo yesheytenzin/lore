@@ -224,6 +224,21 @@ LORE_RT_TLS_INLINE void rt_set_loc(uint32_t line, uint32_t col) {
     }
 }
 
+/* Current function's trap frame, for generated code that caches the pointer
+ * across straight-line operations and refreshes it around suspending calls
+ * (a stackful task may resume on another worker thread with a different TLS
+ * frame stack). On AArch64 a call, rather than an inlined TLS load, reloads
+ * the thread pointer after task migration. */
+#if defined(__aarch64__) && defined(__GNUC__)
+static __attribute__((noinline, unused)) RtTrapFrame *rt_frame_current(void) {
+    return &rt_frames[rt_call_depth - 1u];
+}
+#else
+static inline RtTrapFrame *rt_frame_current(void) {
+    return &rt_frames[rt_call_depth - 1u];
+}
+#endif
+
 /* Out-of-line wrappers for the direct machine-code backend, whose emitted
  * code cannot inline the header helpers above. Additive ABI surface. */
 void rt_native_frame_enter(const char *func, const char *file);

@@ -2040,10 +2040,12 @@ situations that unwind to an enclosing lexical `try`:
   the conservative union of moves on both paths (a value moved on either path
   is considered moved afterward). `try` is prohibited in destructor bodies
   (`E0369`) and deferred bodies (`E0357`).
-* **Cleanup-free failures.** Functions that contain a `throw` (directly or
-  via a call chain) are `may_throw`. A `defer` body or destructor body MUST
-  NOT call a `may_throw` function (`E0369` at the callee); this keeps unwind
-  cleanup itself total/non-throwing. Contract clauses already reject calls.
+* **Cleanup-free failures.** Functions that can propagate a `throw` (directly
+  or via a call chain) are `may_throw`; a `throw` or throwing call caught by an
+  enclosing `try`/`catch` in the same function does not make that function
+  `may_throw` (the catch body's throws and calls still propagate). A `defer`
+  body or destructor body MUST NOT call a `may_throw` function (`E0369` at the
+  callee); this keeps unwind cleanup itself total/non-throwing. Contract clauses already reject calls.
 * **Borrow/move interaction.** `Error` carries only Copy payloads; throwing
   discards the moved `Error` value into pending exception state without
   invoking a destructor. All ordinary locals/parameters with drop-managed

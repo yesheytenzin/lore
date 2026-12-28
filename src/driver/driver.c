@@ -3080,7 +3080,12 @@ static bool build_size_split_plan(const BcModule *mod, const CompileResult *c,
         size_t last = (size_t)unit_count - 1u;
         size_t count = 0;
         bool oversized = false;
+        bool prev_oversized = false;
         for (i = 0; i < mod->nfuncs; i++) {
+            if (live[i] && owner[i] == (uint32_t)(last - 1u) &&
+                mod->funcs[i].code_len > limit) {
+                prev_oversized = true;
+            }
             if (live[i] && owner[i] == (uint32_t)last) {
                 count++;
                 if (mod->funcs[i].code_len > limit) {
@@ -3088,7 +3093,7 @@ static bool build_size_split_plan(const BcModule *mod, const CompileResult *c,
                 }
             }
         }
-        if (!oversized && count < block) {
+        if (!oversized && !prev_oversized && count < block) {
             for (i = 0; i < mod->nfuncs; i++) {
                 if (live[i] && owner[i] == (uint32_t)last) {
                     owner[i] = (uint32_t)(last - 1u);

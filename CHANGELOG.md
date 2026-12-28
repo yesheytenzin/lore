@@ -5,6 +5,7 @@ All notable changes to Lore are documented here. Versions use
 
 ### Changed
 
+<<<<<<< HEAD
 - Fixed Lore-rename regressions in tooling: default build output now strips
   the full `.lore` extension, split-C units again detect `lore_buf_zero`,
   `lore test --docs` collects ```` ```lore ```` blocks, LSP diagnostics emit
@@ -55,6 +56,25 @@ All notable changes to Lore are documented here. Versions use
   paths deeper than 64 segments keep their protected prefix). Reference-store
   checks use the same path overlap, allowing updates to provably unobserved
   indices while keeping observed references sound.
+=======
+- C compile time is lower across the real-world programs. Exception-effect
+  analysis now treats throws and throwing calls in a `try` body as caught
+  locally, so only the catch body contributes to `may_throw`; callers no longer
+  emit duplicated unwind cleanup and propagation checks for functions that
+  catch their own throws (removing ~53 KB of C from `query`'s main routine and
+  allowing `defer`/destructor calls to such functions). Functions with
+  exception frames cache the `RtTrapFrame *` after `rt_frame_enter` and update
+  `line`/`col` directly instead of inlining `rt_set_loc` at every trapping
+  instruction; the cached pointer is refreshed through `rt_frame_current()`
+  after suspending calls so stackful tasks that migrate workers keep updating
+  the current thread's frame stack. Oversized functions stay isolated in their
+  own split-C unit instead of merging with a small final block. `lore-c`
+  compile-time geometric mean fell from 1.72x C to 1.62x C, `query` from
+  0.525 s (1.6x C) to 0.342 s (1.1x C), `script` from 0.485 s to 0.356 s, and
+  `logs` from 0.435 s to 0.290 s; `script` runtime also fell from 1.21 s to
+  0.99 s CPU. Added large-function isolation, per-unit cache, caught-exception
+  effect, and frame-pointer refresh tests in `tests/tools/run_c_units_tests.py`.
+>>>>>>> afcf426 (Improve C compile time: caught exception effects, frame loc caching, split units)
 - Nested field assignment and compound update (`o.i.x = v`, `o.i.x += v`,
   including chains through locals, `&mut` references, and globals) now resolve
   the place once and write back through a hidden mutable reference to the final
@@ -321,6 +341,11 @@ All notable changes to Lore are documented here. Versions use
 
 ### Fixed
 
+- Leftover hard-coded name lengths from the Lore rename no longer truncate
+  internal `__lore_init`/`__lore_fini`/`__lore_drop`/`__lore_retain` names or
+  omit `lore_buf_zero` from split C units, restoring golden IR output and
+  making split `logs`/`script` builds compile. The `str_starts_with` example
+  and conformance expectation now use the matching prefix `lo`.
 - Reference interpreter trap and exception backtraces now display source
   function names for private-namespace-mangled functions instead of internal
   `$pN` keys (matching compiler frame reports), and trial typechecks during

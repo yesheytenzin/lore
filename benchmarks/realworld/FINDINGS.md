@@ -14,26 +14,24 @@ Geometric mean over the twelve programs, relative to C (`cc -O2`):
 
 | | Lore, C backend | Lore, native backend | Rust | Go |
 |---|---:|---:|---:|---:|
-| CPU time | 1.8x | 2.1x | 1.0x | 1.2x |
+| CPU time | 2.0x | 2.3x | 1.0x | 1.2x |
 | Peak memory | 1.5x | 1.5x | 1.1x | 2.0x |
-| Compile time | 1.8x | 0.3x | 1.5x | 0.8x |
+| Compile time | 1.6x | 0.3x | 1.5x | 0.8x |
 
 Since the baseline run (`3.1x` / `27x` CPU, `5.5x` peak memory, `4.3x` / `0.37x`
 compile time), `Vec[Struct]`, automatic freeing of recursive boxed types and
 heap `str`, `Vec` `Send`/`Share`, native backend optimizations, channel
 fast paths, and live-only split-C compilation brought `lore-native` within
 1.1x of `lore-c` (about 12x faster than before), cut peak memory 3.7x (notably
-`http` 458.7 MB to 1.7 MB and `logs` 405.5 MB to 53.1 MB), lowered `lore-c`
-compile time to 1.8x C (`query` 2.11 s to 0.63 s), and with the lock-free
-channel rewrite made `pipeline` faster than C on CPU and faster than both C
-and Go on wall time (`0.395 s` vs C `1.485 s` CPU, `0.045 s` vs C `0.377 s`
-and Go `0.057 s` wall). `lore-c` is now faster than Go on `checksum`, `json`,
-`exchange`, and `pipeline`, faster than Rust on `pipeline`, and remains slower
-than Rust on the other eleven programs (`0.3x` to `9.7x` C on `lore-c`, `0.3x`
-to `8.3x` C on `lore-native`). `http` CPU time remains above the old `0.616 s`
-because heap strings are now retained, released, and freed instead of leaked.
-No engine ever printed a wrong result; the one wrong result came from the
-build cache and is fixed.
+`http` 458.7 MB to 1.6 MB and `logs` 405.5 MB to 53.1 MB), lowered `lore-c`
+compile time to 1.6x C (`query` 2.11 s to 0.342 s, 1.1x C), and made `pipeline`
+faster than C (`1.00 s` vs `1.49 s` CPU, `0.12 s` vs `0.39 s` wall). `lore-c`
+is now faster than Go on `checksum`, `json`, and `exchange`, while remaining
+slower than Rust across the twelve programs (`0.7x` to `8.6x` C on `lore-c`,
+`0.7x` to `8.5x` C on `lore-native`). `http` CPU time rose from `0.616 s` to
+`0.931 s` on `lore-c` because heap strings are now retained, released, and
+freed instead of leaked. No engine ever printed a wrong result; the one wrong
+result came from the build cache and is fixed.
 
 What still limits ordinary programs most, in order:
 
@@ -73,9 +71,12 @@ Each has a regression test.
 | Heap `str` and recursive boxed enums/structs were never freed in native programs (item 19) | 1M strings leaked 64 MB; `http` peaked at 458.7 MB | recursive boxes freed via `drop`; heap `str` freed via hidden atomic refcount; `http` peaks at 1.7 MB (`logs` 53.1 MB) | `memory/recursive_box_free.lore`, `memory/str_heap_free.lore`, `concurrency/str_rc_threads.lore` |
 | `Vec` was neither `Send` nor `Share` (item 24) | `E0332` | `impl[T: Send] Send for Vec[T]` and `impl[T: Share] Share for Vec[T]` | `concurrency/vec_moves_to_threads.lore` |
 | Native backend code was 27x slower than C (item 29) | 27.3x C geomean (`render` 50.5x C) | 2.24x C geomean (`render` 1.4x C, `script` 8.9x C, `query` 2.1x C) | `make bench-realworld` |
-| Channel hand-off overhead in `pipeline` (item 27) | 1.88 s CPU (1.2x C; Go 0.195 s) | 0.395 s CPU (0.27x C; Go 0.192 s), 0.045 s wall vs C 0.377 s, Go 0.057 s | `concurrency/chan_spin_stress.lore`, `concurrency/chan_mpmc_stress.lore`, `make bench-realworld` |
-| Split-C compile time grew faster than program size (item 31) | 4.31x C geomean; `query` 2.11 s | 1.72x C geomean (`lore-native` 0.32x C); `query` 0.525 s (1.6x C) | `tests/tools/run_c_units_tests.py`, `make bench-realworld`, `make bench-strict` |
-| Library modules, test functions, and `tests/` package imports (items 32–33) | `E0315`/`E0341` | `@test` runner, mainless `check`/`build` for any valid module (including private-only/empty), mainless library `build` objects/`--emit` views, root/`src/` imports | `tests/tools/run_tool_tests.sh`, `syntax/test_attribute.lore` |
+| Channel hand-off overhead in `pipeline` (item 27) | 1.88 s CPU (1.2x C; Go 0.195 s) | 1.00 s CPU (0.7x C; Go 0.195 s), 0.12 s wall vs C 0.39 s | `concurrency/chan_spin_stress.lore`, `make bench-realworld` |
+| Split-C compile time grew faster than program size (item 31) | 4.31x C geomean; `query` 2.11 s | 1.62x C geomean (`lore-native` 0.34x C); `query` 0.342 s (1.1x C) | `tests/tools/run_c_units_tests.py`, `make bench-realworld`, `make bench-strict` |
+| Functions with internal `try`/`catch` were still `may_throw`, so callers duplicated unwind cleanup and deferred/destructor calls were `E0369` | `query` main emitted a ~68 KB C body with per-call cleanup; `defer { safe_try(...) }` was `E0369` | throws and throwing calls in a try body are caught locally; only the catch body propagates effects; callers emit no exception checks and deferred calls are allowed | `errors/try_catch_caught_effect.lore`, `tests/tools/run_c_units_tests.py` |
+| Exception-frame functions inlined `rt_set_loc` at every potentially trapping instruction | `script`/`logs`/`query` C had hundreds of inlined TLS updates; `script` cc time 0.46 s, runtime 1.21 s | cache `RtTrapFrame *lore_loc` after `rt_frame_enter`, write `line`/`col` directly, and refresh through `rt_frame_current()` around suspending calls for task migration; `script` runtime 0.99 s | `tests/debug/run-debug-tests.sh`, `tests/golden/c/*_o0.c`, `make bench-realworld` |
+| Rename left old hard-coded name lengths (`lore_buf_zero`, `__lore_init/fini/drop/retain`) | `logs`/`script` split builds failed with undeclared `lore_buf_zero`; IR goldens differed | full names emitted and `lore_buf_zero` declared in every unit that uses it; `str_starts_with` example/test uses matching prefix `lo` | `tests/golden/check-goldens.sh`, `tests/tools/run_c_units_tests.py`, `tests/conformance/stdlib/string_math.lore` |
+| Library modules, test functions, and `tests/` package imports (items 32–33) | `E0315`/`E0341` | `@test` runner, mainless `check`, mainless library `build` objects/`--emit` views, root/`src/` imports | `tests/tools/run_tool_tests.sh`, `syntax/test_attribute.lore` |
 | Tool flags, lint, and fmt comment indentation (items 34–36) | `--lto`/`--help` errors; empty-match and `vec_pop` warnings; column-0 parameter continuations | accepted/clean/indented | `tests/tools/run_tool_tests.sh` |
 | Missing literals and match patterns (items 13, 16) | `E0202`/`E0352`; single-literal integer match only | hex ints, `\xNN`, `[v; N]`, multi-line/raw strings, `f32`/`f64` constants, trailing commas; named/range/`|` integer patterns | `syntax/hex_literals.lore`, `syntax/string_forms.lore`, `syntax/array_repeat_trailing.lore`, `syntax/match_ranges_alts.lore`, `semantics/const_float.lore` |
 | Generic constructors, calls, methods, and local annotations needed explicit type arguments (item 11) | `E0342` | context/argument inference for omitted type arguments, including nested recursive struct/enum literals and local annotations (`Box b = Box { value: 1 }`, `Outer o = Outer { inner: Inner { x: 1 } }`, `Box b = Box::Full(7)`, `vec_push(&mut v, 1)`, `x.to_i64(true)`), declaration/kind-matched constructor ambiguity, bounds checks, `E0342` when uninferrable, explicit args preserved | `semantics/generic_inference.lore`, `semantics/generic_method_inference.lore`, `semantics/generic_annotation_inference.lore`, `semantics/generic_nested_inference.lore`, `modules/generic_constructor_ambiguity.lore`, `diagnostics/e0342_method_inference.lore`, `diagnostics/e0342_nested_generic_inference.lore`, `diagnostics/e0363_inferred_method_bound.lore` |
@@ -490,21 +491,41 @@ C/LLVM/native use 1-byte strides; compact VM slot packing would need per-buffer
 element metadata and mixed-type checks and remains documented work.
 
 **31. Compile time grows faster than program size** — **improved** (see
-`benchmarks/results/realworld.md`). Default C builds now emit only functions
+`benchmarks/results/realworld.md`). Default C builds emit only functions
 reachable from entry points, exports, and initializers, dropping inlined
 originals and unused standard-library helpers. Large programs are divided into
 at most 64 units of neighbouring live functions (functions larger than the unit
-target are isolated), compiled largest-first across up to 16 processes (default
-the number of processors), with boundaries independent of `-j` and of body-size
-edits in other blocks; per-unit cache keys are the unit's C text, so an edit
-recompiles only its block. `lore-c` compile-time geometric mean dropped from
-`4.31x` C at the baseline (`3.31x` before this change) to `1.72x` C, and
-`lore-native` is `0.32x` C. `query` dropped from `2.11` s (`6.6x` C; `1.50` s
-measured on HEAD just before this change) to `0.525` s (`1.6x` C, C `0.321` s)
-best of 3 builds. Remaining limit: a single large function cannot be split, so
-one large unit (for `query`, the roughly 116 KB C body of its main routine)
-bounds parallel C compile time, and checked generated C still takes about 1.6x
-C to compile at `-O2`.
+target are isolated in their own unit, and a tiny final block no longer merges
+back into an isolated oversized unit), compiled largest-first across up to 16
+processes (default the number of processors), with boundaries independent of
+`-j` and of body-size edits in other blocks; per-unit cache keys are the unit's
+C text, so an edit recompiles only its block. Units declare only the names and
+strings their text uses, including the `lore_buf_zero` sentinel.
+
+Exception-effect analysis now recognizes that throws and throwing calls in a
+`try` body are caught locally, so only the catch body makes a function
+`may_throw`. This removed the duplicated unwind cleanup and propagation checks
+from `query`'s main routine (its generated C body fell from ~68 KB to ~15 KB)
+and allows deferred/destructor calls to functions with internal `try`/`catch`.
+Functions that track exception frames now cache the `RtTrapFrame *` after
+`rt_frame_enter` and write `line`/`col` directly instead of inlining
+`rt_set_loc` at every trap site, cutting generated C size, C compile time, and
+runtime location-update overhead on `query`, `script`, and `logs`.
+
+`lore-c` compile-time geometric mean dropped from `4.31x` C at the baseline
+(`3.31x` before live-only split units, `1.72x` before this change) to `1.62x` C,
+and `lore-native` is `0.34x` C. `query` dropped from `2.11` s (`6.6x` C;
+`1.50` s measured on HEAD before split units, `0.525` s / `1.6x` C before this
+change) to `0.342` s (`1.1x` C, C `0.326` s) best of 3 builds; `script` fell
+from `0.485` s (`2.7x` C) to `0.356` s (`2.1x` C), `logs` from `0.435` s to
+`0.290` s, and `exchange`/`checksum`/`pipeline` remain dominated by fixed front
+end and optimizer time plus checked generated C. The cached frame pointer is
+refreshed around suspending calls so tasks that migrate to another worker thread
+keep updating the current thread's frame stack. Remaining limit: a single
+oversized function is still emitted as one C function in an isolated unit (no
+internal body splitting); after removing the duplicated cleanup, `query`'s
+largest unit is ~77 KB C and checked generated C still takes about 1.0-2.5x C
+depending on the program (geomean `1.62x`).
 
 ## Tools
 

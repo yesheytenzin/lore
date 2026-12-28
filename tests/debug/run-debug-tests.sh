@@ -53,14 +53,14 @@ then pass timing-json; else fail timing-json; fi
 # 2. Timings never alter emitted artifacts.
 "$LORE_BIN" build --emit=c --trap-frames "$TMP/dbg.lore" > "$TMP/c1" 2>/dev/null
 "$LORE_BIN" build --emit=c --trap-frames "$TMP/dbg.lore" -v > "$TMP/c2" 2> "$TMP/vc.err"
-if cmp -s "$TMP/c1" "$TMP/c2" && grep -q '#line' "$TMP/c1" && grep -q 'rt_set_loc' "$TMP/c1"; then
+if cmp -s "$TMP/c1" "$TMP/c2" && grep -q '#line' "$TMP/c1" && grep -q 'lore_loc->line' "$TMP/c1"; then
     pass emit-line-directives
 else
     fail emit-line-directives
 fi
 # Optimized default omits frame-store calls for runtime speed.
 "$LORE_BIN" build --emit=c -O2 "$TMP/dbg.lore" > "$TMP/cfast" 2>/dev/null
-if grep -q '#line' "$TMP/cfast" && ! grep -q 'rt_set_loc' "$TMP/cfast" && ! grep -q 'rt_frame_enter' "$TMP/cfast"; then
+if grep -q '#line' "$TMP/cfast" && ! grep -q 'lore_loc->line' "$TMP/cfast" && ! grep -q 'rt_frame_enter' "$TMP/cfast"; then
     pass emit-fast-no-frames
 else
     fail emit-fast-no-frames

@@ -9426,12 +9426,15 @@ class Sema:
                     "E0369", st.kw_tok,
                     detail="try is not allowed in a destructor or defer body")
                 return False, False
-            ok, s1 = self.scan_stmt_effect(st.body, in_cleanup, collect)
+            # Throws and throwing calls in the try body are caught locally;
+            # only the catch body can propagate an exception out of the
+            # statement. Still scan the try body for diagnostics.
+            ok, _s1 = self.scan_stmt_effect(st.body, in_cleanup, collect)
             if not ok:
-                return False, s1
+                return False, False
             ok, s2 = self.scan_stmt_effect(st.catch_body, in_cleanup,
                                            collect)
-            return ok, s1 or s2
+            return ok, s2
         return True, False
 
     def exception_effect_pass(self):

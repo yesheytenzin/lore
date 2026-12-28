@@ -1562,12 +1562,12 @@ status = "accepted"
 
 [[feature]]
 id = "backend.native_aot"
-summary = "Verified IR/bytecode v9, deterministic C11 emission with aggregate/array access fusion, default cc -O2/-O3 native build, librt linking, --emit=c|ir|header|proof|cfg, --link"
+summary = "Verified IR/bytecode v9, deterministic C11 emission with aggregate/array access fusion and live-only split compilation units, default cc -O2/-O3 native build, librt linking, --emit=c|ir|header|proof|cfg, --link"
 spec = ["12.1", "12.2", "12.4"]
 grammar_rules = []
 tests = []
 status = "accepted"
-note = "Covered by tests/golden/{ir,c} snapshots (including aggregate_array_access), tests/ffi/run-ffi-tests.sh, host unit tests, and the --native conformance differential runner, not a direct language conformance file."
+note = "Covered by tests/golden/{ir,c} snapshots (including aggregate_array_access), tests/ffi/run-ffi-tests.sh, host unit tests, and the --native conformance differential runner, not a direct language conformance file. Default builds emit only reachable functions, split large programs into deterministic per-unit-cached C units with oversized functions isolated, and cache the trap-frame pointer for direct location stores; tests/tools/run_c_units_tests.py covers large-function isolation, per-unit cache reuse, deterministic -j output, and caught-exception effect precision."
 
 [[feature]]
 id = "backend.native_machine"
@@ -2265,9 +2265,9 @@ id = "errors.exceptions"
 summary = "Typed catchable exceptions: prelude Error{Message(str),Code(i64)}, throw expr;, try { ... } catch (e) { ... }, cross-function and cross-thread propagation with pending-exception state and structured throw-site backtraces, lexical cleanup ordering (drop/defer/return/?), cleanup may not throw, traps uncatchable, uncaught boundary trap R0015"
 spec = ["03.22", "04.23", "05.17", "05.18", "02.18", "07.9", "08.2"]
 grammar_rules = ["throw_stmt", "try_stmt"]
-tests = ["tests/conformance/errors/throw_try.lore", "tests/conformance/errors/trap_uncaught_exception.lore", "tests/conformance/errors/trap_uncaught_exception_thread.lore", "tests/conformance/errors/throw_skips_ensures.lore", "tests/conformance/errors/trap_not_catchable.lore", "tests/conformance/errors/throw_try_thread.lore", "tests/conformance/errors/throw_return_in_try.lore", "tests/conformance/errors/throw_frame_scope.lore", "tests/conformance/optimizer/throw_try_optimizer.lore"]
+tests = ["tests/conformance/errors/throw_try.lore", "tests/conformance/errors/try_catch_caught_effect.lore", "tests/conformance/errors/trap_uncaught_exception.lore", "tests/conformance/errors/trap_uncaught_exception_thread.lore", "tests/conformance/errors/throw_skips_ensures.lore", "tests/conformance/errors/trap_not_catchable.lore", "tests/conformance/errors/throw_try_thread.lore", "tests/conformance/errors/throw_return_in_try.lore", "tests/conformance/errors/throw_frame_scope.lore", "tests/conformance/optimizer/throw_try_optimizer.lore"]
 status = "accepted"
-note = "Also covered by diagnostics E0357/E0369 tests, formatter round-trip, LSP hover/definition/completion, tree-sitter grammar/queries/corpus (grammar/tree-sitter/test/corpus/errors_fn.txt), grammar/tools corpus checks, and VM/native/reference parity; cross-thread join/await/scope propagation and structured R0015 backtraces are covered by errors.cross_thread_exceptions and errors.exception_backtraces."
+note = "Also covered by diagnostics E0357/E0369 tests, formatter round-trip, LSP hover/definition/completion, tree-sitter grammar/queries/corpus (grammar/tree-sitter/test/corpus/errors_fn.txt), grammar/tools corpus checks, and VM/native/reference parity; cross-thread join/await/scope propagation and structured R0015 backtraces are covered by errors.cross_thread_exceptions and errors.exception_backtraces. Throws and calls caught by an enclosing try/catch in the same function do not make that function may_throw; only the catch body propagates effects (try_catch_caught_effect.lore)."
 
 [[feature]]
 id = "memory.drop_raii"

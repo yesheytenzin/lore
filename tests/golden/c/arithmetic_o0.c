@@ -83,54 +83,56 @@ static void lore_fn_26(lore_ty_16 lore_l0);
 
 static int32_t lore_fn_0(void) {
     rt_frame_enter("main", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     int32_t lore_l0 = 0;
     int32_t lore_l1 = 0;
     uint32_t lore_l2 = 0u;
 #line 7 "examples/tour/arithmetic.lore"
-    rt_set_loc(7, 21);
+    lore_loc->line = 7u; lore_loc->col = 21u;
     {
     int32_t lore_t0 = rt_mul_i32(2, 3);
-    rt_set_loc(7, 17);
+    lore_loc->line = 7u; lore_loc->col = 17u;
     int32_t lore_t1 = rt_add_i32(1, lore_t0);
-    rt_set_loc(7, 5);
+    lore_loc->line = 7u; lore_loc->col = 5u;
     rt_print_i32(lore_t1);
     }
 #line 8 "examples/tour/arithmetic.lore"
-    rt_set_loc(8, 5);
+    lore_loc->line = 8u; lore_loc->col = 5u;
     rt_print_nl();
 #line 9 "examples/tour/arithmetic.lore"
     lore_l0 = 7;
 #line 10 "examples/tour/arithmetic.lore"
     lore_l1 = 2;
 #line 11 "examples/tour/arithmetic.lore"
-    rt_set_loc(11, 17);
+    lore_loc->line = 11u; lore_loc->col = 17u;
     {
     int32_t lore_t2 = rt_div_i32(lore_l0, lore_l1);
-    rt_set_loc(11, 5);
+    lore_loc->line = 11u; lore_loc->col = 5u;
     rt_print_i32(lore_t2);
     }
 #line 12 "examples/tour/arithmetic.lore"
-    rt_set_loc(12, 5);
+    lore_loc->line = 12u; lore_loc->col = 5u;
     rt_print_nl();
 #line 13 "examples/tour/arithmetic.lore"
-    rt_set_loc(13, 18);
+    lore_loc->line = 13u; lore_loc->col = 18u;
     {
     int32_t lore_t3 = rt_div_i32((-7), lore_l1);
-    rt_set_loc(13, 5);
+    lore_loc->line = 13u; lore_loc->col = 5u;
     rt_print_i32(lore_t3);
     }
 #line 14 "examples/tour/arithmetic.lore"
-    rt_set_loc(14, 5);
+    lore_loc->line = 14u; lore_loc->col = 5u;
     rt_print_nl();
 #line 15 "examples/tour/arithmetic.lore"
     lore_l2 = UINT32_C(0);
 #line 16 "examples/tour/arithmetic.lore"
     lore_l2 = (lore_l2 - UINT32_C(1));
 #line 17 "examples/tour/arithmetic.lore"
-    rt_set_loc(17, 5);
+    lore_loc->line = 17u; lore_loc->col = 5u;
     rt_print_u32(lore_l2);
 #line 18 "examples/tour/arithmetic.lore"
-    rt_set_loc(18, 5);
+    lore_loc->line = 18u; lore_loc->col = 5u;
     rt_print_nl();
 #line 19 "examples/tour/arithmetic.lore"
     { rt_frame_leave(); return 0; }
@@ -138,156 +140,208 @@ static int32_t lore_fn_0(void) {
 
 static void lore_fn_1(void) {
     rt_frame_enter("option_is_some", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_2(void) {
     rt_frame_enter("option_is_none", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_3(void) {
     rt_frame_enter("option_unwrap_or", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_4(void) {
     rt_frame_enter("result_is_ok", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_5(void) {
     rt_frame_enter("result_is_err", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_6(void) {
     rt_frame_enter("result_unwrap_or", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_7(void) {
     rt_frame_enter("option_map", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_8(void) {
     rt_frame_enter("option_and_then", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_9(void) {
     rt_frame_enter("option_or_else", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_10(void) {
     rt_frame_enter("option_unwrap_or_else", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_11(void) {
     rt_frame_enter("option_ok_or", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_12(void) {
     rt_frame_enter("option_ok_or_else", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_13(void) {
     rt_frame_enter("result_map", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_14(void) {
     rt_frame_enter("result_map_err", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_15(void) {
     rt_frame_enter("result_and_then", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_16(void) {
     rt_frame_enter("result_or_else", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_17(void) {
     rt_frame_enter("result_unwrap_or_else", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_18(void) {
     rt_frame_enter("result_ok", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_19(void) {
     rt_frame_enter("result_err", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_20(void) {
     rt_frame_enter("option_is_some_ref", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_21(void) {
     rt_frame_enter("option_is_none_ref", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_22(void) {
     rt_frame_enter("option_unwrap_or_ref", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_23(void) {
     rt_frame_enter("result_is_ok_ref", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_24(void) {
     rt_frame_enter("result_is_err_ref", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_25(void) {
     rt_frame_enter("result_unwrap_or_ref", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_26(lore_ty_16 lore_l0) {
     rt_frame_enter("__lore_drop", "examples/tour/arithmetic.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
 #line 53 "examples/tour/arithmetic.lore"
     if (!(lore_l0.tag == UINT32_C(0))) goto L9;
     rt_str_release_fast(lore_l0.u.v0.f0.ptr, lore_l0.u.v0.f0.len);

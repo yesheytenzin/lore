@@ -86,10 +86,12 @@ static void lore_fn_27(lore_ty_16 lore_l0);
 
 static int64_t lore_fn_0(int64_t lore_l0, int64_t lore_l1) {
     rt_frame_enter("bounded_inc", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
 #line 2 "tests/golden/inputs/optimizer_checks.lore"
     if (!(lore_l0 < lore_l1)) goto L8;
 #line 3 "tests/golden/inputs/optimizer_checks.lore"
-    rt_set_loc(3, 20);
+    lore_loc->line = 3u; lore_loc->col = 20u;
     {
     int64_t lore_t0 = rt_add_i64(lore_l0, INT64_C(1));
     { rt_frame_leave(); return lore_t0; }
@@ -101,6 +103,8 @@ L8: ;
 
 static int32_t lore_fn_1(void) {
     rt_frame_enter("main", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     lore_ty_17 lore_l0 = {0};
     int64_t lore_l1 = INT64_C(0);
 #line 8 "tests/golden/inputs/optimizer_checks.lore"
@@ -108,15 +112,15 @@ static int32_t lore_fn_1(void) {
 #line 9 "tests/golden/inputs/optimizer_checks.lore"
     lore_l1 = INT64_C(2);
 #line 10 "tests/golden/inputs/optimizer_checks.lore"
-    rt_set_loc(10, 28);
+    lore_loc->line = 10u; lore_loc->col = 28u;
     if ((uint64_t)lore_l1 >= 4u) rt_trap(RT_TRAP_R0010);
-    rt_set_loc(10, 15);
+    lore_loc->line = 10u; lore_loc->col = 15u;
     {
     int64_t lore_t0 = lore_fn_0(((int64_t)lore_l0.d[lore_l1]), INT64_C(9));
-    rt_set_loc(10, 5);
+    lore_loc->line = 10u; lore_loc->col = 5u;
     rt_print_i64(lore_t0);
     }
-    rt_set_loc(10, 45);
+    lore_loc->line = 10u; lore_loc->col = 45u;
     rt_print_nl();
 #line 11 "tests/golden/inputs/optimizer_checks.lore"
     { rt_frame_leave(); return 0; }
@@ -124,156 +128,208 @@ static int32_t lore_fn_1(void) {
 
 static void lore_fn_2(void) {
     rt_frame_enter("option_is_some", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_3(void) {
     rt_frame_enter("option_is_none", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_4(void) {
     rt_frame_enter("option_unwrap_or", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_5(void) {
     rt_frame_enter("result_is_ok", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_6(void) {
     rt_frame_enter("result_is_err", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_7(void) {
     rt_frame_enter("result_unwrap_or", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_8(void) {
     rt_frame_enter("option_map", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_9(void) {
     rt_frame_enter("option_and_then", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_10(void) {
     rt_frame_enter("option_or_else", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_11(void) {
     rt_frame_enter("option_unwrap_or_else", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_12(void) {
     rt_frame_enter("option_ok_or", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_13(void) {
     rt_frame_enter("option_ok_or_else", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_14(void) {
     rt_frame_enter("result_map", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_15(void) {
     rt_frame_enter("result_map_err", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_16(void) {
     rt_frame_enter("result_and_then", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_17(void) {
     rt_frame_enter("result_or_else", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_18(void) {
     rt_frame_enter("result_unwrap_or_else", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_19(void) {
     rt_frame_enter("result_ok", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_20(void) {
     rt_frame_enter("result_err", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_21(void) {
     rt_frame_enter("option_is_some_ref", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_22(void) {
     rt_frame_enter("option_is_none_ref", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_23(void) {
     rt_frame_enter("option_unwrap_or_ref", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_24(void) {
     rt_frame_enter("result_is_ok_ref", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_25(void) {
     rt_frame_enter("result_is_err_ref", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_26(void) {
     rt_frame_enter("result_unwrap_or_ref", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
     rt_frame_leave();
     return;
 }
 
 static void lore_fn_27(lore_ty_16 lore_l0) {
     rt_frame_enter("__lore_drop", "tests/golden/inputs/optimizer_checks.lore");
+    RtTrapFrame *lore_loc = rt_frame_current();
+    (void)lore_loc;
 #line 53 "tests/golden/inputs/optimizer_checks.lore"
     if (!(lore_l0.tag == UINT32_C(0))) goto L9;
     rt_str_release_fast(lore_l0.u.v0.f0.ptr, lore_l0.u.v0.f0.len);

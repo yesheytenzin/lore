@@ -1,0 +1,55 @@
+// test: a function whose try body catches its own throws is not may_throw
+// expect: body
+// expect: deferred 41
+// expect: caught outer
+// expect: done
+i64 safe(i64 x) {
+    try {
+        if (x < 0) {
+            throw Error::Code(1);
+        }
+        return x + 1;
+    } catch (e) {
+        match (e) {
+            Error::Message(_m) => { return -1; }
+            Error::Code(c) => { return c; }
+        }
+    }
+}
+
+void defer_safe() {
+    defer {
+        print_str("deferred ");
+        print_i64(safe(40));
+        print_nl();
+    }
+    print_str("body");
+    print_nl();
+}
+
+void reraise() {
+    try {
+        throw Error::Message("inner");
+    } catch (_e) {
+        throw Error::Message("outer");
+    }
+}
+
+i32 main() {
+    defer_safe();
+    try {
+        reraise();
+    } catch (e) {
+        match (e) {
+            Error::Message(m) => {
+                print_str("caught ");
+                print_str(m);
+                print_nl();
+            }
+            Error::Code(_c) => { print_str("bad"); print_nl(); }
+        }
+    }
+    print_str("done");
+    print_nl();
+    return 0;
+}

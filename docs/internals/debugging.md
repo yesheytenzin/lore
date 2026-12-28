@@ -31,10 +31,14 @@ thread-local frame array.
   backend parity includes exact trap reports.
 * **Native C**: emitted functions are named `lore_fn_<index>`. With trap-frame
   tracking enabled (`-O0` by default or `--trap-frames`), each function calls
-  `rt_frame_enter(name, file)` / `rt_frame_leave()` around its body and calls
-  `rt_set_loc(line, col)` before source-located potentially trapping
-  instructions. Source file names are encoded as C string literals; NUL bytes
-  are escaped length-safely by the runtime writer.
+  `rt_frame_enter(name, file)` / `rt_frame_leave()` around its body, caches the
+  frame pointer as `lore_loc`, stores `line`/`col` directly before
+  source-located potentially trapping instructions, and refreshes the pointer
+  with `rt_frame_current()` after suspending calls that can migrate a stackful
+  task to another worker thread (the runtime `rt_set_loc` helper remains
+  available for the native-machine backend). Source file names
+  are encoded as C string literals; NUL bytes are escaped length-safely by the
+  runtime writer.
 * **Release vs debug**: native builds default to fast trap reports (first line
   only) at `-O1` and above; pass `--trap-frames` to keep source-located frames,
   or build at `-O0` where frames are on by default. Debug and frame-enabled

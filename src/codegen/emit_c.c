@@ -1471,6 +1471,7 @@ typedef struct CFn {
     TypeId *shared_ref;   /* reference types by referent */
     TypeId *mut_ref;
     uint8_t *boxed;       /* recursive aggregates, by type */
+    uint8_t *suspends;    /* function can park/yield a stackful task */
 } CFn;
 
 #define CL_ADDRESSED 1u /* a reference or slice to the local exists */
@@ -1498,6 +1499,97 @@ static void *cfn_grow(void *items, uint32_t *cap, uint32_t need, size_t size) {
     return p;
 }
 
+static bool builtin_suspends(uint32_t bid) {
+    switch ((BuiltinId)bid) {
+    case BI_CHAN_SEND:
+    case BI_CHAN_RECV:
+    case BI_CHAN_RECV_OPT:
+    case BI_MUTEX_LOCK:
+    case BI_MUTEX_GET:
+    case BI_MUTEX_SWAP:
+    case BI_ATOMIC_WAIT:
+    case BI_JOIN:
+    case BI_AWAIT:
+    case BI_TASK_SLEEP_MS:
+    case BI_TASK_AWAIT_TIMEOUT:
+    case BI_THREAD_YIELD:
+    case BI_TIMER_WAIT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool instr_direct_suspend(const BcModule *mod, const BcInstr *ins) {
+    const BcOp op = (BcOp)ins->op;
+    if (op == BC_CALL_INDIRECT || op == BC_CALL_FN ||
+        op == BC_SCOPE_EXIT || op == BC_SELECT_RUN) {
+        return true;
+    }
+    if (op == BC_CALL && ins->operand < mod->nfuncs) {
+        return (mod->funcs[ins->operand].flags & BC_FUNC_EXTERN) != 0;
+    }
+    if (op == BC_CALL_BUILTIN) {
+        return builtin_suspends(ins->operand);
+    }
+    return false;
+}
+
+/* Mark functions that can park a stackful task (and callers that can reach
+ * them) so generated code refreshes its cached trap-frame pointer around
+ * them; a task may resume on another worker thread with a different TLS
+ * frame stack. */
+static bool compute_suspends(const BcModule *mod, uint8_t *suspends) {
+    uint32_t i;
+    uint32_t pc;
+    bool changed = true;
+    if (mod->nfuncs == 0) {
+        return true;
+    }
+    memset(suspends, 0, mod->nfuncs);
+    for (i = 0; i < mod->nfuncs; i++) {
+        const BcFunction *fn = &mod->funcs[i];
+        if ((fn->flags & BC_FUNC_EXTERN) != 0) {
+            continue;
+        }
+        for (pc = 0; pc < fn->code_len; pc++) {
+            if (instr_direct_suspend(mod, &fn->code[pc])) {
+                suspends[i] = 1;
+                break;
+            }
+        }
+    }
+    while (changed) {
+        changed = false;
+        for (i = 0; i < mod->nfuncs; i++) {
+            const BcFunction *fn = &mod->funcs[i];
+            if (suspends[i] || (fn->flags & BC_FUNC_EXTERN) != 0) {
+                continue;
+            }
+            for (pc = 0; pc < fn->code_len; pc++) {
+                const BcInstr *ins = &fn->code[pc];
+                if ((BcOp)ins->op == BC_CALL && ins->operand < mod->nfuncs &&
+                    suspends[ins->operand]) {
+                    suspends[i] = 1;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool instr_may_suspend(const CFn *c, const BcInstr *ins) {
+    if (instr_direct_suspend(c->mod, ins)) {
+        return true;
+    }
+    if ((BcOp)ins->op == BC_CALL && ins->operand < c->mod->nfuncs) {
+        return c->suspends[ins->operand] != 0;
+    }
+    return false;
+}
+
 static bool cfn_init(CFn *c, const BcModule *mod, const char *source_path,
                      bool track_frames, const char **err) {
     size_t n = mod->ntypes == 0 ? 1u : (size_t)mod->ntypes;
@@ -1511,7 +1603,9 @@ static bool cfn_init(CFn *c, const BcModule *mod, const char *source_path,
     c->shared_ref = (TypeId *)malloc(n * sizeof(TypeId));
     c->mut_ref = (TypeId *)malloc(n * sizeof(TypeId));
     c->boxed = (uint8_t *)malloc(n);
-    if (c->shared_ref == NULL || c->mut_ref == NULL || c->boxed == NULL) {
+    c->suspends = (uint8_t *)calloc(mod->nfuncs == 0 ? 1u : mod->nfuncs, 1u);
+    if (c->shared_ref == NULL || c->mut_ref == NULL || c->boxed == NULL ||
+        c->suspends == NULL || !compute_suspends(mod, c->suspends)) {
         *err = "out of memory emitting C";
         return false;
     }
@@ -1549,6 +1643,7 @@ static void cfn_free(CFn *c) {
     free(c->shared_ref);
     free(c->mut_ref);
     free(c->boxed);
+    free(c->suspends);
 }
 
 static bool cfn_fail(CFn *c, const char *msg) {
@@ -3967,14 +4062,20 @@ static bool emit_function_code(CFn *c) {
             buf_fmt(b, "L%u: ;\n", (unsigned)pc);
         }
         if (c->fn_track_frames && ins->line != 0u && instr_may_trap(ins)) {
-            buf_fmt(b, "    rt_set_loc(%u, %u);\n", (unsigned)ins->line,
-                    (unsigned)ins->col);
+            /* Cache the frame pointer once at entry (rt_frame_enter ran) so
+             * every location update is two direct stores instead of an
+             * inlined helper call in functions with exception frames. */
+            buf_fmt(b, "    lore_loc->line = %uu; lore_loc->col = %uu;\n",
+                    (unsigned)ins->line, (unsigned)ins->col);
         }
         if (c->depth != (uint32_t)an->depth[pc]) {
             return cfn_fail(c, "operand stack mismatch in C emitter");
         }
         if (!emit_instr(c, ins)) {
             return false;
+        }
+        if (c->fn_track_frames && instr_may_suspend(c, ins)) {
+            buf_str(b, "    lore_loc = rt_frame_current();\n");
         }
         if (c->depth == 0) {
             close_scope(c);
@@ -4056,6 +4157,8 @@ static bool emit_function(CFn *c, Buf *b, uint32_t index, bool is_static) {
         buf_str(b, "\", ");
         buf_c_path(b, c->source_path);
         buf_str(b, ");\n");
+        buf_str(b, "    RtTrapFrame *lore_loc = rt_frame_current();\n");
+        buf_str(b, "    (void)lore_loc;\n");
     }
     for (j = 0; j < fn->local_count; j++) {
         if (j >= fn->nparams) {
