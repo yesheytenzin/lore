@@ -143,6 +143,7 @@ python3 benchmarks/harness/bench_gate.py --help
 - [x] IR optimizer (`-O1+`: const folding/prop/DCE/jump cleanup, verified), structs/enums/match/strings in IR+C backend
 - [x] in-language stdlib (`stdlib/`: prelude, core, math, text, collections, io, testing) imported as namespaced modules (`import std::math; math::gcd_i32(...)`) and tested on VM + native build
 - [x] module linking in VM + build: recursive `std::*` and relative imports, cycle/missing diagnostics, reachable-function lowering
+- [x] 35 reserved keywords; primitive type names (`i32`, `str`, ...) are prelude type identifiers; `as` casts and `unchecked "reason" { ... }` blocks run on VM + native build
 - [x] `lang doc` (doc-comment check + Markdown), `lang audit` (unchecked/extern/raw-ptr/waiver scan), `lang bench` (scale gate)
 - [x] compile-scale gate (`benchmarks/scale/scale_gate.py`): cold/warm/leaf-edit check receipts, quick/standard/full modes
 - [x] `make gate` running all of the above (11 steps)

@@ -383,6 +383,21 @@ static LangType *sema_resolve_type(Sema *s, LangType *t) {
         sema_error(s, t->span, "E0100", "undefined type");
         return NULL;
       }
+      if (t->path.count == 1 && t->path.parts[0] != NULL) {
+        LangTypeKind bk;
+        if (lang_builtin_type_kind(t->path.parts[0], &bk)) {
+          if (t->n_generic_args != 0) {
+            sema_error(s, t->span, "E0201",
+                       "type '%s' takes no type arguments",
+                       t->path.parts[0]);
+            return NULL;
+          }
+          t->kind = bk;
+          t->path.count = 0;
+          t->path.parts = NULL;
+          return t;
+        }
+      }
       if (t->path.count != 1) {
         char pbuf[160];
         format_path_lang(&t->path, pbuf, sizeof(pbuf));
@@ -1327,6 +1342,40 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       result = sema_prim(s, LANG_TYPE_VOID);
       break;
     }
+    case LANG_EXPR_CAST: {
+      LangType *tt = sema_resolve_type(s, e->as.cast.type);
+      if (tt == NULL) {
+        return NULL;
+      }
+      e->as.cast.type = tt;
+      LangType *ot = check_expr(s, e->as.cast.operand, NULL);
+      if (ot == NULL) {
+        return NULL;
+      }
+      int src_ok = lang_type_is_numeric(ot) || ot->kind == LANG_TYPE_BOOL;
+      int dst_ok = lang_type_is_numeric(tt) || tt->kind == LANG_TYPE_BOOL;
+      if (!src_ok || !dst_ok) {
+        char sb[128];
+        char tb[128];
+        lang_type_format(ot, sb, sizeof(sb));
+        lang_type_format(tt, tb, sizeof(tb));
+        sema_error(s, e->span, "E0200",
+                   "cast from '%s' to '%s' is not supported", sb, tb);
+        return NULL;
+      }
+      if (ot->kind == LANG_TYPE_BOOL && lang_type_is_float(tt)) {
+        sema_error(s, e->span, "E0200",
+                   "cast from 'bool' to a float type is not allowed");
+        return NULL;
+      }
+      if (lang_type_is_integer(ot) && tt->kind == LANG_TYPE_BOOL) {
+        sema_error(s, e->span, "E0200",
+                   "cast from an integer to 'bool' is not allowed");
+        return NULL;
+      }
+      result = tt;
+      break;
+    }
   }
   if (result == NULL) {
     return NULL;
@@ -1560,6 +1609,8 @@ static int check_stmt(Sema *s, LangStmt *st) {
     }
     case LANG_STMT_DEFER:
       return check_block(s, st->as.defer_stmt.body, 1);
+    case LANG_STMT_UNCHECKED:
+      return check_block(s, st->as.unchecked_stmt.body, 1);
     case LANG_STMT_MATCH: {
       LangType *scrut = check_expr(s, st->as.match_stmt.scrutinee, NULL);
       if (scrut == NULL) {
@@ -1782,6 +1833,15 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
     }
     if (it->name == NULL) {
       continue;
+    }
+    if (it->kind == LANG_ITEM_STRUCT || it->kind == LANG_ITEM_ENUM ||
+        it->kind == LANG_ITEM_TYPE) {
+      LangTypeKind bk;
+      if (lang_builtin_type_kind(it->name, &bk)) {
+        sema_error(&s, it->name_span, "E0100",
+                   "cannot redefine built-in type '%s'", it->name);
+        break;
+      }
     }
     if (!sema_push_symbol(&s, nm, kind, it->name_span, it, NULL)) {
       break;

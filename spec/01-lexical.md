@@ -18,14 +18,19 @@ attached to declarations.
 ## §01.3 Keywords
 
 Reserved keywords are fixed by the grammar and capped at 55 by
-`budgets.toml`. Initial keyword set (draft, frozen in Phase 1):
+`budgets.toml`. The reserved keyword set has 35 keywords:
 
 `fn`, `struct`, `enum`, `trait`, `impl`, `type`, `const`, `global`, `import`,
-`pub`, `use`, `return`, `if`, `else`, `match`, `while`, `for`, `loop`, `break`,
-`continue`, `defer`, `errdefer`, `drop`, `unchecked`, `needs`, `provide`,
-`test`, `true`, `false`, `void`, `bool`, `i8`, `i16`, `i32`, `i64`, `u8`,
-`u16`, `u32`, `u64`, `isize`, `usize`, `f32`, `f64`, `str`, `view`, `mut`,
-`move`, `linear`, `copy`, `as`, `where`.
+`pub`, `extern`, `in`, `return`, `if`, `else`, `match`, `while`, `for`, `loop`,
+`break`, `continue`, `defer`, `errdefer`, `drop`, `unchecked`, `test`, `true`,
+`false`, `view`, `mut`, `move`, `linear`, `copy`, `as`, `where`.
+
+Primitive type names (`void`, `bool`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`,
+`u32`, `u64`, `isize`, `usize`, `f32`, `f64`, `str`) are **not** reserved
+keywords: they are prelude type identifiers resolved by the type checker in the
+type namespace, like user-defined type names. They are lexed as identifiers and
+cannot be redefined as user types. This keeps the keyword budget for syntax
+while leaving room for future primitive types.
 
 (`Grammar/current keyword counts are validated by `spec-check`.)
 

@@ -593,12 +593,22 @@ static LangType *parse_type(Parser *p) {
       depth_pop(p);
       return NULL;
     }
-    cur = new_type(p, LANG_TYPE_NAMED, path.span);
-    if (cur == NULL) {
-      depth_pop(p);
-      return NULL;
+    LangTypeKind bk;
+    if (path.count == 1 && path.parts != NULL &&
+        lang_builtin_type_kind(path.parts[0], &bk)) {
+      cur = new_type(p, bk, path.span);
+      if (cur == NULL) {
+        depth_pop(p);
+        return NULL;
+      }
+    } else {
+      cur = new_type(p, LANG_TYPE_NAMED, path.span);
+      if (cur == NULL) {
+        depth_pop(p);
+        return NULL;
+      }
+      cur->path = path;
     }
-    cur->path = path;
     cur->is_view = is_view;
     cur->view_mut = view_mut;
   } else {
@@ -1216,6 +1226,24 @@ static LangExpr *parse_primary(Parser *p) {
   return NULL;
 }
 
+static LangExpr *parse_cast_suffix(Parser *p, LangExpr *e) {
+  while (e != NULL && check(p, LANG_TOK_KW_AS)) {
+    advance(p); /* as */
+    LangType *t = parse_type(p);
+    if (t == NULL) {
+      return NULL;
+    }
+    LangExpr *c = new_expr(p, LANG_EXPR_CAST, span_join(e->span, t->span));
+    if (c == NULL) {
+      return NULL;
+    }
+    c->as.cast.operand = e;
+    c->as.cast.type = t;
+    e = c;
+  }
+  return e;
+}
+
 static LangExpr *parse_unary(Parser *p) {
   if (p->failed) {
     return NULL;
@@ -1261,7 +1289,7 @@ static LangExpr *parse_unary(Parser *p) {
   }
   if (!is_unary) {
     depth_pop(p);
-    return parse_postfix(p);
+    return parse_cast_suffix(p, parse_postfix(p));
   }
   advance(p);
   const LangToken *end_tok = tok;
@@ -1282,7 +1310,7 @@ static LangExpr *parse_unary(Parser *p) {
   (void)end_tok;
   e->as.unary.op = op;
   e->as.unary.operand = operand;
-  return e;
+  return parse_cast_suffix(p, e);
 }
 
 static LangExpr *parse_call_args(Parser *p, LangExpr *callee,
@@ -1797,7 +1825,7 @@ static LangStmt *parse_stmt(Parser *p) {
       if (var == NULL) {
         break;
       }
-      if (!match_contextual(p, "in")) {
+      if (!match(p, LANG_TOK_KW_IN)) {
         parse_error_at(p, peek(p), "E0001",
                        "expected 'in' in for loop, found %s",
                        lang_token_kind_name(peek(p)->kind));
@@ -1886,6 +1914,33 @@ static LangStmt *parse_stmt(Parser *p) {
       }
       st->as.defer_stmt.body = body;
       st->as.defer_stmt.is_errdefer = is_err;
+      result = st;
+      break;
+    }
+    case LANG_TOK_KW_UNCHECKED: {
+      advance(p);
+      const char *reason = NULL;
+      if (check(p, LANG_TOK_STRING)) {
+        const LangToken *rt = advance(p);
+        size_t rlen = 0;
+        const char *decoded = decode_string_token(p, rt, &rlen);
+        if (decoded == NULL) {
+          break;
+        }
+        reason = decoded;
+        (void)rlen;
+      }
+      LangBlock *body = parse_block(p);
+      if (body == NULL) {
+        break;
+      }
+      LangStmt *st = new_stmt(p, LANG_STMT_UNCHECKED,
+                              span_join(tok_span(tok), body->span));
+      if (st == NULL) {
+        break;
+      }
+      st->as.unchecked_stmt.reason = reason;
+      st->as.unchecked_stmt.body = body;
       result = st;
       break;
     }
@@ -2976,12 +3031,10 @@ static LangItem *parse_item(Parser *p) {
       LangToken start = *start_tok;
       return parse_drop_item(p, is_pub, start);
     }
-    case LANG_TOK_IDENT:
-      if (tok_is_ident(p, tok, "extern")) {
-        LangToken start = *start_tok;
-        return parse_extern_item(p, is_pub, start);
-      }
-      break;
+    case LANG_TOK_KW_EXTERN: {
+      LangToken start = *start_tok;
+      return parse_extern_item(p, is_pub, start);
+    }
     default:
       break;
   }

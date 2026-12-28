@@ -551,6 +551,10 @@ static void rewrite_expr(ModuleRec *rec, LangExpr *e) {
     case LANG_EXPR_BLOCK:
       rewrite_block(rec, e->as.block.block);
       break;
+    case LANG_EXPR_CAST:
+      rewrite_expr(rec, e->as.cast.operand);
+      rewrite_type(rec, e->as.cast.type);
+      break;
     default:
       break;
   }
@@ -592,6 +596,9 @@ static void rewrite_block(ModuleRec *rec, LangBlock *blk) {
         break;
       case LANG_STMT_DEFER:
         rewrite_block(rec, st->as.defer_stmt.body);
+        break;
+      case LANG_STMT_UNCHECKED:
+        rewrite_block(rec, st->as.unchecked_stmt.body);
         break;
       case LANG_STMT_MATCH:
         rewrite_expr(rec, st->as.match_stmt.scrutinee);

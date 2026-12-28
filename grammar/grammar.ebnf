@@ -50,10 +50,8 @@ drop_decl       = "drop" , type , block ;
 test_decl       = "test" , STRING , [ "(" , params , ")" ] , block ;
 
 type            = [ "view" , [ "mut" ] ] , base_type , { type_suffix } ;
-base_type       = IDENT | "void" | "bool" | "str"
-                | "i8" | "i16" | "i32" | "i64"
-                | "u8" | "u16" | "u32" | "u64"
-                | "isize" | "usize" | "f32" | "f64"
+base_type       = IDENT (* includes prelude primitive type names:
+                  void, bool, str, i8..i64, u8..u64, isize, usize, f32, f64 *)
                 | "fn" , "(" , [ type_list ] , ")" , [ "->" , type ] ;
 type_suffix     = "[" , [ INT ] , "]" | "[" , type_list , "]" ;
 
@@ -63,7 +61,7 @@ block           = "{" , { statement } , "}" ;
 
 statement       = decl_stmt | expr_stmt | if_stmt | match_stmt
                 | while_stmt | for_stmt | loop_stmt | return_stmt
-                | break_stmt | continue_stmt | defer_stmt ;
+                | break_stmt | continue_stmt | defer_stmt | unchecked_stmt ;
 
 decl_stmt       = type , IDENT , [ "=" , expr ] , ";" ;
 expr_stmt       = expr , ";" ;
@@ -71,6 +69,7 @@ return_stmt     = "return" , [ expr ] , ";" ;
 break_stmt      = "break" , [ IDENT ] , ";" ;
 continue_stmt   = "continue" , [ IDENT ] , ";" ;
 defer_stmt      = ( "defer" | "errdefer" ) , block ;
+unchecked_stmt  = "unchecked" , [ STRING ] , block ;
 
 if_stmt         = "if" , expr , block , [ "else" , ( if_stmt | block ) ] ;
 while_stmt      = "while" , expr , block ;
@@ -83,6 +82,7 @@ pattern         = "_" | IDENT | path | literal ;
 expr            = unary , { binary_op , unary } ;
 unary           = [ unary_op ] , postfix ;
 postfix         = primary , { call_args | index | "." , IDENT } ;
+cast            = unary , { "as" , type } ;
 call_args       = "(" , [ expr , { "," , expr } ] , ")" ;
 index           = "[" , expr , "]" ;
 primary         = INT | FLOAT | STRING | "true" | "false" | IDENT

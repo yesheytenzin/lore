@@ -1251,12 +1251,14 @@ done:
 
 static const char *const kCompletionKeywords[] = {
     "fn", "struct", "enum", "trait", "impl", "type", "const", "global",
-    "import", "pub", "use", "return", "if", "else", "match", "while", "for",
+    "import", "pub", "return", "if", "else", "match", "while", "for",
     "loop", "break", "continue", "defer", "errdefer", "drop", "unchecked",
-    "needs", "provide", "test", "true", "false", "void", "bool", "i8", "i16",
+    "test", "true", "false", "view", "mut", "move", "linear", "copy",
+    "as", "where", "in", "extern",
+    /* prelude type identifiers */
+    "void", "bool", "i8", "i16",
     "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f32", "f64",
-    "str", "view", "mut", "move", "linear", "copy", "as", "where",
-    "in", "extern", "requires", "ensures", "invariant", "decreases"};
+    "str"};
 
 typedef struct CompEntry {
   char *label;

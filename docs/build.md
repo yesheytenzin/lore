@@ -204,10 +204,14 @@ compiles cleanly with `cc -std=c11 -O0/-O2 -Wall -Wextra -Werror`.
   `==`/`!=` equality, lexical `<`/`<=`/`>`/`>=` ordering, and `for` over
   string bytes. `lang_ir_inject_builtins` rewrites `+` and string ordering to
   internal calls before sema so checked source matches VM semantics.
-- Builtins: `print_str`, `print_i32`, `print_i64`, `print_u64`,
+- Builtins: `print_str`, `print_i32`, `print_i64`, `print_u32`, `print_u64`,
   `print_bool`, `print_nl`, `eprint_str`, `eprint_nl`, `assert`, `str_len`,
   `str_concat` (injected as declarations before type checking when not
   already declared).
+- Casts: numeric/bool `expr as T` is lowered to `LIR_CAST`; the VM wraps
+  integer narrowing and the C emitter masks narrow integer targets
+  (`i8/i16/u8/u16`). `unchecked { ... }` blocks execute their body normally on
+  VM and native build; `lang audit` still reports them.
 - `main` returning `void` or an integer type, with no parameters.
 
 ## Imports and module linking

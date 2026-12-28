@@ -509,6 +509,8 @@ static ExprInfo str_expr_info(LangModule *mod, StrScope *sc, const LangExpr *e) 
       }
       return info;
     }
+    case LANG_EXPR_CAST:
+      return info;
     case LANG_EXPR_BINARY: {
       if (e->as.binary.op == LANG_BIN_ADD) {
         ExprInfo l = str_expr_info(mod, sc, e->as.binary.lhs);
@@ -657,6 +659,8 @@ static int str_rewrite_expr(LangModule *mod, StrScope *sc, LangExpr *e) {
     case LANG_EXPR_BLOCK:
       str_rewrite_block(mod, sc, e->as.block.block);
       return 0;
+    case LANG_EXPR_CAST:
+      return str_rewrite_expr(mod, sc, e->as.cast.operand);
     default:
       return 0;
   }
@@ -708,6 +712,9 @@ static void str_rewrite_stmt(LangModule *mod, StrScope *sc, LangStmt *st) {
       break;
     case LANG_STMT_DEFER:
       str_rewrite_block(mod, sc, st->as.defer_stmt.body);
+      break;
+    case LANG_STMT_UNCHECKED:
+      str_rewrite_block(mod, sc, st->as.unchecked_stmt.body);
       break;
     case LANG_STMT_MATCH: {
       (void)str_rewrite_expr(mod, sc, st->as.match_stmt.scrutinee);
@@ -868,6 +875,9 @@ static void rewrite_ctor_block(LangModule *mod, LangBlock *blk) {
       case LANG_STMT_DEFER:
         rewrite_ctor_block(mod, st->as.defer_stmt.body);
         break;
+      case LANG_STMT_UNCHECKED:
+        rewrite_ctor_block(mod, st->as.unchecked_stmt.body);
+        break;
       case LANG_STMT_MATCH:
         rewrite_ctor_expr(mod, st->as.match_stmt.scrutinee);
         for (size_t a = 0; a < st->as.match_stmt.n_arms; a++) {
@@ -928,6 +938,9 @@ static void rewrite_ctor_expr(LangModule *mod, LangExpr *e) {
       break;
     case LANG_EXPR_BLOCK:
       rewrite_ctor_block(mod, e->as.block.block);
+      break;
+    case LANG_EXPR_CAST:
+      rewrite_ctor_expr(mod, e->as.cast.operand);
       break;
     default:
       break;
@@ -1330,6 +1343,8 @@ static const char *op_name(LangIrOp op) {
       return "str.len";
     case LIR_STR_GET:
       return "str.get";
+    case LIR_CAST:
+      return "cast";
     case LIR_NEG:
       return "neg";
     case LIR_NOT:
@@ -3440,6 +3455,22 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
       }
       return 0;
     }
+    case LANG_EXPR_CAST: {
+      uint32_t tt = 0;
+      if (lower_expr_type(F, e, &tt) != 0) {
+        return 1;
+      }
+      if (lower_expr(F, e->as.cast.operand) != 0) {
+        return 1;
+      }
+      size_t ci = fn_emit(F, LIR_CAST, tt, e->span);
+      if (ci == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[ci].a =
+          e->as.cast.type != NULL ? (uint32_t)e->as.cast.type->kind : 0u;
+      return 0;
+    }
   }
   fn_issue(F, SIZE_MAX, "E0200", "expression is not supported");
   return 1;
@@ -3877,6 +3908,8 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
       F->fn->instrs[j].a = target;
       return 0;
     }
+    case LANG_STMT_UNCHECKED:
+      return lower_block(F, st->as.unchecked_stmt.body);
     case LANG_STMT_DEFER:
       fn_issue(F, SIZE_MAX, "E0200",
                "defer is not supported by the C backend");
@@ -4153,6 +4186,9 @@ static void reach_expr(ReachCtx *rc, const LangExpr *e) {
     case LANG_EXPR_BLOCK:
       reach_block(rc, e->as.block.block);
       break;
+    case LANG_EXPR_CAST:
+      reach_expr(rc, e->as.cast.operand);
+      break;
     default:
       break;
   }
@@ -4205,6 +4241,9 @@ static void reach_block(ReachCtx *rc, const LangBlock *blk) {
         break;
       case LANG_STMT_DEFER:
         reach_block(rc, st->as.defer_stmt.body);
+        break;
+      case LANG_STMT_UNCHECKED:
+        reach_block(rc, st->as.unchecked_stmt.body);
         break;
       case LANG_STMT_MATCH:
         reach_expr(rc, st->as.match_stmt.scrutinee);

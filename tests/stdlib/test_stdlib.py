@@ -224,6 +224,68 @@ class ModuleLinkingTest(unittest.TestCase):
             self.assertIn("E0340", proc.stderr)
 
 
+class LanguageFeatureTest(unittest.TestCase):
+    def test_casts_unchecked_and_keyword_cleanup(self):
+        src = (
+            'extern "lang" fn print_i32(x: i32);\n'
+            'extern "lang" fn print_i64(x: i64);\n'
+            'extern "lang" fn print_nl();\n'
+            'fn main() -> i32 {\n'
+            '  i32 use = 7;\n'
+            '  i32 needs = 3;\n'
+            '  i32 provide = 1;\n'
+            '  i64 big = (use as i64) + (needs as i64);\n'
+            '  u8 byte = (provide as u8) + (300 as u8);\n'
+            '  bool ok = (needs as i32) == 3;\n'
+            '  f64 f = big as f64;\n'
+            '  i32 back = f as i32;\n'
+            '  unchecked "test-only justification" {\n'
+            '    i32 x = back;\n'
+            '    ok = ok && x == 10;\n'
+            '  }\n'
+            '  print_i64(big);\n'
+            '  print_nl();\n'
+            '  print_i32(byte as i32);\n'
+            '  print_nl();\n'
+            '  print_i32(ok as i32);\n'
+            '  print_nl();\n'
+            '  return 0;\n'
+            '}\n'
+        )
+        expected = "10\n45\n1\n"
+        with make_temp_dir() as tmp:
+            path = Path(tmp) / "features.lore"
+            path.write_text(src, encoding="utf-8")
+            chk = run_lang("check", path)
+            self.assertEqual(chk.returncode, 0, f"{chk.stdout}{chk.stderr}")
+            own = run_lang("own", path)
+            self.assertEqual(own.returncode, 0, f"{own.stdout}{own.stderr}")
+            proc = run_lang("run", path)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, expected)
+            exe = Path(tmp) / "features"
+            bld = run_lang("build", path, "-o", exe)
+            self.assertEqual(bld.returncode, 0, f"{bld.stdout}{bld.stderr}")
+            nproc = subprocess.run(
+                [str(exe)], text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(nproc.returncode, 0, nproc.stderr)
+            self.assertEqual(nproc.stdout, expected)
+
+    def test_builtin_type_cannot_be_redefined(self):
+        with make_temp_dir() as tmp:
+            path = Path(tmp) / "badtype.lore"
+            path.write_text(
+                "struct i32 { x: i32 }\n"
+                "fn main() -> i32 { return 0; }\n",
+                encoding="utf-8",
+            )
+            chk = run_lang("check", path)
+            self.assertEqual(chk.returncode, 1)
+            self.assertIn("E0100", chk.stdout + chk.stderr)
+
+
 class IdiomsTest(unittest.TestCase):
     IDIOMS = {
         "idioms_loops_recursion.lore": ("55\n120\n43\n", 0, True),

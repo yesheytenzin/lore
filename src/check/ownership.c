@@ -941,6 +941,9 @@ static void pre_expr(UsePass *u, const LangExpr *e) {
     case LANG_EXPR_BLOCK:
       pre_block(u, e->as.block.block);
       return;
+    case LANG_EXPR_CAST:
+      pre_expr(u, e->as.cast.operand);
+      return;
   }
 }
 
@@ -1007,6 +1010,9 @@ static void pre_stmt(UsePass *u, const LangStmt *st) {
       u->use_override = saved_off;
       return;
     }
+    case LANG_STMT_UNCHECKED:
+      pre_block(u, st->as.unchecked_stmt.body);
+      return;
     case LANG_STMT_MATCH: {
       pre_expr(u, st->as.match_stmt.scrutinee);
       for (size_t i = 0; i < st->as.match_stmt.n_arms; i++) {
@@ -2131,6 +2137,9 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
       (void)reach;
       return info;
     }
+    case LANG_EXPR_CAST:
+      (void)analyze_expr_flags(a, st, e->as.cast.operand, 0);
+      return info;
   }
   return info;
 }
@@ -2785,6 +2794,10 @@ static void analyze_stmt_into(Analysis *a, State *st, const LangStmt *stm,
     }
     case LANG_STMT_DEFER:
       add_defer(a, stm);
+      reach = 1;
+      break;
+    case LANG_STMT_UNCHECKED:
+      analyze_block_forward(a, st, stm->as.unchecked_stmt.body, 1, &reach);
       reach = 1;
       break;
     case LANG_STMT_MATCH:

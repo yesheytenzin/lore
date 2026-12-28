@@ -150,7 +150,8 @@ typedef enum LangExprKind {
   LANG_EXPR_INDEX,
   LANG_EXPR_FIELD,
   LANG_EXPR_ARRAY,
-  LANG_EXPR_BLOCK
+  LANG_EXPR_BLOCK,
+  LANG_EXPR_CAST
 } LangExprKind;
 
 struct LangExpr {
@@ -215,6 +216,10 @@ struct LangExpr {
     struct {
       LangBlock *block;
     } block;
+    struct {
+      LangExpr *operand;
+      LangType *type;
+    } cast;
   } as;
 };
 
@@ -229,7 +234,8 @@ typedef enum LangStmtKind {
   LANG_STMT_BREAK,
   LANG_STMT_CONTINUE,
   LANG_STMT_DEFER,
-  LANG_STMT_MATCH
+  LANG_STMT_MATCH,
+  LANG_STMT_UNCHECKED
 } LangStmtKind;
 
 typedef enum LangPatternKind {
@@ -306,6 +312,10 @@ struct LangStmt {
       LangMatchArm *arms;
       size_t n_arms;
     } match_stmt;
+    struct {
+      const char *reason;
+      LangBlock *body;
+    } unchecked_stmt;
   } as;
 };
 
@@ -408,6 +418,10 @@ struct LangModule {
   size_t n_items;
   const char *path;
 };
+
+/* Resolve a built-in primitive type name ("i32", "str", ...). Returns 1 and
+ * sets *out on success, 0 when the name is not a built-in primitive type. */
+int lang_builtin_type_kind(const char *name, LangTypeKind *out);
 
 /* Format a type for diagnostics into buf; always NUL-terminated. */
 void lang_type_format(const LangType *type, char *buf, size_t cap);

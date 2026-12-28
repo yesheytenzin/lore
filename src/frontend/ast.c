@@ -88,6 +88,50 @@ void lang_arena_free(LangArena *arena) {
   arena->head = NULL;
 }
 
+int lang_builtin_type_kind(const char *name, LangTypeKind *out) {
+  if (name == NULL) {
+    return 0;
+  }
+  LangTypeKind k;
+  if (strcmp(name, "void") == 0) {
+    k = LANG_TYPE_VOID;
+  } else if (strcmp(name, "bool") == 0) {
+    k = LANG_TYPE_BOOL;
+  } else if (strcmp(name, "i8") == 0) {
+    k = LANG_TYPE_I8;
+  } else if (strcmp(name, "i16") == 0) {
+    k = LANG_TYPE_I16;
+  } else if (strcmp(name, "i32") == 0) {
+    k = LANG_TYPE_I32;
+  } else if (strcmp(name, "i64") == 0) {
+    k = LANG_TYPE_I64;
+  } else if (strcmp(name, "u8") == 0) {
+    k = LANG_TYPE_U8;
+  } else if (strcmp(name, "u16") == 0) {
+    k = LANG_TYPE_U16;
+  } else if (strcmp(name, "u32") == 0) {
+    k = LANG_TYPE_U32;
+  } else if (strcmp(name, "u64") == 0) {
+    k = LANG_TYPE_U64;
+  } else if (strcmp(name, "isize") == 0) {
+    k = LANG_TYPE_ISIZE;
+  } else if (strcmp(name, "usize") == 0) {
+    k = LANG_TYPE_USIZE;
+  } else if (strcmp(name, "f32") == 0) {
+    k = LANG_TYPE_F32;
+  } else if (strcmp(name, "f64") == 0) {
+    k = LANG_TYPE_F64;
+  } else if (strcmp(name, "str") == 0) {
+    k = LANG_TYPE_STR;
+  } else {
+    return 0;
+  }
+  if (out != NULL) {
+    *out = k;
+  }
+  return 1;
+}
+
 void lang_type_format(const LangType *type, char *buf, size_t cap) {
   if (cap == 0) {
     return;

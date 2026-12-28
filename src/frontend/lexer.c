@@ -32,13 +32,14 @@ static const KeywordEntry kKeywords[] = {
     {"global", LANG_TOK_KW_GLOBAL},
     {"import", LANG_TOK_KW_IMPORT},
     {"pub", LANG_TOK_KW_PUB},
-    {"use", LANG_TOK_KW_USE},
+    {"extern", LANG_TOK_KW_EXTERN},
     {"return", LANG_TOK_KW_RETURN},
     {"if", LANG_TOK_KW_IF},
     {"else", LANG_TOK_KW_ELSE},
     {"match", LANG_TOK_KW_MATCH},
     {"while", LANG_TOK_KW_WHILE},
     {"for", LANG_TOK_KW_FOR},
+    {"in", LANG_TOK_KW_IN},
     {"loop", LANG_TOK_KW_LOOP},
     {"break", LANG_TOK_KW_BREAK},
     {"continue", LANG_TOK_KW_CONTINUE},
@@ -46,26 +47,9 @@ static const KeywordEntry kKeywords[] = {
     {"errdefer", LANG_TOK_KW_ERRDEFER},
     {"drop", LANG_TOK_KW_DROP},
     {"unchecked", LANG_TOK_KW_UNCHECKED},
-    {"needs", LANG_TOK_KW_NEEDS},
-    {"provide", LANG_TOK_KW_PROVIDE},
     {"test", LANG_TOK_KW_TEST},
     {"true", LANG_TOK_KW_TRUE},
     {"false", LANG_TOK_KW_FALSE},
-    {"void", LANG_TOK_KW_VOID},
-    {"bool", LANG_TOK_KW_BOOL},
-    {"i8", LANG_TOK_KW_I8},
-    {"i16", LANG_TOK_KW_I16},
-    {"i32", LANG_TOK_KW_I32},
-    {"i64", LANG_TOK_KW_I64},
-    {"u8", LANG_TOK_KW_U8},
-    {"u16", LANG_TOK_KW_U16},
-    {"u32", LANG_TOK_KW_U32},
-    {"u64", LANG_TOK_KW_U64},
-    {"isize", LANG_TOK_KW_ISIZE},
-    {"usize", LANG_TOK_KW_USIZE},
-    {"f32", LANG_TOK_KW_F32},
-    {"f64", LANG_TOK_KW_F64},
-    {"str", LANG_TOK_KW_STR},
     {"view", LANG_TOK_KW_VIEW},
     {"mut", LANG_TOK_KW_MUT},
     {"move", LANG_TOK_KW_MOVE},
@@ -1060,6 +1044,10 @@ const char *lang_token_kind_name(LangTokenKind kind) {
       return "'while'";
     case LANG_TOK_KW_FOR:
       return "'for'";
+    case LANG_TOK_KW_IN:
+      return "'in'";
+    case LANG_TOK_KW_EXTERN:
+      return "'extern'";
     case LANG_TOK_KW_LOOP:
       return "'loop'";
     case LANG_TOK_KW_BREAK:

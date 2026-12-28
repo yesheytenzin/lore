@@ -17,9 +17,10 @@ typedef enum LangTokenKind {
   LANG_TOK_FLOAT,
   LANG_TOK_STRING,
 
-  /* Keywords (spec/01-lexical.md §01.3, 51 keywords). "in", "extern",
-   * "requires", "ensures", "invariant" and "decreases" are contextual and
-   * lexed as identifiers, matched by text in the parser. */
+  /* Reserved keywords (spec/01-lexical.md §01.3, 35 keywords). Primitive
+   * type names ("i32", "str", ...) are prelude type identifiers resolved by
+   * the type checker; "requires", "ensures", "invariant", and "decreases"
+   * remain contextual identifiers. */
   LANG_TOK_KW_FN,
   LANG_TOK_KW_STRUCT,
   LANG_TOK_KW_ENUM,
@@ -46,6 +47,8 @@ typedef enum LangTokenKind {
   LANG_TOK_KW_UNCHECKED,
   LANG_TOK_KW_NEEDS,
   LANG_TOK_KW_PROVIDE,
+  LANG_TOK_KW_IN,
+  LANG_TOK_KW_EXTERN,
   LANG_TOK_KW_TEST,
   LANG_TOK_KW_TRUE,
   LANG_TOK_KW_FALSE,

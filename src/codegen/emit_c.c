@@ -455,6 +455,7 @@ static int analyze_function(const LangIrModule *m, const LangIrFunction *fn,
           rc = 1;
         }
         break;
+      case LIR_CAST:
       case LIR_NEG:
       case LIR_NOT:
       case LIR_BITNOT:
@@ -904,6 +905,7 @@ static int op_pops(const LangIrModule *m, const LangIrFunction *fn,
     case LIR_BITNOT:
     case LIR_POP:
     case LIR_STR_LEN:
+    case LIR_CAST:
       return 1;
     case LIR_JZ:
     case LIR_JNZ:
@@ -974,6 +976,7 @@ static int op_has_result(const LangIrInstr *in) {
     case LIR_ENUM_PAYLOAD:
     case LIR_STR_LEN:
     case LIR_STR_GET:
+    case LIR_CAST:
     case LIR_NEG:
     case LIR_NOT:
     case LIR_BITNOT:
@@ -1347,6 +1350,24 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
                 "  lang_rt_bounds((size_t)(%s), %s.len);\n"
                 "  %s = (uint32_t)%s.data[(size_t)(%s)];\n",
                 vtop, sv, resvar, sv, vtop);
+        emit_var_assign(out, resvar);
+        break;
+      }
+      case LIR_CAST: {
+        char tb[128];
+        c_type(m, in->type, tb, sizeof(tb));
+        LangTypeKind src_kind = (LangTypeKind)in->a;
+        if (src_kind == LANG_TYPE_U8) {
+          fprintf(out, "  %s = (uint32_t)(uint8_t)%s;\n", resvar, vtop);
+        } else if (src_kind == LANG_TYPE_U16) {
+          fprintf(out, "  %s = (uint32_t)(uint16_t)%s;\n", resvar, vtop);
+        } else if (src_kind == LANG_TYPE_I8) {
+          fprintf(out, "  %s = (int32_t)(int8_t)%s;\n", resvar, vtop);
+        } else if (src_kind == LANG_TYPE_I16) {
+          fprintf(out, "  %s = (int32_t)(int16_t)%s;\n", resvar, vtop);
+        } else {
+          fprintf(out, "  %s = (%s)%s;\n", resvar, tb, vtop);
+        }
         emit_var_assign(out, resvar);
         break;
       }

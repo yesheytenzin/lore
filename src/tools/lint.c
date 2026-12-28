@@ -226,6 +226,8 @@ static int is_pure_expr(const LangExpr *e) {
              is_pure_expr(e->as.binary.rhs);
     case LANG_EXPR_FIELD:
       return is_pure_expr(e->as.field.base);
+    case LANG_EXPR_CAST:
+      return is_pure_expr(e->as.cast.operand);
     case LANG_EXPR_ARRAY: {
       for (size_t i = 0; i < e->as.array.count; i++) {
         if (!is_pure_expr(e->as.array.elems[i])) {
@@ -353,6 +355,9 @@ static void walk_stmt(LintCtx *ctx, const LangStmt *st) {
     case LANG_STMT_DEFER:
       walk_block(ctx, st->as.defer_stmt.body);
       break;
+    case LANG_STMT_UNCHECKED:
+      walk_block(ctx, st->as.unchecked_stmt.body);
+      break;
     case LANG_STMT_MATCH:
       walk_expr(ctx, st->as.match_stmt.scrutinee);
       for (size_t i = 0; i < st->as.match_stmt.n_arms; i++) {
@@ -405,6 +410,9 @@ static void walk_expr(LintCtx *ctx, const LangExpr *e) {
       break;
     case LANG_EXPR_BLOCK:
       walk_block(ctx, e->as.block.block);
+      break;
+    case LANG_EXPR_CAST:
+      walk_expr(ctx, e->as.cast.operand);
       break;
   }
 }

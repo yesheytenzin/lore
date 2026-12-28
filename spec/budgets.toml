@@ -13,7 +13,7 @@ lint_warnings = 10
 prelude_items = 30
 
 [current]
-keywords = 0
+keywords = 35
 grammar_productions = 0
 builtins = 0
 compile_diagnostics = 15

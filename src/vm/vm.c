@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2336,6 +2337,81 @@ static int eval_call(LangVm *vm, const LangExpr *e, Value *out) {
   return -1;
 }
 
+static int eval_cast(LangVm *vm, const LangExpr *e, Value *out) {
+  Value v;
+  int rc = eval_expr(vm, e->as.cast.operand, NULL, &v);
+  if (rc != EVAL_OK) {
+    return rc;
+  }
+  const LangType *tt = resolve_type(vm, e->as.cast.type);
+  if (tt == NULL) {
+    vm_error(vm, "E0200", e->span, "invalid cast target type");
+    return EVAL_ABORT;
+  }
+  VKind tk = VK_I32;
+  if (tt->kind == LANG_TYPE_BOOL) {
+    if (v.kind != VK_BOOL) {
+      vm_error(vm, "E0200", e->span, "cast to bool requires bool operand");
+      return EVAL_ABORT;
+    }
+    *out = v;
+    return EVAL_OK;
+  }
+  if (!langtype_to_vkind(tt, &tk)) {
+    vm_error(vm, "E0200", e->span,
+             "only numeric and bool casts are supported by the VM");
+    return EVAL_ABORT;
+  }
+  if (v.kind == VK_F32 || v.kind == VK_F64) {
+    double d = v.as.f;
+    if (tk == VK_F32 || tk == VK_F64) {
+      if (tk == VK_F32) {
+        d = (double)(float)d;
+      }
+      *out = v;
+      out->kind = tk;
+      out->as.f = d;
+      return EVAL_OK;
+    }
+    if (!isfinite(d) || d < -9223372036854775808.0 ||
+        d >= 18446744073709551616.0) {
+      vm_trap(vm, "R0002", "cast out of range", e->span);
+      return EVAL_ABORT;
+    }
+    if (vk_is_signed_int(tk)) {
+      int64_t sv = (int64_t)d;
+      *out = int_from_bits(tk, (uint64_t)sv);
+    } else {
+      uint64_t uv = d < 0.0 ? 0u : (uint64_t)d;
+      *out = int_from_bits(tk, uv);
+    }
+    return EVAL_OK;
+  }
+  if (vk_is_int(v.kind)) {
+    if (tk == VK_F32 || tk == VK_F64) {
+      double d = vk_is_signed_int(v.kind) ? (double)(int64_t)v.as.u
+                                          : (double)v.as.u;
+      if (tk == VK_F32) {
+        d = (double)(float)d;
+      }
+      memset(out, 0, sizeof(*out));
+      out->kind = tk;
+      out->as.f = d;
+      return EVAL_OK;
+    }
+    *out = int_from_bits(tk, v.as.u);
+    return EVAL_OK;
+  }
+  if (v.kind == VK_BOOL) {
+    if (vk_is_int(tk)) {
+      *out = int_from_bits(tk, v.as.b != 0 ? 1u : 0u);
+      return EVAL_OK;
+    }
+  }
+  vm_error(vm, "E0200", e->span, "unsupported cast operand");
+  return EVAL_ABORT;
+}
+
 static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
                      Value *out) {
   if (vm->aborted) {
@@ -2428,6 +2504,8 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
       int rc = eval_unary(vm, e, expect, out);
       return rc == EVAL_FLOW ? EVAL_FLOW : (rc == 0 ? EVAL_OK : EVAL_ABORT);
     }
+    case LANG_EXPR_CAST:
+      return eval_cast(vm, e, out);
     case LANG_EXPR_BINARY: {
       int rc = eval_binary(vm, e, expect, out);
       return rc == EVAL_FLOW ? EVAL_FLOW : (rc == 0 ? EVAL_OK : EVAL_ABORT);
@@ -2961,6 +3039,8 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
       return FLOW_BREAK;
     case LANG_STMT_CONTINUE:
       return FLOW_CONTINUE;
+    case LANG_STMT_UNCHECKED:
+      return exec_block(vm, st->as.unchecked_stmt.body);
     case LANG_STMT_DEFER:
       return FLOW_NORMAL;
     case LANG_STMT_MATCH: {

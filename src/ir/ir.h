@@ -114,6 +114,7 @@ typedef enum LangIrOp {
   LIR_ARRAY_SET,   /* type = array type; pops array,index,value; pushes array */
   LIR_STR_LEN,     /* pops STR; pushes U32 */
   LIR_STR_GET,     /* pops STR,index; pushes U32 */
+  LIR_CAST,        /* pops numeric/bool; pushes in->type */
   LIR_NEG,         /* type = operand/result type */
   LIR_NOT,         /* type = BOOL */
   LIR_BITNOT,      /* type = integer operand/result type */

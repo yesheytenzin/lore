@@ -470,6 +470,13 @@ static int check_function_structure(const LangIrModule *m, size_t fi,
           v_issue(&c, i, "string operation must produce u32");
         }
         break;
+      case LIR_CAST:
+        if (in->type == LANG_IR_NO_INDEX || in->type >= m->n_types ||
+            !(lang_ir_type_is_numeric(m, in->type) ||
+              in->type == LIR_T_BOOL)) {
+          v_issue(&c, i, "cast target must be numeric or bool");
+        }
+        break;
       case LIR_NOT:
         if (in->type != LIR_T_BOOL) {
           v_issue(&c, i, "not requires type bool");
@@ -854,6 +861,22 @@ static int check_function_dataflow(VerifyCtx *c) {
         }
         if (!v_pop(c, &cur, LIR_T_STR, pos) ||
             !v_push(c, &cur, LIR_T_U32, pos)) {
+          ok = -1;
+        }
+        break;
+      }
+      case LIR_CAST: {
+        uint32_t src_t = 0;
+        if (!v_pop_any(c, &cur, pos, &src_t)) {
+          ok = -1;
+          break;
+        }
+        if (!(lang_ir_type_is_numeric(m, src_t) || src_t == LIR_T_BOOL)) {
+          v_issue(c, pos, "cast operand must be numeric or bool");
+          ok = -1;
+          break;
+        }
+        if (!v_push(c, &cur, in->type, pos)) {
           ok = -1;
         }
         break;

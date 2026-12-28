@@ -99,12 +99,18 @@ def main(argv: list[str]) -> int:
         fail(errors, f"duplicate diagnostic code {code} in diagnostics.md")
       codes[code] = name
 
+  lexer_path = os.path.join(root, "src/frontend/lexer.c")
+  keyword_count = 0
+  if os.path.isfile(lexer_path):
+    lexer_text = read_text(lexer_path)
+    m = re.search(r"kKeywords\[\]\s*=\s*\{(.*?)\};", lexer_text, re.S)
+    if m:
+      keyword_count = len(re.findall(r'\{"[a-z0-9_]+"\s*,', m.group(1)))
   computed = {
       "compile_diagnostics": sum(1 for c in codes if c.startswith("E")),
       "runtime_traps": sum(1 for c in codes if c.startswith("R")),
       "lint_warnings": sum(1 for c in codes if c.startswith("W")),
-      # No keywords/builtins/prelude items are implemented in the scaffold.
-      "keywords": 0,
+      "keywords": keyword_count,
       "builtins": 0,
       "prelude_items": 0,
   }

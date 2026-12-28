@@ -752,13 +752,33 @@ static void audit_token_slice_text(const char *src, size_t len,
   dst[n] = '\0';
 }
 
+static int audit_tok_is_primitive_name(const char *src, size_t len,
+                                       const LangToken *tok) {
+  if (tok == NULL || tok->kind != LANG_TOK_IDENT) {
+    return 0;
+  }
+  static const char *const names[] = {
+      "void", "bool", "i8", "i16", "i32", "i64", "u8", "u16",
+      "u32", "u64", "isize", "usize", "f32", "f64", "str", "fn"};
+  size_t off = (size_t)tok->offset;
+  size_t n = (size_t)tok->length;
+  if (off > len || n > len - off) {
+    return 0;
+  }
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    if (strlen(names[i]) == n && memcmp(src + off, names[i], n) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* Raw pointer heuristic: `*` followed by `mut <type>`, a primitive builtin
  * type, or a PascalCase type name in non-expression position; lowercase named
  * types are accepted after strong type position tokens (`:`, `->`, `as`). */
 static int audit_raw_ptr_at(const char *src, size_t len,
                             const LangToken *tokens, size_t n_tokens,
                             size_t i, int *out_is_mut, size_t *out_type_idx) {
-  (void)len;
   if (i + 1u >= n_tokens) {
     return 0;
   }
@@ -794,6 +814,11 @@ static int audit_raw_ptr_at(const char *src, size_t len,
   }
   if (next->kind != LANG_TOK_IDENT) {
     return 0;
+  }
+  if (audit_tok_is_primitive_name(src, len, next)) {
+    *out_is_mut = 0;
+    *out_type_idx = i + 1u;
+    return 1;
   }
   unsigned char c0 = (unsigned char)src[next->offset];
   int upper = c0 >= 'A' && c0 <= 'Z';
@@ -972,7 +997,8 @@ static int audit_scan_source(const char *src, size_t len,
                      tok->line, tok->column, detail);
       continue;
     }
-    if (audit_tok_ident_eq(src, len, tok, "extern") && i + 2u < n_tokens) {
+    if ((tok->kind == LANG_TOK_KW_EXTERN ||
+         audit_tok_ident_eq(src, len, tok, "extern")) && i + 2u < n_tokens) {
       const LangToken *abi = &tokens[i + 1u];
       const LangToken *fn_tok = &tokens[i + 2u];
       if (abi->kind == LANG_TOK_STRING && fn_tok->kind == LANG_TOK_KW_FN &&
