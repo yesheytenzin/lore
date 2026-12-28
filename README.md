@@ -64,6 +64,7 @@ documented honestly in the Status section.
     frontend/ backend/ build/ lsp/ vm/ verify/ tools/ pkg/ ownership/
     conformance/           self-describing .lore tests (expect-error, expect-trap,
                            expect-lint, expect) + codes/ registry fixtures
+    differential/          VM-vs-native parity harness and corpus
   benchmarks/
     scale/gen.py           deterministic 1K..100M-LOC corpus generator
     harness/bbench.py      timing/RSS receipt harness
