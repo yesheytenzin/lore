@@ -1,0 +1,179 @@
+# 10 — Master implementation checklist
+
+Status key: `[x]` completed in this tree, `[~]` partial/started, `[ ]` not yet
+implemented. Updated 2026-12-29 during the parallel implementation batch.
+
+## Backend / codegen
+
+- [ ] 1. Extract SSA/register IR from stack IR (liveness, CFG, register allocation)
+- [ ] 2. Direct x86-64 backend: instruction selection, regalloc, SysV ABI, calls/returns
+- [ ] 3. `--emit=asm` textual assembly
+- [ ] 4. `--emit=obj` ELF object (sections, symbols, relocations, line tables)
+- [ ] 5. Direct ELF64 executable emitter for real programs (startup, stack, data/bss, W^X)
+- [ ] 6. Direct ARM64 backend + QEMU parity
+- [ ] 7. `lang build` uses direct backend; no C generation, no cc dependency
+- [ ] 8. CLI `--backend=direct|llvm` only; remove `--backend=c` / `--emit=c`
+- [ ] 9. `--emit=ir|asm|obj|elf` only
+- [ ] 10. TPDE-style/copy-and-patch fast dev backend
+- [ ] 11. LLVM release backend: LLVM IR, LTO, PGO/AutoFDO, BOLT
+- [ ] 12. Linker integration (wild/mold or built-in static linker; relocs/PLT/GOT)
+- [ ] 13. Shared ABI-versioned `librt`: alloc, strings, traps/frames, atomics, threads, channels, tasks
+- [ ] 14. Freestanding `--min-size` profile (no libc/CRT, section GC/ICF, compact layout)
+- [ ] 15. Cross-engine parity: VM oracle vs direct vs LLVM (stdout/exit/traps)
+- [ ] 16. Deterministic/reproducible native binaries + debug line info
+- [ ] 17. Delete C backend: remove `src/codegen/emit_c.*`, `lang_emit_c*` APIs, cc fork/exec, C golden tests/build assumptions
+- [ ] 18. Rewrite build docs/README/Makefile/scripts/gate for direct+LLVM only
+
+## Language frontend & semantics
+
+- [ ] 19. Generic function calls in native backend
+- [ ] 20. Generic structs/enums + monomorphization in VM/IR/native
+- [ ] 21. Generic enum payload construction/matching + destructuring (`Option::Some(x)`)
+- [ ] 22. Payload-binding patterns (`Shape::Circle(r)`); string literal patterns
+- [ ] 23. Recursive aggregate types by value
+- [ ] 24. Array return types in IR/direct/LLVM
+- [ ] 25. Unsized arrays/slices unifying with fixed arrays
+- [ ] 26. Traits/impls checking, static dispatch, coherence, bounds, associated types, default methods
+- [x] 27. Fix `impl Trait for Type` parsing collision with `for`
+- [~] 28. Effects `needs`/`provide` checking; contextual `needs` parsing fixed, checking pending
+- [ ] 29. `?` / `??` propagation and `From` conversion semantics
+- [ ] 30. Usable generic `Option`/`Result`; remove `OptionI32`/`ResultI32` shims
+- [ ] 31. `errdefer` semantics; deterministic drop
+- [ ] 32. `defer` in VM + direct/LLVM backends
+- [x] 33. Compound assignment `+= -= *= /= %=`
+- [ ] 34. `goto`, labeled loops, labeled `break`/`continue` in VM/direct/LLVM
+- [ ] 35. Execute in-language `test "..." { }` declarations
+- [ ] 36. Tuples, function values/closures, variadics
+- [ ] 37. Macros/derive system
+- [ ] 38. Operator overloading (if accepted)
+- [ ] 39. String interpolation `$"..."`; character literals; byte strings completeness
+- [x] 40. `const`/global loading in VM
+- [x] 41. `lang check` accepting struct constructors (`Point(3,4)`) and builtin prelude
+- [~] 42. Remove `extern "lang"` boilerplate; builtin prelude surface added, full print/println/assert_eq unification pending
+- [ ] 43. Checked narrowing casts; float→int trap parity VM/direct/LLVM
+- [ ] 44. `unchecked` requires cond precondition, `unchecked impl`, unsafe-op gating enforcement
+- [ ] 45. Module privacy E0371 / `pub` enforcement
+- [ ] 46. `self::`/`super::`, import aliases, wildcards, re-exports
+- [~] 47. `lang check` single-file import linking (in progress)
+- [~] 48. Machine-validate grammar against parser; parser keyword/grammar validation added, drift checks ongoing
+
+## Compiler architecture / incremental / optimizer
+
+- [ ] 49. Integrate query engine into compiler (currently `qe-demo` only)
+- [ ] 50. Persistent store-backed query graph + interface hashes in pipeline
+- [ ] 51. Red-green/early-cutoff invalidation in compiler pipeline
+- [ ] 52. Work-stealing scheduler, help-on-wait, cancellation/priority/preview
+- [ ] 53. Per-item scheduling + parallel frontend/typecheck
+- [ ] 54. SIMD/multithreaded lexer
+- [ ] 55. Sharded interning; arena lifecycle/free-on-emit
+- [ ] 56. Precompiled stdlib/runtime headers
+- [ ] 57. Multi-module parallel emit; incremental build of one module + link
+- [ ] 58. Test-selection reachability graph; `lang test` skip-unchanged
+- [ ] 59. Store scale: 100M size/RSS, crash/torn-write, cache budgets, concurrent readers
+- [ ] 60. Optimizer: inlining, SSA/loop opts, copy/scalar replacement
+- [ ] 61. Proof-backed bounds/overflow check elision
+- [ ] 62. Static devirtualization; PGO-driven optimization
+- [ ] 63. Layout engine: niche enums, field reorder, SoA, small strings, compact layout
+- [ ] 64. 100M-LOC full scale run on ≥64-core host
+- [ ] 65. Thread scaling curve 1→64 cores; peak RSS receipts; root/import/whitespace edit scenarios
+
+## Safety / ownership / contracts / verification
+
+- [ ] 66. Runtime contract checks (`requires`/`ensures`) in VM/direct/LLVM
+- [ ] 67. Runtime refinement enforcement
+- [ ] 68. `lang verify` SMT/Z3 backend
+- [ ] 69. Obligation cache, `--verify-explain`, richer predicate support
+- [ ] 70. Ownership: partial moves, view escape in aggregates, error-path `errdefer` interactions
+- [ ] 71. Waiver registry/policy (`allow_unproved_unchecked`), obligation-site binding across verify/audit
+- [ ] 72. Trap registry expansion beyond R0001–R0003 + VM/direct/LLVM frame/backtrace parity
+- [ ] 73. Lean/Coq proofs of type/ownership/verifier soundness
+- [ ] 74. TCB audit document
+- [~] 75. Model-checking library, property tests with shrinking, mutation/fuzz harness (deterministic fuzz smoke added)
+
+## Concurrency / async
+
+- [ ] 76. `chan[T]`, `mutex[T]`, `atomic[T]` types/runtime
+- [ ] 77. `spawn`, `scope`, structured tasks, timers, cancellation
+- [ ] 78. Lock-free bounded channels, futex waits, work-stealing M:N runtime
+- [ ] 79. `Send`/`Share` checks and race-freedom enforcement
+- [ ] 80. TSan concurrency suite in CI/gate
+- [ ] 81. `sync/tasks` stdlib
+
+## Standard library
+
+- [ ] 82. `Vec`, `Map`, `Set`, slices, arenas/regions
+- [ ] 83. Generic `Option`/`Result` combinators + payload extraction
+- [ ] 84. `io`: files, buffered writers/readers, formatting, `Read`/`Write` traits
+- [ ] 85. `fs/os/time/process`
+- [ ] 86. json, toml, csv, regex, compress (deflate/zstd), hash (BLAKE3/SHA)
+- [ ] 87. sync, tasks, property testing, verify stdlib
+- [ ] 88. Native-build array-returning helpers (`swap_pair_*`, `reverse_*`)
+- [ ] 89. Replace limit functions with const/global where semantics allow
+- [ ] 90. Reduce remaining width/arity-suffixed stdlib APIs
+- [ ] 91. Optional web/network/UI stdlib scopes per spec
+
+## Tooling
+
+- [~] 92. fmt: config file, width/style options, comment/CST preservation, organize imports (in progress)
+- [ ] 93. lint: rules beyond W0101, structured fixes, W0200 deprecation
+- [ ] 94. fix: migration/deprecation codemods, compatibility corpus
+- [~] 95. doc: full reference tree generation, doc-tests, website (in progress)
+- [~] 96. audit: policy config, waiver enforcement, improve raw-pointer heuristics (in progress)
+- [ ] 97. test: execute in-language tests, reachability selection, `--native`/engine flags
+- [~] 98. LSP: incremental sync, warnings/lints, cross-file/workspace index (in progress)
+- [ ] 99. LSP: references, rename, code actions, signature help, semantic tokens
+- [ ] 100. LSP: context-aware completion, resolve, cancellation, tracing/config
+- [~] 101. Tree-sitter grammar + editor integrations/highlighting (in progress)
+- [ ] 102. Package manager: git/registry/network/signed registry protocol
+- [ ] 103. Package manager: add/remove/update, workspaces, richer TOML, symlink policy
+- [x] 104. Register E0345 in diagnostics registry
+- [~] 105. Release tooling: tarballs, SBOM, provenance/signing, CVE/security process (in progress)
+- [~] 106. Onboarding walkthrough, docs site, changelog (changelog added, walkthrough/site pending)
+
+## Benchmarks / scale / CI / testing
+
+- [ ] 107. Runtime benchmark corpus in Lang/C/Rust/Zig/Go with parity outputs
+- [ ] 108. Memory/RSS benchmark corpus
+- [ ] 109. Binary-size suite vs Zig/C/Rust; real-program hello ≤ 4 KiB
+- [ ] 110. Pinned-host receipts and gates for runtime/memory/size/compile
+- [x] 111. CI workflows (`.github/workflows/ci.yml`)
+- [ ] 112. Nightly full suite + sanitizer matrix (ASan/UBSan/TSan)
+- [~] 113. Fuzz targets/corpora (mutation fuzz smoke harness added)
+- [~] 114. Property/mutation testing in gate (fuzz + differential harnesses added)
+- [~] 115. Differential harness VM vs direct vs LLVM over full corpus (VM vs native C backend harness added)
+- [ ] 116. Golden diagnostics/IR/asm/obj/ELF snapshots
+- [~] 117. Expand conformance suite; run `tests/conformance/codes/*`
+- [x] 118. Remove/make testable skipped E0000 fixture
+
+## Bootstrap / proofs / compatibility / platform
+
+- [ ] 119. Self-hosting compiler subset in Lang
+- [ ] 120. Pinned stage0, stage1/stage2/stage3 fixpoint equality
+- [ ] 121. Dual stdlib bootstrap; offline reproducible bootstrap
+- [ ] 122. Stability tiers, deprecation cycle, compatibility corpus, migration guide
+- [x] 123. Versioned changelog/release notes (`CHANGELOG.md`)
+- [ ] 124. ARM64, macOS/Windows, cross-compile, dynamic linking
+- [ ] 125. Spec cleanup: reconcile planned/deferred markers
+- [~] 126. Features matrix expansion beyond 17 (expanded to 23 features)
+- [~] 127. Diagnostics registry expansion to planned codes/traps/lints (E0345 registered)
+- [x] 128. Enforce budgets for builtins and prelude_items
+- [x] 129. Grammar machine validation in spec-check
+- [ ] 130. Version freeze/stability beyond `0.0.1-scaffold`
+
+## Explicitly deferred / non-goals
+
+- [ ] 131. GC/RC/allocator interfaces
+- [ ] 132. Custom calling conventions
+- [ ] 133. Package build scripts
+- [ ] 134. Registry publisher API
+- [ ] 135. Distributed caches
+- [ ] 136. Forced preemption of pure-compute tasks
+- [ ] 137. User-defined/generic exceptions
+- [ ] 138. Higher-kinded/blanket traits
+- [ ] 139. Dynamic trait objects/blanket impls
+- [ ] 140. Dependent types beyond refinement subset
+- [ ] 141. Full self-hosting before subset fixpoint
+- [ ] 142. Macros beyond cached derive (if rejected)
+
+C remains allowed only as an `extern "C"` FFI ABI target and benchmark
+competitor; it is not to remain in the Lang build/codegen pipeline.
