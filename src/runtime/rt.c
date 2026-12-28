@@ -1018,13 +1018,27 @@ typedef struct RtChanNode {
     uint8_t data[];
 } RtChanNode;
 
+/* Bounded-channel layout constants. Payload cells start with an 8-byte
+ * sequence tag (RT_CHAN_HDR) so payloads are naturally aligned; small rings
+ * pad cells to a cache line to avoid false sharing, while large rings use
+ * the rounded payload stride to keep ring memory proportional to payload. */
 #define RT_CHAN_ALIGN 64u
 #define RT_CHAN_CLOSED_BIT (UINT64_C(1) << 63)
 #define RT_CHAN_POS_MASK (RT_CHAN_CLOSED_BIT - UINT64_C(1))
 /* Short spin before parking on a futex/condition wait. Channel hand-offs
- * between running workers usually complete within a few hundred cycles. */
+ * between running workers usually complete within a few hundred cycles;
+ * 64 relaxations bound wasted spinning when a peer is descheduled. */
 #define RT_CHAN_SPIN 64u
+/* Per-cell header: one _Atomic uint64_t sequence tag preceding the payload. */
 #define RT_CHAN_HDR 8u
+/* Valid typed element sizes are 1..RT_CHAN_MAX_ELEM_SIZE bytes (an explicit
+ * elem_size of 0 is normalized to 1). The 1 MiB bound matches the mutex
+ * payload limit and bounds per-message copies and ring cell strides. */
+#define RT_CHAN_MAX_ELEM_SIZE 1048576u
+/* Pad cells to RT_CHAN_ALIGN up to this capacity (4096 * 64 B = 256 KiB of
+ * ring storage); above it the payload-proportional stride avoids large
+ * memory overhead for big channels. */
+#define RT_CHAN_PAD_MAX_CAP 4096u
 #define RT_CHAN_INLINE static inline __attribute__((always_inline))
 
 static void rt_chan_relax(void) {
@@ -1137,7 +1151,7 @@ RT_CHAN_INLINE bool rt_chan_recv_drained(RtChan *c);
 RtChan *rt_chan_create_typed(int32_t capacity, uint32_t elem_size) {
     RtChan *c;
     size_t esize = elem_size == 0u ? 1u : (size_t)elem_size;
-    if (esize > 1048576u) {
+    if (esize > (size_t)RT_CHAN_MAX_ELEM_SIZE) {
         rt_trap_detail(RT_TRAP_R0000, "channel element size out of range");
     }
     {
@@ -1177,7 +1191,7 @@ RtChan *rt_chan_create_typed(int32_t capacity, uint32_t elem_size) {
         uint8_t *tags;
         c->bounded = true;
         c->cap = cap;
-        if (cap <= 4096u && stride < RT_CHAN_ALIGN) {
+        if (cap <= (size_t)RT_CHAN_PAD_MAX_CAP && stride < RT_CHAN_ALIGN) {
             stride = RT_CHAN_ALIGN;
         }
         c->cell_stride = stride;
@@ -2151,165 +2165,8 @@ void rt_mutex_swap(RtMutex *m, const void *in, void *out) {
 }
 
 /* Atomic ordering codes: 0 relaxed, 1 acquire, 2 release, 3 acq_rel,
- * 4 seq_cst. */
-static uint64_t rt_atomic_mask(uint32_t width) {
-    if (width == 8u) {
-        return UINT64_C(0xFF);
-    }
-    if (width == 32u) {
-        return UINT64_C(0xFFFFFFFF);
-    }
-    return UINT64_MAX;
-}
-
-static uint64_t rt_atomic_raw_load(RtAtomic *a, int order) {
-    if (a->width == 64u) {
-        switch (order) {
-        case 0: return (uint64_t)atomic_load_explicit(&a->v64, memory_order_relaxed);
-        case 1: return (uint64_t)atomic_load_explicit(&a->v64, memory_order_acquire);
-        case 4: return (uint64_t)atomic_load_explicit(&a->v64, memory_order_seq_cst);
-        default: break;
-        }
-    } else {
-        uint32_t v;
-        switch (order) {
-        case 0: v = atomic_load_explicit(&a->v32, memory_order_relaxed); break;
-        case 1: v = atomic_load_explicit(&a->v32, memory_order_acquire); break;
-        case 4: v = atomic_load_explicit(&a->v32, memory_order_seq_cst); break;
-        default: rt_trap_detail(RT_TRAP_R0000, "invalid atomic load ordering");
-        }
-        return (uint64_t)v & rt_atomic_mask(a->width);
-    }
-    rt_trap_detail(RT_TRAP_R0000, "invalid atomic load ordering");
-}
-
-static void rt_atomic_raw_store(RtAtomic *a, uint64_t bits, int order) {
-    bits &= rt_atomic_mask(a->width);
-    if (a->width == 64u) {
-        switch (order) {
-        case 0: atomic_store_explicit(&a->v64, bits, memory_order_relaxed); return;
-        case 2: atomic_store_explicit(&a->v64, bits, memory_order_release); return;
-        case 4: atomic_store_explicit(&a->v64, bits, memory_order_seq_cst); return;
-        default: break;
-        }
-    } else {
-        uint32_t v = (uint32_t)bits;
-        switch (order) {
-        case 0: atomic_store_explicit(&a->v32, v, memory_order_relaxed); return;
-        case 2: atomic_store_explicit(&a->v32, v, memory_order_release); return;
-        case 4: atomic_store_explicit(&a->v32, v, memory_order_seq_cst); return;
-        default: break;
-        }
-    }
-    rt_trap_detail(RT_TRAP_R0000, "invalid atomic store ordering");
-}
-
-static uint64_t rt_atomic_raw_add(RtAtomic *a, uint64_t delta, int order) {
-    uint64_t mask = rt_atomic_mask(a->width);
-    memory_order mo;
-    delta &= mask;
-    if (a->width == 8u) {
-        uint32_t old;
-        uint32_t d = (uint32_t)delta;
-        switch (order) {
-        case 0: mo = memory_order_relaxed; break;
-        case 1: mo = memory_order_acquire; break;
-        case 2: mo = memory_order_release; break;
-        case 3: mo = memory_order_acq_rel; break;
-        case 4: mo = memory_order_seq_cst; break;
-        default: rt_trap_detail(RT_TRAP_R0000, "invalid atomic add");
-        }
-        old = atomic_load_explicit(&a->v32, memory_order_relaxed);
-        for (;;) {
-            uint32_t next = (old + d) & UINT32_C(0xFF);
-            if (atomic_compare_exchange_weak_explicit(
-                    &a->v32, &old, next, mo, memory_order_relaxed)) {
-                return (uint64_t)old & UINT64_C(0xFF);
-            }
-        }
-    }
-    if (a->width == 64u) {
-        switch (order) {
-        case 0: return (uint64_t)atomic_fetch_add_explicit(&a->v64, delta, memory_order_relaxed);
-        case 1: return (uint64_t)atomic_fetch_add_explicit(&a->v64, delta, memory_order_acquire);
-        case 2: return (uint64_t)atomic_fetch_add_explicit(&a->v64, delta, memory_order_release);
-        case 3: return (uint64_t)atomic_fetch_add_explicit(&a->v64, delta, memory_order_acq_rel);
-        case 4: return (uint64_t)atomic_fetch_add_explicit(&a->v64, delta, memory_order_seq_cst);
-        default: break;
-        }
-    } else if (a->width == 32u) {
-        uint32_t d = (uint32_t)delta;
-        switch (order) {
-        case 0: return (uint64_t)atomic_fetch_add_explicit(&a->v32, d, memory_order_relaxed);
-        case 1: return (uint64_t)atomic_fetch_add_explicit(&a->v32, d, memory_order_acquire);
-        case 2: return (uint64_t)atomic_fetch_add_explicit(&a->v32, d, memory_order_release);
-        case 3: return (uint64_t)atomic_fetch_add_explicit(&a->v32, d, memory_order_acq_rel);
-        case 4: return (uint64_t)atomic_fetch_add_explicit(&a->v32, d, memory_order_seq_cst);
-        default: break;
-        }
-    }
-    rt_trap_detail(RT_TRAP_R0000, "invalid atomic add");
-}
-
-static uint64_t rt_atomic_raw_cas(RtAtomic *a, uint64_t expected,
-                                  uint64_t desired, int order) {
-    uint64_t mask = rt_atomic_mask(a->width);
-    expected &= mask;
-    desired &= mask;
-    if (a->width == 64u) {
-        uint64_t exp = expected;
-        switch (order) {
-        case 0:
-            (void)atomic_compare_exchange_strong_explicit(&a->v64, &exp, desired, memory_order_relaxed,
-                                              memory_order_relaxed);
-            return exp;
-        case 1:
-            (void)atomic_compare_exchange_strong_explicit(&a->v64, &exp, desired, memory_order_acquire,
-                                              memory_order_acquire);
-            return exp;
-        case 2:
-            (void)atomic_compare_exchange_strong_explicit(&a->v64, &exp, desired, memory_order_release,
-                                              memory_order_relaxed);
-            return exp;
-        case 3:
-            (void)atomic_compare_exchange_strong_explicit(&a->v64, &exp, desired, memory_order_acq_rel,
-                                              memory_order_acquire);
-            return exp;
-        case 4:
-            (void)atomic_compare_exchange_strong_explicit(&a->v64, &exp, desired, memory_order_seq_cst,
-                                              memory_order_seq_cst);
-            return exp;
-        default: break;
-        }
-    } else {
-        uint32_t exp = (uint32_t)expected;
-        uint32_t des = (uint32_t)desired;
-        switch (order) {
-        case 0:
-            (void)atomic_compare_exchange_strong_explicit(&a->v32, &exp, des, memory_order_relaxed,
-                                              memory_order_relaxed);
-            return (uint64_t)exp & mask;
-        case 1:
-            (void)atomic_compare_exchange_strong_explicit(&a->v32, &exp, des, memory_order_acquire,
-                                              memory_order_acquire);
-            return (uint64_t)exp & mask;
-        case 2:
-            (void)atomic_compare_exchange_strong_explicit(&a->v32, &exp, des, memory_order_release,
-                                              memory_order_relaxed);
-            return (uint64_t)exp & mask;
-        case 3:
-            (void)atomic_compare_exchange_strong_explicit(&a->v32, &exp, des, memory_order_acq_rel,
-                                              memory_order_acquire);
-            return (uint64_t)exp & mask;
-        case 4:
-            (void)atomic_compare_exchange_strong_explicit(&a->v32, &exp, des, memory_order_seq_cst,
-                                              memory_order_seq_cst);
-            return (uint64_t)exp & mask;
-        default: break;
-        }
-    }
-    rt_trap_detail(RT_TRAP_R0000, "invalid atomic cas");
-}
+ * 4 seq_cst. The width/order decoding lives once in rt.h's inline helpers;
+ * these ABI entry points validate the argument range and delegate to them. */
 
 RtAtomic *rt_atomic_create_typed(uint64_t initial_bits, uint32_t width) {
     RtAtomic *a;
@@ -2328,9 +2185,10 @@ RtAtomic *rt_atomic_create_typed(uint64_t initial_bits, uint32_t width) {
     if (width == 64u) {
         atomic_store_explicit(&a->v64, initial_bits, memory_order_seq_cst);
     } else {
-        atomic_store_explicit(&a->v32,
-                         (uint32_t)(initial_bits & rt_atomic_mask(width)),
-                         memory_order_seq_cst);
+        atomic_store_explicit(
+            &a->v32,
+            (uint32_t)(initial_bits & rt_atomic_width_mask(width)),
+            memory_order_seq_cst);
     }
     return (RtAtomic *)rt_register(a);
 }
@@ -2342,33 +2200,32 @@ RtAtomic *rt_atomic_create(int64_t initial) {
 }
 
 uint64_t rt_atomic_load_ord(RtAtomic *a, int32_t order) {
-    if (a == NULL || order < 0 || order > 4) {
+    if (a == NULL) {
         rt_trap_detail(RT_TRAP_R0000, "null or invalid atomic load");
     }
-    return rt_atomic_raw_load(a, (int)order) & rt_atomic_mask(a->width);
+    return rt_atomic_load_inl(a, order, a->width);
 }
 
 void rt_atomic_store_ord(RtAtomic *a, uint64_t bits, int32_t order) {
-    if (a == NULL || order < 0 || order > 4) {
+    if (a == NULL) {
         rt_trap_detail(RT_TRAP_R0000, "null or invalid atomic store");
     }
-    rt_atomic_raw_store(a, bits, (int)order);
+    rt_atomic_store_inl(a, bits, order, a->width);
 }
 
 uint64_t rt_atomic_add_ord(RtAtomic *a, uint64_t delta, int32_t order) {
-    if (a == NULL || order < 0 || order > 4) {
+    if (a == NULL) {
         rt_trap_detail(RT_TRAP_R0000, "null or invalid atomic add");
     }
-    return rt_atomic_raw_add(a, delta, (int)order) & rt_atomic_mask(a->width);
+    return rt_atomic_add_inl(a, delta, order, a->width);
 }
 
 uint64_t rt_atomic_cas_ord(RtAtomic *a, uint64_t expected, uint64_t desired,
                            int32_t order) {
-    if (a == NULL || order < 0 || order > 4) {
+    if (a == NULL) {
         rt_trap_detail(RT_TRAP_R0000, "null or invalid atomic cas");
     }
-    return rt_atomic_raw_cas(a, expected, desired, (int)order) &
-           rt_atomic_mask(a->width);
+    return rt_atomic_cas_inl(a, expected, desired, order, a->width);
 }
 
 void rt_atomic_fence_ord(int32_t order) {
@@ -2425,7 +2282,7 @@ bool rt_atomic_wait(RtAtomic *a, uint64_t expected, int64_t timeout_ms) {
     if (a == NULL) {
         rt_trap_detail(RT_TRAP_R0000, "null atomic wait");
     }
-    mask = rt_atomic_mask(a->width);
+    mask = rt_atomic_width_mask(a->width);
     expected &= mask;
     if (rt_task_self() != NULL) {
         int64_t mono_deadline = 0;
@@ -2438,7 +2295,7 @@ bool rt_atomic_wait(RtAtomic *a, uint64_t expected, int64_t timeout_ms) {
         (void)pthread_mutex_lock(&a->wmu);
         gen = a->wake_gen;
         for (;;) {
-            if ((rt_atomic_raw_load(a, 1) & mask) != expected) {
+            if (rt_atomic_load_inl(a, 1, a->width) != expected) {
                 (void)pthread_mutex_unlock(&a->wmu);
                 return true;
             }
@@ -2485,7 +2342,7 @@ bool rt_atomic_wait(RtAtomic *a, uint64_t expected, int64_t timeout_ms) {
     (void)pthread_mutex_lock(&a->wmu);
     gen = a->wake_gen;
     for (;;) {
-        if ((rt_atomic_raw_load(a, 1) & mask) != expected) {
+        if (rt_atomic_load_inl(a, 1, a->width) != expected) {
             (void)pthread_mutex_unlock(&a->wmu);
             return true;
         }

@@ -808,7 +808,19 @@ void rt_atomic_wake_all(RtAtomic *atomic);
 /* Inline atomic fast paths used by generated C so common 64/32/8-bit
  * operations lower to a single C11 atomic instruction after constant
  * width/order folding. The exported functions above remain the runtime
- * ABI for VM and out-of-line callers. */
+ * ABI for VM, LLVM, native, and other out-of-line callers; rt.c implements
+ * them by delegating to these same helpers so the width/order mapping has
+ * one definition instead of a duplicated out-of-line fast path. */
+static inline uint64_t rt_atomic_width_mask(uint32_t width) {
+    if (width == 8u) {
+        return UINT64_C(0xFF);
+    }
+    if (width == 32u) {
+        return UINT64_C(0xFFFFFFFF);
+    }
+    return UINT64_MAX;
+}
+
 static inline uint64_t rt_atomic_load_inl(RtAtomic *a, int32_t order,
                                           uint32_t width) {
     if (a == NULL) {
@@ -829,15 +841,14 @@ static inline uint64_t rt_atomic_load_inl(RtAtomic *a, int32_t order,
         case 4: v = atomic_load_explicit(&a->v32, memory_order_seq_cst); break;
         default: rt_trap_detail(RT_TRAP_R0000, "invalid atomic load ordering");
         }
-        return (uint64_t)v & (width == 8u ? UINT64_C(0xFF) : UINT64_C(0xFFFFFFFF));
+        return (uint64_t)v & rt_atomic_width_mask(width);
     }
     rt_trap_detail(RT_TRAP_R0000, "invalid atomic load ordering");
 }
 
 static inline void rt_atomic_store_inl(RtAtomic *a, uint64_t bits,
                                        int32_t order, uint32_t width) {
-    uint64_t mask = width == 8u ? UINT64_C(0xFF) :
-                    (width == 32u ? UINT64_C(0xFFFFFFFF) : UINT64_MAX);
+    uint64_t mask = rt_atomic_width_mask(width);
     bits &= mask;
     if (a == NULL) {
         rt_trap_detail(RT_TRAP_R0000, "null or invalid atomic store");
@@ -863,8 +874,7 @@ static inline void rt_atomic_store_inl(RtAtomic *a, uint64_t bits,
 
 static inline uint64_t rt_atomic_add_inl(RtAtomic *a, uint64_t delta,
                                          int32_t order, uint32_t width) {
-    uint64_t mask = width == 8u ? UINT64_C(0xFF) :
-                    (width == 32u ? UINT64_C(0xFFFFFFFF) : UINT64_MAX);
+    uint64_t mask = rt_atomic_width_mask(width);
     delta &= mask;
     if (a == NULL) {
         rt_trap_detail(RT_TRAP_R0000, "null or invalid atomic add");
@@ -916,8 +926,7 @@ static inline uint64_t rt_atomic_add_inl(RtAtomic *a, uint64_t delta,
 static inline uint64_t rt_atomic_cas_inl(RtAtomic *a, uint64_t expected,
                                          uint64_t desired, int32_t order,
                                          uint32_t width) {
-    uint64_t mask = width == 8u ? UINT64_C(0xFF) :
-                    (width == 32u ? UINT64_C(0xFFFFFFFF) : UINT64_MAX);
+    uint64_t mask = rt_atomic_width_mask(width);
     expected &= mask;
     desired &= mask;
     if (a == NULL) {
