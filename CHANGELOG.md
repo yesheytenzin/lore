@@ -3,6 +3,34 @@
 All notable changes to Lore are documented here. Versions use
 `MAJOR.MINOR.PATCH-mN` pre-1.0; see `docs/internals/release-process.md`.
 
+### Fixed
+
+- Review hardening across compiler, VM/runtime, stdlib, and tests:
+  - Bumped bytecode format version to 10 after new enum-payload/slot opcodes
+    and updated versioned docs/goldens/tool expectations; zero-function
+    library modules now validate strings/types/globals; proof-flag caches are
+    keyed by module analysis fingerprints; 8-bit helper opcodes stay out of
+    optimizer rewrites as documented; move paths cover 64 segments and reject
+    deeper paths instead of truncating; place hashing includes root identity.
+  - Throwing method calls now propagate `may_throw` through sema effect
+    analysis and get `BC_EXC_CHECK` in lowering, so `try`/`catch`, cleanup,
+    and exception frame tracking work for method calls; C frame reachability
+    now follows the call graph transitively.
+  - VM compact `u8`/`i8` buffers guard capacity overflow, consolidate duplicated
+    compact dispatch into helpers, and serve shared (`&T`) references from
+    per-buffer shadow cells so read-only borrows do not promote the whole
+    vector to tagged `Value` slots; mutable refs still promote. Channel runtime
+    constants are named/documented and duplicate atomic fast paths are unified.
+  - `Vec` growth rejects `cap > 2^30 / 2` before doubling and names its
+    capacity/initial constants; `str_digit` enforces its `0..9` contract;
+    string ASCII/parse bounds are named.
+  - Conformance runner validates `--jobs`/`--shard`, reports crashed shards
+    exactly once, and terminates/reaps shard processes on signals before temp
+    cleanup. Tool tests use safe file loops, count help checks, and verify
+    stdlib `unchecked` coverage through `lore audit` instead of a text scanner.
+  - Bytecode format is now version 10 (from version 9); recompile stale
+    artifacts/caches.
+
 ### Changed
 
 - Renamed the project and language from Aegir to Lore: the CLI/binary is
