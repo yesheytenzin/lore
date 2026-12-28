@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aegir runtime benchmark and compile-time budget runner."""
+"""Lore runtime benchmark and compile-time budget runner."""
 
 from __future__ import annotations
 
@@ -90,12 +90,12 @@ def make_medium_package(root, modules=40):
     pkg = root / "pkg"
     mods = pkg / "mods"
     mods.mkdir(parents=True, exist_ok=True)
-    (pkg / "lang.toml").write_text(
-        'name = "benchpkg"\nversion = "0.1.0"\nentry = "main.agr"\n',
+    (pkg / "lore.toml").write_text(
+        'name = "benchpkg"\nversion = "0.1.0"\nentry = "main.lore"\n',
         encoding="utf-8",
     )
     for i in range(modules):
-        (mods / f"m{i}.agr").write_text(
+        (mods / f"m{i}.lore").write_text(
             f"pub i32 m{i}(i32 x) {{ return x + 1; }}\n", encoding="utf-8"
         )
     lines = [f"import mods::m{i};" for i in range(modules)]
@@ -107,7 +107,7 @@ def make_medium_package(root, modules=40):
     lines.append("    print_nl();")
     lines.append("    return 0;")
     lines.append("}")
-    (pkg / "main.agr").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (pkg / "main.lore").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return pkg
 
 
@@ -135,15 +135,15 @@ def make_generic_probe(path, funcs=80):
 def make_dep_dag(root, deps=10):
     root.mkdir(parents=True, exist_ok=True)
     main_lines = []
-    manifest = ['name = "benchdag"', 'version = "0.1.0"', 'entry = "main.agr"',
+    manifest = ['name = "benchdag"', 'version = "0.1.0"', 'entry = "main.lore"',
                 "", "[dependencies]"]
     for i in range(deps):
         d = root / f"dep{i}"
         d.mkdir(parents=True, exist_ok=True)
-        (d / "lang.toml").write_text(
+        (d / "lore.toml").write_text(
             f'name = "dep{i}"\nversion = "0.1.0"\n', encoding="utf-8"
         )
-        (d / f"dep{i}.agr").write_text(
+        (d / f"dep{i}.lore").write_text(
             f"pub i32 dep{i}_value() {{\n    return {i + 1};\n}}\n",
             encoding="utf-8",
         )
@@ -159,8 +159,8 @@ def make_dep_dag(root, deps=10):
         "    return 0;",
         "}",
     ])
-    (root / "lang.toml").write_text("\n".join(manifest) + "\n", encoding="utf-8")
-    (root / "main.agr").write_text("\n".join(main_lines) + "\n", encoding="utf-8")
+    (root / "lore.toml").write_text("\n".join(manifest) + "\n", encoding="utf-8")
+    (root / "main.lore").write_text("\n".join(main_lines) + "\n", encoding="utf-8")
     return root
 
 
@@ -170,7 +170,7 @@ def measure_dep_dag(lang, td_path, iterations):
     # Warm once to establish the deterministic lockfile, then remove build
     # outputs and the isolated cache before each cold timed build.
     warm_env = os.environ.copy()
-    warm_env["LANG_CACHE"] = str(td_path / "dag_cache_warm")
+    warm_env["LORE_CACHE"] = str(td_path / "dag_cache_warm")
     wr = run([lang, "build", "-o", str(td_path / "dag_warm")], cwd=str(pkg),
              env=warm_env, timeout=120)
     if wr.returncode != 0:
@@ -183,7 +183,7 @@ def measure_dep_dag(lang, td_path, iterations):
             cache = td_path / f"dag_cache_{jobs}"
             shutil.rmtree(cache, ignore_errors=True)
             env = os.environ.copy()
-            env["LANG_CACHE"] = str(cache)
+            env["LORE_CACHE"] = str(cache)
             t0 = time.perf_counter()
             r = run([lang, "build", "-j" + jobs, "-o",
                      str(td_path / f"dag_out_{jobs}")],
@@ -200,7 +200,7 @@ def measure_dep_dag(lang, td_path, iterations):
 
 def measure_compile(lang, td_path, budgets, iterations):
     out = {"budgets": {}}
-    hello = ROOT / "examples/tour/hello.agr"
+    hello = ROOT / "examples/tour/hello.lore"
     hc = timed_median_ms([lang, "check", str(hello)], iters=iterations)
     out["hello_check_ms"] = hc["median_ms"]
     out["hello_check_stdev_ms"] = hc["stdev_ms"]
@@ -218,7 +218,7 @@ def measure_compile(lang, td_path, budgets, iterations):
         out["hello_binary_bytes"] = 11 ** 9
         out["hello_startup_ms"] = 1e9
 
-    probe = td_path / "stdlib_probe.agr"
+    probe = td_path / "stdlib_probe.lore"
     probe.write_text(
         "import collections::vec;\n"
         "import collections::map;\n"
@@ -259,7 +259,7 @@ def measure_compile(lang, td_path, budgets, iterations):
         out["cached_build_stdev_ms"] = cb["stdev_ms"]
         inc_times = []
         for k in range(iterations):
-            mod = pkg / "mods" / "m0.agr"
+            mod = pkg / "mods" / "m0.lore"
             mod.write_text(
                 f"pub i32 m0(i32 x) {{ return x + {2 + k}; }}\n", encoding="utf-8"
             )
@@ -271,7 +271,7 @@ def measure_compile(lang, td_path, budgets, iterations):
             statistics.stdev(inc_times) if len(inc_times) > 1 else 0.0
         )
 
-    generic = td_path / "generic_probe.agr"
+    generic = td_path / "generic_probe.lore"
     make_generic_probe(generic)
     gc = timed_median_ms([lang, "check", str(generic)], iters=iterations)
     out["generic_check_ms"] = gc["median_ms"]
@@ -296,7 +296,7 @@ def measure_compile(lang, td_path, budgets, iterations):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--lang", default=str(ROOT / "build/release/aegir"))
+    ap.add_argument("--lang", default=str(ROOT / "build/release/lore"))
     ap.add_argument("--check", action="store_true",
                     help="fail on transitional regression boundaries or compile budgets")
     ap.add_argument("--strict", action="store_true",
@@ -335,12 +335,12 @@ def main():
     if not args.json:
         print(f"{'benchmark':<10} {'lang ms':>10} {'C ms':>10} "
               f"{'Rust ms':>10} {'L/C':>7} {'L/Rust':>7}")
-    with tempfile.TemporaryDirectory(prefix="aegir-bench-") as td:
+    with tempfile.TemporaryDirectory(prefix="lore-bench-") as td:
         td_path = pathlib.Path(td)
         for name in BENCHMARKS:
             bdir = ROOT / "benchmarks" / name
             expected = (bdir / "expected.txt").read_bytes()
-            lang_src = bdir / "bench.agr"
+            lang_src = bdir / "bench.lore"
             c_src = bdir / "bench.c"
             rs_src = bdir / "bench.rs"
             lang_bin = td_path / f"{name}_agr"
@@ -348,7 +348,7 @@ def main():
             rs_bin = td_path / f"{name}_rust"
             r = run([lang, "build", str(lang_src), "-O2", "-o", str(lang_bin)])
             if r.returncode != 0:
-                failures.append(f"{name}: aegir build failed: {r.stderr.decode(errors='replace')[:200]}")
+                failures.append(f"{name}: lore build failed: {r.stderr.decode(errors='replace')[:200]}")
                 continue
             r = run([cc, "-std=c11", "-O2", "-pthread", str(c_src), "-o", str(c_bin)])
             if r.returncode != 0:
@@ -468,9 +468,9 @@ def main():
     out_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     md_path = out_path.with_suffix(".md")
     md = [
-        f"# Aegir benchmark summary ({version})",
+        f"# Lore benchmark summary ({version})",
         "",
-        "Generated by `tools/bench/run_bench.py` / `aegir bench`; times are",
+        "Generated by `tools/bench/run_bench.py` / `lore bench`; times are",
         "medians of interleaved repeated rounds after a warmup on fixed",
         "deterministic inputs; per-run standard deviations are recorded in",
         "the JSON summary.",
@@ -479,7 +479,7 @@ def main():
         "",
         "## Runtime (release native vs C -O2 and Rust -O)",
         "",
-        "| Benchmark | Aegir ms | C ms | Rust ms | L/C | L/Rust |",
+        "| Benchmark | Lore ms | C ms | Rust ms | L/C | L/Rust |",
         "|---|---:|---:|---:|---:|---:|",
     ]
     for name in BENCHMARKS:
@@ -502,8 +502,8 @@ def main():
             "",
             "| Metric | Value | Budget |",
             "|---|---:|---:|",
-            f"| `aegir check` hello | {comp.get('hello_check_ms', 0):.2f} ms | {b.get('max_hello_check_ms')} ms |",
-            f"| `aegir build` hello | {comp.get('hello_build_ms', 0):.2f} ms | {b.get('max_hello_build_ms')} ms |",
+            f"| `lore check` hello | {comp.get('hello_check_ms', 0):.2f} ms | {b.get('max_hello_check_ms')} ms |",
+            f"| `lore build` hello | {comp.get('hello_build_ms', 0):.2f} ms | {b.get('max_hello_build_ms')} ms |",
             f"| hello native binary | {comp.get('hello_binary_bytes', 0)} bytes | {b.get('max_native_binary_bytes')} bytes |",
             f"| hello native startup | {comp.get('hello_startup_ms', 0):.2f} ms | {b.get('max_native_startup_ms')} ms |",
             f"| stdlib probe check | {comp.get('stdlib_check_ms', 0):.2f} ms | {b.get('max_stdlib_check_ms')} ms |",

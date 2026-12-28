@@ -8,7 +8,7 @@ Extract fenced code blocks from `docs/`, `stdlib/` doc comments, `examples/`, an
 
 Rules for fences:
 
-- ```` ```lang ```` or ```` ```agr ```` (the language extension): **extracted and run** through the reference interpreter **and** the compiler (dev + release where available), comparing stdout/stderr/exit code.
+- ```` ```lang ```` or ```` ```lore ```` (the language extension): **extracted and run** through the reference interpreter **and** the compiler (dev + release where available), comparing stdout/stderr/exit code.
 - Optional info flags after the language name:
   - `no_run` — typecheck/compile only, do not execute (e.g. programs needing files/network); state why in an HTML comment.
   - `no_compile` — do not compile (rare; only for pseudo-code or intentionally invalid syntax already marked with `expect_error`).
@@ -73,7 +73,7 @@ CI jobs: docs check on every push/PR; full link check + generated-docs build on 
 
 ## 7. Minimum viable docs pipeline (start here)
 
-1. `scripts/doc-tests` extracts ```` ```agr ```` blocks from `docs/` and `stdlib/` and runs them via `lang run`/`lang build`; exits nonzero on mismatch.
+1. `scripts/doc-tests` extracts ```` ```lore ```` blocks from `docs/` and `stdlib/` and runs them via `lang run`/`lang build`; exits nonzero on mismatch.
 2. `docs/reference/errors.md` lists diagnostic IDs; a script checks the compiler's diagnostic table against it.
 3. Link checker for internal anchors.
 4. Later replace scripts with `lang docs --check` / `lang doc --check` subcommands once the CLI exists; keep the script names stable so CI does not churn.

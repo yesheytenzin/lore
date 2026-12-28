@@ -1116,8 +1116,8 @@ static TypeId type_map_find(Sema *s, const TypeDef *want) {
     TypeMap *m = &s->type_map;
     uint64_t h = 0;
     size_t j;
-    if (m->indexed < AEGIR_BUILTIN_TYPE_COUNT) {
-        m->indexed = AEGIR_BUILTIN_TYPE_COUNT;
+    if (m->indexed < LORE_BUILTIN_TYPE_COUNT) {
+        m->indexed = LORE_BUILTIN_TYPE_COUNT;
     }
     for (; m->indexed < s->prog->ntypes; m->indexed++) {
         const TypeDef *td = &s->prog->types[m->indexed];
@@ -1769,7 +1769,7 @@ static uint64_t head_of_type(const Sema *s, TypeId id) {
     if ((size_t)id >= s->prog->ntypes) {
         return HEAD_NONE;
     }
-    if (id < AEGIR_BUILTIN_TYPE_COUNT) {
+    if (id < LORE_BUILTIN_TYPE_COUNT) {
         return head_of_builtin(id);
     }
     td = &s->prog->types[id];
@@ -2000,7 +2000,7 @@ static bool marker_name_is(Ident name, const char *lit, size_t len) {
 static bool marker_impl_matches(const Sema *s, const ImplDecl *impl,
                                 TypeId ty, bool *out_pos, bool *out_neg) {
     size_t i;
-    TypeId bindings[AEGIR_MAX_GENERIC_PARAMS];
+    TypeId bindings[LORE_MAX_GENERIC_PARAMS];
     *out_pos = false;
     *out_neg = false;
     if (!(marker_name_is(impl->trait_name, "Send", 4) ||
@@ -4033,7 +4033,7 @@ typedef struct TraitSolve {
     struct {
         Ident trait;
         TypeId type;
-        TypeId args[AEGIR_MAX_GENERIC_PARAMS];
+        TypeId args[LORE_MAX_GENERIC_PARAMS];
         size_t nargs;
     } stack[64];
     size_t depth;
@@ -4535,7 +4535,7 @@ static bool validate_typeref_semantics(Sema *s, TypeRef *tr, bool allow_self,
             }
         }
         (void)defer_elem;
-        if (tr->array_len == 0 || tr->array_len > AEGIR_MAX_ARRAY_LEN) {
+        if (tr->array_len == 0 || tr->array_len > LORE_MAX_ARRAY_LEN) {
             diag_set(s->diag, E0343, tr->span.offset,
                      "array length must be 1..65536");
             return false;
@@ -5099,7 +5099,7 @@ static bool impl_bounds_hold(Sema *s, ImplDecl *impl, const TypeId *bindings,
         GenericParamDecl *gp = &impl->type_params[i];
         size_t bi;
         for (bi = 0; bi < gp->nbounds; bi++) {
-            TypeId bargs[AEGIR_MAX_GENERIC_PARAMS];
+            TypeId bargs[LORE_MAX_GENERIC_PARAMS];
             size_t nbargs = 0;
             if (!resolve_bound_args_for_impl(s, &gp->bounds[bi], impl,
                                              bindings, off, bargs, &nbargs,
@@ -5125,7 +5125,7 @@ static bool require_trait_impl_ex(Sema *s, TypeId ty, Ident trait_name,
     size_t i;
     int nmatch = 0;
     bool ok;
-    if (ts->depth >= 64u || ntrait_args > AEGIR_MAX_GENERIC_PARAMS) {
+    if (ts->depth >= 64u || ntrait_args > LORE_MAX_GENERIC_PARAMS) {
         if (emit) {
             diag_set(s->diag, E0367, off, "recursive trait constraint");
         }
@@ -5182,7 +5182,7 @@ static bool require_trait_impl_ex(Sema *s, TypeId ty, Ident trait_name,
             GenericParamDecl *gp = &td->type_params[i];
             size_t bi;
             for (bi = 0; bi < gp->nbounds; bi++) {
-                TypeId bargs[AEGIR_MAX_GENERIC_PARAMS];
+                TypeId bargs[LORE_MAX_GENERIC_PARAMS];
                 size_t nbargs = 0;
                 if (!resolve_bound_args_current(s, &gp->bounds[bi], off,
                                                 bargs, &nbargs, emit)) {
@@ -5203,7 +5203,7 @@ static bool require_trait_impl_ex(Sema *s, TypeId ty, Ident trait_name,
     }
     impl_iter_trait(s, &it, td, ty, trait_args, ntrait_args);
     while ((impl = impl_iter_next(&it)) != NULL) {
-        TypeId bindings[AEGIR_MAX_GENERIC_PARAMS];
+        TypeId bindings[LORE_MAX_GENERIC_PARAMS];
         if (impl->is_inherent || impl->trait != td) {
             continue;
         }
@@ -5245,7 +5245,7 @@ static bool require_trait_impl_ex(Sema *s, TypeId ty, Ident trait_name,
         }
         for (i = 0; i < td->nsupertraits; i++) {
             TraitBoundRef *stb = &td->supertraits[i];
-            TypeId sargs[AEGIR_MAX_GENERIC_PARAMS];
+            TypeId sargs[LORE_MAX_GENERIC_PARAMS];
             size_t nsargs = 0;
             if (!resolve_bound_args_current(s, stb, off, sargs, &nsargs,
                                             emit) ||
@@ -5289,7 +5289,7 @@ static bool check_generic_bounds(Sema *s, GenericParamDecl *params,
             size_t off = (targs != NULL && i < nargs)
                              ? targs[i].span.offset
                              : site_off;
-            TypeId bargs[AEGIR_MAX_GENERIC_PARAMS];
+            TypeId bargs[LORE_MAX_GENERIC_PARAMS];
             size_t nbargs = 0;
             if (!resolve_bound_args_current(s, &gp->bounds[bi], off, bargs,
                                             &nbargs, true)) {
@@ -5434,7 +5434,7 @@ static bool symbolic_satisfies_trait(Sema *s, ImplDecl *outer,
                                   outer->ntype_params)) {
         TypeRef tmp = *arg;
         TypeId tid;
-        TypeId bargs[AEGIR_MAX_GENERIC_PARAMS];
+        TypeId bargs[LORE_MAX_GENERIC_PARAMS];
         size_t nbargs = 0;
         tmp.resolved = TID_INVALID;
         if (!resolve_type(s, &tmp, false)) {
@@ -5453,7 +5453,7 @@ static bool symbolic_satisfies_trait(Sema *s, ImplDecl *outer,
         TPatCtx outer_ctx;
         TPatCtx cand;
         TPat *cpat;
-        TPat *want_pats[AEGIR_MAX_GENERIC_PARAMS];
+        TPat *want_pats[LORE_MAX_GENERIC_PARAMS];
         TPat *bindings[24];
         size_t ii;
         tpat_ctx_init(&outer_ctx, s, outer->type_params,
@@ -5876,7 +5876,7 @@ static bool resolve_projection_with_trait(Sema *s, TypeId ty,
     ImplDecl *impl;
     size_t nmatch = 0;
     ImplDecl *chosen = NULL;
-    TypeId chosen_bindings[AEGIR_MAX_GENERIC_PARAMS];
+    TypeId chosen_bindings[LORE_MAX_GENERIC_PARAMS];
     memset(chosen_bindings, 0, sizeof(chosen_bindings));
     if (decl_trait == NULL) {
         diag_set(s->diag, E0420, off, "unknown associated type");
@@ -5888,7 +5888,7 @@ static bool resolve_projection_with_trait(Sema *s, TypeId ty,
     }
     impl_iter_trait(s, &it, decl_trait, ty, req_args, nreq);
     while ((impl = impl_iter_next(&it)) != NULL) {
-        TypeId bindings[AEGIR_MAX_GENERIC_PARAMS];
+        TypeId bindings[LORE_MAX_GENERIC_PARAMS];
         TraitSolve ts;
         if (impl->is_inherent || impl->trait != decl_trait) {
             continue;
@@ -5935,12 +5935,12 @@ static bool resolve_projection_for_any_impl(Sema *s, TypeId base_ty,
     ImplDecl *impl;
     size_t nmatch = 0;
     ImplDecl *chosen = NULL;
-    TypeId chosen_bindings[AEGIR_MAX_GENERIC_PARAMS];
+    TypeId chosen_bindings[LORE_MAX_GENERIC_PARAMS];
     memset(chosen_bindings, 0, sizeof(chosen_bindings));
     impl_iter_head(s, &it, IK_ASSOC, ident_hash(assoc),
                    head_of_type(s, base_ty));
     while ((impl = impl_iter_next(&it)) != NULL) {
-        TypeId bindings[AEGIR_MAX_GENERIC_PARAMS];
+        TypeId bindings[LORE_MAX_GENERIC_PARAMS];
         TraitSolve ts;
         if (impl->is_inherent || impl->trait == NULL ||
             impl_assoc_binding_lookup(impl, assoc) == NULL ||
@@ -6041,7 +6041,7 @@ static bool resolve_projection(Sema *s, TypeRef *tr, TypeId *out) {
                         s, self_tid, dt, NULL, 0, tr->projection, off, out);
                 }
                 {
-                    TypeId ctargs[AEGIR_MAX_GENERIC_PARAMS];
+                    TypeId ctargs[LORE_MAX_GENERIC_PARAMS];
                     size_t ci;
                     bool pushed = false;
                     bool ok = true;
@@ -6062,7 +6062,7 @@ static bool resolve_projection(Sema *s, TypeRef *tr, TypeId *out) {
                         TraitBoundRef *sb = &impl->trait->supertraits[ci];
                         TraitDecl *st = trait_lookup_name(s, sb->name);
                         if (st == dt) {
-                            TypeId sargs[AEGIR_MAX_GENERIC_PARAMS];
+                            TypeId sargs[LORE_MAX_GENERIC_PARAMS];
                             size_t ns = 0;
                             if (!resolve_bound_args_current(s, sb, off,
                                                             sargs, &ns,
@@ -6115,7 +6115,7 @@ static bool resolve_projection(Sema *s, TypeRef *tr, TypeId *out) {
             }
             {
                 TraitDecl *decl_trait = NULL;
-                TypeId decl_args[AEGIR_MAX_GENERIC_PARAMS];
+                TypeId decl_args[LORE_MAX_GENERIC_PARAMS];
                 size_t decl_nargs = 0;
                 size_t bi;
                 bool ambiguous = false;
@@ -6123,7 +6123,7 @@ static bool resolve_projection(Sema *s, TypeRef *tr, TypeId *out) {
                     TraitDecl *bd = trait_lookup_name(s,
                                                       gp->bounds[bi].name);
                     TraitDecl *dt;
-                    TypeId targs[AEGIR_MAX_GENERIC_PARAMS];
+                    TypeId targs[LORE_MAX_GENERIC_PARAMS];
                     size_t ntargs = 0;
                     if (bd == NULL) {
                         continue;
@@ -6467,7 +6467,7 @@ static bool resolve_named_ref(Sema *s, bool allow_ref_types, Ident name,
         const GenericParamDecl *gp = NULL;
         if (sema_type_param_lookup_full(s, name, &bound, &gp)) {
             if (gp->kind_arity > 0) {
-                TypeId cargs[AEGIR_MAX_GENERIC_PARAMS];
+                TypeId cargs[LORE_MAX_GENERIC_PARAMS];
                 const TypeDef *ctd;
                 size_t ci;
                 if (nargs != gp->kind_arity) {
@@ -6526,7 +6526,7 @@ static bool resolve_named_ref(Sema *s, bool allow_ref_types, Ident name,
     }
     if (is_struct) {
         if (sd->ntype_params > 0) {
-            TypeId args[AEGIR_MAX_GENERIC_PARAMS];
+            TypeId args[LORE_MAX_GENERIC_PARAMS];
             size_t i;
             if (nargs != sd->ntype_params) {
                 diag_set(s->diag, E0342, off,
@@ -6562,7 +6562,7 @@ static bool resolve_named_ref(Sema *s, bool allow_ref_types, Ident name,
     }
     {
         if (ed->ntype_params > 0) {
-            TypeId args[AEGIR_MAX_GENERIC_PARAMS];
+            TypeId args[LORE_MAX_GENERIC_PARAMS];
             size_t i;
             if (nargs != ed->ntype_params) {
                 diag_set(s->diag, E0342, off,
@@ -6792,7 +6792,7 @@ static void set_const_lit(Expr *e, TypeId t, bool neg, uint64_t mag) {
 static bool parse_float_for_type(TypeId t, const uint8_t *text, size_t len,
                                  bool neg, uint64_t *bits_out) {
     uint64_t bits = 0;
-    if (!aegir_float_literal_parse(text, len, t == TID_F32, &bits)) {
+    if (!lore_float_literal_parse(text, len, t == TID_F32, &bits)) {
         return false;
     }
     if (neg) {
@@ -7489,9 +7489,9 @@ static bool instantiate_impl_method(Sema *s, ImplDecl *impl,
                                     size_t nmethod_args, size_t off,
                                     FunctionDecl **out) {
     static const char self_name_bytes[] = "Self";
-    GenericParamDecl combo_params[AEGIR_MAX_GENERIC_PARAMS * 3u + 1u];
-    TypeId combo_args[AEGIR_MAX_GENERIC_PARAMS * 3u + 1u];
-    TypeId bind_tmp[AEGIR_MAX_GENERIC_PARAMS];
+    GenericParamDecl combo_params[LORE_MAX_GENERIC_PARAMS * 3u + 1u];
+    TypeId combo_args[LORE_MAX_GENERIC_PARAMS * 3u + 1u];
+    TypeId bind_tmp[LORE_MAX_GENERIC_PARAMS];
     size_t ntrait = impl->trait != NULL ? impl->trait->ntype_params : 0u;
     size_t ncombo = 1u + ntrait + impl->ntype_params + nmethod_args;
     size_t i;
@@ -7499,7 +7499,7 @@ static bool instantiate_impl_method(Sema *s, ImplDecl *impl,
     size_t impl_base = 1u + ntrait;
     size_t method_base = impl_base + impl->ntype_params;
     FunctionDecl *fn;
-    if (ncombo > AEGIR_MAX_GENERIC_PARAMS * 3u + 1u) {
+    if (ncombo > LORE_MAX_GENERIC_PARAMS * 3u + 1u) {
         internal_error_fatal("impl method type parameter overflow");
     }
     if (s->inst_depth > 32) {
@@ -9328,9 +9328,9 @@ static bool resolve_type(Sema *s, TypeRef *tr, bool allow_ref) {
             return true;
         }
         {
-            TypeId ptypes[AEGIR_MAX_PARAMS];
+            TypeId ptypes[LORE_MAX_PARAMS];
             size_t i;
-            if (tr->nfn_params > AEGIR_MAX_PARAMS) {
+            if (tr->nfn_params > LORE_MAX_PARAMS) {
                 diag_set(s->diag, E0205, tr->base_span.offset,
                          "too many function parameters (max 255)");
                 return false;
@@ -9378,7 +9378,7 @@ static bool resolve_type(Sema *s, TypeRef *tr, bool allow_ref) {
             return true;
         }
         /* `&T[N]`/`&mut T[N]` is a fixed array of N reference views. */
-        if (tr->array_len == 0 || tr->array_len > AEGIR_MAX_ARRAY_LEN) {
+        if (tr->array_len == 0 || tr->array_len > LORE_MAX_ARRAY_LEN) {
             diag_set(s->diag, E0343, tr->span.offset,
                      "array length must be 1..65536");
             return false;
@@ -9402,7 +9402,7 @@ static bool resolve_type(Sema *s, TypeRef *tr, bool allow_ref) {
                      "array element type must be Copy scalar, str, handle, or a reference");
             return false;
         }
-        if (tr->array_len == 0 || tr->array_len > AEGIR_MAX_ARRAY_LEN) {
+        if (tr->array_len == 0 || tr->array_len > LORE_MAX_ARRAY_LEN) {
             diag_set(s->diag, E0343, tr->span.offset,
                      "array length must be 1..65536");
             return false;
@@ -9776,7 +9776,7 @@ static bool check_array_literal(Sema *s, Expr *e, TypeId want,
                             ? e->u.array_lit.repeat_count
                             : (uint64_t)e->u.array_lit.count;
         if (e->u.array_lit.repeat &&
-            (len == 0 || len > AEGIR_MAX_ARRAY_LEN)) {
+            (len == 0 || len > LORE_MAX_ARRAY_LEN)) {
             diag_set(s->diag, E0344, e->u.array_lit.repeat_count_offset,
                      "array repeat count must be in 1..65536");
             return false;
@@ -9787,7 +9787,7 @@ static bool check_array_literal(Sema *s, Expr *e, TypeId want,
                          "array literal length does not match array type");
                 return false;
             }
-        } else if (len > AEGIR_MAX_ARRAY_LEN) {
+        } else if (len > LORE_MAX_ARRAY_LEN) {
             diag_set(s->diag, E0344, e->u.array_lit.lbracket_offset,
                      "slice literal exceeds 65536 elements");
             return false;
@@ -11145,7 +11145,7 @@ static TypeId infer_actual_type(const SType *st) {
  * rolled back completely (borrows, moves, slots, diagnostics). */
 static bool infer_call_type_args(Sema *s, FunctionDecl *tmpl, Expr *call,
                                  TypeId hint, TypeId *args) {
-    bool have[AEGIR_MAX_GENERIC_PARAMS];
+    bool have[LORE_MAX_GENERIC_PARAMS];
     size_t i;
     InferSnap snap;
     bool ok = true;
@@ -11581,7 +11581,7 @@ static bool synth_call(Sema *s, Expr *e, SType *out) {
     {
         FunctionDecl *tmpl = function_template_lookup(s, e->u.call.callee);
         if (tmpl != NULL) {
-            TypeId args[AEGIR_MAX_GENERIC_PARAMS];
+            TypeId args[LORE_MAX_GENERIC_PARAMS];
             const TypeRef *arg_refs = e->u.call.type_args;
             if (!require_visible(s, tmpl->name_offset, tmpl->is_pub,
                                  e->u.call.callee.offset)) {
@@ -11799,11 +11799,11 @@ static bool infer_method_call_type_args(Sema *s, FunctionDecl *tm,
                                         FunctionDecl *im, TypeId recv_ty,
                                         Expr *call, TypeId hint,
                                         TypeId *args) {
-    bool have[AEGIR_MAX_GENERIC_PARAMS];
+    bool have[LORE_MAX_GENERIC_PARAMS];
     GenericParamDecl *params = im->type_params;
     size_t n = tm->ntype_params;
     size_t i;
-    if (im->ntype_params != n || n > AEGIR_MAX_GENERIC_PARAMS) {
+    if (im->ntype_params != n || n > LORE_MAX_GENERIC_PARAMS) {
         internal_error_fatal("impl method type parameter mismatch");
     }
     memset(args, 0, n * sizeof(TypeId));
@@ -11840,11 +11840,11 @@ static bool synth_method_call(Sema *s, Expr *e, SType *out) {
     ImplDecl *sel_impl = NULL;
     FunctionDecl *sel_tm = NULL;
     FunctionDecl *sel_im = NULL;
-    TypeId sel_bind[AEGIR_MAX_GENERIC_PARAMS];
+    TypeId sel_bind[LORE_MAX_GENERIC_PARAMS];
     size_t nmatch = 0;
     size_t nstructural = 0;
     size_t inherent_structural = 0;
-    TypeId method_args[AEGIR_MAX_GENERIC_PARAMS];
+    TypeId method_args[LORE_MAX_GENERIC_PARAMS];
     size_t method_nargs = 0;
     FunctionDecl *fn = NULL;
     size_t i;
@@ -11872,7 +11872,7 @@ static bool synth_method_call(Sema *s, Expr *e, SType *out) {
     impl_iter_method(s, &it, true, e->u.method_call.method, recv_ty);
     while ((impl = impl_iter_next(&it)) != NULL) {
         FunctionDecl *im;
-        TypeId bindings[AEGIR_MAX_GENERIC_PARAMS];
+        TypeId bindings[LORE_MAX_GENERIC_PARAMS];
         TraitSolve ts;
         if (!impl->is_inherent) {
             continue;
@@ -11914,7 +11914,7 @@ static bool synth_method_call(Sema *s, Expr *e, SType *out) {
         while ((impl = impl_iter_next(&it)) != NULL) {
             FunctionDecl *tm;
             FunctionDecl *im;
-            TypeId bindings[AEGIR_MAX_GENERIC_PARAMS];
+            TypeId bindings[LORE_MAX_GENERIC_PARAMS];
             TypeId target = recv_ty;
             TraitSolve ts;
             if (impl->is_inherent || impl->trait == NULL) {
@@ -11998,7 +11998,7 @@ static bool synth_method_call(Sema *s, Expr *e, SType *out) {
     }
     {
         TraitDecl *sel_td = sel_impl->is_inherent ? NULL : sel_impl->trait;
-        TypeId trait_ids[AEGIR_MAX_GENERIC_PARAMS];
+        TypeId trait_ids[LORE_MAX_GENERIC_PARAMS];
         size_t ntrait_ids = 0;
         bool pushed_impl = false;
         bool pushed_trait = false;
@@ -14112,7 +14112,7 @@ static bool find_from_conversion(Sema *s, TypeId from_ty, TypeId to_ty,
     FunctionDecl *tm;
     ImplDecl *found_impl = NULL;
     FunctionDecl *found_im = NULL;
-    TypeId found_bind[AEGIR_MAX_GENERIC_PARAMS];
+    TypeId found_bind[LORE_MAX_GENERIC_PARAMS];
     memset(found_bind, 0, sizeof(found_bind));
     *out_fn = NULL;
     trait_name.data = from_name_bytes;
@@ -14136,7 +14136,7 @@ static bool find_from_conversion(Sema *s, TypeId from_ty, TypeId to_ty,
     }
     impl_iter_trait(s, &it, td, to_ty, &from_ty, 1u);
     while ((impl = impl_iter_next(&it)) != NULL) {
-        TypeId bindings[AEGIR_MAX_GENERIC_PARAMS];
+        TypeId bindings[LORE_MAX_GENERIC_PARAMS];
         FunctionDecl *im;
         TraitSolve ts;
         size_t bi;
@@ -14856,7 +14856,7 @@ static bool sema_check_lambda_body(Sema *s, FunctionDecl *lf) {
 static bool synth_lambda(Sema *s, Expr *e, SType *out) {
     Param *params = e->u.lambda.params;
     size_t nparams = e->u.lambda.nparams;
-    TypeId ptypes[AEGIR_MAX_PARAMS];
+    TypeId ptypes[LORE_MAX_PARAMS];
     TypeId ret_ty;
     TypeId fnty;
     size_t i;
@@ -15126,7 +15126,7 @@ static bool synth(Sema *s, Expr *e, SType *out) {
         {
             FunctionDecl *target = function_lookup(s, e->u.var.name);
             if (target != NULL) {
-                TypeId ptypes[AEGIR_MAX_PARAMS];
+                TypeId ptypes[LORE_MAX_PARAMS];
                 TypeId fnty;
                 size_t pi;
                 if (!require_visible(s, target->name_offset, target->is_pub,
@@ -15141,7 +15141,7 @@ static bool synth(Sema *s, Expr *e, SType *out) {
                              "function cannot be used as a value");
                     return false;
                 }
-                if (target->nparams > AEGIR_MAX_PARAMS) {
+                if (target->nparams > LORE_MAX_PARAMS) {
                     diag_set(s->diag, E0410, e->u.var.name.offset,
                              "function cannot be used as a value");
                     return false;
@@ -15415,8 +15415,8 @@ static bool const_f64_is_nan(uint64_t bits) {
 }
 
 static uint64_t const_f32_op_bits(BinOp op, uint32_t ab, uint32_t bb) {
-    float a = aegir_f32_from_bits(ab);
-    float b = aegir_f32_from_bits(bb);
+    float a = lore_f32_from_bits(ab);
+    float b = lore_f32_from_bits(bb);
     float r;
     uint32_t rb;
     if (op == BIN_DIV && b == 0.0f) {
@@ -15436,13 +15436,13 @@ static uint64_t const_f32_op_bits(BinOp op, uint32_t ab, uint32_t bb) {
         internal_error_fatal("invalid constant float operator");
         return 0;
     }
-    rb = aegir_f32_to_bits(r);
+    rb = lore_f32_to_bits(r);
     return const_f32_is_nan(rb) ? UINT64_C(0x7FC00000) : (uint64_t)rb;
 }
 
 static uint64_t const_f64_op_bits(BinOp op, uint64_t ab, uint64_t bb) {
-    double a = aegir_f64_from_bits(ab);
-    double b = aegir_f64_from_bits(bb);
+    double a = lore_f64_from_bits(ab);
+    double b = lore_f64_from_bits(bb);
     double r;
     uint64_t rb;
     if (op == BIN_DIV && b == 0.0) {
@@ -15462,12 +15462,12 @@ static uint64_t const_f64_op_bits(BinOp op, uint64_t ab, uint64_t bb) {
         internal_error_fatal("invalid constant float operator");
         return 0;
     }
-    rb = aegir_f64_to_bits(r);
+    rb = lore_f64_to_bits(r);
     return const_f64_is_nan(rb) ? UINT64_C(0x7FF8000000000000) : rb;
 }
 
 static uint64_t const_float_to_int_bits(TypeId dst, double v) {
-    if (const_f64_is_nan(aegir_f64_to_bits(v))) {
+    if (const_f64_is_nan(lore_f64_to_bits(v))) {
         return 0;
     }
     switch (dst) {
@@ -15541,15 +15541,15 @@ static uint64_t const_float_cast_bits(TypeId dst, const ConstValue *in) {
             if (in->type == TID_F32) {
                 return in->bits & UINT64_C(0xFFFFFFFF);
             }
-            rb = aegir_f32_to_bits(
-                (float)aegir_f64_from_bits(in->bits));
+            rb = lore_f32_to_bits(
+                (float)lore_f64_from_bits(in->bits));
         } else if (in->kind == CONST_BOOL) {
-            rb = aegir_f32_to_bits(in->b ? 1.0f : 0.0f);
+            rb = lore_f32_to_bits(in->b ? 1.0f : 0.0f);
         } else if (const_signed(in->type)) {
-            rb = aegir_f32_to_bits((float)const_signed_value(in->type,
+            rb = lore_f32_to_bits((float)const_signed_value(in->type,
                                                              in->bits));
         } else {
-            rb = aegir_f32_to_bits(
+            rb = lore_f32_to_bits(
                 (float)const_unsigned_value(in->type, in->bits));
         }
         return const_f32_is_nan(rb) ? UINT64_C(0x7FC00000) : (uint64_t)rb;
@@ -15560,15 +15560,15 @@ static uint64_t const_float_cast_bits(TypeId dst, const ConstValue *in) {
             if (in->type == TID_F64) {
                 return in->bits;
             }
-            rb = aegir_f64_to_bits(
-                (double)aegir_f32_from_bits((uint32_t)in->bits));
+            rb = lore_f64_to_bits(
+                (double)lore_f32_from_bits((uint32_t)in->bits));
         } else if (in->kind == CONST_BOOL) {
-            rb = aegir_f64_to_bits(in->b ? 1.0 : 0.0);
+            rb = lore_f64_to_bits(in->b ? 1.0 : 0.0);
         } else if (const_signed(in->type)) {
-            rb = aegir_f64_to_bits((double)const_signed_value(in->type,
+            rb = lore_f64_to_bits((double)const_signed_value(in->type,
                                                               in->bits));
         } else {
-            rb = aegir_f64_to_bits(
+            rb = lore_f64_to_bits(
                 (double)const_unsigned_value(in->type, in->bits));
         }
         return const_f64_is_nan(rb) ? UINT64_C(0x7FF8000000000000) : rb;
@@ -15645,8 +15645,8 @@ static bool const_eval_binary(Sema *s, BinOp op, size_t off,
         if (op == BIN_EQ || op == BIN_NE || op == BIN_LT || op == BIN_LE ||
             op == BIN_GT || op == BIN_GE) {
             if (ft == TID_F32) {
-                float x = aegir_f32_from_bits((uint32_t)a->bits);
-                float y = aegir_f32_from_bits((uint32_t)b->bits);
+                float x = lore_f32_from_bits((uint32_t)a->bits);
+                float y = lore_f32_from_bits((uint32_t)b->bits);
                 if (const_f32_is_nan((uint32_t)a->bits) ||
                     const_f32_is_nan((uint32_t)b->bits)) {
                     switch (op) {
@@ -15675,8 +15675,8 @@ static bool const_eval_binary(Sema *s, BinOp op, size_t off,
                 return true;
             }
             {
-                double x = aegir_f64_from_bits(a->bits);
-                double y = aegir_f64_from_bits(b->bits);
+                double x = lore_f64_from_bits(a->bits);
+                double y = lore_f64_from_bits(b->bits);
                 switch (op) {
                 case BIN_EQ: const_set_bool(out, x == y); break;
                 case BIN_NE: const_set_bool(out, x != y); break;
@@ -16134,8 +16134,8 @@ static bool const_eval_expr(Sema *s, const Expr *e, ConstValue *out) {
         }
         if (in.kind == CONST_FLOAT) {
             double v = (in.type == TID_F32)
-                           ? (double)aegir_f32_from_bits((uint32_t)in.bits)
-                           : aegir_f64_from_bits(in.bits);
+                           ? (double)lore_f32_from_bits((uint32_t)in.bits)
+                           : lore_f64_from_bits(in.bits);
             const_set_int(out, dst, const_float_to_int_bits(dst, v));
             return true;
         }
@@ -17387,8 +17387,8 @@ static bool infer_annotation_expr(Sema *s, const TypeRef *ann,
         EnumDecl *ve = NULL;
         bool vst = false;
         const VariantDecl *vd = NULL;
-        TypeId vargs[AEGIR_MAX_GENERIC_PARAMS];
-        bool vhave[AEGIR_MAX_GENERIC_PARAMS];
+        TypeId vargs[LORE_MAX_GENERIC_PARAMS];
+        bool vhave[LORE_MAX_GENERIC_PARAMS];
         size_t vi;
         size_t j;
         if (!type_decl_lookup(s, root->u.variant.type_name, &vs, &ve,
@@ -17431,8 +17431,8 @@ static bool infer_annotation_expr(Sema *s, const TypeRef *ann,
         StructDecl *ss = NULL;
         EnumDecl *se = NULL;
         bool sst = false;
-        TypeId sargs[AEGIR_MAX_GENERIC_PARAMS];
-        bool shave[AEGIR_MAX_GENERIC_PARAMS];
+        TypeId sargs[LORE_MAX_GENERIC_PARAMS];
+        bool shave[LORE_MAX_GENERIC_PARAMS];
         size_t fi;
         if (!type_decl_lookup(s, root->u.struct_lit.type_name, &ss, &se,
                               &sst) ||
@@ -17471,7 +17471,7 @@ static bool infer_annotation_expr(Sema *s, const TypeRef *ann,
             s, root->u.call.callee);
         if (ftmpl != NULL && ftmpl->ntype_params > 0 &&
             root->u.call.ntype_args == 0) {
-            TypeId fargs[AEGIR_MAX_GENERIC_PARAMS];
+            TypeId fargs[LORE_MAX_GENERIC_PARAMS];
             TypeRef ret;
             InferSnap snap;
             bool ok;
@@ -17512,8 +17512,8 @@ static bool infer_omitted_local_annotation(Sema *s, TypeRef *tr, Expr *init) {
     bool is_struct = false;
     GenericParamDecl *params;
     size_t nparams;
-    TypeId inferred[AEGIR_MAX_GENERIC_PARAMS];
-    bool have[AEGIR_MAX_GENERIC_PARAMS];
+    TypeId inferred[LORE_MAX_GENERIC_PARAMS];
+    bool have[LORE_MAX_GENERIC_PARAMS];
     size_t i;
     if (tr->is_ref || tr->is_slice || tr->is_ptr || tr->is_array ||
         tr->is_fn || tr->is_projection || !tr->is_named ||
@@ -17549,7 +17549,7 @@ static bool infer_omitted_local_annotation(Sema *s, TypeRef *tr, Expr *init) {
             return true;
         }
     }
-    if (nparams > AEGIR_MAX_GENERIC_PARAMS) {
+    if (nparams > LORE_MAX_GENERIC_PARAMS) {
         return true;
     }
     memset(inferred, 0, sizeof(inferred));
@@ -21777,7 +21777,7 @@ static bool marker_scan_typeref(const Sema *s, const TypeRef *tr,
         if (is_struct) {
             GenericParamDecl *gps = sd->type_params;
             size_t ng = sd->ntype_params;
-            MSub next[AEGIR_MAX_GENERIC_PARAMS * 2u];
+            MSub next[LORE_MAX_GENERIC_PARAMS * 2u];
             if (depth > 0u && sd->type_id != TID_INVALID) {
                 bool pos = false;
                 bool neg = false;
@@ -21790,11 +21790,11 @@ static bool marker_scan_typeref(const Sema *s, const TypeRef *tr,
             size_t nnext = 0;
             size_t fi;
             for (fi = 0; fi < nenv &&
-                         nnext < AEGIR_MAX_GENERIC_PARAMS * 2u; fi++) {
+                         nnext < LORE_MAX_GENERIC_PARAMS * 2u; fi++) {
                 next[nnext++] = env[fi];
             }
             for (fi = 0; fi < ng && fi < tr->ntype_args &&
-                         nnext < AEGIR_MAX_GENERIC_PARAMS * 2u; fi++) {
+                         nnext < LORE_MAX_GENERIC_PARAMS * 2u; fi++) {
                 next[nnext].name = gps[fi].name;
                 next[nnext].tr = &tr->type_args[fi];
                 nnext++;
@@ -21813,7 +21813,7 @@ static bool marker_scan_typeref(const Sema *s, const TypeRef *tr,
         } else {
             GenericParamDecl *gps = ed->type_params;
             size_t ng = ed->ntype_params;
-            MSub next[AEGIR_MAX_GENERIC_PARAMS * 2u];
+            MSub next[LORE_MAX_GENERIC_PARAMS * 2u];
             if (depth > 0u && ed->type_id != TID_INVALID) {
                 bool pos = false;
                 bool neg = false;
@@ -21826,11 +21826,11 @@ static bool marker_scan_typeref(const Sema *s, const TypeRef *tr,
             size_t nnext = 0;
             size_t vi;
             for (vi = 0; vi < nenv &&
-                         nnext < AEGIR_MAX_GENERIC_PARAMS * 2u; vi++) {
+                         nnext < LORE_MAX_GENERIC_PARAMS * 2u; vi++) {
                 next[nnext++] = env[vi];
             }
             for (vi = 0; vi < ng && vi < tr->ntype_args &&
-                         nnext < AEGIR_MAX_GENERIC_PARAMS * 2u; vi++) {
+                         nnext < LORE_MAX_GENERIC_PARAMS * 2u; vi++) {
                 next[nnext].name = gps[vi].name;
                 next[nnext].tr = &tr->type_args[vi];
                 nnext++;
@@ -22494,7 +22494,7 @@ static bool impl_finalize_pass(Sema *s) {
                     }
                 }
             } else if (!impl->is_inherent) {
-                TypeId targs[AEGIR_MAX_GENERIC_PARAMS];
+                TypeId targs[LORE_MAX_GENERIC_PARAMS];
                 size_t ti;
                 for (ti = 0; ti < impl->trait->ntype_params; ti++) {
                     if (!resolve_type_arg_for_param(
@@ -23079,7 +23079,7 @@ static bool validate_generic_typeref(Sema *s, TypeRef *tr,
                      "array element type must be Copy scalar or str");
             return false;
         }
-        if (tr->array_len == 0 || tr->array_len > AEGIR_MAX_ARRAY_LEN) {
+        if (tr->array_len == 0 || tr->array_len > LORE_MAX_ARRAY_LEN) {
             diag_set(s->diag, E0343, tr->span.offset,
                      "array length must be 1..65536");
             return false;
@@ -24057,13 +24057,13 @@ static bool drop_restrictions_check(Sema *s, size_t *from_struct,
  * Copy composites containing `str` also get a hidden retain helper. */
 static void sema_append_drop_glue(Sema *s) {
     size_t i;
-    for (i = AEGIR_BUILTIN_TYPE_COUNT; i < s->prog->ntypes; i++) {
+    for (i = LORE_BUILTIN_TYPE_COUNT; i < s->prog->ntypes; i++) {
         if (type_is_recursive_sema(s, (TypeId)i)) {
             s->has_box = true;
             break;
         }
     }
-    for (i = AEGIR_BUILTIN_TYPE_COUNT; i < s->prog->ntypes; i++) {
+    for (i = LORE_BUILTIN_TYPE_COUNT; i < s->prog->ntypes; i++) {
         const TypeDef *td = &s->prog->types[i];
         bool has_user_drop = false;
         size_t off = 0;

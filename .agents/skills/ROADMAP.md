@@ -1,4 +1,4 @@
-# Aegir Skills Inventory
+# Lore Skills Inventory
 
 All support skills from the original roadmap are created (33 custom skills), plus 44 skills imported from `mohitmishra786/low-level-dev-skills` (see `UPSTREAM-ATTRIBUTION.md`), for 77 total — all generic portable Agent Skills under `.agents/skills/<name>/SKILL.md` with `name`/`description` frontmatter. Consult the relevant skill before a task; update the custom ones whose contract changes when the language evolves.
 
@@ -66,7 +66,7 @@ All support skills from the original roadmap are created (33 custom skills), plu
 
 ## Imported upstream skills (low-level-dev-skills, MIT)
 
-Imported unmodified; use as deep reference alongside the custom rules above (Aegir-specific rules in the custom skills take precedence when they conflict).
+Imported unmodified; use as deep reference alongside the custom rules above (Lore-specific rules in the custom skills take precedence when they conflict).
 
 - **Compiler pipeline:** `compiler-frontend`, `code-generation-and-backends`, `compiler-optimizations-deep`, `llvm-ir-and-passes`, `llvm-passes`, `jit-compilation`, `interpreters`
 - **Codegen/ABI/architecture:** `abi-and-calling-conventions`, `assembly-x86`, `assembly-arm`, `assembly-riscv`, `cpu-cache-opt`, `memory-hierarchy-and-caches`, `cpu-pipelines-and-hazards`

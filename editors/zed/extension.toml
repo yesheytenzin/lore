@@ -1,16 +1,16 @@
-id = "aegir"
-name = "Aegir"
+id = "lore"
+name = "Lore"
 version = "0.6.0-m5"
 schema_version = 1
-authors = ["Aegir contributors"]
-description = "Aegir language support (tree-sitter grammar + aegir lsp)"
-repository = "https://example.invalid/aegir"
+authors = ["Lore contributors"]
+description = "Lore language support (tree-sitter grammar + lore lsp)"
+repository = "https://example.invalid/lore"
 
-[grammars.aegir]
-repository = "https://example.invalid/aegir"
+[grammars.lore]
+repository = "https://example.invalid/lore"
 rev = "0.6.0-m5"
 path = "grammar/tree-sitter"
 
-[language_servers.aegir-lsp]
-name = "Aegir LSP"
-language = "Aegir"
+[language_servers.lore-lsp]
+name = "Lore LSP"
+language = "Lore"

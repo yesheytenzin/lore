@@ -1,5 +1,5 @@
-#ifndef AEGIR_AST_AST_H
-#define AEGIR_AST_AST_H
+#ifndef LORE_AST_AST_H
+#define LORE_AST_AST_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -9,9 +9,9 @@
 #include "common/arena.h"
 #include "common/source.h"
 
-#define AEGIR_MAX_AGG_FIELDS 16u
-#define AEGIR_MAX_AGG_VARIANTS 64u
-#define AEGIR_MAX_PARAMS 255u
+#define LORE_MAX_AGG_FIELDS 16u
+#define LORE_MAX_AGG_VARIANTS 64u
+#define LORE_MAX_PARAMS 255u
 
 typedef enum TypeKind {
     TY_VOID = 0,
@@ -64,9 +64,9 @@ typedef uint32_t TypeId;
 #define TID_BUF ((TypeId)TY_BUF)
 #define TID_INVALID UINT32_MAX
 
-#define AEGIR_BUILTIN_TYPE_COUNT 16u
-#define AEGIR_MAX_GENERIC_PARAMS 8u
-#define AEGIR_MAX_ARRAY_LEN 65536u
+#define LORE_BUILTIN_TYPE_COUNT 16u
+#define LORE_MAX_GENERIC_PARAMS 8u
+#define LORE_MAX_ARRAY_LEN 65536u
 
 static inline bool typekind_is_integer(TypeKind k) {
     return k == TY_I8 || k == TY_I32 || k == TY_I64 ||
@@ -813,7 +813,7 @@ typedef struct FunctionDecl {
     Stmt *body; /* ST_BLOCK for defined functions; NULL for extern declarations */
     size_t name_offset;
     bool is_extern;
-    bool is_test;           /* @test annotation for aegir test */
+    bool is_test;           /* @test annotation for lore test */
     size_t test_attr_offset;
     const uint8_t *abi_data;
     size_t abi_len;
@@ -910,7 +910,7 @@ struct ImplDecl {
 };
 
 typedef struct ImportDecl {
-    Ident parts[AEGIR_MAX_GENERIC_PARAMS];
+    Ident parts[LORE_MAX_GENERIC_PARAMS];
     size_t nparts;
     size_t kw_offset;
     size_t end_offset;

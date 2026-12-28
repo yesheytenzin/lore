@@ -26,8 +26,8 @@ Common flags: `--json` (diagnostics/verify results, schema versioned), `--no-cac
 
 ## Modules and packages
 
-- **Directory = package.** Package name = lowercase dir name (validated); all `.lang` files in it belong to the package; `lang.toml` optional (`name`, `version`, `dependencies`). Single file = implicit package, no manifest. Entry point: `func main` in any file of the package, or `main.lang`/specified `--entry`.
-- **Imports** are `import "path"` resolved from: package root → stdlib; no `..` traversal outside package root, no absolute paths, no cyclic imports (cycle → registered diagnostic with cycle path rendered). Stdlib modules are installed with the compiler, versioned with it, and `stdlib/` is embedded or shipped in the prefix (`PREFIX/share/lang/stdlib`); `lang` finds it relative to its binary/prefix and honors `LANG_STDLIB` for tests.
+- **Directory = package.** Package name = lowercase dir name (validated); all `.lang` files in it belong to the package; `lore.toml` optional (`name`, `version`, `dependencies`). Single file = implicit package, no manifest. Entry point: `func main` in any file of the package, or `main.lang`/specified `--entry`.
+- **Imports** are `import "path"` resolved from: package root → stdlib; no `..` traversal outside package root, no absolute paths, no cyclic imports (cycle → registered diagnostic with cycle path rendered). Stdlib modules are installed with the compiler, versioned with it, and `stdlib/` is embedded or shipped in the prefix (`PREFIX/share/lang/stdlib`); `lang` finds it relative to its binary/prefix and honors `LORE_STDLIB` for tests.
 - **Separate compilation:** each package emits a typed **interface** file (`build/<config>/iface/<pkg>.iface`) containing exports, signatures, contracts, layout constants, and interface hash. Dependents compile against interfaces only; changing a body without interface change rebuilds only that package. Interface changes invalidate dependents' cache keys. No cyclic interfaces allowed.
 - **Visibility:** `pub`/exported declarations; package-private internals; interfaces contain only public items. Diagnostics for referencing private items are the type checker's job.
 - **Deps (later, `package-manager`):** path/git/registry with pinned hashes; vendor dir; offline flag; lock policy. Until then, workspace/relative roots via `--root` only, no network in build.
@@ -38,13 +38,13 @@ Common flags: `--json` (diagnostics/verify results, schema versioned), `--no-cac
 source (.lang) -> lexer -> parser -> sema(interfaces) -> IR -> verify -> [dev: bytecode VM bundle] / [release: optimize -> emit C -> cc -> link librt]
 ```
 
-- **Content-addressed cache** in `~/.cache/<lang>/` (override `LANG_CACHE`) and project `build/<config>/`: key = hash(compiler version, backend version, all source contents of unit, dependency interface hashes, flags, config, generic instantiation set). Cache entries record inputs→outputs; hit only if key matches exactly (verify output file hash before hit in debug builds; `--no-cache` bypasses). Cache is correctness-neutral: deleting it changes only speed.
+- **Content-addressed cache** in `~/.cache/<lang>/` (override `LORE_CACHE`) and project `build/<config>/`: key = hash(compiler version, backend version, all source contents of unit, dependency interface hashes, flags, config, generic instantiation set). Cache entries record inputs→outputs; hit only if key matches exactly (verify output file hash before hit in debug builds; `--no-cache` bypasses). Cache is correctness-neutral: deleting it changes only speed.
 - **Incremental:** rebuild only changed packages + reverse dependents on interface change; within a package, per-file/fine-grained objects where cheap. Header-free single-module language keeps this simple. Never cache diagnostics across compiler/source changes.
 - **Parallel:** packages compiled concurrently (`-j` default nproc, min 1), deterministic merging of outputs/diagnostics (stable sort) so artifacts and diagnostics are identical for any `-j`. Parallel codegen of independent C files, `cc` invoked in parallel with a process pool.
 - **Artifacts:** never write inside source tree except `build/`; atomic writes (temp file + rename) so interrupted builds never leave half artifacts; `.DELETE_ON_ERROR` semantics; `build/<config>/` self-contained enough to run/test (`makefile` conventions). `build/docs/`, `build/verify/`.
 - **Reproducibility:** no timestamps/absolute paths in outputs (`-ffile-prefix-map` for C, relative paths in debug info), deterministic name mangling/ordering, stable hashes. Two builds of the same tree byte-identical (tested).
 - **Verify never trusts cache** for proofs across compiler/solver/contract changes; cache proof results keyed by all of those + axioms (`contracts-and-proofs`).
-- **Config precedence:** defaults < `lang.toml` (if present) < env (`LANG_*`) < CLI flags; invalid config is a diagnostic, not ignored.
+- **Config precedence:** defaults < `lore.toml` (if present) < env (`LORE_*`) < CLI flags; invalid config is a diagnostic, not ignored.
 
 ## Implementation notes (C)
 

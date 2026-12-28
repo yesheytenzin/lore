@@ -1,5 +1,5 @@
-#ifndef AEGIR_CODEGEN_NIR_BUILD_H
-#define AEGIR_CODEGEN_NIR_BUILD_H
+#ifndef LORE_CODEGEN_NIR_BUILD_H
+#define LORE_CODEGEN_NIR_BUILD_H
 
 /* Shared between the parts of the NIR builder:
  *   nir_build.c  control-flow preparation, SSA construction, values in

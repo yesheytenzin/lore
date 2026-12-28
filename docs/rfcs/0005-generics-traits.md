@@ -1,14 +1,14 @@
 # 0005: Generic Constraints, Traits, and Monomorphization Caching
 
 - **Status:** Accepted
-- **Author(s):** Aegir maintainers (production-track RFC set)
+- **Author(s):** Lore maintainers (production-track RFC set)
 - **Date:** 2026-12-21
 - **Feature matrix row:** `syntax.generics`, `types.prelude`, `types.recursive_aggregates`, `syntax.associated_types`, `semantics.associated_types`, `semantics.generic_traits`, `semantics.higher_kinded_generics`, `semantics.inherent_methods`, `packages.separate_compilation`, `memory.drop_raii`, `concurrency.send_share`, `concurrency.send_share_markers`, `concurrency.thread_local`, `concurrency.stackful_timers`, `concurrency.raw_lockfree`; deferred rows `deferred.generic_constraints` (remaining trait objects/dynamic dispatch, blanket impls over bare type parameters, and unsupported HKT forms), `deferred.recursive_aggregates` (trait/interface bounds on recursive aggregates only), `deferred.concurrency_advanced` (generic concurrency payload handles/orderings/select/scoped threads/stackful work-stealing M:N async tasks/timers, Send/Share marker impls/opt-out, thread-local state/allocators, unchecked wait/wake, and raw-pointer lock-free nodes are accepted; forced preemption of pure-compute task loops and distributed/remote task surfaces remain deferred)
 - **Affects:** syntax / types / semantics / stdlib / packages / internals
 
 ## Summary
 
-Aegir generics are explicit, monomorphized templates for structs, enums, and
+Lore generics are explicit, monomorphized templates for structs, enums, and
 functions with at most 8 type parameters and no type inference; instances are
 cached by `(template, resolved argument types)` in-process and by a
 content-addressed `.mono` artifact cache for package builds. Static-dispatch
@@ -41,7 +41,7 @@ trait/constraint design.
 Generic declarations use bracket type parameters and explicit type arguments
 at every use:
 
-```agr
+```lore
 struct Box[T] {
     T value;
 }
@@ -215,18 +215,18 @@ generic diagnostics point at the origin template span; cache keys cover every
 correctness-affecting input; corrupted caches rebuild; no runtime type metadata
 is emitted.
 
-* Conformance: `tests/conformance/m4/generics_option_result.agr`,
-  `tests/conformance/m4/struct_nested.agr`,
-  `tests/conformance/stdlib/vec.agr` / `map_set.agr` (generic collections),
-  `tests/conformance/memory/ref_returns.agr` (generic identity reference
-  function), `tests/conformance/concurrency/e0332_spawn_generic_buf.agr`;
-  `tests/conformance/semantics/associated_types.agr`,
-  `generic_traits.agr`, `higher_kinded_generics.agr`,
-  `inherent_methods.agr`, `traits_basic.agr`, `trait_generic_bounds.agr`,
-  `trait_move_dispatch.agr`, `optimizer/traits.agr`.
-* Diagnostics: `tests/conformance/diagnostics/e0342_generic_args.agr`,
-  `e0343_array_type.agr`, `e0328_indirect_cycle.agr` /
-  `e0328_indirect_enum_cycle.agr`, `e0349_generic_drop_aggregate.agr`,
+* Conformance: `tests/conformance/m4/generics_option_result.lore`,
+  `tests/conformance/m4/struct_nested.lore`,
+  `tests/conformance/stdlib/vec.lore` / `map_set.lore` (generic collections),
+  `tests/conformance/memory/ref_returns.lore` (generic identity reference
+  function), `tests/conformance/concurrency/e0332_spawn_generic_buf.lore`;
+  `tests/conformance/semantics/associated_types.lore`,
+  `generic_traits.lore`, `higher_kinded_generics.lore`,
+  `inherent_methods.lore`, `traits_basic.lore`, `trait_generic_bounds.lore`,
+  `trait_move_dispatch.lore`, `optimizer/traits.lore`.
+* Diagnostics: `tests/conformance/diagnostics/e0342_generic_args.lore`,
+  `e0343_array_type.lore`, `e0328_indirect_cycle.lore` /
+  `e0328_indirect_enum_cycle.lore`, `e0349_generic_drop_aggregate.lore`,
   `e0366_*`, and `e0419_*`–`e0424_*`.
 * Package/cache tests: `tests/tools/run_pkg_phase3_tests.py` checks
   deterministic interface/artifact/mono keys, `mono_cache_entries`,

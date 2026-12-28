@@ -1,36 +1,36 @@
 {
-  "name": "aegir-language",
-  "displayName": "Aegir",
-  "description": "Language support for Aegir (tree-sitter grammar + aegir lsp language-server)",
+  "name": "lore-language",
+  "displayName": "Lore",
+  "description": "Language support for Lore (tree-sitter grammar + lore lsp language-server)",
   "version": "0.6.0-m5",
-  "publisher": "aegir",
+  "publisher": "lore",
   "engines": { "vscode": "^1.80.0" },
   "categories": ["Programming Languages"],
-  "activationEvents": ["onLanguage:aegir"],
+  "activationEvents": ["onLanguage:lore"],
   "main": "./extension.js",
   "contributes": {
     "languages": [
       {
-        "id": "aegir",
-        "aliases": ["Aegir", "aegir"],
-        "extensions": [".agr"],
+        "id": "lore",
+        "aliases": ["Lore", "lore"],
+        "extensions": [".lore"],
         "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [
       {
-        "language": "aegir",
-        "scopeName": "source.aegir",
-        "path": "./syntaxes/aegir.tmLanguage.json"
+        "language": "lore",
+        "scopeName": "source.lore",
+        "path": "./syntaxes/lore.tmLanguage.json"
       }
     ],
     "configuration": {
-      "title": "Aegir",
+      "title": "Lore",
       "properties": {
-        "aegir.serverPath": {
+        "lore.serverPath": {
           "type": "string",
-          "default": "aegir",
-          "description": "Path to the Aegir compiler binary used to launch `aegir lsp --stdio`."
+          "default": "lore",
+          "description": "Path to the Lore compiler binary used to launch `lore lsp --stdio`."
         }
       }
     }

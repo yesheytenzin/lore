@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-LANG = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "build/release/aegir"
+LANG = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "build/release/lore"
 VERSION = (ROOT / "VERSION").read_text().strip()
 PASS = 0
 FAIL = 0
@@ -56,7 +56,7 @@ def sha(path):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="aegir-agent-") as td:
+    with tempfile.TemporaryDirectory(prefix="lore-agent-") as td:
         work = pathlib.Path(td)
         # 1. One documented gate command mirrored across docs/CI/Makefile.
         makefile = (ROOT / "Makefile").read_text()
@@ -76,11 +76,11 @@ def main():
         d = parse_json(r1.stdout)
         check("version-json-schema", r1.returncode == 0 and d is not None and
               d.get("schema_version") == 1 and d.get("version") == VERSION and
-              d.get("compiler") == f"aegir {VERSION}" and r1.stdout == r2.stdout,
+              d.get("compiler") == f"lore {VERSION}" and r1.stdout == r2.stdout,
               r1.stdout.decode(errors="replace"), lessons=("L004", "L007"))
 
         # 3. Uniform diagnostics JSON: check --json exact fields/spans/help.
-        bad = work / "bad.agr"
+        bad = work / "bad.lore"
         bad.write_text("i32 main() {\n    i32 x = true;\n    return 0;\n}\n")
         c1 = run(["check", str(bad), "--json"])
         c2 = run(["check", str(bad), "--json"])
@@ -102,7 +102,7 @@ def main():
               lessons=("L003", "L007", "L014"))
 
         # 4. run --json captures program output deterministically (VM + native).
-        hello = work / "hello.agr"
+        hello = work / "hello.lore"
         hello.write_text('i32 main() {\n    print_str("hi");\n    print_nl();\n    return 0;\n}\n')
         rj1 = run(["run", "--json", str(hello)])
         rj2 = run(["run", "--json", str(hello)])
@@ -118,7 +118,7 @@ def main():
               lessons=("L002", "L007"))
 
         # 5. Structured fixes shared by lint and fix; idempotent + compile-clean.
-        mig = work / "mig.agr"
+        mig = work / "mig.lore"
         mig.write_text('import os;\n\ni32 main() {\n'
                        '    i32 x = 1;\n'
                        '    i32 y = x as i32;\n'
@@ -162,9 +162,9 @@ def main():
               lessons=("L001", "L009"))
 
         # 6. Preflight failure: parse/type errors skip safely with no partial writes.
-        pbad = work / "parse.agr"
+        pbad = work / "parse.lore"
         pbad.write_text("i32 main() { i32 x = ; }\n")
-        keep = work / "keep.agr"
+        keep = work / "keep.lore"
         keep.write_text('import os;\ni32 main() { chan c = os_channel_create(1); os_channel_close(c); return 0; }\n')
         h = sha(keep)
         pf = run(["fix", str(keep), str(pbad), "--json"])
@@ -199,10 +199,10 @@ def main():
         check("emit-deterministic", ok, lessons=("L009", "L012"))
         pkg = work / "pkg"
         pkg.mkdir()
-        (pkg / "main.agr").write_text('i32 main() { print_str("pkg"); print_nl(); return 0; }\n')
-        (pkg / "lang.toml").write_text('name = "agent_pkg"\nversion = "0.1.0"\nentry = "main.agr"\n')
+        (pkg / "main.lore").write_text('i32 main() { print_str("pkg"); print_nl(); return 0; }\n')
+        (pkg / "lore.toml").write_text('name = "agent_pkg"\nversion = "0.1.0"\nentry = "main.lore"\n')
         cdir = work / "cache"
-        env = {"LANG_CACHE": str(cdir)}
+        env = {"LORE_CACHE": str(cdir)}
         b1 = run(["build", "-o", str(work / "b1")], cwd=pkg, env=env)
         b2 = run(["build", "-o", str(work / "b2")], cwd=pkg, env=env)
         b3 = run(["build", "--no-cache", "-o", str(work / "b3")], cwd=pkg, env=env)
@@ -212,9 +212,9 @@ def main():
               lessons=("L006", "L013"))
 
         # 9. Bounded failure: per-test timeout kills the child and reports JSON.
-        hang = work / "hang.agr"
+        hang = work / "hang.lore"
         hang.write_text("i32 main() { while (true) { i32 x = 1; } return 0; }\n")
-        tr = run(["test", str(hang), "--json"], env={"LANG_TEST_TIMEOUT_MS": "100"}, timeout=10)
+        tr = run(["test", str(hang), "--json"], env={"LORE_TEST_TIMEOUT_MS": "100"}, timeout=10)
         td_json = parse_json(tr.stdout)
         check("bounded-test-timeout", tr.returncode == 1 and td_json is not None and
               td_json["tests"][0]["reason"] == "timeout",

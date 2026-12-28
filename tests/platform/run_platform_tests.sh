@@ -5,9 +5,9 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
 cd "$ROOT"
-LANG_BIN=${LANG_BIN:-$ROOT/build/release/aegir}
+LORE_BIN=${LORE_BIN:-$ROOT/build/release/lore}
 CC=${CC:-cc}
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/aegir-platform.XXXXXX")
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/lore-platform.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 PASS=0
 FAIL=0
@@ -50,7 +50,7 @@ if command -v "$CC" >/dev/null 2>&1; then
 else
     fail "cc-$CC" "C11 compiler missing"
 fi
-[ -x "$LANG_BIN" ] || { fail compiler-binary "missing $LANG_BIN (run make CONFIG=release)"; echo "platform-test: $PASS passed, $FAIL failed"; exit 1; }
+[ -x "$LORE_BIN" ] || { fail compiler-binary "missing $LORE_BIN (run make CONFIG=release)"; echo "platform-test: $PASS passed, $FAIL failed"; exit 1; }
 
 # Documentation/CI matrix must cover both Tier 1 Linux architectures.
 if grep -q "Linux (glibc, Ubuntu 24.04 reference image)" docs/internals/platforms.md && \
@@ -63,7 +63,7 @@ else
 fi
 
 # Native and VM execution parity on the host platform, including exit code.
-cat > "$TMP/probe.agr" <<'EOF'
+cat > "$TMP/probe.lore" <<'EOF'
 i32 main() {
     i64 maxv = 9223372036854775807;
     u64 u = 18446744073709551615;
@@ -78,9 +78,9 @@ i32 main() {
 }
 EOF
 set +e
-"$LANG_BIN" run "$TMP/probe.agr" > "$TMP/vm.out" 2> "$TMP/vm.err"
+"$LORE_BIN" run "$TMP/probe.lore" > "$TMP/vm.out" 2> "$TMP/vm.err"
 vm_rc=$?
-"$LANG_BIN" run --release "$TMP/probe.agr" > "$TMP/rel.out" 2> "$TMP/rel.err"
+"$LORE_BIN" run --release "$TMP/probe.lore" > "$TMP/rel.out" 2> "$TMP/rel.err"
 rel_rc=$?
 set -e
 if [ "$vm_rc" -eq 7 ] && [ "$rel_rc" -eq 7 ] && cmp -s "$TMP/vm.out" "$TMP/rel.out" && \
@@ -89,10 +89,10 @@ if [ "$vm_rc" -eq 7 ] && [ "$rel_rc" -eq 7 ] && cmp -s "$TMP/vm.out" "$TMP/rel.o
 else
     fail vm-native-parity "vm_rc=$vm_rc rel_rc=$rel_rc"
 fi
-if [ "$("$LANG_BIN" version --json)" = '{"schema_version":1,"version":"0.6.0-m5","compiler":"aegir 0.6.0-m5"}' ]; then
+if [ "$("$LORE_BIN" version --json)" = '{"schema_version":1,"version":"0.6.0-m5","compiler":"lore 0.6.0-m5"}' ]; then
     pass version-json
 else
-    fail version-json "unexpected aegir version --json output"
+    fail version-json "unexpected lore version --json output"
 fi
 
 echo "platform-test: $PASS passed, $FAIL failed"

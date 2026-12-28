@@ -1,4 +1,4 @@
-# Aegir M2 — Expressions and Evaluation
+# Lore M2 — Expressions and Evaluation
 
 This section defines expression evaluation, operator semantics, traps, and the
 exact observable output of the builtins. Typing rules are in §03; syntax and
@@ -489,7 +489,7 @@ saturating float-to-integer conversions are defined values. `R0001`/`R0002`
 apply only to integer arithmetic and shift counts.
 
 Compile-time errors never produce a trap, and runtime traps never produce a
-compile-time diagnostic. `aegir check` never executes code and therefore never
+compile-time diagnostic. `lore check` never executes code and therefore never
 traps.
 
 ## §04.12 Cast semantics
@@ -1201,7 +1201,7 @@ method_call = "." , identifier , [ type_args ] ,
   source: after it returns, pending-exception state is checked like a
   `may_throw` direct call.
 * **`throw e;`** evaluates `e` once left-to-right to an `Error` value (moving
-  a variable operand), snapshots the active Aegir frame stack at the throw
+  a variable operand), snapshots the active Lore frame stack at the throw
   point (innermost first, max 32 retained with true total), and transfers the
   value and snapshot into the pending exception state of the current thread.
   No other expression evaluation continues.

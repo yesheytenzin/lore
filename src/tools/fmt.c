@@ -820,7 +820,7 @@ static void fmt_emit_line(SBuf *b, OLine *line, int indent, int width) {
     oline_clear(line);
 }
 
-bool aegir_format_buffer(const char *input, size_t len, int width,
+bool lore_format_buffer(const char *input, size_t len, int width,
                          char **out, size_t *out_len) {
     FTokVec toks;
     SBuf b;
@@ -1202,7 +1202,7 @@ typedef struct FmtConfigParse {
 } FmtConfigParse;
 
 static void fmt_set_err(char *err, size_t cap, const char *fmt, ...)
-    AEGIR_PRINTF_FMT(3, 4);
+    LORE_PRINTF_FMT(3, 4);
 static void fmt_set_err(char *err, size_t cap, const char *fmt, ...) {
     va_list ap;
     if (err == NULL || cap == 0) {
@@ -1363,7 +1363,7 @@ static bool fmt_config_parse(const char *path, const char *data, size_t len,
     size_t pos = 0;
     size_t line_no = 0;
     memset(cfg, 0, sizeof(*cfg));
-    cfg->width = AEGIR_FMT_DEFAULT_WIDTH;
+    cfg->width = LORE_FMT_DEFAULT_WIDTH;
     if (memchr(data, '\0', len) != NULL) {
         fmt_set_err(err, errcap,
                     "invalid formatter config '%s': contains a NUL byte",
@@ -1665,7 +1665,7 @@ static bool fmt_discover_config(const char *file_path, char **out_path,
         size_t dlen = strlen(dir);
         bool root = dlen == 1u && dir[0] == '/';
         size_t need = dlen + (root ? 0u : 1u) +
-                      strlen(AEGIR_FMT_CONFIG_NAME) + 1u;
+                      strlen(LORE_FMT_CONFIG_NAME) + 1u;
         char *cand = (char *)malloc(need);
         struct stat sb;
         if (cand == NULL) {
@@ -1674,10 +1674,10 @@ static bool fmt_discover_config(const char *file_path, char **out_path,
             return false;
         }
         if (root) {
-            (void)snprintf(cand, need, "/%s", AEGIR_FMT_CONFIG_NAME);
+            (void)snprintf(cand, need, "/%s", LORE_FMT_CONFIG_NAME);
         } else {
             (void)snprintf(cand, need, "%s/%s", dir,
-                           AEGIR_FMT_CONFIG_NAME);
+                           LORE_FMT_CONFIG_NAME);
         }
         if (lstat(cand, &sb) == 0) {
             if (S_ISLNK(sb.st_mode)) {
@@ -1725,7 +1725,7 @@ static bool fmt_discover_config(const char *file_path, char **out_path,
     return true;
 }
 
-bool aegir_fmt_resolve_width(const char *file_path,
+bool lore_fmt_resolve_width(const char *file_path,
                              const char *explicit_config, bool no_config,
                              int cli_width, int *out_width, char *errbuf,
                              size_t errcap) {
@@ -1733,7 +1733,7 @@ bool aegir_fmt_resolve_width(const char *file_path,
     char *owned_cfg = NULL;
     const char *env_cfg;
     const char *env_width;
-    int width = AEGIR_FMT_DEFAULT_WIDTH;
+    int width = LORE_FMT_DEFAULT_WIDTH;
     if (out_width == NULL) {
         return false;
     }
@@ -1750,10 +1750,10 @@ bool aegir_fmt_resolve_width(const char *file_path,
         if (explicit_config != NULL) {
             cfg_path = explicit_config;
         } else {
-            env_cfg = getenv("LANG_FMT_CONFIG");
+            env_cfg = getenv("LORE_FMT_CONFIG");
             if (env_cfg != NULL) {
                 if (env_cfg[0] == '\0') {
-                    fmt_set_err(errbuf, errcap, "LANG_FMT_CONFIG is empty");
+                    fmt_set_err(errbuf, errcap, "LORE_FMT_CONFIG is empty");
                     return false;
                 }
                 cfg_path = env_cfg;
@@ -1782,13 +1782,13 @@ bool aegir_fmt_resolve_width(const char *file_path,
         free(data);
         width = parsed.width;
     }
-    env_width = getenv("LANG_FMT_LINE_WIDTH");
+    env_width = getenv("LORE_FMT_LINE_WIDTH");
     if (env_width != NULL) {
         unsigned long long v = 0;
         int pr = fmt_parse_decimal(env_width, strlen(env_width), &v);
         if (pr != 0 || v < 1u || v > (unsigned long long)INT_MAX) {
             fmt_set_err(errbuf, errcap,
-                        "invalid LANG_FMT_LINE_WIDTH '%s' "
+                        "invalid LORE_FMT_LINE_WIDTH '%s' "
                         "(expected integer 1..%d)",
                         env_width, INT_MAX);
             free(owned_cfg);
@@ -1997,7 +1997,7 @@ int cmd_fmt(int argc, char **argv) {
     for (; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
-            printf("usage: aegir fmt [files...] [--check] [--stdin] [--json] "
+            printf("usage: lore fmt [files...] [--check] [--stdin] [--json] "
                    "[--line-width=N] [--config=PATH] [--no-config]\n");
             return 0;
         } else if (strcmp(a, "--check") == 0) {
@@ -2010,13 +2010,13 @@ int cmd_fmt(int argc, char **argv) {
             no_config = true;
         } else if (strncmp(a, "--config=", 9) == 0) {
             if (a[9] == '\0') {
-                fprintf(stderr, "aegir: error: --config requires a path\n");
+                fprintf(stderr, "lore: error: --config requires a path\n");
                 return 2;
             }
             explicit_config = a + 9;
         } else if (strcmp(a, "--config") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '\0') {
-                fprintf(stderr, "aegir: error: --config requires a path\n");
+                fprintf(stderr, "lore: error: --config requires a path\n");
                 return 2;
             }
             explicit_config = argv[++i];
@@ -2024,16 +2024,16 @@ int cmd_fmt(int argc, char **argv) {
             unsigned long long v = 0;
             int pr = fmt_parse_decimal(a + 13, strlen(a + 13), &v);
             if (pr != 0 || v < 1u || v > (unsigned long long)INT_MAX) {
-                fprintf(stderr, "aegir: error: invalid --line-width\n");
+                fprintf(stderr, "lore: error: invalid --line-width\n");
                 return 2;
             }
             cli_width = (int)v;
         } else if (a[0] == '-' && a[1] != '\0') {
-            fprintf(stderr, "aegir: error: unknown option '%s'\n", a);
+            fprintf(stderr, "lore: error: unknown option '%s'\n", a);
             return 2;
         } else {
             if (nfiles >= sizeof(files) / sizeof(files[0])) {
-                fprintf(stderr, "aegir: error: too many files\n");
+                fprintf(stderr, "lore: error: too many files\n");
                 return 2;
             }
             files[nfiles++] = a;
@@ -2041,7 +2041,7 @@ int cmd_fmt(int argc, char **argv) {
     }
     if (explicit_config != NULL && no_config) {
         fprintf(stderr,
-                "aegir: error: cannot combine --config with --no-config\n");
+                "lore: error: cannot combine --config with --no-config\n");
         return 2;
     }
     if (use_stdin) {
@@ -2051,15 +2051,15 @@ int cmd_fmt(int argc, char **argv) {
         Diag diag;
         char *formatted = NULL;
         size_t flen = 0;
-        int width = AEGIR_FMT_DEFAULT_WIDTH;
-        if (!aegir_fmt_resolve_width(NULL, explicit_config, no_config,
+        int width = LORE_FMT_DEFAULT_WIDTH;
+        if (!lore_fmt_resolve_width(NULL, explicit_config, no_config,
                                      cli_width, &width, errbuf,
                                      sizeof(errbuf))) {
-            fprintf(stderr, "aegir: error: %s\n", errbuf);
+            fprintf(stderr, "lore: error: %s\n", errbuf);
             return 2;
         }
         if (!read_all_fd(0, &data, &len)) {
-            fprintf(stderr, "aegir: error: cannot read stdin\n");
+            fprintf(stderr, "lore: error: cannot read stdin\n");
             return 2;
         }
         if (!validate_parse("<stdin>", data, len, &diag, &src)) {
@@ -2073,9 +2073,9 @@ int cmd_fmt(int argc, char **argv) {
             return 1;
         }
         source_destroy(&src);
-        if (!aegir_format_buffer((const char *)data, len, width, &formatted,
+        if (!lore_format_buffer((const char *)data, len, width, &formatted,
                                  &flen)) {
-            fprintf(stderr, "aegir: error: cannot format stdin\n");
+            fprintf(stderr, "lore: error: cannot format stdin\n");
             free(data);
             return 1;
         }
@@ -2119,7 +2119,7 @@ int cmd_fmt(int argc, char **argv) {
         return 0;
     }
     if (nfiles == 0) {
-        fprintf(stderr, "aegir: error: missing input file (or use --stdin)\n");
+        fprintf(stderr, "lore: error: missing input file (or use --stdin)\n");
         return 2;
     }
     {
@@ -2130,15 +2130,15 @@ int cmd_fmt(int argc, char **argv) {
             free(file_width);
             free(file_changed);
             free(file_ok);
-            fprintf(stderr, "aegir: error: out of memory\n");
+            fprintf(stderr, "lore: error: out of memory\n");
             return 2;
         }
         for (i = 0; i < (int)nfiles; i++) {
-            int width = AEGIR_FMT_DEFAULT_WIDTH;
-            if (!aegir_fmt_resolve_width(files[i], explicit_config,
+            int width = LORE_FMT_DEFAULT_WIDTH;
+            if (!lore_fmt_resolve_width(files[i], explicit_config,
                                          no_config, cli_width, &width,
                                          errbuf, sizeof(errbuf))) {
-                fprintf(stderr, "aegir: error: %s\n", errbuf);
+                fprintf(stderr, "lore: error: %s\n", errbuf);
                 free(file_width);
                 free(file_changed);
                 free(file_ok);
@@ -2160,7 +2160,7 @@ int cmd_fmt(int argc, char **argv) {
             int width = file_width[i];
             f = fopen(path, "rb");
             if (f == NULL) {
-                fprintf(stderr, "aegir: error: cannot read '%s': %s\n", path,
+                fprintf(stderr, "lore: error: cannot read '%s': %s\n", path,
                         strerror(errno));
                 free(file_width);
                 free(file_changed);
@@ -2170,7 +2170,7 @@ int cmd_fmt(int argc, char **argv) {
             (void)read_all_fd(fileno(f), &data, &len);
             fclose(f);
             if (data == NULL) {
-                fprintf(stderr, "aegir: error: cannot read '%s'\n", path);
+                fprintf(stderr, "lore: error: cannot read '%s'\n", path);
                 free(file_width);
                 free(file_changed);
                 free(file_ok);
@@ -2192,9 +2192,9 @@ int cmd_fmt(int argc, char **argv) {
                 source_destroy(&src);
             } else {
                 source_destroy(&src);
-                if (!aegir_format_buffer((const char *)data, len, width,
+                if (!lore_format_buffer((const char *)data, len, width,
                                          &formatted, &flen)) {
-                    fprintf(stderr, "aegir: error: cannot format '%s'\n",
+                    fprintf(stderr, "lore: error: cannot format '%s'\n",
                             path);
                     any_error = true;
                     ok = false;
@@ -2212,7 +2212,7 @@ int cmd_fmt(int argc, char **argv) {
                     } else if (changed) {
                         if (!write_file_atomic(path, formatted, flen)) {
                             fprintf(stderr,
-                                    "aegir: error: cannot write '%s'\n",
+                                    "lore: error: cannot write '%s'\n",
                                     path);
                             any_error = true;
                             ok = false;

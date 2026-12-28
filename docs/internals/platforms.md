@@ -1,6 +1,6 @@
 # Supported platforms and build prerequisites
 
-This page defines the supported platform matrix for Aegir `0.6.0-m5` and the
+This page defines the supported platform matrix for Lore `0.6.0-m5` and the
 CI/runtime assumptions behind it. It complements
 [`release-process.md`](release-process.md),
 [`security-process.md`](security-process.md), and
@@ -30,7 +30,7 @@ Tier 1 platforms provide:
   `Makefile`). The default build invokes `${CC:-cc}`; set `CC` to select a
   specific host compiler. The compiler runtime/stage0 source build also uses
   this host C compiler.
-* On Linux x86-64 and ARM64, the direct machine-code backend (`aegir build
+* On Linux x86-64 and ARM64, the direct machine-code backend (`lore build
   --backend=native`, `--emit=obj|asm`) requires system `ld`, CRT objects
   (`crt1.o`/`Scrt1.o`, `crti.o`, `crtn.o`), the dynamic linker, and libc (plus
   `libpthread` when present); it invokes no C compiler/assembler. `make
@@ -39,7 +39,7 @@ Tier 1 platforms provide:
 * `make`, POSIX `sh`, `tar` (GNU or compatible `--sort`/`--mtime`/`--transform`
   options for reproducible release tarballs), `gzip -n`, `sha256sum`, `find`,
   `sed`, `awk`, and `git` for release/pin verification.
-* Python 3.11 or newer for `tools/spec-check/check_spec.py`, `aegir` tool tests,
+* Python 3.11 or newer for `tools/spec-check/check_spec.py`, `lore` tool tests,
   benchmark harnesses, fuzz/property/mutation helpers, and release metadata.
 
 Optional tools used by specific gates:

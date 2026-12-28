@@ -1,5 +1,5 @@
-#ifndef AEGIR_LEXER_LEXER_H
-#define AEGIR_LEXER_LEXER_H
+#ifndef LORE_LEXER_LEXER_H
+#define LORE_LEXER_LEXER_H
 
 #include <stdbool.h>
 #include <stddef.h>

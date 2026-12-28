@@ -62,35 +62,35 @@ for construct in ("import", "struct", "enum", "for (", "requires",
     if construct not in corpus_text:
         errors.append(f"tree-sitter corpus missing construct {construct!r}")
 
-# Editor configs must exist and wire `aegir lsp` and tree-sitter/agr files.
+# Editor configs must exist and wire `lore lsp` and tree-sitter/lore files.
 editor_files = {
-    "editors/README.md": ["aegir lsp", "tree-sitter", "vim", "helix",
-                          "vscode", "zed", "emacs", "lang.fmt.toml"],
-    "editors/vim/aegir.vim": ["'aegir', 'lsp'", "agr", "syntax"],
-    "editors/vim/ftdetect/aegir.vim": ["setfiletype aegir"],
-    "editors/vim/ftplugin/aegir.vim": ["aegir.vim"],
-    "editors/vim/syntax/aegir.vim": ["const", "f32", "f64", "loop", "do",
+    "editors/README.md": ["lore lsp", "tree-sitter", "vim", "helix",
+                          "vscode", "zed", "emacs", "lore.fmt.toml"],
+    "editors/vim/lore.vim": ["'lore', 'lsp'", "lore", "syntax"],
+    "editors/vim/ftdetect/lore.vim": ["setfiletype lore"],
+    "editors/vim/ftplugin/lore.vim": ["lore.vim"],
+    "editors/vim/syntax/lore.vim": ["const", "f32", "f64", "loop", "do",
                                      "match", "unchecked", "drop", "goto",
                                      "<<=", ">>=", "=>", "->", "fn",
                                      "throw", "try", "catch"],
-    "editors/vim/README.md": ["aegir lsp", "tree-sitter", "syntax/aegir.vim"],
-    "editors/helix/languages.toml": ["name = \"aegir\"", "command = \"aegir\"", "lsp"],
-    "editors/helix/README.md": ["aegir lsp", "tree-sitter"],
-    "editors/vscode/package.json": ["aegir", "agr", "language-server",
-                                    "aegir.serverPath"],
-    "editors/vscode/README.md": ["aegir lsp", "tree-sitter"],
-    "editors/vscode/syntaxes/aegir.tmLanguage.json": [
+    "editors/vim/README.md": ["lore lsp", "tree-sitter", "syntax/lore.vim"],
+    "editors/helix/languages.toml": ["name = \"lore\"", "command = \"lore\"", "lsp"],
+    "editors/helix/README.md": ["lore lsp", "tree-sitter"],
+    "editors/vscode/package.json": ["lore", "lore", "language-server",
+                                    "lore.serverPath"],
+    "editors/vscode/README.md": ["lore lsp", "tree-sitter"],
+    "editors/vscode/syntaxes/lore.tmLanguage.json": [
         "const", "f32", "f64", "loop", "do", "match", "unchecked", "drop",
         "goto", "<<=", ">>=", "=>", "->", "fn", "throw", "try", "catch",
     ],
-    "editors/zed/extension.toml": ["aegir"],
-    "editors/zed/languages/aegir/config.toml": ["command = \"aegir\"", "lsp"],
-    "editors/zed/README.md": ["aegir lsp", "tree-sitter"],
-    "editors/emacs/aegir-mode.el": ["const", "f32", "f64", "loop", "do",
+    "editors/zed/extension.toml": ["lore"],
+    "editors/zed/languages/lore/config.toml": ["command = \"lore\"", "lsp"],
+    "editors/zed/README.md": ["lore lsp", "tree-sitter"],
+    "editors/emacs/lore-mode.el": ["const", "f32", "f64", "loop", "do",
                                     "match", "unchecked", "drop", "goto",
                                     "<<=", ">>=", "=>", "->", "fn",
-                                    "throw", "try", "catch", "aegir lsp"],
-    "editors/emacs/README.md": ["aegir lsp", "Eglot", "lang.fmt.toml"],
+                                    "throw", "try", "catch", "lore lsp"],
+    "editors/emacs/README.md": ["lore lsp", "Eglot", "lore.fmt.toml"],
 }
 for rel, needles in editor_files.items():
     req(ROOT / rel, needles)
@@ -98,7 +98,7 @@ for rel, needles in editor_files.items():
 # Editor JSON manifests/grammars must parse and expose the current surface.
 for rel in ("editors/vscode/package.json",
             "editors/vscode/language-configuration.json",
-            "editors/vscode/syntaxes/aegir.tmLanguage.json"):
+            "editors/vscode/syntaxes/lore.tmLanguage.json"):
     p = ROOT / rel
     if not p.is_file():
         errors.append(f"missing {rel}")
@@ -108,7 +108,7 @@ for rel in ("editors/vscode/package.json",
     except Exception as exc:
         errors.append(f"{rel}: invalid JSON: {exc}")
         continue
-    if rel.endswith("aegir.tmLanguage.json"):
+    if rel.endswith("lore.tmLanguage.json"):
         text = json.dumps(data)
         for token in ("const", "f32", "f64", "loop", "do", "match",
                       "unchecked", "drop", "goto", "<<=", ">>=", "=>"):
@@ -127,7 +127,7 @@ if node and grammar:
 tree_sitter = shutil.which("tree-sitter")
 if tree_sitter:
     import tempfile
-    with tempfile.TemporaryDirectory(prefix="aegir-ts-") as td:
+    with tempfile.TemporaryDirectory(prefix="lore-ts-") as td:
         dst = pathlib.Path(td) / "ts"
         shutil.copytree(TS, dst)
         r = subprocess.run([tree_sitter, "generate"], cwd=dst,
@@ -137,38 +137,38 @@ if tree_sitter:
             errors.append(f"tree-sitter generate failed: {r.stderr.strip()[:300]}")
         else:
             parse_targets = [
-                ROOT / "examples/tour/m4_tour.agr",
-                ROOT / "examples/tour/m1_tour.agr",
-                ROOT / "examples/tour/m3_tour.agr",
-                ROOT / "examples/patterns/ffi.agr",
-                ROOT / "tests/conformance/m4/generics_option_result.agr",
-                ROOT / "tests/conformance/semantics/string_index.agr",
-                ROOT / "tests/conformance/semantics/string_ordering.agr",
-                ROOT / "tests/conformance/syntax/loop_stmt.agr",
-                ROOT / "tests/conformance/syntax/do_while.agr",
-                ROOT / "tests/conformance/safety/unchecked_block.agr",
-                ROOT / "tests/conformance/m5/constants_basic.agr",
-                ROOT / "tests/conformance/syntax/defer_stmt.agr",
-                ROOT / "tests/conformance/contracts/for_continue_contracts.agr",
-                ROOT / "tests/conformance/types/recursive_aggregates.agr",
-                ROOT / "tests/conformance/types/recursive_generic.agr",
-                ROOT / "tests/conformance/semantics/string_format_specifiers.agr",
-                ROOT / "tests/conformance/semantics/goto_basic.agr",
-                ROOT / "tests/conformance/semantics/goto_cleanup.agr",
-                ROOT / "tests/conformance/semantics/traits_basic.agr",
-                ROOT / "tests/conformance/semantics/associated_types.agr",
-                ROOT / "tests/conformance/semantics/generic_traits.agr",
-                ROOT / "tests/conformance/semantics/higher_kinded_generics.agr",
-                ROOT / "tests/conformance/semantics/inherent_methods.agr",
-                ROOT / "tests/conformance/semantics/associated_types_supertraits.agr",
-                ROOT / "tests/conformance/semantics/higher_kinded_trait_params.agr",
-                ROOT / "tests/conformance/memory/reference_storage.agr",
-                ROOT / "tests/conformance/memory/reference_storage_move.agr",
-                ROOT / "tests/conformance/errors/throw_try.agr",
-                ROOT / "tests/conformance/m5/combinators.agr",
-                ROOT / "tests/conformance/m5/function_values.agr",
-                ROOT / "tests/conformance/errors/try_from_conversion.agr",
-                ROOT / "tests/conformance/semantics/generic_traits.agr",
+                ROOT / "examples/tour/m4_tour.lore",
+                ROOT / "examples/tour/m1_tour.lore",
+                ROOT / "examples/tour/m3_tour.lore",
+                ROOT / "examples/patterns/ffi.lore",
+                ROOT / "tests/conformance/m4/generics_option_result.lore",
+                ROOT / "tests/conformance/semantics/string_index.lore",
+                ROOT / "tests/conformance/semantics/string_ordering.lore",
+                ROOT / "tests/conformance/syntax/loop_stmt.lore",
+                ROOT / "tests/conformance/syntax/do_while.lore",
+                ROOT / "tests/conformance/safety/unchecked_block.lore",
+                ROOT / "tests/conformance/m5/constants_basic.lore",
+                ROOT / "tests/conformance/syntax/defer_stmt.lore",
+                ROOT / "tests/conformance/contracts/for_continue_contracts.lore",
+                ROOT / "tests/conformance/types/recursive_aggregates.lore",
+                ROOT / "tests/conformance/types/recursive_generic.lore",
+                ROOT / "tests/conformance/semantics/string_format_specifiers.lore",
+                ROOT / "tests/conformance/semantics/goto_basic.lore",
+                ROOT / "tests/conformance/semantics/goto_cleanup.lore",
+                ROOT / "tests/conformance/semantics/traits_basic.lore",
+                ROOT / "tests/conformance/semantics/associated_types.lore",
+                ROOT / "tests/conformance/semantics/generic_traits.lore",
+                ROOT / "tests/conformance/semantics/higher_kinded_generics.lore",
+                ROOT / "tests/conformance/semantics/inherent_methods.lore",
+                ROOT / "tests/conformance/semantics/associated_types_supertraits.lore",
+                ROOT / "tests/conformance/semantics/higher_kinded_trait_params.lore",
+                ROOT / "tests/conformance/memory/reference_storage.lore",
+                ROOT / "tests/conformance/memory/reference_storage_move.lore",
+                ROOT / "tests/conformance/errors/throw_try.lore",
+                ROOT / "tests/conformance/m5/combinators.lore",
+                ROOT / "tests/conformance/m5/function_values.lore",
+                ROOT / "tests/conformance/errors/try_from_conversion.lore",
+                ROOT / "tests/conformance/semantics/generic_traits.lore",
             ]
             for f in parse_targets:
                 r = subprocess.run([tree_sitter, "parse", str(f)], cwd=dst,

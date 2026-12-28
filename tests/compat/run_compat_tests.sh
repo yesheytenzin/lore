@@ -1,13 +1,13 @@
 #!/bin/sh
 # Compatibility corpus + migration diagnostic + manifest compiler-constraint
-# checks. Usage: run_compat_tests.sh <aegir>
+# checks. Usage: run_compat_tests.sh <lore>
 set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
-LANG_BIN=${1:-${LANG_BIN:-$ROOT/build/release/aegir}}
-LANG_BIN=$(CDPATH= cd -- "$(dirname -- "$LANG_BIN")" && pwd)/$(basename "$LANG_BIN")
+LORE_BIN=${1:-${LORE_BIN:-$ROOT/build/release/lore}}
+LORE_BIN=$(CDPATH= cd -- "$(dirname -- "$LORE_BIN")" && pwd)/$(basename "$LORE_BIN")
 cd "$ROOT"
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/aegir-compat.XXXXXX")
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/lore-compat.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 PASS=0
 FAIL=0
@@ -39,14 +39,14 @@ run_expect_output() {
     return 0
 }
 
-for f in $(find tests/compat -type f -name '*.agr' | LC_ALL=C sort); do
+for f in $(find tests/compat -type f -name '*.lore' | LC_ALL=C sort); do
     rel=${f#tests/compat/}
-    tag=$(printf '%s' "$rel" | tr '/' '_' | sed 's/\.agr$//')
+    tag=$(printf '%s' "$rel" | tr '/' '_' | sed 's/\.lore$//')
     exp_err=$(directives "$f" expect-error | head -n1)
     exp_lint=$(directives "$f" expect-lint | head -n1)
     if [ -n "$exp_err" ]; then
         set +e
-        "$LANG_BIN" check "$f" > "$TMP/$tag.out" 2> "$TMP/$tag.err"
+        "$LORE_BIN" check "$f" > "$TMP/$tag.out" 2> "$TMP/$tag.err"
         rc=$?
         set -e
         if [ "$rc" != "1" ] || ! grep -q "error\[$exp_err\]" "$TMP/$tag.err"; then
@@ -66,13 +66,13 @@ EOF
         fi
         continue
     fi
-    if ! run_expect_output "$tag" "$LANG_BIN" "$f"; then
+    if ! run_expect_output "$tag" "$LORE_BIN" "$f"; then
         continue
     fi
     pass "$tag"
     if [ -n "$exp_lint" ]; then
         set +e
-        "$LANG_BIN" lint "$f" --json > "$TMP/$tag.lint.json" 2> "$TMP/$tag.lint.err"
+        "$LORE_BIN" lint "$f" --json > "$TMP/$tag.lint.json" 2> "$TMP/$tag.lint.err"
         lrc=$?
         set -e
         if [ "$lrc" = "1" ] && grep -q "\"code\":\"$exp_lint\"" "$TMP/$tag.lint.json"; then
@@ -81,19 +81,19 @@ EOF
             fail "$tag-lint-$exp_lint" "rc=$lrc"
             continue
         fi
-        cp "$f" "$TMP/$tag.fix.agr"
-        if "$LANG_BIN" fix "$TMP/$tag.fix.agr" --json > "$TMP/$tag.fix.json" 2> "$TMP/$tag.fix.err" && \
+        cp "$f" "$TMP/$tag.fix.lore"
+        if "$LORE_BIN" fix "$TMP/$tag.fix.lore" --json > "$TMP/$tag.fix.json" 2> "$TMP/$tag.fix.err" && \
            grep -q '"changed":true' "$TMP/$tag.fix.json"; then
             pass "$tag-fix-applied"
         else
             fail "$tag-fix-applied" "$(cat "$TMP/$tag.fix.err")"
             continue
         fi
-        if ! run_expect_output "$tag-fixed" "$LANG_BIN" "$TMP/$tag.fix.agr"; then
+        if ! run_expect_output "$tag-fixed" "$LORE_BIN" "$TMP/$tag.fix.lore"; then
             continue
         fi
         pass "$tag-fixed-runs"
-        if "$LANG_BIN" lint "$TMP/$tag.fix.agr" >/dev/null 2>&1; then
+        if "$LORE_BIN" lint "$TMP/$tag.fix.lore" >/dev/null 2>&1; then
             pass "$tag-fixed-lint-clean"
         else
             fail "$tag-fixed-lint-clean"
@@ -103,29 +103,29 @@ done
 
 # Manifest compiler constraint compatibility checks.
 mkdir -p "$TMP/pkg-ok" "$TMP/pkg-old"
-cat > "$TMP/pkg-ok/main.agr" <<'AGR'
+cat > "$TMP/pkg-ok/main.lore" <<'AGR'
 i32 main() { return 0; }
 AGR
-cat > "$TMP/pkg-ok/lang.toml" <<'TOML'
+cat > "$TMP/pkg-ok/lore.toml" <<'TOML'
 name = "compat_ok"
 version = "0.1.0"
-entry = "main.agr"
+entry = "main.lore"
 compiler = ">=0.6.0"
 TOML
-cat > "$TMP/pkg-old/lang.toml" <<'TOML'
+cat > "$TMP/pkg-old/lore.toml" <<'TOML'
 name = "compat_old"
 version = "0.1.0"
-entry = "main.agr"
+entry = "main.lore"
 compiler = ">=9.0.0"
 TOML
-cp "$TMP/pkg-ok/main.agr" "$TMP/pkg-old/main.agr"
-if (cd "$TMP/pkg-ok" && "$LANG_BIN" check --offline >/dev/null 2>&1); then
+cp "$TMP/pkg-ok/main.lore" "$TMP/pkg-old/main.lore"
+if (cd "$TMP/pkg-ok" && "$LORE_BIN" check --offline >/dev/null 2>&1); then
     pass manifest-compiler-ok
 else
     fail manifest-compiler-ok
 fi
 set +e
-(cd "$TMP/pkg-old" && "$LANG_BIN" check --offline > "$TMP/old.out" 2> "$TMP/old.err")
+(cd "$TMP/pkg-old" && "$LORE_BIN" check --offline > "$TMP/old.out" 2> "$TMP/old.err")
 orc=$?
 set -e
 if [ "$orc" = "1" ] && grep -q "E0346" "$TMP/old.err" && grep -q "compiler" "$TMP/old.err"; then

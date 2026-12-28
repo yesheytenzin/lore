@@ -33,7 +33,7 @@ Rule of thumb by size:
 ## Naming conventions
 
 - Directories and files: lowercase `snake_case`; stage headers match the stage (`lexer.h`, not `lex.h` — pick one and keep it).
-- Source extension for the language's own test/example files: a short unique extension (`*.agr`, `*.lang`, `*.myl`). Reserve `.txt` and `.out` for expected-output fixtures.
+- Source extension for the language's own test/example files: a short unique extension (`*.lore`, `*.lang`, `*.myl`). Reserve `.txt` and `.out` for expected-output fixtures.
 - Test names describe behavior, not file position: `tests/conformance/types/generic_inference_nested.lang`, not `test_12.lang`.
 - Golden files mirror the test tree: `tests/golden/ast/syntax/binary_precedence.expected.txt` for `tests/conformance/syntax/binary_precedence.lang`.
 - RFC files are zero-padded and immutable once accepted: `0007-closure-capture-semantics.md`.

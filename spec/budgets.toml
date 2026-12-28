@@ -1,4 +1,4 @@
-# Aegir simplicity-guard and compile-time budgets (checked by
+# Lore simplicity-guard and compile-time budgets (checked by
 # tools/spec-check/check_spec.py and tools/bench/run_bench.py).
 # An increase requires an explicit RFC/complexity-report justification per
 # .agents/skills/simplicity-guard/SKILL.md.
@@ -136,7 +136,7 @@
 #
 # Deferred compat_tooling slice (formatter configuration and editor packages):
 #   - No keyword, grammar production, builtin, compile diagnostic, runtime
-#     trap, lint warning, or prelude budget change. `lang.fmt.toml` is a
+#     trap, lint warning, or prelude budget change. `lore.fmt.toml` is a
 #     bounded strict config (schema 1, optional line_width) validated as a
 #     CLI usage/environment error (exit 2); the canonical style stays fixed.
 #     Editor packages are source-only tree-sitter/Vim/VS Code/Zed/Emacs
@@ -223,7 +223,7 @@
 #   - +13 builtin functions (string/assert/eprint/buf/slot primitives) => 34.
 #     These are the minimal explicit runtime primitives needed for the
 #     in-language stdlib collections, string helpers, tests, and stderr I/O;
-#     all higher-level APIs are Aegir source in stdlib/.
+#     all higher-level APIs are Lore source in stdlib/.
 #   - +7 compile diagnostics (`E0340`–`E0346`: cyclic import, module not
 #     found, generic mismatch, invalid array/aggregate type, invalid index/
 #     size, invalid package manifest, package resolution) => 60.
@@ -231,9 +231,9 @@
 #     assertion, `R0013` allocation failure) => 14.
 #   - +7 lint warning codes (`W0101`–`W0106`, `W0199`) are tracked separately
 #     below and do not count as compile diagnostics (the compiler never emits
-#     them; only `aegir lint` does).
+#     them; only `lore lint` does).
 #   - compile-time budgets unchanged: M4 adds module loading and optional
-#     package hashing/caching outside the cold hello path; `aegir check` still
+#     package hashing/caching outside the cold hello path; `lore check` still
 #     stays well under 500 ms and native hello build under 5000 ms.
 # Deferred string format-specifier and goto/general-label slice update
 # justification (language-blueprint, compiler-frontend, type-system,
@@ -369,7 +369,7 @@
 #     package LTO splits the same verified module into deterministic per-module
 #     compilation units (C or direct LLVM IR) linked with full bitcode/objects.
 #   - adds accepted feature rows backend.direct_llvm (tests:
-#     tests/conformance/backend/llvm_lowering.agr plus tool/unit/golden tests)
+#     tests/conformance/backend/llvm_lowering.lore plus tool/unit/golden tests)
 #     and backend.cross_package_lto (tests/tools/run_pkg_lto_tests.py), and
 #     narrows deferred.self_hosting to full-language self-hosting, full host C
 #     compiler retirement, and ARM64 direct codegen. No language/budget changes.
@@ -535,7 +535,7 @@ map = 1.25
 #   - Bytecode stays v9 with additive TY_FN_PTR type metadata and appended
 #     push_fn/call_indirect opcodes; runtime ABI remains 7 with additive
 #     rt_ffi_alloc/rt_ffi_free/rt_ffi_strlen/rt_ffi_str_copy/rt_ffi_str_to_cstr
-#     helpers; C headers expose ag_alloc/ag_free/C-string inline helpers.
+#     helpers; C headers expose lore_alloc/lore_free/C-string inline helpers.
 #   - Removes deferred.ffi_pointers and adds four accepted feature rows
 #     (ffi.pointer_slice_ref_abi, ffi.string_cstr, ffi.callbacks,
 #     ffi.ownership_alloc), yielding 320 accepted / 4 deferred rows (324 total)

@@ -76,7 +76,7 @@ def main() -> int:
             "name": ent["path"],
             "hashes": [{"alg": "SHA-256", "content": ent["sha256"]}],
             "properties": [
-                {"name": "aegir:file-size", "value": str(ent["size"])},
+                {"name": "lore:file-size", "value": str(ent["size"])},
             ],
         })
 
@@ -88,21 +88,21 @@ def main() -> int:
             "timestamp": timestamp,
             "tools": {
                 "components": [
-                    {"type": "application", "name": "aegir-release-metadata", "version": args.version},
+                    {"type": "application", "name": "lore-release-metadata", "version": args.version},
                 ]
             },
             "component": {
                 "type": "application",
-                "bom-ref": f"aegir-{args.version}",
-                "name": "aegir",
+                "bom-ref": f"lore-{args.version}",
+                "name": "lore",
                 "version": args.version,
                 "licenses": [{"license": {"id": "MIT"}}],
                 "hashes": [{"alg": "SHA-256", "content": args.tarball_sha256}],
                 "properties": [
-                    {"name": "aegir:tarball", "value": args.tarball},
-                    {"name": "aegir:source-commit", "value": args.source_commit},
-                    {"name": "aegir:source-tree-sha256", "value": source_tree_sha},
-                    {"name": "aegir:bootstrap-stage0-pin", "value": args.stage0_pin},
+                    {"name": "lore:tarball", "value": args.tarball},
+                    {"name": "lore:source-commit", "value": args.source_commit},
+                    {"name": "lore:source-tree-sha256", "value": source_tree_sha},
+                    {"name": "lore:bootstrap-stage0-pin", "value": args.stage0_pin},
                 ],
             },
         },
@@ -120,7 +120,7 @@ def main() -> int:
         "predicateType": "https://slsa.dev/provenance/v1",
         "predicate": {
             "buildDefinition": {
-                "buildType": "https://aegir-lang.dev/buildTypes/source-release/v1",
+                "buildType": "https://lore-lang.dev/buildTypes/source-release/v1",
                 "externalParameters": {
                     "version": args.version,
                     "sourceCommit": args.source_commit,
@@ -138,15 +138,15 @@ def main() -> int:
                 },
                 "resolvedDependencies": [
                     {
-                        "uri": f"git+https://github.com/aegir-lang/aegir@{args.source_commit}",
+                        "uri": f"git+https://github.com/lore-lang/lore@{args.source_commit}",
                         "digest": {"sha256": source_tree_sha},
                     }
                 ],
             },
             "runDetails": {
                 "builder": {
-                    "id": "https://aegir-lang.dev/builders/local-release-sh/v1",
-                    "version": {"aegir-release-script": "1"},
+                    "id": "https://lore-lang.dev/builders/local-release-sh/v1",
+                    "version": {"lore-release-script": "1"},
                 },
                 "metadata": {
                     "invocationId": hashlib.sha256(

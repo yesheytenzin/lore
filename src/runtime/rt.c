@@ -186,7 +186,7 @@ void rt_emit_trap_report(RtTrap trap, const char *detail,
     (void)pthread_mutex_unlock(&rt_io_mu);
 }
 
-AEGIR_RT_NORETURN void rt_trap_detail(RtTrap trap, const char *detail) {
+LORE_RT_NORETURN void rt_trap_detail(RtTrap trap, const char *detail) {
     RtTrapFrame frames[RT_REPORT_MAX_FRAMES];
     size_t n = 0;
     size_t depth = (size_t)rt_call_depth;
@@ -207,7 +207,7 @@ AEGIR_RT_NORETURN void rt_trap_detail(RtTrap trap, const char *detail) {
     _Exit(101);
 }
 
-AEGIR_RT_NORETURN void rt_trap(RtTrap trap) {
+LORE_RT_NORETURN void rt_trap(RtTrap trap) {
     rt_trap_detail(trap, NULL);
 }
 
@@ -445,7 +445,7 @@ typedef struct RtThreadAllocator {
     uint64_t bytes;
 } RtThreadAllocator;
 
-static AEGIR_RT_THREAD_LOCAL RtThreadAllocator rt_talloc = {false, NULL, NULL,
+static LORE_RT_THREAD_LOCAL RtThreadAllocator rt_talloc = {false, NULL, NULL,
                                                              NULL, 0, 0};
 
 static void *rt_default_alloc(size_t size, void *ctx) {
@@ -646,14 +646,14 @@ uint64_t rt_alloc_bytes(void) {
 /* Checked arithmetic and casts                                       */
 /* ------------------------------------------------------------------ */
 
-AEGIR_RT_THREAD_LOCAL uint32_t rt_call_depth = 0;
-AEGIR_RT_THREAD_LOCAL RtTrapFrame rt_frames[RT_MAX_FRAMES];
-AEGIR_RT_THREAD_LOCAL RtException rt_exception = {0, NULL, 0, 0};
-AEGIR_RT_THREAD_LOCAL bool rt_exception_pending = false;
-AEGIR_RT_THREAD_LOCAL bool rt_trap_report_frames = true;
-AEGIR_RT_THREAD_LOCAL RtExcFrame rt_exc_frames[RT_EXC_MAX_FRAMES];
-AEGIR_RT_THREAD_LOCAL uint32_t rt_exc_nframes = 0;
-AEGIR_RT_THREAD_LOCAL uint32_t rt_exc_total_frames = 0;
+LORE_RT_THREAD_LOCAL uint32_t rt_call_depth = 0;
+LORE_RT_THREAD_LOCAL RtTrapFrame rt_frames[RT_MAX_FRAMES];
+LORE_RT_THREAD_LOCAL RtException rt_exception = {0, NULL, 0, 0};
+LORE_RT_THREAD_LOCAL bool rt_exception_pending = false;
+LORE_RT_THREAD_LOCAL bool rt_trap_report_frames = true;
+LORE_RT_THREAD_LOCAL RtExcFrame rt_exc_frames[RT_EXC_MAX_FRAMES];
+LORE_RT_THREAD_LOCAL uint32_t rt_exc_nframes = 0;
+LORE_RT_THREAD_LOCAL uint32_t rt_exc_total_frames = 0;
 
 void rt_exc_capture_frames(void) {
     size_t total = (size_t)rt_call_depth;
@@ -785,7 +785,7 @@ static void rt_exc_write_frame_lines(const RtExcFrame *frames, uint32_t n,
     }
 }
 
-AEGIR_RT_NORETURN void rt_exc_trap_uncaught(void) {
+LORE_RT_NORETURN void rt_exc_trap_uncaught(void) {
     RtExcFrame frames[RT_EXC_MAX_FRAMES];
     uint32_t n = rt_exc_nframes;
     uint32_t total = rt_exc_total_frames;
@@ -858,24 +858,24 @@ typedef struct RtWaitNode {
     bool woken;
 } RtWaitNode;
 
-static AEGIR_RT_THREAD_LOCAL RtTask *rt_current_task = NULL;
-static AEGIR_RT_THREAD_LOCAL ucontext_t *rt_current_worker_ctx = NULL;
+static LORE_RT_THREAD_LOCAL RtTask *rt_current_task = NULL;
+static LORE_RT_THREAD_LOCAL ucontext_t *rt_current_worker_ctx = NULL;
 
 /* Lexical select/scope nesting of the running thread or task. */
 struct RtSelectCtx;
 struct RtScopeFrame;
-static AEGIR_RT_THREAD_LOCAL struct RtSelectCtx *rt_select_top = NULL;
-static AEGIR_RT_THREAD_LOCAL uint32_t rt_select_depth = 0;
-static AEGIR_RT_THREAD_LOCAL struct RtScopeFrame *rt_scope_top = NULL;
-static AEGIR_RT_THREAD_LOCAL uint32_t rt_scope_depth = 0;
+static LORE_RT_THREAD_LOCAL struct RtSelectCtx *rt_select_top = NULL;
+static LORE_RT_THREAD_LOCAL uint32_t rt_select_depth = 0;
+static LORE_RT_THREAD_LOCAL struct RtScopeFrame *rt_scope_top = NULL;
+static LORE_RT_THREAD_LOCAL uint32_t rt_scope_depth = 0;
 
 /* The running stackful task, or NULL on an ordinary thread. */
 static RT_NOINLINE RtTask *rt_task_self(void) {
     return rt_current_task;
 }
 
-#if defined(AEGIR_CONFIG_ASAN)
-static AEGIR_RT_THREAD_LOCAL bool rt_worker_switching = false;
+#if defined(LORE_CONFIG_ASAN)
+static LORE_RT_THREAD_LOCAL bool rt_worker_switching = false;
 /* Tell ASan which stack is running: called right before leaving one and right
  * after arriving on the other. */
 extern void __sanitizer_start_switch_fiber(void **fake_stack_save,
@@ -889,7 +889,7 @@ extern void *__tsan_get_current_fiber(void);
 extern void *__tsan_create_fiber(unsigned flags);
 extern void __tsan_destroy_fiber(void *fiber);
 extern void __tsan_switch_to_fiber(void *fiber, unsigned flags);
-static AEGIR_RT_THREAD_LOCAL void *rt_current_worker_fiber = NULL;
+static LORE_RT_THREAD_LOCAL void *rt_current_worker_fiber = NULL;
 #endif
 
 static void rt_task_wake(RtTask *task, bool force);
@@ -2241,7 +2241,7 @@ struct RtTask {
     ucontext_t ctx;
     uint8_t *stack;
     void *tsan_fiber;
-#if defined(AEGIR_CONFIG_ASAN)
+#if defined(LORE_CONFIG_ASAN)
     void *asan_fake_stack;
     const void *asan_worker_stack; /* stack of the worker running this task */
     size_t asan_worker_stack_size;
@@ -2526,7 +2526,7 @@ static void rt_task_locals_save(RtTaskLocals *l) {
 }
 
 static void rt_sched_switch_to_task(RtTask *tk, ucontext_t *worker_ctx) {
-#if defined(AEGIR_CONFIG_ASAN)
+#if defined(LORE_CONFIG_ASAN)
     void *fake_stack = NULL;
     if (getcontext(worker_ctx) != 0) {
         rt_trap_detail(RT_TRAP_R0000, "task context save failed");
@@ -2552,7 +2552,7 @@ static void rt_sched_switch_to_task(RtTask *tk, ucontext_t *worker_ctx) {
 }
 
 static void rt_task_switch_to_sched(RtTask *tk, ucontext_t *worker_ctx) {
-#if defined(AEGIR_CONFIG_ASAN)
+#if defined(LORE_CONFIG_ASAN)
     if (getcontext(&tk->ctx) != 0) {
         rt_trap_detail(RT_TRAP_R0000, "task context save failed");
     }
@@ -2580,7 +2580,7 @@ static void rt_task_switch_to_sched(RtTask *tk, ucontext_t *worker_ctx) {
 }
 
 static RT_NOINLINE void rt_task_finish_current(RtTask *tk) {
-#if defined(AEGIR_CONFIG_ASAN)
+#if defined(LORE_CONFIG_ASAN)
     __sanitizer_start_switch_fiber(NULL, tk->asan_worker_stack,
                                    tk->asan_worker_stack_size);
     if (setcontext(rt_current_worker_ctx) != 0) {
@@ -2645,7 +2645,7 @@ static RT_NOINLINE void rt_thread_capture_exception(RtThread *t);
 
 static void rt_task_trampoline(void) {
     RtTask *tk = rt_task_self();
-#if defined(AEGIR_CONFIG_ASAN)
+#if defined(LORE_CONFIG_ASAN)
     __sanitizer_finish_switch_fiber(NULL, &tk->asan_worker_stack,
                                     &tk->asan_worker_stack_size);
 #endif
@@ -3687,11 +3687,11 @@ void rt_ffi_free(void *ptr) {
     rt_free(ptr);
 }
 
-void *ag_alloc(uint64_t size) {
+void *lore_alloc(uint64_t size) {
     return rt_ffi_alloc(size);
 }
 
-void ag_free(void *ptr) {
+void lore_free(void *ptr) {
     rt_ffi_free(ptr);
 }
 
@@ -3856,7 +3856,7 @@ static void rt_buf_cleanup(void) {
         size_t i;
 #if defined(__SANITIZE_ADDRESS__)
         /* Let the leak checker see the storage of buffers nobody released. */
-        if (getenv("AEGIR_RT_BUF_LEAKS") != NULL) {
+        if (getenv("LORE_RT_BUF_LEAKS") != NULL) {
             free(chunk);
             chunk = next;
             continue;
@@ -4265,7 +4265,7 @@ static size_t rt_tls_nslots = 0;
 static size_t rt_tls_cap = 0;
 static pthread_key_t rt_tls_key;
 static pthread_once_t rt_tls_once = PTHREAD_ONCE_INIT;
-static AEGIR_RT_THREAD_LOCAL RtTlsThread *rt_tls_self = NULL;
+static LORE_RT_THREAD_LOCAL RtTlsThread *rt_tls_self = NULL;
 
 static void rt_tls_thread_destroy(void *p) {
     RtTlsThread *t = (RtTlsThread *)p;

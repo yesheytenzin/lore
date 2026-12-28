@@ -4104,7 +4104,7 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             ftd = vm_type(module, ft);
             if ((callee->flags & BC_FUNC_EXTERN) != 0 || ftd == NULL ||
                 ftd->kind != (uint32_t)TY_FN ||
-                ncap > AEGIR_MAX_PARAMS ||
+                ncap > LORE_MAX_PARAMS ||
                 ftd->nfields + ncap != callee->nparams ||
                 callee->ret_type != ftd->base) {
                 trap = VM_TRAP_R0000;
@@ -4870,7 +4870,7 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             if (std == NULL ||
                 (std->kind != (uint32_t)TY_SLICE_SHARED &&
                  std->kind != (uint32_t)TY_SLICE_MUT) ||
-                count > AEGIR_MAX_ARRAY_LEN) {
+                count > LORE_MAX_ARRAY_LEN) {
                 trap = VM_TRAP_R0000;
                 goto finish;
             }

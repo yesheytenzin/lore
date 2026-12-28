@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Test the multi-file example projects in examples/projects.
 
-Every project has lang.toml, main.agr, modules, optional *_test.agr unit tests
+Every project has lore.toml, main.lore, modules, optional *_test.lore unit tests
 with `// expect:` lines, and golden cases in tests/:
 
     NAME.args   program arguments, one per line
@@ -31,32 +31,32 @@ def run(cmd, cwd):
     return result.returncode, result.stdout, result.stderr.decode(errors="replace")
 
 
-def check_sources(aegir, project):
+def check_sources(lore, project):
     """Formatting, lint and unit tests; returns failure messages."""
     failures = []
-    for source in sorted(project.glob("*.agr")):
+    for source in sorted(project.glob("*.lore")):
         for command in (["fmt", "--check"], ["lint"]):
-            code, _, err = run([aegir, *command, source.name], project)
+            code, _, err = run([lore, *command, source.name], project)
             if code != 0:
                 failures.append(f"{command[0]} {source.name}: {err.strip()[:400]}")
-        if source.name.endswith("_test.agr"):
-            code, out, _ = run([ROOT / "tests/run-tests.sh", "--ref", "--native", source, aegir], ROOT)
+        if source.name.endswith("_test.lore"):
+            code, out, _ = run([ROOT / "tests/run-tests.sh", "--ref", "--native", source, lore], ROOT)
             if code != 0:
                 failures.append(f"{source.name}: {out.decode(errors='replace').strip()[:800]}")
     return failures
 
 
-def engines(aegir, project, tmp):
+def engines(lore, project, tmp):
     """Commands that run the project, by engine name."""
-    main = project / "main.agr"
+    main = project / "main.lore"
     commands = {
-        "vm": [aegir, "run", main, "--"],
+        "vm": [lore, "run", main, "--"],
         "reference": [sys.executable, ROOT / "tools/reference/refinterp.py", "run", main, "--"],
     }
     backends = ["c", "native"] + (["llvm"] if shutil.which("clang") else [])
     for backend in backends:
         binary = tmp / f"{project.name}-{backend}"
-        code, _, err = run([aegir, "build", f"--backend={backend}", "--no-cache", main,
+        code, _, err = run([lore, "build", f"--backend={backend}", "--no-cache", main,
                             "-o", binary], tmp)
         if code != 0:
             raise RuntimeError(f"{backend} build failed: {err.strip()[:800]}")
@@ -87,21 +87,21 @@ def run_case(commands, project, case, update):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("aegir")
+    parser.add_argument("lore")
     parser.add_argument("--only", help="run one project")
     parser.add_argument("--update", action="store_true", help="rewrite golden files from the VM")
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
-    aegir = pathlib.Path(args.aegir).resolve()
+    lore = pathlib.Path(args.lore).resolve()
     failed = 0
-    for manifest in sorted(PROJECTS.glob("*/lang.toml")):
+    for manifest in sorted(PROJECTS.glob("*/lore.toml")):
         project = manifest.parent
         if args.only and project.name != args.only:
             continue
-        with tempfile.TemporaryDirectory(prefix="aegir-projects.") as tmp:
-            failures = check_sources(aegir, project)
+        with tempfile.TemporaryDirectory(prefix="lore-projects.") as tmp:
+            failures = check_sources(lore, project)
             cases = sorted((project / "tests").glob("*.args"))
-            commands = engines(aegir, project, pathlib.Path(tmp))
+            commands = engines(lore, project, pathlib.Path(tmp))
             with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
                 for result in pool.map(lambda c: run_case(commands, project, c, args.update), cases):
                     failures += result

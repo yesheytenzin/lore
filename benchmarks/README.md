@@ -1,13 +1,13 @@
-# Aegir Benchmarks
+# Lore Benchmarks
 
 The benchmark corpus measures release native programs built with
-`aegir build -O2` against equivalent C (`cc -O2`) and Rust (`rustc -O`)
-baselines. Each benchmark directory contains `bench.agr`, `bench.c`, `bench.rs`,
+`lore build -O2` against equivalent C (`cc -O2`) and Rust (`rustc -O`)
+baselines. Each benchmark directory contains `bench.lore`, `bench.c`, `bench.rs`,
 and `expected.txt`; every program prints the same result and the harness
 verifies stdout before timing.
 
 `benchmarks/realworld` is separate: twelve larger programs (parsers, stores, an
-order book, a query engine, a ray tracer) in Aegir, C, Rust and Go, with their
+order book, a query engine, a ray tracer) in Lore, C, Rust and Go, with their
 own runner and rules. See [`realworld/README.md`](realworld/README.md).
 
 ## Running
@@ -16,10 +16,10 @@ own runner and rules. See [`realworld/README.md`](realworld/README.md).
 make bench          # build release compiler/runtime; regression + compile budgets
 make bench-strict   # enforce production runtime targets (C/Rust parity)
 make bench-report   # report timings/ratios without failing thresholds
-python3 tools/bench/run_bench.py --lang build/release/aegir --out /tmp/summary.json --compile  # local run without overwriting reference results
+python3 tools/bench/run_bench.py --lang build/release/lore --out /tmp/summary.json --compile  # local run without overwriting reference results
 ```
 
-`tools/bench/run_bench.py` builds each Aegir program with `aegir build -O2`,
+`tools/bench/run_bench.py` builds each Lore program with `lore build -O2`,
 compiles the C baseline with `cc -O2` and the Rust baseline with `rustc -O`
 (`-pthread` where needed), verifies stdout, runs a warmup per binary plus
 interleaved timed rounds (default 9, rotating binary order to cancel host
@@ -27,13 +27,13 @@ drift; median), and records per-run standard deviation in
 `benchmarks/results/summary.json`. Workloads are scaled above process-startup
 noise, and baseline inputs are runtime-opaque (`volatile` in C,
 `std::hint::black_box` in Rust, and a non-foldable `arg_count()` guard in
-Aegir) so compilers cannot constant-fold the benchmark loops away.
+Lore) so compilers cannot constant-fold the benchmark loops away.
 
 ## Gate rules
 
 - **Correctness first:** a wrong/missing stdout, stderr, or exit status fails
   the benchmark and is never timed as a valid result.
-- **Production runtime target (`--strict`):** Aegir release binary is within
+- **Production runtime target (`--strict`):** Lore release binary is within
   **10%** of the C `-O2` baseline and within **15%** of the Rust `-O` baseline,
   with no absolute timing floor.
 - **Transitional regression gate (`--check`):** enforces the per-benchmark
@@ -44,7 +44,7 @@ Aegir) so compilers cannot constant-fold the benchmark loops away.
   hello check/build, native binary size/startup, stdlib probe check/build, a
   40-module package (check, cold build, cache-hit build, one-file edit
   rebuild), a generic-heavy probe (check/build), and a 10-dependency package
-  DAG cold build timed at `-j1` and `-j4` (isolated `LANG_CACHE`).
+  DAG cold build timed at `-j1` and `-j4` (isolated `LORE_CACHE`).
 - **Startup/footprint:** the hello-world native binary links only `librt` +
   libc/pthread and contains no VM/compiler symbols (checked by
   `tests/ffi/run-ffi-tests.sh`).
@@ -68,7 +68,7 @@ Aegir) so compilers cannot constant-fold the benchmark loops away.
 | Compile/package workloads | `tools/bench/run_bench.py --compile` | hello, stdlib probe, 40-module package cold/cached/incremental, generic-heavy probe, and 10-dependency package DAG `-j1`/`-j4` |
 
 The corpus uses the same scaled-workload and runtime-opaque-input rules for
-all entries; each directory has `bench.agr`, `bench.c`, `bench.rs`, and
+all entries; each directory has `bench.lore`, `bench.c`, `bench.rs`, and
 `expected.txt`, and `tests/tools/check_bench_corpus.py` validates files,
 expected outputs, and budgets without timing. `benchmarks/results/summary.md`
 records the reference-workstation release summary; local bare-metal runs

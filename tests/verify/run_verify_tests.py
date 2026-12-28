@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-LANG = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "build/release/aegir"
+LANG = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "build/release/lore"
 CONTRACT_DIR = ROOT / "tests/conformance/contracts"
 
 passed = 0
@@ -61,10 +61,10 @@ def parse_json(r):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="aegir-verify-tests-") as td:
+    with tempfile.TemporaryDirectory(prefix="lore-verify-tests-") as td:
         work = pathlib.Path(td)
         # 1. Annotation-driven conformance corpus.
-        for path in sorted(CONTRACT_DIR.glob("*.agr")):
+        for path in sorted(CONTRACT_DIR.glob("*.lore")):
             exp, ids = directives(path)
             if exp is None:
                 continue
@@ -112,7 +112,7 @@ def main():
                   r2.returncode == r.returncode)
 
         # 2. Deterministic obligation ordering/hashes with --no-cache.
-        p = CONTRACT_DIR / "requires_pass.agr"
+        p = CONTRACT_DIR / "requires_pass.lore"
         r1 = run_verify([str(p), "--json", "--no-cache"], work)
         r2 = run_verify([str(p), "--json", "--no-cache"], work)
         d1, d2 = parse_json(r1), parse_json(r2)
@@ -147,7 +147,7 @@ def main():
         check("no-cache", r.returncode == 0 and (work / "build/verify/obligations.json").is_file())
 
         # 4. --allow-runtime downgrades unknown to runtime and succeeds.
-        pu = CONTRACT_DIR / "verify_unknown.agr"
+        pu = CONTRACT_DIR / "verify_unknown.lore"
         r = run_verify([str(pu), "--json", "--allow-runtime", "--no-cache"], work)
         d = parse_json(r)
         check("allow-runtime", r.returncode == 0 and d is not None and
@@ -156,27 +156,27 @@ def main():
         check("static-unknown-fails", r.returncode == 1)
 
         # 5. Soundness mutations must not report proved.
-        orig = (CONTRACT_DIR / "requires_pass.agr").read_text()
+        orig = (CONTRACT_DIR / "requires_pass.lore").read_text()
         mut = orig.replace("requires x >= 0", "requires x >= 10")
-        mp = work / "mut_requires.agr"
+        mp = work / "mut_requires.lore"
         mp.write_text(mut)
         r = run_verify([str(mp), "--json", "--no-cache"], work)
         d = parse_json(r)
         check("mutation-requires", d is not None and r.returncode != 0 and
               any(o["status"] != "proved" for o in d["obligations"]) and
               not d["ok"])
-        orig = (CONTRACT_DIR / "ensures_pass.agr").read_text()
+        orig = (CONTRACT_DIR / "ensures_pass.lore").read_text()
         mut = orig.replace("result == x + 1", "result == x + 2")
-        mp = work / "mut_ensures.agr"
+        mp = work / "mut_ensures.lore"
         mp.write_text(mut)
         r = run_verify([str(mp), "--json", "--no-cache"], work)
         d = parse_json(r)
         check("mutation-ensures", d is not None and r.returncode != 0 and
               any(o["kind"] == "ensures" and o["status"] == "failed"
                   for o in d["obligations"]))
-        orig = (CONTRACT_DIR / "loop_invariant_pass.agr").read_text()
+        orig = (CONTRACT_DIR / "loop_invariant_pass.lore").read_text()
         mut = orig.replace("i <= n", "i < n")
-        mp = work / "mut_invariant.agr"
+        mp = work / "mut_invariant.lore"
         mp.write_text(mut)
         r = run_verify([str(mp), "--json", "--no-cache"], work)
         d = parse_json(r)
@@ -189,7 +189,7 @@ def main():
         #     and compound locals in loop invariants are either modeled
         #     soundly or reported unknown/failed.
         new_fragments = {
-            "try_soundness.agr": (
+            "try_soundness.lore": (
                 'Result[i32, str] half(i32 x) {\n'
                 '    return Result[i32, str]::Ok(x);\n'
                 '}\n'
@@ -202,7 +202,7 @@ def main():
                 'i32 main() { return 0; }\n',
                 lambda o: o["status"] in ("unknown", "failed"),
             ),
-            "try_false.agr": (
+            "try_false.lore": (
                 'Result[i32, str] half(i32 x) {\n'
                 '    return Result[i32, str]::Ok(x);\n'
                 '}\n'
@@ -214,7 +214,7 @@ def main():
                 'i32 main() { return 0; }\n',
                 lambda o: o["status"] in ("unknown", "failed"),
             ),
-            "compound_field.agr": (
+            "compound_field.lore": (
                 'struct S { i32 x; }\n'
                 'i32 f(i32 x) requires x >= 0; ensures result == x + 5;\n'
                 '{\n'
@@ -225,7 +225,7 @@ def main():
                 'i32 main() { return 0; }\n',
                 lambda o: o["status"] in ("unknown", "failed"),
             ),
-            "compound_index.agr": (
+            "compound_index.lore": (
                 'i64 f(i64 x) requires x >= 0; ensures result == x + 1;\n'
                 '{\n'
                 '    i64[2] a = [x, 0];\n'
@@ -235,7 +235,7 @@ def main():
                 'i32 main() { return 0; }\n',
                 lambda o: o["status"] in ("unknown", "failed"),
             ),
-            "compound_deref.agr": (
+            "compound_deref.lore": (
                 'i32 f(&mut i32 r) requires true; ensures result == 1;\n'
                 '{\n'
                 '    *r += 1;\n'
@@ -244,7 +244,7 @@ def main():
                 'i32 main() { return 0; }\n',
                 lambda o: o["status"] in ("unknown", "failed"),
             ),
-            "compound_local_loop.agr": (
+            "compound_local_loop.lore": (
                 'i32 f(i32 n) requires n >= 0; ensures true;\n'
                 '{\n'
                 '    i32 i = 0;\n'
@@ -266,7 +266,7 @@ def main():
             r = run_verify([str(fp), "--json", "--no-cache"], work)
             d = parse_json(r)
             obs = d.get("obligations", []) if d else []
-            if fname == "compound_local_loop.agr":
+            if fname == "compound_local_loop.lore":
                 # The loop invariant/decreases obligations must be proved for
                 # the modeled compound local; ensures is vacuously true.
                 ok = (d is not None and r.returncode == 0 and obs and
@@ -280,7 +280,7 @@ def main():
                       all(pred(o) for o in obs) and d.get("ok") is False)
                 check("fragment-soundness/" + fname, ok, f"{r.returncode} {obs}")
         # Compound local assignment soundness: wrong postcondition fails.
-        comp = work / "compound_sound.agr"
+        comp = work / "compound_sound.lore"
         comp.write_text(
             'i32 f(i32 x) requires x >= 0; ensures result == x;\n'
             '{\n'
@@ -297,7 +297,7 @@ def main():
               f"{r.returncode} {d}")
 
         # 6. Waivers for safe extern "C" and unjustified behavior.
-        pffi = ROOT / "tests/ffi/ffi_tour.agr"
+        pffi = ROOT / "tests/ffi/ffi_tour.lore"
         r = run_verify([str(pffi), "--json", "--no-cache"], work)
         d = parse_json(r)
         check("extern-waiver", d is not None and r.returncode == 0 and
@@ -306,7 +306,7 @@ def main():
         wdoc = json.loads((work / "build/verify/waivers.json").read_text())
         check("waivers-json", wdoc.get("schema_version") == 1 and
               len(wdoc.get("waivers", [])) == len(d["waivers"]))
-        pext = ROOT / "tests/ffi/ffi_abi_tour.agr"
+        pext = ROOT / "tests/ffi/ffi_abi_tour.lore"
         r = run_verify([str(pext), "--json", "--no-cache"], work)
         d = parse_json(r)
         check("extern-waiver-extended-ffi",
@@ -364,14 +364,14 @@ def main():
               d["summary"]["unknown"] == 3)
 
         # 8. Compile errors with --json use diagnostics schema; usage errors exit 2.
-        bad = ROOT / "tests/conformance/diagnostics/e0333_contract_call.agr"
+        bad = ROOT / "tests/conformance/diagnostics/e0333_contract_call.lore"
         r = run_verify([str(bad), "--json", "--no-cache"], work)
         d = parse_json(r)
         check("json-diagnostic", r.returncode == 1 and d is not None and
               d.get("schema_version") == 1 and d["diagnostics"][0]["code"] == "E0333")
         r = run_verify([str(p), "--timeout", "nope"], work)
         check("bad-timeout", r.returncode == 2 and r.stdout == "")
-        r = run_verify(["missing.agr"], work)
+        r = run_verify(["missing.lore"], work)
         check("missing-file", r.returncode == 2)
 
     print(f"verify: {passed} passed, {failed} failed")

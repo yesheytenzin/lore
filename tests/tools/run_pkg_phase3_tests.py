@@ -16,7 +16,7 @@ import tarfile
 import tempfile
 import time
 
-LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/aegir").resolve())
+LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/lore").resolve())
 PASS = 0
 FAIL = 0
 
@@ -61,7 +61,7 @@ def tree_hashes(root: pathlib.Path) -> dict:
 def make_path_pkg(root: pathlib.Path, name: str, version: str = "0.1.0",
                   deps: str = "", files=None) -> pathlib.Path:
     d = root / name
-    write(d / "lang.toml", f'name = "{name}"\nversion = "{version}"\n{deps}')
+    write(d / "lore.toml", f'name = "{name}"\nversion = "{version}"\n{deps}')
     for rel, text in (files or {}).items():
         write(d / rel, text)
     return d
@@ -76,7 +76,7 @@ def make_registry(root: pathlib.Path, entries) -> pathlib.Path:
         src = root / f"arc-{name}-{ver}"
         if src.exists():
             shutil.rmtree(src)
-        write(src / "lang.toml", f'name = "{name}"\nversion = "{ver}"\n{deps}')
+        write(src / "lore.toml", f'name = "{name}"\nversion = "{ver}"\n{deps}')
         for rel, text in files.items():
             write(src / rel, text)
         tar = reg / "pkg" / f"{name}-{ver}.tar.gz"
@@ -109,13 +109,13 @@ def artifact_files(pkg: pathlib.Path) -> dict:
 
 def test_artifacts(td: pathlib.Path) -> None:
     dep = make_path_pkg(td / "art", "lib",
-                        files={"lib.agr": "pub const LIB_VALUE: i32 = 41;\npub i32 lib_value() {\n    return LIB_VALUE;\n}\n"})
+                        files={"lib.lore": "pub const LIB_VALUE: i32 = 41;\npub i32 lib_value() {\n    return LIB_VALUE;\n}\n"})
     app = td / "art" / "app"
-    write(app / "lang.toml",
-          'name = "app"\nversion = "0.1.0"\nentry = "main.agr"\n'
+    write(app / "lore.toml",
+          'name = "app"\nversion = "0.1.0"\nentry = "main.lore"\n'
           'features = ["fast"]\n\n[dependencies]\nlib = { path = "../lib" }\n\n'
           '[features]\nfast = []\n')
-    write(app / "main.agr",
+    write(app / "main.lore",
           'import lib;\n\ni32 main() {\n    print_i32(lib_value());\n'
           '    print_nl();\n    return 0;\n}\n')
     r = run([LANG, "build", "-j1"], cwd=app)
@@ -136,7 +136,7 @@ def test_artifacts(td: pathlib.Path) -> None:
     iface_txt = "\n".join(
         (app / "build/release/artifacts" / f).read_text() for f in ifaces)
     check("artifact_interface_exports",
-          "aegir-interface 1" in iface_txt and "export fn" in iface_txt
+          "lore-interface 1" in iface_txt and "export fn" in iface_txt
           and "export const LIB_VALUE" in iface_txt
           and "export struct" not in iface_txt, iface_txt[:200])
     # layout/abi hashes present
@@ -168,7 +168,7 @@ def test_artifacts(td: pathlib.Path) -> None:
     # body-only dependency change: dependent artifact key stays the same,
     # dependency gets a new content-addressed artifact.
     time.sleep(0.02)
-    write(dep / "lib.agr", "pub const LIB_VALUE: i32 = 41;\npub i32 lib_value() {\n    return 42;\n}\n")
+    write(dep / "lib.lore", "pub const LIB_VALUE: i32 = 41;\npub i32 lib_value() {\n    return 42;\n}\n")
     r = run([LANG, "update"], cwd=app)
     r = run([LANG, "build", "-j2"], cwd=app)
     check("artifact_body_change_build", r.returncode == 0, r.stderr)
@@ -193,8 +193,8 @@ def test_artifacts(td: pathlib.Path) -> None:
     check("artifact_corrupt_repaired", sha(irp) == expected)
 
     # interface change changes dependent artifact key
-    write(dep / "lib.agr", "pub const LIB_VALUE: i64 = 41;\npub i64 lib_value() {\n    return LIB_VALUE;\n}\n")
-    write(app / "main.agr",
+    write(dep / "lib.lore", "pub const LIB_VALUE: i64 = 41;\npub i64 lib_value() {\n    return LIB_VALUE;\n}\n")
+    write(app / "main.lore",
           'import lib;\n\ni32 main() {\n    print_i64(lib_value());\n'
           '    print_nl();\n    return 0;\n}\n')
     r = run([LANG, "update"], cwd=app)
@@ -206,7 +206,7 @@ def test_artifacts(td: pathlib.Path) -> None:
           len(new_app_irs) == 2, str(new_app_irs))
 
     # constant value change invalidates the dependent interface/artifact
-    write(dep / "lib.agr",
+    write(dep / "lib.lore",
           "pub const LIB_VALUE: i64 = 40;\npub i64 lib_value() {\n    return LIB_VALUE;\n}\n")
     r = run([LANG, "update"], cwd=app)
     r = run([LANG, "build"], cwd=app)
@@ -220,8 +220,8 @@ def test_artifacts(td: pathlib.Path) -> None:
 
     # runtime globals and generic/contract prototypes appear in interface exports
     extpkg = td / "artext"
-    write(extpkg / "lang.toml", 'name = "artext"\nversion = "0.1.0"\nentry = "main.agr"\n')
-    write(extpkg / "main.agr",
+    write(extpkg / "lore.toml", 'name = "artext"\nversion = "0.1.0"\nentry = "main.lore"\n')
+    write(extpkg / "main.lore",
           'struct Box { i32 v; }\n'
           'pub global label: str = "hi";\n'
           'global box: Box = Box { v: 3 };\n'
@@ -266,8 +266,8 @@ def test_artifacts(td: pathlib.Path) -> None:
 
     # monomorphization cache: keyed by template source + instantiation
     mono = td / "mono"
-    write(mono / "lang.toml", 'name = "mono"\nversion = "0.1.0"\nentry = "main.agr"\n')
-    write(mono / "main.agr",
+    write(mono / "lore.toml", 'name = "mono"\nversion = "0.1.0"\nentry = "main.lore"\n')
+    write(mono / "main.lore",
           'struct Box[T] { T value; }\n'
           'T bump[T](Box[T] b) { return b.value + 1; }\n'
           'i32 main() {\n'
@@ -284,7 +284,7 @@ def test_artifacts(td: pathlib.Path) -> None:
     if len(mono_files) == 2:
         old = {n: sha(mono_dir / n) for n in mono_files}
         # unrelated main edit keeps template instantiation keys/content
-        write(mono / "main.agr",
+        write(mono / "main.lore",
               'struct Box[T] { T value; }\n'
               'T bump[T](Box[T] b) { return b.value + 1; }\n'
               'i32 main() {\n'
@@ -299,7 +299,7 @@ def test_artifacts(td: pathlib.Path) -> None:
               r.returncode == 0 and now == mono_files and
               all(sha(mono_dir / n) == old[n] for n in now), str(now))
         # template body edit invalidates keys/content
-        write(mono / "main.agr",
+        write(mono / "main.lore",
               'struct Box[T] { T value; }\n'
               'T bump[T](Box[T] b) { return b.value + 2; }\n'
               'i32 main() {\n'
@@ -324,7 +324,7 @@ def test_artifacts(td: pathlib.Path) -> None:
             corrupt[-1] ^= 0x55
             victim.write_bytes(bytes(corrupt))
             env = os.environ.copy()
-            env["LANG_CACHE"] = str(td / "mono_corrupt_cache")
+            env["LORE_CACHE"] = str(td / "mono_corrupt_cache")
             r = run([LANG, "build"], cwd=mono, env=env)
             check("mono_corrupt_recovered",
                   r.returncode == 0 and run([str(mono / "build/release/main")]).stdout
@@ -337,7 +337,7 @@ def test_artifacts(td: pathlib.Path) -> None:
 def test_trait_interfaces_mono(td: pathlib.Path) -> None:
     root = td / "traitpkg"
     lib = make_path_pkg(root, "tlib", files={
-        "tlib.agr":
+        "tlib.lore":
             "pub trait Show {\n"
             "    str show(Self v);\n"
             "}\n"
@@ -349,10 +349,10 @@ def test_trait_interfaces_mono(td: pathlib.Path) -> None:
             "pub str box_show(Box[i32] b) { return b.show(); }\n"
     })
     app = root / "app"
-    write(app / "lang.toml",
-          'name = "app"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+    write(app / "lore.toml",
+          'name = "app"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
           '[dependencies]\ntlib = { path = "../tlib" }\n')
-    write(app / "main.agr",
+    write(app / "main.lore",
           "import tlib;\n"
           "i32 main() {\n"
           "    Box[i32] b = Box[i32] { value: 1 };\n"
@@ -400,7 +400,7 @@ def test_trait_interfaces_mono(td: pathlib.Path) -> None:
                    for k in app_meta}
     # Body-only edit to the trait impl keeps interfaces and dependent
     # artifacts stable.
-    write(lib / "tlib.agr",
+    write(lib / "tlib.lore",
           "pub trait Show {\n"
           "    str show(Self v);\n"
           "}\n"
@@ -427,7 +427,7 @@ def test_trait_interfaces_mono(td: pathlib.Path) -> None:
               for k in app_meta2), str(app_meta2))
     # Adding a required trait method changes the interface and invalidates
     # the dependent artifact key/content.
-    write(lib / "tlib.agr",
+    write(lib / "tlib.lore",
           "pub trait Show {\n"
           "    str show(Self v);\n"
           "    i32 code(Self v);\n"
@@ -469,7 +469,7 @@ def test_trait_interfaces_mono(td: pathlib.Path) -> None:
 
 def test_reference_storage_pkg(td: pathlib.Path) -> None:
     root = td / "refstorage"
-    lib = make_path_pkg(root, "lib", files={"lib.agr": (
+    lib = make_path_pkg(root, "lib", files={"lib.lore": (
         "pub struct Ref { &i32 r; i32 tag; }\n"
         "pub struct Box[T] { T v; }\n"
         "pub Ref wrap(&i32 p) {\n"
@@ -482,10 +482,10 @@ def test_reference_storage_pkg(td: pathlib.Path) -> None:
         "    return *b.v;\n"
         "}\n")})
     app = root / "app"
-    write(app / "lang.toml",
-          'name = "refapp"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+    write(app / "lore.toml",
+          'name = "refapp"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
           '[dependencies]\nlib = { path = "../lib" }\n')
-    write(app / "main.agr",
+    write(app / "main.lore",
           "import lib;\n"
           "i32 main() {\n"
           "    i32 x = 5;\n"
@@ -514,7 +514,7 @@ def test_reference_storage_pkg(td: pathlib.Path) -> None:
 def test_privacy_interfaces(td: pathlib.Path) -> None:
     root = td / "priv"
     lib = make_path_pkg(root, "plib", files={
-        "plib.agr":
+        "plib.lore":
             "pub const VISIBLE_C: i32 = 1;\n"
             "const SECRET_C: i32 = 4;\n"
             "pub struct VisibleBox { i32 v; }\n"
@@ -523,10 +523,10 @@ def test_privacy_interfaces(td: pathlib.Path) -> None:
             "pub i32 visible() { return hidden() + VISIBLE_C; }\n"
     })
     app = root / "app"
-    write(app / "lang.toml",
-          'name = "app"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+    write(app / "lore.toml",
+          'name = "app"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
           '[dependencies]\nplib = { path = "../plib" }\n')
-    write(app / "main.agr",
+    write(app / "main.lore",
           "import plib;\n\ni32 main() {\n"
           "    VisibleBox b = VisibleBox { v: visible() };\n"
           "    print_i32(b.v); print_nl();\n    return 0;\n}\n")
@@ -552,7 +552,7 @@ def test_privacy_interfaces(td: pathlib.Path) -> None:
 
     def lock_fields(name: str) -> dict:
         fields = {}
-        txt = (app / "lang.lock").read_text()
+        txt = (app / "lore.lock").read_text()
         cur = None
         for line in txt.splitlines():
             if line == "[[package]]":
@@ -575,7 +575,7 @@ def test_privacy_interfaces(td: pathlib.Path) -> None:
 
     # Private-only implementation edit changes lock/source hash but not the
     # package interface hash or dependent artifact key.
-    write(lib / "plib.agr",
+    write(lib / "plib.lore",
           "pub const VISIBLE_C: i32 = 1;\n"
           "const SECRET_C: i32 = 4;\n"
           "pub struct VisibleBox { i32 v; }\n"
@@ -599,7 +599,7 @@ def test_privacy_interfaces(td: pathlib.Path) -> None:
 
     # Adding a public export changes the interface hash and invalidates the
     # dependent package artifact key.
-    write(lib / "plib.agr",
+    write(lib / "plib.lore",
           "pub const VISIBLE_C: i32 = 1;\n"
           "const SECRET_C: i32 = 4;\n"
           "pub struct VisibleBox { i32 v; }\n"
@@ -623,7 +623,7 @@ def test_privacy_interfaces(td: pathlib.Path) -> None:
 
     # Removing pub from a used function makes it module-private: update
     # succeeds (the interface changes) and the dependent build reports E0371.
-    write(lib / "plib.agr",
+    write(lib / "plib.lore",
           "pub const VISIBLE_C: i32 = 1;\n"
           "const SECRET_C: i32 = 4;\n"
           "pub struct VisibleBox { i32 v; }\n"
@@ -647,12 +647,12 @@ def test_generic_handle_interfaces(td: pathlib.Path) -> None:
         "    return cur + atomic_load(n);\n"
         "}\n"
     )
-    make_path_pkg(root, "lib", files={"lib.agr": lib_src})
+    make_path_pkg(root, "lib", files={"lib.lore": lib_src})
     app = root / "app"
-    write(app / "lang.toml",
-          'name = "app"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+    write(app / "lore.toml",
+          'name = "app"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
           '[dependencies]\nlib = { path = "../lib" }\n')
-    write(app / "main.agr",
+    write(app / "main.lore",
           'import lib;\n'
           'i32 main() {\n'
           '    chan[Msg] c = chan_create[Msg](1);\n'
@@ -675,7 +675,7 @@ def test_generic_handle_interfaces(td: pathlib.Path) -> None:
         check("generic_handle_pkg_output", out.stdout == "9\n", out.stdout)
     app_irs_before = len([k for k in artifact_files(app)
                           if k.startswith("packages/app/") and k.endswith(".ir")])
-    write(root / "lib" / "lib.agr", lib_src.replace("i64 a;", "i32 a;"))
+    write(root / "lib" / "lib.lore", lib_src.replace("i64 a;", "i32 a;"))
     r = run([LANG, "update"], cwd=app)
     r = run([LANG, "build", "-j1"], cwd=app)
     check("generic_handle_payload_change_build", r.returncode == 0, r.stderr)
@@ -694,18 +694,18 @@ def test_generic_handle_interfaces(td: pathlib.Path) -> None:
 
 def test_parallel_determinism(td: pathlib.Path) -> None:
     root = td / "par"
-    c = make_path_pkg(root, "c", files={"c.agr": "pub i32 c_val() { return 3; }\n"})
+    c = make_path_pkg(root, "c", files={"c.lore": "pub i32 c_val() { return 3; }\n"})
     a = make_path_pkg(root, "a", "0.1.0",
                       '\n[dependencies]\nc = { path = "../c" }\n',
-                      {"a.agr": "import c;\npub i32 a_val() { return c_val() + 1; }\n"})
+                      {"a.lore": "import c;\npub i32 a_val() { return c_val() + 1; }\n"})
     b = make_path_pkg(root, "b", "0.1.0",
                       '\n[dependencies]\nc = { path = "../c" }\n',
-                      {"b.agr": "import c;\npub i32 b_val() { return c_val() + 2; }\n"})
+                      {"b.lore": "import c;\npub i32 b_val() { return c_val() + 2; }\n"})
     app = root / "app"
-    write(app / "lang.toml",
-          'name = "app"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+    write(app / "lore.toml",
+          'name = "app"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
           '[dependencies]\na = { path = "../a" }\nb = { path = "../b" }\n')
-    write(app / "main.agr",
+    write(app / "main.lore",
           'import a;\nimport b;\n\ni32 main() {\n'
           '    print_i32(a_val()); print_i32(b_val()); print_nl();\n'
           '    return 0;\n}\n')
@@ -726,11 +726,11 @@ def test_parallel_determinism(td: pathlib.Path) -> None:
     # concurrent builds sharing cache
     cache = td / "ccache"
     shutil.rmtree(app / "build")
-    for f in app.glob("lang.lock"):
+    for f in app.glob("lore.lock"):
         f.unlink()
     procs = []
     env = os.environ.copy()
-    env["LANG_CACHE"] = str(cache)
+    env["LORE_CACHE"] = str(cache)
     for i in range(4):
         procs.append(subprocess.Popen(
             [LANG, "build", "-j2", "-o", str(td / f"out{i}")],
@@ -758,8 +758,8 @@ def test_git(td: pathlib.Path) -> None:
         if r.returncode != 0:
             check("git_tool_available", False, r.stderr)
             return
-    write(repo / "lang.toml", 'name = "glib"\nversion = "1.2.3"\n')
-    write(repo / "lib.agr", "pub i32 git_val() { return 55; }\n")
+    write(repo / "lore.toml", 'name = "glib"\nversion = "1.2.3"\n')
+    write(repo / "lib.lore", "pub i32 git_val() { return 55; }\n")
     run(["git", "add", "."], cwd=repo)
     r = run(["git", "commit", "-qm", "init"], cwd=repo)
     if r.returncode != 0:
@@ -769,16 +769,16 @@ def test_git(td: pathlib.Path) -> None:
     commit = run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
     url = f"file://{repo}"
     app = td / "git" / "app"
-    write(app / "lang.toml",
-          'name = "app"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+    write(app / "lore.toml",
+          'name = "app"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
           f'[dependencies]\nglib = {{ git = "{url}", rev = "v1.0.0" }}\n')
-    write(app / "main.agr",
+    write(app / "main.lore",
           'import lib;\n\ni32 main() {\n    print_i32(git_val());\n'
           '    print_nl();\n    return 0;\n}\n')
     r = run([LANG, "build", "-j2"], cwd=app)
     check("git_build", r.returncode == 0, r.stderr)
     if r.returncode == 0:
-        lock = (app / "lang.lock").read_text()
+        lock = (app / "lore.lock").read_text()
         check("git_lock_shape",
               'source = "git"' in lock and f'rev = "{commit}"' in lock
               and 'hash = "' in lock and 'interface = "' in lock, lock)
@@ -797,7 +797,7 @@ def test_git(td: pathlib.Path) -> None:
         check("git_offline_vendor_build", r.returncode == 0, r.stderr)
         if r.returncode == 0:
             check("git_offline_output", run([str(app / "off")]).stdout == "55\n")
-        write(app / "vendor/glib/lib.agr", "i32 git_val() { return 99; }\n")
+        write(app / "vendor/glib/lib.lore", "i32 git_val() { return 99; }\n")
         r = run([LANG, "build", "--offline", "--no-cache", "-o", str(app / "off2")],
                 cwd=app)
         check("git_vendor_tamper_build",
@@ -808,10 +808,10 @@ def test_git(td: pathlib.Path) -> None:
               r.stderr)
     # insecure scheme rejected
     bad = td / "git" / "bad"
-    write(bad / "lang.toml",
-          'name = "bad"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+    write(bad / "lore.toml",
+          'name = "bad"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
           '[dependencies]\nx = { git = "http://example.invalid/x" }\n')
-    write(bad / "main.agr", "i32 main() { return 0; }\n")
+    write(bad / "main.lore", "i32 main() { return 0; }\n")
     r = run([LANG, "tree"], cwd=bad)
     check("git_insecure_rejected", r.returncode == 1 and "E0346" in r.stderr,
           r.stderr)
@@ -823,21 +823,21 @@ def test_registry(td: pathlib.Path) -> None:
             ("1.10.0", "110", {"yanked": True}), ("2.0.0", "20", {})]
     entries = []
     for ver, val, opts in keys:
-        entries.append(("rlib", ver, {"lib.agr": f"pub i32 reg_val() {{ return {val}; }}\n"},
+        entries.append(("rlib", ver, {"lib.lore": f"pub i32 reg_val() {{ return {val}; }}\n"},
                         "", opts))
     reg = make_registry(root, entries)
     regurl = f"file://{reg}"
     app = root / "app"
-    write(app / "lang.toml",
-          'name = "app"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+    write(app / "lore.toml",
+          'name = "app"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
           f'[dependencies]\nrlib = {{ registry = "{regurl}", version = ">=1.0.0, <2.0.0" }}\n')
-    write(app / "main.agr",
+    write(app / "main.lore",
           'import lib;\n\ni32 main() {\n    print_i32(reg_val()); print_nl();\n'
           '    return 0;\n}\n')
     r = run([LANG, "build", "-j2"], cwd=app)
     check("registry_build", r.returncode == 0, r.stderr)
     if r.returncode == 0:
-        lock = (app / "lang.lock").read_text()
+        lock = (app / "lore.lock").read_text()
         check("registry_semver_pick",
               'version = "1.9.0"' in lock and 'source = "registry"' in lock
               and 'checksum = "' in lock, lock)
@@ -855,21 +855,21 @@ def test_registry(td: pathlib.Path) -> None:
         check("registry_offline_vendor_build", r.returncode == 0, r.stderr)
         if r.returncode == 0:
             check("registry_offline_output", run([str(app / "off")]).stdout == "19\n")
-        write(app / "vendor/rlib/lib.agr", "i32 reg_val() { return 0; }\n")
+        write(app / "vendor/rlib/lib.lore", "i32 reg_val() { return 0; }\n")
         r = run([LANG, "audit", "--offline"], cwd=app)
         check("registry_vendor_tamper_audit", r.returncode == 1 and "E0346" in r.stderr,
               r.stderr)
 
     # checksum mismatch
     reg2root = td / "reg2"
-    reg2 = make_registry(reg2root, [("badsum", "0.1.0", {"lib.agr": "i32 r() { return 1; }\n"}, "", {})])
+    reg2 = make_registry(reg2root, [("badsum", "0.1.0", {"lib.lore": "i32 r() { return 1; }\n"}, "", {})])
     idx = reg2 / "index" / "badsum.toml"
     idx.write_text(idx.read_text().replace('sha256 = "', 'sha256 = "0'))
     app2 = reg2root / "app"
-    write(app2 / "lang.toml",
-          'name = "a"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+    write(app2 / "lore.toml",
+          'name = "a"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
           f'[dependencies]\nbadsum = {{ registry = "file://{reg2}", version = "*" }}\n')
-    write(app2 / "main.agr", "import lib;\ni32 main() { return 0; }\n")
+    write(app2 / "main.lore", "import lib;\ni32 main() { return 0; }\n")
     r = run([LANG, "build"], cwd=app2)
     check("registry_checksum_mismatch",
           r.returncode == 1 and "E0346" in r.stderr and "checksum" in r.stderr,
@@ -896,7 +896,7 @@ def test_registry(td: pathlib.Path) -> None:
 
     for label, mname, kind in [
         ("traversal", "../escaped.txt", "file"),
-        ("absolute", "/tmp/escaped_aegir.txt", "file"),
+        ("absolute", "/tmp/escaped_lore.txt", "file"),
         ("symlink", "evil/link", "symlink"),
     ]:
         arc = archive_with(mname, kind)
@@ -908,17 +908,17 @@ def test_registry(td: pathlib.Path) -> None:
               '[[version]]\nversion = "0.1.0"\nurl = "pkg/evil.tar.gz"\n'
               f'sha256 = "{sha(rdir / "pkg/evil.tar.gz")}"\n')
         eapp = rdir / "app"
-        write(eapp / "lang.toml",
-              'name = "e"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+        write(eapp / "lore.toml",
+              'name = "e"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
               f'[dependencies]\nevil = {{ registry = "file://{rdir}", version = "*" }}\n')
-        write(eapp / "main.agr", "i32 main() { return 0; }\n")
+        write(eapp / "main.lore", "i32 main() { return 0; }\n")
         r = run([LANG, "build"], cwd=eapp)
-        escaped = (eapp.parent / "escaped.txt").exists() or pathlib.Path("/tmp/escaped_aegir.txt").exists()
+        escaped = (eapp.parent / "escaped.txt").exists() or pathlib.Path("/tmp/escaped_lore.txt").exists()
         check(f"registry_archive_{label}_rejected",
               r.returncode == 1 and "E0346" in r.stderr and not escaped,
               r.stderr + (" escaped!" if escaped else ""))
-        if pathlib.Path("/tmp/escaped_aegir.txt").exists():
-            pathlib.Path("/tmp/escaped_aegir.txt").unlink()
+        if pathlib.Path("/tmp/escaped_lore.txt").exists():
+            pathlib.Path("/tmp/escaped_lore.txt").unlink()
 
     # signature verification (Ed25519 through openssl)
     if shutil.which("openssl") is None:
@@ -934,8 +934,8 @@ def test_registry(td: pathlib.Path) -> None:
               r0.returncode == 0 and r1.returncode == 0, r0.stderr + r1.stderr)
         # build a single-version signed registry
         src = sec / "src"
-        write(src / "lang.toml", 'name = "signed"\nversion = "0.5.0"\n')
-        write(src / "lib.agr", "pub i32 signed_val() { return 7; }\n")
+        write(src / "lore.toml", 'name = "signed"\nversion = "0.5.0"\n')
+        write(src / "lib.lore", "pub i32 signed_val() { return 7; }\n")
         regs = sec / "registry"
         (regs / "index").mkdir(parents=True, exist_ok=True)
         (regs / "pkg").mkdir(parents=True, exist_ok=True)
@@ -951,12 +951,12 @@ def test_registry(td: pathlib.Path) -> None:
               '[[version]]\nversion = "0.5.0"\nurl = "pkg/signed-0.5.0.tar.gz"\n'
               f'sha256 = "{digest}"\nsignature = "{sighex}"\n')
         sapp = sec / "app"
-        write(sapp / "lang.toml",
-              'name = "sa"\nversion = "0.1.0"\nentry = "main.agr"\n'
+        write(sapp / "lore.toml",
+              'name = "sa"\nversion = "0.1.0"\nentry = "main.lore"\n'
               'registry_key = "pub.pem"\n\n'
               f'[dependencies]\nsigned = {{ registry = "file://{regs}", version = "*" }}\n')
         shutil.copy(pub, sapp / "pub.pem")
-        write(sapp / "main.agr",
+        write(sapp / "main.lore",
               "import lib;\ni32 main() { print_i32(signed_val()); print_nl(); return 0; }\n")
         r = run([LANG, "build"], cwd=sapp)
         check("registry_signature_valid",
@@ -972,12 +972,12 @@ def test_registry(td: pathlib.Path) -> None:
               f'sha256 = "{digest}"\nsignature = "{bad_prefix}{sighex[2:]}"\n')
         shutil.copytree(regs / "pkg", badsig / "pkg")
         bapp = sec / "bapp"
-        write(bapp / "lang.toml",
-              'name = "sb"\nversion = "0.1.0"\nentry = "main.agr"\n'
+        write(bapp / "lore.toml",
+              'name = "sb"\nversion = "0.1.0"\nentry = "main.lore"\n'
               'registry_key = "pub.pem"\n\n'
               f'[dependencies]\nsigned = {{ registry = "file://{badsig}", version = "*" }}\n')
         shutil.copy(pub, bapp / "pub.pem")
-        write(bapp / "main.agr", "i32 main() { return 0; }\n")
+        write(bapp / "main.lore", "i32 main() { return 0; }\n")
         r = run([LANG, "build"], cwd=bapp)
         check("registry_signature_invalid",
               r.returncode == 1 and "E0346" in r.stderr and "signature" in r.stderr,
@@ -985,7 +985,7 @@ def test_registry(td: pathlib.Path) -> None:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="aegir-p3-") as tdname:
+    with tempfile.TemporaryDirectory(prefix="lore-p3-") as tdname:
         td = pathlib.Path(tdname)
         test_artifacts(td)
         test_privacy_interfaces(td)

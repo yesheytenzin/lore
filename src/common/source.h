@@ -1,5 +1,5 @@
-#ifndef AEGIR_COMMON_SOURCE_H
-#define AEGIR_COMMON_SOURCE_H
+#ifndef LORE_COMMON_SOURCE_H
+#define LORE_COMMON_SOURCE_H
 
 #include <stdbool.h>
 #include <stddef.h>

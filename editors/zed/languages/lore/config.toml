@@ -1,0 +1,16 @@
+name = "Lore"
+grammar = "lore"
+path_suffixes = ["lore"]
+line_comments = ["// "]
+block_comment = ["/* ", " */"]
+autoclose_before = ";,)]}"
+brackets = [
+  { start = "{", end = "}", close = true, newline = true },
+  { start = "[", end = "]", close = true, newline = false },
+  { start = "(", end = ")", close = true, newline = false },
+  { start = "\"", end = "\"", close = true, newline = false, not_in_strings = true },
+]
+
+[language_server.lore-lsp]
+command = "lore"
+args = ["lsp", "--stdio"]

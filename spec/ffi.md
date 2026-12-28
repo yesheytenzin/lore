@@ -1,4 +1,4 @@
-# Aegir M2 — Foreign Function Interface
+# Lore M2 — Foreign Function Interface
 
 This section is normative for the C FFI. The accepted boundary covers value
 types, raw pointers, references, slices, length-delimited strings with C
@@ -16,21 +16,21 @@ extern_decl = "extern" , string_literal , type , identifier ,
 
 * `extern_decl` is a top-level declaration. A trailing `;` declares an
   external C function (no body); a trailing block defines a C-ABI-exported
-  Aegir function (the same call syntax and ABI restrictions). The string
+  Lore function (the same call syntax and ABI restrictions). The string
   literal MUST decode to exactly `C` (the C ABI); any other ABI string is
   `E0330` at the string.
-* The declaration name shares the top-level function namespace with Aegir
+* The declaration name shares the top-level function namespace with Lore
   functions and builtins: a duplicate is `E0302`. `main` MUST be a defined
-  Aegir function (not an `extern` declaration), otherwise `E0315`.
+  Lore function (not an `extern` declaration), otherwise `E0315`.
 * An `extern` function has no body and is not a value; it is called with the
   normal `call_expr` syntax. Declarations may appear in any order and forward
   references are allowed like ordinary functions. Parameter count limit is 255
   (`E0205`) and duplicate parameter names are `E0313`.
-* `aegir check` accepts valid `extern` declarations. The dev VM and reference
+* `lore check` accepts valid `extern` declarations. The dev VM and reference
   interpreter cannot link host C symbols; if execution reaches a call to an
   `extern` function they trap `R0005` (`external call unavailable in VM`).
-  `aegir build` (and `aegir run --release`) compiles and links native C and calls
-  the host symbol. `aegir build --link <obj-or-lib>` adds C objects/static
+  `lore build` (and `lore run --release`) compiles and links native C and calls
+  the host symbol. `lore build --link <obj-or-lib>` adds C objects/static
   libraries to the link in addition to `librt`.
 * A call to an `extern "C"` or exported function whose signature contains a
   pointer, reference, slice, `str`, or callback type MUST occur lexically
@@ -49,14 +49,14 @@ type:
   C `bool`, `int8_t`, `int32_t`, `int64_t`, `uint8_t`, `uint32_t`, `uint64_t`,
   `float`, `double` (LP64).
 * `str` maps to the length-delimited C struct
-  `typedef struct ag_str { const uint8_t *ptr; uint32_t len; } ag_str;`
+  `typedef struct lore_str { const uint8_t *ptr; uint32_t len; } lore_str;`
   (size 16, alignment 8). Bytes are arbitrary, including embedded NUL bytes;
   encoding is opaque bytes (UTF-8 recommended). `str` values are immutable
-  borrowed views: an Aegir->C argument is valid for the duration of the call
-  (and Aegir string storage is process-lifetime tracked); a C->Aegir `ag_str`
+  borrowed views: an Lore->C argument is valid for the duration of the call
+  (and Lore string storage is process-lifetime tracked); a C->Lore `lore_str`
   returned from an extern call is a borrowed view over the C-provided bytes
   and the caller's `unchecked` invariant must keep that storage live for the
-  value's use (use `ag_str_from_cstr_copy` in C when an Aegir-owned
+  value's use (use `lore_str_from_cstr_copy` in C when an Lore-owned
   process-lifetime copy is required). C-string conversion is explicit via the
   generated-header helpers in §11.3.
 * `*T` maps to `const T *` and `*mut T` maps to `T *` (nullable, 8-byte
@@ -69,7 +69,7 @@ type:
   views, 8/8); the callee must not retain them beyond the call. Reference
   fields in `@repr(c)` structs use the same pointer representation.
 * `&[T]`/`&mut [T]` map to the fat-pointer C struct
-  `typedef struct ag_slice { void *ptr; uint64_t len; } ag_slice;` (size 16,
+  `typedef struct lore_slice { void *ptr; uint64_t len; } lore_slice;` (size 16,
   alignment 8; `ptr` points to the first element of `T`, `len` is the element
   count, not bytes). Slices are non-owning borrowed views; length and bounds
   checks remain active (`R0010`), and both shared/mutable slices use the same
@@ -77,7 +77,7 @@ type:
 * A function-pointer type `fn(P1, ..., Pn) -> R` maps to the C function
   pointer `R (*)(C_P1, ..., C_Pn)` using the C ABI mapping recursively; it is
   nullable and 8/8. Generated headers emit deterministic typedefs
-  `typedef R (*ag_cbtype_<TypeId>)(C_P...);` (or `(void)` for zero
+  `typedef R (*lore_cbtype_<TypeId>)(C_P...);` (or `(void)` for zero
   parameters) plus a layout assertion. Callback parameters cannot be `void`;
   `R` may be `void` or any FFI-safe value/pointer/slice/string/callback type.
 * A user `struct` passed/returned by value uses declaration-order LP64 C
@@ -115,74 +115,74 @@ and every field offset) and by C interop tests.
 * **Borrowed views vs owned allocations.** `str`, `&T`/`&mut T`, `&[T]`/
   `&mut [T]`, `*T`/`*mut T`, and function pointers crossing the boundary are
   borrowed views/machine pointers; the boundary transfers no hidden ownership
-  or destructor. `str` bytes are immutable; Aegir string storage is
+  or destructor. `str` bytes are immutable; Lore string storage is
   process-lifetime tracked, while C-supplied strings/slices/pointers are valid
-  only as long as the C contract says. Aegir never implicitly frees a C
+  only as long as the C contract says. Lore never implicitly frees a C
   pointer.
 * **C string helpers and NUL rules.** Generated headers declare and define
   (inline over `librt` symbols) these deterministic helpers:
-  * `ag_str ag_str_from_cstr(const char *s)` — borrowed view over a
+  * `lore_str lore_str_from_cstr(const char *s)` — borrowed view over a
     NUL-terminated C byte string (`NULL` yields `{NULL, 0}`); no copy; caller
     keeps `s` alive while the view is used.
-  * `ag_str ag_str_from_cstr_copy(const char *s)` — copies the NUL-terminated
-    bytes into Aegir process-lifetime tracked storage (max 65,535 bytes;
+  * `lore_str lore_str_from_cstr_copy(const char *s)` — copies the NUL-terminated
+    bytes into Lore process-lifetime tracked storage (max 65,535 bytes;
     oversize/allocation failure traps `R0013`; `NULL` yields empty).
-  * `char *ag_str_to_cstr(ag_str s)` — allocates a NUL-terminated caller-owned
+  * `char *lore_str_to_cstr(lore_str s)` — allocates a NUL-terminated caller-owned
     copy of length-delimited bytes; returns `NULL` if `s` contains an embedded
-    NUL byte or allocation fails; release with `ag_free`.
-  * `ag_slice ag_slice_from_parts(void *ptr, uint64_t len)` — constructs a
+    NUL byte or allocation fails; release with `lore_free`.
+  * `lore_slice lore_slice_from_parts(void *ptr, uint64_t len)` — constructs a
     borrowed slice view without allocation.
-  Embedded NUL is fully representable in `str`/`ag_str`; C string conversions
+  Embedded NUL is fully representable in `str`/`lore_str`; C string conversions
   either stop at the first NUL (`from_cstr`) or return `NULL` (`to_cstr`).
 * **Raw allocator/ownership helpers.** Generated headers declare
-  `void *ag_alloc(uint64_t size)` (zeroed bytes; `NULL` on overflow/out of
-  memory; caller owns and releases with `ag_free`) and `void ag_free(void *p)`
+  `void *lore_alloc(uint64_t size)` (zeroed bytes; `NULL` on overflow/out of
+  memory; caller owns and releases with `lore_free`) and `void lore_free(void *p)`
   (idempotent on `NULL`). They delegate to runtime ABI-6 additive symbols
-  `rt_ffi_alloc`/`rt_ffi_free`; the runtime also exports `ag_alloc`/`ag_free`
-  symbols under the same contract so Aegir can declare and call them directly
+  `rt_ffi_alloc`/`rt_ffi_free`; the runtime also exports `lore_alloc`/`lore_free`
+  symbols under the same contract so Lore can declare and call them directly
   through `extern "C"`; string helpers use `rt_ffi_strlen`,
   `rt_ffi_str_copy`, and `rt_ffi_str_to_cstr`. Allocated C buffers (e.g.
-  `int32_t *` returned to Aegir) transfer ownership explicitly: the producer
-  allocates with `ag_alloc`/`malloc`, passes the pointer (and optional slice),
-  and the consumer releases exactly once with `ag_free`/`free` through an
-  agreed helper or exported Aegir wrapper; no hidden free occurs. Aegir
+  `int32_t *` returned to Lore) transfer ownership explicitly: the producer
+  allocates with `lore_alloc`/`malloc`, passes the pointer (and optional slice),
+  and the consumer releases exactly once with `lore_free`/`free` through an
+  agreed helper or exported Lore wrapper; no hidden free occurs. Lore
   `str`/slice values never own external allocations.
 * **Callbacks, user data, reentrancy, and threads.** Callback function
   pointers use the exact C ABI signature; there is NO hidden user-data slot.
   Pass context explicitly as a pointer/reference/callback parameter (for
   example `fn(*mut i32, i32) -> i32` and a matching `*mut i32` argument) and
   document its lifetime/ownership in the C contract. A callback may be
-  re-entered synchronously (Aegir calling C which calls back into Aegir/C);
+  re-entered synchronously (Lore calling C which calls back into Lore/C);
   generated trampolines and wrappers are reentrant and use no hidden global
   state. Callbacks invoked by C run on the invoking thread; callbacks invoked
   from a C-created pthread are supported (runtime TLS is initialized lazily;
-  the callback MUST be thread-safe, MUST NOT rely on holding an Aegir `Thread`
-  handle or Send conversion across threads, and MUST NOT retain borrowed Aegir
-  stack views). Aegir exceptions cannot cross the C boundary: exported
+  the callback MUST be thread-safe, MUST NOT rely on holding an Lore `Thread`
+  handle or Send conversion across threads, and MUST NOT retain borrowed Lore
+  stack views). Lore exceptions cannot cross the C boundary: exported
   functions and callback targets that may throw are rejected (`E0369`), and
   native wrappers/trampolines defensively trap `R0015` if an exception is
   pending. Calling a `NULL` function pointer traps `R0014`.
-* `src/runtime/` never invokes a shell, `system`, or `popen`; `aegir build`
+* `src/runtime/` never invokes a shell, `system`, or `popen`; `lore build`
   spawns the host C compiler with `fork`/`execvp` and an explicit argument
   vector (no shell interpolation). The generated program links only `librt`,
   libc, and pthreads and contains no compiler/VM symbols.
 
 ## §11.4 Exported functions, `@repr(c)`, and generated C headers
 
-* **Exports.** `extern "C" Ret name(params) { body }` is a defined Aegir
-  function exported with the exact C symbol `name` (no Aegir name mangling).
+* **Exports.** `extern "C" Ret name(params) { body }` is a defined Lore
+  function exported with the exact C symbol `name` (no Lore name mangling).
   Its return/parameter types MUST satisfy §11.2; violations are `E0330` at the
   offending type, duplicate names/builtins are `E0302`; generic export
   declarations are syntactically rejected (`E0202` on `[`); `main` cannot be
   exported (`E0315`); duplicate parameter names are `E0313`. Empty parameter
-  lists use C `(void)`. Internally the body is compiled as a static Aegir
-  function (`ag_fn_N`) with the same semantics in VM, reference, and native
+  lists use C `(void)`. Internally the body is compiled as a static Lore
+  function (`lore_fn_N`) with the same semantics in VM, reference, and native
   execution; native output also emits a thin C-ABI wrapper with the exact C
-  name that converts C parameters/results to/from internal Aegir values. A
-  function passed by Aegir as a callback uses a deterministic generated C
-  trampoline (`ag_cb_trampoline_N`) with the C callback signature; exported
+  name that converts C parameters/results to/from internal Lore values. A
+  function passed by Lore as a callback uses a deterministic generated C
+  trampoline (`lore_cb_trampoline_N`) with the C callback signature; exported
   functions can also be invoked directly from C through their header prototype.
-  VM/reference execution of exported functions uses native Aegir value
+  VM/reference execution of exported functions uses native Lore value
   semantics and traps `R0005` if an extern call is reached.
 * **`@repr(c)`.** `@repr(c) struct Name { ... }` is the only accepted
   declaration attribute (`attribute` grammar; `@repr(c)` is spelled with
@@ -195,12 +195,12 @@ and every field offset) and by C interop tests.
   compiler emits `_Static_assert` checks for size, alignment, and every field
   offset in generated C and headers. Layout assertions hold for every
   `@repr(c)` struct and FFI-referenced flat struct passed by value.
-* **Generated headers.** `aegir build <file.agr> --emit=header` prints a
+* **Generated headers.** `lore build <file.lore> --emit=header` prints a
   deterministic, include-guarded C/C++-compatible header to stdout containing:
-  `stdbool.h`/`stdint.h`/`stddef.h`; `ag_str`/`ag_slice` typedefs and layout
-  assertions; runtime FFI helper declarations/`ag_alloc`/`ag_free`/C-string
+  `stdbool.h`/`stdint.h`/`stddef.h`; `lore_str`/`lore_slice` typedefs and layout
+  assertions; runtime FFI helper declarations/`lore_alloc`/`lore_free`/C-string
   inline helpers (§11.3); forward typedefs for all FFI-referenced and
-  `@repr(c)` structs; callback typedefs (`ag_cbtype_<TypeId>`) with layout
+  `@repr(c)` structs; callback typedefs (`lore_cbtype_<TypeId>`) with layout
   assertions; full struct definitions with C11 `_Static_assert` size/align/
   offset checks; and one prototype per exported or `extern "C"`-declared
   function using exact C ABI types and parameter names. It does not invoke the
@@ -214,6 +214,6 @@ and every field offset) and by C interop tests.
 * **Deferred surface.** No pointer, slice, string, callback, or
   ownership/allocator FFI mapping remains deferred (`deferred.ffi_pointers`
   is removed). Custom/non-C calling conventions and generic extern/export
-  monomorphization remain rejected (`E0330`/`E0202`); first-class Aegir
+  monomorphization remain rejected (`E0330`/`E0202`); first-class Lore
   function values/lambdas/closures are accepted independently of the raw C
   function-pointer FFI surface and are not FFI-safe (`E0410`).

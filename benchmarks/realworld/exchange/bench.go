@@ -1,4 +1,4 @@
-// Order matching engine: price-time priority limit order book. See bench.agr.
+// Order matching engine: price-time priority limit order book. See bench.lore.
 package main
 
 import (

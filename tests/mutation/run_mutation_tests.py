@@ -21,7 +21,7 @@ from dataclasses import dataclass
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_CORPUS = ROOT / "tests/conformance"
 DEFAULT_RUNNER = ROOT / "tests/run-tests.sh"
-DEFAULT_LANG = ROOT / "build/release/aegir"
+DEFAULT_LANG = ROOT / "build/release/lore"
 
 
 class MutationError(RuntimeError):
@@ -62,117 +62,117 @@ class CuratedSourceMutation:
 # Focused representative subset (one or more per conformance area, including
 # output, exit-code, trap, stderr, negative diagnostic, and unchecked tests).
 FOCUSED_FILES = [
-    "syntax/hello.agr",
-    "types/arithmetic.agr",
-    "types/structs.agr",
-    "semantics/assignment.agr",
-    "semantics/exit_code_low8.agr",
-    "memory/moves.agr",
-    "concurrency/spawn_join_order.agr",
-    "contracts/requires_pass.agr",
-    "stdlib/vec.agr",
-    "stdlib/io_testing.agr",
-    "optimizer/check_elision.agr",
-    "runtime/trap_div_zero.agr",
-    "safety/unchecked_block.agr",
-    "diagnostics/e0304_initializer_mismatch.agr",
-    "diagnostics/e0307_non_bool_condition.agr",
-    "diagnostics/e0312_missing_return.agr",
-    "diagnostics/e0317_literal_out_of_range.agr",
-    "diagnostics/e0325_non_exhaustive_match.agr",
-    "diagnostics/e0350_unchecked_control.agr",
-    "diagnostics/e0401_use_after_move.agr",
-    "diagnostics/e0404_mutation_through_immutable_ref.agr",
-    "ffi/e0330_bad_abi.agr",
+    "syntax/hello.lore",
+    "types/arithmetic.lore",
+    "types/structs.lore",
+    "semantics/assignment.lore",
+    "semantics/exit_code_low8.lore",
+    "memory/moves.lore",
+    "concurrency/spawn_join_order.lore",
+    "contracts/requires_pass.lore",
+    "stdlib/vec.lore",
+    "stdlib/io_testing.lore",
+    "optimizer/check_elision.lore",
+    "runtime/trap_div_zero.lore",
+    "safety/unchecked_block.lore",
+    "diagnostics/e0304_initializer_mismatch.lore",
+    "diagnostics/e0307_non_bool_condition.lore",
+    "diagnostics/e0312_missing_return.lore",
+    "diagnostics/e0317_literal_out_of_range.lore",
+    "diagnostics/e0325_non_exhaustive_match.lore",
+    "diagnostics/e0350_unchecked_control.lore",
+    "diagnostics/e0401_use_after_move.lore",
+    "diagnostics/e0404_mutation_through_immutable_ref.lore",
+    "ffi/e0330_bad_abi.lore",
 ]
 
 # Curated program mutants: each replacement has a deterministic observable
 # effect (stdout, trap/exit, or diagnostic) on the repository corpus.
 CURATED_SOURCE_MUTATIONS = [
     CuratedSourceMutation(
-        "syntax/hello.agr", "source-output",
+        "syntax/hello.lore", "source-output",
         '"hello, world!"', '"mutated hello"',
         "stdout mismatch", "change printed greeting"),
     CuratedSourceMutation(
-        "types/arithmetic.agr", "source-output",
+        "types/arithmetic.lore", "source-output",
         "print_i32(a + b);", "print_i32(a - b);",
         "stdout mismatch", "change addition to subtraction"),
     CuratedSourceMutation(
-        "types/structs.agr", "source-output",
+        "types/structs.lore", "source-output",
         "p.x = 10;", "p.x = 11;",
         "stdout mismatch", "change field assignment value"),
     CuratedSourceMutation(
-        "semantics/assignment.agr", "source-output",
+        "semantics/assignment.lore", "source-output",
         "x = x + 1;", "x = x + 2;",
         "stdout mismatch", "change assignment increment"),
     CuratedSourceMutation(
-        "semantics/compound_assignment.agr", "source-output",
+        "semantics/compound_assignment.lore", "source-output",
         "p.x += d;", "p.x -= d;",
         "stdout mismatch", "flip compound assignment operator"),
     CuratedSourceMutation(
-        "memory/moves.agr", "source-output",
+        "memory/moves.lore", "source-output",
         "Token a = Token { id: 1 };", "Token a = Token { id: 9 };",
         "stdout mismatch", "change moved token id"),
     CuratedSourceMutation(
-        "concurrency/spawn_join_order.agr", "source-output",
+        "concurrency/spawn_join_order.lore", "source-output",
         "chan_send(c, v);", "chan_send(c, v + 1);",
         "stdout mismatch", "change sent channel value"),
     CuratedSourceMutation(
-        "contracts/requires_pass.agr", "source-output",
+        "contracts/requires_pass.lore", "source-output",
         "print_i32(add(3, 4));", "print_i32(add(5, 6));",
         "stdout mismatch", "change contract-test call arguments"),
     CuratedSourceMutation(
-        "stdlib/vec.agr", "source-output",
+        "stdlib/vec.lore", "source-output",
         "for (i32 i = 0; i < 10; i = i + 1) {",
         "for (i32 i = 0; i < 9; i = i + 1) {",
         "stdout mismatch", "shorten vec push loop"),
     CuratedSourceMutation(
-        "optimizer/check_elision.agr", "source-output",
+        "optimizer/check_elision.lore", "source-output",
         "print_i32(a[3]);", "print_i32(a[2]);",
         "stdout mismatch", "change optimized array index"),
     CuratedSourceMutation(
-        "runtime/trap_div_zero.agr", "source-trap",
+        "runtime/trap_div_zero.lore", "source-trap",
         "i32 x = 1 / z;", "i32 x = 1 + z;",
         "exit 1, expected 101", "remove division-by-zero trap"),
     CuratedSourceMutation(
-        "safety/unchecked_block.agr", "source-output",
+        "safety/unchecked_block.lore", "source-output",
         "z = z + 12;", "z = z + 13;",
         "stdout mismatch", "change unchecked-block mutation"),
     CuratedSourceMutation(
-        "diagnostics/e0304_initializer_mismatch.agr", "source-diagnostic-fix",
+        "diagnostics/e0304_initializer_mismatch.lore", "source-diagnostic-fix",
         "i32 x = true;", "i32 x = 1;",
         "check exit 0, expected 1", "fix initializer type mismatch"),
     CuratedSourceMutation(
-        "diagnostics/e0307_non_bool_condition.agr", "source-diagnostic-fix",
+        "diagnostics/e0307_non_bool_condition.lore", "source-diagnostic-fix",
         "if (x) { return 1; }", "if (x == 1) { return 1; }",
         "check exit 0, expected 1", "fix non-bool condition"),
     CuratedSourceMutation(
-        "diagnostics/e0312_missing_return.agr", "source-diagnostic-fix",
+        "diagnostics/e0312_missing_return.lore", "source-diagnostic-fix",
         "i32 main() {\n}", "i32 main() {\n    return 0;\n}",
         "check exit 0, expected 1", "add missing return"),
     CuratedSourceMutation(
-        "diagnostics/e0317_literal_out_of_range.agr", "source-diagnostic-fix",
+        "diagnostics/e0317_literal_out_of_range.lore", "source-diagnostic-fix",
         "2147483648", "2147483647",
         "check exit 0, expected 1", "bring literal into range"),
     CuratedSourceMutation(
-        "diagnostics/e0325_non_exhaustive_match.agr", "source-diagnostic-fix",
+        "diagnostics/e0325_non_exhaustive_match.lore", "source-diagnostic-fix",
         "E::A => { }\n    }", "E::A => { }\n        E::B => { }\n    }",
         "check exit 0, expected 1", "add missing match arm"),
     CuratedSourceMutation(
-        "diagnostics/e0350_unchecked_control.agr", "source-diagnostic-fix",
+        "diagnostics/e0350_unchecked_control.lore", "source-diagnostic-fix",
         'unchecked "proof:\\n" {', 'unchecked "proof: fixed" {',
         "check exit 0, expected 1", "replace unprintable unchecked annotation"),
     CuratedSourceMutation(
-        "diagnostics/e0401_use_after_move.agr", "source-diagnostic-fix",
+        "diagnostics/e0401_use_after_move.lore", "source-diagnostic-fix",
         "Point q = p;", "Point q = Point { x: 1 };",
         "check exit 0, expected 1", "remove move of p"),
     CuratedSourceMutation(
-        "diagnostics/e0404_mutation_through_immutable_ref.agr",
+        "diagnostics/e0404_mutation_through_immutable_ref.lore",
         "source-diagnostic-fix",
         "void f(&Point p) {", "void f(&mut Point p) {",
         "check exit 0, expected 1", "change immutable reference to mutable"),
     CuratedSourceMutation(
-        "ffi/e0330_bad_abi.agr", "source-diagnostic-fix",
+        "ffi/e0330_bad_abi.lore", "source-diagnostic-fix",
         'extern "Rust" i32 f(i32 x);', 'extern "C" i32 f(i32 x);',
         "check exit 0, expected 1", "replace unsupported FFI ABI with C"),
 ]
@@ -338,7 +338,7 @@ def directive_mutations(relpath: str, text: str) -> list[Mutant]:
 def _all_corpus_files(corpus_dir: pathlib.Path) -> list[str]:
     return sorted(
         p.relative_to(corpus_dir).as_posix()
-        for p in corpus_dir.rglob("*.agr") if p.is_file()
+        for p in corpus_dir.rglob("*.lore") if p.is_file()
     )
 
 
@@ -410,7 +410,7 @@ def classify_result(rc: int, output: str, expected_failure: str) -> str:
 def run_runner(runner: pathlib.Path, lang_bin: pathlib.Path,
                test_path: pathlib.Path, timeout: float) -> subprocess.CompletedProcess:
     env = os.environ.copy()
-    env.pop("LANG_BIN", None)
+    env.pop("LORE_BIN", None)
     env.pop("CONFIG", None)
     env["REF"] = "0"
     env["NATIVE"] = "0"
@@ -450,11 +450,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Deterministic conformance/negative mutation harness")
     ap.add_argument("--lang", default=str(DEFAULT_LANG),
-                    help="lang compiler binary (default: build/release/aegir)")
+                    help="lang compiler binary (default: build/release/lore)")
     ap.add_argument("--runner", default=str(DEFAULT_RUNNER),
                     help="conformance runner (default: tests/run-tests.sh)")
     ap.add_argument("--corpus", default=None,
-                    help="alternate .agr corpus directory (directive mutants only)")
+                    help="alternate .lore corpus directory (directive mutants only)")
     ap.add_argument("--full", action="store_true",
                     help="mutate every conformance test instead of the focused subset")
     ap.add_argument("--list", action="store_true",
@@ -487,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
     lang_bin = pathlib.Path(args.lang).resolve()
     runner = pathlib.Path(args.runner).resolve()
     if not lang_bin.is_file() or not os.access(lang_bin, os.X_OK):
-        print(f"mutation: aegir binary not executable: {lang_bin}", file=sys.stderr)
+        print(f"mutation: lore binary not executable: {lang_bin}", file=sys.stderr)
         return 2
     if not runner.is_file() or not os.access(runner, os.X_OK):
         print(f"mutation: runner not executable: {runner}", file=sys.stderr)
@@ -507,9 +507,9 @@ def main(argv: list[str] | None = None) -> int:
     killed = 0
     survived = 0
     errors = 0
-    with tempfile.TemporaryDirectory(prefix="aegir-mutation-") as td:
+    with tempfile.TemporaryDirectory(prefix="lore-mutation-") as td:
         work = pathlib.Path(td)
-        mutant_path = work / "mutant.agr"
+        mutant_path = work / "mutant.lore"
         for m in mutants:
             source = (corpus_dir / m.relpath).read_text(encoding="utf-8")
             try:

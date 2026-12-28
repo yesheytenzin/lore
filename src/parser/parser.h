@@ -1,5 +1,5 @@
-#ifndef AEGIR_PARSER_PARSER_H
-#define AEGIR_PARSER_PARSER_H
+#ifndef LORE_PARSER_PARSER_H
+#define LORE_PARSER_PARSER_H
 
 #include <stdbool.h>
 

@@ -1,5 +1,5 @@
-#ifndef AEGIR_TOOLS_PKG_ARTIFACT_H
-#define AEGIR_TOOLS_PKG_ARTIFACT_H
+#ifndef LORE_TOOLS_PKG_ARTIFACT_H
+#define LORE_TOOLS_PKG_ARTIFACT_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -53,7 +53,7 @@ bool pkg_artifact_valid(const char *artifact_dir, const char *pkg_name,
                         const char *key);
 
 /* Compile a package's own source files into a deterministic normalized IR
- * artifact plus metadata. entry may be NULL to compile every top-level .agr
+ * artifact plus metadata. entry may be NULL to compile every top-level .lore
  * file in the package (for library dependencies) or an explicit entry path.
  * diag_out (when non-NULL) receives a rendered compile diagnostic on source
  * failure and *out_had_diag is set; return value false with *out_had_diag
@@ -81,7 +81,7 @@ bool pkg_compile_package_artifact(const char *pkg_dir, const char *pkg_name,
  * functions and their canonical types/strings/callees. */
 bool pkg_record_package_artifact(const char *pkg_dir, const char *pkg_name,
                                  const char *pkg_version,
-                                 const AegirCompile *compile,
+                                 const LoreCompile *compile,
                                  const BcModule *mod,
                                  const char *artifact_dir, const char *key,
                                  const char *iface_hash,

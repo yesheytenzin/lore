@@ -1,9 +1,9 @@
-# Aegir
+# Lore
 
-Aegir is a C-family systems programming language with explicit types,
+Lore is a C-family systems programming language with explicit types,
 deterministic semantics, and no undefined behavior in well-typed code.
 **M5 ("maturity", version `0.6.0-m5`)** builds on M4 with compatibility and
-migration tooling (`aegir fix`, deprecation warning `W0200`, removed-syntax
+migration tooling (`lore fix`, deprecation warning `W0200`, removed-syntax
 diagnostic `E0347`, a versioned compatibility corpus and stability policy),
 agent-ergonomics guarantees (uniform versioned JSON, deterministic outputs,
 single `make gate`), community/process documentation and a tested onboarding
@@ -18,22 +18,22 @@ and defers to the specification.
 ## Quick start
 
 ```sh
-make CONFIG=release -j"$(nproc)"     # builds build/release/aegir and librt
-build/release/aegir version           # aegir 0.6.0-m5
-build/release/aegir version --json    # {"schema_version":1,...}
-build/release/aegir run examples/tour/hello.agr
-build/release/aegir run --json examples/tour/hello.agr
-build/release/aegir fmt --check examples/tour/hello.agr
-build/release/aegir lint examples/tour/hello.agr
-build/release/aegir fix --check --json examples/tour/hello.agr
-build/release/aegir test tests/stdlib
-build/release/aegir doc --check
-build/release/aegir verify examples/tour/m3_tour.agr --list
-build/release/aegir build examples/tour/hello.agr -o /tmp/hello_native
-build/release/aegir build --backend=native examples/tour/hello.agr -o /tmp/hello_machine   # direct machine code, no C compiler
-build/release/aegir build --target=aarch64-linux --emit=obj examples/tour/hello.agr > /tmp/hello.o   # ARM64 object, any host
-build/release/aegir build --emit=ir examples/tour/hello.agr
-build/release/aegir check examples/tour/hello.agr --json
+make CONFIG=release -j"$(nproc)"     # builds build/release/lore and librt
+build/release/lore version           # lore 0.6.0-m5
+build/release/lore version --json    # {"schema_version":1,...}
+build/release/lore run examples/tour/hello.lore
+build/release/lore run --json examples/tour/hello.lore
+build/release/lore fmt --check examples/tour/hello.lore
+build/release/lore lint examples/tour/hello.lore
+build/release/lore fix --check --json examples/tour/hello.lore
+build/release/lore test tests/stdlib
+build/release/lore doc --check
+build/release/lore verify examples/tour/m3_tour.lore --list
+build/release/lore build examples/tour/hello.lore -o /tmp/hello_native
+build/release/lore build --backend=native examples/tour/hello.lore -o /tmp/hello_machine   # direct machine code, no C compiler
+build/release/lore build --target=aarch64-linux --emit=obj examples/tour/hello.lore > /tmp/hello.o   # ARM64 object, any host
+build/release/lore build --emit=ir examples/tour/hello.lore
+build/release/lore check examples/tour/hello.lore --json
 make spec-check                      # spec/grammar/features/diagnostics/budget lockstep
 make test                            # full VM/ref/native/tools/compat/fix/agent gates
 make bootstrap selfhost-test         # stage0 -> stage1 -> stage2 -> fixpoint + parity
@@ -45,8 +45,8 @@ make gate                            # single definition-of-done gate (mirrors C
 
 Health output for the hello program:
 
-```agr
-// Aegir quick-start program
+```lore
+// Lore quick-start program
 i32 main() {
     print_str("hello, world!");
     print_nl(); // expect: hello, world!
@@ -54,14 +54,14 @@ i32 main() {
 }
 ```
 
-Parse/typecheck with `aegir check` (exit 0, no output) or inspect the JSON
+Parse/typecheck with `lore check` (exit 0, no output) or inspect the JSON
 diagnostics schema with `--json`. Runtime traps exit 101; the VM/reference and
 debug (`-O0`) or `--trap-frames` native builds include source-located frames.
 
-## A taste of Aegir
+## A taste of Lore
 
-```agr
-// no_run: standard M4 feature tour; see examples/tour/m4_tour.agr
+```lore
+// no_run: standard M4 feature tour; see examples/tour/m4_tour.lore
 import collections::vec;
 
 enum Option[T] {
@@ -92,7 +92,7 @@ i32 main() {
 ```
 
 (The prelude provides `Option`/`Result`; the runnable version is
-[`examples/tour/m4_tour.agr`](examples/tour/m4_tour.agr).)
+[`examples/tour/m4_tour.lore`](examples/tour/m4_tour.lore).)
 
 Statements end with semicolons, declarations put the type before the name,
 newlines are whitespace (no ASI and no `:=`), and every local has an explicit
@@ -129,13 +129,13 @@ are Copy values; references `&T`/`&mut T` are parameter-only views.
   allocator/ownership helpers; the pointer/slice/string/callback surface
   requires `unchecked`), plus M5 file/argument builtins (`fs_read_file`,
   `fs_write_file`, `fs_exists`, `arg_count`, `arg_at`). Program arguments after
-  `--` are forwarded to `aegir run` (VM and native).
-* **Standard library (in Aegir source):** `prelude`, `core`, `io`, `math`,
+  `--` are forwarded to `lore run` (VM and native).
+* **Standard library (in Lore source):** `prelude`, `core`, `io`, `math`,
   `os`, `testing`, `text::string`, `collections::{vec,map,set,lockfree}` — validated doc
   comments, generated references in
   [`docs/reference/stdlib/`](docs/reference/stdlib/index.md), and executable
   doc examples. `os_channel_*` wrappers are deprecated in favor of `chan_*`
-  (`W0200`, `aegir fix --rule deprecated-item`) but remain accepted in M5.
+  (`W0200`, `lore fix --rule deprecated-item`) but remain accepted in M5.
 * **Direct native backend:** verified bytecode v9 lowers in-process to baseline
   x86-64 (SSE2/SysV) or ARM64 (AAPCS64) ELF64 machine code
   (`--backend=native`, `--target=x86_64-linux|aarch64-linux`), with runtime ABI
@@ -154,19 +154,19 @@ are Copy values; references `&T`/`&mut T` are parameter-only views.
 
 | Command | Purpose |
 |---|---|
-| `aegir run <file> [--release] [--backend=c\|llvm\|native] [--json] [-v] [-- args...]` | compile/execute (VM default, native `--release`; direct machine-code `--release --backend=native`); `--json` emits a deterministic result envelope with captured stdout/stderr |
-| `aegir build [<file>] [-o P] [--emit=c\|ir\|header\|proof\|cfg\|llvm\|obj\|asm] [--backend=c\|llvm\|native] [-O0..-O3] ...` | default native C backend build (or direct x86-64/ARM64 machine-code `--backend=native` without a C compiler); mainless library modules (entry module with `pub` or `@test`) emit a relocatable library object/requested `--emit` view; package executable cache and single-file object cache |
-| `aegir check [<file>] [--json] [-v]` | parse + typecheck only; accepts mainless library modules with `pub`/`@test` |
-| `aegir verify <file> [--list] [--json] [--no-cache] [--solver P]` | contract proof obligations, waivers, proof cache |
-| `aegir fmt [files...] [--check] [--stdin] [--json] [--line-width=N] [--config=PATH] [--no-config]` | canonical comment-preserving formatter with versioned `lang.fmt.toml` width config |
-| `aegir lint <files...> [--json] [--fix] [--allow W####] [--deny W####]` | typed-AST lint + deprecation rules and structured fixes |
-| `aegir fix [files...] [--rule <name>] [--check] [--json] [--write]` | deterministic migration/codemod rules (`deprecated-item`, `redundant-cast`, `unreachable-statement`) |
-| `aegir doc [check\|build] [--check] [--json]` | validate/generate `docs/reference/stdlib/` |
-| `aegir test [paths...] [-run <re>] [--docs] [--native] [--json]` | conformance/stdlib/example + doc-example runner |
-| `aegir lsp [--stdio]` | JSON-RPC 2.0 language server (diagnostics/hover/definition/completion/symbols/formatting/code actions) |
-| `aegir bench [--check] [--strict] [--compile] [--json]` | benchmark corpus + compile/startup/footprint budgets (`make bench-strict` enforces production targets) |
-| `aegir add/remove/update/tree/fetch/vendor` | path-dependency package management, lockfile, vendor/offline |
-| `aegir version [--json]`, `aegir --help` | version and command help |
+| `lore run <file> [--release] [--backend=c\|llvm\|native] [--json] [-v] [-- args...]` | compile/execute (VM default, native `--release`; direct machine-code `--release --backend=native`); `--json` emits a deterministic result envelope with captured stdout/stderr |
+| `lore build [<file>] [-o P] [--emit=c\|ir\|header\|proof\|cfg\|llvm\|obj\|asm] [--backend=c\|llvm\|native] [-O0..-O3] ...` | default native C backend build (or direct x86-64/ARM64 machine-code `--backend=native` without a C compiler); mainless library modules (entry module with `pub` or `@test`) emit a relocatable library object/requested `--emit` view; package executable cache and single-file object cache |
+| `lore check [<file>] [--json] [-v]` | parse + typecheck only; accepts mainless library modules with `pub`/`@test` |
+| `lore verify <file> [--list] [--json] [--no-cache] [--solver P]` | contract proof obligations, waivers, proof cache |
+| `lore fmt [files...] [--check] [--stdin] [--json] [--line-width=N] [--config=PATH] [--no-config]` | canonical comment-preserving formatter with versioned `lore.fmt.toml` width config |
+| `lore lint <files...> [--json] [--fix] [--allow W####] [--deny W####]` | typed-AST lint + deprecation rules and structured fixes |
+| `lore fix [files...] [--rule <name>] [--check] [--json] [--write]` | deterministic migration/codemod rules (`deprecated-item`, `redundant-cast`, `unreachable-statement`) |
+| `lore doc [check\|build] [--check] [--json]` | validate/generate `docs/reference/stdlib/` |
+| `lore test [paths...] [-run <re>] [--docs] [--native] [--json]` | conformance/stdlib/example + doc-example runner |
+| `lore lsp [--stdio]` | JSON-RPC 2.0 language server (diagnostics/hover/definition/completion/symbols/formatting/code actions) |
+| `lore bench [--check] [--strict] [--compile] [--json]` | benchmark corpus + compile/startup/footprint budgets (`make bench-strict` enforces production targets) |
+| `lore add/remove/update/tree/fetch/vendor` | path-dependency package management, lockfile, vendor/offline |
+| `lore version [--json]`, `lore --help` | version and command help |
 
 All commands support deterministic `schema_version: 1` JSON output where
 documented; human diagnostics go to stderr, structured output to stdout, exit
@@ -178,7 +178,7 @@ near matches. Common flags: `--color=auto|always|never`, `--no-color`,
 
 ## Compatibility, migrations, and self-hosting
 
-* Stability tiers, semver rules, deprecation cycle, and `aegir fix` contract:
+* Stability tiers, semver rules, deprecation cycle, and `lore fix` contract:
   [`docs/reference/stability.md`](docs/reference/stability.md) and
   [`spec/compatibility.md`](spec/compatibility.md) §20.
 * Migration notes: [`docs/guide/migration/`](docs/guide/migration/README.md)
@@ -187,7 +187,7 @@ near matches. Common flags: `--color=auto|always|never`, `--no-color`,
 * Compatibility corpus: [`tests/compat/`](tests/compat/README.md) (M0–M4
   programs, migration diagnostics/hints, deprecation fix round-trips, manifest
   `compiler` constraint checks) run by `make compat-test`/`make gate`.
-* Bootstrap lane: [`bootstrap/`](bootstrap/main.agr) is a genuine self-hosting
+* Bootstrap lane: [`bootstrap/`](bootstrap/main.lore) is a genuine self-hosting
   **subset** compiler (lexer/parser/sema/C backend) compiled by the pinned host
   `stage0` into `stage1`, then `stage2`, with `make fixpoint` enforcing
   byte-identical stage1/stage2/stage3 C emission and stage2/stage3 binaries.
@@ -213,16 +213,16 @@ near matches. Common flags: `--color=auto|always|never`, `--no-color`,
 
 ## Packages and build cache
 
-Single-file programs need no manifest. A directory with `lang.toml` forms a
+Single-file programs need no manifest. A directory with `lore.toml` forms a
 package with path, git, and signed protocol-v1 registry dependencies
 (strict index metadata, HTTPS/TLS with optional CA pin/bearer auth, bounded
 redirects, `.sha256` cache sidecars/offline tree-hash checks, atomic fetch
 rollback), deterministic semver resolution, optional features, a `compiler`
-constraint, a deterministic `lang.lock`, `--locked`/`--offline`,
-`aegir vendor`/`fetch`/`tree`/`audit`, per-package `pub`-only interface
+constraint, a deterministic `lore.lock`, `--locked`/`--offline`,
+`lore vendor`/`fetch`/`tree`/`audit`, per-package `pub`-only interface
 descriptors and IR artifacts, cached monomorphizations, `-j` parallel package
 builds, and a content-addressed native build cache (package executables and
-single-file objects under `build/<config>/cache`; override `LANG_CACHE`;
+single-file objects under `build/<config>/cache`; override `LORE_CACHE`;
 bypass `--no-cache`). Modules use explicit `pub` visibility (non-`pub`
 declarations are module-private, `E0371`); remote sources require HTTPS (or
 local `file://` fixtures), checksum and optional Ed25519 signature
@@ -232,10 +232,10 @@ never allowed (all `build`/`scripts`/`hooks` keys/tables are `E0345`). See
 [`docs/internals/packages.md`](docs/internals/packages.md).
 
 ```toml
-# lang.toml
+# lore.toml
 name = "myapp"
 version = "0.1.0"
-entry = "main.agr"
+entry = "main.lore"
 compiler = ">=0.6.0"
 features = ["fast"]
 
@@ -251,7 +251,7 @@ fast = []
 | Path | Contents |
 |---|---|
 | `src/` | C11 compiler (`lexer`, `parser`, `sema`, `ir`, `codegen`, `vm`, `runtime`, `verify`, `driver`, `tools`, `common`); host stage0 source |
-| `bootstrap/` | Self-hosting subset compiler in Aegir (`main`, `common`, `lexer`, `parser`, `sema`, `codegen`) + pinned `stage0/` manifest |
+| `bootstrap/` | Self-hosting subset compiler in Lore (`main`, `common`, `lexer`, `parser`, `sema`, `codegen`) + pinned `stage0/` manifest |
 | `stdlib/` | in-language standard library + validated doc comments |
 | `spec/` | normative specification (`00`–`08`, `10`–`20`, diagnostics/features/version/budgets) |
 | `grammar/` | `grammar.ebnf` + `tree-sitter/` grammar, queries, corpus |
@@ -259,8 +259,8 @@ fast = []
 | `tools/` | spec-check, benchmark runner, complexity report, stdlib DAG checker, reference interpreter |
 | `tests/` | conformance, compat, bootstrap, agent, onboarding, stdlib, unit, fuzz, properties, mutation, verify, security, debug, tools, LSP, examples, golden, platform, release |
 | `examples/` | runnable `tour/`, `apps/`, `patterns/`, `solutions/` corpus ([README](examples/README.md)) |
-| `benchmarks/` | Aegir/C/Rust benchmark pairs + committed results ([README](benchmarks/README.md)) |
-| `editors/` | minimal vim (ftplugin + syntax), helix, vscode, zed, and emacs configs wiring tree-sitter + `aegir lsp` |
+| `benchmarks/` | Lore/C/Rust benchmark pairs + committed results ([README](benchmarks/README.md)) |
+| `editors/` | minimal vim (ftplugin + syntax), helix, vscode, zed, and emacs configs wiring tree-sitter + `lore lsp` |
 | `scripts/` | CI/release/docs/forbidden-call/stage0-hash/bootstrap-build gates |
 
 ## Documentation
@@ -283,7 +283,7 @@ fast = []
 `scripts/ci-local.sh`): debug/release/asan/tsan builds with `-Werror`, unit
 tests, `make spec-check`, fmt/lint corpus, docs/tools/LSP tests, full
 conformance (VM/reference/native), FFI, goldens, properties, verify, security,
-debug/gdb, examples, compatibility corpus, `aegir fix`/deprecation tests, agent
+debug/gdb, examples, compatibility corpus, `lore fix`/deprecation tests, agent
 ergonomics harness, onboarding walkthrough on a clean temp copy, complexity
 report, platform matrix tests, release artifact/signing tests, benchmark/compile
 budgets, release dry-run, and the self-hosting bootstrap lane (`stage0 →

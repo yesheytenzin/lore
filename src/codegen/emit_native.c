@@ -138,7 +138,7 @@ static const char *define_globals(NativeCtx *n) {
         uint8_t bytes[16];
         char name[48];
         uint32_t align;
-        snprintf(name, sizeof(name), "ag_g_%u", (unsigned)i);
+        snprintf(name, sizeof(name), "lore_g_%u", (unsigned)i);
         if (!layout_type(mod, g->type, &tl)) {
             return "invalid global type layout in native backend";
         }
@@ -213,13 +213,13 @@ static const char *define_functions(NativeCtx *n) {
             memcpy(name, fn->name, fn->name_len);
         }
         name[fn->name_len] = '\0';
-        snprintf(tag, sizeof(tag), "ag_fn_%u", (unsigned)i);
+        snprintf(tag, sizeof(tag), "lore_fn_%u", (unsigned)i);
         n->func_labels[i] = x64_new_label(a);
         n->func_syms[i] = x64_new_func_sym(a, exported ? name : tag,
                                            exported ? XSYM_GLOBAL
                                                     : XSYM_LOCAL);
         if (n->m.track_frames) {
-            snprintf(tag, sizeof(tag), "ag_fn_name_%u", (unsigned)i);
+            snprintf(tag, sizeof(tag), "lore_fn_name_%u", (unsigned)i);
             n->funcname_syms[i] =
                 x64_rodata_sym(a, tag, name, fn->name_len + 1u, 1u);
         }
@@ -299,7 +299,7 @@ static bool emit_current(NativeCtx *n, uint32_t label, uint32_t sym,
 
 static const char *emit_functions(NativeCtx *n, bool trap_frames) {
     const BcModule *mod = n->m.mod;
-    bool dump = getenv("AEGIR_DUMP_NIR") != NULL;
+    bool dump = getenv("LORE_DUMP_NIR") != NULL;
     uint32_t i;
     for (i = 0; i < mod->nfuncs; i++) {
         if (!n->live[i]) {
@@ -364,12 +364,12 @@ static const char *generate_module(NativeCtx *n, X64Asm *a,
     n->m.closure_labels = n->closure_labels;
     n->m.rt_syms = n->rt_syms;
     x64_set_debug_file(a, source_path);
-    n->m.srcpath_sym = x64_rodata_sym(a, "ag_source_path", source_path,
+    n->m.srcpath_sym = x64_rodata_sym(a, "lore_source_path", source_path,
                                       strlen(source_path) + 1u, 1u);
-    n->m.nl_sym = x64_rodata_sym(a, "ag_nl_lit", "\n", 1u, 1u);
+    n->m.nl_sym = x64_rodata_sym(a, "lore_nl_lit", "\n", 1u, 1u);
     for (i = 0; i < mod->nstrings; i++) {
         char name[48];
-        snprintf(name, sizeof(name), "ag_strtab_%u", (unsigned)i);
+        snprintf(name, sizeof(name), "lore_strtab_%u", (unsigned)i);
         n->str_syms[i] = x64_rodata_sym(a, name, mod->strings[i].data,
                                         mod->strings[i].len, 1u);
     }
@@ -440,7 +440,7 @@ static bool generate(X64Asm *a, const BcModule *mod,
     if (target == NATIVE_TARGET_HOST) {
         return false;
     }
-    if (mod == NULL || mod->ntypes < AEGIR_BUILTIN_TYPE_COUNT) {
+    if (mod == NULL || mod->ntypes < LORE_BUILTIN_TYPE_COUNT) {
         *err = "module missing builtin type table";
         return false;
     }
@@ -511,14 +511,14 @@ bool emit_native_asm(const BcModule *mod, const NativeEmitOptions *opts,
         return false;
     }
     AASM(a.machine == X64_MACHINE_AARCH64
-             ? "# Aegir native backend (AArch64 Linux) deterministic assembly "
+             ? "# Lore native backend (AArch64 Linux) deterministic assembly "
                "listing\n"
-             : "# Aegir native backend (x86-64 Linux) deterministic assembly "
+             : "# Lore native backend (x86-64 Linux) deterministic assembly "
                "listing\n");
     {
         char line[256];
         snprintf(line, sizeof(line), "# version %s abi %u ir %u\n",
-                 AEGIR_VERSION, (unsigned)AEGIR_RT_ABI_VERSION,
+                 LORE_VERSION, (unsigned)LORE_RT_ABI_VERSION,
                  (unsigned)BC_VERSION);
         AASM(line);
     }

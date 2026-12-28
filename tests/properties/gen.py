@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Typed-by-construction random Aegir program generator for M2 property tests."""
+"""Typed-by-construction random Lore program generator for M2 property tests."""
 from __future__ import annotations
 
 import argparse

@@ -144,12 +144,12 @@ static void collect_files(const char *path, const char *name_prefix,
                           TestList *out, bool docs_mode);
 
 /* Files found in a directory are tests when they say so: a directive comment
-   or a `_test.agr` name. The rest are modules and programs. */
+   or a `_test.lore` name. The rest are modules and programs. */
 static bool is_test_source(const char *name, const char *src) {
     static const char *const directives[] = {
         "// test:", "// expect", "// no_run", "// native-only"
     };
-    static const char suffix[] = "_test.agr";
+    static const char suffix[] = "_test.lore";
     size_t n = strlen(name);
     if (n >= sizeof(suffix) - 1u &&
         strcmp(name + n - (sizeof(suffix) - 1u), suffix) == 0) {
@@ -192,7 +192,7 @@ static void collect_dir(const char *dir, const char *name_prefix,
                 if (n >= 3 && strcmp(de->d_name + n - 3, ".md") == 0) {
                     collect_files(p, name_prefix, out, true);
                 }
-            } else if (n >= 4 && strcmp(de->d_name + n - 4, ".agr") == 0) {
+            } else if (n >= 5 && strcmp(de->d_name + n - 5, ".lore") == 0) {
                 char *src = NULL;
                 size_t len = 0;
                 if (read_file(p, &src, &len) && is_test_source(p, src)) {
@@ -219,7 +219,7 @@ static void collect_doc_blocks(const char *path, TestList *out) {
         while (i < len && src[i] != '\n') i++;
         line_len = i - ls;
         while (p < line_len && (src[ls + p] == ' ' || src[ls + p] == '\t')) p++;
-        if (line_len - p >= 6 && memcmp(src + ls + p, "```agr", 6) == 0 &&
+        if (line_len - p >= 7 && memcmp(src + ls + p, "```lore", 7) == 0 &&
             (line_len - p == 6 || src[ls + p + 6] == ' ' ||
              src[ls + p + 6] == '\t' || src[ls + p + 6] == '\r')) {
             size_t block_start = line_no + 1;
@@ -864,7 +864,7 @@ int cmd_test(int argc, char **argv) {
     size_t failed = 0;
     size_t skipped = 0;
     size_t idx;
-    const char *env_to = getenv("LANG_TEST_TIMEOUT_MS");
+    const char *env_to = getenv("LORE_TEST_TIMEOUT_MS");
     memset(&list, 0, sizeof(list));
     if (env_to != NULL) {
         long parsed = 0;
@@ -876,7 +876,7 @@ int cmd_test(int argc, char **argv) {
     for (; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
-            printf("usage: aegir test [paths...] [-run <regex>] [--docs] "
+            printf("usage: lore test [paths...] [-run <regex>] [--docs] "
                    "[--native] [--json]\n");
             return 0;
         }
@@ -887,11 +887,11 @@ int cmd_test(int argc, char **argv) {
             pattern = argv[++i];
         } else if (strncmp(a, "-run=", 5) == 0) pattern = a + 5;
         else if (a[0] == '-' && a[1] != '\0') {
-            fprintf(stderr, "aegir: error: unknown option '%s'\n", a);
+            fprintf(stderr, "lore: error: unknown option '%s'\n", a);
             return 2;
         } else {
             if (npaths >= 64) {
-                fprintf(stderr, "aegir: error: too many paths\n");
+                fprintf(stderr, "lore: error: too many paths\n");
                 return 2;
             }
             paths[npaths++] = a;
@@ -922,7 +922,7 @@ int cmd_test(int argc, char **argv) {
         bool have_re = false;
         if (pattern != NULL) {
             if (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB) != 0) {
-                fprintf(stderr, "aegir: error: invalid -run pattern\n");
+                fprintf(stderr, "lore: error: invalid -run pattern\n");
                 free(exe);
                 testlist_free(&list);
                 return 2;
@@ -932,7 +932,7 @@ int cmd_test(int argc, char **argv) {
         for (idx = 0; idx < list.count; idx++) {
             TestFile *tf = &list.items[idx];
             Expected ex;
-            char tmpdir[] = "/tmp/aegir-test-XXXXXX";
+            char tmpdir[] = "/tmp/lore-test-XXXXXX";
             char test_path[PATH_MAX];
             char wrapper_path[PATH_MAX];
             bool in_place = true;
@@ -963,7 +963,7 @@ int cmd_test(int argc, char **argv) {
                 goto report;
             }
             if (mkdtemp(tmpdir) == NULL) {
-                fprintf(stderr, "aegir: error: cannot create temp dir\n");
+                fprintf(stderr, "lore: error: cannot create temp dir\n");
                 free(ex.out.data);
                 free(ex.err.data);
                 free(ex.error_code);
@@ -975,7 +975,7 @@ int cmd_test(int argc, char **argv) {
                directory, so that it can import the modules beside it. Doc
                examples have no file of their own. */
             if (docs || realpath(tf->path, test_path) == NULL) {
-                snprintf(test_path, sizeof(test_path), "%s/test.agr", tmpdir);
+                snprintf(test_path, sizeof(test_path), "%s/test.lore", tmpdir);
                 in_place = false;
             }
             snprintf(out_path, sizeof(out_path), "%s/out", tmpdir);
@@ -1010,7 +1010,7 @@ int cmd_test(int argc, char **argv) {
                         snprintf(dir, sizeof(dir), ".");
                     }
                     wn = snprintf(wrapper_path, sizeof(wrapper_path),
-                                  "%s/.aegir_test_wrap_%ld_%zu.agr",
+                                  "%s/.lore_test_wrap_%ld_%zu.lore",
                                   dir, (long)getpid(), idx);
                     if (wn > 0 && (size_t)wn < sizeof(wrapper_path) &&
                         write_text(wrapper_path, wsrc, wlen)) {

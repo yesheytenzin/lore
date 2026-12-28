@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the Aegir stdlib module dependency DAG and doc coverage."""
+"""Check the Lore stdlib module dependency DAG and doc coverage."""
 
 from __future__ import annotations
 
@@ -36,18 +36,18 @@ IMPORT_RE = re.compile(
 def module_id(path: pathlib.Path) -> str:
     rel = path.relative_to(STDLIB)
     parts = list(rel.parts)
-    if parts[-1] == "prelude.agr":
+    if parts[-1] == "prelude.lore":
         return "prelude"
-    if parts[-1] == "mod.agr":
+    if parts[-1] == "mod.lore":
         parts = parts[:-1]
     else:
-        parts[-1] = parts[-1][:-4]
+        parts[-1] = parts[-1][:-5]
     return "::".join(parts)
 
 
 def main() -> int:
     errors: list[str] = []
-    files = sorted(STDLIB.rglob("*.agr"))
+    files = sorted(STDLIB.rglob("*.lore"))
     modules = {}
     for path in files:
         mid = module_id(path)

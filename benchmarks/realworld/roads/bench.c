@@ -1,4 +1,4 @@
-/* Route finder: Dijkstra and A* on a generated road network. See bench.agr. */
+/* Route finder: Dijkstra and A* on a generated road network. See bench.lore. */
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>

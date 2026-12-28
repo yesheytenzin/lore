@@ -1,4 +1,4 @@
-// Route finder: Dijkstra and A* on a generated road network. See bench.agr.
+// Route finder: Dijkstra and A* on a generated road network. See bench.lore.
 
 const INFINITE: i64 = 1_000_000_000_000;
 

@@ -1,6 +1,6 @@
 # Agent ergonomics and evaluation harness
 
-Aegir's tooling is designed for both humans and automated agents: every
+Lore's tooling is designed for both humans and automated agents: every
 important operation is machine-readable, deterministic, bounded, explicit, and
 checkable with one command. Normative requirements are in `spec/tooling.md`
 §17.8 and the `agent-ergonomics` skill.
@@ -19,10 +19,10 @@ checkable with one command. Normative requirements are in `spec/tooling.md`
   "fix"?}` shared by check/build/run/verify/lint/fix/fmt parse errors; lint
   adds structured `fix:{start,end,text}`; fixed code compiles and is
   behavior-preserving.
-* **Safe checks:** `--check`/dry-run modes never mutate; `aegir fix` preflights
+* **Safe checks:** `--check`/dry-run modes never mutate; `lore fix` preflights
   all inputs so errors never cause partial writes; atomic temp+rename writes;
   test timeouts kill children; unknown commands/flags suggest near matches.
-* **`aegir run --json`:** returns a deterministic envelope with captured
+* **`lore run --json`:** returns a deterministic envelope with captured
   `stdout`/`stderr`, `exit_code`, `trapped`, `ok`, and empty `diagnostics` on
   success; compile errors use the diagnostics object.
 * **Bootstrap:** `make bootstrap selfhost-test` is deterministic, offline,

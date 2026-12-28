@@ -53,11 +53,11 @@ static void set_ins(BcInstr *ins, BcOp op, uint32_t operand, uint64_t imm,
 
 static void init_types(BcModule *m) {
     uint32_t i;
-    m->ntypes = AEGIR_BUILTIN_TYPE_COUNT;
-    m->types = (BcTypeDef *)calloc(AEGIR_BUILTIN_TYPE_COUNT,
+    m->ntypes = LORE_BUILTIN_TYPE_COUNT;
+    m->types = (BcTypeDef *)calloc(LORE_BUILTIN_TYPE_COUNT,
                                    sizeof(BcTypeDef));
     CHECK(m->types != NULL);
-    for (i = 0; i < AEGIR_BUILTIN_TYPE_COUNT; i++) {
+    for (i = 0; i < LORE_BUILTIN_TYPE_COUNT; i++) {
         m->types[i].kind = i;
     }
 }
@@ -215,10 +215,10 @@ static void test_trap_reports_and_bytecode_v4(void) {
     set_ins(&fn->code[2], BC_DIV_I32, 0, 0, 3, 15);
     set_ins(&fn->code[3], BC_RETURN_VALUE, 0, 0, 3, 15);
     CHECK(bc_verify(&m, &err));
-    (void)capture_vm_trap(&m, "span.agr", buf, sizeof(buf), &trap);
+    (void)capture_vm_trap(&m, "span.lore", buf, sizeof(buf), &trap);
     CHECK(trap == VM_TRAP_R0001_DIV);
     CHECK(strstr(buf, "runtime error[R0001]: division by zero\n") != NULL);
-    CHECK(strstr(buf, "  at span.agr:3:15 in main\n") != NULL);
+    CHECK(strstr(buf, "  at span.lore:3:15 in main\n") != NULL);
     /* Bytecode v4 roundtrip preserves line/col. */
     CHECK(bc_encode(&m, &enc, &err));
     CHECK(bc_decode(enc.data, enc.len, &dec, &err));
@@ -243,10 +243,10 @@ static void test_trap_reports_and_bytecode_v4(void) {
     set_ins(&fn->code[2], BC_PUSH_I32, 0, bits(0), 5, 1);
     set_ins(&fn->code[3], BC_RETURN_VALUE, 0, 0, 5, 1);
     CHECK(bc_verify(&m, &err));
-    (void)capture_vm_trap(&m, "contract.agr", buf, sizeof(buf), &trap);
+    (void)capture_vm_trap(&m, "contract.lore", buf, sizeof(buf), &trap);
     CHECK(trap == VM_TRAP_R0006);
     CHECK(strstr(buf, "runtime error[R0006]: precondition failed\n") != NULL);
-    CHECK(strstr(buf, "  at contract.agr:4:5 in main\n") != NULL);
+    CHECK(strstr(buf, "  at contract.lore:4:5 in main\n") != NULL);
     /* Invalid contract kind is rejected by the verifier. */
     fn->code[1].operand = 4;
     CHECK(!bc_verify(&m, &err));
@@ -268,11 +268,11 @@ static void test_waivers(void) {
     memset(&prog, 0, sizeof(prog));
     memset(&good, 0, sizeof(good));
     memset(&bad, 0, sizeof(bad));
-    prog.ntypes = AEGIR_BUILTIN_TYPE_COUNT;
-    prog.types = (TypeDef *)calloc(AEGIR_BUILTIN_TYPE_COUNT, sizeof(TypeDef));
+    prog.ntypes = LORE_BUILTIN_TYPE_COUNT;
+    prog.types = (TypeDef *)calloc(LORE_BUILTIN_TYPE_COUNT, sizeof(TypeDef));
     {
         uint32_t i;
-        for (i = 0; i < AEGIR_BUILTIN_TYPE_COUNT; i++) {
+        for (i = 0; i < LORE_BUILTIN_TYPE_COUNT; i++) {
             prog.types[i].kind = (TypeKind)i;
         }
     }
@@ -302,7 +302,7 @@ static void test_waivers(void) {
 }
 
 static void test_verify_pipeline(void) {
-    char tmpdir[] = "/tmp/aegir-unit-verify-XXXXXX";
+    char tmpdir[] = "/tmp/lore-unit-verify-XXXXXX";
     char build[256];
     VerifyOptions opts;
     VerifyReport *rep = NULL;
@@ -335,7 +335,7 @@ static void test_verify_pipeline(void) {
 
     mp = compile_mem(src_ok);
     CHECK(mp.ok);
-    rc = verify_run(mp.prog, &mp.src, "unit_ok.agr", &opts, &rep);
+    rc = verify_run(mp.prog, &mp.src, "unit_ok.lore", &opts, &rep);
     CHECK(rc == 0 && rep != NULL && rep->proved == 2 && rep->failed == 0);
     if (rep != NULL && find_ob(rep, "Vunit_ok.f.ensures.0") != NULL) {
         snprintf(hash_old, sizeof(hash_old), "%s",
@@ -379,7 +379,7 @@ static void test_verify_pipeline(void) {
     /* Cache corruption is ignored; result remains proved. */
     mp = compile_mem(src_ok);
     CHECK(mp.ok);
-    rc = verify_run(mp.prog, &mp.src, "unit_ok.agr", &opts, &rep);
+    rc = verify_run(mp.prog, &mp.src, "unit_ok.lore", &opts, &rep);
     CHECK(rc == 0 && rep != NULL && rep->proved == 2);
     verify_report_free(rep);
     rep = NULL;
@@ -388,7 +388,7 @@ static void test_verify_pipeline(void) {
     /* Failed ensures + counterexample model. */
     mp = compile_mem(src_bad);
     CHECK(mp.ok);
-    rc = verify_run(mp.prog, &mp.src, "unit_bad.agr", &opts, &rep);
+    rc = verify_run(mp.prog, &mp.src, "unit_bad.lore", &opts, &rep);
     CHECK(rc == 1 && rep != NULL && rep->failed == 1);
     if (rep != NULL) {
         size_t i;
@@ -408,17 +408,17 @@ static void test_verify_pipeline(void) {
     /* Nonlinear clause -> unknown (not proved); allow-runtime -> runtime. */
     mp = compile_mem(src_unknown);
     CHECK(mp.ok);
-    rc = verify_run(mp.prog, &mp.src, "unit_unknown.agr", &opts, &rep);
+    rc = verify_run(mp.prog, &mp.src, "unit_unknown.lore", &opts, &rep);
     CHECK(rc == 1 && rep != NULL && rep->unknown == 1);
     verify_report_free(rep);
     rep = NULL;
     opts.no_cache = true;
-    rc = verify_run(mp.prog, &mp.src, "unit_unknown.agr", &opts, &rep);
+    rc = verify_run(mp.prog, &mp.src, "unit_unknown.lore", &opts, &rep);
     CHECK(rc == 1 && rep != NULL && rep->unknown == 1);
     verify_report_free(rep);
     rep = NULL;
     opts.allow_runtime = true;
-    rc = verify_run(mp.prog, &mp.src, "unit_unknown.agr", &opts, &rep);
+    rc = verify_run(mp.prog, &mp.src, "unit_unknown.lore", &opts, &rep);
     CHECK(rc == 0 && rep != NULL && rep->runtime == 1);
     verify_report_free(rep);
     rep = NULL;
@@ -429,7 +429,7 @@ static void test_verify_pipeline(void) {
     /* Mutation changes obligation hash and is not proved. */
     mp = compile_mem(src_mut);
     CHECK(mp.ok);
-    rc = verify_run(mp.prog, &mp.src, "unit_ok.agr", &opts, &rep);
+    rc = verify_run(mp.prog, &mp.src, "unit_ok.lore", &opts, &rep);
     CHECK(rc == 1 && rep != NULL);
     if (rep != NULL && find_ob(rep, "Vunit_ok.main.requires.0") != NULL) {
         snprintf(hash_new, sizeof(hash_new), "%s",
@@ -467,7 +467,7 @@ static void test_verify_pipeline(void) {
         xo.no_cache = true;
         mp = compile_mem(src_ok);
         CHECK(mp.ok);
-        rc = verify_run(mp.prog, &mp.src, "unit_ext.agr", &xo, &rep);
+        rc = verify_run(mp.prog, &mp.src, "unit_ext.lore", &xo, &rep);
         CHECK(rc == 0 && rep != NULL && rep->proved == 2);
         verify_report_free(rep);
         rep = NULL;
@@ -494,7 +494,7 @@ static void test_verify_pipeline(void) {
         if (f != NULL) { fputs(content, f); fclose(f); }
         mp = compile_mem(src_bad);
         CHECK(mp.ok);
-        rc = verify_run(mp.prog, &mp.src, "unit_ext_bad.agr", &xo, &rep);
+        rc = verify_run(mp.prog, &mp.src, "unit_ext_bad.lore", &xo, &rep);
         CHECK(rc == 1 && rep != NULL && rep->failed == 2);
         verify_report_free(rep);
         rep = NULL;
@@ -504,7 +504,7 @@ static void test_verify_pipeline(void) {
         if (f != NULL) { fputs(content, f); fclose(f); }
         mp = compile_mem(src_ok);
         CHECK(mp.ok);
-        rc = verify_run(mp.prog, &mp.src, "unit_ext_unk.agr", &xo, &rep);
+        rc = verify_run(mp.prog, &mp.src, "unit_ext_unk.lore", &xo, &rep);
         CHECK(rc == 1 && rep != NULL && rep->unknown == 2);
         verify_report_free(rep);
         rep = NULL;
@@ -515,7 +515,7 @@ static void test_verify_pipeline(void) {
         xo.timeout_ms = 80;
         mp = compile_mem(src_ok);
         CHECK(mp.ok);
-        rc = verify_run(mp.prog, &mp.src, "unit_ext_to.agr", &xo, &rep);
+        rc = verify_run(mp.prog, &mp.src, "unit_ext_to.lore", &xo, &rep);
         CHECK(rc == 1 && rep != NULL && rep->unknown == 2);
         verify_report_free(rep);
         rep = NULL;

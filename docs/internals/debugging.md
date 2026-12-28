@@ -1,7 +1,7 @@
-# Debugging Aegir programs and the compiler (M5)
+# Debugging Lore programs and the compiler (M5)
 
-Aegir M5 maps runtime failures and native debugger locations back to the exact
-`.agr` source span. Normative behavior is in
+Lore M5 maps runtime failures and native debugger locations back to the exact
+`.lore` source span. Normative behavior is in
 [`spec/runtime.md` §12.7–§12.8](../../spec/runtime.md) and
 [`spec/08-errors.md` §08.2](../../spec/08-errors.md).
 
@@ -11,17 +11,17 @@ Every runtime trap prints:
 
 ```text
 runtime error[R0001]: division by zero
-  at examples/trap.agr:5:12 in div
-  at examples/trap.agr:9:10 in main
+  at examples/trap.lore:5:12 in div
+  at examples/trap.lore:9:10 in main
 ```
 
 The first line (`runtime error[R####]: <message>`) is exact per the registry in
 [`spec/diagnostics.md`](../../spec/diagnostics.md); `R0000` may append
-`: <detail>`. Following lines are Aegir frames, innermost→outermost, formatted
+`: <detail>`. Following lines are Lore frames, innermost→outermost, formatted
 `  at <file>:<line>:<col> in <func>`. Output is capped at 32 frames; if deeper,
 a final line `  ... <N> more frames` appears. C/runtime frames are filtered out
-(`rt_frame_enter`/`rt_trap_report` only record Aegir functions). Threads that
-trap print their own Aegir frames; no thread id/name is printed in M5. There is
+(`rt_frame_enter`/`rt_trap_report` only record Lore functions). Threads that
+trap print their own Lore frames; no thread id/name is printed in M5. There is
 no C stack leak or allocation in the unwind path: the runtime writes a fixed
 thread-local frame array.
 
@@ -29,7 +29,7 @@ thread-local frame array.
   line/column table for every instruction; the VM and
   `tools/reference/refinterp.py` maintain the same frame stack, so triple
   backend parity includes exact trap reports.
-* **Native C**: emitted functions are named `ag_fn_<index>`. With trap-frame
+* **Native C**: emitted functions are named `lore_fn_<index>`. With trap-frame
   tracking enabled (`-O0` by default or `--trap-frames`), each function calls
   `rt_frame_enter(name, file)` / `rt_frame_leave()` around its body and calls
   `rt_set_loc(line, col)` before source-located potentially trapping
@@ -46,43 +46,43 @@ thread-local frame array.
 
 ## Line information and gdb/lldb workflow
 
-`aegir build` always emits `#line <line> "<file>"` before C statements
-corresponding to Aegir expressions/statements, and compiles with `cc -g`
+`lore build` always emits `#line <line> "<file>"` before C statements
+corresponding to Lore expressions/statements, and compiles with `cc -g`
 (`-g1` for optimized builds without `--trap-frames`).
-Primary IR locals are named `ag_l<slot>`, parameters `ag_p<slot>` (or `ag_l`
-slots), generated functions `ag_fn_<index>`. C backend temporary variables are
-`ag_t<N>`; values that stay live across a jump target are `ag_s<pos>_<type>`.
+Primary IR locals are named `lore_l<slot>`, parameters `lore_p<slot>` (or `lore_l`
+slots), generated functions `lore_fn_<index>`. C backend temporary variables are
+`lore_t<N>`; values that stay live across a jump target are `lore_s<pos>_<type>`.
 
 GDB example (`gdb` is installed in the development environment):
 
 ```sh
-build/debug/aegir build examples/tour/m3_tour.agr -o build/debug/m3_tour
+build/debug/lore build examples/tour/m3_tour.lore -o build/debug/m3_tour
 gdb -q build/debug/m3_tour
-(gdb) break examples/tour/m3_tour.agr:7
+(gdb) break examples/tour/m3_tour.lore:7
 (gdb) run
 (gdb) bt
 (gdb) info locals
 ```
 
-LLDB uses the same `#line` mapping: `breakpoint set --file m3_tour.agr --line 6`.
+LLDB uses the same `#line` mapping: `breakpoint set --file m3_tour.lore --line 6`.
 Limitations:
 
 * In optimized native builds (`-O2`), values may be optimized out and inlining
   can collapse frames; use `-O0` for source-line stepping and local inspection.
-* The VM (`aegir run`) is not a native debugger target; use `--emit=ir` (with
+* The VM (`lore run`) is not a native debugger target; use `--emit=ir` (with
   `@line:col` per instruction) or trap reports. There is no separate DWARF
   emitter for bytecode in M5.
-* The C backend prefixes function names for safety; break on `.agr` lines or
-  `ag_fn_N`. Compiler-produced temporaries are visible but
+* The C backend prefixes function names for safety; break on `.lore` lines or
+  `lore_fn_N`. Compiler-produced temporaries are visible but
   not language-level names.
-* Stripped binaries (`strip`) cannot be stepped in gdb with `.agr` lines;
+* Stripped binaries (`strip`) cannot be stepped in gdb with `.lore` lines;
   trap reports still contain `file:line:col`.
-* `#line` paths are exactly the input path passed to `aegir build` (use a
+* `#line` paths are exactly the input path passed to `lore build` (use a
   relative path for reproducible debug info across checkout directories).
 
 The CI/local gate includes `tests/debug/run-debug-tests.sh`, which maps a
-trap to an exact `.agr` line across VM/native/reference, checks stack-trace
-formatting, `-v`/`--json` schema, and drives gdb through a `.agr` breakpoint if
+trap to an exact `.lore` line across VM/native/reference, checks stack-trace
+formatting, `-v`/`--json` schema, and drives gdb through a `.lore` breakpoint if
 `gdb` is available (skipped with an explicit message only when gdb is absent;
 it is present in this project's environment).
 
@@ -105,7 +105,7 @@ stage timings:
 ```
 
 Compile stages not run by a command print `0.000ms` (for example `lir` onward
-for `aegir check`); `cc`/`link` are separate steps for `aegir build` and include
+for `lore check`); `cc`/`link` are separate steps for `lore build` and include
 the child process wall time. `--json -v` emits
 `{"schema_version":1,"stages":[{"name":"lex","ms":0.123},...]}` to stderr.
 Timings never go into emitted artifacts; recompiling twice with different
@@ -113,17 +113,17 @@ timings yields byte-identical IR/C/executables (aside from sanitizer build
 differences and temp path prefix mapping).
 
 The build system compiles the compiler with `-Wall -Wextra -Werror`; temporary
-profiling can use `perf record build/release/aegir ...` with the compiler
-symbols in `build/release/aegir` (debug builds include `-g3`). Generated native
+profiling can use `perf record build/release/lore ...` with the compiler
+symbols in `build/release/lore` (debug builds include `-g3`). Generated native
 programs are ordinary C11 binaries built with `-g` or `-g1`; `perf`, `valgrind`, and
-gdb work on them with the Aegir line table.
+gdb work on them with the Lore line table.
 
 ## Internal compiler errors
 
-`aegir: internal error[E0000]: <detail>` includes context lines:
+`lore: internal error[E0000]: <detail>` includes context lines:
 
 ```text
-  compiler: aegir 0.6.0-m5
+  compiler: lore 0.6.0-m5
   input: <path>
   command: <argv joined by spaces>
 ```
@@ -138,6 +138,6 @@ crashes/hangs.
 
 Runtime allocation counters (`rt_alloc_count`, `rt_free_count`,
 `rt_alloc_bytes`) remain opt-in test hooks; release programs do not print
-counters. Use gdb/perf/valgrind on native builds and `aegir --emit=c` to inspect
+counters. Use gdb/perf/valgrind on native builds and `lore --emit=c` to inspect
 generated code. For bytecode, `--emit=ir` gives deterministic disassembly with
 source locations (`@line:col` comments).

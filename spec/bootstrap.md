@@ -1,4 +1,4 @@
-# Aegir M5 — Bootstrap and Self-Hosting Subset
+# Lore M5 — Bootstrap and Self-Hosting Subset
 
 This section defines the M5 self-hosting lane, the guaranteed bootstrap
 subset, stage/fixpoint rules, dual stdlib coverage, and host-compiler
@@ -6,7 +6,7 @@ retirement criteria. Section number `§19`.
 
 ## §19.1 Bootstrap subset
 
-`bootstrap/` is an Aegir program (`bootstrap/main.agr` plus `common`, `lexer`,
+`bootstrap/` is an Lore program (`bootstrap/main.lore` plus `common`, `lexer`,
 `parser`, `sema`, `codegen` modules) compiled first by the stage0 host
 compiler (`src/`, built with the host C compiler) using the direct
 machine-code backend (`--backend=native`, no C compiler invoked), then by
@@ -80,7 +80,7 @@ programs it accepts use only the **bootstrap subset**:
   `E0365`/`E0364`. Generic method bodies are cloned/typechecked per concrete
   `(Self, impl args, method args)` cache key like generic functions.
 * **Prelude, Option/Result, error propagation, and collections.** The
-  `stdlib/prelude.agr` module is auto-loaded before the entry module when the
+  `stdlib/prelude.lore` module is auto-loaded before the entry module when the
   stdlib root contains it (deduplicated with an explicit `import prelude;`),
   providing `enum Option[T] { None, Some(T) }`, `enum Result[T, E] { Ok(T),
   Err(E) }`, and the host prelude helpers `option_is_some`, `option_is_none`,
@@ -98,7 +98,7 @@ programs it accepts use only the **bootstrap subset**:
   are `buf_reserve` and `buf_free`. `stdlib/core`, `stdlib/math`, and
   `stdlib/text/string` compile and run with host parity, as do generic
   `Vec`/`Map`/`Set` templates over raw slots
-  (`tests/bootstrap/cases/subset/{vec,map,set}.agr`).
+  (`tests/bootstrap/cases/subset/{vec,map,set}.lore`).
 * Top-level functions (generic and non-generic, no global variables or
   explicit `global` declarations, module or block constants, non-extern
   prototypes, nested functions, overloading, or inherent methods), local
@@ -133,7 +133,7 @@ programs it accepts use only the **bootstrap subset**:
   `R0008` loop invariant, `R0009` decreases) and the normative pure-expression
   restrictions (no calls other than `old(param)`, casts, borrows, indexing,
   field access, struct/enum constructors, or strings; contract variables are
-  bool or integer scalars). Static `aegir verify` proof obligations, waivers,
+  bool or integer scalars). Static `lore verify` proof obligations, waivers,
   and `--solver` remain host-side.
 * Value-only `extern "C"` declarations (`extern "C" <type> name(params);`) for
   C-compatible `bool`/integer scalars and flat structs whose fields are those
@@ -202,7 +202,7 @@ programs it accepts use only the **bootstrap subset**:
   per §10.6–§10.11, bootstrap rejects the new syntax/keywords and unknown
   generic/builtin forms, with `E0372`/`E0373` host-only), `goto` and general
   statement labels (host-only; bootstrap reserves `goto` and rejects
-  `goto`/general labels subset-only), and host-side tooling (`aegir verify`,
+  `goto`/general labels subset-only), and host-side tooling (`lore verify`,
   `fmt`, `lint`, `doc`, `test`, `lsp`, package commands). Module privacy
   (`pub`) is lexed/parsed and skipped by the bootstrap subset without host
   `E0371` enforcement. Not accepted either, so that
@@ -224,8 +224,8 @@ src/                         host C compiler source (stage0)
 bootstrap/                   self-hosting subset compiler source
 bootstrap/stage0/VERSION     pinned host compiler version
 bootstrap/stage0/SOURCES.sha256  deterministic hash of src/ and VERSION
-build/<config>/stage0/aegir   host compiler copied after pin verification
-build/<config>/stage1/langc  built by stage0 from bootstrap/main.agr via --backend=native
+build/<config>/stage0/lore   host compiler copied after pin verification
+build/<config>/stage1/langc  built by stage0 from bootstrap/main.lore via --backend=native
                              (direct ELF emission + ld; no C compiler)
 build/<config>/stage2/       stage1 emits bootstrap.c; host cc builds langc
 build/<config>/fixpoint/     stage2 emits bootstrap.c; cmp with stage2;
@@ -240,13 +240,13 @@ is not invoked for the stage0→stage1 direct build/link path; `CC=/bin/false`
 and a C-compiler-free `PATH` work for that step. Stage2/fixpoint still compile
 the bootstrap compiler's emitted C (`bootstrap.c`) with the host C compiler
 (`scripts/bootstrap-build.sh` `compile_c`), and the C emitter remains the
-default `aegir build` backend; those are the remaining host-C-compiler
+default `lore build` backend; those are the remaining host-C-compiler
 requirements documented in §19.5–§19.6.
 A deliberate stage0 change updates the pin (`make stage0-update-pin`), rebuilds
 stage1/stage2, and is recorded in `docs/internals/bootstrap.md`. `make stage1`,
 `make stage2`, `make fixpoint`, `make bootstrap`, and `make selfhost-test` drive
 the lane; the self-hosted compiler CLI is
-`langc <entry.agr> [stdlib-root]` and prints C11 to stdout.
+`langc <entry.lore> [stdlib-root]` and prints C11 to stdout.
 
 ## §19.3 Fixpoint and reproducibility
 
@@ -275,9 +275,9 @@ backend build/link path invokes no C compiler.
 The supported stdlib subset (`stdlib/prelude`, `stdlib/io`, `stdlib/testing`,
 `stdlib/os`, `stdlib/core`, `stdlib/math`, and `stdlib/text/string`) is
 compiled by both the host toolchain and
-stage1/stage2 through `tests/bootstrap/cases/stdlib_subset.agr` and
-`tests/bootstrap/cases/stdlib_generics.agr`; the host also checks `aegir fmt
---check`, `aegir lint`, and `aegir doc --check` on those modules. Parity tests
+stage1/stage2 through `tests/bootstrap/cases/stdlib_subset.lore` and
+`tests/bootstrap/cases/stdlib_generics.lore`; the host also checks `lore fmt
+--check`, `lore lint`, and `lore doc --check` on those modules. Parity tests
 compile/run the same subset cases under stage1 and stage2 and compare emitted C
 and program output against the host compiler, including runtime trap-code
 parity for `requires`/`ensures`/`invariant`/`decreases`, scalar literal range
@@ -322,7 +322,7 @@ prelude `From[E]` for stdlib compatibility. The concurrency-extension host
 diagnostics `E0372` (invalid select) and `E0373` (invalid atomic memory
 ordering) are outside the bootstrap subset parity coverage; bootstrap rejects
 `select`/`scope`/`async` and generic handle syntax as unsupported host-only
-syntax. `tests/bootstrap/cases/bad_*.agr` (111 negative cases) carry
+syntax. `tests/bootstrap/cases/bad_*.lore` (111 negative cases) carry
 `// bootstrap-expect-error: E####`, `// bootstrap-expect-span: L:C`, and
 `// bootstrap-expect-message: <base message>` directives; `make selfhost-test`
 asserts that host and both self-hosted stages report the same code, span, and
@@ -382,7 +382,7 @@ Phase 4 status against these criteria (2026-12-21 production track):
 | Criterion | Status | Evidence |
 |---|---|---|
 | 1. All accepted spec features | Not met | Explicit generics/type parameters (structs, enums, functions, impls/methods) with cached monomorphization, trait bounds/supertraits, static trait method dispatch/coherence, prelude `Option[T]`/`Result[T,E]` and helpers, valid `?` propagation, and the generic `core`/`math`/`text::string`/`collections` stdlib subset are implemented with host code/span/base-message parity and positive/negative tests. Still absent in `bootstrap/`: inhabited recursive aggregates/boxed layout (rejected `E0328`), reference fields/payloads or aggregate reference storage (`E0327`), module/block constants, non-extern prototypes and explicit `global` declarations/runtime-initialized mutable globals, floats (`E0353`), match extensions/non-local scrutinees, string indexing/ordering and interpolation/format specifiers, `loop`/`do`, labeled jumps, `defer`, `for` loop contracts, error values (`fn` static parameters and first-class function values/closures/lambdas, typed `throw`/`try`/`catch`/`Error`, prelude `From`/combinators, Option/custom `?`, cross-thread propagation/backtraces, `E0369`/`E0370`/`E0409`–`E0411`/`R0015`), the concurrency extension (generic handle payloads, orderings/fences, `select`, scoped threads, `async`/`await`, `E0372`/`E0373`), valid `@repr(c)` acceptance, bitwise/shift operators, closures, module privacy/`E0371` enforcement (`pub` parsed/skipped), and `goto`/general labels. Host-only diagnostic features (JSON/colors/fixes/warnings, exact detail wording) remain absent. Reference locals, non-escaping reference returns, borrow/lifetime and move-state checks (`E0401`–`E0408`), missing-return/function-name/cycle/generic-syntax/error-propagation/attribute diagnostics (`E0312`, `E0316`, `E0340`, `E0342`, `E0347`, `E0348`, `E0351`, `E0362`–`E0367`), and host-accepts subset rejections for new features are implemented with host code/span/base-message parity; diagnostic parity for the implemented subset is enforced by 109 negative cases. Contracts, enums/`match`, `extern "C"`, `spawn`/`Thread`, compound assignment, drop/unchecked, reference locals/returns/borrows, and scalar literal range parity are implemented and parity-tested. |
-| 2. Full conformance/tooling parity | Not met | `make selfhost-test` covers subset parity incl. generics/traits/prelude/collections, contracts, enums/match, spawn, extern interop, drop/unchecked, compound assignment, reference locals/returns, borrow and move conflicts, literal ranges, trap codes, Result propagation, negative rejection with host diagnostic code/span/base-message parity (109 negative cases), determinism, and dual stdlib (`prelude`/`io`/`testing`/`os`/`core`/`math`/`text::string`/`collections`); full conformance corpus, `aegir verify`, `fmt`/`lint`/`doc`/`test`/`lsp`, package commands, and full stdlib modules beyond the subset remain host-only. |
+| 2. Full conformance/tooling parity | Not met | `make selfhost-test` covers subset parity incl. generics/traits/prelude/collections, contracts, enums/match, spawn, extern interop, drop/unchecked, compound assignment, reference locals/returns, borrow and move conflicts, literal ranges, trap codes, Result propagation, negative rejection with host diagnostic code/span/base-message parity (109 negative cases), determinism, and dual stdlib (`prelude`/`io`/`testing`/`os`/`core`/`math`/`text::string`/`collections`); full conformance corpus, `lore verify`, `fmt`/`lint`/`doc`/`test`/`lsp`, package commands, and full stdlib modules beyond the subset remain host-only. |
 | 3. Reproducible bootstrap from pinned stage0 | Partial | Source pin verification, stage1/stage2/stage3 byte-identical C and binaries, and offline bootstrap from a release tarball are enforced; stage1 uses the direct `--backend=native` path (no C compiler for that build/link), but the build still compiles `src/` with a host C compiler to produce the pinned stage0 host compiler and compiles stage2/fixpoint emitted C with a host C compiler. |
 | 4. Two releases built only by self-hosted compiler | Not met | Releases are still built by the host compiler; no self-built release has shipped. |
 | 5. Rollback plan | Met | Documented in `docs/internals/bootstrap.md`: retain previous pinned stage0 source/tag and last host-built release; rebuild stage1/2 or publish a fixed version; tags are never moved. |

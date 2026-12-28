@@ -1,9 +1,9 @@
-# Aegir user guide
+# Lore user guide
 
 1. [Getting started](getting-started.md) — build the compiler, run/check a
    program, variables/types/control flow/functions, contracts, and examples.
 2. [Modules and packages](modules.md) — imports, prelude, module resolution,
-   optional `lang.toml` manifests, lockfile, vendor/offline, and cache.
+   optional `lore.toml` manifests, lockfile, vendor/offline, and cache.
 3. [Standard library](stdlib.md) — module layout, `Option`/`Result`, text,
    math, I/O, OS, testing, and generated API references.
 4. [Collections and error handling](collections-errors.md) — `Vec`, `Map`,

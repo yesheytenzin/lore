@@ -1,5 +1,5 @@
-#ifndef AEGIR_CODEGEN_NATIVE_ABI_H
-#define AEGIR_CODEGEN_NATIVE_ABI_H
+#ifndef LORE_CODEGEN_NATIVE_ABI_H
+#define LORE_CODEGEN_NATIVE_ABI_H
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -8,7 +8,7 @@
 
 /* C calling conventions of the direct machine-code backend: SysV AMD64 and
  * AAPCS64. Used for extern and exported functions, function pointers, and
- * runtime calls; calls between Aegir functions use the convention of
+ * runtime calls; calls between Lore functions use the convention of
  * nir_build.c. */
 
 #define ABI_MAX_CHUNKS 4

@@ -1,5 +1,5 @@
-#ifndef AEGIR_CODEGEN_NIR_EMIT_H
-#define AEGIR_CODEGEN_NIR_EMIT_H
+#ifndef LORE_CODEGEN_NIR_EMIT_H
+#define LORE_CODEGEN_NIR_EMIT_H
 
 #include "codegen/nir.h"
 

@@ -1,5 +1,5 @@
-#ifndef AEGIR_COMMON_SHA256_H
-#define AEGIR_COMMON_SHA256_H
+#ifndef LORE_COMMON_SHA256_H
+#define LORE_COMMON_SHA256_H
 
 #include <stddef.h>
 #include <stdint.h>

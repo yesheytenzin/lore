@@ -3,7 +3,7 @@
 # Works with GNU make 4.x; recipes assume a POSIX shell.
 
 # ---- project ----------------------------------------------------------------
-PROJ      := aegir
+PROJ      := lore
 VERSION   := 0.1.0
 PREFIX    ?= /usr/local
 DESTDIR   ?=

@@ -8,7 +8,7 @@ dist/
 /core
 /core.*
 !stdlib/core/
-!stdlib/core/mod.agr
+!stdlib/core/mod.lore
 !docs/reference/stdlib/core.md
 vgcore.*
 *.swp
@@ -18,7 +18,7 @@ __pycache__/
 
 # stdlib core module is source, not a crash core dump
 !stdlib/core/
-!stdlib/core/mod.agr
+!stdlib/core/mod.lore
 !docs/reference/stdlib/core.md
 
 # Lean verification build cache

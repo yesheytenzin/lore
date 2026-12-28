@@ -79,7 +79,7 @@ Last updated: 2026-12-17
 ### L008 — Do not assume syntax/design family from another language; confirm the project's direction
 - **Date:** 2026-01-15
 - **Phase:** plan
-- **Scope:** Aegir language design / skills
+- **Scope:** Lore language design / skills
 - **Trigger:** Writing design/spec guidance for a language project before the syntax family has been confirmed.
 - **Mistake:** Wrote the language blueprint and related skills assuming Go-like syntax (`:=`, newline-terminated statements, `package`/`import` blocks, dictionary-passing generics) when the project is a systems language in the C/Rust family and explicitly does not want Go-like syntax.
 - **Root cause:** Filled in an unspecified design dimension with the most familiar example instead of asking or choosing the C-family default for a systems language.
@@ -89,17 +89,17 @@ Last updated: 2026-12-17
 ### L009 — Keep the C compiler and Python oracle in lockstep
 - **Date:** 2026-12-17
 - **Phase:** test
-- **Scope:** Aegir language implementation
+- **Scope:** Lore language implementation
 - **Trigger:** Adding or changing types, ownership/borrow checks, match, casts, or diagnostics.
 - **Mistake:** Changed the C type checker first and only later found the Python reference interpreter differed on match scrutinee moves, bool casts, loop moves, borrow reborrows, and field-error spans.
 - **Root cause:** Treated the reference interpreter as an afterthought instead of an executable spec mirror.
 - **Rule:** Change `src/sema/sema.c` and `tools/reference/refinterp.py` together with conformance tests, and run `tests/run-tests.sh --ref build/release/lang` before declaring semantic work done.
-- **Check:** The `--ref` command exits 0 after the last edit; each new diagnostic/move/borrow case has a matching `tests/conformance/diagnostics/*.agr` expected code/span.
+- **Check:** The `--ref` command exits 0 after the last edit; each new diagnostic/move/borrow case has a matching `tests/conformance/diagnostics/*.lore` expected code/span.
 
 ### L010 — Run spec-check early and keep unit bytecode modules type-complete
 - **Date:** 2026-12-17
 - **Phase:** verify
-- **Scope:** Aegir spec/bytecode gates
+- **Scope:** Lore spec/bytecode gates
 - **Trigger:** Finishing a milestone or adding bytecode ops/types/diagnostics.
 - **Mistake:** Left docs anchors and feature-row test references missing, and built hand-written `BcModule` unit fixtures without the mandatory builtin type table, so verification failed.
 - **Root cause:** Checked only the compiler happy path instead of the spec matrix/verifier contracts.
@@ -110,7 +110,7 @@ Last updated: 2026-12-17
 ### L011 — Distinguish TypeId from TypeKind in codegen and layout
 - **Date:** 2026-12-17
 - **Phase:** implement
-- **Scope:** Aegir M2 C emitter
+- **Scope:** Lore M2 C emitter
 - **Trigger:** Emitting C types for user structs/enums while builtin TypeKinds are also small integers.
 - **Mistake:** Switched on `(TypeKind)type_id` instead of reading `mod->types[id].kind`, so user type IDs that numerically collided with builtin kinds (e.g. 13) emitted `void *` instead of the struct type.
 - **Root cause:** Assumed TypeId enum order equals TypeKind; after adding M2 builtin types, user IDs overlap kind numbers.
@@ -120,7 +120,7 @@ Last updated: 2026-12-17
 ### L012 — Bytecode opcode groups are not contiguous by operand type
 - **Date:** 2026-12-17
 - **Phase:** implement
-- **Scope:** Aegir IR/bytecode emitter/verifier
+- **Scope:** Lore IR/bytecode emitter/verifier
 - **Trigger:** Classifying arithmetic/comparison opcodes with range checks.
 - **Mistake:** Used `op >= BC_ADD_I32 && op <= BC_GE_I32` assuming opcodes were grouped by type; they are grouped by operation (all i32/i64/u32/u64 add, then sub, ...), which misclassified unsigned ops and produced `rt_(null)_i32` and bad stack types.
 - **Root cause:** Inferred enum layout instead of checking `bytecode.h`.
@@ -130,7 +130,7 @@ Last updated: 2026-12-17
 ### L013 — Generated C must be warning-free under `-Wall -Wextra -Werror`
 - **Date:** 2026-12-17
 - **Phase:** verify
-- **Scope:** Aegir M2 C backend
+- **Scope:** Lore M2 C backend
 - **Trigger:** Building native executables for all conformance programs.
 - **Mistake:** `-Werror` failed on unused locals/stack/string tables and GCC's `-Winfinite-recursion` on legal user recursion; also `UINT32_C(0x...U)` doubled suffixes and `llabs` conflicted with libc headers.
 - **Root cause:** Generated code was only tested on a few happy-path examples, not the whole conformance corpus or strict flags.
@@ -140,7 +140,7 @@ Last updated: 2026-12-17
 ### L014 — Keep VM/reference/native and spec-check in lockstep for new diagnostics/keywords
 - **Date:** 2026-12-17
 - **Phase:** verify
-- **Scope:** Aegir M2 features
+- **Scope:** Lore M2 features
 - **Trigger:** Adding new diagnostics/traps/builtins/keywords.
 - **Mistake:** Forgot to add E0330-E0332 to `tests/run-tests.sh` base_message and Python Spawn diagnostic span, and miscounted builtins (21 not 22) until spec-check flagged it.
 - **Root cause:** New codes exist in multiple registries (C diag table, Python DIAG_BASE, spec/diagnostics.md, docs anchors, test runner base_message, features.toml).

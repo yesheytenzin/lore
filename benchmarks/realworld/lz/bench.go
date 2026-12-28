@@ -1,4 +1,4 @@
-// LZ77 compressor with hash chains. See bench.agr.
+// LZ77 compressor with hash chains. See bench.lore.
 package main
 
 import (

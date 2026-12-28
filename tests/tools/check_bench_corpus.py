@@ -31,7 +31,7 @@ def run(cmd, cwd=None, timeout=120):
 
 def main() -> int:
     lang = pathlib.Path(sys.argv[1] if len(sys.argv) > 1
-                        else "build/release/aegir").resolve()
+                        else "build/release/lore").resolve()
     if not lang.is_file():
         fail(f"missing compiler binary {lang}")
     src = (ROOT / "tools/bench/run_bench.py").read_text(encoding="utf-8")
@@ -64,21 +64,21 @@ def main() -> int:
 
     cc = shutil.which("cc")
     rustc = shutil.which("rustc")
-    with tempfile.TemporaryDirectory(prefix="aegir-bench-corpus-") as tdname:
+    with tempfile.TemporaryDirectory(prefix="lore-bench-corpus-") as tdname:
         td = pathlib.Path(tdname)
         for name in names:
             bdir = ROOT / "benchmarks" / name
-            for fname in ("bench.agr", "bench.c", "bench.rs", "expected.txt"):
+            for fname in ("bench.lore", "bench.c", "bench.rs", "expected.txt"):
                 if not (bdir / fname).is_file():
                     fail(f"{name}: missing {fname}")
             expected = (bdir / "expected.txt").read_bytes()
             if not expected:
                 fail(f"{name}: empty expected.txt")
-            out_bin = td / f"{name}.agr.bin"
+            out_bin = td / f"{name}.lore.bin"
             r = run([str(lang), "build", "--no-cache", "-O2",
-                     str(bdir / "bench.agr"), "-o", str(out_bin)])
+                     str(bdir / "bench.lore"), "-o", str(out_bin)])
             if r.returncode != 0:
-                fail(f"{name}: aegir build failed: {r.stderr.decode(errors='replace')[:200]}")
+                fail(f"{name}: lore build failed: {r.stderr.decode(errors='replace')[:200]}")
             rr = run([str(out_bin)])
             if rr.returncode != 0 or rr.stdout != expected:
                 fail(f"{name}: native output mismatch rc={rr.returncode} "
@@ -103,7 +103,7 @@ def main() -> int:
                 rr = run([str(rs_bin)])
                 if rr.returncode != 0 or rr.stdout != expected:
                     fail(f"{name}: Rust baseline output mismatch rc={rr.returncode}")
-    print(f"bench-corpus: OK ({len(names)} benchmarks across Aegir/C"
+    print(f"bench-corpus: OK ({len(names)} benchmarks across Lore/C"
           + ("/Rust" if rustc else "") + ")")
     return 0
 

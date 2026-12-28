@@ -1,4 +1,4 @@
-# Aegir M2 — Ownership, Moves, References, and Memory Model
+# Lore M2 — Ownership, Moves, References, and Memory Model
 
 This section is normative. M1 keeps M0's value model for scalars/strings and
 adds move-only struct/enum values, explicit shared/mutable references accepted
@@ -445,7 +445,7 @@ are intentionally conservative for loops and branches.
 ## §07.4 Cost model (M2)
 
 Semantic costs (verified bytecode VM and the native C backend implement these
-semantics; `aegir build` emits plain C11, links `librt`, and relies on the
+semantics; `lore build` emits plain C11, links `librt`, and relies on the
 system C compiler for inlining/optimization; checked arithmetic helpers are
 inline and only trap on defined conditions):
 
@@ -556,13 +556,13 @@ allocation exists only through these documented runtime operations:
   `drop`; that is what makes its operations safe to call. `Vec`, `Map`, `Set`,
   and `Arena` are written this way (§18.3).
 * FFI ownership/allocator transfer is explicit and additive: generated C
-  headers expose `ag_alloc(uint64_t)` (zeroed, `NULL` on overflow/OOM) and
-  `ag_free(void *)` (idempotent `NULL`), backed by `rt_ffi_alloc`/
-  `rt_ffi_free`; `ag_str_from_cstr`/`ag_str_from_cstr_copy`/`ag_str_to_cstr`
+  headers expose `lore_alloc(uint64_t)` (zeroed, `NULL` on overflow/OOM) and
+  `lore_free(void *)` (idempotent `NULL`), backed by `rt_ffi_alloc`/
+  `rt_ffi_free`; `lore_str_from_cstr`/`lore_str_from_cstr_copy`/`lore_str_to_cstr`
   provide C-string marshalling with clear NUL/lifetime rules (`str` itself is
   length-delimited arbitrary bytes). Borrowed views (`str`, references,
   slices, raw pointers, function pointers) never transfer ownership; C
-  allocations passed to Aegir follow the caller's explicit free contract
+  allocations passed to Lore follow the caller's explicit free contract
   (§11.3).
 * `spawn` allocates a thread handle and argument record; runtime handles
   (`chan`, `mutex`, `atomic`, `buf`) and thread records are process-lifetime or
@@ -750,16 +750,16 @@ The reference interpreter applies the same compile-time checks in lockstep.
 * An annotation starting with `waiver:` names an approved waiver id in
   `spec/unchecked-waivers.toml` (`id`, `path`, `reason`, optional `owner`;
   schema 1). Inline `proof:`/`invariant:` annotations are self-contained
-  proofs/invariants; `aegir audit` reports every site with its location,
+  proofs/invariants; `lore audit` reports every site with its location,
   annotation, classification (`annotation` vs `waiver` vs `missing-waiver`),
   and validity.
-* `aegir audit [paths...] [--json] [--waivers <path>]` scans `.agr` files or
+* `lore audit [paths...] [--json] [--waivers <path>]` scans `.lore` files or
   directories deterministically, reports all `unchecked` sites, and exits 1
   when any site has an empty/invalid annotation or a `waiver:` id missing
   from the registry or whose registered path does not match the file
   (`§17.9`). The repository registry is checked in gate/CI tests and records
-  `stdlib-vec-free-001` for the early release in `stdlib/collections/vec.agr`;
-  every other slot access in `stdlib/collections/{vec,key,map,arena}.agr`
+  `stdlib-vec-free-001` for the early release in `stdlib/collections/vec.lore`;
+  every other slot access in `stdlib/collections/{vec,key,map,arena}.lore`
   carries an inline `invariant:` annotation. `collections::set` has none: it is
   written in safe code over `collections::key`.
 * Raw slot operations (`buf_reserve`, `buf_free`, `slot_load`, `slot_store`,
@@ -772,8 +772,8 @@ The reference interpreter applies the same compile-time checks in lockstep.
   slice, `str`, or callback types, callback invocation, and taking a function
   pointer also require a lexically enclosing `unchecked` block (`E0368`
   outside); value-only scalar/flat-struct extern calls remain safe (§11.3).
-  The generated-header allocator/C-string helpers (`ag_alloc`/`ag_free`,
-  `ag_str_from_cstr`/`ag_str_from_cstr_copy`/`ag_str_to_cstr`) and the
+  The generated-header allocator/C-string helpers (`lore_alloc`/`lore_free`,
+  `lore_str_from_cstr`/`lore_str_from_cstr_copy`/`lore_str_to_cstr`) and the
   additive runtime symbols they wrap are the only ownership/allocator
   transfer helpers; no hidden ownership or GC exists.
 
@@ -861,7 +861,7 @@ The reference interpreter applies the same compile-time checks in lockstep.
   `add` perform sequentially consistent word operations on `*mut i64`
   locations (null traps `R0014`); `ptr_addr`/`ptr_from_addr` round-trip
   addresses as `u64`. All raw allocation/address/atomic builtins require a
-  lexical `unchecked` block (`E0368` outside) and are reported by `aegir audit`.
+  lexical `unchecked` block (`E0368` outside) and are reported by `lore audit`.
 * **Cost model.** Slice indexing/range/element-reference/len and `slice_len`
   are O(1) checked operations (one bounds compare, no allocation/copy);
   borrowing `&arr` or `&v[..]` is O(1) (no copy of elements); a slice literal
@@ -871,7 +871,7 @@ The reference interpreter applies the same compile-time checks in lockstep.
   cast/arithmetic/dereference/store
   is O(1) plus explicit null/offset checks (no allocation, borrow-count, or
   hidden copy); all pointer operations remain confined to audited `unchecked`
-  blocks (`aegir audit` reports every site; the checked-in stdlib has the slot
+  blocks (`lore audit` reports every site; the checked-in stdlib has the slot
   accesses of its collections and the `collections::lockfree`
   raw-node sites, all with inline invariant annotations/waivers).
 * **Heap-allocated `str` ownership.** String literals and slices of static

@@ -1,7 +1,7 @@
-# Aegir M5 — Overview
+# Lore M5 — Overview
 
-This document is the entry point of the normative Aegir M5 specification.
-Aegir is a C-family systems programming language: braces delimit blocks,
+This document is the entry point of the normative Lore M5 specification.
+Lore is a C-family systems programming language: braces delimit blocks,
 semicolons terminate statements, declarations are explicit and C-like, types are
 written before names, newlines are whitespace, and there is no automatic
 semicolon insertion and no `:=` or type-inference binding syntax.
@@ -17,15 +17,15 @@ debug info, concurrency, FFI, modules, stdlib and tooling with: modules/imports 
 fixed-length arrays and indexing, C-style `for` loops, string builtins,
 `assert`, heap/slot-buffer primitives, generic structs/enums/functions with
 cached monomorphization, nested aggregate fields/payloads, and the toolchain
-around the compiler: canonical formatter (`aegir fmt`), typed-AST linter
-(`aegir lint`, warnings `W0101`–`W0106`/`W0199`), documentation generator and
-doc tests (`aegir doc`, `aegir test --docs`), test runner (`aegir test`), LSP
-server (`aegir lsp`), benchmark CLI (`aegir bench`), and package commands
-(`aegir add`/`remove`/`update`/`tree`/`fetch`/`vendor`) with optional
-`lang.toml` manifests, `lang.lock`, vendoring/offline mode, and a
+around the compiler: canonical formatter (`lore fmt`), typed-AST linter
+(`lore lint`, warnings `W0101`–`W0106`/`W0199`), documentation generator and
+doc tests (`lore doc`, `lore test --docs`), test runner (`lore test`), LSP
+server (`lore lsp`), benchmark CLI (`lore bench`), and package commands
+(`lore add`/`remove`/`update`/`tree`/`fetch`/`vendor`) with optional
+`lore.toml` manifests, `lore.lock`, vendoring/offline mode, and a
 content-addressed native build cache.
 
-M5 builds on M4 with compatibility/migration tooling (`aegir fix`, deprecation
+M5 builds on M4 with compatibility/migration tooling (`lore fix`, deprecation
 warning `W0200`, migration diagnostic `E0347`, stability policy and a versioned
 compatibility corpus), agent-ergonomics guarantees (uniform versioned JSON,
 determinism tests, single `make gate`, agent evaluation harness), community
@@ -61,20 +61,20 @@ flags are accepted via `backend.native_machine`/`backend.llvm_tier`/
 `backend.direct_llvm`/`backend.lto_pgo`/`backend.cross_package_lto`); the
 bootstrap subset continues to exclude floats, `$"..."` interpolation, and the
 new string operators (`spec/bootstrap.md` §19.1). The production-track tooling
-slice adds versioned formatter configuration (`lang.fmt.toml`,
+slice adds versioned formatter configuration (`lore.fmt.toml`,
 `spec/tooling.md` §17.1) and refreshed source-only editor packages (Vim syntax,
 Helix, VS Code TextMate fallback, Zed, and Emacs) covering the current
 language surface.
 
 The implementation is a C11 compiler with the M1–M4 front end extended for M5,
-a typed bytecode v9 VM (`aegir run`), a native C emitter compiled by the system
-`cc` (`aegir build`), an independent Python reference interpreter, a `librt`
+a typed bytecode v9 VM (`lore run`), a native C emitter compiled by the system
+`cc` (`lore build`), an independent Python reference interpreter, a `librt`
 runtime shared by the VM and native code, a verifier module (`src/verify`),
-tool modules (`src/tools`), an in-repo stdlib written in Aegir (`stdlib/`),
+tool modules (`src/tools`), an in-repo stdlib written in Lore (`stdlib/`),
 and a Python spec/feature/grammar gate.
 
-Single-file programs need no manifest: `aegir run file.agr` works with zero
-setup. A directory with `lang.toml` forms a package (a multi-module program
+Single-file programs need no manifest: `lore run file.lore` works with zero
+setup. A directory with `lore.toml` forms a package (a multi-module program
 plus path dependencies). Program arguments after `--` are forwarded to both
 the VM and native run paths and are exposed through the `arg_count`/`arg_at`
 builtins (`docs/reference/cli.md`).
@@ -156,7 +156,7 @@ in RFC 2119.
    C compiler; the VM and reference interpreter remain semantic oracles for
    differential testing. The verified IR is shared by VM, optimizer, C
    backend, and tooling.
-6. **Usable ecosystem.** The standard library is ordinary Aegir source with
+6. **Usable ecosystem.** The standard library is ordinary Lore source with
    validated doc comments and executable examples; formatting/linting/LSP
    share the compiler's front end and formatter API; packages are optional,
    lockfile-pinned, offline/vendor-capable, and cache builds by content hash;
@@ -167,7 +167,7 @@ in RFC 2119.
 A program is compiled in-process as follows (normative details in §08.1,
 §12.1, §14.1, and §15.4):
 
-1. **Read** the `.agr` entry file as bytes (limit in §01.9).
+1. **Read** the `.lore` entry file as bytes (limit in §01.9).
 2. **Load modules:** lex/parse the entry, auto-import the stdlib prelude when
    available, resolve and load imports recursively (entry directory, stdlib
    root, package dependency roots), rejecting cycles/missing modules with
@@ -185,28 +185,28 @@ A program is compiled in-process as follows (normative details in §08.1,
    bytecode version 9 (including hidden global init/fini functions, concurrency scope/select/task opcodes, and the additive `BC_GLOBAL_TLS` global flag).
 6. **Verify** the module; run the cheap verified optimizer at `-O1` or above
    (default `-O2` for native builds, verifier around every pass).
-7. **Dev path (`aegir run`):** encode the module to bytecode v9, decode it
+7. **Dev path (`lore run`):** encode the module to bytecode v9, decode it
    (bounds-checked), verify the decoded module, and execute it on the
    stack-based VM starting at `main`.
-8. **Native path (`aegir build`, `aegir run --release`):** emit deterministic
+8. **Native path (`lore build`, `lore run --release`):** emit deterministic
    plain C11 from the verified module (`#line` directives and runtime frame
    locations included), invoke the system C compiler with explicit argv,
    link `librt`, atomically install/run the executable, and (for package/single
    file without `--emit`/`--no-cache`) consult/populate the content-addressed
    build cache (§15.4, §17.11).
-9. **`aegir check`** stops after step 4. **`aegir verify`** stops after sema and
+9. **`lore check`** stops after step 4. **`lore verify`** stops after sema and
    discharges contract obligations (`spec/contracts.md` §13). **Tool commands**
    (`fmt`, `lint`, `doc`, `test`, `lsp`, `bench`, package commands) use the
    same front end/public APIs or the documented tool contracts (§17).
 
-`aegir run` without `--release` is a compile-then-execute VM model and does not
-invoke an external compiler. `aegir build`/`run --release` invoke `cc` via
+`lore run` without `--release` is a compile-then-execute VM model and does not
+invoke an external compiler. `lore build`/`run --release` invoke `cc` via
 `fork`/`execvp` with no shell. A runnable program's entry point MUST be
 `i32 main()` with no parameters and a body (an `extern` declaration of `main`
-is `E0315`). `aegir check`/`build` also accept an accepted mainless library
-module (entry module with a `pub` declaration or `@test`), and `aegir build`
+is `E0315`). `lore check`/`build` also accept an accepted mainless library
+module (entry module with a `pub` declaration or `@test`), and `lore build`
 emits a relocatable library object/`--emit` artifact for it instead of an
-executable (§06.5); `aegir run` still requires `main`. Output is produced by
+executable (§06.5); `lore run` still requires `main`. Output is produced by
 the print/eprint builtins (and FFI calls under native); the process exit code
 for normal completion is the low 8 bits of `main`'s return value; traps exit
 with code `101` (§08).
@@ -266,10 +266,10 @@ remain deferred here.
 | Declarations | nested functions, overloading, default/variadic parameters, type aliases, trait objects/dynamic dispatch, blanket trait implementations over bare type parameters, user-defined/generic exception types, custom/non-C calling-convention FFI, global getters/setters, unchecked pointer storage, full-language self-hosting/host removal (immutable module-scope and block-scope `const NAME: Type = expr;` declarations are accepted, §06.13; mutable module globals with runtime initialization, scalar/float/str/handle/aggregate/array/reference storage, deterministic dependency ordering, drop cleanup, restricted single-thread borrows/reference aliases are accepted, §06.14; non-extern prototypes including generic/contract-bearing matching are accepted, §06.15; static traits, generic traits and trait arguments, associated types, practical higher-kinded constructor parameters, inherent methods, implementations, bounds, supertraits, generic methods, method calls, first-class function values/lambdas/closures and indirect calls, and prelude `From` error conversion are accepted in §03.22/§04.3/§04.23/§06.16; static `fn` parameters of generic functions are accepted for zero-allocation combinators and now interoperate with first-class function values, §03.22; raw C pointer/slice/string/callback FFI and exports are accepted under `unchecked`, §11) |
 | Types | `i16`/`u16`, `usize`/`isize`, `char` (inhabited recursive aggregates with terminating enum base cases and boxed layout are accepted in §03.1/§03.9/§03.16/§07.8; reference fields/payloads, reference arrays, and generic reference storage are accepted under §07.2 lexical-origin rules; trait/interface constraints on type parameters are accepted in §03.22/§06.16; generic traits/trait arguments, associated types, practical HKT constructor parameters, inherent methods, and prelude `From` conversion are accepted in §03.22/§06.16; slice types `&[T]`/`&mut [T]`, raw pointers `*T`/`*mut T`, dynamic-array literals, and unchecked-gated pointer operations are accepted in §03.22/§04.23/§07.12; first-class function value types `fn(T...) -> R` are accepted in §03.2/§03.22/§04.3; Send/Share marker impls/opt-out, thread-local state/allocators, stackful work-stealing tasks/timers, and raw-pointer lock-free nodes are accepted in §10.1/§10.6–§10.12/§03.13; generic payload handles `chan[T]`/`mutex[T]`/`atomic[T]` are accepted in §10.6/§03.13; uninhabited cycles remain `E0328`; IEEE-754 `f32`/`f64` are accepted in §03.20/§04.6; `i8`/`u8` are accepted in §03.1/§04.6/§04.12; `str` indexing/ordering are accepted in §03.17/§04.18) |
 | Expressions | assignment as an expression, increments (`++`/`--`), ternary `?:`, pointer comparisons/pointer-to-pointer casts, printf-style string format macros/specifiers (bitwise and shift operators are accepted in §04.20; string indexing/ordering in §04.18; `$"..."` string interpolation and per-placeholder format specifiers in §01.12/§02.16/§04.22; no separate printf-style macros are added; slice literals/indexing/range slicing and raw pointer arithmetic/deref are accepted in §04.23; static trait method calls, function-value evaluation/indirect calls, and lambda expressions are accepted in §03.22/§04.2–§04.3/§04.23; static `fn` parameter calls and typed exception evaluation in §04.23) |
-| Memory/FFI | RC/Arc, declarative allocator syntax, GC (never in the default model), escaping references from locals, arbitrary global pointers/getters, custom/non-C calling conventions (`drop`/destructors, `defer`, and annotation-gated `unchecked` blocks are accepted in production-track Phase 1; RAII `MutexGuard` is accepted; lexically scoped reference locals, non-escaping reference returns from reference parameters, and stored references in struct fields/enum payloads/reference arrays/generic aggregates are accepted with E0408 lifetime diagnostics and §07.2 lexical-origin rules; single-threaded global borrows and static reference globals with exclusive/shared target rules are accepted in §06.14; dynamic-array literals and raw pointer types/operations gated by `unchecked` are accepted in §03.22/§07.12; pointer/slice/string/callback FFI and explicit allocator/ownership transfer helpers are accepted under the audited `unchecked` boundary in §11; typed `throw`/`try`/`catch` exceptions with lexical cleanup, cross-thread propagation/backtraces, and `R0015` uncaught boundary are accepted in §03.22/§05.18; function values are internal `ag_fn` values and are not FFI-safe; non-null OOB/dangling raw pointer deref remains the documented unchecked UB boundary) |
+| Memory/FFI | RC/Arc, declarative allocator syntax, GC (never in the default model), escaping references from locals, arbitrary global pointers/getters, custom/non-C calling conventions (`drop`/destructors, `defer`, and annotation-gated `unchecked` blocks are accepted in production-track Phase 1; RAII `MutexGuard` is accepted; lexically scoped reference locals, non-escaping reference returns from reference parameters, and stored references in struct fields/enum payloads/reference arrays/generic aggregates are accepted with E0408 lifetime diagnostics and §07.2 lexical-origin rules; single-threaded global borrows and static reference globals with exclusive/shared target rules are accepted in §06.14; dynamic-array literals and raw pointer types/operations gated by `unchecked` are accepted in §03.22/§07.12; pointer/slice/string/callback FFI and explicit allocator/ownership transfer helpers are accepted under the audited `unchecked` boundary in §11; typed `throw`/`try`/`catch` exceptions with lexical cleanup, cross-thread propagation/backtraces, and `R0015` uncaught boundary are accepted in §03.22/§05.18; function values are internal `lore_fn` values and are not FFI-safe; non-null OOB/dangling raw pointer deref remains the documented unchecked UB boundary) |
 | Concurrency | Force-preemption of pure-compute task loops and distributed/remote task surfaces (generic payload handles, explicit atomic orderings/fences, channel select, scoped threads, stackful work-stealing M:N async tasks/timers, Send/Share marker impls/opt-out, thread-local state/allocators, unchecked-gated futex wait/wake and raw-pointer lock-free nodes are accepted in §10.1/§10.6–§10.12; RAII `MutexGuard` is accepted via `stdlib/sync`) |
 | Errors/verification | user-defined/generic exception types, proof-assistant export, refinement/range types, full symbolic loop/array verification (typed `Error` `throw`/`try`/`catch` with cross-thread propagation and structured backtraces, first-class `fn` function values/lambdas/closures, static `fn`-parameter Option/Result combinators, and `?` on `Result`/`Option`/custom result-like enums with `From` error conversion are accepted, §03.18, §03.22, §05.18) |
-| Tooling/backends | aggressive optimizer/SSA passes, distributed/remote caches/full-language self-hosting/full host-compiler retirement, hosted registry protocol/module privacy (separate per-package artifacts, monomorphization cache, git/registry source fetch, semver solving, signed release metadata, versioned `lang.fmt.toml` formatter configuration, and updated editor packages are accepted in production-track Phase 3; direct x86-64/ARM64 Linux machine-code backend `--backend=native` with deterministic ELF64 objects, `--emit=obj|asm`, system `ld` linking without a C compiler, and stage0→stage1 native bootstrap build are accepted, as are direct verified-bytecode→LLVM IR lowering for `--emit=llvm`/`--backend=llvm` with opt-in clang/llc/LTO toolchain use, cross-package/module package LTO, C PGO `--pgo-generate`/`--pgo-use`, and `--lto`; the default C backend, stage0 source build, and stage2 bootstrap C compile still require a host C compiler) |
+| Tooling/backends | aggressive optimizer/SSA passes, distributed/remote caches/full-language self-hosting/full host-compiler retirement, hosted registry protocol/module privacy (separate per-package artifacts, monomorphization cache, git/registry source fetch, semver solving, signed release metadata, versioned `lore.fmt.toml` formatter configuration, and updated editor packages are accepted in production-track Phase 3; direct x86-64/ARM64 Linux machine-code backend `--backend=native` with deterministic ELF64 objects, `--emit=obj|asm`, system `ld` linking without a C compiler, and stage0→stage1 native bootstrap build are accepted, as are direct verified-bytecode→LLVM IR lowering for `--emit=llvm`/`--backend=llvm` with opt-in clang/llc/LTO toolchain use, cross-package/module package LTO, C PGO `--pgo-generate`/`--pgo-use`, and `--lto`; the default C backend, stage0 source build, and stage2 bootstrap C compile still require a host C compiler) |
 
 Reserved words for remaining deferred features are not added; only the 51
 keywords in §01.5 are reserved (M4 appended `import` and `for`; production
@@ -329,14 +329,14 @@ arbitrary cross-function or irreducible CFG jumps remain outside the language.
 | `spec/concurrency.md` | threads, generic channel/mutex/atomic payloads, orderings/fences, select, scoped threads, stackful work-stealing async/M:N tasks/timers, unchecked wait/wake and raw-pointer lock-free nodes, Send/Share marker impls, thread-local state/allocators, trap-in-thread policy (§10) |
 | `spec/ffi.md` | `extern "C"` declarations/exports, values, pointers, references, slices, `str`/C strings, callbacks, ownership helpers, `@repr(c)`, headers, and safety (§11) |
 | `spec/runtime.md` | native pipeline, bytecode v9, optimizer, librt ABI, layout, debug info, timing, security/gates (§12) |
-| `spec/contracts.md` | contracts, runtime enforcement, verification obligations, solvers, waivers, cache, `aegir verify` (§13) |
+| `spec/contracts.md` | contracts, runtime enforcement, verification obligations, solvers, waivers, cache, `lore verify` (§13) |
 | `spec/modules.md` | modules/imports, resolver search order, prelude auto-import, module limits (§14) |
-| `spec/packages.md` | `lang.toml`, `lang.lock`, resolution/vendor/offline, package commands, build cache (§15) |
+| `spec/packages.md` | `lore.toml`, `lore.lock`, resolution/vendor/offline, package commands, build cache (§15) |
 | `spec/style.md` | canonical formatter style, spacing, line breaking, comment preservation (§16) |
-| `spec/tooling.md` | `aegir fmt`/`lint`/`doc`/`test`/`lsp`/`bench` contracts and JSON schemas (§17) |
+| `spec/tooling.md` | `lore fmt`/`lint`/`doc`/`test`/`lsp`/`bench` contracts and JSON schemas (§17) |
 | `spec/stdlib.md` | stdlib module layout, prelude/collection/text/math/io/os/testing APIs (§18) |
 | `spec/bootstrap.md` | M5 bootstrap subset, stage graph/pinning, fixpoint, dual stdlib, retirement criteria (§19) |
-| `spec/compatibility.md` | M5 stability tiers, deprecation cycle, `aegir fix`, removed syntax, compat corpus (§20) |
+| `spec/compatibility.md` | M5 stability tiers, deprecation cycle, `lore fix`, removed syntax, compat corpus (§20) |
 | `spec/diagnostics.md` | normative registry of `E####`, `R####`, and `W####` codes |
 | `spec/features.toml` | feature matrix and conformance test paths |
 | `spec/version.md` | version alignment and compatibility |
@@ -352,7 +352,7 @@ Section references use `§NN.M` for `spec/NN-*.md`-style files (new files use
 
 Each feature row in `spec/features.toml` names its spec sections, grammar
 productions, and conformance test paths under `tests/conformance/`.
-Conformance tests are self-describing `.agr` files using line-comment
+Conformance tests are self-describing `.lore` files using line-comment
 directives before the first non-comment token:
 
 ```text
@@ -372,7 +372,7 @@ files, deferred probes, and the simplicity/compile budgets in
 `spec/budgets.toml`.
 
 The conformance runner `tests/run-tests.sh` supports `--ref` (compare with the
-Python reference interpreter) and `--native` (build via `aegir build` and
+Python reference interpreter) and `--native` (build via `lore build` and
 compare dev VM, native binary, and expected outputs/stderr/exit codes). Trap
 tests may add `// expect-trap-location: <line>:<col> <func>` (repeatable,
 innermost first) and `// expect-trap-frames: <total>` directives; frame lines
@@ -380,7 +380,7 @@ are validated for syntax and deterministic path/function/line content.
 `make test` runs the full VM/reference/native parity suite, tool/CLI/LSP/package/
 cache tests (`tests/tools`, `tests/lsp`), stdlib DAG/doc checks, FFI interop
 tests (`tests/ffi`), golden IR/C snapshots (`tests/golden`), property tests
-(`tests/properties`), `aegir verify` annotation tests (`tests/verify`), the
+(`tests/properties`), `lore verify` annotation tests (`tests/verify`), the
 security regression suite (`tests/security`), the gdb line-mapping test
 (`tests/debug`), example tests, and docs checks. `make unit`, `make fuzz`,
 `make tsan-test`, `make security`, `make verify`, `make gate`/`make ci-local`,
@@ -390,6 +390,6 @@ host unit tests, libFuzzer targets, ThreadSanitizer concurrency,
 adversarial/security checks, contract verification, compatibility/migration
 checks, deterministic agent-workflow checks, the clean-copy onboarding
 walkthrough, the self-hosting subset fixpoint/parity lane, the mirrored CI gate
-sequence, and Aegir/C/Rust runtime + compile-time budgets respectively. M5
+sequence, and Lore/C/Rust runtime + compile-time budgets respectively. M5
 makes `make gate` the single documented definition-of-done command mirrored in
 README, CONTRIBUTING, CI, and `scripts/ci-local.sh`.

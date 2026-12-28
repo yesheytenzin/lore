@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build and audit the Lean 4 verified Aegir core.
+# Build and audit the Lean 4 verified Lore core.
 set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
@@ -19,7 +19,7 @@ if ! command -v "$LAKE" >/dev/null 2>&1; then
 fi
 
 # Reject proof escapes in the source before building.
-if grep -RInE '(^|[^[:alnum:]_])(sorry|admit|axiom)([^[:alnum:]_]|$)' Aegir Aegir.lean; then
+if grep -RInE '(^|[^[:alnum:]_])(sorry|admit|axiom)([^[:alnum:]_]|$)' Lore Lore.lean; then
     echo "lean-check: forbidden proof escape (sorry/admit/axiom) in Lean sources" >&2
     exit 1
 fi
@@ -30,7 +30,7 @@ out=$("$LAKE" build 2>&1) || {
 }
 printf '%s\n' "$out"
 
-audit=$("$LAKE" env lean Aegir/Audit.lean 2>&1) || {
+audit=$("$LAKE" env lean Lore/Audit.lean 2>&1) || {
     printf '%s\n' "$audit"
     exit 1
 }
@@ -68,7 +68,7 @@ for theorem_name in \
     Wave2Optimize.licm_hoist_sound \
     Wave2Optimize.sroa_sound \
     Wave2Optimize.verify_cert_sound; do
-    if ! printf '%s\n' "$audit" | grep -q "'Aegir.$theorem_name'"; then
+    if ! printf '%s\n' "$audit" | grep -q "'Lore.$theorem_name'"; then
         echo "lean-check: missing axiom audit for $theorem_name" >&2
         exit 1
     fi

@@ -1,4 +1,4 @@
-/* Ordered key-value store: B-tree index plus write-ahead log. See bench.agr. */
+/* Ordered key-value store: B-tree index plus write-ahead log. See bench.lore. */
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>

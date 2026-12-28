@@ -1,9 +1,9 @@
-# Aegir — Packages, Separate Compilation, and Build Cache
+# Lore — Packages, Separate Compilation, and Build Cache
 
 The package layer is optional and deterministic for projects that want
 multiple files, dependencies, a lockfile, per-package build artifacts, and a
 content-addressed native build cache. Single-file programs require no manifest
-(`aegir run foo.agr` works unchanged). The package layer never runs arbitrary
+(`lore run foo.lore` works unchanged). The package layer never runs arbitrary
 build scripts. Path dependencies are local; git and registry dependencies are
 fetched only into an explicit cache/vendor tree and verified by checksum and
 optional Ed25519 signature. Registry fetches use HTTPS with system TLS
@@ -12,9 +12,9 @@ bounded redirects restricted to HTTPS, and content-integrity checks on cached
 index/source metadata. Arbitrary or declarative build scripts/hooks are
 forbidden.
 
-## §15.1 Manifest (`lang.toml`)
+## §15.1 Manifest (`lore.toml`)
 
-A package is a directory containing `lang.toml`. The manifest is a strict,
+A package is a directory containing `lore.toml`. The manifest is a strict,
 line-oriented TOML subset (not a general TOML parser) with a 1 MiB size limit,
 1023-byte line limit, NUL-byte rejection, `#` comments (outside strings), and
 double-quoted strings supporting `\n`, `\t`, `\\`, `\"`.
@@ -26,11 +26,11 @@ Accepted top-level keys:
 | `name` | string | required; lowercase `[a-z][a-z0-9_]*`, < 64 bytes |
 | `version` | string | `MAJOR.MINOR.PATCH[-suffix]`; defaults to `0.0.0` if omitted |
 | `description` | string | optional free text (< 512 bytes) |
-| `entry` | string | optional `.agr` path relative to package root; default tries `src/main.agr`, then `main.agr` |
+| `entry` | string | optional `.lore` path relative to package root; default tries `src/main.lore`, then `main.lore` |
 | `compiler` | string | optional constraint: `>=`, `>`, `<=`, `<`, `=`, or `^` followed by `MAJOR.MINOR.PATCH`; checked against the compiler version (failure is `E0346`) |
-| `registry_key` | string | optional path to a PEM Ed25519 public key (relative to the package root) used to verify signed registry index entries; `$AEGIR_REGISTRY_KEY` overrides it |
+| `registry_key` | string | optional path to a PEM Ed25519 public key (relative to the package root) used to verify signed registry index entries; `$LORE_REGISTRY_KEY` overrides it |
 | `features` | string array | optional feature names (<= 64, each < 64 bytes, valid package-name syntax) |
-| `build` | — | forbidden: "build scripts are not allowed in Aegir manifests" (`E0345`); so are `build_script`/`build-script`/`buildscript`, `scripts`, `hooks`, `preinstall`, `postinstall`, and any `[build]`/`[scripts]`/`[hooks]` table |
+| `build` | — | forbidden: "build scripts are not allowed in Lore manifests" (`E0345`); so are `build_script`/`build-script`/`buildscript`, `scripts`, `hooks`, `preinstall`, `postinstall`, and any `[build]`/`[scripts]`/`[hooks]` table |
 
 Tables:
 
@@ -53,18 +53,18 @@ Tables:
 * `[features]` (and/or the top-level `features` array) declares feature
   names. Feature rows have `name = []` and add the name to the declared set.
   Requesting an undeclared feature with `--features` is `E0346`.
-* **Build-script policy (normative):** Aegir packages never execute
+* **Build-script policy (normative):** Lore packages never execute
   package-provided code during resolution, fetching, extraction, compilation,
   or auditing. There is no declarative or sandboxed build hook in manifest
   version 1: any `build`/`build_script`/`scripts`/`hooks` key on a root or
   dependency manifest, or any `[build]`/`[scripts]`/`[hooks]` table in a
   manifest or dependency archive, is rejected with `E0345` before any fetch
   or execution. Build/link inputs remain explicit CLI `--link` objects or
-  `lang.toml` source/dependency metadata only; package code is ordinary
-  compiled `.agr` source governed by the language model.
+  `lore.toml` source/dependency metadata only; package code is ordinary
+  compiled `.lore` source governed by the language model.
 
 Unknown tables/keys are `E0345` with a Levenshtein suggestion when a close
-known key exists (distance < 3). Missing `name`, missing `lang.toml`, bad
+known key exists (distance < 3). Missing `name`, missing `lore.toml`, bad
 syntax, duplicate keys/deps, invalid names/versions/constraints, oversized
 manifests/lines, and NUL bytes are all `E0345` ("invalid package manifest").
 The manifest parser never executes code and never follows symlinks while
@@ -115,11 +115,11 @@ unsatisfiable constraints are `E0346`.
   Redirects must remain HTTPS (cross-protocol redirect fails); response
   archives are bounded to 64 MiB. `file://` fixtures bypass network transfer.
 * **TLS verification:** system CA trust is used by default; setting
-  `$AEGIR_REGISTRY_CA_FILE` to a regular non-symlink file adds
+  `$LORE_REGISTRY_CA_FILE` to a regular non-symlink file adds
   `--cacert <file>` so private/local CAs can be pinned without disabling
   verification.
-* **Bearer authentication:** `$AEGIR_REGISTRY_TOKEN` (non-empty) or
-  `$AEGIR_REGISTRY_TOKEN_FILE` (bounded <=4096-byte regular non-symlink file;
+* **Bearer authentication:** `$LORE_REGISTRY_TOKEN` (non-empty) or
+  `$LORE_REGISTRY_TOKEN_FILE` (bounded <=4096-byte regular non-symlink file;
   one trailing CR/LF stripped) supplies a printable-ASCII token (0x21..0x7E,
   no whitespace/control/newlines). It is sent only over HTTPS as
   `Authorization: Bearer <token>` via a transient mode-0600 `curl --config`
@@ -129,15 +129,15 @@ unsatisfiable constraints are `E0346`.
 * **Index/archive cache:** registry files and indexes are cached under
   `<root>/build/deps/registry/<urlhash>/`; fetched cache files have a
   `.sha256` sidecar verified on reuse. A corrupted/missing-sidecar cache entry
-  is refetched online and is a hard `E0346` offline. `aegir update` (online),
-  `aegir fetch` (online), and `aegir vendor` (online) refresh the index/cache;
+  is refetched online and is a hard `E0346` offline. `lore update` (online),
+  `lore fetch` (online), and `lore vendor` (online) refresh the index/cache;
   ordinary builds use verified cached metadata deterministically. Extracted
   registry sources are checked against the locked tree `hash` before offline
   use (`E0346` on tamper).
 * **Failure/rollback:** fetch writes use unique temporary files created with
   `mkstemp`, verify regular-file/size bounds, and install atomically by
   rename; failed downloads/checksum/signature/extraction leave prior cached
-  files and `lang.lock` unchanged. A failed `aegir update`/`fetch` never
+  files and `lore.lock` unchanged. A failed `lore update`/`fetch` never
   rewrites the lockfile; a failed checksum/signature deletes the rejected
   archive and returns `E0346`.
 
@@ -161,56 +161,56 @@ unsatisfiable constraints are `E0346`.
   `registry`), source locator (`path`, `git` URL, or `registry` URL), git
   pinned `rev` or archive `checksum`/optional `signature`, `hash` = SHA-256
   tree hash of all package files (relative paths sorted, excluding `build`,
-  `vendor`, `.git`, `lang.lock`, and symlinks), `interface` = SHA-256 of the
+  `vendor`, `.git`, `lore.lock`, and symlinks), `interface` = SHA-256 of the
   package interface descriptor (§15.5), and requested features.
-* `lang.lock` is generated deterministically with a header comment,
+* `lore.lock` is generated deterministically with a header comment,
   `version = 1`, and sorted `[[package]]` entries carrying those fields.
-  Path-dependency entries preserve the original field set. If `lang.lock`
-  exists and differs from the resolved lock text, `aegir build` / `aegir run` /
-  `aegir check` and package commands fail with `E0346` ("lang.lock is out of
-  date (run 'aegir update' or 'aegir add')"). `--locked` additionally requires
+  Path-dependency entries preserve the original field set. If `lore.lock`
+  exists and differs from the resolved lock text, `lore build` / `lore run` /
+  `lore check` and package commands fail with `E0346` ("lore.lock is out of
+  date (run 'lore update' or 'lore add')"). `--locked` additionally requires
   the lockfile to exist and match; a missing lockfile is `E0346`
-  ("lang.lock is missing (--locked)"). `aegir update` (and `aegir add`/`remove`/
+  ("lore.lock is missing (--locked)"). `lore update` (and `lore add`/`remove`/
   `fetch`/`vendor`) regenerate the lock.
-* `aegir vendor` copies each resolved dependency tree into `vendor/<name>`
+* `lore vendor` copies each resolved dependency tree into `vendor/<name>`
   (excluding `build`, `vendor`, `.git`), refuses symlinks (`E0346`), writes
-  `vendor/checksums.txt` (`name hash` lines) and regenerates `lang.lock`.
-  `aegir vendor --check` verifies every `vendor/<name>` tree hash against the
+  `vendor/checksums.txt` (`name hash` lines) and regenerates `lore.lock`.
+  `lore vendor --check` verifies every `vendor/<name>` tree hash against the
   resolved hash; missing or mismatched trees are `E0346`. With `--offline`,
   resolution prefers `vendor/<name>` when it contains a manifest; remote
   sources require a matching lockfile entry. Any vendored dependency present
   during build/run has its tree hash verified against the locked hash and
   fails with `E0346` if tampered with.
-* `aegir fetch` resolves all dependency sources (performing git/registry
+* `lore fetch` resolves all dependency sources (performing git/registry
   fetches and online index refresh unless `--offline`) and writes/validates
   the lockfile (`--locked` errors on drift/missing lock). Registry archives
   are verified against the index `sha256`; when a `registry_key`/
-  `$AEGIR_REGISTRY_KEY` is configured, an Ed25519 signature is required and
+  `$LORE_REGISTRY_KEY` is configured, an Ed25519 signature is required and
   verified with `openssl pkeyutl -verify -pubin -rawin` (hex signature over
   archive bytes). Checksum/signature failures are `E0346`. Offline registry
   resolution uses `vendor/<name>` or the cached extracted source and verifies
-  its tree hash against the lock entry (`E0346` on mismatch). `aegir update`
-  refreshes registries online and rewrites `lang.lock` atomically only after
+  its tree hash against the lock entry (`E0346` on mismatch). `lore update`
+  refreshes registries online and rewrites `lore.lock` atomically only after
   successful resolution; failed updates leave the existing lock intact.
-* `aegir audit [--json] [--offline]` verifies that `lang.lock` exists and
+* `lore audit [--json] [--offline]` verifies that `lore.lock` exists and
   matches resolution, verifies every locked package's interface/source hashes
   and, when `vendor/` exists, verifies `vendor/checksums.txt`, every vendored
   tree hash, and rejects symlinks anywhere in the vendor tree. Success JSON is
   `{"schema_version":1,"ok":true,"checked":N,"lock":true,"vendor":bool}`;
   errors use the standard package JSON error object and `E0346`.
-* `aegir tree [--json] [--offline]` prints the deterministic dependency tree or
+* `lore tree [--json] [--offline]` prints the deterministic dependency tree or
   a JSON object `{"schema_version":1,"root":{...},"packages":[...]}`.
-* Package commands: `aegir add <name> --path <dir> [--features a,b]`,
-  `aegir remove <name>`, `aegir update [--json] [--offline] [--locked]`,
-  `aegir fetch [--json] [--offline] [--locked]`,
-  `aegir vendor [--json] [--check] [--offline]`,
-  `aegir audit [--json] [--offline]`. Errors use `E0345` (manifest) or `E0346`
+* Package commands: `lore add <name> --path <dir> [--features a,b]`,
+  `lore remove <name>`, `lore update [--json] [--offline] [--locked]`,
+  `lore fetch [--json] [--offline] [--locked]`,
+  `lore vendor [--json] [--check] [--offline]`,
+  `lore audit [--json] [--offline]`. Errors use `E0345` (manifest) or `E0346`
   (resolution/lock/vendor/fetch/checksum/signature/feature/compiler-constraint)
   and support `--json` (`{"schema_version":1,"ok":false,"errors":[{"code":...,
   "message":...}]}`). Success JSON objects include `schema_version`, `ok`,
   and command-specific counts/lists; human output is deterministic and
   written to stdout, errors to stderr (human) or stdout (`--json`).
-* `aegir run`/`build`/`check` accept `--locked`, `--offline`,
+* `lore run`/`build`/`check` accept `--locked`, `--offline`,
   `--features <csv>`, and (for build/run) `--no-cache`, `-j N`. Without a
   manifest and with an input file, single-file mode is used with zero setup.
 
@@ -233,7 +233,7 @@ rebuilds, and parallel package scheduling.
 
 ## §15.4 Content-addressed build cache
 
-`aegir build` and `aegir run --release` use a content-addressed executable cache
+`lore build` and `lore run --release` use a content-addressed executable cache
 when building a package (except `--emit=c|ir|header|proof|cfg`, `--no-cache`, and
 output paths under `build/verify`). Single-file (non-package) native builds
 use the separate object cache in `spec/tooling.md` §17.11:
@@ -247,13 +247,13 @@ use the separate object cache in `spec/tooling.md` §17.11:
   check-elision flag, trap-frames flag, config (`release`/`debug`), sorted
   requested features CSV, entry file path below the package root, root package
   tree hash (all non-symlink files
-  excluding `build`, `vendor`, `.git`, `lang.lock`), dependency-interface hash
+  excluding `build`, `vendor`, `.git`, `lore.lock`), dependency-interface hash
   (sorted `name=interface` pairs), and lockfile hash. Every correctness-affecting input (compiler/CC/runtime
   header/IR/ABI/target/options/source tree/deps/lock/features) is included;
   builds with `--link` inputs, and builds of an entry file outside the package
   root, bypass the executable cache because those files are not in the key.
 * **Location:** `<package-root>/build/<config>/cache/` by default, overridden
-  by `$LANG_CACHE`. Files are `<key>.bin` (verified executable) and
+  by `$LORE_CACHE`. Files are `<key>.bin` (verified executable) and
   `<key>.meta` (`schema`, `key`, `sha256`). Reads and writes use `O_NOFOLLOW`
   regular-file checks with bounded metadata/binary sizes and a temporary file
   + atomic `rename`; the compiler only treats a cache hit as valid after
@@ -280,7 +280,7 @@ use the separate object cache in `spec/tooling.md` §17.11:
 * **Stable interface descriptor:** every package (root and dependencies) has a
   deterministic text descriptor
   `<root>/build/<config>/artifacts/interfaces/<interface_hash>.iface`
-  (schema `aegir-interface 1`) containing package name/version, ABI hash,
+  (schema `lore-interface 1`) containing package name/version, ABI hash,
   layout hash, target (`lp64`), IR version, and sorted exports of `pub`
   declarations only (non-`pub` structs/enums/functions/constants/globals/
   traits/impls are module-private and excluded): structs/enums with
@@ -341,7 +341,7 @@ use the separate object cache in `spec/tooling.md` §17.11:
 
 ## §15.6 Compiler version constraint compatibility
 
-`lang.toml` `compiler = ">=0.6.0"` constraints are enforced during package
+`lore.toml` `compiler = ">=0.6.0"` constraints are enforced during package
 preparation: a compatible compiler proceeds and an incompatible one exits with
 `E0346` naming the compiler version and constraint. The compatibility corpus
 (`tests/compat/run_compat_tests.sh`) tests both acceptance and rejection; M5
@@ -361,7 +361,7 @@ policy is in `spec/compatibility.md` §20.
   characters, require HTTPS for registry and restrict HTTPS redirects
   (`--proto =https --proto-redir =https --max-redirs 5 --tlsv1.2
   --max-time 60 --max-filesize 67108864`), support optional pinned CA
-  verification (`$AEGIR_REGISTRY_CA_FILE`), optional bearer auth from env/
+  verification (`$LORE_REGISTRY_CA_FILE`), optional bearer auth from env/
   bounded non-symlink token file via mode-0600 `curl --config` (never argv/
   logs), and bound response/archive sizes (64 MiB). `curl`/file fetch temp
   files use `mkstemp` + regular-file checks + atomic rename. Local `file://`

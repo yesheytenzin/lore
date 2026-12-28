@@ -1,4 +1,4 @@
-/* SQL-like query engine over an in-memory shop database. See bench.agr. */
+/* SQL-like query engine over an in-memory shop database. See bench.lore. */
 #include <inttypes.h>
 #include <setjmp.h>
 #include <stdarg.h>

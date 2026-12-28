@@ -1,4 +1,4 @@
-// Ordered key-value store: B-tree index plus write-ahead log. See bench.agr.
+// Ordered key-value store: B-tree index plus write-ahead log. See bench.lore.
 
 const MAX_KEYS: usize = 31;
 const FANOUT: usize = 32;

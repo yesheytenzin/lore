@@ -6,20 +6,20 @@ labels: bug
 
 ## Environment
 
-- Aegir version (`aegir version --json`):
+- Lore version (`lore version --json`):
 - OS/architecture:
 - Commit/checkout:
 
 ## Minimal reproducer
 
-```agr
-// smallest .agr file or command that reproduces the issue
+```lore
+// smallest .lore file or command that reproduces the issue
 ```
 
 Command line:
 
 ```sh
-aegir ...
+lore ...
 ```
 
 ## Expected behavior

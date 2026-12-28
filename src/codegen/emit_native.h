@@ -1,5 +1,5 @@
-#ifndef AEGIR_CODEGEN_EMIT_NATIVE_H
-#define AEGIR_CODEGEN_EMIT_NATIVE_H
+#ifndef LORE_CODEGEN_EMIT_NATIVE_H
+#define LORE_CODEGEN_EMIT_NATIVE_H
 
 #include <stdbool.h>
 #include <stddef.h>

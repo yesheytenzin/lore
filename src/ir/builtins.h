@@ -1,5 +1,5 @@
-#ifndef AEGIR_IR_BUILTINS_H
-#define AEGIR_IR_BUILTINS_H
+#ifndef LORE_IR_BUILTINS_H
+#define LORE_IR_BUILTINS_H
 
 #include <stdbool.h>
 #include <stdint.h>

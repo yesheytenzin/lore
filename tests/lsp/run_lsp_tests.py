@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/aegir").resolve())
+LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/lore").resolve())
 PASS = 0
 FAIL = 0
 
@@ -28,7 +28,7 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 class Client:
     def __init__(self, lang: str, logpath: str):
         env = os.environ.copy()
-        env["LANG_LSP_LOG"] = logpath
+        env["LORE_LSP_LOG"] = logpath
         self.proc = subprocess.Popen(
             [lang, "lsp", "--stdio"], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
@@ -118,7 +118,7 @@ def utf16_col(text: str, byte_col_0: int) -> int:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="aegir-lsp-") as tdname:
+    with tempfile.TemporaryDirectory(prefix="lore-lsp-") as tdname:
         td = pathlib.Path(tdname)
         log_path = td / "lsp.log"
         c = Client(LANG, str(log_path))
@@ -135,7 +135,7 @@ def main() -> int:
         c.notify("initialized", {})
 
         # 2. didOpen valid document -> empty publishDiagnostics.
-        valid_uri = f"file://{td}/valid.agr"
+        valid_uri = f"file://{td}/valid.lore"
         valid_text = (
             "i32 add(i32 x, i32 y) {\n"
             "    return x + y;\n"
@@ -150,7 +150,7 @@ def main() -> int:
             "}\n"
         )
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": valid_uri, "languageId": "aegir", "version": 1,
+            "uri": valid_uri, "languageId": "lore", "version": 1,
             "text": valid_text,
         }})
         note = c.wait_notification("textDocument/publishDiagnostics")
@@ -159,7 +159,7 @@ def main() -> int:
 
         # 2b. A library file needs no main; other errors are still reported,
         # and `//` lines above a declaration are its hover documentation.
-        lib_uri = f"file://{td}/library.agr"
+        lib_uri = f"file://{td}/library.lore"
         lib_text = (
             "// Doubles a number.\n"
             "pub i32 twice(i32 x) { return x + x; }\n"
@@ -171,7 +171,7 @@ def main() -> int:
             ("library-bad-main", "void main() {}\n", ["E0315"]),
         ):
             c.notify("textDocument/didOpen", {"textDocument": {
-                "uri": lib_uri, "languageId": "aegir", "version": 1,
+                "uri": lib_uri, "languageId": "lore", "version": 1,
                 "text": text,
             }})
             note = c.wait_notification("textDocument/publishDiagnostics",
@@ -255,7 +255,7 @@ def main() -> int:
         check("workspace-symbols", "add" in wnames, repr(wnames))
 
         # 4b. float types/literals hover and completion.
-        float_uri = f"file://{td}/float.agr"
+        float_uri = f"file://{td}/float.lore"
         float_text = (
             "i32 main() {\n"
             "    f32 v = 1.5e2;\n"
@@ -264,7 +264,7 @@ def main() -> int:
             "}\n"
         )
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": float_uri, "languageId": "aegir", "version": 1,
+            "uri": float_uri, "languageId": "lore", "version": 1,
             "text": float_text,
         }})
         fnote = c.wait_notification(
@@ -295,9 +295,9 @@ def main() -> int:
 
         # 5. formatting: unformatted -> edit; formatted -> []; parse error -> [].
         unfmt = "i32 main(){i32 x=1;return x;}\n"
-        fmt_uri = f"file://{td}/fmt.agr"
+        fmt_uri = f"file://{td}/fmt.lore"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": fmt_uri, "languageId": "aegir", "version": 1, "text": unfmt}})
+            "uri": fmt_uri, "languageId": "lore", "version": 1, "text": unfmt}})
         c.wait_notification("textDocument/publishDiagnostics")
         r = c.request("textDocument/formatting", {
             "textDocument": {"uri": fmt_uri},
@@ -327,27 +327,27 @@ def main() -> int:
             "options": {"tabSize": 4, "insertSpaces": True}})
         check("formatting-idempotent-empty", r.get("result") == [], repr(r))
         badfmt = "i32 main() { i32 x = ; }\n"
-        bf_uri = f"file://{td}/badfmt.agr"
+        bf_uri = f"file://{td}/badfmt.lore"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": bf_uri, "languageId": "aegir", "version": 1, "text": badfmt}})
+            "uri": bf_uri, "languageId": "lore", "version": 1, "text": badfmt}})
         c.wait_notification("textDocument/publishDiagnostics")
         r = c.request("textDocument/formatting", {
             "textDocument": {"uri": bf_uri},
             "options": {"tabSize": 4, "insertSpaces": True}})
         check("formatting-parse-error-empty", r.get("result") == [], repr(r))
 
-        # 5b. formatting honors the nearest lang.fmt.toml and ignores invalid
+        # 5b. formatting honors the nearest lore.fmt.toml and ignores invalid
         #     configs (returns no edits instead of crashing).
         cfgdir = td / "fmtcfg"
         cfgdir.mkdir()
-        cfg_file = cfgdir / "lang.fmt.toml"
+        cfg_file = cfgdir / "lore.fmt.toml"
         cfg_file.write_text("schema = 1\nline_width = 40\n", encoding="utf-8")
         wide_src = (
             "i32 main(){i32 very_long_name=111111+222222+333333+444444"
             "+555555+666666;return very_long_name;}\n")
-        wide_uri = f"file://{cfgdir}/wide.agr"
+        wide_uri = f"file://{cfgdir}/wide.lore"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": wide_uri, "languageId": "aegir", "version": 1,
+            "uri": wide_uri, "languageId": "lore", "version": 1,
             "text": wide_src}})
         c.wait_notification("textDocument/publishDiagnostics",
                             lambda m: m["params"]["uri"] == wide_uri)
@@ -375,11 +375,11 @@ def main() -> int:
               f"edits={edits!r} formatted={formatted_cfg!r}")
         badcfgdir = td / "fmtbadcfg"
         badcfgdir.mkdir()
-        (badcfgdir / "lang.fmt.toml").write_text(
+        (badcfgdir / "lore.fmt.toml").write_text(
             "schema = 2\n", encoding="utf-8")
-        badcfg_uri = f"file://{badcfgdir}/badcfg.agr"
+        badcfg_uri = f"file://{badcfgdir}/badcfg.lore"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": badcfg_uri, "languageId": "aegir", "version": 1,
+            "uri": badcfg_uri, "languageId": "lore", "version": 1,
             "text": unfmt}})
         c.wait_notification("textDocument/publishDiagnostics",
                             lambda m: m["params"]["uri"] == badcfg_uri)
@@ -389,7 +389,7 @@ def main() -> int:
         check("formatting-invalid-config-empty", r.get("result") == [], repr(r))
 
         # 5c. Recursive aggregates: clean diagnostics, hover, completion.
-        rec_uri = f"file://{td}/recursive.agr"
+        rec_uri = f"file://{td}/recursive.lore"
         rec_text = (
             "struct Node {\n"
             "    i32 v;\n"
@@ -403,7 +403,7 @@ def main() -> int:
             "}\n"
         )
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": rec_uri, "languageId": "aegir", "version": 1,
+            "uri": rec_uri, "languageId": "lore", "version": 1,
             "text": rec_text,
         }})
         rec_note = c.wait_notification(
@@ -428,14 +428,14 @@ def main() -> int:
               {"Node", "Option"}.issubset(rlabels),
               f"labels={sorted(rlabels)[:20]}")
 
-        # 6. diagnostics parity with aegir check --json on invalid source and
+        # 6. diagnostics parity with lore check --json on invalid source and
         #    UTF-16 positions with an astral character earlier on the line.
         bad_text = 'i32 main() { str s = "😀"; i32 x = true; return 0; }\n'
-        bad_path = td / "bad.agr"
+        bad_path = td / "bad.lore"
         bad_path.write_text(bad_text, encoding="utf-8")
         bad_uri = f"file://{bad_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": bad_uri, "languageId": "aegir", "version": 1,
+            "uri": bad_uri, "languageId": "lore", "version": 1,
             "text": bad_text,
         }})
         note = c.wait_notification("textDocument/publishDiagnostics",
@@ -479,9 +479,9 @@ def main() -> int:
 
         # 8. codeAction exposes structured lint fix (redundant cast).
         lint_text = "i32 main() {\n    i32 x = 3;\n    i32 y = x as i32;\n    return y;\n}\n"
-        lint_uri = f"file://{td}/lint.agr"
+        lint_uri = f"file://{td}/lint.lore"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": lint_uri, "languageId": "aegir", "version": 1,
+            "uri": lint_uri, "languageId": "lore", "version": 1,
             "text": lint_text}})
         c.wait_notification("textDocument/publishDiagnostics",
                             lambda m: m["params"]["uri"] == lint_uri)
@@ -556,11 +556,11 @@ i32 main() {
     return 0;
 }
 """
-        new_path = td / "new_syntax.agr"
+        new_path = td / "new_syntax.lore"
         new_path.write_text(new_text, encoding="utf-8")
         new_uri = f"file://{new_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": new_uri, "languageId": "aegir", "version": 1,
+            "uri": new_uri, "languageId": "lore", "version": 1,
             "text": new_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == new_uri)
@@ -642,11 +642,11 @@ i32 main() {
             "    return v;\n"
             "}\n"
         )
-        const_path = td / "consts.agr"
+        const_path = td / "consts.lore"
         const_path.write_text(const_text, encoding="utf-8")
         const_uri = f"file://{const_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": const_uri, "languageId": "aegir", "version": 1,
+            "uri": const_uri, "languageId": "lore", "version": 1,
             "text": const_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == const_uri)
@@ -705,11 +705,11 @@ i32 main() {
             "    return 0;\n"
             "}\n"
         )
-        str_path = td / "strings.agr"
+        str_path = td / "strings.lore"
         str_path.write_text(str_text, encoding="utf-8")
         str_uri = f"file://{str_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": str_uri, "languageId": "aegir", "version": 1,
+            "uri": str_uri, "languageId": "lore", "version": 1,
             "text": str_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == str_uri)
@@ -742,11 +742,11 @@ i32 main() {
             "    return v;\n"
             "}\n"
         )
-        bconst_path = td / "blockconsts.agr"
+        bconst_path = td / "blockconsts.lore"
         bconst_path.write_text(bconst_text, encoding="utf-8")
         bconst_uri = f"file://{bconst_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": bconst_uri, "languageId": "aegir", "version": 1,
+            "uri": bconst_uri, "languageId": "lore", "version": 1,
             "text": bconst_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == bconst_uri)
@@ -808,11 +808,11 @@ i32 main() {
             "    return n;\n"
             "}\n"
         )
-        loop_path = td / "loop_forms.agr"
+        loop_path = td / "loop_forms.lore"
         loop_path.write_text(loop_text, encoding="utf-8")
         loop_uri = f"file://{loop_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": loop_uri, "languageId": "aegir", "version": 1,
+            "uri": loop_uri, "languageId": "lore", "version": 1,
             "text": loop_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == loop_uri)
@@ -871,11 +871,11 @@ i32 main() {
             "    return n;\n"
             "}\n"
         )
-        goto_path = td / "goto_labels.agr"
+        goto_path = td / "goto_labels.lore"
         goto_path.write_text(goto_text, encoding="utf-8")
         goto_uri = f"file://{goto_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": goto_uri, "languageId": "aegir", "version": 1,
+            "uri": goto_uri, "languageId": "lore", "version": 1,
             "text": goto_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == goto_uri)
@@ -929,11 +929,11 @@ i32 main() {
             "}\n"
             "i32 main() { print_i32(f(4)); print_nl(); return 0; }\n"
         )
-        defer_path = td / "defer_for.agr"
+        defer_path = td / "defer_for.lore"
         defer_path.write_text(defer_text, encoding="utf-8")
         defer_uri = f"file://{defer_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": defer_uri, "languageId": "aegir", "version": 1,
+            "uri": defer_uri, "languageId": "lore", "version": 1,
             "text": defer_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == defer_uri)
@@ -986,11 +986,11 @@ i32 main() {
             "    return x;\n"
             "}\n"
         )
-        match_path = td / "match_ext.agr"
+        match_path = td / "match_ext.lore"
         match_path.write_text(match_text, encoding="utf-8")
         match_uri = f"file://{match_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": match_uri, "languageId": "aegir", "version": 1,
+            "uri": match_uri, "languageId": "lore", "version": 1,
             "text": match_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == match_uri)
@@ -1053,11 +1053,11 @@ i32 main() {
             "    return 0;\n"
             "}\n"
         )
-        interp_path = td / "interp.agr"
+        interp_path = td / "interp.lore"
         interp_path.write_text(interp_text, encoding="utf-8")
         interp_uri = f"file://{interp_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": interp_uri, "languageId": "aegir", "version": 1,
+            "uri": interp_uri, "languageId": "lore", "version": 1,
             "text": interp_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == interp_uri)
@@ -1098,11 +1098,11 @@ i32 main() {
             "    return 0;\n"
             "}\n"
         )
-        badfmt_path = td / "badfmt.agr"
+        badfmt_path = td / "badfmt.lore"
         badfmt_path.write_text(badfmt_text, encoding="utf-8")
         badfmt_uri = f"file://{badfmt_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": badfmt_uri, "languageId": "aegir", "version": 1,
+            "uri": badfmt_uri, "languageId": "lore", "version": 1,
             "text": badfmt_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == badfmt_uri)
@@ -1123,11 +1123,11 @@ i32 main() {
             "    return bump(2);\n"
             "}\n"
         )
-        glob_path = td / "globals.agr"
+        glob_path = td / "globals.lore"
         glob_path.write_text(glob_text, encoding="utf-8")
         glob_uri = f"file://{glob_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": glob_uri, "languageId": "aegir", "version": 1,
+            "uri": glob_uri, "languageId": "lore", "version": 1,
             "text": glob_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == glob_uri)
@@ -1207,11 +1207,11 @@ i32 main() {
             "    return 0;\n"
             "}\n"
         )
-        ext_path = td / "extglobals.agr"
+        ext_path = td / "extglobals.lore"
         ext_path.write_text(ext_text, encoding="utf-8")
         ext_uri = f"file://{ext_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": ext_uri, "languageId": "aegir", "version": 1,
+            "uri": ext_uri, "languageId": "lore", "version": 1,
             "text": ext_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == ext_uri)
@@ -1253,11 +1253,11 @@ i32 main() {
             "    return 0;\n"
             "}\n"
         )
-        trait_path = td / "traits.agr"
+        trait_path = td / "traits.lore"
         trait_path.write_text(trait_text, encoding="utf-8")
         trait_uri = f"file://{trait_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": trait_uri, "languageId": "aegir", "version": 1,
+            "uri": trait_uri, "languageId": "lore", "version": 1,
             "text": trait_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == trait_uri)
@@ -1325,11 +1325,11 @@ i32 main() {
             "    return d.double();\n"
             "}\n"
         )
-        adv_path = td / "advanced_traits.agr"
+        adv_path = td / "advanced_traits.lore"
         adv_path.write_text(adv_text, encoding="utf-8")
         adv_uri = f"file://{adv_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": adv_uri, "languageId": "aegir", "version": 1,
+            "uri": adv_uri, "languageId": "lore", "version": 1,
             "text": adv_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == adv_uri)
@@ -1385,11 +1385,11 @@ i32 main() {
             "    return total;\n"
             "}\n"
         )
-        sp_path = td / "slices_pointers.agr"
+        sp_path = td / "slices_pointers.lore"
         sp_path.write_text(sp_text, encoding="utf-8")
         sp_uri = f"file://{sp_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": sp_uri, "languageId": "aegir", "version": 1,
+            "uri": sp_uri, "languageId": "lore", "version": 1,
             "text": sp_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == sp_uri)
@@ -1448,11 +1448,11 @@ i32 main() {
             "    return 0;\n"
             "}\n"
         )
-        ref_path = td / "refstorage.agr"
+        ref_path = td / "refstorage.lore"
         ref_path.write_text(ref_text, encoding="utf-8")
         ref_uri = f"file://{ref_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": ref_uri, "languageId": "aegir", "version": 1,
+            "uri": ref_uri, "languageId": "lore", "version": 1,
             "text": ref_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == ref_uri)
@@ -1505,11 +1505,11 @@ i32 main() {
             "    return 0;\n"
             "}\n"
         )
-        err_path = td / "error_values.agr"
+        err_path = td / "error_values.lore"
         err_path.write_text(err_text, encoding="utf-8")
         err_uri = f"file://{err_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": err_uri, "languageId": "aegir", "version": 1,
+            "uri": err_uri, "languageId": "lore", "version": 1,
             "text": err_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == err_uri)
@@ -1587,11 +1587,11 @@ i32 main() {
             "    return 0;\n"
             "}\n"
         )
-        pub_path = td / "privacy.agr"
+        pub_path = td / "privacy.lore"
         pub_path.write_text(pub_text, encoding="utf-8")
         pub_uri = f"file://{pub_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": pub_uri, "languageId": "aegir", "version": 1,
+            "uri": pub_uri, "languageId": "lore", "version": 1,
             "text": pub_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == pub_uri)
@@ -1654,11 +1654,11 @@ i32 main() {
             "    return 0;\n"
             "}\n"
         )
-        conc_path = td / "conc.agr"
+        conc_path = td / "conc.lore"
         conc_path.write_text(conc_text, encoding="utf-8")
         conc_uri = f"file://{conc_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": conc_uri, "languageId": "aegir", "version": 1,
+            "uri": conc_uri, "languageId": "lore", "version": 1,
             "text": conc_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == conc_uri)
@@ -1707,11 +1707,11 @@ i32 main() {
             "    return 0;\n"
             "}\n"
         )
-        badord_path = td / "badord.agr"
+        badord_path = td / "badord.lore"
         badord_path.write_text(badord_text, encoding="utf-8")
         badord_uri = f"file://{badord_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": badord_uri, "languageId": "aegir", "version": 1,
+            "uri": badord_uri, "languageId": "lore", "version": 1,
             "text": badord_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == badord_uri)
@@ -1748,11 +1748,11 @@ i32 main() {
             "    }\n"
             "}\n"
         )
-        infer_path = td / "infer.agr"
+        infer_path = td / "infer.lore"
         infer_path.write_text(infer_text, encoding="utf-8")
         infer_uri = f"file://{infer_path}"
         c.notify("textDocument/didOpen", {"textDocument": {
-            "uri": infer_uri, "languageId": "aegir", "version": 1,
+            "uri": infer_uri, "languageId": "lore", "version": 1,
             "text": infer_text}})
         note = c.wait_notification("textDocument/publishDiagnostics",
                                    lambda m: m["params"]["uri"] == infer_uri)

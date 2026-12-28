@@ -1,29 +1,29 @@
-# Aegir standard library (`stdlib/`)
+# Lore standard library (`stdlib/`)
 
-The standard library is written in Aegir and compiled by the same compiler as
+The standard library is written in Lore and compiled by the same compiler as
 user code (only documented runtime primitives live in `src/runtime/`). Every
-public item carries a doc comment validated by `aegir doc --check`, and the
+public item carries a doc comment validated by `lore doc --check`, and the
 module graph is acyclic and checked in CI (`tools/docs/check_stdlib_dag.py`).
 
 ## Modules and stability
 
 | Module | File | Stability | Responsibility |
 |---|---|---|---|
-| `prelude` (auto-imported) | `prelude.agr` | stable | `Option<T>`, `Result<T, E>`, unwrap/predicate helpers |
-| `core` | `core/mod.agr` | stable | numeric min/max/clamp/abs, checked conversions |
-| `collections::vec` | `collections/vec.agr` | stable | growable `Vec<T>` over explicit slot buffers; `&v[..]`/`&v[lo..hi]` give checked slice views for sliceable element types |
-| `collections::map` | `collections/map.agr` | stable | insertion-ordered hash `Map<K, V>` with linear fallback for small maps |
-| `collections::set` | `collections/set.agr` | stable | `Set<T>` over explicit slot buffers |
-| `collections::lockfree` | `collections/lockfree.agr` | stable | unchecked-gated raw-pointer Treiber stack and Michael-Scott queue |
-| `collections::arena` | `collections/arena.agr` | stable | growable RAII region allocator `Arena` for `i64` slots |
-| `collections::heap` | `collections/heap.agr` | stable | generic binary min-heap `BinaryHeap<T>` over `Ordered` values |
-| `text::string` | `text/string.agr` | stable | byte-string prefix/search/trim/format/parse and slice/byte-to-text conversion helpers |
-| `text::stringbuf` | `text/stringbuf.agr` | stable | `StringBuf` balanced-chunk text builder and `Vec[u8]` byte-to-text helper |
-| `io` | `io/mod.agr` | stable | stdout/stderr line helpers |
-| `math` | `math/mod.agr` | stable | unsigned gcd/lcm/isqrt, float sqrt/exp/ln/pow/sin/cos/floor/ceil, clamp, seedable LCG `Rng` |
-| `os` | `os/mod.agr` | stable | platform constants, channel/mutex/atomic wrappers |
-| `testing` | `testing/mod.agr` | stable | assertion helpers (explicit import) |
-| `sync` | `sync.agr` | stable | RAII `MutexGuard` over `mutex` handles |
+| `prelude` (auto-imported) | `prelude.lore` | stable | `Option<T>`, `Result<T, E>`, unwrap/predicate helpers |
+| `core` | `core/mod.lore` | stable | numeric min/max/clamp/abs, checked conversions |
+| `collections::vec` | `collections/vec.lore` | stable | growable `Vec<T>` over explicit slot buffers; `&v[..]`/`&v[lo..hi]` give checked slice views for sliceable element types |
+| `collections::map` | `collections/map.lore` | stable | insertion-ordered hash `Map<K, V>` with linear fallback for small maps |
+| `collections::set` | `collections/set.lore` | stable | `Set<T>` over explicit slot buffers |
+| `collections::lockfree` | `collections/lockfree.lore` | stable | unchecked-gated raw-pointer Treiber stack and Michael-Scott queue |
+| `collections::arena` | `collections/arena.lore` | stable | growable RAII region allocator `Arena` for `i64` slots |
+| `collections::heap` | `collections/heap.lore` | stable | generic binary min-heap `BinaryHeap<T>` over `Ordered` values |
+| `text::string` | `text/string.lore` | stable | byte-string prefix/search/trim/format/parse and slice/byte-to-text conversion helpers |
+| `text::stringbuf` | `text/stringbuf.lore` | stable | `StringBuf` balanced-chunk text builder and `Vec[u8]` byte-to-text helper |
+| `io` | `io/mod.lore` | stable | stdout/stderr line helpers |
+| `math` | `math/mod.lore` | stable | unsigned gcd/lcm/isqrt, float sqrt/exp/ln/pow/sin/cos/floor/ceil, clamp, seedable LCG `Rng` |
+| `os` | `os/mod.lore` | stable | platform constants, channel/mutex/atomic wrappers |
+| `testing` | `testing/mod.lore` | stable | assertion helpers (explicit import) |
+| `sync` | `sync.lore` | stable | RAII `MutexGuard` over `mutex` handles |
 
 ## Dependency graph (enforced)
 
@@ -38,7 +38,7 @@ collections::heap -> collections::vec
 all other modules: no stdlib module imports
 ```
 
-`tools/docs/check_stdlib_dag.py` parses every `stdlib/**/*.agr` import and
+`tools/docs/check_stdlib_dag.py` parses every `stdlib/**/*.lore` import and
 fails if an edge is missing/extra, if a module imports a non-stdlib module,
 or if the graph has a cycle.
 
@@ -49,7 +49,7 @@ or if the graph has a cycle.
 - Public functions/types have doc comments with a summary, `@param` for each
   parameter, `@returns` for non-void results, `@panics` when a trap is
   possible, `@cost` when allocation or non-trivial work occurs, and an
-  `@example` fenced `agr` block that is compiled and run by `aegir test --docs`.
+  `@example` fenced `lore` block that is compiled and run by `lore test --docs`.
 - Allocation is explicit: `Vec`/`Map`/`Set` use runtime slot buffers and
   provide `*_free` functions; `str_concat` allocates tracked process-lifetime
   storage. No hidden allocation, locking, or global mutable state.
@@ -61,13 +61,13 @@ or if the graph has a cycle.
   (`collections::vec`, `collections::map`, `collections::set`, and
   `collections::arena`), with `stdlib-vec-free-001` recorded in
   `spec/unchecked-waivers.toml` and inline invariant annotations for
-  map/set/arena; `aegir audit` reports them and all other stdlib source avoids
+  map/set/arena; `lore audit` reports them and all other stdlib source avoids
   `unchecked`.
 
 ## Tests
 
-- Conformance: `tests/conformance/stdlib/<module>/*.agr` (including `string_bytes.agr` for the `u8` byte-to-text helpers)
-- Doc examples: `aegir test --docs`
+- Conformance: `tests/conformance/stdlib/<module>/*.lore` (including `string_bytes.lore` for the `u8` byte-to-text helpers)
+- Doc examples: `lore test --docs`
 - Hot-path benchmarks: `benchmarks/vec/`, `benchmarks/strings/`
-- `aegir verify` runs over stdlib contracts; `aegir lint` and `aegir fmt --check`
+- `lore verify` runs over stdlib contracts; `lore lint` and `lore fmt --check`
   are clean on all stdlib sources.

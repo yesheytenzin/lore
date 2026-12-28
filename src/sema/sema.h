@@ -1,5 +1,5 @@
-#ifndef AEGIR_SEMA_SEMA_H
-#define AEGIR_SEMA_SEMA_H
+#ifndef LORE_SEMA_SEMA_H
+#define LORE_SEMA_SEMA_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -130,7 +130,7 @@ extern const BuiltinSig SEMA_BUILTINS[BI_COUNT];
 bool sema_check(Program *prog, const SourceFile *src, Arena *arena, Diag *diag);
 
 /* Typecheck a library/module source that need not define `main` (used by
- * `aegir lint` and tooling). If a `main` exists it is still validated. */
+ * `lore lint` and tooling). If a `main` exists it is still validated. */
 bool sema_check_library(Program *prog, const SourceFile *src, Arena *arena,
                         Diag *diag);
 

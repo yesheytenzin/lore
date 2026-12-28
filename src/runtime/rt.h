@@ -1,5 +1,5 @@
-#ifndef AEGIR_RUNTIME_RT_H
-#define AEGIR_RUNTIME_RT_H
+#ifndef LORE_RUNTIME_RT_H
+#define LORE_RUNTIME_RT_H
 
 #include <math.h>
 #include <pthread.h>
@@ -11,14 +11,14 @@
 
 /* Public runtime ABI (versioned). Generated release programs and the
  * development VM both link this runtime. See docs/internals/abi.md. */
-#define AEGIR_RT_ABI_VERSION 7u
+#define LORE_RT_ABI_VERSION 7u
 
 #if defined(__GNUC__) || defined(__clang__)
-#define AEGIR_RT_NORETURN __attribute__((noreturn))
-#define AEGIR_RT_THREAD_LOCAL __thread
+#define LORE_RT_NORETURN __attribute__((noreturn))
+#define LORE_RT_THREAD_LOCAL __thread
 #else
-#define AEGIR_RT_NORETURN _Noreturn
-#define AEGIR_RT_THREAD_LOCAL _Thread_local
+#define LORE_RT_NORETURN _Noreturn
+#define LORE_RT_THREAD_LOCAL _Thread_local
 #endif
 
 typedef enum RtTrap {
@@ -43,10 +43,10 @@ typedef enum RtTrap {
 
 const char *rt_trap_message(RtTrap trap);
 /* Print the exact trap line to stderr, flush stdout, and _Exit(101). */
-AEGIR_RT_NORETURN void rt_trap(RtTrap trap);
-AEGIR_RT_NORETURN void rt_trap_detail(RtTrap trap, const char *detail);
+LORE_RT_NORETURN void rt_trap(RtTrap trap);
+LORE_RT_NORETURN void rt_trap_detail(RtTrap trap, const char *detail);
 
-/* Deterministic trap report support. A frame describes one active Aegir
+/* Deterministic trap report support. A frame describes one active Lore
  * activation; frames[0] is the innermost frame. nframes is the number of
  * entries present in frames (already capped); total_frames is the true
  * activation depth for the truncation marker. */
@@ -77,13 +77,13 @@ typedef struct RtException {
  * resumes on another thread. AArch64 compilers keep the thread pointer in a
  * register across calls, so there they must not be inlined. */
 #if defined(__aarch64__) && defined(__GNUC__)
-#define AEGIR_RT_TLS_INLINE static __attribute__((noinline, unused))
+#define LORE_RT_TLS_INLINE static __attribute__((noinline, unused))
 #else
-#define AEGIR_RT_TLS_INLINE static inline
+#define LORE_RT_TLS_INLINE static inline
 #endif
-extern AEGIR_RT_THREAD_LOCAL RtException rt_exception;
-extern AEGIR_RT_THREAD_LOCAL bool rt_exception_pending;
-AEGIR_RT_TLS_INLINE bool rt_exc_pending(void) { return rt_exception_pending; }
+extern LORE_RT_THREAD_LOCAL RtException rt_exception;
+extern LORE_RT_THREAD_LOCAL bool rt_exception_pending;
+LORE_RT_TLS_INLINE bool rt_exc_pending(void) { return rt_exception_pending; }
 void rt_exc_throw_str(uint32_t tag, const uint8_t *ptr, uint32_t len);
 void rt_exc_throw_i64(uint32_t tag, int64_t value);
 RtException rt_exc_take(void);
@@ -101,17 +101,17 @@ typedef struct RtExcFrame {
     char func[64];
     uint32_t func_len;
 } RtExcFrame;
-extern AEGIR_RT_THREAD_LOCAL RtExcFrame rt_exc_frames[RT_EXC_MAX_FRAMES];
-extern AEGIR_RT_THREAD_LOCAL uint32_t rt_exc_nframes;
-extern AEGIR_RT_THREAD_LOCAL uint32_t rt_exc_total_frames;
+extern LORE_RT_THREAD_LOCAL RtExcFrame rt_exc_frames[RT_EXC_MAX_FRAMES];
+extern LORE_RT_THREAD_LOCAL uint32_t rt_exc_nframes;
+extern LORE_RT_THREAD_LOCAL uint32_t rt_exc_total_frames;
 void rt_exc_capture_frames(void);
 void rt_exc_set_frames(const RtExcFrame *frames, uint32_t nframes,
                        uint32_t total_frames);
 /* Report an uncaught exception (R0015) using the current exception frames. */
-AEGIR_RT_NORETURN void rt_exc_trap_uncaught(void);
+LORE_RT_NORETURN void rt_exc_trap_uncaught(void);
 /* Native generated code enables trap-report frame lines when --trap-frames
  * or -O0 is active; exception backtraces are captured independently. */
-extern AEGIR_RT_THREAD_LOCAL bool rt_trap_report_frames;
+extern LORE_RT_THREAD_LOCAL bool rt_trap_report_frames;
 static inline void rt_set_trap_report_frames(bool enabled) {
     rt_trap_report_frames = enabled;
 }
@@ -193,10 +193,10 @@ bool rt_cstr(char *dst, size_t cap, const uint8_t *src, uint32_t len);
 
 /* Checked arithmetic and bit-conversion helpers used by generated C
  * (static inline so the system C compiler can optimize them in place). */
-extern AEGIR_RT_THREAD_LOCAL uint32_t rt_call_depth;
-extern AEGIR_RT_THREAD_LOCAL RtTrapFrame rt_frames[RT_MAX_FRAMES];
+extern LORE_RT_THREAD_LOCAL uint32_t rt_call_depth;
+extern LORE_RT_THREAD_LOCAL RtTrapFrame rt_frames[RT_MAX_FRAMES];
 
-AEGIR_RT_TLS_INLINE void rt_frame_enter(const char *func, const char *file) {
+LORE_RT_TLS_INLINE void rt_frame_enter(const char *func, const char *file) {
     RtTrapFrame *f;
     if (rt_call_depth >= RT_MAX_FRAMES) {
         rt_trap(RT_TRAP_R0003);
@@ -210,13 +210,13 @@ AEGIR_RT_TLS_INLINE void rt_frame_enter(const char *func, const char *file) {
     rt_call_depth++;
 }
 
-AEGIR_RT_TLS_INLINE void rt_frame_leave(void) {
+LORE_RT_TLS_INLINE void rt_frame_leave(void) {
     if (rt_call_depth > 0u) {
         rt_call_depth--;
     }
 }
 
-AEGIR_RT_TLS_INLINE void rt_set_loc(uint32_t line, uint32_t col) {
+LORE_RT_TLS_INLINE void rt_set_loc(uint32_t line, uint32_t col) {
     if (rt_call_depth > 0u) {
         RtTrapFrame *f = &rt_frames[rt_call_depth - 1u];
         f->line = line;
@@ -1038,8 +1038,8 @@ uint64_t rt_ffi_strlen(void *s);
 void rt_ffi_str_copy(void *s, const uint8_t **out_ptr, uint32_t *out_len);
 void *rt_ffi_str_to_cstr(const uint8_t *ptr, uint32_t len);
 /* Exported allocator aliases matching the generated-header helper names. */
-void *ag_alloc(uint64_t size);
-void ag_free(void *ptr);
+void *lore_alloc(uint64_t size);
+void lore_free(void *ptr);
 
 /* Raw pointer arithmetic: offset a pointer by n elements of elem_size with
  * null and overflow checks. Traps R0014 on NULL and R0002 on pointer offset

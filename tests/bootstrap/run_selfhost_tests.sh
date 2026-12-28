@@ -14,19 +14,19 @@ while [ $# -gt 0 ]; do
         *) echo "usage: run_selfhost_tests.sh [--cfg release]" >&2; exit 2 ;;
     esac
 done
-LANG_BIN=${LANG_BIN:-$ROOT/build/release/aegir}
+LORE_BIN=${LORE_BIN:-$ROOT/build/release/lore}
 STAGE1=${STAGE1:-$ROOT/build/$CFG/stage1/langc}
 STAGE2=${STAGE2:-$ROOT/build/$CFG/stage2/langc}
 LIBRT=${LIBRT:-$ROOT/build/release/librt.a}
 CC=${CC:-cc}
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/aegir-selfhost.XXXXXX")
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/lore-selfhost.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 PASS=0
 FAIL=0
 pass() { PASS=$((PASS + 1)); echo "PASS selfhost/$1"; }
 fail() { FAIL=$((FAIL + 1)); echo "FAIL selfhost/$1${2:+: $2}"; }
 
-for bin in "$LANG_BIN" "$STAGE1" "$STAGE2"; do
+for bin in "$LORE_BIN" "$STAGE1" "$STAGE2"; do
     if [ ! -x "$bin" ]; then
         echo "selfhost: missing binary $bin (run make bootstrap)" >&2
         exit 2
@@ -43,7 +43,7 @@ run_case() {
     exp="$TMP/$name.expected"
     host_out="$TMP/$name.host"
     emit_expected "$file" > "$exp"
-    if ! "$LANG_BIN" run "$file" > "$host_out" 2> "$TMP/$name.hosterr"; then
+    if ! "$LORE_BIN" run "$file" > "$host_out" 2> "$TMP/$name.hosterr"; then
         fail "$name-host-run" "exit nonzero"
         return
     fi
@@ -82,46 +82,46 @@ run_case() {
     fi
 }
 
-run_case hello tests/conformance/syntax/hello.agr
-run_case arithmetic examples/tour/arithmetic.agr
-run_case arrays_for tests/conformance/m4/arrays_for.agr
-run_case strings tests/conformance/m4/strings.agr
-run_case struct_nested tests/conformance/m4/struct_nested.agr
-run_case structs tests/conformance/types/structs.agr
-run_case os_channels tests/conformance/stdlib/os_channels.agr
-run_case stdlib_subset tests/bootstrap/cases/stdlib_subset.agr
-run_case enums_match tests/bootstrap/cases/enums_match.agr
-run_case contracts tests/bootstrap/cases/contracts.agr
-run_case spawn tests/bootstrap/cases/spawn.agr
-run_case compound_assignment tests/bootstrap/cases/compound_assignment.agr
-run_case eval_order tests/bootstrap/cases/eval_order.agr
-run_case drop_unchecked tests/bootstrap/cases/drop_unchecked.agr
-run_case drop_moves tests/bootstrap/cases/drop_moves.agr
-run_case deref_reference tests/bootstrap/cases/deref_reference.agr
-run_case ref_locals_conformance tests/conformance/memory/ref_locals.agr
-run_case borrows_conformance tests/conformance/memory/borrows.agr
-run_case moves_conformance tests/conformance/memory/moves.agr
-run_case field_move_conformance tests/conformance/memory/field_move.agr
-run_case ref_locals tests/bootstrap/cases/ref_locals.agr
-run_case ref_returns tests/bootstrap/cases/ref_returns.agr
-run_case literals_range tests/bootstrap/cases/literals_range.agr
-run_case generic_slot_syntax tests/bootstrap/cases/generic_slot_syntax.agr
-run_case generics_prelude tests/bootstrap/cases/generics_prelude.agr
-run_case stdlib_generics tests/bootstrap/cases/stdlib_generics.agr
-run_case generics_option_result tests/conformance/m4/generics_option_result.agr
-run_case traits_basic tests/conformance/semantics/traits_basic.agr
-run_case trait_generic_bounds tests/conformance/semantics/trait_generic_bounds.agr
-run_case trait_move_dispatch tests/conformance/semantics/trait_move_dispatch.agr
-run_case drop_raii tests/conformance/memory/drop_raii.agr
-run_case subset_vec tests/bootstrap/cases/subset_vec.agr
-run_case subset_map_set tests/bootstrap/cases/subset_map_set.agr
-run_case stdlib_string_math tests/conformance/stdlib/string_math.agr
+run_case hello tests/conformance/syntax/hello.lore
+run_case arithmetic examples/tour/arithmetic.lore
+run_case arrays_for tests/conformance/m4/arrays_for.lore
+run_case strings tests/conformance/m4/strings.lore
+run_case struct_nested tests/conformance/m4/struct_nested.lore
+run_case structs tests/conformance/types/structs.lore
+run_case os_channels tests/conformance/stdlib/os_channels.lore
+run_case stdlib_subset tests/bootstrap/cases/stdlib_subset.lore
+run_case enums_match tests/bootstrap/cases/enums_match.lore
+run_case contracts tests/bootstrap/cases/contracts.lore
+run_case spawn tests/bootstrap/cases/spawn.lore
+run_case compound_assignment tests/bootstrap/cases/compound_assignment.lore
+run_case eval_order tests/bootstrap/cases/eval_order.lore
+run_case drop_unchecked tests/bootstrap/cases/drop_unchecked.lore
+run_case drop_moves tests/bootstrap/cases/drop_moves.lore
+run_case deref_reference tests/bootstrap/cases/deref_reference.lore
+run_case ref_locals_conformance tests/conformance/memory/ref_locals.lore
+run_case borrows_conformance tests/conformance/memory/borrows.lore
+run_case moves_conformance tests/conformance/memory/moves.lore
+run_case field_move_conformance tests/conformance/memory/field_move.lore
+run_case ref_locals tests/bootstrap/cases/ref_locals.lore
+run_case ref_returns tests/bootstrap/cases/ref_returns.lore
+run_case literals_range tests/bootstrap/cases/literals_range.lore
+run_case generic_slot_syntax tests/bootstrap/cases/generic_slot_syntax.lore
+run_case generics_prelude tests/bootstrap/cases/generics_prelude.lore
+run_case stdlib_generics tests/bootstrap/cases/stdlib_generics.lore
+run_case generics_option_result tests/conformance/m4/generics_option_result.lore
+run_case traits_basic tests/conformance/semantics/traits_basic.lore
+run_case trait_generic_bounds tests/conformance/semantics/trait_generic_bounds.lore
+run_case trait_move_dispatch tests/conformance/semantics/trait_move_dispatch.lore
+run_case drop_raii tests/conformance/memory/drop_raii.lore
+run_case subset_vec tests/bootstrap/cases/subset_vec.lore
+run_case subset_map_set tests/bootstrap/cases/subset_map_set.lore
+run_case stdlib_string_math tests/conformance/stdlib/string_math.lore
 
 # Native FFI parity: extern "C" calls through a C helper object. Host uses
-# `aegir build --link`; stages emit C that links the same object.
+# `lore build --link`; stages emit C that links the same object.
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -c tests/bootstrap/cases/extern_helper.c -o "$TMP/extern_helper.o"
-emit_expected tests/bootstrap/cases/extern_interop.agr > "$TMP/extern.expected"
-if "$LANG_BIN" build tests/bootstrap/cases/extern_interop.agr --link "$TMP/extern_helper.o" -o "$TMP/extern.host.bin" >/dev/null 2>&1 && \
+emit_expected tests/bootstrap/cases/extern_interop.lore > "$TMP/extern.expected"
+if "$LORE_BIN" build tests/bootstrap/cases/extern_interop.lore --link "$TMP/extern_helper.o" -o "$TMP/extern.host.bin" >/dev/null 2>&1 && \
    "$TMP/extern.host.bin" > "$TMP/extern.host" 2>/dev/null && cmp -s "$TMP/extern.expected" "$TMP/extern.host"; then
     pass "extern_interop-host-native"
 else
@@ -130,7 +130,7 @@ fi
 for stage in 1 2; do
     if [ "$stage" = "1" ]; then compiler="$STAGE1"; else compiler="$STAGE2"; fi
     cfile="$TMP/extern.stage$stage.c"
-    if "$compiler" tests/bootstrap/cases/extern_interop.agr stdlib > "$cfile" 2> "$TMP/extern.stage$stage.err" && \
+    if "$compiler" tests/bootstrap/cases/extern_interop.lore stdlib > "$cfile" 2> "$TMP/extern.stage$stage.err" && \
        "$CC" -std=c11 -O0 -g -Wall -Wextra -Werror -Wno-infinite-recursion -I src/runtime \
           "$cfile" "$LIBRT" "$TMP/extern_helper.o" -pthread -o "$TMP/extern.stage$stage.bin" >/dev/null 2>&1 && \
        "$TMP/extern.stage$stage.bin" > "$TMP/extern.stage$stage.out" 2>/dev/null && \
@@ -147,15 +147,15 @@ else
 fi
 
 # Runtime contract traps must match host exit status and trap code line.
-for spec in "requires_fail tests/conformance/contracts/requires_fail.agr R0006" \
-            "ensures_fail tests/conformance/contracts/ensures_fail.agr R0007" \
-            "ensures_param_mutated tests/conformance/contracts/ensures_param_mutated.agr R0007" \
-            "loop_invariant_fail tests/conformance/contracts/loop_invariant_fail.agr R0008" \
-            "loop_decreases_fail tests/conformance/contracts/loop_decreases_fail.agr R0009"; do
+for spec in "requires_fail tests/conformance/contracts/requires_fail.lore R0006" \
+            "ensures_fail tests/conformance/contracts/ensures_fail.lore R0007" \
+            "ensures_param_mutated tests/conformance/contracts/ensures_param_mutated.lore R0007" \
+            "loop_invariant_fail tests/conformance/contracts/loop_invariant_fail.lore R0008" \
+            "loop_decreases_fail tests/conformance/contracts/loop_decreases_fail.lore R0009"; do
     set -- $spec
     name=$1; file=$2; code=$3
     set +e
-    "$LANG_BIN" run "$file" > /dev/null 2> "$TMP/$name.host.err"
+    "$LORE_BIN" run "$file" > /dev/null 2> "$TMP/$name.host.err"
     host_rc=$?
     set -e
     for stage in 1 2; do
@@ -189,14 +189,14 @@ done
 # (missing return/function name as value), E0340 (cyclic import),
 # E0342 (generic syntax), E0347 (removed syntax), E0348 (? propagation),
 # and E0351 (attributes).
-# Each bad_*.agr carries:
+# Each bad_*.lore carries:
 #   // bootstrap-expect-error: E####
 #   // bootstrap-expect-span: L:C
 #   // bootstrap-expect-message: <registered base message>
 # and optionally // bootstrap-host-accepts for subset-only rejections (the
 # host accepts the construct, e.g. generics, but the bootstrap subset does not).
-for file in tests/bootstrap/cases/bad_*.agr; do
-    name=$(basename "$file" .agr)
+for file in tests/bootstrap/cases/bad_*.lore; do
+    name=$(basename "$file" .lore)
     code=$(sed -n 's|^// bootstrap-expect-error: ||p' "$file" | head -n1)
     span=$(sed -n 's|^// bootstrap-expect-span: ||p' "$file" | head -n1)
     base=$(sed -n 's|^// bootstrap-expect-message: ||p' "$file" | head -n1)
@@ -210,7 +210,7 @@ for file in tests/bootstrap/cases/bad_*.agr; do
         host_accepts=1
     fi
     set +e
-    "$LANG_BIN" check "$file" > "$TMP/$name.host.out" 2> "$TMP/$name.host.err"
+    "$LORE_BIN" check "$file" > "$TMP/$name.host.out" 2> "$TMP/$name.host.err"
     host_rc=$?
     set -e
     if [ "$host_accepts" -eq 0 ]; then
@@ -258,17 +258,17 @@ done
 # Dual stdlib compilation: supported stdlib modules format/lint/doc under the
 # host toolchain and compile through both self-hosted stages above (the
 # stdlib_subset case imports the actual stdlib/io, stdlib/testing, stdlib/os).
-for f in stdlib/io/mod.agr stdlib/testing/mod.agr stdlib/os/mod.agr \
-         stdlib/core/mod.agr stdlib/math/mod.agr stdlib/text/string.agr \
-         stdlib/collections/vec.agr stdlib/collections/map.agr \
-         stdlib/collections/set.agr stdlib/prelude.agr; do
-    if "$LANG_BIN" fmt --check "$f" >/dev/null 2>&1 && "$LANG_BIN" lint "$f" >/dev/null 2>&1; then
+for f in stdlib/io/mod.lore stdlib/testing/mod.lore stdlib/os/mod.lore \
+         stdlib/core/mod.lore stdlib/math/mod.lore stdlib/text/string.lore \
+         stdlib/collections/vec.lore stdlib/collections/map.lore \
+         stdlib/collections/set.lore stdlib/prelude.lore; do
+    if "$LORE_BIN" fmt --check "$f" >/dev/null 2>&1 && "$LORE_BIN" lint "$f" >/dev/null 2>&1; then
         pass "dual-stdlib-host-$(basename "$(dirname "$f")")"
     else
         fail "dual-stdlib-host-$(basename "$(dirname "$f")")"
     fi
 done
-if "$LANG_BIN" doc --check >/dev/null 2>&1; then
+if "$LORE_BIN" doc --check >/dev/null 2>&1; then
     pass dual-stdlib-doc
 else
     fail dual-stdlib-doc
@@ -278,27 +278,27 @@ fi
 for stage in 1 2; do
     if [ "$stage" = "1" ]; then compiler="$STAGE1"; else compiler="$STAGE2"; fi
     det_ok=1
-    for detfile in tests/bootstrap/cases/stdlib_subset.agr tests/bootstrap/cases/enums_match.agr \
-                   tests/bootstrap/cases/contracts.agr tests/bootstrap/cases/spawn.agr \
-                   tests/bootstrap/cases/compound_assignment.agr \
-                   tests/bootstrap/cases/eval_order.agr \
-                   tests/bootstrap/cases/drop_unchecked.agr \
-                   tests/bootstrap/cases/drop_moves.agr \
-                   tests/bootstrap/cases/deref_reference.agr \
-                   tests/bootstrap/cases/ref_locals.agr \
-                   tests/bootstrap/cases/ref_returns.agr \
-                   tests/bootstrap/cases/literals_range.agr \
-                   tests/bootstrap/cases/generic_slot_syntax.agr \
-                   tests/bootstrap/cases/generics_prelude.agr \
-                   tests/bootstrap/cases/stdlib_generics.agr \
-                   tests/conformance/m4/generics_option_result.agr \
-                   tests/conformance/semantics/traits_basic.agr \
-                   tests/conformance/semantics/trait_generic_bounds.agr \
-                   tests/conformance/semantics/trait_move_dispatch.agr \
-                   tests/conformance/memory/drop_raii.agr \
-                   tests/bootstrap/cases/subset_vec.agr \
-                   tests/bootstrap/cases/subset_map_set.agr \
-                   tests/conformance/stdlib/string_math.agr; do
+    for detfile in tests/bootstrap/cases/stdlib_subset.lore tests/bootstrap/cases/enums_match.lore \
+                   tests/bootstrap/cases/contracts.lore tests/bootstrap/cases/spawn.lore \
+                   tests/bootstrap/cases/compound_assignment.lore \
+                   tests/bootstrap/cases/eval_order.lore \
+                   tests/bootstrap/cases/drop_unchecked.lore \
+                   tests/bootstrap/cases/drop_moves.lore \
+                   tests/bootstrap/cases/deref_reference.lore \
+                   tests/bootstrap/cases/ref_locals.lore \
+                   tests/bootstrap/cases/ref_returns.lore \
+                   tests/bootstrap/cases/literals_range.lore \
+                   tests/bootstrap/cases/generic_slot_syntax.lore \
+                   tests/bootstrap/cases/generics_prelude.lore \
+                   tests/bootstrap/cases/stdlib_generics.lore \
+                   tests/conformance/m4/generics_option_result.lore \
+                   tests/conformance/semantics/traits_basic.lore \
+                   tests/conformance/semantics/trait_generic_bounds.lore \
+                   tests/conformance/semantics/trait_move_dispatch.lore \
+                   tests/conformance/memory/drop_raii.lore \
+                   tests/bootstrap/cases/subset_vec.lore \
+                   tests/bootstrap/cases/subset_map_set.lore \
+                   tests/conformance/stdlib/string_math.lore; do
         "$compiler" "$detfile" stdlib > "$TMP/det$stage.a"
         "$compiler" "$detfile" stdlib > "$TMP/det$stage.b"
         if ! cmp -s "$TMP/det$stage.a" "$TMP/det$stage.b"; then

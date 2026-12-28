@@ -19,7 +19,7 @@ static bool mantissa_nonzero(const char *s, size_t len) {
     return false;
 }
 
-bool aegir_float_literal_parse(const uint8_t *text, size_t len, bool is_f32,
+bool lore_float_literal_parse(const uint8_t *text, size_t len, bool is_f32,
                                uint64_t *bits_out) {
     char *buf;
     char *end = NULL;
@@ -49,7 +49,7 @@ bool aegir_float_literal_parse(const uint8_t *text, size_t len, bool is_f32,
             free(buf);
             return false;
         }
-        *bits_out = (uint64_t)aegir_f32_to_bits(v);
+        *bits_out = (uint64_t)lore_f32_to_bits(v);
         free(buf);
         return true;
     } else {
@@ -66,31 +66,31 @@ bool aegir_float_literal_parse(const uint8_t *text, size_t len, bool is_f32,
             free(buf);
             return false;
         }
-        *bits_out = aegir_f64_to_bits(v);
+        *bits_out = lore_f64_to_bits(v);
         free(buf);
         return true;
     }
 }
 
-uint32_t aegir_f32_to_bits(float v) {
+uint32_t lore_f32_to_bits(float v) {
     uint32_t bits;
     memcpy(&bits, &v, sizeof(bits));
     return bits;
 }
 
-float aegir_f32_from_bits(uint32_t bits) {
+float lore_f32_from_bits(uint32_t bits) {
     float v;
     memcpy(&v, &bits, sizeof(v));
     return v;
 }
 
-uint64_t aegir_f64_to_bits(double v) {
+uint64_t lore_f64_to_bits(double v) {
     uint64_t bits;
     memcpy(&bits, &v, sizeof(bits));
     return bits;
 }
 
-double aegir_f64_from_bits(uint64_t bits) {
+double lore_f64_from_bits(uint64_t bits) {
     double v;
     memcpy(&v, &bits, sizeof(v));
     return v;

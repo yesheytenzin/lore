@@ -1,6 +1,6 @@
-# Aegir M5 error and warning reference
+# Lore M5 error and warning reference
 
-This reference documents Aegir `0.6.0-m5` (M5) diagnostic, trap, and warning codes.
+This reference documents Lore `0.6.0-m5` (M5) diagnostic, trap, and warning codes.
 
 Every compile-time diagnostic (`E####`), runtime trap (`R####`), and lint
 warning (`W####`) in M5 is
@@ -22,22 +22,22 @@ Diagnostic format:
   UTF-8 characters count by byte length).
 - The base message shown for each code below is the exact required prefix of
   `<message>`; the compiler may append `: <detail>` where the spec allows it.
-- Compile errors go to stderr and exit **1**; `aegir check` stops after
+- Compile errors go to stderr and exit **1**; `lore check` stops after
   semantic checking and never executes code.
 - Traps print `runtime error[R####]: <message>` as the first stderr line,
-  followed by deterministic source-located Aegir stack frames
+  followed by deterministic source-located Lore stack frames
   (`  at <file>:<line>:<col> in <func>`, innermost to outermost, capped at 32,
   then `  ... <N> more frames` if deeper); they flush stdout and exit **101**.
   The first-line message remains exact and may carry `: <detail>` only for
   `R0000`.
-- CLI usage/environment errors exit **2** and print `aegir: error: <message>`
+- CLI usage/environment errors exit **2** and print `lore: error: <message>`
   plus a usage line to stderr.
 - At most one diagnostic is reported per invocation: a lexical error anywhere
   takes precedence over parse errors, which take precedence over semantic
   errors; each phase stops at its first error.
 
 Fences marked `expect_error=E####` are intentionally invalid trigger programs;
-fences marked `expect_exit=101` trap at runtime. All other `agr` fences are
+fences marked `expect_exit=101` trap at runtime. All other `lore` fences are
 complete valid M1 programs. Expected output follows in a `text` block where
 the program prints something; programs that print nothing state that
 explicitly.
@@ -75,16 +75,16 @@ explicitly.
 **Base message:** `internal compiler error`
 
 **Meaning:** the compiler detected an internal invariant failure (a compiler
-bug). It is rendered as `aegir: internal error[E0000]: <detail>` without a
+bug). It is rendered as `lore: internal error[E0000]: <detail>` without a
 source line or caret and exits 1.
 
 **When it fires:** on an internal compiler invariant failure; a conforming
 compiler never reports E0000 for source input within the M1 limits. It cannot
-be triggered by a valid or invalid `.agr` program. Direct verified-bytecode→
+be triggered by a valid or invalid `.lore` program. Direct verified-bytecode→
 LLVM IR lowering invariant/unsupported-IR failures and verifier/optimizer
 failures also report E0000. Optional backend toolchain/compiler failures
 (missing clang/`$LLVM_CC`, LLVM/C compilation or LTO link failure) and
-`--backend`/`--emit`/LTO/PGO flag conflicts are exit-1/exit-2 `aegir: error:`
+`--backend`/`--emit`/LTO/PGO flag conflicts are exit-1/exit-2 `lore: error:`
 messages, not `E####` diagnostics; no new compile diagnostic codes are needed
 for direct LLVM lowering or cross-package LTO.
 
@@ -116,14 +116,14 @@ semantic errors).
 
 **Trigger:**
 
-```agr,expect_error=E0101
+```lore,expect_error=E0101
 i32 main() { return 0; } $
 ```
 
 **Fix:** remove or replace the character; write strings with escapes (`\n`,
 `\t`, `\0`) instead of raw control bytes.
 
-```agr
+```lore
 i32 main() {
     print_str("valid\n");
     return 0;
@@ -157,7 +157,7 @@ or a placeholder reaches EOF before `}`.
 
 **Trigger:**
 
-```agr,expect_error=E0102
+```lore,expect_error=E0102
 i32 main() { print_str("hi); return 0; }
 ```
 
@@ -165,7 +165,7 @@ i32 main() { print_str("hi); return 0; }
 an ordinary string literal, or use `"""..."""`/a raw string for multi-line
 text.
 
-```agr
+```lore
 i32 main() {
     print_str("hi\n");
     return 0;
@@ -192,13 +192,13 @@ after a `/*` (including `/*/`).
 
 **Trigger:**
 
-```agr,expect_error=E0103
+```lore,expect_error=E0103
 /* unfinished comment
 ```
 
 **Fix:** add `*/`; remember comments do not nest.
 
-```agr
+```lore
 /* finished comment */
 i32 main() {
     return 0;
@@ -223,14 +223,14 @@ escape characters (backslash followed by EOF/line end is E0102 instead).
 
 **Trigger:**
 
-```agr,expect_error=E0104
+```lore,expect_error=E0104
 i32 main() { print_str("\q"); return 0; }
 ```
 
 **Fix:** use one of the six allowed escapes; leave other characters
 unescaped.
 
-```agr
+```lore
 i32 main() {
     print_str("tab:\tquote:\"slash:\\done\n");
     return 0;
@@ -258,11 +258,11 @@ than 255 bytes.
 
 **Trigger:** a program containing a 256-character identifier, for example
 `i32 aaaa...a = 0;` with 256 `a` characters (tested in
-`tests/conformance/diagnostics/e0105_identifier_too_long.agr`).
+`tests/conformance/diagnostics/e0105_identifier_too_long.lore`).
 
 **Fix:** shorten the identifier to 255 bytes or fewer.
 
-```agr
+```lore
 i32 main() {
     i32 counter = 1;
     print_i32(counter);
@@ -292,14 +292,14 @@ greater than `2^64 - 1` (contextual range errors within that limit are E0317).
 
 **Trigger:**
 
-```agr,expect_error=E0106
+```lore,expect_error=E0106
 i32 main() { u64 x = 18446744073709551616; return 0; }
 ```
 
 **Fix:** use a value in `0 .. 2^64-1` (underscores are allowed between
 digits).
 
-```agr
+```lore
 i32 main() {
     u64 x = 18446744073709551615;
     print_u64(x);
@@ -332,12 +332,12 @@ or the total decoded literal chunks of one interpolated literal, exceeds
 
 **Trigger:** a string literal whose decoded length exceeds 65,535 bytes, for
 example a quoted run of 65,536 `a` characters (tested in
-`tests/conformance/diagnostics/e0107_string_too_long.agr`).
+`tests/conformance/diagnostics/e0107_string_too_long.lore`).
 
 **Fix:** shorten the literal to at most 65,535 decoded bytes and print it in
 pieces if needed.
 
-```agr
+```lore
 i32 main() {
     str greeting = "hello";
     print_str(greeting);
@@ -371,14 +371,14 @@ malformed-declaration forms).
 
 **Trigger:**
 
-```agr,expect_error=E0201
+```lore,expect_error=E0201
 ; i32 main() { return 0; }
 ```
 
 **Fix:** remove the stray token; start top-level items with a type and a
 function declaration.
 
-```agr
+```lore
 i32 main() {
     return 0;
 }
@@ -403,13 +403,13 @@ keyword, type, or identifier and the next token is different (including EOF).
 
 **Trigger (`return 0` lacks `;` before `}`):**
 
-```agr,expect_error=E0202
+```lore,expect_error=E0202
 i32 main() { return 0 }
 ```
 
 **Fix:** add the missing token.
 
-```agr
+```lore
 i32 main() {
     i32 x = 1;
     print_i32(x);
@@ -442,13 +442,13 @@ token is not an expression start.
 
 **Trigger:**
 
-```agr,expect_error=E0203
+```lore,expect_error=E0203
 i32 main() { i32 x = ; return 0; }
 ```
 
 **Fix:** provide an expression.
 
-```agr
+```lore
 i32 main() {
     i32 x = 1;
     print_i32(x);
@@ -485,14 +485,14 @@ those forbidden positions.
 
 **Trigger (global variable at top level):**
 
-```agr,expect_error=E0204
+```lore,expect_error=E0204
 i32 x = 1; i32 main() { return 0; }
 ```
 
 **Fix:** declare locals inside a block (for an `if`/`while` body, add braces);
 every function has a body at top level.
 
-```agr
+```lore
 i32 main() {
     i32 x = 1;
     print_i32(x);
@@ -525,12 +525,12 @@ a nesting/depth/parameter limit would be exceeded.
 
 **Trigger:** nesting 257 blocks, or 257 open parentheses, or a function with
 256 parameters, or a file larger than 16 MiB (tested in
-`tests/conformance/diagnostics/e0205_limit_exceeded.agr`).
+`tests/conformance/diagnostics/e0205_limit_exceeded.lore`).
 
 **Fix:** reduce nesting and parameter counts; split logic into separate
 functions.
 
-```agr
+```lore
 i32 main() {
     i32 x = 1;
     if (x == 1) {
@@ -562,14 +562,14 @@ that is not found in any visible block scope.
 
 **Trigger:**
 
-```agr,expect_error=E0301
+```lore,expect_error=E0301
 i32 main() { i32 x = y; return 0; }
 ```
 
 **Fix:** declare and initialize the variable before use in the same or an
 enclosing block.
 
-```agr
+```lore
 i32 main() {
     i32 y = 7;
     i32 x = y;
@@ -608,14 +608,14 @@ name already in the same scope.
 
 **Trigger:**
 
-```agr,expect_error=E0302
+```lore,expect_error=E0302
 i32 main() { i32 x = 1; i32 x = 2; return x; }
 ```
 
 **Fix:** rename one declaration; use a nested block only if shadowing is
 intended.
 
-```agr
+```lore
 i32 main() {
     i32 x = 1;
     {
@@ -653,13 +653,13 @@ built-in type keyword.
 
 **Trigger:**
 
-```agr,expect_error=E0303
+```lore,expect_error=E0303
 int main() { return 0; }
 ```
 
 **Fix:** use a built-in type.
 
-```agr
+```lore
 i32 main() {
     return 0;
 }
@@ -683,13 +683,13 @@ initializer against the declared non-`void` type.
 
 **Trigger:**
 
-```agr,expect_error=E0304
+```lore,expect_error=E0304
 i32 main() { i32 x = true; return 0; }
 ```
 
 **Fix:** make the initializer exactly the declared type.
 
-```agr
+```lore
 i32 main() {
     bool ok = true;
     print_bool(ok);
@@ -720,14 +720,14 @@ types).
 
 **Trigger:**
 
-```agr,expect_error=E0305
+```lore,expect_error=E0305
 i32 add(i32 a, i32 b) { return a + b; }
 i32 main() { return add(1); }
 ```
 
 **Fix:** pass exactly the required arguments.
 
-```agr
+```lore
 i32 add(i32 a, i32 b) {
     return a + b;
 }
@@ -767,7 +767,7 @@ an otherwise supported placeholder type is `E0360`, not `E0306`.
 
 **Trigger:**
 
-```agr,expect_error=E0306
+```lore,expect_error=E0306
 i32 main() {
     print_i32(true);
     return 0;
@@ -781,7 +781,7 @@ expression.
 `print_*` builtin for other types), or interpolate only a `str`, `bool`,
 integer, or float value (convert explicitly with `as` or a formatting helper).
 
-```agr
+```lore
 i32 main() {
     print_i32(1);
     print_nl();
@@ -810,13 +810,13 @@ expression does not check as `bool`.
 
 **Trigger:**
 
-```agr,expect_error=E0307
+```lore,expect_error=E0307
 i32 main() { if (1) { return 0; } return 0; }
 ```
 
 **Fix:** write a boolean condition such as a comparison.
 
-```agr
+```lore
 i32 main() {
     if (1 == 1) {
         print_str("yes\n");
@@ -848,14 +848,14 @@ form or returned expression against the enclosing function's return type.
 
 **Trigger:**
 
-```agr,expect_error=E0308
+```lore,expect_error=E0308
 i32 main() { return true; }
 ```
 
 **Fix:** return a value of the declared return type, and use bare `return;`
 only in `void` functions.
 
-```agr
+```lore
 i32 negate(i32 x) {
     return -x;
 }
@@ -889,14 +889,14 @@ the label identifier.)
 
 **Trigger:**
 
-```agr,expect_error=E0309
+```lore,expect_error=E0309
 i32 main() { break; return 0; }
 ```
 
 **Fix:** place `break`/`continue` inside a loop body (possibly nested in
 `if`/blocks there).
 
-```agr
+```lore
 i32 main() {
     i32 n = 0;
     while (true) {
@@ -932,13 +932,13 @@ identifier of an assignment statement in the value namespace.
 
 **Trigger:**
 
-```agr,expect_error=E0310
+```lore,expect_error=E0310
 i32 main() { x = 1; return 0; }
 ```
 
 **Fix:** declare the variable with an initializer before assigning.
 
-```agr
+```lore
 i32 main() {
     i32 x = 0;
     x = 1;
@@ -969,13 +969,13 @@ against the target variable's declared type.
 
 **Trigger:**
 
-```agr,expect_error=E0311
+```lore,expect_error=E0311
 i32 main() { i32 x = 0; x = true; return 0; }
 ```
 
 **Fix:** assign a value of exactly the variable's declared type.
 
-```agr
+```lore
 i32 main() {
     i32 x = 0;
     x = 2;
@@ -1008,14 +1008,14 @@ but the structural guaranteed-return check fails.
 
 **Trigger:**
 
-```agr,expect_error=E0312
+```lore,expect_error=E0312
 i32 f(i32 x) { if (x > 0) { return 1; } }
 i32 main() { return f(1); }
 ```
 
 **Fix:** return on every path (add the missing branch and/or a final return).
 
-```agr
+```lore
 i32 f(i32 x) {
     if (x > 0) {
         return 1;
@@ -1051,14 +1051,14 @@ an earlier parameter name in the same function.
 
 **Trigger:**
 
-```agr,expect_error=E0313
+```lore,expect_error=E0313
 i32 f(i32 a, i32 a) { return a; }
 i32 main() { return f(1, 2); }
 ```
 
 **Fix:** rename one parameter.
 
-```agr
+```lore
 i32 add(i32 a, i32 b) {
     return a + b;
 }
@@ -1100,7 +1100,7 @@ or an integer with a float).
 
 **Trigger:**
 
-```agr,expect_error=E0314
+```lore,expect_error=E0314
 i32 main() { i32 x = true + 1; return 0; }
 ```
 
@@ -1108,7 +1108,7 @@ i32 main() { i32 x = true + 1; return 0; }
 type or two `str` for comparisons/equality; integers for `%`, bitwise/shift,
 and `~`; `bool` for `!`/`&&`/`||`; convert explicitly with `as`).
 
-```agr
+```lore
 i32 main() {
     i32 x = 1 + 2;
     bool ok = true && !false;
@@ -1135,10 +1135,10 @@ Spec: §03.3, §04.5–§04.8, §04.18, §04.20.
 **Meaning:** the file has no `main` function (reported at 1:1), or `main`
 does not have exactly the signature `i32 main()` with no parameters (reported
 at the `main` identifier). `void main()` and `i32 main(i32 x)` are E0315; a
-duplicate `main` is E0302 first. `aegir run`/`verify` always require `main`;
-`aegir check`, `build`, `lint`, and LSP accept a mainless library module whose
+duplicate `main` is E0302 first. `lore run`/`verify` always require `main`;
+`lore check`, `build`, `lint`, and LSP accept a mainless library module whose
 entry module exports a `pub` declaration or contains a `@test` function, and
-`aegir build` emits a library object/`--emit` artifact instead of an
+`lore build` emits a library object/`--emit` artifact instead of an
 executable (`spec/06-declarations.md` §06.5).
 
 **When it fires:** after the signature pass: missing `main` is reported at
@@ -1147,14 +1147,14 @@ executable (`spec/06-declarations.md` §06.5).
 
 **Trigger (no `main`):**
 
-```agr,expect_error=E0315
+```lore,expect_error=E0315
 i32 not_main() { return 0; }
 ```
 
 **Fix:** define `i32 main()` with no parameters and a guaranteed `return` of
 an `i32`.
 
-```agr
+```lore
 i32 main() {
     return 0;
 }
@@ -1179,14 +1179,14 @@ shadows it.
 
 **Trigger:**
 
-```agr,expect_error=E0316
+```lore,expect_error=E0316
 i32 f() { return 0; }
 i32 main() { i32 x = f; return 0; }
 ```
 
 **Fix:** call the function to obtain its value; assign only to locals.
 
-```agr
+```lore
 i32 f() {
     return 5;
 }
@@ -1223,14 +1223,14 @@ against.
 
 **Trigger:**
 
-```agr,expect_error=E0317
+```lore,expect_error=E0317
 i32 main() { i32 x = 2147483648; return 0; }
 ```
 
 **Fix:** use a type that can represent the value, or choose a literal in
 range.
 
-```agr
+```lore
 i32 main() {
     i64 x = 2147483648;
     print_i64(x);
@@ -1260,14 +1260,14 @@ the function namespace (checked before argument types; locals are ignored).
 
 **Trigger:**
 
-```agr,expect_error=E0318
+```lore,expect_error=E0318
 i32 main() { missing(); return 0; }
 ```
 
 **Fix:** define the function anywhere in the same file (forward references
 are fine) or fix the spelling.
 
-```agr
+```lore
 i32 answer() {
     return 42;
 }
@@ -1300,14 +1300,14 @@ during the body pass for a local declaration with type `void`.
 
 **Trigger:**
 
-```agr,expect_error=E0319
+```lore,expect_error=E0319
 i32 main() { void x = 1; return 0; }
 ```
 
 **Fix:** give variables and parameters a value type; only function return
 types may be `void`.
 
-```agr
+```lore
 void greet() {
     print_str("hello\n");
 }
@@ -1364,7 +1364,7 @@ is evaluated with divisor value 0.
 
 **Trigger:**
 
-```agr,expect_exit=101
+```lore,expect_exit=101
 i32 main() {
     i32 a = 1;
     i32 b = 0;
@@ -1381,7 +1381,7 @@ runtime error[R0001]: division by zero
 **Fix:** check the divisor before dividing, or ensure it is nonzero by
 construction.
 
-```agr
+```lore
 i32 main() {
     i32 a = 10;
     i32 b = 2;
@@ -1418,7 +1418,7 @@ outside `0..width-1`.
 
 **Trigger:**
 
-```agr,expect_exit=101
+```lore,expect_exit=101
 i32 main() {
     i32 x = 2147483647;
     return x + 1;
@@ -1434,7 +1434,7 @@ runtime error[R0002]: integer overflow
 **Fix:** use a wider type, guard the shift count to `0..width-1`, or
 restructure the arithmetic so intermediate results stay in range.
 
-```agr
+```lore
 i32 main() {
     i64 x = 2147483647;
     i64 y = x + 1;
@@ -1467,7 +1467,7 @@ have already been evaluated).
 
 **Trigger:**
 
-```agr,expect_exit=101
+```lore,expect_exit=101
 i32 down(i32 n) {
     return down(n + 1);
 }
@@ -1486,7 +1486,7 @@ runtime error[R0003]: call depth limit exceeded
 **Fix:** ensure recursion has a base case and stays within 1024 active calls;
 use a `while` loop for deep iteration.
 
-```agr
+```lore
 i32 countdown(i32 n) {
     if (n <= 0) {
         return 0;
@@ -1540,13 +1540,13 @@ symbols. Stderr is exactly
 `runtime error[R0005]: external call unavailable in VM` and the process exits
 101.
 
-**When it fires:** at runtime in `aegir run` (VM) or the reference interpreter
-when an `extern` function call is executed. `aegir check` accepts the program
-and `aegir build`/`aegir run --release` link and call the C symbol.
+**When it fires:** at runtime in `lore run` (VM) or the reference interpreter
+when an `extern` function call is executed. `lore check` accepts the program
+and `lore build`/`lore run --release` link and call the C symbol.
 
 **Trigger:**
 
-```agr,expect_exit=101
+```lore,expect_exit=101
 extern "C" i32 abs(i32 x);
 i32 main() {
     return abs(-5);
@@ -1559,10 +1559,10 @@ Expected stderr (VM):
 runtime error[R0005]: external call unavailable in VM
 ```
 
-**Fix:** build/run natively with `aegir build` or `aegir run --release`, or
+**Fix:** build/run natively with `lore build` or `lore run --release`, or
 avoid calling `extern` functions in VM-only execution.
 
-```agr
+```lore
 extern "C" i32 abs(i32 x);
 i32 main() {
     print_i32(abs(-5));
@@ -1591,7 +1591,7 @@ Spec: §03.9, §06.8.
 
 **Trigger:**
 
-```agr,expect_error=E0320
+```lore,expect_error=E0320
 struct Point { i32 x; }
 i32 main() {
     Point p = Point { x: 1 };
@@ -1601,7 +1601,7 @@ i32 main() {
 
 **Fix:** use one of the declared fields.
 
-```agr
+```lore
 struct Point { i32 x; }
 i32 main() {
     Point p = Point { x: 1 };
@@ -1631,7 +1631,7 @@ present fields are validated.
 
 **Trigger:**
 
-```agr,expect_error=E0321
+```lore,expect_error=E0321
 struct Point { i32 x; i32 y; }
 i32 main() {
     Point p = Point { x: 1 };
@@ -1641,7 +1641,7 @@ i32 main() {
 
 **Fix:** initialize every declared field.
 
-```agr
+```lore
 struct Point { i32 x; i32 y; }
 i32 main() {
     Point p = Point { x: 1, y: 2 };
@@ -1672,7 +1672,7 @@ or struct literal type resolution.
 
 **Trigger:**
 
-```agr,expect_error=E0322
+```lore,expect_error=E0322
 i32 main() {
     i32 x = 1;
     return x.y;
@@ -1681,7 +1681,7 @@ i32 main() {
 
 **Fix:** access `.` only on struct values or references to structs.
 
-```agr
+```lore
 struct Point { i32 y; }
 i32 main() {
     Point p = Point { y: 3 };
@@ -1711,7 +1711,7 @@ pattern.
 
 **Trigger:**
 
-```agr,expect_error=E0323
+```lore,expect_error=E0323
 enum E { A, B }
 i32 main() {
     E e = E::C;
@@ -1721,7 +1721,7 @@ i32 main() {
 
 **Fix:** use a declared variant of that enum.
 
-```agr
+```lore
 enum E { A, B }
 i32 main() {
     E e = E::B;
@@ -1759,7 +1759,7 @@ Reported at the `as` token. Spec: §03.10, §04.12.
 
 **Trigger:**
 
-```agr,expect_error=E0324
+```lore,expect_error=E0324
 i32 main() {
     str s = "x";
     i32 n = s as i32;
@@ -1770,7 +1770,7 @@ i32 main() {
 **Fix:** cast only between scalar bool/integer/float types (to an integer or
 float target); use explicit operations/fields for other conversions.
 
-```agr
+```lore
 i32 main() {
     i32 x = -1;
     u32 y = x as u32;
@@ -1802,7 +1802,7 @@ expression.
 
 **Trigger:**
 
-```agr,expect_error=E0325
+```lore,expect_error=E0325
 enum E { A, B }
 i32 main() {
     E e = E::A;
@@ -1815,7 +1815,7 @@ i32 main() {
 
 **Fix:** add an arm for every variant of the enum.
 
-```agr
+```lore
 enum E { A, B }
 i32 main() {
     E e = E::B;
@@ -1855,7 +1855,7 @@ scrutinee or pattern.
 
 **Trigger:**
 
-```agr,expect_error=E0326
+```lore,expect_error=E0326
 enum E { A(i32), B }
 i32 main() {
     E e = E::A(1);
@@ -1869,7 +1869,7 @@ i32 main() {
 
 **Fix:** bind exactly the payload entries of the variant.
 
-```agr
+```lore
 enum E { A(i32), B }
 i32 main() {
     E e = E::A(7);
@@ -1904,7 +1904,7 @@ reference type start (`&` token). Spec: §03.1, §06.4, §07.2.
 
 **Trigger:**
 
-```agr,expect_error=E0327
+```lore,expect_error=E0327
 i32 main() {
     i32 x = 1;
     x = x as &i32;
@@ -1915,7 +1915,7 @@ i32 main() {
 **Fix:** use references in allowed binding/field/payload/array/generic
 positions, and cast only between scalar numeric types.
 
-```agr
+```lore
 struct Ref { &i32 r; }
 
 i32 main() {
@@ -1954,7 +1954,7 @@ instantiation, before layout or lowering.
 
 **Trigger:**
 
-```agr,expect_error=E0328
+```lore,expect_error=E0328
 struct Bad { Bad b; }
 i32 main() {
     return 0;
@@ -1966,7 +1966,7 @@ reaches the containing type, or make the cycle inhabited by adding a
 terminating enum variant (for example `Option[Node]::None` or a nullary
 `Nil` variant). Pure struct cycles and all-recursive enums remain invalid.
 
-```agr
+```lore
 struct Good { i32 b; }
 i32 main() {
     Good g = Good { b: 5 };
@@ -1984,7 +1984,7 @@ Expected output:
 
 A recursive aggregate with an `Option` break is accepted:
 
-```agr
+```lore
 struct Node { i32 v; Option[Node] next; }
 i32 main() {
     Node n = Node { v: 4, next: Option[Node]::None };
@@ -2015,7 +2015,7 @@ dereference assignment target.
 
 **Trigger:**
 
-```agr,expect_error=E0329
+```lore,expect_error=E0329
 i32 main() {
     i32 x = 1;
     return *x;
@@ -2024,7 +2024,7 @@ i32 main() {
 
 **Fix:** dereference only reference parameters.
 
-```agr
+```lore
 i32 read(&i32 p) {
     return *p;
 }
@@ -2061,7 +2061,7 @@ move inside a loop, or moving an outer variable across a backward `goto`.
 
 **Trigger:**
 
-```agr,expect_error=E0401
+```lore,expect_error=E0401
 struct Point { i32 x; }
 i32 main() {
     Point p = Point { x: 1 };
@@ -2074,7 +2074,7 @@ i32 main() {
 **Fix:** use the binding that now owns the value, or reinitialize a moved
 variable before reuse.
 
-```agr
+```lore
 struct Point { i32 x; }
 i32 main() {
     Point p = Point { x: 1 };
@@ -2121,7 +2121,7 @@ or match scrutinee against active temporary borrows.
 
 **Trigger:**
 
-```agr,expect_error=E0402
+```lore,expect_error=E0402
 struct Point { i32 x; }
 void f(&mut Point a, Point b) { }
 i32 main() {
@@ -2134,7 +2134,7 @@ i32 main() {
 **Fix:** do not use a value directly while a conflicting borrow is active;
 pass a separate value or wait until after the call.
 
-```agr
+```lore
 struct Point { i32 x; }
 void take(&mut Point a, Point b) {
     a.x = a.x + b.x;
@@ -2166,7 +2166,7 @@ match arm. Reported at the assignment target start. Spec: §05.3, §07.2.
 
 **Trigger:**
 
-```agr,expect_error=E0403
+```lore,expect_error=E0403
 enum E { A, B }
 i32 main() {
     E e = E::A;
@@ -2180,7 +2180,7 @@ i32 main() {
 
 **Fix:** mutate after the borrow/match finishes, or use a separate variable.
 
-```agr
+```lore
 enum E { A, B }
 i32 main() {
     E e = E::A;
@@ -2217,7 +2217,7 @@ mutable slice-element borrow through a shared reference or shared slice.
 
 **Trigger:**
 
-```agr,expect_error=E0404
+```lore,expect_error=E0404
 struct Point { i32 x; }
 void f(&Point p) {
     p.x = 1;
@@ -2229,7 +2229,7 @@ i32 main() {
 
 **Fix:** declare the parameter `&mut T` and pass `&mut x`.
 
-```agr
+```lore
 struct Point { i32 x; }
 void f(&mut Point p) {
     p.x = 1;
@@ -2272,7 +2272,7 @@ non-reference global (§06.14). Reported at the `&` token (unresolved names use
 
 **Trigger:**
 
-```agr,expect_error=E0405
+```lore,expect_error=E0405
 void f(&i32 x) { }
 i32 main() {
     i32 a = 1;
@@ -2283,7 +2283,7 @@ i32 main() {
 
 **Fix:** borrow a local place or a supported temporary place (including a parenthesized or nested field/index temporary place).
 
-```agr
+```lore
 i32 read(&i32 x) {
     return *x;
 }
@@ -2312,7 +2312,7 @@ binding (`r = ...`). Reported at the target identifier. Spec: §05.3, §07.2.
 
 **Trigger:**
 
-```agr,expect_error=E0406
+```lore,expect_error=E0406
 void f(&mut i32 p) {
     p = 1;
 }
@@ -2323,7 +2323,7 @@ i32 main() {
 
 **Fix:** write through the reference (`*p = 1;`).
 
-```agr
+```lore
 void f(&mut i32 p) {
     *p = 1;
 }
@@ -2362,7 +2362,7 @@ payload binding (for example `Res moved = *r;` inside a match arm that read
 
 **Trigger:**
 
-```agr,expect_error=E0407
+```lore,expect_error=E0407
 struct Point { i32 x; }
 void f(&Point p) {
     Point q = *p;
@@ -2375,7 +2375,7 @@ i32 main() {
 **Fix:** read or copy Copy fields through the reference or slice element
 (`s[i].x`), take an element reference `&s[i]`, or match on `&s[i]`.
 
-```agr
+```lore
 struct Point { i32 x; }
 i32 read_x(&Point p) {
     return p.x;
@@ -2424,7 +2424,7 @@ provable lifetime.
 
 **Trigger:**
 
-```agr,expect_error=E0408
+```lore,expect_error=E0408
 &i32 escape() {
     i32 x = 1;
     return &x;
@@ -2437,7 +2437,7 @@ i32 main() {
 **Fix:** return a reference parameter (or a shared reference local copied from
 one), or borrow directly for a reference local.
 
-```agr
+```lore
 &i32 same(&i32 p) {
     return p;
 }
@@ -2475,14 +2475,14 @@ type token. Spec: §03.14, §11.1, §11.2.
 
 **Trigger:**
 
-```agr,expect_error=E0330
+```lore,expect_error=E0330
 extern "Rust" i32 f(i32 x);
 i32 main() { return 0; }
 ```
 
 **Fix:** use `extern "C"` and C-compatible value/pointer/reference/slice/string/callback types (FFI calls with pointer/slice/string/callback types require an `unchecked` block).
 
-```agr
+```lore
 extern "C" i32 abs(i32 x);
 i32 main() {
     print_i32(abs(-5));
@@ -2502,7 +2502,7 @@ Spec: §03.14, §06.11, §11.
 
 **Base message:** `invalid spawn or thread operation`
 
-**Meaning:** the callee of `spawn` is not a defined top-level Aegir function
+**Meaning:** the callee of `spawn` is not a defined top-level Lore function
 returning `void` (an unknown name is `E0318`), or a `Thread` value is
 discarded as an expression statement. Reported at the callee name or
 expression start. Spec: §10.1, §05.4.
@@ -2511,7 +2511,7 @@ expression start. Spec: §10.1, §05.4.
 
 **Trigger:**
 
-```agr,expect_error=E0331
+```lore,expect_error=E0331
 void worker() { }
 i32 main() {
     spawn worker();
@@ -2521,7 +2521,7 @@ i32 main() {
 
 **Fix:** bind the `Thread` and join or detach it.
 
-```agr
+```lore
 void worker() {
     print_str("done");
     print_nl();
@@ -2556,7 +2556,7 @@ Spec: §03.13, §10.1.
 
 **Trigger:**
 
-```agr,expect_error=E0332
+```lore,expect_error=E0332
 void worker(&i32 x) { }
 i32 main() {
     i32 x = 1;
@@ -2569,7 +2569,7 @@ i32 main() {
 **Fix:** pass owned Send values (or a synchronized `chan`/`mutex`/`atomic`
 handle) instead of borrowing across threads.
 
-```agr
+```lore
 void worker(chan c) {
     chan_send(c, 9);
 }
@@ -2614,7 +2614,7 @@ clauses, before the function body is checked.
 
 **Trigger:**
 
-```agr,expect_error=E0333
+```lore,expect_error=E0333
 i32 f(i32 x) requires print_bool(true);
 {
     return x;
@@ -2627,7 +2627,7 @@ i32 main() {
 **Fix:** use a pure `bool`/integer expression over parameters/locals (and
 `result`/`old(param)` where allowed).
 
-```agr
+```lore
 i32 f(i32 x) requires x > 0;
 {
     return x;
@@ -2659,7 +2659,7 @@ or adjust the contract; violations exit 101 and print source-located frames.
 
 **Trigger (`expect_exit=101`):**
 
-```agr
+```lore
 i32 f(i32 x) requires x > 0;
 {
     return x;
@@ -2673,7 +2673,7 @@ i32 main() {
 
 **Fix:** satisfy the precondition at every call site.
 
-```agr
+```lore
 i32 f(i32 x) requires x > 0;
 {
     return x;
@@ -2703,7 +2703,7 @@ entry value; `result` is the returned value. Reported at the `ensures` keyword.
 
 **Trigger (`expect_exit=101`):**
 
-```agr
+```lore
 i32 f(i32 x) ensures result > x;
 {
     return x;
@@ -2717,7 +2717,7 @@ i32 main() {
 
 **Fix:** make the return value/state satisfy the postcondition.
 
-```agr
+```lore
 i32 f(i32 x) ensures result > x;
 {
     return x + 1;
@@ -2747,7 +2747,7 @@ after an iteration/`continue`, before the next condition test. Reported at the
 
 **Trigger (`expect_exit=101`):**
 
-```agr
+```lore
 i32 main() {
     i32 k = 2;
     // expect-exit: 101
@@ -2762,7 +2762,7 @@ i32 main() {
 
 **Fix:** establish the invariant before entering and preserve it in the body.
 
-```agr
+```lore
 i32 main() {
     i32 k = 2;
     while (k > 0) invariant k >= 0 && k <= 2;
@@ -2784,7 +2784,7 @@ decrease from the previous iteration. Reported at the `decreases` keyword.
 
 **Trigger (`expect_exit=101`):**
 
-```agr
+```lore
 i32 main() {
     i32 k = 3;
     // expect-exit: 101
@@ -2799,7 +2799,7 @@ i32 main() {
 
 **Fix:** decrease a non-negative integer measure on every iteration.
 
-```agr
+```lore
 i32 main() {
     i32 k = 3;
     while (k > 0) decreases k;
@@ -2823,9 +2823,9 @@ loading (or import nesting exceeds the 256-level limit). Reported at the
 **Fix:** remove one import edge so the module graph is acyclic (create a small
 shared module for common declarations).
 
-```agr
+```lore
 // no_run: illustrative split-module fix (requires a second module file)
-// math_helper.agr: i32 double_it(i32 x) { return x * 2; }
+// math_helper.lore: i32 double_it(i32 x) { return x * 2; }
 import math_helper;
 i32 main() {
     print_i32(double_it(21)); print_nl(); // expect: 42
@@ -2841,13 +2841,13 @@ Spec: §14.1.
 
 **Base message:** `module not found`
 
-**Meaning:** an imported module has no matching `.agr`/`mod.agr` under the
+**Meaning:** an imported module has no matching `.lore`/`mod.lore` under the
 entry directory, stdlib root, or dependency roots (or is unreadable/too
 large). Reported at the `import` keyword with the module name as detail.
 
 **Fix:** correct the import path or add the module file / package dependency.
 
-```agr
+```lore
 import math;
 i32 main() {
     print_u64(math_gcd_u64(48, 18)); print_nl(); // expect: 6
@@ -2877,7 +2877,7 @@ generic declarations, or omit them on generic constructors/calls/methods and
 local variable annotations when the expected type, receiver, arguments, or
 initializer determine them.
 
-```agr
+```lore
 enum Box[T] { A(T) }
 i32 main() {
     Box[i32] x = Box[i32]::A(7);
@@ -2908,7 +2908,7 @@ instantiation depth exceeds 32. Reported at the type/`[`/instantiation.
 1..65536, do not store `Thread` in aggregates, and avoid unbounded generic
 recursion.
 
-```agr
+```lore
 i32 main() {
     i32[3] a = [1, 2, 3];
     print_i32(a[0] + a[1] + a[2]); print_nl(); // expect: 6
@@ -2933,7 +2933,7 @@ or at the index expression for a non-`i64` index.
 **Fix:** index arrays or `str` values with an `i64`, match array literal
 lengths to the declared array type, and assign only to array elements.
 
-```agr
+```lore
 i32 main() {
     i32[2] a = [10, 20];
     i64 i = 1;
@@ -2950,7 +2950,7 @@ Spec: §03.15, §04.17, §04.18.
 
 **Base message:** `invalid package manifest`
 
-**Meaning:** `lang.toml` (root or dependency/archive manifest) is
+**Meaning:** `lore.toml` (root or dependency/archive manifest) is
 missing/unreadable/oversized (>1 MiB or line >1023 bytes), contains NUL bytes,
 has malformed tables/keys/values, unknown fields/tables (with suggestions),
 missing/invalid `name`, invalid version/compiler constraint/semver constraint,
@@ -2963,10 +2963,10 @@ commands and package preparation.
 ```toml
 name = "demo"
 version = "0.1.0"
-entry = "main.agr"
+entry = "main.lore"
 ```
 
-Then `aegir build` in that directory succeeds when `main.agr` is valid:
+Then `lore build` in that directory succeeds when `main.lore` is valid:
 `name` is required; unknown fields produce suggestions.
 
 Spec: §15.1.
@@ -2980,27 +2980,27 @@ offline resolution without matching lock/vendor/cache), insecure or malformed
 source URL, dependency cycle/nesting >=32, conflicting same-name
 sources/versions, unsatisfiable semver constraints, failed git/curl fetch,
 archive checksum or Ed25519 signature mismatch, unsafe archive path/symlink or
-oversized archive, missing (`--locked`) or out-of-date `lang.lock`, audit
+oversized archive, missing (`--locked`) or out-of-date `lore.lock`, audit
 lock/vendor mismatch, vendored hash mismatch, unsatisfied `compiler`
 constraint, undeclared requested feature, failed package artifact build, or
 failed lock/vendor/copy writes. Emitted by package commands and package
 preparation.
 
 **Fix:** resolve the dependency/version/lock/signature/vendor/feature/
-compiler/artifact issue and rerun; use `aegir update`/`aegir fetch`/
-`aegir vendor`/`aegir audit` to repair resolution, lock, and vendor state.
+compiler/artifact issue and rerun; use `lore update`/`lore fetch`/
+`lore vendor`/`lore audit` to repair resolution, lock, and vendor state.
 
 ```toml
-# lang.toml (fixed dependency path)
+# lore.toml (fixed dependency path)
 name = "demo"
 version = "0.1.0"
-entry = "main.agr"
+entry = "main.lore"
 
 [dependencies]
 lib = { path = "../lib" }
 ```
 
-`aegir update` then `aegir build --locked --offline` verifies `lang.lock` and
+`lore update` then `lore build --locked --offline` verifies `lore.lock` and
 path/vendor trees.
 
 Spec: §15.2, §15.3, §15.5, §15.7.
@@ -3015,7 +3015,7 @@ length/capacity.
 
 **Trigger (`expect_exit=101`):**
 
-```agr
+```lore
 i32 main() {
     i32[2] a = [1, 2];
     i64 i = 2;
@@ -3027,7 +3027,7 @@ i32 main() {
 
 **Fix:** check the index or use a bounds-checked stdlib helper.
 
-```agr
+```lore
 i32 main() {
     i32[2] a = [1, 2];
     i64 i = 1;
@@ -3050,7 +3050,7 @@ or `str_slice` with invalid byte bounds/count (`start < 0`, `count < 0`,
 
 **Trigger (`expect_exit=101`):**
 
-```agr
+```lore
 i32 main() {
     str s = "abc";
     // expect-exit: 101
@@ -3061,7 +3061,7 @@ i32 main() {
 
 **Fix:** check indices/offsets against `str_len` before indexing or slicing.
 
-```agr
+```lore
 i32 main() {
     str s = "abc";
     print_i32(str_byte(s, 2)); print_nl(); // expect: 99
@@ -3081,7 +3081,7 @@ Spec: §03.17, §04.18.
 
 **Trigger (`expect_exit=101`):**
 
-```agr
+```lore
 i32 main() {
     // expect-exit: 101
     // expect-stderr: runtime error[R0012]: assertion failed
@@ -3092,7 +3092,7 @@ i32 main() {
 
 **Fix:** make the condition true or handle the failing case explicitly.
 
-```agr
+```lore
 i32 main() {
     assert(1 == 1);
     print_str("ok"); print_nl(); // expect: ok
@@ -3116,7 +3116,7 @@ capacity is `R0010` instead.
 
 **Trigger (`expect_exit=101`):**
 
-```agr
+```lore
 i32 main() {
     buf b = buf_new();
     // expect-exit: 101
@@ -3130,7 +3130,7 @@ i32 main() {
 
 **Fix:** bound the requested size and free buffers when done.
 
-```agr
+```lore
 i32 main() {
     buf b = buf_new();
     unchecked "R0013 docs example" {
@@ -3160,7 +3160,7 @@ dereference is the documented `unchecked` UB boundary, not a defined trap.
 
 **Trigger (`expect_exit=101`):**
 
-```agr
+```lore
 i32 main() {
     // expect-exit: 101
     // expect-stderr: runtime error[R0014]: null pointer dereference
@@ -3175,7 +3175,7 @@ i32 main() {
 **Fix:** establish a non-null valid pointer by construction or invariant
 before dereferencing; never dereference or offset a null pointer.
 
-```agr
+```lore
 i32 main() {
     i32 x = 7;
     unchecked "invariant: p points to live local x" {
@@ -3210,7 +3210,7 @@ catchable and `try` never catches them.
 
 **Trigger (`expect_exit=101`):**
 
-```agr
+```lore
 i32 main() {
     // expect-exit: 101
     // expect-stderr: runtime error[R0015]: uncaught exception
@@ -3223,7 +3223,7 @@ i32 main() {
 around `join`/`await` or a `scope` that may propagate a child exception) and
 inspect the bound `Error`.
 
-```agr
+```lore
 i32 main() {
     try {
         throw Error::Code(7);
@@ -3245,14 +3245,14 @@ Spec: §05.18, §05.20, §03.22, §08.2.
 
 **Base message:** `unused local variable`
 
-**Meaning:** `aegir lint` found a local (not starting `_`) that is never read,
+**Meaning:** `lore lint` found a local (not starting `_`) that is never read,
 assigned, borrowed, or otherwise used after its declaration.
 
 **Trigger:** `i32 unused = 5;` in `main`.
 
 **Fix:** delete the unused declaration (or name it `_unused` / use it).
 
-```agr
+```lore
 i32 main() {
     i32 used = 5;
     print_i32(used); print_nl(); // expect: 5
@@ -3270,13 +3270,13 @@ Spec: §17.2.
 
 **Meaning:** statements follow a `return`/`break`/`continue`/`goto`, a
 terminating labeled statement, or a terminating block/if/match in the same
-block. `aegir lint --fix` removes them.
+block. `lore lint --fix` removes them.
 
 **Trigger:** `return 0; i32 dead = 1;`.
 
 **Fix:** remove the unreachable statements (or move them before the transfer).
 
-```agr
+```lore
 i32 main() {
     i32 live = 1;
     return live - 1;
@@ -3297,7 +3297,7 @@ intentional and exempt.
 
 **Fix:** inspect the value with `match` or `option_unwrap_or`/`result_unwrap_or`.
 
-```agr
+```lore
 import collections::vec;
 i32 main() {
     Vec[i32] v = vec_new[i32]();
@@ -3317,14 +3317,14 @@ Spec: §17.2.
 
 **Base message:** `redundant cast to the operand's own type`
 
-**Meaning:** `x as T` where `x` already has type `T`. `aegir lint --fix`
+**Meaning:** `x as T` where `x` already has type `T`. `lore lint --fix`
 replaces the whole cast with the operand text.
 
 **Trigger:** `i32 y = x as i32;` where `x: i32`.
 
 **Fix:** remove the cast.
 
-```agr
+```lore
 i32 main() {
     i32 x = 3;
     i32 y = x;
@@ -3348,7 +3348,7 @@ enclosing scope.
 
 **Fix:** rename the inner binding.
 
-```agr
+```lore
 i32 main() {
     i32 x = 1;
     {
@@ -3375,7 +3375,7 @@ Spec: §17.2.
 
 **Fix:** remove the empty block or add the intended statements.
 
-```agr
+```lore
 i32 main() {
     if (true) {
         i32 n = 1;
@@ -3402,7 +3402,7 @@ syntax, or no `: reason` text.
 
 **Fix:** use a known code and a non-empty reason.
 
-```agr
+```lore
 i32 main() {
     // lint: allow(W0106): intentional empty else branch in test
     if (true) {
@@ -3434,7 +3434,7 @@ conversion exists. Reported at the `?` token.
 
 **Trigger:**
 
-```agr,expect_error=E0348
+```lore,expect_error=E0348
 Result[i32, str] f(Option[i32] o) {
     i32 v = o?;
     return Result[i32, str]::Ok(v);
@@ -3445,7 +3445,7 @@ i32 main() { return 0; }
 **Fix:** ensure the enclosing function returns a compatible result-like enum
 type, and propagate `Option` only in `Option`-returning functions.
 
-```agr
+```lore
 Result[i32, str] parse_pos(i32 x) {
     if (x < 0) {
         return Result[i32, str]::Err("negative");
@@ -3500,7 +3500,7 @@ fields through `self.field` and call helpers with Copy fields; keep drop-typed
 values out of aggregate fields/payloads and references out of drop-managed
 structs.
 
-```agr
+```lore
 struct Res { i32 id; }
 drop Res {
     print_i32(self.id);
@@ -3534,7 +3534,7 @@ annotation or an annotation containing a decoded NUL byte or another
 non-printable control byte, or `atomic_wait`/`atomic_wake_one`/
 `atomic_wake_all` is called outside any `unchecked` boundary. Every unchecked
 site requires a non-empty invariant/proof annotation; `waiver: <id>`
-annotations are validated by `aegir audit` against the waiver registry.
+annotations are validated by `lore audit` against the waiver registry.
 
 **Fix:** write a non-empty proof/invariant or a waiver reference, e.g.
 `unchecked "proof: bounds checked by caller" { ... }` or
@@ -3542,7 +3542,7 @@ annotations are validated by `aegir audit` against the waiver registry.
 protocols in an `unchecked` block whose annotation states the progress and
 ordering invariant (§10.11).
 
-```agr
+```lore
 i32 main() {
     i32 x = 0;
     unchecked "invariant: x remains 0" {
@@ -3571,7 +3571,7 @@ is asserted by generated C `_Static_assert`s and by `--emit=header`.
 
 **Fix:** write `@repr(c) struct Name { ... }` with C-compatible scalar/string/pointer/reference/slice/callback/struct fields.
 
-```agr
+```lore
 @repr(c) struct Pair {
     i32 a;
     i64 b;
@@ -3629,7 +3629,7 @@ constant assignment at the target identifier.
 expression, break cycles, use representable arithmetic/shift operands, and
 copy a constant into a local variable before mutating it.
 
-```agr
+```lore
 const BASE: i32 = 20;
 const DOUBLE: i32 = BASE * 2 + 2;
 const LABEL: str = "answer";
@@ -3669,7 +3669,7 @@ within the finite/subnormal range are valid. Reported at the literal token
 
 **Trigger:**
 
-```agr,expect_error=E0353
+```lore,expect_error=E0353
 i32 main() {
     f32 x = 1e40;
     return 0;
@@ -3679,7 +3679,7 @@ i32 main() {
 **Fix:** choose a magnitude representable in the target type, use `f64` when a
 wider range is needed, or construct the value with an explicit cast/conversion.
 
-```agr
+```lore
 i32 main() {
     f32 x = 1.5;
     print_f32(x); print_nl(); // expect: 1.5
@@ -3712,7 +3712,7 @@ general labels, `break`/`continue`, and `goto`.
 
 **Trigger:**
 
-```agr,expect_error=E0354
+```lore,expect_error=E0354
 i32 main() {
     while (true) {
         break missing;
@@ -3726,7 +3726,7 @@ with no loop label; define a unique label on the target loop and place
 `break`/`continue` inside that loop's body; target a unique label with
 `goto`.
 
-```agr
+```lore
 i32 main() {
     i32 n = 0;
     outer: while (n < 3) {
@@ -3758,7 +3758,7 @@ follows `do`, or follows a `do ... while (condition)` header.
 
 **Trigger:**
 
-```agr,expect_error=E0355
+```lore,expect_error=E0355
 i32 main() {
     loop invariant true; {
         break;
@@ -3769,7 +3769,7 @@ i32 main() {
 
 **Fix:** put the loop contract on a `while` or `for` statement, or remove it.
 
-```agr
+```lore
 i32 main() {
     i32 i = 0;
     while (i < 3) invariant i >= 0; {
@@ -3798,7 +3798,7 @@ expression start. Spec: §03.9, §04.14, §05.12.
 
 **Trigger:**
 
-```agr,expect_error=E0356
+```lore,expect_error=E0356
 i32 main() {
     i32 n = 1;
     i32 x = match (n) {
@@ -3811,7 +3811,7 @@ i32 main() {
 
 **Fix:** make every arm produce the same non-void result type.
 
-```agr
+```lore
 i32 main() {
     i32 n = 1;
     i32 x = match (n) {
@@ -3859,7 +3859,7 @@ defer's lexical scope (moves overlapping observed outer paths).
 
 **Trigger:**
 
-```agr,expect_error=E0357
+```lore,expect_error=E0357
 i32 main() {
     defer return 1;
     return 0;
@@ -3873,7 +3873,7 @@ move a disjoint field, instead). Reference-containing outer aggregates may be
 observed by `defer` when their references target storage that outlives the
 deferred execution; unsound reference lifetimes are `E0408`.
 
-```agr
+```lore
 i32 main() {
     i32 n = 1;
     {
@@ -3934,7 +3934,7 @@ post-body dependency pass.
 
 **Trigger:**
 
-```agr,expect_error=E0358
+```lore,expect_error=E0358
 global x: buf = buf_new();
 i32 main() { return 0; }
 ```
@@ -3942,7 +3942,7 @@ i32 main() { return 0; }
 **Fix:** use supported storage and satisfy single-thread/reference and
 acyclic initialization rules.
 
-```agr
+```lore
 global counter: i32 = 10;
 global label: str = "count";
 global step: i32 = 2;
@@ -3988,7 +3988,7 @@ function bodies are checked.
 
 **Trigger:**
 
-```agr,expect_error=E0359
+```lore,expect_error=E0359
 i32 add(i32 a, i32 b);
 i32 main() { return 0; }
 ```
@@ -3997,7 +3997,7 @@ i32 main() { return 0; }
 generic prototype) with the same/alpha-equivalent signature and matching
 contract clauses.
 
-```agr
+```lore
 i32 add(i32 a, i32 b) requires a >= 0;;
 i32 add(i32 x, i32 y) requires x >= 0; ensures result == x + y; {
     return x + y;
@@ -4043,7 +4043,7 @@ typing.
 
 **Trigger:**
 
-```agr,expect_error=E0360
+```lore,expect_error=E0360
 i32 main() {
     str s = $"x={1:65536}";
     return 0;
@@ -4053,7 +4053,7 @@ i32 main() {
 **Fix:** use the §02.16 grammar with a width in `1..65535` and a
 type-compatible specifier (see §03.21 and §04.22).
 
-```agr
+```lore
 i32 main() {
     print_str($"x={1:05d}"); print_nl(); // expect: x=00001
     print_str($"{255:X} {3.14159:.2f}"); print_nl(); // expect: FF 3.14
@@ -4088,7 +4088,7 @@ conflicting, unknown, or ambiguous label names are `E0354` (§05.18).
 
 **Trigger:**
 
-```agr,expect_error=E0361
+```lore,expect_error=E0361
 i32 main() {
     goto inside;
     {
@@ -4101,7 +4101,7 @@ i32 main() {
 **Fix:** target a label in the same or an enclosing scope, and keep labels and
 jumps from bypassing or re-entering declarations/defers in the target scope.
 
-```agr
+```lore
 i32 main() {
     i32 n = 0;
     goto done;
@@ -4140,7 +4140,7 @@ remain uncatchable; a `try` catches only explicit `Error` values.
 
 **Trigger:**
 
-```agr,expect_error=E0369
+```lore,expect_error=E0369
 i32 main() {
     throw 7;
     return 0;
@@ -4150,7 +4150,7 @@ i32 main() {
 **Fix:** throw only `Error` values, keep `try`/`throw` and throwing calls out
 of destructors and `defer` bodies, and catch or inspect the bound error.
 
-```agr
+```lore
 i32 main() {
     try {
         throw Error::Code(7);
@@ -4195,14 +4195,14 @@ value's signature is invalid:
   use `E0342`.
 
 Named function values and capture-free lambdas allocate nothing; closures with
-captures allocate one tracked immutable environment record at creation. Aegir
-function values are internal two-word `ag_fn { invoke, env }` values and are
+captures allocate one tracked immutable environment record at creation. Lore
+function values are internal two-word `lore_fn { invoke, env }` values and are
 not FFI-safe; C function-pointer callbacks are the separate raw `fn(...) ->
 ...` FFI surface (§11).
 
 **Trigger:**
 
-```agr,expect_error=E0370
+```lore,expect_error=E0370
 i32 inc(i64 x) { return x as i32; }
 i32 main() {
     fn(i32) -> i32 f = inc;
@@ -4213,7 +4213,7 @@ i32 main() {
 **Fix:** give function types valid value parameter/return types and use a
 named function or lambda whose signature matches exactly.
 
-```agr
+```lore
 i32 inc(i32 x) { return x + 1; }
 i32 apply(fn(i32) -> i32 f, i32 x) { return f(x); }
 i32 main() {
@@ -4250,7 +4250,7 @@ at the `?` token.
 
 **Trigger:**
 
-```agr,expect_error=E0409
+```lore,expect_error=E0409
 Result[i32, str] f(i32 x) {
     Result[i32, i32] r = Result[i32, i32]::Ok(x);
     i32 y = r?;
@@ -4262,7 +4262,7 @@ i32 main() { return 0; }
 **Fix:** implement `From[Source] for Target` for the operand error type, or
 make the operand and return error types identical.
 
-```agr
+```lore
 enum SmallErr { Code(i32), Flag(bool) }
 enum BigErr { Info(str), Level(i32) }
 impl From[SmallErr] for BigErr {
@@ -4313,7 +4313,7 @@ function name identifier.
 
 **Trigger:**
 
-```agr,expect_error=E0410
+```lore,expect_error=E0410
 extern "C" i32 ext(i32 x);
 i32 main() {
     fn(i32) -> i32 f = ext;
@@ -4324,7 +4324,7 @@ i32 main() {
 **Fix:** reference a defined non-generic, non-extern function, or wrap the
 needed behavior in a lambda expression.
 
-```agr
+```lore
 i32 inc(i32 x) { return x + 1; }
 i32 main() {
     fn(i32) -> i32 f = inc;
@@ -4360,7 +4360,7 @@ Reported at the captured identifier token.
 
 **Trigger:**
 
-```agr,expect_error=E0411
+```lore,expect_error=E0411
 struct S { i32 x; }
 i32 main() {
     S s = S { x: 1 };
@@ -4373,7 +4373,7 @@ i32 main() {
 **Fix:** capture only Copy values (copy the needed scalar out first), or pass
 non-Copy values explicitly as lambda parameters.
 
-```agr
+```lore
 struct S { i32 x; }
 i32 main() {
     S s = S { x: 1 };
@@ -4412,10 +4412,10 @@ those names report `E0347` with a rename hint. The detail names the keyword
 
 **Trigger:** `i32 for = 1;` (M3-valid identifier in M4+).
 
-**Fix:** rename the identifier. Renaming is ambiguous, so `aegir fix` does not
+**Fix:** rename the identifier. Renaming is ambiguous, so `lore fix` does not
 guess; follow [`docs/guide/migration/0.5.0-m4.md`](../guide/migration/0.5.0-m4.md).
 
-```agr
+```lore
 i32 main() {
     i32 for_count = 1;
     print_i32(for_count); print_nl(); // expect: 1
@@ -4443,7 +4443,7 @@ argument; `chan_recv` requires a mutable borrow `&mut v` of payload type `T`.
 
 **Trigger:**
 
-```agr,expect_error=E0372
+```lore,expect_error=E0372
 i32 main() {
     chan[i64] c = chan_create[i64](1);
     select {
@@ -4457,7 +4457,7 @@ i32 main() {
 **Fix:** use only the documented select arm forms with channel handles,
 matching payload types, mutable borrow targets, and at most one `default` arm.
 
-```agr
+```lore
 i32 main() {
     chan[i64] c = chan_create[i64](1);
     chan_send(c, 7);
@@ -4494,7 +4494,7 @@ acquire/release/acq_rel/seq_cst (no relaxed fence).
 
 **Trigger:**
 
-```agr,expect_error=E0373
+```lore,expect_error=E0373
 i32 main() {
     atomic a = atomic_create(1);
     i32 v = atomic_load_ord(a, "release");
@@ -4505,7 +4505,7 @@ i32 main() {
 **Fix:** pass the exact lowercase ordering string allowed for the operation
 (§10.7).
 
-```agr
+```lore
 i32 main() {
     atomic a = atomic_create(1);
     atomic_store_ord(a, 2, "release");
@@ -4534,9 +4534,9 @@ fix replaces the callee when the replacement has an identical signature.
 **Trigger:** calling `os_channel_create` from `import os;`.
 
 **Fix:** use the named replacement (`chan_create`, `chan_send`, `chan_recv`,
-`chan_close`) or run `aegir fix --rule deprecated-item`.
+`chan_close`) or run `lore fix --rule deprecated-item`.
 
-```agr
+```lore
 i32 main() {
     chan c = chan_create(1);
     chan_send(c, 42);
@@ -4567,7 +4567,7 @@ bound list over 16 entries (`E0205`). Duplicate method/parameter names use
 **Trigger:** `trait Show { str show(i32 v); }` (first parameter is not
 `Self`, reported at the parameter type).
 
-```agr,expect_error=E0362
+```lore,expect_error=E0362
 trait Show { str show(i32 v); }
 i32 main() { return 0; }
 ```
@@ -4576,7 +4576,7 @@ i32 main() { return 0; }
 value, list only declared traits with unique bounds, and keep at most 16
 bounds.
 
-```agr
+```lore
 trait Show {
     str show(Self v);
 }
@@ -4617,7 +4617,7 @@ or cycles use `E0367`.
 **Trigger:** `f[i32](1)` with `str f[T: Show](T x)` but no `impl Show for
 i32`.
 
-```agr,expect_error=E0363
+```lore,expect_error=E0363
 trait Show { str show(Self v); }
 str describe[T: Show](T x) { return x.show(); }
 i32 main() { print_str(describe[i32](1)); print_nl(); return 0; }
@@ -4627,7 +4627,7 @@ i32 main() { print_str(describe[i32](1)); print_nl(); return 0; }
 type, or strengthen implementation parameter bounds so they imply the
 target's bounds.
 
-```agr
+```lore
 trait Show { str show(Self v); }
 
 impl Show for i32 {
@@ -4660,7 +4660,7 @@ name token for ambiguous dispatch.
 
 **Trigger:** two `impl Show for i32` declarations.
 
-```agr,expect_error=E0364
+```lore,expect_error=E0364
 trait Show { str show(Self v); }
 impl Show for i32 { str show(i32 v) { return "a"; } }
 impl Show for i32 { str show(i32 v) { return "b"; } }
@@ -4670,7 +4670,7 @@ i32 main() { return 0; }
 **Fix:** keep at most one non-overlapping implementation per trait/target and
 make method names unambiguous for a receiver type.
 
-```agr
+```lore
 trait Show { str show(Self v); }
 
 impl Show for i32 { str show(i32 v) { return "i"; } }
@@ -4703,7 +4703,7 @@ identifier, or call method identifier.
 
 **Trigger:** an `impl Show for i32` missing `show`.
 
-```agr,expect_error=E0365
+```lore,expect_error=E0365
 trait Show { str show(Self v); }
 impl Show for i32 { }
 i32 main() { return 0; }
@@ -4712,7 +4712,7 @@ i32 main() { return 0; }
 **Fix:** implement exactly the trait's methods with matching signatures and
 only call methods provided by an implementation for the receiver type.
 
-```agr
+```lore
 trait Show { str show(Self v); }
 
 impl Show for i32 {
@@ -4746,7 +4746,7 @@ are E0419–E0424.)
 
 **Trigger:** `trait Show { str show(Self v); } i32 main() { Show x = 1; return 0; }`.
 
-```agr,expect_error=E0366
+```lore,expect_error=E0366
 trait Show { str show(Self v); }
 i32 main() { Show x = 1; return 0; }
 ```
@@ -4755,7 +4755,7 @@ i32 main() { Show x = 1; return 0; }
 values, blanket impls, or negative impls for other traits; declare generic
 traits with matching type parameters when trait arguments are needed.
 
-```agr
+```lore
 trait Show { str show(Self v); }
 
 impl Show for i32 { str show(i32 v) { return "i"; } }
@@ -4794,7 +4794,7 @@ matching depth 64 or target-bound validation depth 32).
 **Trigger:** mutually recursive supertraits `trait A: B {}` and `trait B: A
 {}`.
 
-```agr,expect_error=E0367
+```lore,expect_error=E0367
 trait A: B { }
 trait B: A { }
 i32 main() { return 0; }
@@ -4803,7 +4803,7 @@ i32 main() { return 0; }
 **Fix:** remove the cycle so supertraits and implementation bounds resolve
 acyclically.
 
-```agr
+```lore
 trait Eq { bool eq(Self a, Self b); }
 trait Ord: Eq { bool less(Self a, Self b); }
 
@@ -4843,7 +4843,7 @@ callback reference token.
 
 **Trigger:**
 
-```agr,expect_error=E0368
+```lore,expect_error=E0368
 i32 main() {
     i32 x = 1;
     *i32 p = &x as *i32;
@@ -4854,7 +4854,7 @@ i32 main() {
 **Fix:** move the raw pointer operation into an `unchecked` block with a
 proof/invariant or approved waiver annotation.
 
-```agr
+```lore
 i32 main() {
     i32 x = 1;
     unchecked "invariant: p points to live local x" {
@@ -4891,24 +4891,24 @@ changes the package interface hash.
 `pub`; another module imports it and calls `private_fn()`.
 
 ```text
-// support/e0371_mod.agr
+// support/e0371_mod.lore
 i32 private_fn() { return 2; }
 
-// main.agr
+// main.lore
 import support::e0371_mod;
 i32 main() { return private_fn() - 2; }
 ```
 
 ```text
-main.agr:3:12: error[E0371]: module-private declaration: module-private declaration is not visible outside its module
+main.lore:3:12: error[E0371]: module-private declaration: module-private declaration is not visible outside its module
 ```
 
 **Fix:** mark the declaration `pub` in its defining module and keep the
 signature/body accessible, or move private helpers into the calling module and
 call them there.
 
-```agr
-// main.agr (single-file illustration of the exported form)
+```lore
+// main.lore (single-file illustration of the exported form)
 pub i32 helper() { return 2; }
 
 i32 main() {
@@ -4935,7 +4935,7 @@ recursion in associated type bindings exceeds depth 32. Duplicate names use
 **Trigger:** `trait Iter { type Item; Self::Item next(Self s); }` implemented
 without `type Item = ...;`.
 
-```agr,expect_error=E0419
+```lore,expect_error=E0419
 trait Iter { type Item; Self::Item next(Self s); }
 struct S { i32 x; }
 impl Iter for S { Self::Item next(S s) { return s.x; } }
@@ -4944,7 +4944,7 @@ i32 main() { return 0; }
 
 **Fix:** declare each trait associated type and bind it in every impl.
 
-```agr
+```lore
 trait Iter { type Item; Self::Item next(Self s); }
 struct S { i32 x; }
 impl Iter for S {
@@ -4976,7 +4976,7 @@ chained projections `A::B::C`. Reported at the `::` token.
 **Trigger:** a projection names an associated type that no bound trait
 declares.
 
-```agr,expect_error=E0420
+```lore,expect_error=E0420
 trait Iter { type Item; Self::Item next(Self s); }
 struct S { i32 x; }
 impl Iter for S { type Item = i32; Self::Item next(S s) { return s.x; } }
@@ -4987,7 +4987,7 @@ i32 main() { S s = S { x: 1 }; bad[S](s); return 0; }
 **Fix:** project an associated type declared by a bound trait and provided by
 the concrete implementation.
 
-```agr
+```lore
 trait Iter { type Item; Self::Item next(Self s); }
 struct S { i32 x; }
 impl Iter for S {
@@ -5018,7 +5018,7 @@ trait-argument resolution. Reported at the bound/trait token.
 
 **Trigger:** `trait Show { ... }` is used as `Show[i32]` in a bound.
 
-```agr,expect_error=E0421
+```lore,expect_error=E0421
 trait Show { str show(Self v); }
 struct Box[T: Show[i32]] { T value; }
 i32 main() { return 0; }
@@ -5026,7 +5026,7 @@ i32 main() { return 0; }
 
 **Fix:** supply exactly the trait's declared type arguments.
 
-```agr
+```lore
 trait Show { str show(Self v); }
 impl Show for i32 { str show(i32 v) { return "ok"; } }
 struct Box[T: Show] { T value; }
@@ -5055,7 +5055,7 @@ impl parameter. Reported at the offending parameter/application token.
 
 **Trigger:** `F[_]` is applied to the wrong number of type arguments.
 
-```agr,expect_error=E0422
+```lore,expect_error=E0422
 struct Box[T] { T value; }
 struct W[F[_]] { i32 x; }
 i32 main() { W[i32] w = W[i32] { x: 0 }; return 0; }
@@ -5064,7 +5064,7 @@ i32 main() { W[i32] w = W[i32] { x: 0 }; return 0; }
 **Fix:** pass a matching-arity generic type constructor and apply `F` to the
 same arity.
 
-```agr
+```lore
 struct Box[T] { T value; }
 struct Wrap[F[_], T] { F[T] value; }
 
@@ -5090,7 +5090,7 @@ or call method identifier.
 
 **Trigger:** overlapping inherent impls both define `get`.
 
-```agr,expect_error=E0423
+```lore,expect_error=E0423
 struct Box[T] { T value; }
 impl Box[i32] { i32 get(Self b) { return 1; } }
 impl[T] Box[T] { i32 get(Box[T] b) { return 2; } }
@@ -5099,7 +5099,7 @@ i32 main() { return 0; }
 
 **Fix:** keep distinct method names in overlapping inherent impls.
 
-```agr
+```lore
 struct Box[T] { T value; }
 impl Box[i32] { i32 get(Self b) { return 1; } }
 impl[T] Box[T] { T value_of(Box[T] b) { return b.value; } }
@@ -5126,7 +5126,7 @@ or otherwise invalid target form. Reported at the target/method token.
 
 **Trigger:** an inherent method's first parameter has an unrelated type.
 
-```agr,expect_error=E0424
+```lore,expect_error=E0424
 struct S { i32 x; }
 struct T { i32 y; }
 impl S { i32 get(T t) { return t.y; } }
@@ -5135,7 +5135,7 @@ i32 main() { return 0; }
 
 **Fix:** make the first parameter `Self` (or the target type) by value.
 
-```agr
+```lore
 struct S { i32 x; }
 impl S { i32 get(Self s) { return s.x; } }
 
@@ -5163,7 +5163,7 @@ name, first method token, target type start, or type-parameter identifier.
 
 **Trigger:**
 
-```agr,expect_error=E0439
+```lore,expect_error=E0439
 struct Bad {
     &i64 r;
 }
@@ -5179,7 +5179,7 @@ i32 main() {
 as lock-free node handles are permitted), keep marker impls method-free, and
 add the matching type-parameter bound for generic impls.
 
-```agr
+```lore
 struct Node {
     *mut i64 p;
 }
@@ -5209,7 +5209,7 @@ for the same type). Reported at the second impl's trait name token.
 
 **Trigger:**
 
-```agr,expect_error=E0440
+```lore,expect_error=E0440
 struct S {
     i64 x;
 }
@@ -5224,7 +5224,7 @@ i32 main() {
 
 **Fix:** keep at most one marker implementation per type/trait.
 
-```agr
+```lore
 struct S {
     i64 x;
 }
@@ -5252,7 +5252,7 @@ attribute, type start, initializer start, or alias target identifier.
 
 **Trigger:**
 
-```agr,expect_error=E0441
+```lore,expect_error=E0441
 @thread_local global g: str = "x";
 
 i32 main() {
@@ -5263,7 +5263,7 @@ i32 main() {
 **Fix:** apply `@thread_local` to scalar bool/integer module globals with
 constant initializers.
 
-```agr
+```lore
 @thread_local global counter: i64 = 1;
 
 i32 main() {

@@ -1,5 +1,5 @@
-#ifndef AEGIR_VM_VM_H
-#define AEGIR_VM_VM_H
+#ifndef LORE_VM_VM_H
+#define LORE_VM_VM_H
 
 #include <stdbool.h>
 #include <stdint.h>

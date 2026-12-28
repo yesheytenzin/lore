@@ -1,7 +1,7 @@
 # 0003: Error Values, Typed Exceptions, and `Result`/`Option` `?` Propagation
 
 - **Status:** Accepted (extended by the M5 production-track error-value slice and the error-values completion slice)
-- **Author(s):** Aegir maintainers (production-track RFC set)
+- **Author(s):** Lore maintainers (production-track RFC set)
 - **Date:** 2026-12-22
 - **Feature matrix rows:** `errors.try_propagation`, `errors.try_option_custom`, `errors.error_conversion`, `types.function_values`, `types.static_fn_parameters`, `types.prelude`, `types.prelude_combinators`, `errors.exceptions`, `errors.cross_thread_exceptions`, `errors.exception_backtraces`, `memory.drop_raii`, `syntax.traits_impls`, `semantics.traits`, `diag.E0348`, `diag.E0369`, `diag.E0370`, `diag.E0409`, `diag.E0410`, `diag.E0411`, `diag.R0014`, `diag.R0015`; deferred rows `deferred.generic_constraints` (narrowed)
 - **Affects:** syntax / types / semantics / stdlib / runtime / verification
@@ -75,7 +75,7 @@ total and traps distinct.
 `Result[T, E]` has variants `Ok(T)` and `Err(E)`. `?` is postfix, at the same
 precedence level as field access and indexing:
 
-```agr
+```lore
 Result[i32, str] half(i32 x) {
     if (x % 2 != 0) {
         return Result[i32, str]::Err("odd");
@@ -109,7 +109,7 @@ Expected output: `9` then `-1`.
 returns `None` early), and custom enums with exactly two single-payload
 variants use variant 0 as success and variant 1 as error:
 
-```agr
+```lore
 Option[i32] opt_inc(Option[i32] o) {
     i32 v = o?;
     return Option[i32]::Some(v + 1);
@@ -141,7 +141,7 @@ The prelude declares `pub trait From[E] { Self from(E value); }`. Implement
 `From[SourceError] for TargetError` so `?` can convert a differing error type
 statically:
 
-```agr
+```lore
 enum LowErr { Code(i32) }
 enum HighErr { Level(i32) }
 impl From[LowErr] for HighErr {
@@ -170,7 +170,7 @@ type during conversion resolution.
 
 ### Function values, lambdas, and combinators
 
-```agr
+```lore
 i32 inc(i32 x) { return x + 1; }
 
 fn(i32) -> i32 make_adder(i32 n) {
@@ -197,7 +197,7 @@ captures.
 
 ### Typed exceptions and cross-thread propagation
 
-```agr
+```lore
 struct Res { i32 id; } // expect: defer
 drop Res { print_str("drop "); print_i32(self.id); print_nl(); } // expect: drop 4
 
@@ -381,7 +381,7 @@ in §02.17. Diagnostics are `E0348`, `E0369`, `E0370`, `E0409`,
    calls follow ordinary move/borrow/Send/exception rules and are treated as
    potentially throwing. Binding/initializing/returning/passing a function
    value with a mismatched signature is `E0370`. The 13 prelude combinators are
-   ordinary generic Aegir functions with `fn` parameters, so they accept named
+   ordinary generic Lore functions with `fn` parameters, so they accept named
    functions and closures interchangeably without combinator-body allocation;
    input moves and short-circuit callback behavior follow `match` semantics.
 8. **Exception typing.** `Error` is the fixed prelude non-generic two-variant
@@ -396,7 +396,7 @@ in §02.17. Diagnostics are `E0348`, `E0369`, `E0370`, `E0409`,
    directly in a `defer` body and `try` in a destructor/defer body are rejected
    (`E0357`/`E0369`).
 9. **Exceptions, evaluation, and cleanup.** `throw e;` evaluates `e` once
-   left-to-right, captures the active Aegir frame stack at the throw point
+   left-to-right, captures the active Lore frame stack at the throw point
    (innermost first, up to 32 retained frames plus the true activation total),
    and stores the `Error` and snapshot in thread-local pending state. A
    function is statically `may_throw` if its body contains `throw` or calls a
@@ -455,9 +455,9 @@ sign-off:
 
 * User-defined or generic exception types remain out of scope: `Error` is the
   fixed non-generic prelude enum with Copy `Message(str)`/`Code(i64)` payloads.
-* Passing Aegir function values or closures to/from C remains out of scope:
-  function values are internal `ag_fn { invoke, env }` values and are not
-  FFI-safe, and extern functions are not Aegir function values (`E0410`); C
+* Passing Lore function values or closures to/from C remains out of scope:
+  function values are internal `lore_fn { invoke, env }` values and are not
+  FFI-safe, and extern functions are not Lore function values (`E0410`); C
   function-pointer callbacks are accepted by the extended FFI RFC
   [0004](0004-ffi-contract.md) under `unchecked`.
 * Trait objects/dynamic dispatch, blanket implementations over bare type
@@ -482,42 +482,42 @@ sign-off:
 Error-value rules are enforced by type checking, effect scanning, and
 verifier checks, and are exercised by cross-engine/differential tests:
 
-* Conformance: `tests/conformance/errors/try_operator.agr` (Result Ok/Err,
-  chained `?`, variable operands); `tests/conformance/errors/try_option_custom.agr`
-  (Option and custom result-like `?`); `tests/conformance/errors/try_from_conversion.agr`
+* Conformance: `tests/conformance/errors/try_operator.lore` (Result Ok/Err,
+  chained `?`, variable operands); `tests/conformance/errors/try_option_custom.lore`
+  (Option and custom result-like `?`); `tests/conformance/errors/try_from_conversion.lore`
   (`From[LowErr] for HighErr`, custom result-like enums, generic
-  `impl[T] From[Option[T]]`); `tests/conformance/m5/function_values.agr`
+  `impl[T] From[Option[T]]`); `tests/conformance/m5/function_values.lore`
   (named function values, lambdas/captures, snapshots, nested closures, struct
-  fields/globals, generic apply); `tests/conformance/m5/combinators.agr` and
-  `combinators_closures.agr` (all 13 combinators with static functions and
-  closures, short-circuit/move semantics); `tests/conformance/semantics/generic_traits.agr`
+  fields/globals, generic apply); `tests/conformance/m5/combinators.lore` and
+  `combinators_closures.lore` (all 13 combinators with static functions and
+  closures, short-circuit/move semantics); `tests/conformance/semantics/generic_traits.lore`
   (generic trait declarations/arguments/impls);
-  `tests/conformance/errors/throw_try.agr`, `throw_skips_ensures.agr`,
-  `trap_uncaught_exception.agr`, `throw_try_thread.agr`,
-  `throw_return_in_try.agr`, `trap_not_catchable.agr`;
-  `tests/conformance/errors/thread_exception_join.agr`,
-  `thread_exception_scope.agr`, `trap_uncaught_exception_thread.agr`,
-  `trap_uncaught_exception_backtrace.agr`,
-  `trap_uncaught_exception_detached.agr` (join/await/scope propagation,
+  `tests/conformance/errors/throw_try.lore`, `throw_skips_ensures.lore`,
+  `trap_uncaught_exception.lore`, `throw_try_thread.lore`,
+  `throw_return_in_try.lore`, `trap_not_catchable.lore`;
+  `tests/conformance/errors/thread_exception_join.lore`,
+  `thread_exception_scope.lore`, `trap_uncaught_exception_thread.lore`,
+  `trap_uncaught_exception_backtrace.lore`,
+  `trap_uncaught_exception_detached.lore` (join/await/scope propagation,
   detached trap, backtrace frame lines and 32-frame truncation);
-  `tests/conformance/memory/drop_raii.agr` and `ensures_*_drop*.agr`.
-* Diagnostics: `tests/conformance/diagnostics/e0348_try_non_result.agr`,
-  `e0348_try_return_mismatch.agr`, `e0348_try_void.agr`,
-  `e0348_try_option_return.agr`, `e0348_try_option_payload.agr`,
-  `e0333_contract_call.agr`, `e0369_throw_non_error.agr`,
-  `e0369_try_in_drop.agr`, `e0369_throw_call_cleanup.agr`,
-  `e0409_missing_conversion.agr`, `e0409_from_wrong_source.agr`,
-  `e0370_fn_not_function.agr`, `e0370_fn_signature.agr`,
-  `e0370_fn_param_value.agr`, `e0370_fn_mismatch.agr`,
-  `e0410_extern_value.agr`, `e0410_generic_value.agr`,
-  `e0411_capture_block_const.agr`, `e0411_capture_noncopy.agr`,
-  `e0401_combinator_move.agr`, `tests/conformance/migration/e0347_fn_keyword.agr`,
-  and `tests/conformance/lint/w0103_ignored_result.agr`.
+  `tests/conformance/memory/drop_raii.lore` and `ensures_*_drop*.lore`.
+* Diagnostics: `tests/conformance/diagnostics/e0348_try_non_result.lore`,
+  `e0348_try_return_mismatch.lore`, `e0348_try_void.lore`,
+  `e0348_try_option_return.lore`, `e0348_try_option_payload.lore`,
+  `e0333_contract_call.lore`, `e0369_throw_non_error.lore`,
+  `e0369_try_in_drop.lore`, `e0369_throw_call_cleanup.lore`,
+  `e0409_missing_conversion.lore`, `e0409_from_wrong_source.lore`,
+  `e0370_fn_not_function.lore`, `e0370_fn_signature.lore`,
+  `e0370_fn_param_value.lore`, `e0370_fn_mismatch.lore`,
+  `e0410_extern_value.lore`, `e0410_generic_value.lore`,
+  `e0411_capture_block_const.lore`, `e0411_capture_noncopy.lore`,
+  `e0401_combinator_move.lore`, `tests/conformance/migration/e0347_fn_keyword.lore`,
+  and `tests/conformance/lint/w0103_ignored_result.lore`.
 * Verification/tooling: `tests/run-tests.sh --ref --native` runs all
   conformance programs on VM, reference interpreter, and native;
   `tests/tools/run_tool_tests.sh`, `tests/lsp/run_lsp_tests.py`,
-  grammar/tree-sitter corpus (`check_corpus.py`), `aegir doc --check`/
-  `aegir test --docs`, `aegir fmt`, `aegir lint`, and `spec-check --docs` cover
+  grammar/tree-sitter corpus (`check_corpus.py`), `lore doc --check`/
+  `lore test --docs`, `lore fmt`, `lore lint`, and `spec-check --docs` cover
   formatting/LSP/tooling/docs/grammar. `tests/verify/run_verify_tests.py`
   includes a `?` early-return path fragment in its mutation corpus.
 * Cost: `?` adds a tag test, optional `From` call, and early-return branch;

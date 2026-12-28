@@ -120,7 +120,7 @@ uint32_t nir_pool_sym(NirEmit *e, uint64_t bits) {
     for (i = 0; i < 8u; i++) {
         data[i] = (uint8_t)((bits >> (8u * i)) & 0xFFu);
     }
-    snprintf(name, sizeof(name), "ag_fp_%016" PRIx64, bits);
+    snprintf(name, sizeof(name), "lore_fp_%016" PRIx64, bits);
     e->pool[h & (e->cap_pool - 1u)].used = true;
     e->pool[h & (e->cap_pool - 1u)].bits = bits;
     e->pool[h & (e->cap_pool - 1u)].sym =

@@ -1,4 +1,4 @@
-# Aegir M5 — Types and Type Checking
+# Lore M5 — Types and Type Checking
 
 This section defines the type universe, typing rules, literal contextual
 typing, scopes, and name resolution. All types are **explicit** in
@@ -35,7 +35,7 @@ declarations with the same name in the type namespace collide with `E0302`).
 | `T[N]` | fixed-length array | N in 1..65,536; element type may be a Copy scalar (`bool`/integers/`f32`/`f64`/`str`), a Copy handle (`chan`/`mutex`/`atomic`), or a reference type (`&T`/`&mut T`, lexed as `&T[N]`/`&mut T[N]`); never `void`, arrays, `Thread`, or user aggregates (`E0343`); Copy for scalar/str elements, move-only for reference elements; §03.15 |
 | `struct Name { ... }` | user-defined product type | fields may be Copy scalars, nested structs/enums, fixed arrays of those, references (`&T`/`&mut T`, with §07.2 lexical-origin rules; drop-managed types cannot contain references, `E0349`), and inhabited recursive aggregate types (boxed pointer-sized values, §03.1/§07.8); move-only (§07.1); generic definitions §03.16 |
 | `enum Name { ... }` | user-defined sum type | variants with zero or more payload entries of any non-void value type except `Thread`, including references (with §07.2 lexical-origin rules) and inhabited recursive aggregate types; move-only (§07.1); generic definitions §03.16 |
-| `Option[T]`, `Result[T, E]` | prelude generic enums | defined in `stdlib/prelude.agr` and auto-imported (§14.2, §18.1) |
+| `Option[T]`, `Result[T, E]` | prelude generic enums | defined in `stdlib/prelude.lore` and auto-imported (§14.2, §18.1) |
 | `&T` | shared reference | read-only view of a local or caller target; allowed as a parameter, local, return, struct field, enum payload, array element (`&T[N]`), or generic type argument; Copy non-owning view subject to §07.2 lexical-origin rules |
 | `&mut T` | unique mutable reference | read-write view of a local or caller target; allowed in the same positions; Copy view that cannot be copied from a reference place (`E0402`) and is consumed/reborrowed under §07.2 |
 | `&[T]` | shared slice view | fat pointer `(ptr, len)` over contiguous `T` elements where `T` is any non-`void` storable value type without references, slices, or `Thread` (Copy scalars, `str`, handles, pointers, function values, arrays of those, structs, enums, nested collections, drop-managed types); read-only element access, Copy field reads, element references `&s[i]`, bounds-checked indexing/slicing; allowed as parameter/local/return; Copy view, not storable in fields/payloads/generic args (§03.22) |
@@ -564,7 +564,7 @@ lists.
 
 Example of legal shadowing:
 
-```agr
+```lore
 i32 main() {
     i32 x = 1;
     {
@@ -638,8 +638,8 @@ codes deterministic for tests and agents.
 3. **Main check:** after all signatures, constants, and globals are collected, require a
    function named `main` with return type `i32` and zero parameters (`E0315`;
    §06.5). Missing `main` is reported at line 1, column 1; a wrong signature is
-   reported at the `main` identifier. `aegir run`/`verify` always require
-   `main`; `aegir check`, `build`, `lint`, and LSP accept an accepted mainless
+   reported at the `main` identifier. `lore run`/`verify` always require
+   `main`; `lore check`, `build`, `lint`, and LSP accept an accepted mainless
    library module (§06.5) whose entry module exports a `pub` declaration or
    contains a `@test` function.
 4. **Body pass:** for each function body in top-level source order, check the
@@ -1058,7 +1058,7 @@ Exact positions and messages are normative in `spec/diagnostics.md`.
   Send (or a borrow
   expression passed to a reference parameter) is `E0332` at the argument
   start; sema checks each argument left-to-right after arity (`E0305`) and the
-  callee must be a defined Aegir function returning `void` (`E0331` at the
+  callee must be a defined Lore function returning `void` (`E0331` at the
   callee otherwise, `E0318` unknown).
 * `spawn f(args...)` evaluates arguments left-to-right exactly like a call
   (each by-value non-Copy argument moves at the spawn site), checks `E0306`
@@ -1394,13 +1394,13 @@ The M4 builtin functions added in §03.2 have the following typing:
   already use declaration-order LP64 C layout; `@repr(c)` additionally
   promises that layout to C consumers and is emitted in generated headers
   (§11.4).
-* **Exports.** An `extern "C"` declaration with a body is a defined Aegir
+* **Exports.** An `extern "C"` declaration with a body is a defined Lore
   function exported with its exact C symbol name. Its signature is checked by
   the same §11.2 FFI restrictions as an external declaration (`E0330`);
   `main` cannot be exported (`E0315`); generic exports are syntactically
-  rejected. Inside Aegir an exported function is callable like any defined
+  rejected. Inside Lore an exported function is callable like any defined
   function; in generated C it is emitted as a C-ABI wrapper under the exact
-  name forwarding to a static internal Aegir function. Signals/callbacks
+  name forwarding to a static internal Lore function. Signals/callbacks
   crossing the C boundary require `unchecked` at calls/invocations, and
   throwing exported/callback functions are rejected (`E0369`).
 
@@ -1535,7 +1535,7 @@ source order:
 
 ## §03.22 Traits, implementations, and generic bounds
 
-Aegir accepts a static-dispatch trait/constraint system with generic traits,
+Lore accepts a static-dispatch trait/constraint system with generic traits,
 associated types, a practical higher-kinded type-constructor subset, inherent
 methods, explicit implementations, and bounds (§06.16):
 
@@ -1977,7 +1977,7 @@ to or returned from functions and prelude combinators.
   is only known at runtime (conservative `may_throw`). FFI callback invocation
   remains `unchecked`-gated per §11.
 * **Representation and cost.** A function value is a two-word
-  `{invoke, env}` value (`ag_fn` in generated C); a named function value has a
+  `{invoke, env}` value (`lore_fn` in generated C); a named function value has a
   null environment and allocates nothing. A closure allocates one small
   immutable environment record only when it has one or more captures (via the
   runtime's tracked box allocation, reclaimed at process exit); capture-free
@@ -2052,7 +2052,7 @@ situations that unwind to an enclosing lexical `try`:
   `detach(handle)` leaves the thread unjoined; if a detached thread ends with
   an uncaught exception, it traps `R0015` from that child thread (with its
   preserved backtrace).
-* **Structured exception backtraces.** Throwing captures the active Aegir
+* **Structured exception backtraces.** Throwing captures the active Lore
   frame stack at the throw point (innermost first, up to 32 frames, plus the
   true activation total). The snapshot survives cross-function and
   cross-thread propagation (join/await/scope) and is reported when an

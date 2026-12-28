@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reference interpreter for Aegir M5 (spec version 0.6.0-m5).
+"""Reference interpreter for Lore M5 (spec version 0.6.0-m5).
 
 This is a clean, single-file, stdlib-only semantic oracle implementing the
 normative specification in spec/00-overview.md .. spec/08-errors.md and
@@ -7,8 +7,8 @@ spec/diagnostics.md.  It is not a compiler: it lexes, parses, type-checks,
 and directly evaluates the AST.
 
 CLI (mirrors docs/reference/cli.md):
-    refinterp.py run <file.agr> [-- args...]
-    refinterp.py check <file.agr>
+    refinterp.py run <file.lore> [-- args...]
+    refinterp.py check <file.lore>
     refinterp.py version
     refinterp.py --help
 """
@@ -28,7 +28,7 @@ from fractions import Fraction
 
 sys.setrecursionlimit(60000)
 
-VERSION = "aegir 0.6.0-m5"
+VERSION = "lore 0.6.0-m5"
 MAX_FILE_SIZE = 16_777_216
 MAX_IDENT = 255
 MAX_INT = 18_446_744_073_709_551_615
@@ -41,21 +41,21 @@ MAX_PARAMS = 255
 MAX_CALL_DEPTH = 1024
 
 USAGE_LINE = (
-    "usage: aegir run <file.agr> [-- args...] | aegir check <file.agr> | "
-    "aegir version | aegir --help"
+    "usage: lore run <file.lore> [-- args...] | lore check <file.lore> | "
+    "lore version | lore --help"
 )
 
-HELP_TEXT = """aegir - Aegir reference interpreter (M2; run/check/version/--help)
+HELP_TEXT = """lore - Lore reference interpreter (M2; run/check/version/--help)
 
 usage:
-  aegir run <file.agr> [-- args...]
-  aegir check <file.agr>
-  aegir version
-  aegir --help
+  lore run <file.lore> [-- args...]
+  lore check <file.lore>
+  lore version
+  lore --help
 
 commands:
-  run      compile and execute a single .agr file in the bytecode VM
-  check    parse and typecheck a single .agr file without executing it
+  run      compile and execute a single .lore file in the bytecode VM
+  check    parse and typecheck a single .lore file without executing it
   version  print the compiler version
   --help   print this help text
 """
@@ -17817,7 +17817,7 @@ def render_diagnostic(path, data, err):
 
 def usage_error(message):
     sys.stderr.buffer.write(
-        f"aegir: error: {message}\n{USAGE_LINE}\n".encode("utf-8", "replace")
+        f"lore: error: {message}\n{USAGE_LINE}\n".encode("utf-8", "replace")
     )
     sys.stderr.buffer.flush()
     return 2
@@ -17837,7 +17837,7 @@ def _merge_program(dst, src):
 
 def _stdlib_candidates():
     roots = []
-    env = os.environ.get("AEGIR_STDLIB")
+    env = os.environ.get("LORE_STDLIB")
     if env:
         roots.append(env)
     root = pathlib.Path(__file__).resolve().parents[2] / "stdlib"
@@ -18467,8 +18467,8 @@ def compile_source(path, data):
     def find_module(parts):
         rel = "/".join(parts)
         for r in search_roots:
-            for cand in (os.path.join(r, rel + ".agr"),
-                         os.path.join(r, rel, "mod.agr")):
+            for cand in (os.path.join(r, rel + ".lore"),
+                         os.path.join(r, rel, "mod.lore")):
                 if os.path.isfile(cand):
                     return cand
         return None
@@ -18526,8 +18526,8 @@ def compile_source(path, data):
 
 
 def read_source(path):
-    if not path.endswith(".agr"):
-        return None, usage_error("input file must have .agr extension")
+    if not path.endswith(".lore"):
+        return None, usage_error("input file must have .lore extension")
     try:
         with open(path, "rb") as f:
             return f.read(), None
@@ -18562,7 +18562,7 @@ def main(argv):
 
     if cmd == "run":
         if rest and rest[0] in ("-h", "--help"):
-            sys.stdout.write("usage: aegir run <file.agr> [-- args...]\n")
+            sys.stdout.write("usage: lore run <file.lore> [-- args...]\n")
             return 0
         if not rest:
             return usage_error("missing input file")
@@ -18629,7 +18629,7 @@ if __name__ == "__main__":
         raise
     except Exception as e:  # pragma: no cover - defensive internal error path
         sys.stderr.buffer.write(
-            f"aegir: internal error[E0000]: {e}\n".encode("utf-8", "replace")
+            f"lore: internal error[E0000]: {e}\n".encode("utf-8", "replace")
         )
         sys.stderr.buffer.flush()
         code = 1

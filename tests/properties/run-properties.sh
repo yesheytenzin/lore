@@ -4,21 +4,21 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
 PYTHON=${PYTHON:-python3}
-LANG_BIN=${1:-${LANG_BIN:-$ROOT/build/release/aegir}}
+LORE_BIN=${1:-${LORE_BIN:-$ROOT/build/release/lore}}
 COUNT=${PROPERTY_COUNT:-${PROP_SEEDS:-10}}
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/aegir-prop.XXXXXX")
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/lore-prop.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 failed=0
 seed=1
 while [ "$seed" -le "$COUNT" ]; do
-    prog="$TMP/p_$seed.agr"
+    prog="$TMP/p_$seed.lore"
     "$PYTHON" "$SCRIPT_DIR/gen.py" --seed "$seed" --out "$prog"
     set +e
-    "$LANG_BIN" run "$prog" > "$TMP/vm.$seed" 2> "$TMP/vm.err.$seed"
+    "$LORE_BIN" run "$prog" > "$TMP/vm.$seed" 2> "$TMP/vm.err.$seed"
     vmrc=$?
     "$PYTHON" "$ROOT/tools/reference/refinterp.py" run "$prog" > "$TMP/ref.$seed" 2> "$TMP/ref.err.$seed"
     refrc=$?
-    "$LANG_BIN" build "$prog" -O2 -o "$TMP/native.$seed" > "$TMP/build.$seed" 2>&1
+    "$LORE_BIN" build "$prog" -O2 -o "$TMP/native.$seed" > "$TMP/build.$seed" 2>&1
     brc=$?
     if [ "$brc" -eq 0 ]; then
         "$TMP/native.$seed" > "$TMP/nat.$seed" 2> "$TMP/nat.err.$seed"

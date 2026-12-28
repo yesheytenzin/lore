@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Generate a C <-> Aegir calling-convention test program.
+"""Generate a C <-> Lore calling-convention test program.
 
 Usage: gen_abi.py <seed> <prefix>
 
-Writes <prefix>.agr, <prefix>.c, and <prefix>.exp (the expected stdout, computed
+Writes <prefix>.lore, <prefix>.c, and <prefix>.exp (the expected stdout, computed
 here). Each program has random signatures of up to 14 parameters over scalars
 and @repr(c) structs, weighted toward homogeneous float structs. Every
-signature is called Aegir->C, C->Aegir, Aegir->Aegir, through function pointers
+signature is called Lore->C, C->Lore, Lore->Lore, through function pointers
 in both directions, and through a C callback. Callees hash all fields of all
 parameters and derive the result from the hash, so any misplaced byte shows.
 """
@@ -114,10 +114,10 @@ def hash_values(vals, h):
 
 def generate(seed):
     g = Gen(seed)
-    agr, main, expected = [], [], []
+    lore, main, expected = [], [], []
     c = ["#include <stdbool.h>", "#include <stdint.h>"]
     for name, fields in g.structs.items():
-        agr.append("@repr(c) struct %s { %s }" % (name, " ".join(
+        lore.append("@repr(c) struct %s { %s }" % (name, " ".join(
             "%s f%d;" % (f, i) for i, f in enumerate(fields))))
         c.append("typedef struct %s { %s } %s;" % (name, " ".join(
             "%s f%d;" % (g.ctype(f), i) for i, f in enumerate(fields)), name))
@@ -138,7 +138,7 @@ def generate(seed):
                 "uint64_t" if is_c else "u64", k, " ".join(parts),
                 g.result(ret, is_c, [0]))
 
-        agr += ['extern "C" %s c%d(%s);' % (ret, k, alist),
+        lore += ['extern "C" %s c%d(%s);' % (ret, k, alist),
                 'extern "C" u64 direct%d();' % k,
                 'extern "C" u64 callback%d(fn(%s) -> %s cb);' % (k, types, ret),
                 'extern "C" %s a%d(%s) { %s }' % (ret, k, alist, body(False)),
@@ -173,17 +173,17 @@ def generate(seed):
                         "print_nl(); }" % (bind, ret, callee, args,
                                            g.hash_code(ret, "r", False)))
             expected.append(want)
-    agr.append('i32 main() {\n    unchecked "proof: signatures match the C '
+    lore.append('i32 main() {\n    unchecked "proof: signatures match the C '
                'helper" {\n        %s\n    }\n    return 0;\n}'
                % "\n        ".join(main))
-    return agr, c, expected
+    return lore, c, expected
 
 
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
-    agr, c, expected = generate(int(sys.argv[1]))
-    for ext, lines in ((".agr", agr), (".c", c), (".exp", expected)):
+    lore, c, expected = generate(int(sys.argv[1]))
+    for ext, lines in ((".lore", lore), (".c", c), (".exp", expected)):
         with open(sys.argv[2] + ext, "w", encoding="utf-8") as f:
             f.write("".join("%s\n" % line for line in lines))
 

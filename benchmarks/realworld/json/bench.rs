@@ -1,4 +1,4 @@
-// JSON parser, validator and serializer. See bench.agr.
+// JSON parser, validator and serializer. See bench.lore.
 
 const MAX_DEPTH: i32 = 64;
 

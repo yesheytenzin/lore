@@ -1,6 +1,6 @@
 # Complexity and feature inventory (M5 + production safety)
 
-Aegir tracks surface complexity with explicit budgets enforced by
+Lore tracks surface complexity with explicit budgets enforced by
 `tools/spec-check/check_spec.py` and reported deterministically by
 `tools/complexity-report.py --json --check` (`make spec-check` and the agent
 harness run the checks). Budget increases require explicit justification in
@@ -16,7 +16,7 @@ conflicting Send/Share impl, `E0441` invalid thread-local declaration), and
 no traps, lint warnings, or prelude items. Runtime ABI bumps to 7 with
 additive runtime entry points; bytecode remains v9 with an additive global
 `BC_GLOBAL_TLS` flag. `stdlib/collections::lockfree` adds eight annotated
-`unchecked` sites reported by `aegir audit` (total 11 sites: 10 annotated,
+`unchecked` sites reported by `lore audit` (total 11 sites: 10 annotated,
 1 waived). `deferred.concurrency_advanced` is narrowed to forced preemption of
 pure-compute task loops and distributed/remote task surfaces; detailed
 justification is recorded in `spec/budgets.toml`.
@@ -267,7 +267,7 @@ are five runtime builtins (`fs_read_file`, `fs_write_file`, `fs_exists`,
 `arg_count`, `arg_at`) for the bootstrap lane, one compile diagnostic (`E0347`
 removed/changed syntax), and one lint warning (`W0200` use of deprecated item).
 The self-hosting subset compiler reuses the existing language surface inside
-`bootstrap/`. The deferred `compat_tooling` slice (versioned `lang.fmt.toml`
+`bootstrap/`. The deferred `compat_tooling` slice (versioned `lore.fmt.toml`
 formatter configuration and refreshed/extra editor packages) adds one accepted
 feature row (`tooling.fmt_config`), updates `tooling.tree_sitter_editors`, and
 removes `deferred.compat_tooling` with zero keyword/grammar/builtin/
@@ -354,8 +354,8 @@ reuse existing type syntax, E0330/E0351/E0368/E0369 are updated/reused, and
 bytecode v9 gains only additive `TY_FN_PTR` metadata plus
 `push_fn`/`call_indirect` opcodes; runtime ABI remains 7 with additive
 `rt_ffi_alloc`/`rt_ffi_free`/`rt_ffi_strlen`/`rt_ffi_str_copy`/
-`rt_ffi_str_to_cstr` helpers exposed through generated-header `ag_alloc`/
-`ag_free`/C-string helpers. Four accepted FFI feature rows replace the
+`rt_ffi_str_to_cstr` helpers exposed through generated-header `lore_alloc`/
+`lore_free`/C-string helpers. Four accepted FFI feature rows replace the
 deferred row, yielding 320 accepted / 4 deferred rows (324 total), with 51
 keywords, 101 grammar productions, 84 builtins, 97 compile diagnostics, 16
 runtime traps, 8 lint warnings, 22 prelude items, and 114 stdlib declarations.

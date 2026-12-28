@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 
-LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/aegir").resolve())
+LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/lore").resolve())
 PASS = 0
 FAIL = 0
 
@@ -41,19 +41,19 @@ def write(path: pathlib.Path, text: str) -> None:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="aegir-pkg-") as tdname:
+    with tempfile.TemporaryDirectory(prefix="lore-pkg-") as tdname:
         td = pathlib.Path(tdname)
         dep = td / "dep"
-        write(dep / "lang.toml", 'name = "libpkg"\nversion = "0.2.0"\n')
-        write(dep / "lib.agr", "pub i32 lib_value() {\n    return 41;\n}\n")
+        write(dep / "lore.toml", 'name = "libpkg"\nversion = "0.2.0"\n')
+        write(dep / "lib.lore", "pub i32 lib_value() {\n    return 41;\n}\n")
 
         app = td / "app"
-        write(app / "lang.toml",
-              'name = "app"\nversion = "0.1.0"\nentry = "main.agr"\n'
+        write(app / "lore.toml",
+              'name = "app"\nversion = "0.1.0"\nentry = "main.lore"\n'
               'compiler = ">=0.5.0"\nfeatures = ["fast"]\n\n'
               '[dependencies]\nlib = { path = "../dep" }\n\n'
               '[features]\nfast = []\n')
-        write(app / "main.agr",
+        write(app / "main.lore",
               'import lib;\n\ni32 main() {\n    print_i32(lib_value());\n    print_nl();\n    return 0;\n}\n')
 
         # 1. Build package from directory (no input argument), auto lock.
@@ -64,7 +64,7 @@ def main() -> int:
         if out.is_file():
             rr = subprocess.run([str(out)], stdout=subprocess.PIPE, text=True)
             check("package_runtime_output", rr.stdout == "41\n", repr(rr.stdout))
-        lock = app / "lang.lock"
+        lock = app / "lore.lock"
         check("lock_generated", lock.is_file())
         if lock.is_file():
             lt = lock.read_text()
@@ -79,7 +79,7 @@ def main() -> int:
         lock.unlink()
         r = run([LANG, "build", "--locked"], cwd=app)
         check("locked_missing_lock", r.returncode == 1 and "E0346" in r.stderr
-              and "lang.lock is missing" in r.stderr, r.stderr)
+              and "lore.lock is missing" in r.stderr, r.stderr)
         check("locked_missing_no_lock_created", not lock.exists())
         write(lock, lock_saved)
         # 3. Lock drift detection + update.
@@ -114,12 +114,12 @@ def main() -> int:
         r = run([LANG, "vendor", "--json"], cwd=app)
         check("vendor_ok", r.returncode == 0 and json.loads(r.stdout)["vendored"] == 1,
               r.stdout + r.stderr)
-        check("vendor_tree", (app / "vendor/lib/lang.toml").is_file()
-              and (app / "vendor/lib/lib.agr").is_file()
+        check("vendor_tree", (app / "vendor/lib/lore.toml").is_file()
+              and (app / "vendor/lib/lib.lore").is_file()
               and (app / "vendor/checksums.txt").is_file())
         r = run([LANG, "vendor", "--check", "--json"], cwd=app)
         check("vendor_check_ok", r.returncode == 0, r.stderr)
-        write(app / "vendor/lib/lib.agr", "i32 lib_value() {\n    return 99;\n}\n")
+        write(app / "vendor/lib/lib.lore", "i32 lib_value() {\n    return 99;\n}\n")
         r = run([LANG, "vendor", "--check"], cwd=app)
         check("vendor_tamper_check", r.returncode == 1 and "E0346" in r.stderr, r.stderr)
         r = run([LANG, "build", "--offline"], cwd=app)
@@ -137,85 +137,85 @@ def main() -> int:
         (dep / "leak.txt").unlink()
         # 7. Missing dependency path and cyclic dependency.
         bad = td / "missing_dep"
-        write(bad / "lang.toml",
-              'name = "bad"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+        write(bad / "lore.toml",
+              'name = "bad"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
               '[dependencies]\ngone = { path = "../nope" }\n')
-        write(bad / "main.agr", "i32 main() {\n    return 0;\n}\n")
+        write(bad / "main.lore", "i32 main() {\n    return 0;\n}\n")
         r = run([LANG, "build"], cwd=bad)
         check("missing_dep", r.returncode == 1 and "E0346" in r.stderr, r.stderr)
         cyc1 = td / "cyc1"
         cyc2 = td / "cyc2"
-        write(cyc1 / "lang.toml",
-              'name = "cyc1"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+        write(cyc1 / "lore.toml",
+              'name = "cyc1"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
               '[dependencies]\ncyc2 = { path = "../cyc2" }\n')
-        write(cyc1 / "main.agr", "i32 main() {\n    return 0;\n}\n")
-        write(cyc2 / "lang.toml",
-              'name = "cyc2"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+        write(cyc1 / "main.lore", "i32 main() {\n    return 0;\n}\n")
+        write(cyc2 / "lore.toml",
+              'name = "cyc2"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
               '[dependencies]\ncyc1 = { path = "../cyc1" }\n')
-        write(cyc2 / "main.agr", "i32 main() {\n    return 0;\n}\n")
+        write(cyc2 / "main.lore", "i32 main() {\n    return 0;\n}\n")
         r = run([LANG, "build"], cwd=cyc1)
         check("cyclic_dep", r.returncode == 1 and "E0346" in r.stderr
               and "cyclic" in r.stderr, r.stderr)
         # 8. Conflict: two parents depend on same name with different paths.
         dep2 = td / "dep2"
-        write(dep2 / "lang.toml", 'name = "libpkg2"\nversion = "0.1.0"\n')
-        write(dep2 / "lib.agr", "pub i32 lib2() {\n    return 1;\n}\n")
+        write(dep2 / "lore.toml", 'name = "libpkg2"\nversion = "0.1.0"\n')
+        write(dep2 / "lib.lore", "pub i32 lib2() {\n    return 1;\n}\n")
         left = td / "left"
         right = td / "right"
-        write(left / "lang.toml",
+        write(left / "lore.toml",
               'name = "left"\nversion = "0.1.0"\n\n'
               '[dependencies]\nlib = { path = "../dep" }\n')
-        write(left / "mod.agr", "pub i32 left_fn() {\n    return 1;\n}\n")
-        write(right / "lang.toml",
+        write(left / "mod.lore", "pub i32 left_fn() {\n    return 1;\n}\n")
+        write(right / "lore.toml",
               'name = "right"\nversion = "0.1.0"\n\n'
               '[dependencies]\nlib = { path = "../dep2" }\n')
-        write(right / "mod.agr", "pub i32 right_fn() {\n    return 1;\n}\n")
+        write(right / "mod.lore", "pub i32 right_fn() {\n    return 1;\n}\n")
         conf = td / "conflict"
-        write(conf / "lang.toml",
-              'name = "conflict"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+        write(conf / "lore.toml",
+              'name = "conflict"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
               '[dependencies]\nleft = { path = "../left" }\n'
               'right = { path = "../right" }\n')
-        write(conf / "main.agr", "i32 main() {\n    return 0;\n}\n")
+        write(conf / "main.lore", "i32 main() {\n    return 0;\n}\n")
         r = run([LANG, "build"], cwd=conf)
         check("dependency_conflict", r.returncode == 1 and "E0346" in r.stderr
               and "conflicts" in r.stderr, r.stderr)
         # 9. Manifest diagnostics: unknown field suggestion, unknown table,
         #    build script forbidden, deferred git source, NUL/size limits.
         mdir = td / "manifest_bad"
-        write(mdir / "main.agr", "i32 main() {\n    return 0;\n}\n")
-        write(mdir / "lang.toml", 'nmae = "x"\n')
+        write(mdir / "main.lore", "i32 main() {\n    return 0;\n}\n")
+        write(mdir / "lore.toml", 'nmae = "x"\n')
         r = run([LANG, "build"], cwd=mdir)
         check("manifest_unknown_suggest", r.returncode == 1 and "E0345" in r.stderr
               and "did you mean 'name'" in r.stderr, r.stderr)
-        write(mdir / "lang.toml", 'name = "x"\n[dependecies]\nlib = { path = "x" }\n')
+        write(mdir / "lore.toml", 'name = "x"\n[dependecies]\nlib = { path = "x" }\n')
         r = run([LANG, "build"], cwd=mdir)
         check("manifest_table_suggest", r.returncode == 1 and "E0345" in r.stderr
               and "did you mean" in r.stderr, r.stderr)
-        write(mdir / "lang.toml", 'name = "x"\nbuild = "evil.sh"\n')
+        write(mdir / "lore.toml", 'name = "x"\nbuild = "evil.sh"\n')
         r = run([LANG, "build"], cwd=mdir)
         check("manifest_build_forbidden", r.returncode == 1 and "E0345" in r.stderr
               and "build scripts" in r.stderr, r.stderr)
-        write(mdir / "lang.toml",
-              'name = "x"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+        write(mdir / "lore.toml",
+              'name = "x"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
               '[dependencies]\nlib = { git = "http://example.invalid/x" }\n')
         r = run([LANG, "build"], cwd=mdir)
         check("manifest_git_insecure", r.returncode == 1 and "E0346" in r.stderr
               and "https://" in r.stderr, r.stderr)
-        write(mdir / "lang.toml", 'name = "x"\nversion = "0.1.0"\nentry = "main.agr"\ncompiler = ">=99.0.0"\n')
+        write(mdir / "lore.toml", 'name = "x"\nversion = "0.1.0"\nentry = "main.lore"\ncompiler = ">=99.0.0"\n')
         r = run([LANG, "build"], cwd=mdir)
         check("manifest_compiler_constraint", r.returncode == 1 and "E0346" in r.stderr
               and "does not satisfy" in r.stderr, r.stderr)
-        (mdir / "lang.toml").write_bytes(b'name = "x"\x00\n')
+        (mdir / "lore.toml").write_bytes(b'name = "x"\x00\n')
         r = run([LANG, "build"], cwd=mdir)
         check("manifest_nul_rejected", r.returncode == 1 and "E0345" in r.stderr, r.stderr)
-        (mdir / "lang.toml").write_text('name = "x"\n' + "a" * 1024 + " = 1\n")
+        (mdir / "lore.toml").write_text('name = "x"\n' + "a" * 1024 + " = 1\n")
         r = run([LANG, "build"], cwd=mdir)
         check("manifest_line_limit", r.returncode == 1 and "E0345" in r.stderr, r.stderr)
-        (mdir / "lang.toml").write_text('name = "x"\n' + "#" * (1024 * 1024 + 10))
+        (mdir / "lore.toml").write_text('name = "x"\n' + "#" * (1024 * 1024 + 10))
         r = run([LANG, "build"], cwd=mdir)
         check("manifest_size_limit", r.returncode == 1 and "E0345" in r.stderr, r.stderr)
         # JSON error schema
-        write(mdir / "lang.toml", 'nmae = "x"\n')
+        write(mdir / "lore.toml", 'nmae = "x"\n')
         r = run([LANG, "build", "--json"], cwd=mdir)
         try:
             ej = json.loads(r.stdout)
@@ -226,19 +226,19 @@ def main() -> int:
             check("manifest_json_error", False, str(e))
         # 10. add/remove + package name validation.
         addpkg = td / "addpkg"
-        write(addpkg / "lang.toml", 'name = "addpkg"\nversion = "0.1.0"\nentry = "main.agr"\n')
-        write(addpkg / "main.agr", "i32 main() {\n    return 0;\n}\n")
+        write(addpkg / "lore.toml", 'name = "addpkg"\nversion = "0.1.0"\nentry = "main.lore"\n')
+        write(addpkg / "main.lore", "i32 main() {\n    return 0;\n}\n")
         r = run([LANG, "add", "lib", "--path", "../dep", "--json"], cwd=addpkg)
         check("add_dep", r.returncode == 0 and json.loads(r.stdout)["ok"] is True,
               r.stdout + r.stderr)
-        check("add_dep_manifest", "[dependencies]" in (addpkg / "lang.toml").read_text()
-              and (addpkg / "lang.lock").is_file())
+        check("add_dep_manifest", "[dependencies]" in (addpkg / "lore.toml").read_text()
+              and (addpkg / "lore.lock").is_file())
         r = run([LANG, "add", "lib", "--path", "../dep"], cwd=addpkg)
         check("add_duplicate", r.returncode == 1 and "E0346" in r.stderr, r.stderr)
         r = run([LANG, "add", "BadName", "--path", "../dep"], cwd=addpkg)
         check("add_bad_name", r.returncode == 1 and "E0345" in r.stderr, r.stderr)
         r = run([LANG, "remove", "lib", "--json"], cwd=addpkg)
-        check("remove_dep", r.returncode == 0 and "lib" not in (addpkg / "lang.toml").read_text(),
+        check("remove_dep", r.returncode == 0 and "lib" not in (addpkg / "lore.toml").read_text(),
               r.stdout + r.stderr)
         r = run([LANG, "remove", "lib"], cwd=addpkg)
         check("remove_missing", r.returncode == 1 and "E0346" in r.stderr, r.stderr)
@@ -247,15 +247,15 @@ def main() -> int:
         #     body/interface invalidation, determinism.
         capp = td / "cacheapp"
         cdep = td / "cachedep"
-        write(cdep / "lang.toml", 'name = "cdep"\nversion = "0.1.0"\n')
-        write(cdep / "cmod.agr", "pub i32 cached_value() {\n    return 7;\n}\n")
-        write(capp / "lang.toml",
-              'name = "capp"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+        write(cdep / "lore.toml", 'name = "cdep"\nversion = "0.1.0"\n')
+        write(cdep / "cmod.lore", "pub i32 cached_value() {\n    return 7;\n}\n")
+        write(capp / "lore.toml",
+              'name = "capp"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
               '[dependencies]\ncmod = { path = "../cachedep" }\n')
-        write(capp / "main.agr",
+        write(capp / "main.lore",
               'import cmod;\n\ni32 main() {\n    print_i32(cached_value());\n    print_nl();\n    return 0;\n}\n')
         cache_dir = td / "cache_store"
-        env = {"LANG_CACHE": str(cache_dir)}
+        env = {"LORE_CACHE": str(cache_dir)}
         r = run([LANG, "build"], cwd=capp, env=env)
         check("cache_build1", r.returncode == 0, r.stderr)
         bins = sorted(cache_dir.glob("*.bin"))
@@ -269,7 +269,7 @@ def main() -> int:
             # deterministic output matches fresh --no-cache build
             fresh = td / "fresh_bin"
             r2 = run([LANG, "build", "--no-cache", "-o", str(fresh)], cwd=capp,
-                     env={"LANG_CACHE": str(td / "unused_cache")})
+                     env={"LORE_CACHE": str(td / "unused_cache")})
             h1 = hashlib.sha256(bins[0].read_bytes()).hexdigest()
             h2 = hashlib.sha256(fresh.read_bytes()).hexdigest() if fresh.is_file() else ""
             check("cache_deterministic_binary", r2.returncode == 0 and h1 == h2,
@@ -304,7 +304,7 @@ def main() -> int:
             check("cache_symlink_victim_untouched",
                   hashlib.sha256(victim.read_bytes()).hexdigest() == victim_hash)
         # body-only change in dep -> lock drift, update -> new key
-        write(cdep / "cmod.agr", "pub i32 cached_value() {\n    return 8;\n}\n")
+        write(cdep / "cmod.lore", "pub i32 cached_value() {\n    return 8;\n}\n")
         r = run([LANG, "build"], cwd=capp, env=env)
         check("cache_body_change_lock_drift", r.returncode == 1 and "out of date" in r.stderr, r.stderr)
         r = run([LANG, "update"], cwd=capp)
@@ -315,8 +315,8 @@ def main() -> int:
         check("cache_body_new_key", len(bins2) == 2 and any(b.stem != key1 for b in bins2),
               f"{[b.name for b in bins2]}")
         # interface change (rename function/signature) -> main must change too; use return type change
-        write(cdep / "cmod.agr", "pub i64 cached_value() {\n    return 9 as i64;\n}\n")
-        write(capp / "main.agr",
+        write(cdep / "cmod.lore", "pub i64 cached_value() {\n    return 9 as i64;\n}\n")
+        write(capp / "main.lore",
               'import cmod;\n\ni32 main() {\n    print_i64(cached_value());\n    print_nl();\n    return 0;\n}\n')
         r = run([LANG, "update"], cwd=capp)
         check("cache_update_after_iface", r.returncode == 0, r.stderr)
@@ -326,8 +326,8 @@ def main() -> int:
         check("cache_iface_new_key", len(bins3) >= 3, f"{[b.name for b in bins3]}")
         # 11b. Cached `run --release` preserves program arguments and --link
         #      builds bypass the package executable cache.
-        write(cdep / "cmod.agr", "pub i32 cached_value() {\n    return 8;\n}\n")
-        write(capp / "main.agr",
+        write(cdep / "cmod.lore", "pub i32 cached_value() {\n    return 8;\n}\n")
+        write(capp / "main.lore",
               'import cmod;\n\ni32 main() {\n'
               '    print_i32(arg_count()); print_nl();\n'
               '    if (arg_count() > 0) { print_str(arg_at(0)); print_nl(); }\n'
@@ -350,7 +350,7 @@ def main() -> int:
         h2 = td / "h2.o"
         run(["cc", "-c", str(helper1), "-o", str(h1)])
         run(["cc", "-c", str(helper2), "-o", str(h2)])
-        write(capp / "main.agr",
+        write(capp / "main.lore",
               'import cmod;\n\nextern "C" i32 addh(i32 v);\n\n'
               'i32 main() {\n    print_i32(addh(cached_value())); print_nl();\n'
               '    return 0;\n}\n')
@@ -366,29 +366,29 @@ def main() -> int:
         o2 = subprocess.run([str(lin2)], stdout=subprocess.PIPE, text=True)
         check("cache_link_distinct", o1.stdout == "10\n" and o2.stdout == "17\n",
               f"{o1.stdout!r} {o2.stdout!r}")
-        write(capp / "main.agr",
+        write(capp / "main.lore",
               'import cmod;\n\ni32 main() {\n    print_i32(cached_value());\n'
               '    print_nl();\n    return 0;\n}\n')
         r = run([LANG, "update"], cwd=capp)
         check("cache_restore_update", r.returncode == 0, r.stderr)
         # Two programs of one package, and one outside it, do not share a binary.
         multi = td / "multi"
-        write(multi / "lang.toml", 'name = "multi"\nversion = "0.1.0"\nentry = "main.agr"\n')
+        write(multi / "lore.toml", 'name = "multi"\nversion = "0.1.0"\nentry = "main.lore"\n')
         program = "i32 main() {{\n    print_i32({});\n    print_nl();\n    return 0;\n}}\n"
-        write(multi / "main.agr", program.format(1))
-        write(multi / "tool.agr", program.format(2))
-        for target in (["main.agr"], ["tool.agr"], [], ["tool.agr"]):
-            want = "2\n" if target == ["tool.agr"] else "1\n"
+        write(multi / "main.lore", program.format(1))
+        write(multi / "tool.lore", program.format(2))
+        for target in (["main.lore"], ["tool.lore"], [], ["tool.lore"]):
+            want = "2\n" if target == ["tool.lore"] else "1\n"
             r = run([LANG, "run", "--release", *target], cwd=multi)
             check(f"cache_entry_{target}", r.stdout == want, f"{r.stdout!r} {r.stderr}")
         for value in (3, 4):
-            write(td / "loose.agr", program.format(value))
-            r = run([LANG, "run", "--release", "../loose.agr"], cwd=multi)
+            write(td / "loose.lore", program.format(value))
+            r = run([LANG, "run", "--release", "../loose.lore"], cwd=multi)
             check(f"cache_outside_{value}", r.stdout == f"{value}\n", f"{r.stdout!r} {r.stderr}")
         # 12. vendor offline build with fresh tree.
         r = run([LANG, "vendor"], cwd=capp)
         check("cacheapp_vendor", r.returncode == 0, r.stderr)
-        shutil.move(str(cdep / "cmod.agr"), str(td / "cmod_moved.agr"))
+        shutil.move(str(cdep / "cmod.lore"), str(td / "cmod_moved.lore"))
         r = run([LANG, "build", "--offline", "--no-cache", "-o", str(td / "offline_bin")],
                 cwd=capp, env=env)
         check("offline_vendor_build", r.returncode == 0, r.stderr)

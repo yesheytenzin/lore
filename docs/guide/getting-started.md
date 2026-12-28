@@ -1,10 +1,10 @@
-# Getting started with Aegir M5
+# Getting started with Lore M5
 
-By the end of this guide you can build the M5 compiler, run and check `.agr`
+By the end of this guide you can build the M5 compiler, run and check `.lore`
 programs, and write small programs using variables, types, control flow,
 functions, and the built-in print functions.
 
-This guide applies to Aegir `0.6.0-m5` (M5). The [normative
+This guide applies to Lore `0.6.0-m5` (M5). The [normative
 specification](../../spec/00-overview.md) is the source of truth; the
 [language reference](../reference/language.md) has the complete rules.
 
@@ -23,29 +23,29 @@ From the repository root:
 make
 ```
 
-This builds the compiler at `build/release/aegir`. Confirm the version and
+This builds the compiler at `build/release/lore`. Confirm the version and
 inspect the available commands:
 
 ```sh
-build/release/aegir version
-build/release/aegir --help
+build/release/lore version
+build/release/lore --help
 ```
 
-`aegir version` prints:
+`lore version` prints:
 
 ```text
-aegir 0.6.0-m5
+lore 0.6.0-m5
 ```
 
-M5 offers `aegir run <file.agr>` (VM or `--release` native), `aegir build <file.agr>`
-`aegir check <file.agr>`, `aegir version`, and `aegir --help`. See the [CLI
+M5 offers `lore run <file.lore>` (VM or `--release` native), `lore build <file.lore>`
+`lore check <file.lore>`, `lore version`, and `lore --help`. See the [CLI
 reference](../reference/cli.md).
 
 ## Hello, world
 
-Create a file named `hello.agr` containing one function, `main`:
+Create a file named `hello.lore` containing one function, `main`:
 
-```agr
+```lore
 i32 main() {
     print_str("hello, world");
     print_nl();
@@ -57,7 +57,7 @@ i32 main() {
 Run it:
 
 ```sh
-build/release/aegir run hello.agr
+build/release/lore run hello.lore
 ```
 
 Expected output:
@@ -74,10 +74,10 @@ syntax. The entry point must be exactly `i32 main()` with no parameters.
 To check a program without executing it, use:
 
 ```sh
-build/release/aegir check hello.agr
+build/release/lore check hello.lore
 ```
 
-On success `aegir check` prints nothing and exits `0`.
+On success `lore check` prints nothing and exits `0`.
 
 ## Variables and types
 
@@ -87,7 +87,7 @@ M2 has built-in types (`void`, `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`,
 Every local declaration has the form `Type name = expression;`; the type is
 required and the initializer is mandatory.
 
-```agr
+```lore
 i32 main() {
     i32 count = 3;
     i64 big = 9000000000;
@@ -139,7 +139,7 @@ Braces introduce a new scope, and a local declaration is allowed only directly
 inside a block (not as the unbraced body of an `if`, `while`, `for`, or
 `loop`).
 
-```agr
+```lore
 i32 main() {
     i32 sum = 0;
     i32 n = 1;
@@ -203,7 +203,7 @@ Top-level function declarations have the form
 `ReturnType name(ParamType param, ...) { ... }`. Functions may call functions
 defined later in the same file, and recursion is allowed.
 
-```agr
+```lore
 i32 is_even(i32 n) {
     if (n == 0) {
         return 1;
@@ -259,20 +259,20 @@ Only `print_nl` writes a newline; the other builtins add no trailing newline.
 ## Errors and traps
 
 Compile errors are reported as one three-line diagnostic on standard error and
-exit with code `1`. For example, this program (`bad.agr`) initializes an
+exit with code `1`. For example, this program (`bad.lore`) initializes an
 `i32` with a `bool`:
 
-```agr,expect_error=E0304
+```lore,expect_error=E0304
 i32 main() {
     i32 x = true;
     return 0;
 }
 ```
 
-`build/release/aegir check bad.agr` writes to stderr:
+`build/release/lore check bad.lore` writes to stderr:
 
 ```text
-bad.agr:2:13: error[E0304]: type mismatch in initializer
+bad.lore:2:13: error[E0304]: type mismatch in initializer
       i32 x = true;
               ^
 ```
@@ -293,7 +293,7 @@ runtime error[R0001]: division by zero
 
 to standard error, and exit with code `101`. For example:
 
-```agr,expect_exit=101
+```lore,expect_exit=101
 i32 main() {
     i32 a = 7;
     i32 b = 0;
@@ -319,7 +319,7 @@ runtime error[R0001]: division by zero
 
 A normal run exits with `main`'s returned `i32` masked to its low 8 bits:
 `return 0;` exits 0, `return 42;` exits 42, `return 256;` exits 0, and
-`return -1;` exits 255. CLI usage errors exit `2` and print `aegir: error:
+`return -1;` exits 255. CLI usage errors exit `2` and print `lore: error:
 <message>` plus a usage line to stderr.
 
 ## M1 types, matching, casts, and borrows
@@ -329,7 +329,7 @@ exhaustive `match`, explicit `as` casts, and checked moves/borrows with
 references (parameters, lexical locals, and non-escaping returns). Structs and enums are move-only values; locals and
 parameters stay mutable as in M0, and `mut` appears only in `&mut`.
 
-```agr
+```lore
 struct Point {
     i32 x;
     i32 y;
@@ -439,16 +439,16 @@ Build a native executable (plain C11 emitted from verified bytecode, compiled
 by `cc -O2` and linked with `librt`):
 
 ```sh
-build/release/aegir build hello.agr -o hello_native
+build/release/lore build hello.lore -o hello_native
 ./hello_native
-build/release/aegir run --release hello.agr
+build/release/lore run --release hello.lore
 ```
 
 Inspect deterministic IR or generated C without invoking `cc`:
 
 ```sh
-build/release/aegir build --emit=ir hello.agr
-build/release/aegir build --emit=c hello.agr
+build/release/lore build --emit=ir hello.lore
+build/release/lore build --emit=c hello.lore
 ```
 
 FFI uses `extern "C"` declarations covering scalars, flat structs, pointers,
@@ -456,7 +456,7 @@ references, slices, `str`/C strings, callbacks, and ownership helpers under
 the `unchecked` boundary (native links the symbol; the VM
 and reference interpreter trap `R0005` if an extern call executes):
 
-```agr
+```lore
 extern "C" i32 abs(i32 x);
 i32 main() {
     print_i32(abs(-5));
@@ -470,7 +470,7 @@ i32 main() {
 Concurrency uses 1:1 OS threads, channels, mutexes, and sequential-consistency
 atomics. A typical producer/consumer pattern:
 
-```agr
+```lore
 void producer(chan c, i32 n) {
     i32 i = 1;
     while (i <= n) {
@@ -515,8 +515,8 @@ Attach pure contract clauses to functions and loops and run the verification
 gate:
 
 ```sh
-build/release/aegir verify examples/tour/m3_tour.agr --list
-build/release/aegir run examples/tour/m3_tour.agr
+build/release/lore verify examples/tour/m3_tour.lore --list
+build/release/lore run examples/tour/m3_tour.lore
 ```
 
 Runtime contract violations trap `R0006`–`R0009` with source-located stack

@@ -32,12 +32,12 @@ keeping spec, host, bootstrap, tests, and docs in lockstep.
 
 | Stage | File | Notes |
 |---|---|---|
-| shared tables/helpers | `bootstrap/common.agr` | Flat structs with `buf`/`str` fields (<=16 fields), node/type/string tables, enum/variant tables, generic/trait/impl/monomorphization metadata in `TypeTab.gen`, contract/old-snapshot ranges, `num_str`, builtin names |
-| lexer | `bootstrap/lexer.agr` | Keyword/operator/punctuation token kinds (including `pub`/`trait`/`impl`/`fn`; token kinds `pub`=86, `trait`=87, `impl`=88, `fn`=89), predeclared `Thread`/`buf`; identifiers and decoded string literals interned in `StrTab`; token arrays in `TokTab` |
-| parser | `bootstrap/parser.agr` | Recursive descent with `Cursor` and active type-parameter scope; AST nodes as parallel columns in `AstTab`; child/name/contract/type-arg lists in `ListTab`; generics/bounds, traits/impls, method calls, enums/match, contracts, `extern "C"`, `spawn`, and enum constructors; imports must precede declarations |
-| sema | `bootstrap/sema.agr` | Scopes/slots and packed reference/move state in `SemaCtx`; type checks, literal coercion, generic instantiations and cached monomorphization, AST clone/substitution for generic bodies, trait/supertrait bound solving and coherence, static method dispatch, Option/Result `?` propagation, struct/enum/field/ref/array/call/spawn/extern/contract resolution, borrow/lifetime/move conflict checks, exhaustive match and Send checks; unsupported constructs fail cleanly |
-| C backend | `bootstrap/codegen.agr` | Typed union temporaries (`ag_val ag_tN`), deterministic `if`/`goto` control flow (short-circuit, `for`/`while` continue/step, contract checks and loop measures), dependency-ordered aggregate typedefs, enum tagged unions, generic function/method instances, `slot_get_opt`/`slot_try_push` and Result `?` early returns, extern prototypes/calls, spawn trampolines, bounds checks, builtins via `librt` |
-| CLI/loader | `bootstrap/main.agr` | `langc <entry.agr> [stdlib-root]`; module resolution/dedup, auto-loads `stdlib/prelude.agr`; emits C to stdout |
+| shared tables/helpers | `bootstrap/common.lore` | Flat structs with `buf`/`str` fields (<=16 fields), node/type/string tables, enum/variant tables, generic/trait/impl/monomorphization metadata in `TypeTab.gen`, contract/old-snapshot ranges, `num_str`, builtin names |
+| lexer | `bootstrap/lexer.lore` | Keyword/operator/punctuation token kinds (including `pub`/`trait`/`impl`/`fn`; token kinds `pub`=86, `trait`=87, `impl`=88, `fn`=89), predeclared `Thread`/`buf`; identifiers and decoded string literals interned in `StrTab`; token arrays in `TokTab` |
+| parser | `bootstrap/parser.lore` | Recursive descent with `Cursor` and active type-parameter scope; AST nodes as parallel columns in `AstTab`; child/name/contract/type-arg lists in `ListTab`; generics/bounds, traits/impls, method calls, enums/match, contracts, `extern "C"`, `spawn`, and enum constructors; imports must precede declarations |
+| sema | `bootstrap/sema.lore` | Scopes/slots and packed reference/move state in `SemaCtx`; type checks, literal coercion, generic instantiations and cached monomorphization, AST clone/substitution for generic bodies, trait/supertrait bound solving and coherence, static method dispatch, Option/Result `?` propagation, struct/enum/field/ref/array/call/spawn/extern/contract resolution, borrow/lifetime/move conflict checks, exhaustive match and Send checks; unsupported constructs fail cleanly |
+| C backend | `bootstrap/codegen.lore` | Typed union temporaries (`lore_val lore_tN`), deterministic `if`/`goto` control flow (short-circuit, `for`/`while` continue/step, contract checks and loop measures), dependency-ordered aggregate typedefs, enum tagged unions, generic function/method instances, `slot_get_opt`/`slot_try_push` and Result `?` early returns, extern prototypes/calls, spawn trampolines, bounds checks, builtins via `librt` |
+| CLI/loader | `bootstrap/main.lore` | `langc <entry.lore> [stdlib-root]`; module resolution/dedup, auto-loads `stdlib/prelude.lore`; emits C to stdout |
 
 Constraints when editing `bootstrap/`:
 
@@ -62,8 +62,8 @@ Constraints when editing `bootstrap/`:
   functions/contracts, `buf` buffers for dynamic scratch, flat structs (<=16
   fields) for state, `&mut` refs as parameters (or lexically scoped reference
   locals when needed), and explicit types/initializers.
-* Keep the host compiler build warning-free and `aegir fmt --check`/`aegir lint`
-  clean on `bootstrap/*.agr`; run those checks in `make gate`.
+* Keep the host compiler build warning-free and `lore fmt --check`/`lore lint`
+  clean on `bootstrap/*.lore`; run those checks in `make gate`.
 * Do not add compiler-private C helpers: use documented builtins/librt. Any
   new runtime builtin requires full spec/features/diagnostics/VM/native/ref
   parity per the normal contribution workflow.
@@ -72,8 +72,8 @@ Constraints when editing `bootstrap/`:
 
 ## Dual stdlib and parity
 
-`tests/bootstrap/cases/stdlib_subset.agr` and
-`tests/bootstrap/cases/stdlib_generics.agr` import the supported stdlib subset
+`tests/bootstrap/cases/stdlib_subset.lore` and
+`tests/bootstrap/cases/stdlib_generics.lore` import the supported stdlib subset
 modules (`prelude`, `io`, `testing`, `os`, `core`, `math`, `text::string`, and
 `collections/{vec,map,set}`). `make selfhost-test` compiles/runs them under
 stage1 and stage2, compares emitted C, and checks host fmt/lint/doc. Additional

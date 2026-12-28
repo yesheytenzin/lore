@@ -1,4 +1,4 @@
-// Script language: tokenizer, one-pass compiler and stack machine. See bench.agr.
+// Script language: tokenizer, one-pass compiler and stack machine. See bench.lore.
 package main
 
 import (

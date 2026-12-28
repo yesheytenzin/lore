@@ -1,6 +1,6 @@
 name = "demo"
 version = "0.1.0"
-entry = "main.agr"
+entry = "main.lore"
 features = ["fast"]
 [dependencies]
 lib = { path = "../lib" }

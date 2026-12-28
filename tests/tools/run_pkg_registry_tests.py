@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 
-LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/aegir").resolve())
+LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/lore").resolve())
 PASS = 0
 FAIL = 0
 
@@ -41,8 +41,8 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 def run(args, cwd=None, env=None, timeout=60):
     e = os.environ.copy()
-    for k in ("AEGIR_REGISTRY_TOKEN", "AEGIR_REGISTRY_TOKEN_FILE",
-              "AEGIR_REGISTRY_CA_FILE", "AEGIR_REGISTRY_KEY"):
+    for k in ("LORE_REGISTRY_TOKEN", "LORE_REGISTRY_TOKEN_FILE",
+              "LORE_REGISTRY_CA_FILE", "LORE_REGISTRY_KEY"):
         e.pop(k, None)
     if env:
         e.update(env)
@@ -65,8 +65,8 @@ def make_registry(root: pathlib.Path, name: str, version: str, value: int,
     (reg / "index").mkdir(parents=True, exist_ok=True)
     (reg / "pkg").mkdir(parents=True, exist_ok=True)
     src = root / f"arc-{name}-{version}"
-    write(src / "lang.toml", f'name = "{name}"\nversion = "{version}"\n')
-    write(src / "lib.agr", f"pub i32 reg_value() {{ return {value}; }}\n")
+    write(src / "lore.toml", f'name = "{name}"\nversion = "{version}"\n')
+    write(src / "lib.lore", f"pub i32 reg_value() {{ return {value}; }}\n")
     tar = reg / "pkg" / f"{name}-{version}.tar.gz"
     with tarfile.open(tar, "w:gz") as tf:
         tf.add(src, arcname=f"{name}-{version}")
@@ -90,10 +90,10 @@ def make_registry(root: pathlib.Path, name: str, version: str, value: int,
 def make_app(root: pathlib.Path, reg_url: str, name: str = "app",
              version_req: str = "*") -> pathlib.Path:
     app = root / name
-    write(app / "lang.toml",
-          f'name = "{name}"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+    write(app / "lore.toml",
+          f'name = "{name}"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
           f'[dependencies]\nrlib = {{ registry = "{reg_url}", version = "{version_req}" }}\n')
-    write(app / "main.agr",
+    write(app / "main.lore",
           "import lib;\n\ni32 main() {\n    print_i32(reg_value());\n"
           "    print_nl();\n    return 0;\n}\n")
     return app
@@ -215,8 +215,8 @@ def run_file_protocol_tests(td: pathlib.Path) -> None:
         (rroot / "index").mkdir(parents=True)
         (rroot / "pkg").mkdir(parents=True)
         src = base / "src"
-        write(src / "lang.toml", 'name = "rlib"\nversion = "1.0.0"\n')
-        write(src / "lib.agr", "pub i32 reg_value() { return 1; }\n")
+        write(src / "lore.toml", 'name = "rlib"\nversion = "1.0.0"\n')
+        write(src / "lib.lore", "pub i32 reg_value() { return 1; }\n")
         tar = rroot / "pkg" / "rlib-1.0.0.tar.gz"
         with tarfile.open(tar, "w:gz") as tf:
             tf.add(src, arcname="rlib-1.0.0")
@@ -227,7 +227,7 @@ def run_file_protocol_tests(td: pathlib.Path) -> None:
         r2 = run([LANG, "build"], cwd=app2)
         check(f"index_{name}_rejected",
               r2.returncode == 1 and "E0346" in r2.stderr
-              and not (app2 / "lang.lock").exists(), r2.stderr)
+              and not (app2 / "lore.lock").exists(), r2.stderr)
 
     good = ('[[version]]\nversion = "1.0.0"\nurl = "pkg/rlib-1.0.0.tar.gz"\n'
             'sha256 = "@SHA@"\n')
@@ -243,8 +243,8 @@ def run_file_protocol_tests(td: pathlib.Path) -> None:
     (rroot / "index").mkdir(parents=True)
     (rroot / "pkg").mkdir(parents=True)
     src = base / "src"
-    write(src / "lang.toml", 'name = "rlib"\nversion = "1.0.0"\n')
-    write(src / "lib.agr", "pub i32 reg_value() { return 1; }\n")
+    write(src / "lore.toml", 'name = "rlib"\nversion = "1.0.0"\n')
+    write(src / "lib.lore", "pub i32 reg_value() { return 1; }\n")
     tar = rroot / "pkg" / "rlib-1.0.0.tar.gz"
     with tarfile.open(tar, "w:gz") as tf:
         tf.add(src, arcname="rlib-1.0.0")
@@ -284,7 +284,7 @@ def run_file_protocol_tests(td: pathlib.Path) -> None:
               find_index_cache(app_c).read_bytes() == raw)
         # Offline builds from cached extracted sources verify the locked tree
         # hash, so tampering the source cache is a hard error.
-        srcs = [p for p in (app_c / "build/deps/registry").rglob("lib.agr")
+        srcs = [p for p in (app_c / "build/deps/registry").rglob("lib.lore")
                 if "/src/" in p.as_posix()]
         check("source_cache_present", len(srcs) == 1, str(srcs))
         if srcs:
@@ -295,11 +295,11 @@ def run_file_protocol_tests(td: pathlib.Path) -> None:
                   r.returncode == 1 and "E0346" in r.stderr
                   and "hash verification" in r.stderr, r.stderr)
 
-    # Failed `aegir update` keeps the existing lock untouched (rollback).
+    # Failed `lore update` keeps the existing lock untouched (rollback).
     app_r = make_app(td / "file", regurl, "rollback")
     r = run([LANG, "build"], cwd=app_r)
     check("rollback_initial_build", r.returncode == 0, r.stderr)
-    lock_before = (app_r / "lang.lock").read_bytes()
+    lock_before = (app_r / "lore.lock").read_bytes()
     idxp = reg / "index" / "rlib.toml"
     old_index = idxp.read_text()
     # Bump the semantic version and corrupt the digest so resolution fails
@@ -315,7 +315,7 @@ def run_file_protocol_tests(td: pathlib.Path) -> None:
     check("update_checksum_failure",
           r.returncode == 1 and "E0346" in r.stderr, r.stderr)
     check("update_failure_lock_unchanged",
-          (app_r / "lang.lock").read_bytes() == lock_before)
+          (app_r / "lore.lock").read_bytes() == lock_before)
     idxp.write_text(old_index)
     r = run([LANG, "update"], cwd=app_r)
     check("update_recovers_after_bad_index", r.returncode == 0, r.stderr)
@@ -334,16 +334,16 @@ def run_shared_dependency_tests(td: pathlib.Path) -> None:
         deps = []
         body = []
         for i, req in enumerate(ranges):
-            write(app / f"p{i}" / "lang.toml",
+            write(app / f"p{i}" / "lore.toml",
                   f'name = "p{i}"\nversion = "1.0.0"\n\n[dependencies]\n'
                   f'rlib = {{ registry = "file://{reg}", version = "{req}" }}\n')
-            write(app / f"p{i}" / f"m{i}.agr",
+            write(app / f"p{i}" / f"m{i}.lore",
                   f"import lib;\n\npub i32 v{i}() {{ return reg_value(); }}\n")
             deps.append(f'p{i} = {{ path = "p{i}" }}\n')
             body.append(f"import m{i};\n")
-        write(app / "lang.toml", f'name = "{name}"\nversion = "0.1.0"\n'
-              'entry = "main.agr"\n\n[dependencies]\n' + "".join(deps))
-        write(app / "main.agr", "".join(body) + "\ni32 main() {\n"
+        write(app / "lore.toml", f'name = "{name}"\nversion = "0.1.0"\n'
+              'entry = "main.lore"\n\n[dependencies]\n' + "".join(deps))
+        write(app / "main.lore", "".join(body) + "\ni32 main() {\n"
               f"    print_i32(v{len(ranges) - 1}()); print_nl();\n"
               "    return 0;\n}\n")
         r = run([LANG, "build"], cwd=app)
@@ -388,10 +388,10 @@ def run_tls_auth_tests(td: pathlib.Path) -> None:
         # Untrusted self-signed cert must fail without the configured CA.
         app_no_ca = make_app(td / "tls", url, "app_noca")
         r = run([LANG, "build"], cwd=app_no_ca,
-                env={"AEGIR_REGISTRY_TOKEN": token})
+                env={"LORE_REGISTRY_TOKEN": token})
         check("tls_untrusted_rejected",
               r.returncode == 1 and "E0346" in r.stderr
-              and not (app_no_ca / "lang.lock").exists(), r.stderr)
+              and not (app_no_ca / "lore.lock").exists(), r.stderr)
         check("tls_no_token_leak",
               token not in r.stderr and token not in r.stdout)
 
@@ -399,10 +399,10 @@ def run_tls_auth_tests(td: pathlib.Path) -> None:
         # temporary archive fragments.
         app_bad_auth = make_app(td / "tls", url, "app_badauth")
         r = run([LANG, "build"], cwd=app_bad_auth,
-                env={"AEGIR_REGISTRY_CA_FILE": str(cert)})
+                env={"LORE_REGISTRY_CA_FILE": str(cert)})
         check("auth_missing_rejected",
               r.returncode == 1 and "E0346" in r.stderr
-              and not (app_bad_auth / "lang.lock").exists(), r.stderr)
+              and not (app_bad_auth / "lore.lock").exists(), r.stderr)
         leftovers = [p for p in (app_bad_auth / "build").rglob("*")
                      if p.is_file() and ".tmp." in p.name] \
             if (app_bad_auth / "build").is_dir() else []
@@ -410,13 +410,13 @@ def run_tls_auth_tests(td: pathlib.Path) -> None:
 
         # Correct CA + bearer token from environment succeeds end-to-end.
         app = make_app(td / "tls", url, "app")
-        env = {"AEGIR_REGISTRY_CA_FILE": str(cert),
-               "AEGIR_REGISTRY_TOKEN": token}
+        env = {"LORE_REGISTRY_CA_FILE": str(cert),
+               "LORE_REGISTRY_TOKEN": token}
         r = run([LANG, "build", "-j2"], cwd=app, env=env)
         check("tls_auth_build", r.returncode == 0, r.stderr)
         if r.returncode == 0:
             check("tls_auth_output", run([str(app / "build/release/main")]).stdout == "33\n")
-            lock1 = (app / "lang.lock").read_text()
+            lock1 = (app / "lore.lock").read_text()
             check("tls_auth_lock_shape",
                   'source = "registry"' in lock1 and 'checksum = "' in lock1
                   and 'version = "1.0.0"' in lock1, lock1)
@@ -445,23 +445,23 @@ def run_tls_auth_tests(td: pathlib.Path) -> None:
         tokfile.write_text(token + "\n")
         app_tf = make_app(td / "tls", url, "app_tokenfile")
         r = run([LANG, "build"], cwd=app_tf,
-                env={"AEGIR_REGISTRY_CA_FILE": str(cert),
-                     "AEGIR_REGISTRY_TOKEN_FILE": str(tokfile)})
+                env={"LORE_REGISTRY_CA_FILE": str(cert),
+                     "LORE_REGISTRY_TOKEN_FILE": str(tokfile)})
         check("auth_token_file_build", r.returncode == 0, r.stderr)
         # Symlinked token file is rejected.
         link = td / "token-link.txt"
         link.symlink_to(tokfile)
         app_tl = make_app(td / "tls", url, "app_tokenlink")
         r = run([LANG, "build"], cwd=app_tl,
-                env={"AEGIR_REGISTRY_CA_FILE": str(cert),
-                     "AEGIR_REGISTRY_TOKEN_FILE": str(link)})
+                env={"LORE_REGISTRY_CA_FILE": str(cert),
+                     "LORE_REGISTRY_TOKEN_FILE": str(link)})
         check("auth_token_file_symlink_rejected",
               r.returncode == 1 and "E0346" in r.stderr, r.stderr)
         # Malformed token (newline injection) is rejected without fetching.
         app_ti = make_app(td / "tls", url, "app_tokeninject")
         r = run([LANG, "build"], cwd=app_ti,
-                env={"AEGIR_REGISTRY_CA_FILE": str(cert),
-                     "AEGIR_REGISTRY_TOKEN": token + "\nX-Evil: 1"})
+                env={"LORE_REGISTRY_CA_FILE": str(cert),
+                     "LORE_REGISTRY_TOKEN": token + "\nX-Evil: 1"})
         check("auth_token_injection_rejected",
               r.returncode == 1 and "E0346" in r.stderr
               and "invalid characters" in r.stderr, r.stderr)
@@ -472,11 +472,11 @@ def run_tls_auth_tests(td: pathlib.Path) -> None:
         app_red = make_app(td / "tls", f"https://127.0.0.1:{srv.port}/repo/redirect",
                            "app_redirect")
         r = run([LANG, "build"], cwd=app_red,
-                env={"AEGIR_REGISTRY_CA_FILE": str(cert),
-                     "AEGIR_REGISTRY_TOKEN": token})
+                env={"LORE_REGISTRY_CA_FILE": str(cert),
+                     "LORE_REGISTRY_TOKEN": token})
         check("tls_insecure_redirect_rejected",
               r.returncode == 1 and "E0346" in r.stderr
-              and not (app_red / "lang.lock").exists(), r.stderr)
+              and not (app_red / "lore.lock").exists(), r.stderr)
         srv.force_redirect = None
 
         # Deterministic lockfile across clean app/cache states.
@@ -485,13 +485,13 @@ def run_tls_auth_tests(td: pathlib.Path) -> None:
         check("tls_second_build", r2.returncode == 0, r2.stderr)
         if r.returncode == 0 and r2.returncode == 0:
             check("tls_lock_deterministic",
-                  (app / "lang.lock").read_bytes() == (app2 / "lang.lock").read_bytes())
+                  (app / "lore.lock").read_bytes() == (app2 / "lore.lock").read_bytes())
     finally:
         srv.close()
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="aegir-reg-") as tdname:
+    with tempfile.TemporaryDirectory(prefix="lore-reg-") as tdname:
         td = pathlib.Path(tdname)
         run_file_protocol_tests(td)
         run_shared_dependency_tests(td)

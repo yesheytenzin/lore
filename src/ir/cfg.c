@@ -122,7 +122,7 @@ static void cbuf_str(CfgBuf *b, const char *s) {
 }
 
 static void cbuf_fmt(CfgBuf *b, const char *fmt, ...)
-    AEGIR_PRINTF_FMT(2, 3);
+    LORE_PRINTF_FMT(2, 3);
 
 static void cbuf_fmt(CfgBuf *b, const char *fmt, ...) {
     char stack_buf[512];

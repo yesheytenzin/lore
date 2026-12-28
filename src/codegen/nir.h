@@ -1,5 +1,5 @@
-#ifndef AEGIR_CODEGEN_NIR_H
-#define AEGIR_CODEGEN_NIR_H
+#ifndef LORE_CODEGEN_NIR_H
+#define LORE_CODEGEN_NIR_H
 
 /* Low-level SSA IR of the direct machine-code backend.
  *
@@ -263,7 +263,7 @@ typedef struct NirTarget {
     uint8_t ret_gpr[4];
     uint32_t nargs_gpr;
     uint32_t nargs_fpr;
-    uint32_t nret_gpr; /* results of Aegir-to-Aegir calls */
+    uint32_t nret_gpr; /* results of Lore-to-Lore calls */
     uint32_t nret_fpr;
 } NirTarget;
 

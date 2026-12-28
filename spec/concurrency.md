@@ -1,6 +1,6 @@
-# Aegir M2 — Concurrency Model
+# Lore M2 — Concurrency Model
 
-This section is normative for M2. Aegir uses **1:1 OS threads** with explicit
+This section is normative for M2. Lore uses **1:1 OS threads** with explicit
 message passing and locks; there is no hidden scheduler, async runtime, or
 implicit synchronization in safe code.
 
@@ -10,7 +10,7 @@ A `spawn f();` expression statement inside a `scope` block is accepted without n
 
 * `spawn name(args...)` is an expression of type `Thread` (`spawn_expr`,
   grammar `spawn_expr`). `name` MUST resolve to a top-level, body-defined
-  Aegir function (not a builtin, not an `extern` declaration) whose return type
+  Lore function (not a builtin, not an `extern` declaration) whose return type
   is `void`; otherwise `E0331` at the callee name (unknown callee is `E0318`).
   The argument list is checked and evaluated left-to-right exactly like a call
   (`E0305` arity, `E0306` argument type). The spawned function runs on a new OS
@@ -138,7 +138,7 @@ unwound across C frames; `join` has no error/panic result in M2. Printing
 builtins are serialized per call so concurrent prints do not interleave inside
 a single write.
 
-`aegir build`/`aegir run --release` generate native calls to the runtime
+`lore build`/`lore run --release` generate native calls to the runtime
 (`rt_thread_*`, `rt_chan_*`, `rt_mutex_*`, `rt_atomic_*`); the dev VM and the
 Python reference interpreter implement the same primitives with the same
 observable behavior (including blocking, close/drain, and trap exit code).
@@ -337,7 +337,7 @@ scoped and are not auto-joined by scope exit.
 ## §10.10 Stackful async tasks, work stealing, and timers
 
 * **Syntax/API.** `async f(args...)` is a spawn expression with the same
-  callee/argument rules as `spawn` (defined top-level Aegir function returning
+  callee/argument rules as `spawn` (defined top-level Lore function returning
   `void`, Send arguments, left-to-right evaluation/moves, `E0331`/`E0318`/
   `E0305`/`E0306`/`E0332`) that returns a move-only `Thread` handle representing
   a scheduled task instead of an OS thread. `await(t)` consumes `t` and blocks
@@ -455,11 +455,11 @@ scheduling hint.
   cannot occur; popped nodes remain in a retirement list until destroy.
   `LfStack`/`LfQueue` explicitly `impl Send`/`impl Share` so scoped borrows
   can share a handle with workers. All stdlib sites carry inline `unchecked`
-  invariant annotations and are reported by `aegir audit`.
+  invariant annotations and are reported by `lore audit`.
 * **Safety boundary.** Lock-free algorithms using these primitives require a
   manual progress/ordering proof (ABA avoidance, no lost wakeup, no data-race
   on non-atomic state); the `unchecked` annotation records that obligation and
-  `aegir audit` reports each site. Safe atomic/CAS/fence operations remain
+  `lore audit` reports each site. Safe atomic/CAS/fence operations remain
   checked/typed as §10.6–§10.7.
 
 ## §10.12 Thread-local state and per-thread allocators

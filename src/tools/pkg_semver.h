@@ -1,5 +1,5 @@
-#ifndef AEGIR_TOOLS_PKG_SEMVER_H
-#define AEGIR_TOOLS_PKG_SEMVER_H
+#ifndef LORE_TOOLS_PKG_SEMVER_H
+#define LORE_TOOLS_PKG_SEMVER_H
 
 #include <stdbool.h>
 

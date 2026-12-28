@@ -1,5 +1,5 @@
-#ifndef AEGIR_CODEGEN_LLVM_H
-#define AEGIR_CODEGEN_LLVM_H
+#ifndef LORE_CODEGEN_LLVM_H
+#define LORE_CODEGEN_LLVM_H
 
 #include <stdbool.h>
 #include <stddef.h>

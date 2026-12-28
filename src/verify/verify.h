@@ -1,5 +1,5 @@
-#ifndef AEGIR_VERIFY_VERIFY_H
-#define AEGIR_VERIFY_VERIFY_H
+#ifndef LORE_VERIFY_VERIFY_H
+#define LORE_VERIFY_VERIFY_H
 
 #include <stdbool.h>
 #include <stddef.h>

@@ -1,4 +1,4 @@
-// Payment pipeline: threads connected by bounded channels. See bench.agr.
+// Payment pipeline: threads connected by bounded channels. See bench.lore.
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Mutex;
 use std::thread;

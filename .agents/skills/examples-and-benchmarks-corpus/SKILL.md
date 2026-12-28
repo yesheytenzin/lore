@@ -14,9 +14,9 @@ Organize by purpose:
 
 ```text
 examples/
-  hello.agr
-  tour/                 # 01-basics.agr, 02-functions.agr, ... one per docs/guide chapter
-  apps/                 # json.agr, csv_stats.agr, http_server.agr (small real programs)
+  hello.lore
+  tour/                 # 01-basics.lore, 02-functions.lore, ... one per docs/guide chapter
+  apps/                 # json.lore, csv_stats.lore, http_server.lore (small real programs)
   patterns/             # idioms: error handling, generics, collections, concurrency, FFI
   solutions/            # guide exercise solutions (tested, referenced by guides)
   README.md             # list, what each shows, how to run
@@ -35,7 +35,7 @@ examples/
 benchmarks/
   README.md             # methodology, hardware classes, tolerances, how to add
   arith/  array_struct/  strings/  generics_dispatch/  alloc_rc/  channels_threads/  json_parser/
-    prog.agr  baseline.c  baseline.rs  input.txt?  expected.txt
+    prog.lore  baseline.c  baseline.rs  input.txt?  expected.txt
   results/              # gitignored raw; summary.md committed per release
 ```
 

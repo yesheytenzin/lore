@@ -1,5 +1,5 @@
-#ifndef AEGIR_CODEGEN_NATIVE_X64_H
-#define AEGIR_CODEGEN_NATIVE_X64_H
+#ifndef LORE_CODEGEN_NATIVE_X64_H
+#define LORE_CODEGEN_NATIVE_X64_H
 
 #include <stdbool.h>
 #include <stddef.h>

@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Aegir are documented here. Versions use
+All notable changes to Lore are documented here. Versions use
 `MAJOR.MINOR.PATCH-mN` pre-1.0; see `docs/internals/release-process.md`.
 
 ### Changed
@@ -62,7 +62,7 @@ All notable changes to Aegir are documented here. Versions use
   duplicate pub names still report `E0302`), cross-module references to private
   names still report `E0371`, and prototypes pair only within the same
   visibility scope. Compiler sema, the reference interpreter, package interface
-  output, and tooling preserve the rule (`tests/conformance/modules/private_helpers.agr`).
+  output, and tooling preserve the rule (`tests/conformance/modules/private_helpers.lore`).
 - Added slice views of `Vec[T]` through `&v[..]`/`&mut v[..]` and
   `&v[lo..hi]`/`&mut v[lo..hi]` (open ranges `[..]`, `[lo..]`, and `[..hi]`
   work for arrays and slices too). Views share the vector's backing slots with
@@ -114,8 +114,8 @@ All notable changes to Aegir are documented here. Versions use
   both match statements and match expressions are unchanged, and the rule is
   implemented in the VM, C, LLVM, and direct native (x86-64/ARM64) backends
   and the Python reference interpreter. Bytecode stays v9 with the additive
-  `BC_ENUM_PAYLOAD_REF` opcode (tests: `memory/match_reference_walk.agr`,
-  `memory/match_reference_payloads.agr`).
+  `BC_ENUM_PAYLOAD_REF` opcode (tests: `memory/match_reference_walk.lore`,
+  `memory/match_reference_payloads.lore`).
 - Added the `exit(i32)` builtin and `os::os_exit(i32)` wrapper for immediate process termination with a flushed exit status.
 - Added value-returning channel receive builtins
   `chan_recv_opt(chan[T]) -> Option[T]` and
@@ -147,7 +147,7 @@ All notable changes to Aegir are documented here. Versions use
   so a single `throw` no longer adds frame overhead to other functions (fixed
   the LLVM backend's module-wide tracking; `json` with an unreachable `throw`
   in `main` changed from +63% to ~0% on LLVM). `tests/conformance/errors/
-  throw_frame_scope.agr` and tool tests cover the C/LLVM output.
+  throw_frame_scope.lore` and tool tests cover the C/LLVM output.
 - The optimizer now classifies only typed-exception opcodes as
   exception-capable and range analysis no longer bails out on every opcode
   appended after `throw`, so functions using `vec_at`/field references,
@@ -159,8 +159,8 @@ All notable changes to Aegir are documented here. Versions use
 - `collections::vec` adds `vec_get_or[T](&Vec[T], i64, T) -> T` and
   `vec_at_copy[T](&Vec[T], i64) -> T`: safe Copy reads that avoid constructing
   and matching an `Option` while preserving `None`/fallback and `R0010` trap
-  semantics (`tests/conformance/stdlib/vec_fast_access.agr`,
-  `tests/conformance/runtime/trap_vec_at_copy_oob.agr`).
+  semantics (`tests/conformance/stdlib/vec_fast_access.lore`,
+  `tests/conformance/runtime/trap_vec_at_copy_oob.lore`).
 - Runtime scheduling/channel hand-off: channel state is cache-line aligned,
   publishes atomic `count`/`closed` for unlocked waiter polling, spins briefly
   before parking on its condition variable, skips condition signals when no OS
@@ -168,17 +168,17 @@ All notable changes to Aegir are documented here. Versions use
   selector is active; the task scheduler only scans timers when active and only
   signals idle workers. On this branch `pipeline 200000` CPU time dropped from
   1.88 s to ~1.00 s (0.66x C; wall 0.12 s vs C 0.39 s, Go 0.059 s) and
-  `aegir-native` measures 1.07 s. `spawn` remains 1:1 OS threads; the stackful
+  `lore-native` measures 1.07 s. `spawn` remains 1:1 OS threads; the stackful
   M:N async executor is unchanged and opt-in (FINDINGS 27).
-- `aegir check` accepts library modules that define no `main` (exported `pub`
-  items or `@test` functions); `aegir build` now emits a relocatable library
-  object or requested `--emit` artifact for those modules, while `aegir run`
+- `lore check` accepts library modules that define no `main` (exported `pub`
+  items or `@test` functions); `lore build` now emits a relocatable library
+  object or requested `--emit` artifact for those modules, while `lore run`
   still requires `main`.
-- `@test` marks zero-parameter `void` functions; `aegir test` runs them in a
+- `@test` marks zero-parameter `void` functions; `lore test` runs them in a
   mainless file through a generated entry. Files in a package's `tests/`
-  directory can import package root/`src/` modules, `aegir run` accepts
+  directory can import package root/`src/` modules, `lore run` accepts
   `--lto` and `--help` (and the reference interpreter accepts `run --help`),
-  and `aegir fmt` indents parameter-list continuations after comments.
+  and `lore fmt` indents parameter-list continuations after comments.
 - Lint `W0106` no longer reports deliberately empty match arms, and `W0103`
   no longer reports a discarded `vec_pop`. A `loop` whose body contains no
   `break` now satisfies guaranteed return for non-void functions.
@@ -200,10 +200,10 @@ All notable changes to Aegir are documented here. Versions use
   execution; `text::stringbuf` adds the `StringBuf` balanced-chunk builder.
 - Integer literals accept hexadecimal `0x`/`0X` form with digit-separating
   underscores, and string literals accept `\xNN` byte escapes.
-- The command is now `aegir` (`aegir run`, `aegir build`, ...), built as
-  `build/<config>/aegir`; it was `lang`. Usage and error output use the new
-  name (`aegir: error: ...`). `build/<config>/lang` remains as a link to it.
-  `lang.toml`, `lang.lock`, `lang.fmt.toml`, and the `LANG_*` environment
+- The command is now `lore` (`lore run`, `lore build`, ...), built as
+  `build/<config>/lore`; it was `lang`. Usage and error output use the new
+  name (`lore: error: ...`). `build/<config>/lang` remains as a link to it.
+  `lore.toml`, `lore.lock`, `lore.fmt.toml`, and the `LORE_*` environment
   variables keep their names. Entries below use the old command name.
 
 - Faster builds. Checking and lowering scale linearly with program size. The C
@@ -214,7 +214,7 @@ All notable changes to Aegir are documented here. Versions use
   units of neighbouring live functions with oversized functions isolated,
   compiles units largest-first in parallel (`-j N`, default processors, at most
   16) with identical output for every `-j`, and recompiles only units whose C
-  text changed. `aegir-c` compile-time geometric mean dropped from 3.31x to
+  text changed. `lore-c` compile-time geometric mean dropped from 3.31x to
   1.72x C and `query` from 2.11 s (6.6x C) to 0.525 s (1.6x C). Optimized
   builds without trap frames use `cc -g1` (line tables, no variable locations)
   and `-falign-loops=32`.
@@ -255,7 +255,7 @@ All notable changes to Aegir are documented here. Versions use
   ASan native linking (`-lasan`), ARM64 `strncat` `-Werror` and
   `-mno-outline-atomics`, and strict benchmark budgets (`json`, `vec`,
   `strings`).
-- Fixed `bootstrap/codegen.agr` stderr output to mask `RT_STR_LEN_MASK` on
+- Fixed `bootstrap/codegen.lore` stderr output to mask `RT_STR_LEN_MASK` on
   owned strings (`selfhost-test` 607/607 passing, byte-identical fixpoint).
 - A generic struct with a value of its own type parameter, used in a recursive
   type (`Option[List]` beside `Box[i32]`), was wrongly rejected with `E0328`.
@@ -264,19 +264,19 @@ All notable changes to Aegir are documented here. Versions use
 
 ### Added
 
-- `benchmarks/realworld`: twelve programs in Aegir, C, Rust and Go with
+- `benchmarks/realworld`: twelve programs in Lore, C, Rust and Go with
   `make bench-realworld` (CPU and wall time, peak memory, compile time, binary
   size) and a small-input mode in `make test`. `FINDINGS.md` there lists the
   limits and slow spots they found.
 - `examples/projects`: a scripting language, a key-value store and a Markdown
   site converter as multi-file packages, tested on every engine.
-- Fixed the package build cache: `aegir run --release a.agr` and `b.agr` in one
+- Fixed the package build cache: `lore run --release a.lore` and `b.lore` in one
   package shared a cache entry, so the second ran the first program. The key now
   contains the entry file, and entries outside the package are not cached.
-- `aegir fmt` writes `&mut T` after a comment line, not `& mut T`.
-- `aegir test` compiles a test file where it is, so a test can import the
+- `lore fmt` writes `&mut T` after a comment line, not `& mut T`.
+- `lore test` compiles a test file where it is, so a test can import the
   modules beside it, and in a directory only takes files with test directives
-  or a `_test.agr` name. Leading spaces in `// expect:` lines are compared.
+  or a `_test.lore` name. Leading spaces in `// expect:` lines are compared.
 - `\r` (carriage return) is an escape in ordinary and interpolated string
   literals. It was `E0104`, and no other expression could produce that byte.
 - A `&mut T` value is accepted where a `&T` parameter is expected; the callee
@@ -333,7 +333,7 @@ All notable changes to Aegir are documented here. Versions use
     `make_closure`/`call_fn` opcodes; the verifier validates targets,
     signatures, capture types, and stack types, and scalar optimizer passes
     conservatively skip closure/indirect-call functions. Runtime
-    representations are 16-byte `ag_fn { invoke, env }` C thunks, `VmClosure`,
+    representations are 16-byte `lore_fn { invoke, env }` C thunks, `VmClosure`,
     and Python `FnVal`; named function values and capture-free lambdas
     allocate nothing, while closures with captures allocate one tracked
     process-lifetime environment record via `rt_box_alloc`. Prelude
@@ -368,7 +368,7 @@ All notable changes to Aegir are documented here. Versions use
     parent exception); `scope` joins tracked threads in spawn order and raises
     the first child exception after all joins (an exception already unwinding
     from the scope body takes precedence). `detach`ed uncaught exceptions trap
-    `R0015` from the child thread. Throwing captures up to 32 active Aegir
+    `R0015` from the child thread. Throwing captures up to 32 active Lore
     frames plus the true total in TLS `rt_exc_frames`/`rt_exc_nframes`/
     `rt_exc_total_frames`; the snapshot is preserved across join/await/scope
     and emitted as `  at <file>:<line>:<col> in <func>` lines (with
@@ -382,14 +382,14 @@ All notable changes to Aegir are documented here. Versions use
     updated for Option/custom/result-like `?`, function-value signatures, and
     generic traits; no new runtime trap codes (`R0015` extended). Runtime ABI remains 7 with additive exception-frame/
     thread-exception helpers. Added
-    conformance tests (`m5/function_values.agr`, `m5/combinators_closures.agr`,
-    `semantics/generic_traits.agr`, `errors/try_option_custom.agr`,
-    `try_from_conversion.agr`, `thread_exception_join.agr`,
-    `thread_exception_scope.agr`, `trap_uncaught_exception_backtrace.agr`,
-    `trap_uncaught_exception_detached.agr`, and E0348/E0370/E0409/E0410/E0411
+    conformance tests (`m5/function_values.lore`, `m5/combinators_closures.lore`,
+    `semantics/generic_traits.lore`, `errors/try_option_custom.lore`,
+    `try_from_conversion.lore`, `thread_exception_join.lore`,
+    `thread_exception_scope.lore`, `trap_uncaught_exception_backtrace.lore`,
+    `trap_uncaught_exception_detached.lore`, and E0348/E0370/E0409/E0410/E0411
     fixtures), updated existing behavior-changed fixtures
-    (`trap_uncaught_exception_thread.agr`, `e0348_try_return_mismatch.agr`,
-    removed now-valid `e0370_fn_non_generic.agr`), and updated
+    (`trap_uncaught_exception_thread.lore`, `e0348_try_return_mismatch.lore`,
+    removed now-valid `e0370_fn_non_generic.lore`), and updated
     spec/grammar/RFC-0003/errors-reference/language/guide/migration/README/
     feature matrix/budgets (`102` grammar productions, `100` compile
     diagnostics)/complexity docs. Full matrix: 51 keywords, 102 grammar
@@ -448,7 +448,7 @@ All notable changes to Aegir are documented here. Versions use
     extern/export symbols), emits runtime ABI declarations/calls to `librt`,
     canonical NaN/IEEE/saturation helper semantics, and deterministic DWARF
     compile-unit/subprogram/`DILocation` metadata plus `--trap-frames` source
-    locations (`ag_frame_enter`/`ag_set_loc`/`ag_frame_leave`) with exact C
+    locations (`lore_frame_enter`/`lore_set_loc`/`lore_frame_leave`) with exact C
     trap-frame parity. `--emit=llvm` never invokes `$CC`, `clang`, or
     `$LLVM_CC` (no toolchain needed); `--backend=llvm` compiles/links the
     emitted `.ll` with `clang`/`$LLVM_CC` (never `$CC`, supports `--lto/llc`
@@ -496,7 +496,7 @@ All notable changes to Aegir are documented here. Versions use
   budgets/complexity/RFC/CHANGELOG/README and added
   `tests/tools/run_native_backend_tests.sh` (full native conformance parity,
   determinism, ELF/no-CC/PATH/FFI/export/package/error checks),
-  `tests/conformance/runtime/native_backend_features.agr`, `tests/run-tests.sh
+  `tests/conformance/runtime/native_backend_features.lore`, `tests/run-tests.sh
   --backend`, and `make native-backend-test`. Remaining limits: ARM64 direct
   codegen, full-language self-hosting, and full host-C-compiler retirement
   (default C backend, stage0 source build from `src/`, and stage2/fixpoint
@@ -527,17 +527,17 @@ All notable changes to Aegir are documented here. Versions use
   `ffi.callbacks`, `ffi.ownership_alloc`; completes `deferred.ffi_pointers`):
   `extern "C"` declarations and exported definitions now accept raw pointers
   (`*T`/`*mut T`, including `*void`/`*mut void` and FFI structs), references
-  (`&T`/`&mut T`), slices (`&[T]`/`&mut [T]` mapped to `ag_slice { void *ptr;
-  uint64_t len; }`), length-delimited `str` (`ag_str { const uint8_t *ptr;
-  uint32_t len; }`) with C-string helpers (`ag_str_from_cstr`/
-  `ag_str_from_cstr_copy`/`ag_str_to_cstr`), and C function-pointer callbacks
-  (`fn(...) -> ...`, generated `ag_cbtype_<TypeId>` typedefs, C-ABI wrappers,
-  `ag_cb_trampoline_N` trampolines and invoke helpers) in both directions with
+  (`&T`/`&mut T`), slices (`&[T]`/`&mut [T]` mapped to `lore_slice { void *ptr;
+  uint64_t len; }`), length-delimited `str` (`lore_str { const uint8_t *ptr;
+  uint32_t len; }`) with C-string helpers (`lore_str_from_cstr`/
+  `lore_str_from_cstr_copy`/`lore_str_to_cstr`), and C function-pointer callbacks
+  (`fn(...) -> ...`, generated `lore_cbtype_<TypeId>` typedefs, C-ABI wrappers,
+  `lore_cb_trampoline_N` trampolines and invoke helpers) in both directions with
   explicit user-data parameters, reentrancy, and C-created thread entry.
   `@repr(c)` fields accept pointers, references, slices, `str`, callbacks, and
   recursive pointer fields with complete C11/C++-compatible generated headers
   and layout assertions. Added explicit allocator/ownership helpers
-  (`ag_alloc`/`ag_free`, additive runtime ABI helpers `rt_ffi_alloc`/
+  (`lore_alloc`/`lore_free`, additive runtime ABI helpers `rt_ffi_alloc`/
   `rt_ffi_free`/`rt_ffi_strlen`/`rt_ffi_str_copy`/`rt_ffi_str_to_cstr`) with documented
   borrowed-vs-owned/NUL/lifetime/free contracts. FFI calls carrying
   pointer/reference/slice/string/callback types, callback invocation, and
@@ -610,7 +610,7 @@ All notable changes to Aegir are documented here. Versions use
   `const_propagated`/`dead_stores` in `-v` and `-v --json` stats. Added unit
   tests for CFG/SSA invariants, malformed CFG/SSA/bytecode rejection,
   determinism, bounded fallback, SSA stats, and trap preservation; optimizer
-  conformance fixtures `ssa_cfg_opt.agr`/`ssa_cfg_trap.agr`; tool tests for
+  conformance fixtures `ssa_cfg_opt.lore`/`ssa_cfg_trap.lore`; tool tests for
   `--emit=cfg`; and updated spec/runtime/tooling/CLI/optimizer/pipeline/
   production-plan/feature/complexity docs. Remaining Phase 2 gaps: escape/
   alias analysis, SSA/global range and check-elision improvements, SSA scalar
@@ -627,8 +627,8 @@ All notable changes to Aegir are documented here. Versions use
     (corrupt cache refetched online, hard `E0346` offline), locked tree-hash
     verification for cached extracted registry sources offline, HTTPS-only
     argv `curl` with `--proto-redir =https`, bounded redirects/size/TLS 1.2,
-    optional `$AEGIR_REGISTRY_CA_FILE` CA pinning, optional bearer auth from
-    `$AEGIR_REGISTRY_TOKEN`/`$AEGIR_REGISTRY_TOKEN_FILE` (bounded non-symlink
+    optional `$LORE_REGISTRY_CA_FILE` CA pinning, optional bearer auth from
+    `$LORE_REGISTRY_TOKEN`/`$LORE_REGISTRY_TOKEN_FILE` (bounded non-symlink
     file, printable-ASCII validation) via transient mode-0600 `curl --config`
     never in argv/logs/locks, `mkstemp` temp files + regular-file checks +
     atomic rename, failed update/checksum/signature rollback leaving prior
@@ -655,7 +655,7 @@ All notable changes to Aegir are documented here. Versions use
     reference interpreter, bootstrap subset lexer/parser (`pub` parsed/skipped
     without host enforcement), grammar EBNF, specs/features/budgets/
     diagnostics/errors/docs, and conformance fixtures
-    (`module_privacy_positive.agr` + `e0371_private_{fn,type,const,global}.agr`
+    (`module_privacy_positive.lore` + `e0371_private_{fn,type,const,global}.lore`
     with excluded `support/` helper modules). `bootstrap/stage0/SOURCES.sha256`
     refreshed for host source changes.
   * **Build-script policy (normative rejection):** manifest v1 has no build
@@ -698,7 +698,7 @@ All notable changes to Aegir are documented here. Versions use
   `Self` method declarations, signature matching after `Self`/parameter
   substitution, coherence/unification overlap rejection, concrete and symbolic
   target-bound checking, and direct static method dispatch (`E0362`–`E0367`
-  host code/span/base-message parity); auto-loaded `stdlib/prelude.agr`
+  host code/span/base-message parity); auto-loaded `stdlib/prelude.lore`
   providing `Option[T]`/`Result[T,E]` and all host prelude helpers; valid
   postfix `?` Result propagation with operand consumption and early
   return/ensures/drop cleanup; new `slot_get_opt[T]`/`slot_try_push[T]`
@@ -728,15 +728,15 @@ All notable changes to Aegir are documented here. Versions use
     retains its `R0002` trap (new `trap_loop_overflow` fixture); bounded
     modulo recurrence checks elide soundly (`hash` ratio improved from ~1.00x
     to ~0.87x C on pinned local runs). Added unit tests and optimizer fixtures
-    `divmod_ranges.agr`, `array_field_access.agr`, `trap_loop_overflow.agr`.
+    `divmod_ranges.lore`, `array_field_access.lore`, `trap_loop_overflow.lore`.
   * **C emitter:** fuses immediately consumed aggregate
     `DEREF_LOAD`/`LOAD` + `FIELD_GET`/`ENUM_TAG`/`ENUM_PAYLOAD` into direct
     typed field/tag/payload reads and fuses local-array/struct-reference array
     element accesses (simple `LOAD`/`PUSH_I64` or integer-`CAST` indices)
-    into direct `.d[ag_i]` expressions without whole-array union copies;
+    into direct `.d[lore_i]` expressions without whole-array union copies;
     preserves bounds/trap checks, `#line`, determinism, and disables fusion
     under `--trap-frames`. New golden
-    `tests/golden/inputs/aggregate_array_access.agr` plus refreshed
+    `tests/golden/inputs/aggregate_array_access.lore` plus refreshed
     `optimizer_checks` C snapshots; generated C for the JSON parser dropped
     from whole-array copies to direct access.
   * **Runtime:** no-hook allocator fast path uses lock-free C11 atomic
@@ -759,7 +759,7 @@ All notable changes to Aegir are documented here. Versions use
   * **Benchmark corpus and gates:** added `benchmarks/json` (JSON-like fixed
     array token parser), `benchmarks/drop` (deterministic RAII destructor
     traffic), and `benchmarks/map` (generic Map lookup/update + checksum
-    mixing) with Aegir/C/Rust baselines and verified expected output, plus a
+    mixing) with Lore/C/Rust baselines and verified expected output, plus a
     10-dependency package DAG cold build budget timed at `-j1`/`-j4`, compile
     budget rows in `spec/budgets.toml`, and
     `tests/tools/check_bench_corpus.py`; Map insert scan returns early on
@@ -779,7 +779,7 @@ All notable changes to Aegir are documented here. Versions use
   boxed pointer-sized owned indirection: `layout_type` reports 8-byte/8-align
   values for recursive aggregate types and finite body layouts with recursive
   fields as 8-byte pointers; generated C emits forward `typedef struct
-  ag_ty_N *ag_ty_N` declarations, `struct ag_ty_N` bodies with body/field
+  lore_ty_N *lore_ty_N` declarations, `struct lore_ty_N` bodies with body/field
   layout assertions, and allocates one zeroed boxed body per construction via
   additive `rt_box_alloc` (tracked by runtime atexit cleanup; no new opcode,
   bytecode remains version 8, runtime ABI remains 5). Moving/reassigning recursive aggregates is an O(1) box-pointer
@@ -797,9 +797,9 @@ All notable changes to Aegir are documented here. Versions use
   coinductive Send), package interface/artifact canonical recursive type keys
   and package layout strings, formatter/LSP/docs/tooling inputs, and
   `spec/`/`docs/` reference/memory/runtime/ABI/error/migration/coverage docs.
-  Added conformance tests (`types/recursive_aggregates.agr`,
-  `types/recursive_generic.agr`, `memory/recursive_moves.agr`,
-  `concurrency/send_recursive.agr`, and `E0328`/`E0332`/`E0349`/`E0351`
+  Added conformance tests (`types/recursive_aggregates.lore`,
+  `types/recursive_generic.lore`, `memory/recursive_moves.lore`,
+  `concurrency/send_recursive.lore`, and `E0328`/`E0332`/`E0349`/`E0351`
   negative fixtures), recursive layout/layout-validation unit tests, and
   formatter/LSP/tree-sitter fixtures. `bootstrap/stage0/SOURCES.sha256` is
   refreshed for the host compiler changes; the bootstrap subset continues to
@@ -1002,7 +1002,7 @@ All notable changes to Aegir are documented here. Versions use
   `slice_len`, `ptr_null`, `ptr_add`, `ptr_sub`) with verifier/analyzer/
   optimizer support (no bounds/null/overflow check elision; inliner slot
   remap; local-copy invalidation), VM values/allocations/traps, native C
-  emitter/runtime (`ag_slice`, `rt_slice_alloc`, `rt_ptr_add`, `rt_ptr_check`,
+  emitter/runtime (`lore_slice`, `rt_slice_alloc`, `rt_ptr_add`, `rt_ptr_check`,
   `rt_trap` R0014), Python reference interpreter, formatter (`..` and
   pointer/slice type spacing), lint/LSP/package-interface/doc/verify walkers
   and type printing, tree-sitter grammar/queries/corpus, grammar EBNF
@@ -1059,15 +1059,15 @@ All notable changes to Aegir are documented here. Versions use
   refreshed by the release pin update.
 - Deferred `compat_tooling` slice: versioned formatter configuration plus
   refreshed and additional editor packages.
-  * **`lang.fmt.toml`:** a deterministic, strict line-oriented config subset
+  * **`lore.fmt.toml`:** a deterministic, strict line-oriented config subset
     (64 KiB max, 1023-byte lines, NUL/table rejection, regular files only)
     with required `schema = 1` and optional `line_width` in
     `1..2147483647` (default 100); canonical style (4-space indent, LF,
     spacing/comments) remains fixed. Each formatted file uses the nearest
-    ancestor `lang.fmt.toml` (current directory for `--stdin`); `--config
-    <path>`/`--config=<path>` and `$LANG_FMT_CONFIG` select an explicit file;
+    ancestor `lore.fmt.toml` (current directory for `--stdin`); `--config
+    <path>`/`--config=<path>` and `$LORE_FMT_CONFIG` select an explicit file;
     `--no-config` disables config loading. Precedence is defaults < config
-    `line_width` < `$LANG_FMT_LINE_WIDTH` < `--line-width=N`. Unknown keys
+    `line_width` < `$LORE_FMT_LINE_WIDTH` < `--line-width=N`. Unknown keys
     (with nearest-match suggestion), duplicate keys, wrong types, unsupported
     schemas, malformed/oversized files, missing explicit paths, and
     symlinked/non-regular configs print `lang: error: ...` and exit 2 after
@@ -1083,11 +1083,11 @@ All notable changes to Aegir are documented here. Versions use
     config/precedence/idempotence/error/preflight cases are updated.
   * **Editors:** tree-sitter queries cover current keywords/types/operators,
     attributes, labels, and references with a new safety corpus fixture;
-    Vim adds `editors/vim/syntax/aegir.vim` and syntax wiring; VS Code updates
+    Vim adds `editors/vim/syntax/lore.vim` and syntax wiring; VS Code updates
     the TextMate fallback grammar (full keyword/type/operator/float/label
     surface), fixes `language-configuration.json` JSON escaping, and declares
-    `aegir.serverPath`; Zed/Helix docs note current surface and formatter
-    config; a new Emacs package (`editors/emacs/aegir-mode.el` with font-lock,
+    `lore.serverPath`; Zed/Helix docs note current surface and formatter
+    config; a new Emacs package (`editors/emacs/lore-mode.el` with font-lock,
     indentation, and Eglot LSP setup) is added. `tests/tools/check_corpus.py`
     validates all editor files, JSON syntax, and required surface tokens.
     The deferred `deferred.compat_tooling` row is removed in favor of the
@@ -1114,7 +1114,7 @@ All notable changes to Aegir are documented here. Versions use
 - Deferred string interpolation slice: `$"..."` interpolated string literals
   with literal chunks using ordinary escapes (`\n`, `\t`, `\\`, `\"`, `\0`)
   plus `{{`/`}}` brace escapes, and `{expression}` placeholders containing any
-  full Aegir expression (nested braces/strings/match expressions and nested
+  full Lore expression (nested braces/strings/match expressions and nested
   `$"..."` up to expression depth 256; empty `{}` is `E0203`, extra tokens such
   as a `:2` format specifier are `E0202`, stray `}` is `E0101`, unterminated
   literal/placeholder is `E0102`, bad escape is `E0104`, and total decoded
@@ -1444,7 +1444,7 @@ All notable changes to Aegir are documented here. Versions use
   claims about string equality, program arguments, keywords, grammar
   productions, and bootstrap dereference coverage.
 - Phase 3 production package/compile architecture: stable per-package
-  interface descriptors (`aegir-interface 1`: exports, types, generic
+  interface descriptors (`lore-interface 1`: exports, types, generic
   signatures, ABI/layout hashes), content-addressed per-package normalized IR
   artifacts keyed by compiler/IR/ABI/target/flags/features/source/dependency
   interface hashes, monomorphization cache keyed by template source +
@@ -1461,7 +1461,7 @@ All notable changes to Aegir are documented here. Versions use
 - Production package manager: deterministic semver version solving across
   registry constraints; git dependencies pinned to commits; static registry
   HTTPS/`file://` fetches with SHA-256 checksums and optional Ed25519
-  signatures (`registry_key`/`$AEGIR_REGISTRY_KEY`); `lang audit`; hardened
+  signatures (`registry_key`/`$LORE_REGISTRY_KEY`); `lang audit`; hardened
   tar/tar.gz archive extraction rejecting absolute/`..` paths, symlinks,
   links/devices, and oversized entries; explicit no-build-script policy;
   local-fixture tests with no external network (`tests/tools/run_pkg_phase3_tests.py`).
@@ -1509,7 +1509,7 @@ All notable changes to Aegir are documented here. Versions use
 - Release hardening: `scripts/release.sh` now generates deterministic
   CycloneDX 1.5 SBOM and in-toto/SLSA-style provenance metadata via
   `scripts/release-metadata.py`, writes `SHA256SUMS`, and signs it with
-  OpenSSL (`SHA256SUMS.sig`, `--sign-key`/`AEGIR_SIGNING_KEY`; non-dry-run
+  OpenSSL (`SHA256SUMS.sig`, `--sign-key`/`LORE_SIGNING_KEY`; non-dry-run
   signing required unless `--allow-unsigned`). New `scripts/verify-release.sh`
   verifies checksums, signatures (fail-closed), SBOM/provenance consistency,
   tarball path/symlink/hash safety, extraction-time version/stage0 pin, and
@@ -1534,9 +1534,9 @@ All notable changes to Aegir are documented here. Versions use
 
 - `Result` error propagation postfix `?` (`E0348`) with type checking, VM/native/reference lowering/parity, early-return `ensures`+drop behavior, and conformance/negative tests.
 - Deterministic `drop Type { ... }` destructors/RAII (`E0349`): hidden drop flags, drop on scope exit/return/break/continue/`?`/reassignment/temporary discard/parameter exit, reverse declaration order, no double drops, no bytecode format change; move-out of non-Copy aggregate fields with conservative E0401 use-after-move.
-- Explicit `unchecked "annotation" { ... }` boundary blocks (`E0350`) with required non-empty invariant/proof or `waiver: <id>` annotations, `spec/unchecked-waivers.toml` registry, `lang audit [paths...] [--json] [--waivers <path>]` site report (text/JSON, exit codes), and a documented stdlib single-owner buffer-release waiver (`stdlib-vec-free-001` in `stdlib/collections/vec.agr`) plus inline `unchecked` invariant boundaries in `map.agr`/`set.agr`.
-- `@repr(c)` struct attributes (`E0351`), C-layout validation and `_Static_assert` assertions, `extern "C"` Aegir function definitions exported to C, and `lang build --emit=header` generated C headers; compiled C->Aegir interop tests in `tests/ffi/run-ffi-tests.sh`.
-- `stdlib/sync` RAII `MutexGuard` (`mutex_guard`) built on `drop`, with concurrency/TSan conformance coverage (`tests/conformance/concurrency/guard_sync.agr`).
+- Explicit `unchecked "annotation" { ... }` boundary blocks (`E0350`) with required non-empty invariant/proof or `waiver: <id>` annotations, `spec/unchecked-waivers.toml` registry, `lang audit [paths...] [--json] [--waivers <path>]` site report (text/JSON, exit codes), and a documented stdlib single-owner buffer-release waiver (`stdlib-vec-free-001` in `stdlib/collections/vec.lore`) plus inline `unchecked` invariant boundaries in `map.lore`/`set.lore`.
+- `@repr(c)` struct attributes (`E0351`), C-layout validation and `_Static_assert` assertions, `extern "C"` Lore function definitions exported to C, and `lang build --emit=header` generated C headers; compiled C->Lore interop tests in `tests/ffi/run-ffi-tests.sh`.
+- `stdlib/sync` RAII `MutexGuard` (`mutex_guard`) built on `drop`, with concurrency/TSan conformance coverage (`tests/conformance/concurrency/guard_sync.lore`).
 - New spec sections §03.18, §04.19, §05.14, §07.9–§07.11, §10.5, §11.4, §12.10, §17.9, §18.6; grammar productions `attribute`, `drop_decl`, `unchecked_stmt`; keywords `drop`/`unchecked`; diagnostics `E0348`–`E0351`; budgets updated to 33 keywords, 66 grammar productions, 65 compile diagnostics; migration guide `docs/guide/migration/0.6.0-m6.md` and compatibility §20.7; updated internals/complexity/security/unsafe-audit/trusted-core docs, reference docs, and CLI/help snapshot.
 - Production-scope RFC set documented as accepted in `docs/rfcs/` (0001 ownership/lifetimes/`Drop`, 0002 slices/pointers/`unchecked`, 0003 error values/`?`, 0004 FFI contract, 0005 generic constraints/traits/monomorphization, 0006 concurrency, 0007 packages/separate compilation/caching/security, 0008 backend strategy), with the RFC index and production-plan Phase 0 item 4 status updated; each RFC records current accepted semantics separately from deferred/post-1.0 items and open policy decisions requiring maintainer sign-off.
 
@@ -1548,9 +1548,9 @@ All notable changes to Aegir are documented here. Versions use
 
 - Package cache keys now include IR/ABI/target/check-elision hashes in
   addition to compiler/flags/features/source/dependency-interface/lock hashes.
-- `lang.lock` gains `git`/`rev` and `registry`/`checksum`/`signature` fields
+- `lore.lock` gains `git`/`rev` and `registry`/`checksum`/`signature` fields
   for remote sources; path-dependency lock entries remain compatible.
-- Package tree hashes exclude the generated `lang.lock` so lock refresh after
+- Package tree hashes exclude the generated `lore.lock` so lock refresh after
   a dependency body change does not spuriously invalidate dependent package
   artifacts while executable cache keys still include the lock hash.
 - Deferred `git`/`registry`/`version` manifest rejection replaced by the
@@ -1560,7 +1560,7 @@ All notable changes to Aegir are documented here. Versions use
 
 - `.gitignore` now anchors the `core`/`core.*` crash-dump patterns to the
   repository root (`/core`, `/core.*`) so the `stdlib/core/` module is tracked;
-  added the missing `stdlib/core/mod.agr` and generated
+  added the missing `stdlib/core/mod.lore` and generated
   `docs/reference/stdlib/core.md` so `lang doc --check` and `import core` work
   from clean checkouts.
 
@@ -1569,14 +1569,14 @@ All notable changes to Aegir are documented here. Versions use
 ### Added
 
 - Compatibility and migration: `docs/reference/stability.md`, `spec/compatibility.md` §20, `docs/guide/migration/0.6.0-m5.md`; `lang fix [files...] [--rule <name>] [--check] [--json] [--write]` with deterministic rules `deprecated-item`, `redundant-cast`, `unreachable-statement`; `@deprecated` doc markers, lint warning `W0200` and structured fixes shared with `lang lint --fix`; migration diagnostic `E0347` for M3 identifiers `for`/`import` reserved in `0.5.0-m4`; `tests/compat/<version>/` corpus for M0–M4 with migration/`lang fix`/manifest `compiler` constraint checks; deprecation of `os_channel_*` wrappers in favor of `chan_*` builtins.
-- Real self-hosting subset compiler in `bootstrap/` (`main`, `common`, `lexer`, `parser`, `sema`, `codegen`) written in Aegir and compiled by both the host and itself; pinned host `stage0` (`bootstrap/stage0/`, `scripts/stage0-hash.sh`); `make stage0/stage1/stage2/fixpoint/bootstrap/selfhost-test`; byte-identical stage1/stage2/stage3 C emission and stage2/stage3 binaries with reproducible flags; dual stdlib subset compilation (`stdlib/io`, `stdlib/testing`, `stdlib/os`) and subset parity tests; `spec/bootstrap.md` §19 and internals bootstrap/selfhosting guides.
+- Real self-hosting subset compiler in `bootstrap/` (`main`, `common`, `lexer`, `parser`, `sema`, `codegen`) written in Lore and compiled by both the host and itself; pinned host `stage0` (`bootstrap/stage0/`, `scripts/stage0-hash.sh`); `make stage0/stage1/stage2/fixpoint/bootstrap/selfhost-test`; byte-identical stage1/stage2/stage3 C emission and stage2/stage3 binaries with reproducible flags; dual stdlib subset compilation (`stdlib/io`, `stdlib/testing`, `stdlib/os`) and subset parity tests; `spec/bootstrap.md` §19 and internals bootstrap/selfhosting guides.
 - File/program-argument runtime primitives `fs_read_file`, `fs_write_file`, `fs_exists`, `arg_count`, `arg_at` (bounded 4 MiB I/O, args after `--` forwarded to VM/native) for the bootstrap lane.
 - Agent ergonomics: uniform versioned JSON diagnostics with `spans` (`endLine`/`endCol`), `notes`, `help`, structured `fix`; `lang version --json`; `lang run --json` result envelope with captured stdout/stderr; deterministic output/emission/cache-equivalence tests; unknown command/flag suggestions; `tests/agent/run_agent_tests.py` offline evaluation harness tracking lessons; complexity inventory `tools/complexity-report.py` + `docs/internals/complexity.md`; prelude budget in spec-check.
 - Community/process: rewritten `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/{bug_report,feature_request}.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `docs/internals/{contributing-guide,design-review,agent-evaluation}.md`, and a tested "first change" onboarding walkthrough (`tests/onboarding/run_onboarding_test.sh`, `make onboarding-test`).
 
 ### Changed
 
-- Version bumped to `0.6.0-m5`; bytecode/IR version bumped to 6; runtime ABI version bumped to 4 (also corrected the `AEGIR_RT_ABI_VERSION` header/assert mismatch).
+- Version bumped to `0.6.0-m5`; bytecode/IR version bumped to 6; runtime ABI version bumped to 4 (also corrected the `LORE_RT_ABI_VERSION` header/assert mismatch).
 - `lang run --json` now emits one deterministic JSON result envelope (`schema_version`, `diagnostics`, `exit_code`, `ok`, `trapped`, `stdout`, `stderr`); compile errors still use the diagnostics JSON schema. Plain `lang run` output is unchanged.
 - Lint JSON diagnostic objects include `endLine`/`endCol`, `notes`, and `help` in addition to `fix`; `lang fix` shares the atomic fix application path with `lang lint --fix`.
 - Fixed native C emission order for fixed-array types in struct fields/parameters/returns (array typedefs emitted before aggregate typedefs), restoring VM/reference/native parity for arrays in aggregates and parameters.
@@ -1591,7 +1591,7 @@ All notable changes to Aegir are documented here. Versions use
 - Modules/imports (`import a::b;`), prelude auto-import, package manifests/lockfiles, content-addressed build cache, and path dependencies with features, `--locked`, `--offline`, `lang add/remove/update/fetch/vendor/tree`.
 - Arrays `T[N]` with literals/indexing/bounds traps, `for (init; cond; step)` loops, string/assert/eprint/buffer primitives (`str_*`, `assert`, `eprint_*`, `buf_*`/`slot_*`), and monomorphized generics for structs/enums/functions; nested aggregates and prelude `Option`/`Result`.
 - In-language standard library (`stdlib/`: prelude, core, io, math, os, testing, text::string, collections::{vec,map,set}) with contracts, explicit allocation, DAG check, and generated reference docs.
-- Tools: `lang fmt` (comment-preserving idempotent canonical style), `lang lint` (typed AST rules W0101–W0106/W0199 with suppressions and fixes), `lang doc` (+ doc tests via `lang test --docs`), `lang test` (conformance/docs/native runner), `lang lsp` (JSON-RPC 2.0 stdio with UTF-16 diagnostics/formatting/symbols/completion/fixes), `lang bench` (Aegir/C/Rust baseline harness + compile/startup budgets).
+- Tools: `lang fmt` (comment-preserving idempotent canonical style), `lang lint` (typed AST rules W0101–W0106/W0199 with suppressions and fixes), `lang doc` (+ doc tests via `lang test --docs`), `lang test` (conformance/docs/native runner), `lang lsp` (JSON-RPC 2.0 stdio with UTF-16 diagnostics/formatting/symbols/completion/fixes), `lang bench` (Lore/C/Rust baseline harness + compile/startup budgets).
 - `spec/modules.md` §14, `spec/packages.md` §15, `spec/style.md` §16, `spec/tooling.md` §17, `spec/stdlib.md` §18; new diagnostics `E0340`–`E0346`, runtime traps `R0010`–`R0013`, lint warnings `W0101`–`W0106`/`W0199`; updated budgets (31 keywords, 63 grammar productions, 34 builtins, 60 compile diagnostics, 14 traps, 7 warnings).
 - New conformance areas `m4`, `stdlib`, `lint`, runtime traps, tool/LSP/package/cache/stdlib/security/debug suites; tree-sitter grammar/queries + editors configs; reorganized `examples/` (`tour/apps/patterns/solutions`) and expanded `benchmarks/` with stdlib hot paths; docs, migration guide, and CI/local gates.
 
@@ -1599,7 +1599,7 @@ All notable changes to Aegir are documented here. Versions use
 
 - Version bumped to `0.5.0-m4`; bytecode/IR version bumped to 5; runtime ABI version 3.
 - CLI help/version and per-command `--help`; versioned JSON outputs for tools/packages; `--color`/`NO_COLOR`, `--max-errors` accepted.
-- Example paths (`examples/hello.agr` → `examples/tour/hello.agr`, etc.).
+- Example paths (`examples/hello.lore` → `examples/tour/hello.lore`, etc.).
 - Runtime allocation/string/buffer primitives and trap frames for new traps.
 
 ### Fixed

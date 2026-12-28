@@ -17,7 +17,7 @@ import run_mutation_tests as mh  # noqa: E402
 PYTHON = os.environ.get("PYTHON", sys.executable)
 LANG = pathlib.Path(
     sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-")
-    else os.environ.get("LANG_BIN", ROOT / "build/release/aegir")
+    else os.environ.get("LORE_BIN", ROOT / "build/release/lore")
 ).resolve()
 
 passed = 0
@@ -47,7 +47,7 @@ def run_cli(args: list[str], timeout: float = 120.0) -> subprocess.CompletedProc
 
 def write_fixtures(directory: pathlib.Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "pass.agr").write_text(
+    (directory / "pass.lore").write_text(
         "// expect: 7\n"
         "i32 main() {\n"
         "    print_i32(7); print_nl();\n"
@@ -55,12 +55,12 @@ def write_fixtures(directory: pathlib.Path) -> None:
         "}\n",
         encoding="utf-8",
     )
-    (directory / "pass_exit.agr").write_text(
+    (directory / "pass_exit.lore").write_text(
         "// expect-exit: 0\n"
         "i32 main() { return 0; }\n",
         encoding="utf-8",
     )
-    (directory / "trap.agr").write_text(
+    (directory / "trap.lore").write_text(
         "// expect: before\n"
         "// expect-exit: 101\n"
         "// expect-stderr: runtime error[R0001]: division by zero\n"
@@ -72,7 +72,7 @@ def write_fixtures(directory: pathlib.Path) -> None:
         "}\n",
         encoding="utf-8",
     )
-    (directory / "bad.agr").write_text(
+    (directory / "bad.lore").write_text(
         "// expect-error: E0304\n"
         "// expect-error-span: 4:13-4:14\n"
         "i32 main() {\n"
@@ -92,7 +92,7 @@ def fake_runner(directory: pathlib.Path, name: str, body: str) -> pathlib.Path:
 
 def main() -> int:
     if not LANG.is_file() or not os.access(LANG, os.X_OK):
-        print(f"mutation-harness: aegir binary not executable: {LANG}",
+        print(f"mutation-harness: lore binary not executable: {LANG}",
               file=sys.stderr)
         return 2
 
@@ -145,7 +145,7 @@ def main() -> int:
           set(ids).issubset(full_ids),
           f"full={len(full)} default={len(default)}")
     missing_directive = []
-    for path in sorted((mh.DEFAULT_CORPUS).rglob("*.agr")):
+    for path in sorted((mh.DEFAULT_CORPUS).rglob("*.lore")):
         rel = path.relative_to(mh.DEFAULT_CORPUS).as_posix()
         text = path.read_text(encoding="utf-8")
         if ("// expect-error:" in text or "// expect-exit:" in text or
@@ -158,16 +158,16 @@ def main() -> int:
     # 4. Result classification: killed/survived/unexpected-failure.
     check("classify-killed",
           mh.classify_result(
-              1, "FAIL /tmp/x.agr: stdout mismatch\n0 passed, 1 failed\n",
+              1, "FAIL /tmp/x.lore: stdout mismatch\n0 passed, 1 failed\n",
               "stdout mismatch") == "killed")
     check("classify-survived",
-          mh.classify_result(0, "PASS /tmp/x.agr\n", "stdout mismatch") == "survived")
+          mh.classify_result(0, "PASS /tmp/x.lore\n", "stdout mismatch") == "survived")
     check("classify-wrong-reason",
           mh.classify_result(
-              1, "FAIL /tmp/x.agr: diagnostic mismatch\n",
+              1, "FAIL /tmp/x.lore: diagnostic mismatch\n",
               "stdout mismatch") == "unexpected-failure")
     check("classify-usage-error",
-          mh.classify_result(2, "FAIL /tmp/x.agr: bogus\n",
+          mh.classify_result(2, "FAIL /tmp/x.lore: bogus\n",
                              "stdout mismatch") == "unexpected-failure")
 
     # 5. CLI list output is deterministic and reflects the mutant set.
@@ -179,7 +179,7 @@ def main() -> int:
           len(list_lines) == len(default),
           f"rc={list1.returncode} lines={len(list_lines)}")
 
-    with tempfile.TemporaryDirectory(prefix="aegir-mutation-selftest-") as td:
+    with tempfile.TemporaryDirectory(prefix="lore-mutation-selftest-") as td:
         tmp = pathlib.Path(td)
         fixtures = tmp / "corpus"
         write_fixtures(fixtures)
@@ -226,7 +226,7 @@ def main() -> int:
     r = run_cli(["--help"])
     check("help", r.returncode == 0 and "mutation" in r.stdout)
     r = run_cli(["--lang", str(ROOT / "build/no-such-lang")])
-    check("missing-lang", r.returncode == 2 and "aegir binary" in r.stderr,
+    check("missing-lang", r.returncode == 2 and "lore binary" in r.stderr,
           f"rc={r.returncode} stderr={r.stderr[:160]!r}")
     r = run_cli(["--bogus-option"])
     check("unknown-option", r.returncode == 2,

@@ -1,11 +1,11 @@
-# Aegir M2 — Declarations, Functions, and Entry Point
+# Lore M2 — Declarations, Functions, and Entry Point
 
 This section defines the top-level program structure, function declarations,
 parameters, forward references, the entry point, and the predeclared builtins.
 
 ## §06.1 Compilation unit and module model
 
-* One `.agr` source file is one module and one compilation unit. There are no
+* One `.lore` source file is one module and one compilation unit. There are no
   imports, exports, package manifests, include files, or multiple-file builds
   in M1. Every top-level function and type in the file is visible to every
   other declaration in that file, regardless of order.
@@ -108,7 +108,7 @@ Therefore:
 
 Example with a forward call and mutual recursion:
 
-```agr
+```lore
 i32 is_even(i32 n) {
     if (n == 0) {
         return 1;
@@ -184,7 +184,7 @@ true
 
 Every program MUST define the entry point with exactly this signature:
 
-```agr
+```lore
 i32 main() { ... }
 ```
 
@@ -224,14 +224,14 @@ Requirements:
 
 ### Library modules without `main`
 
-`aegir check`, `aegir build`, `aegir lint`, and the LSP check a mainless entry
+`lore check`, `lore build`, `lore lint`, and the LSP check a mainless entry
 module as a library when the entry module exports at least one `pub`
 declaration or contains a `@test` function; a mainless entry module with
-neither still reports `E0315`. `aegir run` (VM and `--release`) and `aegir
-verify` require `main` and report `E0315` on any mainless module. `aegir test`
+neither still reports `E0315`. `lore run` (VM and `--release`) and `lore
+verify` require `main` and report `E0315` on any mainless module. `lore test`
 behavior is unchanged: it synthesizes an entry for `@test` functions.
 
-`aegir build` on an accepted mainless library module emits a library artifact
+`lore build` on an accepted mainless library module emits a library artifact
 instead of an executable. Default builds (default C, `--backend=llvm`, and
 `--backend=native`) produce a relocatable object containing the defined
 functions: C and LLVM emission omit the `main` entry wrapper (C retains all
@@ -586,12 +586,12 @@ top-level forms remain `E0204` at the identifier.
   it instead of moving it. Any other field type is `E0351` at that field's
   type. The struct is still an ordinary value type otherwise.
 * **Test functions (`@test`):** `@test void name() { ... }` marks a top-level
-  function for `aegir test`. The function MUST have no parameters and return
+  function for `lore test`. The function MUST have no parameters and return
   `void` (otherwise `E0351` at the attribute). Test functions otherwise behave
   as ordinary functions and may be called directly. A mainless module with
-  `@test` functions is accepted by `aegir check` and `aegir build` as a
-  library (`aegir build` emits a library object/`--emit` artifact; §06.5);
-  `aegir test` synthesizes an entry that calls each test function.
+  `@test` functions is accepted by `lore check` and `lore build` as a
+  library (`lore build` emits a library object/`--emit` artifact; §06.5);
+  `lore test` synthesizes an entry that calls each test function.
 * **Thread-local globals (`@thread_local`):** `@thread_local global NAME:
   Type = expr;` declares per-OS-thread mutable scalar storage. `@thread_local`
   may only precede a top-level `global` declaration (`E0441` at the attribute

@@ -1,10 +1,10 @@
-# Aegir for Helix
+# Lore for Helix
 
 Merge `languages.toml` into your Helix `languages.toml`, update the
-`source.path` to your checkout's `grammar/tree-sitter`, and ensure `aegir` is
+`source.path` to your checkout's `grammar/tree-sitter`, and ensure `lore` is
 on `PATH`. Helix builds the tree-sitter grammar from source and launches
-`aegir lsp --stdio` for diagnostics, completion, hover, navigation, symbols,
+`lore lsp --stdio` for diagnostics, completion, hover, navigation, symbols,
 and formatting. The grammar's `queries/` supply highlights, locals, folds, and
 outline for the current language surface (`const`, `f32`/`f64`, `loop`/`do`,
 match expressions/guards, `unchecked`, `drop`, bitwise/shift/compound
-operators, and attributes). Formatting honors the nearest `lang.fmt.toml`.
+operators, and attributes). Formatting honors the nearest `lore.fmt.toml`.

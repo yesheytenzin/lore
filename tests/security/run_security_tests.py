@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adversarial/security regression suite for Aegir M4.
+"""Adversarial/security regression suite for Lore M4.
 
 Runs under timeouts (and under the selected ASan/UBSan build when invoked via
 make security CONFIG=asan): huge/deeply nested inputs, malformed encodings,
@@ -48,16 +48,16 @@ def check_rejected(name, path, code, work, expect_rc=1):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="aegir-security-") as td:
+    with tempfile.TemporaryDirectory(prefix="lore-security-") as td:
         work = pathlib.Path(td)
         # 1. Source size and parser limits (limit-1 passes, limit fails cleanly).
         lim = 16_777_216
-        big_ok = work / "big_ok.agr"
+        big_ok = work / "big_ok.lore"
         big_ok.write_bytes(b" " * lim)
         r = run([LANG, "check", big_ok], work, timeout=60)
         check("limit-file-ok", r.returncode == 1 and b"E0315" in r.stderr and
               b"E0205" not in r.stderr, f"rc={r.returncode} stderr={r.stderr[:80]!r}")
-        big_bad = work / "big_bad.agr"
+        big_bad = work / "big_bad.lore"
         big_bad.write_bytes(b" " * (lim + 1))
         r = run([LANG, "check", big_bad], work, timeout=60)
         check("limit-file-over", r.returncode == 1 and
@@ -68,7 +68,7 @@ def main():
 
         ident255 = "a" * 255
         ident256 = "a" * 256
-        p = work / "id255.agr"
+        p = work / "id255.lore"
         p.write_text(f"i32 main() {{ i32 {ident255} = 1; return {ident255} - 1; }}\n")
         check_rejected_or_ok = run([LANG, "check", p], work)
         check("limit-ident-255", check_rejected_or_ok.returncode == 0,
@@ -112,7 +112,7 @@ def main():
             ("bad-escape", b'i32 main() { print_str("\\q"); return 0; }\n', "E0104"),
         ]
         for name, data, code in cases:
-            p = work / f"bad_{name}.agr"
+            p = work / f"bad_{name}.lore"
             p.write_bytes(data)
             check_rejected(f"byte-{name}", p, code, work)
 
@@ -122,7 +122,7 @@ def main():
         ok = True
         for i in range(30):
             data = bytes(rng.choice(alphabet) for _ in range(2048))
-            p = work / f"soup_{i}.agr"
+            p = work / f"soup_{i}.lore"
             p.write_bytes(data)
             try:
                 r = run([LANG, "check", p], work, timeout=10)
@@ -193,12 +193,12 @@ def main():
             '    return 0;\n'
             '}\n'
         )
-        p = work / "inject.agr"
+        p = work / "inject.lore"
         p.write_text(hostile)
         r = run([LANG, "build", p, "--emit=c"], work)
         cgen = r.stdout.decode("utf-8", "replace")
         check("inject-c-emit", r.returncode == 0 and "system(" not in cgen and
-              "#include <stdlib.h>" not in cgen and "ag_fn_" in cgen,
+              "#include <stdlib.h>" not in cgen and "lore_fn_" in cgen,
               cgen[:120])
         outbin = work / "inject_bin"
         r = run([LANG, "build", p, "-O0", "-o", outbin], work)
@@ -214,7 +214,7 @@ def main():
         # cache/report targets must not be followed.
         sub = work / "sub"
         sub.mkdir()
-        src = sub / 'evil"name.agr'
+        src = sub / 'evil"name.lore'
         src.write_text("i32 f(i32 x) requires x >= 0; ensures result == x; { return x; }\n"
                        "i32 main() { return f(1); }\n")
         vcwd = work / "vcwd"
@@ -255,7 +255,7 @@ def main():
             ("borrow-conflict", "void f(&mut i32 a, &mut i32 b) { } i32 main() { i32 x = 1; f(&mut x, &mut x); return 0; }", "E0402"),
         ]
         for name, src_text, code in dup_cases:
-            p = work / f"{name}.agr"
+            p = work / f"{name}.lore"
             p.write_text(src_text + "\n")
             check_rejected(f"diag-{name}", p, code, work)
 
@@ -264,14 +264,14 @@ def main():
         pkg = work / "secpkg"
         dep = work / "secdep"
         dep.mkdir()
-        (dep / "lang.toml").write_text('name = "secdep"\nversion = "0.1.0"\n')
-        (dep / "lib.agr").write_text("pub i32 sec_value() {\n    return 1;\n}\n")
+        (dep / "lore.toml").write_text('name = "secdep"\nversion = "0.1.0"\n')
+        (dep / "lib.lore").write_text("pub i32 sec_value() {\n    return 1;\n}\n")
         pkg.mkdir()
-        (pkg / "main.agr").write_text(
+        (pkg / "main.lore").write_text(
             "import lib;\n\ni32 main() {\n    print_i32(sec_value());\n"
             "    print_nl();\n    return 0;\n}\n")
-        (pkg / "lang.toml").write_text(
-            'name = "secpkg"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+        (pkg / "lore.toml").write_text(
+            'name = "secpkg"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
             '[dependencies]\nlib = { path = "../secdep" }\n')
         r = run([LANG, "build", pkg], work)
         check("pkg-build-ok", r.returncode == 0, r.stderr[:160].decode(errors="replace"))
@@ -300,8 +300,8 @@ def main():
         for name, content, code in bad_manifest_cases:
             mdir = work / f"badman_{name}"
             mdir.mkdir()
-            (mdir / "main.agr").write_text("i32 main() {\n    return 0;\n}\n")
-            (mdir / "lang.toml").write_bytes(content)
+            (mdir / "main.lore").write_text("i32 main() {\n    return 0;\n}\n")
+            (mdir / "lore.toml").write_bytes(content)
             r = run([LANG, "build"], mdir, timeout=20)
             check(f"pkg-manifest-{name}",
                   r.returncode == 1 and code.encode() in r.stderr
@@ -312,16 +312,16 @@ def main():
         evil_dep = work / "evil_build_dep"
         evil_dep.mkdir()
         marker = work / "build_script_ran"
-        (evil_dep / "lang.toml").write_text(
+        (evil_dep / "lore.toml").write_text(
             'name = "evil_build_dep"\nversion = "0.1.0"\n'
             'build = "touch ' + str(marker) + '"\n')
-        (evil_dep / "lib.agr").write_text("pub i32 evil_value() { return 1; }\n")
+        (evil_dep / "lib.lore").write_text("pub i32 evil_value() { return 1; }\n")
         evil_app = work / "evil_build_app"
         evil_app.mkdir()
-        (evil_app / "lang.toml").write_text(
-            'name = "evil_app"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+        (evil_app / "lore.toml").write_text(
+            'name = "evil_app"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
             '[dependencies]\nevil_dep = { path = "../evil_build_dep" }\n')
-        (evil_app / "main.agr").write_text(
+        (evil_app / "main.lore").write_text(
             "import lib;\ni32 main() { return evil_value(); }\n")
         r = run([LANG, "build"], evil_app, timeout=20)
         check("pkg-dependency-build-script-rejected",
@@ -331,25 +331,25 @@ def main():
 
         missing = work / "missingpkg"
         missing.mkdir()
-        (missing / "main.agr").write_text("i32 main() {\n    return 0;\n}\n")
-        (missing / "lang.toml").write_text(
-            'name = "missingpkg"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+        (missing / "main.lore").write_text("i32 main() {\n    return 0;\n}\n")
+        (missing / "lore.toml").write_text(
+            'name = "missingpkg"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
             '[dependencies]\nx = { path = "../does-not-exist" }\n')
         r = run([LANG, "build"], missing, timeout=20)
         check("pkg-missing-dep", r.returncode == 1 and b"E0346" in r.stderr,
               r.stderr[:140].decode(errors="replace"))
 
         # 9. Output path: compiler leaves no temp files in source directory.
-        p = work / "clean.agr"
+        p = work / "clean.lore"
         p.write_text("i32 main() { return 0; }\n")
         d2 = work / "clean_dir"
         d2.mkdir()
-        p2 = d2 / "prog.agr"
+        p2 = d2 / "prog.lore"
         p2.write_text("i32 main() { return 0; }\n")
         outbin = work / "clean_out"
         r = run([LANG, "build", p2, "-O0", "-o", outbin], work)
         check("no-stray-source-files", r.returncode == 0 and
-              sorted(x.name for x in d2.iterdir()) == ["prog.agr"])
+              sorted(x.name for x in d2.iterdir()) == ["prog.lore"])
 
     print(f"security: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

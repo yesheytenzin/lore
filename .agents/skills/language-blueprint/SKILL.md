@@ -44,7 +44,7 @@ Read `references/design.md` before choosing feature semantics, `references/proof
 **One-command workflow:**
 - `lang run file.lang` compiles (cached) and runs, no config, no manifest required for single files.
 - `lang build [dir]` builds the package into `build/` with the same cache; `lang test` finds `_test.lang` files and runs them; `lang verify` runs the proof gate; `lang fmt`, `lang doc` later.
-- Minimal module rules: directory = package; one package per directory; no cyclic imports; imports are explicit and resolved from the package root and `stdlib/`. A `lang.toml`/manifest is optional metadata (name, version, deps), never required for `run`/`build` of a package-local tree.
+- Minimal module rules: directory = package; one package per directory; no cyclic imports; imports are explicit and resolved from the package root and `stdlib/`. A `lore.toml`/manifest is optional metadata (name, version, deps), never required for `run`/`build` of a package-local tree.
 
 ## The verification/proof gate
 

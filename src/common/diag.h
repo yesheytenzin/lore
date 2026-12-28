@@ -1,5 +1,5 @@
-#ifndef AEGIR_COMMON_DIAG_H
-#define AEGIR_COMMON_DIAG_H
+#ifndef LORE_COMMON_DIAG_H
+#define LORE_COMMON_DIAG_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -51,7 +51,7 @@ void diag_set_input_path(const char *path);
 
 /* Internal E0000 rendering. */
 void internal_error_report(const char *detail);
-AEGIR_NORETURN void internal_error_fatal(const char *detail);
+LORE_NORETURN void internal_error_fatal(const char *detail);
 
 #endif
 

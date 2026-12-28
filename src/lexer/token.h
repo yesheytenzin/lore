@@ -1,5 +1,5 @@
-#ifndef AEGIR_LEXER_TOKEN_H
-#define AEGIR_LEXER_TOKEN_H
+#ifndef LORE_LEXER_TOKEN_H
+#define LORE_LEXER_TOKEN_H
 
 #include <stddef.h>
 #include <stdint.h>

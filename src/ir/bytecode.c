@@ -471,7 +471,7 @@ bool bc_encode(const BcModule *mod, BcBuffer *out, const char **err) {
             if ((td->kind == (uint32_t)TY_FN ||
                  td->kind == (uint32_t)TY_FN_PTR) &&
                 (td->base >= mod->ntypes ||
-                 td->nfields > AEGIR_MAX_PARAMS)) {
+                 td->nfields > LORE_MAX_PARAMS)) {
                 *err = "invalid function type";
                 goto fail;
             }
@@ -890,7 +890,7 @@ bool bc_decode(const uint8_t *data, size_t len, BcModule *out, const char **err)
             if ((td->kind == (uint32_t)TY_FN ||
                  td->kind == (uint32_t)TY_FN_PTR) &&
                 (td->base >= out->ntypes ||
-                 td->nfields > AEGIR_MAX_PARAMS ||
+                 td->nfields > LORE_MAX_PARAMS ||
                  td->nvariants != 0)) {
                 *err = "invalid function type";
                 goto fail;

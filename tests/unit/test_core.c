@@ -62,7 +62,7 @@ static void test_arena_and_bounds(void) {
     p = (uint64_t *)arena_alloc(&a, sizeof(uint64_t) * 4u);
     CHECK(p != NULL);
     if (p == NULL) return;
-    CHECK(((uintptr_t)p % AEGIR_ALIGNOF(max_align_t)) == 0);
+    CHECK(((uintptr_t)p % LORE_ALIGNOF(max_align_t)) == 0);
     CHECK(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0);
     p[0] = 11;
     p[1] = 22;
@@ -87,11 +87,11 @@ static void test_arena_and_bounds(void) {
 
 static void init_builtin_types(BcModule *m) {
     uint32_t i;
-    m->ntypes = AEGIR_BUILTIN_TYPE_COUNT;
-    m->types = (BcTypeDef *)calloc(AEGIR_BUILTIN_TYPE_COUNT,
+    m->ntypes = LORE_BUILTIN_TYPE_COUNT;
+    m->types = (BcTypeDef *)calloc(LORE_BUILTIN_TYPE_COUNT,
                                    sizeof(BcTypeDef));
     CHECK(m->types != NULL);
-    for (i = 0; i < AEGIR_BUILTIN_TYPE_COUNT; i++) {
+    for (i = 0; i < LORE_BUILTIN_TYPE_COUNT; i++) {
         m->types[i].kind = i;
     }
 }
@@ -299,13 +299,13 @@ static void test_m1_cast_and_ref(void) {
     /* local i32; store 5; make_ref shared; deref_load; return */
     m = make_minimal_module(0);
     fn = &m.funcs[0];
-    m.ntypes = AEGIR_BUILTIN_TYPE_COUNT + 1u;
+    m.ntypes = LORE_BUILTIN_TYPE_COUNT + 1u;
     m.types = (BcTypeDef *)xrealloc_or_fatal(
-        m.types, (AEGIR_BUILTIN_TYPE_COUNT + 1u) * sizeof(BcTypeDef));
+        m.types, (LORE_BUILTIN_TYPE_COUNT + 1u) * sizeof(BcTypeDef));
     CHECK(m.types != NULL);
-    memset(&m.types[AEGIR_BUILTIN_TYPE_COUNT], 0, sizeof(BcTypeDef));
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].kind = (uint32_t)TY_REF_SHARED;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].base = TID_I32;
+    memset(&m.types[LORE_BUILTIN_TYPE_COUNT], 0, sizeof(BcTypeDef));
+    m.types[LORE_BUILTIN_TYPE_COUNT].kind = (uint32_t)TY_REF_SHARED;
+    m.types[LORE_BUILTIN_TYPE_COUNT].base = TID_I32;
     fn->local_count = 1;
     fn->local_types = (TypeId *)calloc(1, sizeof(TypeId));
     fn->local_types[0] = TID_I32;
@@ -331,56 +331,56 @@ static void test_m1_struct_and_enum(void) {
     BcFunction *fn = &m.funcs[0];
 
     /* struct S { i32 a; i32 b; }: push 3; push 4; struct_new; field_get a */
-    m.ntypes = AEGIR_BUILTIN_TYPE_COUNT + 1u;
+    m.ntypes = LORE_BUILTIN_TYPE_COUNT + 1u;
     m.types = (BcTypeDef *)xrealloc_or_fatal(
-        m.types, (AEGIR_BUILTIN_TYPE_COUNT + 1u) * sizeof(BcTypeDef));
+        m.types, (LORE_BUILTIN_TYPE_COUNT + 1u) * sizeof(BcTypeDef));
     CHECK(m.types != NULL);
-    memset(&m.types[AEGIR_BUILTIN_TYPE_COUNT], 0, sizeof(BcTypeDef));
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].kind = (uint32_t)TY_STRUCT;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].nfields = 2;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].field_types =
+    memset(&m.types[LORE_BUILTIN_TYPE_COUNT], 0, sizeof(BcTypeDef));
+    m.types[LORE_BUILTIN_TYPE_COUNT].kind = (uint32_t)TY_STRUCT;
+    m.types[LORE_BUILTIN_TYPE_COUNT].nfields = 2;
+    m.types[LORE_BUILTIN_TYPE_COUNT].field_types =
         (TypeId *)calloc(2, sizeof(TypeId));
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].field_types[0] = TID_I32;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].field_types[1] = TID_I32;
+    m.types[LORE_BUILTIN_TYPE_COUNT].field_types[0] = TID_I32;
+    m.types[LORE_BUILTIN_TYPE_COUNT].field_types[1] = TID_I32;
     free(fn->code);
     fn->code_len = 5;
     fn->code = (BcInstr *)calloc(5, sizeof(BcInstr));
     set_ins(&fn->code[0], BC_PUSH_I32, 0, i64_bits(3));
     set_ins(&fn->code[1], BC_PUSH_I32, 0, i64_bits(4));
-    set_ins(&fn->code[2], BC_STRUCT_NEW, AEGIR_BUILTIN_TYPE_COUNT, 0);
-    set_ins(&fn->code[3], BC_FIELD_GET, AEGIR_BUILTIN_TYPE_COUNT, 0);
+    set_ins(&fn->code[2], BC_STRUCT_NEW, LORE_BUILTIN_TYPE_COUNT, 0);
+    set_ins(&fn->code[3], BC_FIELD_GET, LORE_BUILTIN_TYPE_COUNT, 0);
     set_ins(&fn->code[4], BC_RETURN_VALUE, 0, 0);
     CHECK(bc_verify(&m, &err));
     vr = vm_run(&m);
     CHECK(!vr.trapped);
     CHECK(vr.exit_value == 3);
-    set_ins(&fn->code[3], BC_FIELD_GET, AEGIR_BUILTIN_TYPE_COUNT, 2);
+    set_ins(&fn->code[3], BC_FIELD_GET, LORE_BUILTIN_TYPE_COUNT, 2);
     CHECK(!bc_verify(&m, &err));
     bc_module_destroy(&m);
 
     /* enum E { V(i32) }: push 7; enum_new; enum_payload; return */
     m = make_minimal_module(0);
     fn = &m.funcs[0];
-    m.ntypes = AEGIR_BUILTIN_TYPE_COUNT + 1u;
+    m.ntypes = LORE_BUILTIN_TYPE_COUNT + 1u;
     m.types = (BcTypeDef *)xrealloc_or_fatal(
-        m.types, (AEGIR_BUILTIN_TYPE_COUNT + 1u) * sizeof(BcTypeDef));
+        m.types, (LORE_BUILTIN_TYPE_COUNT + 1u) * sizeof(BcTypeDef));
     CHECK(m.types != NULL);
-    memset(&m.types[AEGIR_BUILTIN_TYPE_COUNT], 0, sizeof(BcTypeDef));
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].kind = (uint32_t)TY_ENUM;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].nvariants = 1;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].variants =
+    memset(&m.types[LORE_BUILTIN_TYPE_COUNT], 0, sizeof(BcTypeDef));
+    m.types[LORE_BUILTIN_TYPE_COUNT].kind = (uint32_t)TY_ENUM;
+    m.types[LORE_BUILTIN_TYPE_COUNT].nvariants = 1;
+    m.types[LORE_BUILTIN_TYPE_COUNT].variants =
         (BcVariantDef *)calloc(1, sizeof(BcVariantDef));
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].variants[0].nfields = 1;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].variants[0].field_types =
+    m.types[LORE_BUILTIN_TYPE_COUNT].variants[0].nfields = 1;
+    m.types[LORE_BUILTIN_TYPE_COUNT].variants[0].field_types =
         (TypeId *)calloc(1, sizeof(TypeId));
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].variants[0].field_types[0] = TID_I32;
+    m.types[LORE_BUILTIN_TYPE_COUNT].variants[0].field_types[0] = TID_I32;
     free(fn->code);
     fn->code_len = 4;
     fn->code = (BcInstr *)calloc(4, sizeof(BcInstr));
     set_ins(&fn->code[0], BC_PUSH_I32, 0, i64_bits(7));
-    set_ins(&fn->code[1], BC_ENUM_NEW, AEGIR_BUILTIN_TYPE_COUNT,
+    set_ins(&fn->code[1], BC_ENUM_NEW, LORE_BUILTIN_TYPE_COUNT,
             ((uint64_t)1 << 32) | 0);
-    set_ins(&fn->code[2], BC_ENUM_PAYLOAD, AEGIR_BUILTIN_TYPE_COUNT, 0);
+    set_ins(&fn->code[2], BC_ENUM_PAYLOAD, LORE_BUILTIN_TYPE_COUNT, 0);
     set_ins(&fn->code[3], BC_RETURN_VALUE, 0, 0);
     CHECK(bc_verify(&m, &err));
     vr = vm_run(&m);
@@ -472,7 +472,7 @@ static void test_runtime_helpers(void) {
     {
         int i;
         for (i = 0; i < 1024; i++) {
-            rt_frame_enter("f", "test.agr");
+            rt_frame_enter("f", "test.lore");
         }
         for (i = 0; i < 1024; i++) {
             rt_frame_leave();
@@ -664,42 +664,42 @@ static void test_layout(void) {
     uint32_t off = 0;
     bc_module_init(&m);
     init_builtin_types(&m);
-    m.ntypes = AEGIR_BUILTIN_TYPE_COUNT + 2u;
+    m.ntypes = LORE_BUILTIN_TYPE_COUNT + 2u;
     m.types = (BcTypeDef *)xrealloc_or_fatal(
-        m.types, (AEGIR_BUILTIN_TYPE_COUNT + 2u) * sizeof(BcTypeDef));
-    memset(&m.types[AEGIR_BUILTIN_TYPE_COUNT], 0, sizeof(BcTypeDef));
-    memset(&m.types[AEGIR_BUILTIN_TYPE_COUNT + 1u], 0, sizeof(BcTypeDef));
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].kind = (uint32_t)TY_STRUCT;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].nfields = 3;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].field_types =
+        m.types, (LORE_BUILTIN_TYPE_COUNT + 2u) * sizeof(BcTypeDef));
+    memset(&m.types[LORE_BUILTIN_TYPE_COUNT], 0, sizeof(BcTypeDef));
+    memset(&m.types[LORE_BUILTIN_TYPE_COUNT + 1u], 0, sizeof(BcTypeDef));
+    m.types[LORE_BUILTIN_TYPE_COUNT].kind = (uint32_t)TY_STRUCT;
+    m.types[LORE_BUILTIN_TYPE_COUNT].nfields = 3;
+    m.types[LORE_BUILTIN_TYPE_COUNT].field_types =
         (TypeId *)calloc(3, sizeof(TypeId));
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].field_types[0] = TID_BOOL;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].field_types[1] = TID_I64;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT].field_types[2] = TID_I32;
-    CHECK(layout_type(&m, AEGIR_BUILTIN_TYPE_COUNT, &tl));
+    m.types[LORE_BUILTIN_TYPE_COUNT].field_types[0] = TID_BOOL;
+    m.types[LORE_BUILTIN_TYPE_COUNT].field_types[1] = TID_I64;
+    m.types[LORE_BUILTIN_TYPE_COUNT].field_types[2] = TID_I32;
+    CHECK(layout_type(&m, LORE_BUILTIN_TYPE_COUNT, &tl));
     CHECK(tl.size == 24 && tl.align == 8);
-    CHECK(layout_struct_field(&m, AEGIR_BUILTIN_TYPE_COUNT, 0, &off, NULL)
+    CHECK(layout_struct_field(&m, LORE_BUILTIN_TYPE_COUNT, 0, &off, NULL)
           && off == 0);
-    CHECK(layout_struct_field(&m, AEGIR_BUILTIN_TYPE_COUNT, 1, &off, NULL)
+    CHECK(layout_struct_field(&m, LORE_BUILTIN_TYPE_COUNT, 1, &off, NULL)
           && off == 8);
-    CHECK(layout_struct_field(&m, AEGIR_BUILTIN_TYPE_COUNT, 2, &off, NULL)
+    CHECK(layout_struct_field(&m, LORE_BUILTIN_TYPE_COUNT, 2, &off, NULL)
           && off == 16);
     CHECK(layout_type(&m, TID_STR, &tl) && tl.size == 16 && tl.align == 8);
     CHECK(layout_type(&m, TID_F32, &tl) && tl.size == 4 && tl.align == 4);
     CHECK(layout_type(&m, TID_F64, &tl) && tl.size == 8 && tl.align == 8);
-    m.types[AEGIR_BUILTIN_TYPE_COUNT + 1u].kind = (uint32_t)TY_ENUM;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT + 1u].nvariants = 2;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT + 1u].variants =
+    m.types[LORE_BUILTIN_TYPE_COUNT + 1u].kind = (uint32_t)TY_ENUM;
+    m.types[LORE_BUILTIN_TYPE_COUNT + 1u].nvariants = 2;
+    m.types[LORE_BUILTIN_TYPE_COUNT + 1u].variants =
         (BcVariantDef *)calloc(2, sizeof(BcVariantDef));
-    m.types[AEGIR_BUILTIN_TYPE_COUNT + 1u].variants[0].nfields = 0;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT + 1u].variants[1].nfields = 1;
-    m.types[AEGIR_BUILTIN_TYPE_COUNT + 1u].variants[1].field_types =
+    m.types[LORE_BUILTIN_TYPE_COUNT + 1u].variants[0].nfields = 0;
+    m.types[LORE_BUILTIN_TYPE_COUNT + 1u].variants[1].nfields = 1;
+    m.types[LORE_BUILTIN_TYPE_COUNT + 1u].variants[1].field_types =
         (TypeId *)calloc(1, sizeof(TypeId));
-    m.types[AEGIR_BUILTIN_TYPE_COUNT + 1u].variants[1].field_types[0] =
+    m.types[LORE_BUILTIN_TYPE_COUNT + 1u].variants[1].field_types[0] =
         TID_I32;
-    CHECK(layout_type(&m, AEGIR_BUILTIN_TYPE_COUNT + 1u, &tl));
+    CHECK(layout_type(&m, LORE_BUILTIN_TYPE_COUNT + 1u, &tl));
     CHECK(tl.size == 8 && tl.align == 4);
-    CHECK(layout_enum_variant(&m, AEGIR_BUILTIN_TYPE_COUNT + 1u, 1, &off,
+    CHECK(layout_enum_variant(&m, LORE_BUILTIN_TYPE_COUNT + 1u, 1, &off,
                               NULL) && off == 4);
     bc_module_destroy(&m);
 }
@@ -710,7 +710,7 @@ static void test_recursive_aggregate_layout(void) {
     TypeLayout body;
     uint32_t off = 0;
     const char *err = NULL;
-    uint32_t base = AEGIR_BUILTIN_TYPE_COUNT;
+    uint32_t base = LORE_BUILTIN_TYPE_COUNT;
     bc_module_init(&m);
     init_builtin_types(&m);
     m.ntypes = base + 2u;
@@ -795,7 +795,7 @@ static void test_optimizer_and_emitter(void) {
     CHECK(emit_c_module(&m, &eo, &c2, &n2, &err));
     CHECK(n1 == n2 && memcmp(c1, c2, n1) == 0);
     CHECK(strstr(c1, "rt_print") == NULL);
-    CHECK(strstr(c1, "ag_fn_0") != NULL);
+    CHECK(strstr(c1, "lore_fn_0") != NULL);
     CHECK(bc_format_ir(&m, &ir1, &in1, &err));
     CHECK(bc_format_ir(&m, &ir2, &in2, &err));
     CHECK(in1 == in2 && memcmp(ir1, ir2, in1) == 0);
@@ -816,7 +816,7 @@ static void test_optimizer_and_emitter(void) {
             "    b.x = 7;\n"
             "    return b.x;\n"
             "}\n",
-            "copy_invalidation.agr");
+            "copy_invalidation.lore");
         CHECK(cm != NULL);
         if (cm != NULL) {
             OptStats cs;
@@ -922,28 +922,28 @@ static void test_optimizer_and_emitter(void) {
 }
 
 static BcModule *compile_text_module(const char *text, const char *name) {
-    AegirCompile c;
+    LoreCompile c;
     Diag diag;
     int err_no = 0;
     const char *err = NULL;
     BcModule *mod = NULL;
-    aegir_compile_init(&c);
+    lore_compile_init(&c);
     diag_clear(&diag);
-    if (aegir_compile_load_text(name, (const uint8_t *)text,
+    if (lore_compile_load_text(name, (const uint8_t *)text,
                                 strlen(text), &c, &diag, &err_no, true) != 0) {
-        aegir_compile_destroy(&c);
+        lore_compile_destroy(&c);
         return NULL;
     }
-    if (aegir_compile_check(&c, &diag) != 0) {
-        aegir_compile_destroy(&c);
+    if (lore_compile_check(&c, &diag) != 0) {
+        lore_compile_destroy(&c);
         return NULL;
     }
     if (!ir_lower_program(c.prog, c.vsrc != NULL ? c.vsrc : &c.src, &mod,
                           &err)) {
-        aegir_compile_destroy(&c);
+        lore_compile_destroy(&c);
         return NULL;
     }
-    aegir_compile_destroy(&c);
+    lore_compile_destroy(&c);
     return mod;
 }
 
@@ -999,7 +999,7 @@ static void test_ffi_callbacks(void) {
         "    return 0;\n"
         "}\n"
         "i32 main() { return 0; }\n";
-    BcModule *m = compile_text_module(ok_src, "unit_ffi_callbacks.agr");
+    BcModule *m = compile_text_module(ok_src, "unit_ffi_callbacks.lore");
     OptStats stats;
     EmitCOptions eo;
     char *c = NULL;
@@ -1035,13 +1035,13 @@ static void test_ffi_callbacks(void) {
         CHECK(bc_verify(m, &err));
         memset(&eo, 0, sizeof(eo));
         CHECK(emit_c_module(m, &eo, &c, &n, &err));
-        CHECK(c != NULL && strstr(c, "typedef int32_t (*ag_cbtype_") != NULL &&
-              strstr(c, "ag_cb_trampoline_") != NULL &&
-              strstr(c, "ag_fninvoke_") != NULL);
+        CHECK(c != NULL && strstr(c, "typedef int32_t (*lore_cbtype_") != NULL &&
+              strstr(c, "lore_cb_trampoline_") != NULL &&
+              strstr(c, "lore_fninvoke_") != NULL);
         free(c);
         destroy_text_module(m);
     }
-    CHECK(check_text_diag(bad_src, "unit_ffi_cb_unchecked.agr", E0368,
+    CHECK(check_text_diag(bad_src, "unit_ffi_cb_unchecked.lore", E0368,
                           (size_t)(strstr(bad_src, "inc;") - bad_src)));
     {
         void *p = rt_ffi_alloc(8);
@@ -1165,7 +1165,7 @@ static void test_bitwise_lex_parse(void) {
         source_destroy(&src);
     }
     {
-        BcModule *m = compile_text_module(dirs_src, "unit_bitwise_parse.agr");
+        BcModule *m = compile_text_module(dirs_src, "unit_bitwise_parse.lore");
         VmResult vr;
         CHECK(m != NULL);
         if (m != NULL) {
@@ -1189,7 +1189,7 @@ static void test_bitwise_optimizer(void) {
         "    i32 b = ~0;\n"
         "    return a + b;\n"
         "}\n",
-        "unit_bitwise_fold.agr");
+        "unit_bitwise_fold.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1205,7 +1205,7 @@ static void test_bitwise_optimizer(void) {
         "    i32 x = 1 << 32;\n"
         "    return x;\n"
         "}\n",
-        "unit_bitwise_shift_trap.agr");
+        "unit_bitwise_shift_trap.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1252,16 +1252,16 @@ static void test_float_lex_parse_runtime(void) {
     }
     {
         uint64_t bits = 0;
-        uint64_t expect = (uint64_t)aegir_f32_to_bits(0.1f);
-        CHECK(aegir_float_literal_parse((const uint8_t *)"0.1", 3, true, &bits));
+        uint64_t expect = (uint64_t)lore_f32_to_bits(0.1f);
+        CHECK(lore_float_literal_parse((const uint8_t *)"0.1", 3, true, &bits));
         CHECK(bits == expect);
-        CHECK(!aegir_float_literal_parse((const uint8_t *)"1e40", 4, true, &bits));
-        CHECK(!aegir_float_literal_parse((const uint8_t *)"1e-46", 5, true, &bits));
-        CHECK(!aegir_float_literal_parse((const uint8_t *)"1e400", 5, false, &bits));
-        CHECK(!aegir_float_literal_parse((const uint8_t *)"1e-400", 6, false, &bits));
-        CHECK(aegir_float_literal_parse((const uint8_t *)"0.0", 3, false, &bits));
+        CHECK(!lore_float_literal_parse((const uint8_t *)"1e40", 4, true, &bits));
+        CHECK(!lore_float_literal_parse((const uint8_t *)"1e-46", 5, true, &bits));
+        CHECK(!lore_float_literal_parse((const uint8_t *)"1e400", 5, false, &bits));
+        CHECK(!lore_float_literal_parse((const uint8_t *)"1e-400", 6, false, &bits));
+        CHECK(lore_float_literal_parse((const uint8_t *)"0.0", 3, false, &bits));
         CHECK(bits == 0u);
-        CHECK(aegir_float_literal_parse((const uint8_t *)"5e-324", 6, false, &bits));
+        CHECK(lore_float_literal_parse((const uint8_t *)"5e-324", 6, false, &bits));
         CHECK(bits != 0u);
     }
     {
@@ -1303,7 +1303,7 @@ static void test_float_lex_parse_runtime(void) {
             "    if ((1e30) as i32 != 2147483647) { return 8; }\n"
             "    return 0;\n"
             "}\n",
-            "unit_float_semantics.agr");
+            "unit_float_semantics.lore");
         VmResult vr;
         CHECK(m != NULL);
         if (m != NULL) {
@@ -1337,7 +1337,7 @@ static void test_float_optimizer(void) {
         "    if (c != 1) { return 7; }\n"
         "    return 0;\n"
         "}\n",
-        "unit_float_fold.agr");
+        "unit_float_fold.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1366,7 +1366,7 @@ static void test_optimizer_proofs_and_inlining(void) {
         "i32 main() {\n"
         "    return bump(1, 2) as i32;\n"
         "}\n",
-        "unit_inline.agr");
+        "unit_inline.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1390,7 +1390,7 @@ static void test_optimizer_proofs_and_inlining(void) {
         "i32 main() {\n"
         "    return bump(1, 2) as i32;\n"
         "}\n",
-        "unit_noelide.agr");
+        "unit_noelide.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, false, &stats, &err));
@@ -1408,7 +1408,7 @@ static void test_optimizer_proofs_and_inlining(void) {
         "    i64 x = 9223372036854775807;\n"
         "    return (x + 1) as i32;\n"
         "}\n",
-        "unit_overflow_trap.agr");
+        "unit_overflow_trap.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1430,7 +1430,7 @@ static void test_optimizer_proofs_and_inlining(void) {
         "i32 main() {\n"
         "    return divpos(6, 3) as i32;\n"
         "}\n",
-        "unit_div.agr");
+        "unit_div.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1448,7 +1448,7 @@ static void test_optimizer_proofs_and_inlining(void) {
         "    i64 b = 0;\n"
         "    return (a / b) as i32;\n"
         "}\n",
-        "unit_div_trap.agr");
+        "unit_div_trap.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1466,7 +1466,7 @@ static void test_optimizer_proofs_and_inlining(void) {
         "    i64 i = 2;\n"
         "    return a[i];\n"
         "}\n",
-        "unit_bounds.agr");
+        "unit_bounds.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1484,7 +1484,7 @@ static void test_optimizer_proofs_and_inlining(void) {
         "    i64 i = 5;\n"
         "    return a[i];\n"
         "}\n",
-        "unit_bounds_trap.agr");
+        "unit_bounds_trap.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1511,12 +1511,12 @@ static void test_optimizer_proofs_and_inlining(void) {
             "}\n"
             "i32 main() { return hash_loop(25) as i32; }\n";
         OptStats plain;
-        BcModule *plain_m = compile_text_module(loop_src, "unit_loop_plain.agr");
+        BcModule *plain_m = compile_text_module(loop_src, "unit_loop_plain.lore");
         CHECK(plain_m != NULL);
         if (plain_m != NULL) {
             CHECK(optimize_module(plain_m, 2, false, &plain, &err));
             CHECK(bc_verify(plain_m, &err));
-            m = compile_text_module(loop_src, "unit_loop_opt.agr");
+            m = compile_text_module(loop_src, "unit_loop_opt.lore");
             CHECK(m != NULL);
             if (m != NULL) {
                 OptStats opt;
@@ -1549,7 +1549,7 @@ static void test_optimizer_proofs_and_inlining(void) {
             "    }\n"
             "    return sum as i32;\n"
             "}\n";
-        m = compile_text_module(trap_src, "unit_loop_overflow.agr");
+        m = compile_text_module(trap_src, "unit_loop_overflow.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1558,7 +1558,7 @@ static void test_optimizer_proofs_and_inlining(void) {
             CHECK(vr.trapped && vr.trap == VM_TRAP_R0002);
             destroy_text_module(m);
         }
-        m = compile_text_module(trap_src, "unit_loop_overflow_o2.agr");
+        m = compile_text_module(trap_src, "unit_loop_overflow_o2.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             CHECK(optimize_module(m, 2, false, &stats, &err));
@@ -1588,7 +1588,7 @@ static void test_optimizer_proofs_and_inlining(void) {
             "    Box b = Box { d: [1, 2, 3, 4] };\n"
             "    return sum(&b);\n"
             "}\n",
-            "unit_emitter_array_fusion.agr");
+            "unit_emitter_array_fusion.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1694,7 +1694,7 @@ static void test_slot_get_opt_sentinel(void) {
         set_ins(&fn->code[6], BC_RETURN_VALUE, 0, 0);
         CHECK(emit_c_module(&m, &eo, &c, &n, &err));
         CHECK(c != NULL &&
-              strstr(c, "static const RtBuf ag_buf_zero = { NULL, 0u };") !=
+              strstr(c, "static const RtBuf lore_buf_zero = { NULL, 0u };") !=
                   NULL);
         free(c);
         bc_module_destroy(&m);
@@ -1711,7 +1711,7 @@ static void test_slot_get_opt_sentinel(void) {
         c = NULL;
         n = 0;
         CHECK(emit_c_module(&m, &eo, &c, &n, &err));
-        CHECK(c != NULL && strstr(c, "ag_buf_zero") == NULL);
+        CHECK(c != NULL && strstr(c, "lore_buf_zero") == NULL);
         free(c);
         bc_module_destroy(&m);
     }
@@ -1832,7 +1832,7 @@ static void test_optimizer_invariants_and_edges(void) {
     }
 
     /* Per-function check accounting distinguishes removed and retained sites. */
-    m = compile_text_module(edges_src, "unit_check_stats.agr");
+    m = compile_text_module(edges_src, "unit_check_stats.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1855,7 +1855,7 @@ static void test_optimizer_invariants_and_edges(void) {
         CHECK(!vr.trapped && vr.exit_value == 44);
         destroy_text_module(m);
     }
-    m = compile_text_module(edges_src, "unit_check_stats_noelide.agr");
+    m = compile_text_module(edges_src, "unit_check_stats_noelide.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         uint32_t fi;
@@ -1873,7 +1873,7 @@ static void test_optimizer_invariants_and_edges(void) {
         CHECK(be == 0u && de == 0u && br >= 1u && dr >= 1u);
         destroy_text_module(m);
     }
-    m = compile_text_module(edges_src, "unit_check_stats_o0.agr");
+    m = compile_text_module(edges_src, "unit_check_stats_o0.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         uint32_t fi;
@@ -1902,7 +1902,7 @@ static void test_optimizer_invariants_and_edges(void) {
         "    b.y = 9;\n"
         "    return b.x * 10 + b.y;\n"
         "}\n",
-        "unit_copy_struct_mutation.agr");
+        "unit_copy_struct_mutation.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1918,7 +1918,7 @@ static void test_optimizer_invariants_and_edges(void) {
         "    br[0] += 8;\n"
         "    return br[0] * 10 + br[1];\n"
         "}\n",
-        "unit_copy_array_mutation.agr");
+        "unit_copy_array_mutation.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1934,7 +1934,7 @@ static void test_optimizer_invariants_and_edges(void) {
         "    if (true == false) { return 1; }\n"
         "    return 0;\n"
         "}\n",
-        "unit_bool_fold.agr");
+        "unit_bool_fold.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         uint32_t pc;
@@ -1958,7 +1958,7 @@ static void test_optimizer_invariants_and_edges(void) {
     m = compile_text_module(
         "i64 div_mod(i64 a, i64 b) { return a / b; }\n"
         "i32 main() { return div_mod(1, 0) as i32; }\n",
-        "unit_inline_trap_div.agr");
+        "unit_inline_trap_div.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1975,7 +1975,7 @@ static void test_optimizer_invariants_and_edges(void) {
         "    return 0;\n"
         "}\n"
         "i32 main() { return add_max(1) as i32; }\n",
-        "unit_inline_trap_overflow.agr");
+        "unit_inline_trap_overflow.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -1990,39 +1990,39 @@ static void test_optimizer_invariants_and_edges(void) {
 
 static bool check_text_diag(const char *text, const char *name,
                             DiagCode want, size_t offset) {
-    AegirCompile c;
+    LoreCompile c;
     Diag diag;
     int err_no = 0;
     bool ok;
-    aegir_compile_init(&c);
+    lore_compile_init(&c);
     diag_clear(&diag);
-    if (aegir_compile_load_text(name, (const uint8_t *)text, strlen(text),
+    if (lore_compile_load_text(name, (const uint8_t *)text, strlen(text),
                                 &c, &diag, &err_no, true) != 0) {
-        aegir_compile_destroy(&c);
+        lore_compile_destroy(&c);
         return false;
     }
-    if (aegir_compile_check(&c, &diag) == 0) {
-        aegir_compile_destroy(&c);
+    if (lore_compile_check(&c, &diag) == 0) {
+        lore_compile_destroy(&c);
         return false;
     }
     ok = diag.code == want && diag.offset == offset;
-    aegir_compile_destroy(&c);
+    lore_compile_destroy(&c);
     return ok;
 }
 
 static bool check_text_load_diag(const char *text, const char *name,
                                  DiagCode want, size_t offset) {
-    AegirCompile c;
+    LoreCompile c;
     Diag diag;
     int err_no = 0;
     bool ok = false;
-    aegir_compile_init(&c);
+    lore_compile_init(&c);
     diag_clear(&diag);
-    if (aegir_compile_load_text(name, (const uint8_t *)text, strlen(text),
+    if (lore_compile_load_text(name, (const uint8_t *)text, strlen(text),
                                 &c, &diag, &err_no, true) != 0) {
         ok = diag.code == want && diag.offset == offset;
     }
-    aegir_compile_destroy(&c);
+    lore_compile_destroy(&c);
     return ok;
 }
 
@@ -2084,7 +2084,7 @@ static void test_loop_forms_runtime(void) {
         source_destroy(&src);
     }
     {
-        BcModule *m = compile_text_module(ok_src, "unit_loop_forms.agr");
+        BcModule *m = compile_text_module(ok_src, "unit_loop_forms.lore");
         VmResult vr;
         const char *err = NULL;
         OptStats stats;
@@ -2097,23 +2097,23 @@ static void test_loop_forms_runtime(void) {
             destroy_text_module(m);
         }
     }
-    CHECK(check_text_diag(dup_src, "unit_loop_label_dup.agr", E0354,
+    CHECK(check_text_diag(dup_src, "unit_loop_label_dup.lore", E0354,
                           (size_t)(strstr(dup_src, "outer: loop") -
                                    dup_src)));
     {
-        AegirCompile c;
+        LoreCompile c;
         Diag diag;
         int err_no = 0;
-        aegir_compile_init(&c);
+        lore_compile_init(&c);
         diag_clear(&diag);
-        CHECK(aegir_compile_load_text("unit_loop_contract.agr",
+        CHECK(lore_compile_load_text("unit_loop_contract.lore",
                                       (const uint8_t *)contract_src,
                                       strlen(contract_src), &c, &diag,
                                       &err_no, true) != 0);
         CHECK(diag.code == E0355 &&
               diag.offset == (size_t)(strstr(contract_src, "invariant") -
                                       contract_src));
-        aegir_compile_destroy(&c);
+        lore_compile_destroy(&c);
     }
 }
 
@@ -2182,7 +2182,7 @@ static void test_goto_labels(void) {
         source_destroy(&src);
     }
     {
-        BcModule *m = compile_text_module(ok_src, "unit_goto.agr");
+        BcModule *m = compile_text_module(ok_src, "unit_goto.lore");
         VmResult vr;
         const char *err = NULL;
         OptStats stats;
@@ -2196,11 +2196,11 @@ static void test_goto_labels(void) {
             destroy_text_module(m);
         }
     }
-    CHECK(check_text_diag(bad_scope, "unit_goto_scope.agr", E0361,
+    CHECK(check_text_diag(bad_scope, "unit_goto_scope.lore", E0361,
                           (size_t)(strstr(bad_scope, "goto") - bad_scope)));
-    CHECK(check_text_diag(bad_bypass, "unit_goto_bypass.agr", E0361,
+    CHECK(check_text_diag(bad_bypass, "unit_goto_bypass.lore", E0361,
                           (size_t)(strstr(bad_bypass, "goto") - bad_bypass)));
-    CHECK(check_text_diag(bad_defer, "unit_goto_defer.agr", E0357,
+    CHECK(check_text_diag(bad_defer, "unit_goto_defer.lore", E0357,
                           (size_t)(strstr(bad_defer, "goto") - bad_defer)));
 }
 
@@ -2261,7 +2261,7 @@ static void test_defer_and_for_contracts(void) {
         source_destroy(&src);
     }
     {
-        BcModule *m = compile_text_module(ok_src, "unit_defer_for.agr");
+        BcModule *m = compile_text_module(ok_src, "unit_defer_for.lore");
         VmResult vr;
         const char *err = NULL;
         OptStats stats;
@@ -2276,12 +2276,12 @@ static void test_defer_and_for_contracts(void) {
             destroy_text_module(m);
         }
     }
-    CHECK(check_text_diag(defer_bad, "unit_defer_bad.agr", E0357,
+    CHECK(check_text_diag(defer_bad, "unit_defer_bad.lore", E0357,
                           (size_t)(strstr(defer_bad, "break;") - defer_bad)));
-    CHECK(check_text_diag(defer_outer, "unit_defer_outer.agr", E0357,
+    CHECK(check_text_diag(defer_outer, "unit_defer_outer.lore", E0357,
                           (size_t)(strstr(defer_outer, "= s;") + 2 -
                                    defer_outer)));
-    CHECK(check_text_diag(for_bad, "unit_for_bad.agr", E0333,
+    CHECK(check_text_diag(for_bad, "unit_for_bad.lore", E0333,
                           (size_t)(strstr(for_bad, "true") - for_bad)));
 }
 
@@ -2321,7 +2321,7 @@ static void test_cfg_ssa_layer(void) {
         "    return acc;\n"
         "}\n"
         "i32 main() { return sum_to(4) as i32; }\n",
-        "unit_cfg_loop.agr");
+        "unit_cfg_loop.lore");
     CHECK(m != NULL);
     if (m == NULL) {
         return;
@@ -2504,7 +2504,7 @@ static void test_cfg_ssa_layer(void) {
         "    print_nl();\n"
         "    return dead_branch(true, 6);\n"
         "}\n",
-        "unit_ssa_opt.agr");
+        "unit_ssa_opt.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         memset(&stats, 0, sizeof(stats));
@@ -2526,7 +2526,7 @@ static void test_cfg_ssa_layer(void) {
         "    print_i64(a / b);\n"
         "    return x;\n"
         "}\n",
-        "unit_ssa_trap.agr");
+        "unit_ssa_trap.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         memset(&stats, 0, sizeof(stats));
@@ -2567,7 +2567,7 @@ static void test_constants(void) {
         "const DUP: i32 = 2;\n"
         "i32 main() { return 0; }\n";
 
-    m = compile_text_module(ok_src, "unit_constants_ok.agr");
+    m = compile_text_module(ok_src, "unit_constants_ok.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(bc_verify(m, &err));
@@ -2577,21 +2577,21 @@ static void test_constants(void) {
         CHECK(!vr.trapped && vr.exit_value == 42);
         destroy_text_module(m);
     }
-    CHECK(check_text_diag(nonconst_src, "unit_const_nonconst.agr", E0352,
+    CHECK(check_text_diag(nonconst_src, "unit_const_nonconst.lore", E0352,
                           (size_t)(strstr(nonconst_src, "bump()") -
                                    nonconst_src)));
-    CHECK(check_text_diag(cycle_src, "unit_const_cycle.agr", E0352,
+    CHECK(check_text_diag(cycle_src, "unit_const_cycle.lore", E0352,
                           (size_t)(strstr(cycle_src, "A;") - cycle_src)));
-    CHECK(check_text_diag(dup_src, "unit_const_dup.agr", E0302,
+    CHECK(check_text_diag(dup_src, "unit_const_dup.lore", E0302,
                           (size_t)(strstr(dup_src, "DUP: i32 = 2") -
                                    dup_src)));
     CHECK(check_text_diag("const X: buf = 1;\ni32 main() { return 0; }\n",
-                          "unit_const_type.agr", E0352,
+                          "unit_const_type.lore", E0352,
                           (size_t)(strstr("const X: buf = 1;\n", "buf") -
                                    "const X: buf = 1;\n")));
     CHECK(check_text_diag("const X: i32 = 2147483647 + 1;\n"
                           "i32 main() { return 0; }\n",
-                          "unit_const_overflow.agr", E0352,
+                          "unit_const_overflow.lore", E0352,
                           (size_t)(strstr("const X: i32 = 2147483647 + 1;\n",
                                           "+") -
                                    "const X: i32 = 2147483647 + 1;\n")));
@@ -2600,7 +2600,7 @@ static void test_constants(void) {
                           "    X = 2;\n"
                           "    return 0;\n"
                           "}\n",
-                          "unit_const_assign.agr", E0352,
+                          "unit_const_assign.lore", E0352,
                           (size_t)(strstr("const X: i32 = 1;\n"
                                           "i32 main() {\n"
                                           "    X = 2;\n",
@@ -2610,12 +2610,12 @@ static void test_constants(void) {
                                    "    X = 2;\n")));
     CHECK(check_text_diag("const X: i32 = true;\n"
                           "i32 main() { return 0; }\n",
-                          "unit_const_mismatch.agr", E0304,
+                          "unit_const_mismatch.lore", E0304,
                           (size_t)(strstr("const X: i32 = true;\n", "true") -
                                    "const X: i32 = true;\n")));
     CHECK(check_text_diag("const X: i32 = 2147483648;\n"
                           "i32 main() { return 0; }\n",
-                          "unit_const_range.agr", E0317,
+                          "unit_const_range.lore", E0317,
                           (size_t)(strstr("const X: i32 = 2147483648;\n",
                                           "2147483648") -
                                    "const X: i32 = 2147483648;\n")));
@@ -2655,7 +2655,7 @@ static void test_constants(void) {
             "    const X: i32 = 2147483647 + 1;\n"
             "    return 0;\n"
             "}\n";
-        m = compile_text_module(block_src, "unit_block_constants_ok.agr");
+        m = compile_text_module(block_src, "unit_block_constants_ok.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             CHECK(bc_verify(m, &err));
@@ -2666,26 +2666,26 @@ static void test_constants(void) {
             destroy_text_module(m);
         }
         CHECK(check_text_diag(block_nonconst_src,
-                              "unit_block_const_nonconst.agr", E0352,
+                              "unit_block_const_nonconst.lore", E0352,
                               (size_t)(strstr(block_nonconst_src, "x;\n"
                                               "    return") -
                                        block_nonconst_src)));
         CHECK(check_text_diag(block_cycle_src,
-                              "unit_block_const_cycle.agr", E0352,
+                              "unit_block_const_cycle.lore", E0352,
                               (size_t)(strstr(block_cycle_src, "X;\n"
                                               "    return") -
                                        block_cycle_src)));
         CHECK(check_text_diag(block_forward_src,
-                              "unit_block_const_forward.agr", E0301,
+                              "unit_block_const_forward.lore", E0301,
                               (size_t)(strstr(block_forward_src, "Y;\n"
                                               "    const Y") -
                                        block_forward_src)));
         CHECK(check_text_diag(block_dup_src,
-                              "unit_block_const_dup.agr", E0302,
+                              "unit_block_const_dup.lore", E0302,
                               (size_t)(strstr(block_dup_src, "X: i32 = 2") -
                                        block_dup_src)));
         CHECK(check_text_diag(block_overflow_src,
-                              "unit_block_const_overflow.agr", E0352,
+                              "unit_block_const_overflow.lore", E0352,
                               (size_t)(strstr(block_overflow_src, "+ 1") -
                                        block_overflow_src)));
     }
@@ -2741,7 +2741,7 @@ static void test_string_ops(void) {
         "    if (\"abc\" >= \"abd\") { return 5; }\n"
         "    return s[0] as i32;\n"
         "}\n",
-        "unit_string_ops.agr");
+        "unit_string_ops.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         BcModule decoded;
@@ -2764,7 +2764,7 @@ static void test_string_ops(void) {
 
     m = compile_text_module(
         "i32 main() { return \"abc\"[3]; }\n",
-        "unit_string_oob.agr");
+        "unit_string_oob.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -2774,13 +2774,13 @@ static void test_string_ops(void) {
         destroy_text_module(m);
     }
 
-    CHECK(check_text_diag(bad_order, "unit_string_order.agr", E0314,
+    CHECK(check_text_diag(bad_order, "unit_string_order.lore", E0314,
                           (size_t)(strstr(bad_order, "<") - bad_order)));
-    CHECK(check_text_diag(bad_base, "unit_string_base.agr", E0344,
+    CHECK(check_text_diag(bad_base, "unit_string_base.lore", E0344,
                           (size_t)(strstr(bad_base, "[") - bad_base)));
-    CHECK(check_text_diag(bad_idx, "unit_string_idx.agr", E0344,
+    CHECK(check_text_diag(bad_idx, "unit_string_idx.lore", E0344,
                           (size_t)(strstr(bad_idx, "true") - bad_idx)));
-    CHECK(check_text_diag(bad_assign, "unit_string_assign.agr", E0344,
+    CHECK(check_text_diag(bad_assign, "unit_string_assign.lore", E0344,
                           (size_t)(strstr(bad_assign, "[") - bad_assign)));
 }
 
@@ -2845,7 +2845,7 @@ static void test_string_interpolation(void) {
         "    if (!str_eq(plain, \"plain\")) { return 2; }\n"
         "    return s[0] as i32;\n"
         "}\n",
-        "unit_interp_ok.agr");
+        "unit_interp_ok.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(bc_verify(m, &err));
@@ -2863,7 +2863,7 @@ static void test_string_interpolation(void) {
         "    str t = $\"a{1}b{true}c{1.5}\";\n"
         "    return str_len(t) as i32;\n"
         "}\n",
-        "unit_interp_fold.agr");
+        "unit_interp_fold.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         uint32_t i;
@@ -2894,7 +2894,7 @@ static void test_string_interpolation(void) {
         "    str s = $\"value {42}\";\n"
         "    return str_len(s) as i32;\n"
         "}\n",
-        "unit_interp_bounds.agr");
+        "unit_interp_bounds.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -2903,13 +2903,13 @@ static void test_string_interpolation(void) {
         CHECK(!vr.trapped && vr.exit_value == 8);
         destroy_text_module(m);
     }
-    CHECK(check_text_diag(bad_struct, "unit_interp_struct.agr", E0306,
+    CHECK(check_text_diag(bad_struct, "unit_interp_struct.lore", E0306,
                           (size_t)(strstr(bad_struct, "s}\"") -
                                    bad_struct)));
-    CHECK(check_text_diag(bad_void, "unit_interp_void.agr", E0306,
+    CHECK(check_text_diag(bad_void, "unit_interp_void.lore", E0306,
                           (size_t)(strstr(bad_void, "print_nl") -
                                    bad_void)));
-    CHECK(check_text_diag(bad_range, "unit_interp_range.agr", E0317,
+    CHECK(check_text_diag(bad_range, "unit_interp_range.lore", E0317,
                           (size_t)(strstr(bad_range, "2147483648") -
                                    bad_range)));
 
@@ -2959,7 +2959,7 @@ static void test_string_interpolation(void) {
         "    if (!str_eq(s, \"-0000042|FF|1.50| true\")) { return 1; }\n"
         "    return 0;\n"
         "}\n",
-        "unit_interp_format_runtime.agr");
+        "unit_interp_format_runtime.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(bc_verify(m, &err));
@@ -2976,7 +2976,7 @@ static void test_string_interpolation(void) {
         "    if (!str_eq(s, \"00042|FF|3.50| true\")) { return 1; }\n"
         "    return str_len(s) as i32;\n"
         "}\n",
-        "unit_interp_format_fold.agr");
+        "unit_interp_format_fold.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         uint32_t i;
@@ -3019,15 +3019,15 @@ static void test_string_interpolation(void) {
             "    return 0;\n"
             "}\n";
         CHECK(check_text_load_diag(bad_fmt_width,
-                                   "unit_interp_fmt_width.agr", E0360,
+                                   "unit_interp_fmt_width.lore", E0360,
                                    (size_t)(strstr(bad_fmt_width, "65536") -
                                             bad_fmt_width)));
-        CHECK(check_text_diag(bad_fmt_type, "unit_interp_fmt_type.agr",
+        CHECK(check_text_diag(bad_fmt_type, "unit_interp_fmt_type.lore",
                               E0360,
                               (size_t)(strstr(bad_fmt_type, ":d") + 1 -
                                        bad_fmt_type)));
         CHECK(check_text_load_diag(bad_fmt_prec,
-                                   "unit_interp_fmt_prec.agr", E0360,
+                                   "unit_interp_fmt_prec.lore", E0360,
                                    (size_t)(strstr(bad_fmt_prec, "65f") -
                                             bad_fmt_prec)));
     }
@@ -3037,7 +3037,7 @@ static void test_string_interpolation(void) {
         "    str s = $\"{1:05d}\";\n"
         "    return str_len(s) as i32;\n"
         "}\n",
-        "unit_interp_fmt_verify.agr");
+        "unit_interp_fmt_verify.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         uint32_t i;
@@ -3109,7 +3109,7 @@ static void test_match_extensions(void) {
         "    return 0;\n"
         "}\n";
 
-    m = compile_text_module(ok_src, "unit_match_ok.agr");
+    m = compile_text_module(ok_src, "unit_match_ok.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(bc_verify(m, &err));
@@ -3119,16 +3119,16 @@ static void test_match_extensions(void) {
         CHECK(!vr.trapped && vr.exit_value == 42);
         destroy_text_module(m);
     }
-    CHECK(check_text_diag(nonexh_src, "unit_match_nonexh.agr", E0325,
+    CHECK(check_text_diag(nonexh_src, "unit_match_nonexh.lore", E0325,
                           (size_t)(strstr(nonexh_src, "match (") -
                                    nonexh_src)));
-    CHECK(check_text_diag(guard_src, "unit_match_guard.agr", E0307,
+    CHECK(check_text_diag(guard_src, "unit_match_guard.lore", E0307,
                           (size_t)(strstr(guard_src, "if n =>") -
                                    guard_src) + 3u));
-    CHECK(check_text_diag(arm_src, "unit_match_arm.agr", E0356,
+    CHECK(check_text_diag(arm_src, "unit_match_arm.lore", E0356,
                           (size_t)(strstr(arm_src, "=> 1 }") -
                                    arm_src) + 3u));
-    CHECK(check_text_diag(dup_src, "unit_match_dup.agr", E0326,
+    CHECK(check_text_diag(dup_src, "unit_match_dup.lore", E0326,
                           (size_t)(strrchr(dup_src, '_') - dup_src)));
 }
 
@@ -3255,7 +3255,7 @@ static void test_sema_indexes(void) {
         "    s = s + (z as i32);\n"
         "    return s;\n"
         "}\n";
-    BcModule *m = compile_text_module(src, "unit_sema_indexes.agr");
+    BcModule *m = compile_text_module(src, "unit_sema_indexes.lore");
     const char *err = NULL;
     VmResult vr;
     CHECK(m != NULL);
@@ -3298,7 +3298,7 @@ static void test_globals_prototypes(void) {
         "    return bump(4);\n"
         "}\n";
 
-    m = compile_text_module(ok_src, "unit_globals_ok.agr");
+    m = compile_text_module(ok_src, "unit_globals_ok.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(m->nglobals == 2);
@@ -3341,9 +3341,9 @@ static void test_globals_prototypes(void) {
             EmitCOptions eo;
             memset(&eo, 0, sizeof(eo));
             CHECK(emit_c_module(m, &eo, &c, &n, &err));
-            CHECK(c != NULL && strstr(c, "static int32_t ag_g_0 = 40;") != NULL);
-            CHECK(c != NULL && strstr(c, "__atomic_load_n(&ag_g_0, __ATOMIC_SEQ_CST)") != NULL);
-            CHECK(c != NULL && strstr(c, "__atomic_store_n(&ag_g_1") != NULL);
+            CHECK(c != NULL && strstr(c, "static int32_t lore_g_0 = 40;") != NULL);
+            CHECK(c != NULL && strstr(c, "__atomic_load_n(&lore_g_0, __ATOMIC_SEQ_CST)") != NULL);
+            CHECK(c != NULL && strstr(c, "__atomic_store_n(&lore_g_1") != NULL);
             free(c);
         }
         destroy_text_module(m);
@@ -3354,12 +3354,12 @@ static void test_globals_prototypes(void) {
         BcModule *without = compile_text_module(
             "i32 bump(i32 a) { return a + 1; }\n"
             "i32 main() { return bump(1); }\n",
-            "unit_proto_without.agr");
+            "unit_proto_without.lore");
         BcModule *with = compile_text_module(
             "i32 bump(i32 a);\n"
             "i32 bump(i32 a) { return a + 1; }\n"
             "i32 main() { return bump(1); }\n",
-            "unit_proto_with.agr");
+            "unit_proto_with.lore");
         CHECK(without != NULL && with != NULL);
         if (without != NULL && with != NULL) {
             CHECK(without->nfuncs == with->nfuncs);
@@ -3376,7 +3376,7 @@ static void test_globals_prototypes(void) {
     m = compile_text_module(
         "global x: i32 = 1;\n"
         "i32 main() { x = 2; return x; }\n",
-        "unit_global_bad.agr");
+        "unit_global_bad.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         uint32_t fi, pc;
@@ -3409,19 +3409,19 @@ static void test_globals_prototypes(void) {
     /* Diagnostics for globals/prototypes. */
     {
         const char *bad_type = "global x: buf = buf_new();\ni32 main() { return 0; }\n";
-        CHECK(check_text_diag(bad_type, "unit_global_type.agr", E0358,
+        CHECK(check_text_diag(bad_type, "unit_global_type.lore", E0358,
                               (size_t)(strstr(bad_type, "buf") - bad_type)));
         const char *bad_ref =
             "global a: i32 = b;\nglobal b: i32 = a;\ni32 main() { return 0; }\n";
-        CHECK(check_text_diag(bad_ref, "unit_global_ref.agr", E0358,
+        CHECK(check_text_diag(bad_ref, "unit_global_ref.lore", E0358,
                               (size_t)(strstr(bad_ref, "a:") - bad_ref)));
         const char *bad_proto = "i32 f(i32 x);\ni32 main() { return 0; }\n";
-        CHECK(check_text_diag(bad_proto, "unit_proto_missing.agr", E0359,
+        CHECK(check_text_diag(bad_proto, "unit_proto_missing.lore", E0359,
                               (size_t)(strstr(bad_proto, "f") - bad_proto)));
         const char *bad_borrow =
             "global g: i32 = 1;\nvoid w() {}\n"
             "i32 main() { Thread t = spawn w(); join(t); &g; return 0; }\n";
-        CHECK(check_text_diag(bad_borrow, "unit_global_borrow.agr", E0405,
+        CHECK(check_text_diag(bad_borrow, "unit_global_borrow.lore", E0405,
                               (size_t)(strstr(bad_borrow, "&g") - bad_borrow)));
     }
 
@@ -3436,7 +3436,7 @@ static void test_globals_prototypes(void) {
             "global ref: &mut i32 = &mut base;\n"
             "global res: Res = Res { id: 6 };\n"
             "i32 main() { return *ref; }\n";
-        m = compile_text_module(rt_src, "unit_global_rt.agr");
+        m = compile_text_module(rt_src, "unit_global_rt.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             CHECK(m->nglobals == 5);
@@ -3467,8 +3467,8 @@ static void test_globals_prototypes(void) {
                 EmitCOptions eo;
                 memset(&eo, 0, sizeof(eo));
                 CHECK(emit_c_module(m, &eo, &c, &n, &err));
-                CHECK(c != NULL && strstr(c, "rt_atomic_store_f64(&ag_g_2") != NULL);
-                CHECK(c != NULL && strstr(c, "rt_global_lock(); ag_g_1 =") != NULL);
+                CHECK(c != NULL && strstr(c, "rt_atomic_store_f64(&lore_g_2") != NULL);
+                CHECK(c != NULL && strstr(c, "rt_global_lock(); lore_g_1 =") != NULL);
                 free(c);
             }
             CHECK(optimize_module(m, 2, true, &stats, &err));
@@ -3482,7 +3482,7 @@ static void test_globals_prototypes(void) {
             "T id[T](T x) requires true;;\n"
             "U id[U](U y) requires true; { return y; }\n"
             "i32 main() { return id[i32](7) - 7; }\n";
-        m = compile_text_module(generic_src, "unit_proto_generic_ok.agr");
+        m = compile_text_module(generic_src, "unit_proto_generic_ok.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             CHECK(bc_verify(m, &err));
@@ -3495,14 +3495,14 @@ static void test_globals_prototypes(void) {
             "T id[T](T x) requires true;;\n"
             "U id[U](U y) requires false; { return y; }\n"
             "i32 main() { return 0; }\n";
-        CHECK(check_text_diag(bad_generic_contract, "unit_proto_generic_bad.agr",
+        CHECK(check_text_diag(bad_generic_contract, "unit_proto_generic_bad.lore",
                               E0359,
                               (size_t)(strstr(bad_generic_contract, "id") -
                                        bad_generic_contract)));
         const char *bad_cycle =
             "global a: i32 = b;\nglobal b: i32 = a;\n"
             "i32 main() { return 0; }\n";
-        CHECK(check_text_diag(bad_cycle, "unit_global_cycle.agr", E0358,
+        CHECK(check_text_diag(bad_cycle, "unit_global_cycle.lore", E0358,
                               (size_t)(strstr(bad_cycle, "a:") - bad_cycle)));
     }
 }
@@ -3519,7 +3519,7 @@ static void test_traits_constraints(void) {
         "    i32 x = 40;\n"
         "    return x.bump();\n"
         "}\n";
-    BcModule *m = compile_text_module(src, "unit_traits.agr");
+    BcModule *m = compile_text_module(src, "unit_traits.lore");
     const char *err = NULL;
     CHECK(m != NULL);
     if (m != NULL) {
@@ -3534,7 +3534,7 @@ static void test_traits_constraints(void) {
             "trait Show { str show(Self v); }\n"
             "str f[T: Show](T x) { return x.show(); }\n"
             "i32 main() { print_str(f[i32](1)); return 0; }\n";
-        CHECK(check_text_diag(missing, "unit_traits_missing.agr", E0363,
+        CHECK(check_text_diag(missing, "unit_traits_missing.lore", E0363,
                               (size_t)(strstr(missing, "i32]") - missing)));
     }
     {
@@ -3550,7 +3550,7 @@ static void test_traits_constraints(void) {
                                      : NULL;
             CHECK(first != NULL && second != NULL);
             if (second != NULL) {
-                CHECK(check_text_diag(overlap, "unit_traits_overlap.agr",
+                CHECK(check_text_diag(overlap, "unit_traits_overlap.lore",
                                       E0364,
                                       (size_t)(second + 5 - overlap)));
             }
@@ -3562,7 +3562,7 @@ static void test_traits_constraints(void) {
             "str f[T](Box[T[i32]] x) { return \"x\"; }\n"
             "i32 main() { Box[i32] b = Box[i32] { value: 1 };"
             " print_str(f[i32](b)); return 0; }\n";
-        CHECK(check_text_diag(hk, "unit_traits_hk.agr", E0422,
+        CHECK(check_text_diag(hk, "unit_traits_hk.lore", E0422,
                               (size_t)(strstr(hk, "T[i32]") - hk)));
     }
     {
@@ -3583,7 +3583,7 @@ static void test_traits_constraints(void) {
             "    Box[i32] b = Box[i32] { value: 1 };\n"
             "    return x + b.bump();\n"
             "}\n";
-        BcModule *am = compile_text_module(assoc, "unit_traits_assoc.agr");
+        BcModule *am = compile_text_module(assoc, "unit_traits_assoc.lore");
         const char *verr = NULL;
         CHECK(am != NULL);
         if (am != NULL) {
@@ -3606,7 +3606,7 @@ static void test_traits_constraints(void) {
                                  : NULL;
         CHECK(first != NULL && second != NULL);
         if (second != NULL) {
-            CHECK(check_text_diag(dup, "unit_traits_dup_inherent.agr",
+            CHECK(check_text_diag(dup, "unit_traits_dup_inherent.lore",
                                   E0423,
                                   (size_t)(second + 4 - dup)));
         }
@@ -3615,7 +3615,7 @@ static void test_traits_constraints(void) {
         const char *hkarg =
             "struct W[F[_]] { i32 x; }\n"
             "i32 main() { W[i32] w = W[i32] { x: 0 }; return 0; }\n";
-        CHECK(check_text_diag(hkarg, "unit_traits_hk_arg.agr", E0422,
+        CHECK(check_text_diag(hkarg, "unit_traits_hk_arg.lore", E0422,
                               (size_t)(strstr(hkarg, "i32]") - hkarg)));
     }
 }
@@ -3666,10 +3666,10 @@ static void test_slices_pointers(void) {
         "    p = p + 1;\n"
         "}\n"
         "i32 main() { return 0; }\n";
-    m = compile_text_module(ok_src, "unit_slices_pointers.agr");
+    m = compile_text_module(ok_src, "unit_slices_pointers.lore");
     CHECK(m != NULL);
     if (m != NULL) {
-        for (i = AEGIR_BUILTIN_TYPE_COUNT; i < m->ntypes; i++) {
+        for (i = LORE_BUILTIN_TYPE_COUNT; i < m->ntypes; i++) {
             if (m->types[i].kind == (uint32_t)TY_SLICE_SHARED && !saw_slice) {
                 saw_slice = true;
                 CHECK(layout_type(m, i, &tl) && tl.size == 16 && tl.align == 8);
@@ -3687,7 +3687,7 @@ static void test_slices_pointers(void) {
         CHECK(!vr.trapped && vr.exit_value == 37);
         destroy_text_module(m);
     }
-    m = compile_text_module(trap_src, "unit_null_pointer_trap.agr");
+    m = compile_text_module(trap_src, "unit_null_pointer_trap.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         CHECK(bc_verify(m, &err));
@@ -3695,12 +3695,12 @@ static void test_slices_pointers(void) {
         CHECK(vr.trapped && vr.trap == VM_TRAP_R0014);
         destroy_text_module(m);
     }
-    CHECK(check_text_diag(bad_cast, "unit_ptr_cast.agr", E0368,
+    CHECK(check_text_diag(bad_cast, "unit_ptr_cast.lore", E0368,
                           (size_t)(strstr(bad_cast, "as *i32") - bad_cast)));
-    CHECK(check_text_diag(bad_deref, "unit_ptr_deref.agr", E0368,
+    CHECK(check_text_diag(bad_deref, "unit_ptr_deref.lore", E0368,
                           (size_t)(strstr(bad_deref, "return *p") -
                                    bad_deref + 7)));
-    CHECK(check_text_diag(bad_arith, "unit_ptr_arith.agr", E0368,
+    CHECK(check_text_diag(bad_arith, "unit_ptr_arith.lore", E0368,
                           (size_t)(strstr(bad_arith, "+ 1") - bad_arith)));
     {
         int arr[2] = {4, 9};
@@ -3737,7 +3737,7 @@ static void test_llvm_emitter(void) {
         "    print_nl();\n"
         "    return 0;\n"
         "}\n",
-        "unit_llvm_ops.agr");
+        "unit_llvm_ops.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         EmitLlvmOptions lo;
@@ -3747,25 +3747,25 @@ static void test_llvm_emitter(void) {
         char *irf = NULL;
         size_t n1 = 0, n2 = 0, nf = 0;
         memset(&lo, 0, sizeof(lo));
-        lo.source_path = "unit_llvm_ops.agr";
+        lo.source_path = "unit_llvm_ops.lore";
         CHECK(emit_llvm_module(m, &lo, &ir1, &n1, &err));
         CHECK(emit_llvm_module(m, &lo, &ir2, &n2, &err));
         CHECK(n1 > 0 && n1 == n2 && memcmp(ir1, ir2, n1) == 0);
         CHECK(strstr(ir1, "target triple") != NULL);
         CHECK(strstr(ir1, "define") != NULL);
         CHECK(strstr(ir1, "@rt_print_i32") != NULL);
-        CHECK(strstr(ir1, "ag_chk_add_i32") != NULL);
-        CHECK(strstr(ir1, "ag_chk_mul_i32") != NULL);
-        CHECK(strstr(ir1, "ag_chk_div_i32") != NULL);
+        CHECK(strstr(ir1, "lore_chk_add_i32") != NULL);
+        CHECK(strstr(ir1, "lore_chk_mul_i32") != NULL);
+        CHECK(strstr(ir1, "lore_chk_div_i32") != NULL);
         CHECK(strstr(ir1, "!DILocation") != NULL);
         CHECK(strstr(ir1, "#include") == NULL);
         CHECK(strstr(ir1, "#line") == NULL);
         /* Trap-frame lowering emits enter/set_loc calls only when enabled. */
-        CHECK(strstr(ir1, "call void @ag_frame_enter") == NULL);
+        CHECK(strstr(ir1, "call void @lore_frame_enter") == NULL);
         lo.trap_frames = true;
         CHECK(emit_llvm_module(m, &lo, &irf, &nf, &err));
-        CHECK(nf > 0 && strstr(irf, "call void @ag_frame_enter") != NULL);
-        CHECK(strstr(irf, "call void @ag_set_loc") != NULL);
+        CHECK(nf > 0 && strstr(irf, "call void @lore_frame_enter") != NULL);
+        CHECK(strstr(irf, "call void @lore_set_loc") != NULL);
         free(ir1);
         free(ir2);
         free(irf);
@@ -3782,7 +3782,7 @@ static void test_llvm_emitter(void) {
         "i32 main() {\n"
         "    return f(41) - 42;\n"
         "}\n",
-        "unit_llvm_split.agr");
+        "unit_llvm_split.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         EmitLlvmOptions lo;
@@ -3795,7 +3795,7 @@ static void test_llvm_emitter(void) {
         if (defs != NULL && m->main_index < m->nfuncs) {
             defs[m->main_index] = true;
             memset(&lo, 0, sizeof(lo));
-            lo.source_path = "unit_llvm_split.agr";
+            lo.source_path = "unit_llvm_split.lore";
             lo.emit_defs = defs;
             lo.emit_main = true;
             lo.define_globals = true;
@@ -3835,7 +3835,7 @@ static void test_llvm_emitter(void) {
         "    print_nl();\n"
         "    return 0;\n"
         "}\n",
-        "unit_llvm_more.agr");
+        "unit_llvm_more.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         EmitLlvmOptions lo;
@@ -3843,11 +3843,11 @@ static void test_llvm_emitter(void) {
         char *ir = NULL;
         size_t n = 0;
         memset(&lo, 0, sizeof(lo));
-        lo.source_path = "unit_llvm_more.agr";
+        lo.source_path = "unit_llvm_more.lore";
         CHECK(emit_llvm_module(m, &lo, &ir, &n, &err));
-        CHECK(ir != NULL && strstr(ir, "ag_shl_i64") != NULL);
-        CHECK(ir != NULL && strstr(ir, "ag_fdiv_f64") != NULL);
-        CHECK(ir != NULL && strstr(ir, "ag_fadd_f32") != NULL);
+        CHECK(ir != NULL && strstr(ir, "lore_shl_i64") != NULL);
+        CHECK(ir != NULL && strstr(ir, "lore_fdiv_f64") != NULL);
+        CHECK(ir != NULL && strstr(ir, "lore_fadd_f32") != NULL);
         CHECK(ir != NULL && strstr(ir, "rt_str_concat") != NULL);
         CHECK(ir != NULL && strstr(ir, "rt_str_slice") != NULL);
         CHECK(ir != NULL && strstr(ir, "sitofp i64") != NULL);
@@ -3909,10 +3909,10 @@ static void test_error_values_completion(void) {
         "    }\n"
         "    return 0;\n"
         "}\n";
-    m = compile_text_module(ok_src, "unit_error_values_completion.agr");
+    m = compile_text_module(ok_src, "unit_error_values_completion.lore");
     CHECK(m != NULL);
     if (m != NULL) {
-        for (i = AEGIR_BUILTIN_TYPE_COUNT; i < m->ntypes; i++) {
+        for (i = LORE_BUILTIN_TYPE_COUNT; i < m->ntypes; i++) {
             if (m->types[i].kind == (uint32_t)TY_FN && !saw_fn) {
                 saw_fn = true;
                 CHECK(layout_type(m, i, &tl) && tl.size == 16 &&
@@ -3949,7 +3949,7 @@ static void test_error_values_completion(void) {
         const char *q = strstr(missing, "r?;");
         CHECK(q != NULL);
         if (q != NULL) {
-            CHECK(check_text_diag(missing, "unit_errconv_missing.agr",
+            CHECK(check_text_diag(missing, "unit_errconv_missing.lore",
                                   E0409, (size_t)(q + 1 - missing)));
         }
     }
@@ -3963,7 +3963,7 @@ static void test_error_values_completion(void) {
         const char *t = strstr(nonvalue, "= id;");
         CHECK(t != NULL);
         if (t != NULL) {
-            CHECK(check_text_diag(nonvalue, "unit_fnvalue_generic.agr",
+            CHECK(check_text_diag(nonvalue, "unit_fnvalue_generic.lore",
                                   E0410, (size_t)(t + 2 - nonvalue)));
         }
     }
@@ -3978,7 +3978,7 @@ static void test_error_values_completion(void) {
         const char *t = strstr(capture, "return s.x");
         CHECK(t != NULL);
         if (t != NULL) {
-            CHECK(check_text_diag(capture, "unit_lambda_noncopy.agr",
+            CHECK(check_text_diag(capture, "unit_lambda_noncopy.lore",
                                   E0411, (size_t)(t + 7 - capture)));
         }
     }
@@ -3992,7 +3992,7 @@ static void test_error_values_completion(void) {
         const char *q = strstr(option_bad, "o?;");
         CHECK(q != NULL);
         if (q != NULL) {
-            CHECK(check_text_diag(option_bad, "unit_try_option_return.agr",
+            CHECK(check_text_diag(option_bad, "unit_try_option_return.lore",
                                   E0348, (size_t)(q + 1 - option_bad)));
         }
     }
@@ -4006,7 +4006,7 @@ static void test_error_values_completion(void) {
         const char *t = strstr(sig, "= inc;");
         CHECK(t != NULL);
         if (t != NULL) {
-            CHECK(check_text_diag(sig, "unit_fn_sig_mismatch.agr",
+            CHECK(check_text_diag(sig, "unit_fn_sig_mismatch.lore",
                                   E0370, (size_t)(t + 2 - sig)));
         }
     }
@@ -4026,7 +4026,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
             "        return v as i32;\n"
             "    }\n"
             "}\n";
-        BcModule *m = compile_text_module(uaf, "unit_vm_uaf.agr");
+        BcModule *m = compile_text_module(uaf, "unit_vm_uaf.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             VmResult vr = vm_run(m);
@@ -4044,7 +4044,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
             "    }\n"
             "    return 0;\n"
             "}\n";
-        BcModule *m = compile_text_module(dfree, "unit_vm_dfree.agr");
+        BcModule *m = compile_text_module(dfree, "unit_vm_dfree.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             VmResult vr = vm_run(m);
@@ -4062,7 +4062,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
             "        return v as i32;\n"
             "    }\n"
             "}\n";
-        BcModule *m = compile_text_module(oob, "unit_vm_oob.agr");
+        BcModule *m = compile_text_module(oob, "unit_vm_oob.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             VmResult vr = vm_run(m);
@@ -4083,7 +4083,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
             "        return v as i32;\n"
             "    }\n"
             "}\n";
-        BcModule *m = compile_text_module(ok_raw, "unit_vm_raw_ok.agr");
+        BcModule *m = compile_text_module(ok_raw, "unit_vm_raw_ok.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             VmResult vr = vm_run(m);
@@ -4101,7 +4101,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
             "    return a[i];\n"
             "}\n"
             "i32 main() { return pick(2); }\n";
-        BcModule *m = compile_text_module(src_bounds, "unit_contract_bounds.agr");
+        BcModule *m = compile_text_module(src_bounds, "unit_contract_bounds.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             OptStats stats;
@@ -4123,7 +4123,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
             "    return x / d;\n"
             "}\n"
             "i32 main() { return safe_div(42, 6) as i32; }\n";
-        BcModule *m = compile_text_module(src_div, "unit_contract_div.agr");
+        BcModule *m = compile_text_module(src_div, "unit_contract_div.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             OptStats stats;
@@ -4146,7 +4146,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
             "    return x + 1;\n"
             "}\n"
             "i32 main() { return bump(41) as i32; }\n";
-        BcModule *m = compile_text_module(src_ovf, "unit_assert_ovf.agr");
+        BcModule *m = compile_text_module(src_ovf, "unit_assert_ovf.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             OptStats stats;
@@ -4181,7 +4181,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
             "i32 main() {\n"
             "    return phi_const(true) + phi_const(false) + branch_fold();\n"
             "}\n";
-        BcModule *m = compile_text_module(src_phi, "unit_phi_branch.agr");
+        BcModule *m = compile_text_module(src_phi, "unit_phi_branch.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             OptStats stats;
@@ -4213,7 +4213,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
         const char *src_cert =
             "i64 inc(i64 x) requires x >= 0; requires x <= 10; { return x + 1; }\n"
             "i32 main() { return inc(4) as i32; }\n";
-        BcModule *m = compile_text_module(src_cert, "unit_proof_cert.agr");
+        BcModule *m = compile_text_module(src_cert, "unit_proof_cert.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             OptStats stats;
@@ -4229,7 +4229,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
             memset(&stats, 0, sizeof(stats));
             CHECK(optimize_module_ex(m, 2, true, false, &stats, &err));
             memset(&opts, 0, sizeof(opts));
-            opts.compiler_version = AEGIR_VERSION;
+            opts.compiler_version = LORE_VERSION;
             opts.opt_level = 2;
             opts.check_elision = true;
             CHECK(bc_format_proof_certificate(m, &opts, &cert, &cert_len, &err));
@@ -4262,7 +4262,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
             CHECK(lean1 != NULL && lean2 != NULL && lean1_len == lean2_len);
             if (lean1 != NULL && lean2 != NULL) {
                 CHECK(memcmp(lean1, lean2, lean1_len) == 0);
-                CHECK(strstr(lean1, "namespace Aegir.Generated.ProofCert") != NULL);
+                CHECK(strstr(lean1, "namespace Lore.Generated.ProofCert") != NULL);
                 CHECK(strstr(lean1, "theorem summary_total_ok") != NULL);
                 CHECK(strstr(lean1, "sorry") == NULL);
                 CHECK(strstr(lean1, "admit") == NULL);
@@ -4278,7 +4278,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
         const char *src_ver =
             "i64 add1(i64 x) requires x >= 0; ensures result > x; { return x + 1; }\n"
             "i32 main() { return add1(3) as i32; }\n";
-        AegirCompile c;
+        LoreCompile c;
         Diag diag;
         int err_no = 0;
         VerifyOptions vopts;
@@ -4288,23 +4288,23 @@ static void test_wave1_memory_optimizer_proofs(void) {
         size_t lean1_len = 0;
         size_t lean2_len = 0;
         int loaded;
-        aegir_compile_init(&c);
+        lore_compile_init(&c);
         diag_clear(&diag);
-        loaded = aegir_compile_load_text("unit_verify_lean.agr",
+        loaded = lore_compile_load_text("unit_verify_lean.lore",
                                          (const uint8_t *)src_ver,
                                          strlen(src_ver), &c, &diag,
                                          &err_no, true);
         CHECK(loaded == 0);
         if (loaded == 0) {
-            int checked = aegir_compile_check(&c, &diag);
+            int checked = lore_compile_check(&c, &diag);
             CHECK(checked == 0);
             if (checked == 0) {
                 memset(&vopts, 0, sizeof(vopts));
                 vopts.no_cache = true;
                 vopts.timeout_ms = 2000;
-                vopts.build_dir = "/tmp/aegir-unit-verify";
+                vopts.build_dir = "/tmp/lore-unit-verify";
                 (void)verify_run(c.prog, c.vsrc != NULL ? c.vsrc : &c.src,
-                                 "unit_verify_lean.agr", &vopts, &rep);
+                                 "unit_verify_lean.lore", &vopts, &rep);
                 CHECK(rep != NULL);
                 if (rep != NULL) {
                     CHECK(verify_format_lean(rep, &lean1, &lean1_len, &err));
@@ -4312,7 +4312,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
                     CHECK(lean1 != NULL && lean2 != NULL && lean1_len == lean2_len);
                     if (lean1 != NULL && lean2 != NULL) {
                         CHECK(memcmp(lean1, lean2, lean1_len) == 0);
-                        CHECK(strstr(lean1, "namespace Aegir.Generated.VerifyObligations") != NULL);
+                        CHECK(strstr(lean1, "namespace Lore.Generated.VerifyObligations") != NULL);
                         CHECK(strstr(lean1, "theorem obligations_length_ok") != NULL);
                         CHECK(strstr(lean1, "sorry") == NULL);
                         CHECK(strstr(lean1, "admit") == NULL);
@@ -4324,7 +4324,7 @@ static void test_wave1_memory_optimizer_proofs(void) {
                 }
             }
         }
-        aegir_compile_destroy(&c);
+        lore_compile_destroy(&c);
     }
 }
 
@@ -4365,7 +4365,7 @@ static void test_wave2_all_tracks(void) {
             "    x = x + 1;\n"
             "    return x;\n"
             "}\n";
-        BcModule *m = compile_text_module(nll_ok, "unit_nll_ok.agr");
+        BcModule *m = compile_text_module(nll_ok, "unit_nll_ok.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             VmResult vr = vm_run(m);
@@ -4384,7 +4384,7 @@ static void test_wave2_all_tracks(void) {
         const char *pos = strstr(nll_unused, "x = 2;");
         CHECK(pos != NULL);
         if (pos != NULL) {
-            CHECK(check_text_diag(nll_unused, "unit_nll_unused.agr",
+            CHECK(check_text_diag(nll_unused, "unit_nll_unused.lore",
                                   E0403, (size_t)(pos - nll_unused)));
         }
     }
@@ -4402,7 +4402,7 @@ static void test_wave2_all_tracks(void) {
             "    p.b = Inner { v: 2 };\n"
             "    return x.v + y.v + p.a.v + p.b.v;\n"
             "}\n";
-        BcModule *m = compile_text_module(pmove_ok, "unit_pmove_ok.agr");
+        BcModule *m = compile_text_module(pmove_ok, "unit_pmove_ok.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             VmResult vr = vm_run(m);
@@ -4423,7 +4423,7 @@ static void test_wave2_all_tracks(void) {
         const char *pos = strstr(pmove_bad, "= p;");
         CHECK(pos != NULL);
         if (pos != NULL) {
-            CHECK(check_text_diag(pmove_bad, "unit_pmove_bad.agr",
+            CHECK(check_text_diag(pmove_bad, "unit_pmove_bad.lore",
                                   E0401, (size_t)(pos + 2 - pmove_bad)));
         }
     }
@@ -4459,7 +4459,7 @@ static void test_wave2_all_tracks(void) {
             "i32 main() {\n"
             "    return pick_and(2) + pick_or(1) + pick_not(3) + (bump_assert(9) as i32);\n"
             "}\n";
-        BcModule *m = compile_text_module(and_src, "unit_sc_refine.agr");
+        BcModule *m = compile_text_module(and_src, "unit_sc_refine.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             OptStats stats;
@@ -4487,7 +4487,7 @@ static void test_wave2_all_tracks(void) {
             "    }\n"
             "}\n"
             "i32 main() { return f(-1); }\n";
-        BcModule *m = compile_text_module(else_sound, "unit_else_sound.agr");
+        BcModule *m = compile_text_module(else_sound, "unit_else_sound.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             OptStats stats;
@@ -4526,7 +4526,7 @@ static void test_wave2_all_tracks(void) {
             "i32 main() {\n"
             "    return (sroa_sum(10, 20) + licm_sum(2, 3, 4) + dead_chain(7, 9)) as i32;\n"
             "}\n";
-        BcModule *m = compile_text_module(opt_src, "unit_wave2_opt.agr");
+        BcModule *m = compile_text_module(opt_src, "unit_wave2_opt.lore");
         CHECK(m != NULL);
         if (m != NULL) {
             OptStats stats;
@@ -4561,7 +4561,7 @@ static void test_native_targets(void) {
         "    print_i32(g); print_nl();\n"
         "    return 0;\n"
         "}\n",
-        "unit_native_targets.agr");
+        "unit_native_targets.lore");
     static const struct {
         NativeTarget target;
         uint8_t machine;
@@ -4582,7 +4582,7 @@ static void test_native_targets(void) {
         char *text = NULL;
         size_t n1 = 0, n2 = 0, nt = 0;
         memset(&no, 0, sizeof(no));
-        no.source_path = "unit_native_targets.agr";
+        no.source_path = "unit_native_targets.lore";
         no.target = cases[i].target;
         CHECK(emit_native_object(m, &no, &o1, &n1, &err));
         CHECK(emit_native_object(m, &no, &o2, &n2, &err));
@@ -4629,7 +4629,7 @@ static void test_generic_drop_syntax(void) {
         "    Pair p = Pair { a: Option[Res]::None, b: Res { id: 2 } };\n"
         "    return 0;\n"
         "}\n",
-        "unit_generic_drop.agr");
+        "unit_generic_drop.lore");
     CHECK(m != NULL);
     if (m != NULL) {
         const char *err = NULL;

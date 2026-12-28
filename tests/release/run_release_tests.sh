@@ -5,7 +5,7 @@
 set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/aegir-release-tests.XXXXXX")
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/lore-release-tests.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 PASS=0
 FAIL=0
@@ -16,8 +16,8 @@ if ! command -v openssl >/dev/null 2>&1; then
     echo "release-test: openssl is required" >&2
     exit 2
 fi
-if [ ! -x "$ROOT/build/release/aegir" ]; then
-    echo "release-test: missing build/release/aegir (run make CONFIG=release)" >&2
+if [ ! -x "$ROOT/build/release/lore" ]; then
+    echo "release-test: missing build/release/lore (run make CONFIG=release)" >&2
     exit 2
 fi
 
@@ -33,7 +33,7 @@ mkdir -p "$REPO"
 ) | sed 's|^\./||' | LC_ALL=C sort > "$TMP/files.txt"
 tar -C "$ROOT" --format=gnu -cf - -T "$TMP/files.txt" | tar -C "$REPO" -xf -
 mkdir -p "$REPO/build/release"
-cp "$ROOT/build/release/aegir" "$REPO/build/release/aegir"
+cp "$ROOT/build/release/lore" "$REPO/build/release/lore"
 (
     cd "$REPO"
     git init -q
@@ -75,8 +75,8 @@ else
     fail signed-release "$(head -3 "$TMP/sign.err" | tr '\n' ' ')"
 fi
 VERSION=$(tr -d '\r\n' < "$REPO/VERSION")
-for f in "aegir-$VERSION.tar.gz" "aegir-$VERSION.tar.gz.sha256" \
-         "aegir-$VERSION.sbom.cdx.json" "aegir-$VERSION.provenance.json" \
+for f in "lore-$VERSION.tar.gz" "lore-$VERSION.tar.gz.sha256" \
+         "lore-$VERSION.sbom.cdx.json" "lore-$VERSION.provenance.json" \
          "SHA256SUMS" "SHA256SUMS.sig"; do
     if [ -s "$TMP/dist/$f" ]; then
         pass "artifact-$f"
@@ -89,7 +89,7 @@ done
 if "$ROOT/scripts/verify-release.sh" "$TMP/dist" --pubkey "$TMP/pub.pem" \
      --extract "$TMP/extract" > "$TMP/verify.out" 2> "$TMP/verify.err" && \
    grep -q "verify-release.sh: OK" "$TMP/verify.out" && \
-   [ -f "$TMP/extract/aegir-$VERSION/Makefile" ]; then
+   [ -f "$TMP/extract/lore-$VERSION/Makefile" ]; then
     pass verify-signed-extract
 else
     fail verify-signed-extract "$(head -3 "$TMP/verify.err" | tr '\n' ' ')"
@@ -132,7 +132,7 @@ fi
 
 # 7. Tamper detection: checksum, SBOM, and provenance.
 cp -r "$TMP/dist" "$TMP/dist_tamper_tar"
-printf '\0' >> "$TMP/dist_tamper_tar/aegir-$VERSION.tar.gz"
+printf '\0' >> "$TMP/dist_tamper_tar/lore-$VERSION.tar.gz"
 set +e
 "$ROOT/scripts/verify-release.sh" "$TMP/dist_tamper_tar" --pubkey "$TMP/pub.pem" >/dev/null 2>&1
 rc=$?
@@ -144,15 +144,15 @@ else
 fi
 
 cp -r "$TMP/dist" "$TMP/dist_tamper_sbom"
-python3 - "$TMP/dist_tamper_sbom/aegir-$VERSION.sbom.cdx.json" <<'PY'
+python3 - "$TMP/dist_tamper_sbom/lore-$VERSION.sbom.cdx.json" <<'PY'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 obj = json.loads(p.read_text())
 obj["metadata"]["component"]["version"] = "0.0.0-tampered"
 p.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
 PY
-( cd "$TMP/dist_tamper_sbom" && sha256sum "aegir-$VERSION.tar.gz" "aegir-$VERSION.sbom.cdx.json" \
-      "aegir-$VERSION.provenance.json" > SHA256SUMS )
+( cd "$TMP/dist_tamper_sbom" && sha256sum "lore-$VERSION.tar.gz" "lore-$VERSION.sbom.cdx.json" \
+      "lore-$VERSION.provenance.json" > SHA256SUMS )
 set +e
 "$ROOT/scripts/verify-release.sh" "$TMP/dist_tamper_sbom" --allow-unsigned >/dev/null 2> "$TMP/tamper_sbom.err"
 rc=$?
@@ -164,7 +164,7 @@ else
 fi
 
 cp -r "$TMP/dist" "$TMP/dist_tamper_path"
-python3 - "$TMP/dist/aegir-$VERSION.tar.gz" "$TMP/dist_tamper_path/aegir-$VERSION.tar.gz" <<'PY'
+python3 - "$TMP/dist/lore-$VERSION.tar.gz" "$TMP/dist_tamper_path/lore-$VERSION.tar.gz" <<'PY'
 import io, tarfile, sys
 src_path, dst_path = sys.argv[1], sys.argv[2]
 with tarfile.open(src_path, "r:gz") as src, tarfile.open(dst_path, "w:gz") as dst:
@@ -176,9 +176,9 @@ with tarfile.open(src_path, "r:gz") as src, tarfile.open(dst_path, "w:gz") as ds
     info.size = len(payload)
     dst.addfile(info, io.BytesIO(payload))
 PY
-( cd "$TMP/dist_tamper_path" && sha256sum "aegir-$VERSION.tar.gz" > "aegir-$VERSION.tar.gz.sha256" && \
-      sha256sum "aegir-$VERSION.tar.gz" "aegir-$VERSION.sbom.cdx.json" \
-      "aegir-$VERSION.provenance.json" > SHA256SUMS )
+( cd "$TMP/dist_tamper_path" && sha256sum "lore-$VERSION.tar.gz" > "lore-$VERSION.tar.gz.sha256" && \
+      sha256sum "lore-$VERSION.tar.gz" "lore-$VERSION.sbom.cdx.json" \
+      "lore-$VERSION.provenance.json" > SHA256SUMS )
 set +e
 "$ROOT/scripts/verify-release.sh" "$TMP/dist_tamper_path" --allow-unsigned >/dev/null 2> "$TMP/tamper_path.err"
 rc=$?
@@ -190,15 +190,15 @@ else
 fi
 
 cp -r "$TMP/dist" "$TMP/dist_tamper_prov"
-python3 - "$TMP/dist_tamper_prov/aegir-$VERSION.provenance.json" <<'PY'
+python3 - "$TMP/dist_tamper_prov/lore-$VERSION.provenance.json" <<'PY'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 obj = json.loads(p.read_text())
 obj["predicate"]["buildDefinition"]["externalParameters"]["cleanTree"] = False
 p.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
 PY
-( cd "$TMP/dist_tamper_prov" && sha256sum "aegir-$VERSION.tar.gz" "aegir-$VERSION.sbom.cdx.json" \
-      "aegir-$VERSION.provenance.json" > SHA256SUMS )
+( cd "$TMP/dist_tamper_prov" && sha256sum "lore-$VERSION.tar.gz" "lore-$VERSION.sbom.cdx.json" \
+      "lore-$VERSION.provenance.json" > SHA256SUMS )
 set +e
 "$ROOT/scripts/verify-release.sh" "$TMP/dist_tamper_prov" --allow-unsigned >/dev/null 2> "$TMP/tamper_prov.err"
 rc=$?

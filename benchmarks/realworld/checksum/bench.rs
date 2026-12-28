@@ -1,4 +1,4 @@
-// SHA-256 and CRC-32 over a generated buffer. See bench.agr.
+// SHA-256 and CRC-32 over a generated buffer. See bench.lore.
 
 const K: [u32; 64] = [
     1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,

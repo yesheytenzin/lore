@@ -1,4 +1,4 @@
-/* Ray tracer with a worker pool. See bench.agr. */
+/* Ray tracer with a worker pool. See bench.lore. */
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdbool.h>

@@ -1,4 +1,4 @@
-/* JSON parser, validator and serializer. See bench.agr. */
+/* JSON parser, validator and serializer. See bench.lore. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>

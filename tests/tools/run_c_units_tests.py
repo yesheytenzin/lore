@@ -2,7 +2,7 @@
 """Tests for programs compiled as several C units: same behaviour as one unit,
 identical binaries for every -j, and recompilation of changed units only.
 
-AEGIR_C_UNIT_CODE lowers the size at which programs are divided, so ordinary
+LORE_C_UNIT_CODE lowers the size at which programs are divided, so ordinary
 test programs can be used."""
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/aegir").resolve())
+LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/lore").resolve())
 PASS = 0
 FAIL = 0
 
@@ -22,11 +22,11 @@ FAIL = 0
 # globals, thread-local state, closures, callbacks, spawn, async, drop glue,
 # exports, strings, recursive and generic types.
 PROGRAMS = [
-    "tests/conformance/concurrency/*.agr",
-    "tests/conformance/ffi/*.agr",
-    "tests/conformance/m5/*.agr",
-    "examples/apps/*.agr",
-    "examples/tour/*.agr",
+    "tests/conformance/concurrency/*.lore",
+    "tests/conformance/ffi/*.lore",
+    "tests/conformance/m5/*.lore",
+    "examples/apps/*.lore",
+    "examples/tour/*.lore",
 ]
 
 
@@ -42,7 +42,7 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 def run(args, cwd=None, env=None, timeout=120):
     e = os.environ.copy()
-    e.pop("AEGIR_C_UNIT_CODE", None)
+    e.pop("LORE_C_UNIT_CODE", None)
     e.update(env or {})
     return subprocess.run([str(a) for a in args], cwd=cwd, env=e, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -66,7 +66,7 @@ def same_behaviour(tmp: pathlib.Path) -> None:
             opt = "-O0" if i % 2 else "-O2"
             rel = src.relative_to(ROOT)
             one = behaviour(rel, tmp / "one", opt, {})
-            many = behaviour(rel, tmp / "many", opt, {"AEGIR_C_UNIT_CODE": "1"})
+            many = behaviour(rel, tmp / "many", opt, {"LORE_C_UNIT_CODE": "1"})
             if one != many:
                 bad.append(f"{rel} {opt}: {one} != {many}")
         check(f"behaviour/{pattern}", len(files) > 0 and not bad,
@@ -76,8 +76,8 @@ def same_behaviour(tmp: pathlib.Path) -> None:
 def make_package(root: pathlib.Path) -> pathlib.Path:
     app = root / "app"
     app.mkdir()
-    (app / "lang.toml").write_text(
-        'name = "app"\nversion = "0.1.0"\nentry = "main.agr"\n')
+    (app / "lore.toml").write_text(
+        'name = "app"\nversion = "0.1.0"\nentry = "main.lore"\n')
     calls = []
     for m in range(6):
         body = [f"global hits{m}: i32 = 0;\n"]
@@ -95,8 +95,8 @@ def make_package(root: pathlib.Path) -> pathlib.Path:
                         for k in range(12)) +
                 f"    return acc + hits{m};\n}}\n")
             calls.append(f"    sum = (sum + m{m}_f{f}(sum)) % 10007;\n")
-        (app / f"mod{m}.agr").write_text("".join(body))
-    (app / "main.agr").write_text(
+        (app / f"mod{m}.lore").write_text("".join(body))
+    (app / "main.lore").write_text(
         "".join(f"import mod{m};\n" for m in range(6)) +
         "i32 main() {\n    i32 sum = 1;\n" + "".join(calls) +
         "    print_i32(sum);\n    print_nl();\n    return 0;\n}\n")
@@ -112,8 +112,8 @@ def package_builds(tmp: pathlib.Path) -> None:
                   f'"{log}";; esac; done\n'
                   f'exec {os.environ.get("CC", "cc")} "$@"\n')
     cc.chmod(0o755)
-    env = {"AEGIR_C_UNIT_CODE": "100", "CC": str(cc),
-           "LANG_CACHE": str(tmp / "cache")}
+    env = {"LORE_C_UNIT_CODE": "100", "CC": str(cc),
+           "LORE_CACHE": str(tmp / "cache")}
 
     def units() -> int:
         n = len(log.read_text().splitlines()) if log.exists() else 0
@@ -126,7 +126,7 @@ def package_builds(tmp: pathlib.Path) -> None:
         return (tmp / out).read_bytes()
 
     one = run([LANG, "build", "--no-cache", "-o", tmp / "one"], cwd=app,
-              env={"LANG_CACHE": str(tmp / "cache1")})
+              env={"LORE_CACHE": str(tmp / "cache1")})
     check("package/one-unit", one.returncode == 0, one.stderr)
     expected = run([tmp / "one"]).stdout
 
@@ -145,7 +145,7 @@ def package_builds(tmp: pathlib.Path) -> None:
     check("package/cached-same", cold == j1)
 
     # A changed function body recompiles the unit that holds it.
-    mod = app / "mod3.agr"
+    mod = app / "mod3.lore"
     text = mod.read_text()
     mod.write_text(text.replace("acc / 3 + 7", "acc / 3 + 8", 1))
     edited = build("edited", "-j", "2")
@@ -175,7 +175,7 @@ def package_builds(tmp: pathlib.Path) -> None:
 def single_unit_live(tmp: pathlib.Path) -> None:
     capture = tmp / "capture"
     capture.mkdir()
-    src = tmp / "live.agr"
+    src = tmp / "live.lore"
     src.write_text(
         "i32 helper(i32 x) {\n"
         "    if (x <= 0) { return 0; }\n"
@@ -205,12 +205,12 @@ def single_unit_live(tmp: pathlib.Path) -> None:
     check("live/export-kept", "exported_chain" in text)
     # A single unit emits only reachable functions, not every helper left in
     # the module (the full prelude emitted dozens).
-    check("live/dead-functions-omitted", text.count("ag_fn_") <= 30,
-          f"{text.count('ag_fn_')} references")
+    check("live/dead-functions-omitted", text.count("lore_fn_") <= 30,
+          f"{text.count('lore_fn_')} references")
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="aegir-cunits-") as td:
+    with tempfile.TemporaryDirectory(prefix="lore-cunits-") as td:
         tmp = pathlib.Path(td)
         package_builds(tmp)
         single_unit_live(tmp)

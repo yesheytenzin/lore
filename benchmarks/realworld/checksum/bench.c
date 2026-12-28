@@ -1,4 +1,4 @@
-/* SHA-256 and CRC-32 over a generated buffer. See bench.agr. */
+/* SHA-256 and CRC-32 over a generated buffer. See bench.lore. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

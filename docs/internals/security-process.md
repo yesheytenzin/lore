@@ -15,7 +15,7 @@ release rollback/yank interacts with advisories.
   [`CODE_OF_CONDUCT.md`](../../CODE_OF_CONDUCT.md). Encrypt sensitive report
   details with the maintainer key published out of band; never paste signing
   private keys or CI secrets into an advisory.
-* Reports should include `aegir version --json`/commit, command line, minimal
+* Reports should include `lore version --json`/commit, command line, minimal
   input, observed output/exit code/sanitizer report, and impact assessment.
   Maintainers acknowledge receipt within 5 business days and keep the reporter
   informed at triage and remediation milestones.
@@ -30,8 +30,8 @@ take longer with reporter agreement on the disclosure date.
 
 | Priority | Definition | Triage target | Fix/release target |
 |---|---|---|---|
-| P0 (Critical) | Release signing key compromise, published malicious/incorrect artifact, remote code execution or memory corruption reachable from a normal `aegir` invocation on untrusted input, universal miscompilation of safety checks | Immediate | Emergency advisory and replacement release as soon as a fix is validated; yank/yank-note published. |
-| P1 (High) | Compiler crash/ASan/UBSan/UB on untrusted source or bytecode, `aegir verify` false `proved`/unsound waiver, sandbox/path escape or arbitrary file write from tools/cache/vendor/LSP, auth/integrity bypass in packages | 2 business days | 30 days; coordinated advisory and regression tests. |
+| P0 (Critical) | Release signing key compromise, published malicious/incorrect artifact, remote code execution or memory corruption reachable from a normal `lore` invocation on untrusted input, universal miscompilation of safety checks | Immediate | Emergency advisory and replacement release as soon as a fix is validated; yank/yank-note published. |
+| P1 (High) | Compiler crash/ASan/UBSan/UB on untrusted source or bytecode, `lore verify` false `proved`/unsound waiver, sandbox/path escape or arbitrary file write from tools/cache/vendor/LSP, auth/integrity bypass in packages | 2 business days | 30 days; coordinated advisory and regression tests. |
 | P2 (Medium) | Resource-limit bypass with bounded attacker input, diagnostic/tool correctness bug with security impact, denial of service in a long-running LSP/doc/test path, signature/checksum verification hole | 5 business days | 60 days. |
 | P3 (Low) | Defense-in-depth weakness, hardening gap without an exploit path, documentation/process gap in security guidance | 10 business days | Next milestone or agreed window. |
 
@@ -80,7 +80,7 @@ SBOM/provenance files are published alongside the advisory; verification uses
   new patch/milestone with the fix.
 * Users are told to verify the replacement artifact signature/checksum with
   `scripts/verify-release.sh <dir> --pubkey <release-key.pem>` and to rebuild
-  native artifacts when the runtime ABI (`AEGIR_RT_ABI_VERSION`) or bytecode
+  native artifacts when the runtime ABI (`LORE_RT_ABI_VERSION`) or bytecode
   version changes.
 * If a signing key is suspected compromised: stop publishing with that key,
   publish an advisory, rotate to a newly generated key, and re-sign only a new
@@ -94,10 +94,10 @@ SBOM/provenance files are published alongside the advisory; verification uses
 ## Release signing key handling
 
 * Signing is performed locally with an OpenSSL private key supplied through
-  `--sign-key <pem>` or `AEGIR_SIGNING_KEY`; private keys are never committed
+  `--sign-key <pem>` or `LORE_SIGNING_KEY`; private keys are never committed
   or uploaded as CI secrets for public release workflows.
-* Published artifacts include `aegir-<version>.tar.gz`, its `.sha256`,
-  `aegir-<version>.sbom.cdx.json`, `aegir-<version>.provenance.json`,
+* Published artifacts include `lore-<version>.tar.gz`, its `.sha256`,
+  `lore-<version>.sbom.cdx.json`, `lore-<version>.provenance.json`,
   `SHA256SUMS`, and `SHA256SUMS.sig` (SHA-256 signature over `SHA256SUMS`).
 * The public verification key is published in the repository/release notes out
   of band. Verification is fail-closed: `scripts/verify-release.sh` rejects

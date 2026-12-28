@@ -1,11 +1,11 @@
-# Aegir M5 — Errors, Diagnostics, Traps, and Exit Codes
+# Lore M5 — Errors, Diagnostics, Traps, and Exit Codes
 
 This section is normative. The registry of every diagnostic and trap code is
 `spec/diagnostics.md` (numbered `§09`).
 
 ## §08.1 Compilation phases and reporting order
 
-For `aegir check`, `aegir run`, and `aegir build`, compilation runs in this
+For `lore check`, `lore run`, and `lore build`, compilation runs in this
 order:
 
 1. **Driver:** check CLI arguments and file extension, read the file (CLI usage
@@ -16,29 +16,29 @@ order:
    it and stop with exit 1.
 4. **Sema:** type declaration pass, signature pass, main check, body pass
    (`E03xx`/`E04xx`, §03.7). On the first semantic error, emit it and stop with
-   exit 1. Main check requires `main` for `aegir run`/`verify`; `check`,
+   exit 1. Main check requires `main` for `lore run`/`verify`; `check`,
    `build`, `lint`, and LSP accept an accepted mainless library module (§06.5).
 5. **Lower/encode/verify** to the typed module with its type table and
    bytecode version 9 (internal errors `E0000`); for native builds, optimize
    (verified before/after passes) and emit C or direct x86-64/ARM64 machine code
    (`spec/runtime.md` §12).
-6. For **`aegir run` (VM):** execute the bytecode VM. For **`aegir build`** /
-   **`aegir run --release`:** invoke the selected backend with explicit argv:
+6. For **`lore run` (VM):** execute the bytecode VM. For **`lore build`** /
+   **`lore run --release`:** invoke the selected backend with explicit argv:
    the default C/LLVM tiers invoke a host C compiler and link `librt`;
    `--backend=native` emits ELF64 machine code in-process and links with the
    system `ld` (never a C compiler); a compiler/linker/toolchain failure
-   prints `aegir: error: ...` and exits 1. A mainless library `aegir build`
+   prints `lore: error: ...` and exits 1. A mainless library `lore build`
    instead stops after producing the requested relocatable object/`--emit`
    artifact with no link step or executable entry point (§06.5, §12.1).
    Runtime traps are `R####` (§08.2).
-7. **`aegir verify`** stops after sema, extracts and discharges contract proof
+7. **`lore verify`** stops after sema, extracts and discharges contract proof
    obligations (`spec/contracts.md` §13), writes `build/verify/` reports, and
    exits 0/1 (or 2 on usage/report-write errors).
 
 A conforming implementation MUST report **at most one diagnostic per
 invocation** and MUST use the phase order above. A lexical error anywhere in
 the file takes precedence over syntax errors; a syntax error takes precedence
-over semantic errors. `aegir check` stops after step 4 and never executes code,
+over semantic errors. `lore check` stops after step 4 and never executes code,
 so it never emits `R####` traps and its exit code is only 0, 1, or 2.
 
 ## §08.2 Runtime traps
@@ -52,11 +52,11 @@ runtime, and reference interpreter MUST:
    `runtime error[R####]: <message>` followed by LF (`0x0A`) and zero or more
    deterministic stack frame lines (innermost to outermost):
    `  at <file>:<line>:<col> in <func>` followed by LF, capped at 32 frame
-   lines; when more than 32 Aegir activations are active, a final line
+   lines; when more than 32 Lore activations are active, a final line
    `  ... <N> more frames` where `N = total_frames - 32` follows. `<file>` is
    the source path string passed to the compiler/interpreter (or `<unknown>`
-   when unavailable), and `<func>` is the enclosing Aegir function name. Only
-   Aegir frames appear; C/runtime frames are filtered. Frame locations are the
+   when unavailable), and `<func>` is the enclosing Lore function name. Only
+   Lore frames appear; C/runtime frames are filtered. Frame locations are the
    active instruction/expression location carrying the source line and byte
    column;
 3. exit with process exit code **101**.
@@ -120,7 +120,7 @@ throw-site frames.
 R0000 is the only trap whose message may carry an optional `: <detail>` suffix;
 the other messages MUST match exactly. A trap in any thread (main, spawned, or
 detached) uses this same process-wide behavior and exit code 101 (§10.4),
-reporting the trapping thread's or preserved throw-site Aegir frames when
+reporting the trapping thread's or preserved throw-site Lore frames when
 frame tracking is active. Traps do not print a diagnostic block with source
 line/caret; source location is carried by the frame lines. No value is returned
 to `main` on a trap; exit code is always 101. VM bytecode carries a
@@ -146,7 +146,7 @@ exact three-line form:
 
 Rules:
 
-* `<path>` is exactly the file operand string passed to `aegir run`/`aegir
+* `<path>` is exactly the file operand string passed to `lore run`/`lore
   check`, unchanged (not canonicalized, not prefixed).
 * `<line>` and `<col>` are the 1-based line and **byte column** defined in
   §01.2 of the position specified by the registry/spec for that code.
@@ -171,10 +171,10 @@ Rules:
 * If multiple diagnostics were ever emitted they would appear in source order,
   but M1 emits at most one per invocation.
 
-Example (`bad.agr`):
+Example (`bad.lore`):
 
 ```text
-bad.agr:2:9: error[E0304]: type mismatch in initializer
+bad.lore:2:9: error[E0304]: type mismatch in initializer
   i32 x = true;
           ^
 ```
@@ -183,33 +183,33 @@ bad.agr:2:9: error[E0304]: type mismatch in initializer
 
 | Exit code | Meaning |
 |---|---|
-| `0` | `aegir check`: no diagnostics. `aegir build`: artifact installed (including a mainless library object). `aegir run`: program returned from `main` with low 8 bits equal to 0. `aegir version` / `aegir --help`: success. |
-| `1` | Compile-time diagnostic (`E01xx`/`E02xx`/`E03xx`/`E04xx`) from `aegir check`/`aegir run`/`aegir build`/`aegir verify`, internal compiler error `E0000`, native C compiler/link failure (`aegir: error: ...`), or an `aegir verify` failed/unknown/unjustified-waiver result. Nothing was executed. |
-| `2` | CLI usage/environment error: unknown command or option, wrong number of operands, missing/extra argument, file extension not `.agr`, file cannot be opened/read, invalid `--timeout`, or inability to create/read verify report directories. Printed as `aegir: error: <message>` plus a usage line to stderr; no source diagnostic and no code. |
-| `101` | Runtime trap (`R####`) from `aegir run`. |
-| `0..255` | Normal `aegir run` completion: `main`'s returned `i32 & 0xFF` (so 1, 2, and 101 are also possible normal results; they are distinguishable by stderr and by the absence of compile diagnostic/trap output). |
+| `0` | `lore check`: no diagnostics. `lore build`: artifact installed (including a mainless library object). `lore run`: program returned from `main` with low 8 bits equal to 0. `lore version` / `lore --help`: success. |
+| `1` | Compile-time diagnostic (`E01xx`/`E02xx`/`E03xx`/`E04xx`) from `lore check`/`lore run`/`lore build`/`lore verify`, internal compiler error `E0000`, native C compiler/link failure (`lore: error: ...`), or an `lore verify` failed/unknown/unjustified-waiver result. Nothing was executed. |
+| `2` | CLI usage/environment error: unknown command or option, wrong number of operands, missing/extra argument, file extension not `.lore`, file cannot be opened/read, invalid `--timeout`, or inability to create/read verify report directories. Printed as `lore: error: <message>` plus a usage line to stderr; no source diagnostic and no code. |
+| `101` | Runtime trap (`R####`) from `lore run`. |
+| `0..255` | Normal `lore run` completion: `main`'s returned `i32 & 0xFF` (so 1, 2, and 101 are also possible normal results; they are distinguishable by stderr and by the absence of compile diagnostic/trap output). |
 
 Stream rules:
 
-* `aegir check` prints **nothing** to stdout on success. On failure the
+* `lore check` prints **nothing** to stdout on success. On failure the
   diagnostic block (§08.3) goes to stderr; stdout remains empty.
-* `aegir build` behaves like `aegir check` for diagnostics; on success it prints
+* `lore build` behaves like `lore check` for diagnostics; on success it prints
   nothing (unless `--emit=c|ir|header|proof|cfg` writes the generated C/IR/header/
   certificate/CFG-SSA dump to stdout) and exits 0 on successful native installation
   (or on writing a mainless library object/`--emit` artifact, §06.5).
-* `aegir run` compiles first; on compile failure the diagnostic goes to stderr
+* `lore run` compiles first; on compile failure the diagnostic goes to stderr
   (`stdout` empty) and exit is 1. On success only program output goes to stdout
   (from print builtins); a runtime trap prints its `runtime error[R####]` line
   to stderr and exits 101.
-* `aegir version` and `aegir --help` print to stdout and exit 0.
+* `lore version` and `lore --help` print to stdout and exit 0.
 * CLI usage errors print to stderr and exit 2.
 * With `--json`, compile diagnostics are emitted as the versioned JSON object
   of §08.9 on **stdout** instead of the three-line human rendering, and
-  stderr remains empty for the diagnostic. `aegir check --json` emits the JSON
-  object on success with an empty `diagnostics` array; `aegir build --json`
-  does so on success unless combined with `--emit` (disallowed); `aegir run
+  stderr remains empty for the diagnostic. `lore check --json` emits the JSON
+  object on success with an empty `diagnostics` array; `lore build --json`
+  does so on success unless combined with `--emit` (disallowed); `lore run
   --json` emits it on compile failure, while successful program output remains
-  on stdout; `aegir verify --json` emits the verification JSON schema on
+  on stdout; `lore verify --json` emits the verification JSON schema on
   success and the diagnostics schema on compile failure. `-v` timing output
   and native-build optimizer statistics always go to stderr and never alter
   emitted artifacts (see §12.8).
@@ -220,11 +220,11 @@ If the compiler detects an internal invariant violation (including an
 internal failure before code generation), it MUST emit to stderr a first line
 
 ```text
-aegir: internal error[E0000]: <detail>
+lore: internal error[E0000]: <detail>
 ```
 
 followed by LF and MAY include stable diagnostic context lines identifying the
-compiler version, input file, and command line (`  compiler: aegir <version>`,
+compiler version, input file, and command line (`  compiler: lore <version>`,
 `  input: <path>`, `  command: <argv joined by spaces>`), then exit with code
 1. No partially generated output is allowed. `E0000` is not a source-located
 diagnostic and does not use the three-line caret format. Context lines never
@@ -261,24 +261,24 @@ For a well-typed M1 program that stays within the documented limits:
 
 ## §08.8 Exit code summary for CLI operations
 
-| Invocation result | `aegir check` | `aegir run` / `aegir build` |
+| Invocation result | `lore check` | `lore run` / `lore build` |
 |---|---|---|
-| success | 0 (stdout empty) | `aegir run`: `main & 0xFF` (stdout = program output); `aegir build`: 0 (artifact written; no output unless `--emit`/`--json`) |
+| success | 0 (stdout empty) | `lore run`: `main & 0xFF` (stdout = program output); `lore build`: 0 (artifact written; no output unless `--emit`/`--json`) |
 | lexical/syntax/semantic error | 1 (diagnostic to stderr) | 1 (diagnostic to stderr, no execution) |
-| internal compiler error | 1 (`aegir: internal error[E0000]: ...`) | 1 (same) |
+| internal compiler error | 1 (`lore: internal error[E0000]: ...`) | 1 (same) |
 | runtime trap | n/a (no execution) | 101 (trap line to stderr) |
-| CLI usage/IO error | 2 (`aegir: error: ...` to stderr) | 2 (same) |
+| CLI usage/IO error | 2 (`lore: error: ...` to stderr) | 2 (same) |
 
-`aegir version` and `aegir --help` always exit 0 on success; extra/unknown
-arguments are usage errors exiting 2. `aegir build` options (`-o`,
+`lore version` and `lore --help` always exit 0 on success; extra/unknown
+arguments are usage errors exiting 2. `lore build` options (`-o`,
 `--emit=c|ir|header|proof|cfg|llvm|obj|asm`, `-O0..-O3`, `--release`,
 `--no-check-elision`, `--backend=c|llvm|native`, `--link <input>`) and
-`aegir run --release` are specified in §12.1 and `docs/reference/cli.md`.
+`lore run --release` are specified in §12.1 and `docs/reference/cli.md`.
 
 ## §08.9 JSON diagnostics
 
-`--json` on `aegir check`, `aegir build`, `aegir run`, `aegir verify`,
-`aegir lint`, `aegir fmt`, `aegir doc`, `aegir test`, `aegir bench`, and package
+`--json` on `lore check`, `lore build`, `lore run`, `lore verify`,
+`lore lint`, `lore fmt`, `lore doc`, `lore test`, `lore bench`, and package
 commands (schemas in `spec/tooling.md`/`spec/packages.md`) emits one deterministic JSON object on **stdout**:
 
 ```json
@@ -290,7 +290,7 @@ commands (schemas in `spec/tooling.md`/`spec/packages.md`) emits one determinist
       "code": "E0304",
       "message": "type mismatch in initializer",
       "spans": [
-        {"file": "bad.agr", "start": 19, "end": 20, "line": 2, "col": 9,
+        {"file": "bad.lore", "start": 19, "end": 20, "line": 2, "col": 9,
          "endLine": 2, "endCol": 10}
       ],
       "notes": [],

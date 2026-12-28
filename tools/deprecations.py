@@ -11,7 +11,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 def scan():
     items = []
-    for p in sorted((ROOT / "stdlib").rglob("*.agr")):
+    for p in sorted((ROOT / "stdlib").rglob("*.lore")):
         lines = p.read_text().splitlines()
         pending = None
         for line in lines:

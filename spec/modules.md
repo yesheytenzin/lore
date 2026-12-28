@@ -1,4 +1,4 @@
-# Aegir M5 — Modules and Imports
+# Lore M5 — Modules and Imports
 
 This section defines the M4 module/import model, prelude auto-import, and
 generic monomorphization boundaries. Module loading is a front-end phase that
@@ -6,9 +6,9 @@ runs before semantic analysis; all loaded modules are compiled as one program.
 
 ## §14.1 Imports and module resolution
 
-A module is a single `.agr` file. An import is a top-level declaration:
+A module is a single `.lore` file. An import is a top-level declaration:
 
-```agr
+```lore
 import math;
 import collections::vec;
 ```
@@ -19,15 +19,15 @@ import collections::vec;
   identifiers; at most 8 segments (`E0205` "import path too deep" at the
   offending segment).
 * Resolution for import path `a::b` tries, in order, under each search root:
-  1. the directory containing the entry `.agr` file (for an in-memory/LSP
+  1. the directory containing the entry `.lore` file (for an in-memory/LSP
      buffer, the directory of its display path);
-  2. the standard library root (`$AEGIR_STDLIB`, or `<dir-of-aegir>/../../stdlib`,
-     `<dir-of-aegir>/../stdlib`, `<dir-of-aegir>/stdlib` — the first existing
+  2. the standard library root (`$LORE_STDLIB`, or `<dir-of-lore>/../../stdlib`,
+     `<dir-of-lore>/../stdlib`, `<dir-of-lore>/stdlib` — the first existing
      directory);
   3. each dependency package root supplied by the package manager, in
      deterministic sorted dependency-name order.
-  The relative file path is `a/b.agr` or `a/b/mod.agr` (the `.agr` file wins
-  over `mod.agr` when both exist). A missing or unreadable module file is
+  The relative file path is `a/b.lore` or `a/b/mod.lore` (the `.lore` file wins
+  over `mod.lore` when both exist). A missing or unreadable module file is
   `E0341` ("module not found") at the `import` keyword, with the module name
   as detail.
 * Modules use per-module private declaration namespaces plus a shared public
@@ -94,19 +94,19 @@ import collections::vec;
   syntax error in any module is reported with that module's path and local
   span. Semantic checking runs once over the combined program after all
   imports are loaded and the source map is finalized.
-* Import paths are case-sensitive; `A::B` resolves `A/B.agr` or
-  `A/B/mod.agr`. Path traversal segments (`.`/`..`) cannot be written because
+* Import paths are case-sensitive; `A::B` resolves `A/B.lore` or
+  `A/B/mod.lore`. Path traversal segments (`.`/`..`) cannot be written because
   only identifiers are accepted. Imports never execute code; there are no
   build scripts or module initializers.
 
 ## §14.2 Prelude auto-import
 
-When the stdlib directory is available, every compilation (including `aegir
-check`, `aegir run`, `aegir build`, `aegir verify`, `aegir lint`, and LSP analysis)
-auto-imports `stdlib/prelude.agr` before resolving entry imports, unless the
+When the stdlib directory is available, every compilation (including `lore
+check`, `lore run`, `lore build`, `lore verify`, `lore lint`, and LSP analysis)
+auto-imports `stdlib/prelude.lore` before resolving entry imports, unless the
 entry itself is that file. The prelude declares:
 
-```agr
+```lore
 enum Option[T] { None, Some(T) }
 enum Result[T, E] { Ok(T), Err(E) }
 bool option_is_some[T](Option[T] value)
@@ -117,7 +117,7 @@ bool result_is_err[T, E](Result[T, E] value)
 T result_unwrap_or[T, E](Result[T, E] value, T default_value)
 ```
 
-Prelude items are ordinary Aegir source declarations; they follow generic,
+Prelude items are ordinary Lore source declarations; they follow generic,
 move, and match rules. They are stable (§18.1); a missing stdlib directory
 simply disables the prelude (programs not using it still compile).
 

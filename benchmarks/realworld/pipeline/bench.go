@@ -1,4 +1,4 @@
-// Payment pipeline: goroutines connected by bounded channels. See bench.agr.
+// Payment pipeline: goroutines connected by bounded channels. See bench.lore.
 package main
 
 import (

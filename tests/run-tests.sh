@@ -1,19 +1,19 @@
 #!/bin/sh
-# Deterministic conformance test runner for Aegir M0.
+# Deterministic conformance test runner for Lore M0.
 #
 # Usage:
 #   tests/run-tests.sh [options] [command...]
 #
-# The command may be an aegir binary or a command line with spaces, e.g.:
-#   tests/run-tests.sh build/release/aegir
+# The command may be an lore binary or a command line with spaces, e.g.:
+#   tests/run-tests.sh build/release/lore
 #   tests/run-tests.sh "python3 tools/reference/refinterp.py"
-#   tests/run-tests.sh --ref build/debug/aegir
-#   tests/run-tests.sh -run fib build/release/aegir
-#   tests/run-tests.sh tests/conformance/syntax/hello.agr
+#   tests/run-tests.sh --ref build/debug/lore
+#   tests/run-tests.sh -run fib build/release/lore
+#   tests/run-tests.sh tests/conformance/syntax/hello.lore
 #
 # Environment:
-#   LANG_BIN   command to test (overrides positional command)
-#   CONFIG     default binary selection build/$CONFIG/aegir
+#   LORE_BIN   command to test (overrides positional command)
+#   CONFIG     default binary selection build/$CONFIG/lore
 #   REF=1      also differential-test against tools/reference/refinterp.py
 #
 # Exit status: 0 all tests pass, 1 failures, 2 usage/environment error.
@@ -38,18 +38,18 @@ fi
 
 usage() {
     cat <<'EOF'
-usage: tests/run-tests.sh [--ref] [--native] [-run <regex>] [<test.agr>] [command...]
+usage: tests/run-tests.sh [--ref] [--native] [-run <regex>] [<test.lore>] [command...]
 
-Runs tests/conformance/**/*.agr against a aegir-compatible command.
+Runs tests/conformance/**/*.lore against a lore-compatible command.
 Options:
   --ref          also run the Python reference interpreter and compare
-  --native       build and run native binaries (aegir build) and compare all
+  --native       build and run native binaries (lore build) and compare all
                  three: dev VM, native backend, and (with --ref) reference
-  --backend <b>  native build backend passed to aegir build (default: default)
+  --backend <b>  native build backend passed to lore build (default: default)
   -run <regex>   run only tests whose path matches the extended regex
-  <test.agr>     run a single test file (when no command is given)
+  <test.lore>     run a single test file (when no command is given)
   --             end option parsing
-Environment: LANG_BIN (command), CONFIG (build/$CONFIG/aegir), REF=1.
+Environment: LORE_BIN (command), CONFIG (build/$CONFIG/lore), REF=1.
 EOF
 }
 
@@ -91,7 +91,7 @@ while [ $# -gt 0 ]; do
             shift
             break
             ;;
-        *.agr)
+        *.lore)
             if [ -f "$1" ] && [ -z "$SINGLE" ] && [ -z "$CMD_PARTS" ]; then
                 SINGLE=$1
                 shift
@@ -112,24 +112,24 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-if [ -n "${LANG_BIN:-}" ]; then
-    CMD=$LANG_BIN
+if [ -n "${LORE_BIN:-}" ]; then
+    CMD=$LORE_BIN
 elif [ -n "$CMD_PARTS" ]; then
     CMD=$CMD_PARTS
 elif [ -n "${CONFIG:-}" ]; then
-    if [ -x "$ROOT/build/$CONFIG/aegir" ]; then
-        CMD="$ROOT/build/$CONFIG/aegir"
+    if [ -x "$ROOT/build/$CONFIG/lore" ]; then
+        CMD="$ROOT/build/$CONFIG/lore"
     else
-        echo "tests/run-tests.sh: no executable at build/$CONFIG/aegir" >&2
+        echo "tests/run-tests.sh: no executable at build/$CONFIG/lore" >&2
         exit 2
     fi
 else
-    if [ -x "$ROOT/build/release/aegir" ]; then
-        CMD="$ROOT/build/release/aegir"
-    elif [ -x "$ROOT/build/debug/aegir" ]; then
-        CMD="$ROOT/build/debug/aegir"
+    if [ -x "$ROOT/build/release/lore" ]; then
+        CMD="$ROOT/build/release/lore"
+    elif [ -x "$ROOT/build/debug/lore" ]; then
+        CMD="$ROOT/build/debug/lore"
     else
-        echo "tests/run-tests.sh: no aegir binary found (pass a command, set LANG_BIN, or build build/release/aegir or build/debug/aegir)" >&2
+        echo "tests/run-tests.sh: no lore binary found (pass a command, set LORE_BIN, or build build/release/lore or build/debug/lore)" >&2
         exit 2
     fi
 fi
@@ -145,7 +145,7 @@ if [ -n "$SINGLE" ]; then
     fi
 fi
 
-TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/aegir-tests.XXXXXX") || exit 2
+TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/lore-tests.XXXXXX") || exit 2
 cleanup() {
     rm -rf "$TMPROOT"
 }
@@ -455,9 +455,9 @@ invoke() {
 if [ -n "$SINGLE" ]; then
     TEST_LIST=$SINGLE
 elif [ -n "$FILTER" ]; then
-    TEST_LIST=$(find "$ROOT/tests/conformance" -type f -name '*.agr' -not -path '*/support/*' | LC_ALL=C sort | grep -E -- "$FILTER" || true)
+    TEST_LIST=$(find "$ROOT/tests/conformance" -type f -name '*.lore' -not -path '*/support/*' | LC_ALL=C sort | grep -E -- "$FILTER" || true)
 else
-    TEST_LIST=$(find "$ROOT/tests/conformance" -type f -name '*.agr' -not -path '*/support/*' | LC_ALL=C sort)
+    TEST_LIST=$(find "$ROOT/tests/conformance" -type f -name '*.lore' -not -path '*/support/*' | LC_ALL=C sort)
 fi
 
 if [ -z "$TEST_LIST" ]; then

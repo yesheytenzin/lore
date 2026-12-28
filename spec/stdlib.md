@@ -1,36 +1,36 @@
-# Aegir M5 — Standard Library
+# Lore M5 — Standard Library
 
-The standard library lives in `stdlib/` and is written in Aegir source
-(`.agr`), compiled by the same compiler and prelude as user code. Only the
+The standard library lives in `stdlib/` and is written in Lore source
+(`.lore`), compiled by the same compiler and prelude as user code. Only the
 documented runtime primitives (`librt` and the builtins in §03.2/§03.17) are
 implemented in C. Every public item carries a validated doc comment
-(`aegir doc --check`), and the module import graph is an acyclic DAG enforced
+(`lore doc --check`), and the module import graph is an acyclic DAG enforced
 by CI (`tools/docs/check_stdlib_dag.py`).
 
 ## §18.1 Module layout and stability
 
 | Module | File | Stability | Responsibility |
 |---|---|---|---|
-| `prelude` (auto-imported) | `prelude.agr` | stable | `Option[T]`, `Result[T, E]`, `Error`, predicates/unwrap/combinator helpers |
-| `core` | `core/mod.agr` | stable | integer `min`, `max`, `clamp`, `abs`, checked/truncating conversions |
-| `collections::vec` | `collections/vec.agr` | stable | growable `Vec[T]` over explicit slot buffers |
-| `collections::map` | `collections/map.agr` | stable | insertion-ordered `Map[K, V]` (linear scan) |
-| `collections::set` | `collections/set.agr` | stable | `Set[T]` over explicit slot buffers |
-| `collections::lockfree` | `collections/lockfree.agr` | stable | unchecked-gated raw-pointer `i64` Treiber stack and Michael-Scott queue |
-| `collections::arena` | `collections/arena.agr` | stable | growable RAII region allocator `Arena` for `i64` slots |
-| `collections::heap` | `collections/heap.agr` | stable | generic binary min-heap `BinaryHeap<T>` over `Ordered` values |
-| `text::string` | `text/string.agr` | stable | prefix/suffix/find/contains, repeat, trim, digit/from_i64/parse_i64 |
-| `text::stringbuf` | `text/stringbuf.agr` | stable | `StringBuf` balanced-chunk builder over appended strings/numbers |
-| `io` | `io/mod.agr` | stable | stdout/stderr line and label helpers |
-| `math` | `math/mod.agr` | stable | `gcd_u64`, `lcm_u64`, `clamp_i64`, `isqrt_u64`, seedable `Rng` |
-| `os` | `os/mod.agr` | stable | platform/path constants and channel/mutex/atomic wrappers |
-| `testing` | `testing/mod.agr` | stable | assertion helpers (`testing_expect_*`) |
-| `sync` | `sync.agr` | stable | RAII `MutexGuard` over `mutex` handles (`mutex_guard`) |
+| `prelude` (auto-imported) | `prelude.lore` | stable | `Option[T]`, `Result[T, E]`, `Error`, predicates/unwrap/combinator helpers |
+| `core` | `core/mod.lore` | stable | integer `min`, `max`, `clamp`, `abs`, checked/truncating conversions |
+| `collections::vec` | `collections/vec.lore` | stable | growable `Vec[T]` over explicit slot buffers |
+| `collections::map` | `collections/map.lore` | stable | insertion-ordered `Map[K, V]` (linear scan) |
+| `collections::set` | `collections/set.lore` | stable | `Set[T]` over explicit slot buffers |
+| `collections::lockfree` | `collections/lockfree.lore` | stable | unchecked-gated raw-pointer `i64` Treiber stack and Michael-Scott queue |
+| `collections::arena` | `collections/arena.lore` | stable | growable RAII region allocator `Arena` for `i64` slots |
+| `collections::heap` | `collections/heap.lore` | stable | generic binary min-heap `BinaryHeap<T>` over `Ordered` values |
+| `text::string` | `text/string.lore` | stable | prefix/suffix/find/contains, repeat, trim, digit/from_i64/parse_i64 |
+| `text::stringbuf` | `text/stringbuf.lore` | stable | `StringBuf` balanced-chunk builder over appended strings/numbers |
+| `io` | `io/mod.lore` | stable | stdout/stderr line and label helpers |
+| `math` | `math/mod.lore` | stable | `gcd_u64`, `lcm_u64`, `clamp_i64`, `isqrt_u64`, seedable `Rng` |
+| `os` | `os/mod.lore` | stable | platform/path constants and channel/mutex/atomic wrappers |
+| `testing` | `testing/mod.lore` | stable | assertion helpers (`testing_expect_*`) |
+| `sync` | `sync.lore` | stable | RAII `MutexGuard` over `mutex` handles (`mutex_guard`) |
 
 Dependency DAG: `prelude` has no imports; `math -> core`; all other modules
 have no stdlib module imports (`sync` uses only builtins and `drop`). Importing a module outside this graph or a
 non-existent module is `E0341`/`E0342` as appropriate; cycles are rejected by
-the front end (`E0340`). `aegir doc --check` validates doc completeness and
+the front end (`E0340`). `lore doc --check` validates doc completeness and
 generated references; `tools/docs/check_stdlib_dag.py` checks edges.
 
 ## §18.2 Prelude API
@@ -119,7 +119,7 @@ and failures trap `R0013`; invalid indices/slots trap `R0010`.
   `LfStack`/`LfQueue` declare explicit `impl Send`/`impl Share` so scoped
   borrows can share a handle with workers. The module's eight raw-node sites
   carry inline `unchecked` invariant annotations and are reported by
-  `aegir audit`; no unsafe operation is hidden outside those sites.
+  `lore audit`; no unsafe operation is hidden outside those sites.
 * `collections::arena`: `Arena` (`arena_new(i64) -> Arena`,
   `arena_alloc_i64(&mut Arena, i64) -> i64`,
   `arena_get_i64(&Arena, i64) -> i64`,
@@ -158,7 +158,7 @@ and failures trap `R0013`; invalid indices/slots trap `R0010`.
   u64 state; }`, `rng_new(u64) -> Rng`, `rng_next(&mut Rng) -> u64` (LCG),
   `rng_range_i64(&mut Rng, i64, i64) -> i64`; floating-point helpers
   `math_abs_f64`, `math_floor`, `math_ceil`, `math_sqrt`, `math_pow`,
-  `math_sin`, `math_cos`, `math_ln`, and `math_exp` (pure Aegir, no libm
+  `math_sin`, `math_cos`, `math_ln`, and `math_exp` (pure Lore, no libm
   dependency).
 * `collections::vec` sorting/search beyond the core vector API:
   `vec_sort_i64(&mut Vec[i64])` (in-place heapsort), `vec_at_i64(&Vec[i64],
@@ -186,12 +186,12 @@ and failures trap `R0013`; invalid indices/slots trap `R0010`.
 
 ## §18.5 Tests and doc examples
 
-* Conformance: `tests/conformance/stdlib/*.agr`, `tests/conformance/m5/combinators.agr`,
-  and `tests/stdlib/stdlib_test.agr`.
-* Doc tests: `aegir test --docs` compiles and runs every `@example` in
-  generated `docs/reference/stdlib/*.md`; `aegir doc --check` ensures generated
+* Conformance: `tests/conformance/stdlib/*.lore`, `tests/conformance/m5/combinators.lore`,
+  and `tests/stdlib/stdlib_test.lore`.
+* Doc tests: `lore test --docs` compiles and runs every `@example` in
+  generated `docs/reference/stdlib/*.md`; `lore doc --check` ensures generated
   markdown matches source doc comments.
-* `aegir lint` and `aegir fmt --check` are clean on the stdlib (or contain an
+* `lore lint` and `lore fmt --check` are clean on the stdlib (or contain an
   explicit justified `// lint: allow(...): reason` suppression).
 
 
@@ -202,7 +202,7 @@ The `os_channel_create`, `os_channel_send`, `os_channel_recv`, and
 existing `chan_create`, `chan_send`, `chan_recv`, and `chan_close` builtins.
 They remain stable-accepted during the deprecation window and carry
 `@deprecated 0.6.0-m5 <replacement>` doc markers, which drive lint warning
-`W0200` and the structured `aegir fix --rule deprecated-item` rewrite
+`W0200` and the structured `lore fix --rule deprecated-item` rewrite
 (`spec/compatibility.md` §20.2).
 
 ## §18.6 Synchronization (`sync`)
@@ -222,7 +222,7 @@ They remain stable-accepted during the deprecation window and carry
 `mutex_unlock`) per §10.6. No generic guard is provided because `drop` targets
 must be non-generic (`E0349`).
 
-Example (doc-tested by `aegir doc --check`/`aegir test --docs`):
+Example (doc-tested by `lore doc --check`/`lore test --docs`):
 `import sync; { MutexGuard g = mutex_guard(m); ... } mutex_lock(m);
 mutex_unlock(m);` demonstrates deterministic release. `sync` is independent
 of the bootstrap subset dual-stdlib trio (`io`/`testing`/`os`) and does not

@@ -1,5 +1,5 @@
-#ifndef AEGIR_IR_PROOF_H
-#define AEGIR_IR_PROOF_H
+#ifndef LORE_IR_PROOF_H
+#define LORE_IR_PROOF_H
 
 #include <stdbool.h>
 #include <stddef.h>

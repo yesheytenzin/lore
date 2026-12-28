@@ -4,7 +4,7 @@
 
 Collections are generic structs over explicit slot buffers. `Vec[T]`/`Map[K, V]`/`Set[T]` accept any value stored safely in slots (Copy scalars/`str`/handles, pointers, function values, arrays, structs, enums, nested collections, and drop-managed types, without references/slices/`Thread`); `Vec` slices are available for the same full element set.
 
-```agr
+```lore
 import collections::vec;
 import collections::map;
 import collections::set;
@@ -61,7 +61,7 @@ nothing.
 matching result-like function; differing error types convert through
 `impl From[Source] for Target` using the prelude `From[E]` trait:
 
-```agr
+```lore
 enum Low { Code(i32) }
 enum High { Level(i32) }
 impl From[Low] for High {
@@ -88,7 +88,7 @@ i32 main() {
 }
 ```
 
-```agr
+```lore
 import text::string;
 
 i32 parse_or(str text, i32 fallback) {
@@ -122,7 +122,7 @@ uncaught exception at `main` traps `R0015` after cleanup and prints the
 preserved structured throw-site frame lines. Traps (`R0000`–`R0015`) remain
 uncatchable.
 
-```agr
+```lore
 i32 main() {
     try {
         throw Error::Code(7);
@@ -147,11 +147,11 @@ listed in [`spec/diagnostics.md`](../../spec/diagnostics.md) with fix examples
 in [`docs/reference/errors.md`](../reference/errors.md).
 
 Lint warnings `W0101`–`W0106` catch unused locals, unreachable code, ignored
-`Option`/`Result` values, redundant casts, shadowing, and empty blocks; `aegir
+`Option`/`Result` values, redundant casts, shadowing, and empty blocks; `lore
 lint --fix` applies structured fixes for `W0102`/`W0104`. Suppress with a
 reason on the same or preceding line:
 
-```agr
+```lore
 i32 main() {
     // lint: allow(W0101): intentional unused sentinel for illustration
     i32 unused = 0;

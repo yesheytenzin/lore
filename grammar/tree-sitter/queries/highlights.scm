@@ -1,4 +1,4 @@
-; Aegir syntax highlighting queries (current M5 + production surface)
+; Lore syntax highlighting queries (current M5 + production surface)
 (line_comment) @comment
 (block_comment) @comment
 

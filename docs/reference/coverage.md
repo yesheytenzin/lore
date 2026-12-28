@@ -49,12 +49,12 @@ trap/warning budgets, error-doc anchors, deferred probes, and `--docs` mode).
 
 | Surface | Generated docs / guide | Tests |
 |---|---|---|
-| `stdlib/**/*.agr` | `docs/reference/stdlib/` (must match `aegir doc --check`) | `tests/conformance/stdlib`, `tests/stdlib`, `aegir test --docs`, DAG checker |
-| `examples/` | `examples/README.md`, guide/reference references | `tests/examples/run-examples.sh`, `aegir fmt --check`, `aegir lint` |
-| `benchmarks/` | `benchmarks/README.md`, `benchmarks/results/summary.md` | `make bench`, `aegir bench --check --compile` |
+| `stdlib/**/*.lore` | `docs/reference/stdlib/` (must match `lore doc --check`) | `tests/conformance/stdlib`, `tests/stdlib`, `lore test --docs`, DAG checker |
+| `examples/` | `examples/README.md`, guide/reference references | `tests/examples/run-examples.sh`, `lore fmt --check`, `lore lint` |
+| `benchmarks/` | `benchmarks/README.md`, `benchmarks/results/summary.md` | `make bench`, `lore bench --check --compile` |
 | Tree-sitter/editors | `grammar/tree-sitter/`, `editors/README.md` (Vim syntax, Helix, VS Code TextMate fallback, Zed, Emacs) | `tests/tools/check_corpus.py` (CLI when installed, structural validation + editor syntax surface checks) |
 | Formatter config | `spec/style.md` §16.1, `spec/tooling.md` §17.1, CLI/tooling guide | `tests/tools/run_tool_tests.sh` fmt-config cases, `tests/lsp/run_lsp_tests.py` formatting config cases |
 | Packages/cache | `docs/internals/packages.md`, guide/modules | `tests/tools/run_pkg_cache_tests.py`, `tests/tools/run_pkg_phase3_tests.py`, `tests/tools/run_pkg_registry_tests.py`, `tests/security` |
 | LSP | `docs/internals/lsp.md`, editors | `tests/lsp/run_lsp_tests.py` |
-| `spec/compatibility.md` | M5 stability tiers, deprecation, `aegir fix`, compat corpus, removed syntax (§20) | `docs/reference/stability.md`, migration guide, `aegir fix` docs |
+| `spec/compatibility.md` | M5 stability tiers, deprecation, `lore fix`, compat corpus, removed syntax (§20) | `docs/reference/stability.md`, migration guide, `lore fix` docs |
 | `spec/bootstrap.md` | M5 bootstrap subset, stage graph, fixpoint, dual stdlib, retirement (§19) | `docs/internals/bootstrap.md`, selfhosting guide |

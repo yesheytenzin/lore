@@ -1,7 +1,7 @@
 # 0009: Memory-Safe Slot Buffers and Owned Collections
 
 - **Status:** Accepted
-- **Author(s):** Aegir maintainers
+- **Author(s):** Lore maintainers
 - **Date:** 2026-12-24
 - **Feature matrix row:** `safety.raw_slot_gate`, `types.sealed_structs`, `types.copy_marker`, `memory.owned_slots`, `memory.field_borrows`, `semantics.temporary_scrutinee_borrow`, `types.shared_self_receiver`, `stdlib.owned_collections`
 - **Affects:** syntax / types / semantics / memory model / stdlib / internals
@@ -27,7 +27,7 @@ Before this RFC three things were true at once:
 
 ## Guide-level explanation
 
-```agr
+```lore
 import collections::vec;
 
 struct Point { i64 x; i64 y; }
@@ -54,7 +54,7 @@ clearing, freeing, assigning or moving it is a compile error.
 A library type hides its representation by marking the fields that other
 modules may read:
 
-```agr
+```lore
 pub struct Vec[T] {
     buf data;       // private: this struct marks fields, so unmarked is hidden
     pub i64 len;    // readable everywhere, writable only in this module

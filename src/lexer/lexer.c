@@ -5,9 +5,9 @@
 
 #include "common/util.h"
 
-#define AEGIR_MAX_IDENT 255u
-#define AEGIR_MAX_STRING 65535u
-#define AEGIR_STRING_BUF (AEGIR_MAX_STRING + 1u)
+#define LORE_MAX_IDENT 255u
+#define LORE_MAX_STRING 65535u
+#define LORE_STRING_BUF (LORE_MAX_STRING + 1u)
 
 typedef struct LexState {
     const SourceFile *src;
@@ -306,7 +306,7 @@ static void emit_string_token(LexState *ls, size_t open, size_t end,
 
 static bool string_put(LexState *ls, size_t open, size_t *declen,
                        uint8_t b) {
-    if (*declen >= AEGIR_MAX_STRING) {
+    if (*declen >= LORE_MAX_STRING) {
         diag_set(ls->diag, E0107, open, NULL);
         return false;
     }
@@ -377,7 +377,7 @@ static bool lex_string_literal(LexState *ls, size_t *pos, bool multiline,
                     diag_set(ls->diag, E0101, p, NULL);
                     return false;
                 }
-                if (sl > AEGIR_MAX_STRING - declen) {
+                if (sl > LORE_MAX_STRING - declen) {
                     diag_set(ls->diag, E0107, open, NULL);
                     return false;
                 }
@@ -489,7 +489,7 @@ static bool lex_string_literal(LexState *ls, size_t *pos, bool multiline,
                 diag_set(ls->diag, E0101, p, NULL);
                 return false;
             }
-            if (sl > AEGIR_MAX_STRING - declen) {
+            if (sl > LORE_MAX_STRING - declen) {
                 diag_set(ls->diag, E0107, open, NULL);
                 return false;
             }
@@ -647,7 +647,7 @@ static bool lex_ident_or_keyword(LexState *ls, size_t *pos) {
         p++;
     }
     n = p - start;
-    if (n > AEGIR_MAX_IDENT) {
+    if (n > LORE_MAX_IDENT) {
         diag_set(ls->diag, E0105, start, NULL);
         return false;
     }
@@ -754,7 +754,7 @@ static bool lex_simple(LexState *ls, size_t *pos) {
     return true;
 }
 
-#define AEGIR_MAX_INTERP_DEPTH 256u
+#define LORE_MAX_INTERP_DEPTH 256u
 
 static bool lex_interp_string(LexState *ls, size_t *pos, size_t depth);
 static bool lex_interp_expr(LexState *ls, size_t *pos, size_t quote,
@@ -774,7 +774,7 @@ static void interp_push_chunk(LexState *ls, size_t start, size_t len,
 
 static bool interp_can_add(LexState *ls, size_t quote, size_t total,
                            size_t declen, size_t add) {
-    if (add > AEGIR_MAX_STRING - total - declen) {
+    if (add > LORE_MAX_STRING - total - declen) {
         diag_set(ls->diag, E0107, quote, NULL);
         return false;
     }
@@ -791,7 +791,7 @@ static bool lex_interp_string(LexState *ls, size_t *pos, size_t depth) {
     size_t declen = 0;
     size_t total = 0;
 
-    if (depth > AEGIR_MAX_INTERP_DEPTH) {
+    if (depth > LORE_MAX_INTERP_DEPTH) {
         diag_set(ls->diag, E0205, dollar, NULL);
         return false;
     }
@@ -1057,7 +1057,7 @@ bool lex_source_ex(const SourceFile *src, Arena *arena, TokenList *out, Diag *di
     ls.diag = diag;
     ls.out = out;
     ls.base = base_offset;
-    ls.strbuf = (uint8_t *)xmalloc_or_fatal(AEGIR_STRING_BUF);
+    ls.strbuf = (uint8_t *)xmalloc_or_fatal(LORE_STRING_BUF);
 
     while (pos < src->len) {
         uint8_t c = src->data[pos];

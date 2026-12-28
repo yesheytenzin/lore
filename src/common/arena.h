@@ -1,5 +1,5 @@
-#ifndef AEGIR_COMMON_ARENA_H
-#define AEGIR_COMMON_ARENA_H
+#ifndef LORE_COMMON_ARENA_H
+#define LORE_COMMON_ARENA_H
 
 #include <stddef.h>
 

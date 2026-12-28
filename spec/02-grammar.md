@@ -1,4 +1,4 @@
-# Aegir M3 — Grammar
+# Lore M3 — Grammar
 
 This section explains the normative grammar in `grammar/grammar.ebnf`. If this
 prose and `grammar/grammar.ebnf` ever disagree, `grammar/grammar.ebnf` is
@@ -600,7 +600,7 @@ postfix_expr   = primary_expr ,
 ```
 
 * `extern_decl` with a trailing `;` remains an external declaration (§11.1);
-  with a `block` body it is an exported C-ABI Aegir function (§11.4).
+  with a `block` body it is an exported C-ABI Lore function (§11.4).
 * `attribute` is syntactically generic (`@name` or `@name(arg)`) and semantically
   `@repr(c)` before `struct` (§11.4) and `@thread_local` before scalar module
   `global` declarations (§06.14) are accepted; invalid names, arguments,
@@ -761,7 +761,7 @@ interpolation       = "{" , expression , [ ":" , format_spec ] , "}" ;
 * The literal chunks and placeholder braces are lexed into a literal-chunk
   stream plus ordinary expression tokens; parsing `interpolation` recursively
   parses one `expression` between `{` and its matching `}`. The placeholder
-  expression is full Aegir expression syntax (no statement, declaration, or
+  expression is full Lore expression syntax (no statement, declaration, or
   assignment form); an optional `:format_spec` follows the expression (§02.16).
 * Syntax errors in a placeholder use the ordinary `E02xx` codes: empty `{}`
   is `E0203` at `}`; an extra token before `}` (such as a trailing comma) or

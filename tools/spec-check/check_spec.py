@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aegir M3 spec/feature/grammar/diagnostic/version coverage and simplicity gate."""
+"""Lore M3 spec/feature/grammar/diagnostic/version coverage and simplicity gate."""
 
 from __future__ import annotations
 
@@ -169,8 +169,8 @@ def main():
             f"only-in-spec={sorted(set(builtins) - set(sema_builtins))} "
             f"only-in-sema={sorted(set(sema_builtins) - set(builtins))}")
 
-    # Prelude surface budget: count top-level declarations in stdlib/prelude.agr.
-    prelude_text = (ROOT / "stdlib/prelude.agr").read_text()
+    # Prelude surface budget: count top-level declarations in stdlib/prelude.lore.
+    prelude_text = (ROOT / "stdlib/prelude.lore").read_text()
     prelude_items = []
     for line in prelude_text.splitlines():
         mm = re.match(r"^(?:pub\s+)?(?:enum|struct)\s+([A-Za-z_][A-Za-z0-9_]*)", line)
@@ -253,8 +253,8 @@ def main():
             referenced_tests.add(tp)
             if not (ROOT / tp).is_file():
                 errors.append(f"feature {fid}: missing test {tp}")
-            if not tp.startswith("tests/conformance/") or not tp.endswith(".agr"):
-                errors.append(f"feature {fid}: test path must be tests/conformance/**/*.agr: {tp}")
+            if not tp.startswith("tests/conformance/") or not tp.endswith(".lore"):
+                errors.append(f"feature {fid}: test path must be tests/conformance/**/*.lore: {tp}")
 
     if accepted_ids & deferred_ids:
         errors.append("feature id appears as both accepted and deferred")
@@ -274,7 +274,7 @@ def main():
             errors.append(f"diag row {code} not registered in spec/diagnostics.md")
 
     # All conformance files should be referenced (no orphan fixtures).
-    for p in sorted((ROOT / "tests/conformance").rglob("*.agr")):
+    for p in sorted((ROOT / "tests/conformance").rglob("*.lore")):
         if "/support/" in p.as_posix():
             continue
         rel = str(p.relative_to(ROOT))
@@ -296,9 +296,9 @@ def main():
         if not lang.is_file():
             errors.append(f"spec-check --lang binary not found: {lang}")
         else:
-            with tempfile.TemporaryDirectory(prefix="aegir-spec-check-") as td:
+            with tempfile.TemporaryDirectory(prefix="lore-spec-check-") as td:
                 for name, src in probes.items():
-                    probe = pathlib.Path(td) / f"{name}.agr"
+                    probe = pathlib.Path(td) / f"{name}.lore"
                     probe.write_text(src + "\n")
                     r = subprocess.run(
                         [str(lang), "check", str(probe)],
@@ -321,7 +321,7 @@ def main():
             "docs/internals/contributing-guide.md",
             "docs/internals/design-review.md",
             "docs/internals/agent-evaluation.md",
-            "docs/internals/complexity.md", "bootstrap/main.agr",
+            "docs/internals/complexity.md", "bootstrap/main.lore",
             "tests/compat/run_compat_tests.sh",
             "tests/bootstrap/run_selfhost_tests.sh",
             "tests/agent/run_agent_tests.py",
@@ -335,16 +335,16 @@ def main():
         for rel in required_docs:
             if not (ROOT / rel).is_file():
                 errors.append(f"missing required docs file: {rel}")
-        for src in sorted((ROOT / "stdlib").rglob("*.agr")):
+        for src in sorted((ROOT / "stdlib").rglob("*.lore")):
             rel = str(src.relative_to(ROOT / "stdlib"))
-            if rel == "prelude.agr":
+            if rel == "prelude.lore":
                 stem = "prelude"
             else:
                 parts = rel.split("/")
-                if parts[-1] == "mod.agr":
+                if parts[-1] == "mod.lore":
                     parts = parts[:-1]
                 else:
-                    parts[-1] = parts[-1][:-4]
+                    parts[-1] = parts[-1][:-5]
                 stem = "/".join(parts)
             if not (ROOT / "docs/reference/stdlib" / (stem + ".md")).is_file():
                 errors.append(

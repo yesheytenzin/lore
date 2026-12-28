@@ -7,7 +7,7 @@
 | `0.6.0-m5` | Yes (current milestone) |
 | `0.5.0-m4` and earlier | No (pre-1.0 milestone snapshots) |
 
-Aegir is pre-1.0 research/systems toolchain software. Security fixes land on
+Lore is pre-1.0 research/systems toolchain software. Security fixes land on
 the current milestone line and are documented in `CHANGELOG.md` and
 `docs/internals/security.md`.
 
@@ -16,14 +16,14 @@ the current milestone line and are documented in `CHANGELOG.md` and
 In scope:
 
 - Compiler crashes, hangs, memory-safety errors (ASan/UBSan), or undefined
-  behavior when processing untrusted `.agr` source or malformed bytecode,
+  behavior when processing untrusted `.lore` source or malformed bytecode,
   including parser/lexer/sema/IR/bytecode/optimizer/emitter/verifier bugs.
 - Miscompilation that violates the memory/concurrency safety guarantees or
   emits injectable C from valid/invalid source (e.g., via identifiers or
   strings).
 - Resource-limit bypasses that allow unbounded memory/CPU/output on bounded
   inputs (beyond documented semantics such as user program loops).
-- `aegir verify` soundness bugs: reporting `proved` for a violated contract,
+- `lore verify` soundness bugs: reporting `proved` for a violated contract,
   accepting unjustified waivers, unsafe solver invocation, or proof-cache
   poisoning/tampering/symlink traversal.
 - Module privacy bypass: cross-module access to a non-`pub` function/type/
@@ -57,7 +57,7 @@ In scope:
 
 Out of scope:
 
-- Bugs in programs written in Aegir (except where they indicate a compiler or
+- Bugs in programs written in Lore (except where they indicate a compiler or
   runtime safety violation).
 - Malicious code loaded through user-linked `extern "C"` native libraries; FFI
   is value-only by ABI but linked native code is trusted once linked.
@@ -76,11 +76,11 @@ Out of scope:
 
 Please do **not** open a public issue for a suspected vulnerability. Instead,
 contact the repository maintainers privately (e.g., GitHub Security Advisory
-for the Aegir repository, or the maintainer email listed on the repository
+for the Lore repository, or the maintainer email listed on the repository
 profile), or use the contact in [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 Include:
 
-- Compiler version (`aegir version` / `aegir version --json`) and commit/checkout
+- Compiler version (`lore version` / `lore version --json`) and commit/checkout
   info if available.
 - Exact command line and input file (minimized if possible).
 - Observed output, exit code, sanitizer report, or crash backtrace.

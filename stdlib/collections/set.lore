@@ -1,0 +1,288 @@
+// @module collections::set
+// Insertion-ordered hash set `Set[T]`. Values implement `MapKey` (all scalar
+// types and `str` do).
+//
+// Allocation: an empty set allocates no slots; insertion grows the buffers
+// geometrically. A set destroys its values and releases its buffers when it goes
+// out of scope; `set_free` does it earlier.
+//
+// Stability: stable.
+import collections::key;
+
+// Set of distinct values that remembers insertion order. It owns its values and
+// destroys them when it is dropped. The fields are read-only outside this module.
+//
+// Stability: stable.
+// @example
+// ```lore
+// i32 main() {
+//     Set[i32] s = set_new[i32]();
+//     set_insert[i32](&mut s, 1);
+//     print_i64(set_len[i32](&s)); print_nl(); // expect: 1
+//     return 0;
+// }
+// ```
+pub struct Set[T] {
+    KeyTable[T] table;
+    pub i64 len;
+    pub i64 cap;
+}
+
+// Create an empty set. The value type must implement `MapKey`.
+//
+// Stability: stable.
+// @returns a new empty Set[T]
+// @cost no allocation
+// @example
+// ```lore
+// i32 main() {
+//     Set[i32] s = set_new[i32]();
+//     print_i64(set_len[i32](&s)); print_nl(); // expect: 0
+//     return 0;
+// }
+// ```
+pub Set[T] set_new[T: MapKey]() {
+    return Set[T] {
+        table: keys_new[T](),
+        len: 0,
+        cap: 0
+    };
+}
+
+// Return the index of `value`, or -1 when absent.
+//
+// Stability: stable.
+// @param self set to search
+// @param value value to look up
+// @returns zero-based index or -1
+// @cost O(1) expected
+// @example
+// ```lore
+// i32 main() {
+//     Set[i32] s = set_new[i32]();
+//     print_i64(set_find_index[i32](&s, 2)); print_nl(); // expect: -1
+//     return 0;
+// }
+// ```
+pub i64 set_find_index[T: MapKey](&Set[T] self, T value) {
+    return keys_find[T](&self.table, &value);
+}
+
+// Return the index of the borrowed `value`, or -1 when absent.
+//
+// Stability: stable.
+// @param self set to search
+// @param value value to look up
+// @returns zero-based index or -1
+// @cost O(1) expected
+// @example
+// ```lore
+// i32 main() {
+//     Set[i32] s = set_new[i32]();
+//     set_insert[i32](&mut s, 5);
+//     i32 v = 5;
+//     print_i64(set_find[i32](&s, &v)); print_nl(); // expect: 0
+//     return 0;
+// }
+// ```
+pub i64 set_find[T: MapKey](&Set[T] self, &T value) {
+    return keys_find[T](&self.table, value);
+}
+
+// Return true when `value` is present.
+//
+// Stability: stable.
+// @param self set to search
+// @param value value to check
+// @returns true when present
+// @cost O(1) expected
+// @example
+// ```lore
+// i32 main() {
+//     Set[i32] s = set_new[i32]();
+//     print_bool(set_contains[i32](&s, 2)); print_nl(); // expect: false
+//     return 0;
+// }
+// ```
+pub bool set_contains[T: MapKey](&Set[T] self, T value) {
+    return keys_find[T](&self.table, &value) >= 0;
+}
+
+// Insert `value`. Returns false, and destroys `value`, when already present.
+//
+// Stability: stable.
+// @param self set to mutate
+// @param value value to insert
+// @returns true if added, false if already present
+// @panics traps R0012 if capacity growth would exceed 2^30 slots
+// @cost amortized O(1) expected
+// @example
+// ```lore
+// i32 main() {
+//     Set[i32] s = set_new[i32]();
+//     print_bool(set_insert[i32](&mut s, 1)); print_nl(); // expect: true
+//     return 0;
+// }
+// ```
+pub bool set_insert[T: MapKey](&mut Set[T] self, T value) {
+    if (keys_find[T](&self.table, &value) >= 0) {
+        return false;
+    }
+    keys_push[T](&mut self.table, value);
+    self.len = self.table.len;
+    self.cap = self.table.cap;
+    return true;
+}
+
+// Remove `value` and return the stored one, or None when absent. The last value
+// takes the place of the removed one.
+//
+// Stability: stable.
+// @param self set to mutate
+// @param value value to remove
+// @returns Some(stored value) or None
+// @cost O(1) expected
+// @example
+// ```lore
+// i32 main() {
+//     Set[i32] s = set_new[i32]();
+//     set_insert[i32](&mut s, 5);
+//     Option[i32] got = set_take[i32](&mut s, 5);
+//     print_i32(option_unwrap_or[i32](got, 0)); print_nl(); // expect: 5
+//     return 0;
+// }
+// ```
+pub Option[T] set_take[T: MapKey](&mut Set[T] self, T value) {
+    i64 at = keys_find[T](&self.table, &value);
+    if (at < 0) {
+        return Option[T]::None;
+    }
+    return Option[T]::Some(set_remove_at[T](self, at));
+}
+
+// Remove and return the value at `index`; the last value takes its place.
+//
+// Stability: stable.
+// @param self set to mutate
+// @param index zero-based index
+// @returns the removed value
+// @panics traps R0010 when `index` is out of range
+// @cost O(1) expected
+// @example
+// ```lore
+// i32 main() {
+//     Set[i32] s = set_new[i32]();
+//     set_insert[i32](&mut s, 5);
+//     print_i32(set_remove_at[i32](&mut s, 0)); print_nl(); // expect: 5
+//     return 0;
+// }
+// ```
+pub T set_remove_at[T: MapKey](&mut Set[T] self, i64 index) {
+    self.len = self.len - 1;
+    return keys_swap_remove[T](&mut self.table, index);
+}
+
+// Remove and destroy `value` by swapping the last value into its place. Order of
+// remaining values is not preserved after removal.
+//
+// Stability: stable.
+// @param self set to mutate
+// @param value value to remove
+// @returns true if removed, false if absent
+// @cost O(1) expected
+// @example
+// ```lore
+// i32 main() {
+//     Set[i32] s = set_new[i32]();
+//     set_insert[i32](&mut s, 1);
+//     print_bool(set_remove[i32](&mut s, 1)); print_nl(); // expect: true
+//     return 0;
+// }
+// ```
+pub bool set_remove[T: MapKey](&mut Set[T] self, T value) {
+    i64 at = keys_find[T](&self.table, &value);
+    if (at < 0) {
+        return false;
+    }
+    set_remove_at[T](self, at);
+    return true;
+}
+
+// Borrow the value at `index`; indexes 0..len follow insertion order.
+//
+// Stability: stable.
+// @param self set to borrow from
+// @param index zero-based index
+// @returns a reference to the value
+// @panics traps R0010 when `index` is out of range
+// @cost O(1)
+// @example
+// ```lore
+// i32 main() {
+//     Set[i32] s = set_new[i32]();
+//     set_insert[i32](&mut s, 5);
+//     print_i32(*set_at[i32](&s, 0)); print_nl(); // expect: 5
+//     return 0;
+// }
+// ```
+pub &T set_at[T](&Set[T] self, i64 index) {
+    return keys_at[T](&self.table, index);
+}
+
+// Number of values in the set.
+//
+// Stability: stable.
+// @param self set to inspect
+// @returns value count
+// @cost O(1)
+// @example
+// ```lore
+// i32 main() {
+//     Set[i32] s = set_new[i32]();
+//     print_i64(set_len[i32](&s)); print_nl(); // expect: 0
+//     return 0;
+// }
+// ```
+pub i64 set_len[T](&Set[T] self) {
+    return self.len;
+}
+
+// Destroy every value and keep the buffers.
+//
+// Stability: stable.
+// @param self set to clear
+// @cost O(capacity), no allocation
+// @example
+// ```lore
+// i32 main() {
+//     Set[i32] s = set_new[i32]();
+//     set_clear[i32](&mut s);
+//     print_i64(set_len[i32](&s)); print_nl(); // expect: 0
+//     return 0;
+// }
+// ```
+pub void set_clear[T](&mut Set[T] self) {
+    self.len = 0;
+    keys_clear[T](&mut self.table);
+}
+
+// Destroy the values and release the buffers now instead of at the end of the
+// set's scope. The set is empty afterwards and can be used again.
+//
+// Stability: stable.
+// @param self set to free
+// @cost frees the backing buffers
+// @example
+// ```lore
+// i32 main() {
+//     Set[i32] s = set_new[i32]();
+//     set_free[i32](&mut s);
+//     print_i64(s.len); print_nl(); // expect: 0
+//     return 0;
+// }
+// ```
+pub void set_free[T](&mut Set[T] self) {
+    self.len = 0;
+    self.cap = 0;
+    keys_free[T](&mut self.table);
+}

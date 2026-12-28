@@ -1,11 +1,11 @@
-# Lean formal verification and proof-carrying Aegir
+# Lean formal verification and proof-carrying Lore
 
 Status: **initial verified core landed** in `verification/lean/`; this is a
 kernel prototype, not yet a full compiler-correctness proof.
 
 ## Motivation and honest assessment
 
-The goal is a production Aegir whose safety floor is Rust-class, runtime is
+The goal is a production Lore whose safety floor is Rust-class, runtime is
 C/Rust-class, and compile speed is C/Go-class. Lean 4 helps with the first and
 can *enable* the second and third; it is not a switch that delivers them:
 
@@ -24,54 +24,54 @@ can *enable* the second and third; it is not a switch that delivers them:
   certificates, proof erasure, parallel verification, and extracted/compact
   checkers.
 
-## The system: Aegir Verified Core (AVC)
+## The system: Lore Verified Core (AVC)
 
 `verification/lean/` defines a small, mathematically explicit core:
 
-1. **Semantics with explicit failures.** `Aegir/Basic.lean` defines checked
+1. **Semantics with explicit failures.** `Lore/Basic.lean` defines checked
    `I64`, traps (`overflow`, `divZero`, `bounds`, `typeMismatch`), and checked
-   arithmetic. `Aegir/IR.lean` defines typed expressions and total evaluation
+   arithmetic. `Lore/IR.lean` defines typed expressions and total evaluation
    returning either a typed value or an explicit trap. There is no silent
    undefined behaviour in the model.
-2. **Optimizer soundness.** `Aegir/Optimize.lean` defines constant folding,
+2. **Optimizer soundness.** `Lore/Optimize.lean` defines constant folding,
    interval analysis, and a boolean bounds certificate checker. It proves
    `fold_sound` (overflow-trap preservation), `rangeI_sound` (sound interval
    over-approximation), `checkBounds_sound`, `range_cert_sound`, and
    `arrGet_elide_sound` (checked and unchecked array reads agree when the
    certificate is accepted).
-3. **Backend soundness.** `Aegir/Machine.lean` defines an abstract target stack
+3. **Backend soundness.** `Lore/Machine.lean` defines an abstract target stack
    machine with explicit checks and a partial compiler for the verified
    expression subset. `compile_sound` proves that accepted machine code refines
    IR evaluation on every input stack, preserving trap codes. Unsupported
    constructs are rejected rather than translated unverified.
-4. **Stack verifier soundness.** `Aegir/StackVerify.lean` models an Aegir-style
+4. **Stack verifier soundness.** `Lore/StackVerify.lean` models an Lore-style
    stack bytecode verifier with CFG block-entry type propagation and proves
    `verify_sound`, `preservation`, `progress`, and `verify_no_typeMismatch`:
    verified blocks preserve stack/local typing and never hit type-mismatch or
    stack-underflow stuck states.
-5. **Ownership and lexical borrows.** `Aegir/Ownership.lean` models linear
+5. **Ownership and lexical borrows.** `Lore/Ownership.lean` models linear
    bindings with init/move/reinit/drop and shared/mutable borrows with lexical
    scopes. It proves `check_sound`, `no_use_after_move`, `no_borrow_conflict`,
-   `mut_borrow_unique`, and `preservation`. `Aegir/Wave2Ownership.lean` extends
+   `mut_borrow_unique`, and `preservation`. `Lore/Wave2Ownership.lean` extends
    this with non-lexical lifetime (NLL) borrow release after last use
    (respecting pinned borrows) and 16-field partial moves with field-level
    reinitialization (`check_sound`, `nll_release_preserves_wf`,
    `partial_move_no_use_after_move`, `partial_move_sibling_safe`,
    `field_reinit_restores_live`, `no_borrow_conflict`).
-   `Aegir/Wave2Optimize.lean` extends optimizer and certificate soundness to
+   `Lore/Wave2Optimize.lean` extends optimizer and certificate soundness to
    asymmetric short-circuit `&&`/`||`/`!` interval refinement
    (`refine_and_or_not_sound`, `and_false_unsound_counterexample`), constant
    branch folding (`branch_fold_sound`), SSA uniform-phi constant propagation
    (`phi_const_sound`), pure LICM hoisting (`licm_hoist_sound`), SROA scalar
    replacement of non-escaping 2-field structs (`sroa_sound`), and
    proof-certificate verification (`verify_cert_sound`).
-6. **Proof-carrying pipeline.** `Aegir/Certificate.lean` combines folding and
-   lowering (`compile_fold_sound`). The Aegir compiler emits deterministic
-   proof-carrying check-elision certificates (`aegir build --emit=proof`,
-   independently checked by `aegir build --check-proof <path>`, and exported as
-   `rfl`-checked Lean 4 modules by `aegir build --emit=proof-lean` and
-   `aegir verify --emit-lean`, documented in `spec/tooling.md`). The proof terms/certificates are checked
-   by the Lean kernel. `Aegir/Audit.lean` plus `scripts/lean-check.sh` enforce
+6. **Proof-carrying pipeline.** `Lore/Certificate.lean` combines folding and
+   lowering (`compile_fold_sound`). The Lore compiler emits deterministic
+   proof-carrying check-elision certificates (`lore build --emit=proof`,
+   independently checked by `lore build --check-proof <path>`, and exported as
+   `rfl`-checked Lean 4 modules by `lore build --emit=proof-lean` and
+   `lore verify --emit-lean`, documented in `spec/tooling.md`). The proof terms/certificates are checked
+   by the Lean kernel. `Lore/Audit.lean` plus `scripts/lean-check.sh` enforce
    that no `sorry`/`admit`/custom axiom is used and only standard Lean axioms
    are present (`propext`, `Quot.sound`, `Classical.choice`).
 7. **Reproducible toolchain.** `lean-toolchain` pins Lean `v4.10.0`; run
@@ -81,10 +81,10 @@ can *enable* the second and third; it is not a switch that delivers them:
 
 The current proof trust boundary is deliberately small: the Lean kernel and
 `Init` libraries (standard axioms listed above), definitions in
-`verification/lean/Aegir/`, and the abstract array/`Int` primitives. It does not
+`verification/lean/Lore/`, and the abstract array/`Int` primitives. It does not
 yet include or verify:
 
-- the Aegir lexer/parser/typechecker/contract solver or bytecode encoder;
+- the Lore lexer/parser/typechecker/contract solver or bytecode encoder;
 - local variables, mutation, control flow/loops, calls, generics, ownership,
   borrows, `drop`, references, strings, concurrency, FFI, or the runtime;
 - the real C emitter, system `cc -O2`, linker, OS, or hardware machine model;
@@ -93,7 +93,7 @@ yet include or verify:
 Those omissions are deliberate: they define the next milestones rather than
 being assumed true.
 
-## Proposed integration path for Aegir
+## Proposed integration path for Lore
 
 ### Milestone 0 — Lean core in CI (done)
 
@@ -103,7 +103,7 @@ The default C build path does not depend on Lean.
 
 ### Milestone 1 — Verified bytecode/IR verifier and optimizer contracts
 
-- Export Aegir typed IR/bytecode into a canonical Lean-friendly format (or
+- Export Lore typed IR/bytecode into a canonical Lean-friendly format (or
   generate Lean data modules); prove the structural/type invariants checked by
   `bc_verify` in Lean (well-typed stack, valid jumps, slot-type discipline,
   layout/ABI invariants).
@@ -122,7 +122,7 @@ machine-code safety cannot close over an untrusted C compiler. Practical tiers:
 
 - **Certified C tier:** formalize a verified subset of C (or a small C-like
   backend AST with memory model, integer traps and layout) and prove the
-  Aegir-IR → C-subset emitter simulates IR semantics. Continue using the fast C
+  Lore-IR → C-subset emitter simulates IR semantics. Continue using the fast C
   compiler as a trusted TCB item, documented explicitly.
 - **Machine-code tier:** use a proof-carrying native backend or translation
   validation (for example CompCert for the C subset, or an LLVM/LLVM-MCA-style
@@ -138,7 +138,7 @@ machine-code safety cannot close over an untrusted C compiler. Practical tiers:
 
 Rust-class safety needs more than arithmetic/array checks:
 
-- Formalize Aegir's ownership/move/drop rules and borrow/lifetime checking as a
+- Formalize Lore's ownership/move/drop rules and borrow/lifetime checking as a
   typing/effect system; prove progress/preservation and that well-typed safe
   code never violates alias/memory rules.
 - State the memory model (allocation, `unchecked`, FFI boundaries) and prove
@@ -146,7 +146,7 @@ Rust-class safety needs more than arithmetic/array checks:
 - Formalize Send/Share, channel/mutex/atomic semantics and prove data-race
   freedom under the concrete memory model; keep TSan and litmus tests as
   empirical backstops.
-- Verify `aegir verify` contract obligations and `drop`/RAII trace behavior in
+- Verify `lore verify` contract obligations and `drop`/RAII trace behavior in
   the same semantics so safety proofs cover the whole lifecycle.
 
 ### Milestone 4 — Fast checking in production
@@ -173,7 +173,7 @@ Rust-class safety needs more than arithmetic/array checks:
    stay fast and aggressive; have it emit certificates or validate its own
    output with Lean/SMT. This preserves compile speed while shrinking the
    trusted optimizer core.
-3. **Start from the existing verifier and check elision.** Aegir already has a
+3. **Start from the existing verifier and check elision.** Lore already has a
    bytecode verifier, proof-gated check elision, contract solver, and
    differential VM/reference/native tests. Formalizing those first is the
    highest payoff per proof line.
@@ -196,6 +196,6 @@ Rust-class safety needs more than arithmetic/array checks:
 
 ## Current files
 
-- `verification/lean/Aegir/{Basic,IR,Machine,StackVerify,Ownership,Wave2Ownership,Optimize,Wave2Optimize,Certificate,Examples,Audit}.lean`
+- `verification/lean/Lore/{Basic,IR,Machine,StackVerify,Ownership,Wave2Ownership,Optimize,Wave2Optimize,Certificate,Examples,Audit}.lean`
 - `verification/lean/{lakefile.toml,lean-toolchain,README.md}`
 - `scripts/lean-check.sh` and `make lean-check`

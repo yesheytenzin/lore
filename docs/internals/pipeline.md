@@ -1,6 +1,6 @@
-# Aegir M5 compiler pipeline
+# Lore M5 compiler pipeline
 
-This page explains how an M5 `.agr` source file (or package) becomes observable
+This page explains how an M5 `.lore` source file (or package) becomes observable
 program behavior: the stages, module boundaries, IR/bytecode v9, native C and
 direct machine-code backends, runtime, toolkit, and caching. The normative details live in
 [`spec/runtime.md`](../../spec/runtime.md) §12,
@@ -29,7 +29,7 @@ implementation is organized.
 ## Frontend: package, modules, lex, parse, sema
 
 ```text
-entry .agr or lang.toml
+entry .lore or lore.toml
   │  [driver/pkg] manifest/lock/resolver/features/vendor/cache key
   ▼
 [driver/frontend] module loader
@@ -51,7 +51,7 @@ entry .agr or lang.toml
 
 The module loader runs before lowering and collects every declaration into a
 single `Program`; imports are resolved once per source identity and the
-prelude is loaded from `stdlib/prelude.agr` (or `$AEGIR_STDLIB`) unless it is
+prelude is loaded from `stdlib/prelude.lore` (or `$LORE_STDLIB`) unless it is
 already the entry. Packages configure include roots, compiler-version checks,
 features (`--features`), lock verification (`--locked`), vendor preference,
 and offline mode; registry fetches use strict protocol-v1 index metadata,
@@ -99,20 +99,20 @@ typed AST
                  decode is bounds-checked/total; disassembly `ir version 9`
 ```
 
-`aegir check` stops after sema. `aegir run` builds/verifies the module and runs
-the VM; `aegir verify` extracts obligations from contracts before lowering
-(§13); `aegir build` emits native C (or IR/C/CFG from `--emit`).
+`lore check` stops after sema. `lore run` builds/verifies the module and runs
+the VM; `lore verify` extracts obligations from contracts before lowering
+(§13); `lore build` emits native C (or IR/C/CFG from `--emit`).
 
 ## Native backend
 
 `[codegen/emit_c]` lowers verified IR to C11 with `#line` directives and
-runtime calls (`ag_fn_N`, `ag_ty_N`, `ag_lN`, literal byte arrays, `_Static_assert`
+runtime calls (`lore_fn_N`, `lore_ty_N`, `lore_lN`, literal byte arrays, `_Static_assert`
 layout checks). `[driver/driver]` invokes `cc`/`$CC` with explicit argv
 (`-std=c11 -Wall -Wextra -Werror`, `-g` or `-g1`, normalized `-ffile-prefix-map`,
 config sanitizer flags, link inputs) into an atomic temp output, then installs
 the binary. For non-package builds, verified/optimized encoded IR plus
 compiler/toolchain/flags/runtime-header hashes key a content-addressed object
-cache (`<cwd>/build/<config>/cache/<key>.{o,meta}`, override `LANG_CACHE`):
+cache (`<cwd>/build/<config>/cache/<key>.{o,meta}`, override `LORE_CACHE`):
 hits skip C emission and `cc -c`, then link the verified object fresh and
 atomically install it; misses compile and store atomically. C builds emit
 only live functions reachable from entry points, exports, and initializers
@@ -121,7 +121,7 @@ live functions (`build_size_split_plan`), with oversized functions isolated and
 at most 64 units; each unit declares only the names its own text mentions and
 units are compiled largest-first by up to `-j` child processes (default the
 number of processors, at most 16). Each unit object has its own cache entry,
-keyed by its C text. `AEGIR_C_UNIT_CODE=<instructions>` lowers the unit size
+keyed by its C text. `LORE_C_UNIT_CODE=<instructions>` lowers the unit size
 for tests. Within a
 function, pure operations become typed C expressions and calls, traps and
 memory effects become statements with single-assignment temporaries, in bytecode
@@ -140,7 +140,7 @@ threads (async tasks are the separate M:N path).
 | Component | Role |
 |---|---|
 | `src/tools/fmt.c` | Lexer-driven canonical formatter (comment/trivia preserving, idempotent, width-aware, LSP shared API). |
-| `src/tools/lint.c` | Typed-AST lint rules `W0101`–`W0106`, suppression `W0199`, deprecation `W0200`, structured fixes shared with `aegir fix`/LSP code actions. |
+| `src/tools/lint.c` | Typed-AST lint rules `W0101`–`W0106`, suppression `W0199`, deprecation `W0200`, structured fixes shared with `lore fix`/LSP code actions. |
 | `src/tools/doc.c` | Parses `//` doc comments, generates/checks `docs/reference/stdlib`, validates completeness/tags. |
 | `src/tools/testcmd.c` | Self-describing test runner, docs extraction (`--docs`), timeouts/isolation/JSON. |
 | `src/tools/lsp.c` | JSON-RPC 2.0 stdio server over public compiler APIs; in-memory buffers, UTF-16 diagnostics, hover/def/completion/symbols/format/fixes. |
@@ -151,7 +151,7 @@ threads (async tasks are the separate M:N path).
 
 ## Configuration, caching, and reproducibility
 
-* `lang.toml`/`lang.lock` (when present) define name/version/entry/dependencies/
+* `lore.toml`/`lore.lock` (when present) define name/version/entry/dependencies/
   features and highest-wins/path resolution; the lock records resolved paths,
   versions, feature sets, and SHA-256 hashes of dependency contents.
 * Package cache keys include compiler version, profile/optimization flags,
@@ -182,7 +182,7 @@ threads (async tasks are the separate M:N path).
   budgets, docs anchors, deferred probes, docs-mode check.
 * `make CONFIG=<cfg> test` — spec-check, VM/reference/native parity, FFI,
   goldens, properties, verify, security, debug, examples, stdlib DAG,
-  `aegir test` stdlib/conformance/`--docs`, `aegir doc --check`, fmt/lint corpus,
+  `lore test` stdlib/conformance/`--docs`, `lore doc --check`, fmt/lint corpus,
   tool/package/native-cache/LSP/tree-sitter suites.
 * `make CONFIG=tsan tsan-test`, `make CONFIG=release fuzz`, `make bench`,
   `make gate`/`scripts/ci-local.sh`, and `scripts/release.sh --dry-run` cover

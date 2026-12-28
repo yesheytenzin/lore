@@ -1,4 +1,4 @@
-# Aegir M5 — Native Backend, Runtime ABI, and IR
+# Lore M5 — Native Backend, Runtime ABI, and IR
 
 This section is normative for M5 (superseding M3/M4 additions; bytecode v9
 and ABI 7 extend the same contract; v7 added IEEE-754 float types/opcodes and
@@ -16,8 +16,8 @@ allocator entry points).
 
 ## §12.1 Native build pipeline and CLI
 
-`aegir build <file.agr>` runs the same lexical, parse, and semantic phases as
-`aegir run`/`aegir check` (on the first diagnostic it exits 1 with no backend
+`lore build <file.lore>` runs the same lexical, parse, and semantic phases as
+`lore run`/`lore check` (on the first diagnostic it exits 1 with no backend
 artifacts), then:
 
 1. **Lower** the typed AST to the typed module/bytecode version 9 (adds
@@ -39,7 +39,7 @@ artifacts), then:
 5. **Compile with the host C compiler** via `fork`/`execvp` with explicit argv
    (`cc -std=c11 -O<N> -g -Wall -Wextra -Werror ...`; `-Wno-infinite-recursion`
    is set because user recursion is defined and traps `R0003`), passing
-   `-I<runtime-dir>`, `-fdebug-prefix-map=<tmpdir>=aegir-build`, and `-c` to
+   `-I<runtime-dir>`, `-fdebug-prefix-map=<tmpdir>=lore-build`, and `-c` to
    produce an object file. **Link** in a second explicit-argv invocation with
    the prebuilt `librt.a` (or the runtime source fallback), plus `-pthread`
    and any `--link` inputs.
@@ -118,7 +118,7 @@ are opt-in C-backend-only flags requiring an existing directory (`--pgo-use`
 requires the generated `<dir>/gen.gcda` profile and rejects `--backend=llvm`,
 `--backend=native`, conflicting PGO modes, and all `--emit` modes with exit
 2). Optional LTO/PGO builds omit DWARF (`-g0`), pass
-`-frandom-seed=aegir-build` and a relative `-fdebug-prefix-map` for the
+`-frandom-seed=lore-build` and a relative `-fdebug-prefix-map` for the
 temporary directory so repeated and cache-hit builds are byte-identical;
 default builds keep `-g`. The single-file and
 package executable cache keys include backend, LTO, PGO directory paths, and
@@ -130,7 +130,7 @@ native executables are byte-identical. `--link` may be repeated up to 16
 times.
 
 When the entry module is an accepted mainless library (§06.5), `main_index` is
-`UINT32_MAX` (`4294967295`) and `aegir build` skips executable linking and
+`UINT32_MAX` (`4294967295`) and `lore build` skips executable linking and
 installs a relocatable library object: C emission replaces the `main` entry
 wrapper with a library-root block that references every defined function (so
 strict `-Wall -Wextra -Werror` compilation succeeds), LLVM IR emission omits
@@ -138,11 +138,11 @@ the `main` wrapper, and the direct native backends keep every defined function
 live while omitting the `main` symbol. All `--emit` views (`c`, `ir`, `header`,
 `proof`, `proof-lean`, `cfg`, `llvm`, `obj`, `asm`) also work without `main`;
 mainless library builds bypass the executable/object cache and never install
-a runnable executable. `aegir run` (VM or `--release`) still requires `main`
+a runnable executable. `lore run` (VM or `--release`) still requires `main`
 and reports `E0315` otherwise.
 
-`aegir run <file.agr>` executes the verified bytecode on the dev VM;
-`aegir run --release <file.agr>` builds through the native pipeline into a
+`lore run <file.lore>` executes the verified bytecode on the dev VM;
+`lore run --release <file.lore>` builds through the native pipeline into a
 temporary directory (default C backend; optional `--backend=c|llvm|native`
 requires `--release`, with `native` using the direct machine-code path),
 runs the resulting executable, forwards its exit status, and removes
@@ -169,7 +169,7 @@ kind `TY_FN_PTR` (encoded with `base` = return TypeId and `nfields`/`field_types
 function pointer value) and `call_indirect` (operand = callback TypeId, imm
 = argument count; stack [fnptr, arg0..argN-1]; traps `R0014` on null and
 `R0005` when the target is an extern declaration). Value layout includes
-`ag_str` (16/8) and `ag_slice` (16/8); pointer/ref values are 8-byte machine
+`lore_str` (16/8) and `lore_slice` (16/8); pointer/ref values are 8-byte machine
 pointers and `TY_FN_PTR` values are 8-byte machine function pointers. The 36-byte header is magic `AGRM`
 (4 bytes), then u32 `version`, `nstrings`, `nfuncs`, `main_index`, `ntypes`,
 `nglobals`, `init_index`, `fini_index` (`UINT32_MAX` when absent; `main_index` is
@@ -325,8 +325,8 @@ closure captures, pushing the return value unless `void`. The verifier checks
 closure target signature/capture-type validity (void/ref/slice/ptr/Thread
 captures rejected; the front end also rejects `buf` captures), `call_fn` stack types/counts, and `exc_check` targets.
 The VM stores function values as `VmClosure { func_idx, nenv, env }`; the
-native C emitter represents them as a 16-byte `ag_fn { invoke, env }` struct
-with per-target `ag_invoke_N` thunks, allocating a closure environment via
+native C emitter represents them as a 16-byte `lore_fn { invoke, env }` struct
+with per-target `lore_invoke_N` thunks, allocating a closure environment via
 `rt_box_alloc` only when `ncap > 0`. The Python reference uses `FnVal(fn,
 env)` with the same calling convention.
 The concurrency extension appends `scope_enter`/`scope_exit` (operand = 0,
@@ -356,7 +356,7 @@ values; hidden slots never appear in source syntax. The verifier validates:
   (`E0328` semantics) and recursive boxed-layout validity;
 * function names/flags, extern signature shape/FFI-safe types (scalars, flat/
   `@repr(c)` structs including pointer/slice/str/callback fields, raw
-  pointers/references, `ag_slice`, `ag_str`, `TY_FN_PTR` callback signatures),
+  pointers/references, `lore_slice`, `lore_str`, `TY_FN_PTR` callback signatures),
   defined code presence, parameter/local type validity, and `main` being
   defined `i32()`;
 * the globals table (in-range valid storage TypeIds, flags matching scalar/static/drop constraints, canonical initializer ranges, and valid hidden init/fini indices);
@@ -557,7 +557,7 @@ function, and no artifact is emitted.
    per-function `BcFunction.opt_*` counters;
    final-module check sites are additionally classified by
    `optimize_check_stats` as elided (`BC_OPF_NOCHECK`/`*_NC`) or retained
-   (checked overflow/division/bounds). `aegir build -v` prints deterministic
+   (checked overflow/division/bounds). `lore build -v` prints deterministic
    `optimizer: total ...` and `optimizer: fn=...` lines to stderr with both
    `_elided` and `_retained` counts and the SSA counters. With `-v --json`,
    native builds also emit
@@ -632,7 +632,7 @@ types, hidden `sret` pointers for aggregates >16 bytes, and a weak hidden
 `__dso_handle` so `ld` can resolve `libc_nonshared.a` without `crtbegin.o`.
 
 The runtime is a compiler-independent C11 library (`src/runtime/rt.c`,
-installed/linked as `librt.a`; public ABI version `AEGIR_RT_ABI_VERSION = 7`):
+installed/linked as `librt.a`; public ABI version `LORE_RT_ABI_VERSION = 7`):
 
 * **FFI ownership/string helpers (ABI 6 additive):** `rt_ffi_alloc(uint64_t)`
   returns zeroed C-owned bytes (`NULL` on overflow/OOM), `rt_ffi_free(void *)`
@@ -641,9 +641,9 @@ installed/linked as `librt.a`; public ABI version `AEGIR_RT_ABI_VERSION = 7`):
   copies a C string into process-lifetime tracked storage (max 65,535 bytes;
   `R0013` on oversize/OOM), and `rt_ffi_str_to_cstr(const uint8_t *, uint32_t)`
   allocates a NUL-terminated caller-owned copy (`NULL` on embedded NUL/OOM).
-  Generated C headers expose `ag_alloc`/`ag_free` and C-string helpers over
-  these symbols; FFI `str` maps to `ag_str { const uint8_t *ptr; uint32_t len; }`
-  and slices to `ag_slice { void *ptr; uint64_t len; }`.
+  Generated C headers expose `lore_alloc`/`lore_free` and C-string helpers over
+  these symbols; FFI `str` maps to `lore_str { const uint8_t *ptr; uint32_t len; }`
+  and slices to `lore_slice { void *ptr; uint64_t len; }`.
 * **Startup/exit:** generated C defines `int main(int argc, char **argv)`,
   calls the hidden generated `__ag_init` function when `init_index` is
   present, calls the generated `i32 main` function, then calls hidden
@@ -651,10 +651,10 @@ installed/linked as `librt.a`; public ABI version `AEGIR_RT_ABI_VERSION = 7`):
   plain static variables copied under `rt_global_lock`/`rt_global_unlock`
   and scalar atoms use `__atomic_load_n`/`__atomic_store_n` with runtime
   float-bit helpers. The `main` return value is masked with `0xFF` like
-  `aegir run`. Standard output writes are unbuffered and serialized per call
+  `lore run`. Standard output writes are unbuffered and serialized per call
   by a single mutex; single-threaded startup initializes no locks/threads.
 * **Traps:** `rt_trap(RtTrap)` flushes stdout, writes the §08.2 first line
-  and deterministic source-located Aegir stack frames to stderr under the I/O
+  and deterministic source-located Lore stack frames to stderr under the I/O
   lock, and `_Exit(101)`. Trap codes/messages: `R0000 internal VM error`
   (optional `: <detail>`), `R0001 division by zero`/`modulo by zero`,
   `R0002 integer overflow`, `R0003 call depth limit exceeded`,
@@ -738,14 +738,14 @@ installed/linked as `librt.a`; public ABI version `AEGIR_RT_ABI_VERSION = 7`):
   code uses `rt_slice_alloc(count, elem_size)` for slice-literal backing storage
   (tracked process-lifetime allocation; `R0013` on overflow/OOM, NULL for count
   0), inline bounds checks trapping `R0010` for index/range, and `rt_slice_len`
-  is read directly from the `ag_slice` descriptor. Raw pointer operations use
+  is read directly from the `lore_slice` descriptor. Raw pointer operations use
   `rt_ptr_check(ptr)` (null trap `R0014`) before loads/stores and
   `rt_ptr_add(ptr, n, elem_size)` for `p + n`/`p - n` (null `R0014`, offset
-  overflow `R0002`); the value layout is `ag_slice { void *ptr; uint64_t len; }`
+  overflow `R0002`); the value layout is `lore_slice { void *ptr; uint64_t len; }`
   (16 bytes, 8-byte align) and raw pointers use the 8-byte `ptr` slot.
   When trap-frame tracking is enabled, `rt_frame_enter`/`rt_frame_leave`
   maintain a `_Thread_local` activation depth (max 1024, trap `R0003`); every
-  generated Aegir function (including `main` and spawned workers) enters/leaves,
+  generated Lore function (including `main` and spawned workers) enters/leaves,
   while `extern` C calls do not count as user activations. Optimized native
   builds without tracking use the host stack directly: the deterministic
   1024-frame limit and `R0003` trap apply only when tracking is enabled
@@ -797,9 +797,9 @@ installed/linked as `librt.a`; public ABI version `AEGIR_RT_ABI_VERSION = 7`):
 (`const uint8_t *ptr` at offset 0, `uint32_t len` at offset 8, 4 bytes
 padding); `chan`/`mutex`/`atomic`/`Thread`/reference views/raw pointers
 (`*T`/`*mut T`) 8/8 (opaque pointers); function values
-`ag_fn { void (*invoke)(void *, const void *const *, void *); void *env; }`
+`lore_fn { void (*invoke)(void *, const void *const *, void *); void *env; }`
 16/8; slices (`&[T]`/`&mut [T]`) 16/8
-(`ag_slice { void *ptr; uint64_t len; }`); structs lay fields in declaration order with natural alignment and
+(`lore_slice { void *ptr; uint64_t len; }`); structs lay fields in declaration order with natural alignment and
 pad the total size to the maximum field alignment; enums have `uint32_t tag`
 at offset 0 followed by the union of variant payload structs (each variant
 pads fields naturally; a zero-payload variant has a 1-byte dummy for C layout),
@@ -811,9 +811,9 @@ types are Copy scalars (`bool`/`i8`/`i32`/`i64`/`u8`/`u32`/`u64`/`f32`/`f64`/`st
 nested structs/enums, fixed arrays of those, raw pointers, or accepted
 recursive aggregate types (§03.1). **Recursive aggregates** (inhabited SCCs
 with a terminating enum base case, `E0328` otherwise) are emitted as
-pointer-sized boxed values: `typedef struct ag_ty_N *ag_ty_N;` plus a complete
-`struct ag_ty_N` body whose recursive fields are pointer-sized; generated code
-asserts the body size/field offsets and `sizeof(ag_ty_N) == 8`, and
+pointer-sized boxed values: `typedef struct lore_ty_N *lore_ty_N;` plus a complete
+`struct lore_ty_N` body whose recursive fields are pointer-sized; generated code
+asserts the body size/field offsets and `sizeof(lore_ty_N) == 8`, and
 `struct_new`/`enum_new` allocate the body via `rt_box_alloc`. Non-recursive
 aggregates keep the inline layout above, and `Option[T]` remains an inline
 tagged value unless `T` is recursive. Slices are view-only types excluded from
@@ -847,12 +847,12 @@ Generated C and direct LLVM IR are pure functions of the verified module,
 options, and source path; the same input/flags produce byte-identical C and
 IR (golden gate). String
 data is emitted as byte arrays, never as unescaped C literals, so arbitrary
-string bytes cannot inject C code. Identifiers are mangled as `ag_fn_<index>`,
-`ag_ty_<index>`, `ag_l<slot>`, and field `f<index>`, preventing collisions
+string bytes cannot inject C code. Identifiers are mangled as `lore_fn_<index>`,
+`lore_ty_<index>`, `lore_l<slot>`, and field `f<index>`, preventing collisions
 with C keywords/runtime symbols; only `extern` names are emitted verbatim per
 the trusted FFI contract. The direct native backend is likewise a pure
 function of the verified module/options: fixed instruction encodings, section
-and symbol ordering, local `ag_fn_<index>`/`ag_strtab_<index>` names, no
+and symbol ordering, local `lore_fn_<index>`/`lore_strtab_<index>` names, no
 timestamps/absolute temp paths, `--build-id=none`, and a stable staged object
 basename produce byte-identical objects, assembly listings, fresh/cached
 executables; it never uses a shell or external assembler/compiler. Temporary
@@ -871,15 +871,15 @@ removed on failure. Source/temp inputs remain bounded by §01.9 limits.
   interpreter, and release native backend, FFI interop (`tests/ffi`), golden
   IR/C snapshots (`tests/golden`), optimizer equivalence and trap-preservation
   differential tests (`tests/optimizer`), deterministic random-program property
-  tests (`tests/properties`), `aegir verify` conformance annotations
+  tests (`tests/properties`), `lore verify` conformance annotations
   (`tests/verify`), the security regression suite (`tests/security`),
   error-value conformance/diagnostic/parity tests
-  (`tests/conformance/errors/`, `tests/conformance/m5/combinators.agr`,
-  `tests/conformance/diagnostics/e0360_*.agr`, `e0361_*.agr`), and the
+  (`tests/conformance/errors/`, `tests/conformance/m5/combinators.lore`,
+  `tests/conformance/diagnostics/e0360_*.lore`, `e0361_*.lore`), and the
   debug/gdb line-mapping test (`tests/debug`).
 * `make optimizer-test` runs
   `tests/optimizer/run-optimizer-tests.sh` over all
-  `tests/conformance/optimizer/*.agr` fixtures, comparing stdout, exit status,
+  `tests/conformance/optimizer/*.lore` fixtures, comparing stdout, exit status,
   trap first lines, and full trap frames across VM, reference interpreter, and
   native `-O0`, `-O2`, `-O2 --no-check-elision`, and `-O2 --trap-frames`
   builds, including loop-widening/divmod/array-field fusion fixtures. Optimizer
@@ -901,8 +901,8 @@ removed on failure. Source/temp inputs remain bounded by §01.9 limits.
   executable determinism, full conformance parity via
   `tests/run-tests.sh --native --backend native`, FFI/export symbol linking,
   package builds, and linker/librt/conflict diagnostics. The same script runs
-  the conformance smoke test `tests/conformance/runtime/native_backend_features.agr`.
-* `make verify` runs `aegir verify` over the contract conformance corpus; CI
+  the conformance smoke test `tests/conformance/runtime/native_backend_features.lore`.
+* `make verify` runs `lore verify` over the contract conformance corpus; CI
   runs verify in debug and release configurations.
 * `make fuzz` builds libFuzzer targets (`tests/fuzz`) for lexer, parser,
   typechecker, bytecode loader, and IR verifier with
@@ -941,15 +941,15 @@ verification, optimization, the VM, and the native emitter.
   is compiled with `-g` (line tables/full debug info); the generated-C
   temporary directory is remapped with `-fdebug-prefix-map` so artifacts do not
   embed temporary paths. `#line` maps debugger breakpoints and host-compiler
-  diagnostics back to `.agr` file/line. `gdb`/`lldb` breakpoints on
-  `file.agr:line` work in `-O0` builds; optimized builds may move/inline code
+  diagnostics back to `.lore` file/line. `gdb`/`lldb` breakpoints on
+  `file.lore:line` work in `-O0` builds; optimized builds may move/inline code
   and local variables may be unavailable (documented in
   `docs/internals/debugging.md`).
 * **LLVM IR emitter:** emits deterministic DWARF compile-unit/subprogram/
   `DILocation` metadata for each function/instruction using the source path
-  and bytecode spans, so `--backend=llvm` `-g` builds map `.agr` lines in line
-  tables; with `--trap-frames` it also emits the same `ag_frame_enter`/
-  `ag_set_loc`/`ag_frame_leave` runtime-equivalent frame updates as the C
+  and bytecode spans, so `--backend=llvm` `-g` builds map `.lore` lines in line
+  tables; with `--trap-frames` it also emits the same `lore_frame_enter`/
+  `lore_set_loc`/`lore_frame_leave` runtime-equivalent frame updates as the C
   emitter (source-located trap frames match the C backend byte-for-byte).
   `--emit=llvm` exposes the same stable debug metadata directly in its text.
 * **VM/reference:** trap reports use the per-instruction line/col and logical
@@ -965,7 +965,7 @@ verification, optimization, the VM, and the native emitter.
 
 ## §12.8 Compiler stage timing, `-v`, and JSON
 
-`aegir check`, `aegir build`, `aegir run`, and `aegir verify` accept `-v` (and
+`lore check`, `lore build`, `lore run`, and `lore verify` accept `-v` (and
 `--json` where documented). With `-v`, the compiler writes stage timings to
 **stderr** in the stable order:
 `lex`, `parse`, `sema`, `ir`, `lower`, `opt`, `verify`, `emit`, `cc`, `link`.
@@ -1009,11 +1009,11 @@ model, TCB, and audit scope.
   defined functions with `BC_FUNC_EXPORT` affecting only C emission (external
   linkage/exact symbol); VM/reference execution ignores the flag.
 * **Unsafe boundary and audit:** `unchecked` is an explicit annotated
-  statement with no hidden runtime disable; `aegir audit` reports every site
+  statement with no hidden runtime disable; `lore audit` reports every site
   and validates `waiver:` ids/paths against `spec/unchecked-waivers.toml`.
   Gate/CI keeps the stdlib waiver list authoritative; a missing/duplicate/
   mismatched waiver fails the audit tool test.
-* **Header emission:** `aegir build --emit=header` and native exports are
+* **Header emission:** `lore build --emit=header` and native exports are
   deterministic (no timestamps/random names) and generated C keeps
   `_Static_assert` layout checks for all structs and `@repr(c)` types; C
   interop tests compile against the generated header under `-Wall -Wextra

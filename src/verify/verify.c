@@ -25,8 +25,8 @@
 __extension__ typedef __int128 i128;
 __extension__ typedef unsigned __int128 u128;
 
-#ifndef AEGIR_VERSION
-#define AEGIR_VERSION "0.6.0-m5"
+#ifndef LORE_VERSION
+#define LORE_VERSION "0.6.0-m5"
 #endif
 
 #define V_MAX_VARS 32u
@@ -34,8 +34,8 @@ __extension__ typedef unsigned __int128 u128;
 #define V_MAX_DISJUNCTS 96u
 #define V_MAX_CONSTRAINTS 256u
 #define V_MAX_STATES 64u
-#define V_AXIOMS_VERSION "aegir-m3-axioms-1"
-#define V_SOLVER_BUILTIN "aegir-builtin-solver-1"
+#define V_AXIOMS_VERSION "lore-m3-axioms-1"
+#define V_SOLVER_BUILTIN "lore-builtin-solver-1"
 #define V_CACHE_SCHEMA "1"
 
 /* ------------------------------------------------------------------ */
@@ -1792,7 +1792,7 @@ static char *cache_key_for(const char *ob_hash, const VerifyOptions *opts) {
     uint64_t h = UINT64_C(1469598103934665603);
     int n;
     n = snprintf(keybuf, sizeof(keybuf), "%s|%s|%s|%s|%s", ob_hash,
-                 solver_identity(opts), AEGIR_VERSION, V_AXIOMS_VERSION,
+                 solver_identity(opts), LORE_VERSION, V_AXIOMS_VERSION,
                  V_CACHE_SCHEMA);
     if (n < 0 || (size_t)n >= sizeof(keybuf)) {
         return vstrdup("permanent");
@@ -1832,7 +1832,7 @@ static bool cache_load(const char *path, const char *key,
         return false;
     }
     line = strtok_r(data, "\n", &save);
-    if (line != NULL && strcmp(line, "aegir-verify-cache-1") == 0) {
+    if (line != NULL && strcmp(line, "lore-verify-cache-1") == 0) {
         header = true;
         line = strtok_r(NULL, "\n", &save);
     }
@@ -1908,7 +1908,7 @@ static bool cache_store(const char *path, const char *key,
     char num[64];
     bool ok;
     sb_init(&b);
-    sb_str(&b, "aegir-verify-cache-1\nkey=");
+    sb_str(&b, "lore-verify-cache-1\nkey=");
     sb_str(&b, key);
     sb_str(&b, "\nstatus=");
     sb_str(&b, ob->status == VERIFY_PROVED ? "proved" :
@@ -4926,7 +4926,7 @@ static char *module_from_path(const char *path) {
     size_t i;
     base = base == NULL ? path : base + 1;
     dot = strrchr(base, '.');
-    len = (dot != NULL && strcmp(dot, ".agr") == 0)
+    len = (dot != NULL && strcmp(dot, ".lore") == 0)
               ? (size_t)(dot - base)
               : strlen(base);
     if (len == 0) {
@@ -5113,7 +5113,7 @@ static char *build_obligations_json(const VerifyReport *rep) {
     char num[64];
     sb_init(&b);
     sb_str(&b, "{\n  \"schema_version\": 1,\n  \"compiler_version\": ");
-    sb_json_str(&b, AEGIR_VERSION);
+    sb_json_str(&b, LORE_VERSION);
     sb_str(&b, ",\n  \"source\": ");
     sb_json_str(&b, rep->source);
     sb_str(&b, ",\n  \"summary\": {");
@@ -5154,7 +5154,7 @@ static char *build_waivers_json(const VerifyReport *rep) {
     char num[64];
     sb_init(&b);
     sb_str(&b, "{\n  \"schema_version\": 1,\n  \"compiler_version\": ");
-    sb_json_str(&b, AEGIR_VERSION);
+    sb_json_str(&b, LORE_VERSION);
     sb_str(&b, ",\n  \"source\": ");
     sb_json_str(&b, rep->source);
     sb_str(&b, ",\n  \"waivers\": [");
@@ -5209,7 +5209,7 @@ int verify_run(const Program *prog, const SourceFile *src, const char *path,
     build_dir = vstrdup(opts->build_dir != NULL ? opts->build_dir
                                                 : "build/verify");
     if (!ensure_dir(build_dir)) {
-        fprintf(stderr, "aegir: error: cannot create verify output directory '%s'\n",
+        fprintf(stderr, "lore: error: cannot create verify output directory '%s'\n",
                 build_dir);
         free(build_dir);
         verify_report_free(rep);
@@ -5218,7 +5218,7 @@ int verify_run(const Program *prog, const SourceFile *src, const char *path,
     if (!opts->no_cache) {
         char *cache_dir = path_join2(build_dir, "cache");
         if (!ensure_dir(cache_dir)) {
-            fprintf(stderr, "aegir: error: cannot create verify cache directory\n");
+            fprintf(stderr, "lore: error: cannot create verify cache directory\n");
             free(cache_dir);
             free(build_dir);
             verify_report_free(rep);
@@ -5404,7 +5404,7 @@ int verify_run(const Program *prog, const SourceFile *src, const char *path,
     free(wa_path);
     free(build_dir);
     if (!write_ok) {
-        fprintf(stderr, "aegir: error: cannot write verify report files\n");
+        fprintf(stderr, "lore: error: cannot write verify report files\n");
         verify_report_free(rep);
         return 2;
     }
@@ -5522,9 +5522,9 @@ void verify_print_json(const VerifyReport *rep, const VerifyOptions *opts) {
     size_t i;
     char num[64];
     sb_init(&b);
-    sb_str(&b, "{\"schema_version\":1,\"tool\":\"aegir-verify\","
+    sb_str(&b, "{\"schema_version\":1,\"tool\":\"lore-verify\","
                "\"compiler_version\":");
-    sb_json_str(&b, AEGIR_VERSION);
+    sb_json_str(&b, LORE_VERSION);
     sb_str(&b, ",\"mode\":");
     sb_json_str(&b, (opts != NULL && opts->allow_runtime)
                         ? "allow-runtime" : "static");
@@ -5618,9 +5618,9 @@ bool verify_format_lean(const VerifyReport *rep, char **out_data,
     }
     sb_init(&b);
     sb_str(&b, "/-\n"
-               "Generated Aegir verification obligation summary for Lean 4.\n"
+               "Generated Lore verification obligation summary for Lean 4.\n"
                "-/\n"
-               "namespace Aegir.Generated.VerifyObligations\n\n");
+               "namespace Lore.Generated.VerifyObligations\n\n");
     sb_str(&b, "def sourcePath : String := ");
     sb_lean_str(&b, rep->source);
     snprintf(num, sizeof(num), "%zu", rep->nobligations);
@@ -5716,7 +5716,7 @@ bool verify_format_lean(const VerifyReport *rep, char **out_data,
     snprintf(num, sizeof(num), "%zu", rep->nwaivers);
     sb_str(&b, "theorem waivers_length_ok : waivers.length = ");
     sb_str(&b, num);
-    sb_str(&b, " := rfl\n\nend Aegir.Generated.VerifyObligations\n");
+    sb_str(&b, " := rfl\n\nend Lore.Generated.VerifyObligations\n");
     if (b.failed) {
         sb_free(&b);
         *err = "out of memory formatting Lean verification summary";

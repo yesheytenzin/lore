@@ -1,7 +1,7 @@
 # 0007: Packages, Separate Compilation, Caching, and Supply-Chain Security
 
 - **Status:** Accepted
-- **Author(s):** Aegir maintainers (production-track RFC set)
+- **Author(s):** Lore maintainers (production-track RFC set)
 - **Date:** 2026-12-21
 - **Feature matrix row:** `packages.manifest_lock`, `packages.remote_sources`, `packages.cache`, `packages.separate_compilation`, `semantics.modules`, `types.prelude`, `security.suite`
 - **Affects:** modules / packages / CLI / tooling / caching / security / internals
@@ -9,10 +9,10 @@
 ## Summary
 
 The package layer is optional and deterministic. Single-file programs need no
-manifest (`aegir run foo.agr` is unchanged). Projects with `lang.toml` get a
+manifest (`lore run foo.lore` is unchanged). Projects with `lore.toml` get a
 bounded strict manifest, path/git/static-registry dependencies with
 deterministic semver resolution, checksums and optional Ed25519 signatures,
-a byte-stable `lang.lock` (version 1), vendor/offline/audit/fetch commands, no
+a byte-stable `lore.lock` (version 1), vendor/offline/audit/fetch commands, no
 build scripts, hardened archive extraction, content-addressed executable and
 single-file object caches, and per-package interface/IR/monomorphization
 artifacts with incremental and `-j` parallel package scheduling. Native
@@ -38,12 +38,12 @@ security.
 
 ## Guide-level explanation
 
-Single-file use needs nothing; a multi-module project adds `lang.toml`:
+Single-file use needs nothing; a multi-module project adds `lore.toml`:
 
 ```toml
 name = "demo"
 version = "0.1.0"
-entry = "main.agr"
+entry = "main.lore"
 compiler = ">=0.5.0"
 features = ["fast"]
 
@@ -60,32 +60,32 @@ Dependencies support exactly one source each: local `path`, `git = "https://..."
 constraint. `build` keys/tables are rejected; manifests never execute code.
 
 ```sh
-aegir build                       # resolve, lock, build with content-addressed cache
-aegir build --locked --offline    # require matching lock, use cache/vendor only
-aegir update                      # regenerate lang.lock after dependency changes
-aegir vendor && aegir vendor --check
-aegir audit --json                # verify lock, tree/interface hashes, vendor, symlinks
-aegir fetch --locked
-aegir tree --json
-aegir build -j4                   # compile independent dependency packages in parallel
+lore build                       # resolve, lock, build with content-addressed cache
+lore build --locked --offline    # require matching lock, use cache/vendor only
+lore update                      # regenerate lore.lock after dependency changes
+lore vendor && lore vendor --check
+lore audit --json                # verify lock, tree/interface hashes, vendor, symlinks
+lore fetch --locked
+lore tree --json
+lore build -j4                   # compile independent dependency packages in parallel
 ```
 
 What users should expect:
 
-* `lang.lock` (`version = 1`) records resolved name/version/source/source
+* `lore.lock` (`version = 1`) records resolved name/version/source/source
   locator (`path`, pinned git `rev`, or registry checksum/optional signature),
   tree `hash`, `interface` hash, and features; any drift is `E0346` until
-  `aegir update`/`add`/`remove`/`fetch`/`vendor` regenerates it (`--locked`
+  `lore update`/`add`/`remove`/`fetch`/`vendor` regenerates it (`--locked`
   additionally requires the file to exist).
 * `vendor/<name>` copies are tree-hash verified; symlinks are refused;
   `--offline` prefers `vendor/` or the local cache and requires a matching lock
   entry for remote sources.
 * Registry archives are verified against the index `sha256`; when
-  `registry_key`/`$AEGIR_REGISTRY_KEY` pins a PEM Ed25519 key, a signature is
+  `registry_key`/`$LORE_REGISTRY_KEY` pins a PEM Ed25519 key, a signature is
   required and verified with the host `openssl` binary via explicit argv.
 * Archives are extracted by a bounded reader that rejects traversal,
   absolute paths, symlinks/hardlinks/devices, and oversized/unbounded entries.
-* `aegir build`/`aegir run --release` reuse the content-addressed executable
+* `lore build`/`lore run --release` reuse the content-addressed executable
   cache; single-file builds use an object cache; `--no-cache` bypasses both;
   `--emit=*` never caches; `--link` bypasses the executable cache. Artifacts
   and caches are deterministic and independent of `-j`.
@@ -108,14 +108,14 @@ feature/compiler-constraint/artifact/cache) are registered in
 [`spec/diagnostics.md`](../../spec/diagnostics.md) §09.2 and documented at
 [`docs/reference/errors.md`](../reference/errors.md#E0345).
 
-1. **Manifest (`lang.toml`).** Strict bounded line-oriented TOML subset: 1 MiB
+1. **Manifest (`lore.toml`).** Strict bounded line-oriented TOML subset: 1 MiB
    file, 1023-byte lines, NUL rejection, `#` comments, double-quoted strings
    with `\n`, `\t`, `\\`, `\"`. Keys: required `name` (`[a-z][a-z0-9_]*`,
    <64 bytes); optional `version` (default `0.0.0`), `description` (<512
-   bytes), `entry` (default tries `src/main.agr`, then `main.agr`), `compiler`
+   bytes), `entry` (default tries `src/main.lore`, then `main.lore`), `compiler`
    constraint (`>=`, `>`, `<=`, `<`, `=`, or `^` followed by
    `MAJOR.MINOR.PATCH`; violation `E0346`), `registry_key` (PEM path;
-   `$AEGIR_REGISTRY_KEY` overrides), `features` (≤64 valid names), and
+   `$LORE_REGISTRY_KEY` overrides), `features` (≤64 valid names), and
    `[dependencies]`/`[dev-dependencies]` (≤64 rows, exactly one source:
    `path`, `git` `https://`/`file://` with optional `rev`, or `registry`
    `https://`/`file://` with optional `version`; optional `features`).
@@ -139,35 +139,35 @@ feature/compiler-constraint/artifact/cache) are registered in
    version conflicts are `E0346`. Resolved packages record name, version,
    source, locator (pinned git rev or archive checksum/optional signature),
    tree `hash` (SHA-256 of sorted relative files excluding `build`, `vendor`,
-   `.git`, `lang.lock`, symlinks), `interface` hash, and features. `lang.lock`
+   `.git`, `lore.lock`, symlinks), `interface` hash, and features. `lore.lock`
    is written deterministically (`version = 1`, sorted `[[package]]` entries);
-   byte-for-byte drift or missing `--locked` lock is `E0346`. `aegir vendor`
+   byte-for-byte drift or missing `--locked` lock is `E0346`. `lore vendor`
    copies resolved trees into `vendor/<name>` (excluding `build`/`vendor`/
    `.git`), refuses symlinks, and writes `vendor/checksums.txt`;
-   `aegir vendor --check` and any build with vendored deps verify tree hashes
+   `lore vendor --check` and any build with vendored deps verify tree hashes
    (`E0346` on mismatch). `--offline` resolves remote dependencies from
-   `vendor/<name>` or local source cache with a matching lock entry. `aegir
+   `vendor/<name>` or local source cache with a matching lock entry. `lore
    fetch` resolves and validates lock/fetches; registry archives verify
    `sha256` and, when a key is configured, Ed25519 signatures via
-   `openssl pkeyutl -verify -pubin -rawin` (`E0346` on failure). `aegir audit`
+   `openssl pkeyutl -verify -pubin -rawin` (`E0346` on failure). `lore audit`
    verifies lock consistency, locked interface/source hashes, vendor checksums
    and every vendored tree hash, and rejects symlinks anywhere in the vendor
-   tree. `aegir tree` prints the deterministic dependency tree. Package
+   tree. `lore tree` prints the deterministic dependency tree. Package
    commands `add`, `remove`, `update`, `fetch`, `vendor`, `audit`, `tree`
    emit deterministic human output or `schema_version: 1` JSON
    (`{"ok":false,"errors":[{"code","message"}]}` on `E0345`/`E0346`).
-4. **Module loading.** Imports resolve `a/b.agr` or `a/b/mod.agr` (`.agr`
+4. **Module loading.** Imports resolve `a/b.lore` or `a/b/mod.lore` (`.lore`
    wins) under entry dir, stdlib root, then sorted dependency roots;
    canonical paths deduplicate; cycles are `E0340`; missing/unreadable modules
    are `E0341`; import paths are identifier-only (≤8 segments, ≤256 nesting);
    all top-level declarations share one namespace (duplicates `E0302`, no
-   visibility modifier); the prelude auto-imports `stdlib/prelude.agr` unless
+   visibility modifier); the prelude auto-imports `stdlib/prelude.lore` unless
    the entry is that file; module loading has no initializers or build scripts.
    Cross-module constants and generics are visible in the flat namespace.
 5. **Separate compilation artifacts.** Every package produces a deterministic
    interface descriptor
    `<root>/build/<config>/artifacts/interfaces/<interface_hash>.iface`
-   (schema `aegir-interface 1`) containing package name/version, ABI hash,
+   (schema `lore-interface 1`) containing package name/version, ABI hash,
    layout hash, target (`lp64`), IR version, and sorted exports (structs/enums
    fields/variants with concrete layout sizes/alignments, generic parameters,
    function signatures including `extern "C"` and generic signatures).
@@ -200,9 +200,9 @@ feature/compiler-constraint/artifact/cache) are registered in
    emission/linking remains whole-program deterministic C `-O2`; opt-in
    `--lto` package builds partition dependency/root modules into deterministic
    compilation units (C or direct LLVM IR) linked with full LTO bitcode/objects
-   (see RFC [0008](0008-backend-strategy.md)). Package `aegir build`/`aegir run
+   (see RFC [0008](0008-backend-strategy.md)). Package `lore build`/`lore run
    --release` use `<root>/build/<config>/cache/<key>.{bin,meta}` (override
-   `$LANG_CACHE`), keyed by compiler version/identity, host `$CC`
+   `$LORE_CACHE`), keyed by compiler version/identity, host `$CC`
    identity/version, `rt.h` hash, IR version, runtime ABI, target, backend,
    optimization/native/check-elision/trap-frames flags, config, features CSV,
    root package tree hash, dependency-interface hash, and lock hash; `--link`
@@ -225,7 +225,7 @@ feature/compiler-constraint/artifact/cache) are registered in
    schemes, and cap responses/archives at 64 MiB; `file://` fixtures exercise
    the same code offline. No package-provided scripts or code execute as part
    of resolution, fetch, extraction, audit, or build orchestration; package
-   Aegir source is compiled by the same compiler, never run at build time.
+   Lore source is compiled by the same compiler, never run at build time.
    Manifests, lockfiles, archives, registry
    indexes, and vendored trees are untrusted input; caches/artifacts are local
    optimization state verified by content hashes with corrupt entries rebuilt
@@ -248,7 +248,7 @@ Policy decisions requiring maintainer sign-off before future RFCs:
   re-export rules, and how interface descriptors expose only public items
   without breaking the flat-namespace current programs.
 * Hosted registry: API/protocol, transparency log/revocation/yank semantics,
-  key distribution/rotation beyond pinned `registry_key`/`$AEGIR_REGISTRY_KEY`,
+  key distribution/rotation beyond pinned `registry_key`/`$LORE_REGISTRY_KEY`,
   and offline/partial-index behavior.
 * Semver range unions `||`, richer constraint expressions, and lockfile
   migration if the solver/format evolves (format is versioned `version = 1`).
@@ -288,7 +288,7 @@ changes do not invalidate dependents while interface changes do.
   helpers.
 * Compatibility/tooling: `tests/compat/run_compat_tests.sh` checks `compiler`
   constraint acceptance/rejection; `tests/tools/run_tool_tests.sh` covers
-  package commands/JSON and `aegir audit`; `tests/run-tests.sh` covers module
+  package commands/JSON and `lore audit`; `tests/run-tests.sh` covers module
   resolution/prelude/parity; `make property`/`make mutation` cover corpus
   parity and mutation detection.
 * Compile budgets: `make bench-strict` enforces stdlib/medium/incremental/
@@ -322,7 +322,7 @@ changes do not invalidate dependents while interface changes do.
 
 ## Compatibility and migration
 
-Package formats (`lang.toml`, `lang.lock` version 1, vendor checksums,
+Package formats (`lore.toml`, `lore.lock` version 1, vendor checksums,
 `compiler` constraint) are stable-tier and versioned; old lockfiles remain
 readable or fail with a migration diagnostic, and format evolution requires a
 new version/migration note. Accepted package features

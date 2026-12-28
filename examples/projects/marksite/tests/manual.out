@@ -3,20 +3,20 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>Welcome &lt;home&gt; - Aegir &amp; friends</title>
+<title>Welcome &lt;home&gt; - Lore &amp; friends</title>
 </head>
 <body>
 <ul class="menu">
 <li><strong>Welcome &lt;home&gt;</strong></li>
 <li><a href="guide.html">Guide</a></li>
 </ul>
-<h1 id="welcome-to-aegir">Welcome to <em>Aegir</em></h1>
+<h1 id="welcome-to-lore">Welcome to <em>Lore</em></h1>
 <p>A paragraph with <strong>bold</strong>, <em>italic</em>, <em><strong>both</strong></em>, <em>under</em>, <del>gone</del> and <code>code &lt;b&gt;</code>.
 A second line.<br>
 After a hard break, a snake_case_name, 2 * 3 * 4 and *escaped*.</p>
 <p>Read the <a href="guide.html">guide</a>, its <a href="guide.html#set-up" title="Setup &quot;now&quot;"><strong>setup</strong> part</a>,
 or <a href="https://example.org/?a=1&amp;b=2">https://example.org/?a=1&amp;b=2</a>. Mail <a href="mailto:me@example.org">me</a>.</p>
-<p><img src="https://example.org/logo.png" alt="Logo of aegir"></p>
+<p><img src="https://example.org/logo.png" alt="Logo of lore"></p>
 <ul>
 <li>one</li>
 <li>two
@@ -76,7 +76,7 @@ lazily continued</p>
 <html>
 <head>
 <meta charset="utf-8">
-<title>Guide - Aegir &amp; friends</title>
+<title>Guide - Lore &amp; friends</title>
 </head>
 <body>
 <ul class="menu">

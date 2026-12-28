@@ -93,7 +93,7 @@ static void copy_cstr(char *dst, size_t cap, const char *src) {
     dst[n] = '\0';
 }
 
-static void lb_fmt(LBuf *b, const char *fmt, ...) AEGIR_PRINTF_FMT(2, 3);
+static void lb_fmt(LBuf *b, const char *fmt, ...) LORE_PRINTF_FMT(2, 3);
 static void lb_fmt(LBuf *b, const char *fmt, ...) {
     va_list ap;
     va_list copy;
@@ -260,10 +260,10 @@ static bool llvm_value_type(const LlvmCtx *ctx, TypeId id, char *out,
         case TY_I64: case TY_U64: (void)snprintf(out, cap, "i64"); return true;
         case TY_F32: (void)snprintf(out, cap, "float"); return true;
         case TY_F64: (void)snprintf(out, cap, "double"); return true;
-        case TY_STR: (void)snprintf(out, cap, "%%ag_str"); return true;
+        case TY_STR: (void)snprintf(out, cap, "%%lore_str"); return true;
         case TY_SLICE_SHARED:
-        case TY_SLICE_MUT: (void)snprintf(out, cap, "%%ag_slice"); return true;
-        case TY_FN: (void)snprintf(out, cap, "%%ag_fn"); return true;
+        case TY_SLICE_MUT: (void)snprintf(out, cap, "%%lore_slice"); return true;
+        case TY_FN: (void)snprintf(out, cap, "%%lore_fn"); return true;
         case TY_FN_PTR: (void)snprintf(out, cap, "ptr"); return true;
         case TY_CTOR: (void)snprintf(out, cap, "ptr"); return true;
         case TY_STRUCT:
@@ -272,7 +272,7 @@ static bool llvm_value_type(const LlvmCtx *ctx, TypeId id, char *out,
             if (ctx->recursive != NULL && ctx->recursive[id]) {
                 (void)snprintf(out, cap, "ptr");
             } else {
-                (void)snprintf(out, cap, "%%ag_ty_%u", (unsigned)id);
+                (void)snprintf(out, cap, "%%lore_ty_%u", (unsigned)id);
             }
             return true;
         default:
@@ -403,8 +403,8 @@ static bool struct_layout_of_types(const BcModule *mod, const TypeId *types,
         uint64_t aligned;
         TypeId tid = types[i];
         if (is_ref_kind(mod, tid)) {
-            fl.size = AEGIR_LAYOUT_PTR_SIZE;
-            fl.align = AEGIR_LAYOUT_PTR_SIZE;
+            fl.size = LORE_LAYOUT_PTR_SIZE;
+            fl.align = LORE_LAYOUT_PTR_SIZE;
         } else if (!layout_type(mod, tid, &fl)) {
             return false;
         }
@@ -433,8 +433,8 @@ static bool field_offsets_of_types(const BcModule *mod, const TypeId *types,
         uint64_t aligned;
         TypeId tid = types[i];
         if (is_ref_kind(mod, tid)) {
-            fl.size = AEGIR_LAYOUT_PTR_SIZE;
-            fl.align = AEGIR_LAYOUT_PTR_SIZE;
+            fl.size = LORE_LAYOUT_PTR_SIZE;
+            fl.align = LORE_LAYOUT_PTR_SIZE;
         } else if (!layout_type(mod, tid, &fl)) {
             return false;
         }
@@ -635,8 +635,8 @@ static bool llvm_abi_info(const BcModule *mod, TypeId id, LlvmAbiInfo *out) {
     if ((k == TY_STRUCT || k == TY_ENUM) &&
         layout_type_is_recursive(mod, id)) {
         out->kind = LLVM_ABI_DIRECT;
-        out->layout.size = AEGIR_LAYOUT_PTR_SIZE;
-        out->layout.align = AEGIR_LAYOUT_PTR_SIZE;
+        out->layout.size = LORE_LAYOUT_PTR_SIZE;
+        out->layout.align = LORE_LAYOUT_PTR_SIZE;
         return true;
     }
     if (!layout_type(mod, id, &out->layout)) {
@@ -691,15 +691,15 @@ static void abi_aggregate_llvm_type(const LlvmCtx *ctx, TypeId id, char *out,
     if ((size_t)id < (size_t)ctx->mod->ntypes) {
         TypeKind k = (TypeKind)ctx->mod->types[id].kind;
         if (k == TY_STR) {
-            (void)snprintf(out, cap, "%%ag_str");
+            (void)snprintf(out, cap, "%%lore_str");
             return;
         }
         if (k == TY_SLICE_SHARED || k == TY_SLICE_MUT) {
-            (void)snprintf(out, cap, "%%ag_slice");
+            (void)snprintf(out, cap, "%%lore_slice");
             return;
         }
     }
-    (void)snprintf(out, cap, "%%ag_ty_%u", (unsigned)id);
+    (void)snprintf(out, cap, "%%lore_ty_%u", (unsigned)id);
 }
 
 static bool abi_c_return_type(const LlvmCtx *ctx, TypeId ret_type,
@@ -745,7 +745,7 @@ static bool emit_c_abi_param_list(const LlvmCtx *ctx, LBuf *b,
         char agg[48];
         abi_aggregate_llvm_type(ctx, ret_type, agg, sizeof(agg));
         if (with_names) {
-            lb_fmt(b, "ptr sret(%s) align %u %%ag_sret", agg,
+            lb_fmt(b, "ptr sret(%s) align %u %%lore_sret", agg,
                    (unsigned)ret_info.layout.align);
         } else {
             lb_fmt(b, "ptr sret(%s) align %u", agg,
@@ -853,7 +853,7 @@ static bool emit_abi_extract_small(const LlvmAbiInfo *info, LBuf *b,
         (*tmp)++;
         lb_fmt(b, "  %%t%u = getelementptr i8, ptr %s, i64 %llu\n",
                (unsigned)p, mem_ptr,
-               (unsigned long long)k * (unsigned long long)AEGIR_LAYOUT_I64_SIZE);
+               (unsigned long long)k * (unsigned long long)LORE_LAYOUT_I64_SIZE);
         l = *tmp;
         (*tmp)++;
         lb_fmt(b, "  %%t%u = load i64, ptr %%t%u, align 1\n", (unsigned)l,
@@ -880,7 +880,7 @@ static bool emit_abi_store_small_values(const LlvmAbiInfo *info, LBuf *b,
         (*tmp)++;
         lb_fmt(b, "  %%t%u = getelementptr i8, ptr %s, i64 %llu\n",
                (unsigned)p, mem_ptr,
-               (unsigned long long)k * (unsigned long long)AEGIR_LAYOUT_I64_SIZE);
+               (unsigned long long)k * (unsigned long long)LORE_LAYOUT_I64_SIZE);
         if (info->cls[k] == 2u) {
             uint32_t d = *tmp;
             (*tmp)++;
@@ -1093,7 +1093,7 @@ static bool emit_c_abi_call_in_body(LlvmCtx *ctx, LBuf *b,
 static void emit_runtime_decls(LBuf *b) {
     lb_str(b,
         
-                "; Runtime ABI declarations (Aegir runtime ABI 7)\n"
+                "; Runtime ABI declarations (Lore runtime ABI 7)\n"
         "declare void @rt_trap(i32) noreturn\n"
         "declare void @rt_trap_detail(i32, ptr) noreturn\n"
         "declare i8 @rt_write_stdout(ptr, i64)\n"
@@ -1236,17 +1236,17 @@ lb_str(b,
 
 static void emit_helper_defs(LBuf *b, bool track_frames) {
     lb_str(b,
-        "define internal float @ag_canon_nan_f32() {\n"
+        "define internal float @lore_canon_nan_f32() {\n"
         "entry:\n"
         "  %r = bitcast i32 2143289344 to float\n"
         "  ret float %r\n"
         "}\n\n"
-        "define internal double @ag_canon_nan_f64() {\n"
+        "define internal double @lore_canon_nan_f64() {\n"
         "entry:\n"
         "  %r = bitcast i64 9221120237041090560 to double\n"
         "  ret double %r\n"
         "}\n\n"
-        "define internal void @ag_trap_if(i1 %cond, i32 %code) {\n"
+        "define internal void @lore_trap_if(i1 %cond, i32 %code) {\n"
         "entry:\n"
         "  br i1 %cond, label %trap, label %ok\n"
         "trap:\n"
@@ -1255,7 +1255,7 @@ static void emit_helper_defs(LBuf *b, bool track_frames) {
         "ok:\n"
         "  ret void\n"
         "}\n\n"
-        "define internal void @ag_throw(i32 %tag, i1 %is_str, ptr %strp, i32 %strlen, i64 %val) {\n"
+        "define internal void @lore_throw(i32 %tag, i1 %is_str, ptr %strp, i32 %strlen, i64 %val) {\n"
         "entry:\n"
         "  br i1 %is_str, label %str, label %num\n"
         "str:\n"
@@ -1265,12 +1265,12 @@ static void emit_helper_defs(LBuf *b, bool track_frames) {
         "  call void @rt_exc_throw_i64(i32 %tag, i64 %val)\n"
         "  ret void\n"
         "}\n\n"
-        "define internal i8 @ag_exc_pending() {\n"
+        "define internal i8 @lore_exc_pending() {\n"
         "entry:\n"
         "  %v = load i8, ptr @rt_exception_pending, align 1\n"
         "  ret i8 %v\n"
         "}\n\n"
-        "define internal void @ag_buf_info(ptr %buf, ptr %slots_out, ptr %cap_out) {\n"
+        "define internal void @lore_buf_info(ptr %buf, ptr %slots_out, ptr %cap_out) {\n"
         "entry:\n"
         "  %nz = icmp ne ptr %buf, null\n"
         "  br i1 %nz, label %has, label %none\n"
@@ -1288,7 +1288,7 @@ static void emit_helper_defs(LBuf *b, bool track_frames) {
         "}\n\n");
     if (track_frames) {
         lb_str(b,
-            "define internal void @ag_frame_enter(ptr %func, i32 %flen, ptr %file) {\n"
+            "define internal void @lore_frame_enter(ptr %func, i32 %flen, ptr %file) {\n"
             "entry:\n"
             "  %depth = load i32, ptr @rt_call_depth, align 4\n"
             "  %bad = icmp uge i32 %depth, 1024\n"
@@ -1313,7 +1313,7 @@ static void emit_helper_defs(LBuf *b, bool track_frames) {
             "  store i32 %nd, ptr @rt_call_depth, align 4\n"
             "  ret void\n"
             "}\n\n"
-            "define internal void @ag_frame_leave() {\n"
+            "define internal void @lore_frame_leave() {\n"
             "entry:\n"
             "  %depth = load i32, ptr @rt_call_depth, align 4\n"
             "  %nz = icmp ugt i32 %depth, 0\n"
@@ -1322,7 +1322,7 @@ static void emit_helper_defs(LBuf *b, bool track_frames) {
             "  store i32 %nd, ptr @rt_call_depth, align 4\n"
             "  ret void\n"
             "}\n\n"
-            "define internal void @ag_set_loc(i32 %line, i32 %col) {\n"
+            "define internal void @lore_set_loc(i32 %line, i32 %col) {\n"
             "entry:\n"
             "  %depth = load i32, ptr @rt_call_depth, align 4\n"
             "  %nz = icmp ugt i32 %depth, 0\n"
@@ -1343,7 +1343,7 @@ static void emit_helper_defs(LBuf *b, bool track_frames) {
     lb_str(b,
         
                 "; Checked integer arithmetic (traps R0002/R0001 match librt)\n"
-        "define internal i32 @ag_chk_add_i32(i32 %a, i32 %b) {\n"
+        "define internal i32 @lore_chk_add_i32(i32 %a, i32 %b) {\n"
         "entry:\n"
         "  %a64 = sext i32 %a to i64\n"
         "  %b64 = sext i32 %b to i64\n"
@@ -1351,11 +1351,11 @@ static void emit_helper_defs(LBuf *b, bool track_frames) {
         "  %lo = icmp slt i64 %r64, -2147483648\n"
         "  %hi = icmp sgt i64 %r64, 2147483647\n"
         "  %bad = or i1 %lo, %hi\n"
-        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  %r = trunc i64 %r64 to i32\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i32 @ag_chk_sub_i32(i32 %a, i32 %b) {\n"
+        "define internal i32 @lore_chk_sub_i32(i32 %a, i32 %b) {\n"
         "entry:\n"
         "  %a64 = sext i32 %a to i64\n"
         "  %b64 = sext i32 %b to i64\n"
@@ -1363,11 +1363,11 @@ static void emit_helper_defs(LBuf *b, bool track_frames) {
         "  %lo = icmp slt i64 %r64, -2147483648\n"
         "  %hi = icmp sgt i64 %r64, 2147483647\n"
         "  %bad = or i1 %lo, %hi\n"
-        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  %r = trunc i64 %r64 to i32\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i32 @ag_chk_mul_i32(i32 %a, i32 %b) {\n"
+        "define internal i32 @lore_chk_mul_i32(i32 %a, i32 %b) {\n"
         "entry:\n"
         "  %a64 = sext i32 %a to i64\n"
         "  %b64 = sext i32 %b to i64\n"
@@ -1375,205 +1375,205 @@ static void emit_helper_defs(LBuf *b, bool track_frames) {
         "  %lo = icmp slt i64 %r64, -2147483648\n"
         "  %hi = icmp sgt i64 %r64, 2147483647\n"
         "  %bad = or i1 %lo, %hi\n"
-        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  %r = trunc i64 %r64 to i32\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i64 @ag_chk_add_i64(i64 %a, i64 %b) {\n"
+        "define internal i64 @lore_chk_add_i64(i64 %a, i64 %b) {\n"
         "entry:\n"
         "  %s = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %a, i64 %b)\n"
         "  %r = extractvalue { i64, i1 } %s, 0\n"
         "  %o = extractvalue { i64, i1 } %s, 1\n"
-        "  call void @ag_trap_if(i1 %o, i32 3)\n"
+        "  call void @lore_trap_if(i1 %o, i32 3)\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i64 @ag_chk_sub_i64(i64 %a, i64 %b) {\n"
+        "define internal i64 @lore_chk_sub_i64(i64 %a, i64 %b) {\n"
         "entry:\n"
         "  %s = call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 %a, i64 %b)\n"
         "  %r = extractvalue { i64, i1 } %s, 0\n"
         "  %o = extractvalue { i64, i1 } %s, 1\n"
-        "  call void @ag_trap_if(i1 %o, i32 3)\n"
+        "  call void @lore_trap_if(i1 %o, i32 3)\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i64 @ag_chk_mul_i64(i64 %a, i64 %b) {\n"
+        "define internal i64 @lore_chk_mul_i64(i64 %a, i64 %b) {\n"
         "entry:\n"
         "  %s = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %a, i64 %b)\n"
         "  %r = extractvalue { i64, i1 } %s, 0\n"
         "  %o = extractvalue { i64, i1 } %s, 1\n"
-        "  call void @ag_trap_if(i1 %o, i32 3)\n"
+        "  call void @lore_trap_if(i1 %o, i32 3)\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i32 @ag_chk_neg_i32(i32 %a) {\n"
+        "define internal i32 @lore_chk_neg_i32(i32 %a) {\n"
         "entry:\n"
         "  %bad = icmp eq i32 %a, -2147483648\n"
-        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  %r = sub i32 0, %a\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i64 @ag_chk_neg_i64(i64 %a) {\n"
+        "define internal i64 @lore_chk_neg_i64(i64 %a) {\n"
         "entry:\n"
         "  %bad = icmp eq i64 %a, -9223372036854775808\n"
-        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  %r = sub i64 0, %a\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i32 @ag_chk_div_i32(i32 %a, i32 %b) {\n"
+        "define internal i32 @lore_chk_div_i32(i32 %a, i32 %b) {\n"
         "entry:\n"
         "  %z = icmp eq i32 %b, 0\n"
-        "  call void @ag_trap_if(i1 %z, i32 1)\n"
+        "  call void @lore_trap_if(i1 %z, i32 1)\n"
         "  %amin = icmp eq i32 %a, -2147483648\n"
         "  %bm1 = icmp eq i32 %b, -1\n"
         "  %ov = and i1 %amin, %bm1\n"
-        "  call void @ag_trap_if(i1 %ov, i32 3)\n"
+        "  call void @lore_trap_if(i1 %ov, i32 3)\n"
         "  %r = sdiv i32 %a, %b\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i32 @ag_chk_mod_i32(i32 %a, i32 %b) {\n"
+        "define internal i32 @lore_chk_mod_i32(i32 %a, i32 %b) {\n"
         "entry:\n"
         "  %z = icmp eq i32 %b, 0\n"
-        "  call void @ag_trap_if(i1 %z, i32 2)\n"
+        "  call void @lore_trap_if(i1 %z, i32 2)\n"
         "  %amin = icmp eq i32 %a, -2147483648\n"
         "  %bm1 = icmp eq i32 %b, -1\n"
         "  %ov = and i1 %amin, %bm1\n");
 lb_str(b,
         
-                "  call void @ag_trap_if(i1 %ov, i32 3)\n"
+                "  call void @lore_trap_if(i1 %ov, i32 3)\n"
         "  %r = srem i32 %a, %b\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i64 @ag_chk_div_i64(i64 %a, i64 %b) {\n"
+        "define internal i64 @lore_chk_div_i64(i64 %a, i64 %b) {\n"
         "entry:\n"
         "  %z = icmp eq i64 %b, 0\n"
-        "  call void @ag_trap_if(i1 %z, i32 1)\n"
+        "  call void @lore_trap_if(i1 %z, i32 1)\n"
         "  %amin = icmp eq i64 %a, -9223372036854775808\n"
         "  %bm1 = icmp eq i64 %b, -1\n"
         "  %ov = and i1 %amin, %bm1\n"
-        "  call void @ag_trap_if(i1 %ov, i32 3)\n"
+        "  call void @lore_trap_if(i1 %ov, i32 3)\n"
         "  %r = sdiv i64 %a, %b\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i64 @ag_chk_mod_i64(i64 %a, i64 %b) {\n"
+        "define internal i64 @lore_chk_mod_i64(i64 %a, i64 %b) {\n"
         "entry:\n"
         "  %z = icmp eq i64 %b, 0\n"
-        "  call void @ag_trap_if(i1 %z, i32 2)\n"
+        "  call void @lore_trap_if(i1 %z, i32 2)\n"
         "  %amin = icmp eq i64 %a, -9223372036854775808\n"
         "  %bm1 = icmp eq i64 %b, -1\n"
         "  %ov = and i1 %amin, %bm1\n"
-        "  call void @ag_trap_if(i1 %ov, i32 3)\n"
+        "  call void @lore_trap_if(i1 %ov, i32 3)\n"
         "  %r = srem i64 %a, %b\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i32 @ag_chk_div_u32(i32 %a, i32 %b) {\n"
+        "define internal i32 @lore_chk_div_u32(i32 %a, i32 %b) {\n"
         "entry:\n"
         "  %z = icmp eq i32 %b, 0\n"
-        "  call void @ag_trap_if(i1 %z, i32 1)\n"
+        "  call void @lore_trap_if(i1 %z, i32 1)\n"
         "  %r = udiv i32 %a, %b\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i32 @ag_chk_mod_u32(i32 %a, i32 %b) {\n"
+        "define internal i32 @lore_chk_mod_u32(i32 %a, i32 %b) {\n"
         "entry:\n"
         "  %z = icmp eq i32 %b, 0\n"
-        "  call void @ag_trap_if(i1 %z, i32 2)\n"
+        "  call void @lore_trap_if(i1 %z, i32 2)\n"
         "  %r = urem i32 %a, %b\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i64 @ag_chk_div_u64(i64 %a, i64 %b) {\n"
+        "define internal i64 @lore_chk_div_u64(i64 %a, i64 %b) {\n"
         "entry:\n"
         "  %z = icmp eq i64 %b, 0\n"
-        "  call void @ag_trap_if(i1 %z, i32 1)\n"
+        "  call void @lore_trap_if(i1 %z, i32 1)\n"
         "  %r = udiv i64 %a, %b\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i64 @ag_chk_mod_u64(i64 %a, i64 %b) {\n"
+        "define internal i64 @lore_chk_mod_u64(i64 %a, i64 %b) {\n"
         "entry:\n"
         "  %z = icmp eq i64 %b, 0\n"
-        "  call void @ag_trap_if(i1 %z, i32 2)\n"
+        "  call void @lore_trap_if(i1 %z, i32 2)\n"
         "  %r = urem i64 %a, %b\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i32 @ag_shl_i32(i32 %a, i32 %b) {\n"
+        "define internal i32 @lore_shl_i32(i32 %a, i32 %b) {\n"
         "entry:\n"
         "  %neg = icmp slt i32 %b, 0\n"
         "  %big = icmp sge i32 %b, 32\n"
         "  %bad = or i1 %neg, %big\n"
-        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  %r = shl i32 %a, %b\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i64 @ag_shl_i64(i64 %a, i64 %b) {\n"
+        "define internal i64 @lore_shl_i64(i64 %a, i64 %b) {\n"
         "entry:\n"
         "  %neg = icmp slt i64 %b, 0\n"
         "  %big = icmp sge i64 %b, 64\n"
         "  %bad = or i1 %neg, %big\n"
-        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  %r = shl i64 %a, %b\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i32 @ag_shl_u32(i32 %a, i32 %b) {\n"
+        "define internal i32 @lore_shl_u32(i32 %a, i32 %b) {\n"
         "entry:\n"
         "  %bad = icmp uge i32 %b, 32\n"
-        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  %r = shl i32 %a, %b\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i64 @ag_shl_u64(i64 %a, i64 %b) {\n"
+        "define internal i64 @lore_shl_u64(i64 %a, i64 %b) {\n"
         "entry:\n"
         "  %bad = icmp uge i64 %b, 64\n"
-        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  %r = shl i64 %a, %b\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i32 @ag_shr_i32(i32 %a, i32 %b) {\n"
+        "define internal i32 @lore_shr_i32(i32 %a, i32 %b) {\n"
         "entry:\n"
         "  %neg = icmp slt i32 %b, 0\n"
         "  %big = icmp sge i32 %b, 32\n"
         "  %bad = or i1 %neg, %big\n"
-        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  %r = ashr i32 %a, %b\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i64 @ag_shr_i64(i64 %a, i64 %b) {\n"
+        "define internal i64 @lore_shr_i64(i64 %a, i64 %b) {\n"
         "entry:\n"
         "  %neg = icmp slt i64 %b, 0\n"
         "  %big = icmp sge i64 %b, 64\n"
         "  %bad = or i1 %neg, %big\n"
-        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  %r = ashr i64 %a, %b\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i32 @ag_shr_u32(i32 %a, i32 %b) {\n"
+        "define internal i32 @lore_shr_u32(i32 %a, i32 %b) {\n"
         "entry:\n"
         "  %bad = icmp uge i32 %b, 32\n");
 lb_str(b,
         
-                "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+                "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  %r = lshr i32 %a, %b\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i64 @ag_shr_u64(i64 %a, i64 %b) {\n"
+        "define internal i64 @lore_shr_u64(i64 %a, i64 %b) {\n"
         "entry:\n"
         "  %bad = icmp uge i64 %b, 64\n"
-        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  %r = lshr i64 %a, %b\n"
         "  ret i64 %r\n"
         "}\n\n");
     lb_str(b,
-        "define internal i32 @ag_chk_shift8(i32 %c) {\n"
+        "define internal i32 @lore_chk_shift8(i32 %c) {\n"
         "entry:\n"
         "  %lo = icmp slt i32 %c, 0\n"
         "  %hi = icmp sge i32 %c, 8\n"
         "  %bad = or i1 %lo, %hi\n"
-        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  call void @lore_trap_if(i1 %bad, i32 3)\n"
         "  ret i32 %c\n"
         "}\n\n"
-        "define internal i32 @ag_chk_mod_i8(i32 %a, i32 %b) {\n"
+        "define internal i32 @lore_chk_mod_i8(i32 %a, i32 %b) {\n"
         "entry:\n"
         "  %z = icmp eq i32 %b, 0\n"
-        "  call void @ag_trap_if(i1 %z, i32 2)\n"
+        "  call void @lore_trap_if(i1 %z, i32 2)\n"
         "  %amin = icmp eq i32 %a, -128\n"
         "  %bm1 = icmp eq i32 %b, -1\n"
         "  %ov = and i1 %amin, %bm1\n"
-        "  call void @ag_trap_if(i1 %ov, i32 3)\n"
+        "  call void @lore_trap_if(i1 %ov, i32 3)\n"
         "  %r = srem i32 %a, %b\n"
         "  ret i32 %r\n"
         "}\n\n");
@@ -1581,31 +1581,31 @@ lb_str(b,
      * division semantics matching rt.h. */
     lb_str(b,
         
-                "define internal float @ag_fadd_f32(float %a, float %b) {\n"
+                "define internal float @lore_fadd_f32(float %a, float %b) {\n"
         "entry:\n"
         "  %r = fadd float %a, %b\n"
         "  %un = fcmp uno float %r, %r\n"
-        "  %nan = call float @ag_canon_nan_f32()\n"
+        "  %nan = call float @lore_canon_nan_f32()\n"
         "  %o = select i1 %un, float %nan, float %r\n"
         "  ret float %o\n"
         "}\n\n"
-        "define internal float @ag_fsub_f32(float %a, float %b) {\n"
+        "define internal float @lore_fsub_f32(float %a, float %b) {\n"
         "entry:\n"
         "  %r = fsub float %a, %b\n"
         "  %un = fcmp uno float %r, %r\n"
-        "  %nan = call float @ag_canon_nan_f32()\n"
+        "  %nan = call float @lore_canon_nan_f32()\n"
         "  %o = select i1 %un, float %nan, float %r\n"
         "  ret float %o\n"
         "}\n\n"
-        "define internal float @ag_fmul_f32(float %a, float %b) {\n"
+        "define internal float @lore_fmul_f32(float %a, float %b) {\n"
         "entry:\n"
         "  %r = fmul float %a, %b\n"
         "  %un = fcmp uno float %r, %r\n"
-        "  %nan = call float @ag_canon_nan_f32()\n"
+        "  %nan = call float @lore_canon_nan_f32()\n"
         "  %o = select i1 %un, float %nan, float %r\n"
         "  ret float %o\n"
         "}\n\n"
-        "define internal float @ag_fdiv_f32(float %a, float %b) {\n"
+        "define internal float @lore_fdiv_f32(float %a, float %b) {\n"
         "entry:\n"
         "  %bz = fcmp oeq float %b, 0.0\n"
         "  br i1 %bz, label %zero, label %normal\n"
@@ -1615,7 +1615,7 @@ lb_str(b,
         "  %isnan0 = or i1 %an, %az\n"
         "  br i1 %isnan0, label %retnan, label %infsign\n"
         "retnan:\n"
-        "  %nan0 = call float @ag_canon_nan_f32()\n"
+        "  %nan0 = call float @lore_canon_nan_f32()\n"
         "  ret float %nan0\n"
         "infsign:\n"
         "  %ab = bitcast float %a to i32\n"
@@ -1629,35 +1629,35 @@ lb_str(b,
         "normal:\n"
         "  %r = fdiv float %a, %b\n"
         "  %un = fcmp uno float %r, %r\n"
-        "  %nan = call float @ag_canon_nan_f32()\n"
+        "  %nan = call float @lore_canon_nan_f32()\n"
         "  %o = select i1 %un, float %nan, float %r\n"
         "  ret float %o\n"
         "}\n\n"
-        "define internal double @ag_fadd_f64(double %a, double %b) {\n"
+        "define internal double @lore_fadd_f64(double %a, double %b) {\n"
         "entry:\n"
         "  %r = fadd double %a, %b\n"
         "  %un = fcmp uno double %r, %r\n"
-        "  %nan = call double @ag_canon_nan_f64()\n"
+        "  %nan = call double @lore_canon_nan_f64()\n"
         "  %o = select i1 %un, double %nan, double %r\n"
         "  ret double %o\n"
         "}\n\n"
-        "define internal double @ag_fsub_f64(double %a, double %b) {\n"
+        "define internal double @lore_fsub_f64(double %a, double %b) {\n"
         "entry:\n"
         "  %r = fsub double %a, %b\n"
         "  %un = fcmp uno double %r, %r\n"
-        "  %nan = call double @ag_canon_nan_f64()\n"
+        "  %nan = call double @lore_canon_nan_f64()\n"
         "  %o = select i1 %un, double %nan, double %r\n"
         "  ret double %o\n"
         "}\n\n"
-        "define internal double @ag_fmul_f64(double %a, double %b) {\n"
+        "define internal double @lore_fmul_f64(double %a, double %b) {\n"
         "entry:\n"
         "  %r = fmul double %a, %b\n"
         "  %un = fcmp uno double %r, %r\n"
-        "  %nan = call double @ag_canon_nan_f64()\n"
+        "  %nan = call double @lore_canon_nan_f64()\n"
         "  %o = select i1 %un, double %nan, double %r\n"
         "  ret double %o\n"
         "}\n\n"
-        "define internal double @ag_fdiv_f64(double %a, double %b) {\n"
+        "define internal double @lore_fdiv_f64(double %a, double %b) {\n"
         "entry:\n"
         "  %bz = fcmp oeq double %b, 0.0\n"
         "  br i1 %bz, label %zero, label %normal\n"
@@ -1667,7 +1667,7 @@ lb_str(b,
         "  %isnan0 = or i1 %an, %az\n"
         "  br i1 %isnan0, label %retnan, label %infsign\n"
         "retnan:\n"
-        "  %nan0 = call double @ag_canon_nan_f64()\n"
+        "  %nan0 = call double @lore_canon_nan_f64()\n"
         "  ret double %nan0\n"
         "infsign:\n"
         "  %ab = bitcast double %a to i64\n"
@@ -1683,29 +1683,29 @@ lb_str(b,
         "normal:\n"
         "  %r = fdiv double %a, %b\n"
         "  %un = fcmp uno double %r, %r\n"
-        "  %nan = call double @ag_canon_nan_f64()\n"
+        "  %nan = call double @lore_canon_nan_f64()\n"
         "  %o = select i1 %un, double %nan, double %r\n"
         "  ret double %o\n"
         "}\n\n");
     lb_str(b,
         
-                "define internal float @ag_f32_from_f64(double %v) {\n"
+                "define internal float @lore_f32_from_f64(double %v) {\n"
         "entry:\n"
         "  %r = fptrunc double %v to float\n"
         "  %un = fcmp uno float %r, %r\n"
-        "  %nan = call float @ag_canon_nan_f32()\n"
+        "  %nan = call float @lore_canon_nan_f32()\n"
         "  %o = select i1 %un, float %nan, float %r\n"
         "  ret float %o\n"
         "}\n\n"
-        "define internal double @ag_f64_from_f32(float %v) {\n"
+        "define internal double @lore_f64_from_f32(float %v) {\n"
         "entry:\n"
         "  %r = fpext float %v to double\n"
         "  %un = fcmp uno double %r, %r\n"
-        "  %nan = call double @ag_canon_nan_f64()\n"
+        "  %nan = call double @lore_canon_nan_f64()\n"
         "  %o = select i1 %un, double %nan, double %r\n"
         "  ret double %o\n"
         "}\n\n"
-        "define internal i32 @ag_f64_to_i32(double %v) {\n"
+        "define internal i32 @lore_f64_to_i32(double %v) {\n"
         "entry:\n"
         "  %nan = fcmp uno double %v, %v\n"
         "  br i1 %nan, label %ret0, label %chklo\n"
@@ -1725,7 +1725,7 @@ lb_str(b,
         "  %r = fptosi double %v to i32\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i32 @ag_f64_to_u32(double %v) {\n"
+        "define internal i32 @lore_f64_to_u32(double %v) {\n"
         "entry:\n"
         "  %nan = fcmp uno double %v, %v\n"
         "  %neg = fcmp olt double %v, 0.0\n"
@@ -1742,7 +1742,7 @@ lb_str(b,
         "  %r = fptoui double %v to i32\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i64 @ag_f64_to_i64(double %v) {\n"
+        "define internal i64 @lore_f64_to_i64(double %v) {\n"
         "entry:\n"
         "  %nan = fcmp uno double %v, %v\n"
         "  br i1 %nan, label %ret0, label %chkhi\n"
@@ -1762,7 +1762,7 @@ lb_str(b,
         "  %r = fptosi double %v to i64\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i64 @ag_f64_to_u64(double %v) {\n"
+        "define internal i64 @lore_f64_to_u64(double %v) {\n"
         "entry:\n"
         "  %nan = fcmp uno double %v, %v\n"
         "  %le = fcmp ole double %v, 0.0\n"
@@ -1779,35 +1779,35 @@ lb_str(b,
         "  %r = fptoui double %v to i64\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i32 @ag_f32_to_i32(float %v) {\n"
+        "define internal i32 @lore_f32_to_i32(float %v) {\n"
         "entry:\n"
         "  %d = fpext float %v to double\n"
-        "  %r = call i32 @ag_f64_to_i32(double %d)\n"
+        "  %r = call i32 @lore_f64_to_i32(double %d)\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i32 @ag_f32_to_u32(float %v) {\n"
+        "define internal i32 @lore_f32_to_u32(float %v) {\n"
         "entry:\n"
         "  %d = fpext float %v to double\n"
-        "  %r = call i32 @ag_f64_to_u32(double %d)\n"
+        "  %r = call i32 @lore_f64_to_u32(double %d)\n"
         "  ret i32 %r\n"
         "}\n\n"
-        "define internal i64 @ag_f32_to_i64(float %v) {\n"
+        "define internal i64 @lore_f32_to_i64(float %v) {\n"
         "entry:\n"
         "  %d = fpext float %v to double\n"
-        "  %r = call i64 @ag_f64_to_i64(double %d)\n"
+        "  %r = call i64 @lore_f64_to_i64(double %d)\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i64 @ag_f32_to_u64(float %v) {\n"
+        "define internal i64 @lore_f32_to_u64(float %v) {\n"
         "entry:\n"
         "  %d = fpext float %v to double\n");
 lb_str(b,
         
-                "  %r = call i64 @ag_f64_to_u64(double %d)\n"
+                "  %r = call i64 @lore_f64_to_u64(double %d)\n"
         "  ret i64 %r\n"
         "}\n\n"
-        "define internal i8 @ag_f64_to_i8(double %v) {\n"
+        "define internal i8 @lore_f64_to_i8(double %v) {\n"
         "entry:\n"
-        "  %x = call i32 @ag_f64_to_i32(double %v)\n"
+        "  %x = call i32 @lore_f64_to_i32(double %v)\n"
         "  %lo = icmp slt i32 %x, -128\n"
         "  %a = select i1 %lo, i32 -128, i32 %x\n"
         "  %hi = icmp sgt i32 %a, 127\n"
@@ -1815,24 +1815,24 @@ lb_str(b,
         "  %r = trunc i32 %b to i8\n"
         "  ret i8 %r\n"
         "}\n\n"
-        "define internal i8 @ag_f64_to_u8(double %v) {\n"
+        "define internal i8 @lore_f64_to_u8(double %v) {\n"
         "entry:\n"
-        "  %x = call i32 @ag_f64_to_u32(double %v)\n"
+        "  %x = call i32 @lore_f64_to_u32(double %v)\n"
         "  %hi = icmp ugt i32 %x, 255\n"
         "  %b = select i1 %hi, i32 255, i32 %x\n"
         "  %r = trunc i32 %b to i8\n"
         "  ret i8 %r\n"
         "}\n\n"
-        "define internal i8 @ag_f32_to_i8(float %v) {\n"
+        "define internal i8 @lore_f32_to_i8(float %v) {\n"
         "entry:\n"
         "  %d = fpext float %v to double\n"
-        "  %r = call i8 @ag_f64_to_i8(double %d)\n"
+        "  %r = call i8 @lore_f64_to_i8(double %d)\n"
         "  ret i8 %r\n"
         "}\n\n"
-        "define internal i8 @ag_f32_to_u8(float %v) {\n"
+        "define internal i8 @lore_f32_to_u8(float %v) {\n"
         "entry:\n"
         "  %d = fpext float %v to double\n"
-        "  %r = call i8 @ag_f64_to_u8(double %d)\n"
+        "  %r = call i8 @lore_f64_to_u8(double %d)\n"
         "  ret i8 %r\n"
         "}\n\n");
 }
@@ -1842,7 +1842,7 @@ static void emit_fn_symbol(LBuf *b, const BcModule *mod, uint32_t idx) {
     if ((fn->flags & BC_FUNC_EXTERN) != 0) {
         lb_bytes(b, fn->name, fn->name_len);
     } else {
-        lb_fmt(b, "ag_fn_%u", (unsigned)idx);
+        lb_fmt(b, "lore_fn_%u", (unsigned)idx);
     }
 }
 
@@ -1874,7 +1874,7 @@ static void emit_fn_signature(const LlvmCtx *ctx, LBuf *b, uint32_t idx,
             lb_str(b, ", ");
         }
         if (with_param_names) {
-            lb_fmt(b, "%s %%ag_l%u", pt, (unsigned)j);
+            lb_fmt(b, "%s %%lore_l%u", pt, (unsigned)j);
         } else {
             lb_str(b, pt);
         }
@@ -1885,12 +1885,12 @@ static void emit_fn_signature(const LlvmCtx *ctx, LBuf *b, uint32_t idx,
 static bool emit_type_defs(const LlvmCtx *ctx, LBuf *b, const char **err) {
     const BcModule *mod = ctx->mod;
     uint32_t i;
-    lb_str(b, "%ag_str = type { ptr, i32 }\n"
-              "%ag_slice = type { ptr, i64 }\n"
-              "%ag_fn = type { ptr, ptr }\n"
+    lb_str(b, "%lore_str = type { ptr, i32 }\n"
+              "%lore_slice = type { ptr, i64 }\n"
+              "%lore_fn = type { ptr, ptr }\n"
               "%RtTrapFrame = type { ptr, ptr, i32, i32, i32 }\n"
               "%RtException = type { i32, ptr, i32, i64 }\n");
-    for (i = AEGIR_BUILTIN_TYPE_COUNT; i < mod->ntypes; i++) {
+    for (i = LORE_BUILTIN_TYPE_COUNT; i < mod->ntypes; i++) {
         const BcTypeDef *td = &mod->types[i];
         bool rec = ctx->recursive != NULL && ctx->recursive[i];
         if (td->kind != (uint32_t)TY_ARRAY &&
@@ -1898,7 +1898,7 @@ static bool emit_type_defs(const LlvmCtx *ctx, LBuf *b, const char **err) {
             td->kind != (uint32_t)TY_ENUM) {
             continue;
         }
-        lb_fmt(b, "%%%s%u = type ", rec ? "ag_body_" : "ag_ty_", (unsigned)i);
+        lb_fmt(b, "%%%s%u = type ", rec ? "lore_body_" : "lore_ty_", (unsigned)i);
         if (td->kind == (uint32_t)TY_ARRAY) {
             char et[48];
             (void)llvm_value_type(ctx, td->base, et, sizeof(et));
@@ -1946,12 +1946,12 @@ static void emit_string_tables(const BcModule *mod, LBuf *b) {
         const BcString *s = &mod->strings[i];
         if (s->len == 0) {
             lb_fmt(b,
-                   "@ag_strtab_%u = private unnamed_addr constant [1 x i8] "
+                   "@lore_strtab_%u = private unnamed_addr constant [1 x i8] "
                    "c\"\\00\", align 1\n",
                    (unsigned)i);
         } else {
             lb_fmt(b,
-                   "@ag_strtab_%u = private unnamed_addr constant [%u x i8] "
+                   "@lore_strtab_%u = private unnamed_addr constant [%u x i8] "
                    "c\"",
                    (unsigned)i, (unsigned)s->len);
             lb_llvm_bytes(b, s->data, s->len);
@@ -1977,13 +1977,13 @@ static void emit_globals(const LlvmCtx *ctx, LBuf *b) {
             tl.align = 8;
         }
         if (ctx->split && !ctx->define_globals) {
-            lb_fmt(b, "@ag_g_%u = external%s global %s, align %u\n",
+            lb_fmt(b, "@lore_g_%u = external%s global %s, align %u\n",
                    (unsigned)i,
                    (g->flags & BC_GLOBAL_TLS) != 0 ? " thread_local" : "", ty,
                    (unsigned)tl.align);
             continue;
         }
-        lb_fmt(b, "@ag_g_%u = %s%sglobal %s ", (unsigned)i,
+        lb_fmt(b, "@lore_g_%u = %s%sglobal %s ", (unsigned)i,
                ctx->split ? "" : "internal ",
                (g->flags & BC_GLOBAL_TLS) != 0 ? "thread_local " : "", ty);
         if ((g->flags & BC_GLOBAL_STATIC) != 0 && gk == TY_BOOL) {
@@ -2007,7 +2007,7 @@ static void emit_globals(const LlvmCtx *ctx, LBuf *b) {
     if (mod->nglobals > 0) {
         lb_str(b, "\n");
     }
-    lb_str(b, "@ag_nl = private unnamed_addr constant [1 x i8] c\"\\0a\", align 1\n");
+    lb_str(b, "@lore_nl = private unnamed_addr constant [1 x i8] c\"\\0a\", align 1\n");
 }
 
 static void emit_source_constants(const LlvmCtx *ctx, LBuf *b) {
@@ -2017,7 +2017,7 @@ static void emit_source_constants(const LlvmCtx *ctx, LBuf *b) {
     if (!ctx->track_frames) {
         return;
     }
-    lb_str(b, "@ag_srcpath = private unnamed_addr constant [");
+    lb_str(b, "@lore_srcpath = private unnamed_addr constant [");
     lb_fmt(b, "%zu x i8] c\"", strlen(src) + 1u);
     lb_cstr_escaped(b, src);
     lb_str(b, "\", align 1\n");
@@ -2029,7 +2029,7 @@ static void emit_source_constants(const LlvmCtx *ctx, LBuf *b) {
         if (!ctx->trap_frames && !function_needs_frames(fn)) {
             continue;
         }
-        lb_fmt(b, "@ag_fnname_%u = private unnamed_addr constant [%u x i8] c\"",
+        lb_fmt(b, "@lore_fnname_%u = private unnamed_addr constant [%u x i8] c\"",
                (unsigned)i, (unsigned)(fn->name_len + 1u));
         lb_llvm_bytes(b, fn->name, fn->name_len);
         lb_str(b, "\\00\", align 1\n");
@@ -2064,7 +2064,7 @@ static bool emit_spawn_support(LlvmCtx *ctx, LBuf *b, const char **err) {
         if (!spawn_target_used(mod, i)) {
             continue;
         }
-        lb_fmt(b, "%%ag_spawn_args_%u = type { ", (unsigned)i);
+        lb_fmt(b, "%%lore_spawn_args_%u = type { ", (unsigned)i);
         if (fn->nparams == 0) {
             lb_str(b, "i8");
         } else {
@@ -2104,12 +2104,12 @@ static bool emit_spawn_support(LlvmCtx *ctx, LBuf *b, const char **err) {
         (void)size;
         def_here = !ctx->split || defined_here(ctx, i);
         if (!def_here) {
-            lb_fmt(b, "declare void @ag_spawn_trampoline_%u(ptr)\n",
+            lb_fmt(b, "declare void @lore_spawn_trampoline_%u(ptr)\n",
                    (unsigned)i);
             free(vals);
             continue;
         }
-        lb_fmt(b, "define %svoid @ag_spawn_trampoline_%u(ptr %%arg) {\n",
+        lb_fmt(b, "define %svoid @lore_spawn_trampoline_%u(ptr %%arg) {\n",
                ctx->split ? "" : "internal ", (unsigned)i);
         lb_str(b, "entry:\n");
         for (j = 0; j < fn->nparams; j++) {
@@ -2118,8 +2118,8 @@ static bool emit_spawn_support(LlvmCtx *ctx, LBuf *b, const char **err) {
             char pt[48];
             uint32_t gid;
             if (is_ref_kind(mod, fn->local_types[j])) {
-                fl.size = AEGIR_LAYOUT_PTR_SIZE;
-                fl.align = AEGIR_LAYOUT_PTR_SIZE;
+                fl.size = LORE_LAYOUT_PTR_SIZE;
+                fl.align = LORE_LAYOUT_PTR_SIZE;
             } else if (!layout_type(mod, fn->local_types[j], &fl)) {
                 free(vals);
                 *err = "invalid spawn parameter layout";
@@ -2269,7 +2269,7 @@ static bool emit_closure_support(LlvmCtx *ctx, LBuf *b, const char **err) {
             return false;
         }
         lb_fmt(b,
-               "define internal void @ag_invoke_%u(ptr %%envp, ptr %%args, "
+               "define internal void @lore_invoke_%u(ptr %%envp, ptr %%args, "
                "ptr %%ret) {\nentry:\n",
                (unsigned)i);
         for (j = 0; j < nexp; j++) {
@@ -2301,7 +2301,7 @@ static bool emit_closure_support(LlvmCtx *ctx, LBuf *b, const char **err) {
         if (target->ret_type == TID_VOID) {
             lb_str(b, "  call void @");
         } else {
-            lb_fmt(b, "  %%ag_res = call %s @", rt);
+            lb_fmt(b, "  %%lore_res = call %s @", rt);
         }
         emit_fn_symbol(b, mod, i);
         lb_str(b, "(");
@@ -2314,7 +2314,7 @@ static bool emit_closure_support(LlvmCtx *ctx, LBuf *b, const char **err) {
         }
         lb_str(b, ")\n");
         if (target->ret_type != TID_VOID) {
-            lb_fmt(b, "  store %s %%ag_res, ptr %%ret, align 1\n", rt);
+            lb_fmt(b, "  store %s %%lore_res, ptr %%ret, align 1\n", rt);
         }
         lb_str(b, "  ret void\n}\n\n");
         free(argvals);
@@ -2347,7 +2347,7 @@ static bool emit_wrapper_call_body(LlvmCtx *ctx, LBuf *b, uint32_t fn_index,
     }
     (void)llvm_value_type(ctx, ret_type, ret_int_ty, sizeof(ret_int_ty));
     if (ret_type != TID_VOID && ret_info.kind == LLVM_ABI_SMALL) {
-        lb_str(b, "  %ag_abir = alloca [16 x i8], align 16\n");
+        lb_str(b, "  %lore_abir = alloca [16 x i8], align 16\n");
     }
     for (j = 0; j < nparams; j++) {
         LlvmAbiInfo pi;
@@ -2357,7 +2357,7 @@ static bool emit_wrapper_call_body(LlvmCtx *ctx, LBuf *b, uint32_t fn_index,
             return false;
         }
         if (pi.kind == LLVM_ABI_DIRECT) {
-            (void)snprintf(vals[j], 32, "%%ag_a%u", (unsigned)j);
+            (void)snprintf(vals[j], 32, "%%lore_a%u", (unsigned)j);
         } else if (pi.kind == LLVM_ABI_SMALL) {
             char bufname[32];
             char anames[2][32];
@@ -2365,11 +2365,11 @@ static bool emit_wrapper_call_body(LlvmCtx *ctx, LBuf *b, uint32_t fn_index,
             char ity[48];
             uint32_t lid;
             uint32_t k;
-            (void)snprintf(bufname, sizeof(bufname), "%%ag_abip_%u",
+            (void)snprintf(bufname, sizeof(bufname), "%%lore_abip_%u",
                            (unsigned)j);
             for (k = 0; k < pi.neight; k++) {
                 (void)snprintf(anames[k], sizeof(anames[k]),
-                               "%%ag_a%u_%u", (unsigned)j, (unsigned)k);
+                               "%%lore_a%u_%u", (unsigned)j, (unsigned)k);
             }
             av[0] = anames[0];
             av[1] = pi.neight > 1u ? anames[1] : anames[0];
@@ -2385,7 +2385,7 @@ static bool emit_wrapper_call_body(LlvmCtx *ctx, LBuf *b, uint32_t fn_index,
             uint32_t lid;
             (void)llvm_param_type(ctx, param_types[j], ity, sizeof(ity));
             lid = tmp++;
-            lb_fmt(b, "  %%t%u = load %s, ptr %%ag_a%u, align 1\n",
+            lb_fmt(b, "  %%t%u = load %s, ptr %%lore_a%u, align 1\n",
                    (unsigned)lid, ity, (unsigned)j);
             (void)snprintf(vals[j], 32, "%%t%u", (unsigned)lid);
         }
@@ -2393,7 +2393,7 @@ static bool emit_wrapper_call_body(LlvmCtx *ctx, LBuf *b, uint32_t fn_index,
     if (ret_type == TID_VOID) {
         lb_str(b, "  call void @");
     } else {
-        lb_fmt(b, "  %%ag_res = call %s @", ret_int_ty);
+        lb_fmt(b, "  %%lore_res = call %s @", ret_int_ty);
     }
     emit_fn_symbol(b, mod, fn_index);
     lb_str(b, "(");
@@ -2406,17 +2406,17 @@ static bool emit_wrapper_call_body(LlvmCtx *ctx, LBuf *b, uint32_t fn_index,
     if (ret_type == TID_VOID) {
         lb_str(b, "  ret void\n");
     } else if (ret_info.kind == LLVM_ABI_DIRECT) {
-        lb_fmt(b, "  ret %s %%ag_res\n", ret_abi_ty);
+        lb_fmt(b, "  ret %s %%lore_res\n", ret_abi_ty);
     } else if (ret_info.kind == LLVM_ABI_SMALL) {
         char vals2[2][32];
         char retval[32];
-        lb_fmt(b, "  store %s %%ag_res, ptr %%ag_abir, align 1\n", ret_int_ty);
-        emit_abi_extract_small(&ret_info, b, &tmp, "%ag_abir", vals2);
+        lb_fmt(b, "  store %s %%lore_res, ptr %%lore_abir, align 1\n", ret_int_ty);
+        emit_abi_extract_small(&ret_info, b, &tmp, "%lore_abir", vals2);
         emit_abi_build_small_return(&ret_info, b, &tmp, vals2, retval,
                                     sizeof(retval));
         lb_fmt(b, "  ret %s %s\n", ret_abi_ty, retval);
     } else {
-        lb_fmt(b, "  store %s %%ag_res, ptr %%ag_sret, align 1\n",
+        lb_fmt(b, "  store %s %%lore_res, ptr %%lore_sret, align 1\n",
                ret_int_ty);
         lb_str(b, "  ret void\n");
     }
@@ -2445,7 +2445,7 @@ static bool emit_trampoline_extern_body(LlvmCtx *ctx, LBuf *b,
         (void)snprintf(attr, sizeof(attr), "sret(%s) align %u", agg,
                        (unsigned)ret_info.layout.align);
         if (!llvm_arg_push(&args, &an, &ac, "ptr", attr,
-                           "%ag_sret")) {
+                           "%lore_sret")) {
             *err = "out of memory emitting callback trampoline";
             return false;
         }
@@ -2462,7 +2462,7 @@ static bool emit_trampoline_extern_body(LlvmCtx *ctx, LBuf *b,
             char pty[48];
             char name[32];
             (void)llvm_param_type(ctx, pt, pty, sizeof(pty));
-            (void)snprintf(name, sizeof(name), "%%ag_a%u", (unsigned)j);
+            (void)snprintf(name, sizeof(name), "%%lore_a%u", (unsigned)j);
             if (!llvm_arg_push(&args, &an, &ac, pty, "", name)) {
                 free(args);
                 *err = "out of memory emitting callback trampoline";
@@ -2474,7 +2474,7 @@ static bool emit_trampoline_extern_body(LlvmCtx *ctx, LBuf *b,
             char name[32];
             for (k = 0; k < pi.neight; k++) {
                 abi_scalar_type_text(pi.cls[k], st, sizeof(st));
-                (void)snprintf(name, sizeof(name), "%%ag_a%u_%u",
+                (void)snprintf(name, sizeof(name), "%%lore_a%u_%u",
                                (unsigned)j, (unsigned)k);
                 if (!llvm_arg_push(&args, &an, &ac, st, "", name)) {
                     free(args);
@@ -2489,7 +2489,7 @@ static bool emit_trampoline_extern_body(LlvmCtx *ctx, LBuf *b,
             abi_aggregate_llvm_type(ctx, pt, agg, sizeof(agg));
             (void)snprintf(attr, sizeof(attr), "byval(%s) align %u", agg,
                            (unsigned)pi.layout.align);
-            (void)snprintf(name, sizeof(name), "%%ag_a%u", (unsigned)j);
+            (void)snprintf(name, sizeof(name), "%%lore_a%u", (unsigned)j);
             if (!llvm_arg_push(&args, &an, &ac, "ptr", attr, name)) {
                 free(args);
                 *err = "out of memory emitting callback trampoline";
@@ -2501,7 +2501,7 @@ static bool emit_trampoline_extern_body(LlvmCtx *ctx, LBuf *b,
         ret_info.kind == LLVM_ABI_MEMORY) {
         lb_str(b, "  call void @");
     } else {
-        lb_fmt(b, "  %%ag_res = call %s @", ret_abi_ty);
+        lb_fmt(b, "  %%lore_res = call %s @", ret_abi_ty);
     }
     lb_bytes(b, target->name, target->name_len);
     lb_str(b, "(");
@@ -2512,7 +2512,7 @@ static bool emit_trampoline_extern_body(LlvmCtx *ctx, LBuf *b,
         ret_info.kind == LLVM_ABI_MEMORY) {
         lb_str(b, "  ret void\n");
     } else {
-        lb_fmt(b, "  ret %s %%ag_res\n", ret_abi_ty);
+        lb_fmt(b, "  ret %s %%lore_res\n", ret_abi_ty);
     }
     return true;
 }
@@ -2553,10 +2553,10 @@ static bool emit_cb_trampolines(LlvmCtx *ctx, LBuf *b, const char **err) {
             *err = "invalid C ABI return type in callback trampoline";
             return false;
         }
-        lb_fmt(b, "define internal %s @ag_cb_trampoline_%u(", ret_abi_ty,
+        lb_fmt(b, "define internal %s @lore_cb_trampoline_%u(", ret_abi_ty,
                (unsigned)i);
         if (!emit_c_abi_param_list(ctx, b, target->local_types,
-                                   target->nparams, target->ret_type, "ag_a",
+                                   target->nparams, target->ret_type, "lore_a",
                                    true, err)) {
             free(used);
             return false;
@@ -2598,7 +2598,7 @@ static bool emit_export_wrappers(LlvmCtx *ctx, LBuf *b, const char **err) {
         lb_bytes(b, fn->name, fn->name_len);
         lb_str(b, "(");
         if (!emit_c_abi_param_list(ctx, b, fn->local_types, fn->nparams,
-                                   fn->ret_type, "ag_a", true, err)) {
+                                   fn->ret_type, "lore_a", true, err)) {
             return false;
         }
         lb_str(b, ") {\nentry:\n");
@@ -2687,7 +2687,7 @@ static void zero_literal(const char *ty, char *out, size_t cap) {
 
 static void slot_ptr(LlvmCtx *ctx, uint32_t slot, char *out, size_t cap) {
     uint32_t id = ctx->next_tmp++;
-    lb_fmt(ctx->body, "  %%t%u = getelementptr i8, ptr %%ag_s, i64 %llu\n",
+    lb_fmt(ctx->body, "  %%t%u = getelementptr i8, ptr %%lore_s, i64 %llu\n",
            (unsigned)id,
            (unsigned long long)((uint64_t)slot * (uint64_t)ctx->slot_size));
     (void)snprintf(out, cap, "%%t%u", (unsigned)id);
@@ -2725,7 +2725,7 @@ static void slot_store(LlvmCtx *ctx, uint32_t slot, TypeId ty,
 }
 
 static void local_ptr_name(uint32_t slot, char *out, size_t cap) {
-    (void)snprintf(out, cap, "%%ag_v%u", (unsigned)slot);
+    (void)snprintf(out, cap, "%%lore_v%u", (unsigned)slot);
 }
 
 static void emit_gep_offset(LlvmCtx *ctx, const char *base, uint64_t off,
@@ -2823,9 +2823,9 @@ static void extract_str(LlvmCtx *ctx, const char *val, char *pout,
                         size_t pcap, char *lout, size_t lcap) {
     uint32_t pid = ctx->next_tmp++;
     uint32_t lid = ctx->next_tmp++;
-    lb_fmt(ctx->body, "  %%t%u = extractvalue %%ag_str %s, 0\n",
+    lb_fmt(ctx->body, "  %%t%u = extractvalue %%lore_str %s, 0\n",
            (unsigned)pid, val);
-    lb_fmt(ctx->body, "  %%t%u = extractvalue %%ag_str %s, 1\n",
+    lb_fmt(ctx->body, "  %%t%u = extractvalue %%lore_str %s, 1\n",
            (unsigned)lid, val);
     (void)snprintf(pout, pcap, "%%t%u", (unsigned)pid);
     (void)snprintf(lout, lcap, "%%t%u", (unsigned)lid);
@@ -2835,9 +2835,9 @@ static void extract_slice(LlvmCtx *ctx, const char *val, char *pout,
                           size_t pcap, char *lout, size_t lcap) {
     uint32_t pid = ctx->next_tmp++;
     uint32_t lid = ctx->next_tmp++;
-    lb_fmt(ctx->body, "  %%t%u = extractvalue %%ag_slice %s, 0\n",
+    lb_fmt(ctx->body, "  %%t%u = extractvalue %%lore_slice %s, 0\n",
            (unsigned)pid, val);
-    lb_fmt(ctx->body, "  %%t%u = extractvalue %%ag_slice %s, 1\n",
+    lb_fmt(ctx->body, "  %%t%u = extractvalue %%lore_slice %s, 1\n",
            (unsigned)lid, val);
     (void)snprintf(pout, pcap, "%%t%u", (unsigned)pid);
     (void)snprintf(lout, lcap, "%%t%u", (unsigned)lid);
@@ -2848,10 +2848,10 @@ static void make_str(LlvmCtx *ctx, const char *p, const char *len,
     uint32_t a = ctx->next_tmp++;
     uint32_t b = ctx->next_tmp++;
     lb_fmt(ctx->body,
-           "  %%t%u = insertvalue %%ag_str zeroinitializer, ptr %s, 0\n",
+           "  %%t%u = insertvalue %%lore_str zeroinitializer, ptr %s, 0\n",
            (unsigned)a, p);
     lb_fmt(ctx->body,
-           "  %%t%u = insertvalue %%ag_str %%t%u, i32 %s, 1\n",
+           "  %%t%u = insertvalue %%lore_str %%t%u, i32 %s, 1\n",
            (unsigned)b, (unsigned)a, len);
     (void)snprintf(out, cap, "%%t%u", (unsigned)b);
 }
@@ -2962,20 +2962,20 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             }
             lb_str(out_body, "entry:\n");
             lb_fmt(out_body,
-                   "  %%ag_s = alloca [%u x [%u x i8]], align 8%s\n",
+                   "  %%lore_s = alloca [%u x [%u x i8]], align 8%s\n",
                    (unsigned)ctx->max_depth, (unsigned)ctx->slot_size, dsuf);
             lb_fmt(out_body,
-                   "  call void @llvm.memset.p0.i64(ptr %%ag_s, i8 0, i64 "
+                   "  call void @llvm.memset.p0.i64(ptr %%lore_s, i8 0, i64 "
                    "%llu, i1 false)%s\n",
                    (unsigned long long)total, dsuf);
             if (max_call_args > 0) {
                 lb_fmt(out_body,
-                       "  %%ag_args = alloca [%u x ptr], align 8%s\n",
+                       "  %%lore_args = alloca [%u x ptr], align 8%s\n",
                        (unsigned)max_call_args, dsuf);
             }
             if (max_call_ret > 0) {
                 lb_fmt(out_body,
-                       "  %%ag_ret = alloca [%u x i8], align 16%s\n",
+                       "  %%lore_ret = alloca [%u x i8], align 16%s\n",
                        (unsigned)max_call_ret, dsuf);
             }
             for (j = 0; j < fn->local_count; j++) {
@@ -2987,19 +2987,19 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                     tl.size = 8;
                     tl.align = 8;
                 }
-                lb_fmt(out_body, "  %%ag_v%u = alloca %s, align %u%s\n",
+                lb_fmt(out_body, "  %%lore_v%u = alloca %s, align %u%s\n",
                        (unsigned)j, ty, (unsigned)tl.align, dsuf);
                 if (j >= fn->nparams) {
                     char zl[32];
                     zero_literal(ty, zl, sizeof(zl));
                     lb_fmt(out_body,
-                           "  store %s %s, ptr %%ag_v%u, align 1%s\n", ty,
+                           "  store %s %s, ptr %%lore_v%u, align 1%s\n", ty,
                            zl, (unsigned)j, dsuf);
                 } else {
                     char pt[48];
                     (void)llvm_param_type(ctx, lt, pt, sizeof(pt));
                     lb_fmt(out_body,
-                           "  store %s %%ag_l%u, ptr %%ag_v%u, align 1%s\n",
+                           "  store %s %%lore_l%u, ptr %%lore_v%u, align 1%s\n",
                            pt, (unsigned)j, (unsigned)j, dsuf);
                 }
             }
@@ -3008,8 +3008,8 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             lb_fmt(out_body, "  %%si64 = alloca i64, align 8%s\n", dsuf);
             if (ctx->fn_track_frames) {
                 lb_fmt(out_body,
-                       "  call void @ag_frame_enter(ptr @ag_fnname_%u, i32 %u, "
-                       "ptr @ag_srcpath)%s\n",
+                       "  call void @lore_frame_enter(ptr @lore_fnname_%u, i32 %u, "
+                       "ptr @lore_srcpath)%s\n",
                        (unsigned)fi, (unsigned)fn->name_len, dsuf);
             }
             lb_fmt(out_body, "  br label %%L0%s\n", dsuf);
@@ -3042,7 +3042,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
         }
         if (ctx->fn_track_frames && ins.line != 0u &&
             instr_may_trap(&ins)) {
-            lb_fmt(&body, "  call void @ag_set_loc(i32 %u, i32 %u)\n",
+            lb_fmt(&body, "  call void @lore_set_loc(i32 %u, i32 %u)\n",
                    (unsigned)ins.line, (unsigned)ins.col);
         }
         d = an.depth[pc];
@@ -3109,7 +3109,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             uint32_t id;
             slot_load(ctx, (uint32_t)(d - 1), TID_I32, a, sizeof(a));
             id = ctx->next_tmp++;
-            lb_fmt(&body, "  %%t%u = call i32 @ag_chk_shift8(i32 %s)\n",
+            lb_fmt(&body, "  %%t%u = call i32 @lore_chk_shift8(i32 %s)\n",
                    (unsigned)id, a);
             (void)snprintf(r, sizeof(r), "%%t%u", (unsigned)id);
             slot_store(ctx, (uint32_t)(d - 1), TID_I32, r);
@@ -3124,7 +3124,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             slot_load(ctx, (uint32_t)(d - 1), TID_I32, b, sizeof(b));
             id = ctx->next_tmp++;
             lb_fmt(&body,
-                   "  %%t%u = call i32 @ag_chk_mod_i8(i32 %s, i32 %s)\n",
+                   "  %%t%u = call i32 @lore_chk_mod_i8(i32 %s, i32 %s)\n",
                    (unsigned)id, a, b);
             (void)snprintf(r, sizeof(r), "%%t%u", (unsigned)id);
             slot_store(ctx, (uint32_t)(d - 2), TID_I32, r);
@@ -3134,11 +3134,11 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             const BcString *s = &mod->strings[ins.operand];
             uint32_t id = ctx->next_tmp;
             lb_fmt(&body,
-                   "  %%t%u = insertvalue %%ag_str zeroinitializer, ptr "
-                   "@ag_strtab_%u, 0\n",
+                   "  %%t%u = insertvalue %%lore_str zeroinitializer, ptr "
+                   "@lore_strtab_%u, 0\n",
                    (unsigned)id, (unsigned)ins.operand);
             lb_fmt(&body,
-                   "  %%t%u = insertvalue %%ag_str %%t%u, i32 %u, 1\n",
+                   "  %%t%u = insertvalue %%lore_str %%t%u, i32 %u, 1\n",
                    (unsigned)(id + 1u), (unsigned)id,
                    (unsigned)s->len);
             ctx->next_tmp += 2u;
@@ -3180,7 +3180,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             if ((g->flags & BC_GLOBAL_TLS) != 0) {
                 uint32_t id = ctx->next_tmp++;
                 lb_fmt(&body,
-                       "  %%t%u = load %s, ptr @ag_g_%u, align %u\n",
+                       "  %%t%u = load %s, ptr @lore_g_%u, align %u\n",
                        (unsigned)id, ty, (unsigned)ins.operand,
                        (unsigned)ctx->layouts[g->type].align);
                 (void)snprintf(out, sizeof(out), "%%t%u", (unsigned)id);
@@ -3189,20 +3189,20 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                     uint32_t id = ctx->next_tmp++;
                     lb_fmt(&body,
                            "  %%t%u = call float @rt_atomic_load_f32(ptr "
-                           "@ag_g_%u)\n",
+                           "@lore_g_%u)\n",
                            (unsigned)id, (unsigned)ins.operand);
                     (void)snprintf(out, sizeof(out), "%%t%u", (unsigned)id);
                 } else if (gk == TY_F64) {
                     uint32_t id = ctx->next_tmp++;
                     lb_fmt(&body,
                            "  %%t%u = call double @rt_atomic_load_f64(ptr "
-                           "@ag_g_%u)\n",
+                           "@lore_g_%u)\n",
                            (unsigned)id, (unsigned)ins.operand);
                     (void)snprintf(out, sizeof(out), "%%t%u", (unsigned)id);
                 } else {
                     uint32_t id = ctx->next_tmp++;
                     lb_fmt(&body,
-                           "  %%t%u = load atomic %s, ptr @ag_g_%u seq_cst, "
+                           "  %%t%u = load atomic %s, ptr @lore_g_%u seq_cst, "
                            "align %u\n",
                            (unsigned)id, ty, (unsigned)ins.operand,
                            (unsigned)ctx->layouts[g->type].align);
@@ -3211,7 +3211,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             } else {
                 uint32_t id = ctx->next_tmp++;
                 lb_str(&body, "  call void @rt_global_lock()\n");
-                lb_fmt(&body, "  %%t%u = load %s, ptr @ag_g_%u, align 1\n",
+                lb_fmt(&body, "  %%t%u = load %s, ptr @lore_g_%u, align 1\n",
                        (unsigned)id, ty, (unsigned)ins.operand);
                 lb_str(&body, "  call void @rt_global_unlock()\n");
                 (void)snprintf(out, sizeof(out), "%%t%u", (unsigned)id);
@@ -3228,30 +3228,30 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             slot_load(ctx, (uint32_t)(d - 1), g->type, val, sizeof(val));
             if ((g->flags & BC_GLOBAL_TLS) != 0) {
                 lb_fmt(&body,
-                       "  store %s %s, ptr @ag_g_%u, align %u\n", ty, val,
+                       "  store %s %s, ptr @lore_g_%u, align %u\n", ty, val,
                        (unsigned)ins.operand,
                        (unsigned)ctx->layouts[g->type].align);
             } else if ((g->flags & BC_GLOBAL_ATOMIC) != 0) {
                 if (gk == TY_F32) {
                     lb_fmt(&body,
-                           "  call void @rt_atomic_store_f32(ptr @ag_g_%u, "
+                           "  call void @rt_atomic_store_f32(ptr @lore_g_%u, "
                            "float %s)\n",
                            (unsigned)ins.operand, val);
                 } else if (gk == TY_F64) {
                     lb_fmt(&body,
-                           "  call void @rt_atomic_store_f64(ptr @ag_g_%u, "
+                           "  call void @rt_atomic_store_f64(ptr @lore_g_%u, "
                            "double %s)\n",
                            (unsigned)ins.operand, val);
                 } else {
                     lb_fmt(&body,
-                           "  store atomic %s %s, ptr @ag_g_%u seq_cst, "
+                           "  store atomic %s %s, ptr @lore_g_%u seq_cst, "
                            "align %u\n",
                            ty, val, (unsigned)ins.operand,
                            (unsigned)ctx->layouts[g->type].align);
                 }
             } else {
                 lb_str(&body, "  call void @rt_global_lock()\n");
-                lb_fmt(&body, "  store %s %s, ptr @ag_g_%u, align 1\n", ty,
+                lb_fmt(&body, "  store %s %s, ptr @lore_g_%u, align 1\n", ty,
                        val, (unsigned)ins.operand);
                 lb_str(&body, "  call void @rt_global_unlock()\n");
             }
@@ -3266,7 +3266,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 *err = "missing global reference type";
                 goto fail;
             }
-            (void)snprintf(gp, sizeof(gp), "@ag_g_%u",
+            (void)snprintf(gp, sizeof(gp), "@lore_g_%u",
                            (unsigned)ins.operand);
             slot_store(ctx, (uint32_t)d, ref_ty, gp);
             break;
@@ -3280,7 +3280,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             if ((ins.operand & BC_OPF_NOCHECK) != 0) {
                 lb_fmt(&body, "  %%t%u = sub i32 0, %s\n", (unsigned)id, a);
             } else {
-                lb_fmt(&body, "  %%t%u = call i32 @ag_chk_neg_i32(i32 %s)\n",
+                lb_fmt(&body, "  %%t%u = call i32 @lore_chk_neg_i32(i32 %s)\n",
                        (unsigned)id, a);
             }
             (void)snprintf(r, sizeof(r), "%%t%u", (unsigned)id);
@@ -3296,7 +3296,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             if ((ins.operand & BC_OPF_NOCHECK) != 0) {
                 lb_fmt(&body, "  %%t%u = sub i64 0, %s\n", (unsigned)id, a);
             } else {
-                lb_fmt(&body, "  %%t%u = call i64 @ag_chk_neg_i64(i64 %s)\n",
+                lb_fmt(&body, "  %%t%u = call i64 @lore_chk_neg_i64(i64 %s)\n",
                        (unsigned)id, a);
             }
             (void)snprintf(r, sizeof(r), "%%t%u", (unsigned)id);
@@ -3389,9 +3389,9 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             break;
         }
         case BC_ADD_F32: case BC_SUB_F32: case BC_MUL_F32: case BC_DIV_F32: {
-            const char *h = op == BC_ADD_F32 ? "ag_fadd_f32"
-                          : op == BC_SUB_F32 ? "ag_fsub_f32"
-                          : op == BC_MUL_F32 ? "ag_fmul_f32" : "ag_fdiv_f32";
+            const char *h = op == BC_ADD_F32 ? "lore_fadd_f32"
+                          : op == BC_SUB_F32 ? "lore_fsub_f32"
+                          : op == BC_MUL_F32 ? "lore_fmul_f32" : "lore_fdiv_f32";
             char a[32];
             char b[32];
             char r[32];
@@ -3406,9 +3406,9 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             break;
         }
         case BC_ADD_F64: case BC_SUB_F64: case BC_MUL_F64: case BC_DIV_F64: {
-            const char *h = op == BC_ADD_F64 ? "ag_fadd_f64"
-                          : op == BC_SUB_F64 ? "ag_fsub_f64"
-                          : op == BC_MUL_F64 ? "ag_fmul_f64" : "ag_fdiv_f64";
+            const char *h = op == BC_ADD_F64 ? "lore_fadd_f64"
+                          : op == BC_SUB_F64 ? "lore_fsub_f64"
+                          : op == BC_MUL_F64 ? "lore_fmul_f64" : "lore_fdiv_f64";
             char a[32];
             char b[32];
             char r[32];
@@ -3528,20 +3528,20 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 const char *opname = NULL;
                 (void)opname;
                 switch (op) {
-                case BC_ADD_I32: helper = "ag_chk_add_i32"; break;
-                case BC_SUB_I32: helper = "ag_chk_sub_i32"; break;
-                case BC_MUL_I32: helper = "ag_chk_mul_i32"; break;
-                case BC_DIV_I32: helper = "ag_chk_div_i32"; break;
-                case BC_MOD_I32: helper = "ag_chk_mod_i32"; break;
-                case BC_ADD_I64: helper = "ag_chk_add_i64"; break;
-                case BC_SUB_I64: helper = "ag_chk_sub_i64"; break;
-                case BC_MUL_I64: helper = "ag_chk_mul_i64"; break;
-                case BC_DIV_I64: helper = "ag_chk_div_i64"; break;
-                case BC_MOD_I64: helper = "ag_chk_mod_i64"; break;
-                case BC_DIV_U32: helper = "ag_chk_div_u32"; break;
-                case BC_MOD_U32: helper = "ag_chk_mod_u32"; break;
-                case BC_DIV_U64: helper = "ag_chk_div_u64"; break;
-                case BC_MOD_U64: helper = "ag_chk_mod_u64"; break;
+                case BC_ADD_I32: helper = "lore_chk_add_i32"; break;
+                case BC_SUB_I32: helper = "lore_chk_sub_i32"; break;
+                case BC_MUL_I32: helper = "lore_chk_mul_i32"; break;
+                case BC_DIV_I32: helper = "lore_chk_div_i32"; break;
+                case BC_MOD_I32: helper = "lore_chk_mod_i32"; break;
+                case BC_ADD_I64: helper = "lore_chk_add_i64"; break;
+                case BC_SUB_I64: helper = "lore_chk_sub_i64"; break;
+                case BC_MUL_I64: helper = "lore_chk_mul_i64"; break;
+                case BC_DIV_I64: helper = "lore_chk_div_i64"; break;
+                case BC_MOD_I64: helper = "lore_chk_mod_i64"; break;
+                case BC_DIV_U32: helper = "lore_chk_div_u32"; break;
+                case BC_MOD_U32: helper = "lore_chk_mod_u32"; break;
+                case BC_DIV_U64: helper = "lore_chk_div_u64"; break;
+                case BC_MOD_U64: helper = "lore_chk_mod_u64"; break;
                 default: break;
                 }
                 slot_load(ctx, (uint32_t)(d - 2), bt, a, sizeof(a));
@@ -3628,14 +3628,14 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             (void)binary_type(op, &bt, &is_cmp);
             ty = (bt == TID_I32 || bt == TID_U32) ? "i32" : "i64";
             switch (op) {
-            case BC_SHL_I32: h = "ag_shl_i32"; break;
-            case BC_SHL_I64: h = "ag_shl_i64"; break;
-            case BC_SHL_U32: h = "ag_shl_u32"; break;
-            case BC_SHL_U64: h = "ag_shl_u64"; break;
-            case BC_SHR_I32: h = "ag_shr_i32"; break;
-            case BC_SHR_I64: h = "ag_shr_i64"; break;
-            case BC_SHR_U32: h = "ag_shr_u32"; break;
-            default: h = "ag_shr_u64"; break;
+            case BC_SHL_I32: h = "lore_shl_i32"; break;
+            case BC_SHL_I64: h = "lore_shl_i64"; break;
+            case BC_SHL_U32: h = "lore_shl_u32"; break;
+            case BC_SHL_U64: h = "lore_shl_u64"; break;
+            case BC_SHR_I32: h = "lore_shr_i32"; break;
+            case BC_SHR_I64: h = "lore_shr_i64"; break;
+            case BC_SHR_U32: h = "lore_shr_u32"; break;
+            default: h = "lore_shr_u64"; break;
             }
             slot_load(ctx, (uint32_t)(d - 2), bt, a, sizeof(a));
             slot_load(ctx, (uint32_t)(d - 1), bt, b, sizeof(b));
@@ -3746,7 +3746,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 *err = "invalid function reference in LLVM backend";
                 goto fail;
             }
-            (void)snprintf(sym, sizeof(sym), "@ag_cb_trampoline_%u",
+            (void)snprintf(sym, sizeof(sym), "@lore_cb_trampoline_%u",
                            (unsigned)ins.operand);
             slot_store(ctx, (uint32_t)d, ft, sym);
             break;
@@ -3772,7 +3772,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             cid = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = icmp eq ptr %s, null\n", (unsigned)cid,
                    fnp);
-            lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 15)\n",
+            lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 15)\n",
                    (unsigned)cid);
             if (!emit_c_abi_call_in_body(ctx, &body, ftd->field_types,
                                          nargs, ftd->base, fnp, base + 1u,
@@ -3822,16 +3822,16 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 }
             }
             (void)snprintf(invoke_sym, sizeof(invoke_sym),
-                           "@ag_invoke_%u", (unsigned)target);
+                           "@lore_invoke_%u", (unsigned)target);
             {
                 uint32_t a = ctx->next_tmp++;
                 uint32_t b = ctx->next_tmp++;
                 lb_fmt(&body,
-                       "  %%t%u = insertvalue %%ag_fn zeroinitializer, ptr %s, "
+                       "  %%t%u = insertvalue %%lore_fn zeroinitializer, ptr %s, "
                        "0\n",
                        (unsigned)a, invoke_sym);
                 lb_fmt(&body,
-                       "  %%t%u = insertvalue %%ag_fn %%t%u, ptr %s, 1\n",
+                       "  %%t%u = insertvalue %%lore_fn %%t%u, ptr %s, 1\n",
                        (unsigned)b, (unsigned)a, env);
                 (void)snprintf(scratch, sizeof(scratch), "%%t%u",
                                (unsigned)b);
@@ -3864,9 +3864,9 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             {
                 uint32_t iid = ctx->next_tmp++;
                 uint32_t eid = ctx->next_tmp++;
-                lb_fmt(&body, "  %%t%u = extractvalue %%ag_fn %s, 0\n",
+                lb_fmt(&body, "  %%t%u = extractvalue %%lore_fn %s, 0\n",
                        (unsigned)iid, fnval);
-                lb_fmt(&body, "  %%t%u = extractvalue %%ag_fn %s, 1\n",
+                lb_fmt(&body, "  %%t%u = extractvalue %%lore_fn %s, 1\n",
                        (unsigned)eid, fnval);
                 (void)snprintf(invoke, sizeof(invoke), "%%t%u",
                                (unsigned)iid);
@@ -3875,13 +3875,13 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             if (np == 0) {
                 (void)snprintf(argsptr, sizeof(argsptr), "null");
             } else {
-                (void)snprintf(argsptr, sizeof(argsptr), "%%ag_args");
+                (void)snprintf(argsptr, sizeof(argsptr), "%%lore_args");
                 for (j = 0; j < np; j++) {
                     char addr[32];
                     uint32_t gid = ctx->next_tmp++;
                     slot_ptr(ctx, base + j, addr, sizeof(addr));
                     lb_fmt(&body,
-                           "  %%t%u = getelementptr i8, ptr %%ag_args, i64 "
+                           "  %%t%u = getelementptr i8, ptr %%lore_args, i64 "
                            "%llu\n",
                            (unsigned)gid, (unsigned long long)j * 8u);
                     lb_fmt(&body,
@@ -3892,7 +3892,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             if (ftd->base == TID_VOID) {
                 (void)snprintf(retptr, sizeof(retptr), "null");
             } else {
-                (void)snprintf(retptr, sizeof(retptr), "%%ag_ret");
+                (void)snprintf(retptr, sizeof(retptr), "%%lore_ret");
             }
             lb_fmt(&body,
                    "  call void %s(ptr %s, ptr %s, ptr %s)\n", invoke, env,
@@ -3901,7 +3901,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 char rt[48];
                 char rv[32];
                 (void)llvm_value_type(ctx, ftd->base, rt, sizeof(rt));
-                load_at(ctx, "%ag_ret", rt, rv, sizeof(rv));
+                load_at(ctx, "%lore_ret", rt, rv, sizeof(rv));
                 slot_store(ctx, base, ftd->base, rv);
             }
             break;
@@ -4021,7 +4021,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             }
             case BI_EPRINT_NL:
                 lb_str(&body,
-                       "  call i8 @rt_write_stderr(ptr @ag_nl, i64 1)\n");
+                       "  call i8 @rt_write_stderr(ptr @lore_nl, i64 1)\n");
                 break;
             case BI_CHAN_CREATE: {
                 char cap[32];
@@ -4408,7 +4408,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 a6 = ctx->next_tmp++;
                 lb_fmt(&body, "  %%t%u = or i1 %%t%u, %%t%u\n", (unsigned)a6,
                        (unsigned)a5, (unsigned)a4);
-                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 12)\n",
+                lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 12)\n",
                        (unsigned)a6);
                 a7 = ctx->next_tmp++;
                 lb_fmt(&body, "  %%t%u = getelementptr i8, ptr %s, i64 %s\n",
@@ -4499,7 +4499,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 slot_load(ctx, base, TID_BOOL, b, sizeof(b));
                 lb_fmt(&body, "  %%t%u = icmp eq i8 %s, 0\n",
                        (unsigned)id, b);
-                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 12)\n",
+                lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 12)\n",
                        (unsigned)id);
                 break;
             }
@@ -4569,7 +4569,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 load_at(ctx, "%sp", "ptr", outp, sizeof(outp));
                 load_at(ctx, "%si32", "i32", outn, sizeof(outn));
                 make_str(ctx, outp, outn, sv, sizeof(sv));
-                store_at(ctx, dst, "%ag_str", sv);
+                store_at(ctx, dst, "%lore_str", sv);
                 lb_fmt(&body, "  br label %%I%u_fsdone\n", (unsigned)pc);
                 lb_fmt(&body, "I%u_fsdone:\n", (unsigned)pc);
                 (void)snprintf(scratch, sizeof(scratch), "%%t%u",
@@ -5315,7 +5315,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                        bad2);
                 (void)snprintf(bad, sizeof(bad), "%%t%u", (unsigned)id);
                 lb_fmt(&body,
-                       "  call void @ag_trap_if(i1 %s, i32 11)\n", bad);
+                       "  call void @lore_trap_if(i1 %s, i32 11)\n", bad);
             }
             slot_ptr(ctx, (uint32_t)(d - 2), sp, sizeof(sp));
             id = ctx->next_tmp++;
@@ -5376,7 +5376,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             lb_fmt(&body, "  %%t%u = or i1 %s, %s\n", (unsigned)id, bad4,
                    bad3);
             (void)snprintf(bad, sizeof(bad), "%%t%u", (unsigned)id);
-            lb_fmt(&body, "  call void @ag_trap_if(i1 %s, i32 12)\n", bad);
+            lb_fmt(&body, "  call void @lore_trap_if(i1 %s, i32 12)\n", bad);
             id = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = getelementptr i8, ptr %s, i64 %s\n",
                    (unsigned)id, p, idx);
@@ -5483,7 +5483,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 lb_fmt(&body, "  %%t%u = or i1 %s, %s\n", (unsigned)id, bad1,
                        bad2);
                 (void)snprintf(bad, sizeof(bad), "%%t%u", (unsigned)id);
-                lb_fmt(&body, "  call void @ag_trap_if(i1 %s, i32 11)\n", bad);
+                lb_fmt(&body, "  call void @lore_trap_if(i1 %s, i32 11)\n", bad);
             }
             local_ptr_name((uint32_t)ins.imm, lp, sizeof(lp));
             id = ctx->next_tmp++;
@@ -5542,22 +5542,22 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             id = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = icmp eq ptr %s, null\n", (unsigned)id,
                    buf);
-            lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 0)\n",
+            lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 0)\n",
                    (unsigned)id);
             if (ins.op == (uint8_t)BC_SLOT_LOAD_LEN) {
                 id = ctx->next_tmp++;
                 lb_fmt(&body, "  %%t%u = icmp sle i64 %s, 0\n",
                        (unsigned)id, len);
-                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 11)\n",
+                lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 11)\n",
                        (unsigned)id);
                 id = ctx->next_tmp++;
                 lb_fmt(&body, "  %%t%u = icmp uge i64 %s, %s\n",
                        (unsigned)id, idx, len);
-                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 11)\n",
+                lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 11)\n",
                        (unsigned)id);
             }
             lb_fmt(&body,
-                   "  call void @ag_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
+                   "  call void @lore_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
                    buf);
             load_at(ctx, "%sp", "ptr", slots, sizeof(slots));
             id = ctx->next_tmp++;
@@ -5595,22 +5595,22 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             id = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = icmp eq ptr %s, null\n", (unsigned)id,
                    buf);
-            lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 0)\n",
+            lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 0)\n",
                    (unsigned)id);
             if (ins.op == (uint8_t)BC_SLOT_REF_LEN) {
                 id = ctx->next_tmp++;
                 lb_fmt(&body, "  %%t%u = icmp sle i64 %s, 0\n",
                        (unsigned)id, len);
-                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 11)\n",
+                lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 11)\n",
                        (unsigned)id);
                 id = ctx->next_tmp++;
                 lb_fmt(&body, "  %%t%u = icmp uge i64 %s, %s\n",
                        (unsigned)id, idx, len);
-                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 11)\n",
+                lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 11)\n",
                        (unsigned)id);
             }
             lb_fmt(&body,
-                   "  call void @ag_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
+                   "  call void @lore_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
                    buf);
             load_at(ctx, "%sp", "ptr", slots, sizeof(slots));
             id = ctx->next_tmp++;
@@ -5650,22 +5650,22 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             id = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = icmp eq ptr %s, null\n", (unsigned)id,
                    buf);
-            lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 0)\n",
+            lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 0)\n",
                    (unsigned)id);
             if (ins.op == (uint8_t)BC_SLOT_REPLACE_LEN) {
                 id = ctx->next_tmp++;
                 lb_fmt(&body, "  %%t%u = icmp sle i64 %s, 0\n",
                        (unsigned)id, len);
-                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 11)\n",
+                lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 11)\n",
                        (unsigned)id);
                 id = ctx->next_tmp++;
                 lb_fmt(&body, "  %%t%u = icmp uge i64 %s, %s\n",
                        (unsigned)id, idx, len);
-                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 11)\n",
+                lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 11)\n",
                        (unsigned)id);
             }
             lb_fmt(&body,
-                   "  call void @ag_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
+                   "  call void @lore_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
                    buf);
             load_at(ctx, "%sp", "ptr", slots, sizeof(slots));
             id = ctx->next_tmp++;
@@ -5712,14 +5712,14 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             slot_load_raw(ctx, (uint32_t)(d - 2), "ptr", buf, sizeof(buf));
             slot_load(ctx, (uint32_t)(d - 1), TID_I64, idx, sizeof(idx));
             lb_fmt(&body,
-                   "  call void @ag_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
+                   "  call void @lore_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
                    buf);
             load_at(ctx, "%sp", "ptr", slots, sizeof(slots));
             load_at(ctx, "%si64", "i64", cap, sizeof(cap));
             id = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = icmp uge i64 %s, %s\n", (unsigned)id,
                    idx, cap);
-            lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 11)\n",
+            lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 11)\n",
                    (unsigned)id);
             id = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = mul i64 %s, %u\n", (unsigned)id, idx,
@@ -5763,7 +5763,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             lb_fmt(&body, "  %%t%u = or i1 %s, %s\n", (unsigned)id, bad1,
                    bad2);
             (void)snprintf(bad, sizeof(bad), "%%t%u", (unsigned)id);
-            lb_fmt(&body, "  call void @ag_trap_if(i1 %s, i32 11)\n", bad);
+            lb_fmt(&body, "  call void @lore_trap_if(i1 %s, i32 11)\n", bad);
             id = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = mul i64 %s, %u\n", (unsigned)id, idx,
                    (unsigned)el.size);
@@ -5839,7 +5839,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             slot_load(ctx, base + 1u, TID_I64, idx, sizeof(idx));
             slot_load(ctx, base + 2u, TID_I64, cnt, sizeof(cnt));
             lb_fmt(&body,
-                   "  call void @ag_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
+                   "  call void @lore_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
                    buf);
             load_at(ctx, "%sp", "ptr", slots, sizeof(slots));
             load_at(ctx, "%si64", "i64", cap, sizeof(cap));
@@ -5914,7 +5914,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             slot_load(ctx, base + 1u, TID_I64, idx, sizeof(idx));
             slot_load(ctx, base + 2u, TID_I64, len, sizeof(len));
             lb_fmt(&body,
-                   "  call void @ag_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
+                   "  call void @lore_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
                    buf);
             load_at(ctx, "%sp", "ptr", slots, sizeof(slots));
             load_at(ctx, "%si64", "i64", cap, sizeof(cap));
@@ -6010,12 +6010,12 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             local_ptr_name((uint32_t)ins.imm, lp, sizeof(lp));
             a = ctx->next_tmp++;
             lb_fmt(&body,
-                   "  %%t%u = insertvalue %%ag_slice zeroinitializer, ptr %s, "
+                   "  %%t%u = insertvalue %%lore_slice zeroinitializer, ptr %s, "
                    "0\n",
                    (unsigned)a, lp);
             b = ctx->next_tmp++;
             lb_fmt(&body,
-                   "  %%t%u = insertvalue %%ag_slice %%t%u, i64 %u, 1\n",
+                   "  %%t%u = insertvalue %%lore_slice %%t%u, i64 %u, 1\n",
                    (unsigned)b, (unsigned)a, (unsigned)n);
             c = b;
             (void)id0; (void)id1;
@@ -6060,11 +6060,11 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             }
             v = ctx->next_tmp++;
             lb_fmt(&body,
-                   "  %%t%u = insertvalue %%ag_slice zeroinitializer, ptr %s, "
+                   "  %%t%u = insertvalue %%lore_slice zeroinitializer, ptr %s, "
                    "0\n",
                    (unsigned)v, p);
             lb_fmt(&body,
-                   "  %%t%u = insertvalue %%ag_slice %%t%u, i64 %u, 1\n",
+                   "  %%t%u = insertvalue %%lore_slice %%t%u, i64 %u, 1\n",
                    (unsigned)(v + 1u), (unsigned)v, (unsigned)count);
             ctx->next_tmp++;
             (void)id0; (void)id1;
@@ -6118,7 +6118,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             lb_fmt(&body, "  %%t%u = or i1 %s, %s\n", (unsigned)id, bad4,
                    bad3);
             (void)snprintf(bad, sizeof(bad), "%%t%u", (unsigned)id);
-            lb_fmt(&body, "  call void @ag_trap_if(i1 %s, i32 11)\n", bad);
+            lb_fmt(&body, "  call void @lore_trap_if(i1 %s, i32 11)\n", bad);
             id = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = mul i64 %s, %u\n", (unsigned)id, idx,
                    (unsigned)tl.size);
@@ -6181,7 +6181,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             lb_fmt(&body, "  %%t%u = or i1 %s, %s\n", (unsigned)id, bad4,
                    bad3);
             (void)snprintf(bad, sizeof(bad), "%%t%u", (unsigned)id);
-            lb_fmt(&body, "  call void @ag_trap_if(i1 %s, i32 11)\n", bad);
+            lb_fmt(&body, "  call void @lore_trap_if(i1 %s, i32 11)\n", bad);
             id = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = mul i64 %s, %u\n", (unsigned)id, idx,
                    (unsigned)tl.size);
@@ -6284,7 +6284,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             lb_fmt(&body, "  %%t%u = or i1 %s, %s\n", (unsigned)id, bad4,
                    bad3);
             (void)snprintf(bad, sizeof(bad), "%%t%u", (unsigned)id);
-            lb_fmt(&body, "  call void @ag_trap_if(i1 %s, i32 11)\n", bad);
+            lb_fmt(&body, "  call void @lore_trap_if(i1 %s, i32 11)\n", bad);
             id = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = mul i64 %s, %u\n", (unsigned)id, idx,
                    (unsigned)tl.size);
@@ -6348,7 +6348,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             lb_fmt(&body, "  %%t%u = or i1 %s, %s\n", (unsigned)id, bad4,
                    bad3);
             (void)snprintf(bad, sizeof(bad), "%%t%u", (unsigned)id);
-            lb_fmt(&body, "  call void @ag_trap_if(i1 %s, i32 11)\n", bad);
+            lb_fmt(&body, "  call void @lore_trap_if(i1 %s, i32 11)\n", bad);
             id = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = icmp eq ptr %s, null\n", (unsigned)id, p);
             (void)snprintf(pnull, sizeof(pnull), "%%t%u", (unsigned)id);
@@ -6377,12 +6377,12 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             (void)snprintf(newn, sizeof(newn), "%%t%u", (unsigned)id);
             id = ctx->next_tmp++;
             lb_fmt(&body,
-                   "  %%t%u = insertvalue %%ag_slice zeroinitializer, ptr %s, "
+                   "  %%t%u = insertvalue %%lore_slice zeroinitializer, ptr %s, "
                    "0\n",
                    (unsigned)id, newp);
             id = ctx->next_tmp++;
             lb_fmt(&body,
-                   "  %%t%u = insertvalue %%ag_slice %%t%u, i64 %s, 1\n",
+                   "  %%t%u = insertvalue %%lore_slice %%t%u, i64 %s, 1\n",
                    (unsigned)id, (unsigned)(id - 1u), newn);
             (void)snprintf(outv, sizeof(outv), "%%t%u", (unsigned)id);
             slot_store(ctx, (uint32_t)(d - 3), st, outv);
@@ -6456,9 +6456,9 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             lb_fmt(&body, "  %%t%u = or i1 %s, %s\n", (unsigned)id, bad4,
                    bad3);
             (void)snprintf(bad, sizeof(bad), "%%t%u", (unsigned)id);
-            lb_fmt(&body, "  call void @ag_trap_if(i1 %s, i32 11)\n", bad);
+            lb_fmt(&body, "  call void @lore_trap_if(i1 %s, i32 11)\n", bad);
             lb_fmt(&body,
-                   "  call void @ag_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
+                   "  call void @lore_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
                    buf);
             load_at(ctx, "%sp", "ptr", slots, sizeof(slots));
             id = ctx->next_tmp++;
@@ -6490,12 +6490,12 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             (void)snprintf(newn, sizeof(newn), "%%t%u", (unsigned)id);
             id = ctx->next_tmp++;
             lb_fmt(&body,
-                   "  %%t%u = insertvalue %%ag_slice zeroinitializer, ptr %s, 0\n",
+                   "  %%t%u = insertvalue %%lore_slice zeroinitializer, ptr %s, 0\n",
                    (unsigned)id, newp);
             (void)snprintf(inset, sizeof(inset), "%%t%u", (unsigned)id);
             id = ctx->next_tmp++;
             lb_fmt(&body,
-                   "  %%t%u = insertvalue %%ag_slice %s, i64 %s, 1\n",
+                   "  %%t%u = insertvalue %%lore_slice %s, i64 %s, 1\n",
                    (unsigned)id, inset, newn);
             (void)snprintf(outv, sizeof(outv), "%%t%u", (unsigned)id);
             slot_store(ctx, base, st, outv);
@@ -6505,7 +6505,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             char sv[32];
             char p[32];
             char n[32];
-            slot_load_raw(ctx, (uint32_t)(d - 1), "%ag_slice", sv,
+            slot_load_raw(ctx, (uint32_t)(d - 1), "%lore_slice", sv,
                           sizeof(sv));
             extract_slice(ctx, sv, p, sizeof(p), n, sizeof(n));
             slot_store(ctx, (uint32_t)(d - 1), TID_I64, n);
@@ -6539,7 +6539,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 lb_fmt(&body,
                        "  %%t%u = icmp eq i64 %s, -9223372036854775808\n",
                        (unsigned)bad, n);
-                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 3)\n",
+                lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 3)\n",
                        (unsigned)bad);
                 lb_fmt(&body, "  %%t%u = sub i64 0, %s\n", (unsigned)id, n);
                 (void)snprintf(neff, sizeof(neff), "%%t%u", (unsigned)id);
@@ -6628,14 +6628,14 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                         lb_fmt(&body, "  %%t%u = or i1 %%t%u, %%t%u\n",
                                (unsigned)bad, (unsigned)lo, (unsigned)hi);
                         lb_fmt(&body,
-                               "  call void @ag_trap_if(i1 %%t%u, i32 3)\n",
+                               "  call void @lore_trap_if(i1 %%t%u, i32 3)\n",
                                (unsigned)bad);
                     } else {
                         uint32_t bad = ctx->next_tmp++;
                         lb_fmt(&body, "  %%t%u = icmp ugt i64 %s, 127\n",
                                (unsigned)bad, rawv);
                         lb_fmt(&body,
-                               "  call void @ag_trap_if(i1 %%t%u, i32 3)\n",
+                               "  call void @lore_trap_if(i1 %%t%u, i32 3)\n",
                                (unsigned)bad);
                     }
                 } else {
@@ -6650,14 +6650,14 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                         lb_fmt(&body, "  %%t%u = or i1 %%t%u, %%t%u\n",
                                (unsigned)bad, (unsigned)lo, (unsigned)hi);
                         lb_fmt(&body,
-                               "  call void @ag_trap_if(i1 %%t%u, i32 3)\n",
+                               "  call void @lore_trap_if(i1 %%t%u, i32 3)\n",
                                (unsigned)bad);
                     } else {
                         uint32_t bad = ctx->next_tmp++;
                         lb_fmt(&body, "  %%t%u = icmp ugt i64 %s, 255\n",
                                (unsigned)bad, rawv);
                         lb_fmt(&body,
-                               "  call void @ag_trap_if(i1 %%t%u, i32 3)\n",
+                               "  call void @lore_trap_if(i1 %%t%u, i32 3)\n",
                                (unsigned)bad);
                     }
                 }
@@ -6681,7 +6681,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                         (void)snprintf(outv, sizeof(outv), "%s", sv);
                     } else {
                         lb_fmt(&body,
-                               "  %%t%u = call float @ag_f32_from_f64("
+                               "  %%t%u = call float @lore_f32_from_f64("
                                "double %s)\n",
                                (unsigned)id, sv);
                         (void)snprintf(outv, sizeof(outv), "%%t%u",
@@ -6693,7 +6693,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                         (void)snprintf(outv, sizeof(outv), "%s", sv);
                     } else {
                         lb_fmt(&body,
-                               "  %%t%u = call double @ag_f64_from_f32("
+                               "  %%t%u = call double @lore_f64_from_f32("
                                "float %s)\n",
                                (unsigned)id, sv);
                         (void)snprintf(outv, sizeof(outv), "%%t%u",
@@ -6705,27 +6705,27 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                     if (dk == TY_I8) {
                         dtype = TID_I8;
                         dty = "i8";
-                        h = sk == TY_F32 ? "ag_f32_to_i8" : "ag_f64_to_i8";
+                        h = sk == TY_F32 ? "lore_f32_to_i8" : "lore_f64_to_i8";
                     } else if (dk == TY_U8) {
                         dtype = TID_U8;
                         dty = "i8";
-                        h = sk == TY_F32 ? "ag_f32_to_u8" : "ag_f64_to_u8";
+                        h = sk == TY_F32 ? "lore_f32_to_u8" : "lore_f64_to_u8";
                     } else if (dk == TY_I32) {
                         dtype = TID_I32;
                         dty = "i32";
-                        h = sk == TY_F32 ? "ag_f32_to_i32" : "ag_f64_to_i32";
+                        h = sk == TY_F32 ? "lore_f32_to_i32" : "lore_f64_to_i32";
                     } else if (dk == TY_U32) {
                         dtype = TID_U32;
                         dty = "i32";
-                        h = sk == TY_F32 ? "ag_f32_to_u32" : "ag_f64_to_u32";
+                        h = sk == TY_F32 ? "lore_f32_to_u32" : "lore_f64_to_u32";
                     } else if (dk == TY_I64) {
                         dtype = TID_I64;
                         dty = "i64";
-                        h = sk == TY_F32 ? "ag_f32_to_i64" : "ag_f64_to_i64";
+                        h = sk == TY_F32 ? "lore_f32_to_i64" : "lore_f64_to_i64";
                     } else {
                         dtype = TID_U64;
                         dty = "i64";
-                        h = sk == TY_F32 ? "ag_f32_to_u64" : "ag_f64_to_u64";
+                        h = sk == TY_F32 ? "lore_f32_to_u64" : "lore_f64_to_u64";
                     }
                     lb_fmt(&body, "  %%t%u = call %s @%s(%s %s)\n",
                            (unsigned)id, dty, h,
@@ -6831,8 +6831,8 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                     char val[32];
                     char addr[32];
                     if (is_ref_kind(mod, callee->local_types[k])) {
-                        fl.size = AEGIR_LAYOUT_PTR_SIZE;
-                        fl.align = AEGIR_LAYOUT_PTR_SIZE;
+                        fl.size = LORE_LAYOUT_PTR_SIZE;
+                        fl.align = LORE_LAYOUT_PTR_SIZE;
                     } else if (!layout_type(mod, callee->local_types[k], &fl)) {
                         *err = "invalid spawn parameter layout";
                         goto fail;
@@ -6858,7 +6858,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             {
                 uint32_t rid = ctx->next_tmp++;
                 lb_fmt(&body,
-                       "  %%t%u = call ptr @%s(ptr @ag_spawn_trampoline_%u, "
+                       "  %%t%u = call ptr @%s(ptr @lore_spawn_trampoline_%u, "
                        "ptr %s)\n",
                        (unsigned)rid,
                        is_async ? "rt_task_spawn" : "rt_thread_spawn",
@@ -6924,7 +6924,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             char rty[48];
             char val[32];
             if (ctx->fn_track_frames) {
-                lb_str(&body, "  call void @ag_frame_leave()\n");
+                lb_str(&body, "  call void @lore_frame_leave()\n");
             }
             if (fn->ret_type == TID_VOID) {
                 lb_str(&body, "  ret void\n");
@@ -6939,7 +6939,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
         }
         case BC_RETURN_VOID:
             if (ctx->fn_track_frames) {
-                lb_str(&body, "  call void @ag_frame_leave()\n");
+                lb_str(&body, "  call void @lore_frame_leave()\n");
             }
             lb_str(&body, "  ret void\n");
             closed = true;
@@ -6964,7 +6964,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             slot_load(ctx, (uint32_t)(d - 1), TID_BOOL, b, sizeof(b));
             cid = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = icmp eq i8 %s, 0\n", (unsigned)cid, b);
-            lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 %d)\n",
+            lb_fmt(&body, "  call void @lore_trap_if(i1 %%t%u, i32 %d)\n",
                    (unsigned)cid, trap_code);
             break;
         }
@@ -7015,7 +7015,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 (void)snprintf(is0, sizeof(is0), "%%t%u", (unsigned)id);
             }
             lb_fmt(&body,
-                   "  call void @ag_throw(i32 %s, i1 %s, ptr %s, i32 %s, "
+                   "  call void @lore_throw(i32 %s, i1 %s, ptr %s, i32 %s, "
                    "i64 %s)\n",
                    tag, is0, strp, strn, ival);
             (void)offn0; (void)offn1;
@@ -7025,7 +7025,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             char pend[32];
             char cond[32];
             uint32_t pid = ctx->next_tmp++;
-            lb_fmt(&body, "  %%t%u = call i8 @ag_exc_pending()\n",
+            lb_fmt(&body, "  %%t%u = call i8 @lore_exc_pending()\n",
                    (unsigned)pid);
             (void)snprintf(pend, sizeof(pend), "%%t%u", (unsigned)pid);
             {
@@ -7299,7 +7299,7 @@ static void emit_main_wrapper(LlvmCtx *ctx, LBuf *b) {
         emit_fn_symbol(b, mod, mod->init_index);
         lb_fmt(b, "()%s\n", dsuf);
     }
-    lb_str(b, "  %ag_rc = call i32 @");
+    lb_str(b, "  %lore_rc = call i32 @");
     emit_fn_symbol(b, mod, mi);
     lb_fmt(b, "()%s\n", dsuf);
     if (mod->fini_index != UINT32_MAX) {
@@ -7311,16 +7311,16 @@ static void emit_main_wrapper(LlvmCtx *ctx, LBuf *b) {
         emit_fn_symbol(b, mod, mod->fini_index);
         lb_fmt(b, "()%s\n", dsuf);
     }
-    lb_fmt(b, "  %%ag_pend = call i8 @ag_exc_pending()%s\n", dsuf);
-    lb_fmt(b, "  %%ag_pbad = icmp ne i8 %%ag_pend, 0%s\n", dsuf);
-    lb_fmt(b, "  br i1 %%ag_pbad, label %%ag_uncaught, label %%ag_return%s\n",
+    lb_fmt(b, "  %%lore_pend = call i8 @lore_exc_pending()%s\n", dsuf);
+    lb_fmt(b, "  %%lore_pbad = icmp ne i8 %%lore_pend, 0%s\n", dsuf);
+    lb_fmt(b, "  br i1 %%lore_pbad, label %%lore_uncaught, label %%lore_return%s\n",
            dsuf);
-    lb_str(b, "ag_uncaught:\n");
+    lb_str(b, "lore_uncaught:\n");
     lb_fmt(b, "  call void @rt_exc_trap_uncaught()%s\n", dsuf);
     lb_fmt(b, "  unreachable%s\n", dsuf);
-    lb_str(b, "ag_return:\n");
-    lb_fmt(b, "  %%ag_mask = and i32 %%ag_rc, 255%s\n", dsuf);
-    lb_fmt(b, "  ret i32 %%ag_mask%s\n", dsuf);
+    lb_str(b, "lore_return:\n");
+    lb_fmt(b, "  %%lore_mask = and i32 %%lore_rc, 255%s\n", dsuf);
+    lb_fmt(b, "  ret i32 %%lore_mask%s\n", dsuf);
     lb_str(b, "}\n");
 }
 
@@ -7346,7 +7346,7 @@ static bool emit_module_impl(const BcModule *mod, const EmitLlvmOptions *opts,
                        : (mod->main_index < mod->nfuncs);
     ctx.define_globals = ctx.split ? (opts != NULL && opts->define_globals)
                                    : true;
-    if (mod->ntypes < AEGIR_BUILTIN_TYPE_COUNT) {
+    if (mod->ntypes < LORE_BUILTIN_TYPE_COUNT) {
         *err = "module missing builtin type table";
         return false;
     }
@@ -7392,9 +7392,9 @@ static bool emit_module_impl(const BcModule *mod, const EmitLlvmOptions *opts,
         const char *srcp = ctx.source_path != NULL ? ctx.source_path
                                                    : "<unknown>";
         lb_fmt(&dbg, "!0 = distinct !DICompileUnit(language: DW_LANG_C11, "
-                     "file: !4, producer: \"Aegir %s\", isOptimized: false, "
+                     "file: !4, producer: \"Lore %s\", isOptimized: false, "
                      "runtimeVersion: 0, emissionKind: FullDebug)\n",
-               AEGIR_VERSION);
+               LORE_VERSION);
         lb_str(&dbg, "!1 = !{i32 2, !\"Dwarf Version\", i32 4}\n");
         lb_str(&dbg, "!2 = !{i32 2, !\"Debug Info Version\", i32 3}\n");
         lb_str(&dbg, "!3 = !{i32 1, !\"wchar_size\", i32 4}\n");
@@ -7411,8 +7411,8 @@ static bool emit_module_impl(const BcModule *mod, const EmitLlvmOptions *opts,
         ctx.next_mdid = 8u;
         ctx.cur_sub_mdid = 0u;
     }
-    lb_str(out, "; Generated by Aegir direct LLVM backend. Do not edit.\n");
-    lb_fmt(out, "source_filename = \"aegir-generated\"\n");
+    lb_str(out, "; Generated by Lore direct LLVM backend. Do not edit.\n");
+    lb_fmt(out, "source_filename = \"lore-generated\"\n");
     lb_fmt(out, "target triple = \"%s\"\n\n", llvm_target_triple());
     if (!emit_type_defs(&ctx, out, err)) {
         ok = false;
@@ -7455,7 +7455,7 @@ static bool emit_module_impl(const BcModule *mod, const EmitLlvmOptions *opts,
             lb_bytes(out, fn->name, fn->name_len);
             lb_str(out, "(");
             if (!emit_c_abi_param_list(&ctx, out, fn->local_types,
-                                       fn->nparams, fn->ret_type, "ag_p",
+                                       fn->nparams, fn->ret_type, "lore_p",
                                        false, err)) {
                 ok = false;
                 goto done;

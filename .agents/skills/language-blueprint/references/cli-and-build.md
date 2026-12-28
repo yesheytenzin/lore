@@ -25,12 +25,12 @@ Flag conventions: machine-readable `--json` for diagnostics/verify results; `--n
 - Directory = package. Package name = directory name (lowercase `snake_case`); all `.lang` files in a directory belong to it.
 - Import path is the package path from the package root (or a stdlib module): `import "math"` / `import "mypkg/util"`. No relative `../` imports outside the package root, no cyclic imports.
 - Single-file programs are implicit packages: no manifest, no directory layout required.
-- `lang.toml` is optional and holds only `name`, `version`, `dependencies` (path/git/registry with pinned hashes), and compiler settings if needed. Never required to run tests or build a single package.
+- `lore.toml` is optional and holds only `name`, `version`, `dependencies` (path/git/registry with pinned hashes), and compiler settings if needed. Never required to run tests or build a single package.
 - The standard library ships with the compiler, is versioned with the language, and is compiled with the same compiler under the same gate; stdlib tests live in its own `tests/` inside `stdlib/`.
 
 ## Build model and cache
 
-- Artifacts live in `build/$(CONFIG)/` (debug/release/verify) and in a content-addressed package cache (`~/.cache/<lang>/` or `$LANG_CACHE`), keyed by: compiler version hash, source file content hashes, flags, backend, generic instantiation set, and hashes of dependency **interfaces** (public signatures + contracts), not dependency bodies.
+- Artifacts live in `build/$(CONFIG)/` (debug/release/verify) and in a content-addressed package cache (`~/.cache/<lang>/` or `$LORE_CACHE`), keyed by: compiler version hash, source file content hashes, flags, backend, generic instantiation set, and hashes of dependency **interfaces** (public signatures + contracts), not dependency bodies.
 - Build steps: parse → typecheck/verify interfaces → IR → (release) generic instantiation + C/native codegen → native binary, or (debug) bytecode → VM bundle. Each cached unit records its inputs and key; a cache hit is valid only if the key matches exactly. `--no-cache` forces a rebuild.
 - Release backend flags: `--backend=c|llvm|native` (default `c` initially), `-O0..-O3`, `--emit=c|asm|ir` for inspection/tests. Emitted C compiles with the system `cc` at `-O2` by default; the compile-time budget includes that `cc` step, which is why generated C stays plain and function-per-function. Debug `lang run` uses the bytecode VM so the edit-run loop is C-fast; `lang build --release` produces the C/Rust-fast binary.
 - Performance flags are opt-in only (`--lto`, aggressive inlining); default release stays predictable and fast to compile. `lang bench` records compiler timing stages with `-v` and compares runtime against checked-in C/Rust baseline binaries.

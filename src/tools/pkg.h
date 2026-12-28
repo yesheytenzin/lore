@@ -1,5 +1,5 @@
-#ifndef AEGIR_TOOLS_PKG_H
-#define AEGIR_TOOLS_PKG_H
+#ifndef LORE_TOOLS_PKG_H
+#define LORE_TOOLS_PKG_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -102,11 +102,11 @@ bool pkg_record_root_artifact(PkgContext *ctx, const void *compile,
                               const void *mod);
 bool pkg_root_artifact_valid(const PkgContext *ctx);
 
-/* CLI: aegir add|remove|update|tree|fetch|vendor. */
+/* CLI: lore add|remove|update|tree|fetch|vendor. */
 int cmd_pkg(int argc, char **argv);
 bool pkg_is_command(const char *cmd);
 
-/* Parse and validate dir/lang.toml without mutating anything (fuzz/tests). */
+/* Parse and validate dir/lore.toml without mutating anything (fuzz/tests). */
 bool pkg_manifest_check_path(const char *dir);
 
 #endif

@@ -1,19 +1,19 @@
 # 0002: Slices, Pointers, and the `unchecked` Boundary
 
 - **Status:** Accepted
-- **Author(s):** Aegir maintainers (production-track RFC set)
+- **Author(s):** Lore maintainers (production-track RFC set)
 - **Date:** 2026-12-21
 - **Feature matrix row:** `types.slices`, `types.raw_pointers`, `memory.dynamic_array_literals`, `safety.unchecked_boundary`, `safety.unchecked_report`, `types.arrays`, `memory.heap_buf`, `memory.reference_locals`, `memory.reference_returns`, `diag.E0368`, `diag.R0014`; pointer/slice/string/callback FFI completed by the extended RFC [0004](0004-ffi-contract.md) (`deferred.string_index_ops` completed by later string-index/interpolation/format-specifier slices)
 - **Affects:** syntax / types / semantics / memory model / tooling / security
 
 ## Summary
 
-Aegir has fixed bounds-checked arrays (`T[N]`), Copy runtime slot handles
+Lore has fixed bounds-checked arrays (`T[N]`), Copy runtime slot handles
 (`buf`), fat-pointer slices (`&[T]`/`&mut [T]`), nullable Copy raw pointers
 (`*T`/`*mut T`), dynamic-array literals in slice contexts, and the explicit
 unsafe-boundary syntax `unchecked "annotation" { ... }`: it is lexically
 scoped, requires a proof/invariant or registered `waiver: <id>`, never
-disables runtime checks, and is reported by `aegir audit`. Raw pointer creation
+disables runtime checks, and is reported by `lore audit`. Raw pointer creation
 casts, dereference, writes, and pointer arithmetic require an enclosing
 `unchecked` block (`E0368` outside), while slice bounds checks remain active
 inside it. This RFC freezes the accepted `unchecked` boundary, waiver registry,
@@ -29,10 +29,10 @@ deferral boundary (later completed by the extended RFC [0004](0004-ffi-contract.
 
 Safe code must not reach unsafe behavior implicitly, and every unsafe surface
 must be enumerable and reviewable, including raw pointer operations and
-pointer-bearing FFI. Production Aegir ships runtime/stdlib code that needs a
+pointer-bearing FFI. Production Lore ships runtime/stdlib code that needs a
 documented escape hatch for ownership/aliasing boundaries while preserving all
 bounds/overflow checks; the `unchecked` block plus waiver registry and
-`aegir audit` provide that single mechanism. Slices are safe non-owning views
+`lore audit` provide that single mechanism. Slices are safe non-owning views
 with checked indexing/slicing; raw pointers, pointer arithmetic, and
 process-lifetime dynamic-array literals extend the same model under the
 `unchecked` boundary without inventing a second unsafe syntax.
@@ -44,7 +44,7 @@ non-empty printable string; it does not disable checks in the compiler,
 runtime, or generated code. Nested blocks and nested `unchecked` blocks are
 allowed, and locals inside are scoped and dropped normally.
 
-```agr
+```lore
 i32 f(i32 x) {
     unchecked "invariant: x is in 0..100" {
         i32 y = x + 1;
@@ -66,7 +66,7 @@ A waiver-based site names an approved registry entry in
 [`spec/unchecked-waivers.toml`](../../spec/unchecked-waivers.toml) (the audit
 tool checks that the annotated file path matches the registered entry):
 
-```agr
+```lore
 void release(buf b) {
     unchecked "waiver: stdlib-vec-free-001" {
         buf_free(b);
@@ -74,10 +74,10 @@ void release(buf b) {
 }
 ```
 
-`aegir audit stdlib --json` reports every site and validates annotations and
+`lore audit stdlib --json` reports every site and validates annotations and
 waiver paths; a missing, mismatched, or invalid site exits 1. The repository's
 only stdlib sites are the single-owner buffer release boundaries: the
-`stdlib-vec-free-001` waiver in `stdlib/collections/vec.agr` and inline
+`stdlib-vec-free-001` waiver in `stdlib/collections/vec.lore` and inline
 `invariant:` sites in `map_free`/`set_free`.
 
 Fixed arrays are safe and Copy for Copy scalar/`str` elements; indexing takes
@@ -133,14 +133,14 @@ completed by the extended RFC [0004](0004-ffi-contract.md) under the same
    [`spec/unchecked-waivers.toml`](../../spec/unchecked-waivers.toml)
    (schema 1; each `[[waiver]]` has unique non-empty `id`, `path`, `reason`,
    optional `owner`). Other non-empty annotations (`proof:`, `invariant:`, or
-   free-form justification) are classified as `annotation`. `aegir audit`
+   free-form justification) are classified as `annotation`. `lore audit`
    classifies each site as `annotation`, `waiver`, `missing-waiver`, or
    `invalid`; `missing-waiver` and `invalid` exit 1, valid sites exit 0, and
    malformed/duplicate-id/missing explicit registries or usage errors exit 2.
    Waiver paths match only the exact normalized path or the same `realpath`
    (no suffix spoofing).
-5. **`aegir audit` CLI and output.** `aegir audit [paths...] [--json]
-   [--waivers <path>]` recursively scans `.agr` files under each path
+5. **`lore audit` CLI and output.** `lore audit [paths...] [--json]
+   [--waivers <path>]` recursively scans `.lore` files under each path
    deterministically (default current directory), requires no `main`, never
    modifies files, and uses the lexer rather than a full compile. Text output
    is one line per site plus
@@ -190,12 +190,12 @@ completed by the extended RFC [0004](0004-ffi-contract.md) under the same
      errors. Slice bounds and allocation checks remain active inside
      `unchecked`.
 7. **Repository baseline.** The checked-in registry records exactly one
-   waiver, `stdlib-vec-free-001` (`stdlib/collections/vec.agr`), plus the two
-   inline invariant sites in `stdlib/collections/map.agr` and `set.agr`;
-   `aegir audit stdlib --json` reports `count=3 annotated=2 waived=1 invalid=0
+   waiver, `stdlib-vec-free-001` (`stdlib/collections/vec.lore`), plus the two
+   inline invariant sites in `stdlib/collections/map.lore` and `set.lore`;
+   `lore audit stdlib --json` reports `count=3 annotated=2 waived=1 invalid=0
    ok=true`. The runtime C unsafe surface (`src/runtime/rt.c`: allocator,
    memory/string copies, POSIX I/O, pthreads, C11 atomics) and the compiler
-   trusted core are outside Aegir's `unchecked` syntax and are inventoried in
+   trusted core are outside Lore's `unchecked` syntax and are inventoried in
    [`unsafe-audit.md`](../internals/unsafe-audit.md) §"Phase 0 safety
    baseline" and [`trusted-core.md`](../internals/trusted-core.md).
 
@@ -222,8 +222,8 @@ deferred and require a future RFC and maintainer sign-off:
   free/deallocation for dynamic-array literals; literals use process-lifetime
   runtime-owned storage, and broader allocation/lifetime integration remains
   with RFC [0001](0001-ownership-lifetimes-drop.md).
-* Whether `aegir audit` should later inventory C runtime unsafe sites
-  statically; today it scans Aegir `unchecked` blocks only, while the C
+* Whether `lore audit` should later inventory C runtime unsafe sites
+  statically; today it scans Lore `unchecked` blocks only, while the C
   surface is tracked by `unsafe-audit.md`, ASan/UBSan/TSan, fuzzing, and the
   security suite.
 
@@ -237,21 +237,21 @@ arrays/slices/strings/buffers/pointers follow registered traps (`R0010`,
 `R0011`, `R0013`, `R0014`, plus overflow `R0002`) and borrow diagnostics
 (`E0324`, `E0327`, `E0343`, `E0344`, `E0368`, `E0402`–`E0408`).
 
-* Conformance: `tests/conformance/safety/unchecked_block.agr`,
-  `tests/conformance/safety/pointers_unchecked.agr`,
-  `tests/conformance/memory/slices_basic.agr`,
-  `tests/conformance/memory/dynamic_array_literals.agr`,
-  `tests/conformance/optimizer/slices_pointers.agr`,
-  `tests/conformance/types/aggregate_dag.agr`,
-  `tests/conformance/m4/arrays_for.agr`, `tests/conformance/m4/strings.agr`,
-  `tests/conformance/memory/buf_free_idempotent.agr`,
-  `tests/conformance/runtime/trap_array_oob.agr`,
-  `trap_string_oob.agr`, `trap_alloc.agr`,
-  `trap_slice_index_oob.agr`, `trap_slice_range_oob.agr`,
-  `trap_slice_negative.agr`, `trap_null_pointer.agr`,
-  `trap_null_pointer_arith.agr`.
-* Diagnostics: `tests/conformance/diagnostics/e0350_unchecked_empty.agr`,
-  `e0350_unchecked_nul.agr`, `e0350_unchecked_control.agr`, the
+* Conformance: `tests/conformance/safety/unchecked_block.lore`,
+  `tests/conformance/safety/pointers_unchecked.lore`,
+  `tests/conformance/memory/slices_basic.lore`,
+  `tests/conformance/memory/dynamic_array_literals.lore`,
+  `tests/conformance/optimizer/slices_pointers.lore`,
+  `tests/conformance/types/aggregate_dag.lore`,
+  `tests/conformance/m4/arrays_for.lore`, `tests/conformance/m4/strings.lore`,
+  `tests/conformance/memory/buf_free_idempotent.lore`,
+  `tests/conformance/runtime/trap_array_oob.lore`,
+  `trap_string_oob.lore`, `trap_alloc.lore`,
+  `trap_slice_index_oob.lore`, `trap_slice_range_oob.lore`,
+  `trap_slice_negative.lore`, `trap_null_pointer.lore`,
+  `trap_null_pointer_arith.lore`.
+* Diagnostics: `tests/conformance/diagnostics/e0350_unchecked_empty.lore`,
+  `e0350_unchecked_nul.lore`, `e0350_unchecked_control.lore`, the
   `E0343`/`E0344` array fixtures, and the new `E0306`/`E0314`/`E0324`/
   `E0327`/`E0343`/`E0344`/`E0368`/`E0402`–`E0408` slice/pointer fixtures.
 * Tool tests: `tests/tools/run_tool_tests.sh` covers `audit-help`,
@@ -298,7 +298,7 @@ arrays/slices/strings/buffers/pointers follow registered traps (`R0010`,
 ## Compatibility and migration
 
 `unchecked` is a reserved keyword and `unchecked "..." { ... }` is new
-syntax; `E0350` is an appended diagnostic code, and `aegir audit` is an
+syntax; `E0350` is an appended diagnostic code, and `lore audit` is an
 additive CLI subcommand/schema. Existing identifiers named `unchecked` must
 be renamed (`docs/guide/migration/0.6.0-m6.md`). Existing arrays, strings,
 and buffers are unchanged; `unchecked` blocks do not alter runtime semantics.

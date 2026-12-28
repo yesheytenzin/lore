@@ -40,7 +40,7 @@ def counts():
         mm = re.match(r"^\|\s*`([ERW]\d{4})`\s*\|", line)
         if mm:
             registry[mm.group(1)] = 1
-    prelude = (ROOT / "stdlib/prelude.agr").read_text()
+    prelude = (ROOT / "stdlib/prelude.lore").read_text()
     prelude_items = []
     for line in prelude.splitlines():
         mm = re.match(r"^(?:pub\s+)?(?:enum|struct)\s+([A-Za-z_][A-Za-z0-9_]*)", line)
@@ -51,7 +51,7 @@ def counts():
             prelude_items.append(mm.group(1))
     prelude_items = sorted(set(prelude_items))
     stdlib_decls = 0
-    for p in sorted((ROOT / "stdlib").rglob("*.agr")):
+    for p in sorted((ROOT / "stdlib").rglob("*.lore")):
         for line in p.read_text().splitlines():
             if re.match(r"^(?:(?:pub\s+)?(?:struct|enum)\s+|(?:pub\s+)?[A-Za-z_][A-Za-z0-9_\[\], ]*?\s+[a-z_][A-Za-z0-9_]*\s*(?:\[[^\]]*\])?\s*\()", line):
                 stdlib_decls += 1

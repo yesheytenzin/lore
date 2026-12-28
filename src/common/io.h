@@ -1,5 +1,5 @@
-#ifndef AEGIR_COMMON_IO_H
-#define AEGIR_COMMON_IO_H
+#ifndef LORE_COMMON_IO_H
+#define LORE_COMMON_IO_H
 
 #include <stdbool.h>
 #include <stddef.h>

@@ -13,7 +13,7 @@ cd "$ROOT"
 DRY_RUN=0
 CHECK_TAG=0
 OUT_DIR="$ROOT/dist"
-SIGN_KEY=${AEGIR_SIGNING_KEY:-}
+SIGN_KEY=${LORE_SIGNING_KEY:-}
 ALLOW_UNSIGNED=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -44,7 +44,7 @@ fail() { echo "release.sh: FAIL: $*" >&2; exit 1; }
 
 if [ "$DRY_RUN" -eq 0 ]; then
     if [ -z "$SIGN_KEY" ] && [ "$ALLOW_UNSIGNED" -eq 0 ]; then
-        fail "signed release required: pass --sign-key <pem> or set AEGIR_SIGNING_KEY (or --allow-unsigned for local artifacts)"
+        fail "signed release required: pass --sign-key <pem> or set LORE_SIGNING_KEY (or --allow-unsigned for local artifacts)"
     fi
     if [ -n "$SIGN_KEY" ]; then
         [ -r "$SIGN_KEY" ] || fail "signing key '$SIGN_KEY' is not readable"
@@ -66,12 +66,12 @@ if [ -f "$ROOT/scripts/stage0-hash.sh" ]; then
 fi
 [ -f "$ROOT/bootstrap/stage0/SOURCES.sha256" ] || fail "missing bootstrap/stage0/SOURCES.sha256"
 [ -f "$ROOT/bootstrap/stage0/VERSION" ] || fail "missing bootstrap/stage0/VERSION"
-if [ ! -x "$ROOT/build/release/aegir" ]; then
+if [ ! -x "$ROOT/build/release/lore" ]; then
     echo "release.sh: building release compiler for version check"
     make CONFIG=release -j"${JOBS:-2}" >/dev/null
 fi
-VER_OUT=$("$ROOT/build/release/aegir" version)
-[ "$VER_OUT" = "aegir $VERSION" ] || fail "aegir version '$VER_OUT' != 'aegir $VERSION'"
+VER_OUT=$("$ROOT/build/release/lore" version)
+[ "$VER_OUT" = "lore $VERSION" ] || fail "lore version '$VER_OUT' != 'lore $VERSION'"
 
 # 2. Tag/clean-tree checks (tag optional; dry-run skips clean-tree).
 if [ "$CHECK_TAG" -eq 1 ]; then
@@ -85,8 +85,8 @@ if [ "$DRY_RUN" -eq 0 ]; then
 fi
 
 # 3. Reproducible source tarball + SHA-256 checksums.
-TMP_A=$(mktemp -d "${TMPDIR:-/tmp}/aegir-release-a.XXXXXX")
-TMP_B=$(mktemp -d "${TMPDIR:-/tmp}/aegir-release-b.XXXXXX")
+TMP_A=$(mktemp -d "${TMPDIR:-/tmp}/lore-release-a.XXXXXX")
+TMP_B=$(mktemp -d "${TMPDIR:-/tmp}/lore-release-b.XXXXXX")
 cleanup() { rm -rf "$TMP_A" "$TMP_B"; }
 trap cleanup EXIT HUP INT TERM
 
@@ -108,17 +108,17 @@ make_tarball() {
     out=$1
     raw="${out}.tar"
     TARFLAGS="--sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner"
-    TARFLAGS="$TARFLAGS --transform=s,^,aegir-${VERSION}/,"
+    TARFLAGS="$TARFLAGS --transform=s,^,lore-${VERSION}/,"
     # shellcheck disable=SC2086
     tar -C "$ROOT" $TARFLAGS --format=gnu -cf "$raw" -T "$LIST"
     gzip -n -9 < "$raw" > "$out"
     rm -f "$raw"
 }
 
-make_tarball "$TMP_A/aegir-$VERSION.tar.gz"
-make_tarball "$TMP_B/aegir-$VERSION.tar.gz"
-SHA_A=$(sha256sum "$TMP_A/aegir-$VERSION.tar.gz" | awk '{print $1}')
-SHA_B=$(sha256sum "$TMP_B/aegir-$VERSION.tar.gz" | awk '{print $1}')
+make_tarball "$TMP_A/lore-$VERSION.tar.gz"
+make_tarball "$TMP_B/lore-$VERSION.tar.gz"
+SHA_A=$(sha256sum "$TMP_A/lore-$VERSION.tar.gz" | awk '{print $1}')
+SHA_B=$(sha256sum "$TMP_B/lore-$VERSION.tar.gz" | awk '{print $1}')
 [ "$SHA_A" = "$SHA_B" ] || fail "reproducibility check failed: $SHA_A != $SHA_B"
 
 # 4. Deterministic SBOM (CycloneDX 1.5) and SLSA-style provenance.
@@ -135,19 +135,19 @@ gen_meta() {
     outdir=$1
     python3 "$ROOT/scripts/release-metadata.py" \
         --root "$ROOT" --list "$LIST" --version "$VERSION" \
-        --tarball "aegir-$VERSION.tar.gz" --tarball-sha256 "$SHA_A" \
+        --tarball "lore-$VERSION.tar.gz" --tarball-sha256 "$SHA_A" \
         --source-commit "$SOURCE_COMMIT" --source-date-epoch "$SOURCE_DATE_EPOCH" \
         --dirty "$DIRTY" --cc-version "$CC_VERSION" --stage0-pin "$STAGE0_PIN" \
-        --out-sbom "$outdir/aegir-$VERSION.sbom.cdx.json" \
-        --out-provenance "$outdir/aegir-$VERSION.provenance.json"
+        --out-sbom "$outdir/lore-$VERSION.sbom.cdx.json" \
+        --out-provenance "$outdir/lore-$VERSION.provenance.json"
 }
 
 gen_meta "$TMP_A"
 gen_meta "$TMP_B"
-SBOM_A="$TMP_A/aegir-$VERSION.sbom.cdx.json"
-PROV_A="$TMP_A/aegir-$VERSION.provenance.json"
-SBOM_B="$TMP_B/aegir-$VERSION.sbom.cdx.json"
-PROV_B="$TMP_B/aegir-$VERSION.provenance.json"
+SBOM_A="$TMP_A/lore-$VERSION.sbom.cdx.json"
+PROV_A="$TMP_A/lore-$VERSION.provenance.json"
+SBOM_B="$TMP_B/lore-$VERSION.sbom.cdx.json"
+PROV_B="$TMP_B/lore-$VERSION.provenance.json"
 cmp -s "$SBOM_A" "$SBOM_B" || fail "SBOM reproducibility check failed"
 cmp -s "$PROV_A" "$PROV_B" || fail "provenance reproducibility check failed"
 SBOM_SHA=$(sha256sum "$SBOM_A" | awk '{print $1}')
@@ -155,21 +155,21 @@ PROV_SHA=$(sha256sum "$PROV_A" | awk '{print $1}')
 
 if [ "$DRY_RUN" -eq 1 ]; then
     echo "release.sh: dry-run OK"
-    echo "release.sh: tarball aegir-$VERSION.tar.gz sha256=$SHA_A"
-    echo "release.sh: sbom aegir-$VERSION.sbom.cdx.json sha256=$SBOM_SHA"
-    echo "release.sh: provenance aegir-$VERSION.provenance.json sha256=$PROV_SHA"
+    echo "release.sh: tarball lore-$VERSION.tar.gz sha256=$SHA_A"
+    echo "release.sh: sbom lore-$VERSION.sbom.cdx.json sha256=$SBOM_SHA"
+    echo "release.sh: provenance lore-$VERSION.provenance.json sha256=$PROV_SHA"
     echo "release.sh: files=$(wc -l < "$LIST" | tr -d ' ')"
     exit 0
 fi
 
 # 5. Write artifacts, checksum manifest, and optional signature.
 mkdir -p "$OUT_DIR"
-cp "$TMP_A/aegir-$VERSION.tar.gz" "$OUT_DIR/aegir-$VERSION.tar.gz"
-cp "$SBOM_A" "$OUT_DIR/aegir-$VERSION.sbom.cdx.json"
-cp "$PROV_A" "$OUT_DIR/aegir-$VERSION.provenance.json"
-( cd "$OUT_DIR" && sha256sum "aegir-$VERSION.tar.gz" > "aegir-$VERSION.tar.gz.sha256" )
-( cd "$OUT_DIR" && sha256sum "aegir-$VERSION.tar.gz" "aegir-$VERSION.sbom.cdx.json" \
-      "aegir-$VERSION.provenance.json" > SHA256SUMS )
+cp "$TMP_A/lore-$VERSION.tar.gz" "$OUT_DIR/lore-$VERSION.tar.gz"
+cp "$SBOM_A" "$OUT_DIR/lore-$VERSION.sbom.cdx.json"
+cp "$PROV_A" "$OUT_DIR/lore-$VERSION.provenance.json"
+( cd "$OUT_DIR" && sha256sum "lore-$VERSION.tar.gz" > "lore-$VERSION.tar.gz.sha256" )
+( cd "$OUT_DIR" && sha256sum "lore-$VERSION.tar.gz" "lore-$VERSION.sbom.cdx.json" \
+      "lore-$VERSION.provenance.json" > SHA256SUMS )
 if [ -n "$SIGN_KEY" ]; then
     openssl dgst -sha256 -sign "$SIGN_KEY" -out "$OUT_DIR/SHA256SUMS.sig" "$OUT_DIR/SHA256SUMS" \
         || fail "openssl signing failed"
@@ -178,7 +178,7 @@ else
     rm -f "$OUT_DIR/SHA256SUMS.sig"
     echo "release.sh: WARNING: artifacts are unsigned (--allow-unsigned)"
 fi
-echo "release.sh: wrote $OUT_DIR/aegir-$VERSION.tar.gz"
+echo "release.sh: wrote $OUT_DIR/lore-$VERSION.tar.gz"
 echo "release.sh: sha256=$SHA_A"
 echo "release.sh: sbom sha256=$SBOM_SHA"
 echo "release.sh: provenance sha256=$PROV_SHA"

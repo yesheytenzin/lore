@@ -42,8 +42,8 @@ if [ "$BOOTSTRAP" -eq 1 ] && [ -z "$EXTRACT" ]; then
 fi
 if [ -d "$TARGET" ]; then
     DIST_DIR=$(CDPATH= cd -- "$TARGET" && pwd)
-    TARBALL_GLOB=$(ls "$DIST_DIR"/aegir-*.tar.gz 2>/dev/null | LC_ALL=C sort | head -n1 || true)
-    [ -n "$TARBALL_GLOB" ] || { echo "verify-release.sh: no aegir-*.tar.gz in $DIST_DIR" >&2; exit 1; }
+    TARBALL_GLOB=$(ls "$DIST_DIR"/lore-*.tar.gz 2>/dev/null | LC_ALL=C sort | head -n1 || true)
+    [ -n "$TARBALL_GLOB" ] || { echo "verify-release.sh: no lore-*.tar.gz in $DIST_DIR" >&2; exit 1; }
     TARBALL=$TARBALL_GLOB
 else
     [ -f "$TARGET" ] || { echo "verify-release.sh: no such file or directory: $TARGET" >&2; exit 1; }
@@ -52,18 +52,18 @@ else
 fi
 BASE=$(basename "$TARBALL")
 case "$BASE" in
-    aegir-*.tar.gz) ;;
-    *) echo "verify-release.sh: tarball name must be aegir-<version>.tar.gz" >&2; exit 1 ;;
+    lore-*.tar.gz) ;;
+    *) echo "verify-release.sh: tarball name must be lore-<version>.tar.gz" >&2; exit 1 ;;
 esac
-VERSION=${BASE#aegir-}
+VERSION=${BASE#lore-}
 VERSION=${VERSION%.tar.gz}
 echo "verify-release.sh: version $VERSION dir=$DIST_DIR"
 
 fail() { echo "verify-release.sh: FAIL: $*" >&2; exit 1; }
 
-SBOM="$DIST_DIR/aegir-$VERSION.sbom.cdx.json"
-PROV="$DIST_DIR/aegir-$VERSION.provenance.json"
-SHA_FILE="$DIST_DIR/aegir-$VERSION.tar.gz.sha256"
+SBOM="$DIST_DIR/lore-$VERSION.sbom.cdx.json"
+PROV="$DIST_DIR/lore-$VERSION.provenance.json"
+SHA_FILE="$DIST_DIR/lore-$VERSION.tar.gz.sha256"
 SUMS="$DIST_DIR/SHA256SUMS"
 SIG="$DIST_DIR/SHA256SUMS.sig"
 for f in "$TARBALL" "$SHA_FILE" "$SUMS" "$SBOM" "$PROV"; do
@@ -122,13 +122,13 @@ check(sbom.get("bomFormat") == "CycloneDX", "SBOM bomFormat is not CycloneDX")
 check(sbom.get("specVersion") == "1.5", "SBOM specVersion is not 1.5")
 meta = sbom.get("metadata", {})
 comp = meta.get("component", {})
-check(comp.get("name") == "aegir", "SBOM component name is not aegir")
+check(comp.get("name") == "lore", "SBOM component name is not lore")
 check(comp.get("version") == version, "SBOM component version mismatch")
 hashes = comp.get("hashes", [])
 check(any(h.get("alg") == "SHA-256" and h.get("content") == tar_sha for h in hashes),
       "SBOM tarball hash does not match")
 props = {p.get("name"): p.get("value") for p in comp.get("properties", [])}
-check(props.get("aegir:tarball") == f"aegir-{version}.tar.gz", "SBOM tarball property mismatch")
+check(props.get("lore:tarball") == f"lore-{version}.tar.gz", "SBOM tarball property mismatch")
 
 components = sbom.get("components", [])
 check(isinstance(components, list) and len(components) > 0, "SBOM has no file components")
@@ -143,13 +143,13 @@ for c in sorted(components, key=lambda x: x.get("name", "")):
     digest = fhs[0].get("content", "")
     sbom_files[name] = digest
     tree.update(f"{digest}  {name}\n".encode("utf-8"))
-check(props.get("aegir:source-tree-sha256") == tree.hexdigest(),
+check(props.get("lore:source-tree-sha256") == tree.hexdigest(),
       "SBOM source tree hash mismatch")
 
 check(prov.get("_type") == "https://in-toto.io/Statement/v1", "provenance _type invalid")
 check(prov.get("predicateType") == "https://slsa.dev/provenance/v1", "provenance predicateType invalid")
 subjects = prov.get("subject", [])
-check(any(s.get("name") == f"aegir-{version}.tar.gz" and
+check(any(s.get("name") == f"lore-{version}.tar.gz" and
           s.get("digest", {}).get("sha256") == tar_sha for s in subjects),
       "provenance subject/hash mismatch")
 bdef = prov.get("predicate", {}).get("buildDefinition", {})
@@ -162,7 +162,7 @@ check(internal.get("fileCount") == len(sbom_files), "provenance fileCount mismat
 check(internal.get("sourceTreeSha256") == tree.hexdigest(),
       "provenance sourceTreeSha256 mismatch")
 
-prefix = f"aegir-{version}/"
+prefix = f"lore-{version}/"
 seen = {}
 unsafe = []
 with tarfile.open(tarball, "r:gz") as tf:
@@ -173,7 +173,7 @@ with tarfile.open(tarball, "r:gz") as tf:
         check(".." not in parts and "" not in parts, f"path escape in tarball: {name}")
         check(member.isfile() or member.isdir(), f"non-regular tar member rejected: {name}")
         if not name.startswith(prefix):
-            unsafe.append(f"member outside aegir-{version}/ prefix: {name}")
+            unsafe.append(f"member outside lore-{version}/ prefix: {name}")
             continue
         rel = name[len(prefix):]
         if member.isdir():
@@ -213,8 +213,8 @@ if [ -n "$EXTRACT" ]; then
     fi
     mkdir -p "$EXTRACT"
     tar -xzf "$TARBALL" -C "$EXTRACT"
-    SRC="$EXTRACT/aegir-$VERSION"
-    [ -d "$SRC" ] || fail "extracted tree missing aegir-$VERSION"
+    SRC="$EXTRACT/lore-$VERSION"
+    [ -d "$SRC" ] || fail "extracted tree missing lore-$VERSION"
     [ "$(tr -d '\r\n' < "$SRC/VERSION")" = "$VERSION" ] || fail "extracted VERSION mismatch"
     ( cd "$SRC" && scripts/stage0-hash.sh verify >/dev/null ) || fail "extracted stage0 pin mismatch"
     echo "verify-release.sh: extracted to $SRC (version and stage0 pin verified)"

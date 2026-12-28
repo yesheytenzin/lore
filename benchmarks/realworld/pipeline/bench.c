@@ -1,4 +1,4 @@
-/* Payment pipeline: threads connected by bounded channels. See bench.agr. */
+/* Payment pipeline: threads connected by bounded channels. See bench.lore. */
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdbool.h>

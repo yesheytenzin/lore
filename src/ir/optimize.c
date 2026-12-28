@@ -3855,7 +3855,7 @@ static bool stats_nonzero(const OptStats *d) {
            d->const_propagated != 0 || d->dead_stores != 0;
 }
 
-static AEGIR_THREAD_LOCAL char opt_verify_err[512];
+static LORE_THREAD_LOCAL char opt_verify_err[512];
 
 static const char *stats_phase_name(const char *phase) {
     return phase != NULL ? phase : "after";

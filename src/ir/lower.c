@@ -95,7 +95,7 @@ typedef struct Lower {
     bool suppress_labels;
 } Lower;
 
-AEGIR_NORETURN static void lower_fail(const char *detail) {
+LORE_NORETURN static void lower_fail(const char *detail) {
     internal_error_fatal(detail);
 }
 
@@ -4396,7 +4396,7 @@ static bool copy_types(const Program *prog, BcModule *mod, const char **err) {
         } else if (src->kind == TY_FN) {
             size_t j;
             size_t fbytes = 0;
-            if (src->nfn_params > (uint32_t)AEGIR_MAX_PARAMS ||
+            if (src->nfn_params > (uint32_t)LORE_MAX_PARAMS ||
                 (src->nfn_params > 0 && src->fn_params == NULL) ||
                 src->fn_ret >= prog->ntypes) {
                 *err = "invalid function type during lowering";

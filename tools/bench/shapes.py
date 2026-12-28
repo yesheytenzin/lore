@@ -75,8 +75,8 @@ def functions(root, n):
             "}",
         ]
     out += _call_tree([f"s = fn_{i}(s, 7);" for i in range(n)])
-    _write(root, "main.agr", out)
-    return "main.agr"
+    _write(root, "main.lore", out)
+    return "main.lore"
 
 
 @shape(600)
@@ -122,8 +122,8 @@ def types(root, n):
         ]
         calls.append(f"s = use_{i}(s) % 1000;")
     out += _call_tree(calls)
-    _write(root, "main.agr", out)
-    return "main.agr"
+    _write(root, "main.lore", out)
+    return "main.lore"
 
 
 @shape(400)
@@ -161,8 +161,8 @@ def generics(root, n):
         ]
         calls.append(f"s = inst_{i}(s) % 100003;")
     out += _call_tree(calls)
-    _write(root, "main.agr", out)
-    return "main.agr"
+    _write(root, "main.lore", out)
+    return "main.lore"
 
 
 @shape(150)
@@ -190,13 +190,13 @@ def modules(root, n):
         out += [f"    s = private_{i}_{k}(s);" for k in range(6)]
         out += [f"    s = s + LIMIT_{j};" for j in deps]
         out += ["    return s % 100003;", "}"]
-        _write(root, f"mods/m{i}.agr", out)
+        _write(root, f"mods/m{i}.lore", out)
     out = [f"import mods::m{i};" for i in range(n)]
     out += _call_tree([f"s = m{i}_run(s);" for i in range(n)])
-    _write(root, "main.agr", out)
-    _write(root, "lang.toml", [
-        'name = "shapemodules"', 'version = "0.1.0"', 'entry = "main.agr"'])
-    return "main.agr"
+    _write(root, "main.lore", out)
+    _write(root, "lore.toml", [
+        'name = "shapemodules"', 'version = "0.1.0"', 'entry = "main.lore"'])
+    return "main.lore"
 
 
 @shape(1500)
@@ -220,8 +220,8 @@ def long_function(root, n):
             out.append(f"    while (b > {500 + i % 300}) {{ b = b - 211; }}")
     out += ["    return a + b;", "}"]
     out += _call_tree(["s = long_body(s);"])
-    _write(root, "main.agr", out)
-    return "main.agr"
+    _write(root, "main.lore", out)
+    return "main.lore"
 
 
 @shape(400)
@@ -235,8 +235,8 @@ def many_locals(root, n):
         out.append(f"    s = s + v{i};")
     out += ["    return s;", "}"]
     out += _call_tree(["s = locals_body(s);"])
-    _write(root, "main.agr", out)
-    return "main.agr"
+    _write(root, "main.lore", out)
+    return "main.lore"
 
 
 @shape(80)
@@ -257,8 +257,8 @@ def deep_expressions(root, n):
                 "}"]
         calls.append(f"s = expr_{i}(s);")
     out += _call_tree(calls)
-    _write(root, "main.agr", out)
-    return "main.agr"
+    _write(root, "main.lore", out)
+    return "main.lore"
 
 
 @shape(1)
@@ -268,8 +268,8 @@ def wide_expression(root, n):
     out += [f"        + (x % {k % 97 + 2}) * {k % 11}" for k in range(1200 * n)]
     out += ["        ;", "}"]
     out += _call_tree(["s = wide(s);"])
-    _write(root, "main.agr", out)
-    return "main.agr"
+    _write(root, "main.lore", out)
+    return "main.lore"
 
 
 @shape(1500)
@@ -289,8 +289,8 @@ def strings(root, n):
         out.append("}")
         calls.append(f"s = text_{i}(s);")
     out += _call_tree(calls)
-    _write(root, "main.agr", out)
-    return "main.agr"
+    _write(root, "main.lore", out)
+    return "main.lore"
 
 
 @shape(300)
@@ -332,8 +332,8 @@ def traits(root, n):
         ]
         calls.append(f"s = trait_{i}(s);")
     out += _call_tree(calls)
-    _write(root, "main.agr", out)
-    return "main.agr"
+    _write(root, "main.lore", out)
+    return "main.lore"
 
 
 @shape(1000)
@@ -347,8 +347,8 @@ def match_arms(root, n):
     out += [f"        {i * 5} if x > {i % 3} => {i % 100}," for i in range(n)]
     out += ["        _ => 1", "    };", "    return r;", "}"]
     out += _call_tree(["s = table(s) + 3;", "s = pick(s) + 2;"])
-    _write(root, "main.agr", out)
-    return "main.agr"
+    _write(root, "main.lore", out)
+    return "main.lore"
 
 
 @shape(1000)
@@ -364,8 +364,8 @@ def globals_consts(root, n):
                    f"return (g{i} + C{n - 1 - i}) % 10007; }}")
         calls.append(f"s = bump_{i}(s);")
     out += _call_tree(calls)
-    _write(root, "main.agr", out)
-    return "main.agr"
+    _write(root, "main.lore", out)
+    return "main.lore"
 
 
 @shape(400)
@@ -385,8 +385,8 @@ def closures(root, n):
         ]
         calls.append(f"s = closure_{i}(s);")
     out += _call_tree(calls)
-    _write(root, "main.agr", out)
-    return "main.agr"
+    _write(root, "main.lore", out)
+    return "main.lore"
 
 
 @shape(500)
@@ -412,8 +412,8 @@ def contracts(root, n):
         ]
         calls.append(f"s = s + sum_{i}(s % 9);")
     out += _call_tree(calls)
-    _write(root, "main.agr", out)
-    return "main.agr"
+    _write(root, "main.lore", out)
+    return "main.lore"
 
 
 def generate(name, n, outdir):

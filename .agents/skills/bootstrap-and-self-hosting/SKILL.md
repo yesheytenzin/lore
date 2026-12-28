@@ -13,7 +13,7 @@ Self-hosting means the language compiler is written in the language and can rebu
 ```text
 src/            # host-language compiler (stage0 source) — kept until retirement
 bootstrap/      # compiler written in the language itself (lexer/parser/sema/ir/codegen/main)
-  <files>.agr   # same package/module structure as src/ stages; may share a common driver
+  <files>.lore   # same package/module structure as src/ stages; may share a common driver
 build/<config>/
   stage0/       # artifacts built from src/ by host (or pre-built stage0 binary)
   stage1/       # artifacts built from bootstrap/ using stage0

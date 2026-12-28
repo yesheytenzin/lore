@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/aegir").resolve())
+LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/lore").resolve())
 PASS = 0
 FAIL = 0
 EXPECTED = "11\n73\n73\n"
@@ -48,12 +48,12 @@ def run(args, cwd=None, env=None, timeout=60):
 
 def make_fixture(root: pathlib.Path) -> pathlib.Path:
     lib = root / "lib"
-    write(lib / "lang.toml", 'name = "lib"\nversion = "0.1.0"\n')
-    write(lib / "libsub.agr",
+    write(lib / "lore.toml", 'name = "lib"\nversion = "0.1.0"\n')
+    write(lib / "libsub.lore",
           "pub i32 libsub_scale(i32 x) {\n"
           "    return x * 2 + 1;\n"
           "}\n")
-    write(lib / "lib.agr",
+    write(lib / "lib.lore",
           "import libsub;\n\n"
           "global counter: i32 = 3;\n\n"
           "pub i32 lib_add(i32 a, i32 b) {\n"
@@ -68,10 +68,10 @@ def make_fixture(root: pathlib.Path) -> pathlib.Path:
           "    print_nl();\n"
           "}\n")
     app = root / "app"
-    write(app / "lang.toml",
-          'name = "app"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+    write(app / "lore.toml",
+          'name = "app"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
           '[dependencies]\nlib = { path = "../lib" }\n')
-    write(app / "util.agr",
+    write(app / "util.lore",
           "import lib;\n\n"
           "struct Box { i32 v; }\n"
           "drop Box {\n"
@@ -85,7 +85,7 @@ def make_fixture(root: pathlib.Path) -> pathlib.Path:
           "    Box b = Box { v: x };\n"
           "    return lib_add(util_helper(x), 2) + lib_bump(0) + b.v * 0;\n"
           "}\n")
-    write(app / "main.agr",
+    write(app / "main.lore",
           "import lib;\n"
           "import util;\n\n"
           "i32 root_helper(i32 x) {\n"
@@ -105,8 +105,8 @@ def make_fixture(root: pathlib.Path) -> pathlib.Path:
 def make_drop_fixture(root: pathlib.Path) -> pathlib.Path:
     """Destructor glue for types that live in another package or the prelude."""
     lib = root / "lib"
-    write(lib / "lang.toml", 'name = "lib"\nversion = "0.1.0"\n')
-    write(lib / "lib.agr",
+    write(lib / "lore.toml", 'name = "lib"\nversion = "0.1.0"\n')
+    write(lib / "lib.lore",
           "pub struct Res { i32 id; }\n"
           "drop Res {\n    print_i32(self.id);\n    print_nl();\n}\n\n"
           "pub struct Box[T] { T v; }\n"
@@ -116,10 +116,10 @@ def make_drop_fixture(root: pathlib.Path) -> pathlib.Path:
           "    return Pair { a: Res { id: n }, b: Res { id: n + 1 } };\n"
           "}\n")
     app = root / "app"
-    write(app / "lang.toml",
-          'name = "app"\nversion = "0.1.0"\nentry = "main.agr"\n\n'
+    write(app / "lore.toml",
+          'name = "app"\nversion = "0.1.0"\nentry = "main.lore"\n\n'
           '[dependencies]\nlib = { path = "../lib" }\n')
-    write(app / "main.agr",
+    write(app / "main.lore",
           "import lib;\n\n"
           "i32 main() {\n"
           "    Pair _p = lib_pair(1);\n"
@@ -149,7 +149,7 @@ def check_drop_glue(td: pathlib.Path, have_clang: bool) -> None:
 def main() -> int:
     real_cc = shutil.which("cc") or "/usr/bin/cc"
     real_clang = shutil.which("clang")
-    with tempfile.TemporaryDirectory(prefix="aegir-pkg-lto-") as tdname:
+    with tempfile.TemporaryDirectory(prefix="lore-pkg-lto-") as tdname:
         td = pathlib.Path(tdname)
         app = make_fixture(td / "fixture")
         r = run([LANG, "update"], cwd=app)
@@ -215,14 +215,14 @@ def main() -> int:
         out_def_cache = td / "cached_def.bin"
         cc_log.unlink(missing_ok=True)
         rdef = run([LANG, "build", "-o", str(out_def_cache)], cwd=app,
-                   env={"CC": str(cc_wrap), "LANG_CACHE": str(shared)})
+                   env={"CC": str(cc_wrap), "LORE_CACHE": str(shared)})
         cc_log.unlink(missing_ok=True)
         r1 = run([LANG, "build", "--lto", "-o", str(out_c1)], cwd=app,
-                 env={"CC": str(cc_wrap), "LANG_CACHE": str(shared)})
+                 env={"CC": str(cc_wrap), "LORE_CACHE": str(shared)})
         lto_compiles = cc_log.read_text().count(" -c ") if cc_log.exists() else 0
         cc_log.unlink(missing_ok=True)
         r2 = run([LANG, "build", "--lto", "-o", str(out_c2)], cwd=app,
-                 env={"CC": str(cc_wrap), "LANG_CACHE": str(shared)})
+                 env={"CC": str(cc_wrap), "LORE_CACHE": str(shared)})
         second_compiles = cc_log.read_text().count(" -c ") if cc_log.exists() else 0
         bins = sorted(shared.glob("*.bin")) if shared.is_dir() else []
         check("cache_default_and_lto_distinct", rdef.returncode == 0
@@ -234,7 +234,7 @@ def main() -> int:
               out_c1.is_file() and out_c2.is_file() and sha(out_c1) == sha(out_c2))
 
         # Dependency body change invalidates the LTO cache and updates output.
-        write(app.parent / "lib" / "lib.agr",
+        write(app.parent / "lib" / "lib.lore",
               "import libsub;\n\n"
               "global counter: i32 = 3;\n\n"
               "pub i32 lib_add(i32 a, i32 b) {\n"
@@ -252,7 +252,7 @@ def main() -> int:
         out_changed = td / "changed.bin"
         cc_log.unlink(missing_ok=True)
         r = run([LANG, "build", "--lto", "-o", str(out_changed)], cwd=app,
-                env={"CC": str(cc_wrap), "LANG_CACHE": str(shared)})
+                env={"CC": str(cc_wrap), "LORE_CACHE": str(shared)})
         changed_compiles = cc_log.read_text().count(" -c ") if cc_log.exists() else 0
         check("cache_body_change_rebuilds", r.returncode == 0
               and changed_compiles >= 4, f"rc={r.returncode} compiles={changed_compiles} {r.stderr}")
@@ -296,10 +296,10 @@ def main() -> int:
             ll2 = td / "llvm-hit2.bin"
             r = run([LANG, "build", "--lto", "--backend=llvm", "-o", str(ll1)],
                     cwd=app, env={"CC": "/bin/false",
-                                  "LANG_CACHE": str(llvm_cache)})
+                                  "LORE_CACHE": str(llvm_cache)})
             r2 = run([LANG, "build", "--lto", "--backend=llvm", "-o", str(ll2)],
                      cwd=app, env={"CC": "/bin/false",
-                                   "LANG_CACHE": str(llvm_cache)})
+                                   "LORE_CACHE": str(llvm_cache)})
             check("llvm_lto_cache_hit", r.returncode == 0 and r2.returncode == 0
                   and ll1.is_file() and ll2.is_file() and sha(ll1) == sha(ll2)
                   and len(list(llvm_cache.glob("*.bin"))) == 1, r2.stderr)

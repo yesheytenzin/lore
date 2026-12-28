@@ -32,8 +32,8 @@
 #include "runtime/rt.h"
 #include "tools/pkg_semver.h"
 
-#ifndef AEGIR_VERSION
-#define AEGIR_VERSION "0.6.0-m5"
+#ifndef LORE_VERSION
+#define LORE_VERSION "0.6.0-m5"
 #endif
 
 #define PKG_MAX_DEPS 64
@@ -64,7 +64,7 @@ static void pb_puts(PBuf *b, const char *s) {
     pb_add(b, s, strlen(s));
 }
 
-static void pb_fmt(PBuf *b, const char *fmt, ...) AEGIR_PRINTF_FMT(2, 3);
+static void pb_fmt(PBuf *b, const char *fmt, ...) LORE_PRINTF_FMT(2, 3);
 static void pb_fmt(PBuf *b, const char *fmt, ...) {
     char tmp[1024];
     va_list ap;
@@ -98,7 +98,7 @@ typedef struct PkgErr {
 } PkgErr;
 
 static void pkg_err(PkgErr *e, const char *code, const char *fmt, ...)
-    AEGIR_PRINTF_FMT(3, 4);
+    LORE_PRINTF_FMT(3, 4);
 static void pkg_err(PkgErr *e, const char *code, const char *fmt, ...) {
     va_list ap;
     e->code = code;
@@ -134,7 +134,7 @@ static void pkg_err_print(const PkgErr *e, bool json) {
         }
         printf("\"}]}\n");
     } else {
-        fprintf(stderr, "aegir: error[%s]: %s: %s\n",
+        fprintf(stderr, "lore: error[%s]: %s: %s\n",
                 e->code != NULL ? e->code : "E0346",
                 (e->code != NULL && strcmp(e->code, "E0345") == 0)
                     ? "invalid package manifest"
@@ -453,8 +453,8 @@ static void collect_tree_files_rec(const char *dir, const char *rel,
              strcmp(de->d_name, ".git") == 0)) {
             continue;
         }
-        if (strcmp(de->d_name, "lang.lock") == 0 ||
-            strncmp(de->d_name, "lang.lock.tmp.", 14) == 0) {
+        if (strcmp(de->d_name, "lore.lock") == 0 ||
+            strncmp(de->d_name, "lore.lock.tmp.", 14) == 0) {
             continue;
         }
         if (snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) >=
@@ -474,7 +474,7 @@ static void collect_tree_files_rec(const char *dir, const char *rel,
             collect_tree_files_rec(full, rel2, out, only_agr, skip_build_vendor);
         } else if (S_ISREG(sb.st_mode)) {
             size_t n = strlen(de->d_name);
-            if (only_agr && !(n >= 4 && strcmp(de->d_name + n - 4, ".agr") == 0)) {
+            if (only_agr && !(n >= 5 && strcmp(de->d_name + n - 5, ".lore") == 0)) {
                 continue;
             }
             plist_add(out, rel2);
@@ -791,7 +791,7 @@ static bool compiler_constraint_ok(const char *constraint, PkgErr *err) {
         pkg_err(err, "E0345", "invalid compiler constraint '%s'", constraint);
         return false;
     }
-    version_nums(AEGIR_VERSION, &ca, &cb, &cc);
+    version_nums(LORE_VERSION, &ca, &cb, &cc);
     version_nums(tmp, &va, &vb, &vc);
     {
         int cmp = ca != va ? (ca < va ? -1 : 1)
@@ -807,7 +807,7 @@ static bool compiler_constraint_ok(const char *constraint, PkgErr *err) {
         if (!ok) {
             pkg_err(err, "E0346",
                     "compiler %s does not satisfy constraint '%s'",
-                    AEGIR_VERSION, constraint);
+                    LORE_VERSION, constraint);
             return false;
         }
     }
@@ -1022,7 +1022,7 @@ static bool parse_dep_inline(const char *name, const char *val, DepSpec *ds,
             p = q;
         } else if (is_build_script_key(key)) {
             pkg_err(err, "E0345",
-                    "build scripts and hooks are not allowed in Aegir manifests");
+                    "build scripts and hooks are not allowed in Lore manifests");
             return false;
         } else {
             pkg_err(err, "E0345", "unknown dependency field '%s'", key);
@@ -1073,7 +1073,7 @@ static bool parse_dep_inline(const char *name, const char *val, DepSpec *ds,
 }
 
 static bool parse_manifest(const char *dir, Manifest *m, PkgErr *err) {
-    char *path = p_join(dir, "lang.toml");
+    char *path = p_join(dir, "lore.toml");
     char *data = NULL;
     size_t len = 0;
     struct stat sb;
@@ -1082,23 +1082,23 @@ static bool parse_manifest(const char *dir, Manifest *m, PkgErr *err) {
     char *save = NULL;
     memset(m, 0, sizeof(*m));
     if (stat(path, &sb) != 0 || !S_ISREG(sb.st_mode)) {
-        pkg_err(err, "E0345", "missing lang.toml in '%s'", dir);
+        pkg_err(err, "E0345", "missing lore.toml in '%s'", dir);
         free(path);
         return false;
     }
     if ((size_t)sb.st_size > PKG_MAX_MANIFEST_SIZE) {
-        pkg_err(err, "E0345", "lang.toml exceeds 1 MiB limit");
+        pkg_err(err, "E0345", "lore.toml exceeds 1 MiB limit");
         free(path);
         return false;
     }
     if (!p_read_file(path, &data, &len)) {
-        pkg_err(err, "E0345", "cannot read lang.toml");
+        pkg_err(err, "E0345", "cannot read lore.toml");
         free(path);
         return false;
     }
     free(path);
     if (memchr(data, '\0', len) != NULL) {
-        pkg_err(err, "E0345", "lang.toml contains NUL bytes");
+        pkg_err(err, "E0345", "lore.toml contains NUL bytes");
         free(data);
         return false;
     }
@@ -1137,7 +1137,7 @@ static bool parse_manifest(const char *dir, Manifest *m, PkgErr *err) {
             else if (strcmp(buf + 1, "features") == 0) section = 3;
             else if (is_build_script_key(buf + 1)) {
                 pkg_err(err, "E0345",
-                        "build scripts, hooks, and [build] tables are not allowed in Aegir manifests");
+                        "build scripts, hooks, and [build] tables are not allowed in Lore manifests");
                 manifest_free(m);
                 free(data);
                 return false;
@@ -1235,7 +1235,7 @@ static bool parse_manifest(const char *dir, Manifest *m, PkgErr *err) {
                 }
             } else if (is_build_script_key(key)) {
                 pkg_err(err, "E0345",
-                        "build scripts and hooks are not allowed in Aegir manifests");
+                        "build scripts and hooks are not allowed in Lore manifests");
                 manifest_free(m);
                 free(data);
                 return false;
@@ -2057,14 +2057,14 @@ static void resdep_manifest_entry(const Manifest *dm, const char *canon,
         }
         free(cand);
     }
-    cand = p_join(canon, "src/main.agr");
+    cand = p_join(canon, "src/main.lore");
     if (p_is_file(cand)) {
         snprintf(out, cap, "%s", cand);
         free(cand);
         return;
     }
     free(cand);
-    cand = p_join(canon, "main.agr");
+    cand = p_join(canon, "main.lore");
     if (p_is_file(cand)) {
         snprintf(out, cap, "%s", cand);
         free(cand);
@@ -2301,7 +2301,7 @@ static bool res_resolve_spec(Resolver *r, const Manifest *owner,
             free(vp);
         } else if (canon != NULL && r->offline && r->vendor_root != NULL) {
             char *vp = p_join(r->vendor_root, spec->name);
-            char *manifest_v = p_join(vp, "lang.toml");
+            char *manifest_v = p_join(vp, "lore.toml");
             if (p_is_file(manifest_v) && !dir_has_agr(canon)) {
                 char *vc = p_canon_dir(vp);
                 if (vc != NULL) {
@@ -2344,7 +2344,7 @@ static bool res_resolve_spec(Resolver *r, const Manifest *owner,
                     if (strcmp(le->source, "git") != 0 ||
                         strcmp(le->git, spec->path) != 0) {
                         pkg_err(err, "E0346",
-                                "lang.lock source for '%s' differs from manifest",
+                                "lore.lock source for '%s' differs from manifest",
                                 spec->name);
                         free(canon);
                         return false;
@@ -2438,7 +2438,7 @@ static bool res_resolve_spec(Resolver *r, const Manifest *owner,
             }
         } else if (r->offline) {
             pkg_err(err, "E0346",
-                    "git dependency '%s' is not available offline (no vendor tree or lang.lock)",
+                    "git dependency '%s' is not available offline (no vendor tree or lore.lock)",
                     spec->name);
             return false;
         } else {
@@ -2466,7 +2466,7 @@ static bool res_resolve_spec(Resolver *r, const Manifest *owner,
             strcmp(le->git, spec->path) == 0 &&
             strcmp(le->rev, commit != NULL ? commit : "") != 0) {
             pkg_err(err, "E0346",
-                    "git dependency '%s' resolves to %s but lang.lock pins %s",
+                    "git dependency '%s' resolves to %s but lore.lock pins %s",
                     spec->name, commit != NULL ? commit : "?", le->rev);
             manifest_free(&dm);
             free(canon);
@@ -2559,7 +2559,7 @@ static bool res_resolve_spec(Resolver *r, const Manifest *owner,
             if (le == NULL || strcmp(le->source, "registry") != 0 ||
                 strcmp(le->registry, spec->path) != 0) {
                 pkg_err(err, "E0346",
-                        "registry dependency '%s' is not available offline (no matching lang.lock entry)",
+                        "registry dependency '%s' is not available offline (no matching lore.lock entry)",
                         spec->name);
                 return false;
             }
@@ -2621,7 +2621,7 @@ static bool res_resolve_spec(Resolver *r, const Manifest *owner,
             }
             if (strcmp(dm.version, le->version) != 0) {
                 pkg_err(err, "E0346",
-                        "registry dependency '%s' version %s differs from lang.lock %s",
+                        "registry dependency '%s' version %s differs from lore.lock %s",
                         spec->name, dm.version, le->version);
                 manifest_free(&dm);
                 free(canon);
@@ -2876,7 +2876,7 @@ static bool res_resolve_spec(Resolver *r, const Manifest *owner,
             strcmp(le->version, ver->version) == 0 &&
             strcmp(le->checksum, ver->sha256) != 0) {
             pkg_err(err, "E0346",
-                    "registry checksum for '%s' %s differs from lang.lock",
+                    "registry checksum for '%s' %s differs from lore.lock",
                     spec->name, ver->version);
             manifest_free(&dm);
             free(canon);
@@ -3076,16 +3076,16 @@ static bool resolve_all(const Manifest *m, bool offline, bool refresh,
     bool have_key = false;
     char key_path[4096] = "";
     int iter;
-    const char *env_key = getenv("AEGIR_REGISTRY_KEY");
+    const char *env_key = getenv("LORE_REGISTRY_KEY");
     (void)compiler_version;
     memset(out, 0, sizeof(*out)); /* callers free it on failure too */
     memset(&lock, 0, sizeof(lock));
     memset(&r, 0, sizeof(r));
     memset(pcon, 0, sizeof(pcon));
     if (root_dir != NULL) {
-        snprintf(lock_path, sizeof(lock_path), "%s/lang.lock", root_dir);
+        snprintf(lock_path, sizeof(lock_path), "%s/lore.lock", root_dir);
         if (p_is_file(lock_path) && !lock_load_file(lock_path, &lock)) {
-            pkg_err(err, "E0346", "cannot parse lang.lock");
+            pkg_err(err, "E0346", "cannot parse lore.lock");
             return false;
         }
     }
@@ -3219,7 +3219,7 @@ static char *lock_text(const Resolver *r) {
     PBuf b;
     size_t i;
     memset(&b, 0, sizeof(b));
-    pb_puts(&b, "# Generated by Aegir package manager. Do not edit by hand.\n");
+    pb_puts(&b, "# Generated by Lore package manager. Do not edit by hand.\n");
     pb_puts(&b, "version = 1\n");
     for (i = 0; i < r->count; i++) {
         const ResDep *d = &r->items[i];
@@ -3562,7 +3562,7 @@ static bool pkg_fill_graph(PkgContext *ctx, const PkgOptions *opts,
     for (i = 0; i < n; i++) {
         ctx_compute_deps_desc(ctx, i);
         ctx->pkg_keys[i] = pkg_artifact_key(
-            AEGIR_VERSION, target, opt_level, check_elision, trap_frames,
+            LORE_VERSION, target, opt_level, check_elision, trap_frames,
             opts != NULL && opts->backend != NULL ? opts->backend : "c",
             config, ctx->pkg_features[i], ctx->pkg_source_hashes[i],
             ctx->pkg_deps_desc[i]);
@@ -3683,7 +3683,7 @@ static bool pkg_build_dep_artifacts(PkgContext *ctx, const PkgOptions *opts) {
                                             ? ctx->pkg_entries[i] : NULL;
                     if (devnull >= 0) {
                         (void)dup2(devnull, 1);
-                        if (!getenv("AEGIR_PKG_DEBUG")) (void)dup2(devnull, 2);
+                        if (!getenv("LORE_PKG_DEBUG")) (void)dup2(devnull, 2);
                         close(devnull);
                     }
                     memset(errbuf, 0, sizeof(errbuf));
@@ -3695,14 +3695,14 @@ static bool pkg_build_dep_artifacts(PkgContext *ctx, const PkgOptions *opts) {
                             ctx->pkg_keys[i], ctx->pkg_ifaces[i],
                             ctx->pkg_layouts[i], ctx->pkg_source_hashes[i],
                             ctx->pkg_deps_desc[i], ctx->pkg_features[i],
-                            AEGIR_VERSION, target, config, backend, opt_level,
+                            LORE_VERSION, target, config, backend, opt_level,
                             check_elision, trap_frames, infos, n, errbuf,
                             sizeof(errbuf), &had_diag);
                     if (art_ok) {
                         _exit(0);
                     }
                     if (had_diag) _exit(0);
-                    if (getenv("AEGIR_PKG_DEBUG")) fprintf(stderr, "DBG failed %s: %s\n", ctx->pkg_names[i], errbuf);
+                    if (getenv("LORE_PKG_DEBUG")) fprintf(stderr, "DBG failed %s: %s\n", ctx->pkg_names[i], errbuf);
                     if (errbuf[0] != '\0') {
                         size_t el = strlen(errbuf);
                         ssize_t wr = write(2, errbuf, el);
@@ -3798,7 +3798,7 @@ int pkg_prepare(const char *input, const PkgOptions *opts, PkgContext *ctx,
     pkg_context_init(ctx);
     if (input != NULL) {
         if (p_is_dir(input)) {
-            char *mp = p_join(input, "lang.toml");
+            char *mp = p_join(input, "lore.toml");
             if (p_is_file(mp)) {
                 manifest_dir = xdup_p(input);
                 has_manifest = true;
@@ -3807,7 +3807,7 @@ int pkg_prepare(const char *input, const PkgOptions *opts, PkgContext *ctx,
             free(mp);
         } else {
             char *idir = p_dirname(input);
-            char *mp = p_join(idir, "lang.toml");
+            char *mp = p_join(idir, "lore.toml");
             if (p_is_file(mp)) {
                 manifest_dir = xdup_p(idir);
                 has_manifest = true;
@@ -3817,7 +3817,7 @@ int pkg_prepare(const char *input, const PkgOptions *opts, PkgContext *ctx,
         }
     }
     if (!has_manifest) {
-        char *mp = p_join(".", "lang.toml");
+        char *mp = p_join(".", "lore.toml");
         if (p_is_file(mp)) {
             manifest_dir = xdup_p(".");
             has_manifest = true;
@@ -3827,7 +3827,7 @@ int pkg_prepare(const char *input, const PkgOptions *opts, PkgContext *ctx,
     if (!has_manifest) {
         if (input == NULL) {
             if (require_input_if_no_manifest) {
-                pkg_err(&err, "E0345", "no lang.toml found in current directory");
+                pkg_err(&err, "E0345", "no lore.toml found in current directory");
                 pkg_err_print(&err, opts != NULL && opts->json);
                 return 1;
             }
@@ -3850,7 +3850,7 @@ int pkg_prepare(const char *input, const PkgOptions *opts, PkgContext *ctx,
         }
         ctx->dep_interface_hash = xdup_p("");
         ctx->lock_hash = xdup_p("");
-        aegir_set_dependency_roots(NULL, 0);
+        lore_set_dependency_roots(NULL, 0);
         return 0;
     }
     if (!parse_manifest(manifest_dir, &m, &err)) {
@@ -3868,7 +3868,7 @@ int pkg_prepare(const char *input, const PkgOptions *opts, PkgContext *ctx,
     }
     ctx->active = true;
     ctx->root = xdup_p(root_canon);
-    ctx->manifest_path = p_join(root_canon, "lang.toml");
+    ctx->manifest_path = p_join(root_canon, "lore.toml");
     ctx->name = xdup_p(m.name);
     ctx->version = xdup_p(m.version);
     if (input != NULL) {
@@ -3876,8 +3876,8 @@ int pkg_prepare(const char *input, const PkgOptions *opts, PkgContext *ctx,
     } else if (m.entry[0] != '\0') {
         entry_path = p_join(root_canon, m.entry);
     } else {
-        char *c1 = p_join(root_canon, "src/main.agr");
-        char *c2 = p_join(root_canon, "main.agr");
+        char *c1 = p_join(root_canon, "src/main.lore");
+        char *c2 = p_join(root_canon, "main.lore");
         if (p_is_file(c1)) {
             entry_path = c1;
             free(c2);
@@ -3891,8 +3891,8 @@ int pkg_prepare(const char *input, const PkgOptions *opts, PkgContext *ctx,
         }
     }
     if (!p_is_file(entry_path) || !((strlen(entry_path) >= 4 &&
-            strcmp(entry_path + strlen(entry_path) - 4, ".agr") == 0))) {
-        pkg_err(&err, "E0345", "package entry '%s' does not exist or is not .agr",
+            strcmp(entry_path + strlen(entry_path) - 5, ".lore") == 0))) {
+        pkg_err(&err, "E0345", "package entry '%s' does not exist or is not .lore",
                 entry_path);
         free(entry_path);
         manifest_free(&m);
@@ -3937,7 +3937,7 @@ int pkg_prepare(const char *input, const PkgOptions *opts, PkgContext *ctx,
         bool refresh = !offline && opts != NULL && opts->update;
         if (!resolve_all(&m, offline, refresh, vendor_root, root_canon,
                          cache_root, write_artifacts ? artifact_dir : NULL,
-                         AEGIR_VERSION, &res, &err)) {
+                         LORE_VERSION, &res, &err)) {
             free(vendor_root);
             rc = 1;
             goto cleanup;
@@ -3945,7 +3945,7 @@ int pkg_prepare(const char *input, const PkgOptions *opts, PkgContext *ctx,
         free(vendor_root);
     }
     expected_lock = lock_text(&res);
-    lock_path = p_join(root_canon, "lang.lock");
+    lock_path = p_join(root_canon, "lore.lock");
     if (p_is_file(lock_path)) {
         if (!p_read_file(lock_path, &lock_data, &lock_len)) {
             lock_data = NULL;
@@ -3953,7 +3953,7 @@ int pkg_prepare(const char *input, const PkgOptions *opts, PkgContext *ctx,
     }
     if (opts != NULL && opts->update) {
         if (!p_write_atomic(lock_path, expected_lock, strlen(expected_lock))) {
-            pkg_err(&err, "E0346", "cannot write lang.lock");
+            pkg_err(&err, "E0346", "cannot write lore.lock");
             rc = 1;
             goto cleanup;
         }
@@ -3963,21 +3963,21 @@ int pkg_prepare(const char *input, const PkgOptions *opts, PkgContext *ctx,
         if (strlen(expected_lock) != lock_len ||
             memcmp(lock_data, expected_lock, lock_len) != 0) {
             pkg_err(&err, "E0346",
-                    "lang.lock is out of date (run 'aegir update' or 'aegir add')%s",
+                    "lore.lock is out of date (run 'lore update' or 'lore add')%s",
                     opts != NULL && opts->locked ? " (--locked)" : "");
             rc = 1;
             goto cleanup;
         }
     } else {
         if (opts != NULL && opts->locked) {
-            pkg_err(&err, "E0346", "lang.lock is missing (--locked)");
+            pkg_err(&err, "E0346", "lore.lock is missing (--locked)");
             rc = 1;
             goto cleanup;
         }
         if (res.count > 0) {
             if (!p_write_atomic(lock_path, expected_lock,
                                 strlen(expected_lock))) {
-                pkg_err(&err, "E0346", "cannot write lang.lock");
+                pkg_err(&err, "E0346", "cannot write lore.lock");
                 rc = 1;
                 goto cleanup;
             }
@@ -4041,7 +4041,7 @@ int pkg_prepare(const char *input, const PkgOptions *opts, PkgContext *ctx,
                 ctx_add_dep_root(ctx, d->canon);
             }
         }
-        aegir_set_dependency_roots((const char *const *)ctx->dep_roots,
+        lore_set_dependency_roots((const char *const *)ctx->dep_roots,
                                    ctx->ndep_roots);
     }
     /* Hashes for cache key. */
@@ -4141,7 +4141,7 @@ bool pkg_compute_cache_key(PkgContext *ctx, const PkgOptions *opts,
     memset(&b, 0, sizeof(b));
     pb_fmt(&b, "version=%s\nir=%u\nabi=%u\ntarget=%s\nbackend=%s\nlto=%d\npgo_generate=%s\npgo_use=%s\npgo_id=%s\nopt=%d\nnative=%d\ncheck_elision=%d\ntrap_frames=%d\nconfig=%s\n",
            compiler_version, (unsigned)BC_VERSION,
-           (unsigned)AEGIR_RT_ABI_VERSION, pkg_target_name(),
+           (unsigned)LORE_RT_ABI_VERSION, pkg_target_name(),
            opts != NULL && opts->backend != NULL ? opts->backend : "c",
            opts != NULL && opts->lto ? 1 : 0,
            opts != NULL && opts->pgo_generate != NULL
@@ -4173,7 +4173,7 @@ bool pkg_compute_cache_key(PkgContext *ctx, const PkgOptions *opts,
     ctx->cache_key = (char *)xmalloc_or_fatal(65);
     sha256_hex(d, ctx->cache_key);
     free(ctx->cache_dir);
-    env_cache = getenv("LANG_CACHE");
+    env_cache = getenv("LORE_CACHE");
     if (env_cache != NULL && env_cache[0] != '\0') {
         ctx->cache_dir = xdup_p(env_cache);
     } else {
@@ -4338,10 +4338,10 @@ bool pkg_record_root_artifact(PkgContext *ctx, const void *compile,
     }
     memset(errbuf, 0, sizeof(errbuf));
     ok = pkg_record_package_artifact(
-        ctx->root, ctx->name, ctx->version, (const AegirCompile *)compile,
+        ctx->root, ctx->name, ctx->version, (const LoreCompile *)compile,
         (const BcModule *)mod, ctx->artifact_dir, ctx->artifact_key,
         ctx->iface_hash, ctx->layout_hash, ctx->source_hash, ctx->deps_desc,
-        ctx->features_csv, AEGIR_VERSION, pkg_target_name(),
+        ctx->features_csv, LORE_VERSION, pkg_target_name(),
         ctx->artifact_config != NULL ? ctx->artifact_config : "release",
         ctx->artifact_backend != NULL ? ctx->artifact_backend : "c",
         ctx->artifact_opt_level, ctx->artifact_check_elision,
@@ -4417,7 +4417,7 @@ static char *manifest_text(const Manifest *m) {
 
 static bool write_manifest(const char *dir, const Manifest *m) {
     char *text = manifest_text(m);
-    char *path = p_join(dir, "lang.toml");
+    char *path = p_join(dir, "lore.toml");
     bool ok = p_write_atomic(path, text, strlen(text));
     free(text);
     free(path);
@@ -4429,7 +4429,7 @@ static bool resolve_at_root(const Manifest *m, const char *root, bool offline,
     char *vendor = p_join(root, "vendor");
     char *cache = p_join(root, "build/deps");
     bool ok = resolve_all(m, offline, refresh, vendor, root, cache, NULL,
-                          AEGIR_VERSION, r, err);
+                          LORE_VERSION, r, err);
     free(vendor);
     free(cache);
     return ok;
@@ -4444,9 +4444,9 @@ static bool regenerate_lock(const Manifest *m, const char *root, bool refresh,
         return false;
     }
     text = lock_text(&r);
-    lock_path = p_join(root, "lang.lock");
+    lock_path = p_join(root, "lore.lock");
     if (!p_write_atomic(lock_path, text, strlen(text))) {
-        pkg_err(err, "E0346", "cannot write lang.lock");
+        pkg_err(err, "E0346", "cannot write lore.lock");
         free(lock_path);
         free(text);
         resolver_free(&r);
@@ -4568,11 +4568,11 @@ static int cmd_pkg_add(int argc, char **argv) {
         else if (strcmp(a, "--features") == 0 && i + 1 < argc) feat = argv[++i];
         else if (strncmp(a, "--features=", 11) == 0) feat = a + 11;
         else if (a[0] == '-' && a[1] != '\0') {
-            fprintf(stderr, "aegir: error: unknown add option '%s'\n", a);
+            fprintf(stderr, "lore: error: unknown add option '%s'\n", a);
             return 2;
         } else if (name == NULL) name = a;
         else {
-            fprintf(stderr, "aegir: error: unexpected argument '%s'\n", a);
+            fprintf(stderr, "lore: error: unexpected argument '%s'\n", a);
             return 2;
         }
     }
@@ -4581,7 +4581,7 @@ static int cmd_pkg_add(int argc, char **argv) {
     if (git_url != NULL) nsrc++;
     if (reg_url != NULL) nsrc++;
     if (name == NULL || nsrc != 1) {
-        fprintf(stderr, "aegir: error: usage: aegir add <name> --path <dir> | --git <url> [--rev r] | --registry <url> [--version v] [--features a,b]\n");
+        fprintf(stderr, "lore: error: usage: lore add <name> --path <dir> | --git <url> [--rev r] | --registry <url> [--version v] [--features a,b]\n");
         return 2;
     }
     if (rev != NULL && git_url == NULL) {
@@ -4685,7 +4685,7 @@ static int cmd_pkg_add(int argc, char **argv) {
     m.ndeps++;
     memcpy(&m2, &m, sizeof(m));
     if (!write_manifest(".", &m)) {
-        pkg_err(&err, "E0346", "cannot write lang.toml");
+        pkg_err(&err, "E0346", "cannot write lore.toml");
         manifest_free(&m);
         pkg_err_print(&err, json);
         return 1;
@@ -4725,12 +4725,12 @@ static int cmd_pkg_remove(int argc, char **argv) {
     for (i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--json") == 0) json = true;
         else if (argv[i][0] == '-' && argv[i][1] != '\0') {
-            fprintf(stderr, "aegir: error: unknown remove option '%s'\n", argv[i]);
+            fprintf(stderr, "lore: error: unknown remove option '%s'\n", argv[i]);
             return 2;
         } else if (name == NULL) name = argv[i];
     }
     if (name == NULL) {
-        fprintf(stderr, "aegir: error: usage: aegir remove <name>\n");
+        fprintf(stderr, "lore: error: usage: lore remove <name>\n");
         return 2;
     }
     if (!parse_manifest(".", &m, &err)) {
@@ -4757,7 +4757,7 @@ static int cmd_pkg_remove(int argc, char **argv) {
         }
     }
     if (!write_manifest(".", &m)) {
-        pkg_err(&err, "E0346", "cannot write lang.toml");
+        pkg_err(&err, "E0346", "cannot write lore.toml");
         manifest_free(&m);
         pkg_err_print(&err, json);
         return 1;
@@ -4797,7 +4797,7 @@ static int cmd_pkg_update(int argc, char **argv) {
         else if (strcmp(argv[i], "--locked") == 0) locked = true;
         else if (strncmp(argv[i], "--features=", 11) == 0) snprintf(features, sizeof(features), "%s", argv[i] + 11);
         else if (argv[i][0] == '-' && argv[i][1] != '\0') {
-            fprintf(stderr, "aegir: error: unknown update option '%s'\n", argv[i]);
+            fprintf(stderr, "lore: error: unknown update option '%s'\n", argv[i]);
             return 2;
         }
     }
@@ -4824,9 +4824,9 @@ static int cmd_pkg_update(int argc, char **argv) {
         lockt = lock_text(&rr);
         resolver_free(&rr);
         {
-            char *lp = p_join(root, "lang.lock");
+            char *lp = p_join(root, "lore.lock");
             if (!p_write_atomic(lp, lockt, strlen(lockt))) {
-                pkg_err(&err, "E0346", "cannot write lang.lock");
+                pkg_err(&err, "E0346", "cannot write lore.lock");
                 free(lp);
                 free(lockt);
                 free(root);
@@ -4848,7 +4848,7 @@ static int cmd_pkg_update(int argc, char **argv) {
         while ((q = strstr(q, "[[package]]")) != NULL) { cnt++; q += 11; }
         printf("{\"schema_version\":1,\"ok\":true,\"packages\":%zu}\n", cnt);
     } else {
-        printf("updated lang.lock\n");
+        printf("updated lore.lock\n");
     }
     free(lockt);
     free(root);
@@ -4868,7 +4868,7 @@ static int cmd_pkg_tree(int argc, char **argv) {
         if (strcmp(argv[i], "--json") == 0) json = true;
         else if (strcmp(argv[i], "--offline") == 0) offline = true;
         else if (argv[i][0] == '-' && argv[i][1] != '\0') {
-            fprintf(stderr, "aegir: error: unknown tree option '%s'\n", argv[i]);
+            fprintf(stderr, "lore: error: unknown tree option '%s'\n", argv[i]);
             return 2;
         }
     }
@@ -4919,7 +4919,7 @@ static int cmd_pkg_fetch(int argc, char **argv) {
         else if (strcmp(argv[i], "--offline") == 0) offline = true;
         else if (strcmp(argv[i], "--locked") == 0) locked = true;
         else if (argv[i][0] == '-' && argv[i][1] != '\0') {
-            fprintf(stderr, "aegir: error: unknown fetch option '%s'\n", argv[i]);
+            fprintf(stderr, "lore: error: unknown fetch option '%s'\n", argv[i]);
             return 2;
         }
     }
@@ -4942,10 +4942,10 @@ static int cmd_pkg_fetch(int argc, char **argv) {
         pkg_err_print(&err, json);
         return 1;
     }
-    lockpath = p_join(root, "lang.lock");
+    lockpath = p_join(root, "lore.lock");
     if (p_is_file(lockpath)) {
         if (!p_read_file(lockpath, &existing, &elen)) {
-            pkg_err(&err, "E0346", "cannot read lang.lock");
+            pkg_err(&err, "E0346", "cannot read lore.lock");
             free(lockpath);
             free(root);
             free(text);
@@ -4956,7 +4956,7 @@ static int cmd_pkg_fetch(int argc, char **argv) {
         }
         if (strcmp(existing, text) != 0) {
             if (locked) {
-                pkg_err(&err, "E0346", "lang.lock is out of date (--locked)");
+                pkg_err(&err, "E0346", "lore.lock is out of date (--locked)");
                 free(existing);
                 free(lockpath);
                 free(root);
@@ -4969,7 +4969,7 @@ static int cmd_pkg_fetch(int argc, char **argv) {
             (void)p_write_atomic(lockpath, text, strlen(text));
         }
     } else if (locked) {
-        pkg_err(&err, "E0346", "lang.lock is missing (--locked)");
+        pkg_err(&err, "E0346", "lore.lock is missing (--locked)");
         free(lockpath);
         free(root);
         free(text);
@@ -5007,7 +5007,7 @@ static int cmd_pkg_vendor(int argc, char **argv) {
         else if (strcmp(argv[i], "--check") == 0) check = true;
         else if (strcmp(argv[i], "--offline") == 0) offline = true;
         else if (argv[i][0] == '-' && argv[i][1] != '\0') {
-            fprintf(stderr, "aegir: error: unknown vendor option '%s'\n", argv[i]);
+            fprintf(stderr, "lore: error: unknown vendor option '%s'\n", argv[i]);
             return 2;
         }
     }
@@ -5086,7 +5086,7 @@ static int cmd_pkg_vendor(int argc, char **argv) {
         }
         free(sums.data);
         text = lock_text(&r);
-        lockpath = p_join(root, "lang.lock");
+        lockpath = p_join(root, "lore.lock");
         (void)p_write_atomic(lockpath, text, strlen(text));
         free(lockpath);
         free(text);
@@ -5161,10 +5161,10 @@ static int cmd_pkg_audit(int argc, char **argv) {
             /* audit always verifies the lock */
         }
         else if (argv[i][0] == '-' && argv[i][1] != '\0') {
-            fprintf(stderr, "aegir: error: unknown audit option '%s'\n", argv[i]);
+            fprintf(stderr, "lore: error: unknown audit option '%s'\n", argv[i]);
             return 2;
         } else {
-            fprintf(stderr, "aegir: error: unexpected argument '%s'\n", argv[i]);
+            fprintf(stderr, "lore: error: unexpected argument '%s'\n", argv[i]);
             return 2;
         }
     }
@@ -5186,14 +5186,14 @@ static int cmd_pkg_audit(int argc, char **argv) {
         return 1;
     }
     expected = lock_text(&r);
-    lock_path = p_join(root, "lang.lock");
+    lock_path = p_join(root, "lore.lock");
     if (!p_is_file(lock_path)) {
-        pkg_err(&err, "E0346", "lang.lock is missing");
+        pkg_err(&err, "E0346", "lore.lock is missing");
         goto fail;
     }
     if (!p_read_file(lock_path, &existing, &elen) ||
         strcmp(existing, expected) != 0) {
-        pkg_err(&err, "E0346", "lang.lock is out of date");
+        pkg_err(&err, "E0346", "lore.lock is out of date");
         goto fail;
     }
     {
@@ -5299,7 +5299,7 @@ bool pkg_is_command(const char *cmd) {
 
 int cmd_pkg(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "aegir: error: missing package command\n");
+        fprintf(stderr, "lore: error: missing package command\n");
         return 2;
     }
     if (strcmp(argv[1], "add") == 0) return cmd_pkg_add(argc, argv);
@@ -5309,6 +5309,6 @@ int cmd_pkg(int argc, char **argv) {
     if (strcmp(argv[1], "fetch") == 0) return cmd_pkg_fetch(argc, argv);
     if (strcmp(argv[1], "vendor") == 0) return cmd_pkg_vendor(argc, argv);
     if (strcmp(argv[1], "audit") == 0) return cmd_pkg_audit(argc, argv);
-    fprintf(stderr, "aegir: error: unknown package command '%s'\n", argv[1]);
+    fprintf(stderr, "lore: error: unknown package command '%s'\n", argv[1]);
     return 2;
 }

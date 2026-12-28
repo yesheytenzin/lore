@@ -51,7 +51,7 @@ jobs:
       - name: Build release
         run: make CONFIG=release -j"$(nproc)"
       - name: Property tests (extended seed range)
-        run: PROP_SEEDS=50 tests/properties/run-properties.sh build/release/aegir
+        run: PROP_SEEDS=50 tests/properties/run-properties.sh build/release/lore
 
   mutation-nightly:
     runs-on: ubuntu-24.04
@@ -94,7 +94,7 @@ jobs:
         run: |
           set -eu
           SHA1=$(sha256sum build/release/stage2/bootstrap.c | awk '{print $1}')
-          build/release/stage2/langc bootstrap/main.agr stdlib > /tmp/again.c
+          build/release/stage2/langc bootstrap/main.lore stdlib > /tmp/again.c
           cmp build/release/stage2/bootstrap.c /tmp/again.c
           make CONFIG=release selfhost-test
           echo "bootstrap release C sha256=$SHA1 reproducible"

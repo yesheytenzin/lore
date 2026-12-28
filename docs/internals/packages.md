@@ -7,10 +7,10 @@ boundaries.
 
 ## Flow
 
-1. `pkg_prepare(input, opts, ctx, ...)` locates `lang.toml` in the input's
+1. `pkg_prepare(input, opts, ctx, ...)` locates `lore.toml` in the input's
    directory or the current directory. Without a manifest it enters
    **single-file mode** (no package cache, no dependency roots) so
-   `aegir run file.agr` remains zero-setup; native single-file builds use the
+   `lore run file.lore` remains zero-setup; native single-file builds use the
    separate content-addressed object cache in the driver
    (`docs/internals/pipeline.md`, `spec/tooling.md` §17.11).
 2. Manifest parsing is a strict bounded TOML-subset parser (1 MiB file, 1023
@@ -34,9 +34,9 @@ boundaries.
    `<root>/build/deps/registry/`. Cycles, nesting >= 32, version/source
    conflicts, and unsatisfied constraints are `E0346`. Registry HTTP fetches
    use argv-only `curl` over HTTPS with `--proto-redir =https` and bounded
-   size/redirects; optional `$AEGIR_REGISTRY_CA_FILE` pins a regular CA file;
-   optional bearer auth comes from `$AEGIR_REGISTRY_TOKEN` or a bounded
-   non-symlink `$AEGIR_REGISTRY_TOKEN_FILE`, passed via a mode-0600 transient
+   size/redirects; optional `$LORE_REGISTRY_CA_FILE` pins a regular CA file;
+   optional bearer auth comes from `$LORE_REGISTRY_TOKEN` or a bounded
+   non-symlink `$LORE_REGISTRY_TOKEN_FILE`, passed via a mode-0600 transient
    `curl --config` file (never argv/logs). Cached registry indexes/files carry
    `.sha256` sidecars verified on reuse; online `update`/`fetch`/`vendor`
    refresh, offline fails on missing/corrupt cache, and offline extracted
@@ -45,7 +45,7 @@ boundaries.
    untouched. Network fetch uses `mkstemp` temp files and checks regular-file
    size bounds before rename.
 4. Each package's interface descriptor is generated (cached by package
-   identity + source tree hash) from its `.agr` declarations, exporting only
+   identity + source tree hash) from its `.lore` declarations, exporting only
    `pub` items: public types, generic signatures, ABI hash, and layout hash.
    Private/non-pub declarations are module-private (`E0368` cross-module) and
    omitted. The descriptor hash is the package `interface` recorded in the
@@ -54,15 +54,15 @@ boundaries.
    `[[package]]` entries with name, version, source, source locator
    `path`/`git`+`rev`/`registry`+`checksum`(+`signature`), `hash` tree hash,
    `interface`, features). Existing locks must match byte-for-byte; `--locked`
-   additionally requires existence. `aegir update`/`add`/`remove`/`fetch`/
-   `vendor` regenerate the lock atomically. `aegir audit` checks lock
+   additionally requires existence. `lore update`/`add`/`remove`/`fetch`/
+   `vendor` regenerate the lock atomically. `lore audit` checks lock
    consistency plus vendor checksums and symlink absence.
 6. If a `vendor` tree exists, tree hashes are verified against the resolved
-   lock hash; mismatches fail `E0346` before compilation. `aegir vendor`
+   lock hash; mismatches fail `E0346` before compilation. `lore vendor`
    refuses symlinks and skips `build`, `vendor`, `.git`; it writes
    `vendor/checksums.txt`. `--offline` resolves remote dependencies from
    `vendor/<name>` (or the local source cache) using the matching lock entry.
-7. Dependency roots are passed to the front end (`aegir_set_dependency_roots`)
+7. Dependency roots are passed to the front end (`lore_set_dependency_roots`)
    in sorted name order; module imports search entry dir, stdlib, then these
    roots (`spec/modules.md` §14.1). Within a compilation the stdlib/entry
    directories are resolved once and module files are deduplicated by
@@ -73,14 +73,14 @@ boundaries.
 Under `<root>/build/<config>/artifacts/`:
 
 * `interfaces/<hash>.iface` — content-addressed interface descriptors
-  (`aegir-interface 1`, exports/type layouts/generic signatures/ABI/layout
+  (`lore-interface 1`, exports/type layouts/generic signatures/ABI/layout
   hashes); the descriptor-generation cache key includes compiler version,
   IR version, runtime ABI, target, package identity, and source tree hash so
   compiler/IR/ABI changes invalidate cached parses.
 * `packages/<name>/<key>.{ir,meta}` — per-package normalized link-ready IR
   artifacts and metadata. The key hashes compiler/IR/ABI/target, backend,
   config, optimization/check-elision/trap-frames flags, features, package
-  source hash (tree hash excluding `build`/`vendor`/`.git`/`lang.lock`/
+  source hash (tree hash excluding `build`/`vendor`/`.git`/`lore.lock`/
   symlinks), and sorted reachable dependency interface hashes. `.ir` contains
   only the package's own verified/optimized functions in canonical symbolic
   form (structural type keys, callee signatures, literal strings); `.meta`
@@ -108,16 +108,16 @@ resolution, deterministic binaries, and cache-key/cache-hit correctness.
 
 ## Content-addressed executable cache
 
-In package mode, `aegir build` / `aegir run --release` computes a SHA-256 key
+In package mode, `lore build` / `lore run --release` computes a SHA-256 key
 over compiler version, compiler executable identity, selected compiler
 (`$CC` or `$LLVM_CC`/`clang`) identity and `--version`, `rt.h` hash, IR
 version, runtime ABI version, target, backend name, LTO flag, PGO
 generate/use paths and `--pgo-use` profile SHA-256, optimization level,
 native/check-elision/trap-frames flags, config, features CSV, package tree
-hash (excluding `build`, `vendor`, `.git`, `lang.lock`, and symlinks),
+hash (excluding `build`, `vendor`, `.git`, `lore.lock`, and symlinks),
 dependency-interface hash, and lock hash. `--link` builds bypass
 the executable cache. Cache entries live in
-`<root>/build/<config>/cache/<key>.{bin,meta}` (override with `LANG_CACHE`)
+`<root>/build/<config>/cache/<key>.{bin,meta}` (override with `LORE_CACHE`)
 and use `O_NOFOLLOW` bounded reads plus temporary file + rename writes. Hits
 re-hash the bounded `.bin` contents against `.meta` before executing/copying,
 and require the root package IR artifact to be valid (a corrupted artifact
@@ -129,9 +129,9 @@ reads/writes; `--emit` never caches.
 
 ## Single-file native object cache
 
-Non-package builds (no `lang.toml`) cache compiled objects rather than final
+Non-package builds (no `lore.toml`) cache compiled objects rather than final
 executables in `src/driver/driver.c`:
-`<cwd>/build/<config>/cache/<key>.{o,meta}` (override `LANG_CACHE`). The key
+`<cwd>/build/<config>/cache/<key>.{o,meta}` (override `LORE_CACHE`). The key
 hashes the canonical encoded optimized module plus line/column spans, source
 path used for `#line`/trap frames, optimization/check-elision/trap-frames/
 config flags, backend name, LTO flag, PGO generate/use paths and `--pgo-use`

@@ -33,12 +33,12 @@ static double fe_now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
 }
 
-void aegir_set_dependency_roots(const char *const *roots, size_t n) {
+void lore_set_dependency_roots(const char *const *roots, size_t n) {
     g_dep_roots = roots;
     g_ndep_roots = n;
 }
 
-void aegir_set_stdlib_root(const char *root) {
+void lore_set_stdlib_root(const char *root) {
     free(g_stdlib_root);
     g_stdlib_root = NULL;
     if (root != NULL && root[0] != '\0') {
@@ -81,7 +81,7 @@ static char *fe_locate_stdlib_dir(void) {
     char *selfd;
     struct stat sb;
     if (env == NULL || env[0] == '\0') {
-        env = getenv("AEGIR_STDLIB");
+        env = getenv("LORE_STDLIB");
     }
     if (env != NULL && env[0] != '\0') {
         if (stat(env, &sb) == 0 && S_ISDIR(sb.st_mode)) {
@@ -204,17 +204,17 @@ static char *fe_find_module_file(const char *root, const ImportDecl *imp) {
     }
     rel[len] = '\0';
     {
-        size_t n = strlen(root) + 1u + len + 5u;
+        size_t n = strlen(root) + 1u + len + 6u;
         path = (char *)xmalloc_or_fatal(n);
-        snprintf(path, n, "%s/%s.agr", root, rel);
+        snprintf(path, n, "%s/%s.lore", root, rel);
         if (stat(path, &sb) == 0 && S_ISREG(sb.st_mode)) {
             free(rel);
             return path;
         }
         free(path);
-        n = strlen(root) + 1u + len + 9u;
+        n = strlen(root) + 1u + len + 10u;
         path = (char *)xmalloc_or_fatal(n);
-        snprintf(path, n, "%s/%s/mod.agr", root, rel);
+        snprintf(path, n, "%s/%s/mod.lore", root, rel);
         if (stat(path, &sb) == 0 && S_ISREG(sb.st_mode)) {
             free(rel);
             return path;
@@ -291,19 +291,19 @@ static char *fe_entry_dir(const char *entry_path) {
     return fe_xstrdup(".");
 }
 
-void aegir_compile_init(AegirCompile *c) {
+void lore_compile_init(LoreCompile *c) {
     memset(c, 0, sizeof(*c));
     arena_init(&c->arena);
     source_map_init(&c->map);
 }
 
-void aegir_compile_destroy(AegirCompile *c) {
+void lore_compile_destroy(LoreCompile *c) {
     size_t i;
     if (c == NULL) {
         return;
     }
     for (i = 0; i < c->nextras; i++) {
-        AegirExtraModule *m = c->extras[i];
+        LoreExtraModule *m = c->extras[i];
         if (m != NULL) {
             free(m->path);
             token_list_free(&m->tokens);
@@ -327,7 +327,7 @@ void aegir_compile_destroy(AegirCompile *c) {
     memset(c, 0, sizeof(*c));
 }
 
-static int fe_load_module(AegirCompile *out, const char *display_path,
+static int fe_load_module(LoreCompile *out, const char *display_path,
                           const char *canon, bool is_entry,
                           const uint8_t *preloaded, size_t preloaded_len,
                           size_t *out_mod_idx, Diag *diag,
@@ -338,7 +338,7 @@ static int fe_load_module(AegirCompile *out, const char *display_path,
     int err_no = 0;
     SourceFile *src;
     TokenList *tokens;
-    AegirExtraModule *extra = NULL;
+    LoreExtraModule *extra = NULL;
     size_t base = 0;
     size_t mod_idx;
     double t0;
@@ -383,7 +383,7 @@ static int fe_load_module(AegirCompile *out, const char *display_path,
         out->data = data;
         source_init_take(src, data, len);
     } else {
-        extra = (AegirExtraModule *)calloc(1, sizeof(AegirExtraModule));
+        extra = (LoreExtraModule *)calloc(1, sizeof(LoreExtraModule));
         if (extra == NULL) {
             free(data);
             return 2;
@@ -394,8 +394,8 @@ static int fe_load_module(AegirCompile *out, const char *display_path,
         source_init_take(src, data, len);
         if (out->nextras == out->extras_cap) {
             size_t new_cap = out->extras_cap == 0 ? 8 : out->extras_cap * 2;
-            AegirExtraModule **tmp = (AegirExtraModule **)realloc(
-                out->extras, new_cap * sizeof(AegirExtraModule *));
+            LoreExtraModule **tmp = (LoreExtraModule **)realloc(
+                out->extras, new_cap * sizeof(LoreExtraModule *));
             if (tmp == NULL) {
                 return 2;
             }
@@ -435,8 +435,8 @@ static int fe_load_module(AegirCompile *out, const char *display_path,
     }
     if (out->nmods == out->mods_cap) {
         size_t new_cap = out->mods_cap == 0 ? 8 : out->mods_cap * 2;
-        AegirLoadedModule *tmp = (AegirLoadedModule *)realloc(
-            out->mods, new_cap * sizeof(AegirLoadedModule));
+        LoreLoadedModule *tmp = (LoreLoadedModule *)realloc(
+            out->mods, new_cap * sizeof(LoreLoadedModule));
         if (tmp == NULL) {
             return 2;
         }
@@ -444,7 +444,7 @@ static int fe_load_module(AegirCompile *out, const char *display_path,
         out->mods_cap = new_cap;
     }
     mod_idx = out->nmods++;
-    memset(&out->mods[mod_idx], 0, sizeof(AegirLoadedModule));
+    memset(&out->mods[mod_idx], 0, sizeof(LoreLoadedModule));
     out->mods[mod_idx].display_path = fe_xstrdup(display_path);
     out->mods[mod_idx].canon = fe_xstrdup(canon);
     out->mods[mod_idx].src = src;
@@ -458,10 +458,10 @@ static int fe_load_module(AegirCompile *out, const char *display_path,
     return 0;
 }
 
-static int fe_process_imports(AegirCompile *out, size_t mod_idx,
+static int fe_process_imports(LoreCompile *out, size_t mod_idx,
                               const char *entry_path, Diag *diag,
                               int depth) {
-    AegirLoadedModule *mod = &out->mods[mod_idx];
+    LoreLoadedModule *mod = &out->mods[mod_idx];
     const char *stdlib = out->stdlib_dir_cache;
     const char *entry_dir = out->entry_dir_cache;
     size_t i;
@@ -543,7 +543,7 @@ static int fe_process_imports(AegirCompile *out, size_t mod_idx,
 }
 
 static int fe_compile_common(const char *path, const uint8_t *preloaded,
-                             size_t preloaded_len, AegirCompile *out,
+                             size_t preloaded_len, LoreCompile *out,
                              Diag *diag, int *out_errno, bool with_prelude) {
     char *canon;
     size_t entry_idx = 0;
@@ -554,7 +554,7 @@ static int fe_compile_common(const char *path, const uint8_t *preloaded,
     bool have_prelude = false;
     const char *entry = path;
 
-    aegir_compile_init(out);
+    lore_compile_init(out);
     out->entry_path_owned = fe_xstrdup(entry);
     out->stdlib_dir_cache = fe_locate_stdlib_dir();
     out->entry_dir_cache = fe_entry_dir(entry);
@@ -575,9 +575,9 @@ static int fe_compile_common(const char *path, const uint8_t *preloaded,
     if (with_prelude) {
         stdlib = out->stdlib_dir_cache;
         if (stdlib != NULL) {
-            size_t n = strlen(stdlib) + 1u + strlen("prelude.agr") + 1u;
+            size_t n = strlen(stdlib) + 1u + strlen("prelude.lore") + 1u;
             prelude_file = (char *)xmalloc_or_fatal(n);
-            snprintf(prelude_file, n, "%s/prelude.agr", stdlib);
+            snprintf(prelude_file, n, "%s/prelude.lore", stdlib);
             if (fe_path_exists(prelude_file)) {
                 char *pcanon = fe_canonical_path(prelude_file);
                 bool same = false;
@@ -626,20 +626,20 @@ static int fe_compile_common(const char *path, const uint8_t *preloaded,
     return 0;
 }
 
-int aegir_compile_load_path(const char *path, AegirCompile *out, Diag *diag,
+int lore_compile_load_path(const char *path, LoreCompile *out, Diag *diag,
                             int *out_errno, bool with_prelude) {
     return fe_compile_common(path, NULL, 0, out, diag, out_errno,
                              with_prelude);
 }
 
-int aegir_compile_load_text(const char *display_path, const uint8_t *data,
-                            size_t len, AegirCompile *out, Diag *diag,
+int lore_compile_load_text(const char *display_path, const uint8_t *data,
+                            size_t len, LoreCompile *out, Diag *diag,
                             int *out_errno, bool with_prelude) {
     return fe_compile_common(display_path, data, len, out, diag, out_errno,
                              with_prelude);
 }
 
-int aegir_compile_check(AegirCompile *c, Diag *diag) {
+int lore_compile_check(LoreCompile *c, Diag *diag) {
     if (c->checked) {
         return 0;
     }
@@ -650,7 +650,7 @@ int aegir_compile_check(AegirCompile *c, Diag *diag) {
     return 0;
 }
 
-int aegir_compile_check_library(AegirCompile *c, Diag *diag) {
+int lore_compile_check_library(LoreCompile *c, Diag *diag) {
     if (c->checked) {
         return 0;
     }
@@ -661,7 +661,7 @@ int aegir_compile_check_library(AegirCompile *c, Diag *diag) {
     return 0;
 }
 
-bool aegir_compile_locate(const AegirCompile *c, size_t offset,
+bool lore_compile_locate(const LoreCompile *c, size_t offset,
                           const char **out_path, size_t *out_line,
                           size_t *out_col, size_t *out_local_offset) {
     size_t line = 1;
@@ -689,7 +689,7 @@ bool aegir_compile_locate(const AegirCompile *c, size_t offset,
     return true;
 }
 
-void aegir_compile_render_diag(const AegirCompile *c, const char *entry_path,
+void lore_compile_render_diag(const LoreCompile *c, const char *entry_path,
                                const Diag *diag, bool json) {
     if (diag == NULL || diag->code == DIAG_NONE) {
         if (json) {

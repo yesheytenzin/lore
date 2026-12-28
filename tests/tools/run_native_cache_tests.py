@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/aegir").resolve())
+LANG = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "build/release/lore").resolve())
 
 PASS = 0
 FAIL = 0
@@ -73,7 +73,7 @@ def main() -> int:
             librt = cand
             break
 
-    with tempfile.TemporaryDirectory(prefix="aegir-native-cache-") as tdname:
+    with tempfile.TemporaryDirectory(prefix="lore-native-cache-") as tdname:
         td = pathlib.Path(tdname)
         cache = td / "cache"
         tmpdir = td / "tmp"
@@ -83,10 +83,10 @@ def main() -> int:
         write_cc_wrapper(wrapper, real_cc, log)
 
         base_env = os.environ.copy()
-        base_env.pop("AEGIR_RUNTIME_DIR", None)
-        base_env.pop("AEGIR_RT_LIB", None)
-        base_env.pop("AEGIR_STDLIB", None)
-        base_env["LANG_CACHE"] = str(cache)
+        base_env.pop("LORE_RUNTIME_DIR", None)
+        base_env.pop("LORE_RT_LIB", None)
+        base_env.pop("LORE_STDLIB", None)
+        base_env["LORE_CACHE"] = str(cache)
         base_env["TMPDIR"] = str(tmpdir)
         base_env["CC"] = str(wrapper)
 
@@ -118,7 +118,7 @@ def main() -> int:
 
         work = td / "work"
         work.mkdir()
-        hello = work / "hello.agr"
+        hello = work / "hello.lore"
         write(hello, 'i32 main() {\n    print_str("native-cache-v1");\n'
                      '    print_nl();\n    return 0;\n}\n')
 
@@ -242,7 +242,7 @@ def main() -> int:
 
         # 6. --no-cache neither reads nor writes the cache.
         nc_cache = td / "no_cache_store"
-        nc_env = env_with(LANG_CACHE=nc_cache)
+        nc_env = env_with(LORE_CACHE=nc_cache)
         cc_before = compile_count()
         out_nc = td / "out_nc"
         r = run([LANG, "build", "--no-cache", str(hello), "-o", str(out_nc)], env=nc_env)
@@ -268,11 +268,11 @@ def main() -> int:
 
         # 7. Corrupt/unreadable/symlinked entries fall back to a fresh compile
         #    and repair the cache.
-        corr = td / "corrupt.agr"
+        corr = td / "corrupt.lore"
         write(corr, 'i32 main() {\n    print_str("corrupt-ok");\n'
                     '    print_nl();\n    return 0;\n}\n')
         corr_cache = td / "corrupt_cache"
-        corr_env = env_with(LANG_CACHE=corr_cache)
+        corr_env = env_with(LORE_CACHE=corr_cache)
         r = run([LANG, "build", str(corr), "-o", str(td / "corr1")], env=corr_env)
         check("corrupt_initial_ok", r.returncode == 0, r.stderr)
         c_objs, c_metas = cache_entries(corr_cache)
@@ -338,7 +338,7 @@ def main() -> int:
 
         # 8. Emit modes never consult or populate the cache, even without cc.
         emit_cache = td / "emit_cache"
-        emit_env = env_with(LANG_CACHE=emit_cache, CC="/bin/false")
+        emit_env = env_with(LORE_CACHE=emit_cache, CC="/bin/false")
         for mode in ("c", "ir", "header", "proof"):
             o1 = td / f"emit1.{mode}"
             o2 = td / f"emit2.{mode}"
@@ -356,9 +356,9 @@ def main() -> int:
             rt_dir.mkdir()
             shutil.copy2(ROOT / "src/runtime/rt.h", rt_dir / "rt.h")
             rt_cache = td / "rt_cache"
-            rt_env = env_with(LANG_CACHE=rt_cache, AEGIR_RUNTIME_DIR=rt_dir,
-                              AEGIR_RT_LIB=librt)
-            rt_src = td / "rtprog.agr"
+            rt_env = env_with(LORE_CACHE=rt_cache, LORE_RUNTIME_DIR=rt_dir,
+                              LORE_RT_LIB=librt)
+            rt_src = td / "rtprog.lore"
             write(rt_src, 'i32 main() {\n    print_str("rt");\n'
                           '    print_nl();\n    return 0;\n}\n')
             cc_before = compile_count()
@@ -387,8 +387,8 @@ def main() -> int:
         cclog = td / "ccprobe.log"
         write_cc_wrapper(ccprobe, real_cc, cclog, version_tag="probe-v1")
         probe_cache = td / "probe_cache"
-        probe_env = env_with(LANG_CACHE=probe_cache, CC=ccprobe)
-        probe_src = td / "probe.agr"
+        probe_env = env_with(LORE_CACHE=probe_cache, CC=ccprobe)
+        probe_src = td / "probe.lore"
         write(probe_src, 'i32 main() {\n    print_str("probe");\n'
                          '    print_nl();\n    return 0;\n}\n')
         cc_before = compile_count()
@@ -420,8 +420,8 @@ def main() -> int:
         dbg_cache = td / "dbg_cache"
         dbg_tmp = td / "marker-tmp-dir"
         dbg_tmp.mkdir()
-        dbg_env = env_with(LANG_CACHE=dbg_cache, TMPDIR=dbg_tmp)
-        trap_src = td / "trap.agr"
+        dbg_env = env_with(LORE_CACHE=dbg_cache, TMPDIR=dbg_tmp)
+        trap_src = td / "trap.lore"
         write(trap_src, 'i32 inner(i32 z) {\n    return 10 / z;\n}\n\n'
                         'i32 main() {\n    return inner(0);\n}\n')
         dbg1 = td / "dbg1"
@@ -450,8 +450,8 @@ def main() -> int:
 
         # 12. Concurrent builds sharing one cache are race-safe and deterministic.
         conc_cache = td / "conc_cache"
-        conc_env = env_with(LANG_CACHE=conc_cache)
-        conc_src = td / "conc.agr"
+        conc_env = env_with(LORE_CACHE=conc_cache)
+        conc_src = td / "conc.lore"
         write(conc_src, 'i32 main() {\n    print_str("concurrent");\n'
                         '    print_nl();\n    return 0;\n}\n')
         procs = []
@@ -483,14 +483,14 @@ def main() -> int:
         #     directory and source paths are part of the key (no collisions).
         defcwd = td / "default_cache_cwd"
         defcwd.mkdir()
-        def_env = env_with(LANG_CACHE=None)
+        def_env = env_with(LORE_CACHE=None)
         r = run([LANG, "build", str(hello), "-o", str(defcwd / "out")],
                 env=def_env, cwd=defcwd)
         def_cache = defcwd / "build" / "release" / "cache"
         d_objs, d_metas = cache_entries(def_cache)
         check("default_cache_location", r.returncode == 0
               and len(d_objs) == 1 and len(d_metas) == 1, f"{r.stderr} {d_objs}")
-        hello_copy = work / "copy" / "hello.agr"
+        hello_copy = work / "copy" / "hello.lore"
         write(hello_copy, hello.read_text(encoding="utf-8"))
         cc_before = compile_count()
         r = run([LANG, "build", str(hello_copy), "-o", str(td / "copy_out")])
@@ -503,7 +503,7 @@ def main() -> int:
         # 14. --lto is opt-in, cached separately, and deterministic on cache
         #     hits (host flags reach the compiler; default path is unaffected).
         lto_cache = td / "lto_cache"
-        lto_env = env_with(LANG_CACHE=lto_cache)
+        lto_env = env_with(LORE_CACHE=lto_cache)
         lto1 = td / "lto1"
         lto2 = td / "lto2"
         cc_before = compile_count()
@@ -523,7 +523,7 @@ def main() -> int:
         check("lto_single_cache_entry", len(lto_objs) == 1, str(lto_objs))
         # The LTO cache key is distinct from the default key.
         multi_cache = td / "multi_cache"
-        multi_env = env_with(LANG_CACHE=multi_cache)
+        multi_env = env_with(LORE_CACHE=multi_cache)
         r = run([LANG, "build", str(hello), "-o", str(td / "multi_def")],
                 env=multi_env)
         check("multi_default_ok", r.returncode == 0, r.stderr)
@@ -538,7 +538,7 @@ def main() -> int:
         #     observable behavior.
         if shutil.which("clang") is not None:
             ll_cache = td / "llvm_cache"
-            ll_env = env_with(LANG_CACHE=ll_cache)
+            ll_env = env_with(LORE_CACHE=ll_cache)
             ll1 = td / "llvm1"
             ll2 = td / "llvm2"
             r = run([LANG, "build", "--backend=llvm", str(hello), "-o", str(ll1)],
@@ -567,7 +567,7 @@ def main() -> int:
         pgo_prof = td / "pgo_profile"
         pgo_prof.mkdir()
         pgo_cache = td / "pgo_cache"
-        pgo_env = env_with(LANG_CACHE=pgo_cache)
+        pgo_env = env_with(LORE_CACHE=pgo_cache)
         pgo_gen_out = td / "pgo_gen"
         cc_before = compile_count()
         r = run([LANG, "build", "--pgo-generate", str(pgo_prof), str(hello),

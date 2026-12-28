@@ -1,5 +1,5 @@
-#ifndef AEGIR_IR_OPTIMIZE_H
-#define AEGIR_IR_OPTIMIZE_H
+#ifndef LORE_IR_OPTIMIZE_H
+#define LORE_IR_OPTIMIZE_H
 
 #include <stdbool.h>
 #include <stdint.h>

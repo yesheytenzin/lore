@@ -49,53 +49,53 @@
 #include "tools/pkg.h"
 #include "vm/vm.h"
 
-#ifndef AEGIR_VERSION
-#define AEGIR_VERSION "0.6.0-m5"
+#ifndef LORE_VERSION
+#define LORE_VERSION "0.6.0-m5"
 #endif
-static const char *const VERSION_LINE = "aegir " AEGIR_VERSION "\n";
+static const char *const VERSION_LINE = "lore " LORE_VERSION "\n";
 static const char *const USAGE_LINE =
-    "usage: aegir <command> [options] [args] (see 'aegir --help')\n"
+    "usage: lore <command> [options] [args] (see 'lore --help')\n"
     "commands: run build check verify fmt lint fix doc test lsp bench version "
     "add remove update tree fetch vendor audit\n";
 static const char *const HELP_TEXT =
-    "aegir - Aegir compiler, VM, native C/LLVM/machine-code backends, and toolchain (M5)\n"
+    "lore - Lore compiler, VM, native C/LLVM/machine-code backends, and toolchain (M5)\n"
     "\n"
     "usage:\n"
-    "  aegir run <file.agr> [--release] [--backend=c|llvm|native] [--json] [-v]\n"
+    "  lore run <file.lore> [--release] [--backend=c|llvm|native] [--json] [-v]\n"
     "            [--locked] [--offline] [--no-cache] [--features a,b] [-- args...]\n"
-    "  aegir build [<file.agr>] [-o <path>] [--emit=c|ir|header|proof|proof-lean|cfg|llvm|asm|obj]\n"
+    "  lore build [<file.lore>] [-o <path>] [--emit=c|ir|header|proof|proof-lean|cfg|llvm|asm|obj]\n"
     "              [-O0..-O3] [--release] [--trap-frames] [--no-check-elision]\n"
     "              [--check-proof <path>] [--backend=c|llvm|native] [--lto]\n"
     "              [--target=x86_64-linux|aarch64-linux]\n"
     "              [--pgo-generate <dir>] [--pgo-use <dir>] [--link <obj-or-lib>]\n"
     "              [--json] [-v] [--locked] [--offline] [--no-cache] [--features a,b] [-j N]\n"
-    "  aegir check [<file.agr>] [--json] [-v] [--locked] [--offline]\n"
+    "  lore check [<file.lore>] [--json] [-v] [--locked] [--offline]\n"
     "              [--features a,b]\n"
-    "  aegir verify <file.agr> [--list] [--json] [--emit-lean] [--no-cache]\n"
+    "  lore verify <file.lore> [--list] [--json] [--emit-lean] [--no-cache]\n"
     "               [--timeout <ms>] [--solver <path>] [--allow-runtime] [-v]\n"
-    "  aegir fmt [files...] [--check] [--stdin] [--json] [--line-width=N]\n"
+    "  lore fmt [files...] [--check] [--stdin] [--json] [--line-width=N]\n"
     "            [--config=PATH] [--no-config]\n"
-    "  aegir lint <files...> [--json] [--fix] [--allow W####] [--deny W####]\n"
-    "  aegir fix [files...] [--rule <name>] [--check] [--json] [--write]\n"
-    "  aegir audit [paths...] [--json] [--waivers <path>]\n"
-    "  aegir doc [check|build] [--check] [--build] [--json]\n"
-    "  aegir test [paths...] [-run <regex>] [--docs] [--native] [--json]\n"
-    "  aegir lsp [--stdio]\n"
-    "  aegir bench [--check] [--strict] [--compile] [--json] [--iterations N] [--out P]\n"
-    "  aegir add <name> --path <dir> | --git <url> [--rev r] | --registry <url> [--version v] [--features a,b] [--json]\n"
-    "  aegir remove <name> [--json]\n"
-    "  aegir update [--json] [--offline] [--locked]\n"
-    "  aegir fetch [--json] [--offline] [--locked]\n"
-    "  aegir vendor [--json] [--check] [--offline]\n"
-    "  aegir audit [--json] [--offline]\n"
-    "  aegir tree [--json] [--offline]\n"
-    "  aegir version\n"
-    "  aegir --help\n"
+    "  lore lint <files...> [--json] [--fix] [--allow W####] [--deny W####]\n"
+    "  lore fix [files...] [--rule <name>] [--check] [--json] [--write]\n"
+    "  lore audit [paths...] [--json] [--waivers <path>]\n"
+    "  lore doc [check|build] [--check] [--build] [--json]\n"
+    "  lore test [paths...] [-run <regex>] [--docs] [--native] [--json]\n"
+    "  lore lsp [--stdio]\n"
+    "  lore bench [--check] [--strict] [--compile] [--json] [--iterations N] [--out P]\n"
+    "  lore add <name> --path <dir> | --git <url> [--rev r] | --registry <url> [--version v] [--features a,b] [--json]\n"
+    "  lore remove <name> [--json]\n"
+    "  lore update [--json] [--offline] [--locked]\n"
+    "  lore fetch [--json] [--offline] [--locked]\n"
+    "  lore vendor [--json] [--check] [--offline]\n"
+    "  lore audit [--json] [--offline]\n"
+    "  lore tree [--json] [--offline]\n"
+    "  lore version\n"
+    "  lore --help\n"
     "\n"
     "commands:\n"
-    "  run      compile and execute an .agr file or package (VM by default;\n"
+    "  run      compile and execute an .lore file or package (VM by default;\n"
     "           --release builds and runs the native C backend; requires main)\n"
-    "  build    compile an .agr file or package to a native executable (C, direct LLVM IR, or native machine code),\n"
+    "  build    compile an .lore file or package to a native executable (C, direct LLVM IR, or native machine code),\n"
     "           or to a library object/--emit view for an accepted mainless library module\n"
     "  check    parse and typecheck without lowering or executing\n"
     "  verify   extract and discharge contract proof obligations\n"
@@ -106,7 +106,7 @@ static const char *const HELP_TEXT =
     "  doc      validate/generate docs/reference/stdlib from doc comments\n"
     "  test     run conformance/stdlib/example tests and doc examples\n"
     "  lsp      JSON-RPC 2.0 language server over stdio\n"
-    "  bench    run Aegir/C/Rust benchmark corpus and compile budgets\n"
+    "  bench    run Lore/C/Rust benchmark corpus and compile budgets\n"
     "  add/remove/update/tree/fetch/vendor/audit   manage packages, lock/vendor integrity\n"
     "  version  print the compiler version\n"
     "  --help   print this help text\n"
@@ -115,7 +115,7 @@ static const char *const HELP_TEXT =
     "  --color=auto|always|never, --no-color   color diagnostics (NO_COLOR)\n"
     "  --max-errors <N>                        accepted (single-diagnostic mode)\n";
 
-typedef AegirCompile CompileResult;
+typedef LoreCompile CompileResult;
 
 typedef enum StageId {
     STAGE_LEX = 0,
@@ -404,7 +404,7 @@ static bool parse_positive_int(const char *s, int *out) {
 }
 
 static int usage_error(const char *message) {
-    err_str("aegir: error: ");
+    err_str("lore: error: ");
     err_str(message);
     err_str("\n");
     err_str(USAGE_LINE);
@@ -475,7 +475,7 @@ static int usage_error_quoted(const char *prefix, const char *tok,
         "--stdio", "--compile", "--strict", "--color", "--no-color", "--max-errors",
         "-O0", "-O1", "-O2", "-O3", "-h", "--help"
     };
-    err_str("aegir: error: ");
+    err_str("lore: error: ");
     err_str(prefix);
     err_str(tok);
     err_str(suffix);
@@ -496,7 +496,7 @@ static int usage_error_quoted(const char *prefix, const char *tok,
 
 static int usage_error_read(const char *path, int err_no) {
     const char *reason = strerror(err_no);
-    err_str("aegir: error: cannot read '");
+    err_str("lore: error: cannot read '");
     err_str(path);
     err_str("': ");
     err_str(reason != NULL ? reason : "unknown error");
@@ -507,11 +507,11 @@ static int usage_error_read(const char *path, int err_no) {
 
 static bool has_agr_extension(const char *path) {
     size_t n = strlen(path);
-    return n >= 4 && memcmp(path + n - 4, ".agr", 4) == 0;
+    return n >= 5 && memcmp(path + n - 5, ".lore", 5) == 0;
 }
 
 static void compile_result_destroy(CompileResult *c) {
-    aegir_compile_destroy(c);
+    lore_compile_destroy(c);
 }
 
 /* Returns 0 on success, 1 on diagnostic, 2 on usage error. */
@@ -524,12 +524,12 @@ static int compile_source_path(const char *path, CompileResult *out,
 
     memset(out, 0, sizeof(*out));
     if (!has_agr_extension(path)) {
-        return usage_error("input file must have .agr extension");
+        return usage_error("input file must have .lore extension");
     }
     diag_set_input_path(path);
     memset(&diag, 0, sizeof(diag));
     t0 = timing_now_ms();
-    rc = aegir_compile_load_path(path, out, &diag, &err_no, true);
+    rc = lore_compile_load_path(path, out, &diag, &err_no, true);
     timing_add(st, STAGE_LEX, t0);
     timing_add(st, STAGE_PARSE, t0);
     /* Replace the combined wall time with the loader's own stage split. */
@@ -546,7 +546,7 @@ static int compile_source_path(const char *path, CompileResult *out,
             if (g_json_diags) {
                 diag_render_json(path, NULL, NULL);
             }
-            aegir_compile_render_diag(out, path, &diag, false);
+            lore_compile_render_diag(out, path, &diag, false);
         } else {
             emit_source_diag(path, &out->src, &diag);
         }
@@ -554,10 +554,10 @@ static int compile_source_path(const char *path, CompileResult *out,
         return 1;
     }
     t0 = timing_now_ms();
-    if ((allow_no_main ? aegir_compile_check_library(out, &diag)
-                       : aegir_compile_check(out, &diag)) != 0) {
+    if ((allow_no_main ? lore_compile_check_library(out, &diag)
+                       : lore_compile_check(out, &diag)) != 0) {
         timing_add(st, STAGE_SEMA, t0);
-        aegir_compile_render_diag(out, path, &diag, g_json_diags);
+        lore_compile_render_diag(out, path, &diag, g_json_diags);
         compile_result_destroy(out);
         return 1;
     }
@@ -761,7 +761,7 @@ static bool ensure_parent_dirs(const char *path) {
 
 static bool write_generated_c_file(const char *path, const char *data,
                                    size_t len) {
-    static const char prefix[] = "#line 1 \"/aegir-generated.c\"\n";
+    static const char prefix[] = "#line 1 \"/lore-generated.c\"\n";
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     bool ok = true;
     size_t off = 0;
@@ -875,8 +875,8 @@ static int run_process(char *const argv[]) {
 
 static bool locate_runtime(const char *selfd, char **out_include_dir,
                            char **out_lib, char **out_rt_src) {
-    const char *env_dir = getenv("AEGIR_RUNTIME_DIR");
-    const char *env_lib = getenv("AEGIR_RT_LIB");
+    const char *env_dir = getenv("LORE_RUNTIME_DIR");
+    const char *env_lib = getenv("LORE_RT_LIB");
     char *inc = NULL;
     char *lib = NULL;
     char *src = NULL;
@@ -958,7 +958,7 @@ static char *make_temp_dir(void) {
     if (base == NULL || base[0] == '\0') {
         base = "/tmp";
     }
-    tmpl = path_join(base, "aegir-cc-XXXXXX");
+    tmpl = path_join(base, "lore-cc-XXXXXX");
     if (mkdtemp(tmpl) == NULL) {
         free(tmpl);
         return NULL;
@@ -1109,7 +1109,7 @@ static char *relative_tmpdir_debug_flag(const char *tmpdir) {
     }
     memcpy(p, target, target_rest);
     p += target_rest;
-    memcpy(p, "=aegir-build", 12u);
+    memcpy(p, "=lore-build", 12u);
     p[12] = '\0';
     return out;
 }
@@ -1142,7 +1142,7 @@ static void append_cc_feature_args(char *argv[], int *n, const BuildOptions *bo,
     if (optional_tier) {
         char *relflag = relative_tmpdir_debug_flag(tmpdir);
         argv[(*n)++] = xstrdup("-gno-record-gcc-switches");
-        argv[(*n)++] = xstrdup("-frandom-seed=aegir-build");
+        argv[(*n)++] = xstrdup("-frandom-seed=lore-build");
         if (relflag != NULL) {
             argv[(*n)++] = relflag;
         }
@@ -1178,7 +1178,7 @@ static int invoke_cc_compile(const char *gen_c, const char *obj_path,
     int rc;
     incflag = (char *)xmalloc_or_fatal(strlen(abs_inc) + 3u);
     sprintf(incflag, "-I%s", abs_inc);
-    sprintf(mapflag, "-ffile-prefix-map=%s=aegir-build", tmpdir);
+    sprintf(mapflag, "-ffile-prefix-map=%s=lore-build", tmpdir);
     gen_name = gen_name != NULL ? gen_name + 1 : gen_c;
     obj_name = obj_name != NULL ? obj_name + 1 : obj_path;
     argv[n++] = c_arg;
@@ -1200,12 +1200,12 @@ static int invoke_cc_compile(const char *gen_c, const char *obj_path,
     }
     argv[n++] = mapflag;
     argv[n++] = incflag;
-#ifdef AEGIR_CONFIG_ASAN
+#ifdef LORE_CONFIG_ASAN
     argv[n++] = xstrdup("-fsanitize=address,undefined");
     argv[n++] = xstrdup("-fno-sanitize-recover=all");
     argv[n++] = xstrdup("-fno-omit-frame-pointer");
 #endif
-#ifdef AEGIR_CONFIG_TSAN
+#ifdef LORE_CONFIG_TSAN
     argv[n++] = xstrdup("-fsanitize=thread");
 #endif
     append_cc_feature_args(argv, &n, bo, tmpdir, true);
@@ -1235,11 +1235,11 @@ static int invoke_cc_link(const char *const *objs, size_t nobjs,
     char *c_arg = cc_program_for_backend(backend_name_of(bo));
     argv[n++] = c_arg;
     argv[n++] = xstrdup("-std=c11");
-#ifdef AEGIR_CONFIG_ASAN
+#ifdef LORE_CONFIG_ASAN
     argv[n++] = xstrdup("-fsanitize=address,undefined");
     argv[n++] = xstrdup("-fno-sanitize-recover=all");
 #endif
-#ifdef AEGIR_CONFIG_TSAN
+#ifdef LORE_CONFIG_TSAN
     argv[n++] = xstrdup("-fsanitize=thread");
 #endif
     append_cc_feature_args(argv, &n, bo, tmpdir, false);
@@ -1267,7 +1267,7 @@ static int invoke_cc_link(const char *const *objs, size_t nobjs,
 }
 
 static char *find_ld_program(void) {
-    const char *env = getenv("AEGIR_LD");
+    const char *env = getenv("LORE_LD");
     const char *path;
     if (env != NULL && env[0] != '\0') {
         return xstrdup(env);
@@ -1450,11 +1450,11 @@ static int invoke_ld_link(const char *obj_path, const char *out_path,
     argv[n++] = path_absolute_copy(out_path);
     argv[n++] = path_absolute_copy(lp.crt1);
     argv[n++] = path_absolute_copy(lp.crti);
-#ifdef AEGIR_CONFIG_ASAN
-    argv[n++] = xstrdup(AEGIR_SANITIZER_LIB);
+#ifdef LORE_CONFIG_ASAN
+    argv[n++] = xstrdup(LORE_SANITIZER_LIB);
 #endif
-#ifdef AEGIR_CONFIG_TSAN
-    argv[n++] = xstrdup(AEGIR_SANITIZER_LIB);
+#ifdef LORE_CONFIG_TSAN
+    argv[n++] = xstrdup(LORE_SANITIZER_LIB);
 #endif
     argv[n++] = path_absolute_copy(obj_path);
     argv[n++] = path_absolute_copy(rt_lib);
@@ -1484,8 +1484,8 @@ static int invoke_ld_link(const char *obj_path, const char *out_path,
             }
         }
     }
-#ifdef AEGIR_CONFIG_ASAN
-    argv[n++] = xstrdup(AEGIR_UBSAN_LIB);
+#ifdef LORE_CONFIG_ASAN
+    argv[n++] = xstrdup(LORE_UBSAN_LIB);
 #endif
     argv[n++] = xstrdup("-lc");
     if (want_pthread) {
@@ -1516,7 +1516,7 @@ static int invoke_llvm_compile_ir(const char *gen_ll, const char *obj_path,
     const char *ll_name = strrchr(gen_ll, '/');
     const char *obj_name = strrchr(obj_path, '/');
     int rc;
-    sprintf(mapflag, "-ffile-prefix-map=%s=aegir-build", tmpdir);
+    sprintf(mapflag, "-ffile-prefix-map=%s=lore-build", tmpdir);
     ll_name = ll_name != NULL ? ll_name + 1 : gen_ll;
     obj_name = obj_name != NULL ? obj_name + 1 : obj_path;
     argv[n++] = llvm_cc;
@@ -1531,12 +1531,12 @@ static int invoke_llvm_compile_ir(const char *gen_ll, const char *obj_path,
         argv[n++] = xstrdup("-g");
     }
     argv[n++] = mapflag;
-#ifdef AEGIR_CONFIG_ASAN
+#ifdef LORE_CONFIG_ASAN
     argv[n++] = xstrdup("-fsanitize=address,undefined");
     argv[n++] = xstrdup("-fno-sanitize-recover=all");
     argv[n++] = xstrdup("-fno-omit-frame-pointer");
 #endif
-#ifdef AEGIR_CONFIG_TSAN
+#ifdef LORE_CONFIG_TSAN
     argv[n++] = xstrdup("-fsanitize=thread");
 #endif
     if (bo != NULL && bo->lto) {
@@ -1561,7 +1561,7 @@ static char *default_output_path(const char *input, int opt_level) {
     char *path;
     base = base == NULL ? input : base + 1;
     len = strlen(base);
-    if (len >= 4 && strcmp(base + len - 4, ".agr") == 0) {
+    if (len >= 5 && strcmp(base + len - 5, ".lore") == 0) {
         len -= 4;
     }
     if (len == 0) {
@@ -1661,8 +1661,8 @@ static bool read_fd_all_buf(int fd, char **out, size_t *out_len) {
 
 static int open_capture_files(int *fd_out, int *fd_err, char **path_out,
                               char **path_err) {
-    char tmpl_out[] = "/tmp/aegir-cap-o-XXXXXX";
-    char tmpl_err[] = "/tmp/aegir-cap-e-XXXXXX";
+    char tmpl_out[] = "/tmp/lore-cap-o-XXXXXX";
+    char tmpl_err[] = "/tmp/lore-cap-e-XXXXXX";
     int fo = mkstemp(tmpl_out);
     int fe;
     if (fo < 0) {
@@ -1758,7 +1758,7 @@ done:
 /* Single-file native object cache                                     */
 /* ------------------------------------------------------------------ */
 
-#define NATIVE_CACHE_SCHEMA "aegir-native-object-cache-v1"
+#define NATIVE_CACHE_SCHEMA "lore-native-object-cache-v1"
 #define NATIVE_CACHE_MAX_META 4096u
 #define NATIVE_CACHE_MAX_OBJ (128u * 1024u * 1024u)
 
@@ -1986,7 +1986,7 @@ static char *native_cache_file(const char *dir, const char *key,
 }
 
 static char *native_cache_dir(const char *config) {
-    const char *env_cache = getenv("LANG_CACHE");
+    const char *env_cache = getenv("LORE_CACHE");
     char *cfg;
     char *dir;
     if (env_cache != NULL && env_cache[0] != '\0') {
@@ -2431,7 +2431,7 @@ static void pkg_fill_cache_identity(PkgOptions *po) {
     } else if (hash_file_path("/proc/self/exe", digest)) {
         sha256_update(&sh, digest, sizeof(digest));
     } else {
-        sha256_update(&sh, AEGIR_VERSION, strlen(AEGIR_VERSION));
+        sha256_update(&sh, LORE_VERSION, strlen(LORE_VERSION));
     }
     sha256_final(&sh, digest);
     sha256_hex(digest, hex);
@@ -2439,7 +2439,7 @@ static void pkg_fill_cache_identity(PkgOptions *po) {
 
     if (po->backend != NULL && strcmp(po->backend, "native") == 0) {
         sha256_init(&sh);
-        hash_field_str(&sh, "aegir-native-backend-v1");
+        hash_field_str(&sh, "lore-native-backend-v1");
         sha256_final(&sh, digest);
         sha256_hex(digest, hex);
         memcpy(po->cc_identity, hex, 65u);
@@ -2530,7 +2530,7 @@ static bool native_cache_key_build(const BcModule *mod, const BuildOptions *bo,
     }
     cc_inc = cc_include_dir_arg(include_dir);
     if (strcmp(backend_name_of(bo), "native") == 0) {
-        cc_arg = xstrdup("aegir-native-backend-v1");
+        cc_arg = xstrdup("lore-native-backend-v1");
         cc_env = cc_arg;
         cc_rc = 0;
     } else {
@@ -2547,9 +2547,9 @@ static bool native_cache_key_build(const BcModule *mod, const BuildOptions *bo,
     sha256_init(&sh);
     hash_field_str(&sh, NATIVE_CACHE_SCHEMA);
     hash_field_str(&sh, "compiler_version");
-    hash_field_str(&sh, AEGIR_VERSION);
+    hash_field_str(&sh, LORE_VERSION);
     hash_field_u32(&sh, (uint32_t)BC_VERSION);
-    hash_field_u32(&sh, (uint32_t)AEGIR_RT_ABI_VERSION);
+    hash_field_u32(&sh, (uint32_t)LORE_RT_ABI_VERSION);
     hash_field_str(&sh, driver_target_name());
     hash_field_str(&sh, "config");
     hash_field_str(&sh, (bo->config != NULL && bo->config[0] != '\0')
@@ -2602,13 +2602,13 @@ static bool native_cache_key_build(const BcModule *mod, const BuildOptions *bo,
     } else {
         hash_field_str(&sh, cc_debug_flag(bo));
     }
-    hash_field_str(&sh, "-ffile-prefix-map=<tmpdir>=aegir-build");
-#ifdef AEGIR_CONFIG_ASAN
+    hash_field_str(&sh, "-ffile-prefix-map=<tmpdir>=lore-build");
+#ifdef LORE_CONFIG_ASAN
     hash_field_str(&sh, "-fsanitize=address,undefined");
     hash_field_str(&sh, "-fno-sanitize-recover=all");
     hash_field_str(&sh, "-fno-omit-frame-pointer");
 #endif
-#ifdef AEGIR_CONFIG_TSAN
+#ifdef LORE_CONFIG_TSAN
     hash_field_str(&sh, "-fsanitize=thread");
 #endif
     if (bo->lto) {
@@ -2901,9 +2901,9 @@ static bool build_lto_split_plan(const BcModule *mod, const CompileResult *c,
 #define C_UNIT_CODE_O0 40000u
 #define C_UNIT_MAX 64u
 
-/* AEGIR_C_UNIT_CODE overrides the part size, so tests can split any program. */
+/* LORE_C_UNIT_CODE overrides the part size, so tests can split any program. */
 static size_t c_unit_code(int opt_level) {
-    const char *env = getenv("AEGIR_C_UNIT_CODE");
+    const char *env = getenv("LORE_C_UNIT_CODE");
     int size = 0;
     if (env != NULL && parse_positive_int(env, &size)) {
         return (size_t)size;
@@ -3170,7 +3170,7 @@ static int build_unit(const UnitBuild *u, size_t ui) {
         uint8_t digest[32];
         char *hit;
         sha256_init(&sh);
-        hash_field_str(&sh, "aegir-unit-object-v1");
+        hash_field_str(&sh, "lore-unit-object-v1");
         hash_field_str(&sh, u->cache_base);
         hash_field_u32(&sh, (uint32_t)ui);
         hash_field_bytes(&sh, text, len);
@@ -3188,8 +3188,8 @@ static int build_unit(const UnitBuild *u, size_t ui) {
               : write_generated_c_file(u->src[ui], text, len);
     free(text);
     if (!ok) {
-        err_str(llvm ? "aegir: error: cannot write generated LLVM IR\n"
-                     : "aegir: error: cannot write generated C\n");
+        err_str(llvm ? "lore: error: cannot write generated LLVM IR\n"
+                     : "lore: error: cannot write generated C\n");
         return UNIT_REPORTED;
     }
     rc = llvm ? invoke_llvm_compile_ir(u->src[ui], u->obj[ui], bo, u->tmpdir)
@@ -3239,7 +3239,7 @@ static int build_units(const UnitBuild *u) {
         free(pids);
         free(order);
         free(weight);
-        err_str("aegir: error: out of memory compiling units\n");
+        err_str("lore: error: out of memory compiling units\n");
         return UNIT_REPORTED;
     }
     for (i = 0; i < nunits; i++) {
@@ -3392,14 +3392,14 @@ static int build_native(BuildOptions *bo, bool run_after,
                 if (!ensure_parent_dirs(dest)) {
                     free(dest);
                     free(cached);
-                    err_str("aegir: error: cannot create output directory\n");
+                    err_str("lore: error: cannot create output directory\n");
                     return 1;
                 }
                 ok = copy_binary_atomic(cached, dest);
                 free(dest);
                 free(cached);
                 if (!ok) {
-                    err_str("aegir: error: cannot install cached binary\n");
+                    err_str("lore: error: cannot install cached binary\n");
                     return 1;
                 }
                 return 0;
@@ -3448,7 +3448,7 @@ static int build_native(BuildOptions *bo, bool run_after,
     if (bo->pkg != NULL && bo->pkg->active && bo->emit == NULL &&
         bo->pkg->artifact_key != NULL) {
         if (!pkg_record_root_artifact(bo->pkg, &c, mod) && bo->verbose) {
-            err_str("aegir: warning: failed to record package IR artifact\n");
+            err_str("lore: warning: failed to record package IR artifact\n");
         }
     }
     t0 = timing_now_ms();
@@ -3483,7 +3483,7 @@ static int build_native(BuildOptions *bo, bool run_after,
     if (bo->emit != NULL && strcmp(bo->emit, "proof") == 0) {
         ProofCertificateOptions pco;
         memset(&pco, 0, sizeof(pco));
-        pco.compiler_version = AEGIR_VERSION;
+        pco.compiler_version = LORE_VERSION;
         pco.opt_level = bo->opt_level;
         pco.check_elision = bo->check_elision;
         if (!bc_format_proof_certificate(mod, &pco, &c_text, &c_len, &err)) {
@@ -3503,7 +3503,7 @@ static int build_native(BuildOptions *bo, bool run_after,
     if (bo->emit != NULL && strcmp(bo->emit, "proof-lean") == 0) {
         ProofCertificateOptions pco;
         memset(&pco, 0, sizeof(pco));
-        pco.compiler_version = AEGIR_VERSION;
+        pco.compiler_version = LORE_VERSION;
         pco.opt_level = bo->opt_level;
         pco.check_elision = bo->check_elision;
         if (!bc_format_proof_lean(mod, &pco, &c_text, &c_len, &err)) {
@@ -3525,7 +3525,7 @@ static int build_native(BuildOptions *bo, bool run_after,
         char *cert_data = NULL;
         size_t cert_len = 0;
         memset(&pco, 0, sizeof(pco));
-        pco.compiler_version = AEGIR_VERSION;
+        pco.compiler_version = LORE_VERSION;
         pco.opt_level = bo->opt_level;
         pco.check_elision = bo->check_elision;
         if (!read_file_bounded(bo->check_proof, false,
@@ -3538,7 +3538,7 @@ static int build_native(BuildOptions *bo, bool run_after,
                                   "\"error\":\"cannot read proof certificate file\"}\n";
                 (void)io_write_all(1, msg, strlen(msg));
             } else {
-                err_str("aegir: error: cannot read proof certificate '");
+                err_str("lore: error: cannot read proof certificate '");
                 err_str(bo->check_proof);
                 err_str("'\n");
             }
@@ -3569,7 +3569,7 @@ static int build_native(BuildOptions *bo, bool run_after,
                 }
                 (void)io_write_all(1, "}\n", 2u);
             } else {
-                err_str("aegir: error: proof-certificate: ");
+                err_str("lore: error: proof-certificate: ");
                 err_str(err != NULL ? err
                                     : "proof certificate verification failed");
                 err_str("\n");
@@ -3641,7 +3641,7 @@ static int build_native(BuildOptions *bo, bool run_after,
             if (!emit_native_object(mod, &no, &native_obj, &native_obj_len,
                                     &err)) {
                 timing_add(st, STAGE_EMIT, t0);
-                err_str("aegir: error: native backend: ");
+                err_str("lore: error: native backend: ");
                 err_str(err != NULL ? err : "object emission failed");
                 err_str("\n");
                 goto done;
@@ -3656,7 +3656,7 @@ static int build_native(BuildOptions *bo, bool run_after,
             size_t asm_len = 0;
             if (!emit_native_asm(mod, &no, &asm_text, &asm_len, &err)) {
                 timing_add(st, STAGE_EMIT, t0);
-                err_str("aegir: error: native backend: ");
+                err_str("lore: error: native backend: ");
                 err_str(err != NULL ? err : "assembly emission failed");
                 err_str("\n");
                 goto done;
@@ -3698,11 +3698,11 @@ static int build_native(BuildOptions *bo, bool run_after,
     if (bo->emit == NULL) {
         selfd = self_dir();
         if (!locate_runtime(selfd, &inc_dir, &rt_lib, &rt_src)) {
-            err_str("aegir: error: cannot locate Aegir runtime (librt.a/rt.h)\n");
+            err_str("lore: error: cannot locate Lore runtime (librt.a/rt.h)\n");
             goto done;
         }
         if (is_native && has_main && rt_lib == NULL) {
-            err_str("aegir: error: native backend requires prebuilt librt.a (run make)\n");
+            err_str("lore: error: native backend requires prebuilt librt.a (run make)\n");
             goto done;
         }
         if (have_split && !bo->no_cache && !bo->lto) {
@@ -3730,7 +3730,7 @@ static int build_native(BuildOptions *bo, bool run_after,
         no.source_path = bo->input;
         tmpdir = make_temp_dir();
         if (tmpdir == NULL) {
-            err_str("aegir: error: cannot create temporary directory\n");
+            err_str("lore: error: cannot create temporary directory\n");
             goto done;
         }
         gen_obj = path_join(tmpdir, "gen.o");
@@ -3738,14 +3738,14 @@ static int build_native(BuildOptions *bo, bool run_after,
         if (!emit_native_object(mod, &no, &native_obj, &native_obj_len,
                                 &err)) {
             timing_add(st, STAGE_EMIT, t0);
-            err_str("aegir: error: native backend: ");
+            err_str("lore: error: native backend: ");
             err_str(err != NULL ? err : "native code emission failed");
             err_str("\n");
             goto done;
         }
         timing_add(st, STAGE_EMIT, t0);
         if (!write_file(gen_obj, (const char *)native_obj, native_obj_len)) {
-            err_str("aegir: error: cannot write native object\n");
+            err_str("lore: error: cannot write native object\n");
             goto done;
         }
     }
@@ -3757,12 +3757,12 @@ static int build_native(BuildOptions *bo, bool run_after,
             unit_src = (char **)calloc(split_nunits, sizeof(char *));
             unit_obj = (char **)calloc(split_nunits, sizeof(char *));
             if (unit_src == NULL || unit_obj == NULL) {
-                err_str("aegir: error: out of memory emitting units\n");
+                err_str("lore: error: out of memory emitting units\n");
                 goto done;
             }
             tmpdir = make_temp_dir();
             if (tmpdir == NULL) {
-                err_str("aegir: error: cannot create temporary directory\n");
+                err_str("lore: error: cannot create temporary directory\n");
                 goto done;
             }
             for (ui = 0; ui < split_nunits; ui++) {
@@ -3789,11 +3789,11 @@ static int build_native(BuildOptions *bo, bool run_after,
             timing_add(st, STAGE_CC, t0);
             if (rc != 0) {
                 if (rc == 127) {
-                    err_str("aegir: error: cannot execute native compiler\n");
+                    err_str("lore: error: cannot execute native compiler\n");
                 } else if (rc != UNIT_REPORTED) {
                     err_str(llvm_backend
-                                ? "aegir: error: LLVM IR compilation failed\n"
-                                : "aegir: error: C compiler failed\n");
+                                ? "lore: error: LLVM IR compilation failed\n"
+                                : "lore: error: C compiler failed\n");
                 }
                 goto done;
             }
@@ -3857,14 +3857,14 @@ static int build_native(BuildOptions *bo, bool run_after,
     if (!cache_hit && !have_split && !is_native) {
         tmpdir = make_temp_dir();
         if (tmpdir == NULL) {
-            err_str("aegir: error: cannot create temporary directory\n");
+            err_str("lore: error: cannot create temporary directory\n");
             goto done;
         }
         gen_obj = path_join(tmpdir, "gen.o");
         if (strcmp(backend_name_of(bo), "llvm") == 0) {
             gen_ll = path_join(tmpdir, "gen.ll");
             if (!write_file(gen_ll, c_text, c_len)) {
-                err_str("aegir: error: cannot write generated LLVM IR\n");
+                err_str("lore: error: cannot write generated LLVM IR\n");
                 goto done;
             }
             t0 = timing_now_ms();
@@ -3872,7 +3872,7 @@ static int build_native(BuildOptions *bo, bool run_after,
         } else {
             gen_c = path_join(tmpdir, "gen.c");
             if (!write_generated_c_file(gen_c, c_text, c_len)) {
-                err_str("aegir: error: cannot write generated C\n");
+                err_str("lore: error: cannot write generated C\n");
                 goto done;
             }
             t0 = timing_now_ms();
@@ -3881,11 +3881,11 @@ static int build_native(BuildOptions *bo, bool run_after,
         timing_add(st, STAGE_CC, t0);
         if (rc != 0) {
             if (rc == 127) {
-                err_str("aegir: error: cannot execute native compiler\n");
+                err_str("lore: error: cannot execute native compiler\n");
             } else if (strcmp(backend_name_of(bo), "llvm") == 0) {
-                err_str("aegir: error: LLVM IR compilation failed\n");
+                err_str("lore: error: LLVM IR compilation failed\n");
             } else {
-                err_str("aegir: error: C compiler failed\n");
+                err_str("lore: error: C compiler failed\n");
             }
             goto done;
         }
@@ -3894,33 +3894,33 @@ static int build_native(BuildOptions *bo, bool run_after,
         if (tmpdir == NULL) {
             tmpdir = make_temp_dir();
             if (tmpdir == NULL) {
-                err_str("aegir: error: cannot create temporary directory\n");
+                err_str("lore: error: cannot create temporary directory\n");
                 goto done;
             }
         }
-        out_path = path_join(tmpdir, "aegir_prog");
+        out_path = path_join(tmpdir, "lore_prog");
     } else {
         out_path = bo->output != NULL ? xstrdup(bo->output)
                                       : default_output_path(bo->input,
                                                             bo->opt_level);
         if (!ensure_parent_dirs(out_path)) {
-            err_str("aegir: error: cannot create output directory\n");
+            err_str("lore: error: cannot create output directory\n");
             goto done;
         }
     }
     if (tmpdir == NULL) {
         tmpdir = make_temp_dir();
         if (tmpdir == NULL) {
-            err_str("aegir: error: cannot create temporary directory\n");
+            err_str("lore: error: cannot create temporary directory\n");
             goto done;
         }
     }
-    out_tmp = path_join(tmpdir, "aegir_link_out");
+    out_tmp = path_join(tmpdir, "lore_link_out");
     if (is_native && cache_hit && cache_obj != NULL) {
         char *cached_obj_copy = path_join(tmpdir, "gen.o");
         if (!copy_binary_atomic(cache_obj, cached_obj_copy)) {
             free(cached_obj_copy);
-            err_str("aegir: error: cannot stage cached native object\n");
+            err_str("lore: error: cannot stage cached native object\n");
             goto done;
         }
         free(gen_obj);
@@ -3931,13 +3931,13 @@ static int build_native(BuildOptions *bo, bool run_after,
         /* A mainless module builds as a library object rather than an
          * executable; no linker entry point is needed. */
         if (!copy_binary_atomic(gen_obj, out_path)) {
-            err_str("aegir: error: cannot write library object\n");
+            err_str("lore: error: cannot write library object\n");
             goto done;
         }
         rc = 0;
     } else if (have_split) {
         rc = invoke_cc_link((const char *const *)unit_obj, split_nunits,
-                            "aegir_link_out", rt_lib, rt_src, bo->links,
+                            "lore_link_out", rt_lib, rt_src, bo->links,
                             bo->nlinks, bo, tmpdir);
     } else if (is_native) {
         rc = invoke_ld_link(gen_obj, out_tmp, rt_lib,
@@ -3945,23 +3945,23 @@ static int build_native(BuildOptions *bo, bool run_after,
     } else {
         const char *single_obj[1];
         single_obj[0] = cache_hit ? cache_obj : gen_obj;
-        rc = invoke_cc_link(single_obj, 1u, "aegir_link_out", rt_lib, rt_src,
+        rc = invoke_cc_link(single_obj, 1u, "lore_link_out", rt_lib, rt_src,
                             bo->links, bo->nlinks, bo, tmpdir);
     }
     timing_add(st, STAGE_LINK, t0);
     if (rc != 0) {
         if (is_native) {
             if (rc == 126) {
-                err_str("aegir: error: cannot locate native linker toolchain (ld, crt objects, libc)\n");
+                err_str("lore: error: cannot locate native linker toolchain (ld, crt objects, libc)\n");
             } else if (rc == 127) {
-                err_str("aegir: error: cannot execute native linker (ld)\n");
+                err_str("lore: error: cannot execute native linker (ld)\n");
             } else {
-                err_str("aegir: error: native linker failed\n");
+                err_str("lore: error: native linker failed\n");
             }
         } else if (rc == 127) {
-            err_str("aegir: error: cannot execute native compiler\n");
+            err_str("lore: error: cannot execute native compiler\n");
         } else {
-            err_str("aegir: error: C compiler failed\n");
+            err_str("lore: error: C compiler failed\n");
         }
         goto done;
     }
@@ -3969,11 +3969,11 @@ static int build_native(BuildOptions *bo, bool run_after,
         /* already installed above */
     } else if (run_after) {
         if (rename(out_tmp, out_path) != 0) {
-            err_str("aegir: error: cannot write output executable\n");
+            err_str("lore: error: cannot write output executable\n");
             goto done;
         }
     } else if (!copy_binary_atomic(out_tmp, out_path)) {
-        err_str("aegir: error: cannot write output executable\n");
+        err_str("lore: error: cannot write output executable\n");
         goto done;
     }
     if (has_main && !have_split && !cache_hit && cache_dir != NULL &&
@@ -4040,7 +4040,7 @@ done:
     }
     split_plan_free(&split_plan);
     remove_temp_dir3(tmpdir, "gen.c", "gen.o",
-                     run_after ? "aegir_prog" : NULL);
+                     run_after ? "lore_prog" : NULL);
     free(tmpdir);
     free(gen_c);
     free(gen_obj);
@@ -4314,7 +4314,7 @@ static int cmd_build(int argc, char **argv) {
             return usage_error_quoted("unexpected argument '", tok, "'");
         }
     }
-    if (bo.input == NULL && !path_exists("lang.toml")) {
+    if (bo.input == NULL && !path_exists("lore.toml")) {
         return usage_error("missing input file");
     }
     if (bo.emit != NULL && bo.output != NULL) {
@@ -4355,14 +4355,14 @@ static int cmd_build(int argc, char **argv) {
     if (bo.target != NATIVE_TARGET_HOST &&
         bo.target != native_host_target() && bo.emit == NULL &&
         bo.check_proof == NULL) {
-        err_str("aegir: error: cross-target native linking is not supported; "
+        err_str("lore: error: cross-target native linking is not supported; "
                 "use --emit=obj or --emit=asm\n");
         return 1;
     }
     if (raw_pgo_gen != NULL) {
         int pr = resolve_pgo_dir(raw_pgo_gen, pgo_gen_resolved, false);
         if (pr == 0) {
-            err_str("aegir: error: invalid PGO directory '");
+            err_str("lore: error: invalid PGO directory '");
             err_str(raw_pgo_gen);
             err_str("' (directory must exist)\n");
             err_str(USAGE_LINE);
@@ -4374,7 +4374,7 @@ static int cmd_build(int argc, char **argv) {
     if (raw_pgo_use != NULL) {
         int pr = resolve_pgo_dir(raw_pgo_use, pgo_use_resolved, true);
         if (pr == 0) {
-            err_str("aegir: error: invalid PGO directory '");
+            err_str("lore: error: invalid PGO directory '");
             err_str(raw_pgo_use);
             err_str("'\n");
             err_str(USAGE_LINE);
@@ -4382,7 +4382,7 @@ static int cmd_build(int argc, char **argv) {
             return 2;
         }
         if (pr == 2) {
-            err_str("aegir: error: PGO profile not found in '");
+            err_str("lore: error: PGO profile not found in '");
             err_str(raw_pgo_use);
             err_str("' (expected gen.gcda from --pgo-generate)\n");
             err_str(USAGE_LINE);
@@ -4422,7 +4422,7 @@ static int cmd_build(int argc, char **argv) {
     if (bo.emit == NULL && bo.check_proof == NULL && !po.no_cache) {
         if (pkg.active) {
             pkg_fill_cache_identity(&po);
-            pkg_compute_cache_key(&pkg, &po, AEGIR_VERSION);
+            pkg_compute_cache_key(&pkg, &po, LORE_VERSION);
             bo.pkg = &pkg;
         }
         bo.no_cache = false;
@@ -4467,7 +4467,7 @@ static int cmd_run(int argc, char **argv) {
             break;
         }
         if (strcmp(tok, "--help") == 0 || strcmp(tok, "-h") == 0) {
-            printf("usage: aegir run <file.agr> [--release] [--lto] "
+            printf("usage: lore run <file.lore> [--release] [--lto] "
                    "[--backend=c|llvm|native] [-v] [--json] [-- args...]\n");
             return 0;
         }
@@ -4538,11 +4538,11 @@ static int cmd_run(int argc, char **argv) {
             return usage_error_quoted("unexpected argument '", tok, "'");
         }
     }
-    if (path == NULL && !path_exists("lang.toml")) {
+    if (path == NULL && !path_exists("lore.toml")) {
         return usage_error("missing input file");
     }
     if (run_backend != NULL && !release) {
-        return usage_error("--backend requires --release for 'aegir run'");
+        return usage_error("--backend requires --release for 'lore run'");
     }
     po.json = json;
     po.opt_level = release ? 2 : 0;
@@ -4579,7 +4579,7 @@ static int cmd_run(int argc, char **argv) {
         if (!po.no_cache) {
             if (pkg.active) {
                 pkg_fill_cache_identity(&po);
-                pkg_compute_cache_key(&pkg, &po, AEGIR_VERSION);
+                pkg_compute_cache_key(&pkg, &po, LORE_VERSION);
                 bo.pkg = &pkg;
             }
             bo.no_cache = false;
@@ -4604,7 +4604,7 @@ static int cmd_run(int argc, char **argv) {
     {
         char *vm_argv[257];
         size_t ai;
-        vm_argv[0] = (char *)"aegir";
+        vm_argv[0] = (char *)"lore";
         for (ai = 0; ai < nprog_args; ai++) {
             vm_argv[ai + 1u] = prog_args[ai];
         }
@@ -4672,7 +4672,7 @@ static int cmd_check(int argc, char **argv) {
             return usage_error_quoted("unexpected argument '", tok, "'");
         }
     }
-    if (path == NULL && !path_exists("lang.toml")) {
+    if (path == NULL && !path_exists("lore.toml")) {
         return usage_error("missing input file");
     }
     po.json = json;
@@ -4695,7 +4695,7 @@ static int cmd_check(int argc, char **argv) {
 
 
 /* ------------------------------------------------------------------ */
-/* aegir audit: unchecked boundary site report and waiver registry      */
+/* lore audit: unchecked boundary site report and waiver registry      */
 /* ------------------------------------------------------------------ */
 
 #define AUDIT_MAX_FILE (16u * 1024u * 1024u)
@@ -4810,7 +4810,7 @@ static bool audit_collect(const char *path, AuditStrVec *out) {
     }
     {
         size_t n = strlen(path);
-        if (n >= 4u && memcmp(path + n - 4u, ".agr", 4u) == 0) {
+        if (n >= 5u && memcmp(path + n - 5u, ".lore", 5u) == 0) {
             if (!audit_strvec_push(out, path)) {
                 return false;
             }
@@ -5153,7 +5153,7 @@ static void audit_json_string(const uint8_t *data, size_t len) {
 static int cmd_audit(int argc, char **argv) {
     AuditStrVec paths = {NULL, 0, 0};
     size_t scan_i;
-    /* `aegir audit --offline` is the package/vendor/lock integrity audit;
+    /* `lore audit --offline` is the package/vendor/lock integrity audit;
      * other invocations are the unchecked-boundary site/waiver report. */
     for (scan_i = 1; scan_i < (size_t)argc; scan_i++) {
         if (strcmp(argv[scan_i], "--offline") == 0) {
@@ -5176,7 +5176,7 @@ static int cmd_audit(int argc, char **argv) {
     for (i = 0; i < (size_t)argc && i < 2u; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             static const char help[] =
-                "usage: aegir audit [paths...] [--json] [--waivers <path>]\n"
+                "usage: lore audit [paths...] [--json] [--waivers <path>]\n"
                 "Report every unchecked boundary site and validate waiver\n"
                 "references against the waiver registry (default\n"
                 "spec/unchecked-waivers.toml when present).\n";
@@ -5192,7 +5192,7 @@ static int cmd_audit(int argc, char **argv) {
         const char *tok = argv[argi];
         if (strcmp(tok, "--help") == 0 || strcmp(tok, "-h") == 0) {
             static const char help[] =
-                "usage: aegir audit [paths...] [--json] [--waivers <path>]\n"
+                "usage: lore audit [paths...] [--json] [--waivers <path>]\n"
                 "Report every unchecked boundary site and validate waiver\n"
                 "references against the waiver registry (default\n"
                 "spec/unchecked-waivers.toml when present).\n";
@@ -5232,7 +5232,7 @@ static int cmd_audit(int argc, char **argv) {
         if (!audit_load_waivers(waiver_path, &waivers)) {
             audit_strvec_free(&paths);
             audit_waivers_free(&waivers);
-            err_str("aegir: error: cannot load waiver registry '");
+            err_str("lore: error: cannot load waiver registry '");
             err_str(waiver_path);
             err_str("'\n");
             return 2;
@@ -5241,14 +5241,14 @@ static int cmd_audit(int argc, char **argv) {
         if (!audit_load_waivers("spec/unchecked-waivers.toml", &waivers)) {
             audit_strvec_free(&paths);
             audit_waivers_free(&waivers);
-            err_str("aegir: error: cannot load waiver registry "
+            err_str("lore: error: cannot load waiver registry "
                     "'spec/unchecked-waivers.toml'\n");
             return 2;
         }
     }
     for (i = 0; i < paths.len; i++) {
         if (!audit_collect(paths.items[i], &files)) {
-            err_str("aegir: error: cannot scan '");
+            err_str("lore: error: cannot scan '");
             err_str(paths.items[i]);
             err_str("'\n");
             audit_strvec_free(&paths);
@@ -5275,7 +5275,7 @@ static int cmd_audit(int argc, char **argv) {
         size_t ti;
         if (!audit_read_file(files.items[i], AUDIT_MAX_FILE, &data, &len,
                              &err_no)) {
-            err_str("aegir: error: cannot read '");
+            err_str("lore: error: cannot read '");
             err_str(files.items[i]);
             err_str("'\n");
             ok = false;
@@ -5579,11 +5579,11 @@ static int cmd_verify(int argc, char **argv) {
 }
 
 static const char *C_BENCH_USAGE =
-    "usage: aegir bench [--check] [--strict] [--compile] [--json] [--iterations N] "
+    "usage: lore bench [--check] [--strict] [--compile] [--json] [--iterations N] "
     "[--out <path>]\n";
 
 static bool bench_script_path(char **out) {
-    const char *env = getenv("AEGIR_BENCH_SCRIPT");
+    const char *env = getenv("LORE_BENCH_SCRIPT");
     char *selfd = self_dir();
     char *cand;
     *out = NULL;
@@ -5619,7 +5619,7 @@ static bool bench_script_path(char **out) {
         }
     }
     {
-        const char *stdlib = getenv("AEGIR_STDLIB");
+        const char *stdlib = getenv("LORE_STDLIB");
         if (stdlib != NULL && stdlib[0] != '\0') {
             size_t n = strlen(stdlib) + strlen("/../tools/bench/run_bench.py") + 1u;
             cand = (char *)xmalloc_or_fatal(n);
@@ -5661,7 +5661,7 @@ static int cmd_bench(int argc, char **argv) {
         }
         if (strcmp(a, "--iterations") == 0 || strcmp(a, "--out") == 0) {
             if (i + 1 >= argc) {
-                err_str("aegir: error: missing argument for '");
+                err_str("lore: error: missing argument for '");
                 err_str(a);
                 err_str("'\n");
                 err_str(C_BENCH_USAGE);
@@ -5676,14 +5676,14 @@ static int cmd_bench(int argc, char **argv) {
             continue;
         }
         if (a[0] == '-') {
-            err_str("aegir: error: unknown bench option '");
+            err_str("lore: error: unknown bench option '");
             err_str(a);
             err_str("'\n");
             err_str(C_BENCH_USAGE);
             free(python);
             return 2;
         }
-        err_str("aegir: error: unexpected argument '");
+        err_str("lore: error: unexpected argument '");
         err_str(a);
         err_str("'\n");
         err_str(C_BENCH_USAGE);
@@ -5691,8 +5691,8 @@ static int cmd_bench(int argc, char **argv) {
         return 2;
     }
     if (!bench_script_path(&script) || script == NULL) {
-        err_str("aegir: error: cannot locate tools/bench/run_bench.py "
-                "(set AEGIR_BENCH_SCRIPT)\n");
+        err_str("lore: error: cannot locate tools/bench/run_bench.py "
+                "(set LORE_BENCH_SCRIPT)\n");
         free(python);
         return 2;
     }
@@ -5721,7 +5721,7 @@ static int cmd_bench(int argc, char **argv) {
         free(self_buf);
         free(python);
         if (rc < 0) {
-            err_str("aegir: error: failed to run benchmark runner\n");
+            err_str("lore: error: failed to run benchmark runner\n");
             return 2;
         }
         return rc;
@@ -5808,7 +5808,7 @@ static int filter_global_options(int argc, char **argv, int *out_argc,
 static int driver_dispatch(int argc, char **argv) {
     const char *cmd;
 
-    diag_set_context(AEGIR_VERSION, argc, argv);
+    diag_set_context(LORE_VERSION, argc, argv);
     if (argc < 2) {
         return usage_error("missing command");
     }
@@ -5820,8 +5820,8 @@ static int driver_dispatch(int argc, char **argv) {
             if (argc == 3 && strcmp(tok, "--json") == 0) {
                 char buf[256];
                 int n = snprintf(buf, sizeof(buf),
-                                 "{\"schema_version\":1,\"version\":\"%s\",\"compiler\":\"aegir %s\"}\n",
-                                 AEGIR_VERSION, AEGIR_VERSION);
+                                 "{\"schema_version\":1,\"version\":\"%s\",\"compiler\":\"lore %s\"}\n",
+                                 LORE_VERSION, LORE_VERSION);
                 if (n <= 0 || (size_t)n >= sizeof(buf) ||
                     !io_write_all(1, buf, (size_t)n)) {
                     return 1;
@@ -5902,7 +5902,7 @@ static int driver_dispatch(int argc, char **argv) {
             return usage_error("unknown command (did you mean '--help'?)");
         }
         if (sug != NULL) {
-            err_str("aegir: error: unknown command '");
+            err_str("lore: error: unknown command '");
             err_str(cmd);
             err_str("' (did you mean '");
             err_str(sug);

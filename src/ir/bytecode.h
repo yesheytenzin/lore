@@ -1,5 +1,5 @@
-#ifndef AEGIR_IR_BYTECODE_H
-#define AEGIR_IR_BYTECODE_H
+#ifndef LORE_IR_BYTECODE_H
+#define LORE_IR_BYTECODE_H
 
 #include <stdbool.h>
 #include <stddef.h>

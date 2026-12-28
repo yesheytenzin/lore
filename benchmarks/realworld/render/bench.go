@@ -1,4 +1,4 @@
-// Ray tracer with a worker pool. See bench.agr.
+// Ray tracer with a worker pool. See bench.lore.
 package main
 
 import (

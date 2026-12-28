@@ -51,7 +51,7 @@ int32_t c_run_on_thread(int32_t (*cb)(int32_t), int32_t x) {
 
 static void *thread_export_main(void *arg) {
     int32_t *out = (int32_t *)arg;
-    *out = aegir_cb_mul(*out);
+    *out = lore_cb_mul(*out);
     return NULL;
 }
 
@@ -66,13 +66,13 @@ int32_t c_run_export_on_thread(int32_t x) {
 }
 
 int32_t c_call_export_cb(int32_t (*cb)(int32_t), int32_t x) {
-    return aegir_apply_cb(cb, x);
+    return lore_apply_cb(cb, x);
 }
 
 int32_t c_call_export_direct(int32_t x) {
-    return aegir_cb_mul(x);
+    return lore_cb_mul(x);
 }
 
 int32_t c_call_export_ud(int32_t *ud, int32_t x) {
-    return aegir_cb_ud(ud, x);
+    return lore_cb_ud(ud, x);
 }

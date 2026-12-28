@@ -1,4 +1,4 @@
-/* Web server log analyser. See bench.agr. C has no standard hash map, so this
+/* Web server log analyser. See bench.lore. C has no standard hash map, so this
  * version carries a small open-addressing one. */
 #include <inttypes.h>
 #include <stdbool.h>

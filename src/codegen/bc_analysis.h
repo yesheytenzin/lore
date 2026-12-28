@@ -1,5 +1,5 @@
-#ifndef AEGIR_CODEGEN_BC_ANALYSIS_H
-#define AEGIR_CODEGEN_BC_ANALYSIS_H
+#ifndef LORE_CODEGEN_BC_ANALYSIS_H
+#define LORE_CODEGEN_BC_ANALYSIS_H
 
 #include <stdbool.h>
 #include <stdint.h>

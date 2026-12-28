@@ -75,7 +75,7 @@ static void cb_str(CertBuf *b, const char *s) {
     cb_bytes(b, s, strlen(s));
 }
 
-static void cb_fmt(CertBuf *b, const char *fmt, ...) AEGIR_PRINTF_FMT(2, 3);
+static void cb_fmt(CertBuf *b, const char *fmt, ...) LORE_PRINTF_FMT(2, 3);
 static void cb_fmt(CertBuf *b, const char *fmt, ...) {
     va_list ap;
     va_list copy;
@@ -398,7 +398,7 @@ bool bc_format_proof_certificate(const BcModule *mod,
     }
     total_sites = overflow_count + div_count + bounds_count;
     cb_init(&b);
-    cb_str(&b, "{\"schema_version\":1,\"format\":\"aegir-proof-certificate\",");
+    cb_str(&b, "{\"schema_version\":1,\"format\":\"lore-proof-certificate\",");
     cb_str(&b, "\"compiler_version\":");
     cb_json_str(&b, opts->compiler_version);
     cb_fmt(&b, ",\"ir_version\":%u", (unsigned)BC_VERSION);
@@ -523,7 +523,7 @@ bool bc_verify_proof_certificate(const BcModule *mod,
         return false;
     }
     if (!cert_contains_field(cert_json, trimmed_cert,
-                             "\"format\":\"aegir-proof-certificate\"") ||
+                             "\"format\":\"lore-proof-certificate\"") ||
         !cert_contains_field(cert_json, trimmed_cert,
                              "\"schema_version\":1")) {
         *err = "invalid proof certificate format";
@@ -638,9 +638,9 @@ bool bc_format_proof_lean(const BcModule *mod,
     total_sites = overflow_count + div_count + bounds_count;
     cb_init(&b);
     cb_str(&b, "/-\n"
-               "Generated Aegir check-elision proof certificate for Lean 4.\n"
+               "Generated Lore check-elision proof certificate for Lean 4.\n"
                "-/\n"
-               "namespace Aegir.Generated.ProofCert\n\n");
+               "namespace Lore.Generated.ProofCert\n\n");
     cb_fmt(&b, "def irVersion : Nat := %u\n", (unsigned)BC_VERSION);
     cb_str(&b, "def irSha256 : String := ");
     cb_lean_str(&b, sha_hex);
@@ -713,7 +713,7 @@ bool bc_format_proof_lean(const BcModule *mod,
                " elidedSites.all (fun s => s.proofClass == \"overflow\" ||"
                " s.proofClass == \"div\" || s.proofClass == \"bounds\")"
                " = true := rfl\n\n"
-               "end Aegir.Generated.ProofCert\n");
+               "end Lore.Generated.ProofCert\n");
     fn_cert_free_all(certs, mod->nfuncs);
     if (b.failed) {
         cb_free(&b);

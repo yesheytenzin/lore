@@ -4,13 +4,13 @@
 # Every runnable conformance, example, and benchmark program is emitted for
 # both targets; the ARM64 binary runs under QEMU and must match the x86-64
 # binary in stdout, stderr, and exit status. The FFI tours and randomly
-# generated C <-> Aegir signatures check AAPCS64.
+# generated C <-> Lore signatures check AAPCS64.
 #
-# Usage: run_native_arm64_tests.sh [aegir-binary] [program.agr...]
+# Usage: run_native_arm64_tests.sh [lore-binary] [program.lore...]
 # Needs QEMU user emulation and an ARM64 C toolchain; skips without them.
-#   AEGIR_ARM64_CC   C compiler driver (default: aarch64-linux-gnu-gcc, then
+#   LORE_ARM64_CC   C compiler driver (default: aarch64-linux-gnu-gcc, then
 #                    "zig cc -target aarch64-linux-musl")
-#   AEGIR_ARM64_RUN  runner (default: qemu-aarch64-static, then qemu-aarch64)
+#   LORE_ARM64_RUN  runner (default: qemu-aarch64-static, then qemu-aarch64)
 #   ABI_SEEDS        number of generated signature programs (default 40)
 #   JOBS             parallel jobs (default: half the processors)
 set -u
@@ -51,10 +51,10 @@ one_program() {
     for mode in -O2 -O0 "-O2 --trap-frames"; do
         t="$TMP/$n$(printf '%s' "$mode" | tr -d ' ')"
         # shellcheck disable=SC2086 # mode is a flag list
-        if ! "$LANG_BIN" build --backend=native --no-cache $mode "$1" \
+        if ! "$LORE_BIN" build --backend=native --no-cache $mode "$1" \
                -o "$t.x" > "$t.log" 2>&1; then
             # Rejected programs must be rejected for both targets.
-            if "$LANG_BIN" build --target=aarch64-linux --emit=obj $mode "$1" \
+            if "$LORE_BIN" build --target=aarch64-linux --emit=obj $mode "$1" \
                    > "$t.o" 2> /dev/null; then
                 echo "FAIL native-arm64/$1: accepted for ARM64 only"
             else
@@ -64,7 +64,7 @@ one_program() {
             return
         fi
         # shellcheck disable=SC2086
-        if "$LANG_BIN" build --target=aarch64-linux --emit=obj $mode "$1" \
+        if "$LORE_BIN" build --target=aarch64-linux --emit=obj $mode "$1" \
                > "$t.o" 2> "$t.log" &&
            arm_link "$t.a" "$t.o" > "$t.log" 2>&1; then
             differ "$1[$mode]" "$t"
@@ -77,12 +77,12 @@ one_program() {
 one_ffi() { # tour helper
     t="$TMP/ffi_$1"
     src="$ROOT/tests/ffi"
-    "$LANG_BIN" build --emit=header "$src/$1.agr" > "$TMP/$1.h" 2> /dev/null
+    "$LORE_BIN" build --emit=header "$src/$1.lore" > "$TMP/$1.h" 2> /dev/null
     if cc -std=c11 -O2 -I"$TMP" -c "$src/$2.c" -o "$t.xh.o" &&
        $ARM_CC -std=c11 -O2 -I"$TMP" -c "$src/$2.c" -o "$t.ah.o" &&
-       "$LANG_BIN" build --backend=native --no-cache "$src/$1.agr" \
+       "$LORE_BIN" build --backend=native --no-cache "$src/$1.lore" \
            --link "$t.xh.o" -o "$t.x" > "$t.log" 2>&1 &&
-       "$LANG_BIN" build --target=aarch64-linux --emit=obj "$src/$1.agr" \
+       "$LORE_BIN" build --target=aarch64-linux --emit=obj "$src/$1.lore" \
            > "$t.o" 2> "$t.log" &&
        arm_link "$t.a" "$t.o" "$t.ah.o" > "$t.log" 2>&1; then
         differ "ffi/$1" "$t"
@@ -95,8 +95,8 @@ one_abi() { # seed
     t="$TMP/abi_$1"
     python3 "$HERE/gen_abi.py" "$1" "$t" || return
     if $ARM_CC -std=c11 -O2 -c "$t.c" -o "$t.h.o" > "$t.log" 2>&1 &&
-       "$LANG_BIN" build --target=aarch64-linux --emit=obj \
-           "-O$((($1 % 2) * 2))" "$t.agr" > "$t.o" 2> "$t.log" &&
+       "$LORE_BIN" build --target=aarch64-linux --emit=obj \
+           "-O$((($1 % 2) * 2))" "$t.lore" > "$t.o" 2> "$t.log" &&
        arm_link "$t.a" "$t.o" "$t.h.o" > "$t.log" 2>&1 &&
        timeout 60 $ARM_RUN "$t.a" > "$t.out" 2>&1 &&
        cmp -s "$t.out" "$t.exp"; then
@@ -113,16 +113,16 @@ case "${1:-}" in
     --abi) one_abi "$2"; exit 0 ;;
 esac
 
-LANG_BIN=${1:-${LANG_BIN:-$ROOT/build/release/aegir}}
+LORE_BIN=${1:-${LORE_BIN:-$ROOT/build/release/lore}}
 [ $# -gt 0 ] && shift
-case "$LANG_BIN" in /*) ;; *) LANG_BIN="$PWD/$LANG_BIN" ;; esac
+case "$LORE_BIN" in /*) ;; *) LORE_BIN="$PWD/$LORE_BIN" ;; esac
 if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
     echo "native-arm64: skipped (needs an x86-64 Linux host)"
     exit 0
 fi
-ARM_RUN=${AEGIR_ARM64_RUN:-$(command -v qemu-aarch64-static ||
+ARM_RUN=${LORE_ARM64_RUN:-$(command -v qemu-aarch64-static ||
     command -v qemu-aarch64 || true)}
-ARM_CC=${AEGIR_ARM64_CC:-}
+ARM_CC=${LORE_ARM64_CC:-}
 if [ -z "$ARM_CC" ]; then
     if command -v aarch64-linux-gnu-gcc > /dev/null 2>&1; then
         ARM_CC=aarch64-linux-gnu-gcc
@@ -135,7 +135,7 @@ if [ -z "$ARM_RUN" ] || [ -z "$ARM_CC" ]; then
     exit 0
 fi
 
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/aegir-native-arm64.XXXXXX")
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/lore-native-arm64.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 RT_OBJS="$TMP/rt.o"
 if ! $ARM_CC -std=c11 -O2 -DNDEBUG -D_POSIX_C_SOURCE=200809L \
@@ -151,14 +151,14 @@ if ! $ARM_CC -static "$TMP/uc.c" -o "$TMP/uc" > /dev/null 2>&1; then
     $ARM_CC -std=c11 -O2 -c "$HERE/ucontext_musl.c" -o "$TMP/uctx.o" || exit 1
     RT_OBJS="$RT_OBJS $TMP/uctx.o"
 fi
-export TMP LANG_BIN ARM_RUN ARM_CC RT_OBJS
+export TMP LORE_BIN ARM_RUN ARM_CC RT_OBJS
 
 JOBS=${JOBS:-$((($(getconf _NPROCESSORS_ONLN) + 1) / 2))}
 cd "$ROOT" || exit 1
 if [ $# -gt 0 ]; then
     printf '%s\n' "$@"
 else
-    find tests/conformance examples benchmarks -name '*.agr' \
+    find tests/conformance examples benchmarks -name '*.lore' \
         -not -path '*/support/*' | sort
 fi | xargs -P "$JOBS" -I{} "$HERE/run_native_arm64_tests.sh" --program {} \
     > "$TMP/results"

@@ -5,12 +5,12 @@ limits are described in `benchmarks/realworld/README.md`. Values in
 parentheses are relative to C; lower is better everywhere.
 
 - CPU: 11th Gen Intel(R) Core(TM) i5-11400H @ 2.70GHz (Linux x86_64)
-- aegir 0.6.0-m5; cc (GCC) 16.2.1 20260810; rustc 1.100.1 (20ddd0171 2026-11-25); go version go1.27.5 linux/amd64
+- lore 0.6.0-m5; cc (GCC) 16.2.1 20260810; rustc 1.100.1 (20ddd0171 2026-11-25); go version go1.27.5 linux/amd64
 - Best of 5 interleaved runs (at least 2 for programs over 10 s); best of 3 builds
 
 ## CPU time, user + system (s)
 
-| Program | aegir-c | aegir-native | c | rust | go |
+| Program | lore-c | lore-native | c | rust | go |
 |---|---:|---:|---:|---:|---:|
 | checksum | 0.231 (1.2x) | 0.318 (1.7x) | 0.189 | 0.203 (1.1x) | 0.286 (1.5x) |
 | json | 0.307 (1.4x) | 0.347 (1.6x) | 0.221 | 0.186 (0.8x) | 0.371 (1.7x) |
@@ -28,7 +28,7 @@ parentheses are relative to C; lower is better everywhere.
 
 ## Wall time (s)
 
-| Program | aegir-c | aegir-native | c | rust | go |
+| Program | lore-c | lore-native | c | rust | go |
 |---|---:|---:|---:|---:|---:|
 | checksum | 0.233 (1.2x) | 0.325 (1.7x) | 0.190 | 0.204 (1.1x) | 0.260 (1.4x) |
 | json | 0.311 (1.4x) | 0.349 (1.6x) | 0.222 | 0.189 (0.9x) | 0.303 (1.4x) |
@@ -46,7 +46,7 @@ parentheses are relative to C; lower is better everywhere.
 
 ## Peak memory (MB)
 
-| Program | aegir-c | aegir-native | c | rust | go |
+| Program | lore-c | lore-native | c | rust | go |
 |---|---:|---:|---:|---:|---:|
 | checksum | 66.0 (3.7x) | 66.0 (3.7x) | 17.8 | 18.4 (1.0x) | 55.7 (3.1x) |
 | json | 226.3 (2.6x) | 226.3 (2.6x) | 86.7 | 89.1 (1.0x) | 188.0 (2.2x) |
@@ -64,7 +64,7 @@ parentheses are relative to C; lower is better everywhere.
 
 ## Compile time (s)
 
-| Program | aegir-c | aegir-native | c | rust | go |
+| Program | lore-c | lore-native | c | rust | go |
 |---|---:|---:|---:|---:|---:|
 | checksum | 0.232 (2.5x) | 0.074 (0.8x) | 0.093 | 0.129 (1.4x) | 0.117 (1.3x) |
 | json | 0.222 (0.9x) | 0.070 (0.3x) | 0.250 | 0.236 (0.9x) | 0.144 (0.6x) |
@@ -82,7 +82,7 @@ parentheses are relative to C; lower is better everywhere.
 
 ## Binary size (KB)
 
-| Program | aegir-c | aegir-native | c | rust | go |
+| Program | lore-c | lore-native | c | rust | go |
 |---|---:|---:|---:|---:|---:|
 | checksum | 332 | 328 | 16 | 4395 | 2326 |
 | json | 363 | 348 | 25 | 4403 | 2375 |
@@ -97,7 +97,7 @@ parentheses are relative to C; lower is better everywhere.
 | render | 355 | 335 | 21 | 4535 | 2338 |
 | pipeline | 336 | 328 | 17 | 4570 | 2317 |
 
-## Aegir front end only (`aegir check`, s)
+## Lore front end only (`lore check`, s)
 
 | Program | Time |
 |---|---:|

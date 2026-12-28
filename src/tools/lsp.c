@@ -521,7 +521,7 @@ typedef struct Doc {
     uint8_t *text;
     size_t len;
     int version;
-    AegirCompile comp;
+    LoreCompile comp;
     bool have_comp;
     Diag diag;
     bool has_diag;
@@ -539,7 +539,7 @@ typedef struct Lsp {
 
 static FILE *g_log = NULL;
 
-static void lsp_log(const char *fmt, ...) AEGIR_PRINTF_FMT(1, 2);
+static void lsp_log(const char *fmt, ...) LORE_PRINTF_FMT(1, 2);
 static void lsp_log(const char *fmt, ...) {
     va_list ap;
     if (g_log == NULL) return;
@@ -613,7 +613,7 @@ static Doc *doc_find(Lsp *l, const char *uri) {
 
 static void doc_clear_comp(Doc *d) {
     if (d->have_comp) {
-        aegir_compile_destroy(&d->comp);
+        lore_compile_destroy(&d->comp);
         d->have_comp = false;
     }
 }
@@ -661,21 +661,21 @@ static void doc_analyze(Doc *d) {
     memset(&d->diag, 0, sizeof(d->diag));
     d->has_diag = false;
     {
-        int rc = aegir_compile_load_text(d->path, d->text, d->len, &d->comp,
+        int rc = lore_compile_load_text(d->path, d->text, d->len, &d->comp,
                                          &d->diag, &err_no, true);
         if (rc == 0) {
             d->have_comp = true;
             /* An open file may be a library: only building needs `main`. */
-            if (aegir_compile_check_library(&d->comp, &d->diag) != 0) {
+            if (lore_compile_check_library(&d->comp, &d->diag) != 0) {
                 d->has_diag = true;
             }
         } else if (rc == 1) {
             d->has_diag = true;
             d->have_comp = false;
-            aegir_compile_destroy(&d->comp);
+            lore_compile_destroy(&d->comp);
         } else {
             lsp_log("analysis failed to load %s (errno=%d)", d->path, err_no);
-            aegir_compile_destroy(&d->comp);
+            lore_compile_destroy(&d->comp);
         }
     }
 }
@@ -751,7 +751,7 @@ static void send_notification(const char *method, const char *params_json,
 /* Analysis helpers                                                    */
 /* ------------------------------------------------------------------ */
 
-static const char *type_name(const AegirCompile *c, TypeId t) {
+static const char *type_name(const LoreCompile *c, TypeId t) {
     static char bufs[16][256];
     static unsigned next_buf = 0;
     char *buf = bufs[next_buf++ % 16u];
@@ -980,34 +980,34 @@ static void fn_sig_str(StrBuf *b, const FunctionDecl *fn) {
 /* Visibility rank for an unqualified lookup at reference offset: the current
  * module's own private declaration wins, then visible pub declarations, then
  * a foreign private declaration (which would be an E0371 diagnostic). */
-static int lsp_decl_rank(const AegirCompile *c, size_t decl_offset,
+static int lsp_decl_rank(const LoreCompile *c, size_t decl_offset,
                          bool is_pub, size_t ref_offset) {
     const char *dp = NULL;
     const char *rp = NULL;
     if (is_pub) {
         return 2;
     }
-    if (!aegir_compile_locate(c, decl_offset, &dp, NULL, NULL, NULL) ||
-        !aegir_compile_locate(c, ref_offset, &rp, NULL, NULL, NULL)) {
+    if (!lore_compile_locate(c, decl_offset, &dp, NULL, NULL, NULL) ||
+        !lore_compile_locate(c, ref_offset, &rp, NULL, NULL, NULL)) {
         return 1;
     }
     return (dp != NULL && rp != NULL && strcmp(dp, rp) == 0) ? 1 : 3;
 }
 
-static bool lsp_visible_in_doc(const AegirCompile *c, size_t decl_offset,
+static bool lsp_visible_in_doc(const LoreCompile *c, size_t decl_offset,
                                bool is_pub, const char *doc_path) {
     const char *dp = NULL;
     if (is_pub) {
         return true;
     }
     if (doc_path == NULL ||
-        !aegir_compile_locate(c, decl_offset, &dp, NULL, NULL, NULL)) {
+        !lore_compile_locate(c, decl_offset, &dp, NULL, NULL, NULL)) {
         return true;
     }
     return dp != NULL && strcmp(dp, doc_path) == 0;
 }
 
-static FunctionDecl *find_fn_decl(const AegirCompile *c, const char *name,
+static FunctionDecl *find_fn_decl(const LoreCompile *c, const char *name,
                                   size_t len, size_t ref_offset) {
     size_t i;
     FunctionDecl *best = NULL;
@@ -1028,7 +1028,7 @@ static FunctionDecl *find_fn_decl(const AegirCompile *c, const char *name,
     return best;
 }
 
-static ConstDecl *find_const_decl(const AegirCompile *c, const char *name,
+static ConstDecl *find_const_decl(const LoreCompile *c, const char *name,
                                   size_t len, size_t ref_offset) {
     size_t i;
     ConstDecl *best = NULL;
@@ -1048,7 +1048,7 @@ static ConstDecl *find_const_decl(const AegirCompile *c, const char *name,
     return best;
 }
 
-static GlobalDecl *find_global_decl(const AegirCompile *c, const char *name,
+static GlobalDecl *find_global_decl(const LoreCompile *c, const char *name,
                                     size_t len, size_t ref_offset) {
     size_t i;
     GlobalDecl *best = NULL;
@@ -1089,7 +1089,7 @@ static void global_value_str(StrBuf *b, const GlobalDecl *gd) {
     }
 }
 
-static void global_init_text(const AegirCompile *c, const GlobalDecl *gd,
+static void global_init_text(const LoreCompile *c, const GlobalDecl *gd,
                              StrBuf *b) {
     const SourceModule *mod = NULL;
     size_t off;
@@ -1116,7 +1116,7 @@ static void global_init_text(const AegirCompile *c, const GlobalDecl *gd,
     }
 }
 
-static void global_sig_str(StrBuf *b, const AegirCompile *c,
+static void global_sig_str(StrBuf *b, const LoreCompile *c,
                            const GlobalDecl *gd) {
     sb_add(b, "global ", 7);
     sb_add(b, gd->name.data, gd->name.len);
@@ -1131,7 +1131,7 @@ static void global_sig_str(StrBuf *b, const AegirCompile *c,
     }
 }
 
-static void global_hover_str(StrBuf *b, const AegirCompile *c,
+static void global_hover_str(StrBuf *b, const LoreCompile *c,
                              const GlobalDecl *gd) {
     sb_add(b, "global `", 8);
     sb_add(b, gd->name.data, gd->name.len);
@@ -1201,7 +1201,7 @@ static void const_value_str(StrBuf *b, const ConstDecl *cd) {
     }
 }
 
-static void const_sig_str(StrBuf *b, const AegirCompile *c,
+static void const_sig_str(StrBuf *b, const LoreCompile *c,
                           const ConstDecl *cd) {
     sb_add(b, "const ", 6);
     sb_add(b, cd->name.data, cd->name.len);
@@ -1214,7 +1214,7 @@ static void const_sig_str(StrBuf *b, const AegirCompile *c,
     const_value_str(b, cd);
 }
 
-static void const_hover_str(StrBuf *b, const AegirCompile *c,
+static void const_hover_str(StrBuf *b, const LoreCompile *c,
                             const ConstDecl *cd) {
     sb_add(b, "const `", 7);
     sb_add(b, cd->name.data, cd->name.len);
@@ -1229,7 +1229,7 @@ static void const_hover_str(StrBuf *b, const AegirCompile *c,
     sb_add(b, "`", 1);
 }
 
-static const char *find_module_text(const AegirCompile *c, const char *path,
+static const char *find_module_text(const LoreCompile *c, const char *path,
                                     size_t *out_len) {
     size_t i;
     for (i = 0; i < c->map.nmods; i++) {
@@ -1241,13 +1241,13 @@ static const char *find_module_text(const AegirCompile *c, const char *path,
     return NULL;
 }
 
-static void doc_comment_for_offset(const AegirCompile *c, size_t offset,
+static void doc_comment_for_offset(const LoreCompile *c, size_t offset,
                                    StrBuf *out) {
     const char *path = NULL;
     size_t line = 0, col = 0, local = 0;
     const char *text;
     size_t tlen = 0;
-    if (!aegir_compile_locate(c, offset, &path, &line, &col, &local)) return;
+    if (!lore_compile_locate(c, offset, &path, &line, &col, &local)) return;
     text = find_module_text(c, path, &tlen);
     if (text == NULL || line <= 1) return;
     {
@@ -1304,7 +1304,7 @@ static void doc_comment_for_offset(const AegirCompile *c, size_t offset,
 
 /* Walk expressions to find deepest node at offset. */
 typedef struct HoverInfo {
-    const AegirCompile *c;
+    const LoreCompile *c;
     FunctionDecl *fn;
 } HoverInfo;
 
@@ -1325,7 +1325,7 @@ static void hover_set(HoverResult *hr, size_t span_len, const char *s,
     }
 }
 
-static void hover_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
+static void hover_check_expr(const LoreCompile *c, FunctionDecl *fn, Expr *e,
                              size_t pos, HoverResult *hr) {
     size_t i;
     if (e == NULL) return;
@@ -1399,7 +1399,7 @@ static void hover_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
             if (callee != NULL) {
                 StrBuf b;
                 memset(&b, 0, sizeof(b));
-                sb_add(&b, "```agr\n", 7);
+                sb_add(&b, "```lore\n", 8);
                 fn_sig_str(&b, callee);
                 sb_add(&b, "\n```\n", 5);
                 {
@@ -1546,7 +1546,7 @@ static void hover_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
     }
 }
 
-static void hover_check_stmt(const AegirCompile *c, FunctionDecl *fn,
+static void hover_check_stmt(const LoreCompile *c, FunctionDecl *fn,
                              Stmt *st, size_t pos, HoverResult *hr) {
     size_t i;
     if (st == NULL) return;
@@ -2096,7 +2096,7 @@ typedef struct DefResult {
     char *path;
 } DefResult;
 
-static void def_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
+static void def_check_expr(const LoreCompile *c, FunctionDecl *fn, Expr *e,
                            size_t pos, DefResult *dr) {
     size_t i;
     if (e == NULL) return;
@@ -2452,7 +2452,7 @@ static bool find_label_def_stmt(const Stmt *st, const char *name, size_t len,
     }
 }
 
-static void def_check_stmt(const AegirCompile *c, FunctionDecl *fn, Stmt *st,
+static void def_check_stmt(const LoreCompile *c, FunctionDecl *fn, Stmt *st,
                            size_t pos, DefResult *dr) {
     size_t i;
     if (st == NULL || dr->found) return;
@@ -2587,7 +2587,7 @@ typedef struct DiagJson {
     size_t count;
 } DiagJson;
 
-static void append_diag_for_module(const AegirCompile *c, const Diag *diag,
+static void append_diag_for_module(const LoreCompile *c, const Diag *diag,
                                    const char *mod_path, const SourceFile *src,
                                    StrBuf *arr, size_t *count) {
     size_t line = 1, col = 1;
@@ -2595,7 +2595,7 @@ static void append_diag_for_module(const AegirCompile *c, const Diag *diag,
     char *uri;
     const char *path = NULL;
     int l0, c0, l1, c1;
-    if (!aegir_compile_locate(c, diag->offset, &path, &line, &col, &local) ||
+    if (!lore_compile_locate(c, diag->offset, &path, &line, &col, &local) ||
         path == NULL) {
         path = mod_path;
         local = diag->offset;
@@ -2617,7 +2617,7 @@ static void append_diag_for_module(const AegirCompile *c, const Diag *diag,
     jw_int(arr, c1);
     sb_add(arr, "}},\"severity\":1,\"code\":", 23);
     jw_string(arr, diag_code_str(diag->code));
-    sb_add(arr, ",\"source\":\"aegir\",\"message\":", 28);
+    sb_add(arr, ",\"source\":\"lore\",\"message\":", 28);
     {
         StrBuf msg;
         memset(&msg, 0, sizeof(msg));
@@ -2664,7 +2664,7 @@ static void publish_diagnostics(Lsp *l, Doc *d) {
 /* Request handlers                                                    */
 /* ------------------------------------------------------------------ */
 
-static void loc_json(StrBuf *b, const AegirCompile *c, size_t offset,
+static void loc_json(StrBuf *b, const LoreCompile *c, size_t offset,
                      size_t len) {
     const char *path = NULL;
     size_t local = 0;
@@ -2672,7 +2672,7 @@ static void loc_json(StrBuf *b, const AegirCompile *c, size_t offset,
     const char *text;
     size_t tlen = 0;
     int l0, c0, l1, c1;
-    if (!aegir_compile_locate(c, offset, &path, NULL, NULL, &local) ||
+    if (!lore_compile_locate(c, offset, &path, NULL, NULL, &local) ||
         path == NULL) {
         sb_add(b, "null", 4);
         return;
@@ -2903,12 +2903,12 @@ static void add_completion(StrBuf *items, bool *first, const char *label,
     sb_add(items, "}", 1);
 }
 
-static void add_match_binds_expr_completion(const AegirCompile *c,
+static void add_match_binds_expr_completion(const LoreCompile *c,
                                             FunctionDecl *fn,
                                             const Expr *e, size_t pos,
                                             StrBuf *items, bool *first);
 
-static void add_match_binds_stmt_completion(const AegirCompile *c,
+static void add_match_binds_stmt_completion(const LoreCompile *c,
                                             FunctionDecl *fn,
                                             const Stmt *st, size_t pos,
                                             StrBuf *items, bool *first) {
@@ -3033,7 +3033,7 @@ static void add_match_binds_stmt_completion(const AegirCompile *c,
     }
 }
 
-static void add_match_binds_expr_completion(const AegirCompile *c,
+static void add_match_binds_expr_completion(const LoreCompile *c,
                                             FunctionDecl *fn,
                                             const Expr *e, size_t pos,
                                             StrBuf *items, bool *first) {
@@ -3156,7 +3156,7 @@ static void add_match_binds_expr_completion(const AegirCompile *c,
     }
 }
 
-static void collect_locals_completion(const AegirCompile *c, FunctionDecl *fn,
+static void collect_locals_completion(const LoreCompile *c, FunctionDecl *fn,
                                       size_t pos, StrBuf *items, bool *first,
                                       bool *seen) {
     size_t i;
@@ -3463,14 +3463,14 @@ static void handle_completion(Lsp *l, const JVal *id, const JVal *params) {
 }
 
 static void symbol_emit(StrBuf *arr, bool *first, const char *name,
-                        size_t name_len, int kind, const AegirCompile *c,
+                        size_t name_len, int kind, const LoreCompile *c,
                         size_t offset, size_t end_offset) {
     const char *path = NULL;
     size_t local = 0;
     const char *text;
     size_t tlen = 0;
     int l0, c0, l1, c1;
-    if (!aegir_compile_locate(c, offset, &path, NULL, NULL, &local) ||
+    if (!lore_compile_locate(c, offset, &path, NULL, NULL, &local) ||
         path == NULL) {
         return;
     }
@@ -3483,7 +3483,7 @@ static void symbol_emit(StrBuf *arr, bool *first, const char *name,
     offset_to_pos((const uint8_t *)text, tlen, local, &l0, &c0);
     {
         size_t local_end = end_offset;
-        if (!aegir_compile_locate(c, end_offset, &path, NULL, NULL,
+        if (!lore_compile_locate(c, end_offset, &path, NULL, NULL,
                                   &local_end)) {
             local_end = tlen;
         }
@@ -3554,10 +3554,10 @@ static size_t enum_end_offset(const EnumDecl *ed) {
     return end + 2u;
 }
 
-static bool offset_in_entry(const AegirCompile *c, size_t offset,
+static bool offset_in_entry(const LoreCompile *c, size_t offset,
                             const char *doc_path) {
     const char *path = NULL;
-    if (!aegir_compile_locate(c, offset, &path, NULL, NULL, NULL)) return false;
+    if (!lore_compile_locate(c, offset, &path, NULL, NULL, NULL)) return false;
     return path != NULL && strcmp(path, doc_path) == 0;
 }
 
@@ -3707,7 +3707,7 @@ static void handle_formatting(Lsp *l, const JVal *id, const JVal *params) {
     Doc *d;
     char *formatted = NULL;
     size_t flen = 0;
-    int width = AEGIR_FMT_DEFAULT_WIDTH;
+    int width = LORE_FMT_DEFAULT_WIDTH;
     char errbuf[256];
     StrBuf res;
     if (td == NULL) { send_error(id, -32602, "missing params"); return; }
@@ -3716,13 +3716,13 @@ static void handle_formatting(Lsp *l, const JVal *id, const JVal *params) {
     d = doc_find(l, uri);
     if (d == NULL) { send_result_raw(id, "[]", 2); return; }
     if (d->has_diag) { send_result_raw(id, "[]", 2); return; }
-    if (!aegir_fmt_resolve_width(d->path, NULL, false, 0, &width, errbuf,
+    if (!lore_fmt_resolve_width(d->path, NULL, false, 0, &width, errbuf,
                                  sizeof(errbuf))) {
         lsp_log("formatting config error for %s: %s", d->uri, errbuf);
         send_result_raw(id, "[]", 2);
         return;
     }
-    if (!aegir_format_buffer((const char *)d->text, d->len, width, &formatted,
+    if (!lore_format_buffer((const char *)d->text, d->len, width, &formatted,
                              &flen)) {
         send_result_raw(id, "[]", 2);
         return;
@@ -3788,7 +3788,7 @@ static void handle_code_action(Lsp *l, const JVal *id, const JVal *params) {
         LintResult lr;
         size_t i;
         lint_result_init(&lr);
-        if (aegir_lint_analyze(&d->comp, &lr)) {
+        if (lore_lint_analyze(&d->comp, &lr)) {
             for (i = 0; i < lr.count; i++) {
                 LintIssue *it = &lr.items[i];
                 if (!it->has_fix) continue;
@@ -3954,7 +3954,7 @@ static void handle_request(Lsp *l, const JVal *id, const char *method,
             "\"workspaceSymbolProvider\":true,"
             "\"documentFormattingProvider\":true,"
             "\"codeActionProvider\":true},"
-            "\"serverInfo\":{\"name\":\"aegir-lang\",\"version\":\"0.6.0-m5\"}}";
+            "\"serverInfo\":{\"name\":\"lore-lang\",\"version\":\"0.6.0-m5\"}}";
         const JVal *root = jget(params, "rootUri");
         const char *ruri = jstr(root, NULL);
         if (ruri != NULL) {
@@ -4026,16 +4026,16 @@ static bool read_message(char **out, size_t *out_len) {
 int cmd_lsp(int argc, char **argv) {
     Lsp l;
     int i = 2;
-    const char *logpath = getenv("LANG_LSP_LOG");
+    const char *logpath = getenv("LORE_LSP_LOG");
     (void)argv;
     for (; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("usage: aegir lsp [--stdio] -- JSON-RPC 2.0 language server "
+            printf("usage: lore lsp [--stdio] -- JSON-RPC 2.0 language server "
                    "over stdio\n");
             return 0;
         }
         if (strcmp(argv[i], "--stdio") == 0) continue;
-        fprintf(stderr, "aegir: error: unknown lsp option '%s'\n", argv[i]);
+        fprintf(stderr, "lore: error: unknown lsp option '%s'\n", argv[i]);
         return 2;
     }
     memset(&l, 0, sizeof(l));
@@ -4043,7 +4043,7 @@ int cmd_lsp(int argc, char **argv) {
     if (logpath != NULL && logpath[0] != '\0') {
         g_log = fopen(logpath, "a");
     }
-    lsp_log("aegir lsp start");
+    lsp_log("lore lsp start");
     for (;;) {
         char *body = NULL;
         size_t blen = 0;
@@ -4092,7 +4092,7 @@ int cmd_lsp(int argc, char **argv) {
     }
     free(l.root_uri);
     if (g_log != NULL) {
-        lsp_log("aegir lsp stop");
+        lsp_log("lore lsp stop");
         fclose(g_log);
         g_log = NULL;
     }

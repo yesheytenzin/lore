@@ -1,4 +1,4 @@
-// LZ77 compressor with hash chains. See bench.agr.
+// LZ77 compressor with hash chains. See bench.lore.
 
 const HASH_SIZE: usize = 32768;
 const WINDOW: usize = 65535;

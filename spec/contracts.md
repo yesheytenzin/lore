@@ -1,12 +1,12 @@
-# Aegir M3 — Contracts, Runtime Checks, and `aegir verify`
+# Lore M3 — Contracts, Runtime Checks, and `lore verify`
 
 This section is normative for M3. It defines the contract surface, runtime
 enforcement semantics, proof-obligation extraction, the built-in and optional
-external solver paths, waivers, proof caching, and the `aegir verify` CLI.
+external solver paths, waivers, proof caching, and the `lore verify` CLI.
 
 ## §13.1 Scope and design
 
-Aegir contracts are C-family, statement-terminated clauses attached to
+Lore contracts are C-family, statement-terminated clauses attached to
 function declarations, `while` statements, and C-style `for` statements:
 
 ```ebnf
@@ -26,7 +26,7 @@ Loop contracts are syntactically accepted on `while` and `for` statements; an
 `invariant`/`decreases` clause on `loop` or `do ... while` is rejected with
 `E0355` at the clause keyword (§05.15–§05.16). There is no module attribute or
 `verify` declaration in M3: the verification mode is selected by the
-`aegir verify` command (§13.6). Runtime contract checks
+`lore verify` command (§13.6). Runtime contract checks
 are configuration-independent (§13.4) so the VM, reference interpreter, and
 native backend have identical observable semantics.
 
@@ -104,7 +104,7 @@ Contracts are **always checked at runtime in M3** for all three execution
 engines (dev VM, native C backend, and reference interpreter), at every
 optimization level. M3 has no debug-only or release-omitted contract mode;
 consequently VM/native/reference parity gates cover contract behavior
-identically. Static proof via `aegir verify` is a separate gate and does not
+identically. Static proof via `lore verify` is a separate gate and does not
 remove runtime checks in M3 (proof-backed check elision remains limited to the
 documented optimizer identities in §12.3).
 
@@ -125,7 +125,7 @@ expression operator location.
 
 ## §13.5 Contract expression fragment
 
-Contract expressions are ordinary Aegir expression syntax restricted to pure
+Contract expressions are ordinary Lore expression syntax restricted to pure
 terms. A clause violating any rule below is rejected at compile time with
 `E0333` (`invalid contract`), before the function body is checked:
 
@@ -155,9 +155,9 @@ terms. A clause violating any rule below is rejected at compile time with
 
 ## §13.6 Static verification modes and obligations
 
-`aegir verify` extracts proof obligations from a successfully compiled program.
+`lore verify` extracts proof obligations from a successfully compiled program.
 The default mode is **static**: every obligation must be `proved`; any
-`failed` or `unknown` obligation, or any unjustified waiver, makes `aegir
+`failed` or `unknown` obligation, or any unjustified waiver, makes `lore
 verify` exit nonzero. The optional `--allow-runtime` flag is the explicit
 runtime-fallback mode: `unknown` obligations are reported as `runtime`
 (meaning intentionally left to the always-on runtime checks) and do not fail
@@ -197,7 +197,7 @@ Generic function templates (including the prelude combinators with static
 obligations themselves; their monomorphized instances are ordinary concrete
 functions and are analyzed like user functions once instantiated.
 
-`<module>` is the basename of the input file without its `.agr` suffix, with
+`<module>` is the basename of the input file without its `.lore` suffix, with
 bytes outside `[A-Za-z0-9_]` replaced by `_` (or `module` if empty). Obligation
 IDs and ordering are deterministic: functions are processed in module
 declaration order; within a function, `ensures`, loop clauses in source loop
@@ -261,21 +261,21 @@ slices, `str`, and callback function pointers; the verifier re-checks the
 declaration's ABI and FFI-safe types and rejects a declaration outside that
 contract as `"justified": false`. Pointer/slice/string/callback FFI call
 sites, callback invocations, and raw pointer operations require audited
-`unchecked` boundaries (§07.11); `aegir audit` separately reports every
+`unchecked` boundaries (§07.11); `lore audit` separately reports every
 `unchecked` site and validates waiver/annotation policy. No silent waivers
 exist.
-`aegir verify` writes `build/verify/obligations.json` and
+`lore verify` writes `build/verify/obligations.json` and
 `build/verify/waivers.json` (creating `build/verify/` if needed) and never
 writes source files outside `build/`.
 
-## §13.9 `aegir verify` CLI and output
+## §13.9 `lore verify` CLI and output
 
 ```text
-aegir verify <file.agr> [--list] [--json] [--no-cache]
+lore verify <file.lore> [--list] [--json] [--no-cache]
             [--timeout <ms>] [--solver <path>] [--allow-runtime] [-v]
 ```
 
-* `<file.agr>` is lexed, parsed, and semantically checked with the ordinary
+* `<file.lore>` is lexed, parsed, and semantically checked with the ordinary
   compile diagnostics; a compile error exits 1 (with the JSON diagnostics
   schema on stdout when `--json` is given) and produces no report.
 * `--list`: print the deterministic human obligation table (ID, status, kind,
@@ -285,7 +285,7 @@ aegir verify <file.agr> [--list] [--json] [--no-cache]
   ```json
   {
     "schema_version": 1,
-    "tool": "aegir-verify",
+    "tool": "lore-verify",
     "compiler_version": "0.4.0-m3",
     "mode": "static",
     "source": "<path>",
@@ -334,7 +334,7 @@ runtime error[R####]: <message>
 
 If more than 32 frames are active the verifier emits exactly 32 `at` lines
 followed by `  ... <N> more frames` where `N = total - 32`. Runtime/C frames
-are filtered from this report; only Aegir activations appear. The same format
+are filtered from this report; only Lore activations appear. The same format
 is produced by the VM, native `librt`, and reference interpreter, including
 for contract traps and threads. Trap messages themselves remain exact; only
 R0000 may append `: <detail>`.

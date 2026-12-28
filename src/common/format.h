@@ -1,5 +1,5 @@
-#ifndef AEGIR_COMMON_FORMAT_H
-#define AEGIR_COMMON_FORMAT_H
+#ifndef LORE_COMMON_FORMAT_H
+#define LORE_COMMON_FORMAT_H
 
 #include <stdbool.h>
 #include <stddef.h>

@@ -401,12 +401,12 @@ void diag_set_input_path(const char *path) {
 void internal_error_report(const char *detail) {
     const char *msg = (detail != NULL && detail[0] != '\0') ? detail
                                                              : "internal compiler error";
-    (void)io_write_all(2, "aegir: internal error[E0000]: ",
-                       strlen("aegir: internal error[E0000]: "));
+    (void)io_write_all(2, "lore: internal error[E0000]: ",
+                       strlen("lore: internal error[E0000]: "));
     (void)io_write_all(2, msg, strlen(msg));
     (void)io_write_all(2, "\n", 1);
     if (diag_ctx_version[0] != '\0') {
-        (void)io_write_all(2, "  compiler: aegir ", strlen("  compiler: aegir "));
+        (void)io_write_all(2, "  compiler: lore ", strlen("  compiler: lore "));
         (void)io_write_all(2, diag_ctx_version, strlen(diag_ctx_version));
         (void)io_write_all(2, "\n", 1);
     }

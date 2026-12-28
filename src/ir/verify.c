@@ -234,7 +234,7 @@ static bool is_slice_elem_type_depth(const BcModule *mod, TypeId id,
                                      uint8_t *seen) {
     const BcTypeDef *td;
     uint32_t i;
-    if (!type_id_valid(mod, id) || id < (TypeId)AEGIR_BUILTIN_TYPE_COUNT) {
+    if (!type_id_valid(mod, id) || id < (TypeId)LORE_BUILTIN_TYPE_COUNT) {
         if (!type_id_valid(mod, id)) {
             return false;
         }
@@ -402,10 +402,10 @@ static bool type_valid_value(const BcModule *mod, TypeId id, bool allow_ref) {
 
 static bool validate_types(const BcModule *mod, const char **err) {
     uint32_t i;
-    if (mod->ntypes < AEGIR_BUILTIN_TYPE_COUNT || mod->types == NULL) {
+    if (mod->ntypes < LORE_BUILTIN_TYPE_COUNT || mod->types == NULL) {
         return vfail(err, "missing builtin type table");
     }
-    for (i = 0; i < AEGIR_BUILTIN_TYPE_COUNT; i++) {
+    for (i = 0; i < LORE_BUILTIN_TYPE_COUNT; i++) {
         const BcTypeDef *td = &mod->types[i];
         if (td->kind != i || td->base != 0 || td->array_len != 0 ||
             td->nfields != 0 || td->nvariants != 0 ||
@@ -418,7 +418,7 @@ static bool validate_types(const BcModule *mod, const char **err) {
         if (td->kind > (uint32_t)TY_FN) {
             return vfail(err, "invalid type kind");
         }
-        if (i < AEGIR_BUILTIN_TYPE_COUNT) {
+        if (i < LORE_BUILTIN_TYPE_COUNT) {
             continue;
         }
         if (td->kind == (uint32_t)TY_CHAN ||
@@ -477,7 +477,7 @@ static bool validate_types(const BcModule *mod, const char **err) {
         } else if (td->kind == (uint32_t)TY_ARRAY) {
             if (td->nfields != 0 || td->nvariants != 0 ||
                 td->field_types != NULL || td->variants != NULL ||
-                td->array_len == 0 || td->array_len > AEGIR_MAX_ARRAY_LEN ||
+                td->array_len == 0 || td->array_len > LORE_MAX_ARRAY_LEN ||
                 !type_id_valid(mod, td->base)) {
                 return vfail(err, "invalid array type definition");
             }
@@ -551,7 +551,7 @@ static bool validate_types(const BcModule *mod, const char **err) {
             TypeKind rk;
             if (td->array_len != 0 || td->nvariants != 0 ||
                 td->variants != NULL || !type_id_valid(mod, td->base) ||
-                td->nfields > AEGIR_MAX_PARAMS ||
+                td->nfields > LORE_MAX_PARAMS ||
                 (td->nfields > 0 && td->field_types == NULL)) {
                 return vfail(err, "invalid function type definition");
             }
@@ -1050,7 +1050,7 @@ static bool validate_function_shape(const BcModule *mod, uint32_t fi,
                      (uint32_t)TY_SLICE_SHARED &&
                  mod->types[ins->operand].kind !=
                      (uint32_t)TY_SLICE_MUT) ||
-                ins->imm > AEGIR_MAX_ARRAY_LEN) {
+                ins->imm > LORE_MAX_ARRAY_LEN) {
                 return vfail(err, "invalid slice literal");
             }
             break;
@@ -1160,8 +1160,8 @@ static bool validate_function_shape(const BcModule *mod, uint32_t fi,
             callee = &mod->funcs[ins->operand];
             if (ftd->kind != (uint32_t)TY_FN ||
                 (callee->flags & BC_FUNC_EXTERN) != 0 ||
-                ncap > AEGIR_MAX_PARAMS ||
-                ftd->nfields > AEGIR_MAX_PARAMS - ncap ||
+                ncap > LORE_MAX_PARAMS ||
+                ftd->nfields > LORE_MAX_PARAMS - ncap ||
                 callee->nparams != ftd->nfields + ncap ||
                 callee->ret_type != ftd->base ||
                 (callee->nparams > 0 && callee->local_types == NULL)) {

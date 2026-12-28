@@ -4,8 +4,8 @@
 
 #include "ffi_abi_tour.h"
 
-_Static_assert(sizeof(ag_str) == 16, "ag_str layout");
-_Static_assert(sizeof(ag_slice) == 16, "ag_slice layout");
+_Static_assert(sizeof(lore_str) == 16, "lore_str layout");
+_Static_assert(sizeof(lore_slice) == 16, "lore_slice layout");
 _Static_assert(sizeof(Packet) == 56, "Packet layout");
 _Static_assert(offsetof(Packet, id) == 0, "Packet.id");
 _Static_assert(offsetof(Packet, out) == 8, "Packet.out");
@@ -29,7 +29,7 @@ void c_fill_ptr(int32_t *p, int32_t n, int32_t start) {
     }
 }
 
-int32_t c_sum_slice(ag_slice s) {
+int32_t c_sum_slice(lore_slice s) {
     const int32_t *p = (const int32_t *)s.ptr;
     int32_t total = 0;
     uint64_t i;
@@ -39,7 +39,7 @@ int32_t c_sum_slice(ag_slice s) {
     return total;
 }
 
-void c_scale_slice(ag_slice s, int32_t k) {
+void c_scale_slice(lore_slice s, int32_t k) {
     int32_t *p = (int32_t *)s.ptr;
     uint64_t i;
     for (i = 0; i < s.len; i++) {
@@ -52,7 +52,7 @@ int32_t c_ref_add(const int32_t *x, int32_t y) {
 }
 
 int32_t *c_alloc_pair(int32_t a, int32_t b) {
-    int32_t *p = (int32_t *)ag_alloc(2u * sizeof(int32_t));
+    int32_t *p = (int32_t *)lore_alloc(2u * sizeof(int32_t));
     if (p == NULL) {
         return NULL;
     }
@@ -62,22 +62,22 @@ int32_t *c_alloc_pair(int32_t a, int32_t b) {
 }
 
 void c_free_pair(int32_t *p) {
-    ag_free(p);
+    lore_free(p);
 }
 
-int32_t c_str_len_c(ag_str s) {
-    char *c = ag_str_to_cstr(s);
+int32_t c_str_len_c(lore_str s) {
+    char *c = lore_str_to_cstr(s);
     size_t n;
     if (c == NULL) {
         return -1;
     }
     n = strlen(c);
-    ag_free(c);
+    lore_free(c);
     return (int32_t)n;
 }
 
-ag_str c_static_str(void) {
-    return ag_str_from_cstr("c-str");
+lore_str c_static_str(void) {
+    return lore_str_from_cstr("c-str");
 }
 
 static int32_t c_double_cb(int32_t x) {
@@ -90,10 +90,10 @@ int32_t c_probe_packet(void) {
     Packet q;
     q.id = 5;
     q.out = &out;
-    q.data = ag_slice_from_parts(arr, 2);
-    q.label = ag_str_from_cstr("packet");
+    q.data = lore_slice_from_parts(arr, 2);
+    q.label = lore_str_from_cstr("packet");
     q.cb = c_double_cb;
-    return aegir_packet(q);
+    return lore_packet(q);
 }
 
 int32_t c_take_packet(Packet p) {
@@ -106,14 +106,14 @@ int32_t c_call_exports(void) {
     int32_t x = 5;
     int32_t arr[3] = {2, 3, 4};
     int32_t total = 0;
-    ag_slice s = ag_slice_from_parts(arr, 3);
-    ag_str picked = ag_str_from_cstr("c-pick");
-    total += aegir_sum(s);
-    aegir_scale(s, 2);
-    total += aegir_sum(s);
-    total += aegir_add_ref(&x, 4);
-    total += aegir_str_len(picked);
-    total += aegir_str_len(aegir_str_pick(ag_str_from_cstr("ignored"), 0));
-    total += aegir_bump(&x, 3);
+    lore_slice s = lore_slice_from_parts(arr, 3);
+    lore_str picked = lore_str_from_cstr("c-pick");
+    total += lore_sum(s);
+    lore_scale(s, 2);
+    total += lore_sum(s);
+    total += lore_add_ref(&x, 4);
+    total += lore_str_len(picked);
+    total += lore_str_len(lore_str_pick(lore_str_from_cstr("ignored"), 0));
+    total += lore_bump(&x, 3);
     return total;
 }

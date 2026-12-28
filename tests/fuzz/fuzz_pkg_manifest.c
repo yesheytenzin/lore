@@ -10,7 +10,7 @@
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-    char tmpl[] = "/tmp/aegir-fuzz-manifest-XXXXXX";
+    char tmpl[] = "/tmp/lore-fuzz-manifest-XXXXXX";
     char path[256];
     char *dir;
     FILE *f;
@@ -21,7 +21,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (dir == NULL) {
         return 0;
     }
-    snprintf(path, sizeof(path), "%s/lang.toml", dir);
+    snprintf(path, sizeof(path), "%s/lore.toml", dir);
     f = fopen(path, "wb");
     if (f != NULL) {
         if (size > 0) {

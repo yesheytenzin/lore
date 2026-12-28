@@ -243,8 +243,8 @@ static bool copy_file(const char *src, const char *dst, char *err,
 
 static bool registry_load_token(char *out, size_t cap, char *err,
                                 size_t err_cap) {
-    const char *tok = getenv("AEGIR_REGISTRY_TOKEN");
-    const char *file = getenv("AEGIR_REGISTRY_TOKEN_FILE");
+    const char *tok = getenv("LORE_REGISTRY_TOKEN");
+    const char *file = getenv("LORE_REGISTRY_TOKEN_FILE");
     size_t len = 0;
     size_t i;
     out[0] = '\0';
@@ -354,7 +354,7 @@ bool pkg_fetch_url(const char *url, const char *dest_path, char *err,
         int rc = 0;
         char cerr[512];
         int cfg_fd = -1;
-        const char *ca_env = getenv("AEGIR_REGISTRY_CA_FILE");
+        const char *ca_env = getenv("LORE_REGISTRY_CA_FILE");
         if (strlen(url) >= sizeof(url_copy)) {
             set_err(err, err_cap, "URL too long");
             unlink(tmp);
@@ -367,7 +367,7 @@ bool pkg_fetch_url(const char *url, const char *dest_path, char *err,
         }
         if (token[0] != '\0') {
             int cl;
-            snprintf(cfg_path, sizeof(cfg_path), "/tmp/aegir-curl-XXXXXX");
+            snprintf(cfg_path, sizeof(cfg_path), "/tmp/lore-curl-XXXXXX");
             cfg_fd = mkstemp(cfg_path);
             if (cfg_fd < 0) {
                 set_err(err, err_cap, "cannot create registry auth config");
@@ -396,7 +396,7 @@ bool pkg_fetch_url(const char *url, const char *dest_path, char *err,
             if (strlen(ca_env) >= sizeof(ca_path) ||
                 lstat(ca_env, &sb) != 0 || !S_ISREG(sb.st_mode)) {
                 set_err(err, err_cap,
-                        "AEGIR_REGISTRY_CA_FILE must be a regular file");
+                        "LORE_REGISTRY_CA_FILE must be a regular file");
                 if (cfg_path[0] != '\0') unlink(cfg_path);
                 unlink(tmp);
                 return false;
@@ -509,7 +509,7 @@ bool pkg_verify_signature(const char *file_path, const char *signature_hex,
                           const char *key_path, char *err, size_t err_cap) {
     unsigned char sig[512];
     long siglen;
-    char sig_path[64] = "/tmp/aegir-sig-XXXXXX";
+    char sig_path[64] = "/tmp/lore-sig-XXXXXX";
     char key_copy[4096];
     char file_copy[4096];
     int fd;

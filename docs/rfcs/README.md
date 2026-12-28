@@ -1,4 +1,4 @@
-# Aegir RFCs
+# Lore RFCs
 
 Requests for comments (RFCs) document normative language, stdlib, tooling,
 package, or process changes before or with their implementation.
@@ -34,7 +34,7 @@ package, or process changes before or with their implementation.
 |---|---|---|
 | [0000-template](0000-template.md) | template | RFC template |
 | [0001](0001-ownership-lifetimes-drop.md) | Accepted | Ownership, lifetimes, moves, references (`E0408`), stored references (lexical-origin rules), and deterministic `Drop`/RAII; deferred partial moves/allocators |
-| [0002](0002-slices-pointers-unchecked.md) | Accepted | Fixed arrays, slices, raw pointers, dynamic-array literals, `unchecked` boundary, waiver registry, and `aegir audit` |
+| [0002](0002-slices-pointers-unchecked.md) | Accepted | Fixed arrays, slices, raw pointers, dynamic-array literals, `unchecked` boundary, waiver registry, and `lore audit` |
 | [0003](0003-error-values.md) | Accepted | Error values, prelude `Result[T, E]`/`Option[T]`/`Error`/`From[E]`, `?` on Result/Option/custom result-like enums with static `From` conversion, first-class function values/lambdas/closures and combinators, typed `throw`/`try`/`catch` with cross-thread propagation and structured backtraces; user-defined exception types remain deferred |
 | [0004](0004-ffi-contract.md) | Accepted (extended) | C `extern "C"` FFI: scalars/flat structs, pointers, references, slices, `str`/C-string helpers, callbacks/trampolines, ownership/allocator helpers, `@repr(c)` layout, exports, and generated headers under the `unchecked` boundary |
 | [0005](0005-generics-traits.md) | Accepted | Explicit generic declarations, cached monomorphization, generic handle payload instances, static-dispatch traits/impls/bounds/supertraits/method calls, generic traits/trait arguments, associated types, practical higher-kinded constructor parameters, and inherent methods; trait objects/dynamic dispatch, blanket impls, operator overloading, and unsupported higher-order HKT forms deferred |

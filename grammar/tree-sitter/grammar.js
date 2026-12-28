@@ -1,6 +1,6 @@
-// Tree-sitter grammar for Aegir M4 (agrees with grammar/grammar.ebnf).
+// Tree-sitter grammar for Lore M4 (agrees with grammar/grammar.ebnf).
 module.exports = grammar({
-  name: "aegir",
+  name: "lore",
 
   extras: $ => [/\s/, $.line_comment, $.block_comment],
 

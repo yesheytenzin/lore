@@ -1,4 +1,4 @@
-// HTTP/1.1 request parser, trie router and handlers. See bench.agr.
+// HTTP/1.1 request parser, trie router and handlers. See bench.lore.
 
 enum HttpError {
     BadRequestLine,

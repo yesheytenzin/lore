@@ -1,7 +1,7 @@
 # Findings from the real-world programs
 
 What writing the twelve benchmarks and the three projects in `examples/projects`
-showed about Aegir. Each limit was checked with the small program shown, on the
+showed about Lore. Each limit was checked with the small program shown, on the
 compiler of this commit. Times are user + system CPU time, the best of at least
 three runs, on the machine named in `benchmarks/results/realworld.md`, which also has
 the full tables.
@@ -12,7 +12,7 @@ Entries marked **known** were being worked on elsewhere when this was written.
 
 Geometric mean over the twelve programs, relative to C (`cc -O2`):
 
-| | Aegir, C backend | Aegir, native backend | Rust | Go |
+| | Lore, C backend | Lore, native backend | Rust | Go |
 |---|---:|---:|---:|---:|
 | CPU time | 2.1x | 2.2x | 1.0x | 1.2x |
 | Peak memory | 1.5x | 1.5x | 1.1x | 2.0x |
@@ -21,15 +21,15 @@ Geometric mean over the twelve programs, relative to C (`cc -O2`):
 Since the baseline run (`3.1x` / `27x` CPU, `5.5x` peak memory, `4.3x` / `0.37x`
 compile time), `Vec[Struct]`, automatic freeing of recursive boxed types and
 heap `str`, `Vec` `Send`/`Share`, native backend optimizations, channel
-fast paths, and live-only split-C compilation brought `aegir-native` within
-1.1x of `aegir-c` (about 12x faster than before), cut peak memory 3.7x (notably
-`http` 458.7 MB to 1.6 MB and `logs` 405.5 MB to 53.1 MB), lowered `aegir-c`
+fast paths, and live-only split-C compilation brought `lore-native` within
+1.1x of `lore-c` (about 12x faster than before), cut peak memory 3.7x (notably
+`http` 458.7 MB to 1.6 MB and `logs` 405.5 MB to 53.1 MB), lowered `lore-c`
 compile time to 1.7x C (`query` 2.11 s to 0.53 s), and made `pipeline` faster
-than C (`1.00 s` vs `1.51 s` CPU, `0.12 s` vs `0.39 s` wall). `aegir-c` is now
+than C (`1.00 s` vs `1.51 s` CPU, `0.12 s` vs `0.39 s` wall). `lore-c` is now
 faster than Go on `checksum`, `json`, and `exchange`, while remaining slower
-than Rust across the twelve programs (`0.7x` to `10.4x` C on `aegir-c`, `0.7x`
-to `8.9x` C on `aegir-native`). `http` CPU time rose from `0.616 s` to
-`0.952 s` on `aegir-c` because heap strings are now retained, released, and
+than Rust across the twelve programs (`0.7x` to `10.4x` C on `lore-c`, `0.7x`
+to `8.9x` C on `lore-native`). `http` CPU time rose from `0.616 s` to
+`0.952 s` on `lore-c` because heap strings are now retained, released, and
 freed instead of leaked. No engine ever printed a wrong result; the one wrong
 result came from the build cache and is fixed.
 
@@ -56,47 +56,47 @@ Each has a regression test.
 
 | Problem | Before | Now | Test |
 |---|---|---|---|
-| `chan_recv` needed a dummy local for its out-parameter (item 26) | `chan_recv`/`chan_try_recv` took `&mut T` and needed a predeclared local | `chan_recv_opt`/`chan_try_recv_opt` return `Option[T]` (`Some(payload)`/`None`) with inferred payload type; existing receives and `select` arms unchanged | `concurrency/chan_recv_opt.agr`, `concurrency/chan_recv_opt_struct.agr` |
-| `aegir run --release b.agr` could run `a.agr` of the same package, because the build cache key had no entry file | wrong program, no message | the entry is in the key; entries outside the package are not cached | `tests/tools/run_pkg_cache_tests.py` |
-| A `&mut T` could not be passed where `&T` is expected | `E0306` | accepted as a shared view for the call | `memory/shared_reborrow.agr` |
-| `f(s.a, s.b)` and reads through `&S` of `&mut` fields were refused even when both parameters are shared | `E0402`, `E0404` | accepted; writing or mixing `&mut` and `&` is still refused | `memory/shared_view_fields.agr`, three diagnostics tests |
-| No way to write a carriage return, so no HTTP | `E0104` | `\r` | `syntax/string_escape_cr.agr` |
-| `aegir fmt` wrote `& mut T` for a reference after a comment | changed code | keeps `&mut T` | `tests/tools/run_tool_tests.sh` |
-| `aegir test` copied a test elsewhere, so it could not import its package, and it treated every module in a directory as a test | `E0341`, `E0315` | compiled in place; only files with directives or a `_test.agr` name | `tests/tools/run_tool_tests.sh` |
-| `aegir test` ignored leading spaces in `// expect:` lines, so `string_format_specifiers.agr` failed there | false failure | compared exactly, like `tests/run-tests.sh` | same |
-| `Vec` held only scalars and `str` (item 2) | `E0343` inside `vec.agr` | holds structs, enums, drop types, and nested `Vec`; all 12 `TODO(vec-of-struct)` sites in `benchmarks/realworld` and `examples/projects` upgraded | `tests/conformance/collections/`, `realworld-test`, `run_projects.py` |
-| Heap `str` and recursive boxed enums/structs were never freed in native programs (item 19) | 1M strings leaked 64 MB; `http` peaked at 458.7 MB | recursive boxes freed via `drop`; heap `str` freed via hidden atomic refcount; `http` peaks at 1.7 MB (`logs` 53.1 MB) | `memory/recursive_box_free.agr`, `memory/str_heap_free.agr`, `concurrency/str_rc_threads.agr` |
-| `Vec` was neither `Send` nor `Share` (item 24) | `E0332` | `impl[T: Send] Send for Vec[T]` and `impl[T: Share] Share for Vec[T]` | `concurrency/vec_moves_to_threads.agr` |
+| `chan_recv` needed a dummy local for its out-parameter (item 26) | `chan_recv`/`chan_try_recv` took `&mut T` and needed a predeclared local | `chan_recv_opt`/`chan_try_recv_opt` return `Option[T]` (`Some(payload)`/`None`) with inferred payload type; existing receives and `select` arms unchanged | `concurrency/chan_recv_opt.lore`, `concurrency/chan_recv_opt_struct.lore` |
+| `lore run --release b.lore` could run `a.lore` of the same package, because the build cache key had no entry file | wrong program, no message | the entry is in the key; entries outside the package are not cached | `tests/tools/run_pkg_cache_tests.py` |
+| A `&mut T` could not be passed where `&T` is expected | `E0306` | accepted as a shared view for the call | `memory/shared_reborrow.lore` |
+| `f(s.a, s.b)` and reads through `&S` of `&mut` fields were refused even when both parameters are shared | `E0402`, `E0404` | accepted; writing or mixing `&mut` and `&` is still refused | `memory/shared_view_fields.lore`, three diagnostics tests |
+| No way to write a carriage return, so no HTTP | `E0104` | `\r` | `syntax/string_escape_cr.lore` |
+| `lore fmt` wrote `& mut T` for a reference after a comment | changed code | keeps `&mut T` | `tests/tools/run_tool_tests.sh` |
+| `lore test` copied a test elsewhere, so it could not import its package, and it treated every module in a directory as a test | `E0341`, `E0315` | compiled in place; only files with directives or a `_test.lore` name | `tests/tools/run_tool_tests.sh` |
+| `lore test` ignored leading spaces in `// expect:` lines, so `string_format_specifiers.lore` failed there | false failure | compared exactly, like `tests/run-tests.sh` | same |
+| `Vec` held only scalars and `str` (item 2) | `E0343` inside `vec.lore` | holds structs, enums, drop types, and nested `Vec`; all 12 `TODO(vec-of-struct)` sites in `benchmarks/realworld` and `examples/projects` upgraded | `tests/conformance/collections/`, `realworld-test`, `run_projects.py` |
+| Heap `str` and recursive boxed enums/structs were never freed in native programs (item 19) | 1M strings leaked 64 MB; `http` peaked at 458.7 MB | recursive boxes freed via `drop`; heap `str` freed via hidden atomic refcount; `http` peaks at 1.7 MB (`logs` 53.1 MB) | `memory/recursive_box_free.lore`, `memory/str_heap_free.lore`, `concurrency/str_rc_threads.lore` |
+| `Vec` was neither `Send` nor `Share` (item 24) | `E0332` | `impl[T: Send] Send for Vec[T]` and `impl[T: Share] Share for Vec[T]` | `concurrency/vec_moves_to_threads.lore` |
 | Native backend code was 27x slower than C (item 29) | 27.3x C geomean (`render` 50.5x C) | 2.24x C geomean (`render` 1.4x C, `script` 8.9x C, `query` 2.1x C) | `make bench-realworld` |
-| Channel hand-off overhead in `pipeline` (item 27) | 1.88 s CPU (1.2x C; Go 0.195 s) | 1.00 s CPU (0.7x C; Go 0.195 s), 0.12 s wall vs C 0.39 s | `concurrency/chan_spin_stress.agr`, `make bench-realworld` |
-| Split-C compile time grew faster than program size (item 31) | 4.31x C geomean; `query` 2.11 s | 1.72x C geomean (`aegir-native` 0.32x C); `query` 0.525 s (1.6x C) | `tests/tools/run_c_units_tests.py`, `make bench-realworld`, `make bench-strict` |
-| Library modules, test functions, and `tests/` package imports (items 32–33) | `E0315`/`E0341` | `@test` runner, mainless `check`, mainless library `build` objects/`--emit` views, root/`src/` imports | `tests/tools/run_tool_tests.sh`, `syntax/test_attribute.agr` |
+| Channel hand-off overhead in `pipeline` (item 27) | 1.88 s CPU (1.2x C; Go 0.195 s) | 1.00 s CPU (0.7x C; Go 0.195 s), 0.12 s wall vs C 0.39 s | `concurrency/chan_spin_stress.lore`, `make bench-realworld` |
+| Split-C compile time grew faster than program size (item 31) | 4.31x C geomean; `query` 2.11 s | 1.72x C geomean (`lore-native` 0.32x C); `query` 0.525 s (1.6x C) | `tests/tools/run_c_units_tests.py`, `make bench-realworld`, `make bench-strict` |
+| Library modules, test functions, and `tests/` package imports (items 32–33) | `E0315`/`E0341` | `@test` runner, mainless `check`, mainless library `build` objects/`--emit` views, root/`src/` imports | `tests/tools/run_tool_tests.sh`, `syntax/test_attribute.lore` |
 | Tool flags, lint, and fmt comment indentation (items 34–36) | `--lto`/`--help` errors; empty-match and `vec_pop` warnings; column-0 parameter continuations | accepted/clean/indented | `tests/tools/run_tool_tests.sh` |
-| Missing literals and match patterns (items 13, 16) | `E0202`/`E0352`; single-literal integer match only | hex ints, `\xNN`, `[v; N]`, multi-line/raw strings, `f32`/`f64` constants, trailing commas; named/range/`|` integer patterns | `syntax/hex_literals.agr`, `syntax/string_forms.agr`, `syntax/array_repeat_trailing.agr`, `syntax/match_ranges_alts.agr`, `semantics/const_float.agr` |
-| Generic constructors, calls, methods, and local annotations needed explicit type arguments (item 11) | `E0342` | context/argument inference for omitted type arguments, including generic method calls (expected result/receiver/args, bounds, `E0342` when uninferrable) and local generic type annotations from initializers (`Result::Ok(1)`, `vec_push(&mut v, 1)`, `Box b = Box::Full(7)`, `x.to_i64(true)`) | `semantics/generic_inference.agr`, `semantics/generic_method_inference.agr`, `semantics/generic_annotation_inference.agr`, `diagnostics/e0342_method_inference.agr`, `diagnostics/e0363_inferred_method_bound.agr` |
-| Temporary borrows accepted only Copy values (item 9) | `E0405` | non-Copy call/method/struct-literal/enum-variant temporaries are materialized, borrowed, and destroyed at full-expression end | `memory/temp_borrow_noncopy.agr` |
-| `defer` could not reference non-Copy outer values (item 10) | `E0357` | read/borrow/mutate/overwrite/move non-Copy outer values with LIFO destructor interleaving and drop-flag clearing on moves | `memory/defer_outer_vec.agr`, `memory/defer_outer_drop_order.agr`, `memory/defer_outer_move.agr`, `memory/defer_outer_mutate.agr` |
-| All modules shared one namespace, including private helpers (item 18) | `E0302` for same-named private declarations in different modules | non-`pub` declarations are independently scoped per module; own-private lookup precedes visible `pub`/prelude/builtins; flat shared `pub` namespace is intentional design (duplicate `pub` names remain `E0302`) | `modules/private_helpers.agr`, `diagnostics/e0302_public_duplicate_module.agr` |
-| No view of part of a `Vec` (item 15) | functions took the vector plus start and end; slices existed only for arrays | checked `&[T]`/`&mut [T]` views over the full `Vec[T]` element set (structs, enums, nested collections, drop-managed types) for local/field/nested/global/reference stable Vec places, with Copy field reads, `&s[i]`/`&mut s[i]` element refs, reference-returning helpers, mutation, lexical call-result slice locals, and borrow checking | `memory/vec_slices{,_struct,_enum,_nested_collections,_drop,_bases}.agr`, `memory/slice_call_init.agr`, `memory/vec_slice_ref_trap_oob.agr`, `diagnostics/*vec_slice*.agr` |
-| Generic constructors and calls needed explicit type arguments (item 11) | `E0342` | context/argument inference for omitted type arguments (`Result::Ok(1)`, `vec_push(&mut v, 1)`, `vec_new()`) | `semantics/generic_inference.agr` |
-| Nested field assignment/compound update required a direct `&mut` borrow | rejected/needed workaround | `o.i.x = v`, `o.i.x += v` through locals, `&mut` refs, globals, and non-Copy fields write back once with single destruction across VM/C/LLVM/native/reference | `memory/nested_field_assignment.agr` |
-| Temporary borrows accepted only Copy values (item 9) | `E0405` | non-Copy call/method/struct-literal/enum-variant, parenthesized, match-result, and nested field/index temporaries are materialized, borrowed, mutated through `&mut`, bounds-checked, and destroyed at full-expression end (traps skip cleanup) | `memory/temp_borrow_noncopy.agr`, `memory/temp_borrow_extended.agr`, `memory/temp_borrow_index.agr`, `runtime/trap_temp_borrow_index_oob.agr` |
-| `defer` could not reference non-Copy outer values (item 10) | `E0357` | read/borrow/mutate/overwrite/move non-Copy outer values including reference-containing aggregates whose references outlive the defer (unsound references `E0408`), precise observed field/index paths so disjoint moves/mutations are allowed while overlapping moves stay `E0357`, LIFO destructor interleaving and drop-flag clearing on moves | `memory/defer_outer_vec.agr`, `memory/defer_outer_drop_order.agr`, `memory/defer_outer_move.agr`, `memory/defer_outer_mutate.agr`, `memory/defer_ref_aggregate.agr`, `memory/defer_path_precision.agr` |
-| All modules shared one namespace, including private helpers (item 18) | `E0302` for same-named private declarations in different modules | non-`pub` declarations are independently scoped per module; `pub` keeps the shared namespace; own-private lookup precedes visible `pub`/prelude/builtins | `modules/private_helpers.agr` |
-| No view of part of a `Vec` (item 15) | functions took the vector plus start and end; slices existed only for arrays | `&v[..]`/`&mut v[..]` and `&v[lo..hi]`/`&mut v[lo..hi]` return checked `&[T]`/`&mut [T]` views over the vector's live slots, with open ranges and borrow checking | `memory/vec_slices.agr`, `memory/vec_slice_trap_*.agr`, `diagnostics/*vec_slice*.agr` |
-| Recursive enums could only be consumed by value (item 6) | `match (e)` on `&E` was `E0326`, `match (*e)` was `E0407` | reference matches read the enum where it lives; Copy payloads bind by copied value, other payloads bind as arm-scoped `&P` views, so a recursive enum is walked repeatedly | `memory/match_reference_walk.agr`, `memory/match_reference_payloads.agr` |
-| Reference trap/exception backtraces exposed private-namespace `$pN` keys (item 37) | `in trap_boom$p2` while the compiler reported `in trap_boom` | mangled private functions retain their source name for backtrace frames, matching compiler frame reports | `modules/private_trap_frames.agr` |
+| Missing literals and match patterns (items 13, 16) | `E0202`/`E0352`; single-literal integer match only | hex ints, `\xNN`, `[v; N]`, multi-line/raw strings, `f32`/`f64` constants, trailing commas; named/range/`|` integer patterns | `syntax/hex_literals.lore`, `syntax/string_forms.lore`, `syntax/array_repeat_trailing.lore`, `syntax/match_ranges_alts.lore`, `semantics/const_float.lore` |
+| Generic constructors, calls, methods, and local annotations needed explicit type arguments (item 11) | `E0342` | context/argument inference for omitted type arguments, including generic method calls (expected result/receiver/args, bounds, `E0342` when uninferrable) and local generic type annotations from initializers (`Result::Ok(1)`, `vec_push(&mut v, 1)`, `Box b = Box::Full(7)`, `x.to_i64(true)`) | `semantics/generic_inference.lore`, `semantics/generic_method_inference.lore`, `semantics/generic_annotation_inference.lore`, `diagnostics/e0342_method_inference.lore`, `diagnostics/e0363_inferred_method_bound.lore` |
+| Temporary borrows accepted only Copy values (item 9) | `E0405` | non-Copy call/method/struct-literal/enum-variant temporaries are materialized, borrowed, and destroyed at full-expression end | `memory/temp_borrow_noncopy.lore` |
+| `defer` could not reference non-Copy outer values (item 10) | `E0357` | read/borrow/mutate/overwrite/move non-Copy outer values with LIFO destructor interleaving and drop-flag clearing on moves | `memory/defer_outer_vec.lore`, `memory/defer_outer_drop_order.lore`, `memory/defer_outer_move.lore`, `memory/defer_outer_mutate.lore` |
+| All modules shared one namespace, including private helpers (item 18) | `E0302` for same-named private declarations in different modules | non-`pub` declarations are independently scoped per module; own-private lookup precedes visible `pub`/prelude/builtins; flat shared `pub` namespace is intentional design (duplicate `pub` names remain `E0302`) | `modules/private_helpers.lore`, `diagnostics/e0302_public_duplicate_module.lore` |
+| No view of part of a `Vec` (item 15) | functions took the vector plus start and end; slices existed only for arrays | checked `&[T]`/`&mut [T]` views over the full `Vec[T]` element set (structs, enums, nested collections, drop-managed types) for local/field/nested/global/reference stable Vec places, with Copy field reads, `&s[i]`/`&mut s[i]` element refs, reference-returning helpers, mutation, lexical call-result slice locals, and borrow checking | `memory/vec_slices{,_struct,_enum,_nested_collections,_drop,_bases}.lore`, `memory/slice_call_init.lore`, `memory/vec_slice_ref_trap_oob.lore`, `diagnostics/*vec_slice*.lore` |
+| Generic constructors and calls needed explicit type arguments (item 11) | `E0342` | context/argument inference for omitted type arguments (`Result::Ok(1)`, `vec_push(&mut v, 1)`, `vec_new()`) | `semantics/generic_inference.lore` |
+| Nested field assignment/compound update required a direct `&mut` borrow | rejected/needed workaround | `o.i.x = v`, `o.i.x += v` through locals, `&mut` refs, globals, and non-Copy fields write back once with single destruction across VM/C/LLVM/native/reference | `memory/nested_field_assignment.lore` |
+| Temporary borrows accepted only Copy values (item 9) | `E0405` | non-Copy call/method/struct-literal/enum-variant, parenthesized, match-result, and nested field/index temporaries are materialized, borrowed, mutated through `&mut`, bounds-checked, and destroyed at full-expression end (traps skip cleanup) | `memory/temp_borrow_noncopy.lore`, `memory/temp_borrow_extended.lore`, `memory/temp_borrow_index.lore`, `runtime/trap_temp_borrow_index_oob.lore` |
+| `defer` could not reference non-Copy outer values (item 10) | `E0357` | read/borrow/mutate/overwrite/move non-Copy outer values including reference-containing aggregates whose references outlive the defer (unsound references `E0408`), precise observed field/index paths so disjoint moves/mutations are allowed while overlapping moves stay `E0357`, LIFO destructor interleaving and drop-flag clearing on moves | `memory/defer_outer_vec.lore`, `memory/defer_outer_drop_order.lore`, `memory/defer_outer_move.lore`, `memory/defer_outer_mutate.lore`, `memory/defer_ref_aggregate.lore`, `memory/defer_path_precision.lore` |
+| All modules shared one namespace, including private helpers (item 18) | `E0302` for same-named private declarations in different modules | non-`pub` declarations are independently scoped per module; `pub` keeps the shared namespace; own-private lookup precedes visible `pub`/prelude/builtins | `modules/private_helpers.lore` |
+| No view of part of a `Vec` (item 15) | functions took the vector plus start and end; slices existed only for arrays | `&v[..]`/`&mut v[..]` and `&v[lo..hi]`/`&mut v[lo..hi]` return checked `&[T]`/`&mut [T]` views over the vector's live slots, with open ranges and borrow checking | `memory/vec_slices.lore`, `memory/vec_slice_trap_*.lore`, `diagnostics/*vec_slice*.lore` |
+| Recursive enums could only be consumed by value (item 6) | `match (e)` on `&E` was `E0326`, `match (*e)` was `E0407` | reference matches read the enum where it lives; Copy payloads bind by copied value, other payloads bind as arm-scoped `&P` views, so a recursive enum is walked repeatedly | `memory/match_reference_walk.lore`, `memory/match_reference_payloads.lore` |
+| Reference trap/exception backtraces exposed private-namespace `$pN` keys (item 37) | `in trap_boom$p2` while the compiler reported `in trap_boom` | mangled private functions retain their source name for backtrace frames, matching compiler frame reports | `modules/private_trap_frames.lore` |
 
 ## Ownership and borrowing
 
 **1. A field cannot be borrowed** — **fixed** (`&mut d.a` and other field paths
-are accepted; see `tests/conformance/memory/field_borrows.agr`). Array-field
+are accepted; see `tests/conformance/memory/field_borrows.lore`). Array-field
 indexed assignment and compound updates (`s.h[i] = v`, `s.h[i] += v`, including
 through references and global structs) are now accepted as well
-(`tests/conformance/memory/field_array_index.agr`, VM/C/native/reference), and
+(`tests/conformance/memory/field_array_index.lore`, VM/C/native/reference), and
 nested field assignment/compound update (`o.i.x = v`, `o.i.x += v` through
 locals, references, globals, and non-Copy fields) writes back without double
-drops (`tests/conformance/memory/nested_field_assignment.agr`,
+drops (`tests/conformance/memory/nested_field_assignment.lore`,
 VM/C/LLVM/native/reference).
 
 ```c
@@ -126,7 +126,7 @@ Each needs a local variable first. The three projects have several dozen of thes
 
 **4. A value moved in a branch that returns counts as moved afterwards** — **fixed**
 (move state is path-sensitive: branches that definitely exit no longer poison
-following code; `tests/conformance/memory/path_sensitive_moves.agr`). Original
+following code; `tests/conformance/memory/path_sensitive_moves.lore`). Original
 report:
 
 ```c
@@ -144,7 +144,7 @@ code after the branch can only run when `v` was not moved. `tinylang` copies val
 to get around it.
 
 **5. `d = push(d, i)` in a loop is `E0401`** — **fixed** when the moved local is
-reassigned by the same assignment (`tests/conformance/memory/loop_move_assign.agr`).
+reassigned by the same assignment (`tests/conformance/memory/loop_move_assign.lore`).
 
 **6. Recursive enums can only be consumed** — **fixed** with *reference
 matches*: `match (e)` for `e: &E` or `&mut E`, `match (*e)`, and an enum field
@@ -156,8 +156,8 @@ inside the enum, so a recursive `Expr` tree can be walked any number of times
 (`Expr::Add(l, r) => eval(l) + eval(r)` with `eval(&Expr)`); writing through
 such a binding is `E0404`, moving out of it is `E0407`, escaping the arm is
 `E0408`, and binding a payload holding `&mut` is still `E0402`
-(`tests/conformance/memory/match_reference_walk.agr`,
-`memory/match_reference_payloads.agr`). `tinylang`, `query` and `json` still
+(`tests/conformance/memory/match_reference_walk.lore`,
+`memory/match_reference_payloads.lore`). `tinylang`, `query` and `json` still
 use node numbers in vectors, since rewriting them was not part of this fix.
 Original report:
 
@@ -169,20 +169,20 @@ i64 eval(&Expr e) { match (e) { Expr::Num(n) => n, Expr::Add(l, r) => eval(l) + 
 **7. Nothing can look inside an `Option` or `Result` without consuming it** —
 **fixed** with borrowed helpers `option_is_some_ref`, `option_is_none_ref`,
 `option_unwrap_or_ref`, `result_is_ok_ref`, `result_is_err_ref`, and
-`result_unwrap_or_ref` (`tests/conformance/stdlib/option_ref_helpers.agr`).
+`result_unwrap_or_ref` (`tests/conformance/stdlib/option_ref_helpers.lore`).
 
 **8. Structs are never `Copy`** — **fixed** for opt-in `@copy` plain-data structs
-with scalar fields (`tests/conformance/semantics/copy_struct.agr`). Other structs
+with scalar fields (`tests/conformance/semantics/copy_struct.lore`). Other structs
 remain move-only.
 
 **9. A temporary cannot be borrowed** — **fixed** for Copy and non-Copy call,
 method, struct-literal, enum-variant, parenthesized, and match-result
 temporaries, plus nested field/index places of temporaries (for example
 `&mk().f`, `&mk().inner.f`, and `&mut mk().a[i]`), including `rd(&mk())`
-(`tests/conformance/semantics/temp_borrow.agr`,
-`tests/conformance/memory/temp_borrow_noncopy.agr`,
-`temp_borrow_extended.agr`, `temp_borrow_index.agr`,
-`runtime/trap_temp_borrow_index_oob.agr`). A borrowed non-Copy temporary lives
+(`tests/conformance/semantics/temp_borrow.lore`,
+`tests/conformance/memory/temp_borrow_noncopy.lore`,
+`temp_borrow_extended.lore`, `temp_borrow_index.lore`,
+`runtime/trap_temp_borrow_index_oob.lore`). A borrowed non-Copy temporary lives
 through the enclosing call/statement, can be mutated in place through `&mut`
 nested places, traps `R0010` on an out-of-bounds index borrow, and is
 destroyed at the end of the full expression in reverse creation order,
@@ -191,17 +191,17 @@ including `?`/exception cleanup while traps skip destructors.
 **10. `defer vec_free[i64](&mut v);` is `E0357`** — **fixed**. Deferred bodies
 may read, borrow, mutate, overwrite, or move non-Copy outer values, while LIFO
 cleanup keeps them live before their automatic destructors; moves clear the
-drop flag (`tests/conformance/memory/defer_outer_vec.agr`,
-`defer_outer_drop_order.agr`, `defer_outer_move.agr`,
-`defer_outer_mutate.agr`). Non-Copy outer aggregates containing references are
+drop flag (`tests/conformance/memory/defer_outer_vec.lore`,
+`defer_outer_drop_order.lore`, `defer_outer_move.lore`,
+`defer_outer_mutate.lore`). Non-Copy outer aggregates containing references are
 allowed when their observed references point to storage declared before the
 defer (or parameters/external storage) so they outlive deferred execution;
 local/temporary references stored into observed values unsoundly are `E0408`.
 Observed field/index paths are tracked precisely: later moves overlapping an
 observed path are `E0357`, while moves/mutations of disjoint fields are
-allowed (`tests/conformance/memory/defer_ref_aggregate.agr`,
-`defer_path_precision.agr`, `diagnostics/e0408_defer_ref_reassign.agr`,
-`diagnostics/e0357_defer_nested_field_move.agr`).
+allowed (`tests/conformance/memory/defer_ref_aggregate.lore`,
+`defer_path_precision.lore`, `diagnostics/e0408_defer_ref_reassign.lore`,
+`diagnostics/e0357_defer_nested_field_move.lore`).
 
 ## Types and expressions
 
@@ -214,25 +214,25 @@ expected result/receiver/arguments with trait-bound checks and `E0342` when
 uninferrable (`x.to_i64(true)`, `x.convert()`), and local declarations such as
 `Box b = Box::Full(7);`, `Pair p = Pair { a: 1, b: 2 };`, and `Vec v =
 vec_one(4);` inferring omitted annotation arguments from their initializer
-(`tests/conformance/semantics/generic_inference.agr`,
-`generic_method_inference.agr`, `generic_annotation_inference.agr`,
-`diagnostics/e0342_method_inference.agr`,
-`diagnostics/e0363_inferred_method_bound.agr`). Explicit type arguments keep
+(`tests/conformance/semantics/generic_inference.lore`,
+`generic_method_inference.lore`, `generic_annotation_inference.lore`,
+`diagnostics/e0342_method_inference.lore`,
+`diagnostics/e0363_inferred_method_bound.lore`). Explicit type arguments keep
 working. Except for local variable annotations, type positions still require
 explicit arguments; inference is never guessed, so uninferrable calls or
 annotations report `E0342` (rules in `spec/03-types.md` §03.16).
 
 **12. `?` needs equal success types** — **fixed**: only the error type must
-convert via `From` (`tests/conformance/errors/try_success_mismatch.agr`).
+convert via `From` (`tests/conformance/errors/try_success_mismatch.lore`).
 
 **13. Missing literals** — **fixed**: hexadecimal integers `0x`/`0X`,
 `[value; N]` repeats, `\xNN` escapes, multi-line `"""..."""` and raw
 `r"..."`/`r#"..."#` strings, `f32`/`f64` constants, and trailing commas in
 enums, calls, parameters, type arguments, arrays, struct literals, and match
-arms (`tests/conformance/syntax/hex_literals.agr`,
-`tests/conformance/syntax/string_forms.agr`,
-`tests/conformance/syntax/array_repeat_trailing.agr`,
-`tests/conformance/semantics/const_float.agr`).
+arms (`tests/conformance/syntax/hex_literals.lore`,
+`tests/conformance/syntax/string_forms.lore`,
+`tests/conformance/syntax/array_repeat_trailing.lore`,
+`tests/conformance/semantics/const_float.lore`).
 
 **14. No 8-bit integers and no bytes-to-text conversion** — **fixed**. `i8`
 and `u8` work end-to-end (literals/ranges, arithmetic with `R0002` overflow or
@@ -242,8 +242,8 @@ with 1-byte compact `Vec[u8]`/`Vec[i8]` slot layout on the C, LLVM, and direct
 native backends (the tagged VM still uses its fixed `Value` slot width).
 `text::string` adds `str_from_byte(u8)` and `str_from_bytes(&[u8])`, and
 `text::stringbuf` adds `str_from_bytes_vec(&Vec[u8])`
-(`tests/conformance/types/i8_u8.agr`,
-`tests/conformance/stdlib/string_bytes.agr`).
+(`tests/conformance/types/i8_u8.lore`,
+`tests/conformance/stdlib/string_bytes.lore`).
 
 **15. No view of part of a `Vec`** — **fixed** (see table above): `&v[..]`,
 `&mut v[..]`, and `&v[lo..hi]`/`&mut v[lo..hi]` produce checked slice views
@@ -271,11 +271,11 @@ arrays, so functions took the vector, a start and an end.
 
 **16. `match` on integers takes single literals only** — **fixed**: named
 constants, `a..b`, `a..=b`, and `|` alternatives are accepted
-(`tests/conformance/syntax/match_ranges_alts.agr`).
+(`tests/conformance/syntax/match_ranges_alts.lore`).
 
 **17. `loop { ... }` without `break` is not accepted as the end of a function** —
 **fixed**: a loop with no `break` satisfies guaranteed return
-(`tests/conformance/semantics/loop_guaranteed_return.agr`).
+(`tests/conformance/semantics/loop_guaranteed_return.lore`).
 
 **18. All modules share one namespace**, private functions included. Two modules
 with a private `list_push` give `E0302`, so helpers carry a module prefix —
@@ -283,16 +283,16 @@ with a private `list_push` give `E0302`, so helpers carry a module prefix —
 and independently scoped (same-named private functions, types, constants,
 globals, traits, impls, prototypes, and drop declarations coexist), and
 own-private lookup resolves before visible `pub`/prelude/builtins
-(`tests/conformance/modules/private_helpers.agr`). The flat shared `pub`
+(`tests/conformance/modules/private_helpers.lore`). The flat shared `pub`
 namespace is **intentional design, not a remaining bug**: imports introduce no
 module qualifier or alias, all loaded modules form one program with unqualified
 public lookup, so two modules cannot export the same public name; the second
 `pub` declaration is `E0302`
-(`tests/conformance/diagnostics/e0302_public_duplicate_module.agr`). Libraries
+(`tests/conformance/diagnostics/e0302_public_duplicate_module.lore`). Libraries
 that may be loaded together give public exports distinct (commonly
 module-prefixed) names; private helpers need no prefix. Reference
 trap/exception backtrace frames now preserve source names too
-(`tests/conformance/modules/private_trap_frames.agr`).
+(`tests/conformance/modules/private_trap_frames.lore`).
 
 ## Strings and memory
 
@@ -305,19 +305,19 @@ A `StringBuf` builder (balanced chunk joining) is in `text::stringbuf`.
 
 **20. Building a string longer than 65,535 bytes is a trap** — **fixed**: runtime
 `str_concat` and interpolation support results up to 2,147,483,647 bytes across
-VM, C, native, and reference execution (`tests/conformance/runtime/string_over_65535.agr`),
-and `text::stringbuf` provides `StringBuf` (`tests/conformance/stdlib/string_buf.agr`).
+VM, C, native, and reference execution (`tests/conformance/runtime/string_over_65535.lore`),
+and `text::stringbuf` provides `StringBuf` (`tests/conformance/stdlib/string_buf.lore`).
 
 ## Library
 
 **21. `Map` and `Set` search linearly** — **fixed**: `Map`/`Set` use a hashed
 `KeyTable` index above eight entries; `vec_sort_i64`, `vec_binary_search_i64`,
 `vec_at_i64`, `collections::heap` (`BinaryHeap`), and the `StringBuf` byte
-buffer were added (`tests/conformance/stdlib/vec_sort_heap.agr`).
+buffer were added (`tests/conformance/stdlib/vec_sort_heap.lore`).
 
-**22. No mathematics** — **fixed** with a pure-Aegir `math` module:
+**22. No mathematics** — **fixed** with a pure-Lore `math` module:
 `math_abs_f64`, `math_floor`, `math_ceil`, `math_sqrt`, `math_pow`, `math_sin`,
-`math_cos`, `math_ln`, and `math_exp` (`tests/conformance/stdlib/math_f64.agr`).
+`math_cos`, `math_ln`, and `math_exp` (`tests/conformance/stdlib/math_f64.lore`).
 
 **23. No `exit()`**, and no way to list a directory. The exit code must be returned
 through `main`.
@@ -331,17 +331,17 @@ not rewritten to share one.)
 
 **25. Channels cannot be stored in arrays or vectors** — **fixed**: Copy
 handles (`chan`/`mutex`/`atomic`) may be stored in fixed arrays, slices, and
-`Vec[T]` (`tests/conformance/concurrency/channels_in_containers.agr`).
+`Vec[T]` (`tests/conformance/concurrency/channels_in_containers.lore`).
 
 **26. `scope { spawn w(); }` is `E0331`** — **fixed**: unnamed scoped spawn is
-accepted and the scope joins on exit (`tests/conformance/concurrency/scope_unnamed_spawn.agr`).
+accepted and the scope joins on exit (`tests/conformance/concurrency/scope_unnamed_spawn.lore`).
 Value-returning channel receives `chan_recv_opt(chan[T]) -> Option[T]` and
 `chan_try_recv_opt(chan[T]) -> Option[T]` also replace the dummy local needed
 by the `&mut T` out-parameter: `chan_recv_opt` blocks while open and empty and
 returns `None` when closed and empty, while `chan_try_recv_opt` never blocks
 and returns `None` when empty or closed+empty; the received payload moves into
-`Some` (`tests/conformance/concurrency/chan_recv_opt.agr`,
-`tests/conformance/concurrency/chan_recv_opt_struct.agr`).
+`Some` (`tests/conformance/concurrency/chan_recv_opt.lore`,
+`tests/conformance/concurrency/chan_recv_opt_struct.lore`).
 
 **27. `pipeline` channel hand-off overhead** — **improved** (beats C, still
 slower than Go). Channel state is cache-line aligned, `count` and `closed` are
@@ -350,9 +350,9 @@ per-channel condition variable, condition signals are skipped when no OS thread
 waits, and send/receive only updates the global select generation/condition
 while a selector is active; the task scheduler skips timer scans when no timer
 is active and only signals idle workers. On this branch (`pipeline 200000`,
-best of 3 runs, same machine): Aegir-C dropped from `1.88` at the branch start
+best of 3 runs, same machine): Lore-C dropped from `1.88` at the branch start
 and `1.43`–`1.48` before this change to `1.00` CPU seconds (`0.66x` C, C
-`1.51`; Aegir-native `1.07`), with wall time `0.12` s vs C `0.39` s. The
+`1.51`; Lore-native `1.07`), with wall time `0.12` s vs C `0.39` s. The
 remaining gap to Go (`0.195` CPU, `0.059` wall) is structural: `spawn` creates
 one OS thread per spawned function with `pthread` TLS, join/detach, and
 thread-exception state (spec §10.1), whereas Go multiplexes goroutines on
@@ -371,11 +371,11 @@ tracking is per function (only functions whose bytecode contains `throw`,
 `exc_check`, or `exc_take`, which lowering inserts transitively only for
 callers that can propagate an exception), and the LLVM backend no longer
 turns on frame entry/location tracking for the whole module when one function
-throws. `tests/conformance/errors/throw_frame_scope.agr` plus the emitted
+throws. `tests/conformance/errors/throw_frame_scope.lore` plus the emitted
 C/LLVM assertions in `tests/tools/run_tool_tests.sh` lock this in. Adding an
 unreachable `if (arg_count() == 9) { throw ...; }` to `main` now measures
 within noise: `json` 0.307 vs 0.306 s, `lz` 0.226 vs 0.223 s, `roads` 0.609 vs
-0.602 s on Aegir-C; on LLVM `json` changed from 0.620 to 1.013 s (+63%) with
+0.602 s on Lore-C; on LLVM `json` changed from 0.620 to 1.013 s (+63%) with
 the old whole-module tracking and is 0.609 vs 0.611 s now.
 
 **29. Native backend** — **improved 12x** (see table and
@@ -423,9 +423,9 @@ at most 64 units of neighbouring live functions (functions larger than the unit
 target are isolated), compiled largest-first across up to 16 processes (default
 the number of processors), with boundaries independent of `-j` and of body-size
 edits in other blocks; per-unit cache keys are the unit's C text, so an edit
-recompiles only its block. `aegir-c` compile-time geometric mean dropped from
+recompiles only its block. `lore-c` compile-time geometric mean dropped from
 `4.31x` C at the baseline (`3.31x` before this change) to `1.72x` C, and
-`aegir-native` is `0.32x` C. `query` dropped from `2.11` s (`6.6x` C; `1.50` s
+`lore-native` is `0.32x` C. `query` dropped from `2.11` s (`6.6x` C; `1.50` s
 measured on HEAD just before this change) to `0.525` s (`1.6x` C, C `0.321` s)
 best of 3 builds. Remaining limit: a single large function cannot be split, so
 one large unit (for `query`, the roughly 116 KB C body of its main routine)
@@ -434,16 +434,16 @@ C to compile at `-O2`.
 
 ## Tools
 
-**32. `aegir check`/`aegir test`/`aegir build` on a module without `main`** —
-**fixed**: `@test` marks a void zero-argument function; `aegir test`
+**32. `lore check`/`lore test`/`lore build` on a module without `main`** —
+**fixed**: `@test` marks a void zero-argument function; `lore test`
 synthesizes an entry calling each `@test` function in declaration order, and
-`aegir check` accepts mainless library modules exporting `pub` items or
-containing `@test`. `aegir build` now accepts the same mainless library modules
+`lore check` accepts mainless library modules exporting `pub` items or
+containing `@test`. `lore build` now accepts the same mainless library modules
 and emits a relocatable library object (default C/LLVM/native backends, no
 `main` wrapper/symbol, no link step) or the requested `--emit` view (`c`, `ir`,
 `header`, `proof`, `proof-lean`, `cfg`, `llvm`, `obj`, `asm`), bypassing the
-executable/object cache; `aegir run` (VM and `--release`) still requires `main`
-(`E0315`) (`tests/conformance/syntax/test_attribute.agr`,
+executable/object cache; `lore run` (VM and `--release`) still requires `main`
+(`E0315`) (`tests/conformance/syntax/test_attribute.lore`,
 `tests/tools/run_tool_tests.sh`).
 
 **33. Tests in `tests/` cannot import package modules** — **fixed**: imports
@@ -451,7 +451,7 @@ under a package's `tests/` search beside the test, then the package root and
 `src/`, in both the compiler and reference interpreter
 (`tests/tools/run_tool_tests.sh`).
 
-**34. `aegir run --lto` and reference `--help`** — **fixed**: `run` accepts
+**34. `lore run --lto` and reference `--help`** — **fixed**: `run` accepts
 `--lto` and `--help`; the reference interpreter accepts `run --help`
 (`tests/tools/run_tool_tests.sh`).
 
@@ -460,7 +460,7 @@ under a package's `tests/` search beside the test, then the package root and
 exempt from the ignored-value warning (`tests/tools/run_tool_tests.sh`,
 `docs/reference/errors.md`).
 
-**36. `aegir fmt` parameter-list continuation comments** — **fixed**: lines
+**36. `lore fmt` parameter-list continuation comments** — **fixed**: lines
 following an inline comment inside a parameter list are indented to the
 opening parenthesis (`tests/tools/run_tool_tests.sh`).
 
@@ -468,4 +468,4 @@ opening parenthesis (`tests/tools/run_tool_tests.sh`).
 **fixed**: the reference interpreter's private-namespace mangler now records
 source function names and backtrace frames report `in trap_boom`, matching the
 compiler for colliding private functions in different modules
-(`tests/conformance/modules/private_trap_frames.agr`).
+(`tests/conformance/modules/private_trap_frames.lore`).

@@ -9,8 +9,8 @@ behind the same verified IR; none is required or invoked on the default path.
 
 | Tier | Status | Purpose | Build cost |
 |---|---|---|---|
-| Dev VM (`aegir run`) | default for development | fast lex/parse/sema/lower/verify execution, reference parity | lowest |
-| C emitter (`aegir build -O2`, `--release`) | **default release backend** | C-level runtime with protected-process link, deterministic C/IR, compile speed comparable to C/Go | `cc -O2` |
+| Dev VM (`lore run`) | default for development | fast lex/parse/sema/lower/verify execution, reference parity | lowest |
+| C emitter (`lore build -O2`, `--release`) | **default release backend** | C-level runtime with protected-process link, deterministic C/IR, compile speed comparable to C/Go | `cc -O2` |
 | C emitter `-O3` | supported via `-O3` | host C compiler's more aggressive local optimization | slightly higher |
 | Optional LLVM backend tier (`--backend=llvm`) | accepted, opt-in, never default | lower verified `BcModule` directly to deterministic LLVM IR and compile/link that IR with `clang`/`llc`/LTO (`$LLVM_CC`) for peak hot-code tuning | higher; requires host LLVM toolchain |
 | LLVM IR preview (`--emit=llvm`) | accepted, opt-in inspection | print deterministic textual LLVM IR lowered directly from the verified `BcModule` in-process; no C intermediate and no clang/`$LLVM_CC`/`$CC` invocation | lowest (no toolchain) |
@@ -97,7 +97,7 @@ Any non-default backend or toolchain tier must:
   `-fprofile-prefix-path=<tmpdir>`, and `-fprofile-correction` on compile.
   `--pgo-generate`/`--pgo-use` cannot be combined with each other, any
   `--emit` mode, or `--backend=llvm`/`--backend=native` (usage errors, exit 2).
-* Flag parse/validation errors exit 2 with `aegir: error: ...` on stderr;
+* Flag parse/validation errors exit 2 with `lore: error: ...` on stderr;
   missing toolchains/compiler/link failures exit 1. Emitted stdout and
   generated artifacts remain deterministic.
 
@@ -111,14 +111,14 @@ Any non-default backend or toolchain tier must:
   backend/LTO/PGO paths and the profile digest (root/dependency source and
   interface hashes keep cross-package LTO cache keys deterministic and
   invalidation-correct). `--backend=native` keys use a fixed
-  `aegir-native-backend-v1` identity instead of invoking `$CC`, store
+  `lore-native-backend-v1` identity instead of invoking `$CC`, store
   deterministic ELF64 objects, and link fresh with system `ld`; cached native
   objects are staged as `gen.o` before linking so fresh and cache-hit
   executables are byte-identical. Optional-tier builds never collide with
   default cached objects or executables. Direct LLVM IR text is a pure
   function of the verified module, options, and source path; repeated
   `--emit=llvm` runs are byte-identical and never touch caches.
-* LTO/PGO artifacts omit DWARF (`-g0`), pass `-frandom-seed=aegir-build`, and
+* LTO/PGO artifacts omit DWARF (`-g0`), pass `-frandom-seed=lore-build`, and
   apply a relative temporary-directory `-fdebug-prefix-map`; this prevents GCC
   producer/gcov stamps and LTO link-time paths from causing nondeterministic
   binaries across fresh builds, cache hits, or temp directories. Default
@@ -169,11 +169,11 @@ and variable-location info (trap frames/locations are exact with
 `--trap-frames`/`-O0`). Debugger sessions needing full variable/type debug
 info should use the default C or direct-LLVM tier; optional LTO/PGO builds also
 omit DWARF (`-g0`); `--backend=llvm` default builds include DWARF line
-metadata for `.agr` source mapping. Full host-C-compiler retirement remains
+metadata for `.lore` source mapping. Full host-C-compiler retirement remains
 deferred for the default C backend, stage0 source build, and stage2
 bootstrap C compile (`spec/bootstrap.md` §19.5–§19.6); `--backend=native` and
 the stage0→stage1 bootstrap build need no C compiler. `--backend=llvm`/
-`--backend=native` and `--pgo-*`/`--lto` are `aegir build` flags only;
-`aegir run` keeps its documented option surface and accepts
-`--backend=c|llvm|native` with `--release` (`aegir run --release` otherwise
+`--backend=native` and `--pgo-*`/`--lto` are `lore build` flags only;
+`lore run` keeps its documented option surface and accepts
+`--backend=c|llvm|native` with `--release` (`lore run --release` otherwise
 uses the default C backend).

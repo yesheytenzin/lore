@@ -1,5 +1,5 @@
-#ifndef AEGIR_TOOLS_LINT_H
-#define AEGIR_TOOLS_LINT_H
+#ifndef LORE_TOOLS_LINT_H
+#define LORE_TOOLS_LINT_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -29,12 +29,12 @@ void lint_result_destroy(LintResult *r);
 /* Analyze a checked compilation. Issues are sorted deterministically by
  * (offset, code) and deduplicated. Suppression comments are honored from the
  * entry file. */
-bool aegir_lint_analyze(const AegirCompile *c, LintResult *out);
+bool lore_lint_analyze(const LoreCompile *c, LintResult *out);
 
-/* CLI: aegir lint [files...] [--json] [--fix] [--deny W####] [--allow W####] */
+/* CLI: lore lint [files...] [--json] [--fix] [--deny W####] [--allow W####] */
 int cmd_lint(int argc, char **argv);
 
-/* CLI: aegir fix [files...] [--rule <name>] [--check] [--json] [--write] */
+/* CLI: lore fix [files...] [--rule <name>] [--check] [--json] [--write] */
 int cmd_fix(int argc, char **argv);
 
 #endif

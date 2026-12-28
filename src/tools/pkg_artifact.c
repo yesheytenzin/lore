@@ -29,8 +29,8 @@
 #include "sema/sema.h"
 #include "runtime/rt.h"
 
-#ifndef AEGIR_VERSION
-#define AEGIR_VERSION "0.6.0-m5"
+#ifndef LORE_VERSION
+#define LORE_VERSION "0.6.0-m5"
 #endif
 
 #define PKG_MONO_MAX_BYTES ((size_t)64u * 1024u * 1024u)
@@ -55,7 +55,7 @@ static void ab_add(ABuf *b, const char *s, size_t n) {
 
 static void ab_puts(ABuf *b, const char *s) { ab_add(b, s, strlen(s)); }
 
-static void ab_fmt(ABuf *b, const char *fmt, ...) AEGIR_PRINTF_FMT(2, 3);
+static void ab_fmt(ABuf *b, const char *fmt, ...) LORE_PRINTF_FMT(2, 3);
 static void ab_fmt(ABuf *b, const char *fmt, ...) {
     char tmp[1024];
     va_list ap;
@@ -74,7 +74,7 @@ static char *adup(const char *s) {
 }
 
 static void aset_err(char *err, size_t cap, const char *fmt, ...)
-    AEGIR_PRINTF_FMT(3, 4);
+    LORE_PRINTF_FMT(3, 4);
 static void aset_err(char *err, size_t cap, const char *fmt, ...) {
     va_list ap;
     if (err == NULL || cap == 0) return;
@@ -227,8 +227,8 @@ static void collect_files_rec(const char *dir, const char *rel, bool agr_only,
             strcmp(de->d_name, ".git") == 0) {
             continue;
         }
-        if (strcmp(de->d_name, "lang.lock") == 0 ||
-            strncmp(de->d_name, "lang.lock.tmp.", 14) == 0) {
+        if (strcmp(de->d_name, "lore.lock") == 0 ||
+            strncmp(de->d_name, "lore.lock.tmp.", 14) == 0) {
             continue;
         }
         if (snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) >=
@@ -246,7 +246,7 @@ static void collect_files_rec(const char *dir, const char *rel, bool agr_only,
             collect_files_rec(full, rel2, agr_only, out);
         } else if (S_ISREG(sb.st_mode)) {
             size_t n = strlen(de->d_name);
-            if (agr_only && !(n >= 4 && strcmp(de->d_name + n - 4, ".agr") == 0)) {
+            if (agr_only && !(n >= 5 && strcmp(de->d_name + n - 5, ".lore") == 0)) {
                 continue;
             }
             sl_add(out, rel2);
@@ -588,8 +588,8 @@ static bool ast_layout_struct(LayoutCtx *ctx, StructDecl *sd, uint64_t *size,
     size_t i;
     if (depth > 16) return false;
     if (ast_decl_is_recursive(ctx, sd, NULL)) {
-        *size = AEGIR_LAYOUT_PTR_SIZE;
-        *align = AEGIR_LAYOUT_PTR_SIZE;
+        *size = LORE_LAYOUT_PTR_SIZE;
+        *align = LORE_LAYOUT_PTR_SIZE;
         return true;
     }
     for (i = 0; i < ctx->sdepth; i++) {
@@ -628,8 +628,8 @@ static bool ast_layout_enum(LayoutCtx *ctx, EnumDecl *ed, uint64_t *size,
     size_t vi;
     if (depth > 16) return false;
     if (ast_decl_is_recursive(ctx, NULL, ed)) {
-        *size = AEGIR_LAYOUT_PTR_SIZE;
-        *align = AEGIR_LAYOUT_PTR_SIZE;
+        *size = LORE_LAYOUT_PTR_SIZE;
+        *align = LORE_LAYOUT_PTR_SIZE;
         return true;
     }
     for (vi = 0; vi < ctx->edepth; vi++) {
@@ -684,30 +684,30 @@ static bool ast_layout_typeref(LayoutCtx *ctx, const TypeRef *tr, uint64_t *size
     uint64_t bs = 0, ba = 1;
     if (depth > 20) return false;
     if (tr->is_slice) {
-        bs = AEGIR_LAYOUT_PTR_SIZE * 2u;
-        ba = AEGIR_LAYOUT_PTR_SIZE;
+        bs = LORE_LAYOUT_PTR_SIZE * 2u;
+        ba = LORE_LAYOUT_PTR_SIZE;
     } else if (tr->is_ptr) {
-        bs = AEGIR_LAYOUT_PTR_SIZE;
-        ba = AEGIR_LAYOUT_PTR_SIZE;
+        bs = LORE_LAYOUT_PTR_SIZE;
+        ba = LORE_LAYOUT_PTR_SIZE;
     } else if (tr->is_ref) {
-        bs = AEGIR_LAYOUT_PTR_SIZE;
-        ba = AEGIR_LAYOUT_PTR_SIZE;
+        bs = LORE_LAYOUT_PTR_SIZE;
+        ba = LORE_LAYOUT_PTR_SIZE;
     } else if (tr->is_fn) {
-        bs = AEGIR_LAYOUT_PTR_SIZE * 2u;
-        ba = AEGIR_LAYOUT_PTR_SIZE;
+        bs = LORE_LAYOUT_PTR_SIZE * 2u;
+        ba = LORE_LAYOUT_PTR_SIZE;
     } else if (!tr->is_named) {
         switch (tr->builtin) {
         case TY_VOID: bs = 0; ba = 1; break;
-        case TY_BOOL: bs = AEGIR_LAYOUT_BOOL_SIZE; ba = AEGIR_LAYOUT_BOOL_ALIGN; break;
-        case TY_I8: bs = AEGIR_LAYOUT_I8_SIZE; ba = AEGIR_LAYOUT_I8_ALIGN; break;
-        case TY_U8: bs = AEGIR_LAYOUT_U8_SIZE; ba = AEGIR_LAYOUT_U8_ALIGN; break;
-        case TY_I32: case TY_U32: bs = AEGIR_LAYOUT_I32_SIZE; ba = AEGIR_LAYOUT_I32_ALIGN; break;
-        case TY_I64: case TY_U64: bs = AEGIR_LAYOUT_I64_SIZE; ba = AEGIR_LAYOUT_I64_ALIGN; break;
-        case TY_F32: bs = AEGIR_LAYOUT_F32_SIZE; ba = AEGIR_LAYOUT_F32_ALIGN; break;
-        case TY_F64: bs = AEGIR_LAYOUT_F64_SIZE; ba = AEGIR_LAYOUT_F64_ALIGN; break;
-        case TY_STR: bs = AEGIR_LAYOUT_STR_SIZE; ba = AEGIR_LAYOUT_STR_ALIGN; break;
+        case TY_BOOL: bs = LORE_LAYOUT_BOOL_SIZE; ba = LORE_LAYOUT_BOOL_ALIGN; break;
+        case TY_I8: bs = LORE_LAYOUT_I8_SIZE; ba = LORE_LAYOUT_I8_ALIGN; break;
+        case TY_U8: bs = LORE_LAYOUT_U8_SIZE; ba = LORE_LAYOUT_U8_ALIGN; break;
+        case TY_I32: case TY_U32: bs = LORE_LAYOUT_I32_SIZE; ba = LORE_LAYOUT_I32_ALIGN; break;
+        case TY_I64: case TY_U64: bs = LORE_LAYOUT_I64_SIZE; ba = LORE_LAYOUT_I64_ALIGN; break;
+        case TY_F32: bs = LORE_LAYOUT_F32_SIZE; ba = LORE_LAYOUT_F32_ALIGN; break;
+        case TY_F64: bs = LORE_LAYOUT_F64_SIZE; ba = LORE_LAYOUT_F64_ALIGN; break;
+        case TY_STR: bs = LORE_LAYOUT_STR_SIZE; ba = LORE_LAYOUT_STR_ALIGN; break;
         case TY_CHAN: case TY_MUTEX: case TY_ATOMIC: case TY_THREAD: case TY_BUF:
-            bs = AEGIR_LAYOUT_PTR_SIZE; ba = AEGIR_LAYOUT_PTR_SIZE; break;
+            bs = LORE_LAYOUT_PTR_SIZE; ba = LORE_LAYOUT_PTR_SIZE; break;
         default: return false;
         }
     } else {
@@ -787,12 +787,12 @@ static char *abi_descriptor(void) {
     uint8_t d[32];
     char *hex = (char *)xmalloc_or_fatal(65);
     memset(&b, 0, sizeof(b));
-    ab_puts(&b, "aegir-abi-v1\n");
+    ab_puts(&b, "lore-abi-v1\n");
     ab_puts(&b, "target=lp64\n");
     ab_puts(&b, "pointer_bytes=8\nstr_bytes=16\nstr_align=8\nbool_bytes=1\n");
     ab_fmt(&b, "i32_bytes=%u\ni64_bytes=%u\nrt_abi=%u\nbc_version=%u\n",
-           (unsigned)AEGIR_LAYOUT_I32_SIZE, (unsigned)AEGIR_LAYOUT_I64_SIZE,
-           (unsigned)AEGIR_RT_ABI_VERSION, (unsigned)BC_VERSION);
+           (unsigned)LORE_LAYOUT_I32_SIZE, (unsigned)LORE_LAYOUT_I64_SIZE,
+           (unsigned)LORE_RT_ABI_VERSION, (unsigned)BC_VERSION);
     sha256_init(&sh);
     sha256_update(&sh, b.data, b.len);
     sha256_final(&sh, d);
@@ -808,8 +808,8 @@ static char *iface_cache_key(const char *pkg_name, const char *pkg_version,
     uint8_t d[32];
     char *hex = (char *)xmalloc_or_fatal(65);
     memset(&b, 0, sizeof(b));
-    ab_fmt(&b, "iface-v3\ncompiler=%s\nir=%u\nabi=%u\ntarget=lp64\n", AEGIR_VERSION,
-           (unsigned)BC_VERSION, (unsigned)AEGIR_RT_ABI_VERSION);
+    ab_fmt(&b, "iface-v3\ncompiler=%s\nir=%u\nabi=%u\ntarget=lp64\n", LORE_VERSION,
+           (unsigned)BC_VERSION, (unsigned)LORE_RT_ABI_VERSION);
     ab_fmt(&b, "%s\n%s\n%s\n", pkg_name != NULL ? pkg_name : "",
            pkg_version != NULL ? pkg_version : "",
            source_hash != NULL ? source_hash : "");
@@ -1295,7 +1295,7 @@ bool pkg_interface_describe(const char *dir, const char *pkg_name,
     layout_hash = (char *)xmalloc_or_fatal(65);
     sha256_hex(d, layout_hash);
     memset(&text, 0, sizeof(text));
-    ab_puts(&text, "aegir-interface 1\n");
+    ab_puts(&text, "lore-interface 1\n");
     ab_fmt(&text, "package %s\n", pkg_name != NULL ? pkg_name : "");
     ab_fmt(&text, "version %s\n", pkg_version != NULL ? pkg_version : "");
     ab_fmt(&text, "abi %s\n", abi);
@@ -1355,10 +1355,10 @@ char *pkg_artifact_key(const char *compiler_version, const char *target,
     uint8_t d[32];
     char *hex = (char *)xmalloc_or_fatal(65);
     memset(&b, 0, sizeof(b));
-    ab_fmt(&b, "aegir-pkg-artifact-key 1\n");
+    ab_fmt(&b, "lore-pkg-artifact-key 1\n");
     ab_fmt(&b, "compiler=%s\n", compiler_version != NULL ? compiler_version : "");
     ab_fmt(&b, "ir=%u\n", (unsigned)BC_VERSION);
-    ab_fmt(&b, "abi=%u\n", (unsigned)AEGIR_RT_ABI_VERSION);
+    ab_fmt(&b, "abi=%u\n", (unsigned)LORE_RT_ABI_VERSION);
     ab_fmt(&b, "target=%s\n", target != NULL ? target : "lp64");
     ab_fmt(&b, "backend=%s\n", backend != NULL ? backend : "c");
     ab_fmt(&b, "config=%s\n", config != NULL ? config : "release");
@@ -1590,7 +1590,7 @@ static void bc_type_key_rec(const BcModule *mod, TypeId id, ABuf *b,
     case TY_CHAN:
     case TY_MUTEX:
     case TY_ATOMIC:
-        if (td->base != 0 && id >= (TypeId)AEGIR_BUILTIN_TYPE_COUNT) {
+        if (td->base != 0 && id >= (TypeId)LORE_BUILTIN_TYPE_COUNT) {
             ab_puts(b, bc_builtin_name((TypeKind)td->kind));
             ab_puts(b, "<");
             bc_type_key_rec(mod, td->base, b, depth + 1, stack, nstack);
@@ -1623,7 +1623,7 @@ static void bc_fn_sig_key(const BcModule *mod, const BcFunction *fn,
     bc_type_key(mod, fn->ret_type, b, 0);
 }
 
-static bool offset_pkg_owned(const AegirCompile *c, size_t offset,
+static bool offset_pkg_owned(const LoreCompile *c, size_t offset,
                              bool *owned_mods) {
     size_t line = 0, col = 0;
     const SourceModule *sm = NULL;
@@ -1797,7 +1797,7 @@ static int cmp_norm(const void *a, const void *b) {
 }
 
 typedef struct NormCtx {
-    const AegirCompile *compile;
+    const LoreCompile *compile;
     const BcModule *mod;
     const char *pkg_canon;
     const char *pkg_source_hash;
@@ -1876,7 +1876,7 @@ static char *mono_key_for(const NormCtx *ctx, const FunctionDecl *fd,
     ab_puts(&b, "mono-v1\n");
     ab_fmt(&b, "compiler=%s\nir=%u\nabi=%u\ntarget=%s\nbackend=%s\nconfig=%s\n",
            ctx->compiler_version != NULL ? ctx->compiler_version : "",
-           (unsigned)BC_VERSION, (unsigned)AEGIR_RT_ABI_VERSION,
+           (unsigned)BC_VERSION, (unsigned)LORE_RT_ABI_VERSION,
            ctx->target != NULL ? ctx->target : "lp64",
            ctx->backend != NULL ? ctx->backend : "c",
            ctx->config != NULL ? ctx->config : "release");
@@ -2107,7 +2107,7 @@ static bool write_package_artifact(const char *artifact_dir,
         }
         unique++;
     }
-    ab_puts(&text, "aegir-pkg-ir 1\n");
+    ab_puts(&text, "lore-pkg-ir 1\n");
     ab_fmt(&text, "package %s\n", pkg_name != NULL ? pkg_name : "");
     ab_fmt(&text, "version %s\n", pkg_version != NULL ? pkg_version : "");
     ab_fmt(&text, "key %s\n", key != NULL ? key : "");
@@ -2125,7 +2125,7 @@ static bool write_package_artifact(const char *artifact_dir,
     ab_fmt(&text, "flags check_elision=%d trap_frames=%d\n",
            check_elision ? 1 : 0, trap_frames ? 1 : 0);
     ab_fmt(&text, "ir %u\nabi %u\n", (unsigned)BC_VERSION,
-           (unsigned)AEGIR_RT_ABI_VERSION);
+           (unsigned)LORE_RT_ABI_VERSION);
     ab_fmt(&text, "funcs %zu\n", unique);
     for (i = 0; i < fns->count; i++) {
         if (i > 0 && strcmp(fns->items[i].key, fns->items[i - 1].key) == 0 &&
@@ -2168,7 +2168,7 @@ static bool write_package_artifact(const char *artifact_dir,
            compiler_version != NULL ? compiler_version : "");
     ab_fmt(&meta, "target=%s\n", target != NULL ? target : "lp64");
     ab_fmt(&meta, "ir=%u\nabi=%u\n", (unsigned)BC_VERSION,
-           (unsigned)AEGIR_RT_ABI_VERSION);
+           (unsigned)LORE_RT_ABI_VERSION);
     ab_fmt(&meta, "backend=%s\nconfig=%s\nopt=%d\n",
            backend != NULL ? backend : "c",
            config != NULL ? config : "release", opt_level);
@@ -2186,7 +2186,7 @@ static bool write_package_artifact(const char *artifact_dir,
 
 bool pkg_record_package_artifact(const char *pkg_dir, const char *pkg_name,
                                  const char *pkg_version,
-                                 const AegirCompile *compile,
+                                 const LoreCompile *compile,
                                  const BcModule *mod,
                                  const char *artifact_dir, const char *key,
                                  const char *iface_hash,
@@ -2278,7 +2278,7 @@ bool pkg_compile_package_artifact(const char *pkg_dir, const char *pkg_name,
     memset(&fns, 0, sizeof(fns));
     memset(&files, 0, sizeof(files));
     pkg_canon = canonical_dir(pkg_dir);
-    aegir_set_dependency_roots(dep_roots, ndep_roots);
+    lore_set_dependency_roots(dep_roots, ndep_roots);
     if (entry != NULL) {
         sl_add(&files, entry);
     } else {
@@ -2299,7 +2299,7 @@ bool pkg_compile_package_artifact(const char *pkg_dir, const char *pkg_name,
     ctx.out = &fns;
     for (i = 0; i < files.count; i++) {
         char *path;
-        AegirCompile c;
+        LoreCompile c;
         Diag diag;
         int err_no = 0;
         int rc;
@@ -2312,17 +2312,17 @@ bool pkg_compile_package_artifact(const char *pkg_dir, const char *pkg_name,
         } else {
             path = a_join(pkg_dir, files.items[i]);
         }
-        rc = aegir_compile_load_path(path, &c, &diag, &err_no, true);
+        rc = lore_compile_load_path(path, &c, &diag, &err_no, true);
         if (rc != 0) {
             if (rc == 1 && out_had_diag != NULL) *out_had_diag = true;
             else aset_err(err, err_cap, "cannot load package source '%s'", path);
-            aegir_compile_destroy(&c);
+            lore_compile_destroy(&c);
             free(path);
             goto fail;
         }
-        if (aegir_compile_check_library(&c, &diag) != 0) {
+        if (lore_compile_check_library(&c, &diag) != 0) {
             if (out_had_diag != NULL) *out_had_diag = true;
-            aegir_compile_destroy(&c);
+            lore_compile_destroy(&c);
             free(path);
             goto fail;
         }
@@ -2330,7 +2330,7 @@ bool pkg_compile_package_artifact(const char *pkg_dir, const char *pkg_name,
                               &lerr)) {
             aset_err(err, err_cap, "package lowering failed: %s",
                      lerr != NULL ? lerr : "internal error");
-            aegir_compile_destroy(&c);
+            lore_compile_destroy(&c);
             free(path);
             goto fail;
         }
@@ -2340,7 +2340,7 @@ bool pkg_compile_package_artifact(const char *pkg_dir, const char *pkg_name,
                      lerr != NULL ? lerr : "invalid IR");
             bc_module_destroy(mod);
             free(mod);
-            aegir_compile_destroy(&c);
+            lore_compile_destroy(&c);
             free(path);
             goto fail;
         }
@@ -2350,7 +2350,7 @@ bool pkg_compile_package_artifact(const char *pkg_dir, const char *pkg_name,
                      lerr != NULL ? lerr : "invalid IR");
             bc_module_destroy(mod);
             free(mod);
-            aegir_compile_destroy(&c);
+            lore_compile_destroy(&c);
             free(path);
             goto fail;
         }
@@ -2369,7 +2369,7 @@ bool pkg_compile_package_artifact(const char *pkg_dir, const char *pkg_name,
         }
         bc_module_destroy(mod);
         free(mod);
-        aegir_compile_destroy(&c);
+        lore_compile_destroy(&c);
         free(path);
     }
     ok = write_package_artifact(artifact_dir, pkg_name, pkg_version, key,

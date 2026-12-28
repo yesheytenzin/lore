@@ -1,4 +1,4 @@
 # Pages in navigation order.
-site: Aegir & friends
+site: Lore & friends
 index.md
 guide.md

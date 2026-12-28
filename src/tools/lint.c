@@ -243,7 +243,7 @@ typedef struct LocalDeclRec {
 } LocalDeclRec;
 
 typedef struct LintCtx {
-    const AegirCompile *c;
+    const LoreCompile *c;
     const Program *prog;
     LintResult res;
     LintResult raw; /* pre-suppression */
@@ -341,7 +341,7 @@ static void scope_add_l(LintCtx *x, Ident name) {
 
 /* Extract `@deprecated <since> <replacement> ...` from the contiguous // doc
  * block immediately preceding a function declaration. */
-static bool func_deprecated(const AegirCompile *c, const FunctionDecl *fn,
+static bool func_deprecated(const LoreCompile *c, const FunctionDecl *fn,
                             char *out, size_t cap) {
     const char *path = NULL;
     size_t line = 0;
@@ -352,7 +352,7 @@ static bool func_deprecated(const AegirCompile *c, const FunctionDecl *fn,
     if (fn == NULL || cap == 0) {
         return false;
     }
-    if (!aegir_compile_locate(c, fn->name_offset, &path, &line, &col,
+    if (!lore_compile_locate(c, fn->name_offset, &path, &line, &col,
                               &local)) {
         return false;
     }
@@ -424,7 +424,7 @@ static bool func_deprecated(const AegirCompile *c, const FunctionDecl *fn,
 static void lint_expr(LintCtx *x, Expr *e);
 static void lint_stmt(LintCtx *x, Stmt *st, bool control_body);
 
-static const char *expr_source_text(const AegirCompile *c, const Expr *e,
+static const char *expr_source_text(const LoreCompile *c, const Expr *e,
                                     char **out) {
     const char *path = NULL;
     size_t line = 0;
@@ -433,7 +433,7 @@ static const char *expr_source_text(const AegirCompile *c, const Expr *e,
     const SourceModule *mod = NULL;
     size_t i;
     *out = NULL;
-    if (!aegir_compile_locate(c, e->span.offset, &path, &line, &col,
+    if (!lore_compile_locate(c, e->span.offset, &path, &line, &col,
                               &local)) {
         return NULL;
     }
@@ -988,7 +988,7 @@ static int issue_cmp(const void *a, const void *b) {
     return strcmp(ia->code, ib->code);
 }
 
-bool aegir_lint_analyze(const AegirCompile *c, LintResult *out) {
+bool lore_lint_analyze(const LoreCompile *c, LintResult *out) {
     LintCtx x;
     size_t fi;
     size_t i;
@@ -1034,7 +1034,7 @@ bool aegir_lint_analyze(const AegirCompile *c, LintResult *out) {
         size_t line = 0;
         size_t col = 0;
         bool suppressed = false;
-        if (aegir_compile_locate(c, it->offset, &path, &line, &col, NULL) &&
+        if (lore_compile_locate(c, it->offset, &path, &line, &col, NULL) &&
             path != NULL && strcmp(path, c->map.mods[0].path) == 0) {
             suppressed = is_suppressed(&sl, it->code, line);
         }
@@ -1159,7 +1159,7 @@ static bool write_file_replace(const char *path, const uint8_t *data,
     return true;
 }
 
-static void render_issue_human(const AegirCompile *c, const LintIssue *it,
+static void render_issue_human(const LoreCompile *c, const LintIssue *it,
                                bool is_error) {
     const char *path = NULL;
     size_t line = 1;
@@ -1167,7 +1167,7 @@ static void render_issue_human(const AegirCompile *c, const LintIssue *it,
     size_t local = 0;
     const SourceModule *mod = NULL;
     size_t i;
-    if (!aegir_compile_locate(c, it->offset, &path, &line, &col, &local)) {
+    if (!lore_compile_locate(c, it->offset, &path, &line, &col, &local)) {
         path = "<unknown>";
     }
     fprintf(stderr, "%s:%zu:%zu: %s[%s]: %s\n", path, line, col,
@@ -1365,7 +1365,7 @@ int cmd_lint(int argc, char **argv) {
     size_t total = 0;
 
     static const char *const LINT_USAGE =
-        "usage: aegir lint <files...> [--json] [--fix] [--allow W####] "
+        "usage: lore lint <files...> [--json] [--fix] [--allow W####] "
         "[--deny W####]\n";
     for (; i < argc; i++) {
         const char *a = argv[i];
@@ -1379,12 +1379,12 @@ int cmd_lint(int argc, char **argv) {
         } else if (strcmp(a, "--deny") == 0 || strcmp(a, "--allow") == 0) {
             bool is_deny = strcmp(a, "--deny") == 0;
             if (i + 1 >= argc) {
-                fprintf(stderr, "aegir: error: missing argument for '%s'\n%s",
+                fprintf(stderr, "lore: error: missing argument for '%s'\n%s",
                         a, LINT_USAGE);
                 return 2;
             }
             if (!lint_known_code(argv[i + 1])) {
-                fprintf(stderr, "aegir: error: unknown lint code '%s'\n",
+                fprintf(stderr, "lore: error: unknown lint code '%s'\n",
                         argv[i + 1]);
                 return 2;
             }
@@ -1392,98 +1392,98 @@ int cmd_lint(int argc, char **argv) {
             else { if (nallow < 32) allow[nallow++] = argv[++i]; }
         } else if (strncmp(a, "--deny=", 7) == 0) {
             if (!lint_known_code(a + 7)) {
-                fprintf(stderr, "aegir: error: unknown lint code '%s'\n", a + 7);
+                fprintf(stderr, "lore: error: unknown lint code '%s'\n", a + 7);
                 return 2;
             }
             if (ndeny < 32) deny[ndeny++] = a + 7;
         } else if (strncmp(a, "--allow=", 8) == 0) {
             if (!lint_known_code(a + 8)) {
-                fprintf(stderr, "aegir: error: unknown lint code '%s'\n", a + 8);
+                fprintf(stderr, "lore: error: unknown lint code '%s'\n", a + 8);
                 return 2;
             }
             if (nallow < 32) allow[nallow++] = a + 8;
         } else if (a[0] == '-' && a[1] != '\0') {
-            fprintf(stderr, "aegir: error: unknown option '%s'\n", a);
+            fprintf(stderr, "lore: error: unknown option '%s'\n", a);
             return 2;
         } else {
             if (nfiles >= 256) {
-                fprintf(stderr, "aegir: error: too many files\n");
+                fprintf(stderr, "lore: error: too many files\n");
                 return 2;
             }
             files[nfiles++] = a;
         }
     }
     if (nfiles == 0) {
-        fprintf(stderr, "aegir: error: missing input file\n");
+        fprintf(stderr, "lore: error: missing input file\n");
         return 2;
     }
     if (json) {
         /* Preflight compile errors so --json always emits one diagnostics
          * object (never a partially written array). */
         for (i = 0; i < (int)nfiles; i++) {
-            AegirCompile c;
+            LoreCompile c;
             Diag diag;
             int err_no = 0;
             int lrc;
             memset(&diag, 0, sizeof(diag));
-            lrc = aegir_compile_load_path(files[i], &c, &diag, &err_no, true);
+            lrc = lore_compile_load_path(files[i], &c, &diag, &err_no, true);
             if (lrc == 2) {
-                fprintf(stderr, "aegir: error: cannot read '%s': %s\n",
+                fprintf(stderr, "lore: error: cannot read '%s': %s\n",
                         files[i], strerror(err_no));
-                aegir_compile_destroy(&c);
+                lore_compile_destroy(&c);
                 return 2;
             }
             if (lrc == 1) {
                 if (c.map.nmods > 0) {
-                    aegir_compile_render_diag(&c, files[i], &diag, true);
+                    lore_compile_render_diag(&c, files[i], &diag, true);
                 } else {
                     diag_render_json(files[i], &c.src, &diag);
                 }
-                aegir_compile_destroy(&c);
+                lore_compile_destroy(&c);
                 return 1;
             }
-            if (aegir_compile_check_library(&c, &diag) != 0) {
-                aegir_compile_render_diag(&c, files[i], &diag, true);
-                aegir_compile_destroy(&c);
+            if (lore_compile_check_library(&c, &diag) != 0) {
+                lore_compile_render_diag(&c, files[i], &diag, true);
+                lore_compile_destroy(&c);
                 return 1;
             }
-            aegir_compile_destroy(&c);
+            lore_compile_destroy(&c);
         }
         printf("{\"schema_version\":1,\"diagnostics\":[");
     }
     {
         bool first_diag = true;
         for (i = 0; i < (int)nfiles; i++) {
-            AegirCompile c;
+            LoreCompile c;
             Diag diag;
             int err_no = 0;
             int lrc;
             LintResult res;
             size_t k;
             memset(&diag, 0, sizeof(diag));
-            lrc = aegir_compile_load_path(files[i], &c, &diag, &err_no, true);
+            lrc = lore_compile_load_path(files[i], &c, &diag, &err_no, true);
             if (lrc == 2) {
-                fprintf(stderr, "aegir: error: cannot read '%s': %s\n",
+                fprintf(stderr, "lore: error: cannot read '%s': %s\n",
                         files[i], strerror(err_no));
                 rc = 2;
                 continue;
             }
             if (lrc == 1) {
-                aegir_compile_render_diag(&c, files[i], &diag, false);
-                aegir_compile_destroy(&c);
+                lore_compile_render_diag(&c, files[i], &diag, false);
+                lore_compile_destroy(&c);
                 rc = 1;
                 continue;
             }
-            if (aegir_compile_check_library(&c, &diag) != 0) {
-                aegir_compile_render_diag(&c, files[i], &diag, false);
-                aegir_compile_destroy(&c);
+            if (lore_compile_check_library(&c, &diag) != 0) {
+                lore_compile_render_diag(&c, files[i], &diag, false);
+                lore_compile_destroy(&c);
                 rc = 1;
                 continue;
             }
             lint_result_init(&res);
-            if (!aegir_lint_analyze(&c, &res)) {
+            if (!lore_lint_analyze(&c, &res)) {
                 free(res.items);
-                aegir_compile_destroy(&c);
+                lore_compile_destroy(&c);
                 rc = 1;
                 continue;
             }
@@ -1491,7 +1491,7 @@ int cmd_lint(int argc, char **argv) {
                 size_t fixed = 0;
                 (void)apply_fixes_file(files[i], &res, &fixed);
                 lint_result_destroy(&res);
-                aegir_compile_destroy(&c);
+                lore_compile_destroy(&c);
                 continue;
             }
             for (k = 0; k < res.count; k++) {
@@ -1512,7 +1512,7 @@ int cmd_lint(int argc, char **argv) {
                         size_t end_col;
                         const SourceModule *lmod = NULL;
                         size_t mi;
-                        (void)aegir_compile_locate(&c, it->offset, &path,
+                        (void)lore_compile_locate(&c, it->offset, &path,
                                                    &line, &col, &local);
                         if (!first_diag) {
                             printf(",");
@@ -1570,7 +1570,7 @@ int cmd_lint(int argc, char **argv) {
                 }
             }
             lint_result_destroy(&res);
-            aegir_compile_destroy(&c);
+            lore_compile_destroy(&c);
         }
     }
     if (json) {
@@ -1600,43 +1600,43 @@ static bool fix_rule_code(const char *name, const char **out_code) {
 }
 
 static int fix_preflight(const char *path, bool json) {
-    AegirCompile c;
+    LoreCompile c;
     Diag diag;
     int err_no = 0;
     int lrc;
     memset(&diag, 0, sizeof(diag));
-    lrc = aegir_compile_load_path(path, &c, &diag, &err_no, true);
+    lrc = lore_compile_load_path(path, &c, &diag, &err_no, true);
     if (lrc == 2) {
-        fprintf(stderr, "aegir: error: cannot read '%s': %s\n", path,
+        fprintf(stderr, "lore: error: cannot read '%s': %s\n", path,
                 strerror(err_no));
-        aegir_compile_destroy(&c);
+        lore_compile_destroy(&c);
         return 2;
     }
     if (lrc == 1) {
         if (json) {
             if (c.map.nmods > 0) {
-                aegir_compile_render_diag(&c, path, &diag, true);
+                lore_compile_render_diag(&c, path, &diag, true);
             } else {
                 diag_render_json(path, &c.src, &diag);
             }
         } else {
-            aegir_compile_render_diag(&c, path, &diag, false);
+            lore_compile_render_diag(&c, path, &diag, false);
         }
-        aegir_compile_destroy(&c);
+        lore_compile_destroy(&c);
         return 1;
     }
-    if (aegir_compile_check_library(&c, &diag) != 0) {
-        aegir_compile_render_diag(&c, path, &diag, json);
-        aegir_compile_destroy(&c);
+    if (lore_compile_check_library(&c, &diag) != 0) {
+        lore_compile_render_diag(&c, path, &diag, json);
+        lore_compile_destroy(&c);
         return 1;
     }
-    aegir_compile_destroy(&c);
+    lore_compile_destroy(&c);
     return 0;
 }
 
 int cmd_fix(int argc, char **argv) {
     static const char *const FIX_USAGE =
-        "usage: aegir fix [files...] [--rule <name>] [--check] [--json] "
+        "usage: lore fix [files...] [--rule <name>] [--check] [--json] "
         "[--write]\n"
         "rules: deprecated-item, redundant-cast, unreachable-statement\n";
     const char *files[256];
@@ -1673,14 +1673,14 @@ int cmd_fix(int argc, char **argv) {
                 name = a + 7;
             } else {
                 if (i + 1 >= argc) {
-                    fprintf(stderr, "aegir: error: missing argument for "
+                    fprintf(stderr, "lore: error: missing argument for "
                                     "'--rule'\n%s", FIX_USAGE);
                     return 2;
                 }
                 name = argv[++i];
             }
             if (!fix_rule_code(name, &code)) {
-                fprintf(stderr, "aegir: error: unknown fix rule '%s'\n%s",
+                fprintf(stderr, "lore: error: unknown fix rule '%s'\n%s",
                         name, FIX_USAGE);
                 return 2;
             }
@@ -1688,23 +1688,23 @@ int cmd_fix(int argc, char **argv) {
                 rule_codes[nrules++] = code;
             }
         } else if (a[0] == '-' && a[1] != '\0') {
-            fprintf(stderr, "aegir: error: unknown option '%s'\n%s", a,
+            fprintf(stderr, "lore: error: unknown option '%s'\n%s", a,
                     FIX_USAGE);
             return 2;
         } else {
             if (nfiles >= sizeof(files) / sizeof(files[0])) {
-                fprintf(stderr, "aegir: error: too many files\n");
+                fprintf(stderr, "lore: error: too many files\n");
                 return 2;
             }
             files[nfiles++] = a;
         }
     }
     if (nfiles == 0) {
-        fprintf(stderr, "aegir: error: missing input file\n%s", FIX_USAGE);
+        fprintf(stderr, "lore: error: missing input file\n%s", FIX_USAGE);
         return 2;
     }
     if (check && write_flag) {
-        fprintf(stderr, "aegir: error: --check cannot be combined with --write\n%s",
+        fprintf(stderr, "lore: error: --check cannot be combined with --write\n%s",
                 FIX_USAGE);
         return 2;
     }
@@ -1722,11 +1722,11 @@ int cmd_fix(int argc, char **argv) {
         free(changed_arr);
         free(ok_arr);
         free(fixed_arr);
-        fprintf(stderr, "aegir: error: out of memory\n");
+        fprintf(stderr, "lore: error: out of memory\n");
         return 2;
     }
     for (i = 0; i < (int)nfiles; i++) {
-        AegirCompile c;
+        LoreCompile c;
         Diag diag;
         int err_no = 0;
         int lrc;
@@ -1735,14 +1735,14 @@ int cmd_fix(int argc, char **argv) {
         bool changed = false;
         bool ok = true;
         memset(&diag, 0, sizeof(diag));
-        lrc = aegir_compile_load_path(files[i], &c, &diag, &err_no, true);
+        lrc = lore_compile_load_path(files[i], &c, &diag, &err_no, true);
         if (lrc != 0) {
             ok = false;
-        } else if (aegir_compile_check_library(&c, &diag) != 0) {
+        } else if (lore_compile_check_library(&c, &diag) != 0) {
             ok = false;
         } else {
             lint_result_init(&res);
-            if (!aegir_lint_analyze(&c, &res)) {
+            if (!lore_lint_analyze(&c, &res)) {
                 lint_result_destroy(&res);
                 ok = false;
             } else {
@@ -1751,7 +1751,7 @@ int cmd_fix(int argc, char **argv) {
                 lint_result_destroy(&res);
             }
         }
-        aegir_compile_destroy(&c);
+        lore_compile_destroy(&c);
         changed_arr[i] = changed;
         ok_arr[i] = ok;
         fixed_arr[i] = fixed;
@@ -1777,7 +1777,7 @@ int cmd_fix(int argc, char **argv) {
     } else {
         for (i = 0; i < (int)nfiles; i++) {
             if (!ok_arr[i]) {
-                fprintf(stderr, "aegir: error: cannot fix '%s'\n", files[i]);
+                fprintf(stderr, "lore: error: cannot fix '%s'\n", files[i]);
             } else if (changed_arr[i]) {
                 if (check) {
                     printf("would fix %s (%zu replacement(s))\n", files[i],

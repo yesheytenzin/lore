@@ -1,4 +1,4 @@
-# Aegir optimizer and verified check elision
+# Lore optimizer and verified check elision
 
 The normative rules for the optimizer are in
 [`spec/runtime.md` §12.3](../../spec/runtime.md). This page records the
@@ -123,7 +123,7 @@ module:
 7. **Final verification:** `bc_verify` on the optimized module.
 
 `opt_level <= 0` is a no-op after front-end verification in the driver.
-`-O1`/`-O2` run the pipeline; `-O2` is the default for `aegir build` and
+`-O1`/`-O2` run the pipeline; `-O2` is the default for `lore build` and
 `--release`. `-O3` runs the same verified front-end passes and only raises the
 host C compiler flag to `-O3`.
 
@@ -131,7 +131,7 @@ host C compiler flag to `-O3`.
 
 Typed bytecode v9 remains the encoded executable artifact; the CFG/SSA layer
 is a deterministic, verifier-checked analysis view constructed from verified
-bytecode and consumed by the optimizer and `aegir build --emit=cfg`:
+bytecode and consumed by the optimizer and `lore build --emit=cfg`:
 
 * `IrCfg` partitions the instruction range into basic blocks with explicit
   fallthrough/jump/branch edges, inverse sorted predecessor lists, reachability
@@ -156,7 +156,7 @@ bytecode and consumed by the optimizer and `aegir build --emit=cfg`:
   local-block cells, 65,536 instructions, and no incoming edge to the entry
   block); larger functions get `ssa.available = false` with all checks
   retained. CFG construction remains available for any verified function.
-* `aegir build --emit=cfg` prints the verified deterministic CFG/SSA dump
+* `lore build --emit=cfg` prints the verified deterministic CFG/SSA dump
   (including per-function blocks, dom/rpo/loops, edge kinds, phis,
   def/use/const/copy annotations, and entry versions) without invoking `cc` or
   the cache; goldens live under `tests/golden/cfg/`.
@@ -260,11 +260,11 @@ arrays, and generic reference storage for source-declared references and
 inlining temporaries; sema enforces the lexical-origin/lifetime rules of
 §07.2 (`E0408`/`E0402`/`E0404`).
 
-`aegir build --emit=proof` exposes the verified elisions as a deterministic,
-content-hashed JSON certificate (`src/ir/proof.c`). `aegir build --check-proof <path>`
+`lore build --emit=proof` exposes the verified elisions as a deterministic,
+content-hashed JSON certificate (`src/ir/proof.c`). `lore build --check-proof <path>`
 independently validates a certificate against the re-verified module and
-`bc_analyze_checks`, and `aegir build --emit=proof-lean` emits a deterministic
-Lean 4 module (`Aegir.Generated.ProofCert`) with decidable `rfl` summary
+`bc_analyze_checks`, and `lore build --emit=proof-lean` emits a deterministic
+Lean 4 module (`Lore.Generated.ProofCert`) with decidable `rfl` summary
 theorems. After the final `bc_verify`,
 the emitter re-runs `bc_analyze_checks` for each function and refuses to emit
 if any elided `*_NC`/`BC_OPF_NOCHECK` instruction lacks its required proof bit.
@@ -286,7 +286,7 @@ classifies every final-module check site per function as elided
 (checked overflow/division/bounds), giving `overflow`, `div`, and `bounds`
 pairs of `_elided`/`_retained` counts.
 
-`aegir build -v` prints deterministic `optimizer: total ...` and per-function
+`lore build -v` prints deterministic `optimizer: total ...` and per-function
 `optimizer: fn=<name> ...` lines to stderr with those check counts and SSA
 `const_propagated`/`dead_stores` counters. With
 `-v --json`, native builds emit one deterministic optimizer-statistics JSON
@@ -327,13 +327,13 @@ compiled by the host C compiler. Recent lowering improvements:
   a whole union aggregate temporary. Local-array and struct-reference array
   field element reads (`LOAD`/`DEREF_LOAD`+`FIELD_GET`+simple `LOAD`/`PUSH_I64`
   or integer `CAST` index+`ARRAY_GET`/`ARRAY_GET_NC`) likewise lower to a
-  direct `ag_lN.d[ag_i]` / `((ag_ty_N *)ptr)->fM.d[ag_i]` expression. These
+  direct `lore_lN.d[lore_i]` / `((lore_ty_N *)ptr)->fM.d[lore_i]` expression. These
   fusions preserve stack semantics, bounds-check opcodes, source `#line` for
   the array/trap instruction, and deterministic C; fusions are disabled under
   `--trap-frames` to keep exact source-location tracking simple. Non-fused
   aggregate/array values still copy by value as before.
 * **Typed slot wrappers and branch-sentinels:** scalar `slot_load`/`slot_store`
-  accesses use typed `ag_slot_*` wrappers with distinct NULL (`R0000`) and
+  accesses use typed `lore_slot_*` wrappers with distinct NULL (`R0000`) and
   bounds (`R0010`) trap paths; `slot_get_opt` selects a static empty-buffer
   sentinel branchlessly so read-loop field loads hoist, and `vec_get_or`/
   `vec_at_copy` provide Option-free safe Copy reads over the same checks.
@@ -381,15 +381,15 @@ compiled by the host C compiler. Recent lowering improvements:
   CFG/SSA field rejection, deterministic CFG/SSA dumps, loop widening/modulo-
   range proofs, wide-loop overflow trap preservation, fused array-access
   emission, deterministic IR/C output, and VM execution results.
-* Golden IR/C/CFG snapshots include `tests/golden/inputs/optimizer_checks.agr` at
+* Golden IR/C/CFG snapshots include `tests/golden/inputs/optimizer_checks.lore` at
   `-O2`, `-O2 --no-check-elision`, and `-O0` (inlining + proof flags +
-  `array_get_nc` vs unoptimized), `tests/golden/inputs/cfg_ssa.agr` at `-O0`
-  and `-O2` under `tests/golden/cfg/`, `aggregate_array_access.agr` for fused
+  `array_get_nc` vs unoptimized), `tests/golden/inputs/cfg_ssa.lore` at `-O0`
+  and `-O2` under `tests/golden/cfg/`, `aggregate_array_access.lore` for fused
   struct-array element access, and the existing hello and `-O0` arithmetic
-  snapshots. Optimizer conformance fixtures include `divmod_ranges.agr`,
-  `array_field_access.agr`, `vec_slot_ref.agr`, and `trap_loop_overflow.agr`.
+  snapshots. Optimizer conformance fixtures include `divmod_ranges.lore`,
+  `array_field_access.lore`, `vec_slot_ref.lore`, and `trap_loop_overflow.lore`.
 * `tests/optimizer/run-optimizer-tests.sh` (`make optimizer-test`) runs every
-  `tests/conformance/optimizer/*.agr` fixture through VM, reference
+  `tests/conformance/optimizer/*.lore` fixture through VM, reference
   interpreter, native `-O0`, `-O2`, `-O2 --no-check-elision`, and
   `-O2 --trap-frames`, enforcing identical stdout/exit status and full
   trap-frame stderr parity (with the exact trap first line preserved by fast
@@ -398,7 +398,7 @@ compiled by the host C compiler. Recent lowering improvements:
 * The full conformance and 10-seed property suites cover trap behavior and
   randomized programs across all three engines.
 * Exception frame tracking is per throwing-capable function in the C, LLVM,
-  and direct native backends; `tests/conformance/errors/throw_frame_scope.agr`
+  and direct native backends; `tests/conformance/errors/throw_frame_scope.lore`
   plus the C/LLVM emitted-code assertions in `tests/tools/run_tool_tests.sh`
   check that a non-throwing helper in a module with `throw` emits no frame
   enter/location updates while throwing functions and their transitive callers

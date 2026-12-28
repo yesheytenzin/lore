@@ -6,12 +6,12 @@
 
 #include "common/util.h"
 
-#define AEGIR_MAX_BLOCK_DEPTH 256u
-#define AEGIR_MAX_STMT_DEPTH 256u
-#define AEGIR_MAX_EXPR_DEPTH 256u
-#define AEGIR_MAX_STRUCT_FIELDS 16u
-#define AEGIR_MAX_ENUM_VARIANTS 64u
-#define AEGIR_MAX_VARIANT_PAYLOAD 16u
+#define LORE_MAX_BLOCK_DEPTH 256u
+#define LORE_MAX_STMT_DEPTH 256u
+#define LORE_MAX_EXPR_DEPTH 256u
+#define LORE_MAX_STRUCT_FIELDS 16u
+#define LORE_MAX_ENUM_VARIANTS 64u
+#define LORE_MAX_VARIANT_PAYLOAD 16u
 
 typedef struct Parser {
     const SourceFile *src;
@@ -390,7 +390,7 @@ static bool parse_type_args(Parser *p, TypeRef **out_args, size_t *out_n,
                             size_t depth) {
     TypeRefVec args = {NULL, 0, 0};
     const Token *lb = peek(p);
-    if (depth > AEGIR_MAX_EXPR_DEPTH) {
+    if (depth > LORE_MAX_EXPR_DEPTH) {
         fail(p, E0205, lb->span.offset, "type nesting limit exceeded");
         return false;
     }
@@ -431,7 +431,7 @@ static bool parse_type_args(Parser *p, TypeRef **out_args, size_t *out_n,
 static bool parse_type_at(Parser *p, TypeRef *out, size_t depth) {
     const Token *t = peek(p);
     TypeRef tr = type_ref_invalid();
-    if (depth > AEGIR_MAX_EXPR_DEPTH) {
+    if (depth > LORE_MAX_EXPR_DEPTH) {
         fail(p, E0205, t->span.offset, "type nesting limit exceeded");
         return false;
     }
@@ -455,7 +455,7 @@ static bool parse_type_at(Parser *p, TypeRef *out, size_t depth) {
         if (t->kind == TK_LBRACKET) {
             TypeRef elem;
             advance(p);
-            if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+            if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
                 fail(p, E0205, t->span.offset, "type nesting limit exceeded");
                 return false;
             }
@@ -595,7 +595,7 @@ static bool parse_type_at(Parser *p, TypeRef *out, size_t depth) {
                 }
                 advance(p);
                 if (num->int_value == 0 ||
-                    num->int_value > AEGIR_MAX_ARRAY_LEN) {
+                    num->int_value > LORE_MAX_ARRAY_LEN) {
                     return fail(p, E0343, lb->span.offset,
                                 "array length must be 1..65536");
                 }
@@ -615,7 +615,7 @@ static bool parse_type_at(Parser *p, TypeRef *out, size_t depth) {
             }
             advance(p);
             if (num->int_value == 0 ||
-                num->int_value > AEGIR_MAX_ARRAY_LEN) {
+                num->int_value > LORE_MAX_ARRAY_LEN) {
                 return fail(p, E0343, lb->span.offset,
                             "array length must be 1..65536");
             }
@@ -860,7 +860,7 @@ static Expr *parse_primary(Parser *p, size_t depth) {
         const Token *lb = advance(p);
         PtrVec items = {NULL, 0, 0};
         const Token *rb;
-        if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+        if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
             fail(p, E0205, lb->span.offset, "expression nesting limit exceeded");
             return NULL;
         }
@@ -975,7 +975,7 @@ static Expr *parse_primary(Parser *p, size_t depth) {
                 return NULL;
             }
             advance(p);
-            if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+            if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
                 fail(p, E0205, peek(p)->span.offset,
                      "expression nesting limit exceeded");
                 return NULL;
@@ -1030,7 +1030,7 @@ static Expr *parse_primary(Parser *p, size_t depth) {
             Expr **args = NULL;
             size_t nargs = 0;
             const Token *rp = NULL;
-            if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+            if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
                 fail(p, E0205, peek(p)->span.offset,
                      "expression nesting limit exceeded");
                 return NULL;
@@ -1063,7 +1063,7 @@ static Expr *parse_primary(Parser *p, size_t depth) {
             end_off = var_tok->span.offset + var_tok->span.len;
             if (peek(p)->kind == TK_LPAREN) {
                 const Token *rp = NULL;
-                if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+                if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
                     fail(p, E0205, peek(p)->span.offset,
                          "expression nesting limit exceeded");
                     return NULL;
@@ -1089,7 +1089,7 @@ static Expr *parse_primary(Parser *p, size_t depth) {
         if (peek(p)->kind == TK_LBRACE) {
             const Token *lb = peek(p);
             FieldVec fields = {NULL, 0, 0};
-            if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+            if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
                 fail(p, E0205, lb->span.offset,
                      "expression nesting limit exceeded");
                 return NULL;
@@ -1181,7 +1181,7 @@ static Expr *parse_primary(Parser *p, size_t depth) {
             fail(p, E0202, peek(p)->span.offset, "expected '('");
             return NULL;
         }
-        if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+        if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
             fail(p, E0205, kw->span.offset, "expression nesting limit exceeded");
             return NULL;
         }
@@ -1203,7 +1203,7 @@ static Expr *parse_primary(Parser *p, size_t depth) {
     case TK_KW_FN: {
         const Token *kw = advance(p);
         Param *params_buf = (Param *)arena_alloc(
-            p->arena, AEGIR_MAX_PARAMS * sizeof(Param));
+            p->arena, LORE_MAX_PARAMS * sizeof(Param));
         size_t nparams = 0;
         TypeRef ret;
         Stmt *body;
@@ -1220,7 +1220,7 @@ static Expr *parse_primary(Parser *p, size_t depth) {
                     fail(p, E0202, pt->span.offset, "expected parameter type");
                     return NULL;
                 }
-                if (nparams == AEGIR_MAX_PARAMS) {
+                if (nparams == LORE_MAX_PARAMS) {
                     fail(p, E0205, pt->span.offset,
                          "too many parameters (max 255)");
                     return NULL;
@@ -1268,7 +1268,7 @@ static Expr *parse_primary(Parser *p, size_t depth) {
         if (!parse_type(p, &ret)) {
             return NULL;
         }
-        if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+        if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
             fail(p, E0205, kw->span.offset, "expression nesting limit exceeded");
             return NULL;
         }
@@ -1293,7 +1293,7 @@ static Expr *parse_primary(Parser *p, size_t depth) {
     case TK_LPAREN: {
         Expr *inner;
         const Token *rp;
-        if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+        if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
             fail(p, E0205, t->span.offset, "expression nesting limit exceeded");
             return NULL;
         }
@@ -1390,7 +1390,7 @@ static Expr *parse_postfix(Parser *p, size_t depth) {
                     fail(p, E0202, peek(p)->span.offset, "expected '('");
                     return NULL;
                 }
-                if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+                if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
                     fail(p, E0205, peek(p)->span.offset,
                          "expression nesting limit exceeded");
                     return NULL;
@@ -1424,7 +1424,7 @@ static Expr *parse_postfix(Parser *p, size_t depth) {
             Expr *idx_expr;
             const Token *rb;
             Expr *ix;
-            if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+            if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
                 fail(p, E0205, lb->span.offset,
                      "expression nesting limit exceeded");
                 return NULL;
@@ -1440,7 +1440,7 @@ static Expr *parse_postfix(Parser *p, size_t depth) {
                 const Token *dd = advance(p);
                 Expr *hi_expr = NULL;
                 if (peek(p)->kind != TK_RBRACKET) {
-                    if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+                    if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
                         fail(p, E0205, dd->span.offset,
                              "expression nesting limit exceeded");
                         return NULL;
@@ -1493,7 +1493,7 @@ static Expr *parse_unary(Parser *p, size_t depth) {
         Expr *operand;
         Expr *e;
         bool borrow_mut = false;
-        if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+        if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
             fail(p, E0205, t->span.offset, "expression nesting limit exceeded");
             return NULL;
         }
@@ -1910,7 +1910,7 @@ static Stmt *parse_block(Parser *p, size_t block_depth, size_t item_depth) {
         fail(p, E0202, open->span.offset, "expected '{'");
         return NULL;
     }
-    if (block_depth > AEGIR_MAX_BLOCK_DEPTH) {
+    if (block_depth > LORE_MAX_BLOCK_DEPTH) {
         fail(p, E0205, open->span.offset, "block nesting limit exceeded");
         return NULL;
     }
@@ -2540,7 +2540,7 @@ static Expr *parse_match_expr(Parser *p, size_t depth) {
     ArmVec arms = {NULL, 0, 0};
     const Token *rb = NULL;
     Expr *e;
-    if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+    if (depth + 1 > LORE_MAX_EXPR_DEPTH) {
         fail(p, E0205, kw->span.offset, "expression nesting limit exceeded");
         return NULL;
     }
@@ -2654,7 +2654,7 @@ static bool parse_bound_list(Parser *p, TraitBoundRef **out_bounds,
 
 static bool parse_generic_param_decl(Parser *p, GenericParamDecl **out_params,
                                      size_t *out_n) {
-    GenericParamDecl params[AEGIR_MAX_GENERIC_PARAMS];
+    GenericParamDecl params[LORE_MAX_GENERIC_PARAMS];
     size_t n = 0;
     *out_params = NULL;
     *out_n = 0;
@@ -2673,7 +2673,7 @@ static bool parse_generic_param_decl(Parser *p, GenericParamDecl **out_params,
             fail(p, E0202, t->span.offset, "expected type parameter name");
             return false;
         }
-        if (n == AEGIR_MAX_GENERIC_PARAMS) {
+        if (n == LORE_MAX_GENERIC_PARAMS) {
             fail(p, E0205, t->span.offset, "too many type parameters (max 8)");
             return false;
         }
@@ -2709,7 +2709,7 @@ static bool parse_generic_param_decl(Parser *p, GenericParamDecl **out_params,
                          "expected '_' kind hole");
                     return false;
                 }
-                if (arity == AEGIR_MAX_GENERIC_PARAMS) {
+                if (arity == LORE_MAX_GENERIC_PARAMS) {
                     fail(p, E0205, hole->span.offset,
                          "too many kind holes (max 8)");
                     return false;
@@ -3051,7 +3051,7 @@ static Stmt *parse_select(Parser *p, size_t depth) {
 static Stmt *parse_statement(Parser *p, size_t depth) {
     const Token *t = peek(p);
     Stmt *s;
-    if (depth > AEGIR_MAX_STMT_DEPTH) {
+    if (depth > LORE_MAX_STMT_DEPTH) {
         fail(p, E0205, t->span.offset, "statement nesting limit exceeded");
         return NULL;
     }
@@ -3165,7 +3165,7 @@ static FunctionDecl *parse_function(Parser *p) {
     TypeRef ret;
     const Token *name_tok;
     const Token *t;
-    Param params_buf[AEGIR_MAX_PARAMS];
+    Param params_buf[LORE_MAX_PARAMS];
     size_t nparams = 0;
     FunctionDecl *fn;
     Stmt *body;
@@ -3201,7 +3201,7 @@ static FunctionDecl *parse_function(Parser *p) {
                 fail(p, E0202, pt->span.offset, "expected parameter type");
                 return NULL;
             }
-            if (nparams == AEGIR_MAX_PARAMS) {
+            if (nparams == LORE_MAX_PARAMS) {
                 fail(p, E0205, pt->span.offset, "too many parameters (max 255)");
                 return NULL;
             }
@@ -3320,7 +3320,7 @@ static FunctionDecl *parse_extern(Parser *p) {
     TypeRef ret;
     const Token *name_tok;
     const Token *t;
-    Param params_buf[AEGIR_MAX_PARAMS];
+    Param params_buf[LORE_MAX_PARAMS];
     size_t nparams = 0;
     FunctionDecl *fn;
 
@@ -3356,7 +3356,7 @@ static FunctionDecl *parse_extern(Parser *p) {
                 fail(p, E0202, pt->span.offset, "expected parameter type");
                 return NULL;
             }
-            if (nparams == AEGIR_MAX_PARAMS) {
+            if (nparams == LORE_MAX_PARAMS) {
                 fail(p, E0205, pt->span.offset, "too many parameters (max 255)");
                 return NULL;
             }
@@ -3639,7 +3639,7 @@ static StructDecl *parse_struct(Parser *p) {
             fail(p, E0202, t->span.offset, "expected '}'");
             return NULL;
         }
-        if (fields.len == AEGIR_MAX_STRUCT_FIELDS) {
+        if (fields.len == LORE_MAX_STRUCT_FIELDS) {
             fail(p, E0205, t->span.offset, "too many struct fields (max 16)");
             return NULL;
         }
@@ -3717,7 +3717,7 @@ static EnumDecl *parse_enum(Parser *p) {
             fail(p, E0201, t->span.offset, "expected variant name");
             return NULL;
         }
-        if (variants.len == AEGIR_MAX_ENUM_VARIANTS) {
+        if (variants.len == LORE_MAX_ENUM_VARIANTS) {
             fail(p, E0205, t->span.offset, "too many enum variants (max 64)");
             return NULL;
         }
@@ -3735,7 +3735,7 @@ static EnumDecl *parse_enum(Parser *p) {
             while (true) {
                 TypeRef tr;
                 const Token *pt = peek(p);
-                if (payload.len == AEGIR_MAX_VARIANT_PAYLOAD) {
+                if (payload.len == LORE_MAX_VARIANT_PAYLOAD) {
                     fail(p, E0205, pt->span.offset,
                          "too many payload types (max 16)");
                     return NULL;
@@ -3965,7 +3965,7 @@ static bool parse_import(Parser *p, Program *prog) {
         return false;
     }
     while (true) {
-        if (imp.nparts == AEGIR_MAX_GENERIC_PARAMS) {
+        if (imp.nparts == LORE_MAX_GENERIC_PARAMS) {
             fail(p, E0205, t->span.offset, "import path too deep");
             return false;
         }
@@ -4031,7 +4031,7 @@ static TraitDecl *parse_trait(Parser *p) {
     size_t ntparams = 0;
     TraitBoundRef *supertraits = NULL;
     size_t nsupertraits = 0;
-    AssocTypeDecl assoc[AEGIR_MAX_GENERIC_PARAMS * 2u];
+    AssocTypeDecl assoc[LORE_MAX_GENERIC_PARAMS * 2u];
     size_t nassoc = 0;
     PtrVec methods = {NULL, 0, 0};
     const Token *rb;

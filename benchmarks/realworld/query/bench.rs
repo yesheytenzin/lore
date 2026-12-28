@@ -1,4 +1,4 @@
-// SQL-like query engine over an in-memory shop database. See bench.agr.
+// SQL-like query engine over an in-memory shop database. See bench.lore.
 use std::ops::Range;
 
 #[derive(PartialEq, Clone, Copy)]

@@ -26,10 +26,10 @@ echo "ci-local: spec-check"
 make spec-check
 
 echo "ci-local: fmt --check and lint corpus"
-for f in $(find stdlib examples bootstrap -name '*.agr' | LC_ALL=C sort); do
-    build/release/aegir fmt --check "$f" >/dev/null
+for f in $(find stdlib examples bootstrap -name '*.lore' | LC_ALL=C sort); do
+    build/release/lore fmt --check "$f" >/dev/null
 done
-scripts/check-lint.sh build/release/aegir
+scripts/check-lint.sh build/release/lore
 
 echo "ci-local: docs test, tool/package/cache tests, LSP tests"
 make CONFIG=release docs-test

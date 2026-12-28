@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a random Aegir program for comparing the execution paths.
+"""Generate a random Lore program for comparing the execution paths.
 
 Usage: gen_program.py <seed> [output]
 

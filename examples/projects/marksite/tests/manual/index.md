@@ -1,7 +1,7 @@
 ---
 title: Welcome <home>
 ---
-# Welcome to *Aegir*
+# Welcome to *Lore*
 
 A paragraph with **bold**, *italic*, ***both***, _under_, ~~gone~~ and `code <b>`.
 A second line.  
@@ -10,7 +10,7 @@ After a hard break, a snake_case_name, 2 * 3 * 4 and \*escaped\*.
 Read the [guide](guide.md), its [**setup** part](guide.md#set-up "Setup \"now\""),
 or <https://example.org/?a=1&b=2>. Mail [me](mailto:me@example.org).
 
-![Logo of `aegir`](https://example.org/logo.png)
+![Logo of `lore`](https://example.org/logo.png)
 
 - one
 - two

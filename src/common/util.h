@@ -1,21 +1,21 @@
-#ifndef AEGIR_COMMON_UTIL_H
-#define AEGIR_COMMON_UTIL_H
+#ifndef LORE_COMMON_UTIL_H
+#define LORE_COMMON_UTIL_H
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #if defined(__GNUC__) || defined(__clang__)
-#define AEGIR_PRINTF_FMT(fmt_idx, arg_idx) \
+#define LORE_PRINTF_FMT(fmt_idx, arg_idx) \
     __attribute__((format(printf, fmt_idx, arg_idx)))
-#define AEGIR_NORETURN __attribute__((noreturn))
-#define AEGIR_THREAD_LOCAL __thread
-#define AEGIR_ALIGNOF(type) __alignof__(type)
+#define LORE_NORETURN __attribute__((noreturn))
+#define LORE_THREAD_LOCAL __thread
+#define LORE_ALIGNOF(type) __alignof__(type)
 #else
-#define AEGIR_PRINTF_FMT(fmt_idx, arg_idx)
-#define AEGIR_NORETURN _Noreturn
-#define AEGIR_THREAD_LOCAL _Thread_local
-#define AEGIR_ALIGNOF(type) _Alignof(type)
+#define LORE_PRINTF_FMT(fmt_idx, arg_idx)
+#define LORE_NORETURN _Noreturn
+#define LORE_THREAD_LOCAL _Thread_local
+#define LORE_ALIGNOF(type) _Alignof(type)
 #endif
 
 /* Checked size arithmetic. */

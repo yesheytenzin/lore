@@ -1,14 +1,14 @@
 # 0001: Ownership, Lifetimes, and `Drop`
 
 - **Status:** Accepted
-- **Author(s):** Aegir maintainers (production-track RFC set)
+- **Author(s):** Lore maintainers (production-track RFC set)
 - **Date:** 2026-12-21
 - **Feature matrix row:** `memory.value_categories`, `memory.moves`, `memory.branches_loops`, `memory.borrows`, `memory.reference_mutation`, `memory.reference_locals`, `memory.reference_returns`, `memory.reference_storage`, `memory.drop_raii`, `memory.field_move`, `memory.no_gc_cost_model`
 - **Affects:** types / semantics / memory model / stdlib / internals
 
 ## Summary
 
-Aegir's memory model is value semantics with explicit moves, deterministic
+Lore's memory model is value semantics with explicit moves, deterministic
 `drop` destructors (RAII), non-escaping lexical reference views, and reference
 storage in struct fields, enum payloads, fixed reference arrays, and generic
 aggregates under conservative lexical-origin/lifetime rules. There is no
@@ -23,7 +23,7 @@ allocator/arena interfaces, and optional `Rc`/`Arc`/`Gc` library types.
 
 ## Motivation
 
-Production Aegir code needs predictable destruction, no use-after-free or
+Production Lore code needs predictable destruction, no use-after-free or
 use-after-move in safe code, and a cost model with no hidden allocation or
 copying, without adopting a tracing collector or a second ownership
 mechanism. The current implementation already enforces value/move rules
@@ -41,7 +41,7 @@ returning, or discarding them transfers ownership; using the source afterward
 is `E0401`. Scalars, `str`, fixed arrays of Copy scalars, concurrency handles,
 and references are Copy views/values, with the reference restrictions below.
 
-```agr
+```lore
 struct File {
     i32 id;
 }
@@ -77,7 +77,7 @@ reference parameter. Returning a borrow of a local, returning a local-origin
 reference, or initializing a reference local from an unprovable expression is
 `E0408`.
 
-```agr
+```lore
 &i32 forward(&i32 p) {
     &i32 r = p;
     return r;
@@ -199,7 +199,7 @@ the grammar productions are in [`grammar/grammar.ebnf`](../../grammar/grammar.eb
    Moves, borrows, field reads, and destruction are O(1) ownership operations
    plus any destructor body; there is no allocation, boxing, reference
    counting, or tracing GC. `stdlib/sync`'s `MutexGuard`
-   ([`stdlib/sync.agr`](../../stdlib/sync.agr)) is the accepted RAII example.
+   ([`stdlib/sync.lore`](../../stdlib/sync.lore)) is the accepted RAII example.
    VM, Python reference interpreter, and native execution have parity for all
    of these rules.
 
@@ -237,11 +237,11 @@ borrowed content (`E0407`), no escaping/dangling reference (`E0408`), and
 exactly-once destruction for live drop-managed values (including move,
 reassignment, `return`, `break`, `continue`, `?`, and `ensures` ordering).
 
-* Conformance: `tests/conformance/memory/moves.agr`, `borrows.agr`,
-  `ref_locals.agr`, `ref_returns.agr`, `drop_raii.agr`,
-  `field_move.agr`, `ensures_before_drop_fallthrough.agr`,
-  `ensures_before_drop_nested_return.agr`, `ensures_pass_fallthrough_drop.agr`,
-  and `tests/conformance/concurrency/guard_sync.agr`.
+* Conformance: `tests/conformance/memory/moves.lore`, `borrows.lore`,
+  `ref_locals.lore`, `ref_returns.lore`, `drop_raii.lore`,
+  `field_move.lore`, `ensures_before_drop_fallthrough.lore`,
+  `ensures_before_drop_nested_return.lore`, `ensures_pass_fallthrough_drop.lore`,
+  and `tests/conformance/concurrency/guard_sync.lore`.
 * Negative diagnostics: `tests/conformance/diagnostics/e0401_*`, `e0402_*`,
   `e0403_*`, `e0404_*`, `e0405_*`, `e0406_*`, `e0407_*`, `e0408_*`, and
   `e0349_*` fixtures (each listed in `spec/features.toml` rows).

@@ -1,5 +1,5 @@
-#ifndef AEGIR_TOOLS_PKG_ARCHIVE_H
-#define AEGIR_TOOLS_PKG_ARCHIVE_H
+#ifndef LORE_TOOLS_PKG_ARCHIVE_H
+#define LORE_TOOLS_PKG_ARCHIVE_H
 
 #include <stdbool.h>
 #include <stddef.h>

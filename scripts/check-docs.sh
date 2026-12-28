@@ -31,10 +31,10 @@ required = [
     'tests/platform/run_platform_tests.sh', 'tests/release/run_release_tests.sh',
     'CODE_OF_CONDUCT.md', '.github/PULL_REQUEST_TEMPLATE.md',
     '.github/ISSUE_TEMPLATE/bug_report.md', '.github/ISSUE_TEMPLATE/feature_request.md',
-    'bootstrap/main.agr', 'bootstrap/stage0/VERSION', 'bootstrap/stage0/SOURCES.sha256',
+    'bootstrap/main.lore', 'bootstrap/stage0/VERSION', 'bootstrap/stage0/SOURCES.sha256',
     'tests/compat/run_compat_tests.sh', 'tests/bootstrap/run_selfhost_tests.sh',
     'tests/agent/run_agent_tests.py', 'tests/onboarding/run_onboarding_test.sh',
-    'examples/tour/m3_tour.agr', 'examples/README.md',
+    'examples/tour/m3_tour.lore', 'examples/README.md',
     'grammar/tree-sitter/grammar.js', 'editors/README.md',
 ]
 missing = [p for p in required if not (root / p).is_file()]

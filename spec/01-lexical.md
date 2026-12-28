@@ -1,4 +1,4 @@
-# Aegir M3 — Lexical Structure
+# Lore M3 — Lexical Structure
 
 This section is normative. Tokens, positions, limits, and lexical error
 conditions are defined here. `grammar/grammar.ebnf` reproduces the token
@@ -6,8 +6,8 @@ grammar.
 
 ## §01.1 Source files and encoding
 
-1. An Aegir source file has extension `.agr` and is a finite sequence of bytes.
-   `aegir run`, `aegir build`, and `aegir check` MUST require the `.agr` extension
+1. An Lore source file has extension `.lore` and is a finite sequence of bytes.
+   `lore run`, `lore build`, and `lore check` MUST require the `.lore` extension
    (CLI usage error otherwise, §08 and `docs/reference/cli.md`).
 2. The byte sequence MUST be valid UTF-8, with one exception: a single UTF-8
    byte order mark `EF BB BF` at byte offset 0 MAY be present and MUST be
@@ -365,7 +365,7 @@ Recognition rules:
   bitwise XOR, and `~` is prefix bitwise NOT.
 * `&=` `|=` `^=` `<<=` `>>=` are single compound-assignment tokens; `+=`
   `-=` `*=` `/=` `%=` are the arithmetic compound-assignment tokens.
-* Aegir generic arguments use `[` and `]` (for example `Vec[Vec[i32]]`), so
+* Lore generic arguments use `[` and `]` (for example `Vec[Vec[i32]]`), so
   shift tokens never conflict with nested generic type arguments: `>>` and
   `>>=` are always shift/shift-assign tokens and require no angle-bracket
   splitting.
@@ -511,7 +511,7 @@ still `E0101`; no keyword or identifier character is added.
   bytes. A single `}` in literal text is `E0101` at that byte (use `}}` for a
   literal brace). Each placeholder has the form `{ expression }` with optional
   ordinary whitespace/comments around the expression.
-* **Placeholder expressions.** A placeholder contains exactly one Aegir
+* **Placeholder expressions.** A placeholder contains exactly one Lore
   expression (§02.4), parsed recursively at expression nesting depth + 1.
   The expression's tokens are ordinary expression tokens: nested `{ ... }`
   braces (struct literals, match expressions) are balanced by the lexer, and

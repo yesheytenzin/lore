@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build, verify and measure the programs in benchmarks/realworld.
 
-Every program exists in Aegir, C, Rust and Go and must print the same bytes.
-`--check` runs small inputs through every Aegir engine and every installed
+Every program exists in Lore, C, Rust and Go and must print the same bytes.
+`--check` runs small inputs through every Lore engine and every installed
 language, without timing. The default mode also times full-size inputs and
 writes benchmarks/results/realworld.json and realworld.md.
 """
@@ -42,7 +42,7 @@ SIZES = {
     "render": (16, 64, 1280),
     "pipeline": (100, 3000, 200000),
 }
-VARIANTS = ["aegir-c", "aegir-native", "c", "rust", "go"]
+VARIANTS = ["lore-c", "lore-native", "c", "rust", "go"]
 BUILD_TIMEOUT = 300
 RUN_TIMEOUT = 300
 
@@ -62,8 +62,8 @@ def run(cmd, timeout=BUILD_TIMEOUT, env=None):
 
 
 class Suite:
-    def __init__(self, aegir, tmp):
-        self.aegir = aegir
+    def __init__(self, lore, tmp):
+        self.lore = lore
         self.tmp = tmp
         self.cc = os.environ.get("CC", "cc")
         self.tools = {
@@ -82,11 +82,11 @@ class Suite:
         source = SOURCES / name
         out = self.tmp / f"{name}-{variant}"
         env = None
-        if variant == "aegir-c":
-            cmd = [self.aegir, "build", "-O2", "--no-cache", source / "bench.agr", "-o", out]
-        elif variant == "aegir-native":
-            cmd = [self.aegir, "build", "--backend=native", "--no-cache",
-                   source / "bench.agr", "-o", out]
+        if variant == "lore-c":
+            cmd = [self.lore, "build", "-O2", "--no-cache", source / "bench.lore", "-o", out]
+        elif variant == "lore-native":
+            cmd = [self.lore, "build", "--backend=native", "--no-cache",
+                   source / "bench.lore", "-o", out]
         elif variant == "c":
             cmd = [self.tools["c"], "-std=c11", "-O2", "-ffp-contract=off", "-Wall",
                    "-Wextra", "-pthread", source / "bench.c", "-o", out]
@@ -120,7 +120,7 @@ def compare(label, actual, expected):
 
 
 def check_one(suite, name):
-    source = SOURCES / name / "bench.agr"
+    source = SOURCES / name / "bench.lore"
     tiny, argument, _ = SIZES[name]
     expected = suite.expected(name, "small").read_bytes()
     done = []
@@ -129,21 +129,21 @@ def check_one(suite, name):
         compare(f"{name} {label}", run(cmd, RUN_TIMEOUT), expected)
         done.append(label)
 
-    run([suite.aegir, "fmt", "--check", source])
-    run([suite.aegir, "lint", source])
-    verify("vm", [suite.aegir, "run", source, "--", argument])
+    run([suite.lore, "fmt", "--check", source])
+    run([suite.lore, "lint", source])
+    verify("vm", [suite.lore, "run", source, "--", argument])
     compare(f"{name} reference",
             run([sys.executable, ROOT / "tools/reference/refinterp.py", "run", source,
                  "--", tiny], RUN_TIMEOUT),
-            run([suite.aegir, "run", source, "--", tiny], RUN_TIMEOUT))
+            run([suite.lore, "run", source, "--", tiny], RUN_TIMEOUT))
     done.append("reference")
     for variant in suite.variants():
         binary, _ = suite.build(name, variant)
         verify(variant, [binary, argument])
     if shutil.which("clang"):
         binary = suite.tmp / f"{name}-llvm"
-        run([suite.aegir, "build", "--backend=llvm", "--no-cache", source, "-o", binary])
-        verify("aegir-llvm", [binary, argument])
+        run([suite.lore, "build", "--backend=llvm", "--no-cache", source, "-o", binary])
+        verify("lore-llvm", [binary, argument])
     return done
 
 
@@ -182,7 +182,7 @@ def measure(suite, name, runs, builds):
                          "samples": [], "binary": binary}
     begin = time.perf_counter()
     for _ in range(builds):
-        run([suite.aegir, "check", SOURCES / name / "bench.agr"])
+        run([suite.lore, "check", SOURCES / name / "bench.lore"])
     checked = (time.perf_counter() - begin) / builds
     # One run of every variant per round, so that drift hits all of them. A
     # variant stops early once it has used 20 s, but never before two runs.
@@ -200,7 +200,7 @@ def measure(suite, name, runs, builds):
         row.update(cpu_s=min(s["cpu"] for s in samples),
                    wall_s=min(s["wall"] for s in samples),
                    peak_rss_kib=max(s["rss"] for s in samples), runs=len(samples))
-    return {"argument": argument, "aegir_check_s": checked, "variants": rows}
+    return {"argument": argument, "lore_check_s": checked, "variants": rows}
 
 
 def first_line(cmd):
@@ -222,7 +222,7 @@ def environment(suite):
     return {
         "cpu": model,
         "system": f"{platform.system()} {platform.machine()}",
-        "aegir": first_line([suite.aegir, "version"]),
+        "lore": first_line([suite.lore, "version"]),
         "c": first_line([suite.cc, "--version"]),
         "rust": first_line(["rustc", "--version"]),
         "go": first_line(["go", "version"]),
@@ -266,7 +266,7 @@ def markdown(report):
              "limits are described in `benchmarks/realworld/README.md`. Values in",
              "parentheses are relative to C; lower is better everywhere.", "",
              f"- CPU: {env['cpu']} ({env['system']})",
-             f"- {env['aegir']}; {env['c']}; {env['rust']}; {env['go']}",
+             f"- {env['lore']}; {env['c']}; {env['rust']}; {env['go']}",
              f"- Best of {report['runs']} interleaved runs (at least 2 for programs over 10 s); "
              f"best of {report['builds']} builds", ""]
     lines += table("CPU time, user + system (s)", results, variants, "cpu_s", 1, 3, True)
@@ -274,14 +274,14 @@ def markdown(report):
     lines += table("Peak memory (MB)", results, variants, "peak_rss_kib", 1 / 1024, 1, True)
     lines += table("Compile time (s)", results, variants, "compile_s", 1, 3, True)
     lines += table("Binary size (KB)", results, variants, "binary_bytes", 1 / 1024, 0, False)
-    lines += ["## Aegir front end only (`aegir check`, s)", "", "| Program | Time |", "|---|---:|"]
-    lines += [f"| {n} | {r['aegir_check_s']:.3f} |" for n, r in results.items()]
+    lines += ["## Lore front end only (`lore check`, s)", "", "| Program | Time |", "|---|---:|"]
+    lines += [f"| {n} | {r['lore_check_s']:.3f} |" for n, r in results.items()]
     return "\n".join(lines) + "\n"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--aegir", default=str(ROOT / "build/release/aegir"))
+    parser.add_argument("--lore", default=str(ROOT / "build/release/lore"))
     parser.add_argument("--check", action="store_true",
                         help="small inputs on every engine, no timing")
     parser.add_argument("--update-expected", action="store_true",
@@ -299,9 +299,9 @@ def main():
         parser.error(f"unknown program: {', '.join(unknown)}")
     if args.runs < 1 or args.builds < 1:
         parser.error("--runs and --builds must be at least 1")
-    aegir = pathlib.Path(args.aegir).resolve()
-    with tempfile.TemporaryDirectory(prefix="aegir-realworld.") as tmp:
-        suite = Suite(aegir, pathlib.Path(tmp))
+    lore = pathlib.Path(args.lore).resolve()
+    with tempfile.TemporaryDirectory(prefix="lore-realworld.") as tmp:
+        suite = Suite(lore, pathlib.Path(tmp))
         for language, tool in suite.tools.items():
             if tool is None:
                 print(f"realworld: SKIP {language}: compiler not installed")

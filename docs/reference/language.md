@@ -1,18 +1,18 @@
-# Aegir M5 language reference
+# Lore M5 language reference
 
-This is the user-friendly reference for Aegir `0.6.0-m5` (M5). The normative
+This is the user-friendly reference for Lore `0.6.0-m5` (M5). The normative
 specification is [`spec/`](../../spec/00-overview.md) and the normative grammar
 is [`grammar/grammar.ebnf`](../../grammar/grammar.ebnf); if this page and the
 specification disagree, the specification wins.
 
-Aegir is a C-family systems language: braces delimit blocks, semicolons
+Lore is a C-family systems language: braces delimit blocks, semicolons
 terminate statements, explicit types precede names, newlines are whitespace,
 there is no automatic semicolon insertion, and there is no `:=` or
 type-inference binding syntax.
 
 ## Lexical structure
 
-* Source files use `.agr`, must be valid UTF-8 with an optional leading BOM,
+* Source files use `.lore`, must be valid UTF-8 with an optional leading BOM,
   contain no raw NUL bytes, and are at most 16,777,216 bytes (`E0205`).
   Invalid bytes/punctuation are `E0101`.
 * Lines are LF-separated; CR is whitespace; columns in diagnostics are 1-based
@@ -134,7 +134,7 @@ M4 additions (unchanged in M5) are explained in `spec/02-grammar.md` §02.10.
 
 ### Generics
 
-```agr
+```lore
 // no_run: generic syntax overview
 struct Pair[T] { T first; T second; }
 enum Maybe[T] { Empty, Present(T) }
@@ -173,7 +173,7 @@ are monomorphized and cached; instantiation depth is capped (`E0343`).
 M5 adds explicit, statically resolved traits (no inference, no dynamic
 dispatch, no vtables; `spec/03-types.md` §03.22, §04.23, §06.16):
 
-```agr
+```lore
 // run: explicit static trait, bounds, generic impl, and method call
 trait Show {
     str show(Self v);
@@ -255,11 +255,11 @@ Immutable compile-time constants use explicit types and literal or
 constant-expression initializers at top level and as a direct block item
 (`spec/03-types.md` §03.19, §04.21, §06-declarations.md §06.13):
 
-```agr
+```lore
 const LIMIT: i32 = 100;
 const DOUBLE: i32 = LIMIT * 2;
-const NAME: str = "aegir";
-const READY: bool = LIMIT > 0 && NAME == "aegir";
+const NAME: str = "lore";
+const READY: bool = LIMIT > 0 && NAME == "lore";
 
 i32 main() {
     const STEP: i32 = DOUBLE / 10; // 20
@@ -385,7 +385,7 @@ i32 main() {
 
 ### String, assert, eprint, and buffer builtins
 
-```agr
+```lore
 import text::string;
 
 i32 main() {
@@ -547,11 +547,11 @@ expr;` (contracts on `loop`/`do` are `E0355`).
 Clauses are pure boolean/integer linear expressions over parameters/locals and
 `result`/`old(param)` in `ensures` (`E0333` for invalid fragments/types/scope).
 Runtime checks always run: failures trap `R0006` (precondition), `R0007`
-(postcondition), `R0008` (invariant), `R0009` (decreases). `aegir verify`
+(postcondition), `R0008` (invariant), `R0009` (decreases). `lore verify`
 extracts/discharges proof obligations (`spec/contracts.md` §13).
 
-```agr
-// no_run: contract example verified by examples/tour/m3_tour.agr
+```lore
+// no_run: contract example verified by examples/tour/m3_tour.lore
 i32 bump(i32 x) requires x >= 0;
 ensures result == x + 1;
 {
@@ -578,8 +578,8 @@ definitions must agree on `pub` (`E0359`).
 Top-level `import a::b;` loads modules from the entry directory, stdlib root,
 or package dependency roots (§14).
 missing modules are `E0341`, cycles `E0340`, duplicates `E0302`. The prelude
-is auto-imported. A directory with `lang.toml` is an optional package with
-path dependencies, features, `lang.lock`, `--locked`/`--offline`, and vendor
+is auto-imported. A directory with `lore.toml` is an optional package with
+path dependencies, features, `lore.lock`, `--locked`/`--offline`, and vendor
 support; single-file programs need no manifest. See
 [`spec/modules.md`](../../spec/modules.md) and
 [`spec/packages.md`](../../spec/packages.md).
@@ -679,7 +679,7 @@ support; single-file programs need no manifest. See
 ## Standard library
 
 `prelude` (`Option`/`Result`/`Error` and combinators), `core`, `io`, `math`, `os`, `testing`,
-`text::string`, `collections::{vec,map,set}` are written in Aegir and
+`text::string`, `collections::{vec,map,set}` are written in Lore and
 documented in [`docs/reference/stdlib/`](stdlib/index.md). See
 [`spec/stdlib.md`](../../spec/stdlib.md) and the [guide](../guide/README.md).
 
@@ -694,14 +694,14 @@ Runtime traps print `runtime error[R####]: message` plus source-located
 `... N more frames` marker). All codes/traps/warnings are
 registered in [`spec/diagnostics.md`](../../spec/diagnostics.md) with fix
 examples in [errors.md](errors.md). Lint warnings `W0101`–`W0106`/`W0199`/`W0200` are
-emitted only by `aegir lint`.
+emitted only by `lore lint`.
 
 ## M5 additions
 
 M5 keeps the M4 language surface and adds bounded file/program-argument
 builtins: `fs_read_file(str, &mut str) -> bool`, `fs_write_file(str, str) ->
 bool`, `fs_exists(str) -> bool`, `fs_list_dir(str, &mut str) -> bool`, `arg_count() -> i32`, and `arg_at(i32) ->
-str` (program arguments after `--` in `aegir run`). It also adds the `E0347`
+str` (program arguments after `--` in `lore run`). It also adds the `E0347`
 removed/changed syntax diagnostic and the `W0200` deprecation lint warning.
 See [`spec/03-types.md`](../../spec/03-types.md) §03.2,
 [`spec/compatibility.md`](../../spec/compatibility.md) §20, and
@@ -737,23 +737,23 @@ These additions extend M5 without changing existing programs:
 * **Unchecked boundary:** `unchecked "annotation" { ... }` is an explicit
   lexical block requiring a non-empty printable invariant/proof annotation
   (`E0350`); `waiver: <id>` annotations are validated against
-  `spec/unchecked-waivers.toml` by `aegir audit`, which also rejects
+  `spec/unchecked-waivers.toml` by `lore audit`, which also rejects
   non-printable annotation bytes. Checks are never disabled.
 * **Plain-data Copy structs:** `@copy struct S { ... }` marks a non-generic
   struct whose fields are all bool/integer/float scalars as Copy (assignments
   and calls copy it instead of moving it).
 * **Scoped spawns:** inside a `scope { ... }` block, `spawn f();` as an expression statement is accepted without a handle; the scope joins it on exit.
 * **Tests and library modules:** `@test` marks a top-level zero-parameter
-  `void` function for `aegir test`; `aegir test` runs test functions in a
+  `void` function for `lore test`; `lore test` runs test functions in a
   mainless module by synthesizing an entry that calls each one in declaration
-  order. `aegir check` and `aegir build` accept a mainless module as a library
-  when its entry module has a `pub` declaration or `@test`; `aegir build`
+  order. `lore check` and `lore build` accept a mainless module as a library
+  when its entry module has a `pub` declaration or `@test`; `lore build`
   emits a relocatable library object/requested `--emit` view instead of an
-  executable, while `aegir run` still requires `main` (`E0315`).
+  executable, while `lore run` still requires `main` (`E0315`).
 * **C ABI:** `@repr(c)` marks a non-generic struct as C-layout (fields checked
   with `E0351`, size/alignment/offset `_Static_assert`s emitted);
-  `extern "C" Ret name(params) { body }` exports an Aegir function under the
-  exact C symbol; `aegir build --emit=header` prints the generated header.
+  `extern "C" Ret name(params) { body }` exports an Lore function under the
+  exact C symbol; `lore build --emit=header` prints the generated header.
   C ABI rules apply (`E0330`); pointers, references, slices, `str`/C strings,
   callback function pointers, and ownership/allocator helpers are accepted
   under the `unchecked` boundary; custom/non-C calling conventions remain
@@ -783,7 +783,7 @@ Globals and prototypes.
   rules, type arguments on a value are `E0342`, and mismatched signatures are
   `E0370`. Named function values and capture-free lambdas allocate nothing;
   closures with captures allocate one tracked environment record at creation.
-  Function values are internal two-word `ag_fn` values and are not FFI-safe;
+  Function values are internal two-word `lore_fn` values and are not FFI-safe;
   raw C callback `fn(...) -> ...` types in `extern "C"`/`@repr(c)`/local
   callback positions remain the separate C callback surface (§11). See
   [`spec/03-types.md`](../../spec/03-types.md) §03.22 and

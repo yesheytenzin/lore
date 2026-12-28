@@ -4,7 +4,7 @@ Status: **Phase 3 fast compile/package architecture landed with item 3 frontend 
 Last updated: 2026-12-21
 Starting point: `0.6.0-m5`
 
-This document defines the work required to move Aegir from a verified
+This document defines the work required to move Lore from a verified
 pre-1.0 milestone compiler to a production-grade systems language/compiler:
 **runtime speed comparable to C/Rust, compile speed comparable to C/Go, and
 memory/thread safety comparable to Rust.** It is a planning document; normative
@@ -14,10 +14,10 @@ under the existing design-review process.
 
 ## Current baseline
 
-Aegir M5 plus the production-track additions has a working lexer/parser/sema
+Lore M5 plus the production-track additions has a working lexer/parser/sema
 pipeline, typed IR and verifier, bytecode v9 VM, native C backend (`cc -O2`),
 runtime ABI 7, contracts and
-`aegir verify`, deterministic formatting/linting/fix/LSP/tooling, source
+`lore verify`, deterministic formatting/linting/fix/LSP/tooling, source
 packages with lock/vendor/offline/cache plus per-package interfaces/artifacts,
 a self-hosting subset compiler with a stage0→stage1→stage2/3 fixpoint, and a
 full local gate (`make gate` / `scripts/ci-local.sh`).
@@ -82,7 +82,7 @@ Known production gaps from the M5 evaluation:
 - Verification is bounded to the supported linear/bool fragment; unsupported
   formulas return `unknown`.
 - The original benchmark gate used a 10 ms absolute floor and tiny workloads
-  that masked overhead/startup: it reported Aegir at roughly 6.1× C for
+  that masked overhead/startup: it reported Lore at roughly 6.1× C for
   `fib`, 3.6× for `struct`, 2.3× for `vec`, and 1.8× for `strings`, while
   compile-time measurement covered only hello-world. The Phase 0 baseline
   below now scales workloads, uses runtime-opaque inputs, removes the timing
@@ -286,7 +286,7 @@ boundary. Do not add a second overlapping ownership or error mechanism.
    through the cache. Reject HM inference, user operator overloading, macros,
    and dynamic dispatch by default; respect `spec/budgets.toml`.
 6. **FFI contract.** Implement `@repr(c)` layout assertions, pointer/string/
-   slice mapping, callbacks, C→Aegir exports, explicit ownership/allocator
+   slice mapping, callbacks, C→Lore exports, explicit ownership/allocator
    transfer, generated C headers, and compiled C interop tests. Keep raw calls
    inside the unsafe boundary with safe stdlib wrappers.
 7. **Concurrency safety.** Generic `Send`/`Share` derivation, generic
@@ -316,7 +316,7 @@ optimizer pass is verified before and after execution with fail-closed
 pass/function diagnostics; the `tests/optimizer/run-optimizer-tests.sh` gate
 compares optimized vs unoptimized behavior and trap parity across VM,
 reference interpreter, and native builds; per-function elided/retained
-overflow/division/bounds check statistics are exposed via `aegir build -v` and
+overflow/division/bounds check statistics are exposed via `lore build -v` and
 deterministic `-v --json` output. A verifier-checked deterministic CFG/SSA IR
 layer (`src/ir/cfg.h`/`src/ir/cfg.c`) is derived from verified bytecode: basic
 blocks with successor/predecessor edges, reverse postorder, immediate
@@ -325,7 +325,7 @@ store versions with use counts and constant/copy metadata for non-escaped
 scalar Copy locals (bounded at 128 locals/512 blocks/65,536 cells/65,536
 instructions with conservative `ssa.available=false` fallback). `ir_cfg_build`
 validates invariants and `ir_cfg_verify` rebuilds/compares against bytecode;
-`aegir build --emit=cfg` exposes the deterministic CFG/SSA dump with goldens.
+`lore build --emit=cfg` exposes the deterministic CFG/SSA dump with goldens.
 The optimizer added an SSA/CFG pass enabling dominance-based constant
 propagation (direct and copy chains, phi versions conservatively unknown) and
 dead scalar-store elimination with jump remapping, rebuilding/re-verifying the
@@ -414,7 +414,7 @@ instead of linear scans; first-match order, shadowing, and instantiation
 reuse are preserved and covered by unit tests. Source line tables use
 `memchr` with exact-size allocation (BOM/CRLF/empty semantics unchanged).
 Local measurement (`tools/bench/run_bench.py --compile`, generic-heavy check)
-improved generic-heavy `aegir check` from ~1.59 ms to ~1.50 ms and reduced
+improved generic-heavy `lore check` from ~1.59 ms to ~1.50 ms and reduced
 in-process sema time for that probe from ~0.30 ms to ~0.21 ms. Remaining
 Phase 3 item 3 work: parser/lexer throughput, arena/interning churn, generic
 body clone/typecheck caching, and per-LOC/scaling reporting.
@@ -438,7 +438,7 @@ body clone/typecheck caching, and per-LOC/scaling reporting.
    audit, archive path-escape hardening, registry protocol v1 auth/TLS/cache
    integrity, explicit `pub` module privacy, and no arbitrary build scripts or
    hooks (all rejected `E0345`; no declarative hook in manifest v1).
-   Single-file `aegir run` remains manifest-free.
+   Single-file `lore run` remains manifest-free.
 5. **Compile budgets in CI.** Encode the production compile budgets in the
    benchmark gate and fail on regressions; test determinism/reproducibility
    across clean caches and parallel jobs.

@@ -1,4 +1,4 @@
-// Web server log analyser. See bench.agr.
+// Web server log analyser. See bench.lore.
 package main
 
 import (

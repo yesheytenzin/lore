@@ -976,7 +976,7 @@ void nb_rt_void(NirB *b, NirRt fn, uint32_t nargs, const NVal *args) {
     (void)rt_call(b, fn, nargs, args);
 }
 
-/* The convention between Aegir functions: every leaf travels in its own
+/* The convention between Lore functions: every leaf travels in its own
  * register while there are some, then in 8-byte stack slots; memory values are
  * passed as a pointer the callee may only read. */
 typedef struct InCursor {

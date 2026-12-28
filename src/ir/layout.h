@@ -1,31 +1,31 @@
-#ifndef AEGIR_IR_LAYOUT_H
-#define AEGIR_IR_LAYOUT_H
+#ifndef LORE_IR_LAYOUT_H
+#define LORE_IR_LAYOUT_H
 
 #include <stdbool.h>
 #include <stdint.h>
 
 #include "ir/bytecode.h"
 
-/* Shared Aegir M2 memory layout (LP64 target: 64-bit pointers and 64-bit
+/* Shared Lore M2 memory layout (LP64 target: 64-bit pointers and 64-bit
  * integer alignment). Sizes/alignments are normative in spec/memory.md and are
  * emitted as _Static_assert checks by the C backend. */
-#define AEGIR_LAYOUT_PTR_SIZE 8u
-#define AEGIR_LAYOUT_STR_SIZE 16u
-#define AEGIR_LAYOUT_STR_ALIGN 8u
-#define AEGIR_LAYOUT_BOOL_SIZE 1u
-#define AEGIR_LAYOUT_BOOL_ALIGN 1u
-#define AEGIR_LAYOUT_I8_SIZE 1u
-#define AEGIR_LAYOUT_I8_ALIGN 1u
-#define AEGIR_LAYOUT_U8_SIZE 1u
-#define AEGIR_LAYOUT_U8_ALIGN 1u
-#define AEGIR_LAYOUT_I32_SIZE 4u
-#define AEGIR_LAYOUT_I32_ALIGN 4u
-#define AEGIR_LAYOUT_F32_SIZE 4u
-#define AEGIR_LAYOUT_F32_ALIGN 4u
-#define AEGIR_LAYOUT_I64_SIZE 8u
-#define AEGIR_LAYOUT_I64_ALIGN 8u
-#define AEGIR_LAYOUT_F64_SIZE 8u
-#define AEGIR_LAYOUT_F64_ALIGN 8u
+#define LORE_LAYOUT_PTR_SIZE 8u
+#define LORE_LAYOUT_STR_SIZE 16u
+#define LORE_LAYOUT_STR_ALIGN 8u
+#define LORE_LAYOUT_BOOL_SIZE 1u
+#define LORE_LAYOUT_BOOL_ALIGN 1u
+#define LORE_LAYOUT_I8_SIZE 1u
+#define LORE_LAYOUT_I8_ALIGN 1u
+#define LORE_LAYOUT_U8_SIZE 1u
+#define LORE_LAYOUT_U8_ALIGN 1u
+#define LORE_LAYOUT_I32_SIZE 4u
+#define LORE_LAYOUT_I32_ALIGN 4u
+#define LORE_LAYOUT_F32_SIZE 4u
+#define LORE_LAYOUT_F32_ALIGN 4u
+#define LORE_LAYOUT_I64_SIZE 8u
+#define LORE_LAYOUT_I64_ALIGN 8u
+#define LORE_LAYOUT_F64_SIZE 8u
+#define LORE_LAYOUT_F64_ALIGN 8u
 
 typedef struct TypeLayout {
     uint32_t size;

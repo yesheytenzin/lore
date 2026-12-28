@@ -56,7 +56,7 @@ primitives define the cost model.
   on reuse); moving out of a drop-managed type is `E0349`. Copy-scalar fields never
   move the aggregate.
 * `unchecked "annotation" { ... }` is lexical and annotation-gated; it does
-  not disable runtime checks. `aegir audit` reports every site and validates
+  not disable runtime checks. `lore audit` reports every site and validates
   `waiver: <id>` entries in `spec/unchecked-waivers.toml`.
 
 ## Concurrency handles and shared memory (M6 extension)

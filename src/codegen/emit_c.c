@@ -98,7 +98,7 @@ static void buf_c_path(Buf *b, const char *path) {
     buf_str(b, "\"");
 }
 
-static void buf_fmt(Buf *b, const char *fmt, ...) AEGIR_PRINTF_FMT(2, 3);
+static void buf_fmt(Buf *b, const char *fmt, ...) LORE_PRINTF_FMT(2, 3);
 static void buf_fmt(Buf *b, const char *fmt, ...) {
     va_list ap;
     va_list copy;
@@ -145,7 +145,7 @@ static void emit_base_type(Buf *b, const BcModule *mod, TypeId id) {
     case TY_U64: buf_str(b, "uint64_t"); break;
     case TY_F32: buf_str(b, "float"); break;
     case TY_F64: buf_str(b, "double"); break;
-    case TY_STR: buf_str(b, "ag_str"); break;
+    case TY_STR: buf_str(b, "lore_str"); break;
     case TY_CHAN: buf_str(b, "RtChan *"); break;
     case TY_MUTEX: buf_str(b, "RtMutex *"); break;
     case TY_ATOMIC: buf_str(b, "RtAtomic *"); break;
@@ -154,7 +154,7 @@ static void emit_base_type(Buf *b, const BcModule *mod, TypeId id) {
     case TY_STRUCT:
     case TY_ENUM:
     case TY_ARRAY:
-        buf_fmt(b, "ag_ty_%u", (unsigned)id);
+        buf_fmt(b, "lore_ty_%u", (unsigned)id);
         break;
     case TY_REF_SHARED:
     case TY_REF_MUT:
@@ -163,17 +163,17 @@ static void emit_base_type(Buf *b, const BcModule *mod, TypeId id) {
         buf_str(b, "void *");
         break;
     case TY_FN_PTR:
-        buf_str(b, "ag_generic_fn");
+        buf_str(b, "lore_generic_fn");
         break;
     case TY_SLICE_SHARED:
     case TY_SLICE_MUT:
-        buf_str(b, "ag_slice");
+        buf_str(b, "lore_slice");
         break;
     case TY_CTOR:
         buf_str(b, "void");
         break;
     case TY_FN:
-        buf_str(b, "ag_fn");
+        buf_str(b, "lore_fn");
         break;
     }
 }
@@ -195,16 +195,16 @@ static const char *slot_wrapper_name(const BcModule *mod, TypeId st) {
     }
     k = (TypeKind)mod->types[st].kind;
     switch (k) {
-    case TY_BOOL: return "ag_slot_bool";
-    case TY_I8: return "ag_slot_i8";
-    case TY_I32: return "ag_slot_i32";
-    case TY_I64: return "ag_slot_i64";
-    case TY_U8: return "ag_slot_u8";
-    case TY_U32: return "ag_slot_u32";
-    case TY_U64: return "ag_slot_u64";
-    case TY_F32: return "ag_slot_f32";
-    case TY_F64: return "ag_slot_f64";
-    case TY_STR: return "ag_slot_str";
+    case TY_BOOL: return "lore_slot_bool";
+    case TY_I8: return "lore_slot_i8";
+    case TY_I32: return "lore_slot_i32";
+    case TY_I64: return "lore_slot_i64";
+    case TY_U8: return "lore_slot_u8";
+    case TY_U32: return "lore_slot_u32";
+    case TY_U64: return "lore_slot_u64";
+    case TY_F32: return "lore_slot_f32";
+    case TY_F64: return "lore_slot_f64";
+    case TY_STR: return "lore_slot_str";
     default: return NULL;
     }
 }
@@ -224,7 +224,7 @@ static void emit_fn_name(Buf *b, const BcFunction *fn, uint32_t idx) {
     if ((fn->flags & BC_FUNC_EXTERN) != 0) {
         buf_bytes(b, fn->name, fn->name_len);
     } else {
-        buf_fmt(b, "ag_fn_%u", (unsigned)idx);
+        buf_fmt(b, "lore_fn_%u", (unsigned)idx);
     }
 }
 
@@ -351,19 +351,19 @@ static bool instr_may_trap(const BcInstr *ins) {
     }
 }
 
-/* The lvalue of slot `ag_i`: through its typed wrapper for a scalar, directly
+/* The lvalue of slot `lore_i`: through its typed wrapper for a scalar, directly
  * for an aggregate. */
 static void emit_slot_place(Buf *b, const BcModule *mod, TypeId st,
                             const char *wrap, const char *slots, size_t stride,
                             bool read) {
     if (wrap != NULL) {
-        buf_fmt(b, "((%s%s *)(%s + (size_t)ag_i * %uu))->v",
+        buf_fmt(b, "((%s%s *)(%s + (size_t)lore_i * %uu))->v",
                 read ? "const " : "", wrap, slots, (unsigned)stride);
         return;
     }
     buf_fmt(b, "(*(%s", read ? "const " : "");
     emit_value_type(b, mod, st);
-    buf_fmt(b, " *)(%s + (size_t)ag_i * %uu))", slots, (unsigned)stride);
+    buf_fmt(b, " *)(%s + (size_t)lore_i * %uu))", slots, (unsigned)stride);
 }
 
 static bool function_needs_frames(const BcModule *mod, uint32_t index) {
@@ -475,9 +475,9 @@ static bool emit_type_def(Buf *b, const BcModule *mod, TypeId id,
     }
     if (td->kind == (uint32_t)TY_STRUCT) {
         if (rec) {
-            buf_fmt(b, "struct ag_ty_%u {\n", (unsigned)id);
+            buf_fmt(b, "struct lore_ty_%u {\n", (unsigned)id);
         } else {
-            buf_fmt(b, "typedef struct ag_ty_%u {\n", (unsigned)id);
+            buf_fmt(b, "typedef struct lore_ty_%u {\n", (unsigned)id);
         }
         for (j = 0; j < td->nfields; j++) {
             buf_str(b, "    ");
@@ -486,15 +486,15 @@ static bool emit_type_def(Buf *b, const BcModule *mod, TypeId id,
         }
         if (rec) {
             buf_fmt(b, "};\n");
-            buf_fmt(b, "_Static_assert(sizeof(struct ag_ty_%u) == %uu, "
+            buf_fmt(b, "_Static_assert(sizeof(struct lore_ty_%u) == %uu, "
                       "\"struct body layout\");\n",
                     (unsigned)id, (unsigned)body.size);
-            buf_fmt(b, "_Static_assert(sizeof(ag_ty_%u) == %uu, "
+            buf_fmt(b, "_Static_assert(sizeof(lore_ty_%u) == %uu, "
                       "\"recursive aggregate layout\");\n",
-                    (unsigned)id, (unsigned)AEGIR_LAYOUT_PTR_SIZE);
+                    (unsigned)id, (unsigned)LORE_LAYOUT_PTR_SIZE);
         } else {
-            buf_fmt(b, "} ag_ty_%u;\n", (unsigned)id);
-            buf_fmt(b, "_Static_assert(sizeof(ag_ty_%u) == %uu, "
+            buf_fmt(b, "} lore_ty_%u;\n", (unsigned)id);
+            buf_fmt(b, "_Static_assert(sizeof(lore_ty_%u) == %uu, "
                       "\"struct layout\");\n",
                     (unsigned)id, (unsigned)body.size);
         }
@@ -505,11 +505,11 @@ static bool emit_type_def(Buf *b, const BcModule *mod, TypeId id,
                 return false;
             }
             if (rec) {
-                buf_fmt(b, "_Static_assert(offsetof(struct ag_ty_%u, f%u) "
+                buf_fmt(b, "_Static_assert(offsetof(struct lore_ty_%u, f%u) "
                           "== %uu, \"field offset\");\n",
                         (unsigned)id, (unsigned)j, (unsigned)off);
             } else {
-                buf_fmt(b, "_Static_assert(offsetof(ag_ty_%u, f%u) == %uu, "
+                buf_fmt(b, "_Static_assert(offsetof(lore_ty_%u, f%u) == %uu, "
                           "\"field offset\");\n",
                         (unsigned)id, (unsigned)j, (unsigned)off);
             }
@@ -517,10 +517,10 @@ static bool emit_type_def(Buf *b, const BcModule *mod, TypeId id,
     } else {
         uint32_t v;
         if (rec) {
-            buf_fmt(b, "struct ag_ty_%u {\n    uint32_t tag;\n"
+            buf_fmt(b, "struct lore_ty_%u {\n    uint32_t tag;\n"
                       "    union {\n", (unsigned)id);
         } else {
-            buf_fmt(b, "typedef struct ag_ty_%u {\n    uint32_t tag;\n"
+            buf_fmt(b, "typedef struct lore_ty_%u {\n    uint32_t tag;\n"
                       "    union {\n", (unsigned)id);
         }
         for (v = 0; v < td->nvariants; v++) {
@@ -541,20 +541,20 @@ static bool emit_type_def(Buf *b, const BcModule *mod, TypeId id,
         buf_str(b, "    } u;\n");
         if (rec) {
             buf_fmt(b, "};\n");
-            buf_fmt(b, "_Static_assert(sizeof(struct ag_ty_%u) == %uu, "
+            buf_fmt(b, "_Static_assert(sizeof(struct lore_ty_%u) == %uu, "
                       "\"enum body layout\");\n",
                     (unsigned)id, (unsigned)body.size);
-            buf_fmt(b, "_Static_assert(sizeof(ag_ty_%u) == %uu, "
+            buf_fmt(b, "_Static_assert(sizeof(lore_ty_%u) == %uu, "
                       "\"recursive aggregate layout\");\n",
-                    (unsigned)id, (unsigned)AEGIR_LAYOUT_PTR_SIZE);
-            buf_fmt(b, "_Static_assert(offsetof(struct ag_ty_%u, tag) == "
+                    (unsigned)id, (unsigned)LORE_LAYOUT_PTR_SIZE);
+            buf_fmt(b, "_Static_assert(offsetof(struct lore_ty_%u, tag) == "
                       "0u, \"enum tag\");\n", (unsigned)id);
         } else {
-            buf_fmt(b, "} ag_ty_%u;\n", (unsigned)id);
-            buf_fmt(b, "_Static_assert(sizeof(ag_ty_%u) == %uu, "
+            buf_fmt(b, "} lore_ty_%u;\n", (unsigned)id);
+            buf_fmt(b, "_Static_assert(sizeof(lore_ty_%u) == %uu, "
                       "\"enum layout\");\n",
                     (unsigned)id, (unsigned)body.size);
-            buf_fmt(b, "_Static_assert(offsetof(ag_ty_%u, tag) == 0u, "
+            buf_fmt(b, "_Static_assert(offsetof(lore_ty_%u, tag) == 0u, "
                       "\"enum tag\");\n", (unsigned)id);
         }
     }
@@ -643,21 +643,21 @@ static void c_names_add(CNames *n, const char *name, size_t len) {
         const char *prefix;
         CNameKind kind;
     } kinds[] = {
-        { "ag_fn_", CN_FN },
-        { "ag_ty_", CN_TYPE },
-        { "ag_strtab_", CN_STRING },
-        { "ag_g_", CN_GLOBAL },
-        { "ag_invoke_", CN_INVOKE },
-        { "ag_env_", CN_INVOKE },
-        { "ag_spawn_trampoline_", CN_SPAWN },
-        { "ag_spawn_args_", CN_SPAWN },
-        { "ag_fninvoke_", CN_FN_INVOKE },
-        { "ag_cb_trampoline_", CN_TRAMPOLINE }
+        { "lore_fn_", CN_FN },
+        { "lore_ty_", CN_TYPE },
+        { "lore_strtab_", CN_STRING },
+        { "lore_g_", CN_GLOBAL },
+        { "lore_invoke_", CN_INVOKE },
+        { "lore_env_", CN_INVOKE },
+        { "lore_spawn_trampoline_", CN_SPAWN },
+        { "lore_spawn_args_", CN_SPAWN },
+        { "lore_fninvoke_", CN_FN_INVOKE },
+        { "lore_cb_trampoline_", CN_TRAMPOLINE }
     };
     size_t digits = len;
     uint64_t idx = 0;
     size_t i;
-    if (len == 11u && memcmp(name, "ag_buf_zero", 11u) == 0) {
+    if (len == 11u && memcmp(name, "lore_buf_zero", 11u) == 0) {
         n->buf_zero = true;
         return;
     }
@@ -697,8 +697,8 @@ static void c_names_scan(CNames *n, const Buf *text, size_t from) {
             while (i < text->len && c_ident_char(text->data[i])) {
                 i++;
             }
-            if (c == 'a' && i - start > 5u &&
-                memcmp(text->data + start, "ag_", 3u) == 0) {
+            if (c == 'l' && i - start > 5u &&
+                memcmp(text->data + start, "lore_", 5u) == 0) {
                 c_names_add(n, text->data + start, i - start);
             }
         } else {
@@ -738,7 +738,7 @@ static void emit_struct_c_name(Buf *b, const BcModule *mod,
                   prog->types[id].st->name.len);
         return;
     }
-    buf_fmt(b, "ag_ty_%u", (unsigned)id);
+    buf_fmt(b, "lore_ty_%u", (unsigned)id);
 }
 
 static bool emit_c_abi_type(Buf *b, const BcModule *mod,
@@ -761,16 +761,16 @@ static bool emit_c_abi_type(Buf *b, const BcModule *mod,
     case TY_U64: buf_str(b, "uint64_t"); return true;
     case TY_F32: buf_str(b, "float"); return true;
     case TY_F64: buf_str(b, "double"); return true;
-    case TY_STR: buf_str(b, "ag_str"); return true;
+    case TY_STR: buf_str(b, "lore_str"); return true;
     case TY_SLICE_SHARED:
     case TY_SLICE_MUT:
-        buf_str(b, "ag_slice");
+        buf_str(b, "lore_slice");
         return true;
     case TY_STRUCT:
         emit_struct_c_name(b, mod, prog, id);
         return true;
     case TY_FN_PTR:
-        buf_fmt(b, "ag_cbtype_%u", (unsigned)id);
+        buf_fmt(b, "lore_cbtype_%u", (unsigned)id);
         return true;
     case TY_PTR:
     case TY_PTR_MUT:
@@ -895,7 +895,7 @@ static bool emit_c_callback_typedefs(Buf *b, const BcModule *mod,
         if (!emit_c_abi_type(b, mod, prog, td->base, err)) {
             return false;
         }
-        buf_fmt(b, " (*ag_cbtype_%u)(", (unsigned)i);
+        buf_fmt(b, " (*lore_cbtype_%u)(", (unsigned)i);
         if (td->nfields == 0) {
             buf_str(b, "void");
         } else {
@@ -911,9 +911,9 @@ static bool emit_c_callback_typedefs(Buf *b, const BcModule *mod,
         buf_str(b, ");\n");
         buf_str(b, "#if !defined(__cplusplus) && defined(__STDC_VERSION__) && "
                    "__STDC_VERSION__ >= 201112L\n");
-        buf_fmt(b, "_Static_assert(sizeof(ag_cbtype_%u) == %uu, "
-                   "\"Aegir function pointer layout\");\n",
-                (unsigned)i, (unsigned)AEGIR_LAYOUT_PTR_SIZE);
+        buf_fmt(b, "_Static_assert(sizeof(lore_cbtype_%u) == %uu, "
+                   "\"Lore function pointer layout\");\n",
+                (unsigned)i, (unsigned)LORE_LAYOUT_PTR_SIZE);
         buf_str(b, "#endif\n");
     }
     return true;
@@ -931,7 +931,7 @@ static bool emit_c_ffi_decls(Buf *b, const BcModule *mod,
     for (i = 0; i < mod->ntypes; i++) {
         if (mark[i] != 0u && mod->types[i].kind == (uint32_t)TY_STRUCT &&
             mod->types[i].name != NULL && mod->types[i].name_len > 0) {
-            buf_str(b, "typedef ag_ty_");
+            buf_str(b, "typedef lore_ty_");
             buf_fmt(b, "%u ", (unsigned)i);
             buf_bytes(b, mod->types[i].name, mod->types[i].name_len);
             buf_str(b, ";\n");
@@ -999,7 +999,7 @@ static bool emit_c_abi_arg(Buf *b, const BcModule *mod, TypeId ty,
         }
         buf_str(b, ")");
     } else if (type_is_c_fn_ptr(mod, ty)) {
-        buf_fmt(b, "(ag_cbtype_%u)", (unsigned)ty);
+        buf_fmt(b, "(lore_cbtype_%u)", (unsigned)ty);
     }
     buf_str(b, arg);
     return true;
@@ -1015,7 +1015,7 @@ static bool emit_c_abi_param_as_internal(Buf *b, const BcModule *mod,
         return true;
     }
     if (type_is_c_fn_ptr(mod, ty)) {
-        buf_fmt(b, "(ag_generic_fn)%s", expr);
+        buf_fmt(b, "(lore_generic_fn)%s", expr);
         return true;
     }
     (void)err;
@@ -1035,7 +1035,7 @@ static bool emit_internal_return_to_c(Buf *b, const BcModule *mod,
         return true;
     }
     if (type_is_c_fn_ptr(mod, ty)) {
-        buf_fmt(b, "return (ag_cbtype_%u)%s;\n", (unsigned)ty, expr);
+        buf_fmt(b, "return (lore_cbtype_%u)%s;\n", (unsigned)ty, expr);
         return true;
     }
     buf_fmt(b, "return %s;\n", expr);
@@ -1072,22 +1072,22 @@ static bool emit_cb_invoke_helpers(Buf *b, const BcModule *mod,
         }
         buf_str(b, "static ");
         emit_value_type(b, mod, td->base);
-        buf_fmt(b, " ag_fninvoke_%u(ag_generic_fn ag_fn", (unsigned)i);
+        buf_fmt(b, " lore_fninvoke_%u(lore_generic_fn lore_fn", (unsigned)i);
         for (j = 0; j < td->nfields; j++) {
             buf_str(b, ", ");
             emit_value_type(b, mod, td->field_types[j]);
-            buf_fmt(b, " ag_p%u", (unsigned)j);
+            buf_fmt(b, " lore_p%u", (unsigned)j);
         }
         buf_str(b, ") {\n");
-        buf_str(b, "    if (ag_fn == NULL) rt_trap(RT_TRAP_R0014);\n");
+        buf_str(b, "    if (lore_fn == NULL) rt_trap(RT_TRAP_R0014);\n");
         if (td->base == (TypeId)TID_VOID) {
-            buf_fmt(b, "    ((ag_cbtype_%u)ag_fn)(", (unsigned)i);
+            buf_fmt(b, "    ((lore_cbtype_%u)lore_fn)(", (unsigned)i);
         } else {
             buf_str(b, "    ");
             if (!emit_c_abi_type(b, mod, NULL, td->base, err)) {
                 return false;
             }
-            buf_fmt(b, " ag_r = ((ag_cbtype_%u)ag_fn)(", (unsigned)i);
+            buf_fmt(b, " lore_r = ((lore_cbtype_%u)lore_fn)(", (unsigned)i);
         }
         for (j = 0; j < td->nfields; j++) {
             TypeId pt = td->field_types[j];
@@ -1099,21 +1099,21 @@ static bool emit_cb_invoke_helpers(Buf *b, const BcModule *mod,
                 if (!emit_c_abi_type(b, mod, NULL, pt, err)) {
                     return false;
                 }
-                buf_fmt(b, ")ag_p%u", (unsigned)j);
+                buf_fmt(b, ")lore_p%u", (unsigned)j);
             } else if (type_is_c_fn_ptr(mod, pt)) {
-                buf_fmt(b, "(ag_cbtype_%u)ag_p%u", (unsigned)pt, (unsigned)j);
+                buf_fmt(b, "(lore_cbtype_%u)lore_p%u", (unsigned)pt, (unsigned)j);
             } else {
-                buf_fmt(b, "ag_p%u", (unsigned)j);
+                buf_fmt(b, "lore_p%u", (unsigned)j);
             }
         }
         buf_str(b, ");\n");
         if (td->base != (TypeId)TID_VOID) {
             if (type_is_c_ptr_like(mod, td->base)) {
-                buf_str(b, "    return (void *)(uintptr_t)ag_r;\n");
+                buf_str(b, "    return (void *)(uintptr_t)lore_r;\n");
             } else if (type_is_c_fn_ptr(mod, td->base)) {
-                buf_str(b, "    return (ag_generic_fn)ag_r;\n");
+                buf_str(b, "    return (lore_generic_fn)lore_r;\n");
             } else {
-                buf_str(b, "    return ag_r;\n");
+                buf_str(b, "    return lore_r;\n");
             }
         }
         buf_str(b, "}\n\n");
@@ -1156,8 +1156,8 @@ static bool emit_cb_trampolines(Buf *b, const BcModule *mod,
             free(used);
             return false;
         }
-        buf_fmt(b, " ag_cb_trampoline_%u(", (unsigned)i);
-        if (!emit_c_abi_param_list(b, mod, NULL, target, "ag_a", err)) {
+        buf_fmt(b, " lore_cb_trampoline_%u(", (unsigned)i);
+        if (!emit_c_abi_param_list(b, mod, NULL, target, "lore_a", err)) {
             free(used);
             return false;
         }
@@ -1174,17 +1174,17 @@ static bool emit_cb_trampolines(Buf *b, const BcModule *mod,
                 if (j > 0) {
                     buf_str(b, ", ");
                 }
-                buf_fmt(b, "ag_a%u", (unsigned)j);
+                buf_fmt(b, "lore_a%u", (unsigned)j);
             }
             buf_str(b, ");\n");
         } else if (target->ret_type == (TypeId)TID_VOID) {
-            buf_fmt(b, "    ag_fn_%u(", (unsigned)i);
+            buf_fmt(b, "    lore_fn_%u(", (unsigned)i);
             for (j = 0; j < target->nparams; j++) {
                 if (j > 0) {
                     buf_str(b, ", ");
                 }
                 if (!emit_c_abi_param_as_internal(
-                        b, mod, target->local_types[j], "ag_a", err)) {
+                        b, mod, target->local_types[j], "lore_a", err)) {
                     free(used);
                     return false;
                 }
@@ -1194,13 +1194,13 @@ static bool emit_cb_trampolines(Buf *b, const BcModule *mod,
         } else {
             buf_str(b, "    ");
             emit_value_type(b, mod, target->ret_type);
-            buf_fmt(b, " ag_res = ag_fn_%u(", (unsigned)i);
+            buf_fmt(b, " lore_res = lore_fn_%u(", (unsigned)i);
             for (j = 0; j < target->nparams; j++) {
                 if (j > 0) {
                     buf_str(b, ", ");
                 }
                 if (!emit_c_abi_param_as_internal(
-                        b, mod, target->local_types[j], "ag_a", err)) {
+                        b, mod, target->local_types[j], "lore_a", err)) {
                     free(used);
                     return false;
                 }
@@ -1208,7 +1208,7 @@ static bool emit_cb_trampolines(Buf *b, const BcModule *mod,
             }
             buf_str(b, ");\n");
             if (!emit_internal_return_to_c(b, mod, target->ret_type,
-                                           "ag_res", err)) {
+                                           "lore_res", err)) {
                 free(used);
                 return false;
             }
@@ -1235,30 +1235,30 @@ static bool emit_export_wrappers(Buf *b, const BcModule *mod,
         buf_str(b, " ");
         buf_bytes(b, fn->name, fn->name_len);
         buf_str(b, "(");
-        if (!emit_c_abi_param_list(b, mod, NULL, fn, "ag_a", err)) {
+        if (!emit_c_abi_param_list(b, mod, NULL, fn, "lore_a", err)) {
             return false;
         }
         buf_str(b, ") {\n");
         if (fn->ret_type == (TypeId)TID_VOID) {
-            buf_fmt(b, "    ag_fn_%u(", (unsigned)i);
+            buf_fmt(b, "    lore_fn_%u(", (unsigned)i);
         } else {
             buf_str(b, "    ");
             emit_value_type(b, mod, fn->ret_type);
-            buf_fmt(b, " ag_res = ag_fn_%u(", (unsigned)i);
+            buf_fmt(b, " lore_res = lore_fn_%u(", (unsigned)i);
         }
         for (j = 0; j < fn->nparams; j++) {
             if (j > 0) {
                 buf_str(b, ", ");
             }
             if (!emit_c_abi_param_as_internal(
-                    b, mod, fn->local_types[j], "ag_a", err)) {
+                    b, mod, fn->local_types[j], "lore_a", err)) {
                 return false;
             }
             buf_fmt(b, "%u", (unsigned)j);
         }
         buf_str(b, ");\n");
         if (fn->ret_type != (TypeId)TID_VOID) {
-            if (!emit_internal_return_to_c(b, mod, fn->ret_type, "ag_res",
+            if (!emit_internal_return_to_c(b, mod, fn->ret_type, "lore_res",
                                            err)) {
                 return false;
             }
@@ -1339,35 +1339,35 @@ static bool emit_closure_support(Buf *b, const BcModule *mod,
         ncap = ncaps[i];
         nexp = ftd->nfields;
         if (ncap > 0) {
-            buf_fmt(b, "typedef struct ag_env_%u {\n", (unsigned)i);
+            buf_fmt(b, "typedef struct lore_env_%u {\n", (unsigned)i);
             for (j = 0; j < ncap; j++) {
                 buf_str(b, "    ");
                 emit_value_type(b, mod, target->local_types[nexp + j]);
                 buf_fmt(b, " c%u;\n", (unsigned)j);
             }
-            buf_fmt(b, "} ag_env_%u;\n", (unsigned)i);
+            buf_fmt(b, "} lore_env_%u;\n", (unsigned)i);
         }
-        buf_fmt(b, "static void ag_invoke_%u(void *envp, const void *const *args, void *ret) {\n",
+        buf_fmt(b, "static void lore_invoke_%u(void *envp, const void *const *args, void *ret) {\n",
                 (unsigned)i);
         buf_str(b, "    (void)envp; (void)args; (void)ret;\n");
         for (j = 0; j < nexp; j++) {
             TypeId pt = ftd->field_types[j];
             buf_str(b, "    ");
             emit_value_type(b, mod, pt);
-            buf_fmt(b, " ag_a%u; memcpy(&ag_a%u, args[%u], sizeof(ag_a%u));\n",
+            buf_fmt(b, " lore_a%u; memcpy(&lore_a%u, args[%u], sizeof(lore_a%u));\n",
                     (unsigned)j, (unsigned)j, (unsigned)j, (unsigned)j);
         }
         for (j = 0; j < ncap; j++) {
             TypeId ct = target->local_types[nexp + j];
             buf_str(b, "    ");
             emit_value_type(b, mod, ct);
-            buf_fmt(b, " ag_c%u = ((const ag_env_%u *)envp)->c%u;\n",
+            buf_fmt(b, " lore_c%u = ((const lore_env_%u *)envp)->c%u;\n",
                     (unsigned)j, (unsigned)i, (unsigned)j);
         }
         if (ftd->base != (TypeId)TID_VOID) {
             buf_str(b, "    ");
             emit_value_type(b, mod, (TypeId)ftd->base);
-            buf_str(b, " ag_r = ");
+            buf_str(b, " lore_r = ");
         } else {
             buf_str(b, "    ");
         }
@@ -1382,7 +1382,7 @@ static bool emit_closure_support(Buf *b, const BcModule *mod,
         }
         buf_str(b, ");\n");
         if (ftd->base != (TypeId)TID_VOID) {
-            buf_str(b, "    memcpy(ret, &ag_r, sizeof(ag_r));\n");
+            buf_str(b, "    memcpy(ret, &lore_r, sizeof(lore_r));\n");
         }
         buf_str(b, "}\n\n");
     }
@@ -1405,13 +1405,13 @@ static bool emit_closure_support(Buf *b, const BcModule *mod,
  * temporary before an instruction can change what it reads: a local before
  * that local is written, memory before any instruction that may write memory.
  * At labels and jumps the entries that remain live in per-position, per-type
- * variables (ag_s<position>_<type>) that every incoming edge assigns. */
+ * variables (lore_s<position>_<type>) that every incoming edge assigns. */
 
 #define CV_ATOM 1u      /* cheap and stable: may be printed more than once */
-#define CV_NAMED 2u     /* mentions a temporary or an ag_s variable */
+#define CV_NAMED 2u     /* mentions a temporary or an lore_s variable */
 #define CV_MEM 4u       /* reads memory that other instructions may write */
-#define CV_SLOT 8u      /* mentions an ag_s variable */
-#define CV_OWN_SLOT 16u /* is exactly the ag_s variable of its position */
+#define CV_SLOT 8u      /* mentions an lore_s variable */
+#define CV_OWN_SLOT 16u /* is exactly the lore_s variable of its position */
 #define CV_TEMP 32u     /* is exactly a temporary, which may be modified */
 
 /* Longer expressions are split so C compilers never see deep nesting. */
@@ -1464,7 +1464,7 @@ typedef struct CFn {
     uint32_t locals_cap;
     uint32_t *jumps_in;   /* jumps to each instruction */
     uint32_t jumps_cap;
-    CSlotVar *slots;      /* ag_s variables this function needs */
+    CSlotVar *slots;      /* lore_s variables this function needs */
     uint32_t nslots;
     uint32_t slots_cap;
     TypeId *shared_ref;   /* reference types by referent */
@@ -1584,7 +1584,7 @@ static char *text_reserve(CFn *c, size_t len) {
 }
 
 static const char *text_vfmt(CFn *c, size_t *out_len, const char *fmt,
-                             va_list ap) AEGIR_PRINTF_FMT(3, 0);
+                             va_list ap) LORE_PRINTF_FMT(3, 0);
 static const char *text_vfmt(CFn *c, size_t *out_len, const char *fmt,
                              va_list ap) {
     va_list copy;
@@ -1607,7 +1607,7 @@ static const char *text_vfmt(CFn *c, size_t *out_len, const char *fmt,
 }
 
 static const char *text_fmt(CFn *c, const char *fmt, ...)
-    AEGIR_PRINTF_FMT(2, 3);
+    LORE_PRINTF_FMT(2, 3);
 static const char *text_fmt(CFn *c, const char *fmt, ...) {
     va_list ap;
     size_t len = 0;
@@ -1633,7 +1633,7 @@ static const char *type_text(CFn *c, TypeId id) {
     case TY_U64: return "uint64_t";
     case TY_F32: return "float";
     case TY_F64: return "double";
-    case TY_STR: return "ag_str";
+    case TY_STR: return "lore_str";
     default: break;
     }
     buf_init(&tmp);
@@ -1690,7 +1690,7 @@ static CValue local_value(CFn *c, uint32_t local) {
     bool addressed = (c->locals[local] & CL_ADDRESSED) != 0;
     memset(&v, 0, sizeof(v));
     c->locals[local] |= CL_USED | CL_READ;
-    v.text = text_fmt(c, "ag_l%u", (unsigned)local);
+    v.text = text_fmt(c, "lore_l%u", (unsigned)local);
     v.len = strlen(v.text);
     v.type = c->fn->local_types[local];
     v.locals = UINT64_C(1) << (local & 63u);
@@ -1720,7 +1720,7 @@ static uint32_t new_temp(CFn *c) {
 static CValue temp_value(CFn *c, uint32_t temp, TypeId type) {
     CValue v;
     memset(&v, 0, sizeof(v));
-    v.text = text_fmt(c, "ag_t%u", (unsigned)temp);
+    v.text = text_fmt(c, "lore_t%u", (unsigned)temp);
     v.len = strlen(v.text);
     v.type = type;
     v.flags = CV_ATOM | CV_NAMED | CV_TEMP;
@@ -1732,7 +1732,7 @@ static CValue temp_value(CFn *c, uint32_t temp, TypeId type) {
 static void save_value(CFn *c, uint32_t at) {
     CValue v = c->stack[at];
     uint32_t t = new_temp(c);
-    buf_fmt(&c->body, "    %s ag_t%u = ", type_text(c, v.type), (unsigned)t);
+    buf_fmt(&c->body, "    %s lore_t%u = ", type_text(c, v.type), (unsigned)t);
     buf_bytes(&c->body, v.text, v.len);
     buf_str(&c->body, ";\n");
     c->stack[at] = temp_value(c, t, v.type);
@@ -1762,7 +1762,7 @@ static const char *operand(const CFn *c, uint32_t at) {
 static const char *string_args(CFn *c, uint32_t at) {
     const char *t;
     if (c->stack[at].string != CV_NO_STRING) {
-        return text_fmt(c, "ag_strtab_%u, UINT32_C(%u)",
+        return text_fmt(c, "lore_strtab_%u, UINT32_C(%u)",
                         (unsigned)c->stack[at].string,
                         (unsigned)c->mod->strings[c->stack[at].string].len);
     }
@@ -1824,7 +1824,7 @@ static void push_text(CFn *c, uint32_t base, TypeId type, uint32_t flags,
 }
 
 static void push_expr(CFn *c, uint32_t base, TypeId type, uint32_t flags,
-                      const char *fmt, ...) AEGIR_PRINTF_FMT(5, 6);
+                      const char *fmt, ...) LORE_PRINTF_FMT(5, 6);
 static void push_expr(CFn *c, uint32_t base, TypeId type, uint32_t flags,
                       const char *fmt, ...) {
     va_list ap;
@@ -1848,11 +1848,11 @@ static void push_now_text(CFn *c, uint32_t base, TypeId type,
         /* Assign the local directly. */
         uint32_t local = c->fn->code[next].operand;
         before_local_write(c, base, local);
-        buf_fmt(&c->body, "    ag_l%u = ", (unsigned)local);
+        buf_fmt(&c->body, "    lore_l%u = ", (unsigned)local);
         c->pc = next;
     } else {
         uint32_t t = new_temp(c);
-        buf_fmt(&c->body, "    %s ag_t%u = ", type_text(c, type),
+        buf_fmt(&c->body, "    %s lore_t%u = ", type_text(c, type),
                 (unsigned)t);
         push_value(c, temp_value(c, t, type));
     }
@@ -1861,7 +1861,7 @@ static void push_now_text(CFn *c, uint32_t base, TypeId type,
 }
 
 static void push_now(CFn *c, uint32_t base, TypeId type, const char *fmt, ...)
-    AEGIR_PRINTF_FMT(4, 5);
+    LORE_PRINTF_FMT(4, 5);
 static void push_now(CFn *c, uint32_t base, TypeId type, const char *fmt,
                      ...) {
     va_list ap;
@@ -1877,7 +1877,7 @@ static void push_now(CFn *c, uint32_t base, TypeId type, const char *fmt,
  * `base` up stay readable as text; the caller must not touch their entries. */
 static uint32_t push_declared(CFn *c, uint32_t base, TypeId type) {
     uint32_t t = new_temp(c);
-    buf_fmt(&c->body, "    %s ag_t%u;\n", type_text(c, type), (unsigned)t);
+    buf_fmt(&c->body, "    %s lore_t%u;\n", type_text(c, type), (unsigned)t);
     c->depth = base;
     push_value(c, temp_value(c, t, type));
     return t;
@@ -1907,7 +1907,7 @@ static CValue slot_value(CFn *c, uint32_t pos, TypeId type) {
     const char *suffix = type_suffix(c, type);
     memset(&v, 0, sizeof(v));
     need_slot_var(c, pos, type, suffix);
-    v.text = text_fmt(c, "ag_s%u_%s", (unsigned)pos, suffix);
+    v.text = text_fmt(c, "lore_s%u_%s", (unsigned)pos, suffix);
     v.len = strlen(v.text);
     v.type = type;
     v.flags = CV_ATOM | CV_NAMED | CV_SLOT | CV_OWN_SLOT;
@@ -1999,14 +1999,14 @@ static const char *zero_text(CFn *c, TypeId type) {
     case TY_U64: return "UINT64_C(0)";
     case TY_F32: return "0.0f";
     case TY_F64: return "0.0";
-    case TY_STR: return "((ag_str){ NULL, 0u })";
-    case TY_FN: return "((ag_fn){ NULL, NULL })";
+    case TY_STR: return "((lore_str){ NULL, 0u })";
+    case TY_FN: return "((lore_fn){ NULL, NULL })";
     case TY_SLICE_SHARED:
-    case TY_SLICE_MUT: return "((ag_slice){ NULL, 0u })";
+    case TY_SLICE_MUT: return "((lore_slice){ NULL, 0u })";
     case TY_STRUCT:
     case TY_ENUM:
     case TY_ARRAY:
-        return text_fmt(c, "((ag_ty_%u){0})", (unsigned)type);
+        return text_fmt(c, "((lore_ty_%u){0})", (unsigned)type);
     default: return "NULL";
     }
 }
@@ -2074,7 +2074,7 @@ static bool emit_call(CFn *c, const BcInstr *ins) {
         if (type_is_c_ptr_like(mod, callee->ret_type)) {
             buf_str(&call, "(void *)(uintptr_t)");
         } else if (type_is_c_fn_ptr(mod, callee->ret_type)) {
-            buf_str(&call, "(ag_generic_fn)");
+            buf_str(&call, "(lore_generic_fn)");
         }
     }
     emit_fn_name(&call, callee, ins->operand);
@@ -2343,7 +2343,7 @@ static bool emit_builtin(CFn *c, const BcInstr *ins) {
         const char *v = temp_operand(c, base + 1u);
         const char *m = operand(c, base);
         uint32_t out = push_declared(c, base, t);
-        buf_fmt(b, "    rt_mutex_swap(%s, &%s, &ag_t%u);\n", m, v,
+        buf_fmt(b, "    rt_mutex_swap(%s, &%s, &lore_t%u);\n", m, v,
                 (unsigned)out);
         return true;
     }
@@ -2478,7 +2478,7 @@ static bool emit_builtin(CFn *c, const BcInstr *ins) {
         const char *lo = operand(c, base + 1u);
         const char *hi = operand(c, base + 2u);
         uint32_t out = push_declared(c, base, rty);
-        buf_fmt(b, "    rt_str_slice(%s, %s, %s, &ag_t%u.ptr, &ag_t%u.len);\n",
+        buf_fmt(b, "    rt_str_slice(%s, %s, %s, &lore_t%u.ptr, &lore_t%u.len);\n",
                 s, lo, hi, (unsigned)out, (unsigned)out);
         return true;
     }
@@ -2486,14 +2486,14 @@ static bool emit_builtin(CFn *c, const BcInstr *ins) {
         const char *l = string_args(c, base);
         const char *r = string_args(c, base + 1u);
         uint32_t out = push_declared(c, base, rty);
-        buf_fmt(b, "    rt_str_concat(%s, %s, &ag_t%u.ptr, &ag_t%u.len);\n",
+        buf_fmt(b, "    rt_str_concat(%s, %s, &lore_t%u.ptr, &lore_t%u.len);\n",
                 l, r, (unsigned)out, (unsigned)out);
         return true;
     }
     case BI_ARG_AT: {
         const char *n = operand(c, base);
         uint32_t out = push_declared(c, base, rty);
-        buf_fmt(b, "    rt_arg_at(%s, &ag_t%u.ptr, &ag_t%u.len);\n", n,
+        buf_fmt(b, "    rt_arg_at(%s, &lore_t%u.ptr, &lore_t%u.len);\n", n,
                 (unsigned)out, (unsigned)out);
         return true;
     }
@@ -2504,7 +2504,7 @@ static bool emit_builtin(CFn *c, const BcInstr *ins) {
         uint32_t out = push_declared(c, base, rty);
         const char *fn = (BuiltinId)ins->operand == BI_FS_LIST_DIR
                              ? "rt_fs_list_dir" : "rt_fs_read_file";
-        buf_fmt(b, "    { const uint8_t *ag_p = NULL; uint32_t ag_n = 0; ag_t%u = %s(%s, &ag_p, &ag_n); if (ag_t%u) *(ag_str *)%s = (ag_str){ ag_p, ag_n }; }\n",
+        buf_fmt(b, "    { const uint8_t *lore_p = NULL; uint32_t lore_n = 0; lore_t%u = %s(%s, &lore_p, &lore_n); if (lore_t%u) *(lore_str *)%s = (lore_str){ lore_p, lore_n }; }\n",
                 (unsigned)out, fn, s, (unsigned)out, dst);
         return true;
     }
@@ -2566,32 +2566,32 @@ static bool emit_cast(CFn *c, const BcInstr *ins) {
             const char *cty = src_signed ? "int64_t" : "uint64_t";
             uint32_t out = push_declared(c, at, dst);
             uint32_t t = new_temp(c);
-            buf_fmt(&c->body, "    { %s ag_c%u = (%s)%s;\n", cty,
+            buf_fmt(&c->body, "    { %s lore_c%u = (%s)%s;\n", cty,
                     (unsigned)t, cty, x);
             if (dk == TY_I8) {
                 if (src_signed) {
                     buf_fmt(&c->body,
-                            "      if (ag_c%u < -128 || ag_c%u > 127) "
+                            "      if (lore_c%u < -128 || lore_c%u > 127) "
                             "rt_trap(RT_TRAP_R0002);\n",
                             (unsigned)t, (unsigned)t);
                 } else {
                     buf_fmt(&c->body,
-                            "      if (ag_c%u > 127u) rt_trap(RT_TRAP_R0002);\n",
+                            "      if (lore_c%u > 127u) rt_trap(RT_TRAP_R0002);\n",
                             (unsigned)t);
                 }
             } else {
                 if (src_signed) {
                     buf_fmt(&c->body,
-                            "      if (ag_c%u < 0 || ag_c%u > 255) "
+                            "      if (lore_c%u < 0 || lore_c%u > 255) "
                             "rt_trap(RT_TRAP_R0002);\n",
                             (unsigned)t, (unsigned)t);
                 } else {
                     buf_fmt(&c->body,
-                            "      if (ag_c%u > 255u) rt_trap(RT_TRAP_R0002);\n",
+                            "      if (lore_c%u > 255u) rt_trap(RT_TRAP_R0002);\n",
                             (unsigned)t);
                 }
             }
-            buf_fmt(&c->body, "      ag_t%u = (%s)ag_c%u; }\n",
+            buf_fmt(&c->body, "      lore_t%u = (%s)lore_c%u; }\n",
                     (unsigned)out, type_text(c, dst), (unsigned)t);
         }
         return true;
@@ -2631,14 +2631,14 @@ static bool emit_new_boxed(CFn *c, TypeId type, uint32_t base,
     const char *name = type_text(c, type);
     uint32_t t = new_temp(c);
     uint32_t k;
-    buf_fmt(&c->body, "    %s ag_t%u = (%s)rt_box_alloc_owned(sizeof(struct %s));\n",
+    buf_fmt(&c->body, "    %s lore_t%u = (%s)rt_box_alloc_owned(sizeof(struct %s));\n",
             name, (unsigned)t, name, name);
     if (tag != UINT32_MAX) {
-        buf_fmt(&c->body, "    ag_t%u->tag = %u;\n", (unsigned)t,
+        buf_fmt(&c->body, "    lore_t%u->tag = %u;\n", (unsigned)t,
                 (unsigned)tag);
     }
     for (k = 0; k < count; k++) {
-        buf_fmt(&c->body, "    ag_t%u->%sf%u = %s;\n", (unsigned)t, member,
+        buf_fmt(&c->body, "    lore_t%u->%sf%u = %s;\n", (unsigned)t, member,
                 (unsigned)k, operand(c, base + k));
     }
     c->depth = base;
@@ -2664,13 +2664,13 @@ static bool emit_slot_op(CFn *c, const BcInstr *ins) {
         uint32_t out = push_declared(c, d - 2u, st);
         /* Mirror rt_buf_get_fast's NULL (R0000) and bounds (R0010) traps,
          * then access the slot through its typed wrapper or aggregate type. */
-        buf_fmt(b, "    { RtBuf *ag_b = %s;\n", buf);
-        buf_str(b, "      if (ag_b == NULL) rt_trap(RT_TRAP_R0000);\n");
-        buf_fmt(b, "      int64_t ag_i = %s;\n", index);
-        buf_str(b, "      if ((uint64_t)ag_i >= ag_b->cap) rt_trap(RT_TRAP_R0010);\n");
-        buf_str(b, "      const uint8_t *restrict ag_slots = ag_b->slots;\n");
-        buf_fmt(b, "      ag_t%u = ", (unsigned)out);
-        emit_slot_place(b, c->mod, st, wrap, "ag_slots", size, true);
+        buf_fmt(b, "    { RtBuf *lore_b = %s;\n", buf);
+        buf_str(b, "      if (lore_b == NULL) rt_trap(RT_TRAP_R0000);\n");
+        buf_fmt(b, "      int64_t lore_i = %s;\n", index);
+        buf_str(b, "      if ((uint64_t)lore_i >= lore_b->cap) rt_trap(RT_TRAP_R0010);\n");
+        buf_str(b, "      const uint8_t *restrict lore_slots = lore_b->slots;\n");
+        buf_fmt(b, "      lore_t%u = ", (unsigned)out);
+        emit_slot_place(b, c->mod, st, wrap, "lore_slots", size, true);
         buf_str(b, "; }\n");
         break;
     }
@@ -2684,18 +2684,18 @@ static bool emit_slot_op(CFn *c, const BcInstr *ins) {
         c->depth = d - 3u;
         /* Mirror rt_buf_set_fast's NULL (R0000) and bounds (R0010) traps,
          * then access the slot through its typed wrapper or aggregate type. */
-        buf_fmt(b, "    { %s ag_v = %s;\n", type_text(c, st), value);
-        buf_fmt(b, "      RtBuf *ag_b = %s;\n", buf);
-        buf_str(b, "      if (ag_b == NULL) rt_trap(RT_TRAP_R0000);\n");
-        buf_fmt(b, "      int64_t ag_i = %s;\n", index);
-        buf_str(b, "      if ((uint64_t)ag_i >= ag_b->cap) rt_trap(RT_TRAP_R0010);\n");
+        buf_fmt(b, "    { %s lore_v = %s;\n", type_text(c, st), value);
+        buf_fmt(b, "      RtBuf *lore_b = %s;\n", buf);
+        buf_str(b, "      if (lore_b == NULL) rt_trap(RT_TRAP_R0000);\n");
+        buf_fmt(b, "      int64_t lore_i = %s;\n", index);
+        buf_str(b, "      if ((uint64_t)lore_i >= lore_b->cap) rt_trap(RT_TRAP_R0010);\n");
         /* A capacity is an int64_t, which lets the C compiler drop the
          * overflow check of the `len + 1` that follows a push. */
-        buf_str(b, "      if (ag_i < 0 || ag_i == INT64_MAX) __builtin_unreachable();\n");
-        buf_str(b, "      uint8_t *restrict ag_slots = ag_b->slots;\n");
+        buf_str(b, "      if (lore_i < 0 || lore_i == INT64_MAX) __builtin_unreachable();\n");
+        buf_str(b, "      uint8_t *restrict lore_slots = lore_b->slots;\n");
         buf_str(b, "      ");
-        emit_slot_place(b, c->mod, st, wrap, "ag_slots", size, false);
-        buf_str(b, " = ag_v; }\n");
+        emit_slot_place(b, c->mod, st, wrap, "lore_slots", size, false);
+        buf_str(b, " = lore_v; }\n");
         break;
     }
     case BC_SLOT_LOAD_LEN:
@@ -2704,17 +2704,17 @@ static bool emit_slot_op(CFn *c, const BcInstr *ins) {
         const char *index = operand(c, d - 2u);
         const char *len = operand(c, d - 1u);
         uint32_t out = push_declared(c, d - 3u, st);
-        buf_fmt(b, "    { RtBuf *ag_b = %s;\n", buf);
-        buf_str(b, "      if (ag_b == NULL) rt_trap(RT_TRAP_R0000);\n");
-        buf_fmt(b, "      int64_t ag_i = %s;\n", index);
-        buf_fmt(b, "      int64_t ag_l = %s; (void)ag_l;\n", len);
+        buf_fmt(b, "    { RtBuf *lore_b = %s;\n", buf);
+        buf_str(b, "      if (lore_b == NULL) rt_trap(RT_TRAP_R0000);\n");
+        buf_fmt(b, "      int64_t lore_i = %s;\n", index);
+        buf_fmt(b, "      int64_t lore_l = %s; (void)lore_l;\n", len);
         if (ins->op == (uint8_t)BC_SLOT_LOAD_LEN) {
-            buf_str(b, "      if (ag_l <= 0 || (uint64_t)ag_i >= (uint64_t)ag_l) rt_trap(RT_TRAP_R0010);\n");
+            buf_str(b, "      if (lore_l <= 0 || (uint64_t)lore_i >= (uint64_t)lore_l) rt_trap(RT_TRAP_R0010);\n");
         }
-        buf_str(b, "      if (ag_i < 0) __builtin_unreachable();\n");
-        buf_str(b, "      const uint8_t *restrict ag_slots = ag_b->slots;\n");
-        buf_fmt(b, "      ag_t%u = ", (unsigned)out);
-        emit_slot_place(b, c->mod, st, wrap, "ag_slots", size, true);
+        buf_str(b, "      if (lore_i < 0) __builtin_unreachable();\n");
+        buf_str(b, "      const uint8_t *restrict lore_slots = lore_b->slots;\n");
+        buf_fmt(b, "      lore_t%u = ", (unsigned)out);
+        emit_slot_place(b, c->mod, st, wrap, "lore_slots", size, true);
         buf_str(b, "; }\n");
         break;
     }
@@ -2725,15 +2725,15 @@ static bool emit_slot_op(CFn *c, const BcInstr *ins) {
         const char *len = operand(c, d - 1u);
         TypeId ref_ty = (ins->imm & 1u) != 0 ? c->mut_ref[st] : c->shared_ref[st];
         uint32_t out = push_declared(c, d - 3u, ref_ty);
-        buf_fmt(b, "    { RtBuf *ag_b = %s;\n", buf);
-        buf_str(b, "      if (ag_b == NULL) rt_trap(RT_TRAP_R0000);\n");
-        buf_fmt(b, "      int64_t ag_i = %s;\n", index);
-        buf_fmt(b, "      int64_t ag_l = %s; (void)ag_l;\n", len);
+        buf_fmt(b, "    { RtBuf *lore_b = %s;\n", buf);
+        buf_str(b, "      if (lore_b == NULL) rt_trap(RT_TRAP_R0000);\n");
+        buf_fmt(b, "      int64_t lore_i = %s;\n", index);
+        buf_fmt(b, "      int64_t lore_l = %s; (void)lore_l;\n", len);
         if (ins->op == (uint8_t)BC_SLOT_REF_LEN) {
-            buf_str(b, "      if (ag_l <= 0 || (uint64_t)ag_i >= (uint64_t)ag_l) rt_trap(RT_TRAP_R0010);\n");
+            buf_str(b, "      if (lore_l <= 0 || (uint64_t)lore_i >= (uint64_t)lore_l) rt_trap(RT_TRAP_R0010);\n");
         }
-        buf_str(b, "      if (ag_i < 0) __builtin_unreachable();\n");
-        buf_fmt(b, "      ag_t%u = (void *)(ag_b->slots + (size_t)ag_i * %uu); }\n",
+        buf_str(b, "      if (lore_i < 0) __builtin_unreachable();\n");
+        buf_fmt(b, "      lore_t%u = (void *)(lore_b->slots + (size_t)lore_i * %uu); }\n",
                 (unsigned)out, size);
         break;
     }
@@ -2746,21 +2746,21 @@ static bool emit_slot_op(CFn *c, const BcInstr *ins) {
         uint32_t out;
         before_memory_write(c, d - 4u);
         out = push_declared(c, d - 4u, st);
-        buf_fmt(b, "    { %s ag_v = %s;\n", type_text(c, st), value);
-        buf_fmt(b, "      RtBuf *ag_b = %s;\n", buf);
-        buf_str(b, "      if (ag_b == NULL) rt_trap(RT_TRAP_R0000);\n");
-        buf_fmt(b, "      int64_t ag_i = %s;\n", index);
-        buf_fmt(b, "      int64_t ag_l = %s; (void)ag_l;\n", len);
+        buf_fmt(b, "    { %s lore_v = %s;\n", type_text(c, st), value);
+        buf_fmt(b, "      RtBuf *lore_b = %s;\n", buf);
+        buf_str(b, "      if (lore_b == NULL) rt_trap(RT_TRAP_R0000);\n");
+        buf_fmt(b, "      int64_t lore_i = %s;\n", index);
+        buf_fmt(b, "      int64_t lore_l = %s; (void)lore_l;\n", len);
         if (ins->op == (uint8_t)BC_SLOT_REPLACE_LEN) {
-            buf_str(b, "      if (ag_l <= 0 || (uint64_t)ag_i >= (uint64_t)ag_l) rt_trap(RT_TRAP_R0010);\n");
+            buf_str(b, "      if (lore_l <= 0 || (uint64_t)lore_i >= (uint64_t)lore_l) rt_trap(RT_TRAP_R0010);\n");
         }
-        buf_str(b, "      if (ag_i < 0) __builtin_unreachable();\n");
-        buf_str(b, "      uint8_t *restrict ag_slots = ag_b->slots;\n");
-        buf_fmt(b, "      ag_t%u = ", (unsigned)out);
-        emit_slot_place(b, c->mod, st, wrap, "ag_slots", size, true);
+        buf_str(b, "      if (lore_i < 0) __builtin_unreachable();\n");
+        buf_str(b, "      uint8_t *restrict lore_slots = lore_b->slots;\n");
+        buf_fmt(b, "      lore_t%u = ", (unsigned)out);
+        emit_slot_place(b, c->mod, st, wrap, "lore_slots", size, true);
         buf_str(b, ";\n      ");
-        emit_slot_place(b, c->mod, st, wrap, "ag_slots", size, false);
-        buf_str(b, " = ag_v; }\n");
+        emit_slot_place(b, c->mod, st, wrap, "lore_slots", size, false);
+        buf_str(b, " = lore_v; }\n");
         break;
     }
     case BC_SLOT_RESERVE: {
@@ -2778,11 +2778,11 @@ static bool emit_slot_op(CFn *c, const BcInstr *ins) {
         const char *index = operand(c, d - 1u);
         TypeId ref_ty = (ins->imm & 1u) != 0 ? c->mut_ref[st] : c->shared_ref[st];
         uint32_t out = push_declared(c, d - 2u, ref_ty);
-        buf_fmt(b, "    { RtBuf *ag_b = %s;\n", buf);
-        buf_str(b, "      if (ag_b == NULL) rt_trap(RT_TRAP_R0000);\n");
-        buf_fmt(b, "      int64_t ag_i = %s;\n", index);
-        buf_str(b, "      if ((uint64_t)ag_i >= ag_b->cap) rt_trap(RT_TRAP_R0010);\n");
-        buf_fmt(b, "      ag_t%u = (void *)(ag_b->slots + (size_t)ag_i * %uu); }\n",
+        buf_fmt(b, "    { RtBuf *lore_b = %s;\n", buf);
+        buf_str(b, "      if (lore_b == NULL) rt_trap(RT_TRAP_R0000);\n");
+        buf_fmt(b, "      int64_t lore_i = %s;\n", index);
+        buf_str(b, "      if ((uint64_t)lore_i >= lore_b->cap) rt_trap(RT_TRAP_R0010);\n");
+        buf_fmt(b, "      lore_t%u = (void *)(lore_b->slots + (size_t)lore_i * %uu); }\n",
                 (unsigned)out, size);
         break;
     }
@@ -2793,7 +2793,7 @@ static bool emit_slot_op(CFn *c, const BcInstr *ins) {
         const char *base = operand(c, d - 1u);
         uint32_t out = push_declared(c, d - 1u, ref_ty);
         /* A recursive struct is a pointer to its fields. */
-        buf_fmt(b, "    ag_t%u = (void *)&(%s(", (unsigned)out,
+        buf_fmt(b, "    lore_t%u = (void *)&(%s(", (unsigned)out,
                 layout_type_is_recursive(c->mod, st) ? "*" : "");
         emit_value_type(b, c->mod, st);
         buf_fmt(b, " *)%s)->f%u;\n", base, (unsigned)field);
@@ -2808,7 +2808,7 @@ static bool emit_slot_op(CFn *c, const BcInstr *ins) {
         uint32_t out = push_declared(c, d - 2u, ref_ty);
         buf_fmt(b, "    if ((uint64_t)%s >= %uu) rt_trap(RT_TRAP_R0010);\n",
                 idx, (unsigned)c->mod->types[st].array_len);
-        buf_fmt(b, "    ag_t%u = (void *)&((%s *)%s)->d[%s];\n",
+        buf_fmt(b, "    lore_t%u = (void *)&((%s *)%s)->d[%s];\n",
                 (unsigned)out, type_text(c, st), ref, idx);
         break;
     }
@@ -2825,20 +2825,20 @@ static bool emit_slot_op(CFn *c, const BcInstr *ins) {
         limit = operand(c, base + 2u);
         value = operand(c, base + 3u);
         out = push_declared(c, base, (TypeId)TID_I64);
-        buf_fmt(b, "    { %s ag_v = %s;\n", type_text(c, st), value);
-        buf_fmt(b, "      RtBuf *ag_b = %s;\n", buf);
-        buf_str(b, "      uint8_t *restrict ag_slots = (ag_b != NULL) ? ag_b->slots : NULL;\n");
-        buf_fmt(b, "      int64_t ag_i = %s;\n", index);
-        buf_fmt(b, "      int64_t ag_c = %s;\n", limit);
-        buf_str(b, "      int64_t ag_r = -1;\n"
-                   "      if ((uint64_t)ag_i < (ag_c > 0 ? (uint64_t)ag_c : 0u) &&\n"
-                   "          ag_b != NULL && (uint64_t)ag_i < ag_b->cap) {\n");
+        buf_fmt(b, "    { %s lore_v = %s;\n", type_text(c, st), value);
+        buf_fmt(b, "      RtBuf *lore_b = %s;\n", buf);
+        buf_str(b, "      uint8_t *restrict lore_slots = (lore_b != NULL) ? lore_b->slots : NULL;\n");
+        buf_fmt(b, "      int64_t lore_i = %s;\n", index);
+        buf_fmt(b, "      int64_t lore_c = %s;\n", limit);
+        buf_str(b, "      int64_t lore_r = -1;\n"
+                   "      if ((uint64_t)lore_i < (lore_c > 0 ? (uint64_t)lore_c : 0u) &&\n"
+                   "          lore_b != NULL && (uint64_t)lore_i < lore_b->cap) {\n");
         buf_str(b, "        ");
-        emit_slot_place(b, c->mod, st, wrap, "ag_slots", size, false);
-        buf_str(b, " = ag_v;\n");
-        buf_str(b, "        ag_r = ag_i + 1;\n"
+        emit_slot_place(b, c->mod, st, wrap, "lore_slots", size, false);
+        buf_str(b, " = lore_v;\n");
+        buf_str(b, "        lore_r = lore_i + 1;\n"
                    "      }\n");
-        buf_fmt(b, "      ag_t%u = ag_r; }\n", (unsigned)out);
+        buf_fmt(b, "      lore_t%u = lore_r; }\n", (unsigned)out);
         break;
     }
     default: { /* BC_SLOT_GET_OPT */
@@ -2848,25 +2848,25 @@ static bool emit_slot_op(CFn *c, const BcInstr *ins) {
         const char *index = operand(c, base + 1u);
         const char *limit = operand(c, base + 2u);
         uint32_t out = push_declared(c, base, opt);
-        buf_fmt(b, "    { ag_ty_%u ag_o = {0};\n", (unsigned)opt);
-        buf_fmt(b, "      RtBuf *ag_b_raw = %s;\n", buf);
+        buf_fmt(b, "    { lore_ty_%u lore_o = {0};\n", (unsigned)opt);
+        buf_fmt(b, "      RtBuf *lore_b_raw = %s;\n", buf);
         /* Select the empty-buffer sentinel without a branch so the field loads
          * below stay unconditional and can be hoisted out of read loops. */
-        buf_str(b, "      uintptr_t ag_b_mask = (uintptr_t)0 - (uintptr_t)(ag_b_raw != NULL);\n"
-                   "      const RtBuf *ag_b = (const RtBuf *)(((uintptr_t)ag_b_raw & ag_b_mask) | ((uintptr_t)&ag_buf_zero & ~ag_b_mask));\n");
-        buf_str(b, "      uint8_t *restrict ag_slots = ag_b->slots;\n");
-        buf_fmt(b, "      int64_t ag_i = %s;\n", index);
-        buf_fmt(b, "      int64_t ag_l = %s;\n", limit);
-        buf_str(b, "      uint64_t ag_cap = (uint64_t)ag_b->cap;\n"
-                   "      uint64_t ag_lim = ag_l > 0 ? (uint64_t)ag_l : 0u;\n"
-                   "      if (ag_lim > ag_cap) ag_lim = ag_cap;\n"
-                   "      if ((uint64_t)ag_i < ag_lim) {\n");
-        buf_str(b, "        ag_o.tag = 1u;\n");
-        buf_str(b, "        ag_o.u.v1.f0 = ");
-        emit_slot_place(b, c->mod, st, wrap, "ag_slots", size, true);
+        buf_str(b, "      uintptr_t lore_b_mask = (uintptr_t)0 - (uintptr_t)(lore_b_raw != NULL);\n"
+                   "      const RtBuf *lore_b = (const RtBuf *)(((uintptr_t)lore_b_raw & lore_b_mask) | ((uintptr_t)&lore_buf_zero & ~lore_b_mask));\n");
+        buf_str(b, "      uint8_t *restrict lore_slots = lore_b->slots;\n");
+        buf_fmt(b, "      int64_t lore_i = %s;\n", index);
+        buf_fmt(b, "      int64_t lore_l = %s;\n", limit);
+        buf_str(b, "      uint64_t lore_cap = (uint64_t)lore_b->cap;\n"
+                   "      uint64_t lore_lim = lore_l > 0 ? (uint64_t)lore_l : 0u;\n"
+                   "      if (lore_lim > lore_cap) lore_lim = lore_cap;\n"
+                   "      if ((uint64_t)lore_i < lore_lim) {\n");
+        buf_str(b, "        lore_o.tag = 1u;\n");
+        buf_str(b, "        lore_o.u.v1.f0 = ");
+        emit_slot_place(b, c->mod, st, wrap, "lore_slots", size, true);
         buf_str(b, ";\n");
         buf_str(b, "      }\n");
-        buf_fmt(b, "      ag_t%u = ag_o; }\n", (unsigned)out);
+        buf_fmt(b, "      lore_t%u = lore_o; }\n", (unsigned)out);
         break;
     }
     }
@@ -2895,7 +2895,7 @@ static bool emit_slice_op(CFn *c, const BcInstr *ins) {
         }
         c->locals[local] |= CL_USED | CL_READ;
         push_expr(c, d, (TypeId)ins->operand, 0,
-                  "((ag_slice){ (void *)&ag_l%u.d[0], UINT64_C(%u) })",
+                  "((lore_slice){ (void *)&lore_l%u.d[0], UINT64_C(%u) })",
                   (unsigned)local, (unsigned)mod->types[at].array_len);
         return true;
     }
@@ -2915,11 +2915,11 @@ static bool emit_slice_op(CFn *c, const BcInstr *ins) {
         }
         name = type_text(c, elem);
         t = new_temp(c);
-        buf_fmt(b, "    ag_slice ag_t%u = { rt_slice_alloc(UINT64_C(%u), %uu), UINT64_C(%u) };\n",
+        buf_fmt(b, "    lore_slice lore_t%u = { rt_slice_alloc(UINT64_C(%u), %uu), UINT64_C(%u) };\n",
                 (unsigned)t, (unsigned)count, (unsigned)tl.size,
                 (unsigned)count);
         for (k = 0; k < count; k++) {
-            buf_fmt(b, "    ((%s *)ag_t%u.ptr)[%u] = %s;\n", name,
+            buf_fmt(b, "    ((%s *)lore_t%u.ptr)[%u] = %s;\n", name,
                     (unsigned)t, (unsigned)k, operand(c, base + k));
         }
         c->depth = base;
@@ -2956,7 +2956,7 @@ static bool emit_slice_op(CFn *c, const BcInstr *ins) {
         out = push_declared(c, base, ref_ty);
         buf_fmt(b, "    if ((uint64_t)%s >= %s.len || %s.ptr == NULL) rt_trap(RT_TRAP_R0010);\n",
                 ix, sl, sl);
-        buf_fmt(b, "    ag_t%u = (void *)((uint8_t *)%s.ptr + (size_t)%s * %uu);\n",
+        buf_fmt(b, "    lore_t%u = (void *)((uint8_t *)%s.ptr + (size_t)%s * %uu);\n",
                 (unsigned)out, sl, ix, (unsigned)tl.size);
         return true;
     }
@@ -2988,13 +2988,13 @@ static bool emit_slice_op(CFn *c, const BcInstr *ins) {
         }
         hi = (flags & 2u) != 0 ? atom(c, ix) : len;
         out = push_declared(c, b0, st);
-        buf_fmt(b, "    { RtBuf *ag_b = %s;\n", buf);
-        buf_str(b, "      if (ag_b == NULL) rt_trap(RT_TRAP_R0000);\n");
+        buf_fmt(b, "    { RtBuf *lore_b = %s;\n", buf);
+        buf_str(b, "      if (lore_b == NULL) rt_trap(RT_TRAP_R0000);\n");
         buf_fmt(b, "      if (%s < 0 || %s < %s || (uint64_t)%s > (uint64_t)%s) rt_trap(RT_TRAP_R0010);\n",
                 lo, hi, lo, hi, len);
-        buf_fmt(b, "      ag_t%u.ptr = ag_b->slots == NULL ? NULL : (void *)(ag_b->slots + (size_t)%s * %uu);\n",
+        buf_fmt(b, "      lore_t%u.ptr = lore_b->slots == NULL ? NULL : (void *)(lore_b->slots + (size_t)%s * %uu);\n",
                 (unsigned)out, lo, (unsigned)tl.size);
-        buf_fmt(b, "      ag_t%u.len = (uint64_t)((%s) - (%s));\n",
+        buf_fmt(b, "      lore_t%u.len = (uint64_t)((%s) - (%s));\n",
                 (unsigned)out, hi, lo);
         buf_str(b, "    }\n");
         return true;
@@ -3019,7 +3019,7 @@ static bool emit_slice_op(CFn *c, const BcInstr *ins) {
             buf_fmt(b, "    if (%s < 0 || %s < %s || (uint64_t)%s > %s.len) rt_trap(RT_TRAP_R0010);\n",
                     i, hi, i, hi, s);
             push_expr(c, base, st, 0,
-                      "((ag_slice){ %s.ptr == NULL ? NULL : (void *)((uintptr_t)%s.ptr + (uintptr_t)%s * %uu), (uint64_t)(%s - %s) })",
+                      "((lore_slice){ %s.ptr == NULL ? NULL : (void *)((uintptr_t)%s.ptr + (uintptr_t)%s * %uu), (uint64_t)(%s - %s) })",
                       s, s, i, (unsigned)tl.size, hi, i);
             return true;
         }
@@ -3183,7 +3183,7 @@ static bool emit_aggregate_op(CFn *c, const BcInstr *ins) {
         if (boxed) {
             return emit_new_boxed(c, type, base, "", td->nfields, UINT32_MAX);
         }
-        push_expr(c, base, type, 0, "((ag_ty_%u){ %s })", (unsigned)type,
+        push_expr(c, base, type, 0, "((lore_ty_%u){ %s })", (unsigned)type,
                   td->nfields == 0 ? "0"
                                    : operand_list(c, base, td->nfields));
         return true;
@@ -3198,11 +3198,11 @@ static bool emit_aggregate_op(CFn *c, const BcInstr *ins) {
                                   nargs, variant);
         }
         if (nargs == 0) {
-            push_expr(c, base, type, 0, "((ag_ty_%u){ .tag = %u })",
+            push_expr(c, base, type, 0, "((lore_ty_%u){ .tag = %u })",
                       (unsigned)type, (unsigned)variant);
         } else {
             push_expr(c, base, type, 0,
-                      "((ag_ty_%u){ .tag = %u, .u.v%u = { %s } })",
+                      "((lore_ty_%u){ .tag = %u, .u.v%u = { %s } })",
                       (unsigned)type, (unsigned)variant, (unsigned)variant,
                       operand_list(c, base, nargs));
         }
@@ -3210,7 +3210,7 @@ static bool emit_aggregate_op(CFn *c, const BcInstr *ins) {
     }
     case BC_ARRAY_NEW: {
         uint32_t base = d - td->array_len;
-        push_expr(c, base, type, 0, "((ag_ty_%u){ .d = { %s } })",
+        push_expr(c, base, type, 0, "((lore_ty_%u){ .d = { %s } })",
                   (unsigned)type,
                   td->array_len == 0 ? "0"
                                      : operand_list(c, base, td->array_len));
@@ -3256,7 +3256,7 @@ static bool emit_aggregate_op(CFn *c, const BcInstr *ins) {
             c->locals[local] |= CL_READ;
             before_memory_write(c, d - 1u);
         }
-        buf_fmt(b, "    ag_l%u%sf%u = %s;\n", (unsigned)local, sel,
+        buf_fmt(b, "    lore_l%u%sf%u = %s;\n", (unsigned)local, sel,
                 (unsigned)field, operand(c, d - 1u));
         c->depth = d - 1u;
         return true;
@@ -3264,11 +3264,11 @@ static bool emit_aggregate_op(CFn *c, const BcInstr *ins) {
     case BC_FIELD_SET_REF:
         before_memory_write(c, d - 2u);
         if (boxed) {
-            buf_fmt(b, "    (*(ag_ty_%u *)%s)->f%u = %s;\n", (unsigned)type,
+            buf_fmt(b, "    (*(lore_ty_%u *)%s)->f%u = %s;\n", (unsigned)type,
                     operand(c, d - 2u), (unsigned)ins->imm,
                     operand(c, d - 1u));
         } else {
-            buf_fmt(b, "    ((ag_ty_%u *)%s)->f%u = %s;\n", (unsigned)type,
+            buf_fmt(b, "    ((lore_ty_%u *)%s)->f%u = %s;\n", (unsigned)type,
                     operand(c, d - 2u), (unsigned)ins->imm,
                     operand(c, d - 1u));
         }
@@ -3300,7 +3300,7 @@ static bool emit_aggregate_op(CFn *c, const BcInstr *ins) {
         } else {
             i = operand(c, d - 2u);
         }
-        buf_fmt(b, "    ag_l%u.d[%s] = %s;\n", (unsigned)local, i,
+        buf_fmt(b, "    lore_l%u.d[%s] = %s;\n", (unsigned)local, i,
                 operand(c, d - 1u));
         c->depth = d - 2u;
         return true;
@@ -3349,22 +3349,22 @@ static void emit_global_load(CFn *c, uint32_t index) {
     TypeKind gk = bc_kind_of(c->mod, g->type);
     uint32_t d = c->depth;
     if ((g->flags & BC_GLOBAL_TLS) != 0) {
-        push_expr(c, d, g->type, CV_MEM, "ag_g_%u", (unsigned)index);
+        push_expr(c, d, g->type, CV_MEM, "lore_g_%u", (unsigned)index);
     } else if ((g->flags & BC_GLOBAL_ATOMIC) != 0) {
         before_memory_write(c, d);
         if (gk == TY_F32 || gk == TY_F64) {
-            push_now(c, d, g->type, "rt_atomic_load_%s(&ag_g_%u)",
+            push_now(c, d, g->type, "rt_atomic_load_%s(&lore_g_%u)",
                      gk == TY_F32 ? "f32" : "f64", (unsigned)index);
         } else {
             push_now(c, d, g->type,
-                     "__atomic_load_n(&ag_g_%u, __ATOMIC_SEQ_CST)",
+                     "__atomic_load_n(&lore_g_%u, __ATOMIC_SEQ_CST)",
                      (unsigned)index);
         }
     } else {
         uint32_t t;
         before_memory_write(c, d);
         t = push_declared(c, d, g->type);
-        buf_fmt(&c->body, "    rt_global_lock(); ag_t%u = ag_g_%u; rt_global_unlock();\n",
+        buf_fmt(&c->body, "    rt_global_lock(); lore_t%u = lore_g_%u; rt_global_unlock();\n",
                 (unsigned)t, (unsigned)index);
     }
 }
@@ -3376,19 +3376,19 @@ static void emit_global_store(CFn *c, uint32_t index) {
     const char *v = operand(c, at);
     before_memory_write(c, at);
     if ((g->flags & BC_GLOBAL_TLS) != 0) {
-        buf_fmt(&c->body, "    ag_g_%u = %s;\n", (unsigned)index, v);
+        buf_fmt(&c->body, "    lore_g_%u = %s;\n", (unsigned)index, v);
     } else if ((g->flags & BC_GLOBAL_ATOMIC) != 0) {
         if (gk == TY_F32 || gk == TY_F64) {
-            buf_fmt(&c->body, "    rt_atomic_store_%s(&ag_g_%u, %s);\n",
+            buf_fmt(&c->body, "    rt_atomic_store_%s(&lore_g_%u, %s);\n",
                     gk == TY_F32 ? "f32" : "f64", (unsigned)index, v);
         } else {
             buf_fmt(&c->body,
-                    "    __atomic_store_n(&ag_g_%u, %s, __ATOMIC_SEQ_CST);\n",
+                    "    __atomic_store_n(&lore_g_%u, %s, __ATOMIC_SEQ_CST);\n",
                     (unsigned)index, v);
         }
     } else {
         buf_fmt(&c->body,
-                "    rt_global_lock(); ag_g_%u = %s; rt_global_unlock();\n",
+                "    rt_global_lock(); lore_g_%u = %s; rt_global_unlock();\n",
                 (unsigned)index, v);
     }
     c->depth = at;
@@ -3407,13 +3407,13 @@ static bool emit_str_from(CFn *c, const BcInstr *ins) {
     }
     t = push_declared(c, at, (TypeId)TID_STR);
     if (ins->imm == 0 && src != (TypeId)TID_STR) {
-        buf_fmt(&c->body, "    rt_str_from_%s(%s, &ag_t%u.ptr, &ag_t%u.len);\n",
+        buf_fmt(&c->body, "    rt_str_from_%s(%s, &lore_t%u.ptr, &lore_t%u.len);\n",
                 src == (TypeId)TID_BOOL ? "bool" : type_suffix(c, src), arg,
                 (unsigned)t, (unsigned)t);
     } else {
         buf_fmt(&c->body,
                 "    rt_str_fmt_%s(%s, UINT64_C(0x%016" PRIX64
-                "), &ag_t%u.ptr, &ag_t%u.len);\n",
+                "), &lore_t%u.ptr, &lore_t%u.len);\n",
                 src == (TypeId)TID_BOOL ? "bool" : type_suffix(c, src), arg,
                 ins->imm, (unsigned)t, (unsigned)t);
     }
@@ -3435,20 +3435,20 @@ static bool emit_closure_op(CFn *c, const BcInstr *ins) {
             return cfn_fail(c, "invalid closure creation in C emitter");
         }
         if (ncap == 0) {
-            push_expr(c, base, ft, 0, "((ag_fn){ &ag_invoke_%u, NULL })",
+            push_expr(c, base, ft, 0, "((lore_fn){ &lore_invoke_%u, NULL })",
                       (unsigned)target);
             return true;
         }
         t = new_temp(c);
-        buf_fmt(b, "    ag_env_%u *ag_t%u = (ag_env_%u *)rt_box_alloc(sizeof(ag_env_%u));\n",
+        buf_fmt(b, "    lore_env_%u *lore_t%u = (lore_env_%u *)rt_box_alloc(sizeof(lore_env_%u));\n",
                 (unsigned)target, (unsigned)t, (unsigned)target,
                 (unsigned)target);
         for (cj = 0; cj < ncap; cj++) {
-            buf_fmt(b, "    ag_t%u->c%u = %s;\n", (unsigned)t, (unsigned)cj,
+            buf_fmt(b, "    lore_t%u->c%u = %s;\n", (unsigned)t, (unsigned)cj,
                     operand(c, base + cj));
         }
         c->depth = base;
-        push_expr(c, base, ft, CV_NAMED, "((ag_fn){ &ag_invoke_%u, ag_t%u })",
+        push_expr(c, base, ft, CV_NAMED, "((lore_fn){ &lore_invoke_%u, lore_t%u })",
                   (unsigned)target, (unsigned)t);
         return true;
     }
@@ -3472,23 +3472,23 @@ static bool emit_closure_op(CFn *c, const BcInstr *ins) {
                 (void)temp_operand(c, base + cj);
             }
             t = new_temp(c);
-            buf_fmt(b, "    const void *const ag_t%u[%u] = { ", (unsigned)t,
+            buf_fmt(b, "    const void *const lore_t%u[%u] = { ", (unsigned)t,
                     (unsigned)np);
             for (cj = 0; cj < np; cj++) {
                 buf_fmt(b, "%s&%s", cj == 0 ? "" : ", ",
                         operand(c, base + cj));
             }
             buf_str(b, " };\n");
-            args = text_fmt(c, "ag_t%u", (unsigned)t);
+            args = text_fmt(c, "lore_t%u", (unsigned)t);
         }
         if (ftd->base == (TypeId)TID_VOID) {
             buf_fmt(b, "    %s.invoke(%s.env, %s, NULL);\n", f, f, args);
             c->depth = base;
         } else {
             uint32_t t = new_temp(c);
-            buf_fmt(b, "    %s ag_t%u = {0};\n", type_text(c, ftd->base),
+            buf_fmt(b, "    %s lore_t%u = {0};\n", type_text(c, ftd->base),
                     (unsigned)t);
-            buf_fmt(b, "    %s.invoke(%s.env, %s, &ag_t%u);\n", f, f, args,
+            buf_fmt(b, "    %s.invoke(%s.env, %s, &lore_t%u);\n", f, f, args,
                     (unsigned)t);
             c->depth = base;
             push_value(c, temp_value(c, t, ftd->base));
@@ -3555,7 +3555,7 @@ static bool emit_instr(CFn *c, const BcInstr *ins) {
     }
     case BC_PUSH_STR:
         push_const(c, (TypeId)TID_STR,
-                   text_fmt(c, "((ag_str){ ag_strtab_%u, UINT32_C(%u) })",
+                   text_fmt(c, "((lore_str){ lore_strtab_%u, UINT32_C(%u) })",
                             (unsigned)ins->operand,
                             (unsigned)mod->strings[ins->operand].len));
         c->stack[d].string = ins->operand;
@@ -3566,7 +3566,7 @@ static bool emit_instr(CFn *c, const BcInstr *ins) {
     }
     case BC_PUSH_FN:
         push_const(c, (TypeId)ins->imm,
-                   text_fmt(c, "((ag_generic_fn)&ag_cb_trampoline_%u)",
+                   text_fmt(c, "((lore_generic_fn)&lore_cb_trampoline_%u)",
                             (unsigned)ins->operand));
         break;
     case BC_ZERO:
@@ -3599,7 +3599,7 @@ static bool emit_instr(CFn *c, const BcInstr *ins) {
         break;
     case BC_STORE: {
         const char *v = operand(c, d - 1u);
-        const char *name = text_fmt(c, "ag_l%u", (unsigned)ins->operand);
+        const char *name = text_fmt(c, "lore_l%u", (unsigned)ins->operand);
         if (strcmp(v, name) == 0) {
             buf_fmt(b, "    (void)%s;\n", name);
             c->depth = d - 1u;
@@ -3622,7 +3622,7 @@ static bool emit_instr(CFn *c, const BcInstr *ins) {
         if (ref_ty == TID_INVALID) {
             return cfn_fail(c, "missing global reference type");
         }
-        push_expr(c, d, ref_ty, CV_ATOM, "((void *)&ag_g_%u)",
+        push_expr(c, d, ref_ty, CV_ATOM, "((void *)&lore_g_%u)",
                   (unsigned)ins->operand);
         break;
     }
@@ -3630,7 +3630,7 @@ static bool emit_instr(CFn *c, const BcInstr *ins) {
         TypeId t = c->fn->local_types[ins->operand];
         c->locals[ins->operand] |= CL_USED | CL_READ;
         push_expr(c, d, ins->imm != 0 ? c->mut_ref[t] : c->shared_ref[t],
-                  CV_ATOM, "((void *)&ag_l%u)", (unsigned)ins->operand);
+                  CV_ATOM, "((void *)&lore_l%u)", (unsigned)ins->operand);
         break;
     }
     case BC_POP:
@@ -3682,7 +3682,7 @@ static bool emit_instr(CFn *c, const BcInstr *ins) {
         const BcTypeDef *ftd = &mod->types[ins->operand];
         uint32_t nargs = (uint32_t)ins->imm;
         uint32_t base = d - nargs - 1u;
-        const char *text = text_fmt(c, "ag_fninvoke_%u(%s)",
+        const char *text = text_fmt(c, "lore_fninvoke_%u(%s)",
                                     (unsigned)ins->operand,
                                     operand_list(c, base, nargs + 1u));
         before_memory_write(c, base);
@@ -3716,7 +3716,7 @@ static bool emit_instr(CFn *c, const BcInstr *ins) {
         TypeId pt = mod->types[et].variants[variant].field_types[field];
         c->locals[ins->operand] |= CL_USED | CL_READ | CL_ADDRESSED;
         push_expr(c, d, c->shared_ref[pt], CV_ATOM | CV_NAMED,
-                  "((void *)&ag_l%u%su.v%u.f%u)", (unsigned)ins->operand,
+                  "((void *)&lore_l%u%su.v%u.f%u)", (unsigned)ins->operand,
                   type_is_boxed(c, et) ? "->" : ".", (unsigned)variant,
                   (unsigned)field);
         break;
@@ -3760,18 +3760,18 @@ static bool emit_instr(CFn *c, const BcInstr *ins) {
         uint32_t k;
         before_memory_write(c, base);
         t = new_temp(c);
-        buf_fmt(b, "    ag_spawn_args_%u *ag_t%u = (ag_spawn_args_%u *)rt_alloc_checked(sizeof(*ag_t%u));\n",
+        buf_fmt(b, "    lore_spawn_args_%u *lore_t%u = (lore_spawn_args_%u *)rt_alloc_checked(sizeof(*lore_t%u));\n",
                 (unsigned)ins->operand, (unsigned)t, (unsigned)ins->operand,
                 (unsigned)t);
         if (nargs == 0) {
-            buf_fmt(b, "    ag_t%u->d = 0;\n", (unsigned)t);
+            buf_fmt(b, "    lore_t%u->d = 0;\n", (unsigned)t);
         }
         for (k = 0; k < nargs; k++) {
-            buf_fmt(b, "    ag_t%u->a%u = %s;\n", (unsigned)t, (unsigned)k,
+            buf_fmt(b, "    lore_t%u->a%u = %s;\n", (unsigned)t, (unsigned)k,
                     operand(c, base + k));
         }
         push_now(c, base, (TypeId)TID_THREAD,
-                 "%s(ag_spawn_trampoline_%u, ag_t%u)",
+                 "%s(lore_spawn_trampoline_%u, lore_t%u)",
                  is_async ? "rt_task_spawn" : "rt_thread_spawn",
                  (unsigned)ins->operand, (unsigned)t);
         break;
@@ -3845,11 +3845,11 @@ static bool emit_instr(CFn *c, const BcInstr *ins) {
     case BC_EXC_TAKE: {
         unsigned slot = (unsigned)ins->operand;
         before_local_write(c, d, ins->operand);
-        buf_str(b, "    { RtException ag_ex = rt_exc_take();\n");
-        buf_fmt(b, "      ag_l%u.tag = ag_ex.tag;\n", slot);
-        buf_fmt(b, "      if (ag_ex.tag == 0u) ag_l%u.u.v0.f0 = (ag_str){ ag_ex.str, ag_ex.str_len };\n",
+        buf_str(b, "    { RtException lore_ex = rt_exc_take();\n");
+        buf_fmt(b, "      lore_l%u.tag = lore_ex.tag;\n", slot);
+        buf_fmt(b, "      if (lore_ex.tag == 0u) lore_l%u.u.v0.f0 = (lore_str){ lore_ex.str, lore_ex.str_len };\n",
                 slot);
-        buf_fmt(b, "      else ag_l%u.u.v1.f0 = ag_ex.i64; }\n", slot);
+        buf_fmt(b, "      else lore_l%u.u.v1.f0 = lore_ex.i64; }\n", slot);
         break;
     }
     case BC_JMP:
@@ -4046,7 +4046,7 @@ static bool emit_function(CFn *c, Buf *b, uint32_t index, bool is_static) {
     for (j = 0; j < fn->nparams; j++) {
         buf_str(b, j == 0 ? "" : ", ");
         emit_param_type(b, mod, fn->local_types[j]);
-        buf_fmt(b, " ag_l%u", (unsigned)j);
+        buf_fmt(b, " lore_l%u", (unsigned)j);
     }
     buf_str(b, fn->nparams == 0 ? "void) {\n" : ") {\n");
     if (c->fn_track_frames) {
@@ -4061,17 +4061,17 @@ static bool emit_function(CFn *c, Buf *b, uint32_t index, bool is_static) {
             if ((c->locals[j] & CL_USED) == 0) {
                 continue;
             }
-            buf_fmt(b, "    %s ag_l%u = %s;\n",
+            buf_fmt(b, "    %s lore_l%u = %s;\n",
                     type_text(c, fn->local_types[j]), (unsigned)j,
                     type_is_agg(c, fn->local_types[j])
                         ? "{0}" : zero_text(c, fn->local_types[j]));
         }
         if ((c->locals[j] & CL_READ) == 0) {
-            buf_fmt(b, "    (void)ag_l%u;\n", (unsigned)j);
+            buf_fmt(b, "    (void)lore_l%u;\n", (unsigned)j);
         }
     }
     for (j = 0; j < c->nslots; j++) {
-        buf_fmt(b, "    %s ag_s%u_%s = %s;\n", type_text(c, c->slots[j].type),
+        buf_fmt(b, "    %s lore_s%u_%s = %s;\n", type_text(c, c->slots[j].type),
                 (unsigned)c->slots[j].pos,
                 type_suffix(c, c->slots[j].type),
                 zero_text(c, c->slots[j].type));
@@ -4086,7 +4086,7 @@ static bool emit_function(CFn *c, Buf *b, uint32_t index, bool is_static) {
 
 /* Fixed prologue of every generated unit. */
 static void emit_prologue(Buf *b, const BcModule *mod) {
-    buf_str(b, "/* Generated by Aegir M3 C backend. Do not edit. */\n");
+    buf_str(b, "/* Generated by Lore M3 C backend. Do not edit. */\n");
     buf_str(b, "#include <stdbool.h>\n#include <stddef.h>\n"
                "#include <stdint.h>\n#include <stdatomic.h>\n"
                "#include <string.h>\n"
@@ -4111,35 +4111,35 @@ static void emit_prologue(Buf *b, const BcModule *mod) {
                "#pragma GCC diagnostic ignored \"-Wuninitialized\"\n"
                "#endif\n\n");
 
-    buf_str(b, "typedef struct ag_str { const uint8_t *ptr; uint32_t len; } ag_str;\n");
-    buf_fmt(b, "_Static_assert(sizeof(ag_str) == %uu, \"ag_str layout\");\n",
-            (unsigned)AEGIR_LAYOUT_STR_SIZE);
-    buf_str(b, "typedef struct ag_slice { void *ptr; uint64_t len; } ag_slice;\n");
-    buf_fmt(b, "_Static_assert(sizeof(ag_slice) == %uu, \"ag_slice layout\");\n",
-            (unsigned)(AEGIR_LAYOUT_PTR_SIZE * 2u));
+    buf_str(b, "typedef struct lore_str { const uint8_t *ptr; uint32_t len; } lore_str;\n");
+    buf_fmt(b, "_Static_assert(sizeof(lore_str) == %uu, \"lore_str layout\");\n",
+            (unsigned)LORE_LAYOUT_STR_SIZE);
+    buf_str(b, "typedef struct lore_slice { void *ptr; uint64_t len; } lore_slice;\n");
+    buf_fmt(b, "_Static_assert(sizeof(lore_slice) == %uu, \"lore_slice layout\");\n",
+            (unsigned)(LORE_LAYOUT_PTR_SIZE * 2u));
     if (module_has_fn_ptr(mod)) {
-        buf_str(b, "typedef void (*ag_generic_fn)(void);\n");
-        buf_fmt(b, "_Static_assert(sizeof(ag_generic_fn) == %uu, "
-                   "\"ag_generic_fn layout\");\n",
-                (unsigned)AEGIR_LAYOUT_PTR_SIZE);
+        buf_str(b, "typedef void (*lore_generic_fn)(void);\n");
+        buf_fmt(b, "_Static_assert(sizeof(lore_generic_fn) == %uu, "
+                   "\"lore_generic_fn layout\");\n",
+                (unsigned)LORE_LAYOUT_PTR_SIZE);
     }
-    buf_str(b, "typedef struct ag_fn { void (*invoke)(void *env, const void *const *args, void *ret); void *env; } ag_fn;\n");
-    buf_str(b, "_Static_assert(sizeof(ag_fn) == 16u, \"ag_fn layout\");\n");
-    buf_str(b, "_Static_assert(AEGIR_RT_ABI_VERSION == 7u, \"runtime ABI\");\n");
+    buf_str(b, "typedef struct lore_fn { void (*invoke)(void *env, const void *const *args, void *ret); void *env; } lore_fn;\n");
+    buf_str(b, "_Static_assert(sizeof(lore_fn) == 16u, \"lore_fn layout\");\n");
+    buf_str(b, "_Static_assert(LORE_RT_ABI_VERSION == 7u, \"runtime ABI\");\n");
     /* Typed slot-buffer element wrappers. The wrapper struct gives the slot
      * memory a type distinct from RtBuf and the union temporaries, so strict
      * aliasing lets the C compiler keep RtBuf->slots/cap cached across loops
      * instead of treating every slot access as a possible alias of them. */
-    buf_str(b, "typedef struct ag_slot_bool { bool v; } ag_slot_bool;\n"
-               "typedef struct ag_slot_i8 { int8_t v; } ag_slot_i8;\n"
-               "typedef struct ag_slot_i32 { int32_t v; } ag_slot_i32;\n"
-               "typedef struct ag_slot_i64 { int64_t v; } ag_slot_i64;\n"
-               "typedef struct ag_slot_u8 { uint8_t v; } ag_slot_u8;\n"
-               "typedef struct ag_slot_u32 { uint32_t v; } ag_slot_u32;\n"
-               "typedef struct ag_slot_u64 { uint64_t v; } ag_slot_u64;\n"
-               "typedef struct ag_slot_f32 { float v; } ag_slot_f32;\n"
-               "typedef struct ag_slot_f64 { double v; } ag_slot_f64;\n"
-               "typedef struct ag_slot_str { ag_str v; } ag_slot_str;\n");
+    buf_str(b, "typedef struct lore_slot_bool { bool v; } lore_slot_bool;\n"
+               "typedef struct lore_slot_i8 { int8_t v; } lore_slot_i8;\n"
+               "typedef struct lore_slot_i32 { int32_t v; } lore_slot_i32;\n"
+               "typedef struct lore_slot_i64 { int64_t v; } lore_slot_i64;\n"
+               "typedef struct lore_slot_u8 { uint8_t v; } lore_slot_u8;\n"
+               "typedef struct lore_slot_u32 { uint32_t v; } lore_slot_u32;\n"
+               "typedef struct lore_slot_u64 { uint64_t v; } lore_slot_u64;\n"
+               "typedef struct lore_slot_f32 { float v; } lore_slot_f32;\n"
+               "typedef struct lore_slot_f64 { double v; } lore_slot_f64;\n"
+               "typedef struct lore_slot_str { lore_str v; } lore_slot_str;\n");
 }
 
 static bool emit_types_and_strings(Buf *b, const BcModule *mod,
@@ -4147,7 +4147,7 @@ static bool emit_types_and_strings(Buf *b, const BcModule *mod,
     uint32_t i;
     if (names != NULL ? names->buf_zero : module_uses_slot_get_opt(mod)) {
         /* Empty-buffer sentinel for slot_get_opt's NULL handle path. */
-        buf_str(b, "static const RtBuf ag_buf_zero = { NULL, 0u };\n");
+        buf_str(b, "static const RtBuf lore_buf_zero = { NULL, 0u };\n");
     }
     buf_str(b, "\n");
 
@@ -4158,7 +4158,7 @@ static bool emit_types_and_strings(Buf *b, const BcModule *mod,
         if (!c_named(names, CN_STRING, i)) {
             continue;
         }
-        buf_fmt(b, "static const uint8_t ag_strtab_%u[%u] = {", (unsigned)i,
+        buf_fmt(b, "static const uint8_t lore_strtab_%u[%u] = {", (unsigned)i,
                 (unsigned)(s->len == 0 ? 1u : s->len));
         if (s->len == 0) {
             buf_str(b, "0");
@@ -4176,7 +4176,7 @@ static bool emit_types_and_strings(Buf *b, const BcModule *mod,
 
     /* Array typedefs first: struct/enum fields may contain array types whose
      * TypeIds were created after the containing aggregate. */
-    for (i = AEGIR_BUILTIN_TYPE_COUNT; i < mod->ntypes; i++) {
+    for (i = LORE_BUILTIN_TYPE_COUNT; i < mod->ntypes; i++) {
         const BcTypeDef *td = &mod->types[i];
         TypeLayout tl;
         if (td->kind != (uint32_t)TY_ARRAY || !c_named(names, CN_TYPE, i)) {
@@ -4186,12 +4186,12 @@ static bool emit_types_and_strings(Buf *b, const BcModule *mod,
             *err = "invalid type layout";
             return false;
         }
-        buf_str(b, "typedef struct ag_ty_");
+        buf_str(b, "typedef struct lore_ty_");
         buf_fmt(b, "%u { ", (unsigned)i);
         emit_value_type(b, mod, td->base);
-        buf_fmt(b, " d[%u]; } ag_ty_%u;\n", (unsigned)td->array_len,
+        buf_fmt(b, " d[%u]; } lore_ty_%u;\n", (unsigned)td->array_len,
                 (unsigned)i);
-        buf_fmt(b, "_Static_assert(sizeof(ag_ty_%u) == %uu, \"array layout\");\n",
+        buf_fmt(b, "_Static_assert(sizeof(lore_ty_%u) == %uu, \"array layout\");\n",
                 (unsigned)i, (unsigned)tl.size);
     }
     /* Forward pointer typedefs for recursive aggregate values (boxed). */
@@ -4204,17 +4204,17 @@ static bool emit_types_and_strings(Buf *b, const BcModule *mod,
             *err = "out of memory emitting aggregate types";
             return false;
         }
-        for (ti = AEGIR_BUILTIN_TYPE_COUNT; ti < mod->ntypes; ti++) {
+        for (ti = LORE_BUILTIN_TYPE_COUNT; ti < mod->ntypes; ti++) {
             const BcTypeDef *td = &mod->types[ti];
             if (c_named(names, CN_TYPE, ti) &&
                 (td->kind == (uint32_t)TY_STRUCT ||
                  td->kind == (uint32_t)TY_ENUM) &&
                 layout_type_is_recursive(mod, (TypeId)ti)) {
-                buf_fmt(b, "typedef struct ag_ty_%u *ag_ty_%u;\n",
+                buf_fmt(b, "typedef struct lore_ty_%u *lore_ty_%u;\n",
                         (unsigned)ti, (unsigned)ti);
             }
         }
-        for (ti = AEGIR_BUILTIN_TYPE_COUNT; ti < mod->ntypes; ti++) {
+        for (ti = LORE_BUILTIN_TYPE_COUNT; ti < mod->ntypes; ti++) {
             const BcTypeDef *td = &mod->types[ti];
             if (!c_named(names, CN_TYPE, ti) ||
                 (td->kind != (uint32_t)TY_STRUCT &&
@@ -4248,20 +4248,20 @@ static bool emit_globals(Buf *b, const BcModule *mod, const CNames *names,
             }
             buf_str(b, "extern ");
             if ((g->flags & BC_GLOBAL_TLS) != 0) {
-                buf_str(b, "AEGIR_RT_THREAD_LOCAL ");
+                buf_str(b, "LORE_RT_THREAD_LOCAL ");
             }
             emit_value_type(b, mod, g->type);
-            buf_fmt(b, " ag_g_%u;\n", (unsigned)i);
+            buf_fmt(b, " lore_g_%u;\n", (unsigned)i);
             continue;
         }
         if (names == NULL) {
             buf_str(b, "static ");
         }
         if ((g->flags & BC_GLOBAL_TLS) != 0) {
-            buf_str(b, "AEGIR_RT_THREAD_LOCAL ");
+            buf_str(b, "LORE_RT_THREAD_LOCAL ");
         }
         emit_value_type(b, mod, g->type);
-        buf_fmt(b, " ag_g_%u", (unsigned)i);
+        buf_fmt(b, " lore_g_%u", (unsigned)i);
         if ((g->flags & BC_GLOBAL_STATIC) != 0) {
             buf_str(b, " = ");
             if (gk == TY_BOOL) {
@@ -4320,7 +4320,7 @@ static bool emit_prototypes(Buf *b, const BcModule *mod,
             return false;
         }
         buf_fmt(b, " %.*s(", (int)fn->name_len, (const char *)fn->name);
-        if (!emit_c_abi_param_list(b, mod, NULL, fn, "ag_p", err)) {
+        if (!emit_c_abi_param_list(b, mod, NULL, fn, "lore_p", err)) {
             return false;
         }
         buf_str(b, ");\n");
@@ -4351,7 +4351,7 @@ static bool emit_prototypes(Buf *b, const BcModule *mod,
                     buf_str(b, ", ");
                 }
                 emit_param_type(b, mod, fn->local_types[j]);
-                buf_fmt(b, " ag_l%u", (unsigned)j);
+                buf_fmt(b, " lore_l%u", (unsigned)j);
             }
         }
         buf_str(b, ");\n");
@@ -4391,7 +4391,7 @@ static bool emit_spawn_support(Buf *b, const BcModule *mod,
         if (!spawn_used[i] || !c_named(names, CN_SPAWN, i)) {
             continue;
         }
-        buf_fmt(b, "typedef struct ag_spawn_args_%u {\n", (unsigned)i);
+        buf_fmt(b, "typedef struct lore_spawn_args_%u {\n", (unsigned)i);
         if (fn->nparams == 0) {
             buf_str(b, "    uint8_t d;\n");
         } else {
@@ -4401,10 +4401,10 @@ static bool emit_spawn_support(Buf *b, const BcModule *mod,
                 buf_fmt(b, " a%u;\n", (unsigned)j);
             }
         }
-        buf_fmt(b, "} ag_spawn_args_%u;\n", (unsigned)i);
-        buf_fmt(b, "static void ag_spawn_trampoline_%u(void *vp) {\n",
+        buf_fmt(b, "} lore_spawn_args_%u;\n", (unsigned)i);
+        buf_fmt(b, "static void lore_spawn_trampoline_%u(void *vp) {\n",
                 (unsigned)i);
-        buf_fmt(b, "    ag_spawn_args_%u *ag_a = (ag_spawn_args_%u *)vp;\n",
+        buf_fmt(b, "    lore_spawn_args_%u *lore_a = (lore_spawn_args_%u *)vp;\n",
                 (unsigned)i, (unsigned)i);
         buf_str(b, "    ");
         emit_fn_name(b, fn, i);
@@ -4417,7 +4417,7 @@ static bool emit_spawn_support(Buf *b, const BcModule *mod,
             }
         }
         buf_str(b, ");\n");
-        buf_str(b, "    rt_free(ag_a);\n");
+        buf_str(b, "    rt_free(lore_a);\n");
         buf_str(b, "}\n\n");
     }
     free(spawn_used);
@@ -4435,7 +4435,7 @@ static void emit_entry(Buf *b, const BcModule *mod, bool trap_frames,
             trap_frames ? "true" : "false");
     buf_str(b, "    rt_set_program_args(argc, argv);\n");
     for (i = 0; whole && i < mod->nstrings; i++) {
-        buf_fmt(b, "    (void)ag_strtab_%u;\n", (unsigned)i);
+        buf_fmt(b, "    (void)lore_strtab_%u;\n", (unsigned)i);
     }
     for (i = 0; whole && i < mod->nfuncs; i++) {
         if ((mod->funcs[i].flags & BC_FUNC_EXTERN) == 0) {
@@ -4449,7 +4449,7 @@ static void emit_entry(Buf *b, const BcModule *mod, bool trap_frames,
         emit_fn_name(b, &mod->funcs[mod->init_index], mod->init_index);
         buf_str(b, "();\n");
     }
-    buf_str(b, "    int32_t ag_rc = ");
+    buf_str(b, "    int32_t lore_rc = ");
     emit_fn_name(b, &mod->funcs[mod->main_index], mod->main_index);
     buf_str(b, "();\n");
     if (mod->fini_index != UINT32_MAX) {
@@ -4458,7 +4458,7 @@ static void emit_entry(Buf *b, const BcModule *mod, bool trap_frames,
         buf_str(b, "();\n");
     }
     buf_str(b, "    if (rt_exc_pending()) rt_exc_trap_uncaught();\n");
-    buf_str(b, "    return (int)((uint32_t)ag_rc & 0xFFu);\n}\n");
+    buf_str(b, "    return (int)((uint32_t)lore_rc & 0xFFu);\n}\n");
 }
 
 /* Everything a mentioned aggregate or array is made of must be declared. */
@@ -4645,11 +4645,11 @@ static void emit_library_roots(Buf *b, const BcModule *mod) {
     uint32_t i;
     buf_str(b,
             "#if defined(__GNUC__) || defined(__clang__)\n"
-            "#define AG_LIBRARY_ROOTS_USED __attribute__((unused))\n"
+            "#define LORE_LIBRARY_ROOTS_USED __attribute__((unused))\n"
             "#else\n"
-            "#define AG_LIBRARY_ROOTS_USED\n"
+            "#define LORE_LIBRARY_ROOTS_USED\n"
             "#endif\n");
-    buf_str(b, "static void AG_LIBRARY_ROOTS_USED ag_library_roots(void) {\n");
+    buf_str(b, "static void LORE_LIBRARY_ROOTS_USED lore_library_roots(void) {\n");
     for (i = 0; i < mod->nfuncs; i++) {
         if ((mod->funcs[i].flags & BC_FUNC_EXTERN) != 0) {
             continue;
@@ -4670,7 +4670,7 @@ static bool emit_module_impl(const BcModule *mod, const EmitCOptions *opts,
     CFn c;
     uint32_t i;
     bool ok;
-    if (mod->ntypes < AEGIR_BUILTIN_TYPE_COUNT) {
+    if (mod->ntypes < LORE_BUILTIN_TYPE_COUNT) {
         *err = "module missing builtin type table";
         return false;
     }
@@ -4760,12 +4760,12 @@ static bool header_emit_struct(Buf *b, const Program *prog,
     if (layout_type(mod, id, &tl)) {
         buf_str(b, "#if !defined(__cplusplus) && defined(__STDC_VERSION__) && "
                    "__STDC_VERSION__ >= 201112L\n");
-        buf_fmt(b, "_Static_assert(sizeof(%.*s) == %uu, \"Aegir repr(c) "
+        buf_fmt(b, "_Static_assert(sizeof(%.*s) == %uu, \"Lore repr(c) "
                    "layout: %.*s\");\n",
                 (int)sd->name.len, (const char *)sd->name.data,
                 (unsigned)tl.size, (int)sd->name.len,
                 (const char *)sd->name.data);
-        buf_fmt(b, "_Static_assert(_Alignof(%.*s) == %uu, \"Aegir repr(c) "
+        buf_fmt(b, "_Static_assert(_Alignof(%.*s) == %uu, \"Lore repr(c) "
                    "align: %.*s\");\n",
                 (int)sd->name.len, (const char *)sd->name.data,
                 (unsigned)tl.align, (int)sd->name.len,
@@ -4777,7 +4777,7 @@ static bool header_emit_struct(Buf *b, const Program *prog,
                 return false;
             }
             buf_fmt(b, "_Static_assert(offsetof(%.*s, %.*s) == %uu, "
-                       "\"Aegir repr(c) field offset: %.*s.%.*s\");\n",
+                       "\"Lore repr(c) field offset: %.*s.%.*s\");\n",
                     (int)sd->name.len, (const char *)sd->name.data,
                     (int)sd->fields[fi].name.len,
                     (const char *)sd->fields[fi].name.data,
@@ -4807,20 +4807,20 @@ bool emit_c_header(const Program *prog, const BcModule *mod,
         return false;
     }
     buf_init(&b);
-    buf_str(&b, "/* Generated by Aegir " AEGIR_VERSION
+    buf_str(&b, "/* Generated by Lore " LORE_VERSION
                 "; do not edit. */\n"
-                "#ifndef AEGIR_GENERATED_HEADER\n"
-                "#define AEGIR_GENERATED_HEADER\n"
+                "#ifndef LORE_GENERATED_HEADER\n"
+                "#define LORE_GENERATED_HEADER\n"
                 "#include <stdbool.h>\n"
                 "#include <stddef.h>\n"
                 "#include <stdint.h>\n"
                 "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
-                "typedef struct ag_str { const uint8_t *ptr; uint32_t len; } ag_str;\n"
-                "typedef struct ag_slice { void *ptr; uint64_t len; } ag_slice;\n"
+                "typedef struct lore_str { const uint8_t *ptr; uint32_t len; } lore_str;\n"
+                "typedef struct lore_slice { void *ptr; uint64_t len; } lore_slice;\n"
                 "#if !defined(__cplusplus) && defined(__STDC_VERSION__) && "
                 "__STDC_VERSION__ >= 201112L\n"
-                "_Static_assert(sizeof(ag_str) == 16u, \"ag_str layout\");\n"
-                "_Static_assert(sizeof(ag_slice) == 16u, \"ag_slice layout\");\n"
+                "_Static_assert(sizeof(lore_str) == 16u, \"lore_str layout\");\n"
+                "_Static_assert(sizeof(lore_slice) == 16u, \"lore_slice layout\");\n"
                 "#endif\n\n"
                 "/* Runtime FFI ownership and C-string marshalling helpers. */\n"
                 "void *rt_ffi_alloc(uint64_t size);\n"
@@ -4829,12 +4829,12 @@ bool emit_c_header(const Program *prog, const BcModule *mod,
                 "void rt_ffi_str_copy(void *s, const uint8_t **out_ptr, "
                 "uint32_t *out_len);\n"
                 "void *rt_ffi_str_to_cstr(const uint8_t *ptr, uint32_t len);\n"
-                "static inline void *ag_alloc(uint64_t size) "
+                "static inline void *lore_alloc(uint64_t size) "
                 "{ return rt_ffi_alloc(size); }\n"
-                "static inline void ag_free(void *ptr) "
+                "static inline void lore_free(void *ptr) "
                 "{ rt_ffi_free(ptr); }\n"
-                "static inline ag_str ag_str_from_cstr(const char *s) {\n"
-                "    ag_str out;\n"
+                "static inline lore_str lore_str_from_cstr(const char *s) {\n"
+                "    lore_str out;\n"
                 "    out.ptr = NULL;\n"
                 "    out.len = 0;\n"
                 "    if (s != NULL) {\n"
@@ -4843,8 +4843,8 @@ bool emit_c_header(const Program *prog, const BcModule *mod,
                 "    }\n"
                 "    return out;\n"
                 "}\n"
-                "static inline ag_str ag_str_from_cstr_copy(const char *s) {\n"
-                "    ag_str out;\n"
+                "static inline lore_str lore_str_from_cstr_copy(const char *s) {\n"
+                "    lore_str out;\n"
                 "    const uint8_t *p = NULL;\n"
                 "    uint32_t n = 0;\n"
                 "    if (s != NULL) {\n"
@@ -4854,11 +4854,11 @@ bool emit_c_header(const Program *prog, const BcModule *mod,
                 "    out.len = n;\n"
                 "    return out;\n"
                 "}\n"
-                "static inline char *ag_str_to_cstr(ag_str s) "
+                "static inline char *lore_str_to_cstr(lore_str s) "
                 "{ return (char *)rt_ffi_str_to_cstr(s.ptr, s.len); }\n"
-                "static inline ag_slice ag_slice_from_parts(void *ptr, "
+                "static inline lore_slice lore_slice_from_parts(void *ptr, "
                 "uint64_t len) {\n"
-                "    ag_slice out;\n"
+                "    lore_slice out;\n"
                 "    out.ptr = ptr;\n"
                 "    out.len = len;\n"
                 "    return out;\n"

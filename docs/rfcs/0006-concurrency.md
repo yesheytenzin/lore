@@ -1,14 +1,14 @@
 # 0006: Concurrency Payloads, Guards, and the Threading Model
 
 - **Status:** Accepted
-- **Author(s):** Aegir maintainers (production-track RFC set)
+- **Author(s):** Lore maintainers (production-track RFC set)
 - **Date:** 2026-12-21
 - **Feature matrix row:** `types.concurrency_handles`, `concurrency.channels`, `concurrency.mutex`, `concurrency.atomic`, `concurrency.threads`, `concurrency.send_share`, `concurrency.send_share_markers`, `concurrency.thread_local`, `concurrency.stackful_timers`, `concurrency.raw_lockfree`, `concurrency.raii_guard`, `syntax.spawn_expr`, `concurrency.generic_payloads`, `concurrency.atomic_orderings`, `concurrency.channel_select`, `concurrency.scoped_threads`, `concurrency.async_tasks`, `concurrency.unsafe_lockfree`
 - **Affects:** types / semantics / memory model / stdlib / runtime / internals
 
 ## Summary
 
-Aegir's concurrency model is **1:1 OS threads** with explicit message passing
+Lore's concurrency model is **1:1 OS threads** with explicit message passing
 and locks: `spawn` creates a move-only `Thread` running a top-level `void`
 function with moved `Send` arguments, `join`/`detach` consume it, and
 `chan`/`mutex`/`atomic` are Copy Send/Share handles carrying `i64` values
@@ -43,7 +43,7 @@ Pass only `Send` values to `spawn`; `Thread` is move-only and must be
 consumed once by `join` or `detach`. Handles are Copy and alias one
 synchronized runtime object; user values are moved into a spawned thread.
 
-```agr
+```lore
 import sync;
 
 void bump(mutex m, atomic a) {
@@ -67,7 +67,7 @@ returns; `join` waits for the worker).
 
 Rules a user must remember:
 
-* `spawn f(args...)` requires `f` to be a top-level defined Aegir function
+* `spawn f(args...)` requires `f` to be a top-level defined Lore function
   returning `void` (`E0331` otherwise; unknown callee `E0318`). There are no
   closures; arguments are evaluated left-to-right, checked like a call, and
   moved into the new thread.
@@ -114,7 +114,7 @@ exposes `os_platform`/`os_path_separator` and wrappers mirroring the builtins;
 `os_channel_*` is deprecated in favor of `chan_*` (`W0200`).
 
 1. **Threads and `spawn`.** `spawn name(args...)` is an expression of type
-   `Thread`. `name` must resolve to a top-level, body-defined Aegir function
+   `Thread`. `name` must resolve to a top-level, body-defined Lore function
    (not a builtin or `extern` declaration) returning `void`, otherwise `E0331`
    at the callee (unknown callee `E0318`). Arguments are typechecked
    (`E0305`/`E0306`) and evaluated left-to-right (moves apply at the spawn
@@ -165,7 +165,7 @@ exposes `os_platform`/`os_path_separator` and wrappers mirroring the builtins;
    with timers/timeouts and cancellation-aware sleeps, Send/Share marker
    impls/opt-out, thread-local state/allocators, unchecked-gated wait/wake,
    and raw-pointer lock-free nodes are accepted (§10.6–§10.12).
-6. **RAII guard (`stdlib/sync`).** `stdlib/sync.agr` defines
+6. **RAII guard (`stdlib/sync`).** `stdlib/sync.lore` defines
    `struct MutexGuard { mutex m; }`, `drop MutexGuard` calling
    `mutex_unlock(self.m)`, and `MutexGuard mutex_guard(mutex m)` which locks
    and returns the guard. The guard is move-only and owns one held lock:
@@ -178,7 +178,7 @@ exposes `os_platform`/`os_path_separator` and wrappers mirroring the builtins;
    use `unchecked`, and is independent of the bootstrap dual-stdlib trio.
 7. **Traps, runtime objects, and execution.** A trap in any thread uses the
    process-wide §08.2 behavior (flush stdout, one exact trap line, up to 32
-   thread-local Aegir frames when tracking is active, exit 101); threads are
+   thread-local Lore frames when tracking is active, exit 101); threads are
    never unwound across C frames, and `join` has no error result. Printing
    builtins are serialized per call. Native builds call `rt_thread_*`,
    `rt_chan_*`, `rt_mutex_*`, and `rt_atomic_*`; the VM and reference
@@ -282,7 +282,7 @@ The extension extends [`spec/concurrency.md`](../../spec/concurrency.md)
   Michael-Scott queue). Nodes are immutable while linked and never freed/reused
   until quiescent destroy (ABA-free); `LfStack`/`LfQueue` explicitly implement
   `Send`/`Share` for scoped borrows; all stdlib raw sites carry annotated
-  `unchecked` blocks reported by `aegir audit`.
+  `unchecked` blocks reported by `lore audit`.
 
 ### Advanced concurrency policy decisions
 
@@ -327,37 +327,37 @@ destroy nodes; wait/wake and raw-pointer builtins require `unchecked`
 (`E0350`/`E0368`) and never disable runtime checks; no safe-code data race;
 traps in threads preserve process-wide exit/output behavior.
 
-* Conformance: `tests/conformance/concurrency/atomic_ops.agr`,
-  `chan_basic.agr`, `chan_close_worker.agr`, `chan_multiple.agr`,
-  `chan_producer.agr`, `copy_handles.agr`, `detach_basic.agr`,
-  `guard_sync.agr`, `mutex_basic.agr`, `spawn_deep_send.agr`,
-  `spawn_join_order.agr`, `spawn_move.agr`, `spawn_nested_send.agr`,
-  `trap_in_thread.agr`, `tests/conformance/stdlib/os_channels.agr`.
-* Extension conformance: `tests/conformance/concurrency/generic_payloads.agr`,
-  `generic_mutex.agr`, `generic_atomic.agr`, `atomic_orderings.agr`,
-  `chan_select.agr`, `select_closed_default.agr`, `scoped_threads.agr`,
-  `async_tasks.agr`, `async_cancel.agr`, `unsafe_wait_wake.agr`,
-  `send_share_opt_in.agr`, `thread_local_state.agr`, `thread_local_alloc.agr`,
-  `stackful_tasks.agr`, `stackful_yield.agr`, `task_timers.agr`,
-  `task_work_stealing.agr`, `raw_pointer_atomics.agr`, `lockfree_nodes.agr`,
-  and `lockfree_stress.agr`.
-* Negative diagnostics: `e0331_discard_thread.agr`, `e0331_spawn_builtin.agr`,
-  `e0331_spawn_nonvoid.agr`, `e0332_spawn_buf_enum_payload.agr`,
-  `e0332_spawn_buf_field.agr`, `e0332_spawn_generic_buf.agr`,
-  `e0332_spawn_nested_buf.agr`, `e0332_spawn_ref.agr`,
-  `e0332_spawn_thread_arg.agr`, `e0401_double_join.agr`,
-  `e0401_thread_move.agr` under `tests/conformance/concurrency/`, plus
-  `e0332_chan_payload_buf.agr`, `e0343_atomic_payload_str.agr`,
-  `e0349_mutex_payload_drop.agr`, `e0350_atomic_wait_outside_unchecked.agr`,
-  `e0351_*`, `e0331_detach_in_scope.agr`,
-  `e0331_scoped_spawn_inner_local.agr`, `e0332_scoped_spawn_non_share.agr`,
-  `e0361_select_*.agr`, `e0362_atomic_*.agr`,
-  `e0363_send_opt_out_bound.agr`, `e0368_raw_alloc_outside_unchecked.agr`,
-  `e0439_*.agr`, `e0440_send_conflict.agr`, and `e0441_*.agr` under
-  `tests/conformance/diagnostics/`, plus `e0332_send_opt_out.agr` and
-  `e0332_scoped_share_opt_out.agr` under `tests/conformance/concurrency/`.
+* Conformance: `tests/conformance/concurrency/atomic_ops.lore`,
+  `chan_basic.lore`, `chan_close_worker.lore`, `chan_multiple.lore`,
+  `chan_producer.lore`, `copy_handles.lore`, `detach_basic.lore`,
+  `guard_sync.lore`, `mutex_basic.lore`, `spawn_deep_send.lore`,
+  `spawn_join_order.lore`, `spawn_move.lore`, `spawn_nested_send.lore`,
+  `trap_in_thread.lore`, `tests/conformance/stdlib/os_channels.lore`.
+* Extension conformance: `tests/conformance/concurrency/generic_payloads.lore`,
+  `generic_mutex.lore`, `generic_atomic.lore`, `atomic_orderings.lore`,
+  `chan_select.lore`, `select_closed_default.lore`, `scoped_threads.lore`,
+  `async_tasks.lore`, `async_cancel.lore`, `unsafe_wait_wake.lore`,
+  `send_share_opt_in.lore`, `thread_local_state.lore`, `thread_local_alloc.lore`,
+  `stackful_tasks.lore`, `stackful_yield.lore`, `task_timers.lore`,
+  `task_work_stealing.lore`, `raw_pointer_atomics.lore`, `lockfree_nodes.lore`,
+  and `lockfree_stress.lore`.
+* Negative diagnostics: `e0331_discard_thread.lore`, `e0331_spawn_builtin.lore`,
+  `e0331_spawn_nonvoid.lore`, `e0332_spawn_buf_enum_payload.lore`,
+  `e0332_spawn_buf_field.lore`, `e0332_spawn_generic_buf.lore`,
+  `e0332_spawn_nested_buf.lore`, `e0332_spawn_ref.lore`,
+  `e0332_spawn_thread_arg.lore`, `e0401_double_join.lore`,
+  `e0401_thread_move.lore` under `tests/conformance/concurrency/`, plus
+  `e0332_chan_payload_buf.lore`, `e0343_atomic_payload_str.lore`,
+  `e0349_mutex_payload_drop.lore`, `e0350_atomic_wait_outside_unchecked.lore`,
+  `e0351_*`, `e0331_detach_in_scope.lore`,
+  `e0331_scoped_spawn_inner_local.lore`, `e0332_scoped_spawn_non_share.lore`,
+  `e0361_select_*.lore`, `e0362_atomic_*.lore`,
+  `e0363_send_opt_out_bound.lore`, `e0368_raw_alloc_outside_unchecked.lore`,
+  `e0439_*.lore`, `e0440_send_conflict.lore`, and `e0441_*.lore` under
+  `tests/conformance/diagnostics/`, plus `e0332_send_opt_out.lore` and
+  `e0332_scoped_share_opt_out.lore` under `tests/conformance/concurrency/`.
 * TSan and sanitizers: `make tsan-test` runs `tests/run-tests.sh --native
-  -run 'concurrency/' build/tsan/aegir` under `-fsanitize=thread`;
+  -run 'concurrency/' build/tsan/lore` under `-fsanitize=thread`;
   `make CONFIG=asan test` runs the full conformance/FFI/security suites under
   ASan/UBSan; `make property`/`make mutation`/`make fuzz` cover parity,
   diagnostics, traps, and bytecode/verifier paths. The coverage record is in
@@ -408,7 +408,7 @@ contextual/builtin identifiers. `spawn`/`join`/`detach` and existing
 remain `i64`; bare `mutex` stays payload-less). `stdlib/sync` (`MutexGuard`,
 `mutex_guard`) is an additive stable module for plain `mutex`; generic
 `mutex[T]` uses `mutex_get`/`mutex_swap`. `os_channel_*` remains deprecated
-in favor of `chan_*` (`W0200`, `aegir fix --rule deprecated-item`).
+in favor of `chan_*` (`W0200`, `lore fix --rule deprecated-item`).
 `E0331`/`E0332`/`E0401` retain their codes; `E0372` (invalid select) and
 `E0373` (invalid atomic ordering) append, and `E0350` also covers wait/wake
 outside `unchecked`. Bytecode bumps to version 9 and runtime ABI to 6

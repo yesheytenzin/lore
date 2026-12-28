@@ -1,6 +1,6 @@
-# Aegir M5 — Canonical Style and Formatter
+# Lore M5 — Canonical Style and Formatter
 
-M4 defines a single canonical source style implemented by `aegir fmt` and the
+M4 defines a single canonical source style implemented by `lore fmt` and the
 LSP formatter. Formatting is deterministic, idempotent, comment-preserving,
 parse-only (no type checking), and never changes token meaning.
 
@@ -23,8 +23,8 @@ parse-only (no type checking), and never changes token meaning.
   * blank lines between items/statements are collapsed to at most one, and
     leading/trailing blank lines are removed.
 * Maximum line width defaults to **100 columns** (`--line-width=N` overrides,
-    `N > 0`), and may also be set by `lang.fmt.toml` `line_width` or
-    `$LANG_FMT_LINE_WIDTH` (precedence defaults < config < env < CLI; see
+    `N > 0`), and may also be set by `lore.fmt.toml` `line_width` or
+    `$LORE_FMT_LINE_WIDTH` (precedence defaults < config < env < CLI; see
     `spec/tooling.md` §17.1). Lines exceeding the width wrap at token
     boundaries with a continuation indent of +4 spaces; wrapping never splits
     a string literal, identifier, comment, or multi-character token (`::`,
@@ -58,6 +58,6 @@ parse-only (no type checking), and never changes token meaning.
   body/statement. `defer` is emitted as a block item (`defer stmt;` or
   `defer { ... }`) at the current indent.
 * Formatting is idempotent: `fmt(fmt(x)) == fmt(x)`, and a second pass changes
-  nothing. `aegir fmt --check` reports files whose canonical form differs
+  nothing. `lore fmt --check` reports files whose canonical form differs
   without writing them (unified diff on stdout, exit 1); parse errors write
-  nothing and exit 1. `aegir fmt` writes atomically only when content changes.
+  nothing and exit 1. `lore fmt` writes atomically only when content changes.

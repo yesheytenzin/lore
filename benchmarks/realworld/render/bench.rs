@@ -1,4 +1,4 @@
-// Ray tracer with a worker pool. See bench.agr.
+// Ray tracer with a worker pool. See bench.lore.
 use std::ops::{Add, Mul, Sub};
 use std::sync::{mpsc, Mutex};
 use std::thread;

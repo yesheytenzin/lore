@@ -2,7 +2,7 @@
 # Optimizer equivalence and trap-preservation gate.
 #
 # Every fixture under tests/conformance/optimizer is executed through:
-#   - dev VM (`aegir run`)
+#   - dev VM (`lore run`)
 #   - Python reference interpreter
 #   - native build with -O0 (front-end optimizer disabled, trap frames on)
 #   - native build with -O2 (all optimizer passes, fast trap reports)
@@ -16,11 +16,11 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
 PYTHON=${PYTHON:-python3}
-LANG_BIN=${1:-${LANG_BIN:-$ROOT/build/release/aegir}}
-LANG_BIN=$(CDPATH= cd -- "$(dirname -- "$LANG_BIN")" && pwd)/$(basename "$LANG_BIN")
+LORE_BIN=${1:-${LORE_BIN:-$ROOT/build/release/lore}}
+LORE_BIN=$(CDPATH= cd -- "$(dirname -- "$LORE_BIN")" && pwd)/$(basename "$LORE_BIN")
 REF_CMD="$PYTHON $ROOT/tools/reference/refinterp.py"
 cd "$ROOT"
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/aegir-opt.XXXXXX")
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/lore-opt.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 failed=0
 count=0
@@ -38,34 +38,34 @@ run_case() {
     eval "${label}_rc=$rc"
 }
 
-fixtures=$(find tests/conformance/optimizer -name '*.agr' | LC_ALL=C sort)
+fixtures=$(find tests/conformance/optimizer -name '*.lore' | LC_ALL=C sort)
 for f in $fixtures; do
     count=$((count + 1))
-    base=$(basename "$f" .agr)
+    base=$(basename "$f" .lore)
     d="$TMP/$base"
     mkdir -p "$d"
 
-    run_case vm "$d/vm.out" "$d/vm.err" "$LANG_BIN" run "$f"
+    run_case vm "$d/vm.out" "$d/vm.err" "$LORE_BIN" run "$f"
     run_case ref "$d/ref.out" "$d/ref.err" $REF_CMD run "$f"
-    if ! "$LANG_BIN" build -O0 --no-cache "$f" -o "$d/o0" > "$d/build_o0.log" 2>&1; then
+    if ! "$LORE_BIN" build -O0 --no-cache "$f" -o "$d/o0" > "$d/build_o0.log" 2>&1; then
         echo "FAIL optimizer/$base: -O0 build failed"
         sed -n '1,8p' "$d/build_o0.log" | sed 's/^/  /'
         failed=$((failed + 1))
         continue
     fi
-    if ! "$LANG_BIN" build -O2 --no-cache "$f" -o "$d/o2" > "$d/build_o2.log" 2>&1; then
+    if ! "$LORE_BIN" build -O2 --no-cache "$f" -o "$d/o2" > "$d/build_o2.log" 2>&1; then
         echo "FAIL optimizer/$base: -O2 build failed"
         sed -n '1,8p' "$d/build_o2.log" | sed 's/^/  /'
         failed=$((failed + 1))
         continue
     fi
-    if ! "$LANG_BIN" build -O2 --no-check-elision --no-cache "$f" -o "$d/noelide" > "$d/build_noelide.log" 2>&1; then
+    if ! "$LORE_BIN" build -O2 --no-check-elision --no-cache "$f" -o "$d/noelide" > "$d/build_noelide.log" 2>&1; then
         echo "FAIL optimizer/$base: -O2 --no-check-elision build failed"
         sed -n '1,8p' "$d/build_noelide.log" | sed 's/^/  /'
         failed=$((failed + 1))
         continue
     fi
-    if ! "$LANG_BIN" build -O2 --trap-frames --no-cache "$f" -o "$d/frames" > "$d/build_frames.log" 2>&1; then
+    if ! "$LORE_BIN" build -O2 --trap-frames --no-cache "$f" -o "$d/frames" > "$d/build_frames.log" 2>&1; then
         echo "FAIL optimizer/$base: -O2 --trap-frames build failed"
         sed -n '1,8p' "$d/build_frames.log" | sed 's/^/  /'
         failed=$((failed + 1))

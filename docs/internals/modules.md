@@ -4,13 +4,13 @@ Normative contracts: `spec/modules.md` §14 and `spec/stdlib.md` §18.
 
 ## Loading (`src/driver/frontend.c`)
 
-`aegir_compile_load_path` / `aegir_compile_load_text` load the entry `.agr`,
-optionally auto-import `stdlib/prelude.agr`, then recursively process
+`lore_compile_load_path` / `lore_compile_load_text` load the entry `.lore`,
+optionally auto-import `stdlib/prelude.lore`, then recursively process
 `import a::b;` declarations. For each import the loader constructs
-`a/b.agr` or `a/b/mod.agr` under:
+`a/b.lore` or `a/b/mod.lore` under:
 
 1. the entry file's directory,
-2. the stdlib root (`$AEGIR_STDLIB` or paths relative to the `aegir` binary),
+2. the stdlib root (`$LORE_STDLIB` or paths relative to the `lore` binary),
 3. dependency package roots supplied by `pkg_prepare` (sorted by name).
 
 Canonical paths (`realpath`) deduplicate modules; a module already in the
@@ -90,10 +90,10 @@ without exposing `$pN` keys.
 
 ## Standard library (`stdlib/`)
 
-Modules are plain Aegir source with validated `//` docs (`aegir doc --check`)
+Modules are plain Lore source with validated `//` docs (`lore doc --check`)
 and a DAG enforced by `tools/docs/check_stdlib_dag.py`: `prelude` has no
 imports, `math -> core`, `collections::heap -> collections::vec`, `text::stringbuf -> collections::vec`, `text::string -> {collections::vec, text::stringbuf}`, and the other modules are leaves. Collections use the
 `buf_*`/`slot_load[T]`/`slot_store[T]` intrinsics with explicit `*_free`
 ownership. `make test` compiles stdlib conformance tests, `tests/stdlib`,
-doc examples (`aegir test --docs`), and checks `aegir fmt --check`/`aegir lint`
+doc examples (`lore test --docs`), and checks `lore fmt --check`/`lore lint`
 cleanliness.

@@ -12,7 +12,7 @@ The stdlib is written **in the language** (`stdlib/`), ships with the compiler, 
 
 ```text
 stdlib/
-  prelude.agr            # auto-imported: Option, Result, basic traits/ops, print helpers, assert
+  prelude.lore            # auto-imported: Option, Result, basic traits/ops, print helpers, assert
   core/                  # primitives: numeric ops/types helpers, comparisons, conversions, ranges, iterators
   collections/           # Vec/Slice growable, Map, Set, Deque — explicit alloc/capacity, no hidden growth in hot loops
   text/                  # String/str utf8, formatting (format spec), parse helpers, paths? (paths in io)

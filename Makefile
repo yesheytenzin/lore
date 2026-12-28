@@ -1,9 +1,9 @@
-# Aegir M4 compiler, runtime, tooling, verification, and release build.
+# Lore M4 compiler, runtime, tooling, verification, and release build.
 #
 # Common invocations:
-#   make                     # build build/release/aegir (default)
-#   make CONFIG=debug        # build build/debug/aegir
-#   make CONFIG=asan         # build build/asan/aegir (ASan + UBSan)
+#   make                     # build build/release/lore (default)
+#   make CONFIG=debug        # build build/debug/lore
+#   make CONFIG=asan         # build build/asan/lore (ASan + UBSan)
 #   make test                # spec-check + VM/ref/native conformance + FFI + goldens + optimizer + properties
 #   make unit                # build and run host unit tests
 #   make fuzz                # build and smoke-run libFuzzer targets (clang)
@@ -11,10 +11,10 @@
 #   make mutation            # deterministic conformance mutation harness + self-tests
 #   make mutation-full       # full-corpus mutation harness (nightly/optional)
 #   make bench               # transitional release benchmarks vs C/Rust + compile budgets
-#   make bench-realworld     # measure the real-world programs (Aegir, C, Rust, Go)
+#   make bench-realworld     # measure the real-world programs (Lore, C, Rust, Go)
 #   make bench-strict        # enforce production runtime targets and compile budgets
 #   make tsan-test           # concurrency suite under ThreadSanitizer
-#   make run FILE=examples/tour/hello.agr
+#   make run FILE=examples/tour/hello.lore
 #   make clean               # remove build/$(CONFIG)
 #   make distclean           # remove all build/
 #   make help                # show targets
@@ -27,7 +27,7 @@ ROOT := $(CURDIR)
 
 CFLAGS ?= -std=c11
 CPPFLAGS += -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
-	-DAEGIR_VERSION='"$(shell cat VERSION)"'
+	-DLORE_VERSION='"$(shell cat VERSION)"'
 LDLIBS += -pthread
 
 PROJECT_CFLAGS := -Wall -Wextra -Wpedantic -Wshadow -Wconversion \
@@ -42,11 +42,11 @@ CONFIG_CFLAGS := -O2 -g -DNDEBUG -fstack-protector-strong \
 	-D_FORTIFY_SOURCE=3 -ffile-prefix-map=$(CURDIR)=.
 CONFIG_LDFLAGS := -Wl,-z,relro,-z,now
 else ifeq ($(CONFIG),asan)
-CONFIG_CFLAGS := -O1 -g -DDEBUG -DAEGIR_CONFIG_ASAN=1 -fno-omit-frame-pointer \
+CONFIG_CFLAGS := -O1 -g -DDEBUG -DLORE_CONFIG_ASAN=1 -fno-omit-frame-pointer \
 	-fsanitize=address,undefined -fno-sanitize-recover=all
 CONFIG_LDFLAGS := -fsanitize=address,undefined
 else ifeq ($(CONFIG),tsan)
-CONFIG_CFLAGS := -O1 -g -DDEBUG -DAEGIR_CONFIG_TSAN=1 -fno-omit-frame-pointer \
+CONFIG_CFLAGS := -O1 -g -DDEBUG -DLORE_CONFIG_TSAN=1 -fno-omit-frame-pointer \
 	-fsanitize=thread
 CONFIG_LDFLAGS := -fsanitize=thread
 else
@@ -57,8 +57,8 @@ endif
 # needs the full paths of the sanitizer runtimes (bare -l names with clang).
 sanitizer_lib = $(or $(filter /%,$(shell $(CC) -print-file-name=lib$(1).so)),-l$(1))
 ifneq ($(filter asan tsan,$(CONFIG)),)
-CPPFLAGS += -DAEGIR_SANITIZER_LIB='"$(call sanitizer_lib,$(CONFIG))"' \
-	-DAEGIR_UBSAN_LIB='"$(call sanitizer_lib,ubsan)"'
+CPPFLAGS += -DLORE_SANITIZER_LIB='"$(call sanitizer_lib,$(CONFIG))"' \
+	-DLORE_UBSAN_LIB='"$(call sanitizer_lib,ubsan)"'
 endif
 
 # librt.a must link without libgcc's out-of-line atomic helpers.
@@ -67,7 +67,7 @@ PROJECT_CFLAGS += -mno-outline-atomics
 endif
 
 OBJDIR := build/$(CONFIG)
-BIN := $(OBJDIR)/aegir
+BIN := $(OBJDIR)/lore
 LIBRT := $(OBJDIR)/librt.a
 
 SRCS := $(sort $(wildcard src/*.c) $(wildcard src/*/*.c))
@@ -98,7 +98,7 @@ all: $(BIN) $(LIBRT) ## Build the compiler binary and runtime library for $(CONF
 $(BIN): $(OBJS)
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $(OBJS) $(LDLIBS)
-	@ln -sfn aegir "$(OBJDIR)/lang" # former command name
+	@ln -sfn lore "$(OBJDIR)/lang" # former command name
 
 $(LIBRT): $(OBJDIR)/src/runtime/rt.o
 	@mkdir -p "$(dir $@)"
@@ -120,8 +120,8 @@ asan: ## Build the ASan/UBSan configuration
 tsan: ## Build the TSan configuration
 	@$(MAKE) CONFIG=tsan all
 
-run: $(BIN) ## Build and run a file (default examples/tour/hello.agr; override FILE=...)
-	"$(BIN)" run "$(if $(FILE),$(FILE),examples/tour/hello.agr)"
+run: $(BIN) ## Build and run a file (default examples/tour/hello.lore; override FILE=...)
+	"$(BIN)" run "$(if $(FILE),$(FILE),examples/tour/hello.lore)"
 
 spec-check: $(BIN) ## Validate spec/feature/grammar/diagnostic/simplicity gates
 	"$(PYTHON)" tools/spec-check/check_spec.py --lang "$(BIN)" --docs
@@ -139,7 +139,7 @@ test: spec-check $(BIN) $(LIBRT) $(SECURITY_HARNESS) ## Run full M5 gates (parit
 	tests/debug/run-debug-tests.sh "$(BIN)"
 	tests/examples/run-examples.sh "$(BIN)"
 	"$(PYTHON)" tests/examples/run_projects.py "$(BIN)"
-	"$(PYTHON)" tools/bench/run_realworld.py --aegir "$(BIN)" --check
+	"$(PYTHON)" tools/bench/run_realworld.py --lore "$(BIN)" --check
 	tests/tools/run_tool_tests.sh "$(BIN)"
 	tests/lsp/run-lsp-tests.sh "$(BIN)"
 	tests/compat/run_compat_tests.sh "$(BIN)"
@@ -169,13 +169,13 @@ property: $(BIN) $(LIBRT) ## Run deterministic random-program property tests
 	tests/properties/run-properties.sh "$(BIN)"
 
 mutation: $(BIN) ## Run deterministic conformance mutation harness and harness self-tests
-	LANG_BIN="$(BIN)" "$(PYTHON)" tests/mutation/test_harness.py "$(BIN)"
+	LORE_BIN="$(BIN)" "$(PYTHON)" tests/mutation/test_harness.py "$(BIN)"
 	tests/mutation/run-mutation-tests.sh "$(BIN)" $(MUTATION_FLAGS)
 
 mutation-full: ## Run full-corpus deterministic mutation harness and self-tests
 	@$(MAKE) mutation MUTATION_FLAGS=--full
 
-verify: $(BIN) ## Run aegir verify contract/annotation/solver/cache tests
+verify: $(BIN) ## Run lore verify contract/annotation/solver/cache tests
 	tests/verify/run-verify-tests.sh "$(BIN)"
 
 security: $(BIN) $(SECURITY_HARNESS) ## Run adversarial/security regression suite and forbidden-call scan
@@ -193,7 +193,7 @@ examples: $(BIN) $(LIBRT) ## Run all example programs through the conformance ha
 docs-check: ## Check required docs and relative markdown links
 	scripts/check-docs.sh
 
-lint-check: $(BIN) ## Lint every valid Aegir source in the repository
+lint-check: $(BIN) ## Lint every valid Lore source in the repository
 	scripts/check-lint.sh "$(BIN)"
 
 docs-test: $(BIN) ## Validate generated stdlib docs and execute doc examples
@@ -241,7 +241,7 @@ FUZZ_SRCS := $(filter-out src/main.c,$(SRCS))
 FUZZ_OBJS := $(patsubst %.c,$(FUZZ_DIR)/obj/%.o,$(FUZZ_SRCS))
 FUZZ_DEPS := $(FUZZ_OBJS:.o=.d)
 FUZZ_FLAGS := -std=c11 -O1 -g -Isrc -D_POSIX_C_SOURCE=200809L \
-	-D_DEFAULT_SOURCE=1 -DAEGIR_VERSION='"$(shell cat VERSION)"' \
+	-D_DEFAULT_SOURCE=1 -DLORE_VERSION='"$(shell cat VERSION)"' \
 	-fno-omit-frame-pointer -fsanitize=fuzzer-no-link,address,undefined \
 	-fno-sanitize-recover=all -Wall -Wextra -Wpedantic -Wshadow \
 	-Wconversion -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes \
@@ -270,23 +270,23 @@ fuzz: $(FUZZ_BINS) ## Build libFuzzer targets and run bounded smoke fuzzing
 	@echo "fuzz: OK"
 
 bench: release ## Run release runtime benchmarks vs C/Rust and compile-time budgets
-	"$(PYTHON)" tools/bench/run_bench.py --lang build/release/aegir --check --compile
+	"$(PYTHON)" tools/bench/run_bench.py --lang build/release/lore --check --compile
 
 bench-report: release ## Report release benchmark timings without failing thresholds
-	"$(PYTHON)" tools/bench/run_bench.py --lang build/release/aegir --compile
+	"$(PYTHON)" tools/bench/run_bench.py --lang build/release/lore --compile
 
 bench-strict: release ## Enforce production C/Rust runtime targets and compile budgets
-	"$(PYTHON)" tools/bench/run_bench.py --lang build/release/aegir --strict --compile
+	"$(PYTHON)" tools/bench/run_bench.py --lang build/release/lore --strict --compile
 
-bench-realworld: release ## Measure the real-world programs in Aegir, C, Rust, and Go
-	"$(PYTHON)" tools/bench/run_realworld.py --aegir build/release/aegir
+bench-realworld: release ## Measure the real-world programs in Lore, C, Rust, and Go
+	"$(PYTHON)" tools/bench/run_realworld.py --lore build/release/lore
 
 realworld-test: $(BIN) $(LIBRT) ## Run the real-world programs on small inputs with every engine
-	"$(PYTHON)" tools/bench/run_realworld.py --aegir "$(BIN)" --check
+	"$(PYTHON)" tools/bench/run_realworld.py --lore "$(BIN)" --check
 
 tsan-test: ## Run concurrency conformance under ThreadSanitizer (VM and native)
 	@$(MAKE) CONFIG=tsan all
-	tests/run-tests.sh --native -run 'concurrency/' build/tsan/aegir
+	tests/run-tests.sh --native -run 'concurrency/' build/tsan/lore
 
 $(UNIT_BIN): $(UNIT_OBJS) $(LIB_OBJS)
 	@mkdir -p "$(dir $@)"
@@ -316,7 +316,7 @@ stage0: ## Build and pin stage0 (host compiler from src/) under build/$(BOOT_CON
 	$(MAKE) CONFIG=$(BOOT_CONFIG) all
 	scripts/stage0-hash.sh verify
 	mkdir -p "$(BOOTDIR)/stage0"
-	cp "$(BOOTDIR)/aegir" "$(BOOTDIR)/stage0/aegir"
+	cp "$(BOOTDIR)/lore" "$(BOOTDIR)/stage0/lore"
 	cp "$(BOOTDIR)/librt.a" "$(BOOTDIR)/stage0/librt.a"
 
 stage0-update-pin: ## Deliberately update the pinned stage0 source hash
@@ -335,13 +335,13 @@ bootstrap: ## Run the complete stage0 -> stage1 -> stage2 -> fixpoint lane
 	$(MAKE) BOOT_CONFIG=$(BOOT_CONFIG) stage0 stage1 stage2 fixpoint
 
 selfhost-test: stage1 stage2 fixpoint ## Run self-hosted subset/stdlib/parity/determinism tests
-	BOOT_CONFIG=$(BOOT_CONFIG) LANG_BIN="$(ROOT)/$(BOOTDIR)/aegir" tests/bootstrap/run_selfhost_tests.sh --cfg "$(BOOT_CONFIG)"
+	BOOT_CONFIG=$(BOOT_CONFIG) LORE_BIN="$(ROOT)/$(BOOTDIR)/lore" tests/bootstrap/run_selfhost_tests.sh --cfg "$(BOOT_CONFIG)"
 
 compat-test: $(BIN) ## Run compatibility corpus, deprecation/fix, and migration tests
 	tests/compat/run_compat_tests.sh "$(BIN)"
 	tests/tools/run_fix_tests.sh "$(BIN)"
 
-fix-test: $(BIN) ## Run aegir fix + deprecation tests
+fix-test: $(BIN) ## Run lore fix + deprecation tests
 	tests/tools/run_fix_tests.sh "$(BIN)"
 
 agent-test: $(BIN) ## Run deterministic agent-ergonomics evaluation harness

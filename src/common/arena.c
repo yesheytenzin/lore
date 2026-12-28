@@ -25,7 +25,7 @@ struct ArenaChunk {
 };
 
 static size_t align_up(size_t n) {
-    size_t a = AEGIR_ALIGNOF(max_align_t);
+    size_t a = LORE_ALIGNOF(max_align_t);
     size_t rem;
     if (a == 0) {
         return n;
@@ -93,12 +93,12 @@ void *arena_alloc(Arena *arena, size_t size) {
     size_t aligned;
     size_t cap;
     ArenaChunk *c;
-    if (size > SIZE_MAX - AEGIR_ALIGNOF(max_align_t)) {
+    if (size > SIZE_MAX - LORE_ALIGNOF(max_align_t)) {
         internal_error_fatal("allocation size overflow");
     }
     aligned = align_up(size);
     if (aligned == 0) {
-        aligned = AEGIR_ALIGNOF(max_align_t);
+        aligned = LORE_ALIGNOF(max_align_t);
     }
     c = arena->head;
     if (c != NULL && c->cap - c->used >= aligned) {

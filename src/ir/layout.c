@@ -210,8 +210,8 @@ bool layout_type(const BcModule *mod, TypeId id, TypeLayout *out) {
     if (td->kind == (uint32_t)TY_STRUCT ||
         td->kind == (uint32_t)TY_ENUM) {
         if (layout_type_is_recursive(mod, id)) {
-            out->size = AEGIR_LAYOUT_PTR_SIZE;
-            out->align = AEGIR_LAYOUT_PTR_SIZE;
+            out->size = LORE_LAYOUT_PTR_SIZE;
+            out->align = LORE_LAYOUT_PTR_SIZE;
             return true;
         }
         return layout_aggregate_body(mod, id, out);
@@ -222,38 +222,38 @@ bool layout_type(const BcModule *mod, TypeId id, TypeLayout *out) {
         out->align = 1;
         return true;
     case TY_BOOL:
-        out->size = AEGIR_LAYOUT_BOOL_SIZE;
-        out->align = AEGIR_LAYOUT_BOOL_ALIGN;
+        out->size = LORE_LAYOUT_BOOL_SIZE;
+        out->align = LORE_LAYOUT_BOOL_ALIGN;
         return true;
     case TY_I8:
-        out->size = AEGIR_LAYOUT_I8_SIZE;
-        out->align = AEGIR_LAYOUT_I8_ALIGN;
+        out->size = LORE_LAYOUT_I8_SIZE;
+        out->align = LORE_LAYOUT_I8_ALIGN;
         return true;
     case TY_U8:
-        out->size = AEGIR_LAYOUT_U8_SIZE;
-        out->align = AEGIR_LAYOUT_U8_ALIGN;
+        out->size = LORE_LAYOUT_U8_SIZE;
+        out->align = LORE_LAYOUT_U8_ALIGN;
         return true;
     case TY_I32:
     case TY_U32:
-        out->size = AEGIR_LAYOUT_I32_SIZE;
-        out->align = AEGIR_LAYOUT_I32_ALIGN;
+        out->size = LORE_LAYOUT_I32_SIZE;
+        out->align = LORE_LAYOUT_I32_ALIGN;
         return true;
     case TY_F32:
-        out->size = AEGIR_LAYOUT_F32_SIZE;
-        out->align = AEGIR_LAYOUT_F32_ALIGN;
+        out->size = LORE_LAYOUT_F32_SIZE;
+        out->align = LORE_LAYOUT_F32_ALIGN;
         return true;
     case TY_I64:
     case TY_U64:
-        out->size = AEGIR_LAYOUT_I64_SIZE;
-        out->align = AEGIR_LAYOUT_I64_ALIGN;
+        out->size = LORE_LAYOUT_I64_SIZE;
+        out->align = LORE_LAYOUT_I64_ALIGN;
         return true;
     case TY_F64:
-        out->size = AEGIR_LAYOUT_F64_SIZE;
-        out->align = AEGIR_LAYOUT_F64_ALIGN;
+        out->size = LORE_LAYOUT_F64_SIZE;
+        out->align = LORE_LAYOUT_F64_ALIGN;
         return true;
     case TY_STR:
-        out->size = AEGIR_LAYOUT_STR_SIZE;
-        out->align = AEGIR_LAYOUT_STR_ALIGN;
+        out->size = LORE_LAYOUT_STR_SIZE;
+        out->align = LORE_LAYOUT_STR_ALIGN;
         return true;
     case TY_CHAN:
     case TY_MUTEX:
@@ -265,21 +265,21 @@ bool layout_type(const BcModule *mod, TypeId id, TypeLayout *out) {
     case TY_PTR:
     case TY_PTR_MUT:
     case TY_FN_PTR:
-        out->size = AEGIR_LAYOUT_PTR_SIZE;
-        out->align = AEGIR_LAYOUT_PTR_SIZE;
+        out->size = LORE_LAYOUT_PTR_SIZE;
+        out->align = LORE_LAYOUT_PTR_SIZE;
         return true;
     case TY_SLICE_SHARED:
     case TY_SLICE_MUT:
-        out->size = AEGIR_LAYOUT_PTR_SIZE * 2u;
-        out->align = AEGIR_LAYOUT_PTR_SIZE;
+        out->size = LORE_LAYOUT_PTR_SIZE * 2u;
+        out->align = LORE_LAYOUT_PTR_SIZE;
         return true;
     case TY_CTOR:
         out->size = 0;
         out->align = 1;
         return true;
     case TY_FN:
-        out->size = AEGIR_LAYOUT_PTR_SIZE * 2u;
-        out->align = AEGIR_LAYOUT_PTR_SIZE;
+        out->size = LORE_LAYOUT_PTR_SIZE * 2u;
+        out->align = LORE_LAYOUT_PTR_SIZE;
         return true;
     case TY_ARRAY: {
         TypeLayout el;

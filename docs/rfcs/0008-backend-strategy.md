@@ -1,14 +1,14 @@
 # 0008: Backend Strategy (Default C Emitter, Optional LLVM Tiering, and Deferrals)
 
 - **Status:** Accepted (implemented direct x86-64/ARM64 Linux machine-code backend `--backend=native` with deterministic `--emit=obj|asm` and system-`ld` linking without a C compiler; direct verified-bytecode→LLVM IR lowering for `--emit=llvm`/`--backend=llvm`, deterministic LLVM IR goldens, cross-package/module LTO for package builds, and opt-in C LTO/PGO flags; SSA/CFG IR migration, LLVM-native PGO, and full host-C-compiler retirement remain deferred)
-- **Author(s):** Aegir maintainers (production-track RFC set)
+- **Author(s):** Lore maintainers (production-track RFC set)
 - **Date:** 2026-12-21 (backend-tiering implementation update recorded 2026-12-21; direct x86-64 machine-code backend update recorded 2026-12-22; ARM64 target recorded 2026-12-24)
 - **Feature matrix row:** `backend.native_aot`, `backend.native_machine`, `backend.direct_llvm`, `backend.cross_package_lto`, `backend.llvm_tier`, `backend.lto_pgo`, `tooling.native_emit`, `tooling.optimizer`, `tooling.runtime`, `tooling.cli_build`, `tooling.timing_json`, `tooling.fuzz_property_bench`, `security.suite`; deferred row `deferred.self_hosting`
 - **Affects:** internals / CLI / runtime / IR / codegen / performance / security
 
 ## Summary
 
-Aegir's default development path is the verified bytecode VM (`aegir run`), and
+Lore's default development path is the verified bytecode VM (`lore run`), and
 its default release backend is the deterministic C11 emitter compiled by the
 host C compiler (`cc -O2`) with the `librt` runtime. The typed bytecode/module
 version 9 is the single semantic contract: it is verified before execution,
@@ -53,25 +53,25 @@ the invariants any optional backend must satisfy.
 Use the VM for fast checks/runs and the default native path for release:
 
 ```sh
-aegir run prog.agr              # verified bytecode v9 on the dev VM
-aegir build prog.agr            # default release: deterministic C11 + cc -O2 + librt
-aegir build prog.agr --emit=c   # inspect deterministic generated C (no cc)
-aegir build prog.agr --emit=ir  # deterministic bytecode v9 disassembly
-aegir build prog.agr --emit=proof
-aegir build prog.agr --backend=native    # direct x86-64 machine code + ld (no C compiler)
-aegir build prog.agr --emit=obj          # deterministic ELF64 object preview
-aegir build prog.agr --emit=asm          # deterministic native assembly listing
-aegir build prog.agr --backend=llvm      # optional direct-IR LLVM tier (never default)
-aegir build prog.agr --emit=llvm         # deterministic direct LLVM IR (no toolchain)
-aegir build prog.agr --lto               # opt-in -flto compile+link (multi-unit in packages)
-aegir build pkg/ --lto                   # cross-package/module LTO units + link
-aegir build prog.agr --pgo-generate=dir  # instrumented native build
-aegir build prog.agr --pgo-use=dir       # profile-guided native build
+lore run prog.lore              # verified bytecode v9 on the dev VM
+lore build prog.lore            # default release: deterministic C11 + cc -O2 + librt
+lore build prog.lore --emit=c   # inspect deterministic generated C (no cc)
+lore build prog.lore --emit=ir  # deterministic bytecode v9 disassembly
+lore build prog.lore --emit=proof
+lore build prog.lore --backend=native    # direct x86-64 machine code + ld (no C compiler)
+lore build prog.lore --emit=obj          # deterministic ELF64 object preview
+lore build prog.lore --emit=asm          # deterministic native assembly listing
+lore build prog.lore --backend=llvm      # optional direct-IR LLVM tier (never default)
+lore build prog.lore --emit=llvm         # deterministic direct LLVM IR (no toolchain)
+lore build prog.lore --lto               # opt-in -flto compile+link (multi-unit in packages)
+lore build pkg/ --lto                   # cross-package/module LTO units + link
+lore build prog.lore --pgo-generate=dir  # instrumented native build
+lore build prog.lore --pgo-use=dir       # profile-guided native build
 ```
 
 For a program such as:
 
-```agr
+```lore
 i32 main() {
     i32 x = 1;
     print_i32(x + 2); print_nl(); // expect: 3
@@ -79,7 +79,7 @@ i32 main() {
 }
 ```
 
-both `aegir run` and `aegir build`/`./build/release/prog` print `3` and exit 0.
+both `lore run` and `lore build`/`./build/release/prog` print `3` and exit 0.
 Arithmetic overflow, division by zero, bounds, contracts, and assertions trap
 identically (exact `runtime error[R####]` first line, exit 101) across VM,
 reference interpreter, and native; native grows source-located frames with
@@ -149,19 +149,19 @@ CLI options are in [`docs/reference/cli.md`](../reference/cli.md); bytecode
 version 9 and runtime ABI 7 are recorded in
 [`spec/version.md`](../../spec/version.md) §V.1.
 
-1. **Pipeline and CLI.** `aegir check` stops after semantic analysis. `aegir
+1. **Pipeline and CLI.** `lore check` stops after semantic analysis. `lore
    build` lowers the typed AST to the typed module/bytecode version 9, verifies
    it (`bc_verify`; failure is `E0000`), optimizes at level ≥1 (default `-O2`;
    `--release` implies `-O2`; verifier before and after every pass), emits
    plain deterministic C11 with `#include "rt.h"` and `_Static_assert` layout
    checks, compiles with the host C compiler via `fork`/`execvp` explicit argv
    (`cc -std=c11 -O<N> -g -Wall -Wextra -Werror ...`, `-I<runtime-dir>`,
-   `-fdebug-prefix-map=<tmpdir>=aegir-build`, `-c`; no shell), links with
+   `-fdebug-prefix-map=<tmpdir>=lore-build`, `-c`; no shell), links with
    prebuilt `librt.a` (or source fallback), `-pthread`, and any `--link`
    inputs (repeatable ≤16) in a second explicit-argv invocation, and
    atomically installs the executable (temp output + rename). Default output
    is `build/<config>/<stem>` (`debug` for `-O0`, otherwise `release`) or
-   `-o <path>`. `aegir run --release` builds through this pipeline into a
+   `-o <path>`. `lore run --release` builds through this pipeline into a
    temporary directory, runs it, forwards exit status, and cleans up.
    Observables (stdout bytes, stderr bytes, exit code) must agree across VM,
    reference interpreter, and native, except the documented VM/reference
@@ -211,7 +211,7 @@ version 9 and runtime ABI 7 are recorded in
    depth; contracts always remain runtime-checked. Analysis capacity is bounded
    (128 locals, 64 stack slots, 2,000,000 state cells, bounded fixpoint
    iterations); over-limit functions keep all checks. Final-module elided/
-   retained counts are exposed by `aegir build -v` and `-v --json`.
+   retained counts are exposed by `lore build -v` and `-v --json`.
    Expensive passes (loop-invariant code motion, broader cross-function
    inlining, SSA GVN, auto-vectorization, slot-capacity elision across
    aggregate alias state) are deferred.
@@ -246,9 +246,9 @@ version 9 and runtime ABI 7 are recorded in
    profile SHA-256; they are never default and not needed for the gate.
 5. **Trap semantics, frames, layout, determinism, caches.** Traps flush stdout,
    write the exact `runtime error[R####]` first line (and deterministic
-   Aegir frames when tracking is active: VM/reference always; native `-O0` or
+   Lore frames when tracking is active: VM/reference always; native `-O0` or
    `--trap-frames`; optimized fast builds print the exact first line only),
-   and exit 101. Runtime ABI is `AEGIR_RT_ABI_VERSION = 6`; generated C and
+   and exit 101. Runtime ABI is `LORE_RT_ABI_VERSION = 6`; generated C and
    `librt` assert matching ABI/layout via `_Static_assert`/`rt_abi_check`.
    Emitted C/IR ordering is deterministic with no timestamps, absolute source
    paths, or random names; `-fdebug-prefix-map` keeps debug info reproducible.
@@ -377,7 +377,7 @@ backends cannot bypass verified IR; no check is disabled for speed.
   are never invoked, deterministic ELF64 objects/asm/executables fresh and
   cache-hit, ELF magic/readelf headers, full native conformance parity,
   FFI/export `--link` interop, package builds, and linker/librt/conflict/
-  unsupported-host diagnostics; `tests/conformance/runtime/native_backend_features.agr`
+  unsupported-host diagnostics; `tests/conformance/runtime/native_backend_features.lore`
   exercises globals, contracts, slices, structs/drop, enums/match, exceptions,
   strings/interpolation, floats, and concurrency across VM/reference/C/native.
 * Verifier/optimizer/unit/fuzz: host unit tests cover bytecode v9 codec,

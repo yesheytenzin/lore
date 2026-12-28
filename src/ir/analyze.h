@@ -1,5 +1,5 @@
-#ifndef AEGIR_IR_ANALYZE_H
-#define AEGIR_IR_ANALYZE_H
+#ifndef LORE_IR_ANALYZE_H
+#define LORE_IR_ANALYZE_H
 
 #include <stdbool.h>
 #include <stdint.h>

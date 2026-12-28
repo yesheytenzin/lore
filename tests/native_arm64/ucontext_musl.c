@@ -9,15 +9,15 @@
 /* Slots in the saved area: x19-x30 at 0-11, sp at 12, d8-d15 at 13-20. */
 enum { SLOT_X19 = 0, SLOT_X20 = 1, SLOT_X29 = 10, SLOT_X30 = 11, SLOT_SP = 12 };
 
-int aegir_test_swap(unsigned long *from, const unsigned long *to);
-void aegir_test_boot(void);
-void aegir_test_boot_done(ucontext_t *link);
+int lore_test_swap(unsigned long *from, const unsigned long *to);
+void lore_test_boot(void);
+void lore_test_boot_done(ucontext_t *link);
 
 __asm__(
     ".text\n"
-    ".type aegir_test_swap, %function\n"
-    ".globl aegir_test_swap\n"
-    "aegir_test_swap:\n"
+    ".type lore_test_swap, %function\n"
+    ".globl lore_test_swap\n"
+    "lore_test_swap:\n"
     "  stp x19, x20, [x0]\n"
     "  stp x21, x22, [x0, #16]\n"
     "  stp x23, x24, [x0, #32]\n"
@@ -44,12 +44,12 @@ __asm__(
     "  ldp d14, d15, [x1, #152]\n"
     "  mov w0, #0\n"
     "  ret\n"
-    ".type aegir_test_boot, %function\n"
-    ".globl aegir_test_boot\n"
-    "aegir_test_boot:\n"
+    ".type lore_test_boot, %function\n"
+    ".globl lore_test_boot\n"
+    "lore_test_boot:\n"
     "  blr x19\n"
     "  mov x0, x20\n"
-    "  b aegir_test_boot_done\n");
+    "  b lore_test_boot_done\n");
 
 static unsigned long *slots(ucontext_t *u) {
     return (unsigned long *)(void *)&u->uc_mcontext;
@@ -65,15 +65,15 @@ int getcontext(ucontext_t *u) {
 }
 
 int swapcontext(ucontext_t *restrict from, const ucontext_t *restrict to) {
-    return aegir_test_swap(slots(from), const_slots(to));
+    return lore_test_swap(slots(from), const_slots(to));
 }
 
 int setcontext(const ucontext_t *to) {
     static _Thread_local ucontext_t discard;
-    return aegir_test_swap(slots(&discard), const_slots(to));
+    return lore_test_swap(slots(&discard), const_slots(to));
 }
 
-void aegir_test_boot_done(ucontext_t *link) {
+void lore_test_boot_done(ucontext_t *link) {
     if (link != NULL) {
         (void)setcontext(link);
     }
@@ -88,7 +88,7 @@ void makecontext(ucontext_t *u, void (*fn)(void), int argc, ...) {
     s[SLOT_X19] = (unsigned long)fn;
     s[SLOT_X20] = (unsigned long)u->uc_link;
     s[SLOT_X29] = 0;
-    s[SLOT_X30] = (unsigned long)aegir_test_boot;
+    s[SLOT_X30] = (unsigned long)lore_test_boot;
     s[SLOT_SP] = ((unsigned long)u->uc_stack.ss_sp + u->uc_stack.ss_size) &
                  ~15ul;
 }

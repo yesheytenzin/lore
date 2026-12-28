@@ -1,10 +1,10 @@
-# Aegir runtime and FFI ABI (M5)
+# Lore runtime and FFI ABI (M5)
 
 This page describes the M5 native ABI. Normative rules are in
 [`spec/ffi.md`](../../spec/ffi.md) §11 and
 [`spec/runtime.md`](../../spec/runtime.md) §12.
 
-`AEGIR_RT_ABI_VERSION` is `7` (ABI 7 adds stackful task/timer, raw-pointer
+`LORE_RT_ABI_VERSION` is `7` (ABI 7 adds stackful task/timer, raw-pointer
 allocation/atomic, runtime TLS-slot, and per-thread allocator entry points;
 ABI 6 added typed/generic concurrency runtime entry points: generic channel
 payload bytes/try/select, payload mutex get/swap, ordered atomics/fence/wait/wake,
@@ -19,7 +19,7 @@ by `rt_abi_check`.
 
 ## Value layout
 
-| Aegir type | C representation | Alignment / size |
+| Lore type | C representation | Alignment / size |
 |---|---|---|
 | `void` | `void` (return only) | n/a |
 | `bool` | `uint8_t` holding `0`/`1` | 1 |
@@ -27,17 +27,17 @@ by `rt_abi_check`.
 | `i64`/`u64` | `int64_t`/`uint64_t` | 8 |
 | `f32` | `float` (IEEE-754 binary32) | 4 |
 | `f64` | `double` (IEEE-754 binary64) | 8 |
-| `str` | `ag_str { const uint8_t *ptr; uint32_t len; }` | 16 (8-align) |
+| `str` | `lore_str { const uint8_t *ptr; uint32_t len; }` | 16 (8-align) |
 | `chan`, `chan[T]`, `mutex`, `mutex[T]`, `atomic`, `atomic[T]`, `buf` | pointer/handle-sized `RtChan *`/`RtMutex *`/`RtAtomic *`/`RtBuf *`; payload stored in runtime object (opaque bytes/VM value) | 8 |
 | `T[N]` | C array member `T f[N]` | element alignment |
 | struct | fields in source order with C padding | C-compatible |
 | enum | `int32_t` tag + anonymous union of payload structs | C-compatible |
-| recursive aggregate (inhabited cycle) | pointer-sized owned box to the aggregate body (`typedef struct ag_ty_N *ag_ty_N`) | 8 (body laid out with recursive fields as 8-byte pointers) |
+| recursive aggregate (inhabited cycle) | pointer-sized owned box to the aggregate body (`typedef struct lore_ty_N *lore_ty_N`) | 8 (body laid out with recursive fields as 8-byte pointers) |
 | generic instances | monomorphized concrete layouts | as concrete types |
 | `&T`/`&mut T` | pointer to value (parameters only) | 8 |
-| `&[T]`/`&mut [T]` | `ag_slice { void *ptr; uint64_t len; }` fat pointer | 16 (8-align) |
+| `&[T]`/`&mut [T]` | `lore_slice { void *ptr; uint64_t len; }` fat pointer | 16 (8-align) |
 | `*T`/`*mut T` | nullable `void*`/typed machine pointer (represented in the `ptr` slot) | 8 (8-align) |
-| `fn(T...) -> R` | `ag_fn { void (*invoke)(void *env, const void *const *args, void *ret); void *env; }`; closure env is a tracked process-lifetime allocation (null for named functions) | 16 (8-align) |
+| `fn(T...) -> R` | `lore_fn { void (*invoke)(void *env, const void *const *args, void *ret); void *env; }`; closure env is a tracked process-lifetime allocation (null for named functions) | 16 (8-align) |
 
 String bytes are stored in a process-lifetime/allocated buffer with explicit
 length; `str` values are immutable views. Arbitrary string bytes (including
@@ -107,23 +107,23 @@ C-compatible scalar, flat-struct, pointer, reference, slice, `str`, and
 callback signatures are accepted (`E0330` otherwise). Rejected types are
 `chan`/`mutex`/`atomic` handles, `Thread`, `buf`, enums, fixed arrays, `void`
 parameters, and structs containing any non-FFI field; unknown names are
-`E0303`; generic extern/export declarations are `E0202`. Aegir first-class
-function values (`fn(T...) -> R`) are internal two-word `ag_fn { invoke, env }`
-values and are not FFI-safe; `extern`/exported/generic functions are not Aegir
+`E0303`; generic extern/export declarations are `E0202`. Lore first-class
+function values (`fn(T...) -> R`) are internal two-word `lore_fn { invoke, env }`
+values and are not FFI-safe; `extern`/exported/generic functions are not Lore
 function values (`E0410`), and only raw C callback `fn(...) -> ...` types in
 FFI/`@repr(c)`/local callback positions map to C function pointers.
 
-| Aegir FFI type | C ABI representation | Layout |
+| Lore FFI type | C ABI representation | Layout |
 |---|---|---|
 | `bool` | `bool` (normalized `0`/`1`) | 1/1 |
 | `i32`/`u32` | `int32_t`/`uint32_t` | 4/4 |
 | `i64`/`u64` | `int64_t`/`uint64_t` | 8/8 |
 | `f32`/`f64` | `float`/`double` | 4/4, 8/8 |
-| `str` | `ag_str { const uint8_t *ptr; uint32_t len; }` (length-delimited borrowed bytes, arbitrary NULs) | 16/8 |
+| `str` | `lore_str { const uint8_t *ptr; uint32_t len; }` (length-delimited borrowed bytes, arbitrary NULs) | 16/8 |
 | `&T` / `*T` | `const T *` (nullable for `*T`; borrowed for `&T`) | 8/8 |
 | `&mut T` / `*mut T` | `T *` | 8/8 |
-| `&[T]` / `&mut [T]` | `ag_slice { void *ptr; uint64_t len; }` (element count, borrowed) | 16/8 |
-| `fn(P...) -> R` | `R (*)(C_P...)` (nullable; `ag_cbtype_<TypeId>` typedef in headers) | 8/8 |
+| `&[T]` / `&mut [T]` | `lore_slice { void *ptr; uint64_t len; }` (element count, borrowed) | 16/8 |
+| `fn(P...) -> R` | `R (*)(C_P...)` (nullable; `lore_cbtype_<TypeId>` typedef in headers) | 8/8 |
 | flat/`@repr(c)` struct | fields in source order with C padding; recursive pointer fields allowed | C-compatible |
 
 `*void`/`*mut void` map to `const void *`/`void *`. `@repr(c)` structure
@@ -132,39 +132,39 @@ nested flat structs; fixed arrays, non-C fields, and recursive value cycles
 are `E0351`. Layout is asserted by `_Static_assert` in generated C and
 headers. Pointers/slices/`str`/callbacks are borrowed/machine views with no
 hidden ownership; allocator transfer is explicit through generated-header
-helpers `ag_alloc`/`ag_free` and `ag_str_from_cstr`/`ag_str_from_cstr_copy`/
-`ag_str_to_cstr` (backed by additive runtime helpers `rt_ffi_alloc`,
+helpers `lore_alloc`/`lore_free` and `lore_str_from_cstr`/`lore_str_from_cstr_copy`/
+`lore_str_to_cstr` (backed by additive runtime helpers `rt_ffi_alloc`,
 `rt_ffi_free`, `rt_ffi_strlen`, `rt_ffi_str_copy`, `rt_ffi_str_to_cstr`
-introduced in ABI 6 and present in current ABI 7; `ag_alloc`/`ag_free` are
-also exported by the runtime for direct Aegir `extern "C"` use).
-C string rules: `ag_str` is arbitrary length-delimited bytes; `from_cstr`
+introduced in ABI 6 and present in current ABI 7; `lore_alloc`/`lore_free` are
+also exported by the runtime for direct Lore `extern "C"` use).
+C string rules: `lore_str` is arbitrary length-delimited bytes; `from_cstr`
 borrows NUL-terminated C bytes; `from_cstr_copy` copies into process-lifetime
 tracked storage (max 65,535 bytes; `R0013` on oversize/OOM); `to_cstr`
 allocates a caller-owned NUL-terminated copy (`NULL` on embedded NUL/OOM;
-release with `ag_free`).
+release with `lore_free`).
 
 Calls to extern/export signatures containing pointer/reference/slice/`str`/
 callback types require a lexical `unchecked` block (`E0368`); value-only
 scalar/flat-struct calls remain safe. Callback invocation and function-pointer
 references also require `unchecked`. Native exports are emitted as C-ABI
-wrappers under the exact C symbol forwarding to static internal Aegir
-functions; Aegir callback function references use deterministic generated C
+wrappers under the exact C symbol forwarding to static internal Lore
+functions; Lore callback function references use deterministic generated C
 trampolines; C callback pointers are called through generated invoke helpers.
 Callbacks use the exact C signature with no hidden user-data slot (pass
 context explicitly), are synchronous/reentrant, run on the invoking thread
-(including C-created pthreads with lazy runtime TLS), and cannot carry Aegir
+(including C-created pthreads with lazy runtime TLS), and cannot carry Lore
 exceptions (throwing exported/callback functions are `E0369`; wrappers trap
 `R0015` defensively; null callback invocation traps `R0014`).
 
 `extern` functions are called directly in native builds; in the VM they trap
 `R0005` unless implemented as builtins. Host C links via
-`aegir build --link <obj-or-lib>` passed to the C compiler driver without a
-shell. `aegir verify` records every valid `extern` as a waiver with its
+`lore build --link <obj-or-lib>` passed to the C compiler driver without a
+shell. `lore verify` records every valid `extern` as a waiver with its
 signature (and rejects unjustified waivers).
 
 ## Machine-level conventions
 
-Generated C is pure C11 with no GNU extensions required. Aegir `main` returns
+Generated C is pure C11 with no GNU extensions required. Lore `main` returns
 `i32`; the runtime `main` wrapper returns `(int)(value & 0xFF)`. The direct
 native backend emits the same wrapper in machine code (calling
 `rt_set_program_args`, hidden `__ag_init`/`__ag_fini`, checking pending
@@ -181,7 +181,7 @@ unbuffered before exiting 101.
 verified bytecode v9 module and links with system `ld`, the system CRT objects
 (`crt1.o`/`Scrt1.o`, `crti.o`, `crtn.o`), the dynamic linker, `libc`, and
 optional `libpthread`, without invoking a C compiler or LLVM. Parameter and
-return classification follows the C ABI for every Aegir value. On x86-64, scalar
+return classification follows the C ABI for every Lore value. On x86-64, scalar
 `bool`/integers/pointers/references/handles use INTEGER registers, `f32`/`f64`
 use SSE registers, `str`/slices use two INTEGER eightbytes, aggregates up to
 16 bytes classify each eightbyte as INTEGER/SSE (INTEGER wins on merge), and
@@ -201,7 +201,7 @@ never used. Thread-local runtime state is reached with initial-exec TLS.
 Stackful tasks may resume on another OS thread. ARM64 C compilers cache the
 thread pointer across calls, so runtime code that touches thread-local state
 after a task switch lives in functions that are never inlined
-(`RT_NOINLINE` in `rt.c`, `AEGIR_RT_TLS_INLINE` in `rt.h`). Exception, select,
+(`RT_NOINLINE` in `rt.c`, `LORE_RT_TLS_INLINE` in `rt.h`). Exception, select,
 scope, and trap-frame state belongs to the task and moves with it.
 
 The runtime ABI version is 7. Additive out-of-line wrappers exist for the

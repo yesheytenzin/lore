@@ -1,14 +1,14 @@
-# Aegir M5 — Tooling Command Contracts
+# Lore M5 — Tooling Command Contracts
 
-This section defines the `aegir` subcommands added in M4. All commands use the
+This section defines the `lore` subcommands added in M4. All commands use the
 common CLI rules in §08.4/§08.8 and `docs/reference/cli.md`: stdout carries
 success/structured output, stderr carries human diagnostics, exit codes are
 0 success, 1 compile/lint/doc/test/format-check failure, 2 usage/environment
 error, and 101 is reserved for runtime traps in executed programs.
 
-## §17.1 `aegir fmt`
+## §17.1 `lore fmt`
 
-`aegir fmt [files...] [--check] [--stdin] [--json] [--line-width=N]
+`lore fmt [files...] [--check] [--stdin] [--json] [--line-width=N]
 [--config <path>] [--no-config]` formats source files to the canonical style
 of `spec/style.md`.
 
@@ -17,7 +17,7 @@ of `spec/style.md`.
   argument order. `--check` never writes and prints a deterministic unified
   diff (`--- path`, `+++ path`) for each changed file; exit 1 if any file
   differs. Without `--check`, changed files are replaced atomically.
-* **Formatter configuration (`lang.fmt.toml`):** a versioned, strict,
+* **Formatter configuration (`lore.fmt.toml`):** a versioned, strict,
   line-oriented TOML subset (64 KiB maximum file size, 1023-byte maximum
   line, NUL rejected, no tables/arrays) with required `schema = 1` and
   optional `line_width` integer in `1..2147483647` (default 100). Only those
@@ -26,13 +26,13 @@ of `spec/style.md`.
   and oversized/non-regular/symlinked config files are clear configuration
   errors (exit 2, no files modified). Without `--config`/`--no-config`, the
   formatter searches upward from each input file's directory (or the current
-  directory for `--stdin`) for the nearest `lang.fmt.toml`; the first regular
+  directory for `--stdin`) for the nearest `lore.fmt.toml`; the first regular
   file found applies. `--config <path>`/`--config=<path>` (or
-  `$LANG_FMT_CONFIG`) selects an explicit config, and `--no-config` disables
+  `$LORE_FMT_CONFIG`) selects an explicit config, and `--no-config` disables
   config-file loading (`--config` with `--no-config` is exit 2). Precedence
-  is defaults (100) < config `line_width` < `$LANG_FMT_LINE_WIDTH` <
+  is defaults (100) < config `line_width` < `$LORE_FMT_LINE_WIDTH` <
   `--line-width=N`. Configuration is validated for every input before any
-  file is read or written; config errors print `aegir: error: <message>` to
+  file is read or written; config errors print `lore: error: <message>` to
   stderr (no JSON) and exit 2. The canonical style (indentation, LF, spacing,
   comments) is not configurable; only the line width may vary.
 * Parse/lex errors are reported with the normal diagnostic format (or JSON
@@ -44,16 +44,16 @@ of `spec/style.md`.
   single file path is `"<stdin>"`; without `--check` and with `--stdin`,
   formatted source goes to stdout instead of JSON (the JSON form reports
   `changed`). Each file's `line_width` is its effective resolved width.
-* The same `aegir_format_buffer` library API is used by the LSP
+* The same `lore_format_buffer` library API is used by the LSP
   `textDocument/formatting` handler; no shelling to external formatters. The
-  LSP resolves `lang.fmt.toml` from the document path and returns no edits
+  LSP resolves `lore.fmt.toml` from the document path and returns no edits
   (logging the error) when the config is invalid.
 
-## §17.2 `aegir lint`
+## §17.2 `lore lint`
 
-`aegir lint <files...> [--json] [--fix] [--allow W####] [--deny W####]`
+`lore lint <files...> [--json] [--fix] [--allow W####] [--deny W####]`
 runs typed-AST lint rules on compiled programs (with imports/prelude checked
-and imports resolved the same way as `aegir check`). A code that fails to load
+and imports resolved the same way as `lore check`). A code that fails to load
 or check reports its compile diagnostic and exits 1; unreadable files exit 2.
 
 Rules (warning codes registered in §09.6 of `spec/diagnostics.md`):
@@ -87,15 +87,15 @@ Rules (warning codes registered in §09.6 of `spec/diagnostics.md`):
   findings for fixed files and exits 0 when fixes succeed; fixed code must
   still parse/check. Files without fixes are left unchanged.
 
-## §17.3 `aegir doc`
+## §17.3 `lore doc`
 
-`aegir doc [check|build] [--check] [--build] [--json]` reads all
-`stdlib/**/*.agr` sources, validates their doc comments, and generates
+`lore doc [check|build] [--check] [--build] [--json]` reads all
+`stdlib/**/*.lore` sources, validates their doc comments, and generates
 `docs/reference/stdlib/*.md` (module ids map `::` to directory separators).
 
 * Every public declaration (function/struct/enum) must have a `//` doc block
   directly above it
-  with a non-empty summary and an `@example` containing a fenced `agr` block;
+  with a non-empty summary and an `@example` containing a fenced `lore` block;
   every parameter needs `@param <name> ...`; non-void functions need
   `@returns ...`; other documented tags are `@panics`, `@cost`, `@module`
   (module doc must start with `@module <id>` and have a summary). Violations
@@ -106,24 +106,24 @@ Rules (warning codes registered in §09.6 of `spec/diagnostics.md`):
 * `--json` prints `{"schema_version":1,"ok":bool,"modules":N,"errors":N,
   "files":["module",...]}` on stdout; human success prints
   `doc: OK (<N> modules)`.
-* Doc examples are executable: `aegir test --docs` collects fenced `agr`
+* Doc examples are executable: `lore test --docs` collects fenced `lore`
   blocks from `docs/**/*.md` and `README.md` (and generated stdlib docs),
   including `// expect:`/`// expect-error:` directives and adjacent
   `Expected output:` fenced text blocks.
 
-## §17.4 `aegir test`
+## §17.4 `lore test`
 
-`aegir test [paths...] [-run <regex>] [--docs] [--json] [--native]` runs
-self-describing `.agr` tests and doc examples.
+`lore test [paths...] [-run <regex>] [--docs] [--json] [--native]` runs
+self-describing `.lore` tests and doc examples.
 
-* With no paths, discovers `.agr` files recursively under `tests/conformance`,
+* With no paths, discovers `.lore` files recursively under `tests/conformance`,
   `tests/stdlib`, and `examples` (sorted deterministically). With paths
-  (files or directories), the `.agr` files under them are collected. A file
+  (files or directories), the `.lore` files under them are collected. A file
   found in a directory is a test when one of its lines starts with a test
-  directive or its name ends in `_test.agr`; a file named on the command line
+  directive or its name ends in `_test.lore`; a file named on the command line
   always is. `-run
   <regex>`/`--run` filters by path/name extended regex (invalid regex is usage
-  error 2). `--docs` instead collects fenced `agr` blocks from `docs/` and
+  error 2). `--docs` instead collects fenced `lore` blocks from `docs/` and
   `README.md` as synthetic tests (non-main illustrative fragments become
   `no_run` and report skipped).
 * A file under a package's `tests/` directory resolves imports first beside
@@ -135,18 +135,18 @@ self-describing `.agr` tests and doc examples.
   declaration order; a trapped assertion or runtime failure fails the test.
 * Each test file is compiled in place, so it may import the modules beside it,
   and runs in an isolated temporary directory. Doc examples are written there
-  as `test.agr`. Tests use the `// expect`,
+  as `test.lore`. Tests use the `// expect`,
   `// expect-exit`, `// expect-error`, `// expect-error-span`,
   `// expect-stderr`, `// expect-lint`, and `// no_run` directives parsed as
-  in §00.8. Valid tests run via `aegir run` and compare stdout, stderr, exit
-  code; invalid tests run `aegir check` and compare the diagnostic code/span;
-  `expect-lint` tests run `aegir lint` and require exit 1 with the named
-  `W####` diagnostic. `aegir test --native` also runs the native `--release`
+  in §00.8. Valid tests run via `lore run` and compare stdout, stderr, exit
+  code; invalid tests run `lore check` and compare the diagnostic code/span;
+  `expect-lint` tests run `lore lint` and require exit 1 with the named
+  `W####` diagnostic. `lore test --native` also runs the native `--release`
   path for valid tests and compares stdout/stderr/exit code.
-  `--native` additionally builds/runs `aegir run --release` and compares
+  `--native` additionally builds/runs `lore run --release` and compares
   stdout/stderr/exit.
 * Per-test timeout defaults to 20,000 ms and is overridden by
-  `$LANG_TEST_TIMEOUT_MS`; timed-out tests fail deterministically. A test
+  `$LORE_TEST_TIMEOUT_MS`; timed-out tests fail deterministically. A test
   failure does not stop subsequent tests; exit 1 if any failed, 0 if all
   passed/skipped.
 * Human summary is `N passed, M failed, K skipped` on stdout after
@@ -154,11 +154,11 @@ self-describing `.agr` tests and doc examples.
   `{"schema_version":1,"tests":[{"name":...,"status":"pass"|"fail"|"skip",
   "reason":...}],"passed":N,"failed":M,"skipped":K,"ok":bool}`.
 
-## §17.5 `aegir lsp`
+## §17.5 `lore lsp`
 
-`aegir lsp [--stdio]` implements the Language Server Protocol (JSON-RPC 2.0)
+`lore lsp [--stdio]` implements the Language Server Protocol (JSON-RPC 2.0)
 over stdin/stdout with `Content-Length` framing. It uses the compiler's public
-in-memory front end (`aegir_compile_load_text`) and never shells out.
+in-memory front end (`lore_compile_load_text`) and never shells out.
 
 * Lifecycle: `initialize` returns capabilities (`textDocumentSync` full
   changes, `hoverProvider`, `definitionProvider`, `declarationProvider`,
@@ -167,7 +167,7 @@ in-memory front end (`aegir_compile_load_text`) and never shells out.
   shutdown, `exit` ends the process (exit 0 if shutdown was requested, 1
   otherwise). Unknown requests return JSON-RPC `-32601`; malformed JSON returns
   `-32700` parse error; unknown notifications are ignored. Logging goes only
-  to `$LANG_LSP_LOG` (never stdout).
+  to `$LORE_LSP_LOG` (never stdout).
 * Documents: `textDocument/didOpen` reads content from `textDocument.text`
   (unsaved/in-memory), `didChange` applies full-document `contentChanges`
   (the last change's text), `didClose` drops the buffer and publishes an
@@ -189,7 +189,7 @@ in-memory front end (`aegir_compile_load_text`) and never shells out.
   declaration location across modules; `textDocument/completion` returns
   locals, functions, structs/enums, and keywords; `textDocument/documentSymbol`
   and `workspace/symbol` list declarations in the entry file/all open docs;
-  `textDocument/formatting` uses `aegir_format_buffer` (returns one edit whose
+  `textDocument/formatting` uses `lore_format_buffer` (returns one edit whose
   application yields the canonical formatted text, or `[]` when unchanged/
   parse error);
   `textDocument/codeAction` returns quick fixes derived from structured lint
@@ -197,11 +197,11 @@ in-memory front end (`aegir_compile_load_text`) and never shells out.
 * Requests/responses use deterministic compact JSON; cancellation and
   malformed requests are handled without stdout pollution.
 
-## §17.6 `aegir bench`
+## §17.6 `lore bench`
 
-`aegir bench [--check] [--strict] [--compile] [--iterations N] [--json] [--out <path>]`
+`lore bench [--check] [--strict] [--compile] [--iterations N] [--json] [--out <path>]`
 runs the repository benchmark runner (`tools/bench/run_bench.py`) with the
-invoking `aegir` binary. It builds each `benchmarks/<name>/bench.agr` at `-O2`,
+invoking `lore` binary. It builds each `benchmarks/<name>/bench.lore` at `-O2`,
 compiles the C and Rust baselines on runtime-opaque inputs, verifies expected
 stdout, and times interleaved rounds (medians plus per-run standard
 deviations). `--check` enforces
@@ -218,7 +218,7 @@ budget/tolerance/benchmark failure, 2 usage or missing tools. `make bench`
 invokes the same script plus `--lang --check --compile`; `make bench-strict`
 adds `--strict` and is run by `make gate` and CI.
 
-`aegir version` and `aegir --help` are defined in §12.1/`docs/reference/cli.md`;
+`lore version` and `lore --help` are defined in §12.1/`docs/reference/cli.md`;
 `--version` remains a usage error (exit 2). Color handling: `--color=auto|
 always|never`, `--no-color`, and `NO_COLOR` are accepted globally; `auto`
 emits ANSI only when stderr/stdout is a TTY and `NO_COLOR` is unset; current
@@ -227,10 +227,10 @@ diagnostics are already plain text and never fail under any color mode.
 single-diagnostic pipeline (must be a positive integer; usage error otherwise;
 the compiler still emits at most one diagnostic per invocation).
 
-## §17.7 `aegir fix`
+## §17.7 `lore fix`
 
-`aegir fix [files...] [--rule <name>] [--check] [--json] [--write]` applies
-deterministic codemod/migration rules shared with `aegir lint`'s structured
+`lore fix [files...] [--rule <name>] [--check] [--json] [--write]` applies
+deterministic codemod/migration rules shared with `lore lint`'s structured
 fixes (registered warnings `W0102` unreachable statement, `W0104` redundant
 cast, and `W0200` deprecated item). Rules are selected by name
 (`unreachable-statement`, `redundant-cast`, `deprecated-item`) through
@@ -257,10 +257,10 @@ deterministic order and writes are atomic (temp+rename).
   "endCol":N}],"notes":[],"help":"see docs/reference/errors.md#<code>"}`
   (byte offsets; 1-based line/column). Lint uses the same fields with
   `severity: "warning"|"error"` for `W####`, plus `fix:{start,end,text}` where
-  safe; `--fix`/`aegir fix` apply those fixes atomically. `aegir version
+  safe; `--fix`/`lore fix` apply those fixes atomically. `lore version
   --json` emits `{"schema_version":1,"version":"<version>",
-  "compiler":"aegir <version>"}`.
-* `aegir run --json` captures program stdout/stderr into a deterministic
+  "compiler":"lore <version>"}`.
+* `lore run --json` captures program stdout/stderr into a deterministic
   envelope on stdout: `{"schema_version":1,"diagnostics":[],"exit_code":N,
   "ok":bool,"trapped":bool,"stdout":"...","stderr":"..."}` (compile errors use
   the diagnostics object). `run` without `--json` keeps raw program output.
@@ -274,9 +274,9 @@ deterministic order and writes are atomic (temp+rename).
   suggestions/emission determinism/cache equivalence/timeouts and tracks
   mistake categories from `.agents/skills/learn-from-mistakes/lessons.md`.
 
-## §17.9 `aegir audit` (unchecked site report and waiver validation)
+## §17.9 `lore audit` (unchecked site report and waiver validation)
 
-`aegir audit [paths...] [--json] [--waivers <path>]` scans `.agr` files under
+`lore audit [paths...] [--json] [--waivers <path>]` scans `.lore` files under
 each path (recursively for directories, sorted deterministically; default
 path is the current directory) using the lexer, and reports every
 `unchecked "annotation"` boundary site. It does not require a `main` function
@@ -301,12 +301,12 @@ and does not modify files.
   by `unchecked report: sites=N annotated=A waived=W invalid=I ok=bool`.
 * **JSON output:** one deterministic line on stdout:
   `{"schema_version":1,"sites":[{"path":"...","line":N,"col":N,"kind":"annotation"|"waiver"|"missing-waiver"|"invalid","annotation":"...","waiver":"<id>"|null,"ok":bool},...],"count":N,"annotated":A,"waived":W,"invalid":I,"ok":bool}`.
-  `aegir audit --help` prints its usage line and exits 0; unknown options are
+  `lore audit --help` prints its usage line and exits 0; unknown options are
   usage errors (exit 2).
 
 ## §17.10 Proof-carrying IR certificate (`--emit=proof`)
 
-`aegir build <file.agr> --emit=proof [-O0..-O3] [--no-check-elision]` runs the
+`lore build <file.lore> --emit=proof [-O0..-O3] [--no-check-elision]` runs the
 normal frontend, lowering, verified optimizer pipeline, and final `bc_verify`
 (including proof re-verification; unproven or forged check elision still fails
 with internal `E0000`), then writes one deterministic JSON value plus newline
@@ -325,7 +325,7 @@ not read or write the build cache, cannot combine with `-o`/`--json`, and
 selected `-On` level (`-O0` shows unoptimized CFG/SSA; `-O2` shows the
 optimized CFG/SSA after SSA constant propagation/dead-store elimination).
 
-* **Identity:** `{"schema_version":1,"format":"aegir-proof-certificate",
+* **Identity:** `{"schema_version":1,"format":"lore-proof-certificate",
   "compiler_version":"<version>","ir_version":9,"ir_sha256":"<hex>",
   "module":{"functions":N,"main_index":M},
   "optimization":{"opt_level":N,"check_elision":bool},"verified":true,...}`.
@@ -353,8 +353,8 @@ optimized CFG/SSA after SSA constant propagation/dead-store elimination).
 
 ## §17.11 Native build cache (single-file object cache)
 
-Non-package `aegir build`/`aegir run --release` invocations (an `.agr` input
-with no `lang.toml`) use a content-addressed native **object** cache when
+Non-package `lore build`/`lore run --release` invocations (an `.lore` input
+with no `lore.toml`) use a content-addressed native **object** cache when
 `--emit` is unset and `--no-cache` is not given. Package builds continue to
 use the executable cache in §15.4 of `spec/packages.md`. Mainless library
 builds (§06.5) bypass both caches and produce a relocatable object/`--emit`
@@ -369,15 +369,15 @@ artifact instead of an executable.
   target identifier, content identity of the running compiler executable (ELF
   GNU build-id, falling back to its SHA-256), selected compiler (`$CC` or
   `$LLVM_CC`/`clang`) identity and `--version` output for the C/LLVM tiers (or
-  the fixed `aegir-native-backend-v1` identity for `--backend=native`, which
+  the fixed `lore-native-backend-v1` identity for `--backend=native`, which
   never invokes a host C compiler), compile flags
   (sanitizer configuration, optional `-flto`/PGO flags, and the normalized
-  `-ffile-prefix-map=<tmpdir>=aegir-build` mapping), absolute runtime include
+  `-ffile-prefix-map=<tmpdir>=lore-build` mapping), absolute runtime include
   directory, and SHA-256 of the runtime `rt.h`. Output paths, `--link` inputs,
   and run/build mode are excluded because linking and installation always run
   fresh.
 * **Location and layout:** `<cwd>/build/<config>/cache/<key>.o` and
-  `<key>.meta` (`schema=1`, `key`, `sha256`, `size`); `$LANG_CACHE` overrides
+  `<key>.meta` (`schema=1`, `key`, `sha256`, `size`); `$LORE_CACHE` overrides
   the cache directory. `--emit=c|ir|header|proof|cfg|llvm|obj|asm` neither
   reads nor writes the cache and creates no build artifacts: `c`/`ir`/
   `header`/`proof`/`cfg` invoke no C compiler/toolchain, `llvm` renders
