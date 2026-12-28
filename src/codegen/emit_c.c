@@ -366,17 +366,60 @@ static void emit_slot_place(Buf *b, const BcModule *mod, TypeId st,
     buf_fmt(b, " *)(%s + (size_t)lore_i * %uu))", slots, (unsigned)stride);
 }
 
-static bool function_needs_frames(const BcModule *mod, uint32_t index) {
-    const BcFunction *fn = &mod->funcs[index];
+/* Frame tracking is required by functions that throw or propagate a typed
+ * exception. Lowering emits an explicit BC_EXC_CHECK in every caller of a
+ * throwing direct/indirect call, so a direct scan already reaches those
+ * callers; the BC_CALL edge closure below additionally covers call paths whose
+ * lowering has no BC_EXC_CHECK (method calls), keeping frame traces complete
+ * without relying on every call site emitting the check. */
+static bool function_directly_needs_frames(const BcFunction *fn) {
     uint32_t ci;
-    (void)mod;
     for (ci = 0; ci < fn->code_len; ci++) {
         BcOp op = (BcOp)fn->code[ci].op;
-        if (op == BC_THROW || op == BC_EXC_CHECK) {
+        if (op == BC_THROW || op == BC_EXC_CHECK || op == BC_EXC_TAKE) {
             return true;
         }
     }
     return false;
+}
+
+static bool compute_frame_tracking(const BcModule *mod, uint8_t *frames) {
+    uint32_t i;
+    uint32_t pc;
+    bool changed = true;
+    if (mod->nfuncs == 0) {
+        return true;
+    }
+    memset(frames, 0, mod->nfuncs);
+    for (i = 0; i < mod->nfuncs; i++) {
+        const BcFunction *fn = &mod->funcs[i];
+        if ((fn->flags & BC_FUNC_EXTERN) != 0) {
+            continue;
+        }
+        if (function_directly_needs_frames(fn)) {
+            frames[i] = 1;
+        }
+    }
+    while (changed) {
+        changed = false;
+        for (i = 0; i < mod->nfuncs; i++) {
+            const BcFunction *fn = &mod->funcs[i];
+            if (frames[i] || (fn->flags & BC_FUNC_EXTERN) != 0) {
+                continue;
+            }
+            for (pc = 0; pc < fn->code_len; pc++) {
+                const BcInstr *ins = &fn->code[pc];
+                if ((BcOp)ins->op == BC_CALL &&
+                    ins->operand < mod->nfuncs &&
+                    frames[ins->operand]) {
+                    frames[i] = 1;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 static bool module_uses_slot_get_opt(const BcModule *mod) {
@@ -1472,6 +1515,7 @@ typedef struct CFn {
     TypeId *mut_ref;
     uint8_t *boxed;       /* recursive aggregates, by type */
     uint8_t *suspends;    /* function can park/yield a stackful task */
+    uint8_t *frames;      /* function can throw/propagate an exception */
 } CFn;
 
 #define CL_ADDRESSED 1u /* a reference or slice to the local exists */
@@ -1604,8 +1648,11 @@ static bool cfn_init(CFn *c, const BcModule *mod, const char *source_path,
     c->mut_ref = (TypeId *)malloc(n * sizeof(TypeId));
     c->boxed = (uint8_t *)malloc(n);
     c->suspends = (uint8_t *)calloc(mod->nfuncs == 0 ? 1u : mod->nfuncs, 1u);
+    c->frames = (uint8_t *)calloc(mod->nfuncs == 0 ? 1u : mod->nfuncs, 1u);
     if (c->shared_ref == NULL || c->mut_ref == NULL || c->boxed == NULL ||
-        c->suspends == NULL || !compute_suspends(mod, c->suspends)) {
+        c->suspends == NULL || c->frames == NULL ||
+        !compute_suspends(mod, c->suspends) ||
+        !compute_frame_tracking(mod, c->frames)) {
         *err = "out of memory emitting C";
         return false;
     }
@@ -1644,6 +1691,7 @@ static void cfn_free(CFn *c) {
     free(c->mut_ref);
     free(c->boxed);
     free(c->suspends);
+    free(c->frames);
 }
 
 static bool cfn_fail(CFn *c, const char *msg) {
@@ -4101,7 +4149,7 @@ static bool emit_function(CFn *c, Buf *b, uint32_t index, bool is_static) {
     }
     c->fn = fn;
     c->an = &an;
-    c->fn_track_frames = c->track_frames || function_needs_frames(mod, index);
+    c->fn_track_frames = c->track_frames || c->frames[index] != 0;
     c->body.len = 0;
     c->depth = 0;
     c->text_cur = NULL;

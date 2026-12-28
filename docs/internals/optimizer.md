@@ -417,9 +417,12 @@ compiled by the host C compiler. Recent lowering improvements:
 * The full conformance and 10-seed property suites cover trap behavior and
   randomized programs across all three engines.
 * Exception frame tracking is per throwing-capable function in the C, LLVM,
-  and direct native backends; `tests/conformance/errors/throw_frame_scope.lore`
-  plus the C/LLVM emitted-code assertions in `tests/tools/run_tool_tests.sh`
-  check that a non-throwing helper in a module with `throw` emits no frame
+  and direct native backends; the C emitter also closes over bytecode
+  `BC_CALL` edges so callers of throwing functions track frames even when a
+  call path (for example a method call) does not emit an explicit
+  `BC_EXC_CHECK`. `tests/conformance/errors/throw_frame_scope.lore` plus the
+  C/LLVM emitted-code assertions in `tests/tools/run_tool_tests.sh` check that
+  a non-throwing helper in a module with `throw` emits no frame
   enter/location updates while throwing functions and their transitive callers
   do.
 * `make bench` enforces transitional regression ceilings and compile budgets;
