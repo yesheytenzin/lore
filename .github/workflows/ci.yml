@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Definition-of-done gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential binutils
+      - name: Build
+        run: make -s all
+      - name: Gate
+        run: scripts/gate.sh
+
+  python-tests:
+    name: Python tooling tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential binutils
+      - name: Build
+        run: make -s all
+      - name: Run Python test suites
+        run: make -s python-tests

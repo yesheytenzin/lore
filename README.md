@@ -1,7 +1,8 @@
 # Lang
 
 This repository contains the implementation of a new systems programming
-language. The design and roadmap live in [`plan/`](plan/README.md). Every
+language. The design and roadmap live in [`plan/`](plan/README.md), and release
+notes are tracked in [`CHANGELOG.md`](CHANGELOG.md). Every
 capability listed below is exercised by `make gate`; unimplemented slices are
 documented honestly in the Status section.
 
@@ -120,6 +121,11 @@ python3 benchmarks/harness/bbench.py time --runs 5 --json /tmp/receipt.json -- \
   build/lang check tests/conformance/hello.lore
 python3 benchmarks/harness/bench_gate.py --help
 ```
+
+## CI
+
+GitHub Actions runs the definition-of-done gate and Python tooling
+suites on every push and pull request (`.github/workflows/ci.yml`).
 
 ## Status
 
