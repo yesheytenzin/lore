@@ -38,8 +38,13 @@ for sub in fmt lint doc test bench lsp; do
     check_rc "help-$sub" 0 "$LORE_BIN" "$sub" --help
 done
 for sub in fmt lint doc test; do
-    "$LORE_BIN" "$sub" --help > "$TMP/out" 2>/dev/null
-    if grep -q "usage: lore $sub" "$TMP/out"; then :; else fail "help-usage-$sub" "$(cat "$TMP/out")"; fi
+    usage_rc=0
+    "$LORE_BIN" "$sub" --help > "$TMP/out" 2> "$TMP/err" || usage_rc=$?
+    if [ "$usage_rc" -eq 0 ] && grep -q "usage: lore $sub" "$TMP/out"; then
+        pass "help-usage-$sub"
+    else
+        fail "help-usage-$sub" "rc=$usage_rc out=$(cat "$TMP/out") err=$(cat "$TMP/err")"
+    fi
 done
 
 check_rc audit-help 0 "$LORE_BIN" audit --help
@@ -175,51 +180,81 @@ assert d["ok"] is False and d["invalid"]==1 and d["sites"][0]["kind"]=="invalid"
 PY
 then pass audit-control-invalid; else fail audit-control-invalid "rc=$arc $(cat "$TMP/out")"; fi
 
-# Every stdlib buf_free call must be inside an unchecked annotation.
-"$PYTHON" - <<'PY' && pass audit-stdlib-buf-free-boundary || fail audit-stdlib-buf-free-boundary "buf_free outside unchecked boundary"
-import pathlib, re
-root = pathlib.Path("stdlib")
-def scan(text):
-    stack = []
-    for lineno, raw in enumerate(text.splitlines(), 1):
-        line = raw.split("//", 1)[0]
-        if re.search(r"\bbuf_free\s*\(", line) and not any(stack):
-            return lineno
-        un = "unchecked" in line
-        for ch in line:
-            if ch == "{":
-                stack.append(un)
-            elif ch == "}" and stack:
-                stack.pop()
-    return None
-for path in sorted(root.rglob("*.lore")):
-    bad = scan(path.read_text())
-    if bad is not None:
-        raise SystemExit(f"{path}:{bad}: buf_free outside unchecked block")
+# Every stdlib buf_free call must be inside an unchecked boundary covered by a
+# valid audit annotation or waiver. The compiler enforces E0368 for raw
+# buffer operations outside `unchecked`, so combine the audit JSON check with
+# checking each stdlib source instead of re-scanning text with a fragile
+# hand-rolled lexer.
+stdlib_audit_ok=0
+if "$LORE_BIN" audit stdlib --json > "$TMP/stdlib_audit.json" 2> "$TMP/stdlib_audit.err" && \
+   "$PYTHON" - "$TMP/stdlib_audit.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["schema_version"] == 1 and d["ok"] is True and d["invalid"] == 0
+assert d["count"] == d["annotated"] + d["waived"]
+assert all(s["kind"] in ("annotation", "waiver") for s in d["sites"])
 PY
-# Negative control for the boundary checker: uncovered buf_free must be rejected.
+then
+    stdlib_audit_ok=1
+fi
+if [ "$stdlib_audit_ok" -ne 1 ]; then
+    fail audit-stdlib-buf-free-boundary "stdlib audit JSON not clean: $(cat "$TMP/stdlib_audit.err")"
+else
+    find stdlib -name '*.lore' -print | LC_ALL=C sort > "$TMP/stdlib_sources.txt"
+    boundary_fail=""
+    while IFS= read -r f; do
+        if ! "$LORE_BIN" check "$f" > "$TMP/out" 2> "$TMP/err"; then
+            boundary_fail="$f: $(head -n 1 "$TMP/err")"
+            break
+        fi
+    done < "$TMP/stdlib_sources.txt"
+    if [ -z "$boundary_fail" ]; then
+        pass audit-stdlib-buf-free-boundary
+    else
+        fail audit-stdlib-buf-free-boundary "$boundary_fail"
+    fi
+fi
+# Negative control for the compiler boundary check: uncovered buf_free must be
+# rejected with E0368.
 cat > "$TMP/buf_free_uncovered.lore" <<'AGR'
 void release(buf b) {
     buf_free(b);
 }
 AGR
-if "$PYTHON" - "$TMP/buf_free_uncovered.lore" <<'PY'
-import pathlib, re, sys
-stack = []
-lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
-for lineno, raw in enumerate(lines, 1):
-    line = raw.split("//", 1)[0]
-    if re.search(r"\bbuf_free\s*\(", line) and not any(stack):
-        raise SystemExit(0)
-    un = "unchecked" in line
-    for ch in line:
-        if ch == "{":
-            stack.append(un)
-        elif ch == "}" and stack:
-            stack.pop()
-raise SystemExit(1)
-PY
-then pass audit-stdlib-buf-free-negative; else fail audit-stdlib-buf-free-negative; fi
+set +e
+"$LORE_BIN" check "$TMP/buf_free_uncovered.lore" > "$TMP/out" 2> "$TMP/err"
+uncovered_rc=$?
+set -e
+if [ "$uncovered_rc" = "1" ] && grep -q 'error\[E0368\]' "$TMP/err"; then
+    pass audit-stdlib-buf-free-negative
+else
+    fail audit-stdlib-buf-free-negative "rc=$uncovered_rc err=$(cat "$TMP/err")"
+fi
+# Vec growth boundary: a full vector above 2^29 slots must trap R0012 in
+# vec_grow before attempting an over-limit allocation.
+cp stdlib/collections/vec.lore "$TMP/vec_growth_limit.lore"
+cat >> "$TMP/vec_growth_limit.lore" <<'AGR'
+i32 main() {
+    Vec[i32] v = Vec[i32] {
+        data: buf_new(),
+        len: 536870913,
+        cap: 536870913
+    };
+    vec_push[i32](&mut v, 1);
+    return 0;
+}
+AGR
+set +e
+"$LORE_BIN" run "$TMP/vec_growth_limit.lore" > "$TMP/out" 2> "$TMP/err"
+vec_growth_rc=$?
+set -e
+if [ "$vec_growth_rc" = "101" ] && \
+   grep -q 'runtime error\[R0012\]: assertion failed' "$TMP/err" && \
+   grep -q 'in vec_grow$' "$TMP/err"; then
+    pass vec-grow-limit-boundary
+else
+    fail vec-grow-limit-boundary "rc=$vec_growth_rc err=$(cat "$TMP/err")"
+fi
 
 cat > "$TMP/bad.lore" <<'AGR'
 i32 main() {
@@ -707,10 +742,17 @@ check_rc build-refstorage 0 "$LORE_BIN" build -O2 --no-cache "$TMP/refstoragefmt
 "$TMP/refstoragefmt.bin" > "$TMP/refstoragefmt.native.out" 2>"$TMP/refstoragefmt.native.err" || true
 if printf '1\n1\n1\n' | cmp -s - "$TMP/refstoragefmt.native.out"; then pass refstorage-native-output; else fail refstorage-native-output "$(cat "$TMP/refstoragefmt.native.out") $(cat "$TMP/refstoragefmt.native.err")"; fi
 if "$PYTHON" tools/reference/refinterp.py run "$TMP/refstoragefmt.lore" > "$TMP/refstoragefmt.ref.out" 2>/dev/null && printf '1\n1\n1\n' | cmp -s - "$TMP/refstoragefmt.ref.out"; then pass refstorage-ref-parity; else fail refstorage-ref-parity "$(cat "$TMP/refstoragefmt.ref.out" 2>/dev/null)"; fi
-for f in $(find stdlib examples -name '*.lore' | LC_ALL=C sort); do
-    if ! "$LORE_BIN" fmt --check "$f" >/dev/null 2>&1; then fail fmt-corpus-clean "$f"; fi
-done
-pass fmt-corpus-clean
+find stdlib examples -name '*.lore' -print | LC_ALL=C sort > "$TMP/fmt_corpus.txt"
+fmt_corpus_failures=0
+while IFS= read -r f; do
+    if ! "$LORE_BIN" fmt --check "$f" >/dev/null 2>&1; then
+        fail fmt-corpus-clean "$f"
+        fmt_corpus_failures=$((fmt_corpus_failures + 1))
+    fi
+done < "$TMP/fmt_corpus.txt"
+if [ "$fmt_corpus_failures" -eq 0 ]; then
+    pass fmt-corpus-clean
+fi
 
 # ---------------- fmt configuration ----------------
 FMT_LONG='i32 main(){i32 very_long_name=111111+222222+333333+444444+555555+666666;return very_long_name;}\n'
