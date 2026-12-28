@@ -33,9 +33,19 @@ SINGLE=""
 CMD_PARTS=""
 JOBS=${JOBS:-1}
 TEST_SHARD=""
+SHARD_SET=0
+MAX_JOBS=256
 TIMEOUT_BIN=""
+TIMEOUT_FOREGROUND=""
 if command -v timeout >/dev/null 2>&1; then
     TIMEOUT_BIN=timeout
+    if timeout --foreground 1 true >/dev/null 2>&1; then
+        TIMEOUT_FOREGROUND=--foreground
+    fi
+fi
+SETSID_BIN=""
+if command -v setsid >/dev/null 2>&1; then
+    SETSID_BIN=setsid
 fi
 
 usage() {
@@ -90,8 +100,13 @@ while [ $# -gt 0 ]; do
             JOBS=${1#--jobs=}
             shift
             ;;
+        --shard)
+            echo "tests/run-tests.sh: --shard requires I/N" >&2
+            exit 2
+            ;;
         --shard=*)
             TEST_SHARD=${1#--shard=}
+            SHARD_SET=1
             shift
             ;;
         -run|--run)
@@ -164,11 +179,99 @@ if [ -n "$SINGLE" ]; then
     fi
 fi
 
-TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/lore-tests.XXXXXX") || exit 2
-cleanup() {
-    rm -rf "$TMPROOT"
+# Validate --jobs/JOBS as a decimal integer in 1..MAX_JOBS. Strip leading
+# zeros first so shell arithmetic never reads the value as octal.
+case "$JOBS" in
+    ''|*[!0-9]*)
+        echo "tests/run-tests.sh: --jobs must be an integer in 1..$MAX_JOBS" >&2
+        exit 2
+        ;;
+esac
+while case "$JOBS" in 0?*) true ;; *) false ;; esac; do
+    JOBS=${JOBS#0}
+done
+if [ "$JOBS" = "0" ] || [ "${#JOBS}" -gt 3 ] || [ "$JOBS" -gt "$MAX_JOBS" ]; then
+    echo "tests/run-tests.sh: --jobs must be an integer in 1..$MAX_JOBS" >&2
+    exit 2
+fi
+
+# Strictly validate the internal --shard=I/N form: decimal components without
+# leading zeros, N > 0, and 0 <= I < N. Reject anything malformed with exit 2
+# so a bad shard can never divide by zero or silently select zero tests.
+valid_shard_component() {
+    case "$1" in
+        ''|*[!0-9]*|0?*) return 1 ;;
+    esac
+    [ "${#1}" -le 18 ]
 }
-trap cleanup EXIT HUP INT TERM
+if [ "$SHARD_SET" -eq 1 ]; then
+    case "$TEST_SHARD" in
+        */*/*)
+            echo "tests/run-tests.sh: invalid --shard '$TEST_SHARD' (expected I/N)" >&2
+            exit 2
+            ;;
+        */*) ;;
+        *)
+            echo "tests/run-tests.sh: invalid --shard '$TEST_SHARD' (expected I/N)" >&2
+            exit 2
+            ;;
+    esac
+    SHARD_I=${TEST_SHARD%%/*}
+    SHARD_N=${TEST_SHARD#*/}
+    if ! valid_shard_component "$SHARD_I" || ! valid_shard_component "$SHARD_N" || \
+       [ "$SHARD_N" = "0" ] || [ "$SHARD_I" -ge "$SHARD_N" ]; then
+        echo "tests/run-tests.sh: invalid --shard '$TEST_SHARD' (expected I/N with decimal I,N, 0<=I<N)" >&2
+        exit 2
+    fi
+fi
+
+if [ -n "${LORE_SHARD_TMPROOT:-}" ]; then
+    TMPROOT=$(mktemp -d "$LORE_SHARD_TMPROOT/shard.XXXXXX") || exit 2
+else
+    TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/lore-tests.XXXXXX") || exit 2
+fi
+SHARD_PIDS=""
+terminate_shards() {
+    for pid in $SHARD_PIDS; do
+        if [ -n "$SETSID_BIN" ]; then
+            kill -TERM -- "-$pid" 2>/dev/null || true
+        else
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
+    done
+    if [ -n "$SHARD_PIDS" ]; then
+        sleep 0.2 2>/dev/null || sleep 1
+    fi
+    for pid in $SHARD_PIDS; do
+        if [ -n "$SETSID_BIN" ]; then
+            kill -KILL -- "-$pid" 2>/dev/null || true
+        else
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+        wait "$pid" 2>/dev/null || true
+    done
+    SHARD_PIDS=""
+}
+cleanup() {
+    terminate_shards
+    if [ -n "${TMPROOT:-}" ]; then
+        rm -rf "$TMPROOT"
+    fi
+}
+on_signal() {
+    cleanup
+    trap - EXIT HUP INT TERM
+    case "$1" in
+        HUP) exit 129 ;;
+        INT) exit 130 ;;
+        TERM) exit 143 ;;
+        *) exit 1 ;;
+    esac
+}
+trap cleanup EXIT
+trap 'on_signal HUP' HUP
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
 
 PASSED=0
 FAILED=0
@@ -463,23 +566,12 @@ invoke() {
     ierr=$3
     shift 3
     if [ -n "$TIMEOUT_BIN" ]; then
-        timeout 25s sh -c 'exec '"$icmd"' "$@"' _ "$@" >"$iout" 2>"$ierr"
+        "$TIMEOUT_BIN" $TIMEOUT_FOREGROUND 25s sh -c 'exec '"$icmd"' "$@"' _ "$@" >"$iout" 2>"$ierr"
     else
         sh -c 'exec '"$icmd"' "$@"' _ "$@" >"$iout" 2>"$ierr"
     fi
     return $?
 }
-
-case "$JOBS" in
-    ''|*[!0-9]*)
-        echo "tests/run-tests.sh: --jobs must be a positive integer" >&2
-        exit 2
-        ;;
-esac
-if [ "$JOBS" -lt 1 ]; then
-    echo "tests/run-tests.sh: --jobs must be a positive integer" >&2
-    exit 2
-fi
 
 # Collect test files deterministically.
 if [ -n "$SINGLE" ]; then
@@ -497,7 +589,7 @@ fi
 
 if [ -z "$TEST_SHARD" ] && [ "$JOBS" -gt 1 ] && [ -z "$SINGLE" ]; then
     SHARD_DIR="$TMPROOT/shards"
-    mkdir -p "$SHARD_DIR" || exit 2
+    mkdir -p "$SHARD_DIR/tmp" || exit 2
     set --
     [ "$REF" = "1" ] && set -- "$@" --ref
     [ "$NATIVE" = "1" ] && set -- "$@" --native
@@ -505,21 +597,47 @@ if [ -z "$TEST_SHARD" ] && [ "$JOBS" -gt 1 ] && [ -z "$SINGLE" ]; then
     [ -n "$FILTER" ] && set -- "$@" -run "$FILTER"
     si=0
     while [ "$si" -lt "$JOBS" ]; do
-        (LORE_BIN="$CMD" sh "$0" "$@" --jobs 1 --shard="$si/$JOBS" \
-            > "$SHARD_DIR/$si.log" 2>&1; echo $? > "$SHARD_DIR/$si.rc") &
+        if [ -n "$SETSID_BIN" ]; then
+            LORE_BIN="$CMD" LORE_SHARD_TMPROOT="$SHARD_DIR/tmp" \
+                "$SETSID_BIN" sh "$0" "$@" --jobs 1 --shard="$si/$JOBS" \
+                > "$SHARD_DIR/$si.log" 2>&1 &
+        else
+            LORE_BIN="$CMD" LORE_SHARD_TMPROOT="$SHARD_DIR/tmp" \
+                sh "$0" "$@" --jobs 1 --shard="$si/$JOBS" \
+                > "$SHARD_DIR/$si.log" 2>&1 &
+        fi
+        pid=$!
+        printf '%s\n' "$pid" > "$SHARD_DIR/$si.pid"
+        SHARD_PIDS="${SHARD_PIDS:+$SHARD_PIDS }$pid"
         si=$((si + 1))
     done
-    wait
+    # Reap each shard directly so its exit code is captured without an extra
+    # wrapper subshell, and keep the PID list current for signal cleanup.
+    si=0
+    while [ "$si" -lt "$JOBS" ]; do
+        pid=$(cat "$SHARD_DIR/$si.pid" 2>/dev/null || true)
+        rc=1
+        if [ -n "$pid" ]; then
+            rc=0
+            wait "$pid" || rc=$?
+        fi
+        printf '%s\n' "$rc" > "$SHARD_DIR/$si.rc"
+        si=$((si + 1))
+    done
+    SHARD_PIDS=""
     TP=0
     TF=0
     TS=0
-    TFAIL=0
     si=0
     while [ "$si" -lt "$JOBS" ]; do
-        cat "$SHARD_DIR/$si.log"
-        sm=$(grep -E '^[0-9]+ passed, [0-9]+ failed, [0-9]+ skipped$' "$SHARD_DIR/$si.log" | tail -n 1)
+        cat "$SHARD_DIR/$si.log" 2>/dev/null || true
+        rc=$(cat "$SHARD_DIR/$si.rc" 2>/dev/null || echo 1)
+        sm=$(grep -E '^[0-9]+ passed, [0-9]+ failed, [0-9]+ skipped$' \
+            "$SHARD_DIR/$si.log" 2>/dev/null | tail -n 1)
         if [ -z "$sm" ]; then
-            TFAIL=$((TFAIL + 1))
+            # Missing summary: count the failed shard exactly once, even when
+            # its exit status is also non-zero or another shard already failed.
+            TF=$((TF + 1))
         else
             sp=$(printf '%s' "$sm" | awk '{print $1}')
             sf=$(printf '%s' "$sm" | awk '{print $3}')
@@ -527,15 +645,16 @@ if [ -z "$TEST_SHARD" ] && [ "$JOBS" -gt 1 ] && [ -z "$SINGLE" ]; then
             TP=$((TP + sp))
             TF=$((TF + sf))
             TS=$((TS + ss))
-        fi
-        rc=$(cat "$SHARD_DIR/$si.rc" 2>/dev/null || echo 1)
-        if [ "$rc" != "0" ] && [ "$TF" -eq 0 ]; then
-            TFAIL=$((TFAIL + 1))
+            if [ "$rc" != "0" ] && [ "$sf" -eq 0 ]; then
+                # Non-zero exit with a clean summary means the shard itself
+                # failed; count it once in the reported failed total.
+                TF=$((TF + 1))
+            fi
         fi
         si=$((si + 1))
     done
     printf '%d passed, %d failed, %d skipped\n' "$TP" "$TF" "$TS"
-    if [ "$TF" -eq 0 ] && [ "$TFAIL" -eq 0 ]; then
+    if [ "$TF" -eq 0 ]; then
         exit 0
     fi
     exit 1
