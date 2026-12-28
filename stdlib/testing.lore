@@ -7,61 +7,61 @@
 extern "lang" fn assert(cond: bool);
 
 /// Assert that `cond` is true.
-pub fn testing_assert(cond: bool) {
+pub fn check(cond: bool) {
   assert(cond);
 }
 
 /// Assert that `cond` is false.
-pub fn testing_assert_not(cond: bool) {
+pub fn check_not(cond: bool) {
   assert(!cond);
 }
 
 /// Assert integer equality.
-pub fn testing_assert_eq_i32(expected: i32, actual: i32) {
+pub fn assert_eq_i32(expected: i32, actual: i32) {
   assert(expected == actual);
 }
 
 /// Assert integer inequality.
-pub fn testing_assert_ne_i32(expected: i32, actual: i32) {
+pub fn assert_ne_i32(expected: i32, actual: i32) {
   assert(expected != actual);
 }
 
 /// Assert `a < b`.
-pub fn testing_assert_lt_i32(a: i32, b: i32) {
+pub fn assert_lt_i32(a: i32, b: i32) {
   assert(a < b);
 }
 
 /// Assert `a <= b`.
-pub fn testing_assert_le_i32(a: i32, b: i32) {
+pub fn assert_le_i32(a: i32, b: i32) {
   assert(a <= b);
 }
 
 /// Assert `i64` equality.
-pub fn testing_assert_eq_i64(expected: i64, actual: i64) {
+pub fn assert_eq_i64(expected: i64, actual: i64) {
   assert(expected == actual);
 }
 
 /// Assert `u32` equality.
-pub fn testing_assert_eq_u32(expected: u32, actual: u32) {
+pub fn assert_eq_u32(expected: u32, actual: u32) {
   assert(expected == actual);
 }
 
 /// Assert `u64` equality.
-pub fn testing_assert_eq_u64(expected: u64, actual: u64) {
+pub fn assert_eq_u64(expected: u64, actual: u64) {
   assert(expected == actual);
 }
 
 /// Assert `bool` equality.
-pub fn testing_assert_eq_bool(expected: bool, actual: bool) {
+pub fn assert_eq_bool(expected: bool, actual: bool) {
   assert(expected == actual);
 }
 
 /// Assert string equality.
-pub fn testing_assert_eq_str(expected: str, actual: str) {
+pub fn assert_eq_str(expected: str, actual: str) {
   assert(expected == actual);
 }
 
 /// Assert string inequality.
-pub fn testing_assert_ne_str(expected: str, actual: str) {
+pub fn assert_ne_str(expected: str, actual: str) {
   assert(expected != actual);
 }

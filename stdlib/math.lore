@@ -1,12 +1,12 @@
 // Lang standard library: integer number theory and simple f64 helpers.
 //
 // All integer operations use checked arithmetic and trap R0002 on overflow
-// (R0003 on divide by zero). `math_gcd_*` returns a non-negative result.
+// (R0003 on divide by zero). `gcd_*` returns a non-negative result.
 
 // ---- gcd / lcm ----------------------------------------------------------
 
 /// Greatest common divisor of two `i32` values (non-negative).
-pub fn math_gcd_i32(a: i32, b: i32) -> i32 {
+pub fn gcd_i32(a: i32, b: i32) -> i32 {
   i32 x = a;
   i32 y = b;
   if x < 0 { x = -x; }
@@ -20,7 +20,7 @@ pub fn math_gcd_i32(a: i32, b: i32) -> i32 {
 }
 
 /// Greatest common divisor of two `i64` values (non-negative).
-pub fn math_gcd_i64(a: i64, b: i64) -> i64 {
+pub fn gcd_i64(a: i64, b: i64) -> i64 {
   i64 x = a;
   i64 y = b;
   if x < 0 { x = -x; }
@@ -34,10 +34,10 @@ pub fn math_gcd_i64(a: i64, b: i64) -> i64 {
 }
 
 /// Least common multiple of two `i32` values (0 if either is 0).
-pub fn math_lcm_i32(a: i32, b: i32) -> i32 {
+pub fn lcm_i32(a: i32, b: i32) -> i32 {
   if a == 0 { return 0; }
   if b == 0 { return 0; }
-  i32 g = math_gcd_i32(a, b);
+  i32 g = gcd_i32(a, b);
   i32 q = a / g;
   if q < 0 { q = -q; }
   i32 y = b;
@@ -46,10 +46,10 @@ pub fn math_lcm_i32(a: i32, b: i32) -> i32 {
 }
 
 /// Least common multiple of two `i64` values (0 if either is 0).
-pub fn math_lcm_i64(a: i64, b: i64) -> i64 {
+pub fn lcm_i64(a: i64, b: i64) -> i64 {
   if a == 0 { return 0; }
   if b == 0 { return 0; }
-  i64 g = math_gcd_i64(a, b);
+  i64 g = gcd_i64(a, b);
   i64 x = a / g;
   if x < 0 { x = -x; }
   i64 y = b;
@@ -60,7 +60,7 @@ pub fn math_lcm_i64(a: i64, b: i64) -> i64 {
 // ---- powers -------------------------------------------------------------
 
 /// Integer power `base ** exp` for `exp >= 0` (returns 0 for `exp < 0`).
-pub fn math_pow_i32(base: i32, exp: i32) -> i32 {
+pub fn pow_i32(base: i32, exp: i32) -> i32 {
   if exp < 0 { return 0; }
   i32 result = 1;
   i32 b = base;
@@ -78,7 +78,7 @@ pub fn math_pow_i32(base: i32, exp: i32) -> i32 {
 }
 
 /// Integer power `base ** exp` for `u64`; traps on overflow.
-pub fn math_pow_u64(base: u64, exp: u64) -> u64 {
+pub fn pow_u64(base: u64, exp: u64) -> u64 {
   u64 result = 1u64;
   u64 b = base;
   u64 e = exp;
@@ -95,7 +95,7 @@ pub fn math_pow_u64(base: u64, exp: u64) -> u64 {
 }
 
 /// Overflow-safe `(a * b) mod m` for `u64` (returns 0 when `m == 0`).
-pub fn math_mul_mod_u64(a: u64, b: u64, m: u64) -> u64 {
+pub fn mul_mod_u64(a: u64, b: u64, m: u64) -> u64 {
   if m == 0u64 { return 0u64; }
   u64 x = a % m;
   u64 y = b % m;
@@ -119,7 +119,7 @@ pub fn math_mul_mod_u64(a: u64, b: u64, m: u64) -> u64 {
 }
 
 /// Modular exponentiation `base ** exp mod m` (`m == 0` returns 0).
-pub fn math_pow_mod_u64(base: u64, exp: u64, m: u64) -> u64 {
+pub fn pow_mod_u64(base: u64, exp: u64, m: u64) -> u64 {
   if m == 0u64 { return 0u64; }
   if m == 1u64 { return 0u64; }
   u64 result = 1u64;
@@ -127,11 +127,11 @@ pub fn math_pow_mod_u64(base: u64, exp: u64, m: u64) -> u64 {
   u64 e = exp;
   while e > 0u64 {
     if e % 2u64 == 1u64 {
-      result = math_mul_mod_u64(result, b, m);
+      result = mul_mod_u64(result, b, m);
     }
     e = e / 2u64;
     if e > 0u64 {
-      b = math_mul_mod_u64(b, b, m);
+      b = mul_mod_u64(b, b, m);
     }
   }
   return result;
@@ -140,7 +140,7 @@ pub fn math_pow_mod_u64(base: u64, exp: u64, m: u64) -> u64 {
 // ---- integer square root ------------------------------------------------
 
 /// Greatest `r >= 0` such that `r * r <= n` (floor square root of `u64`).
-pub fn math_isqrt_u64(n: u64) -> u64 {
+pub fn isqrt_u64(n: u64) -> u64 {
   if n == 0u64 { return 0u64; }
   u64 lo = 1u64;
   u64 hi = n;
@@ -158,7 +158,7 @@ pub fn math_isqrt_u64(n: u64) -> u64 {
 }
 
 /// Greatest `r >= 0` such that `r * r <= n` (signed `i32`, `n >= 0`).
-pub fn math_isqrt_i32(n: i32) -> i32 {
+pub fn isqrt_i32(n: i32) -> i32 {
   if n <= 0 { return 0; }
   i32 lo = 1;
   i32 hi = n;
@@ -178,25 +178,25 @@ pub fn math_isqrt_i32(n: i32) -> i32 {
 // ---- floating point -----------------------------------------------------
 
 /// Absolute value of an `f64` (works for -0.0; NaN stays NaN).
-pub fn math_f64_abs(x: f64) -> f64 {
+pub fn f64_abs(x: f64) -> f64 {
   if x < 0.0 { return -x; }
   return x;
 }
 
 /// Smaller of two `f64` values (returns `b` when either is NaN ordering-wise).
-pub fn math_f64_min(a: f64, b: f64) -> f64 {
+pub fn f64_min(a: f64, b: f64) -> f64 {
   if a < b { return a; }
   return b;
 }
 
 /// Larger of two `f64` values.
-pub fn math_f64_max(a: f64, b: f64) -> f64 {
+pub fn f64_max(a: f64, b: f64) -> f64 {
   if a > b { return a; }
   return b;
 }
 
 /// Clamp an `f64` to `[lo, hi]` (requires `lo <= hi`).
-pub fn math_f64_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+pub fn f64_clamp(x: f64, lo: f64, hi: f64) -> f64 {
   if lo > hi { return lo; }
   if x < lo { return lo; }
   if x > hi { return hi; }
@@ -204,12 +204,12 @@ pub fn math_f64_clamp(x: f64, lo: f64, hi: f64) -> f64 {
 }
 
 /// True when `x` is NaN (`x != x`).
-pub fn math_f64_is_nan(x: f64) -> bool {
+pub fn f64_is_nan(x: f64) -> bool {
   return x != x;
 }
 
 /// Sign of an `f64`: -1.0, 0.0, or 1.0 (NaN yields 0.0).
-pub fn math_f64_sign(x: f64) -> f64 {
+pub fn f64_sign(x: f64) -> f64 {
   if x < 0.0 { return -1.0; }
   if x > 0.0 { return 1.0; }
   return 0.0;

@@ -83,6 +83,7 @@ typedef enum LangIrBuiltin {
   LIR_B_PRINT_STR = 0,
   LIR_B_PRINT_I32,
   LIR_B_PRINT_I64,
+  LIR_B_PRINT_U32,
   LIR_B_PRINT_U64,
   LIR_B_PRINT_BOOL,
   LIR_B_PRINT_NL,

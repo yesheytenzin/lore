@@ -1,6 +1,7 @@
 #include "vm.h"
 
 #include "frontend/frontend.h"
+#include "frontend/loader.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -1506,29 +1507,8 @@ static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
 /* ------------------------------------------------------------------ */
 
 static int parse_float_literal(LangVm *vm, const LangExpr *e, double *out) {
-  if (vm->src == NULL) {
-    vm_error(vm, "E0001", e->span,
-             "floating-point literal cannot be decoded without source");
-    return -1;
-  }
-  uint64_t start = (uint64_t)e->span.offset;
-  uint64_t len = (uint64_t)e->span.length;
-  if (start > (uint64_t)vm->src_len ||
-      len > (uint64_t)vm->src_len - start || len == 0 || len >= 128ULL) {
-    vm_error(vm, "E0001", e->span, "invalid floating-point literal span");
-    return -1;
-  }
-  char buf[128];
-  memcpy(buf, vm->src + (size_t)start, (size_t)len);
-  buf[(size_t)len] = '\0';
-  char *end = NULL;
-  errno = 0;
-  double d = strtod(buf, &end);
-  if (end == buf) {
-    vm_error(vm, "E0001", e->span, "invalid floating-point literal");
-    return -1;
-  }
-  *out = d;
+  (void)vm;
+  *out = e->as.float_lit.value;
   return 0;
 }
 
@@ -3221,10 +3201,10 @@ int lang_vm_run_source(const char *path, const char *src, size_t len,
     src = "";
     len = 0;
   }
-  LangModule *mod = NULL;
+  LangProgram *prog = NULL;
   LangDiag diag;
   lang_diag_init(&diag);
-  int pr = lang_parse_source(path, src, len, &mod, &diag);
+  int pr = lang_program_load_source(path, src, len, &prog, &diag);
   if (pr != 0) {
     if (diag.has_error) {
       lang_diag_print(stderr, &diag, src, len, 0);
@@ -3243,6 +3223,7 @@ int lang_vm_run_source(const char *path, const char *src, size_t len,
     }
     return 1;
   }
+  LangModule *mod = lang_program_module(prog);
   LangVm vm;
   vm_init(&vm, mod, path, src, len, 1);
   int exit_code = 0;
@@ -3258,7 +3239,7 @@ int lang_vm_run_source(const char *path, const char *src, size_t len,
   }
   vm.cap_buf = NULL;
   vm_cleanup(&vm);
-  lang_module_free(mod);
+  lang_program_free(prog);
   if (out_stdout != NULL) {
     *out_stdout = captured;
   } else {
@@ -3312,10 +3293,10 @@ int lang_vm_run_file_ex(const char *path, int json, int *out_exit_code) {
     }
     return 1;
   }
-  LangModule *mod = NULL;
+  LangProgram *prog = NULL;
   LangDiag diag;
   lang_diag_init(&diag);
-  int pr = lang_parse_file(path, &mod, &diag);
+  int pr = lang_program_load_source(path, src, len, &prog, &diag);
   if (pr == 2) {
     free(src);
     fprintf(stderr, "lang: error: cannot read '%s'\n", path);
@@ -3338,12 +3319,13 @@ int lang_vm_run_file_ex(const char *path, int json, int *out_exit_code) {
     }
     return 1;
   }
+  LangModule *mod = lang_program_module(prog);
   LangVm vm;
   vm_init(&vm, mod, path, src, len, 0);
   int exit_code = 0;
   int status = vm_execute(&vm, &exit_code);
   vm_cleanup(&vm);
-  lang_module_free(mod);
+  lang_program_free(prog);
   free(src);
   if (out_exit_code != NULL) {
     *out_exit_code = exit_code;

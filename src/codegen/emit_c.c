@@ -746,6 +746,9 @@ static void emit_preamble(FILE *out) {
         "void lang_rt_print_i64(int64_t v) {\n"
         "  (void)fprintf(stdout, \"%\" PRId64, v);\n"
         "}\n"
+        "void lang_rt_print_u32(uint32_t v) {\n"
+        "  (void)fprintf(stdout, \"%\" PRIu32, v);\n"
+        "}\n"
         "void lang_rt_print_u64(uint64_t v) {\n"
         "  (void)fprintf(stdout, \"%\" PRIu64, v);\n"
         "}\n"
@@ -1568,6 +1571,9 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
             break;
           case LIR_B_PRINT_I64:
             helper = "lang_rt_print_i64";
+            break;
+          case LIR_B_PRINT_U32:
+            helper = "lang_rt_print_u32";
             break;
           case LIR_B_PRINT_U64:
             helper = "lang_rt_print_u64";

@@ -5,10 +5,10 @@ Run from anywhere with:
 
     python3 tests/stdlib/test_stdlib.py
 
-The current VM executes a single parsed module and ignores imports, so
-stdlib execution tests concatenate one stdlib source file with a small
-main-only driver file into a temporary module. The standalone `idioms_*.lore`
-programs are run directly as single-module programs.
+Execution tests import namespaced stdlib modules (`import std::math;`,
+`math::gcd_i32(...)`) and run the drivers through both the VM and the native
+build pipeline. The standalone `idioms_*.lore` programs are run directly as
+single-module programs.
 """
 
 import os
@@ -99,46 +99,129 @@ class StdlibExecutionTest(unittest.TestCase):
         "testing": ("driver_testing.lore", "testing-ok\n", 0),
     }
 
-    def test_combined_stdlib_drivers(self):
-        with make_temp_dir() as tmp:
-            for module, (driver_name, expected_out, expected_rc) in self.DRIVERS.items():
-                with self.subTest(module=module):
-                    combined = Path(tmp) / f"{module}.lore"
-                    lib_src = (STDLIB / f"{module}.lore").read_text(encoding="utf-8")
-                    drv_src = (TESTS / driver_name).read_text(encoding="utf-8")
-                    combined.write_text(lib_src + "\n" + drv_src, encoding="utf-8")
+    def test_namespaced_drivers_vm(self):
+        for module, (driver_name, expected_out, expected_rc) in self.DRIVERS.items():
+            with self.subTest(module=module):
+                driver = TESTS / driver_name
+                proc = run_lang("run", driver)
+                self.assertEqual(
+                    proc.returncode,
+                    expected_rc,
+                    f"run failed for {module}:\n{proc.stdout}{proc.stderr}",
+                )
+                self.assertEqual(proc.stdout, expected_out)
 
-                    chk = run_lang("check", combined)
+    def test_namespaced_drivers_build(self):
+        # core/collections expose array-returning helpers that the C backend
+        # does not support yet; the other modules are fully native-buildable.
+        buildable = ["math", "text", "io", "prelude", "testing"]
+        with make_temp_dir() as tmp:
+            for module in buildable:
+                driver_name, expected_out, expected_rc = self.DRIVERS[module]
+                with self.subTest(module=module):
+                    exe = Path(tmp) / f"{module}_driver"
+                    bld = run_lang("build", TESTS / driver_name, "-o", exe)
                     self.assertEqual(
-                        chk.returncode,
+                        bld.returncode,
                         0,
-                        f"combined check failed for {module}:\n"
-                        f"{chk.stdout}{chk.stderr}",
+                        f"build failed for {module}:\n{bld.stdout}{bld.stderr}",
                     )
-                    own = run_lang("own", combined)
-                    self.assertEqual(
-                        own.returncode,
-                        0,
-                        f"combined own failed for {module}:\n"
-                        f"{own.stdout}{own.stderr}",
+                    proc = subprocess.run(
+                        [str(exe)],
+                        text=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
                     )
-                    proc = run_lang("run", combined)
-                    self.assertEqual(
-                        proc.returncode,
-                        expected_rc,
-                        f"run failed for {module}:\n{proc.stdout}{proc.stderr}",
-                    )
+                    self.assertEqual(proc.returncode, expected_rc)
                     self.assertEqual(proc.stdout, expected_out)
 
+            # Importing core must not require lowering unrelated functions.
+            core_driver = Path(tmp) / "core_min.lore"
+            core_driver.write_text(
+                "import std::core;\n"
+                "fn main() -> i32 { return core::min_i32(7, 3); }\n",
+                encoding="utf-8",
+            )
+            exe = Path(tmp) / "core_min"
+            bld = run_lang("build", core_driver, "-o", exe)
+            self.assertEqual(
+                bld.returncode,
+                0,
+                f"build failed for core_min:\n{bld.stdout}{bld.stderr}",
+            )
+            proc = subprocess.run(
+                [str(exe)], text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(proc.returncode, 3)
+
     def test_failing_assertion_exits_nonzero(self):
+        proc = run_lang("run", TESTS / "driver_testing_fail.lore")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("assertion failed", proc.stderr)
+
+
+class ModuleLinkingTest(unittest.TestCase):
+    def test_local_import_vm_and_build(self):
         with make_temp_dir() as tmp:
-            combined = Path(tmp) / "testing_fail.lore"
-            lib_src = (STDLIB / "testing.lore").read_text(encoding="utf-8")
-            drv_src = (TESTS / "driver_testing_fail.lore").read_text(encoding="utf-8")
-            combined.write_text(lib_src + "\n" + drv_src, encoding="utf-8")
-            proc = run_lang("run", combined)
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("assertion failed", proc.stderr)
+            root = Path(tmp)
+            (root / "util.lore").write_text(
+                "pub fn double(x: i32) -> i32 { return x * 2; }\n",
+                encoding="utf-8",
+            )
+            (root / "dep.lore").write_text(
+                "import util;\n"
+                "pub fn quad(x: i32) -> i32 { return util::double(util::double(x)); }\n",
+                encoding="utf-8",
+            )
+            main = root / "main.lore"
+            main.write_text(
+                "import dep;\n"
+                "import std::io;\n"
+                "fn main() -> i32 {\n"
+                "  io::write_i32_line(dep::quad(4));\n"
+                "  return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            proc = run_lang("run", main)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, "16\n")
+
+            exe = root / "main_bin"
+            bld = run_lang("build", main, "-o", exe)
+            self.assertEqual(bld.returncode, 0, f"{bld.stdout}{bld.stderr}")
+            nproc = subprocess.run(
+                [str(exe)], text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(nproc.returncode, 0)
+            self.assertEqual(nproc.stdout, "16\n")
+
+    def test_missing_import_and_cycle_diagnostics(self):
+        with make_temp_dir() as tmp:
+            root = Path(tmp)
+            missing = root / "missing.lore"
+            missing.write_text(
+                "import std::does_not_exist;\n"
+                "fn main() -> i32 { return 0; }\n",
+                encoding="utf-8",
+            )
+            proc = run_lang("run", missing)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("E0341", proc.stderr)
+
+            (root / "a.lore").write_text(
+                "import b;\nfn main() -> i32 { return 0; }\n",
+                encoding="utf-8",
+            )
+            (root / "b.lore").write_text(
+                "import a;\nfn helper() -> i32 { return 1; }\n",
+                encoding="utf-8",
+            )
+            proc = run_lang("run", root / "a.lore")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("E0340", proc.stderr)
 
 
 class IdiomsTest(unittest.TestCase):

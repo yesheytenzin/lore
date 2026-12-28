@@ -90,7 +90,7 @@ d = json.load(sys.stdin)
 assert d["schema_version"] == 1 and d["ok"] is True, d
 '
 build/lang doc stdlib/math.lore > build/math-doc.md
-grep -q "math_gcd_i32" build/math-doc.md
+grep -q "gcd_i32" build/math-doc.md
 build/lang audit tests/tools/doc/audit_justified.lore --json | "$PYTHON" -c '
 import json, sys
 d = json.load(sys.stdin)

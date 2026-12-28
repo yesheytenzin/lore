@@ -1,4 +1,5 @@
+import std::testing;
 fn main() -> i32 {
-  testing_assert_eq_i32(1, 2);
+  testing::assert_eq_i32(1, 2);
   return 0;
 }

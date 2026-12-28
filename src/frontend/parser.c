@@ -1066,6 +1066,20 @@ static LangExpr *parse_primary(Parser *p) {
       return NULL;
     }
     e->as.float_lit.suffix = tok->float_suffix;
+    size_t off = (size_t)tok->offset;
+    size_t len = (size_t)tok->length;
+    if (p->src != NULL && off <= p->src_len && len <= p->src_len - off &&
+        len < 128u) {
+      char buf[128];
+      size_t out = 0;
+      for (size_t i = 0; i < len; i++) {
+        if (p->src[off + i] != '_') {
+          buf[out++] = p->src[off + i];
+        }
+      }
+      buf[out] = '\0';
+      e->as.float_lit.value = strtod(buf, NULL);
+    }
     return e;
   }
   if (tok->kind == LANG_TOK_KW_TRUE || tok->kind == LANG_TOK_KW_FALSE) {

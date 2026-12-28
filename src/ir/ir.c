@@ -274,6 +274,7 @@ static const BuiltinInfo k_builtins[LIR_B_COUNT] = {
     {"print_str", 1, LIR_T_STR, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
     {"print_i32", 1, LIR_T_I32, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
     {"print_i64", 1, LIR_T_I64, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
+    {"print_u32", 1, LIR_T_U32, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
     {"print_u64", 1, LIR_T_U64, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
     {"print_bool", 1, LIR_T_BOOL, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
     {"print_nl", 0, LIR_T_VOID, LIR_T_VOID, LIR_T_VOID, LANG_TYPE_VOID},
@@ -2140,32 +2141,6 @@ static int lower_expr_type(FnLower *F, const LangExpr *e, uint32_t *out) {
   return lower_type(F->L, e->type, out);
 }
 
-static int scan_literal(const LangExpr *e, const char *src, size_t src_len,
-                        double *out) {
-  if (src == NULL) {
-    return 1;
-  }
-  size_t off = (size_t)e->span.offset;
-  size_t len = (size_t)e->span.length;
-  if (off > src_len || len > src_len - off || len == 0) {
-    return 1;
-  }
-  if (len >= 128u) {
-    return 1;
-  }
-  char buf[128];
-  memcpy(buf, src + off, len);
-  buf[len] = '\0';
-  char *end = NULL;
-  errno = 0;
-  double v = strtod(buf, &end);
-  if (end == buf) {
-    return 1;
-  }
-  *out = v;
-  return 0;
-}
-
 static int emit_int_push(FnLower *F, uint32_t ptype, uint64_t value,
                          LangSpan span) {
   size_t idx;
@@ -3168,12 +3143,7 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
                  "only f64 floating-point literals are supported");
         return 1;
       }
-      double v = 0.0;
-      if (scan_literal(e, F->L->src, F->L->src_len, &v) != 0) {
-        fn_issue(F, SIZE_MAX, "E0200",
-                 "cannot recover floating-point literal value");
-        return 1;
-      }
+      double v = e->as.float_lit.value;
       size_t idx = fn_emit(F, LIR_PUSH_F64, LIR_T_F64, e->span);
       if (idx == SIZE_MAX) {
         return 1;
@@ -4093,6 +4063,207 @@ static int lower_init_function(Lower *L, uint32_t fidx) {
   return (rc != 0 || F.failed) ? 1 : 0;
 }
 
+typedef struct ReachCtx {
+  const LangModule *mod;
+  unsigned char *mark;
+  size_t *queue;
+  size_t qhead;
+  size_t qtail;
+  size_t qcap;
+} ReachCtx;
+
+static void reach_enqueue(ReachCtx *rc, size_t idx) {
+  if (rc->mark[idx]) {
+    return;
+  }
+  rc->mark[idx] = 1;
+  if (rc->qtail < rc->qcap) {
+    rc->queue[rc->qtail++] = idx;
+  }
+}
+
+static void reach_name(ReachCtx *rc, const char *name) {
+  if (name == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < rc->mod->n_items; i++) {
+    const LangItem *it = rc->mod->items[i];
+    if (it == NULL || it->name == NULL) {
+      continue;
+    }
+    if (strcmp(it->name, name) != 0) {
+      continue;
+    }
+    if ((it->kind == LANG_ITEM_FN && it->as.fn.body != NULL) ||
+        it->kind == LANG_ITEM_CONST || it->kind == LANG_ITEM_GLOBAL) {
+      reach_enqueue(rc, i);
+    }
+  }
+}
+
+static void reach_expr(ReachCtx *rc, const LangExpr *e);
+static void reach_block(ReachCtx *rc, const LangBlock *blk);
+
+static void reach_expr(ReachCtx *rc, const LangExpr *e) {
+  if (e == NULL) {
+    return;
+  }
+  switch (e->kind) {
+    case LANG_EXPR_IDENT:
+      reach_name(rc, e->as.ident.name);
+      break;
+    case LANG_EXPR_PATH: {
+      const LangNamePath *p = &e->as.path.path;
+      if (p->count == 2u && p->parts != NULL) {
+        /* Enum variant paths are not functions; still allow a module-level
+         * helper to be resolved if it was rewritten to a path. */
+        reach_name(rc, p->parts[0]);
+      }
+      break;
+    }
+    case LANG_EXPR_UNARY:
+      reach_expr(rc, e->as.unary.operand);
+      break;
+    case LANG_EXPR_BINARY:
+      reach_expr(rc, e->as.binary.lhs);
+      reach_expr(rc, e->as.binary.rhs);
+      break;
+    case LANG_EXPR_ASSIGN:
+      reach_expr(rc, e->as.assign.target);
+      reach_expr(rc, e->as.assign.value);
+      break;
+    case LANG_EXPR_CALL:
+      reach_expr(rc, e->as.call.callee);
+      for (size_t i = 0; i < e->as.call.n_args; i++) {
+        reach_expr(rc, e->as.call.args[i]);
+      }
+      break;
+    case LANG_EXPR_INDEX:
+      reach_expr(rc, e->as.index.base);
+      reach_expr(rc, e->as.index.index);
+      break;
+    case LANG_EXPR_FIELD:
+      reach_expr(rc, e->as.field.base);
+      break;
+    case LANG_EXPR_ARRAY:
+      for (size_t i = 0; i < e->as.array.count; i++) {
+        reach_expr(rc, e->as.array.elems[i]);
+      }
+      break;
+    case LANG_EXPR_BLOCK:
+      reach_block(rc, e->as.block.block);
+      break;
+    default:
+      break;
+  }
+}
+
+static void reach_if(ReachCtx *rc, const LangStmt *st) {
+  if (st == NULL) {
+    return;
+  }
+  reach_expr(rc, st->as.if_stmt.cond);
+  reach_block(rc, st->as.if_stmt.then_block);
+  if (st->as.if_stmt.else_if != NULL) {
+    reach_if(rc, st->as.if_stmt.else_if);
+  }
+  reach_block(rc, st->as.if_stmt.else_block);
+}
+
+static void reach_block(ReachCtx *rc, const LangBlock *blk) {
+  if (blk == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < blk->count; i++) {
+    const LangStmt *st = blk->stmts[i];
+    if (st == NULL) {
+      continue;
+    }
+    switch (st->kind) {
+      case LANG_STMT_LOCAL:
+        reach_expr(rc, st->as.local.init);
+        break;
+      case LANG_STMT_EXPR:
+        reach_expr(rc, st->as.expr_stmt.expr);
+        break;
+      case LANG_STMT_IF:
+        reach_if(rc, st);
+        break;
+      case LANG_STMT_WHILE:
+        reach_expr(rc, st->as.while_stmt.cond);
+        reach_block(rc, st->as.while_stmt.body);
+        break;
+      case LANG_STMT_FOR:
+        reach_expr(rc, st->as.for_stmt.iter);
+        reach_block(rc, st->as.for_stmt.body);
+        break;
+      case LANG_STMT_LOOP:
+        reach_block(rc, st->as.loop_stmt.body);
+        break;
+      case LANG_STMT_RETURN:
+        reach_expr(rc, st->as.return_stmt.value);
+        break;
+      case LANG_STMT_DEFER:
+        reach_block(rc, st->as.defer_stmt.body);
+        break;
+      case LANG_STMT_MATCH:
+        reach_expr(rc, st->as.match_stmt.scrutinee);
+        for (size_t a = 0; a < st->as.match_stmt.n_arms; a++) {
+          const LangMatchArm *arm = &st->as.match_stmt.arms[a];
+          reach_expr(rc, arm->guard);
+          reach_block(rc, arm->block);
+          reach_expr(rc, arm->expr);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+static void reach_item_exprs(ReachCtx *rc, const LangItem *it) {
+  if (it == NULL) {
+    return;
+  }
+  if (it->kind == LANG_ITEM_FN && it->as.fn.body != NULL) {
+    reach_block(rc, it->as.fn.body);
+  } else if (it->kind == LANG_ITEM_CONST ||
+             it->kind == LANG_ITEM_GLOBAL) {
+    reach_expr(rc, it->as.const_decl.init);
+  }
+}
+
+static unsigned char *compute_reachable_fns(const LangModule *mod) {
+  unsigned char *mark =
+      (unsigned char *)calloc(mod->n_items == 0 ? 1u : mod->n_items, 1u);
+  size_t *queue =
+      (size_t *)calloc(mod->n_items == 0 ? 1u : mod->n_items, sizeof(size_t));
+  if (mark == NULL || queue == NULL) {
+    free(mark);
+    free(queue);
+    return NULL;
+  }
+  ReachCtx rc;
+  memset(&rc, 0, sizeof(rc));
+  rc.mod = mod;
+  rc.mark = mark;
+  rc.queue = queue;
+  rc.qcap = mod->n_items == 0 ? 1u : mod->n_items;
+  for (size_t i = 0; i < mod->n_items; i++) {
+    const LangItem *it = mod->items[i];
+    if (it != NULL && it->kind == LANG_ITEM_FN && it->name != NULL &&
+        strcmp(it->name, "main") == 0 && it->as.fn.body != NULL) {
+      reach_enqueue(&rc, i);
+    }
+  }
+  while (rc.qhead < rc.qtail) {
+    size_t idx = rc.queue[rc.qhead++];
+    reach_item_exprs(&rc, mod->items[idx]);
+  }
+  free(queue);
+  return mark;
+}
+
 int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
                          LangIrModule **out, LangIrIssueList *issues) {
   if (out != NULL) {
@@ -4149,14 +4320,22 @@ int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
     item_func[i] = LANG_IR_NO_INDEX;
   }
   int failed = 0;
-  /* Pass 1: headers for functions/externs, globals. */
+  unsigned char *reach = compute_reachable_fns(mod);
+  if (reach == NULL) {
+    lang_ir_module_free(m);
+    free(item_func);
+    (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                            "out of memory computing reachable functions");
+    return 1;
+  }
+  /* Pass 1: headers for reachable functions, externs, globals. */
   for (size_t i = 0; i < mod->n_items && !failed; i++) {
     const LangItem *it = mod->items[i];
     if (it == NULL) {
       continue;
     }
     if (it->kind == LANG_ITEM_FN && it->as.fn.body != NULL) {
-      if (it->n_generics > 0) {
+      if (it->n_generics > 0 || !reach[i]) {
         continue;
       }
       uint32_t fidx = 0;
@@ -4299,6 +4478,7 @@ int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
       failed = 1;
     }
   }
+  free(reach);
   free(item_func);
   if (failed) {
     lang_ir_module_free(m);

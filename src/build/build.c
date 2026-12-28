@@ -4,6 +4,7 @@
 
 #include "../codegen/emit_c.h"
 #include "../frontend/frontend.h"
+#include "../frontend/loader.h"
 #include "../ir/ir.h"
 #include "../ir/optimize.h"
 #include "../ir/verify.h"
@@ -120,12 +121,13 @@ static int compile_to_ir(const char *path, int opt_level, int json,
   }
   LangDiag diag;
   lang_diag_init(&diag);
-  LangModule *mod = NULL;
-  if (lang_parse_source(path, src, src_len, &mod, &diag) != 0) {
+  LangProgram *prog = NULL;
+  if (lang_program_load_source(path, src, src_len, &prog, &diag) != 0) {
     print_diag(&diag, src, src_len, json);
     free(src);
     return 1;
   }
+  LangModule *mod = lang_program_module(prog);
   if (lang_ir_inject_builtins(mod) != 0) {
     LangDiag oom;
     lang_diag_init(&oom);
@@ -138,13 +140,13 @@ static int compile_to_ir(const char *path, int opt_level, int json,
     (void)lang_diag_set(&oom, "E0000", path, sp,
                         "out of memory preparing builtins");
     print_diag(&oom, src, src_len, json);
-    lang_module_free(mod);
+    lang_program_free(prog);
     free(src);
     return 1;
   }
   if (lang_check_module(mod, &diag) != 0) {
     print_diag(&diag, src, src_len, json);
-    lang_module_free(mod);
+    lang_program_free(prog);
     free(src);
     return 1;
   }
@@ -154,11 +156,11 @@ static int compile_to_ir(const char *path, int opt_level, int json,
   if (lang_ir_lower_module(mod, src, src_len, &irm, &issues) != 0) {
     print_issues(&issues, path, json);
     lang_ir_issues_free(&issues);
-    lang_module_free(mod);
+    lang_program_free(prog);
     free(src);
     return 1;
   }
-  lang_module_free(mod);
+  lang_program_free(prog);
   free(src);
   lang_ir_issues_init(&issues);
   if (lang_ir_verify_module(irm, &issues) != 0) {

@@ -9,32 +9,32 @@ extern "lang" fn str_len(s: str) -> usize;
 extern "lang" fn str_concat(a: str, b: str) -> str;
 
 /// Length of `s` in bytes.
-pub fn text_len(s: str) -> usize {
+pub fn len(s: str) -> usize {
   return str_len(s);
 }
 
 /// Concatenate two strings into a new owned string value.
-pub fn text_concat(a: str, b: str) -> str {
+pub fn concat(a: str, b: str) -> str {
   return str_concat(a, b);
 }
 
 /// True when `s` has zero bytes.
-pub fn text_is_empty(s: str) -> bool {
+pub fn is_empty(s: str) -> bool {
   return str_len(s) == 0;
 }
 
 /// Byte at `idx`; traps R0001 when out of bounds.
-pub fn text_byte_at(s: str, idx: usize) -> u8 {
+pub fn byte_at(s: str, idx: usize) -> u8 {
   return s[idx];
 }
 
 /// Lexicographic byte-for-byte equality.
-pub fn text_eq(a: str, b: str) -> bool {
+pub fn eq(a: str, b: str) -> bool {
   return a == b;
 }
 
 /// True when `s` starts with `prefix`.
-pub fn text_starts_with(s: str, prefix: str) -> bool {
+pub fn starts_with(s: str, prefix: str) -> bool {
   usize n = str_len(s);
   usize m = str_len(prefix);
   if m > n { return false; }
@@ -49,7 +49,7 @@ pub fn text_starts_with(s: str, prefix: str) -> bool {
 }
 
 /// True when `s` ends with `suffix`.
-pub fn text_ends_with(s: str, suffix: str) -> bool {
+pub fn ends_with(s: str, suffix: str) -> bool {
   usize n = str_len(s);
   usize m = str_len(suffix);
   if m > n { return false; }
@@ -65,7 +65,7 @@ pub fn text_ends_with(s: str, suffix: str) -> bool {
 }
 
 /// True when `s[start..start+needle_len]` equals `needle`.
-pub fn text_matches_at(s: str, needle: str, start: usize) -> bool {
+pub fn matches_at(s: str, needle: str, start: usize) -> bool {
   usize n = str_len(s);
   usize m = str_len(needle);
   if start > n { return false; }
@@ -81,14 +81,14 @@ pub fn text_matches_at(s: str, needle: str, start: usize) -> bool {
 }
 
 /// True when `needle` occurs in `s` (empty needle always occurs).
-pub fn text_contains(s: str, needle: str) -> bool {
+pub fn contains(s: str, needle: str) -> bool {
   usize n = str_len(s);
   usize m = str_len(needle);
   if m == 0 { return true; }
   if m > n { return false; }
   usize i = 0;
   while i <= n - m {
-    if text_matches_at(s, needle, i) {
+    if matches_at(s, needle, i) {
       return true;
     }
     i = i + 1;
@@ -96,8 +96,8 @@ pub fn text_contains(s: str, needle: str) -> bool {
   return false;
 }
 
-/// Index of the first occurrence of `byte`, or `text_len(s)` if absent.
-pub fn text_find_byte(s: str, byte: u8) -> usize {
+/// Index of the first occurrence of `byte`, or `len(s)` if absent.
+pub fn find_byte(s: str, byte: u8) -> usize {
   usize n = str_len(s);
   usize i = 0;
   while i < n {
@@ -110,7 +110,7 @@ pub fn text_find_byte(s: str, byte: u8) -> usize {
 }
 
 /// Number of occurrences of `byte` in `s`.
-pub fn text_count_byte(s: str, byte: u8) -> usize {
+pub fn count_byte(s: str, byte: u8) -> usize {
   usize n = str_len(s);
   usize count = 0;
   usize i = 0;
@@ -124,7 +124,7 @@ pub fn text_count_byte(s: str, byte: u8) -> usize {
 }
 
 /// Repeat `s` `times` times (linear concatenation; caller chooses bounds).
-pub fn text_repeat(s: str, times: usize) -> str {
+pub fn repeat(s: str, times: usize) -> str {
   str out = "";
   usize i = 0;
   while i < times {
@@ -137,32 +137,32 @@ pub fn text_repeat(s: str, times: usize) -> str {
 // ---- ASCII predicates ---------------------------------------------------
 
 /// True for bytes in `0-9`.
-pub fn text_is_ascii_digit(c: u8) -> bool {
+pub fn is_ascii_digit(c: u8) -> bool {
   return c >= 48u8 && c <= 57u8;
 }
 
 /// True for bytes in `A-Z`.
-pub fn text_is_ascii_upper(c: u8) -> bool {
+pub fn is_ascii_upper(c: u8) -> bool {
   return c >= 65u8 && c <= 90u8;
 }
 
 /// True for bytes in `a-z`.
-pub fn text_is_ascii_lower(c: u8) -> bool {
+pub fn is_ascii_lower(c: u8) -> bool {
   return c >= 97u8 && c <= 122u8;
 }
 
 /// True for ASCII letters.
-pub fn text_is_ascii_alpha(c: u8) -> bool {
-  return text_is_ascii_upper(c) || text_is_ascii_lower(c);
+pub fn is_ascii_alpha(c: u8) -> bool {
+  return is_ascii_upper(c) || is_ascii_lower(c);
 }
 
 /// True for ASCII letters or digits.
-pub fn text_is_ascii_alphanumeric(c: u8) -> bool {
-  return text_is_ascii_alpha(c) || text_is_ascii_digit(c);
+pub fn is_ascii_alphanumeric(c: u8) -> bool {
+  return is_ascii_alpha(c) || is_ascii_digit(c);
 }
 
 /// True for ASCII whitespace: space, tab, LF, CR, VT, FF.
-pub fn text_is_ascii_space(c: u8) -> bool {
+pub fn is_ascii_space(c: u8) -> bool {
   return c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 ||
          c == 11u8 || c == 12u8;
 }

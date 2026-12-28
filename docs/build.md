@@ -210,8 +210,23 @@ compiles cleanly with `cc -std=c11 -O0/-O2 -Wall -Wextra -Werror`.
   already declared).
 - `main` returning `void` or an integer type, with no parameters.
 
+## Imports and module linking
+
+Before type checking and lowering, the build pipeline loads the root file and
+all transitive imports (`import std::math;` resolves to `stdlib/math.lore`;
+relative imports resolve against the importing file and its `src/` directory).
+Imported modules are flattened into one module with module-qualified internal
+names; cycles report `E0340` and missing modules report `E0341`. Duplicate
+builtin/extern declarations are deduplicated. The IR lowerer only lowers
+functions reachable from `main`, so importing a module does not require
+lowering unrelated helpers the C backend cannot handle yet.
+
 ## Limitations (current baseline)
 
+- `lang check` on a single file checks that file's own syntax/types without
+  loading imports; `lang run` and `lang build` perform full linked checking.
+  Module privacy diagnostics, import aliases, and wildcard imports are not
+  implemented yet.
 - No generics/monomorphization, traits, impls, views/references/pointers,
   `defer`, `test` declarations, or `for` over non-array/str iterables.
 - Parser grammar has no payload-binding pattern syntax (e.g.

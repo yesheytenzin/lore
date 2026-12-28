@@ -17,7 +17,8 @@ documented honestly in the Status section.
   src/
     main.c                 CLI dispatcher
     frontend/              lexer, arena AST, recursive-descent parser, minimal
-                           type checker, diagnostics (human + JSON)
+                           type checker, diagnostics (human + JSON), module
+                           loader/linker (imports, namespacing, E0340/E0341)
     driver/                incremental multi-file check: package/module graph,
                            import cycles/missing imports, store-backed cache
                            with body-vs-signature interface invalidation
@@ -140,13 +141,14 @@ python3 benchmarks/harness/bench_gate.py --help
 - [x] freestanding ELF64 x86-64 emitter: 166-byte hello, no libc, deterministic
 - [x] native parser/sema support for `linear`/`copy`; ownership wired into `lang check` by default
 - [x] IR optimizer (`-O1+`: const folding/prop/DCE/jump cleanup, verified), structs/enums/match/strings in IR+C backend
-- [x] in-language stdlib (`stdlib/`: prelude, core, math, text, collections, io, testing) checked + VM-tested
+- [x] in-language stdlib (`stdlib/`: prelude, core, math, text, collections, io, testing) imported as namespaced modules (`import std::math; math::gcd_i32(...)`) and tested on VM + native build
+- [x] module linking in VM + build: recursive `std::*` and relative imports, cycle/missing diagnostics, reachable-function lowering
 - [x] `lang doc` (doc-comment check + Markdown), `lang audit` (unchecked/extern/raw-ptr/waiver scan), `lang bench` (scale gate)
 - [x] compile-scale gate (`benchmarks/scale/scale_gate.py`): cold/warm/leaf-edit check receipts, quick/standard/full modes
 - [x] `make gate` running all of the above (11 steps)
 - [ ] LLVM release backend + PGO/BOLT, TPDE-style fast baseline backend; full runtime benchmark corpus vs Rust/C
 - [ ] 100M-LOC scale run on 64+ cores (script supports `--full`; not run in CI); concurrency/async runtime + TSan suite
-- [ ] module linking in VM/build, generics payloads in IR/VM, traits/impls + effects (`needs`/`provide`) checking
+- [ ] generics payloads in IR/VM, traits/impls + effects (`needs`/`provide`) checking; `lang check` single-file import resolution
 - [ ] runtime contract checks, FFI execution, package git/registry deps, LSP cross-file/rename, self-hosting subset (Phase 6)
 
 ## Non-negotiables (from `../plan/`)

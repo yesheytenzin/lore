@@ -164,6 +164,7 @@ struct LangExpr {
     } int_lit;
     struct {
       LangFloatSuffix suffix;
+      double value;
     } float_lit;
     struct {
       int value;
