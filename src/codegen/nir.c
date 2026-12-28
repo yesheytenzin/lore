@@ -1289,6 +1289,11 @@ NVal nir_simplify(NirFn *f, NVal v) {
     case N_ZEXT8:
         return nir_is_const(f, in->a, &x) ? nir_const(f, NT_I32, x & 0xFF)
                                           : v;
+    case N_SEXT8:
+        if (nir_is_const(f, in->a, &x)) {
+            return nir_const(f, NT_I32, (int64_t)(int8_t)(uint8_t)(x & 0xFF));
+        }
+        return v;
     case N_TRUNC:
         if (nir_is_const(f, in->a, &x)) {
             return nir_const(f, NT_I32, x);

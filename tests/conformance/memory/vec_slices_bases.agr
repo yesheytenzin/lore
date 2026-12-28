@@ -1,0 +1,131 @@
+// test: Vec slice bases cover locals, struct fields (nested), globals, references, and call results
+// expect: 10
+// expect: 9
+// expect: 10
+// expect: 10
+// expect: 10
+// expect: 10
+// expect: 10
+// expect: 107
+// expect: 106
+// expect: 106
+// expect: 106
+// expect: 106
+import collections::vec;
+
+struct Point {
+    i32 x;
+    i32 y;
+}
+
+struct Inner {
+    Vec[Point] pts;
+}
+
+struct Holder {
+    Inner in;
+}
+
+Vec[Point] make_points() {
+    Vec[Point] v = vec_new[Point]();
+    vec_push[Point](&mut v, Point { x: 1, y: 2 });
+    vec_push[Point](&mut v, Point { x: 3, y: 4 });
+    return v;
+}
+
+i32 sum(&[Point] s) {
+    i64 i = 0;
+    i32 total = 0;
+    while (i < slice_len(s)) {
+        total = total + s[i].x + s[i].y;
+        i = i + 1;
+    }
+    return total;
+}
+
+i32 sum_ref(&Vec[Point] v) {
+    return sum(&v[..]);
+}
+
+void bump_mut(&mut Vec[Point] v) {
+    &mut [Point] m = &mut v[..];
+    m[0].x += 100;
+}
+
+&Vec[Point] same_ref(&Vec[Point] v) {
+    return v;
+}
+
+i32 sum_deref(&Vec[Point] v) {
+    &Vec[Point] r = v;
+    &[Point] s = &(*r)[..];
+    return sum(s);
+}
+
+global gv: Vec[Point] = make_points();
+global gh: Holder = Holder { in: Inner { pts: make_points() } };
+
+i32 main() {
+    Holder h = Holder { in: Inner { pts: make_points() } };
+    {
+        &[Point] s = &h.in.pts[..];
+        print_i32(sum(s));
+        print_nl();
+    }
+    {
+        &mut [Point] m = &mut h.in.pts[..];
+        m[1].y = 9;
+    }
+    print_i32(vec_at[Point](&h.in.pts, 1).y);
+    print_nl();
+    {
+        &[Point] s = &gv[..];
+        print_i32(sum(s));
+        print_nl();
+    }
+    {
+        &[Point] s = &gh.in.pts[..];
+        print_i32(sum(s));
+        print_nl();
+    }
+    {
+        &mut [Point] m = &mut gv[..];
+        m[0].x = 4;
+    }
+    print_i32(vec_at[Point](&gv, 0).x + 6);
+    print_nl();
+    {
+        &mut [Point] m = &mut gh.in.pts[..];
+        m[1].x = 8;
+    }
+    {
+        &[Point] gs = &gh.in.pts[..];
+        print_i32(gs[1].x + 2);
+        print_nl();
+    }
+    Vec[Point] v = make_points();
+    print_i32(sum_ref(&v));
+    print_nl();
+    bump_mut(&mut v);
+    print_i32(vec_at[Point](&v, 0).x + 6);
+    print_nl();
+    {
+        &Vec[Point] r = &v;
+        &[Point] s = &r[..];
+        print_i32(sum(s) - 4);
+        print_nl();
+    }
+    {
+        &[Point] s = &same_ref(&v)[..];
+        print_i32(sum(s) - 4);
+        print_nl();
+    }
+    {
+        &[Point] s = &(*same_ref(&v))[..];
+        print_i32(sum(s) - 4);
+        print_nl();
+    }
+    print_i32(sum_deref(&v) - 4);
+    print_nl();
+    return 0;
+}

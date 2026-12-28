@@ -1624,6 +1624,28 @@ static void test_optimizer_proofs_and_inlining(void) {
         CHECK(err != NULL && strstr(err, "unproven") != NULL);
         destroy_heap_module(&mm);
     }
+
+    /* The verifier rejects an unproven dynamic slot-length elision. */
+    {
+        BcModule mm = make_minimal_module(0);
+        BcFunction *f = &mm.funcs[0];
+        free(f->code);
+        f->local_count = 1;
+        f->local_types = (TypeId *)calloc(1, sizeof(TypeId));
+        f->local_types[0] = TID_I64;
+        f->code_len = 6;
+        f->code = (BcInstr *)calloc(6, sizeof(BcInstr));
+        set_ins(&f->code[0], BC_CALL_BUILTIN, (uint32_t)BI_BUF_NEW, 0);
+        set_ins(&f->code[1], BC_PUSH_I64, 0, 0);
+        set_ins(&f->code[2], BC_LOAD, 0, 0);
+        set_ins(&f->code[3], BC_SLOT_LOAD_LEN_NC, TID_I64, 0);
+        set_ins(&f->code[4], BC_CAST, TID_I32, 0);
+        set_ins(&f->code[5], BC_RETURN_VALUE, 0, 0);
+        err = NULL;
+        CHECK(!bc_verify(&mm, &err));
+        CHECK(err != NULL && strstr(err, "unproven") != NULL);
+        destroy_heap_module(&mm);
+    }
 }
 
 static TypeId add_i64_option_enum(BcModule *m) {
@@ -2210,7 +2232,8 @@ static void test_defer_and_for_contracts(void) {
         "i32 main() {\n"
         "    S s = S { x: 1 };\n"
         "    defer print_i32(s.x);\n"
-        "    return 0;\n"
+        "    S t = s;\n"
+        "    return t.x;\n"
         "}\n";
     const char *for_bad =
         "i32 main() {\n"
@@ -2256,7 +2279,8 @@ static void test_defer_and_for_contracts(void) {
     CHECK(check_text_diag(defer_bad, "unit_defer_bad.agr", E0357,
                           (size_t)(strstr(defer_bad, "break;") - defer_bad)));
     CHECK(check_text_diag(defer_outer, "unit_defer_outer.agr", E0357,
-                          (size_t)(strstr(defer_outer, "s.x") - defer_outer)));
+                          (size_t)(strstr(defer_outer, "= s;") + 2 -
+                                   defer_outer)));
     CHECK(check_text_diag(for_bad, "unit_for_bad.agr", E0333,
                           (size_t)(strstr(for_bad, "true") - for_bad)));
 }
@@ -3960,15 +3984,15 @@ static void test_error_values_completion(void) {
     }
     {
         const char *option_bad =
-            "Option[i32] f(Option[i64] o) {\n"
-            "    i64 v = o?;\n"
-            "    return Option[i32]::Some(v as i32);\n"
+            "Result[i32, str] f(Option[i32] o) {\n"
+            "    i32 v = o?;\n"
+            "    return Result[i32, str]::Ok(v);\n"
             "}\n"
             "i32 main() { return 0; }\n";
         const char *q = strstr(option_bad, "o?;");
         CHECK(q != NULL);
         if (q != NULL) {
-            CHECK(check_text_diag(option_bad, "unit_try_option_payload.agr",
+            CHECK(check_text_diag(option_bad, "unit_try_option_return.agr",
                                   E0348, (size_t)(q + 1 - option_bad)));
         }
     }

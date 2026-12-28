@@ -1,8 +1,8 @@
 // test: e0342_generic_args
 // expect-error: E0342
 // expect-error-span: 6:5-6:8
-enum Box[T] { A(T) }
+enum Box[T] { A(T), Empty }
 i32 main() {
-    Box x = Box::A(1);
+    Box x = Box::Empty;
     return 0;
 }

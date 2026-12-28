@@ -92,6 +92,14 @@ static bool has_fallthrough(BcOp op) {
     return !is_terminal(op) && !is_uncond_jump(op);
 }
 
+/* True for the bytecode operations that raise or propagate a typed exception.
+ * Other operations added after BC_THROW in the enum (slot/field references,
+ * reservations, box checks, scopes, selects, closures, string ownership) are
+ * ordinary stack effects and stay optimizable. */
+static bool is_exception_op(BcOp op) {
+    return op == BC_THROW || op == BC_EXC_CHECK || op == BC_EXC_TAKE;
+}
+
 /* Exception-capable functions are left for the verifier/backend unchanged:
  * stack resets at handlers and unwind cleanup paths are not modeled by the
  * scalar optimizer. */
@@ -99,7 +107,8 @@ static bool fn_has_exception_ops(const BcFunction *fn) {
     uint32_t i;
     for (i = 0; i < fn->code_len; i++) {
         BcOp op = (BcOp)fn->code[i].op;
-        if (op >= BC_THROW && op != BC_STR_RETAIN && op != BC_STR_RELEASE) {
+        if (is_exception_op(op) ||
+            (op == BC_CAST && fn->code[i].imm != 0)) {
             return true;
         }
     }
@@ -244,7 +253,8 @@ static bool is_numeric_const_push(BcOp op) {
 
 static bool is_const_push(BcOp op) {
     return (op >= BC_PUSH_I32 && op <= BC_PUSH_STR) ||
-           op == BC_PUSH_F32 || op == BC_PUSH_F64;
+           op == BC_PUSH_F32 || op == BC_PUSH_F64 ||
+           op == BC_PUSH_I8 || op == BC_PUSH_U8;
 }
 
 static bool opt_intern_string(BcModule *mod, const char *data, size_t len,
@@ -1463,9 +1473,11 @@ static bool fn_can_be_inlined(const BcFunction *fn) {
     uint32_t i;
     for (i = 0; i < fn->code_len; i++) {
         BcOp op = (BcOp)fn->code[i].op;
-        if (op >= BC_THROW && op != BC_ZERO && op != BC_PUSH_FN &&
-            op != BC_CALL_INDIRECT && op != BC_CALL_FN &&
-            op != BC_STR_RETAIN && op != BC_STR_RELEASE) {
+        if (is_exception_op(op) || op == BC_SCOPE_ENTER ||
+            op == BC_SCOPE_EXIT || op == BC_SCOPE_TRACK ||
+            op == BC_SELECT_BEGIN || op == BC_SELECT_ARM ||
+            op == BC_SELECT_RUN ||
+            (op == BC_CAST && fn->code[i].imm != 0)) {
             return false;
         }
     }
@@ -1573,7 +1585,8 @@ static bool inline_pass_function(const BcModule *mod, uint32_t caller_idx,
                             }
                             ci_ins.operand = body_start + ci_ins.operand;
                         } else if (cop == BC_LOAD || cop == BC_STORE ||
-                                   cop == BC_MAKE_REF) {
+                                   cop == BC_MAKE_REF ||
+                                   cop == BC_ENUM_PAYLOAD_REF) {
                             if (ci_ins.operand + base < ci_ins.operand) {
                                 *err = "local index overflow in inliner";
                                 goto fail;
@@ -1744,7 +1757,8 @@ static bool pass_local_copy(const BcModule *mod, BcFunction *fn,
         if (is_jump(op) && fn->code[i].operand < n) {
             target[fn->code[i].operand] = 1;
         }
-        if (op == BC_MAKE_REF && fn->code[i].operand < nl) {
+        if ((op == BC_MAKE_REF || op == BC_ENUM_PAYLOAD_REF) &&
+            fn->code[i].operand < nl) {
             escaped[fn->code[i].operand] = 1;
         }
     }
@@ -1883,7 +1897,8 @@ static bool pass_local_copy(const BcModule *mod, BcFunction *fn,
             memset(&info[y], 0, sizeof(LocalInfo));
         }
         if (op == BC_CALL || op == BC_CALL_BUILTIN || op == BC_CALL_INDIRECT ||
-            op == BC_SPAWN || op == BC_MAKE_REF || op == BC_DEREF_STORE ||
+            op == BC_SPAWN || op == BC_MAKE_REF || op == BC_ENUM_PAYLOAD_REF ||
+            op == BC_DEREF_STORE ||
             op == BC_FIELD_SET_REF || op == BC_FIELD_SET_LOCAL ||
             op == BC_FIELD_SET || op == BC_ARRAY_SET_LOCAL ||
             op == BC_ARRAY_SET_LOCAL_NC || op == BC_SLICE_SET ||
@@ -3349,7 +3364,8 @@ static bool pass_sroa(const BcModule *mod, BcFunction *fn,
     for (pc = 0; pc < n; pc++) {
         const BcInstr *ins = &fn->code[pc];
         BcOp op = (BcOp)ins->op;
-        if (op == BC_MAKE_REF && ins->operand < nl) {
+        if ((op == BC_MAKE_REF || op == BC_ENUM_PAYLOAD_REF) &&
+            ins->operand < nl) {
             cand[ins->operand] = 0;
         } else if (op == BC_MAKE_SLICE && ins->imm < (uint64_t)nl) {
             cand[(uint32_t)ins->imm] = 0;
@@ -3712,9 +3728,14 @@ void optimize_check_stats(const BcFunction *fn, OptCheckStats *out) {
         const BcInstr *ins = &fn->code[pc];
         BcOp op = (BcOp)ins->op;
         bool nocheck = (ins->operand & BC_OPF_NOCHECK) != 0;
-        if (op == BC_ARRAY_GET || op == BC_ARRAY_SET_LOCAL) {
+        if (op == BC_ARRAY_GET || op == BC_ARRAY_SET_LOCAL ||
+            op == BC_SLOT_LOAD_LEN || op == BC_SLOT_REF_LEN ||
+            op == BC_SLOT_REPLACE_LEN) {
             out->bounds_retained++;
-        } else if (op == BC_ARRAY_GET_NC || op == BC_ARRAY_SET_LOCAL_NC) {
+        } else if (op == BC_ARRAY_GET_NC || op == BC_ARRAY_SET_LOCAL_NC ||
+                   op == BC_SLOT_LOAD_LEN_NC ||
+                   op == BC_SLOT_REF_LEN_NC ||
+                   op == BC_SLOT_REPLACE_LEN_NC) {
             out->bounds_elided++;
         } else if (op_is_overflow_check(op)) {
             if (nocheck) {
@@ -3758,6 +3779,21 @@ static bool pass_check_elision(const BcModule *mod, BcFunction *fn,
         } else if (op == BC_ARRAY_SET_LOCAL &&
                    (flags[pc] & BC_PROOF_BOUNDS) != 0) {
             ins->op = (uint8_t)BC_ARRAY_SET_LOCAL_NC;
+            stats->bounds_elided++;
+            changed = true;
+        } else if (op == BC_SLOT_LOAD_LEN &&
+                   (flags[pc] & BC_PROOF_BOUNDS) != 0) {
+            ins->op = (uint8_t)BC_SLOT_LOAD_LEN_NC;
+            stats->bounds_elided++;
+            changed = true;
+        } else if (op == BC_SLOT_REF_LEN &&
+                   (flags[pc] & BC_PROOF_BOUNDS) != 0) {
+            ins->op = (uint8_t)BC_SLOT_REF_LEN_NC;
+            stats->bounds_elided++;
+            changed = true;
+        } else if (op == BC_SLOT_REPLACE_LEN &&
+                   (flags[pc] & BC_PROOF_BOUNDS) != 0) {
+            ins->op = (uint8_t)BC_SLOT_REPLACE_LEN_NC;
             stats->bounds_elided++;
             changed = true;
         } else if (op_flag_eligible(op) &&

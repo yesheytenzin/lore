@@ -13,183 +13,183 @@
   "results": {
     "checksum": {
       "argument": 4096,
-      "aegir_check_s": 0.0018003189999641715,
+      "aegir_check_s": 0.002304100666606246,
       "variants": {
         "aegir-c": {
-          "compile_s": 0.22430013000030158,
-          "binary_bytes": 327112,
-          "cpu_s": 0.247307,
-          "wall_s": 0.24951603,
+          "compile_s": 0.23225819399999637,
+          "binary_bytes": 340056,
+          "cpu_s": 0.231104,
+          "wall_s": 0.233208212,
           "peak_rss_kib": 67588,
           "runs": 5
         },
         "aegir-native": {
-          "compile_s": 0.05124262799972712,
-          "binary_bytes": 322856,
-          "cpu_s": 0.306104,
-          "wall_s": 0.307372315,
+          "compile_s": 0.07385020599986092,
+          "binary_bytes": 336200,
+          "cpu_s": 0.317991,
+          "wall_s": 0.324534619,
           "peak_rss_kib": 67588,
           "runs": 5
         },
         "c": {
-          "compile_s": 0.09211046900009023,
+          "compile_s": 0.09262565300014103,
           "binary_bytes": 16304,
-          "cpu_s": 0.185396,
-          "wall_s": 0.186170258,
+          "cpu_s": 0.188596,
+          "wall_s": 0.189948977,
           "peak_rss_kib": 18180,
           "runs": 5
         },
         "rust": {
-          "compile_s": 0.12461849999999686,
+          "compile_s": 0.12917589900007442,
           "binary_bytes": 4500376,
-          "cpu_s": 0.194109,
-          "wall_s": 0.194736888,
+          "cpu_s": 0.203279,
+          "wall_s": 0.204061438,
           "peak_rss_kib": 18840,
           "runs": 5
         },
         "go": {
-          "compile_s": 0.11220199900026273,
+          "compile_s": 0.11712015600005543,
           "binary_bytes": 2381727,
-          "cpu_s": 0.286504,
-          "wall_s": 0.256147675,
-          "peak_rss_kib": 52224,
+          "cpu_s": 0.28555,
+          "wall_s": 0.259509929,
+          "peak_rss_kib": 56992,
           "runs": 5
         }
       }
     },
     "json": {
       "argument": 60000,
-      "aegir_check_s": 0.0022134523334595237,
+      "aegir_check_s": 0.002983816666680165,
       "variants": {
         "aegir-c": {
-          "compile_s": 0.5641727930001252,
-          "binary_bytes": 358280,
-          "cpu_s": 0.291697,
-          "wall_s": 0.293078932,
+          "compile_s": 0.22188514399999804,
+          "binary_bytes": 371856,
+          "cpu_s": 0.306989,
+          "wall_s": 0.311018635,
           "peak_rss_kib": 231736,
           "runs": 5
         },
         "aegir-native": {
-          "compile_s": 0.04983647500012012,
-          "binary_bytes": 342904,
-          "cpu_s": 0.344,
-          "wall_s": 0.345958938,
-          "peak_rss_kib": 231724,
+          "compile_s": 0.07046948300012446,
+          "binary_bytes": 356848,
+          "cpu_s": 0.347475,
+          "wall_s": 0.348802131,
+          "peak_rss_kib": 231736,
           "runs": 5
         },
         "c": {
-          "compile_s": 0.2386184100000719,
+          "compile_s": 0.2501755599998887,
           "binary_bytes": 25208,
-          "cpu_s": 0.213583,
-          "wall_s": 0.214639736,
-          "peak_rss_kib": 88764,
+          "cpu_s": 0.220512,
+          "wall_s": 0.22223664,
+          "peak_rss_kib": 88732,
           "runs": 5
         },
         "rust": {
-          "compile_s": 0.2259402540003066,
-          "binary_bytes": 4508872,
-          "cpu_s": 0.175389,
-          "wall_s": 0.176089697,
-          "peak_rss_kib": 91208,
+          "compile_s": 0.2357142579999163,
+          "binary_bytes": 4508936,
+          "cpu_s": 0.18635,
+          "wall_s": 0.189412461,
+          "peak_rss_kib": 91212,
           "runs": 5
         },
         "go": {
-          "compile_s": 0.1270358629999464,
+          "compile_s": 0.1435576870001114,
           "binary_bytes": 2432493,
-          "cpu_s": 0.345136,
-          "wall_s": 0.282583061,
-          "peak_rss_kib": 189456,
+          "cpu_s": 0.370511,
+          "wall_s": 0.302723875,
+          "peak_rss_kib": 192524,
           "runs": 5
         }
       }
     },
     "logs": {
       "argument": 400000,
-      "aegir_check_s": 0.0025368296666480696,
+      "aegir_check_s": 0.0030427490000117055,
       "variants": {
         "aegir-c": {
-          "compile_s": 1.2285035459999563,
-          "binary_bytes": 425384,
-          "cpu_s": 1.090479,
-          "wall_s": 1.093348539,
+          "compile_s": 0.43483253899989904,
+          "binary_bytes": 403416,
+          "cpu_s": 1.12148,
+          "wall_s": 1.147066766,
           "peak_rss_kib": 54404,
           "runs": 5
         },
         "aegir-native": {
-          "compile_s": 0.02579474100002699,
-          "binary_bytes": 363088,
-          "cpu_s": 1.107283,
-          "wall_s": 1.110231162,
+          "compile_s": 0.052199627999925724,
+          "binary_bytes": 362760,
+          "cpu_s": 1.150176,
+          "wall_s": 1.155749948,
           "peak_rss_kib": 54404,
           "runs": 5
         },
         "c": {
-          "compile_s": 0.2059498399999029,
+          "compile_s": 0.20577652800011492,
           "binary_bytes": 20888,
-          "cpu_s": 0.170545,
-          "wall_s": 0.171114877,
-          "peak_rss_kib": 48388,
+          "cpu_s": 0.178649,
+          "wall_s": 0.179439612,
+          "peak_rss_kib": 48428,
           "runs": 5
         },
         "rust": {
-          "compile_s": 0.24025289999963206,
-          "binary_bytes": 4545000,
-          "cpu_s": 0.181767,
-          "wall_s": 0.182355804,
-          "peak_rss_kib": 64700,
+          "compile_s": 0.25177740100002666,
+          "binary_bytes": 4545064,
+          "cpu_s": 0.189697,
+          "wall_s": 0.191322806,
+          "peak_rss_kib": 64680,
           "runs": 5
         },
         "go": {
-          "compile_s": 0.12017099000013332,
+          "compile_s": 0.13204827699996713,
           "binary_bytes": 2426801,
-          "cpu_s": 0.310194,
-          "wall_s": 0.286443677,
-          "peak_rss_kib": 62192,
+          "cpu_s": 0.344942,
+          "wall_s": 0.31323478,
+          "peak_rss_kib": 61808,
           "runs": 5
         }
       }
     },
     "script": {
       "argument": 16000,
-      "aegir_check_s": 0.0026302773333857963,
+      "aegir_check_s": 0.0032980413332855583,
       "variants": {
         "aegir-c": {
-          "compile_s": 1.4323534310001378,
-          "binary_bytes": 459032,
-          "cpu_s": 1.13193,
-          "wall_s": 1.136423219,
-          "peak_rss_kib": 2568,
+          "compile_s": 0.48543334900000445,
+          "binary_bytes": 457120,
+          "cpu_s": 1.205498,
+          "wall_s": 1.210601193,
+          "peak_rss_kib": 2564,
           "runs": 5
         },
         "aegir-native": {
-          "compile_s": 0.023202836000109528,
-          "binary_bytes": 379464,
-          "cpu_s": 0.897611,
-          "wall_s": 0.900531712,
+          "compile_s": 0.04338858800019807,
+          "binary_bytes": 384440,
+          "cpu_s": 1.024594,
+          "wall_s": 1.034272681,
           "peak_rss_kib": 2436,
           "runs": 5
         },
         "c": {
-          "compile_s": 0.16069359699986308,
+          "compile_s": 0.1795946960000947,
           "binary_bytes": 21312,
-          "cpu_s": 0.111626,
-          "wall_s": 0.111989724,
-          "peak_rss_kib": 2180,
+          "cpu_s": 0.115493,
+          "wall_s": 0.115829198,
+          "peak_rss_kib": 2216,
           "runs": 5
         },
         "rust": {
-          "compile_s": 0.2830062379998708,
-          "binary_bytes": 4541712,
-          "cpu_s": 0.11414,
-          "wall_s": 0.114860057,
-          "peak_rss_kib": 2604,
+          "compile_s": 0.32048130699990907,
+          "binary_bytes": 4541760,
+          "cpu_s": 0.119996,
+          "wall_s": 0.120551483,
+          "peak_rss_kib": 2628,
           "runs": 5
         },
         "go": {
-          "compile_s": 0.12233741199997894,
+          "compile_s": 0.13415860700001758,
           "binary_bytes": 2428903,
-          "cpu_s": 0.113092,
-          "wall_s": 0.113291003,
+          "cpu_s": 0.120079,
+          "wall_s": 0.120086605,
           "peak_rss_kib": 2544,
           "runs": 5
         }
@@ -197,368 +197,368 @@
     },
     "lz": {
       "argument": 8192,
-      "aegir_check_s": 0.0020401140000103624,
+      "aegir_check_s": 0.002251737999965068,
       "variants": {
         "aegir-c": {
-          "compile_s": 0.33721936899974025,
-          "binary_bytes": 337568,
-          "cpu_s": 0.257965,
-          "wall_s": 0.259092682,
+          "compile_s": 0.18250296900009744,
+          "binary_bytes": 350760,
+          "cpu_s": 0.22294,
+          "wall_s": 0.22463047,
           "peak_rss_kib": 77976,
           "runs": 5
         },
         "aegir-native": {
-          "compile_s": 0.039540810999824316,
-          "binary_bytes": 324952,
-          "cpu_s": 0.254119,
-          "wall_s": 0.255175915,
-          "peak_rss_kib": 77972,
+          "compile_s": 0.05119412700014436,
+          "binary_bytes": 342240,
+          "cpu_s": 0.264428,
+          "wall_s": 0.265367127,
+          "peak_rss_kib": 77976,
           "runs": 5
         },
         "c": {
-          "compile_s": 0.1509706990000268,
+          "compile_s": 0.1523528160000751,
           "binary_bytes": 16672,
-          "cpu_s": 0.128391,
-          "wall_s": 0.129011323,
-          "peak_rss_kib": 21372,
+          "cpu_s": 0.135093,
+          "wall_s": 0.13561243,
+          "peak_rss_kib": 21408,
           "runs": 5
         },
         "rust": {
-          "compile_s": 0.16250231899994105,
-          "binary_bytes": 4502424,
-          "cpu_s": 0.146575,
-          "wall_s": 0.14734363,
-          "peak_rss_kib": 21520,
+          "compile_s": 0.16460393300008036,
+          "binary_bytes": 4502488,
+          "cpu_s": 0.155363,
+          "wall_s": 0.156531583,
+          "peak_rss_kib": 21456,
           "runs": 5
         },
         "go": {
-          "compile_s": 0.11543345199970645,
-          "binary_bytes": 2374741,
-          "cpu_s": 0.181552,
-          "wall_s": 0.163809244,
-          "peak_rss_kib": 47160,
+          "compile_s": 0.125233567000123,
+          "binary_bytes": 2374733,
+          "cpu_s": 0.198531,
+          "wall_s": 0.171098777,
+          "peak_rss_kib": 50200,
           "runs": 5
         }
       }
     },
     "roads": {
       "argument": 1000,
-      "aegir_check_s": 0.002050142999905802,
+      "aegir_check_s": 0.0025297800000316784,
       "variants": {
         "aegir-c": {
-          "compile_s": 0.41619786199999,
-          "binary_bytes": 347984,
-          "cpu_s": 0.745344,
-          "wall_s": 0.750292762,
+          "compile_s": 0.22823417099994003,
+          "binary_bytes": 356088,
+          "cpu_s": 0.63086,
+          "wall_s": 0.632701295,
           "peak_rss_kib": 53764,
           "runs": 5
         },
         "aegir-native": {
-          "compile_s": 0.02763468400007696,
-          "binary_bytes": 330104,
-          "cpu_s": 0.902242,
-          "wall_s": 0.908772587,
+          "compile_s": 0.03953679300002477,
+          "binary_bytes": 347480,
+          "cpu_s": 0.78949,
+          "wall_s": 0.792157383,
           "peak_rss_kib": 53764,
           "runs": 5
         },
         "c": {
-          "compile_s": 0.11857760100019732,
+          "compile_s": 0.12832696500004204,
           "binary_bytes": 16472,
-          "cpu_s": 0.458872,
-          "wall_s": 0.460191745,
-          "peak_rss_kib": 53928,
+          "cpu_s": 0.473702,
+          "wall_s": 0.476300742,
+          "peak_rss_kib": 53892,
           "runs": 5
         },
         "rust": {
-          "compile_s": 0.1780423879999944,
-          "binary_bytes": 4504728,
-          "cpu_s": 0.36656,
-          "wall_s": 0.37025464,
-          "peak_rss_kib": 54408,
+          "compile_s": 0.18966829300006793,
+          "binary_bytes": 4504776,
+          "cpu_s": 0.368663,
+          "wall_s": 0.370367601,
+          "peak_rss_kib": 54428,
           "runs": 5
         },
         "go": {
-          "compile_s": 0.11875159800001711,
-          "binary_bytes": 2392449,
-          "cpu_s": 0.574282,
-          "wall_s": 0.541618407,
-          "peak_rss_kib": 84804,
+          "compile_s": 0.123751756999809,
+          "binary_bytes": 2392481,
+          "cpu_s": 0.600434,
+          "wall_s": 0.56456745,
+          "peak_rss_kib": 84888,
           "runs": 5
         }
       }
     },
     "kvstore": {
       "argument": 1500000,
-      "aegir_check_s": 0.002195453333418603,
+      "aegir_check_s": 0.0026788603333140295,
       "variants": {
         "aegir-c": {
-          "compile_s": 0.3393671339999855,
-          "binary_bytes": 343272,
-          "cpu_s": 0.87155,
-          "wall_s": 0.876660166,
-          "peak_rss_kib": 96512,
+          "compile_s": 0.1691750460001913,
+          "binary_bytes": 353648,
+          "cpu_s": 0.954785,
+          "wall_s": 0.982321888,
+          "peak_rss_kib": 96428,
           "runs": 5
         },
         "aegir-native": {
-          "compile_s": 0.030429924999680225,
-          "binary_bytes": 330096,
-          "cpu_s": 1.358813,
-          "wall_s": 1.365263371,
+          "compile_s": 0.05687242299995887,
+          "binary_bytes": 348192,
+          "cpu_s": 1.033122,
+          "wall_s": 1.03768636,
           "peak_rss_kib": 96516,
           "runs": 5
         },
         "c": {
-          "compile_s": 0.14034539300018878,
+          "compile_s": 0.14223929299987503,
           "binary_bytes": 20816,
-          "cpu_s": 0.469834,
-          "wall_s": 0.472943286,
-          "peak_rss_kib": 39724,
+          "cpu_s": 0.51116,
+          "wall_s": 0.515733208,
+          "peak_rss_kib": 39668,
           "runs": 5
         },
         "rust": {
-          "compile_s": 0.16994147400009751,
-          "binary_bytes": 4506408,
-          "cpu_s": 0.422958,
-          "wall_s": 0.424594971,
-          "peak_rss_kib": 40016,
+          "compile_s": 0.1734004110001024,
+          "binary_bytes": 4506472,
+          "cpu_s": 0.446031,
+          "wall_s": 0.449926566,
+          "peak_rss_kib": 39988,
           "runs": 5
         },
         "go": {
-          "compile_s": 0.12004298200008634,
-          "binary_bytes": 2407338,
-          "cpu_s": 0.538424,
-          "wall_s": 0.518410226,
-          "peak_rss_kib": 85484,
+          "compile_s": 0.12648068500016052,
+          "binary_bytes": 2407346,
+          "cpu_s": 0.575735,
+          "wall_s": 0.558088121,
+          "peak_rss_kib": 85128,
           "runs": 5
         }
       }
     },
     "exchange": {
       "argument": 5000000,
-      "aegir_check_s": 0.001856273666665705,
+      "aegir_check_s": 0.002194367666637239,
       "variants": {
         "aegir-c": {
-          "compile_s": 0.2720525929998985,
-          "binary_bytes": 341496,
-          "cpu_s": 0.170408,
-          "wall_s": 0.170998939,
+          "compile_s": 0.2208848959999159,
+          "binary_bytes": 350640,
+          "cpu_s": 0.175596,
+          "wall_s": 0.176470428,
           "peak_rss_kib": 44676,
           "runs": 5
         },
         "aegir-native": {
-          "compile_s": 0.026206065000224044,
-          "binary_bytes": 324264,
-          "cpu_s": 0.217384,
-          "wall_s": 0.218149651,
+          "compile_s": 0.047109030999990864,
+          "binary_bytes": 341880,
+          "cpu_s": 0.185167,
+          "wall_s": 0.185606316,
           "peak_rss_kib": 44676,
           "runs": 5
         },
         "c": {
-          "compile_s": 0.09353786999963631,
+          "compile_s": 0.10026979400004166,
           "binary_bytes": 16424,
-          "cpu_s": 0.129418,
-          "wall_s": 0.129962264,
-          "peak_rss_kib": 44840,
+          "cpu_s": 0.132309,
+          "wall_s": 0.133369589,
+          "peak_rss_kib": 44804,
           "runs": 5
         },
         "rust": {
-          "compile_s": 0.13546193999991374,
-          "binary_bytes": 4502240,
-          "cpu_s": 0.13447,
-          "wall_s": 0.135516001,
-          "peak_rss_kib": 45336,
+          "compile_s": 0.137535274000129,
+          "binary_bytes": 4502304,
+          "cpu_s": 0.138606,
+          "wall_s": 0.139771518,
+          "peak_rss_kib": 45272,
           "runs": 5
         },
         "go": {
-          "compile_s": 0.1127159840002605,
+          "compile_s": 0.11544305799998256,
           "binary_bytes": 2390205,
-          "cpu_s": 0.254835,
-          "wall_s": 0.205181502,
-          "peak_rss_kib": 185576,
+          "cpu_s": 0.262858,
+          "wall_s": 0.215304155,
+          "peak_rss_kib": 185520,
           "runs": 5
         }
       }
     },
     "query": {
       "argument": 400000,
-      "aegir_check_s": 0.002777513666539259,
+      "aegir_check_s": 0.0033199246667360662,
       "variants": {
         "aegir-c": {
-          "compile_s": 2.1069548729997223,
-          "binary_bytes": 505448,
-          "cpu_s": 0.463491,
-          "wall_s": 0.466036078,
+          "compile_s": 0.5253552900001068,
+          "binary_bytes": 458352,
+          "cpu_s": 0.201119,
+          "wall_s": 0.201866284,
           "peak_rss_kib": 27380,
           "runs": 5
         },
         "aegir-native": {
-          "compile_s": 0.06428580800002237,
-          "binary_bytes": 391864,
-          "cpu_s": 0.376962,
-          "wall_s": 0.378185908,
-          "peak_rss_kib": 27380,
+          "compile_s": 0.08691830399993705,
+          "binary_bytes": 392248,
+          "cpu_s": 0.255779,
+          "wall_s": 0.256390462,
+          "peak_rss_kib": 27252,
           "runs": 5
         },
         "c": {
-          "compile_s": 0.317330118999962,
+          "compile_s": 0.32134377699981087,
           "binary_bytes": 30032,
-          "cpu_s": 0.119026,
-          "wall_s": 0.11992384,
-          "peak_rss_kib": 27240,
+          "cpu_s": 0.119395,
+          "wall_s": 0.120290679,
+          "peak_rss_kib": 27200,
           "runs": 5
         },
         "rust": {
-          "compile_s": 0.3932511540001542,
-          "binary_bytes": 4535056,
-          "cpu_s": 0.148394,
-          "wall_s": 0.149217758,
-          "peak_rss_kib": 27620,
+          "compile_s": 0.4024691110000731,
+          "binary_bytes": 4535096,
+          "cpu_s": 0.151126,
+          "wall_s": 0.152333727,
+          "peak_rss_kib": 27624,
           "runs": 5
         },
         "go": {
-          "compile_s": 0.1372701820000657,
-          "binary_bytes": 2479612,
-          "cpu_s": 0.195122,
-          "wall_s": 0.173883894,
-          "peak_rss_kib": 52988,
+          "compile_s": 0.14315422999993643,
+          "binary_bytes": 2479604,
+          "cpu_s": 0.202568,
+          "wall_s": 0.184157749,
+          "peak_rss_kib": 56236,
           "runs": 5
         }
       }
     },
     "http": {
       "argument": 400000,
-      "aegir_check_s": 0.002546150999933161,
+      "aegir_check_s": 0.0027447576666569753,
       "variants": {
         "aegir-c": {
-          "compile_s": 0.9483328209998945,
-          "binary_bytes": 408464,
-          "cpu_s": 0.901282,
-          "wall_s": 0.903495674,
-          "peak_rss_kib": 1708,
+          "compile_s": 0.373199318999923,
+          "binary_bytes": 423360,
+          "cpu_s": 0.951827,
+          "wall_s": 0.956132555,
+          "peak_rss_kib": 1668,
           "runs": 5
         },
         "aegir-native": {
-          "compile_s": 0.03358553899988692,
-          "binary_bytes": 357672,
-          "cpu_s": 0.975698,
-          "wall_s": 0.979309328,
+          "compile_s": 0.0657389030000104,
+          "binary_bytes": 371160,
+          "cpu_s": 1.008143,
+          "wall_s": 1.017398342,
           "peak_rss_kib": 1668,
           "runs": 5
         },
         "c": {
-          "compile_s": 0.2408359690002726,
+          "compile_s": 0.2584818269999687,
           "binary_bytes": 21000,
-          "cpu_s": 0.181498,
-          "wall_s": 0.182209193,
+          "cpu_s": 0.191854,
+          "wall_s": 0.195392356,
           "peak_rss_kib": 1924,
           "runs": 5
         },
         "rust": {
-          "compile_s": 0.41574022499980856,
-          "binary_bytes": 4521552,
-          "cpu_s": 0.293498,
-          "wall_s": 0.294474157,
-          "peak_rss_kib": 2432,
+          "compile_s": 0.4374157780000587,
+          "binary_bytes": 4521600,
+          "cpu_s": 0.30816,
+          "wall_s": 0.312877407,
+          "peak_rss_kib": 2348,
           "runs": 5
         },
         "go": {
-          "compile_s": 0.12294979399985095,
-          "binary_bytes": 2438293,
-          "cpu_s": 0.40615,
-          "wall_s": 0.386688511,
-          "peak_rss_kib": 8276,
+          "compile_s": 0.12741154700006518,
+          "binary_bytes": 2438301,
+          "cpu_s": 0.417232,
+          "wall_s": 0.398573852,
+          "peak_rss_kib": 8416,
           "runs": 5
         }
       }
     },
     "render": {
       "argument": 1280,
-      "aegir_check_s": 0.002119017666700529,
+      "aegir_check_s": 0.0025161046666350253,
       "variants": {
         "aegir-c": {
-          "compile_s": 0.3544042260000424,
-          "binary_bytes": 347280,
-          "cpu_s": 0.998768,
-          "wall_s": 0.241270644,
-          "peak_rss_kib": 5892,
+          "compile_s": 0.25438463999989835,
+          "binary_bytes": 363824,
+          "cpu_s": 1.1514,
+          "wall_s": 0.236743177,
+          "peak_rss_kib": 5804,
           "runs": 5
         },
         "aegir-native": {
-          "compile_s": 0.02570576100015387,
-          "binary_bytes": 325512,
-          "cpu_s": 1.39237,
-          "wall_s": 0.33630542,
-          "peak_rss_kib": 5892,
+          "compile_s": 0.03670204500008367,
+          "binary_bytes": 342952,
+          "cpu_s": 0.845868,
+          "wall_s": 0.172073234,
+          "peak_rss_kib": 5932,
           "runs": 5
         },
         "c": {
-          "compile_s": 0.14349484299964388,
+          "compile_s": 0.14957870400007778,
           "binary_bytes": 21192,
-          "cpu_s": 0.591499,
-          "wall_s": 0.141344409,
-          "peak_rss_kib": 5380,
+          "cpu_s": 0.594449,
+          "wall_s": 0.140730079,
+          "peak_rss_kib": 5500,
           "runs": 5
         },
         "rust": {
-          "compile_s": 0.31847088399990753,
-          "binary_bytes": 4643536,
-          "cpu_s": 0.523918,
-          "wall_s": 0.124302553,
-          "peak_rss_kib": 5928,
+          "compile_s": 0.33395493500006523,
+          "binary_bytes": 4643592,
+          "cpu_s": 0.531664,
+          "wall_s": 0.125232995,
+          "peak_rss_kib": 5816,
           "runs": 5
         },
         "go": {
-          "compile_s": 0.12337012600028174,
+          "compile_s": 0.1183962430000065,
           "binary_bytes": 2394085,
-          "cpu_s": 0.487933,
-          "wall_s": 0.121220094,
-          "peak_rss_kib": 5724,
+          "cpu_s": 0.496392,
+          "wall_s": 0.12278532,
+          "peak_rss_kib": 5852,
           "runs": 5
         }
       }
     },
     "pipeline": {
       "argument": 200000,
-      "aegir_check_s": 0.002004834666725704,
+      "aegir_check_s": 0.002142183666668037,
       "variants": {
         "aegir-c": {
-          "compile_s": 0.17725040200002695,
-          "binary_bytes": 327232,
-          "cpu_s": 1.808767,
-          "wall_s": 0.47066499,
-          "peak_rss_kib": 2436,
+          "compile_s": 0.26156378599989694,
+          "binary_bytes": 344576,
+          "cpu_s": 1.001124,
+          "wall_s": 0.120568291,
+          "peak_rss_kib": 2432,
           "runs": 5
         },
         "aegir-native": {
-          "compile_s": 0.022297159000117972,
-          "binary_bytes": 318392,
-          "cpu_s": 1.816861,
-          "wall_s": 0.466289763,
-          "peak_rss_kib": 2308,
+          "compile_s": 0.03315386900021622,
+          "binary_bytes": 335784,
+          "cpu_s": 1.065453,
+          "wall_s": 0.126478021,
+          "peak_rss_kib": 2436,
           "runs": 5
         },
         "c": {
-          "compile_s": 0.1097560500002146,
+          "compile_s": 0.1142612570001802,
           "binary_bytes": 17136,
-          "cpu_s": 1.494691,
-          "wall_s": 0.3832746,
+          "cpu_s": 1.505538,
+          "wall_s": 0.385210853,
           "peak_rss_kib": 2180,
           "runs": 5
         },
         "rust": {
-          "compile_s": 0.4065607140000793,
-          "binary_bytes": 4679984,
-          "cpu_s": 0.966325,
-          "wall_s": 0.298811939,
-          "peak_rss_kib": 2716,
+          "compile_s": 0.41935876200000166,
+          "binary_bytes": 4680072,
+          "cpu_s": 1.175314,
+          "wall_s": 0.305684975,
+          "peak_rss_kib": 2676,
           "runs": 5
         },
         "go": {
-          "compile_s": 0.11416199900031643,
+          "compile_s": 0.11543940100000327,
           "binary_bytes": 2372776,
-          "cpu_s": 0.197599,
-          "wall_s": 0.058068606,
-          "peak_rss_kib": 2256,
+          "cpu_s": 0.194669,
+          "wall_s": 0.058533545,
+          "peak_rss_kib": 2384,
           "runs": 5
         }
       }

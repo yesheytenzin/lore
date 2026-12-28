@@ -25,8 +25,8 @@ parameters, forward references, the entry point, and the predeclared builtins.
 
 Syntax: `Type name ( [ Type param { , Type param } ] ) Block`
 
-* `Type` is a built-in type keyword (`void`, `bool`, `i32`, `i64`, `u32`,
-  `u64`, `f32`, `f64`, `str`), a user struct/enum type name, or a reference type
+* `Type` is a built-in type keyword (`void`, `bool`, `i8`, `i32`, `i64`,
+  `u8`, `u32`, `u64`, `f32`, `f64`, `str`), a user struct/enum type name, or a reference type
   `&T`/`&mut T` (allowed in return, parameter, and local positions; see
   §07.2). Unknown type identifiers are `E0303` at the type token; reference
   returns are subject to the non-escaping rules of §07.2 (`E0408` for escaping
@@ -40,11 +40,15 @@ Syntax: `Type name ( [ Type param { , Type param } ] ) Block`
   prototype (§06.15); an `extern "C"` declaration without a body is an FFI
   declaration (§06.11), and a bodyless/nested function inside a block is
   `E0204` at the name identifier.
-* Function names share one namespace with the builtin names and module
-  constant names (§06.13). A function declared with the name of an earlier
-  top-level function, module constant, or builtin name is `E0302` at the
-  second occurrence of the name (for a user declaration and a builtin, the
-  user declaration is the second occurrence).
+* Function names share one top-level value namespace with module constants,
+  globals, prototypes, and builtin names (§06.13, §06.14). Within a module,
+  duplicate top-level value names and any collision with a builtin name are
+  `E0302` at the second occurrence of the name (for a user declaration and a
+  builtin, the user declaration is the second occurrence). Two `pub`
+  declarations of the same name in different modules also conflict (`E0302`),
+  while private declarations with the same name in different modules coexist
+  independently; inside its module an own private function is resolved before
+  a visible `pub` function or builtin (§14.1).
 * A function may call itself (recursion) and any other function in the file,
   including functions defined later (forward calls, §06.3). Recursion is
   unbounded statically; the runtime call-depth limit (§04.3, `R0003`) applies.
@@ -218,16 +222,39 @@ Requirements:
   normal run, callers distinguish them by the absence of diagnostics/trap
   stderr and by stdout behavior.
 
+### Library modules without `main`
+
+`aegir check`, `aegir build`, `aegir lint`, and the LSP check a mainless entry
+module as a library when the entry module exports at least one `pub`
+declaration or contains a `@test` function; a mainless entry module with
+neither still reports `E0315`. `aegir run` (VM and `--release`) and `aegir
+verify` require `main` and report `E0315` on any mainless module. `aegir test`
+behavior is unchanged: it synthesizes an entry for `@test` functions.
+
+`aegir build` on an accepted mainless library module emits a library artifact
+instead of an executable. Default builds (default C, `--backend=llvm`, and
+`--backend=native`) produce a relocatable object containing the defined
+functions: C and LLVM emission omit the `main` entry wrapper (C retains all
+defined functions through a library-root block so strict `-Wall -Wextra
+-Werror` compilation succeeds), direct native emission keeps every defined
+function live and omits the `main` symbol, and no linker/entry point is
+required. `--emit=c|ir|header|proof|proof-lean|cfg|llvm|obj|asm` all work for
+mainless libraries without a `main` function (proof certificates carry
+`main_index: 4294967295`). Mainless library builds do not read or write the
+executable/object cache and never install a runnable executable.
+
 ## §06.6 Builtin functions
 
-The runtime predeclares twenty-one functions in the function namespace. Their
+The runtime predeclares the builtin functions in the function namespace. Their
 signatures are in §03.2; print output semantics are in §04.4 and concurrency
 semantics in §10.
 
 | Builtin | Signature | Behavior |
 |---|---|---|
+| `print_i8` | `(i8) -> void` | write decimal signed 8-bit value to stdout |
 | `print_i32` | `(i32) -> void` | write decimal signed 32-bit value to stdout |
 | `print_i64` | `(i64) -> void` | write decimal signed 64-bit value to stdout |
+| `print_u8` | `(u8) -> void` | write decimal unsigned 8-bit value to stdout |
 | `print_u32` | `(u32) -> void` | write decimal unsigned 32-bit value to stdout |
 | `print_u64` | `(u64) -> void` | write decimal unsigned 64-bit value to stdout |
 | `print_str` | `(str) -> void` | write exact bytes of the string to stdout |
@@ -301,8 +328,8 @@ Syntax: `struct Name { Type field; ... }` (§02.2).
 * A struct MUST have 1..16 fields (`E0205` at the 17th field's type token if
   more). Each field is `Type name;`; field names MUST be unique (`E0302` at the
   second duplicate field name).
-* Field types MUST be built-in Copy scalars (`bool`, `i32`, `i64`, `u32`,
-  `u64`, `f32`, `f64`, `str`), nested structs/enums, fixed arrays of those,
+* Field types MUST be built-in Copy scalars (`bool`, `i8`, `i32`, `i64`, `u8`,
+  `u32`, `u64`, `f32`, `f64`, `str`), nested structs/enums, fixed arrays of those,
   references (`&T`/`&mut T`), reference arrays (`&T[N]`), generic
   instantiations, or inhabited recursive aggregate types (cycles with a
   terminating enum base case such as `Option[T]::None`, using boxed
@@ -328,8 +355,8 @@ Syntax: `enum Name { Variant, Variant(Type, ...), ... }` (§02.2).
   Variant names MUST be unique (`E0302` at the second duplicate variant name).
 * A variant has zero or more payload entries (parentheses with at least one
   `type`, at most 16, `E0205` at the 17th payload type token). Payload types
-  MUST be built-in Copy scalars (`bool`, `i32`, `i64`, `u32`, `u64`, `f32`,
-  `f64`, `str`), nested structs/enums, fixed arrays of those, references,
+  MUST be built-in Copy scalars (`bool`, `i8`, `i32`, `i64`, `u8`, `u32`,
+  `u64`, `f32`, `f64`, `str`), nested structs/enums, fixed arrays of those, references,
   reference arrays, generic instantiations, or inhabited recursive aggregate
   types (at least one terminating enum variant in the cycle); unknown `E0303`;
   `void` `E0319`; uninhabited recursive cycles `E0328`; `Thread` `E0343`;
@@ -405,15 +432,19 @@ initializer accepts only a `local_decl` (`E0202` at `const`). Constants are
 immutable compile-time declarations; they are not runtime storage and are
 folded into literal values at every use.
 
-* **Type:** the type is mandatory and must resolve to `bool`, `i32`, `i64`,
-  `u32`, `u64`, or `str`. Unknown names are `E0303`; `void` is `E0319`;
-  references `&T`/`&mut T` are `E0327`; any other resolved type (array,
-  struct, enum, handle) is `E0352` at the type's first token.
-* **Module constant names:** top-level constant names share one namespace with
-  functions and builtins. A duplicate name is `E0302` at the second
-  declaration's name token (in program/source order across all loaded modules,
-  §14.1). A local variable or block constant may shadow a module constant in
-  value position inside its scope (§03.6).
+* **Type:** the type is mandatory and must resolve to `bool`, `i8`, `i32`,
+  `i64`, `u8`, `u32`, `u64`, `f32`, `f64`, or `str`. Unknown names are `E0303`; `void` is
+  `E0319`; references `&T`/`&mut T` are `E0327`; any other resolved type
+  (array, struct, enum, handle) is `E0352` at the type's first token.
+* **Module constant names:** top-level constant names share the top-level
+  value namespace with functions, prototypes, globals, and builtins. Duplicate
+  names in the same module or two `pub` names across modules are `E0302` at
+  the second declaration's name token; private constants with the same name in
+  different modules coexist and resolve to their own module's constant first
+  (§14.1). `pub const` is visible to other modules; a non-`pub` constant
+  referenced from another module reports `E0371`. A local variable or block
+  constant may shadow a module constant in value position inside its scope
+  (§03.6).
 * **Block constant names:** a block constant lives in the value namespace and
   is lexically scoped from its declaration to the end of the enclosing block.
   It may shadow a module constant, an outer block constant, or a local
@@ -427,21 +458,23 @@ folded into literal values at every use.
   interface descriptor.
 * **Initializer type:** `check(init, Type, E0304)` — the initializer must have
   exactly the declared type; integer literals are range-checked with `E0317`.
-* **Allowed constant expressions:** integer/bool/string literals,
+* **Allowed constant expressions:** integer/float/bool/string literals,
   parenthesized expressions, references to other constants, unary `-`, `!`,
   `~`, binary `+ - * / %`, `& | ^ << >>`, comparisons `< <= > >= == !=`,
-  short-circuit logical `&& ||`, and integer/bool casts `as` (§04.21). No
-  other forms are constant expressions: calls (including builtins), field
-  access, indexing, array literals, struct literals/enum constructors,
-  borrows, dereference, `?`, and `spawn` are rejected with `E0352` at the
-  construct's first token (a call reports at its callee identifier; a
-  dereference reports at `*`). String constants support literals/other
-  constants and `==`/`!=` only. Local variables and parameters are not
-  constant expressions: referencing one in any constant initializer is
-  `E0352` at the identifier. A block constant may reference any module
-  constant (including imported ones, in any order) and any block constant
-  visible at that point: earlier declarations in the same block and
-  constants in enclosing blocks.
+  short-circuit logical `&& ||`, and bool/integer/float-only numeric casts
+  `as` (§04.21). No other forms are constant expressions: calls (including
+  builtins), field access, indexing, array literals, struct literals/enum
+  constructors, borrows, dereference, `?`, and `spawn` are rejected with
+  `E0352` at the construct's first token (a call reports at its callee
+  identifier; a dereference reports at `*`). String constants support
+  literals/other constants and `==`/`!=` only; float constants support
+  literals/other constants, unary `-`, arithmetic `+ - * /`, comparisons,
+  and numeric casts between integer, `f32`, and `f64` types. Local variables
+  and parameters are not constant expressions: referencing one in any
+  constant initializer is `E0352` at the identifier. A block constant may
+  reference any module constant (including imported ones, in any order) and
+  any block constant visible at that point: earlier declarations in the same
+  block and constants in enclosing blocks.
 * **Evaluation and ordering:**
   * Module constants are validated and evaluated in source order after type
     declarations and function signatures, with recursive on-demand dependency
@@ -466,13 +499,18 @@ folded into literal values at every use.
     or nested block; each textual declaration is evaluated once at compile
     time and folded at its uses.
 * **Constant arithmetic:** operations follow the exact runtime semantics of
-  §04.5–§04.8, §04.12, and §04.20: signed `i32`/`i64` overflow, division or
-  modulo by zero, signed `min / -1` and `min % -1`, and out-of-range shift
-  counts are compile-time errors `E0352` at the operator (or `-`/`~`) token;
-  unsigned arithmetic wraps; bitwise/shift bit semantics and casts match
-  runtime; logical `&&`/`||` short-circuit so an unevaluated operand does not
-  trigger a trap; `==`/`!=` compare decoded string bytes byte-wise. Traps
-  never become runtime traps because evaluation happens at compile time.
+  §04.5–§04.8, §04.12, §04.20, and §04.6: signed `i8`/`i32`/`i64` overflow,
+  division or modulo by zero, signed `min / -1` and `min % -1`, and
+  out-of-range shift counts are compile-time errors `E0352` at the operator
+  (or `-`/`~`) token; unsigned arithmetic wraps; bitwise/shift bit semantics
+  and casts match runtime; logical `&&`/`||` short-circuit so an unevaluated
+  operand does not trigger a trap; `==`/`!=` compare decoded string bytes
+  byte-wise. Floating-point constants follow IEEE-754 evaluation (round to
+  nearest even for `f32`/`f64`, canonical NaN results, `±∞` on overflow and
+  division by zero, signed zero preserved, and saturating float-to-integer
+  casts), matching runtime byte-for-byte; float arithmetic and comparisons
+  never produce compile-time traps. Traps never become runtime traps because
+  evaluation happens at compile time.
 * **Use:** a module constant name in value position resolves after locals and
   block constants are searched (§03.6); a block constant resolves by lexical
   scope (innermost enclosing block outward) before module constants. A
@@ -494,16 +532,18 @@ folded into literal values at every use.
   `bool`/integer rule (`str` block constants in loop clauses are `E0333`).
 * **Representation/backends:** the program/bytecode module contains no
   constant records and block constants emit no bytecode instructions; every
-  reference is lowered to the corresponding literal push (`i32`/`i64`/`u32`/
-  `u64`, `bool`, or `str` table entry), so VM, native C, reference
-  interpreter, optimizer, analyzer, and verifier observe only literals.
+  reference is lowered to the corresponding literal push (`i8`/`i32`/`i64`/
+  `u8`/`u32`/`u64`, `f32`/`f64`, `bool`, or `str` table entry), so VM, native C, LLVM,
+  reference interpreter, optimizer, analyzer, and verifier observe only
+  literals.
   Package interface descriptors include module constant names, types, and
   initializer source text so module constant changes invalidate dependents;
   block constants are local and absent from package interfaces.
-* **Visibility/modules:** module constants follow the same flat namespace as
-  all other module declarations: every loaded module's constants are visible
-  to every other module (including entry and stdlib/prelude), there is no
-  `pub`/visibility modifier, and duplicate names across modules are `E0302`.
+* **Visibility/modules:** module constants follow the shared module rules of
+  §14.1: `pub const` declarations are visible to other modules, non-`pub`
+  constants are module-private (`E0371` when referenced across modules), and
+  private constants with the same spelling in different modules coexist.
+  Duplicate names in one module or two `pub` names across modules are `E0302`.
   Block constants are visible only within their containing block in one
   function body; no mutable globals or hidden global state are introduced.
 * **Bootstrap:** module and block constants, mutable module globals, and
@@ -529,8 +569,8 @@ position is `E0204` at `global`. Legacy `type name = expr;`/`type name;`
 top-level forms remain `E0204` at the identifier.
 
 * **Type:** the mandatory type must resolve to void-free storage:
-  * **Atomic scalar storage:** `bool`, `i32`, `i64`, `u32`, `u64`, `f32`,
-    `f64`.
+  * **Atomic scalar storage:** `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`,
+    `f32`, `f64`.
   * **Synchronized value storage:** `str`, `chan`, `mutex`, `atomic`, fixed
     arrays `T[N]`, user structs/enums whose types are Send, and references
     `&T`/`&mut T` subject to the reference-global rules below. Drop-managed
@@ -540,10 +580,22 @@ top-level forms remain `E0204` at the identifier.
     reference global in a program containing a `spawn` expression `E0358`;
     any drop-managed global in a program containing a `spawn` expression
     `E0358`.
+* **Plain-data Copy structs (`@copy`):** `@copy struct S { ... }` marks a
+  non-generic struct whose fields are all bool, integer, or floating-point
+  scalars as a Copy value type: assignment, argument passing, and returns copy
+  it instead of moving it. Any other field type is `E0351` at that field's
+  type. The struct is still an ordinary value type otherwise.
+* **Test functions (`@test`):** `@test void name() { ... }` marks a top-level
+  function for `aegir test`. The function MUST have no parameters and return
+  `void` (otherwise `E0351` at the attribute). Test functions otherwise behave
+  as ordinary functions and may be called directly. A mainless module with
+  `@test` functions is accepted by `aegir check` and `aegir build` as a
+  library (`aegir build` emits a library object/`--emit` artifact; §06.5);
+  `aegir test` synthesizes an entry that calls each test function.
 * **Thread-local globals (`@thread_local`):** `@thread_local global NAME:
   Type = expr;` declares per-OS-thread mutable scalar storage. `@thread_local`
   may only precede a top-level `global` declaration (`E0441` at the attribute
-  otherwise), the type must be a scalar `bool`/`i32`/`i64`/`u32`/`u64`
+  otherwise), the type must be a scalar `bool`/`i8`/`i32`/`i64`/`u8`/`u32`/`u64`
   (`E0441` at the type otherwise), and the initializer must be a pure
   compile-time constant expression of that type (`E0441` at the initializer
   otherwise; the §06.13 constant rules apply). Each thread has an independent
@@ -591,13 +643,14 @@ top-level forms remain `E0204` at the identifier.
     that follow the computed order observe initialized values; there is no
     lazy initialization and no uninitialized read because every cycle is
     rejected.
-* **Names / visibility:** global names share the single top-level value
-  namespace with functions, prototypes, externs, module constants, and
-  builtins; a duplicate or builtin collision is `E0302` at the second
-  declaration's name. Globals are visible to every loaded module and all
-  functions regardless of declaration order or imports (flat program
-  namespace, §14.1); there is no visibility modifier. Locals, parameters, and
-  block constants may shadow a global from their scope; a block constant
+* **Names / visibility:** global names share the top-level value namespace
+  with functions, prototypes, externs, module constants, and builtins.
+  Duplicate names in one module or two `pub` names across modules, and
+  builtin collisions, are `E0302` at the second declaration's name. `pub
+  global` is visible to other modules; a non-`pub` global is module-private
+  (`E0371` when referenced across modules) and private globals with the same
+  name in different modules coexist independently (§14.1). Locals, parameters,
+  and block constants may shadow a global from their scope; a block constant
   referencing a global in its initializer is `E0352`, and a global name used
   in a function contract clause is `E0333`.
 * **Use, ownership, mutability, and cleanup:**
@@ -699,16 +752,22 @@ form (§06.11).
   (the definition's clause does the typing/runtime checks).
 * **Names / duplicates:** prototype names share the top-level value namespace
   with functions, externs, constants, globals, and builtins. Builtin name
-  collisions and duplicate declarations are `E0302` at the second name token.
-  At most **one** prototype may pair with **one** body-defined function of the
-  same name; two prototypes, two definitions, a prototype paired with an
-  extern/export/drop declaration, or a prototype paired with any const/global
-  is `E0302` at the later declaration. A generic prototype pairs only with a
-  generic definition template, and a non-generic prototype with a non-generic
-  definition; a genericity mismatch leaves the prototype unmatched (`E0359`).
+  collisions and duplicate declarations in the same namespace are `E0302` at
+  the second name token; private prototypes and definitions with the same name
+  in different modules coexist independently, while two `pub` declarations of
+  the same name across modules conflict (`E0302`, §14.1). At most **one**
+  prototype may pair with **one** body-defined function of the same name; two
+  prototypes, two definitions, a prototype paired with an extern/export/drop
+  declaration, or a prototype paired with any const/global is `E0302` at the
+  later declaration. A generic prototype pairs only with a generic definition
+  template, and a non-generic prototype with a non-generic definition; a
+  genericity mismatch leaves the prototype unmatched (`E0359`). A private
+  prototype pairs only with a definition in the same module; a `pub`
+  prototype pairs with a `pub` definition and their visibility must agree.
 * **Matching:** after all signatures are resolved, every prototype MUST match
   exactly one non-extern, non-`drop` body-defined function with the same name
-  (definition may appear before or after the prototype):
+  in the same visibility namespace (definition may appear before or after the
+  prototype):
   * Non-generic: resolved return type and parameter count/types are identical
     (parameter names may differ).
   * Generic: definition has the same number of type parameters and every
@@ -767,10 +826,16 @@ generic_params = "[" , generic_param , { "," , generic_param } , "]" ;
 
 `trait` and `impl` are reserved keywords (`E0347` if used as identifiers);
 both declarations are top-level only (in a block/statement position they are
-`E0204`). Trait names share the user type namespace: duplicate trait names and
-conflicts with a `struct`, `enum`, `Thread`, or `buf` are `E0302` at the later
-name token. Implementation declarations are unnamed (trait implementations are
-keyed by trait arguments and target; inherent implementations by target).
+`E0204`). Trait names share the user type namespace: duplicate trait names in
+one module, two `pub` trait names across modules, and conflicts with a
+`struct`, `enum`, `Thread`, or `buf` in the same namespace are `E0302` at the
+later name token. Private traits, structs, and enums with the same name in
+different modules coexist; unqualified lookup resolves the module's own
+private declaration before visible `pub` types (§14.1). Implementation
+declarations are unnamed (trait implementations are keyed by trait arguments
+and target; inherent implementations by target); private impls in different
+modules do not conflict with each other, and private impls are not considered
+by trait dispatch outside their module.
 
 * **Trait bodies.** A trait may declare generic parameters
   (`trait Convert[U]`, with optional bounds on ordinary parameters; bounds on

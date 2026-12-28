@@ -225,6 +225,36 @@ static char *fe_find_module_file(const char *root, const ImportDecl *imp) {
     return NULL;
 }
 
+/* A test file under tests/ may import its package's modules by module name;
+ * search the package root (the parent of tests/). */
+static char *fe_find_tests_parent_module(const char *entry_dir,
+                                         const ImportDecl *imp) {
+    size_t n = strlen(entry_dir);
+    const char *base;
+    char *parent;
+    char *found;
+    if (n >= 6u && strcmp(entry_dir + n - 6u, "/tests") == 0) {
+        parent = fe_xstrdup(entry_dir);
+        parent[n - 6u] = '\0';
+    } else if (strcmp(entry_dir, "tests") == 0) {
+        parent = fe_xstrdup(".");
+    } else {
+        return NULL;
+    }
+    found = fe_find_module_file(parent, imp);
+    if (found == NULL) {
+        size_t plen = strlen(parent);
+        char *srcroot = (char *)xmalloc_or_fatal(plen + 5u);
+        memcpy(srcroot, parent, plen);
+        memcpy(srcroot + plen, "/src", 5u);
+        found = fe_find_module_file(srcroot, imp);
+        free(srcroot);
+    }
+    free(parent);
+    (void)base;
+    return found;
+}
+
 static char *fe_import_name(const ImportDecl *imp) {
     size_t cap = 1;
     size_t len = 0;
@@ -447,6 +477,9 @@ static int fe_process_imports(AegirCompile *out, size_t mod_idx,
         char *file = fe_find_module_file(entry_dir, imp);
         char *modname = fe_import_name(imp);
         size_t j;
+        if (file == NULL) {
+            file = fe_find_tests_parent_module(entry_dir, imp);
+        }
         if (file == NULL && stdlib != NULL) {
             file = fe_find_module_file(stdlib, imp);
         }

@@ -135,6 +135,22 @@ static bool ftok_push(FTokVec *v, FTok t) {
     return true;
 }
 
+/* Length of the raw string prefix at src[p] (`r`, hashes, `"`), or 0. */
+static size_t raw_string_prefix_len(const char *src, size_t len, size_t p) {
+    size_t q = p;
+    if (q >= len || src[q] != 'r') {
+        return 0;
+    }
+    q++;
+    while (q < len && src[q] == '#') {
+        q++;
+    }
+    if (q >= len || src[q] != '"') {
+        return 0;
+    }
+    return q - p + 1u;
+}
+
 /* Advance past an interpolated string literal starting at src[*pos] == '$'.
  * Updates *line for raw newlines inside interpolation expressions. */
 static bool skip_interp_literal(const char *src, size_t len, size_t *pos,
@@ -215,7 +231,75 @@ static bool skip_interp_literal(const char *src, size_t len, size_t *pos,
             p += 2;
             continue;
         }
+        if (c == 'r') {
+            size_t plen = raw_string_prefix_len(src, len, p);
+            if (plen > 0) {
+                size_t hashes = plen - 2u;
+                size_t q = p + plen;
+                bool closed = false;
+                while (q < len) {
+                    if (src[q] == '\n') {
+                        (*line)++;
+                        q++;
+                        continue;
+                    }
+                    if (src[q] == '"') {
+                        size_t h;
+                        bool ok = true;
+                        for (h = 0; h < hashes; h++) {
+                            if (q + 1u + h >= len ||
+                                src[q + 1u + h] != '#') {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            q += 1u + hashes;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    q++;
+                }
+                if (!closed) {
+                    return false;
+                }
+                p = q;
+                continue;
+            }
+        }
         if (c == '"') {
+            if (p + 2u < len && src[p + 1] == '"' &&
+                src[p + 2] == '"') {
+                p += 3u;
+                for (;;) {
+                    if (p >= len) {
+                        return false;
+                    }
+                    if (src[p] == '\\') {
+                        if (p + 1u >= len) {
+                            return false;
+                        }
+                        if (src[p + 1] == '\n') {
+                            (*line)++;
+                        }
+                        p += 2u;
+                        continue;
+                    }
+                    if (src[p] == '\n') {
+                        (*line)++;
+                        p++;
+                        continue;
+                    }
+                    if (src[p] == '"' && p + 2u < len &&
+                        src[p + 1] == '"' && src[p + 2] == '"') {
+                        p += 3u;
+                        break;
+                    }
+                    p++;
+                }
+                continue;
+            }
             p++;
             while (p < len) {
                 if (src[p] == '\\') {
@@ -319,7 +403,84 @@ static bool scan_tokens(const char *src, size_t len, FTokVec *out) {
             }
             continue;
         }
+        if (c == 'r') {
+            size_t plen = raw_string_prefix_len(src, len, i);
+            if (plen > 0) {
+                size_t hashes = plen - 2u;
+                bool closed = false;
+                size_t q = start + plen;
+                while (q < len) {
+                    if (src[q] == '\n') {
+                        line++;
+                        q++;
+                        continue;
+                    }
+                    if (src[q] == '"') {
+                        size_t h;
+                        bool ok = true;
+                        for (h = 0; h < hashes; h++) {
+                            if (q + 1u + h >= len ||
+                                src[q + 1u + h] != '#') {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            q += 1u + hashes;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    q++;
+                }
+                if (!closed) {
+                    return false;
+                }
+                i = q;
+                if (!ftok_push(out, (FTok){FK_STR, src + start, i - start,
+                                           start_line, line})) {
+                    return false;
+                }
+                continue;
+            }
+        }
         if (c == '"') {
+            if (i + 2u < len && src[i + 1] == '"' && src[i + 2] == '"') {
+                bool closed = false;
+                i += 3u;
+                while (i < len) {
+                    if (src[i] == '\\') {
+                        if (i + 1u >= len) {
+                            return false;
+                        }
+                        if (src[i + 1] == '\n') {
+                            line++;
+                        }
+                        i += 2u;
+                        continue;
+                    }
+                    if (src[i] == '\n') {
+                        line++;
+                        i++;
+                        continue;
+                    }
+                    if (src[i] == '"' && i + 2u < len &&
+                        src[i + 1] == '"' && src[i + 2] == '"') {
+                        i += 3u;
+                        closed = true;
+                        break;
+                    }
+                    i++;
+                }
+                if (!closed) {
+                    return false;
+                }
+                if (!ftok_push(out, (FTok){FK_STR, src + start, i - start,
+                                           start_line, line})) {
+                    return false;
+                }
+                continue;
+            }
             i++;
             while (i < len) {
                 if (src[i] == '\\') {
@@ -641,6 +802,16 @@ static void emit_wrapped(SBuf *b, const OLine *l, int indent, int width) {
 
 /* Note: OTok has no kind field; the wrapping code checks s[0] only. */
 
+static int oline_width(const OLine *l, int indent) {
+    size_t i;
+    int w = indent;
+    for (i = 0; i < l->n; i++) {
+        if (i > 0 && l->toks[i].sep) w++;
+        w += (int)l->toks[i].len;
+    }
+    return w;
+}
+
 static void fmt_emit_line(SBuf *b, OLine *line, int indent, int width) {
     if (line->n == 0) {
         return;
@@ -660,6 +831,8 @@ bool aegir_format_buffer(const char *input, size_t len, int width,
     int indent = 0;
     int paren_depth = 0;
     int bracket_depth = 0;
+    int paren_cols[1024];
+    int line_extra = 0;
     bool at_line_start = true;
     bool pending_close = false;
     bool pending_do_close = false;
@@ -738,7 +911,8 @@ bool aegir_format_buffer(const char *input, size_t len, int width,
                 }
                 if (t->kind == FK_PUNCT && tok_text_is(t, ";") &&
                     paren_depth == 0 && bracket_depth == 0) {
-                    fmt_emit_line(&b, &line, indent, width);
+                    fmt_emit_line(&b, &line, indent + line_extra, width);
+                    line_extra = 0;
                     at_line_start = true;
                 }
                 prev = t;
@@ -747,7 +921,8 @@ bool aegir_format_buffer(const char *input, size_t len, int width,
                 have_prev = true;
                 continue;
             }
-            fmt_emit_line(&b, &line, indent, width);
+            fmt_emit_line(&b, &line, indent + line_extra, width);
+            line_extra = 0;
             pending_close = false;
             pending_do_close = false;
             at_line_start = true;
@@ -764,7 +939,13 @@ bool aegir_format_buffer(const char *input, size_t len, int width,
         if (t->kind == FK_LINE_COMMENT) {
             bool sep = line.n > 0;
             oline_push(&line, t->s, t->len, sep);
-            fmt_emit_line(&b, &line, indent, width);
+            fmt_emit_line(&b, &line, indent + line_extra, width);
+            if (paren_depth > 0 && paren_depth <= 1024) {
+                line_extra = paren_cols[paren_depth - 1] - indent;
+                if (line_extra < 0) line_extra = 0;
+            } else {
+                line_extra = 0;
+            }
             at_line_start = true;
             prev = t;
             prev_unary = false;
@@ -776,7 +957,7 @@ bool aegir_format_buffer(const char *input, size_t len, int width,
             bool sep = line.n > 0;
             oline_push(&line, t->s, t->len, sep);
             if (t->end_line > t->line) {
-                fmt_emit_line(&b, &line, indent, width);
+                fmt_emit_line(&b, &line, indent + line_extra, width);
                 at_line_start = true;
             }
             prev = t;
@@ -790,7 +971,8 @@ bool aegir_format_buffer(const char *input, size_t len, int width,
             bool is_do = prev != NULL && prev->kind == FK_WORD &&
                          tok_text_is(prev, "do");
             oline_push(&line, t->s, t->len, sep);
-            fmt_emit_line(&b, &line, indent, width);
+            fmt_emit_line(&b, &line, indent + line_extra, width);
+            line_extra = 0;
             indent += 4;
             if (sp < sizeof(stack)) {
                 stack[sp++] = is_do ? 'd' : '{';
@@ -804,11 +986,12 @@ bool aegir_format_buffer(const char *input, size_t len, int width,
         }
         if (t->kind == FK_PUNCT && tok_text_is(t, "}")) {
             if (line.n > 0) {
-                fmt_emit_line(&b, &line, indent, width);
+                fmt_emit_line(&b, &line, indent + line_extra, width);
             }
             if (indent >= 4) {
                 indent -= 4;
             }
+            line_extra = 0;
             pending_do_close = false;
             if (sp > 0) {
                 sp--;
@@ -826,7 +1009,12 @@ bool aegir_format_buffer(const char *input, size_t len, int width,
         }
         if (t->kind == FK_PUNCT && tok_text_is(t, "(")) {
             bool space_before = fmt_paren_needs_space(prev, prev_unary);
+            int col = oline_width(&line, indent + line_extra) + 1;
+            if (space_before && line.n > 0) col++;
             oline_push(&line, t->s, t->len, space_before && line.n > 0);
+            if (paren_depth < 1024) {
+                paren_cols[paren_depth] = col;
+            }
             paren_depth++;
             at_line_start = false;
         } else if (t->kind == FK_PUNCT && tok_text_is(t, ")")) {
@@ -856,7 +1044,7 @@ bool aegir_format_buffer(const char *input, size_t len, int width,
                 if (proto_term) {
                     at_line_start = false;
                 } else {
-                    fmt_emit_line(&b, &line, indent, width);
+                    fmt_emit_line(&b, &line, indent + line_extra, width);
                     at_line_start = true;
                 }
             } else {
@@ -866,7 +1054,7 @@ bool aegir_format_buffer(const char *input, size_t len, int width,
             oline_push(&line, t->s, t->len, false);
             if (sp > 0 && stack[sp - 1] == '{' &&
                 paren_depth == 0 && bracket_depth == 0) {
-                fmt_emit_line(&b, &line, indent, width);
+                fmt_emit_line(&b, &line, indent + line_extra, width);
                 at_line_start = true;
             } else {
                 at_line_start = false;
@@ -979,7 +1167,7 @@ bool aegir_format_buffer(const char *input, size_t len, int width,
         (void)cur_indent;
     }
     if (line.n > 0) {
-        fmt_emit_line(&b, &line, indent, width);
+        fmt_emit_line(&b, &line, indent + line_extra, width);
     }
     free(line.toks);
     free(toks.items);

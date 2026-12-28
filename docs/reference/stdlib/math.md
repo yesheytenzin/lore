@@ -145,3 +145,131 @@ i32 main() {
 }
 ```
 
+### `f64 math_abs_f64(f64 x)`
+
+Return the absolute value of an f64.
+
+Stability: stable.
+- `x`: input value
+Returns: |x|
+```agr
+i32 main() {
+    print_bool(math_abs_f64(-1.5) == 1.5); print_nl(); // expect: true
+    return 0;
+}
+```
+
+### `f64 math_floor(f64 x)`
+
+Return the largest integer value not greater than x.
+
+Stability: stable.
+- `x`: input value
+Returns: floor(x)
+```agr
+i32 main() {
+    print_bool(math_floor(2.7) == 2.0); print_nl(); // expect: true
+    return 0;
+}
+```
+
+### `f64 math_ceil(f64 x)`
+
+Return the smallest integer value not less than x.
+
+Stability: stable.
+- `x`: input value
+Returns: ceil(x)
+```agr
+i32 main() {
+    print_bool(math_ceil(2.1) == 3.0); print_nl(); // expect: true
+    return 0;
+}
+```
+
+### `f64 math_sqrt(f64 x)`
+
+Return the non-negative square root of x, or 0 for negative inputs.
+
+Stability: stable.
+- `x`: input value
+Returns: sqrt(x)
+Note: 80 Newton iterations worst case
+```agr
+i32 main() {
+    print_bool(math_sqrt(9.0) == 3.0); print_nl(); // expect: true
+    return 0;
+}
+```
+
+### `f64 math_pow(f64 x, f64 y)`
+
+Power function using exp/log; negative bases are supported for integer exponents.
+
+Stability: stable.
+- `x`: base
+- `y`: exponent
+Returns: x raised to y
+```agr
+i32 main() {
+    print_bool(math_pow(2.0, 10.0) > 1023.9 && math_pow(2.0, 10.0) < 1024.1); print_nl(); // expect: true
+    return 0;
+}
+```
+
+### `f64 math_sin(f64 x)`
+
+Sine of x in radians.
+
+Stability: stable.
+- `x`: angle in radians
+Returns: sin(x)
+```agr
+i32 main() {
+    print_bool(math_abs_f64(math_sin(0.0)) < 1e-9); print_nl(); // expect: true
+    return 0;
+}
+```
+
+### `f64 math_cos(f64 x)`
+
+Cosine of x in radians.
+
+Stability: stable.
+- `x`: angle in radians
+Returns: cos(x)
+```agr
+i32 main() {
+    print_bool(math_abs_f64(math_cos(0.0) - 1.0) < 1e-9); print_nl(); // expect: true
+    return 0;
+}
+```
+
+### `f64 math_ln(f64 x)`
+
+Natural logarithm of x for x > 0 (returns 0 for non-positive inputs).
+
+Stability: stable.
+- `x`: positive input
+Returns: ln(x)
+```agr
+i32 main() {
+    print_bool(math_abs_f64(math_ln(2.718281828) - 1.0) < 1e-4); print_nl(); // expect: true
+    return 0;
+}
+```
+
+### `f64 math_exp(f64 x)`
+
+Exponential function e raised to x.
+
+Stability: stable.
+- `x`: exponent
+Returns: exp(x)
+```agr
+i32 main() {
+    print_bool(math_abs_f64(math_exp(1.0) - 2.718281828) < 1e-4); print_nl(); // expect: true
+    return 0;
+}
+```
+

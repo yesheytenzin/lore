@@ -1,0 +1,9 @@
+// test: slice element type cannot transitively contain a reference
+// expect-error: E0343
+struct Bad {
+    &i32 r;
+}
+i32 main() {
+    &[Bad] s = [];
+    return 0;
+}

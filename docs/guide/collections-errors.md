@@ -2,8 +2,7 @@
 
 ## `Vec`, `Map`, and `Set`
 
-Collections are generic structs over explicit slot buffers; elements/keys are
-Copy scalars or `str`.
+Collections are generic structs over explicit slot buffers. `Vec[T]`/`Map[K, V]`/`Set[T]` accept any value stored safely in slots (Copy scalars/`str`/handles, pointers, function values, arrays, structs, enums, nested collections, and drop-managed types, without references/slices/`Thread`); `Vec` slices are available for the same full element set.
 
 ```agr
 import collections::vec;

@@ -1,7 +1,6 @@
-// test: slice element type must be a Copy scalar
+// test: slice element type cannot be Thread or contain references
 // expect-error: E0343
-struct Point { i32 x; }
 i32 main() {
-    &[Point] s = 0;
+    &[Thread] s = [];
     return 0;
 }

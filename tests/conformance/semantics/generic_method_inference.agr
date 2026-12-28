@@ -1,0 +1,108 @@
+// test: generic method calls infer omitted type arguments; local annotations infer from initializers
+// expect: 7
+// expect: 9
+// expect: 3
+// expect: 1
+// expect: 3
+// expect: 11
+// expect: none
+// expect: 6
+// expect: 4
+// expect: none2
+import collections::vec;
+
+enum Box[T] {
+    Empty,
+    Full(T),
+}
+
+struct Pair[A, B] {
+    A a;
+    B b;
+}
+
+trait Conv {
+    i64 to_i64[U](Self v, U tag);
+}
+
+impl Conv for i32 {
+    i64 to_i64[U](i32 v, U tag) {
+        return v as i64;
+    }
+}
+
+trait Make {
+    Option[U] none_of[U](Self v);
+}
+
+impl Make for i32 {
+    Option[U] none_of[U](i32 v) {
+        return Option[U]::None;
+    }
+}
+
+struct My[T] {
+    T x;
+}
+
+impl[T] My[T] {
+    T get(Self s) {
+        return s.x;
+    }
+
+    Option[U] empty_of[U](Self s) {
+        return Option[U]::None;
+    }
+
+    U cast_to[U](Self s) {
+        return s.x as U;
+    }
+}
+
+Box[T] box_of[T](T x) {
+    return Box[T]::Full(x);
+}
+
+Vec[T] vec_one[T](T x) {
+    Vec[T] v = vec_new[T]();
+    vec_push[T](&mut v, x);
+    return v;
+}
+
+i32 main() {
+    Box b = Box::Full(7);
+    match (b) {
+        Box::Full(x) => { print_i32(x); print_nl(); }
+        Box::Empty => { print_i32(0); print_nl(); }
+    }
+    Box b2 = box_of(9);
+    match (b2) {
+        Box::Full(x) => { print_i32(x); print_nl(); }
+        Box::Empty => { print_i32(0); print_nl(); }
+    }
+    Pair p = Pair { a: 1, b: 2 };
+    print_i32(p.a + p.b); print_nl();
+    Vec v = vec_one(4);
+    print_i64(vec_len(&v)); print_nl();
+    i32 z = 3;
+    print_i64(z.to_i64(true)); print_nl();
+    My[i32] m = My[i32] { x: 11 };
+    print_i32(m.get()); print_nl();
+    My[i32] m2 = My[i32] { x: 5 };
+    Option[i32] o = m2.empty_of();
+    match (o) {
+        Option::Some(x) => { print_i32(x); print_nl(); }
+        Option::None => { print_str("none"); print_nl(); }
+    }
+    My[i32] m3 = My[i32] { x: 6 };
+    print_i64(m3.cast_to()); print_nl();
+    i32 w = 4;
+    print_i64(w.to_i64(true)); print_nl();
+    i32 v8 = 8;
+    Option[i64] o2 = v8.none_of();
+    match (o2) {
+        Option::Some(x) => { print_i64(x); print_nl(); }
+        Option::None => { print_str("none2"); print_nl(); }
+    }
+    return 0;
+}

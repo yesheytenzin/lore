@@ -131,6 +131,7 @@ typedef enum BcOp {
     BC_FIELD_SET,
     BC_ENUM_TAG,
     BC_ENUM_PAYLOAD,
+    BC_ENUM_PAYLOAD_REF, /* operand: local slot holding the enum, imm: variant | field << 32 */
     BC_MAKE_REF,
     BC_DEREF_LOAD,
     BC_DEREF_STORE,
@@ -237,6 +238,24 @@ typedef enum BcOp {
     BC_BOX_NONNULL,  /* operand: recursive struct/enum type -> bool */
     BC_STR_RETAIN,   /* stack: (str) -> (str), retain heap str if owned */
     BC_STR_RELEASE,  /* stack: (str) -> (), release heap str if owned */
+    BC_VEC_SLICE,    /* operand: slice type, imm: 1=has lo, 2=has hi;
+                      * stack: (buf, len[, lo][, hi]) -> (slice) */
+    BC_PUSH_I8,      /* imm: low 8 bits of the i8 value (0..255) */
+    BC_PUSH_U8,      /* imm: u8 value (0..255) */
+    BC_CHK_SHIFT8,   /* stack: (i32 count) -> (i32 count); trap R0002 unless 0..7 */
+    BC_I8_MOD,       /* stack: (i32 a, i32 b) -> (i32 a % b); i8 range traps */
+    BC_SLICE_REF,    /* operand: slice type, imm: 1 for &mut;
+                      * stack: (slice, index) -> (&T / &mut T) */
+    BC_ARRAY_REF,    /* operand: array type, imm: 1 for &mut;
+                      * stack: (array ref, i64 index) -> element ref */
+    BC_SLOT_LOAD_LEN,    /* operand: element type; (buf, i64 index, i64 len) -> T */
+    BC_SLOT_REF_LEN,     /* operand: element type, imm: 1 for &mut;
+                          * (buf, i64 index, i64 len) -> &T/&mut T */
+    BC_SLOT_REPLACE_LEN, /* operand: element type;
+                          * (buf, i64 index, i64 len, T value) -> T old */
+    BC_SLOT_LOAD_LEN_NC,    /* proof-elided slot_load_len: len bound proven */
+    BC_SLOT_REF_LEN_NC,     /* proof-elided slot_ref_len: len bound proven */
+    BC_SLOT_REPLACE_LEN_NC, /* proof-elided slot_replace_len */
     BC_OP_COUNT
 } BcOp;
 

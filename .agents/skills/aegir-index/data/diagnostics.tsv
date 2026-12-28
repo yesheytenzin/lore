@@ -116,11 +116,11 @@ R0012	runtime_trap	src/vm/vm.h	24	VM_TRAP_R0012
 R0013	runtime_trap	src/vm/vm.h	25	VM_TRAP_R0013
 R0014	runtime_trap	src/vm/vm.h	26	VM_TRAP_R0014
 R0015	runtime_trap	src/vm/vm.h	27	VM_TRAP_R0015
-W0101	lint_warning	src/tools/lint.c	958	unused local variable
-W0102	lint_warning	src/tools/lint.c	707	unreachable statement after control transfer
-W0103	lint_warning	src/tools/lint.c	686	ignored Option/Result value; inspect it explicitly
-W0104	lint_warning	src/tools/lint.c	528	redundant cast to the operand's own type
-W0105	lint_warning	src/tools/lint.c	582	match binding shadows a variable in an outer scope
-W0106	lint_warning	src/tools/lint.c	698	empty block
+W0101	lint_warning	src/tools/lint.c	973	unused local variable
+W0102	lint_warning	src/tools/lint.c	717	unreachable statement after control transfer
+W0103	lint_warning	src/tools/lint.c	695	ignored Option/Result value; inspect it explicitly
+W0104	lint_warning	src/tools/lint.c	529	redundant cast to the operand's own type
+W0105	lint_warning	src/tools/lint.c	587	match binding shadows a variable in an outer scope
+W0106	lint_warning	src/tools/lint.c	708	empty block
 W0199	lint_warning	src/tools/lint.c	171	unknown or malformed lint code in suppression
-W0200	lint_warning	src/tools/lint.c	494	dynamic (msg)
+W0200	lint_warning	src/tools/lint.c	495	dynamic (msg)

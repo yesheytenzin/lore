@@ -761,8 +761,10 @@ static const char *type_name(const AegirCompile *c, TypeId t) {
     switch (td->kind) {
     case TY_VOID: return "void";
     case TY_BOOL: return "bool";
+    case TY_I8: return "i8";
     case TY_I32: return "i32";
     case TY_I64: return "i64";
+    case TY_U8: return "u8";
     case TY_U32: return "u32";
     case TY_U64: return "u64";
     case TY_F32: return "f32";
@@ -928,8 +930,8 @@ static void decl_type_str(StrBuf *b, const TypeRef *tr) {
         }
     } else {
         static const char *const names[] = {
-            "void", "bool", "i32", "i64", "u32", "u64", "f32", "f64", "str",
-            "chan", "mutex", "atomic", "Thread", "buf"
+            "void", "bool", "i8", "i32", "i64", "u8", "u32", "u64",
+            "f32", "f64", "str", "chan", "mutex", "atomic", "Thread", "buf"
         };
         if ((size_t)tr->builtin < sizeof(names) / sizeof(names[0])) {
             sb_add(b, names[tr->builtin], strlen(names[tr->builtin]));
@@ -975,41 +977,95 @@ static void fn_sig_str(StrBuf *b, const FunctionDecl *fn) {
     sb_add(b, ")", 1);
 }
 
+/* Visibility rank for an unqualified lookup at reference offset: the current
+ * module's own private declaration wins, then visible pub declarations, then
+ * a foreign private declaration (which would be an E0371 diagnostic). */
+static int lsp_decl_rank(const AegirCompile *c, size_t decl_offset,
+                         bool is_pub, size_t ref_offset) {
+    const char *dp = NULL;
+    const char *rp = NULL;
+    if (is_pub) {
+        return 2;
+    }
+    if (!aegir_compile_locate(c, decl_offset, &dp, NULL, NULL, NULL) ||
+        !aegir_compile_locate(c, ref_offset, &rp, NULL, NULL, NULL)) {
+        return 1;
+    }
+    return (dp != NULL && rp != NULL && strcmp(dp, rp) == 0) ? 1 : 3;
+}
+
+static bool lsp_visible_in_doc(const AegirCompile *c, size_t decl_offset,
+                               bool is_pub, const char *doc_path) {
+    const char *dp = NULL;
+    if (is_pub) {
+        return true;
+    }
+    if (doc_path == NULL ||
+        !aegir_compile_locate(c, decl_offset, &dp, NULL, NULL, NULL)) {
+        return true;
+    }
+    return dp != NULL && strcmp(dp, doc_path) == 0;
+}
+
 static FunctionDecl *find_fn_decl(const AegirCompile *c, const char *name,
-                                  size_t len) {
+                                  size_t len, size_t ref_offset) {
     size_t i;
+    FunctionDecl *best = NULL;
+    int best_rank = 4;
     for (i = 0; i < c->prog->nfuncs; i++) {
         FunctionDecl *fn = c->prog->funcs[i];
+        int rank;
         if (fn->origin != NULL) continue;
-        if (fn->name.len == len && memcmp(fn->name.data, name, len) == 0) {
-            return fn;
+        if (fn->name.len != len || memcmp(fn->name.data, name, len) != 0) {
+            continue;
+        }
+        rank = lsp_decl_rank(c, fn->name_offset, fn->is_pub, ref_offset);
+        if (rank < best_rank) {
+            best_rank = rank;
+            best = fn;
         }
     }
-    return NULL;
+    return best;
 }
 
 static ConstDecl *find_const_decl(const AegirCompile *c, const char *name,
-                                  size_t len) {
+                                  size_t len, size_t ref_offset) {
     size_t i;
+    ConstDecl *best = NULL;
+    int best_rank = 4;
     for (i = 0; i < c->prog->nconsts; i++) {
         ConstDecl *cd = c->prog->consts[i];
-        if (cd->name.len == len && memcmp(cd->name.data, name, len) == 0) {
-            return cd;
+        int rank;
+        if (cd->name.len != len || memcmp(cd->name.data, name, len) != 0) {
+            continue;
+        }
+        rank = lsp_decl_rank(c, cd->name_offset, cd->is_pub, ref_offset);
+        if (rank < best_rank) {
+            best_rank = rank;
+            best = cd;
         }
     }
-    return NULL;
+    return best;
 }
 
 static GlobalDecl *find_global_decl(const AegirCompile *c, const char *name,
-                                    size_t len) {
+                                    size_t len, size_t ref_offset) {
     size_t i;
+    GlobalDecl *best = NULL;
+    int best_rank = 4;
     for (i = 0; i < c->prog->nglobals; i++) {
         GlobalDecl *gd = c->prog->globals[i];
-        if (gd->name.len == len && memcmp(gd->name.data, name, len) == 0) {
-            return gd;
+        int rank;
+        if (gd->name.len != len || memcmp(gd->name.data, name, len) != 0) {
+            continue;
+        }
+        rank = lsp_decl_rank(c, gd->name_offset, gd->is_pub, ref_offset);
+        if (rank < best_rank) {
+            best_rank = rank;
+            best = gd;
         }
     }
-    return NULL;
+    return best;
 }
 
 static void global_value_str(StrBuf *b, const GlobalDecl *gd) {
@@ -1109,6 +1165,21 @@ static void const_value_str(StrBuf *b, const ConstDecl *cd) {
         }
         n = snprintf(num, sizeof(num), "%llu",
                      (unsigned long long)cd->int_mag);
+        if (n > 0) {
+            sb_add(b, num, (size_t)n);
+        }
+    } else if (cd->value_kind == CONST_FLOAT) {
+        if (cd->type_id == TID_F32) {
+            float fv;
+            uint32_t fb = (uint32_t)cd->float_bits;
+            memcpy(&fv, &fb, sizeof(fv));
+            n = snprintf(num, sizeof(num), "%.9g", (double)fv);
+        } else {
+            double dv;
+            uint64_t db = cd->float_bits;
+            memcpy(&dv, &db, sizeof(dv));
+            n = snprintf(num, sizeof(num), "%.17g", dv);
+        }
         if (n > 0) {
             sb_add(b, num, (size_t)n);
         }
@@ -1264,7 +1335,8 @@ static void hover_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
                 ConstDecl *cd = e->const_ref;
                 if (cd == NULL) {
                     cd = find_const_decl(c, e->u.var.name.data,
-                                         e->u.var.name.len);
+                                         e->u.var.name.len,
+                                         fn->name_offset);
                 }
                 if (cd != NULL) {
                     StrBuf cb;
@@ -1275,8 +1347,11 @@ static void hover_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
                     free(cb.data);
                 }
             } else if (e->is_global) {
-                GlobalDecl *gd = find_global_decl(c, e->u.var.name.data,
-                                                  e->u.var.name.len);
+                GlobalDecl *gd = e->global_index < c->prog->nglobals
+                                     ? c->prog->globals[e->global_index]
+                                     : find_global_decl(
+                                           c, e->u.var.name.data,
+                                           e->u.var.name.len, fn->name_offset);
                 if (gd != NULL) {
                     StrBuf gb;
                     memset(&gb, 0, sizeof(gb));
@@ -1309,8 +1384,18 @@ static void hover_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
             int n = snprintf(tmp, sizeof(tmp), "`%s`", tn);
             hover_set(hr, e->span.len, tmp, (size_t)n);
         } else if (e->kind == EX_CALL) {
-            FunctionDecl *callee = find_fn_decl(c, e->u.call.callee.data,
-                                                e->u.call.callee.len);
+            FunctionDecl *callee = NULL;
+            if (!e->call_is_builtin && !e->call_is_indirect &&
+                e->call_target < c->prog->nfuncs) {
+                callee = c->prog->funcs[e->call_target];
+                while (callee != NULL && callee->origin != NULL &&
+                       !callee->is_impl_method) {
+                    callee = callee->origin;
+                }
+            } else if (!e->call_is_builtin) {
+                callee = find_fn_decl(c, e->u.call.callee.data,
+                                      e->u.call.callee.len, fn->name_offset);
+            }
             if (callee != NULL) {
                 StrBuf b;
                 memset(&b, 0, sizeof(b));
@@ -1427,8 +1512,12 @@ static void hover_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
         break;
     case EX_SLICE:
         hover_check_expr(c, fn, e->u.slice.base, pos, hr);
-        hover_check_expr(c, fn, e->u.slice.lo, pos, hr);
-        hover_check_expr(c, fn, e->u.slice.hi, pos, hr);
+        if (e->u.slice.lo != NULL) {
+            hover_check_expr(c, fn, e->u.slice.lo, pos, hr);
+        }
+        if (e->u.slice.hi != NULL) {
+            hover_check_expr(c, fn, e->u.slice.hi, pos, hr);
+        }
         break;
     case EX_ARRAY_LIT:
         for (i = 0; i < e->u.array_lit.count; i++)
@@ -1796,10 +1885,14 @@ static void find_match_binds_expr(FunctionDecl *fn, const Expr *e,
     case EX_SLICE:
         find_match_binds_expr(fn, e->u.slice.base, name, len, before,
                               out_off, out_len, out_type, found, best);
-        find_match_binds_expr(fn, e->u.slice.lo, name, len, before,
-                              out_off, out_len, out_type, found, best);
-        find_match_binds_expr(fn, e->u.slice.hi, name, len, before,
-                              out_off, out_len, out_type, found, best);
+        if (e->u.slice.lo != NULL) {
+            find_match_binds_expr(fn, e->u.slice.lo, name, len, before,
+                                  out_off, out_len, out_type, found, best);
+        }
+        if (e->u.slice.hi != NULL) {
+            find_match_binds_expr(fn, e->u.slice.hi, name, len, before,
+                                  out_off, out_len, out_type, found, best);
+        }
         break;
     case EX_ARRAY_LIT:
         for (i = 0; i < e->u.array_lit.count; i++)
@@ -2015,7 +2108,8 @@ static void def_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
                 ConstDecl *cd = e->const_ref;
                 if (cd == NULL) {
                     cd = find_const_decl(c, e->u.var.name.data,
-                                         e->u.var.name.len);
+                                         e->u.var.name.len,
+                                         fn->name_offset);
                 }
                 if (cd != NULL) {
                     dr->found = true;
@@ -2026,8 +2120,11 @@ static void def_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
                 }
             }
             if (e->is_global) {
-                GlobalDecl *gd = find_global_decl(c, e->u.var.name.data,
-                                                  e->u.var.name.len);
+                GlobalDecl *gd = e->global_index < c->prog->nglobals
+                                     ? c->prog->globals[e->global_index]
+                                     : find_global_decl(
+                                           c, e->u.var.name.data,
+                                           e->u.var.name.len, fn->name_offset);
                 if (gd != NULL) {
                     dr->found = true;
                     dr->offset = gd->name_offset;
@@ -2046,7 +2143,8 @@ static void def_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
             }
             {
                 ConstDecl *cd = find_const_decl(c, e->u.var.name.data,
-                                                e->u.var.name.len);
+                                                e->u.var.name.len,
+                                                fn->name_offset);
                 if (cd != NULL) {
                     dr->found = true;
                     dr->offset = cd->name_offset;
@@ -2057,7 +2155,8 @@ static void def_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
             }
             {
                 GlobalDecl *gd = find_global_decl(c, e->u.var.name.data,
-                                                  e->u.var.name.len);
+                                                  e->u.var.name.len,
+                                                  fn->name_offset);
                 if (gd != NULL) {
                     dr->found = true;
                     dr->offset = gd->name_offset;
@@ -2085,8 +2184,19 @@ static void def_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
         } else if (e->kind == EX_CALL) {
             if (pos >= e->u.call.callee.offset &&
                 pos < e->u.call.callee.offset + e->u.call.callee.len) {
-                FunctionDecl *callee = find_fn_decl(c, e->u.call.callee.data,
-                                                    e->u.call.callee.len);
+                FunctionDecl *callee = NULL;
+                if (!e->call_is_builtin && !e->call_is_indirect &&
+                    e->call_target < c->prog->nfuncs) {
+                    callee = c->prog->funcs[e->call_target];
+                    while (callee != NULL && callee->origin != NULL &&
+                           !callee->is_impl_method) {
+                        callee = callee->origin;
+                    }
+                } else if (!e->call_is_builtin) {
+                    callee = find_fn_decl(c, e->u.call.callee.data,
+                                          e->u.call.callee.len,
+                                          fn->name_offset);
+                }
                 if (callee != NULL) {
                     dr->found = true;
                     dr->offset = callee->name_offset;
@@ -2127,40 +2237,42 @@ static void def_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
             if (pos >= e->u.struct_lit.name_offset &&
                 pos < e->u.struct_lit.name_offset +
                           e->u.struct_lit.type_name.len) {
-                size_t k;
-                for (k = 0; k < c->prog->nstructs; k++) {
-                    StructDecl *sd = c->prog->structs[k];
-                    if (sd->origin == NULL &&
-                        sd->name.len == e->u.struct_lit.type_name.len &&
-                        memcmp(sd->name.data,
-                               e->u.struct_lit.type_name.data,
-                               sd->name.len) == 0) {
-                        dr->found = true;
-                        dr->offset = sd->name_offset;
-                        dr->len = sd->name.len;
-                        dr->is_local = false;
-                        return;
+                StructDecl *sd = NULL;
+                TypeId tid = e->u.struct_lit.struct_type;
+                if (tid < c->prog->ntypes &&
+                    c->prog->types[tid].kind == TY_STRUCT) {
+                    sd = c->prog->types[tid].st;
+                    while (sd != NULL && sd->origin != NULL) {
+                        sd = sd->origin;
                     }
+                }
+                if (sd != NULL) {
+                    dr->found = true;
+                    dr->offset = sd->name_offset;
+                    dr->len = sd->name.len;
+                    dr->is_local = false;
+                    return;
                 }
             }
         } else if (e->kind == EX_VARIANT) {
             if (pos >= e->u.variant.name_offset &&
                 pos < e->u.variant.name_offset +
                           e->u.variant.type_name.len) {
-                size_t k;
-                for (k = 0; k < c->prog->nenums; k++) {
-                    EnumDecl *ed = c->prog->enums[k];
-                    if (ed->origin == NULL &&
-                        ed->name.len == e->u.variant.type_name.len &&
-                        memcmp(ed->name.data,
-                               e->u.variant.type_name.data,
-                               ed->name.len) == 0) {
-                        dr->found = true;
-                        dr->offset = ed->name_offset;
-                        dr->len = ed->name.len;
-                        dr->is_local = false;
-                        return;
+                EnumDecl *ed = NULL;
+                TypeId tid = e->resolved_type;
+                if (tid < c->prog->ntypes &&
+                    c->prog->types[tid].kind == TY_ENUM) {
+                    ed = c->prog->types[tid].en;
+                    while (ed != NULL && ed->origin != NULL) {
+                        ed = ed->origin;
                     }
+                }
+                if (ed != NULL) {
+                    dr->found = true;
+                    dr->offset = ed->name_offset;
+                    dr->len = ed->name.len;
+                    dr->is_local = false;
+                    return;
                 }
             }
         }
@@ -2213,8 +2325,12 @@ static void def_check_expr(const AegirCompile *c, FunctionDecl *fn, Expr *e,
         break;
     case EX_SLICE:
         def_check_expr(c, fn, e->u.slice.base, pos, dr);
-        def_check_expr(c, fn, e->u.slice.lo, pos, dr);
-        def_check_expr(c, fn, e->u.slice.hi, pos, dr);
+        if (e->u.slice.lo != NULL) {
+            def_check_expr(c, fn, e->u.slice.lo, pos, dr);
+        }
+        if (e->u.slice.hi != NULL) {
+            def_check_expr(c, fn, e->u.slice.hi, pos, dr);
+        }
         break;
     case EX_ARRAY_LIT:
         for (i = 0; i < e->u.array_lit.count; i++)
@@ -3234,6 +3350,8 @@ static void handle_completion(Lsp *l, const JVal *id, const JVal *params) {
         for (fi = 0; fi < d->comp.prog->nfuncs; fi++) {
             FunctionDecl *fn = d->comp.prog->funcs[fi];
             if (fn->origin != NULL) continue;
+            if (!lsp_visible_in_doc(&d->comp, fn->name_offset, fn->is_pub,
+                                    d->path)) continue;
             if (fn->name.len < 255) {
                 char nm[256];
                 memcpy(nm, fn->name.data, fn->name.len);
@@ -3250,6 +3368,8 @@ static void handle_completion(Lsp *l, const JVal *id, const JVal *params) {
         }
         for (fi = 0; fi < d->comp.prog->nconsts; fi++) {
             ConstDecl *cd = d->comp.prog->consts[fi];
+            if (!lsp_visible_in_doc(&d->comp, cd->name_offset, cd->is_pub,
+                                    d->path)) continue;
             if (cd->name.len < 255) {
                 char nm[256];
                 StrBuf csig;
@@ -3264,6 +3384,8 @@ static void handle_completion(Lsp *l, const JVal *id, const JVal *params) {
         }
         for (fi = 0; fi < d->comp.prog->nglobals; fi++) {
             GlobalDecl *gd = d->comp.prog->globals[fi];
+            if (!lsp_visible_in_doc(&d->comp, gd->name_offset, gd->is_pub,
+                                    d->path)) continue;
             if (gd->name.len < 255) {
                 char nm[256];
                 StrBuf gsig;
@@ -3279,6 +3401,8 @@ static void handle_completion(Lsp *l, const JVal *id, const JVal *params) {
         for (fi = 0; fi < d->comp.prog->nstructs; fi++) {
             StructDecl *sd = d->comp.prog->structs[fi];
             if (sd->origin != NULL || sd->name.len >= 255) continue;
+            if (!lsp_visible_in_doc(&d->comp, sd->name_offset, sd->is_pub,
+                                    d->path)) continue;
             {
                 char nm[256];
                 memcpy(nm, sd->name.data, sd->name.len);
@@ -3289,6 +3413,8 @@ static void handle_completion(Lsp *l, const JVal *id, const JVal *params) {
         for (fi = 0; fi < d->comp.prog->nenums; fi++) {
             EnumDecl *ed = d->comp.prog->enums[fi];
             if (ed->origin != NULL || ed->name.len >= 255) continue;
+            if (!lsp_visible_in_doc(&d->comp, ed->name_offset, ed->is_pub,
+                                    d->path)) continue;
             {
                 char nm[256];
                 memcpy(nm, ed->name.data, ed->name.len);
@@ -3299,6 +3425,8 @@ static void handle_completion(Lsp *l, const JVal *id, const JVal *params) {
         for (fi = 0; fi < d->comp.prog->ntraits; fi++) {
             TraitDecl *tdecl = d->comp.prog->traits[fi];
             if (tdecl->name.len >= 255) continue;
+            if (!lsp_visible_in_doc(&d->comp, tdecl->kw_offset,
+                                    tdecl->is_pub, d->path)) continue;
             {
                 char nm[256];
                 memcpy(nm, tdecl->name.data, tdecl->name.len);
@@ -3312,7 +3440,7 @@ static void handle_completion(Lsp *l, const JVal *id, const JVal *params) {
                 "return", "break", "continue", "struct", "enum", "match",
                 "true", "false", "spawn", "as", "mut", "extern", "requires",
                 "ensures", "invariant", "decreases", "drop", "unchecked",
-                "i32", "i64", "u32", "u64", "f32", "f64", "bool", "str",
+                "i8", "i32", "i64", "u8", "u32", "u64", "f32", "f64", "bool", "str",
                 "void", "import", "const", "global", "goto", "trait", "impl",
                 "fn", "throw", "try", "catch", "pub", "select", "scope",
                 "async"

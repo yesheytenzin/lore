@@ -63,7 +63,7 @@ Things that are not equal, and why:
 | Bounds checks | yes | none | yes | yes |
 | Integer division checks | yes | none | yes | yes |
 | Memory | `Vec` freed by hand, strings never freed | by hand | owned | garbage collected |
-| A byte of data | 32-bit integer in a `Vec`, 8 bytes per element | 1 byte | 1 byte | 1 byte |
+| A byte of data | 32-bit integer in a `Vec`, 4 bytes per element | 1 byte | 1 byte | 1 byte |
 | A record | parallel `Vec`s (no `Vec` of structs) | struct | struct | struct |
 
 Overflow checks stay on in Aegir because they cannot be turned off for a safe

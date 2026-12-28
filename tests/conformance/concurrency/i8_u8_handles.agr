@@ -1,0 +1,34 @@
+// test: i8_u8_handles
+// expect: true
+// expect: true
+// expect: 200
+// expect: true
+// expect: true
+// expect: -100
+// expect: 210
+// expect: 210 12
+// expect: 7
+// expect: 7 1
+i32 main() {
+    chan[u8] ch = chan_create[u8](4);
+    u8 out = 0;
+    print_bool(chan_send(ch, 200)); print_nl();
+    print_bool(chan_recv(ch, &mut out)); print_nl();
+    print_u8(out); print_nl();
+    chan[i8] ci = chan_create[i8](1);
+    i8 oi = 0;
+    print_bool(chan_send(ci, -100)); print_nl();
+    print_bool(chan_recv(ci, &mut oi)); print_nl();
+    print_i8(oi); print_nl();
+    mutex[u8] mu = mutex_create[u8](210);
+    u8 mv = 0;
+    mutex_get(mu, &mut mv);
+    print_u8(mv); print_nl();
+    u8 sw = mutex_swap(mu, 12);
+    print_u8(sw); print_str(" "); print_u8(mutex_swap(mu, 0)); print_nl();
+    atomic[u8] at = atomic_create[u8](250);
+    atomic_store(at, 7);
+    print_u8(atomic_load(at)); print_nl();
+    print_u8(atomic_add(at, 250)); print_str(" "); print_u8(atomic_load(at)); print_nl();
+    return 0;
+}

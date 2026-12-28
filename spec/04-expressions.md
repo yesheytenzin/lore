@@ -53,10 +53,17 @@ short-circuit operators `&&` and `||`:
   referenced struct.
 * **Casts `e as T`:** evaluate `e`, then convert the value exactly per §04.12.
   Casts are total and never trap.
-* **Borrows `&x` / `&mut x`:** create a reference view of the local variable
-  without evaluating/copying its value; no output or trap occurs at borrow
-  creation (conflicts are compile-time `E0402`/`E0405`). The borrow's static
-  lifetime is described in §07.2.
+* **Borrows `&x` / `&mut x`:** create a reference view of a local place without
+  evaluating/copying its value; no output or trap occurs at borrow creation
+  (conflicts are compile-time `E0402`/`E0405`). A borrow of a temporary value
+  expression (a call/method/struct-literal/enum-variant/match result, a
+  parenthesized expression, or a nested field/index place of a temporary)
+  evaluates that expression into a hidden temporary slot, keeps it alive
+  through the enclosing full expression, performs any array-index bounds check
+  (`R0010`) before producing the reference, lets `&mut` nested places mutate
+  the temporary in place, and destroys the temporary at full-expression end in
+  reverse creation order; traps abort without running those destructors. The
+  borrow's static lifetime is described in §07.2.
 * **Dereference `*r`:** evaluate the reference expression `r`, then read the
   pointed-to Copy value; no user-visible side effect beyond evaluating `r`.
   Dereferencing a non-Copy value in value position is a compile-time `E0407`.
@@ -152,7 +159,13 @@ Recursion and indirect calls follow the same runtime call-depth limit.
   borrow expressions). Borrow expressions passed as call arguments create a
   temporary borrow that is active while evaluating all arguments of that call
   and during the call itself, and ends when the call expression completes
-  (§07.2).
+  (§07.2). A borrow of a temporary value expression (call, method call,
+  struct literal, enum variant constructor, parenthesized expression, match
+  result, or nested field/index place of one, Copy or non-Copy) keeps the
+  materialized temporary alive through that call/statement; a non-Copy
+  temporary is destroyed at the end of the enclosing full expression in
+  reverse creation order (§07.1, §07.9), and a bounds trap while forming a
+  nested index borrow skips those destructors.
 * Calling a user function creates a new activation frame. Arguments are
   passed by value (or by borrowed view for reference parameters). The maximum
   number of simultaneously active user-function activations (including `main`
@@ -173,14 +186,16 @@ Recursion and indirect calls follow the same runtime call-depth limit.
 
 ## §04.4 Builtin output
 
-The nine print builtins write bytes to **standard output** in the following
+The eleven print builtins write bytes to **standard output** in the following
 exact format. They never write to standard error, never add a trailing newline
 except `print_nl`, and return `void`.
 
 | Builtin | Output |
 |---|---|
+| `print_i8(v)` | signed 8-bit value in base 10: `-128` .. `127`, no `+`, no leading zeros. Examples: `0`, `-1`, `-128`, `127`. |
 | `print_i32(v)` | `v` in base 10, optional leading `-` for negative values, no `+`, no leading zeros (zero is `0`). Examples: `0`, `-1`, `2147483647`, `-2147483648`. |
 | `print_i64(v)` | same as `print_i32` for all `i64` values, including `-9223372036854775808` and `9223372036854775807`. |
+| `print_u8(v)` | unsigned 8-bit value in base 10: `0` .. `255`, no sign and no leading zeros. |
 | `print_u32(v)` | `v` in base 10 with no sign and no leading zeros; `0` prints `0`; maximum `4294967295`. |
 | `print_u64(v)` | `v` in base 10 with no sign and no leading zeros; maximum `18446744073709551615`. |
 | `print_f32(v)` | canonical decimal text: NaN (any sign/payload) prints `nan`; positive/negative infinity print `inf`/`-inf`; negative zero prints `-0`, positive zero prints `0`; every other finite value prints with C-locale `%.9g` (9 significant digits, lowercase `e`, two-digit signed exponent, trailing zeros removed). Examples: `1.5` -> `1.5`, `0.1` -> `0.100000001`, `1.0 / 3.0` -> `0.333333343`, `-0.0` -> `-0`. |
@@ -197,25 +212,25 @@ normally or after a trap (§08).
 
 ## §04.5 Unary operators
 
-* **Unary `-`** applies to `i32`/`i64`, `f32`/`f64` (or an untyped
+* **Unary `-`** applies to `i8`/`i32`/`i64`, `f32`/`f64` (or an untyped
   integer/float literal, folded per §03.3):
   * For an untyped integer literal expression, `-` folds into a negative
     literal value; no runtime negation occurs and no overflow is possible at
     that step (range checking happens against the context type).
-  * For a runtime `i32`/`i64` value `v`, the mathematical result is `-v`. If
-    `v` equals the minimum value of its type (`-2^31` for `i32`, `-2^63` for
-    `i64`), the mathematical result is not representable and the operation
+  * For a runtime `i8`/`i32`/`i64` value `v`, the mathematical result is `-v`. If
+    `v` equals the minimum value of its type (`-128` for `i8`, `-2^31` for
+    `i32`, `-2^63` for `i64`), the mathematical result is not representable and the operation
     traps with `R0002`. Otherwise the result is the exact negation.
   * For `f32`/`f64`, unary `-` negates the IEEE value by flipping its sign bit:
     it never traps, maps `+0.0` to `-0.0` (and `-0.0` to `+0.0`), negates
     infinities, and leaves NaN a NaN (the folded literal form handles `-0.0`
     and negative literals identically).
-  * Unary `-` on `u32`/`u64`/`bool`/`str`/`void` is a compile-time error
+  * Unary `-` on `u8`/`u32`/`u64`/`bool`/`str`/`void` is a compile-time error
     (`E0314`); unsigned negation does not wrap.
 * **Unary `!`** applies only to `bool`: `!true` is `false`, `!false` is
   `true`. It never traps. Any non-bool operand is `E0314`.
 * **Unary `~` (bitwise complement)** applies only to integer operands
-  (`i32`, `i64`, `u32`, `u64`); any non-integer operand (including `f32`/`f64`)
+  (`i8`, `i32`, `i64`, `u8`, `u32`, `u64`); any non-integer operand (including `f32`/`f64`)
   is `E0314` at `~`.
   The result has the operand's type: every bit of the `N`-bit two's-complement
   representation is inverted (`~0i32 == -1`, `~0u32 == 4294967295`,
@@ -233,31 +248,45 @@ normally or after a trap (§08).
   yields the Copy scalar/`str` pointee `T`; a write `*p = v` requires `*mut T`
   (`E0404` through `*T`), is `E0368` outside `unchecked`, and traps `R0014`
   on null. Any other operand type/undeclared name is `E0329`/`E0301`/`E0316`.
-* **Unary `&` / `&mut` (borrow):** the operand MUST be exactly one local
-  variable identifier that is not itself a reference type and not moved, or a
-  field path `x.f`, `x.f.g`, ... rooted at a local variable, a reference
-  variable, or a call that returns a reference (§07.2);
-  otherwise `E0405` at the `&` token (or `E0401` if the target is moved;
-  undeclared/function targets use `E0301`/`E0316`). The result type is `&T`
-  (shared, read-only) or `&mut T` (unique, mutable) where `T` is the target's
-  type. Borrow creation checks conflicts per §07.2 (`E0402` at the `&` token)
-  and creates a temporary borrow (lifetime §07.2) or, when used directly as the
-  initializer of a reference local, a lexical borrow lasting to the end of the
-  binding's enclosing scope. `&T`/`&mut T` are valid as reference parameter
+* **Unary `&` / `&mut` (borrow):** the operand MUST be a local variable
+  identifier that is not itself a reference type and not moved, a field path
+  `x.f`, `x.f.g`, ... rooted at a local variable, a reference variable, or a
+  call that returns a reference, or a temporary value place: a call, method
+  call, struct literal, enum variant constructor, or match expression result,
+  a parenthesized expression whose inner place is allowed, or a field/index
+  path rooted at such a fresh temporary expression (for example
+  `&made().n`, `&made().inner.n`, or `&made().a[i]`). A literal, arithmetic
+  value without a place, or unparenthesized invalid expression is `E0405` at
+  the `&` token (or `E0401` if the target is moved; undeclared/function
+  targets use `E0301`/`E0316`). The target's final type must be a
+  non-reference, non-void, non-slice, non-array type (§07.2); borrowing a
+  whole reference, slice, or array field is `E0405`, as is a target rooted at
+  a reference through a temporary or a global constant. The result type is
+  `&T` (shared, read-only) or `&mut T` (unique, mutable) where `T` is the
+  target's type. Borrow creation checks conflicts per §07.2 (`E0402` at the
+  `&` token) and creates a temporary borrow (lifetime §07.2) or, when used
+  directly as the initializer of a reference local, a lexical borrow lasting
+  to the end of the binding's enclosing scope. A borrowed temporary value is
+  materialized in a hidden slot for the duration of the enclosing
+  statement/call and destroyed at the end of the full expression in reverse
+  creation order; `&mut` may mutate the temporary (including a nested field or
+  index element) before destruction, and a nested array index borrow traps
+  `R0010` out of bounds. `&T`/`&mut T` are valid as reference parameter
   arguments and reference local initializers; other contexts result in the
-  normal type-mismatch diagnostics.
+  normal type-mismatch diagnostics, and storing a reference to a temporary in
+  a reference local or aggregate is `E0408`.
 
 ## §04.6 Arithmetic operators
 
 `+`, `-`, `*`, `/`, `%` require both operands to have the same integer or
-float type after literal resolution (§03.3): mixed `i32`/`i64`/`u32`/`u64`,
+float type after literal resolution (§03.3): mixed `i8`/`i32`/`i64`/`u8`/`u32`/`u64`,
 mixed `f32`/`f64`, mixed integers and floats, and any `bool`, `str`, `void`, or
 aggregate operands are `E0314`. `%` accepts integer operands only; float `%`
 is `E0314`. Evaluation order is left operand then right operand (§04.1);
 integer traps occur at the operation when both operand values have been
 computed. Floating-point operations never trap.
 
-### Signed integers (`i32`, `i64`)
+### Signed integers (`i8`, `i32`, `i64`)
 
 Let `min` and `max` be the type's minimum and maximum values (§03.1).
 
@@ -279,19 +308,19 @@ Let `min` and `max` be the type's minimum and maximum values (§03.1).
   `7 % 2 == 1`, `-7 % 2 == -1`, `7 % -2 == 1`, `-7 % -2 == -1`.
 * **Unary `-`** traps with `R0002` when the operand is `min` (§04.5).
 
-### Unsigned integers (`u32`, `u64`)
+### Unsigned integers (`u8`, `u32`, `u64`)
 
-Let `M = 2^32` for `u32` and `M = 2^64` for `u64`. Results are ordinary
+Let `M = 2^8` for `u8`, `M = 2^32` for `u32`, and `M = 2^64` for `u64`. Results are ordinary
 unsigned integers in `[0, M-1]`.
 
 * **`a + b`, `a - b`, `a * b`:** the result is the mathematical result modulo
-  `M` (wrapping arithmetic, **defined**, never traps). For `u32` the result is
-  computed modulo 2^32; for `u64` modulo 2^64. For example, with `u32 a = 0;`,
+  `M` (wrapping arithmetic, **defined**, never traps). For `u8` the result is
+  computed modulo 2^8; for `u32` modulo 2^32; for `u64` modulo 2^64. For example, with `u32 a = 0;`,
   `a - 1` is `4294967295` and does not trap.
 * **`a / b`, `a % b`:** unsigned integer division truncated toward zero and
   the unsigned remainder (`a == (a / b) * b + (a % b)`). If `b == 0`, the
   operation traps with `R0001` (`division by zero` for `/`, `modulo by zero`
-  for `%`). No other overflow is possible; `u32`/`u64` division never traps
+  for `%`). No other overflow is possible; `u8`/`u32`/`u64` division never traps
   `R0002`.
 
 ### Floating-point arithmetic (`f32`, `f64`)
@@ -446,12 +475,12 @@ can only come from defined checks in well-typed programs:
 |---|---|---|
 | `R0000` | internal VM/runtime error (malformed bytecode or invariant failure) | any program |
 | `R0001` | division by zero (`/`), modulo by zero (`%`) | all integer types |
-| `R0002` | signed overflow in `+`, `-`, `*`, unary `-`, or `min / -1`, `min % -1`; shift count outside `0..width-1` for any `<<`/`>>`/compound shift | `i32`/`i64` for arithmetic; all integer types for shifts |
+| `R0002` | signed overflow in `+`, `-`, `*`, unary `-`, or `min / -1`, `min % -1`; shift count outside `0..width-1` for any `<<`/`>>`/compound shift | `i8`/`i32`/`i64` for arithmetic; all integer types for shifts |
 | `R0003` | call would exceed 1024 active user-function activations | user calls |
 | `R0004` | OS thread creation failed | `spawn` expression |
 | `R0005` | execution reached an `extern "C"` call in the dev VM/reference interpreter | `extern` calls (native links the symbol) |
 | `R0006`–`R0009` | contract/loop clause failures (`precondition`, `postcondition`, `loop invariant`, `decreases`) | defined contract clauses |
-| `R0010` | array/slice index or slice range out of bounds, or negative `buf_reserve` capacity | fixed arrays, slices, slot buffers |
+| `R0010` | array/slice/Vec-slice index or slice range out of bounds, or negative `buf_reserve` capacity | fixed arrays, slices, Vec slice views, slot buffers |
 | `R0014` | null raw pointer dereference or pointer arithmetic | `*T`/`*mut T` operations in `unchecked` |
 
 Floating-point operations (`+`, `-`, `*`, `/`, unary `-`, comparisons, and
@@ -474,10 +503,13 @@ type `T`, `v as T` is defined exactly by bit extension/truncation:
 
 1. Obtain a 64-bit raw pattern `raw` from the source:
    * `bool`: `1` for `true`, `0` for `false`;
-   * `i32` or `i64`: sign-extend the source two's-complement bit pattern to 64
-     bits (so `-1` yields `raw = 2^64 - 1`);
-   * `u32` or `u64`: zero-extend the source unsigned bit pattern to 64 bits.
+   * `i8`, `i32`, or `i64`: sign-extend the source two's-complement bit pattern
+     to 64 bits (so `-1` yields `raw = 2^64 - 1`);
+   * `u8`, `u32`, or `u64`: zero-extend the source unsigned bit pattern to 64
+     bits.
 2. Produce the target:
+   * `i8` / `u8`: keep the low 8 bits of `raw`; `i8` interprets those bits as
+     two's-complement signed 8-bit (`0xFF` -> `-1`), `u8` as unsigned 8-bit;
    * `i32` / `u32`: keep the low 32 bits of `raw`; `i32` interprets those bits
      as two's-complement signed 32-bit (`0xFFFFFFFF` -> `-1`), `u32` as
      unsigned 32-bit;
@@ -486,8 +518,8 @@ type `T`, `v as T` is defined exactly by bit extension/truncation:
 
 Examples: `-1` (`i32`) `as u32` -> `4294967295`; `-1` (`i32`) `as u64` ->
 `18446744073709551615`; `4294967295u32 as i32` -> `-1`; `4294967296i64 as
-i32` -> `0`; `4294967295u32 as i64` -> `4294967295`; `true as i32` -> `1`;
-`false as u64` -> `0`.
+i32` -> `0`; `4294967295u32 as i64` -> `4294967295`; `255 as i8` -> `-1`;
+`-1 as u8` -> `255`; `true as i32` -> `1`; `false as u64` -> `0`.
 
 ### Integer/bool to float conversions
 
@@ -522,8 +554,9 @@ as `1e300` cast `as f32` yields `inf`.
 
 Examples: `2.9 as i32` -> `2`; `-2.9 as i32` -> `-2`; `(0.0 / 0.0) as i32` ->
 `0`; `1e30 as i32` -> `2147483647`; `(-1.5) as u64` -> `0`; `(1e30) as i64`
--> `9223372036854775807`; `(-1e30) as i64` -> `-9223372036854775808`. Casts
-never trap; there is no checked/cast-to-Option.
+-> `9223372036854775807`; `(-1e30) as i64` -> `-9223372036854775808`;
+`300.9 as i8` -> `127`; `(-300.9) as i8` -> `-128`; `300.9 as u8` -> `255`;
+`(-2.9) as u8` -> `0`. Casts never trap; there is no checked/cast-to-Option.
 
 ## §04.13 Struct and enum values
 
@@ -544,9 +577,12 @@ Match is a statement (§05.12) or an expression (§03.9). It evaluates the
 scrutinee expression exactly once. A direct local variable scrutinee is read
 under a shared borrow without being moved; any other scrutinee expression is
 evaluated under ordinary expression move/borrow rules and its resulting value
-is matched once. `*r` and `r.f` read an enum through a reference `r` without
-moving it when no arm binds a payload that is not Copy; otherwise they are
-`E0407`. Arms are checked in source order: at runtime an arm is
+is matched once. A reference scrutinee reads through the reference without
+consuming it: `e` of type `&E`/`&mut E`, `*r` for such a reference, and an enum
+field or element place reached through a reference (`r.f`, `sl[i]`) are all
+reference matches (§05.12) whose scrutinee is inspected where it lives and
+then neither moved nor dropped. The same tag/payload reads work on a reference
+as on a value. Arms are checked in source order: at runtime an arm is
 selected if its pattern matches (enum tag equality, bool literal equality,
 integer literal equality, or wildcard `_`) and its optional guard, evaluated
 after payload bindings are bound, is absent or evaluates to `true`. The first
@@ -554,10 +590,15 @@ such arm executes; no other arm body or value is evaluated. Duplicate or
 unreachable arms are compile-time `E0326`, and missing unguarded coverage is
 `E0325` (§03.9), so exactly one arm matches every runtime value.
 
-The matched arm's payload entries are bound left-to-right to fresh Copy local
+The matched arm's payload entries are bound left-to-right to fresh local
 variables (in scope for the guard and arm body/value) and the arm body
 statement executes for a match statement or the arm value expression is
-evaluated to produce the match expression's value. Control then continues
+evaluated to produce the match expression's value. In a value match a binding
+holds the payload value; in a reference match a Copy payload binds by copied
+value and any other payload binds as a shared reference `&P` to the payload
+inside the scrutinee, which the arm may read (`p.x`, `f(p)`) but not write
+(`E0404`) or move out of (`E0407`), and which ends with the arm (`E0408`).
+Control then continues
 after the match statement (or returns/breaks/continues as the arm body
 specifies); a match expression leaves exactly the selected arm's value on the
 enclosing expression path. No arm fallthrough or implicit break value exists.
@@ -630,15 +671,21 @@ An array literal `[e0, e1, ...]` is evaluated left-to-right into a temporary
 array value whose elements must match the expected array type's element type
 (§03.15); a missing expected array type or a length mismatch is `E0344` at
 the opening `[`. An empty literal `[]` is always `E0344` because array lengths
-are at least 1.
+are at least 1. A trailing comma before `]` is accepted. The repeat form
+`[value; N]` accepts a single value expression and an integer literal count
+`N` in `1..65536` (`E0344` at the count otherwise); `value` is evaluated once
+and the result has `N` copies of it (fixed-array context requires `N` to equal
+the array length).
 
 `base[index]` evaluates `base`, then `index` (an `i64`). For an array, slice,
 or `str` base it checks `0 <= index < length(base)` (trapping `R0010` for
 arrays/slices and `R0011` for `str`) and loads the element; slice lengths are
 dynamic (§04.23). Range slicing `base[lo..hi]` evaluates `base`, then `lo`,
 then `hi` left-to-right and checks `0 <= lo <= hi <= length(base)` (trapping
-`R0010`), yielding a view slice (§04.23). Indexed assignment
-`base[index] = rhs` evaluates `base`, `index`, then `rhs` left-to-right,
+`R0010`), yielding a view slice (§04.23). Either bound may be omitted
+(`base[..]` = `0..len`, `base[lo..]` = `lo..len`, `base[..hi]` = `0..hi`); the
+base/`lo`/`hi` expressions that are present still evaluate left-to-right.
+Indexed assignment `base[index] = rhs` evaluates `base`, `index`, then `rhs` left-to-right,
 performs the same bounds check (`R0010`), and stores the element; `base` must
 be assignable (a local or `&mut`-reachable aggregate, as for field assignment),
 and string indexing is not an assignment target (`E0344` at `[`). Compound
@@ -670,8 +717,9 @@ before performing their operation:
   count < 0 || start > len || count > len - start`), then returns a `str`
   view of `count` bytes beginning at `start` (no allocation; the bytes remain
   valid for the lifetime of the source string/runtime arena).
-* `str_concat` computes `len(a)+len(b)`; if the result exceeds 65,535 bytes or
-  allocation fails it traps `R0013` (`runtime error[R0013]: allocation failed`).
+* `str_concat` computes `len(a)+len(b)`; if the result exceeds 2,147,483,647
+  bytes or allocation fails it traps `R0013`
+  (`runtime error[R0013]: allocation failed`).
   Otherwise it returns a fresh `str` with `a` followed by `b`.
 * `assert(false)` traps `R0012` with `runtime error[R0012]: assertion failed`;
   `assert(true)` produces no output.
@@ -681,7 +729,9 @@ before performing their operation:
   least the requested non-negative slot count, moving the slots that exist (a
   negative capacity traps `R0010`, while overflow/OOM traps `R0013`);
   `slot_load`/`slot_store` bounds-check against capacity (`R0010`), also for
-  slot references; `buf_free(b)` releases storage and is safe on a zeroed/empty
+  slot references; `slot_load_len`/`slot_replace_len` bounds-check against the
+  explicit length (`R0010`) under the `0 <= len <= capacity` invariant;
+  `buf_free(b)` releases storage and is safe on a zeroed/empty
   buffer; `buf_free[T](b, lo, hi)` runs the destructors of slots `hi - 1` down
   to `lo`, does nothing when `lo >= hi`, and traps `R0010` at the first slot
   outside the capacity. All of them except
@@ -697,8 +747,9 @@ must have a result-like enum type: prelude `Result[T, E]`, prelude `Option[T]`,
 or a custom enum with exactly two variants where variant 0 is the success
 payload and variant 1 is the single error payload (prelude `Error` is
 excluded). The enclosing function must return a compatible result-like enum:
-`Option[T]` for an `Option` operand, or a non-`Option` result-like enum with
-the same success payload type `T` for a `Result`/custom operand. Evaluation:
+`Option[...]` for an `Option` operand, or a non-`Option` result-like enum for
+a `Result`/custom operand (the success payload type may differ; the successful
+operand yields its own payload `T`). Evaluation:
 
 1. Evaluate `operand` once, left-to-right, yielding the result-like enum value
    (a move if the operand is a local variable; borrow/move rules apply).
@@ -721,10 +772,10 @@ the same success payload type `T` for a `Result`/custom operand. Evaluation:
    outward), and return the constructed value from the enclosing function.
 
 `?` is rejected with `E0348` (at the `?` token) when the operand is not a
-result-like enum, the enclosing function does not return a compatible
+result-like enum or the enclosing function does not return a compatible
 result-like enum (including `Option` in a non-`Option` function or a
-non-`Option` operand in an `Option` function), or the success payload types
-differ. `E0409` reports failed error conversion. `?` is not allowed in a
+non-`Option` operand in an `Option` function). `E0409` reports failed error
+conversion. `?` is not allowed in a
 contract clause (`E0333`) or a `defer` body (`E0357`). The VM, native backend,
 and reference interpreter execute this identical observable behavior: no
 hidden exceptions or hidden allocation, and `?` error/None propagation
@@ -737,13 +788,13 @@ and return steps (typed `throw`/`try` exceptions are separate explicit syntax,
 Binary bitwise `&`, `|`, `^`, shifts `<<`, `>>`, and unary `~` apply to
 integer operands only; any `f32`/`f64` operand is `E0314` at the operator.
 Both operands of a binary operator MUST have the same integer type after
-literal resolution (§03.3): mixed `i32`/`i64`/`u32`/`u64`, `bool`, `str`,
+literal resolution (§03.3): mixed `i8`/`i32`/`i64`/`u8`/`u32`/`u64`, `bool`, `str`,
 `void`, or aggregates are `E0314` at the operator. Operands are evaluated
 left-to-right (§04.1); bitwise operations never trap.
 
 ### Bitwise operations
 
-Let `N` be the type width (32 for `i32`/`u32`, 64 for `i64`/`u64`). Bitwise
+Let `N` be the type width (8 for `i8`/`u8`, 32 for `i32`/`u32`, 64 for `i64`/`u64`). Bitwise
 `&`, `|`, `^`, and `~` operate on the `N`-bit two's-complement representation
 and produce the same type as the operands:
 
@@ -771,14 +822,14 @@ at the shift operator after both operands have been evaluated.
   is not a trap: bits shifted out are discarded for signed and unsigned types
   alike (e.g. `i32 1 << 31 == -2147483648`, `u32 1 << 31 == 2147483648`,
   `u64 18446744073709551615 << 1 == 18446744073709551614`).
-* **Right shift `a >> k`:** for unsigned `u32`/`u64`, shift right filling the
-  high bits with zero (logical shift). For signed `i32`/`i64`, shift right
+* **Right shift `a >> k`:** for unsigned `u8`/`u32`/`u64`, shift right filling the
+  high bits with zero (logical shift). For signed `i8`/`i32`/`i64`, shift right
   filling the high bits with the sign bit (arithmetic shift), so the result is
-  `floor(a / 2^k)` (e.g. `i32 -16 >> 2 == -4`, `i32 -1 >> 1 == -1`,
-  `u32 4294967295 >> 4 == 268435455`).
+  `floor(a / 2^k)` (e.g. `i32 -16 >> 2 == -4`, `i8 -16 >> 2 == -4`,
+  `i32 -1 >> 1 == -1`, `u32 4294967295 >> 4 == 268435455`).
 
-Shift count range is a runtime check; `1 << 32` is well-typed as `i32` and
-traps `R0002` when evaluated, while `1 << 4294967296` is `E0317` because the
+Shift count range is a runtime check (`0..7` for `i8`/`u8`); `1 << 32` is
+well-typed as `i32` and traps `R0002` when evaluated, while `1 << 4294967296` is `E0317` because the
 literal does not fit the contextual type. Compound shift assignment `<<=` and
 `>>=` applies the same count check and trap (§05.3). Bitwise and shift
 operations are not supported by the static contract solver; a contract using
@@ -818,7 +869,7 @@ parameter reference reports at its identifier).
 Evaluation follows the runtime operators exactly, with two differences:
 because evaluation is at compile time, an operation that would trap at runtime
 is reported as a compile-time `E0352` diagnostic at the operator token
-(`-`/`~` for unary operations): signed `i32`/`i64` overflow (including
+(`-`/`~` for unary operations): signed `i8`/`i32`/`i64` overflow (including
 `min / -1` and `min % -1`), division/modulo by zero, and out-of-range or
 negative shift counts. Unsigned arithmetic wraps as in §04.6; bitwise and
 shift results use the N-bit pattern rules of §04.20; comparisons/equality use
@@ -854,9 +905,9 @@ format specifier (`{expression:format_spec}`, §02.16).
   * `str`: exact string bytes (length-delimited, including embedded `0x00`
     and UTF-8 bytes); an empty string contributes zero bytes.
   * `bool`: `true` or `false`.
-  * `i32`/`i64`: base-10 signed decimal, optional leading `-` for negative
+  * `i8`/`i32`/`i64`: base-10 signed decimal, optional leading `-` for negative
     values, no `+`, no leading zeros (`0` is `0`), full minimum/maximum range.
-  * `u32`/`u64`: base-10 unsigned decimal, no sign and no leading zeros.
+  * `u8`/`u32`/`u64`: base-10 unsigned decimal, no sign and no leading zeros.
   * `f32`/`f64`: canonical text `nan` (any NaN), `inf`/`-inf`, `-0` for
     negative zero, `0` for positive zero, otherwise C-locale `%.9g` (`f32`) or
     `%.17g` (`f64`) exactly as `print_f32`/`print_f64` (§04.4).
@@ -875,8 +926,8 @@ format specifier (`{expression:format_spec}`, §02.16).
     be the specifier width (`0`/absent means no minimum). The field length is
     `max(width, len(core))`; a longer `core` is never truncated. Padding is
     spaces unless the zero flag applies.
-  * Default alignment is right for numeric values (`i32`/`i64`/`u32`/`u64`/
-    `f32`/`f64`) and left for `str`/`bool`. `<` left-aligns (padding after
+  * Default alignment is right for numeric values (`i8`/`i32`/`i64`/`u8`/`u32`/
+    `u64`/`f32`/`f64`) and left for `str`/`bool`. `<` left-aligns (padding after
     `core`), `>` right-aligns (padding before `core`), and `^` center-aligns
     with `floor(pad/2)` spaces before and `ceil(pad/2)` after `core`.
   * The zero flag is valid only for numeric values and requires a width; it
@@ -926,19 +977,19 @@ format specifier (`{expression:format_spec}`, §02.16).
 * **Result construction and bounds.** The result is the concatenation of the
   literal chunks and formatted placeholder values in source order. The total
   byte length is the sum of those lengths. If at any append step the
-  cumulative length would exceed **65,535 bytes**, or if formatting or
+  cumulative length would exceed **2,147,483,647 bytes**, or if formatting or
   allocation fails, the evaluation traps `R0013`
   (`runtime error[R0013]: allocation failed`) at the interpolation literal's
   `$` source position; the partial result is not observable. On success the
-  result length is `0 .. 65,535` bytes. A valid width (`<= 65535`) makes one
-  formatted placeholder at most 65,535 bytes; combining it with nonempty other
-  parts can still exceed the result bound and trap `R0013`.
+  result length is `0 .. 2,147,483,647` bytes. A valid width (`<= 65535`) makes
+  one formatted placeholder at most 65,535 bytes; combining placeholders and
+  literal chunks yields a longer result up to the runtime string bound.
 * **Allocation behavior.** The language exposes the following deterministic
   costs (unoptimized VM/native/reference execution):
   * A literal-only interpolated string (no placeholder expressions, including
     `$""`) is compiled to a single static string literal: **zero** runtime
-    allocations and **zero** formatting work; its bound `<= 65,535` was
-    checked lexically (`E0107`).
+    allocations and **zero** formatting work; its combined literal chunks are
+    bounded by 65,535 bytes and checked lexically (`E0107`).
   * A placeholder whose expression has type `str` and **no explicit format
     specifier** yields that same immutable `str` view: **zero** runtime
     allocations and no copy.
@@ -1043,27 +1094,66 @@ method_call = "." , identifier , [ type_args ] ,
   literal without an expected slice/array type is `E0344` at `[`.
 * **Slice indexing.** `s[i]` evaluates `s`, then `i` (`i64`), traps `R0010`
   with location at `[` when `i < 0` or `i >= slice_len(s)`, then yields the
-  element. `s[i] = v` (mutable slice local/parameter base) evaluates `base`,
+  element as a place in the backing storage. Reading Copy fields of a struct
+  or enum element (`s[i].x`, nested fields, `s[i].e` through a reference) and
+  forming `&s[i]`/`&mut s[i]` do not move or drop the element; reading a
+  non-Copy element value directly (`Point p = s[i]`) is `E0407` at `[`.
+  `s[i] = v` (mutable slice local/parameter base) evaluates `base`,
   `index`, `value` left-to-right, checks the bounds (`R0010`) before storing,
   and stores `v`. Compound `s[i] += v` evaluates `index` once and `v` once,
   reads the element after the bounds check, applies the scalar operator, and
   stores the result.
-* **Slice range slicing.** `s[lo..hi]` evaluates `s`, `lo`, and `hi`
-  left-to-right, requires `lo`/`hi` of type `i64`, and checks
-  `0 <= lo <= hi <= slice_len(s)`; `lo < 0`, `hi < lo`, or `hi > len` traps
-  `R0010` with location at `[`. The result is a view with the same element
-  type and mutability, data pointer offset by `lo` elements, and length
-  `hi - lo`; it shares the source backing storage (writes through a mutable
-  subview are visible through the source/underlying array). Borrowing a fixed
-  array range `&arr[lo..hi]`/`&mut arr[lo..hi]` evaluates `lo`/`hi`
-  left-to-right after establishing the array borrow and applies the same
-  bounds check against `N`.
+* **Slice element references.** `&s[i]`/`&mut s[i]` evaluate `s`, then the
+  `i64` index, trap `R0010` at `[` unless `0 <= i < slice_len(s)`, and yield a
+  reference to the element in the slice's backing storage. `&mut s[i]`
+  requires a `&mut [T]` base (a shared slice is `E0404`); the borrow is
+  tracked against the slice/root binding under §07.2 (`E0402` on conflicting
+  element/root borrows). A reference to a slice parameter element has external
+  origin (so helpers such as `&T slice_at[T](&[T] s, i64 i) { return &s[i]; }`
+  can return it); one derived from a local slice/vector is local-origin and
+  cannot escape (`E0408`). Writing through a `&mut T` element reference or a
+  field lvalue rooted at a mutable slice element mutates the backing storage
+  and destroys a replaced drop-managed value (§07.1).
+* **Slice range slicing.** `s[lo..hi]` evaluates `s`, then the present
+  `lo`/`hi` (`i64`) left-to-right, and checks `0 <= lo <= hi <= slice_len(s)`
+  with an omitted `lo` defaulting to `0` and an omitted `hi` defaulting to
+  `slice_len(s)` (`s[..]`, `s[lo..]`, `s[..hi]`); `lo < 0`, `hi < lo`, or
+  `hi > len` traps `R0010` with location at `[`. The result is a view with
+  the same element type and mutability, data pointer offset by `lo` elements,
+  and length `hi - lo`; it shares the source backing storage (writes through
+  a mutable subview are visible through the source/underlying array).
+  Borrowing a fixed array range `&arr[lo..hi]`/`&mut arr[lo..hi]` (and open
+  forms) evaluates the present bounds left-to-right after establishing the
+  array borrow and applies the same bounds check against `N`.
 * **Borrowing a fixed array as a slice.** `&arr`/`&mut arr` produce a slice
-  view over the local array's `N` elements without copying; `&arr[lo..hi]`
-  produces the checked subview. The borrow records/conflicts are exactly the
-  reference borrow rules of §07.2; the target array is frozen until the
-  borrow ends (temporary to statement end, or lexical for a slice local
-  initialized by the borrow).
+  view over the local array's `N` elements without copying;
+  `&arr[lo..hi]`/`&mut arr[lo..hi]` (and open forms) produce the checked
+  subview. The borrow records/conflicts are exactly the reference borrow
+  rules of §07.2; the target array is frozen until the borrow ends (temporary
+  to statement end, or lexical for a slice local initialized by the borrow).
+* **Borrowing a `Vec` as a slice.** A `Vec[T]` place `v` — a local `Vec[T]`,
+  a (nested) struct field, a global `Vec[T]` or global field in a
+  single-threaded program, a `&Vec[T]`/`&mut Vec[T]` parameter/local reference,
+  a dereferenced reference to `Vec`, or a function/method result returning
+  `&Vec[T]`/`&mut Vec[T]` — supports `&v[..]`/`&mut v[..]`, producing a slice
+  view over all `v.len` live elements, and `&v[lo..hi]`/`&mut v[lo..hi]` (and
+  the open `lo..`/`..hi`/`..` forms), which evaluate the present bounds
+  left-to-right and check `0 <= lo <= hi <= v.len` (trapping `R0010` at `[` on
+  failure). A temporary `Vec` value (by-value call result) cannot be sliced
+  (`E0405`). The borrow is established against the root place under the
+  reference borrow rules of §07.2, so the vector cannot be mutated, grown,
+  freed, moved, or conflictingly borrowed while the view is live; a slice
+  local initialized from the borrow keeps it lexically alive and a temporary
+  borrow lasts until the enclosing statement/call. Vec slicing requires an
+  explicit `&`/`&mut` (`v[..]` is `E0344` at `[`), `&mut` through a shared
+  `&Vec[T]` is `E0404`, and elements follow the full slice element set of
+  §03.22 (structs, enums, nested collections, and drop-managed values
+  included). The resulting view aliases the vector's backing storage
+  (`{ptr, len}`), so writes and field mutations through a `&mut [T]` view are
+  visible in the vector and vice versa; no allocation or element copy occurs.
+  If the vector is empty (`len == 0`, including a cleared/freed vector), the
+  whole view has length 0 and an unspecified/null pointer, and any non-empty
+  range traps `R0010`.
 * **`slice_len(s)`** returns the dynamic length as `i64` without allocating
   or trapping.
 * **Pointer casts.** Inside `unchecked`, `&x as *T`, `&mut x as *mut T`,
@@ -1085,11 +1175,12 @@ method_call = "." , identifier , [ type_args ] ,
   overflows the signed/pointer range. The result has the type of `p`. Pointer
   arithmetic is `E0368` outside `unchecked`; RHS types other than `i64`, or
   pointer-pointer combinations, are `E0314`.
-* **Trap locations and order.** Slice bounds/range traps carry the `[` source
-  location; null pointer dereference/arithmetic traps carry the `*`/operator
-  location; pointer arithmetic overflow carries the operator location. Slice
-  indexing/range expressions evaluate base then indices before any trap;
-  pointer dereference evaluates the pointer before any trap.
+* **Trap locations and order.** Slice bounds/range/element-reference traps
+  carry the `[` source location; null pointer dereference/arithmetic traps
+  carry the `*`/operator location; pointer arithmetic overflow carries the
+  operator location. Slice indexing/range/reference expressions evaluate base
+  then indices before any trap; pointer dereference evaluates the pointer
+  before any trap.
 
 ### Error-value evaluation (function values and exceptions)
 

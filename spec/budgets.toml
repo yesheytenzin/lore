@@ -200,8 +200,9 @@
 #     `statement`, `block`, and `loop_clause` elsewhere.
 #   - +1 compile diagnostic (`E0357` invalid defer statement) => 72. It covers
 #     defer outside a direct block, control transfer out of a defer body
-#     (`return`/`break`/`continue`/`?`), and referencing non-Copy outer
-#     bindings inside defer; for loop contracts reuse `E0333`/`E0355` and
+#     (`return`/`break`/`continue`/`?`), referencing non-Copy outer
+#     aggregates containing references/arrays, and later moves of an observed
+#     outer binding; for loop contracts reuse `E0333`/`E0355` and
 #     `R0008`/`R0009`. No new builtins, traps, lint warnings, or prelude items;
 #     host bytecode/ABI versions are unchanged (cleanup lowering uses existing
 #     jumps/calls/contract checks). The bootstrap subset continues to exclude
@@ -399,10 +400,26 @@
 #     objects/dynamic dispatch, blanket impls, operator overloading/where
 #     clauses, and unsupported higher-order HKT forms.
 
+# Value-returning channel receive ergonomics slice (channel-receive ergonomics,
+# compiler-frontend, type-system, spec-and-grammar, simplicity-guard):
+#   - +2 builtin functions (`chan_recv_opt`, `chan_try_recv_opt`) => 86
+#     (budget 86). They reuse generic payload inference from `chan[T]`, the
+#     prelude `Option[T]` enum, and existing channel receive/option
+#     construction paths; no new keyword, grammar production, compile
+#     diagnostic, runtime trap, lint warning, opcode, runtime ABI, or prelude
+#     item is added. Adds the accepted feature row
+#     concurrency.chan_recv_opt and one E0372 select diagnostic test.
+
+# Vec/slot dynamic-length slice: +2 builtin functions (`slot_load_len`,
+# `slot_replace_len`) => 90 (budget 90); `slot_ref_len` is a lowering opcode
+# variant selected by the type argument, not a separate source builtin. No new
+# keywords, grammar productions, diagnostics, traps, lint warnings, prelude
+# items, or runtime ABI changes are added; bytecode v9 appends length-aware slot
+# opcodes plus proof-elided `_nc` forms.
 schema = 1
-max_keywords = 51
+max_keywords = 53
 max_grammar_productions = 102
-max_builtin_functions = 82
+max_builtin_functions = 90
 max_compile_diagnostics = 100
 max_runtime_traps = 16
 max_lint_warnings = 8
@@ -412,7 +429,7 @@ max_hello_build_ms = 100
 max_hello_check_ms = 10
 max_native_startup_ms = 50
 max_native_binary_bytes = 1000000
-max_prelude_items = 22
+max_prelude_items = 28
 max_stdlib_check_ms = 100
 max_stdlib_build_ms = 1000
 max_medium_check_ms = 250
@@ -523,3 +540,18 @@ map = 1.25
 #     (ffi.pointer_slice_ref_abi, ffi.string_cstr, ffi.callbacks,
 #     ffi.ownership_alloc), yielding 320 accepted / 4 deferred rows (324 total)
 #     with conformance, C-interop, layout/header, and unit test coverage.
+
+
+# 8-bit integer and bytes-to-text slice update justification
+# (compiler-frontend, type-system, lexicon, diagnostics, runtime, stdlib,
+# native-codegen, spec-and-grammar, simplicity-guard):
+#   - +2 keywords (`i8`, `u8` type names) => 53 (budget 53); `builtin_type`
+#     adds two choices without adding a grammar production (102 unchanged).
+#   - +2 builtin functions (`print_i8`, `print_u8`) => 86 (budget 86);
+#     no new compile diagnostics, runtime traps, lint warnings, or prelude
+#     items. `i8`/`u8` reuse E0314/E0317/E0324 and R0001/R0002; 8-bit
+#     arithmetic uses existing checked bytecode ops plus cast/select helper
+#     opcodes appended to bytecode v9. Layout adds 1/1 i8/u8 scalar entries.
+#   - text::string gains str_from_byte/str_from_bytes/str_from_bytes_vec
+#     implemented in-language with proof-carrying stdlib code; docs/DAG
+#     updated, no new runtime ABI entry points.

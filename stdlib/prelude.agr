@@ -554,3 +554,135 @@ pub Option[E] result_err[T, E](Result[T, E] value) {
         }
     }
 }
+
+// Return true when a borrowed Option is Some without consuming it.
+//
+// Stability: stable.
+// @param value option to inspect
+// @returns true for Some, false for None
+// @example
+// ```agr
+// i32 main() {
+//     Option[i32] v = Option[i32]::Some(1);
+//     print_bool(option_is_some_ref[i32](&v)); print_nl(); // expect: true
+//     return 0;
+// }
+// ```
+pub bool option_is_some_ref[T](&Option[T] value) {
+    match (*value) {
+        Option::Some(_v) => {
+            return true;
+        }
+        Option::None => {
+            return false;
+        }
+    }
+}
+
+// Return true when a borrowed Option is None without consuming it.
+//
+// Stability: stable.
+// @param value option to inspect
+// @returns true for None, false for Some
+// @example
+// ```agr
+// i32 main() {
+//     Option[i32] v = Option[i32]::None;
+//     print_bool(option_is_none_ref[i32](&v)); print_nl(); // expect: true
+//     return 0;
+// }
+// ```
+pub bool option_is_none_ref[T](&Option[T] value) {
+    return !option_is_some_ref[T](value);
+}
+
+// Return the Some payload of a borrowed Copy Option or the default.
+//
+// Stability: stable.
+// @param value option to inspect
+// @param default_value value returned for None
+// @returns the Some payload or default_value
+// @example
+// ```agr
+// i32 main() {
+//     Option[i32] v = Option[i32]::Some(3);
+//     print_i32(option_unwrap_or_ref[i32](&v, 0)); print_nl(); // expect: 3
+//     return 0;
+// }
+// ```
+pub T option_unwrap_or_ref[T: Copy](&Option[T] value, T default_value) {
+    match (*value) {
+        Option::Some(v) => {
+            return v;
+        }
+        Option::None => {
+            return default_value;
+        }
+    }
+}
+
+// Return true when a borrowed Result is Ok without consuming it.
+//
+// Stability: stable.
+// @param value result to inspect
+// @returns true for Ok, false for Err
+// @example
+// ```agr
+// i32 main() {
+//     Result[i32, i32] r = Result[i32, i32]::Ok(1);
+//     print_bool(result_is_ok_ref[i32, i32](&r)); print_nl(); // expect: true
+//     return 0;
+// }
+// ```
+pub bool result_is_ok_ref[T, E](&Result[T, E] value) {
+    match (*value) {
+        Result::Ok(_v) => {
+            return true;
+        }
+        Result::Err(_e) => {
+            return false;
+        }
+    }
+}
+
+// Return true when a borrowed Result is Err without consuming it.
+//
+// Stability: stable.
+// @param value result to inspect
+// @returns true for Err, false for Ok
+// @example
+// ```agr
+// i32 main() {
+//     Result[i32, i32] r = Result[i32, i32]::Err(2);
+//     print_bool(result_is_err_ref[i32, i32](&r)); print_nl(); // expect: true
+//     return 0;
+// }
+// ```
+pub bool result_is_err_ref[T, E](&Result[T, E] value) {
+    return !result_is_ok_ref[T, E](value);
+}
+
+// Return the Ok payload of a borrowed Copy Result or the default.
+//
+// Stability: stable.
+// @param value result to inspect
+// @param default_value value returned for Err
+// @returns the Ok payload or default_value
+// @example
+// ```agr
+// i32 main() {
+//     Result[i32, i32] r = Result[i32, i32]::Ok(4);
+//     print_i32(result_unwrap_or_ref[i32, i32](&r, 0)); print_nl(); // expect: 4
+//     return 0;
+// }
+// ```
+pub T result_unwrap_or_ref[T: Copy, E](&Result[T, E] value, T default_value) {
+    match (*value) {
+        Result::Ok(v) => {
+            return v;
+        }
+        Result::Err(_e) => {
+            return default_value;
+        }
+    }
+}

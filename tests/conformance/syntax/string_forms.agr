@@ -1,0 +1,25 @@
+// test: multi-line and raw string literals
+// expect: one
+// expect: two "quoted" !
+// expect: raw
+// expect: \n \t stays
+// expect: has "quotes" and \ backslash
+// expect: has "# inside
+// expect: true
+// expect: first
+// expect: second
+i32 main() {
+    str a = """one
+two "quoted" \x21""";
+    print_str(a); print_nl();
+    print_str(r"raw"); print_nl();
+    print_str(r"\n \t stays"); print_nl();
+    print_str(r#"has "quotes" and \ backslash"#); print_nl();
+    print_str(r##"has "# inside"##); print_nl();
+    i32 r = 5;
+    print_bool(r == 5); print_nl();
+    str b = r"first
+second";
+    print_str(b); print_nl();
+    return 0;
+}

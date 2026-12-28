@@ -56,7 +56,7 @@ native backend have identical observable semantics.
   `old` is recognized only in `old(ident)` form inside `ensures`.
 * A parameter may be assigned by the body; an `ensures` reference to `p`
   observes the value at return, while `old(p)` observes the value at entry.
-* `result` requires a `bool`, `i32`, `i64`, `u32`, or `u64` return type;
+* `result` requires a `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, or `u64` return type;
   `old(p)` and every contract variable must have one of those scalar types.
   `ensures` on a `void` function may use parameters and `old(p)` but not
   `result`.

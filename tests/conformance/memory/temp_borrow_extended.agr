@@ -1,0 +1,47 @@
+// test: parenthesized and match-result non-Copy temporary borrows clean up in reverse creation order
+// expect: 1~S1 
+// expect: ~S12 
+// expect: ~S3 3
+// expect: 4~S4 
+// expect: 5~S5 
+// expect: 10~S10 
+// expect: 6~B6 ~S6 
+// expect: 17~S9 ~S8 
+struct S { i32 x; str s; }
+drop S {
+    print_str("~S");
+    print_i32(self.x);
+    print_str(" ");
+}
+struct Box { S inner; i32 n; }
+drop Box {
+    print_str("~B");
+    print_i32(self.inner.x);
+    print_str(" ");
+}
+S mk(i32 x) { return S { x: x, s: "a" }; }
+Box mkb(i32 x) { return Box { inner: S { x: x, s: "b" }, n: x + 1 }; }
+i32 rd(&S s) { return s.x; }
+i32 rd32(&i32 x) { return *x; }
+void bump(&mut S s) { s.x = s.x + 10; }
+i32 both(&S a, &S b) { return a.x + b.x; }
+i32 main() {
+    print_i32(rd(&(mk(1))));
+    print_nl();
+    bump(&mut (S { x: 2, s: "c" }));
+    print_nl();
+    i32 v = match (1) { 1 => rd(&mk(3)), _ => 0 };
+    print_i32(v);
+    print_nl();
+    print_i32(rd(&(match (2) { 2 => mk(4), _ => mk(0) })));
+    print_nl();
+    print_i32(rd32(&mk(5).x));
+    print_nl();
+    print_i32(rd32(&(mk(10).x)));
+    print_nl();
+    print_i32(rd32(&mkb(6).inner.x));
+    print_nl();
+    print_i32(both(&mk(8), &mk(9)));
+    print_nl();
+    return 0;
+}

@@ -212,3 +212,36 @@ i32 main() {
 }
 ```
 
+### `void os_exit(i32 code)`
+
+Terminate the process with an exit status immediately.
+
+Stability: stable.
+- `code`: process exit status (0 for success)
+Note: process termination; flushes standard streams
+```agr
+i32 main() {
+    i32 stop = 0;
+    if (stop == 1) {
+        os_exit(1);
+    }
+    return 0;
+}
+```
+
+### `Option[str] os_list_dir(str path)`
+
+List the entries of a directory as newline-terminated names.
+
+Stability: stable.
+- `path`: directory path
+Returns: Some(names) with one name per line, or None on error
+Note: allocates the joined result string
+```agr
+i32 main() {
+    Option[str] names = os_list_dir("/");
+    print_bool(option_is_some[str](names)); print_nl(); // expect: true
+    return 0;
+}
+```
+

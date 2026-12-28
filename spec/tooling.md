@@ -62,10 +62,10 @@ Rules (warning codes registered in §09.6 of `spec/diagnostics.md`):
 |---|---|---|
 | `W0101` | local variable declared and never read/assigned after declaration (names starting `_` exempt) | delete declaration or use it |
 | `W0102` | statement(s) after a statement that always transfers control (`return`/`break`/`continue`/`goto`, labeled terminating statement, terminating block/if/match) in the same block | remove unreachable statements (structured fix) |
-| `W0103` | expression statement whose value type is `Option` or `Result` (ignored fallible value) | inspect/match and handle explicitly |
+| `W0103` | expression statement whose value type is `Option` or `Result` (ignored fallible value), excluding discarded `vec_pop` | inspect/match and handle explicitly |
 | `W0104` | cast `x as T` where operand already has type `T` | remove the cast (structured fix replacing the cast with its operand text) |
 | `W0105` | local or match binding shadows a variable declared in an outer scope | rename one (no auto-fix) |
-| `W0106` | empty block `{}` as a statement/body (excluding an empty function body) | remove or fill the block |
+| `W0106` | empty block `{}` as a statement/body (excluding an empty function body and empty match arms) | remove or fill the block |
 | `W0199` | malformed/unknown lint suppression: unknown code, bad syntax, or missing reason after `:` | correct the suppression comment |
 
 * Suppression comments are line comments of the form
@@ -126,6 +126,13 @@ self-describing `.agr` tests and doc examples.
   error 2). `--docs` instead collects fenced `agr` blocks from `docs/` and
   `README.md` as synthetic tests (non-main illustrative fragments become
   `no_run` and report skipped).
+* A file under a package's `tests/` directory resolves imports first beside
+  it, then from the package root and the package's `src/` directory, before
+  the stdlib/dependency roots; thus tests can import their package modules.
+* `@test` attaches to a top-level zero-parameter `void` function. For a file
+  containing `@test` functions and no `main`, the test runner generates a
+  temporary `main` in the same directory that calls every test function in
+  declaration order; a trapped assertion or runtime failure fails the test.
 * Each test file is compiled in place, so it may import the modules beside it,
   and runs in an isolated temporary directory. Doc examples are written there
   as `test.agr`. Tests use the `// expect`,
@@ -305,7 +312,9 @@ normal frontend, lowering, verified optimizer pipeline, and final `bc_verify`
 with internal `E0000`), then writes one deterministic JSON value plus newline
 to stdout instead of C/IR/header output and without invoking `cc`, a toolchain,
 or creating a temporary executable. It cannot combine with `-o` or `--json`,
-and `--emit proof` is accepted.
+and `--emit proof` is accepted. Mainless library modules (§06.5) are supported:
+the certificate reports `module.main_index` as `4294967295` (`UINT32_MAX`) and
+`--check-proof` validates the mainless module without requiring an entry point.
 
 **CFG/SSA dump (`--emit=cfg`):** runs the same verified pipeline, then prints
 the deterministic textual CFG/SSA view of §12.2 to stdout, verifying each
@@ -320,6 +329,7 @@ optimized CFG/SSA after SSA constant propagation/dead-store elimination).
   "compiler_version":"<version>","ir_version":9,"ir_sha256":"<hex>",
   "module":{"functions":N,"main_index":M},
   "optimization":{"opt_level":N,"check_elision":bool},"verified":true,...}`.
+  For a mainless library build `M` is `4294967295` (`UINT32_MAX`).
   `ir_sha256` is the lowercase SHA-256 of the canonical encoded optimized
   module (`bc_encode`), making the certificate content-addressed and
   reproducible across runs, caches, and working directories.
@@ -346,7 +356,9 @@ optimized CFG/SSA after SSA constant propagation/dead-store elimination).
 Non-package `aegir build`/`aegir run --release` invocations (an `.agr` input
 with no `lang.toml`) use a content-addressed native **object** cache when
 `--emit` is unset and `--no-cache` is not given. Package builds continue to
-use the executable cache in §15.4 of `spec/packages.md`.
+use the executable cache in §15.4 of `spec/packages.md`. Mainless library
+builds (§06.5) bypass both caches and produce a relocatable object/`--emit`
+artifact instead of an executable.
 
 * **Key:** SHA-256 hex of a domain-separated, length-prefixed record covering:
   the canonical encoded optimized module (`bc_encode`, including line/column

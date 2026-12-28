@@ -22,7 +22,10 @@ module:
 3. **Small-function inlining:** up to three module rounds. Direct `BC_CALL`
    sites to non-extern, non-recursive callees with at most 64 instructions and
    32 locals are inlined when the caller stays within 4096 instructions and 512
-   locals. Locals are appended and remapped; jumps are patched; callee returns
+   locals. Callees containing exception operations or scope/select delimiters
+   stay out of line so exception trace frames and lexical runtime state remain
+   per-function; slot/field/box/string-ownership/closure operations inline
+   normally. Locals are appended and remapped; jumps are patched; callee returns
    become jumps to the continuation. `--trap-frames` builds disable inlining so
    trap reports retain exact function frames (VM/reference parity). The module
    is verified before and after every round.
@@ -38,8 +41,10 @@ module:
    lowers to a field load; `load; pop` is deleted; and `field_set_local`
    lowers to a field store. Counts are recorded in `scalar_replaced`.
 5. **Verified module rounds (at most 8):** each pass runs over every defined
-   function (skipping exception-capable functions) and the whole module is
-   verified before and after the pass. A verification failure returns false
+   function (skipping only functions containing typed-exception operations:
+   `throw`/`exc_check`/`exc_take`; slot/field references, reservations, box
+   checks, string retain/release, closures, scopes, and selects are optimized
+   normally) and the whole module is verified before and after the pass. A verification failure returns false
    with an error naming the phase, pass, and function; the driver (and package
    artifact builder) aborts with `E0000` and emits no artifact.
    * **Peephole** (`pass_peephole`): constant folding (with overflow- and
@@ -132,8 +137,8 @@ bytecode and consumed by the optimizer and `aegir build --emit=cfg`:
   fallthrough/jump/branch edges, inverse sorted predecessor lists, reachability
   flags, reverse-postorder indices, immediate dominators, and natural loops
   (dominator header, latches, predecessor-closed body, loop depth/header flags).
-* `IrSsa` versions scalar Copy locals (`bool`/`i32`/`i64`/`u32`/`u64`/`f32`/
-  `f64`/`str`) not escaped by `make_ref`: entry versions, dominance-frontier
+* `IrSsa` versions scalar Copy locals (`bool`/`i8`/`i32`/`i64`/`u8`/`u32`/
+  `u64`/`f32`/`f64`/`str`) not escaped by `make_ref`: entry versions, dominance-frontier
   phi nodes with incoming versions aligned to reachable predecessors in sorted
   predecessor order, store definitions, load uses, per-block entry/exit
   versions, version use counts (instruction + phi incoming), and direct
@@ -159,7 +164,10 @@ bytecode and consumed by the optimizer and `aegir build --emit=cfg`:
 ## Range/flow analysis (`src/ir/analyze.c`)
 
 `bc_analyze_checks(mod, fn, &flags, &err)` computes per-instruction proof bits
-for one function:
+for one function. Functions containing typed-exception operations
+(`throw`/`exc_check`/`exc_take`) keep all checks; all other bytecode-v9
+operations (including slot references, field references, reservations, box
+checks, string retain/release, closures, scopes, and selects) are analyzed:
 
 * **Domain:** signed/unsigned integer intervals for local slots and stack
   values; comparisons carry a refinement fact (`op`, operand intervals, and
@@ -327,9 +335,28 @@ compiled by the host C compiler. Recent lowering improvements:
 * **Typed slot wrappers and branch-sentinels:** scalar `slot_load`/`slot_store`
   accesses use typed `ag_slot_*` wrappers with distinct NULL (`R0000`) and
   bounds (`R0010`) trap paths; `slot_get_opt` selects a static empty-buffer
-  sentinel branchlessly so read-loop field loads hoist. (A sentinel rewrite for
+  sentinel branchlessly so read-loop field loads hoist, and `vec_get_or`/
+  `vec_at_copy` provide Option-free safe Copy reads over the same checks.
+  Generated C/LLVM lower `assert` to an inline trap branch (no per-assert
+  runtime call). (A sentinel rewrite for
   `slot_load`/`slot_store` was profiled and reverted because it regressed
   collection scans.)
+* **Dynamic slot-length proofs and hot-path checks:** `slot_load_len`,
+  `slot_ref_len` and `slot_replace_len` bound against an explicit `len` (with
+  the stdlib `Vec` invariant `0 <= len <= capacity`) and replace paired manual
+  `index >= len` guards plus capacity checks in `vec_get`, `vec_get_or`,
+  `vec_at`, `vec_at_copy`, `vec_set` and `vec_replace`. The range analysis
+  also tracks path-sensitive relation facts (`x < y`, `x >= y`, ...) between
+  non-escaped integer locals, invalidated on stores and intersected at joins
+  (single-predecessor targets replace stale facts so loop bodies recover them
+  after widening). A guard `if (index >= len) ...` therefore proves `index <
+  len` on the fallthrough path; with a nonnegative index interval the
+  optimizer rewrites the length opcode to `*_len_nc`, which skips only the
+  length comparison while retaining the NULL-handle trap. `--no-check-elision`
+  leaves every check in place, and the verifier re-runs the analysis for each
+  `*_len_nc` opcode. `Vec.get`/`vec_get_or` use local guards instead of
+  constructing and matching an `Option` through `slot_get_opt` (the C backend
+  also folds the remaining `Option` construction/match in hot `at` wrappers).
 * **Runtime allocator fast path:** `librt` counters are C11 atomics; when no
   allocator hooks are installed, `rt_alloc`/`rt_free`/zeroed tracked allocation
   bypass the runtime mutex (hook installation switches to the mutex-serialized
@@ -360,7 +387,7 @@ compiled by the host C compiler. Recent lowering improvements:
   and `-O2` under `tests/golden/cfg/`, `aggregate_array_access.agr` for fused
   struct-array element access, and the existing hello and `-O0` arithmetic
   snapshots. Optimizer conformance fixtures include `divmod_ranges.agr`,
-  `array_field_access.agr`, and `trap_loop_overflow.agr`.
+  `array_field_access.agr`, `vec_slot_ref.agr`, and `trap_loop_overflow.agr`.
 * `tests/optimizer/run-optimizer-tests.sh` (`make optimizer-test`) runs every
   `tests/conformance/optimizer/*.agr` fixture through VM, reference
   interpreter, native `-O0`, `-O2`, `-O2 --no-check-elision`, and
@@ -370,6 +397,12 @@ compiled by the host C compiler. Recent lowering improvements:
   `-v`/`-v --json` optimizer statistics and `--emit=proof` certificates.
 * The full conformance and 10-seed property suites cover trap behavior and
   randomized programs across all three engines.
+* Exception frame tracking is per throwing-capable function in the C, LLVM,
+  and direct native backends; `tests/conformance/errors/throw_frame_scope.agr`
+  plus the C/LLVM emitted-code assertions in `tests/tools/run_tool_tests.sh`
+  check that a non-throwing helper in a module with `throw` emits no frame
+  enter/location updates while throwing functions and their transitive callers
+  do.
 * `make bench` enforces transitional regression ceilings and compile budgets;
   `make bench-strict` enforces the C `-O2` and Rust `-O` production runtime
   targets.
@@ -389,11 +422,23 @@ reference, escaping-aggregate, and array storage stays outside SSA. Still
 deferred: general alias analysis, SROA for nested/aggregate-field structs,
 auto-vectorization, broader cross-block check-elision proofs, ownership-lowering
 IR, and cross-function inlining beyond the small-function threshold. Slot
-bounds proofs remain limited to fixed arrays; runtime slot buffers stay
-capacity-checked. The optional direct verified-bytecode→LLVM IR tier
+bounds proofs cover fixed arrays plus in-function dynamic local-length guards;
+bounds against repeated struct-field `Vec.len` loads across separate
+expressions, signed arithmetic overflow checks on field-derived lengths, and
+the VM's tagged 32-byte slot representation for compact `u8`/`i8` elements
+remain runtime overhead. The optional direct verified-bytecode→LLVM IR tier
 (`--emit=llvm`/`--backend=llvm`), cross-package/module package LTO, and opt-in
 PGO flags are implemented with deterministic cache behavior as documented in
 [`backend-tiering.md`](backend-tiering.md); LLVM is still not part of the
 default build path, and direct x86-64/ARM64 machine-code emission is
 accepted via `--backend=native` (consuming the same verified optimized
 bytecode).
+
+
+## 8-bit integer safety
+
+Functions containing the 8-bit helper opcodes (`push_i8`/`push_u8`,
+`chk_shift8`, `i8_mod`) or checked narrowing casts (`cast` with the checked
+flag) are conservatively left out of optimizer rewrites: they keep their
+runtime range/trap checks and use the same verified bytecode pipeline. This
+is a temporary optimization limitation, not a semantic restriction.

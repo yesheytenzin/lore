@@ -311,8 +311,10 @@ static bool builtin_type_from_token(TokenKind kind, TypeKind *out) {
     switch (kind) {
     case TK_KW_VOID: *out = TY_VOID; return true;
     case TK_KW_BOOL: *out = TY_BOOL; return true;
+    case TK_KW_I8: *out = TY_I8; return true;
     case TK_KW_I32: *out = TY_I32; return true;
     case TK_KW_I64: *out = TY_I64; return true;
+    case TK_KW_U8: *out = TY_U8; return true;
     case TK_KW_U32: *out = TY_U32; return true;
     case TK_KW_U64: *out = TY_U64; return true;
     case TK_KW_F32: *out = TY_F32; return true;
@@ -403,14 +405,18 @@ static bool parse_type_args(Parser *p, TypeRef **out_args, size_t *out_n,
                 return false;
             }
             typerefvec_push(p, &args, tr);
-            if (peek(p)->kind == TK_COMMA) {
-                advance(p);
-                continue;
-            }
             if (peek(p)->kind == TK_RBRACKET) {
                 break;
             }
+            if (peek(p)->kind == TK_COMMA) {
+                advance(p);
+                if (peek(p)->kind == TK_RBRACKET) {
+                    break;
+                }
+                continue;
+            }
             return fail(p, E0202, peek(p)->span.offset, "expected ',' or ']'");
+
         }
     }
     if (peek(p)->kind != TK_RBRACKET) {
@@ -456,10 +462,9 @@ static bool parse_type_at(Parser *p, TypeRef *out, size_t depth) {
             if (!parse_type_at(p, &elem, depth + 1)) {
                 return false;
             }
-            if (elem.is_ref || elem.is_ptr || elem.is_array ||
-                elem.ntype_args > 0) {
+            if (elem.is_ref || elem.is_slice) {
                 return fail(p, E0343, elem.span.offset,
-                            "slice element type must be a Copy scalar");
+                            "slice element type cannot be a reference or slice");
             }
             if (peek(p)->kind != TK_RBRACKET) {
                 return fail(p, E0202, peek(p)->span.offset, "expected ']'");
@@ -474,6 +479,17 @@ static bool parse_type_at(Parser *p, TypeRef *out, size_t depth) {
             tr.name = elem.name;
             tr.builtin = elem.builtin;
             tr.base_span = elem.base_span;
+            tr.type_args = elem.type_args;
+            tr.ntype_args = elem.ntype_args;
+            tr.is_projection = elem.is_projection;
+            tr.projection = elem.projection;
+            tr.projection_offset = elem.projection_offset;
+            {
+                TypeRef *copy = (TypeRef *)arena_alloc(p->arena,
+                                                       sizeof(TypeRef));
+                *copy = elem;
+                tr.slice_elem = copy;
+            }
             *out = tr;
             return true;
         }
@@ -494,12 +510,15 @@ static bool parse_type_at(Parser *p, TypeRef *out, size_t depth) {
                     return false;
                 }
                 typerefvec_push(p, &fn_params, pt);
-                if (peek(p)->kind == TK_COMMA) {
-                    advance(p);
-                    continue;
-                }
                 if (peek(p)->kind == TK_RPAREN) {
                     break;
+                }
+                if (peek(p)->kind == TK_COMMA) {
+                    advance(p);
+                    if (peek(p)->kind == TK_RPAREN) {
+                        break;
+                    }
+                    continue;
                 }
                 return fail(p, E0202, peek(p)->span.offset,
                             "expected ',' or ')'");
@@ -667,15 +686,19 @@ static bool parse_argument_list(Parser *p, size_t inner_depth,
             }
             ptrvec_push(p, &args, arg);
             after = peek(p);
-            if (after->kind == TK_COMMA) {
-                advance(p);
-                continue;
-            }
             if (after->kind == TK_RPAREN) {
                 break;
             }
+            if (peek(p)->kind == TK_COMMA) {
+                advance(p);
+                if (peek(p)->kind == TK_RPAREN) {
+                    break;
+                }
+                continue;
+            }
             fail(p, E0202, after->span.offset, "expected ',' or ')'");
-            return false;
+                return false;
+
         }
     }
     rp = peek(p);
@@ -841,6 +864,9 @@ static Expr *parse_primary(Parser *p, size_t depth) {
             fail(p, E0205, lb->span.offset, "expression nesting limit exceeded");
             return NULL;
         }
+        bool repeat = false;
+        uint64_t repeat_count = 0;
+        size_t repeat_count_offset = 0;
         if (peek(p)->kind != TK_RBRACKET) {
             while (true) {
                 Expr *item = parse_expression(p, depth + 1);
@@ -848,8 +874,30 @@ static Expr *parse_primary(Parser *p, size_t depth) {
                     return NULL;
                 }
                 ptrvec_push(p, &items, item);
+                if (peek(p)->kind == TK_SEMI) {
+                    const Token *cnt;
+                    if (items.len != 1u) {
+                        fail(p, E0202, peek(p)->span.offset,
+                             "array repeat takes one value");
+                        return NULL;
+                    }
+                    advance(p);
+                    cnt = peek(p);
+                    if (cnt->kind != TK_INT) {
+                        fail(p, E0202, cnt->span.offset,
+                             "array repeat count must be an integer literal");
+                        return NULL;
+                    }
+                    advance(p);
+                    repeat = true;
+                    repeat_count = cnt->int_value;
+                    repeat_count_offset = cnt->span.offset;
+                }
                 if (peek(p)->kind == TK_COMMA) {
                     advance(p);
+                    if (peek(p)->kind == TK_RBRACKET) {
+                        break;
+                    }
                     continue;
                 }
                 if (peek(p)->kind == TK_RBRACKET) {
@@ -871,6 +919,9 @@ static Expr *parse_primary(Parser *p, size_t depth) {
         e->u.array_lit.items = (Expr **)items.items;
         e->u.array_lit.count = items.len;
         e->u.array_lit.lbracket_offset = lb->span.offset;
+        e->u.array_lit.repeat = repeat;
+        e->u.array_lit.repeat_count = repeat_count;
+        e->u.array_lit.repeat_count_offset = repeat_count_offset;
         return e;
     }
     case TK_INT:
@@ -1066,15 +1117,19 @@ static Expr *parse_primary(Parser *p, size_t depth) {
                     }
                     fieldvec_push(p, &fields, fi);
                     after = peek(p);
-                    if (after->kind == TK_COMMA) {
-                        advance(p);
-                        continue;
-                    }
                     if (after->kind == TK_RBRACE) {
                         break;
                     }
+                    if (peek(p)->kind == TK_COMMA) {
+                        advance(p);
+                        if (peek(p)->kind == TK_RBRACE) {
+                            break;
+                        }
+                        continue;
+                    }
                     fail(p, E0202, after->span.offset, "expected ',' or '}'");
-                    return NULL;
+                        return NULL;
+
                 }
             }
             {
@@ -1184,15 +1239,19 @@ static Expr *parse_primary(Parser *p, size_t depth) {
                 param.is_fn_param = false;
                 param.fn_target = NULL;
                 params_buf[nparams++] = param;
-                if (peek(p)->kind == TK_COMMA) {
-                    advance(p);
-                    continue;
-                }
                 if (peek(p)->kind == TK_RPAREN) {
                     break;
                 }
+                if (peek(p)->kind == TK_COMMA) {
+                    advance(p);
+                    if (peek(p)->kind == TK_RPAREN) {
+                        break;
+                    }
+                    continue;
+                }
                 fail(p, E0202, peek(p)->span.offset, "expected ',' or ')'");
-                return NULL;
+                    return NULL;
+
             }
         }
         if (peek(p)->kind != TK_RPAREN) {
@@ -1370,21 +1429,26 @@ static Expr *parse_postfix(Parser *p, size_t depth) {
                      "expression nesting limit exceeded");
                 return NULL;
             }
-            idx_expr = parse_expression(p, depth + 1);
-            if (idx_expr == NULL) {
-                return NULL;
+            idx_expr = NULL;
+            if (peek(p)->kind != TK_DOTDOT) {
+                idx_expr = parse_expression(p, depth + 1);
+                if (idx_expr == NULL) {
+                    return NULL;
+                }
             }
             if (peek(p)->kind == TK_DOTDOT) {
                 const Token *dd = advance(p);
-                Expr *hi_expr;
-                if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
-                    fail(p, E0205, dd->span.offset,
-                         "expression nesting limit exceeded");
-                    return NULL;
-                }
-                hi_expr = parse_expression(p, depth + 1);
-                if (hi_expr == NULL) {
-                    return NULL;
+                Expr *hi_expr = NULL;
+                if (peek(p)->kind != TK_RBRACKET) {
+                    if (depth + 1 > AEGIR_MAX_EXPR_DEPTH) {
+                        fail(p, E0205, dd->span.offset,
+                             "expression nesting limit exceeded");
+                        return NULL;
+                    }
+                    hi_expr = parse_expression(p, depth + 1);
+                    if (hi_expr == NULL) {
+                        return NULL;
+                    }
                 }
                 rb = peek(p);
                 if (rb->kind != TK_RBRACKET) {
@@ -2112,14 +2176,30 @@ static Stmt *parse_goto(Parser *p) {
     return s;
 }
 
+static bool expr_is_syntax_lvalue(const Expr *e);
+
+static bool expr_is_lvalue_base(const Expr *e) {
+    while (e != NULL && e->kind == EX_GROUP) {
+        e = e->u.group.inner;
+    }
+    if (e == NULL) {
+        return false;
+    }
+    if (e->kind == EX_BORROW || e->kind == EX_CALL ||
+        e->kind == EX_METHOD_CALL) {
+        return true;
+    }
+    return expr_is_syntax_lvalue(e);
+}
+
 static bool expr_is_syntax_lvalue(const Expr *e) {
     switch (e->kind) {
     case EX_VAR:
         return true;
     case EX_FIELD:
-        return expr_is_syntax_lvalue(e->u.field.base);
+        return expr_is_lvalue_base(e->u.field.base);
     case EX_INDEX:
-        return expr_is_syntax_lvalue(e->u.index.base);
+        return expr_is_lvalue_base(e->u.index.base);
     case EX_UNARY:
         return e->u.unary.op == UNARY_DEREF && e->u.unary.operand != NULL;
     default:
@@ -2196,6 +2276,100 @@ static Stmt *parse_expr_or_assign(Parser *p) {
     return s;
 }
 
+static bool parse_int_bound(Parser *p, bool *neg, uint64_t *mag,
+                            size_t *offset) {
+    const Token *t = peek(p);
+    if (t->kind == TK_MINUS) {
+        const Token *num;
+        advance(p);
+        num = peek(p);
+        if (num->kind != TK_INT) {
+            return fail(p, E0202, num->span.offset,
+                        "expected integer literal pattern");
+        }
+        *neg = true;
+        *mag = num->int_value;
+        *offset = t->span.offset;
+        advance(p);
+        return true;
+    }
+    if (t->kind != TK_INT) {
+        return fail(p, E0202, t->span.offset,
+                    "expected integer literal pattern");
+    }
+    *neg = false;
+    *mag = t->int_value;
+    *offset = t->span.offset;
+    advance(p);
+    return true;
+}
+
+static bool parse_int_pattern_term(Parser *p, IntPattern *ip) {
+    const Token *t = peek(p);
+    memset(ip, 0, sizeof(*ip));
+    ip->offset = t->span.offset;
+    if (t->kind == TK_IDENT) {
+        ip->is_const = true;
+        ip->const_name = ident_from_token(p, t);
+        advance(p);
+    } else if (!parse_int_bound(p, &ip->lo_neg, &ip->lo_mag, &ip->offset)) {
+        return false;
+    }
+    if (peek(p)->kind == TK_DOTDOT) {
+        if (ip->is_const) {
+            return fail(p, E0202, peek(p)->span.offset,
+                        "range pattern cannot start at a constant");
+        }
+        advance(p);
+        if (peek(p)->kind == TK_ASSIGN) {
+            ip->hi_inclusive = true;
+            advance(p);
+        }
+        ip->has_hi = true;
+        if (!parse_int_bound(p, &ip->hi_neg, &ip->hi_mag,
+                             &ip->offset)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool parse_int_pattern_alts(Parser *p, MatchArm *arm) {
+    IntPattern *alts = NULL;
+    size_t n = 0;
+    size_t cap = 0;
+    for (;;) {
+        IntPattern ip;
+        if (!parse_int_pattern_term(p, &ip)) {
+            return false;
+        }
+        if (n == cap) {
+            size_t new_cap = cap == 0 ? 4 : cap * 2;
+            IntPattern *fresh = (IntPattern *)arena_alloc(
+                p->arena, new_cap * sizeof(IntPattern));
+            if (n > 0) {
+                memcpy(fresh, alts, n * sizeof(IntPattern));
+            }
+            alts = fresh;
+            cap = new_cap;
+        }
+        alts[n++] = ip;
+        if (peek(p)->kind == TK_PIPE) {
+            advance(p);
+            continue;
+        }
+        break;
+    }
+    arm->pat_kind = PAT_INT;
+    arm->pattern_span.offset = alts[0].offset;
+    arm->pattern_span.len = 1;
+    arm->int_pats = alts;
+    arm->nint_pats = n;
+    arm->int_neg = alts[0].lo_neg;
+    arm->int_mag = alts[0].lo_mag;
+    return true;
+}
+
 static bool parse_match_pattern(Parser *p, MatchArm *arm) {
     const Token *t = peek(p);
     memset(arm, 0, sizeof(*arm));
@@ -2206,6 +2380,9 @@ static bool parse_match_pattern(Parser *p, MatchArm *arm) {
             arm->pattern_span = t->span;
             advance(p);
             return true;
+        }
+        if (peek_at(p, 1)->kind != TK_COLONCOLON) {
+            return parse_int_pattern_alts(p, arm);
         }
         arm->pat_kind = PAT_ENUM;
         arm->pattern_span = t->span;
@@ -2243,15 +2420,19 @@ static bool parse_match_pattern(Parser *p, MatchArm *arm) {
                 id_store = (Ident *)arena_alloc(p->arena, sizeof(Ident));
                 *id_store = ident_from_token(p, bt);
                 ptrvec_push(p, &bind_idents, id_store);
-                if (peek(p)->kind == TK_COMMA) {
-                    advance(p);
-                    continue;
-                }
                 if (peek(p)->kind == TK_RPAREN) {
                     break;
                 }
+                if (peek(p)->kind == TK_COMMA) {
+                    advance(p);
+                    if (peek(p)->kind == TK_RPAREN) {
+                        break;
+                    }
+                    continue;
+                }
                 fail(p, E0202, peek(p)->span.offset, "expected ',' or ')'");
-                return false;
+                    return false;
+
             }
             rp = advance(p);
             arm->rparen_offset = rp->span.offset;
@@ -2274,29 +2455,8 @@ static bool parse_match_pattern(Parser *p, MatchArm *arm) {
         advance(p);
         return true;
     }
-    if (t->kind == TK_INT) {
-        arm->pat_kind = PAT_INT;
-        arm->pattern_span = t->span;
-        arm->int_neg = false;
-        arm->int_mag = t->int_value;
-        advance(p);
-        return true;
-    }
-    if (t->kind == TK_MINUS) {
-        const Token *num;
-        advance(p);
-        num = peek(p);
-        if (num->kind != TK_INT) {
-            fail(p, E0202, num->span.offset,
-                 "expected integer literal pattern");
-            return false;
-        }
-        arm->pat_kind = PAT_INT;
-        arm->pattern_span = t->span;
-        arm->int_neg = true;
-        arm->int_mag = num->int_value;
-        advance(p);
-        return true;
+    if (t->kind == TK_INT || t->kind == TK_MINUS) {
+        return parse_int_pattern_alts(p, arm);
     }
     fail(p, E0201, t->span.offset, "expected match arm");
     return false;
@@ -2418,9 +2578,7 @@ static Expr *parse_match_expr(Parser *p, size_t depth) {
             if (peek(p)->kind == TK_COMMA) {
                 advance(p);
                 if (peek(p)->kind == TK_RBRACE) {
-                    fail(p, E0202, peek(p)->span.offset,
-                         "expected match arm");
-                    return NULL;
+                    break;
                 }
                 continue;
             }
@@ -2560,6 +2718,9 @@ static bool parse_generic_param_decl(Parser *p, GenericParamDecl **out_params,
                 advance(p);
                 if (peek(p)->kind == TK_COMMA) {
                     advance(p);
+                    if (peek(p)->kind == TK_RBRACKET) {
+                        break;
+                    }
                     continue;
                 }
                 if (peek(p)->kind == TK_RBRACKET) {
@@ -2581,6 +2742,9 @@ static bool parse_generic_param_decl(Parser *p, GenericParamDecl **out_params,
         params[n++] = gp;
         if (peek(p)->kind == TK_COMMA) {
             advance(p);
+            if (peek(p)->kind == TK_RBRACKET) {
+                break;
+            }
             continue;
         }
         if (peek(p)->kind == TK_RBRACKET) {
@@ -3046,15 +3210,19 @@ static FunctionDecl *parse_function(Parser *p) {
             }
             params_buf[nparams++] = param;
             t = peek(p);
-            if (t->kind == TK_COMMA) {
-                advance(p);
-                continue;
-            }
             if (t->kind == TK_RPAREN) {
                 break;
             }
+            if (peek(p)->kind == TK_COMMA) {
+                advance(p);
+                if (peek(p)->kind == TK_RPAREN) {
+                    break;
+                }
+                continue;
+            }
             fail(p, E0202, t->span.offset, "expected ',' or ')'");
-            return NULL;
+                return NULL;
+
         }
     }
     if (!expect_kind(p, TK_RPAREN, "expected ')'", NULL)) {
@@ -3197,15 +3365,19 @@ static FunctionDecl *parse_extern(Parser *p) {
             }
             params_buf[nparams++] = param;
             t = peek(p);
-            if (t->kind == TK_COMMA) {
-                advance(p);
-                continue;
-            }
             if (t->kind == TK_RPAREN) {
                 break;
             }
+            if (peek(p)->kind == TK_COMMA) {
+                advance(p);
+                if (peek(p)->kind == TK_RPAREN) {
+                    break;
+                }
+                continue;
+            }
             fail(p, E0202, t->span.offset, "expected ',' or ')'");
-            return NULL;
+                return NULL;
+
         }
     }
     if (!expect_kind(p, TK_RPAREN, "expected ')'", NULL)) {
@@ -3572,15 +3744,19 @@ static EnumDecl *parse_enum(Parser *p) {
                     return NULL;
                 }
                 typerefvec_push(p, &payload, tr);
-                if (peek(p)->kind == TK_COMMA) {
-                    advance(p);
-                    continue;
-                }
                 if (peek(p)->kind == TK_RPAREN) {
                     break;
                 }
+                if (peek(p)->kind == TK_COMMA) {
+                    advance(p);
+                    if (peek(p)->kind == TK_RPAREN) {
+                        break;
+                    }
+                    continue;
+                }
                 fail(p, E0202, peek(p)->span.offset, "expected ',' or ')'");
-                return NULL;
+                    return NULL;
+
             }
             advance(p); /* ) */
             vd.npayload = payload.len;
@@ -3595,9 +3771,7 @@ static EnumDecl *parse_enum(Parser *p) {
         if (peek(p)->kind == TK_COMMA) {
             advance(p);
             if (peek(p)->kind == TK_RBRACE) {
-                fail(p, E0202, peek(p)->span.offset,
-                     "expected variant name");
-                return NULL;
+                break;
             }
             continue;
         }
@@ -4204,6 +4378,56 @@ bool parse_program_into(const SourceFile *src, const TokenList *tokens,
                 gd->is_pub = is_pub;
                 program_push_global(&p, prog, gd);
                 program_push_item(&p, prog, TOP_GLOBAL, gd);
+                continue;
+            }
+            if (an->span.len == 4u &&
+                memcmp(p.src->data + (an->span.offset - p.base),
+                       "copy", 4) == 0) {
+                if (peek(&p)->kind != TK_KW_STRUCT) {
+                    fail(&p, E0351, at->span.offset,
+                         "@copy applies only to struct declarations");
+                    return false;
+                }
+                sd = parse_struct(&p);
+                if (sd == NULL) {
+                    return false;
+                }
+                sd->is_copy = true;
+                sd->is_pub = is_pub;
+                if (sd->ntype_params > 0) {
+                    fail(&p, E0351, at->span.offset,
+                         "@copy structs cannot be generic");
+                    return false;
+                }
+                sd->type_id = program_add_type(&p, prog, TY_STRUCT, sd, NULL);
+                program_push_struct(&p, prog, sd);
+                program_push_item(&p, prog, TOP_STRUCT, sd);
+                continue;
+            }
+            if (an->span.len == 4u &&
+                memcmp(p.src->data + (an->span.offset - p.base),
+                       "test", 4) == 0) {
+                FunctionDecl *fn;
+                t = peek(&p);
+                if (!is_type_start_token(t)) {
+                    fail(&p, E0351, at->span.offset,
+                         "@test applies only to function declarations");
+                    return false;
+                }
+                fn = parse_function(&p);
+                if (fn == NULL) {
+                    return false;
+                }
+                fn->is_test = true;
+                fn->test_attr_offset = at->span.offset;
+                fn->is_pub = is_pub;
+                if (fn->is_prototype) {
+                    program_push_proto(&p, prog, fn);
+                    program_push_item(&p, prog, TOP_PROTOTYPE, fn);
+                } else {
+                    program_push(&p, prog, fn);
+                    program_push_item(&p, prog, TOP_FUNCTION, fn);
+                }
                 continue;
             }
             if (!(an->span.len == 4u &&

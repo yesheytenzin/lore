@@ -1,0 +1,46 @@
+// test: enum constructors and generic calls infer omitted type arguments
+// expect: 7
+// expect: 5
+// expect: 3
+// expect: hi 12
+// expect: 2
+import collections::vec;
+
+enum Box[T] {
+    Empty,
+    Full(T),
+}
+enum Pair[A, B] {
+    Pair(A, B),
+}
+
+T identity[T](T x) {
+    return x;
+}
+
+Box[T] box_of[T](T x) {
+    return Box::Full(x);
+}
+
+i32 main() {
+    Box[i64] b = box_of(7);
+    match (b) {
+    Box::Full(x) => { print_i64(x); print_nl(); }
+    Box::Empty => { print_i64(0); print_nl(); }
+    }
+    i64 five = identity(5);
+    print_i64(five); print_nl();
+    i32 three = identity(3);
+    print_i32(three); print_nl();
+    Pair[str, i64] p = Pair::Pair("hi", 12);
+    match (p) {
+    Pair::Pair(s, v) => {
+        print_str(s); print_str(" "); print_i64(v); print_nl();
+    }
+    }
+    Vec[i32] v = vec_new();
+    vec_push(&mut v, 4);
+    vec_push(&mut v, 6);
+    print_i64(vec_len(&v)); print_nl();
+    return 0;
+}

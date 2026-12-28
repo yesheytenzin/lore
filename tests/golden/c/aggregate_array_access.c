@@ -28,22 +28,24 @@ typedef struct ag_fn { void (*invoke)(void *env, const void *const *args, void *
 _Static_assert(sizeof(ag_fn) == 16u, "ag_fn layout");
 _Static_assert(AEGIR_RT_ABI_VERSION == 7u, "runtime ABI");
 typedef struct ag_slot_bool { bool v; } ag_slot_bool;
+typedef struct ag_slot_i8 { int8_t v; } ag_slot_i8;
 typedef struct ag_slot_i32 { int32_t v; } ag_slot_i32;
 typedef struct ag_slot_i64 { int64_t v; } ag_slot_i64;
+typedef struct ag_slot_u8 { uint8_t v; } ag_slot_u8;
 typedef struct ag_slot_u32 { uint32_t v; } ag_slot_u32;
 typedef struct ag_slot_u64 { uint64_t v; } ag_slot_u64;
 typedef struct ag_slot_f32 { float v; } ag_slot_f32;
 typedef struct ag_slot_f64 { double v; } ag_slot_f64;
 typedef struct ag_slot_str { ag_str v; } ag_slot_str;
 
-typedef struct ag_ty_16 { int32_t d[4]; } ag_ty_16;
-_Static_assert(sizeof(ag_ty_16) == 16u, "array layout");
-typedef struct ag_ty_14 {
-    ag_ty_16 f0;
-} ag_ty_14;
-_Static_assert(sizeof(ag_ty_14) == 16u, "struct layout");
-_Static_assert(offsetof(ag_ty_14, f0) == 0u, "field offset");
-typedef struct ag_ty_15 {
+typedef struct ag_ty_18 { int32_t d[4]; } ag_ty_18;
+_Static_assert(sizeof(ag_ty_18) == 16u, "array layout");
+typedef struct ag_ty_16 {
+    ag_ty_18 f0;
+} ag_ty_16;
+_Static_assert(sizeof(ag_ty_16) == 16u, "struct layout");
+_Static_assert(offsetof(ag_ty_16, f0) == 0u, "field offset");
+typedef struct ag_ty_17 {
     uint32_t tag;
     union {
         struct {
@@ -53,12 +55,12 @@ typedef struct ag_ty_15 {
             int64_t f0;
         } v1;
     } u;
-} ag_ty_15;
-_Static_assert(sizeof(ag_ty_15) == 24u, "enum layout");
-_Static_assert(offsetof(ag_ty_15, tag) == 0u, "enum tag");
+} ag_ty_17;
+_Static_assert(sizeof(ag_ty_17) == 24u, "enum layout");
+_Static_assert(offsetof(ag_ty_17, tag) == 0u, "enum tag");
 
 
-static int32_t ag_fn_0(ag_ty_14 * ag_l0);
+static int32_t ag_fn_0(ag_ty_16 * ag_l0);
 static int32_t ag_fn_1(void);
 static void ag_fn_2(void);
 static void ag_fn_3(void);
@@ -79,9 +81,15 @@ static void ag_fn_17(void);
 static void ag_fn_18(void);
 static void ag_fn_19(void);
 static void ag_fn_20(void);
-static void ag_fn_21(ag_ty_15 ag_l0);
+static void ag_fn_21(void);
+static void ag_fn_22(void);
+static void ag_fn_23(void);
+static void ag_fn_24(void);
+static void ag_fn_25(void);
+static void ag_fn_26(void);
+static void ag_fn_27(ag_ty_17 ag_l0);
 
-static int32_t ag_fn_0(ag_ty_14 * ag_l0) {
+static int32_t ag_fn_0(ag_ty_16 * ag_l0) {
     int64_t ag_l1 = INT64_C(0);
     int32_t ag_l2 = 0;
     int32_t ag_l3 = 0;
@@ -93,7 +101,7 @@ static int32_t ag_fn_0(ag_ty_14 * ag_l0) {
 L4: ;
     if (!(ag_l1 < INT64_C(4))) goto L23;
 #line 9 "tests/golden/inputs/aggregate_array_access.agr"
-    ag_l3 = (*(ag_ty_14 *)ag_l0).f0.d[ag_l1];
+    ag_l3 = (*(ag_ty_16 *)ag_l0).f0.d[ag_l1];
     ag_l2 = rt_add_i32(ag_l2, ag_l3);
 #line 10 "tests/golden/inputs/aggregate_array_access.agr"
     ag_l1 = ((int64_t)((uint64_t)ag_l1 + (uint64_t)INT64_C(1)));
@@ -104,15 +112,15 @@ L23: ;
 }
 
 static int32_t ag_fn_1(void) {
-    ag_ty_16 ag_l0 = {0};
-    ag_ty_14 ag_l1 = {0};
+    ag_ty_18 ag_l0 = {0};
+    ag_ty_16 ag_l1 = {0};
     void * ag_l2 = NULL;
     int64_t ag_l3 = INT64_C(0);
     int32_t ag_l4 = 0;
     int32_t ag_l5 = 0;
 #line 16 "tests/golden/inputs/aggregate_array_access.agr"
-    ag_l0 = ((ag_ty_16){ .d = { 1, 2, 3, 4 } });
-    ag_l1 = ((ag_ty_14){ ag_l0 });
+    ag_l0 = ((ag_ty_18){ .d = { 1, 2, 3, 4 } });
+    ag_l1 = ((ag_ty_16){ ag_l0 });
 #line 17 "tests/golden/inputs/aggregate_array_access.agr"
     ag_l2 = ((void *)&ag_l1);
 #line 6 "tests/golden/inputs/aggregate_array_access.agr"
@@ -123,7 +131,7 @@ static int32_t ag_fn_1(void) {
 L15: ;
     if (!(ag_l3 < INT64_C(4))) goto L34;
 #line 9 "tests/golden/inputs/aggregate_array_access.agr"
-    ag_l5 = (*(ag_ty_14 *)ag_l2).f0.d[ag_l3];
+    ag_l5 = (*(ag_ty_16 *)ag_l2).f0.d[ag_l3];
     ag_l4 = rt_add_i32(ag_l4, ag_l5);
 #line 10 "tests/golden/inputs/aggregate_array_access.agr"
     ag_l3 = ((int64_t)((uint64_t)ag_l3 + (uint64_t)INT64_C(1)));
@@ -214,7 +222,31 @@ static void ag_fn_20(void) {
     return;
 }
 
-static void ag_fn_21(ag_ty_15 ag_l0) {
+static void ag_fn_21(void) {
+    return;
+}
+
+static void ag_fn_22(void) {
+    return;
+}
+
+static void ag_fn_23(void) {
+    return;
+}
+
+static void ag_fn_24(void) {
+    return;
+}
+
+static void ag_fn_25(void) {
+    return;
+}
+
+static void ag_fn_26(void) {
+    return;
+}
+
+static void ag_fn_27(ag_ty_17 ag_l0) {
 #line 53 "tests/golden/inputs/aggregate_array_access.agr"
     if (!(ag_l0.tag == UINT32_C(0))) goto L9;
     rt_str_release_fast(ag_l0.u.v0.f0.ptr, ag_l0.u.v0.f0.len);
@@ -248,6 +280,12 @@ int main(int argc, char **argv) {
     (void)&ag_fn_19;
     (void)&ag_fn_20;
     (void)&ag_fn_21;
+    (void)&ag_fn_22;
+    (void)&ag_fn_23;
+    (void)&ag_fn_24;
+    (void)&ag_fn_25;
+    (void)&ag_fn_26;
+    (void)&ag_fn_27;
     int32_t ag_rc = ag_fn_1();
     if (rt_exc_pending()) rt_exc_trap_uncaught();
     return (int)((uint32_t)ag_rc & 0xFFu);

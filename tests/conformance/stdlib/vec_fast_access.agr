@@ -1,0 +1,18 @@
+// test: Vec fast read helpers preserve None/fallback and trapping bounds
+// expect: 22 -1 -1 11
+import collections::vec;
+
+i32 main() {
+    Vec[i32] v = vec_new[i32]();
+    vec_push[i32](&mut v, 11);
+    vec_push[i32](&mut v, 22);
+    print_i32(vec_get_or[i32](&v, 1, -1));
+    print_str(" ");
+    print_i32(vec_get_or[i32](&v, 2, -1));
+    print_str(" ");
+    print_i32(vec_get_or[i32](&v, -1, -1));
+    print_str(" ");
+    print_i32(vec_at_copy[i32](&v, 0));
+    print_nl();
+    return 0;
+}

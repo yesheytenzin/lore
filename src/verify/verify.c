@@ -211,13 +211,13 @@ static bool vtype_is_bool(const Verifier *v, TypeId t) {
 
 static bool vtype_is_signed_int(const Verifier *v, TypeId t) {
     TypeKind k = vtype_kind(v, t);
-    return k == TY_I32 || k == TY_I64;
+    return k == TY_I8 || k == TY_I32 || k == TY_I64;
 }
 
 static bool vtype_is_contract_scalar(const Verifier *v, TypeId t) {
     TypeKind k = vtype_kind(v, t);
-    return k == TY_BOOL || k == TY_I32 || k == TY_I64 || k == TY_U32 ||
-           k == TY_U64;
+    return k == TY_BOOL || k == TY_I8 || k == TY_I32 || k == TY_I64 ||
+           k == TY_U8 || k == TY_U32 || k == TY_U64;
 }
 
 static bool vtype_range(const Verifier *v, TypeId t, i128 *lo, i128 *hi) {
@@ -226,6 +226,14 @@ static bool vtype_range(const Verifier *v, TypeId t, i128 *lo, i128 *hi) {
     case TY_BOOL:
         *lo = 0;
         *hi = 1;
+        return true;
+    case TY_I8:
+        *lo = -((i128)1 << 7);
+        *hi = ((i128)1 << 7) - 1;
+        return true;
+    case TY_U8:
+        *lo = 0;
+        *hi = ((i128)1 << 8) - 1;
         return true;
     case TY_I32:
         *lo = -((i128)1 << 31);
@@ -2703,8 +2711,10 @@ static bool expr_mutating_call(Verifier *v, Expr *e) {
                expr_mutating_call(v, e->u.index.index);
     case EX_SLICE:
         return expr_mutating_call(v, e->u.slice.base) ||
-               expr_mutating_call(v, e->u.slice.lo) ||
-               expr_mutating_call(v, e->u.slice.hi);
+               (e->u.slice.lo != NULL &&
+                expr_mutating_call(v, e->u.slice.lo)) ||
+               (e->u.slice.hi != NULL &&
+                expr_mutating_call(v, e->u.slice.hi));
     case EX_ARRAY_LIT:
         for (i = 0; i < e->u.array_lit.count; i++) {
             if (expr_mutating_call(v, e->u.array_lit.items[i])) {
@@ -4327,8 +4337,12 @@ static void weval_expr(ExtractCtx *x, FunctionDecl *caller, EntryEnv *ent,
     case EX_SLICE: {
         SymVal tmp;
         weval_expr(x, caller, ent, st, e->u.slice.base, &tmp);
-        weval_expr(x, caller, ent, st, e->u.slice.lo, &tmp);
-        weval_expr(x, caller, ent, st, e->u.slice.hi, &tmp);
+        if (e->u.slice.lo != NULL) {
+            weval_expr(x, caller, ent, st, e->u.slice.lo, &tmp);
+        }
+        if (e->u.slice.hi != NULL) {
+            weval_expr(x, caller, ent, st, e->u.slice.hi, &tmp);
+        }
         memset(out, 0, sizeof(*out));
         state_invalidate_all(st, nslots);
         st->unsupported = true;
@@ -4777,8 +4791,10 @@ static bool type_ffi_safe_prog_depth(const Program *prog, TypeId t,
     td = &prog->types[t];
     switch (td->kind) {
     case TY_BOOL:
+    case TY_I8:
     case TY_I32:
     case TY_I64:
+    case TY_U8:
     case TY_U32:
     case TY_U64:
     case TY_F32:

@@ -25,7 +25,7 @@ authoritative and this file is defective. Terminal spellings are defined in
   | primary expression | `IDENT "("` is `call_expr`; `IDENT "::"` is `variant_expr`; `IDENT "{"` is `struct_lit`; `match "("` is `match_expr`; `fn "("` is `lambda_expr`; other `IDENT` is an identifier expression; integer/float/string/bool literals and `(` select themselves |
   | match arm pattern | `_` is the wildcard pattern; `true`/`false` are bool patterns; an integer literal or `-` integer literal is an integer pattern; `IDENT "::"` is an enum pattern; any other token is `E0201` |
   | unary expression | leading `-`, `!`, `~`, `*`, or `&` (optionally `&mut`) is prefix; otherwise `postfix_expr` |
-  | postfix expression | an expression followed by `.` and an identifier is field access, or a method call when followed by `(` optionally after explicit type arguments (lookahead scans balanced `[...]` then `(`), `[` starts indexing or range slicing `[lo..hi]`, and `?` is error propagation, repeatedly |
+  | postfix expression | an expression followed by `.` and an identifier is field access, or a method call when followed by `(` optionally after explicit type arguments (lookahead scans balanced `[...]` then `(`), `[` starts indexing or range slicing (`[lo..hi]` and open `[..]`, `[lo..]`, `[..hi]`), and `?` is error propagation, repeatedly |
   | top-level `@` | `@` starts the declaration attributes `@repr(c)` before `struct` (§11.4) or `@thread_local` before `global` (§06.14); any other attribute is `E0351`, and `@thread_local` on a non-global declaration is `E0441` |
   | top-level `drop` | `drop` starts `drop_decl` (`drop Type { ... }` or `drop[T] Type[T] { ... }`, §07.9) |
   | statement `unchecked` | `unchecked` starts `unchecked_stmt` (`unchecked "annotation" block`, §05.14) |
@@ -38,7 +38,7 @@ authoritative and this file is defective. Terminal spellings are defined in
   direct function/builtin call (§04.3). Trait method calls are the static
   `base.method[types](args)` form (§04.23). Lambda expressions
   `fn(params) -> ret { block }` are primary expressions (§02.18). Field access
-  `base.field`, method calls, indexing/range slicing `base[i]`/`base[lo..hi]`,
+  `base.field`, method calls, indexing/range slicing `base[i]`/`base[lo..hi]`/`base[..]`/`base[lo..]`/`base[..hi]`,
   and `?` are the postfix forms.
 * Enum construction is written `Enum::Variant` (zero payload) or
   `Enum::Variant(args...)` (payload). `::` is reserved for type-to-variant
@@ -122,7 +122,7 @@ type           = "&" , [ "mut" ] , "[" , type , "]"
                      [ "[" , int_literal , "]" ] )
                    | function_type ) ;
 function_type  = "fn" , "(" , [ type , { "," , type } ] , ")" , "->" , type ;
-builtin_type   = "void" | "bool" | "i32" | "i64" | "u32" | "u64"
+builtin_type   = "void" | "bool" | "i8" | "i32" | "i64" | "u8" | "u32" | "u64"
                | "f32" | "f64" | "str" | "chan" | "mutex" | "atomic" ;
 trait_decl     = "trait" , identifier , [ generic_params ] ,
                  [ ":" , bound_list ] , "{" , { trait_item } , "}" ;
@@ -273,7 +273,8 @@ unary_expr     = "-" , unary_expr
                | "&" , [ "mut" ] , unary_expr
                | postfix_expr ;
 postfix_expr   = primary_expr , { method_call | "." , identifier
-                   | "[" , expression , "]" | "?" } ;
+                   | "[" , ( expression , [ ".." , [ expression ] ]
+                           | ".." , [ expression ] ) , "]" | "?" } ;
 method_call    = "." , identifier , [ type_args ] ,
                  "(" , [ argument_list ] , ")" ;
 primary_expr   = int_literal | float_literal | bool_literal | string_literal
@@ -637,13 +638,14 @@ function_decl = type , identifier , [ generic_params ] , "(" ,
   not a statement). A missing `:`, `=`, or `;` is `E0202` at the offending
   token; a missing initializer expression is `E0203`.
 * The constant type is required (no inference) and must name one of the
-  built-in Copy scalar value types `bool`, `i32`, `i64`, `u32`, `u64`, or
-  `str` (§06.13). `void` is `E0319`; a reference type `&T`/`&mut T` is
-  `E0327`; any other type (array, struct, enum, handle) is `E0352` at the
+  built-in Copy scalar value types `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`, `f32`,
+  `f64`, or `str` (§06.13). `void` is `E0319`; a reference type `&T`/`&mut T`
+  is `E0327`; any other type (array, struct, enum, handle) is `E0352` at the
   type's first token. Unknown type names are `E0303`.
-* The initializer is a constant expression over literals, parentheses,
-  unary `-`/`!`/`~`, binary arithmetic/bitwise/shift/comparison/equality/
-  logical operators, `as` integer/bool casts, and references to visible
+* The initializer is a constant expression over literals (including
+  floating-point literals), parentheses, unary `-`/`!`/`~`, binary
+  arithmetic/bitwise/shift/comparison/equality/logical operators, `as` casts
+  between bool/integer/float types, and references to visible
   constants: module constants (including imported constants, any order) and,
   inside a block, earlier block constants in the same or enclosing blocks
   (self-reference is a cycle; later block constants are not in scope). Calls,
@@ -661,7 +663,7 @@ The float feature extends existing productions without adding new lookahead or
 precedence levels (total **73** productions):
 
 ```ebnf
-builtin_type = "void" | "bool" | "i32" | "i64" | "u32" | "u64" | "f32"
+builtin_type = "void" | "bool" | "i8" | "i32" | "i64" | "u8" | "u32" | "u64" | "f32"
              | "f64" | "str" | "chan" | "mutex" | "atomic" ;
 primary_expr = int_literal | float_literal | bool_literal | string_literal
              | array_literal | call_expr | variant_expr | struct_lit
@@ -743,6 +745,8 @@ total at that slice, extended by `format_spec` in §02.16 to 83 total):
 
 ```ebnf
 string_literal      = '"' , { string_char | escape } , '"'
+                    | '"""' , { ? any Unicode scalar value, tab, LF, or CR, except the closing unescaped '"""' and other C0 controls 0x00..0x1F, 0x7F ? | escape } , '"""'
+                    | ? raw string: 'r' , { '#' } , '"' , verbatim bytes without escapes up to '"' followed by the same number of '#' ?
                     | interpolated_string ;
 interpolated_string = '$' , '"' ,
                       { ? interp_char: any Unicode scalar except '"', '\',
@@ -865,7 +869,8 @@ type               = [ "&" , [ "mut" ] ] ,
                        | function_type ) ,
                      [ "[" , int_literal , "]" ] ;
 postfix_expr       = primary_expr , { method_call | "." , identifier
-                       | "[" , expression , "]" | "?" } ;
+                       | "[" , ( expression , [ ".." , [ expression ] ]
+                               | ".." , [ expression ] ) , "]" | "?" } ;
 method_call        = "." , identifier , [ type_args ] ,
                      "(" , [ argument_list ] , ")" ;
 ```

@@ -174,7 +174,8 @@ const NirTypeInfo *nb_type(NirB *b, TypeId id) {
     switch ((TypeKind)b->mod->types[id].kind) {
     case TY_VOID: case TY_CTOR:
         break;
-    case TY_BOOL: scalar_info(ti, NT_I32, 1u); break;
+    case TY_BOOL: case TY_I8: case TY_U8:
+        scalar_info(ti, NT_I32, 1u); break;
     case TY_I32: case TY_U32: scalar_info(ti, NT_I32, 4u); break;
     case TY_F32: scalar_info(ti, NT_F32, 4u); break;
     case TY_F64: scalar_info(ti, NT_F64, 8u); break;
@@ -853,7 +854,7 @@ void nb_setloc(NirB *b) {
     NirBuildState *s = b->s;
     const BcInstr *at;
     NVal v;
-    if (!b->f->m->track_frames || b->fn == NULL || s->loc == UINT32_MAX) {
+    if (!b->f->track_frames || b->fn == NULL || s->loc == UINT32_MAX) {
         return;
     }
     at = &b->fn->code[s->loc];
@@ -1456,7 +1457,7 @@ static void enter_function(NirB *b) {
         }
         vals[i] = nb_load_val(b, &m, ty);
     }
-    if (b->f->m->track_frames && b->f->err == NULL) {
+    if (b->f->track_frames && b->f->err == NULL) {
         NVal v = nir_new_ins(b->f, N_FENTER, NT_I64);
         b->s->activation = v;
         b->f->ins[v].aux = b->f->m->funcname_syms[func_index(b)];
@@ -1533,7 +1534,7 @@ void nb_return(NirB *b, const NirVal *v) {
             }
         }
     }
-    if (f->m->track_frames) {
+    if (f->track_frames) {
         NVal l = nir_new_ins(f, N_FLEAVE, NT_NONE);
         f->ins[l].a = b->s->activation;
         (void)add_ins(b, l);
@@ -1920,9 +1921,11 @@ static void prepare_locals(NirB *b) {
         if (l < fn->local_count) {
             s->locals[l].written = true;
         }
-        l = ins->op == (uint8_t)BC_MAKE_REF ? ins->operand
-            : ins->op == (uint8_t)BC_MAKE_SLICE ? (uint32_t)ins->imm
-                                                : UINT32_MAX;
+        l = ins->op == (uint8_t)BC_MAKE_REF ||
+                    ins->op == (uint8_t)BC_ENUM_PAYLOAD_REF
+                ? ins->operand
+                : ins->op == (uint8_t)BC_MAKE_SLICE ? (uint32_t)ins->imm
+                                                    : UINT32_MAX;
         if (l < fn->local_count) {
             s->locals[l].address_taken = true;
         }
@@ -2154,6 +2157,17 @@ static bool begin(NirFn *f, NirB *b, const BcFunction *fn) {
     }
     if (!nir_fn_begin(f, fn)) {
         return false;
+    }
+    f->track_frames = f->m->trap_frames || fn == NULL;
+    if (fn != NULL && f->m->track_frames) {
+        uint32_t ci;
+        for (ci = 0; ci < fn->code_len; ci++) {
+            BcOp op = (BcOp)fn->code[ci].op;
+            if (op == BC_THROW || op == BC_EXC_CHECK) {
+                f->track_frames = true;
+                break;
+            }
+        }
     }
     b->f = f;
     b->s = f->bs;

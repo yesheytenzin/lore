@@ -1,0 +1,33 @@
+// test: two-phase mutable borrows allow reads and disjoint field borrows in call arguments
+// expect: 1
+// expect: 5
+// expect: 6
+// expect: 6
+import collections::vec;
+
+struct S { i64 n; i64 a; i64 b; i64 clock; }
+
+i64 read_n(&mut S s) {
+    return s.n;
+}
+
+void log_push(&mut S s, str text) {
+    s.n = s.n + str_len(text);
+}
+
+void add(&mut i64 x, &i64 y) {
+    *x = *x + *y;
+}
+
+i32 main() {
+    Vec[i64] v = vec_new[i64]();
+    vec_push[i64](&mut v, vec_len[i64](&v));
+    print_i64(vec_len[i64](&v)); print_nl();
+    S s = S { n: 2, a: 2, b: 3, clock: 4 };
+    add(&mut s.a, &s.b);
+    print_i64(s.a); print_nl();
+    log_push(&mut s, $"at {s.clock}");
+    print_i64(s.n); print_nl();
+    print_i64(read_n(&mut s)); print_nl();
+    return 0;
+}

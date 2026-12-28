@@ -1,0 +1,6 @@
+// test: e0317_u8_range
+// expect-error: E0317
+i32 main() {
+    u8 x = 256;
+    return 0;
+}

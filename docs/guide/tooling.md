@@ -60,6 +60,7 @@ aegir test tests/stdlib            # run *_test/conformance .agr files
 aegir test -run pattern tests/conformance
 aegir test --docs                  # execute fenced agr blocks in docs/
 aegir test --native tests/conformance/m4
+aegir test tests/my_test.agr       # runs @test functions in a mainless file
 ```
 
 Doc comments use `//` directly above a declaration, with a summary, `@param`/`@returns`, `@example` (fenced

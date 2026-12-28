@@ -1721,6 +1721,62 @@ i32 main() {
               repr(bdiags))
         c.notify("textDocument/didClose", {"textDocument": {"uri": badord_uri}})
 
+        # 10g. Contextual generic inference in annotations and method calls.
+        infer_text = (
+            "enum Box[T] {\n"
+            "    Empty,\n"
+            "    Full(T),\n"
+            "}\n"
+            "struct Pair[A, B] {\n"
+            "    A a;\n"
+            "    B b;\n"
+            "}\n"
+            "struct My[T] {\n"
+            "    T x;\n"
+            "}\n"
+            "impl[T] My[T] {\n"
+            "    T get(Self s) { return s.x; }\n"
+            "}\n"
+            "i32 use_my(My[i32] m) { return m.get(); }\n"
+            "i32 main() {\n"
+            "    Box b = Box::Full(7);\n"
+            "    Pair p = Pair { a: 1, b: 2 };\n"
+            "    My[i32] m = My[i32] { x: 11 };\n"
+            "    match (b) {\n"
+            "        Box::Full(x) => { return x + p.a + p.b + use_my(m); }\n"
+            "        Box::Empty => { return 0; }\n"
+            "    }\n"
+            "}\n"
+        )
+        infer_path = td / "infer.agr"
+        infer_path.write_text(infer_text, encoding="utf-8")
+        infer_uri = f"file://{infer_path}"
+        c.notify("textDocument/didOpen", {"textDocument": {
+            "uri": infer_uri, "languageId": "aegir", "version": 1,
+            "text": infer_text}})
+        note = c.wait_notification("textDocument/publishDiagnostics",
+                                   lambda m: m["params"]["uri"] == infer_uri)
+        check("inference-diagnostics-clean", note is not None
+              and note["params"]["diagnostics"] == [], repr(note))
+        ilines = infer_text.splitlines()
+        for local_name, want_type in (("b", "Box[i32]"),
+                                      ("p", "Pair[i32, i32]"),
+                                      ("m", "My[i32]")):
+            ln = next(i for i, l in enumerate(ilines)
+                      if f"    " in l and f" {local_name} =" in l)
+            col = ilines[ln].index(f"{local_name} =")
+            r = c.request("textDocument/hover", {
+                "textDocument": {"uri": infer_uri},
+                "position": {"line": ln, "character": col},
+            })
+            hv = (r.get("result") or {}).get("contents", {}).get("value", "")
+            check(f"hover-inferred-local-{local_name}",
+                  f"local `{local_name}`" in hv and want_type in hv,
+                  repr(r))
+        c.notify("textDocument/didClose", {"textDocument": {"uri": infer_uri}})
+        c.wait_notification("textDocument/publishDiagnostics",
+                            lambda m: m["params"]["uri"] == infer_uri)
+
         # 11. shutdown/exit clean exit code, log written, no leftover stdout.
         r = c.request("shutdown")
         check("shutdown-result", r.get("result") is None and "error" not in r, repr(r))

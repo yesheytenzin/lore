@@ -67,12 +67,12 @@ extern_decl        = "extern" , string_literal , type , identifier ,
 attribute          = "@" , identifier , [ "(" , identifier , ")" ] ;
 struct_decl        = [ attribute ] , "struct" , identifier ,
                      [ generic_params ] , "{" ,
-                     field_decl , { field_decl } , "}" ;
+                     [ field_decl , { field_decl } ] , [ "," ] , "}" ;
 drop_decl          = "drop" , [ generic_params ] , identifier ,
                      [ type_args ] , block ;
 field_decl         = [ "pub" ] , type , identifier , ";" ;
 enum_decl          = "enum" , identifier , [ generic_params ] , "{" ,
-                     variant_decl , { "," , variant_decl } , "}" ;
+                     variant_decl , { "," , variant_decl } , [ "," ] , "}" ;
 variant_decl       = identifier ,
                      [ "(" , type , { "," , type } , ")" ] ;
 trait_decl         = "trait" , identifier , [ generic_params ] ,
@@ -90,13 +90,13 @@ bound_list         = bound , { "+" , bound } ;
 generic_param      = identifier , [ "[" , "_" , { "," , "_" } , "]" ] ,
                      [ ":" , bound_list ] ;
 generic_params     = "[" , generic_param , { "," , generic_param } , "]" ;
-type_args          = "[" , type , { "," , type } , "]" ;
+type_args          = "[" , type , { "," , type } , [ "," ] , "]" ;
 
-function_decl      = type , identifier , [ generic_params ] , "(" ,
+function_decl      = [ attribute ] , type , identifier , [ generic_params ] , "(" ,
                      [ param_list ] , ")" , { contract_clause } ,
                      ( block | ";" ) ;
 contract_clause    = ( "requires" | "ensures" ) , expression , ";" ;
-param_list         = param , { "," , param } ;
+param_list         = param , { "," , param } , [ "," ] ;
 param              = type , identifier ;
 type               = "&" , [ "mut" ] , "[" , type , "]"
                    | "*" , [ "mut" ] , ( builtin_type | identifier ,
@@ -108,7 +108,7 @@ type               = "&" , [ "mut" ] , "[" , type , "]"
                        | function_type ) ;
 function_type      = "fn" , "(" , [ type , { "," , type } ] , ")" ,
                      "->" , type ;
-builtin_type       = "void" | "bool" | "i32" | "i64" | "u32" | "u64"
+builtin_type       = "void" | "bool" | "i8" | "i32" | "i64" | "u8" | "u32" | "u64"
                    | "f32" | "f64" | "str" | "chan" | "mutex" | "atomic" ;
 
 block              = "{" , { block_item } , "}" ;
@@ -163,11 +163,17 @@ select_stmt        = "select" , "{" , { select_arm , [ "," ] } , "}" ;
 select_arm         = expression , "=>" , statement ;
 match_arm          = pattern , [ "if" , expression ] , "=>" , statement ;
 match_expr         = "match" , "(" , expression , ")" , "{" ,
-                     [ match_expr_arm , { "," , match_expr_arm } ] , "}" ;
+                     [ match_expr_arm , { "," , match_expr_arm } , [ "," ] ] , "}" ;
 match_expr_arm     = pattern , [ "if" , expression ] , "=>" , expression ;
-pattern            = "_" | bool_literal | [ "-" ] , int_literal
+pattern            = "_" | bool_literal
+                   | identifier
                    | identifier , "::" , identifier ,
-                     [ "(" , identifier , { "," , identifier } , ")" ] ;
+                     [ "(" , identifier , { "," , identifier } , ")" ]
+                   | [ "-" ] , int_literal ,
+                     [ ".." , [ "=" ] , [ "-" ] , int_literal ] ,
+                     { "|" , ( identifier
+                             | [ "-" ] , int_literal ,
+                               [ ".." , [ "=" ] , [ "-" ] , int_literal ] ) } ;
 return_stmt        = "return" , [ expression ] , ";" ;
 break_stmt         = "break" , [ identifier ] , ";" ;
 continue_stmt      = "continue" , [ identifier ] , ";" ;
@@ -199,7 +205,8 @@ unary_expr         = "-" , unary_expr
                    | postfix_expr ;
 postfix_expr       = primary_expr ,
                      { method_call | "." , identifier
-                     | "[" , expression , [ ".." , expression ] , "]" | "?" } ;
+                     | "[" , ( expression , [ ".." , [ expression ] ]
+                             | ".." , [ expression ] ) , "]" | "?" } ;
 method_call        = "." , identifier , [ type_args ] ,
                      "(" , [ argument_list ] , ")" ;
 primary_expr       = int_literal
@@ -217,15 +224,16 @@ primary_expr       = int_literal
                    | "(" , expression , ")" ;
 lambda_expr        = "fn" , "(" , [ param_list ] , ")" , "->" , type ,
                      block ;
-array_literal      = "[" , [ expression , { "," , expression } ] , "]" ;
+array_literal      = "[" , [ [ expression , { "," , expression } , [ "," ] ]
+                       | expression , ";" , int_literal , [ "," ] ] , "]" ;
 call_expr          = identifier , [ type_args ] , "(" , [ argument_list ] , ")" ;
 variant_expr       = identifier , [ type_args ] , "::" , identifier ,
                      [ "(" , [ argument_list ] , ")" ] ;
 spawn_expr         = ( "spawn" | "async" ) , identifier , "(" , [ argument_list ] , ")" ;
 struct_lit         = identifier , [ type_args ] , "{" ,
-                     [ field_init , { "," , field_init } ] , "}" ;
+                     [ field_init , { "," , field_init } , [ "," ] ] , "}" ;
 field_init         = identifier , ":" , expression ;
-argument_list      = expression , { "," , expression } ;
+argument_list      = expression , { "," , expression } , [ "," ] ;
 
 (* ---------- lexical productions (defined normatively in spec/01) ---------- *)
 
@@ -233,8 +241,11 @@ identifier         = letter , { letter | digit } ;
 letter             = "A" .. "Z" | "a" .. "z" | "_" ;
 digit              = "0" .. "9" ;
 
-int_literal        = digit , { [ "_" ] , digit } ;
-(* decimal only; underscores only between digits; value 0..2^64-1 *)
+int_literal        = "0" , ( "x" | "X" ) ,
+                       ( digit | "a" .. "f" | "A" .. "F" ) ,
+                       { [ "_" ] , ( digit | "a" .. "f" | "A" .. "F" ) }
+                   | digit , { [ "_" ] , digit } ;
+(* decimal or hexadecimal; underscores only between digits; value 0..2^64-1 *)
 
 float_literal      = digit , { [ "_" ] , digit } ,
                      ( "." , digit , { [ "_" ] , digit }
@@ -248,6 +259,12 @@ float_literal      = digit , { [ "_" ] , digit } ,
 bool_literal       = "true" | "false" ;
 
 string_literal     = '"' , { string_char | escape } , '"'
+                   | '"""' , { ? any Unicode scalar value, tab, LF, or CR,
+                                 except the closing unescaped '"""', and
+                                 except other C0 controls 0x00..0x1F, 0x7F ? | escape } , '"""'
+                   | ? raw string: 'r' , { '#' } , '"' , verbatim bytes
+                       (no escapes; tab/LF/CR allowed) up to '"' followed by
+                       the same number of '#' ?
                    | interpolated_string ;
 string_char        = ? any Unicode scalar value except '"', '\', LF, CR,
                        and C0 control bytes 0x00..0x1F, 0x7F ?
@@ -260,7 +277,9 @@ format_spec        = [ "<" | ">" | "^" ] , [ "+" | "-" ] , [ "0" ] ,
                      [ "." , digit , { digit } ] ,
                      [ "s" | "d" | "x" | "X" | "o" | "b"
                      | "f" | "e" | "E" | "g" | "G" ] ;
-escape             = "\\" , ( "n" | "t" | "r" | "\\" | "\"" | "0" ) ;
+escape             = "\\" , ( "n" | "t" | "r" | "\\" | "\"" | "0"
+                           | "x" , ( digit | "a" .. "f" | "A" .. "F" )
+                                 , ( digit | "a" .. "f" | "A" .. "F" ) ) ;
 
 whitespace         = " " | "\t" | "\r" | "\n" ;
 line_comment       = "//" , { ? any byte except LF ? } ;

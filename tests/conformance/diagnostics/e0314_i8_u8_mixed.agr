@@ -1,0 +1,8 @@
+// test: e0314_i8_u8_mixed
+// expect-error: E0314
+i32 main() {
+    i8 x = 1;
+    u8 y = 2;
+    i64 z = (x + y) as i64;
+    return z as i32;
+}

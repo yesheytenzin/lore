@@ -1547,6 +1547,10 @@ static void x64_ins(NirEmit *e, const NirIns *in, uint32_t pos) {
         m = rm_of(e, nir_operand(e, pos, 0), SCRATCH);
         op_rm(e, 0, OP_BYTEM, 0x0Fu, 0xB6u, result(e, pos), &m, 0, 0);
         break;
+    case N_SEXT8:
+        m = rm_of(e, nir_operand(e, pos, 0), SCRATCH);
+        op_rm(e, 0, OP_BYTEM, 0x0Fu, 0xBEu, result(e, pos), &m, 0, 0);
+        break;
     case N_ZEXT: case N_TRUNC:
         m = rm_of(e, nir_operand(e, pos, 0), SCRATCH);
         mov_load(e, false, result(e, pos), &m);
@@ -1641,7 +1645,7 @@ static void x64_ins(NirEmit *e, const NirIns *in, uint32_t pos) {
     case N_TRAP: {
         uint32_t line = 0;
         uint32_t col = 0;
-        if (e->f->m->track_frames && e->f->bc != NULL &&
+        if (e->f->track_frames && e->f->bc != NULL &&
             in->loc != UINT32_MAX) {
             line = e->f->bc->code[in->loc].line;
             col = e->f->bc->code[in->loc].col;

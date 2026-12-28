@@ -1,0 +1,27 @@
+// test: optimizer inlines and elides checks around Vec slot-ref accesses
+// expect: 25
+import collections::vec;
+
+i64 bump_at(&Vec[i64] v, i64 i) {
+    if (i >= 0 && i < 4) {
+        i64 x = *vec_at[i64](v, i);
+        if (x >= 0) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+i32 main() {
+    Vec[i64] v = vec_with_capacity[i64](4);
+    for (i64 i = 0; i < 4; i += 1) {
+        vec_push[i64](&mut v, 10 + i);
+    }
+    i64 a = bump_at(&v, 2);
+    i64 b = option_unwrap_or[i64](vec_get[i64](&v, 3), 0);
+    i64 c = vec_get_or[i64](&v, 9, -1);
+    i64 d = vec_at_copy[i64](&v, 0);
+    print_i64(a + b + c + d);
+    print_nl();
+    return 0;
+}

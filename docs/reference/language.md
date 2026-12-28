@@ -20,9 +20,9 @@ type-inference binding syntax.
   block comments (`E0103` if unterminated).
 * Identifiers are ASCII `[A-Za-z_][A-Za-z0-9_]*`, case-sensitive, max 255
   bytes (`E0105`); `_` alone is valid.
-* **47 reserved keywords:** `void bool i32 i64 u32 u64 f32 f64 str chan mutex
-  atomic`, `true false`, `if else while for loop do defer goto return break
-  continue`, `struct enum match mut as`, `extern spawn`, `drop unchecked`,
+* **53 reserved keywords:** `void bool i8 i32 i64 u8 u32 u64 f32 f64 str chan
+  mutex atomic`, `true false`, `if else while for loop do defer goto return
+  break continue`, `struct enum match mut as`, `extern spawn`, `drop unchecked`,
   `requires ensures invariant decreases`, `import const global`, `trait impl`,
   `fn throw try catch`.
   `Thread` and `buf` are predeclared type identifiers (not keywords);
@@ -39,14 +39,19 @@ type-inference binding syntax.
   to `f32`/`f64` with round-to-nearest-even; overflow to infinity or nonzero
   underflow to zero is `E0353`; `-0.0` is negative zero (`spec/01.11`).
 * Boolean literals are `true`/`false`. String literals use double quotes with
-  escapes `\n \t \r \\ \" \0`; max decoded length 65,535 bytes (`E0107`), raw
-  newlines/controls or bad escapes are `E0102`/`E0104`/`E0101`. Interpolated
-  string literals `$"..."` add literal chunks with the same escapes plus
-  `{{`/`}}` brace escapes and `{expression}` placeholders (§01.12, §04.22);
-  `$` elsewhere is `E0101`.
+  escapes `\n \t \r \\ \" \0 \xNN`; max decoded length 65,535 bytes (`E0107`), raw
+  newlines/controls or bad escapes in ordinary literals are
+  `E0102`/`E0104`/`E0101`. Multi-line `"""..."""` literals use the same
+  escapes and allow raw tab/LF/CR until the closing `"""`; raw strings `r"..."`
+  and `r#"..."#` (any number of `#`) are verbatim with no escapes and close at
+  `"` followed by the matching number of `#` (all forms allow tab/LF/CR in
+  raw/multi-line content). Interpolated string literals `$"..."` add literal
+  chunks with the same escapes as ordinary literals plus `{{`/`}}` brace
+  escapes and `{expression}` placeholders (§01.12, §04.22); `$` elsewhere is
+  `E0101`.
 * Punctuation/operators: `( ) { } [ ] ; , . : :: = => -> + - * / % ! ~ == != < <= > >= && || & | ^ << >> ? @ ..`,
   plus compound-assignment operators `+= -= *= /= %= &= |= ^= <<= >>=`.
-  `..` is the slice-range token in `base[lo..hi]`.
+  `..` is the slice-range token in `base[..]`, `base[lo..hi]`, `base[lo..]`, and `base[..hi]`.
   No `++`, `--`, `:=`, `&&=`, `||=`, or `>>>`. Generic
   arguments use `[...]` (`Vec[Vec[i32]]`), so `>>` is always a shift token and
   never needs angle-bracket splitting.
@@ -90,9 +95,9 @@ M4 additions (unchanged in M5) are explained in `spec/02-grammar.md` §02.10.
 | Type | Notes |
 |---|---|
 | `void` | function return only (`E0319` elsewhere) |
-| `bool`, `i32`, `i64`, `u32`, `u64` | Copy scalars; no implicit conversions; signed overflow and invalid shift counts trap `R0002`, unsigned arithmetic wraps; bitwise ops `& \| ^ ~` use two's-complement bits (§04.20) |
+| `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64` | Copy scalars; no implicit conversions; signed overflow and invalid shift counts trap `R0002`, unsigned arithmetic wraps; bitwise ops `& \| ^ ~` use two's-complement bits; `i8` is −128..127 and `u8` is 0..255 with 1-byte layout (§04.20) |
 | `f32`, `f64` | IEEE-754 binary32/binary64 Copy Send scalars; contextual decimal literals, `+ - * /`, unary `-`, comparisons; division by zero yields IEEE inf/NaN and never traps; no `%`/bitwise/logical ops; `==`/`!=`/ordering follow IEEE NaN and signed-zero rules (§03.20, §04.6) |
-| `str` | immutable byte string (len 0..65,535), Copy; byte indexing `s[i] -> i32`, bytewise ordering, and builtins |
+| `str` | immutable byte string (runtime len 0..2,147,483,647; literals <=65,535), Copy; byte indexing `s[i] -> i32`, bytewise ordering, and builtins |
 | `chan`, `chan[T]`, `mutex`, `mutex[T]`, `atomic`, `atomic[T]` | Copy Send/Share concurrency handles; bare `chan`/`atomic` are `[i64]`, bare `mutex` has no payload (§10.2–§10.3, §10.6) |
 | `Thread` | predeclared move-only, non-Send thread handle (not storable in aggregates) |
 | `buf` | predeclared Copy handle to a runtime slot buffer (`buf_*` primitives) |
@@ -100,7 +105,7 @@ M4 additions (unchanged in M5) are explained in `spec/02-grammar.md` §02.10.
 | `struct`, `enum` | user product/sum types, generic/nested/recursive (recursive cycles require a terminating enum base case and use pointer-sized boxed values); fields/payloads may hold references with §07.2 lexical-origin rules (drop-managed structs cannot contain references, `E0349`); move-only |
 | `Option[T]`, `Result[T, E]` | prelude generic enums (auto-imported) |
 | `&T`, `&mut T` | shared/mutable references (parameters, lexically scoped locals, non-escaping returns, struct fields, enum payloads, reference arrays, and generic arguments; §07.2 lexical-origin rules) |
-| `&[T]`, `&mut [T]` | fat-pointer slice views (16 bytes `{ptr, len}`; `T` Copy scalar/`str`); bounds-checked indexing/range slicing/`slice_len`, slice literals, array borrows; parameters/locals/returns only (not fields/payloads) |
+| `&[T]`, `&mut [T]` | fat-pointer slice views (16 bytes `{ptr, len}`; `T` any non-`void` value type without references, slices, or `Thread` — Copy scalars/`str`/handles/pointers/functions/arrays/structs/enums/nested collections/drop-managed types); bounds-checked indexing, `&s[i]`/`&mut s[i]` element references, range slicing, `slice_len`, Copy field/element reads without moving, element/field writes with §07.1 destruction, slice literals, array borrows, and Vec borrows (`&v[..]`, `&v[lo..hi]`, `&mut v[..]`) over local/field/global/reference/stable Vec places; parameters/locals/returns only (not fields/payloads) |
 | `*T`, `*mut T` | nullable Copy raw pointers to Copy scalar/`str`; creation/deref/store/arithmetic require a lexical `unchecked` block (`E0368`); null dereference/arithmetic traps `R0014`; non-null OOB/dangling deref is the documented unchecked UB boundary |
 
 * Struct fields and enum payloads may be nested aggregates/arrays/generic
@@ -114,8 +119,9 @@ M4 additions (unchanged in M5) are explained in `spec/02-grammar.md` §02.10.
   own field) are `E0349`. References remain rejected in cast targets,
   constants/globals, and explicit slot builtin type arguments (`E0327`).
 * Casts `x as T` are total and never trap (`E0324` for invalid source/target):
-  integer/bool bit extension/truncation (untyped literal uses target if it
-  fits, else `i32`), bool/integer -> `f32`/`f64` (round-to-nearest-even),
+  integer/bool bit extension/truncation (including narrowing to the low 8
+  bits of `i8`/`u8`; untyped literal uses target if it fits, else `i32`),
+  bool/integer -> `f32`/`f64` (round-to-nearest-even),
   `f32` <-> `f64`, and `f32`/`f64` -> integer (truncate toward zero, clamp to
   target range, NaN -> 0). No strings/aggregates.
 * `==`/`!=` work on integers, floats, bools, and strings; `< <= > >=` work on
@@ -135,13 +141,32 @@ enum Maybe[T] { Empty, Present(T) }
 T first_of[T](Pair[T] p) { return p.first; }
 ```
 
-Generic declarations take at most 8 type parameters; uses supply explicit
-type arguments (`Pair[i32]`, `first_of[i32](p)`, `Maybe[i32]::Present(3)`).
-Type parameters may carry static trait bounds (`T: Show + Ord`) on structs,
-enums, functions, implementations, and methods; each concrete instantiation
-must satisfy every bound (`E0363` at the offending type argument). Instances
-are monomorphized and cached; wrong/missing arguments are `E0342`;
-instantiation depth is capped (`E0343`). `extern` functions cannot be generic.
+Generic declarations take at most 8 type parameters. Explicit type arguments
+remain accepted everywhere (`Pair[i32]`, `Maybe[i32]`, `first_of[i32](p)`),
+and may be omitted only where they are determined (never guessed):
+
+* Enum constructors and struct literals with no explicit arguments use the
+expected same-template type (`Maybe::Present(3)` in a `Maybe[i32]` context,
+`Pair { a: 1, b: 2 }` in a `Pair[i32, i32]` context).
+* Generic function calls unify from the expected result type and argument
+expressions; generic method calls additionally unify from the receiver type,
+with trial argument checks rolled back. Untyped integer/float literal
+arguments contribute `i32`/`f64` defaults.
+* A local variable declaration may spell a bare generic struct/enum name with
+all type arguments omitted (`Box b = ...;`, `Vec v = ...;`); its arguments are
+inferred from the initializer only. Other type positions (parameters,
+returns, fields, payloads, constants, globals, casts) still require explicit
+arguments. Inference requires every type parameter to be determined; nested
+initializers whose own generic type depends on the outer annotation need
+explicit inner arguments or an explicit outer annotation.
+
+Trait bounds are checked after inference (`E0363`); wrong explicit counts or
+uninferrable omitted arguments are `E0342`. Type parameters may carry static
+trait bounds (`T: Show + Ord`) on structs, enums, functions, implementations,
+and methods; each concrete instantiation must satisfy every bound. Instances
+are monomorphized and cached; instantiation depth is capped (`E0343`).
+`extern` functions cannot be generic. Exact rules are in `spec/03-types.md`
+§03.16.
 
 ### Traits and implementations
 
@@ -243,22 +268,29 @@ i32 main() {
 }
 ```
 
-* Supported types: `bool`, `i32`, `i64`, `u32`, `u64`, `str`.
-* Initializers may use literals, other visible constants (module constants
-  including imported ones in any order; earlier block constants in the same
-  or enclosing block, or the constant itself as a cycle error), parentheses,
-  unary `-`/`!`/`~`, binary arithmetic/bitwise/shift/comparison/equality/
-  logical operators, short-circuit `&&`/`||`, and integer/bool casts (`as`).
-  Calls, fields, indexing, arrays, structs/enums, borrows, dereference, `?`,
-  `spawn`, and local/parameter references are `E0352`.
+* Supported types: `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`, `f32`, `f64`, `str`.
+* Initializers may use literals (including floating-point literals), other
+  visible constants (module constants including imported ones in any order;
+  earlier block constants in the same or enclosing block, or the constant
+  itself as a cycle error), parentheses, unary `-`/`!`/`~`, binary
+  arithmetic/bitwise/shift/comparison/equality/logical operators,
+  short-circuit `&&`/`||`, and bool/integer/float casts (`as`). Calls, fields,
+  indexing, arrays, structs/enums, borrows, dereference, `?`, `spawn`, and
+  local/parameter references are `E0352`. Float constants support `+ - * /`,
+  comparisons, unary `-`, and numeric casts with IEEE-754 semantics matching
+  runtime (`1.0 / 0.0` is `inf`, canonical `nan`).
 * Values are evaluated at compile time and folded into literals at each use;
-  they have no runtime storage or initialization. Signed overflow, divide/
-  modulo by zero, and bad shift counts are compile-time `E0352` (unsigned
-  arithmetic wraps as usual); short-circuiting skips unevaluated operands.
+  they have no runtime storage or initialization. Integer signed overflow,
+  divide/modulo by zero, and bad shift counts are compile-time `E0352`
+  (unsigned arithmetic wraps as usual); short-circuiting skips unevaluated
+  operands.
 * Constants are immutable: assignment is `E0352`, borrowing is `E0405`,
-  dereference is `E0329`. Module constant names share one flat namespace with
-  functions/builtins and are visible across all loaded modules (duplicates are
-  `E0302`). Block constants are lexically scoped and shadowable (including
+  dereference is `E0329`. Module constant names share the top-level value
+  namespace with functions/builtins: `pub const` is visible across modules,
+  private constants are module-private (`E0371` across modules), and private
+  constants with the same name in different modules coexist (duplicates in one
+  module or two `pub` duplicates across modules are `E0302`, §14.1). Block
+  constants are lexically scoped and shadowable (including
   shadowing module constants, outer block constants, and locals); duplicate
   names in the same block are `E0302`, later block constants are not in scope
   (forward references are `E0301`/`E0316`), and block constants may reuse
@@ -270,7 +302,7 @@ i32 main() {
 
 * **Mutable module globals:** `global NAME: Type = expr;` at top level declares
   synchronized mutable storage. Supported types are atomic scalars
-  `bool`/`i32`/`i64`/`u32`/`u64`/`f32`/`f64`, and synchronized values `str`,
+  `bool`/`i8`/`i32`/`i64`/`u8`/`u32`/`u64`/`f32`/`f64`, and synchronized values `str`,
   `chan`, `mutex`, `atomic`, Copy arrays, Send structs/enums, and restricted
   references (`E0358` for unsupported/non-Send types; `void` `E0319`,
   unknown `E0303`). Pure compile-time `bool`/integer constant initializers are
@@ -288,9 +320,12 @@ i32 main() {
   sequentially consistent load/store; non-scalar cells copy under a runtime
   process-wide lock (compound/field steps are not atomic RMW). Programs with
   `spawn` reject reference globals, drop-managed globals (`E0358`), and global
-  borrows (`E0405`). Globals share the flat top-level value namespace
-  (duplicates/builtin collisions `E0302`); locals/block constants shadow them;
-  contract references are `E0333`.
+  borrows (`E0405`). Globals share the top-level value namespace (duplicates
+  in one module, two `pub` duplicates across modules, and builtin collisions
+  are `E0302`); `pub global` is visible across modules and private globals are
+  module-private (`E0371` across modules, same-named private globals in
+  different modules coexist); locals/block constants shadow them; contract
+  references are `E0333`.
 * **Global borrows and reference globals (single-threaded):** `&g`/`&mut g`
   may temporarily borrow a mutable non-reference global in a call argument or
   expression in programs without `spawn`, with the same borrow conflict rules
@@ -344,7 +379,9 @@ i32 main() {
 * Array literals `[e0, e1, ...]` require an expected `T[N]` context with the
   same length (`E0344` otherwise).
 * Assignment is a statement, not an expression; targets are locals, field
-  chains, `*r`, or array elements (`a[i] = v`).
+  chains (including nested field assignment/compound update such as
+  `o.i.x = v` and `o.i.x += v` through locals, references, and globals),
+  `*r`, or array elements (`a[i] = v`).
 
 ### String, assert, eprint, and buffer builtins
 
@@ -365,7 +402,7 @@ i32 main() {
 
 * `str_len(str)->i64`, `str_byte(str,i64)->i32` (bounds trap `R0011`),
   `str_slice(str,start,count)->str` (view; invalid bounds `R0011`),
-  `str_concat(str,str)->str` (>65,535 or OOM `R0013`), `str_eq(str,str)->bool`.
+  `str_concat(str,str)->str` (>2,147,483,647 or OOM `R0013`), `str_eq(str,str)->bool`.
 * `s[i]` returns the `i32` byte `0..255` at byte offset `i` (UTF-8 bytes,
   same model as `str_byte`); `i < 0` or `i >= str_len(s)` traps `R0011`;
   non-`str` bases and non-`i64` indices are `E0344`; strings are immutable.
@@ -402,13 +439,21 @@ i32 main() {
   Expressions evaluate exactly once left-to-right and formatting follows
   evaluation. Literal-only interpolation folds to one static `str`; default
   non-`str` values and any formatted placeholder allocate one fresh exact
-  buffer, plus one per append, trapping `R0013` if the result exceeds 65,535
-  bytes or allocation/formatting fails. Interpolation is rejected in `const`
+  buffer, plus one per append, trapping `R0013` if the result exceeds
+  2,147,483,647 bytes or allocation/formatting fails. Interpolation is rejected in `const`
   initializers (`E0352`) and contract clauses (`E0333`). There are no separate
   printf-style format macros or print-prefix format overloads.
+* `text::string` byte-to-text helpers: `str_from_byte(u8) -> str` returns a
+  one-byte view from a static table; `str_from_bytes(&[u8]) -> str` copies
+  every byte verbatim (including NUL and bytes >= 0x80; no UTF-8 validation
+  because `str` is an arbitrary byte string) and returns `""` for empty
+  input, trapping `R0013` on allocation failure or results over 2,147,483,647
+  bytes. `text::stringbuf` similarly provides `str_from_bytes_vec(&Vec[u8])
+  -> str` for a byte vector.
 * `buf_new()->buf`, `buf_reserve(buf,i64)->void` (negative `R0010`,
   overflow/OOM `R0013`), `buf_free(buf)->void`,
   `slot_get_opt[T](buf,i64,i64)->Option[T]`, `slot_try_push[T](buf,i64,i64,T)->i64`,
+  `slot_load_len[T](buf,i64,i64)->T`, `slot_replace_len[T](buf,i64,i64,T)->T`,
   `slot_load[T](buf,i64)->T`, `slot_store[T](buf,i64,T)->void` (T Copy scalar
   or `str`; out-of-range slot `R0010`).
 
@@ -455,10 +500,17 @@ i32 main() {
   reverse registration order, interleaved with destructors. Deferred bodies
   run on block exit, `return`, `break`/`continue`, and `?` (after `ensures` on
   function exit), run per loop iteration when in a loop body block, read outer
-  values at execution time, and do not run on traps. A deferred body may not
-  transfer control out (`return`/`?`/`break`/`continue` targeting outside),
-  may not reference non-Copy outer locals/params, and `defer` outside a direct
-  block item is `E0357`.
+  values at execution time, and do not run on traps. A deferred body may
+  read, borrow, mutate, overwrite, or move non-Copy outer locals/params,
+  including outer aggregates containing references when those references point
+  to storage declared before the defer (or parameters/external references), so
+  they outlive deferred execution; unsound local/temporary references stored
+  into observed values are `E0408`. Observed field/index paths are tracked
+  precisely: a later move overlapping an observed path is `E0357`, while
+  disjoint field moves and mutations are allowed; a move in a deferred body
+  clears the binding's drop flag. A deferred body may not transfer control out
+  (`return`/`?`/`break`/`continue` targeting outside), and `defer` outside a
+  direct block item is `E0357`.
 * `match (scrutinee) { pattern [if guard] => stmt ... }` is an exhausted
   statement over an enum/bool/integer scrutinee; patterns include `_`, bool
   and integer literals (including negative), and `Enum::Variant` with payload
@@ -469,7 +521,15 @@ i32 main() {
   the arm scope; duplicate/unreachable arms and incompatible patterns are
   `E0326`, and unguarded coverage (guards do not count) is required (`E0325`).
   A directly-named local scrutinee is shared-borrowed and not moved; other
-  scrutinee expressions are evaluated once. No fallthrough.
+  scrutinee expressions are evaluated once. A reference scrutinee (`e: &E` or
+  `&mut E`, `*e`, or an enum place reached through a reference such as `r.f`)
+  is a *reference match*: the enum is read where it lives and neither moved
+  nor dropped, so recursive enums can be walked through references. Copy
+  payloads bind by copied value; any other payload binds as a shared `&P`
+  reference to the payload inside the scrutinee (read-only: writing is
+  `E0404`, moving out is `E0407`, escaping the arm is `E0408`, and a payload
+  holding `&mut` is `E0402`). Bindings see the enum as it was when the match
+  began, even if an arm replaces it through the reference. No fallthrough.
 * `return [expr];` must match function return type (`E0308`); non-void
   functions must structurally guarantee a return (`E0312`; `while`/`for`/
   `loop`/`do ... while` never guarantee it).
@@ -502,11 +562,21 @@ ensures result == x + 1;
 ## Modules and packages
 
 Top-level declarations are module-private unless marked `pub`; cross-module
-references to non-`pub` items report `E0368`.
+references to non-`pub` items report `E0371`. Non-`pub` items are
+independently scoped per module, so two modules may each define private
+`helper`, `Box`, `LIMIT`, `counter`, or trait/impl names without colliding.
+Unqualified lookup inside a module resolves its own private declaration first,
+then visible `pub` declarations (including prelude), then builtins. `pub`
+items inhabit the shared cross-module namespace; duplicate names in one
+module and duplicate `pub` names across modules are `E0302`. The shared
+public namespace is an intentional design choice (imports introduce no module
+qualifier/alias, and public names are referenced unqualified), so libraries
+loaded together give public exports distinct names. Prototypes and
+definitions must agree on `pub` (`E0359`).
 
 
 Top-level `import a::b;` loads modules from the entry directory, stdlib root,
-or package dependency roots (§14). All declarations share one namespace;
+or package dependency roots (§14).
 missing modules are `E0341`, cycles `E0340`, duplicates `E0302`. The prelude
 is auto-imported. A directory with `lang.toml` is an optional package with
 path dependencies, features, `lang.lock`, `--locked`/`--offline`, and vendor
@@ -536,15 +606,42 @@ support; single-file programs need no manifest. See
   contain references (`E0349`), and reference-containing types are not Send
   (`E0332`). Binding a call result returning a reference to a reference local,
   returning a call result reference, and assigning through a returned
-  reference remain unsupported. Outer non-Copy values cannot move inside
-  loops.
-* **Slices and raw pointers:** `&arr`/`&mut arr` and `&arr[lo..hi]` borrow local
-  fixed arrays as checked slices following reference borrow rules; slice
-  indexing `s[i]` and range slicing `s[lo..hi]` trap `R0010` out of bounds;
-  slice-context literals `[e0, ...]` allocate fresh process-lifetime runtime
-  storage (`R0013` on failure, max 65,536 elements; empty `[]` allowed).
-  `slice_len(s)` returns the dynamic length. Raw pointers are created only
-  inside `unchecked` (`&x as *T`/`&mut x as *mut T`, slice casts, `0 as *T`),
+  reference remain unsupported. Call arguments use two-phase mutably reserved
+  borrows: reads and nested temporary borrows during argument evaluation are
+  allowed, and disjoint direct field borrows of one struct (`add(&mut s.a,
+  &s.b)`) do not conflict. Non-Copy temporaries from calls, methods, struct
+  literals, enum variants, parenthesized expressions, match results, and
+  nested field/index places of temporaries can be borrowed as `&T`/`&mut T`;
+  the materialized temporary lives through the call/statement (mutations
+  through `&mut` nested places update it in place, and temporary array index
+  borrows check `R0010`) and is destroyed at the end of the full expression in
+  reverse creation order (traps skip cleanup; storing a temporary reference in
+  a local/aggregate is `E0408`). A value moved in a branch that definitely exits
+  (for example an early `return`) is not considered moved afterward. Outer
+  non-Copy values cannot move inside loops except as the right-hand side of
+  an assignment that reinitializes that same local (`d = push(d, i)`).
+* **Slices and raw pointers:** `&arr`/`&mut arr` and `&arr[lo..hi]` (open
+  ranges `[..]`, `[lo..]`, `[..hi]` are accepted) borrow local fixed arrays as
+  checked slices following reference borrow rules. `&v[..]`/`&mut v[..]` and
+  `&v[lo..hi]`/`&mut v[lo..hi]` borrow a stable `Vec[T]` place (local, nested
+  struct field, global in a single-threaded program, `&Vec[T]`/`&mut Vec[T]`
+  reference, dereferenced reference, or call-returned `&Vec[T]`) as a checked
+  slice view over its live slots (explicit `&`/`&mut` required; temporary
+  by-value `Vec` results cannot be sliced); a view freezes the vector root
+  until its borrow ends. Elements may be any storable value type without
+  references, slices, or `Thread` — including structs, enums, nested
+  collections, and drop-managed values. Views never move or destroy elements:
+  Copy field reads (`s[i].x`, nested fields) and `&s[i]`/`&mut s[i]` element
+  references work without moving, non-Copy element value reads are `E0407`,
+  and writes through `&mut [T]` (`s[i] = v`, `s[i].f = v`) replace and destroy
+  the old value in place. Slice indexing `s[i]`, element references
+  `&s[i]`/`&mut s[i]`, and range slicing `s[lo..hi]` trap `R0010` out of
+  bounds; slice-context literals `[e0, ...]` allocate fresh process-lifetime
+  runtime storage (`R0013` on failure, max 65,536 elements; empty `[]`
+  allowed). Slice locals may also initialize from slice-returning calls whose
+  borrowed arguments are lexically tracked. `slice_len(s)` returns the
+  dynamic length. Raw pointers are created only inside `unchecked`
+  (`&x as *T`/`&mut x as *mut T`, slice casts, `0 as *T`),
   dereferenced/stored/written with `*p`/`*p = v`, and offset with `p ± i64`
   (`p += n`/`p -= n`); any such operation outside `unchecked` is `E0368`, null
   deref/arithmetic traps `R0014`, and pointer-poison/dangling/OOB use is the
@@ -557,10 +654,15 @@ support; single-file programs need no manifest. See
   `mutex`/`mutex[T]`, and `atomic`/`atomic[T]` are Copy Send/Share handles
   (`spec/concurrency.md` §10): bare `chan`/`atomic` are `i64`, bare `mutex`
   has no payload; `chan[T]`/`mutex[T]` require Send non-drop payloads,
-  `atomic[T]` accepts `bool`/`i32`/`i64`/`u32`/`u64`, and `*_ord` builtins
-  accept string-literal atomic orderings/fences. `select { ... }` chooses
-  ready `chan_recv`/`chan_send`/`chan_closed`/`default` arms with
-  deterministic cyclic fairness; `scope { ... }` auto-joins scoped spawns and
+  `atomic[T]` accepts `bool`/`i8`/`i32`/`i64`/`u8`/`u32`/`u64`, and `*_ord`
+  builtins accept string-literal atomic orderings/fences. `chan_recv_opt(c)`
+  and `chan_try_recv_opt(c)` return `Option[T]` from a `chan[T]` (blocking, or
+  non-blocking) without a dummy predeclared out variable; both return `None`
+  on empty/closed-empty and move the payload into `Some` when available.
+  `select { ... }` chooses ready
+  `chan_recv`/`chan_send`/`chan_closed`/`default` arms with
+  deterministic cyclic fairness (the `chan_*_opt` forms are not select arms);
+  `scope { ... }` auto-joins scoped spawns and
   permits Share-checked borrows of enclosing locals; `async f(args)`/`await`
   run FIFO M:N tasks (`task_set_workers`, `task_cancel`, `task_cancelled`,
   `task_sleep_ms`); `atomic_wait`/`atomic_wake_*` require `unchecked`.
@@ -598,7 +700,7 @@ emitted only by `aegir lint`.
 
 M5 keeps the M4 language surface and adds bounded file/program-argument
 builtins: `fs_read_file(str, &mut str) -> bool`, `fs_write_file(str, str) ->
-bool`, `fs_exists(str) -> bool`, `arg_count() -> i32`, and `arg_at(i32) ->
+bool`, `fs_exists(str) -> bool`, `fs_list_dir(str, &mut str) -> bool`, `arg_count() -> i32`, and `arg_at(i32) ->
 str` (program arguments after `--` in `aegir run`). It also adds the `E0347`
 removed/changed syntax diagnostic and the `W0200` deprecation lint warning.
 See [`spec/03-types.md`](../../spec/03-types.md) §03.2,
@@ -614,23 +716,40 @@ These additions extend M5 without changing existing programs:
   (variant 0 success, variant 1 error). Success unwraps; `Err`/`None` returns
   early after `ensures` checks and active destructor drops. Differing error
   types convert through the prelude `From[E]` trait (`impl From[S] for T`);
-  missing/ambiguous/invalid conversions are `E0409`, and success/return shape
-  mismatches are `E0348`.
+  missing/ambiguous/invalid conversions are `E0409`, and Option/non-Option or
+  non-result-like shape mismatches are `E0348`. The operand's success payload
+  type may differ from the enclosing function's success payload type.
 * **Destructors `drop`:** `drop Type { ... }` declares deterministic RAII for
   a non-generic struct; the implicit value parameter `self` is read as
   `self.field` (moving `self` is `E0349`). Destructors run in reverse
   declaration order on scope exit, `return`, `break`/`continue`, `?`, and
-  temporary discard; reassignment destroys the old live value and moves clear
-  the drop flag. Drop-managed types cannot be stored in aggregate fields or
-  payloads (`E0349`).
-* **Field move-out:** reading a non-Copy struct field as a value consumes the
-  root binding conservatively (`E0401` on reuse); moving a field out of a
-  `drop` type is `E0349`.
+  temporary discard (including borrowed non-Copy temporaries at the end of
+  their full expression); reassignment destroys the old live value and moves
+  (including moves in deferred bodies) clear the drop flag. Drop-managed types
+  cannot be stored in aggregate fields or payloads (`E0349`).
+* **Field move-out and nested assignment:** reading a non-Copy struct field as
+  a value consumes the root binding conservatively (`E0401` on reuse); moving
+  a field out of a `drop` type is `E0349`. Nested field assignment and compound
+  update (`o.i.x = v`, `o.i.x += v`, through locals, references, and globals,
+  including non-Copy fields) resolve the place once, write back through the
+  chain, and destroy a replaced drop-managed field exactly once (sharing
+  write-back/no-double-drop behavior across VM/C/LLVM/native/reference).
 * **Unchecked boundary:** `unchecked "annotation" { ... }` is an explicit
   lexical block requiring a non-empty printable invariant/proof annotation
   (`E0350`); `waiver: <id>` annotations are validated against
   `spec/unchecked-waivers.toml` by `aegir audit`, which also rejects
   non-printable annotation bytes. Checks are never disabled.
+* **Plain-data Copy structs:** `@copy struct S { ... }` marks a non-generic
+  struct whose fields are all bool/integer/float scalars as Copy (assignments
+  and calls copy it instead of moving it).
+* **Scoped spawns:** inside a `scope { ... }` block, `spawn f();` as an expression statement is accepted without a handle; the scope joins it on exit.
+* **Tests and library modules:** `@test` marks a top-level zero-parameter
+  `void` function for `aegir test`; `aegir test` runs test functions in a
+  mainless module by synthesizing an entry that calls each one in declaration
+  order. `aegir check` and `aegir build` accept a mainless module as a library
+  when its entry module has a `pub` declaration or `@test`; `aegir build`
+  emits a relocatable library object/requested `--emit` view instead of an
+  executable, while `aegir run` still requires `main` (`E0315`).
 * **C ABI:** `@repr(c)` marks a non-generic struct as C-layout (fields checked
   with `E0351`, size/alignment/offset `_Static_assert`s emitted);
   `extern "C" Ret name(params) { body }` exports an Aegir function under the
@@ -750,6 +869,7 @@ parameter; see the language reference entries below and
 
 Concurrency extension (accepted, §10.6–§10.12): generic payload handles
 `chan[T]`/`mutex[T]`/`atomic[T]` (Send/Copy/drop bounds, try/closed probes,
+value-returning `chan_recv_opt`/`chan_try_recv_opt` Option receives,
 `mutex_get`/`mutex_swap`), explicit atomic orderings and fences via `*_ord`
 string-literal builtins (`E0373`), `select { chan_recv(...) | chan_send(...) |
 chan_closed(...) | default => stmt }` with deterministic cyclic fairness
@@ -763,7 +883,7 @@ work-stealing stackful M:N worker pool with `task_cancel`/`task_cancelled`/
 `collections::lockfree`, `@thread_local` globals with per-thread allocator
 builtins, and Send/Share marker impls/opt-out (`E0439`/`E0440`/`E0441`).
 
-Still deferred: `i8`/`i16`/`u8`/`u16`, `usize`/`isize`, user-defined/generic
+Still deferred: `i16`/`u16`, `usize`/`isize`, user-defined/generic
 exception types, trait objects/dynamic dispatch, blanket trait implementations
 and higher-order/curried higher-kinded forms, non-Copy generic collections,
 printf-style string format macros, custom/non-C calling conventions, forced

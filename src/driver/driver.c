@@ -94,8 +94,9 @@ static const char *const HELP_TEXT =
     "\n"
     "commands:\n"
     "  run      compile and execute an .agr file or package (VM by default;\n"
-    "           --release builds and runs the native C backend)\n"
-    "  build    compile an .agr file or package to a native executable (C, direct LLVM IR, or native machine code)\n"
+    "           --release builds and runs the native C backend; requires main)\n"
+    "  build    compile an .agr file or package to a native executable (C, direct LLVM IR, or native machine code),\n"
+    "           or to a library object/--emit view for an accepted mainless library module\n"
     "  check    parse and typecheck without lowering or executing\n"
     "  verify   extract and discharge contract proof obligations\n"
     "  fmt      format sources to the canonical style (--check/--stdin/--config)\n"
@@ -482,7 +483,7 @@ static int usage_error_quoted(const char *prefix, const char *tok,
         strcmp(suffix, "'") == 0) {
         const char *sug = suggest_among(tok, flags,
                                         sizeof(flags) / sizeof(flags[0]));
-        if (sug != NULL) {
+        if (sug != NULL && strcmp(sug, tok) != 0) {
             err_str(" (did you mean '");
             err_str(sug);
             err_str("'?)");
@@ -515,7 +516,7 @@ static void compile_result_destroy(CompileResult *c) {
 
 /* Returns 0 on success, 1 on diagnostic, 2 on usage error. */
 static int compile_source_path(const char *path, CompileResult *out,
-                               StageTimes *st) {
+                               StageTimes *st, bool allow_no_main) {
     Diag diag;
     int err_no = 0;
     int rc;
@@ -553,7 +554,8 @@ static int compile_source_path(const char *path, CompileResult *out,
         return 1;
     }
     t0 = timing_now_ms();
-    if (aegir_compile_check(out, &diag) != 0) {
+    if ((allow_no_main ? aegir_compile_check_library(out, &diag)
+                       : aegir_compile_check(out, &diag)) != 0) {
         timing_add(st, STAGE_SEMA, t0);
         aegir_compile_render_diag(out, path, &diag, g_json_diags);
         compile_result_destroy(out);
@@ -620,7 +622,7 @@ done:
 
 static int compile_check_only(const char *path, StageTimes *st) {
     CompileResult c;
-    int rc = compile_source_path(path, &c, st);
+    int rc = compile_source_path(path, &c, st, true);
     if (rc != 0) {
         return rc;
     }
@@ -630,7 +632,7 @@ static int compile_check_only(const char *path, StageTimes *st) {
 
 static int run_vm_file(const char *path, StageTimes *st) {
     CompileResult c;
-    int rc = compile_source_path(path, &c, st);
+    int rc = compile_source_path(path, &c, st, false);
     if (rc != 0) {
         return rc;
     }
@@ -2693,7 +2695,7 @@ static int run_vm_file_capture(const char *path, StageTimes *st, char **out,
     *out_len = 0;
     *err_len = 0;
     *ran = false;
-    rc = compile_source_path(path, &c, st);
+    rc = compile_source_path(path, &c, st, false);
     if (rc != 0) {
         return rc;
     }
@@ -2893,9 +2895,9 @@ static bool build_lto_split_plan(const BcModule *mod, const CompileResult *c,
 }
 
 /* Optimized C is compiled in parts of about this many bytecode instructions.
- * A program below twice this size stays one unit. The division depends only on
- * the program, so output is the same for every -j. */
-#define C_UNIT_CODE 12000u
+ * A program below twice this size stays one unit. The plan depends only on the
+ * live functions, so output is the same for every -j. */
+#define C_UNIT_CODE 1000u
 #define C_UNIT_CODE_O0 40000u
 #define C_UNIT_MAX 64u
 
@@ -2996,36 +2998,42 @@ static bool split_plan_assign(const BcModule *mod, const uint32_t *owner,
     return true;
 }
 
-/* Divide a large program into runs of neighbouring functions. A part ends at
- * the end of a source module once it is half full, and otherwise only at every
- * eighth function, so that a small edit rarely moves the later boundaries. */
+/* Divide a large program into groups of neighbouring functions. A small
+ * program stays one unit. Group edges depend on the live-function count and
+ * fixed block size rather than exact code sizes, so editing a function body
+ * recompiles only its own group. Functions larger than a unit are isolated so
+ * the C compiler never has to optimize several huge functions together. */
+#define C_BLOCK_FUNCS 4u
+
 static bool build_size_split_plan(const BcModule *mod, const CompileResult *c,
                                   int opt_level, SplitPlan *out,
                                   const char **err) {
     size_t limit = c_unit_code(opt_level);
     size_t total = 0;
-    size_t filled = 0;
-    uint32_t unit = 0;
+    size_t live_count = 0;
+    size_t max_isolated;
+    size_t budget;
+    size_t block;
+    size_t unit = 0;
+    size_t in_block = 0;
+    uint32_t unit_count;
     uint32_t *owner;
     bool *live;
-    const SourceModule *last = NULL;
-    uint32_t i;
     bool ok = false;
+    uint32_t i;
+    (void)c;
     memset(out, 0, sizeof(*out));
-    for (i = 0; i < mod->nfuncs; i++) {
-        total += mod->funcs[i].code_len;
-    }
-    if (total < 2u * limit) {
-        return true;
-    }
-    owner = (uint32_t *)calloc(mod->nfuncs, sizeof(uint32_t));
-    live = (bool *)calloc(mod->nfuncs, sizeof(bool));
+    owner = (uint32_t *)calloc(mod->nfuncs == 0 ? 1u : mod->nfuncs,
+                               sizeof(uint32_t));
+    live = (bool *)calloc(mod->nfuncs == 0 ? 1u : mod->nfuncs, sizeof(bool));
     if (owner == NULL || live == NULL || !mark_live_functions(mod, live)) {
         goto done;
     }
-    total = 0;
     for (i = 0; i < mod->nfuncs; i++) {
-        total += live[i] ? mod->funcs[i].code_len : 0u;
+        if (live[i]) {
+            total += mod->funcs[i].code_len;
+            live_count++;
+        }
     }
     if (total < 2u * limit) {
         ok = true;
@@ -3034,29 +3042,62 @@ static bool build_size_split_plan(const BcModule *mod, const CompileResult *c,
     if (total / limit >= C_UNIT_MAX / 2u) {
         limit = total / (C_UNIT_MAX / 2u) + 1u;
     }
+    /* Keep the number of groups bounded even for very large programs, while
+     * leaving room for isolated oversized functions. */
+    max_isolated = total / limit + 2u;
+    if (max_isolated >= C_UNIT_MAX) {
+        max_isolated = C_UNIT_MAX - 2u;
+    }
+    budget = C_UNIT_MAX - max_isolated;
+    block = (live_count + budget - 1u) / budget;
+    if (block < C_BLOCK_FUNCS) {
+        block = C_BLOCK_FUNCS;
+    }
     for (i = 0; i < mod->nfuncs; i++) {
-        const FunctionDecl *fd =
-            c->prog != NULL && i < c->prog->nfuncs ? c->prog->funcs[i] : NULL;
-        const SourceModule *sm = last;
-        size_t line = 0;
-        size_t col = 0;
         if (!live[i]) {
             continue;
         }
-        if (fd != NULL && !source_map_lookup(&c->map, fd->name_offset, &line,
-                                             &col, &sm)) {
-            sm = last;
-        }
-        if ((filled >= limit / 2u && sm != last) ||
-            (filled >= limit && i % 8u == 0) || filled >= 2u * limit) {
+        if (mod->funcs[i].code_len > limit) {
+            if (in_block > 0u) {
+                unit++;
+                in_block = 0u;
+            }
+            owner[i] = (uint32_t)unit;
             unit++;
-            filled = 0;
+            continue;
         }
-        last = sm;
-        filled += mod->funcs[i].code_len;
-        owner[i] = unit;
+        if (in_block == block) {
+            unit++;
+            in_block = 0u;
+        }
+        owner[i] = (uint32_t)unit;
+        in_block++;
     }
-    out->nunits = (size_t)unit + 1u;
+    unit_count = (uint32_t)(unit + (in_block > 0u ? 1u : 0u));
+    if (unit_count > 1u) {
+        /* Do not leave a tiny final block of its own; it shares a unit with
+         * the previous group, unless it holds an oversized function. */
+        size_t last = (size_t)unit_count - 1u;
+        size_t count = 0;
+        bool oversized = false;
+        for (i = 0; i < mod->nfuncs; i++) {
+            if (live[i] && owner[i] == (uint32_t)last) {
+                count++;
+                if (mod->funcs[i].code_len > limit) {
+                    oversized = true;
+                }
+            }
+        }
+        if (!oversized && count < block) {
+            for (i = 0; i < mod->nfuncs; i++) {
+                if (live[i] && owner[i] == (uint32_t)last) {
+                    owner[i] = (uint32_t)(last - 1u);
+                }
+            }
+            unit_count--;
+        }
+    }
+    out->nunits = (size_t)unit_count;
     ok = out->nunits < 2u || split_plan_assign(mod, owner, live, out);
     if (out->nunits < 2u) {
         out->nunits = 0;
@@ -3168,19 +3209,23 @@ static size_t unit_jobs(const BuildOptions *bo) {
         return (size_t)bo->jobs;
     }
     cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    return cpus < 1 ? 1u : cpus > 8 ? 8u : (size_t)cpus;
+    return cpus < 1 ? 1u : cpus > 16 ? 16u : (size_t)cpus;
 }
 
 /* Build every part, several at a time. Returns the status of the first part
- * that failed. */
+ * that failed. Larger parts are started first so the longest compilation is
+ * not left for the last wave; object names and link order do not change. */
 static int build_units(const UnitBuild *u) {
     size_t nunits = u->plan->nunits;
     size_t max_jobs = unit_jobs(u->bo);
     pid_t *pids;
+    size_t *order;
+    size_t *weight;
     size_t next = 0;
     size_t active = 0;
     size_t failed = nunits;
     int fail_rc = 0;
+    size_t i;
     if (max_jobs <= 1u) {
         for (next = 0; next < nunits && fail_rc == 0; next++) {
             fail_rc = build_unit(u, next);
@@ -3188,9 +3233,36 @@ static int build_units(const UnitBuild *u) {
         return fail_rc;
     }
     pids = (pid_t *)calloc(nunits, sizeof(pid_t));
-    if (pids == NULL) {
+    order = (size_t *)calloc(nunits, sizeof(size_t));
+    weight = (size_t *)calloc(nunits, sizeof(size_t));
+    if (pids == NULL || order == NULL || weight == NULL) {
+        free(pids);
+        free(order);
+        free(weight);
         err_str("aegir: error: out of memory compiling units\n");
         return UNIT_REPORTED;
+    }
+    for (i = 0; i < nunits; i++) {
+        size_t k;
+        size_t w = 0;
+        for (k = 0; k < u->mod->nfuncs; k++) {
+            if (u->plan->defs[i][k]) {
+                w += u->mod->funcs[k].code_len;
+            }
+        }
+        order[i] = i;
+        weight[i] = w;
+    }
+    for (i = 1; i < nunits; i++) {
+        size_t cur = order[i];
+        size_t j = i;
+        while (j > 0 && (weight[cur] > weight[order[j - 1u]] ||
+                         (weight[cur] == weight[order[j - 1u]] &&
+                          cur < order[j - 1u]))) {
+            order[j] = order[j - 1u];
+            j--;
+        }
+        order[j] = cur;
     }
     (void)fflush(NULL);
     while ((next < nunits && fail_rc == 0) || active > 0) {
@@ -3198,6 +3270,7 @@ static int build_units(const UnitBuild *u) {
         pid_t pid;
         size_t k;
         while (active < max_jobs && next < nunits && fail_rc == 0) {
+            size_t ui = order[next];
             pid = fork();
             if (pid < 0) {
                 if (active > 0) {
@@ -3207,9 +3280,10 @@ static int build_units(const UnitBuild *u) {
                 break;
             }
             if (pid == 0) {
-                _exit(build_unit(u, next));
+                _exit(build_unit(u, ui));
             }
-            pids[next++] = pid;
+            pids[ui] = pid;
+            next++;
             active++;
         }
         if (active == 0) {
@@ -3223,7 +3297,7 @@ static int build_units(const UnitBuild *u) {
             fail_rc = 1;
             break;
         }
-        for (k = 0; k < next; k++) {
+        for (k = 0; k < nunits; k++) {
             if (pids[k] == pid) {
                 int rc = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
                 pids[k] = 0;
@@ -3236,6 +3310,8 @@ static int build_units(const UnitBuild *u) {
             }
         }
     }
+    free(weight);
+    free(order);
     free(pids);
     return fail_rc;
 }
@@ -3268,12 +3344,16 @@ static int build_native(BuildOptions *bo, bool run_after,
     char cache_key[65] = {0};
     bool cache_hit = false;
     bool is_native;
+    bool has_main = false;
+    bool library_obj = false;
     int result = 1;
     SplitPlan split_plan;
     bool have_split = false;
     size_t split_nunits = 0;
     char **unit_src = NULL;
     char **unit_obj = NULL;
+    bool *single_live = NULL;
+    bool *single_shared = NULL;
     size_t ui;
 
     memset(&decoded, 0, sizeof(decoded));
@@ -3326,7 +3406,7 @@ static int build_native(BuildOptions *bo, bool run_after,
             }
         }
     }
-    rc = compile_source_path(bo->input, &c, st);
+    rc = compile_source_path(bo->input, &c, st, !run_after);
     if (rc != 0) {
         return rc;
     }
@@ -3337,18 +3417,28 @@ static int build_native(BuildOptions *bo, bool run_after,
         goto done;
     }
     timing_add(st, STAGE_IR, t0);
+    has_main = mod->main_index < mod->nfuncs;
+    library_obj = !has_main && bo->emit == NULL;
+    if (!has_main) {
+        bo->no_cache = true;
+    }
     /* Above -O0 the optimizer verifies the module it gets and the module it
      * leaves behind, with nothing in between. */
     t0 = timing_now_ms();
-    if (bo->opt_level <= 0 && !bc_verify(mod, &err)) {
+    if (bo->opt_level <= 0 &&
+        !(has_main ? bc_verify(mod, &err)
+                   : bc_verify_library(mod, &err))) {
         timing_add(st, STAGE_VERIFY, t0);
         internal_error_report(err != NULL ? err : "verification failed");
         goto done;
     }
     timing_add(st, STAGE_VERIFY, t0);
     t0 = timing_now_ms();
-    if (!optimize_module_ex(mod, bo->opt_level, bo->check_elision,
-                            !bo->trap_frames, &stats, &err)) {
+    if (!(has_main ? optimize_module_ex(mod, bo->opt_level, bo->check_elision,
+                                        !bo->trap_frames, &stats, &err)
+                   : optimize_module_library(mod, bo->opt_level,
+                                             bo->check_elision, &stats,
+                                             &err))) {
         timing_add(st, STAGE_OPT, t0);
         internal_error_report(err != NULL ? err : "optimizer failed");
         goto done;
@@ -3584,7 +3674,7 @@ static int build_native(BuildOptions *bo, bool run_after,
     }
     is_native = strcmp(backend_name_of(bo), "native") == 0 &&
                 bo->emit == NULL;
-    if (bo->emit == NULL && bo->lto &&
+    if (bo->emit == NULL && has_main && bo->lto &&
         (bo->pkg_active || (bo->pkg != NULL && bo->pkg->active))) {
         const char *perr = NULL;
         if (!build_lto_split_plan(mod, &c, &split_plan, &perr)) {
@@ -3593,7 +3683,7 @@ static int build_native(BuildOptions *bo, bool run_after,
             goto done;
         }
         have_split = split_plan.nunits > 1;
-    } else if (bo->emit == NULL && !bo->lto &&
+    } else if (bo->emit == NULL && has_main && !bo->lto &&
                strcmp(backend_name_of(bo), "c") == 0 &&
                (bo->pgo_generate == NULL || bo->pgo_generate[0] == '\0') &&
                (bo->pgo_use == NULL || bo->pgo_use[0] == '\0')) {
@@ -3611,7 +3701,7 @@ static int build_native(BuildOptions *bo, bool run_after,
             err_str("aegir: error: cannot locate Aegir runtime (librt.a/rt.h)\n");
             goto done;
         }
-        if (is_native && rt_lib == NULL) {
+        if (is_native && has_main && rt_lib == NULL) {
             err_str("aegir: error: native backend requires prebuilt librt.a (run make)\n");
             goto done;
         }
@@ -3712,6 +3802,30 @@ static int build_native(BuildOptions *bo, bool run_after,
             memset(&eo, 0, sizeof(eo));
             eo.trap_frames = bo->trap_frames;
             eo.source_path = bo->input;
+            if (bo->emit == NULL && has_main &&
+                strcmp(backend_name_of(bo), "llvm") != 0) {
+                single_live = (bool *)calloc(
+                    mod->nfuncs == 0u ? 1u : mod->nfuncs, sizeof(bool));
+                single_shared = (bool *)calloc(
+                    mod->nfuncs == 0u ? 1u : mod->nfuncs, sizeof(bool));
+                if (single_live == NULL || single_shared == NULL ||
+                    !mark_live_functions(mod, single_live)) {
+                    free(single_live);
+                    free(single_shared);
+                    single_live = NULL;
+                    single_shared = NULL;
+                    internal_error_report("out of memory planning live functions");
+                    goto done;
+                }
+                /* Only functions reachable from entry points can run; the
+                 * optimizer leaves inlined originals behind, and compiling
+                 * them costs C compiler time for no code. */
+                eo.emit_defs = single_live;
+                eo.shared = single_shared;
+                eo.emit_main = true;
+                eo.define_globals = true;
+                eo.copy_small = false;
+            }
             t0 = timing_now_ms();
             if (strcmp(backend_name_of(bo), "llvm") == 0) {
                 EmitLlvmOptions lo;
@@ -3813,7 +3927,15 @@ static int build_native(BuildOptions *bo, bool run_after,
         gen_obj = cached_obj_copy;
     }
     t0 = timing_now_ms();
-    if (have_split) {
+    if (library_obj) {
+        /* A mainless module builds as a library object rather than an
+         * executable; no linker entry point is needed. */
+        if (!copy_binary_atomic(gen_obj, out_path)) {
+            err_str("aegir: error: cannot write library object\n");
+            goto done;
+        }
+        rc = 0;
+    } else if (have_split) {
         rc = invoke_cc_link((const char *const *)unit_obj, split_nunits,
                             "aegir_link_out", rt_lib, rt_src, bo->links,
                             bo->nlinks, bo, tmpdir);
@@ -3843,7 +3965,9 @@ static int build_native(BuildOptions *bo, bool run_after,
         }
         goto done;
     }
-    if (run_after) {
+    if (library_obj) {
+        /* already installed above */
+    } else if (run_after) {
         if (rename(out_tmp, out_path) != 0) {
             err_str("aegir: error: cannot write output executable\n");
             goto done;
@@ -3852,10 +3976,11 @@ static int build_native(BuildOptions *bo, bool run_after,
         err_str("aegir: error: cannot write output executable\n");
         goto done;
     }
-    if (!have_split && !cache_hit && cache_dir != NULL && cache_key[0] != '\0') {
+    if (has_main && !have_split && !cache_hit && cache_dir != NULL &&
+        cache_key[0] != '\0') {
         (void)native_cache_store(cache_dir, cache_key, gen_obj);
     }
-    if (bo->pkg != NULL && !bo->no_cache && bo->emit == NULL &&
+    if (has_main && bo->pkg != NULL && !bo->no_cache && bo->emit == NULL &&
         bo->nlinks == 0 && bo->pkg->cache_key != NULL) {
         (void)pkg_cache_store_file(bo->pkg, out_path);
     }
@@ -3927,6 +4052,8 @@ done:
     free(rt_src);
     free(cache_obj);
     free(cache_dir);
+    free(single_live);
+    free(single_shared);
     compile_result_destroy(&c);
     return result;
 }
@@ -4319,6 +4446,7 @@ static int cmd_run(int argc, char **argv) {
     bool release = false;
     bool verbose = false;
     bool json = false;
+    bool lto = false;
     StageTimes st;
     int i = 2;
     int rc;
@@ -4338,8 +4466,18 @@ static int cmd_run(int argc, char **argv) {
             }
             break;
         }
+        if (strcmp(tok, "--help") == 0 || strcmp(tok, "-h") == 0) {
+            printf("usage: aegir run <file.agr> [--release] [--lto] "
+                   "[--backend=c|llvm|native] [-v] [--json] [-- args...]\n");
+            return 0;
+        }
         if (strcmp(tok, "--release") == 0) {
             release = true;
+            i++;
+            continue;
+        }
+        if (strcmp(tok, "--lto") == 0) {
+            lto = true;
             i++;
             continue;
         }
@@ -4437,6 +4575,7 @@ static int cmd_run(int argc, char **argv) {
         bo.prog_args = prog_args;
         bo.nprog_args = nprog_args;
         bo.config = po.config;
+        bo.lto = lto;
         if (!po.no_cache) {
             if (pkg.active) {
                 pkg_fill_cache_identity(&po);
@@ -5404,7 +5543,7 @@ static int cmd_verify(int argc, char **argv) {
         return usage_error("--emit-lean cannot be combined with --json");
     }
     g_json_diags = opts.json;
-    rc = compile_source_path(path, &c, &st);
+    rc = compile_source_path(path, &c, &st, false);
     if (rc != 0) {
         g_json_diags = false;
         timing_output(&st, verbose, opts.json);

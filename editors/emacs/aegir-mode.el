@@ -12,7 +12,7 @@
   "Aegir reserved keywords.")
 
 (defconst aegir-types
-  '("void" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "chan"
+  '("void" "bool" "i8" "i32" "i64" "u8" "u32" "u64" "f32" "f64" "str" "chan"
     "mutex" "atomic")
   "Aegir built-in type keywords.")
 

@@ -142,15 +142,18 @@ Spec: §01.1, §01.8, §01.10, §01.12.
 
 **Base message:** `unterminated string literal`
 
-**Meaning:** the closing `"` is missing before EOF or a raw line terminator,
-or a backslash is followed by a line terminator or EOF. This includes an
-interpolated string literal `$"..."` whose literal text, nested string, or
-`{` placeholder is left unclosed. Reported at the opening `"` of the
-innermost unterminated literal.
+**Meaning:** the closing delimiter is missing before EOF: an ordinary `"..."`
+literal reaches EOF or a raw line terminator, a `"""..."""` multi-line literal
+or a raw `r"..."`/`r#"..."#` literal reaches EOF, a backslash in an ordinary
+literal is followed by a line terminator or EOF, or an interpolated string
+literal `$"..."` whose literal text, nested string, or `{` placeholder is
+left unclosed. Reported at the opening `"` (or opening `r` for a raw string)
+of the innermost unterminated literal.
 
 **When it fires:** during lexing when a string or interpolated string literal
-reaches EOF, raw LF/CR in literal text, or backslash followed by line end/EOF
-before its closing quote, or a placeholder reaches EOF before `}`.
+reaches EOF, raw LF/CR in an ordinary literal, or backslash followed by line
+end/EOF before its closing quote, an unclosed `"""` or raw delimiter is seen,
+or a placeholder reaches EOF before `}`.
 
 **Trigger:**
 
@@ -158,8 +161,9 @@ before its closing quote, or a placeholder reaches EOF before `}`.
 i32 main() { print_str("hi); return 0; }
 ```
 
-**Fix:** close the string on the same line; use `\n` for a newline inside a
-string literal.
+**Fix:** close the string before the line ends; use `\n` for a newline inside
+an ordinary string literal, or use `"""..."""`/a raw string for multi-line
+text.
 
 ```agr
 i32 main() {
@@ -209,8 +213,9 @@ Spec: §01.4.
 
 **Base message:** `invalid escape sequence`
 
-**Meaning:** inside a string or interpolated literal chunk, `\` is followed
-by a byte other than `n`, `t`, `r`, `\`, `"`, or `0`. Reported at the `\`.
+**Meaning:** inside an ordinary, multi-line, or interpolated literal chunk,
+`\` is followed by a byte other than `n`, `t`, `r`, `\`, `"`, `0`, or a
+valid `xNN` escape. Raw strings do not process escapes. Reported at the `\`.
 
 **When it fires:** during lexing when a backslash in a string or
 interpolated literal chunk is followed by any byte other than the six allowed
@@ -315,10 +320,11 @@ Spec: §01.6.
 
 **Base message:** `string literal exceeds 65535 bytes`
 
-**Meaning:** the decoded value of a string literal is longer than 65,535
-bytes (escapes decode to one byte; UTF-8 characters count by byte length).
-For an interpolated literal `$"..."`, the sum of all decoded literal chunks
-must also be at most 65,535 bytes. Reported at the opening `"`.
+**Meaning:** the decoded value of a string literal (ordinary, multi-line, or
+raw) is longer than 65,535 bytes (escapes decode to one byte; UTF-8
+characters count by byte length). For an interpolated literal `$"..."`, the
+sum of all decoded literal chunks must also be at most 65,535 bytes. Reported
+at the opening `"` (or opening `r` for a raw string).
 
 **When it fires:** during lexing when a string literal's decoded byte length,
 or the total decoded literal chunks of one interpolated literal, exceeds
@@ -588,10 +594,13 @@ Spec: §03.3, §03.6.
 **Meaning:** a local variable or block constant is redeclared in the same
 block scope (including a parameter name at the top level of the function
 body), or two top-level functions share a name, or a function has a builtin's
-name, or a module constant duplicates a function/builtin/module constant name.
-Reported at the second declaration's identifier. Inner-block shadowing
-(including a block constant shadowing a module constant or outer local) is
-**allowed** and is not E0302.
+name, or a module constant duplicates a function/builtin/module constant name,
+or two modules export the same `pub` declaration into the shared public
+namespace (`spec/modules.md` §14.1; this flat public namespace is intentional,
+not a defect—imports introduce no qualifiers/aliases). Reported at the second
+declaration's identifier. Private declarations with the same name in different
+modules coexist; inner-block shadowing (including a block constant shadowing a
+module constant or outer local) is **allowed** and is not E0302.
 
 **When it fires:** during the signature pass for duplicate top-level/builtin
 function names, or during the body pass when a local declaration duplicates a
@@ -633,8 +642,9 @@ Spec: §03.5, §03.6, §06.2.
 
 **Base message:** `unknown type`
 
-**Meaning:** a type name is an identifier that is not one of the seven
-built-in type keywords (`void`, `bool`, `i32`, `i64`, `u32`, `u64`, `str`).
+**Meaning:** a type name is an identifier that is not one of the built-in type
+keywords (`void`, `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`, `f32`, `f64`,
+`str`, `chan`, `mutex`, `atomic`) or predeclared type name (`Thread`/`buf`).
 User-defined types are declared in the type namespace in M1. Reported at the type token.
 
 **When it fires:** during the signature pass or body pass when a return type,
@@ -744,7 +754,8 @@ Spec: §03.2, §03.3, §06.6.
 **Meaning:** a call argument has a different type from the parameter's
 declared type (no implicit conversion; integer literal range errors are E0317
 instead), or an interpolated string placeholder expression has a type other
-than `str`, `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, or `f64` (void, arrays,
+than `str`, `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`, `f32`, or `f64`
+(void, arrays,
 structs, enums, references, handles, `Thread`, `buf`; there is no implicit
 conversion). Reported at the first token of the argument or placeholder
 expression.
@@ -1074,7 +1085,7 @@ Spec: §03.5, §06.4.
 **Meaning:** an operator's operand type(s) violate the typing rules:
 arithmetic or bitwise/shift (`& | ^ << >>`) on non-numeric or mixed types;
 `%`, bitwise/shift, or unary `~` on floats; `*`/`/`/`+`/`-` mixing integers and
-floats or `f32` and `f64`; unary `-` on `u32`/`u64`/`bool`/`str`/`void`;
+floats or `f32` and `f64`; unary `-` on `u8`/`u32`/`u64`/`bool`/`str`/`void`;
 `!`/`&&`/`||` on non-`bool`; `< <= > >=` on non-numeric types (including
 `bool`), mixed numeric types, or a mixed `str`/non-`str` pair (two `str`
 operands are valid bytewise lexicographic ordering); `== !=` on mixed types
@@ -1124,7 +1135,11 @@ Spec: §03.3, §04.5–§04.8, §04.18, §04.20.
 **Meaning:** the file has no `main` function (reported at 1:1), or `main`
 does not have exactly the signature `i32 main()` with no parameters (reported
 at the `main` identifier). `void main()` and `i32 main(i32 x)` are E0315; a
-duplicate `main` is E0302 first.
+duplicate `main` is E0302 first. `aegir run`/`verify` always require `main`;
+`aegir check`, `build`, `lint`, and LSP accept a mainless library module whose
+entry module exports a `pub` declaration or contains a `@test` function, and
+`aegir build` emits a library object/`--emit` artifact instead of an
+executable (`spec/06-declarations.md` §06.5).
 
 **When it fires:** after the signature pass: missing `main` is reported at
 1:1; a resolved `main` signature other than `i32 main()` is reported at the
@@ -1197,8 +1212,8 @@ Spec: §03.3, §03.6, §06.6.
 **Base message:** `integer literal out of range for type`
 
 **Meaning:** an integer literal (or folded negated literal) is outside the
-range of its contextual integer type, e.g. `i32 x = 2147483648;` or
-`u32 x = -1;`. The literal itself was within `2^64-1` (otherwise E0106 wins at
+range of its contextual integer type, e.g. `i32 x = 2147483648;`,
+`u32 x = -1;`, `i8 x = 128;`, or `u8 x = 256;`. The literal itself was within `2^64-1` (otherwise E0106 wins at
 lex time). Reported at the first token of the literal, including the `-` of a
 folded negated literal.
 
@@ -1390,16 +1405,16 @@ Spec: §04.6, §04.11, §08.2.
 
 **Base message:** `integer overflow`
 
-**Meaning:** a checked signed `i32`/`i64` operation produces a result not
+**Meaning:** a checked signed `i8`/`i32`/`i64` operation produces a result not
 representable in the type: `+`, `-`, `*`, unary `-` on the minimum value, or
 `min / -1` and `min % -1`. Also any integer shift (`<<`, `>>`, `<<=`, `>>=`)
-whose shift count is negative or at least the type width (32 or 64).
+whose shift count is negative or at least the type width (8, 32, or 64).
 Unsigned arithmetic wraps and bitwise ops never trigger R0002 otherwise.
 Stderr is exactly `runtime error[R0002]: integer overflow`.
 
-**When it fires:** at runtime when a signed `i32`/`i64` arithmetic operation
-or unary negation overflows the type's range, or a shift count is outside
-`0..width-1`.
+**When it fires:** at runtime when a signed `i8`/`i32`/`i64` arithmetic
+operation or unary negation overflows the type's range, or a shift count is
+outside `0..width-1`.
 
 **Trigger:**
 
@@ -1823,7 +1838,8 @@ Expected output:
 
 **Base message:** `invalid match`
 
-**Meaning:** a match scrutinee does not have enum, `bool`, or integer type; an
+**Meaning:** a match scrutinee does not have enum, `bool`, or integer type
+(nor a reference to one of those); an
 arm duplicates an earlier unguarded pattern or is unreachable (same enum
 variant, bool/integer literal, any arm after an unguarded `_`, or an arm after
 all enum variants/bool values are covered); a pattern's kind is incompatible
@@ -2090,9 +2106,13 @@ parameter/local/field reborrow conflicts, a `&mut T` reference variable or
 place is copied instead of borrowed/reborrowed, a stored mutable-reference
 capability/holder is reused or duplicated, a mutable-reference-containing
 field/element is read while its holder is borrowed, or a match scrutinee has a
-conflicting mutable borrow/payload binding. Active borrows include temporary
-call borrows, lexical borrows created by reference locals, and lexical
-borrows promoted when references are stored in aggregates. Reported at the
+conflicting mutable borrow/payload binding, including conflicting
+`&s[i]`/`&mut s[i]` slice-element borrows (two mutable element borrows, or a
+mutable element borrow with another use of the slice root/vector). Active
+borrows include temporary call borrows, lexical borrows created by reference
+locals and slice-element references, and lexical borrows promoted when
+references are stored in aggregates or slice-returning call arguments.
+Reported at the
 `&` token, variable identifier, field/element token, initializer start, or
 matching binding. Spec: §07.2.
 
@@ -2184,13 +2204,16 @@ Expected output:
 
 **Base message:** `mutation through immutable reference`
 
-**Meaning:** `*r = ...` or `r.field = ...` writes through a shared `&T`
-reference parameter/local, or a field/element whose type contains `&mut` is
-accessed through a shared `&` reference. Reported at the assignment target
-start or field token. Spec: §05.3, §07.2.
+**Meaning:** `*r = ...`, `r.field = ...`, or a nested field assignment chain
+such as `r.i.x = ...` / `(&o).i.x = ...` writes through a shared `&T`
+reference parameter/local or shared borrow at any level, a field/element
+whose type contains `&mut` is accessed through a shared `&` reference, or a
+write/element borrow (`s[i] = v`, `s[i].f = v`, `&mut s[i]`) targets a shared
+`&[T]` slice view. Reported at the assignment target start, slice base, or
+field token. Spec: §05.3, §07.2, §07.12.
 
-**When it fires:** when checking a dereference or field assignment through a
-shared reference.
+**When it fires:** when checking a dereference, field/element assignment, or
+mutable slice-element borrow through a shared reference or shared slice.
 
 **Trigger:**
 
@@ -2230,11 +2253,20 @@ Expected output:
 
 **Base message:** `invalid borrow target`
 
-**Meaning:** the operand of `&`/`&mut` is not exactly a local variable
-identifier, the target variable itself has a reference type, or the target is
-a constant; a reference global; a global already statically aliased by a reference global; or any global in a program containing `spawn`. In single-threaded programs `&g`/`&mut g` may temporarily borrow a mutable non-reference global (§06.14).
-Reported at the `&` token (unresolved names use `E0301`/`E0316`). Spec: §04.5,
-§07.2, §06.14.
+**Meaning:** the operand of `&`/`&mut` is not a local variable identifier, a
+field path rooted at a local/reference/call-returned reference, or a temporary
+place (a call, method call, struct literal, enum variant constructor, match
+expression result, parenthesized allowed place, or nested field/index path of
+such a temporary) of a non-reference non-void non-slice non-array type; the
+target variable itself has a reference type; the temporary result is `void`,
+a reference, or a whole array/reference/slice field; or the target is a
+constant, a reference global, a global already statically aliased by a
+reference global, or any global in a program containing `spawn`.
+Parenthesized places such as `&(a)` and nested temporary places such as
+`&made().field` or `&made().a[i]` are accepted; a literal such as `&1` is not.
+In single-threaded programs `&g`/`&mut g` may temporarily borrow a mutable
+non-reference global (§06.14). Reported at the `&` token (unresolved names use
+`E0301`/`E0316`). Spec: §04.5, §07.2, §06.14.
 
 **When it fires:** during semantic checking of a borrow expression.
 
@@ -2244,12 +2276,12 @@ Reported at the `&` token (unresolved names use `E0301`/`E0316`). Spec: §04.5,
 void f(&i32 x) { }
 i32 main() {
     i32 a = 1;
-    f(&(a));
+    f(&1);
     return 0;
 }
 ```
 
-**Fix:** borrow a plain local variable identifier directly.
+**Fix:** borrow a local place or a supported temporary place (including a parenthesized or nested field/index temporary place).
 
 ```agr
 i32 read(&i32 x) {
@@ -2315,10 +2347,18 @@ Expected output:
 **Base message:** `cannot move out of borrowed content`
 
 **Meaning:** dereferencing a `&T`/`&mut T` reference whose inner type is
-non-Copy (struct/enum) in value-reading position. Reported at the `*` token.
-Spec: §04.5, §07.2.
+non-Copy (struct/enum) in value-reading position, moving a non-Copy element
+value out of a slice/Vec-slice view (`Point p = s[i]`), moving a nested field
+(`o.i.x` out of `o.i`) or other field root that is not a direct local variable
+identifier, or moving out of a non-Copy payload binding that a reference match
+bound as `&P`. Reported at the `*` token, the `[` token of the slice index, or
+the offending field/payload expression. Spec: §04.5, §05.12, §07.2, §07.10,
+§07.12.
 
-**When it fires:** when checking `*r` value use of a non-Copy pointee.
+**When it fires:** when checking `*r` value use of a non-Copy pointee, a
+consuming read of a non-Copy element from a slice view, or a move of a `&P`
+payload binding (for example `Res moved = *r;` inside a match arm that read
+`r` through a reference).
 
 **Trigger:**
 
@@ -2332,7 +2372,8 @@ i32 main() {
 }
 ```
 
-**Fix:** read or copy fields through the reference (fields are Copy scalar).
+**Fix:** read or copy Copy fields through the reference or slice element
+(`s[i].x`), take an element reference `&s[i]`, or match on `&s[i]`.
 
 ```agr
 struct Point { i32 x; }
@@ -2361,14 +2402,23 @@ Expected output:
 **Meaning:** a function returning a reference (`&T`/`&mut T`) returned an
 expression that is not an externally-originated reference place (for example
 `&x` to a callee-local, a local-origin reference local, a call result, or a
-place through a returned reference); an aggregate return or assignment stored
-a local-origin reference in a binding whose lifetime exceeds the borrow or
-through a reference-typed base/pointee; or a reference local initializer was
-neither a borrow expression nor a provable shared reference place. Reported
-at the return expression start, local initializer start, or assignment RHS
-start. Spec: §05.2, §05.3, §07.2.
+place through a returned reference); a function returning a slice
+(`&[T]`/`&mut [T]`) returned a local array/vector/field/global slice,
+local-origin slice local, or local slice-element reference; an aggregate
+return or assignment stored a local-origin reference in a binding whose
+lifetime exceeds the borrow or through a reference-typed base/pointee; a
+reference local/aggregate initializer stored a reference to a temporary; or a
+deferred body observes a value that may hold a reference to shorter-lived
+storage (a local reference declared at/after the defer, an unknown local
+origin, or a local reference stored into the observed path after the defer).
+A local slice initialized from a slice-returning call whose borrowed arguments
+are local places is sound and gets lexical argument borrows, so it is accepted
+and only rejected here when that local slice or a local-origin result escapes.
+Reported at the return expression start, local initializer start, assignment
+RHS start, or deferred observation/reference site. Spec: §05.2, §05.3, §07.2,
+§05.17, §07.12.
 
-**When it fires:** when checking a reference/aggregate return, stored
+**When it fires:** when checking a reference/aggregate/slice return, stored
 reference assignment/local initializer, or reference local initializer for a
 provable lifetime.
 
@@ -2813,13 +2863,19 @@ Spec: §14.1.
 
 **Base message:** `generic argument mismatch`
 
-**Meaning:** a generic type/function is used without type arguments or with
-the wrong number, type arguments are given to a non-generic name, `Thread`/
-`buf` take type arguments, or `slot_load`/`slot_store` lack exactly one type
-argument. Reported at the type name or callee.
+**Meaning:** a generic type in a type position (other than an inferred local
+variable annotation) is used without type arguments, explicit type arguments
+have the wrong number, a generic function/method call's or local annotation's
+type arguments cannot be inferred from the expected result type, receiver,
+arguments, or initializer, type arguments are given to a non-generic name,
+`Thread`/`buf` take type arguments, or `slot_load`/`slot_store`/
+`slot_load_len`/`slot_ref_len`/`slot_replace_len` lack exactly one type
+argument. Reported at the type name, callee, or method name.
 
 **Fix:** supply exactly the declared number of explicit type arguments to
-generic declarations.
+generic declarations, or omit them on generic constructors/calls/methods and
+local variable annotations when the expected type, receiver, arguments, or
+initializer determine them.
 
 ```agr
 enum Box[T] { A(T) }
@@ -2843,8 +2899,10 @@ Spec: §03.16, §06.12.
 **Meaning:** array length is 0 or > 65,536, element type is neither a Copy
 scalar (`bool`/integers/`str`) nor a reference type (`&T`/`&mut T`), arrays
 are nested/void, `Thread` is stored directly or nested in an aggregate
-(struct field or enum payload), or generic instantiation depth exceeds 32.
-Reported at the type/`[`/instantiation.
+(struct field or enum payload), a slice element is written as a reference or
+slice (`&[&T]`/`&[&[T]]`) or its resolved type contains a reference, slice,
+or `Thread` (for example a struct with a reference field), or generic
+instantiation depth exceeds 32. Reported at the type/`[`/instantiation.
 
 **Fix:** use a fixed array of a Copy scalar or reference with length
 1..65536, do not store `Thread` in aggregates, and avoid unbounded generic
@@ -2951,8 +3009,9 @@ Spec: §15.2, §15.3, §15.5, §15.7.
 
 **Base message:** `array index out of bounds`
 
-**Meaning:** fixed-array indexing or `slot_load`/`slot_store` with a negative
-index or index >= length/capacity.
+**Meaning:** fixed-array/slice/Vec-slice indexing or range slicing outside the
+view length, or `slot_load`/`slot_store`/`slot_load_len`/`slot_replace_len` with a negative index or index >=
+length/capacity.
 
 **Trigger (`expect_exit=101`):**
 
@@ -3231,7 +3290,8 @@ Spec: §17.2.
 **Base message:** `ignored Option/Result value`
 
 **Meaning:** an expression statement evaluates to an `Option` or `Result`
-value and discards it, hiding a fallible result.
+value and discards it, hiding a fallible result. Discarding `vec_pop(...)` is
+intentional and exempt.
 
 **Trigger:** `vec_get[i32](&v, 0);` as a statement.
 
@@ -3309,7 +3369,7 @@ Spec: §17.2.
 **Base message:** `empty block`
 
 **Meaning:** an empty `{}` block used as a statement or control-flow body
-(an empty function body is exempt).
+(an empty function body and empty match arms are exempt).
 
 **Trigger:** `if (true) { }`.
 
@@ -3365,24 +3425,24 @@ result-like enum. Supported operands are `Result[T, E]`, prelude `Option[T]`,
 and custom two-variant enums whose variant 0 is the success payload and
 variant 1 is the error payload (prelude `Error` is excluded). The enclosing
 function must return a matching result-like enum: an `Option` operand requires
-an `Option`-returning function with the same payload type; a `Result`/custom
-operand requires a non-`Option` result-like return with the same success
-payload type. Error-type differences are converted statically through the
-prelude `From[E]` trait and report `E0409` when no conversion exists.
-Reported at the `?` token.
+an `Option`-returning function; a `Result`/custom operand requires a non-`Option`
+result-like return. The operand's success payload type may differ from the
+enclosing function's success payload type; the successful `?` expression
+yields the operand's success payload. Error-type differences are converted
+statically through the prelude `From[E]` trait and report `E0409` when no
+conversion exists. Reported at the `?` token.
 
 **Trigger:**
 
 ```agr,expect_error=E0348
-Result[str, i32] f(i32 x) {
-    Result[i32, i32] r = Result[i32, i32]::Ok(x);
-    str y = r?;
-    return Result[str, i32]::Ok("x");
+Result[i32, str] f(Option[i32] o) {
+    i32 v = o?;
+    return Result[i32, str]::Ok(v);
 }
 i32 main() { return 0; }
 ```
 
-**Fix:** make the success payload type match the enclosing result-like return
+**Fix:** ensure the enclosing function returns a compatible result-like enum
 type, and propagate `Option` only in `Option`-returning functions.
 
 ```agr
@@ -3535,9 +3595,9 @@ Spec: §11.4.
 **Meaning:** a module-scope or block-scope constant declaration
 `const NAME: Type = expr;` is invalid or a constant is used mutably:
 
-* the declared type is not `bool`, `i32`, `i64`, `u32`, `u64`, or `str`
-  (arrays, structs, enums, and handles are rejected; `void` is `E0319` and a
-  reference type is `E0327`);
+* the declared type is not `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`, `f32`, `f64`,
+  or `str` (arrays, structs, enums, and handles are rejected; `void` is
+  `E0319` and a reference type is `E0327`);
 * the initializer is not a compile-time constant expression: calls (including
   builtins), field access, indexing, array/struct literals, enum constructors,
   borrows, dereference, `?`, `spawn`, and local/parameter/mutable-global
@@ -3548,9 +3608,11 @@ Spec: §11.4.
   a dependency chain exceeds 256; a later block constant in the same block is
   not in scope and reports `E0301` (or `E0316` for a function/builtin name),
   not `E0352`;
-* constant arithmetic or a shift would trap at runtime (signed overflow,
-  division/modulo by zero, `min / -1`, or an out-of-range/negative shift
-  count) — reported at the operator token;
+* integer constant arithmetic or a shift would trap at runtime (signed
+  overflow, division/modulo by zero, `min / -1`, or an out-of-range/negative
+  shift count) — reported at the operator token (floating-point arithmetic
+  follows IEEE-754 and never traps: `1.0 / 0.0` is `inf`, `0.0 / 0.0` is
+  `nan`);
 * a constant is used as an assignment target (`NAME = v` or compound
   assignment), reported at the target identifier.
 
@@ -3777,15 +3839,23 @@ Spec: §03.9, §04.14, §05.12.
 block-item position (an unbraced control-flow body, match arm, `for`
 initializer, or as the unbraced body of another `defer`), a deferred body
 contains `return`, `?`, `goto`, or `break`/`continue` targeting a loop outside
-that deferred body, or the deferred body references a non-Copy local or
-parameter declared outside that deferred body. Reported at the `defer` keyword
-for misplacement, at the control-transfer keyword (`return`/`break`/
-`continue`/`goto`) or `?` token for control transfers, and at the referenced
-identifier for a non-Copy outer reference.
+that deferred body, or code in the same lexical scope moves a non-Copy outer
+binding/field path overlapping one that a defer body observes (a later
+whole-value or overlapping field move would leave the deferred body reading a
+moved-from value; moves/mutations of disjoint fields are allowed, and
+assignments that reinitialize a live binding remain allowed). Deferred bodies
+may otherwise read, borrow, mutate, overwrite, or move non-Copy outer locals
+and parameters, including reference-containing outer aggregates whose
+references are sound for the defer; unsound reference lifetimes/escapes are
+`E0408`. Moves in a deferred body clear the binding's drop flag so its
+automatic destructor does not run twice. Reported at the `defer` keyword for
+misplacement, at the control-transfer keyword (`return`/`break`/`continue`/
+`goto`) or `?` token for control transfers, and at the move site for observed
+outer value/path moves.
 
 **When it fires:** during parsing for misplaced `defer`, and during semantic
-checking of a deferred body for control transfers or outer non-Copy
-references.
+checking of a deferred body (control transfers) or later statements in the
+defer's lexical scope (moves overlapping observed outer paths).
 
 **Trigger:**
 
@@ -3796,9 +3866,12 @@ i32 main() {
 }
 ```
 
-**Fix:** place `defer` directly in a block and keep the deferred body free of
-transfers that leave it (including `goto`), referencing only Copy outer
-bindings (or locals declared inside the deferred block).
+**Fix:** place `defer` directly in a block, keep the deferred body free of
+transfers that leave it (including `goto`), and do not move an outer binding
+or observed field path after a defer body observes it (assign a new value, or
+move a disjoint field, instead). Reference-containing outer aggregates may be
+observed by `defer` when their references target storage that outlives the
+deferred execution; unsound reference lifetimes are `E0408`.
 
 ```agr
 i32 main() {
@@ -3828,7 +3901,7 @@ Spec: §02.14, §05.17.
 `global NAME: Type = expr;` (`§06.14`) violates the storage, alias,
 initialization, or concurrency rules:
 
-* the declared type must be atomic scalar `bool`/`i32`/`i64`/`u32`/`u64`/
+* the declared type must be atomic scalar `bool`/`i8`/`i32`/`i64`/`u8`/`u32`/`u64`/
   `f32`/`f64`, or synchronized `str`/`chan`/`mutex`/`atomic`/Copy array/Send
   struct or enum/reference storage. `void` is `E0319`, unknown names `E0303`,
   non-Send types (`buf`, `Thread`, non-Send aggregates) and references or
@@ -4531,7 +4604,8 @@ Spec: §03.22, §06.16, §02.16.
 **Base message:** `unsatisfied trait bound`
 
 **Meaning:** a concrete instantiation of a generic struct/enum/function/
-implementation/method supplies a type argument that does not implement a
+implementation/method (including type arguments inferred for a generic call,
+method, or local annotation) supplies a type argument that does not implement a
 required trait bound (including supertraits), a generic implementation's
 target requires a bound not implied by its parameter bounds, a concrete
 implementation target lacks a supertrait implementation, or a method receiver
@@ -4807,7 +4881,9 @@ implementations, and trait dispatch through a private implementation. Generic
 instantiations inherit the visibility of their template. Same-module private
 references remain valid, and `pub` declarations (including `pub const`,
 `pub global`, `pub struct`, `pub enum`, `pub trait`, and `pub impl`) are
-exported. Reported at the referencing identifier/type token; private package
+exported. Private declarations in different modules are independently scoped
+and may share a name; inside its module an own private declaration resolves
+before a visible `pub` declaration of another module. Reported at the referencing identifier/type token; private package
 items are excluded from interface descriptors, so making an item `pub`/private
 changes the package interface hash.
 

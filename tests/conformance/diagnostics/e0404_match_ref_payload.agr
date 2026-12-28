@@ -1,0 +1,12 @@
+// test: a non-Copy payload read through a reference match is a shared view and cannot be written
+// expect-error: E0404
+// expect-error-span: 8:22-8:23
+struct P { i64 x; }
+enum E { A(P), B }
+void bump(&E e) {
+    match (e) {
+        E::A(p) => { p.x = 1; }
+        E::B => { }
+    }
+}
+i32 main() { return 0; }

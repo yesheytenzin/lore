@@ -10,7 +10,8 @@ callee-local storage.
 
 ## §07.1 Value semantics, Copy types, and moves
 
-* **Copy types:** `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `str`,
+* **Copy types:** `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`, `f32`,
+  `f64`, `str`,
   `chan`, `mutex`, `atomic`, `buf`, and first-class function values
   `fn(T...) -> R`. Copying a scalar copies its value; copying a `str`
   copies/shares the immutable length-delimited byte sequence (sharing is
@@ -75,11 +76,17 @@ callee-local storage.
   aliased across two live variable bindings because moves transfer ownership
   and Copy types have no identity. Borrow expressions create temporary views
   whose conflicts are checked in §07.2.
-* **Temporary values:** struct literals, enum constructors, and call results
-  of non-Copy type produce owned temporary values. They can be moved into a
-  local/argument/field/return directly; they have no binding to mark moved.
-  Field access on a temporary struct is allowed; reading its Copy field has no
-  move.
+* **Temporary values:** struct literals, enum constructors, and call/method
+  results of non-Copy type produce owned temporary values. They can be moved
+  into a local/argument/field/return directly; they have no binding to mark
+  moved. Field access on a temporary struct is allowed; reading its Copy field
+  has no move. A value of any non-reference, non-void type produced by a call,
+  method call, struct literal, or enum variant constructor (Copy or non-Copy)
+  can be borrowed with `&expr`/`&mut expr` for the duration of the enclosing
+  call or statement, materialized in a hidden temporary slot. A non-Copy
+  temporary remains owned and live while borrowed; it is destroyed at the end
+  of the enclosing full expression in reverse creation order (using its
+  destructor and field/payload drop glue), after any mutation through `&mut`.
 * **No implicit cleanup without `drop`:** without a `drop` declaration, moving
   or dropping values has no observable cleanup action. Production-track Phase 1
   adds explicit `drop Type { ... }` destructors (§07.9) and the `defer`
@@ -127,11 +134,12 @@ only in mutable reference types `&mut T` and mutable borrow expressions
 * **Reference locals:** a local declaration of type `&T`/`&mut T` MUST be
   initialized by either:
   * a borrow expression `&x`/`&mut x` whose operand is a non-reference local
-    variable of type `T`, or a field path `x.f.g` of type `T` (the reference
-    aliases that place; its
-    borrow is a **lexical borrow** released after the binding's last use in
-    the enclosing block under the non-lexical lifetime rules below, or at
-    block exit when unused or pinned), or
+    variable of type `T`, a field path `x.f.g` of type `T`, or a slice element
+    place `&s[i]`/`&mut s[i]` (or a field path rooted at one; the reference
+    aliases that place; its borrow is a **lexical borrow** on the root place
+    released after the binding's last use in the enclosing block under the
+    non-lexical lifetime rules below, or at block exit when unused or
+    pinned), or
   * a shared reference place expression of the exact same type `&T` — a
     shared reference variable, shared-reference field `s.r`, array element
     `a[i]`, or dereference of a shared-reference-typed place — provided its
@@ -193,13 +201,28 @@ only in mutable reference types `&mut T` and mutable borrow expressions
     from for the whole match (§05.12). Payload bindings of reference/aggregate type inherit
     the scrutinee origin and lifetime bounds; binding a payload whose type
     contains a mutable reference is `E0402` because the scrutinee is
-    shared-borrowed.
+    shared-borrowed. A reference match (§05.12) borrows nothing it does not
+    already hold: the referenced enum stays owned by its owner and is neither
+    moved nor dropped, and a non-Copy payload binding is a shared `&P` view of
+    the payload that lives only for that arm (storing or returning it is
+    `E0408`, writing through it `E0404`, moving out of it `E0407`).
   * **Drops, `defer`, FFI, and Send/Share:** a drop-managed type (§07.9)
     cannot contain references directly or transitively (`E0349`),
     so no destructor can observe a dead referent. Plain (non-drop) aggregates
     containing references have no destructor and require no drop glue.
-    `defer` bodies cannot reference non-Copy outer aggregates (including
-    reference-containing structs/enums and reference arrays) (`E0357`).
+    `defer` bodies may read, borrow, mutate, overwrite, or move non-Copy
+    outer values whose automatic destructors run after the deferred body,
+    including plain outer aggregates that contain references when those
+    references point to storage that outlives the deferred execution (locals
+    declared before the defer, parameters, external references, or globals).
+    Storing a local reference into an observed value after the defer is
+    allowed only when the referent was declared before the defer; a
+    temporary or local reference declared at/after the defer, or an unknown
+    local-origin reference, is `E0408` at the assignment/reference site. A
+    deferred body observes precise field/index paths: later moves overlapping
+    an observed path are `E0357`, while disjoint field moves and mutations
+    are allowed (assignments that reinitialize an observed binding are allowed
+    if any stored references remain sound).
     Types containing references are **not Send**, so they cannot cross
     `spawn` (`E0332`); in FFI contexts references map to borrowed C pointers
     (`const T *`/`T *`) and require `unchecked` (§11).
@@ -236,20 +259,35 @@ only in mutable reference types `&mut T` and mutable borrow expressions
 ### Borrow expressions and targets
 
 * `&x` creates a shared borrow of local variable `x`; `&mut x` creates a unique
-  mutable borrow. The operand of `&`/`&mut` MUST be exactly a local variable
-  identifier or a field path (not a parenthesized expression, literal, element,
-  call, or reference variable). Otherwise report `E0405` at the `&` token. The target
-  variable must be in scope (`E0301`/`E0316`), must have a non-reference
-  non-void type (`E0405` for a reference variable), and must not be moved
-  (`E0401` at the target identifier). Constants and mutable module globals are
-  not borrowable (`E0405` at the `&` token); copy them into a local first.
-* **Field paths.** `&x.f.g` and `&mut x.f.g` borrow a field in place. The path
-  starts at a local variable, a reference variable, or a call that returns a
-  reference, and goes through struct fields only. The whole root is borrowed:
-  `&mut x.a` and `&mut x.b` conflict (`E0402`), and `x` cannot be assigned or
-  moved while either lives. `&mut` through a shared reference is `E0404`, a
-  moved field is `E0401`, and a field that is itself a reference, slice, or
-  array, a value returned by a call, and a global are `E0405`. The reference
+  mutable borrow. The operand of `&`/`&mut` MUST be a local variable identifier,
+  a field path rooted at a local/reference/call-returning-reference, or a
+  temporary place: a call, method call, struct literal, enum variant
+  constructor, or match expression result, a parenthesized expression whose
+  inner place is allowed, or a nested field/index path rooted at such a
+  temporary (for example `&mk().f`, `&mk().inner.f`, or `&mk().a[i]`). A
+  literal, arithmetic value, unparenthesized invalid expression, or whole
+  reference/slice/array field is `E0405` at the `&` token. The target variable
+  must be in scope (`E0301`/`E0316`), must have a non-reference non-void type
+  (`E0405` for a reference variable), and must not be moved (`E0401` at the
+  target identifier). Constants and mutable module globals are not borrowable
+  (`E0405` at the `&` token); copy them into a local first. A borrowed
+  temporary value is materialized in a hidden slot for the lifetime of the
+  enclosing statement/call and destroyed at the end of the enclosing full
+  expression in reverse creation order; a `&mut` borrow may mutate it (or a
+  nested field/index element of it) before destruction, a temporary array
+  index borrow traps `R0010` out of bounds, and `?`/exception unwinding
+  destroys it as part of cleanup (traps skip destructors). Storing a reference
+  to a temporary in a reference local or aggregate is `E0408`.
+* **Field and temporary-index paths.** `&x.f.g` and `&mut x.f.g` borrow a field
+  in place. A regular path starts at a local variable, a reference variable,
+  or a call that returns a reference, and goes through struct fields only.
+  The whole root is borrowed: `&mut x.a` and `&mut x.b` conflict (`E0402`), and
+  `x` cannot be assigned or moved while either lives. `&mut` through a shared
+  reference is `E0404`, a moved field is `E0401`, and a field that is itself a
+  reference, slice, or array, a value returned by a call, and a global are
+  `E0405`. A temporary path may also traverse fixed-array element indexes
+  (`&mk().a[i]`), each checked as `R0010`; the materialized temporary root is
+  writable through `&mut` and destroyed at full-expression end. The reference
   inherits the root's origin.
 * The result type is the interned reference type `&T` or `&mut T` for the
   target's declared type `T`. A borrow expression is well-typed as a call
@@ -367,31 +405,39 @@ conservative merge rules:
   declared in the block; moves of outer bindings performed inside the block
   persist after the block.
 * **`if`:** the condition is checked once (its moves persist); each branch
-  starts from the move state after the condition, and after the `if` a
-  pre-existing variable is moved if it was moved in either branch (or the
-  absent else branch preserves the pre-state). New bindings declared inside a
-  branch are out of scope after it.
+  starts from the move state after the condition. Moves from a branch that
+  definitely exits (return/break/continue/goto/throw, or a block/if/match that
+  always exits) are not merged into the following code; otherwise after the
+  `if` a pre-existing variable is moved if it was moved in either surviving
+  branch (or the absent else branch preserves the pre-state). New bindings
+  declared inside a branch are out of scope after it.
 * **`match`:** each arm starts from the move state at match entry plus any
   moves made by the guards of earlier arms (the scrutinee is moved only when
   an arm binds a drop-managed payload, §05.12); after the match, a
   pre-existing variable is moved if it was moved in any arm or guard. Pattern
   bindings are fresh locals in that arm's scope and cannot be moved by the
-  arm's guard (`E0401`).
+  arm's guard (`E0401`). A reference match (§05.12) never moves its scrutinee:
+  its payload bindings are copies or arm-scoped shared references, so the
+  matched enum and everything it owns stay live afterwards.
 * **`while` / `for` / `loop` / `do ... while`:** a non-Copy variable declared
   before the loop (including parameters and locals visible at the loop
   condition; for `for`, also the initializer-declared variables' outer
-  bindings) MUST NOT be moved in a loop condition, body, or `for` step; the
-  move attempt reports `E0401` at the moving variable expression with detail
-  that it cannot move an outer value inside a loop. Variables declared inside
-  the loop body (including match bindings in the body, and `for` initializer
-  variables) are fresh each iteration/entry and may be moved. After the loop,
-  the move state of outer variables is conservatively reset to the state
-  before the loop (so assignments inside a loop that may execute zero times,
-  or may repeat, do not make a previously moved outer variable unmoved after
-  the loop; moves are forbidden inside loops so no outer value becomes moved
-  either).
+  bindings) MUST NOT be moved in a loop condition, body, or `for` step,
+  except when the move is the right-hand side of an assignment that
+  reinitializes that same local in the same statement (`d = push(d, i)`). The
+  move attempt otherwise reports `E0401` at the moving variable expression
+  with detail that it cannot move an outer value inside a loop. Variables
+  declared inside the loop body (including match bindings in the body, and
+  `for` initializer variables) are fresh each iteration/entry and may be
+  moved. After the loop, the move state of outer variables is conservatively
+  reset to the state before the loop (so assignments inside a loop that may
+  execute zero times, or may repeat, do not make a previously moved outer
+  variable unmoved after the loop).
 * Temporary borrows never cross statement boundaries except the shared
   scrutinee borrow of a match (removed when the match statement finishes).
+* Opt-in `@copy` plain-data structs (scalar bool/integer/float fields only)
+  are Copy values: assigning or passing them copies instead of moving, and
+  they may be used after a copy.
 
 These rules are sound (no use-after-move at runtime) and deterministic; they
 are intentionally conservative for loops and branches.
@@ -479,12 +525,12 @@ allocation exists only through these documented runtime operations:
 
 * `str_concat` and `str_slice` allocate immutable string bytes tracked by the
   runtime for the process lifetime (or freed with the runtime arena on VM
-  exit); allocation failure or a result longer than 65,535 bytes traps
+  exit); allocation failure or a result longer than 2,147,483,647 bytes traps
   `R0013`. Interpolated string literals (`$"..."`, §04.22) follow the same
-  bound and retention: literal-only interpolation allocates nothing, each
-  non-`str` placeholder converts into one exact-length fresh buffer, and each
-  left-to-right append allocates one fresh combined buffer; exceeding 65,535
-  bytes or allocation failure traps `R0013`.
+  retention: literal-only interpolation allocates nothing, each non-`str`
+  placeholder converts into one exact-length fresh buffer, and each
+  left-to-right append allocates one fresh combined buffer; exceeding
+  2,147,483,647 bytes or allocation failure traps `R0013`.
 * **Slot buffers.** `buf_new`/`buf_reserve`/`buf_free` and the `slot_*` builtins
   expose a Copy handle to runtime-owned slot storage. A slot is untyped memory
   with the stride `sizeof(T)` of the type it is accessed with, so safe code
@@ -620,17 +666,26 @@ arrays of Copy scalars (§03.1, §03.15). Move semantics extend structurally:
     value before storing the new value (self-assignment `x = x` moves first,
     so the old value is not destroyed twice and the binding stays live);
   * moving a value out of a binding clears its liveness: a moved binding is
-    not destroyed at scope exit;
+    not destroyed at scope exit, including when the move occurs in a deferred
+    body (the deferred body clears the binding's drop flag before scope-exit
+    destructors run);
   * temporary values of a drop-managed type produced by a discarded
     expression statement are destroyed at the end of that statement;
+  * non-Copy temporary values materialized for a `&`/`&mut` borrow are
+    destroyed at the end of the enclosing full expression in reverse creation
+    order, after the call/statement that borrowed them and after any mutation
+    through the borrow (including on `?`/exception unwinding; traps skip);
   * a move into a parameter transfers ownership; the callee destroys the
     parameter, never the caller;
-  * assigning a drop-managed field (`x.f = v`, through a local, a `&mut`
-    reference, or a global) evaluates `v`, destroys the old field value, then
-    stores the new one;
+  * assigning a drop-managed field (`x.f = v`, including nested chains
+    `o.i.x = v` / `g.i.x = v` through a local, a `&mut` reference, or a
+    global) resolves the target place, evaluates `v`, destroys the old field
+    value exactly once, then writes the new one back;
   * a `match` that owns its scrutinee (§05.12) destroys the payloads its arm
     bound, last binding first, at the end of the arm, or the whole scrutinee
-    if the arm bound none of them.
+    if the arm bound none of them; a reference match owns nothing, so it drops
+    neither a payload binding nor the scrutinee (a copied `str` payload
+    binding still releases its own copy at the end of the arm).
 * **Order within a value.** A struct's own `drop` body runs first, then its
   drop-managed fields are destroyed in reverse declaration order, on every exit
   from the body. An enum destroys the drop-managed payloads of its active
@@ -679,7 +734,10 @@ Moving a field out of a reference (`&T`/`&mut T`) is `E0407`; moving a field
 out of a drop-managed struct is `E0349`; nested/indirect field roots other
 than a local variable identifier are `E0407`. Copy-scalar fields (`bool`,
 integers, `f32`/`f64`, `str`, handles, arrays of Copy scalars) never move the
-aggregate.
+aggregate. Nested field assignment and compound update (`o.i.x = v`,
+`o.i.x += v`, also through references, globals, and non-Copy fields) are
+ordinary place writes rather than moves: they resolve the place once, write
+back through the chain, and destroy a replaced drop-managed final field once.
 The reference interpreter applies the same compile-time checks in lockstep.
 
 ## §07.11 Unchecked boundary, waivers, and audit
@@ -705,7 +763,7 @@ The reference interpreter applies the same compile-time checks in lockstep.
   carries an inline `invariant:` annotation. `collections::set` has none: it is
   written in safe code over `collections::key`.
 * Raw slot operations (`buf_reserve`, `buf_free`, `slot_load`, `slot_store`,
-  `slot_get_opt`, `slot_try_push`) require a lexically enclosing `unchecked`
+  `slot_get_opt`, `slot_try_push`, `slot_load_len`, `slot_replace_len`) require a lexically enclosing `unchecked`
   block (`E0368` outside).
 * New/special code must not bypass this boundary with a second mechanism:
   raw pointer creation, dereference, stores, and arithmetic require a
@@ -724,9 +782,19 @@ The reference interpreter applies the same compile-time checks in lockstep.
 
 * **Array and slice storage.** Fixed arrays `T[N]` are inline Copy values.
   Slices `&[T]`/`&mut [T]` are non-owning 16-byte fat-pointer views
-  `{ptr, len}` referencing either a live local fixed array (borrow origin) or
-  runtime-owned slice-literal storage. Slice views do not own or free backing
-  storage and have no hidden clones.
+  `{ptr, len}` referencing either a live local fixed array (borrow origin), a
+  live `Vec[T]` backing slot buffer (borrow origin from a local/field/global
+  vector or reference to one), or runtime-owned slice-literal storage. Slice
+  elements may be any storable value type without references, slices, or
+  `Thread` (including structs, enums, nested collections, and drop-managed
+  values). Vec slice views share the vector's contiguous slot storage directly
+  and perform no allocation or element copy. Slice views do not own or free
+  backing storage and have no hidden clones. Reading a view never moves or
+  runs destructors for elements: Copy field reads and `&s[i]`/`&mut s[i]`
+  element references observe the backing storage in place, while moving a
+  non-Copy element value out of the view is `E0407`. Replacing an element or
+  drop-managed field through `&mut [T]` destroys the previous value exactly
+  once (§07.1) and stores the new value in the same backing slot.
 * **Slice literal ownership.** Each evaluation of a slice-context literal
   `[e0, ...]` allocates one fresh contiguous backing buffer (`len * sizeof(T)`
   bytes, `len <= 65,536`) from the runtime's tracked process-lifetime storage
@@ -738,17 +806,26 @@ The reference interpreter applies the same compile-time checks in lockstep.
   slice view can alias it, so safe slice reads/writes cannot dangle or
   use-after-free; all indexing and range operations bounds-check against the
   view length (`R0010`).
-* **Slice borrow semantics.** Slice borrows from local fixed arrays use the
-  §07.2 borrow machinery: `&arr` is a shared borrow (allows direct array reads,
-  blocks writes/moves/`&mut arr`), `&mut arr` is a unique mutable borrow
-  (blocks all direct access to `arr` except through the slice view). A slice
-  local bound to `&arr`/`&mut arr` or to a slice-local range holds that borrow
-  lexically until the end of its enclosing block; a temporary borrow lasts
+* **Slice borrow semantics.** Slice borrows from local fixed arrays and
+  `Vec[T]` root places use the §07.2 borrow machinery: `&arr`/`&v[..]` is a
+  shared borrow (allows direct reads, blocks writes/moves/`&mut` borrows and
+  mutating collection calls), `&mut arr`/`&mut v[..]` is a unique mutable
+  borrow (blocks all other access except through the slice view, including
+  vector growth/reallocation and `vec_free`). A slice local bound to
+  `&arr`/`&mut arr`, `&v[..]`/`&mut v[..]`, a call-returning slice (whose
+  borrowed arguments are registered lexically), or a slice-local range holds
+  that borrow lexically until its last use/block end; a temporary borrow lasts
   until the end of its statement/call (or enclosing statement for a
-  slice-returning call). Shared slice copies are allowed; mutable slice copies
-  into a local are `E0402`; conflicting borrows are `E0402`/`E0403`/`E0404`;
-  escaping local-array/slice borrows are `E0408`. Mutable slice ranges
-  (`s[lo..hi]`) reborrow the slice binding like a reference reborrow.
+  slice-returning call). `&s[i]`/`&mut s[i]` element references borrow the
+  slice binding (or its underlying root place) under the same rules; a
+  reference derived from a slice parameter is external-origin, while a
+  reference to a local slice/vector element cannot escape (`E0408`). Shared
+  slice copies are allowed; mutable slice copies into a local are `E0402`;
+  conflicting borrows are `E0402`/`E0403`/`E0404`; escaping
+  local-array/local-Vec/local-slice/global-slice borrows are `E0408`. Mutable
+  slice ranges (`s[lo..hi]`) reborrow the slice binding like a reference
+  reborrow. Bounds checks on indexing, range slicing, and `&s[i]`/`&mut s[i]`
+  trap `R0010` even inside `unchecked`.
 * **Raw pointer creation and provenance.** `*T`/`*mut T` are nullable Copy
   machine pointers (8 bytes, 8-byte aligned) with no ownership or destructor.
   A pointer cast from a reference/slice captures the target address; the
@@ -785,11 +862,13 @@ The reference interpreter applies the same compile-time checks in lockstep.
   locations (null traps `R0014`); `ptr_addr`/`ptr_from_addr` round-trip
   addresses as `u64`. All raw allocation/address/atomic builtins require a
   lexical `unchecked` block (`E0368` outside) and are reported by `aegir audit`.
-* **Cost model.** Slice indexing/range/len and `slice_len` are O(1) checked
-  operations (one bounds compare, no allocation/copy); borrowing `&arr` is O(1)
-  (no copy of elements); a slice literal is O(count) element stores plus one
-  tracked allocation of `count * sizeof(T)` bytes; mutable/immutable slice
-  assignment copies one element; raw pointer cast/arithmetic/dereference/store
+* **Cost model.** Slice indexing/range/element-reference/len and `slice_len`
+  are O(1) checked operations (one bounds compare, no allocation/copy);
+  borrowing `&arr` or `&v[..]` is O(1) (no copy of elements); a slice literal
+  is O(count) element stores plus one tracked allocation of
+  `count * sizeof(T)` bytes; mutable/immutable slice assignment copies one
+  element (plus the old element destructor when drop-managed); raw pointer
+  cast/arithmetic/dereference/store
   is O(1) plus explicit null/offset checks (no allocation, borrow-count, or
   hidden copy); all pointer operations remain confined to audited `unchecked`
   blocks (`aegir audit` reports every site; the checked-in stdlib has the slot

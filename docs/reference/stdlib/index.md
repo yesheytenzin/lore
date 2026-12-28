@@ -5,6 +5,7 @@
 | Module | Reference |
 |---|---|
 | `collections::arena` | [collections::arena](collections/arena.md) |
+| `collections::heap` | [collections::heap](collections/heap.md) |
 | `collections::key` | [collections::key](collections/key.md) |
 | `collections::lockfree` | [collections::lockfree](collections/lockfree.md) |
 | `collections::map` | [collections::map](collections/map.md) |
@@ -18,3 +19,4 @@
 | `sync` | [sync](sync.md) |
 | `testing` | [testing](testing.md) |
 | `text::string` | [text::string](text/string.md) |
+| `text::stringbuf` | [text::stringbuf](text/stringbuf.md) |

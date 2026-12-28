@@ -1,0 +1,56 @@
+// test: floating-point constants fold and evaluate across float types
+// expect: 3.1415899999999999
+// expect: 6.7831799999999998
+// expect: -2.5
+// expect: 1.5
+// expect: 0.333333343
+// expect: 3.75
+// expect: 3
+// expect: 2
+// expect: true
+// expect: false
+// expect: inf
+// expect: -0
+// expect: 2147483647
+// expect: 0
+// expect: inf
+// expect: 2
+const PI: f64 = 3.14159;
+const HALF: f64 = 0.5;
+const NEG: f64 = -2.5;
+const SUM: f64 = PI * 2.0 + HALF;
+const F32V: f32 = 1.5;
+const THIRD: f32 = 1.0 / 3.0;
+const F32SUM: f32 = 1.5 + 2.25;
+const CAST: f64 = 3 as f64;
+const ICAST: i32 = 2.9 as i32;
+const CMP: bool = PI > HALF;
+const DIVZERO: f64 = 1.0 / 0.0;
+const NANV: f64 = DIVZERO - DIVZERO;
+const EQNAN: bool = NANV == NANV;
+const NEGZERO: f64 = 0.0 * -1.0;
+const SAT: i32 = DIVZERO as i32;
+const NNAN: i32 = NANV as i32;
+const BIGF: f32 = 1e38;
+const INF_F: f32 = BIGF * 10.0;
+
+i32 main() {
+    const LOCAL: f64 = 4.0 / 2.0;
+    print_f64(PI); print_nl();
+    print_f64(SUM); print_nl();
+    print_f64(NEG); print_nl();
+    print_f32(F32V); print_nl();
+    print_f32(THIRD); print_nl();
+    print_f32(F32SUM); print_nl();
+    print_f64(CAST); print_nl();
+    print_i32(ICAST); print_nl();
+    print_bool(CMP); print_nl();
+    print_bool(EQNAN); print_nl();
+    print_f64(DIVZERO); print_nl();
+    print_f64(NEGZERO); print_nl();
+    print_i32(SAT); print_nl();
+    print_i32(NNAN); print_nl();
+    print_f32(INF_F); print_nl();
+    print_f64(LOCAL); print_nl();
+    return 0;
+}

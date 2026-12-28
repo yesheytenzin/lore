@@ -412,7 +412,7 @@ static void type_to_str(StrBuf *b, const TypeRef *tr) {
         sb_putn(b, tr->name.data, tr->name.len);
     } else {
         static const char *const names[] = {
-            "void", "bool", "i32", "i64", "u32", "u64", "f32", "f64", "str",
+            "void", "bool", "i8", "i32", "i64", "u8", "u32", "u64", "f32", "f64", "str",
             "chan", "mutex", "atomic", "Thread", "buf"
         };
         if ((size_t)tr->builtin < sizeof(names) / sizeof(names[0])) {

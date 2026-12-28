@@ -13,18 +13,19 @@ blocks, and the reference pages under
 |---|---|
 | `prelude` (auto-imported) | `Option[T]`, `Result[T, E]`, predicates, `option_unwrap_or`, `result_unwrap_or` |
 | `core` | `core_min_i64`/`max`/`clamp`/`abs`, checked/truncating conversions |
-| `collections::vec` | growable `Vec[T]` (`vec_new`, `vec_push`, `vec_get`, `vec_set`, `vec_pop`, `vec_len`, `vec_free`) |
+| `collections::vec` | growable `Vec[T]` (`vec_new`, `vec_push`, `vec_get`, `vec_set`, `vec_pop`, `vec_len`, `vec_free`, `vec_sort_i64`, `vec_binary_search_i64`) |
+| `collections::heap` | generic min-heap `BinaryHeap[T]` over `Ordered` (`heap_new`, `heap_push`, `heap_pop`, `heap_peek`, `heap_len`, `heap_free`) |
 | `collections::map` | insertion-ordered `Map[K, V]` (`map_new`, `map_insert`, `map_get`, `map_contains`, `map_remove`, `map_key_at`, `map_value_at`, `map_len`, `map_free`) |
 | `collections::set` | `Set[T]` (`set_new`, `set_insert`, `set_contains`, `set_remove`, `set_len`, `set_free`) |
-| `text::string` | prefix/suffix/find/contains, `str_repeat`, `str_trim`, `str_digit`, `str_from_i64`, `str_parse_i64` |
+| `text::string` | prefix/suffix/find/contains, `str_repeat`, `str_trim`, `str_digit`, `str_from_i64`, `str_parse_i64`, `str_from_byte`, `str_from_bytes` |
+| `text::stringbuf` | `StringBuf` balanced-chunk builder (`sb_new`, `sb_push*`, `sb_to_str`, `sb_clear`, `sb_free`) and `str_from_bytes_vec(&Vec[u8])` |
 | `io` | `io_print_line`, typed line printers, `io_print_label_i64`, `io_eprint_line` |
 | `math` | `math_gcd_u64`, `math_lcm_u64`, `math_clamp_i64`, `math_isqrt_u64`, `Rng`/`rng_new`/`rng_next`/`rng_range_i64` |
 | `os` | platform/path helpers and channel/mutex/atomic wrappers |
 | `testing` | `testing_expect_true/false`, `testing_expect_eq_i32/i64/bool/str` |
 | `sync` | RAII `MutexGuard`/`mutex_guard` (unlocks on drop) |
 
-Dependencies form a DAG: `prelude` has none, `math` imports `core`, and all
-other modules are leaves (`sync` uses only builtins and `drop`). `tools/docs/check_stdlib_dag.py` enforces this.
+Dependencies form a DAG: `prelude` has none, `math -> core`, `collections::heap -> collections::vec`, `text::stringbuf -> {collections::vec, text::string}`, and the remaining modules are leaves (`sync` uses only builtins and `drop`). `tools/docs/check_stdlib_dag.py` enforces this.
 
 ## Example
 

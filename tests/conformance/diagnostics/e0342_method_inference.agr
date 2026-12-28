@@ -1,0 +1,14 @@
+// test: uninferrable generic method call reports E0342
+// expect-error: E0342
+// expect-error-span: 12:7-12:14
+trait Convert {
+    U convert[U](Self v);
+}
+impl Convert for i32 {
+    U convert[U](i32 v) { return 0 as U; }
+}
+i32 main() {
+    i32 x = 1;
+    x.convert();
+    return 0;
+}

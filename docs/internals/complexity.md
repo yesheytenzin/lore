@@ -302,7 +302,7 @@ bitcode/objects. Together with the direct machine-code rows
 rows, the matrix has 324 rows (320 accepted / 4 deferred),
 `deferred.self_hosting` narrows to full-language self-hosting, full host C
 compiler retirement, and ARM64 direct codegen, and the budgets are 51
-keywords, 101 grammar productions, 82 builtins, 97 compile diagnostics, 16
+keywords, 101 grammar productions, 84 builtins, 97 compile diagnostics, 16
 traps, 8 warnings, and 22 prelude items (runtime ABI 7).
 Justification is recorded in `spec/budgets.toml`.
 
@@ -343,7 +343,7 @@ The error-values slice spends four keywords, three grammar productions,
 two diagnostics, one trap (`R0015`), and 14 prelude items (`Error` plus 13
 combinators) to narrow `deferred.error_values` exceptions/combinators;
 runtime-exception state is per-thread and cleanup stays total, yielding the
-current 51 keywords, 101 grammar productions, 82 builtins, 97 compile
+current 51 keywords, 101 grammar productions, 84 builtins, 97 compile
 diagnostics, 16 traps, 8 warnings, and 22 prelude items.
 
 The extended C FFI slice (`ffi.pointer_slice_ref_abi`, `ffi.string_cstr`,
@@ -357,7 +357,7 @@ bytecode v9 gains only additive `TY_FN_PTR` metadata plus
 `rt_ffi_str_to_cstr` helpers exposed through generated-header `ag_alloc`/
 `ag_free`/C-string helpers. Four accepted FFI feature rows replace the
 deferred row, yielding 320 accepted / 4 deferred rows (324 total), with 51
-keywords, 101 grammar productions, 82 builtins, 97 compile diagnostics, 16
+keywords, 101 grammar productions, 84 builtins, 97 compile diagnostics, 16
 runtime traps, 8 lint warnings, 22 prelude items, and 114 stdlib declarations.
 
 The error-values completion slice spends one grammar production
@@ -366,6 +366,6 @@ with no keyword, builtin, trap, lint, or prelude budget growth, removes
 `deferred.error_values`, and narrows `deferred.generic_constraints` to trait
 objects/dynamic dispatch, blanket impls over bare type parameters, operator
 overloading/where clauses, and unsupported higher-order HKT forms. The merged
-inventory is 51 keywords, 102 grammar productions, 82 builtins, 100 compile
+inventory is 51 keywords, 102 grammar productions, 86 builtins, 100 compile
 diagnostics, 16 traps, 8 lint warnings, 22 prelude items, 114 stdlib
-declarations, and 331 feature rows (328 accepted / 3 deferred).
+declarations, and 332 feature rows (329 accepted / 3 deferred).

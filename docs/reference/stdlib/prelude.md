@@ -376,3 +376,95 @@ i32 main() {
 }
 ```
 
+### `bool option_is_some_ref[T](&Option[T] value)`
+
+Return true when a borrowed Option is Some without consuming it.
+
+Stability: stable.
+- `value`: option to inspect
+Returns: true for Some, false for None
+```agr
+i32 main() {
+    Option[i32] v = Option[i32]::Some(1);
+    print_bool(option_is_some_ref[i32](&v)); print_nl(); // expect: true
+    return 0;
+}
+```
+
+### `bool option_is_none_ref[T](&Option[T] value)`
+
+Return true when a borrowed Option is None without consuming it.
+
+Stability: stable.
+- `value`: option to inspect
+Returns: true for None, false for Some
+```agr
+i32 main() {
+    Option[i32] v = Option[i32]::None;
+    print_bool(option_is_none_ref[i32](&v)); print_nl(); // expect: true
+    return 0;
+}
+```
+
+### `T option_unwrap_or_ref[T](&Option[T] value, T default_value)`
+
+Return the Some payload of a borrowed Copy Option or the default.
+
+Stability: stable.
+- `value`: option to inspect
+- `default_value`: value returned for None
+Returns: the Some payload or default_value
+```agr
+i32 main() {
+    Option[i32] v = Option[i32]::Some(3);
+    print_i32(option_unwrap_or_ref[i32](&v, 0)); print_nl(); // expect: 3
+    return 0;
+}
+```
+
+### `bool result_is_ok_ref[T, E](&Result[T, E] value)`
+
+Return true when a borrowed Result is Ok without consuming it.
+
+Stability: stable.
+- `value`: result to inspect
+Returns: true for Ok, false for Err
+```agr
+i32 main() {
+    Result[i32, i32] r = Result[i32, i32]::Ok(1);
+    print_bool(result_is_ok_ref[i32, i32](&r)); print_nl(); // expect: true
+    return 0;
+}
+```
+
+### `bool result_is_err_ref[T, E](&Result[T, E] value)`
+
+Return true when a borrowed Result is Err without consuming it.
+
+Stability: stable.
+- `value`: result to inspect
+Returns: true for Err, false for Ok
+```agr
+i32 main() {
+    Result[i32, i32] r = Result[i32, i32]::Err(2);
+    print_bool(result_is_err_ref[i32, i32](&r)); print_nl(); // expect: true
+    return 0;
+}
+```
+
+### `T result_unwrap_or_ref[T, E](&Result[T, E] value, T default_value)`
+
+Return the Ok payload of a borrowed Copy Result or the default.
+
+Stability: stable.
+- `value`: result to inspect
+- `default_value`: value returned for Err
+Returns: the Ok payload or default_value
+```agr
+i32 main() {
+    Result[i32, i32] r = Result[i32, i32]::Ok(4);
+    print_i32(result_unwrap_or_ref[i32, i32](&r, 0)); print_nl(); // expect: 4
+    return 0;
+}
+```
+

@@ -49,9 +49,10 @@ A block is `{` followed by zero or more block items and `}`.
   store local-origin references into a binding that outlives them (`E0408`).
 * **Reference locals:** for `&T r = init;` or `&mut T r = init;`, `init` MUST
   be either a borrow expression `&x`/`&mut x` of a non-reference local of type
-  `T`, or (for shared `&T` only) a shared reference place of the exact same
-  type (variable, shared-reference field/element/deref place with provable
-  origin). A borrow initializer registers a **lexical borrow** on its target
+  `T` (including field paths and `&s[i]`/`&mut s[i]` slice elements, whose
+  origin follows the slice), or (for shared `&T` only) a shared reference
+  place of the exact same type (variable, shared-reference field/element/slice
+  element/deref place with provable origin). A borrow initializer registers a **lexical borrow** on its target
   that stays active until the end of the enclosing lexical scope of `r`
   (§07.2); the target cannot be assigned, moved, or conflictingly borrowed
   during that scope, while reads through `&T` or reads/writes through `&mut T`
@@ -59,6 +60,21 @@ A block is `{` followed by zero or more block items and `}`.
   the initializer. Any other reference initializer (for example a call result
   returning a reference) is `E0408` at the initializer start. A reference
   local binding itself cannot be assigned (`E0406`).
+* **Slice locals:** for `&[T] s = init;` or `&mut [T] s = init;`, `init` MUST
+  be a borrow of a local fixed array (`&arr` or `&arr[lo..hi]`), a borrow of a
+  stable `Vec[T]` place (`&v[..]` or `&v[lo..hi]` for a local vector, struct
+  field, global vector, reference to vector, or call-returned reference), a
+  slice literal, a range over a slice variable (`s[lo..hi]`/open ranges), a
+  shared-slice variable copy, or a slice-returning call result whose borrowed
+  arguments are local places or stable views (`E0408` at the initializer start
+  otherwise). A borrow initializer registers a lexical borrow on the
+  array/vector root place (or inherits the external origin of a
+  `&Vec[T]`/`&mut Vec[T]` parameter and other external slice); a
+  slice-returning call initializer registers lexical borrows on its borrowed
+  call arguments and inherits their local/external origin. These borrows block
+  conflicting mutations/moves/borrows until the slice's last use or block end;
+  mutable slice copies into a local are `E0402` and slice bindings cannot be
+  assigned (`E0406`, §03.22, §07.12).
 * The initializer is evaluated before the new binding enters scope. If the
   initializer is a non-Copy struct/enum variable/value, it is moved into the
   new local (§07.1); the new binding starts unmoved.
@@ -81,22 +97,28 @@ forms are:
    (`E0406` at the target). The target variable must not have any active
    borrow (`E0403` at the target). Assigning to a moved non-reference local is
    allowed and reinitializes it (its move state becomes unmoved).
-2. **Field** `base.field = e;` where `base` is a local struct variable or a
+2. **Field** `base.field = e;` where `base` is a local struct variable, a
    mutable-reference place (`&mut T` variable/field/index/deref path)
-   auto-dereferenced to a struct.
-   * `base` must resolve to a visible local/parameter or a valid mutable
+   auto-dereferenced to a struct, or a module global struct, optionally through
+   nested field chains (`o.i.x = v`, `r.i.x = v`, `g.i.x = v`).
+   * `base` must resolve to a visible local/parameter, global, or valid mutable
      reference place (`E0310`/`E0316`); a moved base is `E0401` at the base
      identifier; assignment through a call-returned reference is `E0408`; a
      non-struct base (or reference to non-struct) is `E0322` at the field
      token; an unknown field is `E0320` at the field token.
-   * Writing through a shared `&T` reference is `E0404` at the target start;
-     writing through `&mut T` is allowed.
-   * Writing a field of a direct local struct requires the base variable to
+   * Writing through a shared `&T` reference at any level of the base chain is
+     `E0404` at the target start; writing through `&mut T` is allowed.
+   * Writing a field of a direct local struct requires the root variable to
      have no active borrow (`E0403` at the target start); writing through a
      `&mut` reference place requires no conflicting active borrow on the
      reference holder (`E0402` at the base identifier).
-   * Nested struct/enum and reference-typed field chains are allowed; the
-     lvalue target names `base.field` and the final field is assigned in place.
+   * Nested struct field chains are allowed for assignment and compound update;
+     the target place is resolved once, the RHS is evaluated, the previous
+     value of a drop-managed final field is destroyed exactly once, and the new
+     value is written back through the chain (through a hidden `&mut` place for
+     a nested non-variable base). Moving or assigning a non-Copy final field
+     transfers ownership without double destruction; a global nested field
+     write loads and writes back the global struct atomically under its lock.
      Storing a reference-containing RHS through a reference-typed base or into
      an outer binding is `E0408` (§07.2); `&mut` fields consume capabilities.
 3. **Dereference** `*r = e;` where `r` is a local reference variable or a
@@ -195,10 +217,14 @@ that repeatedly evaluates `cond`). `do` always requires a `block` body, so
   body cannot contain a declaration (`E0204`, §02.7). Wrap locals in `{ }`.
 * **Move state across `if`:** the condition is evaluated once; each branch is
   checked starting from the move state after the condition. After the `if`
-  statement, a variable is considered moved if it was moved in either the
-  `then` branch or the `else` branch (or absent `else`); thus a variable moved
-  in one branch must be reinitialized (assignment) before use after the `if`.
-  Temporary borrows created in the condition end before either branch runs.
+  statement, the move state merges only along paths that can reach the
+  following code: a branch that definitely exits (return, break, continue,
+  goto, throw, or a nested statement that always exits) does not contribute
+  its moves, so a value moved before an early `return` remains usable after
+  the `if`. When both branches can fall through, a variable is considered
+  moved if it was moved in either branch (or the absent else branch preserves
+  the pre-state). Temporary borrows created in the condition end before either
+  branch runs.
 * **Dangling else:** `else` binds to the nearest unmatched `if` (grammar in
   §02.3). For example, in
   `if (a) if (b) print_i32(1); else print_i32(2);` the `else` belongs to
@@ -225,14 +251,15 @@ Execution:
 * **Ownership in loops:** the loop rule of §07.3 applies to every loop form:
   a non-Copy value declared outside the loop MUST NOT be moved in the loop
   condition or body (whether used by value, passed to a function, returned, or
-  discarded), even if it is reassigned later in the body; a move attempt
-  reports `E0401` at the moving expression ("cannot move outer value inside
-  loop"). Variables declared inside the loop body are fresh each iteration and
-  may be moved. After the loop, move state of outer variables is
-  conservatively restored to its state before the loop (assignments inside a
-  possibly-zero-iteration loop do not make a previously moved outer value
-  usable after the loop). Temporary borrows in the condition end before the
-  body executes; borrows inside the body end with their
+  discarded), unless the move is the right-hand side of an assignment that
+  reinitializes that same local in the same statement (for example
+  `d = push(d, i)`); a move attempt reports `E0401` at the moving expression
+  ("cannot move outer value inside loop"). Variables declared inside the loop
+  body are fresh each iteration and may be moved. After the loop, move state
+  of outer variables is conservatively restored to its state before the loop
+  (assignments inside a possibly-zero-iteration loop do not make a previously
+  moved outer value usable after the loop). Temporary borrows in the condition
+  end before the body executes; borrows inside the body end with their
   expression/statement. See §07.3.
 * **Loop contracts (M3):** a `while` statement may carry `invariant` and
   `decreases` clauses between its condition and body (`§13.3`). On entry,
@@ -329,7 +356,7 @@ The predicate `guarantees_return(S)` for a statement `S` is defined exactly as:
 | `if (c) T else E` | **true** iff both `T` and `E` exist and `guarantees_return(T)` and `guarantees_return(E)` are true |
 | `if (c) T` (no `else`) | **false** |
 | `while (c) B` | **false** (always; even `while (true)` is not analyzed) |
-| `loop B` | **false** (always; even `loop { return x; }` is not analyzed) |
+| `loop B` | **true** iff `B` contains no `break` statement anywhere (a conservative syntactic check; an exit is not proven reachable) |
 | `do B while (c)` | **false** (always; even a body that always returns is not analyzed) |
 | `match (e) { P => B, ... }` | **true** iff there is at least one arm and every arm body `B` satisfies `guarantees_return(B) == true` (match is exhaustive; this conservative rule also applies to arms with guards, since all arms return regardless of which is selected) |
 | `LabeledStmt` (`label: S`) | `guarantees_return(S)` (a label does not change structured return analysis) |
@@ -344,8 +371,10 @@ A non-`void` function body is a `Block`; it MUST satisfy
 * `i32 f() { if (c) return 1; else return 2; }` — **valid** (unbraced return
   statements guarantee return).
 * `i32 f() { while (true) { return 1; } }` — `E0312` (while never guarantees).
-* `i32 f() { loop { return 1; } }` and `i32 f() { do { return 1; } while (false); }`
-  — `E0312` (the new loop forms are not analyzed either; add a `return` after
+* `i32 f() { loop { return 1; } }` — **valid** (a `loop` whose body contains no
+  `break` never falls through). `i32 f() { loop { break; } }` and
+  `i32 f() { do { return 1; } while (false); }` — `E0312` (a loop with a
+  possible `break`, and `do ... while`, are not analyzed; add a `return` after
   the loop).
 * `i32 f() { return 1; i32 x = 2; }` — **valid**; the unreachable declaration
   after `return` is allowed and typechecked, and the block guarantees return
@@ -381,7 +410,8 @@ transfer statement.
 | duplicate/conflicting general or loop label, unknown/ambiguous `goto` target, or unknown labeled `break`/`continue` target | `E0354` |
 | loop contract clause on `loop`/`do ... while` | `E0355` |
 | invalid `goto` (jumps into a nested scope, bypasses/re-enters a local/constant/defer declaration, or `goto` inside a `defer` body via `E0357`) | `E0361` |
-| invalid `defer` placement, control transfer out of defer body, or non-Copy outer reference in defer | `E0357` |
+| invalid `defer` placement, control transfer out of defer body, or moving a value/field overlapping an observed outer path after a defer | `E0357` |
+| unsound reference lifetime in a deferred body or reference stored into an observed path after a defer | `E0408` |
 | invalid return form/type | `E0308` |
 | missing guaranteed return | `E0312` |
 | integer literal out of range | `E0317` |
@@ -397,10 +427,17 @@ transfer statement.
 ## §05.12 Match statements
 
 `match (scrutinee) { pattern [if guard] => statement ... }` is a statement
-whose scrutinee MUST be an expression of enum, bool, or integer type (§03.9,
-§04.14, §03.4). It evaluates no value and produces none. Patterns are `_`
+whose scrutinee MUST be an expression of enum, bool, or integer type, or a
+reference to one of those (§03.9, §04.14, §03.4). It evaluates no value and
+produces none. Patterns are `_`
 (wildcard), bool literals, integer literals (optionally negated), and
-`Enum::Variant(payload bindings)`; each arm may carry a bool guard `if expr`
+`Enum::Variant(payload bindings)`; integer patterns may be a literal,
+negative literal, named integer constant (of the scrutinee's exact type), or
+inclusive-bound range `lo..hi` (exclusive `hi`) / `lo..=hi` (inclusive);
+alternatives are written with `|` (for example `1 | 2 | 3..=5`). Empty or
+reversed ranges are rejected (`E0326`), and each alternative is checked for
+literals out of range (`E0317`) and duplicate coverage (`E0326`). Each arm may
+carry a bool guard `if expr`
 that is evaluated after payload bindings are bound and falls through to the
 next arm when false (§03.9, §04.14). Arm bodies execute as ordinary statements;
 the matched arm's payload bindings are fresh local variables scoped to that
@@ -432,6 +469,28 @@ function. Exhaustiveness over unguarded arms is guaranteed statically (§03.9)
 so there is no runtime "no arm matched" trap. A match expression (§03.9)
 shares these matching and guard rules but yields a typed value and uses
 comma-separated expression arms.
+
+**Reference matches.** A scrutinee of reference type `&T`/`&mut T` whose
+pointee `T` is an enum, bool, or integer type reads the referenced value where
+it lives: `match (e)` for `e: &E` (or `&mut E`), `match (*e)`, and an enum
+field or element place reached through a reference (`s.e`, `sl[i]` for a
+referenced struct or slice) all evaluate the place once and inspect it without
+moving, consuming, or dropping the enum. This makes recursive enums
+*consumable through references*: the tree stays owned by its owner and can be
+walked any number of times. Payload bindings keep the arm-local rules of value
+matches for Copy payloads — a Copy payload binds by copied value, and a
+copied `str` payload is retained for the arm — while any other payload binds
+as a shared reference `&P` to the payload inside the scrutinee, so
+`E::Add(l, r)` binds `l` and `r` as `&E` and `walk(l)` recurses without taking
+the node apart. Such a binding is a read-only view: writing through it is
+`E0404`, moving out of it is `E0407`, returning or storing it beyond the arm is
+`E0408`, and binding a payload whose type contains `&mut` remains `E0402`. The
+match never moves the scrutinee itself (it does not appear as a move in §07.3)
+and owns no drop responsibility for it (§07.9). Payload bindings observe the
+enum as it was when the match began: replacing the enum through the reference
+inside an arm (for example `*e = E::Other` for `e: &mut E`) does not change
+that arm's bindings. Guards, exhaustiveness checking, duplicate-arm rejection,
+and the shared scrutinee-borrow rules below are unchanged.
 
 ## §05.13 `for` statements
 
@@ -514,7 +573,7 @@ guarantees a return of the enclosing function).
   discoverable, and `aegir audit` reports all sites (§17.9). Runtime checks
   inside generated bytecode/C are never disabled by an `unchecked` block.
 * The raw slot operations `buf_reserve`, `buf_free`, `slot_load`, `slot_store`,
-  `slot_get_opt` and `slot_try_push` are permitted only inside a lexically
+  `slot_get_opt`, `slot_try_push`, `slot_load_len` and `slot_replace_len` are permitted only inside a lexically
   enclosing `unchecked` block (`E0368` outside, §03.17).
 * Raw pointer creation casts, dereferences, writes through `*mut T`, and
   pointer arithmetic are permitted only inside a lexically enclosing
@@ -659,15 +718,37 @@ are required (a local declaration directly as the defer body is `E0204`).
     body simply completes the deferred action. Calling a `may_throw` function
     from a deferred body is also rejected (`E0369` at the callee, §05.18),
     keeping deferred cleanup non-throwing.
-  * Because deferred bodies run later, a deferred body MUST NOT reference
-    (read, assign, borrow, move, or pass) a non-Copy local variable or
-    parameter declared outside the deferred body (structs/enums and other
-    non-Copy owned values); such a reference is `E0357` at the referenced
-    identifier. Copy-valued outer bindings (`bool`, integers, floats, `str`,
-    `chan`/`mutex`/`atomic`, `buf`, fixed arrays of Copy scalars, references)
-    are allowed; non-Copy locals declared inside the deferred body or inside
-    an enclosing deferred body are allowed. This guarantees a deferred body
-    cannot observe a moved or destroyed outer value.
+  * A deferred body may reference non-Copy outer locals and parameters
+    (structs/enums, `Vec`, drop-managed types, recursive boxes): it may read
+    fields and values, create `&`/`&mut` borrows for the deferred call,
+    mutate or overwrite the outer binding, or move the outer value into a
+    deferred call or into a local declared inside the deferred block. Copy
+    outer bindings, and locals declared inside the deferred body or an
+    enclosing deferred body, remain allowed. Deferred bodies run before the
+    automatic destructors of bindings declared earlier (LIFO registration
+    order), so the value is still live while the deferred body runs; a move
+    in a deferred body clears the moved binding's drop flag so its automatic
+    destructor does not run a second time. An overwrite in a deferred body
+    destroys the previous value there, and the binding's destructor destroys
+    the replacement.
+  * A deferred body may reference non-Copy outer aggregates that contain
+    references (structs/enums with reference fields or payloads, reference
+    arrays) when those references remain valid while the deferred body runs:
+    every local target referenced by the observed value must have been
+    declared before the `defer` statement (or be a parameter/external/global
+    reference), so its destructor does not run before the deferred body.
+    Storing a local reference into an observed value after the defer is
+    allowed only when the referent satisfies that rule; references to
+    temporaries or to locals declared at/after the defer statement, or
+    otherwise unknown local-origin references, are rejected with `E0408` at
+    the reference or assignment site. A deferred body records the precise
+    observed outer paths (root local plus field-index prefixes up to depth 8;
+    an index observes its containing base path). Later whole-value or
+    overlapping field moves of an observed path in the same lexical scope
+    (normal code or another deferred body) are `E0357` at the move, while
+    mutations and moves of disjoint fields remain allowed. Assignments that
+    reinitialize a live binding remain allowed when any resulting stored
+    references satisfy the lifetime rule above (otherwise `E0408`).
   * All other type, name-resolution, borrow, and expression rules of ordinary
     statements apply when the deferred body is checked at its source position
     (`E0301`, `E0302`, `E0304`, `E0314`, `E0333` if it contains a contract

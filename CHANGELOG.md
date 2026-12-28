@@ -5,6 +5,201 @@ All notable changes to Aegir are documented here. Versions use
 
 ### Changed
 
+- Nested field assignment and compound update (`o.i.x = v`, `o.i.x += v`,
+  including chains through locals, `&mut` references, and globals) now resolve
+  the place once and write back through a hidden mutable reference to the final
+  field, with non-Copy fields destroyed exactly once on replacement and no
+  double drop; reference interpreter and VM/C/LLVM/direct-native NIR paths
+  agree on write-back, array-field/index chains, and drop order.
+- Closed the remaining `Vec`/slot access and optimizer gap from FINDINGS item
+  30 with length-bounded raw slot operations (`slot_load_len`, `slot_ref_len`,
+  `slot_replace_len`) and proof-elided `*_len_nc` bytecode forms. The range
+  analysis now tracks path-sensitive strict local relations (`index < len`,
+  versioned and invalidated on stores, intersected at CFG joins, replaced on
+  single-predecessor loop paths), so an in-function bound guard proves
+  `0 <= index < len` and the verifier-gated optimizer elides the length check;
+  `--no-check-elision` keeps every check and the verifier re-runs the analysis
+  for any forged elision. Hot `Vec` paths use the new operations: `vec_get`
+  and `vec_get_or` avoid `slot_get_opt`'s `min(len, cap)`/`Option` overhead,
+  `vec_at`/`vec_at_copy`/`vec_at_mut` drop the sentinel guard plus capacity
+  check, `vec_replace` is one check instead of three, and `vec_set` uses one
+  length-checked replacement while still destroying the old value. Measured
+  full-size `benchmarks/realworld` CPU time: `lz` 0.227→0.213, `query`
+  0.199→0.191, `roads` 0.614→0.572, `json` 0.301→0.292 seconds (-3% to -7%),
+  and `benchmarks/vec` median 26.7→25.6 ms (-4%). Added VM/LLVM/C/native and
+  reference support for the new builtins, conformance/proof/optimizer/unit
+  coverage, and updated spec/feature/runtime and optimizer docs. Signed
+  arithmetic on field-derived lengths, bounds across repeated field `Vec.len`
+  loads, capacity checks on push/pop, element stride, and the VM's tagged
+  32-byte slot width remain documented limits.
+- `defer` bodies may now read, borrow, mutate, overwrite, or move non-Copy outer
+  locals/parameters (for example `defer vec_free[i64](&mut v);` or moving an
+  outer drop-managed value into a deferred call), including non-Copy outer
+  aggregates containing references when those references point to storage
+  declared before the defer (or parameters/external storage) and therefore
+  outlive deferred execution. Unsound local/temporary references stored into an
+  observed value are `E0408`; deferred bodies track precise observed
+  root+field/index paths, so later moves of disjoint fields and mutations are
+  allowed while moves overlapping an observed path remain `E0357`. Deferred
+  moves clear the binding's drop flag, and LIFO cleanup still interleaves with
+  automatic destructors.
+- Temporary borrows (`&expr`/`&mut expr`) extend beyond non-Copy call, method,
+  struct-literal, and enum-variant results to parenthesized expressions, match
+  expression results, and nested field/index places of temporaries (including
+  temporary fixed-array element borrows, with additive `BC_ARRAY_REF` on
+  bytecode v9 and `R0010` bounds checks). Borrowed temporaries are
+  materialized in hidden slots, mutate in place through `&mut` nested places,
+  are destroyed at full-expression end in reverse creation order, and remain
+  skipped on traps; behavior matches across VM, C, LLVM, direct native NIR, and
+  the reference interpreter.
+- Top-level declarations without `pub` are now module-private with independent
+  per-module namespaces, so two modules (or the entry module) may each define
+  private helpers, structs, enums, constants, globals, traits, impls,
+  prototypes, and drop declarations with the same name without `E0302`.
+  Unqualified lookup inside a module resolves its own private declaration
+  first, then visible `pub` declarations/prelude/builtins; `pub` items keep the
+  shared namespace (duplicate private-vs-pub names across modules coexist,
+  duplicate pub names still report `E0302`), cross-module references to private
+  names still report `E0371`, and prototypes pair only within the same
+  visibility scope. Compiler sema, the reference interpreter, package interface
+  output, and tooling preserve the rule (`tests/conformance/modules/private_helpers.agr`).
+- Added slice views of `Vec[T]` through `&v[..]`/`&mut v[..]` and
+  `&v[lo..hi]`/`&mut v[lo..hi]` (open ranges `[..]`, `[lo..]`, and `[..hi]`
+  work for arrays and slices too). Views share the vector's backing slots with
+  the existing pointer+len slice representation, follow the ordinary borrow
+  rules (a view blocks vector mutation/growth/free and conflicting borrows;
+  escaping local-Vec views is `E0408`), and trap `R0010` on out-of-range
+  bounds. Generic `Vec[T]` slicing follows the full slice element set (see the
+  entry above). Supported across the VM, C, LLVM, direct native, and reference
+  backends.
+- Added `i8` and `u8` scalar types end-to-end (lexer keywords, parser/type
+  resolution, contextual literals and `E0317` range checks, signed/unsigned
+  arithmetic with `R0002` overflow and byte wrapping, bitwise/shift/compound
+  operators, total `as` casts with saturating float-to-8-bit conversions,
+  `print_i8`/`print_u8`, interpolation/format specifiers, match patterns,
+  constants/globals, and `Vec[u8]` with 1-byte compact slots on the C, LLVM,
+  and native backends; VM tagged-value slots stay 32/40-byte `Value` entries).
+  Updated all backends (VM, C, LLVM, direct native NIR x86-64/ARM64),
+  reference interpreter, runtime helpers, grammar/editors, docs, and
+  conformance coverage.
+- Added byte-to-text helpers: `text::string` gains `str_from_byte(u8) -> str`
+  (zero-allocation one-byte view) and `str_from_bytes(&[u8]) -> str`, and
+  `text::stringbuf` gains `str_from_bytes_vec(&Vec[u8]) -> str` (copy bytes
+  verbatim, preserving NUL and bytes `>= 0x80`, with the 2,147,483,647-byte
+  string limit respected), documented with examples and covered on VM, C,
+  native, LLVM, and reference execution.
+- Added multi-line `"""..."""` string literals (same escapes as ordinary
+  strings, raw tab/LF/CR allowed) and raw `r"..."`/`r#"..."#` string literals
+  (verbatim, optional matching `#` delimiters, no escapes), in the compiler
+  lexer, reference interpreter, grammar, and docs.
+- Added `f32`/`f64` constant declarations: float literals, visible constants,
+  unary `-`, arithmetic `+ - * /`, comparisons, and numeric casts evaluate at
+  compile time with IEEE-754 semantics matching runtime (canonical NaN,
+  signed zero, `inf` division, saturating float-to-int casts) and fold into
+  `f32`/`f64` literal pushes on every backend.
+- Generic enum constructors and generic function calls may omit type
+  arguments when they can be inferred from the expected type or argument
+  types (for example `Result::Ok(1)` in a `Result[i32, str]` context or
+  `vec_push(&mut v, 1)`); untyped literal arguments contribute `i32`/`f64`
+  defaults, trait bounds check the inferred arguments, and uninferrable calls
+  report `E0342`.
+- Matches can read their scrutinee through a reference instead of moving it:
+  `match (e)` for `e: &E` or `&mut E`, `match (*e)`, and enum field/index
+  places reached through a reference (`s.e`) inspect the referenced value
+  where it lives, so recursive enums are walkable (and matchable repeatedly)
+  through references. Copy payloads bind by copied value; any other payload
+  binds as an arm-scoped shared reference `&P` to the payload inside the enum
+  (writing through it is `E0404`, moving out `E0407`, escaping the arm `E0408`,
+  and a payload holding `&mut` is still `E0402`). Exhaustiveness, guards, and
+  both match statements and match expressions are unchanged, and the rule is
+  implemented in the VM, C, LLVM, and direct native (x86-64/ARM64) backends
+  and the Python reference interpreter. Bytecode stays v9 with the additive
+  `BC_ENUM_PAYLOAD_REF` opcode (tests: `memory/match_reference_walk.agr`,
+  `memory/match_reference_payloads.agr`).
+- Added the `exit(i32)` builtin and `os::os_exit(i32)` wrapper for immediate process termination with a flushed exit status.
+- Added value-returning channel receive builtins
+  `chan_recv_opt(chan[T]) -> Option[T]` and
+  `chan_try_recv_opt(chan[T]) -> Option[T]`; they infer `T` from the channel,
+  move the payload into `Some` when available, and return `None` when the
+  channel is closed and empty (blocking form) or empty (non-blocking form),
+  removing the dummy out variable needed by `chan_recv`/`chan_try_recv`.
+  Existing channel receives and `select` arms are unchanged.
+- Added `fs_list_dir(str, &mut str) -> bool` and `os::os_list_dir(str) -> Option[str]`, returning newline-terminated directory entries.
+- Copy handles (`chan`/`mutex`/`atomic`) may be stored in fixed arrays, slices,
+  and `Vec[T]`.
+- An unnamed `spawn f();` statement inside `scope { ... }` is accepted; the
+  scope owns and joins the thread on exit.
+- Array literals accept `[value; N]` repeat syntax and trailing commas;
+  calls, parameters, type arguments, struct literals, enum declarations, and
+  match expression arms also accept trailing commas.
+- Match integer patterns accept named constants, `a..b`/`a..=b` ranges, and
+  `|` alternatives.
+- `@copy` marks plain-data scalar-field structs Copy; temporary borrows of
+  Copy call/struct values (`rd(&mk())`) are accepted.
+- Prelude adds borrowed `option_is_some_ref`/`option_is_none_ref`/
+  `option_unwrap_or_ref` and `result_is_ok_ref`/`result_is_err_ref`/
+  `result_unwrap_or_ref` helpers.
+- `math` adds float `abs/floor/ceil/sqrt/pow/sin/cos/ln/exp`; `vec` adds
+  `vec_sort_i64`, `vec_at_i64`, and `vec_binary_search_i64`; new
+  `collections::heap` provides `BinaryHeap[T]` over an `Ordered` trait.
+- C, LLVM, and native emission track exception frames only in functions whose
+  bytecode can throw or propagate an exception (`throw`/`exc_check`/`exc_take`),
+  so a single `throw` no longer adds frame overhead to other functions (fixed
+  the LLVM backend's module-wide tracking; `json` with an unreachable `throw`
+  in `main` changed from +63% to ~0% on LLVM). `tests/conformance/errors/
+  throw_frame_scope.agr` and tool tests cover the C/LLVM output.
+- The optimizer now classifies only typed-exception opcodes as
+  exception-capable and range analysis no longer bails out on every opcode
+  appended after `throw`, so functions using `vec_at`/field references,
+  reservations, box/string tracking, closures, scopes, or selects receive
+  inlining, SSA passes, and proof-backed check elision. `vec_at` helpers inline
+  and elide checks; `assert` lowers to an inline trap branch instead of an
+  out-of-line `rt_assert` call (large hot-loop savings in `lz`, `query`,
+  `roads`, `render`).
+- `collections::vec` adds `vec_get_or[T](&Vec[T], i64, T) -> T` and
+  `vec_at_copy[T](&Vec[T], i64) -> T`: safe Copy reads that avoid constructing
+  and matching an `Option` while preserving `None`/fallback and `R0010` trap
+  semantics (`tests/conformance/stdlib/vec_fast_access.agr`,
+  `tests/conformance/runtime/trap_vec_at_copy_oob.agr`).
+- Runtime scheduling/channel hand-off: channel state is cache-line aligned,
+  publishes atomic `count`/`closed` for unlocked waiter polling, spins briefly
+  before parking on its condition variable, skips condition signals when no OS
+  thread waits, and skips global select generation/condition updates unless a
+  selector is active; the task scheduler only scans timers when active and only
+  signals idle workers. On this branch `pipeline 200000` CPU time dropped from
+  1.88 s to ~1.00 s (0.66x C; wall 0.12 s vs C 0.39 s, Go 0.059 s) and
+  `aegir-native` measures 1.07 s. `spawn` remains 1:1 OS threads; the stackful
+  M:N async executor is unchanged and opt-in (FINDINGS 27).
+- `aegir check` accepts library modules that define no `main` (exported `pub`
+  items or `@test` functions); `aegir build` now emits a relocatable library
+  object or requested `--emit` artifact for those modules, while `aegir run`
+  still requires `main`.
+- `@test` marks zero-parameter `void` functions; `aegir test` runs them in a
+  mainless file through a generated entry. Files in a package's `tests/`
+  directory can import package root/`src/` modules, `aegir run` accepts
+  `--lto` and `--help` (and the reference interpreter accepts `run --help`),
+  and `aegir fmt` indents parameter-list continuations after comments.
+- Lint `W0106` no longer reports deliberately empty match arms, and `W0103`
+  no longer reports a discarded `vec_pop`. A `loop` whose body contains no
+  `break` now satisfies guaranteed return for non-void functions.
+- Two-phase borrows for call arguments: `&mut` borrows are reserved while
+  later arguments are evaluated, so reads/nested temporary borrows and
+  disjoint direct field borrows (`add(&mut s.a, &s.b)`, `vec_push(&mut v,
+  vec_len(&v))`) are accepted; conflicting borrows are rejected when the call
+  begins.
+- Move state across `if` is path-sensitive: branches that definitely exit
+  (`return`/`break`/`continue`/`goto`/`throw`) no longer mark values moved in
+  the following code. Loop reassignment (`d = push(d, i)`) is allowed for the
+  assigned local, and array fields support indexed assignment/compound updates
+  (`s.h[i] = v`, `s.h[i] += v`).
+- `?` propagation no longer requires the operand's success payload type to
+  equal the enclosing function's success payload type; only the error type
+  needs `From` conversion.
+- Runtime `str` concatenation and interpolation now support results up to
+  2,147,483,647 bytes (previously 65,535) across VM, C, native, and reference
+  execution; `text::stringbuf` adds the `StringBuf` balanced-chunk builder.
+- Integer literals accept hexadecimal `0x`/`0X` form with digit-separating
+  underscores, and string literals accept `\xNN` byte escapes.
 - The command is now `aegir` (`aegir run`, `aegir build`, ...), built as
   `build/<config>/aegir`; it was `lang`. Usage and error output use the new
   name (`aegir: error: ...`). `build/<config>/lang` remains as a link to it.
@@ -13,16 +208,21 @@ All notable changes to Aegir are documented here. Versions use
 
 - Faster builds. Checking and lowering scale linearly with program size. The C
   backend emits typed expressions and temporaries instead of a simulated
-  operand stack, divides large programs into C units compiled in parallel
-  (`-j N`, by default the number of processors, at most 8) with identical
-  output for every `-j`, and recompiles only the units an edit changes.
-  Optimized builds without trap frames use `cc -g1` (line tables, no variable
-  locations) and `-falign-loops=32`.
+  operand stack, emits only functions reachable from entry points/exports/
+  initializers (dropping inlined originals and unused stdlib helpers), divides
+  large programs (from ~2000 optimized bytecode instructions) into at most 64
+  units of neighbouring live functions with oversized functions isolated,
+  compiles units largest-first in parallel (`-j N`, default processors, at most
+  16) with identical output for every `-j`, and recompiles only units whose C
+  text changed. `aegir-c` compile-time geometric mean dropped from 3.31x to
+  1.72x C and `query` from 2.11 s (6.6x C) to 0.525 s (1.6x C). Optimized
+  builds without trap frames use `cc -g1` (line tables, no variable locations)
+  and `-falign-loops=32`.
 - Buffers of 8 MiB and more ask Linux for huge pages.
 - Native backend (`--backend=native`) now lowers through an SSA-based NIR with
   optimization passes and register allocation for both x86-64 and ARM64.
-  Real-world benchmark geometric mean dropped from `27.28x` to `2.66x` C CPU
-  time (`10.3x` faster), compiling at `0.21x` C.
+  Real-world benchmark geometric mean dropped from `27.28x` to `2.24x` C CPU
+  time (`12x` faster), compiling at `0.32x` C.
 - `Vec[T]`, `Map[K, V]`, `Set[T]`, and `Arena` now accept arbitrary element
   types (structs, enums, nested collections, and drop-managed types) instead of
   only scalars and `str`. `Vec[T]` implements `Send` when `T: Send` and `Share`
@@ -31,6 +231,15 @@ All notable changes to Aegir are documented here. Versions use
 
 ### Fixed
 
+- Reference interpreter trap and exception backtraces now display source
+  function names for private-namespace-mangled functions instead of internal
+  `$pN` keys (matching compiler frame reports), and trial typechecks during
+  generic inference no longer drop newly created method instances from the
+  pending body-check queue (which left cached instances with unchecked bodies).
+- Array fields and array fields reached through references/global structs now
+  support indexed assignment and compound updates (`s.h[i] = v`,
+  `s.h[i] += v`), with matching semantics in the VM, C/native backends, and
+  reference interpreter.
 - Closed the raw slot/buffer type-confusion safety hole in safe code: raw buffer
   and slot intrinsics are gated by `unchecked` and sealed behind the stdlib
   collections; safe indexed lookup uses `slot_get_opt` / `vec_ref` / `vec_at`.

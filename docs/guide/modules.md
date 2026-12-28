@@ -26,11 +26,19 @@ i32 main() {
 * `stdlib/prelude.agr` is auto-imported, giving `Option[T]`, `Result[T, E]`,
   `option_is_some`/`option_is_none`/`option_unwrap_or`, and
   `result_is_ok`/`result_is_err`/`result_unwrap_or`.
+* Non-`pub` declarations are module-private and may share names across
+  modules; `pub` declarations share one public namespace, so two loaded
+  modules cannot export the same public name (`E0302`). This flat public
+  namespace is intentional: imports do not create module qualifiers/aliases,
+  and public names are used unqualified, so public exports use distinct names
+  (often module-prefixed) when libraries are combined.
 
 ## Generics across modules
 
 Generic structs/enums/functions are declared with bracket type parameters and
-instantiated with explicit type arguments; repeated instantiations are cached.
+instantiated with explicit type arguments or contextual inference where the
+expected type, receiver, arguments, or local initializer determine them
+(`spec/03-types.md` §03.16). Repeated instantiations are cached.
 
 ```agr
 // no_run: generic declarations overview

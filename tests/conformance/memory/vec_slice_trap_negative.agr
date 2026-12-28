@@ -1,0 +1,11 @@
+// test: Vec slice range with a negative start traps R0010
+// expect-exit: 101
+// expect-stderr: runtime error[R0010]: array index out of bounds
+import collections::vec;
+
+i32 main() {
+    Vec[i32] v = vec_new[i32]();
+    vec_push[i32](&mut v, 1);
+    &[i32] s = &v[-1..1];
+    return slice_len(s) as i32;
+}

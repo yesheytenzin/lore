@@ -1,0 +1,23 @@
+// test: length-bounded slot load/ref/replace operations preserve slot values
+// expect: 30 20 40 25 99
+i32 main() {
+    unchecked "length-bounded slot operations" {
+        buf b = buf_new();
+        buf_reserve[i64](b, 4);
+        slot_store[i64](b, 0, 10);
+        slot_store[i64](b, 1, 20);
+        slot_store[i64](b, 2, 30);
+        slot_store[i64](b, 3, 40);
+        i64 x = slot_load_len[i64](b, 2, 4);
+        i64 old = slot_replace_len[i64](b, 1, 4, 99);
+        print_i64(x); print_str(" ");
+        print_i64(old); print_str(" ");
+        print_i64(*slot_load_len[&i64](b, 3, 4)); print_str(" ");
+        slot_replace_len[i64](b, 0, 4, 25);
+        i64 n = slot_load_len[i64](b, 1, 4);
+        print_i64(slot_load_len[i64](b, 0, 4)); print_str(" ");
+        print_i64(n); print_nl();
+        buf_free(b);
+    }
+    return 0;
+}

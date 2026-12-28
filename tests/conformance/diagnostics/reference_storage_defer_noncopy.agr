@@ -1,10 +1,12 @@
-// test: reference_storage_defer_noncopy
-// expect-error: E0357
-// expect-error-span: 8:24-8:25
+// test: a local reference stored after a defer into an observed aggregate is E0408
+// expect-error: E0408
+// expect-error-span: 10:11-10:12
 struct S { &i32 r; }
 i32 main() {
     i32 x = 1;
     S s = S { r: &x };
     defer { print_i32(*s.r); print_nl(); }
+    i32 y = 2;
+    s.r = &y;
     return 0;
 }

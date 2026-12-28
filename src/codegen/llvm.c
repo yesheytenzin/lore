@@ -178,6 +178,7 @@ typedef struct LlvmCtx {
     uint32_t max_depth;
     bool trap_frames;
     bool track_frames;
+    bool fn_track_frames;
     LlvmClosureInfo *closures;
     const char *source_path;
     uint32_t next_tmp;
@@ -211,15 +212,24 @@ static bool is_ptr_kind(const BcModule *mod, TypeId id) {
            mod->types[id].kind == (uint32_t)TY_PTR_MUT;
 }
 
+/* Only functions that can reach a throw pay for frame tracking: the throw
+ * itself, or a caller that propagates it through BC_EXC_CHECK. */
+static bool function_needs_frames(const BcFunction *fn) {
+    uint32_t ci;
+    for (ci = 0; ci < fn->code_len; ci++) {
+        BcOp op = (BcOp)fn->code[ci].op;
+        if (op == BC_THROW || op == BC_EXC_CHECK || op == BC_EXC_TAKE) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool module_has_throw(const BcModule *mod) {
     uint32_t fi;
-    uint32_t ci;
     for (fi = 0; fi < mod->nfuncs; fi++) {
-        const BcFunction *fn = &mod->funcs[fi];
-        for (ci = 0; ci < fn->code_len; ci++) {
-            if ((BcOp)fn->code[ci].op == BC_THROW) {
-                return true;
-            }
+        if (function_needs_frames(&mod->funcs[fi])) {
+            return true;
         }
     }
     return false;
@@ -244,7 +254,8 @@ static bool llvm_value_type(const LlvmCtx *ctx, TypeId id, char *out,
         k = (TypeKind)ctx->mod->types[id].kind;
         switch (k) {
         case TY_VOID: (void)snprintf(out, cap, "void"); return true;
-        case TY_BOOL: (void)snprintf(out, cap, "i8"); return true;
+        case TY_BOOL: case TY_I8: case TY_U8:
+            (void)snprintf(out, cap, "i8"); return true;
         case TY_I32: case TY_U32: (void)snprintf(out, cap, "i32"); return true;
         case TY_I64: case TY_U64: (void)snprintf(out, cap, "i64"); return true;
         case TY_F32: (void)snprintf(out, cap, "float"); return true;
@@ -528,8 +539,10 @@ static bool abi_classify_type(const BcModule *mod, TypeId id, uint64_t base,
     }
     switch (k) {
     case TY_BOOL:
+    case TY_I8:
     case TY_I32:
     case TY_I64:
+    case TY_U8:
     case TY_U32:
     case TY_U64:
     case TY_PTR:
@@ -1145,6 +1158,7 @@ static void emit_runtime_decls(LBuf *b) {
         "declare i8 @rt_task_cancelled()\n"
         "declare i8 @rt_task_sleep_ms(i64)\n"
         "declare void @rt_thread_yield()\n"
+        "declare void @rt_exit(i32)\n"
         "declare void @rt_scope_enter()\n"
         "declare void @rt_scope_track(ptr)\n"
         "declare void @rt_scope_exit()\n"
@@ -1183,6 +1197,7 @@ lb_str(b,
         "declare i32 @rt_arg_count()\n"
         "declare void @rt_arg_at(i32, ptr, ptr)\n"
         "declare i8 @rt_fs_read_file(ptr, i32, ptr, ptr)\n"
+        "declare i8 @rt_fs_list_dir(ptr, i32, ptr, ptr)\n"
         "declare i8 @rt_fs_write_file(ptr, i32, ptr, i32)\n"
         "declare i8 @rt_fs_exists(ptr, i32)\n"
         "declare void @rt_exc_throw_str(i32, ptr, i32)\n"
@@ -1542,6 +1557,26 @@ lb_str(b,
         "  %r = lshr i64 %a, %b\n"
         "  ret i64 %r\n"
         "}\n\n");
+    lb_str(b,
+        "define internal i32 @ag_chk_shift8(i32 %c) {\n"
+        "entry:\n"
+        "  %lo = icmp slt i32 %c, 0\n"
+        "  %hi = icmp sge i32 %c, 8\n"
+        "  %bad = or i1 %lo, %hi\n"
+        "  call void @ag_trap_if(i1 %bad, i32 3)\n"
+        "  ret i32 %c\n"
+        "}\n\n"
+        "define internal i32 @ag_chk_mod_i8(i32 %a, i32 %b) {\n"
+        "entry:\n"
+        "  %z = icmp eq i32 %b, 0\n"
+        "  call void @ag_trap_if(i1 %z, i32 2)\n"
+        "  %amin = icmp eq i32 %a, -128\n"
+        "  %bm1 = icmp eq i32 %b, -1\n"
+        "  %ov = and i1 %amin, %bm1\n"
+        "  call void @ag_trap_if(i1 %ov, i32 3)\n"
+        "  %r = srem i32 %a, %b\n"
+        "  ret i32 %r\n"
+        "}\n\n");
     /* Floating-point helpers with canonical NaN and IEEE signed-zero/inf
      * division semantics matching rt.h. */
     lb_str(b,
@@ -1769,6 +1804,36 @@ lb_str(b,
         
                 "  %r = call i64 @ag_f64_to_u64(double %d)\n"
         "  ret i64 %r\n"
+        "}\n\n"
+        "define internal i8 @ag_f64_to_i8(double %v) {\n"
+        "entry:\n"
+        "  %x = call i32 @ag_f64_to_i32(double %v)\n"
+        "  %lo = icmp slt i32 %x, -128\n"
+        "  %a = select i1 %lo, i32 -128, i32 %x\n"
+        "  %hi = icmp sgt i32 %a, 127\n"
+        "  %b = select i1 %hi, i32 127, i32 %a\n"
+        "  %r = trunc i32 %b to i8\n"
+        "  ret i8 %r\n"
+        "}\n\n"
+        "define internal i8 @ag_f64_to_u8(double %v) {\n"
+        "entry:\n"
+        "  %x = call i32 @ag_f64_to_u32(double %v)\n"
+        "  %hi = icmp ugt i32 %x, 255\n"
+        "  %b = select i1 %hi, i32 255, i32 %x\n"
+        "  %r = trunc i32 %b to i8\n"
+        "  ret i8 %r\n"
+        "}\n\n"
+        "define internal i8 @ag_f32_to_i8(float %v) {\n"
+        "entry:\n"
+        "  %d = fpext float %v to double\n"
+        "  %r = call i8 @ag_f64_to_i8(double %d)\n"
+        "  ret i8 %r\n"
+        "}\n\n"
+        "define internal i8 @ag_f32_to_u8(float %v) {\n"
+        "entry:\n"
+        "  %d = fpext float %v to double\n"
+        "  %r = call i8 @ag_f64_to_u8(double %d)\n"
+        "  ret i8 %r\n"
         "}\n\n");
 }
 
@@ -1923,6 +1988,9 @@ static void emit_globals(const LlvmCtx *ctx, LBuf *b) {
                (g->flags & BC_GLOBAL_TLS) != 0 ? "thread_local " : "", ty);
         if ((g->flags & BC_GLOBAL_STATIC) != 0 && gk == TY_BOOL) {
             lb_fmt(b, "%s", g->init_bits != 0 ? "1" : "0");
+        } else if ((g->flags & BC_GLOBAL_STATIC) != 0 &&
+                   (gk == TY_I8 || gk == TY_U8)) {
+            lb_fmt(b, "%u", (unsigned)(uint8_t)g->init_bits);
         } else if ((g->flags & BC_GLOBAL_STATIC) != 0 && gk == TY_I32) {
             lb_fmt(b, "%d", (int32_t)(uint32_t)g->init_bits);
         } else if ((g->flags & BC_GLOBAL_STATIC) != 0 && gk == TY_U32) {
@@ -1956,6 +2024,9 @@ static void emit_source_constants(const LlvmCtx *ctx, LBuf *b) {
     for (i = 0; i < mod->nfuncs; i++) {
         const BcFunction *fn = &mod->funcs[i];
         if (!defined_here(ctx, i)) {
+            continue;
+        }
+        if (!ctx->trap_frames && !function_needs_frames(fn)) {
             continue;
         }
         lb_fmt(b, "@ag_fnname_%u = private unnamed_addr constant [%u x i8] c\"",
@@ -2566,7 +2637,11 @@ static bool instr_may_trap(const BcInstr *ins) {
     if (op_is_flagged_arith(op) && (ins->operand & BC_OPF_NOCHECK) != 0) {
         return false;
     }
+    if (op == BC_CAST && (ins->imm & 1u) != 0u) {
+        return true;
+    }
     switch (op) {
+    case BC_I8_MOD: case BC_CHK_SHIFT8:
     case BC_NEG_I32: case BC_NEG_I64:
     case BC_ADD_I32: case BC_SUB_I32: case BC_MUL_I32:
     case BC_DIV_I32: case BC_MOD_I32:
@@ -2585,9 +2660,14 @@ static bool instr_may_trap(const BcInstr *ins) {
     case BC_ARRAY_GET: case BC_ARRAY_SET_LOCAL:
     case BC_STR_GET: case BC_STR_FROM:
     case BC_SLOT_LOAD: case BC_SLOT_STORE:
-    case BC_SLOT_REF: case BC_FIELD_REF: case BC_SLOT_RESERVE:
+    case BC_SLOT_REF: case BC_FIELD_REF: case BC_ARRAY_REF:
+    case BC_SLOT_RESERVE:
+    case BC_SLOT_LOAD_LEN: case BC_SLOT_LOAD_LEN_NC:
+    case BC_SLOT_REF_LEN: case BC_SLOT_REF_LEN_NC:
+    case BC_SLOT_REPLACE_LEN: case BC_SLOT_REPLACE_LEN_NC:
     case BC_MAKE_SLICE: case BC_SLICE_NEW: case BC_SLICE_GET:
-    case BC_SLICE_SET: case BC_SLICE_RANGE:
+    case BC_SLICE_SET: case BC_SLICE_RANGE: case BC_VEC_SLICE:
+    case BC_SLICE_REF:
     case BC_DEREF_LOAD: case BC_DEREF_STORE:
     case BC_PTR_ADD: case BC_PTR_SUB:
     case BC_THROW: case BC_MAKE_CLOSURE: case BC_CALL_FN:
@@ -2666,7 +2746,7 @@ static bool emit_type_size(const LlvmCtx *ctx, TypeId tid, uint32_t *out) {
 }
 
 static unsigned atomic_width(TypeId t) {
-    if (t == TID_BOOL) return 8u;
+    if (t == TID_BOOL || t == TID_I8 || t == TID_U8) return 8u;
     if (t == TID_I32 || t == TID_U32) return 32u;
     if (t == TID_I64 || t == TID_U64) return 64u;
     return 0u;
@@ -2690,7 +2770,7 @@ static void scalar_bits_load(LlvmCtx *ctx, uint32_t slot, TypeId tid,
                              char *out, size_t cap) {
     TypeKind k = (TypeKind)ctx->mod->types[tid].kind;
     char v[32];
-    if (k == TY_BOOL) {
+    if (k == TY_BOOL || k == TY_I8 || k == TY_U8) {
         uint32_t id;
         slot_load(ctx, slot, tid, v, sizeof(v));
         id = ctx->next_tmp++;
@@ -2720,6 +2800,13 @@ static void scalar_bits_store(LlvmCtx *ctx, uint32_t slot, TypeId tid,
                (unsigned)cid);
         (void)snprintf(v, sizeof(v), "%%t%u", (unsigned)zid);
         slot_store(ctx, slot, TID_BOOL, v);
+    } else if (k == TY_I8 || k == TY_U8) {
+        uint32_t id = ctx->next_tmp++;
+        char v[32];
+        lb_fmt(ctx->body, "  %%t%u = trunc i64 %s to i8\n", (unsigned)id,
+               bits);
+        (void)snprintf(v, sizeof(v), "%%t%u", (unsigned)id);
+        slot_store(ctx, slot, tid, v);
     } else if (k == TY_I32 || k == TY_U32) {
         uint32_t id = ctx->next_tmp++;
         char v[32];
@@ -2831,6 +2918,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
     ctx->body = &body;
     ctx->max_depth = an.max_depth == 0 ? 1u : an.max_depth;
     ctx->next_tmp = 0;
+    ctx->fn_track_frames = ctx->trap_frames || function_needs_frames(fn);
 
     {
         uint32_t max_call_args = 0;
@@ -2918,7 +3006,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             lb_fmt(out_body, "  %%sp = alloca ptr, align 8%s\n", dsuf);
             lb_fmt(out_body, "  %%si32 = alloca i32, align 4%s\n", dsuf);
             lb_fmt(out_body, "  %%si64 = alloca i64, align 8%s\n", dsuf);
-            if (ctx->track_frames) {
+            if (ctx->fn_track_frames) {
                 lb_fmt(out_body,
                        "  call void @ag_frame_enter(ptr @ag_fnname_%u, i32 %u, "
                        "ptr @ag_srcpath)%s\n",
@@ -2952,7 +3040,8 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                    (unsigned)ctx->cur_sub_mdid);
             lb_fmt(&body, ";@dbg %u\n", (unsigned)loc);
         }
-        if (ctx->track_frames && ins.line != 0u && instr_may_trap(&ins)) {
+        if (ctx->fn_track_frames && ins.line != 0u &&
+            instr_may_trap(&ins)) {
             lb_fmt(&body, "  call void @ag_set_loc(i32 %u, i32 %u)\n",
                    (unsigned)ins.line, (unsigned)ins.col);
         }
@@ -3004,6 +3093,43 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             slot_store(ctx, (uint32_t)d, TID_BOOL,
                        ins.imm != 0 ? "1" : "0");
             break;
+        case BC_PUSH_I8:
+        case BC_PUSH_U8: {
+            char v[48];
+            (void)snprintf(v, sizeof(v), "%u",
+                           (unsigned)(uint8_t)ins.imm);
+            slot_store(ctx, (uint32_t)d,
+                       op == BC_PUSH_I8 ? (TypeId)TID_I8 : (TypeId)TID_U8,
+                       v);
+            break;
+        }
+        case BC_CHK_SHIFT8: {
+            char a[32];
+            char r[32];
+            uint32_t id;
+            slot_load(ctx, (uint32_t)(d - 1), TID_I32, a, sizeof(a));
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = call i32 @ag_chk_shift8(i32 %s)\n",
+                   (unsigned)id, a);
+            (void)snprintf(r, sizeof(r), "%%t%u", (unsigned)id);
+            slot_store(ctx, (uint32_t)(d - 1), TID_I32, r);
+            break;
+        }
+        case BC_I8_MOD: {
+            char a[32];
+            char b[32];
+            char r[32];
+            uint32_t id;
+            slot_load(ctx, (uint32_t)(d - 2), TID_I32, a, sizeof(a));
+            slot_load(ctx, (uint32_t)(d - 1), TID_I32, b, sizeof(b));
+            id = ctx->next_tmp++;
+            lb_fmt(&body,
+                   "  %%t%u = call i32 @ag_chk_mod_i8(i32 %s, i32 %s)\n",
+                   (unsigned)id, a, b);
+            (void)snprintf(r, sizeof(r), "%%t%u", (unsigned)id);
+            slot_store(ctx, (uint32_t)(d - 2), TID_I32, r);
+            break;
+        }
         case BC_PUSH_STR: {
             const BcString *s = &mod->strings[ins.operand];
             uint32_t id = ctx->next_tmp;
@@ -3854,6 +3980,26 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             case BI_PRINT_NL:
                 lb_str(&body, "  call void @rt_print_nl()\n");
                 break;
+            case BI_PRINT_I8: {
+                char v[32];
+                uint32_t id = ctx->next_tmp++;
+                slot_load(ctx, base, TID_I8, v, sizeof(v));
+                lb_fmt(&body, "  %%t%u = sext i8 %s to i32\n", (unsigned)id,
+                       v);
+                lb_fmt(&body, "  call void @rt_print_i32(i32 %%t%u)\n",
+                       (unsigned)id);
+                break;
+            }
+            case BI_PRINT_U8: {
+                char v[32];
+                uint32_t id = ctx->next_tmp++;
+                slot_load(ctx, base, TID_U8, v, sizeof(v));
+                lb_fmt(&body, "  %%t%u = zext i8 %s to i32\n", (unsigned)id,
+                       v);
+                lb_fmt(&body, "  call void @rt_print_u32(i32 %%t%u)\n",
+                       (unsigned)id);
+                break;
+            }
             case BI_EPRINT_STR: {
                 char sv[32];
                 char p[32];
@@ -4208,6 +4354,12 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             case BI_THREAD_YIELD:
                 lb_str(&body, "  call void @rt_thread_yield()\n");
                 break;
+            case BI_EXIT: {
+                char code[32];
+                slot_load(ctx, base, TID_I32, code, sizeof(code));
+                lb_fmt(&body, "  call void @rt_exit(i32 %s)\n", code);
+                break;
+            }
             case BI_STR_LEN: {
                 char sv[32];
                 char p[32];
@@ -4343,8 +4495,12 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             }
             case BI_ASSERT: {
                 char b[32];
+                uint32_t id = ctx->next_tmp++;
                 slot_load(ctx, base, TID_BOOL, b, sizeof(b));
-                lb_fmt(&body, "  call void @rt_assert(i8 %s)\n", b);
+                lb_fmt(&body, "  %%t%u = icmp eq i8 %s, 0\n",
+                       (unsigned)id, b);
+                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 12)\n",
+                       (unsigned)id);
                 break;
             }
             case BI_BUF_NEW: {
@@ -4377,12 +4533,17 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             case BI_SLOT_STORE:
             case BI_SLOT_GET_OPT:
             case BI_SLOT_TRY_PUSH:
+            case BI_SLOT_LOAD_LEN:
+            case BI_SLOT_REPLACE_LEN:
                 *err = "slot intrinsics must be lowered to slot ops";
                 goto fail;
             case BI_SLICE_LEN:
                 *err = "slice_len builtin must be lowered to slice_len opcode";
                 goto fail;
-            case BI_FS_READ_FILE: {
+            case BI_FS_READ_FILE:
+            case BI_FS_LIST_DIR: {
+                const char *fname = (BuiltinId)ins.operand == BI_FS_LIST_DIR
+                                        ? "rt_fs_list_dir" : "rt_fs_read_file";
                 char path[32];
                 char pp[32];
                 char pn[32];
@@ -4396,9 +4557,9 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 extract_str(ctx, path, pp, sizeof(pp), pn, sizeof(pn));
                 slot_load_raw(ctx, base + 1u, "ptr", dst, sizeof(dst));
                 lb_fmt(&body,
-                       "  %%t%u = call i8 @rt_fs_read_file(ptr %s, i32 %s, "
+                       "  %%t%u = call i8 @%s(ptr %s, i32 %s, "
                        "ptr %%sp, ptr %%si32)\n",
-                       (unsigned)okid, pp, pn);
+                       (unsigned)okid, fname, pp, pn);
                 lb_fmt(&body, "  %%t%u = icmp ne i8 %%t%u, 0\n",
                        (unsigned)cid, (unsigned)okid);
                 lb_fmt(&body,
@@ -4954,6 +5115,34 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             store_at(ctx, addr, ftn, val);
             break;
         }
+        case BC_ENUM_PAYLOAD_REF: {
+            uint32_t variant = (uint32_t)(ins.imm & UINT32_MAX);
+            uint32_t field = (uint32_t)(ins.imm >> 32);
+            TypeId et;
+            uint32_t off = 0;
+            char lp[32];
+            char agg[32];
+            char addr[32];
+            if (ins.operand >= fn->local_count) {
+                *err = "invalid enum payload reference";
+                goto fail;
+            }
+            et = fn->local_types[ins.operand];
+            if ((size_t)et >= mod->ntypes ||
+                !variant_field_offset(mod, et, variant, field, &off, NULL)) {
+                *err = "invalid enum payload layout";
+                goto fail;
+            }
+            local_ptr_name((uint32_t)ins.operand, lp, sizeof(lp));
+            if (ctx->recursive[et]) {
+                load_at(ctx, lp, "ptr", agg, sizeof(agg));
+            } else {
+                (void)snprintf(agg, sizeof(agg), "%s", lp);
+            }
+            emit_gep_offset(ctx, agg, off, addr, sizeof(addr));
+            slot_store_raw(ctx, (uint32_t)d, "ptr", addr);
+            break;
+        }
         case BC_ENUM_TAG: {
             char agg[32];
             char addr[32];
@@ -5329,6 +5518,170 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                    buf, idx, dst, (unsigned)tl.size);
             break;
         }
+        case BC_SLOT_LOAD_LEN:
+        case BC_SLOT_LOAD_LEN_NC: {
+            TypeId st = (TypeId)ins.operand;
+            TypeLayout tl;
+            uint32_t base = (uint32_t)(d - 3);
+            char buf[32];
+            char idx[32];
+            char len[32];
+            char slots[32];
+            char stn[48];
+            char val[32];
+            char offid[32];
+            char addr[32];
+            uint32_t id;
+            if (!layout_type(mod, st, &tl)) {
+                *err = "invalid slot type layout";
+                goto fail;
+            }
+            slot_load_raw(ctx, base, "ptr", buf, sizeof(buf));
+            slot_load(ctx, base + 1u, TID_I64, idx, sizeof(idx));
+            slot_load(ctx, base + 2u, TID_I64, len, sizeof(len));
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = icmp eq ptr %s, null\n", (unsigned)id,
+                   buf);
+            lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 0)\n",
+                   (unsigned)id);
+            if (ins.op == (uint8_t)BC_SLOT_LOAD_LEN) {
+                id = ctx->next_tmp++;
+                lb_fmt(&body, "  %%t%u = icmp sle i64 %s, 0\n",
+                       (unsigned)id, len);
+                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 11)\n",
+                       (unsigned)id);
+                id = ctx->next_tmp++;
+                lb_fmt(&body, "  %%t%u = icmp uge i64 %s, %s\n",
+                       (unsigned)id, idx, len);
+                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 11)\n",
+                       (unsigned)id);
+            }
+            lb_fmt(&body,
+                   "  call void @ag_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
+                   buf);
+            load_at(ctx, "%sp", "ptr", slots, sizeof(slots));
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = mul i64 %s, %u\n", (unsigned)id, idx,
+                   (unsigned)tl.size);
+            (void)snprintf(offid, sizeof(offid), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = getelementptr i8, ptr %s, i64 %s\n",
+                   (unsigned)id, slots, offid);
+            (void)snprintf(addr, sizeof(addr), "%%t%u", (unsigned)id);
+            (void)llvm_value_type(ctx, st, stn, sizeof(stn));
+            load_at(ctx, addr, stn, val, sizeof(val));
+            slot_store(ctx, base, st, val);
+            break;
+        }
+        case BC_SLOT_REF_LEN:
+        case BC_SLOT_REF_LEN_NC: {
+            TypeId st = (TypeId)ins.operand;
+            TypeLayout tl;
+            uint32_t base = (uint32_t)(d - 3);
+            char buf[32];
+            char idx[32];
+            char len[32];
+            char slots[32];
+            char offid[32];
+            char addr[32];
+            uint32_t id;
+            if (!layout_type(mod, st, &tl)) {
+                *err = "invalid slot type layout";
+                goto fail;
+            }
+            slot_load_raw(ctx, base, "ptr", buf, sizeof(buf));
+            slot_load(ctx, base + 1u, TID_I64, idx, sizeof(idx));
+            slot_load(ctx, base + 2u, TID_I64, len, sizeof(len));
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = icmp eq ptr %s, null\n", (unsigned)id,
+                   buf);
+            lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 0)\n",
+                   (unsigned)id);
+            if (ins.op == (uint8_t)BC_SLOT_REF_LEN) {
+                id = ctx->next_tmp++;
+                lb_fmt(&body, "  %%t%u = icmp sle i64 %s, 0\n",
+                       (unsigned)id, len);
+                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 11)\n",
+                       (unsigned)id);
+                id = ctx->next_tmp++;
+                lb_fmt(&body, "  %%t%u = icmp uge i64 %s, %s\n",
+                       (unsigned)id, idx, len);
+                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 11)\n",
+                       (unsigned)id);
+            }
+            lb_fmt(&body,
+                   "  call void @ag_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
+                   buf);
+            load_at(ctx, "%sp", "ptr", slots, sizeof(slots));
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = mul i64 %s, %u\n", (unsigned)id, idx,
+                   (unsigned)tl.size);
+            (void)snprintf(offid, sizeof(offid), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = getelementptr i8, ptr %s, i64 %s\n",
+                   (unsigned)id, slots, offid);
+            (void)snprintf(addr, sizeof(addr), "%%t%u", (unsigned)id);
+            slot_store_raw(ctx, base, "ptr", addr);
+            break;
+        }
+        case BC_SLOT_REPLACE_LEN:
+        case BC_SLOT_REPLACE_LEN_NC: {
+            TypeId st = (TypeId)ins.operand;
+            TypeLayout tl;
+            uint32_t base = (uint32_t)(d - 4);
+            char buf[32];
+            char idx[32];
+            char len[32];
+            char slots[32];
+            char stn[48];
+            char newv[32];
+            char oldv[32];
+            char offid[32];
+            char addr[32];
+            uint32_t id;
+            if (!layout_type(mod, st, &tl)) {
+                *err = "invalid slot type layout";
+                goto fail;
+            }
+            slot_load_raw(ctx, base, "ptr", buf, sizeof(buf));
+            slot_load(ctx, base + 1u, TID_I64, idx, sizeof(idx));
+            slot_load(ctx, base + 2u, TID_I64, len, sizeof(len));
+            slot_load(ctx, base + 3u, st, newv, sizeof(newv));
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = icmp eq ptr %s, null\n", (unsigned)id,
+                   buf);
+            lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 0)\n",
+                   (unsigned)id);
+            if (ins.op == (uint8_t)BC_SLOT_REPLACE_LEN) {
+                id = ctx->next_tmp++;
+                lb_fmt(&body, "  %%t%u = icmp sle i64 %s, 0\n",
+                       (unsigned)id, len);
+                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 11)\n",
+                       (unsigned)id);
+                id = ctx->next_tmp++;
+                lb_fmt(&body, "  %%t%u = icmp uge i64 %s, %s\n",
+                       (unsigned)id, idx, len);
+                lb_fmt(&body, "  call void @ag_trap_if(i1 %%t%u, i32 11)\n",
+                       (unsigned)id);
+            }
+            lb_fmt(&body,
+                   "  call void @ag_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
+                   buf);
+            load_at(ctx, "%sp", "ptr", slots, sizeof(slots));
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = mul i64 %s, %u\n", (unsigned)id, idx,
+                   (unsigned)tl.size);
+            (void)snprintf(offid, sizeof(offid), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = getelementptr i8, ptr %s, i64 %s\n",
+                   (unsigned)id, slots, offid);
+            (void)snprintf(addr, sizeof(addr), "%%t%u", (unsigned)id);
+            (void)llvm_value_type(ctx, st, stn, sizeof(stn));
+            load_at(ctx, addr, stn, oldv, sizeof(oldv));
+            store_at(ctx, addr, stn, newv);
+            slot_store(ctx, base, st, oldv);
+            break;
+        }
         case BC_SLOT_RESERVE: {
             TypeLayout tl;
             char buf[32];
@@ -5374,6 +5727,51 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             id = ctx->next_tmp++;
             lb_fmt(&body, "  %%t%u = getelementptr i8, ptr %s, i64 %%t%u\n",
                    (unsigned)id, slots, (unsigned)(id - 1u));
+            (void)snprintf(addr, sizeof(addr), "%%t%u", (unsigned)id);
+            slot_store_raw(ctx, (uint32_t)(d - 2), "ptr", addr);
+            break;
+        }
+        case BC_ARRAY_REF: {
+            const BcTypeDef *td = &mod->types[ins.operand];
+            TypeLayout el;
+            char ref[32];
+            char idx[32];
+            char bad1[32];
+            char bad2[32];
+            char bad[32];
+            char offid[32];
+            char addr[32];
+            uint32_t id;
+            if (ins.operand >= mod->ntypes ||
+                td->kind != (uint32_t)TY_ARRAY || ins.imm > 1u ||
+                !layout_type(mod, td->base, &el)) {
+                *err = "invalid array reference";
+                goto fail;
+            }
+            slot_load_raw(ctx, (uint32_t)(d - 2), "ptr", ref, sizeof(ref));
+            slot_load(ctx, (uint32_t)(d - 1), TID_I64, idx, sizeof(idx));
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = icmp slt i64 %s, 0\n", (unsigned)id,
+                   idx);
+            (void)snprintf(bad1, sizeof(bad1), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body,
+                   "  %%t%u = icmp uge i64 %s, %u\n", (unsigned)id, idx,
+                   (unsigned)td->array_len);
+            (void)snprintf(bad2, sizeof(bad2), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = or i1 %s, %s\n", (unsigned)id, bad1,
+                   bad2);
+            (void)snprintf(bad, sizeof(bad), "%%t%u", (unsigned)id);
+            lb_fmt(&body, "  call void @ag_trap_if(i1 %s, i32 11)\n", bad);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = mul i64 %s, %u\n", (unsigned)id, idx,
+                   (unsigned)el.size);
+            (void)snprintf(offid, sizeof(offid), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body,
+                   "  %%t%u = getelementptr i8, ptr %s, i64 %s\n",
+                   (unsigned)id, ref, offid);
             (void)snprintf(addr, sizeof(addr), "%%t%u", (unsigned)id);
             slot_store_raw(ctx, (uint32_t)(d - 2), "ptr", addr);
             break;
@@ -5734,6 +6132,67 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             slot_store(ctx, (uint32_t)(d - 2), elem, val);
             break;
         }
+        case BC_SLICE_REF: {
+            TypeId st = (TypeId)ins.operand;
+            TypeId elem;
+            TypeLayout tl;
+            char sv[32];
+            char p[32];
+            char n[32];
+            char idx[32];
+            char bad1[32];
+            char bad2[32];
+            char bad3[32];
+            char bad4[32];
+            char bad[32];
+            char offid[32];
+            char addr[32];
+            uint32_t id;
+            if (d < 2 || (size_t)st >= mod->ntypes ||
+                !is_slice_kind(mod, st) || ins.imm > 1u ||
+                (ins.imm != 0 &&
+                 mod->types[st].kind != (uint32_t)TY_SLICE_MUT)) {
+                *err = "invalid slice element reference";
+                goto fail;
+            }
+            elem = mod->types[st].base;
+            if (!layout_type(mod, elem, &tl)) {
+                *err = "invalid slice element layout";
+                goto fail;
+            }
+            slot_load(ctx, (uint32_t)(d - 2), st, sv, sizeof(sv));
+            extract_slice(ctx, sv, p, sizeof(p), n, sizeof(n));
+            slot_load(ctx, (uint32_t)(d - 1), TID_I64, idx, sizeof(idx));
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = icmp slt i64 %s, 0\n", (unsigned)id, idx);
+            (void)snprintf(bad1, sizeof(bad1), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = icmp uge i64 %s, %s\n", (unsigned)id, idx,
+                   n);
+            (void)snprintf(bad2, sizeof(bad2), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = icmp eq ptr %s, null\n", (unsigned)id, p);
+            (void)snprintf(bad3, sizeof(bad3), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = or i1 %s, %s\n", (unsigned)id, bad1,
+                   bad2);
+            (void)snprintf(bad4, sizeof(bad4), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = or i1 %s, %s\n", (unsigned)id, bad4,
+                   bad3);
+            (void)snprintf(bad, sizeof(bad), "%%t%u", (unsigned)id);
+            lb_fmt(&body, "  call void @ag_trap_if(i1 %s, i32 11)\n", bad);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = mul i64 %s, %u\n", (unsigned)id, idx,
+                   (unsigned)tl.size);
+            (void)snprintf(offid, sizeof(offid), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = getelementptr i8, ptr %s, i64 %s\n",
+                   (unsigned)id, p, offid);
+            (void)snprintf(addr, sizeof(addr), "%%t%u", (unsigned)id);
+            slot_store_raw(ctx, (uint32_t)(d - 2), "ptr", addr);
+            break;
+        }
         case BC_DEREF_LOAD: {
             TypeId ref_ty = stack_type_before(&an, pc, (uint32_t)d, d - 1);
             TypeId base;
@@ -5929,6 +6388,119 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             slot_store(ctx, (uint32_t)(d - 3), st, outv);
             break;
         }
+        case BC_VEC_SLICE: {
+            TypeId st = (TypeId)ins.operand;
+            TypeId elem;
+            TypeLayout tl;
+            uint32_t flags = (uint32_t)ins.imm;
+            uint32_t inputs = 2u + ((flags & 1u) != 0 ? 1u : 0u) +
+                              ((flags & 2u) != 0 ? 1u : 0u);
+            uint32_t base = (uint32_t)(d - (int32_t)inputs);
+            char buf[32];
+            char len[32];
+            char lo[32];
+            char hi[32];
+            char slots[32];
+            char pnull[32];
+            char pint[32];
+            char poff[32];
+            char padd[32];
+            char pnew[32];
+            char newp[32];
+            char newn[32];
+            char bad1[32];
+            char bad2[32];
+            char bad3[32];
+            char bad4[32];
+            char bad[32];
+            char inset[32];
+            char outv[32];
+            uint32_t id;
+            uint32_t ix;
+            if (d < (int32_t)inputs || !is_slice_kind(mod, st) ||
+                (flags & ~3u) != 0) {
+                *err = "invalid Vec slice";
+                goto fail;
+            }
+            elem = mod->types[st].base;
+            (void)layout_type(mod, elem, &tl);
+            slot_load_raw(ctx, base, "ptr", buf, sizeof(buf));
+            slot_load(ctx, base + 1u, TID_I64, len, sizeof(len));
+            ix = base + 2u;
+            if ((flags & 1u) != 0) {
+                slot_load(ctx, ix++, TID_I64, lo, sizeof(lo));
+            } else {
+                (void)snprintf(lo, sizeof(lo), "0");
+            }
+            if ((flags & 2u) != 0) {
+                slot_load(ctx, ix, TID_I64, hi, sizeof(hi));
+            } else {
+                (void)snprintf(hi, sizeof(hi), "%s", len);
+            }
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = icmp slt i64 %s, 0\n", (unsigned)id, lo);
+            (void)snprintf(bad1, sizeof(bad1), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = icmp slt i64 %s, %s\n", (unsigned)id,
+                   hi, lo);
+            (void)snprintf(bad2, sizeof(bad2), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = icmp ugt i64 %s, %s\n", (unsigned)id,
+                   hi, len);
+            (void)snprintf(bad3, sizeof(bad3), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = or i1 %s, %s\n", (unsigned)id, bad1,
+                   bad2);
+            (void)snprintf(bad4, sizeof(bad4), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = or i1 %s, %s\n", (unsigned)id, bad4,
+                   bad3);
+            (void)snprintf(bad, sizeof(bad), "%%t%u", (unsigned)id);
+            lb_fmt(&body, "  call void @ag_trap_if(i1 %s, i32 11)\n", bad);
+            lb_fmt(&body,
+                   "  call void @ag_buf_info(ptr %s, ptr %%sp, ptr %%si64)\n",
+                   buf);
+            load_at(ctx, "%sp", "ptr", slots, sizeof(slots));
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = icmp eq ptr %s, null\n", (unsigned)id,
+                   slots);
+            (void)snprintf(pnull, sizeof(pnull), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = ptrtoint ptr %s to i64\n", (unsigned)id,
+                   slots);
+            (void)snprintf(pint, sizeof(pint), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = mul i64 %s, %u\n", (unsigned)id, lo,
+                   (unsigned)tl.size);
+            (void)snprintf(poff, sizeof(poff), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = add i64 %s, %s\n", (unsigned)id, pint,
+                   poff);
+            (void)snprintf(padd, sizeof(padd), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = inttoptr i64 %s to ptr\n", (unsigned)id,
+                   padd);
+            (void)snprintf(pnew, sizeof(pnew), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = select i1 %s, ptr null, ptr %s\n",
+                   (unsigned)id, pnull, pnew);
+            (void)snprintf(newp, sizeof(newp), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body, "  %%t%u = sub i64 %s, %s\n", (unsigned)id, hi, lo);
+            (void)snprintf(newn, sizeof(newn), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body,
+                   "  %%t%u = insertvalue %%ag_slice zeroinitializer, ptr %s, 0\n",
+                   (unsigned)id, newp);
+            (void)snprintf(inset, sizeof(inset), "%%t%u", (unsigned)id);
+            id = ctx->next_tmp++;
+            lb_fmt(&body,
+                   "  %%t%u = insertvalue %%ag_slice %s, i64 %s, 1\n",
+                   (unsigned)id, inset, newn);
+            (void)snprintf(outv, sizeof(outv), "%%t%u", (unsigned)id);
+            slot_store(ctx, base, st, outv);
+            break;
+        }
         case BC_SLICE_LEN: {
             char sv[32];
             char p[32];
@@ -6014,10 +6586,87 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 slot_store_raw(ctx, (uint32_t)(d - 1), "ptr", p);
                 break;
             }
-            if (dk != TY_I32 && dk != TY_I64 && dk != TY_U32 &&
-                dk != TY_U64 && dk != TY_F32 && dk != TY_F64) {
+            if (dk != TY_I8 && dk != TY_I32 && dk != TY_I64 &&
+                dk != TY_U8 && dk != TY_U32 && dk != TY_U64 &&
+                dk != TY_F32 && dk != TY_F64) {
                 *err = "invalid cast target";
                 goto fail;
+            }
+            if ((ins.imm & 1u) != 0u) {
+                char sv[32];
+                char rawv[32];
+                char outv[32];
+                uint32_t id;
+                bool src_signed = typekind_is_signed_int(sk);
+                if ((dk != TY_I8 && dk != TY_U8) ||
+                    !typekind_is_integer(sk)) {
+                    *err = "invalid checked cast";
+                    goto fail;
+                }
+                slot_load(ctx, (uint32_t)(d - 1), src, sv, sizeof(sv));
+                id = ctx->next_tmp++;
+                if (sk == TY_I8 || sk == TY_I32) {
+                    lb_fmt(&body, "  %%t%u = sext %s %s to i64\n",
+                           (unsigned)id, sk == TY_I8 ? "i8" : "i32", sv);
+                } else if (sk == TY_U8 || sk == TY_U32) {
+                    lb_fmt(&body, "  %%t%u = zext %s %s to i64\n",
+                           (unsigned)id, sk == TY_U8 ? "i8" : "i32", sv);
+                } else {
+                    lb_fmt(&body, "  %%t%u = add i64 %s, 0\n",
+                           (unsigned)id, sv);
+                }
+                (void)snprintf(rawv, sizeof(rawv), "%%t%u", (unsigned)id);
+                if (dk == TY_I8) {
+                    if (src_signed) {
+                        uint32_t lo = ctx->next_tmp++;
+                        uint32_t hi = ctx->next_tmp++;
+                        uint32_t bad = ctx->next_tmp++;
+                        lb_fmt(&body, "  %%t%u = icmp slt i64 %s, -128\n",
+                               (unsigned)lo, rawv);
+                        lb_fmt(&body, "  %%t%u = icmp sgt i64 %s, 127\n",
+                               (unsigned)hi, rawv);
+                        lb_fmt(&body, "  %%t%u = or i1 %%t%u, %%t%u\n",
+                               (unsigned)bad, (unsigned)lo, (unsigned)hi);
+                        lb_fmt(&body,
+                               "  call void @ag_trap_if(i1 %%t%u, i32 3)\n",
+                               (unsigned)bad);
+                    } else {
+                        uint32_t bad = ctx->next_tmp++;
+                        lb_fmt(&body, "  %%t%u = icmp ugt i64 %s, 127\n",
+                               (unsigned)bad, rawv);
+                        lb_fmt(&body,
+                               "  call void @ag_trap_if(i1 %%t%u, i32 3)\n",
+                               (unsigned)bad);
+                    }
+                } else {
+                    if (src_signed) {
+                        uint32_t lo = ctx->next_tmp++;
+                        uint32_t hi = ctx->next_tmp++;
+                        uint32_t bad = ctx->next_tmp++;
+                        lb_fmt(&body, "  %%t%u = icmp slt i64 %s, 0\n",
+                               (unsigned)lo, rawv);
+                        lb_fmt(&body, "  %%t%u = icmp sgt i64 %s, 255\n",
+                               (unsigned)hi, rawv);
+                        lb_fmt(&body, "  %%t%u = or i1 %%t%u, %%t%u\n",
+                               (unsigned)bad, (unsigned)lo, (unsigned)hi);
+                        lb_fmt(&body,
+                               "  call void @ag_trap_if(i1 %%t%u, i32 3)\n",
+                               (unsigned)bad);
+                    } else {
+                        uint32_t bad = ctx->next_tmp++;
+                        lb_fmt(&body, "  %%t%u = icmp ugt i64 %s, 255\n",
+                               (unsigned)bad, rawv);
+                        lb_fmt(&body,
+                               "  call void @ag_trap_if(i1 %%t%u, i32 3)\n",
+                               (unsigned)bad);
+                    }
+                }
+                id = ctx->next_tmp++;
+                lb_fmt(&body, "  %%t%u = trunc i64 %s to i8\n",
+                       (unsigned)id, rawv);
+                (void)snprintf(outv, sizeof(outv), "%%t%u", (unsigned)id);
+                slot_store(ctx, (uint32_t)(d - 1), dst, outv);
+                break;
             }
             if (sk == TY_F32 || sk == TY_F64) {
                 char sv[32];
@@ -6053,7 +6702,15 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 } else {
                     const char *dty;
                     const char *h;
-                    if (dk == TY_I32) {
+                    if (dk == TY_I8) {
+                        dtype = TID_I8;
+                        dty = "i8";
+                        h = sk == TY_F32 ? "ag_f32_to_i8" : "ag_f64_to_i8";
+                    } else if (dk == TY_U8) {
+                        dtype = TID_U8;
+                        dty = "i8";
+                        h = sk == TY_F32 ? "ag_f32_to_u8" : "ag_f64_to_u8";
+                    } else if (dk == TY_I32) {
                         dtype = TID_I32;
                         dty = "i32";
                         h = sk == TY_F32 ? "ag_f32_to_i32" : "ag_f64_to_i32";
@@ -6079,8 +6736,9 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 slot_store(ctx, (uint32_t)(d - 1), dtype, outv);
                 break;
             }
-            if (sk != TY_BOOL && sk != TY_I32 && sk != TY_I64 &&
-                sk != TY_U32 && sk != TY_U64) {
+            if (sk != TY_BOOL && sk != TY_I8 && sk != TY_I32 &&
+                sk != TY_I64 && sk != TY_U8 && sk != TY_U32 &&
+                sk != TY_U64) {
                 *err = "invalid cast source";
                 goto fail;
             }
@@ -6090,9 +6748,14 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                 char outv[32];
                 uint32_t id;
                 slot_load(ctx, (uint32_t)(d - 1), src, sv, sizeof(sv));
-                if (sk == TY_BOOL) {
+                if (sk == TY_BOOL || sk == TY_U8) {
                     id = ctx->next_tmp++;
                     lb_fmt(&body, "  %%t%u = zext i8 %s to i64\n",
+                           (unsigned)id, sv);
+                    (void)snprintf(raw, sizeof(raw), "%%t%u", (unsigned)id);
+                } else if (sk == TY_I8) {
+                    id = ctx->next_tmp++;
+                    lb_fmt(&body, "  %%t%u = sext i8 %s to i64\n",
                            (unsigned)id, sv);
                     (void)snprintf(raw, sizeof(raw), "%%t%u", (unsigned)id);
                 } else if (sk == TY_I32) {
@@ -6109,11 +6772,18 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
                     (void)snprintf(raw, sizeof(raw), "%s", sv);
                 }
                 if (dk == TY_F32 || dk == TY_F64) {
-                    bool signed_src = sk == TY_I32 || sk == TY_I64;
+                    bool signed_src = sk == TY_I8 || sk == TY_I32 ||
+                                      sk == TY_I64;
                     id = ctx->next_tmp++;
                     lb_fmt(&body, "  %%t%u = %s i64 %s to %s\n",
                            (unsigned)id, signed_src ? "sitofp" : "uitofp",
                            raw, dk == TY_F32 ? "float" : "double");
+                    (void)snprintf(outv, sizeof(outv), "%%t%u", (unsigned)id);
+                    slot_store(ctx, (uint32_t)(d - 1), dst, outv);
+                } else if (dk == TY_I8 || dk == TY_U8) {
+                    id = ctx->next_tmp++;
+                    lb_fmt(&body, "  %%t%u = trunc i64 %s to i8\n",
+                           (unsigned)id, raw);
                     (void)snprintf(outv, sizeof(outv), "%%t%u", (unsigned)id);
                     slot_store(ctx, (uint32_t)(d - 1), dst, outv);
                 } else if (dk == TY_I32 || dk == TY_U32) {
@@ -6253,7 +6923,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
         case BC_RETURN_VALUE: {
             char rty[48];
             char val[32];
-            if (ctx->track_frames) {
+            if (ctx->fn_track_frames) {
                 lb_str(&body, "  call void @ag_frame_leave()\n");
             }
             if (fn->ret_type == TID_VOID) {
@@ -6268,7 +6938,7 @@ static bool emit_function_body(LlvmCtx *ctx, uint32_t fi, LBuf *out_body,
             break;
         }
         case BC_RETURN_VOID:
-            if (ctx->track_frames) {
+            if (ctx->fn_track_frames) {
                 lb_str(&body, "  call void @ag_frame_leave()\n");
             }
             lb_str(&body, "  ret void\n");
@@ -6670,7 +7340,10 @@ static bool emit_module_impl(const BcModule *mod, const EmitLlvmOptions *opts,
                           ? opts->source_path : "<unknown>";
     ctx.split = opts != NULL && opts->emit_defs != NULL;
     ctx.emit_defs = opts != NULL ? opts->emit_defs : NULL;
-    ctx.emit_main = ctx.split ? (opts != NULL && opts->emit_main) : true;
+    ctx.emit_main = ctx.split
+                       ? (opts != NULL && opts->emit_main &&
+                          mod->main_index < mod->nfuncs)
+                       : (mod->main_index < mod->nfuncs);
     ctx.define_globals = ctx.split ? (opts != NULL && opts->define_globals)
                                    : true;
     if (mod->ntypes < AEGIR_BUILTIN_TYPE_COUNT) {

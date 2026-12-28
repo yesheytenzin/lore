@@ -227,3 +227,44 @@ pub i64 os_atomic_load(atomic a) {
 pub void os_atomic_store(atomic a, i64 value) {
     atomic_store(a, value);
 }
+
+// Terminate the process with an exit status immediately.
+//
+// Stability: stable.
+// @param code process exit status (0 for success)
+// @cost process termination; flushes standard streams
+// @example
+// ```agr
+// i32 main() {
+//     i32 stop = 0;
+//     if (stop == 1) {
+//         os_exit(1);
+//     }
+//     return 0;
+// }
+// ```
+pub void os_exit(i32 code) {
+    exit(code);
+}
+
+// List the entries of a directory as newline-terminated names.
+//
+// Stability: stable.
+// @param path directory path
+// @returns Some(names) with one name per line, or None on error
+// @cost allocates the joined result string
+// @example
+// ```agr
+// i32 main() {
+//     Option[str] names = os_list_dir("/");
+//     print_bool(option_is_some[str](names)); print_nl(); // expect: true
+//     return 0;
+// }
+// ```
+pub Option[str] os_list_dir(str path) {
+    str out = "";
+    if (!fs_list_dir(path, &mut out)) {
+        return Option[str]::None;
+    }
+    return Option[str]::Some(out);
+}

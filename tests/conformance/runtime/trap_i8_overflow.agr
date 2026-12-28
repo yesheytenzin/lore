@@ -1,0 +1,9 @@
+// test: trap_i8_overflow
+// expect-exit: 101
+// expect-stderr: runtime error[R0002]: integer overflow
+i32 main() {
+    i8 a = 120;
+    i8 b = 20;
+    i8 r = a + b;
+    return r as i32;
+}

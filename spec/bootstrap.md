@@ -89,8 +89,10 @@ programs it accepts use only the **bootstrap subset**:
   requires the enclosing function to return the same `Result[T, E]` (otherwise
   `E0348` at `?`), consumes the operand, returns `Err(e)` early after contract
   /drop cleanup, and evaluates to the `Ok` payload; non-Result operands remain
-  `E0348`. `slot_get_opt[T](buf, index, length)` (returns `Option[T]`) and
-  `slot_try_push[T](buf, index, cap, value)` (returns `i64`) are supported
+  `E0348`. `slot_get_opt[T](buf, index, length)` (returns `Option[T]`),
+  `slot_try_push[T](buf, index, cap, value)` (returns `i64`),
+  `slot_load_len[T](buf, index, length)` and
+  `slot_replace_len[T](buf, index, length, value)` are supported
   builtins alongside `slot_load[T]`/`slot_store[T]` for Copy scalar and `str`
   element types. As in the host they are `E0368` outside `unchecked`, and so
   are `buf_reserve` and `buf_free`. `stdlib/core`, `stdlib/math`, and
@@ -147,7 +149,7 @@ programs it accepts use only the **bootstrap subset**:
   declarations in this subset). The prelude module is auto-loaded when present.
 * Builtins: all `print_*`/`eprint_*`, `str_len`/`str_byte`/`str_slice`/
   `str_concat`/`str_eq`, `assert`, `buf_*`, `slot_load`/`slot_store`/
-  `slot_get_opt`/`slot_try_push`, `chan_*`, `mutex_*`, `atomic_*`, `join`,
+  `slot_get_opt`/`slot_try_push`/`slot_load_len`/`slot_replace_len`, `chan_*`, `mutex_*`, `atomic_*`, `join`,
   `detach`, and the M5 file/argument builtins (`fs_read_file`, `fs_write_file`,
   `fs_exists`, `arg_count`, `arg_at`).
 * Not in the subset (rejected with a non-zero exit and diagnostic text):
@@ -304,7 +306,7 @@ array/drop/unchecked/attribute/migration/error-propagation `E0340`–`E0344`,
 `E0347`–`E0351`; trait/generic constraint `E0362`–`E0367`; and borrow/move/
 lifetime `E0401`–`E0408`. `E0342` covers generic argument syntax on
 non-generic types/functions, wrong/missing type-argument counts, `Thread`/`buf`
-type arguments, and `slot_load`/`slot_store`/`slot_get_opt`/`slot_try_push`
+type arguments, and `slot_load`/`slot_store`/`slot_get_opt`/`slot_try_push`/`slot_load_len`/`slot_replace_len`
 type-argument count; `E0340` covers direct and transitive import cycles and the
 import depth limit; `E0347` covers reserved-keyword identifiers; `E0348` covers
 non-`Result` operands and mismatched/void enclosing-return `?` propagation;

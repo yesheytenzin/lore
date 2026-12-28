@@ -1,0 +1,17 @@
+// test: defer bodies may reference non-Copy outer aggregates containing references when lifetimes are sound
+// expect: 7
+// expect: 5
+// expect: 7
+struct Box { &i32 r; i32 n; }
+struct Pair { Box b; i32 tail; }
+i32 main() {
+    i32 x = 5;
+    Box b = Box { r: &x, n: 1 };
+    defer { print_i32(*b.r + b.n); print_nl(); }
+    b.n = 2;
+    Pair p = Pair { b: Box { r: &x, n: 3 }, tail: 4 };
+    defer { print_i32(*p.b.r); print_nl(); }
+    p.tail = 7;
+    print_i32(p.tail); print_nl();
+    return 0;
+}

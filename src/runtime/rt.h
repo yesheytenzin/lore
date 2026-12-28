@@ -361,6 +361,23 @@ static inline uint64_t rt_mod_u64(uint64_t a, uint64_t b) {
     return a % b;
 }
 
+static inline int32_t rt_i8_mod_i32(int32_t a, int32_t b) {
+    if (b == 0) {
+        rt_trap(RT_TRAP_R0001_MOD);
+    }
+    if (a == -128 && b == -1) {
+        rt_trap(RT_TRAP_R0002);
+    }
+    return a % b;
+}
+
+static inline int32_t rt_shift_check8(int32_t count) {
+    if (count < 0 || count >= 8) {
+        rt_trap(RT_TRAP_R0002);
+    }
+    return count;
+}
+
 static inline int32_t rt_bits_i32(uint32_t raw) {
     int32_t v;
     memcpy(&v, &raw, sizeof(v));
@@ -583,6 +600,29 @@ static inline uint32_t rt_f64_to_u32(double v) {
     return (uint32_t)v;
 }
 
+static inline int8_t rt_f64_to_i8(double v) {
+    if (isnan(v)) {
+        return 0;
+    }
+    if (v < -128.0) {
+        return INT8_MIN;
+    }
+    if (v > 127.0) {
+        return INT8_MAX;
+    }
+    return (int8_t)v;
+}
+
+static inline uint8_t rt_f64_to_u8(double v) {
+    if (isnan(v) || v < 0.0) {
+        return 0u;
+    }
+    if (v > 255.0) {
+        return 255u;
+    }
+    return (uint8_t)v;
+}
+
 static inline int64_t rt_f64_to_i64(double v) {
     if (isnan(v)) {
         return 0;
@@ -612,6 +652,14 @@ static inline int32_t rt_f32_to_i32(float v) {
 
 static inline uint32_t rt_f32_to_u32(float v) {
     return rt_f64_to_u32((double)v);
+}
+
+static inline int8_t rt_f32_to_i8(float v) {
+    return rt_f64_to_i8((double)v);
+}
+
+static inline uint8_t rt_f32_to_u8(float v) {
+    return rt_f64_to_u8((double)v);
 }
 
 static inline int64_t rt_f32_to_i64(float v) {
@@ -806,6 +854,27 @@ static inline uint64_t rt_atomic_add_inl(RtAtomic *a, uint64_t delta,
     if (a == NULL) {
         rt_trap_detail(RT_TRAP_R0000, "null or invalid atomic add");
     }
+    if (width == 8u) {
+        memory_order mo;
+        uint32_t old;
+        uint32_t d = (uint32_t)delta;
+        switch (order) {
+        case 0: mo = memory_order_relaxed; break;
+        case 1: mo = memory_order_acquire; break;
+        case 2: mo = memory_order_release; break;
+        case 3: mo = memory_order_acq_rel; break;
+        case 4: mo = memory_order_seq_cst; break;
+        default: rt_trap_detail(RT_TRAP_R0000, "invalid atomic add");
+        }
+        old = atomic_load_explicit(&a->v32, memory_order_relaxed);
+        for (;;) {
+            uint32_t next = (old + d) & UINT32_C(0xFF);
+            if (atomic_compare_exchange_weak_explicit(
+                    &a->v32, &old, next, mo, memory_order_relaxed)) {
+                return (uint64_t)old & UINT64_C(0xFF);
+            }
+        }
+    }
     if (width == 64u) {
         switch (order) {
         case 0: return (uint64_t)atomic_fetch_add_explicit(&a->v64, delta, memory_order_relaxed);
@@ -873,6 +942,7 @@ bool rt_task_cancel(RtThread *thread);
 bool rt_task_cancelled(void);
 bool rt_task_sleep_ms(int64_t ms);
 void rt_thread_yield(void);
+void rt_exit(int32_t code);
 
 /* Stackful work-stealing task/timer helpers. */
 int64_t rt_clock_now_ms(void);
@@ -1100,6 +1170,8 @@ int32_t rt_arg_count(void);
 void rt_arg_at(int32_t index, const uint8_t **data, uint32_t *len);
 bool rt_fs_read_file(const uint8_t *path, uint32_t path_len,
                      const uint8_t **out_data, uint32_t *out_len);
+bool rt_fs_list_dir(const uint8_t *path, uint32_t path_len,
+                    const uint8_t **out_data, uint32_t *out_len);
 bool rt_fs_write_file(const uint8_t *path, uint32_t path_len,
                       const uint8_t *data, uint32_t data_len);
 bool rt_fs_exists(const uint8_t *path, uint32_t path_len);

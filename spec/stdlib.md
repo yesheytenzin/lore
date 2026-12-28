@@ -18,7 +18,9 @@ by CI (`tools/docs/check_stdlib_dag.py`).
 | `collections::set` | `collections/set.agr` | stable | `Set[T]` over explicit slot buffers |
 | `collections::lockfree` | `collections/lockfree.agr` | stable | unchecked-gated raw-pointer `i64` Treiber stack and Michael-Scott queue |
 | `collections::arena` | `collections/arena.agr` | stable | growable RAII region allocator `Arena` for `i64` slots |
+| `collections::heap` | `collections/heap.agr` | stable | generic binary min-heap `BinaryHeap<T>` over `Ordered` values |
 | `text::string` | `text/string.agr` | stable | prefix/suffix/find/contains, repeat, trim, digit/from_i64/parse_i64 |
+| `text::stringbuf` | `text/stringbuf.agr` | stable | `StringBuf` balanced-chunk builder over appended strings/numbers |
 | `io` | `io/mod.agr` | stable | stdout/stderr line and label helpers |
 | `math` | `math/mod.agr` | stable | `gcd_u64`, `lcm_u64`, `clamp_i64`, `isqrt_u64`, seedable `Rng` |
 | `os` | `os/mod.agr` | stable | platform/path constants and channel/mutex/atomic wrappers |
@@ -85,7 +87,9 @@ the compiler. Allocation is explicit: callers must call `vec_free`,
 and failures trap `R0013`; invalid indices/slots trap `R0010`.
 
 * `Vec[T]`: `vec_new[T]()`, `vec_with_capacity[T](i64)`, `vec_push[T](&mut
-  Vec[T], T)`, `vec_get[T](&Vec[T], i64) -> Option[T]`, `vec_set[T](&mut
+  Vec[T], T)`, `vec_get[T](&Vec[T], i64) -> Option[T]`,
+  `vec_get_or[T](&Vec[T], i64, T) -> T`, `vec_at_copy[T](&Vec[T], i64) -> T`,
+  `vec_set[T](&mut
   Vec[T], i64, T) -> bool`, `vec_pop[T](&mut Vec[T]) -> Option[T]`,
   `vec_clear[T](&mut Vec[T])`, `vec_len[T](&Vec[T]) -> i64`,
   `vec_is_empty[T](&Vec[T]) -> bool`, `vec_free[T](&mut Vec[T])`.
@@ -133,13 +137,37 @@ and failures trap `R0013`; invalid indices/slots trap `R0010`.
   i32) -> i64` (-1 if absent), `str_contains(str, str)`, `str_repeat(str,
   i64)` (negative count traps `R0013`), `str_trim(str)` (ASCII whitespace),
   `str_digit(i32) -> str`, `str_from_i64(i64) -> str`, `str_parse_i64(str)
-  -> Option[i64]` (strict decimal with optional leading `-`, handles i64 min).
-  These build on the builtin string primitives and may trap `R0013` on
-  allocation/size overflow.
+  -> Option[i64]` (strict decimal with optional leading `-`, handles i64 min),
+  and the byte-to-text helpers `str_from_byte(u8) -> str` (one-byte view into
+  a static table) and `str_from_bytes(&[u8]) -> str` (copy every byte
+  verbatim, including NUL and bytes `>= 0x80`; no UTF-8 validation because
+  `str` is an arbitrary byte string; empty input returns `""`; results over
+  2,147,483,647 bytes or allocation failure trap `R0013`). These build on the
+  builtin string primitives and may trap `R0013` on allocation/size overflow.
+* `text::stringbuf`: `StringBuf` (`sb_new`, `sb_push`, `sb_push_nl`,
+  `sb_push_i64`, `sb_push_i32`, `sb_push_u32`, `sb_push_u64`, `sb_push_bool`,
+  `sb_push_f32`, `sb_push_f64`, `sb_len`, `sb_is_empty`, `sb_clear`,
+  `sb_free`, `sb_to_str`) stores appended pieces as chunks and joins them in
+  balanced pairs, so long generated text (including results over 65,535
+  bytes) is built without quadratic copying; the builder owns its chunks and
+  releases them on drop. `str_from_bytes_vec(&Vec[u8]) -> str` builds a string
+  from all bytes of a byte vector with the same verbatim-byte,
+  empty-input, and `R0013` limits as `str_from_bytes`.
 * `math`: `math_gcd_u64`, `math_lcm_u64`, `math_clamp_i64(value, lo, hi)`
   (requires `lo <= hi`, `R0006` otherwise), `math_isqrt_u64`, `struct Rng {
   u64 state; }`, `rng_new(u64) -> Rng`, `rng_next(&mut Rng) -> u64` (LCG),
-  `rng_range_i64(&mut Rng, i64, i64) -> i64`.
+  `rng_range_i64(&mut Rng, i64, i64) -> i64`; floating-point helpers
+  `math_abs_f64`, `math_floor`, `math_ceil`, `math_sqrt`, `math_pow`,
+  `math_sin`, `math_cos`, `math_ln`, and `math_exp` (pure Aegir, no libm
+  dependency).
+* `collections::vec` sorting/search beyond the core vector API:
+  `vec_sort_i64(&mut Vec[i64])` (in-place heapsort), `vec_at_i64(&Vec[i64],
+  i64) -> i64`, and `vec_binary_search_i64(&Vec[i64], i64) -> i64` (-1 when
+  absent).
+* `collections::heap`: trait `Ordered { bool is_less(&Self, &Self); }`
+  implemented for integer/float scalars and `str`; `BinaryHeap[T]` with
+  `heap_new`, `heap_push`, `heap_pop -> Option[T]`, `heap_peek -> Option[&T]`,
+  `heap_len`, `heap_is_empty`, and `heap_free` (min-heap, O(log n) push/pop).
 * `core`: `core_min_i64`, `core_max_i64`, `core_clamp_i64`, `core_abs_i64`,
   `core_i64_to_i32(i64) -> Option[i32]`,
   `core_i64_to_i32_trunc(i64) -> i32`, `core_i64_checked_add(i64, i64) ->

@@ -7,7 +7,7 @@ target triple = "x86_64-unknown-linux-gnu"
 %ag_fn = type { ptr, ptr }
 %RtTrapFrame = type { ptr, ptr, i32, i32, i32 }
 %RtException = type { i32, ptr, i32, i64 }
-%ag_ty_14 = type { i32, [4 x i8], [2 x i64] }
+%ag_ty_16 = type { i32, [4 x i8], [2 x i64] }
 
 @ag_nl = private unnamed_addr constant [1 x i8] c"\0a", align 1
 
@@ -78,6 +78,7 @@ declare i8 @rt_task_cancel(ptr)
 declare i8 @rt_task_cancelled()
 declare i8 @rt_task_sleep_ms(i64)
 declare void @rt_thread_yield()
+declare void @rt_exit(i32)
 declare void @rt_scope_enter()
 declare void @rt_scope_track(ptr)
 declare void @rt_scope_exit()
@@ -114,6 +115,7 @@ declare void @rt_set_program_args(i32, ptr)
 declare i32 @rt_arg_count()
 declare void @rt_arg_at(i32, ptr, ptr)
 declare i8 @rt_fs_read_file(ptr, i32, ptr, ptr)
+declare i8 @rt_fs_list_dir(ptr, i32, ptr, ptr)
 declare i8 @rt_fs_write_file(ptr, i32, ptr, i32)
 declare i8 @rt_fs_exists(ptr, i32)
 declare void @rt_exc_throw_str(i32, ptr, i32)
@@ -440,6 +442,27 @@ entry:
   ret i64 %r
 }
 
+define internal i32 @ag_chk_shift8(i32 %c) {
+entry:
+  %lo = icmp slt i32 %c, 0
+  %hi = icmp sge i32 %c, 8
+  %bad = or i1 %lo, %hi
+  call void @ag_trap_if(i1 %bad, i32 3)
+  ret i32 %c
+}
+
+define internal i32 @ag_chk_mod_i8(i32 %a, i32 %b) {
+entry:
+  %z = icmp eq i32 %b, 0
+  call void @ag_trap_if(i1 %z, i32 2)
+  %amin = icmp eq i32 %a, -128
+  %bm1 = icmp eq i32 %b, -1
+  %ov = and i1 %amin, %bm1
+  call void @ag_trap_if(i1 %ov, i32 3)
+  %r = srem i32 %a, %b
+  ret i32 %r
+}
+
 define internal float @ag_fadd_f32(float %a, float %b) {
 entry:
   %r = fadd float %a, %b
@@ -674,6 +697,40 @@ entry:
   %d = fpext float %v to double
   %r = call i64 @ag_f64_to_u64(double %d)
   ret i64 %r
+}
+
+define internal i8 @ag_f64_to_i8(double %v) {
+entry:
+  %x = call i32 @ag_f64_to_i32(double %v)
+  %lo = icmp slt i32 %x, -128
+  %a = select i1 %lo, i32 -128, i32 %x
+  %hi = icmp sgt i32 %a, 127
+  %b = select i1 %hi, i32 127, i32 %a
+  %r = trunc i32 %b to i8
+  ret i8 %r
+}
+
+define internal i8 @ag_f64_to_u8(double %v) {
+entry:
+  %x = call i32 @ag_f64_to_u32(double %v)
+  %hi = icmp ugt i32 %x, 255
+  %b = select i1 %hi, i32 255, i32 %x
+  %r = trunc i32 %b to i8
+  ret i8 %r
+}
+
+define internal i8 @ag_f32_to_i8(float %v) {
+entry:
+  %d = fpext float %v to double
+  %r = call i8 @ag_f64_to_i8(double %d)
+  ret i8 %r
+}
+
+define internal i8 @ag_f32_to_u8(float %v) {
+entry:
+  %d = fpext float %v to double
+  %r = call i8 @ag_f64_to_u8(double %d)
+  ret i8 %r
 }
 
 
@@ -931,72 +988,144 @@ L0:
   ret void
 }
 
-define internal void @ag_fn_20(%ag_ty_14 %ag_l0) !dbg !53 {
+define internal void @ag_fn_20() !dbg !53 {
 entry:
-  %ag_s = alloca [2 x [24 x i8]], align 8, !dbg !54
-  call void @llvm.memset.p0.i64(ptr %ag_s, i8 0, i64 48, i1 false), !dbg !54
-  %ag_v0 = alloca %ag_ty_14, align 8, !dbg !54
-  store %ag_ty_14 %ag_l0, ptr %ag_v0, align 1, !dbg !54
+  %ag_s = alloca [1 x [24 x i8]], align 8, !dbg !54
+  call void @llvm.memset.p0.i64(ptr %ag_s, i8 0, i64 24, i1 false), !dbg !54
   %sp = alloca ptr, align 8, !dbg !54
   %si32 = alloca i32, align 4, !dbg !54
   %si64 = alloca i64, align 8, !dbg !54
   br label %L0, !dbg !54
 L0:
-  %t0 = load %ag_ty_14, ptr %ag_v0, align 1, !dbg !55
-  %t1 = getelementptr i8, ptr %ag_s, i64 0, !dbg !55
-  store %ag_ty_14 %t0, ptr %t1, align 1, !dbg !55
-  %t2 = getelementptr i8, ptr %ag_s, i64 0, !dbg !56
-  %t3 = getelementptr i8, ptr %t2, i64 0, !dbg !56
-  %t4 = load i32, ptr %t3, align 1, !dbg !56
-  %t5 = getelementptr i8, ptr %ag_s, i64 0, !dbg !56
-  store i32 %t4, ptr %t5, align 1, !dbg !56
-  %t6 = getelementptr i8, ptr %ag_s, i64 24, !dbg !57
-  store i32 0, ptr %t6, align 1, !dbg !57
-  %t7 = getelementptr i8, ptr %ag_s, i64 0, !dbg !58
-  %t8 = load i32, ptr %t7, align 1, !dbg !58
-  %t9 = getelementptr i8, ptr %ag_s, i64 24, !dbg !58
-  %t10 = load i32, ptr %t9, align 1, !dbg !58
-  %t11 = icmp eq i32 %t8, %t10, !dbg !58
-  %t12 = zext i1 %t11 to i8, !dbg !58
-  %t13 = getelementptr i8, ptr %ag_s, i64 0, !dbg !58
-  store i8 %t12, ptr %t13, align 1, !dbg !58
-  %t15 = getelementptr i8, ptr %ag_s, i64 0, !dbg !59
-  %t16 = load i8, ptr %t15, align 1, !dbg !59
-  %t14 = trunc i8 %t16 to i1, !dbg !59
-  br i1 %t14, label %L5, label %L9, !dbg !59
-L5:
-  %t17 = load %ag_ty_14, ptr %ag_v0, align 1, !dbg !60
-  %t18 = getelementptr i8, ptr %ag_s, i64 0, !dbg !60
-  store %ag_ty_14 %t17, ptr %t18, align 1, !dbg !60
-  %t19 = getelementptr i8, ptr %ag_s, i64 0, !dbg !61
-  %t20 = getelementptr i8, ptr %t19, i64 8, !dbg !61
-  %t21 = load %ag_str, ptr %t20, align 1, !dbg !61
-  %t22 = getelementptr i8, ptr %ag_s, i64 0, !dbg !61
-  store %ag_str %t21, ptr %t22, align 1, !dbg !61
-  %t23 = getelementptr i8, ptr %ag_s, i64 0, !dbg !62
-  %t24 = load %ag_str, ptr %t23, align 1, !dbg !62
-  %t25 = extractvalue %ag_str %t24, 0, !dbg !62
-  %t26 = extractvalue %ag_str %t24, 1, !dbg !62
-  call void @rt_str_release(ptr %t25, i32 %t26), !dbg !62
-  ret void, !dbg !63
-L9:
-  ret void, !dbg !64
+  ret void
 }
 
-define i32 @main(i32 %argc, ptr %argv) !dbg !65 {
+define internal void @ag_fn_21() !dbg !55 {
 entry:
-  store i8 0, ptr @rt_trap_report_frames, align 1, !dbg !66
-  call void @rt_set_program_args(i32 %argc, ptr %argv), !dbg !66
-  %ag_rc = call i32 @ag_fn_0(), !dbg !66
-  %ag_pend = call i8 @ag_exc_pending(), !dbg !66
-  %ag_pbad = icmp ne i8 %ag_pend, 0, !dbg !66
-  br i1 %ag_pbad, label %ag_uncaught, label %ag_return, !dbg !66
+  %ag_s = alloca [1 x [24 x i8]], align 8, !dbg !56
+  call void @llvm.memset.p0.i64(ptr %ag_s, i8 0, i64 24, i1 false), !dbg !56
+  %sp = alloca ptr, align 8, !dbg !56
+  %si32 = alloca i32, align 4, !dbg !56
+  %si64 = alloca i64, align 8, !dbg !56
+  br label %L0, !dbg !56
+L0:
+  ret void
+}
+
+define internal void @ag_fn_22() !dbg !57 {
+entry:
+  %ag_s = alloca [1 x [24 x i8]], align 8, !dbg !58
+  call void @llvm.memset.p0.i64(ptr %ag_s, i8 0, i64 24, i1 false), !dbg !58
+  %sp = alloca ptr, align 8, !dbg !58
+  %si32 = alloca i32, align 4, !dbg !58
+  %si64 = alloca i64, align 8, !dbg !58
+  br label %L0, !dbg !58
+L0:
+  ret void
+}
+
+define internal void @ag_fn_23() !dbg !59 {
+entry:
+  %ag_s = alloca [1 x [24 x i8]], align 8, !dbg !60
+  call void @llvm.memset.p0.i64(ptr %ag_s, i8 0, i64 24, i1 false), !dbg !60
+  %sp = alloca ptr, align 8, !dbg !60
+  %si32 = alloca i32, align 4, !dbg !60
+  %si64 = alloca i64, align 8, !dbg !60
+  br label %L0, !dbg !60
+L0:
+  ret void
+}
+
+define internal void @ag_fn_24() !dbg !61 {
+entry:
+  %ag_s = alloca [1 x [24 x i8]], align 8, !dbg !62
+  call void @llvm.memset.p0.i64(ptr %ag_s, i8 0, i64 24, i1 false), !dbg !62
+  %sp = alloca ptr, align 8, !dbg !62
+  %si32 = alloca i32, align 4, !dbg !62
+  %si64 = alloca i64, align 8, !dbg !62
+  br label %L0, !dbg !62
+L0:
+  ret void
+}
+
+define internal void @ag_fn_25() !dbg !63 {
+entry:
+  %ag_s = alloca [1 x [24 x i8]], align 8, !dbg !64
+  call void @llvm.memset.p0.i64(ptr %ag_s, i8 0, i64 24, i1 false), !dbg !64
+  %sp = alloca ptr, align 8, !dbg !64
+  %si32 = alloca i32, align 4, !dbg !64
+  %si64 = alloca i64, align 8, !dbg !64
+  br label %L0, !dbg !64
+L0:
+  ret void
+}
+
+define internal void @ag_fn_26(%ag_ty_16 %ag_l0) !dbg !65 {
+entry:
+  %ag_s = alloca [2 x [24 x i8]], align 8, !dbg !66
+  call void @llvm.memset.p0.i64(ptr %ag_s, i8 0, i64 48, i1 false), !dbg !66
+  %ag_v0 = alloca %ag_ty_16, align 8, !dbg !66
+  store %ag_ty_16 %ag_l0, ptr %ag_v0, align 1, !dbg !66
+  %sp = alloca ptr, align 8, !dbg !66
+  %si32 = alloca i32, align 4, !dbg !66
+  %si64 = alloca i64, align 8, !dbg !66
+  br label %L0, !dbg !66
+L0:
+  %t0 = load %ag_ty_16, ptr %ag_v0, align 1, !dbg !67
+  %t1 = getelementptr i8, ptr %ag_s, i64 0, !dbg !67
+  store %ag_ty_16 %t0, ptr %t1, align 1, !dbg !67
+  %t2 = getelementptr i8, ptr %ag_s, i64 0, !dbg !68
+  %t3 = getelementptr i8, ptr %t2, i64 0, !dbg !68
+  %t4 = load i32, ptr %t3, align 1, !dbg !68
+  %t5 = getelementptr i8, ptr %ag_s, i64 0, !dbg !68
+  store i32 %t4, ptr %t5, align 1, !dbg !68
+  %t6 = getelementptr i8, ptr %ag_s, i64 24, !dbg !69
+  store i32 0, ptr %t6, align 1, !dbg !69
+  %t7 = getelementptr i8, ptr %ag_s, i64 0, !dbg !70
+  %t8 = load i32, ptr %t7, align 1, !dbg !70
+  %t9 = getelementptr i8, ptr %ag_s, i64 24, !dbg !70
+  %t10 = load i32, ptr %t9, align 1, !dbg !70
+  %t11 = icmp eq i32 %t8, %t10, !dbg !70
+  %t12 = zext i1 %t11 to i8, !dbg !70
+  %t13 = getelementptr i8, ptr %ag_s, i64 0, !dbg !70
+  store i8 %t12, ptr %t13, align 1, !dbg !70
+  %t15 = getelementptr i8, ptr %ag_s, i64 0, !dbg !71
+  %t16 = load i8, ptr %t15, align 1, !dbg !71
+  %t14 = trunc i8 %t16 to i1, !dbg !71
+  br i1 %t14, label %L5, label %L9, !dbg !71
+L5:
+  %t17 = load %ag_ty_16, ptr %ag_v0, align 1, !dbg !72
+  %t18 = getelementptr i8, ptr %ag_s, i64 0, !dbg !72
+  store %ag_ty_16 %t17, ptr %t18, align 1, !dbg !72
+  %t19 = getelementptr i8, ptr %ag_s, i64 0, !dbg !73
+  %t20 = getelementptr i8, ptr %t19, i64 8, !dbg !73
+  %t21 = load %ag_str, ptr %t20, align 1, !dbg !73
+  %t22 = getelementptr i8, ptr %ag_s, i64 0, !dbg !73
+  store %ag_str %t21, ptr %t22, align 1, !dbg !73
+  %t23 = getelementptr i8, ptr %ag_s, i64 0, !dbg !74
+  %t24 = load %ag_str, ptr %t23, align 1, !dbg !74
+  %t25 = extractvalue %ag_str %t24, 0, !dbg !74
+  %t26 = extractvalue %ag_str %t24, 1, !dbg !74
+  call void @rt_str_release(ptr %t25, i32 %t26), !dbg !74
+  ret void, !dbg !75
+L9:
+  ret void, !dbg !76
+}
+
+define i32 @main(i32 %argc, ptr %argv) !dbg !77 {
+entry:
+  store i8 0, ptr @rt_trap_report_frames, align 1, !dbg !78
+  call void @rt_set_program_args(i32 %argc, ptr %argv), !dbg !78
+  %ag_rc = call i32 @ag_fn_0(), !dbg !78
+  %ag_pend = call i8 @ag_exc_pending(), !dbg !78
+  %ag_pbad = icmp ne i8 %ag_pend, 0, !dbg !78
+  br i1 %ag_pbad, label %ag_uncaught, label %ag_return, !dbg !78
 ag_uncaught:
-  call void @rt_exc_trap_uncaught(), !dbg !66
-  unreachable, !dbg !66
+  call void @rt_exc_trap_uncaught(), !dbg !78
+  unreachable, !dbg !78
 ag_return:
-  %ag_mask = and i32 %ag_rc, 255, !dbg !66
-  ret i32 %ag_mask, !dbg !66
+  %ag_mask = and i32 %ag_rc, 255, !dbg !78
+  ret i32 %ag_mask, !dbg !78
 }
 
 !0 = distinct !DICompileUnit(language: DW_LANG_C11, file: !4, producer: "Aegir 0.6.0-m5", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
@@ -1054,17 +1183,29 @@ ag_return:
 !50 = !DILocation(line: 1, column: 1, scope: !49)
 !51 = distinct !DISubprogram(name: "result_err", scope: !4, file: !4, line: 1, type: !6, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
 !52 = !DILocation(line: 1, column: 1, scope: !51)
-!53 = distinct !DISubprogram(name: "__ag_drop", scope: !4, file: !4, line: 53, type: !6, scopeLine: 53, spFlags: DISPFlagDefinition, unit: !0)
-!54 = !DILocation(line: 53, column: 1, scope: !53)
-!55 = !DILocation(line: 53, column: 10, scope: !53)
-!56 = !DILocation(line: 53, column: 10, scope: !53)
-!57 = !DILocation(line: 53, column: 10, scope: !53)
-!58 = !DILocation(line: 53, column: 10, scope: !53)
-!59 = !DILocation(line: 53, column: 10, scope: !53)
-!60 = !DILocation(line: 53, column: 10, scope: !53)
-!61 = !DILocation(line: 53, column: 10, scope: !53)
-!62 = !DILocation(line: 53, column: 10, scope: !53)
-!63 = !DILocation(line: 53, column: 10, scope: !53)
-!64 = !DILocation(line: 53, column: 10, scope: !53)
-!65 = distinct !DISubprogram(name: "main", scope: !4, file: !4, line: 1, type: !6, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
-!66 = !DILocation(line: 1, column: 1, scope: !65)
+!53 = distinct !DISubprogram(name: "option_is_some_ref", scope: !4, file: !4, line: 1, type: !6, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
+!54 = !DILocation(line: 1, column: 1, scope: !53)
+!55 = distinct !DISubprogram(name: "option_is_none_ref", scope: !4, file: !4, line: 1, type: !6, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
+!56 = !DILocation(line: 1, column: 1, scope: !55)
+!57 = distinct !DISubprogram(name: "option_unwrap_or_ref", scope: !4, file: !4, line: 1, type: !6, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
+!58 = !DILocation(line: 1, column: 1, scope: !57)
+!59 = distinct !DISubprogram(name: "result_is_ok_ref", scope: !4, file: !4, line: 1, type: !6, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
+!60 = !DILocation(line: 1, column: 1, scope: !59)
+!61 = distinct !DISubprogram(name: "result_is_err_ref", scope: !4, file: !4, line: 1, type: !6, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
+!62 = !DILocation(line: 1, column: 1, scope: !61)
+!63 = distinct !DISubprogram(name: "result_unwrap_or_ref", scope: !4, file: !4, line: 1, type: !6, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
+!64 = !DILocation(line: 1, column: 1, scope: !63)
+!65 = distinct !DISubprogram(name: "__ag_drop", scope: !4, file: !4, line: 53, type: !6, scopeLine: 53, spFlags: DISPFlagDefinition, unit: !0)
+!66 = !DILocation(line: 53, column: 1, scope: !65)
+!67 = !DILocation(line: 53, column: 10, scope: !65)
+!68 = !DILocation(line: 53, column: 10, scope: !65)
+!69 = !DILocation(line: 53, column: 10, scope: !65)
+!70 = !DILocation(line: 53, column: 10, scope: !65)
+!71 = !DILocation(line: 53, column: 10, scope: !65)
+!72 = !DILocation(line: 53, column: 10, scope: !65)
+!73 = !DILocation(line: 53, column: 10, scope: !65)
+!74 = !DILocation(line: 53, column: 10, scope: !65)
+!75 = !DILocation(line: 53, column: 10, scope: !65)
+!76 = !DILocation(line: 53, column: 10, scope: !65)
+!77 = distinct !DISubprogram(name: "main", scope: !4, file: !4, line: 1, type: !6, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
+!78 = !DILocation(line: 1, column: 1, scope: !77)

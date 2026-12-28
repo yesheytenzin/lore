@@ -77,6 +77,7 @@ typedef enum NirOp {
     N_SEXT,  /* I32 -> I64 */
     N_ZEXT,  /* I32 -> I64 */
     N_ZEXT8, /* low byte of an integer with unknown upper bits -> I32 */
+    N_SEXT8, /* low byte sign-extended to I32 */
     N_TRUNC, /* I64 -> I32 */
     N_SETCC,  /* cc(a, b or imm) as 0/1; size is the operand width in bytes */
     N_FSETCC, /* float compare a cc b; size is the operand width */
@@ -277,6 +278,7 @@ typedef struct NirModule {
     const NirTarget *target;
     X64Asm *as;
     bool track_frames;
+    bool trap_frames;
     const uint32_t *func_labels;
     uint32_t *func_syms; /* UINT32_MAX until an extern function is named */
     const uint32_t *str_syms;
@@ -309,7 +311,7 @@ typedef struct NirModule {
     X(rt_atomic_wait) X(rt_atomic_wake_one) X(rt_atomic_wake_all) \
     X(rt_thread_join) X(rt_thread_detach) X(rt_task_cancel) \
     X(rt_task_cancelled) X(rt_task_sleep_ms) X(rt_task_set_workers) \
-    X(rt_thread_yield) X(rt_clock_now_ms) X(rt_timer_after) \
+    X(rt_thread_yield) X(rt_exit) X(rt_clock_now_ms) X(rt_timer_after) \
     X(rt_timer_expired) X(rt_timer_remaining_ms) X(rt_timer_wait) \
     X(rt_task_await_timeout) X(rt_raw_alloc) X(rt_raw_free) \
     X(rt_ptr_from_addr) X(rt_ptr_add) \
@@ -325,7 +327,7 @@ typedef struct NirModule {
     X(rt_str_from_u32) X(rt_str_from_u64) X(rt_str_from_f32) \
     X(rt_str_from_f64) \
     X(rt_buf_new) X(rt_buf_reserve) X(rt_buf_reserve_sized) X(rt_buf_free) X(rt_buf_release) \
-    X(rt_fs_read_file) X(rt_fs_write_file) X(rt_fs_exists) \
+    X(rt_fs_read_file) X(rt_fs_list_dir) X(rt_fs_write_file) X(rt_fs_exists) \
     X(rt_arg_count) X(rt_arg_at) \
     X(rt_global_lock) X(rt_global_unlock) \
     X(rt_box_alloc) X(rt_box_alloc_owned) X(rt_box_free) X(rt_slice_alloc) X(rt_alloc_checked) X(rt_free) \
@@ -367,6 +369,7 @@ typedef struct NirFn {
     uint32_t cap_objs;
     uint32_t out_bytes;  /* outgoing stack argument area */
     bool has_call;
+    bool track_frames;
     struct NirIntern *intern;
     uint32_t cap_intern;
     uint32_t intern_gen;

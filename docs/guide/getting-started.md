@@ -81,8 +81,8 @@ On success `aegir check` prints nothing and exits `0`.
 
 ## Variables and types
 
-M2 has built-in types (`void`, `bool`, `i32`, `i64`, `u32`, `u64`,
-`str`) plus user-defined structs and enums and shared/mutable references
+M2 has built-in types (`void`, `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`,
+`f32`, `f64`, `str`) plus user-defined structs and enums and shared/mutable references
 (parameters, lexically scoped locals, and non-escaping returns).
 Every local declaration has the form `Type name = expression;`; the type is
 required and the initializer is mandatory.

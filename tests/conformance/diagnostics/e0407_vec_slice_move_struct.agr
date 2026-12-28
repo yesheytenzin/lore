@@ -1,0 +1,15 @@
+// test: a struct element cannot move out of a Vec slice view
+// expect-error: E0407
+import collections::vec;
+
+struct Point {
+    i32 x;
+}
+
+i32 main() {
+    Vec[Point] v = vec_new[Point]();
+    vec_push[Point](&mut v, Point { x: 1 });
+    &[Point] s = &v[..];
+    Point p = s[0];
+    return 0;
+}

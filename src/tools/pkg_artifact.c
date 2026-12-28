@@ -329,8 +329,10 @@ static void canon_typeref(const TypeRef *tr, ABuf *b) {
         switch (tr->builtin) {
         case TY_VOID: ab_puts(b, "void"); break;
         case TY_BOOL: ab_puts(b, "bool"); break;
+        case TY_I8: ab_puts(b, "i8"); break;
         case TY_I32: ab_puts(b, "i32"); break;
         case TY_I64: ab_puts(b, "i64"); break;
+        case TY_U8: ab_puts(b, "u8"); break;
         case TY_U32: ab_puts(b, "u32"); break;
         case TY_U64: ab_puts(b, "u64"); break;
         case TY_F32: ab_puts(b, "f32"); break;
@@ -697,6 +699,8 @@ static bool ast_layout_typeref(LayoutCtx *ctx, const TypeRef *tr, uint64_t *size
         switch (tr->builtin) {
         case TY_VOID: bs = 0; ba = 1; break;
         case TY_BOOL: bs = AEGIR_LAYOUT_BOOL_SIZE; ba = AEGIR_LAYOUT_BOOL_ALIGN; break;
+        case TY_I8: bs = AEGIR_LAYOUT_I8_SIZE; ba = AEGIR_LAYOUT_I8_ALIGN; break;
+        case TY_U8: bs = AEGIR_LAYOUT_U8_SIZE; ba = AEGIR_LAYOUT_U8_ALIGN; break;
         case TY_I32: case TY_U32: bs = AEGIR_LAYOUT_I32_SIZE; ba = AEGIR_LAYOUT_I32_ALIGN; break;
         case TY_I64: case TY_U64: bs = AEGIR_LAYOUT_I64_SIZE; ba = AEGIR_LAYOUT_I64_ALIGN; break;
         case TY_F32: bs = AEGIR_LAYOUT_F32_SIZE; ba = AEGIR_LAYOUT_F32_ALIGN; break;
@@ -1465,8 +1469,10 @@ static const char *bc_builtin_name(TypeKind k) {
     switch (k) {
     case TY_VOID: return "void";
     case TY_BOOL: return "bool";
+    case TY_I8: return "i8";
     case TY_I32: return "i32";
     case TY_I64: return "i64";
+    case TY_U8: return "u8";
     case TY_U32: return "u32";
     case TY_U64: return "u64";
     case TY_F32: return "f32";
@@ -1706,14 +1712,30 @@ static void normalize_bc_function(const BcModule *mod, const BcFunction *fn,
         case BC_SLOT_STORE:
         case BC_SLOT_REF:
         case BC_SLOT_RESERVE:
+        case BC_SLOT_LOAD_LEN:
+        case BC_SLOT_LOAD_LEN_NC:
+        case BC_SLOT_REF_LEN:
+        case BC_SLOT_REF_LEN_NC:
+        case BC_SLOT_REPLACE_LEN:
+        case BC_SLOT_REPLACE_LEN_NC:
+        case BC_VEC_SLICE:
+        case BC_SLICE_REF:
         case BC_BOX_FREE:
         case BC_BOX_NONNULL:
         case BC_STR_RETAIN:
         case BC_STR_RELEASE:
         case BC_FIELD_REF:
+        case BC_ARRAY_REF:
         case BC_FIELD_SET_LOCAL:
         case BC_FIELD_SET_REF:
             bc_type_key(mod, in->operand, b, 0);
+            break;
+        case BC_ENUM_PAYLOAD_REF:
+            if (in->operand < fn->local_count) {
+                bc_type_key(mod, fn->local_types[in->operand], b, 0);
+            } else {
+                ab_puts(b, "?");
+            }
             break;
         case BC_GLOBAL_LOAD:
         case BC_GLOBAL_STORE:

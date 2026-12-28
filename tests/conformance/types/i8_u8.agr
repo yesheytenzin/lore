@@ -1,0 +1,127 @@
+// test: i8_u8_types
+// expect: -128 127 255 128 -1
+// expect: 255
+// expect: 0
+// expect: 0
+// expect: 0
+// expect: 120
+// expect: -14
+// expect: -2
+// expect: 25
+// expect: 5
+// expect: 127
+// expect: 255
+// expect: 15
+// expect: 255
+// expect: 240
+// expect: 128
+// expect: -4
+// expect: 15
+// expect: truetruetruetrue
+// expect: -1 255
+// expect: -128
+// expect: 255
+// expect: 128
+// expect: 127 -128 255 0
+// expect: 0 255
+// expect: 1 0
+// expect: -128 255
+// expect: 25 4
+// expect: -5
+// expect: 555
+// expect: 110
+// expect: 27
+// expect: -2 249
+// expect: 14
+// expect: min
+struct Pair8 {
+    i8 a;
+    u8 b;
+}
+const MIN8: i8 = -128;
+const MAX8: i8 = 127;
+const MAXU8: u8 = 255;
+const SHIFTU8: u8 = (1 as u8) << (7 as u8);
+const NOT8: i8 = (~0) as i8;
+global G8: i8 = -5;
+global GU8: u8 = 250;
+
+i8 double8(i8 v) {
+    return v * 2;
+}
+u8 plus1u8(u8 v) {
+    return v + 1;
+}
+i64 sum_slice(&[u8] bytes) {
+    i64 total = 0;
+    for (i64 i = 0; i < slice_len(bytes); i = i + 1) {
+        total = total + (bytes[i] as i64);
+    }
+    return total;
+}
+i32 main() {
+    i8 mn = MIN8;
+    i8 mx = MAX8;
+    u8 umax = MAXU8;
+    print_i8(mn); print_str(" "); print_i8(mx); print_str(" "); print_u8(umax); print_str(" ");
+    print_u8(SHIFTU8); print_str(" "); print_i8(NOT8); print_nl();
+    u8 zero = 0;
+    u8 one = 1;
+    print_u8(zero - one); print_nl();
+    print_u8(umax + one); print_nl();
+    u8 sixteen = 16;
+    print_u8(sixteen * sixteen); print_nl();
+    print_u8(plus1u8(255)); print_nl();
+    print_i8(double8(60)); print_nl();
+    print_i8((-100) / 7); print_nl();
+    print_i8((-100) % 7); print_nl();
+    print_u8(umax / 10); print_nl();
+    print_u8(umax % 10); print_nl();
+    print_i8(~mn); print_nl();
+    print_u8(~zero); print_nl();
+    print_u8(255 & 15); print_nl();
+    print_u8(255 | 0); print_nl();
+    print_u8(255 ^ 15); print_nl();
+    print_u8(1 << 7); print_nl();
+    print_i8(-16 >> 2); print_nl();
+    print_u8(255 >> 4); print_nl();
+    print_bool(mn < mx); print_bool(zero < umax); print_bool(mn == MIN8); print_bool(umax == MAXU8); print_nl();
+    print_i8(255 as i8); print_str(" "); print_u8((-1) as u8); print_nl();
+    print_i64((mn as i64)); print_nl();
+    i64 big = 65535;
+    print_u8(big as u8); print_nl();
+    print_u8(mn as u8); print_nl();
+    print_i8(300.9 as i8); print_str(" "); print_i8((-300.9) as i8); print_str(" ");
+    print_u8(300.9 as u8); print_str(" "); print_u8((-2.9) as u8); print_nl();
+    print_i8(((0.0 / 0.0) as i8)); print_str(" "); print_u8(((1.0 / 0.0) as u8)); print_nl();
+    print_i8(true as i8); print_str(" "); print_u8(false as u8); print_nl();
+    print_str($"{mn} {umax}"); print_nl();
+    Pair8 p = Pair8 { a: 20, b: 240 };
+    p.a += 5;
+    p.b += 20;
+    print_i8(p.a); print_str(" "); print_u8(p.b); print_nl();
+    i8[3] arr = [1, -2, 3];
+    arr[1] -= 3;
+    print_i8(arr[1]); print_nl();
+    u8[3] raw = [100, 200, 255];
+    print_i64(sum_slice(&raw[0..3])); print_nl();
+    &mut [u8] view = &mut raw;
+    view[0] += 10;
+    print_u8(raw[0]); print_nl();
+    &mut i8 ref = &mut p.a;
+    *ref += 2;
+    print_i8(p.a); print_nl();
+    G8 += 3;
+    GU8 -= 1;
+    print_i8(G8); print_str(" "); print_u8(GU8); print_nl();
+    i8 v = 100;
+    v += 20; v -= 20; v /= 3; v %= 20; v <<= 1; v >>= 1; v &= 127; v |= 1; v ^= 3;
+    print_i8(v); print_nl();
+    match (mn) {
+        -128 => { print_str("min"); }
+        -127..=126 => { print_str("mid"); }
+        _ => { print_str("max"); }
+    }
+    print_nl();
+    return 0;
+}

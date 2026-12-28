@@ -1,0 +1,8 @@
+// Support module for per-module private namespace tests.
+pub i32 pick(i32 x) {
+    return x + 99;
+}
+
+pub i32 shared(i32 x) {
+    return x + 99;
+}

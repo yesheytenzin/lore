@@ -1,0 +1,12 @@
+// test: @test attribute on void functions
+// expect: 7
+@test
+void test_helper() {
+    assert(3 + 4 == 7);
+}
+
+i32 main() {
+    test_helper();
+    print_i32(7); print_nl();
+    return 0;
+}

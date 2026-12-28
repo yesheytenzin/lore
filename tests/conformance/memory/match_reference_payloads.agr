@@ -1,0 +1,150 @@
+// test: non-Copy match payloads bind as shared references and are not moved out of the scrutinee
+// expect: 30 3 0
+// expect: 104
+// expect: 304 3 18
+// expect: 504 3 18
+// expect: 20 300 -1
+// expect: 30 3
+// expect: 2 0
+// expect: 7 3 4 5
+// expect: 6 2
+// expect: drop 3
+// A match that reads a reference never takes a payload away from the enum: a
+// Copy payload is copied, and any other payload binds as `&P` to the payload
+// inside the enum, so the enum stays alive and is dropped exactly once.
+import collections::vec;
+struct Res { i64 id; }
+drop Res { print_str("drop "); print_i64(self.id); print_nl(); }
+enum Boxed {
+    Empty,
+    Items(Vec[i64]),
+    Owner(Res)
+}
+enum Node {
+    Leaf(i64),
+    Pair(Node, Node)
+}
+struct RefWrap { &Node node; }
+i64 items_sum(&Boxed b) {
+    match (b) {
+        Boxed::Empty => { return 0; }
+        Boxed::Items(v) => {
+            i64 t = 0;
+            for (i64 i = 0; i < vec_len[i64](v); i = i + 1) {
+                t = t + vec_at_i64(v, i);
+            }
+            return t;
+        }
+        Boxed::Owner(r) => { return r.id; }
+    }
+}
+i64 node_sum(&Node e) {
+    match (e) {
+        Node::Leaf(n) => { return n; }
+        Node::Pair(l, r) => { return node_sum(l) + node_sum(r); }
+    }
+}
+i64 via_expr(&mut Boxed b) {
+    return match (b) {
+        Boxed::Empty => -1,
+        Boxed::Items(v) => vec_len[i64](v) * 10,
+        Boxed::Owner(r) => r.id * 100
+    };
+}
+i64 via_deref(&Node e) {
+    return match (*e) {
+        Node::Leaf(n) => n + 300,
+        Node::Pair(l, r) => node_sum(l) + node_sum(r)
+    };
+}
+i64 via_deref_mut(&mut Node e) {
+    return match (*e) {
+        Node::Leaf(n) => n + 500,
+        Node::Pair(l, r) => node_sum(l) + node_sum(r)
+    };
+}
+i64 via_ref_field(&RefWrap w) {
+    return match (w.node) {
+        Node::Leaf(n) => n + 100,
+        _ => -1
+    };
+}
+enum Leaf {
+    One(P),
+    Two(i64)
+}
+struct P { i64 x; }
+// The arm's bindings see the scrutinee as it was when the match began, even
+// when the arm replaces the enum through the mutable reference.
+i64 replace_leaf(&mut Leaf e, i64 n) {
+    match (e) {
+        Leaf::One(p) => { *e = Leaf::Two(n); return p.x; }
+        Leaf::Two(k) => { *e = Leaf::Two(k + 1); return k; }
+    }
+}
+enum RefSlot {
+    Held(&i64),
+    Missing(i64)
+}
+// A reference payload is Copy: a reference match copies it out, and a
+// reference taken from an external parameter can be returned.
+&i64 held_or(&RefSlot s, &i64 fallback) {
+    match (s) {
+        RefSlot::Held(r) => { return r; }
+        RefSlot::Missing(k) => { if (k > 0) { return fallback; } return fallback; }
+    }
+}
+i64 guarded(&Boxed b, i64 floor) {
+    return match (b) {
+        Boxed::Owner(r) if r.id < floor => 0,
+        Boxed::Owner(r) => r.id,
+        Boxed::Items(v) if vec_len[i64](v) == 0 => 0,
+        Boxed::Items(v) => vec_len[i64](v),
+        Boxed::Empty => 0
+    };
+}
+i32 main() {
+    Vec[i64] xs = vec_new[i64]();
+    vec_push[i64](&mut xs, 10);
+    vec_push[i64](&mut xs, 20);
+    Boxed bi = Boxed::Items(xs);
+    Boxed bo = Boxed::Owner(Res { id: 3 });
+    Boxed be = Boxed::Empty;
+    print_i64(items_sum(&bi)); print_str(" ");
+    print_i64(items_sum(&bo)); print_str(" ");
+    print_i64(items_sum(&be)); print_nl();
+    Node a = Node::Leaf(4);
+    Node b = Node::Pair(Node::Leaf(1), Node::Leaf(2));
+    Node c = Node::Pair(Node::Leaf(5), Node::Pair(Node::Leaf(6), Node::Leaf(7)));
+    RefWrap w = RefWrap { node: &a };
+    print_i64(via_ref_field(&w)); print_nl();
+    print_i64(via_deref(&a)); print_str(" ");
+    print_i64(via_deref(&b)); print_str(" ");
+    print_i64(via_deref(&c)); print_nl();
+    print_i64(via_deref_mut(&mut a)); print_str(" ");
+    print_i64(via_deref_mut(&mut b)); print_str(" ");
+    print_i64(via_deref_mut(&mut c)); print_nl();
+    print_i64(via_expr(&mut bi)); print_str(" ");
+    print_i64(via_expr(&mut bo)); print_str(" ");
+    print_i64(via_expr(&mut be)); print_nl();
+    print_i64(items_sum(&bi)); print_str(" ");
+    print_i64(items_sum(&bo)); print_nl();
+    print_i64(guarded(&bi, 5)); print_str(" ");
+    print_i64(guarded(&bo, 5)); print_nl();
+    Leaf lf = Leaf::One(P { x: 7 });
+    print_i64(replace_leaf(&mut lf, 3)); print_str(" ");
+    print_i64(replace_leaf(&mut lf, 3)); print_str(" ");
+    print_i64(replace_leaf(&mut lf, 3)); print_str(" ");
+    match (lf) {
+        Leaf::One(p) => { print_i64(p.x); }
+        Leaf::Two(k) => { print_i64(k); }
+    }
+    print_nl();
+    i64 x = 6;
+    i64 fb = 2;
+    RefSlot rs = RefSlot::Held(&x);
+    RefSlot rm = RefSlot::Missing(9);
+    print_i64(*held_or(&rs, &fb)); print_str(" ");
+    print_i64(*held_or(&rm, &fb)); print_nl();
+    return 0;
+}

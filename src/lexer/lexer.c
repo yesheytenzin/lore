@@ -31,6 +31,19 @@ static bool is_digit(uint8_t c) {
     return c >= (uint8_t)'0' && c <= (uint8_t)'9';
 }
 
+static int hex_digit(uint8_t c) {
+    if (c >= (uint8_t)'0' && c <= (uint8_t)'9') {
+        return (int)(c - (uint8_t)'0');
+    }
+    if (c >= (uint8_t)'a' && c <= (uint8_t)'f') {
+        return 10 + (int)(c - (uint8_t)'a');
+    }
+    if (c >= (uint8_t)'A' && c <= (uint8_t)'F') {
+        return 10 + (int)(c - (uint8_t)'A');
+    }
+    return -1;
+}
+
 static const char *keyword_for(const uint8_t *s, size_t len, TokenKind *out) {
     static const struct {
         const char *text;
@@ -39,8 +52,10 @@ static const char *keyword_for(const uint8_t *s, size_t len, TokenKind *out) {
     } kws[] = {
         {"void", 4, TK_KW_VOID},
         {"bool", 4, TK_KW_BOOL},
+        {"i8", 2, TK_KW_I8},
         {"i32", 3, TK_KW_I32},
         {"i64", 3, TK_KW_I64},
+        {"u8", 2, TK_KW_U8},
         {"u32", 3, TK_KW_U32},
         {"u64", 3, TK_KW_U64},
         {"f32", 3, TK_KW_F32},
@@ -278,12 +293,46 @@ static bool lex_block_comment(LexState *ls, size_t *pos) {
     return false;
 }
 
-static bool lex_string(LexState *ls, size_t *pos) {
+static void emit_string_token(LexState *ls, size_t open, size_t end,
+                              size_t declen) {
+    const uint8_t *stored = NULL;
+    if (declen > 0) {
+        uint8_t *storage = (uint8_t *)arena_alloc(ls->arena, declen);
+        memcpy(storage, ls->strbuf, declen);
+        stored = storage;
+    }
+    push_token(ls, TK_STRING, open, end - open, 0, stored, declen);
+}
+
+static bool string_put(LexState *ls, size_t open, size_t *declen,
+                       uint8_t b) {
+    if (*declen >= AEGIR_MAX_STRING) {
+        diag_set(ls->diag, E0107, open, NULL);
+        return false;
+    }
+    ls->strbuf[(*declen)++] = b;
+    return true;
+}
+
+/* Lex an ordinary, multi-line (triple-quoted), or raw string literal.
+ * *pos points at the first byte of the literal: the opening `"` for ordinary
+ * and multi-line strings, or the `r` of a raw string. */
+static bool lex_string_literal(LexState *ls, size_t *pos, bool multiline,
+                               bool raw, size_t hashes) {
     const uint8_t *data = ls->src->data;
     size_t len = ls->src->len;
     size_t open = *pos;
-    size_t p = *pos + 1;
+    size_t p = open;
     size_t declen = 0;
+    if (raw) {
+        p++; /* r */
+        p += hashes;
+        p++; /* opening " */
+    } else if (multiline) {
+        p += 3u;
+    } else {
+        p++;
+    }
     while (true) {
         uint8_t b;
         if (p >= len) {
@@ -291,20 +340,69 @@ static bool lex_string(LexState *ls, size_t *pos) {
             return false;
         }
         b = data[p];
-        if (b == (uint8_t)'"') {
-            const uint8_t *stored = NULL;
-            p++;
-            if (declen > 0) {
-                uint8_t *storage =
-                    (uint8_t *)arena_alloc(ls->arena, declen);
-                memcpy(storage, ls->strbuf, declen);
-                stored = storage;
+        if (raw) {
+            if (b == (uint8_t)'"') {
+                bool closes = true;
+                size_t i;
+                for (i = 0; i < hashes; i++) {
+                    if (p + 1u + i >= len ||
+                        data[p + 1u + i] != (uint8_t)'#') {
+                        closes = false;
+                        break;
+                    }
+                }
+                if (closes) {
+                    p += 1u + hashes;
+                    emit_string_token(ls, open, p, declen);
+                    *pos = p;
+                    return true;
+                }
             }
-            push_token(ls, TK_STRING, open, p - open, 0, stored, declen);
+            if (b == 0 || b == 0x7Fu ||
+                (b < 0x20u && b != (uint8_t)'\t' && b != (uint8_t)'\n' &&
+                 b != (uint8_t)'\r')) {
+                diag_set(ls->diag, E0101, p, NULL);
+                return false;
+            }
+            if (b < 0x80u) {
+                if (!string_put(ls, open, &declen, b)) {
+                    return false;
+                }
+                p++;
+                continue;
+            }
+            {
+                size_t sl = 0;
+                if (!utf8_seq_len(data, len, p, &sl)) {
+                    diag_set(ls->diag, E0101, p, NULL);
+                    return false;
+                }
+                if (sl > AEGIR_MAX_STRING - declen) {
+                    diag_set(ls->diag, E0107, open, NULL);
+                    return false;
+                }
+                memcpy(ls->strbuf + declen, data + p, sl);
+                declen += sl;
+                p += sl;
+            }
+            continue;
+        }
+        if (multiline) {
+            if (b == (uint8_t)'"' && p + 2u < len &&
+                data[p + 1u] == (uint8_t)'"' &&
+                data[p + 2u] == (uint8_t)'"') {
+                p += 3u;
+                emit_string_token(ls, open, p, declen);
+                *pos = p;
+                return true;
+            }
+        } else if (b == (uint8_t)'"') {
+            p++;
+            emit_string_token(ls, open, p, declen);
             *pos = p;
             return true;
         }
-        if (b == (uint8_t)'\n' || b == (uint8_t)'\r') {
+        if (!multiline && (b == (uint8_t)'\n' || b == (uint8_t)'\r')) {
             diag_set(ls->diag, E0102, open, NULL);
             return false;
         }
@@ -313,12 +411,18 @@ static bool lex_string(LexState *ls, size_t *pos) {
             uint8_t decoded;
             p++;
             if (p >= len) {
-                diag_set(ls->diag, E0102, open, NULL);
+                diag_set(ls->diag,
+                         multiline ? E0104 : E0102,
+                         multiline ? bs : open, NULL);
                 return false;
             }
             b = data[p];
             if (b == (uint8_t)'\n' || b == (uint8_t)'\r') {
-                diag_set(ls->diag, E0102, open, NULL);
+                if (multiline) {
+                    diag_set(ls->diag, E0104, bs, NULL);
+                } else {
+                    diag_set(ls->diag, E0102, open, NULL);
+                }
                 return false;
             }
             if (b == 0) {
@@ -332,28 +436,50 @@ static bool lex_string(LexState *ls, size_t *pos) {
             case (uint8_t)'\\': decoded = 0x5Cu; break;
             case (uint8_t)'"': decoded = 0x22u; break;
             case (uint8_t)'0': decoded = 0x00u; break;
+            case (uint8_t)'x': {
+                int hi;
+                int lo;
+                if (p + 2u >= len) {
+                    diag_set(ls->diag, E0104, bs, NULL);
+                    return false;
+                }
+                hi = hex_digit(data[p + 1u]);
+                lo = hex_digit(data[p + 2u]);
+                if (hi < 0 || lo < 0) {
+                    diag_set(ls->diag, E0104, bs, NULL);
+                    return false;
+                }
+                decoded = (uint8_t)((unsigned)hi * 16u + (unsigned)lo);
+                p += 2u;
+                break;
+            }
             default:
                 diag_set(ls->diag, E0104, bs, NULL);
                 return false;
             }
-            if (declen >= AEGIR_MAX_STRING) {
-                diag_set(ls->diag, E0107, open, NULL);
+            if (!string_put(ls, open, &declen, decoded)) {
                 return false;
             }
-            ls->strbuf[declen++] = decoded;
             p++;
             continue;
         }
         if (b < 0x20u || b == 0x7Fu) {
+            if (multiline &&
+                (b == (uint8_t)'\t' || b == (uint8_t)'\n' ||
+                 b == (uint8_t)'\r')) {
+                if (!string_put(ls, open, &declen, b)) {
+                    return false;
+                }
+                p++;
+                continue;
+            }
             diag_set(ls->diag, E0101, p, NULL);
             return false;
         }
         if (b < 0x80u) {
-            if (declen >= AEGIR_MAX_STRING) {
-                diag_set(ls->diag, E0107, open, NULL);
+            if (!string_put(ls, open, &declen, b)) {
                 return false;
             }
-            ls->strbuf[declen++] = b;
             p++;
             continue;
         }
@@ -372,6 +498,41 @@ static bool lex_string(LexState *ls, size_t *pos) {
             p += sl;
         }
     }
+}
+
+static bool lex_raw_string_prefix(LexState *ls, size_t pos, size_t *out_n) {
+    const uint8_t *data = ls->src->data;
+    size_t len = ls->src->len;
+    size_t p = pos;
+    size_t n = 0;
+    if (p >= len || data[p] != (uint8_t)'r') {
+        return false;
+    }
+    p++;
+    while (p < len && data[p] == (uint8_t)'#') {
+        n++;
+        p++;
+    }
+    if (p >= len || data[p] != (uint8_t)'"') {
+        return false;
+    }
+    *out_n = n;
+    return true;
+}
+
+static bool lex_multiline_string(LexState *ls, size_t *pos) {
+    return lex_string_literal(ls, pos, true, false, 0);
+}
+
+static bool lex_source_string(LexState *ls, size_t *pos) {
+    const uint8_t *data = ls->src->data;
+    size_t len = ls->src->len;
+    size_t p = *pos;
+    if (p + 2u < len && data[p] == (uint8_t)'"' &&
+        data[p + 1u] == (uint8_t)'"' && data[p + 2u] == (uint8_t)'"') {
+        return lex_multiline_string(ls, pos);
+    }
+    return lex_string_literal(ls, pos, false, false, 0);
 }
 
 static size_t scan_digit_group(const uint8_t *data, size_t len, size_t p) {
@@ -398,6 +559,34 @@ static bool lex_number(LexState *ls, size_t *pos) {
     bool is_float = false;
     uint64_t value = 0;
     size_t i;
+    if (start + 2u < len && data[start] == (uint8_t)'0' &&
+        (data[start + 1u] == (uint8_t)'x' ||
+         data[start + 1u] == (uint8_t)'X') &&
+        hex_digit(data[start + 2u]) >= 0) {
+        p = start + 2u;
+        while (p < len) {
+            uint8_t c = data[p];
+            int d;
+            if (c == (uint8_t)'_' && p + 1u < len &&
+                hex_digit(data[p + 1u]) >= 0) {
+                p++;
+                continue;
+            }
+            d = hex_digit(c);
+            if (d < 0) {
+                break;
+            }
+            if (value > (UINT64_MAX - (uint64_t)d) / 16u) {
+                diag_set(ls->diag, E0106, start, NULL);
+                return false;
+            }
+            value = value * 16u + (uint64_t)d;
+            p++;
+        }
+        push_token(ls, TK_INT, start, p - start, value, NULL, 0);
+        *pos = p;
+        return true;
+    }
 
     if (p + 1u < len && data[p] == (uint8_t)'.' &&
         is_digit(data[p + 1])) {
@@ -647,6 +836,23 @@ static bool lex_interp_string(LexState *ls, size_t *pos, size_t depth) {
             case (uint8_t)'\\': decoded = 0x5Cu; break;
             case (uint8_t)'"': decoded = 0x22u; break;
             case (uint8_t)'0': decoded = 0x00u; break;
+            case (uint8_t)'x': {
+                int hi;
+                int lo;
+                if (p + 2u >= len) {
+                    diag_set(ls->diag, E0104, bs, NULL);
+                    return false;
+                }
+                hi = hex_digit(data[p + 1u]);
+                lo = hex_digit(data[p + 2u]);
+                if (hi < 0 || lo < 0) {
+                    diag_set(ls->diag, E0104, bs, NULL);
+                    return false;
+                }
+                decoded = (uint8_t)((unsigned)hi * 16u + (unsigned)lo);
+                p += 2u;
+                break;
+            }
             default:
                 diag_set(ls->diag, E0104, bs, NULL);
                 return false;
@@ -805,10 +1011,19 @@ static bool lex_interp_expr(LexState *ls, size_t *pos, size_t quote,
             continue;
         }
         if (b == (uint8_t)'"') {
-            if (!lex_string(ls, &p)) {
+            if (!lex_source_string(ls, &p)) {
                 return false;
             }
             continue;
+        }
+        if (b == (uint8_t)'r') {
+            size_t hashes = 0;
+            if (lex_raw_string_prefix(ls, p, &hashes)) {
+                if (!lex_string_literal(ls, &p, false, true, hashes)) {
+                    return false;
+                }
+                continue;
+            }
         }
         if (is_digit(b)) {
             if (!lex_number(ls, &p)) {
@@ -866,6 +1081,21 @@ bool lex_source_ex(const SourceFile *src, Arena *arena, TokenList *out, Diag *di
                 continue;
             }
         }
+        if (c == (uint8_t)'"') {
+            if (!lex_source_string(&ls, &pos)) {
+                goto done;
+            }
+            continue;
+        }
+        if (c == (uint8_t)'r') {
+            size_t hashes = 0;
+            if (lex_raw_string_prefix(&ls, pos, &hashes)) {
+                if (!lex_string_literal(&ls, &pos, false, true, hashes)) {
+                    goto done;
+                }
+                continue;
+            }
+        }
         if (is_digit(c)) {
             if (!lex_number(&ls, &pos)) {
                 goto done;
@@ -874,12 +1104,6 @@ bool lex_source_ex(const SourceFile *src, Arena *arena, TokenList *out, Diag *di
         }
         if (is_ident_start(c)) {
             if (!lex_ident_or_keyword(&ls, &pos)) {
-                goto done;
-            }
-            continue;
-        }
-        if (c == (uint8_t)'"') {
-            if (!lex_string(&ls, &pos)) {
                 goto done;
             }
             continue;

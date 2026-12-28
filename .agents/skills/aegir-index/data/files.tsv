@@ -131,7 +131,7 @@ path	area	lines	summary
 .github/workflows/ci.yml	.github	157	
 .github/workflows/nightly.yml	.github	110	
 .gitignore	root	25	
-CHANGELOG.md	root	1416	Changelog
+CHANGELOG.md	root	1625	Changelog
 CODE_OF_CONDUCT.md	root	83	Code of Conduct
 CONTRIBUTING.md	root	150	Contributing to Aegir
 LICENSE	root	21	
@@ -168,7 +168,7 @@ benchmarks/map/bench.agr	benchmarks/map	39
 benchmarks/map/bench.c	benchmarks/map	48	out = 0; return 0;
 benchmarks/map/bench.rs	benchmarks/map	37	
 benchmarks/map/expected.txt	benchmarks/map	2	
-benchmarks/realworld/FINDINGS.md	benchmarks/realworld	259	Findings from the real-world programs
+benchmarks/realworld/FINDINGS.md	benchmarks/realworld	471	Findings from the real-world programs
 benchmarks/realworld/README.md	benchmarks/realworld	88	Real-world benchmarks
 benchmarks/realworld/checksum/bench.agr	benchmarks/realworld	185	SHA-256 and CRC-32 over a generated buffer.
 benchmarks/realworld/checksum/bench.c	benchmarks/realworld	132	SHA-256 and CRC-32 over a generated buffer. See bench.agr.
@@ -272,7 +272,7 @@ bootstrap/stage0/README.md	bootstrap	11	Pinned stage0
 bootstrap/stage0/SOURCES.sha256	bootstrap	1	
 bootstrap/stage0/VERSION	bootstrap	1	
 docs/guide/README.md	docs/guide	18	Aegir user guide
-docs/guide/collections-errors.md	docs/guide	161	Collections and error handling
+docs/guide/collections-errors.md	docs/guide	160	Collections and error handling
 docs/guide/getting-started.md	docs/guide	524	Getting started with Aegir M5
 docs/guide/migration/0.1.0-m0.md	docs/guide	48	Migrating to 0.1.0-m0
 docs/guide/migration/0.2.0-m1.md	docs/guide	65	Migrating to 0.2.0-m1
@@ -282,10 +282,10 @@ docs/guide/migration/0.5.0-m4.md	docs/guide	88	Migrating to Aegir 0.5.0-m4 (M4)
 docs/guide/migration/0.6.0-m5.md	docs/guide	112	Migrating to Aegir 0.6.0-m5 (M5)
 docs/guide/migration/0.6.0-m6.md	docs/guide	111	Migrating to the production-track safety additions (M6 work)
 docs/guide/migration/README.md	docs/guide	15	Migration notes
-docs/guide/modules.md	docs/guide	93	Modules, imports, and packages
-docs/guide/stdlib.md	docs/guide	59	Standard library
-docs/guide/tooling.md	docs/guide	126	Tooling guide
-docs/internals/abi.md	docs/internals	226	Aegir runtime and FFI ABI (M5)
+docs/guide/modules.md	docs/guide	101	Modules, imports, and packages
+docs/guide/stdlib.md	docs/guide	60	Standard library
+docs/guide/tooling.md	docs/guide	127	Tooling guide
+docs/internals/abi.md	docs/internals	229	Aegir runtime and FFI ABI (M5)
 docs/internals/agent-evaluation.md	docs/internals	61	Agent ergonomics and evaluation harness
 docs/internals/backend-tiering.md	docs/internals	179	Backend tiering design
 docs/internals/bootstrap.md	docs/internals	259	Bootstrap and self-hosting (M5)
@@ -295,11 +295,11 @@ docs/internals/debugging.md	docs/internals	143	Debugging Aegir programs and the 
 docs/internals/design-review.md	docs/internals	62	Design review and simplicity guard
 docs/internals/lean-verification.md	docs/internals	201	Lean formal verification and proof-carrying Aegir
 docs/internals/lsp.md	docs/internals	38	Internals: `aegir lsp`
-docs/internals/memory.md	docs/internals	135	Internals: memory, heap, and layout (M5 + production safety)
-docs/internals/modules.md	docs/internals	74	Internals: modules, imports, generics, and the standard library
-docs/internals/optimizer.md	docs/internals	399	Aegir optimizer and verified check elision
+docs/internals/memory.md	docs/internals	144	Internals: memory, heap, and layout (M5 + production safety)
+docs/internals/modules.md	docs/internals	99	Internals: modules, imports, generics, and the standard library
+docs/internals/optimizer.md	docs/internals	444	Aegir optimizer and verified check elision
 docs/internals/packages.md	docs/internals	161	Internals: packages, separate compilation, lockfile, vendor, and cache
-docs/internals/pipeline.md	docs/internals	188	Aegir M5 compiler pipeline
+docs/internals/pipeline.md	docs/internals	198	Aegir M5 compiler pipeline
 docs/internals/platforms.md	docs/internals	85	Supported platforms and build prerequisites
 docs/internals/production-plan.md	docs/internals	533	Production readiness plan (post-M5)
 docs/internals/release-process.md	docs/internals	158	Aegir release process (M5)
@@ -309,27 +309,29 @@ docs/internals/selfhosting-guide.md	docs/internals	91	How to add a feature to th
 docs/internals/tools.md	docs/internals	71	M5 tools (`src/tools`)
 docs/internals/trusted-core.md	docs/internals	82	Aegir trusted computing base (TCB) — M5
 docs/internals/unsafe-audit.md	docs/internals	215	Aegir M5 unsafe / FFI / input-boundary audit
-docs/reference/cli.md	docs/reference	505	`aegir` CLI reference (M5)
+docs/reference/cli.md	docs/reference	530	`aegir` CLI reference (M5)
 docs/reference/coverage.md	docs/reference	60	Specification, grammar, diagnostics, and documentation coverage
-docs/reference/errors.md	docs/reference	5210	Aegir M5 error and warning reference
-docs/reference/language.md	docs/reference	771	Aegir M5 language reference
+docs/reference/errors.md	docs/reference	5286	Aegir M5 error and warning reference
+docs/reference/language.md	docs/reference	891	Aegir M5 language reference
 docs/reference/packages.md	docs/reference	36	Packages, manifests, and cache (M5)
 docs/reference/stability.md	docs/reference	103	Stability and compatibility policy
 docs/reference/stdlib/collections/arena.md	docs/reference	185	`collections::arena`
+docs/reference/stdlib/collections/heap.md	docs/reference	158	`collections::heap`
 docs/reference/stdlib/collections/key.md	docs/reference	200	`collections::key`
 docs/reference/stdlib/collections/lockfree.md	docs/reference	196	`collections::lockfree`
 docs/reference/stdlib/collections/map.md	docs/reference	418	`collections::map`
 docs/reference/stdlib/collections/set.md	docs/reference	244	`collections::set`
-docs/reference/stdlib/collections/vec.md	docs/reference	460	`collections::vec`
+docs/reference/stdlib/collections/vec.md	docs/reference	563	`collections::vec`
 docs/reference/stdlib/core.md	docs/reference	135	`core`
-docs/reference/stdlib/index.md	docs/reference	20	Aegir standard library reference
+docs/reference/stdlib/index.md	docs/reference	22	Aegir standard library reference
 docs/reference/stdlib/io.md	docs/reference	103	`io`
-docs/reference/stdlib/math.md	docs/reference	147	`math`
-docs/reference/stdlib/os.md	docs/reference	214	`os`
-docs/reference/stdlib/prelude.md	docs/reference	378	`prelude`
+docs/reference/stdlib/math.md	docs/reference	275	`math`
+docs/reference/stdlib/os.md	docs/reference	247	`os`
+docs/reference/stdlib/prelude.md	docs/reference	470	`prelude`
 docs/reference/stdlib/sync.md	docs/reference	68	`sync`
 docs/reference/stdlib/testing.md	docs/reference	110	`testing`
-docs/reference/stdlib/text/string.md	docs/reference	162	`text::string`
+docs/reference/stdlib/text/string.md	docs/reference	200	`text::string`
+docs/reference/stdlib/text/stringbuf.md	docs/reference	314	`text::stringbuf`
 docs/rfcs/0000-template.md	docs/rfcs	41	NNNN: <Title>
 docs/rfcs/0001-ownership-lifetimes-drop.md	docs/rfcs	296	0001: Ownership, Lifetimes, and `Drop`
 docs/rfcs/0002-slices-pointers-unchecked.md	docs/rfcs	315	0002: Slices, Pointers, and the `unchecked` Boundary
@@ -557,8 +559,8 @@ examples/tour/hello.agr	examples/tour	7	Aegir M0 example: hello world.
 examples/tour/m1_tour.agr	examples/tour	47	
 examples/tour/m3_tour.agr	examples/tour	29	Aegir M3 tour: contracts, runtime checks, and static verification.
 examples/tour/m4_tour.agr	examples/tour	46	test: M4 tour of modules, arrays, for loops, generics, and Option/Result
-grammar/grammar.ebnf	grammar	267	
-grammar/tree-sitter/grammar.js	grammar	307	Tree-sitter grammar for Aegir M4 (agrees with grammar/grammar.ebnf).
+grammar/grammar.ebnf	grammar	286	
+grammar/tree-sitter/grammar.js	grammar	314	Tree-sitter grammar for Aegir M4 (agrees with grammar/grammar.ebnf).
 grammar/tree-sitter/package.json	grammar	17	
 grammar/tree-sitter/queries/folds.scm	grammar	9	
 grammar/tree-sitter/queries/highlights.scm	grammar	57	
@@ -595,40 +597,40 @@ scripts/release-metadata.py	scripts	171	Generate deterministic release SBOM (Cyc
 scripts/release.sh	scripts	184	Release checklist and reproducible source artifact builder.
 scripts/stage0-hash.sh	scripts	39	Deterministic source pin for stage0 (the host C compiler built from src/).
 scripts/verify-release.sh	scripts	228	Verify release artifacts: checksums, SBOM, provenance, optional signature,
-spec/00-overview.md	spec	387	Aegir M5 — Overview
-spec/01-lexical.md	spec	525	Aegir M3 — Lexical Structure
-spec/02-grammar.md	spec	993	Aegir M3 — Grammar
-spec/03-types.md	spec	1900	Aegir M5 — Types and Type Checking
-spec/04-expressions.md	spec	1141	Aegir M2 — Expressions and Evaluation
-spec/05-statements.md	spec	867	Aegir M3 — Statements and Control Flow
-spec/06-declarations.md	spec	871	Aegir M2 — Declarations, Functions, and Entry Point
-spec/07-memory.md	spec	808	Aegir M2 — Ownership, Moves, References, and Memory Model
-spec/08-errors.md	spec	309	Aegir M5 — Errors, Diagnostics, Traps, and Exit Codes
-spec/bootstrap.md	spec	420	Aegir M5 — Bootstrap and Self-Hosting Subset
-spec/budgets.toml	spec	525	Aegir simplicity-guard and compile-time budgets (checked by
+spec/00-overview.md	spec	395	Aegir M5 — Overview
+spec/01-lexical.md	spec	562	Aegir M3 — Lexical Structure
+spec/02-grammar.md	spec	998	Aegir M3 — Grammar
+spec/03-types.md	spec	2067	Aegir M5 — Types and Type Checking
+spec/04-expressions.md	spec	1232	Aegir M2 — Expressions and Evaluation
+spec/05-statements.md	spec	948	Aegir M3 — Statements and Control Flow
+spec/06-declarations.md	spec	936	Aegir M2 — Declarations, Functions, and Entry Point
+spec/07-memory.md	spec	887	Aegir M2 — Ownership, Moves, References, and Memory Model
+spec/08-errors.md	spec	314	Aegir M5 — Errors, Diagnostics, Traps, and Exit Codes
+spec/bootstrap.md	spec	422	Aegir M5 — Bootstrap and Self-Hosting Subset
+spec/budgets.toml	spec	557	Aegir simplicity-guard and compile-time budgets (checked by
 spec/compatibility.md	spec	109	Aegir M5 — Compatibility, Deprecation, and Migration
-spec/concurrency.md	spec	481	Aegir M2 — Concurrency Model
+spec/concurrency.md	spec	497	Aegir M2 — Concurrency Model
 spec/contracts.md	spec	340	Aegir M3 — Contracts, Runtime Checks, and `aegir verify`
 spec/diagnostics.md	spec	328	Aegir M5 — Diagnostic Registry
-spec/features.toml	spec	3098	Aegir M5 feature matrix and conformance-test index.
-spec/ffi.md	spec	218	Aegir M2 — Foreign Function Interface
-spec/modules.md	spec	137	Aegir M5 — Modules and Imports
+spec/features.toml	spec	3162	Aegir M5 feature matrix and conformance-test index.
+spec/ffi.md	spec	219	Aegir M2 — Foreign Function Interface
+spec/modules.md	spec	156	Aegir M5 — Modules and Imports
 spec/packages.md	spec	388	Aegir — Packages, Separate Compilation, and Build Cache
-spec/runtime.md	spec	980	Aegir M5 — Native Backend, Runtime ABI, and IR
-spec/stdlib.md	spec	201	Aegir M5 — Standard Library
+spec/runtime.md	spec	1036	Aegir M5 — Native Backend, Runtime ABI, and IR
+spec/stdlib.md	spec	229	Aegir M5 — Standard Library
 spec/style.md	spec	63	Aegir M5 — Canonical Style and Formatter
-spec/tooling.md	spec	395	Aegir M5 — Tooling Command Contracts
+spec/tooling.md	spec	407	Aegir M5 — Tooling Command Contracts
 spec/unchecked-waivers.toml	spec	18	Approved unchecked-boundary waivers (Phase 1 / M6 safety model).
-spec/version.md	spec	225	Aegir Versions and Compatibility
+spec/version.md	spec	226	Aegir Versions and Compatibility
 src/ast/ast.c	src/ast	74	
-src/ast/ast.h	src/ast	975	
-src/codegen/bc_analysis.c	src/codegen	935	
+src/ast/ast.h	src/ast	1027	
+src/codegen/bc_analysis.c	src/codegen	1064	
 src/codegen/bc_analysis.h	src/codegen	24	
-src/codegen/emit_c.c	src/codegen	4744	
+src/codegen/emit_c.c	src/codegen	5055	
 src/codegen/emit_c.h	src/codegen	41	Optional per-function definition mask for one part of a split program.
-src/codegen/emit_native.c	src/codegen	547	Direct machine-code backend: module setup, the choice of what to emit, and
+src/codegen/emit_native.c	src/codegen	563	Direct machine-code backend: module setup, the choice of what to emit, and
 src/codegen/emit_native.h	src/codegen	39	The concrete target of this host, or NATIVE_TARGET_HOST when the direct
-src/codegen/llvm.c	src/codegen	6865	
+src/codegen/llvm.c	src/codegen	7538	
 src/codegen/llvm.h	src/codegen	30	Optional per-function definition mask for split LTO compilation units.
 src/codegen/native_abi.c	src/codegen	418	slot = c;
 src/codegen/native_abi.h	src/codegen	60	C calling conventions of the direct machine-code backend: SysV AMD64 and
@@ -636,18 +638,18 @@ src/codegen/native_arm64.c	src/codegen	292	Copies and fills up to this many byte
 src/codegen/native_arm64.h	src/codegen	51	AArch64 building blocks of nir_arm64.c: constants, addresses, block copies,
 src/codegen/native_x64.c	src/codegen	1371	
 src/codegen/native_x64.h	src/codegen	209	Deterministic object builder of the direct machine-code backend: section
-src/codegen/nir.c	src/codegen	1439	------------------------------------------------------------------
-src/codegen/nir.h	src/codegen	461	Low-level SSA IR of the direct machine-code backend.
-src/codegen/nir_arm64.c	src/codegen	1286	AArch64 encoder for allocated NIR.
-src/codegen/nir_build.c	src/codegen	2454	Bytecode to NIR: control-flow preparation on whole bytecode blocks, then one
+src/codegen/nir.c	src/codegen	1444	------------------------------------------------------------------
+src/codegen/nir.h	src/codegen	464	Low-level SSA IR of the direct machine-code backend.
+src/codegen/nir_arm64.c	src/codegen	1290	AArch64 encoder for allocated NIR.
+src/codegen/nir_build.c	src/codegen	2468	Bytecode to NIR: control-flow preparation on whole bytecode blocks, then one
 src/codegen/nir_build.h	src/codegen	258	Shared between the parts of the NIR builder:
 src/codegen/nir_emit.c	src/codegen	386	p = q;
 src/codegen/nir_emit.h	src/codegen	81	Machine code for an allocated NirFn. nir_emit.c walks the blocks, orders
-src/codegen/nir_lower.c	src/codegen	1987	Lowering of the bytecode operations. The operand stack is symbolic: popping
+src/codegen/nir_lower.c	src/codegen	2315	Lowering of the bytecode operations. The operand stack is symbolic: popping
 src/codegen/nir_opt.c	src/codegen	1335	Passes over NIR, each linear in the size of the function:
 src/codegen/nir_ra.c	src/codegen	1820	Register allocation: linear scan over SSA live intervals with holes, with
 src/codegen/nir_ssa.c	src/codegen	390	SSA construction after Braun et al., "Simple and Efficient Construction of
-src/codegen/nir_x64.c	src/codegen	1665	x86-64 encoder for allocated NIR. R11, XMM14, and XMM15 are scratch: moves
+src/codegen/nir_x64.c	src/codegen	1669	x86-64 encoder for allocated NIR. R11, XMM14, and XMM15 are scratch: moves
 src/common/arena.c	src/common	151	Chunks grow geometrically from MIN to MAX so that small compilations stay
 src/common/arena.h	src/common	22	All allocations are zero-initialized and suitably aligned (max_align_t).
 src/common/diag.c	src/common	595	
@@ -663,74 +665,76 @@ src/common/source.c	src/common	273
 src/common/source.h	src/common	70	Owns the raw source bytes and the line-start table. If the file begins with
 src/common/util.c	src/common	45	
 src/common/util.h	src/common	45	Checked size arithmetic.
-src/driver/driver.c	src/driver	5789	
+src/driver/driver.c	src/driver	5928	
 src/driver/driver.h	src/driver	6	
-src/driver/frontend.c	src/driver	703	
+src/driver/frontend.c	src/driver	736	
 src/driver/frontend.h	src/driver	92	
-src/ir/analyze.c	src/ir	2444	Bounds for bounded compile-time analysis. Functions larger than these get
+src/ir/analyze.c	src/ir	2907	Bounds for bounded compile-time analysis. Functions larger than these get
 src/ir/analyze.h	src/ir	23	Proof bits produced by the range/flow analysis and required by the
 src/ir/builtins.c	src/ir	471	out_kind = TY_CHAN;
 src/ir/builtins.h	src/ir	38	Every builtin whose operand types depend on a concurrency handle's payload
-src/ir/bytecode.c	src/ir	1150	
-src/ir/bytecode.h	src/ir	380	Encoded module layout (all multi-byte values little-endian):
-src/ir/cfg.c	src/ir	3024	------------------------------------------------------------------
+src/ir/bytecode.c	src/ir	1166	
+src/ir/bytecode.h	src/ir	399	Encoded module layout (all multi-byte values little-endian):
+src/ir/cfg.c	src/ir	3027	------------------------------------------------------------------
 src/ir/cfg.h	src/ir	141	Deterministic CFG/SSA view derived from verified typed bytecode. The view
-src/ir/layout.c	src/ir	518	out = value;
-src/ir/layout.h	src/ir	40	Shared Aegir M2 memory layout (LP64 target: 64-bit pointers and 64-bit
-src/ir/lower.c	src/ir	4141	
+src/ir/layout.c	src/ir	526	out = value;
+src/ir/layout.h	src/ir	44	Shared Aegir M2 memory layout (LP64 target: 64-bit pointers and 64-bit
+src/ir/lower.c	src/ir	4900	
 src/ir/lower.h	src/ir	15	Lower a semantically checked program to typed bytecode. Returns true on
-src/ir/optimize.c	src/ir	4195	
+src/ir/optimize.c	src/ir	4231	
 src/ir/optimize.h	src/ir	60	Check-site accounting for the final bytecode of one function. Elided sites
-src/ir/proof.c	src/ir	708	
+src/ir/proof.c	src/ir	726	
 src/ir/proof.h	src/ir	45	Emit a deterministic, machine-readable JSON certificate for a verified
-src/ir/verify.c	src/ir	2551	
-src/lexer/lexer.c	src/lexer	915	
+src/ir/verify.c	src/ir	2878	
+src/lexer/lexer.c	src/lexer	1139	
 src/lexer/lexer.h	src/lexer	27	Lex the entire source. On success appends a trailing TK_EOF token (offset ==
-src/lexer/token.h	src/lexer	131	
+src/lexer/token.h	src/lexer	133	
 src/main.c	src	5	
-src/parser/parser.c	src/parser	4385	
+src/parser/parser.c	src/parser	4609	
 src/parser/parser.h	src/parser	26	Parse a complete token stream. On success stores an arena-allocated Program
-src/runtime/rt.c	src/runtime	5204	------------------------------------------------------------------
-src/runtime/rt.h	src/runtime	1107	Public runtime ABI (versioned). Generated release programs and the
-src/sema/sema.c	src/sema	21019	
-src/sema/sema.h	src/sema	129	
+src/runtime/rt.c	src/runtime	5437	------------------------------------------------------------------
+src/runtime/rt.h	src/runtime	1179	Public runtime ABI (versioned). Generated release programs and the
+src/sema/sema.c	src/sema	25107	
+src/sema/sema.h	src/sema	137	
 src/tools/doc.c	src/tools	1269	
 src/tools/doc.h	src/tools	7	CLI: aegir doc [check|build] [--check] [--build] [--json]
-src/tools/fmt.c	src/tools	2061	
+src/tools/fmt.c	src/tools	2249	
 src/tools/fmt.h	src/tools	31	Format a lexically valid UTF-8 source buffer to canonical style. Returns
-src/tools/lint.c	src/tools	1786	
+src/tools/lint.c	src/tools	1801	
 src/tools/lint.h	src/tools	40	
-src/tools/lsp.c	src/tools	3972	
+src/tools/lsp.c	src/tools	4100	
 src/tools/lsp.h	src/tools	7	CLI: aegir lsp [--stdio] -- JSON-RPC 2.0 language server over stdio.
 src/tools/pkg.c	src/tools	5314	
 src/tools/pkg.h	src/tools	112	
 src/tools/pkg_archive.c	src/tools	1349	
 src/tools/pkg_archive.h	src/tools	51	Run argv (no shell) with optional cwd/stdin/stdout redirection.
-src/tools/pkg_artifact.c	src/tools	2364	
+src/tools/pkg_artifact.c	src/tools	2386	
 src/tools/pkg_artifact.h	src/tools	99	Content-addressed tree hash of all regular non-symlink files in dir,
 src/tools/pkg_semver.c	src/tools	277	
 src/tools/pkg_semver.h	src/tools	31	Parse MAJOR.MINOR.PATCH[-prerelease]. Rejects leading zeros, overflow, and
-src/tools/testcmd.c	src/tools	1024	
+src/tools/testcmd.c	src/tools	1216	
 src/tools/testcmd.h	src/tools	7	CLI: aegir test [paths...] [-run regex] [--docs] [--json] [--native]
-src/verify/verify.c	src/verify	5712	
+src/verify/verify.c	src/verify	5728	
 src/verify/verify.h	src/verify	97	
-src/vm/vm.c	src/vm	5078	
+src/vm/vm.c	src/vm	5572	
 src/vm/vm.h	src/vm	47	
-stdlib/README.md	stdlib	69	Aegir standard library (`stdlib/`)
+stdlib/README.md	stdlib	73	Aegir standard library (`stdlib/`)
 stdlib/collections/arena.agr	stdlib/collections	244	@module collections::arena
+stdlib/collections/heap.agr	stdlib/collections	254	@module collections::heap
 stdlib/collections/key.agr	stdlib/collections	502	@module collections::key
 stdlib/collections/lockfree.agr	stdlib/collections	335	@module collections::lockfree
 stdlib/collections/map.agr	stdlib/collections	568	@module collections::map
 stdlib/collections/set.agr	stdlib/collections	288	@module collections::set
-stdlib/collections/vec.agr	stdlib/collections	638	@module collections::vec
+stdlib/collections/vec.agr	stdlib/collections	844	@module collections::vec
 stdlib/core/mod.agr	stdlib/core	165	@module core
 stdlib/io/mod.agr	stdlib/io	114	@module io
-stdlib/math/mod.agr	stdlib/math	189	@module math
-stdlib/os/mod.agr	stdlib/os	229	@module os
-stdlib/prelude.agr	stdlib	556	@module prelude
+stdlib/math/mod.agr	stdlib/math	455	@module math
+stdlib/os/mod.agr	stdlib/os	270	@module os
+stdlib/prelude.agr	stdlib	688	@module prelude
 stdlib/sync.agr	stdlib	62	@module sync
 stdlib/testing/mod.agr	stdlib/testing	113	@module testing
-stdlib/text/string.agr	stdlib/text	321	@module text::string
+stdlib/text/string.agr	stdlib/text	379	@module text::string
+stdlib/text/stringbuf.agr	stdlib/text	383	@module text::stringbuf
 tests/agent/run_agent_tests.py	tests/agent	251	Deterministic agent-ergonomics evaluation harness (offline, no LLM calls).
 tests/bootstrap/cases/bad_arg_type.agr	tests/bootstrap	7	bootstrap-expect-error: E0306
 tests/bootstrap/cases/bad_array_type.agr	tests/bootstrap	7	bootstrap-expect-error: E0343
@@ -780,7 +784,7 @@ tests/bootstrap/cases/bad_generic_buf.agr	tests/bootstrap	7	bootstrap-expect-err
 tests/bootstrap/cases/bad_generic_call.agr	tests/bootstrap	7	bootstrap-expect-error: E0342
 tests/bootstrap/cases/bad_generic_drop_aggregate.agr	tests/bootstrap	19	bootstrap-expect-error: E0349
 tests/bootstrap/cases/bad_generic_impl_bound.agr	tests/bootstrap	7	bootstrap-expect-error: E0363
-tests/bootstrap/cases/bad_generic_missing_func_args.agr	tests/bootstrap	8	bootstrap-expect-error: E0342
+tests/bootstrap/cases/bad_generic_missing_func_args.agr	tests/bootstrap	9	bootstrap-host-accepts
 tests/bootstrap/cases/bad_generic_missing_type_args.agr	tests/bootstrap	10	bootstrap-expect-error: E0342
 tests/bootstrap/cases/bad_generic_recursive_cycle.agr	tests/bootstrap	8	bootstrap-expect-error: E0328
 tests/bootstrap/cases/bad_generic_type.agr	tests/bootstrap	8	bootstrap-expect-error: E0342
@@ -885,7 +889,11 @@ tests/conformance/concurrency/chan_basic.agr	tests/conformance	30
 tests/conformance/concurrency/chan_close_worker.agr	tests/conformance	25	
 tests/conformance/concurrency/chan_multiple.agr	tests/conformance	31	
 tests/conformance/concurrency/chan_producer.agr	tests/conformance	22	
+tests/conformance/concurrency/chan_recv_opt.agr	tests/conformance	45	test: value-returning channel receive returns Option without a dummy out local
+tests/conformance/concurrency/chan_recv_opt_struct.agr	tests/conformance	64	test: chan_recv_opt handles struct, generic-struct, and str payload channels
 tests/conformance/concurrency/chan_select.agr	tests/conformance	60	test: channel select deterministic fairness, send arms, and concurrent selects
+tests/conformance/concurrency/chan_spin_stress.agr	tests/conformance	127	test: bounded/unbounded channel hand-off, blocking senders/receivers, FIFO, and close drain
+tests/conformance/concurrency/channels_in_containers.agr	tests/conformance	22	test: channel handles stored in fixed arrays and Vec
 tests/conformance/concurrency/copy_handles.agr	tests/conformance	11	
 tests/conformance/concurrency/detach_basic.agr	tests/conformance	14	
 tests/conformance/concurrency/e0331_discard_thread.agr	tests/conformance	6	
@@ -906,10 +914,12 @@ tests/conformance/concurrency/generic_atomic.agr	tests/conformance	38	test: gene
 tests/conformance/concurrency/generic_mutex.agr	tests/conformance	33	test: generic mutex payload get/swap and locked compound updates
 tests/conformance/concurrency/generic_payloads.agr	tests/conformance	69	test: generic channel/mutex payload handles, moves, and non-blocking probes
 tests/conformance/concurrency/guard_sync.agr	tests/conformance	36	test: RAII mutex guard and move-only guard semantics
+tests/conformance/concurrency/i8_u8_handles.agr	tests/conformance	34	test: i8_u8_handles
 tests/conformance/concurrency/lockfree_nodes.agr	tests/conformance	34	test: stdlib lock-free stack and queue nodes
 tests/conformance/concurrency/lockfree_stress.agr	tests/conformance	90	test: concurrent lock-free stack and queue stress with scoped workers
 tests/conformance/concurrency/mutex_basic.agr	tests/conformance	25	
 tests/conformance/concurrency/raw_pointer_atomics.agr	tests/conformance	36	test: unchecked-gated raw allocation and pointer-level atomic operations
+tests/conformance/concurrency/scope_unnamed_spawn.agr	tests/conformance	13	test: unnamed scoped spawn joins at scope exit
 tests/conformance/concurrency/scoped_threads.agr	tests/conformance	56	test: scoped threads auto-join, borrow outer locals, and join on early return
 tests/conformance/concurrency/select_closed_default.agr	tests/conformance	32	test: select default, closed arm, closed+empty recv readiness, buffered drain
 tests/conformance/concurrency/send_recursive.agr	tests/conformance	24	test: recursive enum is Send and moves into a spawned thread
@@ -990,6 +1000,7 @@ tests/conformance/diagnostics/e0302_duplicate_type.agr	tests/conformance	8	test:
 tests/conformance/diagnostics/e0302_global_const_duplicate.agr	tests/conformance	5	test: e0302_global_const_duplicate
 tests/conformance/diagnostics/e0302_global_duplicate.agr	tests/conformance	5	test: e0302_global_duplicate
 tests/conformance/diagnostics/e0302_prototype_duplicate.agr	tests/conformance	5	test: e0302_prototype_duplicate
+tests/conformance/diagnostics/e0302_public_duplicate_module.agr	tests/conformance	7	
 tests/conformance/diagnostics/e0303_const_unknown_type.agr	tests/conformance	7	test: e0303_const_unknown_type
 tests/conformance/diagnostics/e0303_global_unknown_type.agr	tests/conformance	4	test: e0303_global_unknown_type
 tests/conformance/diagnostics/e0303_unknown_type.agr	tests/conformance	7	test: e0303_unknown_type
@@ -1036,6 +1047,7 @@ tests/conformance/diagnostics/e0314_float_f32_f64.agr	tests/conformance	9	test: 
 tests/conformance/diagnostics/e0314_float_mixed_int.agr	tests/conformance	7	test: e0314_float_mixed_int
 tests/conformance/diagnostics/e0314_float_mod.agr	tests/conformance	7	test: e0314_float_mod
 tests/conformance/diagnostics/e0314_float_unary_bitnot.agr	tests/conformance	8	test: e0314_float_unary_bitnot
+tests/conformance/diagnostics/e0314_i8_u8_mixed.agr	tests/conformance	8	test: e0314_i8_u8_mixed
 tests/conformance/diagnostics/e0314_operator_operands.agr	tests/conformance	7	test: e0314_operator_operands
 tests/conformance/diagnostics/e0314_pointer_arith_rhs.agr	tests/conformance	10	test: pointer arithmetic requires an i64 offset
 tests/conformance/diagnostics/e0314_string_order_bool.agr	tests/conformance	8	test: e0314_string_order_bool
@@ -1048,10 +1060,13 @@ tests/conformance/diagnostics/e0316_slot_builtin_value.agr	tests/conformance	8	t
 tests/conformance/diagnostics/e0317_block_const_range.agr	tests/conformance	7	test: e0317_block_const_range
 tests/conformance/diagnostics/e0317_const_range.agr	tests/conformance	7	test: e0317_const_range
 tests/conformance/diagnostics/e0317_global_range.agr	tests/conformance	4	test: e0317_global_range
+tests/conformance/diagnostics/e0317_i8_neg_range.agr	tests/conformance	6	test: e0317_i8_neg_range
+tests/conformance/diagnostics/e0317_i8_range.agr	tests/conformance	6	test: e0317_i8_range
 tests/conformance/diagnostics/e0317_interpolation_literal.agr	tests/conformance	7	test: e0317_interpolation_literal
 tests/conformance/diagnostics/e0317_literal_out_of_range.agr	tests/conformance	7	test: e0317_literal_out_of_range
 tests/conformance/diagnostics/e0317_match_pattern_range.agr	tests/conformance	11	test: e0317_match_pattern_range
 tests/conformance/diagnostics/e0317_neg_literal_range.agr	tests/conformance	7	test: e0317_neg_literal_range
+tests/conformance/diagnostics/e0317_u8_range.agr	tests/conformance	6	test: e0317_u8_range
 tests/conformance/diagnostics/e0318_unknown_function.agr	tests/conformance	7	test: e0318_unknown_function
 tests/conformance/diagnostics/e0319_block_const_void.agr	tests/conformance	7	test: e0319_block_const_void
 tests/conformance/diagnostics/e0319_const_void.agr	tests/conformance	7	test: e0319_const_void
@@ -1113,25 +1128,27 @@ tests/conformance/diagnostics/e0333_interpolation_contract.agr	tests/conformance
 tests/conformance/diagnostics/e0340_cyclic_import.agr	tests/conformance	7	test: e0340_cyclic_import
 tests/conformance/diagnostics/e0341_module_not_found.agr	tests/conformance	7	test: e0341_module_not_found
 tests/conformance/diagnostics/e0342_generic_args.agr	tests/conformance	8	test: e0342_generic_args
+tests/conformance/diagnostics/e0342_method_explicit_arity.agr	tests/conformance	14	test: explicit generic method type arguments must match the declared count
+tests/conformance/diagnostics/e0342_method_inference.agr	tests/conformance	14	test: uninferrable generic method call reports E0342
 tests/conformance/diagnostics/e0343_array_type.agr	tests/conformance	8	test: e0343_array_type
 tests/conformance/diagnostics/e0343_atomic_payload_str.agr	tests/conformance	6	test: atomic payload must be bool or an integer type
 tests/conformance/diagnostics/e0343_invalid_pointer_target.agr	tests/conformance	7	test: pointer target type must be a Copy scalar
-tests/conformance/diagnostics/e0343_invalid_slice_element.agr	tests/conformance	7	test: slice element type must be a Copy scalar
+tests/conformance/diagnostics/e0343_invalid_slice_element.agr	tests/conformance	6	test: slice element type cannot be Thread or contain references
 tests/conformance/diagnostics/e0343_nested_thread.agr	tests/conformance	11	test: Thread nested inside an aggregate field is rejected
 tests/conformance/diagnostics/e0343_slice_void.agr	tests/conformance	6	test: slice element type cannot be void
 tests/conformance/diagnostics/e0343_slot_get_opt_not_copy.agr	tests/conformance	16	test: an optional slot read copies its value
 tests/conformance/diagnostics/e0343_slot_ref_generic.agr	tests/conformance	13	test: a generic slot cannot be given a reference type
 tests/conformance/diagnostics/e0343_slot_ref_struct.agr	tests/conformance	15	test: a struct holding a reference cannot be stored in a slot
+tests/conformance/diagnostics/e0343_vec_slice_element.agr	tests/conformance	9	test: slice element type cannot transitively contain a reference
 tests/conformance/diagnostics/e0344_index_type.agr	tests/conformance	8	test: e0344_index_type
 tests/conformance/diagnostics/e0344_slice_array_bare.agr	tests/conformance	7	test: fixed array slicing requires an explicit borrow
 tests/conformance/diagnostics/e0344_string_index_assign.agr	tests/conformance	8	test: e0344_string_index_assign
 tests/conformance/diagnostics/e0344_string_index_base.agr	tests/conformance	8	test: e0344_string_index_base
 tests/conformance/diagnostics/e0344_string_index_i32.agr	tests/conformance	8	test: e0344_string_index_i32
 tests/conformance/diagnostics/e0344_string_index_type.agr	tests/conformance	8	test: e0344_string_index_type
+tests/conformance/diagnostics/e0344_vec_slice_bare.agr	tests/conformance	9	test: Vec slicing requires an explicit borrow
 tests/conformance/diagnostics/e0348_try_non_result.agr	tests/conformance	7	test: ? requires a Result operand
-tests/conformance/diagnostics/e0348_try_option_payload.agr	tests/conformance	7	test: Option ? requires matching payload types
 tests/conformance/diagnostics/e0348_try_option_return.agr	tests/conformance	7	test: Option ? requires an Option-returning function
-tests/conformance/diagnostics/e0348_try_return_mismatch.agr	tests/conformance	10	test: ? requires enclosing function returning matching success type
 tests/conformance/diagnostics/e0348_try_void.agr	tests/conformance	9	test: ? rejected in void/non-Result function
 tests/conformance/diagnostics/e0349_drop_duplicate.agr	tests/conformance	12	test: duplicate drop declaration
 tests/conformance/diagnostics/e0349_drop_in_aggregate.agr	tests/conformance	14	test: aggregates that own drop-managed values cannot also hold references
@@ -1186,7 +1203,8 @@ tests/conformance/diagnostics/e0356_match_expr_context.agr	tests/conformance	10	
 tests/conformance/diagnostics/e0357_defer_break.agr	tests/conformance	8	test: e0357_defer_break
 tests/conformance/diagnostics/e0357_defer_continue.agr	tests/conformance	8	test: e0357_defer_continue
 tests/conformance/diagnostics/e0357_defer_misplaced.agr	tests/conformance	6	test: e0357_defer_misplaced
-tests/conformance/diagnostics/e0357_defer_outer_noncopy.agr	tests/conformance	8	test: e0357_defer_outer_noncopy
+tests/conformance/diagnostics/e0357_defer_move_after.agr	tests/conformance	17	test: moving an outer value after a defer references it is E0357
+tests/conformance/diagnostics/e0357_defer_nested_field_move.agr	tests/conformance	13	test: moving an observed nested field after a defer is E0357
 tests/conformance/diagnostics/e0357_defer_return.agr	tests/conformance	7	test: e0357_defer_return
 tests/conformance/diagnostics/e0357_defer_try.agr	tests/conformance	7	test: e0357_defer_try
 tests/conformance/diagnostics/e0357_goto_in_defer.agr	tests/conformance	10	test: e0357_goto_in_defer
@@ -1233,6 +1251,7 @@ tests/conformance/diagnostics/e0362_unknown_bound.agr	tests/conformance	5	test: 
 tests/conformance/diagnostics/e0362_unknown_supertrait.agr	tests/conformance	5	test: e0362_unknown_supertrait
 tests/conformance/diagnostics/e0363_copy_bound.agr	tests/conformance	14	test: a Copy bound rejects a struct
 tests/conformance/diagnostics/e0363_impl_target_bound.agr	tests/conformance	7	test: e0363_impl_target_bound
+tests/conformance/diagnostics/e0363_inferred_method_bound.agr	tests/conformance	20	test: inferred generic method type arguments are checked against bounds
 tests/conformance/diagnostics/e0363_map_get_not_copy.agr	tests/conformance	10	test: copying a value out of a Map needs a Copy type
 tests/conformance/diagnostics/e0363_map_key_without_trait.agr	tests/conformance	12	test: a Map key type must implement MapKey
 tests/conformance/diagnostics/e0363_method_bound.agr	tests/conformance	8	test: e0363_method_bound
@@ -1291,9 +1310,11 @@ tests/conformance/diagnostics/e0371_map_keys.agr	tests/conformance	10	test: the 
 tests/conformance/diagnostics/e0371_map_literal.agr	tests/conformance	9	test: a Map cannot be built field by field
 tests/conformance/diagnostics/e0371_map_values.agr	tests/conformance	10	test: the value buffer of a Map cannot be replaced
 tests/conformance/diagnostics/e0371_private_const.agr	tests/conformance	6	
+tests/conformance/diagnostics/e0371_private_enum.agr	tests/conformance	7	
 tests/conformance/diagnostics/e0371_private_fn.agr	tests/conformance	6	
 tests/conformance/diagnostics/e0371_private_global.agr	tests/conformance	6	
 tests/conformance/diagnostics/e0371_private_trait_bound.agr	tests/conformance	10	
+tests/conformance/diagnostics/e0371_private_trait_impl.agr	tests/conformance	16	
 tests/conformance/diagnostics/e0371_private_type.agr	tests/conformance	7	
 tests/conformance/diagnostics/e0371_set_foreign_drop.agr	tests/conformance	11	test: a sealed struct gets its destructor from its defining module
 tests/conformance/diagnostics/e0371_set_table.agr	tests/conformance	10	test: the key table of a Set cannot be reached
@@ -1316,6 +1337,7 @@ tests/conformance/diagnostics/e0371_vec_second_drop.agr	tests/conformance	11	tes
 tests/conformance/diagnostics/e0372_select_bad_arm.agr	tests/conformance	8	test: select arm action must be a documented channel select action
 tests/conformance/diagnostics/e0372_select_duplicate_default.agr	tests/conformance	9	test: select permits at most one default arm
 tests/conformance/diagnostics/e0372_select_empty.agr	tests/conformance	7	test: select requires at least one arm
+tests/conformance/diagnostics/e0372_select_recv_opt.agr	tests/conformance	9	test: select arms only accept chan_recv with an out-parameter, not chan_recv_opt
 tests/conformance/diagnostics/e0373_atomic_load_release.agr	tests/conformance	7	test: atomic load rejects release ordering
 tests/conformance/diagnostics/e0373_atomic_store_acquire.agr	tests/conformance	7	test: atomic store rejects acquire ordering
 tests/conformance/diagnostics/e0373_atomic_unknown.agr	tests/conformance	7	test: atomic ordering spelling must be a valid string literal name
@@ -1341,6 +1363,7 @@ tests/conformance/diagnostics/e0402_global_ref_target.agr	tests/conformance	8	te
 tests/conformance/diagnostics/e0402_map_insert_while_ref.agr	tests/conformance	16	test: inserting into a Map while a value reference is live
 tests/conformance/diagnostics/e0402_map_key_ref_remove.agr	tests/conformance	13	test: removing from a Map through a reference to its own key
 tests/conformance/diagnostics/e0402_map_remove_while_ref.agr	tests/conformance	16	test: removing from a Map while a value reference is live
+tests/conformance/diagnostics/e0402_match_ref_mut_payload.agr	tests/conformance	11	test: a reference match cannot bind a mutable reference payload
 tests/conformance/diagnostics/e0402_match_value_in_call.agr	tests/conformance	22	test: a match argument cannot change what an earlier argument borrows
 tests/conformance/diagnostics/e0402_mut_borrow_local_conflict.agr	tests/conformance	9	test: e0402_mut_borrow_local_conflict
 tests/conformance/diagnostics/e0402_mut_borrow_twice.agr	tests/conformance	10	test: e0402_mut_borrow_twice
@@ -1378,6 +1401,8 @@ tests/conformance/diagnostics/e0402_vec_ref_stored_outside.agr	tests/conformance
 tests/conformance/diagnostics/e0402_vec_ref_through_field.agr	tests/conformance	12	test: a Vec reached through a stored &mut is protected
 tests/conformance/diagnostics/e0402_vec_ref_through_wrapper.agr	tests/conformance	18	test: a borrow seen through a user function still protects the Vec
 tests/conformance/diagnostics/e0402_vec_shared_reborrow_live.agr	tests/conformance	18	test: a &mut Vec cannot grow while a shared reborrow of it is live
+tests/conformance/diagnostics/e0402_vec_slice_borrow_conflict.agr	tests/conformance	11	test: a vector cannot be mutated while a slice view is live
+tests/conformance/diagnostics/e0402_vec_slice_element_borrow_conflict.agr	tests/conformance	19	test: two mutable element borrows of one slice conflict
 tests/conformance/diagnostics/e0402_vec_two_mut_refs.agr	tests/conformance	16	test: two mutable element references cannot be live together
 tests/conformance/diagnostics/e0402_vec_wildcard_guard_frees.agr	tests/conformance	18	test: a guard runs before later arms read the borrowed payload
 tests/conformance/diagnostics/e0403_assign_shared_borrowed_local.agr	tests/conformance	9	test: e0403_assign_shared_borrowed_local
@@ -1394,35 +1419,43 @@ tests/conformance/diagnostics/e0404_deref_shared_ref.agr	tests/conformance	9	tes
 tests/conformance/diagnostics/e0404_field_borrow_shared.agr	tests/conformance	17	test: a shared reference gives no &mut to a field
 tests/conformance/diagnostics/e0404_field_of_shared_call.agr	tests/conformance	12	test: a shared returned reference gives no &mut to its fields
 tests/conformance/diagnostics/e0404_local_ref_field_assign.agr	tests/conformance	10	test: e0404_local_ref_field_assign
+tests/conformance/diagnostics/e0404_match_ref_payload.agr	tests/conformance	12	test: a non-Copy payload read through a reference match is a shared view and cannot be written
 tests/conformance/diagnostics/e0404_mut_field_through_shared.agr	tests/conformance	23	test: a &mut field cannot be passed as &mut through a shared holder
 tests/conformance/diagnostics/e0404_mutation_through_immutable_ref.agr	tests/conformance	10	test: e0404_mutation_through_immutable_ref
+tests/conformance/diagnostics/e0404_nested_field_shared.agr	tests/conformance	11	test: nested field assignment through a shared reference is E0404
 tests/conformance/diagnostics/e0404_shared_pointer_write.agr	tests/conformance	10	test: cannot write through a shared raw pointer
 tests/conformance/diagnostics/e0404_shared_slice_write.agr	tests/conformance	8	test: cannot write through a shared slice
 tests/conformance/diagnostics/e0404_vec_shared_element.agr	tests/conformance	16	test: an element cannot be changed through a shared reference
+tests/conformance/diagnostics/e0404_vec_slice_element_shared.agr	tests/conformance	16	test: cannot mutably borrow an element of a shared slice
+tests/conformance/diagnostics/e0404_vec_slice_field_write.agr	tests/conformance	15	test: cannot write a field through a shared Vec slice
+tests/conformance/diagnostics/e0404_vec_slice_shared_mut.agr	tests/conformance	12	test: cannot mutably slice through a shared vector reference
 tests/conformance/diagnostics/e0405_block_const_borrow.agr	tests/conformance	8	test: e0405_block_const_borrow
 tests/conformance/diagnostics/e0405_borrow_ref_param.agr	tests/conformance	10	test: e0405_borrow_ref_param
 tests/conformance/diagnostics/e0405_const_borrow.agr	tests/conformance	8	test: e0405_const_borrow
-tests/conformance/diagnostics/e0405_field_of_call_value.agr	tests/conformance	16	test: a field of a returned value cannot be borrowed
+tests/conformance/diagnostics/e0405_field_of_call_value.agr	tests/conformance	14	test: an array field of a returned value cannot be borrowed
 tests/conformance/diagnostics/e0405_field_of_global.agr	tests/conformance	14	test: a field of a global cannot be borrowed
 tests/conformance/diagnostics/e0405_global_borrow.agr	tests/conformance	10	test: e0405_global_borrow
 tests/conformance/diagnostics/e0405_invalid_borrow_target.agr	tests/conformance	9	test: e0405_invalid_borrow_target
 tests/conformance/diagnostics/e0406_cannot_assign_reference.agr	tests/conformance	9	test: e0406_cannot_assign_reference
 tests/conformance/diagnostics/e0406_cannot_assign_reference_local.agr	tests/conformance	10	test: e0406_cannot_assign_reference_local
 tests/conformance/diagnostics/e0406_slice_binding_assign.agr	tests/conformance	7	test: slice bindings cannot be reassigned
-tests/conformance/diagnostics/e0407_match_ref_payload.agr	tests/conformance	14	test: a match through a reference cannot take a payload that is not Copy
+tests/conformance/diagnostics/e0407_match_ref_payload.agr	tests/conformance	14	test: a match through a reference cannot move a non-Copy payload out
 tests/conformance/diagnostics/e0407_move_out_of_borrowed.agr	tests/conformance	10	test: e0407_move_out_of_borrowed
 tests/conformance/diagnostics/e0407_move_out_of_ref_generic.agr	tests/conformance	14	test: without a Copy bound a value cannot be read out of a reference
 tests/conformance/diagnostics/e0407_vec_deref_mut_move.agr	tests/conformance	12	test: a Vec cannot be moved out of a mutable reference
 tests/conformance/diagnostics/e0407_vec_move_out_of_at.agr	tests/conformance	16	test: an element cannot be moved out through a reference
+tests/conformance/diagnostics/e0407_vec_slice_move_enum.agr	tests/conformance	16	test: an enum element cannot move out of a Vec slice view
+tests/conformance/diagnostics/e0407_vec_slice_move_struct.agr	tests/conformance	15	test: a struct element cannot move out of a Vec slice view
 tests/conformance/diagnostics/e0408_conditional_external.agr	tests/conformance	10	test: a conditional assignment does not clear a reference to a local
+tests/conformance/diagnostics/e0408_defer_ref_reassign.agr	tests/conformance	12	test: reassigning an observed reference aggregate after a defer is E0408
 tests/conformance/diagnostics/e0408_field_borrow_outlives.agr	tests/conformance	14	test: a reference to a field of a local cannot be returned
 tests/conformance/diagnostics/e0408_global_ref_local.agr	tests/conformance	7	test: e0408_global_ref_local
 tests/conformance/diagnostics/e0408_loop_carried_field_ref.agr	tests/conformance	14	test: a loop cannot carry a reference to a value it changes
+tests/conformance/diagnostics/e0408_match_ref_payload_escape.agr	tests/conformance	12	test: a payload reference bound by a reference match cannot be returned
 tests/conformance/diagnostics/e0408_reassigned_inner_ref.agr	tests/conformance	17	test: a variable reassigned with an inner reference cannot leave the block
 tests/conformance/diagnostics/e0408_ref_local_call_init.agr	tests/conformance	9	test: e0408_ref_local_call_init
 tests/conformance/diagnostics/e0408_return_borrow_local.agr	tests/conformance	10	test: e0408_return_borrow_local
 tests/conformance/diagnostics/e0408_return_local_ref.agr	tests/conformance	11	test: e0408_return_local_ref
-tests/conformance/diagnostics/e0408_slice_call_init.agr	tests/conformance	10	test: slice local cannot be initialized from a call result
 tests/conformance/diagnostics/e0408_slice_return_local.agr	tests/conformance	7	test: returning a slice of a local fixed array escapes
 tests/conformance/diagnostics/e0408_vec_at_outlives.agr	tests/conformance	13	test: a returned element reference cannot name a local Vec
 tests/conformance/diagnostics/e0408_vec_goto_ref.agr	tests/conformance	18	test: an element reference cannot be kept across a backward goto
@@ -1432,6 +1465,10 @@ tests/conformance/diagnostics/e0408_vec_loop_ref.agr	tests/conformance	20	test: 
 tests/conformance/diagnostics/e0408_vec_loop_ref_struct.agr	tests/conformance	22	test: a cursor declared outside a loop cannot take a reference made inside it
 tests/conformance/diagnostics/e0408_vec_ref_leaves_block.agr	tests/conformance	17	test: an element reference cannot leave the block that owns the Vec
 tests/conformance/diagnostics/e0408_vec_ref_outlives.agr	tests/conformance	16	test: an element reference cannot leave the function that owns the Vec
+tests/conformance/diagnostics/e0408_vec_slice_element_return.agr	tests/conformance	18	test: a reference to a local Vec slice element cannot escape
+tests/conformance/diagnostics/e0408_vec_slice_field_local_return.agr	tests/conformance	20	test: a slice over a field of a local Vec cannot escape
+tests/conformance/diagnostics/e0408_vec_slice_global_return.agr	tests/conformance	13	test: a slice view of a global vector cannot be returned
+tests/conformance/diagnostics/e0408_vec_slice_return_local.agr	tests/conformance	13	test: a Vec slice of a local vector cannot escape
 tests/conformance/diagnostics/e0409_from_wrong_source.agr	tests/conformance	20	test: From impl for an unrelated source type does not convert
 tests/conformance/diagnostics/e0409_missing_conversion.agr	tests/conformance	10	test: ? error type conversion requires a From impl
 tests/conformance/diagnostics/e0410_extern_value.agr	tests/conformance	7	test: extern function cannot be used as a function value
@@ -1481,7 +1518,7 @@ tests/conformance/diagnostics/reference_storage_array_reborrow.agr	tests/conform
 tests/conformance/diagnostics/reference_storage_assign_borrowed.agr	tests/conformance	10	test: reference_storage_assign_borrowed
 tests/conformance/diagnostics/reference_storage_assign_outer.agr	tests/conformance	14	test: reference_storage_assign_outer
 tests/conformance/diagnostics/reference_storage_consume_reuse.agr	tests/conformance	12	test: reference_storage_consume_reuse
-tests/conformance/diagnostics/reference_storage_defer_noncopy.agr	tests/conformance	10	test: reference_storage_defer_noncopy
+tests/conformance/diagnostics/reference_storage_defer_noncopy.agr	tests/conformance	12	test: a local reference stored after a defer into an observed aggregate is E0408
 tests/conformance/diagnostics/reference_storage_drop_ref.agr	tests/conformance	10	test: reference_storage_drop_ref
 tests/conformance/diagnostics/reference_storage_generic_return.agr	tests/conformance	11	test: reference_storage_generic_return
 tests/conformance/diagnostics/reference_storage_match_mut_payload.agr	tests/conformance	13	test: reference_storage_match_mut_payload
@@ -1492,10 +1529,13 @@ tests/conformance/diagnostics/reference_storage_return_local_var.agr	tests/confo
 tests/conformance/diagnostics/reference_storage_shared_mut_field.agr	tests/conformance	11	test: reference_storage_shared_mut_field
 tests/conformance/diagnostics/reference_storage_through_ref.agr	tests/conformance	11	test: reference_storage_through_ref
 tests/conformance/diagnostics/reference_storage_use_after_move.agr	tests/conformance	11	test: reference_storage_use_after_move
+tests/conformance/diagnostics/support/dup_pub_a.agr	tests/conformance	4	Support module for duplicate public declaration tests (not standalone).
+tests/conformance/diagnostics/support/dup_pub_b.agr	tests/conformance	4	Support module for duplicate public declaration tests (not standalone).
 tests/conformance/diagnostics/support/e0371_mod.agr	tests/conformance	33	Support module for E0368 privacy diagnostics (not a standalone test).
 tests/conformance/diagnostics/support/privacy_api.agr	tests/conformance	36	Support module for module privacy/exports tests (not a standalone test).
 tests/conformance/errors/thread_exception_join.agr	tests/conformance	33	test: child thread and async task exceptions propagate deterministically through join and await
 tests/conformance/errors/thread_exception_scope.agr	tests/conformance	21	test: scoped spawned thread exceptions propagate at scope exit to enclosing catch
+tests/conformance/errors/throw_frame_scope.agr	tests/conformance	23	test: exception frame tracking applies only to functions that can throw
 tests/conformance/errors/throw_return_in_try.agr	tests/conformance	17	test: return inside try bypasses catch and runs ensures/drop cleanup
 tests/conformance/errors/throw_skips_ensures.agr	tests/conformance	17	test: ensures clauses are skipped when a function exits by throw
 tests/conformance/errors/throw_try.agr	tests/conformance	83	test: typed throw/try/catch propagation, cleanup order, loops, nesting, and ? interaction
@@ -1510,6 +1550,7 @@ tests/conformance/errors/trap_uncaught_exception_thread.agr	tests/conformance	20
 tests/conformance/errors/try_from_conversion.agr	tests/conformance	94	test: ? error conversion via prelude From[E] trait, custom result-like enums, and generic From impls
 tests/conformance/errors/try_operator.agr	tests/conformance	52	test: Result ? propagation
 tests/conformance/errors/try_option_custom.agr	tests/conformance	52	test: ? propagation on Option[T] and custom result-like enums
+tests/conformance/errors/try_success_mismatch.agr	tests/conformance	48	test: ? lets operand success types differ from the enclosing function's success type
 tests/conformance/ffi/e0330_bad_abi.agr	tests/conformance	3	
 tests/conformance/ffi/e0330_enum_param.agr	tests/conformance	5	test: enum parameters are not part of the C FFI contract
 tests/conformance/ffi/e0330_handle_param.agr	tests/conformance	4	test: concurrency handles are not C-compatible extern parameters
@@ -1555,6 +1596,12 @@ tests/conformance/m5/prototypes_ext.agr	tests/conformance	19	test: generic and c
 tests/conformance/memory/borrows.agr	tests/conformance	64	test: borrows
 tests/conformance/memory/buf_free_idempotent.agr	tests/conformance	25	test: buf_free is idempotent and aliases observe an empty reusable buffer
 tests/conformance/memory/defer_drop_order.agr	tests/conformance	34	test: defer and destructor cleanup execute interleaved in reverse registration order
+tests/conformance/memory/defer_outer_drop_order.agr	tests/conformance	30	test: defer referencing a drop-managed outer value runs before its automatic destructor in LIFO order
+tests/conformance/memory/defer_outer_move.agr	tests/conformance	51	test: moving or replacing a drop-managed outer value in a deferred body clears its drop flag once
+tests/conformance/memory/defer_outer_mutate.agr	tests/conformance	26	test: a deferred body can mutate borrowed non-Copy outer values before their destructors observe them
+tests/conformance/memory/defer_outer_vec.agr	tests/conformance	37	test: defer can borrow and read outer Vec, heap str, and str-owning struct values before automatic destruction
+tests/conformance/memory/defer_path_precision.agr	tests/conformance	18	test: defer observes field paths precisely so moves and mutations of disjoint fields are allowed
+tests/conformance/memory/defer_ref_aggregate.agr	tests/conformance	17	test: defer bodies may reference non-Copy outer aggregates containing references when lifetimes are sound
 tests/conformance/memory/drop_compositional.agr	tests/conformance	147	test: aggregates destroy the drop-managed values they own, own drop first then fields in reverse
 tests/conformance/memory/drop_enum_match.agr	tests/conformance	193	test: enum payload destruction, owned matches, guards, wildcard arms, and `?`
 tests/conformance/memory/drop_generic_decl.agr	tests/conformance	96	test: generic drop declarations run once per instance, before the drops of their fields
@@ -1563,13 +1610,19 @@ tests/conformance/memory/dynamic_array_literals.agr	tests/conformance	36	test: d
 tests/conformance/memory/ensures_before_drop_fallthrough.agr	tests/conformance	24	test: void fallthrough checks ensures before destructors
 tests/conformance/memory/ensures_before_drop_nested_return.agr	tests/conformance	35	test: explicit return from nested block runs failing ensures before destructors
 tests/conformance/memory/ensures_pass_fallthrough_drop.agr	tests/conformance	23	test: passing ensures still runs destructor on void fallthrough
+tests/conformance/memory/field_array_index.agr	tests/conformance	33	test: array fields can be assigned and updated by index, directly, through references, and in globals
 tests/conformance/memory/field_borrows.agr	tests/conformance	77	test: fields can be borrowed through locals, references and calls
 tests/conformance/memory/field_move.agr	tests/conformance	34	test: move-out of non-Copy struct fields and conservative use-after-move
 tests/conformance/memory/loop_drops.agr	tests/conformance	44	test: drops on loop/do exits and labeled jumps
+tests/conformance/memory/loop_move_assign.agr	tests/conformance	16	test: assigning a moved variable back in the same statement inside a loop
 tests/conformance/memory/match_arm_lifts_borrow.agr	tests/conformance	47	test: an arm that binds no reference may change what the scrutinee borrowed
+tests/conformance/memory/match_reference_payloads.agr	tests/conformance	150	test: non-Copy match payloads bind as shared references and are not moved out of the scrutinee
+tests/conformance/memory/match_reference_walk.agr	tests/conformance	97	test: match reads enums through &E and &mut E without consuming them
 tests/conformance/memory/match_through_reference.agr	tests/conformance	30	test: match reads an enum through a reference when no arm takes a payload that is not Copy
 tests/conformance/memory/moves.agr	tests/conformance	44	test: moves
+tests/conformance/memory/nested_field_assignment.agr	tests/conformance	61	test: nested field assignment and compound update work through locals, references, globals, and non-Copy fields
 tests/conformance/memory/owned_slots.agr	tests/conformance	97	test: raw slots hold any type and are destroyed by range
+tests/conformance/memory/path_sensitive_moves.agr	tests/conformance	27	test: path-sensitive move state after a branch that returns
 tests/conformance/memory/recursive_box_free.agr	tests/conformance	69	test: recursive boxed enums and structs are freed automatically across loops, Vec, match, and reassignment
 tests/conformance/memory/recursive_moves.agr	tests/conformance	20	test: recursive aggregate move state and reinitialization
 tests/conformance/memory/ref_locals.agr	tests/conformance	64	test: ref_locals
@@ -1579,16 +1632,41 @@ tests/conformance/memory/reference_storage_move.agr	tests/conformance	73	test: m
 tests/conformance/memory/sealed_user_collection.agr	tests/conformance	42	test: a sealed generic collection from another module
 tests/conformance/memory/shared_reborrow.agr	tests/conformance	142	test: a mutable view passed as a shared parameter is reborrowed for the call
 tests/conformance/memory/shared_view_fields.agr	tests/conformance	65	test: a &mut field can be viewed as shared through a shared holder
+tests/conformance/memory/slice_call_init.agr	tests/conformance	31	test: slice locals may initialize from slice-returning calls with lexical borrows
 tests/conformance/memory/slices_basic.agr	tests/conformance	73	test: slice types, borrowing fixed arrays, slicing, indexing, length, reborrow, and returns
 tests/conformance/memory/str_heap_free.agr	tests/conformance	107	test: heap-allocated strings are freed automatically via atomic refcounting
 tests/conformance/memory/support/counter_stack.agr	tests/conformance	56	Support module: a sealed collection written outside the standard library.
+tests/conformance/memory/temp_borrow_extended.agr	tests/conformance	47	test: parenthesized and match-result non-Copy temporary borrows clean up in reverse creation order
+tests/conformance/memory/temp_borrow_index.agr	tests/conformance	38	test: nested field and index borrows of non-Copy temporaries preserve mutation and cleanup
+tests/conformance/memory/temp_borrow_noncopy.agr	tests/conformance	64	test: non-Copy temporary values can be borrowed across calls with correct drop tracking
+tests/conformance/memory/two_phase_borrows.agr	tests/conformance	33	test: two-phase mutable borrows allow reads and disjoint field borrows in call arguments
 tests/conformance/memory/vec_owned_elements.agr	tests/conformance	229	test: Vec elements of every kind are moved, replaced and destroyed exactly once
+tests/conformance/memory/vec_slice_mut_ref_trap_oob.agr	tests/conformance	24	test: mutably borrowing a slice element past its range traps R0010
+tests/conformance/memory/vec_slice_ref_trap_oob.agr	tests/conformance	21	test: borrowing a slice element past its length traps R0010
+tests/conformance/memory/vec_slice_trap_index_oob.agr	tests/conformance	12	test: indexing a Vec slice past its length traps R0010
+tests/conformance/memory/vec_slice_trap_negative.agr	tests/conformance	11	test: Vec slice range with a negative start traps R0010
+tests/conformance/memory/vec_slice_trap_range_oob.agr	tests/conformance	12	test: Vec slice range past the vector length traps R0010
+tests/conformance/memory/vec_slice_trap_reverse.agr	tests/conformance	12	test: Vec slice range with lo greater than hi traps R0010
+tests/conformance/memory/vec_slice_trap_set_oob.agr	tests/conformance	13	test: writing through a mutable Vec slice past its range traps R0010
+tests/conformance/memory/vec_slices.agr	tests/conformance	138	test: Vec slices cover whole/range views, mutation, loops, generic helpers, and empty vectors
+tests/conformance/memory/vec_slices_bases.agr	tests/conformance	131	test: Vec slice bases cover locals, struct fields (nested), globals, references, and call results
+tests/conformance/memory/vec_slices_drop.agr	tests/conformance	68	test: Vec slices of drop-managed elements never move or drop through a borrowed view
+tests/conformance/memory/vec_slices_enum.agr	tests/conformance	59	test: Vec slices of enums support reference reads, matches, mutation, and assignment
+tests/conformance/memory/vec_slices_nested_collections.agr	tests/conformance	59	test: Vec slices of nested Vecs and fixed-array elements
+tests/conformance/memory/vec_slices_struct.agr	tests/conformance	110	test: Vec slices of structs with Copy field reads, helpers, loops, mutation, and nested fields
 tests/conformance/migration/e0347_defer_identifier.agr	tests/conformance	6	test: identifier named defer now reserved (migration diagnostic)
 tests/conformance/migration/e0347_do_identifier.agr	tests/conformance	7	test: identifier named do now reserved (migration diagnostic)
 tests/conformance/migration/e0347_fn_keyword.agr	tests/conformance	4	test: fn is reserved and identifiers named fn report E0347
 tests/conformance/migration/e0347_goto_identifier.agr	tests/conformance	7	test: e0347_goto_identifier
 tests/conformance/migration/e0347_loop_identifier.agr	tests/conformance	7	test: identifier named loop now reserved (migration diagnostic)
 tests/conformance/migration/e0347_reserved_keyword.agr	tests/conformance	6	test: M3 identifier now reserved (migration diagnostic)
+tests/conformance/modules/private_helpers.agr	tests/conformance	76	test: private declarations are independently scoped per module
+tests/conformance/modules/private_trap_frames.agr	tests/conformance	16	test: colliding private function names keep source names in trap frames
+tests/conformance/modules/support/private_a.agr	tests/conformance	67	Support module for per-module private namespace tests.
+tests/conformance/modules/support/private_b.agr	tests/conformance	67	Support module for per-module private namespace tests.
+tests/conformance/modules/support/private_pub.agr	tests/conformance	8	Support module for per-module private namespace tests.
+tests/conformance/modules/support/trap_a.agr	tests/conformance	7	Support module for private trap-frame name tests (not standalone).
+tests/conformance/modules/support/trap_b.agr	tests/conformance	7	Support module for private trap-frame name tests (not standalone).
 tests/conformance/optimizer/aggregate_copy_mutation.agr	tests/conformance	27	test: optimizer preserves aggregate/array copies after local field/index mutation
 tests/conformance/optimizer/array_field_access.agr	tests/conformance	34	test: fused aggregate/array access preserves bounds checks and values
 tests/conformance/optimizer/bitwise_folding.agr	tests/conformance	20	test: optimizer bitwise and shift constant folding
@@ -1622,6 +1700,9 @@ tests/conformance/optimizer/trap_neg_min_inline.agr	tests/conformance	10	test: o
 tests/conformance/optimizer/trap_null_pointer.agr	tests/conformance	17	test: optimizer preserves null pointer trap R0014
 tests/conformance/optimizer/trap_overflow_branch.agr	tests/conformance	13	test: optimizer does not fold overflowing add after branch refinement and inlining
 tests/conformance/optimizer/trap_slice_bounds.agr	tests/conformance	9	test: optimizer preserves slice bounds trap R0010
+tests/conformance/optimizer/trap_vec_len_oob.agr	tests/conformance	18	test: optimizer preserves Vec dynamic-length bounds trap after check elision
+tests/conformance/optimizer/vec_len_bounds.agr	tests/conformance	47	test: optimizer proves and elides dynamic Vec length bounds in hot loops
+tests/conformance/optimizer/vec_slot_ref.agr	tests/conformance	27	test: optimizer inlines and elides checks around Vec slot-ref accesses
 tests/conformance/runtime/bitwise_shift_literal_trap.agr	tests/conformance	8	test: constant-folded invalid shift preserves R0002 trap
 tests/conformance/runtime/bitwise_shift_negative_trap.agr	tests/conformance	13	test: negative signed shift count traps R0002
 tests/conformance/runtime/bitwise_shift_trap.agr	tests/conformance	13	test: bitwise shift count out of range traps R0002
@@ -1633,6 +1714,8 @@ tests/conformance/runtime/float_division_zero.agr	tests/conformance	15	test: flo
 tests/conformance/runtime/native_backend_features.agr	tests/conformance	76	test: native backend feature smoke: globals, contracts, slices, structs/drop,
 tests/conformance/runtime/print_i64_min.agr	tests/conformance	7	test: print_i64_min
 tests/conformance/runtime/remainder_sign.agr	tests/conformance	16	test: remainder_sign
+tests/conformance/runtime/slot_len_access.agr	tests/conformance	23	test: length-bounded slot load/ref/replace operations preserve slot values
+tests/conformance/runtime/string_over_65535.agr	tests/conformance	16	test: runtime string concatenation and interpolation grow beyond 65535 bytes
 tests/conformance/runtime/trap_alloc.agr	tests/conformance	10	test: allocation failed trap
 tests/conformance/runtime/trap_array_oob.agr	tests/conformance	8	test: array index out of bounds trap
 tests/conformance/runtime/trap_assert.agr	tests/conformance	7	test: assertion failed trap
@@ -1641,12 +1724,15 @@ tests/conformance/runtime/trap_defer_abort.agr	tests/conformance	11	test: a trap
 tests/conformance/runtime/trap_defer_body.agr	tests/conformance	13	test: a trap in a defer body skips remaining deferred actions
 tests/conformance/runtime/trap_div_min_neg_one.agr	tests/conformance	9	test: trap_div_min_neg_one
 tests/conformance/runtime/trap_div_zero.agr	tests/conformance	12	test: trap_div_zero
-tests/conformance/runtime/trap_format_overflow.agr	tests/conformance	8	test: formatted interpolation exceeding 65535 bytes traps R0013
+tests/conformance/runtime/trap_format_overflow.agr	tests/conformance	6	test: formatted interpolation can exceed 65535 bytes
 tests/conformance/runtime/trap_i32_add_overflow.agr	tests/conformance	8	test: trap_i32_add_overflow
 tests/conformance/runtime/trap_i32_mul_overflow.agr	tests/conformance	8	test: trap_i32_mul_overflow
 tests/conformance/runtime/trap_i32_sub_overflow.agr	tests/conformance	8	test: trap_i32_sub_overflow
 tests/conformance/runtime/trap_i64_overflow.agr	tests/conformance	9	test: trap_i64_overflow
-tests/conformance/runtime/trap_interpolation_overflow.agr	tests/conformance	9	test: interpolation result exceeding 65535 bytes traps R0013
+tests/conformance/runtime/trap_i8_mod_overflow.agr	tests/conformance	9	test: trap_i8_mod_overflow
+tests/conformance/runtime/trap_i8_overflow.agr	tests/conformance	9	test: trap_i8_overflow
+tests/conformance/runtime/trap_i8_shift.agr	tests/conformance	9	test: trap_i8_shift
+tests/conformance/runtime/trap_interpolation_overflow.agr	tests/conformance	12	test: interpolation can exceed 65535 bytes
 tests/conformance/runtime/trap_map_value_oob.agr	tests/conformance	10	test: map_value_ref past the end traps
 tests/conformance/runtime/trap_mod_min_neg_one.agr	tests/conformance	9	test: trap_mod_min_neg_one
 tests/conformance/runtime/trap_mod_zero.agr	tests/conformance	11	test: trap_mod_zero
@@ -1660,12 +1746,16 @@ tests/conformance/runtime/trap_set_remove_at_oob.agr	tests/conformance	9	test: s
 tests/conformance/runtime/trap_slice_index_oob.agr	tests/conformance	8	test: slice index out of bounds traps R0010
 tests/conformance/runtime/trap_slice_negative.agr	tests/conformance	8	test: negative slice index traps R0010
 tests/conformance/runtime/trap_slice_range_oob.agr	tests/conformance	8	test: slice range out of bounds traps R0010
+tests/conformance/runtime/trap_slot_len_negative.agr	tests/conformance	11	test: slot_load_len with a negative length traps R0010
+tests/conformance/runtime/trap_slot_len_oob.agr	tests/conformance	12	test: slot_load_len past its explicit length traps R0010
 tests/conformance/runtime/trap_span_match.agr	tests/conformance	19	test: trap_span_match
 tests/conformance/runtime/trap_span_nested.agr	tests/conformance	16	test: trap_span_nested
 tests/conformance/runtime/trap_string_index_empty.agr	tests/conformance	7	test: empty string index trap
 tests/conformance/runtime/trap_string_index_negative.agr	tests/conformance	7	test: string index negative trap
 tests/conformance/runtime/trap_string_index_oob.agr	tests/conformance	7	test: string index out of bounds trap (index == length)
 tests/conformance/runtime/trap_string_oob.agr	tests/conformance	7	test: string index out of bounds trap
+tests/conformance/runtime/trap_temp_borrow_index_oob.agr	tests/conformance	19	test: temp borrow index out of bounds traps without running earlier temp destructors
+tests/conformance/runtime/trap_vec_at_copy_oob.agr	tests/conformance	12	test: vec_at_copy traps R0010 past the end
 tests/conformance/runtime/trap_vec_at_mut_negative.agr	tests/conformance	10	test: vec_at_mut with a negative index traps
 tests/conformance/runtime/trap_vec_at_oob.agr	tests/conformance	10	test: vec_at past the end traps
 tests/conformance/runtime/trap_vec_insert_oob.agr	tests/conformance	9	test: vec_insert past the end traps
@@ -1680,6 +1770,8 @@ tests/conformance/semantics/associated_types_supertraits.agr	tests/conformance	2
 tests/conformance/semantics/bitwise.agr	tests/conformance	94	test: bitwise and shift operators
 tests/conformance/semantics/bitwise_compound_assignment.agr	tests/conformance	61	test: bitwise and shift compound assignment
 tests/conformance/semantics/compound_assignment.agr	tests/conformance	87	test: compound assignment
+tests/conformance/semantics/const_float.agr	tests/conformance	56	test: floating-point constants fold and evaluate across float types
+tests/conformance/semantics/copy_struct.agr	tests/conformance	22	test: @copy plain-data structs copy instead of moving
 tests/conformance/semantics/defer_control_flow.agr	tests/conformance	43	test: defer across return, break, continue, ?, nested scopes, and loop iterations
 tests/conformance/semantics/defer_nested_inner_loop.agr	tests/conformance	27	test: nested defer bodies and loops inside deferred bodies
 tests/conformance/semantics/division_remainder.agr	tests/conformance	30	test: division_remainder
@@ -1691,6 +1783,9 @@ tests/conformance/semantics/float_aggregates.agr	tests/conformance	51	test: floa
 tests/conformance/semantics/float_arithmetic.agr	tests/conformance	103	test: IEEE f32/f64 arithmetic, NaN, signed zero, infinity, and comparisons
 tests/conformance/semantics/float_casts.agr	tests/conformance	100	test: explicit casts between bool/integers/floats with IEEE and saturating rules
 tests/conformance/semantics/float_compound_assignment.agr	tests/conformance	49	test: float compound assignment on locals, fields, arrays, and references
+tests/conformance/semantics/generic_annotation_inference.agr	tests/conformance	95	test: generic local annotations and method calls infer omitted type arguments
+tests/conformance/semantics/generic_inference.agr	tests/conformance	46	test: enum constructors and generic calls infer omitted type arguments
+tests/conformance/semantics/generic_method_inference.agr	tests/conformance	108	test: generic method calls infer omitted type arguments; local annotations infer from initializers
 tests/conformance/semantics/generic_traits.agr	tests/conformance	79	test: generic traits, trait arguments, generic supertraits, generic impl dispatch, multiple trait args
 tests/conformance/semantics/goto_basic.agr	tests/conformance	34	test: goto forward/backward and general statement labels
 tests/conformance/semantics/goto_cleanup.agr	tests/conformance	41	test: goto runs defer/drop cleanup for exited scopes and preserves late binding
@@ -1701,6 +1796,7 @@ tests/conformance/semantics/higher_kinded_trait_params.agr	tests/conformance	29	
 tests/conformance/semantics/inherent_methods.agr	tests/conformance	54	test: inherent impls/methods, generic inherent impls, precedence vs trait methods, scalar/ref targets, multiple impl ...
 tests/conformance/semantics/initializer_scope.agr	tests/conformance	26	test: initializer_scope
 tests/conformance/semantics/labeled_break_continue.agr	tests/conformance	90	test: labeled break and continue for while/for/loop/do
+tests/conformance/semantics/loop_guaranteed_return.agr	tests/conformance	12	test: loop_guaranteed_return
 tests/conformance/semantics/match_expressions.agr	tests/conformance	176	test: match_expressions
 tests/conformance/semantics/match_patterns.agr	tests/conformance	138	test: match_patterns
 tests/conformance/semantics/param_mutable.agr	tests/conformance	26	test: param_mutable
@@ -1713,6 +1809,7 @@ tests/conformance/semantics/string_interpolation.agr	tests/conformance	67	test: 
 tests/conformance/semantics/string_interpolation_escapes.agr	tests/conformance	20	test: string interpolation literal escapes and brace escaping
 tests/conformance/semantics/string_interpolation_eval_order.agr	tests/conformance	18	test: string interpolation evaluation order and count
 tests/conformance/semantics/string_ordering.agr	tests/conformance	29	test: string ordering comparisons (bytewise lexicographic, unsigned bytes)
+tests/conformance/semantics/temp_borrow.agr	tests/conformance	14	test: temporary value borrow for Copy expressions
 tests/conformance/semantics/trait_generic_bounds.agr	tests/conformance	107	test: generic bounds, generic impls, generic methods, Option[Self], nested monomorphization
 tests/conformance/semantics/trait_move_dispatch.agr	tests/conformance	33	test: trait method receiver moves, no hidden dispatch, non-overlapping impls
 tests/conformance/semantics/traits_basic.agr	tests/conformance	82	test: static traits, impls, supertraits, methods on scalars/structs/arrays/refs
@@ -1726,11 +1823,20 @@ tests/conformance/stdlib/io_testing.agr	tests/conformance	15	test: stdlib io and
 tests/conformance/stdlib/lru_cache.agr	tests/conformance	174	test: an LRU cache whose values are destroyed on eviction
 tests/conformance/stdlib/map_owned_values.agr	tests/conformance	250	test: Map and Set with owned keys and values, struct keys, floats and collisions
 tests/conformance/stdlib/map_set.agr	tests/conformance	22	test: stdlib collections::map and set
+tests/conformance/stdlib/math_f64.agr	tests/conformance	16	test: floating point math functions
+tests/conformance/stdlib/option_ref_helpers.agr	tests/conformance	24	test: borrowed Option/Result inspection helpers
 tests/conformance/stdlib/order_book.agr	tests/conformance	307	test: an order book over nested collections of structs
 tests/conformance/stdlib/os_channels.agr	tests/conformance	16	test: stdlib os channel wrappers
+tests/conformance/stdlib/os_exit.agr	tests/conformance	11	test: os_exit terminates with the requested status after flushing output
+tests/conformance/stdlib/os_list_dir.agr	tests/conformance	32	test: directory listing yields newline-separated entry names
+tests/conformance/stdlib/string_buf.agr	tests/conformance	43	test: text::string StringBuf builder and long result
+tests/conformance/stdlib/string_bytes.agr	tests/conformance	65	test: text::string bytes to text helpers
 tests/conformance/stdlib/string_math.agr	tests/conformance	22	test: stdlib text::string and math
 tests/conformance/stdlib/vec.agr	tests/conformance	22	test: stdlib collections::vec
+tests/conformance/stdlib/vec_fast_access.agr	tests/conformance	18	test: Vec fast read helpers preserve None/fallback and trapping bounds
+tests/conformance/stdlib/vec_sort_heap.agr	tests/conformance	34	test: vec sorting, binary search, and BinaryHeap ordering
 tests/conformance/syntax/arguments.agr	tests/conformance	22	test: arguments
+tests/conformance/syntax/array_repeat_trailing.agr	tests/conformance	12	test: array repeat literal and trailing commas
 tests/conformance/syntax/bitwise_precedence_borrow.agr	tests/conformance	38	test: bitwise precedence, borrow, and logical disambiguation
 tests/conformance/syntax/blocks.agr	tests/conformance	24	test: blocks
 tests/conformance/syntax/bom.agr	tests/conformance	3	
@@ -1745,12 +1851,14 @@ tests/conformance/syntax/float_literals.agr	tests/conformance	34	test: floating-
 tests/conformance/syntax/forward_call.agr	tests/conformance	18	test: forward_call
 tests/conformance/syntax/functions.agr	tests/conformance	53	test: functions
 tests/conformance/syntax/hello.agr	tests/conformance	7	test: hello
+tests/conformance/syntax/hex_literals.agr	tests/conformance	17	test: hexadecimal integer literals and \xNN string escapes
 tests/conformance/syntax/identifiers.agr	tests/conformance	17	test: identifiers
 tests/conformance/syntax/if_else.agr	tests/conformance	31	test: if_else
 tests/conformance/syntax/keywords.agr	tests/conformance	45	test: keywords
 tests/conformance/syntax/local_decl.agr	tests/conformance	16	test: local_decl
 tests/conformance/syntax/loop_stmt.agr	tests/conformance	29	test: loop statement
 tests/conformance/syntax/main_exit_code.agr	tests/conformance	7	test: main_exit_code
+tests/conformance/syntax/match_ranges_alts.agr	tests/conformance	26	test: match integer ranges, alternatives, and named constants
 tests/conformance/syntax/mutual_recursion.agr	tests/conformance	27	test: mutual_recursion
 tests/conformance/syntax/newlines.agr	tests/conformance	21	test: newlines
 tests/conformance/syntax/operators.agr	tests/conformance	35	test: operators
@@ -1759,6 +1867,8 @@ tests/conformance/syntax/params_max.agr	tests/conformance	11	test: params_max
 tests/conformance/syntax/recursion.agr	tests/conformance	24	test: recursion
 tests/conformance/syntax/return_void.agr	tests/conformance	24	test: return_void
 tests/conformance/syntax/string_escape_cr.agr	tests/conformance	21	test: carriage return escape in ordinary and interpolated literals
+tests/conformance/syntax/string_forms.agr	tests/conformance	25	test: multi-line and raw string literals
+tests/conformance/syntax/test_attribute.agr	tests/conformance	12	test: @test attribute on void functions
 tests/conformance/syntax/void_early_return.agr	tests/conformance	28	test: void_early_return
 tests/conformance/syntax/while.agr	tests/conformance	29	test: while
 tests/conformance/types/aggregate_dag.agr	tests/conformance	40	test: shared acyclic aggregate DAG is accepted
@@ -1770,6 +1880,7 @@ tests/conformance/types/enums_match.agr	tests/conformance	83	test: enums_match
 tests/conformance/types/equality.agr	tests/conformance	24	test: equality
 tests/conformance/types/float_literals.agr	tests/conformance	40	test: floating-point literal rounding, subnormals, bounds, and negative zero
 tests/conformance/types/generic_beside_recursive.agr	tests/conformance	18	test: a generic struct holding its own type parameter is not mistaken for a cycle inside a recursive type
+tests/conformance/types/i8_u8.agr	tests/conformance	127	test: i8_u8_types
 tests/conformance/types/int_literals.agr	tests/conformance	22	test: int_literals
 tests/conformance/types/integer_types.agr	tests/conformance	16	test: integer_types
 tests/conformance/types/literal_bounds.agr	tests/conformance	28	test: literal_bounds
@@ -1819,30 +1930,30 @@ tests/fuzz/fuzz_parser.c	tests/fuzz	42
 tests/fuzz/fuzz_pkg_manifest.c	tests/fuzz	36	
 tests/fuzz/fuzz_typecheck.c	tests/fuzz	44	
 tests/fuzz/fuzz_verify_ir.c	tests/fuzz	35	
-tests/golden/c/aggregate_array_access.c	tests/golden	254	Generated by Aegir M3 C backend. Do not edit.
-tests/golden/c/arithmetic_o0.c	tests/golden	284	Generated by Aegir M3 C backend. Do not edit.
-tests/golden/c/hello.c	tests/golden	200	Generated by Aegir M3 C backend. Do not edit.
-tests/golden/c/optimizer_checks.c	tests/golden	227	Generated by Aegir M3 C backend. Do not edit.
-tests/golden/c/optimizer_checks_noelide.c	tests/golden	234	Generated by Aegir M3 C backend. Do not edit.
-tests/golden/c/optimizer_checks_o0.c	tests/golden	271	Generated by Aegir M3 C backend. Do not edit.
-tests/golden/cfg/cfg_ssa_o0.cfg	tests/golden	119	
-tests/golden/cfg/cfg_ssa_o2.cfg	tests/golden	135	
+tests/golden/c/aggregate_array_access.c	tests/golden	292	Generated by Aegir M3 C backend. Do not edit.
+tests/golden/c/arithmetic_o0.c	tests/golden	334	Generated by Aegir M3 C backend. Do not edit.
+tests/golden/c/hello.c	tests/golden	238	Generated by Aegir M3 C backend. Do not edit.
+tests/golden/c/optimizer_checks.c	tests/golden	265	Generated by Aegir M3 C backend. Do not edit.
+tests/golden/c/optimizer_checks_noelide.c	tests/golden	272	Generated by Aegir M3 C backend. Do not edit.
+tests/golden/c/optimizer_checks_o0.c	tests/golden	321	Generated by Aegir M3 C backend. Do not edit.
+tests/golden/cfg/cfg_ssa_o0.cfg	tests/golden	131	
+tests/golden/cfg/cfg_ssa_o2.cfg	tests/golden	147	
 tests/golden/check-goldens.sh	tests/golden	46	Verify deterministic IR/C golden snapshots.
-tests/golden/cli_help.txt	tests/golden	55	
+tests/golden/cli_help.txt	tests/golden	56	
 tests/golden/inputs/aggregate_array_access.agr	tests/golden	20	
 tests/golden/inputs/cfg_ssa.agr	tests/golden	29	
 tests/golden/inputs/optimizer_checks.agr	tests/golden	12	
-tests/golden/ir/aggregate_array_access.ir	tests/golden	148	
-tests/golden/ir/arithmetic_o0.ir	tests/golden	103	
-tests/golden/ir/hello.ir	tests/golden	73	
-tests/golden/ir/optimizer_checks.ir	tests/golden	110	
-tests/golden/ir/optimizer_checks_noelide.ir	tests/golden	110	
-tests/golden/ir/optimizer_checks_o0.ir	tests/golden	103	
-tests/golden/llvm/hello.ll	tests/golden	1070	
-tests/golden/llvm/optimizer_checks.ll	tests/golden	1245	
+tests/golden/ir/aggregate_array_access.ir	tests/golden	162	
+tests/golden/ir/arithmetic_o0.ir	tests/golden	117	
+tests/golden/ir/hello.ir	tests/golden	87	
+tests/golden/ir/optimizer_checks.ir	tests/golden	124	
+tests/golden/ir/optimizer_checks_noelide.ir	tests/golden	124	
+tests/golden/ir/optimizer_checks_o0.ir	tests/golden	117	
+tests/golden/llvm/hello.ll	tests/golden	1211	
+tests/golden/llvm/optimizer_checks.ll	tests/golden	1386	
 tests/golden/update-goldens.sh	tests/golden	26	Regenerate deterministic IR/C golden snapshots. Usage: update-goldens.sh [aegir]
 tests/lsp/run-lsp-tests.sh	tests/lsp	9	
-tests/lsp/run_lsp_tests.py	tests/lsp	1743	LSP JSON-RPC transcript, UTF-16, diagnostics parity, and robustness tests.
+tests/lsp/run_lsp_tests.py	tests/lsp	1799	LSP JSON-RPC transcript, UTF-16, diagnostics parity, and robustness tests.
 tests/mutation/run-mutation-tests.sh	tests/mutation	15	Run the deterministic conformance/negative mutation harness.
 tests/mutation/run_mutation_tests.py	tests/mutation	555	Deterministic mutation harness for the conformance/negative corpus.
 tests/mutation/test_harness.py	tests/mutation	243	Tests for the deterministic mutation harness itself.
@@ -1864,7 +1975,7 @@ tests/security/run_security_tests.py	tests/security	359	Adversarial/security reg
 tests/stdlib/stdlib_test.agr	tests/stdlib	61	
 tests/tools/check_bench_corpus.py	tests/tools	112	Validate the committed benchmark corpus files, outputs, and budgets.
 tests/tools/check_corpus.py	tests/tools	189	Validate tree-sitter grammar/queries/corpus and editor configs.
-tests/tools/run_c_units_tests.py	tests/tools	184	Tests for programs compiled as several C units: same behaviour as one unit,
+tests/tools/run_c_units_tests.py	tests/tools	223	Tests for programs compiled as several C units: same behaviour as one unit,
 tests/tools/run_fix_tests.sh	tests/tools	123	aegir fix / deprecation codemod tests: deterministic rules, --check dry-run,
 tests/tools/run_native_backend_tests.sh	tests/tools	294	Direct machine-code native backend tests: conformance, determinism, no-CC
 tests/tools/run_native_cache_tests.py	tests/tools	609	Single-file native object cache tests: hit/miss, invalidation, corruption,
@@ -1872,8 +1983,8 @@ tests/tools/run_pkg_cache_tests.py	tests/tools	401	Package manager, manifest/loc
 tests/tools/run_pkg_lto_tests.py	tests/tools	315	Cross-package/module LTO tests: multi-unit package builds, deterministic
 tests/tools/run_pkg_phase3_tests.py	tests/tools	1003	Phase 3 package artifacts, parallel/incremental builds, monomorphization
 tests/tools/run_pkg_registry_tests.py	tests/tools	504	Hosted registry protocol tests: strict index metadata, cache integrity,
-tests/tools/run_tool_tests.sh	tests/tools	1793	Tool/CLI contract tests: CLI flags/help/JSON/colors, fmt, lint, doc, test
-tests/unit/test_core.c	tests/unit	4671	
+tests/tools/run_tool_tests.sh	tests/tools	1948	Tool/CLI contract tests: CLI flags/help/JSON/colors, fmt, lint, doc, test
+tests/unit/test_core.c	tests/unit	4695	
 tests/unit/test_verify.c	tests/unit	537	
 tests/verify/run-verify-tests.sh	tests/verify	8	Run aegir verify contract annotation, soundness, solver, cache, and CLI tests.
 tests/verify/run_verify_tests.py	tests/verify	382	Verify-gate tests: contract annotations, soundness mutations, cache,
@@ -1883,9 +1994,9 @@ tools/bench/run_realworld.py	tools	338	Build, verify and measure the programs in
 tools/bench/shapes.py	tools	441	Deterministic generated programs in many shapes for compile-time scaling.
 tools/complexity-report.py	tools	131	Deterministic language/tooling complexity inventory (M5).
 tools/deprecations.py	tools	52	List documented deprecations from stdlib @deprecated doc markers (deterministic).
-tools/docs/check_stdlib_dag.py	tools	104	Check the Aegir stdlib module dependency DAG and doc coverage.
+tools/docs/check_stdlib_dag.py	tools	106	Check the Aegir stdlib module dependency DAG and doc coverage.
 tools/index/build_index.py	tools	603	Build or check the prebuilt file/symbol index for the Aegir repository.
-tools/reference/refinterp.py	tools	15672	Reference interpreter for Aegir M5 (spec version 0.6.0-m5).
+tools/reference/refinterp.py	tools	18636	Reference interpreter for Aegir M5 (spec version 0.6.0-m5).
 tools/spec-check/check_spec.py	tools	382	Aegir M3 spec/feature/grammar/diagnostic/version coverage and simplicity gate.
 verification/lean/Aegir.lean	verification	11	
 verification/lean/Aegir/Audit.lean	verification	43	

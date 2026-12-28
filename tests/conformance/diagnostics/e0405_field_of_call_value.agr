@@ -1,16 +1,14 @@
-// test: a field of a returned value cannot be borrowed
+// test: an array field of a returned value cannot be borrowed
 // expect-error: E0405
-// expect-error-span: 14:19-14:20
+// expect-error-span: 12:10-12:11
 struct Item {
-    i64 n;
+    i64[2] a;
 }
 Item made() {
-    return Item { n: 1 };
+    return Item { a: [1, 2] };
 }
-i64 get(&i64 p) {
-    return *p;
-}
+void take(&[i64] s) { }
 i32 main() {
-    print_i64(get(&made().n));
+    take(&made().a);
     return 0;
 }

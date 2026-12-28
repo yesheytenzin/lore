@@ -1,0 +1,21 @@
+// test: borrowing a slice element past its length traps R0010
+// expect-exit: 101
+// expect-stderr: runtime error[R0010]: array index out of bounds
+import collections::vec;
+
+struct Point {
+    i32 x;
+}
+
+&Point slice_at[T](&[T] s, i64 i) {
+    return &s[i];
+}
+
+i32 main() {
+    Vec[Point] v = vec_new[Point]();
+    vec_push[Point](&mut v, Point { x: 1 });
+    &[Point] s = &v[..];
+    print_i32(slice_at[Point](s, 1).x);
+    print_nl();
+    return 0;
+}

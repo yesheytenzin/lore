@@ -81,4 +81,12 @@ BI_THREAD_ALLOC_RESET	builtin	src/sema/sema.h	91
 BI_THREAD_ALLOC_ACTIVE	builtin	src/sema/sema.h	92	
 BI_THREAD_ALLOC_COUNT	builtin	src/sema/sema.h	93	
 BI_THREAD_ALLOC_BYTES	builtin	src/sema/sema.h	94	
-BI_COUNT	builtin	src/sema/sema.h	95	
+BI_FS_LIST_DIR	builtin	src/sema/sema.h	95	
+BI_EXIT	builtin	src/sema/sema.h	96	
+BI_CHAN_RECV_OPT	builtin	src/sema/sema.h	97	
+BI_CHAN_TRY_RECV_OPT	builtin	src/sema/sema.h	98	
+BI_PRINT_I8	builtin	src/sema/sema.h	99	
+BI_PRINT_U8	builtin	src/sema/sema.h	100	
+BI_SLOT_LOAD_LEN	builtin	src/sema/sema.h	101	
+BI_SLOT_REPLACE_LEN	builtin	src/sema/sema.h	102	
+BI_COUNT	builtin	src/sema/sema.h	103	

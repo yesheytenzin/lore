@@ -1,0 +1,32 @@
+// test: directory listing yields newline-separated entry names
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+import os;
+import text::string;
+
+i32 main() {
+    Option[str] names = os_list_dir("tests");
+    match (names) {
+        Option::Some(s) => {
+            print_bool(str_contains(s, "conformance")); print_nl();
+            print_bool(str_contains(s, "tools")); print_nl();
+        }
+        Option::None => {
+            print_bool(false); print_nl();
+            print_bool(false); print_nl();
+        }
+    }
+    Option[str] missing = os_list_dir("/definitely/not/a/real/aegir/path");
+    print_bool(option_is_none_ref[str](&missing)); print_nl();
+    print_bool(is_none_ok(missing)); print_nl();
+    return 0;
+}
+
+bool is_none_ok(Option[str] v) {
+    match (v) {
+        Option::Some(_s) => { return false; }
+        Option::None => { return true; }
+    }
+}

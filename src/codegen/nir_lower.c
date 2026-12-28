@@ -56,12 +56,63 @@ static NirMem slot_checked(NirB *b, NVal buf, NVal index, TypeId ty) {
     return slot_place(b, buf, index, ty);
 }
 
+/* Length-aware slot check: the caller's length is an upper bound and must
+ * not exceed the buffer capacity (checked by unchecked-contract tests); a
+ * negative or zero length rejects every index, and a negative index is
+ * rejected by the unsigned compare against the length. */
+static NirMem slot_len_place(NirB *b, NVal buf, NVal index, NVal len,
+                             TypeId ty, bool checked) {
+    nb_chk(b, XCC_JE, 8u, buf, 0, 0, (uint32_t)RT_TRAP_R0000);
+    if (checked) {
+        nb_chk(b, XCC_JLE, 8u, len, 0, 0, (uint32_t)RT_TRAP_R0010);
+        nb_chk(b, XCC_JAE, 8u, index, len, 0, (uint32_t)RT_TRAP_R0010);
+    }
+    return slot_place(b, buf, index, ty);
+}
+
 static void lower_slot_load(NirB *b, const BcInstr *ins) {
     TypeId ty = (TypeId)ins->operand;
     NVal index = pop1(b);
     NVal buf = pop1(b);
     NirMem m = slot_checked(b, buf, index, ty);
     nb_push(b, nb_load_val(b, &m, ty));
+}
+
+static void lower_slot_load_len(NirB *b, const BcInstr *ins) {
+    TypeId ty = (TypeId)ins->operand;
+    NVal len = pop1(b);
+    NVal index = pop1(b);
+    NVal buf = pop1(b);
+    bool checked = ins->op == (uint8_t)BC_SLOT_LOAD_LEN;
+    NirMem m = slot_len_place(b, buf, index, len, ty, checked);
+    nb_push(b, nb_load_val(b, &m, ty));
+}
+
+static void lower_slot_ref_len(NirB *b, const BcInstr *ins) {
+    TypeId ty = (TypeId)ins->operand;
+    NVal len = pop1(b);
+    NVal index = pop1(b);
+    NVal buf = pop1(b);
+    bool checked = ins->op == (uint8_t)BC_SLOT_REF_LEN;
+    NirMem m = slot_len_place(b, buf, index, len, ty, checked);
+    NirVal r = nb_scalar(bc_ref_type(b->mod, ty, (ins->imm & 1u) != 0u),
+                         nb_address(b, &m));
+    r.pointee = ty;
+    nb_push(b, r);
+}
+
+static void lower_slot_replace_len(NirB *b, const BcInstr *ins) {
+    TypeId ty = (TypeId)ins->operand;
+    NirVal v = nb_pop(b);
+    NVal len = pop1(b);
+    NVal index = pop1(b);
+    NVal buf = pop1(b);
+    bool checked = ins->op == (uint8_t)BC_SLOT_REPLACE_LEN;
+    NirMem m = slot_len_place(b, buf, index, len, ty, checked);
+    NirVal old = nb_load_val(b, &m, ty);
+    nb_clobber_refs(b);
+    nb_store_val(b, &m, &v);
+    nb_push(b, old);
 }
 
 static void lower_slot_store(NirB *b, const BcInstr *ins) {
@@ -199,13 +250,73 @@ static void lower_field_ref(NirB *b, const BcInstr *ins) {
     nb_push(b, r);
 }
 
+/* Address of a payload of the enum value a local slot holds. */
+static void lower_enum_payload_ref(NirB *b, const BcInstr *ins) {
+    TypeId et;
+    TypeId pty = TID_VOID;
+    uint32_t variant = (uint32_t)(ins->imm & UINT32_MAX);
+    uint32_t field = (uint32_t)(ins->imm >> 32);
+    uint32_t off;
+    NirMem m;
+    NirVal r;
+    if (ins->operand >= b->fn->local_count) {
+        fail(b, "invalid enum payload reference");
+        return;
+    }
+    et = b->fn->local_types[ins->operand];
+    off = nb_payload_offset(b, et, variant, field, &pty);
+    m = b->s->locals[ins->operand].at;
+    if (layout_type_is_recursive(b->mod, et)) {
+        NVal box = nb_load(b, &m, NT_I64, 8u, 0);
+        m = nb_pointer(box, NS_ANY);
+    }
+    m = nb_offset(m, (int64_t)off);
+    r = nb_scalar(bc_ref_type(b->mod, pty, false), nb_address(b, &m));
+    r.pointee = pty;
+    nb_push(b, r);
+}
+
+static void lower_array_ref(NirB *b, const BcInstr *ins) {
+    TypeId at = (TypeId)ins->operand;
+    const BcTypeDef *td;
+    NVal index;
+    NirVal ref;
+    NirMem base;
+    NirMem m;
+    NirVal r;
+    if (at >= b->mod->ntypes ||
+        b->mod->types[at].kind != (uint32_t)TY_ARRAY || ins->imm > 1u) {
+        fail(b, "invalid array reference");
+        return;
+    }
+    td = &b->mod->types[at];
+    index = pop1(b);
+    ref = nb_pop(b);
+    nb_chk(b, XCC_JAE, 8u, index, 0, td->array_len,
+           (uint32_t)RT_TRAP_R0010);
+    base = nb_pointer(ref.v[0], NS_ANY);
+    m = nb_index(b, base, index, nb_type(b, td->base)->size);
+    r = nb_scalar(bc_ref_type(b->mod, td->base, (ins->imm & 1u) != 0u),
+                  nb_address(b, &m));
+    r.pointee = td->base;
+    nb_push(b, r);
+}
+
 static bool lower_slot_op(NirB *b, const BcInstr *ins) {
     switch ((BcOp)ins->op) {
     case BC_SLOT_LOAD: lower_slot_load(b, ins); return true;
     case BC_SLOT_STORE: lower_slot_store(b, ins); return true;
     case BC_SLOT_RESERVE: lower_slot_reserve(b, ins); return true;
     case BC_SLOT_REF: lower_slot_ref(b, ins); return true;
+    case BC_SLOT_LOAD_LEN: case BC_SLOT_LOAD_LEN_NC:
+        lower_slot_load_len(b, ins); return true;
+    case BC_SLOT_REF_LEN: case BC_SLOT_REF_LEN_NC:
+        lower_slot_ref_len(b, ins); return true;
+    case BC_SLOT_REPLACE_LEN: case BC_SLOT_REPLACE_LEN_NC:
+        lower_slot_replace_len(b, ins); return true;
     case BC_FIELD_REF: lower_field_ref(b, ins); return true;
+    case BC_ARRAY_REF: lower_array_ref(b, ins); return true;
+    case BC_ENUM_PAYLOAD_REF: lower_enum_payload_ref(b, ins); return true;
     default: return false;
     }
 }
@@ -355,13 +466,72 @@ static void lower_arith(NirB *b, const BcInstr *ins, const ArOp *o) {
     push1(b, xv.ty, r);
 }
 
+static NVal lower_clamp_to_8(NirB *b, NVal x, bool unsigned_target) {
+    if (unsigned_target) {
+        NVal sign = nb_ins(b, N_SAR, NT_I32, x, 0, 31);
+        NVal keep = nb_ins(b, N_NOT, NT_I32, sign, 0, 0);
+        NVal pos = nb_bin(b, N_AND, NT_I32, x, keep);
+        NVal y = nb_bin(b, N_SUB, NT_I32, pos, nb_i32(b, 255));
+        NVal mask = nb_ins(b, N_SAR, NT_I32, y, 0, 31);
+        NVal add = nb_bin(b, N_AND, NT_I32, y, mask);
+        NVal r = nb_bin(b, N_ADD, NT_I32, nb_i32(b, 255), add);
+        return nb_ins(b, N_ZEXT8, NT_I32, r, 0, 0);
+    }
+    {
+        NVal z = nb_bin(b, N_ADD, NT_I32, x, nb_i32(b, 128));
+        NVal m = nb_ins(b, N_SAR, NT_I32, z, 0, 31);
+        NVal a = nb_bin(b, N_AND, NT_I32, m, z);
+        NVal low = nb_bin(b, N_SUB, NT_I32, x, a);
+        NVal y = nb_bin(b, N_SUB, NT_I32, low, nb_i32(b, 127));
+        NVal m2 = nb_ins(b, N_SAR, NT_I32, y, 0, 31);
+        NVal b2 = nb_bin(b, N_AND, NT_I32, y, m2);
+        NVal r = nb_bin(b, N_ADD, NT_I32, nb_i32(b, 127), b2);
+        return nb_ins(b, N_ZEXT8, NT_I32, r, 0, 0);
+    }
+}
+
 static void lower_cast(NirB *b, const BcInstr *ins) {
     TypeId dst = (TypeId)ins->operand;
+    bool checked = (ins->imm & 1u) != 0u;
     NirVal v = nb_pop(b);
     TypeKind sk = v.ty == TID_INVALID ? TY_REF_SHARED : kind_of(b, v.ty);
     TypeKind dk = kind_of(b, dst);
     NVal x = v.v[0];
     bool to64 = dk == TY_I64 || dk == TY_U64;
+    if (checked) {
+        bool src_signed = typekind_is_signed_int(sk);
+        uint32_t size = 4u;
+        if (sk == TY_I8) {
+            x = nb_ins(b, N_SEXT8, NT_I32, x, 0, 0);
+        }
+        if (sk == TY_I64 || sk == TY_U64) {
+            size = 8u;
+        }
+        if (dk == TY_I8) {
+            if (src_signed) {
+                nb_chk(b, XCC_JL, size, x, 0, -128, (uint32_t)RT_TRAP_R0002);
+                nb_chk(b, XCC_JG, size, x, 0, 127, (uint32_t)RT_TRAP_R0002);
+            } else {
+                nb_chk(b, XCC_JA, size, x, 0, 127, (uint32_t)RT_TRAP_R0002);
+            }
+        } else if (dk == TY_U8) {
+            if (src_signed) {
+                nb_chk(b, XCC_JL, size, x, 0, 0, (uint32_t)RT_TRAP_R0002);
+                nb_chk(b, XCC_JG, size, x, 0, 255, (uint32_t)RT_TRAP_R0002);
+            } else {
+                nb_chk(b, XCC_JA, size, x, 0, 255, (uint32_t)RT_TRAP_R0002);
+            }
+        } else {
+            fail(b, "invalid checked cast target");
+            return;
+        }
+        if (size == 8u) {
+            x = nb_ins(b, N_TRUNC, NT_I32, x, 0, 0);
+        }
+        x = nb_ins(b, N_ZEXT8, NT_I32, x, 0, 0);
+        push1(b, dst, x);
+        return;
+    }
     if (dk == TY_PTR || dk == TY_PTR_MUT) {
         push1(b, dst, x);
         return;
@@ -377,12 +547,36 @@ static void lower_cast(NirB *b, const BcInstr *ins) {
             push1(b, dst, x);
             return;
         }
+        if (dk == TY_F32) {
+            if (sk == TY_F32) {
+                push1(b, dst, x);
+            } else {
+                x = nb_ins(b, N_FTRUNC, NT_F32, x, 0, 0);
+                push1(b, dst, x);
+            }
+            return;
+        }
+        if (dk == TY_F64) {
+            if (sk == TY_F32) {
+                x = nb_ins(b, N_FEXT, NT_F64, x, 0, 0);
+            }
+            push1(b, dst, x);
+            return;
+        }
         if (sk == TY_F32) {
             x = nb_ins(b, N_FEXT, NT_F64, x, 0, 0);
         }
-        if (dk == TY_F32) {
-            x = nb_ins(b, N_FTRUNC, NT_F32, x, 0, 0);
-        } else if (dk != TY_F64) {
+        if (dk == TY_I8 || dk == TY_U8) {
+            NVal r = nir_new_ins(b->f, N_FTOI, NT_I32);
+            b->f->ins[r].a = x;
+            b->f->ins[r].aux = (uint32_t)TY_I32;
+            b->f->ins[r].loc = b->s->loc;
+            nir_append(b->f, b->s->cur, r);
+            x = lower_clamp_to_8(b, r, dk == TY_U8);
+            push1(b, dst, x);
+            return;
+        }
+        {
             NVal r = nir_new_ins(b->f, N_FTOI, to64 ? NT_I64 : NT_I32);
             b->f->ins[r].a = x;
             b->f->ins[r].aux = (uint32_t)dk;
@@ -393,23 +587,45 @@ static void lower_cast(NirB *b, const BcInstr *ins) {
         push1(b, dst, x);
         return;
     }
-    if (sk != TY_BOOL && sk != TY_I32 && sk != TY_I64 && sk != TY_U32 &&
-        sk != TY_U64) {
+    if (sk != TY_BOOL && !typekind_is_integer(sk)) {
         fail(b, "invalid cast source");
         return;
     }
     if (dk == TY_F32 || dk == TY_F64) {
-        if (sk != TY_I64 && sk != TY_U64) {
-            x = nb_ins(b, sk == TY_I32 ? N_SEXT : N_ZEXT, NT_I64, x, 0, 0);
+        bool signed_src = sk == TY_I8 || sk == TY_I32 || sk == TY_I64;
+        if (sk == TY_I8) {
+            x = nb_ins(b, N_SEXT8, NT_I32, x, 0, 0);
         }
-        x = nb_ins(b, sk == TY_U64 ? N_UTOF : N_ITOF,
+        if (sk != TY_I64 && sk != TY_U64) {
+            x = nb_ins(b, signed_src ? N_SEXT : N_ZEXT, NT_I64, x, 0, 0);
+        }
+        x = nb_ins(b, signed_src ? N_ITOF : N_UTOF,
                    dk == TY_F32 ? NT_F32 : NT_F64, x, 0, 0);
-    } else if (to64) {
-        if (sk != TY_I64 && sk != TY_U64) {
-            x = nb_ins(b, sk == TY_I32 ? N_SEXT : N_ZEXT, NT_I64, x, 0, 0);
+        push1(b, dst, x);
+        return;
+    }
+    if (sk == TY_I8) {
+        x = nb_ins(b, N_SEXT8, NT_I32, x, 0, 0);
+    }
+    if (sk == TY_I8 || sk == TY_I32) {
+        if (to64) {
+            x = nb_ins(b, N_SEXT, NT_I64, x, 0, 0);
         }
-    } else if (sk == TY_I64 || sk == TY_U64) {
-        x = nb_ins(b, N_TRUNC, NT_I32, x, 0, 0);
+    } else if (sk == TY_I64) {
+        if (!to64) {
+            x = nb_ins(b, N_TRUNC, NT_I32, x, 0, 0);
+        }
+    } else {
+        if (to64) {
+            if (sk != TY_U64) {
+                x = nb_ins(b, N_ZEXT, NT_I64, x, 0, 0);
+            }
+        } else if (sk == TY_U64) {
+            x = nb_ins(b, N_TRUNC, NT_I32, x, 0, 0);
+        }
+    }
+    if (dk == TY_I8 || dk == TY_U8) {
+        x = nb_ins(b, N_ZEXT8, NT_I32, x, 0, 0);
     }
     push1(b, dst, x);
 }
@@ -697,6 +913,61 @@ static void lower_slice_range(NirB *b) {
     nb_push(b, slice_val(sl.ty, moved, nb_bin(b, N_SUB, NT_I64, hi, lo)));
 }
 
+/* Build a slice view over a Vec's live slots. Inputs on the stack are
+ * (buf, len[, lo][, hi]) and the operand names the result slice type. */
+static void lower_vec_slice(NirB *b, const BcInstr *ins) {
+    uint32_t flags = (uint32_t)ins->imm;
+    bool has_lo = (flags & 1u) != 0;
+    bool has_hi = (flags & 2u) != 0;
+    TypeId st = (TypeId)ins->operand;
+    TypeId elem = b->mod->types[st].base;
+    uint32_t elem_size = nb_type(b, elem)->size;
+    NVal hi;
+    NVal lo;
+    NVal len;
+    NVal buf;
+    NVal slots;
+    NVal bytes;
+    NVal moved;
+    NirMem h;
+    uint32_t yes;
+    uint32_t join;
+    uint32_t from;
+    if (has_hi) {
+        hi = pop1(b);
+    }
+    if (has_lo) {
+        lo = pop1(b);
+    }
+    len = pop1(b);
+    buf = pop1(b);
+    if (!has_lo) {
+        lo = nb_i64(b, 0);
+    }
+    if (!has_hi) {
+        hi = len;
+    }
+    nb_chk(b, XCC_JL, 8u, lo, 0, 0, (uint32_t)RT_TRAP_R0010);
+    nb_chk(b, XCC_JL, 8u, hi, lo, 0, (uint32_t)RT_TRAP_R0010);
+    nb_chk(b, XCC_JA, 8u, hi, len, 0, (uint32_t)RT_TRAP_R0010);
+    nb_chk(b, XCC_JE, 8u, buf, 0, 0, (uint32_t)RT_TRAP_R0000);
+    h = slot_header(buf);
+    slots = nb_load(b, &h, NT_I64, 8u, (int64_t)offsetof(RtBuf, slots));
+    bytes = nb_ins(b, N_MUL, NT_I64, lo, 0, (int64_t)elem_size);
+    yes = nb_block(b);
+    join = nb_block(b);
+    from = nb_block(b);
+    nb_branch(b, XCC_JNE, 8u, slots, 0, 0, yes, from);
+    b->s->cur = from;
+    nb_jump(b, join);
+    b->s->cur = yes;
+    moved = nb_bin(b, N_ADD, NT_I64, slots, bytes);
+    nb_jump(b, join);
+    b->s->cur = join;
+    moved = nb_phi2(b, NT_I64, yes, moved, from, nb_i64(b, 0));
+    nb_push(b, slice_val(st, moved, nb_bin(b, N_SUB, NT_I64, hi, lo)));
+}
+
 static void lower_slice_new(NirB *b, const BcInstr *ins) {
     TypeId ty = (TypeId)ins->operand;
     uint32_t n = (uint32_t)ins->imm;
@@ -979,8 +1250,8 @@ static void lower_atomic(NirB *b, BuiltinId bid, TypeId ty, uint32_t order) {
                  (!load && !stor && !add && order <= 4u);
     uint32_t i;
     TypeKind k = kind_of(b, ty);
-    if (k != TY_BOOL && k != TY_I32 && k != TY_U32 && k != TY_I64 &&
-        k != TY_U64) {
+    if (k != TY_BOOL && k != TY_I8 && k != TY_U8 && k != TY_I32 &&
+        k != TY_U32 && k != TY_I64 && k != TY_U64) {
         fail(b, "invalid atomic payload type");
         return;
     }
@@ -1021,8 +1292,13 @@ static void lower_atomic(NirB *b, BuiltinId bid, TypeId ty, uint32_t order) {
         }
     }
     if (bytes == 1u) {
-        r = nb_cmp(b, XCC_JNE, 4u, nb_ins(b, N_ZEXT8, NT_I32, r, 0, 0),
-                   nb_i32(b, 0));
+        if (k == TY_BOOL) {
+            r = nb_cmp(b, XCC_JNE, 4u,
+                       nb_ins(b, N_ZEXT8, NT_I32, r, 0, 0),
+                       nb_i32(b, 0));
+        } else {
+            r = nb_ins(b, N_ZEXT8, NT_I32, r, 0, 0);
+        }
     }
     push1(b, ty, r);
 }
@@ -1099,6 +1375,7 @@ static const SimpleRt simple_rt[] = {
     { BI_TASK_SLEEP_MS, NRT_rt_task_sleep_ms },
     { BI_TASK_SET_WORKERS, NRT_rt_task_set_workers },
     { BI_THREAD_YIELD, NRT_rt_thread_yield },
+    { BI_EXIT, NRT_rt_exit },
     { BI_CLOCK_NOW_MS, NRT_rt_clock_now_ms },
     { BI_TIMER_AFTER, NRT_rt_timer_after },
     { BI_TIMER_EXPIRED, NRT_rt_timer_expired },
@@ -1174,6 +1451,17 @@ static void lower_builtin(NirB *b, const BcInstr *ins) {
         args[0] = pop1(b);
         nb_rt_void(b, ins->imm != 0 ? NRT_rt_buf_release : NRT_rt_buf_free,
                    1u, args);
+        return;
+    }
+    if (bid == BI_PRINT_I8) {
+        NVal pv = pop1(b);
+        args[0] = nb_ins(b, N_SEXT8, NT_I32, pv, 0, 0);
+        nb_rt_void(b, NRT_rt_print_i32, 1u, args);
+        return;
+    }
+    if (bid == BI_PRINT_U8) {
+        args[0] = pop1(b);
+        nb_rt_void(b, NRT_rt_print_u32, 1u, args);
         return;
     }
     if (lower_simple_builtin(b, bid, np, ret)) {
@@ -1312,7 +1600,8 @@ static void lower_builtin(NirB *b, const BcInstr *ins) {
         args[1] = nb_i32(b, 1);
         nb_rt_void(b, NRT_rt_write_stderr, 2u, args);
         break;
-    case BI_FS_READ_FILE: {
+    case BI_FS_READ_FILE:
+    case BI_FS_LIST_DIR: {
         /* Store the contents through the reference only on success. */
         NirMem tmp = nb_object(b, 16u, 8u);
         NirMem len = nb_offset(tmp, 8);
@@ -1326,7 +1615,9 @@ static void lower_builtin(NirB *b, const BcInstr *ins) {
         args[1] = x.v[1];
         args[2] = nb_address(b, &tmp);
         args[3] = nb_address(b, &len);
-        ok = nb_rt(b, NRT_rt_fs_read_file, ret, 4u, args);
+        ok = nb_rt(b, bid == BI_FS_LIST_DIR ? NRT_rt_fs_list_dir
+                                            : NRT_rt_fs_read_file,
+                   ret, 4u, args);
         nb_branch_bool(b, ok, yes, join);
         b->s->cur = yes;
         x = nb_load_val(b, &tmp, TID_STR);
@@ -1685,6 +1976,31 @@ void nir_lower_op(NirB *b, const BcInstr *ins) {
         break;
     case BC_PUSH_I32: push1(b, TID_I32, nb_i32(b, (int64_t)ins->imm)); break;
     case BC_PUSH_U32: push1(b, TID_U32, nb_i32(b, (int64_t)ins->imm)); break;
+    case BC_PUSH_I8:
+        push1(b, TID_I8, nb_i32(b, (int64_t)(ins->imm & 0xFFu)));
+        break;
+    case BC_PUSH_U8:
+        push1(b, TID_U8, nb_i32(b, (int64_t)(ins->imm & 0xFFu)));
+        break;
+    case BC_CHK_SHIFT8: {
+        NVal x = pop1(b);
+        nb_chk(b, XCC_JL, 4u, x, 0, 0, (uint32_t)RT_TRAP_R0002);
+        nb_chk(b, XCC_JGE, 4u, x, 0, 8, (uint32_t)RT_TRAP_R0002);
+        push1(b, TID_I32, x);
+        break;
+    }
+    case BC_I8_MOD: {
+        NVal y = pop1(b);
+        NVal x = pop1(b);
+        NVal eqa, eqb, both;
+        nb_chk(b, XCC_JE, 4u, y, 0, 0, (uint32_t)RT_TRAP_R0001_MOD);
+        eqa = nb_cmp(b, XCC_JE, 4u, x, nb_i32(b, -128));
+        eqb = nb_cmp(b, XCC_JE, 4u, y, nb_i32(b, -1));
+        both = nb_bin(b, N_AND, NT_I32, eqa, eqb);
+        nb_chk(b, XCC_JNE, 4u, both, 0, 0, (uint32_t)RT_TRAP_R0002);
+        push1(b, TID_I32, nb_bin(b, N_SMOD, NT_I32, x, y));
+        break;
+    }
     case BC_PUSH_I64: push1(b, TID_I64, nb_i64(b, (int64_t)ins->imm)); break;
     case BC_PUSH_U64: push1(b, TID_U64, nb_i64(b, (int64_t)ins->imm)); break;
     case BC_PUSH_F32:
@@ -1923,6 +2239,17 @@ void nir_lower_op(NirB *b, const BcInstr *ins) {
         nb_push(b, nb_load_val(b, &m, b->mod->types[sl.ty].base));
         break;
     }
+    case BC_SLICE_REF: {
+        NVal index = pop1(b);
+        NirVal sl = nb_pop(b);
+        TypeId elem = b->mod->types[sl.ty].base;
+        NirMem m = slice_place(b, &sl, index);
+        NirVal r = nb_scalar(bc_ref_type(b->mod, elem, (ins->imm & 1u) != 0u),
+                             nb_address(b, &m));
+        r.pointee = elem;
+        nb_push(b, r);
+        break;
+    }
     case BC_SLICE_SET: {
         NirVal v = nb_pop(b);
         NVal index = pop1(b);
@@ -1933,6 +2260,7 @@ void nir_lower_op(NirB *b, const BcInstr *ins) {
         break;
     }
     case BC_SLICE_RANGE: lower_slice_range(b); break;
+    case BC_VEC_SLICE: lower_vec_slice(b, ins); break;
     case BC_SLICE_LEN: {
         NirVal sl = nb_pop(b);
         push1(b, TID_I64, sl.v[1]);

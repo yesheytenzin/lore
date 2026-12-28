@@ -122,7 +122,7 @@ in RFC 2119.
 3. **Small, machine-checkable surface.** M5 plus production safety, deferred
    declarations, floats, loop forms, goto/general labels, defer, for contracts,
    restricted declarations, static-dispatch traits, error values, and the
-   concurrency extension and concurrency-advanced slice have 51 keywords, 12
+   concurrency extension and concurrency-advanced slice have 53 keywords, 14
    built-in type keywords (plus predeclared `Thread`/`buf` identifiers and
    prelude `Option`/`Result`/`Error`), structs/enums (generic and nested), fixed arrays (including
    reference arrays), references (parameters, lexically scoped locals,
@@ -144,7 +144,7 @@ in RFC 2119.
    and cancellation, unchecked-gated wait/wake and raw-pointer lock-free nodes,
    Send/Share marker impls/opt-out, `@thread_local` globals with per-thread
    allocator APIs, and pointer/slice/string/callback FFI plus explicit
-   ownership/allocator helpers under `unchecked`; 82 runtime builtins, 100
+   ownership/allocator helpers under `unchecked`; 86 runtime builtins, 100
    compile-time diagnostic codes, 16 runtime trap codes, and 8 lint warning
    codes (`spec/diagnostics.md`), governed by `spec/budgets.toml`.
 4. **Fast feedback for agents and tools.** Diagnostics are stable, code-tagged,
@@ -201,11 +201,15 @@ A program is compiled in-process as follows (normative details in §08.1,
 
 `aegir run` without `--release` is a compile-then-execute VM model and does not
 invoke an external compiler. `aegir build`/`run --release` invoke `cc` via
-`fork`/`execvp` with no shell. The entry point MUST be `i32 main()` with no
-parameters and a body (an `extern` declaration of `main` is `E0315`). Output is
-produced by the print/eprint builtins (and FFI calls under native); the process
-exit code for normal completion is the low 8 bits of `main`'s return value;
-traps exit with code `101` (§08).
+`fork`/`execvp` with no shell. A runnable program's entry point MUST be
+`i32 main()` with no parameters and a body (an `extern` declaration of `main`
+is `E0315`). `aegir check`/`build` also accept an accepted mainless library
+module (entry module with a `pub` declaration or `@test`), and `aegir build`
+emits a relocatable library object/`--emit` artifact for it instead of an
+executable (§06.5); `aegir run` still requires `main`. Output is produced by
+the print/eprint builtins (and FFI calls under native); the process exit code
+for normal completion is the low 8 bits of `main`'s return value; traps exit
+with code `101` (§08).
 
 ## §00.5 Standard library and builtins
 
@@ -221,6 +225,8 @@ print_str(str) -> void      print_bool(bool) -> void
 print_nl() -> void
 chan_create(i32) -> chan    chan_send(chan, i64) -> bool
 chan_recv(chan, &mut i64) -> bool  chan_close(chan) -> void
+chan_recv_opt(chan) -> Option[i64]
+chan_try_recv_opt(chan) -> Option[i64]
 mutex_create() -> mutex     mutex_lock(mutex) -> void
 mutex_unlock(mutex) -> void
 atomic_create(i64) -> atomic   atomic_load(atomic) -> i64
@@ -236,6 +242,8 @@ buf_free(buf) -> void       slot_load[T](buf, i64) -> T
 slot_store[T](buf, i64, T) -> void
 slot_get_opt[T](buf, i64, i64) -> Option[T]
 slot_try_push[T](buf, i64, i64, T) -> i64
+slot_load_len[T](buf, i64, i64) -> T
+slot_replace_len[T](buf, i64, i64, T) -> T
 eprint_str(str) -> void     eprint_nl() -> void
 ```
 
@@ -256,7 +264,7 @@ remain deferred here.
 |---|---|
 | Control flow | — all loop forms, `goto`/general statement labels, labeled `break`/`continue` on all loop forms, `for` loop contracts, and `defer` are accepted (§05.7–§05.8, §05.13, §05.15–§05.18; match expressions, wildcard/bool/integer patterns, and guards are accepted in §03.9/§04.14/§05.12) |
 | Declarations | nested functions, overloading, default/variadic parameters, type aliases, trait objects/dynamic dispatch, blanket trait implementations over bare type parameters, user-defined/generic exception types, custom/non-C calling-convention FFI, global getters/setters, unchecked pointer storage, full-language self-hosting/host removal (immutable module-scope and block-scope `const NAME: Type = expr;` declarations are accepted, §06.13; mutable module globals with runtime initialization, scalar/float/str/handle/aggregate/array/reference storage, deterministic dependency ordering, drop cleanup, restricted single-thread borrows/reference aliases are accepted, §06.14; non-extern prototypes including generic/contract-bearing matching are accepted, §06.15; static traits, generic traits and trait arguments, associated types, practical higher-kinded constructor parameters, inherent methods, implementations, bounds, supertraits, generic methods, method calls, first-class function values/lambdas/closures and indirect calls, and prelude `From` error conversion are accepted in §03.22/§04.3/§04.23/§06.16; static `fn` parameters of generic functions are accepted for zero-allocation combinators and now interoperate with first-class function values, §03.22; raw C pointer/slice/string/callback FFI and exports are accepted under `unchecked`, §11) |
-| Types | `i8`/`i16`/`u8`/`u16`, `usize`/`isize`, `char` (inhabited recursive aggregates with terminating enum base cases and boxed layout are accepted in §03.1/§03.9/§03.16/§07.8; reference fields/payloads, reference arrays, and generic reference storage are accepted under §07.2 lexical-origin rules; trait/interface constraints on type parameters are accepted in §03.22/§06.16; generic traits/trait arguments, associated types, practical HKT constructor parameters, inherent methods, and prelude `From` conversion are accepted in §03.22/§06.16; slice types `&[T]`/`&mut [T]`, raw pointers `*T`/`*mut T`, dynamic-array literals, and unchecked-gated pointer operations are accepted in §03.22/§04.23/§07.12; first-class function value types `fn(T...) -> R` are accepted in §03.2/§03.22/§04.3; Send/Share marker impls/opt-out, thread-local state/allocators, stackful work-stealing tasks/timers, and raw-pointer lock-free nodes are accepted in §10.1/§10.6–§10.12/§03.13; generic payload handles `chan[T]`/`mutex[T]`/`atomic[T]` are accepted in §10.6/§03.13; uninhabited cycles remain `E0328`; IEEE-754 `f32`/`f64` are accepted in §03.20/§04.6; `str` indexing/ordering are accepted in §03.17/§04.18) |
+| Types | `i16`/`u16`, `usize`/`isize`, `char` (inhabited recursive aggregates with terminating enum base cases and boxed layout are accepted in §03.1/§03.9/§03.16/§07.8; reference fields/payloads, reference arrays, and generic reference storage are accepted under §07.2 lexical-origin rules; trait/interface constraints on type parameters are accepted in §03.22/§06.16; generic traits/trait arguments, associated types, practical HKT constructor parameters, inherent methods, and prelude `From` conversion are accepted in §03.22/§06.16; slice types `&[T]`/`&mut [T]`, raw pointers `*T`/`*mut T`, dynamic-array literals, and unchecked-gated pointer operations are accepted in §03.22/§04.23/§07.12; first-class function value types `fn(T...) -> R` are accepted in §03.2/§03.22/§04.3; Send/Share marker impls/opt-out, thread-local state/allocators, stackful work-stealing tasks/timers, and raw-pointer lock-free nodes are accepted in §10.1/§10.6–§10.12/§03.13; generic payload handles `chan[T]`/`mutex[T]`/`atomic[T]` are accepted in §10.6/§03.13; uninhabited cycles remain `E0328`; IEEE-754 `f32`/`f64` are accepted in §03.20/§04.6; `i8`/`u8` are accepted in §03.1/§04.6/§04.12; `str` indexing/ordering are accepted in §03.17/§04.18) |
 | Expressions | assignment as an expression, increments (`++`/`--`), ternary `?:`, pointer comparisons/pointer-to-pointer casts, printf-style string format macros/specifiers (bitwise and shift operators are accepted in §04.20; string indexing/ordering in §04.18; `$"..."` string interpolation and per-placeholder format specifiers in §01.12/§02.16/§04.22; no separate printf-style macros are added; slice literals/indexing/range slicing and raw pointer arithmetic/deref are accepted in §04.23; static trait method calls, function-value evaluation/indirect calls, and lambda expressions are accepted in §03.22/§04.2–§04.3/§04.23; static `fn` parameter calls and typed exception evaluation in §04.23) |
 | Memory/FFI | RC/Arc, declarative allocator syntax, GC (never in the default model), escaping references from locals, arbitrary global pointers/getters, custom/non-C calling conventions (`drop`/destructors, `defer`, and annotation-gated `unchecked` blocks are accepted in production-track Phase 1; RAII `MutexGuard` is accepted; lexically scoped reference locals, non-escaping reference returns from reference parameters, and stored references in struct fields/enum payloads/reference arrays/generic aggregates are accepted with E0408 lifetime diagnostics and §07.2 lexical-origin rules; single-threaded global borrows and static reference globals with exclusive/shared target rules are accepted in §06.14; dynamic-array literals and raw pointer types/operations gated by `unchecked` are accepted in §03.22/§07.12; pointer/slice/string/callback FFI and explicit allocator/ownership transfer helpers are accepted under the audited `unchecked` boundary in §11; typed `throw`/`try`/`catch` exceptions with lexical cleanup, cross-thread propagation/backtraces, and `R0015` uncaught boundary are accepted in §03.22/§05.18; function values are internal `ag_fn` values and are not FFI-safe; non-null OOB/dangling raw pointer deref remains the documented unchecked UB boundary) |
 | Concurrency | Force-preemption of pure-compute task loops and distributed/remote task surfaces (generic payload handles, explicit atomic orderings/fences, channel select, scoped threads, stackful work-stealing M:N async tasks/timers, Send/Share marker impls/opt-out, thread-local state/allocators, unchecked-gated futex wait/wake and raw-pointer lock-free nodes are accepted in §10.1/§10.6–§10.12; RAII `MutexGuard` is accepted via `stdlib/sync`) |
@@ -300,7 +308,7 @@ adds `W0200`); existing codes keep their meaning. M5 adds the five
 file/argument builtins, floats add `print_f32`/`print_f64`, and slices add
 `slice_len`; the concurrency extension adds 19 builtins (63 total), and the
 concurrency-advanced slice adds 19 timer/raw-pointer/thread-local-allocator
-builtins (82 builtins total in §03.2). `goto` is function-scoped and validated structurally
+builtins (86 builtins total in §03.2). `goto` is function-scoped and validated structurally
 (same/enclosing scope target, no direct declaration/defer bypass or re-entry,
 cleanup emitted for exited scopes, and backward-cycle move barriers);
 arbitrary cross-function or irreducible CFG jumps remain outside the language.

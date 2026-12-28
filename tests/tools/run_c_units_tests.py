@@ -133,6 +133,7 @@ def package_builds(tmp: pathlib.Path) -> None:
     j1 = build("j1", "--no-cache", "-j", "1")
     total = units()
     check("package/divided", total >= 6, f"{total} units")
+    check("package/unit-cap", total <= 64, f"{total} units")
     j3 = build("j3", "--no-cache", "-j", "3")
     default = build("default", "--no-cache")
     units()
@@ -171,10 +172,48 @@ def package_builds(tmp: pathlib.Path) -> None:
           bad.stderr.count("C compiler failed") == 1, bad.stderr)
 
 
+def single_unit_live(tmp: pathlib.Path) -> None:
+    capture = tmp / "capture"
+    capture.mkdir()
+    src = tmp / "live.agr"
+    src.write_text(
+        "i32 helper(i32 x) {\n"
+        "    if (x <= 0) { return 0; }\n"
+        "    return helper(x - 1) + x;\n"
+        "}\n"
+        "extern \"C\" i32 exported_chain(i32 x) { return helper(x) + 1; }\n"
+        "i32 main() {\n"
+        "    print_i32(7);\n"
+        "    print_nl();\n"
+        "    return 0;\n"
+        "}\n")
+    cc = tmp / "cc-capture"
+    cc.write_text("#!/bin/sh\n"
+                  'for a in "$@"; do case $a in gen.c|unit_*.c) '
+                  f'cp "$a" "{capture}/$(basename "$a")";; esac; done\n'
+                  f'exec {os.environ.get("CC", "cc")} "$@"\n')
+    cc.chmod(0o755)
+    out = tmp / "live"
+    r = run([LANG, "build", "-O2", "--no-cache", src, "-o", out],
+            env={"CC": str(cc)})
+    check("live/builds", r.returncode == 0, r.stderr)
+    if out.is_file():
+        rr = run([out])
+        check("live/output", rr.stdout == "7\n", repr(rr.stdout))
+    text = (capture / "gen.c").read_text() if (capture / "gen.c").exists() else ""
+    check("live/one-generated-file", bool(text), "gen.c not captured")
+    check("live/export-kept", "exported_chain" in text)
+    # A single unit emits only reachable functions, not every helper left in
+    # the module (the full prelude emitted dozens).
+    check("live/dead-functions-omitted", text.count("ag_fn_") <= 30,
+          f"{text.count('ag_fn_')} references")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="aegir-cunits-") as td:
         tmp = pathlib.Path(td)
         package_builds(tmp)
+        single_unit_live(tmp)
         same_behaviour(tmp)
     print(f"cunits: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1

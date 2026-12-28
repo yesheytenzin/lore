@@ -1,0 +1,38 @@
+// test: nested field and index borrows of non-Copy temporaries preserve mutation and cleanup
+// expect: 2~P3:3 
+// expect: ~P4:13 
+// expect: 1~B5 ~P5:3 
+// expect: ~B6 ~P6:3 
+// expect: 6
+struct Pair { i32 n; i64[3] a; }
+struct Box { Pair p; }
+drop Pair {
+    print_str("~P");
+    print_i32(self.n);
+    print_str(":");
+    print_i64(self.a[2]);
+    print_str(" ");
+}
+drop Box {
+    print_str("~B");
+    print_i32(self.p.n);
+    print_str(" ");
+}
+Pair mkp(i32 n) { return Pair { n: n, a: [1, 2, 3] }; }
+Box mkb(i32 n) { return Box { p: mkp(n) }; }
+i64[3] mka() { return [4, 5, 6]; }
+i64 rd64(&i64 x) { return *x; }
+void bump64(&mut i64 x) { *x += 10; }
+i32 main() {
+    print_i64(rd64(&mkp(3).a[1]));
+    print_nl();
+    bump64(&mut (mkp(4).a[2]));
+    print_nl();
+    print_i64(rd64(&mkb(5).p.a[0]));
+    print_nl();
+    bump64(&mut mkb(6).p.a[1]);
+    print_nl();
+    print_i64(rd64(&mka()[2]));
+    print_nl();
+    return 0;
+}

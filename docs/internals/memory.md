@@ -7,7 +7,10 @@ primitives define the cost model.
 
 ## Value layout
 
-* Built-in scalars are LP64-sized (`bool` 1 byte, `i32`/`u32` 4, `i64`/`u64` 8);
+* Built-in scalars are LP64-sized (`bool`/`i8`/`u8` 1 byte, `i32`/`u32` 4, `i64`/`u64` 8);
+  `Vec[u8]` therefore uses 1-byte compact slots in C, LLVM, and native layout
+  (the VM stores tagged `Value` slots, so its internal vector storage is not
+  byte-packed; this is an implementation detail, not observable layout);
   `str` is a `(ptr,len)` descriptor with immutable bytes (length ≤ 65,535);
   handles (`chan`/`mutex`/`atomic`/`buf`) are pointer-sized Copy handles;
   `Thread` is a move-only pointer-sized handle.
@@ -71,9 +74,13 @@ primitives define the cost model.
   semantics): bounded channels use one element-sized ring (`capacity *
   elem_size` bytes), unbounded channels allocate linked element nodes, and
   `mutex[T]` stores one width-sized payload word/bytes guarded by the mutex.
+  Channel state is cache-line aligned; bounded-full and empty waits poll an
+  atomic count/closed while unlocked for a short spin before parking on the
+  per-channel condition variable under the channel mutex, preserving FIFO,
+  close/drain, and select readiness semantics.
 * **Bounds and copy/move/drop.** `chan[T]`/`mutex[T]` require Send `T` and
   reject `Thread`, references, `void`, and drop-managed payload types
-  (`E0332`/`E0349`); `atomic[T]` accepts only `bool`/`i32`/`i64`/`u32`/`u64`
+  (`E0332`/`E0349`); `atomic[T]` accepts only `bool`/`i8`/`i32`/`i64`/`u8`/`u32`/`u64`
   (`E0343`). Copy payloads copy on send/init/swap/get; non-Copy Send payloads
   move in/out with ordinary move-state checking (`E0401`); no payload
   destructor runs because drop payload types are rejected. Buffered/overwritten
@@ -84,17 +91,19 @@ primitives define the cost model.
   code (0 relaxed, 1 acquire, 2 release, 3 acq_rel, 4 seq_cst) beside the
   handle TypeId in the bytecode builtin immediate. Native/VM runtime maps
   codes to C11 `__atomic_*`/`__atomic_thread_fence` operations on the payload
-  width (1 byte for bool, 4 for i32/u32, 8 for i64/u64); unsuffixed atomics are
+  width (1 byte for bool/i8/u8, 4 for i32/u32, 8 for i64/u64; 8-bit adds/CAS use a masked CAS loop); unsuffixed atomics are
   seq_cst. The Python reference interpreter performs atomic operations with
   seq_cst-strength visibility as a stronger oracle.
 * **Select/scope/task runtime state.** Select uses a process-global atomic
   fairness cursor and a global mutex/condition/generation for blocked select
   wakeups; each thread holds a TLS select descriptor stack. Scoped spawns
   record per-thread TLS scope frames (max 64) and join in spawn order on scope
-  exit/early control transfer. Async tasks use a process-global FIFO queue
-  served by 1..64 worker pthreads (default 1, opt-in), with per-task mutex/
-  condition/completion/cancel flags; each task sleeps via bounded timed waits
-  polling cancellation. Runtime objects/tasks remain live until process exit.
+  exit/early control transfer. `spawn` remains a 1:1 OS-thread mapping (with
+  `pthread` TLS, join/detach, and thread exception state); async tasks use a
+  separate process-global FIFO queue served by 1..64 worker pthreads (default
+  1, opt-in), with per-task mutex/condition/completion/cancel flags; each task
+  sleeps via bounded timed waits polling cancellation. Runtime objects/tasks
+  remain live until process exit.
 * **VM cross-thread aggregates.** Values moved/copied into a spawned or
   async worker are deep-cloned into process-global shared VM `Agg` nodes
   (`shared` flag linked on a process-global list freed at `atexit`) instead

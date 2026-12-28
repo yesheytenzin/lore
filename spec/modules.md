@@ -30,31 +30,50 @@ import collections::vec;
   over `mod.agr` when both exist). A missing or unreadable module file is
   `E0341` ("module not found") at the `import` keyword, with the module name
   as detail.
-* Modules use a single flat declaration namespace plus explicit visibility.
-  Top-level `struct`, `enum`, `function`/prototype, `extern`, `drop`, `const`,
-  `global`, `trait`, and `impl` declarations may be prefixed with `pub`
-  (§01.5). A `pub` declaration is exported from its defining module and may be
-  referenced from any other loaded module. A declaration without `pub` is
-  **module-private**: it is visible only to declarations/initializers compiled
-  in the same source module (identity follows the loaded module's source-map
-  range, not the package), including private helper calls from that module's
-  public functions. Referencing a non-`pub` declaration of another module
-  reports `E0371` at the reference token (callee/type/constant/global/trait/
-  impl identifier). `pub` applies to the declaration, not to trait/impl method
-  members; a private `impl` is not considered by trait dispatch outside its
-  module. Generic instantiations inherit the visibility of their template.
-  Inside a struct, `pub` marks a field that other modules may read; a struct
-  with a marked field is sealed (§03.9): other modules cannot name its
-  unmarked fields, change any field, build it, or give it a destructor
-  (`E0371`). A struct without marked fields is open wherever it is visible.
-  A prototype and its definition must agree on `pub` (`E0359` otherwise).
-  Private items still occupy the shared name namespace: duplicate top-level
-  names across modules are `E0302` at the second declaration (program/source
-  order), regardless of visibility.
+* Modules use per-module private declaration namespaces plus a shared public
+  namespace. Top-level `struct`, `enum`, `function`/prototype, `extern`,
+  `drop`, `const`, `global`, `trait`, and `impl` declarations may be prefixed
+  with `pub` (§01.5). A `pub` declaration is exported from its defining module
+  and may be referenced from any other loaded module. A declaration without
+  `pub` is **module-private**: it is visible only to declarations/initializers
+  compiled in the same source module (identity follows the loaded module's
+  source-map range, not the package), including private helper calls from that
+  module's public functions. Unqualified lookup inside a module resolves the
+  module's own private declaration first, then visible `pub` declarations
+  (including prelude items), then builtins. Private functions, prototypes,
+  `drop` declarations, structs, enums, constants, globals, traits, and impls
+  with the same name in different modules coexist independently; inside its
+  module an own private declaration shadows a same-named `pub` declaration from
+  another module. Duplicate names in the same module, and duplicate `pub`
+  names across modules, are `E0302` at the second declaration (program/source
+  order); a private and a `pub` declaration from different modules may share a
+  name. Referencing a non-`pub` declaration of another module (when no visible
+  `pub` declaration of that name resolves) reports `E0371` at the reference
+  token (callee/type/constant/global/trait/impl identifier). `pub` applies to
+  the declaration, not to trait/impl method members; a private `impl` is not
+  considered by trait dispatch outside its module, and private impls in
+  different modules do not conflict with each other. Generic instantiations
+  inherit the visibility and module of their template. Inside a struct, `pub`
+  marks a field that other modules may read; a struct with a marked field is
+  sealed (§03.9): other modules cannot name its unmarked fields, change any
+  field, build it, or give it a destructor (`E0371`). A struct without marked
+  fields is open wherever it is visible. A prototype and its definition must
+  agree on `pub` (`E0359` otherwise); a private prototype pairs only with a
+  private definition in the same module, while pub prototypes pair with pub
+  definitions in the shared public namespace. The single shared public
+  namespace is an intentional M5 design choice, not a defect: imports do not
+  introduce module qualifiers or aliases, all loaded modules compile as one
+  program, and public declarations are referenced by unqualified name. Two
+  modules therefore cannot export the same `pub` name into one program; the
+  second declaration is diagnosed as `E0302` rather than being shadowed,
+  overloaded, or qualified. Programs and libraries that may be loaded together
+  give public exports distinct names (commonly module-prefixed), while private
+  helper names are module-scoped and need no prefix.
   Module constants and mutable module globals follow the same rules: only
   `pub const`/`pub global` items are readable/referencable from other modules;
   non-`pub` constants/globals are module-private (`E0371` when referenced
-  outside their module). Mutable globals are initialized before `main`:
+  outside their module) and may reuse names independently across modules.
+  Mutable globals are initialized before `main`:
   pure bool/integer constants are installed statically, while all other
   initializers run in deterministic dependency order (ties by combined
   declaration/load order across modules) with self/cyclic dependencies and

@@ -1,0 +1,18 @@
+// test: optimizer preserves Vec dynamic-length bounds trap after check elision
+// expect: 1
+// expect-exit: 101
+// expect-stderr: runtime error[R0010]: array index out of bounds
+import collections::vec;
+
+i64 get_at(&Vec[i64] v, i64 index) {
+    return vec_at_copy[i64](v, index);
+}
+
+i32 main() {
+    Vec[i64] v = vec_with_capacity[i64](2);
+    vec_push[i64](&mut v, 1);
+    print_i64(get_at(&v, 0)); print_nl();
+    print_i64(get_at(&v, 2)); print_nl();
+    vec_free[i64](&mut v);
+    return 0;
+}

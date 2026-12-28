@@ -3,7 +3,7 @@
 // expect-error-span: 8:1-8:2
 i32 f() {
     loop {
-        return 1;
+        break;
     }
 }
 i32 main() {

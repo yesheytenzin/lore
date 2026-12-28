@@ -1,0 +1,17 @@
+// test: moving an outer value after a defer references it is E0357
+// expect-error: E0357
+struct Res {
+    i32 id;
+}
+
+drop Res {
+    print_i32(self.id);
+}
+
+i32 main() {
+    Res r = Res { id: 1 };
+    defer print_i32(r.id);
+    Res x = r;
+    print_i32(x.id);
+    return 0;
+}

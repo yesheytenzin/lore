@@ -1,0 +1,383 @@
+// @module text::stringbuf
+// Growable string builder for assembling text from many pieces without
+// quadratic copying. Chunks are stored in a Vec and joined in balanced pairs.
+//
+// Stability: stable.
+import collections::vec;
+import text::string;
+
+// Growable string builder. It keeps appended pieces as chunks and joins them
+// with balanced concatenation, so building text larger than a single literal
+// is linear in the number of chunks times their total size instead of
+// quadratic. Dropping the builder frees the chunks.
+//
+// Stability: stable.
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push(&mut b, "a");
+//     sb_push_i64(&mut b, 12);
+//     print_str(sb_to_str(&mut b)); print_nl(); // expect: a12
+//     return 0;
+// }
+// ```
+pub struct StringBuf {
+    Vec[str] chunks;
+    pub i64 len;
+}
+
+// Create an empty string builder.
+//
+// Stability: stable.
+// @returns a new empty StringBuf
+// @cost no allocation
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     assert(sb_is_empty(&b));
+//     return 0;
+// }
+// ```
+pub StringBuf sb_new() {
+    return StringBuf {
+        chunks: vec_new[str](),
+        len: 0
+    };
+}
+
+// Append `text` to the builder.
+//
+// Stability: stable.
+// @param self builder to append to
+// @param text string to append
+// @cost O(text length) copied once when the result is built
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push(&mut b, "hi");
+//     assert(sb_to_str(&mut b) == "hi");
+//     return 0;
+// }
+// ```
+pub void sb_push(&mut StringBuf self, str text) {
+    i64 n = str_len(text);
+    if (n > 0) {
+        vec_push[str](&mut self.chunks, text);
+        self.len = self.len + n;
+    }
+}
+
+// Append one newline byte.
+//
+// Stability: stable.
+// @param self builder to append to
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push_nl(&mut b);
+//     assert(sb_len(&b) == 1);
+//     return 0;
+// }
+// ```
+pub void sb_push_nl(&mut StringBuf self) {
+    sb_push(self, "\n");
+}
+
+// Append the decimal form of `value`.
+//
+// Stability: stable.
+// @param self builder to append to
+// @param value integer to format
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push_i64(&mut b, 12);
+//     assert(sb_to_str(&mut b) == "12");
+//     return 0;
+// }
+// ```
+pub void sb_push_i64(&mut StringBuf self, i64 value) {
+    sb_push(self, $"{value}");
+}
+
+// Append the decimal form of `value`.
+//
+// Stability: stable.
+// @param self builder to append to
+// @param value integer to format
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push_i32(&mut b, 12);
+//     assert(sb_to_str(&mut b) == "12");
+//     return 0;
+// }
+// ```
+pub void sb_push_i32(&mut StringBuf self, i32 value) {
+    sb_push(self, $"{value}");
+}
+
+// Append the decimal form of `value`.
+//
+// Stability: stable.
+// @param self builder to append to
+// @param value integer to format
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push_u64(&mut b, 12);
+//     assert(sb_to_str(&mut b) == "12");
+//     return 0;
+// }
+// ```
+pub void sb_push_u64(&mut StringBuf self, u64 value) {
+    sb_push(self, $"{value}");
+}
+
+// Append the decimal form of `value`.
+//
+// Stability: stable.
+// @param self builder to append to
+// @param value integer to format
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push_u32(&mut b, 12);
+//     assert(sb_to_str(&mut b) == "12");
+//     return 0;
+// }
+// ```
+pub void sb_push_u32(&mut StringBuf self, u32 value) {
+    sb_push(self, $"{value}");
+}
+
+// Append `true` or `false`.
+//
+// Stability: stable.
+// @param self builder to append to
+// @param value boolean to format
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push_bool(&mut b, true);
+//     assert(sb_to_str(&mut b) == "true");
+//     return 0;
+// }
+// ```
+pub void sb_push_bool(&mut StringBuf self, bool value) {
+    sb_push(self, $"{value}");
+}
+
+// Append the default decimal form of `value`.
+//
+// Stability: stable.
+// @param self builder to append to
+// @param value float to format
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push_f64(&mut b, 1.5);
+//     assert(sb_len(&b) > 0);
+//     return 0;
+// }
+// ```
+pub void sb_push_f64(&mut StringBuf self, f64 value) {
+    sb_push(self, $"{value}");
+}
+
+// Append the default decimal form of `value`.
+//
+// Stability: stable.
+// @param self builder to append to
+// @param value float to format
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push_f32(&mut b, 1.5);
+//     assert(sb_len(&b) > 0);
+//     return 0;
+// }
+// ```
+pub void sb_push_f32(&mut StringBuf self, f32 value) {
+    sb_push(self, $"{value}");
+}
+
+// Number of bytes appended since creation or the last clear.
+//
+// Stability: stable.
+// @param self builder to inspect
+// @returns byte length
+// @cost O(1)
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push(&mut b, "abc");
+//     assert(sb_len(&b) == 3);
+//     return 0;
+// }
+// ```
+pub i64 sb_len(&StringBuf self) {
+    return self.len;
+}
+
+// True when nothing has been appended.
+//
+// Stability: stable.
+// @param self builder to inspect
+// @returns true when empty
+// @cost O(1)
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     assert(sb_is_empty(&b));
+//     return 0;
+// }
+// ```
+pub bool sb_is_empty(&StringBuf self) {
+    return self.len == 0;
+}
+
+// Discard all appended bytes.
+//
+// Stability: stable.
+// @param self builder to clear
+// @cost O(chunks)
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push(&mut b, "x");
+//     sb_clear(&mut b);
+//     assert(sb_is_empty(&b));
+//     return 0;
+// }
+// ```
+pub void sb_clear(&mut StringBuf self) {
+    vec_clear[str](&mut self.chunks);
+    self.len = 0;
+}
+
+// Release the builder's chunk storage early. The builder remains valid but
+// empty.
+//
+// Stability: stable.
+// @param self builder to free
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push(&mut b, "x");
+//     sb_free(&mut b);
+//     assert(sb_is_empty(&b));
+//     return 0;
+// }
+// ```
+pub void sb_free(&mut StringBuf self) {
+    vec_free[str](&mut self.chunks);
+    self.len = 0;
+}
+
+// Build one string from all appended bytes, joining chunks in balanced pairs.
+//
+// Stability: stable.
+// @param self builder to materialize
+// @returns the concatenated string
+// @cost O(total bytes * log chunks) copying
+// @example
+// ```agr
+// import text::stringbuf;
+// i32 main() {
+//     StringBuf b = sb_new();
+//     sb_push(&mut b, "x");
+//     sb_push_i64(&mut b, 3);
+//     print_str(sb_to_str(&mut b)); print_nl(); // expect: x3
+//     return 0;
+// }
+// ```
+pub str sb_to_str(&mut StringBuf self) {
+    i64 n = vec_len[str](&self.chunks);
+    if (n == 0) {
+        return "";
+    }
+    while (n > 1) {
+        i64 out = 0;
+        i64 i = 0;
+        while (i + 1 < n) {
+            str a = option_unwrap_or[str](vec_get[str](&self.chunks, i), "");
+            str b = option_unwrap_or[str](vec_get[str](&self.chunks, i + 1), "");
+            vec_set[str](&mut self.chunks, out, str_concat(a, b));
+            out = out + 1;
+            i = i + 2;
+        }
+        if (i < n) {
+            str last = option_unwrap_or[str](vec_get[str](&self.chunks, i), "");
+            vec_set[str](&mut self.chunks, out, last);
+            out = out + 1;
+        }
+        vec_truncate[str](&mut self.chunks, out);
+        n = out;
+    }
+    return option_unwrap_or[str](vec_get[str](&self.chunks, 0), "");
+}
+
+// Build a `str` from all bytes of a `Vec[u8]`. Every element is copied
+// verbatim, including NUL and bytes >= 0x80; no UTF-8 validation is
+// performed. An empty vector returns the empty string.
+//
+// Stability: stable.
+// @param bytes vector of bytes to copy
+// @returns a string with the same bytes
+// @cost O(n log n) copying via balanced concatenation
+// @panics traps R0013 if the result exceeds 2,147,483,647 bytes or allocation fails
+// @example
+// ```agr
+// import collections::vec;
+// import text::stringbuf;
+// i32 main() {
+//     Vec[u8] raw = vec_new[u8]();
+//     vec_push[u8](&mut raw, 65);
+//     vec_push[u8](&mut raw, 66);
+//     print_str(str_from_bytes_vec(&raw)); print_nl(); // expect: AB
+//     return 0;
+// }
+// ```
+pub str str_from_bytes_vec(&Vec[u8] bytes) {
+    i64 n = vec_len[u8](bytes);
+    if (n == 0) {
+        return "";
+    }
+    StringBuf sb = sb_new();
+    for (i64 i = 0; i < n; i = i + 1) {
+        u8 b = *vec_at[u8](bytes, i);
+        sb_push(&mut sb, str_from_byte(b));
+    }
+    return sb_to_str(&mut sb);
+}

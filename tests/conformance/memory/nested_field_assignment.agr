@@ -1,0 +1,61 @@
+// test: nested field assignment and compound update work through locals, references, globals, and non-Copy fields
+// expect: 15
+// expect: 22
+// expect: 33 6
+// expect: 9
+// expect: ~3 9
+// expect: 13
+// expect: |13|
+// expect: D2 ~13 
+// expect: 18
+struct Inner { i32 x; i64[2] a; }
+struct Outer { Inner i; i32 y; }
+struct DropLeaf { i32 id; }
+drop DropLeaf {
+    print_str("~");
+    print_i32(self.id);
+    print_str(" ");
+}
+struct DropBox { i32 id; DropLeaf leaf; }
+drop DropBox {
+    print_str("D");
+    print_i32(self.id);
+    print_str(" ");
+}
+struct GlobalBox { i32 id; Inner inner; }
+global gd: GlobalBox = GlobalBox { id: 100, inner: Inner { x: 1, a: [1, 2] } };
+global go: Outer = Outer { i: Inner { x: 5, a: [5, 6] }, y: 2 };
+void bump(&mut Outer o, i32 v) {
+    o.i.x = v;
+    o.i.x += 3;
+    o.i.a[1] += 4;
+}
+i32 main() {
+    Outer o = Outer { i: Inner { x: 1, a: [1, 2] }, y: 2 };
+    o.i.x = 10;
+    o.i.x += 5;
+    print_i32(o.i.x); print_nl();
+    &mut Outer r = &mut o;
+    r.i.x = 20;
+    r.i.x += 2;
+    print_i32(r.i.x); print_nl();
+    bump(&mut o, 30);
+    print_i32(o.i.x); print_str(" "); print_i64(o.i.a[1]); print_nl();
+    go.i.x = 7;
+    go.i.x += 2;
+    print_i32(go.i.x); print_nl();
+    {
+        DropBox d = DropBox { id: 2, leaf: DropLeaf { id: 3 } };
+        d.leaf = DropLeaf { id: 9 };
+        print_i32(d.leaf.id); print_nl();
+        d.leaf.id = 11;
+        d.leaf.id += 2;
+        print_i32(d.leaf.id); print_nl();
+        print_str("|"); print_i32(d.leaf.id); print_str("|"); print_nl();
+    }
+    print_nl();
+    gd.inner = Inner { x: 13, a: [0, 0] };
+    gd.inner.x += 5;
+    print_i32(gd.inner.x); print_nl();
+    return 0;
+}

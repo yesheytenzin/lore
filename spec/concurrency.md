@@ -4,6 +4,8 @@ This section is normative for M2. Aegir uses **1:1 OS threads** with explicit
 message passing and locks; there is no hidden scheduler, async runtime, or
 implicit synchronization in safe code.
 
+A `spawn f();` expression statement inside a `scope` block is accepted without naming its handle: the scope owns and joins the spawned thread like any other scoped spawn.
+
 ## §10.1 Threads, spawn, and ownership
 
 * `spawn name(args...)` is an expression of type `Thread` (`spawn_expr`,
@@ -29,8 +31,8 @@ implicit synchronization in safe code.
   arguments, which are moved into the new thread. There is no implicit capture
   of caller locals.
 * **Send rule:** every value argument to `spawn` MUST have a Send type,
-  otherwise `E0332` at the argument. Send types are `bool`, `i32`, `i64`,
-  `u32`, `u64`, `f32`, `f64`, `str`, `chan`, `mutex`, `atomic`, arrays of Send
+  otherwise `E0332` at the argument. Send types are `bool`, `i8`, `i32`,
+  `i64`, `u8`, `u32`, `u64`, `f32`, `f64`, `str`, `chan`, `mutex`, `atomic`, arrays of Send
   values, and user structs/enums whose fields/payloads are recursively Send.
   Reference types (`&T`/`&mut T`), slices, `Thread`, `buf`, and raw pointers
   (`*T`/`*mut T`) are **not Send** by default. Because references are not Send,
@@ -85,13 +87,23 @@ never block senders, bounded channels block senders while full, and close is
 idempotent and drains buffered messages to receivers. Non-blocking variants
 `chan_try_send`/`chan_try_recv` probe readiness without blocking;
 `chan_is_closed` reports closure. `chan_try_recv` returns `false` both when
-empty and when closed+empty.
+empty and when closed+empty. Value-returning variants `chan_recv_opt` and
+`chan_try_recv_opt` take only the channel, infer the payload type `T` from
+`chan[T]` (bare `chan` uses `T = i64`), and return `Option[T]`; they move the
+received payload into `Option::Some` on success and return `Option::None`
+instead of a separate status bool, so callers need no predeclared out variable.
+`chan_recv_opt` blocks while the channel is empty and open and returns `None`
+when the channel is closed and empty; `chan_try_recv_opt` never blocks and
+returns `None` whenever the channel is empty (open or closed). Buffered
+messages remain receivable after close for both forms.
 
 | Builtin | Signature | Semantics |
 |---|---|---|
 | `chan_create` | `(i32) -> chan` | Create a channel. `capacity <= 0` creates an unbounded channel; `capacity > 0` creates a bounded buffer holding at most `capacity` messages. |
 | `chan_send` | `(chan, i64) -> bool` | Block while a bounded channel is full and open. On an open channel append the message and return `true`. If the channel is closed, return `false` immediately without sending. |
 | `chan_recv` | `(chan, &mut i64) -> bool` | Block while the channel is empty and open. If a message is available, store it in the referenced `i64` and return `true`. If the channel is closed and empty, return `false` (after draining all buffered messages). |
+| `chan_recv_opt` | `(chan[T]) -> Option[T]` | Block while the channel is empty and open. If a message is available, move its payload into `Option::Some(payload)` and return it. If the channel is closed and empty, return `Option::None` (after draining all buffered messages). |
+| `chan_try_recv_opt` | `(chan[T]) -> Option[T]` | Non-blocking probe. If a message is available, move its payload into `Option::Some(payload)` and return it; otherwise return `Option::None` (empty open channel or closed+empty channel). |
 | `chan_close` | `(chan) -> void` | Mark the channel closed (idempotent), wake all blocked senders/receivers; buffered messages remain receivable; subsequent sends fail. |
 
 ## §10.3 Mutexes and atomics
@@ -167,7 +179,7 @@ owned lock:
   from `mutex[T]`. Other builtin type keywords reject type arguments with
   `E0342`. `chan[T]` and `mutex[T]` require `T` to be Send (§03.13), reject
   `Thread`, references, and `void`, and reject any type containing a `drop`
-  destructor (`E0349`); `atomic[T]` requires `T` in `{bool,i32,i64,u32,u64}`
+  destructor (`E0349`); `atomic[T]` requires `T` in `{bool,i8,i32,i64,u8,u32,u64}`
   and rejects other payloads with `E0343`. `chan[i64]`/`atomic[i64]`
   canonicalize to the pre-existing handle types; other instances are interned
   in the type table by `(kind, payload TypeId)` and serialized in module/package
@@ -189,7 +201,9 @@ owned lock:
   discarded when a channel is never drained, or overwritten by `mutex_swap`,
   are abandoned without user-visible destruction (runtime objects remain live
   until process exit). `chan_recv` writes a fresh payload through its `&mut T`
-  borrow (overwriting the previous value without a destructor); `mutex_swap`
+  borrow (overwriting the previous value without a destructor);
+  `chan_recv_opt`/`chan_try_recv_opt` move the received payload into the
+  returned `Option[T]` (`None` transfers nothing); `mutex_swap`
   atomically swaps the payload and returns the previous value; `mutex_get`
   copies the payload out and requires a Copy payload type (`E0343`).
 * **Mutex payload locking.** `mutex_create[T](initial)` moves/copies `initial`
@@ -203,7 +217,7 @@ owned lock:
   traps in reference implementations).
 * **Atomic payload arithmetic.** `atomic_add`/`atomic_add_ord` require an
   integer payload (`bool` is rejected with `E0343`), wrap modulo 2^width for
-  `i32`/`u32`/`i64`/`u64`, and return the previous value; `bool` supports
+  `i8`/`i32`/`i64`/`u8`/`u32`/`u64` at the matching width, and return the previous value; `bool` supports
   load/store/cas only (values remain `false`/`true`). `i32`/`u32` operations
   use 32-bit atomicity, `i64`/`u64` use 64-bit atomicity, and `bool` uses a
   1-bit value stored in an 8-bit-wide slot.
@@ -250,7 +264,9 @@ invalid actions, zero arms, non-channel first arguments (type errors use
 `E0306`), duplicate `default` arms, or `chan_closed` outside select are
 `E0361`/`E0342`/`E0306` at the offending token. `chan_recv`'s output argument
 must be an `&mut T` borrow for the channel's payload `T`; send values move
-non-Copy payloads and must have payload type `T`.
+non-Copy payloads and must have payload type `T`. The value-returning
+`chan_recv_opt`/`chan_try_recv_opt` builtins and `chan_try_recv` are not valid
+select actions (`E0372`).
 
 * **Evaluation order.** Arm actions are processed in source order before
   blocking: each channel handle expression, each `chan_recv` `&mut` borrow
@@ -450,7 +466,7 @@ scheduling hint.
 
 * **Thread-local globals (`@thread_local`).** `@thread_local global NAME:
   Type = expr;` declares mutable per-OS-thread scalar storage (type
-  `bool`/`i32`/`i64`/`u32`/`u64`, compile-time constant initializer; invalid
+  `bool`/`i8`/`i32`/`i64`/`u8`/`u32`/`u64`, compile-time constant initializer; invalid
   forms report `E0441` per §06.14). Each thread receives an independent copy
   of the template value at first access; modifications are visible only to
   that thread and concurrent threads do not race (no Send/reference/global

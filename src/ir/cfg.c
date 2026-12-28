@@ -602,7 +602,8 @@ static bool cfg_construct(const BcModule *mod, const BcFunction *fn,
             if (pc + 1u < len) {
                 leader[pc + 1u] = 1;
             }
-        } else if (op == BC_LOAD || op == BC_STORE || op == BC_MAKE_REF) {
+        } else if (op == BC_LOAD || op == BC_STORE || op == BC_MAKE_REF ||
+                   op == BC_ENUM_PAYLOAD_REF) {
             if (ins->operand >= fn->local_count) {
                 (void)cfg_fail(err, "local slot out of range in CFG");
                 goto done;
@@ -1140,7 +1141,8 @@ static bool ssa_construct(const BcModule *mod, const BcFunction *fn,
     }
     for (pc = 0; pc < fn->code_len; pc++) {
         const BcInstr *ins = &fn->code[pc];
-        if ((BcOp)ins->op == BC_MAKE_REF && ins->operand < nloc) {
+        if (((BcOp)ins->op == BC_MAKE_REF ||
+             (BcOp)ins->op == BC_ENUM_PAYLOAD_REF) && ins->operand < nloc) {
             escaped[ins->operand] = 1;
         }
     }
@@ -2145,7 +2147,8 @@ static bool cfg_validate_ssa(const BcModule *mod, const BcFunction *fn,
     }
     for (pc = 0; pc < fn->code_len; pc++) {
         const BcInstr *ins = &fn->code[pc];
-        if ((BcOp)ins->op == BC_MAKE_REF && ins->operand < nloc) {
+        if (((BcOp)ins->op == BC_MAKE_REF ||
+             (BcOp)ins->op == BC_ENUM_PAYLOAD_REF) && ins->operand < nloc) {
             ref[ins->operand] = 1;
         }
     }

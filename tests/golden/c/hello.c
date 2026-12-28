@@ -28,8 +28,10 @@ typedef struct ag_fn { void (*invoke)(void *env, const void *const *args, void *
 _Static_assert(sizeof(ag_fn) == 16u, "ag_fn layout");
 _Static_assert(AEGIR_RT_ABI_VERSION == 7u, "runtime ABI");
 typedef struct ag_slot_bool { bool v; } ag_slot_bool;
+typedef struct ag_slot_i8 { int8_t v; } ag_slot_i8;
 typedef struct ag_slot_i32 { int32_t v; } ag_slot_i32;
 typedef struct ag_slot_i64 { int64_t v; } ag_slot_i64;
+typedef struct ag_slot_u8 { uint8_t v; } ag_slot_u8;
 typedef struct ag_slot_u32 { uint32_t v; } ag_slot_u32;
 typedef struct ag_slot_u64 { uint64_t v; } ag_slot_u64;
 typedef struct ag_slot_f32 { float v; } ag_slot_f32;
@@ -38,7 +40,7 @@ typedef struct ag_slot_str { ag_str v; } ag_slot_str;
 
 static const uint8_t ag_strtab_0[13] = {0x68, 0x65, 0x6C, 0x6C, 0x6F, 0x2C, 0x20, 0x77, 0x6F, 0x72, 0x6C, 0x64, 0x21};
 
-typedef struct ag_ty_14 {
+typedef struct ag_ty_16 {
     uint32_t tag;
     union {
         struct {
@@ -48,9 +50,9 @@ typedef struct ag_ty_14 {
             int64_t f0;
         } v1;
     } u;
-} ag_ty_14;
-_Static_assert(sizeof(ag_ty_14) == 24u, "enum layout");
-_Static_assert(offsetof(ag_ty_14, tag) == 0u, "enum tag");
+} ag_ty_16;
+_Static_assert(sizeof(ag_ty_16) == 24u, "enum layout");
+_Static_assert(offsetof(ag_ty_16, tag) == 0u, "enum tag");
 
 
 static int32_t ag_fn_0(void);
@@ -73,7 +75,13 @@ static void ag_fn_16(void);
 static void ag_fn_17(void);
 static void ag_fn_18(void);
 static void ag_fn_19(void);
-static void ag_fn_20(ag_ty_14 ag_l0);
+static void ag_fn_20(void);
+static void ag_fn_21(void);
+static void ag_fn_22(void);
+static void ag_fn_23(void);
+static void ag_fn_24(void);
+static void ag_fn_25(void);
+static void ag_fn_26(ag_ty_16 ag_l0);
 
 static int32_t ag_fn_0(void) {
 #line 4 "examples/tour/hello.agr"
@@ -160,7 +168,31 @@ static void ag_fn_19(void) {
     return;
 }
 
-static void ag_fn_20(ag_ty_14 ag_l0) {
+static void ag_fn_20(void) {
+    return;
+}
+
+static void ag_fn_21(void) {
+    return;
+}
+
+static void ag_fn_22(void) {
+    return;
+}
+
+static void ag_fn_23(void) {
+    return;
+}
+
+static void ag_fn_24(void) {
+    return;
+}
+
+static void ag_fn_25(void) {
+    return;
+}
+
+static void ag_fn_26(ag_ty_16 ag_l0) {
 #line 53 "examples/tour/hello.agr"
     if (!(ag_l0.tag == UINT32_C(0))) goto L9;
     rt_str_release_fast(ag_l0.u.v0.f0.ptr, ag_l0.u.v0.f0.len);
@@ -194,6 +226,12 @@ int main(int argc, char **argv) {
     (void)&ag_fn_18;
     (void)&ag_fn_19;
     (void)&ag_fn_20;
+    (void)&ag_fn_21;
+    (void)&ag_fn_22;
+    (void)&ag_fn_23;
+    (void)&ag_fn_24;
+    (void)&ag_fn_25;
+    (void)&ag_fn_26;
     int32_t ag_rc = ag_fn_0();
     if (rt_exc_pending()) rt_exc_trap_uncaught();
     return (int)((uint32_t)ag_rc & 0xFFu);

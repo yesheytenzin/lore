@@ -257,6 +257,7 @@ typedef struct LintCtx {
     size_t scope_caps[260];
     size_t scope_depth;
     bool is_entry;
+    bool suppress_empty_block;
     const SuppressList *suppress;
 } LintCtx;
 
@@ -560,8 +561,12 @@ static void lint_expr(LintCtx *x, Expr *e) {
         break;
     case EX_SLICE:
         lint_expr(x, e->u.slice.base);
-        lint_expr(x, e->u.slice.lo);
-        lint_expr(x, e->u.slice.hi);
+        if (e->u.slice.lo != NULL) {
+            lint_expr(x, e->u.slice.lo);
+        }
+        if (e->u.slice.hi != NULL) {
+            lint_expr(x, e->u.slice.hi);
+        }
         break;
     case EX_ARRAY_LIT:
         for (i = 0; i < e->u.array_lit.count; i++) {
@@ -678,6 +683,10 @@ static void lint_warn_ignored(LintCtx *x, Expr *e) {
     if (t == TID_INVALID || (size_t)t >= x->prog->ntypes) {
         return;
     }
+    if (e->kind == EX_CALL && e->u.call.callee.len == 7 &&
+        memcmp(e->u.call.callee.data, "vec_pop", 7) == 0) {
+        return; /* discarding a popped value is intentional */
+    }
     if (x->prog->types[t].kind == TY_ENUM &&
         x->prog->types[t].en != NULL) {
         const EnumDecl *ed = x->prog->types[t].en;
@@ -694,7 +703,8 @@ static void lint_block(LintCtx *x, Stmt *b, bool is_function_body) {
     size_t i;
     bool unreachable = false;
     bool warned_unreachable = false;
-    if (!is_function_body && b->u.block.count == 0) {
+    if (!is_function_body && b->u.block.count == 0 &&
+        !x->suppress_empty_block) {
         (void)lint_push(&x->raw, "W0106", "empty block",
                         b->span.offset, b->span.len, false, 0, 0, NULL);
     }
@@ -856,7 +866,12 @@ static void lint_stmt(LintCtx *x, Stmt *st, bool control_body) {
                 }
             }
             lint_expr(x, arm->guard);
-            lint_stmt(x, arm->body, false);
+            {
+                bool saved = x->suppress_empty_block;
+                x->suppress_empty_block = true;
+                lint_stmt(x, arm->body, false);
+                x->suppress_empty_block = saved;
+            }
             pop_scope_l(x);
         }
         break;

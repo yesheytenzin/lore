@@ -33,6 +33,7 @@ MAX_FILE_SIZE = 16_777_216
 MAX_IDENT = 255
 MAX_INT = 18_446_744_073_709_551_615
 MAX_STRING = 65_535
+MAX_RUNTIME_STRING = 0x7FFFFFFF
 MAX_BLOCK_DEPTH = 256
 MAX_STMT_DEPTH = 256
 MAX_EXPR_DEPTH = 256
@@ -165,6 +166,8 @@ DIAG_BASE = {
 BUILTIN_SIGS = {
     "print_i32": (["i32"], "void"),
     "print_i64": (["i64"], "void"),
+    "print_i8": (["i8"], "void"),
+    "print_u8": (["u8"], "void"),
     "print_u32": (["u32"], "void"),
     "print_u64": (["u64"], "void"),
     "print_f32": (["f32"], "void"),
@@ -175,6 +178,8 @@ BUILTIN_SIGS = {
     "chan_create": (["i32"], "chan"),
     "chan_send": (["chan", "i64"], "bool"),
     "chan_recv": (["chan", ("&mut", "i64")], "bool"),
+    "chan_recv_opt": (["chan"], "Option"),
+    "chan_try_recv_opt": (["chan"], "Option"),
     "chan_close": (["chan"], "void"),
     "mutex_create": ([], "mutex"),
     "mutex_lock": (["mutex"], "void"),
@@ -198,6 +203,7 @@ BUILTIN_SIGS = {
     "eprint_str": (["str"], "void"),
     "eprint_nl": ([], "void"),
     "fs_read_file": (["str", ("&mut", "str")], "bool"),
+    "fs_list_dir": (["str", ("&mut", "str")], "bool"),
     "fs_write_file": (["str", "str"], "bool"),
     "fs_exists": (["str"], "bool"),
     "arg_count": ([], "i32"),
@@ -221,6 +227,7 @@ BUILTIN_SIGS = {
     "task_sleep_ms": (["i64"], "bool"),
     "task_set_workers": (["i32"], "void"),
     "thread_yield": ([], "void"),
+    "exit": (["i32"], "void"),
     "clock_now_ms": ([], "i64"),
     "timer_after": (["i64"], "i64"),
     "timer_expired": (["i64"], "bool"),
@@ -247,24 +254,27 @@ RAW_BUILTIN_SIGS = {
 
 BUILTIN_NAMES = set(BUILTIN_SIGS) | set(RAW_BUILTIN_SIGS) | {
     "slot_load", "slot_store", "slot_get_opt", "slot_try_push",
-    "slice_len",
+    "slot_load_len", "slot_replace_len", "slice_len",
 }
 
 # These trust the caller about element types and initialized slots, so they are
 # only available inside `unchecked`.
 RAW_SLOT_BUILTINS = {
     "buf_reserve", "buf_free", "slot_load", "slot_store", "slot_get_opt",
-    "slot_try_push",
+    "slot_try_push", "slot_load_len", "slot_replace_len",
 }
 
-INT_TYPES = ("i32", "i64", "u32", "u64")
-SIGNED_TYPES = ("i32", "i64")
-UNSIGNED_TYPES = ("u32", "u64")
+INT_TYPES = ("i8", "i32", "i64", "u8", "u32", "u64")
+SIGNED_TYPES = ("i8", "i32", "i64")
+UNSIGNED_TYPES = ("u8", "u32", "u64")
+MASK8 = (1 << 8) - 1
 FLOAT_TYPES = ("f32", "f64")
-TYPE_NAMES = {"void", "bool", "i32", "i64", "u32", "u64", "f32", "f64",
-              "str", "chan", "mutex", "atomic"}
+TYPE_NAMES = {"void", "bool", "i8", "i32", "i64", "u8", "u32", "u64",
+              "f32", "f64", "str", "chan", "mutex", "atomic"}
 
 TYPE_RANGES = {
+    "i8": (-(1 << 7), (1 << 7) - 1),
+    "u8": (0, (1 << 8) - 1),
     "i32": (-(1 << 31), (1 << 31) - 1),
     "i64": (-(1 << 63), (1 << 63) - 1),
     "u32": (0, (1 << 32) - 1),
@@ -274,8 +284,10 @@ TYPE_RANGES = {
 KEYWORDS = {
     "void": "TYPE",
     "bool": "TYPE",
+    "i8": "TYPE",
     "i32": "TYPE",
     "i64": "TYPE",
+    "u8": "TYPE",
     "u32": "TYPE",
     "u64": "TYPE",
     "f32": "TYPE",
@@ -430,6 +442,16 @@ def is_digit(b):
     return 48 <= b <= 57
 
 
+def hex_value(b):
+    if 48 <= b <= 57:
+        return b - 48
+    if 97 <= b <= 102:
+        return b - 97 + 10
+    if 65 <= b <= 70:
+        return b - 65 + 10
+    return None
+
+
 class Lexer:
     def __init__(self, data):
         self.orig = data
@@ -495,8 +517,16 @@ class Lexer:
                 tokens.append(Token("PUNCT", "/", None, line, col, off))
                 continue
             if b == 0x22:  # '"'
-                tokens.append(self.scan_string())
+                if data[self.i:self.i + 3] == b'"""':
+                    tokens.append(self.scan_string(multiline=True))
+                else:
+                    tokens.append(self.scan_string())
                 continue
+            if b == 0x72:  # 'r' raw string prefix
+                hashes = self.raw_prefix_len()
+                if hashes is not None:
+                    tokens.append(self.scan_string(raw=True, hashes=hashes))
+                    continue
             if b == 0x24 and self.i + 1 < n and data[self.i + 1] == 0x22:
                 self.scan_interp_string(0, tokens)
                 continue
@@ -605,6 +635,32 @@ class Lexer:
                     break
             return p
 
+        if (start + 2 < n and data[start] == 0x30 and
+                data[start + 1] in (0x78, 0x58) and
+                hex_value(data[start + 2]) is not None):
+            p = start + 2
+            val = 0
+            overflow = False
+            while p < n:
+                b = data[p]
+                if b == 0x5F and p + 1 < n and hex_value(data[p + 1]) is not None:
+                    p += 1
+                    continue
+                d = hex_value(b)
+                if d is None:
+                    break
+                if not overflow:
+                    if val > (MAX_INT - d) // 16:
+                        overflow = True
+                    else:
+                        val = val * 16 + d
+                p += 1
+            if overflow:
+                self.error("E0106", line, col)
+            self.col += p - self.i
+            self.i = p
+            text = data[start:p].decode("ascii")
+            return Token("INT", text, val, line, col, start)
         p = scan_group(start)
         int_end = p
         is_float = False
@@ -642,13 +698,32 @@ class Lexer:
         text = data[start:int_end].decode("ascii")
         return Token("INT", text, val, line, col, start)
 
-    def scan_string(self):
+    def raw_prefix_len(self):
+        data = self.data
+        n = self.n
+        p = self.i + 1
+        hashes = 0
+        while p < n and data[p] == 0x23:
+            hashes += 1
+            p += 1
+        if p < n and data[p] == 0x22:
+            return hashes
+        return None
+
+    def scan_string(self, multiline=False, raw=False, hashes=0):
         data = self.data
         n = self.n
         open_line, open_col = self.line, self.col
         start = self.i
-        self.i += 1
-        self.col += 1
+        if raw:
+            self.i += 2 + hashes
+            self.col += 2 + hashes
+        elif multiline:
+            self.i += 3
+            self.col += 3
+        else:
+            self.i += 1
+            self.col += 1
         decoded = bytearray()
         escapes = {ord("n"): 0x0A, ord("t"): 0x09, ord("r"): 0x0D, ord("\\"): 0x5C,
                    ord('"'): 0x22, ord("0"): 0x00}
@@ -656,21 +731,60 @@ class Lexer:
             if self.i >= n:
                 self.error("E0102", open_line, open_col)
             b = data[self.i]
-            if b == 0x22:  # closing quote
+            if raw:
+                if b == 0x22:
+                    closes = True
+                    for k in range(hashes):
+                        if self.i + 1 + k >= n or data[self.i + 1 + k] != 0x23:
+                            closes = False
+                            break
+                    if closes:
+                        self.i += 1 + hashes
+                        self.col += 1 + hashes
+                        return Token("STR", "", bytes(decoded), open_line,
+                                     open_col, start)
+                if b == 0 or b == 0x7F or (b < 0x20 and b not in (0x09, 0x0A, 0x0D)):
+                    self.error("E0101")
+                if b < 0x80:
+                    decoded.append(b)
+                    if len(decoded) > MAX_STRING:
+                        self.error("E0107", open_line, open_col)
+                    self.advance_byte()
+                    continue
+                nseq = utf8_seq_len(data, self.i)
+                if nseq is None:
+                    self.error("E0101")
+                decoded.extend(data[self.i:self.i + nseq])
+                if len(decoded) > MAX_STRING:
+                    self.error("E0107", open_line, open_col)
+                self.i += nseq
+                self.col += nseq
+                continue
+            if multiline:
+                if data[self.i:self.i + 3] == b'"""':
+                    self.i += 3
+                    self.col += 3
+                    return Token("STR", "", bytes(decoded), open_line,
+                                 open_col, start)
+            elif b == 0x22:  # closing quote
                 self.i += 1
                 self.col += 1
                 return Token("STR", "", bytes(decoded), open_line, open_col, start)
-            if b == 0x0A or b == 0x0D:
+            if not multiline and (b == 0x0A or b == 0x0D):
                 self.error("E0102", open_line, open_col)
             if b == 0x5C:  # backslash
                 bs_line, bs_col = self.line, self.col
                 if self.i + 1 >= n:
+                    if multiline:
+                        self.error("E0104", bs_line, bs_col)
                     self.error("E0102", open_line, open_col)
                 nb = data[self.i + 1]
                 if nb == 0:
                     # Raw NUL is forbidden anywhere, including after a backslash.
                     self.error("E0101", bs_line, bs_col + 1)
                 if nb == 0x0A or nb == 0x0D:
+                    if multiline:
+                        self.error("E0104", bs_line, bs_col)
                     self.error("E0102", open_line, open_col)
                 if nb in escapes:
                     decoded.append(escapes[nb])
@@ -679,8 +793,27 @@ class Lexer:
                     self.i += 2
                     self.col += 2
                     continue
+                if nb == 0x78:
+                    if self.i + 3 >= n:
+                        self.error("E0104", bs_line, bs_col)
+                    hi = hex_value(data[self.i + 2])
+                    lo = hex_value(data[self.i + 3])
+                    if hi is None or lo is None:
+                        self.error("E0104", bs_line, bs_col)
+                    decoded.append(hi * 16 + lo)
+                    if len(decoded) > MAX_STRING:
+                        self.error("E0107", open_line, open_col)
+                    self.i += 4
+                    self.col += 4
+                    continue
                 self.error("E0104", bs_line, bs_col)
             if b == 0 or b < 0x20 or b == 0x7F:
+                if multiline and b in (0x09, 0x0A, 0x0D):
+                    decoded.append(b)
+                    if len(decoded) > MAX_STRING:
+                        self.error("E0107", open_line, open_col)
+                    self.advance_byte()
+                    continue
                 self.error("E0101")
             if b < 0x80:
                 decoded.append(b)
@@ -697,7 +830,6 @@ class Lexer:
                 self.error("E0107", open_line, open_col)
             self.i += nseq
             self.col += nseq
-
 
     def scan_interp_string(self, depth, out):
         data = self.data
@@ -744,6 +876,19 @@ class Lexer:
                     chunk.append(escapes[nb])
                     self.i += 1
                     self.col += 1
+                    continue
+                if nb == 0x78:
+                    if self.i + 2 >= n:
+                        self.error("E0104", bs_line, bs_col)
+                    hi = hex_value(data[self.i + 1])
+                    lo = hex_value(data[self.i + 2])
+                    if hi is None or lo is None:
+                        self.error("E0104", bs_line, bs_col)
+                    if total + len(chunk) + 1 > MAX_STRING:
+                        self.error("E0107", quote_line, quote_col)
+                    chunk.append(hi * 16 + lo)
+                    self.i += 3
+                    self.col += 3
                     continue
                 self.error("E0104", bs_line, bs_col)
             if b == 0x7B:
@@ -859,8 +1004,16 @@ class Lexer:
                 self.scan_interp_string(depth + 1, out)
                 continue
             if b == 0x22:
-                out.append(self.scan_string())
+                if data[self.i:self.i + 3] == b'"""':
+                    out.append(self.scan_string(multiline=True))
+                else:
+                    out.append(self.scan_string())
                 continue
+            if b == 0x72:  # 'r' raw string prefix
+                hashes = self.raw_prefix_len()
+                if hashes is not None:
+                    out.append(self.scan_string(raw=True, hashes=hashes))
+                    continue
             if is_digit(b):
                 out.append(self.scan_number())
                 continue
@@ -900,7 +1053,8 @@ class TypeRef:
     __slots__ = ("is_ref", "ref_mut", "is_builtin", "name", "token",
                  "start_tok", "resolved", "type_args", "array_len",
                  "is_slice", "is_ptr", "ptr_mut", "is_fn", "fn_params",
-                 "fn_ret", "is_projection", "proj_tok", "proj_name")
+                 "fn_ret", "is_projection", "proj_tok", "proj_name",
+                 "is_resolved", "slice_elem")
 
     def __init__(self, is_ref, ref_mut, is_builtin, name, token, start_tok,
                  type_args=None, array_len=0, is_slice=False, is_ptr=False,
@@ -923,6 +1077,8 @@ class TypeRef:
         self.is_projection = False
         self.proj_tok = None
         self.proj_name = None
+        self.is_resolved = False
+        self.slice_elem = None
 
 
 def view_arg_matches(have, want):
@@ -969,11 +1125,19 @@ def is_array_type(t):
     return isinstance(t, tuple) and t[0] == "array"
 
 
+def unwrap_expr(e):
+    while isinstance(e, Group):
+        e = e.inner
+    return e
+
+
 def is_move_type(t):
     if t == "Thread":
         return True
     if isinstance(t, tuple) and t[0] == "array":
         return is_ref_type(t[1])
+    if isinstance(t, tuple) and t[0] == "struct":
+        return t[1] not in COPY_STRUCT_NAMES
     return isinstance(t, tuple) and t[0] in ("struct", "enum")
 
 
@@ -1019,7 +1183,7 @@ def is_numeric_type(t):
 
 
 def is_scalar_type(t):
-    return t in ("bool", "i32", "i64", "u32", "u64", "f32", "f64", "str")
+    return t in ("bool", "i8", "i32", "i64", "u8", "u32", "u64", "f32", "f64", "str")
 
 
 def handle_kind_of(t):
@@ -1046,8 +1210,13 @@ def make_handle_type(kind, payload):
     return (kind, payload)
 
 
+COPY_STRUCT_NAMES = set()
+
+
 def is_copy_value_type(t):
-    if t in ("bool", "i32", "i64", "u32", "u64", "f32", "f64", "str",
+    if isinstance(t, tuple) and t[0] == "struct" and t[1] in COPY_STRUCT_NAMES:
+        return True
+    if t in ("bool", "i8", "i32", "i64", "u8", "u32", "u64", "f32", "f64", "str",
              "chan", "mutex", "atomic", "buf"):
         return True
     if is_ref_like_type(t) or is_ptr_type(t):
@@ -1093,7 +1262,7 @@ def is_share_type(t, structs=None, enums=None, seen=None):
                        for vd in ed.variants for ptr in vd.payload)
         finally:
             seen.discard(t)
-    return t in ("bool", "i32", "i64", "u32", "u64", "f32", "f64", "str") or \
+    return t in ("bool", "i8", "i32", "i64", "u8", "u32", "u64", "f32", "f64", "str") or \
         handle_kind_of(t) is not None
 
 
@@ -1134,7 +1303,7 @@ def is_send_type(t, structs=None, enums=None, seen=None):
 
 
 def is_ffi_safe_type(t, structs, seen=None):
-    if t in ("bool", "i32", "i64", "u32", "u64", "f32", "f64", "str"):
+    if t in ("bool", "i8", "i32", "i64", "u8", "u32", "u64", "f32", "f64", "str"):
         return True
     if is_slice_type(t):
         return True
@@ -1261,7 +1430,7 @@ class VariantDecl:
 
 class StructDecl:
     __slots__ = ("name_tok", "fields", "typ", "type_params", "drop_fn",
-                 "repr_c", "is_pub", "module", "is_sealed")
+                 "repr_c", "is_copy", "is_pub", "module", "is_sealed")
 
     def __init__(self, name_tok, fields, type_params=None):
         self.name_tok = name_tok
@@ -1271,6 +1440,7 @@ class StructDecl:
         self.type_params = type_params if type_params is not None else []
         self.drop_fn = None
         self.repr_c = False
+        self.is_copy = False
         self.is_pub = False
         self.module = None
 
@@ -1294,7 +1464,8 @@ class FunctionDecl:
                  "result_sym", "old_syms", "type_params", "bindings",
                  "bind_gps", "is_drop", "drop_type_tok", "is_export",
                  "is_prototype", "is_impl_method", "impl_decl",
-                 "trait_method", "may_throw", "is_pub", "module")
+                 "trait_method", "may_throw", "is_pub", "module", "is_test",
+                 "source_name")
 
     def __init__(self, ret_type, name_tok, params, body, is_extern=False,
                  abi=None, abi_tok=None, clauses=None, type_params=None,
@@ -1325,6 +1496,8 @@ class FunctionDecl:
         self.may_throw = False
         self.is_pub = False
         self.module = None
+        self.is_test = False
+        self.source_name = None
 
 
 class ConstDecl:
@@ -1601,11 +1774,11 @@ class GotoStmt:
 class MatchPattern:
     __slots__ = ("kind", "tok", "enum_tok", "variant_tok", "bind_toks",
                  "bool_value", "int_neg", "int_value", "variant_index",
-                 "bind_syms")
+                 "bind_syms", "bind_by_ref", "int_alts", "int_ranges")
 
     def __init__(self, kind, tok, enum_tok=None, variant_tok=None,
                  bind_toks=None, bool_value=False, int_neg=False,
-                 int_value=0):
+                 int_value=0, int_alts=None):
         self.kind = kind
         self.tok = tok
         self.enum_tok = enum_tok
@@ -1616,6 +1789,9 @@ class MatchPattern:
         self.int_value = int_value
         self.variant_index = None
         self.bind_syms = []
+        self.bind_by_ref = []
+        self.int_alts = int_alts
+        self.int_ranges = None
 
 
 class MatchArm:
@@ -1629,7 +1805,8 @@ class MatchArm:
 
 
 class MatchStmt:
-    __slots__ = ("kw_tok", "scrutinee", "arms", "close_tok", "owned_sym")
+    __slots__ = ("kw_tok", "scrutinee", "arms", "close_tok", "owned_sym",
+                 "derefs")
 
     def __init__(self, kw_tok, scrutinee, arms, close_tok):
         self.kw_tok = kw_tok
@@ -1637,6 +1814,7 @@ class MatchStmt:
         self.arms = arms
         self.close_tok = close_tok
         self.owned_sym = None  # hidden owner of a drop-managed scrutinee
+        self.derefs = 0  # reference layers a reference match reads through
 
 
 class FieldInit:
@@ -1798,13 +1976,16 @@ class MethodCall(Expr):
 
 
 class Borrow(Expr):
-    __slots__ = ("is_mut", "amp_tok", "operand")
+    __slots__ = ("is_mut", "amp_tok", "operand", "temp_root",
+                 "temp_root_type")
 
     def __init__(self, is_mut, amp_tok, operand):
         super().__init__((amp_tok.line, amp_tok.col))
         self.is_mut = is_mut
         self.amp_tok = amp_tok
         self.operand = operand
+        self.temp_root = None
+        self.temp_root_type = None
 
 
 class Cast(Expr):
@@ -1879,7 +2060,7 @@ class VariantCtor(Expr):
 
 class Index(Expr):
     __slots__ = ("base", "idx", "bracket_tok", "sym", "array_type",
-                 "str_index")
+                 "str_index", "index_is_slice")
 
     def __init__(self, base, idx, bracket_tok):
         super().__init__(base.pos)
@@ -1889,11 +2070,14 @@ class Index(Expr):
         self.sym = None
         self.array_type = None
         self.str_index = False
+        self.index_is_slice = False
 
 
 class SliceExpr(Expr):
     __slots__ = ("base", "lo", "hi", "bracket_tok", "dotdot_tok",
-                 "array_type", "slice_from_array", "base_sym")
+                 "array_type", "slice_from_array", "slice_from_vec",
+                 "base_sym", "data_field", "len_field", "vec_type",
+                 "borrow_root", "origin_external")
 
     def __init__(self, base, lo, hi, bracket_tok, dotdot_tok):
         super().__init__(base.pos)
@@ -1904,17 +2088,24 @@ class SliceExpr(Expr):
         self.dotdot_tok = dotdot_tok
         self.array_type = None
         self.slice_from_array = False
+        self.slice_from_vec = False
         self.base_sym = None
+        self.data_field = None
+        self.len_field = None
+        self.vec_type = None
+        self.borrow_root = None
+        self.origin_external = False
 
 
 class ArrayLit(Expr):
-    __slots__ = ("items", "tok", "array_type")
+    __slots__ = ("items", "tok", "array_type", "repeat_count")
 
-    def __init__(self, tok, items):
+    def __init__(self, tok, items, repeat_count=1):
         super().__init__((tok.line, tok.col))
         self.items = items
         self.tok = tok
         self.array_type = None
+        self.repeat_count = repeat_count
 
 
 class Spawn(Expr):
@@ -1927,7 +2118,8 @@ class Spawn(Expr):
         self.is_async = is_async
         self.is_scoped = False
 class MatchExpr(Expr):
-    __slots__ = ("kw_tok", "scrutinee", "arms", "close_tok", "owned_sym")
+    __slots__ = ("kw_tok", "scrutinee", "arms", "close_tok", "owned_sym",
+                 "derefs")
 
     def __init__(self, kw_tok, scrutinee, arms, close_tok):
         super().__init__((kw_tok.line, kw_tok.col))
@@ -1936,6 +2128,7 @@ class MatchExpr(Expr):
         self.arms = arms
         self.close_tok = close_tok
         self.owned_sym = None  # hidden owner of a drop-managed scrutinee
+        self.derefs = 0  # reference layers a reference match reads through
 
 
 class FormatSpec:
@@ -2154,18 +2347,24 @@ class Parser:
             if self.cur.is_punct("["):
                 self.advance()
                 elem = self.parse_type()
-                if (elem.is_ref or elem.is_slice or elem.is_ptr or
-                        elem.array_len):
-                    self.error("E0343", elem.start_tok,
-                               detail="slice element type must be a Copy scalar")
+                if elem.is_ref or elem.is_slice:
+                    self.error(
+                        "E0343", elem.start_tok,
+                        detail="slice element type cannot be a reference or slice")
                 if not self.cur.is_punct("]"):
                     self.error("E0202", detail="expected ']'")
                 self.advance()
                 if self.cur.is_punct("["):
                     self.error("E0343", self.cur,
                                detail="slice types cannot have array suffixes")
-                return TypeRef(True, ref_mut, elem.is_builtin, elem.name,
-                               elem.token, start, is_slice=True)
+                tr = TypeRef(True, ref_mut, elem.is_builtin, elem.name,
+                             elem.token, start,
+                             type_args=list(elem.type_args), is_slice=True)
+                tr.is_projection = elem.is_projection
+                tr.proj_tok = elem.proj_tok
+                tr.proj_name = elem.proj_name
+                tr.slice_elem = copy.deepcopy(elem)
+                return tr
         tok = self.cur
         if tok.kind == "KW" and tok.text == "fn":
             self.advance()
@@ -2176,6 +2375,8 @@ class Parser:
                     fn_params.append(self.parse_type())
                     if self.cur.is_punct(","):
                         self.advance()
+                        if self.cur.is_punct(")"):
+                            break
                         continue
                     if self.cur.is_punct(")"):
                         break
@@ -2312,6 +2513,20 @@ class Parser:
                 an = self.cur
                 if an.kind != "IDENT":
                     self.error("E0351", an, detail="expected attribute name")
+                if an.text == "test":
+                    self.advance()
+                    if not self.is_type_start(self.cur):
+                        self.error("E0351", at,
+                                   detail="@test applies only to function declarations")
+                    fn = finish(self.parse_function_decl(), pub_tok)
+                    fn.is_test = True
+                    if fn.is_prototype:
+                        protos.append(fn)
+                        items.append(("prototype", fn))
+                    else:
+                        funcs.append(fn)
+                        items.append(("function", fn))
+                    continue
                 if an.text == "thread_local":
                     self.advance()
                     if not self.cur.is_kw("global"):
@@ -2321,6 +2536,21 @@ class Parser:
                     gd.thread_local = True
                     globals_.append(gd)
                     items.append(("global", gd))
+                    continue
+                if an.text == "copy":
+                    self.advance()
+                    if not self.cur.is_kw("struct"):
+                        self.error("E0351", at,
+                                   detail="@copy applies only to struct declarations")
+                    sd = self.parse_struct()
+                    if sd.type_params:
+                        self.error("E0351", at,
+                                   detail="@copy structs cannot be generic")
+                    sd.is_copy = True
+                    COPY_STRUCT_NAMES.add(sd.name_tok.text)
+                    finish(sd, pub_tok)
+                    structs.append(sd)
+                    items.append(("struct", sd))
                     continue
                 if an.text != "repr":
                     self.error("E0351", an, detail="unknown attribute")
@@ -2636,6 +2866,9 @@ class Parser:
             params.append(Param(type_ref, name_tok))
             if self.cur.is_punct(","):
                 self.advance()
+                if self.cur.is_punct(")"):
+                    self.advance()
+                    return params
                 continue
             if self.cur.is_punct(")"):
                 self.advance()
@@ -2705,6 +2938,8 @@ class Parser:
                     payload.append(self.parse_type())
                     if self.cur.is_punct(","):
                         self.advance()
+                        if self.cur.is_punct(")"):
+                            break
                         continue
                     if self.cur.is_punct(")"):
                         break
@@ -2714,7 +2949,7 @@ class Parser:
             if self.cur.is_punct(","):
                 self.advance()
                 if self.cur.is_punct("}"):
-                    self.error("E0202", detail="expected variant name")
+                    break
                 continue
             if self.cur.is_punct("}"):
                 break
@@ -2967,13 +3202,20 @@ class Parser:
             return self.parse_expr_or_assign()
         self.error("E0201")
 
+    def is_lvalue_base(self, e):
+        while isinstance(e, Group):
+            e = e.inner
+        if isinstance(e, (Borrow, Call, MethodCall)):
+            return True
+        return self.is_syntax_lvalue(e)
+
     def is_syntax_lvalue(self, e):
         if isinstance(e, Var):
             return True
         if isinstance(e, Field):
-            return self.is_syntax_lvalue(e.base)
+            return self.is_lvalue_base(e.base)
         if isinstance(e, Index):
-            return self.is_syntax_lvalue(e.base)
+            return self.is_lvalue_base(e.base)
         if isinstance(e, Unary) and e.op == "*":
             return True
         return False
@@ -3105,14 +3347,72 @@ class Parser:
         self.expect_punct(";")
         return ReturnStmt(tok, expr)
 
+    def parse_int_bound_pattern(self):
+        tok = self.cur
+        if tok.is_punct("-"):
+            self.advance()
+            num = self.cur
+            if num.kind != "INT":
+                self.error("E0202", detail="expected integer literal pattern")
+            self.advance()
+            return (-num.value, tok)
+        if tok.kind != "INT":
+            self.error("E0202", tok, detail="expected integer literal pattern")
+        self.advance()
+        return (tok.value, tok)
+
+    def parse_int_pattern_alts(self, tok):
+        alts = []
+        while True:
+            cur = self.cur
+            is_const = False
+            name = None
+            if cur.kind == "IDENT":
+                is_const = True
+                name = cur.text
+                self.advance()
+                lo_val = 0
+            else:
+                lo_val, _ = self.parse_int_bound_pattern()
+            has_hi = False
+            hi_val = 0
+            inclusive = False
+            if self.cur.is_punct(".."):
+                if is_const:
+                    self.error("E0202", self.cur,
+                               detail="range pattern cannot start at a constant")
+                self.advance()
+                if self.cur.is_punct("="):
+                    inclusive = True
+                    self.advance()
+                has_hi = True
+                hi_val, _ = self.parse_int_bound_pattern()
+            alts.append({"is_const": is_const, "name": name,
+                         "lo_neg": lo_val < 0, "lo_val": abs(lo_val),
+                         "has_hi": has_hi, "hi_neg": hi_val < 0,
+                         "hi_val": abs(hi_val), "inclusive": inclusive,
+                         "tok": tok})
+            if self.cur.is_punct("|"):
+                self.advance()
+                continue
+            break
+        pat = MatchPattern("int", tok, int_neg=alts[0]["lo_neg"],
+                           int_value=alts[0]["lo_val"], int_alts=alts)
+        return pat
+
     def parse_pattern(self):
         tok = self.cur
         if tok.kind == "IDENT":
             if tok.text == "_":
                 self.advance()
                 return MatchPattern("wildcard", tok)
-            enum_tok = self.advance()
-            self.expect_punct("::")
+            if not self.peek_punct(1, "::") if hasattr(self, "peek_punct") else True:
+                pass
+            enum_tok = tok
+            self.advance()
+            if not self.cur.is_punct("::"):
+                return self.parse_int_pattern_alts(enum_tok)
+            self.advance()
             if self.cur.kind != "IDENT":
                 self.error("E0202", detail="expected variant name")
             variant_tok = self.advance()
@@ -3127,6 +3427,8 @@ class Parser:
                     binds.append(self.advance())
                     if self.cur.is_punct(","):
                         self.advance()
+                        if self.cur.is_punct(")"):
+                            break
                         continue
                     if self.cur.is_punct(")"):
                         break
@@ -3137,17 +3439,8 @@ class Parser:
         if tok.kind == "BOOL":
             self.advance()
             return MatchPattern("bool", tok, bool_value=tok.value)
-        if tok.kind == "INT":
-            self.advance()
-            return MatchPattern("int", tok, int_neg=False,
-                                int_value=tok.value)
-        if tok.is_punct("-"):
-            minus = self.advance()
-            if self.cur.kind != "INT":
-                self.error("E0202", detail="expected integer literal pattern")
-            num = self.advance()
-            return MatchPattern("int", minus, int_neg=True,
-                                int_value=num.value)
+        if tok.kind == "INT" or tok.is_punct("-"):
+            return self.parse_int_pattern_alts(tok)
         self.error("E0201", tok, detail="expected match arm")
 
     def parse_match_guard(self, depth):
@@ -3196,8 +3489,7 @@ class Parser:
                 if self.cur.is_punct(","):
                     self.advance()
                     if self.cur.is_punct("}"):
-                        self.error("E0202", self.cur,
-                                   detail="expected match arm")
+                        break
                     continue
                 if self.cur.is_punct("}"):
                     break
@@ -3363,10 +3655,14 @@ class Parser:
                     e = Field(e, ft, dot)
             else:
                 lb = self.advance()
-                idx = self.parse_expression(depth + 1)
+                idx = None
+                if not self.cur.is_punct(".."):
+                    idx = self.parse_expression(depth + 1)
                 if self.cur.is_punct(".."):
                     dd = self.advance()
-                    hi = self.parse_expression(depth + 1)
+                    hi = None
+                    if not self.cur.is_punct("]"):
+                        hi = self.parse_expression(depth + 1)
                     self.expect_punct("]")
                     e = SliceExpr(e, idx, hi, lb, dd)
                     continue
@@ -3384,6 +3680,9 @@ class Parser:
             args.append(self.parse_expression(inner_depth))
             if self.cur.is_punct(","):
                 self.advance()
+                if self.cur.is_punct(")"):
+                    self.advance()
+                    return args
                 continue
             if self.cur.is_punct(")"):
                 self.advance()
@@ -3485,17 +3784,30 @@ class Parser:
                 self.error("E0205", tok, detail="expression nesting depth exceeded")
             self.advance()
             items = []
+            repeat_count = 1
             if not self.cur.is_punct("]"):
                 while True:
                     items.append(self.parse_expression(depth + 1))
+                    if self.cur.is_punct(";"):
+                        if len(items) != 1:
+                            self.error("E0202", detail="array repeat takes one value")
+                        self.advance()
+                        cnt = self.cur
+                        if cnt.kind != "INT":
+                            self.error("E0202", cnt,
+                                       detail="array repeat count must be an integer literal")
+                        self.advance()
+                        repeat_count = cnt.value
                     if self.cur.is_punct(","):
                         self.advance()
+                        if self.cur.is_punct("]"):
+                            break
                         continue
                     if self.cur.is_punct("]"):
                         break
                     self.error("E0202", detail="expected ',' or ']'")
             self.expect_punct("]")
-            return ArrayLit(tok, items)
+            return ArrayLit(tok, items, repeat_count)
         if tok.is_kw("match"):
             return self.parse_match_expr(depth)
         if tok.is_kw("spawn") or tok.is_kw("async"):
@@ -3526,6 +3838,8 @@ class Parser:
                     params.append(Param(ptype, nt))
                     if self.cur.is_punct(","):
                         self.advance()
+                        if self.cur.is_punct(")"):
+                            break
                         continue
                     if self.cur.is_punct(")"):
                         break
@@ -3621,6 +3935,8 @@ class Parser:
                         fields.append(FieldInit(ft, val))
                         if self.cur.is_punct(","):
                             self.advance()
+                            if self.cur.is_punct("}"):
+                                break
                             continue
                         if self.cur.is_punct("}"):
                             break
@@ -3978,8 +4294,10 @@ def nll_expr_scan(e, name, in_defer, state):
         nll_expr_scan(e.idx, name, in_defer, state)
     elif isinstance(e, SliceExpr):
         nll_expr_scan(e.base, name, in_defer, state)
-        nll_expr_scan(e.lo, name, in_defer, state)
-        nll_expr_scan(e.hi, name, in_defer, state)
+        if e.lo is not None:
+            nll_expr_scan(e.lo, name, in_defer, state)
+        if e.hi is not None:
+            nll_expr_scan(e.hi, name, in_defer, state)
     elif isinstance(e, ArrayLit):
         for item in e.items:
             nll_expr_scan(item, name, in_defer, state)
@@ -4135,6 +4453,17 @@ class Sema:
         self.borrow_s = {}
         self.shared_view_field = None
         self.borrow_m = {}
+        self.defer_prots = []
+        self.defer_refs = []
+        self.defer_field_observe_hold = False
+        self.lvalue_observe_hold = False
+        self.slot_ref_order = {}
+        self.reserved_m = {}
+        self.reserved_seqs = set()
+        self.suspended_seqs = set()
+        self.mark_pos = {}
+        self.two_phase_depth = 0
+        self.move_assign_id = None
         self.marks = []
         self.nll_ctx = None
         self.cur_fn_has_goto = False
@@ -4179,6 +4508,7 @@ class Sema:
         self.local_fn_ctx = 0
         self.cur_module = None
         self.borrow_seq = 0
+        self.call_want = None
         self.carry = []
         self.active_matches = []
         self.slot_ref_src = {}
@@ -4413,6 +4743,18 @@ class Sema:
     def slot_ref_scope_get(self, sid):
         return self.slot_ref_scopes.get(sid, len(self.scopes))
 
+    def slot_ref_order_get(self, sid):
+        return self.slot_ref_order.get(sid, 0)
+
+    def slot_ref_order_bump(self, sid, order):
+        if order == 0:
+            return
+        cur = self.slot_ref_order.get(sid, 0)
+        if cur == -1 or order == -1:
+            self.slot_ref_order[sid] = -1
+        elif order > cur:
+            self.slot_ref_order[sid] = order
+
     def mark_lexical_borrow_at(self, sid, is_mut, depth):
         if is_mut:
             self.borrow_m[sid] = self.borrow_m.get(sid, 0) + 1
@@ -4441,123 +4783,221 @@ class Sema:
                 return None
         return None
 
+    def expr_place_local_order(self, e):
+        cur = e
+        while cur is not None:
+            if isinstance(cur, Group):
+                cur = cur.inner
+            elif isinstance(cur, Field):
+                cur = cur.base
+            elif isinstance(cur, Index):
+                cur = cur.base
+            elif isinstance(cur, Unary) and cur.op == "*":
+                return 0
+            else:
+                break
+        if isinstance(cur, Var) and not getattr(cur, "is_global", False):
+            sym = cur.sym
+            if sym is None:
+                sym, kind = self.lookup_lexical(cur.name)
+                if kind != "sym":
+                    return 0
+            if sym is not None:
+                return sym.id + 1
+        return 0
+
     def merge_ref_origins(self, exprs):
         has = False
         local = False
         scope = 0
+        ephemeral = False
+        order = 0
         for x in exprs:
             o = self.expr_ref_origin(x)
-            if o[0]:
-                has = True
-                if o[1]:
-                    local = True
-                    scope = max(scope, o[2])
+            if not o[0]:
+                continue
+            has = True
+            if o[3]:
+                ephemeral = True
+            if o[1]:
+                local = True
+                scope = max(scope, o[2])
+                if order == -1 or o[4] == -1:
+                    order = -1
+                elif o[4] > order:
+                    order = o[4]
         if not has:
-            return (True, True, len(self.scopes))
-        return (True, local, scope)
+            return (True, True, len(self.scopes), False, -1)
+        return (has, local, scope, ephemeral, order)
 
     def expr_ref_origin(self, e):
         if e is None or getattr(e, "typ", None) is None:
-            return (False, False, 0)
+            return (False, False, 0, False, 0)
         T = e.typ
-        if not self.type_contains_ref(T):
-            return (False, False, 0)
+        if (not self.type_contains_ref(T) and not is_slice_type(T) and
+                not (isinstance(e, Index) and
+                     getattr(e, "index_is_slice", False))):
+            return (False, False, 0, False, 0)
         cur = len(self.scopes)
         if isinstance(e, Group):
             return self.expr_ref_origin(e.inner)
         if isinstance(e, Var):
             sym = e.sym
             if sym is None:
-                return (True, True, cur)
+                sym, kind = self.lookup_lexical(e.name)
+                if kind != "sym":
+                    sym = None
+            if sym is None:
+                return (True, True, cur, False, -1)
             if self.ref_external.get(sym.id, False):
-                return (True, False, 0)
+                return (True, False, 0, False, 0)
             scope = self.slot_ref_scope_get(sym.id)
-            return (True, True, scope if scope else cur)
+            return (True, True, scope if scope else cur, False,
+                    self.slot_ref_order_get(sym.id))
         if isinstance(e, Borrow):
-            # A field reached through a reference lives where that reference
-            # points, not in this function.
+            op0 = unwrap_expr(e.operand)
+            if isinstance(op0, SliceExpr) and getattr(op0, "slice_from_vec", False):
+                if getattr(op0, "origin_external", False):
+                    return (True, False, 0, False, -1)
+                if op0.base is not None:
+                    o = self.expr_ref_origin(op0.base)
+                    if o[0] and not o[1]:
+                        return o
+                return (True, True, cur, False, -1)
+            if isinstance(op0, SliceExpr):
+                o = self.expr_ref_origin(op0.base)
+                if o[0]:
+                    return o
+                if not op0.slice_from_array:
+                    return (True, True, cur, False, -1)
+                return (False, False, 0, False, 0)
+            if isinstance(op0, (Field, Index)):
+                sroot = op0
+                slice_root = False
+                while sroot is not None:
+                    if isinstance(sroot, Group):
+                        sroot = sroot.inner
+                    elif isinstance(sroot, Field):
+                        sroot = sroot.base
+                    elif (isinstance(sroot, Index) and
+                          getattr(sroot, "index_is_slice", False)):
+                        slice_root = True
+                        sroot = sroot.base
+                    else:
+                        break
+                if slice_root:
+                    o = self.expr_ref_origin(sroot)
+                    if o[0]:
+                        return o
+                    return (True, True, cur, False, -1)
             via = self.borrow_path_ref_base(e.operand)
+            if (via is None and isinstance(op0, SliceExpr)
+                    and getattr(op0, "slice_from_vec", False)):
+                base = op0.base
+                if (isinstance(base, Var) and base.sym is not None and
+                        is_ref_type(base.sym.typ)):
+                    via = base
             if via is not None:
                 o = self.expr_ref_origin(via)
                 if o[0]:
                     return o
-            return (True, True, cur)
+            root = unwrap_expr(e.operand)
+            while isinstance(root, (Field, Index)):
+                root = unwrap_expr(root.base)
+            if root is None:
+                temp = True
+            elif (isinstance(root, (Var, Borrow)) or
+                  (isinstance(root, Unary) and root.op == "*")):
+                temp = False
+            elif isinstance(root, (Call, MethodCall)):
+                temp = not is_ref_type(getattr(root, "typ", None))
+            else:
+                temp = True
+            if temp:
+                return (True, True, cur, True, -1)
+            order = self.expr_place_local_order(e.operand)
+            return (True, True, cur, False, order if order != 0 else -1)
         if isinstance(e, MethodCall):
             return self.merge_ref_origins([e.receiver] + e.args)
         if isinstance(e, (Field, Index)):
-            base = e.base
-            o = self.expr_ref_origin(base)
+            if (not (isinstance(e, Index) and
+                     getattr(e, "index_is_slice", False)) and
+                    not self.type_contains_ref(T)):
+                return (False, False, 0, False, 0)
+            o = self.expr_ref_origin(e.base)
             if o[0]:
                 return o
-            return (True, True, cur)
+            return (True, True, cur, False, -1)
+        if isinstance(e, SliceExpr):
+            if not is_slice_type(T):
+                return (False, False, 0, False, 0)
+            o = self.expr_ref_origin(e.base)
+            if o[0]:
+                return o
+            return (True, True, cur, False, -1)
         if isinstance(e, Unary) and e.op == "*":
             o = self.expr_ref_origin(e.operand)
             if o[0]:
                 return o
-            return (True, True, cur)
+            return (True, True, cur, False, -1)
         if isinstance(e, StructLit):
-            has = False
-            local = False
-            scope = 0
-            for fi in e.fields:
-                o = self.expr_ref_origin(fi.value)
-                if o[0]:
-                    has = True
-                    if o[1]:
-                        local = True
-                        scope = max(scope, o[2])
-            if not has:
-                return (True, True, cur)
-            return (True, local, scope)
+            return self.merge_ref_origins([fi.value for fi in e.fields])
         if isinstance(e, VariantCtor):
             has = False
             local = False
             scope = 0
+            ephemeral = False
+            order = 0
             for arg in e.args:
                 o = self.expr_ref_origin(arg)
-                if o[0]:
-                    has = True
-                    if o[1]:
-                        local = True
-                        scope = max(scope, o[2])
-            return (has, local, scope)
+                if not o[0]:
+                    continue
+                has = True
+                if o[3]:
+                    ephemeral = True
+                if o[1]:
+                    local = True
+                    scope = max(scope, o[2])
+                    if order == -1 or o[4] == -1:
+                        order = -1
+                    elif o[4] > order:
+                        order = o[4]
+            return (has, local, scope, ephemeral, order)
         if isinstance(e, ArrayLit):
-            has = False
-            local = False
-            scope = 0
-            for item in e.items:
-                o = self.expr_ref_origin(item)
-                if o[0]:
-                    has = True
-                    if o[1]:
-                        local = True
-                        scope = max(scope, o[2])
-            if not has:
-                return (True, True, cur)
-            return (True, local, scope)
+            return self.merge_ref_origins(e.items)
         if isinstance(e, Call):
-            if e.resolved_name == "slot_load" and is_ref_type(T):
+            if e.resolved_name in ("slot_load", "slot_load_len") and \
+                    is_ref_type(T):
                 # The enclosing `unchecked` block vouches for the buffer.
-                return (True, False, 0)
+                return (True, False, 0, False, 0)
             return self.merge_ref_origins(e.args)
         if isinstance(e, MatchExpr):
             has = False
             local = False
             scope = 0
+            ephemeral = False
+            order = 0
             for arm in e.arms:
                 o = self.expr_ref_origin(arm.value)
-                if o[0]:
-                    has = True
-                    if o[1]:
-                        local = True
-                        scope = max(scope, o[2])
-            return (has, local, scope)
+                if not o[0]:
+                    continue
+                has = True
+                if o[3]:
+                    ephemeral = True
+                if o[1]:
+                    local = True
+                    scope = max(scope, o[2])
+                    if order == -1 or o[4] == -1:
+                        order = -1
+                    elif o[4] > order:
+                        order = o[4]
+            return (has, local, scope, ephemeral, order)
         if isinstance(e, TryExpr):
             o = self.expr_ref_origin(e.operand)
             if o[0]:
                 return o
-            return (True, True, cur)
-        return (False, False, 0)
+            return (True, True, cur, False, -1)
+        return (False, False, 0, False, 0)
 
     def in_shared_view(self, e):
         """True when `e` is on the path the current argument views as shared."""
@@ -4632,6 +5072,21 @@ class Sema:
         if isinstance(op, SliceExpr) and op.slice_from_array:
             self.mark_lexical_borrow(op.base_sym.id, e.is_mut)
             return
+        if isinstance(op, SliceExpr) and op.slice_from_vec:
+            if getattr(op, "borrow_root", None) is not None:
+                root = op.borrow_root
+                self.mark_lexical_borrow(
+                    root.id if hasattr(root, "id") else root, e.is_mut)
+            elif op.base_sym is not None:
+                self.mark_lexical_borrow(op.base_sym.id, e.is_mut)
+            return
+        if isinstance(op, Index) and getattr(op, "index_is_slice", False):
+            base = op.base
+            while isinstance(base, Group):
+                base = base.inner
+            if isinstance(base, Var) and base.sym is not None:
+                self.mark_lexical_borrow(base.sym.id, e.is_mut)
+            return
         root = self.expr_ref_holder_slot(op)
         if root is None:
             self.promote_stored_refs(self.borrow_path_ref_base(op))
@@ -4701,6 +5156,94 @@ class Sema:
             if (self.type_contains_ref(e.typ) or
                     self.type_contains_ref(e.operand.typ)):
                 self.promote_stored_refs(e.operand)
+
+    def add_expr_lexical_borrow(self, e, is_mut):
+        if e is None:
+            return
+        while isinstance(e, Group):
+            e = e.inner
+        if e is None:
+            return
+        if isinstance(e, Var):
+            if getattr(e, "is_global", False):
+                self.mark_lexical_borrow(("global", e.name), is_mut)
+            elif e.sym is not None:
+                self.mark_lexical_borrow(e.sym.id, is_mut)
+            return
+        if isinstance(e, SliceExpr) and e.slice_from_vec:
+            if getattr(e, "borrow_root", None) is not None:
+                root = e.borrow_root
+                self.mark_lexical_borrow(
+                    root.id if hasattr(root, "id") else root, is_mut)
+            elif e.base_sym is not None:
+                self.mark_lexical_borrow(e.base_sym.id, is_mut)
+            return
+        if isinstance(e, SliceExpr) and e.slice_from_array:
+            if e.base_sym is not None:
+                self.mark_lexical_borrow(e.base_sym.id, is_mut)
+            return
+        holder = self.expr_ref_holder_slot(e)
+        if holder is not None:
+            self.mark_lexical_borrow(holder.id, is_mut)
+            return
+        if isinstance(e, Field):
+            root = e
+            while isinstance(root, (Group, Field, Index)):
+                root = root.inner if isinstance(root, Group) else root.base
+            if isinstance(root, Var) and getattr(root, "is_global", False):
+                self.mark_lexical_borrow(("global", root.name), is_mut)
+
+    def promote_lexical_view_expr(self, e):
+        if e is None:
+            return
+        if isinstance(e, Group):
+            self.promote_lexical_view_expr(e.inner)
+        elif isinstance(e, Borrow):
+            self.add_expr_lexical_borrow(e.operand, e.is_mut)
+            self.promote_lexical_view_expr(e.operand)
+        elif isinstance(e, Var):
+            if (not getattr(e, "is_global", False) and
+                    e.sym is not None and
+                    (is_ref_type(e.typ) or is_slice_type(e.typ))):
+                is_mut_view = ((is_ref_type(e.typ) and e.typ[0] == "&mut") or
+                               is_slice_mut_type(e.typ))
+                self.mark_lexical_borrow(e.sym.id, is_mut_view)
+        elif isinstance(e, Field):
+            self.promote_lexical_view_expr(e.base)
+        elif isinstance(e, Index):
+            self.promote_lexical_view_expr(e.base)
+            self.promote_lexical_view_expr(e.idx)
+        elif isinstance(e, SliceExpr):
+            self.promote_lexical_view_expr(e.base)
+            if e.lo is not None:
+                self.promote_lexical_view_expr(e.lo)
+            if e.hi is not None:
+                self.promote_lexical_view_expr(e.hi)
+        elif isinstance(e, Unary):
+            self.promote_lexical_view_expr(e.operand)
+        elif isinstance(e, Cast):
+            self.promote_lexical_view_expr(e.operand)
+        elif isinstance(e, Binary):
+            self.promote_lexical_view_expr(e.left)
+            self.promote_lexical_view_expr(e.right)
+        elif isinstance(e, Call):
+            for a in e.args:
+                self.promote_lexical_view_expr(a)
+        elif isinstance(e, MethodCall):
+            self.promote_lexical_view_expr(e.receiver)
+            for a in e.args:
+                self.promote_lexical_view_expr(a)
+        elif isinstance(e, StructLit):
+            for fi in e.fields:
+                self.promote_lexical_view_expr(fi.value)
+        elif isinstance(e, VariantCtor):
+            for a in e.args:
+                self.promote_lexical_view_expr(a)
+        elif isinstance(e, ArrayLit):
+            for a in e.items:
+                self.promote_lexical_view_expr(a)
+        elif isinstance(e, TryExpr):
+            self.promote_lexical_view_expr(e.operand)
 
     def type_reaches(self, t, target, seen=None):
         if t == target:
@@ -4777,7 +5320,7 @@ class Sema:
                 return True
             if is_fn_type(t):
                 return True
-            return t in ("bool", "i32", "i64", "u32", "u64", "f32", "f64",
+            return t in ("bool", "i8", "i32", "i64", "u8", "u32", "u64", "f32", "f64",
                          "str", "chan", "mutex", "atomic", "buf")
 
         keys = set()
@@ -4946,9 +5489,10 @@ class Sema:
         for i, cd in enumerate(program.consts):
             self.cur_module = cd.module
             t = self.resolve_type_ref(cd.type_ref, False, False, False)
-            if t not in ("bool", "i32", "i64", "u32", "u64", "str"):
+            if t not in ("bool", "i8", "i32", "i64", "u8", "u32", "u64", "f32", "f64",
+                         "str"):
                 self.fail_tok("E0352", cd.type_ref.start_tok,
-                              detail="constant type must be bool, integer, or str")
+                              detail="constant type must be bool, integer, float, or str")
             cd.typ = t
             cd.state = 0
             if self.top_conflict(cd, "other"):
@@ -5032,21 +5576,27 @@ class Sema:
         return inst.typ
 
     def resolve_type_ref(self, tr, allow_ref, allow_void, scalar_only):
+        if getattr(tr, "is_resolved", False):
+            return tr.resolved
         if tr.is_slice:
             if not allow_ref:
                 self.fail_tok("E0327", tr.start_tok)
-            elem_tr = TypeRef(False, False, tr.is_builtin, tr.name,
-                              tr.token, tr.token, type_args=tr.type_args,
-                              array_len=tr.array_len)
-            elem_tr.is_projection = tr.is_projection
-            elem_tr.proj_tok = tr.proj_tok
-            elem_tr.proj_name = tr.proj_name
-            elem = self.resolve_type_ref(elem_tr, False, False, False)
+            if getattr(tr, "slice_elem", None) is not None:
+                elem = self.resolve_type_ref(tr.slice_elem, True, False, False)
+            else:
+                elem_tr = TypeRef(False, False, tr.is_builtin, tr.name,
+                                  tr.token, tr.token, type_args=tr.type_args,
+                                  array_len=tr.array_len)
+                elem_tr.is_projection = tr.is_projection
+                elem_tr.proj_tok = tr.proj_tok
+                elem_tr.proj_name = tr.proj_name
+                elem = self.resolve_type_ref(elem_tr, False, False, False)
             if elem == "void":
                 self.fail_tok("E0319", tr.token)
-            if not is_scalar_type(elem):
-                self.fail_tok("E0343", tr.token,
-                              detail="slice element type must be a Copy scalar or str")
+            if not self.type_is_storable(elem, set()):
+                self.fail_tok(
+                    "E0343", tr.token,
+                    detail="slice element type must be a value type without references, slices, or Thread")
             tr.resolved = ("slice", elem, tr.ref_mut)
             return tr.resolved
         if tr.is_ptr:
@@ -5121,7 +5671,7 @@ class Sema:
                     self.fail_tok("E0349", tr.type_args[0].token,
                                   detail="drop types cannot be stored in concurrency payloads")
                 if tr.name == "atomic":
-                    if payload not in ("bool", "i32", "i64", "u32", "u64"):
+                    if payload not in ("bool", "i8", "i32", "i64", "u8", "u32", "u64"):
                         self.fail_tok("E0343", tr.type_args[0].token,
                                       detail="atomic payload must be bool or an integer type")
                 elif not self.is_send_ty(payload):
@@ -5209,15 +5759,16 @@ class Sema:
                 tr.resolved = elem
         else:
             if tr.array_len:
-                if not (base in ("bool", "i32", "i64", "u32", "u64", "f32",
-                                 "f64", "str") or is_ref_type(base)):
+                if not (base in ("bool", "i8", "i32", "i64", "u8", "u32", "u64", "f32",
+                                 "f64", "str") or is_ref_type(base) or
+                        handle_kind_of(base) is not None):
                     self.fail_tok("E0343", tr.token)
                 base = ("array", base, tr.array_len)
             tr.resolved = base
         if scalar_only:
             if tr.resolved == "void":
                 self.fail_tok("E0319", tr.token)
-            if tr.resolved not in ("bool", "i32", "i64", "u32", "u64",
+            if tr.resolved not in ("bool", "i8", "i32", "i64", "u8", "u32", "u64",
                                    "f32", "f64", "str"):
                 self.fail_tok("E0328", tr.token)
         return tr.resolved
@@ -5312,25 +5863,199 @@ class Sema:
     def restore(self, snap):
         self.moved = dict(snap)
 
-    def defer_check_ref(self, sym, tok):
+    def defer_check_ref_path(self, sid, fields, root_ty, pos):
         if not self.defer_cutoffs:
             return
-        if (sym.id >= self.defer_cutoffs[0] or
-                is_copy_value_type(sym.typ) or is_ref_type(sym.typ)):
+        cutoff = self.defer_cutoffs[-1]
+        if sid >= cutoff or is_copy_value_type(root_ty) or is_ref_type(root_ty):
             return
-        self.fail_tok("E0357", tok,
-                      detail="defer body cannot reference a non-Copy outer variable")
+        if self.type_contains_ref(root_ty):
+            order = self.slot_ref_order.get(sid, 0)
+            if order == -1 or order > cutoff:
+                self.fail_pos(
+                    "E0408", pos,
+                    detail="deferred body observes a value that may hold a reference to shorter-lived storage")
+        refs = self.defer_refs[-1]
+        key = (sid, tuple(fields[:8]))
+        if key not in refs:
+            refs.append(key)
 
-    def mark_borrow(self, sid, is_mut):
+    def defer_check_ref(self, sym, tok, fields=(), root_ty=None):
+        if not self.defer_cutoffs:
+            return
+        pos = tok if isinstance(tok, tuple) else (tok.line, tok.col)
+        if root_ty is None:
+            root_ty = sym.typ
+        self.defer_check_ref_path(sym.id, fields, root_ty, pos)
+
+    def defer_place_collect(self, e):
+        e = unwrap_expr(e)
+        if e is None:
+            return None
+        if isinstance(e, Var):
+            if getattr(e, "is_global", False):
+                return None
+            sym, kind = self.lookup_lexical(e.name)
+            if kind != "sym" or sym is None:
+                return None
+            return (sym.id, [], sym.typ)
+        if isinstance(e, Field):
+            r = self.defer_place_collect(e.base)
+            if r is None:
+                return None
+            sid, fields, root_ty = r
+            if len(fields) < 8 and e.field_index is not None:
+                fields = fields + [e.field_index]
+            return (sid, fields, root_ty)
+        if isinstance(e, Index):
+            return self.defer_place_collect(e.base)
+        if isinstance(e, Unary) and e.op == "*":
+            return self.defer_place_collect(e.operand)
+        if isinstance(e, SliceExpr):
+            return self.defer_place_collect(e.base)
+        if isinstance(e, Borrow):
+            return self.defer_place_collect(e.operand)
+        return None
+
+    def defer_observe_place(self, place, where):
+        if not self.defer_cutoffs:
+            return
+        r = self.defer_place_collect(place)
+        if r is None:
+            return
+        sid, fields, root_ty = r
+        pos = where if isinstance(where, tuple) else (where.line, where.col)
+        self.defer_check_ref_path(sid, fields, root_ty, pos)
+
+    @staticmethod
+    def defer_overlaps(p, sid, fields):
+        if p[0] != sid:
+            return False
+        pf = p[1]
+        f = tuple(fields)
+        if len(f) == 0 or len(pf) == 0:
+            return True
+        minlen = min(len(pf), len(f))
+        return pf[:minlen] == f[:minlen]
+
+    def defer_path_protected(self, sid, fields):
+        return any(self.defer_overlaps(p, sid, fields)
+                   for p in self.defer_prots)
+
+    def defer_slot_protected(self, sid):
+        return self.defer_path_protected(sid, ())
+
+    def defer_protect(self, sid, fields, depth, cutoff):
+        fields = tuple(fields)
+        for i, p in enumerate(self.defer_prots):
+            if p[0] == sid and p[1] == fields and p[2] == depth:
+                if p[3] > cutoff:
+                    self.defer_prots[i] = (sid, fields, depth, cutoff)
+                return
+        self.defer_prots.append((sid, fields, depth, cutoff))
+
+    def defer_target_collect(self, e):
+        e = unwrap_expr(e)
+        if e is None:
+            return None
+        if isinstance(e, Var):
+            if getattr(e, "is_global", False):
+                return None
+            sym, kind = self.lookup_lexical(e.name)
+            if kind != "sym" or sym is None:
+                return None
+            return (sym.id, [], False)
+        if isinstance(e, Index):
+            return self.defer_target_collect(e.base)
+        if isinstance(e, Field):
+            base = unwrap_expr(e.base)
+            through = is_ref_type(getattr(base, "typ", None))
+            r = self.defer_target_collect(e.base)
+            if r is None:
+                return None
+            sid, fields, tr = r
+            if through:
+                tr = True
+            if len(fields) < 8 and e.field_index is not None:
+                fields = fields + [e.field_index]
+            return (sid, fields, tr)
+        return None
+
+    def defer_ref_store_ok(self, sid, fields, origin, pos):
+        if not origin[0] or not origin[1]:
+            return
+        for p in self.defer_prots:
+            if not self.defer_overlaps(p, sid, fields):
+                continue
+            if (origin[3] or origin[4] == -1 or
+                    origin[4] > p[3]):
+                self.fail_pos(
+                    "E0408", pos,
+                    detail="reference would outlive a deferred body's observed value")
+
+    def active_m(self, sid):
+        return (self.borrow_m.get(sid, 0) -
+                self.reserved_m.get(sid, 0))
+
+    def first_field_index(self, e):
+        p = e
+        while isinstance(p, Group):
+            p = p.inner
+        if not isinstance(p, Field):
+            return None
+        while True:
+            b = p.base
+            while isinstance(b, Group):
+                b = b.inner
+            if isinstance(b, Field):
+                p = b
+                continue
+            break
+        return p.field_index
+
+    def mark_borrow(self, sid, is_mut, field=None, pos=None):
+        reserved = bool(is_mut and self.two_phase_depth > 0)
         if is_mut:
             self.borrow_m[sid] = self.borrow_m.get(sid, 0) + 1
+            if reserved:
+                self.reserved_m[sid] = self.reserved_m.get(sid, 0) + 1
         else:
             self.borrow_s[sid] = self.borrow_s.get(sid, 0) + 1
-        self.marks.append((sid, is_mut, self.next_borrow_seq()))
+        seq = self.next_borrow_seq()
+        if reserved:
+            self.reserved_seqs.add(seq)
+        if pos is not None:
+            self.mark_pos[seq] = pos
+        self.marks.append((sid, is_mut, seq, field))
+
+    def activate_reserved(self, start_seq, tok):
+        for entry in list(self.marks):
+            sid, is_mut, seq, field = entry
+            if seq < start_seq or seq not in self.reserved_seqs:
+                continue
+            for other in self.marks:
+                if other is entry:
+                    continue
+                osid, _omut, oseq, ofield = other
+                if osid != sid or oseq in self.suspended_seqs:
+                    continue
+                if (field is not None and ofield is not None and
+                        field != ofield):
+                    continue
+                pos = self.mark_pos.get(oseq)
+                if pos is not None:
+                    self.fail_pos("E0402", pos)
+                self.fail_tok("E0402", tok)
+            self.reserved_seqs.discard(seq)
+            self.reserved_m[sid] = self.reserved_m.get(sid, 0) - 1
 
     def release_marks(self, n):
         while len(self.marks) > n:
-            sid, is_mut, _seq = self.marks.pop()
+            sid, is_mut, seq, _field = self.marks.pop()
+            self.suspended_seqs.discard(seq)
+            if seq in self.reserved_seqs:
+                self.reserved_seqs.discard(seq)
+                self.reserved_m[sid] = self.reserved_m.get(sid, 0) - 1
             if is_mut:
                 self.borrow_m[sid] -= 1
             else:
@@ -5400,7 +6125,7 @@ class Sema:
             if am["sid"] == owner_sid:
                 self.nll_pin_rhs_borrow_owners(am["scrut"])
                 # Borrows of a temporary scrutinee outlive the match now.
-                for sid, is_mut, seq in am["held"]:
+                for sid, is_mut, seq, _field in am["held"]:
                     self.lex_scopes[scope_of(sid, am["depth"])].append(
                         (sid, is_mut, None, None, seq))
                 am["held"] = []
@@ -5476,6 +6201,7 @@ class Sema:
         self.lex_scopes.append([])
 
     def pop_scope(self):
+        depth = len(self.scopes)
         for sid, is_mut, _owner, _rel, _seq in self.lex_scopes.pop():
             if is_mut:
                 self.borrow_m[sid] -= 1
@@ -5483,6 +6209,7 @@ class Sema:
                 self.borrow_s[sid] -= 1
         self.scopes.pop()
         self.const_scopes.pop()
+        self.defer_prots = [p for p in self.defer_prots if p[2] < depth]
 
     def lookup_lexical(self, name):
         for si in range(len(self.scopes) - 1, -1, -1):
@@ -5562,7 +6289,7 @@ class Sema:
             if not base_is_tp and base_kind == "void":
                 self.fail_tok("E0319", tr.token)
             if (not base_is_tp and
-                    base_kind not in ("bool", "i32", "i64", "u32", "u64",
+                    base_kind not in ("bool", "i8", "i32", "i64", "u8", "u32", "u64",
                                       "f32", "f64", "str")):
                 self.fail_tok("E0343", tr.token)
             if tr.array_len < 1 or tr.array_len > 65536:
@@ -5743,7 +6470,7 @@ class Sema:
             t = self.resolve_type_ref(gd.type_ref, True, False, False)
             gd.typ = t
             if gd.thread_local:
-                if t not in ("bool", "i32", "i64", "u32", "u64"):
+                if t not in ("bool", "i8", "i32", "i64", "u8", "u32", "u64"):
                     self.fail_tok("E0441", gd.type_ref.start_tok,
                                   detail="@thread_local requires a bool or integer scalar type")
                 if self.top_conflict(gd, "other"):
@@ -5816,7 +6543,7 @@ class Sema:
         old_module = self.cur_module
         for gd in program.globals:
             self.cur_module = gd.module
-            scalar_ib = gd.typ in ("bool", "i32", "i64", "u32", "u64")
+            scalar_ib = gd.typ in ("bool", "i8", "i32", "i64", "u8", "u32", "u64")
             use_static = (scalar_ib and not gd.has_ref_target and
                           expr_const_candidate(gd.init, self.globals))
             if gd.thread_local and not use_static:
@@ -5850,9 +6577,20 @@ class Sema:
             self.const_scopes = [{}]
             self.lex_scopes = [[]]
             self.ref_external = {}
+            self.slot_scopes = {}
+            self.slot_ref_scopes = {}
+            self.slot_ref_src = {}
+            self.slot_ref_order = {}
+            self.slot_types = {}
             self.moved = {}
             self.borrow_s = {}
             self.borrow_m = {}
+            self.reserved_m = {}
+            self.reserved_seqs = set()
+            self.suspended_seqs = set()
+            self.mark_pos = {}
+            self.two_phase_depth = 0
+            self.move_assign_id = None
             self.marks = []
             self.nll_ctx = None
             self.cur_fn_has_goto = False
@@ -5860,6 +6598,10 @@ class Sema:
             self.loop_limits = []
             self.defer_cutoffs = []
             self.defer_loop_watermarks = []
+            self.defer_prots = []
+            self.defer_refs = []
+            self.defer_field_observe_hold = False
+            self.lvalue_observe_hold = False
             self.current_fn = None
             self.contract_mode = False
             self.contract_ensures = False
@@ -5999,7 +6741,7 @@ class Sema:
             seen = set()
         if depth > 512 or t is None:
             return False
-        if t in ("bool", "i32", "i64", "u32", "u64", "f32", "f64", "str",
+        if t in ("bool", "i8", "i32", "i64", "u8", "u32", "u64", "f32", "f64", "str",
                  "chan", "mutex", "atomic"):
             return True
         if isinstance(t, tuple) and t and t[0] in ("chan", "mutex", "atomic"):
@@ -6323,6 +7065,10 @@ class Sema:
             if tr.array_len:
                 self.fail_tok("E0343", tr.start_tok,
                               detail="arrays cannot be the base of a reference type")
+        if tr.is_slice and getattr(tr, "slice_elem", None) is not None:
+            self.validate_typeref_semantics(
+                tr.slice_elem, allow_self, p1, p2, True, False)
+            return
         if tr.is_projection:
             if not tr.is_builtin:
                 nm = tr.name
@@ -6442,10 +7188,10 @@ class Sema:
                                   detail="array element type must be Copy scalar or str")
             elif tr.name == "void":
                 self.fail_tok("E0319", tr.token)
-            elif tr.name not in ("bool", "i32", "i64", "u32", "u64", "f32",
-                                 "f64", "str"):
+            elif tr.name not in ("bool", "i8", "i32", "i64", "u8", "u32", "u64", "f32",
+                                 "f64", "str", "chan", "mutex", "atomic"):
                 self.fail_tok("E0343", tr.token,
-                              detail="array element type must be Copy scalar or str")
+                              detail="array element type must be Copy scalar, str, or handle")
             if tr.array_len == 0 or tr.array_len > 65536:
                 self.fail_tok("E0343", tr.token,
                               detail="array length must be 1..65536")
@@ -6505,6 +7251,9 @@ class Sema:
         return out
 
     def resolve_type_arg(self, tr, gp, allow_ref, tok):
+        if getattr(tr, "is_resolved", False) and (
+                gp is None or gp.kind_arity == 0):
+            return tr.resolved
         if gp is not None and gp.kind_arity > 0:
             if (tr.is_ref or tr.is_slice or tr.is_ptr or tr.array_len or
                     tr.is_projection or tr.is_builtin or tr.type_args):
@@ -6799,6 +7548,11 @@ class Sema:
                 a.proj_name != b.proj_name or
                 len(a.type_args) != len(b.type_args)):
             return False
+        ae = getattr(a, "slice_elem", None)
+        be = getattr(b, "slice_elem", None)
+        if ae is not None or be is not None:
+            if ae is None or be is None or not self.typeref_shape_equal(ae, be):
+                return False
         return all(self.typeref_shape_equal(x, y)
                    for x, y in zip(a.type_args, b.type_args))
 
@@ -7888,7 +8642,41 @@ class Sema:
                 return m
         return None
 
+    def infer_method_type_args(self, im, recv_ty, e, hint):
+        n = len(im.type_params)
+        inferred = [None] * n
+        if hint is not None and hint != "void":
+            self.infer_unify(im.ret_type, hint, im.type_params, inferred)
+        if im.params:
+            self.infer_unify(im.params[0].type_ref, recv_ty,
+                             im.type_params, inferred)
+        snap = self._infer_snapshot()
+        ok = True
+        try:
+            for arg, p in zip(e.args, im.params[1:]):
+                r = self.synth(arg)
+                if r[0] == "real":
+                    actual = r[1]
+                elif r[0] in ("lit", "untyped"):
+                    actual = "i32"
+                elif r[0] in ("flit", "ufloat"):
+                    actual = "f64"
+                else:
+                    ok = False
+                    break
+                self.infer_unify(p.type_ref, actual, im.type_params,
+                                 inferred)
+        except CompileError:
+            ok = False
+        finally:
+            self._infer_restore(snap)
+        if not ok or any(x is None for x in inferred):
+            return None
+        return inferred
+
     def synth_method_call(self, e):
+        method_hint = self.call_want
+        self.call_want = None
         mark_n = len(self.marks)
         r = self.synth(e.receiver)
         if r[0] != "real":
@@ -7961,13 +8749,22 @@ class Sema:
                    if tm is not None and self.method_takes_self_ref(tm)
                    else recv_ty)
         sel_type_params = (im.type_params if tm is None else tm.type_params)
-        if len(e.type_args) != len(sel_type_params):
-            self.fail_tok("E0342", e.method_tok,
-                          detail="wrong number of method type arguments")
-        method_args = []
-        for tr in e.type_args:
-            method_args.append(self.resolve_type_ref(
-                tr, False, False, False))
+        method_nargs = len(sel_type_params)
+        if not e.type_args and method_nargs:
+            method_args = self.infer_method_type_args(
+                im, recv_ty, e, method_hint)
+            if method_args is None:
+                self.fail_tok(
+                    "E0342", e.method_tok,
+                    detail="cannot infer type arguments for generic method call")
+        else:
+            if len(e.type_args) != method_nargs:
+                self.fail_tok("E0342", e.method_tok,
+                              detail="wrong number of method type arguments")
+            method_args = []
+            for tr in e.type_args:
+                method_args.append(self.resolve_type_ref(
+                    tr, False, False, False))
         td = None if impl.is_inherent else impl.resolved_trait
         trait_ids = []
         if td is not None and td.type_params:
@@ -8006,12 +8803,20 @@ class Sema:
             recv = recv.inner
         if is_move_type(recv_ty) and isinstance(recv, Field):
             self.consume_field_value(recv)
-        for arg, p in zip(e.args, inst.params[1:]):
-            ptype = p.resolved_type
-            if is_ref_like_type(ptype):
-                self.check_ref_argument(arg, ptype)
-            else:
-                self.check(arg, ptype, "E0306")
+        start_seq = self.borrow_seq
+        self.two_phase_depth += 1
+        try:
+            for arg, p in zip(e.args, inst.params[1:]):
+                ptype = p.resolved_type
+                if is_ref_like_type(ptype):
+                    self.check_ref_argument(arg, ptype)
+                else:
+                    self.check(arg, ptype, "E0306")
+        except Exception:
+            self.two_phase_depth -= 1
+            raise
+        self.two_phase_depth -= 1
+        self.activate_reserved(start_seq, e.method_tok)
         if not (is_ref_like_type(inst.resolved_ret) or
                 self.type_contains_ref(inst.resolved_ret)):
             self.release_marks(mark_n)
@@ -8062,6 +8867,12 @@ class Sema:
                             self.fail_tok("E0327", fd.type_ref.start_tok)
                         self.check_type_aggregate_tree(
                             fd.type_ref.resolved, fd.type_ref.token)
+                        if decl.is_copy:
+                            ft = fd.type_ref.resolved
+                            if ft not in ("bool", "i8", "i32", "i64", "u8", "u32", "u64",
+                                          "f32", "f64"):
+                                self.fail_tok("E0351", fd.type_ref.start_tok,
+                                              detail="@copy struct fields must be bool, integer, or float scalars")
                         if decl.repr_c and not is_ffi_safe_type(
                                 fd.type_ref.resolved, self.structs):
                             self.fail_tok("E0351", fd.type_ref.start_tok,
@@ -8505,6 +9316,11 @@ class Sema:
     def eval_const_expr(self, e):
         if isinstance(e, IntLit):
             return e.value
+        if isinstance(e, FloatLit):
+            if e.folded_float is None:
+                self.fail_pos(self.const_error, e.pos,
+                              detail="expression is not a compile-time constant")
+            return e.folded_float
         if isinstance(e, BoolLit):
             return e.value
         if isinstance(e, StrLit):
@@ -8522,7 +9338,11 @@ class Sema:
             if e.op == "-":
                 if e.folded_int is not None:
                     return e.folded_int
+                if e.folded_float is not None:
+                    return e.folded_float
                 v = self.eval_const_expr(e.operand)
+                if isinstance(v, float):
+                    return -v
                 lo, _hi = TYPE_RANGES[e.typ]
                 if v == lo:
                     self.fail_tok(self.const_error, e.tok,
@@ -8561,6 +9381,11 @@ class Sema:
             if e.op == ">=":
                 return a >= b
             T = e.typ
+            if T in FLOAT_TYPES or isinstance(a, float) or isinstance(b, float):
+                if T not in FLOAT_TYPES or e.op not in ("+", "-", "*", "/"):
+                    self.fail_tok(self.const_error, e.tok,
+                                  detail="invalid constant float operation")
+                return float_binop(e.op, a, b, T)
             if e.op in ("&", "|", "^"):
                 ba = int_bits(a, T)
                 bb = int_bits(b, T)
@@ -8570,14 +9395,14 @@ class Sema:
                     return int_from_bits(ba | bb, T)
                 return int_from_bits(ba ^ bb, T)
             if e.op in ("<<", ">>"):
-                width = 32 if T in ("i32", "u32") else 64
+                width = int_width(T)
                 if b < 0 or b >= width:
                     self.fail_tok(self.const_error, e.tok,
                                   detail="constant shift count out of range")
                 if e.op == "<<":
                     return int_from_bits(int_bits(a, T) << b, T)
                 if T in SIGNED_TYPES:
-                    return a >> b
+                    return int_from_bits(a >> b, T)
                 return int_from_bits(int_bits(a, T) >> b, T)
             if T in SIGNED_TYPES:
                 lo, hi = TYPE_RANGES[T]
@@ -8610,7 +9435,7 @@ class Sema:
                     self.fail_tok(self.const_error, e.tok,
                                   detail="constant expression overflows")
                 return r
-            mask = MASK32 if T == "u32" else MASK64
+            mask = int_mask(T)
             if e.op == "+":
                 return (a + b) & mask
             if e.op == "-":
@@ -8933,12 +9758,19 @@ class Sema:
         self.slot_scopes = {}
         self.slot_ref_scopes = {}
         self.slot_ref_src = {}
+        self.slot_ref_order = {}
         self.slot_types = {}
         self.active_matches = []
         self.carry = []
         self.moved = {}
         self.borrow_s = {}
         self.borrow_m = {}
+        self.reserved_m = {}
+        self.reserved_seqs = set()
+        self.suspended_seqs = set()
+        self.mark_pos = {}
+        self.two_phase_depth = 0
+        self.move_assign_id = None
         self.marks = []
         saved_nll_ctx = self.nll_ctx
         saved_has_goto = self.cur_fn_has_goto
@@ -8950,6 +9782,10 @@ class Sema:
         self.goto_limits = []
         self.defer_cutoffs = []
         self.defer_loop_watermarks = []
+        self.defer_prots = []
+        self.defer_refs = []
+        self.defer_field_observe_hold = False
+        self.lvalue_observe_hold = False
         self.contract_mode = False
         self.contract_ensures = False
         self.contract_fn = None
@@ -9062,10 +9898,20 @@ class Sema:
             if item.else_stmt is not None:
                 self.check_stmt(item.else_stmt)
             else_moved = dict(self.moved)
-            self.moved = {
-                k: then_moved.get(k, pre[k]) | else_moved.get(k, pre[k])
-                for k in pre
-            }
+            then_exits = self.stmt_definitely_exits(item.then_stmt)
+            else_exits = (item.else_stmt is not None and
+                          self.stmt_definitely_exits(item.else_stmt))
+            if then_exits and not else_exits:
+                self.moved = else_moved
+            elif not then_exits and else_exits:
+                self.moved = then_moved
+            elif not then_exits and not else_exits:
+                self.moved = {
+                    k: then_moved.get(k, pre[k]) | else_moved.get(k, pre[k])
+                    for k in pre
+                }
+            else:
+                self.moved = else_moved
         elif isinstance(item, WhileStmt):
             self.push_loop_label(item)
             if item.backward_target:
@@ -9194,16 +10040,29 @@ class Sema:
             watermark = len(self.loop_labels)
             snap = self.snap()
             saved_ctx = self.nll_ctx
+            depth = len(self.scopes)
             self.defer_cutoffs.append(cutoff)
             self.defer_loop_watermarks.append(watermark)
+            self.defer_refs.append([])
             self.nll_ctx = None
+            ok = False
             try:
                 self.check_stmt(item.body)
+                ok = True
             finally:
                 self.nll_ctx = saved_ctx
+                refs = self.defer_refs.pop()
                 self.defer_cutoffs.pop()
                 self.defer_loop_watermarks.pop()
                 self.moved = snap
+            if ok:
+                for sid, fields in refs:
+                    self.defer_protect(sid, fields, depth, cutoff)
+                if self.defer_refs:
+                    outer = self.defer_refs[-1]
+                    for path in refs:
+                        if path not in outer:
+                            outer.append(path)
         elif isinstance(item, ReturnStmt):
             if self.defer_cutoffs:
                 self.fail_tok(
@@ -9255,6 +10114,12 @@ class Sema:
                                       self.ref_external.get(sym.id, False))
                             elif isinstance(base, ArrayLit):
                                 ok = True
+                        elif isinstance(root, Borrow):
+                            bop = root.operand
+                            if (isinstance(bop, SliceExpr) and
+                                    bop.slice_from_vec):
+                                if getattr(bop, "origin_external", False):
+                                    ok = True
                         if not ok:
                             self.fail_pos(
                                 "E0408", item.expr.pos,
@@ -9278,10 +10143,12 @@ class Sema:
             elif r[0] in ("flit", "ufloat"):
                 self.check(item.expr, "f64", "E0304")
             else:
-                if isinstance(item.expr, Field):
-                    self.consume_field_value(item.expr)
+                if isinstance(item.expr, (Field, Index, Group)):
+                    self.consume_expr_value(item.expr)
                 if item.expr.typ == "Thread":
-                    self.fail_pos("E0331", item.expr.pos)
+                    if not (isinstance(item.expr, Spawn) and
+                            item.expr.is_scoped):
+                        self.fail_pos("E0331", item.expr.pos)
         elif isinstance(item, UncheckedStmt):
             if not item.proof:
                 self.fail_tok("E0350", item.proof_tok,
@@ -9377,6 +10244,33 @@ class Sema:
                 accum[k] = accum[k] | self.moved.get(k, base[k])
         self.moved = dict(accum)
 
+    def stmt_definitely_exits(self, st):
+        if st is None:
+            return False
+        if isinstance(st, (ReturnStmt, BreakStmt, ContinueStmt, GotoStmt,
+                           ThrowStmt)):
+            return True
+        if isinstance(st, Block):
+            return any(self.stmt_definitely_exits(x) for x in st.items)
+        if isinstance(st, IfStmt):
+            return (st.else_stmt is not None and
+                    self.stmt_definitely_exits(st.then_stmt) and
+                    self.stmt_definitely_exits(st.else_stmt))
+        if isinstance(st, MatchStmt):
+            return (bool(st.arms) and
+                    all(self.stmt_definitely_exits(a.body) for a in st.arms))
+        if isinstance(st, TryStmt):
+            return (st.catch_body is not None and
+                    self.stmt_definitely_exits(st.body) and
+                    self.stmt_definitely_exits(st.catch_body))
+        if isinstance(st, UncheckedStmt):
+            return self.stmt_definitely_exits(st.body)
+        if isinstance(st, ScopeStmt):
+            return self.stmt_definitely_exits(st.body)
+        if isinstance(st, LabeledStmt):
+            return self.stmt_definitely_exits(st.body)
+        return False
+
     def check_stmt(self, stmt):
         if isinstance(stmt, Block):
             self.check_block(stmt)
@@ -9391,9 +10285,222 @@ class Sema:
                 del self.goto_limits[goto_mark:]
                 del self.carry[carry_mark:]
 
+    def _make_typeref_for_type(self, t, tok):
+        if isinstance(t, str):
+            if handle_kind_of(t) is not None:
+                if t in ("chan", "mutex", "atomic"):
+                    tr = TypeRef(False, False, True, t, tok, tok,
+                                 type_args=[self._make_typeref_for_type(
+                                     "i64", tok)])
+                else:
+                    tr = TypeRef(False, False, True, t, tok, tok)
+            elif t in ("Thread", "buf"):
+                tr = TypeRef(False, False, False, t, tok, tok)
+            else:
+                tr = TypeRef(False, False, True, t, tok, tok)
+            tr.resolved = t
+            tr.is_resolved = True
+            return tr
+        tag = t[0]
+        if tag in ("&", "&mut"):
+            tr = self._make_typeref_for_type(t[1], tok)
+            tr.is_ref = True
+            tr.ref_mut = tag == "&mut"
+            tr.resolved = t
+            tr.is_resolved = True
+            return tr
+        if tag == "array":
+            tr = self._make_typeref_for_type(t[1], tok)
+            tr.array_len = t[2]
+            tr.resolved = t
+            tr.is_resolved = True
+            return tr
+        if tag == "slice":
+            tr = self._make_typeref_for_type(t[1], tok)
+            tr.is_slice = True
+            tr.ref_mut = bool(t[2])
+            tr.resolved = t
+            tr.is_resolved = True
+            return tr
+        if tag == "ptr":
+            tr = self._make_typeref_for_type(t[1], tok)
+            tr.is_ptr = True
+            tr.ptr_mut = bool(t[2])
+            tr.resolved = t
+            tr.is_resolved = True
+            return tr
+        if tag in ("struct", "enum"):
+            origin = self.type_origins.get(t)
+            if origin is not None:
+                name, args = origin
+            else:
+                name, args = t[1], ()
+            tr = TypeRef(False, False, False, name, tok, tok,
+                         type_args=[self._make_typeref_for_type(a, tok)
+                                    for a in args])
+            tr.resolved = t
+            tr.is_resolved = True
+            return tr
+        if tag in ("chan", "mutex", "atomic"):
+            tr = TypeRef(False, False, True, tag, tok, tok,
+                         type_args=[self._make_typeref_for_type(t[1], tok)])
+            tr.resolved = t
+            tr.is_resolved = True
+            return tr
+        if tag == "fn":
+            tr = TypeRef(False, False, False, "", tok, tok)
+            tr.is_fn = True
+            tr.fn_params = [self._make_typeref_for_type(p, tok)
+                            for p in t[1]]
+            tr.fn_ret = self._make_typeref_for_type(t[2], tok)
+            tr.resolved = t
+            tr.is_resolved = True
+            return tr
+        raise AssertionError(f"unsupported inferred type {t!r}")
+
+    def _infer_probe_expr_type(self, e):
+        snap = self._infer_snapshot()
+        ok = True
+        actual = None
+        try:
+            r = self.synth(e)
+            if r[0] == "real":
+                actual = r[1]
+            elif r[0] in ("lit", "untyped"):
+                actual = "i32"
+            elif r[0] in ("flit", "ufloat"):
+                actual = "f64"
+            else:
+                ok = False
+        except CompileError:
+            ok = False
+        finally:
+            self._infer_restore(snap)
+        return actual if ok else None
+
+    def _infer_annotation_shape_unify(self, ann_tr, params, actual, inferred):
+        shape = TypeRef(False, False, False, ann_tr.name, ann_tr.token,
+                        ann_tr.start_tok,
+                        type_args=[TypeRef(False, False, False, gp.name,
+                                           ann_tr.token, ann_tr.start_tok)
+                                   for gp in params])
+        self.infer_unify(shape, actual, params, inferred)
+
+    def _infer_annotation_expr(self, ann_tr, tmpl, is_struct, init):
+        root = init
+        while isinstance(root, Group):
+            root = root.inner
+        params = tmpl.type_params
+        nparams = len(params)
+        if (isinstance(root, VariantCtor) and not is_struct and
+                isinstance(tmpl, EnumDecl) and not root.type_args and
+                root.name_tok.text == ann_tr.name):
+            vtmpl = self.type_templates.get(root.name_tok.text)
+            if vtmpl is not tmpl:
+                return None
+            vd = None
+            for cand in tmpl.variants:
+                if cand.name_tok.text == root.variant_tok.text:
+                    vd = cand
+                    break
+            if vd is None or len(root.args) != len(vd.payload):
+                return None
+            vargs = [None] * nparams
+            for arg, ptr in zip(root.args, vd.payload):
+                actual = self._infer_probe_expr_type(arg)
+                if actual is None:
+                    return None
+                self.infer_unify(ptr, actual, params, vargs)
+            if any(x is None for x in vargs):
+                return None
+            return vargs
+        if (isinstance(root, StructLit) and is_struct and
+                isinstance(tmpl, StructDecl) and not root.type_args and
+                root.name_tok.text == ann_tr.name):
+            stmpl = self.type_templates.get(root.name_tok.text)
+            if stmpl is not tmpl:
+                return None
+            sargs = [None] * nparams
+            for fi in root.fields:
+                fd = None
+                for cand in tmpl.fields:
+                    if cand.name_tok.text == fi.name_tok.text:
+                        fd = cand
+                        break
+                if fd is None:
+                    continue
+                actual = self._infer_probe_expr_type(fi.value)
+                if actual is None:
+                    return None
+                self.infer_unify(fd.type_ref, actual, params, sargs)
+            if any(x is None for x in sargs):
+                return None
+            return sargs
+        if isinstance(root, Call):
+            obj, kind = self.lookup_lexical(root.name)
+            ftmpl = None if kind is not None else self.func_templates.get(
+                root.name)
+            if (ftmpl is not None and ftmpl.type_params and
+                    not root.type_args):
+                fargs = self.infer_call_type_args(ftmpl, root, None)
+                if fargs is None:
+                    return None
+                bindings = {gp.name: arg for gp, arg in
+                            zip(ftmpl.type_params, fargs)}
+                saved_mod = self.cur_module
+                self.push_bind_dict(bindings, ftmpl.type_params)
+                try:
+                    self.cur_module = getattr(ftmpl, "module",
+                                              self.cur_module)
+                    ret_tr = copy.deepcopy(ftmpl.ret_type)
+                    ret = self.resolve_type_ref(ret_tr, True, True, False)
+                except CompileError:
+                    return None
+                finally:
+                    self.pop_bind()
+                    self.cur_module = saved_mod
+                inferred = [None] * nparams
+                self._infer_annotation_shape_unify(
+                    ann_tr, params, ret, inferred)
+                if any(x is None for x in inferred):
+                    return None
+                return inferred
+        actual = self._infer_probe_expr_type(root)
+        if actual is None:
+            return None
+        inferred = [None] * nparams
+        self._infer_annotation_shape_unify(ann_tr, params, actual, inferred)
+        if any(x is None for x in inferred):
+            return None
+        return inferred
+
+    def infer_omitted_local_annotation(self, tr, init):
+        if (tr.is_ref or tr.is_slice or tr.is_ptr or tr.array_len or
+                tr.is_fn or tr.is_projection or tr.is_builtin or
+                tr.type_args):
+            return
+        if self.bind_lookup(tr.name)[0] is not None:
+            return
+        tmpl = self.type_templates.get(tr.name)
+        if tmpl is None or not getattr(tmpl, "type_params", None):
+            return
+        if not isinstance(tmpl, (StructDecl, EnumDecl)):
+            return
+        if not self.decl_visible(tmpl):
+            return
+        inferred = self._infer_annotation_expr(
+            tr, tmpl, isinstance(tmpl, StructDecl), init)
+        if inferred is None or any(x is None for x in inferred):
+            self.fail_tok(
+                "E0342", tr.token,
+                detail="cannot infer type arguments for generic type")
+        tr.type_args = [self._make_typeref_for_type(t, tr.token)
+                        for t in inferred]
+
     def check_local_decl(self, decl):
         self.local_fn_ctx += 1
         try:
+            self.infer_omitted_local_annotation(decl.type_ref, decl.init)
             T = self.resolve_type_ref(decl.type_ref, True, False, False)
         finally:
             self.local_fn_ctx -= 1
@@ -9407,6 +10514,7 @@ class Sema:
             self.check(decl.init, T, "E0304")
             external = False
             local_ref_scope = len(self.scopes)
+            local_ref_order = 0
             has_ref = is_ref_like_type(T) or self.type_contains_ref(T)
             if is_ref_type(T):
                 root = decl.init
@@ -9415,7 +10523,13 @@ class Sema:
                 if isinstance(root, Borrow):
                     op = root.operand
                     origin = self.expr_ref_origin(root)
-                    if not isinstance(op, (Var, Field)):
+                    if origin[3]:
+                        self.fail_pos(
+                            "E0408", decl.init.pos,
+                            detail="cannot store a reference to a temporary value")
+                    if not isinstance(op, (Var, Field)) and not (
+                            isinstance(op, Index) and
+                            getattr(op, "index_is_slice", False)):
                         self.fail_pos("E0408", decl.init.pos,
                                       detail="reference initializer has no valid target")
                     if getattr(op, "is_global", False):
@@ -9446,16 +10560,26 @@ class Sema:
                     root = root.inner
                 if isinstance(root, Borrow):
                     op = root.operand
-                    sym = None
-                    if isinstance(op, Var):
-                        sym = op.sym
-                    elif isinstance(op, SliceExpr) and op.slice_from_array:
-                        sym = op.base_sym
-                    if sym is None:
+                    if isinstance(op, Var) and is_array_type(op.typ):
+                        if op.sym is not None:
+                            self.mark_lexical_borrow(op.sym.id, root.is_mut)
+                        external = False
+                    elif (isinstance(op, SliceExpr) and
+                          op.slice_from_array):
+                        if op.base_sym is not None:
+                            self.mark_lexical_borrow(op.base_sym.id,
+                                                     root.is_mut)
+                        external = False
+                    elif isinstance(op, SliceExpr) and op.slice_from_vec:
+                        if getattr(op, "borrow_root", None) is not None:
+                            r = op.borrow_root
+                            self.mark_lexical_borrow(
+                                r.id if hasattr(r, "id") else r, root.is_mut)
+                        self.promote_lexical_view_expr(op.base)
+                        external = bool(getattr(op, "origin_external", False))
+                    else:
                         self.fail_pos("E0408", decl.init.pos,
                                       detail="slice local initializer must borrow a local fixed array or use a slice literal")
-                    self.mark_lexical_borrow(sym.id, root.is_mut)
-                    external = False
                 elif isinstance(root, ArrayLit):
                     external = True
                 elif isinstance(root, SliceExpr):
@@ -9478,6 +10602,10 @@ class Sema:
                         self.fail_pos("E0408", decl.init.pos,
                                       detail="slice local initializer must be a slice variable")
                     external = self.ref_external.get(src.id, False)
+                elif isinstance(root, (Call, MethodCall)):
+                    self.promote_lexical_view_expr(root)
+                    origin = self.expr_ref_origin(root)
+                    external = bool(origin[0] and not origin[1])
                 else:
                     self.fail_pos("E0408", decl.init.pos,
                                   detail="slice local initializer must be a borrow, slice literal, or slice variable")
@@ -9489,6 +10617,14 @@ class Sema:
                     local_ref_scope = origin[2] or len(self.scopes)
                 else:
                     external = True
+            if is_ref_like_type(T) or self.type_contains_ref(T):
+                final_ro = self.expr_ref_origin(decl.init)
+                if final_ro[0] and final_ro[3]:
+                    self.fail_pos(
+                        "E0408", decl.init.pos,
+                        detail="cannot store a reference to a temporary value")
+                if final_ro[0] and final_ro[1]:
+                    local_ref_order = final_ro[4]
             sym = Symbol(name, T)
             release_after = self.nll_current_release_after()
             self.nll_finalize_local_borrows(sym.id, release_after, has_ref)
@@ -9506,13 +10642,15 @@ class Sema:
         self.slot_ref_scopes[sym.id] = local_ref_scope
         if has_ref:
             self.ref_external[sym.id] = external
+            self.slot_ref_order[sym.id] = local_ref_order
         scope[name] = sym
 
     def check_block_const(self, decl):
         T = self.resolve_type_ref(decl.type_ref, False, False, False)
-        if T not in ("bool", "i32", "i64", "u32", "u64", "str"):
+        if T not in ("bool", "i8", "i32", "i64", "u8", "u32", "u64", "f32", "f64",
+                     "str"):
             self.fail_tok("E0352", decl.type_ref.start_tok,
-                          detail="constant type must be bool, integer, or str")
+                          detail="constant type must be bool, integer, float, or str")
         decl.typ = T
         name = decl.name_tok.text
         if name in self.scopes[-1] or name in self.const_scopes[-1]:
@@ -9551,13 +10689,14 @@ class Sema:
             return
         self.check(rhs, target_type, "E0311")
 
-    def ref_slot_takes_local(self, sid, scope):
+    def ref_slot_takes_local(self, sid, scope, order=0):
         """A variable that may hold a reference to local storage of scope
         `scope`. It keeps the mark when it is assigned again, because the
         assignment may not run on every path."""
         self.ref_external[sid] = False
         if self.slot_ref_scopes.get(sid, 0) < scope:
             self.slot_ref_scopes[sid] = scope
+        self.slot_ref_order_bump(sid, order)
 
     def check_carried_borrow(self, target, rhs):
         """The next round of a loop starts with the values the last one left
@@ -9595,68 +10734,47 @@ class Sema:
             self.nll_collecting_local = prev_collect
         self.check_carried_borrow(target, rhs)
         origin = self.expr_ref_origin(rhs)
+        if origin[0] and origin[3]:
+            self.fail_pos(
+                "E0408", rhs.pos,
+                detail="cannot store a reference to a temporary value")
         if origin[0] and origin[1]:
+            collect = self.defer_target_collect(target)
             if isinstance(target, Var):
                 sym = target.sym
                 if (target.is_global or is_ref_type(target_type) or
                         sym is None):
-                    self.fail_pos("E0408", rhs.pos,
-                                  detail="cannot store a reference to a local in this target")
-                if self.slot_scope_get(sym.id) < origin[2]:
-                    self.fail_pos("E0408", rhs.pos,
-                                  detail="reference may outlive its target")
-                self.ref_slot_takes_local(sym.id, origin[2])
-                return
-            if isinstance(target, Field):
-                base = target.base
-                while isinstance(base, Group):
-                    base = base.inner
-                if (not isinstance(base, Var) or base.sym is None or
-                        is_ref_type(base.sym.typ)):
+                    self.fail_pos(
+                        "E0408", rhs.pos,
+                        detail="cannot store a reference to a local in this target")
+            elif isinstance(target, (Field, Index)):
+                if collect is None or collect[2]:
                     self.fail_pos(
                         "E0408", rhs.pos,
                         detail="cannot store a local reference through a reference or outer aggregate")
-                if self.slot_scope_get(base.sym.id) < origin[2]:
-                    self.fail_pos("E0408", rhs.pos,
-                                  detail="reference may outlive its target")
-                self.ref_slot_takes_local(base.sym.id, origin[2])
-                return
-            if isinstance(target, Index):
-                base = target.base
-                while isinstance(base, Group):
-                    base = base.inner
-                if (not isinstance(base, Var) or base.sym is None or
-                        is_ref_type(base.sym.typ)):
-                    self.fail_pos(
-                        "E0408", rhs.pos,
-                        detail="cannot store a local reference through a reference or outer aggregate")
-                if self.slot_scope_get(base.sym.id) < origin[2]:
-                    self.fail_pos("E0408", rhs.pos,
-                                  detail="reference may outlive its target")
-                self.ref_slot_takes_local(base.sym.id, origin[2])
-                return
-            self.fail_pos(
-                "E0408", rhs.pos,
-                detail="cannot store a reference to local storage through a reference")
+            else:
+                self.fail_pos(
+                    "E0408", rhs.pos,
+                    detail="cannot store a reference to local storage through a reference")
+            if collect is None:
+                collect = self.defer_target_collect(target)
+            if collect is None:
+                self.fail_pos(
+                    "E0408", rhs.pos,
+                    detail="cannot store a reference to a local in this target")
+            slot, fields, _through = collect
+            if self.slot_scope_get(slot) < origin[2]:
+                self.fail_pos("E0408", rhs.pos,
+                              detail="reference may outlive its target")
+            self.defer_ref_store_ok(slot, fields, origin, rhs.pos)
+            self.ref_slot_takes_local(slot, origin[2], origin[4])
+            return
         if origin[0]:
             if isinstance(target, Var):
                 return
-            if isinstance(target, Field):
-                base = target.base
-                while isinstance(base, Group):
-                    base = base.inner
-                if (not isinstance(base, Var) or base.sym is None or
-                        is_ref_type(base.sym.typ)):
-                    self.fail_pos(
-                        "E0408", rhs.pos,
-                        detail="cannot store a reference value through a reference")
-                return
-            if isinstance(target, Index):
-                base = target.base
-                while isinstance(base, Group):
-                    base = base.inner
-                if (not isinstance(base, Var) or base.sym is None or
-                        is_ref_type(base.sym.typ)):
+            if isinstance(target, (Field, Index)):
+                collect = self.defer_target_collect(target)
+                if collect is None or collect[2]:
                     self.fail_pos(
                         "E0408", rhs.pos,
                         detail="cannot store a reference value through a reference")
@@ -9664,6 +10782,30 @@ class Sema:
             self.fail_pos(
                 "E0408", rhs.pos,
                 detail="cannot store a reference value through a reference")
+
+    def check_lvalue_path_mut(self, base, target):
+        """Reject a nested assignment base reached through a shared reference
+        or shared borrow."""
+        bt = getattr(base, "typ", None)
+        if is_ref_type(bt) and bt[0] == "&":
+            self.fail_pos("E0404", target.pos)
+        cur = unwrap_expr(base)
+        while isinstance(cur, (Field, Index)):
+            parent = unwrap_expr(cur.base)
+            bt = getattr(parent, "typ", None)
+            if is_ref_type(bt) and bt[0] == "&":
+                self.fail_pos("E0404", target.pos)
+            cur = parent
+        if isinstance(cur, Var):
+            sym = cur.sym
+            if sym is None:
+                sym, kind = self.lookup_lexical(cur.name)
+                if kind != "sym":
+                    sym = None
+            if sym is not None and is_ref_type(sym.typ) and sym.typ[0] == "&":
+                self.fail_pos("E0404", target.pos)
+        elif isinstance(cur, Borrow) and not cur.is_mut:
+            self.fail_pos("E0404", target.pos)
 
     def check_assign(self, stmt):
         target = stmt.target
@@ -9697,14 +10839,20 @@ class Sema:
                 if self.in_function_namespace(target.name):
                     self.fail_tok("E0316", target.tok)
                 self.fail_tok("E0310", target.tok)
-            self.defer_check_ref(sym, target.tok)
+            self.defer_observe_place(target, target.tok)
             if is_ref_like_type(sym.typ):
                 self.fail_tok("E0406", target.tok,
                               detail="cannot assign to a slice binding"
                               if is_slice_type(sym.typ) else None)
             if self.borrow_s.get(sym.id, 0) > 0 or self.borrow_m.get(sym.id, 0) > 0:
                 self.fail_tok("E0403", target.tok)
-            self.check_assign_rhs(target, sym.typ, rhs, stmt)
+            saved_move_assign = getattr(self, "move_assign_id", None)
+            if not is_ref_type(sym.typ):
+                self.move_assign_id = sym.id
+            try:
+                self.check_assign_rhs(target, sym.typ, rhs, stmt)
+            finally:
+                self.move_assign_id = saved_move_assign
             if (self.current_fn is not None and self.current_fn.is_drop and
                     sym is self.current_fn.params[0].sym and
                     self.type_has_drop_fields(sym.typ)):
@@ -9721,17 +10869,83 @@ class Sema:
                 base = base.inner
             root = None
             bty = None
-            if not isinstance(base, Var):
+            if self.expr_path_roots_in_slice(base):
+                bst = self.synth(base)
+                idx_node = base
+                while isinstance(idx_node, (Group, Field)):
+                    idx_node = (idx_node.inner if isinstance(idx_node, Group)
+                                else idx_node.base)
+                if not (isinstance(idx_node, Index) and
+                        getattr(idx_node, "index_is_slice", False)):
+                    self.fail_tok("E0322", target.field_tok)
+                if bst[0] != "real" or not is_struct_type(bst[1]):
+                    self.fail_tok("E0322", target.field_tok)
+                sb = idx_node.base
+                while isinstance(sb, Group):
+                    sb = sb.inner
+                if isinstance(sb, Var) and sb.sym is not None:
+                    if not is_slice_mut_type(sb.sym.typ):
+                        self.fail_pos(
+                            "E0404", target.pos,
+                            detail="cannot write through a shared slice")
+                    if (self.borrow_s.get(sb.sym.id, 0) > 0 or
+                            self.borrow_m.get(sb.sym.id, 0) > 0):
+                        self.fail_pos("E0403", target.pos)
+                    sb.sym = sb.sym
+                elif isinstance(sb, Field):
+                    # A mutable slice stored through a struct field is not
+                    # writable here; require a slice local/parameter.
+                    self.fail_pos("E0404", target.pos)
+                else:
+                    self.fail_tok("E0322", target.field_tok)
+                bty = bst[1]
+                struct_tid = bty
+                target.base.typ = bty
+            elif not isinstance(base, Var):
                 if self.expr_place_has_call(target.base):
                     self.fail_pos("E0408", target.pos,
                                   detail="cannot assign through a returned reference")
-                bst = self.synth(target.base)
-                if bst[0] != "real" or not is_ref_type(bst[1]):
+                old_hold = self.defer_field_observe_hold
+                if isinstance(unwrap_expr(target.base), Field):
+                    self.defer_field_observe_hold = True
+                try:
+                    bst = self.synth(target.base)
+                finally:
+                    self.defer_field_observe_hold = old_hold
+                if bst[0] != "real":
                     self.fail_tok("E0322", target.field_tok)
-                if bst[1][0] == "&":
-                    self.fail_pos("E0404", target.pos)
                 bty = bst[1]
-                struct_tid = bty[1]
+                self.check_lvalue_path_mut(target.base, target)
+                if is_ref_type(bty):
+                    if bty[0] == "&":
+                        self.fail_pos("E0404", target.pos)
+                    struct_tid = bty[1]
+                elif is_struct_type(bty):
+                    struct_tid = bty
+                    holder = self.expr_ref_holder_slot(target.base)
+                    if holder is not None:
+                        if (self.borrow_s.get(holder.id, 0) > 0 or
+                                self.borrow_m.get(holder.id, 0) > 0):
+                            self.fail_tok("E0403", target.pos)
+                    else:
+                        rootb = target.base
+                        while isinstance(rootb, Group):
+                            rootb = rootb.inner
+                        if isinstance(rootb, Field):
+                            roote = rootb
+                            while isinstance(roote, Field):
+                                roote = roote.base
+                                while isinstance(roote, Group):
+                                    roote = roote.inner
+                            if isinstance(roote, Var):
+                                gd = self.globals.get(roote.name) if roote.name not in self.scopes[-1] else None
+                                if gd is not None:
+                                    bid = ("global", roote.name)
+                                    if (self.borrow_s.get(bid, 0) > 0 or
+                                            self.borrow_m.get(bid, 0) > 0):
+                                        self.fail_tok("E0403", target.pos)
+                else:
+                    self.fail_tok("E0322", target.field_tok)
                 if not is_struct_type(struct_tid):
                     self.fail_tok("E0322", target.field_tok)
                 target.base.typ = bty
@@ -9779,6 +10993,8 @@ class Sema:
                         target.sym = None
                         target.field_index = idx
                         target.typ = ftype
+                        if not self.lvalue_observe_hold:
+                            self.defer_observe_place(target, target.pos)
                         self.check_ref_assignment_storage(target, ftype, rhs)
                         return
                     if self.in_function_namespace(base.name):
@@ -9786,7 +11002,6 @@ class Sema:
                     self.fail_tok("E0310", base.tok)
                 rk = root.typ
                 bty = rk
-                self.defer_check_ref(root, base.tok)
                 if is_ref_type(rk) and rk[0] == "&":
                     self.fail_tok("E0404", target.base.tok)
                 if is_ref_type(rk) and rk[0] == "&mut":
@@ -9820,6 +11035,8 @@ class Sema:
             if isinstance(base, Var) and root is not None:
                 base.sym = root
                 base.typ = root.typ
+            if not self.lvalue_observe_hold:
+                self.defer_observe_place(target, target.pos)
             self.check_ref_assignment_storage(target, ftype, rhs)
             if (isinstance(base, Var) and root is not None and
                     not getattr(base, "is_global", False) and
@@ -9831,6 +11048,48 @@ class Sema:
             base = target.base
             while isinstance(base, Group):
                 base = base.inner
+            if isinstance(base, Field):
+                bst = self.synth(base)
+                if bst[0] != "real":
+                    self.fail_tok("E0322", base.field_tok)
+                bty = bst[1]
+                self.check_lvalue_path_mut(base, target)
+                pbase = base.base
+                while isinstance(pbase, Group):
+                    pbase = pbase.inner
+                pty = getattr(pbase, "typ", None)
+                if is_ref_type(pty) and pty[0] == "&":
+                    self.fail_tok("E0404", base.field_tok)
+                stid = pty[1] if is_ref_type(pty) else pty
+                if is_struct_type(stid):
+                    sd = self.structs[stid[1]]
+                    self.require_field_access(sd, base.field_index, True,
+                                              base.field_tok)
+                holder = self.expr_ref_holder_slot(base)
+                if holder is not None:
+                    if is_ref_type(pty):
+                        if (self.borrow_m.get(holder.id, 0) > 0 or
+                                self.borrow_s.get(holder.id, 0) > 0):
+                            self.fail_tok("E0402", base.field_tok)
+                    elif (self.borrow_m.get(holder.id, 0) > 0 or
+                          self.borrow_s.get(holder.id, 0) > 0):
+                        self.fail_tok("E0403", base.field_tok)
+                if is_slice_type(bty):
+                    if not is_slice_mut_type(bty):
+                        self.fail_tok("E0404", target.bracket_tok,
+                                      detail="cannot write through a shared slice")
+                elif not is_array_type(bty):
+                    self.fail_tok("E0344", target.bracket_tok,
+                                  detail="index assignment requires an array or slice variable or field")
+                self.check(target.idx, "i64", "E0344")
+                elem = bty[1]
+                self.check_assign_rhs(target, elem, rhs, stmt)
+                target.typ = elem
+                target.array_type = bty
+                if not self.lvalue_observe_hold:
+                    self.defer_observe_place(target, target.pos)
+                self.check_ref_assignment_storage(target, elem, rhs)
+                return
             if not isinstance(base, Var):
                 self.fail_tok("E0344", target.bracket_tok,
                               detail="index assignment requires an array or slice variable")
@@ -9867,7 +11126,8 @@ class Sema:
                 if self.in_function_namespace(base.name):
                     self.fail_tok("E0316", base.tok)
                 self.fail_tok("E0310", base.tok)
-            self.defer_check_ref(root, base.tok)
+            if not self.lvalue_observe_hold:
+                self.defer_observe_place(target, target.pos)
             if is_slice_type(root.typ):
                 if not is_slice_mut_type(root.typ):
                     self.fail_tok("E0404", base.tok,
@@ -10002,6 +11262,11 @@ class Sema:
             self.consume_expr_value(e.inner)
         elif isinstance(e, Field):
             self.consume_field_value(e)
+        elif (isinstance(e, Index) and
+              getattr(e, "index_is_slice", False) and
+              is_move_type(e.typ)):
+            self.fail_tok("E0407", e.bracket_tok,
+                          detail="cannot move out of a slice view")
 
     def match_binds_drop_payload(self, scrut_ty, arms):
         if not is_enum_type(scrut_ty) or not self.type_needs_drop(scrut_ty):
@@ -10014,39 +11279,60 @@ class Sema:
                 for ptr in payloads.get(arm.pattern.variant_tok.text, ()))
             for arm in arms)
 
-    def match_peeks_through_ref(self, scrut, scrut_ty, arms):
-        """Reading an enum through a reference copies it, so a match may do
-        that as long as no arm would take a non-Copy payload away from the
-        owner."""
+    def expr_reads_through_ref(self, e):
+        """Whether `e` names a place that lives behind a reference: `*r`,
+        `r.f`, `r.items[i]`, or a field/index chain rooted at one of those."""
+        while isinstance(e, Group):
+            e = e.inner
+        if e is None:
+            return False
+        if isinstance(e, Unary):
+            return (e.op == "*" and
+                    is_ref_type(getattr(e.operand, "typ", None)))
+        if isinstance(e, Field):
+            base = e.base
+            while isinstance(base, Group):
+                base = base.inner
+            if base is None:
+                return False
+            if is_ref_type(getattr(base, "typ", None)):
+                return True
+            return self.expr_reads_through_ref(base)
+        if isinstance(e, Index):
+            base = e.base
+            while isinstance(base, Group):
+                base = base.inner
+            if base is None:
+                return False
+            if is_ref_like_type(getattr(base, "typ", None)):
+                return True
+            return self.expr_reads_through_ref(base)
+        return False
+
+    def match_peeks_through_ref(self, scrut, scrut_ty):
+        """An enum read out of a reference is not the match's to consume: the
+        arms inspect it where it lives."""
         if not is_enum_type(scrut_ty):
             return False
-        while isinstance(scrut, Group):
-            scrut = scrut.inner
-        if not ((isinstance(scrut, Unary) and scrut.op == "*" and
-                 is_ref_type(getattr(scrut.operand, "typ", None))) or
-                (isinstance(scrut, Field) and
-                 self.borrow_path_ref_base(scrut) is not None)):
-            return False
-        payloads = {vd.name_tok.text: vd.payload
-                    for vd in self.enums[scrut_ty[1]].variants}
-        for arm in arms:
-            if arm.pattern.kind != "enum" or not arm.pattern.bind_toks:
-                continue
-            for ptr in payloads.get(arm.pattern.variant_tok.text, ()):
-                if (not is_copy_value_type(ptr.resolved) or
-                        self.type_contains_mut_ref(ptr.resolved)):
-                    return False
-        return True
+        return self.expr_reads_through_ref(scrut)
 
     def suspend_borrows(self, entries):
         """Lift borrows while an arm that binds no reference runs: nothing in
         it can reach the scrutinee any more."""
-        for sid, is_mut, _seq in entries:
+        for sid, is_mut, seq, _field in entries:
+            self.suspended_seqs.add(seq)
+            if seq in self.reserved_seqs:
+                self.reserved_seqs.discard(seq)
+                self.reserved_m[sid] = self.reserved_m.get(sid, 0) - 1
             (self.borrow_m if is_mut else self.borrow_s)[sid] -= 1
 
     def resume_borrows(self, entries):
-        for sid, is_mut, _seq in entries:
+        for sid, is_mut, seq, field in entries:
+            self.suspended_seqs.discard(seq)
             (self.borrow_m if is_mut else self.borrow_s)[sid] += 1
+            if is_mut and self.two_phase_depth > 0:
+                self.reserved_m[sid] = self.reserved_m.get(sid, 0) + 1
+                self.reserved_seqs.add(seq)
 
     def check_match(self, node, scrut, arms, kw_tok, is_expr, want):
         """Check a match; the borrows of a temporary scrutinee last as long as
@@ -10072,11 +11358,15 @@ class Sema:
         local_sym = None
         scrut_ty = None
         node.owned_sym = None
+        by_ref = False
         if isinstance(scrut, Var):
             sym = self.lookup_value(scrut.name)
             if sym is not None and self.match_binds_drop_payload(
                     sym.typ, arms):
                 # Binding a drop-managed payload takes ownership.
+                sym = None
+            if sym is not None and is_ref_type(sym.typ):
+                # A reference scrutinee is read through, not moved.
                 sym = None
             if sym is not None:
                 self.defer_check_ref(sym, scrut.tok)
@@ -10084,7 +11374,7 @@ class Sema:
                     self.fail_tok("E0401", scrut.tok)
                 if not self.is_match_scrut_type(sym.typ):
                     self.fail_pos("E0326", scrut.pos)
-                if self.borrow_m.get(sym.id, 0) > 0:
+                if self.active_m(sym.id) > 0:
                     self.fail_tok("E0402", scrut.tok)
                 scrut.sym = sym
                 scrut.typ = sym.typ
@@ -10108,21 +11398,35 @@ class Sema:
                     "E0326", scrut.pos,
                     detail="match scrutinee must be an enum, bool, or integer")
             else:
-                scrut_ty = r[1]
-                peek = self.match_peeks_through_ref(scrut, scrut_ty, arms)
-                owned = not peek
-                if not peek:
-                    if (isinstance(deref, Unary) and deref.op == "*" and
-                            is_move_type(scrut_ty)):
-                        self.fail_tok("E0407", deref.tok)
-                    self.consume_expr_value(scrut)
-                inner = scrut
-                while isinstance(inner, Group):
-                    inner = inner.inner
-                if (isinstance(inner, Var) and is_move_type(scrut_ty) and
-                        getattr(inner, "is_global", False)):
-                    self.fail_pos("E0401", inner.pos,
-                                  detail="cannot move out of a global variable")
+                # A reference scrutinee reads the value it points at.
+                target = r[1]
+                layers = 0
+                while is_ref_type(target):
+                    target = target[1]
+                    layers += 1
+                if layers and self.is_match_scrut_type(target):
+                    by_ref = True
+                    scrut_ty = target
+                    node.derefs = layers
+                    owned = False
+                else:
+                    scrut_ty = r[1]
+                    peek = self.match_peeks_through_ref(scrut, scrut_ty)
+                    owned = not peek
+                    if peek:
+                        by_ref = True
+                    if not peek:
+                        if (isinstance(deref, Unary) and deref.op == "*" and
+                                is_move_type(scrut_ty)):
+                            self.fail_tok("E0407", deref.tok)
+                        self.consume_expr_value(scrut)
+                    inner = scrut
+                    while isinstance(inner, Group):
+                        inner = inner.inner
+                    if (isinstance(inner, Var) and is_move_type(scrut_ty) and
+                            getattr(inner, "is_global", False)):
+                        self.fail_pos("E0401", inner.pos,
+                                      detail="cannot move out of a global variable")
             if not self.is_match_scrut_type(scrut_ty):
                 self.fail_pos("E0326", scrut.pos)
             if owned and self.type_needs_drop(scrut_ty):
@@ -10202,15 +11506,51 @@ class Sema:
                     self.fail_tok(
                         "E0326", pat.tok,
                         detail="integer pattern requires an integer scrutinee")
-                val = -pat.int_value if pat.int_neg else pat.int_value
-                if not range_ok(val, scrut_ty):
-                    self.fail_tok("E0317", pat.tok)
-                bits = self.match_int_bits(scrut_ty, pat.int_neg,
-                                           pat.int_value)
-                if cov["wild"] or bits in cov["ints"]:
-                    self.fail_tok("E0326", pat.tok)
-                if not guarded:
-                    cov["ints"].add(bits)
+                alts = pat.int_alts if pat.int_alts is not None else [{
+                    "is_const": False, "name": None,
+                    "lo_neg": pat.int_neg, "lo_val": pat.int_value,
+                    "has_hi": False, "hi_neg": False, "hi_val": 0,
+                    "inclusive": False, "tok": pat.tok}]
+                ranges = []
+                for alt in alts:
+                    tok = alt["tok"]
+                    if alt["is_const"]:
+                        cd = self.consts.get(alt["name"])
+                        if cd is None:
+                            self.fail_tok("E0301", tok)
+                        self.require_visible_decl(cd, tok)
+                        if cd.state != 2:
+                            self.eval_const_decl(cd)
+                        if cd.typ != scrut_ty or not is_int_type(cd.typ):
+                            self.fail_tok("E0326", tok,
+                                          detail="constant pattern requires an integer constant of the scrutinee type")
+                        lo = cd.value
+                        hi = None
+                        inclusive = False
+                    else:
+                        lo = -alt["lo_val"] if alt["lo_neg"] else alt["lo_val"]
+                        hi = None
+                        inclusive = alt["inclusive"]
+                        if not range_ok(lo, scrut_ty):
+                            self.fail_tok("E0317", tok)
+                        if alt["has_hi"]:
+                            hi = (-alt["hi_val"] if alt["hi_neg"]
+                                  else alt["hi_val"])
+                            if not range_ok(hi, scrut_ty):
+                                self.fail_tok("E0317", tok)
+                            if lo > hi or (lo == hi and not inclusive):
+                                self.fail_tok("E0326", tok,
+                                              detail="empty integer range pattern")
+                    ranges.append((lo, hi, inclusive))
+                    if hi is None:
+                        neg = lo < 0
+                        mag = abs(lo)
+                        bits = self.match_int_bits(scrut_ty, neg, mag)
+                        if cov["wild"] or bits in cov["ints"]:
+                            self.fail_tok("E0326", tok)
+                        if not guarded:
+                            cov["ints"].add(bits)
+                pat.int_ranges = ranges
             else:
                 if cov["kind"] != "enum":
                     self.fail_tok(
@@ -10245,10 +11585,15 @@ class Sema:
             binds_ref = False
             if pat.kind == "enum":
                 vd = cov["ed"].variants[pat.variant_index]
+                pat.bind_by_ref = []
                 for bi, btok in enumerate(pat.bind_toks):
                     if btok.text in self.scopes[-1]:
                         self.fail_tok("E0302", btok)
                     btyp = vd.payload[bi].resolved
+                    as_ref = by_ref and not is_copy_value_type(btyp)
+                    if as_ref:
+                        btyp = ("&", btyp)
+                    pat.bind_by_ref.append(as_ref)
                     bsym = Symbol(btok.text, btyp)
                     self.moved[bsym.id] = 0
                     self.borrow_s[bsym.id] = 0
@@ -10308,8 +11653,8 @@ class Sema:
                 accum[k] = accum[k] | self.moved.get(k, pre[k])
         if is_expr:
             if self.type_contains_ref(rty):
-                for sid, is_mut, _seq in stash:
-                    self.mark_borrow(sid, is_mut)
+                for sid, is_mut, _seq, field in stash:
+                    self.mark_borrow(sid, is_mut, field)
             else:
                 self.release_marks(scrut_mark)
         if local_sym is not None:
@@ -10334,6 +11679,26 @@ class Sema:
         return rty
 
     # -- expression typing -------------------------------------------------
+
+    def vec_type_info(self, t):
+        """Recognize Vec[T] (or &Vec[T]/&mut Vec[T]) as a vector layout:
+        returns (vec_type, elem, data_field, len_field, base_is_ref)."""
+        is_ref = is_ref_type(t)
+        vt = t[1] if is_ref else t
+        if not is_struct_type(vt):
+            return None
+        origin = self.type_origins.get(vt)
+        if origin is None or origin[0] != "Vec" or len(origin[1]) != 1:
+            return None
+        sd = self.structs.get(vt[1])
+        if sd is None:
+            return None
+        names = {}
+        for i, fd in enumerate(sd.fields):
+            names[fd.name_tok.text] = i
+        if "data" not in names or "len" not in names or "cap" not in names:
+            return None
+        return (vt, origin[1][0], names["data"], names["len"], is_ref)
 
     def result_like_type(self, t):
         if not is_enum_type(t):
@@ -10467,8 +11832,10 @@ class Sema:
                 walk_expr(x.idx)
             elif isinstance(x, SliceExpr):
                 walk_expr(x.base)
-                walk_expr(x.lo)
-                walk_expr(x.hi)
+                if x.lo is not None:
+                    walk_expr(x.lo)
+                if x.hi is not None:
+                    walk_expr(x.hi)
             elif isinstance(x, ArrayLit):
                 for it in x.items:
                     walk_expr(it)
@@ -10727,7 +12094,7 @@ class Sema:
                 sym = obj
                 ty = sym.typ
                 self.defer_check_ref(sym, e.tok)
-                if self.borrow_m.get(sym.id, 0) > 0:
+                if self.active_m(sym.id) > 0:
                     self.fail_tok("E0402", e.tok)
                 if not is_ref_type(ty) and is_move_type(ty):
                     if (self.current_fn is not None and self.current_fn.is_drop
@@ -10737,14 +12104,21 @@ class Sema:
                                       detail="cannot move self in a drop body")
                     if self.moved.get(sym.id, 0) != 0:
                         self.fail_tok("E0401", e.tok)
-                    if self.loop_limits and sym.id < self.loop_limits[-1]:
+                    if (self.loop_limits and
+                            sym.id < self.loop_limits[-1] and
+                            getattr(self, "move_assign_id", None) != sym.id):
                         self.fail_tok("E0401", e.tok)
                     if (self.goto_limits and
-                            sym.id < self.goto_limits[-1]):
+                            sym.id < self.goto_limits[-1] and
+                            getattr(self, "move_assign_id", None) != sym.id):
                         self.fail_tok(
                             "E0401", e.tok,
                             detail="cannot move outer value across a backward goto")
-                    if self.borrow_s.get(sym.id, 0) > 0:
+                    if self.defer_slot_protected(sym.id):
+                        self.fail_pos(
+                            "E0357", e.pos,
+                            detail="a deferred body observes this variable, so it cannot be moved later")
+                    if self.borrow_s.get(sym.id, 0) > 0 or self.borrow_m.get(sym.id, 0) > 0:
                         self.fail_tok("E0402", e.tok)
                     self.moved[sym.id] = MOVED_WHOLE
                     e.moved_out = True
@@ -10789,7 +12163,7 @@ class Sema:
                 if gd.ref_borrowed or gd.ref_borrowed_mut:
                     self.fail_tok("E0402", e.tok,
                                   detail="global is borrowed by a reference global")
-                if self.borrow_m.get(("global", e.name), 0) > 0:
+                if self.active_m(("global", e.name)) > 0:
                     self.fail_tok("E0402", e.tok,
                                   detail="global is mutably borrowed")
                 e.is_global = True
@@ -10978,15 +12352,51 @@ class Sema:
             return r
         if isinstance(e, Field):
             return self.synth_field(e)
-        if isinstance(e, Borrow) and isinstance(e.operand, Field):
-            return self.synth_field_borrow(e)
         if isinstance(e, Borrow):
-            op = e.operand
+            raw = e.operand
+            op = unwrap_expr(raw)
             ranged = False
             base_var = op
             if isinstance(op, SliceExpr):
                 ranged = True
-                base_var = op.base
+                base_var = unwrap_expr(op.base)
+                matched, info = self.resolve_vec_slice_base(
+                    op.base, e.is_mut, e.amp_tok)
+                if matched:
+                    return self.finish_vec_slice_borrow(e, op, info)
+            if isinstance(op, (Field, Index)):
+                root = self.place_path_root_expr(op)
+                root_place = (isinstance(root, (Var, Borrow)) or
+                              (isinstance(root, Unary) and root.op == "*"))
+                if not root_place:
+                    rr = self.synth(root)
+                    if rr[0] != "real":
+                        self.fail_pos("E0322", e.amp_tok)
+                    if is_ref_type(rr[1]):
+                        if isinstance(op, Field):
+                            return self.synth_field_borrow(e)
+                        if isinstance(op, Index):
+                            return self.synth_index_borrow(e)
+                        self.fail_tok("E0405", e.amp_tok)
+                    return self.synth_temp_place_borrow(
+                        e, op, root, rr[1])
+                if isinstance(op, Field):
+                    return self.synth_field_borrow(e)
+                if isinstance(op, Index):
+                    return self.synth_index_borrow(e)
+                self.fail_tok("E0405", e.amp_tok)
+            if not isinstance(base_var, Var) and not ranged:
+                r = self.synth(op)
+                if (r[0] != "real" or r[1] == "void" or
+                        is_ref_like_type(r[1])):
+                    self.fail_tok(
+                        "E0405", e.amp_tok,
+                        detail="temporary borrow requires a non-reference value expression")
+                rtyp = ("&mut" if e.is_mut else "&", r[1])
+                e.typ = rtyp
+                if raw is not op and getattr(raw, "typ", None) is None:
+                    raw.typ = r[1]
+                return ("real", rtyp)
             if not isinstance(base_var, Var):
                 self.fail_tok("E0405", e.amp_tok)
             sym, kind = self.lookup_lexical(base_var.name)
@@ -11028,9 +12438,9 @@ class Sema:
                         if self.borrow_m.get(bid, 0) > 0 or self.borrow_s.get(bid, 0) > 0:
                             self.fail_tok("E0402", e.amp_tok)
                     else:
-                        if self.borrow_m.get(bid, 0) > 0:
+                        if self.active_m(bid) > 0:
                             self.fail_tok("E0402", e.amp_tok)
-                    self.mark_borrow(bid, e.is_mut)
+                    self.mark_borrow(bid, e.is_mut, pos=e.pos)
                     base_var.is_global = True
                     base_var.typ = gd.typ
                     rtyp = ("&mut" if e.is_mut else "&", gd.typ)
@@ -11040,6 +12450,43 @@ class Sema:
                     self.fail_tok("E0316", base_var.tok)
                 self.fail_tok("E0301", base_var.tok)
             self.defer_check_ref(sym, base_var.tok)
+            if ranged and isinstance(op, SliceExpr):
+                vinfo = self.vec_type_info(sym.typ)
+                if vinfo is not None:
+                    vt, elem, data_field, len_field, base_is_ref = vinfo
+                    if base_is_ref and e.is_mut and sym.typ[0] == "&":
+                        self.fail_tok("E0404", e.amp_tok,
+                                      detail="cannot mutably borrow through a shared reference")
+                    if (not base_is_ref and is_move_type(sym.typ) and
+                            self.moved.get(sym.id, 0) != 0):
+                        self.fail_tok("E0401", base_var.tok)
+                    if e.is_mut:
+                        if self.borrow_m.get(sym.id, 0) > 0 or self.borrow_s.get(sym.id, 0) > 0:
+                            self.fail_tok("E0402", e.amp_tok)
+                    else:
+                        if self.active_m(sym.id) > 0:
+                            self.fail_tok("E0402", e.amp_tok)
+                    self.mark_borrow(sym.id, e.is_mut, pos=e.pos)
+                    if (not is_scalar_type(elem) and
+                            handle_kind_of(elem) is None):
+                        self.fail_tok("E0343", base_var.tok,
+                                      detail="slice element type must be a Copy scalar, str, or handle")
+                    if op.lo is not None:
+                        self.check(op.lo, "i64", "E0344")
+                    if op.hi is not None:
+                        self.check(op.hi, "i64", "E0344")
+                    rtyp = ("slice", elem, e.is_mut)
+                    op.slice_from_vec = True
+                    op.vec_type = vt
+                    op.data_field = data_field
+                    op.len_field = len_field
+                    op.base_sym = sym
+                    op.array_type = vt
+                    op.typ = rtyp
+                    base_var.sym = sym
+                    base_var.typ = sym.typ
+                    e.typ = rtyp
+                    return ("real", rtyp)
             if is_ref_like_type(sym.typ):
                 self.fail_tok("E0405", e.amp_tok)
             if is_move_type(sym.typ) and self.moved.get(sym.id, 0) != 0:
@@ -11048,16 +12495,18 @@ class Sema:
                 if self.borrow_m.get(sym.id, 0) > 0 or self.borrow_s.get(sym.id, 0) > 0:
                     self.fail_tok("E0402", e.amp_tok)
             else:
-                if self.borrow_m.get(sym.id, 0) > 0:
+                if self.active_m(sym.id) > 0:
                     self.fail_tok("E0402", e.amp_tok)
-            self.mark_borrow(sym.id, e.is_mut)
+            self.mark_borrow(sym.id, e.is_mut, pos=e.pos)
             base_var.sym = sym
             base_var.typ = sym.typ
             if is_array_type(sym.typ):
                 rtyp = ("slice", sym.typ[1], e.is_mut)
                 if ranged:
-                    self.check(op.lo, "i64", "E0344")
-                    self.check(op.hi, "i64", "E0344")
+                    if op.lo is not None:
+                        self.check(op.lo, "i64", "E0344")
+                    if op.hi is not None:
+                        self.check(op.hi, "i64", "E0344")
                     op.slice_from_array = True
                     op.array_type = sym.typ
                     op.base_sym = sym
@@ -11098,9 +12547,6 @@ class Sema:
                 if rshape is None or rshape[0] != "option":
                     self.fail_tok("E0348", e.q_tok,
                                   detail="Option ? requires enclosing function returning Option[T]")
-                if rshape[1] != ok_t:
-                    self.fail_tok("E0348", e.q_tok,
-                                  detail="operand Option payload type must match enclosing return type")
                 e.result_type = t
                 e.ret_type = fn.resolved_ret
                 e.is_option = True
@@ -11115,9 +12561,6 @@ class Sema:
                               detail="enclosing function must return a Result-like enum")
             ok_t, err_t = shape[1], shape[2]
             ret_ok, ret_err = rshape[1], rshape[2]
-            if ret_ok != ok_t:
-                self.fail_tok("E0348", e.q_tok,
-                              detail="operand success type must match enclosing return type")
             conv_name = None
             if err_t != ret_err:
                 inst = self.find_from_conversion(err_t, ret_err, e.q_tok)
@@ -11150,7 +12593,7 @@ class Sema:
                     self.defer_check_ref(sym, base.tok)
                     if is_move_type(sym.typ) and self.moved.get(sym.id, 0) != 0:
                         self.fail_tok("E0401", base.tok)
-                    if self.borrow_m.get(sym.id, 0) > 0:
+                    if self.active_m(sym.id) > 0:
                         self.fail_tok("E0402", base.tok)
                     base.sym = sym
                     base.typ = sym.typ
@@ -11171,6 +12614,8 @@ class Sema:
             else:
                 e.array_type = bst[1]
                 e.typ = bst[1][1]
+                if is_slice_type(bst[1]):
+                    e.index_is_slice = True
                 if self.type_contains_mut_ref(e.typ):
                     holder = self.expr_ref_holder_slot(e.base)
                     if (holder is not None and
@@ -11284,7 +12729,7 @@ class Sema:
                 op.typ = sym.typ
                 e.sym = sym
             elif is_ref_type(sym.typ):
-                if self.borrow_m.get(sym.id, 0) > 0:
+                if self.active_m(sym.id) > 0:
                     self.fail_tok("E0402", e.tok)
                 base = sym.typ[1]
                 op.sym = sym
@@ -11313,21 +12758,26 @@ class Sema:
         if r[0] != "real":
             self.fail_tok("E0344", e.bracket_tok)
         bt = r[1]
+        if self.vec_type_info(bt) is not None:
+            self.fail_tok("E0344", e.bracket_tok,
+                          detail="Vec slicing requires an explicit '&' or '&mut'")
         if is_array_type(bt):
             self.fail_tok("E0344", e.bracket_tok,
                           detail="fixed array slicing requires an explicit '&' or '&mut'")
         if not is_slice_type(bt):
             self.fail_tok("E0344", e.bracket_tok,
                           detail="slice range requires a slice value")
-        self.check(e.lo, "i64", "E0344")
-        self.check(e.hi, "i64", "E0344")
+        if e.lo is not None:
+            self.check(e.lo, "i64", "E0344")
+        if e.hi is not None:
+            self.check(e.hi, "i64", "E0344")
         if is_slice_mut_type(bt) and isinstance(e.base, Var):
             sym = e.base.sym
             if sym is not None:
                 if (self.borrow_m.get(sym.id, 0) > 0 or
                         self.borrow_s.get(sym.id, 0) > 0):
                     self.fail_tok("E0402", e.bracket_tok)
-                self.mark_borrow(sym.id, True)
+                self.mark_borrow(sym.id, True, pos=e.pos)
         e.typ = bt
         e.array_type = bt
         return ("real", bt)
@@ -11373,7 +12823,6 @@ class Sema:
                     self.fail_tok("E0316", bv.tok)
                 self.fail_tok("E0301", bv.tok)
             vtype = sym.typ
-            self.defer_check_ref(sym, bv.tok)
             if is_ref_type(vtype):
                 if self.moved.get(sym.id, 0) != 0:
                     self.fail_tok("E0401", bv.tok)
@@ -11382,7 +12831,7 @@ class Sema:
                 if (self.moved.get(sym.id, 0) & MOVED_WHOLE) != 0:
                     self.fail_tok("E0401", bv.tok)
                 struct_tid = vtype
-            if self.borrow_m.get(sym.id, 0) > 0:
+            if self.active_m(sym.id) > 0:
                 self.fail_tok("E0402", bv.tok)
             if not is_struct_type(struct_tid):
                 self.fail_tok("E0322", e.field_tok)
@@ -11390,7 +12839,13 @@ class Sema:
             bv.typ = vtype
             base.typ = vtype
         else:
-            bst = self.synth(base)
+            old_hold = self.defer_field_observe_hold
+            if isinstance(unwrap_expr(base), Field):
+                self.defer_field_observe_hold = True
+            try:
+                bst = self.synth(base)
+            finally:
+                self.defer_field_observe_hold = old_hold
             if bst[0] != "real":
                 self.fail_tok("E0322", e.field_tok)
             vtype = bst[1]
@@ -11423,22 +12878,35 @@ class Sema:
             if (holder is not None and
                     ((not self.in_shared_view(e) and
                       self.borrow_s.get(holder.id, 0) > 0) or
-                     self.borrow_m.get(holder.id, 0) > 0)):
+                     self.active_m(holder.id) > 0)):
                 self.fail_tok("E0402", e.field_tok)
         e.field_index = idx
         e.typ = ftype
+        if not self.defer_field_observe_hold:
+            self.defer_observe_place(e, e.pos)
         return ("real", ftype)
 
-    def resolve_borrow_path(self, p, is_mut, amp):
+    def resolve_borrow_path(self, p, is_mut, amp, allow_global=False):
         """Type and borrow-checked root variable of the field path of `&p`,
         without moving anything out of it."""
         if isinstance(p, Group):
-            typ, root = self.resolve_borrow_path(p.inner, is_mut, amp)
+            typ, root = self.resolve_borrow_path(
+                p.inner, is_mut, amp, allow_global)
             p.typ = typ
             return typ, root
         if isinstance(p, Var):
             sym, kind = self.lookup_lexical(p.name)
             if kind is None:
+                if allow_global and p.name in self.globals:
+                    gd = self.globals[p.name]
+                    self.require_visible_decl(gd, p.tok)
+                    if is_ref_type(gd.typ) or is_slice_type(gd.typ):
+                        self.fail_tok("E0405", amp,
+                                      detail="cannot borrow a reference global")
+                    p.is_global = True
+                    p.sym = None
+                    p.typ = gd.typ
+                    return gd.typ, ("global", p.name)
                 if p.name in self.consts or p.name in self.globals:
                     self.fail_tok("E0405", amp,
                                   detail="cannot borrow a field of a global variable")
@@ -11447,7 +12915,6 @@ class Sema:
                 self.fail_tok("E0301", p.tok)
             if kind == "const":
                 self.fail_tok("E0405", amp, detail="cannot borrow a constant")
-            self.defer_check_ref(sym, p.tok)
             if (self.moved.get(sym.id, 0) & MOVED_WHOLE) != 0:
                 self.fail_tok("E0401", p.tok)
             p.sym = sym
@@ -11455,13 +12922,37 @@ class Sema:
             return sym.typ, sym
         if isinstance(p, (Call, MethodCall)):
             # A returned reference; the call has borrowed what it needs.
+            if is_ref_type(getattr(p, "typ", None)):
+                return p.typ, None
             r = self.synth(p)
             if r[0] == "real" and is_ref_type(r[1]):
+                p.typ = r[1]
                 return r[1], None
+        if isinstance(p, Index):
+            base = p.base
+            while isinstance(base, Group):
+                base = base.inner
+            bst = self.synth(p.base)
+            if (bst[0] != "real") or not is_slice_type(bst[1]):
+                self.fail_tok("E0405", amp)
+            if is_mut and not is_slice_mut_type(bst[1]):
+                self.fail_tok(
+                    "E0404", amp,
+                    detail="cannot mutably borrow an element of a shared slice")
+            self.check(p.idx, "i64", "E0344")
+            if not isinstance(base, Var) or base.sym is None:
+                self.fail_tok("E0405", amp,
+                              detail="cannot borrow an element of a temporary slice")
+            p.index_is_slice = True
+            p.array_type = bst[1]
+            p.sym = None
+            p.typ = bst[1][1]
+            return bst[1][1], base.sym
         if not isinstance(p, Field):
             self.fail_tok("E0405", amp,
                           detail="a borrow must name a variable or a field path of one")
-        bty, root = self.resolve_borrow_path(p.base, is_mut, amp)
+        bty, root = self.resolve_borrow_path(
+            p.base, is_mut, amp, allow_global)
         sty = bty
         if is_ref_type(bty):
             if is_mut and bty[0] != "&mut":
@@ -11478,7 +12969,8 @@ class Sema:
             base = p.base
             while isinstance(base, Group):
                 base = base.inner
-            if isinstance(base, Var) and not is_ref_type(bty):
+            if (isinstance(base, Var) and not getattr(base, "is_global", False)
+                    and base.sym is not None and not is_ref_type(bty)):
                 fbit = (1 << i) if i < 16 else MOVED_WHOLE
                 if (self.moved.get(base.sym.id, 0) & fbit) != 0:
                     self.fail_pos("E0401", p.pos)
@@ -11487,16 +12979,330 @@ class Sema:
             return p.typ, root
         self.fail_tok("E0320", p.field_tok)
 
+    def expr_path_roots_in_slice(self, e):
+        while e is not None:
+            if isinstance(e, Group):
+                e = e.inner
+            elif isinstance(e, Field):
+                e = e.base
+            elif isinstance(e, Index):
+                return True
+            else:
+                return False
+        return False
+
+    @staticmethod
+    def borrow_root_key(root):
+        return root.id if hasattr(root, "id") else root
+
+    def resolve_vec_slice_base(self, base, is_mut, amp):
+        """Recognize a stable Vec[T] slice base: local Vec, reference to Vec,
+        struct field path, global Vec, dereference, or a Vec obtained from a
+        slice element. Returns (matched, info)."""
+        if isinstance(base, Group):
+            matched, info = self.resolve_vec_slice_base(base.inner, is_mut, amp)
+            if matched:
+                base.typ = base.inner.typ
+            return matched, info
+        if isinstance(base, Var):
+            sym, kind = self.lookup_lexical(base.name)
+            if kind == "sym":
+                vinfo = self.vec_type_info(sym.typ)
+                if vinfo is None:
+                    return False, None
+                vt, elem, df, lf, base_is_ref = vinfo
+                base.sym = sym
+                base.typ = sym.typ
+                if base_is_ref:
+                    if is_mut and sym.typ[0] == "&":
+                        self.fail_tok(
+                            "E0404", amp,
+                            detail="cannot mutably borrow through a shared reference")
+                    ext = bool(self.ref_external.get(sym.id, False))
+                else:
+                    if self.moved.get(sym.id, 0) != 0:
+                        self.fail_tok("E0401", base.tok)
+                    ext = False
+                return True, {
+                    "vt": vt, "elem": elem, "data_field": df,
+                    "len_field": lf, "base_is_ref": base_is_ref,
+                    "root": sym, "origin_external": ext,
+                }
+            if kind is None:
+                gd = self.globals.get(base.name)
+                if gd is not None:
+                    vinfo = self.vec_type_info(gd.typ)
+                    if vinfo is None:
+                        return False, None
+                    vt, elem, df, lf, base_is_ref = vinfo
+                    if (base_is_ref or is_ref_type(gd.typ) or
+                            is_slice_type(gd.typ)):
+                        self.fail_tok("E0405", amp,
+                                      detail="cannot borrow a reference global")
+                    self.require_visible_decl(gd, base.tok)
+                    if self.has_spawn:
+                        self.fail_tok(
+                            "E0405", amp,
+                            detail="cannot borrow a global in a program that spawns threads")
+                    if gd.ref_borrowed or gd.ref_borrowed_mut:
+                        self.fail_tok(
+                            "E0402", amp,
+                            detail="global is borrowed by a reference global")
+                    base.is_global = True
+                    base.sym = None
+                    base.typ = gd.typ
+                    return True, {
+                        "vt": vt, "elem": elem, "data_field": df,
+                        "len_field": lf, "base_is_ref": False,
+                        "root": ("global", base.name),
+                        "origin_external": False,
+                    }
+            return False, None
+        if isinstance(base, Field):
+            typ, root = self.resolve_borrow_path(
+                base, is_mut, amp, allow_global=True)
+            vinfo = self.vec_type_info(typ)
+            if vinfo is None:
+                return False, None
+            vt, elem, df, lf, base_is_ref = vinfo
+            if isinstance(root, tuple):
+                gd = self.globals.get(root[1])
+                if gd is not None:
+                    if self.has_spawn:
+                        self.fail_tok(
+                            "E0405", amp,
+                            detail="cannot borrow a global in a program that spawns threads")
+                    if gd.ref_borrowed or gd.ref_borrowed_mut:
+                        self.fail_tok(
+                            "E0402", amp,
+                            detail="global is borrowed by a reference global")
+                ext = False
+            elif root is not None and is_ref_type(root.typ):
+                ext = bool(self.ref_external.get(root.id, False))
+            else:
+                ext = False
+            return True, {
+                "vt": vt, "elem": elem, "data_field": df,
+                "len_field": lf, "base_is_ref": base_is_ref,
+                "root": root, "origin_external": ext,
+            }
+        if isinstance(base, (Call, MethodCall)):
+            r = self.synth(base)
+            if r[0] != "real":
+                return False, None
+            vinfo = self.vec_type_info(r[1])
+            if vinfo is None:
+                return False, None
+            vt, elem, df, lf, base_is_ref = vinfo
+            if not base_is_ref:
+                self.fail_tok(
+                    "E0405", amp,
+                    detail="cannot slice a temporary Vec value; bind it to a variable first")
+            if is_mut and r[1][0] == "&":
+                self.fail_tok("E0404", amp,
+                              detail="cannot mutably borrow through a shared reference")
+            o = self.expr_ref_origin(base)
+            return True, {
+                "vt": vt, "elem": elem, "data_field": df,
+                "len_field": lf, "base_is_ref": True, "root": None,
+                "origin_external": bool(o[0] and not o[1]),
+            }
+        if isinstance(base, Unary) and base.op == "*":
+            ost = self.synth(base.operand)
+            if ost[0] != "real" or not is_ref_type(ost[1]):
+                return False, None
+            vinfo = self.vec_type_info(ost[1])
+            if vinfo is None:
+                return False, None
+            vt, elem, df, lf, _base_is_ref = vinfo
+            if is_mut and ost[1][0] == "&":
+                self.fail_tok("E0404", amp,
+                              detail="cannot mutably borrow through a shared reference")
+            base.typ = vt
+            holder = self.expr_ref_holder_slot(base.operand)
+            if holder is not None:
+                root = holder
+                ext = bool(self.ref_external.get(holder.id, False))
+            else:
+                root = None
+                o = self.expr_ref_origin(base.operand)
+                ext = bool(o[0] and not o[1])
+            return True, {
+                "vt": vt, "elem": elem, "data_field": df,
+                "len_field": lf, "base_is_ref": False,
+                "root": root, "origin_external": ext,
+            }
+        if isinstance(base, Index):
+            r = self.synth(base)
+            if (r[0] != "real" or
+                    not getattr(base, "index_is_slice", False)):
+                return False, None
+            vinfo = self.vec_type_info(r[1])
+            if vinfo is None:
+                return False, None
+            vt, elem, df, lf, base_is_ref = vinfo
+            if base_is_ref:
+                return False, None
+            if is_mut and not is_slice_mut_type(base.array_type):
+                self.fail_tok("E0404", amp,
+                              detail="cannot mutably slice through a shared slice")
+            holder = self.expr_ref_holder_slot(base)
+            if holder is not None:
+                root = holder
+                ext = bool(self.ref_external.get(holder.id, False))
+            else:
+                root = None
+                o = self.expr_ref_origin(base)
+                ext = bool(o[0] and not o[1])
+            return True, {
+                "vt": vt, "elem": elem, "data_field": df,
+                "len_field": lf, "base_is_ref": False,
+                "root": root, "origin_external": ext,
+            }
+        return False, None
+
+    def finish_vec_slice_borrow(self, e, op, info):
+        root = info["root"]
+        if root is not None:
+            key = self.borrow_root_key(root)
+            if e.is_mut:
+                if (self.borrow_m.get(key, 0) > 0 or
+                        self.borrow_s.get(key, 0) > 0):
+                    self.fail_tok("E0402", e.amp_tok)
+            else:
+                if self.active_m(key) > 0:
+                    self.fail_tok("E0402", e.amp_tok)
+            self.mark_borrow(key, e.is_mut, pos=e.pos)
+        if op.lo is not None:
+            self.check(op.lo, "i64", "E0344")
+        if op.hi is not None:
+            self.check(op.hi, "i64", "E0344")
+        elem = info["elem"]
+        if not self.type_is_storable(elem, set()):
+            self.fail_pos(
+                "E0343", op.base.pos,
+                detail="slice element type must be a value type without references, slices, or Thread")
+        rtyp = ("slice", elem, e.is_mut)
+        op.slice_from_vec = True
+        op.vec_type = info["vt"]
+        op.data_field = info["data_field"]
+        op.len_field = info["len_field"]
+        op.borrow_root = root
+        op.origin_external = info["origin_external"]
+        op.base_sym = root if not isinstance(root, tuple) else None
+        op.array_type = info["vt"]
+        op.typ = rtyp
+        e.typ = rtyp
+        return ("real", rtyp)
+
+    def synth_index_borrow(self, e):
+        typ, root = self.resolve_borrow_path(
+            e.operand, e.is_mut, e.amp_tok)
+        if root is not None:
+            key = self.borrow_root_key(root)
+            if e.is_mut:
+                if (self.borrow_m.get(key, 0) > 0 or
+                        self.borrow_s.get(key, 0) > 0):
+                    self.fail_tok("E0402", e.amp_tok)
+            else:
+                if self.active_m(key) > 0:
+                    self.fail_tok("E0402", e.amp_tok)
+            self.mark_borrow(key, e.is_mut, pos=e.pos)
+        e.typ = ("&mut" if e.is_mut else "&", typ)
+        return ("real", e.typ)
+
+    def place_path_root_expr(self, e):
+        cur = unwrap_expr(e)
+        while cur is not None:
+            if isinstance(cur, Field):
+                cur = unwrap_expr(cur.base)
+            elif isinstance(cur, Index):
+                cur = unwrap_expr(cur.base)
+            else:
+                return cur
+        return None
+
+    def temp_place_collect_nodes(self, op, root):
+        nodes = []
+        cur = unwrap_expr(op)
+        while cur is not None and cur is not root:
+            if isinstance(cur, (Field, Index)):
+                nodes.append(cur)
+                cur = unwrap_expr(cur.base)
+            else:
+                return None
+        if cur is not root or len(nodes) >= 64:
+            return None
+        nodes.reverse()
+        return nodes
+
+    def synth_temp_place_borrow(self, e, op, root, root_ty):
+        nodes = self.temp_place_collect_nodes(op, root)
+        if nodes is None:
+            self.fail_tok("E0405", e.amp_tok)
+        if root_ty is None or root_ty == "void" or is_ref_like_type(root_ty):
+            self.fail_tok(
+                "E0405", e.amp_tok,
+                detail="temporary borrow requires a non-reference value expression")
+        cur_ty = root_ty
+        for node in nodes:
+            if isinstance(node, Field):
+                if is_ref_type(cur_ty):
+                    self.fail_tok(
+                        "E0405", e.amp_tok,
+                        detail="cannot borrow through a reference field of a temporary")
+                if not is_struct_type(cur_ty):
+                    self.fail_tok("E0322", node.field_tok)
+                sd = self.structs[cur_ty[1]]
+                idx = None
+                for i, fd in enumerate(sd.fields):
+                    if fd.name_tok.text == node.field_tok.text:
+                        idx = i
+                        break
+                if idx is None:
+                    self.fail_tok("E0320", node.field_tok)
+                self.require_field_access(sd, idx, e.is_mut, node.field_tok)
+                node.field_index = idx
+                node.typ = sd.fields[idx].type_ref.resolved
+                cur_ty = node.typ
+            else:
+                if is_ref_type(cur_ty):
+                    self.fail_tok(
+                        "E0405", e.amp_tok,
+                        detail="cannot borrow through a reference field of a temporary")
+                if not is_array_type(cur_ty):
+                    self.fail_tok(
+                        "E0344", node.bracket_tok,
+                        detail="index requires a fixed array value")
+                self.check(node.idx, "i64", "E0344")
+                node.array_type = cur_ty
+                node.str_index = False
+                node.sym = None
+                node.typ = cur_ty[1]
+                cur_ty = node.typ
+        if is_ref_like_type(cur_ty) or is_array_type(cur_ty):
+            self.fail_tok(
+                "E0405", e.amp_tok,
+                detail="cannot borrow a reference, slice, or array field")
+        rtyp = ("&mut" if e.is_mut else "&", cur_ty)
+        e.typ = rtyp
+        e.temp_root = root
+        e.temp_root_type = root_ty
+        return ("real", rtyp)
+
     def synth_field_borrow(self, e):
         typ, root = self.resolve_borrow_path(e.operand, e.is_mut, e.amp_tok)
+        self.defer_observe_place(e.operand, e.pos)
         if is_ref_like_type(typ) or is_array_type(typ):
             self.fail_tok("E0405", e.amp_tok,
                           detail="cannot borrow a reference, slice, or array field")
         if root is not None:
-            if (self.borrow_m.get(root.id, 0) > 0 or
-                    (e.is_mut and self.borrow_s.get(root.id, 0) > 0)):
+            if ((self.borrow_m.get(root.id, 0) > 0 or
+                 self.borrow_s.get(root.id, 0) > 0) if e.is_mut else
+                    self.active_m(root.id) > 0):
                 self.fail_tok("E0402", e.amp_tok)
-            self.mark_borrow(root.id, e.is_mut)
+            self.mark_borrow(root.id, e.is_mut,
+                             self.first_field_index(e.operand), pos=e.pos)
         e.typ = ("&mut" if e.is_mut else "&", typ)
         return ("real", e.typ)
 
@@ -11531,6 +13337,10 @@ class Sema:
             self.fail_pos(
                 "E0401", e.pos,
                 detail="cannot move outer value across a backward goto")
+        if self.defer_path_protected(sym.id, (fidx,)):
+            self.fail_pos(
+                "E0357", e.pos,
+                detail="a deferred body observes this variable, so it cannot be moved later")
         if (self.borrow_s.get(sym.id, 0) > 0 or
                 self.borrow_m.get(sym.id, 0) > 0):
             self.fail_pos("E0402", e.pos)
@@ -11588,9 +13398,7 @@ class Sema:
         e.typ = target
         return ("real", target)
 
-    def synth_struct_lit(self, e):
-        tid = self.resolve_expr_type_name(e.name_tok, e.type_args, False,
-                                          e.name_tok)
+    def check_struct_lit_typed(self, e, tid):
         sd = self.structs[tid[1]]
         if self.struct_is_foreign_sealed(sd):
             self.fail_tok(
@@ -11618,11 +13426,14 @@ class Sema:
                 self.fail_tok("E0321", e.name_tok)
         e.struct_type = tid
         e.typ = tid
+
+    def synth_struct_lit(self, e):
+        tid = self.resolve_expr_type_name(e.name_tok, e.type_args, False,
+                                          e.name_tok)
+        self.check_struct_lit_typed(e, tid)
         return ("real", tid)
 
-    def synth_variant(self, e):
-        tid = self.resolve_expr_type_name(e.name_tok, e.type_args, True,
-                                          e.name_tok)
+    def check_variant_of(self, e, tid):
         ed = self.enums[tid[1]]
         vi = None
         for i, vd in enumerate(ed.variants):
@@ -11640,6 +13451,11 @@ class Sema:
                 self.consume_mut_ref_value(arg, arg.pos)
         e.variant_index = vi
         e.typ = tid
+
+    def synth_variant(self, e):
+        tid = self.resolve_expr_type_name(e.name_tok, e.type_args, True,
+                                          e.name_tok)
+        self.check_variant_of(e, tid)
         return ("real", tid)
 
     def check_ref_argument(self, arg, ptype):
@@ -11652,11 +13468,11 @@ class Sema:
                         if (self.borrow_m.get(sym.id, 0) > 0 or
                                 self.borrow_s.get(sym.id, 0) > 0):
                             self.fail_tok("E0402", arg.tok)
-                        self.mark_borrow(sym.id, True)
+                        self.mark_borrow(sym.id, True, pos=arg.pos)
                     else:
-                        if self.borrow_m.get(sym.id, 0) > 0:
+                        if self.active_m(sym.id) > 0:
                             self.fail_tok("E0402", arg.tok)
-                        self.mark_borrow(sym.id, False)
+                        self.mark_borrow(sym.id, False, pos=arg.pos)
                     arg.sym = sym
                     arg.typ = ptype
                     arg.shared_view = sym.typ != ptype
@@ -11666,12 +13482,10 @@ class Sema:
         want_mut = ptype[0] == "&mut"
         base = ptype[1]
         if isinstance(arg, Borrow):
-            op = arg.operand
-            if isinstance(op, Field):
+            op = unwrap_expr(arg.operand)
+            if not isinstance(op, Var):
                 self.check(arg, ptype, "E0306")
                 return
-            if not isinstance(op, Var):
-                self.fail_tok("E0405", arg.amp_tok)
             sym, kind = self.lookup_lexical(op.name)
             if kind == "const":
                 self.fail_tok("E0405", arg.amp_tok,
@@ -11698,9 +13512,9 @@ class Sema:
                         if self.borrow_m.get(bid, 0) > 0 or self.borrow_s.get(bid, 0) > 0:
                             self.fail_tok("E0402", arg.amp_tok)
                     else:
-                        if self.borrow_m.get(bid, 0) > 0:
+                        if self.active_m(bid) > 0:
                             self.fail_tok("E0402", arg.amp_tok)
-                    self.mark_borrow(bid, arg.is_mut)
+                    self.mark_borrow(bid, arg.is_mut, pos=arg.pos)
                     op.is_global = True
                     op.typ = gd.typ
                     arg.typ = ptype
@@ -11710,17 +13524,18 @@ class Sema:
                 self.fail_tok("E0301", op.tok)
             if is_ref_type(sym.typ):
                 self.fail_tok("E0405", arg.amp_tok)
+            self.defer_check_ref(sym, op.tok)
             if is_move_type(sym.typ) and self.moved.get(sym.id, 0) != 0:
                 self.fail_tok("E0401", op.tok)
             if arg.is_mut:
                 if self.borrow_m.get(sym.id, 0) > 0 or self.borrow_s.get(sym.id, 0) > 0:
                     self.fail_tok("E0402", arg.amp_tok)
             else:
-                if self.borrow_m.get(sym.id, 0) > 0:
+                if self.active_m(sym.id) > 0:
                     self.fail_tok("E0402", arg.amp_tok)
             if arg.is_mut != want_mut or sym.typ != base:
                 self.fail_tok("E0306", arg.amp_tok)
-            self.mark_borrow(sym.id, arg.is_mut)
+            self.mark_borrow(sym.id, arg.is_mut, pos=arg.pos)
             op.sym = sym
             op.typ = sym.typ
             arg.typ = ptype
@@ -11741,11 +13556,11 @@ class Sema:
                 if want_mut:
                     if self.borrow_m.get(sym.id, 0) > 0 or self.borrow_s.get(sym.id, 0) > 0:
                         self.fail_tok("E0402", arg.tok)
-                    self.mark_borrow(sym.id, True)
+                    self.mark_borrow(sym.id, True, pos=arg.pos)
                 else:
-                    if self.borrow_m.get(sym.id, 0) > 0:
+                    if self.active_m(sym.id) > 0:
                         self.fail_tok("E0402", arg.tok)
-                    self.mark_borrow(sym.id, False)
+                    self.mark_borrow(sym.id, False, pos=arg.pos)
                 arg.sym = sym
                 arg.typ = ptype
                 arg.shared_view = sym.typ != ptype
@@ -11767,9 +13582,10 @@ class Sema:
                                 self.borrow_s.get(holder.id, 0) > 0):
                             self.fail_pos("E0402", arg.pos)
                     else:
-                        if self.borrow_m.get(holder.id, 0) > 0:
+                        if self.active_m(holder.id) > 0:
                             self.fail_pos("E0402", arg.pos)
-                    self.mark_borrow(holder.id, want_mut)
+                    self.mark_borrow(holder.id, want_mut,
+                                     self.first_field_index(root), pos=arg.pos)
                 arg.typ = ptype
                 arg.shared_view = r[1] != ptype
                 return
@@ -11843,7 +13659,7 @@ class Sema:
             self.fail_tok("E0349", tok,
                           detail="drop types cannot be stored in concurrency payloads")
         if kind == "atomic":
-            if payload not in ("bool", "i32", "i64", "u32", "u64"):
+            if payload not in ("bool", "i8", "i32", "i64", "u8", "u32", "u64"):
                 self.fail_tok("E0343", tok,
                               detail="atomic payload must be bool or an integer type")
         elif not self.is_send_ty(payload):
@@ -11896,7 +13712,8 @@ class Sema:
         name = e.name
         names = {
             "chan_create", "chan_send", "chan_recv", "chan_close",
-            "chan_try_send", "chan_try_recv", "chan_is_closed",
+            "chan_try_send", "chan_try_recv", "chan_recv_opt",
+            "chan_try_recv_opt", "chan_is_closed",
             "mutex_create", "mutex_lock", "mutex_unlock", "mutex_get",
             "mutex_swap", "atomic_create", "atomic_load", "atomic_store",
             "atomic_add", "atomic_cas", "atomic_load_ord",
@@ -11942,8 +13759,11 @@ class Sema:
         if e.type_args:
             self.fail_tok("E0342", e.tok)
         if name in ("chan_send", "chan_recv", "chan_close",
-                    "chan_try_send", "chan_try_recv", "chan_is_closed"):
-            wantn = 1 if name in ("chan_close", "chan_is_closed") else 2
+                    "chan_try_send", "chan_try_recv", "chan_recv_opt",
+                    "chan_try_recv_opt", "chan_is_closed"):
+            wantn = 1 if name in ("chan_close", "chan_is_closed",
+                                  "chan_recv_opt",
+                                  "chan_try_recv_opt") else 2
             if len(e.args) != wantn:
                 self.fail_tok("E0305", e.tok)
             H = self.handle_channel_arg(e.args[0])
@@ -11954,7 +13774,10 @@ class Sema:
                 self.check(e.args[1], T, "E0306")
             elif name in ("chan_recv", "chan_try_recv"):
                 self.check_ref_argument(e.args[1], ("&mut", T))
-            ret = "void" if name == "chan_close" else "bool"
+            if name in ("chan_recv_opt", "chan_try_recv_opt"):
+                ret = self.instantiate_type("Option", [T], e.tok)
+            else:
+                ret = "void" if name == "chan_close" else "bool"
         elif name in ("mutex_lock", "mutex_unlock"):
             if len(e.args) != 1:
                 self.fail_tok("E0305", e.tok)
@@ -12088,11 +13911,19 @@ class Sema:
         if len(e.args) != len(param_types):
             self.fail_tok("E0305", e.tok)
         mark_n = len(self.marks)
-        for arg, ptype in zip(e.args, param_types):
-            if is_ref_like_type(ptype):
-                self.check_ref_argument(arg, ptype)
-            else:
-                self.check(arg, ptype, "E0306")
+        start_seq = self.borrow_seq
+        self.two_phase_depth += 1
+        try:
+            for arg, ptype in zip(e.args, param_types):
+                if is_ref_like_type(ptype):
+                    self.check_ref_argument(arg, ptype)
+                else:
+                    self.check(arg, ptype, "E0306")
+        except Exception:
+            self.two_phase_depth -= 1
+            raise
+        self.two_phase_depth -= 1
+        self.activate_reserved(start_seq, e.tok)
         if not (is_ref_like_type(ret_type) or self.type_contains_ref(ret_type)):
             self.release_marks(mark_n)
         e.indirect_sym = sym
@@ -12100,7 +13931,184 @@ class Sema:
         e.typ = ret_type
         return ("real", ret_type)
 
+    def _typeref_base(self, tr):
+        b = TypeRef(False, False, tr.is_builtin, tr.name, tr.token,
+                    tr.start_tok, type_args=tr.type_args,
+                    array_len=tr.array_len)
+        b.is_projection = tr.is_projection
+        b.proj_tok = tr.proj_tok
+        b.proj_name = tr.proj_name
+        b.slice_elem = getattr(tr, "slice_elem", None)
+        return b
+
+    def infer_unify(self, tr, actual, params, inferred):
+        if tr is None or actual is None:
+            return
+        if (not tr.is_ref and not tr.is_slice and not tr.is_ptr and
+                not tr.array_len and not tr.is_projection and
+                not tr.is_builtin and not tr.type_args):
+            for idx, gp in enumerate(params):
+                if gp.name == tr.name and getattr(gp, "kind_arity", 0) == 0:
+                    if inferred[idx] is None:
+                        inferred[idx] = actual
+                    return
+        if tr.is_ref or tr.is_slice or tr.is_ptr:
+            if not isinstance(actual, tuple):
+                return
+            if tr.is_slice:
+                if actual[0] != "slice":
+                    return
+                if tr.ref_mut and not actual[2]:
+                    return
+                inner = actual[1]
+            elif tr.is_ptr:
+                if actual[0] != "ptr":
+                    return
+                if tr.ptr_mut and not actual[2]:
+                    return
+                inner = actual[1]
+            else:
+                if actual[0] not in ("&", "&mut"):
+                    return
+                if tr.ref_mut and actual[0] != "&mut":
+                    return
+                inner = actual[1]
+            self.infer_unify(self._typeref_base(tr), inner, params, inferred)
+            return
+        if tr.array_len:
+            if not is_array_type(actual) or actual[2] != tr.array_len:
+                return
+            b = self._typeref_base(tr)
+            b.array_len = 0
+            self.infer_unify(b, actual[1], params, inferred)
+            return
+        if tr.is_projection:
+            return
+        if tr.is_builtin:
+            if tr.name in ("chan", "mutex", "atomic") and tr.type_args:
+                if handle_kind_of(actual) != tr.name:
+                    return
+                payload = handle_payload(actual)
+                if payload is None:
+                    return
+                self.infer_unify(tr.type_args[0], payload, params, inferred)
+                return
+            if actual != tr.name:
+                return
+            return
+        if tr.type_args:
+            if tr.name not in self.type_templates:
+                return
+            origin = self.type_origins.get(actual)
+            if origin is None or origin[0] != tr.name:
+                return
+            args = origin[1]
+            if len(args) != len(tr.type_args):
+                return
+            for ta, aa in zip(tr.type_args, args):
+                self.infer_unify(ta, aa, params, inferred)
+        else:
+            if tr.name in self.type_templates:
+                origin = self.type_origins.get(actual)
+                if origin is None or origin[0] != tr.name or origin[1]:
+                    return
+                return
+            expected = self.types.get(tr.name)
+            if expected is None or actual != expected:
+                return
+
+    def _infer_snapshot(self):
+        return {
+            "moved": dict(self.moved),
+            "borrow_s": dict(self.borrow_s),
+            "borrow_m": dict(self.borrow_m),
+            "reserved_m": dict(self.reserved_m),
+            "reserved_seqs": set(self.reserved_seqs),
+            "suspended_seqs": set(self.suspended_seqs),
+            "marks": list(self.marks),
+            "mark_pos": dict(self.mark_pos),
+            "slot_ref_src": dict(self.slot_ref_src),
+            "slot_scopes": dict(self.slot_scopes),
+            "slot_ref_scopes": dict(self.slot_ref_scopes),
+            "slot_ref_order": dict(self.slot_ref_order),
+            "slot_types": dict(self.slot_types),
+            "ref_external": dict(self.ref_external),
+            "borrow_seq": self.borrow_seq,
+            "shared_view_field": self.shared_view_field,
+            "scrutinee": self.scrutinee,
+            "lex_scopes": [list(sc) for sc in self.lex_scopes],
+            "active_matches": list(self.active_matches),
+            "carry": list(self.carry),
+            "defer_prots": list(self.defer_prots),
+            "defer_refs": [list(r) for r in self.defer_refs],
+            "defer_field_observe_hold": self.defer_field_observe_hold,
+            "lvalue_observe_hold": self.lvalue_observe_hold,
+            "lambda_len": len(self.lambda_fns),
+            "pending_len": len(self.pending_fns),
+        }
+
+    def _infer_restore(self, snap):
+        self.moved = snap["moved"]
+        self.borrow_s = snap["borrow_s"]
+        self.borrow_m = snap["borrow_m"]
+        self.reserved_m = snap["reserved_m"]
+        self.reserved_seqs = snap["reserved_seqs"]
+        self.suspended_seqs = snap["suspended_seqs"]
+        self.marks = snap["marks"]
+        self.mark_pos = snap["mark_pos"]
+        self.slot_ref_src = snap["slot_ref_src"]
+        self.slot_scopes = snap["slot_scopes"]
+        self.slot_ref_scopes = snap["slot_ref_scopes"]
+        self.slot_ref_order = snap["slot_ref_order"]
+        self.slot_types = snap["slot_types"]
+        self.ref_external = snap["ref_external"]
+        self.borrow_seq = snap["borrow_seq"]
+        self.shared_view_field = snap["shared_view_field"]
+        self.scrutinee = snap["scrutinee"]
+        self.lex_scopes = snap["lex_scopes"]
+        self.active_matches = snap["active_matches"]
+        self.carry = snap["carry"]
+        self.defer_prots = snap["defer_prots"]
+        self.defer_refs = snap["defer_refs"]
+        self.defer_field_observe_hold = snap["defer_field_observe_hold"]
+        self.lvalue_observe_hold = snap["lvalue_observe_hold"]
+        del self.lambda_fns[snap["lambda_len"]:]
+        # Keep method/function instances created by a trial typecheck queued
+        # for body checking: they are already cached in the instance tables,
+        # so a later real check would otherwise reuse an unchecked body.
+
+    def infer_call_type_args(self, tmpl, e, hint):
+        n = len(tmpl.type_params)
+        inferred = [None] * n
+        if hint is not None and hint != "void":
+            self.infer_unify(tmpl.ret_type, hint, tmpl.type_params, inferred)
+        snap = self._infer_snapshot()
+        ok = True
+        try:
+            for arg, p in zip(e.args, tmpl.params):
+                r = self.synth(arg)
+                if r[0] == "real":
+                    actual = r[1]
+                elif r[0] in ("lit", "untyped"):
+                    actual = "i32"
+                elif r[0] in ("flit", "ufloat"):
+                    actual = "f64"
+                else:
+                    ok = False
+                    break
+                self.infer_unify(p.type_ref, actual, tmpl.type_params,
+                                 inferred)
+        except CompileError:
+            ok = False
+        finally:
+            self._infer_restore(snap)
+        if not ok or any(x is None for x in inferred):
+            return None
+        return inferred
+
     def synth_call(self, e):
+        call_hint = self.call_want
+        self.call_want = None
         obj, kind = self.lookup_lexical(e.name)
         if kind == "sym" and obj is not None and is_fn_type(obj.typ):
             return self.synth_indirect_call(e, obj.typ, sym=obj)
@@ -12165,6 +14173,25 @@ class Sema:
             e.resolved_name = e.name
             e.typ = "void" if not is_load else slot_ref or T
             return ("real", e.typ)
+        if e.name in ("slot_load_len", "slot_replace_len"):
+            if len(e.type_args) != 1:
+                self.fail_tok(
+                    "E0342", e.tok,
+                    detail="slot_load_len/slot_replace_len require exactly one type argument")
+            is_load = (e.name == "slot_load_len")
+            T, slot_ref = self.resolve_slot_type(e, False, is_load)
+            nparams = 3 if is_load else 4
+            if len(e.args) != nparams:
+                self.fail_tok("E0305", e.tok)
+            self.check(e.args[0], "buf", "E0306")
+            self.check(e.args[1], "i64", "E0306")
+            self.check(e.args[2], "i64", "E0306")
+            if not is_load:
+                self.check(e.args[3], T, "E0306")
+            e.intrinsic_type = T
+            e.resolved_name = e.name
+            e.typ = slot_ref or T if is_load else T
+            return ("real", e.typ)
         if e.name == "slot_get_opt":
             if len(e.type_args) != 1:
                 self.fail_tok("E0342", e.tok,
@@ -12197,14 +14224,23 @@ class Sema:
         if e.name in self.func_templates:
             tmpl = self.func_templates[e.name]
             self.require_visible_decl(tmpl, e.tok)
-            if len(e.type_args) != len(tmpl.type_params):
-                self.fail_tok("E0342", e.tok)
-            arg_types = []
-            for ai, tr in enumerate(e.type_args):
-                arg_types.append(self.resolve_type_arg(
-                    tr, tmpl.type_params[ai], True, tr.start_tok))
-            self.check_generic_bounds(tmpl.type_params, arg_types,
-                                      e.type_args, e.tok)
+            if not e.type_args and tmpl.type_params:
+                arg_types = self.infer_call_type_args(tmpl, e, call_hint)
+                if arg_types is None:
+                    self.fail_tok(
+                        "E0342", e.tok,
+                        detail="cannot infer type arguments for generic call")
+                self.check_generic_bounds(tmpl.type_params, arg_types, None,
+                                          e.tok)
+            else:
+                if len(e.type_args) != len(tmpl.type_params):
+                    self.fail_tok("E0342", e.tok)
+                arg_types = []
+                for ai, tr in enumerate(e.type_args):
+                    arg_types.append(self.resolve_type_arg(
+                        tr, tmpl.type_params[ai], True, tr.start_tok))
+                self.check_generic_bounds(tmpl.type_params, arg_types,
+                                          e.type_args, e.tok)
             inst = self.instantiate_function(e.name, arg_types, e.tok)
             e.resolved_name = inst.name_tok.text
             param_types = [p.resolved_type for p in inst.params]
@@ -12241,11 +14277,19 @@ class Sema:
         if len(e.args) != len(param_types):
             self.fail_tok("E0305", e.tok)
         mark_n = len(self.marks)
-        for arg, ptype in zip(e.args, param_types):
-            if is_ref_like_type(ptype):
-                self.check_ref_argument(arg, ptype)
-            else:
-                self.check(arg, ptype, "E0306")
+        start_seq = self.borrow_seq
+        self.two_phase_depth += 1
+        try:
+            for arg, ptype in zip(e.args, param_types):
+                if is_ref_like_type(ptype):
+                    self.check_ref_argument(arg, ptype)
+                else:
+                    self.check(arg, ptype, "E0306")
+        except Exception:
+            self.two_phase_depth -= 1
+            raise
+        self.two_phase_depth -= 1
+        self.activate_reserved(start_seq, e.tok)
         if not (is_ref_like_type(ret_type) or self.type_contains_ref(ret_type)):
             self.release_marks(mark_n)
         e.typ = ret_type
@@ -12319,14 +14363,15 @@ class Sema:
         return ("untyped",)
 
     def check_array_lit(self, e, T, C):
+        n_items = len(e.items) * getattr(e, "repeat_count", 1)
         if is_array_type(T):
             elem, n = T[1], T[2]
-            if len(e.items) != n:
+            if n_items != n:
                 self.fail_tok("E0344", e.tok,
                               detail="array literal length does not match array type")
         elif is_slice_type(T):
             elem = T[1]
-            if len(e.items) > 65536:
+            if n_items > 65536:
                 self.fail_tok("E0344", e.tok,
                               detail="slice literal exceeds 65536 elements")
         else:
@@ -12339,6 +14384,26 @@ class Sema:
         e.typ = T
 
     def check(self, e, T, C):
+        if (isinstance(e, VariantCtor) and not e.type_args and
+                is_enum_type(T)):
+            origin = self.type_origins.get(T)
+            tmpl = self.type_templates.get(e.name_tok.text)
+            if (origin is not None and origin[0] == e.name_tok.text and
+                    tmpl is not None and isinstance(tmpl, EnumDecl) and
+                    tmpl.type_params):
+                self.require_visible_decl(tmpl, e.name_tok)
+                self.check_variant_of(e, T)
+                return
+        if (isinstance(e, StructLit) and not e.type_args and
+                is_struct_type(T)):
+            origin = self.type_origins.get(T)
+            tmpl = self.type_templates.get(e.name_tok.text)
+            if (origin is not None and origin[0] == e.name_tok.text and
+                    tmpl is not None and isinstance(tmpl, StructDecl) and
+                    tmpl.type_params):
+                self.require_visible_decl(tmpl, e.name_tok)
+                self.check_struct_lit_typed(e, T)
+                return
         if isinstance(e, MatchExpr):
             rty = self.check_match(e, e.scrutinee, e.arms, e.kw_tok, True, T)
             e.typ = T
@@ -12350,7 +14415,15 @@ class Sema:
             self.check_array_lit(e.inner, T, C)
             e.typ = T
             return
-        r = self.synth(e)
+        direct = e
+        while isinstance(direct, Group):
+            direct = direct.inner
+        saved_want = self.call_want
+        self.call_want = T if isinstance(direct, (Call, MethodCall)) else None
+        try:
+            r = self.synth(e)
+        finally:
+            self.call_want = saved_want
         if r[0] == "lit":
             n = r[1]
             if is_int_type(T):
@@ -12394,8 +14467,8 @@ class Sema:
         if isinstance(e, Var) and e.is_global and is_move_type(S):
             self.fail_pos("E0401", e.pos,
                           detail="cannot move out of a global variable")
-        if isinstance(e, Field):
-            self.consume_field_value(e)
+        if isinstance(e, (Field, Index, Group)):
+            self.consume_expr_value(e)
 
     def check_untyped(self, e, T, C):
         if isinstance(e, Group):
@@ -12434,6 +14507,40 @@ class Sema:
         raise AssertionError("unexpected untyped float expression")
 
 
+def stmt_has_break(stmt):
+    if isinstance(stmt, BreakStmt):
+        return True
+    if isinstance(stmt, Block):
+        return any(stmt_has_break(item) for item in stmt.items)
+    if isinstance(stmt, IfStmt):
+        return stmt_has_break(stmt.then_stmt) or (
+            stmt.else_stmt is not None and stmt_has_break(stmt.else_stmt))
+    if isinstance(stmt, MatchStmt):
+        return any(stmt_has_break(a.body) for a in stmt.arms)
+    if isinstance(stmt, WhileStmt):
+        return stmt_has_break(stmt.body)
+    if isinstance(stmt, DoWhileStmt):
+        return stmt_has_break(stmt.body)
+    if isinstance(stmt, ForStmt):
+        return stmt_has_break(stmt.body) or (
+            stmt.step is not None and stmt_has_break(stmt.step))
+    if isinstance(stmt, LoopStmt):
+        return stmt_has_break(stmt.body)
+    if isinstance(stmt, UncheckedStmt):
+        return stmt_has_break(stmt.body)
+    if isinstance(stmt, LabeledStmt):
+        return stmt_has_break(stmt.body)
+    if isinstance(stmt, TryStmt):
+        return stmt_has_break(stmt.body) or stmt_has_break(stmt.catch_body)
+    if isinstance(stmt, ScopeStmt):
+        return stmt_has_break(stmt.body)
+    if isinstance(stmt, DeferStmt):
+        return stmt_has_break(stmt.body)
+    if isinstance(stmt, SelectStmt):
+        return any(stmt_has_break(a.body) for a in stmt.arms)
+    return False
+
+
 def guarantees_return(stmt):
     if isinstance(stmt, ReturnStmt):
         return stmt.expr is not None
@@ -12463,6 +14570,8 @@ def guarantees_return(stmt):
     if isinstance(stmt, SelectStmt):
         return len(stmt.arms) > 0 and all(
             guarantees_return(a.body) for a in stmt.arms)
+    if isinstance(stmt, LoopStmt):
+        return not stmt_has_break(stmt.body)
     if isinstance(stmt, WhileStmt):
         return False
     return False
@@ -13021,55 +15130,53 @@ def cast_value(v, src_t, dst_t):
             return _to_f32_value(iv)
         return float(iv)
     if src_t == "bool":
-        bits = iv
-    elif src_t == "i32":
-        bits = iv & MASK64
-    elif src_t == "i64":
-        bits = iv & MASK64
-    elif src_t == "u32":
-        bits = iv & MASK32
+        raw = iv
+    elif src_t in SIGNED_TYPES:
+        raw = iv & MASK64
     else:
-        bits = iv & MASK64
-    if dst_t == "i32":
-        x = bits & MASK32
-        return x - (1 << 32) if x >= (1 << 31) else x
-    if dst_t == "u32":
-        return bits & MASK32
-    if dst_t == "i64":
-        x = bits & MASK64
-        return x - (1 << 64) if x >= (1 << 63) else x
-    if dst_t == "u64":
-        return bits & MASK64
+        raw = int_bits(iv, src_t)
+    if is_int_type(dst_t):
+        return int_from_bits(raw, dst_t)
     raise AssertionError("bad cast target")
 
 
+def int_width(T):
+    if T in ("i8", "u8"):
+        return 8
+    return 32 if T in ("i32", "u32") else 64
+
+
+def int_mask(T):
+    w = int_width(T)
+    if w == 8:
+        return MASK8
+    if w == 32:
+        return MASK32
+    return MASK64
+
+
 def int_bits(v, T):
-    mask = MASK32 if T in ("i32", "u32") else MASK64
-    return v & mask
+    return v & int_mask(T)
 
 
 def int_from_bits(bits, T):
-    if T in ("i32", "u32"):
-        bits &= MASK32
-        if T == "i32" and bits >= (1 << 31):
-            return bits - (1 << 32)
-        return bits
-    bits &= MASK64
-    if T == "i64" and bits >= (1 << 63):
-        return bits - (1 << 64)
+    w = int_width(T)
+    bits &= int_mask(T)
+    if T in SIGNED_TYPES and bits >= (1 << (w - 1)):
+        return bits - (1 << w)
     return bits
 
 
 def apply_shift(op, a, b, T, tok, trapper):
-    width = 32 if T in ("i32", "u32") else 64
-    mask = MASK32 if width == 32 else MASK64
+    width = int_width(T)
+    mask = int_mask(T)
     if b < 0 or b >= width:
         trapper.set_loc(tok.line, tok.col)
         trapper.trap("R0002", "integer overflow")
     if op == "<<":
         return int_from_bits((int_bits(a, T) << b) & mask, T)
     if T in SIGNED_TYPES:
-        return a >> b
+        return int_from_bits(a >> b, T)
     return int_from_bits(int_bits(a, T) >> b, T)
 
 
@@ -13773,6 +15880,7 @@ class Evaluator:
             self.tls.current_task = None
             self.tls.thread_scopes = []
             self.tls.thread_globals = {}
+            self.tls.expr_temps = []
 
     def _global_obj(self, name):
         gd = self.global_specs.get(name)
@@ -13947,6 +16055,13 @@ class Evaluator:
         while len(self.tls.drop_scopes) > depth:
             self.tls.drop_scopes.pop()
 
+    @staticmethod
+    def _frame_func_name(fn):
+        src = getattr(fn, "source_name", None)
+        if src:
+            return src
+        return fn.name_tok.text.split("$g")[0]
+
     def run(self, main_fn):
         self._init_tls()
         self.tls.aborting_trap = False
@@ -13954,7 +16069,7 @@ class Evaluator:
         try:
             self.run_global_initializers()
             env = self.prepare_call_env(main_fn, [])
-            self.tls.frames.append({"func": main_fn.name_tok.text,
+            self.tls.frames.append({"func": self._frame_func_name(main_fn),
                                     "file": self.path, "line": 0, "col": 0})
             self.tls.fn_stack.append(main_fn)
             saved = self.drop_scope_depth()
@@ -14018,6 +16133,42 @@ class Evaluator:
         self.write_trap(t)
         os._exit(101)
 
+    def temp_mark(self):
+        self._init_tls()
+        return len(self.tls.expr_temps)
+
+    def register_temp_cell(self, cell, typ):
+        self._init_tls()
+        if self.type_needs_drop(typ):
+            self.tls.expr_temps.append((cell, typ))
+
+    def flush_expr_temps(self, depth, mark):
+        self._init_tls()
+        if len(self.tls.expr_temps) <= mark:
+            return
+        temps = self.tls.expr_temps[mark:]
+        del self.tls.expr_temps[mark:]
+        for cell, typ in reversed(temps):
+            if getattr(cell, "live", True):
+                cell.live = False
+                self.call_drop(cell.value, typ, depth)
+
+    def run_full(self, thunk, depth):
+        """Evaluate a complete expression and destroy the temporaries it
+        borrowed, including when `?` or an exception unwinds out of it."""
+        mark = self.temp_mark()
+        try:
+            result = thunk()
+        except BaseException:
+            self._init_tls()
+            if getattr(self.tls, "aborting_trap", False):
+                del self.tls.expr_temps[mark:]
+            else:
+                self.flush_expr_temps(depth, mark)
+            raise
+        self.flush_expr_temps(depth, mark)
+        return result
+
     def invoke_function(self, fn, vals, caller_depth):
         self._init_tls()
         self.tls.aborting_trap = False
@@ -14026,8 +16177,10 @@ class Evaluator:
         if caller_depth >= MAX_CALL_DEPTH:
             self.trap("R0003", "call depth limit exceeded")
         new_env = self.prepare_call_env(fn, vals)
+        saved_expr_temps = self.tls.expr_temps
+        self.tls.expr_temps = []
         # Traces name the source function, not one instance of it.
-        self.tls.frames.append({"func": fn.name_tok.text.split("$g")[0],
+        self.tls.frames.append({"func": self._frame_func_name(fn),
                                 "file": self.path, "line": 0, "col": 0})
         self.tls.fn_stack.append(fn)
         saved_scope_depth = self.drop_scope_depth()
@@ -14063,6 +16216,7 @@ class Evaluator:
                 self.abort_drop_scopes(saved_scope_depth)
             self.tls.frames.pop()
             self.tls.fn_stack.pop()
+            self.tls.expr_temps = saved_expr_temps
 
     def exec_items(self, items, env, depth):
         pc = 0
@@ -14144,15 +16298,17 @@ class Evaluator:
         if isinstance(stmt, Block):
             self.exec_block(stmt.items, env, depth)
         elif isinstance(stmt, LocalDecl):
-            v = self.eval_expr(stmt.init, env, depth)
+            v = self.run_full(
+                lambda: self.eval_expr(stmt.init, env, depth), depth)
             env[stmt.sym.id] = Cell(v)
             self.register_drop(stmt.sym.id, stmt.sym.typ)
         elif isinstance(stmt, ConstDecl):
             pass
         elif isinstance(stmt, AssignStmt):
-            self.exec_assign(stmt, env, depth)
+            self.run_full(lambda: self.exec_assign(stmt, env, depth), depth)
         elif isinstance(stmt, ExprStmt):
-            v = self.eval_expr(stmt.expr, env, depth)
+            v = self.run_full(
+                lambda: self.eval_expr(stmt.expr, env, depth), depth)
             et = getattr(stmt.expr, "typ", None)
             if et is not None and self.type_needs_drop(et):
                 self.call_drop(v, et, depth)
@@ -14186,7 +16342,8 @@ class Evaluator:
         elif isinstance(stmt, DeferStmt):
             self.register_defer(stmt)
         elif isinstance(stmt, ThrowStmt):
-            v = self.eval_expr(stmt.expr, env, depth)
+            v = self.run_full(
+                lambda: self.eval_expr(stmt.expr, env, depth), depth)
             self.set_loc(stmt.kw_tok.line, stmt.kw_tok.col)
             snap, total = self.snapshot_frames()
             raise ThrowSignal(v, snap, total)
@@ -14200,7 +16357,8 @@ class Evaluator:
         elif isinstance(stmt, EmptyStmt):
             pass
         elif isinstance(stmt, IfStmt):
-            cond = self.eval_expr(stmt.cond, env, depth)
+            cond = self.run_full(
+                lambda: self.eval_expr(stmt.cond, env, depth), depth)
             if cond:
                 self.exec_stmt(stmt.then_stmt, env, depth)
             elif stmt.else_stmt is not None:
@@ -14212,7 +16370,9 @@ class Evaluator:
                     prev = {}
                     self.run_loop_clauses(stmt, env, depth, prev, True)
                     while True:
-                        cond = self.eval_expr(stmt.cond, env, depth)
+                        cond = self.run_full(
+                            lambda: self.eval_expr(stmt.cond, env, depth),
+                            depth)
                         if not cond:
                             break
                         try:
@@ -14241,7 +16401,9 @@ class Evaluator:
                             self.exec_stmt(stmt.init, env, depth)
                         self.run_loop_clauses(stmt, env, depth, prev, True)
                         while True:
-                            cond = self.eval_expr(stmt.cond, env, depth)
+                            cond = self.run_full(
+                                lambda: self.eval_expr(stmt.cond, env, depth),
+                                depth)
                             if not cond:
                                 break
                             try:
@@ -14301,7 +16463,9 @@ class Evaluator:
                             broke = True
                         if broke:
                             break
-                        cond = self.eval_expr(stmt.cond, env, depth)
+                        cond = self.run_full(
+                            lambda: self.eval_expr(stmt.cond, env, depth),
+                            depth)
                         if not cond:
                             break
                     break
@@ -14324,7 +16488,8 @@ class Evaluator:
         elif isinstance(stmt, ReturnStmt):
             v = None
             if stmt.expr is not None:
-                v = self.eval_expr(stmt.expr, env, depth)
+                v = self.run_full(
+                    lambda: self.eval_expr(stmt.expr, env, depth), depth)
             if self.tls.fn_stack:
                 self.run_ensures(self.tls.fn_stack[-1], env, depth, v,
                                  stmt.expr is not None)
@@ -14336,8 +16501,11 @@ class Evaluator:
             raise ContinueSignal(
                 stmt.label_tok.text if stmt.label_tok is not None else None)
         elif isinstance(stmt, MatchStmt):
-            self.run_match(stmt, env, depth, lambda arm: self.exec_stmt(
-                arm.body, env, depth))
+            self.run_full(
+                lambda: self.run_match(
+                    stmt, env, depth,
+                    lambda arm: self.exec_stmt(arm.body, env, depth)),
+                depth)
         else:
             raise AssertionError("unknown statement in evaluator")
 
@@ -14397,7 +16565,7 @@ class Evaluator:
                 self.trap("R0002", "integer overflow")
             q = trunc_div(a, b)
             return a - q * b
-        mask = MASK32 if typ == "u32" else MASK64
+        mask = int_mask(typ)
         if op == "+":
             return (a + b) & mask
         if op == "-":
@@ -14411,6 +16579,96 @@ class Evaluator:
         if b == 0:
             self.trap("R0001", "modulo by zero")
         return a % b
+
+    def eval_place_container(self, e, env, depth):
+        """Return the mutable container object for an lvalue base expression
+        without copying aggregate fields out of a global."""
+        while isinstance(e, Group):
+            e = e.inner
+        if isinstance(e, Var):
+            if getattr(e, "is_global", False) and e.name in self.globals:
+                v = self._global_obj(e.name).cell.value
+            else:
+                sym = e.sym
+                if sym is None:
+                    sym, kind = self.lookup_lexical(e.name)
+                    if kind != "sym":
+                        v = self.eval_expr(e, env, depth)
+                        return v.cell.value if isinstance(v, Ref) else v
+                v = env[sym.id].value
+            if isinstance(v, Ref):
+                v = v.cell.value
+            return v
+        if isinstance(e, Field):
+            base = self.eval_place_container(e.base, env, depth)
+            if isinstance(base, Ref):
+                base = base.cell.value
+            if not isinstance(base, StructVal):
+                raise AssertionError("field place on non-struct")
+            v = base.fields[e.field_index]
+            if isinstance(v, Ref):
+                v = v.cell.value
+            return v
+        v = self.eval_expr(e, env, depth)
+        if isinstance(v, Ref):
+            v = v.cell.value
+        return v
+
+    def _deref_cell(self, cell):
+        while isinstance(getattr(cell, "value", None), Ref):
+            cell = cell.value.cell
+        return cell
+
+    def eval_place_cell(self, node, temp_root, env, depth):
+        """Return the cell for a place expression, materializing and tracking
+        a temporary root when this place is rooted at one."""
+        node = unwrap_expr(node)
+        if temp_root is not None and node is temp_root:
+            v = self.eval_expr(node, env, depth)
+            cell = Cell(v)
+            typ = getattr(node, "typ", None)
+            self.register_temp_cell(cell, typ)
+            return cell
+        if isinstance(node, Var):
+            if getattr(node, "is_global", False) and node.name in self.globals:
+                return self._global_obj(node.name).cell
+            sym = getattr(node, "sym", None)
+            if sym is None:
+                sym, kind = self.lookup_lexical(node.name)
+                if kind != "sym":
+                    return Cell(self.eval_expr(node, env, depth))
+            return self._deref_cell(env[sym.id])
+        if isinstance(node, Field):
+            base = self._deref_cell(
+                self.eval_place_cell(node.base, temp_root, env, depth))
+            v = base.value
+            if not isinstance(v, StructVal):
+                raise AssertionError("field place on non-struct")
+            return PartCell(v.fields, node.field_index)
+        if isinstance(node, Index):
+            base = self._deref_cell(
+                self.eval_place_cell(node.base, temp_root, env, depth))
+            v = base.value
+            idx = self.eval_expr(node.idx, env, depth)
+            self.set_loc(node.bracket_tok.line, node.bracket_tok.col)
+            if isinstance(v, SliceVal):
+                if idx < 0 or idx >= v.length:
+                    self.trap("R0010", "array index out of bounds")
+                return PartCell(v.data, v.offset + idx)
+            if not isinstance(v, list):
+                raise AssertionError("index place on non-array")
+            if idx < 0 or idx >= len(v):
+                self.trap("R0010", "array index out of bounds")
+            return PartCell(v, idx)
+        if isinstance(node, Unary) and node.op == "*":
+            ref = self.eval_expr(node.operand, env, depth)
+            if isinstance(ref, Ref):
+                return self._deref_cell(ref.cell)
+            raise AssertionError("deref place on non-reference")
+        v = self.eval_expr(node, env, depth)
+        cell = Cell(v)
+        self.register_temp_cell(cell, getattr(node, "typ", None))
+        return cell
 
     def exec_assign(self, stmt, env, depth):
         target = stmt.target
@@ -14439,17 +16697,7 @@ class Evaluator:
             cell.value = rhs
             cell.live = True
         elif isinstance(target, Field):
-            if (isinstance(target.base, Var) and
-                    getattr(target.base, "is_global", False) and
-                    target.base.name in self.globals):
-                gcell = self._global_obj(target.base.name).cell
-                root = gcell.value
-                if isinstance(root, Ref):
-                    root = root.cell.value
-            else:
-                root = self.eval_expr(target.base, env, depth)
-                if isinstance(root, Ref):
-                    root = root.cell.value
+            root = self.eval_place_container(target.base, env, depth)
             if not isinstance(root, StructVal):
                 raise AssertionError("field assignment on non-struct")
             rhs = self.eval_expr(stmt.rhs, env, depth)
@@ -14458,30 +16706,30 @@ class Evaluator:
                     stmt.op, root.fields[target.field_index], rhs,
                     target.typ, stmt.op_tok)
             if self.type_needs_drop(target.typ):
-                gname = (target.base.name
-                         if getattr(target.base, "is_global", False) else None)
-                if gname is not None:
-                    root = self.deref_value(self._global_obj(gname).cell.value)
                 self.call_drop(root.fields[target.field_index], target.typ,
                                depth)
-                if gname is not None:
-                    root = self.deref_value(self._global_obj(gname).cell.value)
             root.fields[target.field_index] = rhs
         elif isinstance(target, Index):
-            if getattr(target.base, "is_global", False):
+            if isinstance(target.base, Var) and getattr(target.base, "is_global", False):
                 gcell = self._global_obj(target.base.name).cell
                 root = gcell.value
                 if isinstance(root, Ref):
                     root = root.cell.value
+            elif isinstance(target.base, Field):
+                root = self.eval_place_container(target.base, env, depth)
             else:
                 root = env[target.sym.id].value
                 if isinstance(root, Ref):
                     root = root.cell.value
             idx = self.eval_expr(target.idx, env, depth)
             rhs = self.eval_expr(stmt.rhs, env, depth)
+            self.set_loc(target.bracket_tok.line, target.bracket_tok.col)
             if isinstance(root, SliceVal):
                 if idx < 0 or idx >= root.length:
                     self.trap("R0010", "array index out of bounds")
+                if stmt.op is None and self.type_needs_drop(target.typ):
+                    self.call_drop(root.data[root.offset + idx],
+                                   target.typ, depth)
                 pos = root.offset + idx
                 if stmt.op is not None:
                     rhs = self.apply_compound(stmt.op, root.data[pos], rhs,
@@ -14562,13 +16810,25 @@ class Evaluator:
         if pat.kind == "bool":
             return v == pat.bool_value
         if pat.kind == "int":
-            want = -pat.int_value if pat.int_neg else pat.int_value
-            return v == want
+            ranges = pat.int_ranges
+            if ranges is None:
+                want = -pat.int_value if pat.int_neg else pat.int_value
+                return v == want
+            for lo, hi, inclusive in ranges:
+                if hi is None:
+                    if v == lo:
+                        return True
+                elif inclusive:
+                    if lo <= v <= hi:
+                        return True
+                elif lo <= v < hi:
+                    return True
+            return False
         return isinstance(v, EnumVal) and v.tag == pat.variant_index
 
     def run_match(self, node, env, depth, use):
         v = self.eval_expr(node.scrutinee, env, depth)
-        if isinstance(v, Ref):
+        while isinstance(v, Ref):
             v = v.cell.value
         owner = node.owned_sym
         if owner is None:
@@ -14598,8 +16858,15 @@ class Evaluator:
             if not self.match_pattern_matches(v, pat):
                 continue
             if pat.kind == "enum":
-                for sym, pv in zip(pat.bind_syms, v.payload):
-                    env[sym.id] = Cell(pv)
+                bind_refs = pat.bind_by_ref
+                for bi, (sym, pv) in enumerate(zip(pat.bind_syms,
+                                                   v.payload)):
+                    if (bi < len(bind_refs) and bind_refs[bi]):
+                        # The payload stays where it lives; the arm reads it
+                        # through a shared reference.
+                        env[sym.id] = Cell(Ref(PartCell(v.payload, bi), False))
+                    else:
+                        env[sym.id] = Cell(pv)
             if arm.guard is not None:
                 g = self.eval_expr(arm.guard, env, depth)
                 if not g:
@@ -14628,7 +16895,7 @@ class Evaluator:
                 self.set_loc(e.pos[0], e.pos[1])
                 text = format_interp_value(pval.typ, v, pspec)
                 out.extend(text)
-                if len(out) > MAX_STRING:
+                if len(out) > MAX_RUNTIME_STRING:
                     self.trap("R0013", "allocation failed")
             return bytes(out)
         if isinstance(e, Var):
@@ -14667,34 +16934,72 @@ class Evaluator:
                 env[e.moved_sym.id].live = False
             return v
         if isinstance(e, Borrow):
-            op = e.operand
+            op = unwrap_expr(e.operand)
             if isinstance(op, Var) and getattr(op, "is_global", False):
                 return Ref(self._global_obj(op.name).cell, e.is_mut)
+            if isinstance(op, Index) and getattr(op, "index_is_slice", False):
+                base = self.eval_expr(op.base, env, depth)
+                if isinstance(base, Ref):
+                    base = base.cell.value
+                if not isinstance(base, SliceVal):
+                    raise AssertionError("slice element borrow on non-slice")
+                idx = self.eval_expr(op.idx, env, depth)
+                self.set_loc(op.bracket_tok.line, op.bracket_tok.col)
+                if idx < 0 or idx >= base.length:
+                    self.trap("R0010", "array index out of bounds")
+                if e.is_mut and not base.is_mut:
+                    raise AssertionError("mutable borrow from shared slice")
+                return Ref(PartCell(base.data, base.offset + idx), e.is_mut)
+            if isinstance(op, SliceExpr) and op.slice_from_vec:
+                base = op.base
+                vec = self.eval_expr(base, env, depth,)
+                if isinstance(vec, Ref):
+                    vec = vec.cell.value
+                if not isinstance(vec, StructVal):
+                    raise AssertionError("Vec slice on non-struct")
+                buf = vec.fields[op.data_field]
+                length = vec.fields[op.len_field]
+                if not isinstance(buf, BufVal):
+                    raise AssertionError("Vec slice on non-buffer")
+                lo = (self.eval_expr(op.lo, env, depth)
+                      if op.lo is not None else 0)
+                hi = (self.eval_expr(op.hi, env, depth)
+                      if op.hi is not None else length)
+                self.set_loc(op.bracket_tok.line, op.bracket_tok.col)
+                if lo < 0 or hi < lo or hi > length:
+                    self.trap("R0010", "array index out of bounds")
+                return SliceVal(buf.slots, lo, hi - lo, e.is_mut)
             if isinstance(op, Var) and is_array_type(getattr(op, "typ", None)):
                 arr = env[op.sym.id].value
                 return SliceVal(arr, 0, len(arr), e.is_mut)
             if isinstance(op, SliceExpr) and op.slice_from_array:
                 arr = env[op.base.sym.id].value
-                lo = self.eval_expr(op.lo, env, depth)
-                hi = self.eval_expr(op.hi, env, depth)
+                lo = (self.eval_expr(op.lo, env, depth)
+                      if op.lo is not None else 0)
+                hi = (self.eval_expr(op.hi, env, depth)
+                      if op.hi is not None else len(arr))
                 self.set_loc(op.bracket_tok.line, op.bracket_tok.col)
                 if lo < 0 or hi < lo or hi > len(arr):
                     self.trap("R0010", "array index out of bounds")
                 return SliceVal(arr, lo, hi - lo, e.is_mut)
-            if isinstance(op, Field):
-                base = self.eval_expr(op.base, env, depth)
-                if isinstance(base, Ref):
-                    base = base.cell.value
-                if not isinstance(base, StructVal):
-                    raise AssertionError("field borrow on non-struct")
-                return Ref(PartCell(base.fields, op.field_index), e.is_mut)
+            if isinstance(op, (Field, Index)):
+                cell = self.eval_place_cell(
+                    op, e.temp_root, env, depth)
+                return Ref(cell, e.is_mut)
+            if not isinstance(op, Var):
+                v = self.eval_expr(op, env, depth)
+                cell = Cell(v)
+                self.register_temp_cell(cell, getattr(op, "typ", e.typ[1]))
+                return Ref(cell, e.is_mut)
             return Ref(env[op.sym.id], e.is_mut)
         if isinstance(e, SliceExpr):
             base = self.eval_expr(e.base, env, depth)
             if not isinstance(base, SliceVal):
                 raise AssertionError("slice range on non-slice")
-            lo = self.eval_expr(e.lo, env, depth)
-            hi = self.eval_expr(e.hi, env, depth)
+            lo = (self.eval_expr(e.lo, env, depth)
+                  if e.lo is not None else 0)
+            hi = (self.eval_expr(e.hi, env, depth)
+                  if e.hi is not None else base.length)
             self.set_loc(e.bracket_tok.line, e.bracket_tok.col)
             if lo < 0 or hi < lo or hi > base.length:
                 self.trap("R0010", "array index out of bounds")
@@ -14858,7 +17163,7 @@ class Evaluator:
                     q = trunc_div(a, b)
                     return a - q * b
             else:
-                mask = MASK32 if T == "u32" else MASK64
+                mask = int_mask(T)
                 if e.op == "+":
                     return (a + b) & mask
                 if e.op == "-":
@@ -14894,11 +17199,13 @@ class Evaluator:
                 self.trap("R0010", "array index out of bounds")
             return base[idx]
         if isinstance(e, ArrayLit):
-            items = [self.eval_expr(item, env, depth) for item in e.items]
+            vals = [self.eval_expr(item, env, depth) for item in e.items]
+            if getattr(e, "repeat_count", 1) != 1:
+                vals = vals * e.repeat_count
             if is_slice_type(getattr(e, "array_type", None)):
-                return SliceVal(items, 0, len(items),
+                return SliceVal(vals, 0, len(vals),
                                 is_slice_mut_type(e.array_type))
-            return items
+            return vals
         if isinstance(e, MethodCall):
             rv = self.eval_expr(e.receiver, env, depth)
             vals = [self.eval_expr(arg, env, depth) for arg in e.args]
@@ -14953,6 +17260,23 @@ class Evaluator:
                     return b.slots[idx]
                 b.slots[idx] = vals[2]
                 return None
+            if e.name in ("slot_load_len", "slot_replace_len"):
+                b = vals[0]
+                idx = vals[1]
+                lim = vals[2]
+                if not isinstance(b, BufVal):
+                    raise AssertionError("slot op on non-buf")
+                if lim <= 0 or idx < 0 or idx >= lim or idx >= b.cap:
+                    self.trap("R0010", "array index out of bounds")
+                if b.slots[idx] is None:
+                    self.trap("R0000", "internal VM error")
+                if e.name == "slot_load_len":
+                    if is_ref_type(e.typ):
+                        return Ref(PartCell(b.slots, idx), e.typ[0] == "&mut")
+                    return b.slots[idx]
+                old = b.slots[idx]
+                b.slots[idx] = vals[3]
+                return old
             if e.name == "slot_get_opt":
                 b = vals[0]
                 idx = vals[1]
@@ -15046,7 +17370,8 @@ class Evaluator:
                 return False
 
     def call_builtin(self, name, vals, e=None):
-        if name in ("print_i32", "print_i64", "print_u32", "print_u64"):
+        if name in ("print_i8", "print_i32", "print_i64", "print_u8",
+                    "print_u32", "print_u64"):
             self.emit_out(str(vals[0]).encode("ascii"))
             return None
         if name == "print_f32":
@@ -15086,6 +17411,12 @@ class Evaluator:
                     raise AssertionError("chan_try_recv out not reference")
                 ref.cell.value = copy_value(v)
             return ok
+        if name == "chan_recv_opt":
+            ok, v = vals[0].recv()
+            return EnumVal(1, [copy_value(v)]) if ok else EnumVal(0, [])
+        if name == "chan_try_recv_opt":
+            ok, v = vals[0].try_recv()
+            return EnumVal(1, [copy_value(v)]) if ok else EnumVal(0, [])
         if name == "chan_close":
             vals[0].close()
             return None
@@ -15177,6 +17508,9 @@ class Evaluator:
             else:
                 time.sleep(0)
             return None
+        if name == "exit":
+            self.flush_out()
+            sys.exit(int(vals[0]))
         if name == "clock_now_ms":
             return _clock_now_ms()
         if name == "timer_after":
@@ -15340,7 +17674,10 @@ class Evaluator:
                 self.trap("R0011", "string index out of bounds")
             return data[start:start + count]
         if name == "str_concat":
-            return vals[0] + vals[1]
+            out = vals[0] + vals[1]
+            if len(out) > MAX_RUNTIME_STRING:
+                self.trap("R0013", "allocation failed")
+            return out
         if name == "str_eq":
             return vals[0] == vals[1]
         if name == "assert":
@@ -15405,6 +17742,21 @@ class Evaluator:
             except OSError:
                 return False
             ref.cell.value = data
+            return True
+        if name == "fs_list_dir":
+            ref = vals[1]
+            if not isinstance(ref, Ref):
+                raise AssertionError("fs_list_dir out not reference")
+            try:
+                names = sorted(os.listdir(
+                    vals[0].decode("utf-8", "surrogateescape")))
+            except OSError:
+                return False
+            out = b"".join(n.encode("utf-8", "surrogateescape") + b"\n"
+                           for n in names)
+            if len(out) > 4194304:
+                return False
+            ref.cell.value = out
             return True
         if name == "fs_write_file":
             try:
@@ -15493,13 +17845,621 @@ def _stdlib_candidates():
     return roots
 
 
+# ---------------------------------------------------------------------------
+# Private per-module namespaces
+# ---------------------------------------------------------------------------
+
+
+class _PrivateNamespaceMangler:
+    """Give colliding private top-level declarations distinct internal keys.
+
+    A private declaration remains spellable by its source name inside its own
+    module; another module referring to a private name still reaches the
+    representative declaration under the source name and reports E0371 when
+    visibility is checked. Public names are never mangled, so duplicate pub
+    declarations keep their E0302 diagnostics and package-style lookups by
+    source name keep working.
+    """
+
+    def __init__(self, program):
+        self.program = program
+        self.seq = 0
+        self.vmap_by_mod = {}
+        self.tmap_by_mod = {}
+
+    def _entries(self):
+        module_order = {}
+        entries = []
+
+        def add_module(mod):
+            if mod is not None and mod not in module_order:
+                module_order[mod] = len(module_order)
+
+        def add(nspace, cat, decl, token):
+            add_module(decl.module)
+            entries.append({
+                "nspace": nspace,
+                "cat": cat,
+                "name": token.text,
+                "module": decl.module,
+                "pub": bool(getattr(decl, "is_pub", False)),
+                "token": token,
+                "decl": decl,
+                "offset": getattr(token, "offset", 0),
+                "line": getattr(token, "line", 0),
+                "col": getattr(token, "col", 0),
+            })
+
+        for kind, decl in self.program.items:
+            if kind in ("function", "prototype"):
+                add("value", "func", decl, decl.name_tok)
+            elif kind == "const":
+                add("value", "const", decl, decl.name_tok)
+            elif kind == "global":
+                add("value", "global", decl, decl.name_tok)
+            elif kind == "struct":
+                add("type", "struct", decl, decl.name_tok)
+            elif kind == "enum":
+                add("type", "enum", decl, decl.name_tok)
+        for td in self.program.traits:
+            add("type", "trait", td, td.name_tok)
+        for impl in self.program.impls:
+            add_module(impl.module)
+        return module_order, entries
+
+    @staticmethod
+    def _same_module_valid(group):
+        if len(group) <= 1:
+            return True
+        if len(group) != 2:
+            return False
+        if any(e["nspace"] != "value" or e["cat"] != "func"
+               for e in group):
+            return False
+        a, b = group[0]["decl"], group[1]["decl"]
+        if not (getattr(a, "is_prototype", False) !=
+                getattr(b, "is_prototype", False)):
+            return False
+        proto = a if getattr(a, "is_prototype", False) else b
+        body = b if proto is a else a
+        if getattr(proto, "is_drop", False) or getattr(body, "is_drop", False):
+            return False
+        if (getattr(body, "is_extern", False) or
+                getattr(body, "is_export", False) or
+                getattr(body, "is_prototype", False) or
+                getattr(body, "body", None) is None):
+            return False
+        return True
+
+    def mangle_declarations(self):
+        module_order, entries = self._entries()
+        groups = {}
+        for e in entries:
+            groups.setdefault((e["nspace"], e["name"]), []).append(e)
+        for (nspace, name), group in groups.items():
+            # Preserve old duplicate diagnostics when a module declares the
+            # same name more than once (except the allowed prototype + body
+            # pair in the value namespace).
+            by_mod = {}
+            for e in group:
+                by_mod.setdefault(e["module"], []).append(e)
+            if any(not self._same_module_valid(gl)
+                   for gl in by_mod.values()):
+                continue
+            # Keep a same-module prototype/definition pair with mismatched
+            # visibility on its source name so the existing E0359 check runs.
+            if any(len(gl) > 1 and
+                   (gl[0]["pub"] != gl[1]["pub"])
+                   for gl in by_mod.values()):
+                continue
+            if len(group) == 1:
+                continue
+            pubs = [e for e in group if e["pub"]]
+            mangle_entries = []
+            if pubs:
+                mangle_entries = [e for e in group if not e["pub"]]
+            else:
+                # Treat a module's allowed prototype + definition pair as one
+                # declaration unit, and keep the earliest unit under the
+                # source name so foreign references observe E0371.
+                units = []
+                for mod, gl in by_mod.items():
+                    gl_sorted = sorted(
+                        gl, key=lambda x: (module_order.get(x["module"], 0),
+                                           x["offset"], x["line"], x["col"]))
+                    units.append(gl_sorted)
+                units.sort(key=lambda u: (
+                    module_order.get(u[0]["module"], 0),
+                    u[0]["offset"], u[0]["line"], u[0]["col"]))
+                for unit in units[1:]:
+                    mangle_entries.extend(unit)
+            if not mangle_entries:
+                continue
+            keys_by_mod = {}
+            for e in mangle_entries:
+                key = keys_by_mod.get(e["module"])
+                if key is None:
+                    key = self._new_key(name)
+                    keys_by_mod[e["module"]] = key
+                e["key"] = key
+                if nspace == "value":
+                    self.vmap_by_mod.setdefault(e["module"], {})[name] = key
+                else:
+                    self.tmap_by_mod.setdefault(e["module"], {})[name] = key
+                tok = e["token"]
+                tok.text = key
+                decl = e["decl"]
+                if isinstance(decl, FunctionDecl):
+                    decl.source_name = name
+                elif isinstance(decl, StructDecl):
+                    decl.typ = ("struct", key)
+                elif isinstance(decl, EnumDecl):
+                    decl.typ = ("enum", key)
+
+    def _new_key(self, name):
+        self.seq += 1
+        return f"{name}$p{self.seq}"
+
+    def rewrite_program(self):
+        r = _PrivateRewriter(self)
+        for kind, decl in self.program.items:
+            if kind == "struct":
+                r.rewrite_struct(decl)
+            elif kind == "enum":
+                r.rewrite_enum(decl)
+            elif kind in ("function", "prototype"):
+                if getattr(decl, "is_impl_method", False):
+                    continue
+                r.rewrite_function(decl, decl.module)
+            elif kind == "const":
+                r.rewrite_const_decl(decl)
+            elif kind == "global":
+                r.rewrite_global_decl(decl)
+        for td in self.program.traits:
+            r.rewrite_trait(td)
+        for impl in self.program.impls:
+            r.rewrite_impl(impl)
+        COPY_STRUCT_NAMES.clear()
+        for sd in self.program.structs:
+            if sd.is_copy:
+                COPY_STRUCT_NAMES.add(sd.name_tok.text)
+                COPY_STRUCT_NAMES.add(sd.typ[1])
+
+
+class _PrivateRewriter:
+    def __init__(self, mangler):
+        self.m = mangler
+        self.module = None
+        self.vmap = {}
+        self.tmap = {}
+        self.tparam_stack = []
+        self.scope_stack = []  # dict name -> is_fn_type
+
+    # -- name helpers --------------------------------------------------
+
+    def is_tparam(self, name):
+        for s in self.tparam_stack:
+            if name in s:
+                return True
+        return False
+
+    def rw_type_name(self, name):
+        if name is None or self.is_tparam(name):
+            return name
+        return self.tmap.get(name, name)
+
+    def local_binding(self, name):
+        for scope in reversed(self.scope_stack):
+            if name in scope:
+                return scope[name]
+        return None
+
+    def rw_value_name(self, name, is_call=False):
+        if is_call:
+            fn_ty = self.local_binding(name)
+            if fn_ty is True:
+                return name
+            return self.vmap.get(name, name)
+        if self.local_binding(name) is not None:
+            return name
+        return self.vmap.get(name, name)
+
+    def push_tparams(self, params):
+        self.tparam_stack.append({p.name for p in (params or [])})
+
+    def pop_tparams(self):
+        self.tparam_stack.pop()
+
+    def push_scope(self, names=None):
+        scope = {}
+        for name, is_fn in (names or []):
+            scope[name] = bool(is_fn)
+        self.scope_stack.append(scope)
+
+    def pop_scope(self):
+        self.scope_stack.pop()
+
+    def declare_local(self, name, is_fn=False):
+        if self.scope_stack:
+            self.scope_stack[-1][name] = bool(is_fn)
+
+    def rw_bounds(self, bounds):
+        if not bounds:
+            return bounds
+        for i, bound in enumerate(bounds):
+            bname, btok, bargs = bound
+            new = self.rw_type_name(bname)
+            if new != bname and btok is not None:
+                btok.text = new
+            for a in (bargs or []):
+                self.rw_typeref(a)
+            bounds[i] = (new, btok, bargs)
+        return bounds
+
+    def rw_generic_params(self, params):
+        if not params:
+            return
+        for gp in params:
+            self.rw_bounds(gp.bounds)
+
+    # -- types ---------------------------------------------------------
+
+    def rw_typeref(self, tr):
+        if tr is None:
+            return
+        if not getattr(tr, "is_builtin", False):
+            tr.name = self.rw_type_name(tr.name)
+        for a in getattr(tr, "type_args", []) or []:
+            self.rw_typeref(a)
+        for p in getattr(tr, "fn_params", []) or []:
+            self.rw_typeref(p)
+        if getattr(tr, "fn_ret", None) is not None:
+            self.rw_typeref(tr.fn_ret)
+
+    # -- declarations --------------------------------------------------
+
+    def set_module(self, module):
+        self.module = module
+        self.vmap = self.m.vmap_by_mod.get(module, {})
+        self.tmap = self.m.tmap_by_mod.get(module, {})
+
+    def rewrite_const_decl(self, cd):
+        self.set_module(cd.module)
+        self.rw_typeref(cd.type_ref)
+        self.rw_expr(cd.init)
+
+    def rewrite_global_decl(self, gd):
+        self.set_module(gd.module)
+        self.rw_typeref(gd.type_ref)
+        self.rw_expr(gd.init)
+
+    def rewrite_struct(self, sd):
+        self.set_module(sd.module)
+        self.push_tparams(sd.type_params)
+        try:
+            self.rw_generic_params(sd.type_params)
+            for fd in sd.fields:
+                self.rw_typeref(fd.type_ref)
+        finally:
+            self.pop_tparams()
+
+    def rewrite_enum(self, ed):
+        self.set_module(ed.module)
+        self.push_tparams(ed.type_params)
+        try:
+            self.rw_generic_params(ed.type_params)
+            for vd in ed.variants:
+                for ptr in vd.payload:
+                    self.rw_typeref(ptr)
+        finally:
+            self.pop_tparams()
+
+    def rewrite_trait(self, td):
+        self.set_module(td.module)
+        self.push_tparams(td.type_params)
+        try:
+            self.rw_generic_params(td.type_params)
+            self.rw_bounds(td.supertraits)
+            for m in td.methods:
+                self.rewrite_function(m, td.module)
+        finally:
+            self.pop_tparams()
+
+    def rewrite_impl(self, impl):
+        self.set_module(impl.module)
+        self.push_tparams(impl.type_params)
+        try:
+            self.rw_generic_params(impl.type_params)
+            if not impl.is_inherent and impl.trait_tok is not None:
+                new = self.rw_type_name(impl.trait_tok.text)
+                impl.trait_tok.text = new
+            for ta in impl.trait_args:
+                self.rw_typeref(ta)
+            self.rw_typeref(impl.target)
+            for _at, bty in impl.assoc_bindings:
+                self.rw_typeref(bty)
+            for m in impl.methods:
+                self.rewrite_function(m, impl.module)
+        finally:
+            self.pop_tparams()
+
+    def rewrite_function(self, fn, module):
+        self.set_module(module)
+        self.push_tparams(fn.type_params)
+        try:
+            self.rw_generic_params(fn.type_params)
+            if fn.is_drop and fn.drop_type_tok is not None:
+                new = self.rw_type_name(fn.drop_type_tok.text)
+                fn.drop_type_tok.text = new
+            self.rw_typeref(fn.ret_type)
+            param_names = []
+            for p in fn.params:
+                self.rw_typeref(p.type_ref)
+                is_fn = bool(getattr(p.type_ref, "is_fn", False))
+                param_names.append((p.name_tok.text, is_fn))
+            self.push_scope(param_names)
+            try:
+                for cl in fn.clauses:
+                    self.rw_expr(cl.expr)
+                if fn.body is not None:
+                    self.rw_stmt(fn.body)
+            finally:
+                self.pop_scope()
+        finally:
+            self.pop_tparams()
+
+    # -- statements ----------------------------------------------------
+
+    def rw_stmt(self, st):
+        if st is None:
+            return
+        if isinstance(st, Block):
+            self.push_scope()
+            try:
+                for item in st.items:
+                    if isinstance(item, LocalDecl):
+                        self.rw_local_decl(item)
+                    elif isinstance(item, ConstDecl):
+                        self.rw_block_const(item)
+                    else:
+                        self.rw_stmt(item)
+            finally:
+                self.pop_scope()
+            return
+        if isinstance(st, list):
+            for x in st:
+                self.rw_stmt(x)
+            return
+        if isinstance(st, LocalDecl):
+            self.rw_local_decl(st)
+            return
+        if isinstance(st, ConstDecl):
+            self.rw_block_const(st)
+            return
+        if isinstance(st, UncheckedStmt):
+            self.rw_stmt(st.body)
+        elif isinstance(st, AssignStmt):
+            self.rw_expr(st.target)
+            self.rw_expr(st.rhs)
+        elif isinstance(st, ExprStmt):
+            self.rw_expr(st.expr)
+        elif isinstance(st, EmptyStmt):
+            pass
+        elif isinstance(st, DeferStmt):
+            self.rw_stmt(st.body)
+        elif isinstance(st, ThrowStmt):
+            self.rw_expr(st.expr)
+        elif isinstance(st, TryStmt):
+            self.rw_stmt(st.body)
+            self.push_scope([(st.catch_name.text, False)]
+                            if isinstance(st.catch_name, Token)
+                            else [(st.catch_name, False)])
+            try:
+                self.rw_stmt(st.catch_body)
+            finally:
+                self.pop_scope()
+        elif isinstance(st, ScopeStmt):
+            self.rw_stmt(st.body)
+        elif isinstance(st, SelectStmt):
+            for arm in st.arms:
+                self.rw_expr(arm.action)
+                self.rw_stmt(arm.body)
+        elif isinstance(st, IfStmt):
+            self.rw_expr(st.cond)
+            self.rw_stmt(st.then_stmt)
+            self.rw_stmt(st.else_stmt)
+        elif isinstance(st, WhileStmt):
+            self.rw_expr(st.cond)
+            for cl in st.clauses or []:
+                self.rw_expr(cl.expr)
+            self.rw_stmt(st.body)
+        elif isinstance(st, ForStmt):
+            self.push_scope()
+            try:
+                self.rw_stmt(st.init)
+                self.rw_expr(st.cond)
+                self.rw_stmt(st.step)
+                for cl in st.clauses or []:
+                    self.rw_expr(cl.expr)
+                self.rw_stmt(st.body)
+            finally:
+                self.pop_scope()
+        elif isinstance(st, LoopStmt):
+            self.rw_stmt(st.body)
+        elif isinstance(st, DoWhileStmt):
+            self.rw_stmt(st.body)
+            self.rw_expr(st.cond)
+        elif isinstance(st, ReturnStmt):
+            self.rw_expr(st.expr)
+        elif isinstance(st, (BreakStmt, ContinueStmt, GotoStmt)):
+            pass
+        elif isinstance(st, LabeledStmt):
+            self.rw_stmt(st.body)
+        elif isinstance(st, MatchStmt):
+            self.rw_expr(st.scrutinee)
+            self.rw_match_arms(st.arms)
+        else:
+            # Generic fallback over expression/statement attributes.
+            for attr in getattr(st, "__slots__", ()):
+                val = getattr(st, attr, None)
+                if isinstance(val, Expr):
+                    self.rw_expr(val)
+                elif isinstance(val, TypeRef):
+                    self.rw_typeref(val)
+                elif isinstance(val, list):
+                    for x in val:
+                        if isinstance(x, Expr):
+                            self.rw_expr(x)
+                        elif isinstance(x, (Block, LocalDecl, ExprStmt)):
+                            self.rw_stmt(x)
+
+    def rw_local_decl(self, d):
+        self.rw_typeref(d.type_ref)
+        self.rw_expr(d.init)
+        self.declare_local(d.name_tok.text,
+                           bool(getattr(d.type_ref, "is_fn", False)))
+
+    def rw_block_const(self, d):
+        self.rw_typeref(d.type_ref)
+        # The block constant is in scope in its own initializer.
+        self.declare_local(d.name_tok.text, False)
+        self.rw_expr(d.init)
+
+    def rw_match_arms(self, arms):
+        for arm in arms:
+            pat = arm.pattern
+            if pat.kind == "enum":
+                if pat.enum_tok is not None:
+                    pat.enum_tok.text = self.rw_type_name(pat.enum_tok.text)
+            elif pat.kind == "int":
+                for alt in pat.int_alts or []:
+                    if alt.get("is_const") and alt.get("name") is not None:
+                        alt["name"] = self.vmap.get(alt["name"], alt["name"])
+            names = [(bt.text, False) for bt in pat.bind_toks]
+            self.push_scope(names)
+            try:
+                self.rw_expr(arm.guard)
+                self.rw_stmt(arm.body)
+                self.rw_expr(arm.value)
+            finally:
+                self.pop_scope()
+
+    # -- expressions ---------------------------------------------------
+
+    def rw_expr(self, e):
+        if e is None:
+            return
+        if isinstance(e, Var):
+            e.name = self.rw_value_name(e.name)
+        elif isinstance(e, Call):
+            e.name = self.rw_value_name(e.name, is_call=True)
+            for ta in e.type_args:
+                self.rw_typeref(ta)
+            for a in e.args:
+                self.rw_expr(a)
+        elif isinstance(e, MethodCall):
+            self.rw_expr(e.receiver)
+            for ta in e.type_args:
+                self.rw_typeref(ta)
+            for a in e.args:
+                self.rw_expr(a)
+        elif isinstance(e, Unary):
+            self.rw_expr(e.operand)
+        elif isinstance(e, Binary):
+            self.rw_expr(e.left)
+            self.rw_expr(e.right)
+        elif isinstance(e, Group):
+            self.rw_expr(e.inner)
+        elif isinstance(e, Field):
+            self.rw_expr(e.base)
+        elif isinstance(e, Borrow):
+            self.rw_expr(e.operand)
+        elif isinstance(e, Cast):
+            self.rw_typeref(e.type_ref)
+            self.rw_expr(e.operand)
+        elif isinstance(e, Index):
+            self.rw_expr(e.base)
+            self.rw_expr(e.idx)
+        elif isinstance(e, SliceExpr):
+            self.rw_expr(e.base)
+            self.rw_expr(e.lo)
+            self.rw_expr(e.hi)
+        elif isinstance(e, ArrayLit):
+            for item in e.items:
+                self.rw_expr(item)
+        elif isinstance(e, StructLit):
+            e.name_tok.text = self.rw_type_name(e.name_tok.text)
+            for ta in e.type_args:
+                self.rw_typeref(ta)
+            for fi in e.fields:
+                self.rw_expr(fi.value)
+        elif isinstance(e, VariantCtor):
+            e.name_tok.text = self.rw_type_name(e.name_tok.text)
+            for ta in e.type_args:
+                self.rw_typeref(ta)
+            for a in e.args:
+                self.rw_expr(a)
+        elif isinstance(e, Spawn):
+            e.name_tok.text = self.vmap.get(e.name_tok.text,
+                                            e.name_tok.text)
+            for a in e.args:
+                self.rw_expr(a)
+        elif isinstance(e, MatchExpr):
+            self.rw_expr(e.scrutinee)
+            self.rw_match_arms(e.arms)
+        elif isinstance(e, TryExpr):
+            self.rw_expr(e.operand)
+        elif isinstance(e, Interp):
+            for pkind, pval, _spec in e.parts:
+                if pkind == "expr":
+                    self.rw_expr(pval)
+        elif isinstance(e, Lambda):
+            self.rw_typeref(e.ret_type)
+            names = []
+            for p in e.params:
+                self.rw_typeref(p.type_ref)
+                names.append((p.name_tok.text,
+                              bool(getattr(p.type_ref, "is_fn", False))))
+            self.push_scope(names)
+            try:
+                self.rw_stmt(e.body)
+            finally:
+                self.pop_scope()
+        else:
+            for attr in getattr(e, "__slots__", ()):
+                val = getattr(e, attr, None)
+                if isinstance(val, Expr):
+                    self.rw_expr(val)
+                elif isinstance(val, TypeRef):
+                    self.rw_typeref(val)
+                elif isinstance(val, list):
+                    for x in val:
+                        if isinstance(x, Expr):
+                            self.rw_expr(x)
+                        elif isinstance(x, list):
+                            for y in x:
+                                if isinstance(y, Expr):
+                                    self.rw_expr(y)
+
+
+def mangle_private_namespaces(program):
+    m = _PrivateNamespaceMangler(program)
+    m.mangle_declarations()
+    m.rewrite_program()
+
+
 def compile_source(path, data):
     if len(data) > MAX_FILE_SIZE:
         fail("E0205", 1, 1, "source file exceeds 16777216 bytes")
     entry_canon = os.path.realpath(path)
     tokens = Lexer(data).lex()
     program = Parser(tokens, entry_canon).parse_program()
-    search_roots = [os.path.dirname(os.path.realpath(path))]
+    entry_dir = os.path.dirname(os.path.realpath(path))
+    search_roots = [entry_dir]
+    if os.path.basename(entry_dir) == "tests":
+        pkg_root = os.path.dirname(entry_dir)
+        search_roots.append(pkg_root)
+        search_roots.append(os.path.join(pkg_root, "src"))
     search_roots.extend(_stdlib_candidates())
     loaded = set()
     stack = []
@@ -15559,6 +18519,7 @@ def compile_source(path, data):
                 stack.pop()
     load_imports(program)
     stack.pop()
+    mangle_private_namespaces(program)
     sema = Sema()
     sema.check_program(program)
     return program, sema
@@ -15600,6 +18561,9 @@ def main(argv):
         return 0
 
     if cmd == "run":
+        if rest and rest[0] in ("-h", "--help"):
+            sys.stdout.write("usage: aegir run <file.agr> [-- args...]\n")
+            return 0
         if not rest:
             return usage_error("missing input file")
         if rest[0].startswith("-"):

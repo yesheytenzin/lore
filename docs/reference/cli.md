@@ -13,8 +13,8 @@ their names.
 ## Synopsis
 
 ```text
-aegir run [<file.agr>] [--release] [--backend=c|llvm|native] [--json] [-v]
-          [--locked] [--offline] [--no-cache] [--features a,b] [-- args...]
+aegir run [<file.agr>] [--release] [--lto] [--backend=c|llvm|native] [--json]
+          [-v] [--locked] [--offline] [--no-cache] [--features a,b] [-- args...]
 aegir build [<file.agr>] [-o <path>] [--emit=c|ir|header|proof|cfg|llvm|obj|asm] [-O0|-O1|-O2|-O3]
             [--release] [--trap-frames] [--no-check-elision] [--backend=c|llvm|native]
             [--lto] [--pgo-generate <dir>] [--pgo-use <dir>] [--link <input>]...
@@ -81,7 +81,9 @@ suggestions for near-miss command names).
   `arg_count`/`arg_at` (the program's own `argv[0]` is not counted). Any other
   unknown option before `--` is exit 2; extra operands are exit 2.
 * Compile diagnostics go to stderr (or versioned JSON diagnostics to stdout
-  with `--json`), exit 1, no program execution. Runtime traps print the trap
+  with `--json`), exit 1, no program execution. `aegir run` (VM or `--release`)
+  requires `main`; a mainless module reports `E0315` unless it is an accepted
+  library for `check`/`build` (§06.5). Runtime traps print the trap
   report to stderr, flush stdout, exit 101. Normal exit code is `main`'s
   returned `i32 & 0xFF`.
 * `-v` writes stage timings to stderr (`lex`, `parse`, `sema`, `ir`, `lower`,
@@ -109,11 +111,22 @@ shell), the opt-in direct verified-bytecode→LLVM IR backend (`--backend=llvm`)
 or the direct machine-code backend (`--backend=native`, x86-64 or ARM64 Linux;
 in-process ELF64 emission linked with system `ld` and no C compiler); package
 builds with `--lto` compile dependency/root modules as separate LTO units (C
-or direct LLVM IR) and link them together. Options:
+or direct LLVM IR) and link them together.
+
+For an accepted mainless library module (entry module with a `pub` declaration
+or `@test`; `aegir check` accepts the same set), `aegir build` emits a
+relocatable library object instead of an executable: default builds with all
+three backends keep every defined function in the object and omit the `main`
+wrapper/symbol, no linker runs, and `--emit=c|ir|header|proof|proof-lean|cfg|
+llvm|obj|asm` produce their normal artifacts without `main` (proof
+certificates carry `"main_index":4294967295`). Mainless library builds do not
+use the executable/object cache. `aegir run` still requires `main` (`E0315`).
+
+Options:
 
 | Option | Meaning |
 |---|---|
-| `-o <path>` | Output executable path. Default: `build/debug/<stem>` for `-O0`, otherwise `build/release/<stem>` (`<stem>` is the entry file's basename without `.agr`; pass `-o` for a fixed name). |
+| `-o <path>` | Output executable path (or relocatable library object path for a mainless library module). Default: `build/debug/<stem>` for `-O0`, otherwise `build/release/<stem>` (`<stem>` is the entry file's basename without `.agr`; pass `-o` for a fixed name). |
 | `--emit=c` | Print generated C11 with `#line` directives to stdout; no `cc` invocation; cannot combine with `-o`/`--json`. |
 | `--emit=ir` | Print deterministic IR disassembly (version 9 with `@line:col`) to stdout; no `cc`; cannot combine with `-o`/`--json`. `--emit <mode>` is accepted. |
 | `--emit=header` | Print the deterministic generated C header declaring exported `extern "C"` functions and `@repr(c)` structs (with layout `_Static_assert`s) to stdout; no `cc`; cannot combine with `-o`/`--json`. |
@@ -138,18 +151,23 @@ or direct LLVM IR) and link them together. Options:
 | `--link <input>` | Append a C object/static library path to the host link (repeatable, up to 16; used by FFI tests). |
 | `--json` | Emit the versioned JSON diagnostics object on stdout on compile failure, or the empty diagnostics object on success. Cannot combine with `--emit`. Optimizer statistics with `-v` remain on stderr. |
 | `-v` | Stable-order stage timings to stderr; `--json -v` emits timings JSON on stderr after the optimizer-statistics JSON object (native builds). `-v` also prints deterministic optimizer total/per-function lines with `_elided` and `_retained` overflow/division/bounds check counts. |
-| `--locked`, `--offline`, `--features a,b`, `-j N` | Package resolution controls. `-j` schedules independent dependency package artifacts (default 1) and the C units of a large program (default: the number of processors, at most 8) in parallel; keys/outputs remain deterministic across `-j` values. |
+| `--locked`, `--offline`, `--features a,b`, `-j N` | Package resolution controls. `-j` schedules independent dependency package artifacts (default 1) and the C units of a large program (default: the number of processors, at most 16) in parallel; keys/outputs remain deterministic across `-j` values. |
 | `--no-cache` | Bypass reads and writes of the package executable cache (`spec/packages.md` §15.4) and the single-file native object cache (below); the build still compiles and links normally. |
 
 ### C units of large programs
 
-The C backend compiles a large program (from about 24000 bytecode instructions
-after optimization, or 80000 at `-O0`) as several C units, several at a time.
-The division depends only on the program, so binaries are identical for every
-`-j`. Small functions used by another unit are copied into it, so the C
-compiler can still inline them. Unit objects are cached one by one, for
-packages too, and an edit recompiles only units whose C text changed.
-`--emit=c` always prints one unit, and `--pgo-*` builds always compile one.
+Default C builds emit only functions reachable from entry points, exports, and
+initializers, dropping inlined originals and unused standard-library helpers.
+A large program (from about 2000 bytecode instructions after optimization, or
+80000 at `-O0`) is divided into C units of neighbouring live functions, with
+functions larger than the unit target isolated and at most 64 units. Units are
+compiled largest-first, several at a time (up to `-j`, default the number of
+processors, at most 16). The division depends only on the program, so binaries
+are identical for every `-j`. Small functions used by another unit are copied
+into it, so the C compiler can still inline them. Unit objects are cached one
+by one, for packages too, and an edit recompiles only units whose C text
+changed. `--emit=c` always prints one unit, and `--pgo-*` builds always compile
+one.
 
 ### Single-file native object cache
 
@@ -196,7 +214,8 @@ host `cc` compilation, then perform a fresh link and atomic install:
   write the cache and create no build artifacts; none invokes a C compiler
   (`c`/`ir`/`header`/`proof`/`cfg` need no toolchain, `llvm` renders the
   direct in-process LLVM IR with no clang/toolchain, and `obj`/`asm` are
-  produced in-process by the native emitter with no external tool).
+  produced in-process by the native emitter with no external tool). Mainless
+  library builds bypass the cache as well and support the same emit modes.
 
 On success `aegir build` prints nothing (unless `--emit`/`--json`) and exits 0.
 Host `cc`/link failure prints compiler diagnostics then
@@ -210,8 +229,10 @@ diagnostics and exit 1 without installing partial output.
 ## `aegir check`
 
 Parses and typechecks (including module loading, prelude, generics, arrays,
-`for`, contracts `E0333`, `extern` FFI and `spawn` Send rules, `main` check)
-without lowering, executing, or invoking `cc`. Success: exit 0, stdout/stderr
+`for`, contracts `E0333`, `extern` FFI and `spawn` Send rules, `main` check;
+mainless entry modules with a `pub` declaration or `@test` are accepted as
+libraries; `aegir build` emits a library object for them and `aegir run` still
+reports `E0315`) without lowering, executing, or invoking `cc`. Success: exit 0, stdout/stderr
 empty (except `--json` empty diagnostics object on stdout, `-v` timings on
 stderr). Failure: exit 1, one diagnostic; never traps. `aegir check` stops
 after semantics.
@@ -365,7 +386,11 @@ expectations; adjacent `Expected output:` `text` blocks are converted to
 too. Human output: `PASS/FAIL/SKIP <path>` and `N passed, M failed, K skipped`.
 `--json` emits `{"schema_version":1,"tests":[{"name":...,"status":"pass"|
 "fail"|"skip","reason":...}],"passed":N,"failed":M,"skipped":K,"ok":bool}`.
-Exit 0 all pass/skip, 1 any failure, 2 usage/regex error.
+Exit 0 all pass/skip, 1 any failure, 2 usage/regex error. Files with `@test`
+functions and no `main` run every test function in declaration order via a
+generated entry; tests under a package's `tests/` directory may import package
+modules by name (searched beside the test, at the package root, and in
+`src/`).
 
 ## `aegir lsp`
 

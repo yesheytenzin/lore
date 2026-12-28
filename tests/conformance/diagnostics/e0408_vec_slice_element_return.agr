@@ -1,0 +1,18 @@
+// test: a reference to a local Vec slice element cannot escape
+// expect-error: E0408
+import collections::vec;
+
+struct Point {
+    i32 x;
+}
+
+&Point leak() {
+    Vec[Point] v = vec_new[Point]();
+    vec_push[Point](&mut v, Point { x: 1 });
+    &[Point] s = &v[..];
+    return &s[0];
+}
+
+i32 main() {
+    return 0;
+}

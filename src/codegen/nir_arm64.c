@@ -1165,6 +1165,10 @@ static void arm64_ins(NirEmit *e, const NirIns *in, uint32_t pos) {
         word(e, 0x53001C00u | (gpr(e, nir_operand(e, pos, 0), OP_A) << 5) |
                     result(e, pos));
         break;
+    case N_SEXT8:
+        word(e, 0x13001C00u | (gpr(e, nir_operand(e, pos, 0), OP_A) << 5) |
+                    result(e, pos));
+        break;
     case N_ZEXT: case N_TRUNC:
         rrr(e, 0x2A000000u, result(e, pos), ZR,
             gpr(e, nir_operand(e, pos, 0), OP_A));
@@ -1262,7 +1266,7 @@ static void arm64_ins(NirEmit *e, const NirIns *in, uint32_t pos) {
     case N_TRAP: {
         uint32_t line = 0;
         uint32_t col = 0;
-        if (e->f->m->track_frames && e->f->bc != NULL &&
+        if (e->f->track_frames && e->f->bc != NULL &&
             in->loc != UINT32_MAX) {
             line = e->f->bc->code[in->loc].line;
             col = e->f->bc->code[in->loc].col;

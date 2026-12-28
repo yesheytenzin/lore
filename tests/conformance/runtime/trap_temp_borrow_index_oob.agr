@@ -1,0 +1,19 @@
+// test: temp borrow index out of bounds traps without running earlier temp destructors
+// expect-exit: 101
+// expect-stderr: runtime error[R0010]: array index out of bounds
+struct S { i32 x; }
+drop S {
+    print_str("~S");
+    print_i32(self.x);
+    print_str(" ");
+}
+struct Pair { i32 n; i64[3] a; }
+S mk(i32 x) { return S { x: x }; }
+Pair mkp(i32 n) { return Pair { n: n, a: [1, 2, 3] }; }
+i32 both(&S a, &i64 b) { return a.x + (*b as i32); }
+i32 main() {
+    i64 i = 3;
+    print_i32(both(&mk(1), &mkp(7).a[i]));
+    print_nl();
+    return 0;
+}

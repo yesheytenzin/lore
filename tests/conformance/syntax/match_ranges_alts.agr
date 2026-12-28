@@ -1,0 +1,26 @@
+// test: match integer ranges, alternatives, and named constants
+// expect: 10
+// expect: 20
+// expect: 30
+// expect: 40
+// expect: 50
+const TWO: i32 = 2;
+
+i32 classify(i32 x) {
+    match (x) {
+        0 => { return 10; }
+        1 | TWO => { return 20; }
+        3..5 => { return 30; }
+        5..=7 => { return 40; }
+        _ => { return 50; }
+    }
+}
+
+i32 main() {
+    print_i32(classify(0)); print_nl();
+    print_i32(classify(2)); print_nl();
+    print_i32(classify(4)); print_nl();
+    print_i32(classify(7)); print_nl();
+    print_i32(classify(9)); print_nl();
+    return 0;
+}

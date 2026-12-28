@@ -1,0 +1,31 @@
+// test: slice locals may initialize from slice-returning calls with lexical borrows
+// expect: 2
+// expect: 1 2 3
+import collections::vec;
+
+&[i32] tail(&[i32] s) {
+    return s[1..];
+}
+
+&[i32] view(&Vec[i32] v) {
+    return &v[..];
+}
+
+i32 main() {
+    i32[3] a = [1, 2, 3];
+    &[i32] t = tail(&a);
+    print_i64(slice_len(t));
+    print_nl();
+    Vec[i32] v = vec_new[i32]();
+    vec_push[i32](&mut v, 1);
+    vec_push[i32](&mut v, 2);
+    vec_push[i32](&mut v, 3);
+    &[i32] w = view(&v);
+    print_i32(w[0]);
+    print_str(" ");
+    print_i32(w[1]);
+    print_str(" ");
+    print_i32(w[2]);
+    print_nl();
+    return 0;
+}

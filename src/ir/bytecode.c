@@ -79,6 +79,7 @@ static const char *const OP_NAMES[BC_OP_COUNT] = {
     "field_set",
     "enum_tag",
     "enum_payload",
+    "enum_payload_ref",
     "make_ref",
     "deref_load",
     "deref_store",
@@ -185,6 +186,19 @@ static const char *const OP_NAMES[BC_OP_COUNT] = {
     "box_nonnull",
     "str_retain",
     "str_release",
+    "vec_slice",
+    "push_i8",
+    "push_u8",
+    "chk_shift8",
+    "i8_mod",
+    "slice_ref",
+    "array_ref",
+    "slot_load_len",
+    "slot_ref_len",
+    "slot_replace_len",
+    "slot_load_len_nc",
+    "slot_ref_len_nc",
+    "slot_replace_len_nc",
 };
 
 const char *bc_op_name(BcOp op) {
@@ -596,6 +610,7 @@ bool bc_encode(const BcModule *mod, BcBuffer *out, const char **err) {
             goto fail;
         }
         if ((gk == TY_BOOL && g->init_bits > 1u) ||
+            ((gk == TY_I8 || gk == TY_U8) && g->init_bits > UINT8_MAX) ||
             ((gk == TY_I32 || gk == TY_U32) && g->init_bits > UINT32_MAX)) {
             *err = "global initializer out of range";
             goto fail;
@@ -1002,6 +1017,7 @@ bool bc_decode(const uint8_t *data, size_t len, BcModule *out, const char **err)
                  gk != TY_STRUCT && gk != TY_ENUM && gk != TY_ARRAY &&
                  gk != TY_STR) ||
                 (gk == TY_BOOL && gbits > 1u) ||
+                ((gk == TY_I8 || gk == TY_U8) && gbits > UINT8_MAX) ||
                 ((gk == TY_I32 || gk == TY_U32) &&
                  gbits > UINT32_MAX)) {
                 *err = "invalid global record";

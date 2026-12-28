@@ -72,113 +72,127 @@ BC_FIELD_GET	bc_op	src/ir/bytecode.h	130
 BC_FIELD_SET	bc_op	src/ir/bytecode.h	131	
 BC_ENUM_TAG	bc_op	src/ir/bytecode.h	132	
 BC_ENUM_PAYLOAD	bc_op	src/ir/bytecode.h	133	
-BC_MAKE_REF	bc_op	src/ir/bytecode.h	134	
-BC_DEREF_LOAD	bc_op	src/ir/bytecode.h	135	
-BC_DEREF_STORE	bc_op	src/ir/bytecode.h	136	
-BC_CAST	bc_op	src/ir/bytecode.h	137	
-BC_FIELD_SET_LOCAL	bc_op	src/ir/bytecode.h	138	
-BC_FIELD_SET_REF	bc_op	src/ir/bytecode.h	139	
-BC_SPAWN	bc_op	src/ir/bytecode.h	140	
-BC_CONTRACT_CHECK	bc_op	src/ir/bytecode.h	141	
-BC_EQ_STR	bc_op	src/ir/bytecode.h	142	
-BC_NE_STR	bc_op	src/ir/bytecode.h	143	
-BC_ARRAY_NEW	bc_op	src/ir/bytecode.h	144	
-BC_ARRAY_GET	bc_op	src/ir/bytecode.h	145	
-BC_ARRAY_SET_LOCAL	bc_op	src/ir/bytecode.h	146	
-BC_SLOT_LOAD	bc_op	src/ir/bytecode.h	147	
-BC_SLOT_STORE	bc_op	src/ir/bytecode.h	148	
-BC_ARRAY_GET_NC	bc_op	src/ir/bytecode.h	149	
-BC_ARRAY_SET_LOCAL_NC	bc_op	src/ir/bytecode.h	150	
-BC_SLOT_GET_OPT	bc_op	src/ir/bytecode.h	151	
-BC_SLOT_TRY_PUSH	bc_op	src/ir/bytecode.h	152	
-BC_AND_I32	bc_op	src/ir/bytecode.h	153	
-BC_AND_I64	bc_op	src/ir/bytecode.h	154	
-BC_AND_U32	bc_op	src/ir/bytecode.h	155	
-BC_AND_U64	bc_op	src/ir/bytecode.h	156	
-BC_OR_I32	bc_op	src/ir/bytecode.h	157	
-BC_OR_I64	bc_op	src/ir/bytecode.h	158	
-BC_OR_U32	bc_op	src/ir/bytecode.h	159	
-BC_OR_U64	bc_op	src/ir/bytecode.h	160	
-BC_XOR_I32	bc_op	src/ir/bytecode.h	161	
-BC_XOR_I64	bc_op	src/ir/bytecode.h	162	
-BC_XOR_U32	bc_op	src/ir/bytecode.h	163	
-BC_XOR_U64	bc_op	src/ir/bytecode.h	164	
-BC_SHL_I32	bc_op	src/ir/bytecode.h	165	
-BC_SHL_I64	bc_op	src/ir/bytecode.h	166	
-BC_SHL_U32	bc_op	src/ir/bytecode.h	167	
-BC_SHL_U64	bc_op	src/ir/bytecode.h	168	
-BC_SHR_I32	bc_op	src/ir/bytecode.h	169	
-BC_SHR_I64	bc_op	src/ir/bytecode.h	170	
-BC_SHR_U32	bc_op	src/ir/bytecode.h	171	
-BC_SHR_U64	bc_op	src/ir/bytecode.h	172	
-BC_BITNOT_I32	bc_op	src/ir/bytecode.h	173	
-BC_BITNOT_I64	bc_op	src/ir/bytecode.h	174	
-BC_BITNOT_U32	bc_op	src/ir/bytecode.h	175	
-BC_BITNOT_U64	bc_op	src/ir/bytecode.h	176	
-BC_PUSH_F32	bc_op	src/ir/bytecode.h	177	
-BC_PUSH_F64	bc_op	src/ir/bytecode.h	178	
-BC_NEG_F32	bc_op	src/ir/bytecode.h	179	
-BC_NEG_F64	bc_op	src/ir/bytecode.h	180	
-BC_ADD_F32	bc_op	src/ir/bytecode.h	181	
-BC_SUB_F32	bc_op	src/ir/bytecode.h	182	
-BC_MUL_F32	bc_op	src/ir/bytecode.h	183	
-BC_DIV_F32	bc_op	src/ir/bytecode.h	184	
-BC_ADD_F64	bc_op	src/ir/bytecode.h	185	
-BC_SUB_F64	bc_op	src/ir/bytecode.h	186	
-BC_MUL_F64	bc_op	src/ir/bytecode.h	187	
-BC_DIV_F64	bc_op	src/ir/bytecode.h	188	
-BC_EQ_F32	bc_op	src/ir/bytecode.h	189	
-BC_NE_F32	bc_op	src/ir/bytecode.h	190	
-BC_LT_F32	bc_op	src/ir/bytecode.h	191	
-BC_LE_F32	bc_op	src/ir/bytecode.h	192	
-BC_GT_F32	bc_op	src/ir/bytecode.h	193	
-BC_GE_F32	bc_op	src/ir/bytecode.h	194	
-BC_EQ_F64	bc_op	src/ir/bytecode.h	195	
-BC_NE_F64	bc_op	src/ir/bytecode.h	196	
-BC_LT_F64	bc_op	src/ir/bytecode.h	197	
-BC_LE_F64	bc_op	src/ir/bytecode.h	198	
-BC_GT_F64	bc_op	src/ir/bytecode.h	199	
-BC_GE_F64	bc_op	src/ir/bytecode.h	200	
-BC_STR_GET	bc_op	src/ir/bytecode.h	201	
-BC_LT_STR	bc_op	src/ir/bytecode.h	202	
-BC_LE_STR	bc_op	src/ir/bytecode.h	203	
-BC_GT_STR	bc_op	src/ir/bytecode.h	204	
-BC_GE_STR	bc_op	src/ir/bytecode.h	205	
-BC_STR_FROM	bc_op	src/ir/bytecode.h	206	
-BC_GLOBAL_LOAD	bc_op	src/ir/bytecode.h	207	
-BC_GLOBAL_STORE	bc_op	src/ir/bytecode.h	208	
-BC_MAKE_GLOBAL_REF	bc_op	src/ir/bytecode.h	209	
-BC_MAKE_SLICE	bc_op	src/ir/bytecode.h	210	
-BC_SLICE_NEW	bc_op	src/ir/bytecode.h	211	
-BC_SLICE_GET	bc_op	src/ir/bytecode.h	212	
-BC_SLICE_SET	bc_op	src/ir/bytecode.h	213	
-BC_SLICE_RANGE	bc_op	src/ir/bytecode.h	214	
-BC_SLICE_LEN	bc_op	src/ir/bytecode.h	215	
-BC_PTR_NULL	bc_op	src/ir/bytecode.h	216	
-BC_PTR_ADD	bc_op	src/ir/bytecode.h	217	
-BC_PTR_SUB	bc_op	src/ir/bytecode.h	218	
-BC_THROW	bc_op	src/ir/bytecode.h	219	
-BC_EXC_CHECK	bc_op	src/ir/bytecode.h	220	
-BC_EXC_TAKE	bc_op	src/ir/bytecode.h	221	
-BC_ZERO	bc_op	src/ir/bytecode.h	222	
-BC_SCOPE_ENTER	bc_op	src/ir/bytecode.h	223	
-BC_SCOPE_EXIT	bc_op	src/ir/bytecode.h	224	
-BC_SCOPE_TRACK	bc_op	src/ir/bytecode.h	225	
-BC_SELECT_BEGIN	bc_op	src/ir/bytecode.h	226	
-BC_SELECT_ARM	bc_op	src/ir/bytecode.h	227	
-BC_SELECT_RUN	bc_op	src/ir/bytecode.h	228	
-BC_PUSH_FN	bc_op	src/ir/bytecode.h	229	
-BC_CALL_INDIRECT	bc_op	src/ir/bytecode.h	230	
-BC_MAKE_CLOSURE	bc_op	src/ir/bytecode.h	231	
-BC_CALL_FN	bc_op	src/ir/bytecode.h	232	
-BC_SLOT_REF	bc_op	src/ir/bytecode.h	233	operand: element type, imm: 1 for &mut
-BC_FIELD_REF	bc_op	src/ir/bytecode.h	234	operand: struct type, imm: field << 32 | (1 for &mut)
-BC_SLOT_RESERVE	bc_op	src/ir/bytecode.h	235	operand: element type
-BC_BOX_FREE	bc_op	src/ir/bytecode.h	236	operand: recursive struct/enum type
-BC_BOX_NONNULL	bc_op	src/ir/bytecode.h	237	operand: recursive struct/enum type -> bool
-BC_STR_RETAIN	bc_op	src/ir/bytecode.h	238	stack: (str) -> (str), retain heap str if owned
-BC_STR_RELEASE	bc_op	src/ir/bytecode.h	239	stack: (str) -> (), release heap str if owned
-BC_OP_COUNT	bc_op	src/ir/bytecode.h	240	
+BC_ENUM_PAYLOAD_REF	bc_op	src/ir/bytecode.h	134	operand: local slot holding the enum, imm: variant | field << 32
+BC_MAKE_REF	bc_op	src/ir/bytecode.h	135	
+BC_DEREF_LOAD	bc_op	src/ir/bytecode.h	136	
+BC_DEREF_STORE	bc_op	src/ir/bytecode.h	137	
+BC_CAST	bc_op	src/ir/bytecode.h	138	
+BC_FIELD_SET_LOCAL	bc_op	src/ir/bytecode.h	139	
+BC_FIELD_SET_REF	bc_op	src/ir/bytecode.h	140	
+BC_SPAWN	bc_op	src/ir/bytecode.h	141	
+BC_CONTRACT_CHECK	bc_op	src/ir/bytecode.h	142	
+BC_EQ_STR	bc_op	src/ir/bytecode.h	143	
+BC_NE_STR	bc_op	src/ir/bytecode.h	144	
+BC_ARRAY_NEW	bc_op	src/ir/bytecode.h	145	
+BC_ARRAY_GET	bc_op	src/ir/bytecode.h	146	
+BC_ARRAY_SET_LOCAL	bc_op	src/ir/bytecode.h	147	
+BC_SLOT_LOAD	bc_op	src/ir/bytecode.h	148	
+BC_SLOT_STORE	bc_op	src/ir/bytecode.h	149	
+BC_ARRAY_GET_NC	bc_op	src/ir/bytecode.h	150	
+BC_ARRAY_SET_LOCAL_NC	bc_op	src/ir/bytecode.h	151	
+BC_SLOT_GET_OPT	bc_op	src/ir/bytecode.h	152	
+BC_SLOT_TRY_PUSH	bc_op	src/ir/bytecode.h	153	
+BC_AND_I32	bc_op	src/ir/bytecode.h	154	
+BC_AND_I64	bc_op	src/ir/bytecode.h	155	
+BC_AND_U32	bc_op	src/ir/bytecode.h	156	
+BC_AND_U64	bc_op	src/ir/bytecode.h	157	
+BC_OR_I32	bc_op	src/ir/bytecode.h	158	
+BC_OR_I64	bc_op	src/ir/bytecode.h	159	
+BC_OR_U32	bc_op	src/ir/bytecode.h	160	
+BC_OR_U64	bc_op	src/ir/bytecode.h	161	
+BC_XOR_I32	bc_op	src/ir/bytecode.h	162	
+BC_XOR_I64	bc_op	src/ir/bytecode.h	163	
+BC_XOR_U32	bc_op	src/ir/bytecode.h	164	
+BC_XOR_U64	bc_op	src/ir/bytecode.h	165	
+BC_SHL_I32	bc_op	src/ir/bytecode.h	166	
+BC_SHL_I64	bc_op	src/ir/bytecode.h	167	
+BC_SHL_U32	bc_op	src/ir/bytecode.h	168	
+BC_SHL_U64	bc_op	src/ir/bytecode.h	169	
+BC_SHR_I32	bc_op	src/ir/bytecode.h	170	
+BC_SHR_I64	bc_op	src/ir/bytecode.h	171	
+BC_SHR_U32	bc_op	src/ir/bytecode.h	172	
+BC_SHR_U64	bc_op	src/ir/bytecode.h	173	
+BC_BITNOT_I32	bc_op	src/ir/bytecode.h	174	
+BC_BITNOT_I64	bc_op	src/ir/bytecode.h	175	
+BC_BITNOT_U32	bc_op	src/ir/bytecode.h	176	
+BC_BITNOT_U64	bc_op	src/ir/bytecode.h	177	
+BC_PUSH_F32	bc_op	src/ir/bytecode.h	178	
+BC_PUSH_F64	bc_op	src/ir/bytecode.h	179	
+BC_NEG_F32	bc_op	src/ir/bytecode.h	180	
+BC_NEG_F64	bc_op	src/ir/bytecode.h	181	
+BC_ADD_F32	bc_op	src/ir/bytecode.h	182	
+BC_SUB_F32	bc_op	src/ir/bytecode.h	183	
+BC_MUL_F32	bc_op	src/ir/bytecode.h	184	
+BC_DIV_F32	bc_op	src/ir/bytecode.h	185	
+BC_ADD_F64	bc_op	src/ir/bytecode.h	186	
+BC_SUB_F64	bc_op	src/ir/bytecode.h	187	
+BC_MUL_F64	bc_op	src/ir/bytecode.h	188	
+BC_DIV_F64	bc_op	src/ir/bytecode.h	189	
+BC_EQ_F32	bc_op	src/ir/bytecode.h	190	
+BC_NE_F32	bc_op	src/ir/bytecode.h	191	
+BC_LT_F32	bc_op	src/ir/bytecode.h	192	
+BC_LE_F32	bc_op	src/ir/bytecode.h	193	
+BC_GT_F32	bc_op	src/ir/bytecode.h	194	
+BC_GE_F32	bc_op	src/ir/bytecode.h	195	
+BC_EQ_F64	bc_op	src/ir/bytecode.h	196	
+BC_NE_F64	bc_op	src/ir/bytecode.h	197	
+BC_LT_F64	bc_op	src/ir/bytecode.h	198	
+BC_LE_F64	bc_op	src/ir/bytecode.h	199	
+BC_GT_F64	bc_op	src/ir/bytecode.h	200	
+BC_GE_F64	bc_op	src/ir/bytecode.h	201	
+BC_STR_GET	bc_op	src/ir/bytecode.h	202	
+BC_LT_STR	bc_op	src/ir/bytecode.h	203	
+BC_LE_STR	bc_op	src/ir/bytecode.h	204	
+BC_GT_STR	bc_op	src/ir/bytecode.h	205	
+BC_GE_STR	bc_op	src/ir/bytecode.h	206	
+BC_STR_FROM	bc_op	src/ir/bytecode.h	207	
+BC_GLOBAL_LOAD	bc_op	src/ir/bytecode.h	208	
+BC_GLOBAL_STORE	bc_op	src/ir/bytecode.h	209	
+BC_MAKE_GLOBAL_REF	bc_op	src/ir/bytecode.h	210	
+BC_MAKE_SLICE	bc_op	src/ir/bytecode.h	211	
+BC_SLICE_NEW	bc_op	src/ir/bytecode.h	212	
+BC_SLICE_GET	bc_op	src/ir/bytecode.h	213	
+BC_SLICE_SET	bc_op	src/ir/bytecode.h	214	
+BC_SLICE_RANGE	bc_op	src/ir/bytecode.h	215	
+BC_SLICE_LEN	bc_op	src/ir/bytecode.h	216	
+BC_PTR_NULL	bc_op	src/ir/bytecode.h	217	
+BC_PTR_ADD	bc_op	src/ir/bytecode.h	218	
+BC_PTR_SUB	bc_op	src/ir/bytecode.h	219	
+BC_THROW	bc_op	src/ir/bytecode.h	220	
+BC_EXC_CHECK	bc_op	src/ir/bytecode.h	221	
+BC_EXC_TAKE	bc_op	src/ir/bytecode.h	222	
+BC_ZERO	bc_op	src/ir/bytecode.h	223	
+BC_SCOPE_ENTER	bc_op	src/ir/bytecode.h	224	
+BC_SCOPE_EXIT	bc_op	src/ir/bytecode.h	225	
+BC_SCOPE_TRACK	bc_op	src/ir/bytecode.h	226	
+BC_SELECT_BEGIN	bc_op	src/ir/bytecode.h	227	
+BC_SELECT_ARM	bc_op	src/ir/bytecode.h	228	
+BC_SELECT_RUN	bc_op	src/ir/bytecode.h	229	
+BC_PUSH_FN	bc_op	src/ir/bytecode.h	230	
+BC_CALL_INDIRECT	bc_op	src/ir/bytecode.h	231	
+BC_MAKE_CLOSURE	bc_op	src/ir/bytecode.h	232	
+BC_CALL_FN	bc_op	src/ir/bytecode.h	233	
+BC_SLOT_REF	bc_op	src/ir/bytecode.h	234	operand: element type, imm: 1 for &mut
+BC_FIELD_REF	bc_op	src/ir/bytecode.h	235	operand: struct type, imm: field << 32 | (1 for &mut)
+BC_SLOT_RESERVE	bc_op	src/ir/bytecode.h	236	operand: element type
+BC_BOX_FREE	bc_op	src/ir/bytecode.h	237	operand: recursive struct/enum type
+BC_BOX_NONNULL	bc_op	src/ir/bytecode.h	238	operand: recursive struct/enum type -> bool
+BC_STR_RETAIN	bc_op	src/ir/bytecode.h	239	stack: (str) -> (str), retain heap str if owned
+BC_STR_RELEASE	bc_op	src/ir/bytecode.h	240	stack: (str) -> (), release heap str if owned
+BC_VEC_SLICE	bc_op	src/ir/bytecode.h	241	operand: slice type, imm: 1=has lo, 2=has hi;
+BC_PUSH_I8	bc_op	src/ir/bytecode.h	243	imm: low 8 bits of the i8 value (0..255)
+BC_PUSH_U8	bc_op	src/ir/bytecode.h	244	imm: u8 value (0..255)
+BC_CHK_SHIFT8	bc_op	src/ir/bytecode.h	245	stack: (i32 count) -> (i32 count); trap R0002 unless 0..7
+BC_I8_MOD	bc_op	src/ir/bytecode.h	246	stack: (i32 a, i32 b) -> (i32 a % b); i8 range traps
+BC_SLICE_REF	bc_op	src/ir/bytecode.h	247	operand: slice type, imm: 1 for &mut;
+BC_ARRAY_REF	bc_op	src/ir/bytecode.h	249	operand: array type, imm: 1 for &mut;
+BC_SLOT_LOAD_LEN	bc_op	src/ir/bytecode.h	251	operand: element type; (buf, i64 index, i64 len) -> T
+BC_SLOT_REF_LEN	bc_op	src/ir/bytecode.h	252	operand: element type, imm: 1 for &mut;
+BC_SLOT_REPLACE_LEN	bc_op	src/ir/bytecode.h	254	operand: element type;
+BC_SLOT_LOAD_LEN_NC	bc_op	src/ir/bytecode.h	256	proof-elided slot_load_len: len bound proven
+BC_SLOT_REF_LEN_NC	bc_op	src/ir/bytecode.h	257	proof-elided slot_ref_len: len bound proven
+BC_SLOT_REPLACE_LEN_NC	bc_op	src/ir/bytecode.h	258	proof-elided slot_replace_len
+BC_OP_COUNT	bc_op	src/ir/bytecode.h	259	
 N_NOP	nir_op	src/codegen/nir.h	42	deleted
 N_COPY	nir_op	src/codegen/nir.h	43	alias of a; only while SSA is being constructed
 N_PHI	nir_op	src/codegen/nir.h	44	args[aux + i] flows in from the block's predecessor i
@@ -214,116 +228,119 @@ N_UMOD	nir_op	src/codegen/nir.h	76
 N_SEXT	nir_op	src/codegen/nir.h	77	I32 -> I64
 N_ZEXT	nir_op	src/codegen/nir.h	78	I32 -> I64
 N_ZEXT8	nir_op	src/codegen/nir.h	79	low byte of an integer with unknown upper bits -> I32
-N_TRUNC	nir_op	src/codegen/nir.h	80	I64 -> I32
-N_SETCC	nir_op	src/codegen/nir.h	81	cc(a, b or imm) as 0/1; size is the operand width in bytes
-N_FSETCC	nir_op	src/codegen/nir.h	82	float compare a cc b; size is the operand width
-N_FCANON	nir_op	src/codegen/nir.h	84	
-N_FCANON	nir_op	src/codegen/nir.h	84	
-N_FADD	nir_op	src/codegen/nir.h	85	
-N_FSUB	nir_op	src/codegen/nir.h	86	
-N_FMUL	nir_op	src/codegen/nir.h	87	
-N_FDIV	nir_op	src/codegen/nir.h	88	
-N_FNEG	nir_op	src/codegen/nir.h	89	
-N_FCANON	nir_op	src/codegen/nir.h	90	
-N_FEXT	nir_op	src/codegen/nir.h	91	F32 -> F64
-N_FTRUNC	nir_op	src/codegen/nir.h	92	F64 -> F32
-N_ITOF	nir_op	src/codegen/nir.h	93	I64 (signed) -> ty
-N_UTOF	nir_op	src/codegen/nir.h	94	U64 -> ty
-N_FTOI	nir_op	src/codegen/nir.h	95	F64 -> saturated integer; aux is the TypeKind
-N_BITCAST	nir_op	src/codegen/nir.h	96	same-size move between register files
-N_LOAD	nir_op	src/codegen/nir.h	98	
-N_STORE	nir_op	src/codegen/nir.h	99	value c, or the sign-extended constant aux when c is 0
-N_MEMCPY	nir_op	src/codegen/nir.h	100	to a+imm.lo from b+imm.hi, aux bytes, no overlap
-N_MEMZERO	nir_op	src/codegen/nir.h	101	a+imm, aux bytes
-N_TLSLOAD	nir_op	src/codegen/nir.h	102	thread-local symbol aux
-N_TLSSTORE	nir_op	src/codegen/nir.h	103	
-N_TLSADDR	nir_op	src/codegen/nir.h	104	
-N_ALOAD	nir_op	src/codegen/nir.h	105	sequentially consistent load/store of [a+imm]
-N_ASTORE	nir_op	src/codegen/nir.h	106	value c
-N_AADD	nir_op	src/codegen/nir.h	107	fetch-add of c to [a+imm]
-N_ACAS	nir_op	src/codegen/nir.h	108	compare [a+imm] with b, store c; result is the old value
-N_CHK	nir_op	src/codegen/nir.h	110	trap aux (NIR_TRAP_*) when cc(a, b or imm); size as N_SETCC
-N_CHKDIVO	nir_op	src/codegen/nir.h	111	trap R0002 when a is the minimum and b is -1
-N_CALL	nir_op	src/codegen/nir.h	113	
-N_FLEAVE	nir_op	src/codegen/nir.h	115	
-N_FENTER	nir_op	src/codegen/nir.h	118	open an activation: aux name sym, imm length
-N_SETLOC	nir_op	src/codegen/nir.h	119	record aux:imm as line:col of activation a
-N_FLEAVE	nir_op	src/codegen/nir.h	120	close activation a
-N_JMP	nir_op	src/codegen/nir.h	122	
-N_BR	nir_op	src/codegen/nir.h	123	to succ[0] when cc(a, b or imm), else succ[1]
-N_FBR	nir_op	src/codegen/nir.h	124	float compare
-N_RET	nir_op	src/codegen/nir.h	125	args[aux ..] pairs of value, location; imm is the count
-N_TRAP	nir_op	src/codegen/nir.h	126	aux: RtTrap
-N_OP_COUNT	nir_op	src/codegen/nir.h	127	
+N_SEXT8	nir_op	src/codegen/nir.h	80	low byte sign-extended to I32
+N_TRUNC	nir_op	src/codegen/nir.h	81	I64 -> I32
+N_SETCC	nir_op	src/codegen/nir.h	82	cc(a, b or imm) as 0/1; size is the operand width in bytes
+N_FSETCC	nir_op	src/codegen/nir.h	83	float compare a cc b; size is the operand width
+N_FCANON	nir_op	src/codegen/nir.h	85	
+N_FCANON	nir_op	src/codegen/nir.h	85	
+N_FADD	nir_op	src/codegen/nir.h	86	
+N_FSUB	nir_op	src/codegen/nir.h	87	
+N_FMUL	nir_op	src/codegen/nir.h	88	
+N_FDIV	nir_op	src/codegen/nir.h	89	
+N_FNEG	nir_op	src/codegen/nir.h	90	
+N_FCANON	nir_op	src/codegen/nir.h	91	
+N_FEXT	nir_op	src/codegen/nir.h	92	F32 -> F64
+N_FTRUNC	nir_op	src/codegen/nir.h	93	F64 -> F32
+N_ITOF	nir_op	src/codegen/nir.h	94	I64 (signed) -> ty
+N_UTOF	nir_op	src/codegen/nir.h	95	U64 -> ty
+N_FTOI	nir_op	src/codegen/nir.h	96	F64 -> saturated integer; aux is the TypeKind
+N_BITCAST	nir_op	src/codegen/nir.h	97	same-size move between register files
+N_LOAD	nir_op	src/codegen/nir.h	99	
+N_STORE	nir_op	src/codegen/nir.h	100	value c, or the sign-extended constant aux when c is 0
+N_MEMCPY	nir_op	src/codegen/nir.h	101	to a+imm.lo from b+imm.hi, aux bytes, no overlap
+N_MEMZERO	nir_op	src/codegen/nir.h	102	a+imm, aux bytes
+N_TLSLOAD	nir_op	src/codegen/nir.h	103	thread-local symbol aux
+N_TLSSTORE	nir_op	src/codegen/nir.h	104	
+N_TLSADDR	nir_op	src/codegen/nir.h	105	
+N_ALOAD	nir_op	src/codegen/nir.h	106	sequentially consistent load/store of [a+imm]
+N_ASTORE	nir_op	src/codegen/nir.h	107	value c
+N_AADD	nir_op	src/codegen/nir.h	108	fetch-add of c to [a+imm]
+N_ACAS	nir_op	src/codegen/nir.h	109	compare [a+imm] with b, store c; result is the old value
+N_CHK	nir_op	src/codegen/nir.h	111	trap aux (NIR_TRAP_*) when cc(a, b or imm); size as N_SETCC
+N_CHKDIVO	nir_op	src/codegen/nir.h	112	trap R0002 when a is the minimum and b is -1
+N_CALL	nir_op	src/codegen/nir.h	114	
+N_FLEAVE	nir_op	src/codegen/nir.h	116	
+N_FENTER	nir_op	src/codegen/nir.h	119	open an activation: aux name sym, imm length
+N_SETLOC	nir_op	src/codegen/nir.h	120	record aux:imm as line:col of activation a
+N_FLEAVE	nir_op	src/codegen/nir.h	121	close activation a
+N_JMP	nir_op	src/codegen/nir.h	123	
+N_BR	nir_op	src/codegen/nir.h	124	to succ[0] when cc(a, b or imm), else succ[1]
+N_FBR	nir_op	src/codegen/nir.h	125	float compare
+N_RET	nir_op	src/codegen/nir.h	126	args[aux ..] pairs of value, location; imm is the count
+N_TRAP	nir_op	src/codegen/nir.h	127	aux: RtTrap
+N_OP_COUNT	nir_op	src/codegen/nir.h	128	
 TY_VOID	type_kind	src/ast/ast.h	17	
 TY_BOOL	type_kind	src/ast/ast.h	18	
-TY_I32	type_kind	src/ast/ast.h	19	
-TY_I64	type_kind	src/ast/ast.h	20	
-TY_U32	type_kind	src/ast/ast.h	21	
-TY_U64	type_kind	src/ast/ast.h	22	
-TY_F32	type_kind	src/ast/ast.h	23	
-TY_F64	type_kind	src/ast/ast.h	24	
-TY_STR	type_kind	src/ast/ast.h	25	
-TY_CHAN	type_kind	src/ast/ast.h	26	
-TY_MUTEX	type_kind	src/ast/ast.h	27	
-TY_ATOMIC	type_kind	src/ast/ast.h	28	
-TY_THREAD	type_kind	src/ast/ast.h	29	
-TY_BUF	type_kind	src/ast/ast.h	30	
-TY_STRUCT	type_kind	src/ast/ast.h	31	
-TY_ENUM	type_kind	src/ast/ast.h	32	
-TY_ARRAY	type_kind	src/ast/ast.h	33	
-TY_REF_SHARED	type_kind	src/ast/ast.h	34	
-TY_REF_MUT	type_kind	src/ast/ast.h	35	
-TY_SLICE_SHARED	type_kind	src/ast/ast.h	36	
-TY_SLICE_MUT	type_kind	src/ast/ast.h	37	
-TY_PTR	type_kind	src/ast/ast.h	38	
-TY_PTR_MUT	type_kind	src/ast/ast.h	39	
-TY_CTOR	type_kind	src/ast/ast.h	40	
-TY_FN_PTR	type_kind	src/ast/ast.h	41	
-TY_FN	type_kind	src/ast/ast.h	42	
-EX_INT	expr_kind	src/ast/ast.h	218	
-EX_FLOAT	expr_kind	src/ast/ast.h	219	
-EX_BOOL	expr_kind	src/ast/ast.h	220	
-EX_STR	expr_kind	src/ast/ast.h	221	
-EX_VAR	expr_kind	src/ast/ast.h	222	
-EX_CALL	expr_kind	src/ast/ast.h	223	
-EX_UNARY	expr_kind	src/ast/ast.h	224	
-EX_CHAIN	expr_kind	src/ast/ast.h	225	
-EX_GROUP	expr_kind	src/ast/ast.h	226	
-EX_FIELD	expr_kind	src/ast/ast.h	227	
-EX_BORROW	expr_kind	src/ast/ast.h	228	
-EX_CAST	expr_kind	src/ast/ast.h	229	
-EX_STRUCT_LIT	expr_kind	src/ast/ast.h	230	
-EX_VARIANT	expr_kind	src/ast/ast.h	231	
-EX_SPAWN	expr_kind	src/ast/ast.h	232	
-EX_INDEX	expr_kind	src/ast/ast.h	233	
-EX_ARRAY_LIT	expr_kind	src/ast/ast.h	234	
-EX_TRY	expr_kind	src/ast/ast.h	235	
-EX_MATCH	expr_kind	src/ast/ast.h	236	
-EX_METHOD_CALL	expr_kind	src/ast/ast.h	237	
-EX_INTERP	expr_kind	src/ast/ast.h	238	
-EX_SLICE	expr_kind	src/ast/ast.h	239	
-EX_LAMBDA	expr_kind	src/ast/ast.h	240	
-ST_BLOCK	stmt_kind	src/ast/ast.h	464	
-ST_LOCAL	stmt_kind	src/ast/ast.h	465	
-ST_IF	stmt_kind	src/ast/ast.h	466	
-ST_WHILE	stmt_kind	src/ast/ast.h	467	
-ST_RETURN	stmt_kind	src/ast/ast.h	468	
-ST_BREAK	stmt_kind	src/ast/ast.h	469	
-ST_CONTINUE	stmt_kind	src/ast/ast.h	470	
-ST_ASSIGN	stmt_kind	src/ast/ast.h	471	
-ST_EXPR	stmt_kind	src/ast/ast.h	472	
-ST_EMPTY	stmt_kind	src/ast/ast.h	473	
-ST_MATCH	stmt_kind	src/ast/ast.h	474	
-ST_FOR	stmt_kind	src/ast/ast.h	475	
-ST_UNCHECKED	stmt_kind	src/ast/ast.h	476	
-ST_CONST	stmt_kind	src/ast/ast.h	477	
-ST_LOOP	stmt_kind	src/ast/ast.h	478	
-ST_DO_WHILE	stmt_kind	src/ast/ast.h	479	
-ST_DEFER	stmt_kind	src/ast/ast.h	480	
-ST_LABEL	stmt_kind	src/ast/ast.h	481	
-ST_GOTO	stmt_kind	src/ast/ast.h	482	
-ST_THROW	stmt_kind	src/ast/ast.h	483	
-ST_TRY	stmt_kind	src/ast/ast.h	484	
-ST_SCOPE	stmt_kind	src/ast/ast.h	485	
-ST_SELECT	stmt_kind	src/ast/ast.h	486	
+TY_I8	type_kind	src/ast/ast.h	19	
+TY_I32	type_kind	src/ast/ast.h	20	
+TY_I64	type_kind	src/ast/ast.h	21	
+TY_U8	type_kind	src/ast/ast.h	22	
+TY_U32	type_kind	src/ast/ast.h	23	
+TY_U64	type_kind	src/ast/ast.h	24	
+TY_F32	type_kind	src/ast/ast.h	25	
+TY_F64	type_kind	src/ast/ast.h	26	
+TY_STR	type_kind	src/ast/ast.h	27	
+TY_CHAN	type_kind	src/ast/ast.h	28	
+TY_MUTEX	type_kind	src/ast/ast.h	29	
+TY_ATOMIC	type_kind	src/ast/ast.h	30	
+TY_THREAD	type_kind	src/ast/ast.h	31	
+TY_BUF	type_kind	src/ast/ast.h	32	
+TY_STRUCT	type_kind	src/ast/ast.h	33	
+TY_ENUM	type_kind	src/ast/ast.h	34	
+TY_ARRAY	type_kind	src/ast/ast.h	35	
+TY_REF_SHARED	type_kind	src/ast/ast.h	36	
+TY_REF_MUT	type_kind	src/ast/ast.h	37	
+TY_SLICE_SHARED	type_kind	src/ast/ast.h	38	
+TY_SLICE_MUT	type_kind	src/ast/ast.h	39	
+TY_PTR	type_kind	src/ast/ast.h	40	
+TY_PTR_MUT	type_kind	src/ast/ast.h	41	
+TY_CTOR	type_kind	src/ast/ast.h	42	
+TY_FN_PTR	type_kind	src/ast/ast.h	43	
+TY_FN	type_kind	src/ast/ast.h	44	
+EX_INT	expr_kind	src/ast/ast.h	234	
+EX_FLOAT	expr_kind	src/ast/ast.h	235	
+EX_BOOL	expr_kind	src/ast/ast.h	236	
+EX_STR	expr_kind	src/ast/ast.h	237	
+EX_VAR	expr_kind	src/ast/ast.h	238	
+EX_CALL	expr_kind	src/ast/ast.h	239	
+EX_UNARY	expr_kind	src/ast/ast.h	240	
+EX_CHAIN	expr_kind	src/ast/ast.h	241	
+EX_GROUP	expr_kind	src/ast/ast.h	242	
+EX_FIELD	expr_kind	src/ast/ast.h	243	
+EX_BORROW	expr_kind	src/ast/ast.h	244	
+EX_CAST	expr_kind	src/ast/ast.h	245	
+EX_STRUCT_LIT	expr_kind	src/ast/ast.h	246	
+EX_VARIANT	expr_kind	src/ast/ast.h	247	
+EX_SPAWN	expr_kind	src/ast/ast.h	248	
+EX_INDEX	expr_kind	src/ast/ast.h	249	
+EX_ARRAY_LIT	expr_kind	src/ast/ast.h	250	
+EX_TRY	expr_kind	src/ast/ast.h	251	
+EX_MATCH	expr_kind	src/ast/ast.h	252	
+EX_METHOD_CALL	expr_kind	src/ast/ast.h	253	
+EX_INTERP	expr_kind	src/ast/ast.h	254	
+EX_SLICE	expr_kind	src/ast/ast.h	255	
+EX_LAMBDA	expr_kind	src/ast/ast.h	256	
+ST_BLOCK	stmt_kind	src/ast/ast.h	495	
+ST_LOCAL	stmt_kind	src/ast/ast.h	496	
+ST_IF	stmt_kind	src/ast/ast.h	497	
+ST_WHILE	stmt_kind	src/ast/ast.h	498	
+ST_RETURN	stmt_kind	src/ast/ast.h	499	
+ST_BREAK	stmt_kind	src/ast/ast.h	500	
+ST_CONTINUE	stmt_kind	src/ast/ast.h	501	
+ST_ASSIGN	stmt_kind	src/ast/ast.h	502	
+ST_EXPR	stmt_kind	src/ast/ast.h	503	
+ST_EMPTY	stmt_kind	src/ast/ast.h	504	
+ST_MATCH	stmt_kind	src/ast/ast.h	505	
+ST_FOR	stmt_kind	src/ast/ast.h	506	
+ST_UNCHECKED	stmt_kind	src/ast/ast.h	507	
+ST_CONST	stmt_kind	src/ast/ast.h	508	
+ST_LOOP	stmt_kind	src/ast/ast.h	509	
+ST_DO_WHILE	stmt_kind	src/ast/ast.h	510	
+ST_DEFER	stmt_kind	src/ast/ast.h	511	
+ST_LABEL	stmt_kind	src/ast/ast.h	512	
+ST_GOTO	stmt_kind	src/ast/ast.h	513	
+ST_THROW	stmt_kind	src/ast/ast.h	514	
+ST_TRY	stmt_kind	src/ast/ast.h	515	
+ST_SCOPE	stmt_kind	src/ast/ast.h	516	
+ST_SELECT	stmt_kind	src/ast/ast.h	517	

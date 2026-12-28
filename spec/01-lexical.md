@@ -102,11 +102,11 @@ digit      = "0".."9" ;
 * `_` alone is a valid identifier; in match pattern position a bare `_` is the wildcard pattern (§03.9).
 * A non-ASCII byte outside a string literal or comment is `E0101`.
 
-The following **51 keywords** are reserved and MUST NOT be used as identifiers:
+The following **53 keywords** are reserved and MUST NOT be used as identifiers:
 
 | Keywords |
 |---|
-| `void` `bool` `i32` `i64` `u32` `u64` `f32` `f64` `str` `chan` `mutex` `atomic` |
+| `void` `bool` `i8` `i32` `i64` `u8` `u32` `u64` `f32` `f64` `str` `chan` `mutex` `atomic` |
 | `true` `false` |
 | `if` `else` `while` `for` `loop` `do` `defer` `goto` `return` `break` `continue` |
 | `struct` `enum` `match` `mut` `as` `fn` |
@@ -120,8 +120,8 @@ The following **51 keywords** are reserved and MUST NOT be used as identifiers:
 
 Notes:
 
-* `void`, `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `str`, `chan`,
-  `mutex`, and `atomic` are lexed as **built-in type keywords** (they are the
+* `void`, `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`, `f32`, `f64`,
+  `str`, `chan`, `mutex`, and `atomic` are lexed as **built-in type keywords** (they are the
   `builtin_type` production). They cannot appear as variable, parameter, or
   function identifiers. `chan` (Copy handle of `i64` messages), `mutex`, and
   `atomic` are the M2 concurrency handle types (§03.13, §10).
@@ -191,7 +191,7 @@ Notes:
   field identifier names in positions other than type and declaration names
   where keywords are not involved, although using them as a type name refers
   to the predeclared type.
-* The sixty-three builtin function names listed in §03.2 are ordinary
+* The eighty-six builtin function names listed in §03.2 are ordinary
   identifiers, not keywords. They are predeclared function names (§06.6).
   `Option` and `Result` are generic enums provided in source form by the
   auto-imported `prelude` module (§14.2, §18.1).
@@ -203,24 +203,32 @@ Notes:
 ## §01.6 Integer literals
 
 ```ebnf
-int_literal = digit , { [ "_" ] , digit } ;
+int_literal = decimal_literal | hex_literal ;
+decimal_literal = digit , { [ "_" ] , digit } ;
+hex_literal = "0" , ( "x" | "X" ) , hex_digit ,
+              { [ "_" ] , hex_digit } ;
 digit       = "0".."9" ;
+hex_digit   = digit | "a".."f" | "A".."F" ;
 ```
 
-* Integer literals are **decimal only**. There are no hexadecimal (`0x`),
-  octal (`0o` or leading-zero), binary (`0b`), or character literals. Leading
-  zeros are decimal zeros: `007` has value 7. Decimal scalars containing a
-  fractional part or exponent are floating-point literals (§01.11), not
-  integer literals.
-* An underscore `_` MAY separate two digits; `_` is not permitted before the
-  first digit, after the last digit, or doubled. The regex is exactly
-  `[0-9](_?[0-9])*`. Because tokenization is maximal-munch, malformed forms
-  such as `1_` or `1__2` do not produce an integer-literal lexical error: they
-  lex as `1` followed by an identifier (`_`, `__2`), which is then rejected by
-  the parser with the applicable `E02xx` diagnostic. In particular `1_000`
-  has value 1000, and `0x10` lexes as `0` followed by identifier `x10`.
-* The mathematical value is the base-10 value of the digit sequence ignoring
-  underscores. It MUST be an integer in the range
+* Integer literals are **decimal or hexadecimal**. There are no octal,
+  binary, or character literals. Leading zeros are decimal zeros: `007` has
+  value 7. Decimal scalars containing a fractional part or exponent are
+  floating-point literals (§01.11), not integer literals. Hexadecimal
+  literals begin `0x` or `0X` followed by one or more hexadecimal digits and
+  have the corresponding base-16 value (`0x10` = 16, `0xFF` = 255).
+* An underscore `_` MAY separate two digits (decimal or hexadecimal); `_` is
+  not permitted before the first digit, after the last digit, or doubled.
+  The regex is exactly `[0-9](_?[0-9])*` for decimal and
+  `0[xX][0-9A-Fa-f](_?[0-9A-Fa-f])*` for hexadecimal. Because tokenization
+  is maximal-munch, malformed forms such as `1_` or `1__2` do not produce an
+  integer-literal lexical error: they lex as `1` followed by an identifier
+  (`_`, `__2`), which is then rejected by the parser with the applicable
+  `E02xx` diagnostic. An invalid `0x` prefix without a hexadecimal digit
+  lexes as `0` followed by an identifier.
+* The mathematical value is the value of the digit sequence in its base
+  (10 for decimal, 16 for hexadecimal), ignoring underscores. It MUST be an
+  integer in the range
   **0 .. 18,446,744,073,709,551,615** (`2^64 - 1`). Any larger value is
   `E0106` at the first digit of the literal. The lexer MUST detect overflow
   without relying on wrapping host arithmetic, and MUST handle leading zeros
@@ -231,26 +239,48 @@ digit       = "0".."9" ;
   integer literal folds into a negated literal before range checking
   (§03.3, §04.5), so `-9223372036854775808` is a valid `i64` literal while
   `9223372036854775808` is not a valid `i64` literal.
-* Examples: `0`, `42`, `1_000_000`, `007` (= 7), `18446744073709551615`
-  (valid lexically; only fits `u64`).
+* Examples: `0`, `42`, `1_000_000`, `007` (= 7), `0x10` (= 16), `0xFF`
+  (= 255), `18446744073709551615` (valid lexically; only fits `u64`).
 
 ## §01.7 String literals
 
 ```ebnf
-string_literal = '"' , { string_char | escape } , '"' ;
+string_literal = '"' , { string_char | escape } , '"'
+               | '"""' , { multiline_char | escape } , '"""'
+               | raw_string
+               | interpolated_string ;
 escape         = "\\" , ( "n" | "t" | "r" | "\\" | '"' | "0" ) ;
 ```
 
-* A string literal begins and ends with `"` (`0x22`). Single quotes are not
-  string delimiters (`'` is `E0101`). There is no raw-string form or
-  multi-line string form. String interpolation uses the distinct interpolated
-  string literal `$"..."` defined in §01.12; ordinary `"..."` literals never
-  interpolate and `{`/`}` are ordinary characters in them.
-* Inside a string literal, an unescaped `"` closes the literal. An unescaped
-  LF or CR ends the literal as **unterminated** (`E0102` at the opening quote).
-  An unescaped control byte `0x00`–`0x1F` or `0x7F` (including raw tab) is
-  `E0101` at that byte. Bytes `>= 0x80` are permitted only as part of valid
-  UTF-8 scalar values; invalid UTF-8 is `E0101` at the first invalid byte.
+Three string literal forms decode to the same `str` value:
+
+* **Ordinary `"..."`.** Begins and ends with `"` (`0x22`). Single quotes are
+  not string delimiters (`'` is `E0101`). An unescaped `"` closes the literal.
+  An unescaped LF or CR ends the literal as **unterminated** (`E0102` at the
+  opening quote). An unescaped control byte `0x00`–`0x1F` or `0x7F` (including
+  raw tab) is `E0101` at that byte. Bytes `>= 0x80` are permitted only as part
+  of valid UTF-8 scalar values; invalid UTF-8 is `E0101` at the first invalid
+  byte. Ordinary literals never interpolate and `{`/`}` are ordinary
+  characters in them.
+* **Multi-line `"""..."""`.** Begins with three `"` bytes and ends at the
+  next unescaped `"""`. Escapes are the same as in ordinary literals. A
+  single `"` or a pair `""` is ordinary content; only three consecutive
+  unescaped quotes close the literal. Raw tab, LF, and CR bytes are ordinary
+  content (they are stored verbatim in the decoded value); unescaped NUL and
+  all other control bytes `0x00`–`0x1F` and `0x7F` are `E0101`, and non-ASCII
+  bytes must form valid UTF-8. A backslash followed by LF/CR or a bad escape
+  is `E0104` at the backslash; EOF before the closing `"""` is `E0102` at the
+  opening first `"`.
+* **Raw strings `r"..."` / `r#..."#`.** Written as `r`, zero or more `#`
+  bytes (`hashes`), then `"`. Content is verbatim: backslash is an ordinary
+  byte and no escapes exist (`r"\n"` decodes to backslash plus `n`). The
+  literal closes at the next `"` followed by exactly the same number of `#`
+  bytes (so `r"a"b"` ends after `a`; `r#"a"b"#` contains `"`). Raw tab, LF,
+  and CR are ordinary content; NUL and other control bytes `0x00`–`0x1F` and
+  `0x7F` are `E0101`, and non-ASCII bytes must form valid UTF-8. EOF before
+  the closing delimiter is `E0102` at the opening `r`. A raw string prefix is
+  recognized when `r` is followed by zero or more `#` and then `"`; otherwise
+  `r` is an ordinary identifier (so `r` and `rx` are still valid names).
 * The only escape sequences are:
 
   | Escape | Decoded byte(s) |
@@ -261,26 +291,32 @@ escape         = "\\" , ( "n" | "t" | "r" | "\\" | '"' | "0" ) ;
   | `\\` | `0x5C` (backslash) |
   | `\"` | `0x22` (double quote) |
   | `\0` | `0x00` (NUL) |
+  | `\xNN` | byte with the value of the two hexadecimal digits `NN` |
 
   Any other character after `\` is `E0104` at the column of the backslash.
-  If `\` is followed by EOF, LF, or CR, the literal is unterminated: `E0102`
-  at the opening quote. A trailing `\` at end of file is `E0102`, not `E0104`.
+  A `\x` not followed by two hexadecimal digits is `E0104` at the backslash.
+  In an ordinary literal, if `\` is followed by EOF, LF, or CR, the literal
+  is unterminated: `E0102` at the opening quote. A trailing `\` at end of
+  file is `E0102`, not `E0104`; in a multi-line literal a trailing `\` or a
+  backslash before LF/CR is `E0104` at the backslash.
 * The decoded value of a string literal is the byte sequence obtained by
   replacing each escape with its decoded byte and copying every other UTF-8
-  scalar as its UTF-8 bytes. It is length-delimited and MAY contain embedded
-  `0x00` bytes (via `\0`). No implicit terminating NUL is part of the value.
-* The decoded byte length MUST be at most **65,535 bytes**. A longer literal is
-  `E0107` at the opening quote.
-* If EOF occurs before the closing `"` (and no earlier raw line terminator or
-  invalid byte occurred), the literal is unterminated: `E0102` at the opening
-  quote.
+  scalar as its UTF-8 bytes (raw strings copy their content bytes verbatim).
+  It is length-delimited and MAY contain embedded `0x00` bytes (via `\0` in
+  an escaped form). No implicit terminating NUL is part of the value.
+* The decoded byte length MUST be at most **65,535 bytes** for every string
+  form. A longer literal is `E0107` at the opening quote (`"` or `r`).
+* If EOF occurs before the closing delimiter (and no earlier invalid byte
+  occurred), the literal is unterminated: `E0102` at the opening quote (`"` or
+  `r`).
 * Type: `str` (§03.2). String literals are immutable values. String
   operations include the builtins `str_len`, `str_byte`, `str_slice`,
   `str_concat`, and `str_eq` (§04.18), byte indexing `s[i]`, and bytewise
   lexicographic ordering `< <= > >=` on `str` (§03.17, §04.18).
 
 Examples of valid literals: `""`, `"hello"`, `"a\nb\tc"`, `"\\\""`, `"h\0i"`,
-`"héllo"` (decoded length 6 bytes for `héllo`).
+`"héllo"` (decoded length 6 bytes for `héllo`), `"""line one
+line two"""`, `r"raw \n"`, `r#"contains "quotes""#`, and `r##"has "# inside"##`.
 
 ## §01.8 Punctuation and operators
 
@@ -389,20 +425,21 @@ semantic (`E0353`), not a lexical error.
 
 | Code | Name | Condition | Position |
 |---|---|---|---|
-| `E0101` | invalid character | byte/sequence not valid in context; raw NUL; unknown punctuation such as standalone `$`, `#`, backtick, or `'`; non-ASCII outside string/comment; raw control in string; invalid UTF-8; single `}` in interpolated literal text (use `}}`); invalid byte in a format specifier (outside 0x21..0x7E or one of `"` `\` `{` `}`) | the offending byte |
-| `E0102` | unterminated string literal | EOF, raw LF/CR, or backslash+line-end/EOF before closing `"`, including an interpolated literal or placeholder left unclosed | opening `"` |
+| `E0101` | invalid character | byte/sequence not valid in context; raw NUL; unknown punctuation such as standalone `$`, `#`, backtick, or `'`; non-ASCII outside string/comment; raw control in string (other than tab/LF/CR allowed in multi-line and raw strings); invalid UTF-8; single `}` in interpolated literal text (use `}}`); invalid byte in a format specifier (outside 0x21..0x7E or one of `"` `\` `{` `}`) | the offending byte |
+| `E0102` | unterminated string literal | EOF, raw LF/CR in an ordinary literal, or backslash+line-end/EOF before closing `"`; unclosed `"""`, raw delimiter, or interpolated literal/placeholder | opening `"` (or opening `r` for a raw string) |
 | `E0103` | unterminated block comment | EOF before `*/` | opening `/` of `/*` |
 | `E0104` | invalid escape sequence | `\` in an ordinary or interpolated literal followed by a byte other than `n t r \ " 0` | the `\` |
 | `E0105` | identifier too long | identifier length > 255 bytes | first byte |
 | `E0106` | integer literal out of range | decimal value > 2^64-1 | first digit |
-| `E0107` | string literal too long | decoded length > 65,535 bytes (for `$"..."`, total of all decoded literal chunks) | opening `"` |
+| `E0107` | string literal too long | decoded length > 65,535 bytes for any string form (for `$"..."`, total of all decoded literal chunks) | opening `"` (or opening `r` for a raw string) |
 
 M2 added `extern`, `spawn`, `chan`, `mutex`, and `atomic`; M3 added
 `requires`, `ensures`, `invariant`, and `decreases`; M4 adds `for` and
 `import` and the `[`/`]` punctuation tokens; the float feature adds the
-`f32`/`f64` type keywords and the `TK_FLOAT` literal token (§01.11). No lexical
-error codes were added after M0; all new reserved words and tokens are listed
-in §01.5/§01.8.
+`f32`/`f64` type keywords and the `TK_FLOAT` literal token (§01.11); the
+8-bit integer update adds `i8`/`u8` type keywords (53 keywords total). No
+lexical error codes were added after M0; all new reserved words and tokens
+are listed in §01.5/§01.8.
 
 ## §01.11 Floating-point literals
 
@@ -478,8 +515,8 @@ still `E0101`; no keyword or identifier character is added.
   expression (§02.4), parsed recursively at expression nesting depth + 1.
   The expression's tokens are ordinary expression tokens: nested `{ ... }`
   braces (struct literals, match expressions) are balanced by the lexer, and
-  ordinary string literals and further interpolated string literals may
-  appear inside. Whitespace and comments inside a placeholder obey ordinary
+  ordinary, multi-line, raw string literals and further interpolated string
+  literals may appear inside. Whitespace and comments inside a placeholder obey ordinary
   lexical rules (§01.3–§01.4), so a placeholder expression MAY contain LF/CR
   and comments; raw LF/CR in literal text outside a placeholder remains
   `E0102`. An empty placeholder `{}` reports `E0203` at its `}`. A malformed

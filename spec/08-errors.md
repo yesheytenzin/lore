@@ -16,7 +16,8 @@ order:
    it and stop with exit 1.
 4. **Sema:** type declaration pass, signature pass, main check, body pass
    (`E03xx`/`E04xx`, §03.7). On the first semantic error, emit it and stop with
-   exit 1.
+   exit 1. Main check requires `main` for `aegir run`/`verify`; `check`,
+   `build`, `lint`, and LSP accept an accepted mainless library module (§06.5).
 5. **Lower/encode/verify** to the typed module with its type table and
    bytecode version 9 (internal errors `E0000`); for native builds, optimize
    (verified before/after passes) and emit C or direct x86-64/ARM64 machine code
@@ -26,7 +27,10 @@ order:
    the default C/LLVM tiers invoke a host C compiler and link `librt`;
    `--backend=native` emits ELF64 machine code in-process and links with the
    system `ld` (never a C compiler); a compiler/linker/toolchain failure
-   prints `aegir: error: ...` and exits 1. Runtime traps are `R####` (§08.2).
+   prints `aegir: error: ...` and exits 1. A mainless library `aegir build`
+   instead stops after producing the requested relocatable object/`--emit`
+   artifact with no link step or executable entry point (§06.5, §12.1).
+   Runtime traps are `R####` (§08.2).
 7. **`aegir verify`** stops after sema, extracts and discharges contract proof
    obligations (`spec/contracts.md` §13), writes `build/verify/` reports, and
    exits 0/1 (or 2 on usage/report-write errors).
@@ -71,7 +75,7 @@ The first line's message text is exact:
 | `R0007` | `postcondition failed` | an `ensures` clause evaluated false before return |
 | `R0008` | `loop invariant failed` | a `while`/`for` `invariant` clause evaluated false at entry or after an iteration |
 | `R0009` | `decreases violation` | a `while`/`for` `decreases` measure was negative or did not strictly decrease |
-| `R0010` | `array index out of bounds` | array/slice/slot index or slice range out of bounds, or negative `buf_reserve` capacity |
+| `R0010` | `array index out of bounds` | array/slice/Vec-slice index or range out of bounds, or negative `buf_reserve` capacity |
 | `R0011` | `string index out of bounds` | string index/byte/slice offset or count out of bounds |
 | `R0012` | `assertion failed` | `assert` or a stdlib test expectation evaluated false |
 | `R0013` | `allocation failed` | allocation/size/formatting failure (strings, interpolation, buffers, slices, collections) |
@@ -179,7 +183,7 @@ bad.agr:2:9: error[E0304]: type mismatch in initializer
 
 | Exit code | Meaning |
 |---|---|
-| `0` | `aegir check`: no diagnostics. `aegir run`: program returned from `main` with low 8 bits equal to 0. `aegir version` / `aegir --help`: success. |
+| `0` | `aegir check`: no diagnostics. `aegir build`: artifact installed (including a mainless library object). `aegir run`: program returned from `main` with low 8 bits equal to 0. `aegir version` / `aegir --help`: success. |
 | `1` | Compile-time diagnostic (`E01xx`/`E02xx`/`E03xx`/`E04xx`) from `aegir check`/`aegir run`/`aegir build`/`aegir verify`, internal compiler error `E0000`, native C compiler/link failure (`aegir: error: ...`), or an `aegir verify` failed/unknown/unjustified-waiver result. Nothing was executed. |
 | `2` | CLI usage/environment error: unknown command or option, wrong number of operands, missing/extra argument, file extension not `.agr`, file cannot be opened/read, invalid `--timeout`, or inability to create/read verify report directories. Printed as `aegir: error: <message>` plus a usage line to stderr; no source diagnostic and no code. |
 | `101` | Runtime trap (`R####`) from `aegir run`. |
@@ -191,7 +195,8 @@ Stream rules:
   diagnostic block (§08.3) goes to stderr; stdout remains empty.
 * `aegir build` behaves like `aegir check` for diagnostics; on success it prints
   nothing (unless `--emit=c|ir|header|proof|cfg` writes the generated C/IR/header/
-  certificate/CFG-SSA dump to stdout) and exits 0 on successful native installation.
+  certificate/CFG-SSA dump to stdout) and exits 0 on successful native installation
+  (or on writing a mainless library object/`--emit` artifact, §06.5).
 * `aegir run` compiles first; on compile failure the diagnostic goes to stderr
   (`stdout` empty) and exit is 1. On success only program output goes to stdout
   (from print builtins); a runtime trap prints its `runtime error[R####]` line
@@ -258,7 +263,7 @@ For a well-typed M1 program that stays within the documented limits:
 
 | Invocation result | `aegir check` | `aegir run` / `aegir build` |
 |---|---|---|
-| success | 0 (stdout empty) | `main & 0xFF` (stdout = program output) |
+| success | 0 (stdout empty) | `aegir run`: `main & 0xFF` (stdout = program output); `aegir build`: 0 (artifact written; no output unless `--emit`/`--json`) |
 | lexical/syntax/semantic error | 1 (diagnostic to stderr) | 1 (diagnostic to stderr, no execution) |
 | internal compiler error | 1 (`aegir: internal error[E0000]: ...`) | 1 (same) |
 | runtime trap | n/a (no execution) | 101 (trap line to stderr) |

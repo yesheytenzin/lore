@@ -129,6 +129,18 @@ staged under the stable basename `gen.o` before linking so fresh and cached
 native executables are byte-identical. `--link` may be repeated up to 16
 times.
 
+When the entry module is an accepted mainless library (§06.5), `main_index` is
+`UINT32_MAX` (`4294967295`) and `aegir build` skips executable linking and
+installs a relocatable library object: C emission replaces the `main` entry
+wrapper with a library-root block that references every defined function (so
+strict `-Wall -Wextra -Werror` compilation succeeds), LLVM IR emission omits
+the `main` wrapper, and the direct native backends keep every defined function
+live while omitting the `main` symbol. All `--emit` views (`c`, `ir`, `header`,
+`proof`, `proof-lean`, `cfg`, `llvm`, `obj`, `asm`) also work without `main`;
+mainless library builds bypass the executable/object cache and never install
+a runnable executable. `aegir run` (VM or `--release`) still requires `main`
+and reports `E0315` otherwise.
+
 `aegir run <file.agr>` executes the verified bytecode on the dev VM;
 `aegir run --release <file.agr>` builds through the native pipeline into a
 temporary directory (default C backend; optional `--backend=c|llvm|native`
@@ -160,7 +172,8 @@ function pointer value) and `call_indirect` (operand = callback TypeId, imm
 `ag_str` (16/8) and `ag_slice` (16/8); pointer/ref values are 8-byte machine
 pointers and `TY_FN_PTR` values are 8-byte machine function pointers. The 36-byte header is magic `AGRM`
 (4 bytes), then u32 `version`, `nstrings`, `nfuncs`, `main_index`, `ntypes`,
-`nglobals`, `init_index`, `fini_index` (`UINT32_MAX` when absent); the v7
+`nglobals`, `init_index`, `fini_index` (`UINT32_MAX` when absent; `main_index` is
+`UINT32_MAX` for a mainless library module); the v7
 builtin type table (`f32`/`f64` ids, float opcodes, and `print_f32`/`print_f64`
 builtin ids) is retained. Sections are encoded in order: strings, types,
 globals, funcs. Each global record is 16 bytes: `type` u32 (storage TypeId:
@@ -168,7 +181,7 @@ scalar/str/handle/array/struct/enum/reference), `flags` u32
 (`BC_GLOBAL_ATOMIC` bit 0, `BC_GLOBAL_STATIC` bit 1, `BC_GLOBAL_DROP` bit 2,
 `BC_GLOBAL_TLS` bit 3 for `@thread_local` static integer/bool scalar storage),
 and `init` u64 (canonical initializer bits only for static bool/integer
-globals: bool 0/1; i32/u32 low 32 two's-complement bits; i64/u64 64 bits; zero
+globals: bool 0/1; i8/u8 low 8 two's-complement bits; i32/u32 low 32 two's-complement bits; i64/u64 64 bits; zero
 otherwise). Each instruction record is 24 bytes: `op` u8, 3 zero padding
 bytes, `operand` u32, `imm` u64, `line` u32, `col` u32 (the source line and
 byte column for trap/debug reports; 0 means unknown). Function records carry name (`name_len` u32 <= 255 followed by
@@ -181,25 +194,27 @@ builtin type table contains 14 entries:
 |---|---|---|
 | 0 | `void` | 0/1 |
 | 1 | `bool` | 1/1 |
-| 2 | `i32` | 4/4 |
-| 3 | `i64` | 8/8 |
-| 4 | `u32` | 4/4 |
-| 5 | `u64` | 8/8 |
-| 6 | `f32` | 4/4 |
-| 7 | `f64` | 8/8 |
-| 8 | `str` | 16/8 (`ptr` 8 + `len` u32 + 4 pad) |
-| 9 | `chan` | 8/8 |
-| 10 | `mutex` | 8/8 |
-| 11 | `atomic` | 8/8 |
-| 12 | `Thread` | 8/8 |
-| 13 | `buf` | 8/8 |
+| 2 | `i8` | 1/1 |
+| 3 | `i32` | 4/4 |
+| 4 | `i64` | 8/8 |
+| 5 | `u8` | 1/1 |
+| 6 | `u32` | 4/4 |
+| 7 | `u64` | 8/8 |
+| 8 | `f32` | 4/4 |
+| 9 | `f64` | 8/8 |
+| 10 | `str` | 16/8 (`ptr` 8 + `len` u32 + 4 pad) |
+| 11 | `chan` | 8/8 |
+| 12 | `mutex` | 8/8 |
+| 13 | `atomic` | 8/8 |
+| 14 | `Thread` | 8/8 |
+| 15 | `buf` | 8/8 |
 
-User struct/enum/array/reference types follow at IDs >= 14. Each type record
+User struct/enum/array/reference types follow at IDs >= 16. Each type record
 encodes `kind` (u32), `base` (u32), `array_len` (u32), `nfields` (u32), and
 `nvariants` (u32) followed by the kind-specific field/variant types. Generic
 handle instances use the existing `TY_CHAN`/`TY_MUTEX`/`TY_ATOMIC` kinds with
 `base` equal to the payload TypeId: builtin IDs 9/11 are the canonical
-`chan[i64]`/`atomic[i64]` and builtin ID 10 with `base = 0` is payload-less
+`chan[i64]`/`atomic[i64]` and builtin ID 12 with `base = 0` is payload-less
 `mutex`; `mutex[T]` and non-`i64` `chan[T]`/`atomic[T]` instances are interned
 as type records with nonzero `base`, and the decoder/verifier require a
 nonzero in-range payload base for those handle kinds (scalars have `base = 0`,
@@ -216,7 +231,7 @@ reference storage (cell-stored references point to their target local slot;
 the lexical checks are compile-time only, matching VM/reference/native
 execution). Bitwise and shift
 instructions append typed opcodes `and_*`/`or_*`/`xor_*`/`shl_*`/`shr_*` and
-unary `bitnot_*` for `i32`/`i64`/`u32`/`u64`; `shl_*`/`shr_*` trap `R0002`
+unary `bitnot_*` for `i32`/`i64`/`u32`/`u64` (8-bit values use widened 32-bit ops plus cast/narrow and the appended `push_i8`/`push_u8`/`chk_shift8`/`i8_mod` helpers); `shl_*`/`shr_*` trap `R0002`
 for an out-of-range count and are never check-elided. Float opcodes are
 appended after the integer bitwise/bitnot group: `push_f32`/`push_f64` (imm
 holds the raw IEEE bit pattern; `push_f32` imm is zero-extended 32-bit),
@@ -230,7 +245,7 @@ then `str`, pushes `i32`; traps `R0011` out of range), and `lt_str`/`le_str`/
 ordering); `eq_str`/`ne_str` retain string equality. These string opcodes never
 trap except `str_get` bounds and are never check-elided. String interpolation
 adds the appended opcode `str_from` (operand = source builtin TypeId `str`,
-`bool`, `i32`, `i64`, `u32`, `u64`, `f32`, or `f64`; imm = packed
+`bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`, `f32`, or `f64`; imm = packed
 `FormatSpec` bits or 0 for the canonical default; pops that value and pushes
 `str` formatted according to §04.22 into one fresh exact-length buffer,
 trapping `R0013` on allocation failure). The packed format-spec fields are
@@ -253,9 +268,21 @@ pops `i64` index and `buf`, pushes a reference to the slot, trapping like
 `slot_load`), `field_ref` (operand = struct TypeId, imm = field index << 32 |
 1 for `&mut`; pops a reference to the struct and pushes a reference to the
 field) and `slot_reserve` (operand = element TypeId; pops `i64` count and
-`buf`). `slot_load`/`slot_store` accept any slot type, and `buf_free` with
+`buf`). Reference matches (§05.12) append `enum_payload_ref` (operand = local
+slot holding the enum value, imm = variant | field index << 32; pushes a
+shared `&P` to that payload of the slot's enum value, trapping `R0000` when
+the slot does not hold that variant) so a non-Copy payload binding reads the
+payload where it lives without any bytecode version change. `slot_load`/`slot_store` accept any slot type, and `buf_free` with
 imm = 1 releases the handle too. A `buf_free[T](b, lo, hi)` is lowered to a
-loop of `slot_load` and destructor calls, or to nothing.
+loop of `slot_load` and destructor calls, or to nothing. Length-aware slot
+operations append `slot_load_len` (operand = element type; pops `buf`, `i64`
+index, `i64` len; pushes a copying `T` read, retaining Copy-`str` state),
+`slot_ref_len` (same but imm = 1 for `&mut`; pushes a reference), and
+`slot_replace_len` (pops `buf`, index, len, `T` value; stores and pushes the
+old `T`). Their proof-elided forms `slot_load_len_nc`/`slot_ref_len_nc`/
+`slot_replace_len_nc` omit the length comparison only when the analyzer proved
+`0 <= index < len`; generated code still checks the NULL handle and stdlib
+`Vec` maintains `len <= capacity`.
 M5/M6 declarations append `global_load` (operand = global index, imm = 0;
 pushes the global's declared storage type), `global_store` (operand = global
 index, imm = 0; pops the declared type), and v9 `make_global_ref` (operand =
@@ -321,8 +348,8 @@ while the verifier rejects invalid packed order codes or handle/payload kinds
 for `old(param)` entry snapshots, `result`, and loop `decreases` previous/temp
 values; hidden slots never appear in source syntax. The verifier validates:
 
-* 14 builtin type definitions and well-formed struct/enum/reference/array
-* 14 builtin type definitions and well-formed struct/enum/reference/array
+* 16 builtin type definitions and well-formed struct/enum/reference/array
+* 16 builtin type definitions and well-formed struct/enum/reference/array
   types (references permitted as struct field/enum payload/array element
   types and valid reference bases; `Thread`/void still rejected in
   aggregates), including uninhabited recursive aggregate cycle rejection
@@ -368,7 +395,7 @@ view consumed by the optimizer and `--emit=cfg`:
   canonicalized to one branch edge. Natural loops are computed from
   reachable dominator backedges, grouped by header, with sorted latches and
   predecessor-closed sorted body blocks.
-* **SSA:** scalar Copy locals (`bool`, `i32`, `i64`, `u32`, `u64`, `f32`,
+* **SSA:** scalar Copy locals (`bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`, `f32`,
   `f64`, `str`) that never have `make_ref` taken are versioned; entry
   versions cover parameters/initial slots, dominance-frontier phi nodes carry
   one incoming version per reachable predecessor in predecessor order,
@@ -498,11 +525,20 @@ function, and no artifact is emitted.
        dividends with positive divisors (for example bounded modulo loops)
        while keeping negative signed division/remainder conservative;
      * `array_get`/`array_set_local` whose index interval proves
-       `0 <= i < array_len` (`BC_PROOF_BOUNDS`).
+       `0 <= i < array_len` (`BC_PROOF_BOUNDS`);
+     * `slot_load_len`/`slot_ref_len`/`slot_replace_len` whose index local is
+       nonnegative and a path-sensitive relation fact (from an in-function
+       guard such as `if (i >= len)`, intersected at CFG joins with slot-version
+       invalidation) proves `i < len` (`BC_PROOF_BOUNDS`). Each analysis state
+       carries at most 8 relation facts between non-escaped integer locals, and
+       only single-predecessor targets replace stale facts so loop bodies
+       re-establish them after widening.
 
      Only these proven sites are rewritten: checked arithmetic/division uses
-     the `BC_OPF_NOCHECK` operand flag (`BC_OPF_NOCHECK = 1`), and proven array
-     accesses become `BC_ARRAY_GET_NC`/`BC_ARRAY_SET_LOCAL_NC`. The verifier
+     the `BC_OPF_NOCHECK` operand flag (`BC_OPF_NOCHECK = 1`), proven array
+     accesses become `BC_ARRAY_GET_NC`/`BC_ARRAY_SET_LOCAL_NC`, and proven
+     length-bounded slot accesses become `BC_SLOT_LOAD_LEN_NC`/
+     `BC_SLOT_REF_LEN_NC`/`BC_SLOT_REPLACE_LEN_NC`. The verifier
      does not trust these encodings: if a function contains any flagged or
      `*_NC` instruction, `bc_verify` re-runs `bc_analyze_checks` and rejects
      the module unless the matching proof bit is present at that instruction
@@ -530,19 +566,25 @@ function, and no artifact is emitted.
    module order and counts describe the final verified module.
 
 Contracts remain runtime-checked in all engines; proof-backed elision above
-does not remove `BC_CONTRACT_CHECK`. Functions whose code contains any
-exception or closure/indirect-call opcodes (`throw`/`exc_check`/`exc_take`/
-`zero`, plus appended `make_closure`/`call_fn`) are conservatively excluded
-from proof-backed analysis, SSA constant propagation/dead-store elimination,
-peephole/local-copy/constant folding, dead-code removal, and small-function
-inlining; they remain verified as lowered and execute unchanged so
-pending-exception branches, cleanup ordering, and closure targets are never
-reordered or eliminated. This is a deliberate soundness slice (functions with
-no exception/closure opcodes keep full optimization). Expensive passes such as loop-invariant
+does not remove `BC_CONTRACT_CHECK`. Functions whose code contains a typed
+exception operation (`throw`/`exc_check`/`exc_take`) are conservatively
+excluded from proof-backed analysis, SSA constant propagation/dead-store
+elimination, peephole/local-copy/constant folding, dead-code removal, and
+small-function inlining; they remain verified as lowered and execute unchanged
+so pending-exception branches and cleanup ordering are never reordered or
+eliminated. Other bytecode-v9 operations that share the high opcode range
+(`slot_ref`/`field_ref`/`slot_reserve`, box/string-rc, closure
+`make_closure`/`call_fn`, scope and select delimiters) are ordinary stack or
+memory operations and remain fully optimizable and analyzable; the small
+function inliner additionally keeps functions containing scope/select
+delimiters uninlined so their lexical runtime state stays per-function. This
+is a deliberate soundness slice (functions with no exception operations keep
+full optimization). Expensive passes such as loop-invariant
 code motion, cross-function inlining beyond the small-function threshold,
 global value numbering, SSA scalar replacement of aggregates, escape/alias
 analysis, auto-vectorization, and slot-capacity elision across aggregate alias
-state remain deferred; the host C compiler performs the remaining local
+state remain deferred; dynamic `Vec.len` relation proofs cover in-function
+index/len local guards, not repeated field loads across separate expressions; the host C compiler performs the remaining local
 optimization. Backend tiering is opt-in and documented in
 `docs/internals/backend-tiering.md`: `--backend=llvm` lowers the verified
 bytecode directly to LLVM IR and compiles/links that IR with clang, `--emit=llvm`
@@ -620,7 +662,9 @@ installed/linked as `librt.a`; public ABI version `AEGIR_RT_ABI_VERSION = 7`):
   `R0006 precondition failed`, `R0007 postcondition failed`,
   `R0008 loop invariant failed`, `R0009 decreases violation`,
   `R0010 array index out of bounds`, `R0011 string index out of bounds`,
-  `R0012 assertion failed`, `R0013 allocation failed`,
+  `R0012 assertion failed` (generated C/LLVM lower `assert` to an inline trap
+  branch; the exported runtime helper remains for ABI compatibility),
+  `R0013 allocation failed`,
   `R0014 null pointer dereference`, `R0015 uncaught exception`. Generated C
   emits trap-frame tracking when `-O0` is selected or `--trap-frames` is
   passed: `rt_frame_enter(func, file)` on activation entry, `rt_set_loc(line,
@@ -657,9 +701,13 @@ installed/linked as `librt.a`; public ABI version `AEGIR_RT_ABI_VERSION = 7`):
   At `main`'s C wrapper, a still-pending exception calls
   `rt_exc_trap_uncaught()` (`R0015`, exit 101), printing the preserved frame
   lines after the exact first line (capped at 32 with `... N more frames`).
-  Native generated code enables exception backtrace frame tracking for modules
-  containing `throw` independently of `rt_set_trap_report_frames` (ordinary
-  trap frames remain gated by `-O0`/`--trap-frames`).
+  Exception backtrace frame tracking is per function in every compiled
+  backend: only functions whose bytecode can throw or propagate an exception
+  (`throw`/`exc_check`/`exc_take`) call `rt_frame_enter`/`rt_frame_leave` and
+  `rt_set_loc` (or their LLVM/native equivalents), independently of
+  `rt_set_trap_report_frames` (ordinary trap frames remain gated by
+  `-O0`/`--trap-frames`). Non-throwing functions in the same module emit no
+  frame tracking.
 * **Checked arithmetic:** generated C calls inline `rt_add_i32`, `rt_sub_i32`,
   `rt_mul_i32`, `rt_div_i32`, `rt_mod_i32`, `rt_neg_i32` and 64-bit variants,
   unsigned `rt_div_*`/`rt_mod_*`, shift helpers `rt_shl_i32`/`rt_shr_i32`
@@ -731,16 +779,20 @@ installed/linked as `librt.a`; public ABI version `AEGIR_RT_ABI_VERSION = 7`):
 * **Concurrency:** channel/mutex/atomic/thread primitives are implemented in
   the runtime and shared by native code and the VM; see §10. Thread creation
   failure traps `R0004`; mutex/channel operations use `pthread` condition
-  loops against predicates (no lost wakeups); atomics use C11 `_Atomic`
-  `uint64_t` with sequential consistency (bit-preserving signed conversion) so
-  signed overflow is defined; runtime objects are reachable from a static
-  registry until process exit (RAII release is explicit via `drop`, §07.9).
+  loops against predicates (no lost wakeups) and channel condition signals are
+  skipped when no OS thread is waiting; channel/close notifications touch the
+  global select generation/condition only while a selector is active; atomics
+  use C11 `_Atomic` `uint64_t` with sequential consistency (bit-preserving
+  signed conversion) so signed overflow is defined; the task scheduler tracks
+  idle workers and only scans timer buckets when timers are active; runtime
+  objects are reachable from a static registry until process exit (RAII
+  release is explicit via `drop`, §07.9).
 * **No `system`/`popen`/shell:** runtime and build driver never execute a
   shell; subprocesses use `fork`/`execvp` with explicit argv and timeouts are
   enforced by test harnesses.
 
 **Memory layout (LP64 target; asserted by generated C `_Static_assert`):**
-`bool` size 1/align 1; `i32`/`u32` 4/4; `i64`/`u64` 8/8; `f32` 4/4; `f64`
+`bool` size 1/align 1; `i8`/`u8` 1/1; `i32`/`u32` 4/4; `i64`/`u64` 8/8; `f32` 4/4; `f64`
 8/8 (`float`/`double` in C, IEEE-754 binary32/binary64); `str` 16/8
 (`const uint8_t *ptr` at offset 0, `uint32_t len` at offset 8, 4 bytes
 padding); `chan`/`mutex`/`atomic`/`Thread`/reference views/raw pointers
@@ -755,7 +807,7 @@ with union alignment equal to the maximum payload field alignment, payload
 offset `align_up(4, union_align)`, and total size padded to
 `max(4, union_align)`. Generated struct/enum typedefs carry `sizeof` and field
 `offsetof` assertions matching this module. Struct field and enum payload
-types are Copy scalars (`bool`/`i32`/`i64`/`u32`/`u64`/`f32`/`f64`/`str`),
+types are Copy scalars (`bool`/`i8`/`i32`/`i64`/`u8`/`u32`/`u64`/`f32`/`f64`/`str`),
 nested structs/enums, fixed arrays of those, raw pointers, or accepted
 recursive aggregate types (§03.1). **Recursive aggregates** (inhabited SCCs
 with a terminating enum base case, `E0328` otherwise) are emitted as
@@ -778,7 +830,11 @@ overflow/out-of-memory traps `R0013`. Slots are aligned for every value type.
 `slot_load[T]`/`slot_store[T]` access each slot at stride `sizeof(T)` and
 bounds-check against the buffer capacity (`R0010`), as does the address
 computed for `slot_load[&T]`; capacity greater than zero implies storage is
-allocated. All accesses to one buffer must use the same element type `T`:
+allocated. The length-bounded `slot_load_len`/`slot_ref_len`/
+`slot_replace_len` forms use the same stride, check the explicit length
+(`len <= 0` or `index >= len` traps `R0010`) and rely on the stdlib `Vec`
+invariant `0 <= len <= capacity`; the proof-elided `_nc` forms skip the length
+comparison after the verifier accepts the range proof. All accesses to one buffer must use the same element type `T`:
 the `unchecked` block that contains them promises it (§07.7). The VM traps
 `R0000` when a load observes a stored element of another type; generated code
 does not check it. `buf_free(b)` releases storage idempotently;

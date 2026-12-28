@@ -137,8 +137,10 @@ static void emit_base_type(Buf *b, const BcModule *mod, TypeId id) {
     switch (k) {
     case TY_VOID: buf_str(b, "void"); break;
     case TY_BOOL: buf_str(b, "bool"); break;
+    case TY_I8: buf_str(b, "int8_t"); break;
     case TY_I32: buf_str(b, "int32_t"); break;
     case TY_I64: buf_str(b, "int64_t"); break;
+    case TY_U8: buf_str(b, "uint8_t"); break;
     case TY_U32: buf_str(b, "uint32_t"); break;
     case TY_U64: buf_str(b, "uint64_t"); break;
     case TY_F32: buf_str(b, "float"); break;
@@ -194,8 +196,10 @@ static const char *slot_wrapper_name(const BcModule *mod, TypeId st) {
     k = (TypeKind)mod->types[st].kind;
     switch (k) {
     case TY_BOOL: return "ag_slot_bool";
+    case TY_I8: return "ag_slot_i8";
     case TY_I32: return "ag_slot_i32";
     case TY_I64: return "ag_slot_i64";
+    case TY_U8: return "ag_slot_u8";
     case TY_U32: return "ag_slot_u32";
     case TY_U64: return "ag_slot_u64";
     case TY_F32: return "ag_slot_f32";
@@ -233,7 +237,7 @@ static TypeKind bc_kind_of(const BcModule *mod, TypeId id) {
 
 static unsigned emit_atomic_width(TypeId t) {
     switch ((TypeKind)t) {
-    case TY_BOOL: return 8u;
+    case TY_BOOL: case TY_I8: case TY_U8: return 8u;
     case TY_I32: case TY_U32: return 32u;
     case TY_I64: case TY_U64: return 64u;
     default: return 0u;
@@ -306,7 +310,11 @@ static bool instr_may_trap(const BcInstr *ins) {
         (ins->operand & BC_OPF_NOCHECK) != 0) {
         return false;
     }
+    if (op == BC_CAST && (ins->imm & 1u) != 0u) {
+        return true;
+    }
     switch (op) {
+    case BC_I8_MOD: case BC_CHK_SHIFT8:
     case BC_NEG_I32: case BC_NEG_I64:
     case BC_ADD_I32: case BC_SUB_I32: case BC_MUL_I32:
     case BC_DIV_I32: case BC_MOD_I32:
@@ -325,9 +333,14 @@ static bool instr_may_trap(const BcInstr *ins) {
     case BC_ARRAY_GET: case BC_ARRAY_SET_LOCAL:
     case BC_STR_GET: case BC_STR_FROM:
     case BC_SLOT_LOAD: case BC_SLOT_STORE:
-    case BC_SLOT_REF: case BC_FIELD_REF: case BC_SLOT_RESERVE:
+    case BC_SLOT_REF: case BC_FIELD_REF: case BC_ARRAY_REF:
+    case BC_SLOT_RESERVE:
+    case BC_SLOT_LOAD_LEN: case BC_SLOT_LOAD_LEN_NC:
+    case BC_SLOT_REF_LEN: case BC_SLOT_REF_LEN_NC:
+    case BC_SLOT_REPLACE_LEN: case BC_SLOT_REPLACE_LEN_NC:
     case BC_MAKE_SLICE: case BC_SLICE_NEW: case BC_SLICE_GET:
-    case BC_SLICE_SET: case BC_SLICE_RANGE:
+    case BC_SLICE_SET: case BC_SLICE_RANGE: case BC_VEC_SLICE:
+    case BC_SLICE_REF:
     case BC_DEREF_LOAD: case BC_DEREF_STORE:
     case BC_PTR_ADD: case BC_PTR_SUB:
     case BC_THROW:
@@ -353,15 +366,14 @@ static void emit_slot_place(Buf *b, const BcModule *mod, TypeId st,
     buf_fmt(b, " *)(%s + (size_t)ag_i * %uu))", slots, (unsigned)stride);
 }
 
-static bool module_has_throw(const BcModule *mod) {
-    uint32_t fi;
+static bool function_needs_frames(const BcModule *mod, uint32_t index) {
+    const BcFunction *fn = &mod->funcs[index];
     uint32_t ci;
-    for (fi = 0; fi < mod->nfuncs; fi++) {
-        const BcFunction *fn = &mod->funcs[fi];
-        for (ci = 0; ci < fn->code_len; ci++) {
-            if ((BcOp)fn->code[ci].op == BC_THROW) {
-                return true;
-            }
+    (void)mod;
+    for (ci = 0; ci < fn->code_len; ci++) {
+        BcOp op = (BcOp)fn->code[ci].op;
+        if (op == BC_THROW || op == BC_EXC_CHECK) {
+            return true;
         }
     }
     return false;
@@ -741,8 +753,10 @@ static bool emit_c_abi_type(Buf *b, const BcModule *mod,
     switch ((TypeKind)td->kind) {
     case TY_VOID: buf_str(b, "void"); return true;
     case TY_BOOL: buf_str(b, "bool"); return true;
+    case TY_I8: buf_str(b, "int8_t"); return true;
     case TY_I32: buf_str(b, "int32_t"); return true;
     case TY_I64: buf_str(b, "int64_t"); return true;
+    case TY_U8: buf_str(b, "uint8_t"); return true;
     case TY_U32: buf_str(b, "uint32_t"); return true;
     case TY_U64: buf_str(b, "uint64_t"); return true;
     case TY_F32: buf_str(b, "float"); return true;
@@ -1435,6 +1449,7 @@ typedef struct CFn {
     const char *source_path;
     const char **err;
     bool track_frames;
+    bool fn_track_frames;
     Buf body;
     CValue *stack;
     uint32_t depth;
@@ -1490,6 +1505,7 @@ static bool cfn_init(CFn *c, const BcModule *mod, const char *source_path,
     c->mod = mod;
     c->source_path = source_path;
     c->track_frames = track_frames;
+    c->fn_track_frames = track_frames;
     c->err = err;
     c->shared_ref = (TypeId *)malloc(n * sizeof(TypeId));
     c->mut_ref = (TypeId *)malloc(n * sizeof(TypeId));
@@ -1609,8 +1625,10 @@ static const char *type_text(CFn *c, TypeId id) {
     TypeKind k = bc_kind_of(c->mod, id);
     switch (k) {
     case TY_BOOL: return "bool";
+    case TY_I8: return "int8_t";
     case TY_I32: return "int32_t";
     case TY_I64: return "int64_t";
+    case TY_U8: return "uint8_t";
     case TY_U32: return "uint32_t";
     case TY_U64: return "uint64_t";
     case TY_F32: return "float";
@@ -1632,8 +1650,10 @@ static const char *type_text(CFn *c, TypeId id) {
 static const char *type_suffix(CFn *c, TypeId id) {
     switch (bc_kind_of(c->mod, id)) {
     case TY_BOOL: return "b";
+    case TY_I8: return "i8";
     case TY_I32: return "i32";
     case TY_I64: return "i64";
+    case TY_U8: return "u8";
     case TY_U32: return "u32";
     case TY_U64: return "u64";
     case TY_F32: return "f32";
@@ -1926,6 +1946,16 @@ static void close_scope(CFn *c) {
 
 static const char *int_text(CFn *c, TypeId type, uint64_t bits) {
     switch (bc_kind_of(c->mod, type)) {
+    case TY_I8: {
+        int8_t v = (int8_t)(uint8_t)(bits & UINT64_C(0xFF));
+        if (v == INT8_MIN) {
+            return "INT8_MIN";
+        }
+        return text_fmt(c, "((int8_t)%d)", (int)v);
+    }
+    case TY_U8:
+        return text_fmt(c, "((uint8_t)%u)",
+                        (unsigned)(uint8_t)(bits & UINT64_C(0xFF)));
     case TY_I32: {
         int64_t v = bits_to_i64((uint64_t)(uint32_t)bits);
         if (v > INT32_MAX) {
@@ -1961,8 +1991,10 @@ static void push_const(CFn *c, TypeId type, const char *text) {
 static const char *zero_text(CFn *c, TypeId type) {
     switch (bc_kind_of(c->mod, type)) {
     case TY_BOOL: return "false";
+    case TY_I8: return "((int8_t)0)";
     case TY_I32: return "0";
     case TY_I64: return "INT64_C(0)";
+    case TY_U8: return "((uint8_t)0)";
     case TY_U32: return "0u";
     case TY_U64: return "UINT64_C(0)";
     case TY_F32: return "0.0f";
@@ -1982,6 +2014,10 @@ static const char *zero_text(CFn *c, TypeId type) {
 /* The bits of a scalar as uint64_t, as the atomic runtime calls take them. */
 static const char *scalar_bits(CFn *c, uint32_t at) {
     switch (bc_kind_of(c->mod, c->stack[at].type)) {
+    case TY_I8:
+        return text_fmt(c, "(uint64_t)(uint8_t)%s", operand(c, at));
+    case TY_U8:
+        return text_fmt(c, "(uint64_t)(uint8_t)%s", operand(c, at));
     case TY_I32:
         return text_fmt(c, "(uint64_t)(uint32_t)%s", operand(c, at));
     default:
@@ -2169,6 +2205,12 @@ static bool emit_builtin(CFn *c, const BcInstr *ins) {
     case BI_PRINT_NL:
         buf_str(b, "    rt_print_nl();\n");
         break;
+    case BI_PRINT_I8:
+        buf_fmt(b, "    rt_print_i32((int32_t)%s);\n", operand(c, base));
+        break;
+    case BI_PRINT_U8:
+        buf_fmt(b, "    rt_print_u32((uint32_t)%s);\n", operand(c, base));
+        break;
     case BI_CHAN_CLOSE:
         buf_fmt(b, "    rt_chan_close(%s);\n", operand(c, base));
         break;
@@ -2210,6 +2252,9 @@ static bool emit_builtin(CFn *c, const BcInstr *ins) {
     case BI_THREAD_YIELD:
         buf_str(b, "    rt_thread_yield();\n");
         break;
+    case BI_EXIT:
+        buf_fmt(b, "    rt_exit(%s);\n", operand(c, base));
+        break;
     case BI_RAW_FREE:
         buf_fmt(b, "    rt_raw_free(%s);\n", operand(c, base));
         break;
@@ -2224,7 +2269,8 @@ static bool emit_builtin(CFn *c, const BcInstr *ins) {
         buf_str(b, "    rt_thread_allocator_reset();\n");
         break;
     case BI_ASSERT:
-        buf_fmt(b, "    rt_assert(%s);\n", operand(c, base));
+        buf_fmt(b, "    if (!%s) rt_trap(RT_TRAP_R0012);\n",
+                operand(c, base));
         break;
     case BI_BUF_RESERVE:
         buf_fmt(b, "    rt_buf_reserve(%s);\n", operand_list(c, base, 2u));
@@ -2451,18 +2497,23 @@ static bool emit_builtin(CFn *c, const BcInstr *ins) {
                 (unsigned)out, (unsigned)out);
         return true;
     }
-    case BI_FS_READ_FILE: {
+    case BI_FS_READ_FILE:
+    case BI_FS_LIST_DIR: {
         const char *s = string_args(c, base);
         const char *dst = operand(c, base + 1u);
         uint32_t out = push_declared(c, base, rty);
-        buf_fmt(b, "    { const uint8_t *ag_p = NULL; uint32_t ag_n = 0; ag_t%u = rt_fs_read_file(%s, &ag_p, &ag_n); if (ag_t%u) *(ag_str *)%s = (ag_str){ ag_p, ag_n }; }\n",
-                (unsigned)out, s, (unsigned)out, dst);
+        const char *fn = (BuiltinId)ins->operand == BI_FS_LIST_DIR
+                             ? "rt_fs_list_dir" : "rt_fs_read_file";
+        buf_fmt(b, "    { const uint8_t *ag_p = NULL; uint32_t ag_n = 0; ag_t%u = %s(%s, &ag_p, &ag_n); if (ag_t%u) *(ag_str *)%s = (ag_str){ ag_p, ag_n }; }\n",
+                (unsigned)out, fn, s, (unsigned)out, dst);
         return true;
     }
     case BI_SLOT_LOAD:
     case BI_SLOT_STORE:
     case BI_SLOT_GET_OPT:
     case BI_SLOT_TRY_PUSH:
+    case BI_SLOT_LOAD_LEN:
+    case BI_SLOT_REPLACE_LEN:
         return cfn_fail(c, "slot intrinsics must be lowered to slot ops");
     case BI_COUNT:
     default:
@@ -2499,9 +2550,51 @@ static bool emit_cast(CFn *c, const BcInstr *ins) {
         }
         return true;
     }
-    if (dk != TY_I32 && dk != TY_I64 && dk != TY_U32 && dk != TY_U64 &&
+    if (dk != TY_I8 && dk != TY_I32 && dk != TY_I64 &&
+        dk != TY_U8 && dk != TY_U32 && dk != TY_U64 &&
         dk != TY_F32 && dk != TY_F64) {
         return cfn_fail(c, "invalid cast target in C emitter");
+    }
+    if (ins->imm != 0u) {
+        if ((dk != TY_I8 && dk != TY_U8) ||
+            (sk != TY_I8 && sk != TY_I32 && sk != TY_I64 &&
+             sk != TY_U8 && sk != TY_U32 && sk != TY_U64)) {
+            return cfn_fail(c, "invalid checked cast in C emitter");
+        }
+        {
+            bool src_signed = sk == TY_I8 || sk == TY_I32 || sk == TY_I64;
+            const char *cty = src_signed ? "int64_t" : "uint64_t";
+            uint32_t out = push_declared(c, at, dst);
+            uint32_t t = new_temp(c);
+            buf_fmt(&c->body, "    { %s ag_c%u = (%s)%s;\n", cty,
+                    (unsigned)t, cty, x);
+            if (dk == TY_I8) {
+                if (src_signed) {
+                    buf_fmt(&c->body,
+                            "      if (ag_c%u < -128 || ag_c%u > 127) "
+                            "rt_trap(RT_TRAP_R0002);\n",
+                            (unsigned)t, (unsigned)t);
+                } else {
+                    buf_fmt(&c->body,
+                            "      if (ag_c%u > 127u) rt_trap(RT_TRAP_R0002);\n",
+                            (unsigned)t);
+                }
+            } else {
+                if (src_signed) {
+                    buf_fmt(&c->body,
+                            "      if (ag_c%u < 0 || ag_c%u > 255) "
+                            "rt_trap(RT_TRAP_R0002);\n",
+                            (unsigned)t, (unsigned)t);
+                } else {
+                    buf_fmt(&c->body,
+                            "      if (ag_c%u > 255u) rt_trap(RT_TRAP_R0002);\n",
+                            (unsigned)t);
+                }
+            }
+            buf_fmt(&c->body, "      ag_t%u = (%s)ag_c%u; }\n",
+                    (unsigned)out, type_text(c, dst), (unsigned)t);
+        }
+        return true;
     }
     if (sk == TY_F32 || sk == TY_F64) {
         if (dk == sk) {
@@ -2517,14 +2610,15 @@ static bool emit_cast(CFn *c, const BcInstr *ins) {
         }
         return true;
     }
-    if (sk != TY_BOOL && sk != TY_I32 && sk != TY_I64 && sk != TY_U32 &&
-        sk != TY_U64) {
+    if (sk != TY_BOOL && sk != TY_I8 && sk != TY_I32 && sk != TY_I64 &&
+        sk != TY_U8 && sk != TY_U32 && sk != TY_U64) {
         return cfn_fail(c, "invalid cast source in C emitter");
     }
     if (dk == TY_F32 || dk == TY_F64) {
         push_expr(c, at, dst, 0, "rt_%s_from_%s(%s)",
                   dk == TY_F32 ? "f32" : "f64",
-                  sk == TY_I32 || sk == TY_I64 ? "i64" : "u64", x);
+                  sk == TY_I8 || sk == TY_I32 || sk == TY_I64 ? "i64" : "u64",
+                  x);
         return true;
     }
     push_expr(c, at, dst, 0, "((%s)%s)", type_text(c, dst), x);
@@ -2604,6 +2698,71 @@ static bool emit_slot_op(CFn *c, const BcInstr *ins) {
         buf_str(b, " = ag_v; }\n");
         break;
     }
+    case BC_SLOT_LOAD_LEN:
+    case BC_SLOT_LOAD_LEN_NC: {
+        const char *buf = operand(c, d - 3u);
+        const char *index = operand(c, d - 2u);
+        const char *len = operand(c, d - 1u);
+        uint32_t out = push_declared(c, d - 3u, st);
+        buf_fmt(b, "    { RtBuf *ag_b = %s;\n", buf);
+        buf_str(b, "      if (ag_b == NULL) rt_trap(RT_TRAP_R0000);\n");
+        buf_fmt(b, "      int64_t ag_i = %s;\n", index);
+        buf_fmt(b, "      int64_t ag_l = %s; (void)ag_l;\n", len);
+        if (ins->op == (uint8_t)BC_SLOT_LOAD_LEN) {
+            buf_str(b, "      if (ag_l <= 0 || (uint64_t)ag_i >= (uint64_t)ag_l) rt_trap(RT_TRAP_R0010);\n");
+        }
+        buf_str(b, "      if (ag_i < 0) __builtin_unreachable();\n");
+        buf_str(b, "      const uint8_t *restrict ag_slots = ag_b->slots;\n");
+        buf_fmt(b, "      ag_t%u = ", (unsigned)out);
+        emit_slot_place(b, c->mod, st, wrap, "ag_slots", size, true);
+        buf_str(b, "; }\n");
+        break;
+    }
+    case BC_SLOT_REF_LEN:
+    case BC_SLOT_REF_LEN_NC: {
+        const char *buf = operand(c, d - 3u);
+        const char *index = operand(c, d - 2u);
+        const char *len = operand(c, d - 1u);
+        TypeId ref_ty = (ins->imm & 1u) != 0 ? c->mut_ref[st] : c->shared_ref[st];
+        uint32_t out = push_declared(c, d - 3u, ref_ty);
+        buf_fmt(b, "    { RtBuf *ag_b = %s;\n", buf);
+        buf_str(b, "      if (ag_b == NULL) rt_trap(RT_TRAP_R0000);\n");
+        buf_fmt(b, "      int64_t ag_i = %s;\n", index);
+        buf_fmt(b, "      int64_t ag_l = %s; (void)ag_l;\n", len);
+        if (ins->op == (uint8_t)BC_SLOT_REF_LEN) {
+            buf_str(b, "      if (ag_l <= 0 || (uint64_t)ag_i >= (uint64_t)ag_l) rt_trap(RT_TRAP_R0010);\n");
+        }
+        buf_str(b, "      if (ag_i < 0) __builtin_unreachable();\n");
+        buf_fmt(b, "      ag_t%u = (void *)(ag_b->slots + (size_t)ag_i * %uu); }\n",
+                (unsigned)out, size);
+        break;
+    }
+    case BC_SLOT_REPLACE_LEN:
+    case BC_SLOT_REPLACE_LEN_NC: {
+        const char *buf = operand(c, d - 4u);
+        const char *index = operand(c, d - 3u);
+        const char *len = operand(c, d - 2u);
+        const char *value = operand(c, d - 1u);
+        uint32_t out;
+        before_memory_write(c, d - 4u);
+        out = push_declared(c, d - 4u, st);
+        buf_fmt(b, "    { %s ag_v = %s;\n", type_text(c, st), value);
+        buf_fmt(b, "      RtBuf *ag_b = %s;\n", buf);
+        buf_str(b, "      if (ag_b == NULL) rt_trap(RT_TRAP_R0000);\n");
+        buf_fmt(b, "      int64_t ag_i = %s;\n", index);
+        buf_fmt(b, "      int64_t ag_l = %s; (void)ag_l;\n", len);
+        if (ins->op == (uint8_t)BC_SLOT_REPLACE_LEN) {
+            buf_str(b, "      if (ag_l <= 0 || (uint64_t)ag_i >= (uint64_t)ag_l) rt_trap(RT_TRAP_R0010);\n");
+        }
+        buf_str(b, "      if (ag_i < 0) __builtin_unreachable();\n");
+        buf_str(b, "      uint8_t *restrict ag_slots = ag_b->slots;\n");
+        buf_fmt(b, "      ag_t%u = ", (unsigned)out);
+        emit_slot_place(b, c->mod, st, wrap, "ag_slots", size, true);
+        buf_str(b, ";\n      ");
+        emit_slot_place(b, c->mod, st, wrap, "ag_slots", size, false);
+        buf_str(b, " = ag_v; }\n");
+        break;
+    }
     case BC_SLOT_RESERVE: {
         const char *buf;
         const char *cap;
@@ -2638,6 +2797,19 @@ static bool emit_slot_op(CFn *c, const BcInstr *ins) {
                 layout_type_is_recursive(c->mod, st) ? "*" : "");
         emit_value_type(b, c->mod, st);
         buf_fmt(b, " *)%s)->f%u;\n", base, (unsigned)field);
+        break;
+    }
+    case BC_ARRAY_REF: {
+        TypeId elem = c->mod->types[st].base;
+        TypeId ref_ty = (ins->imm & 1u) != 0 ? c->mut_ref[elem]
+                                             : c->shared_ref[elem];
+        const char *ref = atom(c, d - 2u);
+        const char *idx = atom(c, d - 1u);
+        uint32_t out = push_declared(c, d - 2u, ref_ty);
+        buf_fmt(b, "    if ((uint64_t)%s >= %uu) rt_trap(RT_TRAP_R0010);\n",
+                idx, (unsigned)c->mod->types[st].array_len);
+        buf_fmt(b, "    ag_t%u = (void *)&((%s *)%s)->d[%s];\n",
+                (unsigned)out, type_text(c, st), ref, idx);
         break;
     }
     case BC_SLOT_TRY_PUSH: {
@@ -2758,6 +2930,75 @@ static bool emit_slice_op(CFn *c, const BcInstr *ins) {
         push_expr(c, d - 1u, (TypeId)TID_I64, 0, "((int64_t)%s.len)",
                   operand(c, d - 1u));
         return true;
+    case BC_SLICE_REF: {
+        TypeId ref_ty;
+        const char *sl;
+        const char *ix;
+        uint32_t out;
+        st = (TypeId)ins->operand;
+        if (d < 2u || !is_slice_kind(mod, st) || ins->imm > 1u ||
+            (ins->imm != 0 &&
+             mod->types[st].kind != (uint32_t)TY_SLICE_MUT)) {
+            return cfn_fail(c,
+                            "invalid slice element reference in C emitter");
+        }
+        elem = mod->types[st].base;
+        if (!layout_type(mod, elem, &tl)) {
+            return cfn_fail(c, "invalid slice element layout");
+        }
+        ref_ty = ins->imm != 0 ? c->mut_ref[elem] : c->shared_ref[elem];
+        if (ref_ty == TID_INVALID) {
+            return cfn_fail(c, "missing slice element reference type");
+        }
+        base = d - 2u;
+        sl = atom(c, base);
+        ix = atom(c, base + 1u);
+        out = push_declared(c, base, ref_ty);
+        buf_fmt(b, "    if ((uint64_t)%s >= %s.len || %s.ptr == NULL) rt_trap(RT_TRAP_R0010);\n",
+                ix, sl, sl);
+        buf_fmt(b, "    ag_t%u = (void *)((uint8_t *)%s.ptr + (size_t)%s * %uu);\n",
+                (unsigned)out, sl, ix, (unsigned)tl.size);
+        return true;
+    }
+    case BC_VEC_SLICE: {
+        uint32_t flags = (uint32_t)ins->imm;
+        uint32_t inputs = 2u + ((flags & 1u) != 0 ? 1u : 0u) +
+                          ((flags & 2u) != 0 ? 1u : 0u);
+        uint32_t b0 = d - inputs;
+        const char *buf;
+        const char *len;
+        const char *lo = "0";
+        const char *hi;
+        uint32_t out;
+        uint32_t ix;
+        if ((flags & ~3u) != 0 || d < inputs ||
+            !is_slice_kind(mod, (TypeId)ins->operand)) {
+            return cfn_fail(c, "invalid Vec slice in C emitter");
+        }
+        st = (TypeId)ins->operand;
+        elem = mod->types[st].base;
+        if (!layout_type(mod, elem, &tl)) {
+            return cfn_fail(c, "invalid Vec slice element layout");
+        }
+        buf = atom(c, b0);
+        len = atom(c, b0 + 1u);
+        ix = b0 + 2u;
+        if ((flags & 1u) != 0) {
+            lo = atom(c, ix++);
+        }
+        hi = (flags & 2u) != 0 ? atom(c, ix) : len;
+        out = push_declared(c, b0, st);
+        buf_fmt(b, "    { RtBuf *ag_b = %s;\n", buf);
+        buf_str(b, "      if (ag_b == NULL) rt_trap(RT_TRAP_R0000);\n");
+        buf_fmt(b, "      if (%s < 0 || %s < %s || (uint64_t)%s > (uint64_t)%s) rt_trap(RT_TRAP_R0010);\n",
+                lo, hi, lo, hi, len);
+        buf_fmt(b, "      ag_t%u.ptr = ag_b->slots == NULL ? NULL : (void *)(ag_b->slots + (size_t)%s * %uu);\n",
+                (unsigned)out, lo, (unsigned)tl.size);
+        buf_fmt(b, "      ag_t%u.len = (uint64_t)((%s) - (%s));\n",
+                (unsigned)out, hi, lo);
+        buf_str(b, "    }\n");
+        return true;
+    }
     default:
         break;
     }
@@ -3293,6 +3534,25 @@ static bool emit_instr(CFn *c, const BcInstr *ins) {
     case BC_PUSH_BOOL:
         push_const(c, (TypeId)TID_BOOL, ins->imm != 0 ? "true" : "false");
         break;
+    case BC_PUSH_I8:
+        push_const(c, (TypeId)TID_I8,
+                   int_text(c, (TypeId)TID_I8, ins->imm));
+        break;
+    case BC_PUSH_U8:
+        push_const(c, (TypeId)TID_U8,
+                   int_text(c, (TypeId)TID_U8, ins->imm));
+        break;
+    case BC_CHK_SHIFT8: {
+        const char *x = operand(c, d - 1u);
+        push_now(c, d - 1u, (TypeId)TID_I32, "rt_shift_check8(%s)", x);
+        break;
+    }
+    case BC_I8_MOD: {
+        const char *l = operand(c, d - 2u);
+        const char *r = operand(c, d - 1u);
+        push_now(c, d - 2u, (TypeId)TID_I32, "rt_i8_mod_i32(%s, %s)", l, r);
+        break;
+    }
     case BC_PUSH_STR:
         push_const(c, (TypeId)TID_STR,
                    text_fmt(c, "((ag_str){ ag_strtab_%u, UINT32_C(%u) })",
@@ -3444,10 +3704,26 @@ static bool emit_instr(CFn *c, const BcInstr *ins) {
         return emit_aggregate_op(c, ins);
     case BC_SLOT_LOAD: case BC_SLOT_STORE: case BC_SLOT_TRY_PUSH:
     case BC_SLOT_GET_OPT: case BC_SLOT_RESERVE: case BC_SLOT_REF:
-    case BC_FIELD_REF:
+    case BC_SLOT_LOAD_LEN: case BC_SLOT_LOAD_LEN_NC:
+    case BC_SLOT_REF_LEN: case BC_SLOT_REF_LEN_NC:
+    case BC_SLOT_REPLACE_LEN: case BC_SLOT_REPLACE_LEN_NC:
+    case BC_FIELD_REF: case BC_ARRAY_REF:
         return emit_slot_op(c, ins);
+    case BC_ENUM_PAYLOAD_REF: {
+        uint32_t variant = (uint32_t)(ins->imm & UINT32_MAX);
+        uint32_t field = (uint32_t)(ins->imm >> 32);
+        TypeId et = c->fn->local_types[ins->operand];
+        TypeId pt = mod->types[et].variants[variant].field_types[field];
+        c->locals[ins->operand] |= CL_USED | CL_READ | CL_ADDRESSED;
+        push_expr(c, d, c->shared_ref[pt], CV_ATOM | CV_NAMED,
+                  "((void *)&ag_l%u%su.v%u.f%u)", (unsigned)ins->operand,
+                  type_is_boxed(c, et) ? "->" : ".", (unsigned)variant,
+                  (unsigned)field);
+        break;
+    }
     case BC_MAKE_SLICE: case BC_SLICE_NEW: case BC_SLICE_LEN:
     case BC_SLICE_GET: case BC_SLICE_SET: case BC_SLICE_RANGE:
+    case BC_VEC_SLICE: case BC_SLICE_REF:
         return emit_slice_op(c, ins);
     case BC_DEREF_LOAD: case BC_DEREF_STORE:
         return emit_deref(c, ins);
@@ -3606,7 +3882,7 @@ static bool emit_instr(CFn *c, const BcInstr *ins) {
         emit_branch(c, "rt_exc_pending()", ins->operand);
         break;
     case BC_RETURN_VALUE:
-        if (c->track_frames) {
+        if (c->fn_track_frames) {
             buf_fmt(b, "    { rt_frame_leave(); return %s; }\n",
                     operand(c, d - 1u));
         } else {
@@ -3615,7 +3891,7 @@ static bool emit_instr(CFn *c, const BcInstr *ins) {
         c->depth = 0;
         break;
     case BC_RETURN_VOID:
-        if (c->track_frames) {
+        if (c->fn_track_frames) {
             buf_str(b, "    rt_frame_leave();\n");
         }
         buf_str(b, "    return;\n");
@@ -3689,7 +3965,7 @@ static bool emit_function_code(CFn *c) {
         if (c->jumps_in[pc] != 0) {
             buf_fmt(b, "L%u: ;\n", (unsigned)pc);
         }
-        if (c->track_frames && ins->line != 0u && instr_may_trap(ins)) {
+        if (c->fn_track_frames && ins->line != 0u && instr_may_trap(ins)) {
             buf_fmt(b, "    rt_set_loc(%u, %u);\n", (unsigned)ins->line,
                     (unsigned)ins->col);
         }
@@ -3723,6 +3999,7 @@ static bool emit_function(CFn *c, Buf *b, uint32_t index, bool is_static) {
     }
     c->fn = fn;
     c->an = &an;
+    c->fn_track_frames = c->track_frames || function_needs_frames(mod, index);
     c->body.len = 0;
     c->depth = 0;
     c->text_cur = NULL;
@@ -3744,7 +4021,8 @@ static bool emit_function(CFn *c, Buf *b, uint32_t index, bool is_static) {
     }
     for (j = 0; j < fn->code_len; j++) {
         const BcInstr *ins = &fn->code[j];
-        if (ins->op == (uint8_t)BC_MAKE_REF) {
+        if (ins->op == (uint8_t)BC_MAKE_REF ||
+            ins->op == (uint8_t)BC_ENUM_PAYLOAD_REF) {
             c->locals[ins->operand] |= CL_ADDRESSED;
         } else if (ins->op == (uint8_t)BC_MAKE_SLICE &&
                    ins->imm < fn->local_count) {
@@ -3771,7 +4049,7 @@ static bool emit_function(CFn *c, Buf *b, uint32_t index, bool is_static) {
         buf_fmt(b, " ag_l%u", (unsigned)j);
     }
     buf_str(b, fn->nparams == 0 ? "void) {\n" : ") {\n");
-    if (c->track_frames) {
+    if (c->fn_track_frames) {
         buf_str(b, "    rt_frame_enter(\"");
         buf_bytes(b, fn->name, fn->name_len);
         buf_str(b, "\", ");
@@ -3853,8 +4131,10 @@ static void emit_prologue(Buf *b, const BcModule *mod) {
      * aliasing lets the C compiler keep RtBuf->slots/cap cached across loops
      * instead of treating every slot access as a possible alias of them. */
     buf_str(b, "typedef struct ag_slot_bool { bool v; } ag_slot_bool;\n"
+               "typedef struct ag_slot_i8 { int8_t v; } ag_slot_i8;\n"
                "typedef struct ag_slot_i32 { int32_t v; } ag_slot_i32;\n"
                "typedef struct ag_slot_i64 { int64_t v; } ag_slot_i64;\n"
+               "typedef struct ag_slot_u8 { uint8_t v; } ag_slot_u8;\n"
                "typedef struct ag_slot_u32 { uint32_t v; } ag_slot_u32;\n"
                "typedef struct ag_slot_u64 { uint64_t v; } ag_slot_u64;\n"
                "typedef struct ag_slot_f32 { float v; } ag_slot_f32;\n"
@@ -3986,6 +4266,12 @@ static bool emit_globals(Buf *b, const BcModule *mod, const CNames *names,
             buf_str(b, " = ");
             if (gk == TY_BOOL) {
                 buf_str(b, g->init_bits != 0 ? "true" : "false");
+            } else if (gk == TY_I8) {
+                buf_fmt(b, "((int8_t)%d)",
+                        (int)(int8_t)(uint8_t)g->init_bits);
+            } else if (gk == TY_U8) {
+                buf_fmt(b, "((uint8_t)%u)",
+                        (unsigned)(uint8_t)g->init_bits);
             } else if (gk == TY_I32) {
                 int32_t v = (int32_t)(uint32_t)g->init_bits;
                 if (v == INT32_MIN) {
@@ -4353,6 +4639,28 @@ static bool emit_module_part(const BcModule *mod, const EmitCOptions *opts,
     return ok;
 }
 
+/* Keep every library function referenced so strict C compilers do not reject
+ * an object built without a main entry point as unused static code. */
+static void emit_library_roots(Buf *b, const BcModule *mod) {
+    uint32_t i;
+    buf_str(b,
+            "#if defined(__GNUC__) || defined(__clang__)\n"
+            "#define AG_LIBRARY_ROOTS_USED __attribute__((unused))\n"
+            "#else\n"
+            "#define AG_LIBRARY_ROOTS_USED\n"
+            "#endif\n");
+    buf_str(b, "static void AG_LIBRARY_ROOTS_USED ag_library_roots(void) {\n");
+    for (i = 0; i < mod->nfuncs; i++) {
+        if ((mod->funcs[i].flags & BC_FUNC_EXTERN) != 0) {
+            continue;
+        }
+        buf_str(b, "    (void)&");
+        emit_fn_name(b, &mod->funcs[i], i);
+        buf_str(b, ";\n");
+    }
+    buf_str(b, "}\n");
+}
+
 static bool emit_module_impl(const BcModule *mod, const EmitCOptions *opts,
                              Buf *b, const char **err) {
     const char *source_path =
@@ -4366,8 +4674,7 @@ static bool emit_module_impl(const BcModule *mod, const EmitCOptions *opts,
         *err = "module missing builtin type table";
         return false;
     }
-    if (!cfn_init(&c, mod, source_path, trap_frames || module_has_throw(mod),
-                  err)) {
+    if (!cfn_init(&c, mod, source_path, trap_frames, err)) {
         cfn_free(&c);
         return false;
     }
@@ -4392,7 +4699,11 @@ static bool emit_module_impl(const BcModule *mod, const EmitCOptions *opts,
     cfn_free(&c);
     ok = ok && emit_export_wrappers(b, mod, opts, err);
     if (ok) {
-        emit_entry(b, mod, trap_frames, true);
+        if (mod->main_index < mod->nfuncs) {
+            emit_entry(b, mod, trap_frames, true);
+        } else {
+            emit_library_roots(b, mod);
+        }
     }
     return ok && !b->failed;
 }

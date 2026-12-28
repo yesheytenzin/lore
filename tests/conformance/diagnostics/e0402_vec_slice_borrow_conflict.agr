@@ -1,0 +1,11 @@
+// test: a vector cannot be mutated while a slice view is live
+// expect-error: E0402
+import collections::vec;
+
+i32 main() {
+    Vec[i32] v = vec_new[i32]();
+    vec_push[i32](&mut v, 1);
+    &[i32] s = &v[..];
+    vec_push[i32](&mut v, 2);
+    return s[0];
+}

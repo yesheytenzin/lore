@@ -1,0 +1,95 @@
+// test: generic local annotations and method calls infer omitted type arguments
+// expect: 7
+// expect: pair 1 2
+// expect: inner 9
+// expect: 5
+// expect: 6
+// expect: 11
+// expect: 12
+enum Box[T] {
+    Empty,
+    Full(T),
+}
+
+struct Pair[A, B] {
+    A a;
+    B b;
+}
+
+struct Inner[T] {
+    T x;
+}
+
+struct Outer[T] {
+    Inner[T] inner;
+}
+
+trait Show {
+    i32 show(Self v);
+}
+
+impl Show for bool {
+    i32 show(bool b) { return 1; }
+}
+
+impl Show for i32 {
+    i32 show(i32 v) { return 2; }
+}
+
+trait Tag {
+    i64 tag[U: Show](Self v, U u);
+}
+
+impl Tag for i32 {
+    i64 tag[U: Show](i32 v, U u) {
+        return v as i64 + u.show() as i64;
+    }
+}
+
+struct My[T] {
+    T x;
+}
+
+impl[T] My[T] {
+    T get(Self s) {
+        return s.x;
+    }
+
+    Option[T] maybe(Self s) {
+        return Option[T]::Some(s.x);
+    }
+}
+
+i32 main() {
+    Box b = Box::Full(7);
+    match (b) {
+        Box::Full(x) => { print_i32(x); print_nl(); }
+        Box::Empty => { print_i32(0); print_nl(); }
+    }
+    Pair p = Pair { a: 1, b: 2 };
+    print_str("pair ");
+    print_i32(p.a);
+    print_str(" ");
+    print_i32(p.b);
+    print_nl();
+    Outer[i32] o = Outer { inner: Inner { x: 9 } };
+    print_str("inner ");
+    print_i32(o.inner.x);
+    print_nl();
+    My[i32] m = My[i32] { x: 5 };
+    i32 first = m.get();
+    print_i32(first);
+    print_nl();
+    My[i32] m2 = My[i32] { x: 6 };
+    Option om = m2.maybe();
+    match (om) {
+        Option::Some(v) => { print_i32(v); print_nl(); }
+        Option::None => { print_i32(0); print_nl(); }
+    }
+    i32 z = 10;
+    print_i64(z.tag(true));
+    print_nl();
+    print_i64(z.tag[i32](4));
+    print_nl();
+    return 0;
+}

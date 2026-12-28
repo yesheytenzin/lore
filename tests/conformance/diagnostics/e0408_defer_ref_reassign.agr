@@ -1,0 +1,12 @@
+// test: reassigning an observed reference aggregate after a defer is E0408
+// expect-error: E0408
+// expect-error-span: 10:9-10:10
+struct Box { &i32 r; }
+i32 main() {
+    i32 x = 1;
+    Box b = Box { r: &x };
+    defer { print_i32(*b.r); print_nl(); }
+    i32 y = 2;
+    b = Box { r: &y };
+    return 0;
+}

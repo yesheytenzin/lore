@@ -1,0 +1,24 @@
+// test: borrowed Option/Result inspection helpers
+// expect: true
+// expect: false
+// expect: false
+// expect: 7
+// expect: true
+// expect: false
+// expect: false
+// expect: 9
+i32 main() {
+    Option[i32] some = Option[i32]::Some(7);
+    Option[i32] none = Option[i32]::None;
+    print_bool(option_is_some_ref[i32](&some)); print_nl();
+    print_bool(option_is_none_ref[i32](&some)); print_nl();
+    print_bool(option_is_some_ref[i32](&none)); print_nl();
+    print_i32(option_unwrap_or_ref[i32](&some, 0)); print_nl();
+    Result[i32, i32] ok = Result[i32, i32]::Ok(9);
+    Result[i32, i32] err = Result[i32, i32]::Err(1);
+    print_bool(result_is_ok_ref[i32, i32](&ok)); print_nl();
+    print_bool(result_is_err_ref[i32, i32](&ok)); print_nl();
+    print_bool(result_is_ok_ref[i32, i32](&err)); print_nl();
+    print_i32(result_unwrap_or_ref[i32, i32](&ok, 0)); print_nl();
+    return 0;
+}

@@ -1,11 +1,11 @@
-// test: a match through a reference cannot take a payload that is not Copy
+// test: a match through a reference cannot move a non-Copy payload out
 // expect-error: E0407
-// expect-error-span: 7:12-7:13
+// expect-error-span: 8:40-8:41
 struct Res { i64 id; }
 enum Slot { Full(Res), Empty }
 i64 take(&Slot s) {
     match (*s) {
-        Slot::Full(r) => { return r.id; }
+        Slot::Full(r) => { Res moved = *r; return moved.id; }
         Slot::Empty => { return 0; }
     }
 }

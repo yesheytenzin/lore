@@ -1,0 +1,45 @@
+// test: value-returning channel receive returns Option without a dummy out local
+// expect: none
+// expect: 42
+// expect: true
+// expect: true
+// expect: 7
+// expect: 8
+// expect: true
+// expect: true
+void sender(chan c) {
+    chan_send(c, 42);
+    chan_close(c);
+}
+i32 main() {
+    chan c = chan_create(1);
+    match (chan_try_recv_opt(c)) {
+        Option::Some(_) => { print_str("some"); print_nl(); }
+        Option::None => { print_str("none"); print_nl(); }
+    }
+    Thread t = spawn sender(c);
+    match (chan_recv_opt(c)) {
+        Option::Some(v) => { print_i64(v); print_nl(); }
+        Option::None => { print_str("none"); print_nl(); }
+    }
+    print_bool(option_is_none[i64](chan_recv_opt(c)));
+    print_nl();
+    join(t);
+    print_bool(option_is_none[i64](chan_try_recv_opt(c)));
+    print_nl();
+    chan d = chan_create(3);
+    chan_send(d, 7);
+    chan_send(d, 8);
+    chan_close(d);
+    Option[i64] a = chan_try_recv_opt(d);
+    Option[i64] b = chan_recv_opt(d);
+    print_i64(option_unwrap_or[i64](a, 0));
+    print_nl();
+    print_i64(option_unwrap_or[i64](b, 0));
+    print_nl();
+    print_bool(option_is_none[i64](chan_recv_opt(d)));
+    print_nl();
+    print_bool(option_is_none[i64](chan_try_recv_opt(d)));
+    print_nl();
+    return 0;
+}

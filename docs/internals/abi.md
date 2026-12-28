@@ -56,8 +56,11 @@ Stable exported `librt` entry points include checked arithmetic helpers
 (`rt_add_i32`, `rt_div_i64`, ...), FFI ownership/string helpers (`rt_ffi_alloc`/`rt_ffi_free`/`rt_ffi_strlen`/`rt_ffi_str_copy`/`rt_ffi_str_to_cstr`, additive symbols introduced in ABI 6 and present in ABI 7), inline shift helpers
 (`rt_shl_i32`/`rt_shr_i64`, ...; out-of-range counts trap `R0002`), inline
 IEEE float helpers (`rt_add_f32`/`rt_div_f64`/`rt_neg_f32`, bit constructors,
-and total `rt_f32_to_i32`/`rt_f64_to_i32`/`rt_f32_from_f64` cast helpers;
-never trap, canonical NaN results), casts,
+and total `rt_f32_to_i32`/`rt_f64_to_i32`/`rt_f32_to_i8`/`rt_f64_to_i8`/
+`rt_f32_to_u8`/`rt_f64_to_u8`/`rt_f32_from_f64` cast helpers; never trap,
+canonical NaN results, 8-bit float casts saturate to `-128..127`/`0..255`),
+8-bit checked helpers (`rt_i8_mod_i32` for `min % -1`/zero traps and
+`rt_shift_check8` for shift counts `0..7`), casts,
 traps (`rt_trap`, `rt_trap_at`),
 trap frame/location registration (`rt_frame_enter`, `rt_frame_exit`,
 `rt_set_loc`, `rt_set_trap_report_frames`), typed exception state/frame

@@ -18,30 +18,32 @@ declarations with the same name in the type namespace collide with `E0302`).
 |---|---|---|
 | `void` | no-value return type | none; valid only as a function return type; other positions are `E0319` |
 | `bool` | boolean scalar | `true`, `false`; Copy |
+| `i8` | signed 8-bit integer | −128 .. 127; Copy |
+| `u8` | unsigned 8-bit integer | 0 .. 255; Copy |
 | `i32` | signed 32-bit integer | −2,147,483,648 .. 2,147,483,647; Copy |
 | `i64` | signed 64-bit integer | −9,223,372,036,854,775,808 .. 9,223,372,036,854,775,807; Copy |
 | `u32` | unsigned 32-bit integer | 0 .. 4,294,967,295; Copy |
 | `u64` | unsigned 64-bit integer | 0 .. 18,446,744,073,709,551,615; Copy |
 | `f32` | IEEE-754 binary32 float | finite/subnormal/±0/±infinity/NaN; round-to-nearest-even; Copy; §03.20, §04.6 |
 | `f64` | IEEE-754 binary64 float | finite/subnormal/±0/±infinity/NaN; round-to-nearest-even; Copy; §03.20, §04.6 |
-| `str` | immutable byte string | byte sequence of length 0 .. 65,535; Copy; allocates only via `str_concat`/`str_slice` |
+| `str` | immutable byte string | byte sequence of length 0 .. 2,147,483,647 (literals remain bounded by 65,535 bytes); Copy; allocates via `str_concat`/`str_slice`/interpolation |
 | `chan[T]` | channel handle | Copy Send/Share handle carrying `T` messages (§10.2, §10.6); bare `chan` is `chan[i64]` |
 | `mutex[T]` | mutex handle | Copy Send/Share OS mutex handle; bare `mutex` has no payload, `mutex[T]` guards a `T` payload (§10.3, §10.6) |
 | `atomic[T]` | atomic handle | Copy Send/Share atomic of `bool`/integer `T` (§10.3, §10.6); bare `atomic` is `atomic[i64]` |
 | `Thread` | thread join handle | predeclared type name (not a keyword); move-only, not Send, consumed by `join`/`detach` (§10.1) |
 | `buf` | runtime slot buffer handle | predeclared type name (not a keyword); Copy handle (not Send, not Share) created by `buf_new`; its slots are reachable only in `unchecked` blocks (§03.17, §07.7) |
-| `T[N]` | fixed-length array | N in 1..65,536; element type may be a Copy scalar (`bool`/integers/`f32`/`f64`/`str`) or a reference type (`&T`/`&mut T`, lexed as `&T[N]`/`&mut T[N]`); never `void`, arrays, `Thread`, or user aggregates (`E0343`); Copy for scalar/str elements, move-only for reference elements; §03.15 |
+| `T[N]` | fixed-length array | N in 1..65,536; element type may be a Copy scalar (`bool`/integers/`f32`/`f64`/`str`), a Copy handle (`chan`/`mutex`/`atomic`), or a reference type (`&T`/`&mut T`, lexed as `&T[N]`/`&mut T[N]`); never `void`, arrays, `Thread`, or user aggregates (`E0343`); Copy for scalar/str elements, move-only for reference elements; §03.15 |
 | `struct Name { ... }` | user-defined product type | fields may be Copy scalars, nested structs/enums, fixed arrays of those, references (`&T`/`&mut T`, with §07.2 lexical-origin rules; drop-managed types cannot contain references, `E0349`), and inhabited recursive aggregate types (boxed pointer-sized values, §03.1/§07.8); move-only (§07.1); generic definitions §03.16 |
 | `enum Name { ... }` | user-defined sum type | variants with zero or more payload entries of any non-void value type except `Thread`, including references (with §07.2 lexical-origin rules) and inhabited recursive aggregate types; move-only (§07.1); generic definitions §03.16 |
 | `Option[T]`, `Result[T, E]` | prelude generic enums | defined in `stdlib/prelude.agr` and auto-imported (§14.2, §18.1) |
 | `&T` | shared reference | read-only view of a local or caller target; allowed as a parameter, local, return, struct field, enum payload, array element (`&T[N]`), or generic type argument; Copy non-owning view subject to §07.2 lexical-origin rules |
 | `&mut T` | unique mutable reference | read-write view of a local or caller target; allowed in the same positions; Copy view that cannot be copied from a reference place (`E0402`) and is consumed/reborrowed under §07.2 |
-| `&[T]` | shared slice view | fat pointer `(ptr, len)` over contiguous `T` elements (`T` Copy scalar or `str`); read-only; bounds-checked indexing/slicing; allowed as parameter/local/return; Copy view, not storable in fields/payloads/generic args (§03.22) |
-| `&mut [T]` | unique mutable slice view | fat pointer `(ptr, len)` permitting element writes; same placement and borrow rules as `&[T]`; cannot be copied into a local (§03.22) |
+| `&[T]` | shared slice view | fat pointer `(ptr, len)` over contiguous `T` elements where `T` is any non-`void` storable value type without references, slices, or `Thread` (Copy scalars, `str`, handles, pointers, function values, arrays of those, structs, enums, nested collections, drop-managed types); read-only element access, Copy field reads, element references `&s[i]`, bounds-checked indexing/slicing; allowed as parameter/local/return; Copy view, not storable in fields/payloads/generic args (§03.22) |
+| `&mut [T]` | unique mutable slice view | fat pointer `(ptr, len)` permitting element/field writes and `&mut s[i]` element references (replacing values runs §07.1 destructors); same placement and borrow rules as `&[T]`; cannot be copied into a local (§03.22) |
 | `*T` | shared raw pointer | nullable Copy machine pointer to `T` (Copy scalar/`str`, or FFI structs/`void` in FFI contexts); creation/dereference/arithmetic require `unchecked`; allowed in locals/params/returns/fields/payloads; FFI-safe as `const T *` with `unchecked` (§11) |
 | `*mut T` | mutable raw pointer | nullable Copy machine pointer permitting writes through `*p = v`; same rules as `*T`; FFI-safe as `T *` with `unchecked` (§11) |
 | `fn(T1, ..., Tn) -> R` | first-class function value | Copy Send/Share callable value carrying a concrete function target and (for closures) an immutable captured Copy-value environment; parameters must be valid non-`void` value types (no reference, slice, raw pointer, or `Thread`; `fn` nests recursively), and `R` is `void` or a valid value type; defined top-level functions and lambdas produce values; called indirectly with `f(args...)`; not storable in fixed arrays (`E0343`) or usable as an FFI type (§03.22, §04.3) |
-| module `global` storage | explicitly synchronized scalar cell (§06.14) | `global NAME: Type = expr;` where `Type` is `bool`, `i32`, `i64`, `u32`, or `u64`; each access is a sequentially consistent atomic load/store; no address/borrow; flat cross-module value namespace |
+| module `global` storage | explicitly synchronized scalar cell (§06.14) | `global NAME: Type = expr;` where `Type` is `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, or `u64`; each access is a sequentially consistent atomic load/store; no address/borrow; per-module private namespace plus shared `pub` namespace (§14.1) |
 
 * All four integer types have two's-complement representation when stored and
   when passed to functions. Arithmetic semantics are defined in §04.6 (signed
@@ -112,13 +114,15 @@ declarations with the same name in the type namespace collide with `E0302`).
 
 ## §03.2 Built-in function signatures
 
-Eighty-two builtin functions are predeclared in the function namespace
+Eighty-six builtin functions are predeclared in the function namespace
 (§06.6):
 
 | Name | Parameters | Return |
 |---|---|---|
+| `print_i8` | `i8` | `void` |
 | `print_i32` | `i32` | `void` |
 | `print_i64` | `i64` | `void` |
+| `print_u8` | `u8` | `void` |
 | `print_u32` | `u32` | `void` |
 | `print_u64` | `u64` | `void` |
 | `print_f32` | `f32` | `void` |
@@ -132,6 +136,8 @@ Eighty-two builtin functions are predeclared in the function namespace
 | `chan_close` | `chan[T]` | `void` |
 | `chan_try_send` | `chan[T]`, `T` | `bool` |
 | `chan_try_recv` | `chan[T]`, `&mut T` | `bool` |
+| `chan_recv_opt` | `chan[T]` | `Option[T]` (`Some(payload)` when received; `None` when closed and empty; blocks while open and empty) |
+| `chan_try_recv_opt` | `chan[T]` | `Option[T]` (`Some(payload)` when a message is ready; `None` when empty, including closed and empty; never blocks) |
 | `chan_is_closed` | `chan[T]` | `bool` |
 | `mutex_create` | none, or explicit `[T]` with one `T` initializer | `mutex` (plain) or `mutex[T]` |
 | `mutex_lock` | `mutex` or `mutex[T]` | `void` |
@@ -191,19 +197,26 @@ Eighty-two builtin functions are predeclared in the function namespace
 | `slot_store` | `buf`, `i64`, `T` (plus explicit type argument `[T]`) | `void`; `unchecked` only |
 | `slot_get_opt` | `buf`, `i64` index, `i64` length (plus explicit `[T]`) | `Option[T]` (`None` if index is outside `0..min(length, capacity)`), T Copy; `unchecked` only |
 | `slot_try_push` | `buf`, `i64` index, `i64` cap, `T` (plus explicit `[T]`) | `i64` (`index + 1` after storing when `index < min(cap, capacity)`, else `-1`), T Copy; `unchecked` only |
+| `slot_load_len` | `buf`, `i64` index, `i64` len (plus explicit `[T]`) | copying `T` read (or `&T`/`&mut T` reference) when `0 <= index < len`; traps `R0010` otherwise; `unchecked` only |
+| `slot_replace_len` | `buf`, `i64` index, `i64` len, `T` (plus explicit `[T]`) | `T` old value after storing the replacement when `0 <= index < len`; traps `R0010` otherwise; `unchecked` only |
 | `eprint_str` | `str` | `void` |
 | `eprint_nl` | none | `void` |
 | `fs_read_file` | `str`, `&mut str` | `bool` |
 | `fs_write_file` | `str`, `str` | `bool` |
 | `fs_exists` | `str` | `bool` |
+| `fs_list_dir` | `str`, `&mut str` | `bool` (lists entries as newline-terminated names) |
 | `arg_count` | none | `i32` |
 | `arg_at` | `i32` | `str` |
+| `exit` | `i32` | `void` (flushes standard streams and terminates with the status) |
 | `slice_len` | `&[T]` or `&mut [T]` | `i64` (dynamic element count; `E0306` for non-slice) |
 
 Their observable behavior is in §04.4, §04.10, §04.18, §03.17,
 `spec/concurrency.md`, and `spec/stdlib.md`; `join`/`detach`/`await` consume
 (move) their `Thread` argument and `chan_recv`/`chan_try_recv`/`mutex_get`
 borrow their `&mut T` argument for the call (so `&mut` rules of §07.2 apply).
+`chan_recv_opt`/`chan_try_recv_opt` take only `chan[T]`, infer `T` from the
+channel, and return `Option[T]` with the received payload moved out on
+`Some` (`None` signals closure or emptiness instead of a separate bool).
 Generic handle builtins infer `T` from the handle argument (`chan[T]`,
 `mutex[T]`, `atomic[T]`); create builtins accept an optional explicit `[T]`
 type argument and reject it on other builtins (`E0342`). Builtins are functions, not values:
@@ -255,16 +268,16 @@ expression statement defaults to `f64` (§03.4).
      diagnostic `E0353` is reported at the leading `-` token.
    * If `synth(operand)` is `Untyped`, the result is `Untyped`; if it is
      `UntypedFloat`, the result is `UntypedFloat`.
-   * If `synth(operand)` is `i32` or `i64`, the result is that same type. If it
+   * If `synth(operand)` is `i8`, `i32`, or `i64`, the result is that same type. If it
      is `f32` or `f64`, the result is that same type and the operation negates
      the IEEE value (flipping the sign bit, including for `-0.0` and NaN).
-   * Otherwise (including `u32`, `u64`, `bool`, `str`, `void`) the rule fails
+   * Otherwise (including `u8`, `u32`, `u64`, `bool`, `str`, `void`) the rule fails
      at the `-` token with `E0314` (invalid operand type for operator).
 4. **Unary `!`**: `check(operand, bool, E0314)`; result `bool`.
    **Unary `~`**: if `synth(operand)` is `IntLit(n)` or `Untyped`, the result
    is `Untyped` (the width-dependent complement is applied after context type
    resolution, §04.20); if `synth(operand)` is a real integer type `T`
-   (`i32`, `i64`, `u32`, `u64`), the result is `T`; otherwise `E0314` at the
+   (`i8`, `i32`, `i64`, `u8`, `u32`, `u64`), the result is `T`; otherwise `E0314` at the
    `~` token.
 5. **Variable reference** `identifier`: resolve to the innermost visible local
    or parameter (§03.6). If not found:
@@ -423,7 +436,7 @@ The following contexts supply the expected type and the mismatch code:
 | Construct | Requirement | Diagnostic |
 |---|---|---|
 | local declaration `T x = e;` | `T` must resolve to a built-in non-`void` value type (including `f32`/`f64`), a user struct/enum, a fixed array, or a reference type; `check(e, T, E0304)`; reference initializers must be a borrow expression or shared reference place of provable origin; reference-containing aggregates track local/external origin and lexical borrows (§07.2) | `E0303` unknown type (at type), `E0327` reference in disallowed type position, `E0319` void type (at type), `E0304` initializer mismatch, `E0317`/`E0353` literal range, `E0402` copying a mutable reference, `E0408` unprovable reference initializer; duplicate name `E0302` at `x` |
-| module or block constant `const NAME: T = e;` | top-level or direct `block_item`; `T` must resolve to `bool`, `i32`, `i64`, `u32`, `u64`, or `str`; `check(e, T, E0304)`; `e` must be a constant expression (§04.21, §06.13) | `E0303` unknown type, `E0319` void, `E0327` reference, `E0352` unsupported type/non-constant/cycle/trap, `E0304` initializer mismatch, `E0317` literal range, `E0302` same-scope/module duplicate (module constants also conflict with function/builtin names) |
+| module or block constant `const NAME: T = e;` | top-level or direct `block_item`; `T` must resolve to `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`, `f32`, `f64`, or `str`; `check(e, T, E0304)`; `e` must be a constant expression (§04.21, §06.13) | `E0303` unknown type, `E0319` void, `E0327` reference, `E0352` unsupported type/non-constant/cycle/trap, `E0304` initializer mismatch, `E0317`/`E0353` literal range, `E0302` same-scope/module duplicate (module constants also conflict with function/builtin names) |
 | assignment `lvalue = e;` | lvalue must be a local, a field path rooted at a local struct or mutable reference place (including reference-typed field paths), an array element of a local array, or a dereference of a mutable-reference place; `check(e, type(lvalue), E0311)`; reference-containing RHS values follow origin/scope rules and cannot be stored through reference-typed bases (§07.2) | `E0310` undeclared target, `E0316` function name target, `E0311` mismatch, `E0317` literal range, `E0403` assignment to borrowed value, `E0404` mutation through shared reference, `E0406` assignment to reference binding, `E0408` reference escape through reference, `E0322` field on non-struct, `E0329` deref non-reference |
 | compound assignment `lvalue op= e;` | `op=` is one of `+= -= *= /= %= &= \|= ^= <<= >>=`; target must be the same lvalue forms and have an integer or float type; float targets allow only `+ - * /`; `check(e, type(lvalue), E0314)` | `E0314` non-numeric target, float `%`/bitwise/shift, or mismatch at operator; `E0317`/`E0353` literal range; target validation errors as for assignment |
 | `return;` | allowed only in a `void` function | in a non-void function: `E0308` at `return` |
@@ -508,7 +521,11 @@ lists.
    found, a top-level module constant name resolves to its immutable typed
    value (§06.13), then a mutable module `global` name resolves to its
    synchronized scalar storage (§06.14); a local or block constant with the
-   same name shadows either. Top-level functions and builtins live in a
+   same name shadows either. At top level, unqualified lookup in a module
+   resolves its own private declaration first, then visible `pub` declarations
+   (including prelude), then builtins; a private declaration of another module
+   is only reached when no own-private or visible `pub` declaration exists and
+   reports `E0371` (§14.1). Top-level functions and builtins live in a
    separate **function namespace**
    and are **not** found by value lookup; a bare function name used where a
    value is required is `E0316` (unless a local, block constant, or module
@@ -520,12 +537,19 @@ lists.
    never locals or globals. A local
    variable named `print_nl` or `add` does not change what `print_nl(...)` or
    `add(...)` calls. A name that is not in the function namespace is `E0318`
-   even if a local with that name exists.
+   even if a local with that name exists. Inside a module its own private
+   function/template/prototype is preferred over a same-named `pub` function
+   from another module.
 7. **Types** live in a separate type namespace containing the built-in
-   type keywords plus top-level `struct` and `enum` declarations (which share
-   one user-type namespace; duplicate type names report `E0302` at the second
-   declaration, §03.9). Local variables/functions cannot shadow type names in
-   type position. An unknown identifier in type position is `E0303`.
+   type keywords plus top-level `struct`, `enum`, and `trait` declarations
+   (which share one user-type namespace; duplicate type names within a module
+   or two `pub` type names across modules report `E0302` at the second
+   declaration, §03.9, §14.1; private type names with the same spelling in
+   different modules coexist). Unqualified type lookup in a module resolves
+   its own private type declaration first, then visible `pub` types, and a
+   foreign private type reports `E0371`. Local variables/functions cannot
+   shadow type names in type position. An unknown identifier in type
+   position is `E0303`.
 8. There are no block-level type or function declarations; nested functions
    and nested `struct`/`enum` declarations are `E0204`. Block-scope constants
    are allowed as `block_item`s (§06.13) and are declarations, not statements:
@@ -614,7 +638,10 @@ codes deterministic for tests and agents.
 3. **Main check:** after all signatures, constants, and globals are collected, require a
    function named `main` with return type `i32` and zero parameters (`E0315`;
    §06.5). Missing `main` is reported at line 1, column 1; a wrong signature is
-   reported at the `main` identifier.
+   reported at the `main` identifier. `aegir run`/`verify` always require
+   `main`; `aegir check`, `build`, `lint`, and LSP accept an accepted mainless
+   library module (§06.5) whose entry module exports a `pub` declaration or
+   contains a `@test` function.
 4. **Body pass:** for each function body in top-level source order, check the
    body block's statements top to bottom. Non-Copy move state and borrow
    records are per function and per binding. Within a statement:
@@ -693,8 +720,8 @@ operator token (`-`, `!`, `+`, `*`, `/`, `%`, `==`, `<`, `&&`, etc.).
 ### Struct declarations and values
 
 * `struct Name { Type f; ... }` declares a product type with 1..16 fields.
-  Every field type MUST be a Copy scalar (`bool`, `i32`, `i64`, `u32`, `u64`,
-  `f32`, `f64`, `str`), nested struct, enum, fixed array of those, references
+  Every field type MUST be a Copy scalar (`bool`, `i8`, `i32`, `i64`, `u8`,
+  `u32`, `u64`, `f32`, `f64`, `str`), nested struct, enum, fixed array of those, references
   (`&T`/`&mut T`), reference arrays (`&T[N]`), generic instantiations, or an
   accepted recursive aggregate type (§03.1); recursive definitions require a
   terminating enum base case and use boxed values, while uninhabited cycles
@@ -793,8 +820,9 @@ and `match (scrutinee) { pattern [if guard] => expression, ... }` (match
 expression):
 
 * **Scrutinee:** MUST be an expression of enum, `bool`, or integer type
-  (`i32`/`i64`/`u32`/`u64`). Any other type (`str`, float, struct, array,
-  reference, `void`) reports `E0326` at the scrutinee expression start;
+  (`i8`/`i32`/`i64`/`u8`/`u32`/`u64`), or a reference to one of those. Any
+  other type (`str`, float, struct, array, `void`, or a reference to one of
+  those) reports `E0326` at the scrutinee expression start;
   undeclared names use `E0301`/`E0316`; a moved scrutinee reports `E0401` at
   the scrutinee identifier; an active mutable borrow reports `E0402`. When the
   scrutinee is directly a local variable identifier, matching **does not
@@ -802,6 +830,14 @@ expression):
   assignment to it inside an arm is `E0403` and further `&mut` borrow is
   `E0402`), and it remains usable after the match. Any other scrutinee
   expression is evaluated once using normal expression move/borrow rules.
+* **Reference scrutinees:** a scrutinee of type `&T` or `&mut T` whose
+  pointee `T` is an enum, `bool`, or integer type is a **reference match**
+  (§05.12, §04.14): the match reads the referenced value where it lives and
+  neither moves, consumes, nor drops it. `match (e)` with `e: &E` (or
+  `&mut E`), `match (*e)`, and enum places reached through a reference
+  (`r.f`, `r.items[i]` for `r: &S`) are all reference matches, and the
+  reference expression is evaluated once. A reference to any other type is
+  `E0326`.
 * **Patterns:** A pattern MUST match the scrutinee type:
   * `_` is the wildcard pattern and matches every value of the scrutinee type
     without binding a variable.
@@ -816,11 +852,14 @@ expression):
     exist in that enum (`E0323` at the variant token); the number of bindings
     MUST equal the variant payload count (`E0326` at the variant token);
     duplicate binding names in one arm are `E0302` at the second binding
-    token. If there are bindings, each is a fresh local variable of the
-    corresponding payload type (reference/aggregate payload bindings inherit
-    the scrutinee origin; a binding whose type contains `&mut` is `E0402`),
-    scoped to that arm's guard and body
-    (after the arm ends, earlier bindings are visible again).
+    token. If there are bindings, each is a fresh local variable scoped to
+    that arm's guard and body (after the arm ends, earlier bindings are
+    visible again). In a value match a binding has the corresponding payload
+    type (reference/aggregate payload bindings inherit the scrutinee origin);
+    in a reference match (§05.12) a Copy payload binds by value and any other
+    payload binds as a shared reference `&P` to the payload inside the enum.
+    A binding whose type contains `&mut` is `E0402` when the match does not own
+    the scrutinee, which includes every reference match.
   * A pattern whose kind is incompatible with the scrutinee type reports
     `E0326` at the pattern start token (enum name token for enum patterns).
 * **Guards:** an arm MAY include `if guard` before `=>`. The guard expression
@@ -881,7 +920,7 @@ expression):
   An untyped floating-point literal/expression operand is checked directly
   against the target type when the target is `f32`/`f64` (with `E0353` range
   check), and defaults to `f64` when the target is an integer type. A real
-  operand MUST have an integer type (`i32`/`i64`/`u32`/`u64`), a float type
+  operand MUST have an integer type (`i8`/`i32`/`i64`/`u8`/`u32`/`u64`), a float type
   (`f32`/`f64`), or `bool`; any other source type (`str`, struct, enum,
   reference, `void`) is `E0324` at the `as` token.
 * The target type is then resolved: unknown names are `E0303`; reference
@@ -889,7 +928,8 @@ expression):
   float type (including `bool`, `str`, `void`, structs/enums) is `E0324` at
   the `as` token.
 * Allowed conversions: any integer/`bool`/`f32`/`f64` scalar source to any
-  integer/`f32`/`f64` target. `bool` converts to `0`/`1`; integer conversions
+  integer/`f32`/`f64` target, including `i8`/`u8` (narrow integer conversions
+  keep the low 8 bits). `bool` converts to `0`/`1`; integer conversions
   follow the exact bit/truncation rule in §04.12; integer-to-float and
   float-to-float conversions use IEEE round-to-nearest-even; float-to-integer
   conversions truncate toward zero and saturate to the target range with NaN
@@ -968,7 +1008,7 @@ Exact positions and messages are normative in `spec/diagnostics.md`.
 * **Generic payload bounds (§10.6):** `chan[T]` and `mutex[T]` require `T` to
   be Send and reject `Thread`, references, `void`, and any type containing a
   `drop` destructor (`E0332`/`E0343`/`E0327`/`E0319`/`E0349`). `atomic[T]`
-  requires `T` to be `bool`, `i32`, `i64`, `u32`, or `u64` (`E0343`). Payload
+  requires `T` to be `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, or `u64` (`E0343`). Payload
   type arguments are cached/interned with the type table (no new syntax
   beyond the existing `type_args` after a type); `chan[i64]` and `atomic[i64]`
   are canonical with their bare forms.
@@ -1035,7 +1075,9 @@ Exact positions and messages are normative in `spec/diagnostics.md`.
   expression statements remain `E0331`.
 * Channel select (`select { ... }`) actions require `chan_recv(c, &mut v)`,
   `chan_send(c, v)`, `chan_closed(c)`, or `default`; at most one `default`
-  (`E0372` otherwise). `chan_closed` is only valid as a select action.
+  (`E0372` otherwise). `chan_closed` is only valid as a select action. The
+  value-returning `chan_recv_opt`/`chan_try_recv_opt` forms are not select
+  actions.
   `select`/`scope` are statements; `scope` (`E0331` on `detach` inside it)
   auto-joins scoped `spawn` handles on scope exit and permits
   `&T`/`&mut T` arguments to enclosing locals when `T` is Share and the
@@ -1081,8 +1123,8 @@ semantics and ABI mapping are in `spec/ffi.md`.
 ## §03.15 Arrays
 
 M4 adds fixed-length arrays `T[N]` where `N` is a decimal integer literal in
-`1..65,536` and `T` is a Copy scalar type (`bool`, `i32`, `i64`, `u32`,
-`u64`, `f32`, `f64`, or `str`) or a reference type (`&T`/`&mut T`, written
+`1..65,536` and `T` is a Copy scalar type (`bool`, `i8`, `i32`, `i64`, `u8`,
+`u32`, `u64`, `f32`, `f64`, or `str`) or a reference type (`&T`/`&mut T`, written
 `&T[N]`/`&mut T[N]`). An array value stores exactly `N` elements contiguously.
 
 * Array types may appear as local/parameter/return/field/payload types and
@@ -1128,13 +1170,66 @@ monomorphization**:
 * A function may carry at most 8 type parameters (`T f[T](T x) { ... }`);
   they are in scope for parameter types, return type, contracts, and the body.
   Generic `extern` declarations are rejected at parse time (`E0202`).
-* A generic definition is a template; it is instantiated only through
-  explicit type arguments in a type position (`Option[i32]`), call
+* A generic definition is a template; it is instantiated through explicit
+  type arguments in a type position (`Option[i32]`), call
   (`option_unwrap_or[i32](...)`), variant constructor (`Option[i32]::Some(v)`),
   struct literal (`Box[i32] { ... }`), or generic argument of another
-  instantiation. Using a generic type without arguments, supplying the wrong
-  number of arguments, or supplying arguments to a non-generic type/function
-  is `E0342` at the type/callee name.
+  instantiation. Explicit type arguments remain accepted in all those
+  positions and are never inferred when written; a wrong explicit count, or
+  arguments on a non-generic name, is `E0342` at the type/callee/method name.
+* **Omitted type arguments** are inferred only in these contexts; every other
+  type position (parameters, returns, fields, payloads, constants, globals,
+  casts, and nested type arguments) still requires explicit arguments and
+  reports `E0342` when omitted:
+  * **Expected-type constructors/literals:** a generic enum variant
+    constructor or generic struct literal with no explicit type arguments,
+    checked where a concrete expected type is known (initializer, return,
+    call argument, field value, match/expression context), uses the expected
+    type's arguments when the expected type is the same struct/enum template
+    (`Result::Ok(v)` in a `Result[i32, str]` context, `Pair { a: 1, b: 2 }` in
+    a `Pair[i32, i32]` context). Without an expected same-template type the
+    omitted arguments are uninferrable `E0342`.
+  * **Generic function calls:** type parameters are unified structurally from
+    the expected result type when present, then from each argument expression
+    left to right (`vec_push(&mut v, 1)`, `vec_len(&v)`). Untyped integer
+    literals contribute `i32` and untyped float literals `f64`. Every type
+    parameter must be determined; trait bounds are checked after inference
+    (`E0363`); otherwise the call reports `E0342` "cannot infer type
+    arguments" at the callee.
+  * **Generic method calls:** method type parameters are unified structurally
+    from the expected result type when present, from the receiver type
+    against the method receiver parameter, and from each argument expression
+    left to right (with the same untyped literal defaults). Trial argument
+    checks are rolled back completely. Every method type parameter must be
+    determined; trait bounds are checked after inference (`E0363` at the
+    method name); otherwise the call reports `E0342` "cannot infer type
+    arguments for generic method call" at the method name. Receiver
+    implementation type arguments continue to be found by impl target
+    matching; explicit method type arguments are checked for exact count and
+    resolved normally.
+  * **Local variable annotations:** a local declaration whose type is a bare
+    named visible generic struct/enum with **all** type arguments omitted
+    (`Box b = ...;`, `Pair p = ...;`, `Vec v = ...;`) infers its annotation
+    arguments from the initializer only (never from later uses): matching
+    omitted-argument enum constructors or struct literals unify their
+    payload/field expression types against the template, generic calls are
+    first inferred from their own arguments, and any other initializer uses
+    its concrete expression type; untyped literals use the `i32`/`f64`
+    defaults. All parameters must be determined or the declaration reports
+    `E0342` at the type name, and the resulting annotation is checked for
+    trait bounds (`E0363`) and against the initializer (`E0304`) as usual.
+    Inference is not performed for reference/slice/pointer/array/function/
+    projection annotations, partially supplied arguments, type-parameter
+    names, unknown/non-generic names, or non-local type positions. A nested
+    initializer whose own generic type depends on the outer annotation (for
+    example `Outer o = Outer { inner: Inner { x: 1 } }`) is uninferrable
+    `E0342`; supply explicit inner arguments or an explicit outer annotation
+    (with an explicit outer annotation, expected-type propagation infers the
+    nested literal).
+* Using a generic type in a type position without arguments remains `E0342`
+  at the type name (except the local-variable annotation rule above); a
+  generic call whose type parameters cannot be inferred is `E0342` "cannot
+  infer type arguments" at the callee.
 * `Thread` and `buf` take no type arguments (`E0342` if given); `chan[T]`,
   `mutex[T]`, and `atomic[T]` take exactly one payload type argument and any
   other builtin type rejects type arguments (`E0342`). Generic handle
@@ -1168,7 +1263,8 @@ monomorphization**:
 
 The M4 builtin functions added in §03.2 have the following typing:
 
-* `str_len(str) -> i64`: byte length of the string (0..65,535).
+* `str_len(str) -> i64`: byte length of the string
+  (0..2,147,483,647).
 * `str_byte(str, i64) -> i32`: byte value `0..255` at the index; a negative
   index or index `>= str_len` traps `R0011`.
 * `str_slice(str, i64, i64) -> str`: substring of `count` bytes starting at
@@ -1176,8 +1272,8 @@ The M4 builtin functions added in §03.2 have the following typing:
   count < 0 || start > len || count > len - start` traps `R0011`. The result
   is a view into the same immutable string bytes (no allocation).
 * `str_concat(str, str) -> str`: concatenation of two strings; if the total
-  byte length exceeds 65,535 or allocation fails, traps `R0013` (no silent
-  truncation).
+  byte length exceeds 2,147,483,647 or allocation fails, traps `R0013` (no
+  silent truncation).
 * `str_eq(str, str) -> bool`: byte-wise equality (equivalent to `==`/`!=` on
   `str`).
 * `s[i]` (string indexing operator): `s` MUST be `str` and `i` MUST be `i64`
@@ -1199,8 +1295,10 @@ The M4 builtin functions added in §03.2 have the following typing:
 * `buf_new() -> buf`, `buf_reserve[T](buf, i64) -> void`,
   `buf_free[T](buf, i64, i64) -> void`, `buf_free[T](buf) -> void`,
   `slot_load[T](buf, i64) -> T`, `slot_store[T](buf, i64, T) -> void`,
-  `slot_get_opt[T](buf, i64, i64) -> Option[T]`, and
-  `slot_try_push[T](buf, i64, i64, T) -> i64`: the raw slot buffer that
+  `slot_get_opt[T](buf, i64, i64) -> Option[T]`,
+  `slot_try_push[T](buf, i64, i64, T) -> i64`,
+  `slot_load_len[T](buf, i64, i64) -> T`, and
+  `slot_replace_len[T](buf, i64, i64, T) -> T`: the raw slot buffer that
   in-language collections are built on. Slots are untyped storage, so every
   one of these except `buf_new` is `E0368` at the callee outside a lexically
   enclosing `unchecked` block; a lambda body does not inherit the block around
@@ -1215,6 +1313,14 @@ The M4 builtin functions added in §03.2 have the following typing:
     `slot_load[T]` moves it out (a copy when `T` is Copy).
   * `slot_load[&T]` and `slot_load[&mut T]` yield a reference to the value in
     the slot, whose origin is external (§07.2).
+  * `slot_load_len[T]` is a copying read that leaves the slot initialized (a
+    Copy `str`/retain-managed result is retained for the caller); with a
+    `&T`/`&mut T` type argument it yields a reference like `slot_load`.
+    `slot_replace_len[T]` stores `value` at `index` without destroying the old
+    bytes and returns the old value. Both length-bounded operations require
+    the caller's `len` to satisfy `0 <= len <= capacity` (an `unchecked`
+    contract); they trap `R0010` when `len <= 0` or `index < 0` or
+    `index >= len`.
   * `buf_free[T](b, lo, hi)` destroys the values in slots `lo..hi`, last
     first, and keeps the storage; it does nothing when `T` is not
     drop-managed. `buf_free(b)` releases the storage and leaves an empty handle
@@ -1229,11 +1335,13 @@ The M4 builtin functions added in §03.2 have the following typing:
   runtime buffer capacity; otherwise it returns `Some(slot_load[T](buf, index))`.
   The `slot_try_push` helper stores `value` at `index` and returns `index + 1`
   only when `0 <= index < cap` and `0 <= index < buffer capacity`; otherwise it
-  changes nothing and returns `-1`. The four `slot_*` builtins and
+  changes nothing and returns `-1`. The four `slot_*` builtins, the two
+  length-bounded `slot_*_len` builtins, and
   the three-argument `buf_free` MUST be called with exactly one explicit type
   argument (`E0342` at the callee). `buf_reserve` accepts a non-negative capacity (negative capacity
-  traps `R0010`; integer overflow/OOM traps `R0013`); `slot_load`/`slot_store`
-  trap `R0010` when the slot index is out of range; `buf_free(b)` releases
+  traps `R0010`; integer overflow/OOM traps `R0013`); `slot_load`/`slot_store` and
+  the length-bounded operations trap `R0010` when the slot index is out of range;
+  `buf_free(b)` releases
   storage idempotently and leaves all Copy aliases observing an empty
   (`cap == 0`) handle that may be reserved again.
 
@@ -1244,20 +1352,20 @@ The M4 builtin functions added in §03.2 have the following typing:
   `Option[T]`, or a custom enum with exactly two variants where variant 0 is
   the success payload (one field) and variant 1 is the error payload (one
   field); prelude `Error` is excluded. For an `Option[T]` operand the enclosing
-  function MUST return `Option[T]` with the same payload type; `None` returns
-  `None` from the enclosing function. For a `Result[T, E]` or custom
-  result-like operand the enclosing function MUST return a non-Option
-  result-like enum with the same success payload type; `Ok`/success unwraps.
+  function MUST return `Option[...]`; `None` returns `None` from the enclosing
+  function. For a `Result[T, E]` or custom result-like operand the enclosing
+  function MUST return a non-Option result-like enum; `Ok`/success unwraps to
+  `T`, which may differ from the enclosing function's success payload type.
   If the error payload type differs from the enclosing return error type, the
   compiler resolves a static `From[SourceError] for TargetError` conversion
   from the prelude generic trait `From[E]` (§03.22, §06.16): exactly one
   visible impl must match the return error type and operand error type (with
   generic impl parameters bound), its instantiated `from` method must map
   `SourceError` to `TargetError`, and any missing, ambiguous, or ill-formed
-  conversion is `E0409` at the `?` token. Success-type mismatch, an
-  Option/non-Option return mismatch, a non-result-like operand/return, or `?`
-  in a void function is `E0348` at the `?` token. The expression result type
-  is the success payload `T`. Evaluating `operand?` consumes/moves `operand`
+  conversion is `E0409` at the `?` token. An Option/non-Option return
+  mismatch, a non-result-like operand/return, or `?` in a void function is
+  `E0348` at the `?` token. The expression result type is the operand's success
+  payload `T`. Evaluating `operand?` consumes/moves `operand`
   (moves apply the `E0401`/`E0402` rules and clear any drop flag); success
   yields the payload; error/None constructs the enclosing return enum's error
   variant (converted via `From` when needed) and returns it after running
@@ -1299,7 +1407,8 @@ The M4 builtin functions added in §03.2 have the following typing:
 ## §03.19 Module and block constant typing
 
 Constants (`const NAME: T = e;`, module-scope or block-scope, §06.13) have
-explicit scalar types `bool`, `i32`, `i64`, `u32`, `u64`, or `str` (never
+explicit scalar types `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`, `f32`,
+`f64`, or `str` (never
 inferred, never `void`, never a reference/array/aggregate/handle). Their
 initializer is checked against `T` with `check(e, T, E0304)` and must be a
 constant expression (§04.21): integer/bool/str literals, constant names
@@ -1380,8 +1489,8 @@ source order:
 * An untyped floating-point literal expression (including folded `-` and
   float arithmetic chains) defaults to `f64` with `E0353` on overflow or
   nonzero underflow.
-* A concretely typed expression MUST have type `str`, `bool`, `i32`, `i64`,
-  `u32`, `u64`, `f32`, or `f64`. Any other result type — `void`, arrays,
+* A concretely typed expression MUST have type `str`, `bool`, `i8`, `i32`,
+  `i64`, `u8`, `u32`, `u64`, `f32`, or `f64`. Any other result type — `void`, arrays,
   structs, enums, references, `chan`/`mutex`/`atomic`/`Thread`/`buf` — is
   `E0306` (`wrong argument type`) at the first token of that expression's
   span, with detail `interpolation requires a str, bool, integer, or float
@@ -1396,7 +1505,7 @@ source order:
   * `str` and `bool`: no sign flag, no zero flag, no precision; type must be
     absent or `s`. Width and alignment are allowed. `s` is the canonical text
     (`str` bytes or `true`/`false`).
-  * signed/unsigned integers (`i32`/`i64`/`u32`/`u64`): precision is rejected;
+  * signed/unsigned integers (`i8`/`i32`/`i64`/`u8`/`u32`/`u64`): precision is rejected;
     type must be absent or one of `d`, `x`, `X`, `o`, `b` (default `d`).
     Sign, zero padding, width, and alignment are allowed.
   * floats (`f32`/`f64`): type must be absent or one of `f`, `e`, `E`, `g`,
@@ -1610,29 +1719,68 @@ methods, explicit implementations, and bounds (§06.16):
 ### Slice types (`&[T]`, `&mut [T]`)
 
 * A slice type is written `&[T]` (shared, read-only view) or `&mut [T]`
-  (unique mutable view), where `T` is a Copy scalar type (`bool`, `i32`,
-  `i64`, `u32`, `u64`, `f32`, `f64`, or `str`). `&[void]` is `E0319` at `void`;
-  any other element type (`struct`, `enum`, array, handle, reference, slice,
-  or pointer) is `E0343` at the element type token. Slice types are allowed as
-  parameter, local declaration, and function return types; a slice in a
-  struct field, enum payload, cast target, or generic type argument is `E0327`
-  at the `&` token (same reference-type placement as §07.2). Slice locals have
-  immutable bindings (`E0406` on assignment).
+  (unique mutable view), where `T` is any non-`void` storable value type that
+  contains no reference, slice, or `Thread`: Copy scalars (`bool`, `i8`, `i32`,
+  `i64`, `u8`, `u32`, `u64`, `f32`, `f64`, `str`), Copy handles
+  (`chan`/`mutex`/`atomic`), raw pointers, function values, fixed arrays of
+  those, and user structs/enums including nested collections and drop-managed
+  types. `&[void]` is `E0319` at `void`; an element written as a reference
+  (`&[&U]`, `&[&mut U]`) or a slice (`&[&[U]]`) is `E0343` at the element type
+  token, and an element type containing a reference, slice, or `Thread`
+  transitively (for example a struct with a reference field) is `E0343` at the
+  slice type. Slice types are allowed as parameter, local declaration, and
+  function return types; a slice in a struct field, enum payload, cast target,
+  or generic type argument is `E0327` at the `&` token (same reference-type
+  placement as §07.2). Slice locals have immutable bindings (`E0406` on
+  assignment). The same element restriction governs `Vec[T]` slice views, so
+  `Vec` of structs, enums, nested collections, or drop-managed values can be
+  sliced.
 * Layout is a 16-byte fat pointer, 8-byte aligned: `{ pointer, i64 length }` with
   the invariant `length >= 0`; an empty slice has length 0 and null/unspecified
   data pointer. Shared slices are Copy views; mutable slices are unique views
-  under the same borrow rules as `&mut T` (§07.2, §07.12).
+  under the same borrow rules as `&mut T` (§07.2, §07.12). Forming, reading, or
+  passing a slice view never copies, moves, or destroys its elements. Reading a
+  Copy field of a non-Copy element (`s[i].x`, nested fields, or a `str` field)
+  and taking `&s[i]`/`&mut s[i]` element references are allowed without moving
+  the element; reading a non-Copy element value (`Point p = s[i]`) is `E0407`
+  at `[`. Writing through `&mut [T]` (`s[i] = v`, `s[i].f = v`, compound field
+  updates) mutates the backing storage in place, and replacing an element or a
+  drop-managed field destroys the old value under §07.1.
 * Slice creation:
   * Borrowing a local fixed array `arr: T[N]` with `&arr`/`&mut arr` yields a
     slice over all `N` elements; borrowing `&arr[lo..hi]`/`&mut arr[lo..hi]`
-    (where `lo`/`hi` are `i64` expressions) yields a slice over the subrange
-    after checking `0 <= lo <= hi <= N` (trap `R0010` on failure). The borrow
-    follows the same lexical/temporary borrow rules and conflicts as reference
-    borrows (§07.2); the array is frozen (mutable borrow blocks all direct
-    access; shared borrow blocks writes/moves/`&mut`) while the borrow lives.
-  * Slicing an existing slice value `s[lo..hi]` (with `lo`/`hi` `i64`, same
-    `0 <= lo <= hi <= slice_len(s)` check trapping `R0010`) yields a view with
-    the same element type and mutability sharing the same backing storage.
+    (where `lo`/`hi` are optional `i64` expressions; `[..]` defaults to
+    `0..N`, `[lo..]` to `lo..N`, and `[..hi]` to `0..hi`) yields a slice over
+    the subrange after checking `0 <= lo <= hi <= N` (trap `R0010` on
+    failure). The borrow follows the same lexical/temporary borrow rules and
+    conflicts as reference borrows (§07.2); the array is frozen (mutable
+    borrow blocks all direct access; shared borrow blocks writes/moves/`&mut`)
+    while the borrow lives.
+  * Borrowing a `Vec[T]` place with `&v[..]`/`&mut v[..]` yields a slice over
+    all `v.len` live elements, and
+    `&v[lo..hi]`/`&mut v[lo..hi]`/`&v[lo..]`/`&v[..hi]`/`&mut v[lo..hi]`
+    yields the checked subrange after `0 <= lo <= hi <= v.len` (trap `R0010`
+    at `[` on failure). Slice bases may be a local `Vec[T]`, a struct field
+    (including nested fields such as `h.inner.items`), a global `Vec[T]` or
+    global struct field in a single-threaded program (subject to §06.14
+    global-borrow restrictions), a `&Vec[T]`/`&mut Vec[T]` parameter or local
+    reference, a dereferenced `&Vec[T]`/`&mut Vec[T]` reference, or a
+    function/method result returning `&Vec[T]`/`&mut Vec[T]`. The result is a
+    `{ptr, len}` view over the vector's backing slot storage sharing the
+    existing `&`/`&mut` element type and mutability, with no element copy.
+    Vec slicing requires an explicit `&`/`&mut` (`v[..]`/`v[lo..hi]` is
+    `E0344` at `[`); a temporary `Vec` value (such as a by-value call result)
+    cannot be sliced. The borrow conflicts and lexical/temporary lifetime
+    rules apply to the root place and are the same as array/slice borrows
+    (§07.2): a shared view blocks `&mut`/mutating `Vec` calls and writes to the
+    viewed storage, a mutable view blocks all other uses of the place, and
+    vector growth/reallocation or `vec_free` cannot occur while a view is
+    live. Slicing through a shared `&Vec[T]` with `&mut` is `E0404`; a
+    `&mut Vec[T]` may be sliced as shared (`&v[..]`) or mutably
+    (`&mut v[..]`). Element types follow the full slice element set above.
+  * Slicing an existing slice value `s[lo..hi]` (with optional `i64` bounds;
+    same `0 <= lo <= hi <= slice_len(s)` check trapping `R0010`) yields a view
+    with the same element type and mutability sharing the same backing storage.
     Slicing a shared slice is read-only and freely repeatable; slicing a
     mutable slice local reborrows the slice binding (temporary borrow for the
     enclosing statement, or lexical borrow when used to initialize a slice
@@ -1644,26 +1792,44 @@ methods, explicit implementations, and bounds (§06.16):
     the bare array range expression).
 * Slice operations:
   * `s[i]` requires `s` slice type and `i` `i64`, checks
-    `0 <= i < slice_len(s)` (trap `R0010`), and evaluates to the element `T`.
-  * `s[i] = v` is a lvalue only when `s` is a `&mut [T]` local/parameter
-    slice binding (base must be a variable), the index is `i64`, and `v` has
-    type `T`; shared-slice or shared-slice-range writes are `E0404`, and an
-    active borrow on the slice binding is `E0403`.
+    `0 <= i < slice_len(s)` (trap `R0010` at `[`), and evaluates to the
+    element `T` as a borrowed place for Copy fields/references. Reading a
+    non-Copy element value in consuming position is `E0407` at `[`.
+  * `&s[i]`/`&mut s[i]` check `0 <= i < slice_len(s)` (trap `R0010` at `[`)
+    and yield `&T`/`&mut T` pointing into the backing storage; `&mut s[i]`
+    through a `&[T]` is `E0404`, and element borrows conflict with conflicting
+    slice/root borrows (`E0402`). A slice-element reference is external-origin
+    when derived from a slice parameter and local-origin otherwise.
+  * `s[i] = v` is an lvalue when the base slice is `&mut [T]`, the index is
+    `i64`, and `v` has type `T`; field lvalues rooted at a mutable slice
+    element (`s[i].f = v`, `s[i].f += n`) are allowed similarly. Shared-slice
+    writes are `E0404`, an active borrow on the slice binding is `E0403`, and
+    replacing a drop-managed element/field destroys the old value at the
+    assignment statement.
   * `slice_len(s)` is the builtin length query (`&[T]`/`&mut [T]` -> `i64`);
     a non-slice argument is `E0306`. It performs no allocation and cannot trap.
   * Slice locals: a slice local must be initialized by a borrow of a local
-    fixed array (`&arr` or `&mut arr[lo..hi]`; local origin), a slice literal
-    (process-lifetime static origin), a slice-range expression over a slice
-    variable (origin inherited from the base variable), or a shared-slice
-    variable copy (`&[T]` from a `&[T]` variable; mutable slice copies are
-    `E0402`). Any other initializer (including a call result) is `E0408` at the
-    initializer start. Slice parameters have external origin.
+    fixed array (`&arr` or `&mut arr[lo..hi]`; local origin), a borrow of a
+    stable `Vec[T]` place (`&v[..]`/`&mut v[lo..hi]` for a local `Vec`, struct
+    field, global `Vec`, or reference to `Vec`; origin inherited from the
+    place), a slice literal (process-lifetime static origin), a slice-range
+    expression over a slice variable (origin inherited from the base
+    variable), a shared-slice variable copy (`&[T]` from a `&[T]` variable;
+    mutable slice copies are `E0402`), or a slice-returning call result whose
+    borrowed arguments are local places or stable views (the call's argument
+    borrows are registered lexically, and the local inherits the call's local
+    or external origin). Any other initializer is `E0408` at the initializer
+    start. Slice parameters have external origin.
   * Returning `&[T]`/`&mut [T]` requires an external-origin slice variable, a
-    slice parameter-derived range `s[lo..hi]`, or a slice literal; returning a
-    local array borrow (`&arr`, `&arr[lo..hi]`), a local-origin slice local,
-    or a call result is `E0408` at the return expression. Slice-returning calls
-    keep argument borrows active until the end of the enclosing statement like
-    reference-returning calls (§07.2).
+    slice parameter-derived range `s[lo..hi]`, a `Vec` parameter-derived view
+    `&v[..]`/`&v[lo..hi]` (through an external `&Vec[T]`/`&mut Vec[T]`
+    variable), or a slice literal; returning a local array, local `Vec` or
+    global borrow, a local-origin slice local, or a local slice-element
+    reference is `E0408` at the return expression. Returning `&s[i]` from a
+    slice parameter is allowed as an external-origin reference.
+    Slice-returning calls keep argument borrows active until the end of the
+    enclosing statement or the lexical lifetime of a local initialized from
+    the call, like reference-returning calls (§07.2).
 
 ### Raw pointer types (`*T`, `*mut T`)
 
@@ -1818,8 +1984,9 @@ to or returned from functions and prelude combinators.
   lambdas allocate nothing. Bytecode v9 appends `make_closure` and `call_fn`;
   the verifier validates targets, signatures, capture types, and stack types,
   and the VM/native/reference engines share these semantics. Scalar optimizer
-  passes conservatively skip functions containing closure or exception
-  opcodes.
+  passes conservatively skip functions containing typed-exception opcodes;
+  closure and function-value operations are ordinary stack/memory effects and
+  remain optimizable and analyzable.
 * **Prelude combinators.** The 13 prelude Option/Result combinators
   (`option_map`, `option_and_then`, `option_or_else`,
   `option_unwrap_or_else`, `option_ok_or`, `option_ok_or_else`, `result_map`,

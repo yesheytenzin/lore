@@ -1,0 +1,48 @@
+// test: ? lets operand success types differ from the enclosing function's success type
+// expect: 7
+// expect: x
+// expect: err
+Option[i32] opt_convert(Option[i64] o) {
+    i64 v = o?;
+    return Option[i32]::Some(v as i32);
+}
+
+Result[str, i32] res_convert(i32 x) {
+    Result[i32, i32] r = Result[i32, i32]::Ok(x);
+    i32 y = r?;
+    if (y == x) {
+        return Result[str, i32]::Ok("x");
+    }
+    return Result[str, i32]::Ok("bad");
+}
+
+Result[str, i32] res_fail() {
+    Result[i32, i32] r = Result[i32, i32]::Err(9);
+    i32 y = r?;
+    return Result[str, i32]::Ok($"{y}");
+}
+
+i32 show(Result[str, i32] r) {
+    match (r) {
+        Result::Ok(v) => {
+            print_str(v); print_nl();
+            return 0;
+        }
+        Result::Err(_e) => {
+            print_str("err"); print_nl();
+            return 0;
+        }
+    }
+}
+
+i32 main() {
+    Option[i64] a = Option[i64]::Some(7);
+    print_i32(option_unwrap_or[i32](opt_convert(a), -1)); print_nl();
+    Result[str, i32] b = res_convert(3);
+    match (b) {
+        Result::Ok(v) => { print_str(v); print_nl(); }
+        Result::Err(_e) => { print_str("unexpected"); print_nl(); }
+    }
+    show(res_fail());
+    return 0;
+}

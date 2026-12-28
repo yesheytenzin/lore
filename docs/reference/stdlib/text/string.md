@@ -160,3 +160,41 @@ i32 main() {
 }
 ```
 
+### `str str_from_byte(u8 byte)`
+
+Return the one-byte string containing `byte` (0..255). The result is a
+view into a static 256-byte table and allocates nothing. Bytes at or above
+0x80 are returned verbatim and need not form valid UTF-8 on their own;
+`str` values are arbitrary length-delimited byte strings.
+
+Stability: stable.
+- `byte`: byte value 0..255
+Returns: one-byte string
+Note: O(1), no allocation
+```agr
+i32 main() {
+    print_i64(str_len(str_from_byte(255))); print_nl(); // expect: 1
+    print_i32(str_byte(str_from_byte(65), 0)); print_nl(); // expect: 65
+    return 0;
+}
+```
+
+### `str str_from_bytes(&[u8] bytes)`
+
+Build a `str` from a byte slice. Every byte is copied verbatim, including
+NUL and bytes >= 0x80; no UTF-8 validation is performed because `str` is a
+byte string. An empty slice returns the empty string.
+
+Stability: stable.
+- `bytes`: bytes to copy
+Returns: a string with the same bytes
+Note: O(n log n) copying via balanced concatenation
+Panics: traps R0013 if the result exceeds 2,147,483,647 bytes or allocation fails
+```agr
+i32 main() {
+    u8[3] raw = [104, 105, 33];
+    print_str(str_from_bytes(&raw[0..3])); print_nl(); // expect: hi!
+    return 0;
+}
+```
+

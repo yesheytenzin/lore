@@ -60,7 +60,7 @@ uint32_t nir_stub_label(NirEmit *e, uint32_t trap, uint32_t loc) {
     uint32_t col = 0;
     uint32_t i;
     NirStub *s;
-    if (f->m->track_frames && f->bc != NULL && loc != UINT32_MAX) {
+    if (f->track_frames && f->bc != NULL && loc != UINT32_MAX) {
         line = f->bc->code[loc].line;
         col = f->bc->code[loc].col;
     }

@@ -48,8 +48,8 @@ check_rc audit-stdlib 0 "$LANG_BIN" audit stdlib/collections/vec.agr --json
 "$PYTHON" - "$TMP/out" <<'PY' && pass audit-stdlib-json || fail audit-stdlib-json "$(cat "$TMP/out")"
 import json,sys
 d=json.load(open(sys.argv[1]))
-assert d["schema_version"]==1 and d["count"]==17 and d["waived"]==1
-assert d["annotated"]==16 and d["invalid"]==0 and d["ok"] is True
+assert d["schema_version"]==1 and d["count"]==23 and d["waived"]==1
+assert d["annotated"]==22 and d["invalid"]==0 and d["ok"] is True
 assert all(s["path"].endswith("stdlib/collections/vec.agr") for s in d["sites"])
 waived=[s for s in d["sites"] if s["kind"]=="waiver"]
 assert [s["waiver"] for s in waived]==["stdlib-vec-free-001"]
@@ -109,7 +109,7 @@ check_rc audit-stdlib-all 0 "$LANG_BIN" audit stdlib --json
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["schema_version"] == 1 and d["ok"] is True
-assert d["count"] == 58 and d["annotated"] == 57 and d["waived"] == 1 and d["invalid"] == 0
+assert d["count"] == 64 and d["annotated"] == 63 and d["waived"] == 1 and d["invalid"] == 0
 sites = {(s["path"].split("stdlib/")[-1], s["kind"], s["waiver"]) for s in d["sites"]}
 assert ("collections/arena.agr", "annotation", None) in sites
 assert ("collections/vec.agr", "waiver", "stdlib-vec-free-001") in sites
@@ -119,7 +119,7 @@ assert not any(p == "collections/set.agr" for p, _, _ in sites)
 assert ("collections/lockfree.agr", "annotation", None) in sites
 PY
 check_rc audit-stdlib-text 0 "$LANG_BIN" audit stdlib
-if grep -q "unchecked report: sites=58 annotated=57 waived=1 invalid=0 ok=true" "$TMP/out"; then pass audit-stdlib-text-report; else fail audit-stdlib-text-report "$(cat "$TMP/out")"; fi
+if grep -q "unchecked report: sites=64 annotated=63 waived=1 invalid=0 ok=true" "$TMP/out"; then pass audit-stdlib-text-report; else fail audit-stdlib-text-report "$(cat "$TMP/out")"; fi
 "$LANG_BIN" audit stdlib --json > "$TMP/audit1.json"
 "$LANG_BIN" audit stdlib --json > "$TMP/audit2.json"
 if cmp -s "$TMP/audit1.json" "$TMP/audit2.json"; then pass audit-stdlib-deterministic; else fail audit-stdlib-deterministic; fi
@@ -311,6 +311,21 @@ assert len(main_fn["elided_sites"]) == 2
 PY
 check_rc proof-emit-space 0 "$LANG_BIN" build --emit proof -O2 "$PROOF_SRC"
 if cmp -s "$TMP/out" "$TMP/proof_o2.json"; then pass proof-emit-space-same; else fail proof-emit-space-same; fi
+VEC_PROOF_SRC="$ROOT/tests/conformance/optimizer/vec_len_bounds.agr"
+check_rc proof-vec-len 0 "$LANG_BIN" build --emit=proof -O2 "$VEC_PROOF_SRC"
+"$PYTHON" - "$TMP/out" <<'PY' && pass proof-vec-len-schema || fail proof-vec-len-schema "$(head -c 400 "$TMP/out")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["verified"] is True and d["summary"]["bounds"] >= 2
+sites = [site for fn in d["functions"] for site in fn["elided_sites"]
+         if site["opcode"].endswith("_len_nc")]
+assert sites, d["summary"]
+for site in sites:
+    assert site["proof"] == "bounds" and site["elision"] == "unchecked_opcode"
+    assert site["checked_opcode"] + "_nc" == site["opcode"]
+    assert site["checked_opcode"] in ("slot_load_len", "slot_ref_len",
+                                      "slot_replace_len")
+PY
 if (cd "$TMP" && env CC=/bin/false "$LANG_BIN" build --emit=proof -O2 "$PROOF_SRC" > "$TMP/proof_nocc.json" 2>"$TMP/proof_nocc.err") && cmp -s "$TMP/proof_o2.json" "$TMP/proof_nocc.json" && [ ! -e "$TMP/build" ]; then pass proof-no-cc; else fail proof-no-cc "$(cat "$TMP/proof_nocc.err")"; fi
 check_rc proof-o0 0 "$LANG_BIN" build --emit=proof -O0 "$PROOF_SRC"
 "$PYTHON" - "$TMP/out" <<'PY' && pass proof-o0-empty || fail proof-o0-empty "$(cat "$TMP/out")"
@@ -404,6 +419,41 @@ for key in ("overflow_elided", "overflow_retained", "div_elided",
 main_fn = [f for f in fns if f["name"] == "main"][0]
 assert main_fn["inlined"] >= 1 and main_fn["bounds_elided"] == 2
 PY
+VEC_OPT_SRC="$ROOT/tests/conformance/optimizer/vec_slot_ref.agr"
+check_rc optimizer-vec-slot-ref 0 "$LANG_BIN" build -v --json -O2 --no-cache "$VEC_OPT_SRC" -o "$TMP/vec_opt_bin"
+cp "$TMP/err" "$TMP/vec_opt.err"
+"$PYTHON" - "$TMP/vec_opt.err" <<'PY' && pass optimizer-vec-slot-ref-stats || fail optimizer-vec-slot-ref-stats "$(head -c 400 "$TMP/vec_opt.err")"
+import json, sys
+lines = [l for l in open(sys.argv[1]).read().splitlines() if l.strip()]
+o = json.loads(lines[0])["optimizer"]
+fns = {f["name"]: f for f in o["functions"]}
+assert fns["bump_at"]["inlined"] >= 1, fns["bump_at"]
+assert fns["bump_at"]["overflow_elided"] >= 1, fns["bump_at"]
+assert fns["bump_at"]["bounds_elided"] >= 1, fns["bump_at"]
+assert fns["vec_get_or"]["bounds_elided"] >= 1, fns["vec_get_or"]
+assert o["totals"]["bounds_elided"] >= 2, o["totals"]
+PY
+FRAME_SRC="$ROOT/tests/conformance/errors/throw_frame_scope.agr"
+check_rc throw-frame-scope-c-emit 0 "$LANG_BIN" build -O2 --no-cache --emit=c "$FRAME_SRC"
+cp "$TMP/out" "$TMP/frames.c"
+"$PYTHON" - "$TMP/frames.c" <<'PY' && pass throw-frame-scope-c || fail throw-frame-scope-c
+import sys
+text = open(sys.argv[1]).read()
+assert 'rt_frame_enter("main"' in text, "main should track exception frames"
+assert 'rt_frame_enter("relay"' in text, "transitive caller should track exception frames"
+assert 'rt_frame_enter("fail"' in text, "throwing function should track exception frames"
+assert 'rt_frame_enter("plain"' not in text, "non-throwing helper must not track frames"
+PY
+if "$LANG_BIN" build -O2 --no-cache --emit=llvm "$FRAME_SRC" > "$TMP/frames.ll" 2> "$TMP/frames_llvm.err"; then
+    "$PYTHON" - "$TMP/frames.ll" <<'PY' && pass throw-frame-scope-llvm || fail throw-frame-scope-llvm
+import sys
+text = open(sys.argv[1]).read()
+assert text.count("call void @ag_frame_enter") == 3, "only throwing-capable functions track frames"
+assert "call void @ag_set_loc" in text, "throwing-capable function records locations"
+PY
+else
+    fail throw-frame-scope-llvm "$(head -c 200 "$TMP/frames_llvm.err")"
+fi
 check_rc optimizer-stats-o0 0 "$LANG_BIN" build -v --json -O0 --no-cache "$OPT_SRC" -o "$TMP/opt_o0_bin"
 cp "$TMP/err" "$TMP/opt_o0.err"
 "$PYTHON" - "$TMP/opt_o0.err" <<'PY' && pass optimizer-stats-o0-schema || fail optimizer-stats-o0-schema "$(head -c 400 "$TMP/opt_o0.err")"
@@ -883,7 +933,7 @@ if "$PYTHON" tools/reference/refinterp.py run "$TMP/constmod/main.agr" > "$TMP/c
    printf '6\n7\n15\n7\nmod\ntrue\n' | cmp -s - "$TMP/const_ref.out"; then pass const-module-ref-parity; else fail const-module-ref-parity "$(cat "$TMP/const_ref.out" 2>/dev/null)"; fi
 cat > "$TMP/constmod/dup.agr" <<'AGR'
 import consts;
-const MOD_VALUE: i32 = 6;
+pub const MOD_VALUE: i32 = 6;
 i32 main() { return 0; }
 AGR
 check_rc const-module-duplicate 1 "$LANG_BIN" check "$TMP/constmod/dup.agr"
@@ -943,7 +993,7 @@ if printf '5\n9\n9\n' | cmp -s - "$TMP/globmod/native.out"; then pass glob-modul
 if "$PYTHON" tools/reference/refinterp.py run "$TMP/globmod/main.agr" > "$TMP/globmod/ref.out" 2>/dev/null &&    printf '5\n9\n9\n' | cmp -s - "$TMP/globmod/ref.out"; then pass glob-module-ref-parity; else fail glob-module-ref-parity "$(cat "$TMP/globmod/ref.out" 2>/dev/null)"; fi
 cat > "$TMP/globmod/dup.agr" <<'AGR'
 import mod;
-global MOD_COUNTER: i32 = 6;
+pub global MOD_COUNTER: i32 = 6;
 i32 main() { return 0; }
 AGR
 check_rc glob-module-duplicate 1 "$LANG_BIN" check "$TMP/globmod/dup.agr"
@@ -1262,7 +1312,7 @@ check_rc doc-json 0 "$LANG_BIN" doc --check --json
 "$PYTHON" - "$TMP/out" <<'PY' && pass doc-json-schema || fail doc-json-schema
 import json,sys
 d=json.load(open(sys.argv[1]))
-assert d["schema_version"]==1 and d["ok"] is True and d["modules"]==14
+assert d["schema_version"]==1 and d["ok"] is True and d["modules"]==16
 PY
 check_rc doc-build-tmp 0 env AEGIR_DOCS_DIR="$TMP/docs" "$LANG_BIN" doc build
 if diff -r "$TMP/docs" docs/reference/stdlib >/dev/null 2>&1; then pass doc-no-drift; else fail doc-no-drift; fi
@@ -1738,6 +1788,111 @@ then
     pass native-dwarf-debug-line
 else
     fail native-dwarf-debug-line
+fi
+
+# ---------------- mainless library builds ----------------
+cat > "$TMP/libmod.agr" <<'EOF'
+pub i32 add(i32 a, i32 b) { return a + b; }
+pub struct Pair { i32 x; i32 y; }
+extern "C" i32 add_c(i32 a, i32 b) { return a + b; }
+EOF
+check_rc build-library-check 0 "$LANG_BIN" check "$TMP/libmod.agr"
+for mode in c ir header proof proof-lean cfg llvm obj asm; do
+    check_rc "build-library-emit-$mode" 0 "$LANG_BIN" build "--emit=$mode" "$TMP/libmod.agr"
+    if [ -s "$TMP/out" ]; then
+        pass "build-library-emit-nonempty-$mode"
+    else
+        fail "build-library-emit-nonempty-$mode" "empty output"
+    fi
+done
+check_rc build-library-c-output 0 "$LANG_BIN" build --emit=c "$TMP/libmod.agr"
+if ! grep -q 'int main(' "$TMP/out" && grep -q 'add_c' "$TMP/out" && grep -q 'ag_library_roots' "$TMP/out"; then
+    pass build-library-c-no-main
+else
+    fail build-library-c-no-main "expected library C without main entry"
+fi
+check_rc build-library-llvm-output 0 "$LANG_BIN" build --emit=llvm "$TMP/libmod.agr"
+if ! grep -q 'define i32 @main(' "$TMP/out" && grep -q '@add_c' "$TMP/out"; then
+    pass build-library-llvm-no-main
+else
+    fail build-library-llvm-no-main "expected LLVM library without main wrapper"
+fi
+check_rc build-library-default-object 0 "$LANG_BIN" build --no-cache "$TMP/libmod.agr" -o "$TMP/libmod.o"
+if "$PYTHON" - "$TMP/libmod.o" <<'PYLIB'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert data[:4] == b"\x7fELF" and data[4] == 2
+PYLIB
+then
+    pass build-library-default-elf
+else
+    fail build-library-default-elf "default build output is not an ELF object"
+fi
+check_rc build-library-native-object 0 "$LANG_BIN" build --backend=native --no-cache "$TMP/libmod.agr" -o "$TMP/libmod-native.o"
+if "$PYTHON" - "$TMP/libmod-native.o" <<'PYLIB'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert data[:4] == b"\x7fELF" and data[4] == 2
+PYLIB
+then
+    pass build-library-native-elf
+else
+    fail build-library-native-elf "native build output is not an ELF object"
+fi
+check_rc build-library-obj-emit 0 "$LANG_BIN" build --emit=obj "$TMP/libmod.agr"
+if "$PYTHON" - "$TMP/out" <<'PYLIB'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert data[:4] == b"\x7fELF" and data[4] == 2
+PYLIB
+then
+    pass build-library-emit-obj-elf
+else
+    fail build-library-emit-obj-elf "emit=obj output is not an ELF object"
+fi
+check_rc build-library-proof-emit 0 "$LANG_BIN" build --emit=proof "$TMP/libmod.agr"
+cp "$TMP/out" "$TMP/libmod.proof.json"
+check_rc build-library-check-proof 0 "$LANG_BIN" build --check-proof "$TMP/libmod.proof.json" "$TMP/libmod.agr"
+check_rc run-library-requires-main 1 "$LANG_BIN" run "$TMP/libmod.agr"
+if grep -q 'missing main' "$TMP/err"; then
+    pass run-library-missing-main
+else
+    fail run-library-missing-main "$(cat "$TMP/err")"
+fi
+
+# ---------------- test functions, tests/ imports, run options, fmt comments ----------------
+mkdir -p "$TMP/pkgtest/src" "$TMP/pkgtest/tests"
+cat > "$TMP/pkgtest/lang.toml" <<'EOF'
+name = "pkgtest"
+version = "0.1.0"
+EOF
+cat > "$TMP/pkgtest/src/util.agr" <<'EOF'
+pub i32 inc(i32 x) { return x + 1; }
+EOF
+cat > "$TMP/pkgtest/tests/util_test.agr" <<'EOF'
+import util;
+@test
+void test_inc() { assert(inc(4) == 5); }
+@test
+void test_bool() { assert(inc(0) == 1); }
+EOF
+check_rc test-functions-pass 0 "$LANG_BIN" test "$TMP/pkgtest/tests/util_test.agr"
+check_rc test-library-check 0 "$LANG_BIN" check "$TMP/pkgtest/tests/util_test.agr"
+cat > "$TMP/pkgtest/tests/fail_test.agr" <<'EOF'
+import util;
+@test
+void test_fail() { assert(inc(0) == 2); }
+EOF
+check_rc test-functions-fail 1 "$LANG_BIN" test "$TMP/pkgtest/tests/fail_test.agr"
+check_rc run-help 0 "$LANG_BIN" run --help
+check_rc ref-run-help 0 "$PYTHON" tools/reference/refinterp.py run --help
+check_rc run-lto 0 "$LANG_BIN" run --release --lto examples/tour/hello.agr
+printf 'i32 foo(i32 a, // first\ni32 b) {\n    return a + b;\n}\n' > "$TMP/fmt_comment.agr"
+check_rc fmt-comment-run 0 "$LANG_BIN" fmt "$TMP/fmt_comment.agr"
+if grep -q '^        i32 b) {' "$TMP/fmt_comment.agr"; then
+    pass fmt-comment-param-indent
+else
+    fail fmt-comment-param-indent
 fi
 
 # ---------------- package/cache, native cache, stdlib DAG, docs ----------------

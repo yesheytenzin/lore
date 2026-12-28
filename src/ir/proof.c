@@ -197,6 +197,24 @@ static bool classify_elided(const BcInstr *ins, uint8_t *out_proof,
         *out_mode = "unchecked_opcode";
         return true;
     }
+    if (op == BC_SLOT_LOAD_LEN_NC) {
+        *out_proof = BC_PROOF_BOUNDS;
+        *out_checked = BC_SLOT_LOAD_LEN;
+        *out_mode = "unchecked_opcode";
+        return true;
+    }
+    if (op == BC_SLOT_REF_LEN_NC) {
+        *out_proof = BC_PROOF_BOUNDS;
+        *out_checked = BC_SLOT_REF_LEN;
+        *out_mode = "unchecked_opcode";
+        return true;
+    }
+    if (op == BC_SLOT_REPLACE_LEN_NC) {
+        *out_proof = BC_PROOF_BOUNDS;
+        *out_checked = BC_SLOT_REPLACE_LEN;
+        *out_mode = "unchecked_opcode";
+        return true;
+    }
     if ((ins->operand & BC_OPF_NOCHECK) != 0 && op_is_overflow_proof(op)) {
         *out_proof = BC_PROOF_OVERFLOW;
         *out_mode = "no_check_flag";
@@ -495,7 +513,7 @@ bool bc_verify_proof_certificate(const BcModule *mod,
         *err = "invalid proof certificate verification arguments";
         return false;
     }
-    if (!bc_verify(mod, err)) {
+    if (!bc_verify_except(mod, mod->main_index < mod->nfuncs, NULL, err)) {
         return false;
     }
     trimmed_cert = trim_trailing_ws(cert_json, cert_len);

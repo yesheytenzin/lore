@@ -1,0 +1,22 @@
+// test: channel handles stored in fixed arrays and Vec
+// expect: 5
+// expect: 7
+import collections::vec;
+
+i32 main() {
+    chan a = chan_create(1);
+    chan b = chan_create(1);
+    chan[2] arr = [a, b,];
+    Vec[chan] v = vec_new[chan]();
+    vec_push[chan](&mut v, arr[0]);
+    vec_push[chan](&mut v, arr[1]);
+    chan_send(*vec_at[chan](&v, 0), 5);
+    chan_send(*vec_at[chan](&v, 1), 7);
+    i64 x = 0;
+    i64 y = 0;
+    chan_recv(a, &mut x);
+    chan_recv(b, &mut y);
+    print_i64(x); print_nl();
+    print_i64(y); print_nl();
+    return 0;
+}

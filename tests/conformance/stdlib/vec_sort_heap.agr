@@ -1,0 +1,34 @@
+// test: vec sorting, binary search, and BinaryHeap ordering
+// expect: 1 2 3 5
+// expect: 2
+// expect: 2
+// expect: 3
+// expect: 5
+import collections::vec;
+import collections::heap;
+
+i32 main() {
+    Vec[i64] v = vec_new[i64]();
+    vec_push[i64](&mut v, 5);
+    vec_push[i64](&mut v, 1);
+    vec_push[i64](&mut v, 3);
+    vec_push[i64](&mut v, 2);
+    vec_sort_i64(&mut v);
+    print_i64(vec_at_i64(&v, 0)); print_str(" ");
+    print_i64(vec_at_i64(&v, 1)); print_str(" ");
+    print_i64(vec_at_i64(&v, 2)); print_str(" ");
+    print_i64(vec_at_i64(&v, 3)); print_nl();
+    print_i64(vec_binary_search_i64(&v, 3)); print_nl();
+
+    BinaryHeap[i64] h = heap_new[i64]();
+    heap_push[i64](&mut h, 3);
+    heap_push[i64](&mut h, 5);
+    heap_push[i64](&mut h, 2);
+    Option[i64] a = heap_pop[i64](&mut h);
+    Option[i64] b = heap_pop[i64](&mut h);
+    Option[i64] c = heap_pop[i64](&mut h);
+    print_i64(option_unwrap_or[i64](a, 0)); print_nl();
+    print_i64(option_unwrap_or[i64](b, 0)); print_nl();
+    print_i64(option_unwrap_or[i64](c, 0)); print_nl();
+    return 0;
+}

@@ -35,7 +35,7 @@ entry .agr or lang.toml
 [driver/frontend] module loader
   │  stdlib/prelude auto-import; entry-relative / stdlib / dependency roots
   │  cycle detection (E0340), missing (E0341), per-module parse+sema into
-  │  one shared Program (single namespace; duplicates E0302)
+  │  one shared Program (per-module private namespaces + intentional shared pub namespace; duplicates E0302)
   ├─ [lexer/lexer] bytes → tokens (51 keywords incl. import for loop do defer goto trait impl drop unchecked const global pub f32 f64 fn throw try catch async select scope)
   ├─ [parser/parser] tokens → AST (arrays, generics/bounds, traits/impls, method calls, slices/pointers, error values, for, strings, assert, select/scope/async)
   └─ [sema/sema] types/builtins (82), generics monomorphization incl.
@@ -114,16 +114,26 @@ the binary. For non-package builds, verified/optimized encoded IR plus
 compiler/toolchain/flags/runtime-header hashes key a content-addressed object
 cache (`<cwd>/build/<config>/cache/<key>.{o,meta}`, override `LANG_CACHE`):
 hits skip C emission and `cc -c`, then link the verified object fresh and
-atomically install it; misses compile and store atomically. Large programs are
-divided into units of neighbouring functions (`build_size_split_plan`), each
-declaring only the names its own text mentions, and compiled by up to `-j`
-child processes; each unit object has its own cache entry, keyed by its C text.
-`AEGIR_C_UNIT_CODE=<instructions>` lowers the unit size for tests. Within a
+atomically install it; misses compile and store atomically. C builds emit
+only live functions reachable from entry points, exports, and initializers
+(`mark_live_functions`). Large programs are divided into units of neighbouring
+live functions (`build_size_split_plan`), with oversized functions isolated and
+at most 64 units; each unit declares only the names its own text mentions and
+units are compiled largest-first by up to `-j` child processes (default the
+number of processors, at most 16). Each unit object has its own cache entry,
+keyed by its C text. `AEGIR_C_UNIT_CODE=<instructions>` lowers the unit size
+for tests. Within a
 function, pure operations become typed C expressions and calls, traps and
 memory effects become statements with single-assignment temporaries, in bytecode
 order. Runtime
 `[runtime/rt.c]` implements traps, printing, allocation/string/buffer
-primitives, threads/channels/mutex/atomics, threaded exception state and throw-site frame snapshots (`rt_exception`/`rt_exc_*`/`rt_exc_frames`, `rt_thread_*` exception transfer for join/await/scope/detached `R0015`), generic payload/select/scope/task/wait/wake runtime entry points, tracked closure-environment/box allocation, float/add IEEE helpers, and trap frames (ABI version 7).
+primitives, threads/channels/mutex/atomics, threaded exception state and throw-site frame snapshots (`rt_exception`/`rt_exc_*`/`rt_exc_frames`, `rt_thread_*` exception transfer for join/await/scope/detached `R0015`), generic payload/select/scope/task/wait/wake runtime entry points, tracked closure-environment/box allocation, float/add IEEE helpers, and trap frames (ABI version 7). Exception frame tracking is per function that can
+throw/propagate (`throw`/`exc_check`); assert traps are inline; select wakeup
+notification is skipped when no selector is active and channel condition
+signals are skipped when no OS thread waits. Channel state is cache-line
+aligned, publishes atomic count/closed for unlocked waiter polling, and spins
+briefly before parking on its condition variable; `spawn` still maps to OS
+threads (async tasks are the separate M:N path).
 
 ## Toolkit and verification
 

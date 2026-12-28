@@ -106,7 +106,8 @@ static bool ins_effect(const BcModule *mod, const BcFunction *fn,
     if (op == BC_NOP) {
         net = 0;
     } else if ((op >= BC_PUSH_I32 && op <= BC_PUSH_STR) ||
-               op == BC_PUSH_F32 || op == BC_PUSH_F64) {
+               op == BC_PUSH_F32 || op == BC_PUSH_F64 ||
+               op == BC_PUSH_I8 || op == BC_PUSH_U8) {
         net = 1;
     } else if (op == BC_LOAD || op == BC_GLOBAL_LOAD ||
                op == BC_MAKE_GLOBAL_REF) {
@@ -115,6 +116,7 @@ static bool ins_effect(const BcModule *mod, const BcFunction *fn,
         net = -1;
     } else if (op == BC_NEG_I32 || op == BC_NEG_I64 ||
                op == BC_NEG_F32 || op == BC_NEG_F64 || op == BC_NOT_BOOL ||
+               op == BC_CHK_SHIFT8 ||
                op == BC_BITNOT_I32 || op == BC_BITNOT_I64 ||
                op == BC_BITNOT_U32 || op == BC_BITNOT_U64) {
         net = 0;
@@ -142,8 +144,13 @@ static bool ins_effect(const BcModule *mod, const BcFunction *fn,
         net = -3;
     } else if (op == BC_SLICE_LEN) {
         net = 0;
+    } else if (op == BC_VEC_SLICE) {
+        net = -1 - ((ins->imm & 1u) != 0 ? 1 : 0) -
+              ((ins->imm & 2u) != 0 ? 1 : 0);
     } else if (op == BC_ARRAY_GET || op == BC_ARRAY_GET_NC ||
+               op == BC_ARRAY_REF ||
                op == BC_STR_GET || op == BC_SLICE_GET ||
+               op == BC_SLICE_REF ||
                op == BC_PTR_ADD || op == BC_PTR_SUB) {
         net = -1;
     } else if (op == BC_ARRAY_SET_LOCAL || op == BC_ARRAY_SET_LOCAL_NC) {
@@ -160,6 +167,12 @@ static bool ins_effect(const BcModule *mod, const BcFunction *fn,
         net = -3;
     } else if (op == BC_SLOT_GET_OPT) {
         net = -2;
+    } else if (op == BC_SLOT_LOAD_LEN || op == BC_SLOT_LOAD_LEN_NC ||
+               op == BC_SLOT_REF_LEN || op == BC_SLOT_REF_LEN_NC) {
+        net = -2;
+    } else if (op == BC_SLOT_REPLACE_LEN ||
+               op == BC_SLOT_REPLACE_LEN_NC) {
+        net = -3;
     } else if (op == BC_SLOT_TRY_PUSH) {
         net = -3;
     } else {
@@ -168,6 +181,8 @@ static bool ins_effect(const BcModule *mod, const BcFunction *fn,
         if (binary_type(op, &bt, &is_cmp)) {
             (void)bt;
             (void)is_cmp;
+            net = -1;
+        } else if (op == BC_I8_MOD) {
             net = -1;
         } else if (op == BC_JMP) {
             *out_terminal = false;
@@ -208,7 +223,7 @@ static bool ins_effect(const BcModule *mod, const BcFunction *fn,
             net = -1;
         } else if (op == BC_FIELD_REF) {
             net = 0;
-        } else if (op == BC_MAKE_REF) {
+        } else if (op == BC_MAKE_REF || op == BC_ENUM_PAYLOAD_REF) {
             net = 1;
         } else if (op == BC_SPAWN) {
             net = 1 - (int32_t)(ins->imm & BC_SPAWN_NARGS_MASK);
@@ -444,6 +459,8 @@ bool analyze_function(const BcModule *mod, const BcFunction *fn,
             } else if (op == BC_PUSH_I64) { scratch[nd++] = TID_I64;
             } else if (op == BC_PUSH_U32) { scratch[nd++] = TID_U32;
             } else if (op == BC_PUSH_U64) { scratch[nd++] = TID_U64;
+            } else if (op == BC_PUSH_I8) { scratch[nd++] = TID_I8;
+            } else if (op == BC_PUSH_U8) { scratch[nd++] = TID_U8;
             } else if (op == BC_PUSH_F32) { scratch[nd++] = TID_F32;
             } else if (op == BC_PUSH_F64) { scratch[nd++] = TID_F64;
             } else if (op == BC_PUSH_BOOL) { scratch[nd++] = TID_BOOL;
@@ -473,6 +490,16 @@ bool analyze_function(const BcModule *mod, const BcFunction *fn,
             } else if (op == BC_NEG_I64) { scratch[nd - 1] = TID_I64;
             } else if (op == BC_NEG_F32) { scratch[nd - 1] = TID_F32;
             } else if (op == BC_NEG_F64) { scratch[nd - 1] = TID_F64;
+            } else if (op == BC_CHK_SHIFT8) {
+                if (nd < 1) { free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "type stack underflow";
+                    return false; }
+                scratch[nd - 1] = TID_I32;
+            } else if (op == BC_I8_MOD) {
+                if (nd < 2) { free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "type stack underflow";
+                    return false; }
+                nd -= 2; scratch[nd++] = TID_I32;
             } else if (op == BC_BITNOT_I32) { scratch[nd - 1] = TID_I32;
             } else if (op == BC_BITNOT_I64) { scratch[nd - 1] = TID_I64;
             } else if (op == BC_BITNOT_U32) { scratch[nd - 1] = TID_U32;
@@ -528,6 +555,34 @@ bool analyze_function(const BcModule *mod, const BcFunction *fn,
                     return false; }
                 nd -= 2;
                 scratch[nd++] = (TypeId)ins.operand;
+            } else if (op == BC_SLOT_LOAD_LEN ||
+                       op == BC_SLOT_LOAD_LEN_NC) {
+                if (nd < 3) { free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "type stack underflow";
+                    return false; }
+                nd -= 3;
+                scratch[nd++] = (TypeId)ins.operand;
+            } else if (op == BC_SLOT_REF_LEN ||
+                       op == BC_SLOT_REF_LEN_NC) {
+                TypeId ref_ty = bc_ref_type(mod, (TypeId)ins.operand,
+                                            (ins.imm & 1u) != 0);
+                if (ref_ty == TID_INVALID) {
+                    free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "missing reference type";
+                    return false;
+                }
+                if (nd < 3) { free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "type stack underflow";
+                    return false; }
+                nd -= 3;
+                scratch[nd++] = ref_ty;
+            } else if (op == BC_SLOT_REPLACE_LEN ||
+                       op == BC_SLOT_REPLACE_LEN_NC) {
+                if (nd < 4) { free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "type stack underflow";
+                    return false; }
+                nd -= 4;
+                scratch[nd++] = (TypeId)ins.operand;
             } else if (op == BC_SLOT_RESERVE) {
                 if (nd < 2) { free(scratch); free(next); free(queue2);
                     analysis_free(out); *err = "type stack underflow";
@@ -548,6 +603,30 @@ bool analyze_function(const BcModule *mod, const BcFunction *fn,
                     analysis_free(out); *err = "type stack underflow";
                     return false; }
                 scratch[nd - 1] = TID_STR;
+            } else if (op == BC_ARRAY_REF) {
+                const BcTypeDef *td;
+                TypeId ref_ty;
+                if (ins.operand >= mod->ntypes ||
+                    mod->types[ins.operand].kind != (uint32_t)TY_ARRAY ||
+                    ins.imm > 1u) {
+                    free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "invalid array reference";
+                    return false;
+                }
+                td = &mod->types[ins.operand];
+                ref_ty = bc_ref_type(mod, td->base, (ins.imm & 1u) != 0);
+                if (ref_ty == TID_INVALID) {
+                    free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "missing reference type";
+                    return false;
+                }
+                if (nd < 2) {
+                    free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "type stack underflow";
+                    return false;
+                }
+                nd -= 2;
+                scratch[nd++] = ref_ty;
             } else if (op == BC_SLOT_REF || op == BC_FIELD_REF) {
                 bool is_field = op == BC_FIELD_REF;
                 TypeId ref_ty = bc_ref_type(
@@ -610,6 +689,29 @@ bool analyze_function(const BcModule *mod, const BcFunction *fn,
                 }
                 nd -= 2;
                 scratch[nd++] = mod->types[st].base;
+            } else if (op == BC_SLICE_REF) {
+                TypeId st = (TypeId)ins.operand;
+                TypeId ref_ty;
+                if (nd < 2) { free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "type stack underflow";
+                    return false; }
+                if (!is_slice_kind(mod, st) || ins.imm > 1u ||
+                    (ins.imm != 0 &&
+                     mod->types[st].kind != (uint32_t)TY_SLICE_MUT)) {
+                    free(scratch); free(next); free(queue2);
+                    analysis_free(out);
+                    *err = "invalid slice element reference";
+                    return false;
+                }
+                ref_ty = bc_ref_type(mod, mod->types[st].base,
+                                      ins.imm != 0);
+                if (ref_ty == (TypeId)TID_INVALID) {
+                    free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "missing reference type";
+                    return false;
+                }
+                nd -= 2;
+                scratch[nd++] = ref_ty;
             } else if (op == BC_SLICE_SET) {
                 if (nd < 3) { free(scratch); free(next); free(queue2);
                     analysis_free(out); *err = "type stack underflow";
@@ -634,6 +736,14 @@ bool analyze_function(const BcModule *mod, const BcFunction *fn,
                     analysis_free(out); *err = "type stack underflow";
                     return false; }
                 scratch[nd - 1] = TID_I64;
+            } else if (op == BC_VEC_SLICE) {
+                int32_t pops = 2 + ((ins.imm & 1u) != 0 ? 1 : 0) +
+                               ((ins.imm & 2u) != 0 ? 1 : 0);
+                if (nd < pops) { free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "type stack underflow";
+                    return false; }
+                nd -= pops;
+                scratch[nd++] = (TypeId)ins.operand;
             } else if (op == BC_PTR_ADD || op == BC_PTR_SUB) {
                 if (nd < 2) { free(scratch); free(next); free(queue2);
                     analysis_free(out); *err = "type stack underflow";
@@ -750,6 +860,25 @@ bool analyze_function(const BcModule *mod, const BcFunction *fn,
                     analysis_free(out); *err = "type stack underflow";
                     return false; }
                 scratch[nd - 1] = td->variants[variant].field_types[field];
+            } else if (op == BC_ENUM_PAYLOAD_REF) {
+                const BcTypeDef *td;
+                uint32_t variant = (uint32_t)(ins.imm & UINT32_MAX);
+                uint32_t field = (uint32_t)(ins.imm >> 32);
+                TypeId ref_ty;
+                if (ins.operand >= fn->local_count) {
+                    free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "invalid enum payload reference";
+                    return false;
+                }
+                td = &mod->types[fn->local_types[ins.operand]];
+                ref_ty = bc_ref_type(
+                    mod, td->variants[variant].field_types[field], false);
+                if (ref_ty == TID_INVALID) {
+                    free(scratch); free(next); free(queue2);
+                    analysis_free(out); *err = "missing reference type";
+                    return false;
+                }
+                scratch[nd++] = ref_ty;
             } else if (op == BC_MAKE_REF) {
                 TypeId ref_ty = bc_ref_type(
                     mod, fn->local_types[ins.operand], ins.imm != 0);

@@ -11,14 +11,16 @@ module graph is acyclic and checked in CI (`tools/docs/check_stdlib_dag.py`).
 |---|---|---|---|
 | `prelude` (auto-imported) | `prelude.agr` | stable | `Option<T>`, `Result<T, E>`, unwrap/predicate helpers |
 | `core` | `core/mod.agr` | stable | numeric min/max/clamp/abs, checked conversions |
-| `collections::vec` | `collections/vec.agr` | stable | growable `Vec<T>` over explicit slot buffers |
-| `collections::map` | `collections/map.agr` | stable | insertion-ordered `Map<K, V>` (linear scan) |
+| `collections::vec` | `collections/vec.agr` | stable | growable `Vec<T>` over explicit slot buffers; `&v[..]`/`&v[lo..hi]` give checked slice views for sliceable element types |
+| `collections::map` | `collections/map.agr` | stable | insertion-ordered hash `Map<K, V>` with linear fallback for small maps |
 | `collections::set` | `collections/set.agr` | stable | `Set<T>` over explicit slot buffers |
 | `collections::lockfree` | `collections/lockfree.agr` | stable | unchecked-gated raw-pointer Treiber stack and Michael-Scott queue |
 | `collections::arena` | `collections/arena.agr` | stable | growable RAII region allocator `Arena` for `i64` slots |
-| `text::string` | `text/string.agr` | stable | byte-string prefix/search/trim/format/parse |
+| `collections::heap` | `collections/heap.agr` | stable | generic binary min-heap `BinaryHeap<T>` over `Ordered` values |
+| `text::string` | `text/string.agr` | stable | byte-string prefix/search/trim/format/parse and slice/byte-to-text conversion helpers |
+| `text::stringbuf` | `text/stringbuf.agr` | stable | `StringBuf` balanced-chunk text builder and `Vec[u8]` byte-to-text helper |
 | `io` | `io/mod.agr` | stable | stdout/stderr line helpers |
-| `math` | `math/mod.agr` | stable | unsigned gcd/lcm/isqrt, clamp, seedable LCG `Rng` |
+| `math` | `math/mod.agr` | stable | unsigned gcd/lcm/isqrt, float sqrt/exp/ln/pow/sin/cos/floor/ceil, clamp, seedable LCG `Rng` |
 | `os` | `os/mod.agr` | stable | platform constants, channel/mutex/atomic wrappers |
 | `testing` | `testing/mod.agr` | stable | assertion helpers (explicit import) |
 | `sync` | `sync.agr` | stable | RAII `MutexGuard` over `mutex` handles |
@@ -31,6 +33,8 @@ Declared imports between stdlib modules must match this DAG:
 prelude      (no imports; auto-imported by every compilation)
 math     -> core
 sync     (builtins + drop only; no stdlib imports)
+text::stringbuf -> collections::vec, text::string
+collections::heap -> collections::vec
 all other modules: no stdlib module imports
 ```
 
@@ -62,7 +66,7 @@ or if the graph has a cycle.
 
 ## Tests
 
-- Conformance: `tests/conformance/stdlib/<module>/*.agr`
+- Conformance: `tests/conformance/stdlib/<module>/*.agr` (including `string_bytes.agr` for the `u8` byte-to-text helpers)
 - Doc examples: `aegir test --docs`
 - Hot-path benchmarks: `benchmarks/vec/`, `benchmarks/strings/`
 - `aegir verify` runs over stdlib contracts; `aegir lint` and `aegir fmt --check`

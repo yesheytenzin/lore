@@ -1,0 +1,20 @@
+// test: a slice over a field of a local Vec cannot escape
+// expect-error: E0408
+import collections::vec;
+
+struct Point {
+    i32 x;
+}
+
+struct Holder {
+    Vec[Point] pts;
+}
+
+&[Point] leak() {
+    Holder h = Holder { pts: vec_new[Point]() };
+    return &h.pts[..];
+}
+
+i32 main() {
+    return 0;
+}

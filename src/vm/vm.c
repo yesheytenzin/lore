@@ -43,8 +43,10 @@ struct VmSliceBuf {
 struct Value {
     TypeId type;
     union {
+        int8_t i8;
         int32_t i32;
         int64_t i64;
+        uint8_t u8;
         uint32_t u32;
         uint64_t u64;
         float f32;
@@ -241,6 +243,7 @@ static VmModuleRef *vm_module_clone(const BcModule *src, TrapCode *trap) {
                 uint64_t bits = g->init_bits;
                 switch (gk) {
                 case TY_BOOL: v->v.b = bits != 0; break;
+                case TY_I8: v->v.i8 = (int8_t)(uint8_t)bits; break;
                 case TY_I32: v->v.i32 = (int32_t)(uint32_t)bits; break;
                 case TY_I64: {
                     int64_t x;
@@ -248,6 +251,7 @@ static VmModuleRef *vm_module_clone(const BcModule *src, TrapCode *trap) {
                     v->v.i64 = x;
                     break;
                 }
+                case TY_U8: v->v.u8 = (uint8_t)bits; break;
                 case TY_U32: v->v.u32 = (uint32_t)bits; break;
                 case TY_U64: v->v.u64 = bits; break;
                 default: break;
@@ -271,6 +275,22 @@ static TypeKind vm_kind(const BcModule *mod, TypeId id) {
         return TY_VOID;
     }
     return (TypeKind)td->kind;
+}
+
+static Value make_i8(int8_t v) {
+    Value out;
+    memset(&out, 0, sizeof(out));
+    out.type = TID_I8;
+    out.v.i8 = v;
+    return out;
+}
+
+static Value make_u8(uint8_t v) {
+    Value out;
+    memset(&out, 0, sizeof(out));
+    out.type = TID_U8;
+    out.v.u8 = v;
+    return out;
 }
 
 static Value make_i32(int32_t v) {
@@ -959,8 +979,10 @@ static bool vm_scalar_bits_of(const Value *v, uint64_t *out) {
     }
     switch (v->type) {
     case TID_BOOL: *out = v->v.b ? 1u : 0u; return true;
+    case TID_I8: *out = (uint64_t)(uint8_t)v->v.i8; return true;
     case TID_I32: *out = (uint64_t)(uint32_t)v->v.i32; return true;
     case TID_I64: memcpy(out, &v->v.i64, sizeof(*out)); return true;
+    case TID_U8: *out = (uint64_t)v->v.u8; return true;
     case TID_U32: *out = (uint64_t)v->v.u32; return true;
     case TID_U64: *out = v->v.u64; return true;
     default: return false;
@@ -972,8 +994,10 @@ static bool vm_scalar_from_bits(TypeId t, uint64_t bits, Value *out) {
     out->type = t;
     switch ((TypeKind)t) {
     case TY_BOOL: out->v.b = bits != 0u; return true;
+    case TY_I8: out->v.i8 = (int8_t)(uint8_t)bits; return true;
     case TY_I32: out->v.i32 = (int32_t)(uint32_t)bits; return true;
     case TY_I64: memcpy(&out->v.i64, &bits, sizeof(bits)); return true;
+    case TY_U8: out->v.u8 = (uint8_t)bits; return true;
     case TY_U32: out->v.u32 = (uint32_t)bits; return true;
     case TY_U64: out->v.u64 = bits; return true;
     default: return false;
@@ -982,7 +1006,7 @@ static bool vm_scalar_from_bits(TypeId t, uint64_t bits, Value *out) {
 
 static uint32_t vm_atomic_width_of(TypeId t) {
     switch ((TypeKind)t) {
-    case TY_BOOL: return 8u;
+    case TY_BOOL: case TY_I8: case TY_U8: return 8u;
     case TY_I32: case TY_U32: return 32u;
     case TY_I64: case TY_U64: return 64u;
     default: return 0u;
@@ -1050,6 +1074,10 @@ static bool vm_do_builtin(VmState *vm, const Frame *fr, uint32_t bid,
         return vm_write_stdout("false", 5, trap);
     case BI_PRINT_NL:
         return vm_write_stdout("\n", 1, trap);
+    case BI_PRINT_I8:
+        return vm_print_i32((int32_t)args[0].v.i8, trap);
+    case BI_PRINT_U8:
+        return vm_print_u32((uint32_t)args[0].v.u8, trap);
     case BI_CHAN_CREATE: {
         RtChan *c = rt_chan_create_typed(args[0].v.i32,
                                          (uint32_t)sizeof(Value));
@@ -1317,6 +1345,9 @@ static bool vm_do_builtin(VmState *vm, const Frame *fr, uint32_t bid,
     case BI_THREAD_YIELD:
         rt_thread_yield();
         return true;
+    case BI_EXIT:
+        rt_exit(args[0].v.i32);
+        return true;
     case BI_CLOCK_NOW_MS:
         return vm_push(vm, make_i64(rt_clock_now_ms()), trap);
     case BI_TIMER_AFTER:
@@ -1474,7 +1505,7 @@ static bool vm_do_builtin(VmState *vm, const Frame *fr, uint32_t bid,
         uint32_t n = 0;
         if ((uint64_t)(args[0].v.str.len & RT_STR_LEN_MASK) +
                 (uint64_t)(args[1].v.str.len & RT_STR_LEN_MASK) >
-            65535u) {
+            (uint64_t)RT_STR_LEN_MASK) {
             *trap = VM_TRAP_R0013;
             return false;
         }
@@ -1526,6 +1557,8 @@ static bool vm_do_builtin(VmState *vm, const Frame *fr, uint32_t bid,
     case BI_SLOT_STORE:
     case BI_SLOT_GET_OPT:
     case BI_SLOT_TRY_PUSH:
+    case BI_SLOT_LOAD_LEN:
+    case BI_SLOT_REPLACE_LEN:
         *trap = VM_TRAP_R0000;
         return false;
     case BI_EPRINT_STR:
@@ -1535,7 +1568,8 @@ static bool vm_do_builtin(VmState *vm, const Frame *fr, uint32_t bid,
     case BI_EPRINT_NL:
         (void)rt_write_stderr("\n", 1);
         return true;
-    case BI_FS_READ_FILE: {
+    case BI_FS_READ_FILE:
+    case BI_FS_LIST_DIR: {
         const uint8_t *data = NULL;
         uint32_t len = 0;
         Value *ref = args[1].v.ref;
@@ -1546,8 +1580,11 @@ static bool vm_do_builtin(VmState *vm, const Frame *fr, uint32_t bid,
             *trap = VM_TRAP_R0000;
             return false;
         }
-        ok = rt_fs_read_file(args[0].v.str.data, args[0].v.str.len,
-                             &data, &len);
+        ok = (bid == BI_FS_LIST_DIR)
+                 ? rt_fs_list_dir(args[0].v.str.data, args[0].v.str.len,
+                                  &data, &len)
+                 : rt_fs_read_file(args[0].v.str.data, args[0].v.str.len,
+                                   &data, &len);
         if (ok) {
             *ref = make_str(data, len);
         }
@@ -2240,7 +2277,7 @@ static bool vm_neg_float64(VmState *vm, const Frame *fr, TrapCode *trap) {
 }
 
 static bool vm_cast(VmState *vm, const Frame *fr, TypeId target,
-                    TrapCode *trap) {
+                    bool checked, TrapCode *trap) {
     Value v;
     uint64_t raw = 0;
     TypeKind tk;
@@ -2250,6 +2287,41 @@ static bool vm_cast(VmState *vm, const Frame *fr, TypeId target,
     }
     sk = vm_kind(vm->mod, v.type);
     tk = vm_kind(vm->mod, target);
+    if (checked && (tk == TY_I8 || tk == TY_U8) &&
+        typekind_is_integer(sk)) {
+        bool ok = true;
+        if (typekind_is_signed_int(sk)) {
+            int64_t sv = 0;
+            switch (sk) {
+            case TY_I8: sv = (int64_t)v.v.i8; break;
+            case TY_I32: sv = (int64_t)v.v.i32; break;
+            case TY_I64: sv = v.v.i64; break;
+            default: ok = false; break;
+            }
+            if (ok) {
+                if (tk == TY_I8) {
+                    ok = sv >= -128 && sv <= 127;
+                } else {
+                    ok = sv >= 0 && sv <= 255;
+                }
+            }
+        } else {
+            uint64_t uv = 0;
+            switch (sk) {
+            case TY_U8: uv = (uint64_t)v.v.u8; break;
+            case TY_U32: uv = (uint64_t)v.v.u32; break;
+            case TY_U64: uv = v.v.u64; break;
+            default: ok = false; break;
+            }
+            if (ok) {
+                ok = tk == TY_I8 ? uv <= 127u : uv <= 255u;
+            }
+        }
+        if (!ok) {
+            *trap = VM_TRAP_R0002;
+            return false;
+        }
+    }
     if (tk == TY_PTR || tk == TY_PTR_MUT) {
         const BcTypeDef *std = vm_type(vm->mod, v.type);
         const BcTypeDef *dtd = vm_type(vm->mod, target);
@@ -2291,6 +2363,12 @@ static bool vm_cast(VmState *vm, const Frame *fr, TypeId target,
         if (tk == TY_F64) {
             return vm_push(vm, make_f64(rt_f64_from_f32(f)), trap);
         }
+        if (tk == TY_I8) {
+            return vm_push(vm, make_i8(rt_f32_to_i8(f)), trap);
+        }
+        if (tk == TY_U8) {
+            return vm_push(vm, make_u8(rt_f32_to_u8(f)), trap);
+        }
         if (tk == TY_I32) {
             return vm_push(vm, make_i32(rt_f32_to_i32(f)), trap);
         }
@@ -2312,6 +2390,12 @@ static bool vm_cast(VmState *vm, const Frame *fr, TypeId target,
         if (tk == TY_F32) {
             return vm_push(vm, make_f32(rt_f32_from_f64(d)), trap);
         }
+        if (tk == TY_I8) {
+            return vm_push(vm, make_i8(rt_f64_to_i8(d)), trap);
+        }
+        if (tk == TY_U8) {
+            return vm_push(vm, make_u8(rt_f64_to_u8(d)), trap);
+        }
         if (tk == TY_I32) {
             return vm_push(vm, make_i32(rt_f64_to_i32(d)), trap);
         }
@@ -2330,6 +2414,12 @@ static bool vm_cast(VmState *vm, const Frame *fr, TypeId target,
     switch (sk) {
     case TY_BOOL:
         raw = v.v.b ? 1u : 0u;
+        break;
+    case TY_I8:
+        raw = (uint64_t)(int64_t)v.v.i8;
+        break;
+    case TY_U8:
+        raw = (uint64_t)v.v.u8;
         break;
     case TY_I32:
         raw = (uint64_t)(int64_t)v.v.i32;
@@ -2358,6 +2448,14 @@ static bool vm_cast(VmState *vm, const Frame *fr, TypeId target,
             fv = v.v.b ? 1.0f : 0.0f;
             dv = v.v.b ? 1.0 : 0.0;
             break;
+        case TY_I8:
+            fv = rt_f32_from_i32((int32_t)v.v.i8);
+            dv = rt_f64_from_i32((int32_t)v.v.i8);
+            break;
+        case TY_U8:
+            fv = rt_f32_from_u32((uint32_t)v.v.u8);
+            dv = rt_f64_from_u32((uint32_t)v.v.u8);
+            break;
         case TY_I32:
             fv = rt_f32_from_i32(v.v.i32);
             dv = rt_f64_from_i32(v.v.i32);
@@ -2376,6 +2474,13 @@ static bool vm_cast(VmState *vm, const Frame *fr, TypeId target,
             break;
         }
         return vm_push(vm, is32 ? make_f32(fv) : make_f64(dv), trap);
+    }
+    if (tk == TY_I8) {
+        return vm_push(vm, make_i8((int8_t)(uint8_t)(raw & UINT64_C(0xFF))),
+                       trap);
+    }
+    if (tk == TY_U8) {
+        return vm_push(vm, make_u8((uint8_t)(raw & UINT64_C(0xFF))), trap);
     }
     if (tk == TY_I32) {
         uint32_t low = (uint32_t)(raw & UINT32_MAX);
@@ -2596,6 +2701,7 @@ static bool vm_tls_init(VmState *vm) {
             uint64_t bits = g->init_bits;
             switch (gk) {
             case TY_BOOL: v->v.b = bits != 0; break;
+            case TY_I8: v->v.i8 = (int8_t)(uint8_t)bits; break;
             case TY_I32: v->v.i32 = (int32_t)(uint32_t)bits; break;
             case TY_I64: {
                 int64_t x;
@@ -2603,6 +2709,7 @@ static bool vm_tls_init(VmState *vm) {
                 v->v.i64 = x;
                 break;
             }
+            case TY_U8: v->v.u8 = (uint8_t)bits; break;
             case TY_U32: v->v.u32 = (uint32_t)bits; break;
             case TY_U64: v->v.u64 = bits; break;
             default: break;
@@ -2797,6 +2904,16 @@ static bool vm_global_load(VmState *vm, uint32_t idx, Value *out,
             *out = make_bool(b);
             return true;
         }
+        case TY_I8: {
+            int8_t x = __atomic_load_n(&cell->v.i8, __ATOMIC_SEQ_CST);
+            *out = make_i8(x);
+            return true;
+        }
+        case TY_U8: {
+            uint8_t x = __atomic_load_n(&cell->v.u8, __ATOMIC_SEQ_CST);
+            *out = make_u8(x);
+            return true;
+        }
         case TY_I32: {
             int32_t x = __atomic_load_n(&cell->v.i32, __ATOMIC_SEQ_CST);
             *out = make_i32(x);
@@ -2889,6 +3006,12 @@ static bool vm_global_store(VmState *vm, const Frame *fr, uint32_t idx,
         switch (k) {
         case TY_BOOL:
             __atomic_store_n(&cell->v.b, val.v.b, __ATOMIC_SEQ_CST);
+            return true;
+        case TY_I8:
+            __atomic_store_n(&cell->v.i8, val.v.i8, __ATOMIC_SEQ_CST);
+            return true;
+        case TY_U8:
+            __atomic_store_n(&cell->v.u8, val.v.u8, __ATOMIC_SEQ_CST);
             return true;
         case TY_I32:
             __atomic_store_n(&cell->v.i32, val.v.i32, __ATOMIC_SEQ_CST);
@@ -3010,6 +3133,59 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
                 goto finish;
             }
             break;
+        case BC_PUSH_I8:
+            if (ins.imm > 255u) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            if (!vm_push(&vm,
+                         make_i8((int8_t)(uint8_t)ins.imm), &trap)) {
+                goto finish;
+            }
+            break;
+        case BC_PUSH_U8:
+            if (ins.imm > 255u) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            if (!vm_push(&vm, make_u8((uint8_t)ins.imm), &trap)) {
+                goto finish;
+            }
+            break;
+        case BC_CHK_SHIFT8: {
+            Value cv;
+            if (!vm_pop_typed(&vm, fr, TID_I32, &cv, &trap)) {
+                goto finish;
+            }
+            if (cv.v.i32 < 0 || cv.v.i32 >= 8) {
+                trap = VM_TRAP_R0002;
+                goto finish;
+            }
+            if (!vm_push(&vm, cv, &trap)) {
+                goto finish;
+            }
+            break;
+        }
+        case BC_I8_MOD: {
+            Value rv;
+            Value lv;
+            if (!vm_pop_typed(&vm, fr, TID_I32, &rv, &trap) ||
+                !vm_pop_typed(&vm, fr, TID_I32, &lv, &trap)) {
+                goto finish;
+            }
+            if (rv.v.i32 == 0) {
+                trap = VM_TRAP_R0001_MOD;
+                goto finish;
+            }
+            if (lv.v.i32 == -128 && rv.v.i32 == -1) {
+                trap = VM_TRAP_R0002;
+                goto finish;
+            }
+            if (!vm_push(&vm, make_i32(lv.v.i32 % rv.v.i32), &trap)) {
+                goto finish;
+            }
+            break;
+        }
         case BC_PUSH_F32:
             if (ins.imm > UINT64_C(0xFFFFFFFF)) {
                 trap = VM_TRAP_R0000;
@@ -3638,6 +3814,46 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             }
             break;
         }
+        case BC_ENUM_PAYLOAD_REF: {
+            const BcTypeDef *td;
+            uint32_t variant = (uint32_t)(ins.imm & UINT32_MAX);
+            uint32_t field = (uint32_t)(ins.imm >> 32);
+            TypeId et;
+            TypeId pty;
+            TypeId ref_ty;
+            if (ins.operand >= fn->local_count || fr->locals == NULL ||
+                ins.operand >= fr->local_count) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            et = fn->local_types[ins.operand];
+            td = vm_type(module, et);
+            if (td == NULL || td->kind != (uint32_t)TY_ENUM ||
+                variant >= td->nvariants ||
+                field >= td->variants[variant].nfields) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            pty = td->variants[variant].field_types[field];
+            ref_ty = bc_ref_type(module, pty, false);
+            if (ref_ty == TID_INVALID ||
+                fr->locals[ins.operand].type != et ||
+                fr->locals[ins.operand].v.agg == NULL ||
+                fr->locals[ins.operand].v.agg->type_id != et ||
+                fr->locals[ins.operand].v.agg->tag != variant ||
+                field >= fr->locals[ins.operand].v.agg->nfields) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            if (!vm_push(&vm,
+                         make_ref(ref_ty,
+                                  &fr->locals[ins.operand]
+                                       .v.agg->fields[field]),
+                         &trap)) {
+                goto finish;
+            }
+            break;
+        }
         case BC_MAKE_REF: {
             TypeId local_ty;
             TypeId ref_ty;
@@ -3779,7 +3995,8 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             break;
         }
         case BC_CAST:
-            if (!vm_cast(&vm, fr, (TypeId)ins.operand, &trap)) {
+            if (!vm_cast(&vm, fr, (TypeId)ins.operand,
+                         (ins.imm & 1u) != 0u, &trap)) {
                 goto finish;
             }
             break;
@@ -4229,6 +4446,135 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             }
             break;
         }
+        case BC_SLOT_LOAD_LEN:
+        case BC_SLOT_LOAD_LEN_NC: {
+            Value lenv;
+            Value idxv;
+            Value bv;
+            VmBuf *b;
+            TypeId t = (TypeId)ins.operand;
+            bool checked = op == BC_SLOT_LOAD_LEN;
+            if (t >= module->ntypes || module->types[t].kind == 0u) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            if (!vm_pop_typed(&vm, fr, TID_I64, &lenv, &trap) ||
+                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
+                !vm_pop_typed(&vm, fr, TID_BUF, &bv, &trap)) {
+                goto finish;
+            }
+            b = bv.v.vbuf;
+            if (b == NULL) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            if (checked &&
+                (lenv.v.i64 <= 0 ||
+                 (uint64_t)idxv.v.i64 >= (uint64_t)lenv.v.i64)) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (idxv.v.i64 < 0 ||
+                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap ||
+                b->items == NULL) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (b->items[(size_t)idxv.v.i64].type != t) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            if (!vm_push(&vm, b->items[(size_t)idxv.v.i64], &trap)) {
+                goto finish;
+            }
+            break;
+        }
+        case BC_SLOT_REF_LEN:
+        case BC_SLOT_REF_LEN_NC: {
+            Value lenv;
+            Value idxv;
+            Value bv;
+            VmBuf *b;
+            TypeId t = (TypeId)ins.operand;
+            TypeId ref_ty = bc_ref_type(module, t, ins.imm != 0);
+            bool checked = op == BC_SLOT_REF_LEN;
+            if (!vm_pop_typed(&vm, fr, TID_I64, &lenv, &trap) ||
+                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
+                !vm_pop_typed(&vm, fr, TID_BUF, &bv, &trap)) {
+                goto finish;
+            }
+            b = bv.v.vbuf;
+            if (b == NULL) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            if (checked &&
+                (lenv.v.i64 <= 0 ||
+                 (uint64_t)idxv.v.i64 >= (uint64_t)lenv.v.i64)) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (idxv.v.i64 < 0 ||
+                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap ||
+                b->items == NULL) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (ref_ty == TID_INVALID ||
+                b->items[(size_t)idxv.v.i64].type != t) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            if (!vm_push(&vm, make_ref(ref_ty, &b->items[(size_t)idxv.v.i64]),
+                         &trap)) {
+                goto finish;
+            }
+            break;
+        }
+        case BC_SLOT_REPLACE_LEN:
+        case BC_SLOT_REPLACE_LEN_NC: {
+            Value sval;
+            Value lenv;
+            Value idxv;
+            Value bv;
+            Value oldv;
+            VmBuf *b;
+            TypeId t = (TypeId)ins.operand;
+            bool checked = op == BC_SLOT_REPLACE_LEN;
+            if (!vm_pop_typed(&vm, fr, t, &sval, &trap) ||
+                !vm_pop_typed(&vm, fr, TID_I64, &lenv, &trap) ||
+                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
+                !vm_pop_typed(&vm, fr, TID_BUF, &bv, &trap)) {
+                goto finish;
+            }
+            b = bv.v.vbuf;
+            if (b == NULL) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            if (checked &&
+                (lenv.v.i64 <= 0 ||
+                 (uint64_t)idxv.v.i64 >= (uint64_t)lenv.v.i64)) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (idxv.v.i64 < 0 ||
+                (uint64_t)idxv.v.i64 >= (uint64_t)b->cap ||
+                b->items == NULL) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (b->items[(size_t)idxv.v.i64].type != t) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            oldv = b->items[(size_t)idxv.v.i64];
+            b->items[(size_t)idxv.v.i64] = sval;
+            if (!vm_push(&vm, oldv, &trap)) {
+                goto finish;
+            }
+            break;
+        }
         case BC_BOX_FREE: {
             Value bv;
             if (!vm_pop_typed(&vm, fr, (TypeId)ins.operand, &bv, &trap)) {
@@ -4301,6 +4647,53 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
                 goto finish;
             }
             if (!vm_push(&vm, make_ref(ref_ty, &b->items[(size_t)idxv.v.i64]),
+                         &trap)) {
+                goto finish;
+            }
+            break;
+        }
+        case BC_ARRAY_REF: {
+            const BcTypeDef *td = vm_type(module, (TypeId)ins.operand);
+            const BcTypeDef *rtd;
+            TypeId arr_ty = (TypeId)ins.operand;
+            bool want_mut = (ins.imm & 1u) != 0u;
+            TypeId ref_ty;
+            Value idxv;
+            Value rv;
+            if (td == NULL || td->kind != (uint32_t)TY_ARRAY ||
+                ins.imm > 1u) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            ref_ty = bc_ref_type(module, td->base, want_mut);
+            if (ref_ty == TID_INVALID ||
+                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
+                !vm_pop_any(&vm, fr, &rv, &trap)) {
+                goto finish;
+            }
+            rtd = vm_type(module, rv.type);
+            if (rtd == NULL ||
+                (rtd->kind != (uint32_t)TY_REF_SHARED &&
+                 rtd->kind != (uint32_t)TY_REF_MUT) ||
+                (want_mut && rtd->kind != (uint32_t)TY_REF_MUT) ||
+                rtd->base != arr_ty || rv.v.ref == NULL ||
+                rv.v.ref->type != arr_ty ||
+                rv.v.ref->v.agg == NULL ||
+                rv.v.ref->v.agg->type_id != arr_ty) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            if (idxv.v.i64 < 0 ||
+                (uint64_t)idxv.v.i64 >= (uint64_t)td->array_len ||
+                (uint64_t)idxv.v.i64 >=
+                    (uint64_t)rv.v.ref->v.agg->nfields) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (!vm_push(&vm, make_ref(
+                                  ref_ty,
+                                  &rv.v.ref->v.agg
+                                       ->fields[(size_t)idxv.v.i64]),
                          &trap)) {
                 goto finish;
             }
@@ -4534,6 +4927,69 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             }
             break;
         }
+        case BC_VEC_SLICE: {
+            Value hiv;
+            Value lov;
+            Value lenv;
+            Value bufv;
+            const BcTypeDef *std = vm_type(module, (TypeId)ins.operand);
+            VmBuf *b;
+            Value *items;
+            int64_t lo = 0;
+            int64_t hi;
+            int64_t len;
+            uint64_t flags = ins.imm;
+            if (std == NULL ||
+                (std->kind != (uint32_t)TY_SLICE_SHARED &&
+                 std->kind != (uint32_t)TY_SLICE_MUT) ||
+                (flags & ~UINT64_C(3)) != 0) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            if ((flags & 2u) != 0) {
+                if (!vm_pop_typed(&vm, fr, TID_I64, &hiv, &trap)) {
+                    goto finish;
+                }
+                hi = hiv.v.i64;
+            } else {
+                hi = 0;
+            }
+            if ((flags & 1u) != 0) {
+                if (!vm_pop_typed(&vm, fr, TID_I64, &lov, &trap)) {
+                    goto finish;
+                }
+                lo = lov.v.i64;
+            }
+            if (!vm_pop_typed(&vm, fr, TID_I64, &lenv, &trap) ||
+                !vm_pop_typed(&vm, fr, TID_BUF, &bufv, &trap)) {
+                goto finish;
+            }
+            len = lenv.v.i64;
+            if ((flags & 2u) == 0) {
+                hi = len;
+            }
+            if (len < 0 || lo < 0 || hi < lo || hi > len) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            b = bufv.v.vbuf;
+            if (b == NULL) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            items = b->items == NULL ? NULL
+                                     : b->items + (size_t)lo;
+            if (hi > lo && items == NULL) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (!vm_push(&vm,
+                         make_slice((TypeId)ins.operand, items,
+                                    (uint64_t)(hi - lo)), &trap)) {
+                goto finish;
+            }
+            break;
+        }
         case BC_SLICE_GET: {
             Value idxv;
             Value slv;
@@ -4557,6 +5013,44 @@ static VmResult vm_exec(VmState *vmp, bool require_i32) {
             }
             if (!vm_push(&vm,
                          slv.v.slice.items[(size_t)idxv.v.i64], &trap)) {
+                goto finish;
+            }
+            break;
+        }
+        case BC_SLICE_REF: {
+            Value idxv;
+            Value slv;
+            const BcTypeDef *std;
+            TypeId ref_ty;
+            if ((ins.imm & ~UINT64_C(1)) != 0 ||
+                !vm_pop_typed(&vm, fr, TID_I64, &idxv, &trap) ||
+                !vm_pop_any(&vm, fr, &slv, &trap)) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            std = vm_type(module, slv.type);
+            if (std == NULL ||
+                (std->kind != (uint32_t)TY_SLICE_SHARED &&
+                 std->kind != (uint32_t)TY_SLICE_MUT) ||
+                ((ins.imm & 1u) != 0 &&
+                 std->kind != (uint32_t)TY_SLICE_MUT)) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            ref_ty = bc_ref_type(module, std->base, (ins.imm & 1u) != 0);
+            if (ref_ty == TID_INVALID) {
+                trap = VM_TRAP_R0000;
+                goto finish;
+            }
+            if (idxv.v.i64 < 0 ||
+                (uint64_t)idxv.v.i64 >= slv.v.slice.len ||
+                slv.v.slice.items == NULL) {
+                trap = VM_TRAP_R0010;
+                goto finish;
+            }
+            if (!vm_push(&vm, make_ref(ref_ty,
+                                       &slv.v.slice.items[(size_t)idxv.v.i64]),
+                         &trap)) {
                 goto finish;
             }
             break;

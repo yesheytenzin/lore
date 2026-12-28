@@ -1,0 +1,110 @@
+// test: Vec slices of structs with Copy field reads, helpers, loops, mutation, and nested fields
+// expect: 1 2
+// expect: 3
+// expect: 2
+// expect: 10
+// expect: 3 r1
+// expect: 11 6
+// expect: 13 10
+import collections::vec;
+
+@copy struct Pair {
+    i32 a;
+    i32 b;
+}
+
+struct Inner {
+    i32 lo;
+    i32 hi;
+}
+
+struct Record {
+    i32 id;
+    Inner span;
+    str name;
+}
+
+&Record slice_at[T](&[T] s, i64 i) {
+    return &s[i];
+}
+
+i32 span_sum(&[Record] s) {
+    i64 i = 0;
+    i64 n = slice_len(s);
+    i32 total = 0;
+    while (i < n) {
+        total = total + s[i].span.lo + s[i].span.hi;
+        i = i + 1;
+    }
+    return total;
+}
+
+void shift_fields(&mut [Record] s) {
+    i64 i = 0;
+    while (i < slice_len(s)) {
+        s[i].span.lo += 1;
+        s[i].span.hi += 2;
+        i = i + 1;
+    }
+}
+
+void set_id(&mut Record r, i32 v) {
+    r.id = v;
+}
+
+i32 pair_sum(&[Pair] s) {
+    return s[0].a + s[0].b;
+}
+
+i32 main() {
+    Vec[Pair] pairs = vec_new[Pair]();
+    vec_push[Pair](&mut pairs, Pair { a: 1, b: 2 });
+    &[Pair] ps = &pairs[..];
+    Pair p = ps[0];
+    print_i32(p.a);
+    print_str(" ");
+    print_i32(p.b);
+    print_nl();
+    print_i32(pair_sum(ps));
+    print_nl();
+
+    Vec[Record] v = vec_new[Record]();
+    vec_push[Record](&mut v, Record {
+        id: 3,
+        span: Inner { lo: 1, hi: 2 },
+        name: str_concat("r", "1")
+    });
+    vec_push[Record](&mut v, Record {
+        id: 4,
+        span: Inner { lo: 3, hi: 4 },
+        name: str_concat("r", "2")
+    });
+    {
+        &[Record] s = &v[..];
+        print_i32(slice_at[Record](s, 0).span.hi);
+        print_nl();
+        print_i32(span_sum(s));
+        print_nl();
+        &Record r = &s[0];
+        print_i32(r.id);
+        print_str(" ");
+        print_str(r.name);
+        print_nl();
+    }
+    {
+        &mut [Record] m = &mut v[..];
+        shift_fields(m);
+        set_id(&mut m[0], 11);
+        set_id(&mut m[1], 12);
+        m[1].id += 1;
+        print_i32(m[0].id);
+        print_str(" ");
+        print_i32(m[0].span.lo + m[0].span.hi);
+        print_nl();
+        print_i32(m[1].id);
+        print_str(" ");
+        print_i32(m[1].span.lo + m[1].span.hi);
+        print_nl();
+    }
+    return 0;
+}

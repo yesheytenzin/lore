@@ -1,0 +1,20 @@
+// test: inferred generic method type arguments are checked against bounds
+// expect-error: E0363
+// expect-error-span: 18:7-18:13
+trait Show {
+    i32 show(Self v);
+}
+impl Show for i32 {
+    i32 show(i32 v) { return v; }
+}
+trait Convert {
+    i64 to_i64[U: Show](Self v, U tag);
+}
+impl Convert for i32 {
+    i64 to_i64[U: Show](i32 v, U tag) { return v as i64; }
+}
+i32 main() {
+    i32 x = 1;
+    x.to_i64(true);
+    return 0;
+}

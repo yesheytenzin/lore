@@ -115,6 +115,8 @@ static void initial_bytes(const BcGlobal *g, TypeKind kind, uint8_t out[16]) {
     }
     if (kind == TY_BOOL) {
         out[0] = v != 0u ? 1u : 0u;
+    } else if (kind == TY_I8 || kind == TY_U8) {
+        out[0] = (uint8_t)(v & 0xFFu);
     } else if (kind == TY_I32 || kind == TY_U32) {
         n = 4u;
     } else if (kind == TY_I64 || kind == TY_U64) {
@@ -148,8 +150,9 @@ static const char *define_globals(NativeCtx *n) {
             }
             n->global_syms[i] = x64_tls_sym(a, name, bytes, tl.size, align);
         } else if ((g->flags & BC_GLOBAL_STATIC) != 0 && tl.size <= 8u &&
-                   (kind == TY_BOOL || kind == TY_I32 || kind == TY_I64 ||
-                    kind == TY_U32 || kind == TY_U64)) {
+                   (kind == TY_BOOL || kind == TY_I8 || kind == TY_I32 ||
+                    kind == TY_I64 || kind == TY_U8 || kind == TY_U32 ||
+                    kind == TY_U64)) {
             n->global_syms[i] = x64_data_sym(a, name, bytes, tl.size, align);
         } else {
             n->global_syms[i] = x64_bss_sym(a, name, tl.size, align);
@@ -239,7 +242,14 @@ static void plan_functions(NativeCtx *n) {
             n->work[top++] = fn_;                                    \
         }                                                            \
     } while (0)
-    NEED(mod->main_index);
+    if (mod->main_index < mod->nfuncs) {
+        NEED(mod->main_index);
+    } else {
+        /* Library module: keep every defined function in the object. */
+        for (i = 0; i < mod->nfuncs; i++) {
+            NEED(i);
+        }
+    }
     NEED(mod->init_index);
     NEED(mod->fini_index);
     for (i = 0; i < mod->nfuncs; i++) {
@@ -316,10 +326,12 @@ static const char *emit_functions(NativeCtx *n, bool trap_frames) {
             }
         }
     }
-    (void)nir_build_main(&n->f, mod->main_index, mod->init_index,
-                         mod->fini_index, trap_frames);
-    if (!emit_current(n, x64_new_label(n->m.as), n->main_sym, dump)) {
-        return n->f.err;
+    if (mod->main_index < mod->nfuncs) {
+        (void)nir_build_main(&n->f, mod->main_index, mod->init_index,
+                             mod->fini_index, trap_frames);
+        if (!emit_current(n, x64_new_label(n->m.as), n->main_sym, dump)) {
+            return n->f.err;
+        }
     }
     return NULL;
 }
@@ -341,6 +353,7 @@ static const char *generate_module(NativeCtx *n, X64Asm *a,
     n->m.target = nir_target(a->machine == X64_MACHINE_AARCH64);
     n->m.as = a;
     n->m.track_frames = trap_frames || module_has_throw(mod);
+    n->m.trap_frames = trap_frames;
     n->m.func_labels = n->func_labels;
     n->m.func_syms = n->func_syms;
     n->m.str_syms = n->str_syms;
@@ -370,7 +383,8 @@ static const char *generate_module(NativeCtx *n, X64Asm *a,
         a->syms[dso].vis = XSYM_VIS_HIDDEN;
     }
     plan_functions(n);
-    if (mod->main_index >= mod->nfuncs || !n->live[mod->main_index]) {
+    if (mod->main_index < mod->nfuncs &&
+        !n->live[mod->main_index]) {
         return "native backend missing defined main function";
     }
     err = define_functions(n);
@@ -380,9 +394,11 @@ static const char *generate_module(NativeCtx *n, X64Asm *a,
     if (err != NULL) {
         return err;
     }
-    n->main_sym = x64_new_func_sym(a, "main", XSYM_GLOBAL);
-    if (a->failed) {
-        return "out of memory generating native symbol tables";
+    if (mod->main_index < mod->nfuncs) {
+        n->main_sym = x64_new_func_sym(a, "main", XSYM_GLOBAL);
+        if (a->failed) {
+            return "out of memory generating native symbol tables";
+        }
     }
     nir_fn_init(&n->f, &n->m);
     nir_emit_init(&n->e, &n->f);

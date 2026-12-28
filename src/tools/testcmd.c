@@ -697,6 +697,158 @@ static void json_escape(const char *s) {
     putchar('"');
 }
 
+static bool ident_start_c(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           c == '_';
+}
+
+static bool ident_cont_c(unsigned char c) {
+    return ident_start_c(c) || (c >= '0' && c <= '9');
+}
+
+/* Advance past whitespace and comments. */
+static void scan_skip_trivia(const char *src, size_t len, size_t *pos) {
+    size_t i = *pos;
+    for (;;) {
+        if (i < len && (src[i] == ' ' || src[i] == '\t' ||
+                        src[i] == '\r' || src[i] == '\n')) {
+            i++;
+        } else if (i + 1 < len && src[i] == '/' && src[i + 1] == '/') {
+            i += 2;
+            while (i < len && src[i] != '\n') i++;
+        } else if (i + 1 < len && src[i] == '/' && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < len &&
+                   !(src[i] == '*' && src[i + 1] == '/')) {
+                i++;
+            }
+            if (i + 1 < len) i += 2;
+        } else {
+            break;
+        }
+    }
+    *pos = i;
+}
+
+static size_t scan_word(const char *src, size_t len, size_t pos,
+                        const char **out) {
+    size_t start = pos;
+    if (pos >= len || !ident_start_c((unsigned char)src[pos])) {
+        if (out != NULL) *out = NULL;
+        return pos;
+    }
+    while (pos < len && ident_cont_c((unsigned char)src[pos])) pos++;
+    if (out != NULL) *out = src + start;
+    return pos;
+}
+
+/* Collect names of functions annotated with @test and report whether the
+ * source itself defines a top-level main. */
+static size_t scan_tests(const char *src, size_t len,
+                         char names[][128], size_t max_names,
+                         bool *has_main) {
+    size_t i = 0;
+    size_t count = 0;
+    *has_main = false;
+    while (i < len) {
+        char c = src[i];
+        if (c == '/' && i + 1 < len && src[i + 1] == '/') {
+            i += 2;
+            while (i < len && src[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < len &&
+                   !(src[i] == '*' && src[i + 1] == '/')) i++;
+            if (i + 1 < len) i += 2;
+            continue;
+        }
+        if (c == '"') {
+            i++;
+            while (i < len) {
+                if (src[i] == '\\' && i + 1 < len) { i += 2; continue; }
+                if (src[i] == '"') { i++; break; }
+                i++;
+            }
+            continue;
+        }
+        if (c == '@') {
+            const char *word = NULL;
+            size_t j = scan_word(src, len, i + 1, &word);
+            if (word != NULL && (size_t)(j - (i + 1)) == 4u &&
+                memcmp(word, "test", 4) == 0) {
+                const char *last = NULL;
+                size_t last_len = 0;
+                size_t k = j;
+                scan_skip_trivia(src, len, &k);
+                while (k < len && src[k] != '(' && src[k] != '{' &&
+                       src[k] != ';' && src[k] != '}') {
+                    if (ident_start_c((unsigned char)src[k])) {
+                        const char *w = NULL;
+                        size_t ws = k;
+                        k = scan_word(src, len, k, &w);
+                        last = w;
+                        last_len = k - ws;
+                    } else {
+                        k++;
+                    }
+                    scan_skip_trivia(src, len, &k);
+                }
+                if (k < len && src[k] == '(' && last != NULL &&
+                    count < max_names) {
+                    size_t n = last_len;
+                    if (n > 0 && n < 128u) {
+                        memcpy(names[count], last, n);
+                        names[count][n] = '\0';
+                        count++;
+                    }
+                }
+                i = k < len ? k + 1 : k;
+                continue;
+            }
+            i = j > i ? j : i + 1;
+            continue;
+        }
+        if (ident_start_c((unsigned char)c)) {
+            const char *w = NULL;
+            size_t j = scan_word(src, len, i, &w);
+            if ((size_t)(j - i) == 4u && memcmp(w, "main", 4) == 0) {
+                size_t k = j;
+                scan_skip_trivia(src, len, &k);
+                if (k < len && src[k] == '(') {
+                    *has_main = true;
+                }
+            }
+            i = j;
+            continue;
+        }
+        i++;
+    }
+    return count;
+}
+
+static char *build_test_wrapper(const char *src, size_t len,
+                                char names[][128], size_t count,
+                                size_t *out_len) {
+    StrBuf b;
+    size_t i;
+    memset(&b, 0, sizeof(b));
+    sb_add(&b, src, len);
+    if (len > 0 && src[len - 1] != '\n') {
+        sb_add(&b, "\n", 1);
+    }
+    sb_add(&b, "\ni32 main() {\n", 14);
+    for (i = 0; i < count; i++) {
+        sb_add(&b, "    ", 4);
+        sb_add(&b, names[i], strlen(names[i]));
+        sb_add(&b, "();\n", 4);
+    }
+    sb_add(&b, "    return 0;\n}\n", 16);
+    *out_len = b.len;
+    return b.data;
+}
+
 int cmd_test(int argc, char **argv) {
     bool json = false;
     bool docs = false;
@@ -782,6 +934,7 @@ int cmd_test(int argc, char **argv) {
             Expected ex;
             char tmpdir[] = "/tmp/aegir-test-XXXXXX";
             char test_path[PATH_MAX];
+            char wrapper_path[PATH_MAX];
             bool in_place = true;
             char out_path[4300];
             char err_path[4300];
@@ -796,6 +949,7 @@ int cmd_test(int argc, char **argv) {
                 continue;
             }
             parse_expected(tf->source, tf->source_len, &ex);
+            wrapper_path[0] = '\0';
             if (ex.no_run) {
                 skipped++;
                 status = "skip";
@@ -833,6 +987,40 @@ int cmd_test(int argc, char **argv) {
                 failed++;
                 (void)remove_dir_recursive(tmpdir);
                 goto cleanup_exp;
+            }
+            if (!docs && ex.lint_code == NULL && ex.error_code == NULL) {
+                char names[128][128];
+                bool has_main = false;
+                size_t tn = scan_tests(tf->source, tf->source_len, names,
+                                       128, &has_main);
+                if (tn > 0 && !has_main) {
+                    size_t wlen = 0;
+                    char *wsrc = build_test_wrapper(tf->source,
+                                                    tf->source_len,
+                                                    names, tn, &wlen);
+                    char *slash = strrchr(test_path, '/');
+                    char dir[PATH_MAX];
+                    int wn;
+                    if (slash != NULL) {
+                        size_t dn = (size_t)(slash - test_path);
+                        if (dn >= sizeof(dir)) dn = sizeof(dir) - 1u;
+                        memcpy(dir, test_path, dn);
+                        dir[dn] = '\0';
+                    } else {
+                        snprintf(dir, sizeof(dir), ".");
+                    }
+                    wn = snprintf(wrapper_path, sizeof(wrapper_path),
+                                  "%s/.aegir_test_wrap_%ld_%zu.agr",
+                                  dir, (long)getpid(), idx);
+                    if (wn > 0 && (size_t)wn < sizeof(wrapper_path) &&
+                        write_text(wrapper_path, wsrc, wlen)) {
+                        snprintf(test_path, sizeof(test_path), "%s",
+                                 wrapper_path);
+                    } else {
+                        wrapper_path[0] = '\0';
+                    }
+                    free(wsrc);
+                }
             }
             if (ex.lint_code != NULL) {
                 char *args[5];
@@ -988,6 +1176,10 @@ int cmd_test(int argc, char **argv) {
                 }
             }
         report:
+            if (wrapper_path[0] != '\0') {
+                (void)unlink(wrapper_path);
+                wrapper_path[0] = '\0';
+            }
             if (status[0] == 'p' && !json) {
                 printf("PASS %s\n", tf->name);
             } else if (status[0] == 's' && !json) {

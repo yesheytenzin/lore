@@ -45,8 +45,9 @@ C-compatible FFI types, otherwise `E0330` at the offending return/parameter
 type:
 
 * `void` is allowed only as the return type; `void` parameters are `E0330`.
-* `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64` map directly to C `bool`,
-  `int32_t`, `int64_t`, `uint32_t`, `uint64_t`, `float`, `double` (LP64).
+* `bool`, `i8`, `i32`, `i64`, `u8`, `u32`, `u64`, `f32`, `f64` map directly to
+  C `bool`, `int8_t`, `int32_t`, `int64_t`, `uint8_t`, `uint32_t`, `uint64_t`,
+  `float`, `double` (LP64).
 * `str` maps to the length-delimited C struct
   `typedef struct ag_str { const uint8_t *ptr; uint32_t len; } ag_str;`
   (size 16, alignment 8). Bytes are arbitrary, including embedded NUL bytes;

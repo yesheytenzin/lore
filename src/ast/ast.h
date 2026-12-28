@@ -16,8 +16,10 @@
 typedef enum TypeKind {
     TY_VOID = 0,
     TY_BOOL,
+    TY_I8,
     TY_I32,
     TY_I64,
+    TY_U8,
     TY_U32,
     TY_U64,
     TY_F32,
@@ -46,8 +48,10 @@ typedef uint32_t TypeId;
 
 #define TID_VOID ((TypeId)TY_VOID)
 #define TID_BOOL ((TypeId)TY_BOOL)
+#define TID_I8 ((TypeId)TY_I8)
 #define TID_I32 ((TypeId)TY_I32)
 #define TID_I64 ((TypeId)TY_I64)
+#define TID_U8 ((TypeId)TY_U8)
 #define TID_U32 ((TypeId)TY_U32)
 #define TID_U64 ((TypeId)TY_U64)
 #define TID_F32 ((TypeId)TY_F32)
@@ -60,12 +64,21 @@ typedef uint32_t TypeId;
 #define TID_BUF ((TypeId)TY_BUF)
 #define TID_INVALID UINT32_MAX
 
-#define AEGIR_BUILTIN_TYPE_COUNT 14u
+#define AEGIR_BUILTIN_TYPE_COUNT 16u
 #define AEGIR_MAX_GENERIC_PARAMS 8u
 #define AEGIR_MAX_ARRAY_LEN 65536u
 
 static inline bool typekind_is_integer(TypeKind k) {
-    return k == TY_I32 || k == TY_I64 || k == TY_U32 || k == TY_U64;
+    return k == TY_I8 || k == TY_I32 || k == TY_I64 ||
+           k == TY_U8 || k == TY_U32 || k == TY_U64;
+}
+
+static inline bool typekind_is_signed_int(TypeKind k) {
+    return k == TY_I8 || k == TY_I32 || k == TY_I64;
+}
+
+static inline bool typekind_is_unsigned_int(TypeKind k) {
+    return k == TY_U8 || k == TY_U32 || k == TY_U64;
 }
 
 /* A mutable reference or slice may be reborrowed as the shared kind. */
@@ -149,10 +162,12 @@ struct TypeRef {
     TypeRef *fn_params; /* static function parameter types */
     size_t nfn_params;
     TypeRef *fn_ret;     /* static function return type */
+    TypeRef *slice_elem; /* slice element type when it needs a full TypeRef */
     bool is_projection;  /* base::projection associated type */
     Ident projection;
     size_t projection_offset;
     TypeId resolved;
+    bool is_resolved; /* synthetic typeref already carrying a concrete TypeId */
 };
 
 typedef enum UnaryOp {
@@ -199,7 +214,8 @@ typedef struct InterpPart {
 typedef enum ConstKind {
     CONST_INT = 0,
     CONST_BOOL,
-    CONST_STR
+    CONST_STR,
+    CONST_FLOAT
 } ConstKind;
 
 typedef struct ChainOp {
@@ -255,6 +271,7 @@ struct Expr {
     size_t const_str_len;
     TypeId resolved_type;
     uint32_t local_slot;
+    uint32_t borrow_temp_slot; /* 1 + hidden slot for a borrowed temporary root */
     uint32_t call_target;
     uint32_t field_index;
     uint32_t cast_target;
@@ -284,6 +301,7 @@ struct Expr {
     bool index_is_str;
     bool index_is_slice;
     bool slice_from_array;
+    bool slice_from_vec; /* borrow of a Vec range yields a slice */
     bool cast_is_null;
     bool call_is_indirect;
     bool call_indirect_global;
@@ -386,15 +404,24 @@ struct Expr {
         } index;
         struct {
             Expr *base;
-            Expr *lo;
-            Expr *hi;
+            Expr *lo; /* NULL for an open start (`[..hi]`) */
+            Expr *hi; /* NULL for an open end (`[lo..]`) */
             size_t bracket_offset;
             size_t dotdot_offset;
+            uint32_t data_field; /* Vec slice: buffer field ordinal */
+            uint32_t len_field;  /* Vec slice: length field ordinal */
+            uint32_t vec_type;   /* Vec slice: concrete Vec struct type */
+            uint32_t borrow_root; /* Vec slice: borrowed local/global slot */
+            bool has_borrow_root;
+            bool origin_external; /* Vec slice: borrow target lives externally */
         } slice;
         struct {
             Expr **items;
             size_t count;
             size_t lbracket_offset;
+            bool repeat;             /* [value; count] */
+            uint64_t repeat_count;
+            size_t repeat_count_offset;
         } array_lit;
         struct {
             Expr *operand;
@@ -409,6 +436,10 @@ struct Expr {
             uint32_t scrutinee_slot;
             uint32_t scrutinee_flag_slot; /* drop flag when the match owns it */
             bool scrutinee_is_temp;
+            /* Reference levels to load through: 0 for a value scrutinee,
+             * n when the expression has type &...&E and the match reads the
+             * referenced value without consuming it. */
+            uint8_t scrutinee_derefs;
         } match_e;
         struct {
             Expr *receiver;
@@ -493,6 +524,18 @@ typedef enum PatternKind {
     PAT_INT
 } PatternKind;
 
+typedef struct IntPattern {
+    bool is_const;
+    Ident const_name;
+    bool lo_neg;
+    uint64_t lo_mag;
+    bool has_hi;
+    bool hi_neg;
+    uint64_t hi_mag;
+    bool hi_inclusive;
+    size_t offset;
+} IntPattern;
+
 typedef struct MatchArm {
     PatternKind pat_kind;
     Span pattern_span;
@@ -508,6 +551,8 @@ typedef struct MatchArm {
     bool bool_value;
     bool int_neg;
     uint64_t int_mag;
+    IntPattern *int_pats;
+    size_t nint_pats;
     Expr *guard;
     size_t guard_if_offset;
     Stmt *body;
@@ -516,6 +561,7 @@ typedef struct MatchArm {
     uint32_t variant_index;
     uint32_t *bind_slots;
     uint32_t *bind_flag_slots; /* drop flags of owned payload bindings */
+    uint8_t *bind_refs;        /* 1 when the payload binds as a reference */
 } MatchArm;
 
 typedef enum SelectArmKind {
@@ -601,6 +647,8 @@ struct Stmt {
             uint32_t scrutinee_slot;
             uint32_t scrutinee_flag_slot; /* drop flag when the match owns it */
             bool scrutinee_is_temp;
+            /* Reference levels to load through: see match_e. */
+            uint8_t scrutinee_derefs;
         } match_s;
         struct {
             Stmt *init;
@@ -718,6 +766,7 @@ struct StructDecl {
     StructDecl *origin; /* template declaration for instances */
     struct FunctionDecl *drop_fn;
     bool repr_c;         /* @repr(c) explicit C layout attribute */
+    bool is_copy;        /* @copy opt-in plain-data Copy struct */
     bool is_pub;         /* exported from its defining module */
     bool is_sealed;      /* some field is `pub`: opaque to other modules */
 };
@@ -764,6 +813,8 @@ typedef struct FunctionDecl {
     Stmt *body; /* ST_BLOCK for defined functions; NULL for extern declarations */
     size_t name_offset;
     bool is_extern;
+    bool is_test;           /* @test annotation for aegir test */
+    size_t test_attr_offset;
     const uint8_t *abi_data;
     size_t abi_len;
     size_t abi_offset;
@@ -879,6 +930,7 @@ struct ConstDecl {
     ConstKind value_kind;
     bool int_neg;
     uint64_t int_mag;
+    uint64_t float_bits;
     bool bool_value;
     const uint8_t *str_data;
     size_t str_len;

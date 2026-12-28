@@ -1,0 +1,26 @@
+// test: a deferred body can mutate borrowed non-Copy outer values before their destructors observe them
+// expect: 6 16 
+struct Res {
+    i32 id;
+}
+
+drop Res {
+    print_i32(self.id);
+    print_str(" ");
+}
+
+void bump(&mut Res r) {
+    r.id = r.id + 10;
+}
+
+i32 main() {
+    {
+        Res r = Res { id: 5 };
+        defer bump(&mut r);
+        r.id = r.id + 1;
+        print_i32(r.id);
+        print_str(" ");
+    }
+    print_nl();
+    return 0;
+}
