@@ -50,4 +50,22 @@ char *lang_doc_extract_source(const char *src, size_t len, const char *path,
  * usage errors. */
 int lang_doc_file(const char *path, int json);
 
+/* Generate a deterministic Markdown reference tree under out_dir.
+ * Produces index.md, one <module>.md page per input file, and one
+ * <module>.<kind>.<name>.md page per top-level item.  Existing files are only
+ * overwritten when they start with the lang doc generated-file marker;
+ * unrelated files in out_dir are left untouched.  The input may be a .lore
+ * file or a directory scanned recursively for .lore files in sorted order.
+ * Returns 0 on success, 1 on source/limit errors, and 2 on I/O/usage errors. */
+int lang_doc_reference_tree(const char *path, const char *out_dir);
+
+/* Extract and run fenced doc-tests from `///` doc comments.
+ * Recognized fences are tagged `lang-doc-test` (or `lore-doc-test`) with an
+ * optional mode: check (default), compile, run, expect-fail/fail, or
+ * ignore/skip.  Unsupported fences are skipped.  Human output reports one
+ * deterministic line per test plus a summary; with json != 0 a schema_version
+ * 1 document is printed.  Returns 0 when all tests pass, 1 on test failures
+ * or source diagnostics, and 2 on I/O/usage errors. */
+int lang_doc_test_path(const char *path, int json);
+
 #endif /* LANG_TOOLS_DOC_H */

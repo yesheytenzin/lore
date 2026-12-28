@@ -115,7 +115,7 @@ $(VERIFY_BIN): $(call objs,tests/unit/test_verify.c $(VERIFY_SRCS) $(FRONTEND_SR
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^
 
-$(TOOLS_BIN): $(call objs,tests/unit/test_tools.c $(TOOL_SRCS) $(FRONTEND_SRCS))
+$(TOOLS_BIN): $(call objs,tests/unit/test_tools.c $(TOOL_SRCS) src/vm/vm.c $(FRONTEND_SRCS))
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^
 
@@ -127,7 +127,7 @@ $(CHECK_BIN): $(call objs,tests/unit/test_check.c $(CHECK_SRCS) $(FRONTEND_SRCS)
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^
 
-$(DOCAUDIT_BIN): $(call objs,tests/unit/test_docaudit.c src/tools/doc.c src/tools/audit.c $(FRONTEND_SRCS))
+$(DOCAUDIT_BIN): $(call objs,tests/unit/test_docaudit.c src/tools/doc.c src/tools/audit.c src/vm/vm.c $(FRONTEND_SRCS))
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^
 

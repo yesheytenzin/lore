@@ -66,7 +66,7 @@ static void print_help(FILE *out) {
           "  pkg <tree|lock|vendor|fetch|audit> [options] [dir]\n"
           "                                   package manager (path deps)\n"
           "  lsp [--stdio]                    JSON-RPC language server\n"
-          "  doc [--check] [--json] <file>    validate docs / print Markdown\n"
+          "  doc [--check] [--json] [--test] [--out DIR] <path>\n"
           "  audit [--json] <path>            scan unchecked/extern/raw-ptr sites\n"
           "  bench [options]                  compile-scale gate (delegates)\n"
           "  test [--json] [paths...]         conformance runner (delegates)\n"
@@ -547,12 +547,24 @@ static int cmd_test(int argc, char **argv) {
 static int cmd_doc(int argc, char **argv) {
   int json = 0;
   int check = 0;
+  int test = 0;
+  const char *out = NULL;
   const char *path = NULL;
   for (int i = 0; i < argc; i++) {
     if (is_flag(argv[i], "--json")) {
       json = 1;
     } else if (is_flag(argv[i], "--check")) {
       check = 1;
+    } else if (is_flag(argv[i], "--test")) {
+      test = 1;
+    } else if (strcmp(argv[i], "--out") == 0) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "lang: error: --out requires a directory\n");
+        return 2;
+      }
+      out = argv[++i];
+    } else if (strncmp(argv[i], "--out=", 6) == 0) {
+      out = argv[i] + 6;
     } else if (argv[i][0] == '-') {
       fprintf(stderr, "lang: error: unknown option '%s' for doc\n", argv[i]);
       return 2;
@@ -566,6 +578,21 @@ static int cmd_doc(int argc, char **argv) {
   if (!path) {
     fprintf(stderr, "lang: error: missing input file for 'doc'\n");
     return 2;
+  }
+  if (check && (out != NULL || test)) {
+    fprintf(stderr,
+            "lang: error: --check cannot be combined with --out or --test\n");
+    return 2;
+  }
+  if (out != NULL && test) {
+    fprintf(stderr, "lang: error: --out cannot be combined with --test\n");
+    return 2;
+  }
+  if (out != NULL) {
+    return lang_doc_reference_tree(path, out);
+  }
+  if (test) {
+    return lang_doc_test_path(path, json);
   }
   if (check) {
     return lang_doc_check_file(path, json);
