@@ -22,5 +22,5 @@ This wave supports path dependencies only. Git/registry sources, network
 fetch, and `add`/`remove`/`update` are deferred and fail with explicit
 errors. Lockfile, vendor manifest, and JSON outputs are deterministic
 (`schema_version: 1`). Forbidden manifest keys `build`/`scripts`/`hooks` are
-rejected with an `E0345`-style diagnostic (reserved code, not yet registered
-in `spec/diagnostics.md`).
+rejected with an `E0345:` diagnostic, registered as `forbidden_package_key` in
+`spec/diagnostics.md` and covered by `tests/unit/test_pkg.c`.

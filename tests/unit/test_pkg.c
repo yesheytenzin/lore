@@ -1,3 +1,6 @@
+// expect-error: E0345  (forbidden_package_key: lang.toml build/scripts/hooks
+// keys and tables; package-tool diagnostic exercised below and in the
+// tests/pkg/fixtures/forbidden audit test, not via a .lore source fixture)
 #include "pkg/pkg.h"
 
 #include <dirent.h>

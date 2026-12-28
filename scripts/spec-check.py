@@ -10,7 +10,9 @@ Checks:
   4. spec/features.toml: every feature has an allowed status and references
      existing spec/grammar/test files (and sections exist in the spec file).
   5. Every diagnostic code in the registry is exercised by at least one
-     conformance test directive; directives only reference registered codes.
+     test directive declared in spec/features.toml (conformance .lore fixture
+     for source-triggerable codes, unit test file for internal-only/tool-only
+     codes); directives only reference registered codes.
 
 Exit 0 on success; prints a one-line summary. Exit 1 with reasons otherwise.
 """
@@ -199,23 +201,24 @@ def main(argv: list[str]) -> int:
         continue
       if t.endswith(".lore"):
         conformance_tests.append(t)
-        content = read_text(tp)
-        for line in content.splitlines():
-          m = DIRECTIVE_RE.search(line)
-          if m:
-            code = m.group(2)
-            referenced_codes.add(code)
-            if code not in codes:
-              fail(errors, f"{t}: directive references unregistered code {code}")
+      content = read_text(tp)
+      for line in content.splitlines():
+        m = DIRECTIVE_RE.search(line)
+        if m:
+          code = m.group(2)
+          referenced_codes.add(code)
+          if code not in codes:
+            fail(errors, f"{t}: directive references unregistered code {code}")
 
-  # Every registered code must be exercised by a conformance directive.
+  # Every registered code must be exercised by a test directive declared in
+  # features.toml (conformance fixture or unit test for internal/tool codes).
   min_tests = budgets.get("safety", {}).get("targets", {}).get(
       "min_tests_per_diagnostic", 1)
   if min_tests > 0:
     for code in sorted(codes):
       if code not in referenced_codes:
         fail(errors, f"diagnostic code {code} ({codes[code]}) has no "
-                     f"conformance test directive")
+                     f"covering test directive")
 
   if conformance_tests:
     # Every conformance .lore file must carry at least one directive.

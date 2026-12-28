@@ -24,11 +24,13 @@
  * top-level form used by benchmarks/scale/gen.py is accepted too. The two
  * forms must not be mixed for the same field.
  *
- * Forbidden keys/tables `build`, `scripts`, `hooks` (and `script`) are
- * rejected with an error string beginning `E0345:` and a non-zero return.
- * E0345 is a reserved-style diagnostic; it is not registered in
- * spec/diagnostics.md in this wave, so the code only appears in package
- * diagnostics, never in `.lore` compiler diagnostics.
+ * Forbidden keys/tables `build`, `scripts`, `hooks` (and `script`, `pre_build`,
+ * `post_build`, `prebuild`, `postbuild`) are rejected with an error string
+ * beginning `E0345:` and a non-zero return. `E0345` is registered as
+ * `forbidden_package_key` in spec/diagnostics.md; because manifest failures
+ * are package-tool diagnostics (no `.lore` span), its test coverage lives in
+ * tests/unit/test_pkg.c (which carries the registry directive), not in a
+ * `tests/conformance/` source fixture.
  *
  * Compiler constraint checking is deliberately loose: supported operators
  * are `=`, `^`, `~`, `>`, `>=`, `<`, `<=` (comma/space separated) and bare

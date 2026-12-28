@@ -1,3 +1,5 @@
+// expect-error: E0000  (internal_error: verifier/optimizer fail closed on
+// corrupted or out-of-range IR; internal-only, not triggerable by source)
 #include "../../src/codegen/emit_c.h"
 #include "../../src/frontend/frontend.h"
 #include "../../src/ir/ir.h"

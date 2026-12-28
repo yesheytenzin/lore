@@ -8,8 +8,9 @@ build scripts, compiler plugins, or arbitrary pre/post hooks inside packages
 ## §15.1 Manifest (`lang.toml`)
 
 - A package root contains `lang.toml`, a TOML document parsed by a bounded
-  total parser with clear diagnostics for malformed TOML/schema errors
-  (manifest diagnostics reserved; register with feature). Unknown keys are
+  total parser with clear diagnostics for malformed TOML/schema errors;
+  forbidden `build`/`scripts`/`hooks` keys or tables report registered code
+  `E0345` (`forbidden_package_key` in `diagnostics.md`). Unknown keys are
   errors (strict schema) to catch typos; forward-compatible `[future]` tables
   are not silently ignored unless a schema version rule allows.
 - Minimum schema (fields frozen with the package feature):
@@ -160,7 +161,7 @@ build scripts, compiler plugins, or arbitrary pre/post hooks inside packages
 - Packages MUST NOT ship executable build scripts, code generators invoked
   implicitly, compiler plugins, or pre/post build hooks (`plan/03-language.md`
   §6, §7). The manifest schema has no `script`/`hooks` fields and their
-  presence is a manifest schema error.
+  presence is a manifest schema error reported as `E0345`.
 - Code generation, if ever supported, must be a first-class declarative
   language feature (e.g. cached `@derive`) with bounds and invalidation
   semantics—never arbitrary host execution. Macro systems beyond bounded

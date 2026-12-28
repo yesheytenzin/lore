@@ -35,7 +35,7 @@ spec = "spec/diagnostics.md"
 section = "diagnostics"
 grammar = "grammar/grammar.ebnf"
 tests = [
-  "tests/conformance/err_internal.lore",
+  "tests/unit/test_ir.c",
   "tests/conformance/err_syntax.lore",
   "tests/conformance/err_unexpected_token.lore",
   "tests/conformance/err_undefined_name.lore",
@@ -123,7 +123,6 @@ section = "§15.1"
 grammar = "grammar/grammar.ebnf"
 tests = [
   "tests/unit/test_pkg.c",
-  "tests/conformance/codes/forbidden_pkg.lore",
 ]
 
 [[feature]]

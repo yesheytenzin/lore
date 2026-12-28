@@ -1,9 +1,13 @@
 # Diagnostics Registry (skeleton)
 
-Stable diagnostic codes. Every code MUST have at least one conformance test
-under `tests/conformance/` with a matching `// expect-error: E####` or
-`// expect-trap: R####` directive. Message wording is normative and tested by
-goldsmith/golden fixtures.
+Stable diagnostic codes. Every code MUST be exercised by at least one test
+declared in `spec/features.toml` carrying a matching `// expect-error: E####`,
+`// expect-trap: R####`, or `// expect-lint: W####` directive.
+Source-triggerable compiler diagnostics use fixtures under `tests/conformance/`;
+internal-only (`E0000`) and package-manifest tool diagnostics (`E0345`) are
+exercised by unit tests under `tests/unit/` (which carry the same directive
+comment), since neither is reachable from a single `.lore` source file. Message
+wording is normative and tested by goldsmith/golden fixtures.
 
 Exit codes: `0` success, `1` compile/verify/build failure or trap (`101` for
 runtime traps), `2` usage error.
@@ -12,7 +16,7 @@ runtime traps), `2` usage error.
 
 | Code | Name | Meaning |
 |---|---|---|
-| `E0000` | `internal_error` | Compiler invariant violation (bug); includes phase context. |
+| `E0000` | `internal_error` | Compiler invariant violation (bug); includes phase context. Internal-only (not source-triggerable); exercised by `tests/unit/test_ir.c` (verifier/optimizer rejection of corrupted IR). |
 | `E0001` | `syntax_error` | Generic syntax error at a source span. |
 | `E0002` | `unexpected_token` | Token not valid in this grammar position. |
 | `E0100` | `undefined_name` | Name not found in scope or imports. |
@@ -26,7 +30,7 @@ runtime traps), `2` usage error.
 | `E0306` | `uninitialized_value` | Use of a possibly-uninitialized value. |
 | `E0340` | `import_cycle` | Cyclic module/import graph (self-import or cycle). |
 | `E0341` | `missing_module` | Imported module or package dependency not found. |
-| `E0345` | `forbidden_package_key` | Package manifest has forbidden `build`/`scripts`/`hooks` keys or tables. |
+| `E0345` | `forbidden_package_key` | Package manifest (`lang.toml`) has forbidden `build`/`scripts`/`hooks` keys or tables. Tool diagnostic emitted by `lang pkg` commands with exit `1` and an `E0345:` prefix; exercised by `tests/unit/test_pkg.c`. |
 
 (Reserved for later phases: module privacy `E0371`, effects, refinement, FFI.)
 

@@ -7,6 +7,9 @@ Directives (before the first code line, as // comments):
   // expect-exit: N          check exit must be N (only 0 meaningful now)
   // expect-trap: R####      requires runtime; skipped until `lang run` exists
   // expect-lint: W####      requires lint; skipped until `lang lint` exists
+
+Internal-error `E0000` has no source fixture: it marks compiler bugs / corrupted
+IR and is covered by unit tests (tests/unit/test_ir.c) instead.
 """
 from __future__ import annotations
 
@@ -100,12 +103,6 @@ def main(argv: list[str]) -> int:
       rc, codes, _out, err = run_capture(args.bin, ["lint", path, "--json"])
       ok = (rc == 1 and d["lint"] in codes)
       want = f"lint {d['lint']}"
-    elif d["error"] == "E0000":
-      # E0000 is an internal compiler-bug marker, not triggerable by source.
-      skipped += 1
-      results.append({"file": path, "status": "skip",
-                      "reason": "E0000 internal error not source-triggerable"})
-      continue
     else:
       rc, codes, stderr = run_check(args.bin, path)
       if d["error"] is not None:

@@ -1,3 +1,0 @@
-// Registry fixture: E0345 forbidden package manifest key (pkg-level diagnostic).
-// expect-error: E0345
-// (not executed by the top-level conformance runner)

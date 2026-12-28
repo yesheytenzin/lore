@@ -145,7 +145,7 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] tools: fmt, lint (W0101 + suppression), fix (`unused-value`, `format`, `all`)
 - [x] package manager: manifest, lock, vendor, fetch, audit (`E0345`)
 - [x] LSP server (diagnostics/hover/definition/symbols, UTF-16)
-- [x] conformance runner + fixtures (10 pass, 1 E0000 internal skipped)
+- [x] conformance runner + fixtures (11 pass; E0000 internal covered by `tests/unit/test_ir.c`)
 - [x] freestanding ELF64 x86-64 emitter: 166-byte hello, no libc, deterministic
 - [x] native parser/sema support for `linear`/`copy`; ownership wired into `lang check` by default
 - [x] IR optimizer (`-O1+`: const folding/prop/DCE/jump cleanup, verified), structs/enums/match/strings in IR+C backend

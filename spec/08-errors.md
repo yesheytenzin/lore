@@ -4,7 +4,10 @@ Normative keywords follow RFC 2119. `spec/diagnostics.md` is the single
 registry of emitted codes (`E####`, `R####`, `W####`); this file defines
 rendering, process behavior, JSON shape, determinism, and robustness rules.
 A code MUST NOT be emitted until registered in `diagnostics.md` with at
-least one conformance test (`spec-check` enforces this).
+least one covering test directive (`spec-check` enforces this): a
+`tests/conformance/` fixture for source-triggerable codes, or a unit test
+under `tests/unit/` for internal-only (`E0000`) and package-tool (`E0345`)
+diagnostics.
 
 ## §08.1 Diagnostic model
 
