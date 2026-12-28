@@ -657,7 +657,8 @@ static void c_names_add(CNames *n, const char *name, size_t len) {
     size_t digits = len;
     uint64_t idx = 0;
     size_t i;
-    if (len == 11u && memcmp(name, "lore_buf_zero", 11u) == 0) {
+    if (len == sizeof("lore_buf_zero") - 1u &&
+        memcmp(name, "lore_buf_zero", len) == 0) {
         n->buf_zero = true;
         return;
     }

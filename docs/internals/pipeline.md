@@ -129,11 +129,14 @@ order. Runtime
 `[runtime/rt.c]` implements traps, printing, allocation/string/buffer
 primitives, threads/channels/mutex/atomics, threaded exception state and throw-site frame snapshots (`rt_exception`/`rt_exc_*`/`rt_exc_frames`, `rt_thread_*` exception transfer for join/await/scope/detached `R0015`), generic payload/select/scope/task/wait/wake runtime entry points, tracked closure-environment/box allocation, float/add IEEE helpers, and trap frames (ABI version 7). Exception frame tracking is per function that can
 throw/propagate (`throw`/`exc_check`); assert traps are inline; select wakeup
-notification is skipped when no selector is active and channel condition
-signals are skipped when no OS thread waits. Channel state is cache-line
-aligned, publishes atomic count/closed for unlocked waiter polling, and spins
-briefly before parking on its condition variable; `spawn` still maps to OS
-threads (async tasks are the separate M:N path).
+notification is skipped when no selector is active and channel wake syscalls
+are skipped when no OS thread waits. Bounded channels are cache-line aligned
+lock-free MPMC rings (CAS enqueue/dequeue positions, per-slot release/acquire
+sequence tags, closed bit in the enqueue position); unbounded queues use a
+per-channel mutex and atomic count/closed; OS waiters spin on the next cell tag
+before parking on per-direction futex wait words (POSIX condition fallback
+off Linux) and task waiters use per-channel task wait lists under `task_mu`;
+`spawn` still maps to OS threads (async tasks are the separate M:N path).
 
 ## Toolkit and verification
 

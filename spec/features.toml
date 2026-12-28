@@ -1511,7 +1511,7 @@ id = "concurrency.channels"
 summary = "Bounded/unbounded chan of i64: blocking send/recv, close and drain, wakeups"
 spec = ["10.2", "04.16", "11.1"]
 grammar_rules = []
-tests = ["tests/conformance/concurrency/chan_basic.lore", "tests/conformance/concurrency/chan_producer.lore", "tests/conformance/concurrency/chan_multiple.lore", "tests/conformance/concurrency/chan_close_worker.lore", "tests/conformance/concurrency/chan_spin_stress.lore", "tests/conformance/concurrency/str_rc_threads.lore"]
+tests = ["tests/conformance/concurrency/chan_basic.lore", "tests/conformance/concurrency/chan_producer.lore", "tests/conformance/concurrency/chan_multiple.lore", "tests/conformance/concurrency/chan_close_worker.lore", "tests/conformance/concurrency/chan_spin_stress.lore", "tests/conformance/concurrency/chan_mpmc_stress.lore", "tests/conformance/concurrency/str_rc_threads.lore"]
 status = "accepted"
 
 [[feature]]

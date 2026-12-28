@@ -778,15 +778,21 @@ installed/linked as `librt.a`; public ABI version `LORE_RT_ABI_VERSION = 7`):
   `cap >= len+1`; no runtime helper assumes NUL termination of untrusted input.
 * **Concurrency:** channel/mutex/atomic/thread primitives are implemented in
   the runtime and shared by native code and the VM; see §10. Thread creation
-  failure traps `R0004`; mutex/channel operations use `pthread` condition
-  loops against predicates (no lost wakeups) and channel condition signals are
-  skipped when no OS thread is waiting; channel/close notifications touch the
-  global select generation/condition only while a selector is active; atomics
-  use C11 `_Atomic` `uint64_t` with sequential consistency (bit-preserving
-  signed conversion) so signed overflow is defined; the task scheduler tracks
-  idle workers and only scans timer buckets when timers are active; runtime
-  objects are reachable from a static registry until process exit (RAII
-  release is explicit via `drop`, §07.9).
+  failure traps `R0004`; bounded channels are lock-free cache-line aligned
+  MPMC rings with CAS positions, release/acquire slot sequence tags, and a
+  closed bit in the enqueue position (close/drain linearizes with in-flight
+  sends), unbounded queues serialize linked-node push/pop/close with a
+  per-channel mutex and an atomic count/closed flag, OS waiters spin briefly
+  then park on per-direction futex wait words on Linux (POSIX condition
+  fallback elsewhere) with waiter counts and fences avoiding lost wakeups, and
+  async tasks park through per-channel task wait lists; channel/close
+  notifications touch the global select generation/condition only while a
+  selector is active and skip futex wakes when no OS waiter is registered;
+  atomics use C11 `_Atomic` `uint64_t` with sequential consistency
+  (bit-preserving signed conversion) so signed overflow is defined; the task
+  scheduler tracks idle workers and only scans timer buckets when timers are
+  active; runtime objects are reachable from a static registry until process
+  exit (RAII release is explicit via `drop`, §07.9).
 * **No `system`/`popen`/shell:** runtime and build driver never execute a
   shell; subprocesses use `fork`/`execvp` with explicit argv and timeouts are
   enforced by test harnesses.

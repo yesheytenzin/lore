@@ -14,29 +14,32 @@ Geometric mean over the twelve programs, relative to C (`cc -O2`):
 
 | | Lore, C backend | Lore, native backend | Rust | Go |
 |---|---:|---:|---:|---:|
-| CPU time | 2.1x | 2.2x | 1.0x | 1.2x |
+| CPU time | 1.8x | 2.1x | 1.0x | 1.2x |
 | Peak memory | 1.5x | 1.5x | 1.1x | 2.0x |
-| Compile time | 1.7x | 0.3x | 1.5x | 0.8x |
+| Compile time | 1.8x | 0.3x | 1.5x | 0.8x |
 
 Since the baseline run (`3.1x` / `27x` CPU, `5.5x` peak memory, `4.3x` / `0.37x`
 compile time), `Vec[Struct]`, automatic freeing of recursive boxed types and
 heap `str`, `Vec` `Send`/`Share`, native backend optimizations, channel
 fast paths, and live-only split-C compilation brought `lore-native` within
 1.1x of `lore-c` (about 12x faster than before), cut peak memory 3.7x (notably
-`http` 458.7 MB to 1.6 MB and `logs` 405.5 MB to 53.1 MB), lowered `lore-c`
-compile time to 1.7x C (`query` 2.11 s to 0.53 s), and made `pipeline` faster
-than C (`1.00 s` vs `1.51 s` CPU, `0.12 s` vs `0.39 s` wall). `lore-c` is now
-faster than Go on `checksum`, `json`, and `exchange`, while remaining slower
-than Rust across the twelve programs (`0.7x` to `10.4x` C on `lore-c`, `0.7x`
-to `8.9x` C on `lore-native`). `http` CPU time rose from `0.616 s` to
-`0.952 s` on `lore-c` because heap strings are now retained, released, and
-freed instead of leaked. No engine ever printed a wrong result; the one wrong
-result came from the build cache and is fixed.
+`http` 458.7 MB to 1.7 MB and `logs` 405.5 MB to 53.1 MB), lowered `lore-c`
+compile time to 1.8x C (`query` 2.11 s to 0.63 s), and with the lock-free
+channel rewrite made `pipeline` faster than C on CPU and faster than both C
+and Go on wall time (`0.395 s` vs C `1.485 s` CPU, `0.045 s` vs C `0.377 s`
+and Go `0.057 s` wall). `lore-c` is now faster than Go on `checksum`, `json`,
+`exchange`, and `pipeline`, faster than Rust on `pipeline`, and remains slower
+than Rust on the other eleven programs (`0.3x` to `9.7x` C on `lore-c`, `0.3x`
+to `8.3x` C on `lore-native`). `http` CPU time remains above the old `0.616 s`
+because heap strings are now retained, released, and freed instead of leaked.
+No engine ever printed a wrong result; the one wrong result came from the
+build cache and is fixed.
 
 What still limits ordinary programs most, in order:
 
-1. `spawn` still maps to OS threads rather than the M:N task scheduler, so
-   `pipeline` beats C but remains slower than Go's runtime (27).
+1. `spawn` still maps to OS threads rather than an M:N task scheduler, so
+   `pipeline` beats C and Go on wall time but spends about twice Go's CPU
+   keeping idle stage threads responsive (27).
 2. `Vec`/slot access checks are reduced but not fully eliminated: signed
    arithmetic overflow on field-derived lengths, bounds across repeated field
    `Vec.len` loads, capacity/length tests on push/pop, element stride, and the
@@ -68,7 +71,7 @@ Each has a regression test.
 | Heap `str` and recursive boxed enums/structs were never freed in native programs (item 19) | 1M strings leaked 64 MB; `http` peaked at 458.7 MB | recursive boxes freed via `drop`; heap `str` freed via hidden atomic refcount; `http` peaks at 1.7 MB (`logs` 53.1 MB) | `memory/recursive_box_free.lore`, `memory/str_heap_free.lore`, `concurrency/str_rc_threads.lore` |
 | `Vec` was neither `Send` nor `Share` (item 24) | `E0332` | `impl[T: Send] Send for Vec[T]` and `impl[T: Share] Share for Vec[T]` | `concurrency/vec_moves_to_threads.lore` |
 | Native backend code was 27x slower than C (item 29) | 27.3x C geomean (`render` 50.5x C) | 2.24x C geomean (`render` 1.4x C, `script` 8.9x C, `query` 2.1x C) | `make bench-realworld` |
-| Channel hand-off overhead in `pipeline` (item 27) | 1.88 s CPU (1.2x C; Go 0.195 s) | 1.00 s CPU (0.7x C; Go 0.195 s), 0.12 s wall vs C 0.39 s | `concurrency/chan_spin_stress.lore`, `make bench-realworld` |
+| Channel hand-off overhead in `pipeline` (item 27) | 1.88 s CPU (1.2x C; Go 0.195 s) | 0.395 s CPU (0.27x C; Go 0.192 s), 0.045 s wall vs C 0.377 s, Go 0.057 s | `concurrency/chan_spin_stress.lore`, `concurrency/chan_mpmc_stress.lore`, `make bench-realworld` |
 | Split-C compile time grew faster than program size (item 31) | 4.31x C geomean; `query` 2.11 s | 1.72x C geomean (`lore-native` 0.32x C); `query` 0.525 s (1.6x C) | `tests/tools/run_c_units_tests.py`, `make bench-realworld`, `make bench-strict` |
 | Library modules, test functions, and `tests/` package imports (items 32–33) | `E0315`/`E0341` | `@test` runner, mainless `check`, mainless library `build` objects/`--emit` views, root/`src/` imports | `tests/tools/run_tool_tests.sh`, `syntax/test_attribute.lore` |
 | Tool flags, lint, and fmt comment indentation (items 34–36) | `--lto`/`--help` errors; empty-match and `vec_pop` warnings; column-0 parameter continuations | accepted/clean/indented | `tests/tools/run_tool_tests.sh` |
@@ -343,26 +346,55 @@ and returns `None` when empty or closed+empty; the received payload moves into
 `Some` (`tests/conformance/concurrency/chan_recv_opt.lore`,
 `tests/conformance/concurrency/chan_recv_opt_struct.lore`).
 
-**27. `pipeline` channel hand-off overhead** — **improved** (beats C, still
-slower than Go). Channel state is cache-line aligned, `count` and `closed` are
-atomic so waiters poll them unlocked for a short spin before parking on the
-per-channel condition variable, condition signals are skipped when no OS thread
-waits, and send/receive only updates the global select generation/condition
-while a selector is active; the task scheduler skips timer scans when no timer
-is active and only signals idle workers. On this branch (`pipeline 200000`,
-best of 3 runs, same machine): Lore-C dropped from `1.88` at the branch start
-and `1.43`–`1.48` before this change to `1.00` CPU seconds (`0.66x` C, C
-`1.51`; Lore-native `1.07`), with wall time `0.12` s vs C `0.39` s. The
-remaining gap to Go (`0.195` CPU, `0.059` wall) is structural: `spawn` creates
-one OS thread per spawned function with `pthread` TLS, join/detach, and
+**27. `pipeline` channel hand-off overhead** — **improved** (beats C on CPU
+and wall, beats Go on wall, still about 2x Go CPU). Bounded channels are now
+lock-free multi-producer/multi-consumer rings: enqueue and dequeue positions
+live on separate cache lines, each slot carries a release/acquire sequence tag
+alternating `2*pos` (free) and `2*pos+1` (filled) so wrap is unambiguous even
+at capacity 1 and non-power-of-two capacities, small-capacity cells are
+cache-line padded, and the closed bit lives in the high bit of the enqueue
+position so close linearizes with bounded send CASes and drain waits for
+already-reserved in-flight slots. Unbounded queues keep their linked nodes
+under a per-channel mutex with an atomic count/closed bit, and popped nodes are
+still freed under that mutex. OS waiters spin briefly on the next cell tag (or
+count/closed for unbounded), register with a sequential-consistency fence,
+then park on per-direction futex wait words on Linux (POSIX condition fallback
+elsewhere); wake calls are skipped when no waiter is registered, condition
+variables and per-channel mutexes are off the bounded fast path, and async task
+waiters use per-channel task wait lists under `task_mu` with the same
+registration protocol. Select arms try their action directly in cyclic
+fairness order instead of locking for a separate readiness check, and global
+select generation/condition updates remain gated on an active selector; the
+task scheduler only scans active timers and signals idle workers. The TSan
+build routes C11 fence helpers through `__sync_synchronize()` because GCC
+rejects `atomic_thread_fence` under `-fsanitize=thread`. On the full
+`make bench-realworld` run (best of 5 interleaved runs, same machine):
+`pipeline 200000` Lore-C is `0.395` CPU / `0.045` wall seconds (`0.27x` C CPU,
+`0.12x` wall; C `1.485`/`0.377`, Go `0.192`/`0.057`), and Lore-native is
+`0.389`/`0.044`. That is down from `1.00` CPU / `0.12` wall before this change
+and `1.88` CPU at the branch start (-61% CPU, -63% wall versus the previous
+commit); `render`'s bounded-channel worker pipeline also fell from `1.151` to
+`0.959` CPU. The remaining CPU gap to Go is structural: `spawn` creates one OS
+thread per spawned function with `pthread` TLS, join/detach, and
 thread-exception state (spec §10.1), whereas Go multiplexes goroutines on
-runtime workers. Mapping `spawn` onto the stackful M:N async executor was
-evaluated and rejected: async tasks default to one FIFO worker (deterministic
-single-worker order is guaranteed), observe the worker's TLS, are not
-scope-joined, and have different cancellation/await/exception semantics, so it
-would change documented behavior and determinism. Channel fast paths were
-optimized instead; the M:N task scheduler remains an explicit opt-in for
-`async` (`task_set_workers`).
+runtime workers. Mapping `spawn` onto the existing stackful M:N async executor
+was re-evaluated and rejected as unsound without changing documented
+semantics: the async executor defaults to one cooperative FIFO worker (so
+CPU-bound spawned workers would serialize or starve and deterministic
+single-worker ordering would replace preemptive concurrent execution), tasks
+may migrate and observe the worker's TLS instead of a dedicated per-spawn
+thread copy (breaking `@thread_local`), tasks are not scope-joined, their
+handles accept `task_cancel`/await semantics that spawned `Thread` handles
+reject, fixed 512 KiB task stacks change deep-recursion behavior, and a
+blocking syscall/FFI call inside a spawned function would park a scheduler
+worker rather than one OS thread. Channel fast paths were optimized instead;
+the M:N task scheduler remains an explicit opt-in for `async`
+(`task_set_workers`). Remaining limits: idle consumer stages still spin-burn
+CPU while a slower stage produces (parking them per item costs ~3x wall time
+in futex wake latency), and bounded ring storage stays reachable from the
+process-lifetime channel object instead of being freed at close+drain, which
+keeps lock-free readers safe from reclamation races at the cost of retaining
+the ring until process exit.
 
 ## Speed
 

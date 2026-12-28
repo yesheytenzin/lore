@@ -161,15 +161,41 @@ All notable changes to Lore are documented here. Versions use
   and matching an `Option` while preserving `None`/fallback and `R0010` trap
   semantics (`tests/conformance/stdlib/vec_fast_access.lore`,
   `tests/conformance/runtime/trap_vec_at_copy_oob.lore`).
-- Runtime scheduling/channel hand-off: channel state is cache-line aligned,
-  publishes atomic `count`/`closed` for unlocked waiter polling, spins briefly
-  before parking on its condition variable, skips condition signals when no OS
-  thread waits, and skips global select generation/condition updates unless a
-  selector is active; the task scheduler only scans timers when active and only
-  signals idle workers. On this branch `pipeline 200000` CPU time dropped from
-  1.88 s to ~1.00 s (0.66x C; wall 0.12 s vs C 0.39 s, Go 0.059 s) and
-  `lore-native` measures 1.07 s. `spawn` remains 1:1 OS threads; the stackful
-  M:N async executor is unchanged and opt-in (FINDINGS 27).
+- Runtime scheduling/channel hand-off: bounded channels are lock-free
+  cache-line aligned MPMC rings with CAS enqueue/dequeue positions and
+  per-slot release/acquire sequence tags (`2*pos` free / `2*pos+1` filled, so
+  capacity 1 and non-power-of-two capacities wrap unambiguously), a closed bit
+  in the high bit of the enqueue position that linearizes close/drain against
+  reserved in-flight sends, and cache-line-padded cells for common small
+  capacities; unbounded queues keep linked nodes under a per-channel mutex with
+  an atomic count/closed bit and free popped nodes under that mutex. OS
+  waiters spin briefly on the next cell tag (or count/closed), register with a
+  sequential-consistency fence, and park on per-direction futex wait words on
+  Linux (POSIX condition fallback elsewhere), skipping wake syscalls when no
+  waiter is registered; async task waiters use per-channel task wait lists
+  under `task_mu` with the same protocol. Select arms try their action directly
+  in cyclic fairness order, global select generation/condition updates remain
+  active-selector gated, and the task scheduler only scans active timers and
+  signals idle workers. TSan builds route fence helpers through
+  `__sync_synchronize()` because GCC rejects `atomic_thread_fence` under
+  `-fsanitize=thread`. On the full real-world run `pipeline 200000` dropped
+  from 1.88 s CPU at the branch start and 1.00 s before this change to 0.395 s
+  CPU (`0.27x` C, C 1.485 s) and 0.045 s wall (C 0.377 s, Go 0.057 s), with
+  `lore-native` at 0.389 s CPU / 0.044 s wall; `render` also fell from 1.151 s
+  to 0.959 s CPU. `spawn` remains 1:1 OS threads after re-evaluating the M:N
+  task executor (cooperative FIFO default worker, worker TLS vs per-spawn
+  thread-local state, scope/cancellation/await/exception semantics, fixed
+  task stacks, and blocking syscalls would all change documented behavior);
+  the stackful M:N async executor remains an explicit opt-in for `async`
+  (`task_set_workers`). Added bounded/unbounded MPMC channel stress coverage
+  (`tests/conformance/concurrency/chan_mpmc_stress.lore`), runtime unit
+  capacity/close checks, and updated FINDINGS 27, runtime/memory/pipeline/
+  unsafe-audit docs (FINDINGS 27).
+- Fixed split-C emission of the empty-buffer sentinel after the project
+  rename: `lore_buf_zero` is 13 characters, so the name-scanner length check
+  now uses `sizeof("lore_buf_zero") - 1` instead of the old 11-byte
+  `ag_buf_zero` length; split units using `slot_get_opt` declare the sentinel
+  again (caught by `make bench-realworld` on `logs`).
 - `lore check` accepts library modules that define no `main` (exported `pub`
   items or `@test` functions); `lore build` now emits a relocatable library
   object or requested `--emit` artifact for those modules, while `lore run`

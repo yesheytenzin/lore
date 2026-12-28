@@ -71,13 +71,29 @@ primitives define the cost model.
   Non-`i64` payloads store opaque bytes equal to the compile-time payload
   layout size (the VM stores tagged values in its own slots; native C uses C
   value copies; the reference interpreter stores Python values with copy
-  semantics): bounded channels use one element-sized ring (`capacity *
-  elem_size` bytes), unbounded channels allocate linked element nodes, and
-  `mutex[T]` stores one width-sized payload word/bytes guarded by the mutex.
-  Channel state is cache-line aligned; bounded-full and empty waits poll an
-  atomic count/closed while unlocked for a short spin before parking on the
-  per-channel condition variable under the channel mutex, preserving FIFO,
-  close/drain, and select readiness semantics.
+  semantics): bounded channels use a lock-free multi-producer/multi-consumer
+  ring, unbounded channels allocate linked element nodes, and `mutex[T]` stores
+  one width-sized payload word/bytes guarded by the mutex. A bounded ring has
+  a cache-line aligned channel header (enqueue and dequeue positions on
+  separate lines from the wait state) and per-slot `(tag, payload)` cells whose
+  tag alternates `2*pos` (free) and `2*pos+1` (filled), which is unambiguous
+  across wrap even for capacity 1; cells are 64-byte padded for capacities up
+  to 4096 and use an `8 + elem_size` rounded-to-8 stride above that. Send and
+  receive reserve positions with CAS and copy payloads before/after
+  release/acquire tag publication, with the closed bit in the high bit of the
+  enqueue position so close linearizes against bounded sends and drain waits
+  for already-reserved in-flight slots. Unbounded push/pop/close serialize on a
+  per-channel mutex, keep popped-node freeing under that mutex, and publish an
+  atomic count plus the same closed bit so waiters can probe without the lock.
+  OS waiters spin briefly on the next cell tag (or count/closed for unbounded)
+  and then park on a per-direction futex wait word on Linux (POSIX condition
+  fallback elsewhere), updating the wait word only while waiters are
+  registered; parked async tasks use separate per-channel task wait lists
+  under `task_mu` with the same spin-register-recheck protocol. Channel objects
+  and their bounded ring storage remain reachable from the process-lifetime
+  registry until process exit; FIFO, close/drain, and select readiness
+  semantics are preserved, and select arms commit their action directly in
+  cyclic fairness order.
 * **Bounds and copy/move/drop.** `chan[T]`/`mutex[T]` require Send `T` and
   reject `Thread`, references, `void`, and drop-managed payload types
   (`E0332`/`E0349`); `atomic[T]` accepts only `bool`/`i8`/`i32`/`i64`/`u8`/`u32`/`u64`

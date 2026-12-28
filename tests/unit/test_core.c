@@ -501,6 +501,40 @@ static void test_runtime_concurrency(void) {
     CHECK(rt_chan_recv(c, &out) && out == 2);
     CHECK(rt_chan_recv(c, &out) && out == 3);
     CHECK(!rt_chan_recv(c, &out));
+    {
+        RtChan *one = rt_chan_create(1);
+        RtChan *three = rt_chan_create(3);
+        RtChan *unb = rt_chan_create(0);
+        int64_t v = 0;
+        int i;
+        CHECK(rt_chan_send(one, 7));
+        { int64_t eight = 8; CHECK(!rt_chan_try_send_bytes(one, &eight)); }
+        CHECK(rt_chan_recv(one, &v) && v == 7);
+        CHECK(!rt_chan_try_recv_bytes(one, &v));
+        rt_chan_close(one);
+        CHECK(!rt_chan_send(one, 9));
+        { int64_t nine = 9; CHECK(!rt_chan_try_send_bytes(one, &nine)); }
+        CHECK(!rt_chan_recv(one, &v));
+        CHECK(rt_chan_send(three, 1) && rt_chan_send(three, 2) &&
+              rt_chan_send(three, 3));
+        { int64_t four = 4; CHECK(!rt_chan_try_send_bytes(three, &four)); }
+        CHECK(rt_chan_recv(three, &v) && v == 1);
+        CHECK(rt_chan_send(three, 4));
+        rt_chan_close(three);
+        CHECK(rt_chan_recv(three, &v) && v == 2);
+        CHECK(rt_chan_recv(three, &v) && v == 3);
+        CHECK(rt_chan_recv(three, &v) && v == 4);
+        CHECK(!rt_chan_recv(three, &v));
+        for (i = 0; i < 8; i++) {
+            CHECK(rt_chan_send(unb, (int64_t)i));
+        }
+        for (i = 0; i < 8; i++) {
+            CHECK(rt_chan_recv(unb, &v) && v == (int64_t)i);
+        }
+        rt_chan_close(unb);
+        CHECK(!rt_chan_send(unb, 99));
+        CHECK(!rt_chan_recv(unb, &v));
+    }
     m = rt_mutex_create();
     rt_mutex_lock(m);
     rt_mutex_unlock(m);
