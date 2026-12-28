@@ -1,0 +1,16 @@
+// Loop back-edge: moves inside loops require reassignment on the back edge.
+fn take_str(move s: str) {}
+fn take_num(move n: i32) {}
+fn loops(c: bool) {
+    str s = "a";
+    while c {
+        take_str(move s);
+        s = "b";
+    }
+    take_str(move s);
+    linear i32 h = 1;
+    for i in [1, 2] {
+        i32 k = i;
+    }
+    take_num(move h);
+}

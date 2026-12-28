@@ -1,0 +1,14 @@
+// Parameter modes: mut exclusive borrows, move ownership, view returns.
+fn inc(mut x: i32) { x = x + 1; }
+fn take(move p: i32) {}
+fn identity(v: view i32) -> view i32 {
+    return v;
+}
+fn head(xs: view [i32]) -> view i32 {
+    return &xs[0];
+}
+fn caller() {
+    i32 x = 1;
+    inc(mut x);
+    take(move x);
+}

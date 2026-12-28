@@ -1,0 +1,47 @@
+// Standalone VM idiom test: enums, payload construction, match and guards.
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+
+enum State {
+  Idle,
+  Running(i32),
+  Done,
+}
+
+fn score(s: State) -> i32 {
+  match s {
+    State::Idle => { return 0; },
+    State::Running => { return 10; },
+    State::Done => { return 20; },
+  }
+  return -1;
+}
+
+fn classify(n: i32) -> i32 {
+  match n {
+    0 => { return 100; },
+    1 => { return 101; },
+    x if x > 10 => { return 200; },
+    _ => { return 1; },
+  }
+  return -1;
+}
+
+fn main() -> i32 {
+  State a = State::Idle;
+  State b = State::Running(3);
+  State c = State::Done;
+  assert(score(a) == 0);
+  assert(score(b) == 10);
+  assert(score(c) == 20);
+  assert(classify(0) == 100);
+  assert(classify(5) == 1);
+  assert(classify(11) == 200);
+
+  print_i32(score(b));
+  print_nl();
+  print_i32(classify(11));
+  print_nl();
+  return 0;
+}

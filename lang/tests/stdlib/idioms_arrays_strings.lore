@@ -1,0 +1,46 @@
+// Standalone VM idiom test: arrays and byte-oriented string operations.
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+extern "lang" fn str_len(s: str) -> usize;
+extern "lang" fn str_concat(a: str, b: str) -> str;
+
+fn count_letter(s: str, target: u8) -> usize {
+  usize n = 0;
+  for c in s {
+    if c == target {
+      n = n + 1;
+    }
+  }
+  return n;
+}
+
+fn main() -> i32 {
+  i32[4] xs = [1, 2, 3, 4];
+  xs[2] = 30;
+  assert(xs[2] == 30);
+  assert(xs[0] + xs[3] == 5);
+
+  str a = "alpha";
+  str b = "beta";
+  str c = str_concat(a, b);
+  assert(str_len(c) == 9);
+  assert(c == "alphabeta");
+  assert(c != "b");
+  assert(c[0] == 97u8);
+  assert(count_letter("banana", 97u8) == 3);
+
+  i32 sum = 0;
+  for x in xs {
+    sum = sum + x;
+  }
+  assert(sum == 37);
+
+  print_i32(xs[2]);
+  print_nl();
+  print_i32(9);
+  print_nl();
+  print_i32(sum);
+  print_nl();
+  return 0;
+}

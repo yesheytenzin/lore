@@ -1,0 +1,19 @@
+// leading comment
+
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+/* block comment
+   second line
+*/
+fn main() -> i32 {
+    str s = "a + b // not a comment /* nope */";
+    // line comment attached
+    i32 x = 1 + 2 * 3; // trailing comment
+    if x > 0 {
+        return add(x, 2);
+    } else {
+        return 0;
+    }
+}

@@ -1,0 +1,4 @@
+// expect E0100: undefined identifier
+fn f() -> i32 {
+    return missing_name;
+}

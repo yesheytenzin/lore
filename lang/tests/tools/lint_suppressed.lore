@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    // @allow(W0101)
+    1 + 2;
+    3 + 4; // @suppress(W0101)
+    return 0;
+}

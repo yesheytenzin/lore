@@ -1,0 +1,3 @@
+// test: internal error diagnostic placeholder
+// expect-error: E0000
+// placeholder source line

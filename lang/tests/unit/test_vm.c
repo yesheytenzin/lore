@@ -1,0 +1,530 @@
+/* Standalone unit tests for the Lang tree-walking VM.
+ *
+ * Build (from lang/):
+ *   cc -std=c11 -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
+ *      -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wcast-qual \
+ *      -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wformat=2 \
+ *      -fno-common -Werror=implicit-function-declaration -Werror \
+ *      tests/unit/test_vm.c src/vm/vm.c src/frontend/diag.c \
+ *      src/frontend/lexer.c src/frontend/ast.c src/frontend/parser.c \
+ *      src/frontend/sema.c src/frontend/frontend.c -o /tmp/vm_test
+ *   /tmp/vm_test
+ */
+#include "vm/vm.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int g_checks;
+static int g_failures;
+
+#define CHECK(cond)                                                           \
+  do {                                                                        \
+    g_checks++;                                                               \
+    if (!(cond)) {                                                            \
+      g_failures++;                                                           \
+      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);         \
+    }                                                                         \
+  } while (0)
+
+static FILE *g_err_tmp;
+static int g_err_saved = -1;
+
+static void err_capture_begin(void) {
+  fflush(stderr);
+  g_err_saved = dup(STDERR_FILENO);
+  g_err_tmp = tmpfile();
+  if (g_err_tmp != NULL) {
+    (void)dup2(fileno(g_err_tmp), STDERR_FILENO);
+  }
+}
+
+static char *err_capture_end(void) {
+  fflush(stderr);
+  if (g_err_saved >= 0) {
+    (void)dup2(g_err_saved, STDERR_FILENO);
+    close(g_err_saved);
+    g_err_saved = -1;
+  }
+  char *buf = (char *)malloc(4096);
+  if (buf == NULL) {
+    return NULL;
+  }
+  buf[0] = '\0';
+  if (g_err_tmp != NULL) {
+    if (fseek(g_err_tmp, 0, SEEK_END) == 0) {
+      long n = ftell(g_err_tmp);
+      if (n > 0) {
+        size_t want = (size_t)n;
+        if (want > 4095u) {
+          want = 4095u;
+        }
+        rewind(g_err_tmp);
+        size_t got = fread(buf, 1, want, g_err_tmp);
+        buf[got] = '\0';
+      }
+    }
+    fclose(g_err_tmp);
+    g_err_tmp = NULL;
+  }
+  return buf;
+}
+
+static int contains(const char *haystack, const char *needle) {
+  return haystack != NULL && strstr(haystack, needle) != NULL;
+}
+
+static void run_case_ex(const char *label, const char *src, int want_status,
+                        int want_exit, const char *want_out,
+                        const char *want_err_substr) {
+  err_capture_begin();
+  int exit_code = -99;
+  char *out = NULL;
+  int status =
+      lang_vm_run_source("test.lore", src, strlen(src), &exit_code, &out);
+  char *err = err_capture_end();
+  g_checks++;
+  int ok = status == want_status && exit_code == want_exit &&
+           (want_out == NULL ||
+            (out != NULL && strcmp(out, want_out) == 0)) &&
+           (want_err_substr == NULL || contains(err, want_err_substr));
+  if (!ok) {
+    g_failures++;
+    fprintf(stderr,
+            "FAIL %s: status=%d (want %d) exit=%d (want %d) out=\"%s\" "
+            "(want \"%s\") err=\"%s\" (want substr \"%s\")\n",
+            label, status, want_status, exit_code, want_exit,
+            out != NULL ? out : "(null)",
+            want_out != NULL ? want_out : "(any)", err != NULL ? err : "",
+            want_err_substr != NULL ? want_err_substr : "(any)");
+  }
+  free(out);
+  free(err);
+}
+
+static void run_ok(const char *label, const char *src, const char *want_out) {
+  run_case_ex(label, src, 0, 0, want_out, NULL);
+}
+
+static void run_trap(const char *label, const char *src, const char *code,
+                     const char *loc) {
+  run_case_ex(label, src, 101, 101, "", code);
+  /* Also verify location separately (keeps helper simple). */
+  err_capture_begin();
+  int exit_code = 0;
+  char *out = NULL;
+  int status =
+      lang_vm_run_source("test.lore", src, strlen(src), &exit_code, &out);
+  char *err = err_capture_end();
+  CHECK(status == 101);
+  CHECK(exit_code == 101);
+  g_checks++;
+  if (!contains(err, loc)) {
+    g_failures++;
+    fprintf(stderr, "FAIL %s location: want \"%s\", got err=\"%s\"\n", label,
+            loc, err != NULL ? err : "");
+  }
+  free(out);
+  free(err);
+}
+
+static void test_parse_error(const char *label, const char *src) {
+  run_case_ex(label, src, 1, 1, "", "error:");
+}
+
+int main(void) {
+  /* Hello world and main exit status. */
+  run_ok("hello",
+         "fn main() -> i32 {\n"
+         "  print_str(\"hello\");\n"
+         "  print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "hello\n");
+  run_ok("hello_void",
+         "fn main() {\n"
+         "  print_str(\"void main\");\n"
+         "  print_nl();\n"
+         "}\n",
+         "void main\n");
+
+  /* Arithmetic, unary, precedence, i64/u32/u64. */
+  run_ok("arithmetic",
+         "fn main() -> i32 {\n"
+         "  i32 a = 2 + 3 * 4;\n"
+         "  i32 b = (10 - 4) / 2;\n"
+         "  i32 c = 17 % 5;\n"
+         "  i32 d = -a + b * c;\n"
+         "  i32 e = ~0;\n"
+         "  print_i32(a); print_nl();\n"
+         "  print_i32(b); print_nl();\n"
+         "  print_i32(c); print_nl();\n"
+         "  print_i32(d); print_nl();\n"
+         "  print_i32(e); print_nl();\n"
+         "  i64 big = 9000000000;\n"
+         "  print_i64(big + 1); print_nl();\n"
+         "  u32 u = 4000000000u32;\n"
+         "  print_u32(u + 1u32); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "14\n3\n2\n-8\n-1\n9000000001\n4000000001\n");
+
+  /* Logical operators and short-circuit. */
+  run_ok("logic",
+         "fn main() -> i32 {\n"
+         "  bool t = true;\n"
+         "  bool f = false;\n"
+         "  print_bool(t && !f); print_nl();\n"
+         "  print_bool(f || t); print_nl();\n"
+         "  print_bool(t && (10 / 2 == 5)); print_nl();\n"
+         "  print_bool(f && (1 / 0 == 0)); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "true\ntrue\ntrue\nfalse\n");
+
+  /* if/else if/else, while, for over array/str, break/continue. */
+  run_ok("loops",
+         "fn main() -> i32 {\n"
+         "  i32 i = 0;\n"
+         "  i32 sum = 0;\n"
+         "  while i < 10 {\n"
+         "    i = i + 1;\n"
+         "    if i == 3 { continue; }\n"
+         "    if i == 8 { break; }\n"
+         "    sum = sum + i;\n"
+         "  }\n"
+         "  print_i32(sum); print_nl();\n"
+         "  i32[3] a = [4, 5, 6];\n"
+         "  i32 total = 0;\n"
+         "  for x in a { total = total + x; }\n"
+         "  print_i32(total); print_nl();\n"
+         "  str s = \"abc\";\n"
+         "  i32 count = 0;\n"
+         "  for b in s { count = count + 1; print_u32(b); }\n"
+         "  print_nl();\n"
+         "  print_i32(count); print_nl();\n"
+         "  i32 pick = 0;\n"
+         "  if false { pick = 1; } else if true { pick = 2; } else { pick = 3; }\n"
+         "  print_i32(pick); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "25\n15\n979899\n3\n2\n");
+
+  /* Recursion and calls. */
+  run_ok("fib",
+         "fn fib(n: i32) -> i32 {\n"
+         "  if n < 2 { return n; }\n"
+         "  return fib(n - 1) + fib(n - 2);\n"
+         "}\n"
+         "fn add(a: i32, b: i32) -> i32 { return a + b; }\n"
+         "fn main() -> i32 {\n"
+         "  print_i32(fib(10)); print_nl();\n"
+         "  print_i32(add(20, 22)); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "55\n42\n");
+
+  /* Strings: concat, len, index, comparison. */
+  run_ok("strings",
+         "fn main() -> i32 {\n"
+         "  str a = \"ab\";\n"
+         "  str b = \"cd\";\n"
+         "  str c = str_concat(a, b);\n"
+         "  print_str(c); print_nl();\n"
+         "  usize n = str_len(c);\n"
+         "  print_u64(n); print_nl();\n"
+         "  u8 ch = c[1];\n"
+         "  print_i32(ch); print_nl();\n"
+         "  print_bool(a == \"ab\"); print_nl();\n"
+         "  print_bool(a != b); print_nl();\n"
+         "  print_bool(a < b); print_nl();\n"
+         "  print_bool(\"ab\" + \"cd\" == c); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "abcd\n4\n98\ntrue\ntrue\ntrue\ntrue\n");
+
+  /* Shadowing and nested scopes. */
+  run_ok("shadowing",
+         "fn main() -> i32 {\n"
+         "  i32 x = 1;\n"
+         "  if true {\n"
+         "    i32 x = 2;\n"
+         "    print_i32(x); print_nl();\n"
+         "  }\n"
+         "  print_i32(x); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "2\n1\n");
+
+  /* Struct constructor, field access/assignment; array element assignment. */
+  run_ok("struct",
+         "struct Pair { a: i32, b: i32 }\n"
+         "fn bump(v: i32) -> i32 { return v + 1; }\n"
+         "fn main() -> i32 {\n"
+         "  Pair p = Pair(3, 4);\n"
+         "  p.a = bump(p.a);\n"
+         "  print_i32(p.a); print_nl();\n"
+         "  print_i32(p.b); print_nl();\n"
+         "  i32[3] arr = [1, 2, 3];\n"
+         "  arr[1] = 9;\n"
+         "  print_i32(arr[1]); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "4\n4\n9\n");
+
+  /* Enum construction and match with path/literal/wildcard/guard/binding. */
+  run_ok("enum_match",
+         "enum Color { Red, Green, Blue }\n"
+         "fn code(c: Color) -> i32 {\n"
+         "  match c {\n"
+         "    Color::Red => { return 1; }\n"
+         "    Color::Green if true => { return 2; }\n"
+         "    _ => { return 3; }\n"
+         "  }\n"
+         "}\n"
+         "fn classify(n: i32) -> i32 {\n"
+         "  match n {\n"
+         "    0 => { return 10; }\n"
+         "    1 if true => { return 20; }\n"
+         "    k => { return k + 1; }\n"
+         "  }\n"
+         "}\n"
+         "fn main() -> i32 {\n"
+         "  Color c = Color::Green;\n"
+         "  print_i32(code(c)); print_nl();\n"
+         "  print_i32(code(Color::Red)); print_nl();\n"
+         "  print_i32(code(Color::Blue)); print_nl();\n"
+         "  print_i32(classify(0)); print_nl();\n"
+         "  print_i32(classify(1)); print_nl();\n"
+         "  print_i32(classify(41)); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "2\n1\n3\n10\n20\n42\n");
+
+  /* Payload enum construction (no payload pattern binding in grammar yet). */
+  run_ok("enum_payload",
+         "enum Opt { Some(i32), None }\n"
+         "fn main() -> i32 {\n"
+         "  Opt x = Opt::Some(42);\n"
+         "  match x { Opt::None => { print_str(\"none\"); } "
+         "Opt::Some => { print_str(\"some\"); } }\n"
+         "  print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "some\n");
+
+  /* Floating-point arithmetic (IEEE; division by zero is not a trap). */
+  run_ok("floats",
+         "fn main() -> i32 {\n"
+         "  f64 a = 1.5;\n"
+         "  f64 b = 2.0;\n"
+         "  f64 c = a * b + 0.5;\n"
+         "  if c == 3.5 { print_str(\"ok\"); } else { print_str(\"bad\"); }\n"
+         "  print_nl();\n"
+         "  f32 f = 1.0;\n"
+         "  f64 z = f / 0.0;\n"
+         "  print_bool(z > 1.0); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "ok\ntrue\n");
+
+  /* Defer runs in LIFO order and on return. */
+  run_ok("defer",
+         "fn main() -> i32 {\n"
+         "  defer { print_str(\"1\"); }\n"
+         "  defer { print_str(\"2\"); }\n"
+         "  print_str(\"a\");\n"
+         "  return 0;\n"
+         "}\n",
+         "a21");
+
+  /* Array copy semantics: local copy is independent. */
+  run_ok("array_copy",
+         "fn main() -> i32 {\n"
+         "  i32[2] a = [1, 2];\n"
+         "  i32[2] b = a;\n"
+         "  b[0] = 7;\n"
+         "  print_i32(a[0]); print_i32(b[0]); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "17\n");
+
+  /* Non-zero main exit code is surfaced through out_exit_code. */
+  run_case_ex("exit7",
+              "fn main() -> i32 {\n"
+              "  print_i32(42); print_nl();\n"
+              "  return 7;\n"
+              "}\n",
+              0, 7, "42\n", NULL);
+  run_case_ex("exit_u64",
+              "fn main() -> u64 { return 300; }\n", 0, 44, "", NULL);
+  run_case_ex("exit_neg",
+              "fn main() -> i32 { return -1; }\n", 0, 255, "", NULL);
+
+  /* Traps. */
+  run_trap("trap_bounds", "fn main() -> i32 {\n"
+                          "  i32[2] a = [1, 2];\n"
+                          "  return a[5];\n"
+                          "}\n",
+           "R0001", "trap: R0001 bounds error at test.lore:3:10 in main");
+  run_trap("trap_bounds_negative", "fn main() -> i32 {\n"
+                                   "  i32[2] a = [1, 2];\n"
+                                   "  i32 i = -1;\n"
+                                   "  return a[i];\n"
+                                   "}\n",
+           "R0001", "test.lore:4:10 in main");
+  run_trap("trap_bounds_str", "fn main() -> i32 {\n"
+                              "  str s = \"hi\";\n"
+                              "  return s[2];\n"
+                              "}\n",
+           "R0001", "test.lore:3:10 in main");
+  run_trap("trap_overflow", "fn main() -> i32 {\n"
+                            "  i32 x = 2147483647;\n"
+                            "  return x + 1;\n"
+                            "}\n",
+           "R0002", "trap: R0002 overflow at test.lore:3:10 in main");
+  run_trap("trap_overflow_u32", "fn main() -> i32 {\n"
+                                "  u32 x = 4294967295u32;\n"
+                                "  u32 y = x + 1u32;\n"
+                                "  print_u32(y);\n"
+                                "  return 0;\n"
+                                "}\n",
+           "R0002", "test.lore:3:11 in main");
+  run_trap("trap_overflow_i64", "fn main() -> i32 {\n"
+                                "  i64 x = 9223372036854775807;\n"
+                                "  i64 y = x * 2;\n"
+                                "  print_i64(y);\n"
+                                "  return 0;\n"
+                                "}\n",
+           "R0002", "test.lore:3:11 in main");
+  run_trap("trap_overflow_sub", "fn main() -> i32 {\n"
+                                "  i32 x = -2147483648;\n"
+                                "  return x - 1;\n"
+                                "}\n",
+           "R0002", "test.lore:3:10 in main");
+  run_trap("trap_div_zero", "fn main() -> i32 {\n"
+                            "  return 10 / 0;\n"
+                            "}\n",
+           "R0003", "trap: R0003 divide by zero at test.lore:2:10 in main");
+  run_trap("trap_mod_zero", "fn main() -> i32 {\n"
+                            "  return 10 % 0;\n"
+                            "}\n",
+           "R0003", "test.lore:2:10 in main");
+  run_trap("trap_min_div", "fn main() -> i32 {\n"
+                           "  i32 x = -2147483648;\n"
+                           "  i32 y = -1;\n"
+                           "  return x / y;\n"
+                           "}\n",
+           "R0002", "test.lore:4:10 in main");
+  run_trap("trap_unary_neg", "fn main() -> i32 {\n"
+                             "  i32 x = -2147483648;\n"
+                             "  return -x;\n"
+                             "}\n",
+           "R0002", "test.lore:3:10 in main");
+  run_trap("trap_deep_fn", "fn f(n: i32) -> i32 {\n"
+                           "  if n == 0 { return 5 / 0; }\n"
+                           "  return f(n - 1);\n"
+                           "}\n"
+                           "fn main() -> i32 { return f(3); }\n",
+           "R0003", "test.lore:2:22 in f");
+
+  /* Assert success and failure diagnostic (not an unregistered trap). */
+  run_ok("assert_true",
+         "fn main() -> i32 {\n"
+         "  assert(1 + 1 == 2);\n"
+         "  return 0;\n"
+         "}\n",
+         "");
+  run_case_ex("assert_false",
+              "fn main() -> i32 {\n"
+              "  assert(false);\n"
+              "  return 0;\n"
+              "}\n",
+              1, 1, "", "assertion failed");
+
+  /* Parse / lex / VM diagnostics and missing main. */
+  test_parse_error("parse_error", "fn broken( {\n");
+  run_case_ex("missing_main", "fn f() -> i32 { return 1; }\n", 1, 1, "",
+              "no top-level 'fn main()'");
+  run_case_ex("undefined_name", "fn main() -> i32 { return nope; }\n", 1, 1,
+              "", "undefined name 'nope'");
+  run_case_ex("type_mismatch",
+              "fn main() -> i32 { bool b = 1; return 0; }\n", 1, 1, "",
+              "E0200");
+  run_case_ex("bad_main_sig", "fn main(x: i32) -> i32 { return x; }\n", 1, 1,
+              "", "'main' must not take parameters");
+
+  /* Recursion depth limit stops unbounded recursion cleanly. */
+  run_case_ex("depth_limit",
+              "fn f(n: i32) -> i32 { return f(n + 1); }\n"
+              "fn main() -> i32 { return f(0); }\n",
+              1, 1, "", "call depth limit exceeded");
+
+  /* Step limit stops an infinite loop cleanly. */
+  run_case_ex("step_limit",
+              "fn main() -> i32 {\n"
+              "  while true { }\n"
+              "  return 0;\n"
+              "}\n",
+              1, 1, "", "execution step limit exceeded");
+
+  /* run_file path: no diagnostics, exit code via out param. */
+  {
+    int exit_code = -99;
+    int status = lang_vm_run_file_ex("tests/vm/exit7.lore", 0, &exit_code);
+    CHECK(status == 0);
+    CHECK(exit_code == 7);
+    int code = lang_vm_run_file("tests/vm/exit7.lore", 0);
+    CHECK(code == 7);
+  }
+  {
+    err_capture_begin();
+    int exit_code = -99;
+    int status =
+        lang_vm_run_file_ex("tests/vm/trap_bounds.lore", 0, &exit_code);
+    char *err = err_capture_end();
+    CHECK(status == 101);
+    CHECK(exit_code == 101);
+    CHECK(contains(err, "trap: R0001 bounds error"));
+    CHECK(contains(err, "in main"));
+    free(err);
+  }
+  {
+    err_capture_begin();
+    int exit_code = -99;
+    int status = lang_vm_run_file_ex("tests/vm/parse_error.lore", 0, &exit_code);
+    char *err = err_capture_end();
+    CHECK(status == 1);
+    CHECK(exit_code == 1);
+    CHECK(contains(err, "error:"));
+    free(err);
+  }
+  {
+    err_capture_begin();
+    int exit_code = -99;
+    int status = lang_vm_run_file_ex("/nonexistent/really/not/here.lore", 0,
+                                     &exit_code);
+    char *err = err_capture_end();
+    CHECK(status == 2);
+    CHECK(exit_code == 2);
+    free(err);
+  }
+  {
+    err_capture_begin();
+    int exit_code = -99;
+    int status = lang_vm_run_file_ex("tests/vm/exit7.lore", 1, &exit_code);
+    char *err = err_capture_end();
+    CHECK(status == 0);
+    CHECK(exit_code == 7);
+    free(err);
+  }
+
+  if (g_failures != 0) {
+    fprintf(stderr, "%d failure(s) in %d checks\n", g_failures, g_checks);
+    return 1;
+  }
+  printf("test_vm: %d checks passed\n", g_checks);
+  return 0;
+}

@@ -1,0 +1,3 @@
+// Registry fixture: E0341 missing module (driver-level diagnostic).
+// expect-error: E0341
+// (not executed by the top-level conformance runner)

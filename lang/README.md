@@ -1,0 +1,156 @@
+# Lang — Project Scaffold
+
+This directory is the runnable implementation scaffold for the new systems
+language planned in [`../plan/`](../plan/README.md). Every capability listed
+below is exercised by `make gate`; unimplemented slices are documented honestly
+in the Status section.
+
+## Layout
+
+```
+lang/
+  Makefile                 build + all tests + gate targets
+  spec/                    normative spec: 00-08 + concurrency, ffi, runtime,
+                           contracts, modules, packages, tooling, stdlib,
+                           bootstrap, diagnostics, features, budgets, version
+  grammar/grammar.ebnf     draft grammar (54 productions, cap 110)
+  src/
+    main.c                 CLI dispatcher
+    frontend/              lexer, arena AST, recursive-descent parser, minimal
+                           type checker, diagnostics (human + JSON)
+    driver/                incremental multi-file check: package/module graph,
+                           import cycles/missing imports, store-backed cache
+                           with body-vs-signature interface invalidation
+    vm/                    tree-walking VM (`lang run`): functions/recursion,
+                           scalars, loops, arrays, structs/enums/match, defer,
+                           print builtins, traps R0001-R0003 (exit 101)
+    check/                 ownership/origin/linearity checker: moves, borrows,
+                           views/last-use liveness, linear consume, escapes,
+                           uninitialized reads (E0301-E0306)
+    ir/                    stack-machine IR lowering + verifier (E0000 checks)
+                           + optimizer (-O1+: const fold/prop, DCE, block cleanup)
+                           + structs/enums/match/strings lowering
+    codegen/               deterministic C11 emitter
+    build/                 native build pipeline via fork/execvp cc, atomic
+                           install, --emit=ir|c
+    verify/                contract/refinement verifier: obligations from
+                           requires/ensures/where, interval + linear analysis,
+                           proved/runtime-checked/unproved/failed/waived, JSON,
+                           waiver files
+    query/                 parallel query engine: memoization, content-hash
+                           deps, red-green validation, early cutoff, cycle
+                           detection, pthread worker pool, qe_eval_roots
+    store/                 persistent content-addressed store: SHA-256 keys,
+                           append log, atomic index/compaction, crash recovery,
+                           flock, LRU budget eviction
+    backend/               freestanding ELF64 x86-64 emitter (raw syscalls,
+                           hello = 166 bytes, deterministic)
+    tools/                 fmt (token-stream, idempotent), lint (W0101 with
+                           suppressions), fix (unused-value, format, all),
+                           doc (/// check + Markdown), audit (unchecked/extern/
+                           raw-ptr/waiver scan)
+    lsp/                   JSON-RPC 2.0 language server: lifecycle, full-sync
+                           diagnostics (UTF-16), hover, definition, symbols
+    pkg/                   package manager: manifest (TOML subset, semver),
+                           path-dependency resolver, deterministic lang.lock
+                           with tree SHA-256, vendor/verify, fetch --locked/
+                           --offline, audit (forbidden keys E0345)
+  tests/
+    unit/                  query (9789 checks), frontend (293), store (2010),
+                           driver (117), vm (88), ir (29), verify (95),
+                           tools (144), pkg (289), ownership (109)
+    frontend/ backend/ build/ lsp/ vm/ verify/ tools/ pkg/ ownership/
+    conformance/           self-describing .lore tests (expect-error, expect-trap,
+                           expect-lint, expect) + codes/ registry fixtures
+  benchmarks/
+    scale/gen.py           deterministic 1K..100M-LOC corpus generator
+    harness/bbench.py      timing/RSS receipt harness
+    harness/bench_gate.py  receipt evaluator vs spec/budgets.toml
+    harness/test_bench_gate.py  19 unittest cases
+    METHODOLOGY.md, README.md
+  scripts/
+    spec-check.py          spec/grammar/features/diagnostics/budgets lockstep
+    run_conformance.py     runs conformance directives through the CLI
+    gate.sh                definition-of-done gate (11 steps)
+  docs/                    query-engine.md, store.md, backend-elf.md, build.md,
+                           lsp.md
+  build/, .lang/           generated (git-ignored)
+```
+
+## Quick start
+
+```sh
+make                                # build build/lang + all unit test binaries
+make unit                           # query/frontend/store/driver/vm/ir/verify/tools/pkg/ownership
+make spec-check                     # spec/features/diagnostics/budgets lockstep
+make conformance                    # tests/conformance via check/run/lint
+make python-tests                   # bbench + bench_gate + LSP self-tests
+make build-tests                    # IR/C/native build integration tests
+make elf-test                       # freestanding ELF backend test
+make gate                           # full definition-of-done gate
+```
+
+CLI examples:
+
+```sh
+build/lang version --json
+build/lang check tests/conformance/hello.lore --json
+build/lang check <package-dir>                  # incremental multi-file check
+build/lang own tests/ownership/err_use_after_move.lore
+build/lang run tests/vm/hello.lore              # VM; traps exit 101
+build/lang build tests/vm/fib.lore -o /tmp/fib  # IR verify -> C -> cc
+build/lang build --emit=ir tests/vm/hello.lore
+build/lang verify tests/verify/proved.lore --list
+build/lang fmt --check tests/tools/formatted.lore
+build/lang lint tests/conformance/lint_unused_value.lore --json
+build/lang fix --write --rule unused-value file.lore
+build/lang pkg tree tests/pkg/fixtures/basic/root --json
+build/lang pkg lock tests/pkg/fixtures/basic/root
+build/lang lsp --stdio
+build/lang test tests/conformance
+build/lang qe-demo --json
+```
+
+Generate a corpus and time a command:
+
+```sh
+python3 benchmarks/scale/gen.py --loc 1000000 --packages 20 --out /tmp/c1m
+python3 benchmarks/harness/bbench.py time --runs 5 --json /tmp/receipt.json -- \
+  build/lang check tests/conformance/hello.lore
+python3 benchmarks/harness/bench_gate.py --help
+```
+
+## Status
+
+- [x] spec/budgets/features/diagnostics skeleton + expanded spec docs + `spec-check`
+- [x] deterministic scale generator (1K..100M LOC profiles/topologies)
+- [x] benchmark harness (bbench receipts, bench_gate evaluator, self-tests, methodology)
+- [x] parallel query engine (pthread pool, early cutoff, cycle detection, ASan/UBSan/TSan clean)
+- [x] persistent content-addressed store (crash-safe, corruption-recovering)
+- [x] frontend: lexer/AST/parser/type checker, human + JSON diagnostics, `lang check`
+- [x] incremental multi-file driver: package/module graph, store cache, interface invalidation
+- [x] ownership/origin/linearity checker: E0301–E0306, `lang own`
+- [x] VM interpreter (`lang run`): traps R0001–R0003, exit 101
+- [x] IR + verifier + C backend + native build pipeline (`lang build`, `--emit=ir|c`)
+- [x] contract/refinement verifier (`lang verify`): obligations + interval/linear analysis + waivers
+- [x] tools: fmt, lint (W0101 + suppression), fix (`unused-value`, `format`, `all`)
+- [x] package manager: manifest, lock, vendor, fetch, audit (`E0345`)
+- [x] LSP server (diagnostics/hover/definition/symbols, UTF-16)
+- [x] conformance runner + fixtures (10 pass, 1 E0000 internal skipped)
+- [x] freestanding ELF64 x86-64 emitter: 166-byte hello, no libc, deterministic
+- [x] native parser/sema support for `linear`/`copy`; ownership wired into `lang check` by default
+- [x] IR optimizer (`-O1+`: const folding/prop/DCE/jump cleanup, verified), structs/enums/match/strings in IR+C backend
+- [x] in-language stdlib (`stdlib/`: prelude, core, math, text, collections, io, testing) checked + VM-tested
+- [x] `lang doc` (doc-comment check + Markdown), `lang audit` (unchecked/extern/raw-ptr/waiver scan), `lang bench` (scale gate)
+- [x] compile-scale gate (`benchmarks/scale/scale_gate.py`): cold/warm/leaf-edit check receipts, quick/standard/full modes
+- [x] `make gate` running all of the above (11 steps)
+- [ ] LLVM release backend + PGO/BOLT, TPDE-style fast baseline backend; full runtime benchmark corpus vs Rust/C
+- [ ] 100M-LOC scale run on 64+ cores (script supports `--full`; not run in CI); concurrency/async runtime + TSan suite
+- [ ] module linking in VM/build, generics payloads in IR/VM, traits/impls + effects (`needs`/`provide`) checking
+- [ ] runtime contract checks, FFI execution, package git/registry deps, LSP cross-file/rename, self-hosting subset (Phase 6)
+
+## Non-negotiables (from `../plan/`)
+
+- No safe-code UB; every defined runtime failure is a trapped `R####`.
+- No claim without a committed receipt; `make gate` is the definition of done.
+- Budgets are enforced in CI; feature/grammar/diagnostic/spec/test land together.

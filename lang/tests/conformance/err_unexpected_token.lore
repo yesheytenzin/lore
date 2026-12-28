@@ -1,0 +1,3 @@
+// test: unexpected token placeholder
+// expect-error: E0002
+fn f() -> i32 { return ; ;; }

@@ -1,0 +1,7 @@
+fn strings() -> i32 {
+    str a = "unchecked \"quote\" extern \"C\" fn nope() { } *i32 *mut i32 // waiver: fake reason";
+    str b = "// @allow(W0101) @suppress(W0101)";
+    // unchecked extern "C" fn fake() -> *i32 { }
+    /* unchecked { } extern "C" *mut T */
+    return 0;
+}

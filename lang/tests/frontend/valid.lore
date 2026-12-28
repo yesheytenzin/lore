@@ -1,0 +1,96 @@
+// valid.lore — exercises lexer, parser and the minimal type checker.
+import std::io;
+
+/* nested /* block */ comments are accepted */
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+enum Shape {
+    Empty,
+    Circle(i32),
+    Rect(i32, i32),
+}
+
+type MyInt = i32;
+const LIMIT: i32 = 10;
+global counter: u32 = 0;
+
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn id[T](x: T) -> T {
+    return x;
+}
+
+fn classify(n: i32) -> i32 {
+    match n {
+        0 => { return 0; },
+        _ if n > 100 => { return 100; },
+        _ => { return 1; },
+    }
+}
+
+fn make_shape(kind: i32) -> Shape {
+    if kind == 0 {
+        return Shape::Empty;
+    }
+    if kind == 1 {
+        return Shape::Circle(3);
+    }
+    return Shape::Rect(2, 4);
+}
+
+fn shape_tag(s: Shape) -> i32 {
+    match s {
+        Shape::Empty => { return 0; },
+        Shape::Circle => { return 1; },
+        Shape::Rect => { return 2; },
+    }
+}
+
+fn use_point(p: Point) -> i32 {
+    i32[2] arr = [3, 4];
+    i32[2] arr2 = [1, 2];
+    MyInt sum = arr[0] + arr[1];
+    if p.x > 0 && p.y >= 0 {
+        sum = sum + 1;
+    } else if p.x == 0 {
+        sum = sum - 1;
+    } else {
+        sum = 0;
+    }
+    while sum > 10 {
+        sum = sum - 1;
+    }
+    for v in arr2 {
+        sum = sum + v;
+    }
+    loop {
+        break;
+    }
+    defer { sum = 0; }
+    return sum;
+}
+
+fn array_and_generics() -> i32 {
+    MyInt a = 7;
+    i32 b = add(a, 5);
+    i64 c = id[i64](42);
+    i32 d = classify(b);
+    str s = "hi\n\x41\u{42}";
+    u8 ch = s[0];
+    bool ok = !false && (true || false);
+    if ok && ch == 104 && c == 42 {
+        return d + b;
+    }
+    return b;
+}
+
+test "basic" {
+    i32 x = 1 + 2 * 3;
+    bool flag = x == 7;
+}

@@ -1,0 +1,5 @@
+fn b_bad() {
+    unchecked {
+        i32 x = 1;
+    }
+}

@@ -1,0 +1,3153 @@
+#include "parser.h"
+
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct Parser {
+  const char *path;
+  const char *src;
+  size_t src_len;
+  const LangToken *tokens;
+  size_t n_tokens;
+  size_t pos;
+  LangModule *module;
+  LangArena *arena;
+  LangDiag *diag;
+  int failed;
+  unsigned depth;
+  LangImport *tmp_imports;
+  size_t n_imports;
+  size_t cap_imports;
+  LangItem **tmp_items;
+  size_t n_items;
+  size_t cap_items;
+} Parser;
+
+static LangType *parse_type(Parser *p);
+static LangNamePath parse_path(Parser *p);
+static LangExpr *parse_expr(Parser *p);
+static LangExpr *parse_postfix(Parser *p);
+static LangStmt *parse_stmt(Parser *p);
+static LangBlock *parse_block(Parser *p);
+static LangItem *parse_item(Parser *p);
+static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
+                               int signature_only);
+static LangPattern parse_pattern(Parser *p);
+static LangNamePath parse_path_after_ident(Parser *p, const LangToken *first,
+                                           const char **name_out);
+
+static LangSpan tok_span(const LangToken *tok) {
+  LangSpan s;
+  s.line = tok->line;
+  s.column = tok->column;
+  s.end_line = tok->end_line;
+  s.end_column = tok->end_column;
+  s.offset = tok->offset;
+  s.length = tok->length;
+  return s;
+}
+
+static LangSpan span_join(LangSpan a, LangSpan b) {
+  LangSpan s = a;
+  s.end_line = b.end_line;
+  s.end_column = b.end_column;
+  uint64_t aend = (uint64_t)a.offset + (uint64_t)a.length;
+  uint64_t bend = (uint64_t)b.offset + (uint64_t)b.length;
+  if (bend >= (uint64_t)a.offset) {
+    s.offset = a.offset;
+    s.length = (uint32_t)(bend - (uint64_t)a.offset);
+  } else {
+    (void)aend;
+  }
+  return s;
+}
+
+static const LangToken *peek_at(Parser *p, size_t off) {
+  size_t idx = p->pos + off;
+  if (idx >= p->n_tokens) {
+    idx = p->n_tokens > 0 ? p->n_tokens - 1 : 0;
+  }
+  return &p->tokens[idx];
+}
+
+static const LangToken *peek(Parser *p) { return peek_at(p, 0); }
+
+static const LangToken *advance(Parser *p) {
+  const LangToken *tok = peek(p);
+  if (p->pos + 1 < p->n_tokens) {
+    p->pos++;
+  }
+  return tok;
+}
+
+static int check(Parser *p, LangTokenKind kind) {
+  return peek(p)->kind == kind;
+}
+
+static int match(Parser *p, LangTokenKind kind) {
+  if (check(p, kind)) {
+    advance(p);
+    return 1;
+  }
+  return 0;
+}
+
+static int tok_is_ident(const Parser *p, const LangToken *tok,
+                        const char *text) {
+  if (tok->kind != LANG_TOK_IDENT) {
+    return 0;
+  }
+  size_t n = strlen(text);
+  if ((size_t)tok->length != n) {
+    return 0;
+  }
+  if ((size_t)tok->offset + n > p->src_len) {
+    return 0;
+  }
+  return memcmp(p->src + tok->offset, text, n) == 0;
+}
+
+static int match_contextual(Parser *p, const char *text) {
+  if (tok_is_ident(p, peek(p), text)) {
+    advance(p);
+    return 1;
+  }
+  return 0;
+}
+
+static void parse_error_at(Parser *p, const LangToken *tok, const char *code,
+                           const char *fmt, ...) {
+  if (p->failed) {
+    return;
+  }
+  p->failed = 1;
+  char buf[LANG_DIAG_MAX_MESSAGE];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (n < 0) {
+    buf[0] = '\0';
+  } else if ((size_t)n >= sizeof(buf)) {
+    buf[sizeof(buf) - 1u] = '\0';
+  }
+  (void)lang_diag_set(p->diag, code, p->path, tok_span(tok), "%s", buf);
+}
+
+static void parse_oom(Parser *p) {
+  if (!p->failed) {
+    parse_error_at(p, peek(p), "E0001", "out of memory");
+  }
+}
+
+static int depth_push(Parser *p, const LangToken *tok) {
+  if (p->failed) {
+    return 0;
+  }
+  p->depth++;
+  if (p->depth > LANG_MAX_NESTING_DEPTH) {
+    p->depth--;
+    parse_error_at(p, tok, "E0001",
+                   "nesting depth exceeds limit (%u)",
+                   (unsigned)LANG_MAX_NESTING_DEPTH);
+    return 0;
+  }
+  return 1;
+}
+
+static void depth_pop(Parser *p) {
+  if (p->depth > 0) {
+    p->depth--;
+  }
+}
+
+static void *p_alloc(Parser *p, size_t size) {
+  if (p->failed) {
+    return NULL;
+  }
+  void *ptr = lang_arena_alloc(p->arena, size);
+  if (ptr == NULL) {
+    parse_oom(p);
+  }
+  return ptr;
+}
+
+static void *p_copy_array(Parser *p, const void *src, size_t count,
+                          size_t elem_size) {
+  if (count == 0) {
+    return NULL;
+  }
+  if (elem_size != 0 && count > SIZE_MAX / elem_size) {
+    parse_oom(p);
+    return NULL;
+  }
+  void *dst = p_alloc(p, count * elem_size);
+  if (dst == NULL) {
+    return NULL;
+  }
+  if (src != NULL) {
+    memcpy(dst, src, count * elem_size);
+  }
+  return dst;
+}
+
+static void *p_grow(Parser *p, void *arr, size_t *cap, size_t elem_size,
+                    size_t need) {
+  if (*cap >= need) {
+    return arr;
+  }
+  size_t nc = *cap == 0 ? 8 : *cap;
+  while (nc < need) {
+    if (nc > SIZE_MAX / 2u) {
+      parse_oom(p);
+      return NULL;
+    }
+    nc *= 2u;
+  }
+  if (elem_size != 0 && nc > SIZE_MAX / elem_size) {
+    parse_oom(p);
+    return NULL;
+  }
+  void *grown = realloc(arr, nc * elem_size);
+  if (grown == NULL) {
+    parse_oom(p);
+    return NULL;
+  }
+  *cap = nc;
+  return grown;
+}
+
+static const char *copy_token_text(Parser *p, const LangToken *tok) {
+  if (p->failed) {
+    return NULL;
+  }
+  if ((size_t)tok->offset + (size_t)tok->length > p->src_len) {
+    parse_error_at(p, tok, "E0001", "invalid token span");
+    return NULL;
+  }
+  char *s = lang_arena_strndup(p->arena, p->src + tok->offset,
+                               (size_t)tok->length);
+  if (s == NULL) {
+    parse_oom(p);
+  }
+  return s;
+}
+
+static const char *expect_ident(Parser *p, const char *what) {
+  if (p->failed) {
+    return NULL;
+  }
+  const LangToken *tok = peek(p);
+  if (tok->kind != LANG_TOK_IDENT) {
+    parse_error_at(p, tok, "E0001", "expected %s, found %s", what,
+                   lang_token_kind_name(tok->kind));
+    return NULL;
+  }
+  advance(p);
+  return copy_token_text(p, tok);
+}
+
+static const LangToken *expect_tok(Parser *p, LangTokenKind kind,
+                                   const char *what) {
+  if (p->failed) {
+    return NULL;
+  }
+  const LangToken *tok = peek(p);
+  if (tok->kind != kind) {
+    parse_error_at(p, tok, "E0001", "expected %s, found %s", what,
+                   lang_token_kind_name(tok->kind));
+    return NULL;
+  }
+  advance(p);
+  return tok;
+}
+
+static int token_is_primitive_type(LangTokenKind kind) {
+  switch (kind) {
+    case LANG_TOK_KW_VOID:
+    case LANG_TOK_KW_BOOL:
+    case LANG_TOK_KW_I8:
+    case LANG_TOK_KW_I16:
+    case LANG_TOK_KW_I32:
+    case LANG_TOK_KW_I64:
+    case LANG_TOK_KW_U8:
+    case LANG_TOK_KW_U16:
+    case LANG_TOK_KW_U32:
+    case LANG_TOK_KW_U64:
+    case LANG_TOK_KW_ISIZE:
+    case LANG_TOK_KW_USIZE:
+    case LANG_TOK_KW_F32:
+    case LANG_TOK_KW_F64:
+    case LANG_TOK_KW_STR:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+static LangTypeKind primitive_type_kind(LangTokenKind kind) {
+  switch (kind) {
+    case LANG_TOK_KW_VOID:
+      return LANG_TYPE_VOID;
+    case LANG_TOK_KW_BOOL:
+      return LANG_TYPE_BOOL;
+    case LANG_TOK_KW_I8:
+      return LANG_TYPE_I8;
+    case LANG_TOK_KW_I16:
+      return LANG_TYPE_I16;
+    case LANG_TOK_KW_I32:
+      return LANG_TYPE_I32;
+    case LANG_TOK_KW_I64:
+      return LANG_TYPE_I64;
+    case LANG_TOK_KW_U8:
+      return LANG_TYPE_U8;
+    case LANG_TOK_KW_U16:
+      return LANG_TYPE_U16;
+    case LANG_TOK_KW_U32:
+      return LANG_TYPE_U32;
+    case LANG_TOK_KW_U64:
+      return LANG_TYPE_U64;
+    case LANG_TOK_KW_ISIZE:
+      return LANG_TYPE_ISIZE;
+    case LANG_TOK_KW_USIZE:
+      return LANG_TYPE_USIZE;
+    case LANG_TOK_KW_F32:
+      return LANG_TYPE_F32;
+    case LANG_TOK_KW_F64:
+      return LANG_TYPE_F64;
+    case LANG_TOK_KW_STR:
+      return LANG_TYPE_STR;
+    default:
+      return LANG_TYPE_ERROR;
+  }
+}
+
+static LangType *new_type(Parser *p, LangTypeKind kind, LangSpan span) {
+  LangType *t = (LangType *)p_alloc(p, sizeof(LangType));
+  if (t == NULL) {
+    return NULL;
+  }
+  t->kind = kind;
+  t->span = span;
+  t->array_len = -1;
+  return t;
+}
+
+static LangExpr *new_expr(Parser *p, LangExprKind kind, LangSpan span) {
+  LangExpr *e = (LangExpr *)p_alloc(p, sizeof(LangExpr));
+  if (e == NULL) {
+    return NULL;
+  }
+  e->kind = kind;
+  e->span = span;
+  return e;
+}
+
+static LangStmt *new_stmt(Parser *p, LangStmtKind kind, LangSpan span) {
+  LangStmt *s = (LangStmt *)p_alloc(p, sizeof(LangStmt));
+  if (s == NULL) {
+    return NULL;
+  }
+  s->kind = kind;
+  s->span = span;
+  return s;
+}
+
+/* ---- names and paths -------------------------------------------------- */
+
+/* Parse the remainder of a path after the first IDENT token (which may be
+ * NULL to parse the first segment too). Returns the path and, when requested,
+ * a copy of the first segment's text. */
+static LangNamePath parse_path_after_ident(Parser *p, const LangToken *first,
+                                           const char **name_out) {
+  LangNamePath path;
+  memset(&path, 0, sizeof(path));
+  const char **parts = NULL;
+  size_t count = 0;
+  size_t cap = 0;
+  if (p->failed) {
+    return path;
+  }
+  const LangToken *tok = first;
+  LangSpan start_span;
+  memset(&start_span, 0, sizeof(start_span));
+  if (tok == NULL) {
+    tok = peek(p);
+    if (tok->kind != LANG_TOK_IDENT) {
+      parse_error_at(p, tok, "E0001", "expected identifier, found %s",
+                     lang_token_kind_name(tok->kind));
+      return path;
+    }
+    advance(p);
+  }
+  start_span = tok_span(tok);
+  const char *first_copy = copy_token_text(p, tok);
+  if (first_copy == NULL) {
+    return path;
+  }
+  if (name_out != NULL) {
+    *name_out = first_copy;
+  }
+  const char **grown =
+      (const char **)p_grow(p, parts, &cap, sizeof(*parts), count + 1u);
+  if (grown == NULL) {
+    free(parts);
+    return path;
+  }
+  parts = grown;
+  parts[count++] = first_copy;
+  LangSpan end_span = start_span;
+  while (check(p, LANG_TOK_COLONCOLON)) {
+    const LangToken *sep = advance(p);
+    (void)sep;
+    const LangToken *seg = peek(p);
+    if (seg->kind != LANG_TOK_IDENT) {
+      parse_error_at(p, seg, "E0001", "expected identifier after '::', found %s",
+                     lang_token_kind_name(seg->kind));
+      free(parts);
+      return path;
+    }
+    advance(p);
+    const char *seg_copy = copy_token_text(p, seg);
+    if (seg_copy == NULL) {
+      free(parts);
+      return path;
+    }
+    grown = (const char **)p_grow(p, parts, &cap, sizeof(*parts), count + 1u);
+    if (grown == NULL) {
+      free(parts);
+      return path;
+    }
+    parts = grown;
+    parts[count++] = seg_copy;
+    end_span = tok_span(seg);
+  }
+  path.parts = (const char **)p_copy_array(p, parts, count, sizeof(*parts));
+  free(parts);
+  if (path.parts == NULL) {
+    return path;
+  }
+  path.count = count;
+  path.span = span_join(start_span, end_span);
+  return path;
+}
+
+static LangNamePath parse_path(Parser *p) {
+  LangNamePath empty;
+  memset(&empty, 0, sizeof(empty));
+  if (p->failed) {
+    return empty;
+  }
+  return parse_path_after_ident(p, NULL, NULL);
+}
+
+/* ---- types ------------------------------------------------------------ */
+
+static LangType *parse_type(Parser *p) {
+  if (p->failed) {
+    return NULL;
+  }
+  const LangToken *start_tok = peek(p);
+  if (!depth_push(p, start_tok)) {
+    return NULL;
+  }
+  LangSpan start_span = tok_span(start_tok);
+  int is_linear = 0;
+  int is_copy = 0;
+  int saw_marker = 0;
+  for (;;) {
+    if (match(p, LANG_TOK_KW_LINEAR)) {
+      is_linear = 1;
+      saw_marker = 1;
+      continue;
+    }
+    if (match(p, LANG_TOK_KW_COPY)) {
+      is_copy = 1;
+      saw_marker = 1;
+      continue;
+    }
+    break;
+  }
+  int is_view = 0;
+  int view_mut = 0;
+  if (match(p, LANG_TOK_KW_VIEW)) {
+    is_view = 1;
+    if (match(p, LANG_TOK_KW_MUT)) {
+      view_mut = 1;
+    }
+  }
+  LangType *cur = NULL;
+  const LangToken *tok = peek(p);
+  if (is_view && tok->kind == LANG_TOK_LBRACKET) {
+    /* view [T] and view mut [T]: unsized slice view. */
+    advance(p);
+    LangType *elem = parse_type(p);
+    if (elem == NULL) {
+      depth_pop(p);
+      return NULL;
+    }
+    const LangToken *rb = expect_tok(p, LANG_TOK_RBRACKET, "']'");
+    if (rb == NULL) {
+      depth_pop(p);
+      return NULL;
+    }
+    cur = new_type(p, LANG_TYPE_ARRAY, span_join(start_span, tok_span(rb)));
+    if (cur == NULL) {
+      depth_pop(p);
+      return NULL;
+    }
+    cur->elem = elem;
+    cur->array_len = -1;
+    cur->is_view = 1;
+    cur->view_mut = view_mut;
+  } else if (token_is_primitive_type(tok->kind)) {
+    advance(p);
+    cur = new_type(p, primitive_type_kind(tok->kind), tok_span(tok));
+    if (cur == NULL) {
+      depth_pop(p);
+      return NULL;
+    }
+    cur->is_view = is_view;
+    cur->view_mut = view_mut;
+  } else if (tok->kind == LANG_TOK_KW_FN) {
+    advance(p);
+    const LangToken *lp = expect_tok(p, LANG_TOK_LPAREN, "'('");
+    if (lp == NULL) {
+      depth_pop(p);
+      return NULL;
+    }
+    LangType **ptypes = NULL;
+    size_t np = 0;
+    size_t cap = 0;
+    if (!check(p, LANG_TOK_RPAREN)) {
+      for (;;) {
+        LangType *pt = parse_type(p);
+        if (pt == NULL) {
+          free(ptypes);
+          depth_pop(p);
+          return NULL;
+        }
+        LangType **grown = (LangType **)p_grow(p, ptypes, &cap,
+                                               sizeof(*ptypes), np + 1u);
+        if (grown == NULL) {
+          free(ptypes);
+          depth_pop(p);
+          return NULL;
+        }
+        ptypes = grown;
+        ptypes[np++] = pt;
+        if (match(p, LANG_TOK_COMMA)) {
+          if (check(p, LANG_TOK_RPAREN)) {
+            break;
+          }
+          continue;
+        }
+        break;
+      }
+    }
+    const LangToken *rp = expect_tok(p, LANG_TOK_RPAREN, "')'");
+    if (rp == NULL) {
+      free(ptypes);
+      depth_pop(p);
+      return NULL;
+    }
+    LangType *ret = NULL;
+    LangSpan end_span = tok_span(rp);
+    if (match(p, LANG_TOK_ARROW)) {
+      ret = parse_type(p);
+      if (ret == NULL) {
+        free(ptypes);
+        depth_pop(p);
+        return NULL;
+      }
+      end_span = ret->span;
+    }
+    cur = new_type(p, LANG_TYPE_FN, span_join(start_span, end_span));
+    if (cur == NULL) {
+      free(ptypes);
+      depth_pop(p);
+      return NULL;
+    }
+    if (np > 0) {
+      cur->param_types =
+          (LangType **)p_copy_array(p, ptypes, np, sizeof(*ptypes));
+      if (cur->param_types == NULL) {
+        free(ptypes);
+        depth_pop(p);
+        return NULL;
+      }
+    }
+    free(ptypes);
+    cur->n_param_types = np;
+    cur->return_type = ret;
+    cur->is_view = is_view;
+    cur->view_mut = view_mut;
+  } else if (tok->kind == LANG_TOK_IDENT) {
+    const char *first_name = NULL;
+    LangNamePath path = parse_path_after_ident(p, NULL, &first_name);
+    (void)first_name;
+    if (p->failed) {
+      depth_pop(p);
+      return NULL;
+    }
+    cur = new_type(p, LANG_TYPE_NAMED, path.span);
+    if (cur == NULL) {
+      depth_pop(p);
+      return NULL;
+    }
+    cur->path = path;
+    cur->is_view = is_view;
+    cur->view_mut = view_mut;
+  } else {
+    parse_error_at(p, tok, "E0001", "expected type, found %s",
+                   lang_token_kind_name(tok->kind));
+    depth_pop(p);
+    return NULL;
+  }
+  if (cur == NULL) {
+    depth_pop(p);
+    return NULL;
+  }
+
+  /* Suffixes: T[N], T[], T[Type, ...] (generic arguments on a named base). */
+  while (!p->failed && check(p, LANG_TOK_LBRACKET)) {
+    const LangToken *lb = advance(p);
+    if (check(p, LANG_TOK_RBRACKET)) {
+      const LangToken *rb = advance(p);
+      LangType *arr = new_type(p, LANG_TYPE_ARRAY, cur->span);
+      if (arr == NULL) {
+        depth_pop(p);
+        return NULL;
+      }
+      arr->elem = cur;
+      arr->array_len = -1;
+      arr->span = span_join(start_span, tok_span(rb));
+      cur = arr;
+      continue;
+    }
+    (void)lb;
+    if (check(p, LANG_TOK_INT)) {
+      const LangToken *len_tok = advance(p);
+      const LangToken *rb = expect_tok(p, LANG_TOK_RBRACKET, "']'");
+      if (rb == NULL) {
+        depth_pop(p);
+        return NULL;
+      }
+      if (len_tok->int_value > (uint64_t)INT64_MAX) {
+        parse_error_at(p, len_tok, "E0001", "array length out of range");
+        depth_pop(p);
+        return NULL;
+      }
+      LangType *arr = new_type(p, LANG_TYPE_ARRAY, cur->span);
+      if (arr == NULL) {
+        depth_pop(p);
+        return NULL;
+      }
+      arr->elem = cur;
+      arr->array_len = (int64_t)len_tok->int_value;
+      arr->span = span_join(start_span, tok_span(rb));
+      cur = arr;
+      continue;
+    }
+    if (cur->kind == LANG_TYPE_NAMED && !cur->is_view) {
+      LangType **targs = NULL;
+      size_t nt = 0;
+      size_t cap = 0;
+      for (;;) {
+        LangType *at = parse_type(p);
+        if (at == NULL) {
+          free(targs);
+          depth_pop(p);
+          return NULL;
+        }
+        LangType **grown = (LangType **)p_grow(p, targs, &cap, sizeof(*targs),
+                                               nt + 1u);
+        if (grown == NULL) {
+          free(targs);
+          depth_pop(p);
+          return NULL;
+        }
+        targs = grown;
+        targs[nt++] = at;
+        if (match(p, LANG_TOK_COMMA)) {
+          if (check(p, LANG_TOK_RBRACKET)) {
+            break;
+          }
+          continue;
+        }
+        break;
+      }
+      const LangToken *rb = expect_tok(p, LANG_TOK_RBRACKET, "']'");
+      if (rb == NULL) {
+        free(targs);
+        depth_pop(p);
+        return NULL;
+      }
+      cur->generic_args =
+          (LangType **)p_copy_array(p, targs, nt, sizeof(*targs));
+      if (cur->generic_args == NULL) {
+        free(targs);
+        depth_pop(p);
+        return NULL;
+      }
+      free(targs);
+      cur->n_generic_args = nt;
+      cur->span = span_join(start_span, tok_span(rb));
+      continue;
+    }
+    parse_error_at(p, peek(p), "E0001", "invalid type suffix");
+    depth_pop(p);
+    return NULL;
+  }
+  if (saw_marker) {
+    if (is_linear) {
+      cur->is_linear = 1;
+    }
+    if (is_copy) {
+      cur->is_copy = 1;
+    }
+    cur->span = span_join(start_span, cur->span);
+  }
+  depth_pop(p);
+  return cur;
+}
+
+/* ---- string literal decoding ----------------------------------------- */
+
+static uint32_t parse_hex_digit(unsigned char c) {
+  if (c >= '0' && c <= '9') {
+    return (uint32_t)(c - '0');
+  }
+  if (c >= 'a' && c <= 'f') {
+    return (uint32_t)(c - 'a') + 10u;
+  }
+  return (uint32_t)(c - 'A') + 10u;
+}
+
+static const char *decode_string_token(Parser *p, const LangToken *tok,
+                                       size_t *out_len) {
+  *out_len = 0;
+  if (p->failed) {
+    return NULL;
+  }
+  size_t start = (size_t)tok->offset;
+  size_t end = start + (size_t)tok->length;
+  if (start >= end || end > p->src_len) {
+    parse_error_at(p, tok, "E0001", "invalid string token");
+    return NULL;
+  }
+  size_t i = start;
+  if (p->src[i] == 'b') {
+    i++;
+  }
+  if (i >= end || p->src[i] != '"') {
+    parse_error_at(p, tok, "E0001", "invalid string token");
+    return NULL;
+  }
+  i++;
+  size_t close = end;
+  if (close > i && p->src[close - 1u] == '"') {
+    close--;
+  }
+  char *buf = (char *)p_alloc(p, (size_t)tok->length + 1u);
+  if (buf == NULL) {
+    return NULL;
+  }
+  size_t n = 0;
+  while (i < close) {
+    unsigned char c = (unsigned char)p->src[i];
+    if (c != '\\') {
+      buf[n++] = (char)c;
+      i++;
+      continue;
+    }
+    i++;
+    if (i >= close) {
+      break;
+    }
+    unsigned char e = (unsigned char)p->src[i++];
+    switch (e) {
+      case '\\':
+        buf[n++] = '\\';
+        break;
+      case '"':
+        buf[n++] = '"';
+        break;
+      case 'n':
+        buf[n++] = '\n';
+        break;
+      case 'r':
+        buf[n++] = '\r';
+        break;
+      case 't':
+        buf[n++] = '\t';
+        break;
+      case '0':
+        buf[n++] = '\0';
+        break;
+      case 'x': {
+        if (i + 1u >= close) {
+          break;
+        }
+        uint32_t hi = parse_hex_digit((unsigned char)p->src[i]);
+        uint32_t lo = parse_hex_digit((unsigned char)p->src[i + 1u]);
+        buf[n++] = (char)((hi << 4) | lo);
+        i += 2u;
+        break;
+      }
+      case 'u': {
+        if (i >= close || p->src[i] != '{') {
+          break;
+        }
+        i++;
+        uint32_t cp = 0;
+        while (i < close && p->src[i] != '}') {
+          cp = cp * 16u + parse_hex_digit((unsigned char)p->src[i]);
+          i++;
+        }
+        if (i < close) {
+          i++;
+        }
+        if (cp < 0x80u) {
+          buf[n++] = (char)cp;
+        } else if (cp < 0x800u) {
+          buf[n++] = (char)(0xC0u | (cp >> 6));
+          buf[n++] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+          buf[n++] = (char)(0xE0u | (cp >> 12));
+          buf[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+          buf[n++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+          buf[n++] = (char)(0xF0u | (cp >> 18));
+          buf[n++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+          buf[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+          buf[n++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+        break;
+      }
+      default:
+        buf[n++] = (char)e;
+        break;
+    }
+  }
+  buf[n] = '\0';
+  *out_len = n;
+  return buf;
+}
+
+/* ---- generics --------------------------------------------------------- */
+
+static LangGenericParam *parse_generics(Parser *p, size_t *out_count) {
+  *out_count = 0;
+  if (p->failed || !check(p, LANG_TOK_LBRACKET)) {
+    return NULL;
+  }
+  advance(p);
+  if (check(p, LANG_TOK_RBRACKET)) {
+    parse_error_at(p, peek(p), "E0001", "expected generic parameter");
+    return NULL;
+  }
+  LangGenericParam *params = NULL;
+  size_t count = 0;
+  size_t cap = 0;
+  for (;;) {
+    const LangToken *name_tok = peek(p);
+    const char *name = expect_ident(p, "generic parameter name");
+    if (name == NULL) {
+      free(params);
+      return NULL;
+    }
+    LangGenericParam gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.name = name;
+    gp.span = tok_span(name_tok);
+    LangBound *bounds = NULL;
+    size_t nb = 0;
+    size_t capb = 0;
+    if (match(p, LANG_TOK_COLON)) {
+      for (;;) {
+        LangNamePath bp = parse_path(p);
+        if (p->failed) {
+          free(bounds);
+          free(params);
+          return NULL;
+        }
+        LangBound *grown = (LangBound *)p_grow(p, bounds, &capb,
+                                               sizeof(*bounds), nb + 1u);
+        if (grown == NULL) {
+          free(bounds);
+          free(params);
+          return NULL;
+        }
+        bounds = grown;
+        bounds[nb].path = bp;
+        bounds[nb].span = bp.span;
+        nb++;
+        if (!match(p, LANG_TOK_PLUS)) {
+          break;
+        }
+      }
+    }
+    if (nb > 0) {
+      gp.bounds = (LangBound *)p_copy_array(p, bounds, nb, sizeof(*bounds));
+      if (gp.bounds == NULL) {
+        free(bounds);
+        free(params);
+        return NULL;
+      }
+    }
+    free(bounds);
+    gp.n_bounds = nb;
+    LangGenericParam *grown =
+        (LangGenericParam *)p_grow(p, params, &cap, sizeof(*params),
+                                   count + 1u);
+    if (grown == NULL) {
+      free(params);
+      return NULL;
+    }
+    params = grown;
+    params[count++] = gp;
+    if (match(p, LANG_TOK_COMMA)) {
+      if (check(p, LANG_TOK_RBRACKET)) {
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+  if (expect_tok(p, LANG_TOK_RBRACKET, "']'") == NULL) {
+    free(params);
+    return NULL;
+  }
+  LangGenericParam *stored =
+      (LangGenericParam *)p_copy_array(p, params, count, sizeof(*params));
+  free(params);
+  if (stored == NULL) {
+    return NULL;
+  }
+  *out_count = count;
+  return stored;
+}
+
+static LangParam *parse_params(Parser *p, size_t *out_count) {
+  *out_count = 0;
+  if (p->failed) {
+    return NULL;
+  }
+  LangParam *params = NULL;
+  size_t count = 0;
+  size_t cap = 0;
+  if (!check(p, LANG_TOK_RPAREN)) {
+    for (;;) {
+      const LangToken *ptok = peek(p);
+      int is_mut = 0;
+      int is_move = 0;
+      if (match(p, LANG_TOK_KW_MUT)) {
+        is_mut = 1;
+      } else if (match(p, LANG_TOK_KW_MOVE)) {
+        is_move = 1;
+      }
+      const LangToken *name_tok = peek(p);
+      if (name_tok->kind != LANG_TOK_IDENT) {
+        parse_error_at(p, name_tok, "E0001",
+                       "expected parameter name or ')', found %s",
+                       lang_token_kind_name(name_tok->kind));
+        free(params);
+        return NULL;
+      }
+      const char *name = expect_ident(p, "parameter name");
+      if (name == NULL) {
+        free(params);
+        return NULL;
+      }
+      if (expect_tok(p, LANG_TOK_COLON, "':'") == NULL) {
+        free(params);
+        return NULL;
+      }
+      LangType *type = parse_type(p);
+      if (type == NULL) {
+        free(params);
+        return NULL;
+      }
+      LangParam param;
+      memset(&param, 0, sizeof(param));
+      param.name = name;
+      param.span = span_join(tok_span(ptok), type->span);
+      param.is_mut = is_mut;
+      param.is_move = is_move;
+      param.type = type;
+      LangParam *grown =
+          (LangParam *)p_grow(p, params, &cap, sizeof(*params), count + 1u);
+      if (grown == NULL) {
+        free(params);
+        return NULL;
+      }
+      params = grown;
+      params[count++] = param;
+      if (match(p, LANG_TOK_COMMA)) {
+        if (check(p, LANG_TOK_RPAREN)) {
+          break;
+        }
+        continue;
+      }
+      break;
+    }
+  }
+  LangParam *stored =
+      (LangParam *)p_copy_array(p, params, count, sizeof(*params));
+  free(params);
+  if (count > 0 && stored == NULL) {
+    return NULL;
+  }
+  *out_count = count;
+  return stored;
+}
+
+/* ---- expressions ------------------------------------------------------ */
+
+static int tok_is_name_expr(const LangExpr *e) {
+  return e != NULL && (e->kind == LANG_EXPR_IDENT || e->kind == LANG_EXPR_PATH);
+}
+
+static int looks_like_type_args(Parser *p) {
+  /* At '['. Return 1 when this is IDENT/PATH followed by '[' type, ... ']'
+   * and then '(': the explicit type-argument call form f[i64](...). */
+  if (!check(p, LANG_TOK_LBRACKET)) {
+    return 0;
+  }
+  size_t i = p->pos + 1u;
+  if (i >= p->n_tokens) {
+    return 0;
+  }
+  if (p->tokens[i].kind == LANG_TOK_RBRACKET) {
+    return 0;
+  }
+  int depth = 1;
+  while (i < p->n_tokens && depth > 0) {
+    LangTokenKind k = p->tokens[i].kind;
+    if (k == LANG_TOK_EOF) {
+      return 0;
+    }
+    if (k == LANG_TOK_LBRACKET) {
+      depth++;
+    } else if (k == LANG_TOK_RBRACKET) {
+      depth--;
+    }
+    i++;
+  }
+  if (depth != 0 || i >= p->n_tokens) {
+    return 0;
+  }
+  return p->tokens[i].kind == LANG_TOK_LPAREN;
+}
+
+static LangExpr *parse_primary(Parser *p) {
+  if (p->failed) {
+    return NULL;
+  }
+  const LangToken *tok = peek(p);
+  if (tok->kind == LANG_TOK_INT) {
+    advance(p);
+    LangExpr *e = new_expr(p, LANG_EXPR_INT, tok_span(tok));
+    if (e == NULL) {
+      return NULL;
+    }
+    e->as.int_lit.value = tok->int_value;
+    e->as.int_lit.suffix = tok->int_suffix;
+    return e;
+  }
+  if (tok->kind == LANG_TOK_FLOAT) {
+    advance(p);
+    LangExpr *e = new_expr(p, LANG_EXPR_FLOAT, tok_span(tok));
+    if (e == NULL) {
+      return NULL;
+    }
+    e->as.float_lit.suffix = tok->float_suffix;
+    return e;
+  }
+  if (tok->kind == LANG_TOK_KW_TRUE || tok->kind == LANG_TOK_KW_FALSE) {
+    advance(p);
+    LangExpr *e = new_expr(p, LANG_EXPR_BOOL, tok_span(tok));
+    if (e == NULL) {
+      return NULL;
+    }
+    e->as.bool_lit.value = tok->kind == LANG_TOK_KW_TRUE ? 1 : 0;
+    return e;
+  }
+  if (tok->kind == LANG_TOK_STRING) {
+    advance(p);
+    size_t slen = 0;
+    const char *decoded = decode_string_token(p, tok, &slen);
+    if (decoded == NULL) {
+      return NULL;
+    }
+    LangExpr *e = new_expr(p, LANG_EXPR_STRING, tok_span(tok));
+    if (e == NULL) {
+      return NULL;
+    }
+    e->as.string_lit.data = decoded;
+    e->as.string_lit.length = slen;
+    e->as.string_lit.is_byte = tok->is_byte_string ? 1 : 0;
+    return e;
+  }
+  if (tok->kind == LANG_TOK_IDENT) {
+    size_t save = p->pos;
+    advance(p);
+    if (check(p, LANG_TOK_COLONCOLON)) {
+      p->pos = save;
+      LangNamePath path = parse_path(p);
+      if (p->failed) {
+        return NULL;
+      }
+      LangExpr *e = new_expr(p, LANG_EXPR_PATH, path.span);
+      if (e == NULL) {
+        return NULL;
+      }
+      e->as.path.path = path;
+      return e;
+    }
+    p->pos = save;
+    const char *name = expect_ident(p, "identifier");
+    if (name == NULL) {
+      return NULL;
+    }
+    LangExpr *e = new_expr(p, LANG_EXPR_IDENT, tok_span(tok));
+    if (e == NULL) {
+      return NULL;
+    }
+    e->as.ident.name = name;
+    return e;
+  }
+  if (tok->kind == LANG_TOK_LPAREN) {
+    advance(p);
+    LangExpr *inner = parse_expr(p);
+    if (inner == NULL) {
+      return NULL;
+    }
+    const LangToken *rp = expect_tok(p, LANG_TOK_RPAREN, "')'");
+    if (rp == NULL) {
+      return NULL;
+    }
+    return inner;
+  }
+  if (tok->kind == LANG_TOK_LBRACKET) {
+    advance(p);
+    LangExpr **elems = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    if (!check(p, LANG_TOK_RBRACKET)) {
+      for (;;) {
+        LangExpr *el = parse_expr(p);
+        if (el == NULL) {
+          free(elems);
+          return NULL;
+        }
+        LangExpr **grown =
+            (LangExpr **)p_grow(p, elems, &cap, sizeof(*elems), count + 1u);
+        if (grown == NULL) {
+          free(elems);
+          return NULL;
+        }
+        elems = grown;
+        elems[count++] = el;
+        if (match(p, LANG_TOK_COMMA)) {
+          if (check(p, LANG_TOK_RBRACKET)) {
+            break;
+          }
+          continue;
+        }
+        break;
+      }
+    }
+    const LangToken *rb = expect_tok(p, LANG_TOK_RBRACKET, "']'");
+    if (rb == NULL) {
+      free(elems);
+      return NULL;
+    }
+    LangExpr *e = new_expr(p, LANG_EXPR_ARRAY,
+                           span_join(tok_span(tok), tok_span(rb)));
+    if (e == NULL) {
+      free(elems);
+      return NULL;
+    }
+    if (count > 0) {
+      e->as.array.elems =
+          (LangExpr **)p_copy_array(p, elems, count, sizeof(*elems));
+      if (e->as.array.elems == NULL) {
+        free(elems);
+        return NULL;
+      }
+    }
+    free(elems);
+    e->as.array.count = count;
+    return e;
+  }
+  if (tok->kind == LANG_TOK_LBRACE) {
+    LangBlock *blk = parse_block(p);
+    if (blk == NULL) {
+      return NULL;
+    }
+    LangExpr *e = new_expr(p, LANG_EXPR_BLOCK, blk->span);
+    if (e == NULL) {
+      return NULL;
+    }
+    e->as.block.block = blk;
+    return e;
+  }
+  parse_error_at(p, tok, "E0002", "unexpected token %s in expression",
+                 lang_token_kind_name(tok->kind));
+  return NULL;
+}
+
+static LangExpr *parse_unary(Parser *p) {
+  if (p->failed) {
+    return NULL;
+  }
+  const LangToken *tok = peek(p);
+  if (!depth_push(p, tok)) {
+    return NULL;
+  }
+  LangUnaryOp op;
+  int is_unary = 1;
+  int consume_mut_after_amp = 0;
+  switch (tok->kind) {
+    case LANG_TOK_MINUS:
+      op = LANG_UN_NEG;
+      break;
+    case LANG_TOK_BANG:
+      op = LANG_UN_NOT;
+      break;
+    case LANG_TOK_TILDE:
+      op = LANG_UN_BITNOT;
+      break;
+    case LANG_TOK_AMP:
+      if (peek_at(p, 1)->kind == LANG_TOK_KW_MUT) {
+        op = LANG_UN_ADDR_MUT;
+        consume_mut_after_amp = 1;
+      } else {
+        op = LANG_UN_ADDR;
+      }
+      break;
+    case LANG_TOK_STAR:
+      op = LANG_UN_DEREF;
+      break;
+    case LANG_TOK_KW_MUT:
+      op = LANG_UN_MUT;
+      break;
+    case LANG_TOK_KW_MOVE:
+      op = LANG_UN_MOVE;
+      break;
+    default:
+      is_unary = 0;
+      op = LANG_UN_NEG;
+      break;
+  }
+  if (!is_unary) {
+    depth_pop(p);
+    return parse_postfix(p);
+  }
+  advance(p);
+  const LangToken *end_tok = tok;
+  if (consume_mut_after_amp) {
+    end_tok = advance(p);
+  }
+  LangExpr *operand = parse_unary(p);
+  if (operand == NULL) {
+    depth_pop(p);
+    return NULL;
+  }
+  LangExpr *e = new_expr(p, LANG_EXPR_UNARY,
+                         span_join(tok_span(tok), operand->span));
+  depth_pop(p);
+  if (e == NULL) {
+    return NULL;
+  }
+  (void)end_tok;
+  e->as.unary.op = op;
+  e->as.unary.operand = operand;
+  return e;
+}
+
+static LangExpr *parse_call_args(Parser *p, LangExpr *callee,
+                                 LangType **type_args, size_t n_type_args,
+                                 LangSpan start_span) {
+  const LangToken *lp = expect_tok(p, LANG_TOK_LPAREN, "'('");
+  if (lp == NULL) {
+    return NULL;
+  }
+  LangExpr **args = NULL;
+  size_t nargs = 0;
+  size_t cap = 0;
+  if (!check(p, LANG_TOK_RPAREN)) {
+    for (;;) {
+      LangExpr *arg = parse_expr(p);
+      if (arg == NULL) {
+        free(args);
+        return NULL;
+      }
+      LangExpr **grown =
+          (LangExpr **)p_grow(p, args, &cap, sizeof(*args), nargs + 1u);
+      if (grown == NULL) {
+        free(args);
+        return NULL;
+      }
+      args = grown;
+      args[nargs++] = arg;
+      if (match(p, LANG_TOK_COMMA)) {
+        if (check(p, LANG_TOK_RPAREN)) {
+          break;
+        }
+        continue;
+      }
+      break;
+    }
+  }
+  const LangToken *rp = expect_tok(p, LANG_TOK_RPAREN, "')'");
+  if (rp == NULL) {
+    free(args);
+    return NULL;
+  }
+  LangExpr *e = new_expr(p, LANG_EXPR_CALL, span_join(start_span, tok_span(rp)));
+  if (e == NULL) {
+    free(args);
+    return NULL;
+  }
+  if (nargs > 0) {
+    e->as.call.args =
+        (LangExpr **)p_copy_array(p, args, nargs, sizeof(*args));
+    if (e->as.call.args == NULL) {
+      free(args);
+      return NULL;
+    }
+  }
+  free(args);
+  e->as.call.callee = callee;
+  e->as.call.type_args = type_args;
+  e->as.call.n_type_args = n_type_args;
+  e->as.call.n_args = nargs;
+  return e;
+}
+
+static LangExpr *parse_postfix(Parser *p) {
+  if (p->failed) {
+    return NULL;
+  }
+  LangExpr *expr = parse_primary(p);
+  if (expr == NULL) {
+    return NULL;
+  }
+  for (;;) {
+    if (check(p, LANG_TOK_LPAREN)) {
+      expr = parse_call_args(p, expr, NULL, 0, expr->span);
+      if (expr == NULL) {
+        return NULL;
+      }
+      continue;
+    }
+    if (check(p, LANG_TOK_LBRACKET)) {
+      if (tok_is_name_expr(expr) && looks_like_type_args(p)) {
+        advance(p); /* '[' */
+        LangType **targs = NULL;
+        size_t nt = 0;
+        size_t cap = 0;
+        for (;;) {
+          LangType *at = parse_type(p);
+          if (at == NULL) {
+            free(targs);
+            return NULL;
+          }
+          LangType **grown = (LangType **)p_grow(p, targs, &cap,
+                                                 sizeof(*targs), nt + 1u);
+          if (grown == NULL) {
+            free(targs);
+            return NULL;
+          }
+          targs = grown;
+          targs[nt++] = at;
+          if (match(p, LANG_TOK_COMMA)) {
+            if (check(p, LANG_TOK_RBRACKET)) {
+              break;
+            }
+            continue;
+          }
+          break;
+        }
+        if (expect_tok(p, LANG_TOK_RBRACKET, "']'") == NULL) {
+          free(targs);
+          return NULL;
+        }
+        LangType **stored =
+            (LangType **)p_copy_array(p, targs, nt, sizeof(*targs));
+        free(targs);
+        if (stored == NULL) {
+          return NULL;
+        }
+        LangExpr *call =
+            parse_call_args(p, expr, stored, nt, expr->span);
+        if (call == NULL) {
+          return NULL;
+        }
+        expr = call;
+        continue;
+      }
+      advance(p);
+      LangExpr *idx = parse_expr(p);
+      if (idx == NULL) {
+        return NULL;
+      }
+      const LangToken *rb = expect_tok(p, LANG_TOK_RBRACKET, "']'");
+      if (rb == NULL) {
+        return NULL;
+      }
+      LangExpr *e =
+          new_expr(p, LANG_EXPR_INDEX, span_join(expr->span, tok_span(rb)));
+      if (e == NULL) {
+        return NULL;
+      }
+      e->as.index.base = expr;
+      e->as.index.index = idx;
+      expr = e;
+      continue;
+    }
+    if (check(p, LANG_TOK_DOT)) {
+      advance(p);
+      const LangToken *field_tok = peek(p);
+      if (field_tok->kind != LANG_TOK_IDENT) {
+        parse_error_at(p, field_tok, "E0001",
+                       "expected field name after '.', found %s",
+                       lang_token_kind_name(field_tok->kind));
+        return NULL;
+      }
+      advance(p);
+      const char *field = copy_token_text(p, field_tok);
+      if (field == NULL) {
+        return NULL;
+      }
+      LangExpr *e = new_expr(p, LANG_EXPR_FIELD,
+                             span_join(expr->span, tok_span(field_tok)));
+      if (e == NULL) {
+        return NULL;
+      }
+      e->as.field.base = expr;
+      e->as.field.field = field;
+      expr = e;
+      continue;
+    }
+    break;
+  }
+  return expr;
+}
+
+static int binop_prec(LangTokenKind kind, LangBinaryOp *op) {
+  switch (kind) {
+    case LANG_TOK_PIPEPIPE:
+      *op = LANG_BIN_OR;
+      return 2;
+    case LANG_TOK_AMPAMP:
+      *op = LANG_BIN_AND;
+      return 3;
+    case LANG_TOK_PIPE:
+      *op = LANG_BIN_BITOR;
+      return 4;
+    case LANG_TOK_CARET:
+      *op = LANG_BIN_BITXOR;
+      return 5;
+    case LANG_TOK_AMP:
+      *op = LANG_BIN_BITAND;
+      return 6;
+    case LANG_TOK_EQEQ:
+      *op = LANG_BIN_EQ;
+      return 7;
+    case LANG_TOK_NE:
+      *op = LANG_BIN_NE;
+      return 7;
+    case LANG_TOK_LT:
+      *op = LANG_BIN_LT;
+      return 8;
+    case LANG_TOK_LE:
+      *op = LANG_BIN_LE;
+      return 8;
+    case LANG_TOK_GT:
+      *op = LANG_BIN_GT;
+      return 8;
+    case LANG_TOK_GE:
+      *op = LANG_BIN_GE;
+      return 8;
+    case LANG_TOK_SHL:
+      *op = LANG_BIN_SHL;
+      return 9;
+    case LANG_TOK_SHR:
+      *op = LANG_BIN_SHR;
+      return 9;
+    case LANG_TOK_PLUS:
+      *op = LANG_BIN_ADD;
+      return 10;
+    case LANG_TOK_MINUS:
+      *op = LANG_BIN_SUB;
+      return 10;
+    case LANG_TOK_STAR:
+      *op = LANG_BIN_MUL;
+      return 11;
+    case LANG_TOK_SLASH:
+      *op = LANG_BIN_DIV;
+      return 11;
+    case LANG_TOK_PERCENT:
+      *op = LANG_BIN_MOD;
+      return 11;
+    default:
+      return 0;
+  }
+}
+
+static LangExpr *parse_binary(Parser *p, int min_prec) {
+  LangExpr *lhs = parse_unary(p);
+  if (lhs == NULL) {
+    return NULL;
+  }
+  for (;;) {
+    if (p->failed) {
+      return NULL;
+    }
+    LangBinaryOp op;
+    int prec = binop_prec(peek(p)->kind, &op);
+    if (prec == 0 || prec < min_prec) {
+      break;
+    }
+    advance(p);
+    LangExpr *rhs = parse_binary(p, prec + 1);
+    if (rhs == NULL) {
+      return NULL;
+    }
+    LangExpr *e =
+        new_expr(p, LANG_EXPR_BINARY, span_join(lhs->span, rhs->span));
+    if (e == NULL) {
+      return NULL;
+    }
+    e->as.binary.op = op;
+    e->as.binary.lhs = lhs;
+    e->as.binary.rhs = rhs;
+    lhs = e;
+  }
+  return lhs;
+}
+
+static LangExpr *parse_expr(Parser *p) {
+  if (p->failed) {
+    return NULL;
+  }
+  const LangToken *tok = peek(p);
+  if (!depth_push(p, tok)) {
+    return NULL;
+  }
+  LangExpr *lhs = parse_binary(p, 2);
+  if (lhs == NULL) {
+    depth_pop(p);
+    return NULL;
+  }
+  LangTokenKind k = peek(p)->kind;
+  if (k == LANG_TOK_EQ) {
+    advance(p);
+    LangExpr *rhs = parse_expr(p); /* right-associative */
+    if (rhs == NULL) {
+      depth_pop(p);
+      return NULL;
+    }
+    LangExpr *e =
+        new_expr(p, LANG_EXPR_ASSIGN, span_join(lhs->span, rhs->span));
+    depth_pop(p);
+    if (e == NULL) {
+      return NULL;
+    }
+    e->as.assign.target = lhs;
+    e->as.assign.value = rhs;
+    return e;
+  }
+  if (k == LANG_TOK_PLUSEQ || k == LANG_TOK_MINUSEQ || k == LANG_TOK_STAREQ ||
+      k == LANG_TOK_SLASHEQ || k == LANG_TOK_PERCENTEQ) {
+    parse_error_at(p, peek(p), "E0001",
+                   "compound assignment is not supported");
+    depth_pop(p);
+    return NULL;
+  }
+  depth_pop(p);
+  return lhs;
+}
+
+/* ---- statements ------------------------------------------------------- */
+
+static LangBlock *parse_block(Parser *p) {
+  if (p->failed) {
+    return NULL;
+  }
+  const LangToken *lb = peek(p);
+  if (!depth_push(p, lb)) {
+    return NULL;
+  }
+  if (expect_tok(p, LANG_TOK_LBRACE, "'{'") == NULL) {
+    depth_pop(p);
+    return NULL;
+  }
+  LangStmt **stmts = NULL;
+  size_t count = 0;
+  size_t cap = 0;
+  while (!check(p, LANG_TOK_RBRACE) && !check(p, LANG_TOK_EOF) &&
+         !p->failed) {
+    LangStmt *st = parse_stmt(p);
+    if (st == NULL) {
+      free(stmts);
+      depth_pop(p);
+      return NULL;
+    }
+    LangStmt **grown =
+        (LangStmt **)p_grow(p, stmts, &cap, sizeof(*stmts), count + 1u);
+    if (grown == NULL) {
+      free(stmts);
+      depth_pop(p);
+      return NULL;
+    }
+    stmts = grown;
+    stmts[count++] = st;
+  }
+  if (check(p, LANG_TOK_EOF)) {
+    parse_error_at(p, peek(p), "E0001", "unterminated block, expected '}'");
+    free(stmts);
+    depth_pop(p);
+    return NULL;
+  }
+  const LangToken *rb = expect_tok(p, LANG_TOK_RBRACE, "'}'");
+  if (rb == NULL) {
+    free(stmts);
+    depth_pop(p);
+    return NULL;
+  }
+  LangBlock *blk = (LangBlock *)p_alloc(p, sizeof(LangBlock));
+  if (blk == NULL) {
+    free(stmts);
+    depth_pop(p);
+    return NULL;
+  }
+  blk->span = span_join(tok_span(lb), tok_span(rb));
+  if (count > 0) {
+    blk->stmts = (LangStmt **)p_copy_array(p, stmts, count, sizeof(*stmts));
+    if (blk->stmts == NULL) {
+      free(stmts);
+      depth_pop(p);
+      return NULL;
+    }
+  }
+  free(stmts);
+  blk->count = count;
+  depth_pop(p);
+  return blk;
+}
+
+static int looks_like_local_decl(Parser *p) {
+  size_t i = p->pos;
+  if (i >= p->n_tokens) {
+    return 0;
+  }
+  LangTokenKind k = p->tokens[i].kind;
+  if (token_is_primitive_type(k) || k == LANG_TOK_KW_VIEW ||
+      k == LANG_TOK_KW_FN || k == LANG_TOK_KW_LINEAR ||
+      k == LANG_TOK_KW_COPY) {
+    return 1;
+  }
+  if (k != LANG_TOK_IDENT) {
+    return 0;
+  }
+  i++;
+  while (i + 1u < p->n_tokens &&
+         p->tokens[i].kind == LANG_TOK_COLONCOLON &&
+         p->tokens[i + 1u].kind == LANG_TOK_IDENT) {
+    i += 2u;
+  }
+  while (i < p->n_tokens && p->tokens[i].kind == LANG_TOK_LBRACKET) {
+    int depth = 1;
+    i++;
+    while (i < p->n_tokens && depth > 0) {
+      if (p->tokens[i].kind == LANG_TOK_LBRACKET) {
+        depth++;
+      } else if (p->tokens[i].kind == LANG_TOK_RBRACKET) {
+        depth--;
+      } else if (p->tokens[i].kind == LANG_TOK_EOF) {
+        return 0;
+      }
+      i++;
+    }
+    if (depth != 0) {
+      return 0;
+    }
+  }
+  if (i >= p->n_tokens) {
+    return 0;
+  }
+  return p->tokens[i].kind == LANG_TOK_IDENT;
+}
+
+static LangStmt *parse_if_stmt(Parser *p, const LangToken *if_tok) {
+  LangExpr *cond = parse_expr(p);
+  if (cond == NULL) {
+    return NULL;
+  }
+  LangBlock *then_block = parse_block(p);
+  if (then_block == NULL) {
+    return NULL;
+  }
+  LangStmt *else_if = NULL;
+  LangBlock *else_block = NULL;
+  LangSpan end_span = then_block->span;
+  if (match(p, LANG_TOK_KW_ELSE)) {
+    if (check(p, LANG_TOK_KW_IF)) {
+      else_if = parse_stmt(p);
+      if (else_if == NULL) {
+        return NULL;
+      }
+      end_span = else_if->span;
+    } else {
+      else_block = parse_block(p);
+      if (else_block == NULL) {
+        return NULL;
+      }
+      end_span = else_block->span;
+    }
+  }
+  LangStmt *st =
+      new_stmt(p, LANG_STMT_IF, span_join(tok_span(if_tok), end_span));
+  if (st == NULL) {
+    return NULL;
+  }
+  st->as.if_stmt.cond = cond;
+  st->as.if_stmt.then_block = then_block;
+  st->as.if_stmt.else_if = else_if;
+  st->as.if_stmt.else_block = else_block;
+  return st;
+}
+
+static LangStmt *parse_stmt(Parser *p) {
+  if (p->failed) {
+    return NULL;
+  }
+  const LangToken *tok = peek(p);
+  if (!depth_push(p, tok)) {
+    return NULL;
+  }
+  LangStmt *result = NULL;
+  switch (tok->kind) {
+    case LANG_TOK_KW_IF: {
+      advance(p);
+      result = parse_if_stmt(p, tok);
+      break;
+    }
+    case LANG_TOK_KW_WHILE: {
+      advance(p);
+      LangExpr *cond = parse_expr(p);
+      if (cond == NULL) {
+        break;
+      }
+      LangBlock *body = parse_block(p);
+      if (body == NULL) {
+        break;
+      }
+      LangStmt *st = new_stmt(p, LANG_STMT_WHILE,
+                              span_join(tok_span(tok), body->span));
+      if (st == NULL) {
+        break;
+      }
+      st->as.while_stmt.cond = cond;
+      st->as.while_stmt.body = body;
+      result = st;
+      break;
+    }
+    case LANG_TOK_KW_LOOP: {
+      advance(p);
+      LangBlock *body = parse_block(p);
+      if (body == NULL) {
+        break;
+      }
+      LangStmt *st = new_stmt(p, LANG_STMT_LOOP,
+                              span_join(tok_span(tok), body->span));
+      if (st == NULL) {
+        break;
+      }
+      st->as.loop_stmt.body = body;
+      result = st;
+      break;
+    }
+    case LANG_TOK_KW_FOR: {
+      advance(p);
+      const LangToken *var_tok = peek(p);
+      const char *var = expect_ident(p, "loop variable");
+      if (var == NULL) {
+        break;
+      }
+      if (!match_contextual(p, "in")) {
+        parse_error_at(p, peek(p), "E0001",
+                       "expected 'in' in for loop, found %s",
+                       lang_token_kind_name(peek(p)->kind));
+        break;
+      }
+      LangExpr *iter = parse_expr(p);
+      if (iter == NULL) {
+        break;
+      }
+      LangBlock *body = parse_block(p);
+      if (body == NULL) {
+        break;
+      }
+      LangStmt *st = new_stmt(p, LANG_STMT_FOR,
+                              span_join(tok_span(tok), body->span));
+      if (st == NULL) {
+        break;
+      }
+      st->as.for_stmt.var = var;
+      st->as.for_stmt.var_span = tok_span(var_tok);
+      st->as.for_stmt.iter = iter;
+      st->as.for_stmt.body = body;
+      result = st;
+      break;
+    }
+    case LANG_TOK_KW_RETURN: {
+      advance(p);
+      LangExpr *value = NULL;
+      if (!check(p, LANG_TOK_SEMI)) {
+        value = parse_expr(p);
+        if (value == NULL) {
+          break;
+        }
+      }
+      const LangToken *semi = expect_tok(p, LANG_TOK_SEMI, "';'");
+      if (semi == NULL) {
+        break;
+      }
+      LangStmt *st = new_stmt(p, LANG_STMT_RETURN,
+                              span_join(tok_span(tok), tok_span(semi)));
+      if (st == NULL) {
+        break;
+      }
+      st->as.return_stmt.value = value;
+      result = st;
+      break;
+    }
+    case LANG_TOK_KW_BREAK:
+    case LANG_TOK_KW_CONTINUE: {
+      LangStmtKind kind = tok->kind == LANG_TOK_KW_BREAK ? LANG_STMT_BREAK
+                                                         : LANG_STMT_CONTINUE;
+      advance(p);
+      const char *label = NULL;
+      if (check(p, LANG_TOK_IDENT)) {
+        const LangToken *lt = advance(p);
+        label = copy_token_text(p, lt);
+        if (label == NULL) {
+          break;
+        }
+      }
+      const LangToken *semi = expect_tok(p, LANG_TOK_SEMI, "';'");
+      if (semi == NULL) {
+        break;
+      }
+      LangStmt *st =
+          new_stmt(p, kind, span_join(tok_span(tok), tok_span(semi)));
+      if (st == NULL) {
+        break;
+      }
+      st->as.break_continue.label = label;
+      result = st;
+      break;
+    }
+    case LANG_TOK_KW_DEFER:
+    case LANG_TOK_KW_ERRDEFER: {
+      int is_err = tok->kind == LANG_TOK_KW_ERRDEFER ? 1 : 0;
+      advance(p);
+      LangBlock *body = parse_block(p);
+      if (body == NULL) {
+        break;
+      }
+      LangStmt *st = new_stmt(p, LANG_STMT_DEFER,
+                              span_join(tok_span(tok), body->span));
+      if (st == NULL) {
+        break;
+      }
+      st->as.defer_stmt.body = body;
+      st->as.defer_stmt.is_errdefer = is_err;
+      result = st;
+      break;
+    }
+    case LANG_TOK_KW_MATCH: {
+      advance(p);
+      LangExpr *scrut = parse_expr(p);
+      if (scrut == NULL) {
+        break;
+      }
+      if (expect_tok(p, LANG_TOK_LBRACE, "'{'") == NULL) {
+        break;
+      }
+      LangMatchArm *arms = NULL;
+      size_t n_arms = 0;
+      size_t cap = 0;
+      while (!check(p, LANG_TOK_RBRACE) && !check(p, LANG_TOK_EOF) &&
+             !p->failed) {
+        LangPattern pat = parse_pattern(p);
+        if (p->failed) {
+          break;
+        }
+        LangExpr *guard = NULL;
+        if (match(p, LANG_TOK_KW_IF)) {
+          guard = parse_expr(p);
+          if (guard == NULL) {
+            break;
+          }
+        }
+        if (expect_tok(p, LANG_TOK_FATARROW, "'=>'") == NULL) {
+          break;
+        }
+        LangBlock *body = NULL;
+        LangExpr *expr = NULL;
+        LangSpan arm_end;
+        if (check(p, LANG_TOK_LBRACE)) {
+          body = parse_block(p);
+          if (body == NULL) {
+            break;
+          }
+          arm_end = body->span;
+        } else {
+          expr = parse_expr(p);
+          if (expr == NULL) {
+            break;
+          }
+          arm_end = expr->span;
+        }
+        (void)match(p, LANG_TOK_COMMA);
+        LangMatchArm arm;
+        memset(&arm, 0, sizeof(arm));
+        arm.pattern = pat;
+        arm.guard = guard;
+        arm.block = body;
+        arm.expr = expr;
+        arm.span = span_join(pat.span, arm_end);
+        LangMatchArm *grown =
+            (LangMatchArm *)p_grow(p, arms, &cap, sizeof(*arms), n_arms + 1u);
+        if (grown == NULL) {
+          break;
+        }
+        arms = grown;
+        arms[n_arms++] = arm;
+      }
+      if (p->failed) {
+        free(arms);
+        break;
+      }
+      if (check(p, LANG_TOK_EOF)) {
+        parse_error_at(p, peek(p), "E0001",
+                       "unterminated match, expected '}'");
+        free(arms);
+        break;
+      }
+      const LangToken *rb = expect_tok(p, LANG_TOK_RBRACE, "'}'");
+      if (rb == NULL) {
+        free(arms);
+        break;
+      }
+      LangStmt *st = new_stmt(
+          p, LANG_STMT_MATCH,
+          span_join(tok_span(tok), tok_span(rb)));
+      if (st == NULL) {
+        free(arms);
+        break;
+      }
+      if (n_arms > 0) {
+        st->as.match_stmt.arms =
+            (LangMatchArm *)p_copy_array(p, arms, n_arms, sizeof(*arms));
+        if (st->as.match_stmt.arms == NULL) {
+          free(arms);
+          break;
+        }
+      }
+      free(arms);
+      st->as.match_stmt.scrutinee = scrut;
+      st->as.match_stmt.n_arms = n_arms;
+      result = st;
+      break;
+    }
+    case LANG_TOK_SEMI:
+      parse_error_at(p, tok, "E0002", "unexpected token ';'");
+      break;
+    default: {
+      if (looks_like_local_decl(p)) {
+        LangType *type = parse_type(p);
+        if (type == NULL) {
+          break;
+        }
+        const LangToken *name_tok = peek(p);
+        const char *name = expect_ident(p, "variable name");
+        if (name == NULL) {
+          break;
+        }
+        LangExpr *init = NULL;
+        if (match(p, LANG_TOK_EQ)) {
+          init = parse_expr(p);
+          if (init == NULL) {
+            break;
+          }
+        }
+        const LangToken *semi = expect_tok(p, LANG_TOK_SEMI, "';'");
+        if (semi == NULL) {
+          break;
+        }
+        LangStmt *st = new_stmt(
+            p, LANG_STMT_LOCAL,
+            span_join(type->span, tok_span(semi)));
+        if (st == NULL) {
+          break;
+        }
+        st->as.local.type = type;
+        st->as.local.name = name;
+        st->as.local.name_span = tok_span(name_tok);
+        st->as.local.init = init;
+        result = st;
+        break;
+      }
+      if (tok->kind == LANG_TOK_KW_ELSE ||
+          tok->kind == LANG_TOK_KW_FN ||
+          tok->kind == LANG_TOK_KW_STRUCT ||
+          tok->kind == LANG_TOK_KW_ENUM) {
+        parse_error_at(p, tok, "E0002", "unexpected token %s",
+                       lang_token_kind_name(tok->kind));
+        break;
+      }
+      LangExpr *expr = parse_expr(p);
+      if (expr == NULL) {
+        break;
+      }
+      const LangToken *semi = expect_tok(p, LANG_TOK_SEMI, "';'");
+      if (semi == NULL) {
+        break;
+      }
+      LangStmt *st = new_stmt(p, LANG_STMT_EXPR,
+                              span_join(expr->span, tok_span(semi)));
+      if (st == NULL) {
+        break;
+      }
+      st->as.expr_stmt.expr = expr;
+      result = st;
+      break;
+    }
+  }
+  depth_pop(p);
+  return result;
+}
+
+static LangPattern parse_pattern(Parser *p) {
+  LangPattern pat;
+  memset(&pat, 0, sizeof(pat));
+  if (p->failed) {
+    return pat;
+  }
+  const LangToken *tok = peek(p);
+  if (tok_is_ident(p, tok, "_")) {
+    advance(p);
+    pat.kind = LANG_PAT_WILD;
+    pat.span = tok_span(tok);
+    return pat;
+  }
+  if (tok->kind == LANG_TOK_KW_TRUE || tok->kind == LANG_TOK_KW_FALSE) {
+    advance(p);
+    pat.kind = LANG_PAT_BOOL;
+    pat.span = tok_span(tok);
+    pat.bool_value = tok->kind == LANG_TOK_KW_TRUE ? 1 : 0;
+    return pat;
+  }
+  if (tok->kind == LANG_TOK_INT) {
+    advance(p);
+    pat.kind = LANG_PAT_INT;
+    pat.span = tok_span(tok);
+    pat.int_value = tok->int_value;
+    pat.int_suffix = tok->int_suffix;
+    return pat;
+  }
+  if (tok->kind == LANG_TOK_STRING) {
+    advance(p);
+    pat.kind = LANG_PAT_STRING;
+    pat.span = tok_span(tok);
+    return pat;
+  }
+  if (tok->kind == LANG_TOK_IDENT) {
+    if (peek_at(p, 1)->kind == LANG_TOK_COLONCOLON) {
+      LangNamePath path = parse_path(p);
+      if (p->failed) {
+        return pat;
+      }
+      pat.kind = LANG_PAT_PATH;
+      pat.path = path;
+      pat.span = path.span;
+      return pat;
+    }
+    advance(p);
+    const char *name = copy_token_text(p, tok);
+    if (name == NULL) {
+      return pat;
+    }
+    pat.kind = LANG_PAT_IDENT;
+    pat.name = name;
+    pat.span = tok_span(tok);
+    return pat;
+  }
+  parse_error_at(p, tok, "E0001", "expected pattern, found %s",
+                 lang_token_kind_name(tok->kind));
+  return pat;
+}
+
+/* ---- items ------------------------------------------------------------ */
+
+static LangItem *new_item(Parser *p, LangItemKind kind, LangSpan span) {
+  LangItem *it = (LangItem *)p_alloc(p, sizeof(LangItem));
+  if (it == NULL) {
+    return NULL;
+  }
+  it->kind = kind;
+  it->span = span;
+  return it;
+}
+
+static LangType *parse_return_type(Parser *p) {
+  if (match(p, LANG_TOK_ARROW)) {
+    return parse_type(p);
+  }
+  return NULL;
+}
+
+static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
+                               int signature_only) {
+  if (expect_tok(p, LANG_TOK_KW_FN, "'fn'") == NULL) {
+    return NULL;
+  }
+  const LangToken *name_tok = peek(p);
+  const char *name = expect_ident(p, "function name");
+  if (name == NULL) {
+    return NULL;
+  }
+  size_t n_generics = 0;
+  LangGenericParam *generics = parse_generics(p, &n_generics);
+  if (p->failed) {
+    return NULL;
+  }
+  if (expect_tok(p, LANG_TOK_LPAREN, "'('") == NULL) {
+    return NULL;
+  }
+  size_t n_params = 0;
+  LangParam *params = parse_params(p, &n_params);
+  if (p->failed) {
+    return NULL;
+  }
+  const LangToken *rp = expect_tok(p, LANG_TOK_RPAREN, "')'");
+  if (rp == NULL) {
+    return NULL;
+  }
+  LangType *ret = parse_return_type(p);
+  if (p->failed) {
+    return NULL;
+  }
+  LangNamePath *needs = NULL;
+  size_t n_needs = 0;
+  LangSpan end_span = ret != NULL ? ret->span : tok_span(rp);
+  if (match(p, LANG_TOK_KW_NEEDS)) {
+    if (expect_tok(p, LANG_TOK_LBRACE, "'{'") == NULL) {
+      return NULL;
+    }
+    size_t cap = 0;
+    if (!check(p, LANG_TOK_RBRACE)) {
+      for (;;) {
+        LangNamePath np = parse_path(p);
+        if (p->failed) {
+          free(needs);
+          return NULL;
+        }
+        LangNamePath *grown = (LangNamePath *)p_grow(
+            p, needs, &cap, sizeof(*needs), n_needs + 1u);
+        if (grown == NULL) {
+          free(needs);
+          return NULL;
+        }
+        needs = grown;
+        needs[n_needs++] = np;
+        if (match(p, LANG_TOK_COMMA)) {
+          if (check(p, LANG_TOK_RBRACE)) {
+            break;
+          }
+          continue;
+        }
+        break;
+      }
+    }
+    const LangToken *rb = expect_tok(p, LANG_TOK_RBRACE, "'}'");
+    if (rb == NULL) {
+      free(needs);
+      return NULL;
+    }
+    end_span = tok_span(rb);
+  }
+  LangContractClause *contracts = NULL;
+  size_t n_contracts = 0;
+  size_t cap_c = 0;
+  while (tok_is_ident(p, peek(p), "requires") ||
+         tok_is_ident(p, peek(p), "ensures") ||
+         tok_is_ident(p, peek(p), "invariant") ||
+         tok_is_ident(p, peek(p), "decreases")) {
+    const LangToken *kw_tok = advance(p);
+    const char *kw = copy_token_text(p, kw_tok);
+    if (kw == NULL) {
+      free(needs);
+      free(contracts);
+      return NULL;
+    }
+    LangExpr *ce = parse_expr(p);
+    if (ce == NULL) {
+      free(needs);
+      free(contracts);
+      return NULL;
+    }
+    LangContractClause *grown = (LangContractClause *)p_grow(
+        p, contracts, &cap_c, sizeof(*contracts), n_contracts + 1u);
+    if (grown == NULL) {
+      free(needs);
+      free(contracts);
+      return NULL;
+    }
+    contracts = grown;
+    contracts[n_contracts].keyword = kw;
+    contracts[n_contracts].span = span_join(tok_span(kw_tok), ce->span);
+    contracts[n_contracts].expr = ce;
+    n_contracts++;
+    end_span = ce->span;
+  }
+  LangBlock *body = NULL;
+  if (signature_only) {
+    const LangToken *semi = expect_tok(p, LANG_TOK_SEMI, "';'");
+    if (semi == NULL) {
+      free(needs);
+      free(contracts);
+      return NULL;
+    }
+    end_span = tok_span(semi);
+  } else {
+    body = parse_block(p);
+    if (body == NULL) {
+      free(needs);
+      free(contracts);
+      return NULL;
+    }
+    end_span = body->span;
+  }
+  LangSpan stored_needs_span = end_span;
+  LangItem *it = new_item(p, LANG_ITEM_FN,
+                          span_join(tok_span(&start_tok),
+                                    stored_needs_span));
+  if (it == NULL) {
+    free(needs);
+    free(contracts);
+    return NULL;
+  }
+  it->is_pub = is_pub;
+  it->name = name;
+  it->name_span = tok_span(name_tok);
+  it->generics = generics;
+  it->n_generics = n_generics;
+  it->as.fn.params = params;
+  it->as.fn.n_params = n_params;
+  it->as.fn.return_type = ret;
+  if (n_needs > 0) {
+    LangNamePath *stored =
+        (LangNamePath *)p_copy_array(p, needs, n_needs, sizeof(*needs));
+    if (stored == NULL) {
+      free(needs);
+      free(contracts);
+      return NULL;
+    }
+    it->as.fn.needs = stored;
+  }
+  it->as.fn.n_needs = n_needs;
+  free(needs);
+  if (n_contracts > 0) {
+    LangContractClause *stored = (LangContractClause *)p_copy_array(
+        p, contracts, n_contracts, sizeof(*contracts));
+    if (stored == NULL) {
+      free(contracts);
+      return NULL;
+    }
+    it->as.fn.contracts = stored;
+  }
+  it->as.fn.n_contracts = n_contracts;
+  free(contracts);
+  it->as.fn.body = body;
+  return it;
+}
+
+static LangItem *parse_struct_item(Parser *p, int is_pub,
+                                   LangToken start_tok) {
+  advance(p); /* struct */
+  const LangToken *name_tok = peek(p);
+  const char *name = expect_ident(p, "struct name");
+  if (name == NULL) {
+    return NULL;
+  }
+  size_t n_generics = 0;
+  LangGenericParam *generics = parse_generics(p, &n_generics);
+  if (p->failed) {
+    return NULL;
+  }
+  if (expect_tok(p, LANG_TOK_LBRACE, "'{'") == NULL) {
+    return NULL;
+  }
+  LangField *fields = NULL;
+  size_t n_fields = 0;
+  size_t cap = 0;
+  while (!check(p, LANG_TOK_RBRACE) && !check(p, LANG_TOK_EOF) &&
+         !p->failed) {
+    const LangToken *fname_tok = peek(p);
+    const char *fname = expect_ident(p, "field name");
+    if (fname == NULL) {
+      free(fields);
+      return NULL;
+    }
+    if (expect_tok(p, LANG_TOK_COLON, "':'") == NULL) {
+      free(fields);
+      return NULL;
+    }
+    LangType *ftype = parse_type(p);
+    if (ftype == NULL) {
+      free(fields);
+      return NULL;
+    }
+    LangField field;
+    memset(&field, 0, sizeof(field));
+    field.name = fname;
+    field.span = span_join(tok_span(fname_tok), ftype->span);
+    field.type = ftype;
+    LangField *grown =
+        (LangField *)p_grow(p, fields, &cap, sizeof(*fields), n_fields + 1u);
+    if (grown == NULL) {
+      free(fields);
+      return NULL;
+    }
+    fields = grown;
+    fields[n_fields++] = field;
+    if (match(p, LANG_TOK_COMMA) || match(p, LANG_TOK_SEMI)) {
+      continue;
+    }
+    /* Commas between fields are optional in grammar.ebnf. */
+    if (!check(p, LANG_TOK_RBRACE) && peek(p)->kind != LANG_TOK_IDENT) {
+      parse_error_at(p, peek(p), "E0001",
+                     "expected ',' or '}' after struct field, found %s",
+                     lang_token_kind_name(peek(p)->kind));
+      free(fields);
+      return NULL;
+    }
+  }
+  if (check(p, LANG_TOK_EOF)) {
+    parse_error_at(p, peek(p), "E0001",
+                   "unterminated struct, expected '}'");
+    free(fields);
+    return NULL;
+  }
+  const LangToken *rb = expect_tok(p, LANG_TOK_RBRACE, "'}'");
+  if (rb == NULL) {
+    free(fields);
+    return NULL;
+  }
+  LangItem *it = new_item(p, LANG_ITEM_STRUCT,
+                          span_join(tok_span(&start_tok), tok_span(rb)));
+  if (it == NULL) {
+    free(fields);
+    return NULL;
+  }
+  it->is_pub = is_pub;
+  it->name = name;
+  it->name_span = tok_span(name_tok);
+  it->generics = generics;
+  it->n_generics = n_generics;
+  if (n_fields > 0) {
+    it->as.struct_decl.fields =
+        (LangField *)p_copy_array(p, fields, n_fields, sizeof(*fields));
+    if (it->as.struct_decl.fields == NULL) {
+      free(fields);
+      return NULL;
+    }
+  }
+  free(fields);
+  it->as.struct_decl.n_fields = n_fields;
+  return it;
+}
+
+static LangItem *parse_enum_item(Parser *p, int is_pub,
+                                 LangToken start_tok) {
+  advance(p); /* enum */
+  const LangToken *name_tok = peek(p);
+  const char *name = expect_ident(p, "enum name");
+  if (name == NULL) {
+    return NULL;
+  }
+  size_t n_generics = 0;
+  LangGenericParam *generics = parse_generics(p, &n_generics);
+  if (p->failed) {
+    return NULL;
+  }
+  if (expect_tok(p, LANG_TOK_LBRACE, "'{'") == NULL) {
+    return NULL;
+  }
+  LangVariant *variants = NULL;
+  size_t n_variants = 0;
+  size_t cap = 0;
+  while (!check(p, LANG_TOK_RBRACE) && !check(p, LANG_TOK_EOF) &&
+         !p->failed) {
+    const LangToken *vname_tok = peek(p);
+    const char *vname = expect_ident(p, "enum variant name");
+    if (vname == NULL) {
+      free(variants);
+      return NULL;
+    }
+    LangVariant var;
+    memset(&var, 0, sizeof(var));
+    var.name = vname;
+    var.span = tok_span(vname_tok);
+    if (match(p, LANG_TOK_LPAREN)) {
+      LangType **payload = NULL;
+      size_t np = 0;
+      size_t pcap = 0;
+      if (!check(p, LANG_TOK_RPAREN)) {
+        for (;;) {
+          LangType *pt = parse_type(p);
+          if (pt == NULL) {
+            free(payload);
+            free(variants);
+            return NULL;
+          }
+          LangType **grown = (LangType **)p_grow(p, payload, &pcap,
+                                                 sizeof(*payload), np + 1u);
+          if (grown == NULL) {
+            free(payload);
+            free(variants);
+            return NULL;
+          }
+          payload = grown;
+          payload[np++] = pt;
+          if (match(p, LANG_TOK_COMMA)) {
+            if (check(p, LANG_TOK_RPAREN)) {
+              break;
+            }
+            continue;
+          }
+          break;
+        }
+      }
+      const LangToken *rp = expect_tok(p, LANG_TOK_RPAREN, "')'");
+      if (rp == NULL) {
+        free(payload);
+        free(variants);
+        return NULL;
+      }
+      var.span = span_join(tok_span(vname_tok), tok_span(rp));
+      if (np > 0) {
+        var.payload =
+            (LangType **)p_copy_array(p, payload, np, sizeof(*payload));
+        if (var.payload == NULL) {
+          free(payload);
+          free(variants);
+          return NULL;
+        }
+      }
+      free(payload);
+      var.n_payload = np;
+    }
+    LangVariant *grown = (LangVariant *)p_grow(p, variants, &cap,
+                                               sizeof(*variants),
+                                               n_variants + 1u);
+    if (grown == NULL) {
+      free(variants);
+      return NULL;
+    }
+    variants = grown;
+    variants[n_variants++] = var;
+    if (match(p, LANG_TOK_COMMA)) {
+      continue;
+    }
+    /* Commas between variants are optional in grammar.ebnf. */
+    if (!check(p, LANG_TOK_RBRACE) && peek(p)->kind != LANG_TOK_IDENT) {
+      parse_error_at(p, peek(p), "E0001",
+                     "expected ',' or '}' after enum variant, found %s",
+                     lang_token_kind_name(peek(p)->kind));
+      free(variants);
+      return NULL;
+    }
+  }
+  if (check(p, LANG_TOK_EOF)) {
+    parse_error_at(p, peek(p), "E0001", "unterminated enum, expected '}'");
+    free(variants);
+    return NULL;
+  }
+  const LangToken *rb = expect_tok(p, LANG_TOK_RBRACE, "'}'");
+  if (rb == NULL) {
+    free(variants);
+    return NULL;
+  }
+  LangItem *it = new_item(p, LANG_ITEM_ENUM,
+                          span_join(tok_span(&start_tok), tok_span(rb)));
+  if (it == NULL) {
+    free(variants);
+    return NULL;
+  }
+  it->is_pub = is_pub;
+  it->name = name;
+  it->name_span = tok_span(name_tok);
+  it->generics = generics;
+  it->n_generics = n_generics;
+  if (n_variants > 0) {
+    it->as.enum_decl.variants = (LangVariant *)p_copy_array(
+        p, variants, n_variants, sizeof(*variants));
+    if (it->as.enum_decl.variants == NULL) {
+      free(variants);
+      return NULL;
+    }
+  }
+  free(variants);
+  it->as.enum_decl.n_variants = n_variants;
+  return it;
+}
+
+static LangItem *parse_type_item(Parser *p, int is_pub, LangToken start_tok) {
+  advance(p); /* type */
+  const LangToken *name_tok = peek(p);
+  const char *name = expect_ident(p, "type name");
+  if (name == NULL) {
+    return NULL;
+  }
+  if (expect_tok(p, LANG_TOK_EQ, "'='") == NULL) {
+    return NULL;
+  }
+  LangType *type = parse_type(p);
+  if (type == NULL) {
+    return NULL;
+  }
+  LangSpan end_span = type->span;
+  if (match(p, LANG_TOK_KW_WHERE)) {
+    LangExpr *pred = parse_expr(p);
+    if (pred == NULL) {
+      return NULL;
+    }
+    end_span = pred->span;
+  }
+  const LangToken *semi = expect_tok(p, LANG_TOK_SEMI, "';'");
+  if (semi == NULL) {
+    return NULL;
+  }
+  LangItem *it = new_item(p, LANG_ITEM_TYPE,
+                          span_join(tok_span(&start_tok), tok_span(semi)));
+  if (it == NULL) {
+    return NULL;
+  }
+  it->is_pub = is_pub;
+  it->name = name;
+  it->name_span = tok_span(name_tok);
+  it->as.type_decl.type = type;
+  (void)end_span;
+  return it;
+}
+
+static LangItem *parse_const_item(Parser *p, int is_pub, LangToken start_tok,
+                                  LangItemKind kind) {
+  advance(p); /* const / global */
+  const LangToken *name_tok = peek(p);
+  const char *name = expect_ident(p, "constant name");
+  if (name == NULL) {
+    return NULL;
+  }
+  if (expect_tok(p, LANG_TOK_COLON, "':'") == NULL) {
+    return NULL;
+  }
+  LangType *type = parse_type(p);
+  if (type == NULL) {
+    return NULL;
+  }
+  if (expect_tok(p, LANG_TOK_EQ, "'='") == NULL) {
+    return NULL;
+  }
+  LangExpr *init = parse_expr(p);
+  if (init == NULL) {
+    return NULL;
+  }
+  const LangToken *semi = expect_tok(p, LANG_TOK_SEMI, "';'");
+  if (semi == NULL) {
+    return NULL;
+  }
+  LangItem *it = new_item(
+      p, kind, span_join(tok_span(&start_tok), tok_span(semi)));
+  if (it == NULL) {
+    return NULL;
+  }
+  it->is_pub = is_pub;
+  it->name = name;
+  it->name_span = tok_span(name_tok);
+  it->as.const_decl.type = type;
+  it->as.const_decl.init = init;
+  return it;
+}
+
+static LangItem *parse_test_item(Parser *p, int is_pub, LangToken start_tok) {
+  advance(p); /* test */
+  const LangToken *name_tok = expect_tok(p, LANG_TOK_STRING, "test name");
+  if (name_tok == NULL) {
+    return NULL;
+  }
+  const char *test_name = copy_token_text(p, name_tok);
+  if (test_name == NULL) {
+    return NULL;
+  }
+  LangParam *params = NULL;
+  size_t n_params = 0;
+  if (match(p, LANG_TOK_LPAREN)) {
+    params = parse_params(p, &n_params);
+    if (p->failed) {
+      return NULL;
+    }
+    if (expect_tok(p, LANG_TOK_RPAREN, "')'") == NULL) {
+      return NULL;
+    }
+  }
+  LangBlock *body = parse_block(p);
+  if (body == NULL) {
+    return NULL;
+  }
+  LangItem *it = new_item(p, LANG_ITEM_TEST,
+                          span_join(tok_span(&start_tok), body->span));
+  if (it == NULL) {
+    return NULL;
+  }
+  it->is_pub = is_pub;
+  it->name = test_name;
+  it->name_span = tok_span(name_tok);
+  it->as.test_decl.test_name = test_name;
+  it->as.test_decl.params = params;
+  it->as.test_decl.n_params = n_params;
+  it->as.test_decl.body = body;
+  return it;
+}
+
+static LangItem *parse_extern_item(Parser *p, int is_pub,
+                                   LangToken start_tok) {
+  advance(p); /* extern (contextual) */
+  const LangToken *str_tok = expect_tok(p, LANG_TOK_STRING, "extern ABI string");
+  if (str_tok == NULL) {
+    return NULL;
+  }
+  const char *extern_name = copy_token_text(p, str_tok);
+  if (extern_name == NULL) {
+    return NULL;
+  }
+  if (expect_tok(p, LANG_TOK_KW_FN, "'fn'") == NULL) {
+    return NULL;
+  }
+  const LangToken *name_tok = peek(p);
+  const char *name = expect_ident(p, "function name");
+  if (name == NULL) {
+    return NULL;
+  }
+  if (expect_tok(p, LANG_TOK_LPAREN, "'('") == NULL) {
+    return NULL;
+  }
+  size_t n_params = 0;
+  LangParam *params = parse_params(p, &n_params);
+  if (p->failed) {
+    return NULL;
+  }
+  if (expect_tok(p, LANG_TOK_RPAREN, "')'") == NULL) {
+    return NULL;
+  }
+  LangType *ret = parse_return_type(p);
+  if (p->failed) {
+    return NULL;
+  }
+  const LangToken *semi = expect_tok(p, LANG_TOK_SEMI, "';'");
+  if (semi == NULL) {
+    return NULL;
+  }
+  LangItem *it = new_item(p, LANG_ITEM_EXTERN,
+                          span_join(tok_span(&start_tok), tok_span(semi)));
+  if (it == NULL) {
+    return NULL;
+  }
+  it->is_pub = is_pub;
+  it->name = name;
+  it->name_span = tok_span(name_tok);
+  it->as.extern_decl.extern_name = extern_name;
+  it->as.extern_decl.params = params;
+  it->as.extern_decl.n_params = n_params;
+  it->as.extern_decl.return_type = ret;
+  return it;
+}
+
+static LangItem *parse_drop_item(Parser *p, int is_pub,
+                                 LangToken start_tok) {
+  advance(p); /* drop */
+  LangType *type = parse_type(p);
+  if (type == NULL) {
+    return NULL;
+  }
+  LangBlock *body = parse_block(p);
+  if (body == NULL) {
+    return NULL;
+  }
+  LangItem *it = new_item(p, LANG_ITEM_DROP,
+                          span_join(tok_span(&start_tok), body->span));
+  if (it == NULL) {
+    return NULL;
+  }
+  it->is_pub = is_pub;
+  it->as.drop_decl.type = type;
+  it->as.drop_decl.body = body;
+  return it;
+}
+
+static LangItem *parse_trait_item(Parser *p, int is_pub,
+                                  LangToken start_tok) {
+  advance(p); /* trait */
+  const LangToken *name_tok = peek(p);
+  const char *name = expect_ident(p, "trait name");
+  if (name == NULL) {
+    return NULL;
+  }
+  size_t n_generics = 0;
+  LangGenericParam *generics = parse_generics(p, &n_generics);
+  if (p->failed) {
+    return NULL;
+  }
+  if (expect_tok(p, LANG_TOK_LBRACE, "'{'") == NULL) {
+    return NULL;
+  }
+  LangItem **methods = NULL;
+  size_t n_methods = 0;
+  size_t cap = 0;
+  while (!check(p, LANG_TOK_RBRACE) && !check(p, LANG_TOK_EOF) &&
+         !p->failed) {
+    int m_pub = match(p, LANG_TOK_KW_PUB);
+    if (!check(p, LANG_TOK_KW_FN)) {
+      parse_error_at(p, peek(p), "E0001",
+                     "expected 'fn' in trait body, found %s",
+                     lang_token_kind_name(peek(p)->kind));
+      free(methods);
+      return NULL;
+    }
+    LangToken fn_tok = *peek(p);
+    LangItem *m = parse_fn_item(p, m_pub, fn_tok, 1);
+    if (m == NULL) {
+      free(methods);
+      return NULL;
+    }
+    LangItem **grown = (LangItem **)p_grow(p, methods, &cap,
+                                           sizeof(*methods), n_methods + 1u);
+    if (grown == NULL) {
+      free(methods);
+      return NULL;
+    }
+    methods = grown;
+    methods[n_methods++] = m;
+  }
+  if (check(p, LANG_TOK_EOF)) {
+    parse_error_at(p, peek(p), "E0001", "unterminated trait, expected '}'");
+    free(methods);
+    return NULL;
+  }
+  const LangToken *rb = expect_tok(p, LANG_TOK_RBRACE, "'}'");
+  if (rb == NULL) {
+    free(methods);
+    return NULL;
+  }
+  LangItem *it = new_item(p, LANG_ITEM_TRAIT,
+                          span_join(tok_span(&start_tok), tok_span(rb)));
+  if (it == NULL) {
+    free(methods);
+    return NULL;
+  }
+  it->is_pub = is_pub;
+  it->name = name;
+  it->name_span = tok_span(name_tok);
+  it->generics = generics;
+  it->n_generics = n_generics;
+  if (n_methods > 0) {
+    it->as.methods.methods =
+        (LangItem **)p_copy_array(p, methods, n_methods, sizeof(*methods));
+    if (it->as.methods.methods == NULL) {
+      free(methods);
+      return NULL;
+    }
+  }
+  free(methods);
+  it->as.methods.n_methods = n_methods;
+  return it;
+}
+
+static LangItem *parse_impl_item(Parser *p, int is_pub,
+                                 LangToken start_tok) {
+  advance(p); /* impl */
+  size_t n_generics = 0;
+  LangGenericParam *generics = parse_generics(p, &n_generics);
+  if (p->failed) {
+    return NULL;
+  }
+  const LangToken *name_tok = peek(p);
+  const char *name = expect_ident(p, "impl target name");
+  if (name == NULL) {
+    return NULL;
+  }
+  if (!match_contextual(p, "for")) {
+    parse_error_at(p, peek(p), "E0001", "expected 'for' in impl, found %s",
+                   lang_token_kind_name(peek(p)->kind));
+    return NULL;
+  }
+  LangType *for_type = parse_type(p);
+  if (for_type == NULL) {
+    return NULL;
+  }
+  if (expect_tok(p, LANG_TOK_LBRACE, "'{'") == NULL) {
+    return NULL;
+  }
+  LangItem **methods = NULL;
+  size_t n_methods = 0;
+  size_t cap = 0;
+  while (!check(p, LANG_TOK_RBRACE) && !check(p, LANG_TOK_EOF) &&
+         !p->failed) {
+    int m_pub = match(p, LANG_TOK_KW_PUB);
+    if (!check(p, LANG_TOK_KW_FN)) {
+      parse_error_at(p, peek(p), "E0001",
+                     "expected 'fn' in impl body, found %s",
+                     lang_token_kind_name(peek(p)->kind));
+      free(methods);
+      return NULL;
+    }
+    LangToken fn_tok = *peek(p);
+    LangItem *m = parse_fn_item(p, m_pub, fn_tok, 0);
+    if (m == NULL) {
+      free(methods);
+      return NULL;
+    }
+    LangItem **grown = (LangItem **)p_grow(p, methods, &cap,
+                                           sizeof(*methods), n_methods + 1u);
+    if (grown == NULL) {
+      free(methods);
+      return NULL;
+    }
+    methods = grown;
+    methods[n_methods++] = m;
+  }
+  if (check(p, LANG_TOK_EOF)) {
+    parse_error_at(p, peek(p), "E0001", "unterminated impl, expected '}'");
+    free(methods);
+    return NULL;
+  }
+  const LangToken *rb = expect_tok(p, LANG_TOK_RBRACE, "'}'");
+  if (rb == NULL) {
+    free(methods);
+    return NULL;
+  }
+  LangItem *it = new_item(p, LANG_ITEM_IMPL,
+                          span_join(tok_span(&start_tok), tok_span(rb)));
+  if (it == NULL) {
+    free(methods);
+    return NULL;
+  }
+  it->is_pub = is_pub;
+  it->name = name;
+  it->name_span = tok_span(name_tok);
+  it->generics = generics;
+  it->n_generics = n_generics;
+  if (n_methods > 0) {
+    it->as.methods.methods =
+        (LangItem **)p_copy_array(p, methods, n_methods, sizeof(*methods));
+    if (it->as.methods.methods == NULL) {
+      free(methods);
+      return NULL;
+    }
+  }
+  free(methods);
+  it->as.methods.n_methods = n_methods;
+  it->as.methods.for_type = for_type;
+  return it;
+}
+
+static LangItem *parse_item(Parser *p) {
+  if (p->failed) {
+    return NULL;
+  }
+  const LangToken *start_tok = peek(p);
+  int is_pub = 0;
+  int item_linear = 0;
+  int item_copy = 0;
+  for (;;) {
+    if (match(p, LANG_TOK_KW_PUB)) {
+      is_pub = 1;
+      continue;
+    }
+    if (match(p, LANG_TOK_KW_LINEAR)) {
+      item_linear = 1;
+      continue;
+    }
+    if (match(p, LANG_TOK_KW_COPY)) {
+      item_copy = 1;
+      continue;
+    }
+    break;
+  }
+  const LangToken *tok = peek(p);
+  if ((item_linear || item_copy) && tok->kind != LANG_TOK_KW_STRUCT &&
+      tok->kind != LANG_TOK_KW_ENUM && tok->kind != LANG_TOK_KW_TYPE) {
+    parse_error_at(p, tok, "E0001",
+                   "expected struct, enum, or type after item marker, "
+                   "found %s",
+                   lang_token_kind_name(tok->kind));
+    return NULL;
+  }
+  switch (tok->kind) {
+    case LANG_TOK_KW_FN: {
+      LangToken start = *start_tok;
+      return parse_fn_item(p, is_pub, start, 0);
+    }
+    case LANG_TOK_KW_STRUCT: {
+      LangToken start = *start_tok;
+      LangItem *it = parse_struct_item(p, is_pub, start);
+      if (it != NULL) {
+        it->is_linear = item_linear;
+        it->is_copy = item_copy;
+      }
+      return it;
+    }
+    case LANG_TOK_KW_ENUM: {
+      LangToken start = *start_tok;
+      LangItem *it = parse_enum_item(p, is_pub, start);
+      if (it != NULL) {
+        it->is_linear = item_linear;
+        it->is_copy = item_copy;
+      }
+      return it;
+    }
+    case LANG_TOK_KW_TYPE: {
+      LangToken start = *start_tok;
+      LangItem *it = parse_type_item(p, is_pub, start);
+      if (it != NULL) {
+        it->is_linear = item_linear;
+        it->is_copy = item_copy;
+      }
+      return it;
+    }
+    case LANG_TOK_KW_CONST: {
+      LangToken start = *start_tok;
+      return parse_const_item(p, is_pub, start, LANG_ITEM_CONST);
+    }
+    case LANG_TOK_KW_GLOBAL: {
+      LangToken start = *start_tok;
+      return parse_const_item(p, is_pub, start, LANG_ITEM_GLOBAL);
+    }
+    case LANG_TOK_KW_TEST: {
+      LangToken start = *start_tok;
+      return parse_test_item(p, is_pub, start);
+    }
+    case LANG_TOK_KW_TRAIT: {
+      LangToken start = *start_tok;
+      return parse_trait_item(p, is_pub, start);
+    }
+    case LANG_TOK_KW_IMPL: {
+      LangToken start = *start_tok;
+      return parse_impl_item(p, is_pub, start);
+    }
+    case LANG_TOK_KW_DROP: {
+      LangToken start = *start_tok;
+      return parse_drop_item(p, is_pub, start);
+    }
+    case LANG_TOK_IDENT:
+      if (tok_is_ident(p, tok, "extern")) {
+        LangToken start = *start_tok;
+        return parse_extern_item(p, is_pub, start);
+      }
+      break;
+    default:
+      break;
+  }
+  parse_error_at(p, tok, "E0002", "unexpected token %s at top level",
+                 lang_token_kind_name(tok->kind));
+  return NULL;
+}
+
+static int parse_import(Parser *p) {
+  const LangToken *start = peek(p);
+  advance(p); /* import */
+  LangNamePath path = parse_path(p);
+  if (p->failed) {
+    return 0;
+  }
+  const LangToken *semi = expect_tok(p, LANG_TOK_SEMI, "';'");
+  if (semi == NULL) {
+    return 0;
+  }
+  LangImport imp;
+  imp.path = path;
+  imp.span = span_join(tok_span(start), tok_span(semi));
+  LangImport *grown = (LangImport *)p_grow(
+      p, p->tmp_imports, &p->cap_imports, sizeof(*p->tmp_imports),
+      p->n_imports + 1u);
+  if (grown == NULL) {
+    return 0;
+  }
+  p->tmp_imports = grown;
+  p->tmp_imports[p->n_imports++] = imp;
+  return 1;
+}
+
+int lang_parse_tokens(const char *path, const char *src,
+                      const LangToken *tokens, size_t n_tokens,
+                      LangModule **out_module, LangDiag *out_diag) {
+  LangDiag local_diag;
+  LangDiag *diag = out_diag != NULL ? out_diag : &local_diag;
+  lang_diag_init(diag);
+  if (out_module != NULL) {
+    *out_module = NULL;
+  }
+  if (src == NULL) {
+    src = "";
+  }
+  if (tokens == NULL || n_tokens == 0) {
+    LangSpan sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.line = 1;
+    sp.column = 1;
+    sp.end_line = 1;
+    sp.end_column = 1;
+    (void)lang_diag_set(diag, "E0001", path, sp, "empty token stream");
+    return 1;
+  }
+  LangModule *mod = (LangModule *)calloc(1, sizeof(LangModule));
+  if (mod == NULL) {
+    LangSpan sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.line = 1;
+    sp.column = 1;
+    (void)lang_diag_set(diag, "E0001", path, sp, "out of memory");
+    return 1;
+  }
+  lang_arena_init(&mod->arena);
+  Parser p;
+  memset(&p, 0, sizeof(p));
+  p.path = path != NULL ? path : "<input>";
+  p.src = src;
+  p.src_len = 0;
+  /* Determine source length from caller? Token offsets are bounded by the
+   * caller's buffer; we avoid strlen so binary-safe NUL checks stay lexical.
+   * Callers pass a valid token stream; src_len is computed conservatively as
+   * the maximum token end offset. */
+  uint32_t max_end = 0;
+  for (size_t i = 0; i < n_tokens; i++) {
+    uint32_t end = tokens[i].offset + tokens[i].length;
+    if (end > max_end) {
+      max_end = end;
+    }
+  }
+  p.src_len = (size_t)max_end;
+  p.tokens = tokens;
+  p.n_tokens = n_tokens;
+  p.module = mod;
+  p.arena = &mod->arena;
+  p.diag = diag;
+
+  while (check(&p, LANG_TOK_KW_IMPORT) && !p.failed) {
+    if (!parse_import(&p)) {
+      break;
+    }
+  }
+  while (!check(&p, LANG_TOK_EOF) && !p.failed) {
+    LangItem *it = parse_item(&p);
+    if (it == NULL) {
+      break;
+    }
+    LangItem **grown = (LangItem **)p_grow(
+        &p, p.tmp_items, &p.cap_items, sizeof(*p.tmp_items),
+        p.n_items + 1u);
+    if (grown == NULL) {
+      break;
+    }
+    p.tmp_items = grown;
+    p.tmp_items[p.n_items++] = it;
+  }
+  if (p.failed) {
+    free(p.tmp_imports);
+    free(p.tmp_items);
+    lang_arena_free(&mod->arena);
+    free(mod);
+    return 1;
+  }
+
+  if (p.n_imports > 0) {
+    mod->imports = (LangImport *)p_copy_array(&p, p.tmp_imports, p.n_imports,
+                                              sizeof(LangImport));
+    if (mod->imports == NULL) {
+      free(p.tmp_imports);
+      free(p.tmp_items);
+      lang_arena_free(&mod->arena);
+      free(mod);
+      return 1;
+    }
+  }
+  mod->n_imports = p.n_imports;
+  free(p.tmp_imports);
+  if (p.n_items > 0) {
+    mod->items = (LangItem **)p_copy_array(&p, p.tmp_items, p.n_items,
+                                           sizeof(LangItem *));
+    if (mod->items == NULL) {
+      free(p.tmp_items);
+      lang_arena_free(&mod->arena);
+      free(mod);
+      return 1;
+    }
+  }
+  mod->n_items = p.n_items;
+  free(p.tmp_items);
+  mod->path = lang_arena_strndup(&mod->arena, p.path, strlen(p.path));
+  if (mod->path == NULL) {
+    lang_arena_free(&mod->arena);
+    free(mod);
+    LangSpan sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.line = 1;
+    sp.column = 1;
+    (void)lang_diag_set(diag, "E0001", path, sp, "out of memory");
+    return 1;
+  }
+  if (out_module != NULL) {
+    *out_module = mod;
+  } else {
+    lang_module_free(mod);
+  }
+  return 0;
+}
+
+int lang_parse_source(const char *path, const char *src, size_t len,
+                      LangModule **out_module, LangDiag *out_diag) {
+  LangDiag local_diag;
+  LangDiag *diag = out_diag != NULL ? out_diag : &local_diag;
+  lang_diag_init(diag);
+  LangToken *tokens = NULL;
+  size_t n_tokens = 0;
+  if (lang_lex_buffer(src, len, path, &tokens, &n_tokens, diag) != 0) {
+    return 1;
+  }
+  /* src_len in lang_parse_tokens is derived from token end offsets; if the
+   * source ends in whitespace that is fine, identifiers never refer there. */
+  int rc = lang_parse_tokens(path, src, tokens, n_tokens, out_module, diag);
+  lang_tokens_free(tokens);
+  return rc;
+}
+
+void lang_module_free(LangModule *mod) {
+  if (mod == NULL) {
+    return;
+  }
+  lang_arena_free(&mod->arena);
+  free(mod);
+}

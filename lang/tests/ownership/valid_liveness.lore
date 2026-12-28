@@ -1,0 +1,11 @@
+// A loan ends at the last syntactic use of the view.
+fn liveness() -> i32 {
+    i32 x = 1;
+    view i32 v = &x;
+    i32 first = *v;
+    x = 2;
+    view mut i32 m = &mut x;
+    *m = 3;
+    i32 second = x;
+    return first + second;
+}

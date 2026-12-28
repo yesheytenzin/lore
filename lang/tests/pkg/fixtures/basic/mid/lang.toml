@@ -1,0 +1,5 @@
+name = "mid_pkg"
+version = "0.2.0"
+
+[dependencies]
+util_pkg = { path = "../util" }

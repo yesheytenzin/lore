@@ -1,0 +1,241 @@
+#ifndef LANG_IR_IR_H
+#define LANG_IR_IR_H
+
+#include "../frontend/ast.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+/* ---------------------------------------------------------------------- */
+/* Diagnostics / error list                                               */
+/* ---------------------------------------------------------------------- */
+
+typedef struct LangIrIssue {
+  char code[8];
+  char message[256];
+  char function[128];
+  size_t instr; /* SIZE_MAX when not tied to an instruction */
+} LangIrIssue;
+
+typedef struct LangIrIssueList {
+  LangIrIssue *items;
+  size_t count;
+  size_t cap;
+} LangIrIssueList;
+
+void lang_ir_issues_init(LangIrIssueList *list);
+void lang_ir_issues_free(LangIrIssueList *list);
+/* Append an issue (format string + varargs). Returns 0 on success, -1 on
+ * allocation failure. */
+int lang_ir_issue_add(LangIrIssueList *list, const char *code,
+                      const char *function, size_t instr, const char *fmt, ...);
+/* Render the issue list as human text or schema_version 1 JSON. */
+void lang_ir_issues_print(FILE *out, const LangIrIssueList *list,
+                          const char *path, int json);
+
+/* ---------------------------------------------------------------------- */
+/* Typed stack-machine IR                                                 */
+/* ---------------------------------------------------------------------- */
+
+/* Primitive type indices are fixed and equal to their kind value; aggregate
+ * types are appended to the module type table in first-use order. */
+typedef enum LangIrTypeKind {
+  LIR_T_VOID = 0,
+  LIR_T_BOOL = 1,
+  LIR_T_I32 = 2,
+  LIR_T_I64 = 3,
+  LIR_T_U32 = 4,
+  LIR_T_U64 = 5,
+  LIR_T_F64 = 6,
+  LIR_T_STR = 7,
+  LIR_T_ARRAY = 8,
+  LIR_T_STRUCT = 9,
+  LIR_T_ENUM = 10
+} LangIrTypeKind;
+
+#define LANG_IR_PRIM_COUNT 8u
+#define LANG_IR_NO_INDEX UINT32_MAX
+
+typedef struct LangIrField {
+  char *name;
+  uint32_t type;
+} LangIrField;
+
+typedef struct LangIrVariant {
+  char *name;
+  uint32_t *payload_types;
+  uint32_t n_payload;
+} LangIrVariant;
+
+typedef struct LangIrType {
+  LangIrTypeKind kind;
+  uint32_t elem;   /* LIR_T_ARRAY */
+  int64_t len;     /* LIR_T_ARRAY, >= 0 */
+  char *name;      /* LIR_T_STRUCT / LIR_T_ENUM */
+  LangIrField *fields;      /* LIR_T_STRUCT */
+  uint32_t n_fields;
+  LangIrVariant *variants;  /* LIR_T_ENUM */
+  uint32_t n_variants;
+} LangIrType;
+
+typedef enum LangIrBuiltin {
+  LIR_B_PRINT_STR = 0,
+  LIR_B_PRINT_I32,
+  LIR_B_PRINT_I64,
+  LIR_B_PRINT_U64,
+  LIR_B_PRINT_BOOL,
+  LIR_B_PRINT_NL,
+  LIR_B_EPRINT_STR,
+  LIR_B_EPRINT_NL,
+  LIR_B_ASSERT,
+  LIR_B_STR_LEN,
+  LIR_B_STR_CONCAT,
+  LIR_B_COUNT
+} LangIrBuiltin;
+
+typedef enum LangIrOp {
+  LIR_NOP = 0,
+  LIR_LABEL,     /* a = label id */
+  LIR_PUSH_I32,  /* i64 value, type = I32 */
+  LIR_PUSH_I64,  /* i64 value, type = I64 */
+  LIR_PUSH_U32,  /* u64 value, type = U32 */
+  LIR_PUSH_U64,  /* u64 value, type = U64 */
+  LIR_PUSH_BOOL, /* u64 0/1, type = BOOL */
+  LIR_PUSH_F64,  /* f64 value, type = F64 */
+  LIR_PUSH_STR,  /* a = string index, type = STR */
+  LIR_LOAD_LOCAL,  /* a = local index, type = local type */
+  LIR_STORE_LOCAL, /* a = local index, type = local type; pops value */
+  LIR_LOAD_GLOBAL, /* a = global index, type = global type */
+  LIR_STORE_GLOBAL,/* a = global index, type = global type; pops value */
+  LIR_ARRAY_NEW,   /* a = element count, type = array type; pops elems */
+  LIR_ARRAY_GET,   /* type = array type; pops array,index; pushes elem */
+  LIR_ARRAY_SET,   /* type = array type; pops array,index,value; pushes array */
+  LIR_STR_LEN,     /* pops STR; pushes U32 */
+  LIR_STR_GET,     /* pops STR,index; pushes U32 */
+  LIR_NEG,         /* type = operand/result type */
+  LIR_NOT,         /* type = BOOL */
+  LIR_BITNOT,      /* type = integer operand/result type */
+  LIR_ADD,
+  LIR_SUB,
+  LIR_MUL,
+  LIR_DIV,
+  LIR_MOD,
+  LIR_BITAND,
+  LIR_BITOR,
+  LIR_BITXOR,
+  LIR_SHL,
+  LIR_SHR,
+  LIR_EQ,          /* type = operand type; pushes BOOL */
+  LIR_NE,
+  LIR_LT,
+  LIR_LE,
+  LIR_GT,
+  LIR_GE,
+  LIR_DUP,
+  LIR_POP,
+  LIR_JMP,         /* a = label id */
+  LIR_JZ,          /* a = label id; pops BOOL */
+  LIR_JNZ,         /* a = label id; pops BOOL */
+  LIR_CALL,        /* a = function index, b = arg count, type = ret type */
+  LIR_CALL_BUILTIN,/* a = builtin id, b = arg count, type = builtin ret */
+  LIR_RET,         /* type = return type; pops value unless VOID */
+  LIR_STRUCT_NEW,  /* type = struct type, a = field count; pops fields */
+  LIR_STRUCT_GET,  /* type = struct type, a = field index; pops struct */
+  LIR_STRUCT_SET,  /* type = struct type, a = field index; pops struct,val */
+  LIR_ENUM_NEW,    /* type = enum type, a = variant, b = payload count */
+  LIR_ENUM_TAG,    /* type = enum type; pops enum, pushes i32 tag */
+  LIR_ENUM_PAYLOAD,/* type = enum type, a = variant, b = payload index */
+  LIR_OP_COUNT
+} LangIrOp;
+
+typedef struct LangIrInstr {
+  LangIrOp op;
+  uint32_t type; /* principal type index (NO_INDEX when unused) */
+  uint32_t a;
+  uint32_t b;
+  int64_t i64;
+  uint64_t u64;
+  double f64;
+  uint32_t line;
+  uint32_t col;
+} LangIrInstr;
+
+typedef struct LangIrLocal {
+  char *name;
+  uint32_t type;
+} LangIrLocal;
+
+typedef struct LangIrFunction {
+  char *name;
+  int is_extern;
+  uint32_t ret_type;
+  uint32_t *param_types;
+  size_t n_params;
+  LangIrLocal *locals; /* parameters are locals 0..n_params-1 */
+  size_t n_locals;
+  LangIrInstr *instrs;
+  size_t n_instrs;
+  uint32_t n_labels;
+} LangIrFunction;
+
+typedef struct LangIrString {
+  unsigned char *data;
+  size_t len;
+} LangIrString;
+
+typedef struct LangIrGlobal {
+  char *name;
+  uint32_t type;
+} LangIrGlobal;
+
+typedef struct LangIrModule {
+  LangIrType *types;
+  size_t n_types;
+  size_t cap_types;
+  LangIrString *strings;
+  size_t n_strings;
+  size_t cap_strings;
+  LangIrGlobal *globals;
+  size_t n_globals;
+  size_t cap_globals;
+  LangIrFunction *funcs;
+  size_t n_funcs;
+  size_t cap_funcs;
+  int has_init;
+  uint32_t init_func;
+} LangIrModule;
+
+void lang_ir_module_free(LangIrModule *mod);
+
+/* Builtin metadata. */
+const char *lang_ir_builtin_name(unsigned id);
+int lang_ir_builtin_lookup(const char *name); /* -1 when unknown */
+int lang_ir_builtin_arity(unsigned id);
+uint32_t lang_ir_builtin_arg_type(unsigned id, unsigned arg);
+uint32_t lang_ir_builtin_ret_type(unsigned id);
+
+/* Add synthetic `extern "C" fn print_*` declarations for the print builtins
+ * that are not already declared by the module, so the frontend type checker
+ * accepts calls to them. Must be called after parsing and before sema. */
+int lang_ir_inject_builtins(LangModule *mod);
+
+/* Lower a checked module to IR. `src`/`src_len` are the original source bytes
+ * (needed only to recover floating-point literal text); they may be NULL when
+ * the module contains no floats. Returns 0 on success, 1 on diagnostics
+ * (details in `issues`). */
+int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
+                         LangIrModule **out, LangIrIssueList *issues);
+
+/* Deterministic textual IR dump. Returns 0 on success, -1 on write error. */
+int lang_ir_emit_text(const LangIrModule *mod, FILE *out);
+
+/* Type table helpers used by verifier and backends. */
+int lang_ir_type_is_integer(const LangIrModule *mod, uint32_t type);
+int lang_ir_type_is_signed(const LangIrModule *mod, uint32_t type);
+int lang_ir_type_is_float(const LangIrModule *mod, uint32_t type);
+int lang_ir_type_is_numeric(const LangIrModule *mod, uint32_t type);
+void lang_ir_type_format(const LangIrModule *mod, uint32_t type, char *buf,
+                         size_t cap);
+
+#endif /* LANG_IR_IR_H */

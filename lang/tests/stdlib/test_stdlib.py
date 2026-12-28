@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Stdlib typecheck/ownership/execution tests for the Lang scaffold.
+
+Run from anywhere with:
+
+    python3 tests/stdlib/test_stdlib.py
+
+The current VM executes a single parsed module and ignores imports, so
+stdlib execution tests concatenate one stdlib source file with a small
+main-only driver file into a temporary module. The standalone `idioms_*.lore`
+programs are run directly as single-module programs.
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+LANG_DIR = HERE.parent.parent
+BIN = LANG_DIR / "build" / "lang"
+STDLIB = LANG_DIR / "stdlib"
+TESTS = HERE
+
+TMP_ROOT = "/tmp/opencode"
+
+
+def run_lang(*args):
+    return subprocess.run(
+        [str(BIN), *map(str, args)],
+        cwd=str(LANG_DIR),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def make_temp_dir():
+    base = TMP_ROOT if os.path.isdir(TMP_ROOT) else None
+    return tempfile.TemporaryDirectory(prefix="lang-stdlib-", dir=base)
+
+
+class StdlibFilesTest(unittest.TestCase):
+    def test_binary_exists(self):
+        self.assertTrue(BIN.is_file(), f"missing built CLI: {BIN}")
+        self.assertTrue(os.access(BIN, os.X_OK), f"CLI is not executable: {BIN}")
+
+    def test_expected_modules_present(self):
+        names = sorted(p.name for p in STDLIB.glob("*.lore"))
+        self.assertEqual(
+            names,
+            [
+                "collections.lore",
+                "core.lore",
+                "io.lore",
+                "math.lore",
+                "prelude.lore",
+                "testing.lore",
+                "text.lore",
+            ],
+        )
+
+    def test_each_stdlib_file_checks_and_owns_clean(self):
+        for path in sorted(STDLIB.glob("*.lore")):
+            with self.subTest(module=path.name):
+                chk = run_lang("check", path)
+                self.assertEqual(
+                    chk.returncode,
+                    0,
+                    f"check failed for {path.name}:\n{chk.stdout}{chk.stderr}",
+                )
+                own = run_lang("own", path)
+                self.assertEqual(
+                    own.returncode,
+                    0,
+                    f"own failed for {path.name}:\n{own.stdout}{own.stderr}",
+                )
+
+
+class StdlibExecutionTest(unittest.TestCase):
+    # module -> (driver file, expected stdout, expected process exit code)
+    DRIVERS = {
+        "prelude": ("driver_prelude.lore", "4\ntrue\nfalse\n", 0),
+        "core": (
+            "driver_core.lore",
+            "10\n20\n4294967295\n18446744073709551615\n",
+            0,
+        ),
+        "math": ("driver_math.lore", "6\n42\n1024\n24\n1000\ntrue\n", 0),
+        "text": ("driver_text.lore", "5\ntrue\ntrue\n", 0),
+        "collections": ("driver_collections.lore", "12\n11\n25\ntrue\n", 0),
+        "io": (
+            "driver_io.lore",
+            "ab\nline\n42\n-7\n9\n10\ntrue\n",
+            0,
+        ),
+        "testing": ("driver_testing.lore", "testing-ok\n", 0),
+    }
+
+    def test_combined_stdlib_drivers(self):
+        with make_temp_dir() as tmp:
+            for module, (driver_name, expected_out, expected_rc) in self.DRIVERS.items():
+                with self.subTest(module=module):
+                    combined = Path(tmp) / f"{module}.lore"
+                    lib_src = (STDLIB / f"{module}.lore").read_text(encoding="utf-8")
+                    drv_src = (TESTS / driver_name).read_text(encoding="utf-8")
+                    combined.write_text(lib_src + "\n" + drv_src, encoding="utf-8")
+
+                    chk = run_lang("check", combined)
+                    self.assertEqual(
+                        chk.returncode,
+                        0,
+                        f"combined check failed for {module}:\n"
+                        f"{chk.stdout}{chk.stderr}",
+                    )
+                    own = run_lang("own", combined)
+                    self.assertEqual(
+                        own.returncode,
+                        0,
+                        f"combined own failed for {module}:\n"
+                        f"{own.stdout}{own.stderr}",
+                    )
+                    proc = run_lang("run", combined)
+                    self.assertEqual(
+                        proc.returncode,
+                        expected_rc,
+                        f"run failed for {module}:\n{proc.stdout}{proc.stderr}",
+                    )
+                    self.assertEqual(proc.stdout, expected_out)
+
+    def test_failing_assertion_exits_nonzero(self):
+        with make_temp_dir() as tmp:
+            combined = Path(tmp) / "testing_fail.lore"
+            lib_src = (STDLIB / "testing.lore").read_text(encoding="utf-8")
+            drv_src = (TESTS / "driver_testing_fail.lore").read_text(encoding="utf-8")
+            combined.write_text(lib_src + "\n" + drv_src, encoding="utf-8")
+            proc = run_lang("run", combined)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("assertion failed", proc.stderr)
+
+
+class IdiomsTest(unittest.TestCase):
+    IDIOMS = {
+        "idioms_loops_recursion.lore": ("55\n120\n43\n", 0, True),
+        "idioms_arrays_strings.lore": ("30\n9\n37\n", 0, True),
+        "idioms_enum_match.lore": ("10\n200\n", 0, True),
+        # Struct constructor calls are executable on the VM but not yet
+        # accepted by the type checker (see docs/stdlib.md).
+        "idioms_struct.lore": ("10\n14\n", 0, False),
+    }
+
+    def test_idioms(self):
+        for name, (expected_out, expected_rc, check_clean) in self.IDIOMS.items():
+            path = TESTS / name
+            with self.subTest(file=name):
+                if check_clean:
+                    chk = run_lang("check", path)
+                    self.assertEqual(
+                        chk.returncode,
+                        0,
+                        f"check failed for {name}:\n{chk.stdout}{chk.stderr}",
+                    )
+                proc = run_lang("run", path)
+                self.assertEqual(
+                    proc.returncode,
+                    expected_rc,
+                    f"run failed for {name}:\n{proc.stdout}{proc.stderr}",
+                )
+                self.assertEqual(proc.stdout, expected_out)
+
+
+if __name__ == "__main__":
+    if not BIN.is_file():
+        print(f"error: {BIN} not found; build the lang CLI first", file=sys.stderr)
+        sys.exit(2)
+    unittest.main(verbosity=2)

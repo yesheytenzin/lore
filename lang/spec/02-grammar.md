@@ -1,0 +1,62 @@
+# 02 — Grammar (skeleton)
+
+The authoritative syntax is `grammar/grammar.ebnf`. This file explains
+conventions and the initial grammar layout; it MUST agree with the EBNF and
+with the parser (validated by `spec-check` + conformance tests).
+
+## §02.1 Conventions
+
+- Tokens: `IDENT`, `INT`, `FLOAT`, `STRING`, keywords, operators/punctuation.
+- `?` optional, `*` zero or more, `+` one or more, `( ... )` grouping,
+  `[ ... ]` optional list, `//` comments.
+- No newline sensitivity, no automatic semicolon insertion.
+- Declarations are order-independent within a module (forward references
+  allowed); imports are resolved before declarations.
+
+## §02.2 Top level (draft)
+
+```
+file        := import* item*
+import      := "import" path ";"
+path        := IDENT ("::" IDENT)*
+item        := visibility? (fn_decl | struct_decl | enum_decl | trait_decl
+             | impl_decl | type_decl | const_decl | global_decl
+             | extern_decl | drop_decl | test_decl)
+visibility  := "pub"
+```
+
+## §02.3 Types (draft)
+
+```
+type        := "view" "mut"? type
+             | "mut"? type
+             | base_type type_args? array_suffix*
+base_type   := IDENT | "void" | "bool" | int_type | float_type | "str"
+             | "fn" "(" type_list? ")" "->" type
+array_suffix := "[" INT? "]"
+type_args   := "[" type_list "]"       // brackets chosen for consistency
+```
+
+## §02.4 Statements and expressions (draft)
+
+```
+block       := "{" statement* "}"
+statement   := "fn" ... | decl_stmt | expr_stmt | if_stmt | match_stmt
+             | while_stmt | for_stmt | loop_stmt | return_stmt
+             | break_stmt | continue_stmt | defer_stmt | test_decl
+decl_stmt   := type IDENT ("=" expr)? ";"
+return_stmt := "return" expr? ";"
+```
+
+Expression precedence follows C (unary, multiplicative, additive, shifts,
+bitwise, comparison, equality, logical, assignment); no ternary, no `++`/`--`
+(loop forms use explicit update). Exact productions are frozen in Phase 1
+and every production must have a conformance test.
+
+## §02.5 Parser error conditions
+
+First syntax error in a module is reported with `E0001`/`E0002` and exact
+span; deterministic phase order means at most one diagnostic unless
+`--max-errors` requests more. Error recovery never produces bogus semantic
+errors; nested/oversized constructs are rejected with limits, never stack
+overflow.

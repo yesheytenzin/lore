@@ -1,0 +1,10 @@
+schema_version = 1
+name = "root_pkg"
+version = "0.1.0"
+entry = "src/mod_00.lore"
+compiler = ">=0.0.1"
+features = ["alpha", "beta"]
+
+[dependencies]
+mid_pkg = { path = "../mid" }
+util_pkg = { path = "../util" }

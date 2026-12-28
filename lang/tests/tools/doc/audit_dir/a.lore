@@ -1,0 +1,1 @@
+extern "C" fn a_ext() -> i32;

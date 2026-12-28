@@ -1,0 +1,17 @@
+// already formatted fixture
+import std::io;
+
+/* block comment */
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn main() -> i32 {
+    str s = "a + b // not a comment";
+    i32 x = add(1, 2);
+    if x > 0 {
+        return x;
+    } else {
+        return 0;
+    }
+}

@@ -1,0 +1,416 @@
+#include "../../src/codegen/emit_c.h"
+#include "../../src/frontend/frontend.h"
+#include "../../src/ir/ir.h"
+#include "../../src/ir/optimize.h"
+#include "../../src/ir/verify.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_checks = 0;
+static int g_failures = 0;
+
+static void check(int cond, const char *what) {
+  g_checks++;
+  if (!cond) {
+    g_failures++;
+    fprintf(stderr, "FAIL: %s\n", what);
+  }
+}
+
+static int parse_check_lower(const char *src, LangIrModule **out_ir,
+                             LangIrIssueList *issues) {
+  const char *path = "<test>";
+  size_t len = strlen(src);
+  LangDiag diag;
+  lang_diag_init(&diag);
+  LangModule *mod = NULL;
+  if (lang_parse_source(path, src, len, &mod, &diag) != 0) {
+    fprintf(stderr, "parse failed: %s [%s]\n", diag.message, diag.code);
+    return 1;
+  }
+  if (lang_ir_inject_builtins(mod) != 0) {
+    fprintf(stderr, "inject builtins failed\n");
+    lang_module_free(mod);
+    return 1;
+  }
+  if (lang_check_module(mod, &diag) != 0) {
+    fprintf(stderr, "check failed: %s [%s]\n", diag.message, diag.code);
+    lang_module_free(mod);
+    return 1;
+  }
+  int rc = lang_ir_lower_module(mod, src, len, out_ir, issues);
+  lang_module_free(mod);
+  return rc;
+}
+
+static char *emit_ir_to_string(const LangIrModule *m, size_t *out_len) {
+  char *buf = NULL;
+  size_t len = 0;
+  FILE *f = open_memstream(&buf, &len);
+  if (f == NULL) {
+    return NULL;
+  }
+  if (lang_ir_emit_text(m, f) != 0) {
+    fclose(f);
+    free(buf);
+    return NULL;
+  }
+  if (fclose(f) != 0) {
+    free(buf);
+    return NULL;
+  }
+  if (out_len != NULL) {
+    *out_len = len;
+  }
+  return buf;
+}
+
+static char *emit_c_to_string(const LangIrModule *m, size_t *out_len) {
+  char *buf = NULL;
+  size_t len = 0;
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  FILE *f = open_memstream(&buf, &len);
+  if (f == NULL) {
+    return NULL;
+  }
+  int rc = lang_emit_c(m, f, &issues);
+  lang_ir_issues_free(&issues);
+  if (rc != 0) {
+    fclose(f);
+    free(buf);
+    return NULL;
+  }
+  if (fclose(f) != 0) {
+    free(buf);
+    return NULL;
+  }
+  if (out_len != NULL) {
+    *out_len = len;
+  }
+  return buf;
+}
+
+static const char *k_valid_program =
+    "const LIMIT: i32 = 3;\n"
+    "global total: i32 = 1;\n"
+    "fn add(a: i32, b: i32) -> i32 { return a + b; }\n"
+    "fn fact(n: i64) -> i64 {\n"
+    "  if n <= 1 { return 1; }\n"
+    "  return n * fact(n - 1);\n"
+    "}\n"
+    "fn main() -> i32 {\n"
+    "  i32[3] a = [1, 2, LIMIT];\n"
+    "  a[1] = 5;\n"
+    "  i32 sum = 0;\n"
+    "  for v in a { sum = sum + v; }\n"
+    "  i32 x = add(a[0], a[2]);\n"
+    "  bool ok = x == 4 && sum == 9;\n"
+    "  f64 f = 1.5 + 2.25;\n"
+    "  bool ok2 = f == 3.75 && !false;\n"
+    "  str s = \"hi\";\n"
+    "  bool ok3 = s == \"hi\";\n"
+    "  if ok && ok2 && ok3 {\n"
+    "    print_str(\"ok\");\n"
+    "    print_nl();\n"
+    "  } else {\n"
+    "    eprint_str(\"bad\");\n"
+    "  }\n"
+    "  print_i32(x);\n"
+    "  print_nl();\n"
+    "  print_i64(fact(5));\n"
+    "  print_nl();\n"
+    "  print_u64(42);\n"
+    "  print_nl();\n"
+    "  print_bool(ok);\n"
+    "  print_nl();\n"
+    "  while x > 0 { x = x - 1; }\n"
+    "  sum = sum + total;\n"
+    "  return x;\n"
+    "}\n";
+
+static void test_lower_and_verify(void) {
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  int rc = parse_check_lower(k_valid_program, &irm, &issues);
+  check(rc == 0, "valid program lowers");
+  check(issues.count == 0, "valid lowering has no issues");
+  check(irm != NULL, "valid lowering returns module");
+  if (irm != NULL) {
+    lang_ir_issues_init(&issues);
+    int vrc = lang_ir_verify_module(irm, &issues);
+    check(vrc == 0, "valid program verifies");
+    check(issues.count == 0, "valid program has no verifier issues");
+    check(irm->n_funcs >= 4, "function table includes user functions");
+    check(irm->n_globals == 1, "global table includes global");
+    check(irm->has_init == 1, "global initializer synthesized");
+    check(irm->n_strings >= 2, "string literals interned");
+    check(irm->types[0].kind == LIR_T_VOID, "primitive type layout");
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+}
+
+static void test_verifier_rejects_corruption(void) {
+  const char *src = "fn main() -> i32 { i32 x = 1 + 2; return x; }\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  int rc = parse_check_lower(src, &irm, &issues);
+  check(rc == 0 && irm != NULL, "corruption fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  LangIrFunction *main_fn = &irm->funcs[0];
+  size_t add_pos = SIZE_MAX;
+  size_t load_pos = SIZE_MAX;
+  for (size_t i = 0; i < main_fn->n_instrs; i++) {
+    if (main_fn->instrs[i].op == LIR_ADD) {
+      add_pos = i;
+    }
+    if (main_fn->instrs[i].op == LIR_LOAD_LOCAL) {
+      load_pos = i;
+    }
+  }
+  check(add_pos != SIZE_MAX, "fixture has add instruction");
+  check(load_pos != SIZE_MAX, "fixture has load.local instruction");
+  if (add_pos != SIZE_MAX) {
+    uint32_t saved = main_fn->instrs[add_pos].type;
+    main_fn->instrs[add_pos].type = LIR_T_BOOL;
+    lang_ir_issues_init(&issues);
+    int vrc = lang_ir_verify_module(irm, &issues);
+    check(vrc != 0, "verifier rejects corrupted add type");
+    check(issues.count > 0, "corrupted add produces issue");
+    if (issues.count > 0) {
+      check(strcmp(issues.items[0].code, "E0000") == 0,
+            "corruption issue uses E0000");
+    }
+    lang_ir_issues_free(&issues);
+    main_fn->instrs[add_pos].type = saved;
+  }
+  if (load_pos != SIZE_MAX) {
+    uint32_t saved_a = main_fn->instrs[load_pos].a;
+    main_fn->instrs[load_pos].a = 9999u;
+    lang_ir_issues_init(&issues);
+    int vrc = lang_ir_verify_module(irm, &issues);
+    check(vrc != 0, "verifier rejects out-of-range local index");
+    check(issues.count > 0, "bad local index produces issue");
+    if (issues.count > 0) {
+      check(strcmp(issues.items[0].code, "E0000") == 0,
+            "bad local issue uses E0000");
+    }
+    lang_ir_issues_free(&issues);
+    main_fn->instrs[load_pos].a = saved_a;
+  }
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(irm, &issues) == 0,
+        "restored IR verifies cleanly");
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+}
+
+static void test_deterministic_dumps(void) {
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *a = NULL;
+  LangIrModule *b = NULL;
+  check(parse_check_lower(k_valid_program, &a, &issues) == 0, "lower a");
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(k_valid_program, &b, &issues) == 0, "lower b");
+  lang_ir_issues_free(&issues);
+  if (a != NULL && b != NULL) {
+    size_t alen = 0;
+    size_t blen = 0;
+    char *air = emit_ir_to_string(a, &alen);
+    char *bir = emit_ir_to_string(b, &blen);
+    check(air != NULL && bir != NULL, "IR dumps emitted");
+    if (air != NULL && bir != NULL) {
+      check(alen == blen && memcmp(air, bir, alen) == 0,
+            "IR text is deterministic");
+      check(alen > 200, "IR text is non-trivial");
+    }
+    free(air);
+    free(bir);
+    char *ac = emit_c_to_string(a, &alen);
+    char *bc = emit_c_to_string(b, &blen);
+    check(ac != NULL && bc != NULL, "C dumps emitted");
+    if (ac != NULL && bc != NULL) {
+      check(alen == blen && memcmp(ac, bc, alen) == 0,
+            "C text is deterministic");
+      check(strstr(ac, "int main(void)") != NULL,
+            "C dump has main wrapper");
+      check(strstr(ac, "lang_fn_") != NULL, "C dump has functions");
+    }
+    free(ac);
+    free(bc);
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(a);
+  lang_ir_module_free(b);
+}
+
+static void test_struct_enum_strings_lower(void) {
+  const char *src =
+      "struct Pair { a: i32, b: i32 }\n"
+      "enum Shape { Empty, Circle(i32), Rect(i32, i32) }\n"
+      "fn make(k: i32) -> Shape {\n"
+      "  if k == 0 { return Shape::Empty; }\n"
+      "  if k == 1 { return Shape::Circle(3); }\n"
+      "  return Shape::Rect(2, 4);\n"
+      "}\n"
+      "fn tag(s: Shape) -> i32 {\n"
+      "  match s {\n"
+      "    Shape::Empty => { return 0; }\n"
+      "    Shape::Circle => { return 1; }\n"
+      "    Shape::Rect => { return 2; }\n"
+      "  }\n"
+      "  return -1;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  Pair p = Pair(1, 2);\n"
+      "  p.a = p.a + 5;\n"
+      "  str a = \"ab\";\n"
+      "  str b = \"cd\";\n"
+      "  str c = str_concat(a, b);\n"
+      "  usize n = str_len(c);\n"
+      "  u8 ch = c[1];\n"
+      "  bool ok = a == \"ab\" && ch == 98 && n == 4;\n"
+      "  i32 t = tag(make(2));\n"
+      "  assert(ok && p.a == 6 && p.b == 2 && t == 2);\n"
+      "  match t { 0 => { print_str(\"e\"); } _ => { print_str(\"r\"); } }\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  int rc = parse_check_lower(src, &irm, &issues);
+  check(rc == 0 && irm != NULL, "aggregate/string program lowers");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  lang_ir_issues_init(&issues);
+  int vrc = lang_ir_verify_module(irm, &issues);
+  check(vrc == 0 && issues.count == 0,
+        "aggregate/string program verifies");
+  lang_ir_issues_free(&issues);
+  size_t clen = 0;
+  char *c = emit_c_to_string(irm, &clen);
+  check(c != NULL, "aggregate/string C emits");
+  if (c != NULL) {
+    check(strstr(c, "LangStruct_") != NULL, "C has struct typedef");
+    check(strstr(c, "LangEnum_") != NULL, "C has enum typedef");
+    check(strstr(c, "lang_rt_str_concat") != NULL,
+          "C has string concat helper");
+    free(c);
+  }
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module(irm, 2, &issues) == 0 &&
+            issues.count == 0,
+        "aggregate/string program optimizes");
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+}
+
+static void test_optimizer_passes(void) {
+  const char *src =
+      "fn main() -> i32 {\n"
+      "  i32 x = 1 + 2 * 3;\n"
+      "  4 + 5;\n"
+      "  if true { return x; } else { return 77; }\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *a = NULL;
+  LangIrModule *b = NULL;
+  LangIrModule *zero = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &a, &issues) == 0 && a != NULL,
+        "optimizer fixture a lowers");
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &b, &issues) == 0 && b != NULL,
+        "optimizer fixture b lowers");
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &zero, &issues) == 0 && zero != NULL,
+        "optimizer fixture zero lowers");
+  lang_ir_issues_free(&issues);
+  if (a != NULL && b != NULL && zero != NULL) {
+    size_t olen0 = 0;
+    char *otext0 = emit_ir_to_string(a, &olen0);
+    check(otext0 != NULL, "O0 IR dumped");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module(zero, 0, &issues) == 0 &&
+              issues.count == 0,
+          "O0 optimizer is no-op");
+    lang_ir_issues_free(&issues);
+    size_t zlen = 0;
+    char *ztext = emit_ir_to_string(zero, &zlen);
+    check(otext0 != NULL && ztext != NULL && olen0 == zlen &&
+              memcmp(otext0, ztext, zlen) == 0,
+          "-O0 IR is unchanged");
+    check(otext0 != NULL && strstr(otext0, "add") != NULL,
+          "unoptimized IR still contains add");
+    size_t before = a->funcs[0].n_instrs;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module(a, 1, &issues) == 0 &&
+              issues.count == 0,
+          "optimizer O1 succeeds on a");
+    lang_ir_issues_free(&issues);
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module(b, 1, &issues) == 0 &&
+              issues.count == 0,
+          "optimizer O1 succeeds on b");
+    lang_ir_issues_free(&issues);
+    check(a->funcs[0].n_instrs < before,
+          "optimizer removes dead/folded instructions");
+    size_t alen = 0;
+    size_t blen = 0;
+    char *air = emit_ir_to_string(a, &alen);
+    char *bir = emit_ir_to_string(b, &blen);
+    check(air != NULL && bir != NULL && alen == blen &&
+              memcmp(air, bir, blen) == 0,
+          "optimized IR is deterministic");
+    if (air != NULL) {
+      check(strstr(air, "push.i32     i32 7") != NULL,
+            "optimized IR shows folded constant 7");
+      check(strstr(air, "add") == NULL,
+            "optimized IR has no remaining add");
+      check(strstr(air, "push.i32     i32 77") == NULL,
+            "optimized IR removes dead else branch");
+    }
+    free(air);
+    free(bir);
+    free(otext0);
+    free(ztext);
+  }
+  if (zero != NULL) {
+    /* Corrupted IR must fail closed with E0000. */
+    if (zero->funcs[0].n_instrs > 0) {
+      zero->funcs[0].instrs[0].type = LIR_T_BOOL;
+    }
+    lang_ir_issues_init(&issues);
+    int rc = lang_ir_optimize_module(zero, 1, &issues);
+    check(rc != 0, "optimizer rejects invalid IR");
+    check(issues.count > 0 &&
+              strcmp(issues.items[0].code, "E0000") == 0,
+          "optimizer failure uses E0000");
+    lang_ir_issues_free(&issues);
+  }
+  lang_ir_module_free(a);
+  lang_ir_module_free(b);
+  lang_ir_module_free(zero);
+}
+
+int main(void) {
+  test_lower_and_verify();
+  test_verifier_rejects_corruption();
+  test_deterministic_dumps();
+  test_struct_enum_strings_lower();
+  test_optimizer_passes();
+  printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

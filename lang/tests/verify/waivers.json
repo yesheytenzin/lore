@@ -1,0 +1,4 @@
+{
+  "fn.impossible.requires.0": "deliberately unsatisfiable test fixture",
+  "fn.zero.ensures.0": "deliberate postcondition failure"
+}

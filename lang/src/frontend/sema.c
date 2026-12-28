@@ -1,0 +1,1922 @@
+#include "sema.h"
+
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef enum SemaSymKind {
+  SYM_FN,
+  SYM_STRUCT,
+  SYM_ENUM,
+  SYM_TYPE_ALIAS,
+  SYM_CONST,
+  SYM_GLOBAL,
+  SYM_VAR,
+  SYM_GENERIC_PARAM
+} SemaSymKind;
+
+typedef struct SemaSymbol {
+  const char *name;
+  SemaSymKind kind;
+  LangSpan span;
+  LangItem *item;
+  LangType *type;
+  unsigned depth;
+  LangType *resolved_type;
+  int resolving_alias;
+} SemaSymbol;
+
+typedef struct Sema {
+  LangModule *mod;
+  LangDiag *diag;
+  LangArena *arena;
+  int failed;
+  SemaSymbol *syms;
+  size_t n_syms;
+  size_t cap_syms;
+  unsigned scope_depth;
+  unsigned loop_depth;
+  LangItem *cur_fn;
+  LangType *cur_return;
+  LangType *prims[LANG_TYPE_NAMED];
+} Sema;
+
+static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected);
+static int check_block(Sema *s, LangBlock *blk, int enter_new_scope);
+static LangType *sema_resolve_type(Sema *s, LangType *t);
+
+static void sema_fix_span(LangSpan *span) {
+  if (span->line == 0) {
+    span->line = 1;
+    span->column = 1;
+    if (span->end_line == 0) {
+      span->end_line = 1;
+    }
+    if (span->end_column == 0) {
+      span->end_column = 1;
+    }
+  }
+}
+
+static void sema_error(Sema *s, LangSpan span, const char *code,
+                       const char *fmt, ...) {
+  if (s->failed) {
+    return;
+  }
+  s->failed = 1;
+  sema_fix_span(&span);
+  char buf[LANG_DIAG_MAX_MESSAGE];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (n < 0) {
+    buf[0] = '\0';
+  } else if ((size_t)n >= sizeof(buf)) {
+    buf[sizeof(buf) - 1u] = '\0';
+  }
+  (void)lang_diag_set(s->diag, code, s->mod->path, span, "%s", buf);
+}
+
+static void sema_oom(Sema *s) {
+  LangSpan sp;
+  memset(&sp, 0, sizeof(sp));
+  sp.line = 1;
+  sp.column = 1;
+  sp.end_line = 1;
+  sp.end_column = 1;
+  sema_error(s, sp, "E0001", "out of memory");
+}
+
+static void *sema_alloc(Sema *s, size_t size) {
+  if (s->failed) {
+    return NULL;
+  }
+  void *ptr = lang_arena_alloc(s->arena, size);
+  if (ptr == NULL) {
+    sema_oom(s);
+  }
+  return ptr;
+}
+
+static LangType *sema_prim(Sema *s, LangTypeKind kind) {
+  if (kind < LANG_TYPE_NAMED) {
+    if (s->prims[kind] == NULL) {
+      LangType *t = (LangType *)lang_arena_alloc(s->arena, sizeof(LangType));
+      if (t == NULL) {
+        sema_oom(s);
+        return NULL;
+      }
+      t->kind = kind;
+      t->array_len = -1;
+      s->prims[kind] = t;
+    }
+    return s->prims[kind];
+  }
+  return NULL;
+}
+
+static void format_path_lang(const LangNamePath *p, char *buf, size_t cap) {
+  if (cap == 0) {
+    return;
+  }
+  buf[0] = '\0';
+  size_t used = 0;
+  for (size_t i = 0; i < p->count && used + 1u < cap; i++) {
+    const char *part = p->parts[i] != NULL ? p->parts[i] : "?";
+    int n = snprintf(buf + used, cap - used, "%s%s", i == 0 ? "" : "::",
+                     part);
+    if (n > 0) {
+      size_t add = (size_t)n;
+      used = used + add < cap ? used + add : cap - 1u;
+    }
+  }
+}
+
+static int sym_is_value(SemaSymKind kind) {
+  return kind == SYM_FN || kind == SYM_CONST || kind == SYM_GLOBAL ||
+         kind == SYM_VAR;
+}
+
+static int sym_is_type(SemaSymKind kind) {
+  return kind == SYM_STRUCT || kind == SYM_ENUM || kind == SYM_TYPE_ALIAS ||
+         kind == SYM_GENERIC_PARAM;
+}
+
+static int sema_push_symbol(Sema *s, const char *name, SemaSymKind kind,
+                            LangSpan span, LangItem *item, LangType *type) {
+  if (s->failed) {
+    return 0;
+  }
+  unsigned depth = s->scope_depth;
+  for (size_t i = s->n_syms; i > 0; i--) {
+    SemaSymbol *ex = &s->syms[i - 1u];
+    if (ex->depth != depth) {
+      continue;
+    }
+    if (strcmp(ex->name, name) == 0) {
+      int same_ns = (sym_is_type(ex->kind) && sym_is_type(kind)) ||
+                    (sym_is_value(ex->kind) && sym_is_value(kind));
+      if (depth == 0u || same_ns) {
+        sema_error(s, span, "E0100", "duplicate declaration of '%s'", name);
+        return 0;
+      }
+    }
+  }
+  if (s->n_syms == s->cap_syms) {
+    size_t nc = s->cap_syms == 0 ? 64 : s->cap_syms * 2u;
+    if (nc > SIZE_MAX / sizeof(SemaSymbol)) {
+      sema_oom(s);
+      return 0;
+    }
+    SemaSymbol *grown =
+        (SemaSymbol *)realloc(s->syms, nc * sizeof(SemaSymbol));
+    if (grown == NULL) {
+      sema_oom(s);
+      return 0;
+    }
+    s->syms = grown;
+    s->cap_syms = nc;
+  }
+  SemaSymbol *sym = &s->syms[s->n_syms++];
+  memset(sym, 0, sizeof(*sym));
+  sym->name = name;
+  sym->kind = kind;
+  sym->span = span;
+  sym->item = item;
+  sym->type = type;
+  sym->depth = depth;
+  return 1;
+}
+
+static void sema_enter_scope(Sema *s) { s->scope_depth++; }
+
+static void sema_leave_scope(Sema *s) {
+  if (s->scope_depth == 0) {
+    return;
+  }
+  while (s->n_syms > 0 && s->syms[s->n_syms - 1u].depth >= s->scope_depth) {
+    s->n_syms--;
+  }
+  s->scope_depth--;
+}
+
+static SemaSymbol *find_value_symbol(Sema *s, const char *name) {
+  for (size_t i = s->n_syms; i > 0; i--) {
+    SemaSymbol *sym = &s->syms[i - 1u];
+    if (!sym_is_value(sym->kind)) {
+      continue;
+    }
+    if (strcmp(sym->name, name) == 0) {
+      return sym;
+    }
+  }
+  return NULL;
+}
+
+static SemaSymbol *find_type_symbol(Sema *s, const char *name) {
+  for (size_t i = s->n_syms; i > 0; i--) {
+    SemaSymbol *sym = &s->syms[i - 1u];
+    if (!sym_is_type(sym->kind)) {
+      continue;
+    }
+    if (strcmp(sym->name, name) == 0) {
+      return sym;
+    }
+  }
+  return NULL;
+}
+
+static LangType *sema_copy_type(Sema *s, const LangType *src) {
+  LangType *t = (LangType *)sema_alloc(s, sizeof(LangType));
+  if (t == NULL) {
+    return NULL;
+  }
+  *t = *src;
+  return t;
+}
+
+static int sema_path_equal(const LangNamePath *a, const LangNamePath *b) {
+  if (a->count != b->count) {
+    return 0;
+  }
+  for (size_t i = 0; i < a->count; i++) {
+    const char *pa = a->parts[i] != NULL ? a->parts[i] : "";
+    const char *pb = b->parts[i] != NULL ? b->parts[i] : "";
+    if (strcmp(pa, pb) != 0) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* Type equality. Views are accepted as their underlying type in this minimal
+ * checker (the ownership/origin phase refines them later). */
+static int sema_type_equal(const LangType *a, const LangType *b) {
+  if (a == NULL || b == NULL) {
+    return a == b;
+  }
+  if (a->kind != b->kind) {
+    return 0;
+  }
+  switch (a->kind) {
+    case LANG_TYPE_VOID:
+    case LANG_TYPE_BOOL:
+    case LANG_TYPE_I8:
+    case LANG_TYPE_I16:
+    case LANG_TYPE_I32:
+    case LANG_TYPE_I64:
+    case LANG_TYPE_U8:
+    case LANG_TYPE_U16:
+    case LANG_TYPE_U32:
+    case LANG_TYPE_U64:
+    case LANG_TYPE_ISIZE:
+    case LANG_TYPE_USIZE:
+    case LANG_TYPE_F32:
+    case LANG_TYPE_F64:
+    case LANG_TYPE_STR:
+    case LANG_TYPE_ERROR:
+      return 1;
+    case LANG_TYPE_NAMED:
+      if (!sema_path_equal(&a->path, &b->path)) {
+        return 0;
+      }
+      if (a->n_generic_args != b->n_generic_args) {
+        return 0;
+      }
+      for (size_t i = 0; i < a->n_generic_args; i++) {
+        if (!sema_type_equal(a->generic_args[i], b->generic_args[i])) {
+          return 0;
+        }
+      }
+      return 1;
+    case LANG_TYPE_ARRAY:
+      if (a->array_len != b->array_len) {
+        return 0;
+      }
+      return sema_type_equal(a->elem, b->elem);
+    case LANG_TYPE_FN: {
+      if (a->n_param_types != b->n_param_types) {
+        return 0;
+      }
+      for (size_t i = 0; i < a->n_param_types; i++) {
+        if (!sema_type_equal(a->param_types[i], b->param_types[i])) {
+          return 0;
+        }
+      }
+      if (a->return_type == NULL || b->return_type == NULL) {
+        return a->return_type == b->return_type;
+      }
+      return sema_type_equal(a->return_type, b->return_type);
+    }
+  }
+  return 0;
+}
+
+static LangType *sema_make_named(Sema *s, const char *name, LangSpan span) {
+  LangType *t = (LangType *)sema_alloc(s, sizeof(LangType));
+  if (t == NULL) {
+    return NULL;
+  }
+  const char **parts = (const char **)sema_alloc(s, sizeof(const char *));
+  if (parts == NULL) {
+    return NULL;
+  }
+  parts[0] = name;
+  t->kind = LANG_TYPE_NAMED;
+  t->span = span;
+  t->path.parts = parts;
+  t->path.count = 1;
+  t->path.span = span;
+  t->array_len = -1;
+  return t;
+}
+
+static LangType *sema_resolve_alias_symbol(Sema *s, SemaSymbol *sym) {
+  if (sym->resolved_type != NULL) {
+    return sym->resolved_type;
+  }
+  if (sym->resolving_alias) {
+    sema_error(s, sym->span, "E0200", "cyclic type alias '%s'", sym->name);
+    return NULL;
+  }
+  if (sym->item == NULL || sym->item->kind != LANG_ITEM_TYPE) {
+    sema_error(s, sym->span, "E0100", "undefined type '%s'", sym->name);
+    return NULL;
+  }
+  sym->resolving_alias = 1;
+  LangType *res = sema_resolve_type(s, sym->item->as.type_decl.type);
+  sym->resolving_alias = 0;
+  if (res == NULL) {
+    return NULL;
+  }
+  sym->resolved_type = res;
+  return res;
+}
+
+static LangType *sema_resolve_type(Sema *s, LangType *t) {
+  if (s->failed || t == NULL) {
+    return NULL;
+  }
+  switch (t->kind) {
+    case LANG_TYPE_VOID:
+    case LANG_TYPE_BOOL:
+    case LANG_TYPE_I8:
+    case LANG_TYPE_I16:
+    case LANG_TYPE_I32:
+    case LANG_TYPE_I64:
+    case LANG_TYPE_U8:
+    case LANG_TYPE_U16:
+    case LANG_TYPE_U32:
+    case LANG_TYPE_U64:
+    case LANG_TYPE_ISIZE:
+    case LANG_TYPE_USIZE:
+    case LANG_TYPE_F32:
+    case LANG_TYPE_F64:
+    case LANG_TYPE_STR:
+    case LANG_TYPE_ERROR:
+      return t;
+    case LANG_TYPE_NAMED: {
+      if (t->path.count == 0 || t->path.parts == NULL) {
+        sema_error(s, t->span, "E0100", "undefined type");
+        return NULL;
+      }
+      if (t->path.count != 1) {
+        char pbuf[160];
+        format_path_lang(&t->path, pbuf, sizeof(pbuf));
+        sema_error(s, t->span, "E0100", "undefined type '%s'", pbuf);
+        return NULL;
+      }
+      SemaSymbol *sym = find_type_symbol(s, t->path.parts[0]);
+      if (sym == NULL) {
+        sema_error(s, t->span, "E0100", "undefined type '%s'",
+                   t->path.parts[0]);
+        return NULL;
+      }
+      if (sym->kind == SYM_GENERIC_PARAM) {
+        if (t->n_generic_args != 0) {
+          sema_error(s, t->span, "E0201",
+                     "type parameter '%s' takes no type arguments",
+                     sym->name);
+          return NULL;
+        }
+        return t;
+      }
+      if (sym->kind == SYM_TYPE_ALIAS) {
+        return sema_resolve_alias_symbol(s, sym);
+      }
+      size_t expected =
+          sym->item != NULL ? sym->item->n_generics : (size_t)0;
+      if (t->n_generic_args != expected) {
+        sema_error(s, t->span, "E0201",
+                   "type '%s' expects %zu type argument(s), got %zu",
+                   sym->name, expected, t->n_generic_args);
+        return NULL;
+      }
+      for (size_t i = 0; i < t->n_generic_args; i++) {
+        LangType *arg = sema_resolve_type(s, t->generic_args[i]);
+        if (arg == NULL) {
+          return NULL;
+        }
+        t->generic_args[i] = arg;
+      }
+      return t;
+    }
+    case LANG_TYPE_ARRAY: {
+      LangType *elem = sema_resolve_type(s, t->elem);
+      if (elem == NULL) {
+        return NULL;
+      }
+      if (t->array_len < -1) {
+        sema_error(s, t->span, "E0200", "invalid array length");
+        return NULL;
+      }
+      t->elem = elem;
+      return t;
+    }
+    case LANG_TYPE_FN: {
+      for (size_t i = 0; i < t->n_param_types; i++) {
+        LangType *pt = sema_resolve_type(s, t->param_types[i]);
+        if (pt == NULL) {
+          return NULL;
+        }
+        t->param_types[i] = pt;
+      }
+      if (t->return_type != NULL) {
+        LangType *rt = sema_resolve_type(s, t->return_type);
+        if (rt == NULL) {
+          return NULL;
+        }
+        t->return_type = rt;
+      }
+      return t;
+    }
+  }
+  return t;
+}
+
+static LangTypeKind suffix_type_kind(LangIntSuffix suffix) {
+  switch (suffix) {
+    case LANG_INT_SUFFIX_I8:
+      return LANG_TYPE_I8;
+    case LANG_INT_SUFFIX_I16:
+      return LANG_TYPE_I16;
+    case LANG_INT_SUFFIX_I32:
+      return LANG_TYPE_I32;
+    case LANG_INT_SUFFIX_I64:
+      return LANG_TYPE_I64;
+    case LANG_INT_SUFFIX_U8:
+      return LANG_TYPE_U8;
+    case LANG_INT_SUFFIX_U16:
+      return LANG_TYPE_U16;
+    case LANG_INT_SUFFIX_U32:
+      return LANG_TYPE_U32;
+    case LANG_INT_SUFFIX_U64:
+      return LANG_TYPE_U64;
+    case LANG_INT_SUFFIX_ISIZE:
+      return LANG_TYPE_ISIZE;
+    case LANG_INT_SUFFIX_USIZE:
+      return LANG_TYPE_USIZE;
+    case LANG_INT_SUFFIX_NONE:
+    default:
+      return LANG_TYPE_I32;
+  }
+}
+
+static int sema_is_fn_generic(const LangType *t, const LangItem *fn) {
+  if (t == NULL || fn == NULL) {
+    return 0;
+  }
+  if (t->kind != LANG_TYPE_NAMED || t->path.count != 1 ||
+      t->path.parts == NULL || t->n_generic_args != 0) {
+    return 0;
+  }
+  for (size_t i = 0; i < fn->n_generics; i++) {
+    if (strcmp(t->path.parts[0], fn->generics[i].name) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static LangType *sema_subst_type(Sema *s, LangType *t, LangItem *fn,
+                                 LangType **targs, size_t n_targs,
+                                 unsigned depth) {
+  if (t == NULL || s->failed) {
+    return t;
+  }
+  if (depth > 32u) {
+    return t;
+  }
+  if (t->kind == LANG_TYPE_NAMED) {
+    if (t->path.count == 1 && t->path.parts != NULL && fn != NULL) {
+      for (size_t i = 0; i < fn->n_generics; i++) {
+        if (strcmp(fn->generics[i].name, t->path.parts[0]) == 0) {
+          if (i < n_targs) {
+            return targs[i];
+          }
+          return t;
+        }
+      }
+    }
+    if (t->n_generic_args > 0) {
+      LangType *c = sema_copy_type(s, t);
+      if (c == NULL) {
+        return NULL;
+      }
+      LangType **args = (LangType **)sema_alloc(
+          s, sizeof(LangType *) * t->n_generic_args);
+      if (args == NULL) {
+        return NULL;
+      }
+      for (size_t i = 0; i < t->n_generic_args; i++) {
+        args[i] = sema_subst_type(s, t->generic_args[i], fn, targs, n_targs,
+                                  depth + 1u);
+        if (args[i] == NULL) {
+          return NULL;
+        }
+      }
+      c->generic_args = args;
+      return c;
+    }
+    return t;
+  }
+  if (t->kind == LANG_TYPE_ARRAY) {
+    LangType *elem =
+        sema_subst_type(s, t->elem, fn, targs, n_targs, depth + 1u);
+    if (elem == NULL) {
+      return NULL;
+    }
+    if (elem == t->elem) {
+      return t;
+    }
+    LangType *c = sema_copy_type(s, t);
+    if (c == NULL) {
+      return NULL;
+    }
+    c->elem = elem;
+    return c;
+  }
+  if (t->kind == LANG_TYPE_FN) {
+    LangType *c = sema_copy_type(s, t);
+    if (c == NULL) {
+      return NULL;
+    }
+    if (t->n_param_types > 0) {
+      LangType **ps = (LangType **)sema_alloc(
+          s, sizeof(LangType *) * t->n_param_types);
+      if (ps == NULL) {
+        return NULL;
+      }
+      for (size_t i = 0; i < t->n_param_types; i++) {
+        ps[i] = sema_subst_type(s, t->param_types[i], fn, targs, n_targs,
+                                depth + 1u);
+        if (ps[i] == NULL) {
+          return NULL;
+        }
+      }
+      c->param_types = ps;
+    }
+    if (t->return_type != NULL) {
+      c->return_type = sema_subst_type(s, t->return_type, fn, targs, n_targs,
+                                       depth + 1u);
+      if (c->return_type == NULL) {
+        return NULL;
+      }
+    }
+    return c;
+  }
+  return t;
+}
+
+typedef struct FnSig {
+  LangParam *params;
+  size_t n_params;
+  LangType *ret;
+  LangGenericParam *generics;
+  size_t n_generics;
+} FnSig;
+
+static int item_get_fn_sig(LangItem *it, FnSig *out) {
+  memset(out, 0, sizeof(*out));
+  if (it == NULL) {
+    return 0;
+  }
+  if (it->kind == LANG_ITEM_FN) {
+    out->params = it->as.fn.params;
+    out->n_params = it->as.fn.n_params;
+    out->ret = it->as.fn.return_type;
+    out->generics = it->generics;
+    out->n_generics = it->n_generics;
+    return 1;
+  }
+  if (it->kind == LANG_ITEM_EXTERN) {
+    out->params = it->as.extern_decl.params;
+    out->n_params = it->as.extern_decl.n_params;
+    out->ret = it->as.extern_decl.return_type;
+    out->generics = it->generics;
+    out->n_generics = it->n_generics;
+    return 1;
+  }
+  return 0;
+}
+
+static int sema_check_expected(Sema *s, LangType *expected, LangType *actual,
+                               LangSpan span, const char *what) {
+  if (expected == NULL || actual == NULL) {
+    return 1;
+  }
+  if (sema_type_equal(expected, actual)) {
+    return 1;
+  }
+  char eb[128];
+  char ab[128];
+  lang_type_format(expected, eb, sizeof(eb));
+  lang_type_format(actual, ab, sizeof(ab));
+  sema_error(s, span, "E0200", "%s: expected '%s', found '%s'", what, eb,
+             ab);
+  return 0;
+}
+
+static const char *binop_symbol(LangBinaryOp op) {
+  switch (op) {
+    case LANG_BIN_ADD:
+      return "+";
+    case LANG_BIN_SUB:
+      return "-";
+    case LANG_BIN_MUL:
+      return "*";
+    case LANG_BIN_DIV:
+      return "/";
+    case LANG_BIN_MOD:
+      return "%";
+    case LANG_BIN_BITAND:
+      return "&";
+    case LANG_BIN_BITOR:
+      return "|";
+    case LANG_BIN_BITXOR:
+      return "^";
+    case LANG_BIN_SHL:
+      return "<<";
+    case LANG_BIN_SHR:
+      return ">>";
+    case LANG_BIN_EQ:
+      return "==";
+    case LANG_BIN_NE:
+      return "!=";
+    case LANG_BIN_LT:
+      return "<";
+    case LANG_BIN_LE:
+      return "<=";
+    case LANG_BIN_GT:
+      return ">";
+    case LANG_BIN_GE:
+      return ">=";
+    case LANG_BIN_AND:
+      return "&&";
+    case LANG_BIN_OR:
+      return "||";
+  }
+  return "?";
+}
+
+static int expr_is_int_literal(const LangExpr *e) {
+  return e != NULL && e->kind == LANG_EXPR_INT;
+}
+
+/* Check a value expression used as a function argument / initializer. */
+static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
+  if (s->failed || e == NULL) {
+    return NULL;
+  }
+  LangType *result = NULL;
+  switch (e->kind) {
+    case LANG_EXPR_INT: {
+      if (e->as.int_lit.suffix != LANG_INT_SUFFIX_NONE) {
+        /* An explicit suffix fixes the literal's type. */
+        result = sema_prim(s, suffix_type_kind(e->as.int_lit.suffix));
+      } else if (expected != NULL && lang_type_is_integer(expected)) {
+        result = expected;
+      } else {
+        result = sema_prim(s, LANG_TYPE_I32);
+      }
+      break;
+    }
+    case LANG_EXPR_FLOAT: {
+      if (expected != NULL && lang_type_is_float(expected)) {
+        result = expected;
+      } else if (e->as.float_lit.suffix == LANG_FLOAT_SUFFIX_F32) {
+        result = sema_prim(s, LANG_TYPE_F32);
+      } else {
+        result = sema_prim(s, LANG_TYPE_F64);
+      }
+      break;
+    }
+    case LANG_EXPR_BOOL:
+      result = sema_prim(s, LANG_TYPE_BOOL);
+      break;
+    case LANG_EXPR_STRING:
+      result = sema_prim(s, LANG_TYPE_STR);
+      break;
+    case LANG_EXPR_IDENT: {
+      SemaSymbol *sym = find_value_symbol(s, e->as.ident.name);
+      if (sym == NULL) {
+        sema_error(s, e->span, "E0100", "undefined name '%s'",
+                   e->as.ident.name);
+        return NULL;
+      }
+      if (sym->kind == SYM_FN) {
+        sema_error(s, e->span, "E0200",
+                   "function '%s' used as a value; call it instead",
+                   e->as.ident.name);
+        return NULL;
+      }
+      result = sym->type;
+      if (result == NULL) {
+        result = sema_prim(s, LANG_TYPE_ERROR);
+      }
+      break;
+    }
+    case LANG_EXPR_PATH: {
+      LangNamePath *path = &e->as.path.path;
+      if (path->count != 2) {
+        char pbuf[160];
+        format_path_lang(path, pbuf, sizeof(pbuf));
+        sema_error(s, e->span, "E0100", "undefined name '%s'", pbuf);
+        return NULL;
+      }
+      SemaSymbol *sym = find_type_symbol(s, path->parts[0]);
+      if (sym == NULL || sym->kind != SYM_ENUM) {
+        char pbuf[160];
+        format_path_lang(path, pbuf, sizeof(pbuf));
+        sema_error(s, e->span, "E0100", "undefined name '%s'", pbuf);
+        return NULL;
+      }
+      LangItem *eitem = sym->item;
+      int found = 0;
+      for (size_t i = 0; i < eitem->as.enum_decl.n_variants; i++) {
+        if (strcmp(eitem->as.enum_decl.variants[i].name, path->parts[1]) ==
+            0) {
+          found = 1;
+          break;
+        }
+      }
+      if (!found) {
+        sema_error(s, e->span, "E0100",
+                   "enum '%s' has no variant '%s'", sym->name,
+                   path->parts[1]);
+        return NULL;
+      }
+      result = sema_make_named(s, sym->name, e->span);
+      if (result == NULL) {
+        return NULL;
+      }
+      break;
+    }
+    case LANG_EXPR_UNARY: {
+      LangUnaryOp op = e->as.unary.op;
+      LangExpr *operand = e->as.unary.operand;
+      if (op == LANG_UN_NEG) {
+        LangType *sub = NULL;
+        if (expected != NULL && lang_type_is_numeric(expected)) {
+          sub = expected;
+        }
+        LangType *ot = check_expr(s, operand, sub);
+        if (ot == NULL) {
+          return NULL;
+        }
+        if (!lang_type_is_numeric(ot)) {
+          char ob[128];
+          lang_type_format(ot, ob, sizeof(ob));
+          sema_error(s, e->span, "E0200",
+                     "unary '-' requires a numeric operand, found '%s'", ob);
+          return NULL;
+        }
+        result = ot;
+      } else if (op == LANG_UN_NOT) {
+        LangType *ot = check_expr(s, operand, sema_prim(s, LANG_TYPE_BOOL));
+        if (ot == NULL) {
+          return NULL;
+        }
+        if (ot->kind != LANG_TYPE_BOOL) {
+          char ob[128];
+          lang_type_format(ot, ob, sizeof(ob));
+          sema_error(s, e->span, "E0200",
+                     "unary '!' requires 'bool', found '%s'", ob);
+          return NULL;
+        }
+        result = sema_prim(s, LANG_TYPE_BOOL);
+      } else if (op == LANG_UN_BITNOT) {
+        LangType *ot = check_expr(s, operand, NULL);
+        if (ot == NULL) {
+          return NULL;
+        }
+        if (!lang_type_is_integer(ot)) {
+          char ob[128];
+          lang_type_format(ot, ob, sizeof(ob));
+          sema_error(s, e->span, "E0200",
+                     "unary '~' requires an integer operand, found '%s'", ob);
+          return NULL;
+        }
+        result = ot;
+      } else if (op == LANG_UN_ADDR || op == LANG_UN_ADDR_MUT) {
+        LangType *ot = check_expr(s, operand, NULL);
+        if (ot == NULL) {
+          return NULL;
+        }
+        LangType *copy = sema_copy_type(s, ot);
+        if (copy == NULL) {
+          return NULL;
+        }
+        copy->is_view = 1;
+        copy->view_mut = op == LANG_UN_ADDR_MUT ? 1 : 0;
+        result = copy;
+      } else if (op == LANG_UN_DEREF) {
+        LangType *ot = check_expr(s, operand, NULL);
+        if (ot == NULL) {
+          return NULL;
+        }
+        if (!ot->is_view) {
+          char ob[128];
+          lang_type_format(ot, ob, sizeof(ob));
+          sema_error(s, e->span, "E0200",
+                     "cannot dereference non-view type '%s'", ob);
+          return NULL;
+        }
+        LangType *copy = sema_copy_type(s, ot);
+        if (copy == NULL) {
+          return NULL;
+        }
+        copy->is_view = 0;
+        copy->view_mut = 0;
+        result = copy;
+      } else {
+        /* LANG_UN_MUT / LANG_UN_MOVE: pass through operand type. */
+        LangType *ot = check_expr(s, operand, expected);
+        if (ot == NULL) {
+          return NULL;
+        }
+        result = ot;
+      }
+      break;
+    }
+    case LANG_EXPR_BINARY: {
+      LangBinaryOp op = e->as.binary.op;
+      LangExpr *lhs = e->as.binary.lhs;
+      LangExpr *rhs = e->as.binary.rhs;
+      int is_arith = op == LANG_BIN_ADD || op == LANG_BIN_SUB ||
+                     op == LANG_BIN_MUL || op == LANG_BIN_DIV;
+      int is_bit = op == LANG_BIN_BITAND || op == LANG_BIN_BITOR ||
+                   op == LANG_BIN_BITXOR;
+      int is_shift = op == LANG_BIN_SHL || op == LANG_BIN_SHR;
+      int is_cmp = op == LANG_BIN_EQ || op == LANG_BIN_NE ||
+                   op == LANG_BIN_LT || op == LANG_BIN_LE ||
+                   op == LANG_BIN_GT || op == LANG_BIN_GE;
+      int is_rel = op == LANG_BIN_LT || op == LANG_BIN_LE ||
+                   op == LANG_BIN_GT || op == LANG_BIN_GE;
+      int is_log = op == LANG_BIN_AND || op == LANG_BIN_OR;
+      LangType *sub_expected = NULL;
+      if (!is_cmp && !is_log && expected != NULL &&
+          lang_type_is_numeric(expected)) {
+        sub_expected = expected;
+      }
+      LangType *lt = NULL;
+      LangType *rt = NULL;
+      if (expr_is_int_literal(lhs) && !expr_is_int_literal(rhs)) {
+        rt = check_expr(s, rhs, NULL);
+        if (rt == NULL) {
+          return NULL;
+        }
+        LangType *e_for_l = lang_type_is_integer(rt) ? rt : NULL;
+        lt = check_expr(s, lhs, e_for_l);
+        if (lt == NULL) {
+          return NULL;
+        }
+      } else if (expr_is_int_literal(rhs) && !expr_is_int_literal(lhs)) {
+        lt = check_expr(s, lhs, NULL);
+        if (lt == NULL) {
+          return NULL;
+        }
+        LangType *e_for_r = lang_type_is_integer(lt) ? lt : NULL;
+        rt = check_expr(s, rhs, e_for_r);
+        if (rt == NULL) {
+          return NULL;
+        }
+      } else {
+        lt = check_expr(s, lhs, sub_expected);
+        if (lt == NULL) {
+          return NULL;
+        }
+        rt = check_expr(s, rhs, sub_expected);
+        if (rt == NULL) {
+          return NULL;
+        }
+      }
+      if (is_arith) {
+        if (!lang_type_is_numeric(lt) || !lang_type_is_numeric(rt) ||
+            !sema_type_equal(lt, rt)) {
+          char lb[128];
+          char rb[128];
+          lang_type_format(lt, lb, sizeof(lb));
+          lang_type_format(rt, rb, sizeof(rb));
+          sema_error(s, e->span, "E0200",
+                     "operator '%s' requires equal numeric types, found '%s' "
+                     "and '%s'",
+                     binop_symbol(op), lb, rb);
+          return NULL;
+        }
+        result = lt;
+      } else if (op == LANG_BIN_MOD) {
+        if (!lang_type_is_integer(lt) || !lang_type_is_integer(rt) ||
+            !sema_type_equal(lt, rt)) {
+          char lb[128];
+          char rb[128];
+          lang_type_format(lt, lb, sizeof(lb));
+          lang_type_format(rt, rb, sizeof(rb));
+          sema_error(s, e->span, "E0200",
+                     "operator '%%' requires equal integer types, found '%s' "
+                     "and '%s'",
+                     lb, rb);
+          return NULL;
+        }
+        result = lt;
+      } else if (is_bit || is_shift) {
+        if (!lang_type_is_integer(lt) || !lang_type_is_integer(rt) ||
+            !sema_type_equal(lt, rt)) {
+          char lb[128];
+          char rb[128];
+          lang_type_format(lt, lb, sizeof(lb));
+          lang_type_format(rt, rb, sizeof(rb));
+          sema_error(s, e->span, "E0200",
+                     "operator '%s' requires equal integer types, found '%s' "
+                     "and '%s'",
+                     binop_symbol(op), lb, rb);
+          return NULL;
+        }
+        result = lt;
+      } else if (is_rel) {
+        if (!lang_type_is_numeric(lt) || !lang_type_is_numeric(rt) ||
+            !sema_type_equal(lt, rt)) {
+          char lb[128];
+          char rb[128];
+          lang_type_format(lt, lb, sizeof(lb));
+          lang_type_format(rt, rb, sizeof(rb));
+          sema_error(s, e->span, "E0200",
+                     "operator '%s' requires equal numeric types, found '%s' "
+                     "and '%s'",
+                     binop_symbol(op), lb, rb);
+          return NULL;
+        }
+        result = sema_prim(s, LANG_TYPE_BOOL);
+      } else if (is_cmp) {
+        if (lt->kind == LANG_TYPE_VOID || !sema_type_equal(lt, rt)) {
+          char lb[128];
+          char rb[128];
+          lang_type_format(lt, lb, sizeof(lb));
+          lang_type_format(rt, rb, sizeof(rb));
+          sema_error(s, e->span, "E0200",
+                     "operator '%s' requires equal operand types, found '%s' "
+                     "and '%s'",
+                     binop_symbol(op), lb, rb);
+          return NULL;
+        }
+        result = sema_prim(s, LANG_TYPE_BOOL);
+      } else if (is_log) {
+        if (lt->kind != LANG_TYPE_BOOL || rt->kind != LANG_TYPE_BOOL) {
+          char lb[128];
+          char rb[128];
+          lang_type_format(lt, lb, sizeof(lb));
+          lang_type_format(rt, rb, sizeof(rb));
+          sema_error(s, e->span, "E0200",
+                     "operator '%s' requires 'bool' operands, found '%s' and "
+                     "'%s'",
+                     binop_symbol(op), lb, rb);
+          return NULL;
+        }
+        result = sema_prim(s, LANG_TYPE_BOOL);
+      }
+      break;
+    }
+    case LANG_EXPR_ASSIGN: {
+      LangExpr *target = e->as.assign.target;
+      LangExpr *value = e->as.assign.value;
+      LangType *target_type = NULL;
+      if (target->kind == LANG_EXPR_IDENT) {
+        SemaSymbol *sym = find_value_symbol(s, target->as.ident.name);
+        if (sym == NULL) {
+          sema_error(s, target->span, "E0100", "undefined name '%s'",
+                     target->as.ident.name);
+          return NULL;
+        }
+        if (sym->kind != SYM_VAR && sym->kind != SYM_GLOBAL) {
+          sema_error(s, target->span, "E0200",
+                     "cannot assign to '%s'", target->as.ident.name);
+          return NULL;
+        }
+        target_type = sym->type;
+      } else if (target->kind == LANG_EXPR_FIELD ||
+                 target->kind == LANG_EXPR_INDEX) {
+        LangExpr *base = target->kind == LANG_EXPR_FIELD
+                             ? target->as.field.base
+                             : target->as.index.base;
+        if (base->kind != LANG_EXPR_IDENT && base->kind != LANG_EXPR_FIELD &&
+            base->kind != LANG_EXPR_INDEX) {
+          sema_error(s, target->span, "E0200",
+                     "assignment target is not assignable");
+          return NULL;
+        }
+        LangType *bt = check_expr(s, target, NULL);
+        if (bt == NULL) {
+          return NULL;
+        }
+        target_type = bt;
+      } else {
+        sema_error(s, target->span, "E0200",
+                   "assignment target is not assignable");
+        return NULL;
+      }
+      LangType *vt = check_expr(s, value, target_type);
+      if (vt == NULL) {
+        return NULL;
+      }
+      if (!sema_check_expected(s, target_type, vt, value->span,
+                               "assignment type mismatch")) {
+        return NULL;
+      }
+      result = target_type;
+      break;
+    }
+    case LANG_EXPR_CALL: {
+      LangType **targs = e->as.call.type_args;
+      size_t n_targs = e->as.call.n_type_args;
+      for (size_t i = 0; i < n_targs; i++) {
+        LangType *rt = sema_resolve_type(s, targs[i]);
+        if (rt == NULL) {
+          return NULL;
+        }
+        targs[i] = rt;
+      }
+      LangExpr *callee = e->as.call.callee;
+      LangItem *fn_item = NULL;
+      LangVariant *enum_variant = NULL;
+      LangType *enum_type = NULL;
+      if (callee->kind == LANG_EXPR_IDENT) {
+        SemaSymbol *sym = find_value_symbol(s, callee->as.ident.name);
+        if (sym == NULL) {
+          sema_error(s, callee->span, "E0100", "undefined name '%s'",
+                     callee->as.ident.name);
+          return NULL;
+        }
+        if (sym->kind != SYM_FN || sym->item == NULL) {
+          sema_error(s, callee->span, "E0200",
+                     "cannot call non-function '%s'", callee->as.ident.name);
+          return NULL;
+        }
+        fn_item = sym->item;
+      } else if (callee->kind == LANG_EXPR_PATH) {
+        LangNamePath *cpath = &callee->as.path.path;
+        if (cpath->count == 2) {
+          SemaSymbol *sym = find_type_symbol(s, cpath->parts[0]);
+          if (sym != NULL && sym->kind == SYM_ENUM) {
+            LangItem *eitem = sym->item;
+            for (size_t i = 0; i < eitem->as.enum_decl.n_variants; i++) {
+              if (strcmp(eitem->as.enum_decl.variants[i].name,
+                         cpath->parts[1]) == 0) {
+                enum_variant = &eitem->as.enum_decl.variants[i];
+                break;
+              }
+            }
+            if (enum_variant == NULL) {
+              sema_error(s, callee->span, "E0100",
+                         "enum '%s' has no variant '%s'", sym->name,
+                         cpath->parts[1]);
+              return NULL;
+            }
+            enum_type = sema_make_named(s, sym->name, callee->span);
+            if (enum_type == NULL) {
+              return NULL;
+            }
+          }
+        }
+        if (enum_variant == NULL) {
+          char pbuf[160];
+          format_path_lang(cpath, pbuf, sizeof(pbuf));
+          sema_error(s, callee->span, "E0100", "undefined name '%s'", pbuf);
+          return NULL;
+        }
+      } else {
+        LangType *ct = check_expr(s, callee, NULL);
+        if (ct == NULL) {
+          return NULL;
+        }
+        sema_error(s, callee->span, "E0200",
+                   "expression is not callable");
+        return NULL;
+      }
+      if (enum_variant != NULL) {
+        if (n_targs > 0) {
+          sema_error(s, e->span, "E0201",
+                     "enum variant constructor takes no type arguments");
+          return NULL;
+        }
+        if (e->as.call.n_args != enum_variant->n_payload) {
+          sema_error(s, e->span, "E0201",
+                     "enum variant expects %zu argument(s), got %zu",
+                     enum_variant->n_payload, e->as.call.n_args);
+          return NULL;
+        }
+        for (size_t i = 0; i < e->as.call.n_args; i++) {
+          LangType *ptype = enum_variant->payload[i];
+          LangType *at = check_expr(s, e->as.call.args[i], ptype);
+          if (at == NULL) {
+            return NULL;
+          }
+          if (!sema_check_expected(s, ptype, at, e->as.call.args[i]->span,
+                                   "argument type mismatch")) {
+            return NULL;
+          }
+        }
+        result = enum_type;
+        break;
+      }
+      FnSig sig;
+      if (!item_get_fn_sig(fn_item, &sig)) {
+        sema_error(s, callee->span, "E0200", "cannot call non-function");
+        return NULL;
+      }
+      if (n_targs > 0 && n_targs != sig.n_generics) {
+        sema_error(s, e->span, "E0201",
+                   "function '%s' expects %zu type argument(s), got %zu",
+                   fn_item->name, sig.n_generics, n_targs);
+        return NULL;
+      }
+      if (e->as.call.n_args != sig.n_params) {
+        sema_error(s, e->span, "E0201",
+                   "function '%s' expects %zu argument(s), got %zu",
+                   fn_item->name, sig.n_params, e->as.call.n_args);
+        return NULL;
+      }
+      for (size_t i = 0; i < e->as.call.n_args; i++) {
+        LangType *ptype = sig.params[i].type;
+        if (ptype == NULL) {
+          sema_error(s, e->span, "E0200", "parameter has unknown type");
+          return NULL;
+        }
+        ptype = sema_subst_type(s, ptype, fn_item, targs, n_targs, 0);
+        if (ptype == NULL) {
+          return NULL;
+        }
+        LangType *at = NULL;
+        if (sema_is_fn_generic(ptype, fn_item)) {
+          at = check_expr(s, e->as.call.args[i], NULL);
+          if (at == NULL) {
+            return NULL;
+          }
+        } else {
+          at = check_expr(s, e->as.call.args[i], ptype);
+          if (at == NULL) {
+            return NULL;
+          }
+          if (!sema_check_expected(s, ptype, at, e->as.call.args[i]->span,
+                                   "argument type mismatch")) {
+            return NULL;
+          }
+        }
+      }
+      if (sig.ret == NULL) {
+        result = sema_prim(s, LANG_TYPE_VOID);
+      } else {
+        result = sema_subst_type(s, sig.ret, fn_item, targs, n_targs, 0);
+        if (result == NULL) {
+          return NULL;
+        }
+      }
+      break;
+    }
+    case LANG_EXPR_INDEX: {
+      LangType *bt = check_expr(s, e->as.index.base, NULL);
+      if (bt == NULL) {
+        return NULL;
+      }
+      LangType *it = check_expr(s, e->as.index.index, NULL);
+      if (it == NULL) {
+        return NULL;
+      }
+      if (!lang_type_is_integer(it)) {
+        char ib[128];
+        lang_type_format(it, ib, sizeof(ib));
+        sema_error(s, e->as.index.index->span, "E0200",
+                   "index must be an integer type, found '%s'", ib);
+        return NULL;
+      }
+      if (bt->kind == LANG_TYPE_ARRAY) {
+        result = bt->elem;
+      } else if (bt->kind == LANG_TYPE_STR) {
+        result = sema_prim(s, LANG_TYPE_U8);
+      } else {
+        char bb[128];
+        lang_type_format(bt, bb, sizeof(bb));
+        sema_error(s, e->span, "E0200", "cannot index value of type '%s'", bb);
+        return NULL;
+      }
+      break;
+    }
+    case LANG_EXPR_FIELD: {
+      LangType *bt = check_expr(s, e->as.field.base, NULL);
+      if (bt == NULL) {
+        return NULL;
+      }
+      if (bt->kind != LANG_TYPE_NAMED || bt->path.count != 1 ||
+          bt->path.parts == NULL) {
+        char bb[128];
+        lang_type_format(bt, bb, sizeof(bb));
+        sema_error(s, e->span, "E0200",
+                   "field access on non-struct type '%s'", bb);
+        return NULL;
+      }
+      SemaSymbol *sym = find_type_symbol(s, bt->path.parts[0]);
+      if (sym == NULL) {
+        sema_error(s, e->span, "E0100", "undefined type '%s'",
+                   bt->path.parts[0]);
+        return NULL;
+      }
+      if (sym->kind != SYM_STRUCT) {
+        char bb[128];
+        lang_type_format(bt, bb, sizeof(bb));
+        sema_error(s, e->span, "E0200",
+                   "field access on non-struct type '%s'", bb);
+        return NULL;
+      }
+      LangItem *sitem = sym->item;
+      LangType *field_type = NULL;
+      for (size_t i = 0; i < sitem->as.struct_decl.n_fields; i++) {
+        if (strcmp(sitem->as.struct_decl.fields[i].name,
+                   e->as.field.field) == 0) {
+          field_type = sitem->as.struct_decl.fields[i].type;
+          break;
+        }
+      }
+      if (field_type == NULL) {
+        sema_error(s, e->span, "E0100",
+                   "struct '%s' has no field '%s'", sym->name,
+                   e->as.field.field);
+        return NULL;
+      }
+      result = sema_subst_type(s, field_type, sitem, bt->generic_args,
+                               bt->n_generic_args, 0);
+      if (result == NULL) {
+        return NULL;
+      }
+      break;
+    }
+    case LANG_EXPR_ARRAY: {
+      LangType *exp_elem = NULL;
+      int64_t exp_len = -1;
+      if (expected != NULL && expected->kind == LANG_TYPE_ARRAY) {
+        exp_elem = expected->elem;
+        exp_len = expected->array_len;
+      }
+      LangType *elem_type = exp_elem;
+      if (e->as.array.count == 0) {
+        if (expected != NULL && expected->kind == LANG_TYPE_ARRAY &&
+            exp_len <= 0) {
+          result = expected;
+          break;
+        }
+        sema_error(s, e->span, "E0200",
+                   "cannot infer element type of empty array literal");
+        return NULL;
+      }
+      for (size_t i = 0; i < e->as.array.count; i++) {
+        LangType *et = check_expr(s, e->as.array.elems[i], elem_type);
+        if (et == NULL) {
+          return NULL;
+        }
+        if (elem_type == NULL) {
+          elem_type = et;
+        } else if (!sema_check_expected(s, elem_type, et,
+                                        e->as.array.elems[i]->span,
+                                        "array element type mismatch")) {
+          return NULL;
+        }
+      }
+      if (exp_len >= 0 &&
+          (uint64_t)exp_len != (uint64_t)e->as.array.count) {
+        sema_error(s, e->span, "E0200",
+                   "array literal has %zu element(s), expected %lld",
+                   e->as.array.count, (long long)exp_len);
+        return NULL;
+      }
+      LangType *arr = (LangType *)sema_alloc(s, sizeof(LangType));
+      if (arr == NULL) {
+        return NULL;
+      }
+      arr->kind = LANG_TYPE_ARRAY;
+      arr->span = e->span;
+      arr->elem = elem_type;
+      arr->array_len = (int64_t)e->as.array.count;
+      result = arr;
+      break;
+    }
+    case LANG_EXPR_BLOCK: {
+      if (!check_block(s, e->as.block.block, 1)) {
+        return NULL;
+      }
+      result = sema_prim(s, LANG_TYPE_VOID);
+      break;
+    }
+  }
+  if (result == NULL) {
+    return NULL;
+  }
+  e->type = result;
+  return result;
+}
+
+static int check_local_stmt(Sema *s, LangStmt *st) {
+  LangType *declared = sema_resolve_type(s, st->as.local.type);
+  if (declared == NULL) {
+    return 0;
+  }
+  st->as.local.type = declared;
+  if (st->as.local.init == NULL) {
+    sema_error(s, st->span, "E0001",
+               "local declaration of '%s' requires an initializer",
+               st->as.local.name);
+    return 0;
+  }
+  LangType *it = check_expr(s, st->as.local.init, declared);
+  if (it == NULL) {
+    return 0;
+  }
+  if (!sema_check_expected(s, declared, it, st->as.local.init->span,
+                           "initializer type mismatch")) {
+    return 0;
+  }
+  return sema_push_symbol(s, st->as.local.name, SYM_VAR,
+                          st->as.local.name_span, NULL, declared);
+}
+
+static int check_pattern(Sema *s, const LangPattern *pat, LangType *scrut) {
+  switch (pat->kind) {
+    case LANG_PAT_WILD:
+      return 1;
+    case LANG_PAT_IDENT:
+      return sema_push_symbol(s, pat->name, SYM_VAR, pat->span, NULL, scrut);
+    case LANG_PAT_PATH: {
+      if (pat->path.count != 2) {
+        char pbuf[160];
+        format_path_lang(&pat->path, pbuf, sizeof(pbuf));
+        sema_error(s, pat->span, "E0100", "undefined name '%s'", pbuf);
+        return 0;
+      }
+      SemaSymbol *sym = find_type_symbol(s, pat->path.parts[0]);
+      if (sym == NULL || sym->kind != SYM_ENUM) {
+        char pbuf[160];
+        format_path_lang(&pat->path, pbuf, sizeof(pbuf));
+        sema_error(s, pat->span, "E0100", "undefined name '%s'", pbuf);
+        return 0;
+      }
+      LangItem *eitem = sym->item;
+      int found = 0;
+      for (size_t i = 0; i < eitem->as.enum_decl.n_variants; i++) {
+        if (strcmp(eitem->as.enum_decl.variants[i].name,
+                   pat->path.parts[1]) == 0) {
+          found = 1;
+          break;
+        }
+      }
+      if (!found) {
+        sema_error(s, pat->span, "E0100",
+                   "enum '%s' has no variant '%s'", sym->name,
+                   pat->path.parts[1]);
+        return 0;
+      }
+      LangType *etype = sema_make_named(s, sym->name, pat->span);
+      if (etype == NULL) {
+        return 0;
+      }
+      return sema_check_expected(s, scrut, etype, pat->span,
+                                 "match pattern type mismatch");
+    }
+    case LANG_PAT_INT: {
+      if (lang_type_is_integer(scrut)) {
+        return 1;
+      }
+      LangType *pt = sema_prim(s, suffix_type_kind(pat->int_suffix));
+      return sema_check_expected(s, scrut, pt, pat->span,
+                                 "match pattern type mismatch");
+    }
+    case LANG_PAT_BOOL: {
+      LangType *bt = sema_prim(s, LANG_TYPE_BOOL);
+      return sema_check_expected(s, scrut, bt, pat->span,
+                                 "match pattern type mismatch");
+    }
+    case LANG_PAT_STRING: {
+      LangType *st = sema_prim(s, LANG_TYPE_STR);
+      return sema_check_expected(s, scrut, st, pat->span,
+                                 "match pattern type mismatch");
+    }
+  }
+  return 1;
+}
+
+static int check_stmt(Sema *s, LangStmt *st) {
+  if (s->failed || st == NULL) {
+    return 0;
+  }
+  switch (st->kind) {
+    case LANG_STMT_LOCAL:
+      return check_local_stmt(s, st);
+    case LANG_STMT_EXPR: {
+      LangType *t = check_expr(s, st->as.expr_stmt.expr, NULL);
+      return t != NULL;
+    }
+    case LANG_STMT_IF: {
+      LangType *ct = check_expr(s, st->as.if_stmt.cond,
+                                sema_prim(s, LANG_TYPE_BOOL));
+      if (ct == NULL) {
+        return 0;
+      }
+      if (ct->kind != LANG_TYPE_BOOL) {
+        char cb[128];
+        lang_type_format(ct, cb, sizeof(cb));
+        sema_error(s, st->as.if_stmt.cond->span, "E0200",
+                   "if condition must be 'bool', found '%s'", cb);
+        return 0;
+      }
+      if (!check_block(s, st->as.if_stmt.then_block, 1)) {
+        return 0;
+      }
+      if (st->as.if_stmt.else_if != NULL) {
+        if (!check_stmt(s, st->as.if_stmt.else_if)) {
+          return 0;
+        }
+      }
+      if (st->as.if_stmt.else_block != NULL) {
+        if (!check_block(s, st->as.if_stmt.else_block, 1)) {
+          return 0;
+        }
+      }
+      return 1;
+    }
+    case LANG_STMT_WHILE: {
+      LangType *ct = check_expr(s, st->as.while_stmt.cond,
+                                sema_prim(s, LANG_TYPE_BOOL));
+      if (ct == NULL) {
+        return 0;
+      }
+      if (ct->kind != LANG_TYPE_BOOL) {
+        char cb[128];
+        lang_type_format(ct, cb, sizeof(cb));
+        sema_error(s, st->as.while_stmt.cond->span, "E0200",
+                   "while condition must be 'bool', found '%s'", cb);
+        return 0;
+      }
+      s->loop_depth++;
+      int ok = check_block(s, st->as.while_stmt.body, 1);
+      s->loop_depth--;
+      return ok;
+    }
+    case LANG_STMT_LOOP: {
+      s->loop_depth++;
+      int ok = check_block(s, st->as.loop_stmt.body, 1);
+      s->loop_depth--;
+      return ok;
+    }
+    case LANG_STMT_FOR: {
+      LangType *it = check_expr(s, st->as.for_stmt.iter, NULL);
+      if (it == NULL) {
+        return 0;
+      }
+      LangType *elem = NULL;
+      if (it->kind == LANG_TYPE_ARRAY) {
+        elem = it->elem;
+      } else if (it->kind == LANG_TYPE_STR) {
+        elem = sema_prim(s, LANG_TYPE_U8);
+      } else {
+        char ib[128];
+        lang_type_format(it, ib, sizeof(ib));
+        sema_error(s, st->as.for_stmt.iter->span, "E0200",
+                   "for loop expects an array or 'str', found '%s'", ib);
+        return 0;
+      }
+      sema_enter_scope(s);
+      if (!sema_push_symbol(s, st->as.for_stmt.var, SYM_VAR,
+                            st->as.for_stmt.var_span, NULL, elem)) {
+        sema_leave_scope(s);
+        return 0;
+      }
+      s->loop_depth++;
+      int ok = check_block(s, st->as.for_stmt.body, 0);
+      s->loop_depth--;
+      sema_leave_scope(s);
+      return ok;
+    }
+    case LANG_STMT_RETURN: {
+      LangExpr *val = st->as.return_stmt.value;
+      LangType *ret = s->cur_return != NULL
+                          ? s->cur_return
+                          : sema_prim(s, LANG_TYPE_VOID);
+      if (val == NULL) {
+        if (ret->kind != LANG_TYPE_VOID) {
+          char rb[128];
+          lang_type_format(ret, rb, sizeof(rb));
+          sema_error(s, st->span, "E0200",
+                     "return with no value in function returning '%s'", rb);
+          return 0;
+        }
+        return 1;
+      }
+      if (ret->kind == LANG_TYPE_VOID) {
+        LangType *vt = check_expr(s, val, NULL);
+        if (vt == NULL) {
+          return 0;
+        }
+        char vb[128];
+        lang_type_format(vt, vb, sizeof(vb));
+        sema_error(s, val->span, "E0200",
+                   "cannot return value of type '%s' from a void function",
+                   vb);
+        return 0;
+      }
+      LangType *vt = check_expr(s, val, ret);
+      if (vt == NULL) {
+        return 0;
+      }
+      return sema_check_expected(s, ret, vt, val->span,
+                                 "return type mismatch");
+    }
+    case LANG_STMT_BREAK:
+    case LANG_STMT_CONTINUE: {
+      if (s->loop_depth == 0) {
+        sema_error(s, st->span, "E0001", "%s outside of loop",
+                   st->kind == LANG_STMT_BREAK ? "break" : "continue");
+        return 0;
+      }
+      return 1;
+    }
+    case LANG_STMT_DEFER:
+      return check_block(s, st->as.defer_stmt.body, 1);
+    case LANG_STMT_MATCH: {
+      LangType *scrut = check_expr(s, st->as.match_stmt.scrutinee, NULL);
+      if (scrut == NULL) {
+        return 0;
+      }
+      for (size_t i = 0; i < st->as.match_stmt.n_arms; i++) {
+        LangMatchArm *arm = &st->as.match_stmt.arms[i];
+        sema_enter_scope(s);
+        int ok = check_pattern(s, &arm->pattern, scrut);
+        if (ok && arm->guard != NULL) {
+          LangType *gt = check_expr(s, arm->guard,
+                                    sema_prim(s, LANG_TYPE_BOOL));
+          if (gt == NULL) {
+            ok = 0;
+          } else if (gt->kind != LANG_TYPE_BOOL) {
+            char gb[128];
+            lang_type_format(gt, gb, sizeof(gb));
+            sema_error(s, arm->guard->span, "E0200",
+                       "match guard must be 'bool', found '%s'", gb);
+            ok = 0;
+          }
+        }
+        if (ok && arm->block != NULL) {
+          ok = check_block(s, arm->block, 0);
+        }
+        if (ok && arm->expr != NULL) {
+          ok = check_expr(s, arm->expr, NULL) != NULL;
+        }
+        sema_leave_scope(s);
+        if (!ok) {
+          return 0;
+        }
+      }
+      return 1;
+    }
+  }
+  return 1;
+}
+
+static int check_block(Sema *s, LangBlock *blk, int enter_new_scope) {
+  if (s->failed || blk == NULL) {
+    return 0;
+  }
+  if (enter_new_scope) {
+    sema_enter_scope(s);
+  }
+  int ok = 1;
+  for (size_t i = 0; i < blk->count; i++) {
+    if (!check_stmt(s, blk->stmts[i])) {
+      ok = 0;
+      break;
+    }
+  }
+  if (enter_new_scope) {
+    sema_leave_scope(s);
+  }
+  return ok;
+}
+
+static int resolve_generic_scope(Sema *s, LangItem *it) {
+  for (size_t i = 0; i < it->n_generics; i++) {
+    if (!sema_push_symbol(s, it->generics[i].name, SYM_GENERIC_PARAM,
+                          it->generics[i].span, NULL, NULL)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int resolve_fn_signature(Sema *s, LangItem *it) {
+  sema_enter_scope(s);
+  if (!resolve_generic_scope(s, it)) {
+    sema_leave_scope(s);
+    return 0;
+  }
+  LangParam *params = NULL;
+  size_t n_params = 0;
+  LangType **ret_ptr = NULL;
+  if (it->kind == LANG_ITEM_FN) {
+    params = it->as.fn.params;
+    n_params = it->as.fn.n_params;
+    ret_ptr = &it->as.fn.return_type;
+  } else if (it->kind == LANG_ITEM_EXTERN) {
+    params = it->as.extern_decl.params;
+    n_params = it->as.extern_decl.n_params;
+    ret_ptr = &it->as.extern_decl.return_type;
+  } else {
+    sema_leave_scope(s);
+    return 1;
+  }
+  for (size_t i = 0; i < n_params; i++) {
+    for (size_t j = 0; j < i; j++) {
+      if (strcmp(params[i].name, params[j].name) == 0) {
+        sema_error(s, params[i].span, "E0100",
+                   "duplicate parameter '%s'", params[i].name);
+        sema_leave_scope(s);
+        return 0;
+      }
+    }
+    LangType *pt = sema_resolve_type(s, params[i].type);
+    if (pt == NULL) {
+      sema_leave_scope(s);
+      return 0;
+    }
+    params[i].type = pt;
+  }
+  if (*ret_ptr != NULL) {
+    LangType *rt = sema_resolve_type(s, *ret_ptr);
+    if (rt == NULL) {
+      sema_leave_scope(s);
+      return 0;
+    }
+    *ret_ptr = rt;
+  }
+  sema_leave_scope(s);
+  return 1;
+}
+
+static int resolve_struct_signature(Sema *s, LangItem *it) {
+  sema_enter_scope(s);
+  if (!resolve_generic_scope(s, it)) {
+    sema_leave_scope(s);
+    return 0;
+  }
+  for (size_t i = 0; i < it->as.struct_decl.n_fields; i++) {
+    LangType *ft = sema_resolve_type(s, it->as.struct_decl.fields[i].type);
+    if (ft == NULL) {
+      sema_leave_scope(s);
+      return 0;
+    }
+    it->as.struct_decl.fields[i].type = ft;
+  }
+  sema_leave_scope(s);
+  return 1;
+}
+
+static int resolve_enum_signature(Sema *s, LangItem *it) {
+  sema_enter_scope(s);
+  if (!resolve_generic_scope(s, it)) {
+    sema_leave_scope(s);
+    return 0;
+  }
+  for (size_t i = 0; i < it->as.enum_decl.n_variants; i++) {
+    LangVariant *var = &it->as.enum_decl.variants[i];
+    for (size_t j = 0; j < var->n_payload; j++) {
+      LangType *pt = sema_resolve_type(s, var->payload[j]);
+      if (pt == NULL) {
+        sema_leave_scope(s);
+        return 0;
+      }
+      var->payload[j] = pt;
+    }
+  }
+  sema_leave_scope(s);
+  return 1;
+}
+
+static int check_fn_body(Sema *s, LangItem *it, LangParam *params,
+                         size_t n_params, LangBlock *body, LangType *ret) {
+  s->cur_fn = it;
+  s->cur_return = ret != NULL ? ret : sema_prim(s, LANG_TYPE_VOID);
+  sema_enter_scope(s);
+  int ok = resolve_generic_scope(s, it);
+  for (size_t i = 0; ok && i < n_params; i++) {
+    ok = sema_push_symbol(s, params[i].name, SYM_VAR, params[i].span, NULL,
+                          params[i].type);
+  }
+  if (ok) {
+    ok = check_block(s, body, 0);
+  }
+  sema_leave_scope(s);
+  s->cur_fn = NULL;
+  s->cur_return = NULL;
+  return ok;
+}
+
+int lang_check_module(LangModule *module, LangDiag *diag) {
+  if (module == NULL) {
+    return 0;
+  }
+  LangDiag local_diag;
+  LangDiag *d = diag != NULL ? diag : &local_diag;
+  lang_diag_init(d);
+  Sema s;
+  memset(&s, 0, sizeof(s));
+  s.mod = module;
+  s.diag = d;
+  s.arena = &module->arena;
+  for (int i = 0; i < (int)LANG_TYPE_NAMED; i++) {
+    s.prims[i] = NULL;
+  }
+
+  /* Pass 1: register top-level names (forward references allowed). */
+  for (size_t i = 0; i < module->n_items; i++) {
+    LangItem *it = module->items[i];
+    const char *nm = it->name != NULL ? it->name : "";
+    SemaSymKind kind;
+    switch (it->kind) {
+      case LANG_ITEM_FN:
+      case LANG_ITEM_EXTERN:
+        kind = SYM_FN;
+        break;
+      case LANG_ITEM_STRUCT:
+        kind = SYM_STRUCT;
+        break;
+      case LANG_ITEM_ENUM:
+        kind = SYM_ENUM;
+        break;
+      case LANG_ITEM_TYPE:
+        kind = SYM_TYPE_ALIAS;
+        break;
+      case LANG_ITEM_CONST:
+        kind = SYM_CONST;
+        break;
+      case LANG_ITEM_GLOBAL:
+        kind = SYM_GLOBAL;
+        break;
+      default:
+        continue;
+    }
+    if (it->name == NULL) {
+      continue;
+    }
+    if (!sema_push_symbol(&s, nm, kind, it->name_span, it, NULL)) {
+      break;
+    }
+  }
+  if (!s.failed) {
+    /* Duplicate fields and enum variants. */
+    for (size_t i = 0; i < module->n_items && !s.failed; i++) {
+      LangItem *it = module->items[i];
+      if (it->kind == LANG_ITEM_STRUCT) {
+        for (size_t f = 0; f < it->as.struct_decl.n_fields && !s.failed;
+             f++) {
+          for (size_t g = 0; g < f; g++) {
+            if (strcmp(it->as.struct_decl.fields[f].name,
+                       it->as.struct_decl.fields[g].name) == 0) {
+              sema_error(&s, it->as.struct_decl.fields[f].span, "E0100",
+                         "duplicate field '%s' in struct '%s'",
+                         it->as.struct_decl.fields[f].name, it->name);
+              break;
+            }
+          }
+        }
+      } else if (it->kind == LANG_ITEM_ENUM) {
+        for (size_t v = 0; v < it->as.enum_decl.n_variants && !s.failed;
+             v++) {
+          for (size_t w = 0; w < v; w++) {
+            if (strcmp(it->as.enum_decl.variants[v].name,
+                       it->as.enum_decl.variants[w].name) == 0) {
+              sema_error(&s, it->as.enum_decl.variants[v].span, "E0100",
+                         "duplicate variant '%s' in enum '%s'",
+                         it->as.enum_decl.variants[v].name, it->name);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* Pass 2: resolve declaration signatures and aliases. */
+  for (size_t i = 0; i < module->n_items && !s.failed; i++) {
+    LangItem *it = module->items[i];
+    switch (it->kind) {
+      case LANG_ITEM_FN:
+      case LANG_ITEM_EXTERN:
+        (void)resolve_fn_signature(&s, it);
+        break;
+      case LANG_ITEM_STRUCT:
+        (void)resolve_struct_signature(&s, it);
+        break;
+      case LANG_ITEM_ENUM:
+        (void)resolve_enum_signature(&s, it);
+        break;
+      case LANG_ITEM_TYPE: {
+        SemaSymbol *sym = find_type_symbol(&s, it->name);
+        if (sym != NULL && sym->kind == SYM_TYPE_ALIAS) {
+          (void)sema_resolve_alias_symbol(&s, sym);
+        }
+        break;
+      }
+      case LANG_ITEM_CONST:
+      case LANG_ITEM_GLOBAL: {
+        LangType *ty = sema_resolve_type(&s, it->as.const_decl.type);
+        if (ty == NULL) {
+          break;
+        }
+        it->as.const_decl.type = ty;
+        SemaSymbol *sym = find_value_symbol(&s, it->name);
+        if (sym != NULL) {
+          sym->type = ty;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  /* Pass 3: check initializers and bodies. */
+  for (size_t i = 0; i < module->n_items && !s.failed; i++) {
+    LangItem *it = module->items[i];
+    switch (it->kind) {
+      case LANG_ITEM_FN: {
+        if (it->as.fn.body != NULL) {
+          (void)check_fn_body(&s, it, it->as.fn.params, it->as.fn.n_params,
+                              it->as.fn.body, it->as.fn.return_type);
+        }
+        break;
+      }
+      case LANG_ITEM_CONST:
+      case LANG_ITEM_GLOBAL: {
+        SemaSymbol *sym = find_value_symbol(&s, it->name);
+        LangType *ty = sym != NULL ? sym->type : NULL;
+        LangType *vt = check_expr(&s, it->as.const_decl.init, ty);
+        if (vt != NULL && ty != NULL) {
+          (void)sema_check_expected(&s, ty, vt,
+                                    it->as.const_decl.init->span,
+                                    "initializer type mismatch");
+        }
+        break;
+      }
+      case LANG_ITEM_TEST: {
+        if (it->as.test_decl.body != NULL) {
+          s.cur_fn = it;
+          s.cur_return = sema_prim(&s, LANG_TYPE_VOID);
+          sema_enter_scope(&s);
+          int ok = 1;
+          for (size_t p = 0; p < it->as.test_decl.n_params && ok; p++) {
+            LangType *pt = sema_resolve_type(
+                &s, it->as.test_decl.params[p].type);
+            if (pt == NULL) {
+              ok = 0;
+              break;
+            }
+            it->as.test_decl.params[p].type = pt;
+            ok = sema_push_symbol(&s, it->as.test_decl.params[p].name,
+                                  SYM_VAR, it->as.test_decl.params[p].span,
+                                  NULL, pt);
+          }
+          if (ok) {
+            ok = check_block(&s, it->as.test_decl.body, 0);
+          }
+          sema_leave_scope(&s);
+          s.cur_fn = NULL;
+          s.cur_return = NULL;
+          (void)ok;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  int failed = s.failed;
+  free(s.syms);
+  return failed ? 1 : 0;
+}

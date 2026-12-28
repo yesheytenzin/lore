@@ -1,0 +1,12 @@
+fn impossible(x: i32) -> i32
+  requires 1 == 2
+  ensures result == result
+{
+  return x;
+}
+
+fn zero() -> i32
+  ensures result > 0
+{
+  return 0;
+}

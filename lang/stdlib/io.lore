@@ -1,0 +1,97 @@
+// Lang standard library: thin wrappers over the VM print/stdout builtins.
+//
+// The frontend does not pre-register VM builtins in the type checker, so this
+// module declares them as `extern "lang"` declarations (which typecheck and
+// resolve to the VM builtins at run time) and exposes documented wrappers.
+
+extern "lang" fn print_str(s: str);
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_u32(x: u32);
+extern "lang" fn print_u64(x: u64);
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_nl();
+extern "lang" fn eprint_str(s: str);
+extern "lang" fn eprint_nl();
+
+/// Write `s` to stdout without a newline.
+pub fn io_print_str(s: str) {
+  print_str(s);
+}
+
+/// Write `s` to stdout followed by a newline.
+pub fn io_print_line(s: str) {
+  print_str(s);
+  print_nl();
+}
+
+/// Write an `i32` to stdout.
+pub fn io_print_i32(x: i32) {
+  print_i32(x);
+}
+
+/// Write an `i32` followed by a newline.
+pub fn io_print_i32_line(x: i32) {
+  print_i32(x);
+  print_nl();
+}
+
+/// Write an `i64` to stdout.
+pub fn io_print_i64(x: i64) {
+  print_i64(x);
+}
+
+/// Write an `i64` followed by a newline.
+pub fn io_print_i64_line(x: i64) {
+  print_i64(x);
+  print_nl();
+}
+
+/// Write a `u32` to stdout.
+pub fn io_print_u32(x: u32) {
+  print_u32(x);
+}
+
+/// Write a `u32` followed by a newline.
+pub fn io_print_u32_line(x: u32) {
+  print_u32(x);
+  print_nl();
+}
+
+/// Write a `u64` to stdout.
+pub fn io_print_u64(x: u64) {
+  print_u64(x);
+}
+
+/// Write a `u64` followed by a newline.
+pub fn io_print_u64_line(x: u64) {
+  print_u64(x);
+  print_nl();
+}
+
+/// Write a `bool` (`true`/`false`) to stdout.
+pub fn io_print_bool(b: bool) {
+  print_bool(b);
+}
+
+/// Write a `bool` followed by a newline.
+pub fn io_print_bool_line(b: bool) {
+  print_bool(b);
+  print_nl();
+}
+
+/// Write a newline to stdout.
+pub fn io_print_nl() {
+  print_nl();
+}
+
+/// Write `s` to stderr without a newline.
+pub fn io_eprint_str(s: str) {
+  eprint_str(s);
+}
+
+/// Write `s` to stderr followed by a newline.
+pub fn io_eprint_line(s: str) {
+  eprint_str(s);
+  eprint_nl();
+}

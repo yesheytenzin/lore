@@ -1,0 +1,1261 @@
+#include "lexer.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct Lexer {
+  const char *src;
+  size_t len;
+  size_t pos;
+  uint32_t line;
+  uint32_t column;
+  const char *path;
+  LangDiag *diag;
+  LangToken *tokens;
+  size_t count;
+  size_t cap;
+} Lexer;
+
+typedef struct KeywordEntry {
+  const char *name;
+  LangTokenKind kind;
+} KeywordEntry;
+
+static const KeywordEntry kKeywords[] = {
+    {"fn", LANG_TOK_KW_FN},
+    {"struct", LANG_TOK_KW_STRUCT},
+    {"enum", LANG_TOK_KW_ENUM},
+    {"trait", LANG_TOK_KW_TRAIT},
+    {"impl", LANG_TOK_KW_IMPL},
+    {"type", LANG_TOK_KW_TYPE},
+    {"const", LANG_TOK_KW_CONST},
+    {"global", LANG_TOK_KW_GLOBAL},
+    {"import", LANG_TOK_KW_IMPORT},
+    {"pub", LANG_TOK_KW_PUB},
+    {"use", LANG_TOK_KW_USE},
+    {"return", LANG_TOK_KW_RETURN},
+    {"if", LANG_TOK_KW_IF},
+    {"else", LANG_TOK_KW_ELSE},
+    {"match", LANG_TOK_KW_MATCH},
+    {"while", LANG_TOK_KW_WHILE},
+    {"for", LANG_TOK_KW_FOR},
+    {"loop", LANG_TOK_KW_LOOP},
+    {"break", LANG_TOK_KW_BREAK},
+    {"continue", LANG_TOK_KW_CONTINUE},
+    {"defer", LANG_TOK_KW_DEFER},
+    {"errdefer", LANG_TOK_KW_ERRDEFER},
+    {"drop", LANG_TOK_KW_DROP},
+    {"unchecked", LANG_TOK_KW_UNCHECKED},
+    {"needs", LANG_TOK_KW_NEEDS},
+    {"provide", LANG_TOK_KW_PROVIDE},
+    {"test", LANG_TOK_KW_TEST},
+    {"true", LANG_TOK_KW_TRUE},
+    {"false", LANG_TOK_KW_FALSE},
+    {"void", LANG_TOK_KW_VOID},
+    {"bool", LANG_TOK_KW_BOOL},
+    {"i8", LANG_TOK_KW_I8},
+    {"i16", LANG_TOK_KW_I16},
+    {"i32", LANG_TOK_KW_I32},
+    {"i64", LANG_TOK_KW_I64},
+    {"u8", LANG_TOK_KW_U8},
+    {"u16", LANG_TOK_KW_U16},
+    {"u32", LANG_TOK_KW_U32},
+    {"u64", LANG_TOK_KW_U64},
+    {"isize", LANG_TOK_KW_ISIZE},
+    {"usize", LANG_TOK_KW_USIZE},
+    {"f32", LANG_TOK_KW_F32},
+    {"f64", LANG_TOK_KW_F64},
+    {"str", LANG_TOK_KW_STR},
+    {"view", LANG_TOK_KW_VIEW},
+    {"mut", LANG_TOK_KW_MUT},
+    {"move", LANG_TOK_KW_MOVE},
+    {"linear", LANG_TOK_KW_LINEAR},
+    {"copy", LANG_TOK_KW_COPY},
+    {"as", LANG_TOK_KW_AS},
+    {"where", LANG_TOK_KW_WHERE},
+};
+
+static int is_digit(unsigned char c) { return c >= '0' && c <= '9'; }
+
+static int is_hex_digit(unsigned char c) {
+  return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static int is_ident_start(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int is_ident_cont(unsigned char c) {
+  return is_ident_start(c) || is_digit(c);
+}
+
+static uint64_t hex_value(unsigned char c) {
+  if (c >= '0' && c <= '9') {
+    return (uint64_t)(c - '0');
+  }
+  if (c >= 'a' && c <= 'f') {
+    return (uint64_t)(c - 'a') + 10u;
+  }
+  return (uint64_t)(c - 'A') + 10u;
+}
+
+/* Returns 0 (failure) after storing the first diagnostic, matching the
+ * lexer's 1 = success / 0 = failure convention. */
+static int lex_diag_set(Lexer *lx, const char *code, LangSpan span,
+                        const char *msg) {
+  (void)lang_diag_set(lx->diag, code, lx->path, span, "%s", msg);
+  return 0;
+}
+
+static LangSpan span_from(Lexer *lx, size_t start_pos, uint32_t start_line,
+                          uint32_t start_col) {
+  LangSpan span;
+  span.line = start_line;
+  span.column = start_col;
+  span.offset = (uint32_t)start_pos;
+  span.end_line = lx->line;
+  span.end_column = lx->column;
+  span.length = (uint32_t)(lx->pos - start_pos);
+  if (span.length == 0) {
+    span.end_line = start_line;
+    span.end_column = start_col + 1u;
+  }
+  return span;
+}
+
+/* Consume one UTF-8 scalar or one normalized line break. Source is already
+ * validated UTF-8, so a leading byte determines the scalar width. */
+static void lex_advance(Lexer *lx) {
+  if (lx->pos >= lx->len) {
+    return;
+  }
+  unsigned char c = (unsigned char)lx->src[lx->pos];
+  if (c == '\r') {
+    lx->pos++;
+    if (lx->pos < lx->len && lx->src[lx->pos] == '\n') {
+      lx->pos++;
+    }
+    lx->line++;
+    lx->column = 1;
+    return;
+  }
+  if (c == '\n') {
+    lx->pos++;
+    lx->line++;
+    lx->column = 1;
+    return;
+  }
+  size_t width = 1;
+  if ((c & 0xE0u) == 0xC0u) {
+    width = 2;
+  } else if ((c & 0xF0u) == 0xE0u) {
+    width = 3;
+  } else if ((c & 0xF8u) == 0xF0u) {
+    width = 4;
+  }
+  if (lx->pos + width > lx->len) {
+    width = lx->len - lx->pos;
+  }
+  lx->pos += width;
+  lx->column++;
+}
+
+static int ascii_utf8_diag(Lexer *lx, size_t off, uint32_t line,
+                           uint32_t col, const char *msg) {
+  LangSpan span;
+  span.line = line;
+  span.column = col;
+  span.end_line = line;
+  span.end_column = col + 1u;
+  span.offset = (uint32_t)off;
+  span.length = 1;
+  return lex_diag_set(lx, "E0001", span, msg);
+}
+
+/* Validate UTF-8, reject NUL, and reject oversized input. Tracks line/column
+ * so the diagnostic points at the first invalid byte. */
+static int validate_source(Lexer *lx) {
+  size_t i = 0;
+  uint32_t line = 1;
+  uint32_t col = 1;
+  if (lx->len >= 3 && (unsigned char)lx->src[0] == 0xEFu &&
+      (unsigned char)lx->src[1] == 0xBBu &&
+      (unsigned char)lx->src[2] == 0xBFu) {
+    i = 3;
+  }
+  while (i < lx->len) {
+    unsigned char c = (unsigned char)lx->src[i];
+    if (c == 0) {
+      return ascii_utf8_diag(lx, i, line, col, "NUL byte in source");
+    }
+    if (c < 0x80u) {
+      if (c == '\r') {
+        i++;
+        if (i < lx->len && lx->src[i] == '\n') {
+          i++;
+        }
+        line++;
+        col = 1;
+      } else if (c == '\n') {
+        i++;
+        line++;
+        col = 1;
+      } else {
+        i++;
+        col++;
+      }
+      continue;
+    }
+    size_t need = 0;
+    unsigned char lo = 0x80u;
+    unsigned char hi = 0xBFu;
+    if (c >= 0xC2u && c <= 0xDFu) {
+      need = 2;
+    } else if (c == 0xE0u) {
+      need = 3;
+      lo = 0xA0u;
+    } else if ((c >= 0xE1u && c <= 0xECu) || (c >= 0xEEu && c <= 0xEFu)) {
+      need = 3;
+    } else if (c == 0xEDu) {
+      need = 3;
+      hi = 0x9Fu;
+    } else if (c == 0xF0u) {
+      need = 4;
+      lo = 0x90u;
+    } else if (c >= 0xF1u && c <= 0xF3u) {
+      need = 4;
+    } else if (c == 0xF4u) {
+      need = 4;
+      hi = 0x8Fu;
+    } else {
+      return ascii_utf8_diag(lx, i, line, col, "invalid UTF-8 sequence");
+    }
+    if (i + need > lx->len) {
+      return ascii_utf8_diag(lx, i, line, col, "truncated UTF-8 sequence");
+    }
+    unsigned char c1 = (unsigned char)lx->src[i + 1];
+    if (c1 < lo || c1 > hi) {
+      return ascii_utf8_diag(lx, i, line, col, "invalid UTF-8 sequence");
+    }
+    for (size_t k = 2; k < need; k++) {
+      unsigned char ck = (unsigned char)lx->src[i + k];
+      if (ck < 0x80u || ck > 0xBFu) {
+        return ascii_utf8_diag(lx, i, line, col, "invalid UTF-8 sequence");
+      }
+    }
+    i += need;
+    col++;
+  }
+  return 1;
+}
+
+static int push_token(Lexer *lx, LangToken tok) {
+  if (lx->count == lx->cap) {
+    size_t new_cap = lx->cap == 0 ? 64 : lx->cap * 2;
+    if (new_cap < lx->cap) {
+      LangSpan sp = span_from(lx, lx->pos, lx->line, lx->column);
+      return lex_diag_set(lx, "E0001", sp, "out of memory");
+    }
+    LangToken *grown =
+        (LangToken *)realloc(lx->tokens, new_cap * sizeof(LangToken));
+    if (grown == NULL) {
+      LangSpan sp = span_from(lx, lx->pos, lx->line, lx->column);
+      return lex_diag_set(lx, "E0001", sp, "out of memory");
+    }
+    lx->tokens = grown;
+    lx->cap = new_cap;
+  }
+  lx->tokens[lx->count++] = tok;
+  return 1;
+}
+
+static int skip_trivia(Lexer *lx) {
+  for (;;) {
+    if (lx->pos >= lx->len) {
+      return 1;
+    }
+    unsigned char c = (unsigned char)lx->src[lx->pos];
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      lex_advance(lx);
+      continue;
+    }
+    if (c == '/' && lx->pos + 1 < lx->len) {
+      unsigned char n = (unsigned char)lx->src[lx->pos + 1];
+      if (n == '/') {
+        lex_advance(lx);
+        lex_advance(lx);
+        while (lx->pos < lx->len) {
+          unsigned char d = (unsigned char)lx->src[lx->pos];
+          if (d == '\n' || d == '\r') {
+            break;
+          }
+          lex_advance(lx);
+        }
+        continue;
+      }
+      if (n == '*') {
+        size_t start = lx->pos;
+        uint32_t sl = lx->line;
+        uint32_t sc = lx->column;
+        lex_advance(lx);
+        lex_advance(lx);
+        unsigned depth = 1;
+        while (lx->pos < lx->len && depth > 0) {
+          unsigned char d = (unsigned char)lx->src[lx->pos];
+          if (d == '/' && lx->pos + 1 < lx->len &&
+              lx->src[lx->pos + 1] == '*') {
+            depth++;
+            if (depth > LANG_MAX_NESTING_DEPTH) {
+              LangSpan sp = span_from(lx, start, sl, sc);
+              return lex_diag_set(lx, "E0001", sp,
+                                  "block comment nesting exceeds limit");
+            }
+            lex_advance(lx);
+            lex_advance(lx);
+          } else if (d == '*' && lx->pos + 1 < lx->len &&
+                     lx->src[lx->pos + 1] == '/') {
+            depth--;
+            lex_advance(lx);
+            lex_advance(lx);
+          } else {
+            lex_advance(lx);
+          }
+        }
+        if (depth > 0) {
+          LangSpan sp = span_from(lx, start, sl, sc);
+          return lex_diag_set(lx, "E0001", sp, "unterminated block comment");
+        }
+        continue;
+      }
+    }
+    return 1;
+  }
+}
+
+static LangTokenKind keyword_kind(const char *s, size_t n) {
+  size_t count = sizeof(kKeywords) / sizeof(kKeywords[0]);
+  for (size_t i = 0; i < count; i++) {
+    size_t kl = strlen(kKeywords[i].name);
+    if (kl == n && memcmp(kKeywords[i].name, s, n) == 0) {
+      return kKeywords[i].kind;
+    }
+  }
+  return LANG_TOK_IDENT;
+}
+
+static int suffix_eq(const char *s, size_t n, const char *lit) {
+  size_t m = strlen(lit);
+  return n == m && memcmp(s, lit, n) == 0;
+}
+
+static int match_int_suffix(const char *s, size_t n, LangIntSuffix *out) {
+  if (suffix_eq(s, n, "i8")) {
+    *out = LANG_INT_SUFFIX_I8;
+  } else if (suffix_eq(s, n, "i16")) {
+    *out = LANG_INT_SUFFIX_I16;
+  } else if (suffix_eq(s, n, "i32")) {
+    *out = LANG_INT_SUFFIX_I32;
+  } else if (suffix_eq(s, n, "i64")) {
+    *out = LANG_INT_SUFFIX_I64;
+  } else if (suffix_eq(s, n, "u8")) {
+    *out = LANG_INT_SUFFIX_U8;
+  } else if (suffix_eq(s, n, "u16")) {
+    *out = LANG_INT_SUFFIX_U16;
+  } else if (suffix_eq(s, n, "u32")) {
+    *out = LANG_INT_SUFFIX_U32;
+  } else if (suffix_eq(s, n, "u64")) {
+    *out = LANG_INT_SUFFIX_U64;
+  } else if (suffix_eq(s, n, "isize")) {
+    *out = LANG_INT_SUFFIX_ISIZE;
+  } else if (suffix_eq(s, n, "usize")) {
+    *out = LANG_INT_SUFFIX_USIZE;
+  } else {
+    return 0;
+  }
+  return 1;
+}
+
+static int match_float_suffix(const char *s, size_t n, LangFloatSuffix *out) {
+  if (suffix_eq(s, n, "f32")) {
+    *out = LANG_FLOAT_SUFFIX_F32;
+  } else if (suffix_eq(s, n, "f64")) {
+    *out = LANG_FLOAT_SUFFIX_F64;
+  } else {
+    return 0;
+  }
+  return 1;
+}
+
+static int scan_identifier(Lexer *lx) {
+  size_t start = lx->pos;
+  uint32_t sl = lx->line;
+  uint32_t sc = lx->column;
+  while (lx->pos < lx->len &&
+         is_ident_cont((unsigned char)lx->src[lx->pos])) {
+    lex_advance(lx);
+  }
+  size_t n = lx->pos - start;
+  if (n > LANG_MAX_TOKEN_LENGTH) {
+    LangSpan sp = span_from(lx, start, sl, sc);
+    return lex_diag_set(lx, "E0001", sp, "identifier exceeds maximum length");
+  }
+  LangToken tok;
+  memset(&tok, 0, sizeof(tok));
+  tok.kind = keyword_kind(lx->src + start, n);
+  tok.line = sl;
+  tok.column = sc;
+  tok.end_line = lx->line;
+  tok.end_column = lx->column;
+  tok.offset = (uint32_t)start;
+  tok.length = (uint32_t)n;
+  return push_token(lx, tok);
+}
+
+static int scan_number(Lexer *lx) {
+  size_t start = lx->pos;
+  uint32_t sl = lx->line;
+  uint32_t sc = lx->column;
+  int base = 10;
+  size_t digits_start = lx->pos;
+  if (lx->pos + 1 < lx->len && lx->src[lx->pos] == '0') {
+    char n = lx->src[lx->pos + 1];
+    if (n == 'x' || n == 'X') {
+      base = 16;
+    } else if (n == 'b' || n == 'B') {
+      base = 2;
+    } else if (n == 'o' || n == 'O') {
+      base = 8;
+    }
+    if (base != 10) {
+      lex_advance(lx);
+      lex_advance(lx);
+      digits_start = lx->pos;
+    }
+  }
+  int ndigits = 0;
+  int last_us = 0;
+  while (lx->pos < lx->len) {
+    unsigned char c = (unsigned char)lx->src[lx->pos];
+    int isd;
+    if (base == 16) {
+      isd = is_hex_digit(c);
+    } else if (base == 10) {
+      isd = is_digit(c);
+    } else if (base == 8) {
+      isd = c >= '0' && c <= '7';
+    } else {
+      isd = c == '0' || c == '1';
+    }
+    if (isd) {
+      ndigits++;
+      last_us = 0;
+      lex_advance(lx);
+    } else if (c == '_') {
+      if (ndigits == 0 || last_us) {
+        LangSpan sp = span_from(lx, start, sl, sc);
+        return lex_diag_set(lx, "E0001", sp,
+                            "invalid underscore in integer literal");
+      }
+      last_us = 1;
+      lex_advance(lx);
+    } else {
+      break;
+    }
+  }
+  if (ndigits == 0) {
+    LangSpan sp = span_from(lx, start, sl, sc);
+    return lex_diag_set(lx, "E0001", sp, "invalid integer literal");
+  }
+  if (last_us) {
+    LangSpan sp = span_from(lx, start, sl, sc);
+    return lex_diag_set(lx, "E0001", sp,
+                        "trailing underscore in integer literal");
+  }
+  size_t digits_end = lx->pos;
+
+  if (base == 10) {
+    int is_float = 0;
+    if (lx->pos < lx->len && lx->src[lx->pos] == '.' &&
+        lx->pos + 1 < lx->len &&
+        is_digit((unsigned char)lx->src[lx->pos + 1])) {
+      is_float = 1;
+    } else if (lx->pos < lx->len &&
+               (lx->src[lx->pos] == 'e' || lx->src[lx->pos] == 'E')) {
+      size_t p = lx->pos + 1;
+      if (p < lx->len && (lx->src[p] == '+' || lx->src[p] == '-')) {
+        p++;
+      }
+      if (p < lx->len && is_digit((unsigned char)lx->src[p])) {
+        is_float = 1;
+      }
+    }
+    if (is_float) {
+      if (lx->src[lx->pos] == '.') {
+        lex_advance(lx);
+        int fdig = 0;
+        int flast = 0;
+        while (lx->pos < lx->len) {
+          unsigned char c = (unsigned char)lx->src[lx->pos];
+          if (is_digit(c)) {
+            fdig++;
+            flast = 0;
+            lex_advance(lx);
+          } else if (c == '_') {
+            if (fdig == 0 || flast) {
+              LangSpan sp = span_from(lx, start, sl, sc);
+              return lex_diag_set(lx, "E0001", sp,
+                                  "invalid underscore in float literal");
+            }
+            flast = 1;
+            lex_advance(lx);
+          } else {
+            break;
+          }
+        }
+        if (fdig == 0 || flast) {
+          LangSpan sp = span_from(lx, start, sl, sc);
+          return lex_diag_set(lx, "E0001", sp, "invalid float literal");
+        }
+      }
+      if (lx->pos < lx->len &&
+          (lx->src[lx->pos] == 'e' || lx->src[lx->pos] == 'E')) {
+        lex_advance(lx);
+        if (lx->pos < lx->len &&
+            (lx->src[lx->pos] == '+' || lx->src[lx->pos] == '-')) {
+          lex_advance(lx);
+        }
+        int edig = 0;
+        int elast = 0;
+        while (lx->pos < lx->len) {
+          unsigned char c = (unsigned char)lx->src[lx->pos];
+          if (is_digit(c)) {
+            edig++;
+            elast = 0;
+            lex_advance(lx);
+          } else if (c == '_') {
+            if (edig == 0 || elast) {
+              LangSpan sp = span_from(lx, start, sl, sc);
+              return lex_diag_set(lx, "E0001", sp,
+                                  "invalid underscore in float literal");
+            }
+            elast = 1;
+            lex_advance(lx);
+          } else {
+            break;
+          }
+        }
+        if (edig == 0 || elast) {
+          LangSpan sp = span_from(lx, start, sl, sc);
+          return lex_diag_set(lx, "E0001", sp, "invalid float literal");
+        }
+      }
+      LangFloatSuffix fsuf = LANG_FLOAT_SUFFIX_NONE;
+      if (lx->pos < lx->len) {
+        unsigned char c = (unsigned char)lx->src[lx->pos];
+        if (is_ident_start(c) || is_digit(c)) {
+          size_t sstart = lx->pos;
+          while (lx->pos < lx->len &&
+                 is_ident_cont((unsigned char)lx->src[lx->pos])) {
+            lex_advance(lx);
+          }
+          size_t sn = lx->pos - sstart;
+          if (!match_float_suffix(lx->src + sstart, sn, &fsuf)) {
+            LangSpan sp = span_from(lx, start, sl, sc);
+            return lex_diag_set(lx, "E0001", sp,
+                                "invalid float literal suffix");
+          }
+        }
+      }
+      LangSpan sp = span_from(lx, start, sl, sc);
+      if (sp.length > LANG_MAX_TOKEN_LENGTH) {
+        return lex_diag_set(lx, "E0001", sp,
+                            "literal exceeds maximum length");
+      }
+      LangToken tok;
+      memset(&tok, 0, sizeof(tok));
+      tok.kind = LANG_TOK_FLOAT;
+      tok.line = sl;
+      tok.column = sc;
+      tok.end_line = lx->line;
+      tok.end_column = lx->column;
+      tok.offset = (uint32_t)start;
+      tok.length = sp.length;
+      tok.float_suffix = fsuf;
+      return push_token(lx, tok);
+    }
+  }
+
+  uint64_t value = 0;
+  for (size_t i = digits_start; i < digits_end; i++) {
+    unsigned char c = (unsigned char)lx->src[i];
+    if (c == '_') {
+      continue;
+    }
+    uint64_t d;
+    if (base == 16) {
+      d = hex_value(c);
+    } else {
+      d = (uint64_t)(c - '0');
+    }
+    if (value > (UINT64_MAX - d) / (uint64_t)base) {
+      LangSpan sp = span_from(lx, start, sl, sc);
+      return lex_diag_set(lx, "E0001", sp, "integer literal out of range");
+    }
+    value = value * (uint64_t)base + d;
+  }
+
+  LangIntSuffix isuf = LANG_INT_SUFFIX_NONE;
+  if (lx->pos < lx->len) {
+    unsigned char c = (unsigned char)lx->src[lx->pos];
+    if (is_ident_start(c) || is_digit(c)) {
+      size_t sstart = lx->pos;
+      while (lx->pos < lx->len) {
+        unsigned char d = (unsigned char)lx->src[lx->pos];
+        if (is_ident_cont(d) || d == '_') {
+          lex_advance(lx);
+        } else {
+          break;
+        }
+      }
+      size_t sn = lx->pos - sstart;
+      if (!match_int_suffix(lx->src + sstart, sn, &isuf)) {
+        LangSpan sp = span_from(lx, start, sl, sc);
+        return lex_diag_set(lx, "E0001", sp,
+                            "invalid integer literal suffix");
+      }
+    }
+  }
+  LangSpan sp = span_from(lx, start, sl, sc);
+  if (sp.length > LANG_MAX_TOKEN_LENGTH) {
+    return lex_diag_set(lx, "E0001", sp, "literal exceeds maximum length");
+  }
+  LangToken tok;
+  memset(&tok, 0, sizeof(tok));
+  tok.kind = LANG_TOK_INT;
+  tok.line = sl;
+  tok.column = sc;
+  tok.end_line = lx->line;
+  tok.end_column = lx->column;
+  tok.offset = (uint32_t)start;
+  tok.length = sp.length;
+  tok.int_value = value;
+  tok.int_suffix = isuf;
+  return push_token(lx, tok);
+}
+
+static int scan_string(Lexer *lx) {
+  size_t start = lx->pos;
+  uint32_t sl = lx->line;
+  uint32_t sc = lx->column;
+  int is_bytes = 0;
+  if (lx->src[lx->pos] == 'b') {
+    is_bytes = 1;
+    lex_advance(lx);
+  }
+  /* current byte is the opening quote */
+  lex_advance(lx);
+  int closed = 0;
+  while (lx->pos < lx->len) {
+    if (lx->pos - start > LANG_MAX_TOKEN_LENGTH) {
+      LangSpan sp = span_from(lx, start, sl, sc);
+      return lex_diag_set(lx, "E0001", sp,
+                          "string literal exceeds maximum length");
+    }
+    unsigned char c = (unsigned char)lx->src[lx->pos];
+    if (c == '"') {
+      lex_advance(lx);
+      closed = 1;
+      break;
+    }
+    if (c == '\n' || c == '\r') {
+      break;
+    }
+    if (c == '\\') {
+      size_t esc_pos = lx->pos;
+      uint32_t esc_line = lx->line;
+      uint32_t esc_col = lx->column;
+      lex_advance(lx);
+      if (lx->pos >= lx->len) {
+        break;
+      }
+      unsigned char e = (unsigned char)lx->src[lx->pos];
+      if (e == '\\' || e == '"' || e == 'n' || e == 'r' || e == 't' ||
+          e == '0') {
+        lex_advance(lx);
+      } else if (e == 'x') {
+        lex_advance(lx);
+        for (int k = 0; k < 2; k++) {
+          if (lx->pos >= lx->len ||
+              !is_hex_digit((unsigned char)lx->src[lx->pos])) {
+            LangSpan sp = span_from(lx, esc_pos, esc_line, esc_col);
+            return lex_diag_set(lx, "E0001", sp,
+                                "invalid escape sequence in string literal");
+          }
+          lex_advance(lx);
+        }
+      } else if (e == 'u') {
+        lex_advance(lx);
+        if (lx->pos >= lx->len || lx->src[lx->pos] != '{') {
+          LangSpan sp = span_from(lx, esc_pos, esc_line, esc_col);
+          return lex_diag_set(lx, "E0001", sp,
+                              "invalid unicode escape in string literal");
+        }
+        lex_advance(lx);
+        uint32_t cp = 0;
+        int ndig = 0;
+        while (lx->pos < lx->len && lx->src[lx->pos] != '}') {
+          unsigned char d = (unsigned char)lx->src[lx->pos];
+          if (!is_hex_digit(d) || ndig >= 6) {
+            LangSpan sp = span_from(lx, esc_pos, esc_line, esc_col);
+            return lex_diag_set(lx, "E0001", sp,
+                                "invalid unicode escape in string literal");
+          }
+          cp = cp * 16u + (uint32_t)hex_value(d);
+          ndig++;
+          lex_advance(lx);
+        }
+        if (ndig == 0 || lx->pos >= lx->len || lx->src[lx->pos] != '}' ||
+            cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+          LangSpan sp = span_from(lx, esc_pos, esc_line, esc_col);
+          return lex_diag_set(lx, "E0001", sp,
+                              "invalid unicode escape in string literal");
+        }
+        lex_advance(lx);
+      } else {
+        LangSpan sp = span_from(lx, esc_pos, esc_line, esc_col);
+        return lex_diag_set(lx, "E0001", sp,
+                            "invalid escape sequence in string literal");
+      }
+    } else {
+      lex_advance(lx);
+    }
+  }
+  if (!closed) {
+    LangSpan sp = span_from(lx, start, sl, sc);
+    return lex_diag_set(lx, "E0001", sp, "unterminated string literal");
+  }
+  LangSpan sp = span_from(lx, start, sl, sc);
+  if (sp.length > LANG_MAX_TOKEN_LENGTH) {
+    return lex_diag_set(lx, "E0001", sp,
+                        "string literal exceeds maximum length");
+  }
+  LangToken tok;
+  memset(&tok, 0, sizeof(tok));
+  tok.kind = LANG_TOK_STRING;
+  tok.line = sl;
+  tok.column = sc;
+  tok.end_line = lx->line;
+  tok.end_column = lx->column;
+  tok.offset = (uint32_t)start;
+  tok.length = sp.length;
+  tok.is_byte_string = (unsigned char)is_bytes;
+  return push_token(lx, tok);
+}
+
+static LangTokenKind two_char_kind(unsigned char a, unsigned char b,
+                                   int *matched) {
+  *matched = 1;
+  if (a == ':' && b == ':') {
+    return LANG_TOK_COLONCOLON;
+  }
+  if (a == '-' && b == '>') {
+    return LANG_TOK_ARROW;
+  }
+  if (a == '=' && b == '>') {
+    return LANG_TOK_FATARROW;
+  }
+  if (a == '=' && b == '=') {
+    return LANG_TOK_EQEQ;
+  }
+  if (a == '!' && b == '=') {
+    return LANG_TOK_NE;
+  }
+  if (a == '<' && b == '<') {
+    return LANG_TOK_SHL;
+  }
+  if (a == '<' && b == '=') {
+    return LANG_TOK_LE;
+  }
+  if (a == '>' && b == '>') {
+    return LANG_TOK_SHR;
+  }
+  if (a == '>' && b == '=') {
+    return LANG_TOK_GE;
+  }
+  if (a == '&' && b == '&') {
+    return LANG_TOK_AMPAMP;
+  }
+  if (a == '|' && b == '|') {
+    return LANG_TOK_PIPEPIPE;
+  }
+  if (a == '+' && b == '=') {
+    return LANG_TOK_PLUSEQ;
+  }
+  if (a == '-' && b == '=') {
+    return LANG_TOK_MINUSEQ;
+  }
+  if (a == '*' && b == '=') {
+    return LANG_TOK_STAREQ;
+  }
+  if (a == '/' && b == '=') {
+    return LANG_TOK_SLASHEQ;
+  }
+  if (a == '%' && b == '=') {
+    return LANG_TOK_PERCENTEQ;
+  }
+  if (a == '?' && b == '?') {
+    return LANG_TOK_QUESTIONQUESTION;
+  }
+  if (a == '.' && b == '.') {
+    return LANG_TOK_DOTDOT;
+  }
+  *matched = 0;
+  return LANG_TOK_EOF;
+}
+
+static LangTokenKind one_char_kind(unsigned char c, int *matched) {
+  *matched = 1;
+  switch (c) {
+    case '(':
+      return LANG_TOK_LPAREN;
+    case ')':
+      return LANG_TOK_RPAREN;
+    case '{':
+      return LANG_TOK_LBRACE;
+    case '}':
+      return LANG_TOK_RBRACE;
+    case '[':
+      return LANG_TOK_LBRACKET;
+    case ']':
+      return LANG_TOK_RBRACKET;
+    case ',':
+      return LANG_TOK_COMMA;
+    case ';':
+      return LANG_TOK_SEMI;
+    case ':':
+      return LANG_TOK_COLON;
+    case '.':
+      return LANG_TOK_DOT;
+    case '+':
+      return LANG_TOK_PLUS;
+    case '-':
+      return LANG_TOK_MINUS;
+    case '*':
+      return LANG_TOK_STAR;
+    case '/':
+      return LANG_TOK_SLASH;
+    case '%':
+      return LANG_TOK_PERCENT;
+    case '&':
+      return LANG_TOK_AMP;
+    case '|':
+      return LANG_TOK_PIPE;
+    case '^':
+      return LANG_TOK_CARET;
+    case '~':
+      return LANG_TOK_TILDE;
+    case '!':
+      return LANG_TOK_BANG;
+    case '<':
+      return LANG_TOK_LT;
+    case '>':
+      return LANG_TOK_GT;
+    case '=':
+      return LANG_TOK_EQ;
+    case '?':
+      return LANG_TOK_QUESTION;
+    case '@':
+      return LANG_TOK_AT;
+    case '#':
+      return LANG_TOK_HASH;
+    default:
+      *matched = 0;
+      return LANG_TOK_EOF;
+  }
+}
+
+static int scan_token(Lexer *lx) {
+  size_t start = lx->pos;
+  uint32_t sl = lx->line;
+  uint32_t sc = lx->column;
+  unsigned char c = (unsigned char)lx->src[lx->pos];
+  if (is_ident_start(c) && !(c == 'b' && lx->pos + 1 < lx->len &&
+                             lx->src[lx->pos + 1] == '"')) {
+    return scan_identifier(lx);
+  }
+  if (is_digit(c)) {
+    return scan_number(lx);
+  }
+  if (c == '"' ||
+      (c == 'b' && lx->pos + 1 < lx->len && lx->src[lx->pos + 1] == '"')) {
+    return scan_string(lx);
+  }
+  if (lx->pos + 1 < lx->len) {
+    int matched = 0;
+    unsigned char d = (unsigned char)lx->src[lx->pos + 1];
+    LangTokenKind kind = two_char_kind(c, d, &matched);
+    if (matched) {
+      lex_advance(lx);
+      lex_advance(lx);
+      LangSpan sp = span_from(lx, start, sl, sc);
+      LangToken tok;
+      memset(&tok, 0, sizeof(tok));
+      tok.kind = kind;
+      tok.line = sl;
+      tok.column = sc;
+      tok.end_line = lx->line;
+      tok.end_column = lx->column;
+      tok.offset = (uint32_t)start;
+      tok.length = sp.length;
+      return push_token(lx, tok);
+    }
+  }
+  int matched = 0;
+  LangTokenKind kind = one_char_kind(c, &matched);
+  if (!matched) {
+    lex_advance(lx);
+    LangSpan sp = span_from(lx, start, sl, sc);
+    return lex_diag_set(lx, "E0001", sp, "invalid character");
+  }
+  lex_advance(lx);
+  LangSpan sp = span_from(lx, start, sl, sc);
+  LangToken tok;
+  memset(&tok, 0, sizeof(tok));
+  tok.kind = kind;
+  tok.line = sl;
+  tok.column = sc;
+  tok.end_line = lx->line;
+  tok.end_column = lx->column;
+  tok.offset = (uint32_t)start;
+  tok.length = sp.length;
+  return push_token(lx, tok);
+}
+
+int lang_lex_buffer(const char *src, size_t len, const char *path,
+                    LangToken **out_tokens, size_t *out_count,
+                    LangDiag *out_diag) {
+  LangDiag local_diag;
+  LangDiag *diag = out_diag != NULL ? out_diag : &local_diag;
+  lang_diag_init(diag);
+  if (out_tokens != NULL) {
+    *out_tokens = NULL;
+  }
+  if (out_count != NULL) {
+    *out_count = 0;
+  }
+  LangSpan start_span;
+  memset(&start_span, 0, sizeof(start_span));
+  start_span.line = 1;
+  start_span.column = 1;
+  start_span.end_line = 1;
+  start_span.end_column = 2;
+  if (src == NULL && len != 0) {
+    lang_diag_set(diag, "E0001", path, start_span, "invalid source buffer");
+    return 1;
+  }
+  if (len > LANG_MAX_FILE_SIZE) {
+    lang_diag_set(diag, "E0001", path, start_span,
+                  "file exceeds maximum size (256 MiB)");
+    return 1;
+  }
+  Lexer lx;
+  memset(&lx, 0, sizeof(lx));
+  lx.src = src != NULL ? src : "";
+  lx.len = len;
+  lx.pos = 0;
+  lx.line = 1;
+  lx.column = 1;
+  lx.path = path != NULL ? path : "<input>";
+  lx.diag = diag;
+  if (!validate_source(&lx)) {
+    return 1;
+  }
+  if (len >= 3 && (unsigned char)lx.src[0] == 0xEFu &&
+      (unsigned char)lx.src[1] == 0xBBu &&
+      (unsigned char)lx.src[2] == 0xBFu) {
+    lx.pos = 3;
+  }
+  while (lx.pos < lx.len) {
+    if (!skip_trivia(&lx)) {
+      free(lx.tokens);
+      return 1;
+    }
+    if (lx.pos >= lx.len) {
+      break;
+    }
+    if (!scan_token(&lx)) {
+      free(lx.tokens);
+      return 1;
+    }
+  }
+  LangToken eof;
+  memset(&eof, 0, sizeof(eof));
+  eof.kind = LANG_TOK_EOF;
+  eof.line = lx.line;
+  eof.column = lx.column;
+  eof.end_line = lx.line;
+  eof.end_column = lx.column;
+  eof.offset = (uint32_t)lx.pos;
+  eof.length = 0;
+  if (!push_token(&lx, eof)) {
+    free(lx.tokens);
+    return 1;
+  }
+  if (out_tokens != NULL) {
+    *out_tokens = lx.tokens;
+  } else {
+    free(lx.tokens);
+  }
+  if (out_count != NULL) {
+    *out_count = lx.count;
+  }
+  return 0;
+}
+
+void lang_tokens_free(LangToken *tokens) { free(tokens); }
+
+const char *lang_token_kind_name(LangTokenKind kind) {
+  switch (kind) {
+    case LANG_TOK_EOF:
+      return "end of file";
+    case LANG_TOK_IDENT:
+      return "identifier";
+    case LANG_TOK_INT:
+      return "integer literal";
+    case LANG_TOK_FLOAT:
+      return "float literal";
+    case LANG_TOK_STRING:
+      return "string literal";
+    case LANG_TOK_KW_FN:
+      return "'fn'";
+    case LANG_TOK_KW_STRUCT:
+      return "'struct'";
+    case LANG_TOK_KW_ENUM:
+      return "'enum'";
+    case LANG_TOK_KW_TRAIT:
+      return "'trait'";
+    case LANG_TOK_KW_IMPL:
+      return "'impl'";
+    case LANG_TOK_KW_TYPE:
+      return "'type'";
+    case LANG_TOK_KW_CONST:
+      return "'const'";
+    case LANG_TOK_KW_GLOBAL:
+      return "'global'";
+    case LANG_TOK_KW_IMPORT:
+      return "'import'";
+    case LANG_TOK_KW_PUB:
+      return "'pub'";
+    case LANG_TOK_KW_USE:
+      return "'use'";
+    case LANG_TOK_KW_RETURN:
+      return "'return'";
+    case LANG_TOK_KW_IF:
+      return "'if'";
+    case LANG_TOK_KW_ELSE:
+      return "'else'";
+    case LANG_TOK_KW_MATCH:
+      return "'match'";
+    case LANG_TOK_KW_WHILE:
+      return "'while'";
+    case LANG_TOK_KW_FOR:
+      return "'for'";
+    case LANG_TOK_KW_LOOP:
+      return "'loop'";
+    case LANG_TOK_KW_BREAK:
+      return "'break'";
+    case LANG_TOK_KW_CONTINUE:
+      return "'continue'";
+    case LANG_TOK_KW_DEFER:
+      return "'defer'";
+    case LANG_TOK_KW_ERRDEFER:
+      return "'errdefer'";
+    case LANG_TOK_KW_DROP:
+      return "'drop'";
+    case LANG_TOK_KW_UNCHECKED:
+      return "'unchecked'";
+    case LANG_TOK_KW_NEEDS:
+      return "'needs'";
+    case LANG_TOK_KW_PROVIDE:
+      return "'provide'";
+    case LANG_TOK_KW_TEST:
+      return "'test'";
+    case LANG_TOK_KW_TRUE:
+      return "'true'";
+    case LANG_TOK_KW_FALSE:
+      return "'false'";
+    case LANG_TOK_KW_VOID:
+      return "'void'";
+    case LANG_TOK_KW_BOOL:
+      return "'bool'";
+    case LANG_TOK_KW_I8:
+      return "'i8'";
+    case LANG_TOK_KW_I16:
+      return "'i16'";
+    case LANG_TOK_KW_I32:
+      return "'i32'";
+    case LANG_TOK_KW_I64:
+      return "'i64'";
+    case LANG_TOK_KW_U8:
+      return "'u8'";
+    case LANG_TOK_KW_U16:
+      return "'u16'";
+    case LANG_TOK_KW_U32:
+      return "'u32'";
+    case LANG_TOK_KW_U64:
+      return "'u64'";
+    case LANG_TOK_KW_ISIZE:
+      return "'isize'";
+    case LANG_TOK_KW_USIZE:
+      return "'usize'";
+    case LANG_TOK_KW_F32:
+      return "'f32'";
+    case LANG_TOK_KW_F64:
+      return "'f64'";
+    case LANG_TOK_KW_STR:
+      return "'str'";
+    case LANG_TOK_KW_VIEW:
+      return "'view'";
+    case LANG_TOK_KW_MUT:
+      return "'mut'";
+    case LANG_TOK_KW_MOVE:
+      return "'move'";
+    case LANG_TOK_KW_LINEAR:
+      return "'linear'";
+    case LANG_TOK_KW_COPY:
+      return "'copy'";
+    case LANG_TOK_KW_AS:
+      return "'as'";
+    case LANG_TOK_KW_WHERE:
+      return "'where'";
+    case LANG_TOK_LPAREN:
+      return "'('";
+    case LANG_TOK_RPAREN:
+      return "')'";
+    case LANG_TOK_LBRACE:
+      return "'{'";
+    case LANG_TOK_RBRACE:
+      return "'}'";
+    case LANG_TOK_LBRACKET:
+      return "'['";
+    case LANG_TOK_RBRACKET:
+      return "']'";
+    case LANG_TOK_COMMA:
+      return "','";
+    case LANG_TOK_SEMI:
+      return "';'";
+    case LANG_TOK_COLON:
+      return "':'";
+    case LANG_TOK_COLONCOLON:
+      return "'::'";
+    case LANG_TOK_DOT:
+      return "'.'";
+    case LANG_TOK_DOTDOT:
+      return "'..'";
+    case LANG_TOK_ARROW:
+      return "'->'";
+    case LANG_TOK_FATARROW:
+      return "'=>'";
+    case LANG_TOK_PLUS:
+      return "'+'";
+    case LANG_TOK_MINUS:
+      return "'-'";
+    case LANG_TOK_STAR:
+      return "'*'";
+    case LANG_TOK_SLASH:
+      return "'/'";
+    case LANG_TOK_PERCENT:
+      return "'%'";
+    case LANG_TOK_AMP:
+      return "'&'";
+    case LANG_TOK_AMPAMP:
+      return "'&&'";
+    case LANG_TOK_PIPE:
+      return "'|'";
+    case LANG_TOK_PIPEPIPE:
+      return "'||'";
+    case LANG_TOK_CARET:
+      return "'^'";
+    case LANG_TOK_TILDE:
+      return "'~'";
+    case LANG_TOK_BANG:
+      return "'!'";
+    case LANG_TOK_LT:
+      return "'<'";
+    case LANG_TOK_GT:
+      return "'>'";
+    case LANG_TOK_LE:
+      return "'<='";
+    case LANG_TOK_GE:
+      return "'>='";
+    case LANG_TOK_EQEQ:
+      return "'=='";
+    case LANG_TOK_NE:
+      return "'!='";
+    case LANG_TOK_SHL:
+      return "'<<'";
+    case LANG_TOK_SHR:
+      return "'>>'";
+    case LANG_TOK_EQ:
+      return "'='";
+    case LANG_TOK_PLUSEQ:
+      return "'+='";
+    case LANG_TOK_MINUSEQ:
+      return "'-='";
+    case LANG_TOK_STAREQ:
+      return "'*='";
+    case LANG_TOK_SLASHEQ:
+      return "'/='";
+    case LANG_TOK_PERCENTEQ:
+      return "'%='";
+    case LANG_TOK_QUESTION:
+      return "'?'";
+    case LANG_TOK_QUESTIONQUESTION:
+      return "'?" "?'";
+    case LANG_TOK_AT:
+      return "'@'";
+    case LANG_TOK_HASH:
+      return "'#'";
+  }
+  return "token";
+}
+
+const char *lang_int_suffix_name(LangIntSuffix suffix) {
+  switch (suffix) {
+    case LANG_INT_SUFFIX_NONE:
+      return "";
+    case LANG_INT_SUFFIX_I8:
+      return "i8";
+    case LANG_INT_SUFFIX_I16:
+      return "i16";
+    case LANG_INT_SUFFIX_I32:
+      return "i32";
+    case LANG_INT_SUFFIX_I64:
+      return "i64";
+    case LANG_INT_SUFFIX_U8:
+      return "u8";
+    case LANG_INT_SUFFIX_U16:
+      return "u16";
+    case LANG_INT_SUFFIX_U32:
+      return "u32";
+    case LANG_INT_SUFFIX_U64:
+      return "u64";
+    case LANG_INT_SUFFIX_ISIZE:
+      return "isize";
+    case LANG_INT_SUFFIX_USIZE:
+      return "usize";
+  }
+  return "";
+}
+
+const char *lang_float_suffix_name(LangFloatSuffix suffix) {
+  switch (suffix) {
+    case LANG_FLOAT_SUFFIX_NONE:
+      return "";
+    case LANG_FLOAT_SUFFIX_F32:
+      return "f32";
+    case LANG_FLOAT_SUFFIX_F64:
+      return "f64";
+  }
+  return "";
+}

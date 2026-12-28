@@ -1,0 +1,6 @@
+fn bigger(x: i32) -> i32
+  requires x + 1 > x
+  ensures result >= x
+{
+  return x;
+}

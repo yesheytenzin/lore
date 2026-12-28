@@ -1,0 +1,1 @@
+type Weird = i32 where opaque(self);

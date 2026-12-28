@@ -1,0 +1,250 @@
+#include "ast.h"
+
+#include <stdalign.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct LangArenaBlock {
+  LangArenaBlock *next;
+  size_t used;
+  size_t cap;
+  unsigned char *data;
+};
+
+static size_t align_up(size_t n) {
+  size_t a = _Alignof(max_align_t);
+  return (n + a - 1u) & ~(a - 1u);
+}
+
+void lang_arena_init(LangArena *arena) {
+  if (arena != NULL) {
+    arena->head = NULL;
+  }
+}
+
+void *lang_arena_alloc(LangArena *arena, size_t size) {
+  if (arena == NULL) {
+    return NULL;
+  }
+  if (size == 0) {
+    size = 1;
+  }
+  size_t aligned = align_up(size);
+  if (aligned < size) {
+    return NULL;
+  }
+  LangArenaBlock *blk = arena->head;
+  if (blk == NULL || blk->cap - blk->used < aligned) {
+    size_t cap = 4096;
+    if (aligned > cap) {
+      cap = aligned;
+    }
+    LangArenaBlock *nb = (LangArenaBlock *)malloc(sizeof(LangArenaBlock));
+    if (nb == NULL) {
+      return NULL;
+    }
+    unsigned char *data = (unsigned char *)malloc(cap);
+    if (data == NULL) {
+      free(nb);
+      return NULL;
+    }
+    nb->next = arena->head;
+    nb->used = 0;
+    nb->cap = cap;
+    nb->data = data;
+    arena->head = nb;
+    blk = nb;
+  }
+  void *ptr = blk->data + blk->used;
+  blk->used += aligned;
+  memset(ptr, 0, aligned);
+  return ptr;
+}
+
+char *lang_arena_strndup(LangArena *arena, const char *s, size_t n) {
+  char *out = (char *)lang_arena_alloc(arena, n + 1u);
+  if (out == NULL) {
+    return NULL;
+  }
+  if (n > 0 && s != NULL) {
+    memcpy(out, s, n);
+  }
+  out[n] = '\0';
+  return out;
+}
+
+void lang_arena_free(LangArena *arena) {
+  if (arena == NULL) {
+    return;
+  }
+  LangArenaBlock *blk = arena->head;
+  while (blk != NULL) {
+    LangArenaBlock *next = blk->next;
+    free(blk->data);
+    free(blk);
+    blk = next;
+  }
+  arena->head = NULL;
+}
+
+void lang_type_format(const LangType *type, char *buf, size_t cap) {
+  if (cap == 0) {
+    return;
+  }
+  if (type == NULL) {
+    snprintf(buf, cap, "<unknown>");
+    return;
+  }
+  const char *prim = NULL;
+  switch (type->kind) {
+    case LANG_TYPE_VOID:
+      prim = "void";
+      break;
+    case LANG_TYPE_BOOL:
+      prim = "bool";
+      break;
+    case LANG_TYPE_I8:
+      prim = "i8";
+      break;
+    case LANG_TYPE_I16:
+      prim = "i16";
+      break;
+    case LANG_TYPE_I32:
+      prim = "i32";
+      break;
+    case LANG_TYPE_I64:
+      prim = "i64";
+      break;
+    case LANG_TYPE_U8:
+      prim = "u8";
+      break;
+    case LANG_TYPE_U16:
+      prim = "u16";
+      break;
+    case LANG_TYPE_U32:
+      prim = "u32";
+      break;
+    case LANG_TYPE_U64:
+      prim = "u64";
+      break;
+    case LANG_TYPE_ISIZE:
+      prim = "isize";
+      break;
+    case LANG_TYPE_USIZE:
+      prim = "usize";
+      break;
+    case LANG_TYPE_F32:
+      prim = "f32";
+      break;
+    case LANG_TYPE_F64:
+      prim = "f64";
+      break;
+    case LANG_TYPE_STR:
+      prim = "str";
+      break;
+    case LANG_TYPE_ERROR:
+      prim = "<error>";
+      break;
+    default:
+      break;
+  }
+  const char *lin = type->is_linear ? "linear " : "";
+  const char *cp = type->is_copy ? "copy " : "";
+  if (prim != NULL) {
+    snprintf(buf, cap, "%s%s%s%s", lin, cp,
+             type->is_view ? "view " : "", prim);
+    return;
+  }
+  if (type->kind == LANG_TYPE_NAMED) {
+    size_t used = 0;
+    int pn = snprintf(buf, cap, "%s%s%s", lin, cp,
+                      type->is_view ? "view " : "");
+    if (pn > 0) {
+      used = (size_t)pn < cap ? (size_t)pn : cap - 1u;
+    }
+    for (size_t i = 0; i < type->path.count; i++) {
+      const char *part = type->path.parts[i] != NULL ? type->path.parts[i] : "?";
+      int n = snprintf(buf + used, cap - used, "%s%s", i == 0 ? "" : "::",
+                       part);
+      if (n > 0) {
+        size_t add = (size_t)n;
+        used = used + add < cap ? used + add : cap - 1u;
+      }
+      if (used >= cap - 1u) {
+        break;
+      }
+    }
+    return;
+  }
+  if (type->kind == LANG_TYPE_ARRAY) {
+    char elem[128];
+    lang_type_format(type->elem, elem, sizeof(elem));
+    if (type->array_len < 0) {
+      snprintf(buf, cap, "%s%s%s[%s]", lin, cp,
+               type->is_view ? "view " : "", elem);
+    } else {
+      snprintf(buf, cap, "%s%s%s%s[%lld]", lin, cp,
+               type->is_view ? "view " : "", elem,
+               (long long)type->array_len);
+    }
+    return;
+  }
+  if (type->kind == LANG_TYPE_FN) {
+    size_t used = 0;
+    int n = snprintf(buf, cap, "%s%s%s(", lin, cp,
+                     type->is_view ? "view fn" : "fn");
+    if (n > 0) {
+      used = (size_t)n < cap ? (size_t)n : cap - 1u;
+    }
+    for (size_t i = 0; i < type->n_param_types && used < cap - 1u; i++) {
+      char pt[128];
+      lang_type_format(type->param_types[i], pt, sizeof(pt));
+      n = snprintf(buf + used, cap - used, "%s%s", i == 0 ? "" : ", ", pt);
+      if (n > 0) {
+        size_t add = (size_t)n;
+        used = used + add < cap ? used + add : cap - 1u;
+      }
+    }
+    if (used < cap - 1u) {
+      char rt[128];
+      lang_type_format(type->return_type, rt, sizeof(rt));
+      (void)snprintf(buf + used, cap - used, ") -> %s", rt);
+    }
+    buf[cap - 1u] = '\0';
+    return;
+  }
+  snprintf(buf, cap, "<type>");
+}
+
+int lang_type_is_integer(const LangType *type) {
+  if (type == NULL) {
+    return 0;
+  }
+  switch (type->kind) {
+    case LANG_TYPE_I8:
+    case LANG_TYPE_I16:
+    case LANG_TYPE_I32:
+    case LANG_TYPE_I64:
+    case LANG_TYPE_U8:
+    case LANG_TYPE_U16:
+    case LANG_TYPE_U32:
+    case LANG_TYPE_U64:
+    case LANG_TYPE_ISIZE:
+    case LANG_TYPE_USIZE:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+int lang_type_is_float(const LangType *type) {
+  if (type == NULL) {
+    return 0;
+  }
+  return type->kind == LANG_TYPE_F32 || type->kind == LANG_TYPE_F64;
+}
+
+int lang_type_is_numeric(const LangType *type) {
+  return lang_type_is_integer(type) || lang_type_is_float(type);
+}

@@ -1,0 +1,13 @@
+fn bump(x: i32) -> i32
+  requires x > 0
+  ensures result >= 0
+{
+  return x;
+}
+
+fn constant() -> i32
+  requires 1 == 1
+  ensures result == 5
+{
+  return 5;
+}

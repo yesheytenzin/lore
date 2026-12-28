@@ -1,0 +1,72 @@
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_u64(x: u64);
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+
+fn main() -> i32 {
+  assert(math_gcd_i32(48, 18) == 6);
+  assert(math_gcd_i32(-48, 18) == 6);
+  assert(math_gcd_i32(0, 5) == 5);
+  assert(math_gcd_i64(48i64, 18i64) == 6i64);
+
+  assert(math_lcm_i32(4, 6) == 12);
+  assert(math_lcm_i32(-4, 6) == 12);
+  assert(math_lcm_i32(21, 6) == 42);
+  assert(math_lcm_i32(0, 6) == 0);
+  assert(math_lcm_i64(4i64, 6i64) == 12i64);
+  assert(math_lcm_i64(-21i64, 6i64) == 42i64);
+
+  assert(math_pow_i32(2, 10) == 1024);
+  assert(math_pow_i32(5, 0) == 1);
+  assert(math_pow_i32(3, 5) == 243);
+  assert(math_pow_i32(2, -3) == 0);
+  assert(math_pow_u64(2u64, 20u64) == 1048576u64);
+
+  assert(math_pow_mod_u64(2u64, 10u64, 1000u64) == 24u64);
+  assert(math_pow_mod_u64(3u64, 200u64, 50u64) == 1u64);
+  assert(math_pow_mod_u64(5u64, 0u64, 7u64) == 1u64);
+  assert(math_pow_mod_u64(5u64, 3u64, 1u64) == 0u64);
+  assert(math_pow_mod_u64(5u64, 3u64, 0u64) == 0u64);
+  assert(math_mul_mod_u64(18446744073709551615u64,
+                          18446744073709551615u64,
+                          1000000007u64) == 114944269u64);
+
+  assert(math_isqrt_u64(0u64) == 0u64);
+  assert(math_isqrt_u64(1u64) == 1u64);
+  assert(math_isqrt_u64(15u64) == 3u64);
+  assert(math_isqrt_u64(16u64) == 4u64);
+  assert(math_isqrt_u64(1000000u64) == 1000u64);
+  assert(math_isqrt_u64(18446744073709551615u64) == 4294967295u64);
+  assert(math_isqrt_i32(0) == 0);
+  assert(math_isqrt_i32(-4) == 0);
+  assert(math_isqrt_i32(15) == 3);
+  assert(math_isqrt_i32(16) == 4);
+
+  assert(math_f64_abs(-2.5) == 2.5);
+  assert(math_f64_abs(3.25) == 3.25);
+  assert(math_f64_min(1.5, 2.5) == 1.5);
+  assert(math_f64_max(1.5, 2.5) == 2.5);
+  assert(math_f64_clamp(5.0, 0.0, 1.0) == 1.0);
+  assert(math_f64_clamp(-5.0, 0.0, 1.0) == 0.0);
+  assert(math_f64_sign(-0.5) == -1.0);
+  assert(math_f64_sign(0.0) == 0.0);
+  assert(math_f64_sign(0.5) == 1.0);
+  assert(math_f64_is_nan(0.0 / 0.0));
+  assert(!math_f64_is_nan(1.0));
+
+  print_i32(math_gcd_i32(48, 18));
+  print_nl();
+  print_i32(math_lcm_i32(21, 6));
+  print_nl();
+  print_i32(math_pow_i32(2, 10));
+  print_nl();
+  print_u64(math_pow_mod_u64(2u64, 10u64, 1000u64));
+  print_nl();
+  print_u64(math_isqrt_u64(1000000u64));
+  print_nl();
+  print_bool(math_f64_is_nan(0.0 / 0.0));
+  print_nl();
+  return 0;
+}

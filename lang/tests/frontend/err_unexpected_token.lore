@@ -1,0 +1,4 @@
+// expect E0002: stray semicolon at statement start
+fn f() -> i32 {
+    return ; ;;
+}

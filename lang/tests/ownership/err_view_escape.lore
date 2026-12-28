@@ -1,0 +1,6 @@
+// expect-error: E0305
+fn bad() -> view i32 {
+    i32 x = 1;
+    view i32 v = &x;
+    return v;
+}

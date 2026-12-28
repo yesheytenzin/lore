@@ -1,0 +1,5 @@
+// expect E0001: unterminated string literal
+fn f() -> i32 {
+    str s = "unterminated;
+    return 0;
+}

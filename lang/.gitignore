@@ -1,0 +1,8 @@
+/build/
+/.lang/
+benchmarks/scale/out/
+benchmarks/results/local/
+*.o
+*.d
+__pycache__/
+*.pyc

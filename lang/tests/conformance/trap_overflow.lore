@@ -1,0 +1,3 @@
+// test: overflow trap placeholder
+// expect-trap: R0002
+fn main() -> i32 { i32 x = 2147483647; return x + 1; }

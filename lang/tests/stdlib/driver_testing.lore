@@ -1,0 +1,20 @@
+extern "lang" fn print_str(s: str);
+extern "lang" fn print_nl();
+
+fn main() -> i32 {
+  testing_assert(true);
+  testing_assert_not(false);
+  testing_assert_eq_i32(3, 3);
+  testing_assert_ne_i32(3, 4);
+  testing_assert_lt_i32(3, 4);
+  testing_assert_le_i32(4, 4);
+  testing_assert_eq_i64(5i64, 5i64);
+  testing_assert_eq_u32(6u32, 6u32);
+  testing_assert_eq_u64(7u64, 7u64);
+  testing_assert_eq_bool(true, true);
+  testing_assert_eq_str("ok", "ok");
+  testing_assert_ne_str("ok", "no");
+  print_str("testing-ok");
+  print_nl();
+  return 0;
+}

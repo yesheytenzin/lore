@@ -1,0 +1,5 @@
+// expect-error: E0303
+linear type Fd = i32;
+fn bad() {
+    Fd h = 1;
+}

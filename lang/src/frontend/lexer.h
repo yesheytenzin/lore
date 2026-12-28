@@ -1,0 +1,168 @@
+#ifndef LANG_FRONTEND_LEXER_H
+#define LANG_FRONTEND_LEXER_H
+
+#include "diag.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define LANG_MAX_FILE_SIZE (256u * 1024u * 1024u)
+#define LANG_MAX_TOKEN_LENGTH (64u * 1024u)
+#define LANG_MAX_NESTING_DEPTH 512u
+
+typedef enum LangTokenKind {
+  LANG_TOK_EOF = 0,
+  LANG_TOK_IDENT,
+  LANG_TOK_INT,
+  LANG_TOK_FLOAT,
+  LANG_TOK_STRING,
+
+  /* Keywords (spec/01-lexical.md §01.3, 51 keywords). "in", "extern",
+   * "requires", "ensures", "invariant" and "decreases" are contextual and
+   * lexed as identifiers, matched by text in the parser. */
+  LANG_TOK_KW_FN,
+  LANG_TOK_KW_STRUCT,
+  LANG_TOK_KW_ENUM,
+  LANG_TOK_KW_TRAIT,
+  LANG_TOK_KW_IMPL,
+  LANG_TOK_KW_TYPE,
+  LANG_TOK_KW_CONST,
+  LANG_TOK_KW_GLOBAL,
+  LANG_TOK_KW_IMPORT,
+  LANG_TOK_KW_PUB,
+  LANG_TOK_KW_USE,
+  LANG_TOK_KW_RETURN,
+  LANG_TOK_KW_IF,
+  LANG_TOK_KW_ELSE,
+  LANG_TOK_KW_MATCH,
+  LANG_TOK_KW_WHILE,
+  LANG_TOK_KW_FOR,
+  LANG_TOK_KW_LOOP,
+  LANG_TOK_KW_BREAK,
+  LANG_TOK_KW_CONTINUE,
+  LANG_TOK_KW_DEFER,
+  LANG_TOK_KW_ERRDEFER,
+  LANG_TOK_KW_DROP,
+  LANG_TOK_KW_UNCHECKED,
+  LANG_TOK_KW_NEEDS,
+  LANG_TOK_KW_PROVIDE,
+  LANG_TOK_KW_TEST,
+  LANG_TOK_KW_TRUE,
+  LANG_TOK_KW_FALSE,
+  LANG_TOK_KW_VOID,
+  LANG_TOK_KW_BOOL,
+  LANG_TOK_KW_I8,
+  LANG_TOK_KW_I16,
+  LANG_TOK_KW_I32,
+  LANG_TOK_KW_I64,
+  LANG_TOK_KW_U8,
+  LANG_TOK_KW_U16,
+  LANG_TOK_KW_U32,
+  LANG_TOK_KW_U64,
+  LANG_TOK_KW_ISIZE,
+  LANG_TOK_KW_USIZE,
+  LANG_TOK_KW_F32,
+  LANG_TOK_KW_F64,
+  LANG_TOK_KW_STR,
+  LANG_TOK_KW_VIEW,
+  LANG_TOK_KW_MUT,
+  LANG_TOK_KW_MOVE,
+  LANG_TOK_KW_LINEAR,
+  LANG_TOK_KW_COPY,
+  LANG_TOK_KW_AS,
+  LANG_TOK_KW_WHERE,
+
+  /* Punctuation and operators. */
+  LANG_TOK_LPAREN,
+  LANG_TOK_RPAREN,
+  LANG_TOK_LBRACE,
+  LANG_TOK_RBRACE,
+  LANG_TOK_LBRACKET,
+  LANG_TOK_RBRACKET,
+  LANG_TOK_COMMA,
+  LANG_TOK_SEMI,
+  LANG_TOK_COLON,
+  LANG_TOK_COLONCOLON,
+  LANG_TOK_DOT,
+  LANG_TOK_DOTDOT,
+  LANG_TOK_ARROW,
+  LANG_TOK_FATARROW,
+  LANG_TOK_PLUS,
+  LANG_TOK_MINUS,
+  LANG_TOK_STAR,
+  LANG_TOK_SLASH,
+  LANG_TOK_PERCENT,
+  LANG_TOK_AMP,
+  LANG_TOK_AMPAMP,
+  LANG_TOK_PIPE,
+  LANG_TOK_PIPEPIPE,
+  LANG_TOK_CARET,
+  LANG_TOK_TILDE,
+  LANG_TOK_BANG,
+  LANG_TOK_LT,
+  LANG_TOK_GT,
+  LANG_TOK_LE,
+  LANG_TOK_GE,
+  LANG_TOK_EQEQ,
+  LANG_TOK_NE,
+  LANG_TOK_SHL,
+  LANG_TOK_SHR,
+  LANG_TOK_EQ,
+  LANG_TOK_PLUSEQ,
+  LANG_TOK_MINUSEQ,
+  LANG_TOK_STAREQ,
+  LANG_TOK_SLASHEQ,
+  LANG_TOK_PERCENTEQ,
+  LANG_TOK_QUESTION,
+  LANG_TOK_QUESTIONQUESTION,
+  LANG_TOK_AT,
+  LANG_TOK_HASH
+} LangTokenKind;
+
+typedef enum LangIntSuffix {
+  LANG_INT_SUFFIX_NONE = 0,
+  LANG_INT_SUFFIX_I8,
+  LANG_INT_SUFFIX_I16,
+  LANG_INT_SUFFIX_I32,
+  LANG_INT_SUFFIX_I64,
+  LANG_INT_SUFFIX_U8,
+  LANG_INT_SUFFIX_U16,
+  LANG_INT_SUFFIX_U32,
+  LANG_INT_SUFFIX_U64,
+  LANG_INT_SUFFIX_ISIZE,
+  LANG_INT_SUFFIX_USIZE
+} LangIntSuffix;
+
+typedef enum LangFloatSuffix {
+  LANG_FLOAT_SUFFIX_NONE = 0,
+  LANG_FLOAT_SUFFIX_F32,
+  LANG_FLOAT_SUFFIX_F64
+} LangFloatSuffix;
+
+typedef struct LangToken {
+  LangTokenKind kind;
+  uint32_t line;
+  uint32_t column;
+  uint32_t end_line;
+  uint32_t end_column;
+  uint32_t offset;
+  uint32_t length;
+  uint64_t int_value; /* INT tokens only */
+  LangIntSuffix int_suffix;
+  LangFloatSuffix float_suffix;
+  unsigned char is_byte_string;
+} LangToken;
+
+/* Lex the whole buffer. Produces a token array terminated by LANG_TOK_EOF.
+ * Returns 0 on success, 1 on a diagnostic (stored in out_diag). Caller frees
+ * *out_tokens with lang_tokens_free. */
+int lang_lex_buffer(const char *src, size_t len, const char *path,
+                    LangToken **out_tokens, size_t *out_count,
+                    LangDiag *out_diag);
+
+void lang_tokens_free(LangToken *tokens);
+const char *lang_token_kind_name(LangTokenKind kind);
+const char *lang_int_suffix_name(LangIntSuffix suffix);
+const char *lang_float_suffix_name(LangFloatSuffix suffix);
+
+#endif /* LANG_FRONTEND_LEXER_H */

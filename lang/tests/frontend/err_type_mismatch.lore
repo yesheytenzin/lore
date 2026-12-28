@@ -1,0 +1,4 @@
+// expect E0200: return type mismatch
+fn f() -> i32 {
+    return "not an int";
+}

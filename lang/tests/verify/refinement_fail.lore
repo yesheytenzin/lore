@@ -1,0 +1,1 @@
+type Impossible = u8 where self > 300;

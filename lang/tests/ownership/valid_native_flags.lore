@@ -1,0 +1,58 @@
+linear struct NativeFd { x: i32 }
+copy struct NativePair { a: i32, b: bool }
+linear enum NativeRes { A, B(i32) }
+copy enum NativeFlag { On, Off }
+linear type NativeTicket = i32;
+copy type NativeCopyAlias = NativePair;
+type NativeHandle = linear i32;
+type NativeFdAlias = NativeFd;
+
+fn take(move x: i32) {}
+fn take_pair(move p: NativePair) {}
+fn take_flag(move f: NativeFlag) {}
+fn make_pair() -> NativePair {}
+fn make_flag() -> NativeFlag {}
+
+fn id_linear(h: linear i32) -> linear i32 {
+    return h;
+}
+
+fn linear_local_branches(c: bool) {
+    linear i32 h = 1;
+    if c {
+        take(move h);
+    } else {
+        take(move h);
+    }
+    linear i32[2] arr = [1, 2];
+    take(move arr);
+}
+
+fn use_linear_items(f: NativeFd, r: NativeRes, a: NativeFdAlias) {
+    take(move f);
+    take(move r);
+    take(move a);
+}
+
+fn consume_ticket(t: NativeTicket) {
+    take(move t);
+}
+
+fn consume_handle(h: NativeHandle) {
+    take(move h);
+}
+
+fn use_copy_items() {
+    NativePair p = make_pair();
+    take_pair(move p);
+    NativePair q = p;
+    take_pair(move q);
+    NativeFlag f = make_flag();
+    take_flag(move f);
+    NativeFlag g = f;
+    take_flag(move g);
+    NativeCopyAlias cp = make_pair();
+    take_pair(move cp);
+    NativeCopyAlias cq = cp;
+    take_pair(move cq);
+}

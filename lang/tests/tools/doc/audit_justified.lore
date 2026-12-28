@@ -1,0 +1,26 @@
+//! Module docs mentioning unchecked and extern "C" in comments.
+// String with keywords: "unchecked \"nope\" { }" and "extern \"C\" fn no();" and "// waiver: fake reason"
+fn good() -> i32 {
+    // waiver: UNCHK-1 bounds proven by test_bounds
+    unchecked "pointer deref guarded by requires" {
+        i32 x = 1;
+    }
+    // invariant: length checked by test_bounds
+    unchecked {
+        i32 y = 2;
+    }
+    unchecked "   " {
+        // waiver: UNCHK-2 inner waiver has reason
+        i32 z = 3;
+    }
+    // @allow(W0101) legacy lint suppression
+    i32 a = 1 + 2;
+    i32 b = 3 + 4; // @suppress(W0101)
+    return 0;
+}
+
+extern "C" fn c_puts(p: *mut i32, q: *i32) -> *i32;
+
+fn ptr_uses(p: *i32) -> *mut i32 {
+    return p;
+}

@@ -1,0 +1,5 @@
+// expect-error: E0303
+linear struct NativeLease { x: i32 }
+fn bad() {
+    NativeLease l = 1;
+}

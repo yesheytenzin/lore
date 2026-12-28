@@ -1,0 +1,5 @@
+// expect-error: E0306
+fn bad() {
+    i32 x;
+    i32 y = x;
+}

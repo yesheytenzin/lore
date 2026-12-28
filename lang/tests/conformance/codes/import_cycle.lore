@@ -1,0 +1,3 @@
+// Registry fixture: E0340 import cycle (driver-level diagnostic).
+// expect-error: E0340
+// (not executed by the top-level conformance runner)

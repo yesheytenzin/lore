@@ -1,0 +1,35 @@
+// Valid ownership moves, borrows, views and last-use liveness.
+struct Point { x: i32, y: i32 }
+fn make_point() -> Point {}
+fn take_point(move p: Point) {}
+fn take_str(move s: str) {}
+fn inc(mut x: i32) { x = x + 1; }
+
+fn moves(c: bool, p: Point) {
+    take_point(move p);
+    p = make_point();
+    if c {
+        take_point(p);
+    } else {
+        take_point(move p);
+    }
+    if c {
+        p = make_point();
+    } else {
+        p = make_point();
+    }
+    take_point(move p);
+    take_str("ok");
+}
+
+fn views() -> i32 {
+    i32 x = 1;
+    view i32 v = &x;
+    i32 a = *v;
+    x = 2;
+    view mut i32 m = &mut x;
+    *m = a + 1;
+    i32 b = x;
+    inc(mut x);
+    return b;
+}

@@ -1,0 +1,7 @@
+// expect-error: E0304
+fn take(move x: i32) {}
+fn bad() {
+    linear i32 h = 1;
+    take(move h);
+    take(move h);
+}

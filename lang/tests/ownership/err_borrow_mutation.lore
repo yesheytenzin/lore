@@ -1,0 +1,7 @@
+// expect-error: E0302
+fn bad() {
+    i32 x = 1;
+    view i32 v = &x;
+    x = 2;
+    i32 y = *v;
+}

@@ -1,0 +1,54 @@
+// Standalone VM idiom test: recursion, loops, arrays, assertions.
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+
+fn fib(n: i32) -> i32 {
+  if n < 2 { return n; }
+  return fib(n - 1) + fib(n - 2);
+}
+
+fn fact(n: i32) -> i32 {
+  i32 acc = 1;
+  i32 i = 2;
+  while i <= n {
+    acc = acc * i;
+    i = i + 1;
+  }
+  return acc;
+}
+
+fn sum_array(xs: i32[4]) -> i32 {
+  i32 total = 0;
+  for x in xs {
+    total = total + x;
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  assert(fib(10) == 55);
+  assert(fact(5) == 120);
+  i32[4] a = [4, 8, 15, 16];
+  assert(sum_array(a) == 43);
+
+  i32 loops = 0;
+  i32 i = 0;
+  while i < 5 {
+    if i == 2 {
+      i = i + 1;
+      continue;
+    }
+    loops = loops + i;
+    i = i + 1;
+  }
+  assert(loops == 8);
+
+  print_i32(fib(10));
+  print_nl();
+  print_i32(fact(5));
+  print_nl();
+  print_i32(sum_array(a));
+  print_nl();
+  return 0;
+}

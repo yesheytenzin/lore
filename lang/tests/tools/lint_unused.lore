@@ -1,0 +1,15 @@
+fn main() -> i32 {
+    1 + 2;
+    i32 x = 3;
+    x * 2;
+    -x;
+    true;
+    // @allow(W0101)
+    4 + 5;
+    6 + 7; // @allow(W0101)
+    // @allow(W0101, "intentional")
+    8 + 9;
+    x = x + 1;
+    helper(x);
+    return x;
+}

@@ -1,0 +1,12 @@
+// unchecked and extern "C" and *i32 in a comment should not count as constructs
+fn bad(p: *i32) -> i32 {
+    unchecked {
+        i32 x = 1;
+    }
+    unchecked "justified reason" {
+        i32 y = 2;
+    }
+    return 0;
+}
+
+extern "C" fn c_noop() -> i32;

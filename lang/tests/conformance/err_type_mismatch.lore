@@ -1,0 +1,3 @@
+// test: type mismatch placeholder
+// expect-error: E0200
+fn f() -> i32 { return "not an int"; }

@@ -1,0 +1,12 @@
+fn main() -> i32 {
+  io_print_str("a");
+  io_print_str("b");
+  io_print_nl();
+  io_print_line("line");
+  io_print_i32_line(42);
+  io_print_i64_line(-7i64);
+  io_print_u32_line(9u32);
+  io_print_u64_line(10u64);
+  io_print_bool_line(true);
+  return 0;
+}

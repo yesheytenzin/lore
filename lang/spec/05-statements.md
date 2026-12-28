@@ -1,0 +1,251 @@
+# 05 — Statements and Control Flow
+
+Normative keywords follow RFC 2119. Statements execute in source order inside
+blocks; no statement is implicitly reordered. Expressions, evaluation order,
+and traps are defined in `04-expressions.md`.
+
+## §05.1 Blocks and scopes
+
+- A block `{ statement* }` introduces a lexical scope. Locals declared in the
+  block are visible from their declaration to the end of the block (no use
+  before declaration; forward use is `E0100`).
+- Items declared at module level are order-independent (`§02.1`); local
+  bindings and local `fn` items obey lexical order for their visible scope.
+- Scope exit executes, in this order: `defer` blocks in reverse declaration
+  order, then `errdefer` blocks when exiting via error propagation, then
+  automatic drops in reverse declaration order (`§05.10`, `§07.5`).
+- A block used as an expression (`{ expr }`, planned grammar primary) yields
+  its trailing expression value; blocks with no trailing expression are
+  `void`. Control flow that exits the block early (`return`, `?`, `break`)
+  makes the block value unavailable on those paths.
+- Shadowing an outer local in an inner block is permitted only for non-linear
+  values or after the outer value is moved/consumed; shadowing a live linear
+  value is rejected (`§07.4`). Shadowing a parameter in the same scope is
+  rejected to keep diagnostics unambiguous (reserved detail, register when
+  implemented).
+
+## §05.2 Local declarations
+
+- Form: `Type name = expr;` (`grammar.ebnf` `decl_stmt`). The type is
+  explicit; there is no `let` type inference and no `:=` (`plan/03-language.md` §1).
+- A declaration without an initializer (`Type name;`) is allowed only for
+  types that have a defined default initialization rule (planned for
+  non-linear, zeroable types) and MUST be definitely initialized on all paths
+  before any read (`§07.2`); reading uninitialized state is a compile error.
+- The initializer MUST be assignable to `Type` with no implicit numeric
+  conversion (`E0200`); arity errors for call initializers are `E0201`.
+- Declaring a local with `linear` type moves/borrows according to `§07.4`;
+  the binding must eventually be consumed exactly once on every path.
+- `mut` on a local binding is not part of the grammar; mutability flows from
+  the value's place and borrow mode (`§06.3`). Reassignment requires a
+  mutable binding or a path through a `view mut`; the rules are fixed in
+  Phase 2 and documented in `§07.3`.
+- A local's scope ends at the closing brace; returning a view of a local is
+  rejected (`§07.3`).
+
+## §05.3 Assignment
+
+- `place = expr;` assigns a new value to an initialized place, dropping the
+  previous value first (drop order `§07.5`). The right-hand side is fully
+  evaluated before the drop/store sequence; a trap during RHS evaluation
+  leaves the destination unchanged.
+- The left-hand side MUST be a mutable place: a local variable, a field
+  through a mutable path, an array/slice element through `view mut`, or an
+  `unchecked` raw pointer dereference (`§11`). Assignment to an immutable
+  place is a type error (`E0200`, detailed ownership code planned).
+- Compound assignments `+= -= *= /= %=` are equivalent to reading the place,
+  applying the operator (with its trap rules), and storing the result, with
+  the place evaluated once. They are pending Phase 1 freeze (`§01.6`).
+- Assignment of a moved-from local re-initializes it; after reassignment the
+  local is valid and may be read again (`§07.2`).
+- Assigning to a place while a view of that place is live is rejected
+  (`§07.3`), unless the view's last use has already occurred.
+- The value of an assignment expression is `void`; using it as a value is
+  `E0200`.
+
+## §05.4 `if`/`else`
+
+- `if cond { ... } else if cond2 { ... } else { ... }` evaluates `cond` as
+  `bool` (no truthiness, `§04.4`).
+- Exactly one branch executes; branches may be blocks or nested `if`. An
+  `else` block is optional; an `if` without `else` has type `void`.
+- Both branches of an `if` used in expression position MUST produce the same
+  type (or never diverge); otherwise `E0200`. Diverging branches (`return`,
+  panic/trap, infinite `loop`) unify with any type.
+- Conditions containing `defer` scope side effects keep the enclosing block
+  semantics; each branch is its own scope for drops/defer.
+- Multiple conditions (`if a && b`) are written with short-circuit operators;
+  there is no pattern-matching `if` in the initial grammar.
+
+## §05.5 `while`
+
+- `while cond { body }` evaluates `cond` (a `bool`) before each iteration; the
+  body executes while true. The condition's side effects are sequenced once
+  per iteration.
+- `break` exits the nearest enclosing loop; `continue` starts the next
+  iteration (condition re-evaluated). Labeled loops and labeled break/continue
+  are deferred (`§05.12`).
+- Loop contracts `invariant expr` and `decreases expr` are checked per
+  iteration in debug/verify per `§13.1`; the `decreases` expression must be a
+  well-founded integer measure supplied by the user.
+- Values moved inside a loop body require re-initialization on each path
+  before the next iteration if used again (`§07.2`); the borrow checker
+  models each iteration conservatively.
+- `while` has type `void`; `break` does not carry a value in the initial
+  language.
+
+## §05.6 `for`
+
+- `for x in expr { body }` iterates over a finite sequence as provided by the
+  collection/iterator protocol defined in the stdlib (`§18.7`); `x` is bound
+  per iteration and is a move or view according to the iterable's documented
+  ownership mode.
+- The iterable expression is evaluated once; iteration order is the
+  iterable's documented deterministic order (arrays and slices in index
+  order). Hidden allocation is forbidden (`plan/03-language.md` §2.1).
+- The loop variable's scope is the body only. `break`/`continue` follow
+  `§05.5`. Drops for per-iteration temporaries run at the end of each
+  iteration in reverse declaration order.
+- The iterator protocol places no hidden trait objects and no dynamic
+  dispatch; iteration is static (`§06.8`). Malformed iterables are `E0200`.
+
+## §05.7 `loop`
+
+- `loop { body }` repeats until a `break` exits. A `loop` with no reachable
+  `break` has type "never" and may unify with any expected type.
+- `loop` is the explicit unbounded loop; preference for `while`/`for` when a
+  condition or iterable exists is a style lint (reserved, not registered).
+- `break`/`continue` follow `§05.5`; a `loop` used as an expression returns
+  the value of its `break` only if the value-carrying break extension is
+  later accepted (currently deferred).
+
+## §05.8 `match`
+
+- `match scrutinee { arm* }` evaluates `scrutinee` once and selects the first
+  matching arm in source order. Arms have syntax
+  `pattern [if guard] => (block | expr) [,]` (`grammar.ebnf`).
+- Patterns: wildcard `_`, binding identifier, path/variant, literal, and
+  structured variant/struct/array patterns as the grammar formalizes them.
+  A binding pattern moves or borrows the matched value according to the
+  scrutinee's ownership mode; binding by value of a non-`Copy` scrutinee
+  moves it and is valid only when no later arm can observe it.
+- Guards (`if expr`) are `bool` and are evaluated only after the pattern
+  matches, in arm order; a side-effecting guard is permitted but its effects
+  are sequenced and deterministic.
+- Exhaustiveness: a `match` used as a statement or expression MUST be
+  exhaustive over the scrutinee's type unless it has an irrefutable wildcard
+  or binding arm. Non-exhaustive match is a compile-time error (reserved
+  diagnostic detail; register with feature). Reachability: an arm after an
+  irrefutable arm is flagged (reserved lint/error).
+- Exhaustiveness checking is syntactic over declared enum variants
+  (including guards not counted as covering a variant) and refined variants
+  when contracts are present; no row-polymorphism or open-world matching.
+- Match arm bodies that produce values must unify to the expected type
+  (`E0200`); `void` arms are allowed only when the match is a statement.
+- Destruction of matched payloads obeys `§07.5`; a moved payload is not
+  dropped again at scope exit, only the unmatched/remaining parts are.
+- Match ordering and diagnostics are deterministic; arm spans are primary,
+  scrutinee type span secondary.
+
+## §05.9 `return`, `break`, `continue`
+
+- `return expr?;` evaluates `expr` if present, checks it against the
+  function's declared return type (`E0200`), then runs cleanup (`defer`,
+  `errdefer` if appropriate, drops) in `§05.1` order before returning to the
+  caller.
+- `return` without an expression is valid only in functions returning `void`
+  or when the function has no return type; mismatch is `E0200`.
+- `break;` and `continue;` exit/continue the nearest enclosing loop
+  (`while`, `for`, `loop`); using them outside a loop is a compile error
+  (reserved code; syntax/type context). `break`/`continue` MUST run scope
+  cleanup for exited scopes.
+- `?` early return (`§04.9`) follows the same cleanup path as `return`.
+- `return`/`break`/`continue` in a `defer` block are rejected: defer bodies
+  cannot transfer control outward (`§05.10`). `return` inside `errdefer` is
+  also rejected.
+- Unreachable statements after a guaranteed-exit statement are rejected or
+  linted (see `§05.13`); the compiler MUST not silently drop side-effecting
+  unreachable code without a diagnostic.
+
+## §05.10 `defer` and `errdefer`
+
+- `defer { ... }` schedules the block to run exactly once when the enclosing
+  scope exits normally or via `return`/`break`/`continue`/`?`/panic-free
+  error return, after the statement that declared it has completed.
+- `errdefer { ... }` runs only when the scope exits through an error path:
+  `?` propagation returning `Err`/`None` or explicit error-return control
+  flow. Normal `return` of a success value does not run `errdefer`.
+- Multiple defers execute in reverse declaration order (LIFO). `errdefer`
+  blocks execute before normal `defer`/drop cleanup when both apply to the
+  same scope exit, or in a single LIFO order over declaration; the choice is
+  fixed as: all `defer` and `errdefer` blocks run together in reverse
+  declaration order, with an `errdefer` skipped on non-error exits. This
+  order is normative and tested.
+- Defer blocks MUST NOT: `return`, `break`, `continue`, propagate `?` outward,
+  capture a view whose origin is being destroyed in the same scope without
+  moving ownership into the defer, or consume a linear value owned by the
+  scope unless the defer is the designated consumer (`§07.4`).
+- Moving a linear resource into a `defer` block is permitted and is the
+  canonical cleanup pattern; the borrow checker treats the capture as a move
+  at defer declaration time and forbids use after.
+- A trap (defined runtime failure) does not run normal defers in the
+  initial runtime model unless the profile explicitly supports panic
+  unwinding; cleanup on trap is NOT guaranteed and code MUST NOT rely on it.
+  This is documented as abort-on-trap (`§08.3`).
+- Defer body diagnostics use the span of the defer statement and the
+  enclosing function frame; trap frames inside a defer report the defer's
+  source span.
+
+## §05.11 `goto` (deferred)
+
+- `goto` is NOT in the initial grammar and is deferred. If accepted later it
+  would be restricted to function-local labels with no jumping into a scope
+  with initialized values, no crossing of `defer`/`unchecked` blocks, and no
+  backward jumps over variable declarations. It MUST NOT bypass linear
+  consumption or drop obligations.
+- Until then, structured control flow (`if`, `while`, `for`, `loop`,
+  `match`, early `return`) is the only control transfer. `break`/`continue`
+  handle loop exits.
+
+## §05.12 Labeled loops (deferred)
+
+- Labeled loops (`'label: while ...`, `break 'label;`) are deferred.
+- If accepted, labels MUST be unique within a function, targets MUST be
+  enclosing loops, and `break`/`continue` cleanup MUST run all exited scopes
+  in the correct order. The grammar reserves no syntax yet; any addition
+  requires the design-review process (`plan/03-language.md` §8).
+
+## §05.13 Guaranteed return and reachability
+
+- A non-`void` function MUST return on every reachable control-flow path
+  (explicit `return`, `?` early return typed compatibly, or a diverging
+  expression/statement such as `loop` with no break). Otherwise the compiler
+  reports a missing-return error (reserved diagnostic detail; register with
+  feature).
+- A `void` function may fall off the end; implicit return of `void` is
+  well-defined and runs scope cleanup.
+- Statements after a guaranteed-exit statement in the same block are
+  unreachable; the compiler SHOULD report a diagnostic (unreachable code)
+  rather than silently discarding them. The initial skeleton keeps this as a
+  planned lint/error to be registered in `diagnostics.md`.
+- Exhaustiveness of `match` and loop/divergence analysis determine "never"
+  paths: `match` with all arms diverging is a guaranteed exit; `if`/`else`
+  where both branches exit is a guaranteed exit.
+- `main` has the entry rules in `§06.14`: it may return `void`, an integer
+  exit status, or a `Result`/error type processed by the runtime.
+
+## §05.14 Statement diagnostics and limits
+
+- Syntax errors in statements use `E0001`/`E0002` with exact spans
+  (`02-grammar.md` §02.5). Unknown names use `E0100`.
+- Wrong condition types, mismatched branch/arm/return types are `E0200`;
+  wrong call argument counts in expressions are `E0201`.
+- All other statement semantics (unreachable code, missing return, break
+  outside loop, invalid defer capture, non-exhaustive match) are reserved
+  and MUST be added to `spec/diagnostics.md` with conformance tests before
+  being emitted.
+- Parser/checker limits (nesting depth 512, bounded block size) apply per
+  `§01.7`; exceeding them emits `E0001` with the limit named, never stack
+  overflow.
+- Statement checking order is deterministic (source order, then nested
+  scopes), satisfying the single-diagnostic-by-default rule in `§08.5`.

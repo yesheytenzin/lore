@@ -1,0 +1,10 @@
+fn malformed() {
+    // waiver: MISSING-REASON
+    unchecked "ok reason" {
+        i32 x = 1;
+    }
+    // waiver:
+    unchecked "second reason" {
+        i32 y = 2;
+    }
+}

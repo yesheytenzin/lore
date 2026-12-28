@@ -1,0 +1,3 @@
+// test: hello placeholder (language syntax not implemented in scaffold yet)
+// expect: hello
+fn main() -> i32 { return 0; }

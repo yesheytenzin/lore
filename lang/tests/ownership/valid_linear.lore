@@ -1,0 +1,39 @@
+// Linear values consumed exactly once on every path.
+linear struct Fd { x: i32 }
+// @linear Res
+struct Res { x: i32 }
+linear type Ticket = i32;
+fn consume(move x: i32) {}
+
+fn once() {
+    linear i32 h = 1;
+    consume(move h);
+}
+
+fn branch(c: bool) {
+    linear i32 h = 1;
+    if c {
+        consume(move h);
+    } else {
+        consume(move h);
+    }
+}
+
+fn via_defer() {
+    linear i32 h = 1;
+    defer { consume(move h); }
+}
+
+fn as_return() -> linear i32 {
+    linear i32 h = 1;
+    return h;
+}
+
+fn named() {
+    Fd f = 1;
+    consume(move f);
+    Res r = 1;
+    consume(move r);
+    Ticket t = 1;
+    consume(move t);
+}

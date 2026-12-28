@@ -1,0 +1,8 @@
+type Month = u8 where 1 <= self <= 12;
+type Bounded = u8 where self <= 255;
+
+fn month_ge(m: Month) -> u8
+  ensures result >= 1
+{
+  return m;
+}

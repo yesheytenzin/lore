@@ -1,0 +1,3 @@
+// test: undefined name placeholder
+// expect-error: E0100
+fn f() -> i32 { return missing_name; }

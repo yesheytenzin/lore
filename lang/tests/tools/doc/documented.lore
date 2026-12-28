@@ -1,0 +1,55 @@
+//! Module documentation for documented.lore.
+//! Second line with UTF-8: café ✓.
+
+/// A public constant.
+pub const LIMIT: i32 = 10;
+
+/// A private helper constant (documented but not required).
+const HIDDEN: i32 = 3;
+
+/// Point in 2D space.
+/// Second line of the struct docs.
+pub struct Point {
+    /// X coordinate.
+    x: i32,
+    y: i32,
+}
+
+/// A shape enum.
+pub enum Shape {
+    Empty,
+    Circle(i32),
+}
+
+/// Alias for a 32-bit integer.
+pub type Count = i32;
+
+/// Global counter.
+pub global counter: u32 = 0;
+
+/// Add two integers.
+///
+/// Example:
+/// ```lang
+/// add(1, 2)
+/// ```
+pub fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn private_helper(x: i32) -> i32 {
+    return x + 1;
+}
+
+/// A named trait.
+pub trait Named {
+    fn name(p: Point) -> i32;
+}
+
+/// Extern declaration.
+extern "C" fn puts(s: str) -> i32;
+
+/// A test case.
+test "documented test" {
+    i32 x = 1 + 2;
+}

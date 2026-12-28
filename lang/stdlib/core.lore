@@ -1,0 +1,188 @@
+// Lang standard library: core scalar helpers, limits, copy/swap helpers.
+//
+// Functions are pure and deterministic. Arithmetic overflow is the language's
+// normal checked arithmetic (runtime trap R0002), so e.g. `core_abs_i32` traps
+// for `i32::MIN`, whose negation is not representable in `i32`.
+
+// ---- signed 32-bit ------------------------------------------------------
+
+/// Smaller of two `i32` values.
+pub fn core_min_i32(a: i32, b: i32) -> i32 {
+  if a < b { return a; }
+  return b;
+}
+
+/// Larger of two `i32` values.
+pub fn core_max_i32(a: i32, b: i32) -> i32 {
+  if a > b { return a; }
+  return b;
+}
+
+/// Absolute value of an `i32`; traps on `i32::MIN`.
+pub fn core_abs_i32(x: i32) -> i32 {
+  if x < 0 { return -x; }
+  return x;
+}
+
+/// Clamp `x` to `[lo, hi]` (requires `lo <= hi`; returns `lo` if `lo > hi`).
+pub fn core_clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+  if lo > hi { return lo; }
+  if x < lo { return lo; }
+  if x > hi { return hi; }
+  return x;
+}
+
+/// Sign of an `i32`: -1, 0, or 1.
+pub fn core_sign_i32(x: i32) -> i32 {
+  if x < 0 { return -1; }
+  if x > 0 { return 1; }
+  return 0;
+}
+
+// ---- signed 64-bit ------------------------------------------------------
+
+/// Smaller of two `i64` values.
+pub fn core_min_i64(a: i64, b: i64) -> i64 {
+  if a < b { return a; }
+  return b;
+}
+
+/// Larger of two `i64` values.
+pub fn core_max_i64(a: i64, b: i64) -> i64 {
+  if a > b { return a; }
+  return b;
+}
+
+/// Absolute value of an `i64`; traps on `i64::MIN`.
+pub fn core_abs_i64(x: i64) -> i64 {
+  if x < 0 { return -x; }
+  return x;
+}
+
+/// Clamp `x` to `[lo, hi]` (requires `lo <= hi`).
+pub fn core_clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+  if lo > hi { return lo; }
+  if x < lo { return lo; }
+  if x > hi { return hi; }
+  return x;
+}
+
+// ---- unsigned -----------------------------------------------------------
+
+/// Smaller of two `u32` values.
+pub fn core_min_u32(a: u32, b: u32) -> u32 {
+  if a < b { return a; }
+  return b;
+}
+
+/// Larger of two `u32` values.
+pub fn core_max_u32(a: u32, b: u32) -> u32 {
+  if a > b { return a; }
+  return b;
+}
+
+/// Clamp `x` to `[lo, hi]` for `u32`.
+pub fn core_clamp_u32(x: u32, lo: u32, hi: u32) -> u32 {
+  if lo > hi { return lo; }
+  if x < lo { return lo; }
+  if x > hi { return hi; }
+  return x;
+}
+
+/// Smaller of two `u64` values.
+pub fn core_min_u64(a: u64, b: u64) -> u64 {
+  if a < b { return a; }
+  return b;
+}
+
+/// Larger of two `u64` values.
+pub fn core_max_u64(a: u64, b: u64) -> u64 {
+  if a > b { return a; }
+  return b;
+}
+
+/// Clamp `x` to `[lo, hi]` for `u64`.
+pub fn core_clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+  if lo > hi { return lo; }
+  if x < lo { return lo; }
+  if x > hi { return hi; }
+  return x;
+}
+
+// ---- copy / swap helpers ------------------------------------------------
+// Parameters are passed by value in the current VM; functional helpers return
+// copied values instead of mutating caller storage.
+
+/// Return a copy of an `i32`.
+pub fn core_copy_i32(x: i32) -> i32 {
+  return x;
+}
+
+/// Return a copy of an `i64`.
+pub fn core_copy_i64(x: i64) -> i64 {
+  return x;
+}
+
+/// Return a copy of a `str` value.
+pub fn core_copy_str(s: str) -> str {
+  return s;
+}
+
+/// Return `[b, a]` as a two-element `i32` array.
+pub fn core_swap_pair_i32(a: i32, b: i32) -> i32[2] {
+  return [b, a];
+}
+
+/// Return `[b, a]` as a two-element `i64` array.
+pub fn core_swap_pair_i64(a: i64, b: i64) -> i64[2] {
+  return [b, a];
+}
+
+// ---- integer limits -----------------------------------------------------
+// Limits are exposed as functions because top-level `const` values are not
+// yet evaluated by the VM.
+
+/// Minimum value of `i8`.
+pub fn core_i8_min() -> i8 { return -128; }
+
+/// Maximum value of `i8`.
+pub fn core_i8_max() -> i8 { return 127; }
+
+/// Minimum value of `i16`.
+pub fn core_i16_min() -> i16 { return -32767i16 - 1i16; }
+
+/// Maximum value of `i16`.
+pub fn core_i16_max() -> i16 { return 32767; }
+
+/// Minimum value of `i32`.
+pub fn core_i32_min() -> i32 { return -2147483647 - 1; }
+
+/// Maximum value of `i32`.
+pub fn core_i32_max() -> i32 { return 2147483647; }
+
+/// Minimum value of `i64`.
+pub fn core_i64_min() -> i64 { return -9223372036854775807i64 - 1i64; }
+
+/// Maximum value of `i64`.
+pub fn core_i64_max() -> i64 { return 9223372036854775807i64; }
+
+/// Maximum value of `u8`.
+pub fn core_u8_max() -> u8 { return 255; }
+
+/// Maximum value of `u16`.
+pub fn core_u16_max() -> u16 { return 65535; }
+
+/// Maximum value of `u32`.
+pub fn core_u32_max() -> u32 { return 4294967295; }
+
+/// Maximum value of `u64`.
+pub fn core_u64_max() -> u64 { return 18446744073709551615u64; }
+
+/// Minimum value of `isize` (64-bit target scaffold).
+pub fn core_isize_min() -> isize { return -9223372036854775807isize - 1isize; }
+
+/// Maximum value of `isize` (64-bit target scaffold).
+pub fn core_isize_max() -> isize { return 9223372036854775807isize; }
+
+/// Maximum value of `usize` (64-bit target scaffold).
+pub fn core_usize_max() -> usize { return 18446744073709551615usize; }
