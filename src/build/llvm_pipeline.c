@@ -13,8 +13,10 @@
 #include "../ir/verify.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,8 +26,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define LANG_LLVM_TOOL_PATH_MAX 4096
-#define LANG_LLVM_ARG_MAX 128
+#define LANG_LLVM_TOOL_PATH_MAX LANG_LLVM_PIPELINE_TOOL_PATH_MAX
+#define LANG_LLVM_ARG_MAX 1024
+#define LANG_LLVM_MAX_PGO_RUNS 1000
 #define LANG_LLVM_RUNTIME_ENV "LANG_LLVM_RUNTIME"
 #define LANG_LLVM_RUNTIME_REL "src/runtime/librt_x64.S"
 
@@ -41,6 +44,7 @@ void lang_llvm_pipeline_options_init(LangLlvmPipelineOptions *options) {
   options->opt_level = 2;
   options->input_kind = LANG_LLVM_INPUT_AUTO;
   options->pgo_mode = LANG_LLVM_PGO_NONE;
+  options->pgo_runs = 1;
   options->random_seed = LANG_LLVM_PIPELINE_DEFAULT_SEED;
 }
 
@@ -53,6 +57,7 @@ void lang_llvm_pipeline_report_init(LangLlvmPipelineReport *report) {
   report->pgo = LANG_LLVM_STAGE_SKIPPED;
   report->autofdo = LANG_LLVM_STAGE_SKIPPED;
   report->bolt = LANG_LLVM_STAGE_SKIPPED;
+  snprintf(report->bolt_detail, sizeof(report->bolt_detail), "%s", "disabled");
 }
 
 const char *lang_llvm_pipeline_stage_status_name(LangLlvmStageStatus status) {
@@ -616,27 +621,8 @@ static int looks_like_llvm_ir(const char *path) {
 /* Tool lookup and process execution                                      */
 /* ---------------------------------------------------------------------- */
 
-static int resolve_tool(const char *override_path, const char *env_name,
-                        const char *fallback, char *out, size_t out_size) {
-  const char *choice = NULL;
-  if (override_path != NULL && override_path[0] != '\0') {
-    choice = override_path;
-  } else if (env_name != NULL) {
-    const char *env = getenv(env_name);
-    if (env != NULL && env[0] != '\0') {
-      choice = env;
-    }
-  }
-  if (choice == NULL) {
-    choice = fallback;
-  }
-  if (strchr(choice, '/') != NULL) {
-    if (!is_executable_file(choice) || strlen(choice) >= out_size) {
-      return 0;
-    }
-    strcpy(out, choice);
-    return 1;
-  }
+static int search_path_for_exact(const char *name, char *out,
+                                 size_t out_size) {
   const char *path_env = getenv("PATH");
   if (path_env == NULL || path_env[0] == '\0') {
     path_env = "/usr/local/bin:/usr/bin:/bin";
@@ -648,12 +634,12 @@ static int resolve_tool(const char *override_path, const char *env_name,
     char cand[LANG_LLVM_TOOL_PATH_MAX];
     int n;
     if (seg_len == 0) {
-      n = snprintf(cand, sizeof(cand), "./%s", choice);
+      n = snprintf(cand, sizeof(cand), "./%s", name);
     } else {
       if (seg_len > 4000u) {
         seg_len = 4000u;
       }
-      n = snprintf(cand, sizeof(cand), "%.*s/%s", (int)seg_len, p, choice);
+      n = snprintf(cand, sizeof(cand), "%.*s/%s", (int)seg_len, p, name);
     }
     if (n > 0 && (size_t)n < sizeof(cand) && is_executable_file(cand) &&
         (size_t)n < out_size) {
@@ -666,6 +652,252 @@ static int resolve_tool(const char *override_path, const char *env_name,
     p = colon + 1;
   }
   return 0;
+}
+
+static int parse_version_number(const char *text, int *out_version) {
+  if (text == NULL || text[0] == '\0') {
+    return 0;
+  }
+  int value = 0;
+  for (const char *p = text; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9') {
+      return 0;
+    }
+    int digit = (int)(*p - '0');
+    if (value > (INT_MAX - digit) / 10) {
+      return 0;
+    }
+    value = value * 10 + digit;
+  }
+  *out_version = value;
+  return 1;
+}
+
+static int parse_prefixed_version(const char *name, const char *prefix,
+                                  int *out_version) {
+  size_t plen = strlen(prefix);
+  if (strncmp(name, prefix, plen) != 0) {
+    return 0;
+  }
+  return parse_version_number(name + plen, out_version);
+}
+
+static void consider_tool_candidate(const char *path, int version,
+                                    char *best_path, size_t best_size,
+                                    int *best_version, int *have_best) {
+  if (!is_executable_file(path) || strlen(path) >= best_size) {
+    return;
+  }
+  if (!*have_best || version > *best_version ||
+      (version == *best_version && strcmp(path, best_path) < 0)) {
+    strcpy(best_path, path);
+    *best_version = version;
+    *have_best = 1;
+  }
+}
+
+static void scan_dir_for_versioned_tool(const char *dir, const char *prefix,
+                                        char *best_path, size_t best_size,
+                                        int *best_version, int *have_best) {
+  DIR *d = opendir(dir);
+  if (d == NULL) {
+    return;
+  }
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    int version = 0;
+    if (!parse_prefixed_version(ent->d_name, prefix, &version)) {
+      continue;
+    }
+    char *candidate = join_path(dir, ent->d_name);
+    if (candidate == NULL) {
+      continue;
+    }
+    consider_tool_candidate(candidate, version, best_path, best_size,
+                            best_version, have_best);
+    free(candidate);
+  }
+  (void)closedir(d);
+}
+
+static int search_path_versioned(const char *base, char *out,
+                                 size_t out_size) {
+  char prefix[128];
+  int pn = snprintf(prefix, sizeof(prefix), "%s-", base);
+  if (pn <= 0 || (size_t)pn >= sizeof(prefix)) {
+    return 0;
+  }
+  char best[LANG_LLVM_TOOL_PATH_MAX];
+  best[0] = '\0';
+  int have_best = 0;
+  int best_version = 0;
+  const char *path_env = getenv("PATH");
+  if (path_env == NULL || path_env[0] == '\0') {
+    path_env = "/usr/local/bin:/usr/bin:/bin";
+  }
+  const char *p = path_env;
+  char seg[LANG_LLVM_TOOL_PATH_MAX];
+  for (;;) {
+    const char *colon = strchr(p, ':');
+    size_t seg_len = colon != NULL ? (size_t)(colon - p) : strlen(p);
+    if (seg_len == 0) {
+      seg[0] = '.';
+      seg[1] = '\0';
+    } else {
+      if (seg_len >= sizeof(seg)) {
+        seg_len = sizeof(seg) - 1u;
+      }
+      memcpy(seg, p, seg_len);
+      seg[seg_len] = '\0';
+    }
+    scan_dir_for_versioned_tool(seg, prefix, best, sizeof(best),
+                                &best_version, &have_best);
+    if (colon == NULL) {
+      break;
+    }
+    p = colon + 1;
+  }
+  if (have_best && strlen(best) < out_size) {
+    strcpy(out, best);
+    return 1;
+  }
+  return 0;
+}
+
+static int search_standard_llvm_dirs(const char *tool_name, char *out,
+                                     size_t out_size) {
+  static const char *const direct_dirs[] = {
+      "/usr/local/opt/llvm/bin", "/opt/homebrew/opt/llvm/bin",
+      "/usr/local/llvm/bin",     "/opt/llvm/bin",
+      "/usr/lib/llvm/bin",       "/usr/lib64/llvm/bin",
+      NULL};
+  for (size_t i = 0; direct_dirs[i] != NULL; i++) {
+    char *candidate = join_path(direct_dirs[i], tool_name);
+    if (candidate == NULL) {
+      continue;
+    }
+    int ok = is_executable_file(candidate) &&
+             strlen(candidate) < out_size;
+    if (ok) {
+      strcpy(out, candidate);
+    }
+    free(candidate);
+    if (ok) {
+      return 1;
+    }
+  }
+  static const char *const parents[] = {"/usr/lib", "/usr/lib64",
+                                        "/usr/local", "/opt", NULL};
+  char tool_prefix[128];
+  int tpn = snprintf(tool_prefix, sizeof(tool_prefix), "%s-", tool_name);
+  char best[LANG_LLVM_TOOL_PATH_MAX];
+  best[0] = '\0';
+  int have_best = 0;
+  int best_version = 0;
+  for (size_t i = 0; parents[i] != NULL; i++) {
+    DIR *d = opendir(parents[i]);
+    if (d == NULL) {
+      continue;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+      int llvm_version = 0;
+      if (!parse_prefixed_version(ent->d_name, "llvm-", &llvm_version)) {
+        continue;
+      }
+      char *llvm_dir = join_path(parents[i], ent->d_name);
+      if (llvm_dir == NULL) {
+        continue;
+      }
+      char *bin_dir = join_path(llvm_dir, "bin");
+      if (bin_dir == NULL) {
+        free(llvm_dir);
+        continue;
+      }
+      char *candidate = join_path(bin_dir, tool_name);
+      if (candidate != NULL) {
+        consider_tool_candidate(candidate, llvm_version, best, sizeof(best),
+                                &best_version, &have_best);
+        free(candidate);
+      }
+      if (tpn > 0 && (size_t)tpn < sizeof(tool_prefix)) {
+        scan_dir_for_versioned_tool(bin_dir, tool_prefix, best, sizeof(best),
+                                    &best_version, &have_best);
+      }
+      free(bin_dir);
+      free(llvm_dir);
+    }
+    (void)closedir(d);
+  }
+  if (have_best && strlen(best) < out_size) {
+    strcpy(out, best);
+    return 1;
+  }
+  return 0;
+}
+
+static int resolve_tool_ex(const char *override_path, const char *env_name,
+                           const char *fallback, int allow_bolt_discovery,
+                           char *out, size_t out_size) {
+  const char *choice = NULL;
+  int explicit_choice = 0;
+  if (override_path != NULL && override_path[0] != '\0') {
+    choice = override_path;
+    explicit_choice = 1;
+  } else if (env_name != NULL) {
+    const char *env = getenv(env_name);
+    if (env != NULL && env[0] != '\0') {
+      choice = env;
+      explicit_choice = 1;
+    }
+  }
+  if (choice == NULL) {
+    choice = fallback;
+  }
+  if (strchr(choice, '/') != NULL) {
+    if (!is_executable_file(choice) || strlen(choice) >= out_size) {
+      return 0;
+    }
+    strcpy(out, choice);
+    return 1;
+  }
+  if (search_path_for_exact(choice, out, out_size)) {
+    return 1;
+  }
+  if (!explicit_choice && allow_bolt_discovery) {
+    if (search_path_versioned(fallback, out, out_size)) {
+      return 1;
+    }
+    if (search_standard_llvm_dirs(fallback, out, out_size)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int resolve_tool(const char *override_path, const char *env_name,
+                        const char *fallback, char *out, size_t out_size) {
+  return resolve_tool_ex(override_path, env_name, fallback, 0, out, out_size);
+}
+
+/* Discover BOLT from an explicit override, LLVM_BOLT/LLVM_BOLT_PATH, an
+ * unversioned llvm-bolt on PATH, a versioned llvm-bolt-<N> on PATH (highest
+ * version wins), or standard LLVM installation directories. Explicit
+ * overrides never fall back to automatic discovery. */
+static int resolve_bolt_tool(const char *override_path, char *out,
+                             size_t out_size) {
+  if (override_path != NULL && override_path[0] != '\0') {
+    return resolve_tool_ex(override_path, NULL, "llvm-bolt", 1, out,
+                           out_size);
+  }
+  const char *env = getenv("LLVM_BOLT");
+  if (env == NULL || env[0] == '\0') {
+    env = getenv("LLVM_BOLT_PATH");
+  }
+  if (env != NULL && env[0] != '\0') {
+    return resolve_tool_ex(env, NULL, "llvm-bolt", 1, out, out_size);
+  }
+  return resolve_tool_ex(NULL, NULL, "llvm-bolt", 1, out, out_size);
 }
 
 typedef struct LangArgv {
@@ -902,8 +1134,38 @@ typedef struct PipelineCtx {
   char *librt_obj;
   char *link_out;
   char *bolt_out;
-  char *auto_raw_path;
+  char **pgo_raw_paths;
+  int *pgo_raw_auto;
+  int pgo_raw_count;
 } PipelineCtx;
+
+static void ctx_free_raw_paths(PipelineCtx *ctx) {
+  if (ctx->pgo_raw_paths != NULL) {
+    for (int i = 0; i < ctx->pgo_raw_count; i++) {
+      free(ctx->pgo_raw_paths[i]);
+    }
+    free(ctx->pgo_raw_paths);
+  }
+  free(ctx->pgo_raw_auto);
+  ctx->pgo_raw_paths = NULL;
+  ctx->pgo_raw_auto = NULL;
+  ctx->pgo_raw_count = 0;
+}
+
+/* Unlink PGO raw profiles created by this build. `auto_only` removes only
+ * pipeline-generated raw paths (explicit pgo_raw_profile_path bases are kept
+ * after a successful merge). */
+static void ctx_unlink_raw_paths(PipelineCtx *ctx, int auto_only) {
+  for (int i = 0; i < ctx->pgo_raw_count; i++) {
+    if (ctx->pgo_raw_paths == NULL || ctx->pgo_raw_paths[i] == NULL) {
+      continue;
+    }
+    if (auto_only && (ctx->pgo_raw_auto == NULL || !ctx->pgo_raw_auto[i])) {
+      continue;
+    }
+    (void)unlink(ctx->pgo_raw_paths[i]);
+  }
+}
 
 static void ctx_dispose(PipelineCtx *ctx, int keep_temps,
                         LangLlvmPipelineReport *report) {
@@ -941,7 +1203,7 @@ static void ctx_dispose(PipelineCtx *ctx, int keep_temps,
   free(ctx->librt_obj);
   free(ctx->link_out);
   free(ctx->bolt_out);
-  free(ctx->auto_raw_path);
+  ctx_free_raw_paths(ctx);
   memset(ctx, 0, sizeof(*ctx));
 }
 
@@ -968,6 +1230,15 @@ static int validate_options(const LangLlvmPipelineOptions *opts) {
   }
   if (opts->train_argc < 0 || (opts->train_argc > 0 && opts->train_argv == NULL)) {
     fprintf(stderr, "lang: error: invalid PGO training arguments\n");
+    return 2;
+  }
+  if (opts->pgo_runs < 1) {
+    fprintf(stderr, "lang: error: PGO training runs must be >= 1\n");
+    return 2;
+  }
+  if (opts->pgo_runs > LANG_LLVM_MAX_PGO_RUNS) {
+    fprintf(stderr, "lang: error: PGO training runs must be <= %d\n",
+            LANG_LLVM_MAX_PGO_RUNS);
     return 2;
   }
   if (opts->pgo_train && opts->pgo_mode != LANG_LLVM_PGO_GENERATE) {
@@ -1014,6 +1285,8 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
   if (vrc != 0) {
     return vrc;
   }
+  snprintf(rep->bolt_detail, sizeof(rep->bolt_detail), "%s",
+           options->bolt ? "not_run" : "disabled");
 
   const char *seed = options->random_seed;
   if (seed == NULL || seed[0] == '\0') {
@@ -1119,8 +1392,15 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
       resolve_tool(options->llvm_profdata_path, "LLVM_PROFDATA",
                    "llvm-profdata", profdata_path, sizeof(profdata_path));
   rep->llvm_bolt_available =
-      resolve_tool(options->llvm_bolt_path, "LLVM_BOLT", "llvm-bolt",
-                   bolt_path, sizeof(bolt_path));
+      resolve_bolt_tool(options->llvm_bolt_path, bolt_path, sizeof(bolt_path));
+  if (rep->llvm_bolt_available) {
+    snprintf(rep->bolt_tool, sizeof(rep->bolt_tool), "%s", bolt_path);
+  } else {
+    rep->bolt_tool[0] = '\0';
+    if (options->bolt) {
+      snprintf(rep->bolt_detail, sizeof(rep->bolt_detail), "%s", "not_found");
+    }
+  }
 
   /* The LLVM backend declares the shared runtime ABI v2 helpers; assemble
    * src/runtime/librt_x64.S once and link it into every executable build. */
@@ -1230,59 +1510,117 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
     rep->pgo = use_pgo_use ? LANG_LLVM_STAGE_USED : LANG_LLVM_STAGE_FALLBACK;
   }
 
-  /* PGO generation: train the instrumented binary and merge the raw profile
-   * with llvm-profdata when available. */
+  /* PGO generation: train the instrumented binary N times (distinct raw
+   * paths) and merge all raw profiles with llvm-profdata when available. */
   if (pgo_generate) {
     rep->pgo_instrumented = 1;
     if (!options->pgo_train) {
       rep->pgo = LANG_LLVM_STAGE_USED;
     } else {
-      const char *raw_path = options->pgo_raw_profile_path;
-      char *auto_raw = NULL;
-      if (raw_path == NULL || raw_path[0] == '\0') {
-        auto_raw = concat_strings(options->pgo_profile_path, ".raw");
-        if (auto_raw == NULL) {
+      int runs = options->pgo_runs;
+      int auto_raw = (options->pgo_raw_profile_path == NULL ||
+                      options->pgo_raw_profile_path[0] == '\0');
+      const char *raw_base = auto_raw ? NULL : options->pgo_raw_profile_path;
+      char *auto_base = NULL;
+      if (auto_raw) {
+        auto_base = concat_strings(options->pgo_profile_path, ".raw");
+        if (auto_base == NULL) {
           fprintf(stderr, "lang: error: out of memory\n");
           result = 2;
           goto cleanup;
         }
-        ctx.auto_raw_path = auto_raw;
-        raw_path = auto_raw;
+        raw_base = auto_base;
       }
-      (void)unlink(raw_path);
-      LangArgv train;
-      argv_init(&train);
-      argv_add(&train, ctx.link_out);
+      ctx.pgo_raw_paths =
+          (char **)calloc((size_t)runs, sizeof(char *));
+      ctx.pgo_raw_auto = (int *)calloc((size_t)runs, sizeof(int));
+      if (ctx.pgo_raw_paths == NULL || ctx.pgo_raw_auto == NULL) {
+        free(auto_base);
+        fprintf(stderr, "lang: error: out of memory\n");
+        result = 2;
+        goto cleanup;
+      }
+      ctx.pgo_raw_count = runs;
+      int path_oom = 0;
+      for (int i = 0; i < runs; i++) {
+        char *path = NULL;
+        if (runs == 1) {
+          size_t len = strlen(raw_base);
+          path = (char *)malloc(len + 1u);
+          if (path != NULL) {
+            memcpy(path, raw_base, len + 1u);
+          }
+        } else {
+          char suffix[32];
+          int sn = snprintf(suffix, sizeof(suffix), ".%d", i);
+          if (sn <= 0 || (size_t)sn >= sizeof(suffix)) {
+            path_oom = 1;
+            break;
+          }
+          path = concat_strings(raw_base, suffix);
+        }
+        if (path == NULL) {
+          path_oom = 1;
+          break;
+        }
+        ctx.pgo_raw_paths[i] = path;
+        ctx.pgo_raw_auto[i] = auto_raw ? 1 : 0;
+      }
+      free(auto_base);
+      auto_base = NULL;
+      if (path_oom) {
+        fprintf(stderr, "lang: error: out of memory\n");
+        result = 2;
+        goto cleanup;
+      }
       for (int i = 0; i < options->train_argc; i++) {
         if (options->train_argv == NULL || options->train_argv[i] == NULL) {
-          argv_free(&train);
           fprintf(stderr, "lang: error: invalid PGO training arguments\n");
           result = 2;
           goto cleanup;
         }
-        argv_add(&train, options->train_argv[i]);
       }
-      int trc = run_process(&train, "LLVM_PROFILE_FILE", raw_path,
-                            options->verbose, 1);
-      argv_free(&train);
-      if (trc != 0) {
-        fprintf(stderr, "lang: error: PGO training run failed\n");
-        result = 1;
-        goto cleanup;
+      for (int run_index = 0; run_index < runs; run_index++) {
+        const char *raw_path = ctx.pgo_raw_paths[run_index];
+        (void)unlink(raw_path);
+        LangArgv train;
+        argv_init(&train);
+        argv_add(&train, ctx.link_out);
+        for (int i = 0; i < options->train_argc; i++) {
+          argv_add(&train, options->train_argv[i]);
+        }
+        int trc = run_process(&train, "LLVM_PROFILE_FILE", raw_path,
+                              options->verbose, 1);
+        argv_free(&train);
+        if (trc != 0) {
+          fprintf(stderr, "lang: error: PGO training run %d/%d failed\n",
+                  run_index + 1, runs);
+          ctx_unlink_raw_paths(&ctx, 0);
+          rep->pgo = LANG_LLVM_STAGE_FAILED;
+          result = 1;
+          goto cleanup;
+        }
+        rep->pgo_runs++;
+        if (!is_nonempty_file(raw_path)) {
+          fprintf(stderr,
+                  "lang: error: PGO training run %d/%d produced no raw "
+                  "profile '%s'\n",
+                  run_index + 1, runs, raw_path);
+          ctx_unlink_raw_paths(&ctx, 0);
+          rep->pgo = LANG_LLVM_STAGE_FAILED;
+          result = 1;
+          goto cleanup;
+        }
+        rep->pgo_trained_raws++;
       }
       rep->pgo_trained = 1;
-      if (!is_nonempty_file(raw_path)) {
-        fprintf(stderr,
-                "lang: error: PGO training run produced no raw profile '%s'\n",
-                raw_path);
-        result = 1;
-        goto cleanup;
-      }
       if (!rep->llvm_profdata_available) {
         fprintf(stderr,
                 "lang: warning: llvm-profdata not found; skipping profile "
-                "merge (raw profile kept at '%s')\n",
-                raw_path);
+                "merge (retained %d raw profile%s, starting at '%s')\n",
+                rep->pgo_trained_raws,
+                rep->pgo_trained_raws == 1 ? "" : "s",
+                ctx.pgo_raw_paths[0]);
         rep->pgo = LANG_LLVM_STAGE_FALLBACK;
         rep->pgo_profile_written = 0;
       } else {
@@ -1292,21 +1630,24 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
         argv_add(&merge, profdata_path);
         argv_add(&merge, "merge");
         argv_add(&merge, "-sparse");
-        argv_add(&merge, raw_path);
+        for (int i = 0; i < runs; i++) {
+          argv_add(&merge, ctx.pgo_raw_paths[i]);
+        }
         argv_add(&merge, "-o");
         argv_add(&merge, options->pgo_profile_path);
         int mrc = run_process(&merge, NULL, NULL, options->verbose, 0);
         argv_free(&merge);
         if (mrc != 0) {
           fprintf(stderr, "lang: error: llvm-profdata merge failed\n");
+          (void)unlink(options->pgo_profile_path);
+          ctx_unlink_raw_paths(&ctx, 0);
+          rep->pgo = LANG_LLVM_STAGE_FAILED;
           result = 1;
           goto cleanup;
         }
         rep->pgo_profile_written = 1;
         rep->pgo = LANG_LLVM_STAGE_USED;
-        if (auto_raw != NULL) {
-          (void)unlink(auto_raw);
-        }
+        ctx_unlink_raw_paths(&ctx, 1);
       }
     }
   }
@@ -1318,7 +1659,12 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
       fprintf(stderr,
               "lang: warning: llvm-bolt not found; skipping BOLT\n");
       rep->bolt = LANG_LLVM_STAGE_SKIPPED;
+      snprintf(rep->bolt_detail, sizeof(rep->bolt_detail), "%s",
+               "not_found");
     } else {
+      int profile_requested = options->bolt_profile_path != NULL &&
+                              options->bolt_profile_path[0] != '\0';
+      int profile_readable = 0;
       (void)unlink(ctx.bolt_out);
       LangArgv bolt;
       argv_init(&bolt);
@@ -1329,10 +1675,10 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
       argv_add(&bolt, "-reorder-blocks=ext-tsp");
       argv_add(&bolt, "-reorder-functions=hfsort");
       argv_add(&bolt, "-split-functions");
-      if (options->bolt_profile_path != NULL &&
-          options->bolt_profile_path[0] != '\0') {
+      if (profile_requested) {
         if (is_regular_readable(options->bolt_profile_path)) {
           argv_addf(&bolt, "-data=%s", options->bolt_profile_path);
+          profile_readable = 1;
         } else {
           fprintf(stderr,
                   "lang: warning: BOLT profile '%s' is not readable; "
@@ -1345,12 +1691,20 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
       if (brc == 0 && is_nonempty_file(ctx.bolt_out)) {
         final_path = ctx.bolt_out;
         rep->bolt = LANG_LLVM_STAGE_USED;
+        rep->bolt_profile_used = profile_readable;
+        snprintf(rep->bolt_detail, sizeof(rep->bolt_detail), "%s",
+                 profile_readable || !profile_requested
+                     ? "used"
+                     : "used_without_profile");
       } else {
         fprintf(stderr,
                 "lang: warning: llvm-bolt failed; falling back to the "
                 "pre-BOLT executable\n");
         (void)unlink(ctx.bolt_out);
         rep->bolt = LANG_LLVM_STAGE_FALLBACK;
+        rep->bolt_profile_used = 0;
+        snprintf(rep->bolt_detail, sizeof(rep->bolt_detail), "%s",
+                 "failed");
       }
     }
   }
@@ -1457,15 +1811,22 @@ void lang_llvm_pipeline_report_print(FILE *out,
                       lang_llvm_pipeline_stage_status_name(report->bolt));
     fprintf(out,
             ",\"pgo_instrumented\":%s,\"pgo_trained\":%s,"
-            "\"pgo_profile_written\":%s,\"clang_available\":%s,"
+            "\"pgo_profile_written\":%s,\"pgo_runs\":%d,"
+            "\"pgo_trained_raws\":%d,\"clang_available\":%s,"
             "\"llvm_profdata_available\":%s,\"llvm_bolt_available\":%s,"
-            "\"clang_invocations\":%d,\"retained_work_dir\":",
+            "\"bolt_tool\":",
             report->pgo_instrumented ? "true" : "false",
             report->pgo_trained ? "true" : "false",
             report->pgo_profile_written ? "true" : "false",
+            report->pgo_runs, report->pgo_trained_raws,
             report->clang_available ? "true" : "false",
             report->llvm_profdata_available ? "true" : "false",
-            report->llvm_bolt_available ? "true" : "false",
+            report->llvm_bolt_available ? "true" : "false");
+    print_json_string(out, report->bolt_tool);
+    fprintf(out, ",\"bolt_profile_used\":%s,\"bolt_detail\":",
+            report->bolt_profile_used ? "true" : "false");
+    print_json_string(out, report->bolt_detail);
+    fprintf(out, ",\"clang_invocations\":%d,\"retained_work_dir\":",
             report->clang_invocations);
     print_json_string(out, report->retained_work_dir);
     fputs("}\n", out);
@@ -1474,17 +1835,23 @@ void lang_llvm_pipeline_report_print(FILE *out,
   fprintf(out,
           "llvm-pipeline: input=%s lto=%s pgo=%s autofdo=%s bolt=%s "
           "pgo_instrumented=%d pgo_trained=%d pgo_profile_written=%d "
-          "clang=%s llvm-profdata=%s llvm-bolt=%s clang_invocations=%d",
+          "pgo_runs=%d pgo_trained_raws=%d "
+          "clang=%s llvm-profdata=%s llvm-bolt=%s bolt_tool=%s "
+          "bolt_profile_used=%d bolt_detail=%s clang_invocations=%d",
           report->input_was_ir ? "ir" : "source",
           lang_llvm_pipeline_stage_status_name(report->lto),
           lang_llvm_pipeline_stage_status_name(report->pgo),
           lang_llvm_pipeline_stage_status_name(report->autofdo),
           lang_llvm_pipeline_stage_status_name(report->bolt),
           report->pgo_instrumented, report->pgo_trained,
-          report->pgo_profile_written,
+          report->pgo_profile_written, report->pgo_runs,
+          report->pgo_trained_raws,
           report->clang_available ? "yes" : "no",
           report->llvm_profdata_available ? "yes" : "no",
           report->llvm_bolt_available ? "yes" : "no",
+          report->bolt_tool[0] != '\0' ? report->bolt_tool : "-",
+          report->bolt_profile_used,
+          report->bolt_detail[0] != '\0' ? report->bolt_detail : "-",
           report->clang_invocations);
   if (report->retained_work_dir[0] != '\0') {
     fprintf(out, " retained_work_dir=%s", report->retained_work_dir);

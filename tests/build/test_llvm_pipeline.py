@@ -10,9 +10,11 @@ warnings-as-errors flags, then exercises:
   * runtime source lookup (explicit option, `LANG_LLVM_RUNTIME`, repo/executable
     discovery) and clear errors when the runtime source is missing;
   * LTO;
-  * PGO generate (instrument, train, llvm-profdata merge) and PGO use;
+  * PGO generate (instrument, single/multi-run training, llvm-profdata
+    merge, failure cleanup, deterministic merged profiles) and PGO use;
   * AutoFDO sample profiles (-fprofile-sample-use);
-  * BOLT skip/fallback plus fake-llvm-bolt invocation;
+  * BOLT discovery (explicit/env/PATH/versioned), skip/fallback, fake-tool
+    invocation and a real llvm-bolt invocation only when present;
   * deterministic flags/environment via a recording fake clang;
   * fallback/skip behavior for missing tools and profiles;
   * temp-directory cleanup and keep-temps behavior.
@@ -140,6 +142,61 @@ exit 0
 """
 
 
+FAKE_TRAIN_CLANG = r"""#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+if [ -z "$out" ]; then exit 2; fi
+cat > "$out" <<'ENDOFTRAIN'
+#!/bin/sh
+count_file="${FAKE_TRAIN_COUNTER:?}"
+n=0
+if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
+n=$((n + 1))
+printf '%s\n' "$n" > "$count_file"
+if [ "${FAKE_TRAIN_NO_RAW:-0}" != "1" ]; then
+  printf 'run-%s\n' "$n" > "${LLVM_PROFILE_FILE:?}"
+fi
+if [ "$n" -eq "${FAKE_TRAIN_FAIL_ON:-0}" ]; then
+  echo "fake training failure" >&2
+  exit 7
+fi
+exit 0
+ENDOFTRAIN
+chmod +x "$out"
+exit 0
+"""
+
+FAKE_PROFDATA = r"""#!/bin/sh
+log="${FAKE_PROFDATA_LOG-}"
+if [ -n "$log" ]; then
+  {
+    printf 'ARGS:'
+    for a in "$@"; do printf ' %s' "$a"; done
+    printf '\n'
+  } >> "$log"
+fi
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+if [ -z "$out" ]; then exit 2; fi
+: > "$out"
+for a in "$@"; do
+  case "$a" in
+    merge|-sparse|-o|"$out") ;;
+    *) if [ -f "$a" ]; then cat "$a" >> "$out"; fi;;
+  esac
+done
+exit 0
+"""
+
+
 def fail(message: str) -> None:
     raise AssertionError(message)
 
@@ -238,6 +295,219 @@ def write_script(path: Path, text: str) -> Path:
     path.write_text(text)
     path.chmod(0o755)
     return path
+
+
+def find_llvm_bolt() -> str | None:
+    found = shutil.which("llvm-bolt")
+    if found is not None:
+        return found
+    candidates: list[Path] = []
+    for entry in os.environ.get("PATH", "").split(":"):
+        directory = Path(entry or ".")
+        if not directory.is_dir():
+            continue
+        try:
+            for child in directory.iterdir():
+                name = child.name
+                if not name.startswith("llvm-bolt-"):
+                    continue
+                suffix = name[len("llvm-bolt-"):]
+                if suffix.isdigit() and os.access(child, os.X_OK):
+                    candidates.append(child)
+        except OSError:
+            continue
+    patterns = [
+        "/usr/lib/llvm-*/bin/llvm-bolt",
+        "/usr/lib64/llvm*/bin/llvm-bolt",
+        "/usr/local/opt/llvm/bin/llvm-bolt",
+        "/opt/homebrew/opt/llvm/bin/llvm-bolt",
+        "/usr/local/llvm/bin/llvm-bolt",
+        "/opt/llvm/bin/llvm-bolt",
+    ]
+    for pattern in patterns:
+        for match in glob.glob(pattern):
+            candidate = Path(match)
+            if os.access(candidate, os.X_OK):
+                candidates.append(candidate)
+    if not candidates:
+        return None
+
+    def version_key(path: Path) -> tuple[int, str]:
+        if path.name.startswith("llvm-bolt-"):
+            suffix = path.name[len("llvm-bolt-"):]
+            if suffix.isdigit():
+                return int(suffix), str(path)
+        return 0, str(path)
+
+    return str(max(candidates, key=version_key))
+
+
+def test_pgo_fake_runs(harness_exe: Path, tmp: Path) -> None:
+    root = tmp / "fake-pgo"
+    root.mkdir()
+    src = root / "fake_pgo.lore"
+    src.write_text(PROGRAM)
+    fake_clang = write_script(root / "fake-train-clang", FAKE_TRAIN_CLANG)
+    fake_profdata = write_script(root / "fake-profdata", FAKE_PROFDATA)
+    prof_log = root / "profdata.log"
+
+    def run_pgo(name: str, profile: Path, extra: list[str], env_extra: dict[str, str],
+                expect_rc: int = 0):
+        counter = root / f"{name}.counter"
+        env = os.environ.copy()
+        env["FAKE_TRAIN_COUNTER"] = str(counter)
+        env["FAKE_PROFDATA_LOG"] = str(prof_log)
+        env.update(env_extra)
+        out = root / f"{name}.out"
+        res, rep = harness(
+            harness_exe,
+            ["build", str(src), str(out), "--opt=2", "--pgo=generate",
+             f"--pgo-profile={profile}", "--pgo-train",
+             f"--clang={fake_clang}", *extra, "--json"],
+            expect_rc=expect_rc,
+            env=env,
+        )
+        return res, rep, out, counter
+
+    # N=1 default: raw path is exactly <profile>.raw, removed after merge.
+    prof1 = root / "one.profdata"
+    _, rep, _, counter1 = run_pgo(
+        "one", prof1, [f"--profdata={fake_profdata}"], {})
+    check_report(rep, {
+        "pgo": "used",
+        "pgo_instrumented": True,
+        "pgo_trained": True,
+        "pgo_profile_written": True,
+        "pgo_runs": 1,
+        "pgo_trained_raws": 1,
+    }, "fake PGO N=1")
+    expect(counter1.read_text().strip() == "1",
+           "N=1 training did not run exactly once")
+    expect(prof1.read_text() == "run-1\n",
+           f"unexpected N=1 merged profile {prof1.read_text()!r}")
+    expect(not (root / "one.profdata.raw").exists(),
+           "N=1 auto raw profile was not removed")
+    invocations = read_invocations(prof_log)
+    expect(invocations[-1] ==
+           ["merge", "-sparse", f"{prof1}.raw", "-o", str(prof1)],
+           f"unexpected N=1 merge argv: {invocations[-1]}")
+
+    # N=3: distinct auto raw paths merged in deterministic run order.
+    prof_log.unlink()
+    prof3 = root / "three.profdata"
+    _, rep, _, counter3 = run_pgo(
+        "three", prof3, [f"--profdata={fake_profdata}", "--pgo-runs=3"], {})
+    check_report(rep, {
+        "pgo": "used",
+        "pgo_instrumented": True,
+        "pgo_trained": True,
+        "pgo_profile_written": True,
+        "pgo_runs": 3,
+        "pgo_trained_raws": 3,
+    }, "fake PGO N=3")
+    expect(counter3.read_text().strip() == "3",
+           "N=3 training did not run three times")
+    expect(prof3.read_text() == "run-1\nrun-2\nrun-3\n",
+           f"unexpected N=3 merged profile {prof3.read_text()!r}")
+    expect(list(root.glob("three.profdata.raw*")) == [],
+           "N=3 auto raw profiles were not removed")
+    invocations = read_invocations(prof_log)
+    expected_argv = ["merge", "-sparse",
+                     f"{prof3}.raw.0", f"{prof3}.raw.1", f"{prof3}.raw.2",
+                     "-o", str(prof3)]
+    expect(invocations[-1] == expected_argv,
+           f"unexpected N=3 merge argv: {invocations[-1]}")
+    again = root / "three_again"
+    out_again = root / "three_again.out"
+    counter_again = root / "three_again.counter"
+    env_again = os.environ.copy()
+    env_again["FAKE_TRAIN_COUNTER"] = str(counter_again)
+    env_again["FAKE_PROFDATA_LOG"] = str(prof_log)
+    harness(
+        harness_exe,
+        ["build", str(src), str(out_again), "--opt=2", "--pgo=generate",
+         f"--pgo-profile={again}", "--pgo-train", "--pgo-runs=3",
+         f"--clang={fake_clang}", f"--profdata={fake_profdata}", "--json"],
+        env=env_again,
+    )
+    expect(again.read_bytes() == prof3.read_bytes(),
+           "N=3 merged profiles are not deterministic with fake tools")
+
+    # N=3 with explicit raw base: <base>.<i> profiles are kept after merge.
+    prof_exp = root / "explicit.profdata"
+    raw_base = root / "explicit.raw"
+    _, rep, _, _ = run_pgo(
+        "explicit", prof_exp,
+        [f"--profdata={fake_profdata}", "--pgo-runs=3",
+         f"--pgo-raw={raw_base}"], {})
+    check_report(rep, {"pgo": "used", "pgo_runs": 3,
+                       "pgo_trained_raws": 3}, "fake PGO explicit raw base")
+    for i in range(3):
+        raw_i = Path(f"{raw_base}.{i}")
+        expect(raw_i.exists() and raw_i.stat().st_size > 0,
+               f"explicit per-run raw profile missing: {raw_i}")
+    expect(prof_exp.read_text() == "run-1\nrun-2\nrun-3\n",
+           f"unexpected explicit-base merged profile {prof_exp.read_text()!r}")
+
+    # Failure on run 2/3: return 1, report counts, remove auto partial raws.
+    prof_fail = root / "fail.profdata"
+    res, rep, out_fail, counter_fail = run_pgo(
+        "fail", prof_fail, [f"--profdata={fake_profdata}", "--pgo-runs=3"],
+        {"FAKE_TRAIN_FAIL_ON": "2"}, expect_rc=1)
+    expect("PGO training run 2/3 failed" in res.stderr,
+           f"training failure diagnostic missing: {res.stderr!r}")
+    check_report(rep, {
+        "pgo": "failed",
+        "pgo_instrumented": True,
+        "pgo_trained": False,
+        "pgo_profile_written": False,
+        "pgo_runs": 1,
+        "pgo_trained_raws": 1,
+    }, "PGO training failure")
+    expect(counter_fail.read_text().strip() == "2",
+           "training failure did not stop after run 2")
+    expect(not out_fail.exists(), "output installed despite training failure")
+    expect(not prof_fail.exists(), "profile written despite training failure")
+    expect(list(root.glob("fail.profdata.raw*")) == [],
+           "partial auto raw profiles were not cleaned after failure")
+
+    # A training run that exits 0 but produces no raw profile fails cleanly.
+    prof_noraw = root / "noraw.profdata"
+    res, rep, out_noraw, _ = run_pgo(
+        "noraw", prof_noraw, [f"--profdata={fake_profdata}", "--pgo-runs=2"],
+        {"FAKE_TRAIN_NO_RAW": "1"}, expect_rc=1)
+    expect("produced no raw profile" in res.stderr,
+           f"missing raw profile diagnostic missing: {res.stderr!r}")
+    check_report(rep, {
+        "pgo": "failed",
+        "pgo_trained": False,
+        "pgo_runs": 1,
+        "pgo_trained_raws": 0,
+    }, "PGO training no raw profile")
+    expect(not out_noraw.exists() and not prof_noraw.exists(),
+           "output/profile written despite missing raw profile")
+    expect(list(root.glob("noraw.profdata.raw*")) == [],
+           "auto raw path left behind after missing-raw failure")
+
+    # Missing llvm-profdata with N=3: fallback keeps all per-run raw profiles.
+    prof_fb = root / "fb.profdata"
+    _, rep, _, _ = run_pgo(
+        "fb", prof_fb,
+        ["--profdata=/nonexistent/llvm-profdata", "--pgo-runs=3"], {})
+    check_report(rep, {
+        "pgo": "fallback",
+        "pgo_instrumented": True,
+        "pgo_trained": True,
+        "pgo_profile_written": False,
+        "pgo_runs": 3,
+        "pgo_trained_raws": 3,
+        "llvm_profdata_available": False,
+    }, "PGO N=3 missing llvm-profdata fallback")
+    for i in range(3):
+        raw_i = root / f"fb.profdata.raw.{i}"
+        expect(raw_i.exists() and raw_i.stat().st_size > 0,
+               f"fallback raw profile missing: {raw_i}")
+    expect(not prof_fb.exists(), "merged profile written without llvm-profdata")
 
 
 def test_real_build(harness_exe: Path, tmp: Path, clang: str | None) -> None:
@@ -414,6 +684,8 @@ def test_pgo(harness_exe: Path, tmp: Path, clang: str | None,
         "pgo_instrumented": True,
         "pgo_trained": True,
         "pgo_profile_written": True,
+        "pgo_runs": 1,
+        "pgo_trained_raws": 1,
         "llvm_profdata_available": True,
     }, "PGO generate")
     expect(prof1.exists() and prof1.stat().st_size > 0,
@@ -435,6 +707,45 @@ def test_pgo(harness_exe: Path, tmp: Path, clang: str | None,
     )
     if prof1.read_bytes() != prof2.read_bytes():
         fail("generated PGO profiles are not deterministic")
+
+    # Multi-run training (N=3) merges all three raw profiles into one file.
+    prof_m1 = tmp / "pgo_multi1.profdata"
+    inst_m1 = tmp / "pgo_multi_inst1"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(inst_m1), "--opt=2", "--pgo=generate",
+         f"--pgo-profile={prof_m1}", "--pgo-train", "--pgo-runs=3", "--json"],
+    )
+    check_report(rep, {
+        "pgo": "used",
+        "pgo_instrumented": True,
+        "pgo_trained": True,
+        "pgo_profile_written": True,
+        "pgo_runs": 3,
+        "pgo_trained_raws": 3,
+    }, "PGO generate N=3")
+    expect(prof_m1.exists() and prof_m1.stat().st_size > 0,
+           "merged N=3 PGO profile missing")
+    expect(list(tmp.glob("pgo_multi1.profdata.raw*")) == [],
+           "N=3 intermediate raw profiles were not removed")
+    prof_m2 = tmp / "pgo_multi2.profdata"
+    inst_m2 = tmp / "pgo_multi_inst2"
+    harness(
+        harness_exe,
+        ["build", str(src), str(inst_m2), "--opt=2", "--pgo=generate",
+         f"--pgo-profile={prof_m2}", "--pgo-train", "--pgo-runs=3", "--json"],
+    )
+    if prof_m1.read_bytes() != prof_m2.read_bytes():
+        fail("N=3 generated PGO profiles are not deterministic")
+    multi_use = tmp / "pgo_multi_use"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(multi_use), "--opt=2", "--pgo=use",
+         f"--pgo-profile={prof_m1}", "--json"],
+    )
+    check_report(rep, {"pgo": "used", "pgo_profile_written": False},
+                 "PGO use with N=3 profile")
+    run_program(multi_use)
 
     use1 = tmp / "pgo_use1"
     _, rep = harness(
@@ -533,7 +844,8 @@ def test_autofdo(harness_exe: Path, tmp: Path, clang: str | None) -> None:
     run_program(missing_out)
 
 
-def test_bolt(harness_exe: Path, tmp: Path, clang: str | None) -> None:
+def test_bolt(harness_exe: Path, tmp: Path, clang: str | None,
+              llvm_bolt: str | None) -> None:
     if clang is None:
         print("skip: real clang BOLT tests (clang not found)")
         return
@@ -547,8 +859,13 @@ def test_bolt(harness_exe: Path, tmp: Path, clang: str | None) -> None:
         ["build", str(src), str(skip_out), "--opt=2", "--bolt",
          "--bolt-tool=/nonexistent/llvm-bolt", "--json"],
     )
-    check_report(rep, {"bolt": "skipped", "llvm_bolt_available": False},
-                 "BOLT missing tool")
+    check_report(rep, {
+        "bolt": "skipped",
+        "llvm_bolt_available": False,
+        "bolt_tool": "",
+        "bolt_profile_used": False,
+        "bolt_detail": "not_found",
+    }, "BOLT missing tool")
     run_program(skip_out)
 
     fake_bolt = write_script(tmp / "fake-llvm-bolt", FAKE_BOLT)
@@ -565,8 +882,13 @@ def test_bolt(harness_exe: Path, tmp: Path, clang: str | None) -> None:
          "--json"],
         env=env,
     )
-    check_report(rep, {"bolt": "used", "llvm_bolt_available": True},
-                 "fake BOLT success")
+    check_report(rep, {
+        "bolt": "used",
+        "llvm_bolt_available": True,
+        "bolt_tool": str(fake_bolt),
+        "bolt_profile_used": True,
+        "bolt_detail": "used",
+    }, "fake BOLT success")
     run_program(used_out)
     log_text = bolt_log.read_text()
     expect("ARGS:" in log_text, "BOLT invocation was not recorded")
@@ -591,8 +913,118 @@ def test_bolt(harness_exe: Path, tmp: Path, clang: str | None) -> None:
          f"--bolt-tool={fake_bolt}", "--json"],
         env=env_fail,
     )
-    check_report(rep, {"bolt": "fallback"}, "fake BOLT fallback")
+    check_report(rep, {
+        "bolt": "fallback",
+        "bolt_tool": str(fake_bolt),
+        "bolt_profile_used": False,
+        "bolt_detail": "failed",
+    }, "fake BOLT fallback")
     run_program(fail_out)
+
+    # BOLT discovery via LLVM_BOLT environment variable.
+    env_bolt = os.environ.copy()
+    env_bolt.pop("LLVM_BOLT_PATH", None)
+    env_bolt["LLVM_BOLT"] = str(fake_bolt)
+    env_bolt["FAKE_BOLT_LOG"] = str(tmp / "bolt_env.log")
+    env_out = tmp / "bolt_env_used"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(env_out), "--opt=2", "--bolt", "--json"],
+        env=env_bolt,
+    )
+    check_report(rep, {
+        "bolt": "used",
+        "llvm_bolt_available": True,
+        "bolt_tool": str(fake_bolt),
+        "bolt_detail": "used",
+    }, "BOLT env discovery")
+    run_program(env_out)
+
+    # BOLT discovery via a versioned llvm-bolt-<N> on PATH (fake tools only,
+    # so no host llvm-bolt can shadow it).
+    versioned_dir = tmp / "bolt-versioned-bin"
+    versioned_dir.mkdir()
+    write_script(versioned_dir / "llvm-bolt-9", FAKE_BOLT)
+    versioned_bolt = write_script(versioned_dir / "llvm-bolt-99", FAKE_BOLT)
+    tool_dir = tmp / "bolt-min-tools"
+    tool_dir.mkdir()
+    for tool_name in ("cat", "chmod", "cp", "sh"):
+        tool_path = shutil.which(tool_name)
+        if tool_path is not None:
+            os.symlink(tool_path, tool_dir / tool_name)
+    fake_clang = write_script(tmp / "fake-clang-bolt-disc", FAKE_CLANG)
+    env_ver = os.environ.copy()
+    env_ver.pop("LLVM_BOLT", None)
+    env_ver.pop("LLVM_BOLT_PATH", None)
+    env_ver["PATH"] = f"{versioned_dir}:{tool_dir}"
+    env_ver["FAKE_BOLT_LOG"] = str(tmp / "bolt_versioned.log")
+    ver_out = tmp / "bolt_versioned"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(ver_out), "--opt=2", "--bolt",
+         f"--clang={fake_clang}", "--json"],
+        env=env_ver,
+    )
+    check_report(rep, {
+        "bolt": "used",
+        "llvm_bolt_available": True,
+        "bolt_tool": str(versioned_bolt),
+        "bolt_detail": "used",
+    }, "BOLT versioned PATH discovery")
+    fake_res = run([str(ver_out)])
+    expect(fake_res.returncode == 0 and
+           fake_res.stdout == "fake clang output\n",
+           f"fake versioned BOLT output failed: rc={fake_res.returncode} "
+           f"out={fake_res.stdout!r}")
+
+    # Unreadable BOLT profile still runs llvm-bolt without -data.
+    noprof_log = tmp / "bolt_noprof.log"
+    env_np = os.environ.copy()
+    env_np["FAKE_BOLT_LOG"] = str(noprof_log)
+    np_out = tmp / "bolt_unreadable_profile"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(np_out), "--opt=2", "--bolt",
+         f"--bolt-tool={fake_bolt}",
+         f"--bolt-profile={tmp / 'missing-bolt.data'}", "--json"],
+        env=env_np,
+    )
+    check_report(rep, {
+        "bolt": "used",
+        "bolt_profile_used": False,
+        "bolt_detail": "used_without_profile",
+    }, "BOLT unreadable profile")
+    args_line = next(line for line in noprof_log.read_text().splitlines()
+                     if line.startswith("ARGS:"))
+    expect("-data=" not in args_line,
+           f"unreadable BOLT profile was still passed: {args_line}")
+    run_program(np_out)
+
+    # Real llvm-bolt: only when present on the host. The pipeline must invoke
+    # it and either use its output or fall back to a runnable pre-BOLT binary.
+    if llvm_bolt is None:
+        print("skip: real llvm-bolt invocation test (llvm-bolt not found)")
+    else:
+        real_out = tmp / "bolt_real"
+        _, rep = harness(
+            harness_exe,
+            ["build", str(src), str(real_out), "--opt=2", "--bolt", "--json"],
+        )
+        expect(rep["llvm_bolt_available"] is True,
+               "real llvm-bolt was not discovered")
+        expect(str(rep["bolt_tool"]) != "",
+               "real llvm-bolt tool path was not reported")
+        if rep["bolt"] == "used":
+            check_report(rep, {"bolt": "used", "bolt_detail": "used"},
+                         "real BOLT success")
+        else:
+            check_report(rep, {
+                "bolt": "fallback",
+                "bolt_detail": "failed",
+            }, "real BOLT fallback")
+            print("note: real llvm-bolt failed on this binary; "
+                  "pipeline fell back to the pre-BOLT executable")
+        run_program(real_out)
 
 
 def read_invocations(log_path: Path) -> list[list[str]]:
@@ -960,15 +1392,25 @@ def test_errors(harness_exe: Path, tmp: Path) -> None:
          f"--clang={fake_clang}", "--json"],
         expect_rc=2,
     )
+    for bad_runs in ("0", "-1", "abc"):
+        _, _ = harness(
+            harness_exe,
+            ["build", str(tmp / "keep.lore"), str(tmp / "bad_runs_out"),
+             "--pgo=generate", f"--pgo-profile={tmp / 'runs.profdata'}",
+             "--pgo-train", f"--pgo-runs={bad_runs}",
+             f"--clang={fake_clang}", "--json"],
+            expect_rc=2,
+        )
 
 
 def main() -> int:
     checks = 0
     clang = shutil.which("clang")
     llvm_profdata = shutil.which("llvm-profdata")
+    llvm_bolt = find_llvm_bolt()
     print(f"clang: {clang or 'not found'}")
     print(f"llvm-profdata: {llvm_profdata or 'not found'}")
-    print(f"llvm-bolt: {shutil.which('llvm-bolt') or 'not found'}")
+    print(f"llvm-bolt: {llvm_bolt or 'not found'}")
 
     with tempfile.TemporaryDirectory(prefix="lang-llvm-pipeline-test-") as td:
         tmp = Path(td)
@@ -981,9 +1423,11 @@ def main() -> int:
         checks += 1
         test_pgo(harness_exe, tmp, clang, llvm_profdata)
         checks += 1
+        test_pgo_fake_runs(harness_exe, tmp)
+        checks += 1
         test_autofdo(harness_exe, tmp, clang)
         checks += 1
-        test_bolt(harness_exe, tmp, clang)
+        test_bolt(harness_exe, tmp, clang, llvm_bolt)
         checks += 1
         test_fake_clang(harness_exe, tmp)
         checks += 1

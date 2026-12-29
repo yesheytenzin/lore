@@ -27,7 +27,8 @@ static void usage(void) {
           "       test_llvm_pipeline emit-ir <src.lore> <out.ll> [opt]\n"
           "options:\n"
           "  --opt=N --input=auto|source|ir --lto --pgo=none|generate|use\n"
-          "  --pgo-profile=P --pgo-raw=P --pgo-train --train-arg=A\n"
+          "  --pgo-profile=P --pgo-raw=P --pgo-train --pgo-runs=N\n"
+          "  --train-arg=A\n"
           "  --autofdo=P --bolt --bolt-profile=P --clang=P --profdata=P\n"
           "  --bolt-tool=P --runtime=P --seed=S --keep-temps --verbose --json\n");
 }
@@ -108,6 +109,8 @@ static int parse_harness_options(int argc, char **argv, int start,
       h->opts.pgo_profile_path = val;
     } else if ((val = match_prefix(arg, "--pgo-raw=")) != NULL) {
       h->opts.pgo_raw_profile_path = val;
+    } else if ((val = match_prefix(arg, "--pgo-runs=")) != NULL) {
+      h->opts.pgo_runs = atoi(val);
     } else if ((val = match_prefix(arg, "--train-arg=")) != NULL) {
       if (h->train_argc >= 32) {
         fprintf(stderr, "too many --train-arg options\n");

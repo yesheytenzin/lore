@@ -279,6 +279,7 @@ def test_flag_combinations() -> None:
             ("--bolt-profile=bolt.prof", "requires --bolt"),
             ("--pgo-profile=profile.profdata", "requires --pgo=generate"),
             ("--pgo-train", "requires --pgo=generate"),
+            ("--pgo-runs=3", "requires --pgo=generate"),
             ("--pgo=use", "requires --pgo-profile"),
         ]
         for flag, needle in dependency_flags:
@@ -292,6 +293,14 @@ def test_flag_combinations() -> None:
 
         backend_cases = [
             (["--backend=llvm", "--pgo-train"], "requires --pgo=generate"),
+            (["--backend=llvm", "--pgo-runs=3"], "requires --pgo=generate"),
+            (["--backend=llvm", "--pgo=generate", "--pgo-runs=0"],
+             "must be an integer >= 1"),
+            (["--backend=llvm", "--pgo=generate", "--pgo-runs=abc"],
+             "must be an integer >= 1"),
+            (["--backend=llvm", "--pgo=generate",
+              "--pgo-runs=999999999999999999999"],
+             "must be an integer >= 1"),
             (["--backend=llvm", "--pgo-profile=p"], "requires --pgo=generate"),
             (["--backend=llvm", "--pgo=use"], "requires --pgo-profile"),
             (["--backend=llvm", "--bolt-profile=p"], "requires --bolt"),
@@ -327,6 +336,7 @@ def test_flag_combinations() -> None:
             [LANG, "build", "--backend"],
             [LANG, "build", "--emit"],
             [LANG, "build", "--pgo-profile"],
+            [LANG, "build", "--pgo-runs"],
             [LANG, "build", "--autofdo"],
             [LANG, "build", "--bolt-profile"],
         ]
@@ -347,6 +357,10 @@ def test_flag_combinations() -> None:
             check(res.returncode == 0,
                   f"direct --emit={emit} failed: {res.stderr}")
             check(out.exists(), f"direct --emit={emit} did not create output")
+
+        res = run([LANG, "help"], tmp)
+        check(res.returncode == 0 and "--pgo-runs=N" in res.stdout,
+              "build help does not document --pgo-runs=N")
 
 
 def test_exec_failure_reporting() -> None:

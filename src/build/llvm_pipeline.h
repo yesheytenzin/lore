@@ -16,8 +16,9 @@
  * and linking it with the generated IR, and optionally applies:
  *
  *   - LTO                  (`-flto`);
- *   - PGO generation       (`-fprofile-instr-generate`, training run, and
- *                           `llvm-profdata merge` when available);
+ *   - PGO generation       (`-fprofile-instr-generate`, one or more training
+ *                           runs with distinct raw profiles, and a single
+ *                           `llvm-profdata merge -sparse` when available);
  *   - PGO use              (`-fprofile-instr-use=<profile>`);
  *   - AutoFDO sample use   (`-fprofile-sample-use=<profile>`);
  *   - BOLT post-link pass  (`llvm-bolt`, when available).
@@ -40,6 +41,8 @@ extern "C" {
 
 #define LANG_LLVM_PIPELINE_DEFAULT_SEED "lang-llvm-pipeline"
 #define LANG_LLVM_PIPELINE_WORK_DIR_MAX 1024
+#define LANG_LLVM_PIPELINE_TOOL_PATH_MAX 4096
+#define LANG_LLVM_PIPELINE_BOLT_DETAIL_MAX 64
 
 typedef enum LangLlvmInputKind {
   LANG_LLVM_INPUT_AUTO = 0,
@@ -74,13 +77,21 @@ typedef struct LangLlvmPipelineOptions {
    * pgo_profile_path as the input `.profdata`. */
   LangLlvmPgoMode pgo_mode;
   const char *pgo_profile_path;
-  /* Optional raw profile path for GENERATE. Defaults to
-   * `<pgo_profile_path>.raw`, removed after a successful merge unless the
-   * path was supplied explicitly. */
+  /* Optional raw profile base path for GENERATE. Defaults to
+   * `<pgo_profile_path>.raw`. For `pgo_runs == 1` the raw profile is written
+   * to this exact path; for `pgo_runs > 1` run `i` (0-based) writes
+   * `<base>.<i>`. Auto-named raw profiles are removed after a successful
+   * merge; an explicitly supplied base is kept after a successful merge.
+   * Any raw profiles created by a failed build are removed. */
   const char *pgo_raw_profile_path;
   /* When nonzero in GENERATE mode, run the instrumented executable after
-   * clang links it and merge the resulting raw profile with llvm-profdata. */
+   * clang links it and merge the resulting raw profile(s) with llvm-profdata. */
   int pgo_train;
+  /* Number of instrumented training runs executed when pgo_train is set.
+   * Must be >= 1; `lang_llvm_pipeline_options_init` sets 1. Each run writes a
+   * distinct raw profile and all raw profiles are merged in run order with
+   * `llvm-profdata merge -sparse`. */
+  int pgo_runs;
   /* Arguments passed to the instrumented executable during training (argv[0]
    * is supplied by the pipeline). May be NULL when train_argc == 0. */
   const char *const *train_argv;
@@ -96,8 +107,10 @@ typedef struct LangLlvmPipelineOptions {
   const char *bolt_profile_path;
 
   /* Tool overrides. NULL/empty falls back to CLANG / LLVM_PROFDATA /
-   * LLVM_BOLT environment variables, then `clang` / `llvm-profdata` /
-   * `llvm-bolt` on PATH. */
+   * LLVM_BOLT (or LLVM_BOLT_PATH) environment variables, then `clang` /
+   * `llvm-profdata` / `llvm-bolt` discovery. BOLT discovery also tries
+   * versioned `llvm-bolt-<N>` binaries on PATH and standard LLVM install
+   * directories (`/usr/lib/llvm-<ver>/bin`, ...). */
   const char *clang_path;
   const char *llvm_profdata_path;
   const char *llvm_bolt_path;
@@ -129,10 +142,19 @@ typedef struct LangLlvmPipelineReport {
   int pgo_instrumented;
   int pgo_trained;
   int pgo_profile_written;
+  /* Training executions performed and non-empty raw profiles collected. */
+  int pgo_runs;
+  int pgo_trained_raws;
   /* Tool discovery results. */
   int clang_available;
   int llvm_profdata_available;
   int llvm_bolt_available;
+  /* BOLT details (populated even when BOLT is disabled/unavailable). */
+  char bolt_tool[LANG_LLVM_PIPELINE_TOOL_PATH_MAX];
+  int bolt_profile_used;
+  /* Stable detail token: "disabled", "not_run", "not_found", "used",
+   * "used_without_profile", or "failed". */
+  char bolt_detail[LANG_LLVM_PIPELINE_BOLT_DETAIL_MAX];
   /* Number of clang invocations (runtime assembly plus IR compile/link,
    * including fallback retries). */
   int clang_invocations;

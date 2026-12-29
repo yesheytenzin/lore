@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,6 +56,29 @@ static int flush_stdout_main(const char *what) {
   return 0;
 }
 
+/* Parse a strictly decimal positive integer flag value (for --pgo-runs). */
+static int parse_positive_int_flag(const char *text, int *out) {
+  if (text == NULL || text[0] == '\0') {
+    return -1;
+  }
+  long value = 0;
+  for (const char *p = text; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9') {
+      return -1;
+    }
+    int digit = (int)(*p - '0');
+    if (value > ((long)INT_MAX - digit) / 10) {
+      return -1;
+    }
+    value = value * 10 + digit;
+  }
+  if (value < 1) {
+    return -1;
+  }
+  *out = (int)value;
+  return 0;
+}
+
 static int is_planned(const char *cmd) {
   for (size_t i = 0; kPlanned[i] != NULL; i++) {
     if (strcmp(kPlanned[i], cmd) == 0) {
@@ -77,8 +101,8 @@ static void print_help(FILE *out) {
           "  run [--json] <file>              execute on the VM (traps exit 101)\n"
           "  build [-O0..-O3] [--backend=direct|arm64|fast|llvm] [--emit=ir|asm|obj|elf]\n"
           "        [--min-size] [--lto] [--pgo=generate|use] [--pgo-profile=PATH]\n"
-          "        [--pgo-train] [--autofdo=PATH] [--bolt] [--bolt-profile=PATH]\n"
-          "        [--llvm-report] [-o PATH] <file>\n"
+          "        [--pgo-train] [--pgo-runs=N] [--autofdo=PATH] [--bolt]\n"
+          "        [--bolt-profile=PATH] [--llvm-report] [-o PATH] <file>\n"
           "                                   lower, verify, emit/compile\n"
           "  link [-o PATH] [--relocatable] [--entry SYM] [--force-plt]\n"
           "       [--gc-sections] [--json] <object.o|lib.a>...\n"
@@ -467,6 +491,8 @@ static int cmd_build(int argc, char **argv) {
   const char *autofdo = NULL;
   int autofdo_seen = 0;
   int pgo_train_seen = 0;
+  int pgo_runs = 1;
+  int pgo_runs_seen = 0;
   int bolt_seen = 0;
   const char *bolt_profile = NULL;
   int bolt_profile_seen = 0;
@@ -509,6 +535,25 @@ static int cmd_build(int argc, char **argv) {
       pgo_profile_seen = 1;
     } else if (strcmp(a, "--pgo-train") == 0) {
       pgo_train_seen = 1;
+    } else if (strncmp(a, "--pgo-runs=", 11) == 0) {
+      if (parse_positive_int_flag(a + 11, &pgo_runs) != 0) {
+        fprintf(stderr,
+                "lang: error: --pgo-runs must be an integer >= 1\n");
+        return 2;
+      }
+      pgo_runs_seen = 1;
+    } else if (strcmp(a, "--pgo-runs") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --pgo-runs requires a value for build\n");
+        return 2;
+      }
+      if (parse_positive_int_flag(argv[++i], &pgo_runs) != 0) {
+        fprintf(stderr,
+                "lang: error: --pgo-runs must be an integer >= 1\n");
+        return 2;
+      }
+      pgo_runs_seen = 1;
     } else if (strncmp(a, "--autofdo=", 10) == 0) {
       autofdo = a + 10;
       autofdo_seen = 1;
@@ -619,6 +664,10 @@ static int cmd_build(int argc, char **argv) {
     fprintf(stderr, "lang: error: --pgo-train requires --pgo=generate\n");
     return 2;
   }
+  if (pgo_runs_seen && llvm_pgo_mode != 1) {
+    fprintf(stderr, "lang: error: --pgo-runs requires --pgo=generate\n");
+    return 2;
+  }
   if (llvm_pgo_mode == 2 && !pgo_profile_seen) {
     fprintf(stderr, "lang: error: --pgo=use requires --pgo-profile=PATH\n");
     return 2;
@@ -633,6 +682,8 @@ static int cmd_build(int argc, char **argv) {
       bad = "--pgo-profile";
     } else if (pgo_train_seen) {
       bad = "--pgo-train";
+    } else if (pgo_runs_seen) {
+      bad = "--pgo-runs";
     } else if (autofdo_seen) {
       bad = "--autofdo";
     } else if (bolt_seen) {
@@ -731,6 +782,7 @@ static int cmd_build(int argc, char **argv) {
     lopts.autofdo_profile_path = autofdo;
     lopts.bolt_profile_path = bolt_profile;
     lopts.pgo_train = pgo_train_seen;
+    lopts.pgo_runs = pgo_runs;
     lopts.keep_temps = keep_temps_seen;
     if (llvm_pgo_mode == 1) {
       lopts.pgo_mode = LANG_LLVM_PGO_GENERATE;

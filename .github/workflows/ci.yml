@@ -19,7 +19,37 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential binutils clang llvm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils clang llvm
+          # BOLT is packaged differently across Ubuntu/Debian releases.
+          # Install a provider when apt knows one; never fail the job for it.
+          if ! command -v llvm-bolt >/dev/null 2>&1 && \
+             ! ls /usr/lib/llvm-*/bin/llvm-bolt >/dev/null 2>&1; then
+            llvm_major="$(llvm-config --version 2>/dev/null | cut -d. -f1 || true)"
+            for pkg in llvm-bolt "llvm-tools-${llvm_major}" \
+                       "llvm-${llvm_major}-tools" llvm-tools; do
+              if [ -n "$pkg" ] && apt-cache show "$pkg" >/dev/null 2>&1; then
+                echo "Trying BOLT package: $pkg"
+                sudo apt-get install -y "$pkg" || true
+                if command -v llvm-bolt >/dev/null 2>&1 || \
+                   ls /usr/lib/llvm-*/bin/llvm-bolt >/dev/null 2>&1; then
+                  break
+                fi
+              fi
+            done
+          fi
+      - name: Check llvm-bolt availability
+        run: |
+          if command -v llvm-bolt >/dev/null 2>&1; then
+            echo "llvm-bolt: $(command -v llvm-bolt)"
+            llvm-bolt --version | head -n 1
+          elif ls /usr/lib/llvm-*/bin/llvm-bolt >/dev/null 2>&1; then
+            echo "llvm-bolt: found under /usr/lib/llvm-*/bin"
+            ls /usr/lib/llvm-*/bin/llvm-bolt*
+          else
+            echo "llvm-bolt: not available on this runner; real-tool BOLT test will skip (fake-tool coverage still runs)"
+          fi
       - name: Build
         run: make -s all
       - name: Gate

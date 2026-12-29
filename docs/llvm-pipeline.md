@@ -12,10 +12,14 @@ backend checklist:
   `src/runtime/librt_x64.S` to a deterministic object and links it into every
   executable;
 - **LTO** (`-flto`);
-- **PGO generate / use** (`-fprofile-instr-generate`, an optional training run,
-  `llvm-profdata merge` when available, and `-fprofile-instr-use=<profile>`);
+- **PGO generate / use** (`-fprofile-instr-generate`, one or more optional
+  training runs with distinct raw profiles, a single deterministic
+  `llvm-profdata merge -sparse` when available, and
+  `-fprofile-instr-use=<profile>`);
 - **AutoFDO** sample-profile use (`-fprofile-sample-use=<profile>`);
-- **BOLT** post-link optimization (`llvm-bolt`, when available);
+- **BOLT** post-link optimization (`llvm-bolt`, discovered from an explicit
+  path, environment variables, PATH including versioned `llvm-bolt-<N>` names,
+  or standard LLVM install directories when available);
 - deterministic flags and environment (`-frandom-seed`, `LC_ALL=C`, no
   timestamps), atomic output installation, and graceful fallback/skip when
   optional tools or profiles are unavailable.
@@ -132,9 +136,10 @@ into the final executable.
 | `lto` | Pass `-flto` to clang/clang link. |
 | `pgo_mode` | `NONE`, `GENERATE` (`-fprofile-instr-generate`), or `USE` (`-fprofile-instr-use=<profile>`). |
 | `pgo_profile_path` | Output `.profdata` for `GENERATE`, input `.profdata` for `USE`. Required in both modes (return `2` if missing). |
-| `pgo_raw_profile_path` | Optional raw profile path for `GENERATE`; default `<pgo_profile_path>.raw`. |
+| `pgo_raw_profile_path` | Optional raw profile base path for `GENERATE`; default `<pgo_profile_path>.raw`. With `pgo_runs == 1` the raw profile is written to the exact path; with `pgo_runs > 1`, run `i` (0-based) writes `<base>.<i>`. Auto-named raw profiles are removed after a successful merge; an explicitly supplied base is kept after a successful merge. Any raw profiles created by a failed build are removed. |
 | `pgo_train` | In `GENERATE`, run the instrumented executable after linking, before merging. Requires `pgo_mode == GENERATE`. |
-| `train_argv`, `train_argc` | Arguments after `argv[0]` for the training run. `argv[0]` is the freshly linked instrumented executable. |
+| `pgo_runs` | Number of training executions in `GENERATE` + `pgo_train` (`>= 1`, default `1`, maximum `1000`). Each run writes a distinct raw profile; all raw profiles are merged in run order with one `llvm-profdata merge -sparse`. |
+| `train_argv`, `train_argc` | Arguments after `argv[0]` for each training run. `argv[0]` is the freshly linked instrumented executable. |
 | `autofdo_profile_path` | Sample profile passed as `-fprofile-sample-use=<path>` when the file is readable. |
 | `bolt` | Run `llvm-bolt` on the linked executable when available. |
 | `bolt_profile_path` | Optional BOLT data profile passed as `-data=<path>` when readable. |
@@ -145,8 +150,20 @@ into the final executable.
 | `verbose` | Print each external command to stderr before running it. |
 
 Tool lookup order for each external tool is: explicit option field → environment
-variable (`CLANG`, `LLVM_PROFDATA`, `LLVM_BOLT`) → PATH search for `clang`,
-`llvm-profdata`, `llvm-bolt`.
+variable (`CLANG`, `LLVM_PROFDATA`, `LLVM_BOLT` or `LLVM_BOLT_PATH`) → PATH
+search for `clang`, `llvm-profdata`, `llvm-bolt`. Explicit overrides never fall
+back to automatic discovery. When no explicit BOLT override/environment is set,
+BOLT discovery additionally tries:
+
+1. `llvm-bolt` on `PATH`;
+2. versioned `llvm-bolt-<N>` binaries on `PATH` (highest numeric version wins;
+   ties are resolved by lexicographically smallest full path);
+3. standard LLVM install layouts: `llvm-bolt` in `/usr/local/opt/llvm/bin`,
+   `/opt/homebrew/opt/llvm/bin`, `/usr/local/llvm/bin`, `/opt/llvm/bin`,
+   `/usr/lib/llvm/bin`, `/usr/lib64/llvm/bin`, and
+   `/usr/lib/llvm-<N>/bin/llvm-bolt` (or versioned `llvm-bolt-*` inside) under
+   `/usr/lib`, `/usr/lib64`, `/usr/local`, and `/opt` (highest numeric LLVM
+   suffix wins).
 
 ### Report
 
@@ -155,9 +172,15 @@ variable (`CLANG`, `LLVM_PROFDATA`, `LLVM_BOLT`) → PATH search for `clang`,
 - stage statuses `lto`, `pgo`, `autofdo`, `bolt` (`SKIPPED`, `USED`, `FALLBACK`,
   `FAILED`);
 - `input_was_ir` (`0` source/module, `1` textual IR);
-- PGO details `pgo_instrumented`, `pgo_trained`, `pgo_profile_written`;
+- PGO details `pgo_instrumented`, `pgo_trained`, `pgo_profile_written`,
+  `pgo_runs` (training executions actually performed) and `pgo_trained_raws`
+  (non-empty raw profiles collected from those runs);
 - tool discovery `clang_available`, `llvm_profdata_available`,
   `llvm_bolt_available`;
+- BOLT details: `bolt_tool` (discovered/configured executable path, or empty),
+  `bolt_profile_used` (`1` when a readable BOLT data profile was passed via
+  `-data=`), and `bolt_detail` with one of the stable tokens `disabled`,
+  `not_run`, `not_found`, `used`, `used_without_profile`, or `failed`;
 - `clang_invocations` (runtime assembly plus IR compile/link, including
   fallback retries; a normal build is `2`);
 - `retained_work_dir` when `keep_temps` is set.
@@ -165,7 +188,7 @@ variable (`CLANG`, `LLVM_PROFDATA`, `LLVM_BOLT`) → PATH search for `clang`,
 `lang_llvm_pipeline_report_print(..., json=1)` emits stable JSON, for example:
 
 ```json
-{"schema_version":1,"input":"source","lto":"used","pgo":"used","autofdo":"skipped","bolt":"skipped","pgo_instrumented":false,"pgo_trained":false,"pgo_profile_written":false,"clang_available":true,"llvm_profdata_available":true,"llvm_bolt_available":false,"clang_invocations":2,"retained_work_dir":""}
+{"schema_version":1,"input":"source","lto":"used","pgo":"used","autofdo":"skipped","bolt":"skipped","pgo_instrumented":true,"pgo_trained":true,"pgo_profile_written":true,"pgo_runs":3,"pgo_trained_raws":3,"clang_available":true,"llvm_profdata_available":true,"llvm_bolt_available":false,"bolt_tool":"","bolt_profile_used":false,"bolt_detail":"disabled","clang_invocations":2,"retained_work_dir":""}
 ```
 
 ## Pipeline stages
@@ -182,8 +205,9 @@ LangIrModule OR source.lore OR input.ll
            [-fprofile-instr-generate | -fprofile-instr-use=<p>]
            [-fprofile-sample-use=<sample>]
            -o <work>/linked.bin input.ll -x none <work>/librt.o
-  -> [PGO generate only] run linked.bin with LLVM_PROFILE_FILE=<raw>
-           and merge raw -> .profdata with llvm-profdata merge -sparse
+  -> [PGO generate + train only] run linked.bin N times with
+           LLVM_PROFILE_FILE=<distinct raw per run> and merge all raws in
+           run order: llvm-profdata merge -sparse raw0 ... rawN-1 -o <profile>
   -> [BOLT if enabled and available] llvm-bolt linked.bin -o bolted.bin
            -reorder-blocks=ext-tsp -reorder-functions=hfsort -split-functions
            [-data=<bolt profile>]
@@ -200,25 +224,48 @@ replaces an existing output file.
 `-fprofile-instr-generate` and creates an instrumented executable at
 `out_path` (`pgo_instrumented = 1`).
 
-If `pgo_train` is set:
+If `pgo_train` is set, the instrumented executable is run `N = pgo_runs`
+times (CLI `--pgo-train --pgo-runs=N`, default `N = 1`, validated as
+`1 <= N <= 1000`; `N < 1` is a usage error with return `2`). Each run uses a
+distinct raw profile path:
 
-1. The instrumented executable is run with
-   `train_argv[0..train_argc-1]` as arguments (stdout redirected to
-   `/dev/null`, stderr inherited). Its runtime writes a raw profile selected by
-   `LLVM_PROFILE_FILE=<raw>` (default `<pgo_profile_path>.raw`, or
-   `pgo_raw_profile_path`).
-2. A non-empty raw profile is required; training failure or a missing profile
-   fails the build with return `1`.
-3. If `llvm-profdata` is found, `llvm-profdata merge -sparse <raw> -o
-   <pgo_profile_path>` creates the merged profile; `pgo_profile_written = 1`.
-   The default `<pgo_profile_path>.raw` is removed after a successful merge;
-   an explicitly supplied `pgo_raw_profile_path` is kept.
+- `N == 1`: the raw path is `pgo_raw_profile_path` when supplied, otherwise
+  `<pgo_profile_path>.raw`;
+- `N > 1`: run `i` (0-based, in order `0 .. N-1`) uses `<base>.<i>`, where
+  `<base>` is `pgo_raw_profile_path` when supplied, otherwise
+  `<pgo_profile_path>.raw`.
+
+The training steps are:
+
+1. Before each run, any stale file at that run's raw path is unlinked. The
+   instrumented executable is then run with `train_argv[0..train_argc-1]` as
+   arguments (stdout redirected to `/dev/null`, stderr inherited). Its runtime
+   writes the raw profile selected by `LLVM_PROFILE_FILE=<raw_i>`.
+2. Each run must exit `0` and produce a non-empty raw profile. A failing run or
+   missing raw profile fails the build with return `1`, sets
+   `pgo = failed`, and removes every raw profile created by this build. The
+   report records how many runs succeeded (`pgo_runs`) and how many non-empty
+   raw profiles were collected (`pgo_trained_raws`); on success both equal `N`
+   and `pgo_trained = 1`.
+3. If `llvm-profdata` is found, the pipeline runs exactly one merge in run
+   order: `llvm-profdata merge -sparse <raw_0> [<raw_1> ... <raw_N-1>] -o
+   <pgo_profile_path>`. Success sets `pgo = used`,
+   `pgo_profile_written = 1`. Auto-named raw profiles are removed after the
+   merge; an explicitly supplied `pgo_raw_profile_path` base (or its per-run
+   `<base>.<i>` files) is kept. Merge failure sets `pgo = failed`, removes
+   the partial output profile and all raw profiles created by this build, and
+   returns `1`.
 4. If `llvm-profdata` is missing, generation still succeeds gracefully:
-   `pgo = fallback`, `pgo_profile_written = 0`, and the raw profile is kept at
-   the raw path so it can be merged later when the tool is available.
+   `pgo = fallback`, `pgo_profile_written = 0`, `pgo_runs = N`,
+   `pgo_trained_raws = N`, and all raw profiles are kept at their raw paths so
+   they can be merged later when the tool is available.
 
 Without `pgo_train`, only the instrumented executable is produced
-(`pgo = used`, `pgo_profile_written = 0`) for external training.
+(`pgo = used`, `pgo_profile_written = 0`, `pgo_runs = 0`,
+`pgo_trained_raws = 0`) for external training.
+
+With a fixed toolchain and deterministic training runs, repeated builds with
+the same `N` produce byte-identical merged `.profdata` files.
 
 ### PGO use
 
@@ -247,18 +294,39 @@ reports `lto = fallback`, and continues. A successful LTO build reports
 
 When `bolt` is set:
 
-- `llvm-bolt` is resolved from `llvm_bolt_path`, `LLVM_BOLT`, or PATH. If it is
-  missing, BOLT is skipped with a warning (`bolt = skipped`) and the pre-BOLT
-  executable is installed.
+- `llvm-bolt` discovery order is: explicit `llvm_bolt_path`/CLI
+  `--bolt-tool=PATH` → `LLVM_BOLT` → `LLVM_BOLT_PATH` → `llvm-bolt` on `PATH`
+  → highest-version `llvm-bolt-<N>` on `PATH` → standard LLVM install layouts
+  (`/usr/lib/llvm-<N>/bin/llvm-bolt`, etc.; see the tool lookup section). An
+  explicit override or environment variable that names a missing/non-executable
+  file does **not** fall back to another discovered tool.
+- If no executable is found, BOLT is skipped with a warning
+  (`bolt = skipped`, `llvm_bolt_available = 0`, `bolt_tool = ""`,
+  `bolt_detail = "not_found"`) and the pre-BOLT executable is installed.
 - Otherwise the pipeline runs:
   `llvm-bolt <linked.bin> -o <bolted.bin> -reorder-blocks=ext-tsp
   -reorder-functions=hfsort -split-functions [-data=<bolt_profile_path>]`.
-- If BOLT succeeds and writes a non-empty output, that executable is installed
-  (`bolt = used`). If BOLT fails, the pipeline warns, keeps the pre-BOLT
-  executable, and reports `bolt = fallback`.
+  If a requested `bolt_profile_path` is unreadable, the pipeline warns and runs
+  `llvm-bolt` without `-data=` (`bolt_profile_used = 0`).
+- If BOLT succeeds and writes a non-empty output, that executable is installed:
+  `bolt = used`, `bolt_tool` is the resolved path, `bolt_profile_used = 1` only
+  when a readable data profile was passed, and `bolt_detail` is `used` (or
+  `used_without_profile` when a requested profile was unreadable).
+- If BOLT fails, exits nonzero, or writes no/empty output, the pipeline warns,
+  deletes any partial `bolted.bin`, keeps the pre-BOLT executable, and reports
+  `bolt = fallback` with `bolt_detail = "failed"` and
+  `bolt_profile_used = 0`.
+- When BOLT is not requested, `bolt = skipped`, `bolt_detail = "disabled"` (or
+  `not_run` if the build failed before reaching the BOLT stage), and
+  `bolt_tool` still records any discovered executable for diagnostics.
 
 BOLT profile collection/instrumentation is intentionally left to external
-tooling; `bolt_profile_path` is optional.
+tooling; `bolt_profile_path` is optional. Because BOLT support and behavior
+vary across LLVM releases and some binaries need relocation information for a
+successful rewrite, a real `llvm-bolt` invocation that fails still produces a
+working pre-BOLT executable through the documented fallback. The test suite
+runs a real `llvm-bolt` only when one is discoverable on the host and always
+runs the deterministic fake-tool coverage.
 
 ## Determinism
 
@@ -304,12 +372,15 @@ The pipeline never embeds timestamps, host names, PIDs, or build directories:
 | LTO | clang link fails with `-flto` | retry without `-flto` | `fallback` |
 | PGO use | profile path unreadable | build without PGO, warning | `fallback` |
 | PGO use | clang rejects profile | retry without PGO, warning | `fallback` |
-| PGO generate | `llvm-profdata` not found | keep instrumented binary and raw profile, warning | `fallback` |
-| PGO generate | training run fails or writes no raw profile | error, return `1` | `failed` |
+| PGO generate (any run) | `pgo_runs < 1` | usage error, return `2` | `pgo_runs = 0` |
+| PGO generate | `llvm-profdata` not found | keep instrumented binary and all per-run raw profiles, warning | `fallback` |
+| PGO generate | any training run N of M fails or writes no raw profile | error, return `1`, remove raw profiles created by the build | `failed` |
+| PGO generate | `llvm-profdata merge` fails | error, return `1`, remove partial profile and raw profiles created by the build | `failed` |
 | AutoFDO | sample profile unreadable | build without sample profile, warning | `skipped` |
 | AutoFDO | clang fails with sample profile | retry without sample profile, warning | `fallback` |
-| BOLT | `llvm-bolt` not found | install pre-BOLT executable, warning | `skipped` |
-| BOLT | `llvm-bolt` fails or writes no output | install pre-BOLT executable, warning | `fallback` |
+| BOLT | `llvm-bolt` not found | install pre-BOLT executable, warning, `bolt_detail = not_found` | `skipped` |
+| BOLT | `llvm-bolt` fails or writes no output | install pre-BOLT executable, warning, `bolt_detail = failed` | `fallback` |
+| BOLT | requested profile unreadable | run llvm-bolt without `-data=`, warning, `bolt_profile_used = 0` | `used` (`used_without_profile`) or `fallback` |
 
 Usage errors (bad `opt_level`, missing required profile path, invalid training
 argument configuration, missing input/output path) return `2`. Compilation,
@@ -335,12 +406,18 @@ flags, then runs:
   from another working directory, and clear failure when the runtime is
   missing;
 - real LTO builds;
-- PGO generate (training + `llvm-profdata merge`), deterministic merged
-  profiles, PGO use, deterministic PGO-use executables, and missing-tool/profile
-  fallbacks (when `clang`/`llvm-profdata` are available);
+- PGO generate (training + `llvm-profdata merge`), single-run `N=1` and
+  multi-run `N=3` aggregation, deterministic merged profiles, PGO use,
+  deterministic PGO-use executables, failure/cleanup and missing-tool/profile
+  fallbacks (real tools when available, plus deterministic fake
+  clang/llvm-profdata coverage for N=1, N=3, failure cleanup and merge argv
+  order);
 - AutoFDO sample-profile builds and missing-profile skip;
-- BOLT missing-tool skip with a recording fake `llvm-bolt`, successful BOLT
-  invocation with fixed flags/environment, and BOLT failure fallback;
+- BOLT missing-tool skip, explicit/`LLVM_BOLT`/versioned-PATH discovery,
+  successful BOLT invocation with fixed flags/environment, report details
+  (`bolt_tool`, `bolt_profile_used`, `bolt_detail`), unreadable-profile
+  behavior, BOLT failure fallback, and a real `llvm-bolt` invocation only when
+  one is discoverable on the host;
 - a recording fake clang that verifies exact flags (`-c -x assembler-with-cpp`
   for `librt_x64.S`, `-x ir`, `-On`, `-frandom-seed`, `-fno-ident`, `-flto`,
   `-fprofile-instr-generate`, `-fprofile-instr-use`, `-fprofile-sample-use`,
@@ -372,17 +449,21 @@ flags, then runs:
 - Only executable output is supported. Object-only/static-library builds and
   multi-module LTO link steps are not part of this API; use `clang` directly
   for those.
-- PGO generation merges one raw profile per build and does not aggregate
-  profiles from multiple training runs or multiple binaries.
+- PGO generation aggregates `pgo_runs` training runs of the same
+  instrumented binary in one build (up to 1000); it does not aggregate
+  profiles from multiple binaries or across separate builds.
 - AutoFDO profile generation/collection is external (`perf` / `llvm-profgen`
   or equivalent). This module only passes `-fprofile-sample-use` and verifies
   the profile file is readable; the emitted IR has no debug line tables, so
   sample profiles keyed on source lines may have limited effect unless built
   with appropriate IR/debug information.
-- BOLT is assumed to be a standalone `llvm-bolt` binary on PATH (or configured
-  explicitly). BOLT profile collection (`-instrument`/`perf2bolt`) is not
+- BOLT requires a standalone `llvm-bolt` binary (discovered from an explicit
+  path/env, PATH including versioned names, or standard LLVM install
+  directories). BOLT profile collection (`-instrument`/`perf2bolt`) is not
   automated, and fixed BOLT flags (`ext-tsp`, `hfsort`, `-split-functions`)
-  may vary in effect across LLVM versions; failures fall back cleanly.
+  may vary in effect across LLVM versions; failures fall back cleanly to the
+  pre-BOLT executable. If the host has no `llvm-bolt` package available, BOLT
+  remains skipped and only the deterministic fake-tool tests run.
 - Deterministic binaries assume a deterministic clang/LLVM and linker on the
   same host/toolchain configuration, matching the limitations in
   [`build.md`](build.md). LTO/PGO/BOLT artifacts are reproducible for the same
