@@ -89,3 +89,29 @@ scaffold version and date.
   reproducibility tests for direct/LLVM binaries.
 - Gate expanded to run all backend/foundation/runtime/linker/LLVM/
   differential/reproducibility suites.
+
+### Linus-style backend/codegen review fixes
+
+- Source paths now attach to `LangIrModule` and flow into deterministic
+  `.debug_line` entries; absolute host directories are stripped to the source
+  filename for reproducibility.
+- Fixed empty-input/zero-count allocation and `forbid_spills` bypass bugs in
+  `size_pass` and SSA register allocation; spill slots are 8-byte word slots;
+  fixed DWARF32 unit-length underflow and min-size instruction overflow checks.
+- Direct/ARM64/fast backends: VM-compatible float-to-int cast traps/range
+  semantics and f32 rounding, full XMM0-XMM15 encoding, SysV stack alignment
+  fixes, object emitters no longer require `main` or emit strong `_start` by
+  default, zero-code debug rows/sequence ends clamped, malformed-IR rejection
+  instead of silent fallback, canonicalized `str.len`, OOM propagation and
+  section-buffer checks, general data relocations, and mmap failure trapping.
+- LLVM backend now emits declarations only and links the single shared ABI v2
+  `librt_x64.S` runtime (no duplicate `lang_rt_*` definitions); pipeline
+  resolves runtime source robustly and assembles it to a fixed-name object for
+  deterministic outputs.
+- Runtime ABI v2: generation-tagged refcounted handle tables with deferred
+  free, safe concurrent mutex/channel/task/thread join/destroy, and guarded
+  thread stacks (`PROT_NONE` guard page); added race/guard stress tests.
+- Build/CLI hardening: source-overwrite protection, atomic emit `-o` path
+  support, strict flag/backend validation, safe mkstemp-fd atomic installs with
+  file/parent fsync, exec-failure reporting via CLOEXEC pipe, stdout error
+  checks, errno preservation, and `VERSION` Makefile dependencies.

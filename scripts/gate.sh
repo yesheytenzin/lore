@@ -22,7 +22,8 @@ step "python syntax check"
   benchmarks/scale/gen.py benchmarks/harness/bbench.py \
   benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
   tests/lsp/test_lsp.py tests/release/test_release.py \
-  tests/editors/test_tree_sitter.py tests/backend/test_direct.py
+  tests/editors/test_tree_sitter.py tests/backend/test_direct.py \
+  tests/cli/test_build_cli.py
 
 step "tree-sitter grammar validation"
 "$PYTHON" scripts/check-tree-sitter.py --root .
@@ -218,6 +219,7 @@ test "$rc_unknown" -eq 2
 
 step "direct x86-64 backend (asm/obj/elf, LLVM parity)"
 "$PYTHON" tests/backend/test_direct.py
+"$PYTHON" tests/cli/test_build_cli.py
 
 step "backend foundation suites"
 "$PYTHON" tests/backend/test_x86_64.py

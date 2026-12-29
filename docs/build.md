@@ -326,9 +326,13 @@ functions reachable from `main`.
   `input.lore`. LLVM builds assemble the shared runtime to a fixed-name object
   inside the build work directory so temp object names do not leak into
   symbol tables.
-- `src/runtime/librt` ABI v2 is shared by the LLVM backend executables (and
-  tested standalone by `tests/runtime/`); it is currently x86-64 Linux
-  assembly. The direct backend still emits inline syscall helpers.
+- `src/runtime/librt` ABI v2 is linked into every LLVM backend executable
+  (and tested standalone by `tests/runtime/`); it is currently x86-64 Linux
+  assembly. The direct, ARM64 and fast backends emit self-contained
+  equivalent freestanding syscall helpers so their standalone ELF output needs
+  no external runtime object. The concurrency ABI is available to programs
+  linked with `librt`; Lang source syntax for concurrency remains a frontend
+  item (`#76`-`#81`).
 - Signed shift/overflow corner cases follow checked semantics where
   implemented; floating-point fast-math is never enabled.
 
