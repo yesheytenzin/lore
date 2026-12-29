@@ -568,6 +568,122 @@ static void test_optimizer_passes(void) {
   lang_ir_module_free(zero);
 }
 
+static void test_optimizer_copy_propagation_stats(void) {
+  const char *src =
+      "fn chain(a: i32) -> i32 {\n"
+      "  i32 b = a;\n"
+      "  i32 c = b;\n"
+      "  b = b;\n"
+      "  i32 k = 7;\n"
+      "  k = 7;\n"
+      "  i32 d = 1 + 2 * 3;\n"
+      "  return c + b + a + k + d;\n"
+      "}\n"
+      "fn main() -> i32 { return chain(1); }\n";
+  LangIrIssueList issues;
+  LangIrModule *irm = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "copy-propagation fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  LangIrOptimizeStats st;
+  lang_ir_optimize_stats_init(&st);
+  check(st.instrs_before == 0 && st.copy_propagations == 0 &&
+            st.redundant_local_stores == 0 && st.inline_sites == 0,
+        "optimizer stats init zeroes counters");
+  lang_ir_optimize_stats_init(NULL);
+
+  size_t before_instrs = 0;
+  for (size_t f = 0; f < irm->n_funcs; f++) {
+    before_instrs += irm->funcs[f].n_instrs;
+  }
+  lang_ir_issues_init(&issues);
+  int rc = lang_ir_optimize_module_stats(irm, 1, &issues, &st);
+  check(rc == 0 && issues.count == 0,
+        "stats optimizer succeeds on copy-propagation fixture");
+  lang_ir_issues_free(&issues);
+  check(st.instrs_before == before_instrs,
+        "instrs_before matches pre-optimization total");
+  check(st.instrs_after < st.instrs_before,
+        "optimization removes dead/folded instructions");
+  check(st.instrs_removed == st.instrs_before - st.instrs_after,
+        "instrs_removed matches before-after delta");
+  check(st.copy_propagations >= 3,
+        "loads of copied locals are rewritten to source local");
+  check(st.redundant_local_stores >= 2,
+        "self/duplicate local stores are lowered to POP");
+  check(st.constants_folded >= 1,
+        "known local loads are folded to literal pushes");
+  check(st.inline_sites == 0 && st.inline_instrs_added == 0,
+        "reserved inlining counters stay zero in this slice");
+
+  int chain_load_nonroot = 0;
+  size_t chain_index = SIZE_MAX;
+  for (size_t f = 0; f < irm->n_funcs; f++) {
+    if (irm->funcs[f].name != NULL &&
+        strcmp(irm->funcs[f].name, "chain") == 0) {
+      chain_index = f;
+      break;
+    }
+  }
+  check(chain_index != SIZE_MAX, "chain function exists");
+  if (chain_index != SIZE_MAX) {
+    const LangIrFunction *chain = &irm->funcs[chain_index];
+    for (size_t i = 0; i < chain->n_instrs; i++) {
+      if (chain->instrs[i].op == LIR_LOAD_LOCAL &&
+          chain->instrs[i].a != 0) {
+        chain_load_nonroot++;
+      }
+    }
+  }
+  check(chain_load_nonroot == 0,
+        "chain keeps only loads of the root source local");
+
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+        "copy-propagated optimized IR verifies");
+  lang_ir_issues_free(&issues);
+
+  /* -O0 publishes before/after counts but changes nothing. */
+  LangIrModule *zero = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &zero, &issues) == 0 && zero != NULL,
+        "O0 stats fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (zero != NULL) {
+    LangIrOptimizeStats zst;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(zero, 0, &issues, &zst) == 0 &&
+              issues.count == 0,
+          "O0 stats optimizer is no-op");
+    lang_ir_issues_free(&issues);
+    check(zst.instrs_before > 0 && zst.instrs_before == zst.instrs_after &&
+              zst.instrs_removed == 0 && zst.copy_propagations == 0,
+          "O0 stats report unchanged instruction counts");
+
+    /* Failure keeps stats zeroed instead of publishing partial counters. */
+    if (zero->funcs[0].n_instrs > 0) {
+      zero->funcs[0].instrs[0].type = LIR_T_BOOL;
+    }
+    zst.instrs_before = 999;
+    zst.copy_propagations = 999;
+    lang_ir_issues_init(&issues);
+    int bad = lang_ir_optimize_module_stats(zero, 1, &issues, &zst);
+    check(bad != 0 && issues.count > 0 &&
+              strcmp(issues.items[0].code, "E0000") == 0,
+          "stats optimizer rejects invalid IR");
+    check(zst.instrs_before == 0 && zst.copy_propagations == 0 &&
+              zst.instrs_removed == 0,
+          "failed optimization leaves stats zeroed");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(zero);
+  }
+  lang_ir_module_free(irm);
+}
+
 static void test_try_coalesce_drop_lower(void) {
   const char *src =
       "enum A { Bad }\n"
@@ -635,6 +751,7 @@ int main(void) {
   test_try_coalesce_drop_lower();
   test_payload_string_patterns_lower();
   test_optimizer_passes();
+  test_optimizer_copy_propagation_stats();
   printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

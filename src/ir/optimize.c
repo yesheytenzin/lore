@@ -15,6 +15,8 @@ typedef struct CVal {
   int known;
   int owns_prod;
   size_t prod;
+  int alias_known;      /* value is the current contents of alias_local */
+  size_t alias_local;
   uint32_t type;
   int64_t i64;
   uint64_t u64;
@@ -27,6 +29,31 @@ static CVal cval_unknown(uint32_t type) {
   memset(&v, 0, sizeof(v));
   v.type = type;
   return v;
+}
+
+static int cval_same_value(const CVal *a, const CVal *b) {
+  if (a->type != b->type || a->known != b->known) {
+    return 0;
+  }
+  if (a->known) {
+    switch (a->type) {
+      case LIR_T_I32:
+      case LIR_T_I64:
+        return a->i64 == b->i64;
+      case LIR_T_U32:
+      case LIR_T_U64:
+      case LIR_T_BOOL:
+        return a->u64 == b->u64;
+      case LIR_T_F64:
+        return memcmp(&a->f64, &b->f64, sizeof(double)) == 0;
+      case LIR_T_STR:
+        return a->str == b->str;
+      default:
+        return 0;
+    }
+  }
+  return a->alias_known && b->alias_known &&
+         a->alias_local == b->alias_local;
 }
 
 static CVal cval_from_push(const LangIrInstr *in) {
@@ -584,11 +611,32 @@ static void nop_producer(LangIrFunction *fn, const CVal *v) {
 static void local_invalidate_all(CVal *locals, size_t n) {
   for (size_t i = 0; i < n; i++) {
     locals[i].known = 0;
+    locals[i].alias_known = 0;
+    locals[i].alias_local = 0;
+  }
+}
+
+static void sim_kill_alias(Sim *s, size_t local) {
+  for (size_t i = 0; i < s->depth; i++) {
+    if (!s->stack[i].known && s->stack[i].alias_known &&
+        s->stack[i].alias_local == local) {
+      s->stack[i].alias_known = 0;
+      s->stack[i].alias_local = 0;
+    }
+  }
+}
+
+static void local_kill_alias(CVal *locals, size_t n, size_t local) {
+  for (size_t i = 0; i < n; i++) {
+    if (locals[i].alias_known && locals[i].alias_local == local) {
+      locals[i].alias_known = 0;
+      locals[i].alias_local = 0;
+    }
   }
 }
 
 static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
-                           int *out_changed) {
+                           int *out_changed, LangIrOptimizeStats *st) {
   size_t n = fn->n_instrs;
   int changed = 0;
   if (n == 0 || fn->n_locals > 4096u) {
@@ -599,6 +647,11 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
                                 sizeof(CVal));
   if (locals == NULL) {
     return -1;
+  }
+  for (size_t i = 0; i < fn->n_locals; i++) {
+    locals[i] = cval_unknown(fn->locals[i].type);
+    locals[i].alias_known = 1;
+    locals[i].alias_local = i;
   }
   Sim sim;
   memset(&sim, 0, sizeof(sim));
@@ -626,22 +679,71 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
           set_const_instr(&repl, &res, in);
           *in = repl;
           changed = 1;
+          if (st != NULL) {
+            st->constants_folded++;
+          }
+          sim_push(&sim, res);
+        } else if (lv.alias_known && lv.alias_local != in->a &&
+                   lv.alias_local < fn->n_locals &&
+                   fn->locals[lv.alias_local].type == in->type) {
+          /* Rewrite a load of a copied local to load its source. */
+          CVal res = cval_unknown(in->type);
+          res.alias_known = 1;
+          res.alias_local = lv.alias_local;
+          in->a = (uint32_t)lv.alias_local;
+          changed = 1;
+          if (st != NULL) {
+            st->copy_propagations++;
+          }
           sim_push(&sim, res);
         } else {
-          sim_push(&sim, cval_unknown(in->type));
+          CVal res = cval_unknown(in->type);
+          res.alias_known = 1;
+          res.alias_local = lv.alias_known ? lv.alias_local : in->a;
+          sim_push(&sim, res);
         }
         break;
       }
       case LIR_STORE_LOCAL: {
         CVal v = sim_pop(&sim);
         if (in->a < fn->n_locals) {
+          uint32_t dest = in->a;
+          if (cval_same_value(&v, &locals[dest])) {
+            /* Storing the local's current value back is a no-op; keep the
+             * stack effect as a POP so dead-code cleanup can fold it. */
+            uint32_t line = in->line;
+            uint32_t col = in->col;
+            memset(in, 0, sizeof(*in));
+            in->op = LIR_POP;
+            in->type = LANG_IR_NO_INDEX;
+            in->a = LANG_IR_NO_INDEX;
+            in->line = line;
+            in->col = col;
+            changed = 1;
+            if (st != NULL) {
+              st->redundant_local_stores++;
+            }
+            break;
+          }
+          /* The destination changes: any value copied from its old contents
+           * is no longer a valid alias. */
+          sim_kill_alias(&sim, dest);
+          local_kill_alias(locals, fn->n_locals, dest);
           if (v.known) {
             CVal lv = v;
             lv.owns_prod = 0;
             lv.prod = 0;
-            locals[in->a] = lv;
+            lv.alias_known = 0;
+            lv.alias_local = 0;
+            locals[dest] = lv;
           } else {
-            locals[in->a].known = 0;
+            CVal lv = cval_unknown(in->type);
+            lv.known = 0;
+            lv.alias_known = 1;
+            lv.alias_local = v.alias_known && v.alias_local != dest
+                                 ? v.alias_local
+                                 : dest;
+            locals[dest] = lv;
           }
         }
         break;
@@ -723,6 +825,10 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
         sim_push(&sim, cval_unknown(pt));
         break;
       }
+      case LIR_CAST:
+        (void)sim_pop(&sim);
+        sim_push(&sim, cval_unknown(in->type));
+        break;
       case LIR_STR_LEN: {
         CVal a = sim_pop(&sim);
         if (a.known && a.owns_prod && a.type == LIR_T_STR &&
@@ -739,6 +845,9 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
           set_const_instr(&repl, &res, in);
           *in = repl;
           changed = 1;
+          if (st != NULL) {
+            st->constants_folded++;
+          }
           sim_push(&sim, res);
         } else {
           sim_push(&sim, cval_unknown(LIR_T_U32));
@@ -777,6 +886,9 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
             set_const_instr(&repl, &res, in);
             *in = repl;
             changed = 1;
+            if (st != NULL) {
+              st->constants_folded++;
+            }
             sim_push(&sim, res);
           } else {
             sim_push(&sim, cval_unknown(LIR_T_U32));
@@ -800,6 +912,9 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
           set_const_instr(&repl, &res, in);
           *in = repl;
           changed = 1;
+          if (st != NULL) {
+            st->constants_folded++;
+          }
           sim_push(&sim, res);
         } else {
           uint32_t rt = in->op == LIR_NOT ? LIR_T_BOOL : in->type;
@@ -840,6 +955,9 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
           set_const_instr(&repl, &res, in);
           *in = repl;
           changed = 1;
+          if (st != NULL) {
+            st->constants_folded++;
+          }
           sim_push(&sim, res);
         } else {
           sim_push(&sim, cval_unknown(is_cmp ? LIR_T_BOOL : in->type));
@@ -1217,14 +1335,40 @@ static int verify_pass_boundary(const LangIrModule *mod,
   return 0;
 }
 
-int lang_ir_optimize_module(LangIrModule *mod, int opt_level,
-                            LangIrIssueList *issues) {
+void lang_ir_optimize_stats_init(LangIrOptimizeStats *stats) {
+  if (stats != NULL) {
+    memset(stats, 0, sizeof(*stats));
+  }
+}
+
+static size_t count_module_instrs(const LangIrModule *mod) {
+  size_t total = 0;
+  for (size_t i = 0; i < mod->n_funcs; i++) {
+    total += mod->funcs[i].n_instrs;
+  }
+  return total;
+}
+
+int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
+                                  LangIrIssueList *issues,
+                                  LangIrOptimizeStats *stats) {
+  if (stats != NULL) {
+    memset(stats, 0, sizeof(*stats));
+  }
   if (issues == NULL) {
     return 1;
   }
   if (opt_level <= 0) {
+    if (stats != NULL) {
+      size_t n = count_module_instrs(mod);
+      stats->instrs_before = n;
+      stats->instrs_after = n;
+    }
     return 0;
   }
+  LangIrOptimizeStats local;
+  memset(&local, 0, sizeof(local));
+  local.instrs_before = count_module_instrs(mod);
   if (verify_pass_boundary(mod, issues) != 0) {
     return 1;
   }
@@ -1240,7 +1384,7 @@ int lang_ir_optimize_module(LangIrModule *mod, int opt_level,
         return 1;
       }
       int changed = 0;
-      int rc = const_fold_pass(mod, fn, &changed);
+      int rc = const_fold_pass(mod, fn, &changed, &local);
       if (rc != 0) {
         (void)lang_ir_issue_add(issues, "E0000",
                                 fn->name != NULL ? fn->name : "?", SIZE_MAX,
@@ -1290,5 +1434,17 @@ int lang_ir_optimize_module(LangIrModule *mod, int opt_level,
     }
   }
   (void)any_change;
+  local.instrs_after = count_module_instrs(mod);
+  if (local.instrs_after < local.instrs_before) {
+    local.instrs_removed = local.instrs_before - local.instrs_after;
+  }
+  if (stats != NULL) {
+    *stats = local;
+  }
   return 0;
+}
+
+int lang_ir_optimize_module(LangIrModule *mod, int opt_level,
+                            LangIrIssueList *issues) {
+  return lang_ir_optimize_module_stats(mod, opt_level, issues, NULL);
 }
