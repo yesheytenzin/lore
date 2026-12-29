@@ -1,20 +1,29 @@
-/* librt.h — Lang shared runtime ABI (ABI version 5, x86-64 Linux).
+/* librt.h — Lang shared runtime ABI (ABI version 5, x86-64 and AArch64 Linux).
  *
  * This header is the single source of truth for the versioned runtime ABI
- * shared by the direct x86-64 backend and the LLVM backend.  The freestanding
- * implementation is src/runtime/librt_x64.S; it uses only raw Linux syscalls
- * and has no libc/CRT or C++ runtime dependency.  src/runtime/librt_llvm.ll
- * mirrors these declarations for LLVM IR callers.
+ * shared by the direct x86-64 backend, the LLVM backend, and the AArch64
+ * port.  Freestanding implementations: src/runtime/librt_x64.S (x86-64,
+ * System V AMD64) and src/runtime/librt_arm64.S (AArch64 Linux, AAPCS64).
+ * Both use only raw Linux syscalls and have no libc/CRT or C++ runtime
+ * dependency, and both export the same 143 lang_rt_* symbols.
+ * src/runtime/librt_llvm.ll mirrors these declarations for LLVM IR callers.
  *
  * Conventions:
- *   - System V AMD64 calling convention (integer args in rdi, rsi, rdx, rcx,
- *     r8, r9; integer result in rax; callee-saved rbx, rbp, r12-r15).
+ *   - x86-64: System V AMD64 ABI (integer args in rdi, rsi, rdx, rcx, r8,
+ *     r9; integer result in rax; callee-saved rbx, rbp, r12-r15).
+ *   - AArch64: AAPCS64 ABI (integer/pointer args in x0..x7; integer result
+ *     in x0; callee-saved x19..x28, fp x29, lr x30; sp 16-byte aligned at
+ *     call boundaries).  A returned LangStr uses x0 (data), x1 (len); two
+ *     LangStr arguments use x0/x1 and x2/x3.
  *   - LangStr is a by-value two-eightbyte struct:
- *       data (offset 0) -> rdi for the first argument,
- *       len  (offset 8) -> rsi,
- *       returned in rax (data), rdx (len).
- *     Two LangStr arguments occupy rdi/rsi and rdx/rcx.
- *   - bool arguments are 0/1 in the low byte (%dil); upper bits are ignored.
+ *       x86-64: data (offset 0) -> rdi for the first argument,
+ *               len  (offset 8) -> rsi,
+ *               returned in rax (data), rdx (len);
+ *               two LangStr arguments occupy rdi/rsi and rdx/rcx.
+ *       AArch64: data -> x0, len -> x1, returned in x0/x1;
+ *                two LangStr arguments occupy x0/x1 and x2/x3.
+ *   - bool arguments are 0/1 in the low byte of the argument register;
+ *     upper bits are ignored.
  *   - All lengths/sizes are unsigned 64-bit.
  *   - Runtime output uses unbuffered raw write(2) syscalls on fds 1/2.
  *   - A trap writes one line "lang: runtime error [R####]: msg\n" to stderr

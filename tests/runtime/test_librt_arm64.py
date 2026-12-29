@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""Self-test for the AArch64 Linux shared runtime (src/runtime/librt_arm64.S).
+
+Assembles src/runtime/librt_arm64.S and tests/runtime/selftest_arm64.S with
+aarch64-linux-gnu-as or clang (AArch64 target), verifies the ABI v5 header /
+assembly constants, checks that the runtime exports exactly the 143-symbol
+librt ABI surface with no undefined symbols, links a freestanding static
+AArch64 executable, and runs the assembly selftest under qemu-aarch64-static
+(or qemu-aarch64) when available.  If no AArch64 assembler or linker is
+installed the test skips cleanly; if no qemu user-mode emulator is installed
+the object/symbol/ELF checks still run and execution is skipped with a note.
+
+Usage:
+    python3 tests/runtime/test_librt_arm64.py
+"""
+import os
+import platform
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNTIME = ROOT / "src" / "runtime"
+HEADER = RUNTIME / "librt.h"
+ASM_SRC = RUNTIME / "librt_arm64.S"
+SELFTEST = ROOT / "tests" / "runtime" / "selftest_arm64.S"
+
+ET_REL = 1
+ET_EXEC = 2
+EM_AARCH64 = 183
+PT_DYNAMIC = 2
+PT_LOAD = 1
+PT_INTERP = 3
+
+EXPECTED_EXPORTS = {
+    "lang_rt_abi_version",
+    "lang_rt_add_i32",
+    "lang_rt_add_i64",
+    "lang_rt_alloc",
+    "lang_rt_assert",
+    "lang_rt_atomic_cas_i16",
+    "lang_rt_atomic_cas_i32",
+    "lang_rt_atomic_cas_i64",
+    "lang_rt_atomic_cas_i8",
+    "lang_rt_atomic_fetch_add_i16",
+    "lang_rt_atomic_fetch_add_i32",
+    "lang_rt_atomic_fetch_add_i64",
+    "lang_rt_atomic_fetch_add_i8",
+    "lang_rt_atomic_fetch_and_i16",
+    "lang_rt_atomic_fetch_and_i32",
+    "lang_rt_atomic_fetch_and_i64",
+    "lang_rt_atomic_fetch_and_i8",
+    "lang_rt_atomic_fetch_or_i16",
+    "lang_rt_atomic_fetch_or_i32",
+    "lang_rt_atomic_fetch_or_i64",
+    "lang_rt_atomic_fetch_or_i8",
+    "lang_rt_atomic_fetch_sub_i16",
+    "lang_rt_atomic_fetch_sub_i32",
+    "lang_rt_atomic_fetch_sub_i64",
+    "lang_rt_atomic_fetch_sub_i8",
+    "lang_rt_atomic_fetch_xor_i16",
+    "lang_rt_atomic_fetch_xor_i32",
+    "lang_rt_atomic_fetch_xor_i64",
+    "lang_rt_atomic_fetch_xor_i8",
+    "lang_rt_atomic_load_i16",
+    "lang_rt_atomic_load_i32",
+    "lang_rt_atomic_load_i64",
+    "lang_rt_atomic_load_i8",
+    "lang_rt_atomic_store_i16",
+    "lang_rt_atomic_store_i32",
+    "lang_rt_atomic_store_i64",
+    "lang_rt_atomic_store_i8",
+    "lang_rt_atomic_swap_i16",
+    "lang_rt_atomic_swap_i32",
+    "lang_rt_atomic_swap_i64",
+    "lang_rt_atomic_swap_i8",
+    "lang_rt_backtrace_print",
+    "lang_rt_bounds",
+    "lang_rt_chan_close",
+    "lang_rt_chan_create",
+    "lang_rt_chan_create_typed",
+    "lang_rt_chan_destroy",
+    "lang_rt_chan_elem_size",
+    "lang_rt_chan_recv",
+    "lang_rt_chan_recv_timeout",
+    "lang_rt_chan_send",
+    "lang_rt_chan_send_timeout",
+    "lang_rt_chan_try_recv",
+    "lang_rt_chan_try_send",
+    "lang_rt_cond_broadcast",
+    "lang_rt_cond_create",
+    "lang_rt_cond_destroy",
+    "lang_rt_cond_signal",
+    "lang_rt_cond_wait",
+    "lang_rt_cond_wait_timeout",
+    "lang_rt_div_i32",
+    "lang_rt_div_i64",
+    "lang_rt_div_u32",
+    "lang_rt_div_u64",
+    "lang_rt_eprint_nl",
+    "lang_rt_eprint_str",
+    "lang_rt_exit",
+    "lang_rt_fatal",
+    "lang_rt_frame_pop",
+    "lang_rt_frame_push",
+    "lang_rt_frame_reset",
+    "lang_rt_free",
+    "lang_rt_futex_wait",
+    "lang_rt_futex_wake",
+    "lang_rt_memcpy",
+    "lang_rt_memset",
+    "lang_rt_mod_i32",
+    "lang_rt_mod_i64",
+    "lang_rt_mod_u32",
+    "lang_rt_mod_u64",
+    "lang_rt_monotonic_ns",
+    "lang_rt_mul_i32",
+    "lang_rt_mul_i64",
+    "lang_rt_mutex_create",
+    "lang_rt_mutex_destroy",
+    "lang_rt_mutex_lock",
+    "lang_rt_mutex_lock_timeout",
+    "lang_rt_mutex_trylock",
+    "lang_rt_mutex_unlock",
+    "lang_rt_neg_i32",
+    "lang_rt_neg_i64",
+    "lang_rt_once_call",
+    "lang_rt_once_create",
+    "lang_rt_once_destroy",
+    "lang_rt_print_bool",
+    "lang_rt_print_i32",
+    "lang_rt_print_i64",
+    "lang_rt_print_nl",
+    "lang_rt_print_str",
+    "lang_rt_print_u32",
+    "lang_rt_print_u64",
+    "lang_rt_realloc",
+    "lang_rt_rwlock_create",
+    "lang_rt_rwlock_destroy",
+    "lang_rt_rwlock_read_lock",
+    "lang_rt_rwlock_read_lock_timeout",
+    "lang_rt_rwlock_read_trylock",
+    "lang_rt_rwlock_read_unlock",
+    "lang_rt_rwlock_write_lock",
+    "lang_rt_rwlock_write_lock_timeout",
+    "lang_rt_rwlock_write_trylock",
+    "lang_rt_rwlock_write_unlock",
+    "lang_rt_sleep_ns",
+    "lang_rt_str_concat",
+    "lang_rt_str_len",
+    "lang_rt_sub_i32",
+    "lang_rt_sub_i64",
+    "lang_rt_task_cancel",
+    "lang_rt_task_cancelled",
+    "lang_rt_task_join",
+    "lang_rt_task_join_timeout",
+    "lang_rt_task_scheduler_init",
+    "lang_rt_task_scheduler_shutdown",
+    "lang_rt_task_scheduler_stats",
+    "lang_rt_task_scheduler_workers",
+    "lang_rt_task_spawn",
+    "lang_rt_task_spawn_delayed",
+    "lang_rt_task_yield",
+    "lang_rt_thread_cancel",
+    "lang_rt_thread_cancelled",
+    "lang_rt_thread_join",
+    "lang_rt_thread_join_timeout",
+    "lang_rt_thread_spawn",
+    "lang_rt_thread_yield",
+    "lang_rt_timer_arm",
+    "lang_rt_timer_cancel",
+    "lang_rt_timer_create",
+    "lang_rt_timer_destroy",
+    "lang_rt_trap",
+    "lang_rt_trap_bounds",
+    "lang_rt_trap_divzero",
+    "lang_rt_trap_overflow",
+    "lang_rt_write",
+}
+
+BASIC_STDOUT = (b"-123\n456\n-7\n8\ntruefalse\nhi\nW\n"
+                b"  at m::f (test.lang:12:34)\nbasic-ok\n")
+BASIC_STDERR = b"E\n"
+
+
+def fail(msg):
+    raise AssertionError(msg)
+
+
+def run_cmd(cmd, **kwargs):
+    return subprocess.run(cmd, capture_output=True, **kwargs)
+
+
+def require(cmd, **kwargs):
+    res = subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+    if res.returncode != 0:
+        fail(f"command failed ({res.returncode}): {' '.join(map(str, cmd))}\n"
+             f"{res.stdout}{res.stderr}")
+    return res
+
+
+def which_tool(candidates):
+    for cand in candidates:
+        path = shutil.which(cand)
+        if path:
+            return path
+    return None
+
+
+def check_elf(path: Path, want_type: int, want_machine: int):
+    data = path.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        fail(f"{path.name} is not an ELF file")
+    if data[4] != 2 or data[5] != 1:
+        fail(f"{path.name} is not ELF64 little-endian")
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    if e_type != want_type:
+        fail(f"{path.name}: expected e_type={want_type}, got {e_type}")
+    if e_machine != want_machine:
+        fail(f"{path.name}: expected e_machine={want_machine} "
+             f"(EM_AARCH64), got {e_machine}")
+    if want_type == ET_EXEC:
+        e_phoff = struct.unpack_from("<Q", data, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+        if e_phentsize != 56 or e_phnum == 0:
+            fail(f"{path.name}: bad program header table")
+        types = []
+        for i in range(e_phnum):
+            off = e_phoff + i * e_phentsize
+            types.append(struct.unpack_from("<I", data, off)[0])
+        if PT_INTERP in types:
+            fail(f"{path.name}: has PT_INTERP (must be freestanding)")
+        if PT_DYNAMIC in types:
+            fail(f"{path.name}: has PT_DYNAMIC (must be static)")
+        if PT_LOAD not in types:
+            fail(f"{path.name}: no PT_LOAD segment")
+
+
+def detect_assembler(tmp: Path):
+    env_as = os.environ.get("AARCH64_AS")
+    candidates = []
+    if env_as:
+        candidates.append(shlex.split(env_as))
+    for name in ("aarch64-linux-gnu-as",):
+        path = shutil.which(name)
+        if path:
+            candidates.append([path])
+    clang = shutil.which("clang")
+    if clang:
+        candidates.append([clang, "--target=aarch64-linux-gnu", "-c"])
+    return candidates
+
+
+def detect_linkers():
+    # Each entry is (label, argv_before_objects); objects and output are
+    # appended by the caller.
+    out = []
+    env_ld = os.environ.get("AARCH64_LD")
+    if env_ld:
+        out.append(("env", shlex.split(env_ld)))
+    for name in ("aarch64-linux-gnu-ld", "ld.lld"):
+        path = shutil.which(name)
+        if path:
+            out.append((name, [path, "--build-id=none", "-o"]))
+    gcc = shutil.which("aarch64-linux-gnu-gcc")
+    if gcc:
+        out.append((gcc, [gcc, "-nostdlib", "-static", "-Wl,-e,_start",
+                          "-Wl,--build-id=none", "-o"]))
+    zig = shutil.which("zig")
+    if zig:
+        out.append((zig, [zig, "cc", "-target", "aarch64-linux-musl",
+                          "-nostdlib", "-static", "-Wl,-e,_start",
+                          "-Wl,--build-id=none"]))
+    clang = shutil.which("clang")
+    if clang and (shutil.which("ld.lld") or shutil.which("lld")):
+        out.append((clang, [clang, "--target=aarch64-linux-gnu",
+                            "-fuse-ld=lld", "-nostdlib", "-static",
+                            "-Wl,-e,_start", "-o"]))
+    return out
+
+
+def main():
+    if not ASM_SRC.is_file() or not SELFTEST.is_file():
+        fail("missing librt_arm64.S or selftest_arm64.S")
+
+    header_text = HEADER.read_text()
+    asm_text = ASM_SRC.read_text()
+    m_hdr = re.search(r"#define\s+LANG_RT_ABI_VERSION\s+(\d+)u?\b", header_text)
+    if not m_hdr:
+        fail("LANG_RT_ABI_VERSION not found in librt.h")
+    hdr_version = int(m_hdr.group(1))
+    m_asm = re.search(r"\.equ\s+LANG_RT_ABI_VERSION,\s*(\d+)\b", asm_text)
+    if not m_asm:
+        fail("LANG_RT_ABI_VERSION not found in librt_arm64.S")
+    asm_version = int(m_asm.group(1))
+    if hdr_version != asm_version or hdr_version != 5:
+        fail(f"ABI version mismatch: header={hdr_version} "
+             f"asm={asm_version} expected 5")
+
+    header_no_comments = re.sub(r"/\*.*?\*/", "", header_text, flags=re.S)
+    header_syms = set(re.findall(r"\b(lang_rt_[a-z0-9_]+)\s*\(",
+                                 header_no_comments))
+    if header_syms != EXPECTED_EXPORTS:
+        missing = sorted(EXPECTED_EXPORTS - header_syms)
+        extra = sorted(header_syms - EXPECTED_EXPORTS)
+        fail(f"header/ABI symbol set mismatch: missing={missing} extra={extra}")
+
+    as_candidates = detect_assembler(Path(tempfile.gettempdir()))
+    if not as_candidates:
+        print("test_librt_arm64: skipped (no AArch64 assembler; install "
+              "binutils-aarch64-linux-gnu or clang)")
+        return 0
+
+    with tempfile.TemporaryDirectory(prefix="lang_librt_arm64_") as tmpdir:
+        tmp = Path(tmpdir)
+        rt_obj = tmp / "librt_arm64.o"
+        test_obj = tmp / "selftest_arm64.o"
+        exe = tmp / "selftest_arm64"
+
+        # Assemble runtime + selftest.
+        as_cmd = None
+        as_out = []
+        for cand in as_candidates:
+            cmd = list(cand)
+            # GNU as: cand already names the assembler; clang: prefix + -c.
+            if os.path.basename(cmd[0]).startswith("clang"):
+                cmd = cmd + [str(ASM_SRC), "-o", str(rt_obj)]
+            else:
+                cmd = cmd + ["-o", str(rt_obj), str(ASM_SRC)]
+            res = run_cmd(cmd, text=True)
+            if res.returncode == 0:
+                as_cmd = cmd
+                break
+            as_out.append(f"{' '.join(cmd)}:\n{res.stdout}{res.stderr}")
+        if as_cmd is None:
+            fail("AArch64 assembler rejected librt_arm64.S:\n" + "\n".join(as_out))
+
+        # Assemble selftest with the same assembler.
+        if os.path.basename(as_cmd[0]).startswith("clang"):
+            test_cmd = as_cmd[:as_cmd.index("-c") + 1] + [
+                str(SELFTEST), "-o", str(test_obj)]
+        else:
+            test_cmd = [as_cmd[0], "-o", str(test_obj), str(SELFTEST)]
+        res = run_cmd(test_cmd, text=True)
+        if res.returncode != 0:
+            fail("AArch64 assembler rejected selftest_arm64.S:\n"
+                 f"{res.stdout}{res.stderr}")
+
+        # Find nm/readelf for symbol and ELF header checks.
+        nm_bin = which_tool(("llvm-nm", "aarch64-linux-gnu-nm", "nm"))
+        readelf_bin = which_tool(("llvm-readelf", "aarch64-linux-gnu-readelf",
+                                  "readelf"))
+        if not nm_bin or not readelf_bin:
+            print("test_librt_arm64: skipped (nm/readelf unavailable; "
+                  "assembled " + str(rt_obj) + " ok)")
+            return 0
+
+        # Runtime object ELF checks.
+        check_elf(rt_obj, ET_REL, EM_AARCH64)
+        re_head = require([readelf_bin, "-h", str(rt_obj)]).stdout
+        if not re.search(r"Machine:\s+AArch64", re_head) or \
+                not re.search(r"Type:\s+REL", re_head):
+            fail("readelf -h on runtime object did not report AArch64 REL")
+
+        # Exported symbol parity: exactly the 143-symbol ABI v5 surface.
+        nm_out = require([nm_bin, "-g", "--defined-only", str(rt_obj)]).stdout
+        exported = set()
+        for line in nm_out.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] in ("T", "t"):
+                exported.add(parts[2])
+        if exported != EXPECTED_EXPORTS:
+            missing = sorted(EXPECTED_EXPORTS - exported)
+            extra = sorted(exported - EXPECTED_EXPORTS)
+            fail(f"runtime export mismatch: missing={missing} extra={extra} "
+                 f"({len(exported)} exported)")
+
+        undef = require([nm_bin, "-u", str(rt_obj)]).stdout.strip()
+        if undef:
+            fail(f"runtime object has undefined symbols:\n{undef}")
+
+        # Link a freestanding static executable.
+        linkers = detect_linkers()
+        if not linkers:
+            print("test_librt_arm64: skipped execution (no AArch64 linker; "
+                  f"symbol/ELF checks passed, {len(exported)} symbols)")
+            return 0
+        linked = False
+        link_errors = []
+        used_linker = None
+        for label, prefix in linkers:
+            if label in ("aarch64-linux-gnu-ld", "ld.lld", "env") or \
+                    (label.endswith("gcc")) or (label.endswith("clang")):
+                cmd = prefix + [str(exe), str(rt_obj), str(test_obj)]
+            else:
+                cmd = prefix + [str(rt_obj), str(test_obj), "-o", str(exe)]
+            res = run_cmd(cmd, text=True)
+            if res.returncode == 0 and exe.is_file():
+                linked = True
+                used_linker = label
+                break
+            link_errors.append(f"{' '.join(cmd)}:\n{res.stdout}{res.stderr}")
+        if not linked:
+            fail("all AArch64 linker candidates failed:\n" + "\n".join(link_errors))
+
+        check_elf(exe, ET_EXEC, EM_AARCH64)
+        re_exe = require([readelf_bin, "-h", str(exe)]).stdout
+        if not re.search(r"Machine:\s+AArch64", re_exe) or \
+                not re.search(r"Type:\s+EXEC", re_exe):
+            fail("readelf -h on linked executable did not report AArch64 EXEC")
+
+        # Optional execution under qemu user-mode.
+        qemu = os.environ.get("QEMU_AARCH64") or which_tool(
+            ("qemu-aarch64-static", "qemu-aarch64"))
+        if not qemu:
+            print(f"test_librt_arm64: OK — assembler/ELF/symbol checks, "
+                  f"ABI v{hdr_version}, {len(exported)} symbols "
+                  f"(assembler={os.path.basename(as_cmd[0])}, "
+                  f"linker={used_linker}; qemu-aarch64 not found, "
+                  "execution skipped)")
+            return 0
+        qemu_cmd = shlex.split(qemu)
+
+        def run_mode(mode, timeout=60):
+            res = subprocess.run(qemu_cmd + [str(exe), mode],
+                                 capture_output=True, timeout=timeout)
+            return res
+
+        # Basic helpers mode.
+        res = run_mode("b")
+        if res.returncode != 0:
+            fail(f"mode 'b': exit {res.returncode}\n"
+                 f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+        if res.stdout != BASIC_STDOUT:
+            fail(f"mode 'b': stdout={res.stdout!r}, want {BASIC_STDOUT!r}")
+        if res.stderr != BASIC_STDERR:
+            fail(f"mode 'b': stderr={res.stderr!r}, want {BASIC_STDERR!r}")
+
+        # Traps and fatal errors.
+        trap_cases = [
+            ("t", 101, b"",
+             b"lang: runtime error [R0001]: index out of bounds\n"
+             b"  at m::f (test.lang:12:34)\n"),
+            ("o", 101, b"",
+             b"lang: runtime error [R0002]: integer overflow\n"),
+            ("z", 101, b"",
+             b"lang: runtime error [R0003]: divide by zero\n"),
+            ("f", 1, b"",
+             b"lang: runtime error: assertion failed\n"),
+            ("r", 101, b"",
+             b"lang: runtime error [R0009]: custom trap\n"),
+        ]
+        for mode, rc, want_out, want_err in trap_cases:
+            res = run_mode(mode)
+            if res.returncode != rc:
+                fail(f"mode {mode!r}: exit {res.returncode}, want {rc}\n"
+                     f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+            if res.stdout != want_out:
+                fail(f"mode {mode!r}: stdout={res.stdout!r}, want {want_out!r}")
+            if res.stderr != want_err:
+                fail(f"mode {mode!r}: stderr={res.stderr!r}, want {want_err!r}")
+
+        # Concurrency/tasks/timers mode.
+        res = run_mode("c", timeout=90)
+        if res.returncode != 0:
+            fail(f"mode 'c': exit {res.returncode}\n"
+                 f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+        if res.stdout != b"concurrency-ok\n":
+            fail(f"mode 'c': stdout={res.stdout!r}")
+        if res.stderr:
+            fail(f"mode 'c': unexpected stderr={res.stderr!r}")
+
+        total_modes = 1 + len(trap_cases) + 1
+        print(f"test_librt_arm64: OK — {total_modes} modes, ABI "
+              f"v{hdr_version}, {len(exported)} exported symbols "
+              f"(assembler={os.path.basename(as_cmd[0])}, "
+              f"linker={used_linker}, qemu={os.path.basename(qemu_cmd[0])})")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except AssertionError as exc:
+        print(f"test_librt_arm64: FAIL: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.TimeoutExpired as exc:
+        print(f"test_librt_arm64: FAIL: timeout: {exc}", file=sys.stderr)
+        sys.exit(1)

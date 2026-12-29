@@ -333,11 +333,25 @@ to a fixed-name object.
   channels with try/timeout-send/recv, bounded M:N worker-pool tasks with
   pooled guarded task stacks/TCBs, delayed tasks, timer handles, scheduler
   stats/graceful shutdown, per-thread frames, monotonic timing/timed waits,
-  and cancellation-aware futex waits in `librt_x64.S` and `librt_llvm.ll`
-  with 4096-slot handle tables and tests under `tests/runtime/` (including a
-  best-effort pthread/TSan protocol harness). The LLVM backend links
-  this same shared runtime (`librt_x64.S`) into every executable; the direct
-  backend still emits inline syscall helpers.
+  and cancellation-aware futex waits in `librt_x64.S` (x86-64 Linux) and
+  `librt_llvm.ll` with 4096-slot handle tables and tests under
+  `tests/runtime/` (including a best-effort pthread/TSan protocol harness).
+  The LLVM backend links this shared runtime (`librt_x64.S`) into every
+  executable; the direct backend still emits inline syscall helpers.
+- `src/runtime/librt_arm64.S` is the AArch64 Linux implementation of the
+  same ABI v5 surface (all 143 symbols, no undefined symbols): freestanding
+  GNU-as-compatible AArch64 assembly using raw Linux syscalls, `tpidr_el0`
+  thread-local TCBs, LL/SC spinlocks/atomics, the AArch64 raw `clone`
+  argument order, and AAPCS64 calling convention. It mirrors the x86-64
+  allocator/frame/trap/handle-table/channel/mutex/rwlock/cond/once/thread
+  design, bounded M:N scheduler, delayed tasks, timers, and cooperative
+  cancellation semantics. `tests/runtime/test_librt_arm64.py` plus
+  `tests/runtime/selftest_arm64.S` verify symbol parity, ELF type/machine,
+  and runtime behavior under `qemu-aarch64-static`/`qemu-aarch64`; the test
+  skips cleanly when an AArch64 assembler/linker or QEMU is unavailable and
+  is wired into `scripts/gate.sh`. The direct ARM64 backend and LLVM
+  pipeline do not yet select this runtime (the direct backend emits its own
+  inline syscall helpers).
 - `src/backend/arm64_direct.{h,c}` is the direct AArch64 backend
   (`direct_arm64_emit_asm/object/executable` and
   `direct_arm64_analyze_module`) used by `--backend=arm64`, with Linux
@@ -481,12 +495,14 @@ lowers functions reachable from `main`.
   LLVM builds assemble the shared runtime to a fixed-name object inside the
   build work directory so temp object names do not leak into symbol tables.
 - `src/runtime/librt` ABI v5 is linked into every LLVM backend executable
-  (and tested standalone by `tests/runtime/`); it is currently x86-64 Linux
-  assembly. The direct, ARM64 and fast backends emit self-contained
-  equivalent freestanding syscall helpers so their standalone ELF output needs
-  no external runtime object. The concurrency ABI is available to programs
-  linked with `librt`; Lang source syntax for concurrency remains a frontend
-  item (`#76`-`#81`).
+  (and tested standalone by `tests/runtime/`); `librt_x64.S` targets x86-64
+  Linux and `librt_arm64.S` implements the same 143-symbol surface for
+  AArch64 Linux (currently validated standalone under QEMU and not yet
+  selected by the build pipelines). The direct, ARM64 and fast backends emit
+  self-contained equivalent freestanding syscall helpers so their standalone
+  ELF output needs no external runtime object. The concurrency ABI is
+  available to programs linked with `librt`; Lang source syntax for
+  concurrency remains a frontend item (`#76`-`#81`).
 - Signed shift/overflow corner cases follow checked semantics where
   implemented; floating-point fast-math is never enabled.
 
@@ -508,7 +524,9 @@ and string-literal patterns across `-O0..-O2`, string
 concat/`+`/len/index/comparison/`for`, string bounds trap `R0001`, assert
 failure runtime error, compound assignments, and `lang_run_native_file`.
 Backend foundations have dedicated Python test suites under `tests/backend/`
-and `tests/runtime/`; in particular `test_direct_ssa_dwarf.py` covers SSA
+and `tests/runtime/` (including `test_librt_arm64.py` for the AArch64 shared
+runtime, which skips cleanly without an AArch64 toolchain/QEMU); in
+particular `test_direct_ssa_dwarf.py` covers SSA
 allocation, `.debug_line` zero-code/end clamping, `.debug_info`/`.eh_frame`
 `readelf` and `llvm-readelf --unwind` validation, deterministic debug bytes,
 XMM8..XMM15 encoding execution, malformed-IR diagnostics, runtime allocator

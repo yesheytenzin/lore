@@ -23,7 +23,8 @@ step "python syntax check"
   benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
   tests/lsp/test_lsp.py tests/release/test_release.py \
   tests/editors/test_tree_sitter.py tests/backend/test_direct.py \
-  tests/cli/test_build_cli.py tests/runtime/test_tsan.py
+  tests/cli/test_build_cli.py tests/runtime/test_tsan.py \
+  tests/runtime/test_librt_arm64.py
 
 step "tree-sitter grammar validation"
 "$PYTHON" scripts/check-tree-sitter.py --root .
@@ -238,6 +239,7 @@ step "backend foundation suites"
 "$PYTHON" tests/unit/test_llvm_emit.py
 "$PYTHON" tests/runtime/test_librt.py
 "$PYTHON" tests/runtime/test_tsan.py
+"$PYTHON" tests/runtime/test_librt_arm64.py
 cc -std=c11 -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
   -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wcast-qual \
   -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wformat=2 -fno-common \

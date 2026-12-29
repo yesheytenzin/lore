@@ -1,0 +1,2104 @@
+# selftest_arm64.S — Freestanding AArch64 selftest for librt_arm64.S (ABI v5).
+#
+# Linked with src/runtime/librt_arm64.S; no libc/CRT.  Run under
+# qemu-aarch64-static with an optional mode argument:
+#   b : basic helpers (prints deterministic output ending in basic-ok)
+#   t : R0001 bounds trap with an active frame (exit 101)
+#   o : R0002 overflow trap (exit 101)
+#   z : R0003 divide-by-zero trap (exit 101)
+#   f : assertion fatal (exit 1)
+#   r : custom lang_rt_trap (exit 101)
+#   c : concurrency: threads, mutex, channels, rwlock, cond, once,
+#       tasks/scheduler, delayed tasks, timers, shutdown (concurrency-ok)
+
+.equ SYS_EXIT_GROUP, 94
+
+.macro LOAD_ADDR reg, sym
+    adrp \reg, \sym
+    add \reg, \reg, :lo12:\sym
+.endm
+
+.macro ASSERT_EQ id
+    mov x2, #\id
+    bl .Lcheck
+.endm
+
+.section .rodata
+
+.Ls_newline:    .byte 10
+.Ls_hi:         .ascii "hi"
+.Ls_W:          .ascii "W"
+.Ls_E:          .ascii "E"
+.Ls_hello:      .ascii "hello"
+.Ls_arm:        .ascii "arm"
+.Ls_basic_ok:   .ascii "basic-ok\n"
+.Ls_conc_ok:    .ascii "concurrency-ok\n"
+.Ls_fail:       .ascii "FAIL "
+.Ls_got:        .ascii " got="
+.Ls_want:       .ascii " want="
+.Ls_f_func:     .asciz "f"
+.Ls_f_file:     .asciz "test.lang"
+.Ls_f_mod:      .asciz "m"
+.Ls_custom_code:.asciz "R0009"
+.Ls_custom_msg: .asciz "custom trap"
+
+.section .data
+.balign 8
+.Ltestframe:
+    .quad .Ls_f_func
+    .quad .Ls_f_file
+    .quad .Ls_f_mod
+    .word 12
+    .word 34
+
+.section .bss
+.balign 8
+.Latom64:   .zero 8
+.Latom32:   .zero 4
+.Latom16:   .zero 2
+.Latom8:    .zero 1
+.balign 4
+.Lfutexword: .zero 4
+.balign 8
+.Lptrs:     .zero 64
+.Lstats:    .zero 96
+# Concurrency globals.
+.Lg_mutex:      .zero 8
+.Lg_counter:    .zero 8
+.Lg_chan:       .zero 8
+.Lg_arr:        .zero 64
+.Lg_cond:       .zero 8
+.Lg_cond_pred:  .zero 8
+.Lg_once:       .zero 8
+.Lg_once_count: .zero 8
+.Lg_timer:      .zero 8
+.Lg_timer_flag: .zero 8
+.Lg_task_count: .zero 8
+.Lg_task_res:   .zero 8
+.Lg_handle:     .zero 8
+.Lg_thread_res: .zero 8
+.Lg_timer2:     .zero 8
+.Lg_rwlock:     .zero 8
+.Lg_args:       .zero 64
+.Lg_cond_mutex: .zero 8
+.Lg_recv_buf:   .zero 8
+.Lg_val1:       .zero 8
+.Lg_val2:       .zero 8
+.Lg_delayed_flag:.zero 8
+.Lg_task_selfres:.zero 8
+.Lg_task_sleep_done:.zero 8
+.Lg_chan2:      .zero 8
+.Lg_rw_counter: .zero 8
+
+.section .text
+
+.globl _start
+.type _start, %function
+_start:
+    mov x29, #0
+    mov x30, #0
+    ldr x0, [sp]
+    cmp x0, #2
+    b.lo .Lmode_basic
+    ldr x1, [sp, #16]
+    ldrb w0, [x1]
+    cmp w0, #98             /* 'b' */
+    b.eq .Lmode_basic
+    cmp w0, #116            /* 't' */
+    b.eq .Lmode_trap_bounds
+    cmp w0, #111            /* 'o' */
+    b.eq .Lmode_trap_overflow
+    cmp w0, #122            /* 'z' */
+    b.eq .Lmode_trap_divzero
+    cmp w0, #102            /* 'f' */
+    b.eq .Lmode_fatal
+    cmp w0, #114            /* 'r' */
+    b.eq .Lmode_custom_trap
+    cmp w0, #99             /* 'c' */
+    b.eq .Lmode_concurrency
+    b .Lmode_basic
+.size _start, .-_start
+
+/* Check x0 == x1; x2 = test id.  Prints diagnostics and exits 1 on fail. */
+.Lcheck:
+    cmp x0, x1
+    b.eq .Lcheck_ok
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    LOAD_ADDR x0, .Ls_fail
+    mov x1, #5
+    bl lang_rt_print_str
+    mov x0, x21
+    bl lang_rt_print_i64
+    LOAD_ADDR x0, .Ls_got
+    mov x1, #5
+    bl lang_rt_print_str
+    mov x0, x19
+    bl lang_rt_print_i64
+    LOAD_ADDR x0, .Ls_want
+    mov x1, #6
+    bl lang_rt_print_str
+    mov x0, x20
+    bl lang_rt_print_i64
+    bl lang_rt_print_nl
+    mov x0, #1
+    bl lang_rt_exit
+.Lcheck_ok:
+    ret
+
+/* ---- Trap/fatal modes ------------------------------------------------ */
+
+.Lmode_trap_bounds:
+    LOAD_ADDR x0, .Ltestframe
+    bl lang_rt_frame_push
+    mov x0, #5
+    mov x1, #3
+    bl lang_rt_bounds
+    mov x0, #99
+    bl lang_rt_exit
+
+.Lmode_trap_overflow:
+    mov w0, #0x7fffffff
+    mov w1, #1
+    bl lang_rt_add_i32
+    mov x0, #99
+    bl lang_rt_exit
+
+.Lmode_trap_divzero:
+    mov x0, #1
+    mov x1, #0
+    bl lang_rt_div_i32
+    mov x0, #99
+    bl lang_rt_exit
+
+.Lmode_fatal:
+    mov x0, #0
+    bl lang_rt_assert
+    mov x0, #99
+    bl lang_rt_exit
+
+.Lmode_custom_trap:
+    LOAD_ADDR x0, .Ls_custom_code
+    LOAD_ADDR x1, .Ls_custom_msg
+    bl lang_rt_trap
+    mov x0, #99
+    bl lang_rt_exit
+
+/* ---- Basic helpers mode --------------------------------------------- */
+
+.Lmode_basic:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+
+    /* ABI version. */
+    bl lang_rt_abi_version
+    mov x1, #5
+    ASSERT_EQ 1
+
+    /* Output helpers. */
+    mov x0, #-123
+    bl lang_rt_print_i64
+    bl lang_rt_print_nl
+    ldr x0, =456
+    bl lang_rt_print_u64
+    bl lang_rt_print_nl
+    mov w0, #-7
+    bl lang_rt_print_i32
+    bl lang_rt_print_nl
+    mov w0, #8
+    bl lang_rt_print_u32
+    bl lang_rt_print_nl
+    mov w0, #1
+    bl lang_rt_print_bool
+    mov w0, #0
+    bl lang_rt_print_bool
+    bl lang_rt_print_nl
+    LOAD_ADDR x0, .Ls_hi
+    mov x1, #2
+    bl lang_rt_print_str
+    bl lang_rt_print_nl
+    mov x0, #1
+    LOAD_ADDR x1, .Ls_W
+    mov x2, #1
+    bl lang_rt_write
+    mov x1, #1
+    ASSERT_EQ 2
+    bl lang_rt_print_nl
+    LOAD_ADDR x0, .Ls_E
+    mov x1, #1
+    bl lang_rt_eprint_str
+    bl lang_rt_eprint_nl
+
+    /* Checked arithmetic and bounds. */
+    mov x0, #2
+    mov x1, #3
+    bl lang_rt_bounds
+
+    mov w0, #1
+    mov w1, #2
+    bl lang_rt_add_i32
+    mov x1, #3
+    ASSERT_EQ 3
+    mov w0, #1
+    mov w1, #10
+    bl lang_rt_sub_i32
+    mov x1, #-9
+    ASSERT_EQ 4
+    mov w0, #-7
+    mov w1, #6
+    bl lang_rt_mul_i32
+    mov x1, #-42
+    ASSERT_EQ 5
+    mov w0, #5
+    bl lang_rt_neg_i32
+    mov x1, #-5
+    ASSERT_EQ 6
+
+    ldr x0, =0x10000000005
+    mov x1, #7
+    bl lang_rt_add_i64
+    ldr x1, =0x1000000000c
+    ASSERT_EQ 7
+    ldr x0, =0x10000000005
+    mov x1, #7
+    bl lang_rt_sub_i64
+    ldr x1, =0xfffffffffe
+    ASSERT_EQ 8
+    ldr x0, =0x100000000
+    mov x1, #3
+    bl lang_rt_mul_i64
+    ldr x1, =0x300000000
+    ASSERT_EQ 9
+    ldr x0, =0x100000000
+    bl lang_rt_neg_i64
+    ldr x1, =0xffffffff00000000
+    ASSERT_EQ 10
+
+    mov w0, #-7
+    mov w1, #2
+    bl lang_rt_div_i32
+    mov x1, #-3
+    ASSERT_EQ 11
+    mov w0, #-7
+    mov w1, #2
+    bl lang_rt_mod_i32
+    mov x1, #-1
+    ASSERT_EQ 12
+    mov x0, #-100
+    mov x1, #7
+    bl lang_rt_div_i64
+    mov x1, #-14
+    ASSERT_EQ 13
+    mov x0, #-100
+    mov x1, #7
+    bl lang_rt_mod_i64
+    mov x1, #-2
+    ASSERT_EQ 14
+    mov w0, #100
+    mov w1, #7
+    bl lang_rt_div_u32
+    mov x1, #14
+    ASSERT_EQ 15
+    mov w0, #100
+    mov w1, #7
+    bl lang_rt_mod_u32
+    mov x1, #2
+    ASSERT_EQ 16
+    mov x0, #100
+    mov x1, #7
+    bl lang_rt_div_u64
+    mov x1, #14
+    ASSERT_EQ 17
+    mov x0, #100
+    mov x1, #7
+    bl lang_rt_mod_u64
+    mov x1, #2
+    ASSERT_EQ 18
+
+    /* Memory helpers and heap allocator. */
+    mov x0, #32
+    bl lang_rt_alloc
+    cbz x0, .Lbasic_fail
+    mov x19, x0
+    mov x0, x19
+    mov w1, #0x5a
+    mov x2, #32
+    bl lang_rt_memset
+    cmp x0, x19
+    cset x0, eq
+    mov x1, #1
+    ASSERT_EQ 19
+    ldrb w0, [x19]
+    mov x1, #0x5a
+    ASSERT_EQ 20
+    ldrb w0, [x19, #31]
+    mov x1, #0x5a
+    ASSERT_EQ 21
+
+    mov x0, #16
+    bl lang_rt_alloc
+    cbz x0, .Lbasic_fail
+    mov x20, x0
+    mov x0, x20
+    mov w1, #0x11
+    mov x2, #16
+    bl lang_rt_memset
+    mov x0, x19
+    mov x1, x20
+    mov x2, #16
+    bl lang_rt_memcpy
+    cmp x0, x19
+    cset x0, eq
+    mov x1, #1
+    ASSERT_EQ 22
+    ldrb w0, [x19]
+    mov x1, #0x11
+    ASSERT_EQ 23
+    ldrb w0, [x19, #16]
+    mov x1, #0x5a
+    ASSERT_EQ 24
+
+    /* realloc grow preserves bytes, shrink/free semantics. */
+    mov x0, #8
+    bl lang_rt_alloc
+    cbz x0, .Lbasic_fail
+    mov x21, x0
+    ldr x1, =0x1122334455667788
+    str x1, [x21]
+    mov x0, x21
+    mov x1, #64
+    bl lang_rt_realloc
+    cbz x0, .Lbasic_fail
+    mov x22, x0
+    ldr x0, [x22]
+    ldr x1, =0x1122334455667788
+    ASSERT_EQ 25
+    mov x0, x22
+    mov x1, #64
+    bl lang_rt_realloc
+    cmp x0, x22
+    cset x0, eq
+    mov x1, #1
+    ASSERT_EQ 26
+    mov x0, x22
+    mov x1, #0
+    bl lang_rt_realloc
+    mov x1, #0
+    ASSERT_EQ 27
+    mov x0, #0
+    mov x1, #16
+    bl lang_rt_realloc
+    cbz x0, .Lbasic_fail
+    mov x23, x0
+    mov x0, x23
+    bl lang_rt_free
+    mov x0, #0
+    bl lang_rt_free
+
+    /* alloc(0) yields distinct non-NULL allocations. */
+    mov x0, #0
+    bl lang_rt_alloc
+    cbz x0, .Lbasic_fail
+    mov x21, x0
+    mov x0, #0
+    bl lang_rt_alloc
+    cbz x0, .Lbasic_fail
+    mov x22, x0
+    cmp x21, x22
+    cset x0, ne
+    mov x1, #1
+    ASSERT_EQ 28
+    mov x0, x21
+    bl lang_rt_free
+    mov x0, x22
+    bl lang_rt_free
+    mov x0, x19
+    bl lang_rt_free
+    mov x0, x20
+    bl lang_rt_free
+
+    /* Strings. */
+    LOAD_ADDR x0, .Ls_hello
+    mov x1, #5
+    bl lang_rt_str_len
+    mov x1, #5
+    ASSERT_EQ 29
+    LOAD_ADDR x0, .Ls_hello
+    mov x1, #5
+    LOAD_ADDR x2, .Ls_arm
+    mov x3, #3
+    bl lang_rt_str_concat
+    mov x19, x0
+    mov x0, x1
+    mov x1, #8
+    ASSERT_EQ 30
+    ldrb w0, [x19]
+    mov x1, #104            /* 'h' */
+    ASSERT_EQ 31
+    ldrb w0, [x19, #7]
+    mov x1, #109            /* 'm' */
+    ASSERT_EQ 32
+    mov x0, x19
+    bl lang_rt_free
+
+    /* Frame stack and backtrace. */
+    LOAD_ADDR x0, .Ltestframe
+    bl lang_rt_frame_push
+    mov x0, #1
+    bl lang_rt_backtrace_print
+    bl lang_rt_frame_pop
+    bl lang_rt_frame_reset
+
+    /* Atomics: widths, orderings, RMW ops. */
+    LOAD_ADDR x0, .Latom64
+    ldr x1, =0x123456789abcdef0
+    mov w2, #4
+    bl lang_rt_atomic_store_i64
+    mov x1, #0
+    ASSERT_EQ 40
+    LOAD_ADDR x0, .Latom64
+    mov w1, #1
+    bl lang_rt_atomic_load_i64
+    ldr x1, =0x123456789abcdef0
+    ASSERT_EQ 41
+    LOAD_ADDR x0, .Latom32
+    ldr x1, =0xdeadbeef
+    mov w2, #0
+    bl lang_rt_atomic_store_i32
+    LOAD_ADDR x0, .Latom32
+    mov w1, #4
+    bl lang_rt_atomic_load_i32
+    ldr x1, =0xdeadbeef
+    ASSERT_EQ 42
+    LOAD_ADDR x0, .Latom16
+    ldr x1, =0x12345678
+    mov w2, #2
+    bl lang_rt_atomic_store_i16
+    LOAD_ADDR x0, .Latom16
+    mov w1, #1
+    bl lang_rt_atomic_load_i16
+    ldr x1, =0x5678
+    ASSERT_EQ 43
+    LOAD_ADDR x0, .Latom8
+    ldr x1, =0x1234
+    mov w2, #0
+    bl lang_rt_atomic_store_i8
+    LOAD_ADDR x0, .Latom8
+    mov w1, #1
+    bl lang_rt_atomic_load_i8
+    mov x1, #0x34
+    ASSERT_EQ 44
+
+    /* Invalid ordering validation. */
+    LOAD_ADDR x0, .Latom8
+    mov w1, #2
+    bl lang_rt_atomic_load_i8
+    mov x1, #-22
+    ASSERT_EQ 45
+    LOAD_ADDR x0, .Latom8
+    mov x1, #9
+    mov w2, #1
+    bl lang_rt_atomic_store_i8
+    mov x1, #-22
+    ASSERT_EQ 46
+    LOAD_ADDR x0, .Latom8
+    mov x1, #0
+    mov x2, #0
+    mov w3, #5
+    bl lang_rt_atomic_cas_i8
+    mov x1, #-22
+    ASSERT_EQ 47
+    LOAD_ADDR x0, .Latom8
+    mov w1, #1
+    bl lang_rt_atomic_load_i8
+    mov x1, #0x34
+    ASSERT_EQ 48
+
+    /* CAS success/failure and swap. */
+    LOAD_ADDR x0, .Latom32
+    mov x1, #5
+    mov w2, #0
+    bl lang_rt_atomic_store_i32
+    LOAD_ADDR x0, .Latom32
+    mov x1, #5
+    mov x2, #7
+    mov w3, #3
+    bl lang_rt_atomic_cas_i32
+    mov x1, #5
+    ASSERT_EQ 49
+    LOAD_ADDR x0, .Latom32
+    mov x1, #5
+    mov x2, #9
+    mov w3, #3
+    bl lang_rt_atomic_cas_i32
+    mov x1, #7
+    ASSERT_EQ 50
+    LOAD_ADDR x0, .Latom32
+    mov w1, #0
+    bl lang_rt_atomic_load_i32
+    mov x1, #7
+    ASSERT_EQ 51
+    LOAD_ADDR x0, .Latom64
+    ldr x1, =0x1111
+    mov w2, #0
+    bl lang_rt_atomic_store_i64
+    LOAD_ADDR x0, .Latom64
+    ldr x1, =0x2222
+    mov w2, #1
+    bl lang_rt_atomic_swap_i64
+    ldr x1, =0x1111
+    ASSERT_EQ 52
+    LOAD_ADDR x0, .Latom64
+    mov w1, #0
+    bl lang_rt_atomic_load_i64
+    ldr x1, =0x2222
+    ASSERT_EQ 53
+
+    /* fetch_add/sub/and/or/xor. */
+    LOAD_ADDR x0, .Latom8
+    mov x1, #250
+    mov w2, #0
+    bl lang_rt_atomic_store_i8
+    LOAD_ADDR x0, .Latom8
+    mov x1, #10
+    mov w2, #0
+    bl lang_rt_atomic_fetch_add_i8
+    mov x1, #250
+    ASSERT_EQ 54
+    LOAD_ADDR x0, .Latom8
+    mov w1, #0
+    bl lang_rt_atomic_load_i8
+    mov x1, #4
+    ASSERT_EQ 55
+    LOAD_ADDR x0, .Latom16
+    mov x1, #5
+    mov w2, #0
+    bl lang_rt_atomic_store_i16
+    LOAD_ADDR x0, .Latom16
+    mov x1, #2
+    mov w2, #0
+    bl lang_rt_atomic_fetch_sub_i16
+    mov x1, #5
+    ASSERT_EQ 56
+    LOAD_ADDR x0, .Latom16
+    mov w1, #0
+    bl lang_rt_atomic_load_i16
+    mov x1, #3
+    ASSERT_EQ 57
+    LOAD_ADDR x0, .Latom32
+    ldr x1, =0xf0f0
+    mov w2, #0
+    bl lang_rt_atomic_store_i32
+    LOAD_ADDR x0, .Latom32
+    ldr x1, =0x0ff0
+    mov w2, #0
+    bl lang_rt_atomic_fetch_and_i32
+    ldr x1, =0xf0f0
+    ASSERT_EQ 58
+    LOAD_ADDR x0, .Latom32
+    mov w1, #0
+    bl lang_rt_atomic_load_i32
+    ldr x1, =0x00f0
+    ASSERT_EQ 59
+    LOAD_ADDR x0, .Latom32
+    ldr x1, =0x0f00
+    mov w2, #0
+    bl lang_rt_atomic_fetch_or_i32
+    ldr x1, =0x00f0
+    ASSERT_EQ 60
+    LOAD_ADDR x0, .Latom32
+    mov w1, #0
+    bl lang_rt_atomic_load_i32
+    ldr x1, =0x0ff0
+    ASSERT_EQ 61
+    LOAD_ADDR x0, .Latom64
+    ldr x1, =0xffff
+    mov w2, #0
+    bl lang_rt_atomic_store_i64
+    LOAD_ADDR x0, .Latom64
+    ldr x1, =0x0f0f
+    mov w2, #0
+    bl lang_rt_atomic_fetch_xor_i64
+    ldr x1, =0xffff
+    ASSERT_EQ 62
+    LOAD_ADDR x0, .Latom64
+    mov w1, #0
+    bl lang_rt_atomic_load_i64
+    ldr x1, =0xf0f0
+    ASSERT_EQ 63
+
+    /* Raw futex. */
+    LOAD_ADDR x0, .Lfutexword
+    mov w1, #1
+    bl lang_rt_futex_wake
+    mov x1, #0
+    ASSERT_EQ 70
+    LOAD_ADDR x0, .Lfutexword
+    mov w1, #1
+    mov x2, #0
+    bl lang_rt_futex_wait
+    mov x1, #-11
+    ASSERT_EQ 71
+    LOAD_ADDR x0, .Lfutexword
+    mov w1, #0
+    ldr x2, =1000000
+    bl lang_rt_futex_wait
+    mov x1, #-110
+    ASSERT_EQ 72
+
+    /* Monotonic clock and sleep. */
+    bl lang_rt_monotonic_ns
+    cmp x0, #0
+    cset x0, gt
+    mov x1, #1
+    ASSERT_EQ 80
+    bl lang_rt_monotonic_ns
+    mov x19, x0
+    ldr x0, =5000000
+    bl lang_rt_sleep_ns
+    mov x1, #0
+    ASSERT_EQ 81
+    bl lang_rt_monotonic_ns
+    sub x0, x0, x19
+    ldr x1, =1000000
+    cmp x0, x1
+    cset x0, hs
+    mov x1, #1
+    ASSERT_EQ 82
+    mov x0, #0
+    bl lang_rt_sleep_ns
+    mov x1, #0
+    ASSERT_EQ 83
+
+    /* Yield and cancellation polls on main thread. */
+    bl lang_rt_thread_yield
+    mov x1, #0
+    ASSERT_EQ 84
+    bl lang_rt_task_yield
+    mov x1, #0
+    ASSERT_EQ 85
+    bl lang_rt_thread_cancelled
+    mov x1, #0
+    ASSERT_EQ 86
+    bl lang_rt_task_cancelled
+    mov x1, #0
+    ASSERT_EQ 87
+
+    LOAD_ADDR x0, .Ls_basic_ok
+    mov x1, #9
+    bl lang_rt_print_str
+    mov x0, #0
+    bl lang_rt_exit
+.Lbasic_fail:
+    mov x0, #2
+    bl lang_rt_exit
+
+/* ---- Concurrency entry points ---------------------------------------- */
+
+/* Thread: increment .Lg_counter 1000 times under .Lg_mutex. */
+.Lthread_counter:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, #1000
+    LOAD_ADDR x1, .Lg_mutex
+    ldr x20, [x1]
+    LOAD_ADDR x21, .Lg_counter
+1:
+    mov x0, x20
+    bl lang_rt_mutex_lock
+    ldr x0, [x21]
+    add x0, x0, #1
+    str x0, [x21]
+    mov x0, x20
+    bl lang_rt_mutex_unlock
+    subs x19, x19, #1
+    b.ne 1b
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Thread: mutex_lock_timeout(.Lg_mutex, 10ms) -> .Lg_thread_res. */
+.Lthread_mutex_timeout:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, .Lg_mutex
+    ldr x0, [x1]
+    ldr x1, =10000000
+    bl lang_rt_mutex_lock_timeout
+    LOAD_ADDR x1, .Lg_thread_res
+    str x0, [x1]
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Thread/task: blocking chan_recv(.Lg_chan, buf, 8) -> .Lg_thread_res. */
+.Lthread_chan_cancel:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    mov x2, #8
+    bl lang_rt_chan_recv
+    LOAD_ADDR x1, .Lg_thread_res
+    str x0, [x1]
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Thread: sleep 10ms, lock cond mutex, set predicate, signal, unlock. */
+.Lthread_signal:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    ldr x0, =10000000
+    bl lang_rt_sleep_ns
+    LOAD_ADDR x1, .Lg_cond_mutex
+    ldr x19, [x1]
+    mov x0, x19
+    bl lang_rt_mutex_lock
+    LOAD_ADDR x1, .Lg_cond_pred
+    mov x2, #1
+    str x2, [x1]
+    LOAD_ADDR x1, .Lg_cond
+    ldr x0, [x1]
+    bl lang_rt_cond_signal
+    mov x0, x19
+    bl lang_rt_mutex_unlock
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Thread: once_call(.Lg_once, .Linit_once, 0). */
+.Lthread_once:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, .Lg_once
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Linit_once
+    mov x2, #0
+    bl lang_rt_once_call
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Thread: write_lock rwlock, increment .Lg_rw_counter, write_unlock. */
+.Lthread_rw_writer:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x19, [x1]
+    mov x0, x19
+    bl lang_rt_rwlock_write_lock
+    LOAD_ADDR x20, .Lg_rw_counter
+    ldr x1, [x20]
+    add x1, x1, #1
+    str x1, [x20]
+    mov x0, x19
+    bl lang_rt_rwlock_write_unlock
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Thread: read_lock rwlock, snapshot .Lg_rw_counter to .Lg_thread_res. */
+.Lthread_rw_reader:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x19, [x1]
+    mov x0, x19
+    bl lang_rt_rwlock_read_lock
+    LOAD_ADDR x20, .Lg_rw_counter
+    ldr x1, [x20]
+    LOAD_ADDR x2, .Lg_thread_res
+    str x1, [x2]
+    mov x0, x19
+    bl lang_rt_rwlock_read_unlock
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+.Linit_once:
+    LOAD_ADDR x1, .Lg_once_count
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    ret
+
+/* Task: 100 atomic increments of .Lg_task_count. */
+.Ltask_counter:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, #100
+    LOAD_ADDR x20, .Lg_task_count
+1:
+    mov x0, x20
+    mov x1, #1
+    mov w2, #0
+    bl lang_rt_atomic_fetch_add_i64
+    subs x19, x19, #1
+    b.ne 1b
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Task: set .Lg_delayed_flag = 1. */
+.Ltask_delayed:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    LOAD_ADDR x1, .Lg_delayed_flag
+    mov x2, #1
+    str x2, [x1]
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Task: sleep 30ms then set .Lg_task_sleep_done = 1. */
+.Ltask_sleep:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    ldr x0, =30000000
+    bl lang_rt_sleep_ns
+    LOAD_ADDR x1, .Lg_task_sleep_done
+    mov x2, #1
+    str x2, [x1]
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Task: verify task_cancelled=0, task_yield=0, shutdown=-EDEADLK. */
+.Ltask_check:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl lang_rt_task_cancelled
+    cbnz x0, .Ltask_check_bad
+    bl lang_rt_task_yield
+    cbnz x0, .Ltask_check_bad
+    mov x0, #-1
+    bl lang_rt_task_scheduler_shutdown
+    mov x1, #-35
+    cmp x0, x1
+    b.ne .Ltask_check_bad
+    mov x0, #1
+    b .Ltask_check_store
+.Ltask_check_bad:
+    mov x0, #0
+.Ltask_check_store:
+    LOAD_ADDR x1, .Lg_task_selfres
+    str x0, [x1]
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Timer callback: atomic increment .Lg_timer_flag. */
+.Ltimer_cb:
+    LOAD_ADDR x0, .Lg_timer_flag
+    mov x1, #1
+    mov w2, #0
+    b lang_rt_atomic_fetch_add_i64
+
+/* ---- Concurrency mode ------------------------------------------------ */
+
+.Lmode_concurrency:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+
+    /* ---- Threads + mutex ------------------------------------------- */
+    bl lang_rt_mutex_create
+    LOAD_ADDR x1, .Lg_mutex
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 100
+    LOAD_ADDR x1, .Lg_counter
+    str xzr, [x1]
+
+    mov x19, #0             /* spawn index */
+    LOAD_ADDR x20, .Lg_arr
+.Lc_spawn_mutex_threads:
+    cmp x19, #4
+    b.hs .Lc_spawned_mutex_threads
+    LOAD_ADDR x0, .Lthread_counter
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    mov x21, x0
+    mov x0, x21
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 101
+    LOAD_ADDR x20, .Lg_arr
+    str x21, [x20, x19, lsl #3]
+    add x19, x19, #1
+    b .Lc_spawn_mutex_threads
+.Lc_spawned_mutex_threads:
+
+    /* Join the four mutex threads. */
+    mov x19, #0
+.Lc_join_mutex_threads:
+    cmp x19, #4
+    b.hs .Lc_joined_mutex_threads
+    LOAD_ADDR x20, .Lg_arr
+    ldr x0, [x20, x19, lsl #3]
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 105
+    add x19, x19, #1
+    b .Lc_join_mutex_threads
+.Lc_joined_mutex_threads:
+    LOAD_ADDR x1, .Lg_counter
+    ldr x0, [x1]
+    ldr x1, =4000
+    ASSERT_EQ 106
+
+    /* ---- Mutex timeout + cancellation ------------------------------ */
+    LOAD_ADDR x1, .Lg_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_lock
+    mov x1, #0
+    ASSERT_EQ 107
+    LOAD_ADDR x0, .Lthread_mutex_timeout
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    LOAD_ADDR x1, .Lg_handle
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 108
+    ldr x0, =30000000
+    bl lang_rt_sleep_ns
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 109
+    LOAD_ADDR x1, .Lg_thread_res
+    ldr x0, [x1]
+    mov x1, #-110
+    ASSERT_EQ 110
+    LOAD_ADDR x1, .Lg_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_unlock
+    mov x1, #0
+    ASSERT_EQ 111
+    LOAD_ADDR x1, .Lg_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_destroy
+    mov x1, #0
+    ASSERT_EQ 112
+    LOAD_ADDR x1, .Lg_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_destroy
+    mov x1, #-22
+    ASSERT_EQ 113
+    LOAD_ADDR x1, .Lg_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_unlock
+    mov x1, #-22
+    ASSERT_EQ 114
+
+    /* Thread blocked on channel recv is cancelled by thread_cancel. */
+    mov x0, #1
+    bl lang_rt_chan_create
+    LOAD_ADDR x1, .Lg_chan
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 115
+    LOAD_ADDR x0, .Lthread_chan_cancel
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    LOAD_ADDR x1, .Lg_handle
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 116
+    ldr x0, =20000000
+    bl lang_rt_sleep_ns
+    mov x1, #0
+    ASSERT_EQ 117
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    bl lang_rt_thread_cancel
+    mov x1, #0
+    ASSERT_EQ 118
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 119
+    LOAD_ADDR x1, .Lg_thread_res
+    ldr x0, [x1]
+    mov x1, #-125
+    ASSERT_EQ 120
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    bl lang_rt_chan_close
+    mov x1, #0
+    ASSERT_EQ 121
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    bl lang_rt_chan_destroy
+    mov x1, #0
+    ASSERT_EQ 122
+
+    /* ---- Thread join timeout (handle remains joinable) ------------- */
+    LOAD_ADDR x1, .Lg_task_sleep_done
+    str xzr, [x1]
+    LOAD_ADDR x0, .Ltask_sleep
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    LOAD_ADDR x1, .Lg_handle
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 125
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    ldr x1, =1000000
+    bl lang_rt_thread_join_timeout
+    mov x1, #-110
+    ASSERT_EQ 126
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 127
+    LOAD_ADDR x1, .Lg_task_sleep_done
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 128
+
+    /* ---- Typed channels -------------------------------------------- */
+    mov x0, #2
+    mov x1, #8
+    bl lang_rt_chan_create_typed
+    LOAD_ADDR x1, .Lg_chan
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 130
+
+    /* ---- Typed channels -------------------------------------------- */
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    bl lang_rt_chan_elem_size
+    mov x1, #8
+    ASSERT_EQ 131
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    mov x2, #8
+    bl lang_rt_chan_try_recv
+    mov x1, #-11
+    ASSERT_EQ 132
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #100
+    str x2, [x1]
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #8
+    bl lang_rt_chan_send
+    mov x1, #0
+    ASSERT_EQ 133
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #200
+    str x2, [x1]
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_chan_send
+    mov x1, #0
+    ASSERT_EQ 134
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_chan_try_send
+    mov x1, #-11
+    ASSERT_EQ 135
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    ldr x3, =5000000
+    bl lang_rt_chan_send_timeout
+    mov x1, #-110
+    ASSERT_EQ 136
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    mov x2, #8
+    bl lang_rt_chan_recv
+    mov x1, #0
+    ASSERT_EQ 137
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    mov x1, #100
+    ASSERT_EQ 138
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    mov x2, #8
+    bl lang_rt_chan_recv
+    mov x1, #0
+    ASSERT_EQ 139
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    mov x1, #200
+    ASSERT_EQ 140
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #4
+    bl lang_rt_chan_send
+    mov x1, #-22
+    ASSERT_EQ 141
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    mov x2, #4
+    bl lang_rt_chan_recv
+    mov x1, #-22
+    ASSERT_EQ 142
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    bl lang_rt_chan_close
+    mov x1, #0
+    ASSERT_EQ 143
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #8
+    bl lang_rt_chan_send
+    mov x1, #-32
+    ASSERT_EQ 144
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    mov x2, #8
+    bl lang_rt_chan_try_recv
+    mov x1, #-61
+    ASSERT_EQ 145
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    bl lang_rt_chan_destroy
+    mov x1, #0
+    ASSERT_EQ 146
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    bl lang_rt_chan_destroy
+    mov x1, #-22
+    ASSERT_EQ 147
+
+    /* ---- Untyped channels ------------------------------------------ */
+    mov x0, #2
+    bl lang_rt_chan_create
+    LOAD_ADDR x1, .Lg_chan2
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 150
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    bl lang_rt_chan_elem_size
+    mov x1, #0
+    ASSERT_EQ 151
+    LOAD_ADDR x1, .Lg_val1
+    ldr x2, =0x1122334455667788
+    str x2, [x1]
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #8
+    bl lang_rt_chan_send
+    mov x1, #0
+    ASSERT_EQ 152
+    LOAD_ADDR x1, .Lg_val2
+    ldr x2, =0x55667788
+    str x2, [x1]
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #4
+    bl lang_rt_chan_send
+    mov x1, #0
+    ASSERT_EQ 153
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #8
+    bl lang_rt_chan_try_send
+    mov x1, #-11
+    ASSERT_EQ 154
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    mov x2, #4
+    bl lang_rt_chan_try_recv
+    mov x1, #-22
+    ASSERT_EQ 155
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    mov x2, #8
+    bl lang_rt_chan_recv
+    mov x1, #0
+    ASSERT_EQ 156
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    ldr x1, =0x1122334455667788
+    ASSERT_EQ 157
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    mov x2, #4
+    bl lang_rt_chan_recv
+    mov x1, #0
+    ASSERT_EQ 158
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr w0, [x1]
+    ldr x1, =0x55667788
+    ASSERT_EQ 159
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    bl lang_rt_chan_close
+    mov x1, #0
+    ASSERT_EQ 160
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    bl lang_rt_chan_destroy
+    mov x1, #0
+    ASSERT_EQ 161
+
+    /* ---- Channel timeouts ------------------------------------------ */
+    mov x0, #1
+    bl lang_rt_chan_create
+    LOAD_ADDR x1, .Lg_chan2
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 162
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    mov x2, #8
+    ldr x3, =5000000
+    bl lang_rt_chan_recv_timeout
+    mov x1, #-110
+    ASSERT_EQ 163
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #8
+    bl lang_rt_chan_send
+    mov x1, #0
+    ASSERT_EQ 164
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    ldr x3, =5000000
+    bl lang_rt_chan_send_timeout
+    mov x1, #-110
+    ASSERT_EQ 165
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    mov x2, #8
+    bl lang_rt_chan_recv
+    mov x1, #0
+    ASSERT_EQ 166
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    bl lang_rt_chan_close
+    mov x1, #0
+    ASSERT_EQ 167
+    LOAD_ADDR x1, .Lg_chan2
+    ldr x0, [x1]
+    bl lang_rt_chan_destroy
+    mov x1, #0
+    ASSERT_EQ 168
+
+    /* ---- RwLock ---------------------------------------------------- */
+    bl lang_rt_rwlock_create
+    LOAD_ADDR x1, .Lg_rwlock
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 170
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_lock
+    mov x1, #0
+    ASSERT_EQ 171
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_lock
+    mov x1, #0
+    ASSERT_EQ 172
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_unlock
+    mov x1, #0
+    ASSERT_EQ 173
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_unlock
+    mov x1, #0
+    ASSERT_EQ 174
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_trylock
+    mov x1, #0
+    ASSERT_EQ 175
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_trylock
+    mov x1, #-16
+    ASSERT_EQ 176
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_trylock
+    mov x1, #-16
+    ASSERT_EQ 177
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_unlock
+    mov x1, #0
+    ASSERT_EQ 178
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_trylock
+    mov x1, #0
+    ASSERT_EQ 179
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_unlock
+    mov x1, #0
+    ASSERT_EQ 180
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_lock
+    mov x1, #0
+    ASSERT_EQ 181
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    ldr x1, =5000000
+    bl lang_rt_rwlock_write_lock_timeout
+    mov x1, #-110
+    ASSERT_EQ 182
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_unlock
+    mov x1, #0
+    ASSERT_EQ 183
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_lock
+    mov x1, #0
+    ASSERT_EQ 184
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    ldr x1, =5000000
+    bl lang_rt_rwlock_read_lock_timeout
+    mov x1, #-110
+    ASSERT_EQ 185
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_unlock
+    mov x1, #0
+    ASSERT_EQ 186
+    /* Writer blocked behind a reader wakes on read_unlock. */
+    LOAD_ADDR x1, .Lg_rw_counter
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_lock
+    mov x1, #0
+    ASSERT_EQ 400
+    LOAD_ADDR x0, .Lthread_rw_writer
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    LOAD_ADDR x1, .Lg_handle
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 401
+    ldr x0, =20000000
+    bl lang_rt_sleep_ns
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_unlock
+    mov x1, #0
+    ASSERT_EQ 402
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 403
+    LOAD_ADDR x1, .Lg_rw_counter
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 404
+    /* Reader blocked behind a writer wakes on write_unlock. */
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_lock
+    mov x1, #0
+    ASSERT_EQ 405
+    LOAD_ADDR x0, .Lthread_rw_reader
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    LOAD_ADDR x1, .Lg_handle
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 406
+    ldr x0, =20000000
+    bl lang_rt_sleep_ns
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_unlock
+    mov x1, #0
+    ASSERT_EQ 407
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 408
+    LOAD_ADDR x1, .Lg_thread_res
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 409
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_destroy
+    mov x1, #0
+    ASSERT_EQ 187
+    LOAD_ADDR x1, .Lg_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_destroy
+    mov x1, #-22
+    ASSERT_EQ 188
+
+    /* ---- Condvar --------------------------------------------------- */
+    bl lang_rt_mutex_create
+    LOAD_ADDR x1, .Lg_cond_mutex
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 190
+    bl lang_rt_cond_create
+    LOAD_ADDR x1, .Lg_cond
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 191
+    LOAD_ADDR x1, .Lg_cond_pred
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lg_cond_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_lock
+    mov x1, #0
+    ASSERT_EQ 192
+    LOAD_ADDR x0, .Lthread_signal
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    LOAD_ADDR x1, .Lg_handle
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 193
+    LOAD_ADDR x1, .Lg_cond
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_cond_mutex
+    ldr x1, [x1]
+    bl lang_rt_cond_wait
+    mov x1, #0
+    ASSERT_EQ 194
+    LOAD_ADDR x1, .Lg_cond_pred
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 195
+    LOAD_ADDR x1, .Lg_cond_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_unlock
+    mov x1, #0
+    ASSERT_EQ 196
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 197
+    LOAD_ADDR x1, .Lg_cond_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_lock
+    mov x1, #0
+    ASSERT_EQ 198
+    LOAD_ADDR x1, .Lg_cond
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_cond_mutex
+    ldr x1, [x1]
+    ldr x2, =5000000
+    bl lang_rt_cond_wait_timeout
+    mov x1, #-110
+    ASSERT_EQ 199
+    LOAD_ADDR x1, .Lg_cond_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_unlock
+    mov x1, #0
+    ASSERT_EQ 200
+    LOAD_ADDR x1, .Lg_cond
+    ldr x0, [x1]
+    bl lang_rt_cond_destroy
+    mov x1, #0
+    ASSERT_EQ 201
+    LOAD_ADDR x1, .Lg_cond
+    ldr x0, [x1]
+    bl lang_rt_cond_destroy
+    mov x1, #-22
+    ASSERT_EQ 202
+    LOAD_ADDR x1, .Lg_cond_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_destroy
+    mov x1, #0
+    ASSERT_EQ 203
+
+    /* ---- Once ------------------------------------------------------ */
+    bl lang_rt_once_create
+    LOAD_ADDR x1, .Lg_once
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 210
+    LOAD_ADDR x1, .Lg_once_count
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lg_once
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Linit_once
+    mov x2, #0
+    bl lang_rt_once_call
+    mov x1, #0
+    ASSERT_EQ 211
+    LOAD_ADDR x1, .Lg_once_count
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 212
+    LOAD_ADDR x1, .Lg_once
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Linit_once
+    mov x2, #0
+    bl lang_rt_once_call
+    mov x1, #0
+    ASSERT_EQ 213
+    LOAD_ADDR x1, .Lg_once_count
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 214
+    LOAD_ADDR x1, .Lg_once
+    ldr x0, [x1]
+    mov x1, #0
+    mov x2, #0
+    bl lang_rt_once_call
+    mov x1, #-22
+    ASSERT_EQ 215
+    LOAD_ADDR x1, .Lg_once
+    ldr x0, [x1]
+    bl lang_rt_once_destroy
+    mov x1, #0
+    ASSERT_EQ 216
+    LOAD_ADDR x1, .Lg_once
+    ldr x0, [x1]
+    bl lang_rt_once_destroy
+    mov x1, #-22
+    ASSERT_EQ 217
+    bl lang_rt_once_create
+    LOAD_ADDR x1, .Lg_once
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 218
+    LOAD_ADDR x1, .Lg_once_count
+    str xzr, [x1]
+    mov x19, #0
+.Lc_spawn_once:
+    cmp x19, #4
+    b.hs .Lc_spawned_once
+    LOAD_ADDR x0, .Lthread_once
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    mov x21, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 219
+    LOAD_ADDR x20, .Lg_arr
+    str x21, [x20, x19, lsl #3]
+    add x19, x19, #1
+    b .Lc_spawn_once
+.Lc_spawned_once:
+    mov x19, #0
+.Lc_join_once:
+    cmp x19, #4
+    b.hs .Lc_joined_once
+    LOAD_ADDR x20, .Lg_arr
+    ldr x0, [x20, x19, lsl #3]
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 220
+    add x19, x19, #1
+    b .Lc_join_once
+.Lc_joined_once:
+    LOAD_ADDR x1, .Lg_once_count
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 221
+    LOAD_ADDR x1, .Lg_once
+    ldr x0, [x1]
+    bl lang_rt_once_destroy
+    mov x1, #0
+    ASSERT_EQ 222
+
+    /* ---- Tasks + scheduler ----------------------------------------- */
+    bl lang_rt_task_scheduler_workers
+    mov x1, #4
+    ASSERT_EQ 230
+    mov x0, #2
+    bl lang_rt_task_scheduler_init
+    mov x1, #0
+    ASSERT_EQ 231
+    bl lang_rt_task_scheduler_workers
+    mov x1, #2
+    ASSERT_EQ 232
+    mov x0, #2
+    bl lang_rt_task_scheduler_init
+    mov x1, #-16
+    ASSERT_EQ 233
+    LOAD_ADDR x1, .Lg_task_count
+    str xzr, [x1]
+    mov x19, #0
+.Lc_spawn_tasks:
+    cmp x19, #4
+    b.hs .Lc_spawned_tasks
+    LOAD_ADDR x0, .Ltask_counter
+    mov x1, #0
+    bl lang_rt_task_spawn
+    mov x21, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 234
+    LOAD_ADDR x20, .Lg_arr
+    str x21, [x20, x19, lsl #3]
+    add x19, x19, #1
+    b .Lc_spawn_tasks
+.Lc_spawned_tasks:
+    mov x19, #0
+.Lc_join_tasks:
+    cmp x19, #4
+    b.hs .Lc_joined_tasks
+    LOAD_ADDR x20, .Lg_arr
+    ldr x0, [x20, x19, lsl #3]
+    bl lang_rt_task_join
+    mov x1, #0
+    ASSERT_EQ 235
+    add x19, x19, #1
+    b .Lc_join_tasks
+.Lc_joined_tasks:
+    LOAD_ADDR x1, .Lg_task_count
+    ldr x0, [x1]
+    mov x1, #400
+    ASSERT_EQ 236
+    LOAD_ADDR x0, .Lstats
+    mov x1, #96
+    bl lang_rt_task_scheduler_stats
+    mov x1, #0
+    ASSERT_EQ 237
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #0]
+    mov x1, #2
+    ASSERT_EQ 238
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #8]
+    mov x1, #2
+    ASSERT_EQ 239
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #16]
+    mov x1, #0
+    ASSERT_EQ 240
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #24]
+    mov x1, #0
+    ASSERT_EQ 241
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #40]
+    cmp x0, #4
+    cset x0, hs
+    mov x1, #1
+    ASSERT_EQ 242
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #48]
+    cmp x0, #4
+    cset x0, hs
+    mov x1, #1
+    ASSERT_EQ 243
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #88]
+    mov x1, #0
+    ASSERT_EQ 244
+
+    /* Delayed task. */
+    LOAD_ADDR x1, .Lg_delayed_flag
+    str xzr, [x1]
+    bl lang_rt_monotonic_ns
+    LOAD_ADDR x1, .Lg_val1
+    str x0, [x1]
+    LOAD_ADDR x0, .Ltask_delayed
+    mov x1, #0
+    ldr x2, =20000000
+    bl lang_rt_task_spawn_delayed
+    LOAD_ADDR x1, .Lg_handle
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 245
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    bl lang_rt_task_join
+    mov x1, #0
+    ASSERT_EQ 246
+    bl lang_rt_monotonic_ns
+    LOAD_ADDR x1, .Lg_val1
+    ldr x1, [x1]
+    sub x0, x0, x1
+    ldr x1, =10000000
+    cmp x0, x1
+    cset x0, hs
+    mov x1, #1
+    ASSERT_EQ 247
+    LOAD_ADDR x1, .Lg_delayed_flag
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 248
+    LOAD_ADDR x0, .Lstats
+    mov x1, #96
+    bl lang_rt_task_scheduler_stats
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #32]
+    mov x1, #0
+    ASSERT_EQ 249
+
+    /* Join timeout on a long-running task. */
+    LOAD_ADDR x1, .Lg_task_sleep_done
+    str xzr, [x1]
+    LOAD_ADDR x0, .Ltask_sleep
+    mov x1, #0
+    bl lang_rt_task_spawn
+    LOAD_ADDR x1, .Lg_handle
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 250
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    ldr x1, =1000000
+    bl lang_rt_task_join_timeout
+    mov x1, #-110
+    ASSERT_EQ 251
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    bl lang_rt_task_join
+    mov x1, #0
+    ASSERT_EQ 252
+    LOAD_ADDR x1, .Lg_task_sleep_done
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 253
+
+    /* Task cancellation blocked on a channel. */
+    mov x0, #1
+    bl lang_rt_chan_create
+    LOAD_ADDR x1, .Lg_chan
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 254
+    LOAD_ADDR x0, .Lthread_chan_cancel
+    mov x1, #0
+    bl lang_rt_task_spawn
+    LOAD_ADDR x1, .Lg_handle
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 255
+    ldr x0, =20000000
+    bl lang_rt_sleep_ns
+    mov x1, #0
+    ASSERT_EQ 256
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    bl lang_rt_task_cancel
+    mov x1, #0
+    ASSERT_EQ 257
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    bl lang_rt_task_join
+    mov x1, #-125
+    ASSERT_EQ 258
+    LOAD_ADDR x1, .Lg_thread_res
+    ldr x0, [x1]
+    mov x1, #-125
+    ASSERT_EQ 259
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    bl lang_rt_chan_close
+    mov x1, #0
+    ASSERT_EQ 260
+    LOAD_ADDR x1, .Lg_chan
+    ldr x0, [x1]
+    bl lang_rt_chan_destroy
+    mov x1, #0
+    ASSERT_EQ 261
+
+    /* Task self checks (cancelled/yield/shutdown -EDEADLK). */
+    LOAD_ADDR x0, .Ltask_check
+    mov x1, #0
+    bl lang_rt_task_spawn
+    LOAD_ADDR x1, .Lg_handle
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 262
+    LOAD_ADDR x1, .Lg_handle
+    ldr x0, [x1]
+    bl lang_rt_task_join
+    mov x1, #0
+    ASSERT_EQ 263
+    LOAD_ADDR x1, .Lg_task_selfres
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 264
+
+    /* ---- Timers ---------------------------------------------------- */
+    LOAD_ADDR x0, .Ltimer_cb
+    mov x1, #0
+    bl lang_rt_timer_create
+    LOAD_ADDR x1, .Lg_timer
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 270
+    LOAD_ADDR x1, .Lg_timer
+    ldr x0, [x1]
+    ldr x1, =5000000
+    bl lang_rt_timer_arm
+    mov x1, #0
+    ASSERT_EQ 271
+    LOAD_ADDR x1, .Lg_timer
+    ldr x0, [x1]
+    bl lang_rt_timer_destroy
+    mov x1, #-16
+    ASSERT_EQ 272
+    LOAD_ADDR x1, .Lg_timer
+    ldr x0, [x1]
+    bl lang_rt_timer_cancel
+    mov x1, #0
+    ASSERT_EQ 273
+    LOAD_ADDR x1, .Lg_timer
+    ldr x0, [x1]
+    bl lang_rt_timer_destroy
+    mov x1, #0
+    ASSERT_EQ 274
+    LOAD_ADDR x1, .Lg_timer
+    ldr x0, [x1]
+    bl lang_rt_timer_destroy
+    mov x1, #-22
+    ASSERT_EQ 275
+
+    LOAD_ADDR x0, .Ltimer_cb
+    mov x1, #0
+    bl lang_rt_timer_create
+    LOAD_ADDR x1, .Lg_timer2
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 276
+    LOAD_ADDR x1, .Lg_timer2
+    ldr x0, [x1]
+    mov x1, #-1
+    bl lang_rt_timer_arm
+    mov x1, #-22
+    ASSERT_EQ 277
+    LOAD_ADDR x1, .Lg_timer_flag
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lg_timer2
+    ldr x0, [x1]
+    ldr x1, =10000000
+    bl lang_rt_timer_arm
+    mov x1, #0
+    ASSERT_EQ 278
+    ldr x0, =60000000
+    bl lang_rt_sleep_ns
+    mov x1, #0
+    ASSERT_EQ 279
+    LOAD_ADDR x1, .Lg_timer_flag
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 280
+    LOAD_ADDR x1, .Lg_timer2
+    ldr x0, [x1]
+    ldr x1, =100000000
+    bl lang_rt_timer_arm
+    mov x1, #0
+    ASSERT_EQ 281
+    LOAD_ADDR x1, .Lg_timer2
+    ldr x0, [x1]
+    ldr x1, =5000000
+    bl lang_rt_timer_arm
+    mov x1, #0
+    ASSERT_EQ 282
+    ldr x0, =40000000
+    bl lang_rt_sleep_ns
+    mov x1, #0
+    ASSERT_EQ 283
+    LOAD_ADDR x1, .Lg_timer_flag
+    ldr x0, [x1]
+    mov x1, #2
+    ASSERT_EQ 284
+    LOAD_ADDR x1, .Lg_timer2
+    ldr x0, [x1]
+    ldr x1, =200000000
+    bl lang_rt_timer_arm
+    mov x1, #0
+    ASSERT_EQ 285
+    LOAD_ADDR x1, .Lg_timer2
+    ldr x0, [x1]
+    bl lang_rt_timer_cancel
+    mov x1, #0
+    ASSERT_EQ 286
+    ldr x0, =20000000
+    bl lang_rt_sleep_ns
+    mov x1, #0
+    ASSERT_EQ 287
+    LOAD_ADDR x1, .Lg_timer_flag
+    ldr x0, [x1]
+    mov x1, #2
+    ASSERT_EQ 288
+    LOAD_ADDR x1, .Lg_timer2
+    ldr x0, [x1]
+    bl lang_rt_timer_destroy
+    mov x1, #0
+    ASSERT_EQ 289
+    LOAD_ADDR x1, .Lg_timer2
+    ldr x0, [x1]
+    bl lang_rt_timer_destroy
+    mov x1, #-22
+    ASSERT_EQ 290
+    LOAD_ADDR x0, .Lstats
+    mov x1, #96
+    bl lang_rt_task_scheduler_stats
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #80]
+    mov x1, #0
+    ASSERT_EQ 291
+
+    /* ---- Scheduler shutdown + restart ------------------------------ */
+    mov x0, #-1
+    bl lang_rt_task_scheduler_shutdown
+    mov x1, #0
+    ASSERT_EQ 292
+    LOAD_ADDR x0, .Lstats
+    mov x1, #96
+    bl lang_rt_task_scheduler_stats
+    mov x1, #0
+    ASSERT_EQ 293
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #8]
+    mov x1, #0
+    ASSERT_EQ 294
+    mov x0, #1
+    bl lang_rt_task_scheduler_init
+    mov x1, #0
+    ASSERT_EQ 295
+    bl lang_rt_task_scheduler_workers
+    mov x1, #1
+    ASSERT_EQ 296
+    LOAD_ADDR x0, .Ltask_counter
+    mov x1, #0
+    bl lang_rt_task_spawn
+    mov x19, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 297
+    mov x0, x19
+    bl lang_rt_task_join
+    mov x1, #0
+    ASSERT_EQ 298
+    LOAD_ADDR x1, .Lg_task_count
+    ldr x0, [x1]
+    ldr x1, =500
+    ASSERT_EQ 299
+    mov x0, #0
+    bl lang_rt_task_scheduler_shutdown
+    mov x1, #0
+    ASSERT_EQ 300
+    mov x0, #-1
+    bl lang_rt_task_scheduler_shutdown
+    mov x1, #0
+    ASSERT_EQ 301
+
+    LOAD_ADDR x0, .Ls_conc_ok
+    mov x1, #15
+    bl lang_rt_print_str
+    mov x0, #0
+    bl lang_rt_exit
+
+.section .note.GNU-stack,"",@progbits

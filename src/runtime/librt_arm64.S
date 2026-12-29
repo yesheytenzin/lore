@@ -1,0 +1,5624 @@
+# librt_arm64.S — Lang freestanding runtime ABI v5 for AArch64 Linux.
+#
+# GNU as / clang integrated assembler (AArch64), no libc, no CRT, no C
+# compiler path.  All OS access is via raw Linux AArch64 syscalls.  ABI
+# contract and struct layouts are defined in src/runtime/librt.h and
+# docs/librt-abi.md; librt_x64.S is the x86-64 reference implementation.
+#
+# Assemble:  clang --target=aarch64-linux-gnu -c src/runtime/librt_arm64.S \
+#                -o librt_arm64.o
+# Link:      ld.lld/zig cc -target aarch64-linux-musl -nostdlib -static ...
+
+.equ LANG_RT_ABI_VERSION, 5
+.equ LANG_RT_ENOSYS, 38
+.equ LANG_RT_MAX_FRAMES, 256
+.equ LANG_RT_TRAP_EXIT_CODE, 101
+.equ LANG_RT_FATAL_EXIT_CODE, 1
+
+/* Linux AArch64 syscall numbers. */
+.equ SYS_WRITE, 64
+.equ SYS_MMAP, 222
+.equ SYS_MPROTECT, 226
+.equ SYS_MUNMAP, 215
+.equ SYS_SCHED_YIELD, 124
+.equ SYS_CLONE, 220
+.equ SYS_EXIT, 93
+.equ SYS_EXIT_GROUP, 94
+.equ SYS_CLOCK_GETTIME, 113
+.equ SYS_CLOCK_NANOSLEEP, 115
+.equ SYS_GETTID, 178
+.equ SYS_FUTEX, 98
+
+.equ PROT_NONE, 0
+.equ PROT_READ_WRITE, 3
+.equ MAP_PRIVATE_ANON, 0x22
+.equ HEAP_CHUNK_BYTES, 65536
+.equ PAGE_BYTES, 4096
+
+/* Linux errno values returned as negative int64 status codes. */
+.equ ERR_EINTR, 4
+.equ ERR_EAGAIN, 11
+.equ ERR_ENOMEM, 12
+.equ ERR_EFAULT, 14
+.equ ERR_EBUSY, 16
+.equ ERR_EINVAL, 22
+.equ ERR_EPIPE, 32
+.equ ERR_EDEADLK, 35
+.equ ERR_ENODATA, 61
+.equ ERR_ETIMEDOUT, 110
+.equ ERR_ECANCELED, 125
+
+/* futex operations */
+.equ FUTEX_WAIT, 0
+.equ FUTEX_WAKE, 1
+
+/* Monotonic clock + cancellable wait polling constants. */
+.equ CLOCK_MONOTONIC, 1
+.equ TIMER_ABSTIME, 1
+.equ WAIT_POLL_NS, 10000000 /* 10 ms cancellation poll interval */
+
+/* Raw Linux clone(2) flags for a shared-VM OS thread with a private TLS. */
+.equ CLONE_VM, 0x00000100
+.equ CLONE_FS, 0x00000200
+.equ CLONE_FILES, 0x00000400
+.equ CLONE_SIGHAND, 0x00000800
+.equ CLONE_THREAD, 0x00010000
+.equ CLONE_SYSVSEM, 0x00040000
+.equ CLONE_SETTLS, 0x00080000
+.equ CLONE_CHILD_CLEARTID, 0x00200000
+.equ CLONE_FLAGS, (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_CHILD_CLEARTID)
+
+/* All handle-backed objects begin with a 64-bit atomic reference count. */
+.equ OBJ_REF, 0
+
+/* Thread/task control block layout (4 KiB mmap page for threads/workers,
+ * 128-byte pooled heap object for tasks).  tpidr_el0 points at the TCB. */
+.equ TCB_REF, 0
+.equ TCB_SELF, 8
+.equ TCB_ENTRY, 16
+.equ TCB_ARG, 24
+.equ TCB_STACK_BASE, 32
+.equ TCB_STACK_SIZE, 40
+.equ TCB_STACK_MAP, 48
+.equ TCB_STACK_MAP_SIZE, 56
+.equ TCB_STATE, 64
+.equ TCB_CANCEL, 68
+.equ TCB_TID, 72
+.equ TCB_EXIT_CANCEL, 76
+.equ TCB_IS_TASK, 80
+.equ TCB_IS_WORKER, 84
+.equ TCB_FRAME_COUNT, 88
+.equ TCB_TASK_CUR, 96
+.equ TCB_NEXT, 104
+.equ TCB_DEADLINE, 112
+.equ TCB_DELAY_NEXT, 120
+.equ TCB_TASK_STRUCT_BYTES, 128
+.equ TCB_FRAMES, 128
+.equ TCB_PAGE_BYTES, 4096
+.equ THREAD_STACK_BYTES, 524288
+.equ THREAD_STACK_TOTAL, (THREAD_STACK_BYTES + PAGE_BYTES)
+
+/* ABI v5 bounded M:N task scheduler constants. */
+.equ TASK_DEFAULT_WORKERS, 4
+.equ TASK_MAX_WORKERS, 64
+.equ TASK_STACK_POOL_MAX, 64
+.equ TASK_TCB_POOL_MAX, 256
+.equ TASK_STATS_BYTES, 96
+
+/* Timer object layout (allocated with lang_rt_alloc). */
+.equ TIMER_REF, 0
+.equ TIMER_STATE, 8
+.equ TIMER_NEXT, 16
+.equ TIMER_DEADLINE, 24
+.equ TIMER_CB, 32
+.equ TIMER_ARG, 40
+.equ TIMER_STRUCT_BYTES, 48
+.equ TIMER_IDLE, 0
+.equ TIMER_ARMED, 1
+.equ TIMER_RUNNING, 2
+.equ TIMER_DESTROYED, 3
+
+/* Fixed-size handle tables: 4096 entries x {ptr, generation}. */
+.equ MAX_HANDLES, 4096
+.equ HANDLE_ENTRY_BYTES, 16
+.equ HANDLE_TABLE_BYTES, (MAX_HANDLES * HANDLE_ENTRY_BYTES)
+.equ HANDLE_SLOT_BITS, 12
+.equ HANDLE_SLOT_MASK, (MAX_HANDLES - 1)
+
+/* Bounded channel layout (allocated with lang_rt_alloc). */
+.equ CHAN_REF, 0
+.equ CHAN_LOCK, 8
+.equ CHAN_STATE, 12
+.equ CHAN_EPOCH, 16
+.equ CHAN_COUNT, 24
+.equ CHAN_HEAD, 32
+.equ CHAN_TAIL, 40
+.equ CHAN_CAP, 48
+.equ CHAN_SLOTS, 56
+.equ CHAN_ELEM_SIZE, 64
+.equ CHAN_STRUCT_BYTES, 72
+.equ CHAN_SLOT_BYTES, 16
+
+/* Mutex layout (allocated with lang_rt_alloc). */
+.equ MUTEX_REF, 0
+.equ MUTEX_WORD, 8
+.equ MUTEX_STRUCT_BYTES, 16
+.equ MUTEX_WAITER, 2
+.equ MUTEX_DESTROYED, 0x80000000
+
+/* RwLock layout (allocated with lang_rt_alloc; spinlock + futex epoch). */
+.equ RW_REF, 0
+.equ RW_LOCK, 8
+.equ RW_STATE, 12
+.equ RW_READERS, 16
+.equ RW_WRITER, 20
+.equ RW_WAITERS, 24
+.equ RW_EPOCH, 28
+.equ RW_STRUCT_BYTES, 32
+.equ RW_DESTROYED, 1
+
+/* Condvar layout (allocated with lang_rt_alloc). */
+.equ COND_REF, 0
+.equ COND_LOCK, 8
+.equ COND_STATE, 12
+.equ COND_SEQ, 16
+.equ COND_WAITERS, 20
+.equ COND_STRUCT_BYTES, 32
+.equ COND_DESTROYED, 1
+
+/* Once layout (allocated with lang_rt_alloc). */
+.equ ONCE_REF, 0
+.equ ONCE_STATE, 8
+.equ ONCE_STRUCT_BYTES, 16
+.equ ONCE_DESTROYED, 0x80000000
+
+/* --------------------------------------------------------------------- */
+/* Macros                                                                */
+/* --------------------------------------------------------------------- */
+
+.macro DEFUN name
+    .globl \name
+    .type \name, %function
+\name:
+.endm
+
+.macro ENDF name
+    .size \name, .-\name
+.endm
+
+.macro LOAD_ADDR reg, sym
+    adrp \reg, \sym
+    add \reg, \reg, :lo12:\sym
+.endm
+
+.macro MOV_MAX_W reg
+    movz \reg, #0xffff
+    movk \reg, #0x7fff, lsl #16
+.endm
+
+/* --------------------------------------------------------------------- */
+/* Read-only data                                                        */
+/* --------------------------------------------------------------------- */
+
+.section .rodata
+
+.Lnewline:
+    .byte 10
+.Lminus:
+    .byte 45
+
+.Ltrue_str:
+    .ascii "true"
+.Lfalse_str:
+    .ascii "false"
+
+.Lerr_prefix:
+    .asciz "lang: runtime error ["
+.Lerr_mid:
+    .asciz "]: "
+.Lfatal_prefix:
+    .asciz "lang: runtime error: "
+
+.Lcode_r0001:
+    .asciz "R0001"
+.Lcode_r0002:
+    .asciz "R0002"
+.Lcode_r0003:
+    .asciz "R0003"
+
+.Lmsg_bounds:
+    .asciz "index out of bounds"
+.Lmsg_overflow:
+    .asciz "integer overflow"
+.Lmsg_divzero:
+    .asciz "divide by zero"
+.Lmsg_oom:
+    .asciz "out of memory"
+.Lmsg_str_too_large:
+    .asciz "string too large"
+.Lmsg_assert:
+    .asciz "assertion failed"
+
+.Lbt_prefix:
+    .asciz "  at "
+.Lbt_modsep:
+    .asciz "::"
+.Lbt_open:
+    .asciz " ("
+.Lbt_colon:
+    .asciz ":"
+.Lbt_close:
+    .asciz ")\n"
+.Lnull_name:
+    .asciz "?"
+
+/* --------------------------------------------------------------------- */
+/* Mutable runtime state (zero-initialized .bss)                         */
+/* --------------------------------------------------------------------- */
+
+.section .bss
+.balign 4
+lang_rt_heap_lock:
+    .zero 4
+lang_rt_handle_lock:
+    .zero 4
+lang_rt_tls_ready:
+    .zero 4
+.balign 8
+lang_rt_heap_cur:
+    .zero 8
+lang_rt_heap_end:
+    .zero 8
+lang_rt_free_head:
+    .zero 8
+.balign 16
+lang_rt_main_tcb:
+    .zero 4096
+.balign 8
+lang_rt_thread_handles:
+    .zero HANDLE_TABLE_BYTES
+lang_rt_task_handles:
+    .zero HANDLE_TABLE_BYTES
+lang_rt_chan_handles:
+    .zero HANDLE_TABLE_BYTES
+lang_rt_mutex_handles:
+    .zero HANDLE_TABLE_BYTES
+lang_rt_rwlock_handles:
+    .zero HANDLE_TABLE_BYTES
+lang_rt_cond_handles:
+    .zero HANDLE_TABLE_BYTES
+lang_rt_once_handles:
+    .zero HANDLE_TABLE_BYTES
+lang_rt_timer_handles:
+    .zero HANDLE_TABLE_BYTES
+.balign 4
+lang_rt_sched_lock:
+    .zero 4
+lang_rt_sched_wake:
+    .zero 4
+lang_rt_sched_idle:
+    .zero 4
+lang_rt_sched_stack_lock:
+    .zero 4
+lang_rt_sched_tcb_lock:
+    .zero 4
+lang_rt_sched_started:
+    .zero 4
+lang_rt_sched_stopping:
+    .zero 4
+lang_rt_sched_shutdown:
+    .zero 4
+.balign 8
+lang_rt_sched_configured:
+    .zero 8
+lang_rt_sched_live_workers:
+    .zero 8
+lang_rt_sched_queue_head:
+    .zero 8
+lang_rt_sched_queue_tail:
+    .zero 8
+lang_rt_sched_queue_depth:
+    .zero 8
+lang_rt_sched_delay_head:
+    .zero 8
+lang_rt_sched_delay_tail:
+    .zero 8
+lang_rt_sched_delay_depth:
+    .zero 8
+lang_rt_sched_active:
+    .zero 8
+lang_rt_sched_tasks_submitted:
+    .zero 8
+lang_rt_sched_tasks_completed:
+    .zero 8
+lang_rt_sched_timer_head:
+    .zero 8
+lang_rt_sched_timer_armed:
+    .zero 8
+lang_rt_sched_stack_head:
+    .zero 8
+lang_rt_sched_stack_cached:
+    .zero 8
+lang_rt_sched_stack_created:
+    .zero 8
+lang_rt_sched_tcb_head:
+    .zero 8
+lang_rt_sched_tcb_cached:
+    .zero 8
+.balign 8
+lang_rt_sched_worker_tcbs:
+    .zero 512
+
+/* --------------------------------------------------------------------- */
+/* Code                                                                  */
+/* --------------------------------------------------------------------- */
+
+.section .text
+
+/* ===================================================================== */
+/* ABI identity and process control                                      */
+/* ===================================================================== */
+
+DEFUN lang_rt_abi_version
+    mov x0, #LANG_RT_ABI_VERSION
+    ret
+ENDF lang_rt_abi_version
+
+DEFUN lang_rt_exit
+    mov x8, #SYS_EXIT_GROUP
+    svc #0
+    b .
+ENDF lang_rt_exit
+
+/* ===================================================================== */
+/* Raw output                                                            */
+/* ===================================================================== */
+
+/* int64_t lang_rt_write(int fd, const void *buf, uint64_t len) */
+DEFUN lang_rt_write
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0             /* fd */
+    mov x20, x1             /* buf cursor */
+    mov x21, x2             /* remaining */
+    mov x22, #0             /* total written */
+.Lwrite_loop:
+    cbz x21, .Lwrite_done
+    mov x0, x19
+    mov x1, x20
+    mov x2, x21
+    mov x8, #SYS_WRITE
+    svc #0
+    tbnz x0, #63, .Lwrite_error
+    cbz x0, .Lwrite_done
+    add x22, x22, x0
+    add x20, x20, x0
+    sub x21, x21, x0
+    b .Lwrite_loop
+.Lwrite_error:
+    cmn x0, #ERR_EINTR
+    b.eq .Lwrite_loop
+    cbz x22, .Lwrite_ret
+.Lwrite_done:
+    mov x0, x22
+.Lwrite_ret:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_write
+
+/* Internal: write NUL-terminated string at x1 to fd x0. */
+.Lwrite_cstr:
+    cbz x1, .Lwrite_cstr_ret
+    mov x2, x1
+.Lwrite_cstr_len:
+    ldrb w3, [x2]
+    cbz w3, .Lwrite_cstr_have
+    add x2, x2, #1
+    b .Lwrite_cstr_len
+.Lwrite_cstr_have:
+    sub x2, x2, x1
+    b lang_rt_write
+.Lwrite_cstr_ret:
+    ret
+
+/* void lang_rt_print_str(LangStr s) — x0=data, x1=len */
+DEFUN lang_rt_print_str
+    mov x2, x1
+    mov x1, x0
+    mov x0, #1
+    b lang_rt_write
+ENDF lang_rt_print_str
+
+/* void lang_rt_eprint_str(LangStr s) */
+DEFUN lang_rt_eprint_str
+    mov x2, x1
+    mov x1, x0
+    mov x0, #2
+    b lang_rt_write
+ENDF lang_rt_eprint_str
+
+DEFUN lang_rt_print_nl
+    LOAD_ADDR x1, .Lnewline
+    mov x2, #1
+    mov x0, #1
+    b lang_rt_write
+ENDF lang_rt_print_nl
+
+DEFUN lang_rt_eprint_nl
+    LOAD_ADDR x1, .Lnewline
+    mov x2, #1
+    mov x0, #2
+    b lang_rt_write
+ENDF lang_rt_eprint_nl
+
+/* Internal: write unsigned value x1 in decimal to fd x0. */
+.Lwrite_u64_fd:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    sub sp, sp, #32
+    mov x19, x0             /* fd */
+    add x20, sp, #32        /* buffer end */
+    mov x21, x20            /* cursor */
+    mov x22, x1             /* value */
+    mov x23, #10
+.Lu64_digit:
+    udiv x24, x22, x23
+    msub x25, x24, x23, x22
+    add w25, w25, #48
+    sub x21, x21, #1
+    strb w25, [x21]
+    mov x22, x24
+    cbnz x22, .Lu64_digit
+    mov x0, x19
+    mov x1, x21
+    sub x2, x20, x21
+    bl lang_rt_write
+    add sp, sp, #32
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Internal: write signed value x1 in decimal to fd x0. */
+.Lwrite_i64_fd:
+    tbz x1, #63, .Lwrite_u64_fd
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    LOAD_ADDR x1, .Lminus
+    mov x2, #1
+    bl lang_rt_write
+    mov x0, x19
+    neg x1, x20
+    bl .Lwrite_u64_fd
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+DEFUN lang_rt_print_u64
+    mov x1, x0
+    mov x0, #1
+    b .Lwrite_u64_fd
+ENDF lang_rt_print_u64
+
+DEFUN lang_rt_print_i64
+    mov x1, x0
+    mov x0, #1
+    b .Lwrite_i64_fd
+ENDF lang_rt_print_i64
+
+DEFUN lang_rt_print_u32
+    mov w1, w0
+    mov x0, #1
+    b .Lwrite_u64_fd
+ENDF lang_rt_print_u32
+
+DEFUN lang_rt_print_i32
+    sxtw x1, w0
+    mov x0, #1
+    b .Lwrite_i64_fd
+ENDF lang_rt_print_i32
+
+DEFUN lang_rt_print_bool
+    and w1, w0, #0xff
+    cbz w1, .Lbool_false
+    LOAD_ADDR x1, .Ltrue_str
+    mov x2, #4
+    mov x0, #1
+    b lang_rt_write
+.Lbool_false:
+    LOAD_ADDR x1, .Lfalse_str
+    mov x2, #5
+    mov x0, #1
+    b lang_rt_write
+ENDF lang_rt_print_bool
+
+/* ===================================================================== */
+/* Traps, fatal errors, assertions                                       */
+/* ===================================================================== */
+
+/* void lang_rt_trap(const char *code, const char *msg) */
+DEFUN lang_rt_trap
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    mov x0, #2
+    LOAD_ADDR x1, .Lerr_prefix
+    bl .Lwrite_cstr
+    mov x0, #2
+    mov x1, x19
+    bl .Lwrite_cstr
+    mov x0, #2
+    LOAD_ADDR x1, .Lerr_mid
+    bl .Lwrite_cstr
+    mov x0, #2
+    mov x1, x20
+    bl .Lwrite_cstr
+    mov x0, #2
+    LOAD_ADDR x1, .Lnewline
+    mov x2, #1
+    bl lang_rt_write
+    bl .Lensure_tls
+    mrs x1, tpidr_el0
+    ldr x2, [x1, #TCB_FRAME_COUNT]
+    cbz x2, .Ltrap_exit
+    mov x0, #2
+    bl lang_rt_backtrace_print
+.Ltrap_exit:
+    mov x0, #LANG_RT_TRAP_EXIT_CODE
+    bl lang_rt_exit
+    b .
+ENDF lang_rt_trap
+
+/* void lang_rt_fatal(const char *msg) */
+DEFUN lang_rt_fatal
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    mov x0, #2
+    LOAD_ADDR x1, .Lfatal_prefix
+    bl .Lwrite_cstr
+    mov x0, #2
+    mov x1, x19
+    bl .Lwrite_cstr
+    mov x0, #2
+    LOAD_ADDR x1, .Lnewline
+    mov x2, #1
+    bl lang_rt_write
+    mov x0, #LANG_RT_FATAL_EXIT_CODE
+    bl lang_rt_exit
+    b .
+ENDF lang_rt_fatal
+
+/* void lang_rt_assert(bool v) */
+DEFUN lang_rt_assert
+    and w1, w0, #0xff
+    cbz w1, .Lassert_fail
+    ret
+.Lassert_fail:
+    LOAD_ADDR x0, .Lmsg_assert
+    b lang_rt_fatal
+ENDF lang_rt_assert
+
+DEFUN lang_rt_trap_bounds
+    LOAD_ADDR x0, .Lcode_r0001
+    LOAD_ADDR x1, .Lmsg_bounds
+    b lang_rt_trap
+ENDF lang_rt_trap_bounds
+
+DEFUN lang_rt_trap_overflow
+    LOAD_ADDR x0, .Lcode_r0002
+    LOAD_ADDR x1, .Lmsg_overflow
+    b lang_rt_trap
+ENDF lang_rt_trap_overflow
+
+DEFUN lang_rt_trap_divzero
+    LOAD_ADDR x0, .Lcode_r0003
+    LOAD_ADDR x1, .Lmsg_divzero
+    b lang_rt_trap
+ENDF lang_rt_trap_divzero
+
+/* ===================================================================== */
+/* Bounds and checked arithmetic helpers                                 */
+/* ===================================================================== */
+
+DEFUN lang_rt_bounds
+    cmp x0, x1
+    b.lo .Lbounds_ok
+    b lang_rt_trap_bounds
+.Lbounds_ok:
+    ret
+ENDF lang_rt_bounds
+
+DEFUN lang_rt_add_i32
+    adds w2, w0, w1
+    b.vs lang_rt_trap_overflow
+    sxtw x0, w2
+    ret
+ENDF lang_rt_add_i32
+
+DEFUN lang_rt_sub_i32
+    subs w2, w0, w1
+    b.vs lang_rt_trap_overflow
+    sxtw x0, w2
+    ret
+ENDF lang_rt_sub_i32
+
+DEFUN lang_rt_mul_i32
+    smull x2, w0, w1
+    sxtw x0, w2
+    cmp x2, x0
+    b.ne lang_rt_trap_overflow
+    ret
+ENDF lang_rt_mul_i32
+
+DEFUN lang_rt_neg_i32
+    subs w2, wzr, w0
+    b.vs lang_rt_trap_overflow
+    sxtw x0, w2
+    ret
+ENDF lang_rt_neg_i32
+
+DEFUN lang_rt_add_i64
+    adds x2, x0, x1
+    b.vs lang_rt_trap_overflow
+    mov x0, x2
+    ret
+ENDF lang_rt_add_i64
+
+DEFUN lang_rt_sub_i64
+    subs x2, x0, x1
+    b.vs lang_rt_trap_overflow
+    mov x0, x2
+    ret
+ENDF lang_rt_sub_i64
+
+DEFUN lang_rt_mul_i64
+    mul x2, x0, x1
+    smulh x3, x0, x1
+    asr x4, x2, #63
+    cmp x3, x4
+    b.ne lang_rt_trap_overflow
+    mov x0, x2
+    ret
+ENDF lang_rt_mul_i64
+
+DEFUN lang_rt_neg_i64
+    subs x2, xzr, x0
+    b.vs lang_rt_trap_overflow
+    mov x0, x2
+    ret
+ENDF lang_rt_neg_i64
+
+DEFUN lang_rt_div_i32
+    cbz w1, lang_rt_trap_divzero
+    mov w2, #0x80000000
+    cmp w0, w2
+    b.ne .Ldiv_i32_do
+    cmn w1, #1
+    b.eq lang_rt_trap_overflow
+.Ldiv_i32_do:
+    sdiv w2, w0, w1
+    sxtw x0, w2
+    ret
+ENDF lang_rt_div_i32
+
+DEFUN lang_rt_mod_i32
+    cbz w1, lang_rt_trap_divzero
+    mov w2, #0x80000000
+    cmp w0, w2
+    b.ne .Lmod_i32_do
+    cmn w1, #1
+    b.eq lang_rt_trap_overflow
+.Lmod_i32_do:
+    sdiv w2, w0, w1
+    msub w3, w2, w1, w0
+    sxtw x0, w3
+    ret
+ENDF lang_rt_mod_i32
+
+DEFUN lang_rt_div_i64
+    cbz x1, lang_rt_trap_divzero
+    ldr x2, =0x8000000000000000
+    cmp x0, x2
+    b.ne .Ldiv_i64_do
+    cmn x1, #1
+    b.eq lang_rt_trap_overflow
+.Ldiv_i64_do:
+    sdiv x2, x0, x1
+    mov x0, x2
+    ret
+ENDF lang_rt_div_i64
+
+DEFUN lang_rt_mod_i64
+    cbz x1, lang_rt_trap_divzero
+    ldr x2, =0x8000000000000000
+    cmp x0, x2
+    b.ne .Lmod_i64_do
+    cmn x1, #1
+    b.eq lang_rt_trap_overflow
+.Lmod_i64_do:
+    sdiv x2, x0, x1
+    msub x3, x2, x1, x0
+    mov x0, x3
+    ret
+ENDF lang_rt_mod_i64
+
+DEFUN lang_rt_div_u32
+    cbz w1, lang_rt_trap_divzero
+    udiv w2, w0, w1
+    mov w0, w2
+    ret
+ENDF lang_rt_div_u32
+
+DEFUN lang_rt_mod_u32
+    cbz w1, lang_rt_trap_divzero
+    udiv w2, w0, w1
+    msub w3, w2, w1, w0
+    mov w0, w3
+    ret
+ENDF lang_rt_mod_u32
+
+DEFUN lang_rt_div_u64
+    cbz x1, lang_rt_trap_divzero
+    udiv x2, x0, x1
+    mov x0, x2
+    ret
+ENDF lang_rt_div_u64
+
+DEFUN lang_rt_mod_u64
+    cbz x1, lang_rt_trap_divzero
+    udiv x2, x0, x1
+    msub x3, x2, x1, x0
+    mov x0, x3
+    ret
+ENDF lang_rt_mod_u64
+
+/* ===================================================================== */
+/* Memory helpers                                                        */
+/* ===================================================================== */
+
+DEFUN lang_rt_memcpy
+    mov x3, x0
+    cbz x2, .Lmemcpy_done
+.Lmemcpy_loop:
+    ldrb w4, [x1], #1
+    strb w4, [x3], #1
+    subs x2, x2, #1
+    b.ne .Lmemcpy_loop
+.Lmemcpy_done:
+    ret
+ENDF lang_rt_memcpy
+
+DEFUN lang_rt_memset
+    mov x3, x0
+    and w1, w1, #0xff
+    cbz x2, .Lmemset_done
+.Lmemset_loop:
+    strb w1, [x3], #1
+    subs x2, x2, #1
+    b.ne .Lmemset_loop
+.Lmemset_done:
+    ret
+ENDF lang_rt_memset
+
+/* ===================================================================== */
+/* Heap: mmap-backed deterministic bump + first-fit free list            */
+/* Block header (16 bytes): payload-16 capacity, payload-8 reserved      */
+/* ===================================================================== */
+
+/* Internal spinlock helpers.  x0 = pointer to u32 word. */
+.Lspin_lock:
+    mov w1, #1
+.Lspin_lock_try:
+    ldaxr w2, [x0]
+    cbnz w2, .Lspin_lock_busy
+    stxr w3, w1, [x0]
+    cbnz w3, .Lspin_lock_try
+    ret
+.Lspin_lock_busy:
+    clrex
+    yield
+    b .Lspin_lock_try
+
+.Lspin_unlock:
+    stlr wzr, [x0]
+    ret
+
+/* Raw anonymous mmap: x0 = length; x0 = address or negative errno. */
+.Lmmap_zero:
+    mov x1, x0
+    mov x0, #0
+    mov w2, #PROT_READ_WRITE
+    mov w3, #MAP_PRIVATE_ANON
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #SYS_MMAP
+    svc #0
+    ret
+
+/* Raw munmap: x0 = address, x1 = length. */
+.Lmunmap:
+    mov x8, #SYS_MUNMAP
+    svc #0
+    ret
+
+/* Raw futex wake helpers. */
+.Lfutex_wake_all:
+    MOV_MAX_W x2
+    mov w1, #FUTEX_WAKE
+    mov x4, #0
+    mov x5, #0
+    mov x8, #SYS_FUTEX
+    svc #0
+    ret
+
+.Lfutex_wake_one:
+    mov w2, #1
+    mov w1, #FUTEX_WAKE
+    mov x4, #0
+    mov x5, #0
+    mov x8, #SYS_FUTEX
+    svc #0
+    ret
+
+/* --------------------------------------------------------------------- */
+/* Handle-table and object reference-count helpers                       */
+/* --------------------------------------------------------------------- */
+
+.Lfree_mutex_obj:
+.Lfree_rwlock_obj:
+.Lfree_cond_obj:
+.Lfree_once_obj:
+.Lfree_timer_obj:
+    b lang_rt_free
+
+.Lfree_chan_obj:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    ldr x0, [x19, #CHAN_SLOTS]
+    cbz x0, .Lfco_struct
+    bl lang_rt_free
+.Lfco_struct:
+    mov x0, x19
+    bl lang_rt_free
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+.Lfree_tcb_obj:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    ldr w1, [x19, #TCB_IS_TASK]
+    cbz w1, .Lfree_tcb_thread
+    mov x0, x19
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    b .Ltask_tcb_pool_release
+.Lfree_tcb_thread:
+    ldr x0, [x19, #TCB_STACK_MAP]
+    cbz x0, .Lfto_tcb
+    ldr x1, [x19, #TCB_STACK_MAP_SIZE]
+    bl .Lmunmap
+.Lfto_tcb:
+    mov x0, x19
+    mov x1, #TCB_PAGE_BYTES
+    bl .Lmunmap
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Drop one reference: x0 = object, x1 = free callback. */
+.Lobj_release:
+    cbz x0, .Lobj_release_ret
+    mov x2, x0
+    mov x3, x1
+.Lobj_release_loop:
+    ldaxr x4, [x2]
+    sub x4, x4, #1
+    stlxr w5, x4, [x2]
+    cbnz w5, .Lobj_release_loop
+    cbz x4, .Lobj_release_free
+.Lobj_release_ret:
+    ret
+.Lobj_release_free:
+    mov x0, x2
+    br x3
+
+/* Atomic increment helper: x0 = pointer to u64. */
+.Lref_inc:
+    ldaxr x1, [x0]
+    add x1, x1, #1
+    stlxr w2, x1, [x0]
+    cbnz w2, .Lref_inc
+    ret
+
+/* Insert object (x1) into table (x0), caller initialized refcount = 1.
+ * Returns handle >= 0 or -1 if table full. */
+.Lhandle_insert:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x19, x0             /* table */
+    mov x20, x1             /* object */
+    LOAD_ADDR x0, lang_rt_handle_lock
+    bl .Lspin_lock
+    mov x21, #0             /* slot index */
+    mov x22, x19            /* entry pointer */
+.Lhi_loop:
+    cmp x21, #MAX_HANDLES
+    b.hs .Lhi_full
+    ldr x23, [x22]
+    cbz x23, .Lhi_found
+    add x22, x22, #HANDLE_ENTRY_BYTES
+    add x21, x21, #1
+    b .Lhi_loop
+.Lhi_found:
+    ldr x24, [x22, #8]      /* generation */
+    str x20, [x22]
+    mov x23, x24
+    lsl x23, x23, #HANDLE_SLOT_BITS
+    orr x23, x23, x21       /* handle = (gen << 12) | slot */
+    LOAD_ADDR x0, lang_rt_handle_lock
+    bl .Lspin_unlock
+    mov x0, x23
+    b .Lhi_done
+.Lhi_full:
+    LOAD_ADDR x0, lang_rt_handle_lock
+    bl .Lspin_unlock
+    mov x0, #-1
+.Lhi_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Lookup handle (x0) in table (x1), acquire a temporary reference.
+ * Returns object pointer in x0 or 0 if invalid/stale. */
+.Lhandle_acquire:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x19, x0             /* handle */
+    mov x20, x1             /* table */
+    tbnz x19, #63, .Lha_invalid
+    LOAD_ADDR x0, lang_rt_handle_lock
+    bl .Lspin_lock
+    ubfx x21, x19, #0, #HANDLE_SLOT_BITS
+    add x22, x20, x21, lsl #4
+    ldr x23, [x22]          /* object */
+    cbz x23, .Lha_unlock_invalid
+    lsr x24, x19, #HANDLE_SLOT_BITS
+    ldr x25, [x22, #8]
+    ubfx x25, x25, #0, #31
+    cmp x24, x25
+    b.ne .Lha_unlock_invalid
+    mov x0, x23
+    bl .Lref_inc
+    LOAD_ADDR x0, lang_rt_handle_lock
+    bl .Lspin_unlock
+    mov x0, x23
+    b .Lha_done
+.Lha_unlock_invalid:
+    LOAD_ADDR x0, lang_rt_handle_lock
+    bl .Lspin_unlock
+.Lha_invalid:
+    mov x0, #0
+.Lha_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Unlink object (x2) from handle (x0) in table (x1).
+ * Returns 0 if removed, else -EINVAL. */
+.Lhandle_unlink:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    tbnz x19, #63, .Lhu_invalid
+    LOAD_ADDR x0, lang_rt_handle_lock
+    bl .Lspin_lock
+    ubfx x22, x19, #0, #HANDLE_SLOT_BITS
+    add x22, x20, x22, lsl #4
+    ldr x23, [x22]
+    cmp x23, x21
+    b.ne .Lhu_unlock_invalid
+    lsr x24, x19, #HANDLE_SLOT_BITS
+    ldr x25, [x22, #8]
+    ubfx x25, x25, #0, #31
+    cmp x24, x25
+    b.ne .Lhu_unlock_invalid
+    str xzr, [x22]
+    ldr x23, [x22, #8]
+    add x23, x23, #1
+    ubfx x23, x23, #0, #31
+    str x23, [x22, #8]
+    LOAD_ADDR x0, lang_rt_handle_lock
+    bl .Lspin_unlock
+    mov x0, #0
+    b .Lhu_done
+.Lhu_unlock_invalid:
+    LOAD_ADDR x0, lang_rt_handle_lock
+    bl .Lspin_unlock
+.Lhu_invalid:
+    mov x0, #-ERR_EINVAL
+.Lhu_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* ===================================================================== */
+/* Heap public API                                                       */
+/* ===================================================================== */
+
+/* void *lang_rt_alloc(uint64_t size) */
+DEFUN lang_rt_alloc
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    LOAD_ADDR x0, lang_rt_heap_lock
+    bl .Lspin_lock
+    mov x0, x19
+    bl .Lalloc_core
+    mov x19, x0
+    LOAD_ADDR x0, lang_rt_heap_lock
+    bl .Lspin_unlock
+    mov x0, x19
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_alloc
+
+/* Internal unlocked allocator core; caller holds lang_rt_heap_lock. */
+.Lalloc_core:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    mov x19, x0
+    cbnz x19, .Lalloc_nonzero
+    mov x19, #16
+.Lalloc_nonzero:
+    adds x1, x19, #15
+    b.cs .Lalloc_fail
+    mov x2, #-16
+    and x1, x1, x2
+    cbz x1, .Lalloc_fail
+    mov x19, x1             /* capacity */
+    adds x2, x1, #16
+    b.cs .Lalloc_fail
+    mov x20, x2             /* total block bytes */
+    LOAD_ADDR x21, lang_rt_free_head
+    ldr x22, [x21]
+.Lalloc_search:
+    cbz x22, .Lalloc_bump
+    ldur x23, [x22, #-16]
+    cmp x23, x19
+    b.hs .Lalloc_take
+    mov x21, x22
+    ldr x22, [x22]
+    b .Lalloc_search
+.Lalloc_take:
+    ldr x23, [x22]
+    str x23, [x21]
+    mov x0, x22
+    b .Lalloc_ret
+.Lalloc_bump:
+    LOAD_ADDR x21, lang_rt_heap_cur
+    ldr x22, [x21]
+    LOAD_ADDR x23, lang_rt_heap_end
+    ldr x23, [x23]
+    adds x24, x22, x20
+    b.cs .Lalloc_newchunk
+    cmp x24, x23
+    b.hi .Lalloc_newchunk
+    str x24, [x21]
+    str x19, [x22]
+    str xzr, [x22, #8]
+    add x0, x22, #16
+    b .Lalloc_ret
+.Lalloc_newchunk:
+    adds x25, x20, #(PAGE_BYTES - 1)
+    b.cs .Lalloc_fail
+    mov x26, #-PAGE_BYTES
+    and x25, x25, x26
+    mov x26, #HEAP_CHUNK_BYTES
+    cmp x25, x26
+    csel x25, x25, x26, hi
+    mov x0, #0
+    mov x1, x25
+    mov w2, #PROT_READ_WRITE
+    mov w3, #MAP_PRIVATE_ANON
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #SYS_MMAP
+    svc #0
+    mov x26, #-4095
+    cmp x0, x26
+    b.hs .Lalloc_fail
+    mov x22, x0
+    add x24, x22, x20
+    LOAD_ADDR x21, lang_rt_heap_cur
+    str x24, [x21]
+    add x24, x22, x25
+    LOAD_ADDR x21, lang_rt_heap_end
+    str x24, [x21]
+    str x19, [x22]
+    str xzr, [x22, #8]
+    add x0, x22, #16
+    b .Lalloc_ret
+.Lalloc_fail:
+    mov x0, #0
+.Lalloc_ret:
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* void lang_rt_free(void *ptr) */
+DEFUN lang_rt_free
+    cbz x0, .Lfree_pub_ret
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    LOAD_ADDR x0, lang_rt_heap_lock
+    bl .Lspin_lock
+    mov x0, x19
+    bl .Lfree_core
+    LOAD_ADDR x0, lang_rt_heap_lock
+    bl .Lspin_unlock
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+.Lfree_pub_ret:
+    ret
+ENDF lang_rt_free
+
+.Lfree_core:
+    cbz x0, .Lfree_ret
+    LOAD_ADDR x1, lang_rt_free_head
+    ldr x2, [x1]
+    str x2, [x0]
+    str x0, [x1]
+.Lfree_ret:
+    ret
+
+/* void *lang_rt_realloc(void *ptr, uint64_t size) */
+DEFUN lang_rt_realloc
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    LOAD_ADDR x0, lang_rt_heap_lock
+    bl .Lspin_lock
+    mov x0, x19
+    mov x1, x20
+    bl .Lrealloc_core
+    mov x19, x0
+    LOAD_ADDR x0, lang_rt_heap_lock
+    bl .Lspin_unlock
+    mov x0, x19
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_realloc
+
+.Lrealloc_core:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0             /* old payload */
+    mov x20, x1             /* requested size */
+    cbz x19, .Lrealloc_alloc
+    cbz x20, .Lrealloc_free
+    ldur x21, [x19, #-16]   /* old capacity */
+    cmp x21, x20
+    b.hs .Lrealloc_same
+    mov x0, x20
+    bl .Lalloc_core
+    cbz x0, .Lrealloc_fail
+    mov x22, x0             /* new payload */
+    cmp x21, x20
+    csel x2, x21, x20, ls
+    mov x0, x22
+    mov x1, x19
+    bl lang_rt_memcpy
+    mov x0, x19
+    bl .Lfree_core
+    mov x0, x22
+    b .Lrealloc_ret
+.Lrealloc_same:
+    mov x0, x19
+    b .Lrealloc_ret
+.Lrealloc_fail:
+    mov x0, #0
+    b .Lrealloc_ret
+.Lrealloc_alloc:
+    mov x0, x20
+    bl .Lalloc_core
+    b .Lrealloc_ret
+.Lrealloc_free:
+    mov x0, x19
+    bl .Lfree_core
+    mov x0, #0
+.Lrealloc_ret:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* ===================================================================== */
+/* Strings                                                               */
+/* ===================================================================== */
+
+/* uint64_t lang_rt_str_len(LangStr s) — x0=data, x1=len */
+DEFUN lang_rt_str_len
+    mov x0, x1
+    ret
+ENDF lang_rt_str_len
+
+/* LangStr lang_rt_str_concat(LangStr a, LangStr b)
+ * x0/x1 = a.data/a.len, x2/x3 = b.data/b.len; returns x0/x1. */
+DEFUN lang_rt_str_concat
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x19, x0             /* a.data */
+    mov x20, x1             /* a.len */
+    mov x21, x2             /* b.data */
+    mov x22, x3             /* b.len */
+    adds x23, x20, x22
+    b.cs .Lconcat_too_large
+    mov x0, x23
+    bl lang_rt_alloc
+    cbz x0, .Lconcat_oom
+    mov x24, x0             /* result data */
+    mov x0, x24
+    mov x1, x19
+    mov x2, x20
+    bl lang_rt_memcpy
+    add x0, x24, x20
+    mov x1, x21
+    mov x2, x22
+    bl lang_rt_memcpy
+    mov x0, x24
+    mov x1, x23
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lconcat_too_large:
+    LOAD_ADDR x0, .Lmsg_str_too_large
+    bl lang_rt_fatal
+    b .
+.Lconcat_oom:
+    LOAD_ADDR x0, .Lmsg_oom
+    bl lang_rt_fatal
+    b .
+ENDF lang_rt_str_concat
+
+/* ===================================================================== */
+/* Frame / backtrace hook                                                */
+/* ===================================================================== */
+
+/* void lang_rt_frame_push(const LangRtFrame *frame) */
+DEFUN lang_rt_frame_push
+    cbz x0, .Lframe_push_ret
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    bl .Lensure_tls
+    mrs x1, tpidr_el0
+    ldr x2, [x1, #TCB_FRAME_COUNT]
+    cmp x2, #LANG_RT_MAX_FRAMES
+    b.hs .Lframe_push_done
+    add x3, x1, #TCB_FRAMES
+    add x3, x3, x2, lsl #3
+    str x19, [x3]
+    add x2, x2, #1
+    str x2, [x1, #TCB_FRAME_COUNT]
+.Lframe_push_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+.Lframe_push_ret:
+    ret
+ENDF lang_rt_frame_push
+
+/* void lang_rt_frame_pop(void) */
+DEFUN lang_rt_frame_pop
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Lensure_tls
+    mrs x1, tpidr_el0
+    ldr x2, [x1, #TCB_FRAME_COUNT]
+    cbz x2, .Lframe_pop_done
+    sub x2, x2, #1
+    str x2, [x1, #TCB_FRAME_COUNT]
+.Lframe_pop_done:
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_frame_pop
+
+/* void lang_rt_frame_reset(void) */
+DEFUN lang_rt_frame_reset
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Lensure_tls
+    mrs x1, tpidr_el0
+    str xzr, [x1, #TCB_FRAME_COUNT]
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_frame_reset
+
+/* void lang_rt_backtrace_print(int fd) */
+DEFUN lang_rt_backtrace_print
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x19, x0             /* fd */
+    bl .Lensure_tls
+    mrs x20, tpidr_el0
+    ldr x21, [x20, #TCB_FRAME_COUNT]
+    cbz x21, .Lbt_done
+    add x20, x20, #TCB_FRAMES
+    mov x23, x21
+.Lbt_loop:
+    sub x23, x23, #1
+    add x24, x20, x23, lsl #3
+    ldr x22, [x24]          /* frame */
+    mov x0, x19
+    LOAD_ADDR x1, .Lbt_prefix
+    bl .Lwrite_cstr
+    ldr x1, [x22, #16]      /* module */
+    cbz x1, .Lbt_no_module
+    ldrb w2, [x1]
+    cbz w2, .Lbt_no_module
+    mov x0, x19
+    bl .Lwrite_cstr
+    mov x0, x19
+    LOAD_ADDR x1, .Lbt_modsep
+    bl .Lwrite_cstr
+.Lbt_no_module:
+    ldr x1, [x22]
+    cbnz x1, .Lbt_have_func
+    LOAD_ADDR x1, .Lnull_name
+.Lbt_have_func:
+    mov x0, x19
+    bl .Lwrite_cstr
+    mov x0, x19
+    LOAD_ADDR x1, .Lbt_open
+    bl .Lwrite_cstr
+    ldr x1, [x22, #8]       /* file */
+    cbnz x1, .Lbt_have_file
+    LOAD_ADDR x1, .Lnull_name
+.Lbt_have_file:
+    mov x0, x19
+    bl .Lwrite_cstr
+    mov x0, x19
+    LOAD_ADDR x1, .Lbt_colon
+    bl .Lwrite_cstr
+    mov x0, x19
+    ldr w1, [x22, #24]
+    bl .Lwrite_u64_fd
+    mov x0, x19
+    LOAD_ADDR x1, .Lbt_colon
+    bl .Lwrite_cstr
+    mov x0, x19
+    ldr w1, [x22, #28]
+    bl .Lwrite_u64_fd
+    mov x0, x19
+    LOAD_ADDR x1, .Lbt_close
+    bl .Lwrite_cstr
+    cbnz x23, .Lbt_loop
+.Lbt_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_backtrace_print
+
+/* ===================================================================== */
+/* Thread-local storage bootstrap (tpidr_el0 points at the TCB)          */
+/* ===================================================================== */
+
+/* Lazily point tpidr_el0 at the static main-thread TCB.  Preserves x0/x1. */
+.Lensure_tls:
+    LOAD_ADDR x2, lang_rt_tls_ready
+    ldr w3, [x2]
+    cbnz w3, .Lensure_tls_done
+    LOAD_ADDR x2, lang_rt_main_tcb
+    str x2, [x2, #TCB_SELF]
+    str xzr, [x2, #TCB_FRAME_COUNT]
+    msr tpidr_el0, x2
+    mov w3, #1
+    LOAD_ADDR x2, lang_rt_tls_ready
+    str w3, [x2]
+.Lensure_tls_done:
+    ret
+
+/* ===================================================================== */
+/* Time: monotonic clock, sleep, and cancellable/timed wait helpers       */
+/* ===================================================================== */
+
+/* .Lmonotonic_ns: CLOCK_MONOTONIC nanoseconds in x0 (>= 0) or -errno. */
+.Lmonotonic_ns:
+    sub sp, sp, #16
+    mov x0, #CLOCK_MONOTONIC
+    mov x1, sp
+    mov x8, #SYS_CLOCK_GETTIME
+    svc #0
+    tbnz x0, #63, .Lmono_done
+    ldr x1, [sp]
+    ldr x2, [sp, #8]
+    ldr x3, =1000000000
+    mul x1, x1, x3
+    add x0, x1, x2
+.Lmono_done:
+    add sp, sp, #16
+    ret
+
+/* int64_t lang_rt_monotonic_ns(void) */
+DEFUN lang_rt_monotonic_ns
+    b .Lmonotonic_ns
+ENDF lang_rt_monotonic_ns
+
+/* int64_t lang_rt_sleep_ns(uint64_t ns) */
+DEFUN lang_rt_sleep_ns
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    sub sp, sp, #16
+    mov x19, x0
+    cbz x19, .Lsleep_zero
+    ldr x1, =0x7fffffffffffffff
+    cmp x19, x1
+    b.hi .Lsleep_clamp
+    bl .Lmonotonic_ns
+    tbnz x0, #63, .Lsleep_ret
+    adds x1, x0, x19
+    b.vc .Lsleep_have_deadline
+.Lsleep_clamp:
+    ldr x1, =0x7fffffffffffffff
+.Lsleep_have_deadline:
+    mov x19, x1
+.Lsleep_loop:
+    ldr x1, =1000000000
+    udiv x2, x19, x1
+    msub x3, x2, x1, x19
+    str x2, [sp]
+    str x3, [sp, #8]
+    mov x0, #CLOCK_MONOTONIC
+    mov x1, #TIMER_ABSTIME
+    mov x2, sp
+    mov x3, #0
+    mov x8, #SYS_CLOCK_NANOSLEEP
+    svc #0
+    cbz x0, .Lsleep_zero
+    cmn x0, #ERR_EINTR
+    b.eq .Lsleep_loop
+    b .Lsleep_ret
+.Lsleep_zero:
+    mov x0, #0
+.Lsleep_ret:
+    add sp, sp, #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_sleep_ns
+
+/* .Ltimeout_deadline: x0 = timeout_ns (<0 infinite, 0 immediate, >0
+ * relative).  Returns absolute CLOCK_MONOTONIC deadline or negative errno. */
+.Ltimeout_deadline:
+    tbnz x0, #63, .Ltd_infinite
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    bl .Lmonotonic_ns
+    tbnz x0, #63, .Ltd_ret
+    adds x0, x0, x19
+    b.vc .Ltd_ret
+    ldr x0, =0x7fffffffffffffff
+.Ltd_ret:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Ltd_infinite:
+    ldr x0, =0x7fffffffffffffff
+    ret
+
+/* .Lcancelled_now: x0 = current thread/task cancellation flag (0/1). */
+.Lcancelled_now:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Lensure_tls
+    mrs x1, tpidr_el0
+    cbz x1, .Lcn_zero
+    ldr x2, [x1, #TCB_TASK_CUR]
+    cbz x2, .Lcn_self
+    ldr w0, [x2, #TCB_CANCEL]
+    b .Lcn_done
+.Lcn_self:
+    ldr w0, [x1, #TCB_CANCEL]
+    b .Lcn_done
+.Lcn_zero:
+    mov w0, #0
+.Lcn_done:
+    ldp x29, x30, [sp], #16
+    ret
+
+/* .Lwait_deadline: one bounded futex wait cycle.
+ * x0 = futex address, w1 = expected u32, x2 = absolute monotonic deadline
+ * (0x7fff... infinite), w3 = cancellable.  Returns 0 to retry predicate,
+ * -ECANCELED, -ETIMEDOUT, or another negative errno. */
+.Lwait_deadline:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    mov w20, w1
+    mov x21, x2
+    mov w22, w3
+    cbz w22, .Lwd_no_cancel
+    bl .Lcancelled_now
+    cbnz w0, .Lwd_cancel
+.Lwd_no_cancel:
+    ldr x0, =0x7fffffffffffffff
+    cmp x21, x0
+    b.eq .Lwd_infinite
+    bl .Lmonotonic_ns
+    tbnz x0, #63, .Lwd_done
+    cmp x0, x21
+    b.hs .Lwd_timedout
+    mov x2, x21
+    sub x2, x2, x0
+    cbz w22, .Lwd_wait
+    ldr x3, =WAIT_POLL_NS
+    cmp x2, x3
+    b.ls .Lwd_wait
+    mov x2, x3
+    b .Lwd_wait
+.Lwd_infinite:
+    cbz w22, .Lwd_inf_block
+    ldr x2, =WAIT_POLL_NS
+    b .Lwd_wait
+.Lwd_inf_block:
+    mov x2, #-1
+.Lwd_wait:
+    mov x0, x19
+    mov w1, w20
+    bl lang_rt_futex_wait
+    cmp x0, #0
+    b.ge .Lwd_retry
+    cmn x0, #ERR_EAGAIN
+    b.eq .Lwd_retry
+    cmn x0, #ERR_EINTR
+    b.eq .Lwd_retry
+    cmn x0, #ERR_ETIMEDOUT
+    b.eq .Lwd_retry
+    b .Lwd_done
+.Lwd_retry:
+    mov x0, #0
+    b .Lwd_done
+.Lwd_timedout:
+    mov x0, #-ERR_ETIMEDOUT
+    b .Lwd_done
+.Lwd_cancel:
+    mov x0, #-ERR_ECANCELED
+.Lwd_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* ===================================================================== */
+/* Atomics (8/16/32/64-bit; explicit ordering validation)                */
+/* AArch64 mapping: ld/st with acquire/release, ldaxr/stlxr RMW loops,   */
+/* dmb ish fences for SeqCst loads/stores.                               */
+/* ===================================================================== */
+
+.macro DEF_ATOMIC_LOAD name, width
+    .globl \name
+    .type \name, %function
+\name:
+    cmp w1, #4
+    b.hi 8f
+    cmp w1, #2
+    b.eq 8f
+    cmp w1, #3
+    b.eq 8f
+    cbz w1, 1f
+    .if \width == 8
+    ldarb w0, [x0]
+    .elseif \width == 16
+    ldarh w0, [x0]
+    .elseif \width == 32
+    ldar w0, [x0]
+    .else
+    ldar x0, [x0]
+    .endif
+    cmp w1, #4
+    b.ne 9f
+    dmb ish
+    b 9f
+1:
+    .if \width == 8
+    ldrb w0, [x0]
+    .elseif \width == 16
+    ldrh w0, [x0]
+    .elseif \width == 32
+    ldr w0, [x0]
+    .else
+    ldr x0, [x0]
+    .endif
+9:
+    ret
+8:
+    mov x0, #-ERR_EINVAL
+    ret
+    .size \name, .-\name
+.endm
+
+.macro DEF_ATOMIC_STORE name, width
+    .globl \name
+    .type \name, %function
+\name:
+    cmp w2, #4
+    b.hi 8f
+    cmp w2, #1
+    b.eq 8f
+    cmp w2, #3
+    b.eq 8f
+    cbz w2, 1f
+    cmp w2, #4
+    b.ne 2f
+    dmb ish
+2:
+    .if \width == 8
+    stlrb w1, [x0]
+    .elseif \width == 16
+    stlrh w1, [x0]
+    .elseif \width == 32
+    stlr w1, [x0]
+    .else
+    stlr x1, [x0]
+    .endif
+    cmp w2, #4
+    b.ne 9f
+    dmb ish
+    b 9f
+1:
+    .if \width == 8
+    strb w1, [x0]
+    .elseif \width == 16
+    strh w1, [x0]
+    .elseif \width == 32
+    str w1, [x0]
+    .else
+    str x1, [x0]
+    .endif
+9:
+    mov x0, #0
+    ret
+8:
+    mov x0, #-ERR_EINVAL
+    ret
+    .size \name, .-\name
+.endm
+
+.macro DEF_ATOMIC_CAS name, width
+    .globl \name
+    .type \name, %function
+\name:
+    cmp w3, #4
+    b.hi 8f
+    mov x4, x0
+    .if \width == 8
+    uxtb w5, w1
+    uxtb w6, w2
+1:
+    ldaxrb w7, [x4]
+    cmp w7, w5
+    b.ne 2f
+    stlxrb w8, w6, [x4]
+    cbnz w8, 1b
+2:
+    mov w0, w7
+    ret
+    .elseif \width == 16
+    uxth w5, w1
+    uxth w6, w2
+1:
+    ldaxrh w7, [x4]
+    cmp w7, w5
+    b.ne 2f
+    stlxrh w8, w6, [x4]
+    cbnz w8, 1b
+2:
+    mov w0, w7
+    ret
+    .elseif \width == 32
+    mov w5, w1
+    mov w6, w2
+1:
+    ldaxr w7, [x4]
+    cmp w7, w5
+    b.ne 2f
+    stlxr w8, w6, [x4]
+    cbnz w8, 1b
+2:
+    mov w0, w7
+    ret
+    .else
+    mov x5, x1
+    mov x6, x2
+1:
+    ldaxr x7, [x4]
+    cmp x7, x5
+    b.ne 2f
+    stlxr w8, x6, [x4]
+    cbnz w8, 1b
+2:
+    mov x0, x7
+    ret
+    .endif
+8:
+    mov x0, #-ERR_EINVAL
+    ret
+    .size \name, .-\name
+.endm
+
+/* kind: 0 add, 1 sub, 2 swap, 3 and, 4 or, 5 xor */
+.macro DEF_ATOMIC_RMW name, width, kind
+    .globl \name
+    .type \name, %function
+\name:
+    cmp w2, #4
+    b.hi 8f
+    mov x4, x0
+    .if \width == 8
+    uxtb w5, w1
+    .elseif \width == 16
+    uxth w5, w1
+    .elseif \width == 32
+    mov w5, w1
+    .else
+    mov x5, x1
+    .endif
+    .if \width == 8
+1:
+    ldaxrb w6, [x4]
+    .elseif \width == 16
+1:
+    ldaxrh w6, [x4]
+    .elseif \width == 32
+1:
+    ldaxr w6, [x4]
+    .else
+1:
+    ldaxr x6, [x4]
+    .endif
+    .if \kind == 0
+      .if \width == 64
+    add x7, x6, x5
+      .else
+    add w7, w6, w5
+      .endif
+    .elseif \kind == 1
+      .if \width == 64
+    sub x7, x6, x5
+      .else
+    sub w7, w6, w5
+      .endif
+    .elseif \kind == 2
+      .if \width == 64
+    mov x7, x5
+      .else
+    mov w7, w5
+      .endif
+    .elseif \kind == 3
+      .if \width == 64
+    and x7, x6, x5
+      .else
+    and w7, w6, w5
+      .endif
+    .elseif \kind == 4
+      .if \width == 64
+    orr x7, x6, x5
+      .else
+    orr w7, w6, w5
+      .endif
+    .else
+      .if \width == 64
+    eor x7, x6, x5
+      .else
+    eor w7, w6, w5
+      .endif
+    .endif
+    .if \width == 8
+    stlxrb w8, w7, [x4]
+    .elseif \width == 16
+    stlxrh w8, w7, [x4]
+    .elseif \width == 32
+    stlxr w8, w7, [x4]
+    .else
+    stlxr w8, x7, [x4]
+    .endif
+    cbnz w8, 1b
+    .if \width == 64
+    mov x0, x6
+    .else
+    mov w0, w6
+    .endif
+    ret
+8:
+    mov x0, #-ERR_EINVAL
+    ret
+    .size \name, .-\name
+.endm
+
+DEF_ATOMIC_LOAD lang_rt_atomic_load_i8, 8
+DEF_ATOMIC_LOAD lang_rt_atomic_load_i16, 16
+DEF_ATOMIC_LOAD lang_rt_atomic_load_i32, 32
+DEF_ATOMIC_LOAD lang_rt_atomic_load_i64, 64
+DEF_ATOMIC_STORE lang_rt_atomic_store_i8, 8
+DEF_ATOMIC_STORE lang_rt_atomic_store_i16, 16
+DEF_ATOMIC_STORE lang_rt_atomic_store_i32, 32
+DEF_ATOMIC_STORE lang_rt_atomic_store_i64, 64
+DEF_ATOMIC_CAS lang_rt_atomic_cas_i8, 8
+DEF_ATOMIC_CAS lang_rt_atomic_cas_i16, 16
+DEF_ATOMIC_CAS lang_rt_atomic_cas_i32, 32
+DEF_ATOMIC_CAS lang_rt_atomic_cas_i64, 64
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_add_i8, 8, 0
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_add_i16, 16, 0
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_add_i32, 32, 0
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_add_i64, 64, 0
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_sub_i8, 8, 1
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_sub_i16, 16, 1
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_sub_i32, 32, 1
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_sub_i64, 64, 1
+DEF_ATOMIC_RMW lang_rt_atomic_swap_i8, 8, 2
+DEF_ATOMIC_RMW lang_rt_atomic_swap_i16, 16, 2
+DEF_ATOMIC_RMW lang_rt_atomic_swap_i32, 32, 2
+DEF_ATOMIC_RMW lang_rt_atomic_swap_i64, 64, 2
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_and_i8, 8, 3
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_and_i16, 16, 3
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_and_i32, 32, 3
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_and_i64, 64, 3
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_or_i8, 8, 4
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_or_i16, 16, 4
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_or_i32, 32, 4
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_or_i64, 64, 4
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_xor_i8, 8, 5
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_xor_i16, 16, 5
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_xor_i32, 32, 5
+DEF_ATOMIC_RMW lang_rt_atomic_fetch_xor_i64, 64, 5
+
+/* ===================================================================== */
+/* Raw futex wrappers                                                    */
+/* ===================================================================== */
+
+/* int64_t lang_rt_futex_wait(void *addr, int32_t expected, int64_t timeout_ns) */
+DEFUN lang_rt_futex_wait
+    sub sp, sp, #16
+    mov x4, x0
+    mov w5, w1
+    mov x3, #0
+    tbnz x2, #63, .Lfw_ready
+    ldr x6, =1000000000
+    udiv x7, x2, x6
+    msub x9, x7, x6, x2
+    str x7, [sp]
+    str x9, [sp, #8]
+    mov x3, sp
+.Lfw_ready:
+    mov x0, x4
+    mov w1, #FUTEX_WAIT
+    mov w2, w5
+    mov x4, #0
+    mov x5, #0
+    mov x8, #SYS_FUTEX
+    svc #0
+    add sp, sp, #16
+    ret
+ENDF lang_rt_futex_wait
+
+/* int64_t lang_rt_futex_wake(void *addr, int32_t count) */
+DEFUN lang_rt_futex_wake
+    mov w2, w1
+    mov w1, #FUTEX_WAKE
+    mov x4, #0
+    mov x5, #0
+    mov x8, #SYS_FUTEX
+    svc #0
+    ret
+ENDF lang_rt_futex_wake
+
+/* Internal 32-bit CAS helper: x0=ptr, w1=expected, w2=desired -> w0=old */
+.Lcas32:
+    mov x3, x0
+    mov w4, w1
+.Lcas32_loop:
+    ldaxr w5, [x3]
+    cmp w5, w4
+    b.ne .Lcas32_done
+    stlxr w6, w2, [x3]
+    cbnz w6, .Lcas32_loop
+.Lcas32_done:
+    mov w0, w5
+    ret
+
+/* Internal 32-bit atomic exchange: x0=ptr, w1=val -> w0=old */
+.Lxchg32:
+    mov x3, x0
+.Lxchg32_loop:
+    ldaxr w4, [x3]
+    mov w5, w4
+    stlxr w6, w1, [x3]
+    cbnz w6, .Lxchg32_loop
+    mov w0, w4
+    ret
+
+/* ===================================================================== */
+/* Mutex handles: futex-backed lock word with waiter bit                 */
+/* ===================================================================== */
+
+/* int64_t lang_rt_mutex_create(void) */
+DEFUN lang_rt_mutex_create
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x0, #MUTEX_STRUCT_BYTES
+    bl lang_rt_alloc
+    cbz x0, .Lmc_nomem
+    mov x19, x0
+    mov x1, #1
+    str x1, [x19, #OBJ_REF]
+    str wzr, [x19, #MUTEX_WORD]
+    LOAD_ADDR x0, lang_rt_mutex_handles
+    mov x1, x19
+    bl .Lhandle_insert
+    cmn x0, #1
+    b.eq .Lmc_full
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lmc_full:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_mutex_obj
+    bl .Lobj_release
+    mov x0, #-ERR_EAGAIN
+    b .Lmc_ret
+.Lmc_nomem:
+    mov x0, #-ERR_ENOMEM
+.Lmc_ret:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_mutex_create
+
+/* int64_t lang_rt_mutex_lock(int64_t mutex) */
+DEFUN lang_rt_mutex_lock
+    mov x1, #-1
+    mov w2, #1
+    b .Lmutex_lock_core
+ENDF lang_rt_mutex_lock
+
+/* int64_t lang_rt_mutex_lock_timeout(int64_t mutex, int64_t timeout_ns) */
+DEFUN lang_rt_mutex_lock_timeout
+    mov w2, #1
+    b .Lmutex_lock_core
+ENDF lang_rt_mutex_lock_timeout
+
+/* Common mutex lock: x0=handle, x1=timeout_ns, w2=cancellable. */
+.Lmutex_lock_core:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov w21, w2
+    mov x22, x1
+    LOAD_ADDR x1, lang_rt_mutex_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lml_invalid
+    mov x19, x0
+    mov x0, x22
+    bl .Ltimeout_deadline
+    tbnz x0, #63, .Lml_badtime
+    mov x20, x0             /* deadline */
+    mov x22, #0             /* result */
+    add x0, x19, #MUTEX_WORD
+    mov w1, #0
+    mov w2, #1
+    bl .Lcas32
+    cbz w0, .Lml_release
+.Lml_contend:
+    tbnz w0, #31, .Lml_destroyed
+    cbz w0, .Lml_try_wait_acquire
+    mov w23, w0             /* expected */
+    orr w24, w23, #MUTEX_WAITER
+    add x0, x19, #MUTEX_WORD
+    mov w1, w23
+    mov w2, w24
+    bl .Lcas32
+    cmp w0, w23
+    b.ne .Lml_contend
+    add x0, x19, #MUTEX_WORD
+    mov w1, w24
+    mov x2, x20
+    mov w3, w21
+    bl .Lwait_deadline
+    cbnz x0, .Lml_wait_err
+    ldr w0, [x19, #MUTEX_WORD]
+    b .Lml_contend
+.Lml_try_wait_acquire:
+    add x0, x19, #MUTEX_WORD
+    mov w1, #0
+    mov w2, #3
+    bl .Lcas32
+    cbz w0, .Lml_release
+    b .Lml_contend
+.Lml_wait_err:
+    mov x22, x0
+    b .Lml_release
+.Lml_destroyed:
+    mov x22, #-ERR_EINVAL
+.Lml_release:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_mutex_obj
+    bl .Lobj_release
+    mov x0, x22
+    b .Lml_done
+.Lml_badtime:
+    mov x22, x0
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_mutex_obj
+    bl .Lobj_release
+    mov x0, x22
+    b .Lml_done
+.Lml_invalid:
+    mov x0, #-ERR_EINVAL
+.Lml_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* int64_t lang_rt_mutex_trylock(int64_t mutex) */
+DEFUN lang_rt_mutex_trylock
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, lang_rt_mutex_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lmt_invalid
+    mov x19, x0
+    add x0, x19, #MUTEX_WORD
+    mov w1, #0
+    mov w2, #1
+    bl .Lcas32
+    cbz w0, .Lmt_ok
+    tbnz w0, #31, .Lmt_destroyed
+    mov x20, #-ERR_EBUSY
+    b .Lmt_release
+.Lmt_ok:
+    mov x20, #0
+    b .Lmt_release
+.Lmt_destroyed:
+    mov x20, #-ERR_EINVAL
+.Lmt_release:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_mutex_obj
+    bl .Lobj_release
+    mov x0, x20
+    b .Lmt_done
+.Lmt_invalid:
+    mov x0, #-ERR_EINVAL
+.Lmt_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_mutex_trylock
+
+/* int64_t lang_rt_mutex_unlock(int64_t mutex) */
+DEFUN lang_rt_mutex_unlock
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    LOAD_ADDR x1, lang_rt_mutex_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lmu_invalid
+    mov x19, x0
+.Lmu_retry:
+    ldr w20, [x19, #MUTEX_WORD]
+    tbnz w20, #31, .Lmu_destroyed
+    add x0, x19, #MUTEX_WORD
+    mov w1, w20
+    mov w2, #0
+    bl .Lcas32
+    cmp w0, w20
+    b.ne .Lmu_retry
+    tst w20, #MUTEX_WAITER
+    b.eq .Lmu_ok
+    add x0, x19, #MUTEX_WORD
+    bl .Lfutex_wake_one
+.Lmu_ok:
+    mov x20, #0
+    b .Lmu_release
+.Lmu_destroyed:
+    mov x20, #-ERR_EINVAL
+.Lmu_release:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_mutex_obj
+    bl .Lobj_release
+    mov x0, x20
+    b .Lmu_done
+.Lmu_invalid:
+    mov x0, #-ERR_EINVAL
+.Lmu_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_mutex_unlock
+
+/* int64_t lang_rt_mutex_destroy(int64_t mutex) */
+DEFUN lang_rt_mutex_destroy
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0             /* handle */
+    LOAD_ADDR x1, lang_rt_mutex_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lmd_invalid
+    mov x20, x0             /* object */
+    add x0, x20, #MUTEX_WORD
+    mov w1, #0
+    mov w2, #MUTEX_DESTROYED
+    bl .Lcas32
+    cbz w0, .Lmd_claimed
+    mov w1, #MUTEX_DESTROYED
+    cmp w0, w1
+    b.eq .Lmd_already
+    mov x21, #-ERR_EBUSY
+    b .Lmd_release_op
+.Lmd_already:
+    mov x21, #-ERR_EINVAL
+    b .Lmd_release_op
+.Lmd_claimed:
+    mov x0, x19
+    LOAD_ADDR x1, lang_rt_mutex_handles
+    mov x2, x20
+    bl .Lhandle_unlink
+    cbnz x0, .Lmd_unlink_failed
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_mutex_obj
+    bl .Lobj_release
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_mutex_obj
+    bl .Lobj_release
+    mov x21, #0
+    b .Lmd_done
+.Lmd_unlink_failed:
+    mov x21, #-ERR_EINVAL
+.Lmd_release_op:
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_mutex_obj
+    bl .Lobj_release
+    b .Lmd_done
+.Lmd_invalid:
+    mov x21, #-ERR_EINVAL
+.Lmd_done:
+    mov x0, x21
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_mutex_destroy
+
+/* ===================================================================== */
+/* Bounded channels: ring of heap-owned messages + futex epoch waits     */
+/* ===================================================================== */
+
+/* int64_t lang_rt_chan_create(uint64_t capacity) */
+DEFUN lang_rt_chan_create
+    mov x1, #0
+    b .Lchan_create_common
+ENDF lang_rt_chan_create
+
+/* int64_t lang_rt_chan_create_typed(uint64_t capacity, uint64_t elem_size) */
+DEFUN lang_rt_chan_create_typed
+    cbz x1, .Lchan_typed_zero
+    b .Lchan_create_common
+.Lchan_typed_zero:
+    mov x0, #-ERR_EINVAL
+    ret
+ENDF lang_rt_chan_create_typed
+
+/* Common create: x0=capacity, x1=elem_size (0 = untyped). */
+.Lchan_create_common:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    cbz x19, .Lcc_inval
+    ldr x2, =0x7fffffff
+    cmp x19, x2
+    b.hi .Lcc_inval
+    cmp x20, x2
+    b.hi .Lcc_inval
+    mov x0, #CHAN_STRUCT_BYTES
+    bl lang_rt_alloc
+    cbz x0, .Lcc_nomem
+    mov x21, x0
+    mov x1, #1
+    str x1, [x21, #OBJ_REF]
+    str wzr, [x21, #CHAN_LOCK]
+    str wzr, [x21, #CHAN_STATE]
+    str wzr, [x21, #CHAN_EPOCH]
+    str xzr, [x21, #CHAN_COUNT]
+    str xzr, [x21, #CHAN_HEAD]
+    str xzr, [x21, #CHAN_TAIL]
+    str x19, [x21, #CHAN_CAP]
+    str xzr, [x21, #CHAN_SLOTS]
+    str x20, [x21, #CHAN_ELEM_SIZE]
+    mov x0, x19
+    lsl x0, x0, #4
+    bl lang_rt_alloc
+    cbz x0, .Lcc_slots_nomem
+    str x0, [x21, #CHAN_SLOTS]
+    LOAD_ADDR x0, lang_rt_chan_handles
+    mov x1, x21
+    bl .Lhandle_insert
+    cmn x0, #1
+    b.eq .Lcc_full
+    b .Lcc_done
+.Lcc_full:
+    mov x0, x21
+    LOAD_ADDR x1, .Lfree_chan_obj
+    bl .Lobj_release
+    mov x0, #-ERR_EAGAIN
+    b .Lcc_done
+.Lcc_slots_nomem:
+    mov x0, x21
+    LOAD_ADDR x1, .Lfree_chan_obj
+    bl .Lobj_release
+    mov x0, #-ERR_ENOMEM
+    b .Lcc_done
+.Lcc_nomem:
+    mov x0, #-ERR_ENOMEM
+    b .Lcc_done
+.Lcc_inval:
+    mov x0, #-ERR_EINVAL
+.Lcc_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* int64_t lang_rt_chan_elem_size(int64_t chan) */
+DEFUN lang_rt_chan_elem_size
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, lang_rt_chan_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lce_invalid
+    mov x19, x0
+    ldr x20, [x19, #CHAN_ELEM_SIZE]
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_chan_obj
+    bl .Lobj_release
+    mov x0, x20
+    b .Lce_done
+.Lce_invalid:
+    mov x0, #-ERR_EINVAL
+.Lce_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_chan_elem_size
+
+/* int64_t lang_rt_chan_send(int64_t chan, const void *value, uint64_t size) */
+DEFUN lang_rt_chan_send
+    mov x4, #-1
+    mov w3, #0
+    b .Lchan_send_impl
+ENDF lang_rt_chan_send
+
+/* int64_t lang_rt_chan_send_timeout(... size, timeout_ns) */
+DEFUN lang_rt_chan_send_timeout
+    mov x4, x3
+    mov w3, #0
+    b .Lchan_send_impl
+ENDF lang_rt_chan_send_timeout
+
+/* int64_t lang_rt_chan_try_send(int64_t chan, const void *value, uint64_t size) */
+DEFUN lang_rt_chan_try_send
+    mov x4, #-1
+    mov w3, #1
+    b .Lchan_send_impl
+ENDF lang_rt_chan_try_send
+
+/* Common send: x0=chan, x1=value, x2=size, w3=nonblock, x4=timeout_ns. */
+.Lchan_send_impl:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    stp x27, x28, [sp, #-16]!
+    mov x20, x1
+    mov x21, x2
+    mov w22, w3
+    mov x23, x4
+    LOAD_ADDR x1, lang_rt_chan_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lcs_inval
+    mov x19, x0
+    ldr x27, [x19, #CHAN_ELEM_SIZE]
+    cbz x27, .Lcs_ptrcheck
+    cmp x27, x21
+    b.ne .Lcs_badsize
+.Lcs_ptrcheck:
+    cbz x21, .Lcs_deadline
+    cbz x20, .Lcs_fault
+.Lcs_deadline:
+    mov x0, x23
+    bl .Ltimeout_deadline
+    tbnz x0, #63, .Lcs_badtime
+    mov x23, x0
+    mov x24, #0
+.Lcs_loop:
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #CHAN_STATE]
+    cbnz w0, .Lcs_closed
+    ldr x1, [x19, #CHAN_COUNT]
+    ldr x2, [x19, #CHAN_CAP]
+    cmp x1, x2
+    b.hs .Lcs_full
+    cbz x21, .Lcs_zero_msg
+    mov x0, x21
+    bl lang_rt_alloc
+    cbz x0, .Lcs_nomem
+    mov x25, x0
+    mov x0, x25
+    mov x1, x20
+    mov x2, x21
+    bl lang_rt_memcpy
+    b .Lcs_enqueue
+.Lcs_zero_msg:
+    mov x25, #0
+.Lcs_enqueue:
+    ldr x26, [x19, #CHAN_TAIL]
+    ldr x27, [x19, #CHAN_SLOTS]
+    add x27, x27, x26, lsl #4
+    str x25, [x27]
+    str x21, [x27, #8]
+    add x26, x26, #1
+    ldr x2, [x19, #CHAN_CAP]
+    cmp x26, x2
+    b.lo .Lcs_tail_ok
+    mov x26, #0
+.Lcs_tail_ok:
+    str x26, [x19, #CHAN_TAIL]
+    ldr x1, [x19, #CHAN_COUNT]
+    add x1, x1, #1
+    str x1, [x19, #CHAN_COUNT]
+    ldr w0, [x19, #CHAN_EPOCH]
+    add w0, w0, #1
+    str w0, [x19, #CHAN_EPOCH]
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
+    add x0, x19, #CHAN_EPOCH
+    bl .Lfutex_wake_all
+    mov x24, #0
+    b .Lcs_release
+.Lcs_full:
+    cbz w22, .Lcs_full_block
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
+    mov x24, #-ERR_EAGAIN
+    b .Lcs_release
+.Lcs_full_block:
+    ldr w25, [x19, #CHAN_EPOCH]
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
+    add x0, x19, #CHAN_EPOCH
+    mov w1, w25
+    mov x2, x23
+    mov w3, #1
+    bl .Lwait_deadline
+    cbz x0, .Lcs_loop
+    mov x24, x0
+    b .Lcs_release
+.Lcs_closed:
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
+    mov x24, #-ERR_EPIPE
+    b .Lcs_release
+.Lcs_nomem:
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
+    mov x24, #-ERR_ENOMEM
+    b .Lcs_release
+.Lcs_badsize:
+    mov x24, #-ERR_EINVAL
+    b .Lcs_release
+.Lcs_badtime:
+    mov x24, x0
+    b .Lcs_release
+.Lcs_fault:
+    mov x24, #-ERR_EFAULT
+.Lcs_release:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_chan_obj
+    bl .Lobj_release
+    mov x0, x24
+    b .Lcs_done
+.Lcs_inval:
+    mov x0, #-ERR_EINVAL
+.Lcs_done:
+    ldp x27, x28, [sp], #16
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* int64_t lang_rt_chan_recv(int64_t chan, void *out, uint64_t size) */
+DEFUN lang_rt_chan_recv
+    mov x4, #-1
+    mov w3, #0
+    b .Lchan_recv_impl
+ENDF lang_rt_chan_recv
+
+/* int64_t lang_rt_chan_recv_timeout(... size, timeout_ns) */
+DEFUN lang_rt_chan_recv_timeout
+    mov x4, x3
+    mov w3, #0
+    b .Lchan_recv_impl
+ENDF lang_rt_chan_recv_timeout
+
+/* int64_t lang_rt_chan_try_recv(int64_t chan, void *out, uint64_t size) */
+DEFUN lang_rt_chan_try_recv
+    mov x4, #-1
+    mov w3, #1
+    b .Lchan_recv_impl
+ENDF lang_rt_chan_try_recv
+
+/* Common recv: x0=chan, x1=out, x2=size, w3=nonblock, x4=timeout_ns. */
+.Lchan_recv_impl:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    stp x27, x28, [sp, #-16]!
+    mov x20, x1
+    mov x21, x2
+    mov w22, w3
+    mov x23, x4
+    LOAD_ADDR x1, lang_rt_chan_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lcr_inval
+    mov x19, x0
+    ldr x27, [x19, #CHAN_ELEM_SIZE]
+    cbz x27, .Lcr_ptrcheck
+    cmp x27, x21
+    b.ne .Lcr_badsize
+.Lcr_ptrcheck:
+    cbz x21, .Lcr_deadline
+    cbz x20, .Lcr_fault
+.Lcr_deadline:
+    mov x0, x23
+    bl .Ltimeout_deadline
+    tbnz x0, #63, .Lcr_badtime
+    mov x23, x0
+    mov x24, #0
+.Lcr_loop:
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_lock
+    ldr x1, [x19, #CHAN_COUNT]
+    cbz x1, .Lcr_empty
+    ldr x26, [x19, #CHAN_HEAD]
+    ldr x27, [x19, #CHAN_SLOTS]
+    add x27, x27, x26, lsl #4
+    ldr x25, [x27]
+    ldr x28, [x27, #8]
+    cmp x28, x21
+    b.ne .Lcr_mismatch
+    add x26, x26, #1
+    ldr x2, [x19, #CHAN_CAP]
+    cmp x26, x2
+    b.lo .Lcr_head_ok
+    mov x26, #0
+.Lcr_head_ok:
+    str x26, [x19, #CHAN_HEAD]
+    ldr x1, [x19, #CHAN_COUNT]
+    sub x1, x1, #1
+    str x1, [x19, #CHAN_COUNT]
+    ldr w0, [x19, #CHAN_EPOCH]
+    add w0, w0, #1
+    str w0, [x19, #CHAN_EPOCH]
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
+    add x0, x19, #CHAN_EPOCH
+    bl .Lfutex_wake_all
+    cbz x21, .Lcr_after_copy
+    mov x0, x20
+    mov x1, x25
+    mov x2, x21
+    bl lang_rt_memcpy
+.Lcr_after_copy:
+    cbz x25, .Lcr_ok
+    mov x0, x25
+    bl lang_rt_free
+.Lcr_ok:
+    mov x24, #0
+    b .Lcr_release
+.Lcr_empty:
+    ldr w0, [x19, #CHAN_STATE]
+    cbnz w0, .Lcr_closed_empty
+    cbnz w22, .Lcr_empty_nonblock
+    ldr w25, [x19, #CHAN_EPOCH]
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
+    add x0, x19, #CHAN_EPOCH
+    mov w1, w25
+    mov x2, x23
+    mov w3, #1
+    bl .Lwait_deadline
+    cbz x0, .Lcr_loop
+    mov x24, x0
+    b .Lcr_release
+.Lcr_empty_nonblock:
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
+    mov x24, #-ERR_EAGAIN
+    b .Lcr_release
+.Lcr_closed_empty:
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
+    mov x24, #-ERR_ENODATA
+    b .Lcr_release
+.Lcr_mismatch:
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
+    mov x24, #-ERR_EINVAL
+    b .Lcr_release
+.Lcr_badsize:
+    mov x24, #-ERR_EINVAL
+    b .Lcr_release
+.Lcr_badtime:
+    mov x24, x0
+    b .Lcr_release
+.Lcr_fault:
+    mov x24, #-ERR_EFAULT
+.Lcr_release:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_chan_obj
+    bl .Lobj_release
+    mov x0, x24
+    b .Lcr_done
+.Lcr_inval:
+    mov x0, #-ERR_EINVAL
+.Lcr_done:
+    ldp x27, x28, [sp], #16
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* int64_t lang_rt_chan_close(int64_t chan) */
+DEFUN lang_rt_chan_close
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, lang_rt_chan_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lch_invalid
+    mov x19, x0
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_lock
+    mov w1, #1
+    str w1, [x19, #CHAN_STATE]
+    ldr w1, [x19, #CHAN_EPOCH]
+    add w1, w1, #1
+    str w1, [x19, #CHAN_EPOCH]
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
+    add x0, x19, #CHAN_EPOCH
+    bl .Lfutex_wake_all
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_chan_obj
+    bl .Lobj_release
+    mov x20, #0
+    b .Lch_done
+.Lch_invalid:
+    mov x20, #-ERR_EINVAL
+.Lch_done:
+    mov x0, x20
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_chan_close
+
+/* int64_t lang_rt_chan_destroy(int64_t chan) */
+DEFUN lang_rt_chan_destroy
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x19, x0             /* handle */
+    LOAD_ADDR x1, lang_rt_chan_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lcd_inval
+    mov x20, x0             /* object */
+    add x0, x20, #CHAN_LOCK
+    bl .Lspin_lock
+    ldr w1, [x20, #CHAN_STATE]
+    cmp w1, #1
+    b.ne .Lcd_busy
+    ldr x22, [x20, #CHAN_COUNT]
+.Lcd_drain:
+    cbz x22, .Lcd_drained
+    ldr x23, [x20, #CHAN_HEAD]
+    ldr x24, [x20, #CHAN_SLOTS]
+    add x24, x24, x23, lsl #4
+    ldr x0, [x24]
+    add x23, x23, #1
+    ldr x1, [x20, #CHAN_CAP]
+    cmp x23, x1
+    b.lo .Lcd_head_ok
+    mov x23, #0
+.Lcd_head_ok:
+    str x23, [x20, #CHAN_HEAD]
+    ldr x1, [x20, #CHAN_COUNT]
+    sub x1, x1, #1
+    str x1, [x20, #CHAN_COUNT]
+    cbz x0, .Lcd_nofree
+    bl lang_rt_free
+.Lcd_nofree:
+    sub x22, x22, #1
+    b .Lcd_drain
+.Lcd_drained:
+    add x0, x20, #CHAN_LOCK
+    bl .Lspin_unlock
+    mov x0, x19
+    LOAD_ADDR x1, lang_rt_chan_handles
+    mov x2, x20
+    bl .Lhandle_unlink
+    cbnz x0, .Lcd_unlink_failed
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_chan_obj
+    bl .Lobj_release
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_chan_obj
+    bl .Lobj_release
+    mov x21, #0
+    b .Lcd_done
+.Lcd_busy:
+    add x0, x20, #CHAN_LOCK
+    bl .Lspin_unlock
+    mov x21, #-ERR_EBUSY
+    b .Lcd_release_op
+.Lcd_unlink_failed:
+    mov x21, #-ERR_EINVAL
+.Lcd_release_op:
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_chan_obj
+    bl .Lobj_release
+    b .Lcd_done
+.Lcd_inval:
+    mov x21, #-ERR_EINVAL
+.Lcd_done:
+    mov x0, x21
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_chan_destroy
+
+/* ===================================================================== */
+/* RwLock handles: reader/writer exclusion via spinlock + futex epoch     */
+/* ===================================================================== */
+
+/* int64_t lang_rt_rwlock_create(void) */
+DEFUN lang_rt_rwlock_create
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x0, #RW_STRUCT_BYTES
+    bl lang_rt_alloc
+    cbz x0, .Lrwc_nomem
+    mov x19, x0
+    mov x1, #1
+    str x1, [x19, #OBJ_REF]
+    str xzr, [x19, #8]
+    str xzr, [x19, #16]
+    str xzr, [x19, #24]
+    LOAD_ADDR x0, lang_rt_rwlock_handles
+    mov x1, x19
+    bl .Lhandle_insert
+    cmn x0, #1
+    b.eq .Lrwc_full
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lrwc_full:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_rwlock_obj
+    bl .Lobj_release
+    mov x0, #-ERR_EAGAIN
+    b .Lrwc_ret
+.Lrwc_nomem:
+    mov x0, #-ERR_ENOMEM
+.Lrwc_ret:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_rwlock_create
+
+/* int64_t lang_rt_rwlock_read_lock(int64_t rwlock) */
+DEFUN lang_rt_rwlock_read_lock
+    mov x1, #-1
+    b .Lrw_read_lock_core
+ENDF lang_rt_rwlock_read_lock
+
+/* int64_t lang_rt_rwlock_read_lock_timeout(int64_t rwlock, int64_t timeout_ns) */
+DEFUN lang_rt_rwlock_read_lock_timeout
+    b .Lrw_read_lock_core
+ENDF lang_rt_rwlock_read_lock_timeout
+
+/* Common read lock: x0=handle, x1=timeout_ns. */
+.Lrw_read_lock_core:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x22, x1
+    LOAD_ADDR x1, lang_rt_rwlock_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lrl_invalid
+    mov x19, x0
+    mov x0, x22
+    bl .Ltimeout_deadline
+    tbnz x0, #63, .Lrl_badtime
+    mov x20, x0
+    mov x21, #0
+.Lrl_loop:
+    add x0, x19, #RW_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #RW_STATE]
+    cmp w0, #RW_DESTROYED
+    b.eq .Lrl_destroyed
+    ldr w0, [x19, #RW_WRITER]
+    cbnz w0, .Lrl_wait
+    ldr w0, [x19, #RW_WAITERS]
+    cbnz w0, .Lrl_wait
+    ldr w0, [x19, #RW_READERS]
+    add w0, w0, #1
+    str w0, [x19, #RW_READERS]
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x21, #0
+    b .Lrl_release
+.Lrl_wait:
+    ldr w22, [x19, #RW_EPOCH]
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    add x0, x19, #RW_EPOCH
+    mov w1, w22
+    mov x2, x20
+    mov w3, #1
+    bl .Lwait_deadline
+    cbz x0, .Lrl_loop
+    mov x21, x0
+    b .Lrl_release
+.Lrl_destroyed:
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x21, #-ERR_EINVAL
+    b .Lrl_release
+.Lrl_badtime:
+    mov x21, x0
+.Lrl_release:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_rwlock_obj
+    bl .Lobj_release
+    mov x0, x21
+    b .Lrl_done
+.Lrl_invalid:
+    mov x0, #-ERR_EINVAL
+.Lrl_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* int64_t lang_rt_rwlock_read_trylock(int64_t rwlock) */
+DEFUN lang_rt_rwlock_read_trylock
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    LOAD_ADDR x1, lang_rt_rwlock_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lrrt_invalid
+    mov x19, x0
+    add x0, x19, #RW_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #RW_STATE]
+    cmp w0, #RW_DESTROYED
+    b.eq .Lrrt_destroyed
+    ldr w0, [x19, #RW_WRITER]
+    cbnz w0, .Lrrt_busy
+    ldr w0, [x19, #RW_WAITERS]
+    cbnz w0, .Lrrt_busy
+    ldr w0, [x19, #RW_READERS]
+    add w0, w0, #1
+    str w0, [x19, #RW_READERS]
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x20, #0
+    b .Lrrt_release
+.Lrrt_busy:
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x20, #-ERR_EBUSY
+    b .Lrrt_release
+.Lrrt_destroyed:
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x20, #-ERR_EINVAL
+.Lrrt_release:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_rwlock_obj
+    bl .Lobj_release
+    mov x0, x20
+    b .Lrrt_done
+.Lrrt_invalid:
+    mov x0, #-ERR_EINVAL
+.Lrrt_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_rwlock_read_trylock
+
+/* int64_t lang_rt_rwlock_read_unlock(int64_t rwlock) */
+DEFUN lang_rt_rwlock_read_unlock
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    LOAD_ADDR x1, lang_rt_rwlock_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lru_invalid
+    mov x19, x0
+    add x0, x19, #RW_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #RW_STATE]
+    cmp w0, #RW_DESTROYED
+    b.eq .Lru_inval_locked
+    ldr w0, [x19, #RW_READERS]
+    cbz w0, .Lru_inval_locked
+    sub w0, w0, #1
+    str w0, [x19, #RW_READERS]
+    mov x20, #0
+    cbnz w0, .Lru_unlock
+    ldr w1, [x19, #RW_WAITERS]
+    cbz w1, .Lru_unlock
+    ldr w0, [x19, #RW_EPOCH]
+    add w0, w0, #1
+    str w0, [x19, #RW_EPOCH]
+    mov x20, #1
+.Lru_unlock:
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    cbz x20, .Lru_ok
+    add x0, x19, #RW_EPOCH
+    bl .Lfutex_wake_all
+.Lru_ok:
+    mov x20, #0
+    b .Lru_release
+.Lru_inval_locked:
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x20, #-ERR_EINVAL
+.Lru_release:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_rwlock_obj
+    bl .Lobj_release
+    mov x0, x20
+    b .Lru_done
+.Lru_invalid:
+    mov x0, #-ERR_EINVAL
+.Lru_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_rwlock_read_unlock
+
+/* int64_t lang_rt_rwlock_write_lock(int64_t rwlock) */
+DEFUN lang_rt_rwlock_write_lock
+    mov x1, #-1
+    b .Lrw_write_lock_core
+ENDF lang_rt_rwlock_write_lock
+
+/* int64_t lang_rt_rwlock_write_lock_timeout(int64_t rwlock, int64_t timeout_ns) */
+DEFUN lang_rt_rwlock_write_lock_timeout
+    b .Lrw_write_lock_core
+ENDF lang_rt_rwlock_write_lock_timeout
+
+/* Common write lock: x0=handle, x1=timeout_ns. */
+.Lrw_write_lock_core:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x24, x1
+    LOAD_ADDR x1, lang_rt_rwlock_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lwl_invalid
+    mov x19, x0
+    mov x0, x24
+    bl .Ltimeout_deadline
+    tbnz x0, #63, .Lwl_badtime
+    mov x20, x0             /* deadline */
+    mov x21, #0             /* result */
+    mov x22, #0             /* counted in RW_WAITERS? */
+.Lwl_loop:
+    add x0, x19, #RW_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #RW_STATE]
+    cmp w0, #RW_DESTROYED
+    b.eq .Lwl_destroyed
+    ldr w0, [x19, #RW_WRITER]
+    cbnz w0, .Lwl_wait
+    ldr w0, [x19, #RW_READERS]
+    cbnz w0, .Lwl_wait
+    mov w0, #1
+    str w0, [x19, #RW_WRITER]
+    cbz x22, .Lwl_acquired
+    ldr w0, [x19, #RW_WAITERS]
+    sub w0, w0, #1
+    str w0, [x19, #RW_WAITERS]
+    mov x22, #0
+.Lwl_acquired:
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x21, #0
+    b .Lwl_release
+.Lwl_wait:
+    cbnz x22, .Lwl_counted
+    ldr w0, [x19, #RW_WAITERS]
+    add w0, w0, #1
+    str w0, [x19, #RW_WAITERS]
+    mov x22, #1
+.Lwl_counted:
+    ldr w23, [x19, #RW_EPOCH]
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    add x0, x19, #RW_EPOCH
+    mov w1, w23
+    mov x2, x20
+    mov w3, #1
+    bl .Lwait_deadline
+    cbz x0, .Lwl_loop
+    mov x21, x0
+    cbz x22, .Lwl_release
+    add x0, x19, #RW_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #RW_WAITERS]
+    sub w0, w0, #1
+    str w0, [x19, #RW_WAITERS]
+    ldr w0, [x19, #RW_EPOCH]
+    add w0, w0, #1
+    str w0, [x19, #RW_EPOCH]
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    add x0, x19, #RW_EPOCH
+    bl .Lfutex_wake_all
+    b .Lwl_release
+.Lwl_destroyed:
+    cbz x22, .Lwl_destroyed_uncounted
+    ldr w0, [x19, #RW_WAITERS]
+    sub w0, w0, #1
+    str w0, [x19, #RW_WAITERS]
+.Lwl_destroyed_uncounted:
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x21, #-ERR_EINVAL
+    b .Lwl_release
+.Lwl_badtime:
+    mov x21, x0
+.Lwl_release:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_rwlock_obj
+    bl .Lobj_release
+    mov x0, x21
+    b .Lwl_done
+.Lwl_invalid:
+    mov x0, #-ERR_EINVAL
+.Lwl_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* int64_t lang_rt_rwlock_write_trylock(int64_t rwlock) */
+DEFUN lang_rt_rwlock_write_trylock
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, lang_rt_rwlock_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lrwt_invalid
+    mov x19, x0
+    add x0, x19, #RW_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #RW_STATE]
+    cmp w0, #RW_DESTROYED
+    b.eq .Lrwt_destroyed
+    ldr w0, [x19, #RW_WRITER]
+    cbnz w0, .Lrwt_busy
+    ldr w0, [x19, #RW_READERS]
+    cbnz w0, .Lrwt_busy
+    ldr w0, [x19, #RW_WAITERS]
+    cbnz w0, .Lrwt_busy
+    mov w0, #1
+    str w0, [x19, #RW_WRITER]
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x20, #0
+    b .Lrwt_release
+.Lrwt_busy:
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x20, #-ERR_EBUSY
+    b .Lrwt_release
+.Lrwt_destroyed:
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x20, #-ERR_EINVAL
+.Lrwt_release:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_rwlock_obj
+    bl .Lobj_release
+    mov x0, x20
+    b .Lrwt_done
+.Lrwt_invalid:
+    mov x0, #-ERR_EINVAL
+.Lrwt_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_rwlock_write_trylock
+
+/* int64_t lang_rt_rwlock_write_unlock(int64_t rwlock) */
+DEFUN lang_rt_rwlock_write_unlock
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, lang_rt_rwlock_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lwu_invalid
+    mov x19, x0
+    add x0, x19, #RW_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #RW_STATE]
+    cmp w0, #RW_DESTROYED
+    b.eq .Lwu_inval_locked
+    ldr w0, [x19, #RW_WRITER]
+    cbz w0, .Lwu_inval_locked
+    str wzr, [x19, #RW_WRITER]
+    ldr w0, [x19, #RW_EPOCH]
+    add w0, w0, #1
+    str w0, [x19, #RW_EPOCH]
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    add x0, x19, #RW_EPOCH
+    bl .Lfutex_wake_all
+    mov x20, #0
+    b .Lwu_release
+.Lwu_inval_locked:
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x20, #-ERR_EINVAL
+.Lwu_release:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_rwlock_obj
+    bl .Lobj_release
+    mov x0, x20
+    b .Lwu_done
+.Lwu_invalid:
+    mov x0, #-ERR_EINVAL
+.Lwu_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_rwlock_write_unlock
+
+/* int64_t lang_rt_rwlock_destroy(int64_t rwlock) */
+DEFUN lang_rt_rwlock_destroy
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    LOAD_ADDR x1, lang_rt_rwlock_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lrwd_invalid
+    mov x20, x0
+    add x0, x20, #RW_LOCK
+    bl .Lspin_lock
+    ldr w0, [x20, #RW_STATE]
+    cmp w0, #RW_DESTROYED
+    b.eq .Lrwd_already
+    ldr w0, [x20, #RW_READERS]
+    cbnz w0, .Lrwd_busy
+    ldr w0, [x20, #RW_WRITER]
+    cbnz w0, .Lrwd_busy
+    ldr w0, [x20, #RW_WAITERS]
+    cbnz w0, .Lrwd_busy
+    mov w0, #RW_DESTROYED
+    str w0, [x20, #RW_STATE]
+    ldr w0, [x20, #RW_EPOCH]
+    add w0, w0, #1
+    str w0, [x20, #RW_EPOCH]
+    add x0, x20, #RW_LOCK
+    bl .Lspin_unlock
+    add x0, x20, #RW_EPOCH
+    bl .Lfutex_wake_all
+    mov x0, x19
+    LOAD_ADDR x1, lang_rt_rwlock_handles
+    mov x2, x20
+    bl .Lhandle_unlink
+    cbnz x0, .Lrwd_unlink_failed
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_rwlock_obj
+    bl .Lobj_release
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_rwlock_obj
+    bl .Lobj_release
+    mov x21, #0
+    b .Lrwd_done
+.Lrwd_busy:
+    add x0, x20, #RW_LOCK
+    bl .Lspin_unlock
+    mov x21, #-ERR_EBUSY
+    b .Lrwd_release_op
+.Lrwd_already:
+    add x0, x20, #RW_LOCK
+    bl .Lspin_unlock
+    mov x21, #-ERR_EINVAL
+    b .Lrwd_release_op
+.Lrwd_unlink_failed:
+    mov x21, #-ERR_EINVAL
+.Lrwd_release_op:
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_rwlock_obj
+    bl .Lobj_release
+    b .Lrwd_done
+.Lrwd_invalid:
+    mov x21, #-ERR_EINVAL
+.Lrwd_done:
+    mov x0, x21
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_rwlock_destroy
+
+/* ===================================================================== */
+/* Condvar handles: futex sequence epoch with mutex handoff              */
+/* ===================================================================== */
+
+/* int64_t lang_rt_cond_create(void) */
+DEFUN lang_rt_cond_create
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x0, #COND_STRUCT_BYTES
+    bl lang_rt_alloc
+    cbz x0, .Lcondc_nomem
+    mov x19, x0
+    mov x1, #1
+    str x1, [x19, #OBJ_REF]
+    str xzr, [x19, #8]
+    str xzr, [x19, #16]
+    LOAD_ADDR x0, lang_rt_cond_handles
+    mov x1, x19
+    bl .Lhandle_insert
+    cmn x0, #1
+    b.eq .Lcondc_full
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lcondc_full:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_cond_obj
+    bl .Lobj_release
+    mov x0, #-ERR_EAGAIN
+    b .Lcondc_ret
+.Lcondc_nomem:
+    mov x0, #-ERR_ENOMEM
+.Lcondc_ret:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_cond_create
+
+/* int64_t lang_rt_cond_signal(int64_t cond) */
+DEFUN lang_rt_cond_signal
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, lang_rt_cond_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lcsig_invalid
+    mov x19, x0
+    add x0, x19, #COND_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #COND_STATE]
+    cmp w0, #COND_DESTROYED
+    b.eq .Lcsig_destroyed
+    ldr w0, [x19, #COND_SEQ]
+    add w0, w0, #1
+    str w0, [x19, #COND_SEQ]
+    add x0, x19, #COND_LOCK
+    bl .Lspin_unlock
+    add x0, x19, #COND_SEQ
+    bl .Lfutex_wake_one
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_cond_obj
+    bl .Lobj_release
+    mov x20, #0
+    b .Lcsig_done
+.Lcsig_destroyed:
+    add x0, x19, #COND_LOCK
+    bl .Lspin_unlock
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_cond_obj
+    bl .Lobj_release
+    mov x20, #-ERR_EINVAL
+    b .Lcsig_done
+.Lcsig_invalid:
+    mov x20, #-ERR_EINVAL
+.Lcsig_done:
+    mov x0, x20
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_cond_signal
+
+/* int64_t lang_rt_cond_broadcast(int64_t cond) */
+DEFUN lang_rt_cond_broadcast
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, lang_rt_cond_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lcb_invalid
+    mov x19, x0
+    add x0, x19, #COND_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #COND_STATE]
+    cmp w0, #COND_DESTROYED
+    b.eq .Lcb_destroyed
+    ldr w0, [x19, #COND_SEQ]
+    add w0, w0, #1
+    str w0, [x19, #COND_SEQ]
+    add x0, x19, #COND_LOCK
+    bl .Lspin_unlock
+    add x0, x19, #COND_SEQ
+    bl .Lfutex_wake_all
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_cond_obj
+    bl .Lobj_release
+    mov x20, #0
+    b .Lcb_done
+.Lcb_destroyed:
+    add x0, x19, #COND_LOCK
+    bl .Lspin_unlock
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_cond_obj
+    bl .Lobj_release
+    mov x20, #-ERR_EINVAL
+    b .Lcb_done
+.Lcb_invalid:
+    mov x20, #-ERR_EINVAL
+.Lcb_done:
+    mov x0, x20
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_cond_broadcast
+
+/* int64_t lang_rt_cond_wait(int64_t cond, int64_t mutex) */
+DEFUN lang_rt_cond_wait
+    mov x2, #-1
+    b .Lcond_wait_core
+ENDF lang_rt_cond_wait
+
+/* int64_t lang_rt_cond_wait_timeout(int64_t cond, int64_t mutex, int64_t timeout_ns) */
+DEFUN lang_rt_cond_wait_timeout
+    b .Lcond_wait_core
+ENDF lang_rt_cond_wait_timeout
+
+/* Common condvar wait: x0=cond, x1=mutex, x2=timeout_ns. */
+.Lcond_wait_core:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x20, x1
+    mov x21, x2
+    LOAD_ADDR x1, lang_rt_cond_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lcw_invalid
+    mov x19, x0
+    mov x0, x21
+    bl .Ltimeout_deadline
+    tbnz x0, #63, .Lcw_badtime
+    mov x21, x0
+    add x0, x19, #COND_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #COND_STATE]
+    cmp w0, #COND_DESTROYED
+    b.eq .Lcw_destroyed_locked
+    ldr w22, [x19, #COND_SEQ]
+    ldr w0, [x19, #COND_WAITERS]
+    add w0, w0, #1
+    str w0, [x19, #COND_WAITERS]
+    add x0, x19, #COND_LOCK
+    bl .Lspin_unlock
+    mov x0, x20
+    bl lang_rt_mutex_unlock
+    cbnz x0, .Lcw_unlock_mutex_failed
+    mov x23, #0
+.Lcw_wait_loop:
+    add x0, x19, #COND_SEQ
+    mov w1, w22
+    mov x2, x21
+    mov w3, #1
+    bl .Lwait_deadline
+    tbnz x0, #63, .Lcw_wait_error
+    add x0, x19, #COND_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #COND_STATE]
+    cmp w0, #COND_DESTROYED
+    b.eq .Lcw_destroyed_waiting
+    ldr w1, [x19, #COND_SEQ]
+    cmp w1, w22
+    b.ne .Lcw_notified
+    add x0, x19, #COND_LOCK
+    bl .Lspin_unlock
+    b .Lcw_wait_loop
+.Lcw_notified:
+    ldr w0, [x19, #COND_WAITERS]
+    sub w0, w0, #1
+    str w0, [x19, #COND_WAITERS]
+    add x0, x19, #COND_LOCK
+    bl .Lspin_unlock
+    mov x0, x20
+    mov x1, #-1
+    mov w2, #0
+    bl .Lmutex_lock_core
+    mov x23, x0
+    b .Lcw_release
+.Lcw_wait_error:
+    mov x23, x0
+    add x0, x19, #COND_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #COND_WAITERS]
+    sub w0, w0, #1
+    str w0, [x19, #COND_WAITERS]
+    add x0, x19, #COND_LOCK
+    bl .Lspin_unlock
+    mov x0, x20
+    mov x1, #-1
+    mov w2, #0
+    bl .Lmutex_lock_core
+    cbz x0, .Lcw_release
+    mov x23, x0
+    b .Lcw_release
+.Lcw_unlock_mutex_failed:
+    mov x23, x0
+    add x0, x19, #COND_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #COND_WAITERS]
+    sub w0, w0, #1
+    str w0, [x19, #COND_WAITERS]
+    add x0, x19, #COND_LOCK
+    bl .Lspin_unlock
+    b .Lcw_release
+.Lcw_destroyed_locked:
+    add x0, x19, #COND_LOCK
+    bl .Lspin_unlock
+    mov x23, #-ERR_EINVAL
+    b .Lcw_release
+.Lcw_destroyed_waiting:
+    ldr w0, [x19, #COND_WAITERS]
+    sub w0, w0, #1
+    str w0, [x19, #COND_WAITERS]
+    add x0, x19, #COND_LOCK
+    bl .Lspin_unlock
+    mov x23, #-ERR_EINVAL
+    b .Lcw_release
+.Lcw_badtime:
+    mov x23, x0
+.Lcw_release:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_cond_obj
+    bl .Lobj_release
+    mov x0, x23
+    b .Lcw_done
+.Lcw_invalid:
+    mov x0, #-ERR_EINVAL
+.Lcw_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* int64_t lang_rt_cond_destroy(int64_t cond) */
+DEFUN lang_rt_cond_destroy
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    LOAD_ADDR x1, lang_rt_cond_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lcondd_invalid
+    mov x20, x0
+    add x0, x20, #COND_LOCK
+    bl .Lspin_lock
+    ldr w0, [x20, #COND_STATE]
+    cmp w0, #COND_DESTROYED
+    b.eq .Lcondd_already
+    ldr w0, [x20, #COND_WAITERS]
+    cbnz w0, .Lcondd_busy
+    mov w0, #COND_DESTROYED
+    str w0, [x20, #COND_STATE]
+    ldr w0, [x20, #COND_SEQ]
+    add w0, w0, #1
+    str w0, [x20, #COND_SEQ]
+    add x0, x20, #COND_LOCK
+    bl .Lspin_unlock
+    add x0, x20, #COND_SEQ
+    bl .Lfutex_wake_all
+    mov x0, x19
+    LOAD_ADDR x1, lang_rt_cond_handles
+    mov x2, x20
+    bl .Lhandle_unlink
+    cbnz x0, .Lcondd_unlink_failed
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_cond_obj
+    bl .Lobj_release
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_cond_obj
+    bl .Lobj_release
+    mov x21, #0
+    b .Lcondd_done
+.Lcondd_busy:
+    add x0, x20, #COND_LOCK
+    bl .Lspin_unlock
+    mov x21, #-ERR_EBUSY
+    b .Lcondd_release_op
+.Lcondd_already:
+    add x0, x20, #COND_LOCK
+    bl .Lspin_unlock
+    mov x21, #-ERR_EINVAL
+    b .Lcondd_release_op
+.Lcondd_unlink_failed:
+    mov x21, #-ERR_EINVAL
+.Lcondd_release_op:
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_cond_obj
+    bl .Lobj_release
+    b .Lcondd_done
+.Lcondd_invalid:
+    mov x21, #-ERR_EINVAL
+.Lcondd_done:
+    mov x0, x21
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_cond_destroy
+
+/* ===================================================================== */
+/* Once handles: atomic state transitions + futex completion wake        */
+/* ===================================================================== */
+
+/* int64_t lang_rt_once_create(void) */
+DEFUN lang_rt_once_create
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x0, #ONCE_STRUCT_BYTES
+    bl lang_rt_alloc
+    cbz x0, .Loncec_nomem
+    mov x19, x0
+    mov x1, #1
+    str x1, [x19, #OBJ_REF]
+    str wzr, [x19, #ONCE_STATE]
+    LOAD_ADDR x0, lang_rt_once_handles
+    mov x1, x19
+    bl .Lhandle_insert
+    cmn x0, #1
+    b.eq .Loncec_full
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Loncec_full:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_once_obj
+    bl .Lobj_release
+    mov x0, #-ERR_EAGAIN
+    b .Loncec_ret
+.Loncec_nomem:
+    mov x0, #-ERR_ENOMEM
+.Loncec_ret:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_once_create
+
+/* int64_t lang_rt_once_call(int64_t once, void (*init)(void *), void *arg) */
+DEFUN lang_rt_once_call
+    cbz x1, .Loc_bad_early
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x20, x1             /* init fn */
+    mov x21, x2             /* arg */
+    LOAD_ADDR x1, lang_rt_once_handles
+    bl .Lhandle_acquire
+    cbz x0, .Loc_invalid
+    mov x19, x0
+    mov x22, #0
+.Loc_retry:
+    ldr w23, [x19, #ONCE_STATE]
+    mov w1, #ONCE_DESTROYED
+    cmp w23, w1
+    b.eq .Loc_destroyed
+    cmp w23, #2
+    b.eq .Loc_already
+    cmp w23, #1
+    b.eq .Loc_wait
+    cbnz w23, .Loc_wait
+    add x0, x19, #ONCE_STATE
+    mov w1, #0
+    mov w2, #1
+    bl .Lcas32
+    cbnz w0, .Loc_retry
+    mov x0, x21
+    blr x20
+    add x0, x19, #ONCE_STATE
+    mov w1, #2
+    bl .Lxchg32
+    add x0, x19, #ONCE_STATE
+    bl .Lfutex_wake_all
+    mov x22, #0
+    b .Loc_release
+.Loc_wait:
+    add x0, x19, #ONCE_STATE
+    mov w1, w23
+    ldr x2, =0x7fffffffffffffff
+    mov w3, #1
+    bl .Lwait_deadline
+    tbnz x0, #63, .Loc_wait_error
+    b .Loc_retry
+.Loc_wait_error:
+    mov x22, x0
+    b .Loc_release
+.Loc_already:
+    mov x22, #0
+    b .Loc_release
+.Loc_destroyed:
+    mov x22, #-ERR_EINVAL
+.Loc_release:
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_once_obj
+    bl .Lobj_release
+    mov x0, x22
+    b .Loc_done
+.Loc_invalid:
+    mov x0, #-ERR_EINVAL
+.Loc_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Loc_bad_early:
+    mov x0, #-ERR_EINVAL
+    ret
+ENDF lang_rt_once_call
+
+/* int64_t lang_rt_once_destroy(int64_t once) */
+DEFUN lang_rt_once_destroy
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x19, x0
+    LOAD_ADDR x1, lang_rt_once_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lod_invalid
+    mov x20, x0
+.Lod_retry:
+    ldr w23, [x20, #ONCE_STATE]
+    mov w1, #ONCE_DESTROYED
+    cmp w23, w1
+    b.eq .Lod_already
+    cmp w23, #1
+    b.eq .Lod_busy
+    add x0, x20, #ONCE_STATE
+    mov w1, w23
+    mov w2, #ONCE_DESTROYED
+    bl .Lcas32
+    cmp w0, w23
+    b.ne .Lod_retry
+    add x0, x20, #ONCE_STATE
+    bl .Lfutex_wake_all
+    mov x0, x19
+    LOAD_ADDR x1, lang_rt_once_handles
+    mov x2, x20
+    bl .Lhandle_unlink
+    cbnz x0, .Lod_unlink_failed
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_once_obj
+    bl .Lobj_release
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_once_obj
+    bl .Lobj_release
+    mov x21, #0
+    b .Lod_done
+.Lod_busy:
+    mov x21, #-ERR_EBUSY
+    b .Lod_release_op
+.Lod_already:
+    mov x21, #-ERR_EINVAL
+    b .Lod_release_op
+.Lod_unlink_failed:
+    mov x21, #-ERR_EINVAL
+.Lod_release_op:
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_once_obj
+    bl .Lobj_release
+    b .Lod_done
+.Lod_invalid:
+    mov x21, #-ERR_EINVAL
+.Lod_done:
+    mov x0, x21
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_once_destroy
+
+/* ===================================================================== */
+/* OS threads: raw clone(2) with CLONE_THREAD + futex join               */
+/* ===================================================================== */
+
+/* Internal clone helper: x0 = child stack pointer, x1 = tcb pointer.
+ * Returns 0 in the child, child tid in the parent, or negative errno.
+ * Child stack must be 16-byte aligned and have the tcb stored at [sp]. */
+.Lclone_thread:
+    /* AArch64 raw clone: x0=flags, x1=stack, x2=parent_tidptr,
+     * x3=tls, x4=child_tidptr. */
+    mov x4, x1
+    add x4, x4, #TCB_TID
+    mov x3, x1
+    mov x2, #0
+    mov x1, x0
+    ldr x0, =CLONE_FLAGS
+    mov x8, #SYS_CLONE
+    svc #0
+    ret
+
+/* int64_t lang_rt_thread_spawn(void (*entry)(void *), void *arg) */
+DEFUN lang_rt_thread_spawn
+    LOAD_ADDR x2, lang_rt_thread_handles
+    mov w3, #0
+    b .Lspawn_common
+ENDF lang_rt_thread_spawn
+
+/* Common spawn helper: x0=entry, x1=arg, x2=handle table, w3=is_task. */
+.Lspawn_common:
+    cbz x0, .Lspawn_einval_early
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    stp x27, x28, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    mov w22, w3
+    bl .Lensure_tls
+    mov x0, #TCB_PAGE_BYTES
+    bl .Lmmap_zero
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Lspawn_tcb_fail
+    mov x23, x0
+    mov x1, #1
+    str x1, [x23, #OBJ_REF]
+    str x23, [x23, #TCB_SELF]
+    str x19, [x23, #TCB_ENTRY]
+    str x20, [x23, #TCB_ARG]
+    str w22, [x23, #TCB_IS_TASK]
+    str wzr, [x23, #TCB_STATE]
+    str wzr, [x23, #TCB_CANCEL]
+    str wzr, [x23, #TCB_TID]
+    str wzr, [x23, #TCB_EXIT_CANCEL]
+    str xzr, [x23, #TCB_FRAME_COUNT]
+    str xzr, [x23, #TCB_STACK_MAP]
+    str xzr, [x23, #TCB_STACK_MAP_SIZE]
+    ldr x0, =THREAD_STACK_TOTAL
+    bl .Lmmap_zero
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Lspawn_stack_fail
+    mov x24, x0
+    mov x0, x24
+    mov x1, #PAGE_BYTES
+    mov w2, #PROT_NONE
+    mov x8, #SYS_MPROTECT
+    svc #0
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Lspawn_mprotect_fail
+    str x24, [x23, #TCB_STACK_MAP]
+    ldr x1, =THREAD_STACK_TOTAL
+    str x1, [x23, #TCB_STACK_MAP_SIZE]
+    add x1, x24, #PAGE_BYTES
+    str x1, [x23, #TCB_STACK_BASE]
+    mov x1, #THREAD_STACK_BYTES
+    str x1, [x23, #TCB_STACK_SIZE]
+    add x25, x24, #THREAD_STACK_TOTAL
+    mov x1, #-16
+    and x25, x25, x1
+    sub x25, x25, #16
+    str x23, [x25]
+    mov x0, x21
+    mov x1, x23
+    bl .Lhandle_insert
+    cmn x0, #1
+    b.eq .Lspawn_full
+    mov x26, x0
+    mov x0, x25
+    mov x1, x23
+    bl .Lclone_thread
+    cbz x0, .Lspawn_child
+    tbnz x0, #63, .Lspawn_clone_fail
+    mov x0, x26
+    b .Lspawn_return
+.Lspawn_full:
+    mov x0, x23
+    LOAD_ADDR x1, .Lfree_tcb_obj
+    bl .Lobj_release
+    mov x0, #-ERR_EAGAIN
+    b .Lspawn_return
+.Lspawn_stack_fail:
+    mov x27, x0
+    mov x0, x23
+    mov x1, #TCB_PAGE_BYTES
+    bl .Lmunmap
+    mov x0, x27
+    b .Lspawn_return
+.Lspawn_mprotect_fail:
+    mov x27, x0
+    mov x0, x24
+    ldr x1, =THREAD_STACK_TOTAL
+    bl .Lmunmap
+    mov x0, x23
+    mov x1, #TCB_PAGE_BYTES
+    bl .Lmunmap
+    mov x0, x27
+    b .Lspawn_return
+.Lspawn_clone_fail:
+    mov x27, x0
+    mov x0, x26
+    mov x1, x21
+    mov x2, x23
+    bl .Lhandle_unlink
+    cbnz x0, .Lspawn_clone_nofree
+    mov x0, x23
+    LOAD_ADDR x1, .Lfree_tcb_obj
+    bl .Lobj_release
+.Lspawn_clone_nofree:
+    mov x0, x27
+    b .Lspawn_return
+.Lspawn_tcb_fail:
+    b .Lspawn_return
+.Lspawn_return:
+    ldp x27, x28, [sp], #16
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lspawn_einval_early:
+    mov x0, #-ERR_EINVAL
+    ret
+
+/* Thread child entry: kernel starts here on the new guarded stack with
+ * x0 = 0 and tpidr_el0 = tcb.  TCB pointer is stored at [sp]. */
+.Lspawn_child:
+    ldr x19, [sp]
+    add sp, sp, #16
+    mov x29, xzr
+    mov x8, #SYS_GETTID
+    svc #0
+    str w0, [x19, #TCB_TID]
+    ldr x20, [x19, #TCB_ENTRY]
+    ldr x0, [x19, #TCB_ARG]
+    blr x20
+    ldr w0, [x19, #TCB_CANCEL]
+    str w0, [x19, #TCB_EXIT_CANCEL]
+    add x0, x19, #TCB_STATE
+    mov w1, #1
+    bl .Lxchg32
+    add x0, x19, #TCB_STATE
+    bl .Lfutex_wake_all
+    mov x0, #0
+    mov x8, #SYS_EXIT
+    svc #0
+    b .
+
+/* Shared join helper: x0=handle, x1=table, w2=is_task, x3=timeout_ns. */
+.Ljoin_common:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    mov w21, w2
+    mov x22, x3
+    bl .Lhandle_acquire
+    cbz x0, .Lj_invalid
+    mov x23, x0
+    bl .Lensure_tls
+    mrs x1, tpidr_el0
+    ldr x2, [x1, #TCB_TASK_CUR]
+    cbnz x2, .Lj_self_have
+    mov x2, x1
+.Lj_self_have:
+    cmp x23, x2
+    b.eq .Lj_deadlk
+    mov x0, x22
+    bl .Ltimeout_deadline
+    tbnz x0, #63, .Lj_badtime
+    mov x22, x0
+.Lj_wait_state:
+    add x0, x23, #TCB_STATE
+    ldar w0, [x0]
+    cbnz w0, .Lj_wait_exit
+    add x0, x23, #TCB_STATE
+    mov w1, #0
+    mov x2, x22
+    mov w3, #1
+    bl .Lwait_deadline
+    tbnz x0, #63, .Lj_wait_error
+    b .Lj_wait_state
+.Lj_wait_exit:
+    add x0, x23, #TCB_TID
+    ldar w1, [x0]
+    cbz w1, .Lj_exited
+    add x0, x23, #TCB_TID
+    mov x2, x22
+    mov w3, #1
+    bl .Lwait_deadline
+    tbnz x0, #63, .Lj_wait_error
+    b .Lj_wait_exit
+.Lj_wait_error:
+    mov x24, x0
+    mov x0, x23
+    LOAD_ADDR x1, .Lfree_tcb_obj
+    bl .Lobj_release
+    mov x0, x24
+    b .Lj_done
+.Lj_badtime:
+    mov x24, x0
+    mov x0, x23
+    LOAD_ADDR x1, .Lfree_tcb_obj
+    bl .Lobj_release
+    mov x0, x24
+    b .Lj_done
+.Lj_exited:
+    ldr w24, [x23, #TCB_EXIT_CANCEL]
+    mov x0, x19
+    mov x1, x20
+    mov x2, x23
+    bl .Lhandle_unlink
+    cbnz x0, .Lj_raced
+    mov x0, x23
+    LOAD_ADDR x1, .Lfree_tcb_obj
+    bl .Lobj_release
+    mov x0, x23
+    LOAD_ADDR x1, .Lfree_tcb_obj
+    bl .Lobj_release
+    mov x0, #0
+    cbz w21, .Lj_done
+    cbz w24, .Lj_done
+    mov x0, #-ERR_ECANCELED
+    b .Lj_done
+.Lj_raced:
+    mov x0, x23
+    LOAD_ADDR x1, .Lfree_tcb_obj
+    bl .Lobj_release
+    mov x0, #-ERR_EINVAL
+    b .Lj_done
+.Lj_invalid:
+    mov x0, #-ERR_EINVAL
+    b .Lj_done
+.Lj_deadlk:
+    mov x0, x23
+    LOAD_ADDR x1, .Lfree_tcb_obj
+    bl .Lobj_release
+    mov x0, #-ERR_EDEADLK
+.Lj_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* int64_t lang_rt_thread_join(int64_t handle) */
+DEFUN lang_rt_thread_join
+    LOAD_ADDR x1, lang_rt_thread_handles
+    mov w2, #0
+    mov x3, #-1
+    b .Ljoin_common
+ENDF lang_rt_thread_join
+
+/* int64_t lang_rt_thread_join_timeout(int64_t handle, int64_t timeout_ns) */
+DEFUN lang_rt_thread_join_timeout
+    mov x3, x1
+    LOAD_ADDR x1, lang_rt_thread_handles
+    mov w2, #0
+    b .Ljoin_common
+ENDF lang_rt_thread_join_timeout
+
+/* int64_t lang_rt_task_join(int64_t handle) */
+DEFUN lang_rt_task_join
+    LOAD_ADDR x1, lang_rt_task_handles
+    mov w2, #1
+    mov x3, #-1
+    b .Ljoin_common
+ENDF lang_rt_task_join
+
+/* int64_t lang_rt_task_join_timeout(int64_t handle, int64_t timeout_ns) */
+DEFUN lang_rt_task_join_timeout
+    mov x3, x1
+    LOAD_ADDR x1, lang_rt_task_handles
+    mov w2, #1
+    b .Ljoin_common
+ENDF lang_rt_task_join_timeout
+
+DEFUN lang_rt_thread_yield
+    mov x8, #SYS_SCHED_YIELD
+    svc #0
+    ret
+ENDF lang_rt_thread_yield
+
+DEFUN lang_rt_task_yield
+    mov x8, #SYS_SCHED_YIELD
+    svc #0
+    ret
+ENDF lang_rt_task_yield
+
+/* Common cancel helper: x0=handle, x1=table. */
+.Lcancel_common:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    bl .Lhandle_acquire
+    cbz x0, .Lcancel_invalid
+    mov x19, x0
+    add x0, x19, #TCB_CANCEL
+    mov w1, #1
+    bl .Lxchg32
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_tcb_obj
+    bl .Lobj_release
+    mov x0, #0
+    b .Lcancel_done
+.Lcancel_invalid:
+    mov x0, #-ERR_EINVAL
+.Lcancel_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+DEFUN lang_rt_thread_cancel
+    LOAD_ADDR x1, lang_rt_thread_handles
+    b .Lcancel_common
+ENDF lang_rt_thread_cancel
+
+DEFUN lang_rt_task_cancel
+    LOAD_ADDR x1, lang_rt_task_handles
+    b .Lcancel_common
+ENDF lang_rt_task_cancel
+
+DEFUN lang_rt_thread_cancelled
+    b .Lcancelled_now
+ENDF lang_rt_thread_cancelled
+
+DEFUN lang_rt_task_cancelled
+    b .Lcancelled_now
+ENDF lang_rt_task_cancelled
+
+/* ===================================================================== */
+/* ABI v5 bounded M:N task scheduler, task pools, timers                 */
+/* ===================================================================== */
+
+/* ---- Task stack pool (guarded 512 KiB stacks, bounded cache) -------- */
+
+/* x0 = usable stack base -> maps back to guard base = x0 - PAGE_BYTES */
+.Ltask_stack_release:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    LOAD_ADDR x0, lang_rt_sched_stack_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_stack_cached
+    ldr x2, [x1]
+    cmp x2, #TASK_STACK_POOL_MAX
+    b.hs .Ltsr_full
+    LOAD_ADDR x1, lang_rt_sched_stack_head
+    ldr x2, [x1]
+    str x2, [x19]
+    str x19, [x1]
+    LOAD_ADDR x1, lang_rt_sched_stack_cached
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    LOAD_ADDR x0, lang_rt_sched_stack_lock
+    bl .Lspin_unlock
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Ltsr_full:
+    LOAD_ADDR x0, lang_rt_sched_stack_lock
+    bl .Lspin_unlock
+    sub x0, x19, #PAGE_BYTES
+    ldr x1, =THREAD_STACK_TOTAL
+    bl .Lmunmap
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Returns x0 = usable stack base or negative errno. */
+.Ltask_stack_acquire:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x0, lang_rt_sched_stack_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_stack_head
+    ldr x19, [x1]
+    cbz x19, .Ltsa_empty
+    ldr x2, [x19]
+    str x2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_stack_cached
+    ldr x2, [x1]
+    sub x2, x2, #1
+    str x2, [x1]
+    LOAD_ADDR x0, lang_rt_sched_stack_lock
+    bl .Lspin_unlock
+    mov x0, x19
+    b .Ltsa_done
+.Ltsa_empty:
+    LOAD_ADDR x0, lang_rt_sched_stack_lock
+    bl .Lspin_unlock
+    ldr x0, =THREAD_STACK_TOTAL
+    bl .Lmmap_zero
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Ltsa_done
+    mov x19, x0
+    mov x0, x19
+    mov x1, #PAGE_BYTES
+    mov w2, #PROT_NONE
+    mov x8, #SYS_MPROTECT
+    svc #0
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Ltsa_mprot_fail
+    LOAD_ADDR x0, lang_rt_sched_stack_created
+    bl .Lref_inc
+    add x0, x19, #PAGE_BYTES
+    b .Ltsa_done
+.Ltsa_mprot_fail:
+    mov x20, x0
+    mov x0, x19
+    ldr x1, =THREAD_STACK_TOTAL
+    bl .Lmunmap
+    mov x0, x20
+.Ltsa_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Unmap every cached task stack (caller ensures no task is running). */
+.Ltask_stack_pool_drain:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x0, lang_rt_sched_stack_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_stack_head
+    ldr x19, [x1]
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_stack_cached
+    str xzr, [x1]
+    LOAD_ADDR x0, lang_rt_sched_stack_lock
+    bl .Lspin_unlock
+.Ltspd_loop:
+    cbz x19, .Ltspd_done
+    ldr x20, [x19]
+    sub x0, x19, #PAGE_BYTES
+    ldr x1, =THREAD_STACK_TOTAL
+    bl .Lmunmap
+    mov x19, x20
+    b .Ltspd_loop
+.Ltspd_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* ---- Task TCB pool (bounded cache of 128-byte TCBs) ------------------ */
+
+.Ltask_tcb_pool_release:
+    LOAD_ADDR x1, lang_rt_sched_started
+    ldr w2, [x1]
+    cbz w2, .Lttpr_free_direct
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    LOAD_ADDR x0, lang_rt_sched_tcb_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_started
+    ldr w2, [x1]
+    cbz w2, .Lttpr_full
+    LOAD_ADDR x1, lang_rt_sched_tcb_cached
+    ldr x2, [x1]
+    cmp x2, #TASK_TCB_POOL_MAX
+    b.hs .Lttpr_full
+    LOAD_ADDR x1, lang_rt_sched_tcb_head
+    ldr x2, [x1]
+    str x2, [x19, #TCB_NEXT]
+    str x19, [x1]
+    LOAD_ADDR x1, lang_rt_sched_tcb_cached
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    LOAD_ADDR x0, lang_rt_sched_tcb_lock
+    bl .Lspin_unlock
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lttpr_full:
+    LOAD_ADDR x0, lang_rt_sched_tcb_lock
+    bl .Lspin_unlock
+    mov x0, x19
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    b lang_rt_free
+.Lttpr_free_direct:
+    b lang_rt_free
+
+.Ltask_tcb_acquire:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x0, lang_rt_sched_tcb_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_tcb_head
+    ldr x19, [x1]
+    cbz x19, .Ltta_alloc
+    ldr x2, [x19, #TCB_NEXT]
+    str x2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_tcb_cached
+    ldr x2, [x1]
+    sub x2, x2, #1
+    str x2, [x1]
+    LOAD_ADDR x0, lang_rt_sched_tcb_lock
+    bl .Lspin_unlock
+    mov x0, x19
+    b .Ltta_done
+.Ltta_alloc:
+    LOAD_ADDR x0, lang_rt_sched_tcb_lock
+    bl .Lspin_unlock
+    mov x0, #TCB_TASK_STRUCT_BYTES
+    bl lang_rt_alloc
+.Ltta_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+.Ltask_tcb_pool_drain:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x0, lang_rt_sched_tcb_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_tcb_head
+    ldr x19, [x1]
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_tcb_cached
+    str xzr, [x1]
+    LOAD_ADDR x0, lang_rt_sched_tcb_lock
+    bl .Lspin_unlock
+.Lttpd_loop:
+    cbz x19, .Lttpd_done
+    ldr x20, [x19, #TCB_NEXT]
+    mov x0, x19
+    bl lang_rt_free
+    mov x19, x20
+    b .Lttpd_loop
+.Lttpd_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* ---- Worker creation and loop --------------------------------------- */
+
+/* Called with scheduler lock held. x0 = worker index.
+ * Returns x0 = 0 on success or negative errno. */
+.Lworker_create:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x19, x0
+    mov x0, #TCB_PAGE_BYTES
+    bl .Lmmap_zero
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Lwc_done
+    mov x20, x0
+    ldr x0, =THREAD_STACK_TOTAL
+    bl .Lmmap_zero
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Lwc_stack_fail
+    mov x21, x0
+    mov x0, x21
+    mov x1, #PAGE_BYTES
+    mov w2, #PROT_NONE
+    mov x8, #SYS_MPROTECT
+    svc #0
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Lwc_mprot_fail
+    mov x1, #1
+    str x1, [x20, #OBJ_REF]
+    str x20, [x20, #TCB_SELF]
+    str xzr, [x20, #TCB_ENTRY]
+    str xzr, [x20, #TCB_ARG]
+    str x21, [x20, #TCB_STACK_MAP]
+    ldr x1, =THREAD_STACK_TOTAL
+    str x1, [x20, #TCB_STACK_MAP_SIZE]
+    add x1, x21, #PAGE_BYTES
+    str x1, [x20, #TCB_STACK_BASE]
+    mov x1, #THREAD_STACK_BYTES
+    str x1, [x20, #TCB_STACK_SIZE]
+    str wzr, [x20, #TCB_STATE]
+    str wzr, [x20, #TCB_CANCEL]
+    str wzr, [x20, #TCB_TID]
+    str wzr, [x20, #TCB_EXIT_CANCEL]
+    str wzr, [x20, #TCB_IS_TASK]
+    mov w1, #1
+    str w1, [x20, #TCB_IS_WORKER]
+    str xzr, [x20, #TCB_FRAME_COUNT]
+    str xzr, [x20, #TCB_TASK_CUR]
+    str xzr, [x20, #TCB_NEXT]
+    str xzr, [x20, #TCB_DEADLINE]
+    str xzr, [x20, #TCB_DELAY_NEXT]
+    add x23, x21, #THREAD_STACK_TOTAL
+    mov x1, #-16
+    and x23, x23, x1
+    sub x23, x23, #16
+    str x20, [x23]
+    bl .Lensure_tls
+    mov x0, x23
+    mov x1, x20
+    bl .Lclone_thread
+    cbz x0, .Lworker_child
+    tbnz x0, #63, .Lwc_clone_fail
+    LOAD_ADDR x1, lang_rt_sched_worker_tcbs
+    str x20, [x1, x19, lsl #3]
+    LOAD_ADDR x1, lang_rt_sched_live_workers
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    mov x0, #0
+    b .Lwc_done
+.Lwc_clone_fail:
+    mov x22, x0
+    mov x0, x21
+    ldr x1, =THREAD_STACK_TOTAL
+    bl .Lmunmap
+    b .Lwc_free_tcb
+.Lwc_mprot_fail:
+    mov x22, x0
+    mov x0, x21
+    ldr x1, =THREAD_STACK_TOTAL
+    bl .Lmunmap
+    b .Lwc_free_tcb
+.Lwc_stack_fail:
+    mov x22, x0
+.Lwc_free_tcb:
+    mov x0, x20
+    mov x1, #TCB_PAGE_BYTES
+    bl .Lmunmap
+    mov x0, x22
+.Lwc_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Worker child entry: tcb pointer stored at [sp]. */
+.Lworker_child:
+    ldr x19, [sp]
+    add sp, sp, #16
+    mov x29, xzr
+    mov x8, #SYS_GETTID
+    svc #0
+    str w0, [x19, #TCB_TID]
+    mov x0, x19
+    bl .Lworker_loop
+    add x0, x19, #TCB_STATE
+    mov w1, #1
+    bl .Lxchg32
+    add x0, x19, #TCB_STATE
+    bl .Lfutex_wake_all
+    mov x0, #0
+    mov x8, #SYS_EXIT
+    svc #0
+    b .
+
+/* Worker body: x0 = worker tcb.  Returns when shutdown is requested. */
+.Lworker_loop:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    mov x19, x0
+.Lwl_retry:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_shutdown
+    ldr w2, [x1]
+    cbnz w2, .Lwl_exit_locked
+    LOAD_ADDR x1, lang_rt_sched_queue_head
+    ldr x20, [x1]
+    cbz x20, .Lwl_check_delay
+    ldr x2, [x20, #TCB_NEXT]
+    str x2, [x1]
+    cbnz x2, .Lwl_qpoped
+    LOAD_ADDR x3, lang_rt_sched_queue_tail
+    str xzr, [x3]
+.Lwl_qpoped:
+    LOAD_ADDR x1, lang_rt_sched_queue_depth
+    ldr x2, [x1]
+    sub x2, x2, #1
+    str x2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_active
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    str xzr, [x20, #TCB_NEXT]
+    b .Lwl_run_task
+.Lwl_check_delay:
+    LOAD_ADDR x1, lang_rt_sched_delay_head
+    ldr x2, [x1]
+    cbz x2, .Lwl_check_timers
+    bl .Lmonotonic_ns
+    mov x21, x0
+    LOAD_ADDR x1, lang_rt_sched_delay_head
+    ldr x20, [x1]
+    cbz x20, .Lwl_check_timers
+    ldr x2, [x20, #TCB_DEADLINE]
+    cmp x21, x2
+    b.lo .Lwl_check_timers
+    ldr x2, [x20, #TCB_DELAY_NEXT]
+    str x2, [x1]
+    cbnz x2, .Lwl_dpoped
+    LOAD_ADDR x3, lang_rt_sched_delay_tail
+    str xzr, [x3]
+.Lwl_dpoped:
+    LOAD_ADDR x1, lang_rt_sched_delay_depth
+    ldr x2, [x1]
+    sub x2, x2, #1
+    str x2, [x1]
+    str xzr, [x20, #TCB_DELAY_NEXT]
+    LOAD_ADDR x1, lang_rt_sched_active
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    b .Lwl_run_task
+.Lwl_run_task:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, x19
+    mov x1, x20
+    bl .Lworker_run_task
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_active
+    ldr x2, [x1]
+    sub x2, x2, #1
+    str x2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_tasks_completed
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    add x0, x20, #TCB_STATE
+    mov w1, #1
+    bl .Lxchg32
+    add x0, x20, #TCB_STATE
+    bl .Lfutex_wake_all
+    mov x25, #0
+    LOAD_ADDR x1, lang_rt_sched_queue_depth
+    ldr x2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_delay_depth
+    ldr x3, [x1]
+    orr x2, x2, x3
+    LOAD_ADDR x1, lang_rt_sched_active
+    ldr x3, [x1]
+    orr x2, x2, x3
+    cbnz x2, .Lwl_complete_unlock
+    LOAD_ADDR x1, lang_rt_sched_idle
+    ldr w2, [x1]
+    add w2, w2, #1
+    str w2, [x1]
+    mov x25, #1
+.Lwl_complete_unlock:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    cbz x25, .Lwl_release_run_ref
+    LOAD_ADDR x0, lang_rt_sched_idle
+    bl .Lfutex_wake_all
+.Lwl_release_run_ref:
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_tcb_obj
+    bl .Lobj_release
+    b .Lwl_retry
+.Lwl_check_timers:
+    LOAD_ADDR x1, lang_rt_sched_timer_head
+    ldr x2, [x1]
+    cbnz x2, .Lwl_timers_exist
+    LOAD_ADDR x1, lang_rt_sched_delay_head
+    ldr x2, [x1]
+    cbz x2, .Lwl_wait_none
+    bl .Lmonotonic_ns
+    mov x21, x0
+    LOAD_ADDR x1, lang_rt_sched_delay_head
+    ldr x2, [x1]
+    ldr x23, [x2, #TCB_DEADLINE]
+    cmp x23, x21
+    b.ls .Lwl_wait_retry_now
+    sub x23, x23, x21
+    b .Lwl_wait_common
+.Lwl_timers_exist:
+    bl .Lmonotonic_ns
+    mov x21, x0
+    LOAD_ADDR x1, lang_rt_sched_timer_head
+    ldr x20, [x1]
+    mov x22, #0
+    ldr x23, =0x7fffffffffffffff
+.Lwl_timer_scan:
+    cbz x20, .Lwl_timer_scan_done
+    ldr x24, [x20, #TIMER_DEADLINE]
+    cmp x24, x23
+    b.hs .Lwl_timer_next
+    mov x23, x24
+    cmp x21, x24
+    b.lo .Lwl_timer_next
+    mov x22, x20
+.Lwl_timer_next:
+    ldr x20, [x20, #TIMER_NEXT]
+    b .Lwl_timer_scan
+.Lwl_timer_scan_done:
+    cbz x22, .Lwl_have_deadline
+    mov x20, x22
+    mov x0, x20
+    bl .Ltimers_unlink_locked
+    LOAD_ADDR x1, lang_rt_sched_timer_armed
+    ldr x2, [x1]
+    sub x2, x2, #1
+    str x2, [x1]
+    mov w2, #TIMER_RUNNING
+    str w2, [x20, #TIMER_STATE]
+    mov x0, x20
+    bl .Lref_inc
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, x20
+    bl .Lworker_run_timer
+    b .Lwl_retry
+.Lwl_have_deadline:
+    LOAD_ADDR x1, lang_rt_sched_delay_head
+    ldr x2, [x1]
+    cbz x2, .Lwl_min_delay_done
+    ldr x24, [x2, #TCB_DEADLINE]
+    cmp x24, x23
+    b.hs .Lwl_min_delay_done
+    mov x23, x24
+.Lwl_min_delay_done:
+    ldr x24, =0x7fffffffffffffff
+    cmp x23, x24
+    b.eq .Lwl_wait_timeout_inf
+    cmp x23, x21
+    b.ls .Lwl_wait_retry_now
+    sub x23, x23, x21
+    b .Lwl_wait_common
+.Lwl_wait_retry_now:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    b .Lwl_retry
+.Lwl_wait_timeout_inf:
+    mov x23, #-1
+.Lwl_wait_common:
+    LOAD_ADDR x1, lang_rt_sched_wake
+    ldr w24, [x1]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    LOAD_ADDR x0, lang_rt_sched_wake
+    mov w1, w24
+    mov x2, x23
+    bl lang_rt_futex_wait
+    b .Lwl_retry
+.Lwl_wait_none:
+    LOAD_ADDR x1, lang_rt_sched_wake
+    ldr w24, [x1]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    LOAD_ADDR x0, lang_rt_sched_wake
+    mov w1, w24
+    mov x2, #-1
+    bl lang_rt_futex_wait
+    b .Lwl_retry
+.Lwl_exit_locked:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Run one timer callback; x0 = timer with extra operation reference. */
+.Lworker_run_timer:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    ldr x20, [x19, #TIMER_CB]
+    ldr x0, [x19, #TIMER_ARG]
+    blr x20
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    str wzr, [x19, #TIMER_STATE]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, x19
+    LOAD_ADDR x1, .Lfree_timer_obj
+    bl .Lobj_release
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Execute one task TCB on a pooled task stack. x0=worker, x1=task. */
+.Lworker_run_task:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    bl .Ltask_stack_acquire
+    tbnz x0, #63, .Lwrt_no_stack
+    mov x21, x0
+    b .Lwrt_have_stack
+.Lwrt_no_stack:
+    mov x21, #0
+.Lwrt_have_stack:
+    str x20, [x19, #TCB_TASK_CUR]
+    str xzr, [x19, #TCB_FRAME_COUNT]
+    mov x22, sp
+    cbz x21, .Lwrt_same_stack
+    add x23, x21, #THREAD_STACK_BYTES
+    mov x24, #-16
+    and x23, x23, x24
+    mov sp, x23
+    ldr x0, [x20, #TCB_ARG]
+    ldr x1, [x20, #TCB_ENTRY]
+    blr x1
+    mov sp, x22
+    b .Lwrt_after_entry
+.Lwrt_same_stack:
+    ldr x0, [x20, #TCB_ARG]
+    ldr x1, [x20, #TCB_ENTRY]
+    blr x1
+.Lwrt_after_entry:
+    str xzr, [x19, #TCB_TASK_CUR]
+    str xzr, [x19, #TCB_FRAME_COUNT]
+    cbz x21, .Lwrt_no_release
+    mov x0, x21
+    bl .Ltask_stack_release
+.Lwrt_no_release:
+    ldr w0, [x20, #TCB_CANCEL]
+    str w0, [x20, #TCB_EXIT_CANCEL]
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Unlink timer x0 from armed list; scheduler lock held. */
+.Ltimers_unlink_locked:
+    LOAD_ADDR x1, lang_rt_sched_timer_head
+    ldr x2, [x1]
+    cbz x2, .Ltul_done
+    cmp x2, x0
+    b.eq .Ltul_head
+.Ltul_scan:
+    ldr x3, [x2, #TIMER_NEXT]
+    cbz x3, .Ltul_done
+    cmp x3, x0
+    b.eq .Ltul_prev
+    mov x2, x3
+    b .Ltul_scan
+.Ltul_prev:
+    ldr x4, [x0, #TIMER_NEXT]
+    str x4, [x2, #TIMER_NEXT]
+    str xzr, [x0, #TIMER_NEXT]
+    ret
+.Ltul_head:
+    ldr x3, [x0, #TIMER_NEXT]
+    str x3, [x1]
+    str xzr, [x0, #TIMER_NEXT]
+.Ltul_done:
+    ret
+
+/* Ensure the worker pool is running. Scheduler lock must be held.
+ * Returns x0 = 0 or negative errno. */
+.Lsched_ensure_locked:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    LOAD_ADDR x1, lang_rt_sched_stopping
+    ldr w2, [x1]
+    cbnz w2, .Lsel_busy
+    LOAD_ADDR x1, lang_rt_sched_started
+    ldr w2, [x1]
+    cbnz w2, .Lsel_ok
+    LOAD_ADDR x1, lang_rt_sched_configured
+    ldr x19, [x1]
+    cbnz x19, .Lsel_have_count
+    mov x19, #TASK_DEFAULT_WORKERS
+    str x19, [x1]
+.Lsel_have_count:
+    LOAD_ADDR x1, lang_rt_sched_queue_head
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_queue_tail
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_queue_depth
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_delay_head
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_delay_tail
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_delay_depth
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_active
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_tasks_submitted
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_tasks_completed
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_stack_created
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_stack_cached
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_tcb_cached
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_started
+    mov w2, #1
+    str w2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_live_workers
+    str xzr, [x1]
+    mov x20, #0
+.Lsel_loop:
+    cmp x20, x19
+    b.hs .Lsel_ok
+    mov x0, x20
+    bl .Lworker_create
+    tbnz x0, #63, .Lsel_create_fail
+    add x20, x20, #1
+    b .Lsel_loop
+.Lsel_create_fail:
+    mov x21, x0
+    LOAD_ADDR x1, lang_rt_sched_live_workers
+    ldr x2, [x1]
+    cbnz x2, .Lsel_ok
+    LOAD_ADDR x1, lang_rt_sched_started
+    str wzr, [x1]
+    mov x0, x21
+    b .Lsel_ret
+.Lsel_ok:
+    mov x0, #0
+    b .Lsel_ret
+.Lsel_busy:
+    mov x0, #-ERR_EBUSY
+.Lsel_ret:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Stop and reap one worker TCB, then unmap its stack and TCB page. */
+.Lworker_stop_join:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+.Lwsj_state:
+    ldr w0, [x19, #TCB_STATE]
+    cbnz w0, .Lwsj_state_done
+    add x0, x19, #TCB_STATE
+    mov w1, #0
+    ldr x2, =0x7fffffffffffffff
+    mov w3, #0
+    bl .Lwait_deadline
+    b .Lwsj_state
+.Lwsj_state_done:
+    ldr w1, [x19, #TCB_TID]
+    cbz w1, .Lwsj_free
+    add x0, x19, #TCB_TID
+    ldr x2, =0x7fffffffffffffff
+    mov w3, #0
+    bl .Lwait_deadline
+    b .Lwsj_state_done
+.Lwsj_free:
+    ldr x0, [x19, #TCB_STACK_MAP]
+    cbz x0, .Lwsj_tcb
+    ldr x1, [x19, #TCB_STACK_MAP_SIZE]
+    bl .Lmunmap
+.Lwsj_tcb:
+    mov x0, x19
+    mov x1, #TCB_PAGE_BYTES
+    bl .Lmunmap
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* ---- Task submission ------------------------------------------------ */
+
+/* int64_t lang_rt_task_spawn(void (*entry)(void *), void *arg) */
+DEFUN lang_rt_task_spawn
+    mov x2, #0
+    b .Ltask_spawn_common
+ENDF lang_rt_task_spawn
+
+/* int64_t lang_rt_task_spawn_delayed(void (*entry)(void *), void *arg,
+ *                                    int64_t delay_ns) */
+DEFUN lang_rt_task_spawn_delayed
+    b .Ltask_spawn_common
+ENDF lang_rt_task_spawn_delayed
+
+/* Common task submission: x0=entry, x1=arg, x2=delay_ns (>= 0). */
+.Ltask_spawn_common:
+    cbz x0, .Ltsc_einval_early
+    tbnz x2, #63, .Ltsc_einval_early
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    stp x27, x28, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    bl .Ltask_tcb_acquire
+    cbz x0, .Ltsc_nomem
+    mov x22, x0
+    mov x1, #1
+    str x1, [x22, #OBJ_REF]
+    str x19, [x22, #TCB_ENTRY]
+    str x20, [x22, #TCB_ARG]
+    str xzr, [x22, #TCB_STACK_BASE]
+    str xzr, [x22, #TCB_STACK_SIZE]
+    str xzr, [x22, #TCB_STACK_MAP]
+    str xzr, [x22, #TCB_STACK_MAP_SIZE]
+    str wzr, [x22, #TCB_STATE]
+    str wzr, [x22, #TCB_CANCEL]
+    str wzr, [x22, #TCB_TID]
+    str wzr, [x22, #TCB_EXIT_CANCEL]
+    mov w1, #1
+    str w1, [x22, #TCB_IS_TASK]
+    str wzr, [x22, #TCB_IS_WORKER]
+    str xzr, [x22, #TCB_FRAME_COUNT]
+    str xzr, [x22, #TCB_TASK_CUR]
+    str xzr, [x22, #TCB_NEXT]
+    str xzr, [x22, #TCB_DEADLINE]
+    str xzr, [x22, #TCB_DELAY_NEXT]
+    cbz x21, .Ltsc_no_deadline
+    bl .Lmonotonic_ns
+    tbnz x0, #63, .Ltsc_time_err
+    adds x1, x0, x21
+    b.vc .Ltsc_store_deadline
+    ldr x1, =0x7fffffffffffffff
+.Ltsc_store_deadline:
+    str x1, [x22, #TCB_DEADLINE]
+.Ltsc_no_deadline:
+    LOAD_ADDR x0, lang_rt_task_handles
+    mov x1, x22
+    bl .Lhandle_insert
+    cmn x0, #1
+    b.eq .Ltsc_full
+    mov x23, x0             /* handle */
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    bl .Lsched_ensure_locked
+    tbnz x0, #63, .Ltsc_sched_fail
+    mov x0, x22
+    bl .Lref_inc
+    cbnz x21, .Ltsc_delay_insert
+    str xzr, [x22, #TCB_NEXT]
+    LOAD_ADDR x1, lang_rt_sched_queue_tail
+    ldr x2, [x1]
+    cbz x2, .Ltsc_queue_empty
+    str x22, [x2, #TCB_NEXT]
+    str x22, [x1]
+    b .Ltsc_queue_done
+.Ltsc_queue_empty:
+    LOAD_ADDR x1, lang_rt_sched_queue_head
+    str x22, [x1]
+    LOAD_ADDR x1, lang_rt_sched_queue_tail
+    str x22, [x1]
+.Ltsc_queue_done:
+    LOAD_ADDR x1, lang_rt_sched_queue_depth
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    b .Ltsc_committed
+.Ltsc_delay_insert:
+    str xzr, [x22, #TCB_DELAY_NEXT]
+    LOAD_ADDR x4, lang_rt_sched_delay_head
+    ldr x5, [x4]
+    mov x6, #0
+.Ltsc_delay_loop:
+    cbz x5, .Ltsc_delay_found
+    ldr x7, [x5, #TCB_DEADLINE]
+    ldr x8, [x22, #TCB_DEADLINE]
+    cmp x7, x8
+    b.ls .Ltsc_delay_advance
+    b .Ltsc_delay_found
+.Ltsc_delay_advance:
+    mov x6, x5
+    ldr x5, [x5, #TCB_DELAY_NEXT]
+    b .Ltsc_delay_loop
+.Ltsc_delay_found:
+    str x5, [x22, #TCB_DELAY_NEXT]
+    cbnz x6, .Ltsc_delay_after_prev
+    str x22, [x4]
+    b .Ltsc_delay_tail
+.Ltsc_delay_after_prev:
+    str x22, [x6, #TCB_DELAY_NEXT]
+.Ltsc_delay_tail:
+    cbnz x5, .Ltsc_delay_count
+    LOAD_ADDR x1, lang_rt_sched_delay_tail
+    str x22, [x1]
+.Ltsc_delay_count:
+    LOAD_ADDR x1, lang_rt_sched_delay_depth
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+.Ltsc_committed:
+    LOAD_ADDR x1, lang_rt_sched_tasks_submitted
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_wake
+    ldr w2, [x1]
+    add w2, w2, #1
+    str w2, [x1]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    LOAD_ADDR x0, lang_rt_sched_wake
+    cbnz x21, .Ltsc_wake_all
+    mov w1, #1
+    b .Ltsc_wake_call
+.Ltsc_wake_all:
+    MOV_MAX_W x1
+.Ltsc_wake_call:
+    bl lang_rt_futex_wake
+    mov x0, x23
+    b .Ltsc_done
+.Ltsc_sched_fail:
+    mov x24, x0
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, x23
+    LOAD_ADDR x1, lang_rt_task_handles
+    mov x2, x22
+    bl .Lhandle_unlink
+    cbnz x0, .Ltsc_sf_ret
+    mov x0, x22
+    LOAD_ADDR x1, .Lfree_tcb_obj
+    bl .Lobj_release
+.Ltsc_sf_ret:
+    mov x0, x24
+    b .Ltsc_done
+.Ltsc_time_err:
+    mov x24, x0
+    mov x0, x22
+    LOAD_ADDR x1, .Lfree_tcb_obj
+    bl .Lobj_release
+    mov x0, x24
+    b .Ltsc_done
+.Ltsc_full:
+    mov x0, x22
+    LOAD_ADDR x1, .Lfree_tcb_obj
+    bl .Lobj_release
+    mov x0, #-ERR_EAGAIN
+    b .Ltsc_done
+.Ltsc_nomem:
+    mov x0, #-ERR_ENOMEM
+.Ltsc_done:
+    ldp x27, x28, [sp], #16
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Ltsc_einval_early:
+    mov x0, #-ERR_EINVAL
+    ret
+
+/* ---- Scheduler control / statistics --------------------------------- */
+
+/* int64_t lang_rt_task_scheduler_init(int64_t worker_count) */
+DEFUN lang_rt_task_scheduler_init
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    tbnz x0, #63, .Ltsi_einval
+    cmp x0, #TASK_MAX_WORKERS
+    b.hi .Ltsi_einval
+    cbnz x0, .Ltsi_have
+    mov x0, #TASK_DEFAULT_WORKERS
+.Ltsi_have:
+    mov x19, x0
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_started
+    ldr w2, [x1]
+    cbnz w2, .Ltsi_busy
+    LOAD_ADDR x1, lang_rt_sched_stopping
+    ldr w2, [x1]
+    cbnz w2, .Ltsi_busy
+    LOAD_ADDR x1, lang_rt_sched_configured
+    ldr x20, [x1]
+    str x19, [x1]
+    bl .Lsched_ensure_locked
+    tbnz x0, #63, .Ltsi_fail
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, #0
+    b .Ltsi_done
+.Ltsi_fail:
+    mov x21, x0
+    LOAD_ADDR x1, lang_rt_sched_configured
+    str x20, [x1]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, x21
+    b .Ltsi_done
+.Ltsi_busy:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, #-ERR_EBUSY
+    b .Ltsi_done
+.Ltsi_einval:
+    mov x0, #-ERR_EINVAL
+.Ltsi_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_task_scheduler_init
+
+/* int64_t lang_rt_task_scheduler_workers(void) */
+DEFUN lang_rt_task_scheduler_workers
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_configured
+    ldr x19, [x1]
+    cbnz x19, .Ltsw_have
+    mov x19, #TASK_DEFAULT_WORKERS
+.Ltsw_have:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, x19
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_task_scheduler_workers
+
+/* int64_t lang_rt_task_scheduler_stats(LangRtTaskStats *out, uint64_t size) */
+DEFUN lang_rt_task_scheduler_stats
+    cbz x0, .Ltst_einval
+    cmp x1, #TASK_STATS_BYTES
+    b.lo .Ltst_einval
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_configured
+    ldr x2, [x1]
+    cbnz x2, .Ltst_conf
+    mov x2, #TASK_DEFAULT_WORKERS
+.Ltst_conf:
+    str x2, [x19, #0]
+    LOAD_ADDR x1, lang_rt_sched_live_workers
+    ldr x2, [x1]
+    str x2, [x19, #8]
+    LOAD_ADDR x1, lang_rt_sched_queue_depth
+    ldr x2, [x1]
+    str x2, [x19, #16]
+    LOAD_ADDR x1, lang_rt_sched_active
+    ldr x2, [x1]
+    str x2, [x19, #24]
+    LOAD_ADDR x1, lang_rt_sched_delay_depth
+    ldr x2, [x1]
+    str x2, [x19, #32]
+    LOAD_ADDR x1, lang_rt_sched_tasks_submitted
+    ldr x2, [x1]
+    str x2, [x19, #40]
+    LOAD_ADDR x1, lang_rt_sched_tasks_completed
+    ldr x2, [x1]
+    str x2, [x19, #48]
+    LOAD_ADDR x1, lang_rt_sched_timer_armed
+    ldr x2, [x1]
+    str x2, [x19, #80]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    LOAD_ADDR x0, lang_rt_sched_stack_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_stack_cached
+    ldr x2, [x1]
+    str x2, [x19, #56]
+    LOAD_ADDR x1, lang_rt_sched_stack_created
+    ldr x2, [x1]
+    str x2, [x19, #64]
+    LOAD_ADDR x0, lang_rt_sched_stack_lock
+    bl .Lspin_unlock
+    LOAD_ADDR x0, lang_rt_sched_tcb_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_tcb_cached
+    ldr x2, [x1]
+    str x2, [x19, #72]
+    LOAD_ADDR x0, lang_rt_sched_tcb_lock
+    bl .Lspin_unlock
+    str xzr, [x19, #88]
+    mov x0, #0
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Ltst_einval:
+    mov x0, #-ERR_EINVAL
+    ret
+ENDF lang_rt_task_scheduler_stats
+
+/* int64_t lang_rt_task_scheduler_shutdown(int64_t timeout_ns) */
+DEFUN lang_rt_task_scheduler_shutdown
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x19, x0
+    bl .Lensure_tls
+    mrs x1, tpidr_el0
+    cbz x1, .Lsh_not_worker
+    ldr w2, [x1, #TCB_IS_WORKER]
+    cbnz w2, .Lsh_deadlk
+.Lsh_not_worker:
+    mov x0, x19
+    bl .Ltimeout_deadline
+    tbnz x0, #63, .Lsh_done
+    mov x20, x0
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_stopping
+    ldr w2, [x1]
+    cbnz w2, .Lsh_busy
+    LOAD_ADDR x1, lang_rt_sched_started
+    ldr w2, [x1]
+    cbz w2, .Lsh_not_started
+    LOAD_ADDR x1, lang_rt_sched_stopping
+    mov w2, #1
+    str w2, [x1]
+.Lsh_wait_loop:
+    LOAD_ADDR x1, lang_rt_sched_queue_depth
+    ldr x2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_delay_depth
+    ldr x3, [x1]
+    add x2, x2, x3
+    LOAD_ADDR x1, lang_rt_sched_active
+    ldr x3, [x1]
+    add x2, x2, x3
+    cbz x2, .Lsh_idle
+    LOAD_ADDR x1, lang_rt_sched_idle
+    ldr w19, [x1]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    LOAD_ADDR x0, lang_rt_sched_idle
+    mov w1, w19
+    mov x2, x20
+    mov w3, #0
+    bl .Lwait_deadline
+    mov x21, x0
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    tbnz x21, #63, .Lsh_wait_err
+    b .Lsh_wait_loop
+.Lsh_wait_err:
+    LOAD_ADDR x1, lang_rt_sched_stopping
+    str wzr, [x1]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, x21
+    b .Lsh_done
+.Lsh_idle:
+    LOAD_ADDR x1, lang_rt_sched_shutdown
+    mov w2, #1
+    str w2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_wake
+    ldr w2, [x1]
+    add w2, w2, #1
+    str w2, [x1]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    LOAD_ADDR x0, lang_rt_sched_wake
+    bl .Lfutex_wake_all
+    mov x23, #0
+.Lsh_join_loop:
+    cmp x23, #TASK_MAX_WORKERS
+    b.hs .Lsh_joined
+    LOAD_ADDR x1, lang_rt_sched_worker_tcbs
+    ldr x24, [x1, x23, lsl #3]
+    cbz x24, .Lsh_join_next
+    mov x0, x24
+    bl .Lworker_stop_join
+    LOAD_ADDR x1, lang_rt_sched_worker_tcbs
+    str xzr, [x1, x23, lsl #3]
+.Lsh_join_next:
+    add x23, x23, #1
+    b .Lsh_join_loop
+.Lsh_joined:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_started
+    str wzr, [x1]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    bl .Ltask_stack_pool_drain
+    bl .Ltask_tcb_pool_drain
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_live_workers
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_queue_head
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_queue_tail
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_queue_depth
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_delay_head
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_delay_tail
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_delay_depth
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_active
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_shutdown
+    str wzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_stopping
+    str wzr, [x1]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, #0
+    b .Lsh_done
+.Lsh_not_started:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, #0
+    b .Lsh_done
+.Lsh_busy:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, #-ERR_EBUSY
+    b .Lsh_done
+.Lsh_deadlk:
+    mov x0, #-ERR_EDEADLK
+.Lsh_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_task_scheduler_shutdown
+
+/* ---- Timer handles -------------------------------------------------- */
+
+/* int64_t lang_rt_timer_create(void (*callback)(void *), void *arg) */
+DEFUN lang_rt_timer_create
+    cbz x0, .Ltc_einval
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    mov x0, #TIMER_STRUCT_BYTES
+    bl lang_rt_alloc
+    cbz x0, .Ltc_nomem
+    mov x21, x0
+    mov x1, #1
+    str x1, [x21, #OBJ_REF]
+    str wzr, [x21, #TIMER_STATE]
+    str xzr, [x21, #TIMER_NEXT]
+    str xzr, [x21, #TIMER_DEADLINE]
+    str x19, [x21, #TIMER_CB]
+    str x20, [x21, #TIMER_ARG]
+    LOAD_ADDR x0, lang_rt_timer_handles
+    mov x1, x21
+    bl .Lhandle_insert
+    cmn x0, #1
+    b.eq .Ltc_full
+    b .Ltc_ret
+.Ltc_full:
+    mov x0, x21
+    LOAD_ADDR x1, .Lfree_timer_obj
+    bl .Lobj_release
+    mov x0, #-ERR_EAGAIN
+    b .Ltc_ret
+.Ltc_nomem:
+    mov x0, #-ERR_ENOMEM
+.Ltc_ret:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Ltc_einval:
+    mov x0, #-ERR_EINVAL
+    ret
+ENDF lang_rt_timer_create
+
+/* int64_t lang_rt_timer_arm(int64_t timer, int64_t delay_ns) */
+DEFUN lang_rt_timer_arm
+    tbnz x1, #63, .Lta_einval
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x1
+    LOAD_ADDR x1, lang_rt_timer_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lta_invalid
+    mov x20, x0
+    bl .Lmonotonic_ns
+    tbnz x0, #63, .Lta_time_err
+    adds x21, x0, x19
+    b.vc .Lta_deadline
+    ldr x21, =0x7fffffffffffffff
+.Lta_deadline:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    bl .Lsched_ensure_locked
+    tbnz x0, #63, .Lta_sched_fail
+    ldr w1, [x20, #TIMER_STATE]
+    mov w2, #TIMER_DESTROYED
+    cmp w1, w2
+    b.eq .Lta_bad_state
+    cmp w1, #TIMER_RUNNING
+    b.eq .Lta_busy_state
+    cmp w1, #TIMER_ARMED
+    b.eq .Lta_rearm
+    str x21, [x20, #TIMER_DEADLINE]
+    mov w2, #TIMER_ARMED
+    str w2, [x20, #TIMER_STATE]
+    LOAD_ADDR x1, lang_rt_sched_timer_head
+    ldr x2, [x1]
+    str x2, [x20, #TIMER_NEXT]
+    str x20, [x1]
+    LOAD_ADDR x1, lang_rt_sched_timer_armed
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    b .Lta_armed_ok
+.Lta_rearm:
+    mov x0, x20
+    bl .Ltimers_unlink_locked
+    str x21, [x20, #TIMER_DEADLINE]
+    LOAD_ADDR x1, lang_rt_sched_timer_head
+    ldr x2, [x1]
+    str x2, [x20, #TIMER_NEXT]
+    str x20, [x1]
+.Lta_armed_ok:
+    LOAD_ADDR x1, lang_rt_sched_wake
+    ldr w2, [x1]
+    add w2, w2, #1
+    str w2, [x1]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    LOAD_ADDR x0, lang_rt_sched_wake
+    bl .Lfutex_wake_all
+    mov x22, #0
+    b .Lta_release
+.Lta_bad_state:
+    mov x22, #-ERR_EINVAL
+    b .Lta_unlock_release
+.Lta_busy_state:
+    mov x22, #-ERR_EBUSY
+.Lta_unlock_release:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    b .Lta_release
+.Lta_sched_fail:
+    mov x22, x0
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    b .Lta_release
+.Lta_time_err:
+    mov x22, x0
+.Lta_release:
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_timer_obj
+    bl .Lobj_release
+    mov x0, x22
+    b .Lta_done
+.Lta_invalid:
+    mov x0, #-ERR_EINVAL
+.Lta_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lta_einval:
+    mov x0, #-ERR_EINVAL
+    ret
+ENDF lang_rt_timer_arm
+
+/* int64_t lang_rt_timer_cancel(int64_t timer) */
+DEFUN lang_rt_timer_cancel
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    LOAD_ADDR x1, lang_rt_timer_handles
+    bl .Lhandle_acquire
+    cbz x0, .Ltcn_invalid
+    mov x20, x0
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    ldr w1, [x20, #TIMER_STATE]
+    mov w2, #TIMER_DESTROYED
+    cmp w1, w2
+    b.eq .Ltcn_bad
+    cmp w1, #TIMER_RUNNING
+    b.eq .Ltcn_busy
+    cmp w1, #TIMER_ARMED
+    b.ne .Ltcn_ok
+    mov x0, x20
+    bl .Ltimers_unlink_locked
+    str wzr, [x20, #TIMER_STATE]
+    LOAD_ADDR x1, lang_rt_sched_timer_armed
+    ldr x2, [x1]
+    sub x2, x2, #1
+    str x2, [x1]
+.Ltcn_ok:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x21, #0
+    b .Ltcn_release
+.Ltcn_bad:
+    mov x21, #-ERR_EINVAL
+    b .Ltcn_unlock
+.Ltcn_busy:
+    mov x21, #-ERR_EBUSY
+.Ltcn_unlock:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+.Ltcn_release:
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_timer_obj
+    bl .Lobj_release
+    mov x0, x21
+    b .Ltcn_done
+.Ltcn_invalid:
+    mov x0, #-ERR_EINVAL
+.Ltcn_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_timer_cancel
+
+/* int64_t lang_rt_timer_destroy(int64_t timer) */
+DEFUN lang_rt_timer_destroy
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    LOAD_ADDR x1, lang_rt_timer_handles
+    bl .Lhandle_acquire
+    cbz x0, .Ltd_invalid
+    mov x20, x0
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    ldr w1, [x20, #TIMER_STATE]
+    mov w2, #TIMER_DESTROYED
+    cmp w1, w2
+    b.eq .Ltd_bad
+    cmp w1, #TIMER_ARMED
+    b.eq .Ltd_busy
+    cmp w1, #TIMER_RUNNING
+    b.eq .Ltd_busy
+    mov w2, #TIMER_DESTROYED
+    str w2, [x20, #TIMER_STATE]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, x19
+    LOAD_ADDR x1, lang_rt_timer_handles
+    mov x2, x20
+    bl .Lhandle_unlink
+    cbnz x0, .Ltd_unlink_fail
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_timer_obj
+    bl .Lobj_release
+    mov x21, #0
+    b .Ltd_release_op
+.Ltd_bad:
+    mov x21, #-ERR_EINVAL
+    b .Ltd_unlock_err
+.Ltd_busy:
+    mov x21, #-ERR_EBUSY
+.Ltd_unlock_err:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    b .Ltd_release_op
+.Ltd_unlink_fail:
+    mov x21, #-ERR_EINVAL
+.Ltd_release_op:
+    mov x0, x20
+    LOAD_ADDR x1, .Lfree_timer_obj
+    bl .Lobj_release
+    mov x0, x21
+    b .Ltd_done
+.Ltd_invalid:
+    mov x0, #-ERR_EINVAL
+.Ltd_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_timer_destroy
+
+/* Non-executable stack note for GNU ld / lld. */
+.section .note.GNU-stack,"",@progbits
+
+
+
+
+

@@ -165,7 +165,7 @@ python-tests: ## run Python self-tests (spec, stdlib, LSP, benchmarks, release)
 		benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
 		tests/stdlib/test_stdlib.py tests/lsp/test_lsp.py \
 		tests/release/test_release.py tests/editors/test_tree_sitter.py \
-		tests/cli/test_build_cli.py
+		tests/cli/test_build_cli.py tests/runtime/test_librt_arm64.py
 	"$(PYTHON)" scripts/check-tree-sitter.py --root .
 	"$(PYTHON)" tests/editors/test_tree_sitter.py
 	"$(PYTHON)" benchmarks/harness/bbench.py self-test

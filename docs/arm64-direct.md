@@ -406,7 +406,11 @@ The Python test:
   `.eh_frame` section is non-alloc metadata (no `.eh_frame_hdr`, no
   `.ARM.exidx`), and `arm64.h` still has no `.data` writable descriptors or
   per-function sections.
-- The runtime is single-threaded with a simple bump allocator and does not
-  free; no atomics/threads/channels are implemented.
+- The direct ARM64 backend's inline runtime is single-threaded with a simple
+  bump allocator and does not free; no atomics/threads/channels are
+  implemented. The full ABI v5 runtime for AArch64 (atomics, futex, threads,
+  mutexes, channels, rwlock/cond/once, bounded M:N tasks, timers) is
+  `src/runtime/librt_arm64.S`, documented in `docs/librt-abi.md` and tested
+  standalone under QEMU; this backend does not yet link it.
 - Features not lowered by the shared frontend/IR (generics, defer, array
   returns, etc.) have the same limitations as the direct x86-64 backend.

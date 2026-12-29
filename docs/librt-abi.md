@@ -1,10 +1,12 @@
 # librt — Shared ABI-versioned runtime (ABI v5)
 
-`src/runtime/librt.h` + `src/runtime/librt_x64.S` define the shared runtime
-ABI for the direct x86-64 and LLVM backends. `src/runtime/librt_llvm.ll`
-mirrors the header as an LLVM IR declaration module. The runtime is
-freestanding: GNU `as` assembly, raw Linux x86-64 syscalls, no libc, no CRT,
-no C compiler or C codegen path. `librt.o` has no undefined symbols.
+`src/runtime/librt.h` defines the shared ABI v5 runtime surface and
+`src/runtime/librt_llvm.ll` mirrors it as an LLVM IR declaration module.
+There are two freestanding, raw-syscall assembly implementations of that
+surface: `src/runtime/librt_x64.S` (x86-64, used by the direct x86-64 and
+LLVM backends) and `src/runtime/librt_arm64.S` (AArch64 Linux). Both are
+GNU-as-compatible assembly with no libc, no CRT, no C compiler or C codegen
+path, and both export the same 143 symbols with no undefined symbols.
 
 ABI v5 adds a bounded M:N task scheduler and concurrency support surface:
 tasks no longer map one dedicated OS thread each. The runtime lazily starts
@@ -39,18 +41,56 @@ turning the reserved concurrency symbols into real implementations
 channels, and cooperative tasks) and making the allocator/frame stack
 thread-aware.
 
+## ARM64 implementation status
+
+`src/runtime/librt_arm64.S` implements the complete ABI v5 surface for
+AArch64 Linux with full symbol parity (143/143 exported symbols, verified by
+`tests/runtime/test_librt_arm64.py` against `librt.h`):
+
+| Group | Symbols | Status |
+|---|---|---|
+| ABI identity/control, raw write/print/eprint, traps/fatal/assert, checked bounds/integer ops, strings, frames/backtrace | 41 | Implemented |
+| Heap allocator/realloc/free and memcpy/memset | 5 | Implemented |
+| Monotonic timing and sleep (`monotonic_ns`, `sleep_ns`) | 2 | Implemented |
+| 8/16/32/64-bit atomics (load/store/CAS/swap/fetch_add/sub/and/or/xor, ordering validation) | 36 | Implemented |
+| Raw futex wait/wake | 2 | Implemented |
+| Threads (clone-backed spawn/join/join_timeout/cancel/cancelled/yield) | 6 | Implemented |
+| Mutex (create/lock/lock_timeout/trylock/unlock/destroy) | 6 | Implemented |
+| Channels (bounded/typed, blocking/try/timeout send/recv, close/destroy, elem_size) | 11 | Implemented |
+| RwLock (read/write lock, trylock, timeout, unlock, destroy) | 10 | Implemented |
+| Condvar (create/wait/wait_timeout/signal/broadcast/destroy) | 6 | Implemented |
+| Once (create/call/destroy) | 3 | Implemented |
+| Tasks + bounded M:N scheduler (spawn/delayed/join/join_timeout/cancel/yield/cancelled, init/workers/stats/shutdown) | 11 | Implemented |
+| Timer handles (create/arm/cancel/destroy) | 4 | Implemented |
+
+The AArch64 runtime uses raw Linux AArch64 syscalls (`svc #0`) with the
+AArch64 syscall numbering, `tpidr_el0` as the thread pointer (TCB base,
+with `clone(CLONE_SETTLS)` per thread/worker), LL/SC (`ldaxr`/`stlxr`)
+atomics and spinlocks, and raw AArch64 `clone` argument order
+(`flags, stack, parent_tidptr, tls, child_tidptr`). Handles, generations,
+reference-counted deferred free, object layouts, error values, scheduler
+protocols, timer/delayed-task ordering, and cooperative cancellation match
+the x86-64 implementation and `librt.h`. `librt_x64.S` is unchanged and
+remains the implementation linked by the existing build/LLVM pipelines; the
+ARM64 runtime is validated standalone under `qemu-aarch64-static` (or
+`qemu-aarch64`) because the current direct ARM64 backend still emits its own
+inline syscall helpers and the build pipeline does not yet assemble
+`librt_arm64.S` into ARM64 executables.
+
 ## Versioning and ABI identity
 
 - `LANG_RT_ABI_VERSION` is `5` (`MAJOR` 5, `MINOR` 0) in `librt.h` and
-  `.equ LANG_RT_ABI_VERSION, 5` in `librt_x64.S`; both must stay in sync.
+  `.equ LANG_RT_ABI_VERSION, 5` in `librt_x64.S` and `librt_arm64.S`; all
+  three must stay in sync.
   ABI v5 constants include `LANG_RT_TASK_DEFAULT_WORKERS = 4`,
   `LANG_RT_TASK_MAX_WORKERS = 64`, `LANG_RT_TASK_STACK_BYTES = 524288`,
   `LANG_RT_TASK_STACK_GUARD_BYTES = 4096`, and
   `LANG_RT_TASK_STATS_BYTES = 96`; the `LangRtTaskStats` layout is a
   fixed-offset ABI checked by the runtime and TSan harness tests.
-- `uint64_t lang_rt_abi_version(void)` returns the ABI version in `rax`.
-  Linked programs should compare it at startup; the self-test asserts the
-  header macro, assembly constant, and runtime return value agree.
+- `uint64_t lang_rt_abi_version(void)` returns the ABI version (in `rax` on
+  x86-64, `x0` on AArch64). Linked programs should compare it at startup;
+  the self-tests assert the header macro, assembly constants, and runtime
+  return value agree.
 - The runtime header/hash and ABI version are intended to be part of build
   cache keys and object metadata (`spec/runtime.md` §12.4/§12.7).
 - Breaking changes to a symbol signature, struct layout, or observable
@@ -74,9 +114,23 @@ thread-aware.
 
 ## Calling convention
 
-System V AMD64 ABI: integer arguments in `rdi, rsi, rdx, rcx, r8, r9`;
-integer result in `rax`; callee-saved `rbx, rbp, r12-r15` are preserved by
-every runtime function. All lengths/sizes are unsigned 64-bit. Concurrency
+`librt_x64.S` follows the System V AMD64 ABI: integer arguments in
+`rdi, rsi, rdx, rcx, r8, r9`; integer result in `rax`; callee-saved
+`rbx, rbp, r12-r15` are preserved by every runtime function.
+
+`librt_arm64.S` follows the AAPCS64 ABI: integer/pointer arguments in
+`x0..x7` (stack arguments in the usual overflowing-argument area if any;
+the public ABI needs at most eight integer arguments), integer result in
+`x0`; callee-saved `x19..x28`, frame pointer `x29`, and link register `x30`
+are preserved; `sp` is 16-byte aligned at every call boundary. A returned
+`LangStr` uses `x0` (data) and `x1` (len); two `LangStr` arguments use
+`x0/x1` and `x2/x3`; `bool` arguments are 0/1 in the low byte of the
+register. The C declarations in `librt.h` are therefore directly callable
+from AAPCS64 code compiled for AArch64. `librt_arm64.S` uses labels and
+macros accepted by both GNU `as` (AArch64) and clang's integrated AArch64
+assembler.
+
+In both implementations all lengths/sizes are unsigned 64-bit. Concurrency
 handles are opaque non-negative 64-bit tokens encoding `(generation << 12) |
 slot` (low 12 bits are the 0..4095 slot index, upper bits are a per-slot
 generation counter masked to 31 bits); callers must treat them as opaque.
@@ -253,9 +307,12 @@ noreturn; terminates all threads in the process).
   of `LANG_RT_MAX_FRAMES` (256) `const LangRtFrame *` entries stored in its
   thread control block; pushes beyond the cap are dropped; `push(NULL)` is a
   no-op; `pop` on empty is a no-op.
-- The runtime lazily points `%fs` at a static main-thread TCB via
-  `arch_prctl(ARCH_SET_FS, ...)`; child threads get `%fs` set by
-  `clone(CLONE_SETTLS)`.
+- The runtime lazily points `%fs` (x86-64, via
+  `arch_prctl(ARCH_SET_FS, ...)`) or `tpidr_el0` (AArch64, via
+  `msr tpidr_el0, ...`) at a static main-thread TCB; child threads/workers
+  get their TLS pointer set by `clone(CLONE_SETTLS)` (on AArch64 the raw
+  clone arguments are `flags, stack, parent_tidptr, tls, child_tidptr`
+  with `tls` in `x3` and `child_tidptr` in `x4`).
 - `lang_rt_backtrace_print(fd)` writes the calling thread's active frames
   innermost-first. `lang_rt_trap` calls it on fd 2 only when frames are
   active, so a trap with no frames produces exactly the single error line.
@@ -669,20 +726,47 @@ Semantics:
 
 ## Building and linking
 
+x86-64:
+
 ```sh
 as --64 --fatal-warnings -o librt.o src/runtime/librt_x64.S
 ld --build-id=none -z noexecstack -o prog prog.o librt.o
 ```
 
-The assembly includes `.note.GNU-stack` (no executable stack) and accepts
-normal SysV callers; generated machine code or LLVM IR can call any symbol
-directly. `src/runtime/librt_llvm.ll` can be verified with
-`llvm-as -o /dev/null src/runtime/librt_llvm.ll`.
+AArch64 Linux (freestanding; use a binutils cross assembler/linker or
+clang + a cross linker such as `ld.lld` or Zig's bundled lld):
+
+```sh
+# Option 1: cross binutils (if installed)
+aarch64-linux-gnu-as -o librt_arm64.o src/runtime/librt_arm64.S
+aarch64-linux-gnu-ld --build-id=none -z noexecstack -o prog prog.o librt_arm64.o
+
+# Option 2: clang integrated assembler + Zig's lld linker (tested)
+clang --target=aarch64-linux-gnu -c src/runtime/librt_arm64.S -o librt_arm64.o
+zig cc -target aarch64-linux-musl -nostdlib -static \
+  -Wl,-e,_start -Wl,--build-id=none prog.o librt_arm64.o -o prog
+qemu-aarch64-static ./prog
+```
+
+Both assembly files include `.note.GNU-stack` (no executable stack).
+`librt_x64.S` accepts normal SysV callers and `librt_arm64.S` accepts
+AAPCS64 callers; generated machine code or LLVM IR (for the matching
+target) can call any symbol directly. `src/runtime/librt_llvm.ll` can be
+verified with `llvm-as -o /dev/null src/runtime/librt_llvm.ll`.
 
 ## Self-test
 
+x86-64:
+
 ```sh
 python3 tests/runtime/test_librt.py
+```
+
+AArch64 Linux (runs under `qemu-aarch64-static` / `qemu-aarch64`; skips
+cleanly when no AArch64 assembler/linker or emulator is installed):
+
+```sh
+python3 tests/runtime/test_librt_arm64.py
 ```
 
 The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
@@ -790,6 +874,47 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
 The concurrency/stress/timed modes compile and run as freestanding static ELF
 binaries on this Linux x86-64 host.
 
+### ARM64 self-test
+
+`tests/runtime/test_librt_arm64.py` (wired into `scripts/gate.sh` after the
+x86-64 runtime tests, and skipped cleanly when the cross assembler/linker or
+QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
+
+1. detects `aarch64-linux-gnu-as` or `clang --target=aarch64-linux-gnu -c`
+   and `aarch64-linux-gnu-ld`, `ld.lld`, Zig `cc`, or `clang -fuse-ld=lld`
+   as available; reports the tools used;
+2. checks the `librt.h` ABI version and the `.equ LANG_RT_ABI_VERSION` in
+   `librt_arm64.S` agree (v5), and that the header declares exactly the
+   expected 143-symbol ABI surface;
+3. assembles `librt_arm64.S` and `tests/runtime/selftest_arm64.S` and uses
+   `nm` plus `readelf` (llvm-nm/llvm-readelf or GNU cross tools) to verify
+   the object is `EM_AARCH64` `ET_REL`, exports exactly the 143 expected
+   `lang_rt_*` functions with no undefined symbols, and that the linked
+   static executable is `EM_AARCH64` `ET_EXEC` with no `PT_INTERP` /
+   `PT_DYNAMIC`;
+4. runs the freestanding assembly selftest under QEMU in seven modes:
+   - `b`: ABI version, output/print/write/eprint formatting, bounds and
+     checked 32/64-bit signed/unsigned arithmetic, memcpy/memset, heap
+     alloc/realloc/free and `alloc(0)` uniqueness, string length/concat,
+     frame push/backtrace/pop/reset, all 36 atomics width/RMW/ordering
+     validation checks, raw futex mismatch/timeout/wake, monotonic time and
+     sleep bounds, yield/cancellation polls;
+   - `t`/`o`/`z`: R0001 bounds, R0002 overflow, and R0003 divide-by-zero
+     traps (exit 101, exact stderr, including an active frame line);
+   - `f`: `lang_rt_assert` fatal (exit 1); `r`: custom `lang_rt_trap`;
+   - `c`: four clone-backed threads incrementing a mutex-protected counter
+     (4000 total), mutex lock timeout, thread join timeout (`-ETIMEDOUT`,
+     handle remains joinable), thread cancellation waking a blocked channel
+     recv, typed/untyped channel FIFO/close/destroy/timeout/try semantics,
+     RwLock readers/writer/trylock/timeout/destroy plus concurrent writer
+     and reader wakeup on unlock, condvar signal wait with mutex handoff and
+     timed wait re-acquire, sequential and four-thread concurrent once,
+     burst/delayed/join-timeout/cancelled tasks, task self-checks
+     (`task_yield`, `task_cancelled`, `scheduler_shutdown` from a task ->
+     `-EDEADLK`), timer create/arm/rearm/cancel/destroy and callback
+     ordering/suppression, scheduler stats layout, graceful shutdown and
+     restart with persisted worker count.
+
 ### TSan/pthread concurrency validation (best-effort)
 
 `src/runtime/librt_x64.S` is freestanding raw-syscall assembly and is not
@@ -811,8 +936,10 @@ supply the TSan runtime.
 
 ## Known limitations (ABI v5)
 
-- x86-64 Linux only; no ARM64 implementation/parity yet. Freestanding only
-  (no libc-linked dynamic profile or CRT/entry glue).
+- Supported targets are x86-64 Linux (`librt_x64.S`) and AArch64 Linux
+  (`librt_arm64.S`, validated standalone under QEMU; not yet wired into the
+  direct ARM64/LLVM build pipelines). Freestanding only (no libc-linked
+  dynamic profile or CRT/entry glue).
 - Tasks use a bounded FIFO worker pool (1..64 workers), not a work-stealing
   scheduler: there are no per-worker deques, no stackful task suspension or
   migration of a blocked task, and tasks block OS workers while waiting.
@@ -848,11 +975,13 @@ supply the TSan runtime.
 - Atomics cover 8/16/32/64-bit integer widths and fetch_and/or/xor, but
   there is no weak CAS and no lock-backed fallback for non-lock-free types;
   ordering enforcement is runtime validation of the operation/ordering
-  pair plus x86-64 TSO hardware mapping, without formal memory-model litmus
-  tests or TSan instrumentation of the assembly runtime. The pthread/TSan
-  harness validates ABI header invariants and a protocol model; it cannot
-  instrument `librt_x64.S` itself. Objects must be naturally aligned for
-  guaranteed atomicity.
+  pair plus target hardware mapping (x86-64 TSO locked operations; AArch64
+  acquire/release `ldaxr`/`stlxr`/`ldar`/`stlr` with `dmb ish` fences for
+  SeqCst loads/stores and RMW exclusives), without formal memory-model
+  litmus tests or TSan instrumentation of the assembly runtimes. The
+  pthread/TSan harness validates ABI header invariants and a protocol model;
+  it cannot instrument `librt_x64.S` or `librt_arm64.S` itself. Objects must
+  be naturally aligned for guaranteed atomicity.
 - Mutexes/RwLocks/condvars have no poisoning, owner tracking, recursion
   detection, or self-deadlock diagnostics. RwLock writer preference is
   best-effort (not strict fairness). Condvar waits can wake spuriously
@@ -870,10 +999,17 @@ supply the TSan runtime.
 - Allocator remains a bump/first-fit design with a global spinlock (no
   per-thread arenas; free list is never coalesced) and is not TSan-instrumented
   (freestanding asm build).
-- Frame stacks are thread-local via `%fs` (max 256 frames each; worker TCB
-  frame stacks are reset per task) but there is no unwinding/DWARF
-  integration and no per-thread trap exit isolation (traps abort the process
-  via `exit_group`).
+- Frame stacks are thread-local via `%fs` (x86-64) or `tpidr_el0` (AArch64),
+  max 256 frames each (worker TCB frame stacks are reset per task), but there
+  is no unwinding/DWARF integration and no per-thread trap exit isolation
+  (traps abort the process via `exit_group`).
+- The ARM64 runtime is only covered by the assembly selftest under QEMU;
+  there is no ARM64 stress/race harness (x86-64 has `stress_x64.S`/`v4_x64.S`/
+  `v5_x64.S` and the TSan protocol harness), no ARM64 litmus/formal memory
+  model validation, and it is not yet selected by the direct ARM64 backend or
+  LLVM pipeline (which currently target x86-64 or emit self-contained inline
+  helpers). AArch64 toolchain/QEMU availability controls whether the gate
+  runs or skips `test_librt_arm64.py`.
 
 ## Remaining runtime work (follow-up checklist items)
 
@@ -882,10 +1018,10 @@ supply the TSan runtime.
   structured scopes, and signal-based immediate cancellation wakeups
   (instead of poll slices). Timer/deadline handling is currently worker
   poll-driven, not hrtimer/dedicated-timer-thread based.
-- Weak CAS, non-lock-free fallbacks, ARM64 implementation and memory-model
-  litmus tests, and either TSan-instrumented C implementations of the
-  concurrency primitives or a validated sanitizer integration path for the
-  assembly runtime.
+- Weak CAS, non-lock-free fallbacks, ARM64 stress/race parity and
+  memory-model litmus tests, and either TSan-instrumented C implementations
+  of the concurrency primitives or a validated sanitizer integration path
+  for the assembly runtimes.
 - RwLock strict fairness/deadlock diagnostics, poisoning and owner tracking;
   dynamic handle-table growth if workloads need more than 4096 live handles
   per subsystem.
@@ -899,5 +1035,5 @@ supply the TSan runtime.
   stdlib formatting primitives.
 - Codegen integration: emit `LangRtFrame` descriptors, push/pop calls, trap
   call sites and runtime header hash in cache keys/object metadata; verify
-  direct-vs-LLVM parity; add `librt` build/self-test to the gate once the
-  backend calls it.
+  direct-vs-LLVM parity; select `librt_arm64.S` for AArch64 program linking
+  and add `librt` build/self-test to the gate once the backend calls it.
