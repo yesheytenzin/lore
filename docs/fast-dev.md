@@ -60,7 +60,7 @@ and must be released with `fast_dev_free()`.
 
 ### 1. Template table
 
-`FAST_DEV_TEMPLATE_LIST(X)` defines **234 pre-encoded x86-64 stubs** as static
+`FAST_DEV_TEMPLATE_LIST(X)` defines **240 pre-encoded x86-64 stubs** as static
 byte arrays. Each entry records:
 
 - a stable name (`MOV_IMM64_RAX`, `MOV_RBP_TO_RAX`, `CALL_REL32`, `JE_REL32`,
@@ -88,6 +88,13 @@ The table is observable via `fast_dev_template_count()` /
 `fast_dev_template_info()`, which the test harness uses to verify exact
 pre-encoded stub bytes (e.g. `MOV_IMM64_RAX = 48 b8 00*8`,
 `JMP_REL32 = e9 00*4`, `ADDSD_XMM0_XMM1 = f2 0f 58 c1`).
+
+All growable buffers carry a sticky `oom` flag: size-overflow or allocation
+failure marks the buffer permanently failed, out-of-range patch writes set
+the same flag instead of silently truncating, and the build/ELF writers check
+sticky state plus overflow-checked alignment/layout arithmetic before
+returning any image. Failures propagate as a nonzero return with an `E0000`
+diagnostic and leave `FastDevResult.image`/lengths zeroed.
 
 ### 2. Analysis and lowering
 
@@ -132,7 +139,11 @@ All `LangIrOp` operations currently emitted by the frontend are lowered:
 Runtime helpers are themselves emitted from the same templates:
 
 - `__lang_rt_alloc`: bump allocator, `mmap` slow path (raw syscall 9),
-  `heap_cur`/`heap_end` in the data blob;
+  `heap_cur`/`heap_end` in the data blob. Sizes whose 8-byte rounding would
+  wrap (`size > SIZE_MAX - 7`) and `heap_cur + size` overflow jump to the
+  out-of-memory trap; `mmap` errors use the Linux `[-4095, -1]` unsigned
+  error check and also trap to the `out of memory` exit-1 block instead of
+  treating an error code as an allocated pointer;
 - `__lang_rt_print_u64/i64/u32/i32/bool`: decimal formatting using a stack
   buffer and raw `write` (syscall 1);
 - `__lang_rt_str_eq/cmp/concat`: byte-wise comparison and concatenation via
@@ -187,6 +198,15 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
 `ir/*.c`. It checks:
 
 - template table: count, required stubs, exact known-byte stubs;
+- allocation fault injection (`fast_dev_test_fail_alloc_after`, compiled
+  only with `-DFAST_DEV_ENABLE_TEST_HOOKS`): `oom-sweep` fails every
+  allocation point in turn for fib and arrays+strings fixtures and checks
+  each failure returns nonzero, leaves the result buffer zeroed, and emits an
+  `out of memory` diagnostic;
+- runtime allocator overflow/mmap traps: a synthetic caller passes an
+  alignment-wrapping size and an unmappable size to `__lang_rt_alloc`, and
+  both exit `1` with the OOM diagnostic; `RLIMIT_AS` forces a real `mmap`
+  failure and checks fast/direct parity;
 - fast-vs-direct parity (`stdout`, `stderr`, exit status) on checked-in
   fixtures: hello, fib recursion, exit(7), compound assignment, bounds /
   divide-by-zero / overflow traps (`R0001`–`R0003`), loops/recursion,
@@ -216,6 +236,11 @@ cc -std=c11 -Isrc tests/backend/fast_dev_harness.c \
 /tmp/fast_dev_harness stats tests/vm/fib.lore
 /tmp/fast_dev_harness emit-both tests/vm/fib.lore /tmp/fast.bin /tmp/direct.bin
 ```
+
+The allocation fault-injection sweep is a test-build feature: add
+`-DFAST_DEV_ENABLE_TEST_HOOKS` to both `fast_dev.c` and the harness to expose
+`fast_dev_test_fail_alloc_after()` and the `oom-sweep` command. Normal
+compiler builds do not define the hook or use allocator indirection.
 
 ## Limitations / next steps
 

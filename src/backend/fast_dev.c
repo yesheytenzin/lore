@@ -21,6 +21,39 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Deterministic allocation fault injection for error-path tests.  Compiled
+ * only when the test harness defines FAST_DEV_ENABLE_TEST_HOOKS so the
+ * normal compiler build has no hook or allocator indirection. */
+#ifdef FAST_DEV_ENABLE_TEST_HOOKS
+static size_t fd_test_fail_after = SIZE_MAX;
+static size_t fd_test_alloc_seq = 0;
+
+void fast_dev_test_fail_alloc_after(size_t successful_allocs) {
+  fd_test_fail_after = successful_allocs;
+  fd_test_alloc_seq = 0;
+}
+
+static int fd_test_should_fail(void) {
+  if (fd_test_fail_after == SIZE_MAX) {
+    return 0;
+  }
+  if (fd_test_alloc_seq >= fd_test_fail_after) {
+    return 1;
+  }
+  fd_test_alloc_seq++;
+  return 0;
+}
+
+#define FD_MALLOC(n) (fd_test_should_fail() ? NULL : malloc(n))
+#define FD_CALLOC(n, s) (fd_test_should_fail() ? NULL : calloc((n), (s)))
+#define FD_REALLOC(p, n) \
+  (fd_test_should_fail() ? NULL : realloc((p), (n)))
+#else
+#define FD_MALLOC(n) malloc(n)
+#define FD_CALLOC(n, s) calloc((n), (s))
+#define FD_REALLOC(p, n) realloc((p), (n))
+#endif
+
 /* ---------------------------------------------------------------------- */
 /* Pre-encoded template stubs (x86-64)                                    */
 /* ---------------------------------------------------------------------- */
@@ -182,6 +215,7 @@ typedef enum FastPatchKind {
   X(SUB_RDX_RSI, PATCH_NONE, 0, 0x48, 0x29, 0xF2)                             \
   X(CMP_RCX_RAX, PATCH_NONE, 0, 0x48, 0x39, 0xC1)                             \
   X(CMP_RSI_R9, PATCH_NONE, 0, 0x4C, 0x39, 0xCE)                              \
+  X(CMP_RSI_RDX, PATCH_NONE, 0, 0x48, 0x39, 0xD6)                             \
   X(CMP_R10_R11, PATCH_NONE, 0, 0x4D, 0x39, 0xDA)                             \
   X(CMP_RCX_R11, PATCH_NONE, 0, 0x4C, 0x39, 0xD9)                             \
   X(CMP_EAX_EDX, PATCH_NONE, 0, 0x39, 0xD0)                                   \
@@ -323,6 +357,7 @@ typedef struct Buf {
   uint8_t *data;
   size_t len;
   size_t cap;
+  int oom; /* sticky allocation/patch failure flag */
 } Buf;
 
 static void buf_free(Buf *b) {
@@ -330,10 +365,15 @@ static void buf_free(Buf *b) {
   b->data = NULL;
   b->len = 0;
   b->cap = 0;
+  b->oom = 0;
 }
 
 static int buf_reserve(Buf *b, size_t extra) {
+  if (b->oom) {
+    return -1;
+  }
   if (extra > SIZE_MAX - b->len) {
+    b->oom = 1;
     return -1;
   }
   size_t need = b->len + extra;
@@ -343,13 +383,14 @@ static int buf_reserve(Buf *b, size_t extra) {
   size_t cap = b->cap == 0 ? 256u : b->cap;
   while (cap < need) {
     if (cap > SIZE_MAX / 2u) {
-      cap = need;
-      break;
+      b->oom = 1;
+      return -1;
     }
     cap *= 2u;
   }
-  uint8_t *grown = (uint8_t *)realloc(b->data, cap);
+  uint8_t *grown = (uint8_t *)FD_REALLOC(b->data, cap);
   if (grown == NULL) {
+    b->oom = 1;
     return -1;
   }
   b->data = grown;
@@ -382,7 +423,11 @@ static int buf_zeros(Buf *b, size_t n) {
 }
 
 static void buf_patch16(Buf *b, size_t off, uint16_t v) {
+  if (b->oom) {
+    return;
+  }
   if (off > b->len || b->len - off < 2u) {
+    b->oom = 1;
     return;
   }
   b->data[off] = (uint8_t)(v & 0xffu);
@@ -390,7 +435,11 @@ static void buf_patch16(Buf *b, size_t off, uint16_t v) {
 }
 
 static void buf_patch32(Buf *b, size_t off, uint32_t v) {
+  if (b->oom) {
+    return;
+  }
   if (off > b->len || b->len - off < 4u) {
+    b->oom = 1;
     return;
   }
   b->data[off] = (uint8_t)(v & 0xffu);
@@ -400,7 +449,11 @@ static void buf_patch32(Buf *b, size_t off, uint32_t v) {
 }
 
 static void buf_patch64(Buf *b, size_t off, uint64_t v) {
+  if (b->oom) {
+    return;
+  }
   if (off > b->len || b->len - off < 8u) {
+    b->oom = 1;
     return;
   }
   for (size_t i = 0; i < 8u; i++) {
@@ -408,12 +461,22 @@ static void buf_patch64(Buf *b, size_t off, uint64_t v) {
   }
 }
 
-static size_t align_up(size_t v, size_t align) {
-  if (align == 0u) {
-    return v;
+/* Overflow-checked alignment helper for layout arithmetic. */
+static int align_up_checked(size_t v, size_t align, size_t *out) {
+  if (out == NULL || align == 0u) {
+    return -1;
   }
   size_t rem = v % align;
-  return rem == 0u ? v : v + (align - rem);
+  if (rem == 0u) {
+    *out = v;
+    return 0;
+  }
+  size_t add = align - rem;
+  if (v > SIZE_MAX - add) {
+    return -1;
+  }
+  *out = v + add;
+  return 0;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -516,7 +579,7 @@ static size_t fd_emit_raw(Fd *fd, FastTpl tpl, uint64_t imm) {
   }
   const FastTemplate *t = &k_templates[(size_t)tpl];
   size_t start = fd->code.len;
-  if (buf_append(&fd->code, t->bytes, t->len) != 0) {
+  if (buf_append(&fd->code, t->bytes, t->len) != 0 || fd->code.oom) {
     fd_fail(fd, "out of memory");
     return 0;
   }
@@ -549,6 +612,10 @@ static size_t fd_emit_raw(Fd *fd, FastTpl tpl, uint64_t imm) {
       default:
         break;
     }
+    if (fd->code.oom) {
+      fd_fail(fd, "internal template patch failed");
+      return 0;
+    }
   }
   return start;
 }
@@ -578,7 +645,7 @@ static void fd_add_fixup(Fd *fd, FixKind kind, size_t off, size_t id,
   }
   if (fd->n_fixups == fd->cap_fixups) {
     size_t ncap = fd->cap_fixups == 0 ? 64u : fd->cap_fixups * 2u;
-    FdFixup *grown = (FdFixup *)realloc(fd->fixups, ncap * sizeof(FdFixup));
+    FdFixup *grown = (FdFixup *)FD_REALLOC(fd->fixups, ncap * sizeof(FdFixup));
     if (grown == NULL) {
       fd_fail(fd, "out of memory");
       return;
@@ -611,7 +678,7 @@ static size_t fd_codesym_get(Fd *fd, const char *name) {
   if (fd->n_csyms == fd->cap_csyms) {
     size_t ncap = fd->cap_csyms == 0 ? 32u : fd->cap_csyms * 2u;
     FdCodeSym *grown =
-        (FdCodeSym *)realloc(fd->csyms, ncap * sizeof(FdCodeSym));
+        (FdCodeSym *)FD_REALLOC(fd->csyms, ncap * sizeof(FdCodeSym));
     if (grown == NULL) {
       fd_fail(fd, "out of memory");
       return 0;
@@ -620,7 +687,7 @@ static size_t fd_codesym_get(Fd *fd, const char *name) {
     fd->cap_csyms = ncap;
   }
   size_t n = strlen(name);
-  char *copy = (char *)malloc(n + 1u);
+  char *copy = (char *)FD_MALLOC(n + 1u);
   if (copy == NULL) {
     fd_fail(fd, "out of memory");
     return 0;
@@ -683,7 +750,7 @@ static size_t fd_label_new(Fd *fd) {
   }
   if (fd->n_labels == fd->cap_labels) {
     size_t ncap = fd->cap_labels == 0 ? 64u : fd->cap_labels * 2u;
-    size_t *grown = (size_t *)realloc(fd->label_off, ncap * sizeof(size_t));
+    size_t *grown = (size_t *)FD_REALLOC(fd->label_off, ncap * sizeof(size_t));
     if (grown == NULL) {
       fd_fail(fd, "out of memory");
       return 0;
@@ -781,7 +848,7 @@ static void fd_add_dreloc(Fd *fd, size_t at, size_t target) {
   if (fd->n_drelocs == fd->cap_drelocs) {
     size_t ncap = fd->cap_drelocs == 0 ? 16u : fd->cap_drelocs * 2u;
     FdDataReloc *grown =
-        (FdDataReloc *)realloc(fd->drelocs, ncap * sizeof(FdDataReloc));
+        (FdDataReloc *)FD_REALLOC(fd->drelocs, ncap * sizeof(FdDataReloc));
     if (grown == NULL) {
       fd_fail(fd, "out of memory");
       return;
@@ -799,9 +866,9 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
   fd->n_globals = mod->n_globals;
   size_t ns = mod->n_strings == 0 ? 1u : mod->n_strings;
   size_t ng = mod->n_globals == 0 ? 1u : mod->n_globals;
-  fd->str_data = (size_t *)malloc(ns * sizeof(size_t));
-  fd->str_desc = (size_t *)malloc(ns * sizeof(size_t));
-  fd->global_off = (size_t *)malloc(ng * sizeof(size_t));
+  fd->str_data = (size_t *)FD_MALLOC(ns * sizeof(size_t));
+  fd->str_desc = (size_t *)FD_MALLOC(ns * sizeof(size_t));
+  fd->global_off = (size_t *)FD_MALLOC(ng * sizeof(size_t));
   if (fd->str_data == NULL || fd->str_desc == NULL ||
       fd->global_off == NULL) {
     fd_fail(fd, "out of memory");
@@ -846,7 +913,9 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
     size_t off = fd_data_zeros(fd, 16u);
     fd->str_desc[i] = off;
     fd_add_dreloc(fd, off, fd->str_data[i]);
-    buf_patch64(&fd->data, off + 8u, (uint64_t)mod->strings[i].len);
+    if (!fd->failed) {
+      buf_patch64(&fd->data, off + 8u, (uint64_t)mod->strings[i].len);
+    }
   }
   fd_data_align(fd, 8u);
   for (size_t i = 0; i < mod->n_globals; i++) {
@@ -854,7 +923,10 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
   }
   fd->off_heap_cur = fd_data_zeros(fd, 8u);
   fd->off_heap_end = fd_data_zeros(fd, 8u);
-  if (fd->failed) {
+  if (fd->failed || fd->data.oom) {
+    if (!fd->failed) {
+      fd_fail(fd, "out of memory");
+    }
     return 1;
   }
   return 0;
@@ -889,7 +961,7 @@ static void tstate_free(TState *s) {
 static int tstate_push(TState *s, uint32_t type) {
   if (s->depth == s->cap) {
     size_t ncap = s->cap == 0 ? 8u : s->cap * 2u;
-    uint32_t *grown = (uint32_t *)realloc(s->types, ncap * sizeof(uint32_t));
+    uint32_t *grown = (uint32_t *)FD_REALLOC(s->types, ncap * sizeof(uint32_t));
     if (grown == NULL) {
       return -1;
     }
@@ -916,7 +988,7 @@ static int state_assign(TState *dst, const TState *src, size_t **queue,
   dst->seen = 1;
   dst->depth = src->depth;
   if (src->depth > 0) {
-    dst->types = (uint32_t *)malloc(src->depth * sizeof(uint32_t));
+    dst->types = (uint32_t *)FD_MALLOC(src->depth * sizeof(uint32_t));
     if (dst->types == NULL) {
       return -1;
     }
@@ -925,7 +997,7 @@ static int state_assign(TState *dst, const TState *src, size_t **queue,
   }
   if (*qlen == *qcap) {
     size_t ncap = *qcap == 0 ? 32u : *qcap * 2u;
-    size_t *grown = (size_t *)realloc(*queue, ncap * sizeof(size_t));
+    size_t *grown = (size_t *)FD_REALLOC(*queue, ncap * sizeof(size_t));
     if (grown == NULL) {
       return -1;
     }
@@ -947,8 +1019,8 @@ static int analyze_function(Fd *fd, const LangIrModule *mod,
   memset(out, 0, sizeof(*out));
   size_t n = fn->n_instrs;
   size_t nmax = n == 0 ? 1u : n;
-  out->depth = (size_t *)malloc(nmax * sizeof(size_t));
-  out->top = (uint32_t *)malloc(nmax * sizeof(uint32_t));
+  out->depth = (size_t *)FD_MALLOC(nmax * sizeof(size_t));
+  out->top = (uint32_t *)FD_MALLOC(nmax * sizeof(uint32_t));
   if (out->depth == NULL || out->top == NULL) {
     analysis_free(out);
     fd_fail(fd, "out of memory in function analysis");
@@ -960,7 +1032,7 @@ static int analyze_function(Fd *fd, const LangIrModule *mod,
   }
   size_t *label_pos = NULL;
   if (fn->n_labels > 0) {
-    label_pos = (size_t *)malloc((size_t)fn->n_labels * sizeof(size_t));
+    label_pos = (size_t *)FD_MALLOC((size_t)fn->n_labels * sizeof(size_t));
     if (label_pos == NULL) {
       analysis_free(out);
       fd_fail(fd, "out of memory in function analysis");
@@ -975,7 +1047,7 @@ static int analyze_function(Fd *fd, const LangIrModule *mod,
       }
     }
   }
-  TState *states = (TState *)calloc(nmax, sizeof(TState));
+  TState *states = (TState *)FD_CALLOC(nmax, sizeof(TState));
   if (states == NULL) {
     free(label_pos);
     analysis_free(out);
@@ -1230,7 +1302,8 @@ static int analyze_function(Fd *fd, const LangIrModule *mod,
   free(queue);
   if (rc != 0) {
     analysis_free(out);
-    fd_fail(fd, "unsupported instruction in function analysis");
+    fd_fail(fd,
+            "unsupported instruction or out of memory in function analysis");
     return 1;
   }
   /* Upper bound on outgoing stack arguments across all calls. */
@@ -1930,14 +2003,29 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
   if (analyze_function(fd, mod, fn, &g.an) != 0) {
     goto cleanup;
   }
+  if (fn->n_locals > SIZE_MAX - g.an.max_depth ||
+      fn->n_locals + g.an.max_depth > SIZE_MAX / 8u ||
+      g.an.max_spill > SIZE_MAX / 8u) {
+    fd_fail(fd, "frame size overflow");
+    goto cleanup;
+  }
   size_t region = 8u * (fn->n_locals + g.an.max_depth);
   size_t outsz = 8u * g.an.max_spill;
-  size_t total = align_up(region + outsz, 16u);
+  if (region > SIZE_MAX - outsz) {
+    fd_fail(fd, "frame size overflow");
+    goto cleanup;
+  }
+  size_t total = 0;
+  if (align_up_checked(region + outsz, 16u, &total) != 0 ||
+      total > (size_t)INT32_MAX) {
+    fd_fail(fd, "frame size overflow");
+    goto cleanup;
+  }
   g.framesize = (int32_t)total;
   g.epi_label = fd_label_new(fd);
   size_t nl = fn->n_labels == 0 ? 1u : (size_t)fn->n_labels;
-  g.ulabels = (size_t *)calloc(nl, sizeof(size_t));
-  g.ulabel_def = (unsigned char *)calloc(nl, 1u);
+  g.ulabels = (size_t *)FD_CALLOC(nl, sizeof(size_t));
+  g.ulabel_def = (unsigned char *)FD_CALLOC(nl, 1u);
   if (g.ulabels == NULL || g.ulabel_def == NULL) {
     fd_fail(fd, "out of memory");
     goto cleanup;
@@ -2360,15 +2448,22 @@ static void emit_rt_alloc(Fd *fd) {
   (void)fd_begin_code(fd, "__lang_rt_alloc");
   size_t lbl_slow = fd_label_new(fd);
   size_t lbl_mmap = fd_label_new(fd);
+  /* Reject sizes whose +7/-8 rounding would wrap: aligned < raw. */
   fd_plain(fd, TPL_MOV_RAX_RDI);
+  fd_plain(fd, TPL_MOV_RDX_RAX);
   fd_imm32(fd, TPL_ADD_RAX_IMM32, 7u);
   fd_imm32(fd, TPL_AND_RAX_IMM32, (uint32_t)(int32_t)-8);
+  fd_plain(fd, TPL_CMP_RAX_RDX);
+  fd_emit_label(fd, TPL_JB_REL32, fd->lbl_trap_oom);
   fd_emit_rip(fd, TPL_LEA_RIP_RCX, fd->off_heap_cur);
   fd_plain(fd, TPL_MOV_RCX_PTR_TO_RDX);
   fd_plain(fd, TPL_TEST_RDX_RDX);
   fd_emit_label(fd, TPL_JE_REL32, lbl_slow);
   fd_plain(fd, TPL_MOV_RSI_RDX);
   fd_plain(fd, TPL_ADD_RSI_RAX);
+  /* Detect heap_cur + size wrap before the range check. */
+  fd_plain(fd, TPL_CMP_RSI_RDX);
+  fd_emit_label(fd, TPL_JB_REL32, fd->lbl_trap_oom);
   fd_emit_rip(fd, TPL_LEA_RIP_R8, fd->off_heap_end);
   fd_plain(fd, TPL_MOV_R8_MEM_TO_R9);
   fd_plain(fd, TPL_CMP_RSI_R9);
@@ -2391,8 +2486,8 @@ static void emit_rt_alloc(Fd *fd) {
   fd_imm64(fd, TPL_MOV_IMM64_R9, 0u);
   fd_imm64(fd, TPL_MOV_IMM64_RAX, 9u);
   fd_plain(fd, TPL_SYSCALL);
-  fd_plain(fd, TPL_TEST_RAX_RAX);
-  fd_emit_label(fd, TPL_JS_REL32, fd->lbl_trap_oom);
+  fd_imm32(fd, TPL_CMP_RAX_IMM32, (uint32_t)(int32_t)-4095);
+  fd_emit_label(fd, TPL_JAE_REL32, fd->lbl_trap_oom);
   fd_plain(fd, TPL_POP_RCX);
   fd_plain(fd, TPL_POP_RDX);
   fd_plain(fd, TPL_MOV_RSI_RAX);
@@ -2767,6 +2862,10 @@ static int fd_resolve(Fd *fd, size_t code_off, size_t data_off) {
       }
       target = (int64_t)data_off + (int64_t)f->id;
     }
+    if (f->off > fd->code.len || fd->code.len - f->off < 4u) {
+      fd_fail(fd, "fixup offset out of range");
+      return 1;
+    }
     int64_t base = f->kind == FIX_DATA_RIP ? (int64_t)code_off : 0;
     int64_t disp = target + f->addend - (base + (int64_t)f->off + 4);
     if (disp < INT32_MIN || disp > INT32_MAX) {
@@ -2786,25 +2885,48 @@ static int fd_resolve(Fd *fd, size_t code_off, size_t data_off) {
                     (uint64_t)dr->target;
     buf_patch64(&fd->data, dr->at, addr);
   }
+  if (fd->code.oom || fd->data.oom) {
+    fd_fail(fd, "out of memory resolving fixups");
+    return 1;
+  }
   return 0;
 }
 
 static int fd_write_elf(Fd *fd, FastDevResult *res) {
   size_t code_off = 64u + 2u * 56u;
   size_t code_len = fd->code.len;
-  size_t data_off = align_up(code_off + code_len, 0x1000u);
-  size_t total_data = align_up(fd->data.len, 8u);
+  if (code_len > SIZE_MAX - code_off) {
+    fd_fail(fd, "image layout overflow");
+    return 1;
+  }
+  size_t data_off = 0;
+  if (align_up_checked(code_off + code_len, 0x1000u, &data_off) != 0) {
+    fd_fail(fd, "image layout overflow");
+    return 1;
+  }
+  size_t total_data = 0;
+  if (align_up_checked(fd->data.len, 8u, &total_data) != 0 ||
+      total_data > SIZE_MAX - data_off) {
+    fd_fail(fd, "image layout overflow");
+    return 1;
+  }
   if (fd_resolve(fd, code_off, data_off) != 0) {
     return 1;
   }
   size_t start_id = fd_codesym_get(fd, "_start");
-  if (fd->failed || !fd->csyms[start_id].defined) {
+  if (fd->failed || start_id >= fd->n_csyms ||
+      !fd->csyms[start_id].defined) {
     fd_fail(fd, "missing _start entry symbol");
     return 1;
   }
   uint64_t entry_vaddr = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)code_off +
                          (uint64_t)fd->csyms[start_id].off;
   uint64_t data_vaddr = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)data_off;
+  size_t image_size = data_off + total_data;
+  if (image_size < code_off) {
+    fd_fail(fd, "image layout overflow");
+    return 1;
+  }
   Buf out;
   memset(&out, 0, sizeof(out));
   int rc = 0;
@@ -2812,11 +2934,11 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
       buf_append(&out, fd->code.data, code_len) != 0 ||
       (out.len < data_off && buf_zeros(&out, data_off - out.len) != 0) ||
       buf_append(&out, fd->data.data, fd->data.len) != 0 ||
-      (out.len < data_off + total_data &&
-       buf_zeros(&out, data_off + total_data - out.len) != 0)) {
+      (out.len < image_size &&
+       buf_zeros(&out, image_size - out.len) != 0)) {
     rc = 1;
   }
-  if (rc != 0) {
+  if (rc != 0 || out.oom) {
     buf_free(&out);
     fd_fail(fd, "out of memory");
     return 1;
@@ -2855,6 +2977,14 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   buf_patch64(&out, ph1 + 32u, (uint64_t)total_data);
   buf_patch64(&out, ph1 + 40u, (uint64_t)total_data);
   buf_patch64(&out, ph1 + 48u, 0x1000u);
+  if (out.oom || fd->code.oom || fd->data.oom || fd->failed ||
+      out.len != image_size) {
+    if (!fd->failed) {
+      fd_fail(fd, "out of memory writing ELF image");
+    }
+    buf_free(&out);
+    return 1;
+  }
   fd->stats.code_bytes = code_len;
   fd->stats.data_bytes = fd->data.len;
   fd->stats.image_bytes = out.len;

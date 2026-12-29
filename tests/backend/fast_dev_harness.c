@@ -6,6 +6,8 @@
  *   fast_dev_harness emit-both   <in.lore> <fast-out> <direct-out> [opt]
  *   fast_dev_harness stats       <in.lore> [opt]
  *   fast_dev_harness templates
+ *   fast_dev_harness oom-sweep   <in.lore> [max-iters]  (test-hooks build)
+ *   fast_dev_harness alloc-overflow <wrap|mmap> <out>
  */
 #include "backend/direct_x64.h"
 #include "backend/fast_dev.h"
@@ -16,6 +18,7 @@
 #include "ir/optimize.h"
 #include "ir/verify.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -191,12 +194,190 @@ static int print_stats(LangIrModule *irm, const char *path) {
   return 0;
 }
 
+#ifdef FAST_DEV_ENABLE_TEST_HOOKS
+static int run_oom_sweep(LangIrModule *irm, const char *path, size_t max_n) {
+  size_t failures = 0u;
+  for (size_t n = 0u; n < max_n; n++) {
+    LangIrIssueList issues;
+    lang_ir_issues_init(&issues);
+    FastDevResult res;
+    memset(&res, 0x5a, sizeof(res));
+    fast_dev_test_fail_alloc_after(n);
+    int rc = fast_dev_emit_result(irm, &res, &issues);
+    fast_dev_test_fail_alloc_after(SIZE_MAX);
+    if (rc == 0) {
+      if (res.image == NULL || res.len < 64u ||
+          memcmp(res.image, "\x7f" "ELF", 4) != 0) {
+        fprintf(stderr, "oom-sweep: successful result malformed at n=%zu\n", n);
+        fast_dev_free(res.image);
+        lang_ir_issues_free(&issues);
+        return 1;
+      }
+      fast_dev_free(res.image);
+      printf("success_at=%zu failures=%zu\n", n, failures);
+      lang_ir_issues_free(&issues);
+      return 0;
+    }
+    if (res.image != NULL || res.len != 0u || res.entry_vaddr != 0u ||
+        res.stats.image_bytes != 0u) {
+      fprintf(stderr,
+              "oom-sweep: failed emission left result fields at n=%zu\n", n);
+      fast_dev_free(res.image);
+      lang_ir_issues_free(&issues);
+      return 1;
+    }
+    if (issues.count == 0u) {
+      fprintf(stderr, "oom-sweep: failure at n=%zu had no diagnostics\n", n);
+      lang_ir_issues_free(&issues);
+      return 1;
+    }
+    int has_oom = 0;
+    for (size_t i = 0u; i < issues.count; i++) {
+      if (strstr(issues.items[i].message, "out of memory") != NULL) {
+        has_oom = 1;
+      }
+    }
+    if (!has_oom) {
+      fprintf(stderr,
+              "oom-sweep: failure at n=%zu missing out-of-memory diagnostic: "
+              "%s\n",
+              n, issues.items[0].message);
+      lang_ir_issues_free(&issues);
+      return 1;
+    }
+    if (n == 0u) {
+      uint8_t *ob = (uint8_t *)&n;
+      size_t ol = 123u;
+      LangIrIssueList issues2;
+      lang_ir_issues_init(&issues2);
+      fast_dev_test_fail_alloc_after(0u);
+      int rc2 = fast_dev_emit_executable(irm, &ob, &ol, &issues2);
+      fast_dev_test_fail_alloc_after(SIZE_MAX);
+      if (rc2 == 0 || ob != NULL || ol != 0u || issues2.count == 0u) {
+        fprintf(stderr,
+                "oom-sweep: emit_executable failure path did not clear "
+                "outputs at n=0\n");
+        lang_ir_issues_free(&issues2);
+        lang_ir_issues_free(&issues);
+        return 1;
+      }
+      lang_ir_issues_free(&issues2);
+    }
+    failures++;
+    lang_ir_issues_free(&issues);
+  }
+  fprintf(stderr, "oom-sweep: %s exceeded %zu allocations without success\n",
+          path, max_n);
+  return 1;
+}
+#endif
+
+static char *fdharness_strdup(const char *s) {
+  size_t n = strlen(s) + 1u;
+  char *p = (char *)malloc(n);
+  if (p != NULL) {
+    memcpy(p, s, n);
+  }
+  return p;
+}
+
+static LangIrModule *build_alloc_case_module(const char *kind) {
+  int wrap = kind != NULL && strcmp(kind, "wrap") == 0;
+  if (!wrap && (kind == NULL || strcmp(kind, "mmap") != 0)) {
+    return NULL;
+  }
+  LangIrModule *m = (LangIrModule *)calloc(1, sizeof(*m));
+  if (m == NULL) {
+    return NULL;
+  }
+  m->cap_types = 16u;
+  m->types = (LangIrType *)calloc(m->cap_types, sizeof(LangIrType));
+  m->cap_funcs = 2u;
+  m->funcs = (LangIrFunction *)calloc(2u, sizeof(LangIrFunction));
+  if (m->types == NULL || m->funcs == NULL) {
+    free(m->types);
+    free(m->funcs);
+    free(m);
+    return NULL;
+  }
+  for (unsigned i = 0; i < LANG_IR_PRIM_COUNT; i++) {
+    m->types[i].kind = (LangIrTypeKind)i;
+    m->types[i].elem = LANG_IR_NO_INDEX;
+    m->types[i].len = 0;
+  }
+  m->n_types = LANG_IR_PRIM_COUNT;
+  m->n_funcs = 2u;
+  LangIrFunction *alloc = &m->funcs[0];
+  alloc->name = fdharness_strdup("__lang_rt_alloc");
+  alloc->param_types = (uint32_t *)calloc(1u, sizeof(uint32_t));
+  alloc->is_extern = 1;
+  alloc->ret_type = LIR_T_I64;
+  alloc->n_params = 1u;
+  LangIrFunction *main_fn = &m->funcs[1];
+  main_fn->name = fdharness_strdup("main");
+  main_fn->ret_type = LIR_T_I32;
+  main_fn->n_instrs = 5u;
+  main_fn->instrs = (LangIrInstr *)calloc(5u, sizeof(LangIrInstr));
+  if (alloc->name == NULL || alloc->param_types == NULL ||
+      main_fn->name == NULL || main_fn->instrs == NULL) {
+    lang_ir_module_free(m);
+    return NULL;
+  }
+  alloc->param_types[0] = LIR_T_I64;
+  for (size_t i = 0; i < main_fn->n_instrs; i++) {
+    main_fn->instrs[i].op = LIR_NOP;
+    main_fn->instrs[i].type = LANG_IR_NO_INDEX;
+    main_fn->instrs[i].line = 1;
+    main_fn->instrs[i].col = 1;
+  }
+  LangIrInstr *in = main_fn->instrs;
+  in[0].op = LIR_PUSH_I64;
+  in[0].type = LIR_T_I64;
+  in[0].i64 = wrap ? INT64_C(-1) : INT64_MAX;
+  in[1].op = LIR_CALL;
+  in[1].type = LIR_T_I64;
+  in[1].a = 0u;
+  in[1].b = 1u;
+  in[2].op = LIR_POP;
+  in[3].op = LIR_PUSH_I32;
+  in[3].type = LIR_T_I32;
+  in[3].i64 = 0;
+  in[4].op = LIR_RET;
+  in[4].type = LIR_T_I32;
+  return m;
+}
+
+static int run_alloc_overflow(const char *kind, const char *out_path) {
+  LangIrModule *m = build_alloc_case_module(kind);
+  if (m == NULL) {
+    fprintf(stderr, "harness: invalid alloc-overflow case '%s'\n",
+            kind != NULL ? kind : "(null)");
+    return 2;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int rc = fast_dev_emit_executable(m, &buf, &len, &issues);
+  if (rc != 0) {
+    lang_ir_issues_print(stderr, &issues, "alloc-overflow.lore", 0);
+  } else {
+    rc = write_file(out_path, buf, len);
+  }
+  fast_dev_free(buf);
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(m);
+  return rc;
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: fast_dev_harness templates | "
                     "stats <in.lore> [opt] | emit-fast <in.lore> <out> [opt] | "
                     "emit-direct <in.lore> <out> [opt] | "
-                    "emit-both <in.lore> <fast-out> <direct-out> [opt]\n");
+                    "emit-both <in.lore> <fast-out> <direct-out> [opt] | "
+                    "oom-sweep <in.lore> [max-iters] | "
+                    "alloc-overflow <wrap|mmap> <out>\n");
     return 2;
   }
   const char *cmd = argv[1];
@@ -225,6 +406,29 @@ int main(int argc, char **argv) {
   }
   const char *in = argv[2];
   int opt = 0;
+  if (strcmp(cmd, "alloc-overflow") == 0) {
+    if (argc < 4) {
+      return 2;
+    }
+    return run_alloc_overflow(argv[2], argv[3]);
+  }
+  if (strcmp(cmd, "oom-sweep") == 0) {
+#ifdef FAST_DEV_ENABLE_TEST_HOOKS
+    size_t max_n = argc >= 4 ? (size_t)strtoull(argv[3], NULL, 10) : 100000u;
+    LangIrModule *irm = NULL;
+    int rc = compile_ir(in, 0, &irm);
+    if (rc != 0) {
+      return rc;
+    }
+    rc = run_oom_sweep(irm, in, max_n);
+    lang_ir_module_free(irm);
+    return rc;
+#else
+    fprintf(stderr, "fast_dev_harness: oom-sweep requires "
+                    "-DFAST_DEV_ENABLE_TEST_HOOKS\n");
+    return 2;
+#endif
+  }
   if (strcmp(cmd, "stats") == 0) {
     if (argc >= 4) {
       opt = atoi(argv[3]);

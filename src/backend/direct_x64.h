@@ -69,6 +69,21 @@ int direct_x64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
 /* Release a buffer returned by direct_x64_emit_object/executable. */
 void direct_x64_free(uint8_t *buf);
 
+/* Run the direct stack-depth/type analyzer over every non-extern function in
+ * `mod` without emitting code.  Returns 0 when all functions are well formed;
+ * malformed IR returns nonzero and appends E0000 diagnostics to `issues`. */
+int direct_x64_analyze_module(const LangIrModule *mod,
+                              LangIrIssueList *issues);
+
+/* Encode a small position-independent x86-64 probe function exercising the
+ * SSE2 encoder helpers across the full XMM0..XMM15 register set (XMM8..XMM15
+ * require REX.R/REX.B extension bits).  The returned bytes are a raw SysV
+ * function `uint64_t probe(void)` with no fixups; callers may map them
+ * executable to verify the encoding at runtime.  Returns 0 on success and
+ * stores a malloc'd buffer released with direct_x64_free(). */
+int direct_x64_encode_xmm_high_probe(uint8_t **out_buf, size_t *out_len,
+                                     LangIrIssueList *issues);
+
 /* Fixed base virtual address of emitted executables. */
 #define DIRECT_X64_BASE_VADDR 0x400000u
 

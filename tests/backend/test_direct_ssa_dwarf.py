@@ -4,12 +4,27 @@ from __future__ import annotations
 
 import os
 import re
+import resource
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+SRC = ROOT / "src"
 LANG = ROOT / "build" / "lang"
+DIRECT_HARNESS = ROOT / "tests" / "backend" / "direct_harness.c"
+
+CFLAGS = [
+    "-std=c11",
+    f"-I{SRC}",
+    "-D_POSIX_C_SOURCE=200809L",
+    "-D_DEFAULT_SOURCE=1",
+    "-Wall", "-Wextra", "-Wpedantic", "-Wshadow", "-Wconversion",
+    "-Wcast-qual", "-Wstrict-prototypes", "-Wmissing-prototypes",
+    "-Wvla", "-Wformat=2", "-fno-common",
+    "-Werror=implicit-function-declaration", "-Werror",
+]
 
 SAMPLE = """fn mix(a: i32, b: i32) -> i32 {
     i32 x = a + b;
@@ -75,6 +90,48 @@ def run(cmd, **kw):
 def check(cond, msg):
     if not cond:
         raise AssertionError(msg)
+
+
+def compile_direct_harness(tmp: Path) -> Path:
+    cc = os.environ.get("CC", "cc")
+    out = tmp / "direct_harness"
+    sources = [DIRECT_HARNESS, SRC / "backend" / "direct_x64.c",
+               SRC / "backend" / "dwarf_line.c"]
+    sources += sorted((SRC / "frontend").glob("*.c"))
+    sources += sorted((SRC / "ir").glob("*.c"))
+    cmd = [cc, *CFLAGS, *[str(p) for p in sources], "-o", str(out)]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(res.stdout)
+        print(res.stderr)
+        raise AssertionError("direct harness compilation failed")
+    if res.stderr.strip():
+        raise AssertionError(f"compiler emitted warnings:\n{res.stderr}")
+    return out
+
+
+def parse_text_section(path: Path):
+    res = run(["readelf", "-SW", str(path)])
+    check(res.returncode == 0, f"readelf -SW failed: {res.stderr}")
+    for line in res.stdout.splitlines():
+        m = re.search(
+            r"\[\s*\d+\]\s+\.text\s+\S+\s+([0-9a-fA-F]+)\s+"
+            r"([0-9a-fA-F]+)\s+([0-9a-fA-F]+)", line)
+        if m:
+            addr, off, size = (int(m.group(i), 16) for i in (1, 2, 3))
+            return addr, off, size
+    raise AssertionError(f"missing .text section in {path}:\n{res.stdout}")
+
+
+def parse_decoded_rows(path: Path):
+    res = run(["readelf", "--debug-dump=decodedline", str(path)])
+    check(res.returncode == 0, f"readelf decodedline failed: {res.stderr}")
+    rows = []
+    for line in res.stdout.splitlines():
+        m = re.match(r"^\s*\S+\s+(\d+|-)\s+(0x[0-9a-fA-F]+)\b", line)
+        if m:
+            rows.append((m.group(1), int(m.group(2), 16)))
+    return res.stdout, rows
 
 
 def build_emit(src: Path, out: Path, emit: str):
@@ -179,6 +236,153 @@ def main() -> int:
               f"spill loop mismatch: rc={srun.returncode} out={srun.stdout!r}")
         check(int(line_call) == sum(vals[k] * (k + 1) for k in range(8)),
               f"8-arg call mismatch: {line_call!r}")
+
+        # 5. XMM8..XMM15 encoding execution regression: the probe mixes high
+        #    XMM registers with low sentinels so missing REX.R/REX.B bits
+        #    produce a different value.
+        harness = compile_direct_harness(tmpd)
+        probe = run([str(harness), "xmm-high-probe"])
+        check(probe.returncode == 0,
+              f"xmm probe failed: rc={probe.returncode} "
+              f"stderr={probe.stderr!r}")
+        check(probe.stdout.strip() == "3f9b",
+              f"unexpected XMM8-XMM15 probe result: {probe.stdout!r}")
+
+        # 6. Malformed-IR diagnostics from the direct stack analyzer and the
+        #    public emit path (diagnostics, never silent fallback).
+        malformed = [
+            ("underflow", "stack underflow", "stack underflow"),
+            ("type-mismatch", "type mismatch", "type mismatch"),
+            ("bad-call", "call target", "call target"),
+            ("bad-builtin", "invalid builtin call", "builtin"),
+            ("bad-label", "jump target label", "jump target label"),
+            ("unresolved-label", "jump target label", "never defined"),
+            ("duplicate-label", "duplicate definition of label",
+             "duplicate definition of label"),
+        ]
+        for case, analyze_needle, emit_needle in malformed:
+            ar = run([str(harness), "analyze", case])
+            check(ar.returncode == 1,
+                  f"analyze {case}: expected rc=1, got {ar.returncode} "
+                  f"out={ar.stdout!r} err={ar.stderr!r}")
+            check("E0000" in ar.stderr and analyze_needle in ar.stderr,
+                  f"analyze {case}: missing diagnostic {analyze_needle!r}: "
+                  f"{ar.stderr!r}")
+            m = re.search(r"rc=1 issues=(\d+)", ar.stdout)
+            check(m and int(m.group(1)) >= 1,
+                  f"analyze {case}: issue count missing: {ar.stdout!r}")
+            mr = run([str(harness), "malformed", case])
+            check(mr.returncode == 1,
+                  f"malformed {case}: expected clean rejection rc=1, got "
+                  f"{mr.returncode} err={mr.stderr!r}")
+            check("E0000" in mr.stderr and emit_needle in mr.stderr,
+                  f"malformed {case}: missing diagnostic {emit_needle!r}: "
+                  f"{mr.stderr!r}")
+        print("malformed IR diagnostics: OK")
+
+        # 7. Debug-line zeros/NOP/POP/labels and function-end clamping: the
+        #    synthetic function has zero-code trailing rows with line numbers
+        #    11..13/90..92 that must not appear, unique increasing addresses,
+        #    and a sequence end no larger than the .text end.
+        for mode in ("obj", "exe"):
+            out = tmpd / f"edge.{mode}"
+            er = run([str(harness), f"debug-edge-{mode}", str(out)])
+            check(er.returncode == 0,
+                  f"debug-edge-{mode} failed: {er.stderr!r}")
+            addr, _off, size = parse_text_section(out)
+            check(size > 0, f"{mode}: empty .text")
+            dec, rows = parse_decoded_rows(out)
+            lines = {tok for tok, _a in rows}
+            for present in ("10", "14"):
+                check(present in lines,
+                      f"{mode}: missing expected line {present}:\n{dec}")
+            for absent in ("11", "12", "13", "90", "91", "92"):
+                check(absent not in lines,
+                      f"{mode}: zero-code/unreachable line {absent} got a "
+                      f"row:\n{dec}")
+            check(rows, f"{mode}: no decoded rows")
+            prev = None
+            end_rows = []
+            for tok, a in rows:
+                if prev is not None:
+                    check(a > prev, f"{mode}: duplicate/non-increasing row "
+                                    f"address {a:#x} after {prev:#x}:\n{dec}")
+                prev = a
+                if tok == "-":
+                    end_rows.append(a)
+                else:
+                    check(addr <= a < addr + size,
+                          f"{mode}: row {a:#x} outside .text "
+                          f"[{addr:#x},{addr + size:#x})")
+            check(len(end_rows) == 1,
+                  f"{mode}: expected one sequence end, got {end_rows}")
+            end_a = end_rows[0]
+            check(end_a <= addr + size,
+                  f"{mode}: end sequence {end_a:#x} exceeds .text end "
+                  f"{addr + size:#x}")
+            check(end_a > max(a for t, a in rows if t != "-"),
+                  f"{mode}: end sequence not after last code row")
+            if mode == "exe":
+                os.chmod(out, 0o755)
+                rr = run([str(out)])
+                check(rr.returncode == 0 and rr.stdout == "",
+                      f"debug-edge exe run failed: rc={rr.returncode} "
+                      f"out={rr.stdout!r} err={rr.stderr!r}")
+        print("debug-line zero-code/end clamping: OK")
+
+        # 8. Runtime allocator hardening: a synthetic executable calls
+        #    __lang_rt_alloc with a size that wraps the +7/-8 alignment
+        #    ("wrap") or cannot be mapped ("mmap"); both must trap with the
+        #    out-of-memory diagnostic and exit 1.
+        for kind in ("wrap", "mmap"):
+            ov = tmpd / f"alloc_{kind}"
+            orr = run([str(harness), "alloc-overflow", kind, str(ov)])
+            check(orr.returncode == 0,
+                  f"alloc-overflow {kind} emit failed: {orr.stderr!r}")
+            os.chmod(ov, 0o755)
+            orun = run([str(ov)], timeout=10)
+            check(orun.returncode == 1 and "out of memory" in orun.stderr,
+                  f"alloc-overflow {kind}: expected OOM trap, got "
+                  f"rc={orun.returncode} out={orun.stdout!r} "
+                  f"err={orun.stderr!r}")
+        print("runtime allocator overflow/mmap traps: OK")
+
+        # 9. Runtime mmap failure trap path under RLIMIT_AS: force the bump
+        #    allocator's mmap to fail and verify the out-of-memory trap.
+        oom_src = tmpd / "oom.lore"
+        oom_src.write_text("""fn main() -> i32 {
+  i32[32] a = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+  i32 i = 0;
+  while i < 200000 {
+    a[0] = a[0] + 1;
+    a = a;
+    i = i + 1;
+  }
+  print_i32(a[0]);
+  print_nl();
+  return 0;
+}
+""", encoding="utf-8")
+        oom_exe = tmpd / "oom"
+        brs = run([str(LANG), "build", "-O0", str(oom_src), "-o",
+                   str(oom_exe)])
+        check(brs.returncode == 0, f"oom program build failed: {brs.stderr}")
+        ok = run([str(oom_exe)])
+        check(ok.returncode == 0 and ok.stdout == "200000\n",
+              f"oom program normal run: rc={ok.returncode} out={ok.stdout!r}")
+        if hasattr(resource, "RLIMIT_AS"):
+            def _limit():
+                lim = 2 * 1024 * 1024
+                resource.setrlimit(resource.RLIMIT_AS, (lim, lim))
+            oom = run([str(oom_exe)], preexec_fn=_limit, timeout=10)
+            check(oom.returncode == 1 and oom.stdout == "",
+                  f"oom trap: rc={oom.returncode} out={oom.stdout!r} "
+                  f"err={oom.stderr!r}")
+            check("out of memory" in oom.stderr,
+                  f"oom trap missing diagnostic: {oom.stderr!r}")
+            print("runtime mmap OOM trap: OK")
+        else:
+            print("runtime mmap OOM trap: skipped (no RLIMIT_AS)")
 
     print("direct SSA + DWARF line tests: OK")
     return 0

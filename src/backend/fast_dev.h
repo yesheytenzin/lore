@@ -86,6 +86,14 @@ const char *fast_dev_template_name(size_t index);
 int fast_dev_template_info(size_t index, const char **name,
                            const uint8_t **bytes, size_t *len);
 
+#ifdef FAST_DEV_ENABLE_TEST_HOOKS
+/* Test-only fault injection: fail every fast_dev allocation starting at the
+ * (successful_allocs+1)-th allocation attempt in the next emission.  Pass
+ * SIZE_MAX (or call with a new value) to reset; sequence resets on each call.
+ * Only present when fast_dev.c is compiled with FAST_DEV_ENABLE_TEST_HOOKS. */
+void fast_dev_test_fail_alloc_after(size_t successful_allocs);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

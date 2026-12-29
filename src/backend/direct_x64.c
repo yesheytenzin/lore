@@ -3178,10 +3178,24 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi) {
     cg_fail(cg, "function analysis failed");
     return;
   }
+  if (fn->n_locals > SIZE_MAX - g.an.max_depth ||
+      fn->n_locals + g.an.max_depth > SIZE_MAX / 8u ||
+      g.an.max_spill > SIZE_MAX / 8u) {
+    cg_fail(cg, "frame size overflow");
+    goto cleanup;
+  }
   size_t region = 8u * (fn->n_locals + g.an.max_depth);
   size_t outsz = 8u * g.an.max_spill;
+  if (region > SIZE_MAX - outsz || region + outsz > SIZE_MAX - 15u) {
+    cg_fail(cg, "frame size overflow");
+    goto cleanup;
+  }
   size_t total = region + outsz;
   total = (total + 15u) & ~(size_t)15u;
+  if (total > (size_t)INT32_MAX) {
+    cg_fail(cg, "frame size overflow");
+    goto cleanup;
+  }
   g.framesize = (int32_t)total;
   g.epi_label = cg_label_new(cg);
   size_t nl = fn->n_labels == 0 ? 1u : (size_t)fn->n_labels;
@@ -4997,6 +5011,9 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
 
 static void emit_rt_alloc(Cg *cg) {
   (void)cg_begin_code(cg, "__lang_rt_alloc", 0, 1);
+  /* Reject sizes whose 8-byte rounding would wrap (rdi > SIZE_MAX - 7). */
+  x_alu_imm(cg, ALU_CMP, 1, RDI, -8);
+  x_jcc_label(cg, CC_A, cg->lbl_trap_oom);
   x_mov_rr(cg, RAX, RDI);
   x_alu_imm(cg, ALU_ADD, 1, RAX, 7);
   x_alu_imm(cg, ALU_AND, 1, RAX, -8);
@@ -5007,6 +5024,9 @@ static void emit_rt_alloc(Cg *cg) {
   x_jcc_label(cg, CC_E, slow);
   x_mov_rr(cg, RSI, RDX);
   x_alu_rr(cg, ALU_ADD, 1, RSI, RAX);
+  /* Guard heap_cur + size overflow before the bump-pointer range test. */
+  x_alu_rr(cg, ALU_CMP, 1, RSI, RDX);
+  x_jcc_label(cg, CC_B, cg->lbl_trap_oom);
   x_lea_rip(cg, R9, cg->ds_heap_end, 0);
   x_mov_rm(cg, R10, R9, 0);
   x_alu_rr(cg, ALU_CMP, 1, RSI, R10);
@@ -5030,8 +5050,10 @@ static void emit_rt_alloc(Cg *cg) {
   x_alu_rr(cg, ALU_XOR, 0, R9, R9);
   x_mov_imm32(cg, RAX, 9u);
   x_syscall(cg);
-  x_test_rr(cg, 1, RAX, RAX);
-  x_jcc_label(cg, CC_S, cg->lbl_trap_oom);
+  /* Linux returns -errno in [-4095, -1]; treat that whole unsigned range as
+   * an allocation failure and trap with the out-of-memory diagnostic. */
+  x_alu_imm(cg, ALU_CMP, 1, RAX, -4095);
+  x_jcc_label(cg, CC_AE, cg->lbl_trap_oom);
   x_pop(cg, RCX); /* mmap length */
   x_pop(cg, RDX); /* aligned allocation size */
   x_mov_rr(cg, RSI, RAX);
@@ -6201,6 +6223,119 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   }
   *out_buf = out.data;
   *out_len = out.len;
+  return 0;
+}
+
+/* Encode a deterministic SysV probe function that exercises the SSE2
+ * encoder across XMM0..XMM15.  High XMM registers use REX.R (ModRM.reg) and
+ * REX.B (ModRM.rm), so the probe mixes XMM8..15 with XMM0..7 sentinels and
+ * both GPR extension bits; wrong REX wiring yields a different result. */
+static uint64_t probe_f64_bits(double v) {
+  uint64_t bits = 0;
+  memcpy(&bits, &v, sizeof(bits));
+  return bits;
+}
+
+int direct_x64_encode_xmm_high_probe(uint8_t **out_buf, size_t *out_len,
+                                     LangIrIssueList *issues) {
+  if (out_buf == NULL || out_len == NULL) {
+    return 1;
+  }
+  *out_buf = NULL;
+  *out_len = 0u;
+  Cg cg;
+  memset(&cg, 0, sizeof(cg));
+  cg.issues = issues;
+  static const Reg load_gpr[8] = {RAX, RCX, RDX, RSI, RDI, R8, R9, R10};
+  static const double high_vals[8] = {10.0, 9.0, 20.0, 4.0,
+                                      7.0,  3.0, 30.0, 5.0};
+  static const double low_vals[8] = {2.0,   4.0,   8.0,   16.0,
+                                     32.0,  64.0,  128.0, 256.0};
+  /* Load XMM8..15 first, then XMM0..7 sentinels.  If REX extension bits were
+   * dropped the high loads would alias XMM0..7 and the sentinels below would
+   * overwrite them. */
+  for (int i = 0; i < 8; i++) {
+    x_mov_imm64(&cg, load_gpr[i], probe_f64_bits(high_vals[i]));
+    x_movq_gpr_xmm(&cg, load_gpr[i], 8 + i);
+  }
+  for (int i = 0; i < 8; i++) {
+    Reg g = (i % 2 == 0) ? R11 : RAX;
+    x_mov_imm64(&cg, g, probe_f64_bits(low_vals[i]));
+    x_movq_gpr_xmm(&cg, g, i);
+  }
+  /* Mixed high/low arithmetic: high XMM destination, low source. */
+  x_sse_arith(&cg, 0x58u, "addsd", 8, 0);  /* 10 + 2 = 12 */
+  x_sse_arith(&cg, 0x5Cu, "subsd", 9, 1);  /* 9 - 4 = 5 */
+  x_sse_arith(&cg, 0x59u, "mulsd", 10, 2); /* 20 * 8 = 160 */
+  x_sse_arith(&cg, 0x5Eu, "divsd", 11, 3); /* 4 / 16 = 0.25 */
+  x_sse_arith(&cg, 0x58u, "addsd", 12, 4); /* 7 + 32 = 39 */
+  x_sse_arith(&cg, 0x5Cu, "subsd", 13, 5); /* 3 - 64 = -61 */
+  x_sse_arith(&cg, 0x59u, "mulsd", 14, 6); /* 30 * 128 = 3840 */
+  x_sse_arith(&cg, 0x5Eu, "divsd", 15, 7); /* 5 / 256 = 0.01953125 */
+  /* High/high arithmetic (both REX.R and REX.B set). */
+  x_sse_arith(&cg, 0x58u, "addsd", 8, 9);   /* 17 */
+  x_sse_arith(&cg, 0x58u, "addsd", 10, 11); /* 160.25 */
+  x_sse_arith(&cg, 0x58u, "addsd", 12, 13); /* -22 */
+  x_sse_arith(&cg, 0x58u, "addsd", 14, 15); /* 3840.01953125 */
+  x_sse_arith(&cg, 0x58u, "addsd", 8, 10);  /* 177.25 */
+  x_sse_arith(&cg, 0x58u, "addsd", 12, 14); /* 3818.01953125 */
+  x_sse_arith(&cg, 0x58u, "addsd", 8, 12);  /* 3995.26953125 */
+  /* High/high cvtsd2ss / cvtss2sd round trip (value is exact in f32). */
+  x_cvtsd2ss(&cg, 14, 15);
+  x_cvtss2sd(&cg, 15, 14);
+  x_sse_arith(&cg, 0x58u, "addsd", 8, 15); /* 3995.2890625 */
+  /* Truncate to integer via XMM8 (REX.B), then compare against 3995.0
+   * built via cvtsi2sd into XMM13 (REX.R). */
+  x_cvttsd2si(&cg, RDX, 1, 8);
+  x_cvtsi2sd(&cg, 13, RDX, 1);
+  x_ucomisd(&cg, 13, 8);
+  x_setcc(&cg, CC_B, RAX);
+  x_movzx_rr8(&cg, RAX, RAX);
+  x_shift_imm(&cg, SH_SHL, 1, RAX, 12);
+  /* movq XMM15 -> R11 (both REX.R and REX.B) and compare exact bits. */
+  x_movq_xmm_gpr(&cg, 15, R11);
+  x_mov_imm64(&cg, RSI, UINT64_C(0x3F94000000000000));
+  x_alu_rr(&cg, ALU_CMP, 1, R11, RSI);
+  x_setcc(&cg, CC_E, RCX);
+  x_movzx_rr8(&cg, RCX, RCX);
+  x_shift_imm(&cg, SH_SHL, 1, RCX, 13);
+  x_alu_rr(&cg, ALU_OR, 1, RAX, RCX);
+  x_alu_rr(&cg, ALU_OR, 1, RAX, RDX);
+  x_ret(&cg);
+  if (cg.failed || cg.code.len == 0u) {
+    cg_free(&cg);
+    return 1;
+  }
+  uint8_t *out = (uint8_t *)malloc(cg.code.len);
+  if (out == NULL) {
+    cg_fail(&cg, "out of memory encoding XMM probe");
+    cg_free(&cg);
+    return 1;
+  }
+  memcpy(out, cg.code.data, cg.code.len);
+  *out_buf = out;
+  *out_len = cg.code.len;
+  cg_free(&cg);
+  return 0;
+}
+
+int direct_x64_analyze_module(const LangIrModule *mod,
+                              LangIrIssueList *issues) {
+  if (mod == NULL) {
+    return 1;
+  }
+  for (size_t i = 0; i < mod->n_funcs; i++) {
+    const LangIrFunction *fn = &mod->funcs[i];
+    if (fn->is_extern) {
+      continue;
+    }
+    FnAnalysis an;
+    int rc = analyze_function(mod, fn, &an, issues);
+    analysis_free(&an);
+    if (rc != 0) {
+      return 1;
+    }
+  }
   return 0;
 }
 

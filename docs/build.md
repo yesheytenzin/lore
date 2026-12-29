@@ -179,9 +179,20 @@ parallel binary encoder and AT&T GAS textual emitter:
 - SysV calling convention for calls/returns (up to 6 GP / 8 SSE register
   args, stack args beyond that);
 - raw Linux syscalls for I/O and heap allocation (`mmap`-backed arena with
-  bump pointer; failed `mmap` traps with "out of memory"); traps emit the
-  `R0001` (bounds), `R0002` (overflow/cast-out-of-range), `R0003`
-  (divide-by-zero) codes and exit `101`; assertion failures exit `1`;
+  bump pointer; size rounding overflow, `heap_cur + size` overflow, and
+  `mmap` errors in the Linux `[-4095, -1]` range all trap with "out of
+  memory" and exit `1`); traps emit the `R0001` (bounds), `R0002`
+  (overflow/cast-out-of-range), `R0003` (divide-by-zero) codes and exit
+  `101`; assertion failures exit `1`;
+- the SSE2 encoder accepts the full XMM0..XMM15 register set with REX.R/REX.B
+  extension bits; `direct_x64_encode_xmm_high_probe` emits a raw executable
+  probe mixing XMM8..15 with XMM0..7 sentinels, exercised at runtime by
+  `tests/backend/test_direct_ssa_dwarf.py`;
+- the stack-depth/type analyzer is also exposed as
+  `direct_x64_analyze_module` for fail-closed diagnostics; malformed IR
+  (stack underflow, type mismatch, invalid call/builtin/label) is rejected
+  by the analyzer or SSA validation with `E0000` issues instead of falling
+  back to code generation;
 - `direct_x64_emit_asm` emits deterministic GAS assembly;
 - an SSA-based lowering path (`lang_ssa_convert_function` + liveness +
   linear-scan allocation) assigns values to callee-saved registers or spill
@@ -199,13 +210,19 @@ parallel binary encoder and AT&T GAS textual emitter:
   section;
 - `direct_x64_free` releases emitter buffers.
 
+Debug-line rows are recorded only for instructions that actually emit code:
+zero-code NOP/POP/label rows and unreachable tails produce no rows, duplicate
+addresses are suppressed, row addresses are clamped to `.text`, and each
+function's end-sequence address is clamped to the function/text end.
+
 The direct backend covers scalars, recursion, arrays, structs, enums/match,
 strings, compound assignments, casts, bit operations, calls, `print_*`/
 `eprint_*`/`assert`/`str_*` builtins. Casts follow VM semantics: f64→integer
 traps `R0002` for NaN/infinity/out-of-range (`[-2^63, 2^64)`), unsigned
 targets map negative values to 0 and handle `>=2^63`, and f32 casts round
 via binary32. `str.len` canonicalizes its `u32` result, debug line rows are
-only recorded for emitted code, and encoder/OOM failures propagate. `lang
+only recorded for emitted code, malformed IR produces analyzer/SSA `E0000`
+diagnostics, and encoder/OOM failures propagate. `lang
 build` defaults to this backend.
 
 ## LLVM backend and release pipeline
@@ -239,7 +256,7 @@ to a fixed-name object.
 ## Fast development backend, min-size, linker, and librt
 
 - `src/backend/fast_dev.{h,c}` is a TPDE-style copy-and-patch x86-64
-  development backend (234 pre-encoded template stubs, deterministic ELF
+  development backend (240 pre-encoded template stubs, deterministic ELF
   executable) selected by `--backend=fast`.
 - `src/ir/min_size.{h,c}` implements the `--min-size` IR pass (reachability
   GC, dead globals/strings, duplicate string merge, identical-function
@@ -353,4 +370,7 @@ read/write, enums with payloads and match patterns/guards, string
 concat/`+`/len/index/comparison/`for`, string bounds trap `R0001`, assert
 failure runtime error, compound assignments, and `lang_run_native_file`.
 Backend foundations have dedicated Python test suites under `tests/backend/`
-and `tests/runtime/`.
+and `tests/runtime/`; in particular `test_direct_ssa_dwarf.py` covers SSA
+allocation, `.debug_line` zero-code/end clamping, XMM8..XMM15 encoding
+execution, malformed-IR diagnostics, runtime allocator overflow/mmap traps,
+and `test_fast_dev.py` covers copy-and-patch parity plus OOM fault injection.

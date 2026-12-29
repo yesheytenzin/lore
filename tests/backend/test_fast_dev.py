@@ -17,6 +17,7 @@ Standard library only.  Uses gcc/clang as the host C compiler; the emitted
 ELF executables are freestanding (no host libc/CRT).
 """
 import os
+import resource
 import struct
 import subprocess
 import sys
@@ -50,10 +51,10 @@ def fail(msg):
     raise AssertionError(msg)
 
 
-def run(cmd, env=None, timeout=30):
+def run(cmd, env=None, timeout=30, preexec_fn=None):
     return subprocess.run([str(c) for c in cmd], text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          env=env, timeout=timeout)
+                          env=env, timeout=timeout, preexec_fn=preexec_fn)
 
 
 def harness_sources():
@@ -67,7 +68,8 @@ def harness_sources():
 def compile_harness(tmp: Path) -> Path:
     cc = os.environ.get("CC", "cc")
     out = tmp / "fast_dev_harness"
-    cmd = [cc, *CFLAGS, *harness_sources(), "-o", str(out)]
+    cmd = [cc, *CFLAGS, "-DFAST_DEV_ENABLE_TEST_HOOKS",
+           *harness_sources(), "-o", str(out)]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         print(res.stdout)
@@ -403,6 +405,79 @@ fn main() -> i32 {
            parse_kv(s2.stdout):
             fail("fast backend statistics are not deterministic")
         print("determinism: OK")
+
+        # Fault-injected allocation failures: every fast-dev allocation in
+        # the emission pipeline is swept, and each failure must propagate as
+        # a nonzero return, no output buffer, and an out-of-memory diagnostic.
+        for sweep_fixture in (ROOT / "tests/vm/fib.lore",
+                              ROOT / "tests/stdlib/idioms_arrays_strings.lore"):
+            sw = run([harness, "oom-sweep", sweep_fixture], env=env)
+            if sw.returncode != 0:
+                fail(f"oom-sweep {sweep_fixture.name} failed: {sw.stderr}")
+            parts = sw.stdout.split()
+            if len(parts) < 2:
+                fail(f"bad oom-sweep output: {sw.stdout!r}")
+            success_at = int(parts[0].split("=")[1])
+            failures = int(parts[1].split("=")[1])
+            if success_at < 10 or failures != success_at:
+                fail(f"unexpected oom-sweep stats: {sw.stdout!r}")
+        print("oom fault injection: OK")
+
+        # Runtime allocator overflow/mmap-failure traps: a synthetic module
+        # calls __lang_rt_alloc with an alignment-wrapping size and with an
+        # unmappable size; both must exit 1 with the OOM diagnostic.
+        for kind in ("wrap", "mmap"):
+            ov = tmp / f"alloc_{kind}.fast"
+            res = run([harness, "alloc-overflow", kind, ov], env=env)
+            if res.returncode != 0:
+                fail(f"alloc-overflow {kind} emit failed: {res.stderr}")
+            ov.chmod(0o755)
+            orun = run([ov], timeout=10)
+            if orun.returncode != 1 or "out of memory" not in orun.stderr:
+                fail(f"alloc-overflow {kind}: expected OOM trap, got "
+                     f"rc={orun.returncode} out={orun.stdout!r} "
+                     f"err={orun.stderr!r}")
+        print("runtime allocator overflow/mmap traps: OK")
+
+        # Runtime mmap failure trap parity under RLIMIT_AS (both backends
+        # emit the same out-of-memory diagnostic and exit status).
+        oom_src = tmp / "oom_runtime.lore"
+        write_lore(oom_src, """fn main() -> i32 {
+  i32[32] a = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+  i32 i = 0;
+  while i < 200000 {
+    a[0] = a[0] + 1;
+    a = a;
+    i = i + 1;
+  }
+  print_i32(a[0]);
+  print_nl();
+  return 0;
+}
+""")
+        compare_case(harness, oom_src, tmp, "oom_runtime", "200000\n", 0,
+                     None, env=env)
+        if hasattr(resource, "RLIMIT_AS"):
+            def _limit():
+                lim = 2 * 1024 * 1024
+                resource.setrlimit(resource.RLIMIT_AS, (lim, lim))
+            lf = run([tmp / "oom_runtime.fast"], env=env, timeout=10,
+                     preexec_fn=_limit)
+            ld = run([tmp / "oom_runtime.direct"], env=env, timeout=10,
+                     preexec_fn=_limit)
+            if (lf.returncode, lf.stdout, lf.stderr) != \
+               (ld.returncode, ld.stdout, ld.stderr):
+                fail("fast/direct mmap-failure mismatch: "
+                     f"fast={lf.returncode},{lf.stdout!r},{lf.stderr!r} "
+                     f"direct={ld.returncode},{ld.stdout!r},{ld.stderr!r}")
+            if lf.returncode != 1 or lf.stdout != "" or \
+               "out of memory" not in lf.stderr:
+                fail(f"unexpected fast mmap-failure result: "
+                     f"rc={lf.returncode} out={lf.stdout!r} "
+                     f"err={lf.stderr!r}")
+            print("runtime mmap OOM trap parity: OK")
+        else:
+            print("runtime mmap OOM trap parity: skipped (no RLIMIT_AS)")
 
         # Programs without main are rejected cleanly (frontend/IR check).
         nomain = tmp / "nomain.lore"
