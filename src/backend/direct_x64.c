@@ -2528,7 +2528,8 @@ static void emit_rt_alloc(Cg *cg) {
   x_jcc_label(cg, CC_AE, mmap_lbl);
   x_mov_imm32(cg, RSI, 0x100000u);
   cg_label_def(cg, mmap_lbl);
-  x_push(cg, RSI);
+  x_push(cg, RAX); /* aligned allocation size */
+  x_push(cg, RSI); /* mmap length */
   x_alu_rr(cg, ALU_XOR, 0, RDI, RDI);
   x_mov_imm32(cg, RDX, 3u);
   x_mov_imm32(cg, R10, 0x22u);
@@ -2536,9 +2537,12 @@ static void emit_rt_alloc(Cg *cg) {
   x_alu_rr(cg, ALU_XOR, 0, R9, R9);
   x_mov_imm32(cg, RAX, 9u);
   x_syscall(cg);
-  x_pop(cg, RCX);
+  x_pop(cg, RCX); /* mmap length */
+  x_pop(cg, RDX); /* aligned allocation size */
+  x_mov_rr(cg, RSI, RAX);
+  x_alu_rr(cg, ALU_ADD, 1, RSI, RDX);
   x_lea_rip(cg, RDX, cg->ds_heap_cur, 0);
-  x_mov_mr(cg, RDX, 0, RAX);
+  x_mov_mr(cg, RDX, 0, RSI);
   x_mov_rr(cg, RSI, RAX);
   x_alu_rr(cg, ALU_ADD, 1, RSI, RCX);
   x_lea_rip(cg, RDX, cg->ds_heap_end, 0);
@@ -3102,7 +3106,7 @@ static int objsyms_add(ObjSyms *st, uint32_t name, uint8_t bind,
   }
   ObjSymEntry *e = &st->v[st->n];
   e->name = name;
-  e->info = (uint8_t)((bind << 4) | (type & 0xfu));
+  e->info = (uint8_t)(((unsigned)bind << 4) | ((unsigned)type & 0xfu));
   e->other = 0;
   e->shndx = shndx;
   e->value = value;
