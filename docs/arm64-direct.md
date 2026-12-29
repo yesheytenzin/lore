@@ -1,0 +1,250 @@
+# Direct ARM64 Backend
+
+`src/backend/arm64_direct.{h,c}` is the AArch64 direct backend for the Lang
+stack-machine IR (checklist item #6). It consumes a verified
+`LangIrModule` and lowers it directly to AArch64 machine code using only the
+existing `src/backend/arm64.{h,c}` encoder/ELF writers plus raw Linux
+AArch64 syscalls. No C is generated and no assembler, linker, libc or
+runtime library is required at compile time or in the emitted program.
+
+Three output forms are produced from the same lowering pass:
+
+- deterministic GAS-style textual AArch64 assembly (`--emit=asm` equivalent),
+- a relocatable ELF64 `EM_AARCH64` object (`ET_REL`),
+- a freestanding ELF64 `EM_AARCH64` executable (`ET_EXEC`, raw syscalls).
+
+## API
+
+```c
+#include "backend/arm64_direct.h"
+
+int direct_arm64_emit_asm(const LangIrModule *mod, FILE *out,
+                          LangIrIssueList *issues);
+int direct_arm64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
+                             size_t *out_len, LangIrIssueList *issues);
+int direct_arm64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
+                                 size_t *out_len, LangIrIssueList *issues);
+void direct_arm64_free(uint8_t *buf);
+```
+
+All emitters return `0` on success and nonzero on failure, appending
+diagnostics to `issues` when non-NULL. Buffers returned by the object and
+executable emitters are `malloc`-owned and released with
+`direct_arm64_free()`. Output is byte-identical for identical input: no
+timestamps, host pointers or paths are emitted.
+
+## Lowering and value model
+
+Every IR local, operand-stack slot and global is one 64-bit word:
+
+- `i32` values are canonical sign-extended 32-bit values; `u32` values are
+  zero-extended 32-bit values; `i64`/`u64` occupy the full word.
+- `bool` is `0` or `1`.
+- `f64` is stored as its raw IEEE-754 bit pattern (no SIMD/FP registers are
+  needed; see the software floating-point section below).
+- `str` is a pointer to a 16-byte `{data, len}` descriptor.
+- arrays, structs and enums are pointers to immutable heap blocks; updates
+  copy the block and return the new pointer, matching value semantics.
+
+Function bodies use a stack-slot lowering with a per-function frame:
+
+- `stp x29, x30, [sp, #-16]!` preserves the frame/link registers.
+- The frame holds an outgoing stack-argument area at `[sp, ...]`, then local
+  slots, then the operand stack; its size is 16-byte aligned.
+- `x0..x7` carry the first eight arguments; remaining arguments are stored in
+  the outgoing area at `[sp, #8*k]`. The callee reads them from its incoming
+  argument area. Returns use `x0`.
+- `x19..x28` are never touched, and `sp` is 16-byte aligned at every `bl`,
+  so the integer/pointer subset follows the AAPCS64 calling convention.
+- `f64` values are passed and returned as raw 64-bit bit patterns in the same
+  `x` registers rather than `v0..v7` because the shared `arm64.h` encoder does
+  not yet expose floating-point/SIMD instructions.
+
+A per-function reachability/stack-depth pass determines the maximum operand
+depth, local slots and outgoing spill area (including stack arguments for
+calls with more than eight parameters). Unreachable instructions are skipped.
+
+## Supported language/IR surface
+
+All verifier-accepted core IR instructions are implemented:
+
+- constants: `i32`, `i64`, `u32`, `u64`, `bool`, `f64`, string literals;
+- locals and globals (globals are zeroed BSS cells filled by the synthesized
+  init function, which runs after string descriptor initialisation);
+- integer arithmetic, checked signed overflow/divide-by-zero traps
+  (`R0002`/`R0003`), signed/unsigned division and remainder, bitwise ops,
+  shifts with x86-compatible count masking, unary negate/not/bit-not;
+- comparisons for integers, bools, strings (`__lang_rt_str_eq/cmp`) and
+  floating point, including IEEE NaN unordered semantics;
+- casts between integer widths, bool, and f64, plus narrow `i8/u8/i16/u16`
+  mask/sign-extension;
+- control flow (`label`, `jmp`, `jz`, `jnz`), `dup`, `pop`, calls and
+  recursion, `ret`;
+- arrays (`new/get/set` with `R0001` bounds checks and copy-on-write value
+  semantics), structs (`new/get/set`), enums (`new/tag/payload` using the
+  module's payload-prefix layout);
+- strings (`str.len`, `str.get` byte loads with bounds checks, equality,
+  ordering, concatenation);
+- builtins: `print_str/i32/i64/u32/u64/bool/nl`, `eprint_str/nl`, `assert`
+  (exit status 1 on failure), `str_len`, `str_concat`.
+
+Branch fixups are emitted through `arm64.h`; conditional traps use a local
+inverted conditional branch plus an unconditional `B` so shared trap targets
+are not limited by the `B.cond` range.
+
+### Software `f64`
+
+Because `arm64.h` currently exposes only integer instructions, `f64` is
+lowered using generated integer-only helper routines:
+
+- `__lang_rt_f64_unpack` / `__lang_rt_f64_pack` (normalisation, round-to-
+  nearest-even, subnormal/underflow handling, overflow to infinity),
+- `__lang_rt_f64_addsub`, `__lang_rt_f64_mul` (using an emulated 64x64 to
+  128-bit multiply), `__lang_rt_f64_div` (restoring long division over 62
+  fractional bits),
+- `__lang_rt_f64_cmp` (ordered/unordered three-way comparison),
+- conversions `__lang_rt_f64_to_i64` (truncating, x86 `cvttsd2si`-like
+  indefinite `INT64_MIN` for NaN/out-of-range) and
+  `__lang_rt_f64_from_i64/u64`.
+
+These helpers are emitted only when the module actually uses `f64`, keeping
+integer-only programs (such as `hello`) small. Correctness is covered by
+comparison against the direct x86-64 backend for arithmetic, casts,
+comparisons, NaN/infinity, subnormals and random normal values.
+
+## Runtime helpers and raw syscalls
+
+The emitted program is freestanding and talks to Linux directly:
+
+- `write` = syscall 64,
+- `exit` = syscall 93,
+- `mmap` = syscall 222 (`MAP_PRIVATE|MAP_ANONYMOUS`, `PROT_READ|PROT_WRITE`).
+
+Runtime helpers (local symbols) include:
+
+- `__lang_rt_init`: fills string descriptors in BSS with data addresses and
+  lengths (called by `_start` before the module init function and `main`);
+- `__lang_rt_alloc`: bump allocator over BSS `lang_heap_cur`/`lang_heap_end`
+  backed by `mmap` chunks (minimum 1 MiB);
+- `__lang_rt_memcpy`: byte copy helper used by string concatenation;
+- `__lang_rt_print_u64/i64/u32/i32/bool`, `__lang_rt_str_eq/cmp/concat`;
+- the `__lang_rt_f64_*` helpers described above.
+
+Trap blocks print the same `R0001` (bounds), `R0002` (integer overflow),
+`R0003` (divide by zero) and assertion messages as the direct x86-64 backend
+and exit with status `101` (traps) or `1` (assertion).
+
+## Data layout and relocations
+
+Literals and trap messages live in `.data`. Globals, string descriptors and
+the heap cursor pair live in `.bss`. No absolute addresses are stored in
+`.data`: string descriptors are populated by `__lang_rt_init` at startup, so
+the relocatable object needs no `.rela.data` section and every data reference
+in code is an `ADRP`/`ADD :lo12:` fixup resolved by the linker (or directly in
+the executable). Startup code addresses data with `adrp`/`add :lo12:` symbol
+references.
+
+`_start` aligns `sp` to 16 bytes, calls `__lang_rt_init`, optionally calls
+the module init function, calls `main`, and exits with `main`'s return value
+(0 for `void main`).
+
+## Output forms
+
+### GAS assembly
+
+`direct_arm64_emit_asm()` renders the shared encoder buffer with
+`a64_render_asm()` and augments it with:
+
+- `.globl`/`.type`/label definitions for every code symbol (functions and
+  runtime helpers) at their exact offsets,
+- `.data` byte contents with object labels,
+- `.bss` zero-reserved object labels,
+- a `.section .note.GNU-stack,"",%progbits` footer.
+
+The output is accepted by GNU `as` and clang's AArch64 integrated assembler.
+
+### Relocatable object (`ET_REL`, `EM_AARCH64`)
+
+`direct_arm64_emit_object()` builds an `A64Symbol` table from the code, data
+and BSS symbols and calls `a64_emit_object()`:
+
+- sections: null, `.text`, `.data`, `.bss`, `.symtab`, `.strtab`,
+  `.shstrtab`, `.rela.text`;
+- symbols: local data/BSS/runtime symbols, global user functions (`main`,
+  `lang_fn_*`) and undefined externals if referenced;
+- relocations: `R_AARCH64_JUMP26`/`CALL26`/`CONDBR19`,
+  `ADR_PREL_PG_HI21`, `ADD_ABS_LO12_NC`, `LDST64_ABS_LO12_NC` and movw
+  absolute relocations for external/defined symbol references.
+
+The object has no `PT_LOAD`, no `.rela.data`, and deterministic symbol and
+relocation ordering. It links and runs as a freestanding executable with a
+linker that honours `_start` as entry (for example `zig cc
+--target=aarch64-linux-musl -nostdlib -Wl,-e,_start`).
+
+### Freestanding executable (`ET_EXEC`, `EM_AARCH64`)
+
+`direct_arm64_emit_executable()` calls `a64_emit_executable()` with
+`data_writable = 0` and the module's BSS size. The layout mirrors the
+x86-64 direct backend:
+
+- ELF header + two `PT_LOAD` program headers;
+- R+X segment at base `0x400000` containing `.text` and read-only literal
+  data, with `e_entry` pointing at `_start`;
+- page-aligned R+W segment containing zero-initialised BSS (no file bytes),
+- no `PT_INTERP`, no section headers, no W+X segment.
+
+A hello program is exactly 4096 bytes (RX payload under one page + page-aligned
+RW BSS segment).
+
+## Tests
+
+New test files (no existing build files modified; `src/backend/*.c` is picked
+up by the existing Makefile wildcard):
+
+- `tests/backend/arm64_direct_harness.c`
+- `tests/backend/test_arm64_direct.py`
+
+Run:
+
+```sh
+python3 tests/backend/test_arm64_direct.py
+```
+
+The Python test:
+
+1. compiles the C harness with the Makefile's strict warning flags
+   (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wcast-qual ... -Werror`)
+   and checks that no warnings are emitted;
+2. verifies deterministic `.s`, `.o` and executable output, expected
+   assembly markers, and clang `--target=aarch64-linux-gnu` assembly of the
+   rendered GAS text (when clang is available);
+3. parses ELF headers/sections/relocations and checks `ET_REL` `EM_AARCH64`
+   sections and relocation types, plus `ET_EXEC` W^X program headers and
+   absence of `PT_INTERP`; runs `readelf` checks when available;
+4. executes programs under `qemu-aarch64-static` (skipped gracefully when
+   absent): hello, fib, loops/recursion, traps (`R0001`/`R0002`/`R0003`),
+   assertion failure, prelude/enum/struct/array/string idioms, stdlib drivers
+   (`math`, `io`, `text`, `testing`), a comprehensive custom core test and a
+   custom software-`f64` test;
+5. when `build/lang` exists, builds the same sources with the direct x86-64
+   backend and requires identical exit code, stdout and stderr for every
+   executed case.
+
+## Limitations / follow-ups
+
+- The existing CLI/build files were intentionally not modified for this task
+  (new-files-only scope), so the backend is exercised through the harness
+  rather than a new `lang build --backend=arm64` flag.
+- `f64` values use `x` registers as raw bits instead of AAPCS64 `v` registers,
+  and arithmetic is software-emulated (correctness over speed); the shared
+  encoder does not expose FP/SIMD instructions yet.
+- The relocatable object supports calls to undefined external functions via
+  relocations, but standalone executables cannot resolve external symbols.
+  Linking an object into a non-Lang caller must enter through `_start` (or
+  otherwise run `__lang_rt_init`) so string descriptors are initialised.
+- `arm64.h` object output has no `.note.GNU-stack` section, no `.rela.data`
+  (not needed here), no DWARF line tables and no `.data` writable descriptors.
+- The runtime is single-threaded with a simple bump allocator and does not
+  free; no atomics/threads/channels are implemented.
+- Features not lowered by the shared frontend/IR (generics, defer, array
+  returns, etc.) have the same limitations as the direct x86-64 backend.

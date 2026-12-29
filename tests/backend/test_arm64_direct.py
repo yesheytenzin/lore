@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""Tests for the direct AArch64 backend (src/backend/arm64_direct.{h,c}).
+
+Covers:
+  - strict-warning harness build (flags match the Makefile),
+  - deterministic GAS-style assembly rendering and clang cross-assembly,
+  - deterministic ELF64 EM_AARCH64 relocatable objects (sections, symbols,
+    relocations) plus optional readelf checks,
+  - freestanding ELF64 executables (W^X, no PT_INTERP, readelf checks),
+  - execution under qemu-aarch64-static when installed:
+    hello/fib/loops/traps/asserts/prelude/stdlib idioms, strings, arrays,
+    structs, enums, globals, >8 arguments, signed/unsigned overflow traps,
+    narrow casts and software f64 arithmetic/conversions/comparisons,
+  - optional behavior parity with the direct x86-64 backend when build/lang
+    has been built.
+
+Standard library only; skipped tool-dependent checks are reported gracefully.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SRC = ROOT / "src"
+HARNESS = ROOT / "tests" / "backend" / "arm64_direct_harness.c"
+BACKEND_C = [
+    SRC / "backend" / "arm64.c",
+    SRC / "backend" / "arm64_direct.c",
+]
+FRONTEND_C = sorted((SRC / "frontend").glob("*.c"))
+IR_C = [
+    SRC / "ir" / "ir.c",
+    SRC / "ir" / "optimize.c",
+    SRC / "ir" / "verify.c",
+]
+
+CFLAGS = [
+    "-std=c11",
+    f"-I{SRC}",
+    "-D_POSIX_C_SOURCE=200809L",
+    "-D_DEFAULT_SOURCE=1",
+    f'-DLANG_VERSION="{ (ROOT / "VERSION").read_text().strip() }"',
+    "-Wall", "-Wextra", "-Wpedantic", "-Wshadow", "-Wconversion",
+    "-Wcast-qual", "-Wstrict-prototypes", "-Wmissing-prototypes",
+    "-Wvla", "-Wformat=2", "-fno-common",
+    "-Werror=implicit-function-declaration", "-Werror",
+    "-pthread",
+]
+
+EM_AARCH64 = 183
+ET_REL = 1
+ET_EXEC = 2
+PT_INTERP = 3
+PT_LOAD = 1
+PF_X = 1
+PF_W = 2
+PF_R = 4
+
+
+def fail(msg):
+    raise AssertionError(msg)
+
+
+def run(cmd, **kw):
+    return subprocess.run([str(c) for c in cmd], text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          **kw)
+
+
+def compile_harness(tmp: Path) -> Path:
+    cc = os.environ.get("CC", "cc")
+    out = tmp / "arm64_direct_harness"
+    cmd = [cc, *CFLAGS, str(HARNESS), *(str(p) for p in BACKEND_C),
+           *(str(p) for p in FRONTEND_C), *(str(p) for p in IR_C),
+           "-o", str(out)]
+    res = run(cmd)
+    if res.returncode != 0:
+        print(res.stdout)
+        print(res.stderr)
+        fail("harness compilation failed (warnings are errors)")
+    if res.stderr.strip():
+        fail(f"compiler emitted warnings:\n{res.stderr}")
+    print("strict-warning harness build: OK")
+    return out
+
+
+def emit(harness: Path, args, expect_ok=True):
+    res = run([harness, *args])
+    if expect_ok and res.returncode != 0:
+        fail(f"harness {' '.join(map(str, args))} failed:\n{res.stderr}")
+    if not expect_ok and res.returncode == 0:
+        fail(f"harness {' '.join(map(str, args))} unexpectedly succeeded")
+    return res
+
+
+def parse_ehdr(data: bytes):
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        fail("not an ELF file")
+    if data[4] != 2 or data[5] != 1 or data[6] != 1:
+        fail("expected ELF64 little-endian v1")
+    fields = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
+    (e_type, e_machine, e_version, e_entry, e_phoff, e_shoff, e_flags,
+     e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum,
+     e_shstrndx) = fields
+    if e_machine != EM_AARCH64:
+        fail(f"e_machine={e_machine}, expected EM_AARCH64")
+    if e_version != 1 or e_ehsize != 64:
+        fail("bad ELF version/header size")
+    return {
+        "type": e_type, "entry": e_entry, "phoff": e_phoff,
+        "shoff": e_shoff, "phentsize": e_phentsize, "phnum": e_phnum,
+        "shentsize": e_shentsize, "shnum": e_shnum,
+        "shstrndx": e_shstrndx,
+    }
+
+
+def parse_phdrs(data: bytes, hdr):
+    out = []
+    for i in range(hdr["phnum"]):
+        off = hdr["phoff"] + i * hdr["phentsize"]
+        vals = struct.unpack_from("<IIQQQQQQ", data, off)
+        p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, \
+            p_align = vals
+        out.append({
+            "type": p_type, "flags": p_flags, "offset": p_offset,
+            "vaddr": p_vaddr, "filesz": p_filesz, "memsz": p_memsz,
+            "align": p_align,
+        })
+    return out
+
+
+def parse_sections(data: bytes, hdr):
+    sections = []
+    if hdr["shentsize"] != 64:
+        fail(f"section header size {hdr['shentsize']}")
+    for i in range(hdr["shnum"]):
+        off = hdr["shoff"] + i * hdr["shentsize"]
+        vals = struct.unpack_from("<IIQQQQIIQQ", data, off)
+        (sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size,
+         sh_link, sh_info, sh_align, sh_entsize) = vals
+        sections.append({
+            "index": i, "name_off": sh_name, "type": sh_type,
+            "flags": sh_flags, "offset": sh_offset, "size": sh_size,
+            "link": sh_link, "info": sh_info, "align": sh_align,
+            "entsize": sh_entsize,
+        })
+    shstr = sections[hdr["shstrndx"]]
+    blob = data[shstr["offset"]:shstr["offset"] + shstr["size"]]
+    for sec in sections:
+        end = blob.find(b"\x00", sec["name_off"])
+        if end < 0:
+            fail("unterminated section name")
+        sec["name"] = blob[sec["name_off"]:end].decode("utf-8", "replace")
+    return sections
+
+
+def check_object(data: bytes):
+    hdr = parse_ehdr(data)
+    if hdr["type"] != ET_REL:
+        fail(f"object e_type={hdr['type']}, expected ET_REL")
+    if hdr["phnum"] != 0 or hdr["phoff"] != 0:
+        fail("relocatable object has program headers")
+    sections = parse_sections(data, hdr)
+    names = [s["name"] for s in sections]
+    for want in ("", ".text", ".data", ".bss", ".symtab", ".strtab",
+                 ".shstrtab", ".rela.text"):
+        if want not in names:
+            fail(f"object missing section {want!r}: {names}")
+    by_name = {s["name"]: s for s in sections}
+    if by_name[".text"]["size"] == 0:
+        fail("empty .text")
+    if by_name[".bss"]["type"] != 8:
+        fail(".bss must be NOBITS")
+    rela = by_name[".rela.text"]
+    if rela["type"] != 4 or rela["entsize"] != 24:
+        fail("bad .rela.text")
+    rtypes = set()
+    for i in range(rela["size"] // 24):
+        off = rela["offset"] + i * 24
+        _, r_info, _ = struct.unpack_from("<QQq", data, off)
+        rtypes.add(r_info & 0xffffffff)
+    want_types = {275, 277, 282, 283}  # ADRP, ADD_LO12, JUMP26, CALL26
+    missing = want_types - rtypes
+    if missing:
+        fail(f"object missing relocation types {sorted(missing)}")
+    return sections, rtypes
+
+
+def check_executable(data: bytes):
+    hdr = parse_ehdr(data)
+    if hdr["type"] != ET_EXEC:
+        fail(f"exe e_type={hdr['type']}, expected ET_EXEC")
+    if hdr["phoff"] != 64 or hdr["shoff"] != 0 or hdr["shnum"] != 0:
+        fail("freestanding executable header layout unexpected")
+    phdrs = parse_phdrs(data, hdr)
+    if len(phdrs) != 2:
+        fail(f"expected 2 PT_LOAD segments, got {len(phdrs)}")
+    for ph in phdrs:
+        if ph["type"] != PT_LOAD:
+            fail(f"unexpected program header type {ph['type']} (PT_INTERP?)")
+        if (ph["flags"] & (PF_R | PF_W | PF_X)) == (PF_R | PF_W | PF_X):
+            fail("W+X segment present")
+        if ph["align"] != 0x1000:
+            fail("segment alignment is not 0x1000")
+    rx, rw = phdrs
+    if rx["flags"] != (PF_R | PF_X) or rx["offset"] != 0:
+        fail(f"first segment must be R|X at offset 0: {rx}")
+    if not (rx["vaddr"] <= hdr["entry"] < rx["vaddr"] + rx["filesz"]):
+        fail("entry point outside R+X segment")
+    if rw["flags"] != (PF_R | PF_W):
+        fail(f"second segment flags {rw['flags']}")
+    if rw["offset"] % 0x1000 != 0 or rw["vaddr"] % 0x1000 != 0:
+        fail("RW segment not page aligned")
+    if rw["memsz"] == 0:
+        fail("RW segment has zero memsz")
+    return hdr, phdrs
+
+
+def check_readelf(tmp: Path, obj: Path, exe: Path):
+    readelf = shutil.which("readelf")
+    if not readelf:
+        print("readelf not found: skipping readelf checks")
+        return
+    res = run([readelf, "-h", obj])
+    if res.returncode != 0:
+        fail(f"readelf -h object failed: {res.stderr}")
+    if "AArch64" not in res.stdout or "REL (Relocatable file)" not in res.stdout:
+        fail(f"readelf object header unexpected:\n{res.stdout}")
+    res = run([readelf, "-S", "-s", "-r", obj])
+    if res.returncode != 0:
+        fail(f"readelf object sections failed: {res.stderr}")
+    for marker in (".text", ".data", ".bss", ".symtab", ".rela.text",
+                   "main", "R_AARCH64_CALL26", "R_AARCH64_ADR_PRE",
+                   "R_AARCH64_ADD_ABS"):
+        if marker not in res.stdout:
+            fail(f"readelf object output missing {marker}")
+    res = run([readelf, "-h", "-l", exe])
+    if res.returncode != 0:
+        fail(f"readelf exe failed: {res.stderr}")
+    if "AArch64" not in res.stdout or "EXEC" not in res.stdout:
+        fail(f"readelf exe header unexpected:\n{res.stdout}")
+    if "INTERP" in res.stdout:
+        fail("executable contains PT_INTERP")
+    print("readelf validation: OK")
+
+
+def run_binary(qemu: str, path: Path):
+    os.chmod(path, 0o755)
+    return subprocess.run([qemu, str(path)], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE)
+
+
+def emit_exe(harness: Path, src: Path, out: Path):
+    emit(harness, ["emit-exe", str(src), str(out)])
+    os.chmod(out, 0o755)
+    return out
+
+
+def make_tmp_tests(tmp: Path):
+    core = tmp / "core_subset.lore"
+    core.write_text('''\
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_u64(x: u64);
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+extern "lang" fn str_len(s: str) -> usize;
+extern "lang" fn str_concat(a: str, b: str) -> str;
+
+global g_count: i32 = 7;
+global g_big: u64 = 1234567890123u64;
+
+struct Pair { a: i32, b: i64 }
+enum Shape { Empty, Circle(i32), Rect(i32, i32) }
+
+fn many(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32,
+        i: i32, j: i64) -> i64 {
+  return (a + b + c + d + e + f + g + h + i) as i64 + j;
+}
+fn sum_loop(n: i32) -> i32 {
+  i32 s = 0; i32 i = 0;
+  while i < n {
+    if i == 3 { i = i + 1; continue; }
+    s = s + i; i = i + 1;
+  }
+  return s;
+}
+fn divmod(a: i64, b: i64) -> i64 { return (a / b) * 100i64 + (a % b); }
+fn shape_score(s: Shape) -> i32 {
+  match s {
+    Shape::Empty => { return 0; },
+    Shape::Circle => { return 10; },
+    Shape::Rect => { return 20; },
+  }
+  return -1;
+}
+fn get_b(p: Pair) -> i64 { return p.b; }
+fn main() -> i32 {
+  assert(g_count == 7);
+  assert(g_big == 1234567890123u64);
+  g_count = g_count + 1;
+  assert(g_count == 8);
+  assert(many(1,2,3,4,5,6,7,8,9,100i64) == 145i64);
+  assert(sum_loop(6) == 12);
+  assert(divmod(17i64, 5i64) == 302i64);
+  assert(divmod(-17i64, 5i64) == -302i64);
+  assert(divmod(17i64, -5i64) == -298i64);
+
+  str a = "";
+  assert(str_len(a) == 0usize);
+  str c = str_concat("hello", " world");
+  assert(str_len(c) == 11usize);
+  assert(c == "hello world");
+  assert(c != "hello worl");
+  assert(c < "hello worle");
+  assert(c > "hello a");
+  assert(c[0] == 104u8);
+  assert(c[10] == 100u8);
+  assert((255u8 as u32) == 255u32);
+  assert((-1i8 as i32) == -1);
+  assert((-300i16 as i32) == -300);
+
+  i32[4] arr = [1, -2, 3, 4];
+  i32[4] arr2 = arr;
+  arr2[1] = 99;
+  assert(arr[1] == -2);
+  assert(arr2[1] == 99);
+  assert(-7 / 2 == -3);
+  assert(-7 % 2 == -1);
+  assert((1 << 31) < 0);
+  assert((1u32 << 31u32) == 2147483648u32);
+  assert((-1i64 >> 1) == -1i64);
+  assert((~0u32) == 4294967295u32);
+
+  Pair p = Pair(1, 2i64);
+  assert(get_b(p) == 2i64);
+  p.b = p.b * 2i64;
+  assert(p.b == 4i64);
+  assert(shape_score(Shape::Empty) == 0);
+  assert(shape_score(Shape::Circle(3)) == 10);
+  assert(shape_score(Shape::Rect(3, 4)) == 20);
+
+  print_i32(g_count); print_nl();
+  print_i64(many(1,2,3,4,5,6,7,8,9,100i64)); print_nl();
+  print_i32(sum_loop(6)); print_nl();
+  print_i64(-123456789i64); print_nl();
+  print_u64(18446744073709551615u64); print_nl();
+  print_bool(c == "hello world"); print_nl();
+  return 0;
+}
+''')
+    f64 = tmp / "f64_subset.lore"
+    f64.write_text('''\
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+fn main() -> i32 {
+  f64 inf = 1.0 / 0.0;
+  f64 nan = 0.0 / 0.0;
+  assert(1.0 + 2.0 == 3.0);
+  assert(0.5 + 0.25 == 0.75);
+  assert(1.0 - 0.5 == 0.5);
+  assert(2.0 * 3.0 == 6.0);
+  assert(7.0 / 2.0 == 3.5);
+  assert(-1.5 + 1.5 == 0.0);
+  assert(-2.0 == -2.0);
+  assert(1.5 < 2.5 && 1.5 <= 1.5 && 2.5 > 1.5 && 2.5 >= 2.5);
+  assert(-0.0 == 0.0);
+  assert(nan != nan);
+  assert(!(nan == nan));
+  assert(!(nan < 1.0) && !(nan <= 1.0) && !(nan > 1.0) && !(nan >= 1.0));
+  assert(inf > 1.0e308);
+  assert(-inf < -1.0e308);
+  assert(0.1 + 0.2 > 0.3);
+  assert((42) as f64 == 42.0);
+  assert(((-42) as f64) == -0.0 - 42.0);
+  assert((42) as i64 == 42i64);
+  assert((42.9) as i64 == 42i64);
+  assert((-42.9) as i64 == -42i64);
+  assert((255.9) as u8 == 255u8);
+  assert(5.0e-324 > 0.0);
+  print_bool(inf == 1.0 / 0.0); print_nl();
+  print_bool(nan != nan); print_nl();
+  print_i64((42) as f64 as i64); print_nl();
+  print_i64((-42.9) as i64); print_nl();
+  return 0;
+}
+''')
+    abort = tmp / "assert_fail.lore"
+    abort.write_text('''\
+extern "lang" fn assert(cond: bool);
+fn main() -> i32 {
+  assert(false);
+  return 0;
+}
+''')
+    return core, f64, abort
+
+
+def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="lang-arm64-direct-test-"))
+    try:
+        harness = compile_harness(tmp)
+        core, f64src, abort = make_tmp_tests(tmp)
+
+        # 1. Deterministic assembly and clang syntax cross-check.
+        asm1 = emit(harness, ["emit-asm", str(ROOT / "tests/vm/fib.lore")]).stdout
+        asm2 = emit(harness, ["emit-asm", str(ROOT / "tests/vm/fib.lore")]).stdout
+        if asm1 != asm2:
+            fail("assembly rendering is not deterministic")
+        for marker in (".text", "main:", "lang_fn_0_fib:", "\tstp",
+                       "\tbl ", "\tstr ", "\tldr ", "\tcmp "):
+            if marker not in asm1:
+                fail(f"assembly missing expected marker {marker!r}")
+        f64asm = emit(harness, ["emit-asm", str(f64src)]).stdout
+        if "__lang_rt_f64_addsub" not in f64asm:
+            fail("f64 assembly missing soft-float helpers")
+        fibasm = tmp / "fib.s"
+        fibasm.write_text(asm1)
+        clang = shutil.which("clang")
+        if clang:
+            res = run([clang, "--target=aarch64-linux-gnu", "-c",
+                       str(fibasm), "-o", str(tmp / "fib_clang.o")])
+            if res.returncode != 0:
+                fail(f"clang failed to assemble rendered GAS text:\n"
+                     f"{res.stderr}")
+            print("clang assembly cross-check: OK")
+        else:
+            print("clang not found: skipping assembly syntax cross-check")
+
+        # 2. Deterministic ET_REL object + ELF/section/relocation checks.
+        obj1 = tmp / "fib1.o"
+        obj2 = tmp / "fib2.o"
+        emit(harness, ["emit-obj", str(ROOT / "tests/vm/fib.lore"), str(obj1)])
+        emit(harness, ["emit-obj", str(ROOT / "tests/vm/fib.lore"), str(obj2)])
+        o1 = obj1.read_bytes()
+        o2 = obj2.read_bytes()
+        if o1 != o2:
+            fail("object emission is not deterministic")
+        objs, rtypes = check_object(o1)
+        print(f"object: {len(o1)} bytes, .text={objs[1]['size']} bytes, "
+              f"reloc types={sorted(rtypes)}")
+
+        # 3. Deterministic freestanding ET_EXEC with W^X layout.
+        hello1 = emit_exe(harness, ROOT / "tests/vm/hello.lore",
+                          tmp / "hello1.arm64")
+        hello2 = emit_exe(harness, ROOT / "tests/vm/hello.lore",
+                          tmp / "hello2.arm64")
+        h1 = hello1.read_bytes()
+        if h1 != hello2.read_bytes():
+            fail("executable emission is not deterministic")
+        hdr, phdrs = check_executable(h1)
+        if len(h1) > 4096:
+            fail(f"hello executable {len(h1)} bytes exceeds 4 KiB budget")
+        print(f"hello ELF size: {len(h1)} bytes, entry={hdr['entry']:#x}")
+        check_readelf(tmp, obj1, hello1)
+
+        # 4. Execution (qemu-aarch64-static) + optional x86-64 parity.
+        qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+        lang_bin = ROOT / "build" / "lang"
+        have_lang = lang_bin.is_file() and os.access(lang_bin, os.X_OK)
+        cases = [
+            (ROOT / "tests/vm/hello.lore", b"hello\n", 0, b""),
+            (ROOT / "tests/vm/fib.lore", b"55\n", 0, b""),
+            (ROOT / "tests/vm/exit7.lore", b"", 7, b""),
+            (ROOT / "tests/vm/overflow.lore", b"", 101, b"R0002"),
+            (ROOT / "tests/vm/divzero.lore", b"", 101, b"R0003"),
+            (ROOT / "tests/vm/trap_bounds.lore", b"", 101, b"R0001"),
+            (ROOT / "tests/stdlib/driver_prelude.lore",
+             b"4\ntrue\nfalse\n", 0, b""),
+            (ROOT / "tests/stdlib/driver_math.lore",
+             b"6\n42\n1024\n24\n1000\ntrue\n", 0, b""),
+            (ROOT / "tests/stdlib/driver_io.lore",
+             b"ab\nline\n42\n-7\n9\n10\ntrue\n", 0, b""),
+            (ROOT / "tests/stdlib/driver_text.lore", b"5\ntrue\ntrue\n", 0, b""),
+            (ROOT / "tests/stdlib/driver_testing.lore", b"testing-ok\n", 0, b""),
+            (ROOT / "tests/stdlib/driver_testing_fail.lore", b"", 1,
+             b"assertion failed"),
+            (ROOT / "tests/stdlib/idioms_loops_recursion.lore",
+             b"55\n120\n43\n", 0, b""),
+            (ROOT / "tests/stdlib/idioms_enum_match.lore", b"10\n200\n", 0, b""),
+            (ROOT / "tests/stdlib/idioms_struct.lore", b"10\n14\n", 0, b""),
+            (ROOT / "tests/stdlib/idioms_arrays_strings.lore",
+             b"30\n9\n37\n", 0, b""),
+            (core, b"8\n145\n12\n-123456789\n18446744073709551615\ntrue\n",
+             0, b""),
+            (f64src, b"true\ntrue\n42\n-42\n", 0, b""),
+            (abort, b"", 1, b"assertion failed"),
+        ]
+
+        if not qemu:
+            print("qemu-aarch64-static not found: skipping execution tests")
+        else:
+            for idx, (src, want_out, want_rc, want_err) in enumerate(cases):
+                exe = emit_exe(harness, src, tmp / f"case{idx}.arm64")
+                res = run_binary(qemu, exe)
+                if res.returncode != want_rc:
+                    fail(f"{src.name}: arm64 rc={res.returncode}, "
+                         f"expected {want_rc}; stderr={res.stderr!r}")
+                if res.stdout != want_out:
+                    fail(f"{src.name}: arm64 stdout={res.stdout!r}, "
+                         f"expected {want_out!r}")
+                if want_err and want_err not in res.stderr:
+                    fail(f"{src.name}: arm64 stderr={res.stderr!r}, "
+                         f"expected substring {want_err!r}")
+                if have_lang:
+                    x64 = tmp / f"case{idx}.x64"
+                    b = run([lang_bin, "build", str(src), "-o", str(x64)])
+                    if b.returncode != 0:
+                        fail(f"{src.name}: x64 build failed:\n{b.stderr}")
+                    xr = subprocess.run([str(x64)],
+                                        stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE)
+                    if (xr.returncode, xr.stdout, xr.stderr) != (
+                            res.returncode, res.stdout, res.stderr):
+                        fail(f"{src.name}: arm64/x64 mismatch:\n"
+                             f"  arm64 rc={res.returncode} out={res.stdout!r} "
+                             f"err={res.stderr!r}\n"
+                             f"  x64   rc={xr.returncode} out={xr.stdout!r} "
+                             f"err={xr.stderr!r}")
+            print(f"qemu execution: OK ({len(cases)} programs, {qemu})")
+            if have_lang:
+                print("x86-64 direct backend parity: OK")
+            else:
+                print("build/lang not built: skipping x86-64 parity comparison")
+
+        print("ALL ARM64 DIRECT BACKEND TESTS PASSED")
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except AssertionError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        sys.exit(1)
