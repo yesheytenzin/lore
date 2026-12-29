@@ -46,6 +46,11 @@ PF_W = 2
 PF_R = 4
 ET_EXEC = 2
 EM_X86_64 = 62
+SHF_WRITE = 1
+SHF_ALLOC = 2
+SHF_EXECINSTR = 4
+SHT_PROGBITS = 1
+SHT_NOBITS = 8
 
 
 def fail(msg):
@@ -178,27 +183,42 @@ def check_elf(path: Path, expect_entry=None):
     if elf["e_phnum"] < 1:
         fail(f"{path}: no program headers")
     loads = [p for p in elf["phdrs"] if p["type"] == PT_LOAD]
-    if len(loads) != 2:
-        fail(f"{path}: expected 2 PT_LOAD segments, got {len(loads)}")
+    if len(loads) != 3:
+        fail(f"{path}: expected 3 PT_LOAD segments, got {len(loads)}")
+    if elf["e_phnum"] != 3:
+        fail(f"{path}: expected 3 program headers")
     for p in elf["phdrs"]:
         if p["type"] == 3:  # PT_INTERP
             fail(f"{path}: unexpected PT_INTERP")
+        if p["type"] != PT_LOAD:
+            fail(f"{path}: unexpected program header type {p['type']}")
         if p["flags"] & PF_W and p["flags"] & PF_X:
             fail(f"{path}: W+X segment present")
         if p["align"] != 0x1000:
             fail(f"{path}: segment p_align != 0x1000")
         if (p["offset"] % 0x1000) != (p["vaddr"] % 0x1000):
             fail(f"{path}: p_offset != p_vaddr (mod page)")
-    rx = loads[0]
-    rw = loads[1]
-    if not (rx["flags"] & PF_R and rx["flags"] & PF_X):
-        fail(f"{path}: first segment not R+X")
-    if not (rw["flags"] & PF_R and rw["flags"] & PF_W):
-        fail(f"{path}: second segment not R+W")
+        if p["filesz"] > p["memsz"]:
+            fail(f"{path}: segment filesz exceeds memsz")
+    rx, ro, rw = loads
+    if rx["flags"] != (PF_R | PF_X):
+        fail(f"{path}: first segment flags {rx['flags']:#x}, expected R+X")
+    if ro["flags"] != PF_R:
+        fail(f"{path}: second segment flags {ro['flags']:#x}, expected R-only")
+    if rw["flags"] != (PF_R | PF_W):
+        fail(f"{path}: third segment flags {rw['flags']:#x}, expected R+W")
+    if not (rx["offset"] == 0 and rx["vaddr"] == 0x400000):
+        fail(f"{path}: text segment does not start at offset/vaddr 0")
+    if ro["offset"] % 0x1000 != 0 or ro["vaddr"] % 0x1000 != 0:
+        fail(f"{path}: read-only segment not page aligned")
+    if rw["offset"] % 0x1000 != 0 or rw["vaddr"] % 0x1000 != 0:
+        fail(f"{path}: writable segment not page aligned")
+    if not (rx["vaddr"] < ro["vaddr"] < rw["vaddr"]):
+        fail(f"{path}: segment virtual order is not text/rodata/data")
+    if not (ro["filesz"] == ro["memsz"] and ro["filesz"] > 0):
+        fail(f"{path}: read-only segment empty or sparse")
     if not (rx["vaddr"] <= elf["e_entry"] < rx["vaddr"] + rx["memsz"]):
         fail(f"{path}: entry not inside R+X segment")
-    if rx["offset"] != 0:
-        fail(f"{path}: text segment does not start at file offset 0")
     if expect_entry is not None and elf["e_entry"] != expect_entry:
         fail(f"{path}: entry mismatch")
     return data, elf
@@ -404,16 +424,69 @@ fn main() -> i32 {
                      0, None, env=env)
         print("parity: f64_branches_arith: OK")
 
+        # Writable globals live in .bss (NOBITS) inside the R+W segment and
+        # remain readable/writable at runtime; allocator state uses .data.
+        globals_src = tmp / "globals.lore"
+        write_lore(globals_src, """global counter: i32 = 0;
+fn bump(x: i32) -> i32 {
+  counter = counter + x;
+  return counter;
+}
+fn main() -> i32 {
+  print_i32(bump(3));
+  print_nl();
+  print_i32(counter);
+  print_nl();
+  return 0;
+}
+""")
+        compare_case(harness, globals_src, tmp, "globals", "3\n3\n", 0,
+                     None, env=env)
+        globals_fast = tmp / "globals.fast"
+        globals_data, globals_elf = check_elf(globals_fast)
+        gsecs = parse_sections(globals_fast)
+        for sec in (".text", ".rodata", ".data", ".bss", ".symtab",
+                    ".strtab", ".debug_line", ".shstrtab"):
+            if sec not in gsecs:
+                fail(f"globals executable missing {sec} section")
+        if gsecs[".bss"]["type"] != SHT_NOBITS:
+            fail("globals .bss is not SHT_NOBITS")
+        if gsecs[".bss"]["flags"] != (SHF_ALLOC | SHF_WRITE):
+            fail(f"globals .bss flags {gsecs['.bss']['flags']:#x}")
+        if gsecs[".bss"]["size"] <= 0:
+            fail("globals .bss unexpectedly empty")
+        if gsecs[".data"]["flags"] != (SHF_ALLOC | SHF_WRITE):
+            fail(f"globals .data flags {gsecs['.data']['flags']:#x}")
+        if gsecs[".rodata"]["flags"] != SHF_ALLOC:
+            fail(f"globals .rodata flags {gsecs['.rodata']['flags']:#x}")
+        rw_seg = [p for p in globals_elf["phdrs"] if p["type"] == PT_LOAD][2]
+        if rw_seg["filesz"] != gsecs[".data"]["size"]:
+            fail("globals .data size does not match RW p_filesz")
+        if rw_seg["memsz"] < rw_seg["filesz"] + gsecs[".bss"]["size"]:
+            fail("globals RW p_memsz does not cover .data + .bss")
+        if rw_seg["memsz"] <= rw_seg["filesz"]:
+            fail("globals .bss was not represented as p_memsz - p_filesz")
+        # The string literal lives in the read-only segment, not RW data.
+        ro_seg = [p for p in globals_elf["phdrs"] if p["type"] == PT_LOAD][1]
+        ro_bytes = globals_data[ro_seg["offset"]:
+                                 ro_seg["offset"] + ro_seg["filesz"]]
+        if b"true" not in ro_bytes or b"false" not in ro_bytes:
+            fail("read-only literals missing from R-only .rodata segment")
+        print("parity: globals_bss: OK")
+
         # Statistics and patched machine code sanity.
         stats = run([harness, "stats", ROOT / "tests/vm/fib.lore"], env=env)
         if stats.returncode != 0:
             fail(f"stats failed: {stats.stderr}")
         kv = parse_kv(stats.stdout)
         for required in ("templates", "template_copies", "patched_sites",
-                         "code_bytes", "data_bytes", "image_bytes",
+                         "code_bytes", "rodata_bytes", "data_bytes",
+                         "bss_bytes", "image_bytes",
                          "functions", "labels", "call_sites", "trap_sites",
                          "debug_line_bytes", "debug_rows",
-                         "entry_vaddr", "code_offset", "data_offset"):
+                         "accumulator_writes", "accumulator_reads",
+                         "entry_vaddr", "code_offset", "rodata_offset",
+                         "data_offset"):
             if required not in kv:
                 fail(f"stats missing {required}")
         if kv["templates"] != ntemplates:
@@ -422,6 +495,13 @@ fn main() -> i32 {
             fail(f"expected template copies/patches, got {kv}")
         if kv["patched_sites"] > kv["template_copies"]:
             fail("patched sites exceed template copies")
+        # Accumulator/register reuse must actually elide stack slot traffic
+        # and reduce the pre-accumulator fib template-copy count (312).
+        if kv["accumulator_writes"] <= 0 or kv["accumulator_reads"] <= 0:
+            fail(f"accumulator lowering did not trigger: {kv}")
+        if kv["template_copies"] >= 312:
+            fail(f"accumulator lowering did not reduce template copies: "
+                 f"{kv['template_copies']} >= 312")
         if kv["functions"] < 2:
             fail(f"expected at least fib and main, got {kv['functions']}")
         if kv["call_sites"] < 1:
@@ -430,6 +510,10 @@ fn main() -> i32 {
             fail(f"expected 5 trap blocks, got {kv['trap_sites']}")
         if kv["image_bytes"] <= kv["code_bytes"] or kv["code_bytes"] <= 0:
             fail("implausible code/image sizes")
+        if kv["rodata_bytes"] <= 0 or kv["data_bytes"] <= 0:
+            fail(f"expected non-empty .rodata/.data, got {kv}")
+        if kv["rodata_offset"] != 0x1000 or kv["data_offset"] != 0x2000:
+            fail(f"unexpected segment offsets: {kv}")
         if kv["debug_line_bytes"] <= 0 or kv["debug_rows"] <= 0:
             fail(f"expected non-empty .debug_line metadata, got {kv}")
         if kv["debug_rows"] > kv["code_bytes"]:
@@ -447,18 +531,67 @@ fn main() -> i32 {
         expected_head = bytes.fromhex("31ed4881e4f0ffffff")
         if data[entry_off:entry_off + len(expected_head)] != expected_head:
             fail("_start entry does not start with the expected template bytes")
-        # Section metadata: .debug_line plus symbol/string tables.
+        # Section metadata: separated .rodata/.data/.bss plus .debug_line and
+        # symbol/string tables, with flags matching their segment permissions.
         fib_secs = parse_sections(fib_fast)
-        for sec in (".text", ".data", ".symtab", ".strtab",
-                    ".debug_line", ".shstrtab"):
+        for sec in (".text", ".rodata", ".data", ".bss", ".symtab",
+                    ".strtab", ".debug_line", ".shstrtab"):
             if sec not in fib_secs:
                 fail(f"fib executable missing {sec} section")
         if fib_secs[".text"]["size"] != kv["code_bytes"]:
             fail("stats .text size mismatch")
+        if fib_secs[".rodata"]["size"] != kv["rodata_bytes"]:
+            fail("stats .rodata size mismatch")
         if fib_secs[".data"]["size"] != kv["data_bytes"]:
             fail("stats .data size mismatch")
+        if fib_secs[".bss"]["size"] != kv["bss_bytes"]:
+            fail("stats .bss size mismatch")
         if fib_secs[".debug_line"]["size"] != kv["debug_line_bytes"]:
             fail("stats .debug_line size mismatch")
+        if fib_secs[".text"]["flags"] != (SHF_ALLOC | SHF_EXECINSTR):
+            fail("fib .text flags are not AX")
+        if fib_secs[".rodata"]["flags"] != SHF_ALLOC:
+            fail("fib .rodata flags are not alloc-only")
+        if fib_secs[".rodata"]["type"] != SHT_PROGBITS:
+            fail("fib .rodata is not PROGBITS")
+        if fib_secs[".data"]["flags"] != (SHF_ALLOC | SHF_WRITE):
+            fail("fib .data flags are not WA")
+        if fib_secs[".bss"]["flags"] != (SHF_ALLOC | SHF_WRITE):
+            fail("fib .bss flags are not WA")
+        if fib_secs[".bss"]["type"] != SHT_NOBITS:
+            fail("fib .bss is not NOBITS")
+        loads = [p for p in elf["phdrs"] if p["type"] == PT_LOAD]
+        rx, ro, rw = loads
+        if fib_secs[".rodata"]["addr"] != ro["vaddr"] or \
+           fib_secs[".rodata"]["offset"] != ro["offset"]:
+            fail("fib .rodata not mapped by the R-only segment")
+        if fib_secs[".data"]["addr"] != rw["vaddr"] or \
+           fib_secs[".data"]["offset"] != rw["offset"]:
+            fail("fib .data not mapped by the R+W segment")
+        if fib_secs[".bss"]["size"] > 0:
+            if not (rw["vaddr"] <= fib_secs[".bss"]["addr"] <
+                    rw["vaddr"] + rw["memsz"]):
+                fail("fib .bss not mapped by the R+W segment")
+        elif not (rw["vaddr"] <= fib_secs[".bss"]["addr"] <=
+                  rw["vaddr"] + rw["memsz"]):
+            fail("fib empty .bss address outside R+W segment")
+        if rw["filesz"] != fib_secs[".data"]["size"]:
+            fail("fib RW p_filesz does not match .data size")
+        # Read-only strings/messages must be file-backed in the R segment and
+        # absent from the writable data bytes.
+        ro_bytes = data[ro["offset"]:ro["offset"] + ro["filesz"]]
+        rw_data = data[rw["offset"]:rw["offset"] + rw["filesz"]]
+        for blob in (b"lang: runtime error [R0001]",
+                     b"lang: runtime error [R0002]",
+                     b"lang: runtime error [R0003]",
+                     b"lang: runtime error", b"true", b"false"):
+            if blob not in ro_bytes:
+                fail(f"read-only literal missing from .rodata: {blob!r}")
+        if b"R0001" in rw_data or b"true" in rw_data or \
+           b"false" in rw_data:
+            fail("read-only literals leaked into writable .data")
+        if any(b != 0 for b in rw_data):
+            fail("writable .data unexpectedly contains non-zero bytes")
         symres = run(["readelf", "-s", str(fib_fast)])
         if symres.returncode != 0 or "main" not in symres.stdout or \
            "_start" not in symres.stdout:
@@ -541,12 +674,32 @@ fn main() -> i32 {
         if eline_addrs and eends[0] <= max(eline_addrs):
             fail("debug-edge sequence end not after last code row")
 
-        # The 4KB hello image keeps its exact size: non-alloc debug and
-        # section metadata are packed into the existing page gap.
+        # Non-alloc debug/section metadata is still packed into the page gap
+        # between the end of .text and the R-only segment: the hello image is
+        # exactly R segment start + .data size (no metadata appended after
+        # the writable segment).
         hello_fast = tmp / "hello.fast"
-        if hello_fast.stat().st_size != 4408:
-            fail(f"hello fast image size changed: "
-                 f"{hello_fast.stat().st_size} != 4408")
+        hello_data, hello_elf = check_elf(hello_fast)
+        hsecs = parse_sections(hello_fast)
+        hloads = [p for p in hello_elf["phdrs"] if p["type"] == PT_LOAD]
+        hrx, hro, hrw = hloads
+        hexpect = hrw["offset"] + hrw["filesz"]
+        if hello_fast.stat().st_size != hexpect:
+            fail(f"hello fast metadata was not packed into the text/rodata "
+                 f"gap: size {hello_fast.stat().st_size} != {hexpect}")
+        for sec in (".symtab", ".strtab", ".debug_line", ".shstrtab"):
+            if hsecs[sec]["offset"] + hsecs[sec]["size"] > hro["offset"]:
+                fail(f"hello {sec} metadata overlaps the mapped segments")
+        hro_bytes = hello_data[hro["offset"]:
+                                hro["offset"] + hro["filesz"]]
+        if b"hello" not in hro_bytes:
+            fail("hello string missing from read-only .rodata")
+        hrw_data = hello_data[hrw["offset"]:
+                              hrw["offset"] + hrw["filesz"]]
+        if b"hello" in hrw_data or any(b != 0 for b in hrw_data):
+            fail("hello writable .data contains string or non-zero bytes")
+        if hsecs[".rodata"]["size"] <= 0:
+            fail("hello .rodata empty")
         # Determinism: identical bytes and statistics across rebuilds.
         a1 = tmp / "det1.bin"
         a2 = tmp / "det2.bin"

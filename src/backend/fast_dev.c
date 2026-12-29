@@ -576,6 +576,12 @@ typedef struct Fd {
   size_t *global_off;
   size_t n_strings;
   size_t n_globals;
+  /* Combined data buffer split: [0, rodata_len) is the read-only .rodata
+   * blob (strings/literals/descriptors), [rodata_len, bss_start) is the
+   * file-backed writable .data blob (heap state), and [bss_start, len) is
+   * zero-initialised writable .bss (globals). */
+  size_t rodata_len;
+  size_t bss_start;
   size_t off_heap_cur;
   size_t off_heap_end;
   size_t off_nl;
@@ -1020,12 +1026,28 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
       buf_patch64(&fd->data, off + 8u, (uint64_t)mod->strings[i].len);
     }
   }
+  if (fd->failed) {
+    return 1;
+  }
+  /* Seal the read-only blob before any writable state so literals, trap
+   * messages and string descriptors can be mapped into an R-only PT_LOAD. */
   fd_data_align(fd, 8u);
+  if (fd->failed) {
+    return 1;
+  }
+  fd->rodata_len = fd->data.len;
+  /* Writable initialized state (0 in the file, materialised by the PT_LOAD)
+   * lives in .data ahead of the zero-initialised .bss globals. */
+  fd->off_heap_cur = fd_data_zeros(fd, 8u);
+  fd->off_heap_end = fd_data_zeros(fd, 8u);
+  fd_data_align(fd, 8u);
+  if (fd->failed) {
+    return 1;
+  }
+  fd->bss_start = fd->data.len;
   for (size_t i = 0; i < mod->n_globals; i++) {
     fd->global_off[i] = fd_data_zeros(fd, 8u);
   }
-  fd->off_heap_cur = fd_data_zeros(fd, 8u);
-  fd->off_heap_end = fd_data_zeros(fd, 8u);
   if (fd->failed || fd->data.oom) {
     if (!fd->failed) {
       fd_fail(fd, "out of memory");
@@ -1471,6 +1493,13 @@ typedef struct EmitCtx {
   size_t epi_label;
   size_t *ulabels;
   unsigned char *ulabel_def;
+  /* Lightweight accumulator cache: when cache_valid is set, RAX holds the
+   * value of operand stack slot cache_slot and the canonical frame slot may
+   * be stale until cache_flush().  Only the current top-of-stack is cached;
+   * control-flow joins, calls and instructions that require canonical slots
+   * flush first, so correctness does not depend on global register state. */
+  int cache_valid;
+  size_t cache_slot;
 } EmitCtx;
 
 static int32_t fn_local_off(const EmitCtx *g, uint32_t idx) {
@@ -1492,6 +1521,73 @@ static void emit_load_slot(EmitCtx *g, size_t slot, FastTpl reg_tpl) {
 
 static void emit_store_slot_rax(EmitCtx *g, size_t slot) {
   fd_disp(g->fd, TPL_MOV_RAX_TO_RBP, fn_slot_off(g, slot));
+}
+
+static int slot_is_cached(const EmitCtx *g, size_t slot) {
+  return g->cache_valid && g->cache_slot == slot;
+}
+
+static void cache_flush(EmitCtx *g) {
+  if (!g->cache_valid) {
+    return;
+  }
+  emit_store_slot_rax(g, g->cache_slot);
+  g->cache_valid = 0;
+}
+
+static void cache_drop(EmitCtx *g) { g->cache_valid = 0; }
+
+static void cache_set(EmitCtx *g, size_t slot) {
+  g->cache_valid = 1;
+  g->cache_slot = slot;
+  g->fd->stats.accumulator_writes++;
+}
+
+/* Load a stack slot into RAX, consuming the cached top value when it is the
+ * same slot.  Flushes any unrelated cached slot before clobbering RAX. */
+static void emit_load_slot_rax(EmitCtx *g, size_t slot) {
+  if (slot_is_cached(g, slot)) {
+    g->fd->stats.accumulator_reads++;
+    return;
+  }
+  if (g->cache_valid) {
+    cache_flush(g);
+  }
+  fd_disp(g->fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(g, slot));
+}
+
+/* Load a stack slot into a specific ABI register, moving the cached RAX
+ * value directly when it holds the requested slot.  `from_rax` may be
+ * TPL_COUNT when the destination is RAX itself (no move needed). */
+static void emit_load_arg_reg(EmitCtx *g, size_t slot, FastTpl load_tpl,
+                              FastTpl from_rax) {
+  if (slot_is_cached(g, slot)) {
+    if (from_rax != TPL_COUNT) {
+      fd_plain(g->fd, from_rax);
+    }
+    g->fd->stats.accumulator_reads++;
+    return;
+  }
+  if (g->cache_valid) {
+    cache_flush(g);
+  }
+  fd_disp(g->fd, load_tpl, fn_slot_off(g, slot));
+}
+
+/* Load the two operands of a binary operation into RAX (lhs) and RCX (rhs). */
+static void emit_load_binop_operands(EmitCtx *g, size_t lhs_slot,
+                                     size_t rhs_slot) {
+  if (slot_is_cached(g, rhs_slot)) {
+    fd_plain(g->fd, TPL_MOV_RCX_RAX);
+    g->cache_valid = 0;
+    fd_disp(g->fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(g, lhs_slot));
+    return;
+  }
+  if (g->cache_valid) {
+    cache_flush(g);
+  }
+  fd_disp(g->fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(g, lhs_slot));
+  fd_disp(g->fd, TPL_MOV_RBP_TO_RCX, fn_slot_off(g, rhs_slot));
 }
 
 static void sanitize_ident(const char *s, char *out, size_t cap) {
@@ -1739,14 +1835,11 @@ static FastTpl signed_cc_set(int which, int is_signed) {
   }
 }
 
-static void emit_int_binop(EmitCtx *g, const LangIrInstr *in, size_t lhs_slot,
-                           size_t rhs_slot, size_t res_slot) {
+static void emit_int_binop(EmitCtx *g, const LangIrInstr *in) {
   Fd *fd = g->fd;
   uint32_t type = in->type;
   int is64 = type == LIR_T_I64 || type == LIR_T_U64;
   int is_signed = lang_ir_type_is_signed(g->mod, type);
-  emit_load_slot(g, lhs_slot, TPL_MOV_RBP_TO_RAX);
-  emit_load_slot(g, rhs_slot, TPL_MOV_RBP_TO_RCX);
   switch (in->op) {
     case LIR_ADD:
     case LIR_SUB:
@@ -1836,15 +1929,11 @@ static void emit_int_binop(EmitCtx *g, const LangIrInstr *in, size_t lhs_slot,
       fd_fail(fd, "unsupported integer binary operation");
       break;
   }
-  emit_store_slot_rax(g, res_slot);
 }
 
-static void emit_f64_binop(EmitCtx *g, LangIrOp op, size_t lhs_slot,
-                           size_t rhs_slot, size_t res_slot) {
+static void emit_f64_binop(EmitCtx *g, LangIrOp op) {
   Fd *fd = g->fd;
-  emit_load_slot(g, lhs_slot, TPL_MOV_RBP_TO_RAX);
   fd_plain(fd, TPL_MOVQ_XMM0_RAX);
-  emit_load_slot(g, rhs_slot, TPL_MOV_RBP_TO_RCX);
   fd_plain(fd, TPL_MOVQ_XMM1_RCX);
   FastTpl t = TPL_ADDSD_XMM0_XMM1;
   if (op == LIR_SUB) {
@@ -1856,14 +1945,17 @@ static void emit_f64_binop(EmitCtx *g, LangIrOp op, size_t lhs_slot,
   }
   fd_plain(fd, t);
   fd_plain(fd, TPL_MOVQ_RAX_XMM0);
-  emit_store_slot_rax(g, res_slot);
 }
 
+/* Comparison entry point.  For non-string types the caller has already loaded
+ * lhs into RAX and rhs into RCX; string comparisons load their own operands
+ * after flushing the accumulator cache because they call runtime helpers. */
 static void emit_compare(EmitCtx *g, const LangIrInstr *in, size_t lhs_slot,
-                         size_t rhs_slot, size_t res_slot) {
+                         size_t rhs_slot) {
   Fd *fd = g->fd;
   uint32_t type = in->type;
   if (type == LIR_T_STR) {
+    cache_flush(g);
     emit_load_slot(g, lhs_slot, TPL_MOV_RBP_TO_RDI);
     emit_load_slot(g, rhs_slot, TPL_MOV_RBP_TO_RSI);
     if (in->op == LIR_EQ || in->op == LIR_NE) {
@@ -1888,13 +1980,10 @@ static void emit_compare(EmitCtx *g, const LangIrInstr *in, size_t lhs_slot,
       fd_plain(fd, t);
       fd_plain(fd, TPL_MOVZX_EAX_AL);
     }
-    emit_store_slot_rax(g, res_slot);
     return;
   }
   if (type == LIR_T_F64) {
-    emit_load_slot(g, lhs_slot, TPL_MOV_RBP_TO_RAX);
     fd_plain(fd, TPL_MOVQ_XMM0_RAX);
-    emit_load_slot(g, rhs_slot, TPL_MOV_RBP_TO_RCX);
     fd_plain(fd, TPL_MOVQ_XMM1_RCX);
     fd_plain(fd, TPL_UCOMISD_XMM0_XMM1);
     switch (in->op) {
@@ -1935,13 +2024,10 @@ static void emit_compare(EmitCtx *g, const LangIrInstr *in, size_t lhs_slot,
         fd_plain(fd, TPL_MOVZX_EAX_AL);
         break;
     }
-    emit_store_slot_rax(g, res_slot);
     return;
   }
   int is64 = type == LIR_T_I64 || type == LIR_T_U64;
   int is_signed = lang_ir_type_is_signed(g->mod, type);
-  emit_load_slot(g, lhs_slot, TPL_MOV_RBP_TO_RAX);
-  emit_load_slot(g, rhs_slot, TPL_MOV_RBP_TO_RCX);
   fd_plain(fd, is64 ? TPL_CMP_RAX_RCX : TPL_CMP_EAX_ECX);
   FastTpl set = TPL_SETE_AL;
   switch (in->op) {
@@ -1966,7 +2052,6 @@ static void emit_compare(EmitCtx *g, const LangIrInstr *in, size_t lhs_slot,
   }
   fd_plain(fd, set);
   fd_plain(fd, TPL_MOVZX_EAX_AL);
-  emit_store_slot_rax(g, res_slot);
 }
 
 static void emit_user_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
@@ -2003,11 +2088,8 @@ static void emit_user_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
   char name[160];
   fn_symbol_name(g->mod, in->a, name, sizeof(name));
   fd_emit_call(fd, name);
-  if (callee->ret_type != LIR_T_VOID) {
-    if (callee->ret_type == LIR_T_F64) {
-      fd_plain(fd, TPL_MOVQ_RAX_XMM0);
-    }
-    emit_store_slot_rax(g, base);
+  if (callee->ret_type != LIR_T_VOID && callee->ret_type == LIR_T_F64) {
+    fd_plain(fd, TPL_MOVQ_RAX_XMM0);
   }
 }
 
@@ -2023,7 +2105,7 @@ static void emit_write_fd_literal(EmitCtx *g, size_t lit_off, size_t len,
 
 static void emit_write_fd_str(EmitCtx *g, size_t slot, int fdno) {
   Fd *fd = g->fd;
-  emit_load_slot(g, slot, TPL_MOV_RBP_TO_RAX);
+  emit_load_arg_reg(g, slot, TPL_MOV_RBP_TO_RAX, TPL_COUNT);
   fd_plain(fd, TPL_MOV_RAX_DISP8_8_TO_RDX);
   fd_plain(fd, TPL_MOV_RAX_MEM_TO_RSI);
   fd_imm64(fd, TPL_MOV_IMM64_RDI, (uint64_t)(uint32_t)fdno);
@@ -2041,23 +2123,23 @@ static void emit_builtin_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
       emit_write_fd_str(g, base, 1);
       break;
     case LIR_B_PRINT_I32:
-      emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
+      emit_load_arg_reg(g, base, TPL_MOV_RBP_TO_RDI, TPL_MOV_RDI_RAX);
       fd_emit_call(fd, "__lang_rt_print_i32");
       break;
     case LIR_B_PRINT_I64:
-      emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
+      emit_load_arg_reg(g, base, TPL_MOV_RBP_TO_RDI, TPL_MOV_RDI_RAX);
       fd_emit_call(fd, "__lang_rt_print_i64");
       break;
     case LIR_B_PRINT_U32:
-      emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
+      emit_load_arg_reg(g, base, TPL_MOV_RBP_TO_RDI, TPL_MOV_RDI_RAX);
       fd_emit_call(fd, "__lang_rt_print_u32");
       break;
     case LIR_B_PRINT_U64:
-      emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
+      emit_load_arg_reg(g, base, TPL_MOV_RBP_TO_RDI, TPL_MOV_RDI_RAX);
       fd_emit_call(fd, "__lang_rt_print_u64");
       break;
     case LIR_B_PRINT_BOOL:
-      emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
+      emit_load_arg_reg(g, base, TPL_MOV_RBP_TO_RDI, TPL_MOV_RDI_RAX);
       fd_emit_call(fd, "__lang_rt_print_bool");
       break;
     case LIR_B_PRINT_NL:
@@ -2070,26 +2152,31 @@ static void emit_builtin_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
       emit_write_fd_literal(g, fd->off_nl, fd->len_nl, 2);
       break;
     case LIR_B_ASSERT:
-      emit_load_slot(g, base, TPL_MOV_RBP_TO_RAX);
+      emit_load_arg_reg(g, base, TPL_MOV_RBP_TO_RAX, TPL_COUNT);
       fd_plain(fd, TPL_TEST_RAX_RAX);
       fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_assert);
       break;
     case LIR_B_STR_LEN:
-      emit_load_slot(g, base, TPL_MOV_RBP_TO_RAX);
+      emit_load_arg_reg(g, base, TPL_MOV_RBP_TO_RAX, TPL_COUNT);
       fd_plain(fd, TPL_MOV_RAX_DISP8_8_TO_RAX);
       fd_plain(fd, TPL_MOV_EAX_EAX);
       break;
     case LIR_B_STR_CONCAT:
-      emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
-      emit_load_slot(g, base + 1u, TPL_MOV_RBP_TO_RSI);
+      /* Load lhs into RDI without clobbering cached RAX (rhs top). */
+      if (slot_is_cached(g, base + 1u)) {
+        fd_disp(fd, TPL_MOV_RBP_TO_RDI, fn_slot_off(g, base));
+        emit_load_arg_reg(g, base + 1u, TPL_MOV_RBP_TO_RSI,
+                          TPL_MOV_RSI_RAX);
+      } else {
+        emit_load_arg_reg(g, base, TPL_MOV_RBP_TO_RDI, TPL_MOV_RDI_RAX);
+        emit_load_arg_reg(g, base + 1u, TPL_MOV_RBP_TO_RSI,
+                          TPL_MOV_RSI_RAX);
+      }
       fd_emit_call(fd, "__lang_rt_str_concat");
       break;
     default:
       fd_fail(fd, "unsupported builtin in fast dev x64 backend");
       break;
-  }
-  if (lang_ir_builtin_ret_type(b) != LIR_T_VOID) {
-    emit_store_slot_rax(g, base);
   }
 }
 
@@ -2177,6 +2264,56 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       continue;
     }
     const LangIrInstr *in = &fn->instrs[pos];
+    /* Instructions that preserve values below the new top or hand canonical
+     * slots to callers/runtime helpers flush any cached top before code for
+     * the instruction starts (so the store belongs to the previous line). */
+    if (g.cache_valid) {
+      int need_canonical = 0;
+      switch (in->op) {
+        case LIR_LABEL:
+        case LIR_JMP:
+        case LIR_CALL:
+        case LIR_PUSH_I32:
+        case LIR_PUSH_I64:
+        case LIR_PUSH_U32:
+        case LIR_PUSH_U64:
+        case LIR_PUSH_BOOL:
+        case LIR_PUSH_F64:
+        case LIR_PUSH_STR:
+        case LIR_LOAD_LOCAL:
+        case LIR_LOAD_GLOBAL:
+        case LIR_ARRAY_NEW:
+        case LIR_ARRAY_GET:
+        case LIR_ARRAY_SET:
+        case LIR_STRUCT_NEW:
+        case LIR_STRUCT_SET:
+        case LIR_ENUM_NEW:
+        case LIR_STR_GET:
+          need_canonical = 1;
+          break;
+        case LIR_CALL_BUILTIN:
+          /* Zero-argument print builtins clobber RAX without consuming the
+           * cached top; argument builtins consume the cached top directly. */
+          need_canonical = in->b == 0u;
+          break;
+        case LIR_ADD:
+          need_canonical = in->type == LIR_T_STR;
+          break;
+        case LIR_EQ:
+        case LIR_NE:
+        case LIR_LT:
+        case LIR_LE:
+        case LIR_GT:
+        case LIR_GE:
+          need_canonical = in->type == LIR_T_STR;
+          break;
+        default:
+          break;
+      }
+      if (need_canonical) {
+        cache_flush(&g);
+      }
+    }
     size_t line_off = fd->code.len;
     switch (in->op) {
       case LIR_NOP:
@@ -2190,30 +2327,30 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_PUSH_I32: {
         int64_t v = (int64_t)(int32_t)in->i64;
         fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)v);
-        emit_store_slot_rax(&g, d);
+        cache_set(&g, d);
         break;
       }
       case LIR_PUSH_I64:
         fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)in->i64);
-        emit_store_slot_rax(&g, d);
+        cache_set(&g, d);
         break;
       case LIR_PUSH_U32:
         fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)(uint32_t)in->u64);
-        emit_store_slot_rax(&g, d);
+        cache_set(&g, d);
         break;
       case LIR_PUSH_U64:
         fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)in->u64);
-        emit_store_slot_rax(&g, d);
+        cache_set(&g, d);
         break;
       case LIR_PUSH_BOOL:
         fd_imm64(fd, TPL_MOV_IMM64_RAX, in->u64 != 0u ? 1u : 0u);
-        emit_store_slot_rax(&g, d);
+        cache_set(&g, d);
         break;
       case LIR_PUSH_F64: {
         uint64_t bits = 0;
         memcpy(&bits, &in->f64, sizeof(bits));
         fd_imm64(fd, TPL_MOV_IMM64_RAX, bits);
-        emit_store_slot_rax(&g, d);
+        cache_set(&g, d);
         break;
       }
       case LIR_PUSH_STR:
@@ -2222,7 +2359,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           break;
         }
         fd_emit_rip(fd, TPL_LEA_RIP_RAX, fd->str_desc[in->a]);
-        emit_store_slot_rax(&g, d);
+        cache_set(&g, d);
         break;
       case LIR_LOAD_LOCAL:
         if (in->a >= fn->n_locals) {
@@ -2230,15 +2367,16 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           break;
         }
         fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_local_off(&g, in->a));
-        emit_store_slot_rax(&g, d);
+        cache_set(&g, d);
         break;
       case LIR_STORE_LOCAL:
         if (in->a >= fn->n_locals) {
           fd_fail(fd, "local index out of range");
           break;
         }
-        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_load_slot_rax(&g, d - 1u);
         fd_disp(fd, TPL_MOV_RAX_TO_RBP, fn_local_off(&g, in->a));
+        cache_drop(&g);
         break;
       case LIR_LOAD_GLOBAL:
         if (in->a >= mod->n_globals) {
@@ -2247,7 +2385,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         }
         fd_emit_rip(fd, TPL_LEA_RIP_RCX, fd->global_off[in->a]);
         fd_plain(fd, TPL_MOV_RCX_PTR_TO_RAX);
-        emit_store_slot_rax(&g, d);
+        cache_set(&g, d);
         break;
       case LIR_STORE_GLOBAL:
         if (in->a >= mod->n_globals) {
@@ -2255,8 +2393,9 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           break;
         }
         fd_emit_rip(fd, TPL_LEA_RIP_RCX, fd->global_off[in->a]);
-        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_load_slot_rax(&g, d - 1u);
         fd_plain(fd, TPL_MOV_RAX_TO_RCX_MEM);
+        cache_drop(&g);
         break;
       case LIR_ARRAY_NEW: {
         uint32_t count = in->a;
@@ -2281,7 +2420,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         fd_imm8(fd, TPL_SHL_RAX_IMM8, 3u);
         fd_plain(fd, TPL_ADD_RAX_RCX);
         fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
-        emit_store_slot_rax(&g, d - 2u);
+        cache_set(&g, d - 2u);
         break;
       }
       case LIR_ARRAY_SET: {
@@ -2321,9 +2460,9 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         break;
       }
       case LIR_STRUCT_GET:
-        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_load_slot_rax(&g, d - 1u);
         fd_disp(fd, TPL_MOV_RAX_DISP_TO_RAX, (int32_t)(8u * (size_t)in->a));
-        emit_store_slot_rax(&g, d - 1u);
+        cache_set(&g, d - 1u);
         break;
       case LIR_STRUCT_SET: {
         const LangIrType *t = &mod->types[in->type];
@@ -2363,24 +2502,24 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         break;
       }
       case LIR_ENUM_TAG:
-        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_load_slot_rax(&g, d - 1u);
         fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
         fd_plain(fd, TPL_MOVSXD_RAX_EAX);
-        emit_store_slot_rax(&g, d - 1u);
+        cache_set(&g, d - 1u);
         break;
       case LIR_ENUM_PAYLOAD: {
         uint32_t prefix = enum_variant_prefix(mod, in->type, in->a);
-        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_load_slot_rax(&g, d - 1u);
         fd_disp(fd, TPL_MOV_RAX_DISP_TO_RAX,
                 (int32_t)(8u * (size_t)(1u + prefix + in->b)));
-        emit_store_slot_rax(&g, d - 1u);
+        cache_set(&g, d - 1u);
         break;
       }
       case LIR_STR_LEN:
-        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_load_slot_rax(&g, d - 1u);
         fd_plain(fd, TPL_MOV_RAX_DISP8_8_TO_RAX);
         fd_plain(fd, TPL_MOV_EAX_EAX);
-        emit_store_slot_rax(&g, d - 1u);
+        cache_set(&g, d - 1u);
         break;
       case LIR_STR_GET:
         emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RCX);
@@ -2391,17 +2530,17 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         fd_plain(fd, TPL_MOV_RCX_PTR_TO_RCX);
         fd_plain(fd, TPL_ADD_RAX_RCX);
         fd_plain(fd, TPL_MOVZX_EAX_RAX_PTR);
-        emit_store_slot_rax(&g, d - 2u);
+        cache_set(&g, d - 2u);
         break;
       case LIR_CAST: {
         uint32_t src_type = g.an.top[pos];
-        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_load_slot_rax(&g, d - 1u);
         emit_cast_value(&g, in, src_type);
-        emit_store_slot_rax(&g, d - 1u);
+        cache_set(&g, d - 1u);
         break;
       }
       case LIR_NEG:
-        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_load_slot_rax(&g, d - 1u);
         if (in->type == LIR_T_F64) {
           fd_imm64(fd, TPL_MOV_IMM64_RCX, 0x8000000000000000ULL);
           fd_plain(fd, TPL_XOR_RAX_RCX);
@@ -2417,23 +2556,23 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
             fd_plain(fd, TPL_MOVSXD_RAX_EAX);
           }
         }
-        emit_store_slot_rax(&g, d - 1u);
+        cache_set(&g, d - 1u);
         break;
       case LIR_NOT:
-        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_load_slot_rax(&g, d - 1u);
         fd_imm32(fd, TPL_XOR_EAX_IMM32, 1u);
-        emit_store_slot_rax(&g, d - 1u);
+        cache_set(&g, d - 1u);
         break;
       case LIR_BITNOT: {
         uint32_t ty = in->type;
         int is64 = ty == LIR_T_I64 || ty == LIR_T_U64;
         int is_signed = lang_ir_type_is_signed(mod, ty);
-        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_load_slot_rax(&g, d - 1u);
         fd_plain(fd, is64 ? TPL_NOT_RAX : TPL_NOT_EAX);
         if (!is64 && is_signed) {
           fd_plain(fd, TPL_MOVSXD_RAX_EAX);
         }
-        emit_store_slot_rax(&g, d - 1u);
+        cache_set(&g, d - 1u);
         break;
       }
       case LIR_ADD:
@@ -2441,21 +2580,27 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RDI);
           emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RSI);
           fd_emit_call(fd, "__lang_rt_str_concat");
-          emit_store_slot_rax(&g, d - 2u);
+          cache_set(&g, d - 2u);
         } else if (in->type == LIR_T_F64) {
-          emit_f64_binop(&g, LIR_ADD, d - 2u, d - 1u, d - 2u);
+          emit_load_binop_operands(&g, d - 2u, d - 1u);
+          emit_f64_binop(&g, LIR_ADD);
+          cache_set(&g, d - 2u);
         } else {
-          emit_int_binop(&g, in, d - 2u, d - 1u, d - 2u);
+          emit_load_binop_operands(&g, d - 2u, d - 1u);
+          emit_int_binop(&g, in);
+          cache_set(&g, d - 2u);
         }
         break;
       case LIR_SUB:
       case LIR_MUL:
       case LIR_DIV:
+        emit_load_binop_operands(&g, d - 2u, d - 1u);
         if (in->type == LIR_T_F64) {
-          emit_f64_binop(&g, in->op, d - 2u, d - 1u, d - 2u);
+          emit_f64_binop(&g, in->op);
         } else {
-          emit_int_binop(&g, in, d - 2u, d - 1u, d - 2u);
+          emit_int_binop(&g, in);
         }
+        cache_set(&g, d - 2u);
         break;
       case LIR_MOD:
       case LIR_BITAND:
@@ -2463,7 +2608,9 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_BITXOR:
       case LIR_SHL:
       case LIR_SHR:
-        emit_int_binop(&g, in, d - 2u, d - 1u, d - 2u);
+        emit_load_binop_operands(&g, d - 2u, d - 1u);
+        emit_int_binop(&g, in);
+        cache_set(&g, d - 2u);
         break;
       case LIR_EQ:
       case LIR_NE:
@@ -2471,13 +2618,30 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_LE:
       case LIR_GT:
       case LIR_GE:
-        emit_compare(&g, in, d - 2u, d - 1u, d - 2u);
+        if (in->type != LIR_T_STR) {
+          emit_load_binop_operands(&g, d - 2u, d - 1u);
+        }
+        emit_compare(&g, in, d - 2u, d - 1u);
+        cache_set(&g, d - 2u);
         break;
       case LIR_DUP:
-        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
-        emit_store_slot_rax(&g, d);
+        if (slot_is_cached(&g, d - 1u)) {
+          /* Keep the lower duplicate canonical and defer the new top. */
+          emit_store_slot_rax(&g, d - 1u);
+        } else {
+          if (g.cache_valid) {
+            cache_flush(&g);
+          }
+          emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        }
+        cache_set(&g, d);
         break;
       case LIR_POP:
+        if (slot_is_cached(&g, d - 1u)) {
+          cache_drop(&g);
+        } else if (g.cache_valid) {
+          cache_flush(&g);
+        }
         break;
       case LIR_JMP:
         if (in->a >= fn->n_labels) {
@@ -2492,8 +2656,9 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           fd_fail(fd, "branch label out of range");
           break;
         }
-        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_load_slot_rax(&g, d - 1u);
         fd_plain(fd, TPL_TEST_RAX_RAX);
+        cache_drop(&g); /* condition is consumed by the branch */
         fd_emit_label(fd, in->op == LIR_JZ ? TPL_JE_REL32 : TPL_JNE_REL32,
                       g.ulabels[in->a]);
         break;
@@ -2503,6 +2668,9 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           break;
         }
         emit_user_call(&g, in, d);
+        if (mod->funcs[in->a].ret_type != LIR_T_VOID) {
+          cache_set(&g, d - mod->funcs[in->a].n_params);
+        }
         break;
       case LIR_CALL_BUILTIN:
         if (in->a >= (uint32_t)LIR_B_COUNT) {
@@ -2510,14 +2678,19 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           break;
         }
         emit_builtin_call(&g, in, d);
+        cache_drop(&g);
+        if (lang_ir_builtin_ret_type(in->a) != LIR_T_VOID) {
+          cache_set(&g, d - (size_t)in->b);
+        }
         break;
       case LIR_RET:
         if (in->type != LIR_T_VOID) {
-          emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+          emit_load_slot_rax(&g, d - 1u);
           if (in->type == LIR_T_F64) {
             fd_plain(fd, TPL_MOVQ_XMM0_RAX);
           }
         }
+        cache_drop(&g);
         fd_emit_label(fd, TPL_JMP_REL32, g.epi_label);
         break;
       default:
@@ -2532,6 +2705,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
     }
   }
   if (!fd->failed) {
+    cache_drop(&g);
     if (fn->ret_type == LIR_T_F64) {
       fd_plain(fd, TPL_XOR_EAX_EAX);
       fd_plain(fd, TPL_MOVQ_XMM0_RAX);
@@ -2953,7 +3127,13 @@ static int fd_build(const LangIrModule *mod, LangIrIssueList *issues,
   return 0;
 }
 
-static int fd_resolve(Fd *fd, size_t code_off, size_t data_off) {
+static int fd_resolve(Fd *fd, size_t code_off, size_t ro_off,
+                      size_t rw_off) {
+  if (fd->rodata_len > fd->data.len || fd->bss_start < fd->rodata_len ||
+      fd->bss_start > fd->data.len) {
+    fd_fail(fd, "invalid data section split");
+    return 1;
+  }
   for (size_t i = 0; i < fd->n_fixups; i++) {
     const FdFixup *f = &fd->fixups[i];
     int64_t target = 0;
@@ -2974,7 +3154,12 @@ static int fd_resolve(Fd *fd, size_t code_off, size_t data_off) {
         fd_fail(fd, "invalid data fixup");
         return 1;
       }
-      target = (int64_t)data_off + (int64_t)f->id;
+      if (f->id < fd->rodata_len) {
+        target = (int64_t)ro_off + (int64_t)f->id;
+      } else {
+        target = (int64_t)rw_off +
+                 (int64_t)(f->id - fd->rodata_len);
+      }
     }
     if (f->off > fd->code.len || fd->code.len - f->off < 4u) {
       fd_fail(fd, "fixup offset out of range");
@@ -2990,12 +3175,12 @@ static int fd_resolve(Fd *fd, size_t code_off, size_t data_off) {
   }
   for (size_t i = 0; i < fd->n_drelocs; i++) {
     const FdDataReloc *dr = &fd->drelocs[i];
-    if (dr->at > fd->data.len || fd->data.len - dr->at < 8u ||
-        dr->target > fd->data.len) {
+    if (dr->at > fd->rodata_len || fd->rodata_len - dr->at < 8u ||
+        dr->target >= fd->rodata_len) {
       fd_fail(fd, "data relocation out of range");
       return 1;
     }
-    uint64_t addr = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)data_off +
+    uint64_t addr = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)ro_off +
                     (uint64_t)dr->target;
     buf_patch64(&fd->data, dr->at, addr);
   }
@@ -3013,7 +3198,9 @@ static int fd_resolve(Fd *fd, size_t code_off, size_t data_off) {
 enum {
   FD_SEC_NULL = 0,
   FD_SEC_TEXT,
+  FD_SEC_RODATA,
   FD_SEC_DATA,
+  FD_SEC_BSS,
   FD_SEC_SYMTAB,
   FD_SEC_STRTAB,
   FD_SEC_DEBUG_LINE,
@@ -3300,25 +3487,49 @@ static void fd_write_shdr(Buf *out, size_t at, uint32_t name, uint32_t type,
 }
 
 static int fd_write_elf(Fd *fd, FastDevResult *res) {
-  size_t code_off = 64u + 2u * 56u;
+  size_t code_off = 64u + 3u * 56u; /* ELF header + 3 PT_LOADs */
   size_t code_len = fd->code.len;
+  if (fd->rodata_len > fd->data.len || fd->bss_start < fd->rodata_len ||
+      fd->bss_start > fd->data.len) {
+    fd_fail(fd, "invalid data section split");
+    return 1;
+  }
   if (code_len > SIZE_MAX - code_off) {
     fd_fail(fd, "image layout overflow");
     return 1;
   }
   size_t code_end = code_off + code_len;
-  size_t data_off = 0;
-  if (align_up_checked(code_end, 0x1000u, &data_off) != 0) {
+  size_t ro_off = 0;
+  if (align_up_checked(code_end, 0x1000u, &ro_off) != 0) {
     fd_fail(fd, "image layout overflow");
     return 1;
   }
-  size_t total_data = 0;
-  if (align_up_checked(fd->data.len, 8u, &total_data) != 0 ||
-      total_data > SIZE_MAX - data_off) {
+  size_t ro_len = 0;
+  if (align_up_checked(fd->rodata_len, 8u, &ro_len) != 0 ||
+      ro_len > SIZE_MAX - ro_off) {
     fd_fail(fd, "image layout overflow");
     return 1;
   }
-  if (fd_resolve(fd, code_off, data_off) != 0) {
+  size_t rw_off = 0;
+  if (align_up_checked(ro_off + ro_len, 0x1000u, &rw_off) != 0) {
+    fd_fail(fd, "image layout overflow");
+    return 1;
+  }
+  size_t data_file_len = fd->bss_start - fd->rodata_len;
+  size_t bss_len = fd->data.len - fd->bss_start;
+  size_t rw_filesz = 0;
+  if (align_up_checked(data_file_len, 8u, &rw_filesz) != 0 ||
+      bss_len > SIZE_MAX - rw_filesz) {
+    fd_fail(fd, "image layout overflow");
+    return 1;
+  }
+  size_t rw_memsz = 0;
+  if (align_up_checked(rw_filesz + bss_len, 8u, &rw_memsz) != 0 ||
+      rw_filesz > SIZE_MAX - rw_off) {
+    fd_fail(fd, "image layout overflow");
+    return 1;
+  }
+  if (fd_resolve(fd, code_off, ro_off, rw_off) != 0) {
     return 1;
   }
   size_t start_id = fd_codesym_get(fd, "_start");
@@ -3329,9 +3540,10 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   }
   uint64_t entry_vaddr = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)code_off +
                          (uint64_t)fd->csyms[start_id].off;
-  uint64_t data_vaddr = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)data_off;
-  size_t image_size = data_off + total_data;
-  if (image_size < code_off) {
+  uint64_t ro_vaddr = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)ro_off;
+  uint64_t rw_vaddr = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)rw_off;
+  size_t image_size = rw_off + rw_filesz;
+  if (image_size < code_off || image_size < ro_off + ro_len) {
     fd_fail(fd, "image layout overflow");
     return 1;
   }
@@ -3354,7 +3566,9 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   const char *err = NULL;
   buf_u8(&shstr, 0u);
   uint32_t n_text = fd_strtab_add(&shstr, ".text");
+  uint32_t n_rodata = fd_strtab_add(&shstr, ".rodata");
   uint32_t n_data = fd_strtab_add(&shstr, ".data");
+  uint32_t n_bss = fd_strtab_add(&shstr, ".bss");
   uint32_t n_symtab = fd_strtab_add(&shstr, ".symtab");
   uint32_t n_strtab = fd_strtab_add(&shstr, ".strtab");
   uint32_t n_debug = fd_strtab_add(&shstr, ".debug_line");
@@ -3373,7 +3587,7 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
     goto cleanup;
   }
   size_t final_size = image_size;
-  if (layout.end > data_off) {
+  if (layout.end > ro_off) {
     size_t meta_start = 0;
     if (align_up_checked(image_size, 8u, &meta_start) != 0 ||
         fd_meta_layout(meta_start, debug_len, symtab.len, strtab.len,
@@ -3389,10 +3603,14 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   }
   if (buf_zeros(&out, code_off) != 0 ||
       buf_append(&out, fd->code.data, code_len) != 0 ||
-      (out.len < data_off && buf_zeros(&out, data_off - out.len) != 0) ||
-      buf_append(&out, fd->data.data, fd->data.len) != 0 ||
-      (out.len < image_size &&
-       buf_zeros(&out, image_size - out.len) != 0) ||
+      (out.len < ro_off && buf_zeros(&out, ro_off - out.len) != 0) ||
+      buf_append(&out, fd->data.data, fd->rodata_len) != 0 ||
+      (out.len < ro_off + ro_len &&
+       buf_zeros(&out, ro_off + ro_len - out.len) != 0) ||
+      (out.len < rw_off && buf_zeros(&out, rw_off - out.len) != 0) ||
+      buf_append(&out, fd->data.data + fd->rodata_len, data_file_len) != 0 ||
+      (out.len < rw_off + rw_filesz &&
+       buf_zeros(&out, rw_off + rw_filesz - out.len) != 0) ||
       (out.len < final_size &&
        buf_zeros(&out, final_size - out.len) != 0)) {
     err = "out of memory writing ELF image";
@@ -3422,7 +3640,7 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   buf_patch32(&out, 48u, 0u);
   buf_patch16(&out, 52u, 64u);
   buf_patch16(&out, 54u, 56u);
-  buf_patch16(&out, 56u, 2u);
+  buf_patch16(&out, 56u, 3u);
   buf_patch16(&out, 58u, 64u); /* e_shentsize */
   buf_patch16(&out, 60u, (uint16_t)FD_SEC_COUNT);
   buf_patch16(&out, 62u, (uint16_t)FD_SEC_SHSTRTAB);
@@ -3436,22 +3654,39 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   buf_patch64(&out, ph0 + 40u, (uint64_t)(code_off + code_len));
   buf_patch64(&out, ph0 + 48u, 0x1000u);
   size_t ph1 = 64u + 56u;
-  buf_patch32(&out, ph1 + 0u, 1u);
-  buf_patch32(&out, ph1 + 4u, 6u); /* PF_R | PF_W */
-  buf_patch64(&out, ph1 + 8u, (uint64_t)data_off);
-  buf_patch64(&out, ph1 + 16u, data_vaddr);
-  buf_patch64(&out, ph1 + 24u, data_vaddr);
-  buf_patch64(&out, ph1 + 32u, (uint64_t)total_data);
-  buf_patch64(&out, ph1 + 40u, (uint64_t)total_data);
+  buf_patch32(&out, ph1 + 0u, 1u); /* PT_LOAD */
+  buf_patch32(&out, ph1 + 4u, 4u); /* PF_R (read-only .rodata) */
+  buf_patch64(&out, ph1 + 8u, (uint64_t)ro_off);
+  buf_patch64(&out, ph1 + 16u, ro_vaddr);
+  buf_patch64(&out, ph1 + 24u, ro_vaddr);
+  buf_patch64(&out, ph1 + 32u, (uint64_t)ro_len);
+  buf_patch64(&out, ph1 + 40u, (uint64_t)ro_len);
   buf_patch64(&out, ph1 + 48u, 0x1000u);
+  size_t ph2 = 64u + 2u * 56u;
+  buf_patch32(&out, ph2 + 0u, 1u); /* PT_LOAD */
+  buf_patch32(&out, ph2 + 4u, 6u); /* PF_R | PF_W */
+  buf_patch64(&out, ph2 + 8u, (uint64_t)rw_off);
+  buf_patch64(&out, ph2 + 16u, rw_vaddr);
+  buf_patch64(&out, ph2 + 24u, rw_vaddr);
+  buf_patch64(&out, ph2 + 32u, (uint64_t)rw_filesz);
+  buf_patch64(&out, ph2 + 40u, (uint64_t)rw_memsz);
+  buf_patch64(&out, ph2 + 48u, 0x1000u);
   size_t sh = layout.shdr_off;
-  fd_write_shdr(&out, sh + 1u * 64u, n_text, 1u, 6u, (uint64_t)code_off,
-                (uint64_t)code_len, 0u, 0u, 16u, 0u);
-  buf_patch64(&out, sh + 1u * 64u + 16u,
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_TEXT * 64u, n_text, 1u, 6u,
+                (uint64_t)code_off, (uint64_t)code_len, 0u, 0u, 16u, 0u);
+  buf_patch64(&out, sh + (size_t)FD_SEC_TEXT * 64u + 16u,
               (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)code_off);
-  fd_write_shdr(&out, sh + 2u * 64u, n_data, 1u, 3u, (uint64_t)data_off,
-                (uint64_t)fd->data.len, 0u, 0u, 8u, 0u);
-  buf_patch64(&out, sh + 2u * 64u + 16u, data_vaddr);
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_RODATA * 64u, n_rodata, 1u, 2u,
+                (uint64_t)ro_off, (uint64_t)fd->rodata_len, 0u, 0u, 8u, 0u);
+  buf_patch64(&out, sh + (size_t)FD_SEC_RODATA * 64u + 16u, ro_vaddr);
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_DATA * 64u, n_data, 1u, 3u,
+                (uint64_t)rw_off, (uint64_t)data_file_len, 0u, 0u, 8u, 0u);
+  buf_patch64(&out, sh + (size_t)FD_SEC_DATA * 64u + 16u, rw_vaddr);
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_BSS * 64u, n_bss, 8u, 3u,
+                (uint64_t)(rw_off + rw_filesz), (uint64_t)bss_len, 0u, 0u, 8u,
+                0u);
+  buf_patch64(&out, sh + (size_t)FD_SEC_BSS * 64u + 16u,
+              rw_vaddr + (uint64_t)rw_filesz);
   fd_write_shdr(&out, sh + (size_t)FD_SEC_SYMTAB * 64u, n_symtab, 2u, 0u,
                 (uint64_t)layout.sym_off, (uint64_t)symtab.len,
                 (uint32_t)FD_SEC_STRTAB, 1u, 8u, 24u);
@@ -3470,7 +3705,9 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
     goto cleanup;
   }
   fd->stats.code_bytes = code_len;
-  fd->stats.data_bytes = fd->data.len;
+  fd->stats.rodata_bytes = fd->rodata_len;
+  fd->stats.data_bytes = data_file_len;
+  fd->stats.bss_bytes = bss_len;
   fd->stats.image_bytes = out.len;
   fd->stats.debug_line_bytes = debug_len;
   fd->stats.debug_rows = debug_rows;
@@ -3478,7 +3715,8 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   res->len = out.len;
   res->entry_vaddr = (size_t)entry_vaddr;
   res->code_offset = code_off;
-  res->data_offset = data_off;
+  res->rodata_offset = ro_off;
+  res->data_offset = rw_off;
   res->stats = fd->stats;
   rc = 0;
 cleanup:

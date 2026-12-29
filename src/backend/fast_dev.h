@@ -46,7 +46,9 @@ typedef struct FastDevStats {
   size_t template_copies; /* pre-encoded stubs copied into the code buffer */
   size_t patched_sites;   /* immediate/displacement holes patched */
   size_t code_bytes;      /* emitted machine code bytes */
-  size_t data_bytes;      /* merged rodata/data/bss blob bytes */
+  size_t rodata_bytes;    /* read-only .rodata bytes (strings/literals/descriptors) */
+  size_t data_bytes;      /* writable .data bytes (runtime state) */
+  size_t bss_bytes;       /* zero-initialised .bss bytes (globals) */
   size_t image_bytes;     /* final ELF64 image bytes */
   size_t functions;       /* user functions lowered */
   size_t labels;          /* internal code labels allocated */
@@ -54,6 +56,8 @@ typedef struct FastDevStats {
   size_t trap_sites;      /* emitted runtime trap blocks */
   size_t debug_line_bytes; /* emitted .debug_line section bytes */
   size_t debug_rows;       /* source rows recorded in .debug_line */
+  size_t accumulator_writes; /* values produced directly in RAX (slot store deferred) */
+  size_t accumulator_reads;  /* consumers using cached RAX value without slot load */
 } FastDevStats;
 
 /* A fully linked executable plus layout metadata. */
@@ -62,6 +66,7 @@ typedef struct FastDevResult {
   size_t len;           /* image size in bytes */
   size_t entry_vaddr;   /* virtual address of _start */
   size_t code_offset;   /* file offset of first machine-code byte */
+  size_t rodata_offset; /* file offset of read-only data segment */
   size_t data_offset;   /* file offset of writable data segment */
   FastDevStats stats;
 } FastDevResult;

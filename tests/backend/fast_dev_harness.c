@@ -182,7 +182,9 @@ static int print_stats(LangIrModule *irm, const char *path) {
   printf("template_copies=%zu\n", res.stats.template_copies);
   printf("patched_sites=%zu\n", res.stats.patched_sites);
   printf("code_bytes=%zu\n", res.stats.code_bytes);
+  printf("rodata_bytes=%zu\n", res.stats.rodata_bytes);
   printf("data_bytes=%zu\n", res.stats.data_bytes);
+  printf("bss_bytes=%zu\n", res.stats.bss_bytes);
   printf("image_bytes=%zu\n", res.stats.image_bytes);
   printf("functions=%zu\n", res.stats.functions);
   printf("labels=%zu\n", res.stats.labels);
@@ -190,8 +192,11 @@ static int print_stats(LangIrModule *irm, const char *path) {
   printf("trap_sites=%zu\n", res.stats.trap_sites);
   printf("debug_line_bytes=%zu\n", res.stats.debug_line_bytes);
   printf("debug_rows=%zu\n", res.stats.debug_rows);
+  printf("accumulator_writes=%zu\n", res.stats.accumulator_writes);
+  printf("accumulator_reads=%zu\n", res.stats.accumulator_reads);
   printf("entry_vaddr=%zu\n", res.entry_vaddr);
   printf("code_offset=%zu\n", res.code_offset);
+  printf("rodata_offset=%zu\n", res.rodata_offset);
   printf("data_offset=%zu\n", res.data_offset);
   fast_dev_free(res.image);
   lang_ir_issues_free(&issues);
