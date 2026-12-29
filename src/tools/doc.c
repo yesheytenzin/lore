@@ -943,7 +943,13 @@ static char *doc_model_markdown(const DocModel *m, const char *path,
     db_append_cstr(&b, "\n## ");
     db_append_cstr(&b, it->kind);
     db_append_char(&b, ' ');
-    db_append_cstr(&b, it->name);
+    if (strcmp(it->kind, "test") == 0) {
+      db_append_char(&b, '"');
+      db_append_cstr(&b, it->name);
+      db_append_char(&b, '"');
+    } else {
+      db_append_cstr(&b, it->name);
+    }
     db_append_cstr(&b, "\n\n```lang\n");
     db_append_cstr(&b, it->signature);
     db_append_cstr(&b, "\n```\n");
