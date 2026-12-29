@@ -303,13 +303,13 @@ def check_object(tmp: Path, obj: bytes):
         fail(f"e_type={hdr['type']}, expected ET_REL")
     if hdr["phnum"] != 0 or hdr["phoff"] != 0:
         fail("relocatable object must not have program headers")
-    if hdr["shnum"] != 8 or hdr["shstrndx"] != 6:
+    if hdr["shnum"] != 9 or hdr["shstrndx"] != 6:
         fail(f"unexpected shnum/shstrndx {hdr['shnum']}/{hdr['shstrndx']}")
     sections, _ = parse_sections(obj, hdr)
     names = [sec["name"] for sec in sections]
     expected_names = [
         "", ".text", ".data", ".bss", ".symtab", ".strtab", ".shstrtab",
-        ".rela.text",
+        ".rela.text", ".note.GNU-stack",
     ]
     if names != expected_names:
         fail(f"section names {names}, expected {expected_names}")
@@ -331,6 +331,10 @@ def check_object(tmp: Path, obj: bytes):
     if rela["type"] != SHT_RELA or rela["link"] != 4 or rela["info"] != 1 or \
             rela["entsize"] != 24 or rela["flags"] != SHF_INFO_LINK:
         fail(f"bad .rela.text: {rela}")
+    note = sections[8]
+    if note["type"] != SHT_PROGBITS or note["flags"] != 0 or \
+            note["size"] != 0 or note["align"] != 1:
+        fail(f"bad .note.GNU-stack: {note}")
 
     syms, _ = parse_symbols(obj, sections)
     if len(syms) != 9:

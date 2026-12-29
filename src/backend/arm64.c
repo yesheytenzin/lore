@@ -2588,7 +2588,7 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     uint32_t sh_name_text = 0u, sh_name_data = 0u, sh_name_bss = 0u;
     uint32_t sh_name_symtab = 0u, sh_name_strtab = 0u;
     uint32_t sh_name_shstrtab = 0u, sh_name_rela = 0u;
-    uint32_t sh_name_debug = 0u;
+    uint32_t sh_name_note = 0u, sh_name_debug = 0u;
     int have_debug = spec->debug_line_len > 0u;
     rc = out_put_u8(&shstrtab, 0u);
     if (rc == A64_OK) rc = add_strtab(&shstrtab, ".text", &sh_name_text);
@@ -2599,6 +2599,8 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     if (rc == A64_OK)
         rc = add_strtab(&shstrtab, ".shstrtab", &sh_name_shstrtab);
     if (rc == A64_OK) rc = add_strtab(&shstrtab, ".rela.text", &sh_name_rela);
+    if (rc == A64_OK)
+        rc = add_strtab(&shstrtab, ".note.GNU-stack", &sh_name_note);
     if (rc == A64_OK && have_debug)
         rc = add_strtab(&shstrtab, ".debug_line", &sh_name_debug);
     if (rc != A64_OK) {
@@ -2608,8 +2610,9 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     /* Lay out the file. */
     size_t text_off = 64u;
     size_t data_off = 0u, bss_off = 0u, symtab_off = 0u, strtab_off = 0u;
-    size_t shstrtab_off = 0u, rela_off = 0u, debug_off = 0u, shoff = 0u;
-    size_t nshdr = 8u + (have_debug ? 1u : 0u);
+    size_t shstrtab_off = 0u, rela_off = 0u, debug_off = 0u;
+    size_t note_off = 0u, shoff = 0u;
+    size_t nshdr = 9u + (have_debug ? 1u : 0u);
     rc = align_up_size(text_off + text_len, 8u, &data_off);
     if (rc == A64_OK) rc = align_up_size(data_off + spec->data_len, 8u,
                                          &bss_off);
@@ -2651,6 +2654,7 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
                 }
             }
             if (rc == A64_OK) {
+                note_off = sec_end;
                 rc = align_up_size(sec_end, 8u, &shoff);
             }
         }
@@ -2681,7 +2685,7 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     if (rc == A64_OK) rc = out_pad_to(&file, shoff);
 
     /* Section headers: null, .text, .data, .bss, .symtab, .strtab,
-     * .shstrtab, .rela.text[, .debug_line]. */
+     * .shstrtab, .rela.text, .note.GNU-stack[, .debug_line]. */
     if (rc == A64_OK)
         rc = put_shdr(&file, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     if (rc == A64_OK)
@@ -2705,6 +2709,9 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     if (rc == A64_OK)
         rc = put_shdr(&file, sh_name_rela, 4u, UINT64_C(0x40), rela_off,
                       (uint64_t)reloc_count * 24u, 4u, 1u, 8u, 24u);
+    if (rc == A64_OK)
+        rc = put_shdr(&file, sh_name_note, 1u, 0u, note_off, 0u, 0u, 0u, 1u,
+                      0u);
     if (rc == A64_OK && have_debug)
         rc = put_shdr(&file, sh_name_debug, 1u, 0u, debug_off,
                       spec->debug_line_len, 0u, 0u, 1u, 0u);

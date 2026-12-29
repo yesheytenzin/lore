@@ -170,10 +170,14 @@ def check_object(data: bytes):
     sections = parse_sections(data, hdr)
     names = [s["name"] for s in sections]
     for want in ("", ".text", ".data", ".bss", ".symtab", ".strtab",
-                 ".shstrtab", ".rela.text", ".debug_line"):
+                 ".shstrtab", ".rela.text", ".note.GNU-stack", ".debug_line"):
         if want not in names:
             fail(f"object missing section {want!r}: {names}")
     by_name = {s["name"]: s for s in sections}
+    note = by_name[".note.GNU-stack"]
+    if note["type"] != 1 or note["flags"] != 0 or note["size"] != 0 or \
+            note["align"] != 1:
+        fail(f"bad .note.GNU-stack section: {note}")
     if by_name[".text"]["size"] == 0:
         fail("empty .text")
     if by_name[".bss"]["type"] != 8:
@@ -259,8 +263,9 @@ def check_readelf(tmp: Path, obj: Path, exe: Path):
     if res.returncode != 0:
         fail(f"readelf object sections failed: {res.stderr}")
     for marker in (".text", ".data", ".bss", ".symtab", ".rela.text",
-                   ".debug_line", "main", "R_AARCH64_CALL26",
-                   "R_AARCH64_ADR_PRE", "R_AARCH64_ADD_ABS"):
+                   ".note.GNU-stack", ".debug_line", "main",
+                   "R_AARCH64_CALL26", "R_AARCH64_ADR_PRE",
+                   "R_AARCH64_ADD_ABS"):
         if marker not in res.stdout:
             fail(f"readelf object output missing {marker}")
     res = run([readelf, "-h", "-l", exe])
