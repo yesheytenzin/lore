@@ -1,4 +1,4 @@
-# selftest_x64.S — freestanding x86-64 librt ABI v3 self-test program.
+# selftest_x64.S — freestanding x86-64 librt ABI v4 self-test program.
 #
 # Linked directly with src/runtime/librt_x64.o via `ld` (no libc, no CRT,
 # no C compiler).  argv[1] selects one test mode so the Python harness can
@@ -162,7 +162,7 @@ _start:
 /* ---- 'a': ABI version ----------------------------------------------- */
 .Lmode_abi:
     call lang_rt_abi_version
-    cmpq $3, %rax
+    cmpq $4, %rax
     jne .Lfail
     movq %rax, %rdi
     call lang_rt_print_u64

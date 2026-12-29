@@ -1,4 +1,4 @@
-; librt_llvm.ll — LLVM IR declaration module for the Lang runtime ABI v3
+; librt_llvm.ll — LLVM IR declaration module for the Lang runtime ABI v4
 ; (x86-64 Linux, System V AMD64).  Declarations only: link generated IR with
 ; the freestanding object built from src/runtime/librt_x64.S.  Keep in sync
 ; with src/runtime/librt.h (tests/runtime/test_librt.py checks the symbol
@@ -7,13 +7,16 @@
 ; Calling convention follows the C ABI in librt.h:
 ;   LangStr { ptr, i64 } is passed/returned by value (rdi/rsi, rdx/rcx;
 ;   return rax/rdx).  bool maps to zero-extended i1 in the low byte.
-;   Trap/fatal calls are noreturn.  ABI v3 provides 8/16/32/64-bit atomics
+;   Trap/fatal calls are noreturn.  ABI v4 provides 8/16/32/64-bit atomics
 ;   with ordering validation, futex wait/wake, clone-backed OS threads
 ;   (guarded stacks), futex mutexes, RwLocks, condvars, once, bounded and
-;   typed channels with nonblocking try ops, and tasks.  Concurrency handles
-;   are opaque non-negative i64 tokens (10-bit slot index + generation);
-;   negative results are negated Linux errno values.  Handle lookups/destroys
-;   are internally locked and reference-counted for concurrent safety.
+;   typed channels with nonblocking try ops, and tasks, plus CLOCK_MONOTONIC
+;   sleep/clock, timed *_timeout waits (returning -ETIMEDOUT), thread
+;   cancellation, and cancellation-aware futex waits (returning -ECANCELED).
+;   Concurrency handles are opaque non-negative i64 tokens (12-bit slot index
+;   for 4096 slots + generation); negative results are negated Linux errno
+;   values.  Handle lookups/destroys are internally locked and
+;   reference-counted for concurrent safety.
 
 target triple = "x86_64-unknown-linux-gnu"
 
@@ -23,6 +26,11 @@ target triple = "x86_64-unknown-linux-gnu"
 ; ABI identity / process control
 declare i64 @lang_rt_abi_version()
 declare void @lang_rt_exit(i32) noreturn
+
+; Time (CLOCK_MONOTONIC nanoseconds; timed waits use relative ns timeouts,
+; < 0 infinite, 0 immediate, > 0 relative; expiry returns -ETIMEDOUT)
+declare i64 @lang_rt_monotonic_ns()
+declare i64 @lang_rt_sleep_ns(i64)
 
 ; Heap (mmap-backed bump + first-fit free list, 16-byte aligned)
 declare ptr @lang_rt_alloc(i64)
@@ -125,11 +133,15 @@ declare i64 @lang_rt_futex_wake(ptr, i32)
 ; OS threads
 declare i64 @lang_rt_thread_spawn(ptr, ptr)
 declare i64 @lang_rt_thread_join(i64)
+declare i64 @lang_rt_thread_join_timeout(i64, i64)
+declare i64 @lang_rt_thread_cancel(i64)
+declare i64 @lang_rt_thread_cancelled()
 declare i64 @lang_rt_thread_yield()
 
 ; Mutexes
 declare i64 @lang_rt_mutex_create()
 declare i64 @lang_rt_mutex_lock(i64)
+declare i64 @lang_rt_mutex_lock_timeout(i64, i64)
 declare i64 @lang_rt_mutex_trylock(i64)
 declare i64 @lang_rt_mutex_unlock(i64)
 declare i64 @lang_rt_mutex_destroy(i64)
@@ -140,6 +152,8 @@ declare i64 @lang_rt_chan_create_typed(i64, i64)
 declare i64 @lang_rt_chan_elem_size(i64)
 declare i64 @lang_rt_chan_send(i64, ptr, i64)
 declare i64 @lang_rt_chan_recv(i64, ptr, i64)
+declare i64 @lang_rt_chan_send_timeout(i64, ptr, i64, i64)
+declare i64 @lang_rt_chan_recv_timeout(i64, ptr, i64, i64)
 declare i64 @lang_rt_chan_try_send(i64, ptr, i64)
 declare i64 @lang_rt_chan_try_recv(i64, ptr, i64)
 declare i64 @lang_rt_chan_close(i64)
@@ -148,9 +162,11 @@ declare i64 @lang_rt_chan_destroy(i64)
 ; RwLocks
 declare i64 @lang_rt_rwlock_create()
 declare i64 @lang_rt_rwlock_read_lock(i64)
+declare i64 @lang_rt_rwlock_read_lock_timeout(i64, i64)
 declare i64 @lang_rt_rwlock_read_trylock(i64)
 declare i64 @lang_rt_rwlock_read_unlock(i64)
 declare i64 @lang_rt_rwlock_write_lock(i64)
+declare i64 @lang_rt_rwlock_write_lock_timeout(i64, i64)
 declare i64 @lang_rt_rwlock_write_trylock(i64)
 declare i64 @lang_rt_rwlock_write_unlock(i64)
 declare i64 @lang_rt_rwlock_destroy(i64)
@@ -158,6 +174,7 @@ declare i64 @lang_rt_rwlock_destroy(i64)
 ; Condvars
 declare i64 @lang_rt_cond_create()
 declare i64 @lang_rt_cond_wait(i64, i64)
+declare i64 @lang_rt_cond_wait_timeout(i64, i64, i64)
 declare i64 @lang_rt_cond_signal(i64)
 declare i64 @lang_rt_cond_broadcast(i64)
 declare i64 @lang_rt_cond_destroy(i64)
@@ -170,6 +187,7 @@ declare i64 @lang_rt_once_destroy(i64)
 ; Tasks
 declare i64 @lang_rt_task_spawn(ptr, ptr)
 declare i64 @lang_rt_task_join(i64)
+declare i64 @lang_rt_task_join_timeout(i64, i64)
 declare i64 @lang_rt_task_cancel(i64)
 declare i64 @lang_rt_task_yield()
 declare i64 @lang_rt_task_cancelled()

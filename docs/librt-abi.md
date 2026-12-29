@@ -1,4 +1,4 @@
-# librt — Shared ABI-versioned runtime (ABI v3)
+# librt — Shared ABI-versioned runtime (ABI v4)
 
 `src/runtime/librt.h` + `src/runtime/librt_x64.S` define the shared runtime
 ABI for the direct x86-64 and LLVM backends. `src/runtime/librt_llvm.ll`
@@ -6,10 +6,17 @@ mirrors the header as an LLVM IR declaration module. The runtime is
 freestanding: GNU `as` assembly, raw Linux x86-64 syscalls, no libc, no CRT,
 no C compiler or C codegen path. `librt.o` has no undefined symbols.
 
-ABI v3 extends the v2 concurrency surface with 8/16/32-bit atomics,
+ABI v4 extends the v3 concurrency surface with monotonic timing
+(`lang_rt_monotonic_ns`, `lang_rt_sleep_ns`), timed blocking primitives
+(`mutex_lock_timeout`, `chan_send_timeout`, `chan_recv_timeout`,
+`rwlock_*_lock_timeout`, `cond_wait_timeout`, `thread_join_timeout`,
+`task_join_timeout`) that return `-ETIMEDOUT`, thread cancellation
+(`lang_rt_thread_cancel`/`lang_rt_thread_cancelled`), cancellation-aware
+futex waits that wake blocked threads/tasks and return `-ECANCELED`, and
+4096-slot handle tables per subsystem. ABI v3 added 8/16/32-bit atomics,
 fetch_and/or/xor, atomic ordering validation, nonblocking and typed channel
-operations, RwLock/condvar/once primitives, and a larger handle table
-(1024 slots per subsystem). ABI v2 superseded the v1 foundation slice by
+operations, RwLock/condvar/once primitives, and enlarged the handle table
+from 256 to 1024 slots. ABI v2 superseded the v1 foundation slice by
 turning the reserved concurrency symbols into real implementations
 (atomics, futex wait/wake, clone-backed OS threads, futex mutexes, bounded
 channels, and cooperative tasks) and making the allocator/frame stack
@@ -17,41 +24,46 @@ thread-aware.
 
 ## Versioning and ABI identity
 
-- `LANG_RT_ABI_VERSION` is `3` (`MAJOR` 3, `MINOR` 0) in `librt.h` and
-  `.equ LANG_RT_ABI_VERSION, 3` in `librt_x64.S`; both must stay in sync.
+- `LANG_RT_ABI_VERSION` is `4` (`MAJOR` 4, `MINOR` 0) in `librt.h` and
+  `.equ LANG_RT_ABI_VERSION, 4` in `librt_x64.S`; both must stay in sync.
 - `uint64_t lang_rt_abi_version(void)` returns the ABI version in `rax`.
   Linked programs should compare it at startup; the self-test asserts the
   header macro, assembly constant, and runtime return value agree.
 - The runtime header/hash and ABI version are intended to be part of build
   cache keys and object metadata (`spec/runtime.md` §12.4/§12.7).
 - Breaking changes to a symbol signature, struct layout, or observable
-  behavior require bumping `LANG_RT_ABI_VERSION`. v3 is a breaking bump
-  relative to v2 because handle tokens now reserve 10 bits for the slot
-  index (1024 slots instead of 256) and atomic entry points reject invalid
-  memory orderings with `-EINVAL` instead of silently treating them as
-  SeqCst. v2 was a breaking bump relative to v1 because the former
+  behavior require bumping `LANG_RT_ABI_VERSION`. v4 is a breaking bump
+  relative to v3 because handle tokens now reserve 12 bits for the slot
+  index (4096 slots instead of 1024; generation moves from bit 10 to bit
+  12), and blocking waits become cancellation points returning `-ECANCELED`
+  when the calling thread/task has its cancellation flag set. v4 also adds
+  the timed and cancellation entry points listed in this document. v3 was
+  a breaking bump relative to v2 because handle tokens moved from 8 to 10
+  slot bits (1024 slots instead of 256) and atomic entry points reject
+  invalid memory orderings with `-EINVAL` instead of silently treating them
+  as SeqCst. v2 was a breaking bump relative to v1 because the former
   `-ENOSYS` concurrency stubs performed real work and the frame stack became
   per-thread. `LANG_RT_STUB_RESULT` remains defined for source compatibility
-  only; no symbol returns it in v2/v3.
+  only; no symbol returns it in v2/v3/v4.
 
 ## Calling convention
 
 System V AMD64 ABI: integer arguments in `rdi, rsi, rdx, rcx, r8, r9`;
 integer result in `rax`; callee-saved `rbx, rbp, r12-r15` are preserved by
 every runtime function. All lengths/sizes are unsigned 64-bit. Concurrency
-handles are opaque non-negative 64-bit tokens encoding `(generation << 10) |
-slot` (low 10 bits are the 0..1023 slot index, upper bits are a per-slot
+handles are opaque non-negative 64-bit tokens encoding `(generation << 12) |
+slot` (low 12 bits are the 0..4095 slot index, upper bits are a per-slot
 generation counter masked to 31 bits); callers must treat them as opaque.
 Negative `int64_t` results are negated Linux errno values (e.g. `-22` =
-`-EINVAL`).
+`-EINVAL`, `-110` = `-ETIMEDOUT`, `-125` = `-ECANCELED`).
 
 ## Handle tables, generations, and object lifetime
 
 Each concurrency subsystem (threads, tasks, mutexes, channels, RwLocks,
-condvars, once) has a fixed 1024-entry handle table. Each entry is
-`{object pointer, generation}`. All handle-backed objects start with a
-64-bit atomic reference count at offset 0; a live table entry owns one
-reference.
+condvars, once) has a fixed 4096-entry handle table (`LANG_RT_HANDLE_SLOTS`).
+Each entry is `{object pointer, generation}`. All handle-backed objects
+start with a 64-bit atomic reference count at offset 0; a live table entry
+owns one reference.
 
 - Lookup (`lock`/`trylock`/`unlock`/`send`/`recv`/`wait`/`signal`/`destroy`/
   `join`/`cancel`/`once_call`/...) takes the internal handle-table spinlock,
@@ -60,9 +72,9 @@ reference.
   operation. Invalid or stale handles return `-EINVAL` without touching
   freed memory.
 - Object creation finds an empty slot under the table lock, inserts the
-  pointer, and returns `(slot_generation << 10) | slot`. Each slot's
+  pointer, and returns `(slot_generation << 12) | slot`. Each slot's
   generation starts at 0 (so fresh initial allocations return plain slot
-  indices 0..1023) and is advanced when the slot is unlinked, so a stale
+  indices 0..4095) and is advanced when the slot is unlinked, so a stale
   handle cannot alias a later object created in the same slot (until the
   31-bit generation wraps after 2^31 reuses).
 - Destroy/join unlinks the slot (clearing the pointer and advancing the
@@ -95,11 +107,34 @@ zero-extended `i1` from LLVM); only bit 0 is inspected.
 | `+24` | `line` | `uint32_t` |
 | `+28` | `column` | `uint32_t` |
 
-## Exported symbols (122)
+## Exported symbols (134)
 
 ### Identity / process control
 `lang_rt_abi_version`, `lang_rt_exit` (raw `exit_group(2)` syscall,
 noreturn; terminates all threads in the process).
+
+### Time (CLOCK_MONOTONIC)
+`lang_rt_monotonic_ns`, `lang_rt_sleep_ns`.
+
+- `lang_rt_monotonic_ns()` returns `CLOCK_MONOTONIC` nanoseconds from raw
+  `clock_gettime(228)` in `rax` (`>= 0`), or a negative errno.
+- `lang_rt_sleep_ns(ns)` computes an absolute monotonic deadline and loops
+  on raw `clock_nanosleep(230)` with `CLOCK_MONOTONIC` + `TIMER_ABSTIME`
+  until the deadline is reached, retrying on `-EINTR`; clock changes and
+  signals cannot shorten the sleep. Returns 0 or a negative errno.
+- Timeout convention for every `*_timeout` entry point: `timeout_ns < 0`
+  waits indefinitely (still cancellation-aware), `timeout_ns == 0` makes a
+  single attempt and returns `-ETIMEDOUT` if unavailable, and
+  `timeout_ns > 0` uses a relative monotonic deadline converted with
+  `clock_gettime`. On expiry the operation returns `-ETIMEDOUT` without
+  consuming/acquiring the resource.
+- Cancellation convention: every blocking mutex/RwLock/condvar/channel/once
+  wait and thread/task join polls the current thread/task cancellation flag
+  at least every `WAIT_POLL_NS` (10 ms) by bounding each `futex_wait` slice.
+  When the flag is observed while blocked, the wait returns `-ECANCELED`.
+  Cancellation is cooperative: no signals are sent and a non-blocking
+  operation that completes without waiting can still succeed after a
+  cancellation request.
 
 ### Heap (thread-safe)
 `lang_rt_alloc`, `lang_rt_free`, `lang_rt_realloc`, plus
@@ -230,7 +265,8 @@ Semantics:
   negative errno.
 
 ### OS threads
-`lang_rt_thread_spawn`, `lang_rt_thread_join`, `lang_rt_thread_yield`.
+`lang_rt_thread_spawn`, `lang_rt_thread_join`, `lang_rt_thread_join_timeout`,
+`lang_rt_thread_cancel`, `lang_rt_thread_cancelled`, `lang_rt_thread_yield`.
 
 - `spawn(entry, arg)` allocates a 4 KiB TCB page via raw `mmap` and a
   guarded stack mapping of `THREAD_STACK_TOTAL = 4 KiB guard + 512 KiB
@@ -246,7 +282,7 @@ Semantics:
   calls `entry(arg)`, records cancellation state, marks completion, wakes
   joiners, and exits with `SYS_exit` (thread-only exit).
 - Returns an opaque thread handle `>= 0`, or negative errno (`-EINVAL` for a
-  NULL entry, `-EAGAIN` when the 1024-slot handle table is full, or raw
+  NULL entry, `-EAGAIN` when the 4096-slot handle table is full, or raw
   mmap/mprotect/clone errors such as `-ENOMEM`). Failure paths unmap any
   partially allocated stack/TCB mappings.
 - `join(handle)` acquires a temporary object reference, sleeps on the TCB
@@ -258,27 +294,48 @@ Semantics:
   guard+stack mapping and the TCB page; with no concurrent reference this
   completes before join returns. Returns 0, `-EINVAL` for an
   invalid/stale/already-joined handle, or `-EDEADLK` for self-join.
+  `join_timeout(handle, timeout_ns)` behaves the same but returns
+  `-ETIMEDOUT` if the target has not finished within the monotonic timeout;
+  the handle remains live and joinable and an in-flight join reference is
+  dropped. If the joining thread is cancelled while blocked in either join,
+  the wait returns `-ECANCELED` without unlinking the target handle.
 - Concurrent duplicate joins on one handle are safe: all wait for exit, one
   unlinks the slot and returns 0, the losers observe the missing/already
   unlinked slot and return `-EINVAL`; the shared TCB/stack is freed only
   after every join/cancel reference is released.
+- `thread_cancel(handle)` atomically sets the target thread's cancellation
+  flag (`xchg`) and returns 0, or `-EINVAL` for an invalid/stale handle. It
+  is cooperative (no signal/forced termination): blocked waits wake within
+  the 10 ms poll interval and return `-ECANCELED`, and the thread observes
+  its own flag via `thread_cancelled()` (1 if set, 0 otherwise; the main
+  thread starts and remains uncancelled). If the cancelled thread's entry
+  returns, thread join still returns 0 (task join reports `-ECANCELED`).
 - Because handles carry a slot generation, a stale thread handle does not
   join a new thread spawned into the reused slot.
 - `yield()` is raw `sched_yield(2)`; returns 0.
 
 ### Mutexes
-`lang_rt_mutex_create`, `lang_rt_mutex_lock`, `lang_rt_mutex_trylock`,
-`lang_rt_mutex_unlock`, `lang_rt_mutex_destroy`.
+`lang_rt_mutex_create`, `lang_rt_mutex_lock`, `lang_rt_mutex_lock_timeout`,
+`lang_rt_mutex_trylock`, `lang_rt_mutex_unlock`, `lang_rt_mutex_destroy`.
 
 - Handle-based, futex-backed lock word with a reference-counted object
   header. Lock word values: 0 unlocked, 1 locked, 3 locked with waiters
   (bit 1 = waiter present), `0x80000000` destroyed sentinel.
 - `lock` uses a fast `lock cmpxchg(0 -> 1)`; on contention it atomically
   marks the waiter bit with a `cmpxchg` loop and waits on
-  `futex_wait(word, expected)`. If the word becomes 0 after a wake it
-  reacquires via `cmpxchg(0 -> 3)` so the waiter bit is preserved until the
-  next unlock wakes the next waiter (no lost wakeups). `unlock` uses
-  `cmpxchg(old -> 0)` and wakes one waiter only if the waiter bit was set.
+  `futex_wait(word, expected)` in deadline-bounded slices. If the word
+  becomes 0 after a wake it reacquires via `cmpxchg(0 -> 3)` so the waiter
+  bit is preserved until the next unlock wakes the next waiter (no lost
+  wakeups). `unlock` uses `cmpxchg(old -> 0)` and wakes one waiter only if
+  the waiter bit was set.
+- `lock_timeout(mutex, timeout_ns)` follows the common timeout convention:
+  returns 0 on acquisition, `-ETIMEDOUT` if the deadline expires before
+  acquisition (mutex not acquired), `-ECANCELED` if the current thread/task
+  is cancelled while blocked, or `-EINVAL` for an invalid/stale/destroyed
+  handle. `lock` is equivalent to an infinite timeout and is likewise
+  cancellation-aware. A waiter that times out or is cancelled may leave the
+  waiter bit set; the next unlock's wake is harmless and the word returns
+  to 0.
 - `create` returns an opaque handle `>= 0` or `-ENOMEM`/`-EAGAIN`; `lock`
   and `unlock` return 0 or `-EINVAL`; `trylock` returns 0, `-EBUSY`, or
   `-EINVAL`; `destroy` returns 0, `-EBUSY` if still locked, or `-EINVAL`.
@@ -294,8 +351,9 @@ Semantics:
 
 ### RwLocks
 `lang_rt_rwlock_create`, `lang_rt_rwlock_read_lock`,
-`lang_rt_rwlock_read_trylock`, `lang_rt_rwlock_read_unlock`,
-`lang_rt_rwlock_write_lock`, `lang_rt_rwlock_write_trylock`,
+`lang_rt_rwlock_read_lock_timeout`, `lang_rt_rwlock_read_trylock`,
+`lang_rt_rwlock_read_unlock`, `lang_rt_rwlock_write_lock`,
+`lang_rt_rwlock_write_lock_timeout`, `lang_rt_rwlock_write_trylock`,
 `lang_rt_rwlock_write_unlock`, `lang_rt_rwlock_destroy`.
 
 - Handle-based read/write lock object with a reference count, an internal
@@ -309,9 +367,15 @@ Semantics:
   transitions bump the epoch and `futex_wake` all waiters, avoiding lost
   wakeups.
 - `read_lock`/`write_lock` block until acquired and return 0 (or `-EINVAL`
-  on invalid/stale/destroyed handles). `read_trylock`/`write_trylock`
-  return 0 on success, `-EBUSY` if the lock is unavailable (writer active,
-  or a pending writer for read trylock), or `-EINVAL`.
+  on invalid/stale/destroyed handles). `read_lock_timeout`/
+  `write_lock_timeout` return `-ETIMEDOUT` on expiry without acquiring, or
+  `-ECANCELED` if the current thread/task is cancelled while blocked; a
+  cancelled/timed-out writer decrements `RW_WAITERS` and bumps/wakes the
+  epoch so readers blocked behind it are not stranded. The non-timed lock
+  calls are infinite-timeout and cancellation-aware.
+  `read_trylock`/`write_trylock` return 0 on success, `-EBUSY` if the lock
+  is unavailable (writer active, or a pending writer for read trylock), or
+  `-EINVAL`.
 - Unlocks validate ownership state and return 0 or `-EINVAL` (unlocking a
   lock not held by this side, or a destroyed/stale handle).
 - `destroy` returns 0 only when there are no active readers, no active
@@ -323,8 +387,8 @@ Semantics:
   fairness.
 
 ### Condvars
-`lang_rt_cond_create`, `lang_rt_cond_wait`, `lang_rt_cond_signal`,
-`lang_rt_cond_broadcast`, `lang_rt_cond_destroy`.
+`lang_rt_cond_create`, `lang_rt_cond_wait`, `lang_rt_cond_wait_timeout`,
+`lang_rt_cond_signal`, `lang_rt_cond_broadcast`, `lang_rt_cond_destroy`.
 
 - Handle-based condition variable used with a mutex handle. The condvar
   object stores a spinlock, state, waiter count, and a sequence/futex epoch
@@ -339,13 +403,18 @@ Semantics:
   waiter count is undone and the negative error is returned. Wait can wake
   spuriously and through multiple signal races, so callers must re-check
   their predicate in a loop (standard condvar contract).
+- `cond_wait_timeout(cond, mutex, timeout_ns)` uses the common timeout
+  convention. On `-ETIMEDOUT` or `-ECANCELED` the waiter count is
+  decremented and the mutex is re-acquired via the internal
+  non-cancellable lock path before returning (so the caller still holds the
+  mutex on return, unless that re-acquire fails with `-EINVAL`). The
+  non-timed `cond_wait` is the infinite-timeout, cancellation-aware form.
 - `cond_signal` increments the sequence and wakes one waiter;
   `cond_broadcast` increments the sequence and wakes all waiters. Both
   return 0 or `-EINVAL` for invalid/stale/destroyed handles.
 - `cond_destroy` returns `-EBUSY` while any waiter is registered, otherwise
   marks the object destroyed, bumps the sequence, wakes waiters, unlinks
   the handle, and drops references. Duplicate destroys return `-EINVAL`.
-  There is no timed-wait entry point yet.
 
 ### Once
 `lang_rt_once_create`, `lang_rt_once_call`, `lang_rt_once_destroy`.
@@ -358,8 +427,11 @@ Semantics:
   (0 -> 1)`. The winning caller invokes `init(arg)` **without holding any
   lock**, then release-stores done (2) with `xchg` and wakes all waiters.
   Callers that observe running (1) sleep with `futex_wait` until the state
-  changes and retry; callers that observe done (2) return 0 immediately.
-  Destroyed or invalid handles return `-EINVAL`.
+  changes (or in 10 ms poll slices to observe cancellation) and retry;
+  callers that observe done (2) return 0 immediately. A waiting caller
+  whose thread/task is cancelled returns `-ECANCELED` while `init` continues
+  to completion exactly once. Destroyed or invalid handles return
+  `-EINVAL`.
 - `init` runs at most once across all callers; once_call is not reentrant
   (calling once_call on the same handle from inside `init` blocks forever).
   If `init` calls `once_destroy` on its own handle, destroy returns `-EBUSY`.
@@ -371,7 +443,8 @@ Semantics:
 
 ### Bounded channels
 `lang_rt_chan_create`, `lang_rt_chan_create_typed`, `lang_rt_chan_elem_size`,
-`lang_rt_chan_send`, `lang_rt_chan_recv`, `lang_rt_chan_try_send`,
+`lang_rt_chan_send`, `lang_rt_chan_recv`, `lang_rt_chan_send_timeout`,
+`lang_rt_chan_recv_timeout`, `lang_rt_chan_try_send`,
 `lang_rt_chan_try_recv`, `lang_rt_chan_close`, `lang_rt_chan_destroy`.
 
 - `create(capacity)` takes a message count bound `1..2^31-1` (capacity 0 is
@@ -394,6 +467,14 @@ Semantics:
   with futex while the ring is full; blocking `recv` waits while
   empty/open. `try_send`/`try_recv` never block: they return `-EAGAIN` when
   the channel is full / empty-and-open.
+- `send_timeout`/`recv_timeout` take a fourth `timeout_ns` argument
+  following the common convention: `-ETIMEDOUT` when the deadline expires
+  while full/empty-and-open, `-ECANCELED` when the waiting thread/task is
+  cancelled, and the usual closed/size/pointer errors (closed+empty recv
+  returns `-ENODATA`, closed send returns `-EPIPE`, even with timeout 0).
+  A timed-out or cancelled send never enqueues and a timed-out/cancelled
+  recv never dequeues; `send`/`recv` are the infinite-timeout forms and are
+  cancellation-aware. `try_*` variants never check cancellation.
 - For untyped channels, recv size mismatch against the queued message
   returns `-EINVAL` and leaves the message queued. Null value/out with
   nonzero size returns `-EFAULT` (after typed size validation).
@@ -417,14 +498,14 @@ Semantics:
   `-EINVAL` if stale). Duplicate concurrent destroys are safe: one
   drains/unlinks and returns 0, the others return `-EINVAL`.
 - Return codes: 0 on success, negative errno (`-EAGAIN`, `-EPIPE`,
-  `-ENODATA`, `-EINVAL`, `-EFAULT`, `-ENOMEM`).
+  `-ENODATA`, `-EINVAL`, `-EFAULT`, `-ENOMEM`, `-ETIMEDOUT`, `-ECANCELED`).
 
 ### Tasks
-`lang_rt_task_spawn`, `lang_rt_task_join`, `lang_rt_task_cancel`,
-`lang_rt_task_yield`, `lang_rt_task_cancelled`.
+`lang_rt_task_spawn`, `lang_rt_task_join`, `lang_rt_task_join_timeout`,
+`lang_rt_task_cancel`, `lang_rt_task_yield`, `lang_rt_task_cancelled`.
 
 - ABI v2+ tasks are implemented as one OS thread per task using the same
-  clone/futex machinery and a separate 1024-slot handle table (with guarded
+  clone/futex machinery and a separate 4096-slot handle table (with guarded
   stacks and generation-tagged handles).
 - `task_spawn(entry, arg)` returns an opaque handle `>= 0` or negative
   errno.
@@ -432,13 +513,21 @@ Semantics:
   and sets the task's cooperative cancellation flag (`xchg`), then returns
   after releasing the reference. Returns 0, or `-EINVAL` for a bad/stale
   handle. It does not forcibly terminate the thread; a task observes
-  cancellation by polling `task_cancelled()` and should return promptly.
+  cancellation by polling `task_cancelled()`, and any task blocked in a
+  mutex/RwLock/condvar/channel/once wait or join wakes within the 10 ms
+  cancellation poll interval and returns `-ECANCELED`.
 - `task_cancelled()` returns 1 if the current task/thread has a cancellation
-  request, else 0 (main thread returns 0).
+  request, else 0 (main thread returns 0). `thread_cancelled()` has the same
+  per-thread behavior; both poll the TCB_CANCEL word in the current TLS TCB.
 - `task_join(handle)` waits for exit, unlinks the handle, drops references,
   and returns 0, or `-ECANCELED` (`-125`) if cancellation was requested and
   observed when the entry function returned, or `-EINVAL` for an
-  invalid/stale/already-joined handle.
+  invalid/stale/already-joined handle. A joining task/thread that is itself
+  cancelled while blocked in the join returns `-ECANCELED` and leaves the
+  target handle live/joinable.
+  `task_join_timeout(handle, timeout_ns)` additionally returns `-ETIMEDOUT`
+  when the target has not finished within the monotonic timeout, leaving the
+  target handle live/joinable.
 - Cancel racing join is memory-safe: both lookups take references; join
   only unlinks after exit and the TCB/stack are unmapped on the last release.
   `task_cancel` returns 0 if it acquired a reference before unlink (even if
@@ -446,9 +535,6 @@ Semantics:
   `-EINVAL` if join unlinked first. Duplicate concurrent joins have one
   winner and losers return `-EINVAL`.
 - `task_yield()` is `sched_yield(2)`; returns 0.
-- Task cancellation while blocked in a channel/mutex/rwlock/condvar is not
-  a wakeup/cancel point yet; cancellation is cooperative and checked by the
-  task itself.
 
 ## Building and linking
 
@@ -470,14 +556,15 @@ python3 tests/runtime/test_librt.py
 
 The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
 
-1. assembles `librt_x64.S`, `tests/runtime/selftest_x64.S`, and
-   `tests/runtime/stress_x64.S` with `--fatal-warnings`, and links each test
-   object statically with `librt.o` via `ld`;
+1. assembles `librt_x64.S`, `tests/runtime/selftest_x64.S`,
+   `tests/runtime/stress_x64.S`, and `tests/runtime/v4_x64.S` with
+   `--fatal-warnings`, and links each test object statically with `librt.o`
+   via `ld`;
 2. checks the linked binaries are `ET_EXEC` x86-64 with no `PT_INTERP` /
    `PT_DYNAMIC`;
-3. checks `librt.o` exports exactly the 122 functions declared in `librt.h`
+3. checks `librt.o` exports exactly the 134 functions declared in `librt.h`
    and has zero undefined symbols;
-4. checks header/assembly/runtime ABI version agreement (v3) and validates
+4. checks header/assembly/runtime ABI version agreement (v4) and validates
    `librt_llvm.ll` declarations against the header (and with `llvm-as` when
    available);
 5. runs 28 modes of the freestanding `selftest` binary, checking exact
@@ -511,7 +598,7 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
      `once_call` (exactly one init);
    - `K`: task spawn/join, yield, cooperative cancellation (`-ECANCELED`),
      and invalid-handle checks;
-6. runs the stress binary in two additional modes (30 total modes):
+6. runs the stress binary in two additional modes:
    - `R`: race/stress coverage — four threads concurrently joining the same
      thread handle (exactly one succeeds, three get `-EINVAL`), stale-handle
      generation protection against slot reuse, 100 iterations of task
@@ -526,17 +613,34 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
      `---p` guard region immediately below a >=512 KiB `rw-p` stack region
      while the thread is alive and confirms the full mapping is gone after
      join.
+7. runs three ABI v4 modes of the freestanding `v4_x64.S` binary (33 total
+   modes):
+   - `t`: `monotonic_ns`, `sleep_ns` duration, `chan_recv_timeout`/
+     `chan_send_timeout` on empty/full channels (`-ETIMEDOUT`, elapsed
+     monotonic bounds, zero timeout, closed errors), `mutex_lock_timeout`,
+     `cond_wait_timeout` (mutex re-acquired), `rwlock_*_lock_timeout`, and
+     `thread_join_timeout`/`task_join_timeout` (timed-out handles remain
+     joinable);
+   - `c`: cancellation waking blocked waits — a blocked `mutex_lock`,
+     `chan_recv`/`chan_send` (thread and task cancellation), `cond_wait`
+     (mutex still held on `-ECANCELED`), `rwlock` read/write locks,
+     `thread_join`/`task_join` (target handle stays joinable), and
+     `once_call` wait (init still runs exactly once) all return
+     `-ECANCELED` and report `thread_cancelled() == 1`;
+   - `h`: 1500 simultaneous mutex handles (proving the 4096-slot handle
+     table exceeds the old 1024 capacity), lock/unlock spot checks, and
+     stale-handle rejection after destruction.
 
-The concurrency/stress modes compile and run as freestanding static ELF
+The concurrency/stress/timed modes compile and run as freestanding static ELF
 binaries on this Linux x86-64 host.
 
-## Known limitations (ABI v3)
+## Known limitations (ABI v4)
 
 - x86-64 Linux only; no ARM64 implementation/parity yet. Freestanding only
   (no libc-linked dynamic profile or CRT/entry glue).
 - Tasks/threads are 1:1 OS threads with no work-stealing M:N scheduler, no
   detached/daemon threads, no thread-local destructors, and a fixed
-  1024-slot handle table per subsystem (no dynamic growth). Thread stacks
+  4096-slot handle table per subsystem (no dynamic growth). Thread stacks
   have a 4 KiB `PROT_NONE` guard page plus 512 KiB usable stack; there is no
   alternate signal stack or graceful stack-overflow recovery/diagnostic
   (overflow faults as a normal SIGSEGV).
@@ -545,9 +649,15 @@ binaries on this Linux x86-64 host.
   duplicate join/destroy is memory-safe (one winner, losers `-EINVAL`), and
   deferred free may delay final unmap/struct free past the winning call
   while another thread still holds an operation reference.
-- Task cancellation is cooperative and does not wake tasks blocked in
-  channel/mutex/RwLock/condvar waits; there are no timers or scope
-  cancellation trees.
+- Cancellation is cooperative and flag-based (no signals, forced thread
+  termination, or cancellation masks): blocked mutex/RwLock/condvar/channel/
+  once waits and joins observe a request by polling in 10 ms `futex_wait`
+  slices, so wakeup latency is bounded by that poll interval (not an
+  immediate cross-futex wake) and operations that complete without blocking
+  can still succeed after a cancellation request. `sleep_ns`, raw futex
+  waits, `once` init bodies, and user code are not cancellation points.
+  There are no timer objects, scope cancellation trees, or continuation
+  tasks.
 - Atomics cover 8/16/32/64-bit integer widths and fetch_and/or/xor, but
   there is no weak CAS and no lock-backed fallback for non-lock-free types;
   ordering enforcement is runtime validation of the operation/ordering
@@ -557,9 +667,12 @@ binaries on this Linux x86-64 host.
 - Mutexes/RwLocks/condvars have no poisoning, owner tracking, recursion
   detection, or self-deadlock diagnostics. RwLock writer preference is
   best-effort (not strict fairness). Condvar waits can wake spuriously
-  (callers must loop on their predicate) and there is no timed wait.
-  `once_call` is not reentrant and concurrent destroy racing blocked callers
-  can cause those callers to return `-EINVAL`.
+  (callers must loop on their predicate); timed waits exist but are built
+  on relative monotonic deadlines and bounded futex slices rather than
+  kernel hrtimers. `once_call` is not reentrant and concurrent destroy
+  racing blocked callers can cause those callers to return `-EINVAL`.
+  A mutex waiter that times out/cancels can leave the waiter bit set until
+  the next unlock (a harmless extra wakeup).
 - Channels allocate one heap message per send, require capacity >= 1, and
   have no unbuffered rendezvous. Typed channels enforce only an exact
   byte-size element check; there is no runtime type-tag identity check
@@ -575,12 +688,13 @@ binaries on this Linux x86-64 host.
 ## Remaining runtime work (follow-up checklist items)
 
 - M:N work-stealing task scheduler, per-task stacks/suspension points,
-  channel/mutex/timer cancellation points, structured scopes, timers.
+  structured scopes, timer objects/deadline scheduling, and signal-based
+  immediate cancellation wakeups (instead of poll slices).
 - Weak CAS, non-lock-free fallbacks, ARM64 implementation and memory-model
   litmus tests, TSan/CI concurrency suite.
-- RwLock strict fairness/deadlock diagnostics, timed waits for condvar/lock,
-  poisoning and owner tracking; dynamic handle-table growth if workloads
-  need more than 1024 live handles per subsystem.
+- RwLock strict fairness/deadlock diagnostics, poisoning and owner tracking;
+  dynamic handle-table growth if workloads need more than 4096 live handles
+  per subsystem.
 - Unbuffered rendezvous channels and language-level channel element typing
   integration.
 - Startup/entry glue (`_start` stack/args/env, global init/fini ordering,

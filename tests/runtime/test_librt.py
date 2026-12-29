@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Self-test for the shared ABI-versioned librt (task #13, ABI v3).
+"""Self-test for the shared ABI-versioned librt (task #13, ABI v4).
 
-Assembles src/runtime/librt_x64.S plus tests/runtime/selftest_x64.S and
-tests/runtime/stress_x64.S with GNU `as` and links them directly with GNU
-`ld` (no libc, no CRT, no C compiler), then runs the test programs in many
-modes and checks stdout/stderr/exit status, traps, ABI version, the exported
-symbol table, 8/16/32/64-bit atomics and ordering validation, futex
-wait/wake, concurrent thread/mutex/channel/task behavior, nonblocking and
-typed channels, RwLock/condvar/once primitives, handle-table race stress,
-and thread stack guard-page layout/unmapping.
+Assembles src/runtime/librt_x64.S plus tests/runtime/selftest_x64.S,
+tests/runtime/stress_x64.S, and tests/runtime/v4_x64.S with GNU `as` and
+links them directly with GNU `ld` (no libc, no CRT, no C compiler), then runs
+the test programs in many modes and checks stdout/stderr/exit status, traps,
+ABI version, the exported symbol table, 8/16/32/64-bit atomics and ordering
+validation, futex wait/wake, concurrent thread/mutex/channel/task behavior,
+nonblocking and typed channels, RwLock/condvar/once primitives, handle-table
+race stress, thread stack guard-page layout/unmapping, ABI v4 monotonic
+timing/sleep, timed *_timeout waits, cancellation waking blocked waits, and
+4096-slot handle-table capacity.
 
 Usage:
     python3 tests/runtime/test_librt.py
@@ -30,6 +32,7 @@ ASM_SRC = RUNTIME / "librt_x64.S"
 LLVM_SRC = RUNTIME / "librt_llvm.ll"
 SELFTEST = ROOT / "tests" / "runtime" / "selftest_x64.S"
 STRESS = ROOT / "tests" / "runtime" / "stress_x64.S"
+V4TEST = ROOT / "tests" / "runtime" / "v4_x64.S"
 
 ET_EXEC = 2
 EM_X86_64 = 62
@@ -114,11 +117,13 @@ def main():
         rt_obj = tmp / "librt.o"
         test_obj = tmp / "selftest.o"
         stress_obj = tmp / "stress.o"
+        v4_obj = tmp / "v4.o"
         exe = tmp / "selftest"
         stress_exe = tmp / "stress"
+        v4_exe = tmp / "v4"
 
         for src, obj in ((ASM_SRC, rt_obj), (SELFTEST, test_obj),
-                         (STRESS, stress_obj)):
+                         (STRESS, stress_obj), (V4TEST, v4_obj)):
             res = subprocess.run(
                 [as_bin, "--64", "--fatal-warnings", "-o", str(obj), str(src)],
                 capture_output=True, text=True)
@@ -126,7 +131,8 @@ def main():
                 fail(f"assembling {src.name} failed:\n{res.stdout}{res.stderr}")
 
         for obj, out_exe, label in ((test_obj, exe, "selftest"),
-                                    (stress_obj, stress_exe, "stress")):
+                                    (stress_obj, stress_exe, "stress"),
+                                    (v4_obj, v4_exe, "v4")):
             res = subprocess.run(
                 [ld_bin, "--build-id=none", "-z", "noexecstack",
                  "-o", str(out_exe), str(obj), str(rt_obj)],
@@ -277,7 +283,25 @@ def main():
         if guards_after != 0:
             fail(f"mode 'G': thread stack/guard still mapped after join, "
                  f"found {guards_after}\n{after_maps.decode('ascii', 'replace')}")
-        total_modes = len(cases) + 1
+        # ABI v4 timed/cancellation/handle-capacity modes from v4_x64.S.
+        v4_cases = [
+            ("t", b"timed-ok\n"),
+            ("c", b"cancel-ok\n"),
+            ("h", b"handles-ok\n"),
+        ]
+        for mode, want_out in v4_cases:
+            res = subprocess.run([str(v4_exe), mode], capture_output=True,
+                                 timeout=30)
+            if res.returncode != 0:
+                fail(f"v4 mode {mode!r}: exit {res.returncode}\n"
+                     f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+            if res.stdout != want_out:
+                fail(f"v4 mode {mode!r}: stdout={res.stdout!r}, "
+                     f"want {want_out!r}")
+            if res.stderr:
+                fail(f"v4 mode {mode!r}: stderr={res.stderr!r}")
+
+        total_modes = len(cases) + 1 + len(v4_cases)
 
         print(f"test_librt: OK — {total_modes} modes, ABI v{hdr_version}, "
               f"{len(exported)} exported symbols")

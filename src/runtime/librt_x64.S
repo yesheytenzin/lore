@@ -1,4 +1,4 @@
-# librt_x64.S — Lang freestanding runtime ABI v3 for x86-64 Linux.
+# librt_x64.S — Lang freestanding runtime ABI v4 for x86-64 Linux.
 #
 # GNU as (AT&T syntax), no libc, no CRT, no C compiler path.  All OS access
 # is via raw Linux x86-64 syscalls.  ABI contract and struct layouts are
@@ -7,7 +7,7 @@
 # Assemble:  as --64 --fatal-warnings -o librt.o src/runtime/librt_x64.S
 # Link:      ld --build-id=none -o prog prog.o librt.o
 
-.equ LANG_RT_ABI_VERSION, 3
+.equ LANG_RT_ABI_VERSION, 4
 .equ LANG_RT_ENOSYS, 38
 .equ LANG_RT_MAX_FRAMES, 256
 .equ LANG_RT_TRAP_EXIT_CODE, 101
@@ -18,9 +18,12 @@
 .equ SYS_MPROTECT, 10
 .equ SYS_MUNMAP, 11
 .equ SYS_SCHED_YIELD, 24
+.equ SYS_NANOSLEEP, 35
 .equ SYS_CLONE, 56
 .equ SYS_EXIT, 60
 .equ SYS_ARCH_PRCTL, 158
+.equ SYS_CLOCK_GETTIME, 228
+.equ SYS_CLOCK_NANOSLEEP, 230
 .equ SYS_GETTID, 186
 .equ SYS_FUTEX, 202
 .equ SYS_EXIT_GROUP, 231
@@ -41,11 +44,18 @@
 .equ ERR_EPIPE, 32
 .equ ERR_EDEADLK, 35
 .equ ERR_ENODATA, 61
+.equ ERR_ETIMEDOUT, 110
 .equ ERR_ECANCELED, 125
 
 /* futex operations */
 .equ FUTEX_WAIT, 0
 .equ FUTEX_WAKE, 1
+
+/* Monotonic clock + cancellable wait polling constants. */
+.equ CLOCK_MONOTONIC, 1
+.equ TIMER_ABSTIME, 1
+.equ WAIT_POLL_NS, 10000000 /* 10 ms cancellation poll interval */
+.equ WAIT_DEADLINE_INFINITE, 0x7fffffffffffffff
 
 /* Raw Linux clone(2) flags for a shared-VM OS thread with a private TLS. */
 .equ CLONE_VM, 0x00000100
@@ -84,12 +94,12 @@
 .equ THREAD_STACK_BYTES, 524288
 .equ THREAD_STACK_TOTAL, (THREAD_STACK_BYTES + PAGE_BYTES)
 
-/* Fixed-size handle tables: 1024 entries x {ptr, generation}.
- * Handle = (generation << 10) | slot. */
-.equ MAX_HANDLES, 1024
+/* Fixed-size handle tables: ABI v4 has 4096 entries x {ptr, generation}.
+ * Handle = (generation << 12) | slot. */
+.equ MAX_HANDLES, 4096
 .equ HANDLE_ENTRY_BYTES, 16
 .equ HANDLE_TABLE_BYTES, (MAX_HANDLES * HANDLE_ENTRY_BYTES)
-.equ HANDLE_SLOT_BITS, 10
+.equ HANDLE_SLOT_BITS, 12
 .equ HANDLE_SLOT_MASK, (MAX_HANDLES - 1)
 .equ HANDLE_GEN_MASK, 0x7fffffff
 
@@ -846,7 +856,7 @@ lang_rt_memset:
 /* Handle-table and object reference-count helpers                       */
 /*                                                                       */
 /* Every handle table entry is {object ptr (offset 0), generation (8)}.  */
-/* A handle encodes (generation << 8) | slot, so stale handles never      */
+/* A handle encodes (generation << 12) | slot, so stale handles never     */
 /* alias a later object in the same slot.  Each handle-backed object      */
 /* starts with a 64-bit atomic reference count at offset 0.  A live table */
 /* entry owns one reference; every lookup acquires a temporary reference  */
@@ -1465,6 +1475,200 @@ lang_rt_backtrace_print:
     ret
 
 /* ===================================================================== */
+/* Time: monotonic clock, sleep, and cancellable/timed wait helpers       */
+/* ===================================================================== */
+
+/* .Lmonotonic_ns: CLOCK_MONOTONIC nanoseconds in rax (>= 0) or -errno.
+ * Clobbers rax, rcx, r11; leaves caller-saved argument regs alone. */
+.Lmonotonic_ns:
+    subq $16, %rsp
+    movl $CLOCK_MONOTONIC, %edi
+    movq %rsp, %rsi
+    movl $SYS_CLOCK_GETTIME, %eax
+    syscall
+    testq %rax, %rax
+    js .Lmono_done
+    movq 0(%rsp), %rax
+    imulq $1000000000, %rax, %rax
+    addq 8(%rsp), %rax
+.Lmono_done:
+    addq $16, %rsp
+    ret
+
+/* int64_t lang_rt_monotonic_ns(void) */
+.globl lang_rt_monotonic_ns
+.type lang_rt_monotonic_ns, @function
+lang_rt_monotonic_ns:
+    jmp .Lmonotonic_ns
+.size lang_rt_monotonic_ns, .-lang_rt_monotonic_ns
+
+/* int64_t lang_rt_sleep_ns(uint64_t ns)
+ * Sleeps at least ns nanoseconds on CLOCK_MONOTONIC using absolute
+ * clock_nanosleep deadlines so EINTR and clock changes cannot shorten it.
+ * Returns 0 or a negative errno. */
+.globl lang_rt_sleep_ns
+.type lang_rt_sleep_ns, @function
+lang_rt_sleep_ns:
+    pushq %rbx
+    pushq %r12
+    subq $24, %rsp
+    movq %rdi, %rbx
+    testq %rbx, %rbx
+    jz .Lsleep_zero
+    /* Saturate absurdly large ns values instead of wrapping negative. */
+    movabsq $WAIT_DEADLINE_INFINITE, %rcx
+    cmpq %rcx, %rbx
+    ja .Lsleep_clamp
+    call .Lmonotonic_ns
+    testq %rax, %rax
+    js .Lsleep_ret
+    addq %rbx, %rax
+    jno .Lsleep_have_deadline
+.Lsleep_clamp:
+    movabsq $WAIT_DEADLINE_INFINITE, %rax
+.Lsleep_have_deadline:
+    movq %rax, %r12
+.Lsleep_loop:
+    movq %r12, %rax
+    xorq %rdx, %rdx
+    movl $1000000000, %ecx
+    divq %rcx
+    movq %rax, 0(%rsp)
+    movq %rdx, 8(%rsp)
+    movl $CLOCK_MONOTONIC, %edi
+    movl $TIMER_ABSTIME, %esi
+    movq %rsp, %rdx
+    xorl %r10d, %r10d
+    movl $SYS_CLOCK_NANOSLEEP, %eax
+    syscall
+    testq %rax, %rax
+    jz .Lsleep_zero
+    cmpq $-ERR_EINTR, %rax
+    je .Lsleep_loop
+    jmp .Lsleep_ret
+.Lsleep_zero:
+    xorl %eax, %eax
+.Lsleep_ret:
+    addq $24, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_sleep_ns, .-lang_rt_sleep_ns
+
+/* .Ltimeout_deadline: rdi = timeout_ns (<0 infinite, 0 immediate, >0
+ * relative).  Returns rax = absolute CLOCK_MONOTONIC deadline (or
+ * WAIT_DEADLINE_INFINITE), or negative errno from clock_gettime. */
+.Ltimeout_deadline:
+    testq %rdi, %rdi
+    js .Ltd_infinite
+    pushq %rbx
+    movq %rdi, %rbx
+    call .Lmonotonic_ns
+    testq %rax, %rax
+    js .Ltd_ret
+    addq %rbx, %rax
+    jno .Ltd_ret
+    movabsq $WAIT_DEADLINE_INFINITE, %rax
+.Ltd_ret:
+    popq %rbx
+    ret
+.Ltd_infinite:
+    movabsq $WAIT_DEADLINE_INFINITE, %rax
+    ret
+
+/* .Lcancelled_now: returns eax = current thread/task cancellation flag.
+ * Preserves rdi/rsi; clobbers rax, rcx, r11. */
+.Lcancelled_now:
+    subq $8, %rsp
+    call .Lensure_tls
+    movq %fs:8, %rax
+    testq %rax, %rax
+    jz .Lcn_zero
+    movl TCB_CANCEL(%rax), %eax
+    addq $8, %rsp
+    ret
+.Lcn_zero:
+    xorl %eax, %eax
+    addq $8, %rsp
+    ret
+
+/* .Lwait_deadline: one bounded futex wait cycle.
+ *   rdi = futex address, esi = expected u32, rdx = absolute monotonic
+ *   deadline (WAIT_DEADLINE_INFINITE for no timeout), ecx = cancellable.
+ * Returns 0 to retry the caller's predicate loop, -ECANCELED if the
+ * current thread/task cancellation flag was observed, -ETIMEDOUT when
+ * the deadline passed, or another negative errno (clock/futex failure).
+ * Infinite cancellable waits sleep in WAIT_POLL_NS slices so cancellation
+ * is observed promptly. */
+.Lwait_deadline:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    subq $8, %rsp
+    movq %rdi, %rbx
+    movl %esi, %r12d
+    movq %rdx, %r13
+    movl %ecx, %r14d
+    testl %r14d, %r14d
+    jz .Lwd_no_cancel
+    call .Lcancelled_now
+    testl %eax, %eax
+    jz .Lwd_no_cancel
+    movq $-ERR_ECANCELED, %rax
+    jmp .Lwd_done
+.Lwd_no_cancel:
+    movabsq $WAIT_DEADLINE_INFINITE, %rax
+    cmpq %rax, %r13
+    je .Lwd_infinite
+    call .Lmonotonic_ns
+    testq %rax, %rax
+    js .Lwd_done
+    cmpq %r13, %rax
+    jae .Lwd_timedout
+    movq %r13, %rdx
+    subq %rax, %rdx
+    testl %r14d, %r14d
+    jz .Lwd_wait
+    movl $WAIT_POLL_NS, %eax
+    cmpq %rax, %rdx
+    jbe .Lwd_wait
+    movq %rax, %rdx
+    jmp .Lwd_wait
+.Lwd_infinite:
+    testl %r14d, %r14d
+    jz .Lwd_inf_block
+    movl $WAIT_POLL_NS, %edx
+    jmp .Lwd_wait
+.Lwd_inf_block:
+    movq $-1, %rdx
+.Lwd_wait:
+    movq %rbx, %rdi
+    movl %r12d, %esi
+    call lang_rt_futex_wait
+    testq %rax, %rax
+    jns .Lwd_retry
+    cmpq $-ERR_EAGAIN, %rax
+    je .Lwd_retry
+    cmpq $-ERR_EINTR, %rax
+    je .Lwd_retry
+    cmpq $-ERR_ETIMEDOUT, %rax
+    je .Lwd_retry
+    jmp .Lwd_done
+.Lwd_retry:
+    xorl %eax, %eax
+    jmp .Lwd_done
+.Lwd_timedout:
+    movq $-ERR_ETIMEDOUT, %rax
+.Lwd_done:
+    addq $8, %rsp
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* ===================================================================== */
 /* Atomics (8/16/32/64-bit, x86-64 TSO; explicit ordering validation)     */
 /*                                                                        */
 /* Valid orderings: Relaxed=0 Acquire=1 Release=2 AcqRel=3 SeqCst=4.     */
@@ -1849,14 +2053,38 @@ lang_rt_mutex_create:
 .globl lang_rt_mutex_lock
 .type lang_rt_mutex_lock, @function
 lang_rt_mutex_lock:
+    movq $-1, %rsi            /* infinite timeout */
+    movl $1, %edx             /* cancellable */
+    jmp .Lmutex_lock_core
+.size lang_rt_mutex_lock, .-lang_rt_mutex_lock
+
+/* int64_t lang_rt_mutex_lock_timeout(int64_t mutex, int64_t timeout_ns) */
+.globl lang_rt_mutex_lock_timeout
+.type lang_rt_mutex_lock_timeout, @function
+lang_rt_mutex_lock_timeout:
+    movl $1, %edx             /* cancellable */
+    jmp .Lmutex_lock_core
+.size lang_rt_mutex_lock_timeout, .-lang_rt_mutex_lock_timeout
+
+/* Common mutex lock: rdi=mutex handle, rsi=timeout_ns, edx=cancellable. */
+.Lmutex_lock_core:
     pushq %rbx
     pushq %r12
+    pushq %r13
+    pushq %r14
     subq $8, %rsp
+    movl %edx, %r14d
+    movq %rsi, %r13
     leaq lang_rt_mutex_handles(%rip), %rsi
     call .Lhandle_acquire
     testq %rax, %rax
     jz .Lml_invalid
     movq %rax, %rbx
+    movq %r13, %rdi
+    call .Ltimeout_deadline
+    testq %rax, %rax
+    js .Lml_badtime
+    movq %rax, %r13           /* absolute deadline */
     xorl %r12d, %r12d
     xorl %eax, %eax
     movl $1, %edx
@@ -1880,10 +2108,16 @@ lang_rt_mutex_lock:
     jne .Lml_contend
     leaq MUTEX_WORD(%rbx), %rdi
     movl %edx, %esi
-    movq $-1, %rdx
-    call lang_rt_futex_wait
+    movq %r13, %rdx
+    movl %r14d, %ecx
+    call .Lwait_deadline
+    testq %rax, %rax
+    jnz .Lml_wait_err
     movl MUTEX_WORD(%rbx), %eax
     jmp .Lml_contend
+.Lml_wait_err:
+    movq %rax, %r12
+    jmp .Lml_release
 .Lml_destroyed:
     movq $-ERR_EINVAL, %r12
 .Lml_release:
@@ -1891,17 +2125,23 @@ lang_rt_mutex_lock:
     leaq .Lfree_mutex_obj(%rip), %rsi
     call .Lobj_release
     movq %r12, %rax
-    addq $8, %rsp
-    popq %r12
-    popq %rbx
-    ret
+    jmp .Lml_done
+.Lml_badtime:
+    movq %rax, %r12
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rax
+    jmp .Lml_done
 .Lml_invalid:
     movq $-ERR_EINVAL, %rax
+.Lml_done:
     addq $8, %rsp
+    popq %r14
+    popq %r13
     popq %r12
     popq %rbx
     ret
-.size lang_rt_mutex_lock, .-lang_rt_mutex_lock
 
 /* int64_t lang_rt_mutex_trylock(int64_t mutex) */
 .globl lang_rt_mutex_trylock
@@ -2166,20 +2406,33 @@ lang_rt_chan_elem_size:
 .globl lang_rt_chan_send
 .type lang_rt_chan_send, @function
 lang_rt_chan_send:
+    movq $-1, %r9             /* infinite timeout */
     xorl %r8d, %r8d           /* blocking */
     jmp .Lchan_send_impl
 .size lang_rt_chan_send, .-lang_rt_chan_send
+
+/* int64_t lang_rt_chan_send_timeout(int64_t chan, const void *value,
+ *                                   uint64_t size, int64_t timeout_ns) */
+.globl lang_rt_chan_send_timeout
+.type lang_rt_chan_send_timeout, @function
+lang_rt_chan_send_timeout:
+    movq %rcx, %r9
+    xorl %r8d, %r8d           /* blocking with timeout */
+    jmp .Lchan_send_impl
+.size lang_rt_chan_send_timeout, .-lang_rt_chan_send_timeout
 
 /* int64_t lang_rt_chan_try_send(int64_t chan, const void *value,
  *                               uint64_t size) */
 .globl lang_rt_chan_try_send
 .type lang_rt_chan_try_send, @function
 lang_rt_chan_try_send:
+    movq $-1, %r9
     movl $1, %r8d             /* nonblocking */
     jmp .Lchan_send_impl
 .size lang_rt_chan_try_send, .-lang_rt_chan_try_send
 
-/* Common send helper: rdi=chan, rsi=value, rdx=size, r8d=nonblock. */
+/* Common send helper: rdi=chan, rsi=value, rdx=size, r8d=nonblock,
+ * r9=timeout_ns. */
 .Lchan_send_impl:
     pushq %rbx
     pushq %r12
@@ -2187,7 +2440,8 @@ lang_rt_chan_try_send:
     pushq %r14
     pushq %r15
     pushq %rbp
-    subq $8, %rsp
+    subq $24, %rsp
+    movq %r9, 8(%rsp)         /* raw timeout */
     movl %r8d, %ebp
     movq %rsi, %r13           /* value */
     movq %rdx, %r14           /* size */
@@ -2204,9 +2458,15 @@ lang_rt_chan_try_send:
     jne .Lcs_badsize
 .Lcs_ptrcheck:
     testq %r14, %r14
-    jz .Lcs_loop
+    jz .Lcs_deadline
     testq %r13, %r13
     jz .Lcs_fault
+.Lcs_deadline:
+    movq 8(%rsp), %rdi
+    call .Ltimeout_deadline
+    testq %rax, %rax
+    js .Lcs_badtime
+    movq %rax, 0(%rsp)
 .Lcs_loop:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_lock
@@ -2263,9 +2523,13 @@ lang_rt_chan_try_send:
     call .Lspin_unlock
     leaq CHAN_EPOCH(%r12), %rdi
     movl %ebx, %esi
-    movq $-1, %rdx
-    call lang_rt_futex_wait
-    jmp .Lcs_loop
+    movq 0(%rsp), %rdx
+    movl $1, %ecx
+    call .Lwait_deadline
+    testq %rax, %rax
+    jz .Lcs_loop
+    movq %rax, %rbx
+    jmp .Lcs_release
 .Lcs_full_nonblock:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
@@ -2284,6 +2548,9 @@ lang_rt_chan_try_send:
 .Lcs_badsize:
     movq $-ERR_EINVAL, %rbx
     jmp .Lcs_release
+.Lcs_badtime:
+    movq %rax, %rbx
+    jmp .Lcs_release
 .Lcs_fault:
     movq $-ERR_EFAULT, %rbx
 .Lcs_release:
@@ -2295,7 +2562,7 @@ lang_rt_chan_try_send:
 .Lcs_inval:
     movq $-ERR_EINVAL, %rax
 .Lcs_done:
-    addq $8, %rsp
+    addq $24, %rsp
     popq %rbp
     popq %r15
     popq %r14
@@ -2308,19 +2575,32 @@ lang_rt_chan_try_send:
 .globl lang_rt_chan_recv
 .type lang_rt_chan_recv, @function
 lang_rt_chan_recv:
+    movq $-1, %r9             /* infinite timeout */
     xorl %r8d, %r8d           /* blocking */
     jmp .Lchan_recv_impl
 .size lang_rt_chan_recv, .-lang_rt_chan_recv
+
+/* int64_t lang_rt_chan_recv_timeout(int64_t chan, void *out, uint64_t size,
+ *                                   int64_t timeout_ns) */
+.globl lang_rt_chan_recv_timeout
+.type lang_rt_chan_recv_timeout, @function
+lang_rt_chan_recv_timeout:
+    movq %rcx, %r9
+    xorl %r8d, %r8d           /* blocking with timeout */
+    jmp .Lchan_recv_impl
+.size lang_rt_chan_recv_timeout, .-lang_rt_chan_recv_timeout
 
 /* int64_t lang_rt_chan_try_recv(int64_t chan, void *out, uint64_t size) */
 .globl lang_rt_chan_try_recv
 .type lang_rt_chan_try_recv, @function
 lang_rt_chan_try_recv:
+    movq $-1, %r9
     movl $1, %r8d             /* nonblocking */
     jmp .Lchan_recv_impl
 .size lang_rt_chan_try_recv, .-lang_rt_chan_try_recv
 
-/* Common recv helper: rdi=chan, rsi=out, rdx=size, r8d=nonblock. */
+/* Common recv helper: rdi=chan, rsi=out, rdx=size, r8d=nonblock,
+ * r9=timeout_ns. */
 .Lchan_recv_impl:
     pushq %rbx
     pushq %r12
@@ -2328,7 +2608,8 @@ lang_rt_chan_try_recv:
     pushq %r14
     pushq %r15
     pushq %rbp
-    subq $8, %rsp
+    subq $24, %rsp
+    movq %r9, 8(%rsp)         /* raw timeout */
     movl %r8d, %ebp
     movq %rsi, %r13           /* out */
     movq %rdx, %r14           /* size */
@@ -2344,9 +2625,15 @@ lang_rt_chan_try_recv:
     jne .Lcr_badsize
 .Lcr_ptrcheck:
     testq %r14, %r14
-    jz .Lcr_loop
+    jz .Lcr_deadline
     testq %r13, %r13
     jz .Lcr_fault
+.Lcr_deadline:
+    movq 8(%rsp), %rdi
+    call .Ltimeout_deadline
+    testq %rax, %rax
+    js .Lcr_badtime
+    movq %rax, 0(%rsp)
 .Lcr_loop:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_lock
@@ -2401,9 +2688,13 @@ lang_rt_chan_try_recv:
     call .Lspin_unlock
     leaq CHAN_EPOCH(%r12), %rdi
     movl %ebx, %esi
-    movq $-1, %rdx
-    call lang_rt_futex_wait
-    jmp .Lcr_loop
+    movq 0(%rsp), %rdx
+    movl $1, %ecx
+    call .Lwait_deadline
+    testq %rax, %rax
+    jz .Lcr_loop
+    movq %rax, %rbx
+    jmp .Lcr_release
 .Lcr_empty_nonblock:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
@@ -2422,6 +2713,9 @@ lang_rt_chan_try_recv:
 .Lcr_badsize:
     movq $-ERR_EINVAL, %rbx
     jmp .Lcr_release
+.Lcr_badtime:
+    movq %rax, %rbx
+    jmp .Lcr_release
 .Lcr_fault:
     movq $-ERR_EFAULT, %rbx
 .Lcr_release:
@@ -2433,7 +2727,7 @@ lang_rt_chan_try_recv:
 .Lcr_inval:
     movq $-ERR_EINVAL, %rax
 .Lcr_done:
-    addq $8, %rsp
+    addq $24, %rsp
     popq %rbp
     popq %r15
     popq %r14
@@ -2599,14 +2893,34 @@ lang_rt_rwlock_create:
 .globl lang_rt_rwlock_read_lock
 .type lang_rt_rwlock_read_lock, @function
 lang_rt_rwlock_read_lock:
+    movq $-1, %rsi            /* infinite timeout */
+    jmp .Lrw_read_lock_core
+.size lang_rt_rwlock_read_lock, .-lang_rt_rwlock_read_lock
+
+/* int64_t lang_rt_rwlock_read_lock_timeout(int64_t rwlock,
+ *                                           int64_t timeout_ns) */
+.globl lang_rt_rwlock_read_lock_timeout
+.type lang_rt_rwlock_read_lock_timeout, @function
+lang_rt_rwlock_read_lock_timeout:
+    jmp .Lrw_read_lock_core
+.size lang_rt_rwlock_read_lock_timeout, .-lang_rt_rwlock_read_lock_timeout
+
+/* Common read lock: rdi=handle, rsi=timeout_ns. */
+.Lrw_read_lock_core:
     pushq %rbx
     pushq %r12
-    subq $8, %rsp
+    pushq %r13
+    movq %rsi, %r13
     leaq lang_rt_rwlock_handles(%rip), %rsi
     call .Lhandle_acquire
     testq %rax, %rax
     jz .Lrl_invalid
     movq %rax, %rbx
+    movq %r13, %rdi
+    call .Ltimeout_deadline
+    testq %rax, %rax
+    js .Lrl_badtime
+    movq %rax, %r13            /* absolute deadline */
 .Lrl_loop:
     leaq RW_LOCK(%rbx), %rdi
     call .Lspin_lock
@@ -2627,29 +2941,36 @@ lang_rt_rwlock_read_lock:
     call .Lspin_unlock
     leaq RW_EPOCH(%rbx), %rdi
     movl %r12d, %esi
-    movq $-1, %rdx
-    call lang_rt_futex_wait
-    jmp .Lrl_loop
+    movq %r13, %rdx
+    movl $1, %ecx
+    call .Lwait_deadline
+    testq %rax, %rax
+    jz .Lrl_loop
+    movq %rax, %r12
+    jmp .Lrl_release
 .Lrl_destroyed:
     leaq RW_LOCK(%rbx), %rdi
     call .Lspin_unlock
     movq $-ERR_EINVAL, %r12
+    jmp .Lrl_release
+.Lrl_badtime:
+    movq %rax, %r12
+    jmp .Lrl_release
 .Lrl_release:
     movq %rbx, %rdi
     leaq .Lfree_rwlock_obj(%rip), %rsi
     call .Lobj_release
     movq %r12, %rax
-    addq $8, %rsp
+    popq %r13
     popq %r12
     popq %rbx
     ret
 .Lrl_invalid:
     movq $-ERR_EINVAL, %rax
-    addq $8, %rsp
+    popq %r13
     popq %r12
     popq %rbx
     ret
-.size lang_rt_rwlock_read_lock, .-lang_rt_rwlock_read_lock
 
 /* int64_t lang_rt_rwlock_read_trylock(int64_t rwlock) */
 .globl lang_rt_rwlock_read_trylock
@@ -2766,14 +3087,36 @@ lang_rt_rwlock_read_unlock:
 .globl lang_rt_rwlock_write_lock
 .type lang_rt_rwlock_write_lock, @function
 lang_rt_rwlock_write_lock:
+    movq $-1, %rsi            /* infinite timeout */
+    jmp .Lrw_write_lock_core
+.size lang_rt_rwlock_write_lock, .-lang_rt_rwlock_write_lock
+
+/* int64_t lang_rt_rwlock_write_lock_timeout(int64_t rwlock,
+ *                                            int64_t timeout_ns) */
+.globl lang_rt_rwlock_write_lock_timeout
+.type lang_rt_rwlock_write_lock_timeout, @function
+lang_rt_rwlock_write_lock_timeout:
+    jmp .Lrw_write_lock_core
+.size lang_rt_rwlock_write_lock_timeout, .-lang_rt_rwlock_write_lock_timeout
+
+/* Common write lock: rdi=handle, rsi=timeout_ns. */
+.Lrw_write_lock_core:
     pushq %rbx
     pushq %r12
     pushq %r13
+    pushq %r14
+    subq $8, %rsp
+    movq %rsi, %r14
     leaq lang_rt_rwlock_handles(%rip), %rsi
     call .Lhandle_acquire
     testq %rax, %rax
     jz .Lwl_invalid
     movq %rax, %rbx
+    movq %r14, %rdi
+    call .Ltimeout_deadline
+    testq %rax, %rax
+    js .Lwl_badtime
+    movq %rax, %r14            /* absolute deadline */
     xorl %r12d, %r12d          /* counted in RW_WAITERS? */
 .Lwl_loop:
     leaq RW_LOCK(%rbx), %rdi
@@ -2805,9 +3148,28 @@ lang_rt_rwlock_write_lock:
     call .Lspin_unlock
     leaq RW_EPOCH(%rbx), %rdi
     movl %r13d, %esi
-    movq $-1, %rdx
-    call lang_rt_futex_wait
-    jmp .Lwl_loop
+    movq %r14, %rdx
+    movl $1, %ecx
+    call .Lwait_deadline
+    testq %rax, %rax
+    jz .Lwl_loop
+    movq %rax, %r13            /* timeout/cancel/futex error */
+    testl %r12d, %r12d
+    jz .Lwl_release
+    /* Leave the writer-waiting count and wake readers that were blocked
+     * behind this pending writer. */
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    decl RW_WAITERS(%rbx)
+    movl RW_EPOCH(%rbx), %eax
+    incl %eax
+    movl %eax, RW_EPOCH(%rbx)
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    leaq RW_EPOCH(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+    jmp .Lwl_release
 .Lwl_destroyed:
     testl %r12d, %r12d
     jz .Lwl_destroyed_uncounted
@@ -2816,22 +3178,28 @@ lang_rt_rwlock_write_lock:
     leaq RW_LOCK(%rbx), %rdi
     call .Lspin_unlock
     movq $-ERR_EINVAL, %r13
+    jmp .Lwl_release
+.Lwl_badtime:
+    movq %rax, %r13
 .Lwl_release:
     movq %rbx, %rdi
     leaq .Lfree_rwlock_obj(%rip), %rsi
     call .Lobj_release
     movq %r13, %rax
+    addq $8, %rsp
+    popq %r14
     popq %r13
     popq %r12
     popq %rbx
     ret
 .Lwl_invalid:
     movq $-ERR_EINVAL, %rax
+    addq $8, %rsp
+    popq %r14
     popq %r13
     popq %r12
     popq %rbx
     ret
-.size lang_rt_rwlock_write_lock, .-lang_rt_rwlock_write_lock
 
 /* int64_t lang_rt_rwlock_write_trylock(int64_t rwlock) */
 .globl lang_rt_rwlock_write_trylock
@@ -3134,17 +3502,39 @@ lang_rt_cond_broadcast:
 .globl lang_rt_cond_wait
 .type lang_rt_cond_wait, @function
 lang_rt_cond_wait:
+    movq $-1, %rdx            /* infinite timeout */
+    jmp .Lcond_wait_core
+.size lang_rt_cond_wait, .-lang_rt_cond_wait
+
+/* int64_t lang_rt_cond_wait_timeout(int64_t cond, int64_t mutex,
+ *                                    int64_t timeout_ns) */
+.globl lang_rt_cond_wait_timeout
+.type lang_rt_cond_wait_timeout, @function
+lang_rt_cond_wait_timeout:
+    jmp .Lcond_wait_core
+.size lang_rt_cond_wait_timeout, .-lang_rt_cond_wait_timeout
+
+/* Common condvar wait: rdi=cond, rsi=mutex, rdx=timeout_ns.  Cancellation
+ * or timeout returns with the mutex re-acquired (unless mutex re-acquire
+ * itself fails) so the standard condvar invariant is preserved. */
+.Lcond_wait_core:
     pushq %rbx
     pushq %r12
     pushq %r13
     pushq %r14
     pushq %r15
+    movq %rdx, %r15            /* raw timeout */
     movq %rsi, %r13            /* mutex handle (must be held) */
     leaq lang_rt_cond_handles(%rip), %rsi
     call .Lhandle_acquire      /* rdi = cond handle */
     testq %rax, %rax
     jz .Lcw_invalid
     movq %rax, %rbx
+    movq %r15, %rdi
+    call .Ltimeout_deadline
+    testq %rax, %rax
+    js .Lcw_badtime
+    movq %rax, %r15            /* absolute deadline */
     leaq COND_LOCK(%rbx), %rdi
     call .Lspin_lock
     cmpl $COND_DESTROYED, COND_STATE(%rbx)
@@ -3160,8 +3550,11 @@ lang_rt_cond_wait:
 .Lcw_wait_loop:
     leaq COND_SEQ(%rbx), %rdi
     movl %r14d, %esi
-    movq $-1, %rdx
-    call lang_rt_futex_wait
+    movq %r15, %rdx
+    movl $1, %ecx
+    call .Lwait_deadline
+    testq %rax, %rax
+    js .Lcw_wait_error
     leaq COND_LOCK(%rbx), %rdi
     call .Lspin_lock
     cmpl $COND_DESTROYED, COND_STATE(%rbx)
@@ -3176,8 +3569,28 @@ lang_rt_cond_wait:
     decl COND_WAITERS(%rbx)
     leaq COND_LOCK(%rbx), %rdi
     call .Lspin_unlock
+    /* Re-acquire the mutex non-cancellably to preserve the condvar
+     * contract (caller holds the mutex when cond_wait returns). */
     movq %r13, %rdi
-    call lang_rt_mutex_lock
+    movq $-1, %rsi
+    xorl %edx, %edx
+    call .Lmutex_lock_core
+    movq %rax, %r12
+    jmp .Lcw_release
+.Lcw_wait_error:
+    /* Timeout or cancellation: unregister waiter, then re-acquire mutex. */
+    movq %rax, %r12
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    decl COND_WAITERS(%rbx)
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq %r13, %rdi
+    movq $-1, %rsi
+    xorl %edx, %edx
+    call .Lmutex_lock_core
+    testq %rax, %rax
+    jz .Lcw_release
     movq %rax, %r12
     jmp .Lcw_release
 .Lcw_unlock_mutex_failed:
@@ -3210,6 +3623,9 @@ lang_rt_cond_wait:
     popq %r12
     popq %rbx
     ret
+.Lcw_badtime:
+    movq %rax, %r12
+    jmp .Lcw_release
 .Lcw_invalid:
     movq $-ERR_EINVAL, %rax
     popq %r15
@@ -3218,7 +3634,6 @@ lang_rt_cond_wait:
     popq %r12
     popq %rbx
     ret
-.size lang_rt_cond_wait, .-lang_rt_cond_wait
 
 /* int64_t lang_rt_cond_destroy(int64_t cond) */
 .globl lang_rt_cond_destroy
@@ -3370,9 +3785,15 @@ lang_rt_once_call:
 .Loc_wait:
     leaq ONCE_STATE(%rbx), %rdi
     movl %eax, %esi
-    movq $-1, %rdx
-    call lang_rt_futex_wait
+    movabsq $WAIT_DEADLINE_INFINITE, %rdx
+    movl $1, %ecx
+    call .Lwait_deadline
+    testq %rax, %rax
+    js .Loc_wait_error
     jmp .Loc_retry
+.Loc_wait_error:
+    movq %rax, %r14
+    jmp .Loc_release
 .Loc_already:
     xorl %r14d, %r14d
     jmp .Loc_release
@@ -3644,7 +4065,9 @@ lang_rt_task_spawn:
     syscall
     ud2
 
-/* Shared join helper: rdi=handle, rsi=table, edx=is_task. */
+/* Shared join helper: rdi=handle, rsi=table, edx=is_task,
+ * rcx=timeout_ns (<0 infinite).  Waits are cancellable and wake in
+ * WAIT_POLL_NS slices so the current thread/task can be cancelled. */
 .Ljoin_common:
     pushq %rbx
     pushq %r12
@@ -3655,6 +4078,7 @@ lang_rt_task_spawn:
     movq %rdi, %r12
     movq %rsi, %r13
     movl %edx, %r14d
+    movq %rcx, 8(%rsp)         /* raw timeout */
     call .Lhandle_acquire
     testq %rax, %rax
     jz .Lj_invalid
@@ -3663,32 +4087,49 @@ lang_rt_task_spawn:
     movq %fs:8, %rcx
     cmpq %rbx, %rcx
     je .Lj_deadlk
+    movq 8(%rsp), %rdi
+    call .Ltimeout_deadline
+    testq %rax, %rax
+    js .Lj_badtime
+    movq %rax, 8(%rsp)         /* absolute deadline */
 .Lj_wait_state:
     movl TCB_STATE(%rbx), %eax
     testl %eax, %eax
     jnz .Lj_wait_exit
     leaq TCB_STATE(%rbx), %rdi
-    xorl %edx, %edx
-    movl $FUTEX_WAIT, %esi
-    xorl %r10d, %r10d
-    xorl %r8d, %r8d
-    xorl %r9d, %r9d
-    movl $SYS_FUTEX, %eax
-    syscall
+    xorl %esi, %esi
+    movq 8(%rsp), %rdx
+    movl $1, %ecx
+    call .Lwait_deadline
+    testq %rax, %rax
+    js .Lj_wait_error
     jmp .Lj_wait_state
 .Lj_wait_exit:
     movl TCB_TID(%rbx), %eax
     testl %eax, %eax
     jz .Lj_exited
     leaq TCB_TID(%rbx), %rdi
-    movl %eax, %edx
-    movl $FUTEX_WAIT, %esi
-    xorl %r10d, %r10d
-    xorl %r8d, %r8d
-    xorl %r9d, %r9d
-    movl $SYS_FUTEX, %eax
-    syscall
+    movl %eax, %esi
+    movq 8(%rsp), %rdx
+    movl $1, %ecx
+    call .Lwait_deadline
+    testq %rax, %rax
+    js .Lj_wait_error
     jmp .Lj_wait_exit
+.Lj_wait_error:
+    movq %rax, %r15
+    movq %rbx, %rdi
+    leaq .Lfree_tcb_obj(%rip), %rsi
+    call .Lobj_release         /* drop join reference only */
+    movq %r15, %rax
+    jmp .Lj_done
+.Lj_badtime:
+    movq %rax, %r15
+    movq %rbx, %rdi
+    leaq .Lfree_tcb_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r15, %rax
+    jmp .Lj_done
 .Lj_exited:
     movl TCB_EXIT_CANCEL(%rbx), %eax
     movl %eax, (%rsp)
@@ -3743,8 +4184,19 @@ lang_rt_task_spawn:
 lang_rt_thread_join:
     leaq lang_rt_thread_handles(%rip), %rsi
     xorl %edx, %edx
+    movq $-1, %rcx
     jmp .Ljoin_common
 .size lang_rt_thread_join, .-lang_rt_thread_join
+
+/* int64_t lang_rt_thread_join_timeout(int64_t handle, int64_t timeout_ns) */
+.globl lang_rt_thread_join_timeout
+.type lang_rt_thread_join_timeout, @function
+lang_rt_thread_join_timeout:
+    movq %rsi, %rcx
+    leaq lang_rt_thread_handles(%rip), %rsi
+    xorl %edx, %edx
+    jmp .Ljoin_common
+.size lang_rt_thread_join_timeout, .-lang_rt_thread_join_timeout
 
 /* int64_t lang_rt_task_join(int64_t handle) */
 .globl lang_rt_task_join
@@ -3752,8 +4204,19 @@ lang_rt_thread_join:
 lang_rt_task_join:
     leaq lang_rt_task_handles(%rip), %rsi
     movl $1, %edx
+    movq $-1, %rcx
     jmp .Ljoin_common
 .size lang_rt_task_join, .-lang_rt_task_join
+
+/* int64_t lang_rt_task_join_timeout(int64_t handle, int64_t timeout_ns) */
+.globl lang_rt_task_join_timeout
+.type lang_rt_task_join_timeout, @function
+lang_rt_task_join_timeout:
+    movq %rsi, %rcx
+    leaq lang_rt_task_handles(%rip), %rsi
+    movl $1, %edx
+    jmp .Ljoin_common
+.size lang_rt_task_join_timeout, .-lang_rt_task_join_timeout
 
 /* int64_t lang_rt_thread_yield(void) */
 .globl lang_rt_thread_yield
@@ -3773,15 +4236,12 @@ lang_rt_task_yield:
     ret
 .size lang_rt_task_yield, .-lang_rt_task_yield
 
-/* int64_t lang_rt_task_cancel(int64_t handle) */
-.globl lang_rt_task_cancel
-.type lang_rt_task_cancel, @function
-lang_rt_task_cancel:
+/* Common cancel helper: rdi=handle, rsi=handle table. */
+.Lcancel_common:
     pushq %rbx
-    leaq lang_rt_task_handles(%rip), %rsi
     call .Lhandle_acquire
     testq %rax, %rax
-    jz .Ltk_invalid
+    jz .Lcancel_invalid
     movq %rax, %rbx
     movl $1, %eax
     xchgl %eax, TCB_CANCEL(%rbx)
@@ -3791,22 +4251,39 @@ lang_rt_task_cancel:
     xorl %eax, %eax
     popq %rbx
     ret
-.Ltk_invalid:
+.Lcancel_invalid:
     movq $-ERR_EINVAL, %rax
     popq %rbx
     ret
+
+/* int64_t lang_rt_thread_cancel(int64_t handle) */
+.globl lang_rt_thread_cancel
+.type lang_rt_thread_cancel, @function
+lang_rt_thread_cancel:
+    leaq lang_rt_thread_handles(%rip), %rsi
+    jmp .Lcancel_common
+.size lang_rt_thread_cancel, .-lang_rt_thread_cancel
+
+/* int64_t lang_rt_task_cancel(int64_t handle) */
+.globl lang_rt_task_cancel
+.type lang_rt_task_cancel, @function
+lang_rt_task_cancel:
+    leaq lang_rt_task_handles(%rip), %rsi
+    jmp .Lcancel_common
 .size lang_rt_task_cancel, .-lang_rt_task_cancel
 
-/* int64_t lang_rt_task_cancelled(void) — current task cancellation poll */
+/* int64_t lang_rt_thread_cancelled(void) — current thread cancel poll */
+.globl lang_rt_thread_cancelled
+.type lang_rt_thread_cancelled, @function
+lang_rt_thread_cancelled:
+    jmp .Lcancelled_now
+.size lang_rt_thread_cancelled, .-lang_rt_thread_cancelled
+
+/* int64_t lang_rt_task_cancelled(void) — current task cancel poll */
 .globl lang_rt_task_cancelled
 .type lang_rt_task_cancelled, @function
 lang_rt_task_cancelled:
-    subq $8, %rsp
-    call .Lensure_tls
-    movq %fs:8, %rax
-    movl TCB_CANCEL(%rax), %eax
-    addq $8, %rsp
-    ret
+    jmp .Lcancelled_now
 .size lang_rt_task_cancelled, .-lang_rt_task_cancelled
 
 /* Non-executable stack note for GNU ld. */

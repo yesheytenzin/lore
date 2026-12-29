@@ -1,4 +1,4 @@
-/* librt.h — Lang shared runtime ABI (ABI version 3, x86-64 Linux).
+/* librt.h — Lang shared runtime ABI (ABI version 4, x86-64 Linux).
  *
  * This header is the single source of truth for the versioned runtime ABI
  * shared by the direct x86-64 backend and the LLVM backend.  The freestanding
@@ -20,15 +20,21 @@
  *   - A trap writes one line "lang: runtime error [R####]: msg\n" to stderr
  *     (plus active frame lines, if any), then exits with status 101.
  *   - lang_rt_fatal writes "lang: runtime error: msg\n" and exits 1.
- *   - ABI v3 implements the concurrency surface: 8/16/32/64-bit atomics
- *     with explicit ordering validation, raw futex wait/wake, clone(2)-backed
- *     OS threads, futex mutexes, RwLocks, condvars, once, bounded and typed
- *     channels with nonblocking try ops, and structured tasks with
- *     cooperative cancellation.  The allocator and frame/backtrace stack are
- *     thread-safe / thread-local.  Handles are non-negative opaque 64-bit
- *     tokens encoding a 1024-entry slot index plus a per-slot generation
- *     counter (so stale handles do not alias reused slots); negative results
- *     are Linux errno values (e.g. -22 = -EINVAL).
+ *   - ABI v4 implements the concurrency and timing surface: 8/16/32/64-bit
+ *     atomics with explicit ordering validation, raw futex wait/wake,
+ *     clone(2)-backed OS threads, futex mutexes, RwLocks, condvars, once,
+ *     bounded and typed channels with nonblocking try ops, and structured
+ *     tasks with cooperative cancellation.  v4 adds CLOCK_MONOTONIC timing
+ *     (`lang_rt_monotonic_ns`, `lang_rt_sleep_ns`), timed wait/accept
+ *     variants returning -ETIMEDOUT, thread cancellation
+ *     (`lang_rt_thread_cancel`/`lang_rt_thread_cancelled`), cancellation-aware
+ *     mutex/RwLock/condvar/channel/once/join waits returning -ECANCELED,
+ *     and 4096-slot handle tables.  The allocator and frame/backtrace stack
+ *     are thread-safe / thread-local.  Handles are non-negative opaque 64-bit
+ *     tokens encoding a 4096-entry slot index (12 bits) plus a per-slot
+ *     generation counter (so stale handles do not alias reused slots);
+ *     negative results are Linux errno values (e.g. -22 = -EINVAL, -110 =
+ *     -ETIMEDOUT, -125 = -ECANCELED).
  *   - Handle-table lookups take an internal table lock and acquire a
  *     temporary reference on the object; destroy/join unlink the slot and
  *     drop the table reference, and memory is freed only when the last
@@ -50,9 +56,12 @@
 extern "C" {
 #endif
 
-#define LANG_RT_ABI_VERSION 3u
-#define LANG_RT_ABI_VERSION_MAJOR 3u
+#define LANG_RT_ABI_VERSION 4u
+#define LANG_RT_ABI_VERSION_MAJOR 4u
 #define LANG_RT_ABI_VERSION_MINOR 0u
+
+/* Maximum live handles per concurrency subsystem (slot index bits = 12). */
+#define LANG_RT_HANDLE_SLOTS 4096u
 
 #define LANG_RT_TRAP_EXIT_CODE 101
 #define LANG_RT_FATAL_EXIT_CODE 1
@@ -73,6 +82,7 @@ extern "C" {
 #define LANG_RT_EPIPE 32
 #define LANG_RT_EDEADLK 35
 #define LANG_RT_ENODATA 61
+#define LANG_RT_ETIMEDOUT 110
 #define LANG_RT_ECANCELED 125
 
 /* Lang atomic orderings (0..4) accepted by the atomic entry points.
@@ -122,6 +132,26 @@ uint64_t lang_rt_abi_version(void);
 
 /* exit(2) wrapper (never returns). */
 void lang_rt_exit(int code) LANG_RT_NORETURN;
+
+/* ---------------------------------------------------------------------- */
+/* Time (CLOCK_MONOTONIC, nanoseconds; raw clock_gettime/nanosleep)       */
+/* ---------------------------------------------------------------------- */
+
+/* Monotonic clock value in nanoseconds (>= 0), or a negative errno. */
+int64_t lang_rt_monotonic_ns(void);
+
+/* Sleep for at least ns nanoseconds using absolute monotonic deadlines
+ * (EINTR-resilient).  Returns 0 or a negative errno. */
+int64_t lang_rt_sleep_ns(uint64_t ns);
+
+/* Timeout convention for all *_timeout entry points below:
+ *   timeout_ns < 0  : wait indefinitely (still cancellation-aware)
+ *   timeout_ns == 0 : attempt once; return -ETIMEDOUT if unavailable
+ *   timeout_ns > 0  : relative CLOCK_MONOTONIC timeout, -ETIMEDOUT on expiry
+ * Cancellation convention for blocking waits: if the current thread/task
+ * cancellation flag is observed while waiting, the wait returns -ECANCELED
+ * (blocking waits poll the flag in short WAIT_POLL slices, so a blocked
+ * thread/task wakes without requiring another object event). */
 
 /* ---------------------------------------------------------------------- */
 /* Heap allocator (mmap-backed bump + first-fit free list, 16B aligned)   */
@@ -326,9 +356,21 @@ int64_t lang_rt_thread_spawn(void (*entry)(void *), void *arg);
  * the full guard page + stack + TCB mappings are unmapped when the last
  * concurrent reference drops (normally before this call returns).  Safe
  * against concurrent duplicate joins: exactly one join succeeds and later
- * /losing joins return -EINVAL.  Returns 0, or -EINVAL/-EDEADLK on
+ * /losing joins return -EINVAL.  Returns 0, -ECANCELED if the joining
+ * thread is cancelled while blocked, or -EINVAL/-EDEADLK on
  * invalid/stale/self join. */
 int64_t lang_rt_thread_join(int64_t handle);
+/* Timed join: waits up to timeout_ns; returns 0, -ETIMEDOUT (handle stays
+ * joinable), -ECANCELED if the joining thread is cancelled while blocked,
+ * -EINVAL/-EDEADLK as above. */
+int64_t lang_rt_thread_join_timeout(int64_t handle, int64_t timeout_ns);
+/* Requests cooperative cancellation of the thread; sets its cancellation
+ * flag (observed by blocking waits and thread_cancelled()) and returns 0,
+ * or -EINVAL for an invalid/stale handle.  Blocking waits already in
+ * progress return -ECANCELED within the cancellation poll interval. */
+int64_t lang_rt_thread_cancel(int64_t handle);
+/* Polls the current thread's cancellation flag: 1 if requested else 0. */
+int64_t lang_rt_thread_cancelled(void);
 /* sched_yield(2); returns 0. */
 int64_t lang_rt_thread_yield(void);
 
@@ -344,6 +386,9 @@ int64_t lang_rt_thread_yield(void);
  * either complete before destruction or return -EINVAL. */
 int64_t lang_rt_mutex_create(void);
 int64_t lang_rt_mutex_lock(int64_t mutex);
+/* Timed lock: returns 0 on acquisition, -ETIMEDOUT on expiry (mutex not
+ * acquired), -ECANCELED if cancelled while blocked, -EINVAL on bad handle. */
+int64_t lang_rt_mutex_lock_timeout(int64_t mutex, int64_t timeout_ns);
 int64_t lang_rt_mutex_trylock(int64_t mutex);
 int64_t lang_rt_mutex_unlock(int64_t mutex);
 int64_t lang_rt_mutex_destroy(int64_t mutex);
@@ -368,6 +413,13 @@ int64_t lang_rt_chan_create_typed(uint64_t capacity, uint64_t elem_size);
 int64_t lang_rt_chan_elem_size(int64_t chan);
 int64_t lang_rt_chan_send(int64_t chan, const void *value, uint64_t size);
 int64_t lang_rt_chan_recv(int64_t chan, void *out, uint64_t size);
+/* Timed send/recv: block at most timeout_ns; return 0, -ETIMEDOUT when
+ * full/empty-and-open (nothing enqueued/dequeued), -ECANCELED if cancelled
+ * while blocked, or the usual closed/size/pointer errors. */
+int64_t lang_rt_chan_send_timeout(int64_t chan, const void *value,
+                                  uint64_t size, int64_t timeout_ns);
+int64_t lang_rt_chan_recv_timeout(int64_t chan, void *out, uint64_t size,
+                                  int64_t timeout_ns);
 int64_t lang_rt_chan_try_send(int64_t chan, const void *value, uint64_t size);
 int64_t lang_rt_chan_try_recv(int64_t chan, void *out, uint64_t size);
 /* close wakes all waiters; idempotent. send on closed = -EPIPE;
@@ -394,9 +446,11 @@ int64_t lang_rt_chan_destroy(int64_t chan);
  * in use, or -EINVAL for invalid/stale/destroyed handles. */
 int64_t lang_rt_rwlock_create(void);
 int64_t lang_rt_rwlock_read_lock(int64_t rwlock);
+int64_t lang_rt_rwlock_read_lock_timeout(int64_t rwlock, int64_t timeout_ns);
 int64_t lang_rt_rwlock_read_trylock(int64_t rwlock);
 int64_t lang_rt_rwlock_read_unlock(int64_t rwlock);
 int64_t lang_rt_rwlock_write_lock(int64_t rwlock);
+int64_t lang_rt_rwlock_write_lock_timeout(int64_t rwlock, int64_t timeout_ns);
 int64_t lang_rt_rwlock_write_trylock(int64_t rwlock);
 int64_t lang_rt_rwlock_write_unlock(int64_t rwlock);
 int64_t lang_rt_rwlock_destroy(int64_t rwlock);
@@ -412,6 +466,10 @@ int64_t lang_rt_rwlock_destroy(int64_t rwlock);
  * wakes all.  destroy requires no waiters (returns -EBUSY otherwise). */
 int64_t lang_rt_cond_create(void);
 int64_t lang_rt_cond_wait(int64_t cond, int64_t mutex);
+/* Timed wait: on timeout/cancel re-acquires the mutex before returning
+ * -ETIMEDOUT/-ECANCELED (mutex held on return). */
+int64_t lang_rt_cond_wait_timeout(int64_t cond, int64_t mutex,
+                                  int64_t timeout_ns);
 int64_t lang_rt_cond_signal(int64_t cond);
 int64_t lang_rt_cond_broadcast(int64_t cond);
 int64_t lang_rt_cond_destroy(int64_t cond);
@@ -438,10 +496,16 @@ int64_t lang_rt_task_spawn(void (*entry)(void *), void *arg);
 /* join returns 0, or -ECANCELED if cancellation was requested and observed
  * when the task's entry returned, or -EINVAL on invalid/stale handle.
  * Double join is safe (one winner, others -EINVAL); cancel racing join is
- * reference-safe (cancel returns 0 before unlink, -EINVAL after). */
+ * reference-safe (cancel returns 0 before unlink, -EINVAL after).  A blocked
+ * join whose joining thread/task is cancelled returns -ECANCELED and leaves
+ * the target handle live/joinable. */
 int64_t lang_rt_task_join(int64_t handle);
-/* Requests cooperative cancellation of the task; returns 0, or -EINVAL for
- * an invalid/stale handle. */
+/* Timed join: returns 0, -ECANCELED (task cancelled), -ETIMEDOUT (task not
+ * finished; handle stays joinable), or -EINVAL. */
+int64_t lang_rt_task_join_timeout(int64_t handle, int64_t timeout_ns);
+/* Requests cooperative cancellation of the task; wakes blocked waits
+ * (within the poll interval) with -ECANCELED.  Returns 0, or -EINVAL for an
+ * invalid/stale handle. */
 int64_t lang_rt_task_cancel(int64_t handle);
 /* sched_yield(2); returns 0. */
 int64_t lang_rt_task_yield(void);
