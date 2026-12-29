@@ -1,33 +1,40 @@
-# librt — Shared ABI-versioned runtime (foundation, ABI v1)
+# librt — Shared ABI-versioned runtime (ABI v2)
 
-`src/runtime/librt.h` + `src/runtime/librt_x64.S` define the first
-foundation slice of checklist task #13: a shared runtime ABI for the direct
-x86-64 and LLVM backends. `src/runtime/librt_llvm.ll` mirrors the header as
-an LLVM IR declaration module. The runtime is freestanding: GNU `as`
-assembly, raw Linux x86-64 syscalls, no libc, no CRT, no C compiler or C
-codegen path. `librt.o` has no undefined symbols.
+`src/runtime/librt.h` + `src/runtime/librt_x64.S` define the shared runtime
+ABI for the direct x86-64 and LLVM backends. `src/runtime/librt_llvm.ll`
+mirrors the header as an LLVM IR declaration module. The runtime is
+freestanding: GNU `as` assembly, raw Linux x86-64 syscalls, no libc, no CRT,
+no C compiler or C codegen path. `librt.o` has no undefined symbols.
+
+ABI v2 supersedes the v1 foundation slice: the reserved concurrency symbol
+names are now real implementations (atomics, futex wait/wake, clone-backed
+OS threads, futex mutexes, bounded channels, and cooperative tasks) and the
+allocator/frame stack are thread-aware.
 
 ## Versioning and ABI identity
 
-- `LANG_RT_ABI_VERSION` is `1` (`LANG_RT_ABI_VERSION_MAJOR` 1,
-  `MINOR` 0) in `librt.h` and `.equ lang_rt_abi_version` in
-  `librt_x64.S`; both must stay in sync.
+- `LANG_RT_ABI_VERSION` is `2` (`MAJOR` 2, `MINOR` 0) in `librt.h` and
+  `.equ LANG_RT_ABI_VERSION, 2` in `librt_x64.S`; both must stay in sync.
 - `uint64_t lang_rt_abi_version(void)` returns the ABI version in `rax`.
   Linked programs should compare it at startup; the self-test asserts the
   header macro, assembly constant, and runtime return value agree.
 - The runtime header/hash and ABI version are intended to be part of build
   cache keys and object metadata (`spec/runtime.md` §12.4/§12.7).
 - Breaking changes to a symbol signature, struct layout, or observable
-  behavior require bumping `LANG_RT_ABI_VERSION`.
+  behavior require bumping `LANG_RT_ABI_VERSION`. v2 is a breaking bump
+  relative to v1 because the former `-ENOSYS` concurrency stubs now perform
+  real work and the frame stack is per-thread. `LANG_RT_STUB_RESULT` remains
+  defined for source compatibility only; no symbol returns it in v2.
 
 ## Calling convention
 
 System V AMD64 ABI: integer arguments in `rdi, rsi, rdx, rcx, r8, r9`;
 integer result in `rax`; callee-saved `rbx, rbp, r12-r15` are preserved by
-every runtime function. All lengths/sizes are unsigned 64-bit.
+every runtime function. All lengths/sizes are unsigned 64-bit. Concurrency
+handles are non-negative slot indices (0..255); negative `int64_t` results
+are negated Linux errno values (e.g. `-22` = `-EINVAL`).
 
-`LangStr` is a by-value two-eightbyte struct (same layout as the existing C
-emitter's `LangStr`):
+`LangStr` is a by-value two-eightbyte struct:
 
 ```c
 typedef struct LangStr { const uint8_t *data; uint64_t len; } LangStr;
@@ -50,30 +57,32 @@ zero-extended `i1` from LLVM); only bit 0 is inspected.
 | `+24` | `line` | `uint32_t` |
 | `+28` | `column` | `uint32_t` |
 
-## Exported symbols (61)
+## Exported symbols (72)
 
 ### Identity / process control
-`lang_rt_abi_version`, `lang_rt_exit` (raw `exit(2)` syscall, noreturn).
+`lang_rt_abi_version`, `lang_rt_exit` (raw `exit_group(2)` syscall,
+noreturn; terminates all threads in the process).
 
-### Heap
+### Heap (thread-safe)
 `lang_rt_alloc`, `lang_rt_free`, `lang_rt_realloc`, plus
 `lang_rt_memcpy`, `lang_rt_memset`.
 
 - Allocator is a deterministic mmap-backed bump pointer (64 KiB chunks,
   page-rounded dedicated chunks for large requests) plus a first-fit
-  free list. Blocks have a 16-byte header (capacity at `ptr-16`); returned
-  pointers are 16-byte aligned.
+  free list, protected by an internal spinlock in ABI v2. Blocks have a
+  16-byte header (capacity at `ptr-16`); returned pointers are 16-byte
+  aligned.
 - `alloc(0)` returns a unique non-NULL 16-byte block; allocation failure
   returns `NULL`.
 - `free(NULL)` is a no-op. Freed blocks go on the free list and may be
   reused by later allocations. Invalid/double frees are outside the ABI
-  contract (debug sentinels are a later item).
+  contract.
 - `realloc(NULL, n)` = `alloc(n)`; `realloc(p, 0)` frees `p` and returns
   `NULL`; growing allocates, copies `min(old_capacity, new_size)` bytes,
   frees the old block; shrinking keeps the same pointer/capacity. On failure
   it returns `NULL` and leaves the original allocation valid.
-- ABI v1 allocator state is process-global and **not thread-safe**; the
-  concurrency runtime will replace/extend it with thread-safe primitives.
+- The lock is non-reentrant; runtime internals call unlocked cores while
+  already holding it. User callbacks are never invoked under the heap lock.
 
 ### Output
 `lang_rt_write`, `lang_rt_print_str`, `lang_rt_print_i32`,
@@ -97,10 +106,10 @@ zero-extended `i1` from LLVM); only bit 0 is inspected.
 - `lang_rt_trap(code, msg)` writes exactly
   `lang: runtime error [R####]: msg\n` to stderr, then active frame lines
   innermost-first (`  at [module::]func (file:line:column)\n`), then exits
-  **101**. `code` must be a registered `R####` string.
+  **101** via `exit_group(2)`. `code` must be a registered `R####` string.
 - `lang_rt_fatal(msg)` writes `lang: runtime error: msg\n` and exits **1**
   (used for non-trap fatal conditions such as OOM in string concat).
-- Registered trap mappings match the spec and existing backends:
+- Registered trap mappings:
   - `lang_rt_bounds(index, len)` and `lang_rt_trap_bounds`: `R0001`
     `index out of bounds` (exit 101).
   - signed add/sub/mul/neg overflow and `MIN / -1`, `MIN % -1`, plus
@@ -119,31 +128,133 @@ zero-extended `i1` from LLVM); only bit 0 is inspected.
   `lang_rt_fatal("string too large")`; allocation failure calls
   `lang_rt_fatal("out of memory")`.
 
-### Frame / backtrace hook
+### Frame / backtrace hook (thread-local)
 `lang_rt_frame_push`, `lang_rt_frame_pop`, `lang_rt_frame_reset`,
 `lang_rt_backtrace_print`.
 
-- Fixed process-global shadow frame stack of `LANG_RT_MAX_FRAMES` (256)
-  `const LangRtFrame *` entries; pushes beyond the cap are dropped;
-  `push(NULL)` is a no-op; `pop` on empty is a no-op.
-- `lang_rt_backtrace_print(fd)` writes active frames innermost-first.
-  `lang_rt_trap` calls it on fd 2 only when frames are active, so a trap
-  with no frames produces exactly the single error line.
-- ABI v1 frame state is process-global/single-threaded; per-thread frame
-  stacks arrive with the thread runtime.
+- Each OS thread (and the main thread) has its own fixed shadow frame stack
+  of `LANG_RT_MAX_FRAMES` (256) `const LangRtFrame *` entries stored in its
+  thread control block; pushes beyond the cap are dropped; `push(NULL)` is a
+  no-op; `pop` on empty is a no-op.
+- The runtime lazily points `%fs` at a static main-thread TCB via
+  `arch_prctl(ARCH_SET_FS, ...)`; child threads get `%fs` set by
+  `clone(CLONE_SETTLS)`.
+- `lang_rt_backtrace_print(fd)` writes the calling thread's active frames
+  innermost-first. `lang_rt_trap` calls it on fd 2 only when frames are
+  active, so a trap with no frames produces exactly the single error line.
 
-### Reserved concurrency ABI placeholders (stubs)
-`lang_rt_atomic_{load,store,cas,fetch_add}_i64`,
-`lang_rt_thread_{spawn,join,yield}`,
-`lang_rt_chan_{create,send,recv,close}`,
-`lang_rt_task_{spawn,join,cancel,yield}`.
+### Atomics (64-bit)
+`lang_rt_atomic_load_i64`, `lang_rt_atomic_store_i64`,
+`lang_rt_atomic_cas_i64`, `lang_rt_atomic_fetch_add_i64`,
+`lang_rt_atomic_fetch_sub_i64`, `lang_rt_atomic_swap_i64`.
 
-These reserve stable symbol names/signatures for checklist items 76–78
-(atomics/threads/channels/tasks). In ABI v1 every stub ignores its
-arguments and returns `LANG_RT_STUB_RESULT` = `-ENOSYS` (`-38`) in `rax`.
-Codegen must not emit calls to them until a later ABI revision implements
-them; semantics/orderings are documented in `spec/concurrency.md` and
-`spec/runtime.md` §12.4.
+- Orderings are the Lang ordering integers 0=Relaxed, 1=Acquire,
+  2=Release, 3=AcqRel, 4=SeqCst (`LANG_RT_ORDERING_*` in `librt.h`).
+- `load` returns the loaded value; `store` returns 0; `cas`, `swap`,
+  `fetch_add`, and `fetch_sub` return the **previously observed** value
+  (for `cas`, compare the result with `expected`; for the RMW operations
+  this is fetch-then-modify semantics).
+- x86-64 implementation: plain loads/stores for non-SeqCst (TSO), `xchg`
+  for SeqCst stores and swap, `lock cmpxchg` for CAS, `lock xadd` for
+  fetch-add/sub. All orderings map to at-least-those barriers; ordering
+  values outside 0..4 are treated as SeqCst-equivalent hardware behavior
+  rather than rejected.
+- 8/16/32-bit atomics, weak CAS, and non-lock-free fallbacks are follow-up
+  work (`spec/concurrency.md` §10.9).
+
+### Raw futex primitives
+`lang_rt_futex_wait(void *addr, int32_t expected, int64_t timeout_ns)`,
+`lang_rt_futex_wake(void *addr, int32_t count)`.
+
+- Thin wrappers over Linux `futex(2)` on a 32-bit word at `addr`.
+- `wait`: `timeout_ns < 0` waits indefinitely (NULL timeout); otherwise a
+  relative timeout is converted to `timespec{sec,nsec}`. Returns 0 on wake,
+  `-EAGAIN` if `*addr != expected`, `-ETIMEDOUT`, `-EINTR`, or another
+  negative errno.
+- `wake`: `FUTEX_WAKE` with `count`; returns the number of waiters woken or
+  negative errno.
+
+### OS threads
+`lang_rt_thread_spawn`, `lang_rt_thread_join`, `lang_rt_thread_yield`.
+
+- `spawn(entry, arg)` allocates a 4 KiB TCB page and a 512 KiB anonymous
+  stack via raw `mmap`, then invokes raw `clone(2)` with
+  `CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_CHILD_CLEARTID`.
+  The `CLONE_SETTLS` argument points `%fs` at the child TCB; `child_tid`
+  points at the TCB tid word. The child publishes its kernel `gettid()`,
+  calls `entry(arg)`, records cancellation state, marks completion, wakes
+  joiners, and exits with `SYS_exit` (thread-only exit).
+- Returns a thread handle `>= 0`, or negative errno (`-EINVAL` for a NULL
+  entry, `-EAGAIN` when the 256-slot handle table is full, or raw mmap/clone
+  errors such as `-ENOMEM`).
+- `join(handle)` sleeps on the TCB completion state with futex, then waits
+  on the kernel `CLONE_CHILD_CLEARTID` tid word to reach zero so the thread
+  has fully exited before its stack/TCB are unmapped; it releases the handle
+  slot and frees both mappings. Returns 0, `-EINVAL` for an invalid/stale
+  handle, or `-EDEADLK` for self-join.
+- `yield()` is raw `sched_yield(2)`; returns 0.
+
+### Mutexes
+`lang_rt_mutex_create`, `lang_rt_mutex_lock`, `lang_rt_mutex_trylock`,
+`lang_rt_mutex_unlock`, `lang_rt_mutex_destroy`.
+
+- Handle-based, futex-backed three-state lock word (0 unlocked, 1 locked,
+  2 locked with waiters). `lock` uses a fast `lock cmpxchg` and then the
+  `xchg`/futex-wait contended loop; `unlock` clears the word and wakes one
+  waiter only when the waiter bit was set.
+- `create` returns a handle `>= 0` or `-ENOMEM`/`-EAGAIN`; `lock` and
+  `unlock` return 0 or `-EINVAL`; `trylock` returns 0, `-EBUSY`, or
+  `-EINVAL`; `destroy` returns 0, `-EBUSY` if still locked, or `-EINVAL`,
+  and frees the lock word. Unlocking an unlocked mutex is undefined
+  behavior. No poisoning/owner tracking yet.
+
+### Bounded channels
+`lang_rt_chan_create`, `lang_rt_chan_send`, `lang_rt_chan_recv`,
+`lang_rt_chan_close`, `lang_rt_chan_destroy`.
+
+- `create(capacity)` takes a message count bound `1..2^31-1` (capacity 0 is
+  rejected with `-EINVAL`; unbuffered rendezvous is not implemented). The
+  channel struct and a ring of `capacity` `{ptr,len}` slots are allocated
+  from the thread-safe heap. Returns a handle or `-EINVAL`/`-ENOMEM`/`-EAGAIN`.
+- `send(chan, value, size)` copies exactly `size` bytes into a heap-owned
+  message (allowing zero-size messages), enqueues it FIFO, and blocks with
+  futex wait while the ring is full. `recv(chan, out, size)` dequeues in
+  FIFO order, blocks while empty/open, and requires `size` to equal the
+  queued message size; a mismatch returns `-EINVAL` and leaves the message
+  queued. Null value/out with nonzero size returns `-EFAULT`.
+- Cross-thread wakeups use a 32-bit epoch word bumped under the channel
+  spinlock on every enqueue/dequeue/close, with `futex_wait(epoch)` /
+  `futex_wake(epoch, INT_MAX)`; this avoids lost-wakeup races between the
+  predicate check and the futex wait.
+- `close` is idempotent, wakes all waiters, and allows buffered messages to
+  drain: subsequent `send` returns `-EPIPE`, and `recv` on closed+empty
+  returns `-ENODATA`.
+- `destroy` requires a closed channel; it frees any undrained messages and
+  the ring/struct and releases the handle. Concurrent operations on a
+  handle being destroyed are not allowed (caller synchronization required).
+- Return codes: 0 on success, negative errno (`-EPIPE`/`-ENODATA`/
+  `-EINVAL`/`-EFAULT`/`-ENOMEM`). There are no `try_send`/`try_recv`
+  entry points yet.
+
+### Tasks
+`lang_rt_task_spawn`, `lang_rt_task_join`, `lang_rt_task_cancel`,
+`lang_rt_task_yield`, `lang_rt_task_cancelled`.
+
+- ABI v2 tasks are implemented as one OS thread per task using the same
+  clone/futex machinery and a separate 256-slot handle table.
+- `task_spawn(entry, arg)` returns a handle `>= 0` or negative errno.
+- `task_cancel(handle)` sets the task's cooperative cancellation flag
+  (`xchg`) and returns 0, or `-EINVAL` for a bad handle. It does not
+  forcibly terminate the thread; a task observes cancellation by polling
+  `task_cancelled()` and should return promptly.
+- `task_cancelled()` returns 1 if the current task/thread has a cancellation
+  request, else 0 (main thread returns 0).
+- `task_join(handle)` waits for exit, frees the task, and returns 0, or
+  `-ECANCELED` (`-125`) if cancellation was requested and observed when the
+  entry function returned, or `-EINVAL` for an invalid handle.
+- `task_yield()` is `sched_yield(2)`; returns 0.
+- Task cancellation while blocked in a channel/mutex is not a wakeup/cancel
+  point yet; cancellation is cooperative and checked by the task itself.
 
 ## Building and linking
 
@@ -169,30 +280,69 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    `--fatal-warnings`, links them statically with `ld`;
 2. checks the linked binary is `ET_EXEC` x86-64 with no `PT_INTERP` /
    `PT_DYNAMIC`;
-3. checks `librt.o` exports exactly the functions declared in `librt.h` and
-   has zero undefined symbols;
-4. checks header/assembly/runtime ABI version agreement (v1) and validates
+3. checks `librt.o` exports exactly the 72 functions declared in `librt.h`
+   and has zero undefined symbols;
+4. checks header/assembly/runtime ABI version agreement (v2) and validates
    `librt_llvm.ll` declarations against the header (and with `llvm-as` when
    available);
-5. runs 20 modes of the freestanding test binary, checking exact
+5. runs 24 modes of the freestanding test binary, checking exact
    stdout/stderr/exit codes for printing edge values, heap alloc/realloc/
    free/large chunks, string length/concat, checked arithmetic success and
    trap paths (`R0001`/`R0002`/`R0003`, exit 101), direct trap formatting,
    fatal/assert exit 1, frame push/pop/backtrace output, custom exit code,
-   reserved stubs, and the ABI version.
+   ABI version, and the ABI v2 concurrency surface:
+   - `u`: atomics (load/store/CAS/fetch-add/fetch-sub/swap across orderings)
+     and futex wait mismatch/timeout/wake behavior;
+   - `T`: 8 concurrent OS threads atomically incrementing a shared counter
+     (8000 total) plus yield and invalid-handle join;
+   - `M`: futex mutex trylock/busy/contention with 4 threads incrementing a
+     non-atomic counter under the lock (4000 total);
+   - `C`: bounded channel FIFO, size-mismatch, close/drain/error semantics,
+     and a blocking producer thread with capacity-2 channel delivering 200
+     ordered values to the main thread;
+   - `K`: task spawn/join, yield, cooperative cancellation (`-ECANCELED`),
+     and invalid-handle checks.
+
+The concurrency modes compile and run as freestanding static ELF binaries on
+this Linux x86-64 host.
+
+## Known limitations (ABI v2)
+
+- x86-64 Linux only; no ARM64 implementation/parity yet. Freestanding only
+  (no libc-linked dynamic profile or CRT/entry glue).
+- Tasks/threads are 1:1 OS threads with no work-stealing M:N scheduler, no
+  detached/daemon threads, no thread-local destructors, no stack guard page,
+  and a fixed 256-slot handle table per subsystem.
+- Handle slots are reused without generation counters: a stale handle may
+  alias a newly created object and is not safely detectable. Concurrent
+  double-join/destroy of the same handle is caller-synchronized/undefined.
+- Task cancellation is cooperative and does not wake tasks blocked in
+  channel/mutex waits; there are no timers or scope cancellation trees.
+- Channels allocate one heap message per send, require capacity >= 1,
+  enforce exact element size on recv, and have no try/nonblocking ops.
+- Atomics are 64-bit only; no 8/16/32-bit ops, weak CAS, or fallback locks.
+  Mutexes have no RwLock/condvar companions, no poisoning, and no owner
+  tracking/self-deadlock detection.
+- Allocator remains a bump/first-fit design with a global spinlock (no
+  per-thread arenas; free list is never coalesced) and is not TSan-instrumented
+  (freestanding asm build).
+- Frame stacks are thread-local via `%fs` (max 256 frames each) but there
+  is no unwinding/DWARF integration and no per-thread trap exit isolation
+  (traps abort the process via `exit_group`).
 
 ## Remaining runtime work (follow-up checklist items)
 
-- Real atomics (`atomic[T]`, all orderings, lock-free widths) and TSan-clean
-  stress tests; ARM64 implementation and ABI parity.
-- OS threads, futex wait/wake, mutex/RwLock, bounded lock-free channels,
-  structured task scopes, cancellation/timers, and the work-stealing M:N
-  scheduler (checklist 76–78); replace concurrency stubs and make allocator
-  and frame stack thread-aware.
+- M:N work-stealing task scheduler, per-task stacks/suspension points,
+  channel/mutex/timer cancellation points, structured scopes, timers.
+- Full atomics surface (widths, weak CAS, fetch_and/or/xor), ARM64
+  implementation and memory-model litmus tests, TSan/CI concurrency suite.
+- RwLock/condvar/once primitives, debug deadlock detection and poisoning.
+- Nonblocking channel ops, unbuffered rendezvous channels, channel element
+  typing integration, and handle generation safety.
 - Startup/entry glue (`_start` stack/args/env, global init/fini ordering,
   cleanup/flush, `main` call) and dynamic-profile (libc-linked) librt variant.
-- Allocator refinement: arenas/regions, debug poison/sentinel/double-free
-  tracking, checked allocation-result boundary, leak tracking.
+- Allocator refinement: arenas/regions, coalescing, debug poison/sentinel/
+  double-free tracking, leak tracking.
 - Broader string/buffer helpers (eq/cmp/index/slices/formatted output) and
   stdlib formatting primitives.
 - Codegen integration: emit `LangRtFrame` descriptors, push/pop calls, trap

@@ -1,4 +1,4 @@
-; librt_llvm.ll — LLVM IR declaration module for the Lang runtime ABI v1
+; librt_llvm.ll — LLVM IR declaration module for the Lang runtime ABI v2
 ; (x86-64 Linux, System V AMD64).  Declarations only: link generated IR with
 ; the freestanding object built from src/runtime/librt_x64.S.  Keep in sync
 ; with src/runtime/librt.h (tests/runtime/test_librt.py checks the symbol
@@ -7,8 +7,10 @@
 ; Calling convention follows the C ABI in librt.h:
 ;   LangStr { ptr, i64 } is passed/returned by value (rdi/rsi, rdx/rcx;
 ;   return rax/rdx).  bool maps to zero-extended i1 in the low byte.
-;   Trap/fatal calls are noreturn.  Runtime state is process-global and
-;   single-threaded in ABI v1; concurrency entries are -ENOSYS stubs.
+;   Trap/fatal calls are noreturn.  ABI v2 provides real atomics, futex
+;   wait/wake, clone-backed OS threads, futex mutexes, bounded channels,
+;   and tasks.  Concurrency handles are i64 slot indices; negative results
+;   are negated Linux errno values.
 
 target triple = "x86_64-unknown-linux-gnu"
 
@@ -73,19 +75,40 @@ declare void @lang_rt_frame_pop()
 declare void @lang_rt_frame_reset()
 declare void @lang_rt_backtrace_print(i32)
 
-; Reserved concurrency ABI v1 stubs (all return -ENOSYS = -38)
+; Atomics (64-bit; ordering 0=Relaxed 1=Acquire 2=Release 3=AcqRel 4=SeqCst)
 declare i64 @lang_rt_atomic_load_i64(ptr, i32)
 declare i64 @lang_rt_atomic_store_i64(ptr, i64, i32)
 declare i64 @lang_rt_atomic_cas_i64(ptr, i64, i64, i32)
 declare i64 @lang_rt_atomic_fetch_add_i64(ptr, i64, i32)
+declare i64 @lang_rt_atomic_fetch_sub_i64(ptr, i64, i32)
+declare i64 @lang_rt_atomic_swap_i64(ptr, i64, i32)
+
+; Raw futex wait/wake on a 32-bit word at addr
+declare i64 @lang_rt_futex_wait(ptr, i32, i64)
+declare i64 @lang_rt_futex_wake(ptr, i32)
+
+; OS threads
 declare i64 @lang_rt_thread_spawn(ptr, ptr)
 declare i64 @lang_rt_thread_join(i64)
 declare i64 @lang_rt_thread_yield()
+
+; Mutexes
+declare i64 @lang_rt_mutex_create()
+declare i64 @lang_rt_mutex_lock(i64)
+declare i64 @lang_rt_mutex_trylock(i64)
+declare i64 @lang_rt_mutex_unlock(i64)
+declare i64 @lang_rt_mutex_destroy(i64)
+
+; Bounded channels
 declare i64 @lang_rt_chan_create(i64)
 declare i64 @lang_rt_chan_send(i64, ptr, i64)
 declare i64 @lang_rt_chan_recv(i64, ptr, i64)
 declare i64 @lang_rt_chan_close(i64)
+declare i64 @lang_rt_chan_destroy(i64)
+
+; Tasks
 declare i64 @lang_rt_task_spawn(ptr, ptr)
 declare i64 @lang_rt_task_join(i64)
 declare i64 @lang_rt_task_cancel(i64)
 declare i64 @lang_rt_task_yield()
+declare i64 @lang_rt_task_cancelled()

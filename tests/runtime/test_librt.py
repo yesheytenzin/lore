@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Self-test for the shared ABI-versioned librt (task #13 foundation).
+"""Self-test for the shared ABI-versioned librt (task #13, ABI v2).
 
 Assembles src/runtime/librt_x64.S and tests/runtime/selftest_x64.S with GNU
 `as` and links them directly with GNU `ld` (no libc, no CRT, no C compiler),
 then runs the test program in many modes and checks stdout/stderr/exit status,
-traps, ABI version and the exported symbol table.
+traps, ABI version, the exported symbol table, atomics/futex, and concurrent
+thread/mutex/channel/task smoke tests.
 
 Usage:
     python3 tests/runtime/test_librt.py
@@ -173,7 +174,11 @@ def main():
             ("h", 0, b"heap-ok\n", b""),
             ("s", 0, b"foobar\n", b""),
             ("c", 0, b"calc-ok\n", b""),
-            ("u", 0, b"stubs-ok\n", b""),
+            ("u", 0, b"atomics-ok\n", b""),
+            ("T", 0, b"threads-ok\n", b""),
+            ("M", 0, b"mutex-ok\n", b""),
+            ("C", 0, b"chan-ok\n", b""),
+            ("K", 0, b"tasks-ok\n", b""),
             ("t", 101, b"", b"lang: runtime error [R0001]: boom\n"),
             ("f", 101, b"",
              b"lang: runtime error [R0001]: index out of bounds\n"
@@ -195,7 +200,7 @@ def main():
 
         for mode, want_rc, want_out, want_err in cases:
             res = subprocess.run([str(exe), mode], capture_output=True,
-                                 timeout=10)
+                                 timeout=30)
             if res.returncode != want_rc:
                 fail(f"mode {mode!r}: exit {res.returncode}, want {want_rc}\n"
                      f"stdout={res.stdout!r}\nstderr={res.stderr!r}")

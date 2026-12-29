@@ -1,4 +1,4 @@
-# selftest_x64.S — freestanding x86-64 librt ABI v1 self-test program.
+# selftest_x64.S — freestanding x86-64 librt ABI v2 self-test program.
 #
 # Linked directly with src/runtime/librt_x64.o via `ld` (no libc, no CRT,
 # no C compiler).  argv[1] selects one test mode so the Python harness can
@@ -12,11 +12,6 @@
     jmp .Lfail
 .endm
 
-.macro EXPECT_STUB fn
-    call \fn
-    cmpq $-38, %rax
-    jne .Lfail
-.endm
 
 /* --------------------------------------------------------------------- */
 .section .rodata
@@ -25,8 +20,16 @@
     .ascii "heap-ok\n"
 .Lstr_calc_ok:
     .ascii "calc-ok\n"
-.Lstr_stubs_ok:
-    .ascii "stubs-ok\n"
+.Lstr_atomics_ok:
+    .ascii "atomics-ok\n"
+.Lstr_threads_ok:
+    .ascii "threads-ok\n"
+.Lstr_mutex_ok:
+    .ascii "mutex-ok\n"
+.Lstr_chan_ok:
+    .ascii "chan-ok\n"
+.Lstr_tasks_ok:
+    .ascii "tasks-ok\n"
 
 .Lstr_hi:
     .ascii "hi"
@@ -93,7 +96,7 @@ _start:
     cmpl $0x63, %eax           /* 'c' calc */
     je .Lmode_calc
     cmpl $0x75, %eax           /* 'u' stubs */
-    je .Lmode_stubs
+    je .Lmode_atomics
     cmpl $0x74, %eax           /* 't' direct trap */
     je .Lmode_trap
     cmpl $0x66, %eax           /* 'f' frame trap */
@@ -120,6 +123,14 @@ _start:
     je .Lmode_mod_edge
     cmpl $0x6e, %eax           /* 'n' neg INT64_MIN */
     je .Lmode_neg_edge
+    cmpl $0x54, %eax           /* 'T' threads */
+    je .Lmode_threads
+    cmpl $0x4d, %eax           /* 'M' mutex */
+    je .Lmode_mutex
+    cmpl $0x43, %eax           /* 'C' channels */
+    je .Lmode_chan
+    cmpl $0x4b, %eax           /* 'K' tasks */
+    je .Lmode_tasks
     jmp .Lusage
 
 .Lsuccess:
@@ -135,7 +146,7 @@ _start:
 /* ---- 'a': ABI version ----------------------------------------------- */
 .Lmode_abi:
     call lang_rt_abi_version
-    cmpq $1, %rax
+    cmpq $2, %rax
     jne .Lfail
     movq %rax, %rdi
     call lang_rt_print_u64
@@ -455,27 +466,526 @@ _start:
     call lang_rt_print_str
     jmp .Lsuccess
 
-/* ---- 'u': reserved concurrency stubs return -ENOSYS ----------------- */
-.Lmode_stubs:
-    EXPECT_STUB lang_rt_atomic_load_i64
-    EXPECT_STUB lang_rt_atomic_store_i64
-    EXPECT_STUB lang_rt_atomic_cas_i64
-    EXPECT_STUB lang_rt_atomic_fetch_add_i64
-    EXPECT_STUB lang_rt_thread_spawn
-    EXPECT_STUB lang_rt_thread_join
-    EXPECT_STUB lang_rt_thread_yield
-    EXPECT_STUB lang_rt_chan_create
-    EXPECT_STUB lang_rt_chan_send
-    EXPECT_STUB lang_rt_chan_recv
-    EXPECT_STUB lang_rt_chan_close
-    EXPECT_STUB lang_rt_task_spawn
-    EXPECT_STUB lang_rt_task_join
-    EXPECT_STUB lang_rt_task_cancel
-    EXPECT_STUB lang_rt_task_yield
-    leaq .Lstr_stubs_ok(%rip), %rdi
+/* ---- 'u': atomics and raw futex primitives -------------------------- */
+.Lmode_atomics:
+    leaq test_atomic_word(%rip), %r12
+    movq %r12, %rdi
+    movl $10, %esi
+    movl $2, %edx              /* Release */
+    call lang_rt_atomic_store_i64
+    testq %rax, %rax
+    jnz .Lfail
+
+    movq %r12, %rdi
+    movl $1, %esi              /* Acquire */
+    call lang_rt_atomic_load_i64
+    cmpq $10, %rax
+    jne .Lfail
+
+    movq %r12, %rdi
+    movl $5, %esi
+    xorl %edx, %edx            /* Relaxed */
+    call lang_rt_atomic_fetch_add_i64
+    cmpq $10, %rax
+    jne .Lfail
+
+    movq %r12, %rdi
+    movl $4, %esi              /* SeqCst */
+    call lang_rt_atomic_load_i64
+    cmpq $15, %rax
+    jne .Lfail
+
+    movq %r12, %rdi
+    movl $3, %esi
+    movl $3, %edx              /* AcqRel */
+    call lang_rt_atomic_fetch_sub_i64
+    cmpq $15, %rax
+    jne .Lfail
+
+    movq %r12, %rdi
+    movl $12, %esi
+    movl $99, %edx
+    movl $3, %ecx
+    call lang_rt_atomic_cas_i64
+    cmpq $12, %rax
+    jne .Lfail
+
+    movq %r12, %rdi
+    movl $12, %esi
+    movl $100, %edx
+    movl $3, %ecx
+    call lang_rt_atomic_cas_i64
+    cmpq $99, %rax
+    jne .Lfail
+
+    movq %r12, %rdi
+    movl $7, %esi
+    movl $4, %edx
+    call lang_rt_atomic_swap_i64
+    cmpq $99, %rax
+    jne .Lfail
+
+    movq %r12, %rdi
+    movl $0, %esi
+    call lang_rt_atomic_load_i64
+    cmpq $7, %rax
+    jne .Lfail
+
+    movq %r12, %rdi
+    movl $42, %esi
+    movl $4, %edx              /* SeqCst */
+    call lang_rt_atomic_store_i64
+    movq %r12, %rdi
+    movl $4, %esi
+    call lang_rt_atomic_load_i64
+    cmpq $42, %rax
+    jne .Lfail
+
+    /* futex wait mismatch -> -EAGAIN; wake with no waiters -> 0 */
+    leaq test_futex_word(%rip), %r12
+    movl $0, (%r12)
+    movq %r12, %rdi
+    movl $1, %esi
+    xorl %edx, %edx
+    call lang_rt_futex_wait
+    cmpq $-11, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    movl $1, %esi
+    call lang_rt_futex_wake
+    cmpq $0, %rax
+    jne .Lfail
+    /* matching value with 1 ms timeout -> -ETIMEDOUT */
+    movq %r12, %rdi
+    xorl %esi, %esi
+    movl $1000000, %edx
+    call lang_rt_futex_wait
+    cmpq $-110, %rax
+    jne .Lfail
+    leaq .Lstr_atomics_ok(%rip), %rdi
+    movl $11, %esi
+    call lang_rt_print_str
+    jmp .Lsuccess
+
+/* ---- 'T': concurrent OS threads with atomic counter ----------------- */
+.Lmode_threads:
+    leaq test_counter(%rip), %rax
+    movq $0, (%rax)
+    xorl %r12d, %r12d
+.Lmt_spawn_loop:
+    cmpq $8, %r12
+    jae .Lmt_spawned
+    leaq thread_inc_worker(%rip), %rdi
+    leaq test_counter(%rip), %rsi
+    call lang_rt_thread_spawn
+    testq %rax, %rax
+    js .Lfail
+    leaq test_handles(%rip), %rcx
+    movq %rax, (%rcx,%r12,8)
+    incq %r12
+    jmp .Lmt_spawn_loop
+.Lmt_spawned:
+    xorl %r12d, %r12d
+.Lmt_join_loop:
+    cmpq $8, %r12
+    jae .Lmt_joined
+    leaq test_handles(%rip), %rcx
+    movq (%rcx,%r12,8), %rdi
+    call lang_rt_thread_join
+    testq %rax, %rax
+    jnz .Lfail
+    incq %r12
+    jmp .Lmt_join_loop
+.Lmt_joined:
+    call lang_rt_thread_yield
+    testq %rax, %rax
+    jnz .Lfail
+    movq test_counter(%rip), %rax
+    movq $8000, %rcx
+    cmpq %rcx, %rax
+    jne .Lfail
+    movq $999, %rdi
+    call lang_rt_thread_join
+    cmpq $-22, %rax
+    jne .Lfail
+    leaq .Lstr_threads_ok(%rip), %rdi
+    movl $11, %esi
+    call lang_rt_print_str
+    jmp .Lsuccess
+
+/* ---- 'M': futex mutex contention ------------------------------------ */
+.Lmode_mutex:
+    call lang_rt_mutex_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    call lang_rt_mutex_trylock
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_trylock
+    cmpq $-16, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_lock
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    leaq test_mutex_arg(%rip), %rax
+    movq %r12, (%rax)
+    leaq test_counter(%rip), %rcx
+    movq %rcx, 8(%rax)
+    movq $0, (%rcx)
+    xorl %r13d, %r13d
+.Lmm_spawn_loop:
+    cmpq $4, %r13
+    jae .Lmm_spawned
+    leaq mutex_worker(%rip), %rdi
+    leaq test_mutex_arg(%rip), %rsi
+    call lang_rt_thread_spawn
+    testq %rax, %rax
+    js .Lfail
+    leaq test_handles(%rip), %rcx
+    movq %rax, (%rcx,%r13,8)
+    incq %r13
+    jmp .Lmm_spawn_loop
+.Lmm_spawned:
+    xorl %r13d, %r13d
+.Lmm_join_loop:
+    cmpq $4, %r13
+    jae .Lmm_joined
+    leaq test_handles(%rip), %rcx
+    movq (%rcx,%r13,8), %rdi
+    call lang_rt_thread_join
+    testq %rax, %rax
+    jnz .Lfail
+    incq %r13
+    jmp .Lmm_join_loop
+.Lmm_joined:
+    movq test_counter(%rip), %rax
+    movq $4000, %rcx
+    cmpq %rcx, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    movq $999, %rdi
+    call lang_rt_mutex_lock
+    cmpq $-22, %rax
+    jne .Lfail
+    leaq .Lstr_mutex_ok(%rip), %rdi
     movl $9, %esi
     call lang_rt_print_str
     jmp .Lsuccess
+
+/* ---- 'C': bounded channels, blocking producer/consumer --------------- */
+.Lmode_chan:
+    movl $4, %edi
+    call lang_rt_chan_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq $11, test_chan_value(%rip)
+    movq %r12, %rdi
+    leaq test_chan_value(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_send
+    testq %rax, %rax
+    jnz .Lfail
+    movq $22, test_chan_value(%rip)
+    movq %r12, %rdi
+    leaq test_chan_value(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_send
+    testq %rax, %rax
+    jnz .Lfail
+    movq $33, test_chan_value(%rip)
+    movq %r12, %rdi
+    leaq test_chan_value(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_send
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_recv
+    testq %rax, %rax
+    jnz .Lfail
+    movq test_chan_out(%rip), %rax
+    cmpq $11, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_recv
+    testq %rax, %rax
+    jnz .Lfail
+    movq test_chan_out(%rip), %rax
+    cmpq $22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_recv
+    testq %rax, %rax
+    jnz .Lfail
+    movq test_chan_out(%rip), %rax
+    cmpq $33, %rax
+    jne .Lfail
+    /* recv size mismatch leaves message queued */
+    movq $44, test_chan_value(%rip)
+    movq %r12, %rdi
+    leaq test_chan_value(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_send
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $4, %edx
+    call lang_rt_chan_recv
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_recv
+    testq %rax, %rax
+    jnz .Lfail
+    movq test_chan_out(%rip), %rax
+    cmpq $44, %rax
+    jne .Lfail
+    /* close semantics */
+    movq %r12, %rdi
+    call lang_rt_chan_close
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_recv
+    cmpq $-61, %rax
+    jne .Lfail
+    movq $55, test_chan_value(%rip)
+    movq %r12, %rdi
+    leaq test_chan_value(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_send
+    cmpq $-32, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_chan_close
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_chan_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    /* blocking producer/consumer with capacity 2 */
+    movl $2, %edi
+    call lang_rt_chan_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    leaq chan_producer(%rip), %rdi
+    movq %r12, %rsi
+    call lang_rt_thread_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r13
+    xorl %r14d, %r14d
+.Lch_cons_loop:
+    cmpq $200, %r14
+    jae .Lch_cons_done
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_recv
+    testq %rax, %rax
+    jnz .Lfail
+    movq test_chan_out(%rip), %rax
+    cmpq %r14, %rax
+    jne .Lfail
+    incq %r14
+    jmp .Lch_cons_loop
+.Lch_cons_done:
+    movq %r13, %rdi
+    call lang_rt_thread_join
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_chan_close
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_chan_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    leaq .Lstr_chan_ok(%rip), %rdi
+    movl $8, %esi
+    call lang_rt_print_str
+    jmp .Lsuccess
+
+/* ---- 'K': tasks, yield and cooperative cancellation ------------------ */
+.Lmode_tasks:
+    leaq test_counter(%rip), %rax
+    movq $0, (%rax)
+    leaq thread_inc_worker(%rip), %rdi
+    leaq test_counter(%rip), %rsi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    movq test_counter(%rip), %rax
+    movq $1000, %rcx
+    cmpq %rcx, %rax
+    jne .Lfail
+    call lang_rt_task_yield
+    testq %rax, %rax
+    jnz .Lfail
+    leaq test_task_flag(%rip), %rax
+    movq $0, (%rax)
+    leaq task_cancel_worker(%rip), %rdi
+    leaq test_task_flag(%rip), %rsi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq $1000000, %r13
+.Ltk_wait_flag:
+    leaq test_task_flag(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_atomic_load_i64
+    testq %rax, %rax
+    jnz .Ltk_flag_set
+    call lang_rt_task_yield
+    decq %r13
+    jnz .Ltk_wait_flag
+    jmp .Lfail
+.Ltk_flag_set:
+    movq %r12, %rdi
+    call lang_rt_task_cancel
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_task_join
+    cmpq $-125, %rax
+    jne .Lfail
+    movq $999, %rdi
+    call lang_rt_task_cancel
+    cmpq $-22, %rax
+    jne .Lfail
+    call lang_rt_task_cancelled
+    testq %rax, %rax
+    jnz .Lfail
+    leaq .Lstr_tasks_ok(%rip), %rdi
+    movl $9, %esi
+    call lang_rt_print_str
+    jmp .Lsuccess
+
+/* ---- concurrency worker functions ----------------------------------- */
+thread_inc_worker:
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    movq %rdi, %r12
+    movl $1000, %r13d
+.Ltiw_loop:
+    movq %r12, %rdi
+    movl $1, %esi
+    xorl %edx, %edx
+    call lang_rt_atomic_fetch_add_i64
+    decq %r13
+    jnz .Ltiw_loop
+    popq %r14
+    popq %r13
+    popq %r12
+    ret
+
+mutex_worker:
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    movq (%rdi), %r12
+    movq 8(%rdi), %r13
+    movl $1000, %r14d
+.Lmw_loop:
+    movq %r12, %rdi
+    call lang_rt_mutex_lock
+    testq %rax, %rax
+    jnz .Lfail
+    incq (%r13)
+    movq %r12, %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    decq %r14
+    jnz .Lmw_loop
+    popq %r14
+    popq %r13
+    popq %r12
+    ret
+
+chan_producer:
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    subq $16, %rsp
+    movq %rdi, %r12
+    xorl %r13d, %r13d
+.Lcp_loop:
+    cmpq $200, %r13
+    jae .Lcp_done
+    movq %r13, (%rsp)
+    movq %r12, %rdi
+    movq %rsp, %rsi
+    movl $8, %edx
+    call lang_rt_chan_send
+    testq %rax, %rax
+    jnz .Lfail
+    incq %r13
+    jmp .Lcp_loop
+.Lcp_done:
+    addq $16, %rsp
+    popq %r14
+    popq %r13
+    popq %r12
+    ret
+
+task_cancel_worker:
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    movq %rdi, %r12
+    movq %r12, %rdi
+    movl $1, %esi
+    xorl %edx, %edx
+    call lang_rt_atomic_store_i64
+.Ltcw_loop:
+    call lang_rt_task_cancelled
+    testq %rax, %rax
+    jnz .Ltcw_done
+    call lang_rt_task_yield
+    jmp .Ltcw_loop
+.Ltcw_done:
+    popq %r14
+    popq %r13
+    popq %r12
+    ret
 
 /* ---- 't': direct lang_rt_trap --------------------------------------- */
 .Lmode_trap:
@@ -562,6 +1072,27 @@ _start:
     movabsq $0x8000000000000000, %rdi
     call lang_rt_neg_i64
     jmp .Lfail
+
+/* --------------------------------------------------------------------- */
+.section .bss
+.align 8
+test_atomic_word:
+    .zero 8
+test_futex_word:
+    .zero 8
+test_counter:
+    .zero 8
+test_chan_value:
+    .zero 8
+test_chan_out:
+    .zero 8
+test_task_flag:
+    .zero 8
+.align 8
+test_handles:
+    .zero 8 * 16
+test_mutex_arg:
+    .zero 16
 
 /* Non-executable stack note for GNU ld. */
 .section .note.GNU-stack,"",@progbits

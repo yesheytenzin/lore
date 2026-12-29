@@ -1,4 +1,4 @@
-/* librt.h — Lang shared runtime ABI (ABI version 1, x86-64 Linux).
+/* librt.h — Lang shared runtime ABI (ABI version 2, x86-64 Linux).
  *
  * This header is the single source of truth for the versioned runtime ABI
  * shared by the direct x86-64 backend and the LLVM backend.  The freestanding
@@ -20,8 +20,12 @@
  *   - A trap writes one line "lang: runtime error [R####]: msg\n" to stderr
  *     (plus active frame lines, if any), then exits with status 101.
  *   - lang_rt_fatal writes "lang: runtime error: msg\n" and exits 1.
- *   - Runtime state is process-global and single-threaded in ABI v1; the
- *     concurrency entry points below are documented -ENOSYS stubs.
+ *   - ABI v2 implements the concurrency surface: 64-bit atomics, raw futex
+ *     wait/wake, clone(2)-backed OS threads, futex mutexes, bounded
+ *     channels, and structured tasks with cooperative cancellation.  The
+ *     allocator and frame/backtrace stack are thread-safe / thread-local.
+ *     Handles are small non-negative slot indices; negative results are
+ *     Linux errno values (e.g. -22 = -EINVAL).
  *
  * Do not change an existing signature or struct layout without bumping
  * LANG_RT_ABI_VERSION.
@@ -36,8 +40,8 @@
 extern "C" {
 #endif
 
-#define LANG_RT_ABI_VERSION 1u
-#define LANG_RT_ABI_VERSION_MAJOR 1u
+#define LANG_RT_ABI_VERSION 2u
+#define LANG_RT_ABI_VERSION_MAJOR 2u
 #define LANG_RT_ABI_VERSION_MINOR 0u
 
 #define LANG_RT_TRAP_EXIT_CODE 101
@@ -45,8 +49,28 @@ extern "C" {
 
 #define LANG_RT_MAX_FRAMES 256u /* fixed shadow frame stack depth */
 
-#define LANG_RT_ENOSYS 38 /* Linux ENOSYS */
+#define LANG_RT_ENOSYS 38 /* Linux ENOSYS (legacy v1 stub result) */
 #define LANG_RT_STUB_RESULT (-(int64_t)LANG_RT_ENOSYS)
+
+/* Negative int64 status codes returned by concurrency entry points
+ * (Linux errno values; 0 means success unless documented otherwise). */
+#define LANG_RT_EINTR 4
+#define LANG_RT_EAGAIN 11
+#define LANG_RT_ENOMEM 12
+#define LANG_RT_EFAULT 14
+#define LANG_RT_EBUSY 16
+#define LANG_RT_EINVAL 22
+#define LANG_RT_EPIPE 32
+#define LANG_RT_EDEADLK 35
+#define LANG_RT_ENODATA 61
+#define LANG_RT_ECANCELED 125
+
+/* Lang atomic orderings (0..4) accepted by the atomic entry points. */
+#define LANG_RT_ORDERING_RELAXED 0u
+#define LANG_RT_ORDERING_ACQUIRE 1u
+#define LANG_RT_ORDERING_RELEASE 2u
+#define LANG_RT_ORDERING_ACQREL 3u
+#define LANG_RT_ORDERING_SEQCST 4u
 
 #if defined(__GNUC__) || defined(__clang__)
 #define LANG_RT_NORETURN __attribute__((noreturn))
@@ -196,16 +220,11 @@ void lang_rt_frame_reset(void);
 void lang_rt_backtrace_print(int fd);
 
 /* ---------------------------------------------------------------------- */
-/* Reserved concurrency ABI placeholders (ABI v1: unimplemented stubs)    */
+/* Atomics (64-bit, x86-64; all orderings 0..4 accepted)                  */
 /* ---------------------------------------------------------------------- */
 
-/* These entry points reserve stable symbol names for checklist items
- * 76-78 (atomics, threads, channels, tasks).  In ABI v1 every stub ignores
- * its arguments and returns LANG_RT_STUB_RESULT (-ENOSYS); codegen MUST NOT
- * emit calls to them until a later ABI revision implements them.  Negative
- * results are errno-style status codes/handles.  Ordering constants map to
- * the five Lang orderings (0=Relaxed, 1=Acquire, 2=Release, 3=AcqRel,
- * 4=SeqCst). */
+/* load returns the loaded value. store returns 0. cas/swap/fetch_* return
+ * the previously observed value (cas: compare result to expected). */
 int64_t lang_rt_atomic_load_i64(const void *ptr, uint32_t ordering);
 int64_t lang_rt_atomic_store_i64(void *ptr, int64_t value,
                                  uint32_t ordering);
@@ -213,25 +232,80 @@ int64_t lang_rt_atomic_cas_i64(void *ptr, int64_t expected, int64_t desired,
                                uint32_t ordering);
 int64_t lang_rt_atomic_fetch_add_i64(void *ptr, int64_t delta,
                                      uint32_t ordering);
+int64_t lang_rt_atomic_fetch_sub_i64(void *ptr, int64_t delta,
+                                     uint32_t ordering);
+int64_t lang_rt_atomic_swap_i64(void *ptr, int64_t value,
+                                uint32_t ordering);
 
-/* Returns a thread handle (>=0) or negative errno. */
+/* ---------------------------------------------------------------------- */
+/* Raw futex(2) wrappers (32-bit futex word at addr)                      */
+/* ---------------------------------------------------------------------- */
+
+/* wait: returns 0 on wake, -EAGAIN if *addr != expected, -ETIMEDOUT or
+ * -EINTR. timeout_ns < 0 waits indefinitely; otherwise relative timeout. */
+int64_t lang_rt_futex_wait(void *addr, int32_t expected, int64_t timeout_ns);
+
+/* wake: returns number of waiters woken or negative errno. */
+int64_t lang_rt_futex_wake(void *addr, int32_t count);
+
+/* ---------------------------------------------------------------------- */
+/* OS threads (raw Linux clone(2) + futex join)                           */
+/* ---------------------------------------------------------------------- */
+
+/* Returns a thread handle (>=0) or negative errno. entry(arg) runs on a
+ * new OS thread with its own stack, TLS and frame stack. */
 int64_t lang_rt_thread_spawn(void (*entry)(void *), void *arg);
+/* Waits for thread exit, frees its resources and releases the handle.
+ * Returns 0, or -EINVAL/-EDEADLK on invalid/self join. */
 int64_t lang_rt_thread_join(int64_t handle);
+/* sched_yield(2); returns 0. */
 int64_t lang_rt_thread_yield(void);
 
-/* Returns a channel handle (>=0) or negative errno; send/recv/close return
- * 0 on success or negative errno. */
+/* ---------------------------------------------------------------------- */
+/* Mutexes (futex-backed handle-based locks)                              */
+/* ---------------------------------------------------------------------- */
+
+/* create returns a mutex handle >=0 or negative errno.
+ * lock/trylock/unlock/destroy return 0 or negative errno
+ * (trylock returns -EBUSY if already locked; destroy requires unlocked). */
+int64_t lang_rt_mutex_create(void);
+int64_t lang_rt_mutex_lock(int64_t mutex);
+int64_t lang_rt_mutex_trylock(int64_t mutex);
+int64_t lang_rt_mutex_unlock(int64_t mutex);
+int64_t lang_rt_mutex_destroy(int64_t mutex);
+
+/* ---------------------------------------------------------------------- */
+/* Bounded channels (FIFO, heap-owned messages, futex wait/wake)          */
+/* ---------------------------------------------------------------------- */
+
+/* capacity is the maximum number of queued messages (1..2^31-1).
+ * send/recv copy exactly size bytes; recv size must equal the queued
+ * message size (otherwise -EINVAL and the message stays queued).
+ * Blocking send waits when full; blocking recv waits when empty. */
 int64_t lang_rt_chan_create(uint64_t capacity);
 int64_t lang_rt_chan_send(int64_t chan, const void *value, uint64_t size);
 int64_t lang_rt_chan_recv(int64_t chan, void *out, uint64_t size);
+/* close wakes all waiters; idempotent. send on closed = -EPIPE;
+ * recv on closed+empty = -ENODATA; buffered messages remain drainable. */
 int64_t lang_rt_chan_close(int64_t chan);
+/* destroy frees a closed channel (freeing any undrained messages). */
+int64_t lang_rt_chan_destroy(int64_t chan);
 
-/* Returns a task handle (>=0) or negative errno; join/cancel return 0 on
- * success or negative errno. */
+/* ---------------------------------------------------------------------- */
+/* Tasks (OS thread per task + cooperative cancellation)                  */
+/* ---------------------------------------------------------------------- */
+
+/* Returns a task handle (>=0) or negative errno. */
 int64_t lang_rt_task_spawn(void (*entry)(void *), void *arg);
+/* join returns 0, or -ECANCELED if cancellation was requested and observed
+ * when the task's entry returned, or -EINVAL on invalid handle. */
 int64_t lang_rt_task_join(int64_t handle);
+/* Requests cooperative cancellation of the task; returns 0. */
 int64_t lang_rt_task_cancel(int64_t handle);
+/* sched_yield(2); returns 0. */
 int64_t lang_rt_task_yield(void);
+/* Polls the current task's cancellation flag: 1 if requested else 0. */
+int64_t lang_rt_task_cancelled(void);
 
 #ifdef __cplusplus
 }
