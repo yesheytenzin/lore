@@ -1,0 +1,1008 @@
+# v5_x64.S — freestanding x86-64 ABI v5 librt tests: bounded M:N task
+# scheduler on few workers, FIFO ordering, join/join_timeout/cancel edges,
+# delayed tasks, timer handles, scheduler stats/layout, graceful shutdown
+# and restart/cleanup.
+#
+# Linked with src/runtime/librt_x64.S via raw `ld` (no libc/CRT/C).
+# Modes (argv[1]):
+#   m  many tasks on few workers + stack/TCB reuse + stats layout
+#   o  ordering / join / timeout / cancel / self-join / delayed tasks
+#   t  timer create/arm/rearm/cancel/destroy semantics
+#   s  lazy default pool, shutdown timeout/drain, restart, cleanup
+#
+# Build/run is driven by tests/runtime/test_librt.py.
+
+.equ SYS_EXIT, 60
+.equ SYS_GETTID, 186
+
+.macro FAIL
+    jmp .Lfail
+.endm
+
+.section .rodata
+.Lstr_many_ok:
+    .ascii "many-ok\n"
+.Lstr_order_ok:
+    .ascii "order-ok\n"
+.Lstr_timers_ok:
+    .ascii "timers-ok\n"
+.Lstr_shutdown_ok:
+    .ascii "shutdown-ok\n"
+
+.section .text
+.globl _start
+.type _start, @function
+_start:
+    movq (%rsp), %rax
+    cmpq $2, %rax
+    jb .Lusage
+    movq 16(%rsp), %rax
+    movzbl (%rax), %eax
+    cmpl $0x6d, %eax           /* 'm' many tasks */
+    je .Lmode_many
+    cmpl $0x6f, %eax           /* 'o' ordering/join/cancel/delayed */
+    je .Lmode_order
+    cmpl $0x74, %eax           /* 't' timers */
+    je .Lmode_timers
+    cmpl $0x73, %eax           /* 's' shutdown/restart */
+    je .Lmode_shutdown
+    jmp .Lusage
+
+.Lsuccess:
+    xorl %edi, %edi
+    call lang_rt_exit
+.Lusage:
+    movl $2, %edi
+    call lang_rt_exit
+.Lfail:
+    movl $3, %edi
+    call lang_rt_exit
+
+/* Spin (yielding) until qword at rdi is non-zero, bounded iterations. */
+wait_nonzero:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %rbx
+    movl $5000000, %r12d
+.Lwn_loop:
+    movq (%rbx), %rax
+    testq %rax, %rax
+    jnz .Lwn_ok
+    call lang_rt_task_yield
+    decq %r12
+    jnz .Lwn_loop
+    xorl %eax, %eax
+    jmp .Lwn_ret
+.Lwn_ok:
+    movl $1, %eax
+.Lwn_ret:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* Poll qword at rdi until >= rsi, sleeping 1 ms between checks (max ~2s).
+ * Returns 1 on success, 0 on timeout. */
+wait_ge:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %rbx
+    movq %rsi, %r12
+    movl $2000, %r13d
+.Lwg_loop:
+    movq (%rbx), %rax
+    cmpq %r12, %rax
+    jae .Lwg_ok
+    movl $1000000, %edi
+    call lang_rt_sleep_ns
+    decq %r13
+    jnz .Lwg_loop
+    xorl %eax, %eax
+    jmp .Lwg_ret
+.Lwg_ok:
+    movl $1, %eax
+.Lwg_ret:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+gate_worker:
+    lock addq $1, gate_ready(%rip)
+.Lgw_spin:
+    cmpq $0, gate_flag(%rip)
+    jne .Lgw_done
+    call lang_rt_task_yield
+    jmp .Lgw_spin
+.Lgw_done:
+    ret
+
+many_worker:
+    pushq %rbx
+    pushq %r12
+    movq %rdi, %rbx
+    movl $SYS_GETTID, %eax
+    syscall
+    movq %rax, (%rbx)
+    movl $10, %r12d
+.Lmw_loop:
+    leaq many_counter(%rip), %rdi
+    movl $1, %esi
+    movl $4, %edx
+    call lang_rt_atomic_fetch_add_i64
+    decq %r12
+    jnz .Lmw_loop
+    popq %r12
+    popq %rbx
+    ret
+
+order_worker:
+    movq (%rdi), %rax
+    leaq order_pos(%rip), %rcx
+    movq (%rcx), %rdx
+    leaq order_arr(%rip), %r8
+    movq %rax, (%r8,%rdx,8)
+    incq (%rcx)
+    ret
+
+self_join_worker:
+    leaq self_handle(%rip), %rdi
+    call wait_nonzero
+    testq %rax, %rax
+    jz .Lsjw_done
+    movq self_handle(%rip), %rdi
+    call lang_rt_task_join
+    movq %rax, self_result(%rip)
+.Lsjw_done:
+    ret
+
+recv_worker:
+    movq $1, recv_ready(%rip)
+    movq recv_chan(%rip), %rdi
+    leaq recv_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_recv
+    movq %rax, recv_result(%rip)
+    ret
+
+delayed_inc_worker:
+    lock addq $1, delayed_counter(%rip)
+    ret
+
+shutdown_worker:
+    xorl %edi, %edi
+    call lang_rt_task_scheduler_shutdown
+    movq %rax, shutdown_result(%rip)
+    ret
+
+timer_cb:
+    lock addq $1, timer_counter(%rip)
+    ret
+
+/* ===================================================================== */
+/* Mode m: many tasks on few workers, concurrency, pooling, stats layout */
+/* ===================================================================== */
+.Lmode_many:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    /* defaults and init argument validation */
+    call lang_rt_task_scheduler_workers
+    cmpq $4, %rax
+    jne .Lfail
+    movq $-1, %rdi
+    call lang_rt_task_scheduler_init
+    cmpq $-22, %rax
+    jne .Lfail
+    movq $65, %rdi
+    call lang_rt_task_scheduler_init
+    cmpq $-22, %rax
+    jne .Lfail
+    movq $2, %rdi
+    call lang_rt_task_scheduler_init
+    testq %rax, %rax
+    jnz .Lfail
+    movq $3, %rdi
+    call lang_rt_task_scheduler_init
+    cmpq $-16, %rax
+    jne .Lfail
+    call lang_rt_task_scheduler_workers
+    cmpq $2, %rax
+    jne .Lfail
+
+    /* stats buffer validation */
+    leaq stats_buf(%rip), %rdi
+    movl $95, %esi
+    call lang_rt_task_scheduler_stats
+    cmpq $-22, %rax
+    jne .Lfail
+    xorl %edi, %edi
+    movl $96, %esi
+    call lang_rt_task_scheduler_stats
+    cmpq $-22, %rax
+    jne .Lfail
+
+    /* Two gate tasks must run concurrently on the 2 workers. */
+    movq $0, gate_ready(%rip)
+    movq $0, gate_flag(%rip)
+    leaq gate_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    leaq gate_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r13
+    leaq gate_ready(%rip), %rdi
+    movl $2, %esi
+    call wait_ge
+    testq %rax, %rax
+    jz .Lfail
+    movq $1, gate_flag(%rip)
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r13, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+
+    /* 100 tasks * 10 atomic increments on 2 workers. */
+    movq $0, many_counter(%rip)
+    xorl %r12d, %r12d
+.Lm_spawn:
+    cmpq $100, %r12
+    jae .Lm_spawned
+    leaq many_worker(%rip), %rdi
+    leaq many_slots(%rip), %rsi
+    movq %r12, %rax
+    shlq $3, %rax
+    addq %rax, %rsi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    leaq many_handles(%rip), %rcx
+    movq %rax, (%rcx,%r12,8)
+    incq %r12
+    jmp .Lm_spawn
+.Lm_spawned:
+    xorl %r12d, %r12d
+.Lm_join:
+    cmpq $100, %r12
+    jae .Lm_joined
+    leaq many_handles(%rip), %rcx
+    movq (%rcx,%r12,8), %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    incq %r12
+    jmp .Lm_join
+.Lm_joined:
+    cmpq $1000, many_counter(%rip)
+    jne .Lfail
+
+    /* Distinct worker tids used by the 100 tasks: at most 2 (N workers). */
+    xorl %r12d, %r12d
+    xorl %r13d, %r13d          /* unique count */
+    xorl %r14d, %r14d          /* first tid */
+    xorl %r15d, %r15d          /* second tid */
+.Lm_tid_scan:
+    cmpq $100, %r12
+    jae .Lm_tid_done
+    leaq many_slots(%rip), %rax
+    movq (%rax,%r12,8), %rcx
+    testq %rcx, %rcx
+    jz .Lfail
+    cmpq %r14, %rcx
+    je .Lm_tid_next
+    testq %r14, %r14
+    jz .Lm_tid_first
+    cmpq %r15, %rcx
+    je .Lm_tid_next
+    testq %r15, %r15
+    jz .Lm_tid_second
+    jmp .Lfail
+.Lm_tid_first:
+    movq %rcx, %r14
+    incq %r13
+    jmp .Lm_tid_next
+.Lm_tid_second:
+    movq %rcx, %r15
+    incq %r13
+.Lm_tid_next:
+    incq %r12
+    jmp .Lm_tid_scan
+.Lm_tid_done:
+    cmpq $1, %r13
+    jb .Lfail
+    cmpq $2, %r13
+    ja .Lfail
+
+    /* Stats: 102 submitted/completed, stacks pooled/reused (<=2 created). */
+    leaq stats_buf(%rip), %rdi
+    movl $96, %esi
+    call lang_rt_task_scheduler_stats
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rax
+    cmpq $2, 0(%rax)           /* workers_configured */
+    jne .Lfail
+    cmpq $2, 8(%rax)           /* worker_threads */
+    jne .Lfail
+    cmpq $0, 16(%rax)          /* queue_depth */
+    jne .Lfail
+    cmpq $0, 24(%rax)          /* active_tasks */
+    jne .Lfail
+    cmpq $0, 32(%rax)          /* delayed_tasks */
+    jne .Lfail
+    cmpq $102, 40(%rax)        /* tasks_submitted */
+    jne .Lfail
+    cmpq $102, 48(%rax)        /* tasks_completed */
+    jne .Lfail
+    cmpq $2, 56(%rax)          /* task_stacks_cached (reused) */
+    jne .Lfail
+    cmpq $2, 64(%rax)          /* task_stacks_created */
+    jne .Lfail
+    cmpq $0, 72(%rax)          /* task_tcbs_cached > 0 below */
+    je .Lfail
+    cmpq $0, 80(%rax)          /* timers_armed */
+    jne .Lfail
+    cmpq $0, 88(%rax)          /* reserved */
+    jne .Lfail
+
+    xorl %edi, %edi
+    call lang_rt_task_scheduler_shutdown
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rdi
+    movl $96, %esi
+    call lang_rt_task_scheduler_stats
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rax
+    cmpq $0, 8(%rax)           /* worker_threads gone */
+    jne .Lfail
+    cmpq $0, 56(%rax)          /* stack pool drained */
+    jne .Lfail
+    cmpq $0, 72(%rax)          /* TCB pool drained */
+    jne .Lfail
+    cmpq $102, 40(%rax)
+    jne .Lfail
+    cmpq $102, 48(%rax)
+    jne .Lfail
+
+    leaq .Lstr_many_ok(%rip), %rdi
+    movl $8, %esi
+    call lang_rt_print_str
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    jmp .Lsuccess
+
+/* ===================================================================== */
+/* Mode o: FIFO ordering, join/timeout/cancel, self-join, delayed tasks  */
+/* ===================================================================== */
+.Lmode_order:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    /* invalid spawn args */
+    xorl %edi, %edi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    cmpq $-22, %rax
+    jne .Lfail
+    leaq gate_worker(%rip), %rdi
+    xorl %esi, %esi
+    movq $-1, %rdx
+    call lang_rt_task_spawn_delayed
+    cmpq $-22, %rax
+    jne .Lfail
+
+    movq $1, %rdi
+    call lang_rt_task_scheduler_init
+    testq %rax, %rax
+    jnz .Lfail
+
+    /* FIFO ordering on a single worker. */
+    movq $0, order_pos(%rip)
+    movq $10, order_args+0(%rip)
+    movq $20, order_args+8(%rip)
+    movq $30, order_args+16(%rip)
+    xorl %r12d, %r12d
+.Lo_spawn:
+    cmpq $3, %r12
+    jae .Lo_spawned
+    leaq order_worker(%rip), %rdi
+    leaq order_args(%rip), %rsi
+    movq %r12, %rax
+    shlq $3, %rax
+    addq %rax, %rsi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    leaq many_handles(%rip), %rcx
+    movq %rax, (%rcx,%r12,8)
+    incq %r12
+    jmp .Lo_spawn
+.Lo_spawned:
+    xorl %r12d, %r12d
+.Lo_join:
+    cmpq $3, %r12
+    jae .Lo_joined
+    leaq many_handles(%rip), %rcx
+    movq (%rcx,%r12,8), %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    incq %r12
+    jmp .Lo_join
+.Lo_joined:
+    cmpq $3, order_pos(%rip)
+    jne .Lfail
+    cmpq $10, order_arr+0(%rip)
+    jne .Lfail
+    cmpq $20, order_arr+8(%rip)
+    jne .Lfail
+    cmpq $30, order_arr+16(%rip)
+    jne .Lfail
+
+    /* Double-join and invalid-handle errors. */
+    leaq many_handles(%rip), %rcx
+    movq (%rcx), %rdi
+    call lang_rt_task_join
+    cmpq $-22, %rax
+    jne .Lfail
+    movq $999, %rdi
+    call lang_rt_task_join
+    cmpq $-22, %rax
+    jne .Lfail
+    movq $999, %rdi
+    call lang_rt_task_cancel
+    cmpq $-22, %rax
+    jne .Lfail
+
+    /* join_timeout -> -ETIMEDOUT, handle stays joinable. */
+    movq $0, gate_ready(%rip)
+    movq $0, gate_flag(%rip)
+    leaq gate_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    leaq gate_ready(%rip), %rdi
+    call wait_nonzero
+    testq %rax, %rax
+    jz .Lfail
+    movq %r12, %rdi
+    movl $20000000, %esi
+    call lang_rt_task_join_timeout
+    cmpq $-110, %rax
+    jne .Lfail
+    movq $1, gate_flag(%rip)
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+
+    /* Cancelled blocked task: task_cancel -> blocked recv returns -ECANCELED. */
+    movl $1, %edi
+    call lang_rt_chan_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, recv_chan(%rip)
+    movq $0, recv_ready(%rip)
+    movq $0, recv_result(%rip)
+    leaq recv_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    leaq recv_ready(%rip), %rdi
+    call wait_nonzero
+    testq %rax, %rax
+    jz .Lfail
+    movl $20000000, %edi
+    call lang_rt_sleep_ns
+    movq %r12, %rdi
+    call lang_rt_task_cancel
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_task_join
+    cmpq $-125, %rax
+    jne .Lfail
+    cmpq $-125, recv_result(%rip)
+    jne .Lfail
+    movq recv_chan(%rip), %rdi
+    call lang_rt_chan_close
+    testq %rax, %rax
+    jnz .Lfail
+    movq recv_chan(%rip), %rdi
+    call lang_rt_chan_destroy
+    testq %rax, %rax
+    jnz .Lfail
+
+    /* Self-join from inside a task -> -EDEADLK, no deadlock. */
+    movq $0, self_handle(%rip)
+    movq $0, self_result(%rip)
+    leaq self_join_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %rax, self_handle(%rip)
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $-35, self_result(%rip)
+    jne .Lfail
+
+    /* Delayed task: not visible before its deadline; elapsed lower bound. */
+    movq $0, delayed_counter(%rip)
+    call lang_rt_monotonic_ns
+    movq %rax, %r13
+    leaq delayed_inc_worker(%rip), %rdi
+    xorl %esi, %esi
+    movl $50000000, %edx       /* 50 ms */
+    call lang_rt_task_spawn_delayed
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movl $5000000, %edi        /* 5 ms */
+    call lang_rt_sleep_ns
+    cmpq $0, delayed_counter(%rip)
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    call lang_rt_monotonic_ns
+    subq %r13, %rax
+    cmpq $40000000, %rax
+    jb .Lfail
+    cmpq $2000000000, %rax
+    ja .Lfail
+    cmpq $1, delayed_counter(%rip)
+    jne .Lfail
+
+    /* Delayed ordering by deadline: 20ms (A) submitted before 5ms (B). */
+    movq $0, order_pos(%rip)
+    movq $77, order_args+0(%rip)
+    movq $88, order_args+8(%rip)
+    leaq order_worker(%rip), %rdi
+    leaq order_args(%rip), %rsi
+    movl $100000000, %edx
+    call lang_rt_task_spawn_delayed
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    leaq order_worker(%rip), %rdi
+    leaq order_args+8(%rip), %rsi
+    movl $20000000, %edx
+    call lang_rt_task_spawn_delayed
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r13
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r13, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $2, order_pos(%rip)
+    jne .Lfail
+    cmpq $88, order_arr+0(%rip)
+    jne .Lfail
+    cmpq $77, order_arr+8(%rip)
+    jne .Lfail
+
+    xorl %edi, %edi
+    call lang_rt_task_scheduler_shutdown
+    testq %rax, %rax
+    jnz .Lfail
+
+    leaq .Lstr_order_ok(%rip), %rdi
+    movl $9, %esi
+    call lang_rt_print_str
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    jmp .Lsuccess
+
+/* ===================================================================== */
+/* Mode t: timer handles                                                 */
+/* ===================================================================== */
+.Lmode_timers:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    movq $2, %rdi
+    call lang_rt_task_scheduler_init
+    testq %rax, %rax
+    jnz .Lfail
+
+    xorl %edi, %edi
+    xorl %esi, %esi
+    call lang_rt_timer_create
+    cmpq $-22, %rax
+    jne .Lfail
+
+    /* Basic 20ms one-shot timer. */
+    movq $0, timer_counter(%rip)
+    leaq timer_cb(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_timer_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    call lang_rt_monotonic_ns
+    movq %rax, %r13
+    movq %r12, %rdi
+    movl $20000000, %esi
+    call lang_rt_timer_arm
+    testq %rax, %rax
+    jnz .Lfail
+    leaq timer_counter(%rip), %rdi
+    movl $1, %esi
+    call wait_ge
+    testq %rax, %rax
+    jz .Lfail
+    call lang_rt_monotonic_ns
+    subq %r13, %rax
+    cmpq $15000000, %rax
+    jb .Lfail
+    cmpq $2000000000, %rax
+    ja .Lfail
+    cmpq $1, timer_counter(%rip)
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_destroy
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    movl $1000000, %esi
+    call lang_rt_timer_arm
+    cmpq $-22, %rax
+    jne .Lfail
+
+    /* Cancel pending; sleep past deadline; callback must not run. */
+    movq $0, timer_counter(%rip)
+    leaq timer_cb(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_timer_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    movl $30000000, %esi
+    call lang_rt_timer_arm
+    testq %rax, %rax
+    jnz .Lfail
+    /* destroy while armed -> -EBUSY */
+    movq %r12, %rdi
+    call lang_rt_timer_destroy
+    cmpq $-16, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_cancel
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_cancel
+    testq %rax, %rax
+    jnz .Lfail
+    movl $40000000, %edi
+    call lang_rt_sleep_ns
+    cmpq $0, timer_counter(%rip)
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    movq $999, %rdi
+    call lang_rt_timer_cancel
+    cmpq $-22, %rax
+    jne .Lfail
+    movq $999, %rdi
+    call lang_rt_timer_arm
+    cmpq $-22, %rax
+    jne .Lfail
+    movq $999, %rdi
+    call lang_rt_timer_destroy
+    cmpq $-22, %rax
+    jne .Lfail
+
+    /* Re-arm replaces deadline: 100ms then 5ms fires quickly. */
+    movq $0, timer_counter(%rip)
+    leaq timer_cb(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_timer_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    movl $100000000, %esi
+    call lang_rt_timer_arm
+    testq %rax, %rax
+    jnz .Lfail
+    call lang_rt_monotonic_ns
+    movq %rax, %r13
+    movq %r12, %rdi
+    movl $5000000, %esi
+    call lang_rt_timer_arm
+    testq %rax, %rax
+    jnz .Lfail
+    leaq timer_counter(%rip), %rdi
+    movl $1, %esi
+    call wait_ge
+    testq %rax, %rax
+    jz .Lfail
+    call lang_rt_monotonic_ns
+    subq %r13, %rax
+    cmpq $80000000, %rax
+    jae .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    movq $0, %rdi
+    movl $1000000, %esi
+    call lang_rt_timer_arm
+    cmpq $-22, %rax
+    jne .Lfail
+
+    xorl %edi, %edi
+    call lang_rt_task_scheduler_shutdown
+    testq %rax, %rax
+    jnz .Lfail
+    leaq .Lstr_timers_ok(%rip), %rdi
+    movl $10, %esi
+    call lang_rt_print_str
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    jmp .Lsuccess
+
+/* ===================================================================== */
+/* Mode s: lazy default pool, shutdown timeout/drain, restart, cleanup   */
+/* ===================================================================== */
+.Lmode_shutdown:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    /* shutdown when never started is a no-op */
+    xorl %edi, %edi
+    call lang_rt_task_scheduler_shutdown
+    testq %rax, %rax
+    jnz .Lfail
+
+    /* Lazy default pool: 4 workers, no explicit init. */
+    movq $0, delayed_counter(%rip)
+    leaq delayed_inc_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    leaq stats_buf(%rip), %rdi
+    movl $96, %esi
+    call lang_rt_task_scheduler_stats
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rax
+    cmpq $4, 0(%rax)           /* default configured */
+    jne .Lfail
+    cmpq $4, 8(%rax)           /* 4 live worker threads */
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $1, delayed_counter(%rip)
+    jne .Lfail
+    xorl %edi, %edi
+    call lang_rt_task_scheduler_shutdown
+    testq %rax, %rax
+    jnz .Lfail
+
+    /* Shutdown timeout with a blocked task; handle remains alive. */
+    movq $1, %rdi
+    call lang_rt_task_scheduler_init
+    testq %rax, %rax
+    jnz .Lfail
+    movq $0, gate_ready(%rip)
+    movq $0, gate_flag(%rip)
+    leaq gate_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    leaq gate_ready(%rip), %rdi
+    call wait_nonzero
+    testq %rax, %rax
+    jz .Lfail
+    movl $20000000, %edi       /* 20 ms timeout */
+    call lang_rt_task_scheduler_shutdown
+    cmpq $-110, %rax
+    jne .Lfail
+    /* pool still alive; task still running */
+    leaq stats_buf(%rip), %rdi
+    movl $96, %esi
+    call lang_rt_task_scheduler_stats
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rax
+    cmpq $1, 8(%rax)
+    jne .Lfail
+    cmpq $1, 24(%rax)          /* active_tasks */
+    jne .Lfail
+    movq $1, gate_flag(%rip)
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    xorl %edi, %edi
+    call lang_rt_task_scheduler_shutdown
+    testq %rax, %rax
+    jnz .Lfail
+
+    /* shutdown from inside a task -> -EDEADLK */
+    movq $0, shutdown_result(%rip)
+    leaq shutdown_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $-35, shutdown_result(%rip)
+    jne .Lfail
+    xorl %edi, %edi
+    call lang_rt_task_scheduler_shutdown
+    testq %rax, %rax
+    jnz .Lfail
+
+    /* Graceful infinite shutdown waits for a delayed task, then cleans up. */
+    movq $1, %rdi
+    call lang_rt_task_scheduler_init
+    testq %rax, %rax
+    jnz .Lfail
+    movq $0, delayed_counter(%rip)
+    leaq delayed_inc_worker(%rip), %rdi
+    xorl %esi, %esi
+    movl $100000000, %edx      /* 100 ms delayed task */
+    call lang_rt_task_spawn_delayed
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    xorl %edi, %edi
+    call lang_rt_task_scheduler_shutdown
+    cmpq $-110, %rax
+    jne .Lfail
+    movq $-1, %rdi             /* wait forever */
+    call lang_rt_task_scheduler_shutdown
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $1, delayed_counter(%rip)
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rdi
+    movl $96, %esi
+    call lang_rt_task_scheduler_stats
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rax
+    cmpq $0, 8(%rax)
+    jne .Lfail
+    cmpq $0, 16(%rax)
+    jne .Lfail
+    cmpq $0, 24(%rax)
+    jne .Lfail
+    cmpq $0, 32(%rax)
+    jne .Lfail
+    cmpq $0, 56(%rax)
+    jne .Lfail
+    cmpq $1, 64(%rax)          /* one task stack created for this run */
+    jne .Lfail
+    cmpq $0, 72(%rax)
+    jne .Lfail
+
+    /* Restart after shutdown works; configured count persists (1). */
+    leaq delayed_inc_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    leaq stats_buf(%rip), %rdi
+    movl $96, %esi
+    call lang_rt_task_scheduler_stats
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rax
+    cmpq $1, 8(%rax)
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    xorl %edi, %edi
+    call lang_rt_task_scheduler_shutdown
+    testq %rax, %rax
+    jnz .Lfail
+
+    leaq .Lstr_shutdown_ok(%rip), %rdi
+    movl $12, %esi
+    call lang_rt_print_str
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    jmp .Lsuccess
+
+.section .bss
+.align 8
+gate_ready:        .zero 8
+gate_flag:         .zero 8
+many_counter:      .zero 8
+many_slots:        .zero 800
+many_handles:      .zero 800
+order_pos:         .zero 8
+order_args:        .zero 24
+order_arr:         .zero 64
+self_handle:       .zero 8
+self_result:       .zero 8
+recv_chan:         .zero 8
+recv_ready:        .zero 8
+recv_result:       .zero 8
+recv_out:          .zero 8
+delayed_counter:   .zero 8
+shutdown_result:   .zero 8
+timer_counter:     .zero 8
+stats_buf:         .zero 96
+
+.section .note.GNU-stack,"",@progbits

@@ -167,7 +167,7 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] `lang check` single-file import resolution/linking (`E0340`/`E0341`, imported modules checked)
 - [x] `defer`/`errdefer` cleanup, labeled loops/labeled `break`/`continue`, `?`/`??` propagation, `From` conversions, and deterministic `drop` in IR, VM, and native backends
 - [x] Deterministic DWARF v4 `.debug_line`/`.debug_info`/`.debug_abbrev`/`.debug_str` and `.eh_frame` across native backends; static PIE output
-- [x] Built-in ELF linker CLI (`lang link`; archives, `--gc-sections`, `--icf`/`--min-size`, static PIE, detailed relocation diagnostics), ABI v4 `librt` concurrency runtime (linked by LLVM backend; refcounted handles, guarded stacks, extended atomics/channels/rwlock/condvar/once, timed waits, cancellation wakeups), direct-vs-LLVM differential + reproducibility suites
+- [x] Built-in ELF linker CLI (`lang link`; archives, `--gc-sections`, `--icf`/`--min-size`, static PIE, detailed relocation diagnostics), ABI v5 `librt` concurrency runtime (linked by LLVM backend; refcounted handles, guarded stacks, extended atomics/channels/rwlock/condvar/once, timed waits, cancellation wakeups, bounded M:N task worker pool with pooled task stacks/TCBs, delayed tasks, timers, graceful shutdown, pthread/TSan protocol harness), direct-vs-LLVM differential + reproducibility suites
 - [x] runtime contract checks (`requires`/`ensures`/`invariant`/`decreases`) with `R0004` across VM/IR/direct/ARM64/fast/LLVM; effects `needs`/`provide` checking (`E0370`)
 - [ ] generics payloads in IR/VM, traits/impls, FFI execution, package git/registry deps, LSP rename/semantic tokens, self-hosting subset (Phase 6)
 

@@ -1,4 +1,4 @@
-; librt_llvm.ll — LLVM IR declaration module for the Lang runtime ABI v4
+; librt_llvm.ll — LLVM IR declaration module for the Lang runtime ABI v5
 ; (x86-64 Linux, System V AMD64).  Declarations only: link generated IR with
 ; the freestanding object built from src/runtime/librt_x64.S.  Keep in sync
 ; with src/runtime/librt.h (tests/runtime/test_librt.py checks the symbol
@@ -7,7 +7,10 @@
 ; Calling convention follows the C ABI in librt.h:
 ;   LangStr { ptr, i64 } is passed/returned by value (rdi/rsi, rdx/rcx;
 ;   return rax/rdx).  bool maps to zero-extended i1 in the low byte.
-;   Trap/fatal calls are noreturn.  ABI v4 provides 8/16/32/64-bit atomics
+;   Trap/fatal calls are noreturn.  ABI v5 runs tasks on a bounded M:N
+;   worker pool with pooled per-task guarded stacks, delayed tasks, timer
+;   handles, scheduler init/shutdown/stats, and preserves all v4 symbols.
+;   ABI v4 provides 8/16/32/64-bit atomics
 ;   with ordering validation, futex wait/wake, clone-backed OS threads
 ;   (guarded stacks), futex mutexes, RwLocks, condvars, once, bounded and
 ;   typed channels with nonblocking try ops, and tasks, plus CLOCK_MONOTONIC
@@ -184,10 +187,21 @@ declare i64 @lang_rt_once_create()
 declare i64 @lang_rt_once_call(i64, ptr, ptr)
 declare i64 @lang_rt_once_destroy(i64)
 
-; Tasks
+; Tasks (ABI v5: bounded M:N worker pool; delayed spawn + scheduler control)
 declare i64 @lang_rt_task_spawn(ptr, ptr)
+declare i64 @lang_rt_task_spawn_delayed(ptr, ptr, i64)
 declare i64 @lang_rt_task_join(i64)
 declare i64 @lang_rt_task_join_timeout(i64, i64)
 declare i64 @lang_rt_task_cancel(i64)
 declare i64 @lang_rt_task_yield()
 declare i64 @lang_rt_task_cancelled()
+declare i64 @lang_rt_task_scheduler_init(i64)
+declare i64 @lang_rt_task_scheduler_shutdown(i64)
+declare i64 @lang_rt_task_scheduler_workers()
+declare i64 @lang_rt_task_scheduler_stats(ptr, i64)
+
+; Timers (ABI v5, dispatched by the task worker pool)
+declare i64 @lang_rt_timer_create(ptr, ptr)
+declare i64 @lang_rt_timer_arm(i64, i64)
+declare i64 @lang_rt_timer_cancel(i64)
+declare i64 @lang_rt_timer_destroy(i64)

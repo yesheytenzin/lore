@@ -1,5 +1,5 @@
 # stress_x64.S — freestanding x86-64 race/stress and stack-guard tests
-# for the ABI v4 librt.  Linked with src/runtime/librt_x64.S via raw `ld`
+# for the ABI v5 librt (ABI v4 modes preserved).  Linked with src/runtime/librt_x64.S via raw `ld`
 # (no libc, no CRT, no C compiler), driven by tests/runtime/test_librt.py.
 #
 # Modes:

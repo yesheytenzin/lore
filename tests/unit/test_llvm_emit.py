@@ -3,7 +3,7 @@
 
 The test builds a small driver from the compiler library sources, emits textual
 LLVM IR for representative Lang programs, then links that IR with the shared
-ABI v4 runtime (`src/runtime/librt_x64.S`) and runs it (and checks assembly
+ABI v5 runtime (`src/runtime/librt_x64.S`) and runs it (and checks assembly
 emission with llc when available). It also verifies with nm/readelf that the
 emitted IR defines no strong `lang_rt_*` symbols, that runtime helpers are
 actually referenced and provided by the shared runtime, and that linking the
@@ -411,7 +411,7 @@ def compile_and_run(ll: Path, name: str, tmp: Path) -> subprocess.CompletedProce
     if not RUNTIME_S.is_file():
         raise AssertionError(f"shared runtime source missing: {RUNTIME_S}")
     exe = tmp / f"{name}.bin"
-    # The emitted IR declares the shared ABI v4 helpers and defines none of
+    # The emitted IR declares the shared ABI v5 helpers and defines none of
     # them, so every executable build links the shared runtime assembly.
     res = run([clang, str(ll), str(RUNTIME_S), "-o", str(exe)])
     if res.returncode != 0:

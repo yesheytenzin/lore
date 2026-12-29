@@ -1,10 +1,27 @@
-# librt — Shared ABI-versioned runtime (ABI v4)
+# librt — Shared ABI-versioned runtime (ABI v5)
 
 `src/runtime/librt.h` + `src/runtime/librt_x64.S` define the shared runtime
 ABI for the direct x86-64 and LLVM backends. `src/runtime/librt_llvm.ll`
 mirrors the header as an LLVM IR declaration module. The runtime is
 freestanding: GNU `as` assembly, raw Linux x86-64 syscalls, no libc, no CRT,
 no C compiler or C codegen path. `librt.o` has no undefined symbols.
+
+ABI v5 adds a bounded M:N task scheduler and concurrency support surface:
+tasks no longer map one dedicated OS thread each. The runtime lazily starts
+a bounded pool of `N` worker OS threads (default 4, max 64, configurable
+with `lang_rt_task_scheduler_init`) and multiplexes `M` task submissions
+over them through a futex-woken FIFO run queue with delayed tasks. Running
+tasks switch onto guarded task stacks acquired from a bounded reuse pool
+(512 KiB usable + 4 KiB `PROT_NONE` guard) and switch back on return; task
+TCBs are pooled/reused too. v5 also adds explicit graceful
+`lang_rt_task_scheduler_shutdown`, `lang_rt_task_scheduler_workers`, a
+fixed-layout `LangRtTaskStats` snapshot
+(`lang_rt_task_scheduler_stats`), one-shot timer handles
+(`lang_rt_timer_create`/`arm`/`cancel`/`destroy`) dispatched by the worker
+pool, and `lang_rt_task_spawn_delayed`. All ABI v4 symbols, signatures, and
+join/cancel semantics are preserved; v5 is a breaking bump because
+`task_spawn` no longer has 1:1 OS-thread implementation behavior (tasks can
+share workers, and the scheduler has an explicit lifecycle).
 
 ABI v4 extends the v3 concurrency surface with monotonic timing
 (`lang_rt_monotonic_ns`, `lang_rt_sleep_ns`), timed blocking primitives
@@ -24,15 +41,24 @@ thread-aware.
 
 ## Versioning and ABI identity
 
-- `LANG_RT_ABI_VERSION` is `4` (`MAJOR` 4, `MINOR` 0) in `librt.h` and
-  `.equ LANG_RT_ABI_VERSION, 4` in `librt_x64.S`; both must stay in sync.
+- `LANG_RT_ABI_VERSION` is `5` (`MAJOR` 5, `MINOR` 0) in `librt.h` and
+  `.equ LANG_RT_ABI_VERSION, 5` in `librt_x64.S`; both must stay in sync.
+  ABI v5 constants include `LANG_RT_TASK_DEFAULT_WORKERS = 4`,
+  `LANG_RT_TASK_MAX_WORKERS = 64`, `LANG_RT_TASK_STACK_BYTES = 524288`,
+  `LANG_RT_TASK_STACK_GUARD_BYTES = 4096`, and
+  `LANG_RT_TASK_STATS_BYTES = 96`; the `LangRtTaskStats` layout is a
+  fixed-offset ABI checked by the runtime and TSan harness tests.
 - `uint64_t lang_rt_abi_version(void)` returns the ABI version in `rax`.
   Linked programs should compare it at startup; the self-test asserts the
   header macro, assembly constant, and runtime return value agree.
 - The runtime header/hash and ABI version are intended to be part of build
   cache keys and object metadata (`spec/runtime.md` §12.4/§12.7).
 - Breaking changes to a symbol signature, struct layout, or observable
-  behavior require bumping `LANG_RT_ABI_VERSION`. v4 is a breaking bump
+  behavior require bumping `LANG_RT_ABI_VERSION`. v5 is a breaking bump
+  relative to v4 because the task implementation moved from one dedicated
+  OS thread per task to a bounded M:N worker pool (observable through
+  concurrency/worker count, stack mapping/PID/TID behavior, and the new
+  explicit scheduler lifecycle/stats/timer APIs). v4 was a breaking bump
   relative to v3 because handle tokens now reserve 12 bits for the slot
   index (4096 slots instead of 1024; generation moves from bit 10 to bit
   12), and blocking waits become cancellation points returning `-ECANCELED`
@@ -44,7 +70,7 @@ thread-aware.
   as SeqCst. v2 was a breaking bump relative to v1 because the former
   `-ENOSYS` concurrency stubs performed real work and the frame stack became
   per-thread. `LANG_RT_STUB_RESULT` remains defined for source compatibility
-  only; no symbol returns it in v2/v3/v4.
+  only; no symbol returns it in v2/v3/v4/v5.
 
 ## Calling convention
 
@@ -60,7 +86,8 @@ Negative `int64_t` results are negated Linux errno values (e.g. `-22` =
 ## Handle tables, generations, and object lifetime
 
 Each concurrency subsystem (threads, tasks, mutexes, channels, RwLocks,
-condvars, once) has a fixed 4096-entry handle table (`LANG_RT_HANDLE_SLOTS`).
+condvars, once, timers) has a fixed 4096-entry handle table
+(`LANG_RT_HANDLE_SLOTS`).
 Each entry is `{object pointer, generation}`. All handle-backed objects
 start with a 64-bit atomic reference count at offset 0; a live table entry
 owns one reference.
@@ -107,7 +134,24 @@ zero-extended `i1` from LLVM); only bit 0 is inspected.
 | `+24` | `line` | `uint32_t` |
 | `+28` | `column` | `uint32_t` |
 
-## Exported symbols (134)
+`LangRtTaskStats` (ABI v5, 96 bytes, all `uint64_t`):
+
+| Offset | Field | Meaning |
+|---|---|---|
+| `+0` | `workers_configured` | configured worker count (default 4) |
+| `+8` | `worker_threads` | live scheduler worker OS threads |
+| `+16` | `queue_depth` | runnable tasks in the FIFO queue |
+| `+24` | `active_tasks` | tasks currently executing on workers |
+| `+32` | `delayed_tasks` | delayed tasks waiting for deadline |
+| `+40` | `tasks_submitted` | tasks accepted since last scheduler start |
+| `+48` | `tasks_completed` | task entries that returned this run |
+| `+56` | `task_stacks_cached` | guarded task stacks in the reuse pool |
+| `+64` | `task_stacks_created` | task stacks mapped this run |
+| `+72` | `task_tcbs_cached` | task TCBs in the reuse pool |
+| `+80` | `timers_armed` | timer handles currently armed |
+| `+88` | `reserved` | always zero |
+
+## Exported symbols (143)
 
 ### Identity / process control
 `lang_rt_abi_version`, `lang_rt_exit` (raw `exit_group(2)` syscall,
@@ -500,41 +544,128 @@ Semantics:
 - Return codes: 0 on success, negative errno (`-EAGAIN`, `-EPIPE`,
   `-ENODATA`, `-EINVAL`, `-EFAULT`, `-ENOMEM`, `-ETIMEDOUT`, `-ECANCELED`).
 
-### Tasks
-`lang_rt_task_spawn`, `lang_rt_task_join`, `lang_rt_task_join_timeout`,
-`lang_rt_task_cancel`, `lang_rt_task_yield`, `lang_rt_task_cancelled`.
+### Tasks (ABI v5 bounded M:N worker pool)
+`lang_rt_task_spawn`, `lang_rt_task_spawn_delayed`, `lang_rt_task_join`,
+`lang_rt_task_join_timeout`, `lang_rt_task_cancel`, `lang_rt_task_yield`,
+`lang_rt_task_cancelled`, `lang_rt_task_scheduler_init`,
+`lang_rt_task_scheduler_shutdown`, `lang_rt_task_scheduler_workers`,
+`lang_rt_task_scheduler_stats`.
 
-- ABI v2+ tasks are implemented as one OS thread per task using the same
-  clone/futex machinery and a separate 4096-slot handle table (with guarded
-  stacks and generation-tagged handles).
-- `task_spawn(entry, arg)` returns an opaque handle `>= 0` or negative
-  errno.
+- ABI v5 replaces the v4 1:1 task-per-OS-thread model with a bounded M:N
+  scheduler: a lazy-started pool of `N` worker OS threads (default 4,
+  1..64) executes `M` submitted tasks. Workers park on a futex wake word;
+  runnable tasks enter a FIFO queue under a scheduler spinlock. `N` can be
+  configured before first use with `task_scheduler_init(worker_count)` (0
+  selects the default; out-of-range values return `-EINVAL`; calling while
+  running or shutting down returns `-EBUSY`); without init the first
+  `task_spawn`/`task_spawn_delayed`/`timer_arm` starts the default pool.
+- `task_spawn(entry, arg)` allocates/reuses a 128-byte task TCB (handle
+  table is the same 4096-slot, generation-tagged task table as v4), inserts
+  the handle, ensures the worker pool is running, and appends the TCB to the
+  FIFO run queue before waking a worker. It returns an opaque handle `>= 0`,
+  or `-EINVAL` for a NULL entry, `-ENOMEM`, `-EAGAIN` (table full), or
+  `-EBUSY` during shutdown drain. The execution reference and handle-table
+  reference are separate, so a task that runs/completes before spawn returns
+  is safe and deferred free still waits for join.
+- `task_spawn_delayed(entry, arg, delay_ns)` is the same but the task enters
+  a deadline-sorted delayed list and becomes runnable after `delay_ns`
+  monotonic nanoseconds (`delay_ns < 0` returns `-EINVAL`). Handles are
+  immediately valid for join/cancel; shutdown drain counts delayed tasks as
+  pending. Timer/delayed deadlines are serviced by the same bounded worker
+  pool: if all workers are blocked inside user tasks, expiry waits until a
+  worker is free (no dedicated timer thread or kernel hrtimer).
+- Each executing task switches the worker `%rsp` onto a guarded task stack
+  acquired from a bounded stack pool (`THREAD_STACK_TOTAL = 4 KiB
+  PROT_NONE guard + 512 KiB usable`, reuse cached up to 64 stacks; excess
+  stacks are unmapped) and restores the worker stack after the entry returns.
+  Task entry call frames/backtraces therefore use the worker's TLS TCB frame
+  stack, which is reset to zero before each task. Task TCBs are also pooled
+  (cache up to 256). Workers have their own guarded 512 KiB stacks.
 - `task_cancel(handle)` looks up the task (acquiring a temporary reference)
   and sets the task's cooperative cancellation flag (`xchg`), then returns
   after releasing the reference. Returns 0, or `-EINVAL` for a bad/stale
-  handle. It does not forcibly terminate the thread; a task observes
+  handle. It does not forcibly terminate the task; a task observes
   cancellation by polling `task_cancelled()`, and any task blocked in a
   mutex/RwLock/condvar/channel/once wait or join wakes within the 10 ms
-  cancellation poll interval and returns `-ECANCELED`.
+  cancellation poll interval and returns `-ECANCELED`. While a worker runs a
+  task, cancellation polls and blocking waits observe that task's flag;
+  `thread_cancelled()` has the same task-aware behavior inside a task and
+  the worker/main TLS cancel flag otherwise.
 - `task_cancelled()` returns 1 if the current task/thread has a cancellation
-  request, else 0 (main thread returns 0). `thread_cancelled()` has the same
-  per-thread behavior; both poll the TCB_CANCEL word in the current TLS TCB.
-- `task_join(handle)` waits for exit, unlinks the handle, drops references,
-  and returns 0, or `-ECANCELED` (`-125`) if cancellation was requested and
-  observed when the entry function returned, or `-EINVAL` for an
-  invalid/stale/already-joined handle. A joining task/thread that is itself
-  cancelled while blocked in the join returns `-ECANCELED` and leaves the
-  target handle live/joinable.
+  request, else 0 (main thread returns 0).
+- `task_join(handle)` waits for task completion through `TCB_STATE` futex,
+  unlinks the handle, drops the table/join references, and returns 0, or
+  `-ECANCELED` (`-125`) if cancellation was requested and observed when the
+  entry function returned, or `-EINVAL` for an invalid/stale/already-joined
+  handle, or `-EDEADLK` for a task joining itself. There is no TID wait for
+  pooled tasks (their worker stack is already restored and task stack
+  released before completion is published); `TCB_RUN_REF` keeps the TCB
+  alive until the worker finishes its completion path.
   `task_join_timeout(handle, timeout_ns)` additionally returns `-ETIMEDOUT`
   when the target has not finished within the monotonic timeout, leaving the
-  target handle live/joinable.
+  target handle live/joinable. A joining task/thread that is itself
+  cancelled while blocked returns `-ECANCELED` and leaves the target live.
 - Cancel racing join is memory-safe: both lookups take references; join
-  only unlinks after exit and the TCB/stack are unmapped on the last release.
-  `task_cancel` returns 0 if it acquired a reference before unlink (even if
-  the task already exited and join later returns 0/`-ECANCELED`), or
-  `-EINVAL` if join unlinked first. Duplicate concurrent joins have one
-  winner and losers return `-EINVAL`.
+  only unlinks after execution completion and the TCB is recycled/freed on
+  the last release. `task_cancel` returns 0 if it acquired a reference before
+  unlink (even if the task already exited and join later returns
+  0/`-ECANCELED`), or `-EINVAL` if join unlinked first. Duplicate concurrent
+  joins have one winner and losers return `-EINVAL`.
 - `task_yield()` is `sched_yield(2)`; returns 0.
+- `task_scheduler_workers()` returns the configured worker count (default 4
+  if never configured). `task_scheduler_stats(out, size)` fills the
+  96-byte `LangRtTaskStats` snapshot under the scheduler/pool locks; NULL or
+  `size < 96` returns `-EINVAL`. Stats remain readable after shutdown (showing
+  zero live workers/cached stacks/cached TCBs); task submit/complete counts
+  and `task_stacks_created` reset on the next scheduler start, while
+  `timers_armed` tracks live armed timer handles across restarts.
+- `task_scheduler_shutdown(timeout_ns)` first marks the scheduler stopping
+  (new spawns/timer arms return `-EBUSY`), waits for queued + delayed +
+  active tasks to reach zero (timeout convention as above; `<0` waits
+  forever), sets the shutdown flag, wakes all workers with the futex, joins
+  each worker TCB until kernel TID clear, unmaps worker stacks+TCBs, drains
+  the task-stack and task-TCB pools, and resets queue/active state. Returns
+  0, `-ETIMEDOUT` (stopping flag cleared; pool keeps running and tasks
+  remain joinable/cancellable), `-EDEADLK` when called from a scheduler
+  worker/task, `-EBUSY` if another shutdown is in progress, or 0
+  idempotently when not started. Finished unjoined task handles, live tasks
+  in handle tables, and armed timer handles are not destroyed by shutdown;
+  armed timers remain armed and fire after the next start.
+- Because tasks are whole-run entry functions without stackful suspension,
+  a bounded pool requires enough workers for the maximum number of tasks
+  that block simultaneously (e.g. a task that blocks joining another task
+  that is queued/running behind it can deadlock when `N` is too small). The
+  queue is FIFO, not work-stealing; there are no per-worker deques or
+  user-space task stacks for suspension.
+
+### Timers (ABI v5, worker-pool dispatched)
+`lang_rt_timer_create`, `lang_rt_timer_arm`, `lang_rt_timer_cancel`,
+`lang_rt_timer_destroy`.
+
+- `timer_create(callback, arg)` allocates a 48-byte reference-counted timer
+  object and inserts it into the timer handle table (4096 slots with
+  generations). A NULL callback returns `-EINVAL`; allocation/table failure
+  returns `-ENOMEM`/`-EAGAIN`.
+- `timer_arm(handle, delay_ns)` arms (or re-arms) a relative one-shot
+  monotonic deadline `now + delay_ns` (`delay_ns < 0` -> `-EINVAL`), lazily
+  starting the task worker pool if needed. Re-arming an already armed timer
+  replaces its deadline. Returns 0, `-EINVAL` for a bad/stale/destroyed
+  handle, `-EBUSY` while the callback is running or the scheduler is
+  shutting down.
+- Idle workers scan the armed timer list, wait on the scheduler wake futex
+  with a relative timeout to the nearest timer/delayed-task deadline, claim
+  a due timer (state armed -> running, extra reference, `timers_armed`
+  decremented), and run `callback(arg)` on the worker stack without holding
+  the scheduler spinlock. The callback may call scheduler/task/timer APIs
+  (except destroying/arming/cancelling itself while running). Callbacks are
+  not cancellation points and execute on a worker (so a blocking callback
+  occupies one worker).
+- `timer_cancel(handle)` disarms a pending armed timer, or is idempotent on
+  an idle timer; returns `-EBUSY` while the callback is running (running
+  callbacks cannot be forcibly stopped), `-EINVAL` for bad/stale handles.
+- `timer_destroy(handle)` destroys an idle timer, unlinks its handle
+  (validation + generation), and releases its references; returns `-EBUSY`
+  while armed or running, `-EINVAL` for bad/stale/duplicate handles.
 
 ## Building and linking
 
@@ -557,14 +688,16 @@ python3 tests/runtime/test_librt.py
 The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
 
 1. assembles `librt_x64.S`, `tests/runtime/selftest_x64.S`,
-   `tests/runtime/stress_x64.S`, and `tests/runtime/v4_x64.S` with
-   `--fatal-warnings`, and links each test object statically with `librt.o`
-   via `ld`;
+   `tests/runtime/stress_x64.S`, `tests/runtime/v4_x64.S`, and
+   `tests/runtime/v5_x64.S` with `--fatal-warnings`, and links each test
+   object statically with `librt.o` via `ld`;
 2. checks the linked binaries are `ET_EXEC` x86-64 with no `PT_INTERP` /
    `PT_DYNAMIC`;
-3. checks `librt.o` exports exactly the 134 functions declared in `librt.h`
+3. checks `librt.o` exports exactly the 143 functions declared in `librt.h`
    and has zero undefined symbols;
-4. checks header/assembly/runtime ABI version agreement (v4) and validates
+4. checks header/assembly/runtime ABI version agreement (v5), deterministic
+   ABI v5 constants/declarations (`LANG_RT_TASK_*`, `LangRtTaskStats`
+   offsets/constants, new function prototypes), and validates
    `librt_llvm.ll` declarations against the header (and with `llvm-as` when
    available);
 5. runs 28 modes of the freestanding `selftest` binary, checking exact
@@ -613,8 +746,8 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
      `---p` guard region immediately below a >=512 KiB `rw-p` stack region
      while the thread is alive and confirms the full mapping is gone after
      join.
-7. runs three ABI v4 modes of the freestanding `v4_x64.S` binary (33 total
-   modes):
+7. runs three ABI v4 compatibility modes of the freestanding `v4_x64.S`
+   binary:
    - `t`: `monotonic_ns`, `sleep_ns` duration, `chan_recv_timeout`/
      `chan_send_timeout` on empty/full channels (`-ETIMEDOUT`, elapsed
      monotonic bounds, zero timeout, closed errors), `mutex_lock_timeout`,
@@ -630,39 +763,95 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    - `h`: 1500 simultaneous mutex handles (proving the 4096-slot handle
      table exceeds the old 1024 capacity), lock/unlock spot checks, and
      stale-handle rejection after destruction.
+8. runs four ABI v5 modes of the freestanding `v5_x64.S` binary (37 total
+   modes):
+   - `m`: deterministic ABI v5 stats layout/offsets, init argument
+     validation (`-1`/`65` -> `-EINVAL`, double init -> `-EBUSY`), two
+     concurrent gate tasks proving both configured workers run, 100 tasks ×
+     10 atomic increments on 2 workers, distinct worker TIDs limited to
+     <= 2, task stack pool created <= 2 / cached == 2 (reuse), TCB pool
+     reuse, stats submitted/completed == 102, and shutdown cleanup to zero
+     worker threads/cached stacks/TCBs;
+   - `o`: single-worker FIFO task ordering, double/invalid join and cancel
+     errors, `task_join_timeout` (`-ETIMEDOUT`, handle remains joinable),
+     blocked-task cancel (`-ECANCELED`), task self-join (`-EDEADLK`),
+     delayed task deadline lower bound, and deadline-sorted delayed task
+     ordering;
+   - `t`: timer create/arm/rearm/cancel/destroy semantics, elapsed bounds,
+     cancel suppresses callback, destroy-while-armed `-EBUSY`,
+     duplicate/invalid handles `-EINVAL`, re-arm replaces a 100 ms deadline
+     with 5 ms;
+   - `s`: lazy default 4-worker pool, shutdown timeout with a blocked task
+     (`-ETIMEDOUT`, pool still alive/joinable), shutdown from a task
+     (`-EDEADLK`), graceful infinite shutdown waiting for a delayed task,
+     stack/TCB pool drain, stats cleanup, and restart with configured worker
+     count persisted.
 
 The concurrency/stress/timed modes compile and run as freestanding static ELF
 binaries on this Linux x86-64 host.
 
-## Known limitations (ABI v4)
+### TSan/pthread concurrency validation (best-effort)
+
+`src/runtime/librt_x64.S` is freestanding raw-syscall assembly and is not
+TSan-instrumented (and its `%fs` TLS bootstrap cannot be combined with glibc
+pthreads in one process). `tests/runtime/test_tsan.py` therefore builds
+`tests/runtime/tsan_protocol_harness.c` with `-fsanitize=thread -pthread`
+and runs a pthread/condvar model of the same ABI v5 scheduler protocol plus
+`_Static_assert` checks of the C-visible header invariants (ABI version,
+constants, `LangStr`/`LangRtFrame`/`LangRtTaskStats` sizes and offsets). It
+stresses bounded M:N task execution, FIFO ordering, gate concurrency,
+join/timeout/cancel/self-join/shutdown rules, duplicate concurrent joins
+(one winner), cancel-vs-join races, timer arm/re-arm/cancel/destroy, delayed
+tasks, stack-pool reuse bounds, and clean shutdown across repeated
+iterations under TSan. `scripts/gate.sh` wires it into the gate after
+`tests/runtime/test_librt.py`. The test probes the toolchain/TSan runtime
+first and skips cleanly with a note if the compiler lacks libtsan or the
+sandbox/ASLR prevents TSan startup; CI Ubuntu runners with `build-essential`
+supply the TSan runtime.
+
+## Known limitations (ABI v5)
 
 - x86-64 Linux only; no ARM64 implementation/parity yet. Freestanding only
   (no libc-linked dynamic profile or CRT/entry glue).
-- Tasks/threads are 1:1 OS threads with no work-stealing M:N scheduler, no
-  detached/daemon threads, no thread-local destructors, and a fixed
-  4096-slot handle table per subsystem (no dynamic growth). Thread stacks
-  have a 4 KiB `PROT_NONE` guard page plus 512 KiB usable stack; there is no
-  alternate signal stack or graceful stack-overflow recovery/diagnostic
-  (overflow faults as a normal SIGSEGV).
+- Tasks use a bounded FIFO worker pool (1..64 workers), not a work-stealing
+  scheduler: there are no per-worker deques, no stackful task suspension or
+  migration of a blocked task, and tasks block OS workers while waiting.
+  A bounded pool can deadlock if more tasks block simultaneously (e.g.
+  nested task joins/channel waits) than the configured worker count.
+  Threads (`lang_rt_thread_spawn`) remain 1:1 clone-backed OS threads with
+  no detached/daemon mode or thread-local destructors; timer/delayed
+  deadlines are serviced by worker polling/timed futex waits, not kernel
+  hrtimers or a dedicated timer thread, and can be delayed by busy/blocked
+  workers. Handle tables are fixed 4096 slots per subsystem (no dynamic
+  growth).
+- Task and worker stacks have a 4 KiB `PROT_NONE` guard plus 512 KiB usable;
+  task stacks are pooled up to 64 (and TCBs up to 256) before excess is
+  unmapped/freed. There is no alternate signal stack or graceful
+  stack-overflow recovery/diagnostic (overflow faults as SIGSEGV).
 - Handles use a 31-bit per-slot generation counter, so ABA aliasing cannot
   occur until generation wrap after 2^31 creations in one slot. Concurrent
   duplicate join/destroy is memory-safe (one winner, losers `-EINVAL`), and
   deferred free may delay final unmap/struct free past the winning call
-  while another thread still holds an operation reference.
+  while another thread/task still holds a run/operation reference.
+  Shutdown drains worker stacks/TCBs and reuse pools but does not destroy
+  finished unjoined task handles or armed timers; armed timers fire after
+  the next scheduler start.
 - Cancellation is cooperative and flag-based (no signals, forced thread
   termination, or cancellation masks): blocked mutex/RwLock/condvar/channel/
   once waits and joins observe a request by polling in 10 ms `futex_wait`
   slices, so wakeup latency is bounded by that poll interval (not an
   immediate cross-futex wake) and operations that complete without blocking
   can still succeed after a cancellation request. `sleep_ns`, raw futex
-  waits, `once` init bodies, and user code are not cancellation points.
-  There are no timer objects, scope cancellation trees, or continuation
-  tasks.
+  waits, `once` init bodies, timer callbacks, and user code are not
+  cancellation points. There are no scope cancellation trees or
+  continuation tasks; timer callbacks cannot be cancelled while running.
 - Atomics cover 8/16/32/64-bit integer widths and fetch_and/or/xor, but
   there is no weak CAS and no lock-backed fallback for non-lock-free types;
   ordering enforcement is runtime validation of the operation/ordering
   pair plus x86-64 TSO hardware mapping, without formal memory-model litmus
-  tests or TSan instrumentation. Objects must be naturally aligned for
+  tests or TSan instrumentation of the assembly runtime. The pthread/TSan
+  harness validates ABI header invariants and a protocol model; it cannot
+  instrument `librt_x64.S` itself. Objects must be naturally aligned for
   guaranteed atomicity.
 - Mutexes/RwLocks/condvars have no poisoning, owner tracking, recursion
   detection, or self-deadlock diagnostics. RwLock writer preference is
@@ -681,17 +870,22 @@ binaries on this Linux x86-64 host.
 - Allocator remains a bump/first-fit design with a global spinlock (no
   per-thread arenas; free list is never coalesced) and is not TSan-instrumented
   (freestanding asm build).
-- Frame stacks are thread-local via `%fs` (max 256 frames each) but there
-  is no unwinding/DWARF integration and no per-thread trap exit isolation
-  (traps abort the process via `exit_group`).
+- Frame stacks are thread-local via `%fs` (max 256 frames each; worker TCB
+  frame stacks are reset per task) but there is no unwinding/DWARF
+  integration and no per-thread trap exit isolation (traps abort the process
+  via `exit_group`).
 
 ## Remaining runtime work (follow-up checklist items)
 
-- M:N work-stealing task scheduler, per-task stacks/suspension points,
-  structured scopes, timer objects/deadline scheduling, and signal-based
-  immediate cancellation wakeups (instead of poll slices).
+- Work-stealing scheduler (per-worker deques), stackful task suspension so
+  tasks can suspend on channels/timers/mutexes without blocking workers,
+  structured scopes, and signal-based immediate cancellation wakeups
+  (instead of poll slices). Timer/deadline handling is currently worker
+  poll-driven, not hrtimer/dedicated-timer-thread based.
 - Weak CAS, non-lock-free fallbacks, ARM64 implementation and memory-model
-  litmus tests, TSan/CI concurrency suite.
+  litmus tests, and either TSan-instrumented C implementations of the
+  concurrency primitives or a validated sanitizer integration path for the
+  assembly runtime.
 - RwLock strict fairness/deadlock diagnostics, poisoning and owner tracking;
   dynamic handle-table growth if workloads need more than 4096 live handles
   per subsystem.

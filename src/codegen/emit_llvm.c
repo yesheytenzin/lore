@@ -576,7 +576,7 @@ static void emit_named_global_cstr(FILE *out, const char *name,
 }
 
 static void emit_runtime(FILE *out) {
-  /* The Lang runtime is the shared ABI v4 implementation in
+  /* The Lang runtime is the shared ABI v5 implementation in
    * src/runtime/librt_x64.S (declared in src/runtime/librt.h and
    * src/runtime/librt_llvm.ll).  Emit declarations only: defining any
    * lang_rt_* symbol here would duplicate the shared runtime's strong
@@ -585,7 +585,7 @@ static void emit_runtime(FILE *out) {
    * LLVM-only helpers are private and live under the __lang_llvm_* prefix so
    * they can never collide with shared-runtime symbols. */
   fputs(
-      "; Shared runtime ABI v4 (src/runtime/librt_x64.S): declarations only.\n"
+      "; Shared runtime ABI v5 (src/runtime/librt_x64.S): declarations only.\n"
       "declare void @lang_rt_trap(ptr, ptr) noreturn\n"
       "declare void @lang_rt_fatal(ptr) noreturn\n"
       "declare void @lang_rt_assert(i1 zeroext)\n"

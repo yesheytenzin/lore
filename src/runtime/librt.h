@@ -1,4 +1,4 @@
-/* librt.h — Lang shared runtime ABI (ABI version 4, x86-64 Linux).
+/* librt.h — Lang shared runtime ABI (ABI version 5, x86-64 Linux).
  *
  * This header is the single source of truth for the versioned runtime ABI
  * shared by the direct x86-64 backend and the LLVM backend.  The freestanding
@@ -20,7 +20,14 @@
  *   - A trap writes one line "lang: runtime error [R####]: msg\n" to stderr
  *     (plus active frame lines, if any), then exits with status 101.
  *   - lang_rt_fatal writes "lang: runtime error: msg\n" and exits 1.
- *   - ABI v4 implements the concurrency and timing surface: 8/16/32/64-bit
+ *   - ABI v5 makes tasks run on a bounded M:N worker pool (N worker OS
+ *     threads, configurable via task_scheduler_init, default 4, max 64)
+ *     with a futex-woken FIFO run queue, delayed tasks, per-task pooled
+ *     guarded stacks, pooled task TCBs, explicit graceful scheduler
+ *     shutdown, timer handles, and scheduler statistics.  Task handles,
+ *     join/cancel semantics, and all v4 symbols are preserved; the
+ *     task_spawn implementation change is why v5 is a breaking bump.
+ *     v4 implements the concurrency and timing surface: 8/16/32/64-bit
  *     atomics with explicit ordering validation, raw futex wait/wake,
  *     clone(2)-backed OS threads, futex mutexes, RwLocks, condvars, once,
  *     bounded and typed channels with nonblocking try ops, and structured
@@ -56,12 +63,19 @@
 extern "C" {
 #endif
 
-#define LANG_RT_ABI_VERSION 4u
-#define LANG_RT_ABI_VERSION_MAJOR 4u
+#define LANG_RT_ABI_VERSION 5u
+#define LANG_RT_ABI_VERSION_MAJOR 5u
 #define LANG_RT_ABI_VERSION_MINOR 0u
 
 /* Maximum live handles per concurrency subsystem (slot index bits = 12). */
 #define LANG_RT_HANDLE_SLOTS 4096u
+
+/* ABI v5 bounded task scheduler defaults/limits and stats layout size. */
+#define LANG_RT_TASK_DEFAULT_WORKERS 4u
+#define LANG_RT_TASK_MAX_WORKERS 64u
+#define LANG_RT_TASK_STACK_BYTES 524288u
+#define LANG_RT_TASK_STACK_GUARD_BYTES 4096u
+#define LANG_RT_TASK_STATS_BYTES 96u
 
 #define LANG_RT_TRAP_EXIT_CODE 101
 #define LANG_RT_FATAL_EXIT_CODE 1
@@ -122,6 +136,36 @@ typedef struct LangRtFrame {
   uint32_t line;
   uint32_t column;
 } LangRtFrame;
+
+/* Task scheduler statistics snapshot (ABI v5, 96 bytes, all u64 fields;
+ * offsets are part of the ABI and checked by the runtime/TSan tests).
+ *   workers_configured  +0   configured worker count (default 4 if unset)
+ *   worker_threads      +8   live scheduler worker OS threads
+ *   queue_depth         +16  runnable tasks waiting in the FIFO queue
+ *   active_tasks        +24  tasks currently executing on workers
+ *   delayed_tasks       +32  delayed tasks waiting for their deadline
+ *   tasks_submitted     +40  tasks accepted since the last scheduler start
+ *   tasks_completed     +48  task entry functions that have returned
+ *   task_stacks_cached  +56  guarded task stacks currently in the pool
+ *   task_stacks_created +64  task stacks mmap'd since the last start
+ *   task_tcbs_cached    +72  task TCBs currently in the reuse pool
+ *   timers_armed        +80  timer handles currently armed (pending)
+ *   reserved            +88  must be zero
+ */
+typedef struct LangRtTaskStats {
+  uint64_t workers_configured;
+  uint64_t worker_threads;
+  uint64_t queue_depth;
+  uint64_t active_tasks;
+  uint64_t delayed_tasks;
+  uint64_t tasks_submitted;
+  uint64_t tasks_completed;
+  uint64_t task_stacks_cached;
+  uint64_t task_stacks_created;
+  uint64_t task_tcbs_cached;
+  uint64_t timers_armed;
+  uint64_t reserved;
+} LangRtTaskStats;
 
 /* ---------------------------------------------------------------------- */
 /* ABI identity and process control                                       */
@@ -488,11 +532,29 @@ int64_t lang_rt_once_call(int64_t once, void (*init)(void *), void *arg);
 int64_t lang_rt_once_destroy(int64_t once);
 
 /* ---------------------------------------------------------------------- */
-/* Tasks (OS thread per task + cooperative cancellation)                  */
+/* Tasks (ABI v5: bounded M:N worker pool + cooperative cancellation)     */
 /* ---------------------------------------------------------------------- */
+
+/* ABI v5 scheduler model: tasks are submitted to an N-worker OS-thread
+ * pool (N = 4 by default, 1..64 via task_scheduler_init) and multiplexed
+ * over those workers (M tasks on N workers).  Runnable tasks enter a
+ * futex-woken FIFO queue; workers park on the queue futex when idle.
+ * Each executing task runs on a guarded stack acquired from a bounded
+ * reuse pool (512 KiB usable + 4 KiB PROT_NONE guard) and restores the
+ * worker stack on return; task TCBs are also pooled/reused.  Tasks are
+ * whole-run entry functions (no stackful suspension), so blocking inside
+ * more tasks than there are workers can deadlock, just as with a bounded
+ * blocking thread pool; size the pool for the number of concurrently
+ * blocked tasks.  Delayed tasks and timer callbacks are driven by the
+ * same worker pool. */
 
 /* Returns a task handle (>=0) or negative errno. */
 int64_t lang_rt_task_spawn(void (*entry)(void *), void *arg);
+/* Delayed spawn: like task_spawn but the task becomes runnable after
+ * delay_ns (>=0) monotonic nanoseconds.  Returns a task handle usable
+ * immediately with join/cancel; delay_ns < 0 returns -EINVAL. */
+int64_t lang_rt_task_spawn_delayed(void (*entry)(void *), void *arg,
+                                   int64_t delay_ns);
 /* join returns 0, or -ECANCELED if cancellation was requested and observed
  * when the task's entry returned, or -EINVAL on invalid/stale handle.
  * Double join is safe (one winner, others -EINVAL); cancel racing join is
@@ -511,6 +573,60 @@ int64_t lang_rt_task_cancel(int64_t handle);
 int64_t lang_rt_task_yield(void);
 /* Polls the current task's cancellation flag: 1 if requested else 0. */
 int64_t lang_rt_task_cancelled(void);
+
+/* ---- Task scheduler control/lifecycle (ABI v5) ----------------------- */
+
+/* Initialize the worker pool with exactly worker_count OS worker threads
+ * (0 selects LANG_RT_TASK_DEFAULT_WORKERS; valid range 1..64).  Returns 0,
+ * -EINVAL for an out-of-range count, -EBUSY if the scheduler is already
+ * running or shutting down, or -ENOMEM on worker creation failure.
+ * Calling task_spawn/timer_arm without init lazily starts the default
+ * pool. */
+int64_t lang_rt_task_scheduler_init(int64_t worker_count);
+
+/* Gracefully shut down the worker pool: stop accepting new tasks/timer
+ * arms (-EBUSY during drain), wait until queued, delayed, and running
+ * tasks finish (bounded by timeout_ns; <0 waits forever, 0 succeeds only
+ * if already idle), then stop and join all worker threads, unmap their
+ * stacks/TCBs, and drain the task-stack/task-TCB reuse pools.  Returns 0,
+ * -ETIMEDOUT (pool left running and joinable/cancellable if tasks did not
+ * finish in time), -EDEADLK if called from a scheduler worker/task,
+ * -EBUSY if another shutdown is in progress.  Finished unjoined task
+ * handles and armed timer handles remain live; armed timers fire after
+ * the next start.  Idempotent (returns 0) when not started. */
+int64_t lang_rt_task_scheduler_shutdown(int64_t timeout_ns);
+
+/* Returns the configured worker count (default when never configured). */
+int64_t lang_rt_task_scheduler_workers(void);
+
+/* Fill a LangRtTaskStats snapshot.  Requires size >=
+ * LANG_RT_TASK_STATS_BYTES; returns 0 or -EINVAL on NULL/short buffer.
+ * Safe to call while running or stopped. */
+int64_t lang_rt_task_scheduler_stats(LangRtTaskStats *out, uint64_t size);
+
+/* ---- Timer handles (ABI v5, dispatched by the worker pool) ----------- */
+
+/* create returns a timer handle >=0 or negative errno (-EINVAL for a NULL
+ * callback, -ENOMEM/-EAGAIN on allocation/table failure).  The callback
+ * runs once per arm on a scheduler worker (never while holding an internal
+ * scheduler lock); timer callbacks execute on worker stacks, are not
+ * cancellation points, and may submit tasks or arm other timers. */
+int64_t lang_rt_timer_create(void (*callback)(void *), void *arg);
+
+/* Arm/re-arm a relative monotonic one-shot timer for delay_ns >= 0
+ * nanoseconds; re-arming an armed timer replaces its deadline.  Returns 0,
+ * -EINVAL for bad/stale/destroyed handles or negative delay, -EBUSY while
+ * the callback is running, or -EBUSY if the scheduler is shutting down. */
+int64_t lang_rt_timer_arm(int64_t timer, int64_t delay_ns);
+
+/* Disarm a pending timer (idempotent for an idle timer).  Returns 0,
+ * -EINVAL for bad/stale handles, or -EBUSY if the callback is currently
+ * running (running callbacks cannot be forcibly stopped). */
+int64_t lang_rt_timer_cancel(int64_t timer);
+
+/* Destroy an idle timer and unlink its handle.  Returns 0, -EBUSY while
+ * armed or running, or -EINVAL for bad/stale/duplicate handles. */
+int64_t lang_rt_timer_destroy(int64_t timer);
 
 #ifdef __cplusplus
 }

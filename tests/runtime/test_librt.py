@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-test for the shared ABI-versioned librt (task #13, ABI v4).
+"""Self-test for the shared ABI-versioned librt (task #13, ABI v5).
 
 Assembles src/runtime/librt_x64.S plus tests/runtime/selftest_x64.S,
 tests/runtime/stress_x64.S, and tests/runtime/v4_x64.S with GNU `as` and
@@ -8,9 +8,11 @@ the test programs in many modes and checks stdout/stderr/exit status, traps,
 ABI version, the exported symbol table, 8/16/32/64-bit atomics and ordering
 validation, futex wait/wake, concurrent thread/mutex/channel/task behavior,
 nonblocking and typed channels, RwLock/condvar/once primitives, handle-table
-race stress, thread stack guard-page layout/unmapping, ABI v4 monotonic
-timing/sleep, timed *_timeout waits, cancellation waking blocked waits, and
-4096-slot handle-table capacity.
+race stress, thread stack guard-page layout/unmapping, ABI v4 compatibility monotonic
+timing/sleep, timed *_timeout waits, cancellation waking blocked waits, 4096-slot
+handle-table capacity, and ABI v5 bounded M:N task scheduling, pooled
+task stacks/TCBs, delayed tasks, timer handles, scheduler stats/ABI
+layout, graceful shutdown, and restart.
 
 Usage:
     python3 tests/runtime/test_librt.py
@@ -33,6 +35,7 @@ LLVM_SRC = RUNTIME / "librt_llvm.ll"
 SELFTEST = ROOT / "tests" / "runtime" / "selftest_x64.S"
 STRESS = ROOT / "tests" / "runtime" / "stress_x64.S"
 V4TEST = ROOT / "tests" / "runtime" / "v4_x64.S"
+V5TEST = ROOT / "tests" / "runtime" / "v5_x64.S"
 
 ET_EXEC = 2
 EM_X86_64 = 62
@@ -109,6 +112,44 @@ def main():
         fail("LANG_RT_ABI_VERSION .equ not found in librt_x64.S")
     if int(m_asm.group(1)) != hdr_version:
         fail(f"ABI version drift: header={hdr_version}, asm={m_asm.group(1)}")
+    if hdr_version != 5:
+        fail(f"expected ABI version 5, got {hdr_version}")
+    # Deterministic ABI v5 header/assembly constants and new declarations.
+    abi_consts = [
+        r"#define\s+LANG_RT_ABI_VERSION_MAJOR\s+5u\b",
+        r"#define\s+LANG_RT_ABI_VERSION_MINOR\s+0u\b",
+        r"#define\s+LANG_RT_TASK_DEFAULT_WORKERS\s+4u\b",
+        r"#define\s+LANG_RT_TASK_MAX_WORKERS\s+64u\b",
+        r"#define\s+LANG_RT_TASK_STATS_BYTES\s+96u\b",
+        r"#define\s+LANG_RT_TASK_STACK_BYTES\s+524288u\b",
+        r"#define\s+LANG_RT_TASK_STACK_GUARD_BYTES\s+4096u\b",
+    ]
+    for pat in abi_consts:
+        if not re.search(pat, header_text):
+            fail(f"missing deterministic ABI v5 constant: {pat}")
+    asm_consts = [
+        r"\.equ\s+TASK_DEFAULT_WORKERS,\s*4\b",
+        r"\.equ\s+TASK_MAX_WORKERS,\s*64\b",
+        r"\.equ\s+TASK_STATS_BYTES,\s*96\b",
+    ]
+    for pat in asm_consts:
+        if not re.search(pat, asm_text):
+            fail(f"missing deterministic ABI v5 asm constant: {pat}")
+    v5_decls = [
+        "int64_t lang_rt_task_spawn_delayed(void (*entry)(void *), void *arg, int64_t delay_ns);",
+        "int64_t lang_rt_task_scheduler_init(int64_t worker_count);",
+        "int64_t lang_rt_task_scheduler_shutdown(int64_t timeout_ns);",
+        "int64_t lang_rt_task_scheduler_workers(void);",
+        "int64_t lang_rt_task_scheduler_stats(LangRtTaskStats *out, uint64_t size);",
+        "int64_t lang_rt_timer_create(void (*callback)(void *), void *arg);",
+        "int64_t lang_rt_timer_arm(int64_t timer, int64_t delay_ns);",
+        "int64_t lang_rt_timer_cancel(int64_t timer);",
+        "int64_t lang_rt_timer_destroy(int64_t timer);",
+    ]
+    compact_header = re.sub(r"\s+", " ", header_text)
+    for decl in v5_decls:
+        if decl not in compact_header:
+            fail(f"missing deterministic ABI v5 declaration: {decl}")
 
     header_syms = set(re.findall(r"\b(lang_rt_[A-Za-z0-9_]+)\s*\(", header_text))
 
@@ -118,12 +159,15 @@ def main():
         test_obj = tmp / "selftest.o"
         stress_obj = tmp / "stress.o"
         v4_obj = tmp / "v4.o"
+        v5_obj = tmp / "v5.o"
         exe = tmp / "selftest"
         stress_exe = tmp / "stress"
         v4_exe = tmp / "v4"
+        v5_exe = tmp / "v5"
 
         for src, obj in ((ASM_SRC, rt_obj), (SELFTEST, test_obj),
-                         (STRESS, stress_obj), (V4TEST, v4_obj)):
+                         (STRESS, stress_obj), (V4TEST, v4_obj),
+                         (V5TEST, v5_obj)):
             res = subprocess.run(
                 [as_bin, "--64", "--fatal-warnings", "-o", str(obj), str(src)],
                 capture_output=True, text=True)
@@ -132,7 +176,8 @@ def main():
 
         for obj, out_exe, label in ((test_obj, exe, "selftest"),
                                     (stress_obj, stress_exe, "stress"),
-                                    (v4_obj, v4_exe, "v4")):
+                                    (v4_obj, v4_exe, "v4"),
+                                    (v5_obj, v5_exe, "v5")):
             res = subprocess.run(
                 [ld_bin, "--build-id=none", "-z", "noexecstack",
                  "-o", str(out_exe), str(obj), str(rt_obj)],
@@ -301,7 +346,26 @@ def main():
             if res.stderr:
                 fail(f"v4 mode {mode!r}: stderr={res.stderr!r}")
 
-        total_modes = len(cases) + 1 + len(v4_cases)
+        # ABI v5 bounded M:N scheduler, pooling, timers, shutdown modes.
+        v5_cases = [
+            ("m", b"many-ok\n"),
+            ("o", b"order-ok\n"),
+            ("t", b"timers-ok\n"),
+            ("s", b"shutdown-ok\n"),
+        ]
+        for mode, want_out in v5_cases:
+            res = subprocess.run([str(v5_exe), mode], capture_output=True,
+                                 timeout=30)
+            if res.returncode != 0:
+                fail(f"v5 mode {mode!r}: exit {res.returncode}\n"
+                     f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+            if res.stdout != want_out:
+                fail(f"v5 mode {mode!r}: stdout={res.stdout!r}, "
+                     f"want {want_out!r}")
+            if res.stderr:
+                fail(f"v5 mode {mode!r}: unexpected stderr={res.stderr!r}")
+
+        total_modes = len(cases) + 1 + len(v4_cases) + len(v5_cases)
 
         print(f"test_librt: OK — {total_modes} modes, ABI v{hdr_version}, "
               f"{len(exported)} exported symbols")

@@ -1,4 +1,4 @@
-# librt_x64.S — Lang freestanding runtime ABI v4 for x86-64 Linux.
+# librt_x64.S — Lang freestanding runtime ABI v5 for x86-64 Linux.
 #
 # GNU as (AT&T syntax), no libc, no CRT, no C compiler path.  All OS access
 # is via raw Linux x86-64 syscalls.  ABI contract and struct layouts are
@@ -7,7 +7,7 @@
 # Assemble:  as --64 --fatal-warnings -o librt.o src/runtime/librt_x64.S
 # Link:      ld --build-id=none -o prog prog.o librt.o
 
-.equ LANG_RT_ABI_VERSION, 4
+.equ LANG_RT_ABI_VERSION, 5
 .equ LANG_RT_ENOSYS, 38
 .equ LANG_RT_MAX_FRAMES, 256
 .equ LANG_RT_TRAP_EXIT_CODE, 101
@@ -88,11 +88,37 @@
 .equ TCB_TID, 72            /* u32: child_tid; kernel clears on exit */
 .equ TCB_EXIT_CANCEL, 76    /* u32: cancel flag observed when entry returned */
 .equ TCB_IS_TASK, 80        /* u32 */
+.equ TCB_IS_WORKER, 84      /* u32: 1 for scheduler worker OS threads */
 .equ TCB_FRAME_COUNT, 88    /* u64 */
-.equ TCB_FRAMES, 128        /* 256 * 8 pointer entries */
+.equ TCB_TASK_CUR, 96       /* u64: current task TCB while a worker runs it */
+.equ TCB_NEXT, 104          /* u64: task run-queue link / TCB pool link */
+.equ TCB_DEADLINE, 112      /* u64: delayed-task deadline (monotonic ns) */
+.equ TCB_DELAY_NEXT, 120    /* u64: delayed-task list link */
+.equ TCB_TASK_STRUCT_BYTES, 128
+.equ TCB_FRAMES, 128        /* 256 * 8 pointer entries (thread/worker TCB) */
 .equ TCB_PAGE_BYTES, 4096
 .equ THREAD_STACK_BYTES, 524288
 .equ THREAD_STACK_TOTAL, (THREAD_STACK_BYTES + PAGE_BYTES)
+
+/* ABI v5 bounded M:N task scheduler constants. */
+.equ TASK_DEFAULT_WORKERS, 4
+.equ TASK_MAX_WORKERS, 64
+.equ TASK_STACK_POOL_MAX, 64
+.equ TASK_TCB_POOL_MAX, 256
+.equ TASK_STATS_BYTES, 96
+
+/* Timer object layout (allocated with lang_rt_alloc). */
+.equ TIMER_REF, 0           /* u64 atomic reference count (OBJ_REF) */
+.equ TIMER_STATE, 8         /* u32: 0 idle, 1 armed, 2 running, 3 destroyed */
+.equ TIMER_NEXT, 16         /* u64 armed-list link */
+.equ TIMER_DEADLINE, 24     /* u64 absolute monotonic deadline */
+.equ TIMER_CB, 32           /* u64 callback */
+.equ TIMER_ARG, 40          /* u64 callback arg */
+.equ TIMER_STRUCT_BYTES, 48
+.equ TIMER_IDLE, 0
+.equ TIMER_ARMED, 1
+.equ TIMER_RUNNING, 2
+.equ TIMER_DESTROYED, 3
 
 /* Fixed-size handle tables: ABI v4 has 4096 entries x {ptr, generation}.
  * Handle = (generation << 12) | slot. */
@@ -245,6 +271,65 @@ lang_rt_cond_handles:
     .zero HANDLE_TABLE_BYTES
 lang_rt_once_handles:
     .zero HANDLE_TABLE_BYTES
+lang_rt_timer_handles:
+    .zero HANDLE_TABLE_BYTES
+.align 4
+lang_rt_sched_lock:
+    .zero 4
+lang_rt_sched_wake:
+    .zero 4
+lang_rt_sched_idle:
+    .zero 4
+lang_rt_sched_stack_lock:
+    .zero 4
+lang_rt_sched_tcb_lock:
+    .zero 4
+lang_rt_sched_started:
+    .zero 4
+lang_rt_sched_stopping:
+    .zero 4
+lang_rt_sched_shutdown:
+    .zero 4
+.align 8
+lang_rt_sched_configured:
+    .zero 8
+lang_rt_sched_live_workers:
+    .zero 8
+lang_rt_sched_queue_head:
+    .zero 8
+lang_rt_sched_queue_tail:
+    .zero 8
+lang_rt_sched_queue_depth:
+    .zero 8
+lang_rt_sched_delay_head:
+    .zero 8
+lang_rt_sched_delay_tail:
+    .zero 8
+lang_rt_sched_delay_depth:
+    .zero 8
+lang_rt_sched_active:
+    .zero 8
+lang_rt_sched_tasks_submitted:
+    .zero 8
+lang_rt_sched_tasks_completed:
+    .zero 8
+lang_rt_sched_timer_head:
+    .zero 8
+lang_rt_sched_timer_armed:
+    .zero 8
+lang_rt_sched_stack_head:
+    .zero 8
+lang_rt_sched_stack_cached:
+    .zero 8
+lang_rt_sched_stack_created:
+    .zero 8
+lang_rt_sched_tcb_head:
+    .zero 8
+lang_rt_sched_tcb_cached:
+    .zero 8
+.align 8
+lang_rt_sched_worker_tcbs:
+    .zero 512
 
 /* --------------------------------------------------------------------- */
 /* Code                                                                  */
@@ -895,6 +980,13 @@ lang_rt_memset:
 .Lfree_tcb_obj:
     pushq %rbx
     movq %rdi, %rbx
+    cmpl $0, TCB_IS_TASK(%rbx)
+    je .Lfto_thread
+    movq %rbx, %rdi
+    call .Ltask_tcb_pool_release
+    popq %rbx
+    ret
+.Lfto_thread:
     movq TCB_STACK_MAP(%rbx), %rdi
     testq %rdi, %rdi
     jz .Lfto_tcb
@@ -1584,6 +1676,14 @@ lang_rt_sleep_ns:
     movq %fs:8, %rax
     testq %rax, %rax
     jz .Lcn_zero
+    /* A worker executing a task observes that task's cancellation flag. */
+    movq TCB_TASK_CUR(%rax), %rcx
+    testq %rcx, %rcx
+    jz .Lcn_self
+    movl TCB_CANCEL(%rcx), %eax
+    addq $8, %rsp
+    ret
+.Lcn_self:
     movl TCB_CANCEL(%rax), %eax
     addq $8, %rsp
     ret
@@ -3902,9 +4002,8 @@ lang_rt_thread_spawn:
 .globl lang_rt_task_spawn
 .type lang_rt_task_spawn, @function
 lang_rt_task_spawn:
-    leaq lang_rt_task_handles(%rip), %rdx
-    movl $1, %ecx
-    jmp .Lspawn_common
+    xorl %edx, %edx
+    jmp .Ltask_spawn_common
 .size lang_rt_task_spawn, .-lang_rt_task_spawn
 
 /* Common spawn helper: rdi=entry, rsi=arg, rdx=handle table, ecx=is_task. */
@@ -4085,6 +4184,11 @@ lang_rt_task_spawn:
     movq %rax, %rbx
     call .Lensure_tls
     movq %fs:8, %rcx
+    movq TCB_TASK_CUR(%rcx), %rax
+    testq %rax, %rax
+    jz .Lj_self_check
+    movq %rax, %rcx
+.Lj_self_check:
     cmpq %rbx, %rcx
     je .Lj_deadlk
     movq 8(%rsp), %rdi
@@ -4285,6 +4389,1406 @@ lang_rt_thread_cancelled:
 lang_rt_task_cancelled:
     jmp .Lcancelled_now
 .size lang_rt_task_cancelled, .-lang_rt_task_cancelled
+
+
+/* ===================================================================== */
+/* ABI v5: bounded M:N task scheduler, task stack/TCB pools, timers      */
+/*                                                                       */
+/* Tasks are queued in a futex-woken FIFO and executed by a bounded pool */
+/* of N worker OS threads (N configured via task_scheduler_init, default */
+/* 4, max 64).  Each running task temporarily switches the worker onto a */
+/* guarded task stack acquired from a bounded stack pool and switches    */
+/* back when the entry returns; stacks and TCBs are reused.  Task        */
+/* handles/join/cancel semantics are those of ABI v4; language-level     */
+/* tasks remain whole-run entry functions (no stackful suspension).     */
+/* ===================================================================== */
+
+/* ---- Task stack pool (guarded 512 KiB stacks, bounded cache) -------- */
+
+/* rdi = usable stack base -> maps back to guard base = rdi - PAGE_BYTES */
+.Ltask_stack_release:
+    pushq %rbx
+    movq %rdi, %rbx
+    leaq lang_rt_sched_stack_lock(%rip), %rdi
+    call .Lspin_lock
+    movq lang_rt_sched_stack_cached(%rip), %rax
+    cmpq $TASK_STACK_POOL_MAX, %rax
+    jae .Ltsr_full
+    movq lang_rt_sched_stack_head(%rip), %rax
+    movq %rax, (%rbx)
+    movq %rbx, lang_rt_sched_stack_head(%rip)
+    incq lang_rt_sched_stack_cached(%rip)
+    leaq lang_rt_sched_stack_lock(%rip), %rdi
+    call .Lspin_unlock
+    popq %rbx
+    ret
+.Ltsr_full:
+    leaq lang_rt_sched_stack_lock(%rip), %rdi
+    call .Lspin_unlock
+    leaq -PAGE_BYTES(%rbx), %rdi
+    movl $THREAD_STACK_TOTAL, %esi
+    call .Lmunmap
+    popq %rbx
+    ret
+
+/* Returns rax = usable stack base (guard base + PAGE_BYTES) or -errno. */
+.Ltask_stack_acquire:
+    pushq %rbx
+    pushq %r12
+    subq $8, %rsp
+    leaq lang_rt_sched_stack_lock(%rip), %rdi
+    call .Lspin_lock
+    movq lang_rt_sched_stack_head(%rip), %rbx
+    testq %rbx, %rbx
+    jz .Ltsa_empty
+    movq (%rbx), %rax
+    movq %rax, lang_rt_sched_stack_head(%rip)
+    decq lang_rt_sched_stack_cached(%rip)
+    leaq lang_rt_sched_stack_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %rbx, %rax
+    jmp .Ltsa_done
+.Ltsa_empty:
+    leaq lang_rt_sched_stack_lock(%rip), %rdi
+    call .Lspin_unlock
+    movl $THREAD_STACK_TOTAL, %edi
+    call .Lmmap_zero
+    cmpq $-4095, %rax
+    jae .Ltsa_done
+    movq %rax, %rbx
+    movq %rax, %rdi
+    movl $PAGE_BYTES, %esi
+    movl $PROT_NONE, %edx
+    movl $SYS_MPROTECT, %eax
+    syscall
+    cmpq $-4095, %rax
+    jae .Ltsa_mprot_fail
+    lock incq lang_rt_sched_stack_created(%rip)
+    leaq PAGE_BYTES(%rbx), %rax
+    jmp .Ltsa_done
+.Ltsa_mprot_fail:
+    movq %rax, %r12
+    movq %rbx, %rdi
+    movl $THREAD_STACK_TOTAL, %esi
+    call .Lmunmap
+    movq %r12, %rax
+.Ltsa_done:
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+
+/* Unmap every cached task stack (caller ensures no task is running). */
+.Ltask_stack_pool_drain:
+    pushq %rbx
+    pushq %r12
+    subq $8, %rsp
+    leaq lang_rt_sched_stack_lock(%rip), %rdi
+    call .Lspin_lock
+    movq lang_rt_sched_stack_head(%rip), %rbx
+    movq $0, lang_rt_sched_stack_head(%rip)
+    movq $0, lang_rt_sched_stack_cached(%rip)
+    leaq lang_rt_sched_stack_lock(%rip), %rdi
+    call .Lspin_unlock
+.Ltspd_loop:
+    testq %rbx, %rbx
+    jz .Ltspd_done
+    movq (%rbx), %r12
+    leaq -PAGE_BYTES(%rbx), %rdi
+    movl $THREAD_STACK_TOTAL, %esi
+    call .Lmunmap
+    movq %r12, %rbx
+    jmp .Ltspd_loop
+.Ltspd_done:
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+
+/* ---- Task TCB pool (bounded cache of 128-byte TCBs) ------------------ */
+
+.Ltask_tcb_pool_release:
+    cmpl $0, lang_rt_sched_started(%rip)
+    je .Lttpr_free_direct
+    pushq %rbx
+    movq %rdi, %rbx
+    leaq lang_rt_sched_tcb_lock(%rip), %rdi
+    call .Lspin_lock
+    /* Re-check after locking: shutdown sets started=0 before draining. */
+    cmpl $0, lang_rt_sched_started(%rip)
+    je .Lttpr_full
+    movq lang_rt_sched_tcb_cached(%rip), %rax
+    cmpq $TASK_TCB_POOL_MAX, %rax
+    jae .Lttpr_full
+    movq lang_rt_sched_tcb_head(%rip), %rax
+    movq %rax, TCB_NEXT(%rbx)
+    movq %rbx, lang_rt_sched_tcb_head(%rip)
+    incq lang_rt_sched_tcb_cached(%rip)
+    leaq lang_rt_sched_tcb_lock(%rip), %rdi
+    call .Lspin_unlock
+    popq %rbx
+    ret
+.Lttpr_full:
+    leaq lang_rt_sched_tcb_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %rbx, %rdi
+    popq %rbx
+    jmp lang_rt_free
+.Lttpr_free_direct:
+    jmp lang_rt_free
+
+.Ltask_tcb_acquire:
+    pushq %rbx
+    leaq lang_rt_sched_tcb_lock(%rip), %rdi
+    call .Lspin_lock
+    movq lang_rt_sched_tcb_head(%rip), %rbx
+    testq %rbx, %rbx
+    jz .Ltta_alloc
+    movq TCB_NEXT(%rbx), %rax
+    movq %rax, lang_rt_sched_tcb_head(%rip)
+    decq lang_rt_sched_tcb_cached(%rip)
+    leaq lang_rt_sched_tcb_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %rbx, %rax
+    popq %rbx
+    ret
+.Ltta_alloc:
+    leaq lang_rt_sched_tcb_lock(%rip), %rdi
+    call .Lspin_unlock
+    movl $TCB_TASK_STRUCT_BYTES, %edi
+    call lang_rt_alloc
+    popq %rbx
+    ret
+
+.Ltask_tcb_pool_drain:
+    pushq %rbx
+    pushq %r12
+    subq $8, %rsp
+    leaq lang_rt_sched_tcb_lock(%rip), %rdi
+    call .Lspin_lock
+    movq lang_rt_sched_tcb_head(%rip), %rbx
+    movq $0, lang_rt_sched_tcb_head(%rip)
+    movq $0, lang_rt_sched_tcb_cached(%rip)
+    leaq lang_rt_sched_tcb_lock(%rip), %rdi
+    call .Lspin_unlock
+.Lttpd_loop:
+    testq %rbx, %rbx
+    jz .Lttpd_done
+    movq TCB_NEXT(%rbx), %r12
+    movq %rbx, %rdi
+    call lang_rt_free
+    movq %r12, %rbx
+    jmp .Lttpd_loop
+.Lttpd_done:
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+
+/* ---- Worker creation and loop --------------------------------------- */
+
+/* Called with scheduler lock held. rdi = worker index.
+ * Returns rax = 0 on success or negative errno. */
+.Lworker_create:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12           /* index */
+    movl $TCB_PAGE_BYTES, %edi
+    call .Lmmap_zero
+    cmpq $-4095, %rax
+    jae .Lwc_done
+    movq %rax, %r13           /* tcb */
+    movl $THREAD_STACK_TOTAL, %edi
+    call .Lmmap_zero
+    cmpq $-4095, %rax
+    jae .Lwc_stack_fail
+    movq %rax, %r14           /* stack map */
+    movq %rax, %rdi
+    movl $PAGE_BYTES, %esi
+    movl $PROT_NONE, %edx
+    movl $SYS_MPROTECT, %eax
+    syscall
+    cmpq $-4095, %rax
+    jae .Lwc_mprot_fail
+    movl $SYS_GETTID, %eax
+    syscall
+    movq $1, OBJ_REF(%r13)
+    movq %r13, TCB_SELF(%r13)
+    movq $0, TCB_ENTRY(%r13)
+    movq $0, TCB_ARG(%r13)
+    movq %r14, TCB_STACK_MAP(%r13)
+    movq $THREAD_STACK_TOTAL, TCB_STACK_MAP_SIZE(%r13)
+    leaq PAGE_BYTES(%r14), %rax
+    movq %rax, TCB_STACK_BASE(%r13)
+    movq $THREAD_STACK_BYTES, TCB_STACK_SIZE(%r13)
+    movl $0, TCB_STATE(%r13)
+    movl $0, TCB_CANCEL(%r13)
+    movl $0, TCB_TID(%r13)
+    movl $0, TCB_EXIT_CANCEL(%r13)
+    movl $0, TCB_IS_TASK(%r13)
+    movl $1, TCB_IS_WORKER(%r13)
+    movq $0, TCB_FRAME_COUNT(%r13)
+    movq $0, TCB_TASK_CUR(%r13)
+    movq $0, TCB_NEXT(%r13)
+    movq $0, TCB_DEADLINE(%r13)
+    movq $0, TCB_DELAY_NEXT(%r13)
+    leaq THREAD_STACK_TOTAL(%r14), %r15
+    andq $-16, %r15
+    subq $8, %r15
+    movq %r13, (%r15)
+    call .Lensure_tls
+    movl $CLONE_FLAGS, %edi
+    movq %r15, %rsi
+    xorl %edx, %edx
+    leaq TCB_TID(%r13), %r10
+    movq %r13, %r8
+    movl $SYS_CLONE, %eax
+    syscall
+    testq %rax, %rax
+    js .Lwc_clone_fail
+    jz .Lworker_child
+    leaq lang_rt_sched_worker_tcbs(%rip), %rax
+    movq %r13, (%rax,%r12,8)
+    incq lang_rt_sched_live_workers(%rip)
+    xorl %eax, %eax
+    jmp .Lwc_done
+.Lwc_clone_fail:
+    movq %rax, %r15
+    movq %r14, %rdi
+    movl $THREAD_STACK_TOTAL, %esi
+    call .Lmunmap
+    jmp .Lwc_free_tcb
+.Lwc_mprot_fail:
+    movq %rax, %r15
+    movq %r14, %rdi
+    movl $THREAD_STACK_TOTAL, %esi
+    call .Lmunmap
+    jmp .Lwc_free_tcb
+.Lwc_stack_fail:
+    movq %rax, %r15
+.Lwc_free_tcb:
+    movq %r13, %rdi
+    movl $TCB_PAGE_BYTES, %esi
+    call .Lmunmap
+    movq %r15, %rax
+    jmp .Lwc_done
+.Lwc_stack_fail_done:
+    movq %rax, %r15
+    jmp .Lwc_free_tcb
+.Lwc_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* Worker kernel entry (clone child): tcb pointer is at 0(%rsp). */
+.Lworker_child:
+    popq %rbx
+    movl $SYS_GETTID, %eax
+    syscall
+    movl %eax, TCB_TID(%rbx)
+    movq %rbx, %rdi
+    call .Lworker_loop
+    movl $1, %eax
+    xchgl %eax, TCB_STATE(%rbx)
+    leaq TCB_STATE(%rbx), %rdi
+    movl $FUTEX_WAKE, %esi
+    movl $0x7fffffff, %edx
+    xorl %r10d, %r10d
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    movl $SYS_FUTEX, %eax
+    syscall
+    xorl %edi, %edi
+    movl $SYS_EXIT, %eax
+    syscall
+    ud2
+
+/* Worker body: rdi = worker tcb. Never returns while scheduler runs. */
+.Lworker_loop:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+.Lwl_retry:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    cmpl $0, lang_rt_sched_shutdown(%rip)
+    jne .Lwl_exit_locked
+    /* Run-queue pop (FIFO). */
+    movq lang_rt_sched_queue_head(%rip), %rbx
+    testq %rbx, %rbx
+    jz .Lwl_check_delay
+    movq TCB_NEXT(%rbx), %rax
+    movq %rax, lang_rt_sched_queue_head(%rip)
+    testq %rax, %rax
+    jnz .Lwl_qpoped
+    movq $0, lang_rt_sched_queue_tail(%rip)
+.Lwl_qpoped:
+    decq lang_rt_sched_queue_depth(%rip)
+    incq lang_rt_sched_active(%rip)
+    movq $0, TCB_NEXT(%rbx)
+    jmp .Lwl_run_task
+.Lwl_check_delay:
+    movq lang_rt_sched_delay_head(%rip), %rax
+    testq %rax, %rax
+    jz .Lwl_check_timers
+    call .Lmonotonic_ns
+    movq %rax, %r13
+    movq lang_rt_sched_delay_head(%rip), %rbx
+    testq %rbx, %rbx
+    jz .Lwl_check_timers
+    movq TCB_DEADLINE(%rbx), %rax
+    cmpq %rax, %r13
+    jb .Lwl_check_timers
+    movq TCB_DELAY_NEXT(%rbx), %rax
+    movq %rax, lang_rt_sched_delay_head(%rip)
+    testq %rax, %rax
+    jnz .Lwl_dpoped
+    movq $0, lang_rt_sched_delay_tail(%rip)
+.Lwl_dpoped:
+    decq lang_rt_sched_delay_depth(%rip)
+    movq $0, TCB_DELAY_NEXT(%rbx)
+    incq lang_rt_sched_active(%rip)
+    jmp .Lwl_run_task
+.Lwl_run_task:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %r12, %rdi
+    movq %rbx, %rsi
+    call .Lworker_run_task
+    /* Account completion and publish TCB_STATE under the scheduler lock so
+     * a join that observes completion also observes active_tasks already
+     * decremented (shutdown(0) immediately after join is race-free). */
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    decq lang_rt_sched_active(%rip)
+    incq lang_rt_sched_tasks_completed(%rip)
+    movl $1, %eax
+    xchgl %eax, TCB_STATE(%rbx)
+    leaq TCB_STATE(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+    xorl %r14d, %r14d
+    movq lang_rt_sched_queue_depth(%rip), %rax
+    orq lang_rt_sched_delay_depth(%rip), %rax
+    orq lang_rt_sched_active(%rip), %rax
+    testq %rax, %rax
+    jnz .Lwl_complete_unlock
+    incl lang_rt_sched_idle(%rip)
+    movl $1, %r14d
+.Lwl_complete_unlock:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    testl %r14d, %r14d
+    jz .Lwl_release_run_ref
+    leaq lang_rt_sched_idle(%rip), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+.Lwl_release_run_ref:
+    movq %rbx, %rdi
+    leaq .Lfree_tcb_obj(%rip), %rsi
+    call .Lobj_release
+    jmp .Lwl_retry
+.Lwl_check_timers:
+    movq lang_rt_sched_timer_head(%rip), %rax
+    testq %rax, %rax
+    jnz .Lwl_timers_exist
+    movq lang_rt_sched_delay_head(%rip), %rax
+    testq %rax, %rax
+    jz .Lwl_wait_none
+    call .Lmonotonic_ns
+    movq %rax, %r13
+    movq lang_rt_sched_delay_head(%rip), %rax
+    movq TCB_DEADLINE(%rax), %r15
+    cmpq %r13, %r15
+    jbe .Lwl_wait_retry_now
+    subq %r13, %r15
+    jmp .Lwl_wait_common
+.Lwl_timers_exist:
+    call .Lmonotonic_ns
+    movq %rax, %r13
+    movq lang_rt_sched_timer_head(%rip), %rbx
+    xorl %r14d, %r14d          /* best due timer */
+    movabsq $WAIT_DEADLINE_INFINITE, %r15
+.Lwl_timer_scan:
+    testq %rbx, %rbx
+    jz .Lwl_timer_scan_done
+    movq TIMER_DEADLINE(%rbx), %rax
+    cmpq %r15, %rax
+    jae .Lwl_timer_next
+    movq %rax, %r15
+    cmpq %rax, %r13
+    jb .Lwl_timer_next
+    movq %rbx, %r14
+.Lwl_timer_next:
+    movq TIMER_NEXT(%rbx), %rbx
+    jmp .Lwl_timer_scan
+.Lwl_timer_scan_done:
+    testq %r14, %r14
+    jz .Lwl_have_deadline
+    movq %r14, %rbx
+    movq %rbx, %rdi
+    call .Ltimers_unlink_locked
+    decq lang_rt_sched_timer_armed(%rip)
+    movl $TIMER_RUNNING, TIMER_STATE(%rbx)
+    lock incq TIMER_REF(%rbx)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %rbx, %rdi
+    call .Lworker_run_timer
+    jmp .Lwl_retry
+.Lwl_have_deadline:
+    /* r15 = min timer deadline; include delay head deadline. */
+    movq lang_rt_sched_delay_head(%rip), %rax
+    testq %rax, %rax
+    jz .Lwl_min_delay_done
+    movq TCB_DEADLINE(%rax), %rcx
+    cmpq %r15, %rcx
+    jae .Lwl_min_delay_done
+    movq %rcx, %r15
+.Lwl_min_delay_done:
+    movabsq $WAIT_DEADLINE_INFINITE, %rax
+    cmpq %rax, %r15
+    je .Lwl_wait_timeout_inf
+    cmpq %r13, %r15
+    jbe .Lwl_wait_retry_now
+    movq %r15, %r15
+    subq %r13, %r15
+    jmp .Lwl_wait_common
+.Lwl_wait_retry_now:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    jmp .Lwl_retry
+.Lwl_wait_timeout_inf:
+    movq $-1, %r15
+.Lwl_wait_common:
+    movl lang_rt_sched_wake(%rip), %r14d
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    leaq lang_rt_sched_wake(%rip), %rdi
+    movl %r14d, %esi
+    movq %r15, %rdx
+    call lang_rt_futex_wait
+    jmp .Lwl_retry
+.Lwl_wait_none:
+    movl lang_rt_sched_wake(%rip), %r14d
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    leaq lang_rt_sched_wake(%rip), %rdi
+    movl %r14d, %esi
+    movq $-1, %rdx
+    call lang_rt_futex_wait
+    jmp .Lwl_retry
+.Lwl_exit_locked:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* Run one timer callback; rdi = timer with an extra operation reference. */
+.Lworker_run_timer:
+    pushq %rbx
+    movq %rdi, %rbx
+    movq TIMER_ARG(%rbx), %rdi
+    call *TIMER_CB(%rbx)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    movl $TIMER_IDLE, TIMER_STATE(%rbx)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %rbx, %rdi
+    leaq .Lfree_timer_obj(%rip), %rsi
+    call .Lobj_release
+    popq %rbx
+    ret
+
+/* Execute one task TCB on a pooled task stack.  rdi=worker, rsi=task.
+ * Completion publishes TCB_STATE/TCB_EXIT_CANCEL and drops the run ref. */
+.Lworker_run_task:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq %rsi, %r13
+    call .Ltask_stack_acquire
+    testq %rax, %rax
+    js .Lwrt_no_stack
+    movq %rax, %r14
+    jmp .Lwrt_have_stack
+.Lwrt_no_stack:
+    xorl %r14d, %r14d
+.Lwrt_have_stack:
+    movq %r13, TCB_TASK_CUR(%r12)
+    movq $0, TCB_FRAME_COUNT(%r12)
+    movq %rsp, %r15
+    testq %r14, %r14
+    jz .Lwrt_same_stack
+    leaq THREAD_STACK_BYTES(%r14), %rax
+    andq $-16, %rax
+    movq %rax, %rsp
+    movq TCB_ARG(%r13), %rdi
+    call *TCB_ENTRY(%r13)
+    movq %r15, %rsp
+    jmp .Lwrt_after_entry
+.Lwrt_same_stack:
+    movq TCB_ARG(%r13), %rdi
+    call *TCB_ENTRY(%r13)
+.Lwrt_after_entry:
+    movq $0, TCB_TASK_CUR(%r12)
+    movq $0, TCB_FRAME_COUNT(%r12)
+    testq %r14, %r14
+    jz .Lwrt_no_release
+    movq %r14, %rdi
+    call .Ltask_stack_release
+.Lwrt_no_release:
+    movl TCB_CANCEL(%r13), %eax
+    movl %eax, TCB_EXIT_CANCEL(%r13)
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* Unlink timer (rdi) from armed list; scheduler lock held. Clobbers rax/rcx/rdx. */
+.Ltimers_unlink_locked:
+    leaq lang_rt_sched_timer_head(%rip), %rax
+    movq (%rax), %rcx
+    testq %rcx, %rcx
+    jz .Ltul_done
+.Ltul_scan:
+    cmpq %rdi, %rcx
+    je .Ltul_head
+    movq TIMER_NEXT(%rcx), %rdx
+    testq %rdx, %rdx
+    jz .Ltul_done
+    cmpq %rdi, %rdx
+    je .Ltul_prev
+    movq %rdx, %rcx
+    jmp .Ltul_scan
+.Ltul_prev:
+    movq TIMER_NEXT(%rdi), %rax
+    movq %rax, TIMER_NEXT(%rcx)
+    movq $0, TIMER_NEXT(%rdi)
+    ret
+.Ltul_head:
+    movq TIMER_NEXT(%rdi), %rdx
+    leaq lang_rt_sched_timer_head(%rip), %rax
+    movq %rdx, (%rax)
+    movq $0, TIMER_NEXT(%rdi)
+.Ltul_done:
+    ret
+
+/* Ensure the worker pool is running. Scheduler lock must be held.
+ * Returns rax = 0 or negative errno. */
+.Lsched_ensure_locked:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    cmpl $0, lang_rt_sched_stopping(%rip)
+    jne .Lsel_busy
+    cmpl $0, lang_rt_sched_started(%rip)
+    jne .Lsel_ok
+    movq lang_rt_sched_configured(%rip), %r12
+    testq %r12, %r12
+    jnz .Lsel_have_count
+    movq $TASK_DEFAULT_WORKERS, %r12
+    movq %r12, lang_rt_sched_configured(%rip)
+.Lsel_have_count:
+    /* Fresh run counters. Timer list/armed count persists across restarts. */
+    movq $0, lang_rt_sched_queue_head(%rip)
+    movq $0, lang_rt_sched_queue_tail(%rip)
+    movq $0, lang_rt_sched_queue_depth(%rip)
+    movq $0, lang_rt_sched_delay_head(%rip)
+    movq $0, lang_rt_sched_delay_tail(%rip)
+    movq $0, lang_rt_sched_delay_depth(%rip)
+    movq $0, lang_rt_sched_active(%rip)
+    movq $0, lang_rt_sched_tasks_submitted(%rip)
+    movq $0, lang_rt_sched_tasks_completed(%rip)
+    movq $0, lang_rt_sched_stack_created(%rip)
+    movq $0, lang_rt_sched_stack_cached(%rip)
+    movq $0, lang_rt_sched_tcb_cached(%rip)
+    movl $1, lang_rt_sched_started(%rip)
+    movq $0, lang_rt_sched_live_workers(%rip)
+    xorl %r13d, %r13d
+.Lsel_loop:
+    cmpq %r12, %r13
+    jae .Lsel_ok
+    movq %r13, %rdi
+    call .Lworker_create
+    testq %rax, %rax
+    js .Lsel_create_fail
+    incq %r13
+    jmp .Lsel_loop
+.Lsel_create_fail:
+    movq %rax, %r14
+    movq lang_rt_sched_live_workers(%rip), %rax
+    testq %rax, %rax
+    jnz .Lsel_ok
+    movl $0, lang_rt_sched_started(%rip)
+    movq %r14, %rax
+    jmp .Lsel_ret
+.Lsel_ok:
+    xorl %eax, %eax
+    jmp .Lsel_ret
+.Lsel_busy:
+    movq $-ERR_EBUSY, %rax
+.Lsel_ret:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* Stop and reap one worker TCB, then unmap its stack and TCB page. */
+.Lworker_stop_join:
+    pushq %rbx
+    movq %rdi, %rbx
+.Lwsj_state:
+    movl TCB_STATE(%rbx), %eax
+    testl %eax, %eax
+    jnz .Lwsj_state_done
+    leaq TCB_STATE(%rbx), %rdi
+    xorl %esi, %esi
+    movabsq $WAIT_DEADLINE_INFINITE, %rdx
+    xorl %ecx, %ecx
+    call .Lwait_deadline
+    jmp .Lwsj_state
+.Lwsj_state_done:
+    movl TCB_TID(%rbx), %eax
+    testl %eax, %eax
+    jz .Lwsj_free
+    leaq TCB_TID(%rbx), %rdi
+    movl %eax, %esi
+    movabsq $WAIT_DEADLINE_INFINITE, %rdx
+    xorl %ecx, %ecx
+    call .Lwait_deadline
+    jmp .Lwsj_state_done
+.Lwsj_free:
+    movq TCB_STACK_MAP(%rbx), %rdi
+    testq %rdi, %rdi
+    jz .Lwsj_tcb
+    movq TCB_STACK_MAP_SIZE(%rbx), %rsi
+    call .Lmunmap
+.Lwsj_tcb:
+    movq %rbx, %rdi
+    movl $TCB_PAGE_BYTES, %esi
+    call .Lmunmap
+    popq %rbx
+    ret
+
+/* ---- Task submission ------------------------------------------------ */
+
+/* rdi=entry, rsi=arg, rdx=delay_ns (>=0). */
+.Ltask_spawn_common:
+    testq %rdi, %rdi
+    jz .Ltsc_einval_early
+    testq %rdx, %rdx
+    js .Ltsc_einval_early
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movq %rdx, %r14
+    call .Ltask_tcb_acquire
+    testq %rax, %rax
+    jz .Ltsc_nomem
+    movq %rax, %r15
+    movq $1, OBJ_REF(%r15)
+    movq %r12, TCB_ENTRY(%r15)
+    movq %r13, TCB_ARG(%r15)
+    movq $0, TCB_STACK_BASE(%r15)
+    movq $0, TCB_STACK_SIZE(%r15)
+    movq $0, TCB_STACK_MAP(%r15)
+    movq $0, TCB_STACK_MAP_SIZE(%r15)
+    movl $0, TCB_STATE(%r15)
+    movl $0, TCB_CANCEL(%r15)
+    movl $0, TCB_TID(%r15)
+    movl $0, TCB_EXIT_CANCEL(%r15)
+    movl $1, TCB_IS_TASK(%r15)
+    movl $0, TCB_IS_WORKER(%r15)
+    movq $0, TCB_FRAME_COUNT(%r15)
+    movq $0, TCB_TASK_CUR(%r15)
+    movq $0, TCB_NEXT(%r15)
+    movq $0, TCB_DEADLINE(%r15)
+    movq $0, TCB_DELAY_NEXT(%r15)
+    testq %r14, %r14
+    jz .Ltsc_no_deadline
+    call .Lmonotonic_ns
+    testq %rax, %rax
+    js .Ltsc_time_err
+    addq %r14, %rax
+    jno .Ltsc_store_deadline
+    movabsq $WAIT_DEADLINE_INFINITE, %rax
+.Ltsc_store_deadline:
+    movq %rax, TCB_DEADLINE(%r15)
+.Ltsc_no_deadline:
+    leaq lang_rt_task_handles(%rip), %rdi
+    movq %r15, %rsi
+    call .Lhandle_insert
+    cmpq $-1, %rax
+    je .Ltsc_full
+    movq %rax, %rbx
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    call .Lsched_ensure_locked
+    testq %rax, %rax
+    js .Ltsc_sched_fail
+    lock incq OBJ_REF(%r15)
+    testq %r14, %r14
+    jnz .Ltsc_delay_insert
+    movq $0, TCB_NEXT(%r15)
+    movq lang_rt_sched_queue_tail(%rip), %rax
+    testq %rax, %rax
+    jz .Ltsc_queue_empty
+    movq %r15, TCB_NEXT(%rax)
+    movq %r15, lang_rt_sched_queue_tail(%rip)
+    jmp .Ltsc_queue_done
+.Ltsc_queue_empty:
+    movq %r15, lang_rt_sched_queue_head(%rip)
+    movq %r15, lang_rt_sched_queue_tail(%rip)
+.Ltsc_queue_done:
+    incq lang_rt_sched_queue_depth(%rip)
+    jmp .Ltsc_committed
+.Ltsc_delay_insert:
+    movq $0, TCB_DELAY_NEXT(%r15)
+    movq lang_rt_sched_delay_head(%rip), %rcx
+    xorl %edx, %edx
+.Ltsc_delay_loop:
+    testq %rcx, %rcx
+    jz .Ltsc_delay_found
+    movq TCB_DEADLINE(%rcx), %rax
+    cmpq TCB_DEADLINE(%r15), %rax
+    jbe .Ltsc_delay_advance
+    jmp .Ltsc_delay_found
+.Ltsc_delay_advance:
+    movq %rcx, %rdx
+    movq TCB_DELAY_NEXT(%rcx), %rcx
+    jmp .Ltsc_delay_loop
+.Ltsc_delay_found:
+    movq %rcx, TCB_DELAY_NEXT(%r15)
+    testq %rdx, %rdx
+    jz .Ltsc_delay_head
+    movq %r15, TCB_DELAY_NEXT(%rdx)
+    jmp .Ltsc_delay_tail
+.Ltsc_delay_head:
+    movq %r15, lang_rt_sched_delay_head(%rip)
+.Ltsc_delay_tail:
+    testq %rcx, %rcx
+    jnz .Ltsc_delay_count
+    movq %r15, lang_rt_sched_delay_tail(%rip)
+.Ltsc_delay_count:
+    incq lang_rt_sched_delay_depth(%rip)
+.Ltsc_committed:
+    incq lang_rt_sched_tasks_submitted(%rip)
+    incl lang_rt_sched_wake(%rip)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    leaq lang_rt_sched_wake(%rip), %rdi
+    movl $1, %esi
+    testq %r14, %r14
+    jz .Ltsc_wake_call
+    movl $0x7fffffff, %esi
+.Ltsc_wake_call:
+    call lang_rt_futex_wake
+    movq %rbx, %rax
+    jmp .Ltsc_done
+.Ltsc_sched_fail:
+    movq %rax, %r14
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %rbx, %rdi
+    leaq lang_rt_task_handles(%rip), %rsi
+    movq %r15, %rdx
+    call .Lhandle_unlink
+    testq %rax, %rax
+    jnz .Ltsc_sf_ret
+    movq %r15, %rdi
+    leaq .Lfree_tcb_obj(%rip), %rsi
+    call .Lobj_release
+.Ltsc_sf_ret:
+    movq %r14, %rax
+    jmp .Ltsc_done
+.Ltsc_time_err:
+    movq %rax, %r14
+    movq %r15, %rdi
+    leaq .Lfree_tcb_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r14, %rax
+    jmp .Ltsc_done
+.Ltsc_full:
+    movq %r15, %rdi
+    leaq .Lfree_tcb_obj(%rip), %rsi
+    call .Lobj_release
+    movq $-ERR_EAGAIN, %rax
+    jmp .Ltsc_done
+.Ltsc_nomem:
+    movq $-ERR_ENOMEM, %rax
+.Ltsc_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Ltsc_einval_early:
+    movq $-ERR_EINVAL, %rax
+    ret
+
+/* int64_t lang_rt_task_spawn_delayed(void (*entry)(void *), void *arg,
+ *                                   int64_t delay_ns) */
+.globl lang_rt_task_spawn_delayed
+.type lang_rt_task_spawn_delayed, @function
+lang_rt_task_spawn_delayed:
+    jmp .Ltask_spawn_common
+.size lang_rt_task_spawn_delayed, .-lang_rt_task_spawn_delayed
+
+/* ---- Scheduler control / statistics --------------------------------- */
+
+/* int64_t lang_rt_task_scheduler_init(int64_t worker_count) */
+.globl lang_rt_task_scheduler_init
+.type lang_rt_task_scheduler_init, @function
+lang_rt_task_scheduler_init:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %r12
+    testq %r12, %r12
+    js .Ltsi_einval
+    cmpq $TASK_MAX_WORKERS, %r12
+    ja .Ltsi_einval
+    testq %r12, %r12
+    jnz .Ltsi_have
+    movq $TASK_DEFAULT_WORKERS, %r12
+.Ltsi_have:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    cmpl $0, lang_rt_sched_started(%rip)
+    jne .Ltsi_busy
+    cmpl $0, lang_rt_sched_stopping(%rip)
+    jne .Ltsi_busy
+    movq lang_rt_sched_configured(%rip), %r13
+    movq %r12, lang_rt_sched_configured(%rip)
+    call .Lsched_ensure_locked
+    testq %rax, %rax
+    jns .Ltsi_ok
+    movq %r13, lang_rt_sched_configured(%rip)
+    movq %rax, %rbx
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %rbx, %rax
+    jmp .Ltsi_done
+.Ltsi_ok:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    xorl %eax, %eax
+    jmp .Ltsi_done
+.Ltsi_busy:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EBUSY, %rax
+    jmp .Ltsi_done
+.Ltsi_einval:
+    movq $-ERR_EINVAL, %rax
+.Ltsi_done:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_task_scheduler_init, .-lang_rt_task_scheduler_init
+
+/* int64_t lang_rt_task_scheduler_workers(void) */
+.globl lang_rt_task_scheduler_workers
+.type lang_rt_task_scheduler_workers, @function
+lang_rt_task_scheduler_workers:
+    pushq %rbx
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    movq lang_rt_sched_configured(%rip), %rax
+    testq %rax, %rax
+    jnz .Ltsw_have
+    movq $TASK_DEFAULT_WORKERS, %rax
+.Ltsw_have:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    popq %rbx
+    ret
+.size lang_rt_task_scheduler_workers, .-lang_rt_task_scheduler_workers
+
+/* int64_t lang_rt_task_scheduler_stats(LangRtTaskStats *out, uint64_t size) */
+.globl lang_rt_task_scheduler_stats
+.type lang_rt_task_scheduler_stats, @function
+lang_rt_task_scheduler_stats:
+    testq %rdi, %rdi
+    jz .Ltst_einval
+    cmpq $TASK_STATS_BYTES, %rsi
+    jb .Ltst_einval
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %r12
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    movq lang_rt_sched_configured(%rip), %rax
+    testq %rax, %rax
+    jnz .Ltst_conf
+    movq $TASK_DEFAULT_WORKERS, %rax
+.Ltst_conf:
+    movq %rax, 0(%r12)
+    movq lang_rt_sched_live_workers(%rip), %rax
+    movq %rax, 8(%r12)
+    movq lang_rt_sched_queue_depth(%rip), %rax
+    movq %rax, 16(%r12)
+    movq lang_rt_sched_active(%rip), %rax
+    movq %rax, 24(%r12)
+    movq lang_rt_sched_delay_depth(%rip), %rax
+    movq %rax, 32(%r12)
+    movq lang_rt_sched_tasks_submitted(%rip), %rax
+    movq %rax, 40(%r12)
+    movq lang_rt_sched_tasks_completed(%rip), %rax
+    movq %rax, 48(%r12)
+    movq lang_rt_sched_timer_armed(%rip), %rax
+    movq %rax, 80(%r12)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    leaq lang_rt_sched_stack_lock(%rip), %rdi
+    call .Lspin_lock
+    movq lang_rt_sched_stack_cached(%rip), %rax
+    movq %rax, 56(%r12)
+    movq lang_rt_sched_stack_created(%rip), %rax
+    movq %rax, 64(%r12)
+    leaq lang_rt_sched_stack_lock(%rip), %rdi
+    call .Lspin_unlock
+    leaq lang_rt_sched_tcb_lock(%rip), %rdi
+    call .Lspin_lock
+    movq lang_rt_sched_tcb_cached(%rip), %rax
+    movq %rax, 72(%r12)
+    leaq lang_rt_sched_tcb_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq $0, 88(%r12)
+    xorl %eax, %eax
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Ltst_einval:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size lang_rt_task_scheduler_stats, .-lang_rt_task_scheduler_stats
+
+/* int64_t lang_rt_task_scheduler_shutdown(int64_t timeout_ns) */
+.globl lang_rt_task_scheduler_shutdown
+.type lang_rt_task_scheduler_shutdown, @function
+lang_rt_task_scheduler_shutdown:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    /* Refuse shutdown from a scheduler worker/task (would self-join). */
+    call .Lensure_tls
+    movq %fs:8, %rax
+    testq %rax, %rax
+    jz .Lsh_not_worker
+    cmpl $0, TCB_IS_WORKER(%rax)
+    je .Lsh_not_worker
+    movq $-ERR_EDEADLK, %rax
+    jmp .Lsh_done
+.Lsh_not_worker:
+    call .Ltimeout_deadline        /* rdi = timeout_ns */
+    testq %rax, %rax
+    js .Lsh_done
+    movq %rax, %r13                /* absolute deadline */
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    cmpl $0, lang_rt_sched_stopping(%rip)
+    jne .Lsh_busy
+    cmpl $0, lang_rt_sched_started(%rip)
+    je .Lsh_not_started
+    movl $1, lang_rt_sched_stopping(%rip)
+.Lsh_wait_loop:
+    movq lang_rt_sched_queue_depth(%rip), %rax
+    addq lang_rt_sched_delay_depth(%rip), %rax
+    addq lang_rt_sched_active(%rip), %rax
+    testq %rax, %rax
+    jz .Lsh_idle
+    movl lang_rt_sched_idle(%rip), %ebx
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    leaq lang_rt_sched_idle(%rip), %rdi
+    movl %ebx, %esi
+    movq %r13, %rdx
+    xorl %ecx, %ecx
+    call .Lwait_deadline
+    movq %rax, %rbx
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    testq %rbx, %rbx
+    js .Lsh_wait_err
+    jmp .Lsh_wait_loop
+.Lsh_wait_err:
+    movl $0, lang_rt_sched_stopping(%rip)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %rbx, %rax
+    jmp .Lsh_done
+.Lsh_idle:
+    movl $1, lang_rt_sched_shutdown(%rip)
+    incl lang_rt_sched_wake(%rip)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    leaq lang_rt_sched_wake(%rip), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+    /* Reap and unmap all workers. */
+    leaq lang_rt_sched_worker_tcbs(%rip), %r15
+    xorl %r14d, %r14d
+.Lsh_join_loop:
+    cmpq $TASK_MAX_WORKERS, %r14
+    jae .Lsh_joined
+    movq (%r15,%r14,8), %rdi
+    testq %rdi, %rdi
+    jz .Lsh_join_next
+    call .Lworker_stop_join
+    movq $0, (%r15,%r14,8)
+.Lsh_join_next:
+    incq %r14
+    jmp .Lsh_join_loop
+.Lsh_joined:
+    /* Mark scheduler stopped before draining so concurrent TCB releases
+     * free directly instead of re-populating the pool. */
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    movl $0, lang_rt_sched_started(%rip)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    call .Ltask_stack_pool_drain
+    call .Ltask_tcb_pool_drain
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    movq $0, lang_rt_sched_live_workers(%rip)
+    movq $0, lang_rt_sched_queue_head(%rip)
+    movq $0, lang_rt_sched_queue_tail(%rip)
+    movq $0, lang_rt_sched_queue_depth(%rip)
+    movq $0, lang_rt_sched_delay_head(%rip)
+    movq $0, lang_rt_sched_delay_tail(%rip)
+    movq $0, lang_rt_sched_delay_depth(%rip)
+    movq $0, lang_rt_sched_active(%rip)
+    movl $0, lang_rt_sched_shutdown(%rip)
+    movl $0, lang_rt_sched_stopping(%rip)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    xorl %eax, %eax
+    jmp .Lsh_done
+.Lsh_not_started:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    xorl %eax, %eax
+    jmp .Lsh_done
+.Lsh_busy:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EBUSY, %rax
+.Lsh_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_task_scheduler_shutdown, .-lang_rt_task_scheduler_shutdown
+
+/* ---- Timer handles -------------------------------------------------- */
+
+.Lfree_timer_obj:
+    jmp lang_rt_free
+
+/* int64_t lang_rt_timer_create(void (*callback)(void *), void *arg) */
+.globl lang_rt_timer_create
+.type lang_rt_timer_create, @function
+lang_rt_timer_create:
+    testq %rdi, %rdi
+    jz .Ltc_einval
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movl $TIMER_STRUCT_BYTES, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Ltc_nomem
+    movq %rax, %rbx
+    movq $1, OBJ_REF(%rbx)
+    movl $TIMER_IDLE, TIMER_STATE(%rbx)
+    movq $0, TIMER_NEXT(%rbx)
+    movq $0, TIMER_DEADLINE(%rbx)
+    movq %r12, TIMER_CB(%rbx)
+    movq %r13, TIMER_ARG(%rbx)
+    leaq lang_rt_timer_handles(%rip), %rdi
+    movq %rbx, %rsi
+    call .Lhandle_insert
+    cmpq $-1, %rax
+    je .Ltc_full
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Ltc_full:
+    movq %rbx, %rdi
+    leaq .Lfree_timer_obj(%rip), %rsi
+    call .Lobj_release
+    movq $-ERR_EAGAIN, %rax
+    jmp .Ltc_ret
+.Ltc_nomem:
+    movq $-ERR_ENOMEM, %rax
+.Ltc_ret:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Ltc_einval:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size lang_rt_timer_create, .-lang_rt_timer_create
+
+/* int64_t lang_rt_timer_arm(int64_t timer, int64_t delay_ns) */
+.globl lang_rt_timer_arm
+.type lang_rt_timer_arm, @function
+lang_rt_timer_arm:
+    testq %rsi, %rsi
+    js .Lta_einval
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq %rsi, %r13
+    leaq lang_rt_timer_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lta_invalid
+    movq %rax, %rbx
+    call .Lmonotonic_ns
+    testq %rax, %rax
+    js .Lta_err
+    addq %r13, %rax
+    jno .Lta_deadline
+    movabsq $WAIT_DEADLINE_INFINITE, %rax
+.Lta_deadline:
+    movq %rax, %r14
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    call .Lsched_ensure_locked
+    testq %rax, %rax
+    js .Lta_sched_fail
+    movl TIMER_STATE(%rbx), %eax
+    cmpl $TIMER_DESTROYED, %eax
+    je .Lta_bad_state
+    cmpl $TIMER_RUNNING, %eax
+    je .Lta_busy_state
+    cmpl $TIMER_ARMED, %eax
+    je .Lta_rearm
+    /* Idle -> armed. */
+    movq %r14, TIMER_DEADLINE(%rbx)
+    movl $TIMER_ARMED, TIMER_STATE(%rbx)
+    movq lang_rt_sched_timer_head(%rip), %rax
+    movq %rax, TIMER_NEXT(%rbx)
+    movq %rbx, lang_rt_sched_timer_head(%rip)
+    incq lang_rt_sched_timer_armed(%rip)
+    jmp .Lta_armed_ok
+.Lta_rearm:
+    movq %rbx, %rdi
+    call .Ltimers_unlink_locked
+    movq %r14, TIMER_DEADLINE(%rbx)
+    movq lang_rt_sched_timer_head(%rip), %rax
+    movq %rax, TIMER_NEXT(%rbx)
+    movq %rbx, lang_rt_sched_timer_head(%rip)
+.Lta_armed_ok:
+    incl lang_rt_sched_wake(%rip)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    leaq lang_rt_sched_wake(%rip), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+    movq %rbx, %rdi
+    leaq .Lfree_timer_obj(%rip), %rsi
+    call .Lobj_release
+    xorl %eax, %eax
+    jmp .Lta_done
+.Lta_bad_state:
+    movq $-ERR_EINVAL, %r15
+    jmp .Lta_unlock_release
+.Lta_busy_state:
+    movq $-ERR_EBUSY, %r15
+.Lta_unlock_release:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %r15, %rax
+    jmp .Lta_err
+.Lta_sched_fail:
+    movq %rax, %r15
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %r15, %rax
+    jmp .Lta_err
+.Lta_invalid:
+    movq $-ERR_EINVAL, %rax
+    jmp .Lta_done
+.Lta_err:
+    movq %rax, %r14
+    movq %rbx, %rdi
+    leaq .Lfree_timer_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r14, %rax
+.Lta_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Lta_einval:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size lang_rt_timer_arm, .-lang_rt_timer_arm
+
+/* int64_t lang_rt_timer_cancel(int64_t timer) */
+.globl lang_rt_timer_cancel
+.type lang_rt_timer_cancel, @function
+lang_rt_timer_cancel:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %r12
+    leaq lang_rt_timer_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Ltcn_invalid
+    movq %rax, %rbx
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    movl TIMER_STATE(%rbx), %eax
+    cmpl $TIMER_DESTROYED, %eax
+    je .Ltcn_bad
+    cmpl $TIMER_RUNNING, %eax
+    je .Ltcn_busy
+    cmpl $TIMER_ARMED, %eax
+    jne .Ltcn_ok
+    movq %rbx, %rdi
+    call .Ltimers_unlink_locked
+    movl $TIMER_IDLE, TIMER_STATE(%rbx)
+    decq lang_rt_sched_timer_armed(%rip)
+.Ltcn_ok:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    xorl %r13d, %r13d
+    jmp .Ltcn_release
+.Ltcn_bad:
+    movq $-ERR_EINVAL, %r13
+    jmp .Ltcn_unlock
+.Ltcn_busy:
+    movq $-ERR_EBUSY, %r13
+.Ltcn_unlock:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+.Ltcn_release:
+    movq %rbx, %rdi
+    leaq .Lfree_timer_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r13, %rax
+    jmp .Ltcn_done
+.Ltcn_invalid:
+    movq $-ERR_EINVAL, %rax
+.Ltcn_done:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_timer_cancel, .-lang_rt_timer_cancel
+
+/* int64_t lang_rt_timer_destroy(int64_t timer) */
+.globl lang_rt_timer_destroy
+.type lang_rt_timer_destroy, @function
+lang_rt_timer_destroy:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %r12
+    leaq lang_rt_timer_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Ltd_invalid
+    movq %rax, %rbx
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    movl TIMER_STATE(%rbx), %eax
+    cmpl $TIMER_DESTROYED, %eax
+    je .Ltd_bad
+    cmpl $TIMER_ARMED, %eax
+    je .Ltd_busy
+    cmpl $TIMER_RUNNING, %eax
+    je .Ltd_busy
+    movl $TIMER_DESTROYED, TIMER_STATE(%rbx)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %r12, %rdi
+    leaq lang_rt_timer_handles(%rip), %rsi
+    movq %rbx, %rdx
+    call .Lhandle_unlink
+    testq %rax, %rax
+    jnz .Ltd_unlink_fail
+    movq %rbx, %rdi
+    leaq .Lfree_timer_obj(%rip), %rsi
+    call .Lobj_release         /* table reference */
+    xorl %r13d, %r13d
+    jmp .Ltd_release_op
+.Ltd_bad:
+    movq $-ERR_EINVAL, %r13
+    jmp .Ltd_unlock_err
+.Ltd_busy:
+    movq $-ERR_EBUSY, %r13
+.Ltd_unlock_err:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    jmp .Ltd_release_op
+.Ltd_unlink_fail:
+    movq $-ERR_EINVAL, %r13
+.Ltd_release_op:
+    movq %rbx, %rdi
+    leaq .Lfree_timer_obj(%rip), %rsi
+    call .Lobj_release         /* operation reference */
+    movq %r13, %rax
+    jmp .Ltd_done
+.Ltd_invalid:
+    movq $-ERR_EINVAL, %rax
+.Ltd_done:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_timer_destroy, .-lang_rt_timer_destroy
 
 /* Non-executable stack note for GNU ld. */
 .section .note.GNU-stack,"",@progbits

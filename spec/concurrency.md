@@ -197,11 +197,14 @@ rules; safe code cannot spawn unstructured detached tasks or data races.
 
 ## §10.12 Work-stealing runtime
 
-- The runtime provides a work-stealing M:N scheduler: per-worker Chase-Lev
-  deques, bounded queues, futex-based parking for idle workers, and
-  structured scope bookkeeping (`plan/03-language.md` §2.4,
-  `plan/04-compiler.md` §2.3). Tasks suspend on channels/timers/mutexes
-  without blocking workers.
+- The current ABI v5 runtime provides a bounded M:N worker-pool scheduler:
+  N configurable worker OS threads (default 4, max 64), a futex-woken FIFO
+  run queue, delayed tasks, timer handles, pooled guarded per-task stacks
+  and TCBs, and explicit graceful shutdown. Work-stealing per-worker
+  Chase-Lev deques and stackful suspension of tasks on channels/timers/
+  mutexes (without blocking workers) remain follow-up work; with the
+  current blocking worker-pool model, size the pool for concurrently
+  blocking tasks (`plan/03-language.md` §2.4, `plan/04-compiler.md` §2.3).
 - Bounded resources have deterministic failure behavior: bounded channel
   full blocks/suspends; task-pool limits return typed errors; allocation
   failure is a checked error/trap per `§08.3`; no unbounded queue growth.
@@ -219,7 +222,11 @@ rules; safe code cannot spawn unstructured detached tasks or data races.
 - Every concurrency primitive MUST have TSan-clean tests and targeted
   conformance/differential tests across reference interpreter, VM, and
   native backends (at least single-threaded semantics plus stress with
-  deterministic seeds where applicable).
+  deterministic seeds where applicable). The freestanding asm `librt`
+  cannot itself be TSan-instrumented, so `tests/runtime/test_tsan.py` runs a
+  documented pthread/TSan protocol-model harness plus C-visible ABI layout
+  assertions (best-effort, skips when the TSan runtime is unavailable) in
+  the gate alongside repeated freestanding runtime stress modes.
 - Tests cover: Send/Share rejection, scope join/cancel ordering, channel
   close/drain and FIFO, mutex/RwLock guard lifetime, atomic ordering litmus
   tests on x86-64 and ARM64, timeout/cancellation cleanup, and trap/abort
