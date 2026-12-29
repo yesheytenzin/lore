@@ -205,6 +205,25 @@ scaffold version and date.
 - Docs/README/tests updated for ABI v5, shared objects, privacy, contracts,
   fast object/asm emission, direct sections/size-pass, and hardware FP.
 
+### Patterns, fast metadata, and ARM64 runtime pass
+
+- Payload-binding and string-literal match patterns (`558ef10`): nested
+  payload sub-patterns (`Shape::Circle(r)`, `Option::Some(x)`,
+  `Result::Ok(x)`/`Err(e)`), `_`/identifier/int/bool/decoded-string patterns,
+  arm-scoped immutable bindings with type/arity/ownership/linearity checks,
+  lowered to existing IR enum/string ops across VM and all native backends;
+  true generic instantiation/monomorphization remains tracked separately.
+- Fast backend (`6bad7d9`): executables now emit deterministic `.debug_info`,
+  `.debug_abbrev`, `.debug_str`, and `.eh_frame` with final virtual addresses
+  and CFA records; added immediate-operand peephole templates (249 total) and
+  expanded DWARF/unwind/determinism tests.
+- ARM64 runtime (`87ad7a6`): new freestanding raw-syscall
+  `src/runtime/librt_arm64.S` implementing the full ABI v5 surface (143
+  exported symbols, no undefined symbols) including atomics, futex, threads,
+  channels, sync primitives, timers, and bounded M:N task pool; added
+  `tests/runtime/selftest_arm64.S` and QEMU-gated `test_librt_arm64.py`
+  wired into gate, plus docs/Makefile integration.
+
 ### Linus-style backend/codegen review fixes
 
 - Source paths now attach to `LangIrModule` and flow into deterministic
