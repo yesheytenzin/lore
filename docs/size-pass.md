@@ -4,9 +4,10 @@
 `--min-size` pipeline (`plan/05-backends.md` §4, checklist item 14). It is a
 pure, deterministic, self-contained C11 pass over a generic section /
 function / constant / relocation description. It does not emit ELF itself;
-its result is consumed by the built-in static linker's link-time ICF path
-(`src/backend/elf_exec.c`, `--icf` / `--min-size`) and is available to any
-future executable/object writer as described below.
+its result is consumed by the direct x86-64 backend's `--min-size` executable
+writer (`direct_x64_emit_executable_min_size_ex`, which packs code/rodata/data
+from the result and reports stats) and by the built-in static linker's
+link-time ICF path (`src/backend/elf_exec.c`, `--icf` / `--min-size`).
 
 ## Pipeline
 
@@ -110,28 +111,38 @@ zero count by design; all call sites guard on the requested count).
   merged input symbols already resolve to the same output target, so the
   writer can emit only live output items or the rewritten `result.symbols`.
 
-### Executable writer (`--min-size`, e.g. future `elf_x64.c` integration)
+### Direct executable writer (`--min-size`, implemented)
 
-- Allocate a zeroed buffer of `result.image_size` bytes. If the ELF headers
-  occupy `>= 0` bytes before the packed image, either place the image at an
-  aligned base satisfying `result.image_alignment` or add the aligned header
-  length to every `section.offset`, `item.image_offset` and symbol address
-  (alignment properties remain valid).
-- Copy all output item bytes to their `image_offset`. Section offsets and
-  item offsets are absolute within the image and already aligned.
-- Assign each section/item a virtual address `vaddr = base + offset`. For
-  every output item relocation patch little-endian:
+`direct_x64_emit_executable_min_size_ex()` in `src/backend/direct_x64.c` is
+the production executable consumer of this pass (selected by `lang build
+--min-size` and `--emit=elf` for the direct x86-64 backend):
+
+- The direct encoder's emitted code segments (functions, runtime helpers,
+  trap blocks, startup) and data constants become `SpFunction` /
+  `SpConstant` items in one `CODE`, `RODATA` and `DATA` section; code fixups
+  become PC32 relocations and data descriptor pointers become ABS64
+  relocations.  `_start` is `entry_function`.  Mutable `.bss` symbols are
+  modeled as DATA constants with a unique trailing tag so zero-initialized
+  globals can never merge.
+- `size_pass_run()` supplies the exact GC root closure, fixed-point ICF /
+  constant merges, aliases and compact per-section item order/offsets.
+- The writer assembles code+rodata in a packed R+X segment (honoring the
+  size pass's section order and inter-section gap) and places writable DATA
+  at a page-aligned R+W segment offset, preserving each item's section-relative
+  offset.  Every output item relocation is patched as:
   - `ABS64`: `(target_addr + addend) & 0xffffffffffffffff`
   - `ABS32`: `(target_addr + addend) & 0xffffffff`
   - `PC32`: `(target_addr + addend - place_addr) & 0xffffffff`
-  where `target_addr = base + target_item.image_offset` and `place_addr` is
-  the patched field's virtual address.
-- Set the ELF entry to
-  `base + sections[functions[entry_output_function].output_section].offset
-  + functions[entry_output_function].offset` (when entry is not
-  `SP_NO_INDEX`). No dynamic relocations, symbol table, `.eh_frame` or
-  section header table are required for size mode; the report can feed size
-  budget receipts.
+  where `target_addr` is the relocated item's final virtual address and
+  `place_addr` is the patched field's virtual address.
+- ELF entry is the final address of `entry_output_function`.  The size path
+  omits the section table, DWARF/unwind sections and symbol table; only the
+  ELF header and 1-2 `PT_LOAD` program headers are emitted.  The deterministic
+  `SpSizeReport` is exposed as `DirectX64SizeStats` (function/constant
+  counts, dead/folded/merged counts, input/live/output bytes, dead/ICF/merge
+  savings, packed image size).  Verified by the direct harness
+  `emit-sections-exe-min`, `test_direct_ssa_dwarf.py`, `test_direct.py` and
+  `test_min_size.py`.
 
 ## Link-time consumer (production path)
 
@@ -144,9 +155,13 @@ zero count by design; all call sites guard on the requested count).
   --min-size`) first garbage-collects unreachable sections with the
   linker's section GC, then folds the surviving duplicates.
 
-The adapter in `elf_exec.c` builds an `SpInput` from the live allocated input
-sections: each live `.text*` section becomes one `SpFunction` (CODE) and each
-live `.rodata*`/`.data*` section becomes one `SpConstant` (RODATA/DATA), with
+Direct x86-64 objects now emit one `.text.<sanitized-name>` section per
+function/helper/trap/startup and one `.rodata.<name>`/`.data.<name>` section
+per constant, so the adapter folds/collects individual direct functions and
+constants.  The adapter in `elf_exec.c` builds an `SpInput` from the live
+allocated input sections: each live `.text*` section becomes one `SpFunction`
+(CODE) and each live `.rodata*`/`.data*` section becomes one `SpConstant`
+(RODATA/DATA), with
 all three output sections marked `SP_SECTION_F_RETAIN` so the linker's GC
 decision is preserved. Relocations are mapped as `R_X86_64_64` → `ABS64`,
 `R_X86_64_32`/`32S` → `ABS32`, and `R_X86_64_PC32`/`PLT32`/`GOTPCREL`/
@@ -209,23 +224,32 @@ python3 tests/backend/test_size_pass.py
 
 ## Scope and residual limitations
 
-`src/backend/size_pass.{h,c}` is wired into the deterministic production
-link path (`lang link --icf` and `lang link --min-size`). `lang build
---min-size` still uses the IR-level pass in `src/ir/min_size.{h,c}` (CFG dead
-blocks, dead/pure expressions, unused locals/types, globals/strings, duplicate
-folding). At link time, `--gc-sections` alone uses the linker's own section GC;
-`--min-size` runs that GC and then routes the ICF fold decision through
-`size_pass_run()`. The pass's packed layout and size report are not used as
-the final ELF image layout (the linker keeps its own W^X segment layout); the
-consumer uses the alias/class result only.
+`src/backend/size_pass.{h,c}` is wired into two deterministic production
+paths: the direct x86-64 executable writer for `lang build --min-size` /
+`--emit=elf` (`direct_x64_emit_executable_min_size_ex`, which uses the
+compact layout and report), and the linker's `--icf` / `--min-size` path
+(`lang link --icf` / `--min-size`).  `lang build --min-size` for other
+backends/emit modes still uses the IR-level pass in `src/ir/min_size.{h,c}`
+(CFG dead blocks, dead/pure expressions, unused locals/types, globals/strings,
+duplicate folding); direct `--emit=obj --min-size` uses that IR pass plus
+per-section object output for later link-time GC/ICF.  At link time,
+`--gc-sections` alone uses the linker's own section GC; `--min-size` runs that
+GC and then routes the ICF fold decision through `size_pass_run()`.  The
+linker still keeps its own W^X segment layout and uses the size pass
+alias/class result rather than its packed offsets/report; the direct min-size
+executable writer uses the packed layout and reports stats.
 
 Link-time ICF is section-granular: functions must live in separate `.text.*`
-sections to fold individually (the direct backend emits one `.text` section
-per object, so direct objects only fold whole-`.text` duplicates across
-objects unless function sections are emitted). Sections containing
+sections to fold individually; direct x86-64 objects now emit one
+`.text.<sanitized>` section per function/helper/trap/startup and one
+`.rodata.<name>`/`.data.<name>` section per constant, so direct objects
+collect/fold individual functions and constants.  Sections containing
 `R_X86_64_PC64` or unknown relocation types are excluded from folding
-(conservative), `.bss` is retained, writable data is never folded, and
-`--min-size`/`--icf` only affect executable output. The section pass itself
+(conservative), `.bss` is a single retained section, writable data is never
+folded at link time, and `--min-size`/`--icf` only affect executable output.
+Object-local DWARF sections retain deterministic flat-code-relative addresses
+(no debug relocations), and the direct min-size executable omits
+DWARF/unwind metadata and the section header table.  The section pass itself
 does not do `-Oz`-class instruction selection, cold path outlining,
 enum/struct layout packing, linker-script segment placement, or emit ELF
 sections.

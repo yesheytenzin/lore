@@ -509,6 +509,9 @@ static int emit_direct_pie_to(const char *path, int opt_level, int json,
   LangLinkOptions opts;
   lang_link_options_init(&opts);
   opts.output_kind = LANG_LINK_OUTPUT_PIE;
+  if (min_size != 0) {
+    opts.link_flags |= LANG_LINK_FLAG_GC_SECTIONS | LANG_LINK_FLAG_ICF;
+  }
   const char *paths[1] = {tmpl};
   int rc;
   if (out_path != NULL) {

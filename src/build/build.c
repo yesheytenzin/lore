@@ -862,6 +862,8 @@ static int emit_direct_binary_to(const char *path, int opt_level, int json,
   int erc;
   if (want_obj) {
     erc = direct_x64_emit_object(irm, &buf, &len, &issues);
+  } else if (min_size != 0) {
+    erc = direct_x64_emit_executable_min_size(irm, &buf, &len, &issues);
   } else {
     erc = direct_x64_emit_executable(irm, &buf, &len, &issues);
   }
@@ -932,7 +934,10 @@ int lang_build_direct_file_ex(const char *path, const char *out_path,
   lang_ir_issues_init(&issues);
   uint8_t *buf = NULL;
   size_t len = 0;
-  int erc = direct_x64_emit_executable(irm, &buf, &len, &issues);
+  int erc = min_size != 0
+                ? direct_x64_emit_executable_min_size(irm, &buf, &len,
+                                                      &issues)
+                : direct_x64_emit_executable(irm, &buf, &len, &issues);
   int result = 0;
   if (erc != 0) {
     int drc = print_issues(&issues, path, json);

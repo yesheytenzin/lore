@@ -98,7 +98,8 @@ def compile_direct_harness(tmp: Path) -> Path:
     out = tmp / "direct_harness"
     sources = [DIRECT_HARNESS, SRC / "backend" / "direct_x64.c",
                SRC / "backend" / "dwarf_line.c",
-               SRC / "backend" / "dwarf_info.c"]
+               SRC / "backend" / "dwarf_info.c",
+               SRC / "backend" / "size_pass.c"]
     sources += sorted((SRC / "frontend").glob("*.c"))
     sources += sorted((SRC / "ir").glob("*.c"))
     cmd = [cc, *CFLAGS, *[str(p) for p in sources], "-o", str(out)]
@@ -115,13 +116,20 @@ def compile_direct_harness(tmp: Path) -> Path:
 def parse_text_section(path: Path):
     res = run(["readelf", "-SW", str(path)])
     check(res.returncode == 0, f"readelf -SW failed: {res.stderr}")
+    addr = None
+    off = None
+    size = 0
     for line in res.stdout.splitlines():
         m = re.search(
-            r"\[\s*\d+\]\s+\.text\s+\S+\s+([0-9a-fA-F]+)\s+"
-            r"([0-9a-fA-F]+)\s+([0-9a-fA-F]+)", line)
+            r"\[\s*\d+\]\s+(\.text(?:\.\S+)?)\s+\S+\s+"
+            r"([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)", line)
         if m:
-            addr, off, size = (int(m.group(i), 16) for i in (1, 2, 3))
-            return addr, off, size
+            if addr is None:
+                addr = int(m.group(2), 16)
+                off = int(m.group(3), 16)
+            size += int(m.group(4), 16)
+    if addr is not None:
+        return addr, off, size
     raise AssertionError(f"missing .text section in {path}:\n{res.stdout}")
 
 
@@ -425,6 +433,75 @@ def main() -> int:
                       f"debug-edge exe run failed: rc={rr.returncode} "
                       f"out={rr.stdout!r} err={rr.stderr!r}")
         print("debug-line zero-code/end clamping: OK")
+
+        # 7b. Section-level size-pass direct min-size path: synthetic module
+        #     with a dead function plus two identical functions folds/GCs
+        #     and reports deterministic stats; runtime parity is preserved.
+        def parse_kv(text: str):
+            return {k: int(v) for k, v in re.findall(r"([a-z_]+)=(\d+)", text)}
+
+        sec_min = tmpd / "section_min"
+        sm1 = run([str(harness), "emit-sections-exe-min", str(sec_min)])
+        check(sm1.returncode == 0, f"section min-size emit failed: {sm1.stderr!r}")
+        sst = parse_kv(sm1.stdout)
+        check(sst.get("folded_functions", 0) >= 1,
+              f"section min-size did not fold duplicate functions: {sst}")
+        check(sst.get("dead_functions", 0) >= 1,
+              f"section min-size did not GC dead functions: {sst}")
+        check(0 < sst.get("output_functions", 0) <
+              sst.get("input_functions", 0),
+              f"section min-size function counts inconsistent: {sst}")
+        check(sst.get("output_image_bytes", 0) > 0 and
+              sst.get("gross_saved_bytes", 0) > 0,
+              f"section min-size report missing savings: {sst}")
+        os.chmod(sec_min, 0o755)
+        rr = run([str(sec_min)])
+        check(rr.returncode == 14 and rr.stdout == "",
+              f"section min-size executable wrong: rc={rr.returncode} "
+              f"out={rr.stdout!r} err={rr.stderr!r}")
+        sec_min2 = tmpd / "section_min2"
+        sm2 = run([str(harness), "emit-sections-exe-min", str(sec_min2)])
+        check(sm2.returncode == 0 and sm2.stdout == sm1.stdout and
+              sec_min2.read_bytes() == sec_min.read_bytes(),
+              "section min-size output or stats not deterministic")
+        sec_plain = tmpd / "section_plain"
+        sp = run([str(harness), "emit-sections-exe", str(sec_plain)])
+        check(sp.returncode == 0, f"section plain emit failed: {sp.stderr!r}")
+        os.chmod(sec_plain, 0o755)
+        pr = run([str(sec_plain)])
+        check(pr.returncode == 14 and pr.stdout == rr.stdout,
+              f"section plain executable wrong: rc={pr.returncode}")
+        check(len(sec_min.read_bytes()) < len(sec_plain.read_bytes()),
+              "section min-size executable not smaller than plain direct")
+
+        # 7c. Direct min-size source emission (no IR min-size pre-pass):
+        #     duplicate functions fold at the section level and the binary
+        #     executes with the same exit status/output as the plain path.
+        dup_src = tmpd / "dup_min.lore"
+        dup_src.write_text(
+            "fn dup_a() -> i32 { return 7; }\n"
+            "fn dup_b() -> i32 { return 7; }\n"
+            "fn main() -> i32 { return dup_a() + dup_b(); }\n",
+            encoding="utf-8")
+        dup_plain = tmpd / "dup_plain"
+        dup_min = tmpd / "dup_min"
+        rp = run([str(harness), "emit-exe", str(dup_src), str(dup_plain), "0"])
+        check(rp.returncode == 0, f"dup plain emit failed: {rp.stderr!r}")
+        env = dict(os.environ)
+        env["DIRECT_MINSIZE_STATS"] = "1"
+        rm = run([str(harness), "emit-exe-min", str(dup_src), str(dup_min),
+                  "0"], env=env)
+        check(rm.returncode == 0, f"dup min emit failed: {rm.stderr!r}")
+        DST = parse_kv(rm.stdout)
+        check(DST.get("folded_functions", 0) >= 1,
+              f"dup min did not fold section-level clone: {DST}")
+        for p in (dup_plain, dup_min):
+            os.chmod(p, 0o755)
+        p1 = run([str(dup_plain)])
+        p2 = run([str(dup_min)])
+        check((p1.returncode, p1.stdout) == (14, "") and
+              (p2.returncode, p2.stdout) == (p1.returncode, p1.stdout),
+              f"dup min parity mismatch: {p1!r} vs {p2!r}")
 
         # 8. Runtime allocator hardening: a synthetic executable calls
         #    __lang_rt_alloc with a size that wraps the +7/-8 alignment

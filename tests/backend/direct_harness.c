@@ -507,6 +507,130 @@ static int run_malformed(const char *name) {
   return rc;
 }
 
+/* Synthetic module with a dead function plus two machine-identical functions
+ * and a main that sums them (exit code 14), for section GC/ICF tests. */
+static LangIrModule *build_section_module(void) {
+  LangIrModule *m = (LangIrModule *)calloc(1, sizeof(*m));
+  if (m == NULL) {
+    return NULL;
+  }
+  m->cap_types = 16u;
+  m->types = (LangIrType *)calloc(m->cap_types, sizeof(LangIrType));
+  m->cap_funcs = 4u;
+  m->funcs = (LangIrFunction *)calloc(4u, sizeof(LangIrFunction));
+  if (m->types == NULL || m->funcs == NULL) {
+    free(m->types);
+    free(m->funcs);
+    free(m);
+    return NULL;
+  }
+  for (unsigned i = 0; i < LANG_IR_PRIM_COUNT; i++) {
+    m->types[i].kind = (LangIrTypeKind)i;
+    m->types[i].elem = LANG_IR_NO_INDEX;
+  }
+  m->n_types = LANG_IR_PRIM_COUNT;
+  m->n_funcs = 4u;
+  static const char *const names[4] = {"dead_fn", "dup_a", "dup_b", "main"};
+  static const size_t nins[4] = {2u, 2u, 2u, 4u};
+  for (size_t f = 0; f < 4u; f++) {
+    LangIrFunction *fn = &m->funcs[f];
+    fn->name = synth_strdup(names[f]);
+    fn->instrs = (LangIrInstr *)calloc(nins[f], sizeof(LangIrInstr));
+    if (fn->name == NULL || fn->instrs == NULL) {
+      lang_ir_module_free(m);
+      return NULL;
+    }
+    fn->ret_type = LIR_T_I32;
+    fn->n_instrs = nins[f];
+    for (size_t i = 0; i < nins[f]; i++) {
+      fn->instrs[i].op = LIR_NOP;
+      fn->instrs[i].type = LANG_IR_NO_INDEX;
+      fn->instrs[i].line = 1u;
+      fn->instrs[i].col = 1u;
+    }
+  }
+  m->funcs[0].instrs[0].op = LIR_PUSH_I32;
+  m->funcs[0].instrs[0].type = LIR_T_I32;
+  m->funcs[0].instrs[0].i64 = 99;
+  m->funcs[0].instrs[1].op = LIR_RET;
+  m->funcs[0].instrs[1].type = LIR_T_I32;
+  for (size_t f = 1u; f <= 2u; f++) {
+    m->funcs[f].instrs[0].op = LIR_PUSH_I32;
+    m->funcs[f].instrs[0].type = LIR_T_I32;
+    m->funcs[f].instrs[0].i64 = 7;
+    m->funcs[f].instrs[1].op = LIR_RET;
+    m->funcs[f].instrs[1].type = LIR_T_I32;
+  }
+  LangIrInstr *mi = m->funcs[3].instrs;
+  mi[0].op = LIR_CALL;
+  mi[0].type = LIR_T_I32;
+  mi[0].a = 1u;
+  mi[0].b = 0u;
+  mi[1].op = LIR_CALL;
+  mi[1].type = LIR_T_I32;
+  mi[1].a = 2u;
+  mi[1].b = 0u;
+  mi[2].op = LIR_ADD;
+  mi[2].type = LIR_T_I32;
+  mi[3].op = LIR_RET;
+  mi[3].type = LIR_T_I32;
+  return m;
+}
+
+static void print_size_stats(const DirectX64SizeStats *st) {
+  printf("input_functions=%zu output_functions=%zu dead_functions=%zu "
+         "folded_functions=%zu input_constants=%zu output_constants=%zu "
+         "dead_constants=%zu merged_constants=%zu input_code_bytes=%zu "
+         "input_data_bytes=%zu live_code_bytes=%zu live_data_bytes=%zu "
+         "dead_bytes=%zu icf_saved_bytes=%zu merged_saved_bytes=%zu "
+         "gross_saved_bytes=%zu output_code_bytes=%zu "
+         "output_rodata_bytes=%zu output_data_bytes=%zu "
+         "output_payload_bytes=%zu output_image_bytes=%zu\n",
+         st->input_functions, st->output_functions, st->dead_functions,
+         st->folded_functions, st->input_constants, st->output_constants,
+         st->dead_constants, st->merged_constants, st->input_code_bytes,
+         st->input_data_bytes, st->live_code_bytes, st->live_data_bytes,
+         st->dead_bytes, st->icf_saved_bytes, st->merged_saved_bytes,
+         st->gross_saved_bytes, st->output_code_bytes,
+         st->output_rodata_bytes, st->output_data_bytes,
+         st->output_payload_bytes, st->output_image_bytes);
+}
+
+static int run_section_synth(const char *out_path, int as_exe, int as_min,
+                             int show_stats) {
+  LangIrModule *m = build_section_module();
+  if (m == NULL) {
+    fprintf(stderr, "harness: out of memory building section module\n");
+    return 1;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  DirectX64SizeStats st;
+  memset(&st, 0, sizeof(st));
+  int rc;
+  if (as_exe) {
+    rc = as_min ? direct_x64_emit_executable_min_size_ex(
+                      m, &buf, &len, &issues, &st)
+                : direct_x64_emit_executable(m, &buf, &len, &issues);
+  } else {
+    rc = direct_x64_emit_object(m, &buf, &len, &issues);
+  }
+  if (rc == 0) {
+    rc = write_file(out_path, buf, len);
+    if (rc == 0 && show_stats) {
+      print_size_stats(&st);
+    }
+  } else {
+    lang_ir_issues_print(stderr, &issues, "section-synthetic.lore", 0);
+  }
+  direct_x64_free(buf);
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(m);
+  return rc;
+}
+
 static int run_debug_edge(const char *out_path, int as_exe) {
   LangIrModule *m = build_debug_edge_module();
   if (m == NULL) {
@@ -552,6 +676,20 @@ static int run_concrete(const char *cmd, const char *in, int opt,
       erc = write_file(out_path, buf, len);
     }
     direct_x64_free(buf);
+  } else if (strcmp(cmd, "emit-exe-min") == 0) {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    DirectX64SizeStats st;
+    memset(&st, 0, sizeof(st));
+    erc = direct_x64_emit_executable_min_size_ex(irm, &buf, &len,
+                                                  &issues, &st);
+    if (erc == 0) {
+      erc = write_file(out_path, buf, len);
+      if (erc == 0 && getenv("DIRECT_MINSIZE_STATS") != NULL) {
+        print_size_stats(&st);
+      }
+    }
+    direct_x64_free(buf);
   } else {
     uint8_t *buf = NULL;
     size_t len = 0;
@@ -573,8 +711,10 @@ int main(int argc, char **argv) {
   if (argc < 2) {
     fprintf(stderr,
             "usage: direct_harness emit-ir|emit-asm <in> [opt] | "
-            "emit-obj|emit-exe <in> <out> [opt] | xmm-high-probe | "
-            "analyze|malformed <case> | debug-edge-obj|debug-edge-exe <out> | "
+            "emit-obj|emit-exe|emit-exe-min <in> <out> [opt] | "
+            "emit-sections-obj|emit-sections-exe|emit-sections-exe-min <out> | "
+            "xmm-high-probe | analyze|malformed <case> | "
+            "debug-edge-obj|debug-edge-exe <out> | "
             "alloc-overflow <wrap|mmap> <out>\n");
     return 2;
   }
@@ -601,6 +741,16 @@ int main(int argc, char **argv) {
     }
     return run_debug_edge(argv[2], cmd[11] == 'e' ? 1 : 0);
   }
+  if (strcmp(cmd, "emit-sections-obj") == 0 ||
+      strcmp(cmd, "emit-sections-exe") == 0 ||
+      strcmp(cmd, "emit-sections-exe-min") == 0) {
+    if (argc < 3) {
+      return 2;
+    }
+    int as_exe = strcmp(cmd, "emit-sections-obj") != 0;
+    int as_min = strcmp(cmd, "emit-sections-exe-min") == 0;
+    return run_section_synth(argv[2], as_exe, as_min, as_min);
+  }
   if (strcmp(cmd, "alloc-overflow") == 0) {
     if (argc < 4) {
       return 2;
@@ -624,7 +774,8 @@ int main(int argc, char **argv) {
     }
     return run_concrete(cmd, in, opt, NULL);
   }
-  if (strcmp(cmd, "emit-obj") == 0 || strcmp(cmd, "emit-exe") == 0) {
+  if (strcmp(cmd, "emit-obj") == 0 || strcmp(cmd, "emit-exe") == 0 ||
+      strcmp(cmd, "emit-exe-min") == 0) {
     if (argc < 4) {
       return 2;
     }

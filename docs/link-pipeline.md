@@ -430,13 +430,20 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
 - **GC/ICF limits**: `--gc-sections` and `--icf` are section-granular
   (functions in one shared `.text` section stay together; use `.text.*`
   input sections to collect or fold functions individually), retain `.bss`,
-  never fold writable data, and only affect executable output.  The direct
-  x86-64 backend emits a single `.text` section per object, so direct objects
-  fold only whole-`.text` duplicates across objects.  ICF is computed by
-  `src/backend/size_pass.{h,c}` through the ELF adapter/verifier in
-  `elf_exec.c`; the size pass's packed layout and report are not used as the
-  final ELF layout, `R_X86_64_PC64`/unknown relocation sections are excluded
-  from folding, and relocatable output ignores both flags.
+  never fold writable data, and only affect executable output.  Direct
+  x86-64 objects emit one `.text.<sanitized-name>` section per
+  function/helper/trap/startup and per-constant `.rodata.<name>` /
+  `.data.<name>` sections with `.rela.<section>` relocations and local/global
+  symbols, so direct functions and constants collect/fold individually under
+  `lang link --gc-sections` / `--icf` / `--min-size` (relocatable direct
+  objects round-trip through `--relocatable`; `.bss` remains a single
+  retained section and direct object DWARF keeps flat-code-relative
+  addresses).  ICF is computed by `src/backend/size_pass.{h,c}` through the
+  ELF adapter/verifier in `elf_exec.c`; the size pass's packed layout and
+  report are not used as the linker's final ELF layout (the direct `lang
+  build --min-size` / `--emit=elf` writer consumes the packed layout and
+  `DirectX64SizeStats`), `R_X86_64_PC64`/unknown relocation sections are
+  excluded from folding, and relocatable output ignores both flags.
 - **x86-64 little-endian ET_REL only**: ARM64 objects, 32-bit objects,
   big-endian files, and non-ET_REL inputs are rejected.
 - **RELA only**: `SHT_REL` relocation sections targeting allocated sections are

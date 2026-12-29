@@ -20,7 +20,12 @@ FFI ABI target and benchmark competitor.
   `--emit=ir`;
 - `--min-size` runs the deterministic IR min-size pass before direct,
   arm64, fast, and LLVM native builds, and before `--emit=ir` / direct and
-  arm64 `--emit` modes;
+  arm64 `--emit` modes.  For direct x86-64 executable output (`lang build
+  --min-size` and `--emit=elf`) it additionally runs the section-level
+  `src/backend/size_pass.c` GC/ICF/compact-layout stage over the emitted
+  function/constant sections and reports deterministic `DirectX64SizeStats`;
+  `--emit=obj` emits per-function/per-constant sections so `lang link
+  --gc-sections` / `--icf` / `--min-size` can collect/fold them;
 - `-O0..-O3` (IR optimizer for `-O1+`; LLVM optimization level for the
   `llvm` backend). `--emit=ir` defaults to `-O1` when no `-O` flag is given;
   other emit/build modes default to `-O0`;
@@ -210,18 +215,38 @@ parallel binary encoder and AT&T GAS textual emitter:
   linear-scan allocation) assigns values to callee-saved registers or spill
   slots, with stack-slot lowering as fallback;
 - `direct_x64_emit_object` emits a deterministic ELF64 `ET_REL` object with
-  `.text/.rodata/.data/.bss`, `.rela.text/.rela.data`, `.symtab`, `.strtab`,
+  one `.text.<sanitized-function-name>` section per emitted function/runtime
+  helper/trap block/startup, one `.rodata.<name>` / `.data.<name>` section
+  per constant (`.bss` stays one NOBITS section), matching
+  `.rela.<section>` relocation sections (PC32 for labels/data, PLT32 for
+  calls, R_X86_64_64 for descriptor pointers), `.symtab` (local section and
+  runtime-helper symbols plus globals/undefined externs), `.strtab`,
   `.shstrtab`, `.note.GNU-stack`, and non-alloc DWARF v4
   `.debug_line/.debug_info/.debug_abbrev/.debug_str` plus `.eh_frame` when
-  linked with `dwarf_line.c`/`dwarf_info.c`; it does not require `main` and
-  does not define a strong `_start` by default
+  linked with `dwarf_line.c`/`dwarf_info.c`; object debug addresses remain
+  flat-code-relative (deterministic, no debug relocations).  Object emission
+  does not require `main` and does not define a strong `_start` by default
   (`direct_x64_emit_object_ex(..., include_startup=1)` opts into startup
   emission); `lang link` synthesizes startup when linking objects that define
-  `main` without `_start`;
+  `main` without `_start`.  Per-function/per-constant sections let
+  `lang link --gc-sections` and `--icf` / `--min-size` drop/fold individual
+  direct functions and constants;
 - `direct_x64_emit_executable` emits a deterministic freestanding x86-64
   Linux `ET_EXEC` executable with `_start`, R+X code, R+W data, no
   interpreter/CRT/libc, entry `_start`, and non-alloc DWARF v4 line/info
   sections plus `.eh_frame`;
+- `direct_x64_emit_executable_min_size_ex` (used by `lang build --min-size`
+  and `--emit=elf`, with `direct_x64_emit_executable_min_size` as a
+  no-stats wrapper) feeds the direct per-function/constant sections and
+  PC32/ABS64 relocations into `size_pass_run()`, then emits a compact
+  freestanding `ET_EXEC` from the result: `_start` is the GC root, dead
+  functions/helpers/traps/constants are dropped, identical machine-code
+  functions and read-only constants fold/merge, code+rodata share the packed
+  R+X segment, and writable data gets a page-aligned R+W segment.  The
+  section header table and DWARF/unwind metadata are omitted in this size
+  mode; `DirectX64SizeStats` carries the deterministic size report.  When
+  `size_pass.c` is not linked into a standalone harness it falls back to
+  `direct_x64_emit_executable` with zero stats;
 - `direct_x64_free` releases emitter buffers.
 
 `src/backend/dwarf_info.{h,c}` builds deterministic minimal DWARF v4
@@ -295,8 +320,10 @@ to a fixed-name object.
   pure dead-expression cleanup, unused local/type compaction, fixed-point dead
   globals/strings, duplicate string merge, identical-function folding) used by
   `lang build --min-size`; `src/backend/size_pass.{h,c}` is the section-level
-  GC/ICF/compact-layout foundation and is wired into the built-in linker's
-  link-time ICF path (`lang link --icf` / `lang link --min-size`).
+  GC/ICF/compact-layout pass wired into both the direct `--min-size`
+  executable writer (`direct_x64_emit_executable_min_size_ex`, which
+  consumes the compact layout and report) and the built-in linker's link-time
+  ICF path (`lang link --icf` / `lang link --min-size`).
 - `src/build/link_pipeline.{h,c}` wraps `src/backend/elf_exec.{h,c}` with the
   CLI-ready linker pipeline used by `lang link`, including executable, static
   PIE, relocatable and shared-object (`ET_DYN` with dynamic tables, PLT/GOT
@@ -398,18 +425,26 @@ functions reachable from `main`.
 - No array return types or struct/enum generic instances; zero-length arrays
   have IR length 0 for bounds checks; empty structs have a placeholder field.
 - Generated string concatenation allocates heap memory and does not free it.
-- Build-time `lang build --min-size` uses the IR pass `src/ir/min_size.c`.
-  Link-time minimization (`lang link --icf` / `lang link --min-size`,
-  `ELF_LINK_FLAG_ICF_SECTIONS` / `LANG_LINK_FLAG_ICF`) is section-granular and
-  size_pass-backed through `src/backend/elf_exec.c`: ICF folds identical live
-  `.text*` and `.rodata*` input sections with symbol/relocation rewriting and
-  ELF-accurate fixed-point verification, while the linker's own section GC
-  handles `--gc-sections` and `--min-size` dead removal. Functions fold
-  individually only when emitted in separate `.text.*` sections (the direct
-  backend emits one `.text` per object, so direct objects fold whole-`.text`
-  duplicates across objects); `.bss` is retained, writable data is never
-  folded, relocatable output ignores GC/ICF, and the size pass's packed
-  layout/size report is not used as the final image layout.
+- Build-time `lang build --min-size` uses the IR pass `src/ir/min_size.c`,
+  and direct x86-64 builds (`--min-size` / `--emit=elf`) then run the
+  section-level `src/backend/size_pass.c` stage in
+  `direct_x64_emit_executable_min_size_ex`: it consumes the size pass's
+  GC/ICF aliases and compact per-section layout, emits a stripped compact
+  freestanding executable (no `.eh_frame`/debug/section table) and fills
+  `DirectX64SizeStats`; if `size_pass.c` is absent it falls back to the
+  normal direct emitter.  Direct objects are emitted with per-function
+  `.text.<sanitized>` and per-constant `.rodata.<name>`/`.data.<name>`
+  sections, so link-time minimization (`lang link --icf` / `lang link
+  --min-size`, `ELF_LINK_FLAG_ICF_SECTIONS` / `LANG_LINK_FLAG_ICF`) folds
+  individual direct functions/constants through `src/backend/elf_exec.c`
+  with symbol/relocation rewriting and ELF-accurate fixed-point verification,
+  while the linker's section GC handles `--gc-sections` / `--min-size` dead
+  removal.  Limits: `.bss` stays a single retained section, writable data is
+  never folded, relocatable output ignores GC/ICF, the linker uses the size
+  pass alias/class result rather than its packed layout, and direct-object
+  DWARF sections keep deterministic flat-code-relative addresses (no debug
+  relocations).  Object `--min-size` still relies on the IR pass plus
+  per-section output and later link-time GC/ICF.
 - Direct, ARM64 and LLVM binaries are deterministic for identical inputs;
   direct and ARM64 objects/executables carry `.debug_line`, `.debug_info`,
   `.debug_abbrev`, `.debug_str`, and `.eh_frame` using the attached source

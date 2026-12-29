@@ -50,7 +50,15 @@ int direct_x64_emit_asm(const LangIrModule *mod, FILE *out,
 /* Emit a relocatable ELF64 object (ET_REL) for `mod`.  Object emission does
  * not require a `main` function and does not define a strong `_start`
  * startup symbol, so library/partial modules can be linked with an external
- * entry point (or with `lang link`'s automatic `main` startup). */
+ * entry point (or with `lang link`'s automatic `main` startup).
+ *
+ * Object layout uses separate `.text.<sanitized-name>` sections per function
+ * (including runtime helpers and trap blocks) and separate `.rodata.<name>` /
+ * `.data.<name>` sections per constant, with `.rela.<section>` relocations
+ * (PC32/PLT32/64) and a complete local/global symbol table, so link-time
+ * `--gc-sections` and `--icf` can drop or fold individual direct functions
+ * and constants.  `.bss` stays one NOBITS section (the linker always retains
+ * it).  Debug sections keep deterministic flat-code-relative addresses. */
 int direct_x64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
                            size_t *out_len, LangIrIssueList *issues);
 
@@ -65,6 +73,53 @@ int direct_x64_emit_object_ex(const LangIrModule *mod, int include_startup,
 /* Emit a runnable freestanding ELF64 executable (ET_EXEC) for `mod`. */
 int direct_x64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                                size_t *out_len, LangIrIssueList *issues);
+
+/* Deterministic section-level size report for the direct `--min-size` path
+ * (mirrors the `src/backend/size_pass.h` report for the direct section model:
+ * one code item per function/helper/trap/startup, one constant per data
+ * symbol). */
+typedef struct DirectX64SizeStats {
+  size_t input_functions;
+  size_t output_functions;
+  size_t dead_functions;
+  size_t folded_functions;
+  size_t input_constants;
+  size_t output_constants;
+  size_t dead_constants;
+  size_t merged_constants;
+  size_t input_code_bytes;
+  size_t input_data_bytes;
+  size_t live_code_bytes;
+  size_t live_data_bytes;
+  size_t dead_bytes;
+  size_t icf_saved_bytes;
+  size_t merged_saved_bytes;
+  size_t gross_saved_bytes;
+  size_t output_code_bytes;
+  size_t output_rodata_bytes;
+  size_t output_data_bytes;
+  size_t output_payload_bytes;
+  size_t output_image_bytes;
+} DirectX64SizeStats;
+
+/* Emit a compact freestanding ELF64 executable via the section-level
+ * `size_pass` GC/ICF/compact-layout stage.  `_start` is the GC root; dead
+ * functions/traps/helpers and unreferenced constants are removed, identical
+ * machine-code functions and read-only constants fold/merge, and output
+ * sections are packed in the size pass's deterministic compact layout (code
+ * and rodata share the R+X segment; writable data is placed in a page-aligned
+ * R+W segment).  DWARF/unwind metadata and the section header table are
+ * omitted in this size profile.  When `stats` is non-NULL it receives the
+ * deterministic size report.  If `size_pass.c` is not linked into the
+ * caller, this falls back to direct_x64_emit_executable() with zero stats. */
+int direct_x64_emit_executable_min_size_ex(const LangIrModule *mod,
+                                           uint8_t **out_buf,
+                                           size_t *out_len,
+                                           LangIrIssueList *issues,
+                                           DirectX64SizeStats *stats);
+int direct_x64_emit_executable_min_size(const LangIrModule *mod,
+                                        uint8_t **out_buf, size_t *out_len,
+                                        LangIrIssueList *issues);
 
 /* Release a buffer returned by direct_x64_emit_object/executable. */
 void direct_x64_free(uint8_t *buf);

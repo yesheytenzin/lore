@@ -1348,6 +1348,84 @@ def main():
         run_binary(direct_round, b"direct-link\n", 13)
         print("PASS: direct_x64-produced object link and execution")
 
+        # Per-function direct object sections: dead direct function GC,
+        # duplicate direct function ICF, symbol/relocation correctness,
+        # determinism and runtime parity.
+        synth_obj = tmp / "direct_sections.o"
+        run_cmd([direct, "emit-sections-obj", synth_obj])
+        si = parse_elf(synth_obj.read_bytes())
+        if si["type"] != ET_REL:
+            fail("per-function direct object is not ET_REL")
+        secnames = {s["name"] for s in si["sections"]}
+        for required in (".text.lang_fn_0_dead_fn",
+                         ".text.lang_fn_1_dup_a",
+                         ".text.lang_fn_2_dup_b", ".text.main",
+                         ".rela.text.main", ".symtab"):
+            if required not in secnames:
+                fail(f"per-function direct object missing {required}")
+        if any(n == ".text" for n in secnames):
+            fail("per-function direct object still has a single .text section")
+        for name in ("lang_fn_0_dead_fn", "lang_fn_1_dup_a",
+                     "lang_fn_2_dup_b", "main"):
+            if name not in si["syms"]:
+                fail(f"per-function direct object missing symbol {name}")
+        if not any(n.startswith(".rela.text.lang_fn_1_dup_a")
+                   for n in secnames):
+            fail("per-function direct object missing function relocation")
+        # Each function symbol must be defined in its own section.
+        seen_shndx = {}
+        for name in ("lang_fn_0_dead_fn", "lang_fn_1_dup_a",
+                     "lang_fn_2_dup_b", "main"):
+            shndx = si["syms"][name]["shndx"]
+            if shndx == 0 or shndx in seen_shndx:
+                fail(f"direct function symbols share/undef section: "
+                     f"{name} -> {shndx}")
+            seen_shndx[shndx] = name
+
+        direct_plain = tmp / "direct_sections_plain.bin"
+        direct_icf = tmp / "direct_sections_icf.bin"
+        direct_gc = tmp / "direct_sections_gc.bin"
+        direct_gcicf = tmp / "direct_sections_gcicf.bin"
+        direct_gcicf2 = tmp / "direct_sections_gcicf2.bin"
+        for out, flags in ((direct_plain, "0"), (direct_icf, "4"),
+                           (direct_gc, "2"), (direct_gcicf, "6"),
+                           (direct_gcicf2, "6")):
+            run_cmd([harness, "link-exe", out, "3", flags, "auto", "-",
+                     synth_obj])
+        if direct_gcicf.read_bytes() != direct_gcicf2.read_bytes():
+            fail("direct object --gc-sections --icf output not deterministic")
+        for out in (direct_plain, direct_icf, direct_gc, direct_gcicf):
+            run_binary(out, b"", 14)
+
+        pi = parse_elf(direct_plain.read_bytes())
+        ii = parse_elf(direct_icf.read_bytes())
+        gi = parse_elf(direct_gc.read_bytes())
+        gii = parse_elf(direct_gcicf.read_bytes())
+        if "lang_fn_0_dead_fn" not in pi["syms"]:
+            fail("plain link dropped direct dead function before GC")
+        if "lang_fn_0_dead_fn" in gi["syms"] or \
+                "lang_fn_0_dead_fn" in gii["syms"]:
+            fail("--gc-sections left dead direct function symbol")
+        if pi["syms"]["lang_fn_1_dup_a"]["value"] == \
+                pi["syms"]["lang_fn_2_dup_b"]["value"]:
+            fail("plain link already folded duplicate direct functions")
+        if ii["syms"]["lang_fn_1_dup_a"]["value"] != \
+                ii["syms"]["lang_fn_2_dup_b"]["value"]:
+            fail("--icf did not fold identical direct functions")
+        if gii["syms"]["lang_fn_1_dup_a"]["value"] != \
+                gii["syms"]["lang_fn_2_dup_b"]["value"]:
+            fail("--gc-sections --icf did not fold identical direct functions")
+        if section_by_name(ii, ".text")["size"] >= \
+                section_by_name(pi, ".text")["size"]:
+            fail("--icf did not shrink direct .text")
+        if section_by_name(gi, ".text")["size"] >= \
+                section_by_name(pi, ".text")["size"]:
+            fail("--gc-sections did not shrink direct .text")
+        if section_by_name(gii, ".text")["size"] >= \
+                section_by_name(ii, ".text")["size"]:
+            fail("direct GC+ICF .text not smaller than ICF only")
+        print("PASS: direct per-function section GC/ICF, symbols and parity")
+
         print("ALL LINK PIPELINE TESTS PASSED")
         return 0
     finally:

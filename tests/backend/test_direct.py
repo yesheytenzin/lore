@@ -197,6 +197,152 @@ fn main() -> i32 { f64 x = 1.0 / 0.0; print_i64(x as i64); return 0; }
         pe = run_exe(e1)
         check(pe.returncode == 0 and pe.stdout == "55\n", f"elf run: {pe}")
 
+        # Per-function/per-constant object sections + link-time GC/ICF.
+        sec_src = os.path.join(tmp, "sections.lore")
+        with open(sec_src, "w", encoding="utf-8") as f:
+            f.write(
+                "fn dup_a(x: i32) -> i32 { return x * 3 + 1; }\n"
+                "fn dup_b(y: i32) -> i32 { return y * 3 + 1; }\n"
+                "fn main() -> i32 {\n"
+                "  print_str(\"sections\");\n"
+                "  print_nl();\n"
+                "  print_i32(dup_a(4));\n"
+                "  print_nl();\n"
+                "  print_i32(dup_b(5));\n"
+                "  print_nl();\n"
+                "  return 0;\n"
+                "}\n")
+        sec_obj = os.path.join(tmp, "sections.o")
+        sec_obj2 = os.path.join(tmp, "sections2.o")
+        for out in (sec_obj, sec_obj2):
+            p = run([LANG, "build", "--emit=obj", "-o", out, sec_src])
+            check(p.returncode == 0, f"section object emit failed: {p.stderr}")
+        check(open(sec_obj, "rb").read() == open(sec_obj2, "rb").read(),
+              "per-section object not deterministic")
+
+        secs = run(["readelf", "-SW", sec_obj]).stdout
+        for name in (".text.main", ".text.lang_fn_0_dup_a",
+                     ".text.lang_fn_1_dup_b", ".rodata.lang_str_data_0",
+                     ".data.lang_str_desc_0", ".rela.text.main",
+                     ".rela.data.lang_str_desc_0", ".symtab"):
+            check(name in secs, f"per-section object missing {name}:\n{secs}")
+        syms = run(["readelf", "-sW", sec_obj]).stdout
+        for sym in ("main", "lang_fn_0_dup_a", "lang_fn_1_dup_b",
+                    "__lang_rt_print_i32"):
+            check(sym in syms, f"per-section object missing symbol {sym}")
+        rels = run(["readelf", "-rW", sec_obj]).stdout
+        check("R_X86_64_PLT32" in rels and "R_X86_64_64" in rels and
+              "lang_fn_0_dup_a" in rels and "lang_str_data_0" in rels,
+              f"per-section object relocations wrong:\n{rels}")
+
+        def ph_filesz(path, flags_mask):
+            data = open(path, "rb").read()
+            import struct as _struct
+            phoff = _struct.unpack_from("<Q", data, 32)[0]
+            phentsize = _struct.unpack_from("<H", data, 54)[0]
+            phnum = _struct.unpack_from("<H", data, 56)[0]
+            for i in range(phnum):
+                off = phoff + i * phentsize
+                _t, fl, _o, _v, _p, fsz = _struct.unpack_from(
+                    "<IIQQQQ", data, off)
+                if fl & flags_mask == flags_mask:
+                    return fsz
+            raise AssertionError(f"no PT_LOAD with flags {flags_mask}")
+
+        want_sec_out = "sections\n13\n16\n"
+        linked_files = {}
+        for label, flags in (("plain", []), ("icf", ["--icf"]),
+                             ("gc", ["--gc-sections"]),
+                             ("min", ["--min-size"])):
+            out = os.path.join(tmp, f"sections_{label}")
+            linked_files[label] = out
+            p = run([LANG, "link", *flags, "-o", out, sec_obj])
+            check(p.returncode == 0,
+                  f"link {label} failed: {p.stderr}")
+            r = run_exe(out)
+            check(r.returncode == 0 and r.stdout == want_sec_out,
+                  f"link {label} execution failed: {r!r}")
+        # Determinism of link flags.
+        out_a = os.path.join(tmp, "sections_min_a")
+        out_b = os.path.join(tmp, "sections_min_b")
+        for out in (out_a, out_b):
+            p = run([LANG, "link", "--min-size", "-o", out, sec_obj])
+            check(p.returncode == 0, f"link min determinism failed: {p.stderr}")
+        check(open(out_a, "rb").read() == open(out_b, "rb").read(),
+              "link --min-size output not deterministic")
+
+        # ICF folds identical direct functions; GC removes dead direct
+        # functions/trap/constant sections and their referenced rodata.
+        none_sz = ph_filesz(linked_files["plain"], 1)
+        icf_sz = ph_filesz(linked_files["icf"], 1)
+        gc_sz = ph_filesz(linked_files["gc"], 1)
+        min_sz = ph_filesz(linked_files["min"], 1)
+        check(icf_sz < none_sz,
+              f"--icf did not fold direct duplicate functions: "
+              f"{icf_sz} vs {none_sz}")
+        check(gc_sz < none_sz,
+              f"--gc-sections did not drop direct dead sections: "
+              f"{gc_sz} vs {none_sz}")
+        check(min_sz < gc_sz and min_sz < icf_sz,
+              f"--min-size not smallest: min={min_sz} gc={gc_sz} "
+              f"icf={icf_sz}")
+        none_bytes = open(linked_files["plain"], "rb").read()
+        gc_bytes = open(linked_files["gc"], "rb").read()
+        check(b"R0003" in none_bytes and b"R0003" not in gc_bytes,
+              "--gc-sections did not drop unreachable direct trap data")
+        check(b"__lang_rt_str_cmp" not in gc_bytes,
+              "--gc-sections left unreachable direct function bytes")
+
+        # Relocatable round-trip of per-section direct object still executes.
+        merged = os.path.join(tmp, "sections_merged.o")
+        p = run([LANG, "link", "--relocatable", "-o", merged, sec_obj])
+        check(p.returncode == 0, f"relocatable merge failed: {p.stderr}")
+        rt = os.path.join(tmp, "sections_roundtrip")
+        p = run([LANG, "link", "--min-size", "-o", rt, merged])
+        check(p.returncode == 0, f"roundtrip link failed: {p.stderr}")
+        r = run_exe(rt)
+        check(r.returncode == 0 and r.stdout == want_sec_out,
+              f"roundtrip execution failed: {r!r}")
+
+        # Direct --min-size executable path (size_pass compact layout):
+        # smaller than the default direct executable, deterministic, and
+        # runtime/stderr/exit parity with the normal direct build.
+        fib_src = os.path.join(ROOT, "tests/vm/fib.lore")
+        fib_regular = os.path.join(tmp, "fib_regular")
+        fib_min = os.path.join(tmp, "fib_min")
+        fib_min2 = os.path.join(tmp, "fib_min2")
+        fib_emit_min = os.path.join(tmp, "fib_emit_min")
+        p = run([LANG, "build", fib_src, "-o", fib_regular])
+        check(p.returncode == 0, f"regular fib build failed: {p.stderr}")
+        for out in (fib_min, fib_min2):
+            p = run([LANG, "build", "--min-size", fib_src, "-o", out])
+            check(p.returncode == 0, f"min-size fib build failed: {p.stderr}")
+        p = run([LANG, "build", "--min-size", "--emit=elf", fib_src,
+                 "-o", fib_emit_min])
+        check(p.returncode == 0, f"min-size emit=elf failed: {p.stderr}")
+        check(open(fib_min, "rb").read() == open(fib_min2, "rb").read(),
+              "direct --min-size executable not deterministic")
+        check(open(fib_min, "rb").read() == open(fib_emit_min, "rb").read(),
+              "direct --min-size build differs from --emit=elf")
+        check(os.path.getsize(fib_min) < os.path.getsize(fib_regular),
+              "direct --min-size executable not smaller")
+        for out in (fib_regular, fib_min):
+            r = run_exe(out)
+            check((r.returncode, r.stdout) == (0, "55\n"),
+                  f"fib build {out} mismatch: {r!r}")
+        ph = run(["readelf", "-lW", fib_min]).stdout
+        check("INTERP" not in ph and "RWE" not in ph,
+              f"min-size fib segment flags wrong:\n{ph}")
+        # Trap parity through the direct min-size path.
+        trap_min = os.path.join(tmp, "trap_min")
+        p = run([LANG, "build", "--min-size",
+                 os.path.join(ROOT, "tests/conformance/trap_bounds.lore"),
+                 "-o", trap_min])
+        check(p.returncode == 0, f"min-size trap build failed: {p.stderr}")
+        pt = run_exe(trap_min)
+        check(pt.returncode == 101 and "R0001" in pt.stderr,
+              f"min-size trap parity failed: {pt!r}")
+
     print("direct backend tests: OK")
     return 0
 

@@ -252,24 +252,24 @@ The two passes are intentionally layered:
   backends) and understands IR signatures, calls, globals and strings.
 - `size_pass` runs **at native-data level**, after code generation, where
   functions have machine-code bytes and relocations and constants have raw
-  bytes. It is the freestanding ELF layout/ICF stage (for example for a future
-  `elf_x64` executable writer or `--emit=obj` size profile) and reports exact
+  bytes. It is the freestanding ELF layout/ICF stage and reports exact
   packed-image bytes.
 
-No `LangIrModule -> SpInput` adapter helper was added in this change. The IR
-has no per-function native byte buffers or relocation records yet, and the
-current direct x64 backend emits straight into its internal `Cg` image rather
-than exposing per-function byte/reloc descriptions. Feeding `size_pass`
-faithfully therefore requires a backend change (exposing per-function code
-bytes and call/data relocations) that was outside this new-files-only change;
-duplicating an approximate IR-to-bytes translation would not reflect real
-native layout and could disagree with the backend. Once a backend exposes
-those descriptions (and a true freestanding size profile has a linker/section
-model), an adapter can populate `SpInput` with one `CODE` section per function
-group, `RODATA` strings, `DATA` globals and relocations for calls/constants,
-call `size_pass_run()`, and consume its `report` and packed layout. In the
-meantime `min_size`'s `LangIrMinSizeStats` provides deterministic IR-level
-counts suitable for tests and receipts.
+The direct x86-64 backend now exposes per-function code segments (recorded in
+`Cg.csegs`) and per-constant data symbols, and has a faithful internal
+converter to `SpInput` inside `direct_x64_emit_executable_min_size_ex()`:
+functions/runtime helpers/traps/startup become `CODE` functions, per-symbol
+rodata/data/bss become constants, code fixups become PC32 relocations, data
+descriptor pointers become ABS64 relocations, and `_start` is the GC root.
+`size_pass_run()` drives GC, ICF/constant merging and compact layout; the
+direct writer emits a compatible stripped `ET_EXEC` from the result (code +
+rodata in the R+X segment, page-aligned R+W data, no debug/unwind/section
+header table) and reports `DirectX64SizeStats`.  `lang build --min-size`
+(and `--emit=elf`) uses this path; `lang build --min-size --emit=obj` uses the
+IR pass plus per-function/per-constant object sections so link-time
+`--gc-sections` / `--icf` / `--min-size` can collect/fold them individually.
+`min_size`'s `LangIrMinSizeStats` still provides deterministic IR-level
+counts, and `DirectX64SizeStats` provides the native section-level report.
 
 ## Tests
 
@@ -329,5 +329,13 @@ python3 tests/backend/test_min_size.py
   the IR requires extending `global_externally_visible()` first. The same
   caveat applies to externally visible type metadata if the IR ever gains it.
 - Wired into the CLI: `lang build --min-size` applies this pass for the
-  direct/ARM64/fast emitters and `--emit=ir|asm|obj|elf`; the section-level
-  `size_pass` remains a separate foundation for future link-time GC.
+  direct/ARM64/fast/LLVM emitters and `--emit=ir|asm|obj|elf`; for direct
+  x86-64 executable/`--emit=elf` output the section-level `size_pass` then
+  runs GC/ICF/compact layout (`direct_x64_emit_executable_min_size_ex`,
+  `DirectX64SizeStats`), and direct objects plus `lang link --gc-sections` /
+  `--icf` / `--min-size` provide per-function/per-constant link-time
+  collection and folding.  Other backends do not consume `size_pass` yet.
+  The direct min-size executable path keeps `.bss` symbols unmerged via
+  unique model tags, never folds writable data, omits DWARF/unwind/section
+  headers, and falls back to the normal direct executable if `size_pass.c` is
+  not linked into a standalone harness.

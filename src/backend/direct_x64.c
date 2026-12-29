@@ -11,6 +11,7 @@
 #include "../ir/ssa.h"
 #include "dwarf_line.h"
 #include "dwarf_info.h"
+#include "size_pass.h"
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -48,6 +49,14 @@ extern int dwarf_info_build(const DwarfInfoModule *mod,
                             uint8_t **out_str, size_t *out_str_len,
                             uint8_t **out_eh_frame,
                             size_t *out_eh_frame_len) __attribute__((weak));
+/* Standalone direct-backend drivers/tests may link direct_x64.c without
+ * size_pass.c; weak references let the min-size emitter fall back cleanly. */
+extern int size_pass_run(const SpInput *input, SpResult *out)
+    __attribute__((weak));
+extern void size_pass_result_init(SpResult *result)
+    __attribute__((weak));
+extern void size_pass_result_free(SpResult *result)
+    __attribute__((weak));
 #endif
 
 /* ---------------------------------------------------------------------- */
@@ -232,6 +241,19 @@ typedef struct DFunc {
   uint32_t frame_size;
 } DFunc;
 
+/* One emitted code segment.  Every function (and each runtime helper, trap
+ * block and the startup stub) is emitted contiguously in the flat code
+ * buffer and recorded as a separate ELF `.text.<sanitized>` section for
+ * object output, so the linker can garbage-collect and ICF-fold individual
+ * functions. */
+typedef struct CodeSeg {
+  char *name;    /* primary symbol/label name (owned) */
+  char *secname; /* ".text.<sanitized>" (owned) */
+  size_t start;
+  int csym;      /* primary CodeSym id, or -1 for trap blocks */
+  int align;
+} CodeSeg;
+
 typedef struct Cg {
   Buf code;
   Buf text;
@@ -305,6 +327,10 @@ typedef struct Cg {
   DFunc *dfuncs;
   size_t n_dfuncs;
   size_t cap_dfuncs;
+  /* Emitted code segments (per-function sections for object output). */
+  CodeSeg *csegs;
+  size_t n_csegs;
+  size_t cap_csegs;
 } Cg;
 
 static void cg_fail(Cg *cg, const char *msg) {
@@ -503,6 +529,81 @@ static void cg_codesym_define(Cg *cg, int id, int global, int is_func) {
   cg->csyms[id].is_func = is_func;
 }
 
+static char *cg_strdup(const char *s) {
+  if (s == NULL) {
+    s = "";
+  }
+  size_t n = strlen(s) + 1u;
+  char *p = (char *)malloc(n);
+  if (p != NULL) {
+    memcpy(p, s, n);
+  }
+  return p;
+}
+
+/* Record the start of a new code segment in the flat code buffer.  The
+ * segment extends to the next segment start (or the final code length), and
+ * its `.text.<sanitized>` section name is unique per primary symbol. */
+static void cg_code_seg_add(Cg *cg, const char *name, int csym) {
+  if (cg->failed) {
+    return;
+  }
+  if (cg->n_csegs == cg->cap_csegs) {
+    size_t nc = cg->cap_csegs == 0 ? 32u : cg->cap_csegs * 2u;
+    CodeSeg *grown =
+        (CodeSeg *)realloc(cg->csegs, nc * sizeof(CodeSeg));
+    if (grown == NULL) {
+      cg_fail(cg, "out of memory recording code segments");
+      return;
+    }
+    cg->csegs = grown;
+    cg->cap_csegs = nc;
+  }
+  const char *src = name != NULL ? name : "seg";
+  size_t n = strlen(src);
+  char *secname = (char *)malloc(sizeof(".text.") + n + 16u);
+  char *symname = cg_strdup(src);
+  if (secname == NULL || symname == NULL) {
+    free(secname);
+    free(symname);
+    cg_fail(cg, "out of memory recording code segments");
+    return;
+  }
+  size_t pos = 0;
+  memcpy(secname, ".text.", 6u);
+  pos = 6u;
+  if (n == 0u) {
+    secname[pos++] = 'f';
+  }
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)src[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_') {
+      secname[pos++] = (char)c;
+    } else {
+      secname[pos++] = '_';
+    }
+  }
+  secname[pos] = '\0';
+  /* Guard against a sanitized collision by appending the segment index. */
+  int clash = 0;
+  for (size_t i = 0; i < cg->n_csegs; i++) {
+    if (strcmp(cg->csegs[i].secname, secname) == 0) {
+      clash = 1;
+      break;
+    }
+  }
+  if (clash != 0) {
+    pos += (size_t)snprintf(secname + pos, 16u, "_%zu", cg->n_csegs);
+  }
+  CodeSeg *seg = &cg->csegs[cg->n_csegs++];
+  seg->name = symname;
+  seg->secname = secname;
+  seg->start = cg->code.len;
+  seg->csym = csym;
+  seg->align = 16;
+}
+
 static int cg_begin_code(Cg *cg, const char *name, int global, int is_func) {
   int id = cg_codesym_get(cg, name);
   if (cg->failed) {
@@ -516,7 +617,30 @@ static int cg_begin_code(Cg *cg, const char *name, int global, int is_func) {
   }
   cg_textf(cg, "%s:\n", name);
   cg_codesym_define(cg, id, global, is_func);
+  cg_code_seg_add(cg, name, id);
   return id;
+}
+
+static size_t cg_code_seg_end(const Cg *cg, size_t idx) {
+  if (idx + 1u < cg->n_csegs) {
+    return cg->csegs[idx + 1u].start;
+  }
+  return cg->code.len;
+}
+
+/* Locate the code segment containing absolute flat-code offset `off`. */
+static int cg_code_seg_for_off(const Cg *cg, size_t off, size_t *local) {
+  for (size_t i = 0; i < cg->n_csegs; i++) {
+    size_t start = cg->csegs[i].start;
+    size_t end = cg_code_seg_end(cg, i);
+    if (off >= start && off < end) {
+      if (local != NULL) {
+        *local = off - start;
+      }
+      return (int)i;
+    }
+  }
+  return -1;
 }
 
 static size_t cg_label_new(Cg *cg) {
@@ -5458,19 +5582,32 @@ static void emit_trap_block(Cg *cg, size_t label, int dsym, size_t len,
 }
 
 static void emit_traps(Cg *cg) {
-  emit_trap_block(cg, cg->lbl_trap_r0001, cg->ds_msg_r0001, cg->len_r0001,
-                  101);
-  emit_trap_block(cg, cg->lbl_trap_r0002, cg->ds_msg_r0002, cg->len_r0002,
-                  101);
-  emit_trap_block(cg, cg->lbl_trap_cast, cg->ds_msg_cast_range,
-                  cg->len_cast_range, 101);
-  emit_trap_block(cg, cg->lbl_trap_r0003, cg->ds_msg_r0003, cg->len_r0003,
-                  101);
-  emit_trap_block(cg, cg->lbl_trap_assert, cg->ds_msg_assert,
-                  cg->len_assert, 1);
-  emit_trap_block(cg, cg->lbl_trap_contract, cg->ds_msg_contract,
-                  cg->len_contract, 101);
-  emit_trap_block(cg, cg->lbl_trap_oom, cg->ds_msg_oom, cg->len_oom, 1);
+  struct {
+    const char *name;
+    size_t label;
+    int dsym;
+    size_t len;
+    int code;
+  } traps[7] = {
+      {"lang_trap_r0001", cg->lbl_trap_r0001, cg->ds_msg_r0001,
+       cg->len_r0001, 101},
+      {"lang_trap_r0002", cg->lbl_trap_r0002, cg->ds_msg_r0002,
+       cg->len_r0002, 101},
+      {"lang_trap_cast", cg->lbl_trap_cast, cg->ds_msg_cast_range,
+       cg->len_cast_range, 101},
+      {"lang_trap_r0003", cg->lbl_trap_r0003, cg->ds_msg_r0003,
+       cg->len_r0003, 101},
+      {"lang_trap_assert", cg->lbl_trap_assert, cg->ds_msg_assert,
+       cg->len_assert, 1},
+      {"lang_trap_contract", cg->lbl_trap_contract, cg->ds_msg_contract,
+       cg->len_contract, 101},
+      {"lang_trap_oom", cg->lbl_trap_oom, cg->ds_msg_oom, cg->len_oom, 1},
+  };
+  for (size_t i = 0; i < 7u; i++) {
+    cg_code_seg_add(cg, traps[i].name, -1);
+    emit_trap_block(cg, traps[i].label, traps[i].dsym, traps[i].len,
+                    traps[i].code);
+  }
 }
 
 static void emit_start(Cg *cg, const LangIrModule *mod, size_t main_idx) {
@@ -5517,6 +5654,11 @@ static void cg_free(Cg *cg) {
     free(cg->dfuncs[i].name);
   }
   free(cg->dfuncs);
+  for (size_t i = 0; i < cg->n_csegs; i++) {
+    free(cg->csegs[i].name);
+    free(cg->csegs[i].secname);
+  }
+  free(cg->csegs);
   free(cg->fixups);
   free(cg->label_off);
   free(cg->str_data);
@@ -5892,16 +6034,6 @@ static int objsyms_add(ObjSyms *st, uint32_t name, uint8_t bind,
   return (int)st->n++;
 }
 
-static int data_sec_to_obj_sec(int sec) {
-  if (sec == SEC_RODATA) {
-    return O_RODATA;
-  }
-  if (sec == SEC_DATA) {
-    return O_DATA;
-  }
-  return O_BSS;
-}
-
 static size_t place_section(Buf *out, const uint8_t *data, size_t len,
                             size_t align) {
   if (out->oom) {
@@ -5938,162 +6070,644 @@ static void write_shdr(Buf *out, size_t at, uint32_t name, uint32_t type,
   buf_patch64(out, at + 56u, entsize);
 }
 
+/* ELF relocation types used by direct object sections. */
+enum {
+  OBJ_R_X86_64_64 = 1u,
+  OBJ_R_X86_64_PC32 = 2u,
+  OBJ_R_X86_64_PLT32 = 4u
+};
+
+typedef struct ObjReloc {
+  size_t off;    /* offset within the source section */
+  int sym_kind;  /* 0 = text segment section symbol, 1 = dsym, 2 = csym */
+  int sym_id;
+  uint32_t type;
+  int64_t addend;
+} ObjReloc;
+
+typedef struct ObjRelocList {
+  ObjReloc *v;
+  size_t n;
+  size_t cap;
+} ObjRelocList;
+
+static int obj_reloc_add(ObjRelocList *l, size_t off, int sym_kind,
+                         int sym_id, uint32_t type, int64_t addend) {
+  if (l->n == l->cap) {
+    size_t nc = l->cap == 0 ? 16u : l->cap * 2u;
+    ObjReloc *grown = (ObjReloc *)realloc(l->v, nc * sizeof(ObjReloc));
+    if (grown == NULL) {
+      return -1;
+    }
+    l->v = grown;
+    l->cap = nc;
+  }
+  ObjReloc *r = &l->v[l->n++];
+  r->off = off;
+  r->sym_kind = sym_kind;
+  r->sym_id = sym_id;
+  r->type = type;
+  r->addend = addend;
+  return 0;
+}
+
+typedef struct ObjSecOut {
+  char *name;
+  uint32_t type;
+  uint64_t flags;
+  uint64_t align;
+  uint64_t entsize;
+  uint32_t link;
+  uint32_t info;
+  Buf content;
+  uint64_t size; /* logical size (content length, or .bss size) */
+  int is_nobits;
+} ObjSecOut;
+
+static char *obj_section_name(const char *prefix, const char *name) {
+  const char *p = prefix != NULL ? prefix : "";
+  const char *n = name != NULL ? name : "obj";
+  size_t plen = strlen(p);
+  size_t nlen = strlen(n);
+  char *out = (char *)malloc(plen + nlen + 1u);
+  if (out == NULL) {
+    return NULL;
+  }
+  memcpy(out, p, plen);
+  for (size_t i = 0; i < nlen; i++) {
+    unsigned char c = (unsigned char)n[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_') {
+      out[plen + i] = (char)c;
+    } else {
+      out[plen + i] = '_';
+    }
+  }
+  out[plen + nlen] = '\0';
+  return out;
+}
+
+static char *obj_rela_name(const char *target) {
+  const char *t = target != NULL ? target : "";
+  size_t n = strlen(t) + sizeof(".rela.");
+  char *out = (char *)malloc(n);
+  if (out == NULL) {
+    return NULL;
+  }
+  if (t[0] == '.') {
+    (void)snprintf(out, n, ".rela%s", t);
+  } else {
+    (void)snprintf(out, n, ".rela.%s", t);
+  }
+  return out;
+}
+
+static int obj_sec_set_name(ObjSecOut *sec, char *owned) {
+  if (owned == NULL) {
+    return -1;
+  }
+  sec->name = owned;
+  return 0;
+}
+
+/* Write one direct object section as a standalone ELF section. */
 static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   *out_buf = NULL;
   *out_len = 0;
-  if (cg_resolve_code(cg, 0, 0, 0) != 0) {
-    return 1;
-  }
   if (cg->code.oom || cg->text.oom || cg->secs[SEC_RODATA].oom ||
       cg->secs[SEC_DATA].oom || cg->secs[SEC_BSS].oom) {
     cg_fail(cg, "out of memory emitting ELF object");
     return 1;
   }
   int rc = 0;
+  size_t nseg = cg->n_csegs;
+  size_t nd = cg->n_dsyms;
+  size_t ncs = cg->n_csyms;
+  ObjRelocList *seg_rel = (ObjRelocList *)calloc(
+      nseg == 0 ? 1u : nseg, sizeof(ObjRelocList));
+  ObjRelocList *dsym_rel = (ObjRelocList *)calloc(
+      nd == 0 ? 1u : nd, sizeof(ObjRelocList));
+  int *seg_sec = (int *)calloc(nseg == 0 ? 1u : nseg, sizeof(int));
+  int *dsym_sec = (int *)calloc(nd == 0 ? 1u : nd, sizeof(int));
+  int *seg_rela = (int *)calloc(nseg == 0 ? 1u : nseg, sizeof(int));
+  int *dsym_rela = (int *)calloc(nd == 0 ? 1u : nd, sizeof(int));
+  int *seg_secsym = (int *)calloc(nseg == 0 ? 1u : nseg, sizeof(int));
+  int *dsym_sym = (int *)calloc(nd == 0 ? 1u : nd, sizeof(int));
+  int *csym_sym = (int *)calloc(ncs == 0 ? 1u : ncs, sizeof(int));
+  ObjSecOut *sec = NULL;
+  uint64_t *sec_off = NULL;
+  uint32_t *shname = NULL;
   ObjSyms st;
   memset(&st, 0, sizeof(st));
-  if (buf_u8(&st.str, 0) != 0) {
-    cg_fail(cg, "out of memory");
-    return 1;
-  }
-  if (objsyms_add(&st, 0, 0, 0, 0, 0, 0) < 0) { /* null symbol */
-    rc = 1;
-  }
-  /* Section symbols (local). */
-  if (rc == 0 && objsyms_add(&st, 0, 0, 3, (uint16_t)O_TEXT, 0, 0) < 0) {
-    rc = 1;
-  }
-  if (rc == 0 && objsyms_add(&st, 0, 0, 3, (uint16_t)O_RODATA, 0, 0) < 0) {
-    rc = 1;
-  }
-  if (rc == 0 && objsyms_add(&st, 0, 0, 3, (uint16_t)O_DATA, 0, 0) < 0) {
-    rc = 1;
-  }
-  if (rc == 0 && objsyms_add(&st, 0, 0, 3, (uint16_t)O_BSS, 0, 0) < 0) {
-    rc = 1;
-  }
-  int *data_idx = (int *)calloc(cg->n_dsyms == 0 ? 1u : cg->n_dsyms,
-                                sizeof(int));
-  int *code_idx = (int *)calloc(cg->n_csyms == 0 ? 1u : cg->n_csyms,
-                                sizeof(int));
-  if (data_idx == NULL || code_idx == NULL) {
-    free(data_idx);
-    free(code_idx);
-    free(st.v);
-    buf_free(&st.str);
-    cg_fail(cg, "out of memory");
-    return 1;
-  }
-  for (size_t i = 0; i < cg->n_dsyms && rc == 0; i++) {
-    const DataSym *ds = &cg->dsyms[i];
-    uint32_t name = strtab_add(&st.str, ds->name);
-    data_idx[i] = objsyms_add(&st, name, 0, 1,
-                              (uint16_t)data_sec_to_obj_sec(ds->sec),
-                              (uint64_t)ds->off, (uint64_t)ds->size);
-    if (data_idx[i] < 0 || st.str.oom) {
-      rc = 1;
-    }
-  }
-  uint32_t first_global = (uint32_t)st.n;
-  for (size_t i = 0; i < cg->n_csyms && rc == 0; i++) {
-    const CodeSym *cs = &cg->csyms[i];
-    int need_sym = 0;
-    if (cs->defined && cs->global) {
-      uint32_t name = strtab_add(&st.str, cs->name);
-      code_idx[i] = objsyms_add(&st, name, 1, 2, (uint16_t)O_TEXT,
-                                (uint64_t)cs->off, 0u);
-      need_sym = 1;
-    } else if (!cs->defined) {
-      uint32_t name = strtab_add(&st.str, cs->name);
-      code_idx[i] = objsyms_add(&st, name, 1, 0, 0u, 0u, 0u);
-      need_sym = 1;
-    } else {
-      code_idx[i] = -1;
-    }
-    if ((need_sym && code_idx[i] < 0) || st.str.oom) {
-      rc = 1;
-    }
-  }
-  /* Relocations. */
-  Buf rela_text;
-  Buf rela_data;
-  memset(&rela_text, 0, sizeof(rela_text));
-  memset(&rela_data, 0, sizeof(rela_data));
-  for (size_t i = 0; i < cg->n_fixups && rc == 0; i++) {
-    const Fixup *f = &cg->fixups[i];
-    if (f->kind == FIX_RIP_DSYM) {
-      int sym = data_idx[f->id];
-      uint64_t info = ((uint64_t)(uint32_t)sym << 32) | 2u;
-      (void)buf_u64(&rela_text, (uint64_t)f->off);
-      (void)buf_u64(&rela_text, info);
-      (void)buf_u64(&rela_text, (uint64_t)(f->addend - 4));
-    } else if (f->kind == FIX_CSYM) {
-      const CodeSym *cs = &cg->csyms[f->id];
-      if (!cs->defined) {
-        int sym = code_idx[f->id];
-        if (sym < 0) {
-          rc = 1;
-          break;
-        }
-        uint64_t info = ((uint64_t)(uint32_t)sym << 32) | 4u;
-        (void)buf_u64(&rela_text, (uint64_t)f->off);
-        (void)buf_u64(&rela_text, info);
-        (void)buf_u64(&rela_text, (uint64_t)(f->addend - 4));
-      }
-    }
-  }
-  for (size_t i = 0; i < cg->n_drelocs && rc == 0; i++) {
-    const DataReloc *dr = &cg->drelocs[i];
-    if (dr->sec != SEC_DATA) {
-      rc = 1;
-      break;
-    }
-    int sym = data_idx[dr->target];
-    uint64_t info = ((uint64_t)(uint32_t)sym << 32) | 1u;
-    (void)buf_u64(&rela_data, (uint64_t)dr->off);
-    (void)buf_u64(&rela_data, info);
-    (void)buf_u64(&rela_data, (uint64_t)dr->addend);
-  }
-  if (rela_text.oom || rela_data.oom) {
-    rc = 1;
-  }
-  Buf symtab;
-  memset(&symtab, 0, sizeof(symtab));
-  if (rc == 0) {
-    for (size_t i = 0; i < st.n && !symtab.oom; i++) {
-      const ObjSymEntry *e = &st.v[i];
-      (void)buf_u32(&symtab, e->name);
-      (void)buf_u8(&symtab, e->info);
-      (void)buf_u8(&symtab, e->other);
-      (void)buf_u16(&symtab, e->shndx);
-      (void)buf_u64(&symtab, e->value);
-      (void)buf_u64(&symtab, e->size);
-    }
-    if (symtab.oom) {
-      rc = 1;
-    }
-  }
-  /* Section-name string table. */
-  Buf shstr;
-  memset(&shstr, 0, sizeof(shstr));
-  (void)buf_u8(&shstr, 0);
-  const char *secnames[O_SECCOUNT] = {
-      "",          ".text",        ".rodata",     ".data",
-      ".bss",      ".rela.text",   ".rela.data",  ".symtab",
-      ".strtab",   ".shstrtab",    ".note.GNU-stack", ".debug_line",
-      ".debug_info", ".debug_abbrev", ".debug_str", ".eh_frame"};
-  uint32_t shname[O_SECCOUNT];
-  shname[O_NULL] = 0;
-  for (int i = 1; i < O_SECCOUNT; i++) {
-    shname[i] = strtab_add(&shstr, secnames[i]);
-  }
-  if (shstr.oom || shstr.len < 1u) {
-    rc = 1;
-  }
   uint8_t *debug_data = NULL;
   size_t debug_len = 0u;
   DwarfSections dw;
   memset(&dw, 0, sizeof(dw));
+  if (seg_rel == NULL || dsym_rel == NULL || seg_sec == NULL ||
+      dsym_sec == NULL || seg_rela == NULL || dsym_rela == NULL ||
+      seg_secsym == NULL || dsym_sym == NULL || csym_sym == NULL) {
+    cg_fail(cg, "out of memory emitting ELF object");
+    rc = 1;
+    goto done;
+  }
+  for (size_t i = 0; i < nseg; i++) {
+    seg_rela[i] = -1;
+    seg_secsym[i] = -1;
+  }
+  for (size_t i = 0; i < nd; i++) {
+    dsym_rela[i] = -1;
+    dsym_sym[i] = -1;
+  }
+  for (size_t i = 0; i < ncs; i++) {
+    csym_sym[i] = -1;
+  }
+
+  /* Map code fixups to per-segment relocations.  Every cross-section and
+   * internal control-flow reference becomes an ELF relocation so the linker
+   * can move/fold sections independently; executable emission still patches
+   * the flat buffers directly. */
+  for (size_t i = 0; i < cg->n_fixups && rc == 0; i++) {
+    const Fixup *f = &cg->fixups[i];
+    size_t local = 0;
+    int sseg = cg_code_seg_for_off(cg, f->off, &local);
+    if (sseg < 0) {
+      cg_fail(cg, "fixup outside emitted code segments");
+      rc = 1;
+      break;
+    }
+    size_t send = cg_code_seg_end(cg, (size_t)sseg);
+    size_t sstart = cg->csegs[sseg].start;
+    if (f->off < sstart || send - f->off < 4u) {
+      cg_fail(cg, "fixup relocation field out of range");
+      rc = 1;
+      break;
+    }
+    if (f->kind == FIX_LABEL) {
+      if (f->id < 0 || (size_t)f->id >= cg->n_labels ||
+          cg->label_off[f->id] == SIZE_MAX) {
+        cg_fail(cg, "unresolved internal label");
+        rc = 1;
+        break;
+      }
+      size_t toff = cg->label_off[f->id];
+      size_t tlocal = 0;
+      int tseg = cg_code_seg_for_off(cg, toff, &tlocal);
+      if (tseg < 0) {
+        cg_fail(cg, "internal label outside emitted code segments");
+        rc = 1;
+        break;
+      }
+      int64_t addend = (int64_t)tlocal - 4 + f->addend;
+      if (obj_reloc_add(&seg_rel[sseg], local, 0, tseg,
+                        OBJ_R_X86_64_PC32, addend) != 0) {
+        cg_fail(cg, "out of memory emitting ELF object");
+        rc = 1;
+      }
+    } else if (f->kind == FIX_CSYM) {
+      if (f->id < 0 || (size_t)f->id >= cg->n_csyms) {
+        cg_fail(cg, "invalid code symbol fixup");
+        rc = 1;
+        break;
+      }
+      const CodeSym *cs = &cg->csyms[f->id];
+      if (!cs->defined) {
+        if (obj_reloc_add(&seg_rel[sseg], local, 2, f->id,
+                          OBJ_R_X86_64_PLT32, f->addend - 4) != 0) {
+          cg_fail(cg, "out of memory emitting ELF object");
+          rc = 1;
+        }
+      } else {
+        size_t tlocal = 0;
+        int tseg = cg_code_seg_for_off(cg, cs->off, &tlocal);
+        if (tseg < 0) {
+          cg_fail(cg, "code symbol outside emitted code segments");
+          rc = 1;
+          break;
+        }
+        int64_t addend = (int64_t)tlocal - 4 + f->addend;
+        if (obj_reloc_add(&seg_rel[sseg], local, 2, f->id,
+                          OBJ_R_X86_64_PLT32, addend) != 0) {
+          cg_fail(cg, "out of memory emitting ELF object");
+          rc = 1;
+        }
+      }
+    } else if (f->kind == FIX_RIP_DSYM) {
+      if (f->id < 0 || (size_t)f->id >= cg->n_dsyms) {
+        cg_fail(cg, "invalid data fixup");
+        rc = 1;
+        break;
+      }
+      if (obj_reloc_add(&seg_rel[sseg], local, 1, f->id,
+                        OBJ_R_X86_64_PC32, f->addend - 4) != 0) {
+        cg_fail(cg, "out of memory emitting ELF object");
+        rc = 1;
+      }
+    }
+  }
+
+  /* Map data relocations to the owning per-constant data section. */
+  for (size_t i = 0; i < cg->n_drelocs && rc == 0; i++) {
+    const DataReloc *dr = &cg->drelocs[i];
+    if (dr->target < 0 || (size_t)dr->target >= nd) {
+      cg_fail(cg, "data relocation target out of range");
+      rc = 1;
+      break;
+    }
+    int owner = -1;
+    for (size_t d = 0; d < nd; d++) {
+      const DataSym *ds = &cg->dsyms[d];
+      if (ds->sec != dr->sec) {
+        continue;
+      }
+      if (dr->off >= ds->off && dr->off - ds->off <= ds->size &&
+          ds->size - (dr->off - ds->off) >= 8u) {
+        owner = (int)d;
+        break;
+      }
+    }
+    if (owner < 0) {
+      cg_fail(cg, "data relocation outside data symbol");
+      rc = 1;
+      break;
+    }
+    size_t local = dr->off - cg->dsyms[owner].off;
+    if (obj_reloc_add(&dsym_rel[owner], local, 1, dr->target,
+                      OBJ_R_X86_64_64, dr->addend) != 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+  }
+
+  /* Assign section indices. */
+  size_t nsec = 1u;
+  int next = 1;
+  for (size_t i = 0; i < nseg; i++) {
+    seg_sec[i] = next++;
+  }
+  for (size_t i = 0; i < nd; i++) {
+    if (cg->dsyms[i].sec == SEC_RODATA) {
+      dsym_sec[i] = next++;
+    } else if (cg->dsyms[i].sec == SEC_DATA) {
+      dsym_sec[i] = next++;
+    }
+  }
+  int bss_idx = next++;
+  for (size_t i = 0; i < nd; i++) {
+    if (cg->dsyms[i].sec == SEC_BSS) {
+      dsym_sec[i] = bss_idx;
+    }
+  }
+  for (size_t i = 0; i < nseg; i++) {
+    if (seg_rel[i].n > 0u) {
+      seg_rela[i] = next++;
+    }
+  }
+  for (size_t i = 0; i < nd; i++) {
+    if (dsym_rel[i].n > 0u) {
+      dsym_rela[i] = next++;
+    }
+  }
+  int symtab_idx = next++;
+  int strtab_idx = next++;
+  int shstr_idx = next++;
+  int note_idx = next++;
+  int debug_line_idx = next++;
+  int info_idx = next++;
+  int abbrev_idx = next++;
+  int debug_str_idx = next++;
+  int eh_idx = next++;
+  nsec = (size_t)next;
+  if (nsec > 65535u) {
+    cg_fail(cg, "too many ELF object sections");
+    rc = 1;
+    goto done;
+  }
+  sec = (ObjSecOut *)calloc(nsec, sizeof(ObjSecOut));
+  sec_off = (uint64_t *)calloc(nsec, sizeof(uint64_t));
+  shname = (uint32_t *)calloc(nsec, sizeof(uint32_t));
+  if (sec == NULL || sec_off == NULL || shname == NULL) {
+    cg_fail(cg, "out of memory emitting ELF object");
+    rc = 1;
+    goto done;
+  }
+  sec[symtab_idx].align = 8u;
+  sec[symtab_idx].entsize = 24u;
+  sec[symtab_idx].type = 2u;
+  sec[symtab_idx].link = (uint32_t)strtab_idx;
+  sec[strtab_idx].align = 1u;
+  sec[strtab_idx].type = 3u;
+  sec[shstr_idx].align = 1u;
+  sec[shstr_idx].type = 3u;
+  sec[note_idx].align = 1u;
+  sec[note_idx].type = 1u;
+  sec[note_idx].size = 0u;
+  sec[debug_line_idx].align = 1u;
+  sec[debug_line_idx].type = 1u;
+  sec[info_idx].align = 1u;
+  sec[info_idx].type = 1u;
+  sec[abbrev_idx].align = 1u;
+  sec[abbrev_idx].type = 1u;
+  sec[debug_str_idx].align = 1u;
+  sec[debug_str_idx].type = 1u;
+  sec[eh_idx].align = 8u;
+  sec[eh_idx].type = 1u;
+  if (obj_sec_set_name(&sec[symtab_idx], cg_strdup(".symtab")) != 0 ||
+      obj_sec_set_name(&sec[strtab_idx], cg_strdup(".strtab")) != 0 ||
+      obj_sec_set_name(&sec[shstr_idx], cg_strdup(".shstrtab")) != 0 ||
+      obj_sec_set_name(&sec[note_idx], cg_strdup(".note.GNU-stack")) != 0 ||
+      obj_sec_set_name(&sec[debug_line_idx], cg_strdup(".debug_line")) != 0 ||
+      obj_sec_set_name(&sec[info_idx], cg_strdup(".debug_info")) != 0 ||
+      obj_sec_set_name(&sec[abbrev_idx], cg_strdup(".debug_abbrev")) != 0 ||
+      obj_sec_set_name(&sec[debug_str_idx], cg_strdup(".debug_str")) != 0 ||
+      obj_sec_set_name(&sec[eh_idx], cg_strdup(".eh_frame")) != 0) {
+    cg_fail(cg, "out of memory emitting ELF object");
+    rc = 1;
+    goto done;
+  }
+
+  /* Text sections: one per emitted function/helper/trap-startup segment. */
+  for (size_t i = 0; i < nseg && rc == 0; i++) {
+    const CodeSeg *seg = &cg->csegs[i];
+    size_t end = cg_code_seg_end(cg, i);
+    size_t len = end - seg->start;
+    if (seg->start > cg->code.len || end > cg->code.len) {
+      cg_fail(cg, "internal code segment range invalid");
+      rc = 1;
+      break;
+    }
+    ObjSecOut *os = &sec[seg_sec[i]];
+    os->type = 1u;
+    os->flags = 0x6u;
+    os->align = (uint64_t)(seg->align > 0 ? seg->align : 16);
+    if (obj_sec_set_name(os, cg_strdup(seg->secname)) != 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+      break;
+    }
+    if (len > 0u &&
+        buf_append(&os->content, cg->code.data + seg->start, len) != 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+      break;
+    }
+    os->size = (uint64_t)len;
+  }
+  /* Per-constant rodata and data sections. */
+  for (size_t i = 0; i < nd && rc == 0; i++) {
+    const DataSym *ds = &cg->dsyms[i];
+    if (ds->sec == SEC_RODATA || ds->sec == SEC_DATA) {
+      int oidx = dsym_sec[i];
+      ObjSecOut *os = &sec[oidx];
+      int is_ro = ds->sec == SEC_RODATA;
+      os->type = 1u;
+      os->flags = is_ro ? 0x2u : 0x3u;
+      os->align = is_ro ? 1u : 8u;
+      if (obj_sec_set_name(
+              os, obj_section_name(is_ro ? ".rodata." : ".data.",
+                                   ds->name)) != 0) {
+        cg_fail(cg, "out of memory emitting ELF object");
+        rc = 1;
+        break;
+      }
+      const Buf *src = &cg->secs[ds->sec];
+      if (ds->off > src->len || ds->size > src->len - ds->off) {
+        cg_fail(cg, "internal data symbol range invalid");
+        rc = 1;
+        break;
+      }
+      if (ds->size > 0u &&
+          buf_append(&os->content, src->data + ds->off, ds->size) != 0) {
+        cg_fail(cg, "out of memory emitting ELF object");
+        rc = 1;
+        break;
+      }
+      os->size = (uint64_t)ds->size;
+    }
+  }
+  if (rc == 0) {
+    ObjSecOut *os = &sec[bss_idx];
+    os->type = 8u;
+    os->flags = 0x3u;
+    os->align = 8u;
+    os->is_nobits = 1;
+    os->size = (uint64_t)cg->secs[SEC_BSS].len;
+    if (obj_sec_set_name(os, cg_strdup(".bss")) != 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+  }
+  /* Relocation sections: names, target info, and content after symbols. */
+  for (size_t i = 0; i < nseg && rc == 0; i++) {
+    if (seg_rela[i] < 0) {
+      continue;
+    }
+    ObjSecOut *os = &sec[seg_rela[i]];
+    os->type = 4u;
+    os->flags = 0x40u;
+    os->align = 8u;
+    os->entsize = 24u;
+    os->link = (uint32_t)symtab_idx;
+    os->info = (uint32_t)seg_sec[i];
+    if (obj_sec_set_name(os, obj_rela_name(sec[seg_sec[i]].name)) != 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+  }
+  for (size_t i = 0; i < nd && rc == 0; i++) {
+    if (dsym_rela[i] < 0) {
+      continue;
+    }
+    ObjSecOut *os = &sec[dsym_rela[i]];
+    os->type = 4u;
+    os->flags = 0x40u;
+    os->align = 8u;
+    os->entsize = 24u;
+    os->link = (uint32_t)symtab_idx;
+    os->info = (uint32_t)dsym_sec[i];
+    if (obj_sec_set_name(os, obj_rela_name(sec[dsym_sec[i]].name)) != 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+  }
+
+  /* Symbol table: local section symbols for text sections, locals, then
+   * globals.  Every data/function symbol names its own split section. */
+  if (rc == 0) {
+    if (buf_u8(&st.str, 0) != 0 ||
+        objsyms_add(&st, 0, 0, 0, 0, 0, 0) < 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+  }
+  for (size_t i = 0; i < nseg && rc == 0; i++) {
+    seg_secsym[i] = objsyms_add(&st, 0, 0, 3,
+                                (uint16_t)seg_sec[i], 0, 0);
+    if (seg_secsym[i] < 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+  }
+  for (size_t i = 0; i < nd && rc == 0; i++) {
+    const DataSym *ds = &cg->dsyms[i];
+    uint32_t name = strtab_add(&st.str, ds->name);
+    uint64_t value = ds->sec == SEC_BSS ? (uint64_t)ds->off : 0u;
+    dsym_sym[i] = objsyms_add(&st, name, 0, 1, (uint16_t)dsym_sec[i],
+                              value, (uint64_t)ds->size);
+    if (dsym_sym[i] < 0 || st.str.oom) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+  }
+  for (size_t i = 0; i < ncs && rc == 0; i++) {
+    const CodeSym *cs = &cg->csyms[i];
+    if (!cs->defined || cs->global) {
+      continue;
+    }
+    size_t local = 0;
+    int seg = cg_code_seg_for_off(cg, cs->off, &local);
+    if (seg < 0) {
+      cg_fail(cg, "local code symbol outside emitted segments");
+      rc = 1;
+      break;
+    }
+    uint32_t name = strtab_add(&st.str, cs->name);
+    csym_sym[i] = objsyms_add(&st, name, 0,
+                              cs->is_func ? 2u : 0u,
+                              (uint16_t)seg_sec[seg], (uint64_t)local, 0u);
+    if (csym_sym[i] < 0 || st.str.oom) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+  }
+  uint32_t first_global = (uint32_t)st.n;
+  sec[symtab_idx].info = first_global;
+  for (size_t i = 0; i < ncs && rc == 0; i++) {
+    const CodeSym *cs = &cg->csyms[i];
+    if (cs->defined) {
+      if (!cs->global) {
+        continue;
+      }
+      size_t local = 0;
+      int seg = cg_code_seg_for_off(cg, cs->off, &local);
+      if (seg < 0) {
+        cg_fail(cg, "global code symbol outside emitted segments");
+        rc = 1;
+        break;
+      }
+      uint32_t name = strtab_add(&st.str, cs->name);
+      csym_sym[i] = objsyms_add(&st, name, 1, 2, (uint16_t)seg_sec[seg],
+                                (uint64_t)local, 0u);
+    } else {
+      uint32_t name = strtab_add(&st.str, cs->name);
+      csym_sym[i] = objsyms_add(&st, name, 1, 0, 0u, 0u, 0u);
+    }
+    if (csym_sym[i] < 0 || st.str.oom) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+  }
+  Buf symtab;
+  memset(&symtab, 0, sizeof(symtab));
+  if (rc == 0) {
+    for (size_t i = 0; i < st.n && rc == 0; i++) {
+      const ObjSymEntry *e = &st.v[i];
+      if (buf_u32(&symtab, e->name) != 0 ||
+          buf_u8(&symtab, e->info) != 0 ||
+          buf_u8(&symtab, e->other) != 0 ||
+          buf_u16(&symtab, e->shndx) != 0 ||
+          buf_u64(&symtab, e->value) != 0 ||
+          buf_u64(&symtab, e->size) != 0) {
+        cg_fail(cg, "out of memory emitting ELF object");
+        rc = 1;
+      }
+    }
+    if (rc == 0) {
+      sec[symtab_idx].content = symtab;
+      memset(&symtab, 0, sizeof(symtab));
+    }
+  }
+  buf_free(&symtab);
+
+  /* Encode relocation sections now that symbol indices are known. */
+  for (size_t i = 0; i < nseg && rc == 0; i++) {
+    if (seg_rela[i] < 0) {
+      continue;
+    }
+    Buf rb;
+    memset(&rb, 0, sizeof(rb));
+    for (size_t k = 0; k < seg_rel[i].n && !rb.oom; k++) {
+      const ObjReloc *r = &seg_rel[i].v[k];
+      int sym = -1;
+      if (r->sym_kind == 0 && (size_t)r->sym_id < nseg) {
+        sym = seg_secsym[r->sym_id];
+      } else if (r->sym_kind == 1 && (size_t)r->sym_id < nd) {
+        sym = dsym_sym[r->sym_id];
+      } else if (r->sym_kind == 2 && (size_t)r->sym_id < ncs) {
+        sym = csym_sym[r->sym_id];
+      }
+      if (sym < 0) {
+        cg_fail(cg, "unresolved object relocation symbol");
+        rc = 1;
+        break;
+      }
+      uint64_t info = ((uint64_t)(uint32_t)sym << 32) | (uint64_t)r->type;
+      if (buf_u64(&rb, (uint64_t)r->off) != 0 ||
+          buf_u64(&rb, info) != 0 ||
+          buf_u64(&rb, (uint64_t)r->addend) != 0) {
+        cg_fail(cg, "out of memory emitting ELF object");
+        rc = 1;
+      }
+    }
+    if (rc == 0 && rb.oom) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+    if (rc == 0) {
+      sec[seg_rela[i]].content = rb;
+      sec[seg_rela[i]].size = (uint64_t)rb.len;
+      memset(&rb, 0, sizeof(rb));
+    }
+    buf_free(&rb);
+  }
+  for (size_t i = 0; i < nd && rc == 0; i++) {
+    if (dsym_rela[i] < 0) {
+      continue;
+    }
+    Buf rb;
+    memset(&rb, 0, sizeof(rb));
+    for (size_t k = 0; k < dsym_rel[i].n && !rb.oom; k++) {
+      const ObjReloc *r = &dsym_rel[i].v[k];
+      int sym = -1;
+      if (r->sym_kind == 1 && (size_t)r->sym_id < nd) {
+        sym = dsym_sym[r->sym_id];
+      }
+      if (sym < 0) {
+        cg_fail(cg, "unresolved object data relocation symbol");
+        rc = 1;
+        break;
+      }
+      uint64_t info = ((uint64_t)(uint32_t)sym << 32) | (uint64_t)r->type;
+      if (buf_u64(&rb, (uint64_t)r->off) != 0 ||
+          buf_u64(&rb, info) != 0 ||
+          buf_u64(&rb, (uint64_t)r->addend) != 0) {
+        cg_fail(cg, "out of memory emitting ELF object");
+        rc = 1;
+      }
+    }
+    if (rc == 0 && rb.oom) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+    if (rc == 0) {
+      sec[dsym_rela[i]].content = rb;
+      sec[dsym_rela[i]].size = (uint64_t)rb.len;
+      memset(&rb, 0, sizeof(rb));
+    }
+    buf_free(&rb);
+  }
+
+  /* Debug sections keep the direct object's flat-code-relative addressing
+   * (identical deterministic bytes as before; linker outputs ignore them). */
   if (rc == 0 && !cg->failed) {
     if (cg_build_debug_line(cg, 0, 0u, &debug_data, &debug_len) != 0) {
       rc = 1;
@@ -6104,134 +6718,186 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
       rc = 1;
     }
   }
-  if (rc == 0 && !cg->failed) {
-    Buf out;
-    memset(&out, 0, sizeof(out));
-    if (buf_zeros(&out, 64u) != 0) { /* ELF header placeholder */
-      cg_fail(cg, "out of memory writing ELF object");
+  if (rc == 0) {
+    if (debug_len > 0u &&
+        buf_append(&sec[debug_line_idx].content, debug_data,
+                   debug_len) != 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
       rc = 1;
     }
-    size_t text_off =
-        place_section(&out, cg->code.data, cg->code.len, 16u);
-    size_t rodata_off = place_section(&out, cg->secs[SEC_RODATA].data,
-                                      cg->secs[SEC_RODATA].len, 16u);
-    size_t data_off = place_section(&out, cg->secs[SEC_DATA].data,
-                                    cg->secs[SEC_DATA].len, 8u);
-    size_t bss_off = align_up(out.len, 8u);
-    if (bss_off > out.len) {
-      (void)buf_zeros(&out, bss_off - out.len);
-    }
-    size_t rela_text_off =
-        place_section(&out, rela_text.data, rela_text.len, 8u);
-    size_t rela_data_off =
-        place_section(&out, rela_data.data, rela_data.len, 8u);
-    size_t symtab_off =
-        place_section(&out, symtab.data, symtab.len, 8u);
-    size_t strtab_off =
-        place_section(&out, st.str.data, st.str.len, 1u);
-    size_t shstr_off =
-        place_section(&out, shstr.data, shstr.len, 1u);
-    size_t note_off = out.len;
-    size_t debug_off =
-        place_section(&out, debug_data, debug_len, 1u);
-    size_t info_off = place_section(&out, dw.info, dw.info_len, 1u);
-    size_t abbrev_off =
-        place_section(&out, dw.abbrev, dw.abbrev_len, 1u);
-    size_t str_off = place_section(&out, dw.str, dw.str_len, 1u);
-    size_t eh_off =
-        place_section(&out, dw.eh_frame, dw.eh_frame_len, 8u);
-    size_t shoff = align_up(out.len, 8u);
-    if (shoff > out.len) {
-      (void)buf_zeros(&out, shoff - out.len);
-    }
-    (void)buf_zeros(&out, (size_t)O_SECCOUNT * 64u);
-    /* Section headers. */
-    write_shdr(&out, shoff + (size_t)O_TEXT * 64u, shname[O_TEXT], 1u, 6u,
-               text_off, cg->code.len, 0u, 0u, 16u, 0u);
-    write_shdr(&out, shoff + (size_t)O_RODATA * 64u, shname[O_RODATA], 1u,
-               2u, rodata_off, cg->secs[SEC_RODATA].len, 0u, 0u, 16u, 0u);
-    write_shdr(&out, shoff + (size_t)O_DATA * 64u, shname[O_DATA], 1u, 3u,
-               data_off, cg->secs[SEC_DATA].len, 0u, 0u, 8u, 0u);
-    write_shdr(&out, shoff + (size_t)O_BSS * 64u, shname[O_BSS], 8u, 3u,
-               bss_off, cg->secs[SEC_BSS].len, 0u, 0u, 8u, 0u);
-    write_shdr(&out, shoff + (size_t)O_RELA_TEXT * 64u,
-               shname[O_RELA_TEXT], 4u, 0x40u, rela_text_off, rela_text.len,
-               (uint32_t)O_SYMTAB, (uint32_t)O_TEXT, 8u, 24u);
-    write_shdr(&out, shoff + (size_t)O_RELA_DATA * 64u,
-               shname[O_RELA_DATA], 4u, 0x40u, rela_data_off, rela_data.len,
-               (uint32_t)O_SYMTAB, (uint32_t)O_DATA, 8u, 24u);
-    write_shdr(&out, shoff + (size_t)O_SYMTAB * 64u, shname[O_SYMTAB], 2u,
-               0u, symtab_off, symtab.len, (uint32_t)O_STRTAB, first_global,
-               8u, 24u);
-    write_shdr(&out, shoff + (size_t)O_STRTAB * 64u, shname[O_STRTAB], 3u,
-               0u, strtab_off, st.str.len, 0u, 0u, 1u, 0u);
-    write_shdr(&out, shoff + (size_t)O_SHSTRTAB * 64u,
-               shname[O_SHSTRTAB], 3u, 0u, shstr_off, shstr.len, 0u, 0u, 1u,
-               0u);
-    write_shdr(&out, shoff + (size_t)O_NOTE * 64u, shname[O_NOTE], 1u, 0u,
-               note_off, 0u, 0u, 0u, 1u, 0u);
-    write_shdr(&out, shoff + (size_t)O_DEBUG_LINE * 64u,
-               shname[O_DEBUG_LINE], 1u, 0u, debug_off, debug_len, 0u, 0u,
-               1u, 0u);
-    write_shdr(&out, shoff + (size_t)O_DEBUG_INFO * 64u,
-               shname[O_DEBUG_INFO], 1u, 0u, info_off, dw.info_len, 0u, 0u,
-               1u, 0u);
-    write_shdr(&out, shoff + (size_t)O_DEBUG_ABBREV * 64u,
-               shname[O_DEBUG_ABBREV], 1u, 0u, abbrev_off, dw.abbrev_len,
-               0u, 0u, 1u, 0u);
-    write_shdr(&out, shoff + (size_t)O_DEBUG_STR * 64u,
-               shname[O_DEBUG_STR], 1u, 0u, str_off, dw.str_len, 0u, 0u,
-               1u, 0u);
-    write_shdr(&out, shoff + (size_t)O_EH_FRAME * 64u,
-               shname[O_EH_FRAME], 1u, 0u, eh_off, dw.eh_frame_len, 0u, 0u,
-               8u, 0u);
-    /* ELF header. */
-    static const uint8_t hdr[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0,
-                                    0,    0,   0,   0,   0, 0, 0, 0};
-    if (out.oom || cg->failed) {
-      cg_fail(cg, "out of memory writing ELF object");
+    if (rc == 0 && dw.info_len > 0u &&
+        buf_append(&sec[info_idx].content, dw.info, dw.info_len) != 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
       rc = 1;
-    } else if (out.len < (size_t)O_SECCOUNT * 64u + 64u ||
-               shoff > out.len ||
-               out.len - shoff < (size_t)O_SECCOUNT * 64u) {
-      cg_fail(cg, "internal ELF object layout failure");
-      rc = 1;
-    } else {
-      memcpy(out.data, hdr, sizeof(hdr));
-      buf_patch16(&out, 16u, 1u);  /* ET_REL */
-      buf_patch16(&out, 18u, 62u); /* EM_X86_64 */
-      buf_patch32(&out, 20u, 1u);  /* EV_CURRENT */
-      buf_patch64(&out, 24u, 0u);  /* e_entry */
-      buf_patch64(&out, 32u, 0u);  /* e_phoff */
-      buf_patch64(&out, 40u, (uint64_t)shoff);
-      buf_patch32(&out, 48u, 0u);
-      buf_patch16(&out, 52u, 64u);
-      buf_patch16(&out, 54u, 0u);
-      buf_patch16(&out, 56u, 0u);
-      buf_patch16(&out, 58u, 64u);
-      buf_patch16(&out, 60u, (uint16_t)O_SECCOUNT);
-      buf_patch16(&out, 62u, (uint16_t)O_SHSTRTAB);
-      *out_buf = out.data;
-      *out_len = out.len;
     }
-    if (rc != 0) {
-      free(out.data);
-      *out_buf = NULL;
-      *out_len = 0;
+    if (rc == 0 && dw.abbrev_len > 0u &&
+        buf_append(&sec[abbrev_idx].content, dw.abbrev,
+                   dw.abbrev_len) != 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+    if (rc == 0 && dw.str_len > 0u &&
+        buf_append(&sec[debug_str_idx].content, dw.str, dw.str_len) != 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+    if (rc == 0 && dw.eh_frame_len > 0u &&
+        buf_append(&sec[eh_idx].content, dw.eh_frame,
+                   dw.eh_frame_len) != 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
     }
   }
-  free(data_idx);
-  free(code_idx);
-  free(st.v);
-  buf_free(&st.str);
-  buf_free(&rela_text);
-  buf_free(&rela_data);
-  buf_free(&symtab);
-  buf_free(&shstr);
+  if (debug_data != NULL) {
+    dwarf_line_free_buffer(debug_data);
+    debug_data = NULL;
+  }
+  dwarf_sections_free(&dw);
+
+  if (rc == 0) {
+    sec[strtab_idx].content = st.str;
+    memset(&st.str, 0, sizeof(st.str));
+    sec[strtab_idx].size = (uint64_t)sec[strtab_idx].content.len;
+    if (rc == 0) {
+      Buf shstr;
+      memset(&shstr, 0, sizeof(shstr));
+      if (buf_u8(&shstr, 0) != 0) {
+        cg_fail(cg, "out of memory emitting ELF object");
+        rc = 1;
+      }
+      for (size_t i = 1; i < nsec && rc == 0; i++) {
+        shname[i] = strtab_add(&shstr, sec[i].name);
+        if (shstr.oom) {
+          cg_fail(cg, "out of memory emitting ELF object");
+          rc = 1;
+        }
+      }
+      if (rc == 0) {
+        sec[shstr_idx].content = shstr;
+        sec[shstr_idx].size = (uint64_t)shstr.len;
+        memset(&shstr, 0, sizeof(shstr));
+      }
+      buf_free(&shstr);
+    }
+    for (size_t i = 1; i < nsec && rc == 0; i++) {
+      if (!sec[i].is_nobits) {
+        sec[i].size = (uint64_t)sec[i].content.len;
+      }
+    }
+  }
+
+  if (rc == 0) {
+    Buf out;
+    memset(&out, 0, sizeof(out));
+    if (buf_zeros(&out, 64u) != 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+    for (size_t i = 1; i < nsec && rc == 0; i++) {
+      size_t align = (size_t)(sec[i].align == 0 ? 1u : sec[i].align);
+      size_t target = align_up(out.len, align);
+      if (target > out.len) {
+        if (buf_zeros(&out, target - out.len) != 0) {
+          cg_fail(cg, "out of memory emitting ELF object");
+          rc = 1;
+          break;
+        }
+      }
+      sec_off[i] = (uint64_t)target;
+      if (!sec[i].is_nobits && sec[i].content.len > 0u) {
+        if (buf_append(&out, sec[i].content.data,
+                       sec[i].content.len) != 0) {
+          cg_fail(cg, "out of memory emitting ELF object");
+          rc = 1;
+          break;
+        }
+      }
+    }
+    size_t shoff = align_up(out.len, 8u);
+    if (rc == 0) {
+      if (shoff > out.len && buf_zeros(&out, shoff - out.len) != 0) {
+        cg_fail(cg, "out of memory emitting ELF object");
+        rc = 1;
+      }
+    }
+    if (rc == 0 && nsec > SIZE_MAX / 64u) {
+      cg_fail(cg, "internal ELF object layout failure");
+      rc = 1;
+    }
+    if (rc == 0 && buf_zeros(&out, nsec * 64u) != 0) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+    if (rc == 0) {
+      for (size_t i = 1; i < nsec; i++) {
+        write_shdr(&out, shoff + i * 64u, shname[i], sec[i].type,
+                   sec[i].flags, sec_off[i], sec[i].size, sec[i].link,
+                   sec[i].info, sec[i].align, sec[i].entsize);
+      }
+      if (out.oom || cg->failed || out.len < 64u ||
+          shoff > out.len || out.len - shoff < nsec * 64u) {
+        cg_fail(cg, "out of memory emitting ELF object");
+        rc = 1;
+      } else {
+        static const uint8_t hdr[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0,
+                                        0,    0,   0,   0,   0, 0, 0, 0};
+        memcpy(out.data, hdr, sizeof(hdr));
+        buf_patch16(&out, 16u, 1u);
+        buf_patch16(&out, 18u, 62u);
+        buf_patch32(&out, 20u, 1u);
+        buf_patch64(&out, 24u, 0u);
+        buf_patch64(&out, 32u, 0u);
+        buf_patch64(&out, 40u, (uint64_t)shoff);
+        buf_patch32(&out, 48u, 0u);
+        buf_patch16(&out, 52u, 64u);
+        buf_patch16(&out, 54u, 0u);
+        buf_patch16(&out, 56u, 0u);
+        buf_patch16(&out, 58u, 64u);
+        buf_patch16(&out, 60u, (uint16_t)nsec);
+        buf_patch16(&out, 62u, (uint16_t)shstr_idx);
+        *out_buf = out.data;
+        *out_len = out.len;
+        memset(&out, 0, sizeof(out));
+      }
+    }
+    buf_free(&out);
+  }
+
+done:
   if (debug_data != NULL) {
     dwarf_line_free_buffer(debug_data);
   }
   dwarf_sections_free(&dw);
+  if (sec != NULL) {
+    for (size_t i = 0; i < nsec; i++) {
+      free(sec[i].name);
+      buf_free(&sec[i].content);
+    }
+  }
+  free(sec);
+  free(sec_off);
+  free(shname);
+  if (seg_rel != NULL) {
+    for (size_t i = 0; i < nseg; i++) {
+      free(seg_rel[i].v);
+    }
+  }
+  if (dsym_rel != NULL) {
+    for (size_t i = 0; i < nd; i++) {
+      free(dsym_rel[i].v);
+    }
+  }
+  free(seg_rel);
+  free(dsym_rel);
+  free(seg_sec);
+  free(dsym_sec);
+  free(seg_rela);
+  free(dsym_rela);
+  free(seg_secsym);
+  free(dsym_sym);
+  free(csym_sym);
+  free(st.v);
+  buf_free(&st.str);
   if (rc != 0) {
     cg_fail(cg, "failed to emit ELF object");
     return 1;
@@ -6579,6 +7245,711 @@ int direct_x64_analyze_module(const LangIrModule *mod,
     }
   }
   return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Section-level `--min-size` executable lowering (size_pass-backed)      */
+/* ---------------------------------------------------------------------- */
+
+static void min_size_stats_fill(const SpSizeReport *r,
+                                DirectX64SizeStats *st) {
+  if (st == NULL || r == NULL) {
+    return;
+  }
+  memset(st, 0, sizeof(*st));
+  st->input_functions = r->input_function_count;
+  st->output_functions = r->output_function_count;
+  st->dead_functions = r->dead_function_count;
+  st->folded_functions = r->folded_function_count;
+  st->input_constants = r->input_constant_count;
+  st->output_constants = r->output_constant_count;
+  st->dead_constants = r->dead_constant_count;
+  st->merged_constants = r->merged_constant_count;
+  st->input_code_bytes = r->input_code_bytes;
+  st->input_data_bytes = r->input_data_bytes;
+  st->live_code_bytes = r->live_code_bytes;
+  st->live_data_bytes = r->live_data_bytes;
+  st->dead_bytes = r->dead_bytes;
+  st->icf_saved_bytes = r->icf_saved_bytes;
+  st->merged_saved_bytes = r->merged_saved_bytes;
+  st->gross_saved_bytes = r->gross_saved_bytes;
+  st->output_code_bytes = r->output_code_bytes;
+  st->output_rodata_bytes = r->output_rodata_bytes;
+  st->output_data_bytes = r->output_data_bytes;
+  st->output_payload_bytes = r->output_payload_bytes;
+  st->output_image_bytes = r->output_image_bytes;
+}
+
+/* Translate one direct code fixup into a size_pass PC32 relocation. */
+static int min_fixup_reloc(Cg *cg, const Fixup *f, int *out_seg,
+                           SpReloc *out) {
+  size_t local = 0;
+  int sseg = cg_code_seg_for_off(cg, f->off, &local);
+  if (sseg < 0) {
+    cg_fail(cg, "fixup outside emitted code segments");
+    return 1;
+  }
+  size_t start = cg->csegs[sseg].start;
+  size_t end = cg_code_seg_end(cg, (size_t)sseg);
+  if (f->off < start || end - f->off < 4u) {
+    cg_fail(cg, "fixup relocation field out of range");
+    return 1;
+  }
+  SpReloc rel;
+  memset(&rel, 0, sizeof(rel));
+  rel.offset = local;
+  rel.kind = SP_RELOC_PC32;
+  if (f->kind == FIX_LABEL) {
+    if (f->id < 0 || (size_t)f->id >= cg->n_labels ||
+        cg->label_off[f->id] == SIZE_MAX) {
+      cg_fail(cg, "unresolved internal label");
+      return 1;
+    }
+    size_t toff = cg->label_off[f->id];
+    size_t tlocal = 0;
+    int tseg = cg_code_seg_for_off(cg, toff, &tlocal);
+    if (tseg < 0) {
+      cg_fail(cg, "internal label outside emitted code segments");
+      return 1;
+    }
+    rel.target_kind = SP_TARGET_FUNCTION;
+    rel.target_index = (uint32_t)tseg;
+    rel.addend = (int64_t)tlocal - 4 + f->addend;
+  } else if (f->kind == FIX_CSYM) {
+    if (f->id < 0 || (size_t)f->id >= cg->n_csyms) {
+      cg_fail(cg, "invalid code symbol fixup");
+      return 1;
+    }
+    const CodeSym *cs = &cg->csyms[f->id];
+    if (!cs->defined) {
+      cg_fail(cg, "unresolved external function in executable");
+      return 1;
+    }
+    size_t tlocal = 0;
+    int tseg = cg_code_seg_for_off(cg, cs->off, &tlocal);
+    if (tseg < 0) {
+      cg_fail(cg, "code symbol outside emitted code segments");
+      return 1;
+    }
+    rel.target_kind = SP_TARGET_FUNCTION;
+    rel.target_index = (uint32_t)tseg;
+    rel.addend = (int64_t)tlocal - 4 + f->addend;
+  } else if (f->kind == FIX_RIP_DSYM) {
+    if (f->id < 0 || (size_t)f->id >= cg->n_dsyms) {
+      cg_fail(cg, "invalid data fixup");
+      return 1;
+    }
+    rel.target_kind = SP_TARGET_CONSTANT;
+    rel.target_index = (uint32_t)f->id;
+    rel.addend = f->addend - 4;
+  } else {
+    cg_fail(cg, "unsupported direct fixup kind");
+    return 1;
+  }
+  *out_seg = sseg;
+  if (out != NULL) {
+    *out = rel;
+  }
+  return 0;
+}
+
+static int min_apply_relocs(Buf *out, const SpReloc *rels, size_t count,
+                            uint64_t item_vaddr, uint64_t base,
+                            const uint64_t *fv, size_t nf,
+                            const uint64_t *cv, size_t nc) {
+  for (size_t i = 0; i < count; i++) {
+    const SpReloc *r = &rels[i];
+    uint64_t target = 0;
+    if (r->target_kind == SP_TARGET_FUNCTION) {
+      if ((size_t)r->target_index >= nf) {
+        return 1;
+      }
+      target = fv[r->target_index];
+    } else if (r->target_kind == SP_TARGET_CONSTANT) {
+      if ((size_t)r->target_index >= nc) {
+        return 1;
+      }
+      target = cv[r->target_index];
+    } else {
+      return 1;
+    }
+    if (item_vaddr < base) {
+      return 1;
+    }
+    uint64_t place = item_vaddr + (uint64_t)r->offset;
+    if (place < base) {
+      return 1;
+    }
+    size_t foff = (size_t)(place - base);
+    if (r->kind == SP_RELOC_PC32) {
+      int64_t disp = (int64_t)target + r->addend - (int64_t)place;
+      if (disp < INT32_MIN || disp > INT32_MAX) {
+        return 1;
+      }
+      if (foff > out->len || out->len - foff < 4u) {
+        return 1;
+      }
+      buf_patch32(out, foff, (uint32_t)(int32_t)disp);
+    } else if (r->kind == SP_RELOC_ABS64) {
+      uint64_t v = target + (uint64_t)r->addend;
+      if (foff > out->len || out->len - foff < 8u) {
+        return 1;
+      }
+      buf_patch64(out, foff, v);
+    } else if (r->kind == SP_RELOC_ABS32) {
+      uint64_t v = target + (uint64_t)r->addend;
+      if (v > UINT32_MAX || foff > out->len || out->len - foff < 4u) {
+        return 1;
+      }
+      buf_patch32(out, foff, (uint32_t)v);
+    } else {
+      return 1;
+    }
+    if (out->oom) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int direct_x64_emit_executable_min_size_ex(const LangIrModule *mod,
+                                           uint8_t **out_buf,
+                                           size_t *out_len,
+                                           LangIrIssueList *issues,
+                                           DirectX64SizeStats *stats) {
+  if (out_buf == NULL || out_len == NULL) {
+    return 1;
+  }
+  *out_buf = NULL;
+  *out_len = 0u;
+  if (stats != NULL) {
+    memset(stats, 0, sizeof(*stats));
+  }
+  if (mod == NULL) {
+    return 1;
+  }
+#if defined(__GNUC__)
+  if (size_pass_run == NULL || size_pass_result_init == NULL ||
+      size_pass_result_free == NULL) {
+    return direct_x64_emit_executable(mod, out_buf, out_len, issues);
+  }
+#endif
+  Cg cg;
+  if (cg_build(mod, issues, &cg, 1, 1) != 0) {
+    return 1;
+  }
+  int rc = 1;
+  size_t nseg = cg.n_csegs;
+  size_t nd = cg.n_dsyms;
+  SpSection secs[3];
+  memset(secs, 0, sizeof(secs));
+  secs[0].name = "text";
+  secs[0].kind = SP_SECTION_CODE;
+  secs[0].alignment = 16u;
+  secs[0].flags = 0u;
+  secs[1].name = "rodata";
+  secs[1].kind = SP_SECTION_RODATA;
+  secs[1].alignment = 1u;
+  secs[1].flags = 0u;
+  secs[2].name = "data";
+  secs[2].kind = SP_SECTION_DATA;
+  secs[2].alignment = 8u;
+  secs[2].flags = 0u;
+  SpFunction *funcs = (SpFunction *)calloc(nseg == 0 ? 1u : nseg,
+                                           sizeof(SpFunction));
+  SpConstant *consts = (SpConstant *)calloc(nd == 0 ? 1u : nd,
+                                            sizeof(SpConstant));
+  uint8_t **owned = (uint8_t **)calloc(nd == 0 ? 1u : nd, sizeof(uint8_t *));
+  size_t *fcnt = (size_t *)calloc(nseg == 0 ? 1u : nseg, sizeof(size_t));
+  size_t *fstart = (size_t *)calloc(nseg + 1u, sizeof(size_t));
+  size_t *fcursor = (size_t *)calloc(nseg == 0 ? 1u : nseg, sizeof(size_t));
+  size_t *ccnt = (size_t *)calloc(nd == 0 ? 1u : nd, sizeof(size_t));
+  size_t *cstart = (size_t *)calloc(nd + 1u, sizeof(size_t));
+  size_t *ccursor = (size_t *)calloc(nd == 0 ? 1u : nd, sizeof(size_t));
+  SpReloc *frel = NULL;
+  SpReloc *crel = NULL;
+  size_t *sec_base = NULL;
+  uint64_t *fv = NULL;
+  uint64_t *cv = NULL;
+  Buf out;
+  memset(&out, 0, sizeof(out));
+  SpResult res;
+  int res_ready = 0;
+  if (funcs == NULL || consts == NULL || owned == NULL || fcnt == NULL ||
+      fstart == NULL || fcursor == NULL || ccnt == NULL || cstart == NULL ||
+      ccursor == NULL) {
+    cg_fail(&cg, "out of memory emitting size-pass executable");
+    goto min_done;
+  }
+  if (nseg > (size_t)SP_NO_INDEX - 1u || nd > (size_t)SP_NO_INDEX - 1u) {
+    cg_fail(&cg, "too many direct sections for size pass");
+    goto min_done;
+  }
+  /* Validate and count code fixups. */
+  for (size_t i = 0; i < cg.n_fixups; i++) {
+    int sseg = -1;
+    if (min_fixup_reloc(&cg, &cg.fixups[i], &sseg, NULL) != 0) {
+      goto min_done;
+    }
+    if (sseg < 0 || (size_t)sseg >= nseg) {
+      cg_fail(&cg, "fixup segment index out of range");
+      goto min_done;
+    }
+    fcnt[sseg]++;
+  }
+  size_t total_frel = 0u;
+  for (size_t i = 0; i < nseg; i++) {
+    fstart[i] = total_frel;
+    if (fcnt[i] > SIZE_MAX - total_frel) {
+      cg_fail(&cg, "relocation count overflow");
+      goto min_done;
+    }
+    total_frel += fcnt[i];
+  }
+  fstart[nseg] = total_frel;
+  if (total_frel > 0u) {
+    frel = (SpReloc *)calloc(total_frel, sizeof(SpReloc));
+    if (frel == NULL) {
+      cg_fail(&cg, "out of memory emitting size-pass executable");
+      goto min_done;
+    }
+  }
+  for (size_t i = 0; i < cg.n_fixups; i++) {
+    int sseg = -1;
+    SpReloc rel;
+    memset(&rel, 0, sizeof(rel));
+    if (min_fixup_reloc(&cg, &cg.fixups[i], &sseg, &rel) != 0) {
+      goto min_done;
+    }
+    size_t idx = fstart[sseg] + fcursor[sseg]++;
+    frel[idx] = rel;
+  }
+  /* Validate and count data relocations. */
+  for (size_t i = 0; i < cg.n_drelocs; i++) {
+    const DataReloc *dr = &cg.drelocs[i];
+    if (dr->target < 0 || (size_t)dr->target >= nd) {
+      cg_fail(&cg, "data relocation target out of range");
+      goto min_done;
+    }
+    int owner = -1;
+    for (size_t d = 0; d < nd; d++) {
+      const DataSym *ds = &cg.dsyms[d];
+      if (ds->sec != dr->sec) {
+        continue;
+      }
+      if (dr->off >= ds->off && dr->off - ds->off <= ds->size &&
+          ds->size - (dr->off - ds->off) >= 8u) {
+        owner = (int)d;
+        break;
+      }
+    }
+    if (owner < 0) {
+      cg_fail(&cg, "data relocation outside data symbol");
+      goto min_done;
+    }
+    ccnt[owner]++;
+  }
+  size_t total_crel = 0u;
+  for (size_t i = 0; i < nd; i++) {
+    cstart[i] = total_crel;
+    if (ccnt[i] > SIZE_MAX - total_crel) {
+      cg_fail(&cg, "data relocation count overflow");
+      goto min_done;
+    }
+    total_crel += ccnt[i];
+  }
+  cstart[nd] = total_crel;
+  if (total_crel > 0u) {
+    crel = (SpReloc *)calloc(total_crel, sizeof(SpReloc));
+    if (crel == NULL) {
+      cg_fail(&cg, "out of memory emitting size-pass executable");
+      goto min_done;
+    }
+  }
+  for (size_t i = 0; i < cg.n_drelocs; i++) {
+    const DataReloc *dr = &cg.drelocs[i];
+    int owner = -1;
+    for (size_t d = 0; d < nd; d++) {
+      const DataSym *ds = &cg.dsyms[d];
+      if (ds->sec != dr->sec) {
+        continue;
+      }
+      if (dr->off >= ds->off && dr->off - ds->off <= ds->size &&
+          ds->size - (dr->off - ds->off) >= 8u) {
+        owner = (int)d;
+        break;
+      }
+    }
+    if (owner < 0) {
+      cg_fail(&cg, "data relocation outside data symbol");
+      goto min_done;
+    }
+    size_t idx = cstart[owner] + ccursor[owner]++;
+    SpReloc *r = &crel[idx];
+    memset(r, 0, sizeof(*r));
+    r->offset = dr->off - cg.dsyms[owner].off;
+    r->kind = SP_RELOC_ABS64;
+    r->target_kind = SP_TARGET_CONSTANT;
+    r->target_index = (uint32_t)dr->target;
+    r->addend = dr->addend;
+  }
+
+  /* Populate the size_pass function model. */
+  for (size_t i = 0; i < nseg; i++) {
+    const CodeSeg *seg = &cg.csegs[i];
+    size_t end = cg_code_seg_end(&cg, i);
+    if (seg->start > cg.code.len || end > cg.code.len ||
+        end < seg->start) {
+      cg_fail(&cg, "internal code segment range invalid");
+      goto min_done;
+    }
+    funcs[i].name = seg->name;
+    funcs[i].section = 0u;
+    funcs[i].code = cg.code.data + seg->start;
+    funcs[i].code_len = end - seg->start;
+    funcs[i].alignment = 1u;
+    if (fcnt[i] > 0u) {
+      funcs[i].relocs = &frel[fstart[i]];
+      funcs[i].reloc_count = fcnt[i];
+    }
+  }
+  /* Populate the size_pass constant model. */
+  for (size_t i = 0; i < nd; i++) {
+    const DataSym *ds = &cg.dsyms[i];
+    const Buf *src = &cg.secs[ds->sec];
+    SpConstant *c = &consts[i];
+    c->name = ds->name;
+    c->section = ds->sec == SEC_RODATA ? 1u : 2u;
+    c->kind = ds->sec == SEC_RODATA ? SP_CONST_STRING : SP_CONST_BLOB;
+    c->alignment = ds->sec == SEC_RODATA ? 1u : 8u;
+    if (ds->off > src->len || ds->size > src->len - ds->off) {
+      cg_fail(&cg, "internal data symbol range invalid");
+      goto min_done;
+    }
+    if (ds->sec == SEC_BSS) {
+      /* Mutable zero-initialized storage must never merge with another
+       * zero-initialized constant: append a unique 4-byte tag after the
+       * actual zero bytes (unreachable to generated code). */
+      size_t len = ds->size + 4u;
+      uint8_t *buf = (uint8_t *)calloc(len == 0 ? 1u : len, 1u);
+      if (buf == NULL) {
+        cg_fail(&cg, "out of memory emitting size-pass executable");
+        goto min_done;
+      }
+      uint32_t tag = (uint32_t)(i + 1u);
+      for (unsigned k = 0; k < 4u; k++) {
+        buf[ds->size + k] = (uint8_t)((tag >> (8u * k)) & 0xffu);
+      }
+      owned[i] = buf;
+      c->data = buf;
+      c->len = len;
+    } else {
+      c->data = ds->size > 0u ? src->data + ds->off : NULL;
+      c->len = ds->size;
+    }
+    if (ccnt[i] > 0u) {
+      c->relocs = &crel[cstart[i]];
+      c->reloc_count = ccnt[i];
+    }
+  }
+  int start_csym = cg_codesym_lookup(&cg, "_start");
+  if (start_csym < 0 || !cg.csyms[start_csym].defined) {
+    cg_fail(&cg, "missing _start entry symbol");
+    goto min_done;
+  }
+  size_t entry_local = 0;
+  int entry_seg =
+      cg_code_seg_for_off(&cg, cg.csyms[start_csym].off, &entry_local);
+  if (entry_seg < 0) {
+    cg_fail(&cg, "missing _start entry segment");
+    goto min_done;
+  }
+  SpInput input;
+  memset(&input, 0, sizeof(input));
+  input.sections = secs;
+  input.section_count = 3u;
+  input.functions = funcs;
+  input.function_count = nseg;
+  input.constants = consts;
+  input.constant_count = nd;
+  input.symbols = NULL;
+  input.symbol_count = 0u;
+  input.entry_function = (uint32_t)entry_seg;
+
+  size_pass_result_init(&res);
+  res_ready = 1;
+  int sp = size_pass_run(&input, &res);
+  if (sp != SP_OK) {
+    if (sp == SP_ERR_NOMEM) {
+      cg_fail(&cg, "out of memory in section size pass");
+    } else {
+      cg_fail(&cg, "section size pass rejected direct model");
+    }
+    goto min_done;
+  }
+  if (res.report.input_function_count == 0u) {
+    cg_fail(&cg, "section size pass produced no functions");
+    goto min_done;
+  }
+  if (res.entry_output_function == SP_NO_INDEX ||
+      (size_t)res.entry_output_function >= res.function_count) {
+    cg_fail(&cg, "section size pass removed entry function");
+    goto min_done;
+  }
+  int code_o = -1;
+  int rodata_o = -1;
+  int data_o = -1;
+  for (size_t i = 0; i < res.section_count; i++) {
+    if (res.sections[i].kind == SP_SECTION_CODE && code_o < 0) {
+      code_o = (int)i;
+    } else if (res.sections[i].kind == SP_SECTION_RODATA && rodata_o < 0) {
+      rodata_o = (int)i;
+    } else if (res.sections[i].kind == SP_SECTION_DATA && data_o < 0) {
+      data_o = (int)i;
+    }
+  }
+  if (code_o < 0) {
+    cg_fail(&cg, "section size pass produced no code section");
+    goto min_done;
+  }
+  const SpOutputSection *code_os = &res.sections[code_o];
+  if (code_os->offset != 0u) {
+    cg_fail(&cg, "unexpected code section offset from size pass");
+    goto min_done;
+  }
+  size_t phnum = data_o >= 0 ? 2u : 1u;
+  size_t hdr_end = 64u + phnum * 56u;
+  size_t code_align = code_os->alignment == 0u ? 1u
+                                               : (size_t)code_os->alignment;
+  size_t code_file_base = align_up(hdr_end, code_align);
+  if (code_file_base < hdr_end) {
+    cg_fail(&cg, "executable layout overflow");
+    goto min_done;
+  }
+  size_t code_seg_end = code_file_base + (size_t)code_os->size;
+  int sections_count = (int)res.section_count;
+  sec_base = (size_t *)calloc(res.section_count == 0u ? 1u :
+                              res.section_count, sizeof(size_t));
+  fv = (uint64_t *)calloc(res.function_count == 0u ? 1u :
+                          res.function_count, sizeof(uint64_t));
+  cv = (uint64_t *)calloc(res.constant_count == 0u ? 1u :
+                          res.constant_count, sizeof(uint64_t));
+  if (sec_base == NULL || fv == NULL || cv == NULL) {
+    cg_fail(&cg, "out of memory emitting size-pass executable");
+    goto min_done;
+  }
+  sec_base[code_o] = code_file_base;
+  if (rodata_o >= 0) {
+    const SpOutputSection *ros = &res.sections[rodata_o];
+    if (ros->offset < code_os->offset) {
+      cg_fail(&cg, "invalid section order from size pass");
+      goto min_done;
+    }
+    size_t rel = (size_t)(ros->offset - code_os->offset);
+    if (code_file_base > SIZE_MAX - rel) {
+      cg_fail(&cg, "executable layout overflow");
+      goto min_done;
+    }
+    sec_base[rodata_o] = code_file_base + rel;
+    if (ros->size > SIZE_MAX - sec_base[rodata_o]) {
+      cg_fail(&cg, "executable layout overflow");
+      goto min_done;
+    }
+    code_seg_end = sec_base[rodata_o] + (size_t)ros->size;
+  }
+  size_t data_file_base = 0u;
+  size_t total_len = code_seg_end;
+  if (data_o >= 0) {
+    const SpOutputSection *dos = &res.sections[data_o];
+    data_file_base = align_up(code_seg_end, 0x1000u);
+    if (data_file_base < code_seg_end) {
+      cg_fail(&cg, "executable layout overflow");
+      goto min_done;
+    }
+    sec_base[data_o] = data_file_base;
+    if (dos->size > SIZE_MAX - data_file_base) {
+      cg_fail(&cg, "executable layout overflow");
+      goto min_done;
+    }
+    total_len = data_file_base + (size_t)dos->size;
+  }
+  if (total_len < hdr_end) {
+    total_len = hdr_end;
+  }
+  if (buf_zeros(&out, total_len) != 0) {
+    cg_fail(&cg, "out of memory emitting size-pass executable");
+    goto min_done;
+  }
+  for (int si = 0; si < sections_count; si++) {
+    if (si != code_o && si != rodata_o && si != data_o) {
+      continue;
+    }
+    const SpOutputSection *os = &res.sections[si];
+    if (sec_base[si] > out.len ||
+        (size_t)os->size > out.len - sec_base[si]) {
+      cg_fail(&cg, "section size pass layout exceeds image");
+      goto min_done;
+    }
+  }
+  for (size_t fi = 0; fi < res.function_count; fi++) {
+    const SpOutputFunction *of = &res.functions[fi];
+    if (of->output_section >= res.section_count ||
+        of->input_index >= nseg ||
+        funcs[of->input_index].code_len != of->size) {
+      cg_fail(&cg, "section size pass function layout invalid");
+      goto min_done;
+    }
+    const SpOutputSection *os = &res.sections[of->output_section];
+    if (of->offset > (size_t)os->size ||
+        of->size > (size_t)os->size - of->offset) {
+      cg_fail(&cg, "section size pass function offset invalid");
+      goto min_done;
+    }
+    size_t foff = sec_base[of->output_section] + of->offset;
+    if (foff > out.len || of->size > out.len - foff) {
+      cg_fail(&cg, "section size pass function image invalid");
+      goto min_done;
+    }
+    if (of->size > 0u) {
+      memcpy(out.data + foff, funcs[of->input_index].code, of->size);
+    }
+    fv[fi] = (uint64_t)DIRECT_X64_BASE_VADDR + (uint64_t)foff;
+  }
+  for (size_t ci = 0; ci < res.constant_count; ci++) {
+    const SpOutputConstant *oc = &res.constants[ci];
+    if (oc->output_section >= res.section_count ||
+        oc->input_index >= nd || consts[oc->input_index].len != oc->size) {
+      cg_fail(&cg, "section size pass constant layout invalid");
+      goto min_done;
+    }
+    const SpOutputSection *os = &res.sections[oc->output_section];
+    if (oc->offset > (size_t)os->size ||
+        oc->size > (size_t)os->size - oc->offset) {
+      cg_fail(&cg, "section size pass constant offset invalid");
+      goto min_done;
+    }
+    size_t coff = sec_base[oc->output_section] + oc->offset;
+    if (coff > out.len || oc->size > out.len - coff) {
+      cg_fail(&cg, "section size pass constant image invalid");
+      goto min_done;
+    }
+    if (oc->size > 0u) {
+      memcpy(out.data + coff, consts[oc->input_index].data, oc->size);
+    }
+    cv[ci] = (uint64_t)DIRECT_X64_BASE_VADDR + (uint64_t)coff;
+  }
+  for (size_t fi = 0; fi < res.function_count; fi++) {
+    const SpOutputFunction *of = &res.functions[fi];
+    if (of->reloc_count > 0u &&
+        min_apply_relocs(&out, of->relocs, of->reloc_count, fv[fi],
+                         (uint64_t)DIRECT_X64_BASE_VADDR, fv,
+                         res.function_count, cv, res.constant_count) != 0) {
+      cg_fail(&cg, "section size pass function relocation failed");
+      goto min_done;
+    }
+  }
+  for (size_t ci = 0; ci < res.constant_count; ci++) {
+    const SpOutputConstant *oc = &res.constants[ci];
+    if (oc->reloc_count > 0u &&
+        min_apply_relocs(&out, oc->relocs, oc->reloc_count, cv[ci],
+                         (uint64_t)DIRECT_X64_BASE_VADDR, fv,
+                         res.function_count, cv, res.constant_count) != 0) {
+      cg_fail(&cg, "section size pass constant relocation failed");
+      goto min_done;
+    }
+  }
+  uint64_t entry = fv[res.entry_output_function];
+  static const uint8_t hdr[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0,
+                                  0,    0,   0,   0,   0, 0, 0, 0};
+  memcpy(out.data, hdr, sizeof(hdr));
+  buf_patch16(&out, 16u, 2u);  /* ET_EXEC */
+  buf_patch16(&out, 18u, 62u); /* EM_X86_64 */
+  buf_patch32(&out, 20u, 1u);
+  buf_patch64(&out, 24u, entry);
+  buf_patch64(&out, 32u, 64u);
+  buf_patch64(&out, 40u, 0u);
+  buf_patch32(&out, 48u, 0u);
+  buf_patch16(&out, 52u, 64u);
+  buf_patch16(&out, 54u, 56u);
+  buf_patch16(&out, 56u, (uint16_t)phnum);
+  buf_patch16(&out, 58u, 0u);
+  buf_patch16(&out, 60u, 0u);
+  buf_patch16(&out, 62u, 0u);
+  size_t ph0 = 64u;
+  buf_patch32(&out, ph0 + 0u, 1u);
+  buf_patch32(&out, ph0 + 4u, 5u);
+  buf_patch64(&out, ph0 + 8u, 0u);
+  buf_patch64(&out, ph0 + 16u, (uint64_t)DIRECT_X64_BASE_VADDR);
+  buf_patch64(&out, ph0 + 24u, (uint64_t)DIRECT_X64_BASE_VADDR);
+  buf_patch64(&out, ph0 + 32u, (uint64_t)code_seg_end);
+  buf_patch64(&out, ph0 + 40u, (uint64_t)code_seg_end);
+  buf_patch64(&out, ph0 + 48u, 0x1000u);
+  if (data_o >= 0) {
+    const SpOutputSection *dos = &res.sections[data_o];
+    size_t ph1 = 64u + 56u;
+    buf_patch32(&out, ph1 + 0u, 1u);
+    buf_patch32(&out, ph1 + 4u, 6u);
+    buf_patch64(&out, ph1 + 8u, (uint64_t)data_file_base);
+    buf_patch64(&out, ph1 + 16u,
+                (uint64_t)DIRECT_X64_BASE_VADDR +
+                    (uint64_t)data_file_base);
+    buf_patch64(&out, ph1 + 24u,
+                (uint64_t)DIRECT_X64_BASE_VADDR +
+                    (uint64_t)data_file_base);
+    buf_patch64(&out, ph1 + 32u, (uint64_t)dos->size);
+    buf_patch64(&out, ph1 + 40u, (uint64_t)dos->size);
+    buf_patch64(&out, ph1 + 48u, 0x1000u);
+  }
+  if (out.oom || cg.failed) {
+    cg_fail(&cg, "failed to emit size-pass executable");
+    goto min_done;
+  }
+  if (stats != NULL) {
+    min_size_stats_fill(&res.report, stats);
+  }
+  *out_buf = out.data;
+  *out_len = out.len;
+  memset(&out, 0, sizeof(out));
+  rc = 0;
+
+min_done:
+  buf_free(&out);
+  if (res_ready) {
+    size_pass_result_free(&res);
+  }
+  if (owned != NULL) {
+    for (size_t i = 0; i < nd; i++) {
+      free(owned[i]);
+    }
+  }
+  free(owned);
+  free(funcs);
+  free(consts);
+  free(fcnt);
+  free(fstart);
+  free(fcursor);
+  free(ccnt);
+  free(cstart);
+  free(ccursor);
+  free(frel);
+  free(crel);
+  free(sec_base);
+  free(fv);
+  free(cv);
+  if (rc != 0) {
+    if (!cg.failed) {
+      cg_fail(&cg, "failed to emit size-pass executable");
+    }
+  }
+  cg_free(&cg);
+  return rc;
+}
+
+int direct_x64_emit_executable_min_size(const LangIrModule *mod,
+                                        uint8_t **out_buf, size_t *out_len,
+                                        LangIrIssueList *issues) {
+  return direct_x64_emit_executable_min_size_ex(mod, out_buf, out_len,
+                                                issues, NULL);
 }
 
 /* ---------------------------------------------------------------------- */
