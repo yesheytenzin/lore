@@ -224,6 +224,18 @@ scaffold version and date.
   `tests/runtime/selftest_arm64.S` and QEMU-gated `test_librt_arm64.py`
   wired into gate, plus docs/Makefile integration.
 
+### `lang test` and optimizer pass
+
+- `lang test` (`76b33a0`): in-language `test "name" { ... }` declarations run
+  on VM by default or direct native backend with `--native`, with `--json`,
+  `--filter`, `@skip`/`@ignore`, bool/trap reporting, and deterministic CLI
+  tests; existing conformance-runner delegation preserved.
+- Optimizer (`d4fd992`): IR optimizer stats API, basic-block copy propagation,
+  redundant self/duplicate local store cleanup, and missing cast stack
+  simulation fix, with verification/execution-parity tests.
+- Docs fixes (`45a2597`): test names quoted in generated Markdown headings and
+  signatures.
+
 ### Linus-style backend/codegen review fixes
 
 - Source paths now attach to `LangIrModule` and flow into deterministic
