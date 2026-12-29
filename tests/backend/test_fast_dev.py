@@ -340,6 +340,127 @@ def parse_decoded_rows(text: str):
     return rows
 
 
+def readelf_dump(path: Path, what: str) -> str:
+    res = run(["readelf", f"--debug-dump={what}", str(path)])
+    if res.returncode != 0:
+        fail(f"readelf --debug-dump={what} failed for {path}: {res.stderr}")
+    return res.stdout
+
+
+def check_executable_debug(path: Path, secs, funcs, source_leaf: str):
+    """Validate executable .debug_info/.eh_frame using readelf/dwarfdump."""
+    text = secs[".text"]
+    text_lo = text["addr"]
+    text_hi = text_lo + text["size"]
+    for name in (".debug_info", ".debug_abbrev", ".debug_str",
+                 ".eh_frame"):
+        if name not in secs:
+            fail(f"{path.name}: missing {name} section")
+        sec = secs[name]
+        if sec["type"] != SHT_PROGBITS:
+            fail(f"{path.name}: {name} is not PROGBITS")
+        if sec["flags"] != 0:
+            fail(f"{path.name}: {name} must be non-alloc, flags={sec['flags']:#x}")
+        if sec["addr"] != 0:
+            fail(f"{path.name}: {name} non-alloc sh_addr={sec['addr']:#x}")
+        if sec["size"] <= 0:
+            fail(f"{path.name}: {name} section is empty")
+    if secs[".eh_frame"]["align"] != 8:
+        fail(f"{path.name}: .eh_frame alignment is not 8")
+
+    info = readelf_dump(path, "info")
+    for marker in ("Version:       4", "DW_TAG_compile_unit",
+                   "DW_TAG_subprogram", "DW_AT_name", "DW_AT_low_pc",
+                   "DW_AT_high_pc", "DW_AT_decl_file", "DW_AT_decl_line",
+                   "DW_AT_frame_base", "DW_OP_call_frame_cfa"):
+        if marker not in info:
+            fail(f"{path.name}: .debug_info missing {marker!r}:\n{info[:2000]}")
+    for fn in funcs:
+        if f": {fn}" not in info:
+            fail(f"{path.name}: .debug_info missing subprogram {fn!r}:\n{info}")
+    if source_leaf not in info:
+        fail(f"{path.name}: .debug_info missing source {source_leaf!r}")
+    if str(ROOT) in info:
+        fail(f"{path.name}: host path leaked into executable .debug_info")
+    lows = [int(a, 16) for a in
+            re.findall(r"DW_AT_low_pc\s*:\s*(0x[0-9a-fA-F]+)", info)]
+    if len(lows) < len(funcs):
+        fail(f"{path.name}: missing DW_AT_low_pc entries: {lows}")
+    for addr in lows:
+        if not (text_lo <= addr < text_hi):
+            fail(f"{path.name}: .debug_info low_pc {addr:#x} outside .text "
+                 f"[{text_lo:#x}, {text_hi:#x})")
+
+    comb = run(["readelf", "--debug-dump=info,decodedline", str(path)])
+    if comb.returncode != 0 or "DW_TAG_subprogram" not in comb.stdout or \
+       "Line number" not in comb.stdout:
+        fail(f"{path.name}: combined info/decodedline dump invalid")
+
+    frames = readelf_dump(path, "frames")
+    for marker in ("CIE", "FDE", "Version:               1",
+                   "Return address column: 16", "DW_CFA_def_cfa",
+                   "DW_CFA_def_cfa_register", "DW_CFA_offset",
+                   "DW_CFA_def_cfa_offset: 16", "r7 (rsp)", "r6 (rbp)"):
+        if marker not in frames:
+            fail(f"{path.name}: .eh_frame missing {marker!r}:\n{frames[:2000]}")
+    if str(ROOT) in frames:
+        fail(f"{path.name}: host path leaked into executable .eh_frame")
+    pcs = re.findall(r"pc=([0-9a-fA-F]+)\.\.([0-9a-fA-F]+)", frames)
+    if len(pcs) < len(funcs):
+        fail(f"{path.name}: expected >= {len(funcs)} FDEs, got {pcs}")
+    fde_starts = set()
+    for lo_s, hi_s in pcs:
+        lo, hi = int(lo_s, 16), int(hi_s, 16)
+        if hi <= lo:
+            fail(f"{path.name}: empty FDE range {lo:#x}..{hi:#x}")
+        if not (text_lo <= lo < hi <= text_hi):
+            fail(f"{path.name}: FDE range {lo:#x}..{hi:#x} outside .text "
+                 f"[{text_lo:#x}, {text_hi:#x})")
+        fde_starts.add(lo)
+    # Subprogram DW_AT_low_pc values start FDEs (the CU low_pc is the same
+    # value as the first function start).
+    for addr in lows:
+        if addr not in fde_starts:
+            fail(f"{path.name}: .debug_info low_pc {addr:#x} has no FDE")
+
+    unw = run(["readelf", "--unwind", str(path)])
+    if unw.returncode != 0:
+        fail(f"{path.name}: readelf --unwind failed: {unw.stderr}")
+    llvm_readelf = shutil.which("llvm-readelf")
+    if llvm_readelf:
+        lres = run([llvm_readelf, "--unwind", str(path)])
+        if lres.returncode != 0:
+            fail(f"{path.name}: llvm-readelf --unwind failed: {lres.stderr}")
+        for marker in (".eh_frame", "CIE", "FDE", "DW_CFA_def_cfa",
+                       "return_address_register: 16"):
+            if marker not in lres.stdout:
+                fail(f"{path.name}: llvm-readelf --unwind missing {marker!r}:"
+                     f"\n{lres.stdout[:2000]}")
+    dwarfdump = shutil.which("dwarfdump")
+    if dwarfdump:
+        dres = run([dwarfdump, "-i", str(path)])
+        if dres.returncode != 0:
+            fail(f"{path.name}: dwarfdump -i failed: {dres.stderr}")
+        for marker in ("DW_TAG_compile_unit", "DW_AT_low_pc",
+                       "DW_AT_high_pc"):
+            if marker not in dres.stdout:
+                fail(f"{path.name}: dwarfdump -i missing {marker!r}")
+        for fn in funcs:
+            if fn not in dres.stdout:
+                fail(f"{path.name}: dwarfdump -i missing {fn!r}")
+        fres = run([dwarfdump, "-F", str(path)])
+        if fres.returncode != 0 or "cie:" not in fres.stdout or \
+           "fde:" not in fres.stdout or "DW_CFA_def_cfa" not in fres.stdout:
+            fail(f"{path.name}: dwarfdump -F missing CIE/FDE/CFA: "
+                 f"{fres.stderr}")
+    llvm_dwarf = shutil.which("llvm-dwarfdump")
+    if llvm_dwarf:
+        vres = run([llvm_dwarf, "--verify", str(path)])
+        if vres.returncode != 0 or "No errors" not in vres.stdout:
+            fail(f"{path.name}: llvm-dwarfdump --verify failed: "
+                 f"{vres.stdout}{vres.stderr}")
+
+
 def check_elf(path: Path, expect_entry=None):
     data = path.read_bytes()
     elf = parse_elf_image(data)
@@ -603,6 +724,59 @@ fn main() -> i32 {
                      0, None, env=env)
         print("parity: f64_branches_arith: OK")
 
+        # Immediate-operand peephole parity across signed/unsigned widths,
+        # arithmetic/bitwise/shift ops, comparisons and large constants that
+        # must fall back to the register path.
+        imm_src = tmp / "imm_ops.lore"
+        write_lore(imm_src, """fn main() -> i32 {
+  i32 a = -7;
+  i32 b = a + 3;
+  i32 c = a - 3;
+  i32 d = a * 3;
+  i32 e = a & 15;
+  i32 f = a | 16;
+  i32 g = a ^ 7;
+  i32 h = a << 2;
+  i32 i = a >> 2;
+  print_i32(b); print_nl();
+  print_i32(c); print_nl();
+  print_i32(d); print_nl();
+  print_i32(e); print_nl();
+  print_i32(f); print_nl();
+  print_i32(g); print_nl();
+  print_i32(h); print_nl();
+  print_i32(i); print_nl();
+  print_bool(a < 0); print_nl();
+  print_bool(a == -7); print_nl();
+  print_bool(a > 100); print_nl();
+  i64 x = 1000000000000i64;
+  i64 y = x + 12345i64;
+  i64 z = y * -2i64;
+  print_i64(z); print_nl();
+  u32 u = 4294967295u32;
+  u32 v = u + 5u32;
+  u32 w = u >> 4u32;
+  print_u32(v); print_nl();
+  print_u32(w); print_nl();
+  u64 q = 18446744073709551615u64;
+  u64 r = q - 1u64;
+  print_u64(r); print_nl();
+  return 0;
+}
+""")
+        compare_case(harness, imm_src, tmp, "imm_ops",
+                     "-4\n-10\n-21\n9\n-7\n-2\n-28\n-2\n"
+                     "true\ntrue\nfalse\n-2000000024690\n"
+                     "4\n268435455\n18446744073709551614\n",
+                     0, None, env=env)
+        imstats = run([harness, "stats", imm_src], env=env)
+        if imstats.returncode != 0:
+            fail(f"imm_ops stats failed: {imstats.stderr}")
+        imkv = parse_kv(imstats.stdout)
+        if imkv["peephole_immediates"] <= 0:
+            fail(f"imm_ops did not trigger immediate peephole: {imkv}")
+        print("parity: immediate_peephole: OK")
+
         # Writable globals live in .bss (NOBITS) inside the R+W segment and
         # remain readable/writable at runtime; allocator state uses .data.
         globals_src = tmp / "globals.lore"
@@ -625,7 +799,9 @@ fn main() -> i32 {
         globals_data, globals_elf = check_elf(globals_fast)
         gsecs = parse_sections(globals_fast)
         for sec in (".text", ".rodata", ".data", ".bss", ".symtab",
-                    ".strtab", ".debug_line", ".shstrtab"):
+                    ".strtab", ".debug_line", ".debug_info",
+                    ".debug_abbrev", ".debug_str", ".eh_frame",
+                    ".shstrtab"):
             if sec not in gsecs:
                 fail(f"globals executable missing {sec} section")
         if gsecs[".bss"]["type"] != SHT_NOBITS:
@@ -651,6 +827,8 @@ fn main() -> i32 {
                                  ro_seg["offset"] + ro_seg["filesz"]]
         if b"true" not in ro_bytes or b"false" not in ro_bytes:
             fail("read-only literals missing from R-only .rodata segment")
+        check_executable_debug(globals_fast, gsecs, ("bump", "main"),
+                               globals_src.name)
         print("parity: globals_bss: OK")
 
         # Statistics and patched machine code sanity.
@@ -662,8 +840,11 @@ fn main() -> i32 {
                          "code_bytes", "rodata_bytes", "data_bytes",
                          "bss_bytes", "image_bytes",
                          "functions", "labels", "call_sites", "trap_sites",
-                         "debug_line_bytes", "debug_rows",
+                         "debug_line_bytes", "debug_info_bytes",
+                         "debug_abbrev_bytes", "debug_str_bytes",
+                         "eh_frame_bytes", "debug_rows",
                          "accumulator_writes", "accumulator_reads",
+                         "peephole_immediates",
                          "entry_vaddr", "code_offset", "rodata_offset",
                          "data_offset"):
             if required not in kv:
@@ -681,6 +862,13 @@ fn main() -> i32 {
         if kv["template_copies"] >= 312:
             fail(f"accumulator lowering did not reduce template copies: "
                  f"{kv['template_copies']} >= 312")
+        # Immediate-operand peephole must trigger on fib (constant compares
+        # and subtracts) and cut copies below the pre-peephole 307 baseline.
+        if kv["peephole_immediates"] <= 0:
+            fail(f"immediate peephole did not trigger: {kv}")
+        if kv["template_copies"] >= 307:
+            fail(f"peephole lowering did not reduce template copies: "
+                 f"{kv['template_copies']} >= 307")
         if kv["functions"] < 2:
             fail(f"expected at least fib and main, got {kv['functions']}")
         if kv["call_sites"] < 1:
@@ -697,6 +885,10 @@ fn main() -> i32 {
             fail(f"expected non-empty .debug_line metadata, got {kv}")
         if kv["debug_rows"] > kv["code_bytes"]:
             fail("implausible debug row count")
+        for key in ("debug_info_bytes", "debug_abbrev_bytes",
+                    "debug_str_bytes", "eh_frame_bytes"):
+            if kv[key] <= 0:
+                fail(f"expected non-empty {key} metadata, got {kv}")
 
         fib_fast = tmp / "fib.fast"
         res = run([harness, "emit-fast", ROOT / "tests/vm/fib.lore",
@@ -714,7 +906,9 @@ fn main() -> i32 {
         # symbol/string tables, with flags matching their segment permissions.
         fib_secs = parse_sections(fib_fast)
         for sec in (".text", ".rodata", ".data", ".bss", ".symtab",
-                    ".strtab", ".debug_line", ".shstrtab"):
+                    ".strtab", ".debug_line", ".debug_info",
+                    ".debug_abbrev", ".debug_str", ".eh_frame",
+                    ".shstrtab"):
             if sec not in fib_secs:
                 fail(f"fib executable missing {sec} section")
         if fib_secs[".text"]["size"] != kv["code_bytes"]:
@@ -727,6 +921,12 @@ fn main() -> i32 {
             fail("stats .bss size mismatch")
         if fib_secs[".debug_line"]["size"] != kv["debug_line_bytes"]:
             fail("stats .debug_line size mismatch")
+        for sec, key in ((".debug_info", "debug_info_bytes"),
+                         (".debug_abbrev", "debug_abbrev_bytes"),
+                         (".debug_str", "debug_str_bytes"),
+                         (".eh_frame", "eh_frame_bytes")):
+            if fib_secs[sec]["size"] != kv[key]:
+                fail(f"stats {sec} size mismatch")
         if fib_secs[".text"]["flags"] != (SHF_ALLOC | SHF_EXECINSTR):
             fail("fib .text flags are not AX")
         if fib_secs[".rodata"]["flags"] != SHF_ALLOC:
@@ -799,6 +999,9 @@ fn main() -> i32 {
                     fail(f"fib sequence end {a:#x} exceeds .text end")
             elif not (text_addr <= a < text_addr + text_size):
                 fail(f"fib debug row {a:#x} outside .text")
+        check_executable_debug(fib_fast, fib_secs, ("fib", "main"),
+                               "fib.lore")
+
         # exit7 pushes immediate 7 via the patched MOV_IMM64_RAX stub.
         exit7_fast = tmp / "exit7.fast"
         res = run([harness, "emit-fast", ROOT / "tests/vm/exit7.lore",
@@ -867,9 +1070,12 @@ fn main() -> i32 {
         if hello_fast.stat().st_size != hexpect:
             fail(f"hello fast metadata was not packed into the text/rodata "
                  f"gap: size {hello_fast.stat().st_size} != {hexpect}")
-        for sec in (".symtab", ".strtab", ".debug_line", ".shstrtab"):
+        for sec in (".symtab", ".strtab", ".debug_line", ".debug_info",
+                    ".debug_abbrev", ".debug_str", ".eh_frame",
+                    ".shstrtab"):
             if hsecs[sec]["offset"] + hsecs[sec]["size"] > hro["offset"]:
                 fail(f"hello {sec} metadata overlaps the mapped segments")
+        check_executable_debug(hello_fast, hsecs, ("main",), "hello.lore")
         hro_bytes = hello_data[hro["offset"]:
                                 hro["offset"] + hro["filesz"]]
         if b"hello" not in hro_bytes:
@@ -880,23 +1086,77 @@ fn main() -> i32 {
             fail("hello writable .data contains string or non-zero bytes")
         if hsecs[".rodata"]["size"] <= 0:
             fail("hello .rodata empty")
-        # Determinism: identical bytes and statistics across rebuilds.
-        a1 = tmp / "det1.bin"
-        a2 = tmp / "det2.bin"
-        for out in (a1, a2):
+
+        # Metadata overflow fallback: a module with enough globals/symbols to
+        # outgrow the text/rodata page gap appends debug/symbol metadata after
+        # the writable segment without overlapping any mapped PT_LOAD, while
+        # executable debug/unwind addresses still use final virtual addresses.
+        overflow_src = tmp / "meta_overflow.lore"
+        lines = ["global g%d: i32 = 0;" % i for i in range(300)]
+        lines.append("fn main() -> i32 { return 0; }")
+        write_lore(overflow_src, "\n".join(lines) + "\n")
+        compare_case(harness, overflow_src, tmp, "meta_overflow", "", 0,
+                     None, env=env)
+        ov_fast = tmp / "meta_overflow.fast"
+        ov_data, ov_elf = check_elf(ov_fast)
+        ov_secs = parse_sections(ov_fast)
+        ov_loads = [p for p in ov_elf["phdrs"] if p["type"] == PT_LOAD]
+        mapped = [(p["offset"], p["offset"] + p["filesz"]) for p in ov_loads]
+        image_end = max(end for _start, end in mapped)
+        if ov_fast.stat().st_size <= image_end:
+            fail("metadata overflow module metadata unexpectedly fit gap")
+        for sec in (".symtab", ".strtab", ".debug_line", ".debug_info",
+                    ".debug_abbrev", ".debug_str", ".eh_frame",
+                    ".shstrtab"):
+            if sec not in ov_secs:
+                fail(f"metadata overflow module missing {sec}")
+            s = ov_secs[sec]
+            if s["offset"] < image_end:
+                fail(f"{sec} overlaps mapped segments despite overflow")
+            if s["offset"] + s["size"] > len(ov_data):
+                fail(f"{sec} lies outside file")
+            for lo, hi in mapped:
+                if s["offset"] < hi and s["offset"] + s["size"] > lo:
+                    fail(f"{sec} overlaps PT_LOAD [{lo:#x},{hi:#x})")
+        check_executable_debug(ov_fast, ov_secs, ("main",),
+                               "meta_overflow.lore")
+        print("metadata overflow fallback: OK")
+
+        # Determinism: identical bytes and statistics across rebuilds and
+        # repeated runner executions (fresh harness processes each time).
+        outs = []
+        for i in range(3):
+            out = tmp / f"det{i}.bin"
             res = run([harness, "emit-fast", ROOT / "tests/vm/fib.lore", out],
                       env=env)
             if res.returncode != 0:
                 fail(f"determinism emit failed: {res.stderr}")
-        if a1.read_bytes() != a2.read_bytes():
-            fail("fast backend output is not deterministic")
-        s1 = run([harness, "stats", ROOT / "tests/stdlib/idioms_struct.lore"],
-                 env=env)
-        s2 = run([harness, "stats", ROOT / "tests/stdlib/idioms_struct.lore"],
-                 env=env)
-        if s1.stdout != s2.stdout or parse_kv(s1.stdout) != \
-           parse_kv(s2.stdout):
+            outs.append(out.read_bytes())
+        if outs[0] != outs[1] or outs[1] != outs[2]:
+            fail("fast backend output is not deterministic across processes")
+        stat_outs = []
+        for _i in range(3):
+            res = run([harness, "stats",
+                       ROOT / "tests/stdlib/idioms_struct.lore"], env=env)
+            if res.returncode != 0:
+                fail(f"determinism stats failed: {res.stderr}")
+            stat_outs.append(res.stdout)
+        if len(set(stat_outs)) != 1:
             fail("fast backend statistics are not deterministic")
+        if parse_kv(stat_outs[0])["peephole_immediates"] <= 0:
+            fail("expected deterministic peephole stats")
+        det_exe = tmp / "det_run.fast"
+        res = run([harness, "emit-fast", ROOT / "tests/vm/fib.lore", det_exe],
+                  env=env)
+        if res.returncode != 0:
+            fail(f"determinism run emit failed: {res.stderr}")
+        det_exe.chmod(0o755)
+        runs = []
+        for _i in range(3):
+            r = run([det_exe], env=env, timeout=10)
+            runs.append((r.returncode, r.stdout, r.stderr))
+        if len(set(runs)) != 1 or runs[0] != (0, "55\n", ""):
+            fail(f"fast runner output is not deterministic: {runs}")
         print("determinism: OK")
 
         # Fault-injected allocation failures: every fast-dev allocation in
@@ -979,6 +1239,28 @@ fn main() -> i32 {
         # # Relocatable ELF64 ET_REL object emission and link round-trip.
         if not LANG.exists():
             fail(f"missing {LANG}; run `make -s all` first")
+        # CLI fast executable path is deterministic across processes and
+        # preserves fast/direct runtime parity.
+        cli_src = tmp / "cli_hello.lore"
+        write_lore(cli_src, 'fn main() -> i32 { print_str("ok\\n"); return 0; }\n')
+        cli_outs = []
+        for i in range(2):
+            co = tmp / f"cli_hello{i}"
+            res = run([LANG, "build", "--backend=fast", cli_src, "-o", co],
+                      env=env)
+            if res.returncode != 0:
+                fail(f"CLI fast executable build failed: {res.stderr}")
+            cli_outs.append(co.read_bytes())
+        if cli_outs[0] != cli_outs[1]:
+            fail("CLI fast executable build is not deterministic")
+        cli_exe = tmp / "cli_hello0"
+        cli_exe.chmod(0o755)
+        for _i in range(2):
+            cr = run([cli_exe], env=env, timeout=10)
+            if cr.returncode != 0 or cr.stdout != "ok\n":
+                fail(f"CLI fast executable run mismatch: {cr.returncode} "
+                     f"{cr.stdout!r}")
+        print("CLI fast executable determinism: OK")
         obj_cases = [
             ("hello", ROOT / "tests/vm/hello.lore", "hello\n", 0),
             ("fib", ROOT / "tests/vm/fib.lore", "55\n", 0),

@@ -127,7 +127,16 @@ typedef enum FastPatchKind {
   X(SUB_RAX_IMM32, PATCH_IMM32, 2, 0x48, 0x2D, 0x00, 0x00, 0x00, 0x00) \
   X(AND_RAX_IMM32, PATCH_IMM32, 2, 0x48, 0x25, 0x00, 0x00, 0x00, 0x00) \
   X(CMP_RAX_IMM32, PATCH_IMM32, 2, 0x48, 0x3D, 0x00, 0x00, 0x00, 0x00) \
+  X(OR_RAX_IMM32, PATCH_IMM32, 2, 0x48, 0x0D, 0x00, 0x00, 0x00, 0x00) \
+  X(XOR_RAX_IMM32, PATCH_IMM32, 2, 0x48, 0x35, 0x00, 0x00, 0x00, 0x00) \
+  X(ADD_EAX_IMM32, PATCH_IMM32, 1, 0x05, 0x00, 0x00, 0x00, 0x00) \
+  X(SUB_EAX_IMM32, PATCH_IMM32, 1, 0x2D, 0x00, 0x00, 0x00, 0x00) \
+  X(AND_EAX_IMM32, PATCH_IMM32, 1, 0x25, 0x00, 0x00, 0x00, 0x00) \
+  X(OR_EAX_IMM32, PATCH_IMM32, 1, 0x0D, 0x00, 0x00, 0x00, 0x00) \
   X(XOR_EAX_IMM32, PATCH_IMM32, 1, 0x35, 0x00, 0x00, 0x00, 0x00) \
+  X(CMP_EAX_IMM32, PATCH_IMM32, 1, 0x3D, 0x00, 0x00, 0x00, 0x00) \
+  X(IMUL_RAX_IMM32, PATCH_IMM32, 3, 0x48, 0x69, 0xC0, 0x00, 0x00, 0x00, 0x00) \
+  X(IMUL_EAX_IMM32, PATCH_IMM32, 2, 0x69, 0xC0, 0x00, 0x00, 0x00, 0x00) \
   X(ADD_RCX_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xC1, 0x00, 0x00, 0x00, 0x00) \
   X(AND_RCX_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xE1, 0x00, 0x00, 0x00, 0x00) \
   X(SUB_RCX_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xE9, 0x00, 0x00, 0x00, 0x00) \
@@ -1581,6 +1590,10 @@ typedef struct EmitCtx {
    * flush first, so correctness does not depend on global register state. */
   int cache_valid;
   size_t cache_slot;
+  /* When set, the cached top-of-stack value is a known integer constant
+   * (canonical 64-bit representation), enabling immediate-operand peepholes. */
+  int cache_const_valid;
+  uint64_t cache_const;
 } EmitCtx;
 
 static int32_t fn_local_off(const EmitCtx *g, uint32_t idx) {
@@ -1614,14 +1627,32 @@ static void cache_flush(EmitCtx *g) {
   }
   emit_store_slot_rax(g, g->cache_slot);
   g->cache_valid = 0;
+  g->cache_const_valid = 0;
 }
 
-static void cache_drop(EmitCtx *g) { g->cache_valid = 0; }
+static void cache_drop(EmitCtx *g) {
+  g->cache_valid = 0;
+  g->cache_const_valid = 0;
+}
 
 static void cache_set(EmitCtx *g, size_t slot) {
   g->cache_valid = 1;
   g->cache_slot = slot;
+  g->cache_const_valid = 0;
   g->fd->stats.accumulator_writes++;
+}
+
+static void cache_set_const(EmitCtx *g, size_t slot, uint64_t value) {
+  cache_set(g, slot);
+  g->cache_const_valid = 1;
+  g->cache_const = value;
+}
+
+/* True when the canonical 64-bit value equals its sign-extended 32-bit
+ * representation, i.e. can be patched into a signed imm32 encoding. */
+static int fd_const_fits_simm32(uint64_t v) {
+  return v <= (uint64_t)INT32_MAX ||
+         v >= (uint64_t)(int64_t)INT32_MIN;
 }
 
 /* Load a stack slot into RAX, consuming the cached top value when it is the
@@ -1661,6 +1692,7 @@ static void emit_load_binop_operands(EmitCtx *g, size_t lhs_slot,
   if (slot_is_cached(g, rhs_slot)) {
     fd_plain(g->fd, TPL_MOV_RCX_RAX);
     g->cache_valid = 0;
+    g->cache_const_valid = 0;
     fd_disp(g->fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(g, lhs_slot));
     return;
   }
@@ -2012,6 +2044,112 @@ static void emit_int_binop(EmitCtx *g, const LangIrInstr *in) {
   }
 }
 
+/* Emit an integer binary operation with a known constant RHS using an
+ * immediate-operand template instead of materialising the constant in RCX.
+ * Caller has already loaded the LHS into RAX and consumed the cached RHS.
+ * Returns 0 when no immediate form applies (caller must use the generic
+ * reg/reg path before loading operands). */
+static int emit_int_binop_imm(EmitCtx *g, const LangIrInstr *in, uint64_t v) {
+  Fd *fd = g->fd;
+  uint32_t type = in->type;
+  int is64 = type == LIR_T_I64 || type == LIR_T_U64;
+  int is_signed = lang_ir_type_is_signed(g->mod, type);
+  FastTpl t = TPL_COUNT;
+  int check_ovf = 0;
+  switch (in->op) {
+    case LIR_ADD:
+      t = is64 ? TPL_ADD_RAX_IMM32 : TPL_ADD_EAX_IMM32;
+      check_ovf = is_signed;
+      break;
+    case LIR_SUB:
+      t = is64 ? TPL_SUB_RAX_IMM32 : TPL_SUB_EAX_IMM32;
+      check_ovf = is_signed;
+      break;
+    case LIR_MUL:
+      t = is64 ? TPL_IMUL_RAX_IMM32 : TPL_IMUL_EAX_IMM32;
+      check_ovf = is_signed;
+      break;
+    case LIR_BITAND:
+      t = is64 ? TPL_AND_RAX_IMM32 : TPL_AND_EAX_IMM32;
+      break;
+    case LIR_BITOR:
+      t = is64 ? TPL_OR_RAX_IMM32 : TPL_OR_EAX_IMM32;
+      break;
+    case LIR_BITXOR:
+      t = is64 ? TPL_XOR_RAX_IMM32 : TPL_XOR_EAX_IMM32;
+      break;
+    case LIR_SHL: {
+      uint8_t cnt = (uint8_t)(v & (is64 ? 63u : 31u));
+      fd_imm8(fd, TPL_SHL_RAX_IMM8, cnt);
+      if (!is64) {
+        fd_plain(fd, is_signed ? TPL_MOVSXD_RAX_EAX : TPL_MOV_EAX_EAX);
+      }
+      fd->stats.peephole_immediates++;
+      return 1;
+    }
+    case LIR_SHR: {
+      uint8_t cnt = (uint8_t)(v & (is64 ? 63u : 31u));
+      fd_imm8(fd, is_signed ? TPL_SAR_RAX_IMM8 : TPL_SHR_RAX_IMM8, cnt);
+      if (!is64 && is_signed) {
+        fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+      }
+      fd->stats.peephole_immediates++;
+      return 1;
+    }
+    default:
+      return 0;
+  }
+  fd_imm32(fd, t, (uint32_t)(v & 0xffffffffu));
+  if (check_ovf) {
+    fd_emit_label(fd, TPL_JO_REL32, fd->lbl_trap_r0002);
+  }
+  if (!is64 && is_signed) {
+    fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+  }
+  fd->stats.peephole_immediates++;
+  return 1;
+}
+
+/* Load integer binary operands and emit the operation, preferring an
+ * immediate-operand template when the cached RHS is a known constant. */
+static void emit_int_binop_operands(EmitCtx *g, const LangIrInstr *in,
+                                    size_t lhs_slot, size_t rhs_slot) {
+  Fd *fd = g->fd;
+  if (slot_is_cached(g, rhs_slot) && g->cache_const_valid) {
+    uint64_t v = g->cache_const;
+    int is64 = in->type == LIR_T_I64 || in->type == LIR_T_U64;
+    int can_imm = 0;
+    switch (in->op) {
+      case LIR_ADD:
+      case LIR_SUB:
+      case LIR_MUL:
+      case LIR_BITAND:
+      case LIR_BITOR:
+      case LIR_BITXOR:
+        can_imm = !is64 || fd_const_fits_simm32(v);
+        break;
+      case LIR_SHL:
+      case LIR_SHR:
+        can_imm = 1;
+        break;
+      default:
+        break;
+    }
+    if (can_imm) {
+      g->cache_valid = 0;
+      g->cache_const_valid = 0;
+      fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(g, lhs_slot));
+      if (emit_int_binop_imm(g, in, v)) {
+        return;
+      }
+      fd_fail(fd, "internal immediate peephole mismatch");
+      return;
+    }
+  }
+  emit_load_binop_operands(g, lhs_slot, rhs_slot);
+  emit_int_binop(g, in);
+}
+
 static void emit_f64_binop(EmitCtx *g, LangIrOp op) {
   Fd *fd = g->fd;
   fd_plain(fd, TPL_MOVQ_XMM0_RAX);
@@ -2026,6 +2164,36 @@ static void emit_f64_binop(EmitCtx *g, LangIrOp op) {
   }
   fd_plain(fd, t);
   fd_plain(fd, TPL_MOVQ_RAX_XMM0);
+}
+
+/* Emit the SETcc/MOVZX tail of an integer comparison whose flags were just
+ * produced by CMP. */
+static void emit_int_compare_setcc(EmitCtx *g, const LangIrInstr *in) {
+  Fd *fd = g->fd;
+  int is_signed = lang_ir_type_is_signed(g->mod, in->type);
+  FastTpl set = TPL_SETE_AL;
+  switch (in->op) {
+    case LIR_EQ:
+      set = TPL_SETE_AL;
+      break;
+    case LIR_NE:
+      set = TPL_SETNE_AL;
+      break;
+    case LIR_LT:
+      set = signed_cc_set(0, is_signed);
+      break;
+    case LIR_LE:
+      set = signed_cc_set(1, is_signed);
+      break;
+    case LIR_GT:
+      set = signed_cc_set(2, is_signed);
+      break;
+    default:
+      set = signed_cc_set(3, is_signed);
+      break;
+  }
+  fd_plain(fd, set);
+  fd_plain(fd, TPL_MOVZX_EAX_AL);
 }
 
 /* Comparison entry point.  For non-string types the caller has already loaded
@@ -2108,31 +2276,34 @@ static void emit_compare(EmitCtx *g, const LangIrInstr *in, size_t lhs_slot,
     return;
   }
   int is64 = type == LIR_T_I64 || type == LIR_T_U64;
-  int is_signed = lang_ir_type_is_signed(g->mod, type);
   fd_plain(fd, is64 ? TPL_CMP_RAX_RCX : TPL_CMP_EAX_ECX);
-  FastTpl set = TPL_SETE_AL;
-  switch (in->op) {
-    case LIR_EQ:
-      set = TPL_SETE_AL;
-      break;
-    case LIR_NE:
-      set = TPL_SETNE_AL;
-      break;
-    case LIR_LT:
-      set = signed_cc_set(0, is_signed);
-      break;
-    case LIR_LE:
-      set = signed_cc_set(1, is_signed);
-      break;
-    case LIR_GT:
-      set = signed_cc_set(2, is_signed);
-      break;
-    default:
-      set = signed_cc_set(3, is_signed);
-      break;
+  emit_int_compare_setcc(g, in);
+}
+
+/* Integer compare with a cached constant RHS: load lhs into RAX and compare
+ * against an immediate when the canonical value fits the immediate encoding.
+ * Returns 1 if emitted, 0 when caller should use the generic path. */
+static int emit_compare_imm(EmitCtx *g, const LangIrInstr *in,
+                            size_t lhs_slot, size_t rhs_slot) {
+  if (in->type == LIR_T_F64 || in->type == LIR_T_STR) {
+    return 0;
   }
-  fd_plain(fd, set);
-  fd_plain(fd, TPL_MOVZX_EAX_AL);
+  if (!slot_is_cached(g, rhs_slot) || !g->cache_const_valid) {
+    return 0;
+  }
+  uint64_t v = g->cache_const;
+  int is64 = in->type == LIR_T_I64 || in->type == LIR_T_U64;
+  if (is64 && !fd_const_fits_simm32(v)) {
+    return 0;
+  }
+  g->cache_valid = 0;
+  g->cache_const_valid = 0;
+  fd_disp(g->fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(g, lhs_slot));
+  fd_imm32(g->fd, is64 ? TPL_CMP_RAX_IMM32 : TPL_CMP_EAX_IMM32,
+           (uint32_t)(v & 0xffffffffu));
+  emit_int_compare_setcc(g, in);
+  g->fd->stats.peephole_immediates++;
+  return 1;
 }
 
 static void emit_user_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
@@ -2458,24 +2629,24 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_PUSH_I32: {
         int64_t v = (int64_t)(int32_t)in->i64;
         fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)v);
-        cache_set(&g, d);
+        cache_set_const(&g, d, (uint64_t)v);
         break;
       }
       case LIR_PUSH_I64:
         fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)in->i64);
-        cache_set(&g, d);
+        cache_set_const(&g, d, (uint64_t)in->i64);
         break;
       case LIR_PUSH_U32:
         fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)(uint32_t)in->u64);
-        cache_set(&g, d);
+        cache_set_const(&g, d, (uint64_t)(uint32_t)in->u64);
         break;
       case LIR_PUSH_U64:
         fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)in->u64);
-        cache_set(&g, d);
+        cache_set_const(&g, d, (uint64_t)in->u64);
         break;
       case LIR_PUSH_BOOL:
         fd_imm64(fd, TPL_MOV_IMM64_RAX, in->u64 != 0u ? 1u : 0u);
-        cache_set(&g, d);
+        cache_set_const(&g, d, in->u64 != 0u ? 1u : 0u);
         break;
       case LIR_PUSH_F64: {
         uint64_t bits = 0;
@@ -2717,19 +2888,18 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           emit_f64_binop(&g, LIR_ADD);
           cache_set(&g, d - 2u);
         } else {
-          emit_load_binop_operands(&g, d - 2u, d - 1u);
-          emit_int_binop(&g, in);
+          emit_int_binop_operands(&g, in, d - 2u, d - 1u);
           cache_set(&g, d - 2u);
         }
         break;
       case LIR_SUB:
       case LIR_MUL:
       case LIR_DIV:
-        emit_load_binop_operands(&g, d - 2u, d - 1u);
         if (in->type == LIR_T_F64) {
+          emit_load_binop_operands(&g, d - 2u, d - 1u);
           emit_f64_binop(&g, in->op);
         } else {
-          emit_int_binop(&g, in);
+          emit_int_binop_operands(&g, in, d - 2u, d - 1u);
         }
         cache_set(&g, d - 2u);
         break;
@@ -2739,8 +2909,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_BITXOR:
       case LIR_SHL:
       case LIR_SHR:
-        emit_load_binop_operands(&g, d - 2u, d - 1u);
-        emit_int_binop(&g, in);
+        emit_int_binop_operands(&g, in, d - 2u, d - 1u);
         cache_set(&g, d - 2u);
         break;
       case LIR_EQ:
@@ -2749,10 +2918,12 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_LE:
       case LIR_GT:
       case LIR_GE:
-        if (in->type != LIR_T_STR) {
+        if (in->type == LIR_T_STR) {
+          emit_compare(&g, in, d - 2u, d - 1u);
+        } else if (!emit_compare_imm(&g, in, d - 2u, d - 1u)) {
           emit_load_binop_operands(&g, d - 2u, d - 1u);
+          emit_compare(&g, in, d - 2u, d - 1u);
         }
-        emit_compare(&g, in, d - 2u, d - 1u);
         cache_set(&g, d - 2u);
         break;
       case LIR_DUP:
@@ -3354,12 +3525,20 @@ enum {
   FD_SEC_SYMTAB,
   FD_SEC_STRTAB,
   FD_SEC_DEBUG_LINE,
+  FD_SEC_DEBUG_INFO,
+  FD_SEC_DEBUG_ABBREV,
+  FD_SEC_DEBUG_STR,
+  FD_SEC_EH_FRAME,
   FD_SEC_SHSTRTAB,
   FD_SEC_COUNT
 };
 
 typedef struct FdMetaLayout {
   size_t debug_off;
+  size_t info_off;
+  size_t abbrev_off;
+  size_t dstr_off;
+  size_t eh_off;
   size_t sym_off;
   size_t str_off;
   size_t shstr_off;
@@ -3580,45 +3759,68 @@ static int fd_build_symbols(Fd *fd, size_t code_off, Buf *symtab,
   return 0;
 }
 
-static int fd_meta_layout(size_t base, size_t debug_len, size_t sym_len,
-                          size_t str_len, size_t shstr_len,
+static int fd_meta_advance(size_t *pos, size_t len) {
+  if (len > SIZE_MAX - *pos) {
+    return -1;
+  }
+  *pos += len;
+  return 0;
+}
+
+static int fd_meta_layout(size_t base, size_t debug_len, size_t info_len,
+                          size_t abbrev_len, size_t dstr_len, size_t eh_len,
+                          size_t sym_len, size_t str_len, size_t shstr_len,
                           FdMetaLayout *out) {
   if (out == NULL) {
     return -1;
   }
   size_t pos = base;
   out->debug_off = pos;
-  if (debug_len > SIZE_MAX - pos) {
+  if (fd_meta_advance(&pos, debug_len) != 0) {
     return -1;
   }
-  pos += debug_len;
+  out->info_off = pos;
+  if (fd_meta_advance(&pos, info_len) != 0) {
+    return -1;
+  }
+  out->abbrev_off = pos;
+  if (fd_meta_advance(&pos, abbrev_len) != 0) {
+    return -1;
+  }
+  out->dstr_off = pos;
+  if (fd_meta_advance(&pos, dstr_len) != 0) {
+    return -1;
+  }
+  if (align_up_checked(pos, 8u, &pos) != 0) {
+    return -1;
+  }
+  out->eh_off = pos;
+  if (fd_meta_advance(&pos, eh_len) != 0) {
+    return -1;
+  }
   if (align_up_checked(pos, 8u, &pos) != 0) {
     return -1;
   }
   out->sym_off = pos;
-  if (sym_len > SIZE_MAX - pos) {
+  if (fd_meta_advance(&pos, sym_len) != 0) {
     return -1;
   }
-  pos += sym_len;
   out->str_off = pos;
-  if (str_len > SIZE_MAX - pos) {
+  if (fd_meta_advance(&pos, str_len) != 0) {
     return -1;
   }
-  pos += str_len;
   out->shstr_off = pos;
-  if (shstr_len > SIZE_MAX - pos) {
+  if (fd_meta_advance(&pos, shstr_len) != 0) {
     return -1;
   }
-  pos += shstr_len;
   if (align_up_checked(pos, 8u, &pos) != 0) {
     return -1;
   }
   out->shdr_off = pos;
   size_t shdr_len = (size_t)FD_SEC_COUNT * 64u;
-  if (shdr_len > SIZE_MAX - pos) {
+  if (fd_meta_advance(&pos, shdr_len) != 0) {
     return -1;
   }
-  pos += shdr_len;
   out->end = pos;
   return 0;
 }
@@ -3637,6 +3839,85 @@ static void fd_write_shdr(Buf *out, size_t at, uint32_t name, uint32_t type,
   buf_patch32(out, at + 44u, info);
   buf_patch64(out, at + 48u, align);
   buf_patch64(out, at + 56u, entsize);
+}
+
+typedef struct FdoDwarf {
+  uint8_t *info;
+  size_t info_len;
+  uint8_t *abbrev;
+  size_t abbrev_len;
+  uint8_t *str;
+  size_t str_len;
+  uint8_t *eh_frame;
+  size_t eh_frame_len;
+} FdoDwarf;
+
+static void fdo_dwarf_free(FdoDwarf *d) {
+  if (d->info != NULL) {
+    dwarf_info_free_buffer(d->info);
+  }
+  if (d->abbrev != NULL) {
+    dwarf_info_free_buffer(d->abbrev);
+  }
+  if (d->str != NULL) {
+    dwarf_info_free_buffer(d->str);
+  }
+  if (d->eh_frame != NULL) {
+    dwarf_info_free_buffer(d->eh_frame);
+  }
+  memset(d, 0, sizeof(*d));
+}
+
+/* Build deterministic .debug_info/.debug_abbrev/.debug_str/.eh_frame images.
+ * Objects use .text-relative offsets; executables use final virtual
+ * addresses (base + code_off + function offset), matching .debug_line. */
+static int fd_build_dwarf(Fd *fd, int for_exec, size_t code_off,
+                          FdoDwarf *out) {
+  memset(out, 0, sizeof(*out));
+  uint64_t base = for_exec
+                      ? (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)code_off
+                      : 0u;
+  size_t nf = fd->n_dfuncs;
+  DwarfFuncInfo *fi = NULL;
+  if (nf > 0u) {
+    fi = (DwarfFuncInfo *)FD_CALLOC(nf, sizeof(DwarfFuncInfo));
+    if (fi == NULL) {
+      fd_fail(fd, "out of memory building DWARF info");
+      return 1;
+    }
+    for (size_t i = 0; i < nf; i++) {
+      const FdFunc *df = &fd->dfuncs[i];
+      fi[i].name = df->name;
+      fi[i].low_pc = base + (uint64_t)df->low_off;
+      fi[i].high_pc = base + (uint64_t)df->high_off;
+      fi[i].decl_file = 1u;
+      fi[i].decl_line = df->decl_line;
+      fi[i].body_pc = base + (uint64_t)df->low_off;
+      fi[i].frame_size = 0u;
+    }
+  }
+  char rel_buf[512];
+  const char *debug_file =
+      fd_debug_file_name(fd->source_path, rel_buf, sizeof(rel_buf));
+  DwarfInfoModule mod;
+  memset(&mod, 0, sizeof(mod));
+  mod.arch = DWARF_ARCH_X86_64;
+  mod.source_name = debug_file;
+  mod.comp_dir = ".";
+  mod.text_low = base;
+  mod.text_high = base + (uint64_t)fd->code.len;
+  mod.funcs = fi;
+  mod.n_funcs = nf;
+  int rc = dwarf_info_build(&mod, &out->info, &out->info_len, &out->abbrev,
+                            &out->abbrev_len, &out->str, &out->str_len,
+                            &out->eh_frame, &out->eh_frame_len);
+  free(fi);
+  if (rc != 0) {
+    fdo_dwarf_free(out);
+    fd_fail(fd, "failed to build DWARF info/unwind sections");
+    return 1;
+  }
+  return 0;
 }
 
 static int fd_write_elf(Fd *fd, FastDevResult *res) {
@@ -3703,8 +3984,14 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   uint8_t *debug_data = NULL;
   size_t debug_len = 0u;
   size_t debug_rows = 0u;
+  FdoDwarf dw;
+  memset(&dw, 0, sizeof(dw));
   if (fd_build_debug_line(fd, 1, code_off, &debug_data, &debug_len,
                           &debug_rows) != 0) {
+    return 1;
+  }
+  if (fd_build_dwarf(fd, 1, code_off, &dw) != 0) {
+    dwarf_line_free_buffer(debug_data);
     return 1;
   }
   Buf shstr;
@@ -3725,6 +4012,10 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   uint32_t n_symtab = fd_strtab_add(&shstr, ".symtab");
   uint32_t n_strtab = fd_strtab_add(&shstr, ".strtab");
   uint32_t n_debug = fd_strtab_add(&shstr, ".debug_line");
+  uint32_t n_info = fd_strtab_add(&shstr, ".debug_info");
+  uint32_t n_abbrev = fd_strtab_add(&shstr, ".debug_abbrev");
+  uint32_t n_dstr = fd_strtab_add(&shstr, ".debug_str");
+  uint32_t n_eh = fd_strtab_add(&shstr, ".eh_frame");
   uint32_t n_shstr = fd_strtab_add(&shstr, ".shstrtab");
   if (shstr.oom) {
     err = "out of memory writing ELF section names";
@@ -3734,7 +4025,8 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
     goto cleanup;
   }
   FdMetaLayout layout;
-  if (fd_meta_layout(code_end, debug_len, symtab.len, strtab.len,
+  if (fd_meta_layout(code_end, debug_len, dw.info_len, dw.abbrev_len,
+                     dw.str_len, dw.eh_frame_len, symtab.len, strtab.len,
                      shstr.len, &layout) != 0) {
     err = "ELF metadata layout overflow";
     goto cleanup;
@@ -3743,7 +4035,8 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   if (layout.end > ro_off) {
     size_t meta_start = 0;
     if (align_up_checked(image_size, 8u, &meta_start) != 0 ||
-        fd_meta_layout(meta_start, debug_len, symtab.len, strtab.len,
+        fd_meta_layout(meta_start, debug_len, dw.info_len, dw.abbrev_len,
+                       dw.str_len, dw.eh_frame_len, symtab.len, strtab.len,
                        shstr.len, &layout) != 0) {
       err = "ELF metadata layout overflow";
       goto cleanup;
@@ -3774,6 +4067,10 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
     goto cleanup;
   }
   buf_write(&out, layout.debug_off, debug_data, debug_len);
+  buf_write(&out, layout.info_off, dw.info, dw.info_len);
+  buf_write(&out, layout.abbrev_off, dw.abbrev, dw.abbrev_len);
+  buf_write(&out, layout.dstr_off, dw.str, dw.str_len);
+  buf_write(&out, layout.eh_off, dw.eh_frame, dw.eh_frame_len);
   buf_write(&out, layout.sym_off, symtab.data, symtab.len);
   buf_write(&out, layout.str_off, strtab.data, strtab.len);
   buf_write(&out, layout.shstr_off, shstr.data, shstr.len);
@@ -3849,6 +4146,18 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   fd_write_shdr(&out, sh + (size_t)FD_SEC_DEBUG_LINE * 64u, n_debug, 1u, 0u,
                 (uint64_t)layout.debug_off, (uint64_t)debug_len, 0u, 0u, 1u,
                 0u);
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_DEBUG_INFO * 64u, n_info, 1u, 0u,
+                (uint64_t)layout.info_off, (uint64_t)dw.info_len, 0u, 0u, 1u,
+                0u);
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_DEBUG_ABBREV * 64u, n_abbrev, 1u,
+                0u, (uint64_t)layout.abbrev_off, (uint64_t)dw.abbrev_len, 0u,
+                0u, 1u, 0u);
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_DEBUG_STR * 64u, n_dstr, 1u, 0u,
+                (uint64_t)layout.dstr_off, (uint64_t)dw.str_len, 0u, 0u, 1u,
+                0u);
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_EH_FRAME * 64u, n_eh, 1u, 0u,
+                (uint64_t)layout.eh_off, (uint64_t)dw.eh_frame_len, 0u, 0u,
+                8u, 0u);
   fd_write_shdr(&out, sh + (size_t)FD_SEC_SHSTRTAB * 64u, n_shstr, 3u, 0u,
                 (uint64_t)layout.shstr_off, (uint64_t)shstr.len, 0u, 0u, 1u,
                 0u);
@@ -3863,6 +4172,10 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   fd->stats.bss_bytes = bss_len;
   fd->stats.image_bytes = out.len;
   fd->stats.debug_line_bytes = debug_len;
+  fd->stats.debug_info_bytes = dw.info_len;
+  fd->stats.debug_abbrev_bytes = dw.abbrev_len;
+  fd->stats.debug_str_bytes = dw.str_len;
+  fd->stats.eh_frame_bytes = dw.eh_frame_len;
   fd->stats.debug_rows = debug_rows;
   res->image = out.data;
   res->len = out.len;
@@ -3885,6 +4198,7 @@ cleanup:
   if (debug_data != NULL) {
     dwarf_line_free_buffer(debug_data);
   }
+  fdo_dwarf_free(&dw);
   return rc;
 }
 /* ---------------------------------------------------------------------- */
@@ -4065,78 +4379,6 @@ static size_t fdo_place_section(Buf *out, const uint8_t *data, size_t len,
     return 0;
   }
   return off;
-}
-
-typedef struct FdoDwarf {
-  uint8_t *info;
-  size_t info_len;
-  uint8_t *abbrev;
-  size_t abbrev_len;
-  uint8_t *str;
-  size_t str_len;
-  uint8_t *eh_frame;
-  size_t eh_frame_len;
-} FdoDwarf;
-
-static void fdo_dwarf_free(FdoDwarf *d) {
-  if (d->info != NULL) {
-    dwarf_info_free_buffer(d->info);
-  }
-  if (d->abbrev != NULL) {
-    dwarf_info_free_buffer(d->abbrev);
-  }
-  if (d->str != NULL) {
-    dwarf_info_free_buffer(d->str);
-  }
-  if (d->eh_frame != NULL) {
-    dwarf_info_free_buffer(d->eh_frame);
-  }
-  memset(d, 0, sizeof(*d));
-}
-
-static int fd_build_object_dwarf(Fd *fd, FdoDwarf *out) {
-  memset(out, 0, sizeof(*out));
-  size_t nf = fd->n_dfuncs;
-  DwarfFuncInfo *fi = NULL;
-  if (nf > 0u) {
-    fi = (DwarfFuncInfo *)FD_CALLOC(nf, sizeof(DwarfFuncInfo));
-    if (fi == NULL) {
-      fd_fail(fd, "out of memory building DWARF info");
-      return 1;
-    }
-    for (size_t i = 0; i < nf; i++) {
-      const FdFunc *df = &fd->dfuncs[i];
-      fi[i].name = df->name;
-      fi[i].low_pc = (uint64_t)df->low_off;
-      fi[i].high_pc = (uint64_t)df->high_off;
-      fi[i].decl_file = 1u;
-      fi[i].decl_line = df->decl_line;
-      fi[i].body_pc = (uint64_t)df->low_off;
-      fi[i].frame_size = 0u;
-    }
-  }
-  char rel_buf[512];
-  const char *debug_file =
-      fd_debug_file_name(fd->source_path, rel_buf, sizeof(rel_buf));
-  DwarfInfoModule mod;
-  memset(&mod, 0, sizeof(mod));
-  mod.arch = DWARF_ARCH_X86_64;
-  mod.source_name = debug_file;
-  mod.comp_dir = ".";
-  mod.text_low = 0u;
-  mod.text_high = (uint64_t)fd->code.len;
-  mod.funcs = fi;
-  mod.n_funcs = nf;
-  int rc = dwarf_info_build(&mod, &out->info, &out->info_len, &out->abbrev,
-                            &out->abbrev_len, &out->str, &out->str_len,
-                            &out->eh_frame, &out->eh_frame_len);
-  free(fi);
-  if (rc != 0) {
-    fdo_dwarf_free(out);
-    fd_fail(fd, "failed to build DWARF info/unwind sections");
-    return 1;
-  }
-  return 0;
 }
 
 static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
@@ -4370,11 +4612,15 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
     err = "failed to build DWARF debug line section";
     goto cleanup;
   }
-  if (fd_build_object_dwarf(fd, &dw) != 0) {
+  if (fd_build_dwarf(fd, 0, 0u, &dw) != 0) {
     err = "failed to build DWARF info/unwind sections";
     goto cleanup;
   }
   fd->stats.debug_line_bytes = debug_len;
+  fd->stats.debug_info_bytes = dw.info_len;
+  fd->stats.debug_abbrev_bytes = dw.abbrev_len;
+  fd->stats.debug_str_bytes = dw.str_len;
+  fd->stats.eh_frame_bytes = dw.eh_frame_len;
   fd->stats.debug_rows = debug_rows;
   fd->stats.code_bytes = fd->code.len;
   fd->stats.rodata_bytes = fd->rodata_len;

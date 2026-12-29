@@ -33,10 +33,15 @@ typedef struct FastDevStats {
   size_t labels;
   size_t call_sites;
   size_t trap_sites;
-  size_t debug_line_bytes; /* emitted .debug_line section bytes */
-  size_t debug_rows;       /* source rows recorded in .debug_line */
+  size_t debug_line_bytes;   /* emitted .debug_line section bytes */
+  size_t debug_info_bytes;   /* emitted .debug_info section bytes */
+  size_t debug_abbrev_bytes; /* emitted .debug_abbrev section bytes */
+  size_t debug_str_bytes;    /* emitted .debug_str section bytes */
+  size_t eh_frame_bytes;     /* emitted .eh_frame section bytes */
+  size_t debug_rows;         /* source rows recorded in .debug_line */
   size_t accumulator_writes; /* values produced directly in RAX */
   size_t accumulator_reads;  /* consumers reusing cached RAX without a load */
+  size_t peephole_immediates; /* binary ops using immediate templates */
 } FastDevStats;
 
 typedef struct FastDevResult {
@@ -78,7 +83,7 @@ and must be released with `fast_dev_free()`.
 
 ### 1. Template table
 
-`FAST_DEV_TEMPLATE_LIST(X)` defines **240 pre-encoded x86-64 stubs** as static
+`FAST_DEV_TEMPLATE_LIST(X)` defines **249 pre-encoded x86-64 stubs** as static
 byte arrays. Each entry records:
 
 - a stable name (`MOV_IMM64_RAX`, `MOV_RBP_TO_RAX`, `CALL_REL32`, `JE_REL32`,
@@ -90,7 +95,7 @@ byte arrays. Each entry records:
 |---|---:|---|
 | `PATCH_NONE` | 0 | fixed instructions / macro sequences |
 | `PATCH_DISP32` | 4 | `[rbp+disp32]` stack-slot loads/stores, `[rax/r8+disp32]` field/array accesses |
-| `PATCH_IMM32` | 4 | ALU immediate operands, frame-size adjustments, masks |
+| `PATCH_IMM32` | 4 | ALU/imul/compare immediate operands, frame-size adjustments, masks |
 | `PATCH_IMM64` | 8 | `movabs` constants, string/f64 bit patterns, syscall numbers/flags |
 | `PATCH_IMM8` | 1 | shift counts (`shl/shr/sar r64, imm8`) |
 | `PATCH_REL32` | 4 | `jmp`/`jcc`/`call` rel32, RIP-relative `lea` into the data blob |
@@ -149,8 +154,39 @@ deals only with the top of stack, and every branch/call boundary materialises
 slots so arbitrary CFG merges remain valid. The deterministic
 `accumulator_writes` / `accumulator_reads` counters report how often values
 were produced in `RAX` and consumed without a frame-slot load; on the checked-in
-fixtures this reduces template-copy counts (e.g. `fib.lore` from 312 to 299,
-`idioms_struct.lore` from 460 to 404) while preserving identical runtime output.
+fixtures this reduces template-copy counts (e.g. `fib.lore` from 312 to 307,
+`idioms_struct.lore` from 460 to 412) while preserving identical runtime
+output; the immediate peephole below lowers them further.
+
+#### Immediate-operand peephole
+
+When the cached top-of-stack value is a known integer constant
+(`cache_const_valid`, set by `push.i32/i64/u32/u64/bool` and cleared by every
+cache flush/drop/other value producer), integer binary operations consume it
+directly instead of materialising it in `RCX` and issuing a second register
+load. The peephole uses the pre-encoded immediate templates
+(`ADD/SUB/AND/OR/XOR` `RAX|EAX, imm32`, `IMUL` `RAX|EAX, imm32`,
+`CMP RAX|EAX, imm32`, and `SHL/SHR/SAR RAX, imm8`) with exact canonicalisation
+and overflow checks:
+
+- 32-bit operand types always patch the low 32 bits into the 32-bit immediate
+  encodings (which zero-extend the result); signed results get `MOVSXD` exactly
+  as the register path did. Signed `add/sub/imul` still branch to `R0002` on
+  `OF`.
+- 64-bit operand types use `imm32` only when the canonical 64-bit constant
+  equals its sign-extended 32-bit form (`fd_const_fits_simm32`); larger
+  constants fall back to the register path.
+- Shift counts are masked by 63/31 for 64/32-bit types to match the hardware
+  `CL` semantics; 32-bit shifts canonicalise via `MOVSXD`/`MOV EAX,EAX`.
+- Comparisons compare the canonical 64-bit values (32-bit types use
+  `CMP EAX, imm32`), so signed/unsigned ordering and equality are unchanged.
+
+The deterministic `peephole_immediates` counter reports how many binary
+operations used an immediate template (one template copy saved per hit). On
+the checked-in fixtures this takes `fib.lore` from 307 to 304 copies,
+`idioms_struct.lore` from 412 to 407, `idioms_arrays_strings.lore` from 610
+to 601 and `driver_math.lore` from 2379 to 2314, with identical runtime
+behaviour.
 
 ### 3. Supported IR coverage
 
@@ -228,12 +264,18 @@ The image is an `ET_EXEC` ELF64 for `EM_X86_64` at base `0x400000`:
   `p_memsz >= p_filesz`). There is no `PT_INTERP` and no writable+executable
   segment; `.text` is the only executable segment.
 - Non-allocated section metadata: `.debug_line` (deterministic DWARF v4 line
-  table), `.symtab`/`.strtab` (defined code symbols with final virtual
-  addresses), `.shstrtab` and a 9-entry section header table describing
-  `.text`, `.rodata`, `.data`, `.bss`, `.debug_line`, `.symtab`, `.strtab`
-  and `.shstrtab`. Metadata is packed into the unused gap between the end of
-  `.text` and the R-only segment when it fits; otherwise it is appended after
-  the writable segment. Non-alloc metadata is never mapped by a `PT_LOAD`.
+  table), `.debug_info`/`.debug_abbrev`/`.debug_str` (DWARF v4 compile unit
+  and subprogram DIEs), `.eh_frame` (CIE/FDE unwind records), `.symtab`/
+  `.strtab` (defined code symbols with final virtual addresses), `.shstrtab`
+  and a 13-entry section header table describing `.text`, `.rodata`, `.data`,
+  `.bss`, `.symtab`, `.strtab`, `.debug_line`, `.debug_info`,
+  `.debug_abbrev`, `.debug_str`, `.eh_frame` and `.shstrtab`. Metadata is
+  packed into the unused gap between the end of `.text` and the R-only
+  segment when it fits (keeping the hello image at its existing size); when
+  it overflows the gap (e.g. modules with hundreds of globals/symbols) the
+  same metadata is appended after the writable segment, with all section
+  offsets outside every mapped `PT_LOAD`. Non-alloc metadata is never mapped
+  by a `PT_LOAD`.
 
 No loadable segment is writable and executable at the same time (W^X), and
 read-only literals/strings never share a segment with writable `.data`/`.bss`
@@ -248,6 +290,18 @@ function's code end and are clamped to `.text`. Source filenames follow the
 same deterministic policy as the direct x86-64/ARM64 backends: relative paths
 are normalized, absolute paths are reduced to their leaf filename, and
 unknown/empty paths fall back to `input.lore` (no host directory leak).
+
+Executable `.debug_info`/`.debug_abbrev`/`.debug_str`/`.eh_frame` come from the
+shared `src/backend/dwarf_info.h` builder with the same sanitized source name.
+They embed final virtual addresses (`FAST_DEV_BASE_VADDR + code_offset +
+function_offset`) for the compile-unit range and one `DW_TAG_subprogram` plus
+x86-64 FDE per lowered user function, with `DW_OP_call_frame_cfa` frame base
+and the x86-64 CIE (`CFA = rsp+8`, return address at CFA-8) plus
+`DW_CFA_def_cfa_offset 16`, `DW_CFA_offset rbp` and
+`DW_CFA_def_cfa_register rbp` records matching the `push rbp; mov rsp,rbp`
+prologue. All debug/unwind sections are non-alloc and carry deterministic
+section metadata (type `SHT_PROGBITS`, no alloc flags, `.eh_frame` 8-byte
+aligned).
 
 `_start` clears `rbp`, aligns `rsp` to 16 bytes, calls `init` when present,
 calls `main`, moves the return value to `edi` (or 0 for void), and issues raw
@@ -308,11 +362,13 @@ convention as the direct x86-64 backend).
 
 The output is a pure function of the input `LangIrModule`: template order,
 data ordering, symbol naming (`lang_fn_<index>_<sanitized-name>`, `main`,
-`_start`, runtime names), fixup resolution, ELF layout, `.debug_line`
-file/row tables and section/symbol metadata contain no timestamps, build IDs,
-pointer values or host paths. Rebuilding the same module yields byte-identical
-executables, relocatable objects and assembly listings, plus identical
-`FastDevStats` for executables, as checked by the tests.
+`_start`, runtime names), fixup resolution, ELF layout, `.debug_line`/
+`.debug_info`/`.debug_abbrev`/`.debug_str`/`.eh_frame` tables, section/symbol
+metadata and peephole counters contain no timestamps, build IDs, pointer
+values or host paths. Rebuilding the same module in fresh processes yields
+byte-identical executables, relocatable objects and assembly listings, plus
+identical `FastDevStats` and identical repeated execution output, as checked
+by the tests.
 
 ## Tests
 
@@ -337,22 +393,33 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
   fixtures: hello, fib recursion, exit(7), compound assignment, bounds /
   divide-by-zero / overflow traps (`R0001`–`R0003`), loops/recursion,
   arrays+strings, structs, enums, prelude enums/assertions, f64 math;
+- immediate-peephole parity for i32/i64/u32/u64 add/sub/mul/bitwise/shift/
+  comparison operations with small and large constants plus overflow traps;
 - generated programs for >6 integer and >8 f64 stack-spilled arguments,
   mixed spills, f64 comparisons/casts/negation, arithmetic and branches, and
   mutable globals verifying `.bss` read/write at runtime;
-- deterministic byte-identical output and stats across rebuilds, including
-  nonzero deterministic accumulator statistics and reduced template-copy
-  counts (`fib` below the pre-accumulator 312 copies);
+- CLI `lang build --backend=fast` executable determinism across processes and
+  runner parity (in addition to harness-level determinism);
+- deterministic byte-identical output and stats across fresh-process
+  rebuilds and repeated runner executions, including nonzero deterministic
+  accumulator/peephole statistics and reduced template-copy counts (`fib`
+  below the pre-accumulator 312 and pre-peephole 307 copies);
 - ELF64 ET_EXEC layout: three `PT_LOAD`s in text / R-only `.rodata` /
   R+W `.data`+`.bss` order, no `PT_INTERP`, no W+X flags, page-aligned load
   segments, entry inside the R+X segment; section flags/types for
   `.text`/`.rodata`/`.data`/`.bss`/`.symtab`/`.strtab`/`.debug_line`/
-  `.shstrtab`, `.bss` as `SHT_NOBITS` with `p_memsz > p_filesz` for globals,
-  and literal/message bytes verified in the R-only segment but absent from
-  writable `.data`; non-alloc metadata packed into the text/rodata gap for
-  hello and `readelf --debug-dump=decodedline` rows; filename policy (relative
-  normalized, absolute leaf-only, fallback `input.lore`), zero-code row
-  suppression and `.text` clamping verified via a synthetic debug-edge module;
+  `.debug_info`/`.debug_abbrev`/`.debug_str`/`.eh_frame`/`.shstrtab`, `.bss`
+  as `SHT_NOBITS` with `p_memsz > p_filesz` for globals, and literal/message
+  bytes verified in the R-only segment but absent from writable `.data`;
+  non-alloc metadata packed into the text/rodata gap for hello (existing size
+  preserved) and appended after the writable segment for a generated
+  300-global metadata-overflow module, with no overlap of mapped segments;
+  `readelf --debug-dump=decodedline/info/frames`, `readelf --unwind`,
+  `llvm-readelf --unwind`, `dwarfdump -i/-F` and `llvm-dwarfdump --verify`
+  validated for executable `.debug_info`/`.eh_frame` virtual addresses,
+  function PC ranges and CFA records; filename policy (relative normalized,
+  absolute leaf-only, fallback `input.lore`), zero-code row suppression and
+  `.text` clamping verified via a synthetic debug-edge module;
 - real machine code: `_start` begins with the expected pre-encoded template
   bytes and `exit7` contains the patched `movabs rax, 7` template bytes;
 - relocatable object emission: `ET_REL` header/no phdrs, section flags/types/
@@ -411,18 +478,27 @@ indirection.
   `.text`-relative addresses (no relocations), mirroring the direct object
   convention. They are readable on the object but address ranges are not
   relocated when linked; system `ld` may report an `.eh_frame_hdr` warning
-  when linking such an object.
+  when linking such an object. Executables carry the same sections with final
+  virtual addresses, function PC ranges and x86-64 CFA records.
+- **No-section-table/4 KiB hello budget:** fast executables always emit their
+  section table plus DWARF/unwind metadata and use three `PT_LOAD` segments
+  (R+X text, R-only `.rodata`, R+W `.data`/`.bss`), so a hello image spans the
+  text and data pages (~8 KiB) with metadata packed into the page gap. The
+  stripped no-section-table / <=4 KiB hello budget remains the job of the
+  compact `elf_x64` emitter and the direct `--min-size` path, which these
+  changes do not affect.
 - **x86-64 Linux only;** freestanding `ET_EXEC`/`ET_REL` with raw syscalls.
   No PIE, dynamic linking or ARM64 counterpart. External `C` functions are
   supported as relocations in objects/asm, but remain unresolved errors in
   executables (the freestanding executable path has no dynamic loader).
-- **Accumulator, not a register allocator:** lowering keeps only the top
-  operand stack value cached in `RAX`; it still materialises every other IR
-  value in a frame slot at control-flow joins/calls. Templates remain
-  correctness-first and not size- or speed-optimised. A real dev-profile fast
-  path should add an SSA/register allocator (items #1/#2) and larger fused
-  macro templates (e.g. fused load-op-store, immediate-operand peepholes) to
-  cut copy and patch counts further.
+- **Accumulator + immediate peephole, not a register allocator:** lowering
+  keeps only the top operand stack value cached in `RAX` and folds known
+  constant RHS operands into immediate templates; it still materialises every
+  other IR value in a frame slot at control-flow joins/calls and does not
+  eliminate dead slot stores or fuse multi-instruction macros. A real
+  dev-profile fast path should add an SSA/register allocator (items #1/#2),
+  fused load-op-store templates and slot-liveness reuse to cut copy and patch
+  counts further.
 - **Heap model:** bump allocator via `mmap`; no free/GC/RC, and aggregate
   updates copy entire arrays/structs (matches direct backend value
   semantics but is `O(n)` per update). Large copy loops are emitted inline.

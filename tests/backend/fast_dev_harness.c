@@ -230,9 +230,14 @@ static int print_stats(LangIrModule *irm, const char *path) {
   printf("call_sites=%zu\n", res.stats.call_sites);
   printf("trap_sites=%zu\n", res.stats.trap_sites);
   printf("debug_line_bytes=%zu\n", res.stats.debug_line_bytes);
+  printf("debug_info_bytes=%zu\n", res.stats.debug_info_bytes);
+  printf("debug_abbrev_bytes=%zu\n", res.stats.debug_abbrev_bytes);
+  printf("debug_str_bytes=%zu\n", res.stats.debug_str_bytes);
+  printf("eh_frame_bytes=%zu\n", res.stats.eh_frame_bytes);
   printf("debug_rows=%zu\n", res.stats.debug_rows);
   printf("accumulator_writes=%zu\n", res.stats.accumulator_writes);
   printf("accumulator_reads=%zu\n", res.stats.accumulator_reads);
+  printf("peephole_immediates=%zu\n", res.stats.peephole_immediates);
   printf("entry_vaddr=%zu\n", res.entry_vaddr);
   printf("code_offset=%zu\n", res.code_offset);
   printf("rodata_offset=%zu\n", res.rodata_offset);

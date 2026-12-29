@@ -56,9 +56,14 @@ typedef struct FastDevStats {
   size_t call_sites;      /* direct call rel32 sites */
   size_t trap_sites;      /* emitted runtime trap blocks */
   size_t debug_line_bytes; /* emitted .debug_line section bytes */
+  size_t debug_info_bytes; /* emitted .debug_info section bytes */
+  size_t debug_abbrev_bytes; /* emitted .debug_abbrev section bytes */
+  size_t debug_str_bytes;  /* emitted .debug_str section bytes */
+  size_t eh_frame_bytes;   /* emitted .eh_frame section bytes */
   size_t debug_rows;       /* source rows recorded in .debug_line */
   size_t accumulator_writes; /* values produced directly in RAX (slot store deferred) */
   size_t accumulator_reads;  /* consumers using cached RAX value without slot load */
+  size_t peephole_immediates; /* binary operands patched as immediate templates */
 } FastDevStats;
 
 /* A fully linked executable plus layout metadata. */
