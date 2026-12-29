@@ -51,7 +51,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 37. Macros/derive system
 - [ ] 38. Operator overloading (if accepted)
 - [ ] 39. String interpolation `$"..."`; character literals; byte strings completeness
-- [ ] 40. `const`/global loading in IR/direct/LLVM (previously implemented only for the removed VM scaffold)
+- [x] 40. `const`/global loading in IR/direct/LLVM (IR `LOAD_GLOBAL`/`STORE_GLOBAL`, data initializers, direct/ARM64/fast/LLVM/VM tests and reproducibility coverage)
 - [x] 41. `lang check` accepting struct constructors (`Point(3,4)`) and builtin prelude
 - [~] 42. Remove `extern "lang"` boilerplate; builtin prelude surface added, full print/println/assert_eq unification pending
 - [ ] 43. Checked narrowing casts; float→int trap parity direct/LLVM
