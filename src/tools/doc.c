@@ -618,8 +618,9 @@ static char *doc_build_signature(const LangItem *it) {
       sig_append_type(&b, it->as.drop_decl.type);
       break;
     case LANG_ITEM_TEST:
-      db_append_cstr(&b, "test ");
+      db_append_cstr(&b, "test \"");
       db_append_cstr(&b, name);
+      db_append_cstr(&b, "\"");
       break;
   }
   return doc_take_buf(&b);
