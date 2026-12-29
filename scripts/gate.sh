@@ -148,8 +148,17 @@ grep -q "trap: R0001" build/trap.err
 # build (direct x86-64 ELF) + execute
 build/lang build tests/vm/fib.lore -o build/native_fib >/dev/null
 test "$("$ROOT/build/native_fib")" = "55"
+build/lang build --min-size tests/vm/fib.lore -o build/min_fib >/dev/null
+test "$("$ROOT/build/min_fib")" = "55"
+build/lang build --backend=fast tests/vm/fib.lore -o build/fast_fib >/dev/null
+test "$("$ROOT/build/fast_fib")" = "55"
 build/lang build --emit=ir tests/vm/hello.lore > build/hello.ir
 build/lang build --emit=asm tests/vm/hello.lore > build/hello.s
+build/lang build --emit=obj tests/vm/hello.lore > build/hello.o
+build/lang link build/hello.o -o build/hello_linked >/dev/null
+test "$("$ROOT/build/hello_linked")" = "hello"
+build/lang build --backend=llvm -O1 --lto tests/vm/hello.lore -o build/hello_llvm >/dev/null
+test "$("$ROOT/build/hello_llvm")" = "hello"
 grep -q "main" build/hello.ir
 grep -q "main:" build/hello.s
 # verify
@@ -216,6 +225,12 @@ step "backend foundation suites"
 "$PYTHON" tests/backend/test_dwarf_line.py
 "$PYTHON" tests/backend/test_size_pass.py
 "$PYTHON" tests/backend/test_arm64.py
+"$PYTHON" tests/backend/test_arm64_direct.py
+"$PYTHON" tests/backend/test_direct_ssa_dwarf.py
+"$PYTHON" tests/backend/test_fast_dev.py
+"$PYTHON" tests/backend/test_min_size.py
+"$PYTHON" tests/build/test_link_pipeline.py
+"$PYTHON" tests/build/test_llvm_pipeline.py
 "$PYTHON" tests/unit/test_llvm_emit.py
 "$PYTHON" tests/runtime/test_librt.py
 cc -std=c11 -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
@@ -238,6 +253,11 @@ step "benchmark harness + scale + stdlib + LSP self-tests"
 
 step "native build integration tests"
 tests/build/run_build_tests.sh
+
+step "direct-vs-LLVM differential + reproducibility"
+"$PYTHON" tests/differential/run_diff.py --gate
+"$PYTHON" tests/differential/test_differential.py
+"$PYTHON" tests/backend/test_reproducibility.py
 
 step "release tooling self-test"
 "$PYTHON" scripts/release.py self-test

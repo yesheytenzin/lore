@@ -4,9 +4,12 @@
 
 #include "../codegen/emit_llvm.h"
 #include "../backend/direct_x64.h"
+#include "../backend/arm64_direct.h"
+#include "../backend/fast_dev.h"
 #include "../frontend/frontend.h"
 #include "../frontend/loader.h"
 #include "../ir/ir.h"
+#include "../ir/min_size.h"
 #include "../ir/optimize.h"
 #include "../ir/verify.h"
 
@@ -89,8 +92,8 @@ static int read_whole_file(const char *path, char **out_buf,
 /* Parse, inject builtins, type-check, lower, verify and optionally optimize.
  * On success returns 0 and sets *out_ir (caller frees with
  * lang_ir_module_free). */
-static int compile_to_ir(const char *path, int opt_level, int json,
-                         LangIrModule **out_ir) {
+static int compile_to_ir_opts(const char *path, int opt_level, int json,
+                              int min_size, LangIrModule **out_ir) {
   if (out_ir != NULL) {
     *out_ir = NULL;
   }
@@ -178,9 +181,22 @@ static int compile_to_ir(const char *path, int opt_level, int json,
       return 1;
     }
   }
+  if (min_size) {
+    if (lang_ir_min_size_module(irm, NULL, &issues) != 0) {
+      print_issues(&issues, path, json);
+      lang_ir_issues_free(&issues);
+      lang_ir_module_free(irm);
+      return 1;
+    }
+  }
   lang_ir_issues_free(&issues);
   *out_ir = irm;
   return 0;
+}
+
+static int compile_to_ir(const char *path, int opt_level, int json,
+                         LangIrModule **out_ir) {
+  return compile_to_ir_opts(path, opt_level, json, 0, out_ir);
 }
 
 static int make_temp_path(const char *dir, const char *prefix, char **out) {
@@ -492,13 +508,14 @@ static int write_binary_buffer(const char *path, const uint8_t *buf,
   return 0;
 }
 
-int lang_emit_asm_file_opt(const char *path, int opt_level, int json) {
+int lang_emit_asm_file_opts(const char *path, int opt_level, int json,
+                            int min_size) {
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
     return 2;
   }
   LangIrModule *irm = NULL;
-  int rc = compile_to_ir(path, opt_level, json, &irm);
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
   if (rc != 0) {
     return rc;
   }
@@ -513,14 +530,18 @@ int lang_emit_asm_file_opt(const char *path, int opt_level, int json) {
   return erc != 0 ? 1 : 0;
 }
 
+int lang_emit_asm_file_opt(const char *path, int opt_level, int json) {
+  return lang_emit_asm_file_opts(path, opt_level, json, 0);
+}
+
 static int emit_direct_binary(const char *path, int opt_level, int json,
-                              int want_obj) {
+                              int want_obj, int min_size) {
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
     return 2;
   }
   LangIrModule *irm = NULL;
-  int rc = compile_to_ir(path, opt_level, json, &irm);
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
   if (rc != 0) {
     return rc;
   }
@@ -546,16 +567,26 @@ static int emit_direct_binary(const char *path, int opt_level, int json,
   return erc != 0 ? 1 : 0;
 }
 
+int lang_emit_obj_file_opts(const char *path, int opt_level, int json,
+                            int min_size) {
+  return emit_direct_binary(path, opt_level, json, 1, min_size);
+}
+
+int lang_emit_elf_file_opts(const char *path, int opt_level, int json,
+                            int min_size) {
+  return emit_direct_binary(path, opt_level, json, 0, min_size);
+}
+
 int lang_emit_obj_file_opt(const char *path, int opt_level, int json) {
-  return emit_direct_binary(path, opt_level, json, 1);
+  return lang_emit_obj_file_opts(path, opt_level, json, 0);
 }
 
 int lang_emit_elf_file_opt(const char *path, int opt_level, int json) {
-  return emit_direct_binary(path, opt_level, json, 0);
+  return lang_emit_elf_file_opts(path, opt_level, json, 0);
 }
 
-int lang_build_direct_file(const char *path, const char *out_path, int opt_level,
-                           int json) {
+int lang_build_direct_file_ex(const char *path, const char *out_path,
+                              int opt_level, int json, int min_size) {
   if (path == NULL || out_path == NULL) {
     fprintf(stderr, "lang: error: missing input or output path\n");
     return 2;
@@ -565,7 +596,7 @@ int lang_build_direct_file(const char *path, const char *out_path, int opt_level
     return 2;
   }
   LangIrModule *irm = NULL;
-  int rc = compile_to_ir(path, opt_level, json, &irm);
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
   if (rc != 0) {
     return rc;
   }
@@ -626,6 +657,220 @@ cleanup:
   direct_x64_free(buf);
   return result;
 }
+
+int lang_build_direct_file(const char *path, const char *out_path, int opt_level,
+                           int json) {
+  return lang_build_direct_file_ex(path, out_path, opt_level, json, 0);
+}
+int lang_emit_arm64_asm_file_opts(const char *path, int opt_level, int json,
+                                  int min_size) {
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  int erc = direct_arm64_emit_asm(irm, stdout, &issues);
+  if (erc != 0) {
+    print_issues(&issues, path, json);
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  return erc != 0 ? 1 : 0;
+}
+
+static int emit_arm64_binary(const char *path, int opt_level, int json,
+                             int want_obj, int min_size) {
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int erc = want_obj
+                ? direct_arm64_emit_object(irm, &buf, &len, &issues)
+                : direct_arm64_emit_executable(irm, &buf, &len, &issues);
+  if (erc != 0) {
+    print_issues(&issues, path, json);
+  } else if (len > 0 && fwrite(buf, 1, len, stdout) != len) {
+    fprintf(stderr, "lang: error: failed to write output\n");
+    erc = 1;
+  }
+  direct_arm64_free(buf);
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  return erc != 0 ? 1 : 0;
+}
+
+int lang_emit_arm64_obj_file_opts(const char *path, int opt_level, int json,
+                                  int min_size) {
+  return emit_arm64_binary(path, opt_level, json, 1, min_size);
+}
+
+int lang_emit_arm64_elf_file_opts(const char *path, int opt_level, int json,
+                                  int min_size) {
+  return emit_arm64_binary(path, opt_level, json, 0, min_size);
+}
+
+int lang_build_arm64_file(const char *path, const char *out_path, int opt_level,
+                          int json, int min_size) {
+  if (path == NULL || out_path == NULL) {
+    fprintf(stderr, "lang: error: missing input or output path\n");
+    return 2;
+  }
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int erc = direct_arm64_emit_executable(irm, &buf, &len, &issues);
+  if (erc != 0) {
+    print_issues(&issues, path, json);
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  if (erc != 0) {
+    direct_arm64_free(buf);
+    return 1;
+  }
+  char *out_dir = NULL;
+  char *out_base = NULL;
+  char *out_tmp = NULL;
+  int result = 1;
+  if (split_out_path(out_path, &out_dir, &out_base) != 0) {
+    direct_arm64_free(buf);
+    fprintf(stderr, "lang: error: out of memory\n");
+    return 2;
+  }
+  if (make_temp_path(out_dir, ".lang-out-", &out_tmp) != 0) {
+    fprintf(stderr, "lang: error: cannot create temp output in '%s': %s\n",
+            out_dir, strerror(errno));
+    result = 2;
+    goto cleanup;
+  }
+  (void)unlink(out_tmp);
+  result = write_binary_buffer(out_tmp, buf, len);
+  if (result != 0) {
+    goto cleanup;
+  }
+  if (chmod(out_tmp, 0755) != 0) {
+    fprintf(stderr, "lang: error: cannot chmod '%s': %s\n", out_tmp,
+            strerror(errno));
+    result = 2;
+    goto cleanup;
+  }
+  if (rename(out_tmp, out_path) != 0) {
+    fprintf(stderr, "lang: error: cannot install '%s': %s\n", out_path,
+            strerror(errno));
+    result = 2;
+    goto cleanup;
+  }
+  result = 0;
+cleanup:
+  if (out_tmp != NULL) {
+    (void)unlink(out_tmp);
+  }
+  free(out_tmp);
+  free(out_dir);
+  free(out_base);
+  direct_arm64_free(buf);
+  return result;
+}
+
+int lang_build_fast_file(const char *path, const char *out_path, int opt_level,
+                         int json, int min_size) {
+  if (path == NULL || out_path == NULL) {
+    fprintf(stderr, "lang: error: missing input or output path\n");
+    return 2;
+  }
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int erc = fast_dev_emit_executable(irm, &buf, &len, &issues);
+  if (erc != 0) {
+    print_issues(&issues, path, json);
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  if (erc != 0) {
+    fast_dev_free(buf);
+    return 1;
+  }
+  char *out_dir = NULL;
+  char *out_base = NULL;
+  char *out_tmp = NULL;
+  int result = 1;
+  if (split_out_path(out_path, &out_dir, &out_base) != 0) {
+    fast_dev_free(buf);
+    fprintf(stderr, "lang: error: out of memory\n");
+    return 2;
+  }
+  if (make_temp_path(out_dir, ".lang-out-", &out_tmp) != 0) {
+    fprintf(stderr, "lang: error: cannot create temp output in '%s': %s\n",
+            out_dir, strerror(errno));
+    result = 2;
+    goto cleanup;
+  }
+  (void)unlink(out_tmp);
+  result = write_binary_buffer(out_tmp, buf, len);
+  if (result != 0) {
+    goto cleanup;
+  }
+  if (chmod(out_tmp, 0755) != 0) {
+    fprintf(stderr, "lang: error: cannot chmod '%s': %s\n", out_tmp,
+            strerror(errno));
+    result = 2;
+    goto cleanup;
+  }
+  if (rename(out_tmp, out_path) != 0) {
+    fprintf(stderr, "lang: error: cannot install '%s': %s\n", out_path,
+            strerror(errno));
+    result = 2;
+    goto cleanup;
+  }
+  result = 0;
+cleanup:
+  if (out_tmp != NULL) {
+    (void)unlink(out_tmp);
+  }
+  free(out_tmp);
+  free(out_dir);
+  free(out_base);
+  fast_dev_free(buf);
+  return result;
+}
+
+
 
 int lang_run_native_file(const char *path, int json) {
   char *tmp_out = NULL;

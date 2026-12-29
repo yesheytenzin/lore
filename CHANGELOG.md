@@ -61,3 +61,31 @@ scaffold version and date.
   `lang_emit_c*` build APIs, `cc` fork/exec, `--emit=c`, and C golden test
   assumptions). C remains only as an `extern "C"` FFI ABI target and
   benchmark competitor.
+
+### Backend and codegen completion batch
+
+- Direct x86-64 backend: SSA conversion/liveness/linear-scan register
+  allocation integrated with callee-saved registers and spill slots (stack
+  lowering retained as fallback); deterministic DWARF v4 `.debug_line`
+  emitted in ELF objects and executables.
+- Direct AArch64 backend (`arm64_direct`): asm/object/ELF emitters, core IR
+  lowering, checked traps, aggregate/string support, software f64, and
+  QEMU-verified parity with x86-64.
+- Copy-and-patch fast development backend (`src/backend/fast_dev.c`,
+  `--backend=fast`): 234 pre-encoded x86-64 templates, deterministic
+  freestanding ELF output, parity tests across scalars/aggregates/traps.
+- LLVM release pipeline (`src/build/llvm_pipeline.c`): LTO, PGO
+  generate/use via `llvm-profdata`, AutoFDO sample profiles, BOLT when
+  available, deterministic tool environment and CLI flags (`--lto`,
+  `--pgo=...`, `--autofdo=...`, `--bolt`, `--llvm-report`).
+- Built-in static linker pipeline (`src/build/link_pipeline.c`) and
+  `lang link` CLI for ELF64 x86-64 objects (relocations, PLT/GOT, atomic
+  output).
+- `--min-size` deterministic IR pass (reachability GC, dead globals,
+  duplicate string/function folding) wired into direct/ARM64/fast emission.
+- ABI v2 `librt` concurrency runtime: 64-bit atomics, futex, OS threads,
+  mutexes, bounded channels, tasks, per-thread frames (72 exports).
+- Full direct-vs-LLVM differential harness over the corpus and
+  reproducibility tests for direct/LLVM binaries.
+- Gate expanded to run all backend/foundation/runtime/linker/LLVM/
+  differential/reproducibility suites.

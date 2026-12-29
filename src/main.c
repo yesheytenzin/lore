@@ -6,6 +6,8 @@
  * Remaining planned commands return "not implemented in scaffold" errors;
  * see ../plan/08-roadmap.md. */
 #include "build/build.h"
+#include "build/link_pipeline.h"
+#include "build/llvm_pipeline.h"
 #include "check/ownership.h"
 #include "driver/driver.h"
 #include "frontend/frontend.h"
@@ -55,8 +57,13 @@ static void print_help(FILE *out) {
           "  check [--json] <path>            lex/parse/typecheck file or package\n"
           "  own [--json] <file>              ownership/origin/linearity check\n"
           "  run [--json] <file>              execute on the VM (traps exit 101)\n"
-          "  build [-O0..-O3] [--backend=direct|llvm] [--emit=ir|asm|obj|elf]\n"
-          "        [-o PATH] <file>            lower, verify, emit/compile\n"
+          "  build [-O0..-O3] [--backend=direct|arm64|fast|llvm] [--emit=ir|asm|obj|elf]\n"
+          "        [--min-size] [--lto] [--pgo=generate|use] [--pgo-profile=PATH]\n"
+          "        [--pgo-train] [--autofdo=PATH] [--bolt] [--bolt-profile=PATH]\n"
+          "        [--llvm-report] [-o PATH] <file>\n"
+          "                                   lower, verify, emit/compile\n"
+          "  link [-o PATH] [--relocatable] [--entry SYM] [--force-plt] [--json]\n"
+          "       <object.o>...               link ELF64 x86-64 objects (built-in linker)\n"
           "  verify [--list] [--json] [--waivers FILE] <file>\n"
           "                                   contract/refinement obligations\n"
           "  fmt [--check] [--write] [--json] [--config FILE] [--width N]\n"
@@ -282,10 +289,54 @@ static int cmd_build(int argc, char **argv) {
   int opt = 0;
   int opt_seen = 0;
   int json = 0;
+  int min_size = 0;
+  int llvm_lto = 0;
+  int llvm_pgo_mode = 0; /* 0 none, 1 generate, 2 use */
+  const char *pgo_profile = NULL;
+  const char *autofdo = NULL;
+  int pgo_train = 0;
+  int llvm_bolt = 0;
+  const char *bolt_profile = NULL;
+  int llvm_report = 0;
+  int keep_temps = 0;
   for (int i = 0; i < argc; i++) {
     const char *a = argv[i];
     if (is_flag(a, "--json")) {
       json = 1;
+    } else if (strcmp(a, "--min-size") == 0) {
+      min_size = 1;
+    } else if (strcmp(a, "--lto") == 0) {
+      llvm_lto = 1;
+    } else if (strncmp(a, "--pgo=", 6) == 0) {
+      if (strcmp(a + 6, "generate") == 0) {
+        llvm_pgo_mode = 1;
+      } else if (strcmp(a + 6, "use") == 0) {
+        llvm_pgo_mode = 2;
+      } else {
+        fprintf(stderr, "lang: error: unknown --pgo mode '%s' "
+                        "(expected generate|use)\n", a + 6);
+        return 2;
+      }
+    } else if (strncmp(a, "--pgo-profile=", 14) == 0) {
+      pgo_profile = a + 14;
+    } else if (strcmp(a, "--pgo-profile") == 0 && i + 1 < argc) {
+      pgo_profile = argv[++i];
+    } else if (strcmp(a, "--pgo-train") == 0) {
+      pgo_train = 1;
+    } else if (strncmp(a, "--autofdo=", 10) == 0) {
+      autofdo = a + 10;
+    } else if (strcmp(a, "--autofdo") == 0 && i + 1 < argc) {
+      autofdo = argv[++i];
+    } else if (strcmp(a, "--bolt") == 0) {
+      llvm_bolt = 1;
+    } else if (strncmp(a, "--bolt-profile=", 15) == 0) {
+      bolt_profile = a + 15;
+    } else if (strcmp(a, "--bolt-profile") == 0 && i + 1 < argc) {
+      bolt_profile = argv[++i];
+    } else if (strcmp(a, "--llvm-report") == 0) {
+      llvm_report = 1;
+    } else if (strcmp(a, "--keep-temps") == 0) {
+      keep_temps = 1;
     } else if (strncmp(a, "--backend=", 10) == 0) {
       backend = a + 10;
     } else if (strcmp(a, "--backend") == 0 && i + 1 < argc) {
@@ -323,8 +374,11 @@ static int cmd_build(int argc, char **argv) {
     }
   }
   if (backend != NULL && strcmp(backend, "direct") != 0 &&
-      strcmp(backend, "llvm") != 0) {
-    fprintf(stderr, "lang: error: unknown backend '%s' (expected direct|llvm)\n",
+      strcmp(backend, "llvm") != 0 && strcmp(backend, "fast") != 0 &&
+      strcmp(backend, "arm64") != 0) {
+    fprintf(stderr,
+            "lang: error: unknown backend '%s' "
+            "(expected direct|arm64|fast|llvm)\n",
             backend);
     return 2;
   }
@@ -337,11 +391,17 @@ static int cmd_build(int argc, char **argv) {
     if (strcmp(emit, "ir") == 0) {
       return lang_emit_ir_file_opt(path, opt_seen ? opt : 1, json);
     } else if (strcmp(emit, "asm") == 0) {
-      erc = lang_emit_asm_file_opt(path, opt, json);
+      erc = (backend != NULL && strcmp(backend, "arm64") == 0)
+                ? lang_emit_arm64_asm_file_opts(path, opt, json, min_size)
+                : lang_emit_asm_file_opts(path, opt, json, min_size);
     } else if (strcmp(emit, "obj") == 0) {
-      erc = lang_emit_obj_file_opt(path, opt, json);
+      erc = (backend != NULL && strcmp(backend, "arm64") == 0)
+                ? lang_emit_arm64_obj_file_opts(path, opt, json, min_size)
+                : lang_emit_obj_file_opts(path, opt, json, min_size);
     } else {
-      erc = lang_emit_elf_file_opt(path, opt, json);
+      erc = (backend != NULL && strcmp(backend, "arm64") == 0)
+                ? lang_emit_arm64_elf_file_opts(path, opt, json, min_size)
+                : lang_emit_elf_file_opts(path, opt, json, min_size);
     }
     return erc;
   }
@@ -355,10 +415,54 @@ static int cmd_build(int argc, char **argv) {
     out = tmp;
   }
   int rc;
+  char *owned_pgo_profile = NULL;
   if (backend != NULL && strcmp(backend, "llvm") == 0) {
-    rc = lang_build_llvm_file(path, out, opt, json);
+    LangLlvmPipelineOptions lopts;
+    LangLlvmPipelineReport lreport;
+    lang_llvm_pipeline_options_init(&lopts);
+    lang_llvm_pipeline_report_init(&lreport);
+    lopts.opt_level = opt;
+    lopts.lto = llvm_lto;
+    lopts.bolt = llvm_bolt;
+    lopts.autofdo_profile_path = autofdo;
+    lopts.bolt_profile_path = bolt_profile;
+    lopts.pgo_train = pgo_train;
+    lopts.keep_temps = keep_temps;
+    if (llvm_pgo_mode == 1) {
+      lopts.pgo_mode = LANG_LLVM_PGO_GENERATE;
+      lopts.pgo_profile_path = pgo_profile;
+      if (lopts.pgo_profile_path == NULL) {
+        size_t n = strlen(out) + 9u;
+        char *prof = (char *)malloc(n);
+        if (prof == NULL) {
+          free(tmp);
+          fprintf(stderr, "lang: error: out of memory\n");
+          return 2;
+        }
+        (void)snprintf(prof, n, "%s.profdata", out);
+        lopts.pgo_profile_path = prof;
+        owned_pgo_profile = prof;
+      }
+    } else if (llvm_pgo_mode == 2) {
+      lopts.pgo_mode = LANG_LLVM_PGO_USE;
+      lopts.pgo_profile_path = pgo_profile;
+      if (lopts.pgo_profile_path == NULL) {
+        fprintf(stderr, "lang: error: --pgo=use requires --pgo-profile=PATH\n");
+        free(tmp);
+        return 2;
+      }
+    }
+    rc = lang_llvm_pipeline_build_path(path, out, &lopts, &lreport);
+    if (llvm_report) {
+      lang_llvm_pipeline_report_print(json ? stdout : stderr, &lreport, json);
+    }
+    free(owned_pgo_profile);
+  } else if (backend != NULL && strcmp(backend, "fast") == 0) {
+    rc = lang_build_fast_file(path, out, opt, json, min_size);
+  } else if (backend != NULL && strcmp(backend, "arm64") == 0) {
+    rc = lang_build_arm64_file(path, out, opt, json, min_size);
   } else {
-    rc = lang_build_direct_file(path, out, opt, json);
+    rc = lang_build_direct_file_ex(path, out, opt, json, min_size);
   }
   free(tmp);
   return rc;
@@ -910,6 +1014,81 @@ static int cmd_bench(int argc, char **argv) {
   return rc;
 }
 
+/* ---- link command ---------------------------------------------------- */
+
+static void link_diag_cb(void *user_data, const LangLinkDiagnostic *diag) {
+  int json = *(const int *)user_data;
+  lang_link_render_diagnostic(json ? stdout : stderr, diag, json);
+}
+
+static int cmd_link(int argc, char **argv) {
+  const char *out = NULL;
+  const char *entry = NULL;
+  int relocatable = 0;
+  int force_plt = 0;
+  int json = 0;
+  const char **objs = (const char **)malloc((size_t)(argc + 1) * sizeof(char *));
+  if (objs == NULL) {
+    fprintf(stderr, "lang: error: out of memory\n");
+    return 2;
+  }
+  int nobjs = 0;
+  for (int i = 0; i < argc; i++) {
+    const char *a = argv[i];
+    if (strcmp(a, "-o") == 0 && i + 1 < argc) {
+      out = argv[++i];
+    } else if (strncmp(a, "-o", 2) == 0 && a[2] != '\0') {
+      out = a + 2;
+    } else if (strcmp(a, "--relocatable") == 0 || strcmp(a, "-r") == 0) {
+      relocatable = 1;
+    } else if (strcmp(a, "--entry") == 0 && i + 1 < argc) {
+      entry = argv[++i];
+    } else if (strncmp(a, "--entry=", 8) == 0) {
+      entry = a + 8;
+    } else if (strcmp(a, "--force-plt") == 0) {
+      force_plt = 1;
+    } else if (strcmp(a, "--json") == 0) {
+      json = 1;
+    } else if (a[0] == '-') {
+      fprintf(stderr, "lang: error: unknown option '%s' for link\n", a);
+      free(objs);
+      return 2;
+    } else {
+      objs[nobjs++] = a;
+    }
+  }
+  if (nobjs == 0) {
+    fprintf(stderr, "lang: error: link requires at least one input object\n");
+    free(objs);
+    return 2;
+  }
+  if (out == NULL) {
+    out = "a.out";
+  }
+  LangLinkOptions opts;
+  lang_link_options_init(&opts);
+  opts.output_kind = relocatable ? LANG_LINK_OUTPUT_RELOCATABLE
+                                 : LANG_LINK_OUTPUT_EXECUTABLE;
+  if (entry != NULL) {
+    opts.entry_mode = LANG_LINK_ENTRY_SYMBOL;
+    opts.entry_symbol = entry;
+  }
+  if (force_plt) {
+    opts.link_flags |= LANG_LINK_FLAG_FORCE_PLT;
+  }
+  opts.on_diagnostic = link_diag_cb;
+  opts.diag_user_data = &json;
+  int rc = lang_link_files(objs, (size_t)nobjs, &opts, out);
+  free(objs);
+  if (rc == 0) {
+    return 0;
+  }
+  if (rc == LANG_LINK_ERR_IO || rc == LANG_LINK_ERR_INVALID) {
+    return 2;
+  }
+  return 1;
+}
+
 /* ---- top-level dispatch --------------------------------------------- */
 
 int main(int argc, char **argv) {
@@ -969,6 +1148,9 @@ int main(int argc, char **argv) {
   }
   if (strcmp(cmd, "build") == 0) {
     return cmd_build(sub_argc, sub_argv);
+  }
+  if (strcmp(cmd, "link") == 0) {
+    return cmd_link(sub_argc, sub_argv);
   }
   if (strcmp(cmd, "verify") == 0) {
     return cmd_verify(sub_argc, sub_argv);

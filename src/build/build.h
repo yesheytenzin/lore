@@ -11,11 +11,30 @@ int lang_emit_ir_file_opt(const char *path, int opt_level, int json);
 int lang_emit_llvm_file_opt(const char *path, int opt_level, int json);
 int lang_build_llvm_file(const char *path, const char *out_path, int opt_level,
                          int json);
+int lang_build_fast_file(const char *path, const char *out_path, int opt_level,
+                         int json, int min_size);
+int lang_emit_arm64_asm_file_opts(const char *path, int opt_level, int json,
+                                  int min_size);
+int lang_emit_arm64_obj_file_opts(const char *path, int opt_level, int json,
+                                  int min_size);
+int lang_emit_arm64_elf_file_opts(const char *path, int opt_level, int json,
+                                  int min_size);
+int lang_build_arm64_file(const char *path, const char *out_path, int opt_level,
+                          int json, int min_size);
 int lang_emit_asm_file_opt(const char *path, int opt_level, int json);
 int lang_emit_obj_file_opt(const char *path, int opt_level, int json);
 int lang_emit_elf_file_opt(const char *path, int opt_level, int json);
 int lang_build_direct_file(const char *path, const char *out_path, int opt_level,
                            int json);
+/* Same direct-backend entry points with the `--min-size` IR pass enabled. */
+int lang_emit_asm_file_opts(const char *path, int opt_level, int json,
+                            int min_size);
+int lang_emit_obj_file_opts(const char *path, int opt_level, int json,
+                            int min_size);
+int lang_emit_elf_file_opts(const char *path, int opt_level, int json,
+                            int min_size);
+int lang_build_direct_file_ex(const char *path, const char *out_path,
+                              int opt_level, int json, int min_size);
 /* Legacy emit helpers kept for the CLI: they default to optimization level 1
  * so `lang build --emit=ir` shows optimized IR deterministically. */
 int lang_emit_ir_file(const char *path, int json);

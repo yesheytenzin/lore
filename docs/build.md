@@ -10,14 +10,25 @@ FFI ABI target and benchmark competitor.
 
 `lang build [options] <file>`:
 
-- `--backend=direct|llvm` (default `direct`);
+- `--backend=direct|arm64|fast|llvm` (default `direct`; `fast` uses the
+  copy-and-patch development backend; `arm64` emits AArch64 asm/object/ELF);
 - `--emit=ir|asm|obj|elf` (writes to stdout or `-o PATH`; `asm`/`obj`/`elf`
   use the direct x86-64 backend);
+- `--min-size` runs the deterministic IR min-size pass before direct/fast
+  emission;
 - `-O0..-O3` (IR optimizer for `-O1+`; LLVM optimization level for the
   `llvm` backend);
+- LLVM release options: `--lto`, `--pgo=generate|use`, `--pgo-profile=PATH`,
+  `--pgo-train`, `--autofdo=PATH`, `--bolt`, `--bolt-profile=PATH`,
+  `--llvm-report`, `--keep-temps`;
 - `-o PATH` output binary (default: input basename without extension, in the
   current directory);
 - `--json` JSON diagnostics on stdout.
+
+`lang link [-o PATH] [--relocatable] [--entry SYM] [--force-plt] [--json]
+<object.o>...` links ELF64 x86-64 relocatable objects with the built-in
+static linker (sections/symbols/relocations/PLT/GOT, deterministic atomic
+output).
 
 `lang run` uses the bytecode VM interpreter for conformance/development.
 `lang build` produces freestanding native x86-64 ELF executables with raw
@@ -130,26 +141,52 @@ parallel binary encoder and AT&T GAS textual emitter:
   bump pointer); traps emit the `R0001` (bounds), `R0002` (overflow),
   `R0003` (divide-by-zero) codes and exit `101`; assertion failures exit `1`;
 - `direct_x64_emit_asm` emits deterministic GAS assembly;
+- an SSA-based lowering path (`lang_ssa_convert_function` + liveness +
+  linear-scan allocation) assigns values to callee-saved registers or spill
+  slots, with stack-slot lowering as fallback;
 - `direct_x64_emit_object` emits a deterministic ELF64 `ET_REL` object with
   `.text/.rodata/.data/.bss`, `.rela.text/.rela.data`, `.symtab`, `.strtab`,
-  `.shstrtab`, and `.note.GNU-stack`;
+  `.shstrtab`, `.note.GNU-stack`, and DWARF v4 `.debug_line` when linked with
+  `dwarf_line.c`;
 - `direct_x64_emit_executable` emits a deterministic freestanding x86-64
   Linux `ET_EXEC` executable with `_start`, R+X code, R+W data, no
-  interpreter/CRT/libc, and entry `_start`;
+  interpreter/CRT/libc, entry `_start`, and a deterministic `.debug_line`
+  section;
 - `direct_x64_free` releases emitter buffers.
 
 The direct backend covers scalars, recursion, arrays, structs, enums/match,
 strings, compound assignments, casts, bit operations, calls, `print_*`/
 `eprint_*`/`assert`/`str_*` builtins. `lang build` defaults to this backend.
 
-## LLVM backend
+## LLVM backend and release pipeline
 
 `src/codegen/emit_llvm.{h,c}` lowers the same verified IR to deterministic
 LLVM IR text (functions, globals, string literals, structs/enums,
-SSE2-compatible scalar arithmetic, traps/asserts). `lang build --backend=llvm`
-writes temporary `.ll`, invokes `clang -x ir -O<n> -Wno-override-module` and
-installs the linked executable atomically. `--emit=llvm` is available through
-the API (`lang_emit_llvm_file_opt`).
+SSE2-compatible scalar arithmetic, traps/asserts). The release pipeline in
+`src/build/llvm_pipeline.{h,c}` drives `clang` with deterministic environment
+and `-frandom-seed`, and supports LTO, PGO generate/use
+(`llvm-profdata`), AutoFDO sample profiles, and BOLT (`llvm-bolt`) with
+deterministic fallback/skip behavior documented in `docs/llvm-pipeline.md`.
+`--emit=llvm` is available through the API (`lang_emit_llvm_file_opt`).
+
+## Fast development backend, min-size, linker, and librt
+
+- `src/backend/fast_dev.{h,c}` is a TPDE-style copy-and-patch x86-64
+  development backend (234 pre-encoded template stubs, deterministic ELF
+  executable) selected by `--backend=fast`.
+- `src/ir/min_size.{h,c}` implements the `--min-size` IR pass (reachability
+  GC, dead globals/strings, duplicate string merge, identical-function
+  folding); `src/backend/size_pass.{h,c}` remains the section-level
+  GC/ICF/compact-layout foundation.
+- `src/build/link_pipeline.{h,c}` wraps `src/backend/elf_exec.{h,c}` with the
+  CLI-ready static linker pipeline used by `lang link`.
+- `src/runtime/librt.h` ABI v2 provides atomics, futex, threads, mutexes,
+  bounded channels, tasks, and per-thread frames in `librt_x64.S` and
+  `librt_llvm.ll` with tests under `tests/runtime/`.
+- `src/backend/arm64_direct.{h,c}` is the direct AArch64 backend
+  (`direct_arm64_emit_asm/object/executable`) used by `--backend=arm64`,
+  with Linux syscalls, traps, aggregate/string lowering, and QEMU parity
+  tests.
 
 ## Supported language subset
 
@@ -211,14 +248,13 @@ functions reachable from `main`.
 - No array return types or struct/enum generic instances; zero-length arrays
   have IR length 0 for bounds checks; empty structs have a placeholder field.
 - Generated string concatenation allocates heap memory and does not free it.
-- The direct backend's linear-scan SSA/regalloc module (`src/ir/ssa.{h,c}`)
-  is a tested foundation; the direct emitter currently uses stack-slot
-  lowering. ARM64 (`src/backend/arm64.{h,c}`), the built-in static ELF linker
-  (`src/backend/elf_exec.{h,c}`), DWARF line info (`src/backend/dwarf_line.*`),
-  and the size pass (`src/backend/size_pass.*`) are standalone foundations,
-  not yet wired into the default CLI path.
-- Direct and LLVM binaries are deterministic for identical inputs; the direct
-  backend does not yet emit source-level debug line tables in executables.
+- The section-level size pass (`src/backend/size_pass.{h,c}`) remains a
+  standalone foundation; the CLI `--min-size` path uses `src/ir/min_size.c`.
+- Direct and LLVM binaries are deterministic for identical inputs; direct
+  objects/executables carry `.debug_line` with a logical `input.lore`
+  filename because the IR module does not carry the source path.
+- `src/runtime/librt` ABI v2 is standalone (linked/tested directly by its
+  harness); the direct backend still emits inline syscall helpers.
 - Signed shift/overflow corner cases follow checked semantics where
   implemented; floating-point fast-math is never enabled.
 

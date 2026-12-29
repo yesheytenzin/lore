@@ -7,7 +7,7 @@
 #   make conformance     run tests/conformance/*.lore via `lang check/run/lint`
 #   make python-tests    bbench + bench_gate + LSP self-tests
 #   make release-test    release tooling self-test + unit tests (offline)
-#   make build-tests     IR/C native build integration tests
+#   make build-tests     native build integration tests
 #   make elf-test        freestanding ELF backend test (hello <= 4 KiB)
 #   make bench-smoke     generated-corpus determinism + timed receipt smoke
 #   make gate            definition-of-done gate (runs everything via gate.sh)
@@ -35,7 +35,7 @@ DRIVER_SRCS := $(wildcard src/driver/*.c)
 VM_SRCS := $(wildcard src/vm/*.c)
 IR_SRCS := $(wildcard src/ir/*.c) $(wildcard src/codegen/*.c) \
 	$(wildcard src/build/*.c)
-BACKEND_SUPPORT_SRCS := src/backend/direct_x64.c
+BACKEND_SUPPORT_SRCS := $(wildcard src/backend/*.c)
 VERIFY_SRCS := $(wildcard src/verify/*.c)
 TOOL_SRCS := src/tools/fmt.c src/tools/lint.c src/tools/fix.c \
 	src/tools/doc.c src/tools/audit.c

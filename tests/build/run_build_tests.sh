@@ -27,20 +27,20 @@ pass() {
 }
 
 # ---- IR + verifier unit test (strict, then ASan/UBSan) -------------------
-cc "${STRICT[@]}" tests/unit/test_ir.c src/ir/*.c src/codegen/*.c src/backend/direct_x64.c \
+cc "${STRICT[@]}" tests/unit/test_ir.c src/ir/*.c src/codegen/*.c src/backend/*.c \
   src/build/*.c src/frontend/*.c -o "$TMP/ir_test"
 "$TMP/ir_test"
 pass "unit test_ir strict"
 
 cc "${STRICT[@]}" -g -O1 -fsanitize=address,undefined \
   -fno-omit-frame-pointer tests/unit/test_ir.c src/ir/*.c \
-  src/codegen/*.c src/backend/direct_x64.c src/build/*.c src/frontend/*.c -o "$TMP/ir_test_san"
+  src/codegen/*.c src/backend/*.c src/build/*.c src/frontend/*.c -o "$TMP/ir_test_san"
 "$TMP/ir_test_san"
 pass "unit test_ir ASan/UBSan"
 
 # ---- build driver --------------------------------------------------------
 cc "${STRICT[@]}" tests/build/test_build.c src/ir/*.c src/codegen/*.c \
-  src/backend/direct_x64.c src/build/*.c src/frontend/*.c -o "$TMP/builder"
+  src/backend/*.c src/build/*.c src/frontend/*.c -o "$TMP/builder"
 DRIVER="$TMP/builder"
 
 # ---- hello ----------------------------------------------------------------

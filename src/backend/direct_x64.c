@@ -3130,7 +3130,12 @@ static int ssa_plan_prepare(const LangIrModule *mod, size_t fi,
     return 1;
   }
   plan->has_sf = 1;
-  if (plan->sf.n_blocks == 0u || plan->sf.n_instrs == 0u) {
+  if (plan->sf.n_blocks == 0u || plan->sf.n_instrs == 0u ||
+      plan->sf.entry_block >= plan->sf.n_blocks ||
+      plan->sf.blocks[plan->sf.entry_block].n_preds > 0u) {
+    /* Entry-block loop headers (e.g. a function whose first statement is a
+     * while loop) need a synthetic preheader; use the stack lowering path
+     * until SSA construction splits the entry block. */
     lang_ir_issues_free(&tmp_issues);
     ssa_plan_free(plan);
     return 1;
