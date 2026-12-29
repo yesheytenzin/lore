@@ -24,6 +24,13 @@ scaffold version and date.
   done gate (`scripts/gate.sh`).
 - Query engine and content-addressed persistent store foundations.
 - 35 reserved keywords; primitive type names moved to prelude type identifiers;
+- `defer` cleanup semantics in IR and all native backends (direct x86-64,
+  ARM64, fast dev, LLVM) plus VM parity: LIFO cleanup runs on fallthrough,
+  `return`, `break`, `continue`, and nested/labeled scope exits via shared
+  lowering into existing IR jump/label operations.
+- Labeled loops (`label: while/for/loop`, legacy `'label:` spelling) and
+  labeled `break label;` / `continue label;` with validation and VM/native
+  parity; `goto` remains deferred.
   contextual `needs` effect clause; `as` casts and `unchecked` blocks.
 - CI workflow running the full gate and Python tooling suites.
 - Tree-sitter grammar and editor integrations under `editors/tree-sitter-lang/`

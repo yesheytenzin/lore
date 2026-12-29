@@ -43,9 +43,9 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 29. `?` / `??` propagation and `From` conversion semantics
 - [ ] 30. Usable generic `Option`/`Result`; remove `OptionI32`/`ResultI32` shims
 - [ ] 31. `errdefer` semantics; deterministic drop
-- [ ] 32. `defer` in IR + direct/LLVM backends
+- [x] 32. `defer` in IR + direct/LLVM backends (LIFO cleanup on all scope exits; VM/ARM64/fast parity; errdefer error path tracked in #31)
 - [x] 33. Compound assignment `+= -= *= /= %=`
-- [ ] 34. `goto`, labeled loops, labeled `break`/`continue` in IR/direct/LLVM
+- [~] 34. `goto`, labeled loops, labeled `break`/`continue` in IR/direct/LLVM (labeled loops/break/continue done in VM + all native backends; `goto` remains deferred per §05.11)
 - [ ] 35. Execute in-language `test "..." { }` declarations
 - [ ] 36. Tuples, function values/closures, variadics
 - [ ] 37. Macros/derive system

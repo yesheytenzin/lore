@@ -1734,6 +1734,27 @@ static LangStmt *parse_stmt(Parser *p) {
   if (!depth_push(p, tok)) {
     return NULL;
   }
+  const char *loop_label = NULL;
+  const LangToken *loop_start = tok;
+  if (tok->kind == LANG_TOK_IDENT &&
+      peek_at(p, 1)->kind == LANG_TOK_COLON) {
+    loop_start = tok;
+    loop_label = copy_token_text(p, tok);
+    if (loop_label == NULL) {
+      depth_pop(p);
+      return NULL;
+    }
+    advance(p);
+    advance(p);
+    tok = peek(p);
+    if (tok->kind != LANG_TOK_KW_WHILE && tok->kind != LANG_TOK_KW_FOR &&
+        tok->kind != LANG_TOK_KW_LOOP) {
+      parse_error_at(p, tok, "E0001",
+                     "label must precede a loop statement");
+      depth_pop(p);
+      return NULL;
+    }
+  }
   LangStmt *result = NULL;
   switch (tok->kind) {
     case LANG_TOK_KW_IF: {
@@ -1751,13 +1772,15 @@ static LangStmt *parse_stmt(Parser *p) {
       if (body == NULL) {
         break;
       }
-      LangStmt *st = new_stmt(p, LANG_STMT_WHILE,
-                              span_join(tok_span(tok), body->span));
+      LangStmt *st = new_stmt(
+          p, LANG_STMT_WHILE,
+          span_join(tok_span(loop_start), body->span));
       if (st == NULL) {
         break;
       }
       st->as.while_stmt.cond = cond;
       st->as.while_stmt.body = body;
+      st->as.while_stmt.label = loop_label;
       result = st;
       break;
     }
@@ -1767,12 +1790,14 @@ static LangStmt *parse_stmt(Parser *p) {
       if (body == NULL) {
         break;
       }
-      LangStmt *st = new_stmt(p, LANG_STMT_LOOP,
-                              span_join(tok_span(tok), body->span));
+      LangStmt *st = new_stmt(
+          p, LANG_STMT_LOOP,
+          span_join(tok_span(loop_start), body->span));
       if (st == NULL) {
         break;
       }
       st->as.loop_stmt.body = body;
+      st->as.loop_stmt.label = loop_label;
       result = st;
       break;
     }
@@ -1797,8 +1822,9 @@ static LangStmt *parse_stmt(Parser *p) {
       if (body == NULL) {
         break;
       }
-      LangStmt *st = new_stmt(p, LANG_STMT_FOR,
-                              span_join(tok_span(tok), body->span));
+      LangStmt *st = new_stmt(
+          p, LANG_STMT_FOR,
+          span_join(tok_span(loop_start), body->span));
       if (st == NULL) {
         break;
       }
@@ -1806,6 +1832,7 @@ static LangStmt *parse_stmt(Parser *p) {
       st->as.for_stmt.var_span = tok_span(var_tok);
       st->as.for_stmt.iter = iter;
       st->as.for_stmt.body = body;
+      st->as.for_stmt.label = loop_label;
       result = st;
       break;
     }

@@ -1,0 +1,57 @@
+// Conformance: defer cleanup ordering (returns, breaks, continues, fallthrough)
+// and labeled break/continue across nested loops.
+// expect: 0
+fn add_mark(x: i32) -> i32 {
+  print_str("f");
+  return x + 1;
+}
+
+fn finish(c: bool) -> i32 {
+  defer { print_str("1"); }
+  if c {
+    defer { print_str("2"); }
+    return add_mark(40);
+  }
+  defer { print_str("3"); }
+  return 7;
+}
+
+fn errs() -> i32 {
+  defer { print_str("d"); }
+  errdefer { print_str("x"); }
+  return 0;
+}
+
+fn main() -> i32 {
+  i32 r = finish(true);
+  print_str(":");
+  print_i32(r);
+  print_nl();
+  r = finish(false);
+  print_str(":");
+  print_i32(r);
+  print_nl();
+  r = errs();
+  print_str(":");
+  print_i32(r);
+  print_nl();
+
+  i32 sum = 0;
+  outer: for a in [1, 2, 3, 4] {
+    defer { sum = sum + 100; }
+    inner: loop {
+      for b in [1, 2, 3] {
+        if b == 2 { continue outer; }
+        if a == 3 && b == 1 { break inner; }
+        if a == 4 { break outer; }
+        sum = sum + a * b;
+        defer { sum = sum + 1; }
+      }
+      break;
+    }
+    sum = sum + 10;
+  }
+  print_i32(sum);
+  print_nl();
+  return 0;
+}

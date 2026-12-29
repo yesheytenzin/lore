@@ -1600,7 +1600,13 @@ typedef struct LoopCtx {
   uint32_t break_label;
   uint32_t continue_label;
   const char *label;
+  size_t scope_depth; /* lexical block depth enclosing the loop */
 } LoopCtx;
+
+typedef struct DeferEntry {
+  const LangStmt *st;
+  size_t scope_depth;
+} DeferEntry;
 
 typedef struct Lower {
   const LangModule *mod;
@@ -1620,6 +1626,11 @@ typedef struct FnLower {
   size_t cap_entries;
   LoopCtx loops[64];
   size_t n_loops;
+  DeferEntry *defers;
+  size_t n_defers;
+  size_t cap_defers;
+  size_t scope_depth;
+  int in_defer;
   int skip_locals;
   int const_depth;
   int failed;
@@ -2164,6 +2175,114 @@ static int lower_expr(FnLower *F, const LangExpr *e);
 static int lower_stmt(FnLower *F, const LangStmt *st);
 static int lower_block(FnLower *F, const LangBlock *blk);
 
+/* Run one deferred block. `errdefer` blocks are skipped because the native
+ * IR has no error-return path yet (matching the VM's normal-exit behavior). */
+static int fn_emit_defer_one(FnLower *F, const LangStmt *st) {
+  if (st == NULL || st->as.defer_stmt.is_errdefer) {
+    return 0;
+  }
+  F->in_defer++;
+  int rc = lower_block(F, st->as.defer_stmt.body);
+  F->in_defer--;
+  return rc;
+}
+
+/* Emit deferred blocks from the top of the active defer stack down to
+ * `lower_bound` (exclusive) in LIFO order. Used on fallthrough. */
+static int fn_emit_defers_from(FnLower *F, size_t lower_bound) {
+  for (size_t i = F->n_defers; i > lower_bound; i--) {
+    const LangStmt *dst = F->defers[i - 1u].st;
+    if (fn_emit_defer_one(F, dst) != 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Emit deferred blocks for all scopes deeper than `keep_depth` (LIFO). Used
+ * for return/break/continue transfers that exit one or more scopes. */
+static int fn_emit_defers_exiting_depth(FnLower *F, size_t keep_depth) {
+  for (size_t i = F->n_defers; i > 0; i--) {
+    if (F->defers[i - 1u].scope_depth <= keep_depth) {
+      continue;
+    }
+    const LangStmt *dst = F->defers[i - 1u].st;
+    if (fn_emit_defer_one(F, dst) != 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int fn_has_active_defer(const FnLower *F) {
+  for (size_t i = F->n_defers; i > 0; i--) {
+    if (!F->defers[i - 1u].st->as.defer_stmt.is_errdefer) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int fn_add_defer(FnLower *F, const LangStmt *st) {
+  if (F->n_defers == F->cap_defers) {
+    size_t nc = F->cap_defers == 0 ? 8u : F->cap_defers * 2u;
+    if (nc < F->cap_defers || nc > SIZE_MAX / sizeof(DeferEntry)) {
+      fn_issue(F, SIZE_MAX, "E0000", "defer stack overflow");
+      return 1;
+    }
+    DeferEntry *grown =
+        (DeferEntry *)realloc(F->defers, nc * sizeof(DeferEntry));
+    if (grown == NULL) {
+      fn_issue(F, SIZE_MAX, "E0000", "out of memory recording defer");
+      return 1;
+    }
+    F->defers = grown;
+    F->cap_defers = nc;
+  }
+  F->defers[F->n_defers].st = st;
+  F->defers[F->n_defers].scope_depth = F->scope_depth;
+  F->n_defers++;
+  return 0;
+}
+
+static const LoopCtx *fn_find_loop(const FnLower *F, const char *label) {
+  if (label == NULL) {
+    return F->n_loops > 0 ? &F->loops[F->n_loops - 1u] : NULL;
+  }
+  for (size_t i = F->n_loops; i > 0; i--) {
+    const LoopCtx *lc = &F->loops[i - 1u];
+    if (lc->label != NULL && strcmp(lc->label, label) == 0) {
+      return lc;
+    }
+  }
+  return NULL;
+}
+
+static int fn_enter_loop(FnLower *F, uint32_t break_label,
+                         uint32_t continue_label, const char *label,
+                         LangSpan span) {
+  if (F->n_loops >= sizeof(F->loops) / sizeof(F->loops[0])) {
+    fn_issue(F, SIZE_MAX, "E0000", "loop nesting too deep");
+    return 1;
+  }
+  if (label != NULL) {
+    for (size_t i = F->n_loops; i > 0; i--) {
+      const char *prev = F->loops[i - 1u].label;
+      if (prev != NULL && strcmp(prev, label) == 0) {
+        fn_issue(F, SIZE_MAX, "E0200", "duplicate loop label '%s'", label);
+        return 1;
+      }
+    }
+  }
+  (void)span;
+  F->loops[F->n_loops].break_label = break_label;
+  F->loops[F->n_loops].continue_label = continue_label;
+  F->loops[F->n_loops].label = label;
+  F->loops[F->n_loops].scope_depth = F->scope_depth;
+  F->n_loops++;
+  return 0;
+}
+
 static int lower_expr_type(FnLower *F, const LangExpr *e, uint32_t *out) {
   return lower_type(F->L, e->type, out);
 }
@@ -2294,15 +2413,24 @@ static int lower_block(FnLower *F, const LangBlock *blk) {
   if (blk == NULL) {
     return 1;
   }
-  size_t save = F->n_entries;
+  size_t save_entries = F->n_entries;
+  size_t save_defers = F->n_defers;
+  F->scope_depth++;
+  int rc = 0;
   for (size_t i = 0; i < blk->count; i++) {
     if (lower_stmt(F, blk->stmts[i]) != 0) {
-      F->n_entries = save;
-      return 1;
+      rc = 1;
+      break;
     }
   }
-  F->n_entries = save;
-  return 0;
+  /* Normal fallthrough exits this block: run its defers in LIFO order. */
+  if (rc == 0 && fn_emit_defers_from(F, save_defers) != 0) {
+    rc = 1;
+  }
+  F->scope_depth--;
+  F->n_defers = save_defers;
+  F->n_entries = save_entries;
+  return rc;
 }
 
 static int lower_call(FnLower *F, const LangExpr *e) {
@@ -2929,18 +3057,15 @@ static int lower_for_str(FnLower *F, const LangStmt *st) {
     return 1;
   }
   F->fn->instrs[st_var].a = var_slot;
-  if (F->n_loops >= sizeof(F->loops) / sizeof(F->loops[0])) {
-    fn_issue(F, SIZE_MAX, "E0000", "loop nesting too deep");
-    return 1;
-  }
   size_t save_entries = F->n_entries;
   if (fn_push_entry(F, st->as.for_stmt.var, var_slot) != 0) {
     return 1;
   }
-  F->loops[F->n_loops].break_label = lbl_end;
-  F->loops[F->n_loops].continue_label = lbl_inc;
-  F->loops[F->n_loops].label = NULL;
-  F->n_loops++;
+  if (fn_enter_loop(F, lbl_end, lbl_inc, st->as.for_stmt.label,
+                    st->span) != 0) {
+    F->n_entries = save_entries;
+    return 1;
+  }
   int rc = lower_block(F, st->as.for_stmt.body);
   F->n_loops--;
   F->n_entries = save_entries;
@@ -3088,18 +3213,15 @@ static int lower_for(FnLower *F, const LangStmt *st) {
   }
   F->fn->instrs[st_var].a = var_slot;
 
-  if (F->n_loops >= sizeof(F->loops) / sizeof(F->loops[0])) {
-    fn_issue(F, SIZE_MAX, "E0000", "loop nesting too deep");
-    return 1;
-  }
   size_t save_entries = F->n_entries;
   if (fn_push_entry(F, st->as.for_stmt.var, var_slot) != 0) {
     return 1;
   }
-  F->loops[F->n_loops].break_label = lbl_end;
-  F->loops[F->n_loops].continue_label = lbl_inc;
-  F->loops[F->n_loops].label = NULL;
-  F->n_loops++;
+  if (fn_enter_loop(F, lbl_end, lbl_inc, st->as.for_stmt.label,
+                    st->span) != 0) {
+    F->n_entries = save_entries;
+    return 1;
+  }
   int rc = lower_block(F, st->as.for_stmt.body);
   F->n_loops--;
   F->n_entries = save_entries;
@@ -3819,14 +3941,10 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
         return 1;
       }
       F->fn->instrs[jz].a = lbl_end;
-      if (F->n_loops >= sizeof(F->loops) / sizeof(F->loops[0])) {
-        fn_issue(F, SIZE_MAX, "E0000", "loop nesting too deep");
+      if (fn_enter_loop(F, lbl_end, lbl_hdr, st->as.while_stmt.label,
+                        st->span) != 0) {
         return 1;
       }
-      F->loops[F->n_loops].break_label = lbl_end;
-      F->loops[F->n_loops].continue_label = lbl_hdr;
-      F->loops[F->n_loops].label = NULL;
-      F->n_loops++;
       int rc = lower_block(F, st->as.while_stmt.body);
       F->n_loops--;
       if (rc != 0) {
@@ -3852,14 +3970,10 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
         return 1;
       }
       F->fn->instrs[ls].a = lbl_start;
-      if (F->n_loops >= sizeof(F->loops) / sizeof(F->loops[0])) {
-        fn_issue(F, SIZE_MAX, "E0000", "loop nesting too deep");
+      if (fn_enter_loop(F, lbl_end, lbl_start, st->as.loop_stmt.label,
+                        st->span) != 0) {
         return 1;
       }
-      F->loops[F->n_loops].break_label = lbl_end;
-      F->loops[F->n_loops].continue_label = lbl_start;
-      F->loops[F->n_loops].label = NULL;
-      F->n_loops++;
       int rc = lower_block(F, st->as.loop_stmt.body);
       F->n_loops--;
       if (rc != 0) {
@@ -3880,11 +3994,20 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
     case LANG_STMT_FOR:
       return lower_for(F, st);
     case LANG_STMT_RETURN: {
+      if (F->in_defer > 0) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "control flow inside a defer block is not allowed");
+        return 1;
+      }
       uint32_t rt = F->fn->ret_type;
       if (st->as.return_stmt.value == NULL) {
         if (rt != LIR_T_VOID) {
           fn_issue(F, SIZE_MAX, "E0200",
                    "return without a value in non-void function");
+          return 1;
+        }
+        if (fn_has_active_defer(F) &&
+            fn_emit_defers_exiting_depth(F, 0) != 0) {
           return 1;
         }
         return fn_emit(F, LIR_RET, LIR_T_VOID, st->span) == SIZE_MAX ? 1 : 0;
@@ -3897,22 +4020,51 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
       if (lower_expr(F, st->as.return_stmt.value) != 0) {
         return 1;
       }
+      if (fn_has_active_defer(F)) {
+        /* Preserve the return value across deferred cleanup. */
+        uint32_t tmp = 0;
+        if (fn_add_local(F, "$ret", rt, &tmp) != 0) {
+          return 1;
+        }
+        size_t si = fn_emit(F, LIR_STORE_LOCAL, rt, st->span);
+        if (si == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[si].a = tmp;
+        if (fn_emit_defers_exiting_depth(F, 0) != 0) {
+          return 1;
+        }
+        size_t li = fn_emit(F, LIR_LOAD_LOCAL, rt, st->span);
+        if (li == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[li].a = tmp;
+      }
       return fn_emit(F, LIR_RET, rt, st->span) == SIZE_MAX ? 1 : 0;
     }
     case LANG_STMT_BREAK:
     case LANG_STMT_CONTINUE: {
-      if (st->as.break_continue.label != NULL) {
+      if (F->in_defer > 0) {
         fn_issue(F, SIZE_MAX, "E0200",
-                 "labeled break/continue is not supported by the native backend");
+                 "control flow inside a defer block is not allowed");
         return 1;
       }
-      if (F->n_loops == 0) {
-        fn_issue(F, SIZE_MAX, "E0000", "break/continue outside loop");
+      const char *label = st->as.break_continue.label;
+      const LoopCtx *lc = fn_find_loop(F, label);
+      if (lc == NULL) {
+        if (label != NULL) {
+          fn_issue(F, SIZE_MAX, "E0200", "unknown loop label '%s'", label);
+        } else {
+          fn_issue(F, SIZE_MAX, "E0000", "break/continue outside loop");
+        }
         return 1;
       }
-      const LoopCtx *lc = &F->loops[F->n_loops - 1u];
       uint32_t target = st->kind == LANG_STMT_BREAK ? lc->break_label
                                                     : lc->continue_label;
+      size_t keep_depth = lc->scope_depth;
+      if (fn_emit_defers_exiting_depth(F, keep_depth) != 0) {
+        return 1;
+      }
       size_t j = fn_emit(F, LIR_JMP, LANG_IR_NO_INDEX, st->span);
       if (j == SIZE_MAX) {
         return 1;
@@ -3923,9 +4075,7 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
     case LANG_STMT_UNCHECKED:
       return lower_block(F, st->as.unchecked_stmt.body);
     case LANG_STMT_DEFER:
-      fn_issue(F, SIZE_MAX, "E0200",
-               "defer is not supported by the native backend");
-      return 1;
+      return fn_add_defer(F, st);
     case LANG_STMT_MATCH:
       return lower_match(F, st);
   }
@@ -4026,15 +4176,18 @@ static int lower_one_function(Lower *L, uint32_t fidx, const LangItem *it) {
     if (fn_add_local(&F, params[i].name != NULL ? params[i].name : "$p",
                      fn->param_types[i], &slot) != 0) {
       free(F.entries);
+      free(F.defers);
       return 1;
     }
     if (slot != (uint32_t)i) {
       fn_issue(&F, SIZE_MAX, "E0000", "parameter slot mismatch");
       free(F.entries);
+      free(F.defers);
       return 1;
     }
     if (fn_push_entry(&F, fn->locals[slot].name, slot) != 0) {
       free(F.entries);
+      free(F.defers);
       return 1;
     }
   }
@@ -4061,6 +4214,7 @@ static int lower_one_function(Lower *L, uint32_t fidx, const LangItem *it) {
     }
   }
   free(F.entries);
+  free(F.defers);
   return (rc != 0 || F.failed) ? 1 : 0;
 }
 
@@ -4105,6 +4259,7 @@ static int lower_init_function(Lower *L, uint32_t fidx) {
     }
   }
   free(F.entries);
+  free(F.defers);
   return (rc != 0 || F.failed) ? 1 : 0;
 }
 

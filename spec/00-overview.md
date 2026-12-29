@@ -55,7 +55,7 @@ design-review process in `../plan/03-language.md`).
 | `02-grammar.md` | grammar conventions, productions, precedence (§02.1–§02.5) |
 | `03-types.md` | types, typing rules, generics, traits, effects, refinement (§03.1–§03.6) |
 | `04-expressions.md` | evaluation order, operators/precedence, arithmetic traps, casts, aggregates, views/slices, calls, `?`/`??`, contracts on expressions, spans (§04.1–§04.11) |
-| `05-statements.md` | blocks, local decls, assignment, if/else, while, for, loop, match, return/break/continue, defer/errdefer, deferred goto/labels, guaranteed return (§05.1–§05.14) |
+| `05-statements.md` | blocks, local decls, assignment, if/else, while, for, loop, match, return/break/continue, defer/errdefer, labeled loops/break/continue, deferred goto, guaranteed return (§05.1–§05.14) |
 | `06-declarations.md` | functions, parameter modes, generics/bounds, structs/enums, constants/globals, traits/impls, aliases, extern, drop, tests, effects, `main`, duplicate rules (§06.1–§06.15) |
 | `07-memory.md` | values/`Copy`, moves, origins/views, linear types, drops/defer ordering, arenas/regions, `Send`/`Share`, no GC/RC, cost model, `unchecked`, FFI ownership (§07.1–§07.11) |
 | `08-errors.md` | diagnostic model/rendering, phase order and exit codes, traps, JSON `schema_version: 1`, ordering/determinism, fuzz/limits (§08.1–§08.7) |

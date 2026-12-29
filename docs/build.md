@@ -293,8 +293,16 @@ to a fixed-name object.
   and `f32` to `f64` in IR).
 - Locals, constants, scalar/array/struct/enum globals.
 - Assignment, arithmetic/comparisons/logical/unary operators, short-circuit
-  `&&`/`||`, `if`/`else`/`else if`, `while`, `loop`, `break`/`continue`
-  (unlabeled), `for v in array`, `for v in str`, `return`, block expressions.
+  `&&`/`||`, `if`/`else`/`else if`, `while`, `loop`, `for v in array`,
+  `for v in str`, `return`, block expressions, labeled loops (`label: while`
+  / `label: loop` / `label: for` and the `'label:` alias) with labeled
+  `break label;` / `continue label;`.
+- `defer { ... }` cleanup executes in LIFO order on every scope exit
+  (fallthrough, `return`, `break`, `continue`, including exits from nested
+  scopes and labeled jumps) in the VM and all native backends; the lowering
+  emits cleanup using existing IR operations so direct/ARM64/fast/LLVM share
+  one implementation. `errdefer` is parsed and checked by ownership but is
+  skipped on normal exits until `?` error propagation lands (checklist 31).
 - Fixed-size arrays with literals, indexing, indexed assignment, `for`
   iteration, and runtime bounds checking.
 - Structs: constructor calls `Pair(a, b)`, field reads `p.a`, field writes
@@ -335,7 +343,8 @@ functions reachable from `main`.
   driver's incremental cache/stats. Module privacy diagnostics, import
   aliases, and wildcard imports are not implemented yet.
 - No generics/monomorphization, traits, impls, views/references/pointers,
-  `defer`, `test` declarations, or `for` over non-array/str iterables.
+  `test` declarations, or `for` over non-array/str iterables. `goto`/arbitrary
+  statement labels remain deferred (`spec/05-statements.md` §05.11).
 - Parser grammar has no payload-binding pattern syntax (e.g.
   `Shape::Circle(r)`); enum payloads can be constructed and enum tags
   matched, but payload values cannot be bound/destructured in patterns.

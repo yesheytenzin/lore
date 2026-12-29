@@ -56,6 +56,20 @@ def main() -> int:
         check((pd.returncode, pd.stdout) == (pl.returncode, pl.stdout),
               f"direct/llvm prelude mismatch: {pd!r} vs {pl!r}")
 
+        # defer cleanup and labeled loops must match direct vs LLVM.
+        dl_src = os.path.join(ROOT, "tests/conformance/defer_labeled.lore")
+        dl_direct = os.path.join(tmp, "defer_direct")
+        dl_llvm = os.path.join(tmp, "defer_llvm")
+        build(dl_src, dl_direct)
+        build(dl_src, dl_llvm, "--backend=llvm")
+        pd = run_exe(dl_direct)
+        pl = run_exe(dl_llvm)
+        want = "f21:41\n31:7\nd:0\n415\n"
+        check(pd.returncode == 0 and pd.stdout == want,
+              f"defer/labeled direct: {pd}")
+        check((pd.returncode, pd.stdout) == (pl.returncode, pl.stdout),
+              f"defer/labeled direct/llvm mismatch: {pd!r} vs {pl!r}")
+
         # Trap parity.
         trap = os.path.join(ROOT, "tests/conformance/trap_bounds.lore")
         trap_bin = os.path.join(tmp, "trap")

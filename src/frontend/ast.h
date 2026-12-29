@@ -287,15 +287,18 @@ struct LangStmt {
     struct {
       LangExpr *cond;
       LangBlock *body;
+      const char *label; /* NULL when unlabeled */
     } while_stmt;
     struct {
       const char *var;
       LangSpan var_span;
       LangExpr *iter;
       LangBlock *body;
+      const char *label; /* NULL when unlabeled */
     } for_stmt;
     struct {
       LangBlock *body;
+      const char *label; /* NULL when unlabeled */
     } loop_stmt;
     struct {
       LangExpr *value; /* NULL for bare return */

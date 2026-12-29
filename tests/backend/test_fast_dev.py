@@ -301,6 +301,8 @@ def main() -> int:
             ("exit7", ROOT / "tests/vm/exit7.lore", "", 7, None),
             ("compound", ROOT / "tests/conformance/compound_assignment.lore",
              None, None, None),
+            ("defer_labeled", ROOT / "tests/conformance/defer_labeled.lore",
+             "f21:41\n31:7\nd:0\n415\n", 0, None),
             ("trap_bounds", ROOT / "tests/conformance/trap_bounds.lore",
              "", 101, "[R0001]"),
             ("trap_div0", ROOT / "tests/conformance/trap_divide_by_zero.lore",

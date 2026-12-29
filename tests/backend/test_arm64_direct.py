@@ -769,6 +769,8 @@ def main() -> int:
             (ROOT / "tests/vm/overflow.lore", b"", 101, b"R0002"),
             (ROOT / "tests/vm/divzero.lore", b"", 101, b"R0003"),
             (ROOT / "tests/vm/trap_bounds.lore", b"", 101, b"R0001"),
+            (ROOT / "tests/conformance/defer_labeled.lore",
+             b"f21:41\n31:7\nd:0\n415\n", 0, b""),
             (ROOT / "tests/stdlib/driver_prelude.lore",
              b"4\ntrue\nfalse\n", 0, b""),
             (ROOT / "tests/stdlib/driver_math.lore",

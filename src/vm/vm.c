@@ -97,6 +97,7 @@ typedef struct LangVm {
   int aborted;
   int result; /* 0 ok, 1 error, 101 trap */
   int pending_flow; /* Flow returned from a block expression */
+  const char *flow_label; /* target label for pending break/continue */
   Value ret_val;
   void **allocs;
   size_t n_allocs;
@@ -128,6 +129,24 @@ static Flow take_pending(LangVm *vm) {
   Flow f = (Flow)vm->pending_flow;
   vm->pending_flow = (int)FLOW_NORMAL;
   return f;
+}
+
+/* Return 1 when a break/continue flow targets the loop `st` (an unlabeled
+ * flow always targets the innermost enclosing loop). */
+static int vm_loop_matches(const LangVm *vm, const LangStmt *st) {
+  const char *want = vm->flow_label;
+  if (want == NULL) {
+    return 1;
+  }
+  const char *have = NULL;
+  if (st->kind == LANG_STMT_WHILE) {
+    have = st->as.while_stmt.label;
+  } else if (st->kind == LANG_STMT_FOR) {
+    have = st->as.for_stmt.label;
+  } else if (st->kind == LANG_STMT_LOOP) {
+    have = st->as.loop_stmt.label;
+  }
+  return have != NULL && strcmp(have, want) == 0;
 }
 
 static Value unit_value(void) {
@@ -1384,9 +1403,12 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
   Binding *saved_env = vm->env;
   const char *saved_fn = vm->fn_name;
   const LangItem *saved_cur = vm->cur_fn;
+  Value saved_ret = vm->ret_val;
+  const char *saved_flow_label = vm->flow_label;
   vm->env = NULL;
   vm->fn_name = fn->name != NULL ? fn->name : "?";
   vm->cur_fn = fn;
+  vm->flow_label = NULL;
 
   for (size_t i = 0; i < nargs; i++) {
     Value copy;
@@ -1432,6 +1454,8 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
   vm->fn_name = saved_fn;
   vm->cur_fn = saved_cur;
   vm->depth--;
+  vm->ret_val = saved_ret;
+  vm->flow_label = saved_flow_label;
   if (value_copy(vm, &result, out) != 0) {
     return -1;
   }
@@ -2950,9 +2974,17 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
           return FLOW_RETURN;
         }
         if (f == FLOW_BREAK) {
+          if (!vm_loop_matches(vm, st)) {
+            return f;
+          }
+          vm->flow_label = NULL;
           return FLOW_NORMAL;
         }
         if (f == FLOW_CONTINUE) {
+          if (!vm_loop_matches(vm, st)) {
+            return f;
+          }
+          vm->flow_label = NULL;
           continue;
         }
         if (f == FLOW_ABORT) {
@@ -2970,9 +3002,17 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
           return FLOW_RETURN;
         }
         if (f == FLOW_BREAK) {
+          if (!vm_loop_matches(vm, st)) {
+            return f;
+          }
+          vm->flow_label = NULL;
           return FLOW_NORMAL;
         }
         if (f == FLOW_CONTINUE) {
+          if (!vm_loop_matches(vm, st)) {
+            return f;
+          }
+          vm->flow_label = NULL;
           continue;
         }
         if (f == FLOW_ABORT) {
@@ -3011,7 +3051,18 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
             return FLOW_RETURN;
           }
           if (f == FLOW_BREAK) {
+            if (!vm_loop_matches(vm, st)) {
+              return f;
+            }
+            vm->flow_label = NULL;
             return FLOW_NORMAL;
+          }
+          if (f == FLOW_CONTINUE) {
+            if (!vm_loop_matches(vm, st)) {
+              return f;
+            }
+            vm->flow_label = NULL;
+            continue;
           }
           if (f == FLOW_ABORT) {
             return FLOW_ABORT;
@@ -3037,7 +3088,18 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
             return FLOW_RETURN;
           }
           if (f == FLOW_BREAK) {
+            if (!vm_loop_matches(vm, st)) {
+              return f;
+            }
+            vm->flow_label = NULL;
             return FLOW_NORMAL;
+          }
+          if (f == FLOW_CONTINUE) {
+            if (!vm_loop_matches(vm, st)) {
+              return f;
+            }
+            vm->flow_label = NULL;
+            continue;
           }
           if (f == FLOW_ABORT) {
             return FLOW_ABORT;
@@ -3078,7 +3140,18 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
             return FLOW_RETURN;
           }
           if (f == FLOW_BREAK) {
+            if (!vm_loop_matches(vm, st)) {
+              return f;
+            }
+            vm->flow_label = NULL;
             return FLOW_NORMAL;
+          }
+          if (f == FLOW_CONTINUE) {
+            if (!vm_loop_matches(vm, st)) {
+              return f;
+            }
+            vm->flow_label = NULL;
+            continue;
           }
           if (f == FLOW_ABORT) {
             return FLOW_ABORT;
@@ -3118,8 +3191,10 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
       return FLOW_RETURN;
     }
     case LANG_STMT_BREAK:
+      vm->flow_label = st->as.break_continue.label;
       return FLOW_BREAK;
     case LANG_STMT_CONTINUE:
+      vm->flow_label = st->as.break_continue.label;
       return FLOW_CONTINUE;
     case LANG_STMT_UNCHECKED:
       return exec_block(vm, st->as.unchecked_stmt.body);

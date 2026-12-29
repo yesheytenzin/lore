@@ -192,6 +192,13 @@ and traps are defined in `04-expressions.md`.
   initial runtime model unless the profile explicitly supports panic
   unwinding; cleanup on trap is NOT guaranteed and code MUST NOT rely on it.
   This is documented as abort-on-trap (`§08.3`).
+- Implementation status: the VM, IR verifier/lowering, and all native
+  backends implement `defer` cleanup on normal fallthrough, `return`, `break`,
+  and `continue` (including nested and labeled-loop exits) by lowering cleanup
+  into existing IR jumps/labels. Error propagation (`?`) is not yet available,
+  so `errdefer` blocks are skipped on normal exits consistently across the VM
+  and native backends; full error-path `errdefer` and automatic `drop`
+  execution remain tracked by checklist item 31.
 - Defer body diagnostics use the span of the defer statement and the
   enclosing function frame; trap frames inside a defer report the defer's
   source span.
@@ -207,13 +214,22 @@ and traps are defined in `04-expressions.md`.
   `match`, early `return`) is the only control transfer. `break`/`continue`
   handle loop exits.
 
-## §05.12 Labeled loops (deferred)
+## §05.12 Labeled loops
 
-- Labeled loops (`'label: while ...`, `break 'label;`) are deferred.
-- If accepted, labels MUST be unique within a function, targets MUST be
-  enclosing loops, and `break`/`continue` cleanup MUST run all exited scopes
-  in the correct order. The grammar reserves no syntax yet; any addition
-  requires the design-review process (`plan/03-language.md` §8).
+- A `while`, `for`, or `loop` statement may be prefixed with a loop label:
+  `label: while cond { ... }`, `label: for x in xs { ... }`, or
+  `label: loop { ... }`. The spec's legacy sigil spelling (`'label: while ...`)
+  is also accepted; the label itself is an ordinary identifier.
+- `break label;` and `continue label;` target the enclosing labeled loop with
+  that identifier, skipping any inner loops. Unlabeled `break`/`continue`
+  target the innermost enclosing loop.
+- Labels MUST be unique among active enclosing loops (sibling loops may reuse
+  a label); duplicate active labels, unknown labeled targets, and a label
+  before a non-loop statement are rejected with `E0001`.
+- Leaving a loop via `break`, `continue`, or a labeled jump to an outer loop
+  MUST run the deferred cleanup (`defer`/`errdefer` rules of §05.10) for every
+  exited block/loop scope in LIFO order, then transfer to the target loop.
+- `goto` and arbitrary statement labels remain deferred (`§05.11`).
 
 ## §05.13 Guaranteed return and reachability
 

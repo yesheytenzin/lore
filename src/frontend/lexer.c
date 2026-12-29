@@ -863,6 +863,13 @@ static int scan_token(Lexer *lx) {
   uint32_t sl = lx->line;
   uint32_t sc = lx->column;
   unsigned char c = (unsigned char)lx->src[lx->pos];
+  /* Loop labels may be written `'label` (spec §05.12) or `label`; the quote
+   * is a label sigil and the identifier itself is returned as IDENT. */
+  if (c == '\'' && lx->pos + 1u < lx->len &&
+      is_ident_start((unsigned char)lx->src[lx->pos + 1u])) {
+    lex_advance(lx);
+    return scan_identifier(lx);
+  }
   if (is_ident_start(c) && !(c == 'b' && lx->pos + 1 < lx->len &&
                              lx->src[lx->pos + 1] == '"')) {
     return scan_identifier(lx);

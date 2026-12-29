@@ -38,6 +38,9 @@ typedef struct Sema {
   size_t cap_syms;
   unsigned scope_depth;
   unsigned loop_depth;
+  const char *loop_labels[LANG_MAX_NESTING_DEPTH];
+  unsigned n_loop_labels;
+  unsigned defer_depth;
   LangItem *cur_fn;
   LangType *cur_return;
   const char *cur_path;
@@ -1529,6 +1532,45 @@ static int check_pattern(Sema *s, const LangPattern *pat, LangType *scrut) {
   return 1;
 }
 
+static int sema_enter_loop(Sema *s, const char *label, LangSpan span) {
+  if (label != NULL) {
+    for (size_t i = s->n_loop_labels; i > 0; i--) {
+      const char *prev = s->loop_labels[i - 1u];
+      if (prev != NULL && strcmp(prev, label) == 0) {
+        sema_error(s, span, "E0001", "duplicate loop label '%s'", label);
+        return 0;
+      }
+    }
+  }
+  if (s->n_loop_labels >= LANG_MAX_NESTING_DEPTH) {
+    sema_error(s, span, "E0001", "loop nesting exceeds limit (%u)",
+               (unsigned)LANG_MAX_NESTING_DEPTH);
+    return 0;
+  }
+  s->loop_labels[s->n_loop_labels++] = label;
+  s->loop_depth++;
+  return 1;
+}
+
+static void sema_leave_loop(Sema *s) {
+  if (s->n_loop_labels > 0) {
+    s->n_loop_labels--;
+  }
+  if (s->loop_depth > 0) {
+    s->loop_depth--;
+  }
+}
+
+static int sema_label_is_active(const Sema *s, const char *label) {
+  for (size_t i = s->n_loop_labels; i > 0; i--) {
+    const char *prev = s->loop_labels[i - 1u];
+    if (prev != NULL && strcmp(prev, label) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int check_stmt(Sema *s, LangStmt *st) {
   if (s->failed || st == NULL) {
     return 0;
@@ -1581,15 +1623,19 @@ static int check_stmt(Sema *s, LangStmt *st) {
                    "while condition must be 'bool', found '%s'", cb);
         return 0;
       }
-      s->loop_depth++;
+      if (!sema_enter_loop(s, st->as.while_stmt.label, st->span)) {
+        return 0;
+      }
       int ok = check_block(s, st->as.while_stmt.body, 1);
-      s->loop_depth--;
+      sema_leave_loop(s);
       return ok;
     }
     case LANG_STMT_LOOP: {
-      s->loop_depth++;
+      if (!sema_enter_loop(s, st->as.loop_stmt.label, st->span)) {
+        return 0;
+      }
       int ok = check_block(s, st->as.loop_stmt.body, 1);
-      s->loop_depth--;
+      sema_leave_loop(s);
       return ok;
     }
     case LANG_STMT_FOR: {
@@ -1615,13 +1661,21 @@ static int check_stmt(Sema *s, LangStmt *st) {
         sema_leave_scope(s);
         return 0;
       }
-      s->loop_depth++;
+      if (!sema_enter_loop(s, st->as.for_stmt.label, st->span)) {
+        sema_leave_scope(s);
+        return 0;
+      }
       int ok = check_block(s, st->as.for_stmt.body, 0);
-      s->loop_depth--;
+      sema_leave_loop(s);
       sema_leave_scope(s);
       return ok;
     }
     case LANG_STMT_RETURN: {
+      if (s->defer_depth > 0) {
+        sema_error(s, st->span, "E0001",
+                   "control flow inside a defer block is not allowed");
+        return 0;
+      }
       LangExpr *val = st->as.return_stmt.value;
       LangType *ret = s->cur_return != NULL
                           ? s->cur_return
@@ -1657,15 +1711,30 @@ static int check_stmt(Sema *s, LangStmt *st) {
     }
     case LANG_STMT_BREAK:
     case LANG_STMT_CONTINUE: {
+      if (s->defer_depth > 0) {
+        sema_error(s, st->span, "E0001",
+                   "control flow inside a defer block is not allowed");
+        return 0;
+      }
       if (s->loop_depth == 0) {
         sema_error(s, st->span, "E0001", "%s outside of loop",
                    st->kind == LANG_STMT_BREAK ? "break" : "continue");
         return 0;
       }
+      if (st->as.break_continue.label != NULL &&
+          !sema_label_is_active(s, st->as.break_continue.label)) {
+        sema_error(s, st->span, "E0001", "unknown loop label '%s'",
+                   st->as.break_continue.label);
+        return 0;
+      }
       return 1;
     }
-    case LANG_STMT_DEFER:
-      return check_block(s, st->as.defer_stmt.body, 1);
+    case LANG_STMT_DEFER: {
+      s->defer_depth++;
+      int ok = check_block(s, st->as.defer_stmt.body, 1);
+      s->defer_depth--;
+      return ok;
+    }
     case LANG_STMT_UNCHECKED:
       return check_block(s, st->as.unchecked_stmt.body, 1);
     case LANG_STMT_MATCH: {
@@ -1829,6 +1898,9 @@ static int check_fn_body(Sema *s, LangItem *it, LangParam *params,
                          size_t n_params, LangBlock *body, LangType *ret) {
   s->cur_fn = it;
   s->cur_return = ret != NULL ? ret : sema_prim(s, LANG_TYPE_VOID);
+  s->loop_depth = 0;
+  s->n_loop_labels = 0;
+  s->defer_depth = 0;
   sema_enter_scope(s);
   int ok = resolve_generic_scope(s, it);
   for (size_t i = 0; ok && i < n_params; i++) {
@@ -2072,6 +2144,9 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
         if (it->as.test_decl.body != NULL) {
           s.cur_fn = it;
           s.cur_return = sema_prim(&s, LANG_TYPE_VOID);
+          s.loop_depth = 0;
+          s.n_loop_labels = 0;
+          s.defer_depth = 0;
           sema_enter_scope(&s);
           int ok = 1;
           for (size_t p = 0; p < it->as.test_decl.n_params && ok; p++) {

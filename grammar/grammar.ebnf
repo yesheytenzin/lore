@@ -75,9 +75,9 @@ defer_stmt      = ( "defer" | "errdefer" ) , block ;
 unchecked_stmt  = "unchecked" , [ STRING ] , block ;
 
 if_stmt         = "if" , expr , block , [ "else" , ( if_stmt | block ) ] ;
-while_stmt      = "while" , expr , block ;
-for_stmt        = "for" , IDENT , "in" , expr , block ;
-loop_stmt       = "loop" , block ;
+while_stmt      = [ IDENT , ":" ] , "while" , expr , block ;
+for_stmt        = [ IDENT , ":" ] , "for" , IDENT , "in" , expr , block ;
+loop_stmt       = [ IDENT , ":" ] , "loop" , block ;
 match_stmt      = "match" , expr , "{" , { match_arm } , "}" ;
 match_arm       = pattern , [ "if" , expr ] , "=>" , ( block | expr ) , [ "," ] ;
 pattern         = "_" | IDENT | path | literal ;

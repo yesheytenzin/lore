@@ -891,6 +891,17 @@ static void test_sema_errors(void) {
   expect_error("fn f() { i32 x; }", "E0001");
   expect_error("fn f() { break; }", "E0001");
   expect_error("fn f() { continue; }", "E0001");
+  CHECK(expect_ok("fn f() { outer: while true { inner: loop { "
+                  "break outer; } } }"));
+  CHECK(expect_ok("fn f() { 'outer: for x in [1, 2] { "
+                  "continue 'outer; } }"));
+  CHECK(expect_ok("fn f() { defer { print_i32(1); } "
+                  "errdefer { print_i32(2); } }"));
+  expect_error("fn f() { while true { break nope; } }", "E0001");
+  expect_error("fn f() { a: loop { a: loop { break a; } } }", "E0001");
+  expect_error("fn f() { foo: if true { } }", "E0001");
+  expect_error("fn f() { defer { return; } }", "E0001");
+  expect_error("fn f() { while true { defer { break; } } }", "E0001");
   expect_error("fn f() -> i32 { return 1; ", "E0001");
 
   /* E0002 */

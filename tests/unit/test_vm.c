@@ -361,6 +361,73 @@ int main(void) {
          "}\n",
          "a21");
 
+  /* Defer runs on return/break/continue/fallthrough, nested in LIFO order,
+   * and preserves the return value across cleanup calls. */
+  run_ok("defer_control_flow",
+         "fn helper(x: i32) -> i32 { print_i32(x); return x + 1; }\n"
+         "fn f() -> i32 {\n"
+         "  defer { print_str(\"A\"); }\n"
+         "  if true {\n"
+         "    defer { print_str(\"B\"); }\n"
+         "    return helper(2);\n"
+         "  }\n"
+         "  return 0;\n"
+         "}\n"
+         "fn main() -> i32 {\n"
+         "  i32 r = f();\n"
+         "  print_str(\":\");\n"
+         "  print_i32(r);\n"
+         "  print_nl();\n"
+         "  i32 i = 0;\n"
+         "  loop {\n"
+         "    defer { print_str(\"L\"); }\n"
+         "    i = i + 1;\n"
+         "    if i == 1 { continue; }\n"
+         "    if i == 2 { break; }\n"
+         "    defer { print_str(\"M\"); }\n"
+         "  }\n"
+         "  print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "2BA:3\nLL\n");
+
+  /* Nested defers inside a deferred block run in LIFO at its end; errdefer is
+   * skipped on normal exits in the VM (matching the native backends). */
+  run_ok("defer_nested_errdefer",
+         "fn main() -> i32 {\n"
+         "  defer { print_str(\"a\"); defer { print_str(\"b\"); } "
+         "print_str(\"c\"); }\n"
+         "  defer { print_str(\"d\"); }\n"
+         "  errdefer { print_str(\"x\"); }\n"
+         "  return 0;\n"
+         "}\n",
+         "dacb");
+
+  /* Labeled break/continue target the named enclosing loop across nesting. */
+  run_ok("labeled_loops",
+         "fn main() -> i32 {\n"
+         "  i32 sum = 0;\n"
+         "  outer: for a in [1, 2, 3, 4] {\n"
+         "    for b in [1, 2, 3] {\n"
+         "      if b == 2 { continue outer; }\n"
+         "      if a == 3 { break outer; }\n"
+         "      sum = sum + a * 10 + b;\n"
+         "    }\n"
+         "    sum = sum + 100;\n"
+         "  }\n"
+         "  print_i32(sum);\n"
+         "  print_nl();\n"
+         "  i32 t = 0;\n"
+         "  stop: while t < 10 {\n"
+         "    t = t + 1;\n"
+         "    for x in [1, 2] { if t == 3 { break stop; } }\n"
+         "  }\n"
+         "  print_i32(t);\n"
+         "  print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "32\n3\n");
+
   /* Array copy semantics: local copy is independent. */
   run_ok("array_copy",
          "fn main() -> i32 {\n"
