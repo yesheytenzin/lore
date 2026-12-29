@@ -1,0 +1,1908 @@
+/*
+ * link_pipeline.c — CLI-ready linker pipeline around the built-in static
+ * ELF64 x86-64 linker (src/backend/elf_exec.{h,c}).
+ *
+ * In addition to mapping LangLinkOptions onto ElfLinkOptions, this module:
+ *   - preflights input objects so structural errors are tied to a specific
+ *     input and carry a useful message;
+ *   - enriches linker failures with symbol-level diagnostics (undefined
+ *     symbols, duplicate strong definitions, missing entry points,
+ *     unsupported relocation types);
+ *   - reads object files and installs outputs atomically (temp file in the
+ *     destination directory, fsync, rename).
+ *
+ * The references to elf_link/elf_exec_free are weak on GCC/Clang so that
+ * build targets which compile the src/build sources without
+ * src/backend/elf_exec.c (for example the IR unit-test binary) still link;
+ * in that configuration
+ * link calls fail cleanly with LANG_LINK_ERR_UNAVAILABLE.  The main `lang`
+ * binary and the dedicated linker tests link elf_exec.c and get the real
+ * implementation.
+ */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "link_pipeline.h"
+
+#include "../backend/elf_exec.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma weak elf_link
+#pragma weak elf_exec_free
+#define LANG_LINK_WEAK_LINKER 1
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define LANG_LINK_PRINTF(a, b) __attribute__((format(printf, a, b)))
+#else
+#define LANG_LINK_PRINTF(a, b)
+#endif
+
+#define LP_MAX_DIAG_PER_KIND 32u
+#define LP_MAX_INPUT_SIZE (256u * 1024u * 1024u)
+#define LP_ELF_HDR_SIZE 64u
+#define LP_ELF_SHDR_SIZE 64u
+#define LP_ELF_SYM_SIZE 24u
+#define LP_ELF_RELA_SIZE 24u
+#define LP_ET_REL 1u
+#define LP_EM_X86_64 62u
+#define LP_SHT_PROGBITS 1u
+#define LP_SHT_SYMTAB 2u
+#define LP_SHT_STRTAB 3u
+#define LP_SHT_RELA 4u
+#define LP_SHT_NOBITS 8u
+#define LP_SHT_REL 9u
+#define LP_SHN_UNDEF 0u
+#define LP_SHN_ABS 0xfff1u
+#define LP_SHN_COMMON 0xfff2u
+#define LP_SHN_XINDEX 0xffffu
+#define LP_STB_LOCAL 0u
+#define LP_STB_GLOBAL 1u
+#define LP_STB_WEAK 2u
+#define LP_STB_GNU_UNIQUE 10u
+#define LP_STT_SECTION 3u
+#define LP_R_X86_64_NONE 0u
+#define LP_R_X86_64_64 1u
+#define LP_R_X86_64_PC32 2u
+#define LP_R_X86_64_PLT32 4u
+#define LP_R_X86_64_GOTPCREL 9u
+#define LP_R_X86_64_32 10u
+#define LP_R_X86_64_32S 11u
+#define LP_R_X86_64_PC64 24u
+#define LP_R_X86_64_GOTPCRELX 41u
+#define LP_R_X86_64_REX_GOTPCRELX 42u
+#define LP_KNOWN_OPTIONS \
+    ((unsigned)(LANG_LINK_OPT_SECTION_TABLE | \
+                LANG_LINK_OPT_SYMBOL_TABLE | LANG_LINK_OPT_DEBUG_LINE))
+#define LP_KNOWN_LINK_FLAGS ((unsigned)(LANG_LINK_FLAG_FORCE_PLT))
+
+enum {
+    LP_GRP_NONE = -1,
+    LP_GRP_TEXT = 0,
+    LP_GRP_RODATA = 1,
+    LP_GRP_DATA = 2,
+    LP_GRP_BSS = 3
+};
+
+/* ---------------------------------------------------------------------- */
+/* Public helpers                                                          */
+/* ---------------------------------------------------------------------- */
+
+void lang_link_options_init(LangLinkOptions *options) {
+    if (options != NULL) {
+        memset(options, 0, sizeof *options);
+    }
+}
+
+const char *lang_link_error_name(int code) {
+    switch (code) {
+    case LANG_LINK_OK:
+        return "ok";
+    case LANG_LINK_ERR_INVALID:
+        return "invalid";
+    case LANG_LINK_ERR_NOMEM:
+        return "nomem";
+    case LANG_LINK_ERR_TOO_LARGE:
+        return "too_large";
+    case LANG_LINK_ERR_BAD_ELF:
+        return "bad_elf";
+    case LANG_LINK_ERR_UNSUPPORTED:
+        return "unsupported";
+    case LANG_LINK_ERR_UNDEFINED:
+        return "undefined";
+    case LANG_LINK_ERR_DUPLICATE:
+        return "duplicate";
+    case LANG_LINK_ERR_RELOC:
+        return "reloc";
+    case LANG_LINK_ERR_RANGE:
+        return "range";
+    case LANG_LINK_ERR_IO:
+        return "io";
+    case LANG_LINK_ERR_UNAVAILABLE:
+        return "unavailable";
+    default:
+        return "unknown";
+    }
+}
+
+const char *lang_link_error_message(int code) {
+    switch (code) {
+    case LANG_LINK_OK:
+        return "success";
+    case LANG_LINK_ERR_INVALID:
+        return "invalid linker arguments or options";
+    case LANG_LINK_ERR_NOMEM:
+        return "out of memory";
+    case LANG_LINK_ERR_TOO_LARGE:
+        return "output image or input exceeds size limits";
+    case LANG_LINK_ERR_BAD_ELF:
+        return "malformed ELF64 x86-64 relocatable object";
+    case LANG_LINK_ERR_UNSUPPORTED:
+        return "unsupported ELF or relocation construct";
+    case LANG_LINK_ERR_UNDEFINED:
+        return "unresolved strong symbol or missing entry point";
+    case LANG_LINK_ERR_DUPLICATE:
+        return "duplicate strong symbol definition";
+    case LANG_LINK_ERR_RELOC:
+        return "relocation overflow or invalid relocation target";
+    case LANG_LINK_ERR_RANGE:
+        return "symbol, section, or entry offset is out of range";
+    case LANG_LINK_ERR_IO:
+        return "input/output error";
+    case LANG_LINK_ERR_UNAVAILABLE:
+        return "built-in ELF static linker is not linked into this binary";
+    default:
+        return "unknown linker error";
+    }
+}
+
+unsigned lang_link_default_file_mode(int output_kind) {
+    return output_kind == LANG_LINK_OUTPUT_RELOCATABLE ? 0644u : 0755u;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Diagnostics                                                             */
+/* ---------------------------------------------------------------------- */
+
+static const char *lp_severity_name(int severity) {
+    switch (severity) {
+    case LANG_LINK_DIAG_NOTE:
+        return "note";
+    case LANG_LINK_DIAG_WARNING:
+        return "warning";
+    default:
+        return "error";
+    }
+}
+
+static void lp_json_string(FILE *out, const char *s) {
+    (void)fputc('"', out);
+    for (const unsigned char *p = (const unsigned char *)s; *p != 0u; p++) {
+        unsigned c = (unsigned)*p;
+        switch (c) {
+        case '"':
+            (void)fputs("\\\"", out);
+            break;
+        case '\\':
+            (void)fputs("\\\\", out);
+            break;
+        case '\b':
+            (void)fputs("\\b", out);
+            break;
+        case '\f':
+            (void)fputs("\\f", out);
+            break;
+        case '\n':
+            (void)fputs("\\n", out);
+            break;
+        case '\r':
+            (void)fputs("\\r", out);
+            break;
+        case '\t':
+            (void)fputs("\\t", out);
+            break;
+        default:
+            if (c < 0x20u) {
+                (void)fprintf(out, "\\u%04x", c);
+            } else {
+                (void)fputc((int)c, out);
+            }
+            break;
+        }
+    }
+    (void)fputc('"', out);
+}
+
+void lang_link_render_diagnostic(FILE *out, const LangLinkDiagnostic *diag,
+                                 int json) {
+    if (out == NULL || diag == NULL) {
+        return;
+    }
+    const char *sev = lp_severity_name(diag->severity);
+    const char *msg =
+        diag->message != NULL ? diag->message : "(no diagnostic message)";
+    if (json) {
+        (void)fputs("{\"schema_version\":1,\"severity\":", out);
+        lp_json_string(out, sev);
+        (void)fprintf(out, ",\"code\":%d,\"code_name\":", diag->code);
+        lp_json_string(out, lang_link_error_name(diag->code));
+        (void)fputs(",\"object_index\":", out);
+        if (diag->object_index == SIZE_MAX) {
+            (void)fputs("null", out);
+        } else {
+            (void)fprintf(out, "%zu", diag->object_index);
+        }
+        (void)fputs(",\"object\":", out);
+        if (diag->object_name != NULL) {
+            lp_json_string(out, diag->object_name);
+        } else {
+            (void)fputs("null", out);
+        }
+        (void)fputs(",\"message\":", out);
+        lp_json_string(out, msg);
+        (void)fputs("}\n", out);
+        return;
+    }
+    if (diag->object_name != NULL) {
+        (void)fprintf(out, "lang: link: %s: %s: %s\n", diag->object_name, sev,
+                      msg);
+    } else if (diag->object_index != SIZE_MAX) {
+        (void)fprintf(out, "lang: link: <input #%zu>: %s: %s\n",
+                      diag->object_index, sev, msg);
+    } else {
+        (void)fprintf(out, "lang: link: %s: %s\n", sev, msg);
+    }
+}
+
+static void lp_diag_emit(const LangLinkOptions *opts, int severity, int code,
+                         size_t obj_index, const char *obj_name,
+                         const char *fmt, ...) LANG_LINK_PRINTF(6, 7);
+
+static void lp_diag_emit(const LangLinkOptions *opts, int severity, int code,
+                         size_t obj_index, const char *obj_name,
+                         const char *fmt, ...) {
+    char stack_buf[512];
+    char *heap_buf = NULL;
+    const char *msg = stack_buf;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(stack_buf, sizeof stack_buf, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        msg = "internal diagnostic formatting error";
+    } else if ((size_t)n >= sizeof stack_buf) {
+        heap_buf = (char *)malloc((size_t)n + 1u);
+        if (heap_buf != NULL) {
+            va_start(ap, fmt);
+            int m = vsnprintf(heap_buf, (size_t)n + 1u, fmt, ap);
+            va_end(ap);
+            if (m >= 0) {
+                msg = heap_buf;
+            }
+        }
+    }
+    LangLinkDiagnostic diag;
+    memset(&diag, 0, sizeof diag);
+    diag.severity = severity;
+    diag.code = code;
+    diag.object_index = obj_index;
+    diag.object_name = obj_name;
+    diag.message = msg;
+    if (opts != NULL && opts->on_diagnostic != NULL) {
+        opts->on_diagnostic(opts->diag_user_data, &diag);
+    } else {
+        lang_link_render_diagnostic(stderr, &diag, 0);
+    }
+    free(heap_buf);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Option validation                                                       */
+/* ---------------------------------------------------------------------- */
+
+static int lp_validate_options(const LangLinkOptions *opts) {
+    if (opts->output_kind != LANG_LINK_OUTPUT_EXECUTABLE &&
+        opts->output_kind != LANG_LINK_OUTPUT_RELOCATABLE) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL,
+                     "invalid output kind %d (expected executable or "
+                     "relocatable)",
+                     opts->output_kind);
+        return LANG_LINK_ERR_INVALID;
+    }
+    if (opts->entry_mode != LANG_LINK_ENTRY_AUTO &&
+        opts->entry_mode != LANG_LINK_ENTRY_SYMBOL &&
+        opts->entry_mode != LANG_LINK_ENTRY_STARTUP_MAIN) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL, "invalid entry mode %d",
+                     opts->entry_mode);
+        return LANG_LINK_ERR_INVALID;
+    }
+    if ((opts->options & ~LP_KNOWN_OPTIONS) != 0u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL, "unknown linker option bits 0x%x",
+                     opts->options & ~LP_KNOWN_OPTIONS);
+        return LANG_LINK_ERR_INVALID;
+    }
+    if ((opts->link_flags & ~LP_KNOWN_LINK_FLAGS) != 0u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL, "unknown linker flag bits 0x%x",
+                     opts->link_flags & ~LP_KNOWN_LINK_FLAGS);
+        return LANG_LINK_ERR_INVALID;
+    }
+    if (opts->base_vaddr != 0u &&
+        (opts->base_vaddr % (uint64_t)ELF_EXEC_PAGE_SIZE) != 0u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL,
+                     "base virtual address 0x%llx is not page-aligned",
+                     (unsigned long long)opts->base_vaddr);
+        return LANG_LINK_ERR_INVALID;
+    }
+    if (opts->line_count > 0u && opts->lines == NULL) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL,
+                     "line table is null but line count is %zu",
+                     opts->line_count);
+        return LANG_LINK_ERR_INVALID;
+    }
+    if (opts->file_mode != 0u && (opts->file_mode & ~0777u) != 0u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL, "invalid output file mode 0%o",
+                     opts->file_mode);
+        return LANG_LINK_ERR_INVALID;
+    }
+    return LANG_LINK_OK;
+}
+
+static int lp_linker_available(void) {
+#if defined(LANG_LINK_WEAK_LINKER)
+    return elf_link != NULL;
+#else
+    return 1;
+#endif
+}
+
+static int lp_map_elf_error(int rc) {
+    switch (rc) {
+    case ELF_EXEC_OK:
+        return LANG_LINK_OK;
+    case ELF_EXEC_ERR_INVALID:
+        return LANG_LINK_ERR_INVALID;
+    case ELF_EXEC_ERR_NOMEM:
+        return LANG_LINK_ERR_NOMEM;
+    case ELF_EXEC_ERR_TOO_LARGE:
+        return LANG_LINK_ERR_TOO_LARGE;
+    case ELF_EXEC_ERR_BAD_ELF:
+        return LANG_LINK_ERR_BAD_ELF;
+    case ELF_EXEC_ERR_UNSUPPORTED:
+        return LANG_LINK_ERR_UNSUPPORTED;
+    case ELF_EXEC_ERR_UNDEFINED:
+        return LANG_LINK_ERR_UNDEFINED;
+    case ELF_EXEC_ERR_DUPLICATE:
+        return LANG_LINK_ERR_DUPLICATE;
+    case ELF_EXEC_ERR_RELOC:
+        return LANG_LINK_ERR_RELOC;
+    case ELF_EXEC_ERR_RANGE:
+        return LANG_LINK_ERR_RANGE;
+    default:
+        return LANG_LINK_ERR_INVALID;
+    }
+}
+
+/* ---------------------------------------------------------------------- */
+/* Small ELF64 preflight reader                                            */
+/* ---------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t name;
+    uint32_t type;
+    uint64_t flags;
+    uint64_t offset;
+    uint64_t size;
+    uint32_t link;
+    uint32_t info;
+    uint64_t align;
+    uint64_t entsize;
+} LpShdr;
+
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+    const char *name;
+    size_t index;
+    uint64_t shoff;
+    uint32_t shnum;
+    uint32_t shstrndx;
+    const uint8_t *shstr;
+    size_t shstr_len;
+} LpObject;
+
+static uint16_t lp_rd16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
+}
+
+static uint32_t lp_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static uint64_t lp_rd64(const uint8_t *p) {
+    return (uint64_t)lp_rd32(p) | ((uint64_t)lp_rd32(p + 4) << 32);
+}
+
+static int lp_is_power_of_two(uint64_t v) {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+static int lp_name_matches(const char *name, const char *base) {
+    size_t n = strlen(base);
+    if (strcmp(name, base) == 0) {
+        return 1;
+    }
+    return strncmp(name, base, n) == 0 && name[n] == '.';
+}
+
+static int lp_section_group(const char *name, uint32_t type) {
+    if ((type == LP_SHT_NOBITS || type == LP_SHT_PROGBITS) &&
+        lp_name_matches(name, ".bss")) {
+        return LP_GRP_BSS;
+    }
+    if (type == LP_SHT_PROGBITS) {
+        if (lp_name_matches(name, ".text")) {
+            return LP_GRP_TEXT;
+        }
+        if (lp_name_matches(name, ".rodata")) {
+            return LP_GRP_RODATA;
+        }
+        if (lp_name_matches(name, ".data")) {
+            return LP_GRP_DATA;
+        }
+    }
+    return LP_GRP_NONE;
+}
+
+static uint64_t lp_reloc_width(uint32_t type) {
+    switch (type) {
+    case LP_R_X86_64_64:
+    case LP_R_X86_64_PC64:
+        return 8u;
+    case LP_R_X86_64_PC32:
+    case LP_R_X86_64_PLT32:
+    case LP_R_X86_64_GOTPCREL:
+    case LP_R_X86_64_32:
+    case LP_R_X86_64_32S:
+    case LP_R_X86_64_GOTPCRELX:
+    case LP_R_X86_64_REX_GOTPCRELX:
+        return 4u;
+    default:
+        return 0u;
+    }
+}
+
+static int lp_get_cstr(const uint8_t *tab, size_t len, uint32_t off,
+                       const char **out) {
+    if (tab == NULL || (size_t)off >= len) {
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    const uint8_t *start = tab + (size_t)off;
+    const uint8_t *nul = (const uint8_t *)memchr(start, 0, len - (size_t)off);
+    if (nul == NULL) {
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    *out = (const char *)start;
+    return LANG_LINK_OK;
+}
+
+static int lp_shdr_at(const LpObject *obj, uint32_t idx, LpShdr *out) {
+    if (idx >= obj->shnum) {
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    uint64_t off = obj->shoff + (uint64_t)idx * (uint64_t)LP_ELF_SHDR_SIZE;
+    if (off > (uint64_t)obj->size ||
+        (uint64_t)LP_ELF_SHDR_SIZE > (uint64_t)obj->size - off) {
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    const uint8_t *p = obj->data + (size_t)off;
+    out->name = lp_rd32(p);
+    out->type = lp_rd32(p + 4);
+    out->flags = lp_rd64(p + 8);
+    out->offset = lp_rd64(p + 24);
+    out->size = lp_rd64(p + 32);
+    out->link = lp_rd32(p + 40);
+    out->info = lp_rd32(p + 44);
+    out->align = lp_rd64(p + 48);
+    out->entsize = lp_rd64(p + 56);
+    return LANG_LINK_OK;
+}
+
+static int lp_section_name(const LpObject *obj, const LpShdr *sh,
+                           const char **out) {
+    return lp_get_cstr(obj->shstr, obj->shstr_len, sh->name, out);
+}
+
+static int lp_find_symtab(const LpObject *obj, uint32_t *symtab_idx,
+                          uint32_t *strtab_idx, size_t *sym_count,
+                          LpShdr *symtab_sh) {
+    uint32_t found = 0u;
+    LpShdr found_sh;
+    memset(&found_sh, 0, sizeof found_sh);
+    for (uint32_t i = 1u; i < obj->shnum; i++) {
+        LpShdr sh;
+        if (lp_shdr_at(obj, i, &sh) != LANG_LINK_OK) {
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+        if (sh.type == LP_SHT_SYMTAB) {
+            if (found != 0u) {
+                return LANG_LINK_ERR_UNSUPPORTED;
+            }
+            found = i;
+            found_sh = sh;
+        }
+    }
+    if (found == 0u) {
+        return 0;
+    }
+    if (found_sh.link == 0u || found_sh.link >= obj->shnum) {
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    if (found_sh.offset > (uint64_t)obj->size ||
+        found_sh.size > (uint64_t)obj->size - found_sh.offset ||
+        (found_sh.size % (uint64_t)LP_ELF_SYM_SIZE) != 0u) {
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    if (symtab_idx != NULL) {
+        *symtab_idx = found;
+    }
+    if (strtab_idx != NULL) {
+        *strtab_idx = found_sh.link;
+    }
+    if (sym_count != NULL) {
+        *sym_count = (size_t)(found_sh.size / (uint64_t)LP_ELF_SYM_SIZE);
+    }
+    if (symtab_sh != NULL) {
+        *symtab_sh = found_sh;
+    }
+    return 1;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Preflight: mirrors parse_object() structural checks                     */
+/* ---------------------------------------------------------------------- */
+
+static int lp_preflight_parse(const LangLinkInput *in, size_t index,
+                              const LangLinkOptions *opts, LpObject *out) {
+    memset(out, 0, sizeof *out);
+    const char *name = in != NULL ? in->name : NULL;
+    if (in == NULL || in->data == NULL) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF, index,
+                     name, "object data is null");
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    const uint8_t *data = in->data;
+    size_t size = in->size;
+    if (size < (size_t)LP_ELF_HDR_SIZE) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF, index,
+                     name, "truncated ELF header (%zu bytes, need at least %u)",
+                     size, LP_ELF_HDR_SIZE);
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    if (memcmp(data, "\x7f" "ELF", 4) != 0) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF, index,
+                     name, "not an ELF file (bad magic)");
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    if (data[4] != 2u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF, index,
+                     name, "not an ELF64 object (EI_CLASS != ELFCLASS64)");
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    if (data[5] != 1u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF, index,
+                     name, "not a little-endian ELF object");
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    if (data[6] != 1u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF, index,
+                     name, "unsupported ELF identification version %u",
+                     (unsigned)data[6]);
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    uint16_t e_type = lp_rd16(data + 16);
+    if (e_type != (uint16_t)LP_ET_REL) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNSUPPORTED,
+                     index, name,
+                     "expected an ET_REL relocatable object, got e_type %u",
+                     (unsigned)e_type);
+        return LANG_LINK_ERR_UNSUPPORTED;
+    }
+    uint16_t e_machine = lp_rd16(data + 18);
+    if (e_machine != (uint16_t)LP_EM_X86_64) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNSUPPORTED,
+                     index, name,
+                     "expected an x86-64 object (e_machine %u, want %u)",
+                     (unsigned)e_machine, LP_EM_X86_64);
+        return LANG_LINK_ERR_UNSUPPORTED;
+    }
+    uint32_t e_version = lp_rd32(data + 20);
+    if (e_version != 1u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNSUPPORTED,
+                     index, name, "unsupported ELF version %u", e_version);
+        return LANG_LINK_ERR_UNSUPPORTED;
+    }
+    uint16_t e_ehsize = lp_rd16(data + 52);
+    if (e_ehsize != (uint16_t)LP_ELF_HDR_SIZE) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF, index,
+                     name, "invalid ELF header size %u (expected %u)",
+                     (unsigned)e_ehsize, LP_ELF_HDR_SIZE);
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    uint64_t shoff = lp_rd64(data + 40);
+    uint16_t shentsize = lp_rd16(data + 58);
+    uint32_t shnum = (uint32_t)lp_rd16(data + 60);
+    uint32_t shstrndx = (uint32_t)lp_rd16(data + 62);
+    if (shoff == 0u || shentsize != (uint16_t)LP_ELF_SHDR_SIZE) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF, index,
+                     name, "missing or malformed section header table");
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    if (shoff > (uint64_t)size ||
+        (uint64_t)LP_ELF_SHDR_SIZE > (uint64_t)size - shoff) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF, index,
+                     name, "section header table is outside the file");
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    const uint8_t *sh0p = data + (size_t)shoff;
+    uint32_t sh0_size_lo = lp_rd32(sh0p + 32);
+    uint32_t sh0_size_hi = lp_rd32(sh0p + 36);
+    uint64_t sh0_size =
+        (uint64_t)sh0_size_lo | ((uint64_t)sh0_size_hi << 32);
+    uint32_t sh0_link = lp_rd32(sh0p + 40);
+    if (shnum == 0u) {
+        if (sh0_size == 0u || sh0_size > (uint64_t)UINT32_MAX) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         index, name, "invalid extended section count");
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+        shnum = (uint32_t)sh0_size;
+    }
+    if (shstrndx == (uint32_t)LP_SHN_XINDEX) {
+        shstrndx = sh0_link;
+    }
+    if (shnum == 0u ||
+        (uint64_t)shnum > (uint64_t)size / (uint64_t)LP_ELF_SHDR_SIZE) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF, index,
+                     name, "invalid section header count %u", shnum);
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    if ((uint64_t)shnum * (uint64_t)LP_ELF_SHDR_SIZE >
+        (uint64_t)size - shoff) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF, index,
+                     name, "section header table extends past end of file");
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    if (shstrndx >= shnum) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF, index,
+                     name, "section string table index %u out of range",
+                     shstrndx);
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    out->data = data;
+    out->size = size;
+    out->name = name;
+    out->index = index;
+    out->shoff = shoff;
+    out->shnum = shnum;
+    out->shstrndx = shstrndx;
+
+    LpShdr shstr_sh;
+    if (lp_shdr_at(out, shstrndx, &shstr_sh) != LANG_LINK_OK ||
+        shstr_sh.offset > (uint64_t)size ||
+        shstr_sh.size > (uint64_t)size - shstr_sh.offset) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF, index,
+                     name, "section string table is outside the file");
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    out->shstr = data + (size_t)shstr_sh.offset;
+    out->shstr_len = (size_t)shstr_sh.size;
+
+    for (uint32_t i = 1u; i < shnum; i++) {
+        LpShdr sh;
+        if (lp_shdr_at(out, i, &sh) != LANG_LINK_OK) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         index, name, "section header #%u is truncated", i);
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+        const char *sec_name = "";
+        if (lp_section_name(out, &sh, &sec_name) != LANG_LINK_OK) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         index, name,
+                         "section header #%u has an invalid name offset %u",
+                         i, sh.name);
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+        int group = lp_section_group(sec_name, sh.type);
+        if (group < 0) {
+            continue;
+        }
+        uint64_t align = sh.align == 0u ? 1u : sh.align;
+        if (!lp_is_power_of_two(align) || align > (1ULL << 24)) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_UNSUPPORTED, index, name,
+                         "section '%s' has unsupported alignment %llu",
+                         sec_name, (unsigned long long)align);
+            return LANG_LINK_ERR_UNSUPPORTED;
+        }
+        if (sh.type == (uint32_t)LP_SHT_PROGBITS &&
+            (sh.offset > (uint64_t)size ||
+             sh.size > (uint64_t)size - sh.offset)) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         index, name,
+                         "section '%s' data extends past end of file",
+                         sec_name);
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+    }
+
+    uint32_t symtab_idx = 0u;
+    uint32_t strtab_idx = 0u;
+    size_t sym_count = 0u;
+    LpShdr symtab_sh;
+    memset(&symtab_sh, 0, sizeof symtab_sh);
+    int have_symtab = lp_find_symtab(out, &symtab_idx, &strtab_idx, &sym_count,
+                                     &symtab_sh);
+    if (have_symtab < 0) {
+        if (have_symtab == LANG_LINK_ERR_UNSUPPORTED) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_UNSUPPORTED, index, name,
+                         "multiple symbol tables are not supported");
+        } else {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         index, name, "malformed symbol table section");
+        }
+        return have_symtab;
+    }
+    if (have_symtab > 0) {
+        (void)symtab_idx;
+        LpShdr str_sh;
+        if (lp_shdr_at(out, strtab_idx, &str_sh) != LANG_LINK_OK ||
+            str_sh.offset > (uint64_t)size ||
+            str_sh.size > (uint64_t)size - str_sh.offset) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         index, name,
+                         "symbol string table extends past end of file");
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+        if (symtab_sh.entsize != (uint64_t)LP_ELF_SYM_SIZE) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         index, name,
+                         "symbol table entry size is %llu (expected %u)",
+                         (unsigned long long)symtab_sh.entsize,
+                         LP_ELF_SYM_SIZE);
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+        const uint8_t *strdata = data + (size_t)str_sh.offset;
+        size_t strlen_ = (size_t)str_sh.size;
+        for (size_t s = 0u; s < sym_count; s++) {
+            const uint8_t *p = data + (size_t)symtab_sh.offset +
+                             s * (size_t)LP_ELF_SYM_SIZE;
+            uint32_t name_off = lp_rd32(p);
+            uint8_t info = p[4];
+            uint16_t shndx = lp_rd16(p + 6);
+            uint64_t value = lp_rd64(p + 8);
+            const char *sym_name = "";
+            if (name_off != 0u) {
+                if (lp_get_cstr(strdata, strlen_, name_off, &sym_name) !=
+                    LANG_LINK_OK) {
+                    lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                                 LANG_LINK_ERR_BAD_ELF, index, name,
+                                 "symbol #%zu has an invalid name offset %u",
+                                 s, name_off);
+                    return LANG_LINK_ERR_BAD_ELF;
+                }
+            }
+            uint8_t bind = (uint8_t)(info >> 4);
+            if (bind != (uint8_t)LP_STB_LOCAL &&
+                bind != (uint8_t)LP_STB_GLOBAL &&
+                bind != (uint8_t)LP_STB_WEAK &&
+                bind != (uint8_t)LP_STB_GNU_UNIQUE) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_UNSUPPORTED, index, name,
+                             "symbol #%zu ('%s') has unsupported binding %u",
+                             s, sym_name, (unsigned)bind);
+                return LANG_LINK_ERR_UNSUPPORTED;
+            }
+            if (shndx == (uint16_t)LP_SHN_COMMON) {
+                int skipped_unnamed =
+                    bind != (uint8_t)LP_STB_LOCAL && sym_name[0] == '\0';
+                uint64_t align = value == 0u ? 1u : value;
+                if (!skipped_unnamed &&
+                    (!lp_is_power_of_two(align) || align > (1ULL << 24))) {
+                    lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                                 LANG_LINK_ERR_UNSUPPORTED, index, name,
+                                 "common symbol '%s' has unsupported "
+                                 "alignment %llu",
+                                 sym_name, (unsigned long long)align);
+                    return LANG_LINK_ERR_UNSUPPORTED;
+                }
+            } else if (shndx != (uint16_t)LP_SHN_UNDEF &&
+                       shndx != (uint16_t)LP_SHN_ABS) {
+                if (shndx >= shnum) {
+                    lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                                 LANG_LINK_ERR_BAD_ELF, index, name,
+                                 "symbol '%s' has invalid section index %u",
+                                 sym_name, (unsigned)shndx);
+                    return LANG_LINK_ERR_BAD_ELF;
+                }
+                LpShdr target_sh;
+                const char *target_name = "";
+                if (lp_shdr_at(out, shndx, &target_sh) != LANG_LINK_OK ||
+                    lp_section_name(out, &target_sh, &target_name) !=
+                        LANG_LINK_OK) {
+                    lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                                 LANG_LINK_ERR_BAD_ELF, index, name,
+                                 "symbol '%s' references an invalid section",
+                                 sym_name);
+                    return LANG_LINK_ERR_BAD_ELF;
+                }
+                int group = lp_section_group(target_name, target_sh.type);
+                if (group >= 0 && value > target_sh.size) {
+                    lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                                 LANG_LINK_ERR_BAD_ELF, index, name,
+                                 "symbol '%s' value 0x%llx exceeds section "
+                                 "'%s' size 0x%llx",
+                                 sym_name, (unsigned long long)value,
+                                 target_name,
+                                 (unsigned long long)target_sh.size);
+                    return LANG_LINK_ERR_BAD_ELF;
+                }
+            }
+        }
+    }
+    return LANG_LINK_OK;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Preflight: mirrors parse_relocations() checks                           */
+/* ---------------------------------------------------------------------- */
+
+static int lp_preflight_relocations(const LpObject *obj,
+                                    const LangLinkOptions *opts) {
+    uint32_t symtab_idx = 0u;
+    uint32_t strtab_idx = 0u;
+    size_t sym_count = 0u;
+    int have_symtab = lp_find_symtab(obj, &symtab_idx, &strtab_idx,
+                                     &sym_count, NULL);
+    (void)symtab_idx;
+    (void)strtab_idx;
+    if (have_symtab < 0) {
+        have_symtab = 0;
+    }
+    for (uint32_t i = 1u; i < obj->shnum; i++) {
+        LpShdr sh;
+        const char *sec_name = "";
+        if (lp_shdr_at(obj, i, &sh) != LANG_LINK_OK ||
+            lp_section_name(obj, &sh, &sec_name) != LANG_LINK_OK) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         obj->index, obj->name,
+                         "malformed section header #%u", i);
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+        if (sh.type == (uint32_t)LP_SHT_REL) {
+            if (sh.info > 0u && sh.info < obj->shnum) {
+                LpShdr target_sh;
+                const char *target_name = "";
+                if (lp_shdr_at(obj, sh.info, &target_sh) == LANG_LINK_OK &&
+                    lp_section_name(obj, &target_sh, &target_name) ==
+                        LANG_LINK_OK &&
+                    lp_section_group(target_name, target_sh.type) >= 0) {
+                    lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                                 LANG_LINK_ERR_UNSUPPORTED, obj->index,
+                                 obj->name,
+                                 "relocation section '%s' uses SHT_REL; only "
+                                 "SHT_RELA is supported",
+                                 sec_name);
+                    return LANG_LINK_ERR_UNSUPPORTED;
+                }
+            }
+            continue;
+        }
+        if (sh.type != (uint32_t)LP_SHT_RELA) {
+            continue;
+        }
+        if (sh.info == 0u || sh.info >= obj->shnum) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         obj->index, obj->name,
+                         "relocation section '%s' has invalid target section "
+                         "index %u",
+                         sec_name, sh.info);
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+        LpShdr target_sh;
+        const char *target_name = "";
+        if (lp_shdr_at(obj, sh.info, &target_sh) != LANG_LINK_OK ||
+            lp_section_name(obj, &target_sh, &target_name) != LANG_LINK_OK) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         obj->index, obj->name,
+                         "relocation section '%s' target is malformed",
+                         sec_name);
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+        int target_group = lp_section_group(target_name, target_sh.type);
+        if (target_group < 0) {
+            continue;
+        }
+        if (target_group == LP_GRP_BSS) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_RELOC,
+                         obj->index, obj->name,
+                         "relocation section '%s' targets .bss; .bss has no "
+                         "file backing",
+                         sec_name);
+            return LANG_LINK_ERR_RELOC;
+        }
+        if (have_symtab == 0) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         obj->index, obj->name,
+                         "relocation section '%s' requires a symbol table",
+                         sec_name);
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+        if (sh.entsize != (uint64_t)LP_ELF_RELA_SIZE) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         obj->index, obj->name,
+                         "relocation section '%s' entry size %llu is not %u",
+                         sec_name, (unsigned long long)sh.entsize,
+                         LP_ELF_RELA_SIZE);
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+        if (sh.offset > (uint64_t)obj->size ||
+            sh.size > (uint64_t)obj->size - sh.offset ||
+            (sh.size % (uint64_t)LP_ELF_RELA_SIZE) != 0u) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         obj->index, obj->name,
+                         "relocation section '%s' is outside the file or "
+                         "misaligned",
+                         sec_name);
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+        size_t count = (size_t)(sh.size / (uint64_t)LP_ELF_RELA_SIZE);
+        for (size_t r = 0u; r < count; r++) {
+            const uint8_t *p = obj->data + (size_t)sh.offset +
+                               r * (size_t)LP_ELF_RELA_SIZE;
+            uint64_t r_offset = lp_rd64(p);
+            uint64_t r_info = lp_rd64(p + 8);
+            uint32_t sym_idx = (uint32_t)(r_info >> 32);
+            uint32_t type = (uint32_t)(r_info & 0xffffffffu);
+            if ((size_t)sym_idx >= sym_count) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_BAD_ELF, obj->index, obj->name,
+                             "relocation #%zu in '%s' references invalid "
+                             "symbol index %u",
+                             r, sec_name, sym_idx);
+                return LANG_LINK_ERR_BAD_ELF;
+            }
+            uint64_t width = lp_reloc_width(type);
+            if (r_offset > target_sh.size ||
+                width > target_sh.size - r_offset) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_BAD_ELF, obj->index, obj->name,
+                             "relocation #%zu in '%s' at offset 0x%llx is out "
+                             "of bounds for section '%s'",
+                             r, sec_name, (unsigned long long)r_offset,
+                             target_name);
+                return LANG_LINK_ERR_BAD_ELF;
+            }
+        }
+    }
+    return LANG_LINK_OK;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Symbol-level failure diagnostics                                        */
+/* ---------------------------------------------------------------------- */
+
+typedef struct {
+    const char *name;
+    size_t strong_defs;
+    size_t weak_defs;
+    int has_def;
+    int has_text_def;
+    int strong_undef;
+    size_t ref_obj;
+    size_t def_obj;
+    size_t second_def_obj;
+} LpSymInfo;
+
+typedef struct {
+    LpSymInfo *items;
+    size_t count;
+    size_t cap;
+    size_t *slots;
+    size_t slot_cap;
+} LpSymTable;
+
+static uint64_t lp_hash_str(const char *s) {
+    uint64_t h = 1469598103934665603ULL;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p != 0u) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+        p++;
+    }
+    return h;
+}
+
+static void lp_symtab_free(LpSymTable *tab) {
+    free(tab->items);
+    free(tab->slots);
+    memset(tab, 0, sizeof *tab);
+}
+
+static int lp_symtab_rehash(LpSymTable *tab, size_t new_cap) {
+    size_t *slots = (size_t *)calloc(new_cap, sizeof *slots);
+    if (slots == NULL) {
+        return -1;
+    }
+    size_t mask = new_cap - 1u;
+    for (size_t i = 0u; i < tab->count; i++) {
+        size_t pos = (size_t)(lp_hash_str(tab->items[i].name) &
+                              (uint64_t)mask);
+        while (slots[pos] != 0u) {
+            pos = (pos + 1u) & mask;
+        }
+        slots[pos] = i + 1u;
+    }
+    free(tab->slots);
+    tab->slots = slots;
+    tab->slot_cap = new_cap;
+    return 0;
+}
+
+/* Returns 1 if found/created, 0 if not found (create==0), -1 on OOM. */
+static int lp_symtab_get(LpSymTable *tab, const char *name, int create,
+                         size_t *out_idx) {
+    if (tab->slot_cap == 0u) {
+        if (!create) {
+            return 0;
+        }
+        if (lp_symtab_rehash(tab, 64u) != 0) {
+            return -1;
+        }
+    }
+    if (create && (tab->count + 1u) > (tab->slot_cap / 10u) * 7u) {
+        if (tab->slot_cap > SIZE_MAX / 2u ||
+            lp_symtab_rehash(tab, tab->slot_cap * 2u) != 0) {
+            return -1;
+        }
+    }
+    size_t mask = tab->slot_cap - 1u;
+    size_t pos =
+        (size_t)(lp_hash_str(name) & (uint64_t)mask);
+    while (tab->slots[pos] != 0u) {
+        size_t idx = tab->slots[pos] - 1u;
+        if (strcmp(tab->items[idx].name, name) == 0) {
+            *out_idx = idx;
+            return 1;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    if (!create) {
+        return 0;
+    }
+    if (tab->count == tab->cap) {
+        size_t new_cap = tab->cap == 0u ? 32u : tab->cap * 2u;
+        if (new_cap < tab->cap ||
+            new_cap > SIZE_MAX / sizeof(LpSymInfo)) {
+            return -1;
+        }
+        LpSymInfo *items =
+            (LpSymInfo *)realloc(tab->items, new_cap * sizeof(LpSymInfo));
+        if (items == NULL) {
+            return -1;
+        }
+        tab->items = items;
+        tab->cap = new_cap;
+    }
+    size_t idx = tab->count;
+    tab->count++;
+    memset(&tab->items[idx], 0, sizeof tab->items[idx]);
+    tab->items[idx].name = name;
+    tab->slots[pos] = idx + 1u;
+    *out_idx = idx;
+    return 1;
+}
+
+static const LpSymInfo *lp_symtab_find(const LpSymTable *tab,
+                                       const char *name) {
+    if (tab->slot_cap == 0u) {
+        return NULL;
+    }
+    size_t mask = tab->slot_cap - 1u;
+    size_t pos = (size_t)(lp_hash_str(name) & (uint64_t)mask);
+    while (tab->slots[pos] != 0u) {
+        size_t idx = tab->slots[pos] - 1u;
+        if (strcmp(tab->items[idx].name, name) == 0) {
+            return &tab->items[idx];
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return NULL;
+}
+
+static int lp_collect_symbols(const LangLinkInput *inputs,
+                              const LpObject *views, size_t count,
+                              LpSymTable *tab) {
+    for (size_t oi = 0u; oi < count; oi++) {
+        uint32_t symtab_idx = 0u;
+        uint32_t strtab_idx = 0u;
+        size_t sym_count = 0u;
+        LpShdr symtab_sh;
+        memset(&symtab_sh, 0, sizeof symtab_sh);
+        int have = lp_find_symtab(&views[oi], &symtab_idx, &strtab_idx,
+                                  &sym_count, &symtab_sh);
+        (void)symtab_idx;
+        if (have <= 0) {
+            continue;
+        }
+        LpShdr str_sh;
+        if (lp_shdr_at(&views[oi], strtab_idx, &str_sh) != LANG_LINK_OK) {
+            return -1;
+        }
+        const uint8_t *strdata = views[oi].data + (size_t)str_sh.offset;
+        size_t strlen_ = (size_t)str_sh.size;
+        for (size_t s = 0u; s < sym_count; s++) {
+            const uint8_t *p = views[oi].data + (size_t)symtab_sh.offset +
+                               s * (size_t)LP_ELF_SYM_SIZE;
+            uint32_t name_off = lp_rd32(p);
+            uint8_t info = p[4];
+            uint16_t shndx = lp_rd16(p + 6);
+            uint8_t bind = (uint8_t)(info >> 4);
+            if (bind != (uint8_t)LP_STB_GLOBAL &&
+                bind != (uint8_t)LP_STB_WEAK &&
+                bind != (uint8_t)LP_STB_GNU_UNIQUE) {
+                continue;
+            }
+            const char *name = "";
+            if (name_off != 0u) {
+                if (lp_get_cstr(strdata, strlen_, name_off, &name) !=
+                    LANG_LINK_OK) {
+                    continue;
+                }
+            }
+            if (name[0] == '\0') {
+                continue;
+            }
+            size_t idx = 0u;
+            int got = lp_symtab_get(tab, name, 1, &idx);
+            if (got < 0) {
+                return -1;
+            }
+            LpSymInfo *si = &tab->items[idx];
+            int is_weak = bind == (uint8_t)LP_STB_WEAK;
+            if (shndx == (uint16_t)LP_SHN_UNDEF) {
+                if (!is_weak && !si->strong_undef) {
+                    si->strong_undef = 1;
+                    si->ref_obj = oi;
+                }
+                continue;
+            }
+            int is_def = 0;
+            int in_text = 0;
+            if (shndx == (uint16_t)LP_SHN_COMMON ||
+                shndx == (uint16_t)LP_SHN_ABS) {
+                is_def = 1;
+            } else if (shndx < views[oi].shnum) {
+                LpShdr tsh;
+                const char *tname = "";
+                if (lp_shdr_at(&views[oi], shndx, &tsh) == LANG_LINK_OK &&
+                    lp_section_name(&views[oi], &tsh, &tname) ==
+                        LANG_LINK_OK) {
+                    int group = lp_section_group(tname, tsh.type);
+                    if (group >= 0) {
+                        is_def = 1;
+                        if (group == LP_GRP_TEXT) {
+                            in_text = 1;
+                        }
+                    }
+                }
+            }
+            if (is_def) {
+                si->has_def = 1;
+                if (in_text) {
+                    si->has_text_def = 1;
+                }
+                if (!is_weak) {
+                    if (si->strong_defs == 0u) {
+                        si->def_obj = oi;
+                    } else if (si->strong_defs == 1u) {
+                        si->second_def_obj = oi;
+                    }
+                    si->strong_defs++;
+                } else {
+                    si->weak_defs++;
+                }
+            }
+        }
+    }
+    (void)inputs;
+    return 0;
+}
+
+static const char *lp_obj_label(const LangLinkInput *inputs, size_t idx,
+                                char *buf, size_t cap) {
+    if (inputs != NULL && idx < SIZE_MAX && inputs[idx].name != NULL &&
+        inputs[idx].name[0] != '\0') {
+        return inputs[idx].name;
+    }
+    (void)snprintf(buf, cap, "<input #%zu>", idx);
+    return buf;
+}
+
+static const char *lp_obj_name(const LangLinkInput *inputs, size_t idx) {
+    if (inputs == NULL || idx == SIZE_MAX) {
+        return NULL;
+    }
+    return inputs[idx].name;
+}
+
+static void lp_diag_duplicates(const LangLinkOptions *opts,
+                               const LangLinkInput *inputs,
+                               const LpSymTable *tab, int *emitted) {
+    size_t total = 0u;
+    size_t shown = 0u;
+    for (size_t i = 0u; i < tab->count; i++) {
+        const LpSymInfo *si = &tab->items[i];
+        if (si->strong_defs <= 1u) {
+            continue;
+        }
+        total++;
+        if (shown >= LP_MAX_DIAG_PER_KIND) {
+            continue;
+        }
+        char first_buf[64];
+        char second_buf[64];
+        const char *first =
+            lp_obj_label(inputs, si->def_obj, first_buf, sizeof first_buf);
+        const char *second = lp_obj_label(inputs, si->second_def_obj,
+                                          second_buf, sizeof second_buf);
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_DUPLICATE,
+                     si->second_def_obj,
+                     lp_obj_name(inputs, si->second_def_obj),
+                     "duplicate strong definition of '%s' (in %s and %s)",
+                     si->name, first, second);
+        shown++;
+    }
+    if (total > shown) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_DUPLICATE,
+                     SIZE_MAX, NULL,
+                     "%zu additional duplicate symbol definition(s) not shown",
+                     total - shown);
+    }
+    if (total > 0u) {
+        *emitted = 1;
+    }
+}
+
+static void lp_diag_entry(const LangLinkOptions *opts, const LpSymTable *tab,
+                          int *emitted) {
+    if (opts->output_kind != LANG_LINK_OUTPUT_EXECUTABLE) {
+        return;
+    }
+    const char *entry_name = NULL;
+    if (opts->entry_mode == LANG_LINK_ENTRY_AUTO) {
+        const LpSymInfo *start = lp_symtab_find(tab, "_start");
+        if (start != NULL && start->has_def) {
+            entry_name = "_start";
+        } else {
+            const LpSymInfo *main_sym = lp_symtab_find(tab, "main");
+            if (main_sym != NULL && main_sym->has_def) {
+                entry_name = "main";
+            }
+        }
+        if (entry_name == NULL) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNDEFINED,
+                         SIZE_MAX, NULL,
+                         "no entry point: expected '_start' or 'main' in "
+                         ".text");
+            *emitted = 1;
+            return;
+        }
+    } else if (opts->entry_mode == LANG_LINK_ENTRY_SYMBOL) {
+        entry_name =
+            opts->entry_symbol != NULL ? opts->entry_symbol : "_start";
+    } else {
+        entry_name =
+            opts->entry_symbol != NULL ? opts->entry_symbol : "main";
+    }
+    const LpSymInfo *entry = lp_symtab_find(tab, entry_name);
+    if (entry == NULL || !entry->has_def) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNDEFINED,
+                     SIZE_MAX, NULL, "entry symbol '%s' is not defined",
+                     entry_name);
+        *emitted = 1;
+    } else if (!entry->has_text_def) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNDEFINED,
+                     SIZE_MAX, NULL,
+                     "entry symbol '%s' is not defined in .text", entry_name);
+        *emitted = 1;
+    }
+}
+
+static void lp_diag_unresolved(const LangLinkOptions *opts,
+                               const LangLinkInput *inputs,
+                               const LpSymTable *tab, int *emitted) {
+    size_t total = 0u;
+    size_t shown = 0u;
+    for (size_t i = 0u; i < tab->count; i++) {
+        const LpSymInfo *si = &tab->items[i];
+        if (!si->strong_undef || si->has_def) {
+            continue;
+        }
+        total++;
+        if (shown >= LP_MAX_DIAG_PER_KIND) {
+            continue;
+        }
+        char ref_buf[64];
+        const char *ref =
+            lp_obj_label(inputs, si->ref_obj, ref_buf, sizeof ref_buf);
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNDEFINED,
+                     si->ref_obj, lp_obj_name(inputs, si->ref_obj),
+                     "undefined symbol '%s' referenced by %s", si->name, ref);
+        shown++;
+    }
+    if (total > shown) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNDEFINED,
+                     SIZE_MAX, NULL,
+                     "%zu additional undefined symbol(s) not shown",
+                     total - shown);
+    }
+    if (total > 0u) {
+        *emitted = 1;
+    }
+}
+
+static void lp_diag_unsupported_relocs(const LangLinkOptions *opts,
+                                       const LpObject *views, size_t count,
+                                       int *emitted) {
+    if (opts->output_kind != LANG_LINK_OUTPUT_EXECUTABLE) {
+        return;
+    }
+    size_t total = 0u;
+    size_t shown = 0u;
+    for (size_t oi = 0u; oi < count; oi++) {
+        const LpObject *obj = &views[oi];
+        for (uint32_t i = 1u; i < obj->shnum; i++) {
+            LpShdr sh;
+            if (lp_shdr_at(obj, i, &sh) != LANG_LINK_OK ||
+                sh.type != (uint32_t)LP_SHT_RELA) {
+                continue;
+            }
+            if (sh.offset > (uint64_t)obj->size ||
+                sh.size > (uint64_t)obj->size - sh.offset ||
+                sh.info == 0u || sh.info >= obj->shnum) {
+                continue;
+            }
+            LpShdr target_sh;
+            const char *target_name = "";
+            if (lp_shdr_at(obj, sh.info, &target_sh) != LANG_LINK_OK ||
+                lp_section_name(obj, &target_sh, &target_name) !=
+                    LANG_LINK_OK) {
+                continue;
+            }
+            int group = lp_section_group(target_name, target_sh.type);
+            if (group < 0 || group == LP_GRP_BSS) {
+                continue;
+            }
+            const char *sec_name = "";
+            if (lp_section_name(obj, &sh, &sec_name) != LANG_LINK_OK) {
+                continue;
+            }
+            size_t entries =
+                (size_t)(sh.size / (uint64_t)LP_ELF_RELA_SIZE);
+            for (size_t r = 0u; r < entries; r++) {
+                const uint8_t *p = obj->data + (size_t)sh.offset +
+                                   r * (size_t)LP_ELF_RELA_SIZE;
+                uint64_t r_offset = lp_rd64(p);
+                uint64_t r_info = lp_rd64(p + 8);
+                uint32_t type = (uint32_t)(r_info & 0xffffffffu);
+                if (type == (uint32_t)LP_R_X86_64_NONE ||
+                    lp_reloc_width(type) != 0u) {
+                    continue;
+                }
+                total++;
+                if (shown >= LP_MAX_DIAG_PER_KIND) {
+                    continue;
+                }
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_UNSUPPORTED, oi, obj->name,
+                             "unsupported relocation type %u in section '%s' "
+                             "at offset 0x%llx",
+                             type, sec_name, (unsigned long long)r_offset);
+                shown++;
+            }
+        }
+    }
+    if (total > shown) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNSUPPORTED,
+                     SIZE_MAX, NULL,
+                     "%zu additional unsupported relocation(s) not shown",
+                     total - shown);
+    }
+    if (total > 0u) {
+        *emitted = 1;
+    }
+}
+
+static void lp_diagnose_failure(int code, const LangLinkOptions *opts,
+                                const LangLinkInput *inputs,
+                                const LpObject *views, size_t count) {
+    int emitted = 0;
+    if (code == LANG_LINK_ERR_DUPLICATE || code == LANG_LINK_ERR_UNDEFINED) {
+        LpSymTable tab;
+        memset(&tab, 0, sizeof tab);
+        if (lp_collect_symbols(inputs, views, count, &tab) == 0) {
+            if (code == LANG_LINK_ERR_DUPLICATE) {
+                lp_diag_duplicates(opts, inputs, &tab, &emitted);
+            } else {
+                lp_diag_entry(opts, &tab, &emitted);
+                lp_diag_unresolved(opts, inputs, &tab, &emitted);
+            }
+        }
+        lp_symtab_free(&tab);
+    } else if (code == LANG_LINK_ERR_UNSUPPORTED) {
+        lp_diag_unsupported_relocs(opts, views, count, &emitted);
+    }
+    if (!emitted) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, code, SIZE_MAX, NULL, "%s",
+                     lang_link_error_message(code));
+    }
+}
+
+/* ---------------------------------------------------------------------- */
+/* Linking                                                                 */
+/* ---------------------------------------------------------------------- */
+
+int lang_link_objects(const LangLinkInput *objects, size_t object_count,
+                      const LangLinkOptions *options, uint8_t **out_buf,
+                      size_t *out_len) {
+    if (out_buf != NULL) {
+        *out_buf = NULL;
+    }
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    LangLinkOptions defaults;
+    lang_link_options_init(&defaults);
+    const LangLinkOptions *opts = options != NULL ? options : &defaults;
+    if (out_buf == NULL || out_len == NULL) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL, "output buffer pointers must not be null");
+        return LANG_LINK_ERR_INVALID;
+    }
+    int rc = lp_validate_options(opts);
+    if (rc != LANG_LINK_OK) {
+        return rc;
+    }
+    if (objects == NULL || object_count == 0u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL, "no input objects");
+        return LANG_LINK_ERR_INVALID;
+    }
+    if (!lp_linker_available()) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNAVAILABLE,
+                     SIZE_MAX, NULL, "%s",
+                     lang_link_error_message(LANG_LINK_ERR_UNAVAILABLE));
+        return LANG_LINK_ERR_UNAVAILABLE;
+    }
+    LpObject *views = (LpObject *)calloc(object_count, sizeof *views);
+    if (views == NULL) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_NOMEM,
+                     SIZE_MAX, NULL, "%s",
+                     lang_link_error_message(LANG_LINK_ERR_NOMEM));
+        return LANG_LINK_ERR_NOMEM;
+    }
+    for (size_t i = 0u; i < object_count; i++) {
+        rc = lp_preflight_parse(&objects[i], i, opts, &views[i]);
+        if (rc != LANG_LINK_OK) {
+            free(views);
+            return rc;
+        }
+    }
+    for (size_t i = 0u; i < object_count; i++) {
+        rc = lp_preflight_relocations(&views[i], opts);
+        if (rc != LANG_LINK_OK) {
+            free(views);
+            return rc;
+        }
+    }
+
+    ElfLinkObject *elf_objects =
+        (ElfLinkObject *)calloc(object_count, sizeof *elf_objects);
+    if (elf_objects == NULL) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_NOMEM,
+                     SIZE_MAX, NULL, "%s",
+                     lang_link_error_message(LANG_LINK_ERR_NOMEM));
+        free(views);
+        return LANG_LINK_ERR_NOMEM;
+    }
+    for (size_t i = 0u; i < object_count; i++) {
+        elf_objects[i].data = objects[i].data;
+        elf_objects[i].size = objects[i].size;
+        elf_objects[i].name = objects[i].name;
+    }
+
+    ElfExecLineEntry *elf_lines = NULL;
+    if (opts->line_count > 0u) {
+        if (opts->line_count > SIZE_MAX / sizeof *elf_lines) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_TOO_LARGE, SIZE_MAX, NULL,
+                         "line table is too large");
+            free(elf_objects);
+            free(views);
+            return LANG_LINK_ERR_TOO_LARGE;
+        }
+        elf_lines = (ElfExecLineEntry *)calloc(opts->line_count,
+                                               sizeof *elf_lines);
+        if (elf_lines == NULL) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_NOMEM,
+                         SIZE_MAX, NULL, "%s",
+                         lang_link_error_message(LANG_LINK_ERR_NOMEM));
+            free(elf_objects);
+            free(views);
+            return LANG_LINK_ERR_NOMEM;
+        }
+        for (size_t i = 0u; i < opts->line_count; i++) {
+            elf_lines[i].offset = opts->lines[i].offset;
+            elf_lines[i].line = opts->lines[i].line;
+            elf_lines[i].column = opts->lines[i].column;
+        }
+    }
+
+    ElfLinkOptions eopts;
+    memset(&eopts, 0, sizeof eopts);
+    eopts.base_vaddr = opts->base_vaddr;
+    eopts.output_kind = opts->output_kind == LANG_LINK_OUTPUT_RELOCATABLE
+                            ? ELF_LINK_OUTPUT_RELOCATABLE
+                            : ELF_LINK_OUTPUT_EXECUTABLE;
+    switch (opts->entry_mode) {
+    case LANG_LINK_ENTRY_SYMBOL:
+        eopts.entry_mode = ELF_LINK_ENTRY_SYMBOL;
+        break;
+    case LANG_LINK_ENTRY_STARTUP_MAIN:
+        eopts.entry_mode = ELF_LINK_ENTRY_STARTUP_MAIN;
+        break;
+    default:
+        eopts.entry_mode = ELF_LINK_ENTRY_AUTO;
+        break;
+    }
+    eopts.entry_symbol = opts->entry_symbol;
+    eopts.options = opts->options;
+    eopts.link_flags = opts->link_flags;
+    eopts.lines = elf_lines;
+    eopts.line_count = opts->line_count;
+    eopts.debug_file = opts->debug_file;
+
+    int erc = elf_link(elf_objects, object_count, &eopts, out_buf, out_len);
+    rc = lp_map_elf_error(erc);
+    if (rc != LANG_LINK_OK) {
+        *out_buf = NULL;
+        *out_len = 0u;
+        lp_diagnose_failure(rc, opts, objects, views, object_count);
+    }
+    free(elf_lines);
+    free(elf_objects);
+    free(views);
+    return rc;
+}
+
+/* ---------------------------------------------------------------------- */
+/* File input/output                                                       */
+/* ---------------------------------------------------------------------- */
+
+static int lp_read_file(const char *path, uint8_t **out_buf, size_t *out_len) {
+    *out_buf = NULL;
+    *out_len = 0u;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int saved = errno;
+        (void)close(fd);
+        errno = saved;
+        return -1;
+    }
+    if (st.st_size < (off_t)0 ||
+        (unsigned long long)st.st_size >
+            (unsigned long long)LP_MAX_INPUT_SIZE) {
+        (void)close(fd);
+        errno = EFBIG;
+        return -2;
+    }
+    size_t len = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(len == 0u ? 1u : len);
+    if (buf == NULL) {
+        (void)close(fd);
+        errno = ENOMEM;
+        return -1;
+    }
+    size_t off = 0u;
+    while (off < len) {
+        size_t want = len - off;
+        if (want > 0x40000000u) {
+            want = 0x40000000u;
+        }
+        ssize_t n = read(fd, buf + off, want);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int saved = errno;
+            free(buf);
+            (void)close(fd);
+            errno = saved;
+            return -1;
+        }
+        if (n == 0) {
+            free(buf);
+            (void)close(fd);
+            errno = EIO;
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    if (close(fd) != 0) {
+        int saved = errno;
+        free(buf);
+        errno = saved;
+        return -1;
+    }
+    *out_buf = buf;
+    *out_len = len;
+    return 0;
+}
+
+int lang_link_object_files(const char *const *paths, size_t path_count,
+                           const LangLinkOptions *options, uint8_t **out_buf,
+                           size_t *out_len) {
+    if (out_buf != NULL) {
+        *out_buf = NULL;
+    }
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    LangLinkOptions defaults;
+    lang_link_options_init(&defaults);
+    const LangLinkOptions *opts = options != NULL ? options : &defaults;
+    if (out_buf == NULL || out_len == NULL) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL, "output buffer pointers must not be null");
+        return LANG_LINK_ERR_INVALID;
+    }
+    int rc = lp_validate_options(opts);
+    if (rc != LANG_LINK_OK) {
+        return rc;
+    }
+    if (paths == NULL || path_count == 0u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL, "no input object files");
+        return LANG_LINK_ERR_INVALID;
+    }
+    LangLinkInput *inputs =
+        (LangLinkInput *)calloc(path_count, sizeof *inputs);
+    uint8_t **bufs = (uint8_t **)calloc(path_count, sizeof *bufs);
+    if (inputs == NULL || bufs == NULL) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_NOMEM,
+                     SIZE_MAX, NULL, "%s",
+                     lang_link_error_message(LANG_LINK_ERR_NOMEM));
+        free(inputs);
+        free(bufs);
+        return LANG_LINK_ERR_NOMEM;
+    }
+    rc = LANG_LINK_OK;
+    for (size_t i = 0u; i < path_count; i++) {
+        if (paths[i] == NULL || paths[i][0] == '\0') {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID, i,
+                         paths[i], "input object path is empty");
+            rc = LANG_LINK_ERR_INVALID;
+            break;
+        }
+        uint8_t *buf = NULL;
+        size_t len = 0u;
+        int rr = lp_read_file(paths[i], &buf, &len);
+        if (rr != 0) {
+            int saved = errno;
+            int code = rr == -2 ? LANG_LINK_ERR_TOO_LARGE : LANG_LINK_ERR_IO;
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, code, i, paths[i],
+                         "cannot read input object: %s",
+                         strerror(saved));
+            rc = code;
+            break;
+        }
+        bufs[i] = buf;
+        inputs[i].data = buf;
+        inputs[i].size = len;
+        inputs[i].name = paths[i];
+    }
+    if (rc == LANG_LINK_OK) {
+        rc = lang_link_objects(inputs, path_count, opts, out_buf, out_len);
+    }
+    for (size_t i = 0u; i < path_count; i++) {
+        free(bufs[i]);
+    }
+    free(bufs);
+    free(inputs);
+    return rc;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Atomic output                                                           */
+/* ---------------------------------------------------------------------- */
+
+int lang_link_write_file_atomic(const char *path, const uint8_t *data,
+                                size_t size, unsigned mode) {
+    if (path == NULL || path[0] == '\0' ||
+        (size > 0u && data == NULL)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (mode == 0u) {
+        mode = 0644u;
+    }
+    const char *slash = strrchr(path, '/');
+    const char *dir = ".";
+    size_t dir_len = 1u;
+    if (slash != NULL) {
+        if (slash == path) {
+            dir = "/";
+            dir_len = 1u;
+        } else {
+            dir = path;
+            dir_len = (size_t)(slash - path);
+        }
+    }
+    static const char suffix[] = ".lang-link-XXXXXX";
+    size_t suffix_len = sizeof suffix - 1u;
+    int need_slash = !(dir_len > 0u && dir[dir_len - 1u] == '/');
+    if (dir_len > SIZE_MAX - suffix_len - 2u) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    size_t total = dir_len + (size_t)need_slash + suffix_len + 1u;
+    char *tmpl = (char *)malloc(total);
+    if (tmpl == NULL) {
+        errno = ENOMEM;
+        return -1;
+    }
+    memcpy(tmpl, dir, dir_len);
+    size_t pos = dir_len;
+    if (need_slash) {
+        tmpl[pos++] = '/';
+    }
+    memcpy(tmpl + pos, suffix, suffix_len);
+    pos += suffix_len;
+    tmpl[pos] = '\0';
+
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        int saved = errno;
+        free(tmpl);
+        errno = saved;
+        return -1;
+    }
+    int failed = 0;
+    int saved_errno = 0;
+    size_t off = 0u;
+    while (off < size) {
+        size_t want = size - off;
+        if (want > 0x40000000u) {
+            want = 0x40000000u;
+        }
+        ssize_t n = write(fd, data + off, want);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            saved_errno = errno;
+            failed = 1;
+            break;
+        }
+        if (n == 0) {
+            saved_errno = EIO;
+            failed = 1;
+            break;
+        }
+        off += (size_t)n;
+    }
+    if (!failed && fchmod(fd, (mode_t)mode) != 0) {
+        saved_errno = errno;
+        failed = 1;
+    }
+    if (!failed && fsync(fd) != 0) {
+        if (errno != EINVAL && errno != EROFS) {
+            saved_errno = errno;
+            failed = 1;
+        }
+    }
+    if (close(fd) != 0 && !failed) {
+        saved_errno = errno;
+        failed = 1;
+    }
+    if (!failed && rename(tmpl, path) != 0) {
+        saved_errno = errno;
+        failed = 1;
+    }
+    if (failed) {
+        (void)unlink(tmpl);
+        free(tmpl);
+        errno = saved_errno != 0 ? saved_errno : EIO;
+        return -1;
+    }
+    free(tmpl);
+    return 0;
+}
+
+int lang_link_files(const char *const *paths, size_t path_count,
+                    const LangLinkOptions *options,
+                    const char *output_path) {
+    LangLinkOptions defaults;
+    lang_link_options_init(&defaults);
+    const LangLinkOptions *opts = options != NULL ? options : &defaults;
+    if (output_path == NULL || output_path[0] == '\0') {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL, "missing output path");
+        return LANG_LINK_ERR_INVALID;
+    }
+    int rc = lp_validate_options(opts);
+    if (rc != LANG_LINK_OK) {
+        return rc;
+    }
+    if (paths == NULL || path_count == 0u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL, "no input object files");
+        return LANG_LINK_ERR_INVALID;
+    }
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    rc = lang_link_object_files(paths, path_count, opts, &buf, &len);
+    if (rc != LANG_LINK_OK) {
+        return rc;
+    }
+    unsigned mode = opts->file_mode != 0u
+                        ? opts->file_mode
+                        : lang_link_default_file_mode(opts->output_kind);
+    if (lang_link_write_file_atomic(output_path, buf, len, mode) != 0) {
+        int saved = errno;
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_IO, SIZE_MAX,
+                     NULL, "cannot install output '%s': %s", output_path,
+                     strerror(saved));
+        lang_link_free(buf);
+        return LANG_LINK_ERR_IO;
+    }
+    lang_link_free(buf);
+    return LANG_LINK_OK;
+}
+
+void lang_link_free(uint8_t *buf) {
+    if (buf == NULL) {
+        return;
+    }
+#if defined(LANG_LINK_WEAK_LINKER)
+    if (elf_exec_free != NULL) {
+        elf_exec_free(buf);
+        return;
+    }
+#endif
+    free(buf);
+}

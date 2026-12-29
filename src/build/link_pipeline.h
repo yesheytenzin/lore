@@ -1,0 +1,179 @@
+/*
+ * link_pipeline.h — CLI-ready linker pipeline around the built-in static
+ * ELF64 x86-64 linker in src/backend/elf_exec.{h,c}.
+ *
+ * The pipeline links one or more ET_REL ELF64 x86-64 objects (including
+ * objects emitted by the direct x86-64 backend) into a deterministic
+ * executable, or optionally into a merged relocatable object.  It validates
+ * inputs, emits structured diagnostics, and installs file outputs atomically
+ * (temporary file in the destination directory, fsync, rename).
+ *
+ * All link entry points return 0 (LANG_LINK_OK) on success and a negative
+ * LangLinkError on failure.  Output buffers are owned by the caller and
+ * released with lang_link_free().
+ */
+#ifndef LANG_BUILD_LINK_PIPELINE_H
+#define LANG_BUILD_LINK_PIPELINE_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Status codes.  The first nine values intentionally match ElfExecError in
+ * src/backend/elf_exec.h; IO and unavailable-linker errors extend them. */
+typedef enum {
+    LANG_LINK_OK = 0,
+    LANG_LINK_ERR_INVALID = -1,     /* malformed arguments/options */
+    LANG_LINK_ERR_NOMEM = -2,       /* allocation failure */
+    LANG_LINK_ERR_TOO_LARGE = -3,   /* image or object exceeds limits */
+    LANG_LINK_ERR_BAD_ELF = -4,     /* malformed input ELF object */
+    LANG_LINK_ERR_UNSUPPORTED = -5, /* unsupported ELF/reloc construct */
+    LANG_LINK_ERR_UNDEFINED = -6,   /* unresolved strong symbol/entry */
+    LANG_LINK_ERR_DUPLICATE = -7,   /* duplicate strong definition */
+    LANG_LINK_ERR_RELOC = -8,       /* relocation overflow/invalid target */
+    LANG_LINK_ERR_RANGE = -9,       /* symbol/section/line out of range */
+    LANG_LINK_ERR_IO = -10,         /* file read/write failure */
+    LANG_LINK_ERR_UNAVAILABLE = -11 /* built-in linker not linked in */
+} LangLinkError;
+
+/* One in-memory input ELF64 x86-64 relocatable object.  `data` is borrowed
+ * for the duration of the link call; `name` is an optional diagnostic
+ * label (paths are recommended when linking files). */
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+    const char *name;
+} LangLinkInput;
+
+typedef enum {
+    LANG_LINK_OUTPUT_EXECUTABLE = 0,
+    LANG_LINK_OUTPUT_RELOCATABLE = 1
+} LangLinkOutputKind;
+
+typedef enum {
+    /* `_start` if defined, otherwise synthesize startup calling `main`. */
+    LANG_LINK_ENTRY_AUTO = 0,
+    /* Use entry_symbol (default "_start") directly, no startup code. */
+    LANG_LINK_ENTRY_SYMBOL = 1,
+    /* Synthesize startup calling entry_symbol (default "main"). */
+    LANG_LINK_ENTRY_STARTUP_MAIN = 2
+} LangLinkEntryMode;
+
+/* Executable output options (mapped to ELF_EXEC_OPT_*). */
+enum {
+    LANG_LINK_OPT_SECTION_TABLE = 1u << 0,
+    LANG_LINK_OPT_SYMBOL_TABLE = 1u << 1,
+    LANG_LINK_OPT_DEBUG_LINE = 1u << 2
+};
+
+/* Linker behavior flags (mapped to ELF_LINK_FLAG_*). */
+enum {
+    /* Route eligible R_X86_64_PLT32 calls through generated PLT stubs. */
+    LANG_LINK_FLAG_FORCE_PLT = 1u << 0
+};
+
+/* Optional deterministic debug-line row.  `offset` is a byte offset into
+ * the linked user .text (excluding any generated startup bytes). */
+typedef struct {
+    uint32_t offset;
+    uint32_t line;
+    uint32_t column;
+} LangLinkLineEntry;
+
+typedef enum {
+    LANG_LINK_DIAG_NOTE = 0,
+    LANG_LINK_DIAG_WARNING = 1,
+    LANG_LINK_DIAG_ERROR = 2
+} LangLinkSeverity;
+
+/* A diagnostic delivered to the callback.  `message` and `object_name` are
+ * only valid during the callback invocation.  `object_index` is SIZE_MAX
+ * when the diagnostic is not tied to one input object. */
+typedef struct {
+    int severity; /* LangLinkSeverity */
+    int code;     /* LangLinkError, or LANG_LINK_OK for notes */
+    size_t object_index;
+    const char *object_name;
+    const char *message;
+} LangLinkDiagnostic;
+
+typedef void (*LangLinkDiagnosticFn)(void *user_data,
+                                     const LangLinkDiagnostic *diag);
+
+typedef struct {
+    /* 0 selects the built-in default base address.  Otherwise must be
+     * page-aligned (4096). */
+    uint64_t base_vaddr;
+    int output_kind; /* LangLinkOutputKind */
+    int entry_mode;  /* LangLinkEntryMode; ignored for relocatable output */
+    const char *entry_symbol; /* NULL picks the entry mode's default */
+    unsigned options;    /* LANG_LINK_OPT_* */
+    unsigned link_flags; /* LANG_LINK_FLAG_* */
+    const LangLinkLineEntry *lines;
+    size_t line_count;
+    const char *debug_file; /* source name for .debug_line */
+    /* Output file mode for lang_link_files(); 0 picks 0755 for executables
+     * and 0644 for relocatable objects. */
+    unsigned file_mode;
+    /* If on_diagnostic is NULL, diagnostics are rendered to stderr. */
+    LangLinkDiagnosticFn on_diagnostic;
+    void *diag_user_data;
+} LangLinkOptions;
+
+/* Zero-initialize `options` to the default configuration (executable,
+ * entry AUTO, default base).  Passing NULL options to any link function is
+ * equivalent to passing a default-initialized structure. */
+void lang_link_options_init(LangLinkOptions *options);
+
+/* Stable error-code names ("ok", "invalid", ..., "unavailable") and
+ * one-line human descriptions. */
+const char *lang_link_error_name(int code);
+const char *lang_link_error_message(int code);
+
+/* Render one diagnostic as human-readable text or as a single JSON object
+ * line (schema_version 1).  `out` must be non-NULL. */
+void lang_link_render_diagnostic(FILE *out, const LangLinkDiagnostic *diag,
+                                 int json);
+
+/* Link in-memory objects to a malloc'd executable or merged relocatable
+ * object.  On failure *out_buf is NULL and *out_len is 0. */
+int lang_link_objects(const LangLinkInput *objects, size_t object_count,
+                      const LangLinkOptions *options, uint8_t **out_buf,
+                      size_t *out_len);
+
+/* Read object files from `paths`, then link them as with
+ * lang_link_objects().  File read failures return LANG_LINK_ERR_IO (or
+ * LANG_LINK_ERR_TOO_LARGE for oversized inputs). */
+int lang_link_object_files(const char *const *paths, size_t path_count,
+                           const LangLinkOptions *options, uint8_t **out_buf,
+                           size_t *out_len);
+
+/* Full file-to-file pipeline: read input objects, link, and atomically
+ * install the output at `output_path`.  If linking fails, `output_path` is
+ * left untouched. */
+int lang_link_files(const char *const *paths, size_t path_count,
+                    const LangLinkOptions *options, const char *output_path);
+
+/* Atomically write `size` bytes to `path` with Unix mode `mode` (0 picks
+ * 0644): creates a temporary file in the destination directory, writes and
+ * fsyncs it, then renames it into place.  Returns 0 on success, -1 with
+ * errno set on failure; the destination is untouched on failure and any
+ * temporary file is removed. */
+int lang_link_write_file_atomic(const char *path, const uint8_t *data,
+                                size_t size, unsigned mode);
+
+/* Default file mode for an output kind: 0755 executable, 0644 relocatable. */
+unsigned lang_link_default_file_mode(int output_kind);
+
+/* Release a buffer returned by lang_link_objects()/_object_files(). */
+void lang_link_free(uint8_t *buf);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LANG_BUILD_LINK_PIPELINE_H */
