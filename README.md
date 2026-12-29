@@ -145,7 +145,7 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] incremental multi-file driver: package/module graph, store cache, interface invalidation
 - [x] ownership/origin/linearity checker: E0301–E0306, `lang own`
 - [x] VM interpreter (`lang run`): traps R0001–R0003, exit 101
-- [x] IR + verifier + C backend + native build pipeline (`lang build`, `--emit=ir|c`)
+- [x] IR + verifier + direct x86-64 backend + LLVM backend (`lang build`, `--backend=direct|llvm`, `--emit=ir|asm|obj|elf`)
 - [x] contract/refinement verifier (`lang verify`): obligations + interval/linear analysis + waivers
 - [x] tools: fmt, lint (W0101 + suppression), fix (`unused-value`, `format`, `all`)
 - [x] package manager: manifest, lock, vendor, fetch, audit (`E0345`)
@@ -153,7 +153,7 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] conformance runner + fixtures (11 pass; E0000 internal covered by `tests/unit/test_ir.c`)
 - [x] freestanding ELF64 x86-64 emitter: 166-byte hello, no libc, deterministic
 - [x] native parser/sema support for `linear`/`copy`; ownership wired into `lang check` by default
-- [x] IR optimizer (`-O1+`: const folding/prop/DCE/jump cleanup, verified), structs/enums/match/strings in IR+C backend
+- [x] IR optimizer (`-O1+`: const folding/prop/DCE/jump cleanup, verified), structs/enums/match/strings in IR + direct/LLVM backends
 - [x] in-language stdlib (`stdlib/`: prelude, core, math, text, collections, io, testing) imported as namespaced modules (`import std::math; math::gcd_i32(...)`) and tested on VM + native build
 - [x] module linking in VM + build: recursive `std::*` and relative imports, cycle/missing diagnostics, reachable-function lowering
 - [x] 35 reserved keywords; primitive type names (`i32`, `str`, ...) are prelude type identifiers; `as` casts and `unchecked "reason" { ... }` blocks run on VM + native build

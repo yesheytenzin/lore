@@ -2,7 +2,8 @@
 
 #include "build.h"
 
-#include "../codegen/emit_c.h"
+#include "../codegen/emit_llvm.h"
+#include "../backend/direct_x64.h"
 #include "../frontend/frontend.h"
 #include "../frontend/loader.h"
 #include "../ir/ir.h"
@@ -206,11 +207,11 @@ static int make_temp_path(const char *dir, const char *prefix, char **out) {
   return 0;
 }
 
-static int write_ir_c_to_file(const LangIrModule *irm, const char *path,
-                              int json) {
+static int write_ir_llvm_to_file(const LangIrModule *irm,
+                                 char *path, int opt_level, int json) {
   int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (fd < 0) {
-    fprintf(stderr, "lang: error: cannot create temp file '%s': %s\n", path,
+    fprintf(stderr, "lang: error: cannot create temp LLVM file: %s\n",
             strerror(errno));
     return 2;
   }
@@ -223,13 +224,13 @@ static int write_ir_c_to_file(const LangIrModule *irm, const char *path,
   }
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
-  int erc = lang_emit_c(irm, f, &issues);
+  int erc = lang_emit_llvm(irm, f, opt_level, &issues);
   if (erc != 0) {
     print_issues(&issues, path, json);
   }
   lang_ir_issues_free(&issues);
   if (fclose(f) != 0 && erc == 0) {
-    fprintf(stderr, "lang: error: failed writing temp C file: %s\n",
+    fprintf(stderr, "lang: error: failed writing temp LLVM file: %s\n",
             strerror(errno));
     erc = 1;
   }
@@ -290,68 +291,6 @@ static const char *temp_dir(void) {
 
 /* Run cc on `c_path`, writing the executable to `out_tmp`. Returns 0 on
  * success, 1 on compiler failure or exec error. */
-static int run_cc(char *c_path, char *out_tmp, int opt_level) {
-  char *cc = getenv("CC");
-  if (cc == NULL || cc[0] == '\0') {
-    cc = "cc";
-  }
-  if (cc == NULL || cc[0] == '\0') {
-    cc = "cc";
-  }
-  char opt[16];
-  snprintf(opt, sizeof(opt), "-O%d", opt_level);
-  char *argv[14];
-  int n = 0;
-  argv[n++] = cc;
-  argv[n++] = "-x";
-  argv[n++] = "c";
-  argv[n++] = "-std=c11";
-  argv[n++] = opt;
-  argv[n++] = "-Wall";
-  argv[n++] = "-Wextra";
-  argv[n++] = "-Werror";
-  argv[n++] = "-o";
-  argv[n++] = out_tmp;
-  argv[n++] = c_path;
-  argv[n++] = "-lm";
-  argv[n] = NULL;
-  pid_t pid = fork();
-  if (pid < 0) {
-    fprintf(stderr, "lang: error: fork failed: %s\n", strerror(errno));
-    return 1;
-  }
-  if (pid == 0) {
-    (void)setenv("LC_ALL", "C", 1);
-    execvp(cc, argv);
-    _exit(127);
-  }
-  int status = 0;
-  for (;;) {
-    pid_t w = waitpid(pid, &status, 0);
-    if (w < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      fprintf(stderr, "lang: error: waitpid failed: %s\n",
-              strerror(errno));
-      return 1;
-    }
-    break;
-  }
-  if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-    return 0;
-  }
-  if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
-    fprintf(stderr, "lang: error: C compiler '%s' could not be executed\n",
-            cc);
-  } else {
-    fprintf(stderr,
-            "lang: error: C compiler '%s' failed to compile generated code\n",
-            cc);
-  }
-  return 1;
-}
-
 /* ---------------------------------------------------------------------- */
 /* Public API                                                             */
 /* ---------------------------------------------------------------------- */
@@ -379,7 +318,7 @@ int lang_emit_ir_file(const char *path, int json) {
   return lang_emit_ir_file_opt(path, 1, json);
 }
 
-int lang_emit_c_file_opt(const char *path, int opt_level, int json) {
+int lang_emit_llvm_file_opt(const char *path, int opt_level, int json) {
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
     return 2;
@@ -391,7 +330,7 @@ int lang_emit_c_file_opt(const char *path, int opt_level, int json) {
   }
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
-  int erc = lang_emit_c(irm, stdout, &issues);
+  int erc = lang_emit_llvm(irm, stdout, opt_level, &issues);
   if (erc != 0) {
     print_issues(&issues, path, json);
   }
@@ -400,12 +339,63 @@ int lang_emit_c_file_opt(const char *path, int opt_level, int json) {
   return erc != 0 ? 1 : 0;
 }
 
-int lang_emit_c_file(const char *path, int json) {
-  return lang_emit_c_file_opt(path, 1, json);
+static int run_clang_llvm(char *ll_path, char *out_tmp, int opt_level) {
+  char *clang = getenv("CLANG");
+  if (clang == NULL || clang[0] == '\0') {
+    clang = "clang";
+  }
+  char opt[16];
+  snprintf(opt, sizeof(opt), "-O%d", opt_level);
+  char *argv[12];
+  int n = 0;
+  argv[n++] = clang;
+  argv[n++] = "-x";
+  argv[n++] = "ir";
+  argv[n++] = opt;
+  argv[n++] = "-Wno-override-module";
+  argv[n++] = "-o";
+  argv[n++] = out_tmp;
+  argv[n++] = ll_path;
+  argv[n] = NULL;
+  pid_t pid = fork();
+  if (pid < 0) {
+    fprintf(stderr, "lang: error: fork failed: %s\n", strerror(errno));
+    return 1;
+  }
+  if (pid == 0) {
+    (void)setenv("LC_ALL", "C", 1);
+    execvp(clang, argv);
+    _exit(127);
+  }
+  int status = 0;
+  for (;;) {
+    pid_t w = waitpid(pid, &status, 0);
+    if (w < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      fprintf(stderr, "lang: error: waitpid failed: %s\n",
+              strerror(errno));
+      return 1;
+    }
+    break;
+  }
+  if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+    return 0;
+  }
+  if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+    fprintf(stderr, "lang: error: LLVM toolchain '%s' could not be executed\n",
+            clang);
+  } else {
+    fprintf(stderr,
+            "lang: error: LLVM toolchain '%s' failed to compile generated IR\n",
+            clang);
+  }
+  return 1;
 }
 
-int lang_build_file(const char *path, const char *out_path, int opt_level,
-                    int json) {
+int lang_build_llvm_file(const char *path, const char *out_path, int opt_level,
+                         int json) {
   if (path == NULL || out_path == NULL) {
     fprintf(stderr, "lang: error: missing input or output path\n");
     return 2;
@@ -419,18 +409,18 @@ int lang_build_file(const char *path, const char *out_path, int opt_level,
   if (rc != 0) {
     return rc;
   }
-  char *c_path = NULL;
+  char *ll_path = NULL;
   char *out_tmp = NULL;
   char *out_dir = NULL;
   char *out_base = NULL;
   int result = 1;
-  if (make_temp_path(temp_dir(), "lang-src-", &c_path) != 0) {
-    fprintf(stderr, "lang: error: cannot create temp C file: %s\n",
+  if (make_temp_path(temp_dir(), "lang-ir-", &ll_path) != 0) {
+    fprintf(stderr, "lang: error: cannot create temp LLVM file: %s\n",
             strerror(errno));
     result = 2;
     goto cleanup;
   }
-  result = write_ir_c_to_file(irm, c_path, json);
+  result = write_ir_llvm_to_file(irm, ll_path, opt_level, json);
   if (result != 0) {
     goto cleanup;
   }
@@ -445,9 +435,8 @@ int lang_build_file(const char *path, const char *out_path, int opt_level,
     result = 2;
     goto cleanup;
   }
-  /* Let the compiler/linker create the output file with its own mode. */
   (void)unlink(out_tmp);
-  if (run_cc(c_path, out_tmp, opt_level) != 0) {
+  if (run_clang_llvm(ll_path, out_tmp, opt_level) != 0) {
     result = 1;
     goto cleanup;
   }
@@ -460,17 +449,181 @@ int lang_build_file(const char *path, const char *out_path, int opt_level,
   result = 0;
 
 cleanup:
-  if (c_path != NULL) {
-    (void)unlink(c_path);
+  if (ll_path != NULL) {
+    (void)unlink(ll_path);
   }
   if (out_tmp != NULL) {
     (void)unlink(out_tmp);
   }
-  free(c_path);
+  free(ll_path);
   free(out_tmp);
   free(out_dir);
   free(out_base);
   lang_ir_module_free(irm);
+  return result;
+}
+
+int lang_build_file(const char *path, const char *out_path, int opt_level,
+                    int json) {
+  return lang_build_direct_file(path, out_path, opt_level, json);
+}
+
+static int write_binary_buffer(const char *path, const uint8_t *buf,
+                               size_t len) {
+  FILE *f = fopen(path, "wb");
+  if (f == NULL) {
+    fprintf(stderr, "lang: error: cannot create '%s': %s\n", path,
+            strerror(errno));
+    return 2;
+  }
+  if (len > 0 && fwrite(buf, 1, len, f) != len) {
+    fclose(f);
+    unlink(path);
+    fprintf(stderr, "lang: error: failed writing '%s': %s\n", path,
+            strerror(errno));
+    return 2;
+  }
+  if (fclose(f) != 0) {
+    unlink(path);
+    fprintf(stderr, "lang: error: failed closing '%s': %s\n", path,
+            strerror(errno));
+    return 2;
+  }
+  return 0;
+}
+
+int lang_emit_asm_file_opt(const char *path, int opt_level, int json) {
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir(path, opt_level, json, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  int erc = direct_x64_emit_asm(irm, stdout, &issues);
+  if (erc != 0) {
+    print_issues(&issues, path, json);
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  return erc != 0 ? 1 : 0;
+}
+
+static int emit_direct_binary(const char *path, int opt_level, int json,
+                              int want_obj) {
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir(path, opt_level, json, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int erc;
+  if (want_obj) {
+    erc = direct_x64_emit_object(irm, &buf, &len, &issues);
+  } else {
+    erc = direct_x64_emit_executable(irm, &buf, &len, &issues);
+  }
+  if (erc != 0) {
+    print_issues(&issues, path, json);
+  } else if (len > 0 && fwrite(buf, 1, len, stdout) != len) {
+    fprintf(stderr, "lang: error: failed to write output\n");
+    erc = 1;
+  }
+  direct_x64_free(buf);
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  return erc != 0 ? 1 : 0;
+}
+
+int lang_emit_obj_file_opt(const char *path, int opt_level, int json) {
+  return emit_direct_binary(path, opt_level, json, 1);
+}
+
+int lang_emit_elf_file_opt(const char *path, int opt_level, int json) {
+  return emit_direct_binary(path, opt_level, json, 0);
+}
+
+int lang_build_direct_file(const char *path, const char *out_path, int opt_level,
+                           int json) {
+  if (path == NULL || out_path == NULL) {
+    fprintf(stderr, "lang: error: missing input or output path\n");
+    return 2;
+  }
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir(path, opt_level, json, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int erc = direct_x64_emit_executable(irm, &buf, &len, &issues);
+  if (erc != 0) {
+    print_issues(&issues, path, json);
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  if (erc != 0) {
+    direct_x64_free(buf);
+    return 1;
+  }
+  char *out_dir = NULL;
+  char *out_base = NULL;
+  char *out_tmp = NULL;
+  int result = 1;
+  if (split_out_path(out_path, &out_dir, &out_base) != 0) {
+    fprintf(stderr, "lang: error: out of memory\n");
+    direct_x64_free(buf);
+    return 2;
+  }
+  if (make_temp_path(out_dir, ".lang-out-", &out_tmp) != 0) {
+    fprintf(stderr, "lang: error: cannot create temp output in '%s': %s\n",
+            out_dir, strerror(errno));
+    result = 2;
+    goto cleanup;
+  }
+  (void)unlink(out_tmp);
+  result = write_binary_buffer(out_tmp, buf, len);
+  if (result != 0) {
+    goto cleanup;
+  }
+  if (chmod(out_tmp, 0755) != 0) {
+    fprintf(stderr, "lang: error: cannot chmod '%s': %s\n", out_tmp,
+            strerror(errno));
+    result = 2;
+    goto cleanup;
+  }
+  if (rename(out_tmp, out_path) != 0) {
+    fprintf(stderr, "lang: error: cannot install '%s': %s\n", out_path,
+            strerror(errno));
+    result = 2;
+    goto cleanup;
+  }
+  result = 0;
+cleanup:
+  if (out_tmp != NULL) {
+    (void)unlink(out_tmp);
+  }
+  free(out_tmp);
+  free(out_dir);
+  free(out_base);
+  direct_x64_free(buf);
   return result;
 }
 

@@ -9,24 +9,24 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 
 ## Backend / codegen
 
-- [ ] 1. Extract SSA/register IR from stack IR (liveness, CFG, register allocation)
-- [ ] 2. Direct x86-64 backend: instruction selection, regalloc, SysV ABI, calls/returns
-- [ ] 3. `--emit=asm` textual assembly
-- [ ] 4. `--emit=obj` ELF object (sections, symbols, relocations, line tables)
-- [ ] 5. Direct ELF64 executable emitter for real programs (startup, stack, data/bss, W^X)
-- [ ] 6. Direct ARM64 backend + QEMU parity
-- [ ] 7. `lang build` uses direct backend; no C generation, no cc dependency
-- [ ] 8. CLI `--backend=direct|llvm` only; remove `--backend=c` / `--emit=c`
-- [ ] 9. `--emit=ir|asm|obj|elf` only
+- [x] 1. Extract SSA/register IR from stack IR (liveness, CFG, register allocation)
+- [~] 2. Direct x86-64 backend: instruction selection, regalloc, SysV ABI, calls/returns (functional stack-slot lowering; SSA regalloc module exists but not wired into emitter)
+- [x] 3. `--emit=asm` textual assembly
+- [~] 4. `--emit=obj` ELF object (sections, symbols, relocations, line tables) (sections/symbols/relocations done; line tables standalone in `dwarf_line`)
+- [x] 5. Direct ELF64 executable emitter for real programs (startup, stack, data/bss, W^X)
+- [~] 6. Direct ARM64 backend + QEMU parity (encoder/ELF/QEMU-verified foundation; not wired to Lang IR/CLI)
+- [x] 7. `lang build` uses direct backend; no C generation, no cc dependency
+- [x] 8. CLI `--backend=direct|llvm` only; remove `--backend=c` / `--emit=c`
+- [x] 9. `--emit=ir|asm|obj|elf` only
 - [ ] 10. TPDE-style/copy-and-patch fast dev backend
-- [ ] 11. LLVM release backend: LLVM IR, LTO, PGO/AutoFDO, BOLT
-- [ ] 12. Linker integration (wild/mold or built-in static linker; relocs/PLT/GOT)
-- [ ] 13. Shared ABI-versioned `librt`: alloc, strings, traps/frames, atomics, threads, channels, tasks
-- [ ] 14. Freestanding `--min-size` profile (no libc/CRT, section GC/ICF, compact layout)
-- [ ] 15. Cross-engine parity: direct vs LLVM (stdout/exit/traps)
-- [ ] 16. Deterministic/reproducible native binaries + debug line info
-- [ ] 17. Delete C backend: remove `src/codegen/emit_c.*`, `lang_emit_c*` APIs, cc fork/exec, C golden tests/build assumptions
-- [ ] 18. Rewrite build docs/README/Makefile/scripts/gate for direct+LLVM only
+- [~] 11. LLVM release backend: LLVM IR, LTO, PGO/AutoFDO, BOLT (IR emitter + `--backend=llvm` via clang; LTO/PGO/BOLT pending)
+- [~] 12. Linker integration (wild/mold or built-in static linker; relocs/PLT/GOT) (built-in static linker foundation + ELF objects; CLI link path pending)
+- [~] 13. Shared ABI-versioned `librt`: alloc, strings, traps/frames, atomics, threads, channels, tasks (ABI v1 x64/LLVM + tests; not yet wired into CLI backends)
+- [~] 14. Freestanding `--min-size` profile (no libc/CRT, section GC/ICF, compact layout) (freestanding direct ELF + standalone size pass; `--min-size` CLI wiring pending)
+- [~] 15. Cross-engine parity: direct vs LLVM (stdout/exit/traps) (prelude + trap parity tests added; full corpus differential pending)
+- [~] 16. Deterministic/reproducible native binaries + debug line info (deterministic direct asm/obj/elf tested; line tables standalone not integrated)
+- [x] 17. Delete C backend: remove `src/codegen/emit_c.*`, `lang_emit_c*` APIs, cc fork/exec, C golden tests/build assumptions
+- [x] 18. Rewrite build docs/README/Makefile/scripts/gate for direct+LLVM only
 
 ## Language frontend & semantics
 

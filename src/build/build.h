@@ -8,11 +8,17 @@ int lang_build_file(const char *path, const char *out_path, int opt_level,
 /* Explicit optimization-level emit helpers. opt_level <= 0 disables the IR
  * optimizer (-O0); opt_level >= 1 runs verified per-function passes. */
 int lang_emit_ir_file_opt(const char *path, int opt_level, int json);
-int lang_emit_c_file_opt(const char *path, int opt_level, int json);
+int lang_emit_llvm_file_opt(const char *path, int opt_level, int json);
+int lang_build_llvm_file(const char *path, const char *out_path, int opt_level,
+                         int json);
+int lang_emit_asm_file_opt(const char *path, int opt_level, int json);
+int lang_emit_obj_file_opt(const char *path, int opt_level, int json);
+int lang_emit_elf_file_opt(const char *path, int opt_level, int json);
+int lang_build_direct_file(const char *path, const char *out_path, int opt_level,
+                           int json);
 /* Legacy emit helpers kept for the CLI: they default to optimization level 1
  * so `lang build --emit=ir` shows optimized IR deterministically. */
 int lang_emit_ir_file(const char *path, int json);
-int lang_emit_c_file(const char *path, int json);
 int lang_run_native_file(const char *path, int json);
 
 #endif /* LANG_BUILD_BUILD_H */

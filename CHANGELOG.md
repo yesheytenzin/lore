@@ -12,8 +12,9 @@ scaffold version and date.
 - Initial compiler scaffold: lexer, parser, diagnostics (human + JSON), module
   loader/linker, and `lang check` with persistent incremental cache.
 - Ownership/origin/linearity checker (`lang own`, E0301–E0306).
-- Stack-machine IR, verifier, optimizer, C11 backend, and native VM
-  (`lang run`, `lang build`) with traps R0001–R0003.
+- Stack-machine IR, verifier, optimizer, and native VM (`lang run`) with
+  traps R0001–R0003 (the earlier C11 backend was replaced by direct x86-64
+  and LLVM backends; see Changed/Removed below).
 - Freestanding ELF64 x86-64 emitter for minimal hello-world binaries.
 - Contract/refinement verifier with obligation reporting and waiver files.
 - Tooling: formatter, linter (W0101), fixer, doc generator/checker, audit
@@ -38,3 +39,25 @@ scaffold version and date.
   security policy; grammar/builtin/prelude budget validation in `spec-check`;
   VM-vs-native differential harness; deterministic frontend fuzz harness;
   nightly CI workflow; master checklist status file.
+
+### Changed
+
+- `lang build` now defaults to the direct x86-64 backend and emits
+  freestanding ELF64 executables without libc/CRT or a system C compiler.
+- Added `--emit=asm|obj|elf` (deterministic GAS assembly, ELF64 relocatable
+  object, ELF64 executable) and `--backend=direct|llvm`; `--backend=llvm`
+  lowers IR to LLVM IR and invokes `clang` with the requested `-O` level.
+- Fixed direct x64 heap allocation to advance the mmap arena pointer and
+  record the true arena end, preventing repeated allocations from aliasing.
+- Wired backend foundation suites (SSA/CFG/regalloc, x86-64 encoder, ELF
+  executable emitter/static linker, ARM64 encoder, DWARF line tables, size
+  pass, LLVM IR emitter, and `librt`) into the local gate.
+- Rewrote build documentation and README status for the direct + LLVM
+  architecture; updated IR diagnostics to say "native backend".
+
+### Removed
+
+- Removed the C code-generation pipeline (`src/codegen/emit_c.{c,h}`,
+  `lang_emit_c*` build APIs, `cc` fork/exec, `--emit=c`, and C golden test
+  assumptions). C remains only as an `extern "C"` FFI ABI target and
+  benchmark competitor.

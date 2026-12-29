@@ -1,7 +1,7 @@
 /* Lang CLI scaffold.
  *
  * Implemented commands: version, help, check (driver), run (VM), build
- * (IR -> C -> cc), verify (contracts/refinements), fmt, lint, fix, pkg,
+ * (IR -> direct x86-64 / LLVM), verify (contracts/refinements), fmt, lint, fix, pkg,
  * lsp, test (conformance runner delegate), qe-demo (query-engine smoke).
  * Remaining planned commands return "not implemented in scaffold" errors;
  * see ../plan/08-roadmap.md. */
@@ -55,8 +55,8 @@ static void print_help(FILE *out) {
           "  check [--json] <path>            lex/parse/typecheck file or package\n"
           "  own [--json] <file>              ownership/origin/linearity check\n"
           "  run [--json] <file>              execute on the VM (traps exit 101)\n"
-          "  build [-O0..-O3] [--emit=ir|c] [-o PATH] <file>\n"
-          "                                   lower, verify, emit C, compile\n"
+          "  build [-O0..-O3] [--backend=direct|llvm] [--emit=ir|asm|obj|elf]\n"
+          "        [-o PATH] <file>            lower, verify, emit/compile\n"
           "  verify [--list] [--json] [--waivers FILE] <file>\n"
           "                                   contract/refinement obligations\n"
           "  fmt [--check] [--write] [--json] [--config FILE] [--width N]\n"
@@ -278,20 +278,32 @@ static int cmd_build(int argc, char **argv) {
   const char *path = NULL;
   const char *out = NULL;
   const char *emit = NULL;
+  const char *backend = NULL;
   int opt = 0;
+  int opt_seen = 0;
   int json = 0;
   for (int i = 0; i < argc; i++) {
     const char *a = argv[i];
     if (is_flag(a, "--json")) {
       json = 1;
-    } else if (is_flag(a, "--emit=ir")) {
-      emit = "ir";
-    } else if (is_flag(a, "--emit=c")) {
-      emit = "c";
+    } else if (strncmp(a, "--backend=", 10) == 0) {
+      backend = a + 10;
+    } else if (strcmp(a, "--backend") == 0 && i + 1 < argc) {
+      backend = argv[++i];
+    } else if (strncmp(a, "--emit=", 7) == 0) {
+      emit = a + 7;
+      if (strcmp(emit, "ir") != 0 && strcmp(emit, "asm") != 0 &&
+          strcmp(emit, "obj") != 0 && strcmp(emit, "elf") != 0) {
+        fprintf(stderr, "lang: error: unknown --emit target '%s' "
+                        "(expected ir|asm|obj|elf)\n", emit);
+        return 2;
+      }
     } else if (strcmp(a, "--emit") == 0 && i + 1 < argc) {
       emit = argv[++i];
-      if (strcmp(emit, "ir") != 0 && strcmp(emit, "c") != 0) {
-        fprintf(stderr, "lang: error: unknown --emit target '%s'\n", emit);
+      if (strcmp(emit, "ir") != 0 && strcmp(emit, "asm") != 0 &&
+          strcmp(emit, "obj") != 0 && strcmp(emit, "elf") != 0) {
+        fprintf(stderr, "lang: error: unknown --emit target '%s' "
+                        "(expected ir|asm|obj|elf)\n", emit);
         return 2;
       }
     } else if (strcmp(a, "-o") == 0 && i + 1 < argc) {
@@ -299,6 +311,7 @@ static int cmd_build(int argc, char **argv) {
     } else if (strncmp(a, "-O", 2) == 0 && a[2] >= '0' && a[2] <= '3' &&
                a[3] == '\0') {
       opt = a[2] - '0';
+      opt_seen = 1;
     } else if (a[0] == '-') {
       fprintf(stderr, "lang: error: unknown option '%s' for build\n", a);
       return 2;
@@ -309,15 +322,28 @@ static int cmd_build(int argc, char **argv) {
       return 2;
     }
   }
+  if (backend != NULL && strcmp(backend, "direct") != 0 &&
+      strcmp(backend, "llvm") != 0) {
+    fprintf(stderr, "lang: error: unknown backend '%s' (expected direct|llvm)\n",
+            backend);
+    return 2;
+  }
   if (!path) {
     fprintf(stderr, "lang: error: missing input file for 'build'\n");
     return 2;
   }
-  if (emit) {
+  if (emit != NULL) {
+    int erc = 0;
     if (strcmp(emit, "ir") == 0) {
-      return lang_emit_ir_file(path, json);
+      return lang_emit_ir_file_opt(path, opt_seen ? opt : 1, json);
+    } else if (strcmp(emit, "asm") == 0) {
+      erc = lang_emit_asm_file_opt(path, opt, json);
+    } else if (strcmp(emit, "obj") == 0) {
+      erc = lang_emit_obj_file_opt(path, opt, json);
+    } else {
+      erc = lang_emit_elf_file_opt(path, opt, json);
     }
-    return lang_emit_c_file(path, json);
+    return erc;
   }
   char *tmp = NULL;
   if (!out) {
@@ -328,7 +354,12 @@ static int cmd_build(int argc, char **argv) {
     }
     out = tmp;
   }
-  int rc = lang_build_file(path, out, opt, json);
+  int rc;
+  if (backend != NULL && strcmp(backend, "llvm") == 0) {
+    rc = lang_build_llvm_file(path, out, opt, json);
+  } else {
+    rc = lang_build_direct_file(path, out, opt, json);
+  }
   free(tmp);
   return rc;
 }

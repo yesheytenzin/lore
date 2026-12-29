@@ -27,20 +27,20 @@ pass() {
 }
 
 # ---- IR + verifier unit test (strict, then ASan/UBSan) -------------------
-cc "${STRICT[@]}" tests/unit/test_ir.c src/ir/*.c src/codegen/*.c \
+cc "${STRICT[@]}" tests/unit/test_ir.c src/ir/*.c src/codegen/*.c src/backend/direct_x64.c \
   src/build/*.c src/frontend/*.c -o "$TMP/ir_test"
 "$TMP/ir_test"
 pass "unit test_ir strict"
 
 cc "${STRICT[@]}" -g -O1 -fsanitize=address,undefined \
   -fno-omit-frame-pointer tests/unit/test_ir.c src/ir/*.c \
-  src/codegen/*.c src/build/*.c src/frontend/*.c -o "$TMP/ir_test_san"
+  src/codegen/*.c src/backend/direct_x64.c src/build/*.c src/frontend/*.c -o "$TMP/ir_test_san"
 "$TMP/ir_test_san"
 pass "unit test_ir ASan/UBSan"
 
 # ---- build driver --------------------------------------------------------
 cc "${STRICT[@]}" tests/build/test_build.c src/ir/*.c src/codegen/*.c \
-  src/build/*.c src/frontend/*.c -o "$TMP/builder"
+  src/backend/direct_x64.c src/build/*.c src/frontend/*.c -o "$TMP/builder"
 DRIVER="$TMP/builder"
 
 # ---- hello ----------------------------------------------------------------
@@ -150,11 +150,12 @@ pass "void main + eprint_str"
 "$DRIVER" emit-ir "$TMP/array.lore" > "$TMP/b.ir"
 cmp -s "$TMP/a.ir" "$TMP/b.ir" || fail "IR dump not deterministic"
 grep -q "ir v1" "$TMP/a.ir" || fail "IR dump missing header"
-"$DRIVER" emit-c "$TMP/array.lore" > "$TMP/a.c"
-"$DRIVER" emit-c "$TMP/array.lore" > "$TMP/b.c"
-cmp -s "$TMP/a.c" "$TMP/b.c" || fail "C dump not deterministic"
-grep -q "int main(void)" "$TMP/a.c" || fail "C dump missing main"
-pass "deterministic --emit=ir and --emit=c"
+"$DRIVER" emit-asm "$TMP/array.lore" > "$TMP/a.s"
+"$DRIVER" emit-asm "$TMP/array.lore" > "$TMP/b.s"
+cmp -s "$TMP/a.s" "$TMP/b.s" || fail "asm dump not deterministic"
+grep -q ".text" "$TMP/a.s" || fail "asm dump missing .text"
+grep -q "main:" "$TMP/a.s" || fail "asm dump missing main label"
+pass "deterministic --emit=ir and --emit=asm"
 
 # ---- compile error returns nonzero cleanly, no output -------------------
 cat > "$TMP/bad.lore" <<'EOF'

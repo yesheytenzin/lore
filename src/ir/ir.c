@@ -1778,7 +1778,7 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
     return 1;
   }
   if (t->is_view) {
-    mod_issue(L, "E0200", "view types are not supported by the C backend");
+    mod_issue(L, "E0200", "view types are not supported by the native backend");
     return 1;
   }
   switch (t->kind) {
@@ -1825,12 +1825,12 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
       if (t->path.count != 1 || t->path.parts == NULL ||
           t->path.parts[0] == NULL) {
         mod_issue(L, "E0200",
-                  "qualified named types are not supported by the C backend");
+                  "qualified named types are not supported by the native backend");
         return 1;
       }
       if (t->n_generic_args != 0) {
         mod_issue(L, "E0200",
-                  "generic named types are not supported by the C backend");
+                  "generic named types are not supported by the native backend");
         return 1;
       }
       const char *name = t->path.parts[0];
@@ -1847,12 +1847,12 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
       }
       if (decl == NULL) {
         mod_issue(L, "E0200",
-                  "type '%s' is not supported by the C backend", name);
+                  "type '%s' is not supported by the native backend", name);
         return 1;
       }
       if (decl->n_generics != 0) {
         mod_issue(L, "E0200",
-                  "generic type '%s' is not supported by the C backend",
+                  "generic type '%s' is not supported by the native backend",
                   name);
         return 1;
       }
@@ -1870,7 +1870,7 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
         if (strcmp(L->resolving[i], name) == 0) {
           mod_issue(L, "E0200",
                     "recursive aggregate type '%s' is not supported by the "
-                    "C backend",
+                    "native backend",
                     name);
           return 1;
         }
@@ -2102,7 +2102,7 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
       char tb[96];
       lang_type_format(t, tb, sizeof(tb));
       mod_issue(L, "E0200",
-                "type '%s' is not supported by the C backend", tb);
+                "type '%s' is not supported by the native backend", tb);
       return 1;
     }
   }
@@ -2344,7 +2344,7 @@ static int lower_call(FnLower *F, const LangExpr *e) {
   }
   if (e->as.call.n_type_args > 0) {
     fn_issue(F, SIZE_MAX, "E0200",
-             "generic function calls are not supported by the C backend");
+             "generic function calls are not supported by the native backend");
     return 1;
   }
   const char *name = callee->as.ident.name;
@@ -2449,7 +2449,7 @@ static int lower_call(FnLower *F, const LangExpr *e) {
     const LangItem *gi = mod_find_item(F->L->mod, LANG_ITEM_FN, name);
     if (gi != NULL && gi->n_generics > 0) {
       fn_issue(F, SIZE_MAX, "E0200",
-               "generic function '%s' is not supported by the C backend",
+               "generic function '%s' is not supported by the native backend",
                name);
     } else {
       fn_issue(F, SIZE_MAX, "E0100", "undefined function '%s'", name);
@@ -2821,7 +2821,7 @@ static int lower_assign(FnLower *F, const LangExpr *e) {
     return 0;
   }
   fn_issue(F, SIZE_MAX, "E0200",
-           "assignment target is not supported by the C backend");
+           "assignment target is not supported by the native backend");
   return 1;
 }
 
@@ -3227,7 +3227,7 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
       if (op == LANG_UN_ADDR || op == LANG_UN_ADDR_MUT ||
           op == LANG_UN_DEREF) {
         fn_issue(F, SIZE_MAX, "E0200",
-                 "references/views are not supported by the C backend");
+                 "references/views are not supported by the native backend");
         return 1;
       }
       if (op == LANG_UN_MUT || op == LANG_UN_MOVE) {
@@ -3250,7 +3250,7 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
         return fn_emit(F, LIR_BITNOT, pt, e->span) == SIZE_MAX ? 1 : 0;
       }
       fn_issue(F, SIZE_MAX, "E0200",
-               "unary operator is not supported by the C backend");
+               "unary operator is not supported by the native backend");
       return 1;
     }
     case LANG_EXPR_BINARY: {
@@ -3357,7 +3357,7 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
       }
       if (iop == LIR_NOP) {
         fn_issue(F, SIZE_MAX, "E0200",
-                 "binary operator is not supported by the C backend");
+                 "binary operator is not supported by the native backend");
         return 1;
       }
       return fn_emit(F, iop, pt, e->span) == SIZE_MAX ? 1 : 0;
@@ -3626,7 +3626,7 @@ static int lower_match(FnLower *F, const LangStmt *st) {
       }
       case LANG_PAT_STRING:
         fn_issue(F, SIZE_MAX, "E0200",
-                 "string patterns are not supported by the C backend");
+                 "string patterns are not supported by the native backend");
         F->n_entries = save_entries;
         return 1;
     }
@@ -3887,7 +3887,7 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
     case LANG_STMT_CONTINUE: {
       if (st->as.break_continue.label != NULL) {
         fn_issue(F, SIZE_MAX, "E0200",
-                 "labeled break/continue is not supported by the C backend");
+                 "labeled break/continue is not supported by the native backend");
         return 1;
       }
       if (F->n_loops == 0) {
@@ -3908,7 +3908,7 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
       return lower_block(F, st->as.unchecked_stmt.body);
     case LANG_STMT_DEFER:
       fn_issue(F, SIZE_MAX, "E0200",
-               "defer is not supported by the C backend");
+               "defer is not supported by the native backend");
       return 1;
     case LANG_STMT_MATCH:
       return lower_match(F, st);
@@ -3962,7 +3962,7 @@ static int fn_add_header(Lower *L, const LangItem *it, int is_extern,
     if (fn->ret_type < m->n_types &&
         m->types[fn->ret_type].kind == LIR_T_ARRAY) {
       mod_issue(L, "E0200",
-                "array return types are not supported by the C backend");
+                "array return types are not supported by the native backend");
       free(fn->name);
       fn->name = NULL;
       return 1;

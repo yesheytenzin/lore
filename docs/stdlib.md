@@ -137,7 +137,7 @@ do not yet unify with fixed arrays at call sites:
   `count_i32_8`, `index_of_i32_8`, `reverse_i32_8`
 - `i64[4]`: `sum_i64_4`, `min_i64_4`, `max_i64_4`
 
-The `reverse_*` helpers return arrays, so the C backend cannot build code that
+The `reverse_*` helpers return arrays, so the native backend cannot build code that
 calls them yet (array return types are unsupported by the IR/C emitter); they
 run on the VM.
 
@@ -190,7 +190,7 @@ The harness (`tests/stdlib/test_stdlib.py`, Python stdlib `unittest`) checks:
 3. The supported drivers (`math`, `text`, `io`, `prelude`, `testing`) are also
    built with `build/lang build` and the resulting native binaries checked for
    identical output. `core`/`collections` are VM-tested because they expose
-   array-returning helpers the C backend does not support yet; importing `core`
+   array-returning helpers the native backend does not support yet; importing `core`
    and using a simple helper is build-tested separately.
 4. Module-linking tests cover local relative imports (`import util;`), nested
    imports, missing-import `E0341` and cycle `E0340` diagnostics.

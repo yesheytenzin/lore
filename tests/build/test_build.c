@@ -8,7 +8,7 @@ int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr,
             "usage: test_build build <in> <out> [opt] | emit-ir <in> | "
-            "emit-c <in> | run <in>\n");
+            "emit-asm <in> | run <in>\n");
     return 2;
   }
   const char *cmd = argv[1];
@@ -27,9 +27,9 @@ int main(int argc, char **argv) {
     int opt = argc >= 4 ? atoi(argv[3]) : 0;
     return lang_emit_ir_file_opt(in, opt, 0);
   }
-  if (strcmp(cmd, "emit-c") == 0) {
+  if (strcmp(cmd, "emit-asm") == 0) {
     int opt = argc >= 4 ? atoi(argv[3]) : 0;
-    return lang_emit_c_file_opt(in, opt, 0);
+    return lang_emit_asm_file_opt(in, opt, 0);
   }
   if (strcmp(cmd, "run") == 0) {
     return lang_run_native_file(in, 0);

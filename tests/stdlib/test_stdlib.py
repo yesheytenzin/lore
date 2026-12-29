@@ -112,7 +112,7 @@ class StdlibExecutionTest(unittest.TestCase):
                 self.assertEqual(proc.stdout, expected_out)
 
     def test_namespaced_drivers_build(self):
-        # core/collections expose array-returning helpers that the C backend
+        # core/collections expose array-returning helpers that the native backend
         # does not support yet; the other modules are fully native-buildable.
         buildable = ["math", "text", "io", "prelude", "testing"]
         with make_temp_dir() as tmp:

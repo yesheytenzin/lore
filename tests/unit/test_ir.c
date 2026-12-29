@@ -1,6 +1,6 @@
 // expect-error: E0000  (internal_error: verifier/optimizer fail closed on
 // corrupted or out-of-range IR; internal-only, not triggerable by source)
-#include "../../src/codegen/emit_c.h"
+#include "../../src/backend/direct_x64.h"
 #include "../../src/frontend/frontend.h"
 #include "../../src/ir/ir.h"
 #include "../../src/ir/optimize.h"
@@ -69,7 +69,7 @@ static char *emit_ir_to_string(const LangIrModule *m, size_t *out_len) {
   return buf;
 }
 
-static char *emit_c_to_string(const LangIrModule *m, size_t *out_len) {
+static char *emit_asm_to_string(const LangIrModule *m, size_t *out_len) {
   char *buf = NULL;
   size_t len = 0;
   LangIrIssueList issues;
@@ -78,7 +78,7 @@ static char *emit_c_to_string(const LangIrModule *m, size_t *out_len) {
   if (f == NULL) {
     return NULL;
   }
-  int rc = lang_emit_c(m, f, &issues);
+  int rc = direct_x64_emit_asm(m, f, &issues);
   lang_ir_issues_free(&issues);
   if (rc != 0) {
     fclose(f);
@@ -237,15 +237,15 @@ static void test_deterministic_dumps(void) {
     }
     free(air);
     free(bir);
-    char *ac = emit_c_to_string(a, &alen);
-    char *bc = emit_c_to_string(b, &blen);
-    check(ac != NULL && bc != NULL, "C dumps emitted");
+    char *ac = emit_asm_to_string(a, &alen);
+    char *bc = emit_asm_to_string(b, &blen);
+    check(ac != NULL && bc != NULL, "direct asm dumps emitted");
     if (ac != NULL && bc != NULL) {
       check(alen == blen && memcmp(ac, bc, alen) == 0,
-            "C text is deterministic");
-      check(strstr(ac, "int main(void)") != NULL,
-            "C dump has main wrapper");
-      check(strstr(ac, "lang_fn_") != NULL, "C dump has functions");
+            "direct asm text is deterministic");
+      check(strstr(ac, ".text") != NULL,
+            "direct asm has text section");
+      check(strstr(ac, "lang_fn_") != NULL, "direct asm has functions");
     }
     free(ac);
     free(bc);
@@ -302,13 +302,10 @@ static void test_struct_enum_strings_lower(void) {
         "aggregate/string program verifies");
   lang_ir_issues_free(&issues);
   size_t clen = 0;
-  char *c = emit_c_to_string(irm, &clen);
-  check(c != NULL, "aggregate/string C emits");
+  char *c = emit_asm_to_string(irm, &clen);
+  check(c != NULL, "aggregate/string direct asm emits");
   if (c != NULL) {
-    check(strstr(c, "LangStruct_") != NULL, "C has struct typedef");
-    check(strstr(c, "LangEnum_") != NULL, "C has enum typedef");
-    check(strstr(c, "lang_rt_str_concat") != NULL,
-          "C has string concat helper");
+    check(strstr(c, "lang_fn_") != NULL, "direct asm has functions");
     free(c);
   }
   lang_ir_issues_init(&issues);
@@ -346,8 +343,8 @@ static void test_compound_assignment_lowers(void) {
         "compound assignment IR verifies");
   lang_ir_issues_free(&issues);
   size_t clen = 0;
-  char *c = emit_c_to_string(irm, &clen);
-  check(c != NULL, "compound assignment C emits");
+  char *c = emit_asm_to_string(irm, &clen);
+  check(c != NULL, "compound assignment direct asm emits");
   free(c);
   lang_ir_module_free(irm);
 }

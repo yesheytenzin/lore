@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differential harness: compare VM execution against native C-backend output.
+"""Differential harness: compare VM execution against native direct-backend output.
 
 For each valid source file, compile it with `lang build`, run the native binary,
 and compare stdout, exit status, and (for traps) the R#### trap code against

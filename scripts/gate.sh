@@ -22,7 +22,7 @@ step "python syntax check"
   benchmarks/scale/gen.py benchmarks/harness/bbench.py \
   benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
   tests/lsp/test_lsp.py tests/release/test_release.py \
-  tests/editors/test_tree_sitter.py
+  tests/editors/test_tree_sitter.py tests/backend/test_direct.py
 
 step "tree-sitter grammar validation"
 "$PYTHON" scripts/check-tree-sitter.py --root .
@@ -145,13 +145,13 @@ rc_trap=$?
 set -e
 test "$rc_trap" -eq 101
 grep -q "trap: R0001" build/trap.err
-# build (IR -> C -> cc) + execute
+# build (direct x86-64 ELF) + execute
 build/lang build tests/vm/fib.lore -o build/native_fib >/dev/null
 test "$("$ROOT/build/native_fib")" = "55"
 build/lang build --emit=ir tests/vm/hello.lore > build/hello.ir
-build/lang build --emit=c tests/vm/hello.lore > build/hello.c
+build/lang build --emit=asm tests/vm/hello.lore > build/hello.s
 grep -q "main" build/hello.ir
-grep -q "int main" build/hello.c
+grep -q "main:" build/hello.s
 # verify
 build/lang verify tests/verify/proved.lore >/dev/null
 set +e
@@ -206,6 +206,25 @@ set -e
 test "$rc_usage" -eq 2
 test "$rc_badflag" -eq 2
 test "$rc_unknown" -eq 2
+
+step "direct x86-64 backend (asm/obj/elf, LLVM parity)"
+"$PYTHON" tests/backend/test_direct.py
+
+step "backend foundation suites"
+"$PYTHON" tests/backend/test_x86_64.py
+"$PYTHON" tests/backend/test_elf_exec.py
+"$PYTHON" tests/backend/test_dwarf_line.py
+"$PYTHON" tests/backend/test_size_pass.py
+"$PYTHON" tests/backend/test_arm64.py
+"$PYTHON" tests/unit/test_llvm_emit.py
+"$PYTHON" tests/runtime/test_librt.py
+cc -std=c11 -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
+  -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wcast-qual \
+  -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wformat=2 -fno-common \
+  -Werror=implicit-function-declaration -Werror \
+  tests/unit/test_ssa.c src/ir/ssa.c src/ir/ir.c src/ir/optimize.c \
+  src/ir/verify.c src/frontend/*.c -o build/test_ssa
+build/test_ssa
 
 step "ELF backend (freestanding hello <= 4 KiB)"
 "$PYTHON" tests/backend/test_elf.py

@@ -35,6 +35,7 @@ DRIVER_SRCS := $(wildcard src/driver/*.c)
 VM_SRCS := $(wildcard src/vm/*.c)
 IR_SRCS := $(wildcard src/ir/*.c) $(wildcard src/codegen/*.c) \
 	$(wildcard src/build/*.c)
+BACKEND_SUPPORT_SRCS := src/backend/direct_x64.c
 VERIFY_SRCS := $(wildcard src/verify/*.c)
 TOOL_SRCS := src/tools/fmt.c src/tools/lint.c src/tools/fix.c \
 	src/tools/doc.c src/tools/audit.c
@@ -108,7 +109,7 @@ $(VM_BIN): $(call objs,tests/unit/test_vm.c $(VM_SRCS) $(FRONTEND_SRCS))
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^
 
-$(IR_BIN): $(call objs,tests/unit/test_ir.c $(IR_SRCS) $(FRONTEND_SRCS))
+$(IR_BIN): $(call objs,tests/unit/test_ir.c $(IR_SRCS) $(BACKEND_SUPPORT_SRCS) $(FRONTEND_SRCS))
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^
 
