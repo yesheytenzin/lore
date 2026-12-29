@@ -615,6 +615,28 @@ static void emit_end_sequence(ByteBuf *prog)
     bb_put_u8(prog, DW_LNE_end_sequence);
 }
 
+int dwarf_line_unit_length(size_t header_len, size_t prog_len,
+                           uint32_t *out_unit_length)
+{
+    /* unit_length counts version (2) + header_length (4) + bodies. */
+    const size_t prefix = 6u;
+    const size_t max32 = (size_t)UINT32_MAX;
+    if (out_unit_length == NULL) {
+        return DWARF_LINE_ERR_INVALID;
+    }
+    *out_unit_length = 0u;
+    /* Explicitly reject values that would make the subtraction below
+     * underflow (e.g. prog_len near UINT32_MAX). */
+    if (header_len > max32 - prefix) {
+        return DWARF_LINE_ERR_TOO_LARGE;
+    }
+    if (prog_len > max32 - prefix - header_len) {
+        return DWARF_LINE_ERR_TOO_LARGE;
+    }
+    *out_unit_length = (uint32_t)(prefix + header_len + prog_len);
+    return DWARF_LINE_OK;
+}
+
 int dwarf_line_build(const DwarfLineBuilder *builder, uint8_t **out_buf,
                      size_t *out_len)
 {
@@ -778,12 +800,11 @@ int dwarf_line_build(const DwarfLineBuilder *builder, uint8_t **out_buf,
         goto cleanup;
     }
 
-    if (header.len > UINT32_MAX || prog.len > UINT32_MAX ||
-        header.len > UINT32_MAX - prog.len - 6u) {
-        rc = DWARF_LINE_ERR_TOO_LARGE;
+    uint32_t unit_len = 0u;
+    rc = dwarf_line_unit_length(header.len, prog.len, &unit_len);
+    if (rc != DWARF_LINE_OK) {
         goto cleanup;
     }
-    uint32_t unit_len = (uint32_t)(6u + header.len + prog.len);
     bb_put_u32(&section, unit_len);
     bb_put_u16(&section, (uint16_t)DWARF_LINE_VERSION);
     bb_put_u32(&section, (uint32_t)header.len);

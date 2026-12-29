@@ -939,6 +939,7 @@ int lang_ssa_validate_cfg(const LangIrModule *mod, LangSsaCfg *cfg,
     return 1;
   }
   if (cfg->n_blocks == 0u) {
+    cfg->max_stack_depth = 0u;
     return 0;
   }
   if (cfg->blocks == NULL) {
@@ -969,6 +970,17 @@ int lang_ssa_validate_cfg(const LangIrModule *mod, LangSsaCfg *cfg,
       }
     }
   }
+  /* Repeated validation must be safe: release validation metadata from any
+   * previous run and recompute from scratch so reruns neither leak entry
+   * type arrays nor keep stale depths/types if the CFG was edited. */
+  for (size_t b = 0; b < cfg->n_blocks; b++) {
+    LangSsaCfgBlock *blk = &cfg->blocks[b];
+    free(blk->entry_types);
+    blk->entry_types = NULL;
+    blk->n_entry_types = 0u;
+    blk->entry_depth = LANG_SSA_DEPTH_UNKNOWN;
+  }
+  cfg->max_stack_depth = 0u;
   size_t before = issues->count;
   size_t n_blocks = cfg->n_blocks;
   size_t n_locals = fn->n_locals;
@@ -3363,26 +3375,25 @@ static int cmp_interval(const void *pa, const void *pb) {
   return 0;
 }
 
+/* Reserve one 64-bit spill slot. Runtime SSA values are always a single
+ * 64-bit word, so aggregate nominal type sizes must not inflate the frame;
+ * they are recorded in `type_size_bytes` for diagnostics only. */
 static int regalloc_add_spill(LangSsaRegAlloc *out, size_t *cap,
                               uint32_t vreg, uint32_t type,
-                              uint32_t size_bytes) {
+                              uint32_t nominal_size_bytes) {
+  const size_t slot_size = (size_t)LANG_SSA_SPILL_SLOT_BYTES;
+  if (out->n_spills >= (size_t)UINT32_MAX) {
+    return -1;
+  }
+  if (out->spill_frame_bytes > SIZE_MAX - slot_size) {
+    return -1;
+  }
+  size_t offset = out->spill_frame_bytes;
+  if ((offset % slot_size) != 0u) {
+    return -1;
+  }
   if (ssa_reserve((void **)&out->spills, cap, out->n_spills + 1u,
                   sizeof(LangSsaSpillSlot)) != 0) {
-    return -1;
-  }
-  size_t size = size_bytes == 0u ? 8u : (size_t)size_bytes;
-  if (size < 8u) {
-    size = 8u;
-  }
-  if (size > SIZE_MAX - 7u) {
-    return -1;
-  }
-  size = (size + 7u) & ~(size_t)7u;
-  if (out->spill_frame_bytes > SIZE_MAX - 7u) {
-    return -1;
-  }
-  size_t offset = (out->spill_frame_bytes + 7u) & ~(size_t)7u;
-  if (offset > SIZE_MAX - size) {
     return -1;
   }
   uint32_t slot = (uint32_t)out->n_spills;
@@ -3390,10 +3401,11 @@ static int regalloc_add_spill(LangSsaRegAlloc *out, size_t *cap,
   sp->vreg = vreg;
   sp->slot = slot;
   sp->offset = offset;
-  sp->size = size;
+  sp->size = slot_size;
   sp->type = type;
+  sp->type_size_bytes = nominal_size_bytes;
   out->n_spills++;
-  out->spill_frame_bytes = offset + size;
+  out->spill_frame_bytes = offset + slot_size;
   return 0;
 }
 
@@ -3678,7 +3690,18 @@ int lang_ssa_allocate_registers(const LangSsaFunction *fn,
       active[(*n_active)++] = idx;
       continue;
     }
-    /* No free register: pick furthest-ending active interval as victim. */
+    /* No free register. `forbid_spills` must reject *before* considering
+     * victim eviction/spilling; otherwise the eviction branch would silently
+     * spill a victim and bypass the option. */
+    if (forbid_spills) {
+      ssa_issue(issues, "?", SIZE_MAX,
+                "register allocation failed: out of %s registers and "
+                "spilling is forbidden",
+                iv->reg_class == LANG_SSA_REGCLASS_XMM ? "XMM" : "GPR");
+      failed = 1;
+      goto cleanup;
+    }
+    /* Pick furthest-ending active interval as victim. */
     size_t vpos = SIZE_MAX;
     uint32_t victim_end = 0u;
     uint32_t victim_vreg = 0u;
@@ -3719,13 +3742,6 @@ int lang_ssa_allocate_registers(const LangSsaFunction *fn,
       out->vreg_reg[iv->vreg] = victim_reg;
       used[victim_reg] = 1u;
       active[(*n_active)++] = idx;
-    } else if (forbid_spills) {
-      ssa_issue(issues, "?", SIZE_MAX,
-                "register allocation failed: out of %s registers and "
-                "spilling is forbidden",
-                iv->reg_class == LANG_SSA_REGCLASS_XMM ? "XMM" : "GPR");
-      failed = 1;
-      goto cleanup;
     } else {
       if (regalloc_add_spill(out, &spill_cap, iv->vreg,
                              fn->vregs[iv->vreg].type,

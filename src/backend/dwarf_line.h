@@ -138,6 +138,18 @@ int dwarf_line_add_row(DwarfLineBuilder *builder, uint32_t file,
 int dwarf_line_end_sequence(DwarfLineBuilder *builder, uint64_t end_address);
 
 /*
+ * Compute the DWARF32 unit_length for a line-table unit whose header body
+ * and line program are `header_len` and `prog_len` bytes. The unit_length
+ * field covers the 2-byte version, 4-byte header_length and both bodies
+ * (6 + header_len + prog_len) and must fit in 32 bits. Returns
+ * DWARF_LINE_ERR_TOO_LARGE when the sum would exceed UINT32_MAX (including
+ * inputs that would otherwise underflow the bound check), and
+ * DWARF_LINE_ERR_INVALID when out_unit_length is NULL.
+ */
+int dwarf_line_unit_length(size_t header_len, size_t prog_len,
+                           uint32_t *out_unit_length);
+
+/*
  * Serialize the complete DWARF v4 `.debug_line` section image.
  *
  * Returns DWARF_LINE_OK and stores a malloc'd buffer in *out_buf and its

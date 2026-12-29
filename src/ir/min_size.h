@@ -29,12 +29,26 @@
  * safe (e.g. a global that is loaded, an extern declaration, a function whose
  * calls differ) is left alone or kept.
  *
+ * Dead-global visibility assumption: LangIr has no linkage/export attribute
+ * on LangIrGlobal, and no IR op takes a global's address or lets code
+ * outside the module name a module global (extern declarations are bodyless
+ * functions, verified to have zero instructions, and every backend emits
+ * globals with internal/local names). The pass therefore treats globals as
+ * module-private: only reachable `LIR_LOAD_GLOBAL` operations keep a global
+ * alive. A future IR export/linkage flag or address-of-global operation must
+ * mark such globals as GC roots (see `global_externally_visible` in
+ * min_size.c) before they can be removed.
+ *
  * Failure behaviour: `mod` is verified before and after the pass. Invalid IR
  * fails closed with deterministic E0000 issues appended to `issues` and a
- * nonzero return; unsupported/missing `main` also fails closed. A nonzero
- * return means the caller must not consume the module further (on pre-pass
- * validation failure the module is untouched; later OOM/failure may leave a
- * semantically equivalent partially optimised module).
+ * nonzero return; unsupported/missing `main` also fails closed. `stats` is
+ * zeroed on entry and only populated on success, so a failed call never
+ * publishes partial/stale statistics. Each stage allocates and validates
+ * before mutating, so a failing stage leaves that stage's input intact. A
+ * nonzero return means the caller must not consume the module further (on
+ * pre-pass validation failure the module is untouched; later OOM/failure may
+ * leave a semantically equivalent partially optimised module from stages
+ * that already committed).
  */
 
 typedef struct LangIrMinSizeStats {
@@ -63,8 +77,9 @@ void lang_ir_min_size_stats_init(LangIrMinSizeStats *stats);
 /* Run the deterministic IR-level min-size pass on `mod`.
  *
  * `issues` must be initialized by the caller. `stats` may be NULL; when
- * non-NULL it is zeroed on entry and populated on success. Returns 0 on
- * success, nonzero on invalid IR / allocation failure / internal error.
+ * non-NULL it is zeroed on entry and populated only on success. Instruction
+ * totals and report subtractions are overflow-checked. Returns 0 on success,
+ * nonzero on invalid IR / allocation failure / internal error.
  */
 int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
                             LangIrIssueList *issues);

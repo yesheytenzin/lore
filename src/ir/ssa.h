@@ -64,7 +64,10 @@ int lang_ssa_build_cfg(const LangIrModule *mod, size_t func_index,
  * filling each reachable block's entry_depth/entry_types and
  * cfg->max_stack_depth. Unreachable blocks are marked reachable == 0 during
  * cfg construction and are not traversed here. Malformed stack shapes or
- * type/depth join mismatches report E0000 issues and return 1. */
+ * type/depth join mismatches report E0000 issues and return 1. Safe to call
+ * repeatedly: validation metadata from any previous call (including the
+ * owned entry_types arrays and max_stack_depth) is released and recomputed
+ * from scratch on each call. */
 int lang_ssa_validate_cfg(const LangIrModule *mod, LangSsaCfg *cfg,
                           LangIrIssueList *issues);
 
@@ -176,8 +179,10 @@ int lang_ssa_build_module(const LangIrModule *mod, LangSsaModule *out,
 void lang_ssa_function_free(LangSsaFunction *fn);
 void lang_ssa_module_free(LangSsaModule *mod);
 
-/* Nominal value size in bytes for a type (spill slot metadata). Invalid or
- * cyclic type references conservatively return 8. */
+/* Nominal value size in bytes for a type. This is metadata only (diagnostics
+ * and `LangSsaVReg.size_bytes`); spilled runtime values are a single 64-bit
+ * word and spill slots always reserve LANG_SSA_SPILL_SLOT_BYTES bytes.
+ * Invalid or cyclic type references conservatively return 8. */
 uint32_t lang_ssa_type_size_bytes(const LangIrModule *mod, uint32_t type);
 
 /* ---------------------------------------------------------------------- */
@@ -276,12 +281,17 @@ typedef struct LangSsaRegAllocOptions {
   int forbid_spills;
 } LangSsaRegAllocOptions;
 
+/* Runtime values occupy one 64-bit slot regardless of their nominal IR type;
+ * aggregate type sizes are metadata and never inflate the spill frame. */
+#define LANG_SSA_SPILL_SLOT_BYTES 8u
+
 typedef struct LangSsaSpillSlot {
   uint32_t vreg;
   uint32_t slot; /* slot ordinal, equal to index in spills[] */
   size_t offset; /* byte offset into the function's spill area */
-  size_t size;   /* allocated spill slot size in bytes (8-byte aligned) */
+  size_t size;   /* allocated spill slot size (always 8, 8-byte aligned) */
   uint32_t type;
+  uint32_t type_size_bytes; /* nominal type size metadata, not allocated */
 } LangSsaSpillSlot;
 
 typedef struct LangSsaLiveInterval {

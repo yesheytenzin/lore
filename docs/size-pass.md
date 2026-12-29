@@ -84,6 +84,12 @@ all result tables are owned by the result and released with
 `size_pass_result_free()`. On error `size_pass_run` leaves an initialized
 empty result and returns a negative `SpError`.
 
+Empty results are valid: inputs with no sections/items (or whose items all
+die under GC) succeed with `SP_OK`, zero counts, `image_size == 0`, and
+`NULL` output tables for every zero-length table. Zero-count allocations are
+never reported as `SP_ERR_NOMEM` (`sp_calloc`/`sp_malloc` return `NULL` for
+zero count by design; all call sites guard on the requested count).
+
 ## Consuming the result from ELF writers
 
 ### Object writer (`--emit=obj`)

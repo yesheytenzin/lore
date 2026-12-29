@@ -40,12 +40,18 @@ static void ms_issue_internal(LangIrIssueList *issues, const char *what) {
                           "min-size pass internal error: %s", what);
 }
 
-static size_t count_module_instrs(const LangIrModule *mod) {
+/* Sum instructions across all functions with overflow checking. Returns 0
+ * on success and 1 if the total cannot be represented in size_t. */
+static int count_module_instrs(const LangIrModule *mod, size_t *out) {
   size_t total = 0u;
   for (size_t i = 0; i < mod->n_funcs; i++) {
+    if (mod->funcs[i].n_instrs > SIZE_MAX - total) {
+      return 1;
+    }
     total += mod->funcs[i].n_instrs;
   }
-  return total;
+  *out = total;
+  return 0;
 }
 
 static void free_function_contents(LangIrFunction *fn) {
@@ -147,6 +153,23 @@ static void compact_push_pop(LangIrFunction *fn) {
   fn->n_instrs = out;
 }
 
+/* Conservative external-visibility predicate for module globals.
+ *
+ * LangIr has no linkage/export attribute on LangIrGlobal, and there is no
+ * IR operation that takes a global's address or otherwise exposes it to
+ * code outside the module: only LIR_LOAD_GLOBAL/LIR_STORE_GLOBAL inside a
+ * module function body can name a global, extern declarations are functions
+ * with no body (verified to have zero instructions), and every backend
+ * emits globals under internal/local names (LLVM `internal global`, direct
+ * backends `lang_global_<index>`). A future IR export/linkage flag or
+ * address-of-global op must make this predicate return 1 so the global is
+ * kept as a GC root; until then no global is externally visible. */
+static int global_externally_visible(const LangIrModule *mod, size_t g) {
+  (void)mod;
+  (void)g;
+  return 0;
+}
+
 static int phase_globals(LangIrModule *mod, const uint8_t *live_func,
                          LangIrMinSizeStats *st, LangIrIssueList *issues) {
   size_t ng = mod->n_globals;
@@ -184,6 +207,14 @@ static int phase_globals(LangIrModule *mod, const uint8_t *live_func,
       if (in->op == LIR_LOAD_GLOBAL) {
         loaded[in->a] = 1u;
       }
+    }
+  }
+
+  /* Externally visible globals (none representable in the current IR, see
+   * the predicate above) are roots and must never be removed. */
+  for (size_t g = 0; g < ng; g++) {
+    if (global_externally_visible(mod, g)) {
+      loaded[g] = 1u;
     }
   }
 
@@ -798,7 +829,12 @@ int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
   st.functions_before = mod->n_funcs;
   st.globals_before = mod->n_globals;
   st.strings_before = mod->n_strings;
-  st.instrs_before = count_module_instrs(mod);
+  size_t instrs_before = 0u;
+  if (count_module_instrs(mod, &instrs_before) != 0) {
+    ms_issue_internal(issues, "instruction count overflow");
+    return 1;
+  }
+  st.instrs_before = instrs_before;
 
   uint32_t main_idx = 0u;
   if (!find_main_index(mod, &main_idx)) {
@@ -847,17 +883,31 @@ int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
   free(live_func);
 
   st.functions_after = mod->n_funcs;
-  st.functions_removed = st.functions_before - st.functions_after;
   st.globals_after = mod->n_globals;
-  st.globals_removed = st.globals_before - st.globals_after;
   st.strings_after = mod->n_strings;
-  st.strings_removed = st.strings_before - st.strings_after;
-  st.instrs_after = count_module_instrs(mod);
-  st.instrs_removed = st.instrs_before - st.instrs_after;
 
   if (lang_ir_verify_module(mod, issues) != 0) {
     return 1;
   }
+  size_t instrs_after = 0u;
+  if (count_module_instrs(mod, &instrs_after) != 0) {
+    ms_issue_internal(issues, "instruction count overflow after pass");
+    return 1;
+  }
+  /* Guard the subtraction-based report fields against inconsistent counts
+   * so a bug can never publish wrapped statistics. */
+  if (st.functions_after > st.functions_before ||
+      st.globals_after > st.globals_before ||
+      st.strings_after > st.strings_before ||
+      instrs_after > instrs_before) {
+    ms_issue_internal(issues, "size report underflow");
+    return 1;
+  }
+  st.functions_removed = st.functions_before - st.functions_after;
+  st.globals_removed = st.globals_before - st.globals_after;
+  st.strings_removed = st.strings_before - st.strings_after;
+  st.instrs_after = instrs_after;
+  st.instrs_removed = instrs_before - instrs_after;
   if (stats != NULL) {
     *stats = st;
   }

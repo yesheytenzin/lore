@@ -252,6 +252,24 @@ static size_t fn_add_instr(LangIrFunction *fn, LangIrOp op, uint32_t type,
   return n;
 }
 
+static uint32_t module_add_array_i32(LangIrModule *m, int64_t len) {
+  size_t old_n = m->n_types;
+  LangIrType *grown =
+      (LangIrType *)realloc(m->types, (old_n + 1u) * sizeof(LangIrType));
+  if (grown == NULL) {
+    return LANG_IR_NO_INDEX;
+  }
+  m->types = grown;
+  m->cap_types = old_n + 1u;
+  LangIrType *t = &m->types[old_n];
+  memset(t, 0, sizeof(*t));
+  t->kind = LIR_T_ARRAY;
+  t->elem = LIR_T_I32;
+  t->len = len;
+  m->n_types = old_n + 1u;
+  return (uint32_t)old_n;
+}
+
 static uint32_t module_add_enum_e(LangIrModule *m) {
   size_t old_n = m->n_types;
   LangIrType *grown =
@@ -989,6 +1007,297 @@ static void test_lowered_programs(void) {
   lang_ir_module_free(irm);
 }
 
+/* Minimal hand-built SSA function/liveness fixture with three GPR intervals:
+ * v0 long-lived (start 1, end 8), v1 medium (2..6), v2 short (4..5).  With
+ * max_gpr=2, allocating v2 finds no free register while active victims v0/v1
+ * have later end points, which exercises victim eviction and forbid_spills. */
+typedef struct PressureFixture {
+  LangSsaFunction fn;
+  LangSsaLiveness lv;
+  LangSsaBlock block;
+  LangSsaInstr instrs[8];
+  LangSsaVReg vregs[3];
+  LangSsaRegSet live_in;
+  LangSsaRegSet live_out;
+  uint32_t use_v2;
+  uint32_t use_v1;
+  uint32_t use_v0;
+} PressureFixture;
+
+static void init_pressure_fixture(PressureFixture *fx, uint32_t v0_type,
+                                  uint32_t v0_size_bytes) {
+  memset(fx, 0, sizeof *fx);
+  fx->fn.func_index = 0u;
+  fx->fn.n_blocks = 1u;
+  fx->fn.n_instrs = 8u;
+  fx->fn.n_vregs = 3u;
+  fx->fn.blocks = &fx->block;
+  fx->fn.instrs = fx->instrs;
+  fx->fn.vregs = fx->vregs;
+  fx->fn.entry_block = 0u;
+  fx->fn.return_type = LIR_T_I32;
+  fx->block.id = 0u;
+  fx->block.cfg_block = 0u;
+  fx->block.first_instr = 0u;
+  fx->block.n_instrs = 8u;
+  for (uint32_t i = 0; i < 8u; i++) {
+    fx->instrs[i].op = LIR_NOP;
+    fx->instrs[i].type = LIR_T_I32;
+    fx->instrs[i].a = LANG_SSA_NONE;
+    fx->instrs[i].b = LANG_SSA_NONE;
+    fx->instrs[i].dest = LANG_SSA_NONE;
+    fx->instrs[i].block = 0u;
+    fx->instrs[i].src_instr = i;
+  }
+  fx->vregs[0].id = 0u;
+  fx->vregs[0].type = v0_type;
+  fx->vregs[0].kind = LANG_SSA_VALUE_TEMP;
+  fx->vregs[0].local = LANG_SSA_NONE;
+  fx->vregs[0].def_block = LANG_SSA_NONE;
+  fx->vregs[0].def_instr = 0u;
+  fx->vregs[0].def_phi = LANG_SSA_NONE;
+  fx->vregs[0].size_bytes = v0_size_bytes;
+  fx->vregs[1].id = 1u;
+  fx->vregs[1].type = LIR_T_I32;
+  fx->vregs[1].kind = LANG_SSA_VALUE_TEMP;
+  fx->vregs[1].local = LANG_SSA_NONE;
+  fx->vregs[1].def_block = LANG_SSA_NONE;
+  fx->vregs[1].def_instr = 1u;
+  fx->vregs[1].def_phi = LANG_SSA_NONE;
+  fx->vregs[1].size_bytes = 4u;
+  fx->vregs[2].id = 2u;
+  fx->vregs[2].type = LIR_T_I32;
+  fx->vregs[2].kind = LANG_SSA_VALUE_TEMP;
+  fx->vregs[2].local = LANG_SSA_NONE;
+  fx->vregs[2].def_block = LANG_SSA_NONE;
+  fx->vregs[2].def_instr = 3u;
+  fx->vregs[2].def_phi = LANG_SSA_NONE;
+  fx->vregs[2].size_bytes = 4u;
+  fx->instrs[0].dest = 0u;
+  fx->instrs[1].dest = 1u;
+  fx->instrs[3].dest = 2u;
+  fx->use_v2 = 2u;
+  fx->use_v1 = 1u;
+  fx->use_v0 = 0u;
+  fx->instrs[4].uses = &fx->use_v2;
+  fx->instrs[4].n_uses = 1u;
+  fx->instrs[5].uses = &fx->use_v1;
+  fx->instrs[5].n_uses = 1u;
+  fx->instrs[7].uses = &fx->use_v0;
+  fx->instrs[7].n_uses = 1u;
+  fx->live_in.items = NULL;
+  fx->live_in.count = 0u;
+  fx->live_out.items = NULL;
+  fx->live_out.count = 0u;
+  fx->lv.n_blocks = 1u;
+  fx->lv.n_instrs = 8u;
+  fx->lv.n_vregs = 3u;
+  fx->lv.live_in = &fx->live_in;
+  fx->lv.live_out = &fx->live_out;
+}
+
+static void test_spill_slot_size_and_forbid_spills(void) {
+  LangIrModule *m = new_min_module();
+  check(m != NULL, "spill fixture module allocated");
+  if (m == NULL) {
+    return;
+  }
+  uint32_t small_arr = module_add_array_i32(m, 16);
+  uint32_t huge_arr = module_add_array_i32(m, INT64_C(1073741824));
+  check(small_arr != LANG_IR_NO_INDEX && huge_arr != LANG_IR_NO_INDEX,
+        "array types added");
+  if (small_arr == LANG_IR_NO_INDEX || huge_arr == LANG_IR_NO_INDEX) {
+    lang_ir_module_free(m);
+    return;
+  }
+  /* Nominal aggregate size is metadata only; huge values saturate instead
+   * of overflowing into the spill frame. */
+  check(lang_ssa_type_size_bytes(m, small_arr) == 64u,
+        "array nominal size metadata");
+  check(lang_ssa_type_size_bytes(m, huge_arr) == UINT32_MAX,
+        "huge array nominal size saturates");
+
+  PressureFixture fx;
+  init_pressure_fixture(&fx, huge_arr,
+                        lang_ssa_type_size_bytes(m, huge_arr));
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangSsaRegAllocOptions opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.max_gpr = 2u;
+  opts.max_xmm = 1u;
+
+  /* Victim eviction spills v0 even though its nominal type is > 4 GiB;
+   * the slot and frame stay one 64-bit word. */
+  LangSsaRegAlloc ra;
+  int rc = lang_ssa_allocate_registers(&fx.fn, &fx.lv, &opts, &ra, &issues);
+  check(rc == 0, "pressure allocation succeeds with spilling");
+  check(issues.count == 0, "pressure allocation has no issues");
+  if (rc == 0) {
+    check(ra.n_spills == 1u, "victim eviction creates one spill slot");
+    check(ra.spill_frame_bytes == 8u,
+          "spill frame reserves 8 bytes per value");
+    check(ra.spills[0].vreg == 0u, "victim v0 spilled first");
+    check(ra.spills[0].offset == 0u && ra.spills[0].size == 8u,
+          "spill slot offset/size are single 64-bit word");
+    check(ra.spills[0].type == huge_arr,
+          "spill slot keeps original type");
+    check(ra.spills[0].type_size_bytes == UINT32_MAX,
+          "nominal aggregate size kept as separate metadata");
+    check(ra.vreg_spill[0] == 0u && ra.vreg_reg[0] == LANG_SSA_NONE,
+          "victim mapped to spill slot");
+    check(validate_alloc(&fx.fn, &fx.lv, &ra),
+          "spilled aggregate allocation valid");
+    check(ra.spill_frame_bytes == ra.n_spills * 8u,
+          "frame equals 8 * n_spills for skewed nominal sizes");
+    lang_ssa_regalloc_free(&ra);
+  }
+
+  /* With forbid_spills the eviction path must not bypass the option: there
+   * is no free register, so allocation must fail even though a victim could
+   * have been spilled. */
+  opts.forbid_spills = 1;
+  lang_ir_issues_init(&issues);
+  rc = lang_ssa_allocate_registers(&fx.fn, &fx.lv, &opts, &ra, &issues);
+  check(rc != 0, "forbid_spills rejects victim-eviction pressure");
+  check(issues.count > 0 &&
+            strcmp(issues.items[0].code, "E0000") == 0,
+        "forbid_spills victim failure reports E0000");
+  if (issues.count > 0) {
+    check(strstr(issues.items[0].message, "spilling is forbidden") != NULL,
+          "forbid_spills victim failure explains spilling");
+  }
+  check(ra.n_spills == 0u && ra.spill_frame_bytes == 0u,
+        "failed forbid_spills leaves no spill state");
+  lang_ir_issues_free(&issues);
+
+  /* A third register avoids pressure and succeeds with forbid_spills. */
+  opts.max_gpr = 3u;
+  lang_ir_issues_init(&issues);
+  rc = lang_ssa_allocate_registers(&fx.fn, &fx.lv, &opts, &ra, &issues);
+  check(rc == 0 && issues.count == 0,
+        "forbid_spills succeeds when a register is free");
+  if (rc == 0) {
+    check(ra.n_spills == 0u, "no spills with sufficient registers");
+    check(validate_alloc(&fx.fn, &fx.lv, &ra),
+          "unspilled allocation valid");
+    lang_ssa_regalloc_free(&ra);
+  }
+  lang_ir_issues_free(&issues);
+
+  /* Smaller aggregate metadata is likewise not allocated per slot. */
+  init_pressure_fixture(&fx, small_arr,
+                        lang_ssa_type_size_bytes(m, small_arr));
+  opts.max_gpr = 2u;
+  opts.forbid_spills = 0;
+  lang_ir_issues_init(&issues);
+  rc = lang_ssa_allocate_registers(&fx.fn, &fx.lv, &opts, &ra, &issues);
+  check(rc == 0, "small-aggregate pressure allocation succeeds");
+  if (rc == 0) {
+    check(ra.n_spills == 1u && ra.spill_frame_bytes == 8u,
+          "64-byte nominal aggregate still uses one 8-byte slot");
+    check(ra.spills[0].size == 8u &&
+              ra.spills[0].type_size_bytes == 64u,
+          "small aggregate slot size vs metadata separated");
+    lang_ssa_regalloc_free(&ra);
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(m);
+}
+
+static void test_cfg_revalidation(void) {
+  LangIrModule *m = new_min_module();
+  check(m != NULL, "revalidation module allocated");
+  if (m == NULL) {
+    return;
+  }
+  LangIrFunction *fn = module_add_func(m, "reval", LIR_T_I32, NULL, 0u, 0u,
+                                       0);
+  check(fn != NULL, "revalidation function added");
+  if (fn == NULL) {
+    lang_ir_module_free(m);
+    return;
+  }
+  fn->n_labels = 2u;
+  /* 0 push bool; 1 jz L0; 2 push 1; 3 jmp L1; 4 L0; 5 push 2; 6 L1; 7 ret */
+  size_t i = fn_add_instr(fn, LIR_PUSH_BOOL, LIR_T_BOOL, 1u, 1u);
+  fn->instrs[i].u64 = 1u;
+  i = fn_add_instr(fn, LIR_JZ, LIR_T_BOOL, 1u, 1u);
+  fn->instrs[i].a = 0u;
+  i = fn_add_instr(fn, LIR_PUSH_I32, LIR_T_I32, 1u, 2u);
+  fn->instrs[i].i64 = 1;
+  i = fn_add_instr(fn, LIR_JMP, LANG_IR_NO_INDEX, 1u, 2u);
+  fn->instrs[i].a = 1u;
+  i = fn_add_instr(fn, LIR_LABEL, LANG_IR_NO_INDEX, 1u, 3u);
+  fn->instrs[i].a = 0u;
+  i = fn_add_instr(fn, LIR_PUSH_I32, LIR_T_I32, 1u, 3u);
+  fn->instrs[i].i64 = 2;
+  i = fn_add_instr(fn, LIR_LABEL, LANG_IR_NO_INDEX, 1u, 4u);
+  fn->instrs[i].a = 1u;
+  (void)fn_add_instr(fn, LIR_RET, LIR_T_I32, 1u, 4u);
+
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangSsaCfg cfg;
+  int rc = lang_ssa_build_cfg(m, 0u, &cfg, &issues);
+  check(rc == 0 && issues.count == 0, "revalidation CFG built");
+  if (rc != 0 || cfg.n_blocks < 4u) {
+    lang_ir_issues_free(&issues);
+    if (rc == 0) {
+      lang_ssa_cfg_free(&cfg);
+    }
+    lang_ir_module_free(m);
+    return;
+  }
+  rc = lang_ssa_validate_cfg(m, &cfg, &issues);
+  check(rc == 0 && issues.count == 0, "first CFG validation succeeds");
+  uint32_t saved_max = cfg.max_stack_depth;
+  uint32_t ret_block = 0u;
+  int found_ret = 0;
+  for (size_t b = 0; b < cfg.n_blocks; b++) {
+    if (cfg.blocks[b].entry_depth > 0u) {
+      ret_block = (uint32_t)b;
+      found_ret = 1;
+    }
+  }
+  check(found_ret && cfg.blocks[ret_block].entry_depth == 1u &&
+            cfg.blocks[ret_block].n_entry_types == 1u &&
+            cfg.blocks[ret_block].entry_types != NULL &&
+            cfg.blocks[ret_block].entry_types[0] == LIR_T_I32,
+        "join block entry types populated");
+
+  /* Repeated validation on the unchanged CFG is safe and reproduces the
+   * same metadata (no leak under sanitizers, no depth drift). */
+  rc = lang_ssa_validate_cfg(m, &cfg, &issues);
+  check(rc == 0 && issues.count == 0, "repeat CFG validation succeeds");
+  check(cfg.max_stack_depth == saved_max,
+        "repeat validation max depth unchanged");
+  check(cfg.blocks[ret_block].entry_depth == 1u &&
+            cfg.blocks[ret_block].n_entry_types == 1u &&
+            cfg.blocks[ret_block].entry_types != NULL &&
+            cfg.blocks[ret_block].entry_types[0] == LIR_T_I32,
+        "repeat validation recomputes entry types");
+
+  /* Editing the CFG so blocks become unreachable must clear stale
+   * validation metadata from the previous run. */
+  size_t saved_succs = cfg.blocks[0].n_succs;
+  check(saved_succs >= 1u, "entry block has successors");
+  cfg.blocks[0].n_succs = 0u;
+  rc = lang_ssa_validate_cfg(m, &cfg, &issues);
+  cfg.blocks[0].n_succs = saved_succs;
+  check(rc == 0 && issues.count == 0,
+        "validation after CFG edit succeeds");
+  check(cfg.blocks[ret_block].entry_depth == LANG_SSA_DEPTH_UNKNOWN,
+        "stale entry depth cleared on revalidation");
+  check(cfg.blocks[ret_block].entry_types == NULL &&
+            cfg.blocks[ret_block].n_entry_types == 0u,
+        "stale entry types cleared on revalidation");
+
+  lang_ssa_cfg_free(&cfg);
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(m);
+}
+
 static void test_malformed_and_unreachable(void) {
   /* Unreachable dead block after return. */
   {
@@ -1401,6 +1710,8 @@ static void test_manual_misc_ops(void) {
 int main(void) {
   test_register_metadata();
   test_manual_loop();
+  test_spill_slot_size_and_forbid_spills();
+  test_cfg_revalidation();
   test_lowered_programs();
   test_manual_misc_ops();
   test_malformed_and_unreachable();

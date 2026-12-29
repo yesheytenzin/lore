@@ -350,7 +350,12 @@ void size_pass_result_free(SpResult *result);
  * live result without freeing it first).  Returns SP_OK (0) on success or a
  * negative SpError.  On error `out` is left as an empty initialized result
  * and may still be passed to size_pass_result_free().  `input` and all
- * buffers it points to are read-only and remain owned by the caller. */
+ * buffers it points to are read-only and remain owned by the caller.
+ *
+ * Empty inputs/results (no sections, or no surviving items/sections) are
+ * valid and return SP_OK: counts are zero, `image_size` is 0 and tables with
+ * zero entries are NULL.  Zero-count allocations are never reported as
+ * SP_ERR_NOMEM. */
 int size_pass_run(const SpInput *input, SpResult *out);
 
 #ifdef __cplusplus

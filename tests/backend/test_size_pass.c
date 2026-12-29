@@ -1282,6 +1282,150 @@ static void test_determinism(void)
 /* Test 6: validation errors fail closed                                  */
 /* ---------------------------------------------------------------------- */
 
+static void test_empty_and_zero_live_results(void)
+{
+    SpResult res;
+
+    /* Completely empty input: no sections, no items, no entry. */
+    SpInput empty;
+    memset(&empty, 0, sizeof empty);
+    empty.entry_function = SP_NO_INDEX;
+    CHECK(size_pass_run(&empty, &res) == SP_OK);
+    check_result(&empty, &res);
+    CHECK(res.section_count == 0u && res.sections == NULL);
+    CHECK(res.function_count == 0u && res.functions == NULL);
+    CHECK(res.constant_count == 0u && res.constants == NULL);
+    CHECK(res.function_alias_count == 0u && res.function_aliases == NULL);
+    CHECK(res.constant_alias_count == 0u && res.constant_aliases == NULL);
+    CHECK(res.symbol_count == 0u && res.symbols == NULL);
+    CHECK(res.image_size == 0u && res.image_alignment == 1u);
+    CHECK(res.entry_output_function == SP_NO_INDEX);
+    CHECK(res.report.input_section_count == 0u);
+    CHECK(res.report.output_section_count == 0u);
+    CHECK(res.report.dead_section_count == 0u);
+    CHECK(res.report.output_image_bytes == 0u);
+    size_pass_result_free(&res);
+
+    /* A section plus an unreachable function: everything GCs out, leaving
+     * zero output sections/items. This must succeed (not NOMEM or a NULL
+     * sec_offsets dereference) with empty output tables. */
+    SpSection code_sec = {
+        .name = ".text", .kind = SP_SECTION_CODE,
+        .alignment = 16u, .flags = 0u,
+    };
+    static const uint8_t dead_code[4] = { 0xc3, 0x90, 0x90, 0x90 };
+    SpFunction dead_fn = {
+        .name = "dead_fn", .section = 0u, .code = dead_code,
+        .code_len = sizeof dead_code, .alignment = 1u,
+        .relocs = NULL, .reloc_count = 0u,
+    };
+    SpInput dead_only = {
+        .sections = &code_sec, .section_count = 1u,
+        .functions = &dead_fn, .function_count = 1u,
+        .entry_function = SP_NO_INDEX,
+    };
+    CHECK(size_pass_run(&dead_only, &res) == SP_OK);
+    check_result(&dead_only, &res);
+    CHECK(res.section_count == 0u && res.sections == NULL);
+    CHECK(res.function_count == 0u && res.functions == NULL);
+    CHECK(res.function_alias_count == 1u);
+    CHECK(res.function_aliases != NULL);
+    if (res.function_aliases != NULL) {
+        CHECK(res.function_aliases[0].alive == 0u);
+        CHECK(res.function_aliases[0].output_index == SP_NO_INDEX);
+        CHECK(res.function_aliases[0].representative_input == SP_NO_INDEX);
+    }
+    CHECK(res.image_size == 0u);
+    CHECK(res.report.output_section_count == 0u);
+    CHECK(res.report.dead_section_count == 1u);
+    CHECK(res.report.live_function_count == 0u);
+    CHECK(res.report.dead_function_count == 1u);
+    CHECK(res.report.dead_bytes == sizeof dead_code);
+    CHECK(res.report.gross_saved_bytes == sizeof dead_code);
+    size_pass_result_free(&res);
+
+    /* Sections only, none retained: all sections are dead with zero items. */
+    SpInput sections_only = {
+        .sections = &code_sec, .section_count = 1u,
+        .entry_function = SP_NO_INDEX,
+    };
+    CHECK(size_pass_run(&sections_only, &res) == SP_OK);
+    check_result(&sections_only, &res);
+    CHECK(res.section_count == 0u && res.sections == NULL);
+    CHECK(res.report.dead_section_count == 1u);
+    CHECK(res.report.output_image_bytes == 0u);
+    size_pass_result_free(&res);
+
+    /* Retained section with no items survives as an empty zero-size section
+     * (allocation of sec_* tables must work and image_size stays 0). */
+    SpSection kept_sec = code_sec;
+    kept_sec.flags = SP_SECTION_F_RETAIN;
+    kept_sec.alignment = 16u;
+    SpInput retained_only = {
+        .sections = &kept_sec, .section_count = 1u,
+        .entry_function = SP_NO_INDEX,
+    };
+    CHECK(size_pass_run(&retained_only, &res) == SP_OK);
+    check_result(&retained_only, &res);
+    CHECK(res.section_count == 1u && res.sections != NULL);
+    if (res.sections != NULL) {
+        CHECK(res.sections[0].input_index == 0u);
+        CHECK(res.sections[0].size == 0u);
+        CHECK(res.sections[0].offset == 0u);
+        CHECK(res.sections[0].payload_bytes == 0u);
+        CHECK(res.sections[0].padding_bytes == 0u);
+        CHECK(res.sections[0].function_count == 0u);
+        CHECK(res.sections[0].constant_count == 0u);
+        CHECK(res.sections[0].alignment == 16u);
+    }
+    CHECK(res.function_count == 0u && res.functions == NULL);
+    CHECK(res.constant_count == 0u && res.constants == NULL);
+    CHECK(res.image_size == 0u);
+    CHECK(res.image_alignment == 16u);
+    CHECK(res.report.output_section_count == 1u);
+    CHECK(res.report.dead_section_count == 0u);
+    CHECK(res.report.output_image_bytes == 0u);
+    size_pass_result_free(&res);
+
+    /* Retained empty section plus a dead function in a different,
+     * non-retained section: one empty output section survives while the
+     * function is dead, leaving zero live items and one dead alias. */
+    SpSection two_secs[2];
+    two_secs[0] = kept_sec;
+    two_secs[1] = code_sec;
+    SpFunction dead_fn2 = dead_fn;
+    dead_fn2.section = 1u;
+    SpInput retained_dead = {
+        .sections = two_secs, .section_count = 2u,
+        .functions = &dead_fn2, .function_count = 1u,
+        .entry_function = SP_NO_INDEX,
+    };
+    CHECK(size_pass_run(&retained_dead, &res) == SP_OK);
+    check_result(&retained_dead, &res);
+    CHECK(res.section_count == 1u && res.sections != NULL);
+    if (res.sections != NULL) {
+        CHECK(res.sections[0].input_index == 0u);
+        CHECK(res.sections[0].size == 0u);
+        CHECK(res.sections[0].function_count == 0u);
+    }
+    CHECK(res.function_count == 0u && res.functions == NULL);
+    CHECK(res.function_alias_count == 1u &&
+          res.function_aliases != NULL &&
+          res.function_aliases[0].alive == 0u);
+    CHECK(res.image_size == 0u);
+    CHECK(res.report.dead_function_count == 1u);
+    CHECK(res.report.dead_section_count == 1u);
+    size_pass_result_free(&res);
+
+    /* Zero-entry result is still deterministic across repeated runs. */
+    SpResult res2;
+    CHECK(size_pass_run(&retained_only, &res) == SP_OK);
+    CHECK(size_pass_run(&retained_only, &res2) == SP_OK);
+    CHECK(results_equal(&res, &res2));
+    size_pass_result_free(&res);
+    size_pass_result_free(&res2);
+}
+
 static void test_validation_errors(void)
 {
     SpSection sections_ok[2] = {
@@ -1396,6 +1540,7 @@ int main(void)
     test_constant_merging_and_permissions();
     test_constant_relocations_and_retained_section();
     test_determinism();
+    test_empty_and_zero_live_results();
     test_validation_errors();
 
     if (g_failures != 0) {

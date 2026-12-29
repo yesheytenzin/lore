@@ -76,6 +76,19 @@ Every `LIR_STORE_GLOBAL` targeting such a global is rewritten to `LIR_POP`
 including calls, traps and other side effects. The global entry is then
 removed and remaining globals are densely renumbered.
 
+**External visibility assumption.** `LangIrGlobal` has no linkage or export
+attribute, so the pass cannot ask whether a global is externally visible.
+It relies on the conservative structural rule above: only reachable
+`LIR_LOAD_GLOBAL`/`LIR_STORE_GLOBAL` instructions in module function bodies
+can name a module global. Extern declarations are bodyless functions
+(verified to have zero instructions), there is no address-of-global op, and
+every backend emits globals under internal/local names (LLVM
+`internal global`, direct backends `lang_global_<index>`), so code outside
+the module cannot observe or link against them. The decision is isolated in
+`global_externally_visible()` in `min_size.c`; if IR ever gains an export /
+linkage flag or a pointer-to-global operation, that predicate must treat
+such globals as roots so they are never deleted.
+
 After rewriting, a safe local cleanup cancels adjacent pure literal pushes
 consumed by `POP` (`PUSH_*; POP`, stack-neutral and non-trapping; labels are
 kept so a branch target between the pair prevents cancellation). This lets
@@ -131,10 +144,16 @@ their new dense indexes; dead and folded function bodies are freed.
   - string merging is exact-value and read-only;
   - function folding requires exact signature/body equivalence modulo
     recursive call classes and keeps `main`.
-- OOM or internal errors return nonzero with `E0000`. Earlier stages commit
-  valid intermediate transformations, so on a late failure the module may be
-  partially but still semantically equivalent; callers must not continue
+- OOM or internal errors return nonzero with `E0000`. `stats` is zeroed on
+  entry and only published on success, so failures never leave stale or
+  partial statistics. Instruction totals and report subtractions are
+  overflow-checked. Each stage allocates and validates before mutating, so a
+  failing stage leaves its own input intact; earlier stages commit valid
+  intermediate transformations, so on a late failure the module may be
+  partially but still semantically equivalent. Callers must not continue
   compilation on a nonzero return.
+- Dead-global elimination assumes globals are module-private (no IR export
+  attribute exists; see [Dead globals](#2-dead-globals)).
 
 ## Integration with the backend size pass
 
@@ -211,6 +230,10 @@ python3 tests/backend/test_min_size.py
   work).
 - Functions are folded only when structurally identical; functions with
   different but equivalent instruction sequences are not canonicalised.
+- Dead-global elimination cannot detect externally exported globals because
+  the IR has no linkage/export attribute; it is only safe because backends
+  currently keep globals module-private. Adding cross-module visibility to
+  the IR requires extending `global_externally_visible()` first.
 - Wired into the CLI: `lang build --min-size` applies this pass for the
   direct/ARM64/fast emitters and `--emit=ir|asm|obj|elf`; the section-level
   `size_pass` remains a separate foundation for future link-time GC.

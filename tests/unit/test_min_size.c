@@ -615,6 +615,9 @@ static void test_invalid_ir_fails_closed(void) {
   LangIrOp saved_op = m->funcs[0].instrs[0].op;
   m->funcs[0].instrs[0].op = (LangIrOp)999;
   LangIrMinSizeStats st;
+  /* Pre-fill stats with a sentinel so failures must zero, not leave stale
+   * or partially computed statistics behind. */
+  memset(&st, 0xA5, sizeof st);
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
   int rc = lang_ir_min_size_module(m, &st, &issues);
@@ -623,6 +626,9 @@ static void test_invalid_ir_fails_closed(void) {
   if (issues.count > 0) {
     CHECK(strcmp(issues.items[0].code, "E0000") == 0);
   }
+  LangIrMinSizeStats zeroed;
+  memset(&zeroed, 0, sizeof zeroed);
+  CHECK(memcmp(&st, &zeroed, sizeof st) == 0);
   CHECK(m->n_funcs == saved_funcs);
   CHECK(m->n_strings == saved_strings);
   CHECK(m->n_globals == saved_globals);
@@ -647,6 +653,7 @@ static void test_missing_main_fails_closed(void) {
   size_t saved_funcs = m->n_funcs;
   size_t saved_strings = m->n_strings;
   LangIrMinSizeStats st;
+  memset(&st, 0x5A, sizeof st);
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
   int rc = lang_ir_min_size_module(m, &st, &issues);
@@ -655,6 +662,9 @@ static void test_missing_main_fails_closed(void) {
   if (issues.count > 0) {
     CHECK(strcmp(issues.items[0].code, "E0000") == 0);
   }
+  LangIrMinSizeStats zeroed;
+  memset(&zeroed, 0, sizeof zeroed);
+  CHECK(memcmp(&st, &zeroed, sizeof st) == 0);
   CHECK(m->n_funcs == saved_funcs);
   CHECK(m->n_strings == saved_strings);
   lang_ir_issues_free(&issues);
@@ -668,8 +678,12 @@ static void test_null_arguments(void) {
   lang_ir_min_size_stats_init(NULL);
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
+  memset(&st, 0x3C, sizeof st);
   CHECK(lang_ir_min_size_module(NULL, &st, &issues) != 0);
   CHECK(issues.count > 0);
+  LangIrMinSizeStats zeroed;
+  memset(&zeroed, 0, sizeof zeroed);
+  CHECK(memcmp(&st, &zeroed, sizeof st) == 0);
   lang_ir_issues_free(&issues);
   CHECK(lang_ir_min_size_module(NULL, NULL, NULL) != 0);
 }

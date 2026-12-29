@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 BACKEND = SRC / "backend" / "dwarf_line.c"
 HARNESS = ROOT / "tests" / "backend" / "dwarf_line_harness.c"
+BOUNDS_HARNESS = (ROOT / "tests" / "backend" /
+                  "dwarf_line_bounds_harness.c")
 
 CFLAGS = [
     "-std=c11",
@@ -49,6 +51,21 @@ def compile_harness(tmp: Path) -> Path:
         print(res.stdout)
         print(res.stderr)
         fail("harness compilation failed (warnings are errors)")
+    if res.stderr.strip():
+        fail(f"compiler emitted warnings:\n{res.stderr}")
+    return out
+
+
+def compile_bounds_harness(tmp: Path) -> Path:
+    cc = os.environ.get("CC", "cc")
+    out = tmp / "dwarf_line_bounds_harness"
+    cmd = [cc, *CFLAGS, str(BACKEND), str(BOUNDS_HARNESS), "-o", str(out)]
+    print("compile:", " ".join(cmd))
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(res.stdout)
+        print(res.stderr)
+        fail("bounds harness compilation failed (warnings are errors)")
     if res.stderr.strip():
         fail(f"compiler emitted warnings:\n{res.stderr}")
     return out
@@ -249,6 +266,17 @@ def main():
     try:
         harness = compile_harness(tmp)
         run_harness(harness, ["self-check"])
+
+        # DWARF32 unit_length overflow guard boundary checks.
+        bounds_harness = compile_bounds_harness(tmp)
+        bounds_res = subprocess.run([str(bounds_harness)],
+                                    capture_output=True, text=True)
+        sys.stdout.write(bounds_res.stdout)
+        sys.stderr.write(bounds_res.stderr)
+        if bounds_res.returncode != 0:
+            fail("dwarf_line bounds harness failed")
+        if "checks passed" not in bounds_res.stdout:
+            fail(f"unexpected bounds harness output: {bounds_res.stdout!r}")
 
         raw_path = tmp / "sample.debug_line"
         alt_path = tmp / "sample-alt.debug_line"

@@ -13,6 +13,11 @@
 /* Small allocation / arithmetic helpers                                  */
 /* ---------------------------------------------------------------------- */
 
+/* Zero-count allocations return NULL by design: an empty table needs no
+ * storage and zero output counts are valid empty results, not OOM.  A NULL
+ * return therefore only signals failure when count > 0; every call site is
+ * required to guard its allocation with a count check (or a `count > 0`
+ * `if`) before treating NULL as SP_ERR_NOMEM / allocation failure. */
 static void *sp_calloc(size_t count, size_t size)
 {
     if (count == 0u || size == 0u) {
@@ -1120,11 +1125,14 @@ int size_pass_run(const SpInput *input, SpResult *out)
         if (rc != SP_OK) {
             goto cleanup;
         }
-        out->sections = (SpOutputSection *)sp_calloc(out_sec_count,
-                                                     sizeof *out->sections);
-        if (out->sections == NULL) {
-            rc = SP_ERR_NOMEM;
-            goto cleanup;
+        /* Zero surviving sections is a valid empty result, not OOM. */
+        if (out_sec_count > 0u) {
+            out->sections = (SpOutputSection *)sp_calloc(
+                out_sec_count, sizeof *out->sections);
+            if (out->sections == NULL) {
+                rc = SP_ERR_NOMEM;
+                goto cleanup;
+            }
         }
         out->section_count = out_sec_count;
         for (size_t j = 0; j < out_sec_count; j++) {
@@ -1169,28 +1177,37 @@ int size_pass_run(const SpInput *input, SpResult *out)
             goto cleanup;
         }
     }
-    for (size_t c = 0; c < class_count; c++) {
-        uint32_t rep_sec = items[classes[c].rep_item].input_section;
-        uint32_t oi = sec_out[rep_sec];
-        if (oi == SP_NO_INDEX) {
-            rc = SP_ERR_INVALID;
-            goto cleanup;
-        }
-        sec_counts[oi]++;
+    if (class_count > 0u && (sec_out == NULL || out_sec_count == 0u)) {
+        rc = SP_ERR_INVALID;
+        goto cleanup;
     }
-    sec_offsets[0] = 0u;
-    for (size_t i = 0; i < out_sec_count; i++) {
-        rc = sp_add_size(sec_offsets[i], sec_counts[i], &sec_offsets[i + 1u]);
-        if (rc != SP_OK) {
-            goto cleanup;
+    /* Zero output sections/items is a valid empty result: skip all
+     * sec_offsets/sec_counts/sec_pos accesses when nothing survived. */
+    if (out_sec_count > 0u) {
+        for (size_t c = 0; c < class_count; c++) {
+            uint32_t rep_sec = items[classes[c].rep_item].input_section;
+            uint32_t oi = sec_out[rep_sec];
+            if (oi >= out_sec_count) {
+                rc = SP_ERR_INVALID;
+                goto cleanup;
+            }
+            sec_counts[oi]++;
         }
-    }
-    for (size_t c = 0; c < class_count; c++) {
-        uint32_t rep_sec = items[classes[c].rep_item].input_section;
-        uint32_t oi = sec_out[rep_sec];
-        size_t pos = sec_offsets[oi] + sec_pos[oi];
-        sec_pos[oi]++;
-        sec_classes[pos] = (uint32_t)c;
+        sec_offsets[0] = 0u;
+        for (size_t i = 0; i < out_sec_count; i++) {
+            rc = sp_add_size(sec_offsets[i], sec_counts[i],
+                             &sec_offsets[i + 1u]);
+            if (rc != SP_OK) {
+                goto cleanup;
+            }
+        }
+        for (size_t c = 0; c < class_count; c++) {
+            uint32_t rep_sec = items[classes[c].rep_item].input_section;
+            uint32_t oi = sec_out[rep_sec];
+            size_t pos = sec_offsets[oi] + sec_pos[oi];
+            sec_pos[oi]++;
+            sec_classes[pos] = (uint32_t)c;
+        }
     }
     LayoutCtx layout_ctx = { items, classes };
     for (size_t i = 0; i < out_sec_count; i++) {
