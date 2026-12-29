@@ -319,6 +319,127 @@ int lang_type_is_numeric(const LangType *type) {
   return lang_type_is_integer(type) || lang_type_is_float(type);
 }
 
+int lang_type_kind_is_integer(LangTypeKind kind) {
+  switch (kind) {
+    case LANG_TYPE_I8:
+    case LANG_TYPE_I16:
+    case LANG_TYPE_I32:
+    case LANG_TYPE_I64:
+    case LANG_TYPE_ISIZE:
+    case LANG_TYPE_U8:
+    case LANG_TYPE_U16:
+    case LANG_TYPE_U32:
+    case LANG_TYPE_U64:
+    case LANG_TYPE_USIZE:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+int lang_type_kind_is_signed_integer(LangTypeKind kind) {
+  switch (kind) {
+    case LANG_TYPE_I8:
+    case LANG_TYPE_I16:
+    case LANG_TYPE_I32:
+    case LANG_TYPE_I64:
+    case LANG_TYPE_ISIZE:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+unsigned lang_type_kind_int_bits(LangTypeKind kind) {
+  switch (kind) {
+    case LANG_TYPE_I8:
+    case LANG_TYPE_U8:
+      return 8u;
+    case LANG_TYPE_I16:
+    case LANG_TYPE_U16:
+      return 16u;
+    case LANG_TYPE_I32:
+    case LANG_TYPE_U32:
+      return 32u;
+    case LANG_TYPE_I64:
+    case LANG_TYPE_U64:
+    case LANG_TYPE_ISIZE:
+    case LANG_TYPE_USIZE:
+      return 64u;
+    default:
+      return 0u;
+  }
+}
+
+void lang_type_kind_int_bounds(LangTypeKind kind, int64_t *min_signed,
+                               uint64_t *max_unsigned, int *is_signed) {
+  int s = lang_type_kind_is_signed_integer(kind);
+  unsigned bits = lang_type_kind_int_bits(kind);
+  if (is_signed != NULL) {
+    *is_signed = s;
+  }
+  if (bits == 0u) {
+    if (min_signed != NULL) {
+      *min_signed = 0;
+    }
+    if (max_unsigned != NULL) {
+      *max_unsigned = 0;
+    }
+    return;
+  }
+  if (s) {
+    int64_t lo;
+    int64_t hi;
+    if (bits == 64u) {
+      lo = INT64_MIN;
+      hi = INT64_MAX;
+    } else {
+      lo = -((int64_t)1 << (bits - 1u));
+      hi = ((int64_t)1 << (bits - 1u)) - 1;
+    }
+    if (min_signed != NULL) {
+      *min_signed = lo;
+    }
+    if (max_unsigned != NULL) {
+      *max_unsigned = (uint64_t)hi;
+    }
+  } else {
+    uint64_t hi = bits == 64u ? UINT64_MAX : (((uint64_t)1 << bits) - 1u);
+    if (min_signed != NULL) {
+      *min_signed = 0;
+    }
+    if (max_unsigned != NULL) {
+      *max_unsigned = hi;
+    }
+  }
+}
+
+int lang_integer_cast_lossless(LangTypeKind src, LangTypeKind dst) {
+  if (!lang_type_kind_is_integer(src) ||
+      !lang_type_kind_is_integer(dst)) {
+    return 0;
+  }
+  if (src == dst) {
+    return 1;
+  }
+  unsigned sb = lang_type_kind_int_bits(src);
+  unsigned db = lang_type_kind_int_bits(dst);
+  int ss = lang_type_kind_is_signed_integer(src);
+  int ds = lang_type_kind_is_signed_integer(dst);
+  if (ss && ds) {
+    return sb <= db;
+  }
+  if (!ss && !ds) {
+    return sb <= db;
+  }
+  if (!ss && ds) {
+    /* unsigned -> signed requires one extra value bit for the sign */
+    return sb < db;
+  }
+  /* signed -> unsigned is never lossless: negative values may occur */
+  return 0;
+}
+
 LangTryEnumKind lang_enum_try_shape(const LangItem *item, LangTryShape *out) {
   if (out != NULL) {
     out->kind = LANG_TRY_ENUM_NONE;

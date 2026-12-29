@@ -447,9 +447,13 @@ to a fixed-name object.
   `print_bool`, `print_nl`, `eprint_str`, `eprint_nl`, `assert`, `str_len`,
   `str_concat` (pre-registered as a prelude surface by the type checker and
   injected as declarations before IR lowering when not already declared).
-- Casts: numeric/bool `expr as T` is lowered to `LIR_CAST`; narrow integer
-  targets are masked. `unchecked { ... }` blocks execute their body normally
-  on VM and native build; `lang audit` still reports them.
+- Casts: numeric/bool `expr as T` is lowered to `LIR_CAST`; integer narrowing
+  and signedness casts range-check and trap `R0002` "cast out of range" on
+  VM/direct/ARM64/fast/LLVM, while casts inside `unchecked "reason" { ... }`
+  keep the truncating conversion. `unchecked` blocks require a non-empty
+  reason string, optionally accept `requires cond` (checked as `R0004`), and
+  `extern "C"` calls outside `unchecked` are rejected (`E0200`); `lang audit`
+  still reports every block.
 - `main` returning `void` or an integer type, with no parameters.
 
 ## Imports and module linking

@@ -2331,6 +2331,40 @@ static void emit_f64_round_f32_fp(Cg *cg) {
   e_fmov_x_from_d(cg, A64_X9, A64_D0);
 }
 
+/* Check that the integer in x9 fits the destination integer kind. Traps
+ * R0002 "cast out of range" on failure. */
+static void emit_int_cast_range_check(Cg *cg, LangTypeKind src_kind,
+                                      LangTypeKind dst_kind) {
+  int src_signed = lang_type_kind_is_signed_integer(src_kind);
+  int dst_signed = 0;
+  int64_t min_s = 0;
+  uint64_t max_u = 0;
+  lang_type_kind_int_bounds(dst_kind, &min_s, &max_u, &dst_signed);
+  if (src_signed) {
+    if (!dst_signed) {
+      emit_trap_if(cg, A64_COND_MI, cg->trap_cast);
+      if (max_u != UINT64_MAX && max_u <= (uint64_t)INT64_MAX) {
+        e_mov_imm(cg, A64_X10, max_u);
+        e_cmp_reg(cg, A64_X9, A64_X10);
+        emit_trap_if(cg, A64_COND_GT, cg->trap_cast);
+      }
+    } else {
+      e_mov_imm(cg, A64_X10, (uint64_t)min_s);
+      e_cmp_reg(cg, A64_X9, A64_X10);
+      emit_trap_if(cg, A64_COND_LT, cg->trap_cast);
+      if (max_u != (uint64_t)INT64_MAX) {
+        e_mov_imm(cg, A64_X10, max_u);
+        e_cmp_reg(cg, A64_X9, A64_X10);
+        emit_trap_if(cg, A64_COND_GT, cg->trap_cast);
+      }
+    }
+  } else if (max_u != UINT64_MAX) {
+    e_mov_imm(cg, A64_X10, max_u);
+    e_cmp_reg(cg, A64_X9, A64_X10);
+    emit_trap_if(cg, A64_COND_HI, cg->trap_cast);
+  }
+}
+
 /* Emit integer conversion/cast in x9 (input and output) for source IR type
  * src_type and target described by `in`. */
 static void emit_cast_value(FnGen *g, const LangIrInstr *in,
@@ -2338,6 +2372,14 @@ static void emit_cast_value(FnGen *g, const LangIrInstr *in,
   Cg *cg = g->cg;
   uint32_t dst_type = in->type;
   uint32_t target_kind = in->a;
+  int unchecked = (in->b & LANG_IR_CAST_UNCHECKED) != 0u;
+  LangTypeKind src_kind = lang_ir_cast_kind(g->mod, src_type, in->b);
+  LangTypeKind dst_kind = lang_ir_cast_kind(g->mod, dst_type, target_kind);
+  if (lang_type_kind_is_integer(src_kind) &&
+      lang_type_kind_is_integer(dst_kind) && !unchecked &&
+      !lang_integer_cast_lossless(src_kind, dst_kind)) {
+    emit_int_cast_range_check(cg, src_kind, dst_kind);
+  }
   int src_is_f64 = src_type == LIR_T_F64;
   int dst_is_f64 = dst_type == LIR_T_F64;
   int target_unsigned = a64_cast_target_unsigned(target_kind, dst_type);

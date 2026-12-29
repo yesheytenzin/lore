@@ -221,6 +221,7 @@ struct LangExpr {
     struct {
       LangExpr *operand;
       LangType *type;
+      int unchecked; /* cast appeared inside an unchecked block */
     } cast;
     struct {
       LangExpr *operand;
@@ -334,6 +335,7 @@ struct LangStmt {
     } match_stmt;
     struct {
       const char *reason;
+      LangExpr *requires; /* optional precondition expression (NULL if none) */
       LangBlock *body;
     } unchecked_stmt;
   } as;
@@ -508,5 +510,19 @@ int lang_type_is_integer(const LangType *type);
 /* Whether the type is one of the float primitives. */
 int lang_type_is_float(const LangType *type);
 int lang_type_is_numeric(const LangType *type);
+
+/* Integer-kind helpers used by checked cast lowering across the VM and all
+ * native/LLVM backends. */
+int lang_type_kind_is_integer(LangTypeKind kind);
+int lang_type_kind_is_signed_integer(LangTypeKind kind);
+unsigned lang_type_kind_int_bits(LangTypeKind kind);
+/* Target range of an integer kind. For signed targets *min_signed is valid
+ * and *max_unsigned holds the sign-extended-to-uint64 maximum value; for
+ * unsigned targets *min_signed is 0 and *max_unsigned is the maximum. */
+void lang_type_kind_int_bounds(LangTypeKind kind, int64_t *min_signed,
+                               uint64_t *max_unsigned, int *is_signed);
+/* True when every value of `src` is representable in `dst` without a
+ * runtime check (same signedness widening or same kind). */
+int lang_integer_cast_lossless(LangTypeKind src, LangTypeKind dst);
 
 #endif /* LANG_FRONTEND_AST_H */

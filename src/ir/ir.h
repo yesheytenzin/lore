@@ -55,6 +55,8 @@ typedef enum LangIrTypeKind {
 } LangIrTypeKind;
 
 #define LANG_IR_PRIM_COUNT 8u
+#define LANG_IR_CAST_SRC_MASK 0xffu
+#define LANG_IR_CAST_UNCHECKED 0x100u
 #define LANG_IR_NO_INDEX UINT32_MAX
 
 typedef struct LangIrField {
@@ -117,7 +119,9 @@ typedef enum LangIrOp {
   LIR_ARRAY_SET,   /* type = array type; pops array,index,value; pushes array */
   LIR_STR_LEN,     /* pops STR; pushes U32 */
   LIR_STR_GET,     /* pops STR,index; pushes U32 */
-  LIR_CAST,        /* pops numeric/bool; pushes in->type */
+  LIR_CAST,        /* pops numeric/bool; pushes in->type; a = target
+                      LangTypeKind, b = source LangTypeKind |
+                      LANG_IR_CAST_UNCHECKED when inside unchecked */
   LIR_NEG,         /* type = operand/result type */
   LIR_NOT,         /* type = BOOL */
   LIR_BITNOT,      /* type = integer operand/result type */
@@ -253,6 +257,11 @@ int lang_ir_type_is_integer(const LangIrModule *mod, uint32_t type);
 int lang_ir_type_is_signed(const LangIrModule *mod, uint32_t type);
 int lang_ir_type_is_float(const LangIrModule *mod, uint32_t type);
 int lang_ir_type_is_numeric(const LangIrModule *mod, uint32_t type);
+/* Effective source LangTypeKind of a LIR_CAST encoded in `stored` (low 8
+ * bits); falls back to the IR primitive `ir_type` when no source kind was
+ * recorded. */
+LangTypeKind lang_ir_cast_kind(const LangIrModule *mod, uint32_t ir_type,
+                               uint32_t stored);
 void lang_ir_type_format(const LangIrModule *mod, uint32_t type, char *buf,
                          size_t cap);
 

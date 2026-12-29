@@ -2986,11 +2986,54 @@ static int cast_target_unsigned(uint32_t target_kind, uint32_t dst_type) {
   }
 }
 
+/* Check that the integer in RAX fits the destination integer kind. Traps
+ * R0002 "cast out of range" on failure. */
+static void emit_int_cast_range_check(Cg *cg, LangTypeKind src_kind,
+                                      LangTypeKind dst_kind) {
+  int src_signed = lang_type_kind_is_signed_integer(src_kind);
+  int dst_signed = 0;
+  int64_t min_s = 0;
+  uint64_t max_u = 0;
+  lang_type_kind_int_bounds(dst_kind, &min_s, &max_u, &dst_signed);
+  if (src_signed) {
+    if (!dst_signed) {
+      x_test_rr(cg, 1, RAX, RAX);
+      x_jcc_label(cg, CC_S, cg->lbl_trap_cast);
+      if (max_u != UINT64_MAX && max_u <= (uint64_t)INT64_MAX) {
+        x_mov_imm64(cg, RCX, max_u);
+        x_alu_rr(cg, ALU_CMP, 1, RAX, RCX);
+        x_jcc_label(cg, CC_G, cg->lbl_trap_cast);
+      }
+    } else {
+      x_mov_imm64(cg, RCX, (uint64_t)min_s);
+      x_alu_rr(cg, ALU_CMP, 1, RAX, RCX);
+      x_jcc_label(cg, CC_L, cg->lbl_trap_cast);
+      if (max_u != (uint64_t)INT64_MAX) {
+        x_mov_imm64(cg, RCX, max_u);
+        x_alu_rr(cg, ALU_CMP, 1, RAX, RCX);
+        x_jcc_label(cg, CC_G, cg->lbl_trap_cast);
+      }
+    }
+  } else if (max_u != UINT64_MAX) {
+    x_mov_imm64(cg, RCX, max_u);
+    x_alu_rr(cg, ALU_CMP, 1, RAX, RCX);
+    x_jcc_label(cg, CC_A, cg->lbl_trap_cast);
+  }
+}
+
 /* Emit integer conversion/cast in RAX (input and output) for source IR type
  * src_type and destination type/target kind. */
 static void emit_cast_core(Cg *cg, const LangIrModule *mod,
                            uint32_t dst_type, uint32_t target_kind,
-                           uint32_t src_type) {
+                           uint32_t src_type, uint32_t cast_b) {
+  int unchecked = (cast_b & LANG_IR_CAST_UNCHECKED) != 0u;
+  LangTypeKind src_kind = lang_ir_cast_kind(mod, src_type, cast_b);
+  LangTypeKind dst_kind = lang_ir_cast_kind(mod, dst_type, target_kind);
+  if (lang_type_kind_is_integer(src_kind) &&
+      lang_type_kind_is_integer(dst_kind) && !unchecked &&
+      !lang_integer_cast_lossless(src_kind, dst_kind)) {
+    emit_int_cast_range_check(cg, src_kind, dst_kind);
+  }
   int src_is_f64 = src_type == LIR_T_F64;
   int dst_is_f64 = dst_type == LIR_T_F64;
   int narrow = target_kind == (uint32_t)LANG_TYPE_U8 ||
@@ -3093,7 +3136,7 @@ static void emit_cast_core(Cg *cg, const LangIrModule *mod,
 
 static void emit_cast_value(FnGen *g, const LangIrInstr *in,
                             uint32_t src_type) {
-  emit_cast_core(g->cg, g->mod, in->type, in->a, src_type);
+  emit_cast_core(g->cg, g->mod, in->type, in->a, src_type, in->b);
 }
 
 /* Integer binary operation with lhs in RAX, rhs in RCX, result in RAX. */
@@ -5014,7 +5057,7 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
       break;
     case LIR_CAST:
       ssa_load_vreg(p, cg, u0, RAX);
-      emit_cast_core(cg, mod, in->type, in->a, sf->vregs[u0].type);
+      emit_cast_core(cg, mod, in->type, in->a, sf->vregs[u0].type, in->b);
       ssa_store_vreg(p, cg, in->dest, RAX);
       break;
     case LIR_NEG:

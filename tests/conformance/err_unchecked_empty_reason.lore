@@ -1,0 +1,7 @@
+// test: unchecked block with a blank reason string is rejected
+// expect-error: E0001
+fn main() -> i32 {
+  unchecked "   " {
+    return 0;
+  }
+}

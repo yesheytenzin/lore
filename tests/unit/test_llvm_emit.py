@@ -270,12 +270,14 @@ fn main() -> i32 {
   assert(w == 5i64);
   u64 uu = u as u64;
   assert(uu == 4294967295u64);
-  i32 narrow = 300 as u8 as i32;
-  assert(narrow == 44);
-  i32 sn = 255 as i8 as i32;
-  assert(sn == -1);
-  u32 us = 65535 as u16 as u32;
-  assert(us == 65535u32);
+  unchecked "test-only truncating casts" {
+    i32 narrow = 300 as u8 as i32;
+    assert(narrow == 44);
+    i32 sn = 255 as i8 as i32;
+    assert(sn == -1);
+    u32 us = 65535 as u16 as u32;
+    assert(us == 65535u32);
+  }
   return 0;
 }
 """

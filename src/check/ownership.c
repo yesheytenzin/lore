@@ -1035,6 +1035,7 @@ static void pre_stmt(UsePass *u, const LangStmt *st) {
       return;
     }
     case LANG_STMT_UNCHECKED:
+      pre_expr(u, st->as.unchecked_stmt.requires);
       pre_block(u, st->as.unchecked_stmt.body);
       return;
     case LANG_STMT_MATCH: {
@@ -2923,10 +2924,18 @@ static void analyze_stmt_into(Analysis *a, State *st, const LangStmt *stm,
       add_defer(a, stm);
       reach = 1;
       break;
-    case LANG_STMT_UNCHECKED:
+    case LANG_STMT_UNCHECKED: {
+      const LangExpr *req = stm->as.unchecked_stmt.requires;
+      if (req != NULL) {
+        uint32_t saved = a->cur_stmt_end;
+        a->cur_stmt_end = req->span.offset + req->span.length;
+        (void)analyze_expr(a, st, req);
+        a->cur_stmt_end = saved;
+      }
       analyze_block_forward(a, st, stm->as.unchecked_stmt.body, 1, &reach);
       reach = 1;
       break;
+    }
     case LANG_STMT_MATCH:
       reach = analyze_match(a, st, stm);
       break;

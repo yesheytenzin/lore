@@ -1,0 +1,8 @@
+// test: failing unchecked requires precondition traps R0004
+// expect-trap: R0004
+fn main() -> i32 {
+  unchecked "guaranteed non-empty" requires 1 == 2 {
+    return 0;
+  }
+  return 0;
+}

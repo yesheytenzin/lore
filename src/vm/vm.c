@@ -2706,6 +2706,44 @@ static int eval_call(LangVm *vm, const LangExpr *e, Value *out) {
   return -1;
 }
 
+static int vk_to_lang_kind(VKind k, LangTypeKind *out) {
+  switch (k) {
+    case VK_I8:
+      *out = LANG_TYPE_I8;
+      return 1;
+    case VK_I16:
+      *out = LANG_TYPE_I16;
+      return 1;
+    case VK_I32:
+    case VK_INT_ANY:
+      *out = LANG_TYPE_I32;
+      return 1;
+    case VK_I64:
+      *out = LANG_TYPE_I64;
+      return 1;
+    case VK_ISIZE:
+      *out = LANG_TYPE_ISIZE;
+      return 1;
+    case VK_U8:
+      *out = LANG_TYPE_U8;
+      return 1;
+    case VK_U16:
+      *out = LANG_TYPE_U16;
+      return 1;
+    case VK_U32:
+      *out = LANG_TYPE_U32;
+      return 1;
+    case VK_U64:
+      *out = LANG_TYPE_U64;
+      return 1;
+    case VK_USIZE:
+      *out = LANG_TYPE_USIZE;
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 static int eval_cast(LangVm *vm, const LangExpr *e, Value *out) {
   Value v;
   int rc = eval_expr(vm, e->as.cast.operand, NULL, &v);
@@ -2767,6 +2805,33 @@ static int eval_cast(LangVm *vm, const LangExpr *e, Value *out) {
       out->kind = tk;
       out->as.f = d;
       return EVAL_OK;
+    }
+    LangTypeKind src_kind = LANG_TYPE_VOID;
+    LangTypeKind dst_kind = tt->kind;
+    if (!e->as.cast.unchecked && lang_type_kind_is_integer(dst_kind) &&
+        vk_to_lang_kind(v.kind, &src_kind) &&
+        !lang_integer_cast_lossless(src_kind, dst_kind)) {
+      int64_t min_s = 0;
+      uint64_t max_u = 0;
+      int dst_signed = 0;
+      lang_type_kind_int_bounds(dst_kind, &min_s, &max_u, &dst_signed);
+      int bad = 0;
+      if (vk_is_signed_int(v.kind)) {
+        int64_t sv = (int64_t)v.as.u;
+        if (dst_signed) {
+          int64_t max_s = (int64_t)max_u;
+          bad = sv < min_s || sv > max_s;
+        } else {
+          bad = sv < 0 || (uint64_t)sv > max_u;
+        }
+      } else {
+        uint64_t uv = v.as.u;
+        bad = uv > max_u;
+      }
+      if (bad) {
+        vm_trap(vm, "R0002", "cast out of range", e->span);
+        return EVAL_ABORT;
+      }
     }
     *out = int_from_bits(tk, v.as.u);
     return EVAL_OK;
@@ -3724,8 +3789,29 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
       vm->error_exit = 0;
       vm->flow_label = st->as.break_continue.label;
       return FLOW_CONTINUE;
-    case LANG_STMT_UNCHECKED:
+    case LANG_STMT_UNCHECKED: {
+      const LangExpr *req = st->as.unchecked_stmt.requires;
+      if (req != NULL) {
+        Value rv;
+        int rc = eval_expr(vm, req, NULL, &rv);
+        if (rc == EVAL_FLOW) {
+          return take_pending(vm);
+        }
+        if (rc != EVAL_OK) {
+          return FLOW_ABORT;
+        }
+        if (rv.kind != VK_BOOL) {
+          vm_error(vm, "E0200", req->span,
+                   "unchecked requires condition must be bool");
+          return FLOW_ABORT;
+        }
+        if (!rv.as.b) {
+          vm_trap(vm, "R0004", "contract violation", req->span);
+          return FLOW_ABORT;
+        }
+      }
       return exec_block(vm, st->as.unchecked_stmt.body);
+    }
     case LANG_STMT_DEFER:
       return FLOW_NORMAL;
     case LANG_STMT_MATCH: {

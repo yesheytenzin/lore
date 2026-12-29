@@ -1,0 +1,10 @@
+// test: checked narrowing and signedness casts succeed when in range
+fn main() -> i32 {
+  i64 a = 300;
+  u16 b = a as u16;
+  i32 c = 42;
+  i64 d = c as i64;
+  u32 e = 7u32;
+  i64 f = e as i64;
+  return (b as i32) + (d as i32) + (f as i32) - 349;
+}

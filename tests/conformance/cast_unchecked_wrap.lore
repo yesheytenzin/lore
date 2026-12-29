@@ -1,0 +1,9 @@
+// test: unchecked block permits truncating integer casts
+fn main() -> i32 {
+  i64 a = 300;
+  u8 b = 0;
+  unchecked "test truncation" {
+    b = a as u8;
+  }
+  return (b as i32) - 44;
+}

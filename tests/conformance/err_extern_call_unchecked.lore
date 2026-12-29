@@ -1,0 +1,6 @@
+// test: calling a C extern function outside unchecked is rejected
+// expect-error: E0200
+extern "C" fn c_helper(x: i32) -> i32;
+fn main() -> i32 {
+  return c_helper(1);
+}

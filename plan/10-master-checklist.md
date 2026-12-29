@@ -54,8 +54,8 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [x] 40. `const`/global loading in IR/direct/LLVM (IR `LOAD_GLOBAL`/`STORE_GLOBAL`, data initializers, direct/ARM64/fast/LLVM/VM tests and reproducibility coverage)
 - [x] 41. `lang check` accepting struct constructors (`Point(3,4)`) and builtin prelude
 - [~] 42. Remove `extern "lang"` boilerplate; builtin prelude surface added, full print/println/assert_eq unification pending
-- [ ] 43. Checked narrowing casts; float→int trap parity direct/LLVM
-- [ ] 44. `unchecked` requires cond precondition, `unchecked impl`, unsafe-op gating enforcement
+- [x] 43. Checked narrowing casts; float→int trap parity direct/LLVM (integer narrowing/signedness casts trap `R0002` out of range in VM/IR/direct/ARM64/fast/LLVM; LLVM gained NaN/inf/range float→int checks and signed/unsigned parity; unchecked blocks retain truncating casts; conformance/differential parity fixtures added)
+- [~] 44. `unchecked` requires cond precondition, `unchecked impl`, unsafe-op gating enforcement (non-empty reason string required at parse/sema; optional `requires cond` precondition accepted before block or as first block statement, runtime-checked `R0004` across VM/direct/ARM64/fast/LLVM; direct calls to non-`lang` extern/FFI functions outside `unchecked` rejected `E0200`; remaining: `unchecked impl`, raw-pointer/unsafe primitive gating once raw pointer types exist, verify/waiver recording integration)
 - [x] 45. Module privacy E0371 / `pub` enforcement (declarations, types, functions, imports, public interface/field leak checks; loader propagation + single-file linked check)
 - [x] 46. `self::`/`super::`, import aliases, wildcards, re-exports (`import`/`use`, `as`, `::*`, `pub import`/`pub use`, transitive re-exports, cycle/missing/collision diagnostics, LSP indexing)
 - [x] 47. `lang check` single-file import linking

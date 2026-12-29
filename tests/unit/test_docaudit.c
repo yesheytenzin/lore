@@ -836,7 +836,7 @@ static void test_audit(void) {
   CHECK(cap_begin(&cap, STDOUT_FILENO));
   rc = lang_audit_file(path, 1);
   json = cap_end(&cap);
-  CHECK(rc == 1);
+  CHECK(rc == 0);
   CHECK(json != NULL);
   if (json != NULL) {
     CHECK(strstr(json, "\"summary\":{\"unchecked\":1,\"extern\":1,"

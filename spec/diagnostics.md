@@ -41,9 +41,9 @@ runtime traps), `2` usage error.
 | Code | Name | Meaning |
 |---|---|---|
 | `R0001` | `bounds_error` | Index out of bounds of array/slice. |
-| `R0002` | `overflow` | Checked arithmetic overflow/underflow. |
+| `R0002` | `overflow` | Checked arithmetic overflow/underflow and out-of-range integer/float-to-int casts. |
 | `R0003` | `divide_by_zero` | Division or remainder by zero. |
-| `R0004` | `contract_violation` | Runtime contract check failed (`requires`/`ensures`/`invariant`/`decreases`). |
+| `R0004` | `contract_violation` | Runtime contract check failed (`requires`/`ensures`/`invariant`/`decreases`, including `unchecked requires`). |
 
 (Reserved for later phases: unwrap error, invalid cast, allocation failure,
 unreachable, concurrency boundary.)

@@ -1,0 +1,7 @@
+// test: negative signed-to-unsigned cast traps R0002
+// expect-trap: R0002
+fn main() -> i32 {
+  i32 a = -1;
+  u32 b = a as u32;
+  return b as i32;
+}

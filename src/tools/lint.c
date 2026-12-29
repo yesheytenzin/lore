@@ -360,6 +360,7 @@ static void walk_stmt(LintCtx *ctx, const LangStmt *st) {
       walk_block(ctx, st->as.defer_stmt.body);
       break;
     case LANG_STMT_UNCHECKED:
+      walk_expr(ctx, st->as.unchecked_stmt.requires);
       walk_block(ctx, st->as.unchecked_stmt.body);
       break;
     case LANG_STMT_MATCH:

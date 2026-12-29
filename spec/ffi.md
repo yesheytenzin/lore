@@ -19,7 +19,8 @@ or documented (`07-memory.md` §07.10, `plan/06-safety.md` §4).
   resource handles, and enums without a fixed representation are rejected.
 - Calling an `extern` function MUST occur inside an `unchecked` block with a
   reason (and `requires` when an invariant is needed); the call site records
-  a waiver entry (`§07.10`). Direct calls outside `unchecked` are rejected.
+  a waiver entry (`§07.10`). Direct calls outside `unchecked` are rejected
+  (`E0200`; compiler-internal `extern "lang"` builtins are exempt).
 - An `extern` function may be called only after the runtime/linker resolves
   it; unresolved symbols are link errors (exit `1`), not runtime traps.
   `extern` declarations may be `pub` to expose to other modules, but the

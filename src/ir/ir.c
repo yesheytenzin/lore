@@ -207,6 +207,34 @@ int lang_ir_type_is_numeric(const LangIrModule *mod, uint32_t type) {
          lang_ir_type_is_float(mod, type);
 }
 
+LangTypeKind lang_ir_cast_kind(const LangIrModule *mod, uint32_t ir_type,
+                               uint32_t stored) {
+  LangTypeKind k = (LangTypeKind)(stored & LANG_IR_CAST_SRC_MASK);
+  if (k == LANG_TYPE_BOOL || k == LANG_TYPE_F32 || k == LANG_TYPE_F64 ||
+      lang_type_kind_is_integer(k)) {
+    return k;
+  }
+  if (mod == NULL || ir_type >= mod->n_types) {
+    return LANG_TYPE_VOID;
+  }
+  switch (mod->types[ir_type].kind) {
+    case LIR_T_BOOL:
+      return LANG_TYPE_BOOL;
+    case LIR_T_I32:
+      return LANG_TYPE_I32;
+    case LIR_T_I64:
+      return LANG_TYPE_I64;
+    case LIR_T_U32:
+      return LANG_TYPE_U32;
+    case LIR_T_U64:
+      return LANG_TYPE_U64;
+    case LIR_T_F64:
+      return LANG_TYPE_F64;
+    default:
+      return LANG_TYPE_VOID;
+  }
+}
+
 void lang_ir_type_format(const LangIrModule *mod, uint32_t type, char *buf,
                          size_t cap) {
   if (cap == 0) {
@@ -773,6 +801,7 @@ static void str_rewrite_stmt(LangModule *mod, StrScope *sc, LangStmt *st) {
       str_rewrite_block(mod, sc, st->as.defer_stmt.body);
       break;
     case LANG_STMT_UNCHECKED:
+      (void)str_rewrite_expr(mod, sc, st->as.unchecked_stmt.requires);
       str_rewrite_block(mod, sc, st->as.unchecked_stmt.body);
       break;
     case LANG_STMT_MATCH: {
@@ -933,6 +962,7 @@ static void rewrite_ctor_block(LangModule *mod, LangBlock *blk) {
         rewrite_ctor_block(mod, st->as.defer_stmt.body);
         break;
       case LANG_STMT_UNCHECKED:
+        rewrite_ctor_expr(mod, st->as.unchecked_stmt.requires);
         rewrite_ctor_block(mod, st->as.unchecked_stmt.body);
         break;
       case LANG_STMT_MATCH:
@@ -1132,7 +1162,7 @@ int lang_ir_inject_builtins(LangModule *mod) {
       }
     }
     it->as.extern_decl.extern_name =
-        (const char *)lang_arena_strndup(&mod->arena, "C", 1u);
+        (const char *)lang_arena_strndup(&mod->arena, "lang", 4u);
     if (it->as.extern_decl.extern_name == NULL) {
       free(add);
       return 1;
@@ -1205,7 +1235,7 @@ int lang_ir_inject_builtins(LangModule *mod) {
       }
     }
     it->as.extern_decl.extern_name =
-        (const char *)lang_arena_strndup(&mod->arena, "C", 1u);
+        (const char *)lang_arena_strndup(&mod->arena, "lang", 4u);
     if (it->as.extern_decl.extern_name == NULL) {
       free(add);
       return 1;
@@ -1290,7 +1320,7 @@ int lang_ir_inject_builtins(LangModule *mod) {
       params[pi].type = pt;
     }
     it->as.extern_decl.extern_name =
-        (const char *)lang_arena_strndup(&mod->arena, "C", 1u);
+        (const char *)lang_arena_strndup(&mod->arena, "lang", 4u);
     if (it->as.extern_decl.extern_name == NULL) {
       free(add);
       return 1;
@@ -4443,6 +4473,14 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
       }
       F->fn->instrs[ci].a =
           e->as.cast.type != NULL ? (uint32_t)e->as.cast.type->kind : 0u;
+      LangType *src_t = e->as.cast.operand != NULL
+                            ? e->as.cast.operand->type
+                            : NULL;
+      uint32_t src_kind =
+          src_t != NULL ? (uint32_t)src_t->kind : (uint32_t)LANG_TYPE_VOID;
+      F->fn->instrs[ci].b =
+          src_kind |
+          (e->as.cast.unchecked ? (uint32_t)LANG_IR_CAST_UNCHECKED : 0u);
       return 0;
     }
     case LANG_EXPR_TRY:
@@ -5076,8 +5114,18 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
       F->fn->instrs[j].a = target;
       return 0;
     }
-    case LANG_STMT_UNCHECKED:
+    case LANG_STMT_UNCHECKED: {
+      if (st->as.unchecked_stmt.requires != NULL) {
+        if (lower_expr(F, st->as.unchecked_stmt.requires) != 0) {
+          return 1;
+        }
+        if (fn_emit_contract_check(F, st->as.unchecked_stmt.requires->span) !=
+            0) {
+          return 1;
+        }
+      }
       return lower_block(F, st->as.unchecked_stmt.body);
+    }
     case LANG_STMT_DEFER:
       return fn_add_defer(F, st);
     case LANG_STMT_MATCH:
@@ -5478,6 +5526,7 @@ static void reach_block(ReachCtx *rc, const LangBlock *blk) {
         reach_block(rc, st->as.defer_stmt.body);
         break;
       case LANG_STMT_UNCHECKED:
+        reach_expr(rc, st->as.unchecked_stmt.requires);
         reach_block(rc, st->as.unchecked_stmt.body);
         break;
       case LANG_STMT_MATCH:

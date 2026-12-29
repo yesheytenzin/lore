@@ -1404,8 +1404,10 @@ fn main() -> i32 {
         write_lore(ext_src, """
 extern "C" fn helper(x: i32) -> i32;
 fn main() -> i32 {
-  print_i32(helper(5));
-  print_nl();
+  unchecked "external helper" {
+    print_i32(helper(5));
+    print_nl();
+  }
   return 0;
 }
 """)

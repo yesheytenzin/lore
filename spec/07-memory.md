@@ -244,9 +244,11 @@ in ordinary source).
   functions, unchecked indexing/overflow, FFI ownership escapes) MUST occur
   only inside a lexical `unchecked "reason" { ... }` block (`§06.1`,
   `plan/06-safety.md` §4).
-- An `unchecked` block MAY carry a `requires cond` precondition and SHOULD
-  have either a machine-discharged precondition (`lang verify`) or an
-  adjacent `// invariant: ...` documentation plus a conformance test. Every
+- `unchecked` blocks require a non-empty reason string. An `unchecked` block
+  MAY carry a `requires cond` precondition (after the reason string or as the
+  first statement of the block); a failing precondition traps `R0004`.
+  Blocks SHOULD have either a machine-discharged precondition (`lang verify`)
+  or an adjacent `// invariant: ...` documentation plus a conformance test. Every
   block is recorded (file, span, reason, waived checks) into
   `build/verify/waivers.json`.
 - `lang audit` and `verify` fail on missing justifications unless policy

@@ -1545,6 +1545,7 @@ static void rewrite_block(ModuleRec *rec, LangBlock *blk) {
         rewrite_block(rec, st->as.defer_stmt.body);
         break;
       case LANG_STMT_UNCHECKED:
+        rewrite_expr(rec, st->as.unchecked_stmt.requires);
         rewrite_block(rec, st->as.unchecked_stmt.body);
         break;
       case LANG_STMT_MATCH:

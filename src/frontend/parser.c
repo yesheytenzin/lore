@@ -24,6 +24,7 @@ typedef struct Parser {
   LangItem **tmp_items;
   size_t n_items;
   size_t cap_items;
+  unsigned unchecked_depth;
 } Parser;
 
 static LangType *parse_type(Parser *p);
@@ -32,6 +33,7 @@ static LangExpr *parse_expr(Parser *p);
 static LangExpr *parse_postfix(Parser *p);
 static LangStmt *parse_stmt(Parser *p);
 static LangBlock *parse_block(Parser *p);
+static LangBlock *parse_block_impl(Parser *p, LangExpr **out_requires);
 static LangItem *parse_item(Parser *p);
 static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
                                int signature_only);
@@ -1170,6 +1172,7 @@ static LangExpr *parse_cast_suffix(Parser *p, LangExpr *e) {
     }
     c->as.cast.operand = e;
     c->as.cast.type = t;
+    c->as.cast.unchecked = p->unchecked_depth > 0 ? 1 : 0;
     e = c;
   }
   return e;
@@ -1622,6 +1625,10 @@ static LangExpr *parse_expr(Parser *p) {
 /* ---- statements ------------------------------------------------------- */
 
 static LangBlock *parse_block(Parser *p) {
+  return parse_block_impl(p, NULL);
+}
+
+static LangBlock *parse_block_impl(Parser *p, LangExpr **out_requires) {
   if (p->failed) {
     return NULL;
   }
@@ -1632,6 +1639,20 @@ static LangBlock *parse_block(Parser *p) {
   if (expect_tok(p, LANG_TOK_LBRACE, "'{'") == NULL) {
     depth_pop(p);
     return NULL;
+  }
+  if (out_requires != NULL &&
+      tok_is_ident(p, peek(p), "requires")) {
+    advance(p); /* contextual precondition head */
+    LangExpr *req = parse_expr(p);
+    if (req == NULL) {
+      depth_pop(p);
+      return NULL;
+    }
+    if (expect_tok(p, LANG_TOK_SEMI, "';'") == NULL) {
+      depth_pop(p);
+      return NULL;
+    }
+    *out_requires = req;
   }
   LangStmt **stmts = NULL;
   size_t count = 0;
@@ -1947,19 +1968,53 @@ static LangStmt *parse_stmt(Parser *p) {
     case LANG_TOK_KW_UNCHECKED: {
       advance(p);
       const char *reason = NULL;
-      if (check(p, LANG_TOK_STRING)) {
-        const LangToken *rt = advance(p);
-        size_t rlen = 0;
-        const char *decoded = decode_string_token(p, rt, &rlen);
-        if (decoded == NULL) {
+      if (!check(p, LANG_TOK_STRING)) {
+        parse_error_at(p, peek(p), "E0001",
+                       "unchecked block requires a non-empty reason string");
+        break;
+      }
+      const LangToken *rt = advance(p);
+      size_t rlen = 0;
+      const char *decoded = decode_string_token(p, rt, &rlen);
+      if (decoded == NULL) {
+        break;
+      }
+      int has_nonspace = 0;
+      for (size_t i = 0; i < rlen; i++) {
+        unsigned char ch = (unsigned char)decoded[i];
+        if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r') {
+          has_nonspace = 1;
           break;
         }
-        reason = decoded;
-        (void)rlen;
       }
-      LangBlock *body = parse_block(p);
+      if (!has_nonspace) {
+        parse_error_at(p, rt, "E0001",
+                       "unchecked block requires a non-empty reason string");
+        break;
+      }
+      reason = decoded;
+      LangExpr *requires = NULL;
+      if (tok_is_ident(p, peek(p), "requires")) {
+        advance(p);
+        requires = parse_expr(p);
+        if (requires == NULL) {
+          break;
+        }
+      }
+      p->unchecked_depth++;
+      LangExpr *body_requires = NULL;
+      LangBlock *body = parse_block_impl(p, &body_requires);
+      p->unchecked_depth--;
       if (body == NULL) {
         break;
+      }
+      if (requires != NULL && body_requires != NULL) {
+        parse_error_at(p, rt, "E0001",
+                       "unchecked block has more than one requires clause");
+        break;
+      }
+      if (body_requires != NULL) {
+        requires = body_requires;
       }
       LangStmt *st = new_stmt(p, LANG_STMT_UNCHECKED,
                               span_join(tok_span(tok), body->span));
@@ -1967,6 +2022,7 @@ static LangStmt *parse_stmt(Parser *p) {
         break;
       }
       st->as.unchecked_stmt.reason = reason;
+      st->as.unchecked_stmt.requires = requires;
       st->as.unchecked_stmt.body = body;
       result = st;
       break;

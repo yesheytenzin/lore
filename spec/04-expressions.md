@@ -101,12 +101,13 @@ Precedence is C-like, highest first:
 - `expr as T` is the only conversion syntax; there are no implicit numeric
   conversions (`E0200`).
 - Integer widening casts are lossless and may be elided. Integer narrowing
-  and signedness casts MUST either be checked at runtime (trapping with a
-  reserved "invalid cast" code, planned R-series) or be written inside an
-  `unchecked` block with a discharged range precondition (`§07.10`).
+  and signedness casts are checked at runtime and trap `R0002` "cast out of
+  range" when the source value is not representable in the target; inside an
+  `unchecked` block with a discharged range precondition they retain the
+  explicit truncating conversion (`§07.10`).
 - Integer-to-float and float-to-integer casts are explicit. Float-to-int
-  traps with the reserved invalid-cast trap when out of range or NaN,
-  unless inside `unchecked` with a precondition.
+  traps `R0002` "cast out of range" when out of range or NaN, consistently
+  in the VM, direct x86-64/ARM64, fast, and LLVM backends.
 - Bool-to-integer is explicit; integer-to-bool is not allowed (`E0200`).
 - Casts between `view T` and `view mut T` are forbidden; removing mutability
   requires an explicit borrow expression (`§04.7`) and never a cast.

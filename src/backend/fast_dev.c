@@ -1835,11 +1835,54 @@ static void fd_emit_f64_cast_to_int(EmitCtx *g, int target_unsigned) {
   fd_label_def(fd, lbl_done);
 }
 
+static void fd_emit_int_cast_range_check(EmitCtx *g,
+                                         LangTypeKind src_kind,
+                                         LangTypeKind dst_kind) {
+  Fd *fd = g->fd;
+  int src_signed = lang_type_kind_is_signed_integer(src_kind);
+  int dst_signed = 0;
+  int64_t min_s = 0;
+  uint64_t max_u = 0;
+  lang_type_kind_int_bounds(dst_kind, &min_s, &max_u, &dst_signed);
+  if (src_signed) {
+    if (!dst_signed) {
+      fd_plain(fd, TPL_TEST_RAX_RAX);
+      fd_emit_label(fd, TPL_JS_REL32, fd->lbl_trap_cast);
+      if (max_u != UINT64_MAX && max_u <= (uint64_t)INT64_MAX) {
+        fd_imm64(fd, TPL_MOV_IMM64_RDX, max_u);
+        fd_plain(fd, TPL_CMP_RAX_RDX);
+        fd_emit_label(fd, TPL_JG_REL32, fd->lbl_trap_cast);
+      }
+    } else {
+      fd_imm64(fd, TPL_MOV_IMM64_RDX, (uint64_t)min_s);
+      fd_plain(fd, TPL_CMP_RAX_RDX);
+      fd_emit_label(fd, TPL_JL_REL32, fd->lbl_trap_cast);
+      if (max_u != (uint64_t)INT64_MAX) {
+        fd_imm64(fd, TPL_MOV_IMM64_RDX, max_u);
+        fd_plain(fd, TPL_CMP_RAX_RDX);
+        fd_emit_label(fd, TPL_JG_REL32, fd->lbl_trap_cast);
+      }
+    }
+  } else if (max_u != UINT64_MAX) {
+    fd_imm64(fd, TPL_MOV_IMM64_RDX, max_u);
+    fd_plain(fd, TPL_CMP_RAX_RDX);
+    fd_emit_label(fd, TPL_JA_REL32, fd->lbl_trap_cast);
+  }
+}
+
 static void emit_cast_value(EmitCtx *g, const LangIrInstr *in,
                             uint32_t src_type) {
   Fd *fd = g->fd;
   uint32_t dst_type = in->type;
   uint32_t target_kind = in->a;
+  int unchecked = (in->b & LANG_IR_CAST_UNCHECKED) != 0u;
+  LangTypeKind src_kind = lang_ir_cast_kind(g->mod, src_type, in->b);
+  LangTypeKind dst_kind = lang_ir_cast_kind(g->mod, dst_type, target_kind);
+  if (lang_type_kind_is_integer(src_kind) &&
+      lang_type_kind_is_integer(dst_kind) && !unchecked &&
+      !lang_integer_cast_lossless(src_kind, dst_kind)) {
+    fd_emit_int_cast_range_check(g, src_kind, dst_kind);
+  }
   int src_is_f64 = src_type == LIR_T_F64;
   int dst_is_f64 = dst_type == LIR_T_F64;
   int narrow = target_kind == (uint32_t)LANG_TYPE_U8 ||

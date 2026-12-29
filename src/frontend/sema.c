@@ -46,6 +46,7 @@ typedef struct Sema {
   LangType *cur_return;
   const LangNamePath *cur_needs;
   size_t n_cur_needs;
+  unsigned unchecked_depth;
   const LangNamePath *cur_provides;
   size_t n_cur_provides;
   const char *cur_path;
@@ -55,6 +56,7 @@ typedef struct Sema {
 static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected);
 static int check_block(Sema *s, LangBlock *blk, int enter_new_scope);
 static LangType *sema_resolve_type(Sema *s, LangType *t);
+static int sema_contract_expr_pure(const LangExpr *e);
 
 static void sema_fix_span(LangSpan *span) {
   if (span->line == 0) {
@@ -1461,6 +1463,19 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
           }
         }
       }
+      if (fn_item != NULL && fn_item->kind == LANG_ITEM_EXTERN) {
+        const char *abi = fn_item->as.extern_decl.extern_name;
+        int is_lang_abi =
+            abi != NULL &&
+            (strcmp(abi, "lang") == 0 || strcmp(abi, "\"lang\"") == 0);
+        if (!is_lang_abi && s->unchecked_depth == 0) {
+          sema_error(s, e->span, "E0200",
+                     "call to extern function '%s' requires an unchecked "
+                     "block",
+                     fn_item->name != NULL ? fn_item->name : "<anonymous>");
+          return NULL;
+        }
+      }
       sema_check_call_effects(s, fn_item, e->span);
       if (s->failed) {
         return NULL;
@@ -1637,6 +1652,9 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         sema_error(s, e->span, "E0200",
                    "cast from an integer to 'bool' is not allowed");
         return NULL;
+      }
+      if (s->unchecked_depth > 0) {
+        e->as.cast.unchecked = 1;
       }
       result = tt;
       break;
@@ -2094,8 +2112,48 @@ static int check_stmt(Sema *s, LangStmt *st) {
       s->defer_depth--;
       return ok;
     }
-    case LANG_STMT_UNCHECKED:
-      return check_block(s, st->as.unchecked_stmt.body, 1);
+    case LANG_STMT_UNCHECKED: {
+      const char *reason = st->as.unchecked_stmt.reason;
+      int has_nonspace = 0;
+      if (reason != NULL) {
+        for (const char *p = reason; *p != '\0'; p++) {
+          if (*p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
+            has_nonspace = 1;
+            break;
+          }
+        }
+      }
+      if (!has_nonspace) {
+        sema_error(s, st->span, "E0200",
+                   "unchecked block requires a non-empty reason string");
+        return 0;
+      }
+      LangExpr *req = st->as.unchecked_stmt.requires;
+      if (req != NULL) {
+        LangType *qt =
+            check_expr(s, req, sema_prim(s, LANG_TYPE_BOOL));
+        if (qt == NULL) {
+          return 0;
+        }
+        if (qt->kind != LANG_TYPE_BOOL) {
+          char qb[128];
+          lang_type_format(qt, qb, sizeof(qb));
+          sema_error(s, req->span, "E0200",
+                     "unchecked requires condition must be 'bool', found '%s'",
+                     qb);
+          return 0;
+        }
+        if (!sema_contract_expr_pure(req)) {
+          sema_error(s, req->span, "E0200",
+                     "unchecked requires condition must be pure");
+          return 0;
+        }
+      }
+      s->unchecked_depth++;
+      int ok = check_block(s, st->as.unchecked_stmt.body, 1);
+      s->unchecked_depth--;
+      return ok;
+    }
     case LANG_STMT_MATCH: {
       LangType *scrut = check_expr(s, st->as.match_stmt.scrutinee, NULL);
       if (scrut == NULL) {

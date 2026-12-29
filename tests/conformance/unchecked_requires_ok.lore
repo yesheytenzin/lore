@@ -1,0 +1,12 @@
+// test: unchecked reason plus requires precondition (both forms) succeeds
+fn main() -> i32 {
+  i32 ok = 0;
+  unchecked "precondition holds" requires 1 == 1 {
+    ok = 1;
+  }
+  unchecked "inner precondition holds" {
+    requires 2 > 1;
+    ok += 1;
+  }
+  return ok - 2;
+}

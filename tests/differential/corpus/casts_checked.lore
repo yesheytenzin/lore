@@ -1,0 +1,30 @@
+// Differential corpus: checked casts, float cast trap parity inputs, and
+// unchecked cast truncation/requires across VM/direct/LLVM.
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_u64(x: u64);
+extern "lang" fn print_nl();
+fn main() -> i32 {
+  i64 wide = 300;
+  u16 narrowed = wide as u16;
+  print_i64(narrowed as i64); print_nl();
+  i32 neg = -42;
+  i64 widened = (neg as i64) * 2;
+  print_i64(widened); print_nl();
+  u8 wrapped = 0;
+  unchecked "explicit wrapping conversion" {
+    wrapped = wide as u8;
+  }
+  print_i64(wrapped as i64); print_nl();
+  f64 big = 9223372036854775808.0;
+  print_u64(big as u64); print_nl();
+  print_i64(big as i64); print_nl();
+  f64 negf = -42.9;
+  print_u64(negf as u64); print_nl();
+  print_i64(negf as i64); print_nl();
+  i32 checked = 0;
+  unchecked "precondition checked at entry" requires narrowed == 300 {
+    checked = 1;
+  }
+  print_i64(checked as i64); print_nl();
+  return 0;
+}

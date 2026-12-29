@@ -82,7 +82,7 @@ return_stmt     = "return" , [ expr ] , ";" ;
 break_stmt      = "break" , [ IDENT ] , ";" ;
 continue_stmt   = "continue" , [ IDENT ] , ";" ;
 defer_stmt      = ( "defer" | "errdefer" ) , block ;
-unchecked_stmt  = "unchecked" , [ STRING ] , block ;
+unchecked_stmt  = "unchecked" , STRING , [ "requires" , expr ] , block ;
 
 if_stmt         = "if" , expr , block , [ "else" , ( if_stmt | block ) ] ;
 while_stmt      = [ IDENT , ":" ] , "while" , expr , block ;

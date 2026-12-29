@@ -272,7 +272,7 @@ class LanguageFeatureTest(unittest.TestCase):
             '  i32 needs = 3;\n'
             '  i32 provide = 1;\n'
             '  i64 big = (use as i64) + (needs as i64);\n'
-            '  u8 byte = (provide as u8) + (300 as u8);\n'
+            '  u8 byte = (provide as u8) + (44 as u8);\n'
             '  bool ok = (needs as i32) == 3;\n'
             '  f64 f = big as f64;\n'
             '  i32 back = f as i32;\n'

@@ -712,6 +712,89 @@ static void emit_runtime(FILE *out) {
       "}\n"
       "\n",
       out);
+  fputs(
+      "; Checked cast helpers (private): trap R0002 on out-of-range casts.\n"
+      "@.cast_code = private unnamed_addr constant [6 x i8] c\"R0002\\00\"\n"
+      "@.cast_msg = private unnamed_addr constant [18 x i8] "
+      "c\"cast out of range\\00\"\n"
+      "define private void @__lang_llvm_cast_check_signed(i64 %v, i64 %lo, "
+      "i64 %hi) {\n"
+      "entry:\n"
+      "  %lt = icmp slt i64 %v, %lo\n"
+      "  br i1 %lt, label %fail, label %chkhi\n"
+      "chkhi:\n"
+      "  %gt = icmp sgt i64 %v, %hi\n"
+      "  br i1 %gt, label %fail, label %ok\n"
+      "fail:\n"
+      "  call void @lang_rt_trap(ptr @.cast_code, ptr @.cast_msg)\n"
+      "  unreachable\n"
+      "ok:\n"
+      "  ret void\n"
+      "}\n"
+      "define private void @__lang_llvm_cast_check_unsigned(i64 %v, i64 %hi) {\n"
+      "entry:\n"
+      "  %gt = icmp ugt i64 %v, %hi\n"
+      "  br i1 %gt, label %fail, label %ok\n"
+      "fail:\n"
+      "  call void @lang_rt_trap(ptr @.cast_code, ptr @.cast_msg)\n"
+      "  unreachable\n"
+      "ok:\n"
+      "  ret void\n"
+      "}\n"
+      "define private i64 @__lang_llvm_f64_to_i64(double %v) {\n"
+      "entry:\n"
+      "  %nan = fcmp uno double %v, %v\n"
+      "  br i1 %nan, label %fail, label %range\n"
+      "range:\n"
+      "  %lo = fcmp oge double %v, 0xC3E0000000000000\n"
+      "  br i1 %lo, label %hichk, label %fail\n"
+      "hichk:\n"
+      "  %hi = fcmp olt double %v, 0x43F0000000000000\n"
+      "  br i1 %hi, label %conv, label %fail\n"
+      "conv:\n"
+      "  %big = fcmp oge double %v, 0x43E0000000000000\n"
+      "  br i1 %big, label %bigpath, label %normal\n"
+      "bigpath:\n"
+      "  ret i64 -9223372036854775808\n"
+      "normal:\n"
+      "  %r = fptosi double %v to i64\n"
+      "  ret i64 %r\n"
+      "fail:\n"
+      "  call void @lang_rt_trap(ptr @.cast_code, ptr @.cast_msg)\n"
+      "  unreachable\n"
+      "}\n"
+      "define private i64 @__lang_llvm_f64_to_u64(double %v) {\n"
+      "entry:\n"
+      "  %nan = fcmp uno double %v, %v\n"
+      "  br i1 %nan, label %fail, label %range\n"
+      "range:\n"
+      "  %lo = fcmp oge double %v, 0xC3E0000000000000\n"
+      "  br i1 %lo, label %hichk, label %fail\n"
+      "hichk:\n"
+      "  %hi = fcmp olt double %v, 0x43F0000000000000\n"
+      "  br i1 %hi, label %conv, label %fail\n"
+      "conv:\n"
+      "  %le0 = fcmp ole double %v, 0.0\n"
+      "  br i1 %le0, label %zero, label %pos\n"
+      "zero:\n"
+      "  ret i64 0\n"
+      "pos:\n"
+      "  %big = fcmp oge double %v, 0x43E0000000000000\n"
+      "  br i1 %big, label %bigpath, label %normal\n"
+      "normal:\n"
+      "  %r = fptoui double %v to i64\n"
+      "  ret i64 %r\n"
+      "bigpath:\n"
+      "  %sub = fsub double %v, 0x43E0000000000000\n"
+      "  %rb = fptosi double %sub to i64\n"
+      "  %u = add i64 %rb, -9223372036854775808\n"
+      "  ret i64 %u\n"
+      "fail:\n"
+      "  call void @lang_rt_trap(ptr @.cast_code, ptr @.cast_msg)\n"
+      "  unreachable\n"
+      "}\n"
+      "\n",
+      out);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1057,7 +1140,9 @@ static void emit_cast_at(EmitFn *E, size_t d, size_t rdepth,
                          const char *resslot) {
   const LangIrModule *m = E->m;
   uint32_t dst_type = in->type;
-  LangTypeKind dst_kind = (LangTypeKind)in->a;
+  LangTypeKind dst_kind = lang_ir_cast_kind(m, dst_type, in->a);
+  LangTypeKind src_kind = lang_ir_cast_kind(m, src_type, in->b);
+  int unchecked = (in->b & LANG_IR_CAST_UNCHECKED) != 0u;
   char x[32];
   emit_load_slot(E, d, src_type, x, sizeof(x));
   LangIrTypeKind sk = LIR_T_VOID;
@@ -1067,6 +1152,48 @@ static void emit_cast_at(EmitFn *E, size_t d, size_t rdepth,
   int src_i64 = (sk == LIR_T_I64 || sk == LIR_T_U64);
   int src_signed = (sk == LIR_T_I32 || sk == LIR_T_I64);
   const char *src_ty = src_i64 ? "i64" : "i32";
+
+  /* Checked integer narrowing/signedness casts (R0002 on range violation).
+   * Casts inside unchecked blocks keep the legacy truncating conversion. */
+  if (!unchecked && lang_type_kind_is_integer(src_kind) &&
+      lang_type_kind_is_integer(dst_kind) &&
+      !lang_integer_cast_lossless(src_kind, dst_kind)) {
+    char sv[32];
+    const char *sv64 = x;
+    if (!src_i64) {
+      new_temp(E, sv, sizeof(sv));
+      if (lang_type_kind_is_signed_integer(src_kind)) {
+        fprintf(E->out, "  %s = sext i32 %s to i64\n", sv, x);
+      } else {
+        fprintf(E->out, "  %s = zext i32 %s to i64\n", sv, x);
+      }
+      sv64 = sv;
+    }
+    int64_t min_s = 0;
+    uint64_t max_u = 0;
+    int dst_signed = 0;
+    lang_type_kind_int_bounds(dst_kind, &min_s, &max_u, &dst_signed);
+    if (lang_type_kind_is_signed_integer(src_kind)) {
+      if (dst_signed) {
+        int64_t max_s = (int64_t)max_u;
+        fprintf(E->out,
+                "  call void @__lang_llvm_cast_check_signed(i64 %s, i64 "
+                "%lld, i64 %lld)\n",
+                sv64, (long long)min_s, (long long)max_s);
+      } else {
+        int64_t hi = max_u == UINT64_MAX ? INT64_MAX : (int64_t)max_u;
+        fprintf(E->out,
+                "  call void @__lang_llvm_cast_check_signed(i64 %s, i64 0, "
+                "i64 %lld)\n",
+                sv64, (long long)hi);
+      }
+    } else if (max_u != UINT64_MAX) {
+      fprintf(E->out,
+              "  call void @__lang_llvm_cast_check_unsigned(i64 %s, i64 "
+              "%lld)\n",
+              sv64, (long long)max_u);
+    }
+  }
 
   int narrow_bits = 0;
   int narrow_signed = 0;
@@ -1087,11 +1214,11 @@ static void emit_cast_at(EmitFn *E, size_t d, size_t rdepth,
     const char *ity = "i32";
     if (sk == LIR_T_F64) {
       new_temp(E, ival, sizeof(ival));
-      if (narrow_signed) {
-        fprintf(E->out, "  %s = fptosi double %s to i32\n", ival, x);
-      } else {
-        fprintf(E->out, "  %s = fptoui double %s to i32\n", ival, x);
-      }
+      fprintf(E->out, "  %s = call i64 @%s(double %s)\n", ival,
+              narrow_signed ? "__lang_llvm_f64_to_i64"
+                            : "__lang_llvm_f64_to_u64",
+              x);
+      ity = "i64";
     } else if (sk == LIR_T_BOOL) {
       new_temp(E, ival, sizeof(ival));
       fprintf(E->out, "  %s = zext i1 %s to i32\n", ival, x);
@@ -1145,13 +1272,18 @@ static void emit_cast_at(EmitFn *E, size_t d, size_t rdepth,
                dst_type == LIR_T_I64 || dst_type == LIR_T_U64) {
       int dst_i64 = (dst_type == LIR_T_I64 || dst_type == LIR_T_U64);
       if (sk == LIR_T_F64) {
-        new_temp(E, res, sizeof(res));
-        if (target_kind_is_signed(dst_kind, dst_type)) {
-          fprintf(E->out, "  %s = fptosi double %s to %s\n", res, x,
-                  dst_ty);
+        char call[32];
+        new_temp(E, call, sizeof(call));
+        int dst_signed = target_kind_is_signed(dst_kind, dst_type);
+        fprintf(E->out, "  %s = call i64 @%s(double %s)\n", call,
+                dst_signed ? "__lang_llvm_f64_to_i64"
+                           : "__lang_llvm_f64_to_u64",
+                x);
+        if (dst_i64) {
+          snprintf(res, sizeof(res), "%s", call);
         } else {
-          fprintf(E->out, "  %s = fptoui double %s to %s\n", res, x,
-                  dst_ty);
+          new_temp(E, res, sizeof(res));
+          fprintf(E->out, "  %s = trunc i64 %s to i32\n", res, call);
         }
       } else if (sk == LIR_T_BOOL) {
         new_temp(E, res, sizeof(res));
