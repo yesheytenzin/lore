@@ -17,6 +17,15 @@
  * arguments in rdi,rsi,rdx,rcx,r8,r9; f64 in xmm0..xmm7; remaining arguments
  * on the stack; f64 returns in xmm0, everything else in rax).
  *
+ * Lowering uses the SSA/linear-scan register allocator (src/ir/ssa.h) to
+ * keep live values in callee-saved registers or allocator spill slots, with
+ * the original stack-slot lowering retained as a fallback.  Object and
+ * executable emission include a deterministic DWARF v4 `.debug_line`
+ * section built from LangIrInstr line/column metadata (the module carries
+ * no source path, so the logical file name is the fixed relative path
+ * "input.lore"; object addresses are .text-relative, executable addresses
+ * are final virtual addresses).
+ *
  * All emitters return 0 on success and nonzero on failure (diagnostics are
  * appended to `issues` when non-NULL).  Buffer outputs are malloc'd and must
  * be released with direct_x64_free().
