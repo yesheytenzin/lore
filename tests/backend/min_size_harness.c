@@ -155,12 +155,16 @@ static void print_stats(const LangIrMinSizeStats *st) {
          "dead_global_stores=%zu "
          "strings_before=%zu strings_after=%zu strings_removed=%zu "
          "strings_dead=%zu strings_deduped=%zu "
+         "types_before=%zu types_after=%zu types_removed=%zu "
+         "locals_before=%zu locals_after=%zu locals_removed=%zu "
          "instrs_before=%zu instrs_after=%zu instrs_removed=%zu\n",
          st->functions_before, st->functions_after, st->functions_removed,
          st->functions_dead, st->functions_folded, st->globals_before,
          st->globals_after, st->globals_removed, st->dead_global_stores,
          st->strings_before, st->strings_after, st->strings_removed,
-         st->strings_dead, st->strings_deduped, st->instrs_before,
+         st->strings_dead, st->strings_deduped, st->types_before,
+         st->types_after, st->types_removed, st->locals_before,
+         st->locals_after, st->locals_removed, st->instrs_before,
          st->instrs_after, st->instrs_removed);
 }
 

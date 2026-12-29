@@ -65,6 +65,41 @@ static void free_function_contents(LangIrFunction *fn) {
   memset(fn, 0, sizeof(*fn));
 }
 
+/* Release a non-primitive type entry's owned names/arrays. `t` itself is
+ * not freed (the type table owns the storage). */
+static void free_type_contents(LangIrType *t) {
+  if (t == NULL) {
+    return;
+  }
+  free(t->name);
+  t->name = NULL;
+  for (uint32_t f = 0; f < t->n_fields; f++) {
+    free(t->fields[f].name);
+  }
+  free(t->fields);
+  t->fields = NULL;
+  t->n_fields = 0u;
+  for (uint32_t v = 0; v < t->n_variants; v++) {
+    free(t->variants[v].name);
+    free(t->variants[v].payload_types);
+  }
+  free(t->variants);
+  t->variants = NULL;
+  t->n_variants = 0u;
+}
+
+static int count_module_locals(const LangIrModule *mod, size_t *out) {
+  size_t total = 0u;
+  for (size_t i = 0; i < mod->n_funcs; i++) {
+    if (mod->funcs[i].n_locals > SIZE_MAX - total) {
+      return 1;
+    }
+    total += mod->funcs[i].n_locals;
+  }
+  *out = total;
+  return 0;
+}
+
 static int find_main_index(const LangIrModule *mod, uint32_t *out) {
   for (size_t i = 0; i < mod->n_funcs; i++) {
     const LangIrFunction *fn = &mod->funcs[i];
@@ -126,31 +161,1057 @@ static int mark_reachable(const LangIrModule *mod, uint8_t *live_func,
 /* Dead globals                                                           */
 /* ---------------------------------------------------------------------- */
 
+/* ---------------------------------------------------------------------- */
+/* Within-function unreachable blocks                                    */
+/* ---------------------------------------------------------------------- */
+
+/* Deterministically drop instructions not reachable from instruction 0 in a
+ * function's CFG. Every jump target must be a LIR_LABEL instruction; keeping
+ * the original relative order of reachable instructions and densely
+ * renumbering surviving labels preserves verifier validity and semantics. */
+static int phase_unreachable_blocks(LangIrModule *mod,
+                                    LangIrIssueList *issues) {
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    LangIrFunction *fn = &mod->funcs[fi];
+    if (fn->is_extern || fn->n_instrs == 0u) {
+      continue;
+    }
+    size_t n = fn->n_instrs;
+    size_t nl = (size_t)fn->n_labels;
+    size_t *label_pos = (size_t *)ms_malloc(nl == 0u ? 1u : nl,
+                                            sizeof(size_t));
+    uint8_t *reach = (uint8_t *)ms_calloc(n, sizeof(uint8_t));
+    size_t *queue = (size_t *)ms_malloc(n, sizeof(size_t));
+    if (label_pos == NULL || reach == NULL || queue == NULL) {
+      free(label_pos);
+      free(reach);
+      free(queue);
+      ms_issue_oom(issues);
+      return 1;
+    }
+    for (size_t l = 0; l < nl; l++) {
+      label_pos[l] = SIZE_MAX;
+    }
+    for (size_t i = 0; i < n; i++) {
+      const LangIrInstr *in = &fn->instrs[i];
+      if (in->op == LIR_LABEL) {
+        if ((size_t)in->a >= nl || label_pos[in->a] != SIZE_MAX) {
+          free(label_pos);
+          free(reach);
+          free(queue);
+          ms_issue_internal(issues, "invalid label definition");
+          return 1;
+        }
+        label_pos[in->a] = i;
+      }
+    }
+
+    size_t qhead = 0u;
+    size_t qtail = 0u;
+    reach[0] = 1u;
+    queue[qtail++] = 0u;
+    int failed = 0;
+    while (qhead < qtail && !failed) {
+      size_t pos = queue[qhead++];
+      const LangIrInstr *in = &fn->instrs[pos];
+      if (in->op == LIR_JMP || in->op == LIR_JZ || in->op == LIR_JNZ) {
+        if ((size_t)in->a >= nl || label_pos[in->a] == SIZE_MAX) {
+          failed = 1;
+          break;
+        }
+        size_t target = label_pos[in->a];
+        if (!reach[target]) {
+          reach[target] = 1u;
+          queue[qtail++] = target;
+        }
+      }
+      if (in->op == LIR_JMP || in->op == LIR_RET) {
+        continue;
+      }
+      if (in->op == LIR_JZ || in->op == LIR_JNZ) {
+        if (pos + 1u >= n) {
+          failed = 1;
+          break;
+        }
+        if (!reach[pos + 1u]) {
+          reach[pos + 1u] = 1u;
+          queue[qtail++] = pos + 1u;
+        }
+        continue;
+      }
+      if (pos + 1u >= n) {
+        failed = 1;
+        break;
+      }
+      if (!reach[pos + 1u]) {
+        reach[pos + 1u] = 1u;
+        queue[qtail++] = pos + 1u;
+      }
+    }
+    if (failed) {
+      free(label_pos);
+      free(reach);
+      free(queue);
+      ms_issue_internal(issues, "malformed control flow in function");
+      return 1;
+    }
+
+    size_t kept_count = 0u;
+    for (size_t i = 0; i < n; i++) {
+      if (reach[i]) {
+        kept_count++;
+      }
+    }
+    if (kept_count == n) {
+      free(label_pos);
+      free(reach);
+      free(queue);
+      continue;
+    }
+
+    uint32_t *label_map = (uint32_t *)ms_malloc(nl == 0u ? 1u : nl,
+                                                sizeof(uint32_t));
+    if (label_map == NULL) {
+      free(label_pos);
+      free(reach);
+      free(queue);
+      ms_issue_oom(issues);
+      return 1;
+    }
+    for (size_t l = 0; l < nl; l++) {
+      label_map[l] = LANG_IR_NO_INDEX;
+    }
+    uint32_t new_nl = 0u;
+    for (size_t i = 0; i < n; i++) {
+      if (!reach[i] || fn->instrs[i].op != LIR_LABEL) {
+        continue;
+      }
+      uint32_t old_id = fn->instrs[i].a;
+      if ((size_t)old_id >= nl || label_map[old_id] != LANG_IR_NO_INDEX ||
+          new_nl == UINT32_MAX) {
+        free(label_pos);
+        free(reach);
+        free(queue);
+        free(label_map);
+        ms_issue_internal(issues, "label renumbering failed");
+        return 1;
+      }
+      label_map[old_id] = new_nl;
+      new_nl++;
+    }
+
+    LangIrInstr *new_instrs =
+        (LangIrInstr *)ms_malloc(kept_count, sizeof(LangIrInstr));
+    if (new_instrs == NULL) {
+      free(label_pos);
+      free(reach);
+      free(queue);
+      free(label_map);
+      ms_issue_oom(issues);
+      return 1;
+    }
+    size_t out = 0u;
+    for (size_t i = 0; i < n; i++) {
+      if (!reach[i]) {
+        continue;
+      }
+      LangIrInstr cur = fn->instrs[i];
+      if (cur.op == LIR_LABEL || cur.op == LIR_JMP || cur.op == LIR_JZ ||
+          cur.op == LIR_JNZ) {
+        if ((size_t)cur.a >= nl || label_map[cur.a] == LANG_IR_NO_INDEX) {
+          free(new_instrs);
+          free(label_pos);
+          free(reach);
+          free(queue);
+          free(label_map);
+          ms_issue_internal(issues, "jump target removed with dead block");
+          return 1;
+        }
+        cur.a = label_map[cur.a];
+      }
+      new_instrs[out++] = cur;
+    }
+    free(fn->instrs);
+    fn->instrs = new_instrs;
+    fn->n_instrs = kept_count;
+    fn->n_labels = new_nl;
+    free(label_pos);
+    free(reach);
+    free(queue);
+    free(label_map);
+  }
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Dead pure stack-expression cleanup                                     */
+/* ---------------------------------------------------------------------- */
+
 static int is_literal_push(LangIrOp op) {
   return op == LIR_PUSH_I32 || op == LIR_PUSH_I64 || op == LIR_PUSH_U32 ||
          op == LIR_PUSH_U64 || op == LIR_PUSH_BOOL || op == LIR_PUSH_F64 ||
          op == LIR_PUSH_STR;
 }
 
-/* Cancel adjacent pure literal pushes consumed by POP. A push/pop pair is
- * stack neutral and the push cannot trap or have side effects. Labels are
- * kept as instructions, so a jump target between the pair prevents the
- * cancellation. This makes left-over dead global initialisers disappear. */
-static void compact_push_pop(LangIrFunction *fn) {
+typedef struct MsVal {
+  int known;
+  uint32_t type;
+  int64_t i64;
+  uint64_t u64;
+  double f64;
+} MsVal;
+
+static MsVal ms_val_unknown(uint32_t type) {
+  MsVal v;
+  memset(&v, 0, sizeof(v));
+  v.type = type;
+  return v;
+}
+
+static MsVal ms_val_from_push(const LangIrInstr *in) {
+  MsVal v;
+  memset(&v, 0, sizeof(v));
+  v.type = in->type;
+  switch (in->op) {
+    case LIR_PUSH_I32:
+      v.known = 1;
+      v.i64 = (int64_t)(int32_t)in->i64;
+      break;
+    case LIR_PUSH_I64:
+      v.known = 1;
+      v.i64 = in->i64;
+      break;
+    case LIR_PUSH_U32:
+      v.known = 1;
+      v.u64 = (uint64_t)(uint32_t)in->u64;
+      break;
+    case LIR_PUSH_U64:
+      v.known = 1;
+      v.u64 = in->u64;
+      break;
+    case LIR_PUSH_BOOL:
+      v.known = 1;
+      v.u64 = in->u64 != 0u ? 1u : 0u;
+      break;
+    case LIR_PUSH_F64:
+      v.known = 1;
+      v.f64 = in->f64;
+      break;
+    default:
+      break;
+  }
+  return v;
+}
+
+static int64_t ms_val_i64(const MsVal *v) {
+  if (v->type == LIR_T_I32) {
+    return (int64_t)(int32_t)v->i64;
+  }
+  return v->i64;
+}
+
+static uint64_t ms_val_u64(const MsVal *v) {
+  if (v->type == LIR_T_I32) {
+    return (uint64_t)(uint32_t)(int32_t)v->i64;
+  }
+  if (v->type == LIR_T_I64) {
+    return (uint64_t)v->i64;
+  }
+  if (v->type == LIR_T_U32) {
+    return (uint64_t)(uint32_t)v->u64;
+  }
+  return v->u64;
+}
+
+/* Stack effect of a pure op that may participate in a discarded expression.
+ * DUP is modeled as pushing one copy (it peeks rather than popping its input). */
+static int ms_pure_stack_effect(LangIrOp op, int *in_count, int *out_count) {
+  switch (op) {
+    case LIR_NOP:
+      *in_count = 0;
+      *out_count = 0;
+      return 1;
+    case LIR_PUSH_I32:
+    case LIR_PUSH_I64:
+    case LIR_PUSH_U32:
+    case LIR_PUSH_U64:
+    case LIR_PUSH_BOOL:
+    case LIR_PUSH_F64:
+    case LIR_PUSH_STR:
+    case LIR_LOAD_LOCAL:
+    case LIR_LOAD_GLOBAL:
+    case LIR_DUP:
+      *in_count = 0;
+      *out_count = 1;
+      return 1;
+    case LIR_POP:
+      *in_count = 1;
+      *out_count = 0;
+      return 1;
+    case LIR_NEG:
+    case LIR_NOT:
+    case LIR_BITNOT:
+      *in_count = 1;
+      *out_count = 1;
+      return 1;
+    case LIR_ADD:
+    case LIR_SUB:
+    case LIR_MUL:
+    case LIR_DIV:
+    case LIR_MOD:
+    case LIR_BITAND:
+    case LIR_BITOR:
+    case LIR_BITXOR:
+    case LIR_SHL:
+    case LIR_SHR:
+    case LIR_EQ:
+    case LIR_NE:
+    case LIR_LT:
+    case LIR_LE:
+    case LIR_GT:
+    case LIR_GE:
+      *in_count = 2;
+      *out_count = 1;
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+static int ms_eval_neg(const LangIrInstr *in, const MsVal *a, MsVal *out) {
+  if (!a->known || a->type != in->type) {
+    return 0;
+  }
+  memset(out, 0, sizeof(*out));
+  out->known = 1;
+  out->type = in->type;
+  if (in->type == LIR_T_F64) {
+    out->f64 = -a->f64;
+    return 1;
+  }
+  if (in->type == LIR_T_I32) {
+    int32_t x = (int32_t)ms_val_i64(a);
+    if (x == INT32_MIN) {
+      return 0;
+    }
+    out->i64 = (int64_t)(-x);
+    return 1;
+  }
+  if (in->type == LIR_T_I64) {
+    int64_t x = a->i64;
+    if (x == INT64_MIN) {
+      return 0;
+    }
+    out->i64 = -x;
+    return 1;
+  }
+  return 0;
+}
+
+static int ms_eval_binary_pure(const LangIrInstr *in, const MsVal *lhs,
+                               const MsVal *rhs, MsVal *out) {
+  if (!lhs->known || !rhs->known || lhs->type != in->type ||
+      rhs->type != in->type) {
+    return 0;
+  }
+  uint32_t t = in->type;
+  memset(out, 0, sizeof(*out));
+  out->known = 1;
+  out->type = t;
+  if (in->op == LIR_ADD && t == LIR_T_STR) {
+    return 0;
+  }
+  if (t == LIR_T_F64) {
+    if (in->op == LIR_ADD) {
+      out->f64 = lhs->f64 + rhs->f64;
+      return 1;
+    }
+    if (in->op == LIR_SUB) {
+      out->f64 = lhs->f64 - rhs->f64;
+      return 1;
+    }
+    if (in->op == LIR_MUL) {
+      out->f64 = lhs->f64 * rhs->f64;
+      return 1;
+    }
+    return 0;
+  }
+  if (in->op == LIR_DIV || in->op == LIR_MOD) {
+    if (t == LIR_T_I32) {
+      int32_t a = (int32_t)ms_val_i64(lhs);
+      int32_t b = (int32_t)ms_val_i64(rhs);
+      if (b == 0 || (a == INT32_MIN && b == -1)) {
+        return 0;
+      }
+      out->i64 = (int64_t)(in->op == LIR_DIV ? a / b : a % b);
+      return 1;
+    }
+    if (t == LIR_T_I64) {
+      int64_t a = lhs->i64;
+      int64_t b = rhs->i64;
+      if (b == 0 || (a == INT64_MIN && b == -1)) {
+        return 0;
+      }
+      out->i64 = in->op == LIR_DIV ? a / b : a % b;
+      return 1;
+    }
+    if (t == LIR_T_U32) {
+      uint32_t a = (uint32_t)lhs->u64;
+      uint32_t b = (uint32_t)rhs->u64;
+      if (b == 0u) {
+        return 0;
+      }
+      uint32_t r = in->op == LIR_DIV ? a / b : a % b;
+      out->u64 = (uint64_t)r;
+      return 1;
+    }
+    if (t == LIR_T_U64) {
+      uint64_t a = lhs->u64;
+      uint64_t b = rhs->u64;
+      if (b == 0u) {
+        return 0;
+      }
+      out->u64 = in->op == LIR_DIV ? a / b : a % b;
+      return 1;
+    }
+    return 0;
+  }
+  if (in->op == LIR_ADD || in->op == LIR_SUB || in->op == LIR_MUL) {
+    if (t == LIR_T_I32) {
+      int64_t a = (int64_t)(int32_t)ms_val_i64(lhs);
+      int64_t b = (int64_t)(int32_t)ms_val_i64(rhs);
+      int64_t r = 0;
+      if (in->op == LIR_ADD) {
+        r = a + b;
+      } else if (in->op == LIR_SUB) {
+        r = a - b;
+      } else {
+        r = a * b;
+      }
+      if (r < (int64_t)INT32_MIN || r > (int64_t)INT32_MAX) {
+        return 0;
+      }
+      out->i64 = r;
+      return 1;
+    }
+    if (t == LIR_T_I64) {
+      int64_t r = 0;
+      if (in->op == LIR_ADD) {
+        if (__builtin_add_overflow(lhs->i64, rhs->i64, &r)) {
+          return 0;
+        }
+      } else if (in->op == LIR_SUB) {
+        if (__builtin_sub_overflow(lhs->i64, rhs->i64, &r)) {
+          return 0;
+        }
+      } else if (__builtin_mul_overflow(lhs->i64, rhs->i64, &r)) {
+        return 0;
+      }
+      out->i64 = r;
+      return 1;
+    }
+    if (t == LIR_T_U32) {
+      uint64_t a = (uint64_t)(uint32_t)lhs->u64;
+      uint64_t b = (uint64_t)(uint32_t)rhs->u64;
+      uint64_t r = 0;
+      if (in->op == LIR_ADD) {
+        r = a + b;
+      } else if (in->op == LIR_SUB) {
+        if (a < b) {
+          return 0;
+        }
+        r = a - b;
+      } else {
+        r = a * b;
+      }
+      if (r > (uint64_t)UINT32_MAX) {
+        return 0;
+      }
+      out->u64 = r;
+      return 1;
+    }
+    if (t == LIR_T_U64) {
+      uint64_t r = 0;
+      if (in->op == LIR_ADD) {
+        if (__builtin_add_overflow(lhs->u64, rhs->u64, &r)) {
+          return 0;
+        }
+      } else if (in->op == LIR_SUB) {
+        if (__builtin_sub_overflow(lhs->u64, rhs->u64, &r)) {
+          return 0;
+        }
+      } else if (__builtin_mul_overflow(lhs->u64, rhs->u64, &r)) {
+        return 0;
+      }
+      out->u64 = r;
+      return 1;
+    }
+    return 0;
+  }
+  if (in->op == LIR_SHL || in->op == LIR_SHR) {
+    if (t != LIR_T_U32 && t != LIR_T_U64) {
+      return 0;
+    }
+    uint64_t a = ms_val_u64(lhs);
+    uint64_t sh = ms_val_u64(rhs);
+    uint64_t bits = t == LIR_T_U32 ? 32u : 64u;
+    if (sh >= bits) {
+      return 0;
+    }
+    if (t == LIR_T_U32) {
+      uint32_t ua = (uint32_t)a;
+      uint32_t ur = in->op == LIR_SHL ? (uint32_t)(ua << (unsigned)sh)
+                                     : (uint32_t)(ua >> (unsigned)sh);
+      out->u64 = (uint64_t)ur;
+    } else {
+      out->u64 = in->op == LIR_SHL ? (a << (unsigned)sh)
+                                   : (a >> (unsigned)sh);
+    }
+    return 1;
+  }
+  return 0;
+}
+
+/* Forward-check a candidate segment: every instruction must be side-effect
+ * free and non-trapping for the values actually fed to it. */
+static int ms_segment_removable(const LangIrModule *m,
+                                const LangIrInstr *seg, size_t n,
+                                MsVal *vals) {
+  size_t depth = 0u;
+  for (size_t k = 0; k < n; k++) {
+    const LangIrInstr *in = &seg[k];
+    int in_count = 0;
+    int out_count = 0;
+    (void)out_count;
+    if (!ms_pure_stack_effect(in->op, &in_count, &out_count)) {
+      return 0;
+    }
+    if (in->op == LIR_NOP) {
+      continue;
+    }
+    if (in->op == LIR_DUP) {
+      MsVal copy = depth > 0u ? vals[depth - 1u]
+                              : ms_val_unknown(LANG_IR_NO_INDEX);
+      vals[depth++] = copy;
+      continue;
+    }
+    if (in_count == 0) {
+      if (is_literal_push(in->op)) {
+        vals[depth++] = ms_val_from_push(in);
+        continue;
+      }
+      if (in->op == LIR_LOAD_LOCAL || in->op == LIR_LOAD_GLOBAL) {
+        vals[depth++] = ms_val_unknown(in->type);
+        continue;
+      }
+      return 0;
+    }
+    if (in_count == 1) {
+      if (depth < 1u) {
+        return 0;
+      }
+      MsVal a = vals[--depth];
+      if (in->op == LIR_POP) {
+        continue;
+      }
+      if (in->op == LIR_NOT) {
+        if (in->type != LIR_T_BOOL) {
+          return 0;
+        }
+        vals[depth++] = ms_val_unknown(LIR_T_BOOL);
+        continue;
+      }
+      if (in->op == LIR_BITNOT) {
+        if (!lang_ir_type_is_integer(m, in->type)) {
+          return 0;
+        }
+        vals[depth++] = ms_val_unknown(in->type);
+        continue;
+      }
+      if (in->op == LIR_NEG) {
+        MsVal res;
+        if (!ms_eval_neg(in, &a, &res)) {
+          return 0;
+        }
+        vals[depth++] = res;
+        continue;
+      }
+      return 0;
+    }
+    if (depth < 2u) {
+      return 0;
+    }
+    MsVal rhs = vals[--depth];
+    MsVal lhs = vals[--depth];
+    if (in->op == LIR_BITAND || in->op == LIR_BITOR ||
+        in->op == LIR_BITXOR) {
+      if (!lang_ir_type_is_integer(m, in->type)) {
+        return 0;
+      }
+      vals[depth++] = ms_val_unknown(in->type);
+      continue;
+    }
+    if (in->op == LIR_EQ || in->op == LIR_NE || in->op == LIR_LT ||
+        in->op == LIR_LE || in->op == LIR_GT || in->op == LIR_GE) {
+      if (in->type != LIR_T_STR &&
+          !(lang_ir_type_is_numeric(m, in->type) ||
+            in->type == LIR_T_BOOL)) {
+        return 0;
+      }
+      if (in->type == LIR_T_STR) {
+        return 0;
+      }
+      vals[depth++] = ms_val_unknown(LIR_T_BOOL);
+      continue;
+    }
+    MsVal res;
+    if (!ms_eval_binary_pure(in, &lhs, &rhs, &res)) {
+      return 0;
+    }
+    vals[depth++] = res;
+  }
+  return depth == 0u;
+}
+
+/* Cancel self-contained pure stack segments consumed by POP. Labels and all
+ * non-pure/control-flow operations are barriers, so branch targets and side
+ * effects/traps are never removed. `vals` is scratch storage of at least
+ * fn->n_instrs + 1 entries. */
+static int cancel_dead_stack_exprs(const LangIrModule *mod,
+                                   LangIrFunction *fn, MsVal *vals,
+                                   int *out_changed) {
+  *out_changed = 0;
+  if (fn->is_extern || fn->n_instrs == 0u) {
+    return 0;
+  }
   size_t out = 0u;
   for (size_t i = 0; i < fn->n_instrs; i++) {
     LangIrInstr cur = fn->instrs[i];
-    if (cur.op == LIR_POP && out > 0u &&
-        is_literal_push(fn->instrs[out - 1u].op)) {
-      out--;
+    fn->instrs[out] = cur;
+    out++;
+    if (cur.op != LIR_POP) {
       continue;
     }
-    if (out != i) {
-      fn->instrs[out] = cur;
+    size_t start_pos = SIZE_MAX;
+    size_t d = 0u;
+    size_t j = out;
+    while (j > 0u) {
+      j--;
+      int in_count = 0;
+      int out_count = 0;
+      if (!ms_pure_stack_effect(fn->instrs[j].op, &in_count, &out_count)) {
+        break;
+      }
+      if ((size_t)out_count > d + (size_t)in_count) {
+        break;
+      }
+      d = d + (size_t)in_count - (size_t)out_count;
+      if (d == 0u) {
+        start_pos = j;
+        break;
+      }
     }
-    out++;
+    if (start_pos == SIZE_MAX) {
+      continue;
+    }
+    if (ms_segment_removable(mod, &fn->instrs[start_pos], out - start_pos,
+                             vals)) {
+      out = start_pos;
+      *out_changed = 1;
+    }
   }
   fn->n_instrs = out;
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Unused local compaction                                                */
+/* ---------------------------------------------------------------------- */
+
+static int phase_locals(LangIrModule *mod, LangIrIssueList *issues) {
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    LangIrFunction *fn = &mod->funcs[fi];
+    if (fn->is_extern || fn->n_locals <= fn->n_params) {
+      continue;
+    }
+    size_t n_local = fn->n_locals;
+    uint8_t *used = (uint8_t *)ms_calloc(n_local, sizeof(uint8_t));
+    uint32_t *map = (uint32_t *)ms_malloc(n_local, sizeof(uint32_t));
+    if (used == NULL || map == NULL) {
+      free(used);
+      free(map);
+      ms_issue_oom(issues);
+      return 1;
+    }
+    for (size_t i = 0; i < n_local; i++) {
+      map[i] = LANG_IR_NO_INDEX;
+    }
+    for (size_t i = 0; i < fn->n_params; i++) {
+      used[i] = 1u;
+    }
+    for (size_t ii = 0; ii < fn->n_instrs; ii++) {
+      const LangIrInstr *in = &fn->instrs[ii];
+      if (in->op != LIR_LOAD_LOCAL && in->op != LIR_STORE_LOCAL) {
+        continue;
+      }
+      if ((size_t)in->a >= n_local) {
+        free(used);
+        free(map);
+        ms_issue_internal(issues, "local index out of range");
+        return 1;
+      }
+      used[in->a] = 1u;
+    }
+    size_t new_n = fn->n_params;
+    for (size_t i = 0; i < fn->n_params; i++) {
+      map[i] = (uint32_t)i;
+    }
+    for (size_t i = fn->n_params; i < n_local; i++) {
+      if (used[i]) {
+        if (new_n >= (size_t)UINT32_MAX) {
+          free(used);
+          free(map);
+          ms_issue_internal(issues, "local index overflow");
+          return 1;
+        }
+        map[i] = (uint32_t)new_n;
+        new_n++;
+      }
+    }
+    if (new_n == n_local) {
+      free(used);
+      free(map);
+      continue;
+    }
+    LangIrLocal *new_locals = NULL;
+    if (new_n > 0u) {
+      new_locals = (LangIrLocal *)ms_malloc(new_n, sizeof(LangIrLocal));
+      if (new_locals == NULL) {
+        free(used);
+        free(map);
+        ms_issue_oom(issues);
+        return 1;
+      }
+    }
+    for (size_t i = 0; i < n_local; i++) {
+      if (map[i] != LANG_IR_NO_INDEX) {
+        new_locals[map[i]] = fn->locals[i];
+        fn->locals[i].name = NULL;
+      } else {
+        free(fn->locals[i].name);
+      }
+    }
+    free(fn->locals);
+    fn->locals = new_locals;
+    fn->n_locals = new_n;
+    for (size_t ii = 0; ii < fn->n_instrs; ii++) {
+      LangIrInstr *in = &fn->instrs[ii];
+      if (in->op != LIR_LOAD_LOCAL && in->op != LIR_STORE_LOCAL) {
+        continue;
+      }
+      if ((size_t)in->a >= n_local || map[in->a] == LANG_IR_NO_INDEX) {
+        free(used);
+        free(map);
+        ms_issue_internal(issues, "local renumbering failed");
+        return 1;
+      }
+      in->a = map[in->a];
+    }
+    free(used);
+    free(map);
+  }
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Unused type-table compaction                                           */
+/* ---------------------------------------------------------------------- */
+
+static int mark_type_ref(uint32_t ref, size_t n_types, uint8_t *used,
+                         LangIrIssueList *issues) {
+  if ((size_t)ref >= n_types) {
+    ms_issue_internal(issues, "type reference out of range");
+    return 1;
+  }
+  used[ref] = 1u;
+  return 0;
+}
+
+static int validate_type_map_ref(uint32_t ref, size_t n_types,
+                                 const uint32_t *map,
+                                 LangIrIssueList *issues) {
+  if ((size_t)ref >= n_types || map[ref] == LANG_IR_NO_INDEX) {
+    ms_issue_internal(issues, "type reference lost during compaction");
+    return 1;
+  }
+  return 0;
+}
+
+static int phase_types(LangIrModule *mod, LangIrIssueList *issues) {
+  size_t n_types = mod->n_types;
+  if (n_types < LANG_IR_PRIM_COUNT) {
+    ms_issue_internal(issues, "type table missing primitives");
+    return 1;
+  }
+  if (n_types == LANG_IR_PRIM_COUNT) {
+    return 0;
+  }
+  uint8_t *used = (uint8_t *)ms_calloc(n_types, sizeof(uint8_t));
+  uint32_t *map = (uint32_t *)ms_malloc(n_types, sizeof(uint32_t));
+  if (used == NULL || map == NULL) {
+    free(used);
+    free(map);
+    ms_issue_oom(issues);
+    return 1;
+  }
+  for (size_t i = 0; i < n_types; i++) {
+    map[i] = LANG_IR_NO_INDEX;
+  }
+  for (size_t i = 0; i < LANG_IR_PRIM_COUNT; i++) {
+    used[i] = 1u;
+  }
+
+  for (size_t g = 0; g < mod->n_globals; g++) {
+    if (mark_type_ref(mod->globals[g].type, n_types, used, issues) != 0) {
+      free(used);
+      free(map);
+      return 1;
+    }
+  }
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    const LangIrFunction *fn = &mod->funcs[fi];
+    if (mark_type_ref(fn->ret_type, n_types, used, issues) != 0) {
+      free(used);
+      free(map);
+      return 1;
+    }
+    for (size_t p = 0; p < fn->n_params; p++) {
+      if (mark_type_ref(fn->param_types[p], n_types, used, issues) != 0) {
+        free(used);
+        free(map);
+        return 1;
+      }
+    }
+    for (size_t l = 0; l < fn->n_locals; l++) {
+      if (mark_type_ref(fn->locals[l].type, n_types, used, issues) != 0) {
+        free(used);
+        free(map);
+        return 1;
+      }
+    }
+    for (size_t ii = 0; ii < fn->n_instrs; ii++) {
+      const LangIrInstr *in = &fn->instrs[ii];
+      if (in->type == LANG_IR_NO_INDEX) {
+        continue;
+      }
+      if (mark_type_ref(in->type, n_types, used, issues) != 0) {
+        free(used);
+        free(map);
+        return 1;
+      }
+    }
+  }
+
+  /* Types only reference lower-indexed types, so a single descending pass
+   * propagates reachability transitively. */
+  for (size_t idx = n_types; idx > LANG_IR_PRIM_COUNT; idx--) {
+    size_t ti = idx - 1u;
+    if (!used[ti]) {
+      continue;
+    }
+    const LangIrType *t = &mod->types[ti];
+    if (t->kind == LIR_T_ARRAY) {
+      if (mark_type_ref(t->elem, n_types, used, issues) != 0) {
+        free(used);
+        free(map);
+        return 1;
+      }
+    } else if (t->kind == LIR_T_STRUCT) {
+      for (uint32_t f = 0; f < t->n_fields; f++) {
+        if (mark_type_ref(t->fields[f].type, n_types, used, issues) != 0) {
+          free(used);
+          free(map);
+          return 1;
+        }
+      }
+    } else if (t->kind == LIR_T_ENUM) {
+      for (uint32_t v = 0; v < t->n_variants; v++) {
+        const LangIrVariant *var = &t->variants[v];
+        for (uint32_t p = 0; p < var->n_payload; p++) {
+          if (mark_type_ref(var->payload_types[p], n_types, used,
+                            issues) != 0) {
+            free(used);
+            free(map);
+            return 1;
+          }
+        }
+      }
+    } else {
+      free(used);
+      free(map);
+      ms_issue_internal(issues, "unexpected non-primitive type kind");
+      return 1;
+    }
+  }
+
+  size_t new_n = LANG_IR_PRIM_COUNT;
+  for (size_t i = 0; i < LANG_IR_PRIM_COUNT; i++) {
+    map[i] = (uint32_t)i;
+  }
+  for (size_t i = LANG_IR_PRIM_COUNT; i < n_types; i++) {
+    if (used[i]) {
+      if (new_n >= (size_t)UINT32_MAX) {
+        free(used);
+        free(map);
+        ms_issue_internal(issues, "type index overflow");
+        return 1;
+      }
+      map[i] = (uint32_t)new_n;
+      new_n++;
+    }
+  }
+  if (new_n == n_types) {
+    free(used);
+    free(map);
+    return 0;
+  }
+
+  /* Pre-validate every reference before mutating the module. */
+  for (size_t g = 0; g < mod->n_globals; g++) {
+    if (validate_type_map_ref(mod->globals[g].type, n_types, map,
+                              issues) != 0) {
+      free(used);
+      free(map);
+      return 1;
+    }
+  }
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    const LangIrFunction *fn = &mod->funcs[fi];
+    if (validate_type_map_ref(fn->ret_type, n_types, map, issues) != 0) {
+      free(used);
+      free(map);
+      return 1;
+    }
+    for (size_t p = 0; p < fn->n_params; p++) {
+      if (validate_type_map_ref(fn->param_types[p], n_types, map,
+                                issues) != 0) {
+        free(used);
+        free(map);
+        return 1;
+      }
+    }
+    for (size_t l = 0; l < fn->n_locals; l++) {
+      if (validate_type_map_ref(fn->locals[l].type, n_types, map,
+                                issues) != 0) {
+        free(used);
+        free(map);
+        return 1;
+      }
+    }
+    for (size_t ii = 0; ii < fn->n_instrs; ii++) {
+      const LangIrInstr *in = &fn->instrs[ii];
+      if (in->type != LANG_IR_NO_INDEX &&
+          validate_type_map_ref(in->type, n_types, map, issues) != 0) {
+        free(used);
+        free(map);
+        return 1;
+      }
+    }
+  }
+  for (size_t i = LANG_IR_PRIM_COUNT; i < n_types; i++) {
+    if (!used[i]) {
+      continue;
+    }
+    const LangIrType *t = &mod->types[i];
+    if (t->kind == LIR_T_ARRAY) {
+      if (validate_type_map_ref(t->elem, n_types, map, issues) != 0) {
+        free(used);
+        free(map);
+        return 1;
+      }
+    } else if (t->kind == LIR_T_STRUCT) {
+      for (uint32_t f = 0; f < t->n_fields; f++) {
+        if (validate_type_map_ref(t->fields[f].type, n_types, map,
+                                  issues) != 0) {
+          free(used);
+          free(map);
+          return 1;
+        }
+      }
+    } else if (t->kind == LIR_T_ENUM) {
+      for (uint32_t v = 0; v < t->n_variants; v++) {
+        for (uint32_t p = 0; p < t->variants[v].n_payload; p++) {
+          if (validate_type_map_ref(t->variants[v].payload_types[p], n_types,
+                                    map, issues) != 0) {
+            free(used);
+            free(map);
+            return 1;
+          }
+        }
+      }
+    }
+  }
+
+  LangIrType *new_types =
+      (LangIrType *)ms_calloc(new_n, sizeof(LangIrType));
+  if (new_types == NULL) {
+    free(used);
+    free(map);
+    ms_issue_oom(issues);
+    return 1;
+  }
+  for (size_t i = 0; i < n_types; i++) {
+    if (used[i]) {
+      new_types[map[i]] = mod->types[i];
+      memset(&mod->types[i], 0, sizeof(LangIrType));
+    } else {
+      free_type_contents(&mod->types[i]);
+    }
+  }
+  free(mod->types);
+  mod->types = new_types;
+  mod->n_types = new_n;
+  mod->cap_types = new_n;
+
+  for (size_t i = LANG_IR_PRIM_COUNT; i < new_n; i++) {
+    LangIrType *t = &mod->types[i];
+    if (t->kind == LIR_T_ARRAY) {
+      t->elem = map[t->elem];
+    } else if (t->kind == LIR_T_STRUCT) {
+      for (uint32_t f = 0; f < t->n_fields; f++) {
+        t->fields[f].type = map[t->fields[f].type];
+      }
+    } else if (t->kind == LIR_T_ENUM) {
+      for (uint32_t v = 0; v < t->n_variants; v++) {
+        LangIrVariant *var = &t->variants[v];
+        for (uint32_t p = 0; p < var->n_payload; p++) {
+          var->payload_types[p] = map[var->payload_types[p]];
+        }
+      }
+    }
+  }
+  for (size_t g = 0; g < mod->n_globals; g++) {
+    mod->globals[g].type = map[mod->globals[g].type];
+  }
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    LangIrFunction *fn = &mod->funcs[fi];
+    fn->ret_type = map[fn->ret_type];
+    for (size_t p = 0; p < fn->n_params; p++) {
+      fn->param_types[p] = map[fn->param_types[p]];
+    }
+    for (size_t l = 0; l < fn->n_locals; l++) {
+      fn->locals[l].type = map[fn->locals[l].type];
+    }
+    for (size_t ii = 0; ii < fn->n_instrs; ii++) {
+      LangIrInstr *in = &fn->instrs[ii];
+      if (in->type != LANG_IR_NO_INDEX) {
+        in->type = map[in->type];
+      }
+    }
+  }
+  free(used);
+  free(map);
+  return 0;
 }
 
 /* Conservative external-visibility predicate for module globals.
@@ -171,9 +1232,10 @@ static int global_externally_visible(const LangIrModule *mod, size_t g) {
 }
 
 static int phase_globals(LangIrModule *mod, const uint8_t *live_func,
-                         LangIrMinSizeStats *st, LangIrIssueList *issues) {
+                         LangIrMinSizeStats *st, LangIrIssueList *issues,
+                         int *out_changed) {
   size_t ng = mod->n_globals;
-  st->globals_before = ng;
+  *out_changed = 0;
   if (ng == 0u) {
     return 0;
   }
@@ -267,7 +1329,6 @@ static int phase_globals(LangIrModule *mod, const uint8_t *live_func,
         }
       }
     }
-    compact_push_pop(fn);
   }
 
   size_t j = 0u;
@@ -287,9 +1348,10 @@ static int phase_globals(LangIrModule *mod, const uint8_t *live_func,
   mod->n_globals = new_ng;
   mod->cap_globals = new_ng;
 
-  st->globals_after = new_ng;
-  st->globals_removed = ng - new_ng;
-  st->dead_global_stores = dead_stores;
+  st->dead_global_stores += dead_stores;
+  if (new_ng != ng || dead_stores != 0u) {
+    *out_changed = 1;
+  }
   free(loaded);
   free(map);
   return 0;
@@ -313,9 +1375,10 @@ static int string_data_equal(const LangIrString *a, const LangIrString *b) {
 }
 
 static int phase_strings(LangIrModule *mod, const uint8_t *live_func,
-                         LangIrMinSizeStats *st, LangIrIssueList *issues) {
+                         LangIrMinSizeStats *st, LangIrIssueList *issues,
+                         int *out_changed) {
   size_t ns = mod->n_strings;
-  st->strings_before = ns;
+  *out_changed = 0;
   if (ns == 0u) {
     return 0;
   }
@@ -422,10 +1485,11 @@ static int phase_strings(LangIrModule *mod, const uint8_t *live_func,
   mod->n_strings = unique;
   mod->cap_strings = unique;
 
-  st->strings_after = unique;
-  st->strings_removed = ns - unique;
-  st->strings_dead = ns - used_count;
-  st->strings_deduped = deduped;
+  st->strings_dead += ns - used_count;
+  st->strings_deduped += deduped;
+  if (unique != ns) {
+    *out_changed = 1;
+  }
   free(used);
   free(map);
   free(keep_old);
@@ -829,6 +1893,13 @@ int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
   st.functions_before = mod->n_funcs;
   st.globals_before = mod->n_globals;
   st.strings_before = mod->n_strings;
+  st.types_before = mod->n_types;
+  size_t locals_before = 0u;
+  if (count_module_locals(mod, &locals_before) != 0) {
+    ms_issue_internal(issues, "local count overflow");
+    return 1;
+  }
+  st.locals_before = locals_before;
   size_t instrs_before = 0u;
   if (count_module_instrs(mod, &instrs_before) != 0) {
     ms_issue_internal(issues, "instruction count overflow");
@@ -841,6 +1912,10 @@ int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
     (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
                             "min-size pass requires a non-extern main "
                             "function");
+    return 1;
+  }
+
+  if (phase_unreachable_blocks(mod, issues) != 0) {
     return 1;
   }
 
@@ -868,11 +1943,86 @@ int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
   st.functions_dead = dead_funcs;
   free(queue);
 
-  if (phase_globals(mod, live_func, &st, issues) != 0) {
-    free(live_func);
-    return 1;
+  /* Run dead-stack cleanup, dead-global and string compaction to a fixed
+   * point: removing a dead store/expression can expose another unused global
+   * or string, and a single fixed point keeps the pass idempotent. */
+  size_t max_iters = 8u;
+  if (st.globals_before > SIZE_MAX - max_iters) {
+    max_iters = SIZE_MAX;
+  } else {
+    max_iters += st.globals_before;
   }
-  if (phase_strings(mod, live_func, &st, issues) != 0) {
+  if (st.strings_before > SIZE_MAX - max_iters) {
+    max_iters = SIZE_MAX;
+  } else {
+    max_iters += st.strings_before;
+  }
+  size_t twice_instrs = st.instrs_before > SIZE_MAX / 2u
+                            ? SIZE_MAX
+                            : st.instrs_before * 2u;
+  if (twice_instrs > SIZE_MAX - max_iters) {
+    max_iters = SIZE_MAX;
+  } else {
+    max_iters += twice_instrs;
+  }
+
+  size_t iter = 0u;
+  for (;;) {
+    int cleanup_changed = 0;
+    for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+      if (!live_func[fi]) {
+        continue;
+      }
+      LangIrFunction *fn = &mod->funcs[fi];
+      if (fn->is_extern || fn->n_instrs == 0u) {
+        continue;
+      }
+      if (fn->n_instrs >= SIZE_MAX) {
+        free(live_func);
+        ms_issue_internal(issues, "instruction count overflow");
+        return 1;
+      }
+      MsVal *vals =
+          (MsVal *)ms_malloc(fn->n_instrs + 1u, sizeof(MsVal));
+      if (vals == NULL) {
+        free(live_func);
+        ms_issue_oom(issues);
+        return 1;
+      }
+      int fn_changed = 0;
+      int crc = cancel_dead_stack_exprs(mod, fn, vals, &fn_changed);
+      free(vals);
+      if (crc != 0) {
+        free(live_func);
+        ms_issue_internal(issues, "stack cleanup failed");
+        return 1;
+      }
+      if (fn_changed) {
+        cleanup_changed = 1;
+      }
+    }
+    int globals_changed = 0;
+    int strings_changed = 0;
+    if (phase_globals(mod, live_func, &st, issues, &globals_changed) != 0) {
+      free(live_func);
+      return 1;
+    }
+    if (phase_strings(mod, live_func, &st, issues, &strings_changed) != 0) {
+      free(live_func);
+      return 1;
+    }
+    if (!cleanup_changed && !globals_changed && !strings_changed) {
+      break;
+    }
+    iter++;
+    if (iter > max_iters) {
+      free(live_func);
+      ms_issue_internal(issues, "cleanup phases did not converge");
+      return 1;
+    }
+  }
+
+  if (phase_locals(mod, issues) != 0) {
     free(live_func);
     return 1;
   }
@@ -882,9 +2032,20 @@ int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
   }
   free(live_func);
 
+  if (phase_types(mod, issues) != 0) {
+    return 1;
+  }
+
   st.functions_after = mod->n_funcs;
   st.globals_after = mod->n_globals;
   st.strings_after = mod->n_strings;
+  st.types_after = mod->n_types;
+  size_t locals_after = 0u;
+  if (count_module_locals(mod, &locals_after) != 0) {
+    ms_issue_internal(issues, "local count overflow after pass");
+    return 1;
+  }
+  st.locals_after = locals_after;
 
   if (lang_ir_verify_module(mod, issues) != 0) {
     return 1;
@@ -899,6 +2060,8 @@ int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
   if (st.functions_after > st.functions_before ||
       st.globals_after > st.globals_before ||
       st.strings_after > st.strings_before ||
+      st.types_after > st.types_before ||
+      st.locals_after > st.locals_before ||
       instrs_after > instrs_before) {
     ms_issue_internal(issues, "size report underflow");
     return 1;
@@ -906,6 +2069,8 @@ int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
   st.functions_removed = st.functions_before - st.functions_after;
   st.globals_removed = st.globals_before - st.globals_after;
   st.strings_removed = st.strings_before - st.strings_after;
+  st.types_removed = st.types_before - st.types_after;
+  st.locals_removed = st.locals_before - st.locals_after;
   st.instrs_after = instrs_after;
   st.instrs_removed = instrs_before - instrs_after;
   if (stats != NULL) {

@@ -7,21 +7,45 @@
  *
  * Consumes a verified LangIrModule before native emission and performs:
  *
- *   1. reachability / dead-function GC from the non-extern `main` function
- *      (and the synthesised global initializer when `mod->has_init` is set);
- *   2. dead-global elimination: a global with no reachable `LOAD_GLOBAL` is
+ *   1. deterministic unreachable-instruction/block removal within every
+ *      defined function (CFG reachability from instruction 0, with dense
+ *      label renumbering);
+ *   2. safe dead-stack-expression cleanup: self-contained pure stack segments
+ *      produced only to be consumed by `POP` are removed when every operation
+ *      is side-effect-free and provably non-trapping (literal pushes/loads/
+ *      DUP/POP/bitwise/boolean/numeric comparisons, and constant arithmetic
+ *      proven not to trap). Any expression that could call, trap, write
+ *      memory/locals/globals, or depends on unknown operands for a trapping
+ *      op is kept;
+ *   3. dead-global elimination: a global with no reachable `LOAD_GLOBAL` is
  *      unobservable, so every store to it is rewritten to a stack-balanced
  *      `POP` (preserving evaluation and side effects) and the global entry is
- *      removed from the table and renumbering the remaining globals;
- *   3. dead-string removal and exact duplicate-string merging (length +
+ *      removed with remaining globals renumbered;
+ *   4. dead-string removal and exact duplicate-string merging (length +
  *      bytes), remapping `PUSH_STR` operands to dense canonical indexes;
- *   4. identical function folding (ICF) over reachable defined functions:
- *      functions with equal signatures, local layouts, labels and canonical
- *      instruction streams (calls resolved by greatest-fixed-point partition
- *      refinement, line/column metadata ignored) are folded into one
- *      representative. The `main` function always remains the representative
- *      of its class so native backends can still find the entry symbol;
- *      `mod->init_func` is rewritten when the initializer folds or moves.
+ *   5. unused-local compaction: non-parameter locals never referenced by
+ *      `LOAD_LOCAL`/`STORE_LOCAL` are removed and remaining local indexes
+ *      are densely renumbered (parameters keep their indexes and order);
+ *   6. reachability / dead-function GC from the non-extern `main` function
+ *      (and the synthesised global initializer when `mod->has_init` is set)
+ *      and identical function folding (ICF) over reachable defined
+ *      functions: functions with equal signatures, local layouts, labels and
+ *      canonical instruction streams (calls resolved by greatest-fixed-point
+ *      partition refinement, line/column metadata ignored) are folded into
+ *      one representative. The `main` function always remains the
+ *      representative of its class so native backends can still find the
+ *      entry symbol; `mod->init_func` is rewritten when the initializer folds
+ *      or moves;
+ *   7. unused-type compaction: non-primitive aggregate types unreachable from
+ *      surviving globals, function signatures/locals and instructions
+ *      (transitively through array element/struct field/enum payload types)
+ *      are removed and all type references are densely renumbered. Primitive
+ *      types 0..LANG_IR_PRIM_COUNT-1 keep their fixed indexes.
+ *
+ * The global/string/dead-store stages run to a deterministic fixed point with
+ * dead-stack cleanup so that removing a dead store or dead expression frees
+ * any globals/strings only referenced by it, and a single pass reaches the
+ * same state as repeated passes (idempotence).
  *
  * The pass is deterministic: a pure function of the input IR, with no
  * timestamps, pointer ordering, randomness or host dependence. It preserves
@@ -66,6 +90,12 @@ typedef struct LangIrMinSizeStats {
   size_t strings_removed; /* total decrease: dead + deduped */
   size_t strings_dead;    /* referenced only from removed code */
   size_t strings_deduped; /* duplicate live strings merged */
+  size_t types_before;
+  size_t types_after;
+  size_t types_removed;   /* unused non-primitive types compacted away */
+  size_t locals_before;   /* total local-table entries (incl. params) */
+  size_t locals_after;
+  size_t locals_removed;  /* total decrease: dead/folded + pruned locals */
   size_t instrs_before;
   size_t instrs_after;
   size_t instrs_removed;

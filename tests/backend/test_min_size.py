@@ -65,7 +65,8 @@ fn rec_b(n: i32) -> i32 {
 }
 
 fn main() -> i32 {
-  dead = 3;
+  dead = 1 + 2;
+  4 + 5;
   print_i32(add_a(1));
   print_nl();
   print_i32(add_b(2));
@@ -164,6 +165,18 @@ def main() -> int:
               f"expected init+main stores to dead global rewritten: {st}")
         check(st["instrs_removed"] > 0,
               f"expected instruction count reduction: {st}")
+        check(st.get("types_before") == 8 and st.get("types_after") == 8
+              and st.get("types_removed") == 0,
+              f"primitive type table should be preserved: {st}")
+        check(st.get("locals_removed") ==
+              st.get("locals_before") - st.get("locals_after"),
+              f"locals stats inconsistent: {st}")
+        check(st.get("locals_removed") ==
+              st["functions_folded"] + st["functions_dead"],
+              f"folded function parameters should account for locals: {st}")
+        st_res2 = run_cmd([harness, "stats", src, 1, 0])
+        check(st_res2.returncode == 0 and st_res2.stdout == st_res.stdout,
+              "min-size stats not deterministic")
 
         # Emit original and min-size executables, compare execution.
         orig_exe = tmp / "orig.elf"

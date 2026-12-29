@@ -3,7 +3,8 @@
 `src/ir/min_size.{h,c}` implements a deterministic IR-level size optimization
 pass for checklist item 14 (`plan/05-backends.md` §4). It consumes a verified
 `LangIrModule` **before native emission** and shrinks the module so backends
-never emit dead or duplicated code, globals or string data.
+never emit dead or duplicated code, globals, strings, locals or aggregate
+types.
 
 It complements, rather than replaces, the existing generic backend size pass
 in `src/backend/size_pass.{h,c}` (see `docs/size-pass.md`). The IR pass works
@@ -39,7 +40,9 @@ void lang_ir_min_size_stats_init(LangIrMinSizeStats *stats);
 | `strings_before/after/removed` | String table size and total decrease (`removed = dead + deduped`). |
 | `strings_dead` | Strings referenced only by removed code. |
 | `strings_deduped` | Equal live strings merged. |
-| `instrs_before/after/removed` | Total instructions across functions. |
+| `types_before/after/removed` | Type table size and unused non-primitive aggregate types compacted away. Primitives `0..7` are always kept. |
+| `locals_before/after/removed` | Total local-table entries (including parameters) before/after and total decrease (locals of dead/folded functions plus pruned unused locals in surviving functions). |
+| `instrs_before/after/removed` | Total instructions across functions (includes unreachable-block removal, dead-stack cleanup and dead-store lowering). |
 
 The pass is deterministic: it is a pure function of the input IR, with no
 timestamps, pointer ordering, randomness or host-endianness dependence.
@@ -54,27 +57,57 @@ parse -> check -> lower -> verify -> optimize (-O/-Oz) -> min_size -> verify
 
 ## Pass pipeline
 
-The pass runs in four deterministic stages.
+The pass runs these deterministic stages. The dead-stack/dead-global/string
+stages iterate to a fixed point so exposing a new unused global or string in
+one stage is handled in the same invocation, which keeps the pass idempotent.
 
-### 1. Reachability / function GC
+### 1. Within-function unreachable blocks
 
-Roots are the non-extern `main` function and, when `mod->has_init` is set,
-`mod->init_func` (the synthesised global initializer called by startup before
-`main`). A breadth-first traversal follows every `LIR_CALL` target; all other
-functions are unreachable and removed. Extern functions are kept alive only
-when called (they are declarations with no body and are never folded).
+Each defined function's CFG is traversed from instruction `0` (fallthrough
+edges, label targets and conditional fallthrough). Instructions not reachable
+are removed, preserving the relative order of the rest, and surviving labels
+are densely renumbered with all `LABEL`/`JMP`/`JZ`/`JNZ` operands rewritten.
+This deterministic cold-block removal runs before function reachability, so a
+call that only existed in an unreachable block no longer keeps its callee
+alive. Extern declarations have no body and are untouched.
 
-If no non-extern `main` exists, the pass fails closed with an `E0000` issue
-without modifying the module.
+### 2. Dead-stack cleanup, dead globals and strings (fixed point)
 
-### 2. Dead globals
+#### Dead pure stack expressions
+
+A self-contained, pure stack segment whose only consumer is `POP` is removed.
+The segment may consist of literal pushes, `LOAD_LOCAL`, `LOAD_GLOBAL`, `DUP`,
+`POP`, `NOT`, `BITNOT`, integer bitwise operators, numeric/bool comparisons,
+and arithmetic/unary operations that can be constant-evaluated with a proof
+that they do not trap. Labels and any side-effecting or control-flow
+instruction are barriers, so branch targets and observable behavior are never
+crossed. This generalizes the old adjacent `PUSH_*; POP` cancellation to
+`LOAD_LOCAL; POP`, `DUP; POP`, constant expressions such as
+`PUSH 1; PUSH 2; ADD; POP` (when checked non-overflowing), etc.
+
+The pass fails closed per operation:
+
+- division/remainder by zero, signed `MIN / -1`, overflowing signed
+  arithmetic, out-of-range shifts and casts are never removed;
+- arithmetic whose operands are not proven constants is never removed (it
+  could trap on overflow/underflow);
+- calls, builtins, memory/aggregate/string operations, stores, local/global
+  writes and everything with potential allocation or trap behavior are kept;
+- `LOAD_LOCAL`/`LOAD_GLOBAL` are pure reads, but their discarded expressions
+  are only removed when the surrounding stack segment is self-contained and
+  side-effect-free.
+
+#### Dead globals
 
 A global that is never the target of a reachable `LIR_LOAD_GLOBAL` is
 unobservable: the IR has no pointers to globals and no other op reads them.
 Every `LIR_STORE_GLOBAL` targeting such a global is rewritten to `LIR_POP`
 (same stack effect), which preserves evaluation of the right-hand side,
 including calls, traps and other side effects. The global entry is then
-removed and remaining globals are densely renumbered.
+removed and remaining globals are densely renumbered. A side-effect-free
+initializer/store RHS (for example a constant expression) then disappears via
+the dead-stack cleanup on the next fixed-point iteration; a RHS containing a
+call, trapping op or other effect is preserved.
 
 **External visibility assumption.** `LangIrGlobal` has no linkage or export
 attribute, so the pass cannot ask whether a global is externally visible.
@@ -82,21 +115,16 @@ It relies on the conservative structural rule above: only reachable
 `LIR_LOAD_GLOBAL`/`LIR_STORE_GLOBAL` instructions in module function bodies
 can name a module global. Extern declarations are bodyless functions
 (verified to have zero instructions), there is no address-of-global op, and
-every backend emits globals under internal/local names (LLVM
-`internal global`, direct backends `lang_global_<index>`), so code outside
-the module cannot observe or link against them. The decision is isolated in
+every backend emits globals under internal/local names (LLVM `internal
+global`, direct backends `lang_global_<index>`), so code outside the module
+cannot observe or link against them. The decision is isolated in
 `global_externally_visible()` in `min_size.c`; if IR ever gains an export /
-linkage flag or a pointer-to-global operation, that predicate must treat
-such globals as roots so they are never deleted.
+linkage flag or a pointer-to-global operation, that predicate must treat such
+globals as roots so they are never deleted. Writable globals are never merged
+or value-deduplicated, and a global that is loaded anywhere in reachable code
+is always kept.
 
-After rewriting, a safe local cleanup cancels adjacent pure literal pushes
-consumed by `POP` (`PUSH_*; POP`, stack-neutral and non-trapping; labels are
-kept so a branch target between the pair prevents cancellation). This lets
-dead global initialisers disappear without discarding side effects. A global
-that is loaded anywhere is always kept, and writable globals are never merged
-or value-deduplicated.
-
-### 3. Strings
+#### Strings
 
 Only strings referenced by `LIR_PUSH_STR` in surviving functions are live.
 Live strings are merged by exact `(length, bytes)` equality into canonical
@@ -104,9 +132,31 @@ entries; the lowest original index represents each unique value. Dead and
 duplicate entries are freed and `PUSH_STR` operands are renumbered densely.
 Permissions and mutability are not an issue: IR strings are immutable
 read-only constants, and the frontend already interns equal literals, so
-merging produces identical value semantics.
+merging produces identical value semantics. Running this after dead-stack and
+dead-store cleanup means a string referenced only by a discarded literal
+expression or dead initializer becomes dead and is removed in the same pass.
 
-### 4. Identical function folding (ICF)
+### 3. Unused local compaction
+
+For each defined function, non-parameter locals not referenced by any
+`LOAD_LOCAL`/`STORE_LOCAL` are removed from the local table. Parameters are
+always preserved with their original indexes (`0..n_params-1`), name and
+types, so function ABI/verifier parameter checks are unchanged. Remaining
+locals are densely renumbered and all local operands rewritten; removed local
+names are freed. This runs before function folding, so functions that differ
+only by unused local-table entries can fold.
+
+### 4. Reachability / function GC and identical function folding (ICF)
+
+Function reachability is computed after unreachable-block removal and used by
+the earlier dead-global/string stages to ignore code in unreachable functions.
+Roots are the non-extern `main` function and, when `mod->has_init` is set,
+`mod->init_func` (the synthesised global initializer called by startup before
+`main`). A breadth-first traversal follows every `LIR_CALL` target; all other
+functions are unreachable and removed here. Extern functions are kept alive
+only when called (they are declarations with no body and are never folded).
+If no non-extern `main` exists, the pass fails closed with an `E0000` issue
+without modifying the module.
 
 Reachable defined functions are folded when they have equal:
 
@@ -129,6 +179,22 @@ still find the entry function by name. `mod->init_func` is rewritten when the
 initializer folds or moves. All surviving `LIR_CALL` targets are remapped to
 their new dense indexes; dead and folded function bodies are freed.
 
+### 5. Unused type compaction
+
+Starting from every type referenced by surviving globals, function
+signatures/locals and instructions (including extern declarations because
+their ABI signature is observable), the pass transitively marks referenced
+aggregate types through array element, struct field and enum payload types.
+Unreachable non-primitive entries are freed and the remaining type table is
+compacted in original order; all references in globals, function signatures,
+locals, instructions and type definitions are renumbered. Primitive types
+`0..LANG_IR_PRIM_COUNT-1` are never removed and keep their fixed indexes
+(0..7). The IR has no exportable type-layout/linkage metadata; backends emit
+only used code/data, so removing an unreferenced aggregate type entry does not
+change runtime semantics. If future IR gains externally visible type metadata
+or cross-module layout exports, that must become a GC root in
+`phase_types()` just like the global caveat above.
+
 ## Safety and fail-closed behaviour
 
 - `lang_ir_verify_module()` runs before the pass. Invalid IR (bad opcodes,
@@ -138,12 +204,21 @@ their new dense indexes; dead and folded function bodies are freed.
 - The pass runs `lang_ir_verify_module()` again after transformation; any
   failure returns nonzero so the caller discards the result.
 - Semantics preserved by construction:
+  - unreachable-block removal only drops instructions not reachable in the
+    function CFG, preserving reachable instruction order and remapping labels;
+  - dead-stack cleanup only removes pure, side-effect-free segments whose
+    operations cannot trap for the proven operand values; potential traps
+    (division by zero, overflow, casts, bounds) and side effects stay;
   - dead function removal only drops code unreachable from `main`/init;
   - dead-global stores become stack-equivalent `POP`, preserving side
-    effects/traps;
+    effects/traps until dead pure stack cleanup proves the RHS safe;
   - string merging is exact-value and read-only;
+  - unused local removal preserves all parameters/indexes and rewrites all
+    local operands, with verifier validation afterwards;
   - function folding requires exact signature/body equivalence modulo
-    recursive call classes and keeps `main`.
+    recursive call classes and keeps `main`;
+  - unused type removal preserves primitives, transitively keeps every type
+    referenced by surviving entities and rewrites all type references.
 - OOM or internal errors return nonzero with `E0000`. `stats` is zeroed on
   entry and only published on success, so failures never leave stale or
   partial statistics. Instruction totals and report subtractions are
@@ -152,8 +227,9 @@ their new dense indexes; dead and folded function bodies are freed.
   intermediate transformations, so on a late failure the module may be
   partially but still semantically equivalent. Callers must not continue
   compilation on a nonzero return.
-- Dead-global elimination assumes globals are module-private (no IR export
-  attribute exists; see [Dead globals](#2-dead-globals)).
+- Dead-global elimination assumes globals (and unreferenced aggregate type
+  entries) are module-private; no IR export attribute or address-of-global op
+  exists (see [Dead globals](#dead-globals) and the type stage above).
 
 ## Integration with the backend size pass
 
@@ -197,11 +273,16 @@ counts suitable for tests and receipts.
 
 ## Tests
 
-- `tests/unit/test_min_size.c` – strict C unit harness covering reachability
-  GC of dead chains, dead-global store rewriting and init cleanup, dead and
-  duplicate string handling, identical and recursive function folding, `main`
-  representative preservation, verifier validity, determinism, idempotence,
-  stats invariants and fail-closed invalid/missing-main IR.
+- `tests/unit/test_min_size.c` – strict C unit harness covering unreachable
+  block/label removal, dead-stack cleanup including preserved trapping
+  expressions (division by zero, overflowing/unknown signed arithmetic),
+  dead-global store rewriting and init-expression cleanup, fixed-point
+  string/global interaction, side-effect preservation, unused-local pruning
+  with parameter preservation and renumbering, unused-type pruning with
+  transitive references and renumbering, reachability GC of dead chains, dead
+  and duplicate string handling, identical and recursive function folding,
+  `main` representative preservation, verifier validity, determinism,
+  idempotence, stats invariants and fail-closed invalid/missing-main IR.
 - `tests/backend/min_size_harness.c` – end-to-end driver (frontend + direct
   x86-64 backend) exposing `stats`, `emit-asm` and `emit-exe` with/without the
   pass.
@@ -219,21 +300,34 @@ python3 tests/backend/test_min_size.py
 ## Limitations / next steps
 
 - Source lowering already performs source-item reachability and string
-  interning, so on plain source programs the pass's main wins are function
-  folding, dead-global removal and any dead code introduced by earlier
-  transforms/alternate frontends. It still provides full IR GC for consumers
-  that hand it unfiltered IR.
-- Only literal `PUSH_*; POP` pairs are removed after dead-store rewriting.
-  General `-Oz`-class instruction selection, cold outlining, constant
-  expression evaluation in dead initialisers, and unused type/local-table
-  elimination remain out of scope (see `optimize.c` and future size-profile
-  work).
+  interning, so on plain source programs the pass's main wins are unreachable
+  block cleanup, dead constant/trap-free expression cleanup, function folding,
+  dead-global/string removal, and unused local/type compaction for
+  IR produced by earlier transforms/alternate consumers. It still provides
+  full IR GC for consumers that hand it unfiltered IR.
+- Dead-stack cleanup removes only self-contained pure segments ending in
+  `POP`. It deliberately keeps arithmetic whose operands are unknown (it
+  could trap on overflow), division/remainder, casts, array/string bounds
+  checks, calls and all memory writes. It is not a general `-Oz` optimizer or
+  constant-folding pass; non-trapping proofs beyond literal constants are left
+  to earlier optimization passes.
+- Unreachable-block removal is per-function CFG reachability; it does not
+  propagate constants through branches or merge/split cold blocks. All
+  surviving labels are preserved and compacted; dead labels are removed.
+- Unused locals are non-parameter local-table entries with no
+  `LOAD_LOCAL`/`STORE_LOCAL` reference. Write-only locals still referenced by a
+  `STORE_LOCAL` are kept because stores may evaluate trapping/side-effecting
+  RHS values.
+- Unused type compaction removes non-primitive aggregate types with no
+  reference from surviving globals/functions/instructions/types. Primitive
+  types 0..7 are fixed and never removed.
 - Functions are folded only when structurally identical; functions with
   different but equivalent instruction sequences are not canonicalised.
 - Dead-global elimination cannot detect externally exported globals because
   the IR has no linkage/export attribute; it is only safe because backends
   currently keep globals module-private. Adding cross-module visibility to
-  the IR requires extending `global_externally_visible()` first.
+  the IR requires extending `global_externally_visible()` first. The same
+  caveat applies to externally visible type metadata if the IR ever gains it.
 - Wired into the CLI: `lang build --min-size` applies this pass for the
   direct/ARM64/fast emitters and `--emit=ir|asm|obj|elf`; the section-level
   `size_pass` remains a separate foundation for future link-time GC.
