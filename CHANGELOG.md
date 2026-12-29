@@ -141,6 +141,26 @@ scaffold version and date.
 - Docs/README/tests updated for ABI v4, release pipeline, linker, min-size, and
   backend docs.
 
+### Conversion, PIE, full DWARF, and fast layout pass
+
+- Error handling: `?`/`??` propagation and `From` conversions implemented across
+  sema, IR, VM and native backends; `errdefer` runs on error propagation in the
+  same LIFO cleanup order as `defer`; deterministic local `drop Type` cleanup
+  runs after defer/errdefer; added negative/positive conformance fixtures and
+  unit tests.
+- Full debug metadata: direct x86-64 and ARM64 emit deterministic DWARF v4
+  `.debug_info`/`.debug_abbrev`/`.debug_str` (CU + subprogram DIEs) and
+  `.eh_frame` CIE/FDE unwind records in addition to `.debug_line`, validated
+  with readelf/dwarfdump/unwind checks.
+- Static PIE: `lang link --pie` and `lang build --emit=pie` emit self-relocating
+  `ET_DYN` executables with `PT_DYNAMIC`/`R_X86_64_RELATIVE`, RIP-relative
+  load-bias startup, PI/PIC relocation validation, deterministic bytes and
+  execution tests.
+- Fast development backend: separated R+X text, R-only `.rodata` and R+W
+  `.data`/NOBITS `.bss` segments; added conservative RAX accumulator lowering
+  and stats; retained deterministic `.debug_line`/section metadata, W^X and
+  OOM fault-injection coverage.
+
 ### Linus-style backend/codegen review fixes
 
 - Source paths now attach to `LangIrModule` and flow into deterministic

@@ -296,10 +296,27 @@ Run:
 python3 tests/build/test_link_pipeline.py
 ```
 
+## Static PIE
+
+`lang link --pie` (and `lang build --emit=pie` for direct x86-64 sources)
+emits a deterministic `ET_DYN` static PIE based at virtual address 0:
+
+- load segments are position-independent and a generated `_start` recovers the
+  load bias with RIP-relative addressing, walks the in-image `PT_DYNAMIC`
+  table, and applies `R_X86_64_RELATIVE` relocations before calling `main`;
+- absolute pointer relocations that are not representable as RELATIVE/PIC are
+  rejected with a structured diagnostic; PC-relative calls and GOT slots are
+  rewritten for position independence;
+- output remains freestanding (no `PT_INTERP`, CRT/libc or dynamic symbol
+  lookup), deterministic and atomic-installed; ARM64 PIE is unsupported and
+  rejected by the CLI.
+
 ## Limitations
 
-- **Static freestanding only**: no dynamic linking, `ET_DYN`/PIE, shared
-  objects, `PT_INTERP`, CRT startup files, libc, or runtime library search.
+- **Static freestanding only**: `--pie` / `--emit=pie` emits a self-relocating
+  static PIE (`ET_DYN` with `PT_DYNAMIC` and `R_X86_64_RELATIVE` entries) at
+  base 0, but there is still no dynamic linking, `PT_INTERP`, shared-library
+  output (`--shared`), CRT startup files, libc, or runtime library search.
 - **Archive/linker-script limits**: `ar` archives are supported for ordinary
   ELF64 ET_REL members, but thin archives, 32-bit/big-endian members,
   non-ELF members, linker scripts and `--start-group` semantics are not.

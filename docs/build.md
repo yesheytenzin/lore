@@ -42,12 +42,12 @@ FFI ABI target and benchmark competitor.
   check `fflush(stdout)`/`ferror(stdout)` and return exit 2 on stdout write
   failure.
 
-`lang link [-o PATH] [--relocatable] [--entry SYM] [--force-plt]
+`lang link [-o PATH] [--relocatable|--pie] [--entry SYM] [--force-plt]
 [--gc-sections] [--icf] [--min-size] [--json] <object.o|lib.a>...` links ELF64
 x86-64 relocatable objects and Unix `ar` archives (`.a`, ELF64 ET_REL members
 extracted on demand) with the built-in static linker
 (sections/symbols/relocations/PLT/GOT, optional executable section GC,
-optional `--icf` identical-section folding backed by
+optional `--pie` static ET_DYN PIE, optional `--icf` identical-section folding backed by
 `src/backend/size_pass.c`, `--min-size` = GC + ICF, deterministic atomic
 output).  Relocation failures report type, section, offset and symbol.
 

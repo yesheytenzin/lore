@@ -145,7 +145,7 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] incremental multi-file driver: package/module graph, store cache, interface invalidation
 - [x] ownership/origin/linearity checker: E0301–E0306, `lang own`
 - [x] VM interpreter (`lang run`): traps R0001–R0003, exit 101
-- [x] IR + verifier + direct x86-64/ARM64 backends, copy-and-patch fast backend, and LLVM release pipeline (`lang build`, `--backend=direct|arm64|fast|llvm`, `--emit=ir|asm|obj|elf`, `--min-size`, `--lto`, PGO/AutoFDO/BOLT, `lang link`)
+- [x] IR + verifier + direct x86-64/ARM64 backends, copy-and-patch fast backend, and LLVM release pipeline (`lang build`, `--backend=direct|arm64|fast|llvm`, `--emit=ir|asm|obj|elf|pie`, `--min-size`, `--lto`, PGO/AutoFDO/BOLT, `lang link`)
 - [x] contract/refinement verifier (`lang verify`): obligations + interval/linear analysis + waivers
 - [x] tools: fmt, lint (W0101 + suppression), fix (`unused-value`, `format`, `all`)
 - [x] package manager: manifest, lock, vendor, fetch, audit (`E0345`)
@@ -165,8 +165,9 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [ ] Full runtime/memory benchmark corpus vs Rust/C (TPDE fast backend and LLVM LTO/PGO/AutoFDO/BOLT foundations implemented)
 - [ ] 100M-LOC scale run on 64+ cores (script supports `--full`; not run in CI); concurrency/async runtime + TSan suite
 - [x] `lang check` single-file import resolution/linking (`E0340`/`E0341`, imported modules checked)
-- [x] `defer` cleanup and labeled loops/labeled `break`/`continue` in IR, VM, and all native backends
-- [x] Built-in static ELF linker CLI (`lang link`; archives, `--gc-sections`, detailed relocation diagnostics), ABI v4 `librt` concurrency runtime (linked by LLVM backend; refcounted handles, guarded stacks, extended atomics/channels/rwlock/condvar/once, timed waits, cancellation wakeups), direct-vs-LLVM differential + reproducibility suites
+- [x] `defer`/`errdefer` cleanup, labeled loops/labeled `break`/`continue`, `?`/`??` propagation, `From` conversions, and deterministic `drop` in IR, VM, and native backends
+- [x] Deterministic DWARF v4 `.debug_line`/`.debug_info`/`.debug_abbrev`/`.debug_str` and `.eh_frame` across native backends; static PIE output
+- [x] Built-in ELF linker CLI (`lang link`; archives, `--gc-sections`, `--icf`/`--min-size`, static PIE, detailed relocation diagnostics), ABI v4 `librt` concurrency runtime (linked by LLVM backend; refcounted handles, guarded stacks, extended atomics/channels/rwlock/condvar/once, timed waits, cancellation wakeups), direct-vs-LLVM differential + reproducibility suites
 - [ ] generics payloads in IR/VM, traits/impls + effects (`needs`/`provide`) checking
 - [ ] runtime contract checks, FFI execution, package git/registry deps, LSP rename/semantic tokens, self-hosting subset (Phase 6)
 
