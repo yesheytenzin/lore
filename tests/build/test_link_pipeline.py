@@ -1122,6 +1122,37 @@ def main():
             if "--pie" not in cli_help.stdout:
                 fail("lang help does not document --pie")
             print("PASS: static PIE (--emit=pie / lang link --pie)")
+
+            # Shared-object output via lang link --shared.
+            sh_obj = Obj()
+            sh_obj.text = b"\xb8\x2a\x00\x00\x00\xc3"
+            sh_obj.sym("shared_fn", "text", 0, 6, "global", "func")
+            sh_obj_o = write_obj(tmp, "shared_fn.o", sh_obj.build())
+            sh_so = tmp / "libshared_cli.so"
+            run_cmd([lang_bin, "link", "--shared", "-o", sh_so, sh_obj_o])
+            sh_info = parse_elf(sh_so.read_bytes())
+            if sh_info["type"] != ET_DYN:
+                fail("lang link --shared did not emit ET_DYN")
+            if not any(p["type"] == 2 for p in sh_info["phdrs"]):
+                fail("shared output missing PT_DYNAMIC")
+            if any(p["type"] == 3 for p in sh_info["phdrs"]):
+                fail("shared output must not contain PT_INTERP")
+            sh_names = {s["name"] for s in sh_info["sections"]}
+            for need in (".dynsym", ".dynstr", ".hash", ".rela.dyn",
+                         ".rela.plt", ".dynamic", ".plt", ".got"):
+                if need not in sh_names:
+                    fail(f"shared output missing {need}")
+            sh_so2 = tmp / "libshared_cli2.so"
+            run_cmd([lang_bin, "link", "--shared", "-o", sh_so2, sh_obj_o])
+            if sh_so.read_bytes() != sh_so2.read_bytes():
+                fail("lang link --shared output is not deterministic")
+            if "--shared" not in cli_help.stdout:
+                fail("lang help does not document --shared")
+            bad = run_cmd([lang_bin, "link", "--shared", "--pie", "-o",
+                           tmp / "shared_conflict.so", sh_obj_o], expect=2)
+            if "cannot be combined" not in bad.stderr:
+                fail("--shared/--pie conflict diagnostic missing")
+            print("PASS: shared object output (--shared, determinism, help)")
         else:
             print("SKIP: build/lang not built; CLI --icf flag tests skipped")
 

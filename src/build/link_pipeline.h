@@ -5,10 +5,11 @@
  * The pipeline links one or more ET_REL ELF64 x86-64 objects (including
  * objects emitted by the direct x86-64 backend) or Unix `ar` archives
  * (`.a`, ordinary ELF64 ET_REL members extracted on demand) into a
- * deterministic executable, or optionally into a merged relocatable object.
- * It validates inputs, emits structured diagnostics, and installs file
- * outputs atomically (temporary file in the destination directory, fsync,
- * rename).
+ * deterministic executable, static PIE, shared `ET_DYN` object or merged
+ * relocatable object.  For shared output, ET_DYN `.so` inputs are accepted
+ * and become `DT_NEEDED` dependencies.  It validates inputs, emits
+ * structured diagnostics, and installs file outputs atomically (temporary
+ * file in the destination directory, fsync, rename).
  *
  * All link entry points return 0 (LANG_LINK_OK) on success and a negative
  * LangLinkError on failure.  Output buffers are owned by the caller and
@@ -59,7 +60,11 @@ typedef enum {
      * DT_NULL), R_X86_64_RELATIVE entries for absolute data/GOT pointers
      * and a self-relocating startup that applies them before calling the
      * entry function.  Selected by `lang link --pie`. */
-    LANG_LINK_OUTPUT_PIE = 2
+    LANG_LINK_OUTPUT_PIE = 2,
+    /* Shared object: deterministic ET_DYN shared library with dynamic
+     * symbol/string/hash tables, dynamic relocations, PLT/GOT support and
+     * exported defined global symbols.  Selected by `lang link --shared`. */
+    LANG_LINK_OUTPUT_SHARED = 3
 } LangLinkOutputKind;
 
 typedef enum {
@@ -135,8 +140,8 @@ typedef struct {
     const LangLinkLineEntry *lines;
     size_t line_count;
     const char *debug_file; /* source name for .debug_line */
-    /* Output file mode for lang_link_files(); 0 picks 0755 for executables
-     * and 0644 for relocatable objects. */
+    /* Output file mode for lang_link_files(); 0 picks 0755 for executables,
+     * PIE and shared objects, and 0644 for relocatable objects. */
     unsigned file_mode;
     /* If on_diagnostic is NULL, diagnostics are rendered to stderr. */
     LangLinkDiagnosticFn on_diagnostic;
@@ -185,7 +190,8 @@ int lang_link_files(const char *const *paths, size_t path_count,
 int lang_link_write_file_atomic(const char *path, const uint8_t *data,
                                 size_t size, unsigned mode);
 
-/* Default file mode for an output kind: 0755 executable, 0644 relocatable. */
+/* Default file mode for an output kind: 0755 executable/PIE/shared, 0644
+ * relocatable. */
 unsigned lang_link_default_file_mode(int output_kind);
 
 /* Release a buffer returned by lang_link_objects()/_object_files(). */

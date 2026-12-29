@@ -19,7 +19,8 @@
  * symbols, applies RELA relocations (R_X86_64_64, 32, 32S, PC32, PLT32,
  * PC64, GOTPCREL and the GOTPCRELX forms), creates read-only GOT slots
  * for GOTPCREL references and optional PLT stubs for forced PLT32 calls,
- * and emits either an executable (via the emitter above) or a merged
+ * and emits either an executable (via the emitter above), a static PIE, a
+ * shared object (`ET_DYN` with dynamic tables/relocations), or a merged
  * relocatable object.
  *
  * All emitters return 0 (ELF_EXEC_OK) on success and a negative
@@ -182,7 +183,13 @@ enum {
     /* Static PIE: deterministic ET_DYN executable with PT_LOAD segments
      * based at 0, a PT_DYNAMIC table, R_X86_64_RELATIVE entries for
      * absolute data/GOT pointers and a self-relocating startup. */
-    ELF_LINK_OUTPUT_PIE = 2
+    ELF_LINK_OUTPUT_PIE = 2,
+    /* Shared object: deterministic ET_DYN shared library with PT_DYNAMIC,
+     * `.dynsym`/`.dynstr`/`.hash`, `.rela.dyn`/`.rela.plt`, `.plt`,
+     * `.got`/`.got.plt`, exported defined global symbols, and dynamic
+     * relocations for PIC data/GOT/PLT references.  Undefined symbols in
+     * inputs become dynamic undefined symbols resolved by the loader. */
+    ELF_LINK_OUTPUT_SHARED = 3
 };
 
 /* How the executable entry point is chosen. */
@@ -246,6 +253,11 @@ typedef struct {
     const ElfExecLineEntry *lines;
     size_t line_count;
     const char *debug_file;
+    /* Shared output only: DT_NEEDED library names (for example a `.so`
+     * filename or SONAME) emitted in order into `.dynamic`/`.dynstr`, so
+     * undefined dynamic symbols can be resolved from those dependencies. */
+    const char *const *needed_libraries;
+    size_t needed_library_count;
     /* Optional: filled with relocation/symbol context on failure. */
     ElfLinkErrorInfo *error_info;
 } ElfLinkOptions;
@@ -259,7 +271,8 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
              const ElfLinkOptions *options, uint8_t **out_buf,
              size_t *out_len);
 
-/* Convenience wrappers that force executable / relocatable output. */
+/* Convenience wrappers that force executable / relocatable / PIE / shared
+ * output. */
 int elf_link_executable(const ElfLinkObject *objects, size_t object_count,
                         const ElfLinkOptions *options, uint8_t **out_buf,
                         size_t *out_len);
@@ -269,6 +282,9 @@ int elf_link_relocatable(const ElfLinkObject *objects, size_t object_count,
 int elf_link_pie(const ElfLinkObject *objects, size_t object_count,
                  const ElfLinkOptions *options, uint8_t **out_buf,
                  size_t *out_len);
+int elf_link_shared(const ElfLinkObject *objects, size_t object_count,
+                    const ElfLinkOptions *options, uint8_t **out_buf,
+                    size_t *out_len);
 
 #ifdef __cplusplus
 }

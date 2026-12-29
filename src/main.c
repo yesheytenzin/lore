@@ -104,14 +104,17 @@ static void print_help(FILE *out) {
           "        [--pgo-train] [--pgo-runs=N] [--autofdo=PATH] [--bolt]\n"
           "        [--bolt-profile=PATH] [--llvm-report] [-o PATH] <file>\n"
           "                                   lower, verify, emit/compile\n"
-          "  link [-o PATH] [--relocatable|--pie] [--entry SYM] [--force-plt]\n"
-          "       [--gc-sections] [--icf] [--min-size] [--json]\n"
+          "  link [-o PATH] [--relocatable|--pie|--shared] [--entry SYM]\n"
+          "       [--force-plt] [--gc-sections] [--icf] [--min-size] [--json]\n"
           "       <object.o|lib.a>...\n"
           "                                   link ELF64 x86-64 objects/archives\n"
           "                                   (built-in linker; --pie emits a static\n"
           "                                   ET_DYN PIE with self-relocating _start,\n"
-          "                                   --icf folds identical sections via\n"
-          "                                   size_pass, --min-size enables GC + ICF)\n"
+          "                                   --shared emits a deterministic ET_DYN\n"
+          "                                   shared library with dynsym/dynstr/hash,\n"
+          "                                   rela.dyn/rela.plt, PLT and GOT; --icf\n"
+          "                                   folds identical sections via size_pass,\n"
+          "                                   --min-size enables GC + ICF)\n"
           "  verify [--list] [--json] [--waivers FILE] <file>\n"
           "                                   contract/refinement obligations\n"
           "  fmt [--check] [--write] [--json] [--config FILE] [--width N]\n"
@@ -1469,6 +1472,7 @@ static int cmd_link(int argc, char **argv) {
   const char *entry = NULL;
   int relocatable = 0;
   int pie = 0;
+  int shared = 0;
   int force_plt = 0;
   int gc_sections = 0;
   int icf = 0;
@@ -1490,6 +1494,8 @@ static int cmd_link(int argc, char **argv) {
       relocatable = 1;
     } else if (strcmp(a, "--pie") == 0) {
       pie = 1;
+    } else if (strcmp(a, "--shared") == 0) {
+      shared = 1;
     } else if (strcmp(a, "--entry") == 0 && i + 1 < argc) {
       entry = argv[++i];
     } else if (strncmp(a, "--entry=", 8) == 0) {
@@ -1517,9 +1523,10 @@ static int cmd_link(int argc, char **argv) {
     free(objs);
     return 2;
   }
-  if (pie && relocatable) {
+  if ((pie ? 1 : 0) + (relocatable ? 1 : 0) + (shared ? 1 : 0) > 1) {
     fprintf(stderr,
-            "lang: error: --pie and --relocatable cannot be combined\n");
+            "lang: error: --pie, --relocatable and --shared cannot be "
+            "combined\n");
     free(objs);
     return 2;
   }
@@ -1539,6 +1546,8 @@ static int cmd_link(int argc, char **argv) {
     opts.output_kind = LANG_LINK_OUTPUT_RELOCATABLE;
   } else if (pie) {
     opts.output_kind = LANG_LINK_OUTPUT_PIE;
+  } else if (shared) {
+    opts.output_kind = LANG_LINK_OUTPUT_SHARED;
   } else {
     opts.output_kind = LANG_LINK_OUTPUT_EXECUTABLE;
   }

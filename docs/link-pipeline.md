@@ -5,7 +5,8 @@ in `src/backend/elf_exec.{h,c}` with the pieces a CLI linker command needs:
 
 - a small public header API (`lang_link_objects`, `lang_link_files`, ...);
 - input preflight and structured, object-attributed diagnostics;
-- deterministic executable and merged-relocatable output;
+- deterministic executable, static PIE, shared-object (`ET_DYN`) and
+  merged-relocatable output;
 - file input loading and atomic output installation (temp file in the
   destination directory, written through the open fd, `fchmod`, file `fsync`,
   `rename`, and parent-directory `fsync`).
@@ -51,8 +52,8 @@ Convenience helpers:
   stable short names and human descriptions.
 - `lang_link_render_diagnostic(stream, &diag, json)` renders one diagnostic
   as human-readable text or as one schema_version-1 JSON object line.
-- `lang_link_default_file_mode(kind)` returns `0755` for executables and
-  `0644` for relocatable objects.
+- `lang_link_default_file_mode(kind)` returns `0755` for executables/PIE/
+  shared objects and `0644` for relocatable objects.
 - `lang_link_free(buf)` releases a buffer returned by the link functions.
 
 All link functions return `0` (`LANG_LINK_OK`) on success and a negative
@@ -65,12 +66,15 @@ linker was not linked into the current binary (see Build integration).
 `LangLinkInput` holds borrowed object bytes plus an optional diagnostic label
 (use the file path for CLI output).  `LangLinkOptions` selects:
 
-- `output_kind`: `LANG_LINK_OUTPUT_EXECUTABLE` or
-  `LANG_LINK_OUTPUT_RELOCATABLE`;
+- `output_kind`: `LANG_LINK_OUTPUT_EXECUTABLE`,
+  `LANG_LINK_OUTPUT_RELOCATABLE`, `LANG_LINK_OUTPUT_PIE` (static PIE), or
+  `LANG_LINK_OUTPUT_SHARED` (shared `ET_DYN` object);
 - `entry_mode`: `AUTO` (`_start` if defined, else generated startup calling
   `main`), `SYMBOL` (direct entry symbol, default `_start`), or
   `STARTUP_MAIN` (generated startup calling `entry_symbol`, default `main`);
-- `entry_symbol`, `base_vaddr` (0 picks `0x400000`, otherwise page-aligned);
+  ignored for relocatable/shared output;
+- `entry_symbol`, `base_vaddr` (0 picks `0x400000` for executables; PIE and
+  shared output require 0);
 - `options`: `LANG_LINK_OPT_SECTION_TABLE`,
   `LANG_LINK_OPT_SYMBOL_TABLE`, `LANG_LINK_OPT_DEBUG_LINE`;
 - `link_flags`: `LANG_LINK_FLAG_FORCE_PLT` to route eligible PLT32 calls
@@ -205,10 +209,91 @@ The pipeline preserves the behavior of the built-in linker:
   Relocatable output is ET_REL with merged sections, symbol table, and
   `.rela.*` sections; unresolved symbols and unknown relocation types are
   preserved for a later link.  A merged object can be linked again with
-  identical results.
+  identical results.  Shared output is a deterministic ET_DYN shared object
+  (see Shared objects below).
 - **Determinism**: output is a pure function of input bytes and options: no
   timestamps, build IDs, paths, PIDs, or randomized ordering.  Identical
   inputs/options produce byte-identical files.
+
+## Shared objects (`lang link --shared`)
+
+`LANG_LINK_OUTPUT_SHARED` / `lang link --shared` (and `elf_link_shared()`)
+emits a deterministic Linux x86-64 ELF64 `ET_DYN` shared library from the
+same ET_REL/archive inputs as executable linking:
+
+- **Layout**: base virtual address 0 (`base_vaddr` must be 0), `e_entry` 0,
+  no entry symbol required, and four program headers: an R+X `PT_LOAD`
+  (headers, `.text`, `.plt`, `.rodata`, dynamic read-only tables), a
+  separate R+W `PT_LOAD` (`.data`, `.got`, `.got.plt`, `.dynamic`, `.bss`),
+  `PT_DYNAMIC`, and a non-executable `PT_GNU_STACK`.  There is no
+  `PT_INTERP`, no RWX segment, and no generated startup code.
+- **Allocated sections**: `.text`, `.plt`, `.rodata`, `.dynsym`, `.dynstr`,
+  `.hash` (SysV ELF hash), `.rela.dyn`, `.rela.plt`, `.data`, `.got`,
+  `.got.plt`, `.dynamic` and `.bss` are always emitted with section headers;
+  `LANG_LINK_OPT_SYMBOL_TABLE` adds `.symtab`/`.strtab` and
+  `LANG_LINK_OPT_DEBUG_LINE` adds `.debug_line`.  Dynamic tables have
+  consistent links (`sh_link`/`sh_info`/`sh_entsize`).
+- **Dynamic symbols**: every defined global/weak symbol from inputs with
+  default or protected visibility is exported in `.dynsym` (with its final
+  section index, link-time virtual address and size).  Hidden/internal
+  symbols stay local.  Referenced undefined global/weak symbols become
+  undefined `.dynsym` entries, so unresolved references can be satisfied by
+  the loader (or by `DT_NEEDED` dependencies) rather than failing the link.
+- **Dynamic section**: deterministic `DT_HASH`, `DT_STRTAB`, `DT_SYMTAB`,
+  `DT_STRSZ`, `DT_SYMENT`, `DT_BIND_NOW`/`DT_FLAGS` (`DF_BIND_NOW`)/
+  `DT_FLAGS_1` (`DF_1_NOW`), `DT_RELA`/`DT_RELASZ`/`DT_RELAENT`/
+  `DT_RELACOUNT` when needed, `DT_PLTGOT`/`DT_PLTRELSZ`/`DT_PLTREL`
+  (`DT_RELA`)/`DT_JMPREL` when `JUMP_SLOT` entries exist, `DT_NEEDED` for
+  shared-object inputs, and a terminating `DT_NULL`.  Eager binding avoids
+  lazy-binding resolver requirements.
+- **Relocations**: the shared prepass accepts the PIC relocation subset:
+  - `R_X86_64_GOTPCREL`, `R_X86_64_GOTPCRELX` and
+    `R_X86_64_REX_GOTPCRELX` allocate writable `.got` slots.  Slots for
+    defined section symbols get an `R_X86_64_RELATIVE` entry with the
+    link-time target address as addend; undefined targets get
+    `R_X86_64_GLOB_DAT` against the dynamic symbol; absolute symbols are
+    written directly.
+  - `R_X86_64_PLT32` resolves directly for defined section symbols unless
+    `LANG_LINK_FLAG_FORCE_PLT` is set; undefined targets allocate a 16-byte
+    `.plt` stub (`ff 25 disp32` + NOP padding) and a `.got.plt` slot with an
+    `R_X86_64_JUMP_SLOT` entry in `.rela.plt`.  Forced PLT entries for
+    defined symbols use an `R_X86_64_RELATIVE` relocation on their
+    `.got.plt` slot in `.rela.dyn` (no `JUMP_SLOT`).
+  - `R_X86_64_64` in writable `.data` targeting a defined section symbol
+    records `R_X86_64_RELATIVE` with `S + A`; targeting an undefined symbol
+    records a dynamic `R_X86_64_64` relocation in `.rela.dyn`; targeting an
+    absolute symbol is written directly.  Absolute 64-bit relocations in
+    read-only sections are rejected (no text relocations).
+  - `R_X86_64_PC32`, `R_X86_64_PLT32` and `R_X86_64_PC64` against defined
+    section symbols are resolved at link time (load-bias invariant);
+    `R_X86_64_PC32`/`PC64` against absolute or undefined symbols are
+    rejected.  `R_X86_64_32`/`R_X86_64_32S` are accepted only for absolute
+    symbols; section-relative 32-bit absolutes are rejected as
+    non-PIC.
+  `.rela.dyn` places `RELATIVE` entries first so `DT_RELACOUNT` is exact;
+  `R_X86_64_GLOB_DAT`, `R_X86_64_64` and `JUMP_SLOT` entries follow in
+  deterministic input/GOT/PLT order.  Failures report the same structured
+  relocation diagnostic as executables.
+- **Shared object inputs (`.so`)**: with `--shared`, the pipeline
+  (`lang link --shared`, `lang_link_objects`) recognizes ET_DYN x86-64 inputs
+  and parses them from their program headers/`PT_DYNAMIC` segment (no section
+  headers required); the lower-level `ElfLinkOptions.needed_libraries` field
+  lets `elf_link()`/`elf_link_shared()` callers supply `DT_NEEDED` names
+  directly.  Their `DT_SONAME` (or, when absent, the input file basename)
+  is emitted as a `DT_NEEDED` entry in `.dynamic`/`.dynstr`, and the input
+  is excluded from the ET_REL merge.  Object references to symbols exported
+  by that library remain dynamic undefined symbols resolved through
+  PLT/GOT/dynamic relocations by the loader.  At least one ET_REL input is
+  required; malformed shared inputs (missing `PT_DYNAMIC`, unmapped
+  `DT_STRTAB`, truncated headers) fail with object-attributed diagnostics.
+  Shared inputs with executable/PIE/relocatable output are rejected with a
+  clear `unsupported` diagnostic (no dynamic executable startup/PT_INTERP is
+  generated).
+- **GC/ICF**: like relocatable output, shared output currently ignores
+  `--gc-sections`/`--icf` (all allocated input sections are preserved).
+- **Determinism**: shared output is a pure function of input bytes/options
+  and needed library names: no timestamps, paths, build IDs, or randomized
+  ordering; repeated links are byte-identical.
 
 ## Atomic output
 
@@ -254,8 +339,11 @@ if (rc != LANG_LINK_OK) {
 
 For `--emit=obj`-style merged output, set
 `opts.output_kind = LANG_LINK_OUTPUT_RELOCATABLE` and pass the merged object
-as output.  Diagnostics can be routed to JSON by installing `on_diagnostic`
-and calling `lang_link_render_diagnostic(..., 1)`.
+as output.  Set `LANG_LINK_OUTPUT_SHARED` (or call `elf_link_shared()` for
+the lower-level API) for a shared object; `.so` inputs are accepted in that
+mode and become `DT_NEEDED` dependencies automatically.  Diagnostics can be
+routed to JSON by installing `on_diagnostic` and calling
+`lang_link_render_diagnostic(..., 1)`.
 
 ## Tests
 
@@ -288,13 +376,26 @@ with the project's strict warnings-as-errors flags plus
   `lang link --icf` / `--min-size` CLI flags and help text;
 - emitting a `.lore` object with the existing direct backend harness, then
   linking it (directly, through files, and through a relocatable round-trip)
-  and executing it.
+  and executing it;
+- `lang link --shared` output shape, determinism, help/flag validation and
+  shared diagnostics.
 
 Run:
 
 ```sh
 python3 tests/build/test_link_pipeline.py
+python3 tests/build/test_shared_link.py
 ```
+
+`tests/build/test_shared_link.py` compiles `tests/build/shared_link_harness.c`
+with `link_pipeline.c`, `elf_exec.c` and `size_pass.c` and additionally checks
+shared-object internals and runtime behavior: `.dynsym`/`.dynstr`/`.hash`
+consistency (including ELF hash lookup), `.dynamic` tags and targets,
+`.rela.dyn`/`.rela.plt` relocation types/target symbols, deterministic bytes,
+`readelf -h/-l/-S/-d/-r/-s` parsing when available, `.so` input `DT_NEEDED`
+handling, optional `.symtab` emission, and `dlopen`/`ctypes` smoke tests for
+exported functions/data, `RELATIVE` pointers, `GLOB_DAT`, `JUMP_SLOT`/PLT,
+dynamic `R_X86_64_64` and forced PLT.
 
 ## Static PIE
 
@@ -313,10 +414,15 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
 
 ## Limitations
 
-- **Static freestanding only**: `--pie` / `--emit=pie` emits a self-relocating
-  static PIE (`ET_DYN` with `PT_DYNAMIC` and `R_X86_64_RELATIVE` entries) at
-  base 0, but there is still no dynamic linking, `PT_INTERP`, shared-library
-  output (`--shared`), CRT startup files, libc, or runtime library search.
+- **Freestanding executables/PIE**: `--pie` / `--emit=pie` emits a
+  self-relocating static PIE (`ET_DYN` with `PT_DYNAMIC` and
+  `R_X86_64_RELATIVE` entries) at base 0, but executables still have no
+  dynamic linking, `PT_INTERP`, CRT startup files, libc, or runtime library
+  search.  `--shared` emits loadable shared libraries (`DT_NEEDED` inputs
+  are supported for `--shared` output only), but no dynamic executable
+  output, lazy binding, symbol interposition, rpath/soname generation,
+  symbol versioning, TLS, or `.so` input diagnostics beyond dynamic symbol
+  resolution are provided.
 - **Archive/linker-script limits**: `ar` archives are supported for ordinary
   ELF64 ET_REL members, but thin archives, 32-bit/big-endian members,
   non-ELF members, linker scripts and `--start-group` semantics are not.
@@ -340,9 +446,14 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   Relocatable output passes unknown relocation types through unchanged.
 - **No `.bss` relocations**: relocations targeting `.bss` are rejected (the
   section has no file-backed bytes to patch).
-- **PLT policy**: PLT stubs are only generated with
-  `LANG_LINK_FLAG_FORCE_PLT`; there is no lazy binding or dynamic symbol
-  interposition.  GOT slots are read-only and local to the linked image.
+- **PLT policy**: for executable output PLT stubs are only generated with
+  `LANG_LINK_FLAG_FORCE_PLT`; for shared output undefined `PLT32` calls
+  always use PLT stubs with `JUMP_SLOT` entries and `FORCE_PLT` also routes
+  defined calls through stubs.  There is no lazy binding; shared output uses
+  eager `BIND_NOW` binding.  Executable GOT slots are read-only and local to
+  the linked image; shared output uses writable `.got`/`.got.plt` with
+  `RELATIVE`/`GLOB_DAT`/`JUMP_SLOT` relocations and non-interposable
+  (`-Bsymbolic`-style) bindings for defined symbols.
 - **Output layout**: fixed default base `0x400000` (configurable page-aligned)
   and simple input-order section concatenation; no linker relaxation beyond
   the built-in emitter, no symbol versioning, no debug info beyond optional

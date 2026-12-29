@@ -60,7 +60,17 @@
 #define LP_ELF_SYM_SIZE 24u
 #define LP_ELF_RELA_SIZE 24u
 #define LP_ET_REL 1u
+#define LP_ET_DYN 3u
 #define LP_EM_X86_64 62u
+#define LP_PT_LOAD 1u
+#define LP_PT_DYNAMIC 2u
+#define LP_DT_NULL 0u
+#define LP_DT_NEEDED 1u
+#define LP_DT_STRTAB 5u
+#define LP_DT_STRSZ 10u
+#define LP_DT_SONAME 14u
+#define LP_DYN_SIZE 16u
+#define LP_PHDR_SIZE 56u
 #define LP_SHT_PROGBITS 1u
 #define LP_SHT_SYMTAB 2u
 #define LP_SHT_STRTAB 3u
@@ -320,19 +330,23 @@ static void lp_diag_emit(const LangLinkOptions *opts, int severity, int code,
 static int lp_validate_options(const LangLinkOptions *opts) {
     if (opts->output_kind != LANG_LINK_OUTPUT_EXECUTABLE &&
         opts->output_kind != LANG_LINK_OUTPUT_RELOCATABLE &&
-        opts->output_kind != LANG_LINK_OUTPUT_PIE) {
+        opts->output_kind != LANG_LINK_OUTPUT_PIE &&
+        opts->output_kind != LANG_LINK_OUTPUT_SHARED) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
                      SIZE_MAX, NULL,
                      "invalid output kind %d (expected executable, "
-                     "relocatable or pie)",
+                     "relocatable, pie or shared)",
                      opts->output_kind);
         return LANG_LINK_ERR_INVALID;
     }
-    if (opts->output_kind == LANG_LINK_OUTPUT_PIE &&
+    if ((opts->output_kind == LANG_LINK_OUTPUT_PIE ||
+         opts->output_kind == LANG_LINK_OUTPUT_SHARED) &&
         opts->base_vaddr != 0u) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
                      SIZE_MAX, NULL,
-                     "PIE output requires base virtual address 0 (got 0x%llx)",
+                     "%s output requires base virtual address 0 (got 0x%llx)",
+                     opts->output_kind == LANG_LINK_OUTPUT_PIE ? "PIE"
+                                                               : "shared",
                      (unsigned long long)opts->base_vaddr);
         return LANG_LINK_ERR_INVALID;
     }
@@ -1310,7 +1324,8 @@ static void lp_diag_duplicates(const LangLinkOptions *opts,
 
 static void lp_diag_entry(const LangLinkOptions *opts, const LpSymTable *tab,
                           int *emitted) {
-    if (opts->output_kind == LANG_LINK_OUTPUT_RELOCATABLE) {
+    if (opts->output_kind == LANG_LINK_OUTPUT_RELOCATABLE ||
+        opts->output_kind == LANG_LINK_OUTPUT_SHARED) {
         return;
     }
     const char *entry_name = NULL;
@@ -2032,7 +2047,8 @@ static int lp_expand_inputs(const LangLinkInput *objects, size_t count,
         lp_namevec_free(&undefs);
     }
     if (rc == LANG_LINK_OK &&
-        opts->output_kind != LANG_LINK_OUTPUT_RELOCATABLE) {
+        opts->output_kind != LANG_LINK_OUTPUT_RELOCATABLE &&
+        opts->output_kind != LANG_LINK_OUTPUT_SHARED) {
         const char *roots[2];
         size_t nroots = 0u;
         if (opts->entry_mode == LANG_LINK_ENTRY_SYMBOL) {
@@ -2269,42 +2285,318 @@ static void lp_diagnose_failure(int code, const LangLinkOptions *opts,
     }
 }
 
+
+/* ---------------------------------------------------------------------- */
+/* Shared-object inputs (`.so`)                                            */
+/* ---------------------------------------------------------------------- */
+
+typedef struct {
+    LangLinkInput *filtered; /* NULL when there are no shared inputs */
+    size_t filtered_count;
+    char **needed;
+    size_t needed_count;
+} LpSharedInputs;
+
+static void lp_shared_inputs_free(LpSharedInputs *si) {
+    if (si == NULL) {
+        return;
+    }
+    if (si->needed != NULL) {
+        for (size_t i = 0u; i < si->needed_count; i++) {
+            free(si->needed[i]);
+        }
+        free(si->needed);
+    }
+    free(si->filtered);
+    memset(si, 0, sizeof *si);
+}
+
+static int lp_input_is_shared_elf(const uint8_t *data, size_t size) {
+    if (data == NULL || size < (size_t)LP_ELF_HDR_SIZE) {
+        return 0;
+    }
+    if (memcmp(data, "\x7f" "ELF", 4u) != 0) {
+        return 0;
+    }
+    if (data[4] != 2u || data[5] != 1u || data[6] != 1u) {
+        return 0;
+    }
+    return lp_rd16(data + 16) == (uint16_t)LP_ET_DYN;
+}
+
+static int lp_shared_basename_copy(const LangLinkInput *in, size_t index,
+                                   const LangLinkOptions *opts,
+                                   char **out_name) {
+    const char *name = in->name == NULL ? "" : in->name;
+    const char *slash = strrchr(name, '/');
+    const char *base = slash == NULL ? name : slash + 1;
+    if (base[0] == '\0') {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     index, in->name,
+                     "shared object input has no DT_SONAME and no usable "
+                     "input filename");
+        return LANG_LINK_ERR_INVALID;
+    }
+    size_t n = strlen(base);
+    char *copy = (char *)malloc(n + 1u);
+    if (copy == NULL) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_NOMEM,
+                     index, in->name, "%s",
+                     lang_link_error_message(LANG_LINK_ERR_NOMEM));
+        return LANG_LINK_ERR_NOMEM;
+    }
+    memcpy(copy, base, n + 1u);
+    *out_name = copy;
+    return LANG_LINK_OK;
+}
+
+static int lp_shared_need_name(const LangLinkInput *in, size_t index,
+                               const LangLinkOptions *opts, char **out_name) {
+    *out_name = NULL;
+    const uint8_t *data = in->data;
+    size_t size = in->size;
+    if (data == NULL || size < (size_t)LP_ELF_HDR_SIZE) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                     index, in->name, "truncated ELF header");
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    if (memcmp(data, "\x7f" "ELF", 4u) != 0 || data[4] != 2u ||
+        data[5] != 1u || data[6] != 1u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                     index, in->name, "malformed shared object ELF header");
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    if (lp_rd16(data + 18) != (uint16_t)LP_EM_X86_64) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNSUPPORTED,
+                     index, in->name,
+                     "shared object input must be x86-64 (e_machine %u)",
+                     (unsigned)lp_rd16(data + 18));
+        return LANG_LINK_ERR_UNSUPPORTED;
+    }
+    if (lp_rd32(data + 20) != 1u ||
+        lp_rd16(data + 52) != (uint16_t)LP_ELF_HDR_SIZE) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                     index, in->name, "malformed shared object ELF header");
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    uint64_t phoff = lp_rd64(data + 32);
+    uint16_t phentsize = lp_rd16(data + 54);
+    uint16_t phnum = lp_rd16(data + 56);
+    if (phnum == 0u || phnum == 0xffffu ||
+        phentsize < (uint16_t)LP_PHDR_SIZE) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                     index, in->name,
+                     "shared object has no usable program header table");
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    if (phoff > (uint64_t)size ||
+        (uint64_t)phentsize * (uint64_t)phnum >
+            (uint64_t)size - phoff) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                     index, in->name,
+                     "shared object program headers are outside the file");
+        return LANG_LINK_ERR_BAD_ELF;
+    }
+    uint64_t dyn_off = 0u;
+    uint64_t dyn_size = 0u;
+    int have_dyn = 0;
+    for (uint16_t i = 0u; i < phnum; i++) {
+        const uint8_t *p =
+            data + (size_t)phoff + (size_t)i * (size_t)phentsize;
+        uint32_t p_type = lp_rd32(p);
+        if (p_type == (uint32_t)LP_PT_DYNAMIC) {
+            uint64_t off = lp_rd64(p + 8);
+            uint64_t filesz = lp_rd64(p + 32);
+            if (off > (uint64_t)size ||
+                filesz > (uint64_t)size - off ||
+                filesz % (uint64_t)LP_DYN_SIZE != 0u) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_BAD_ELF, index, in->name,
+                             "shared object PT_DYNAMIC is outside the file");
+                return LANG_LINK_ERR_BAD_ELF;
+            }
+            dyn_off = off;
+            dyn_size = filesz;
+            have_dyn = 1;
+            break;
+        }
+    }
+    if (!have_dyn) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNSUPPORTED,
+                     index, in->name,
+                     "shared object input has no PT_DYNAMIC segment");
+        return LANG_LINK_ERR_UNSUPPORTED;
+    }
+    uint64_t strtab_vaddr = 0u;
+    uint64_t strsz = 0u;
+    uint64_t soname_off = 0u;
+    int have_strtab = 0;
+    int have_strsz = 0;
+    int have_soname = 0;
+    size_t dn = (size_t)(dyn_size / (uint64_t)LP_DYN_SIZE);
+    for (size_t i = 0u; i < dn; i++) {
+        const uint8_t *p = data + (size_t)dyn_off + i * (size_t)LP_DYN_SIZE;
+        uint64_t tag = lp_rd64(p);
+        uint64_t val = lp_rd64(p + 8);
+        if (tag == (uint64_t)LP_DT_NULL) {
+            break;
+        }
+        if (tag == (uint64_t)LP_DT_STRTAB) {
+            strtab_vaddr = val;
+            have_strtab = 1;
+        } else if (tag == (uint64_t)LP_DT_STRSZ) {
+            strsz = val;
+            have_strsz = 1;
+        } else if (tag == (uint64_t)LP_DT_SONAME) {
+            soname_off = val;
+            have_soname = 1;
+        }
+    }
+    if (have_soname && have_strtab && have_strsz && strsz > 0u &&
+        soname_off < strsz) {
+        uint64_t str_off = 0u;
+        int mapped = 0;
+        for (uint16_t i = 0u; i < phnum; i++) {
+            const uint8_t *p =
+                data + (size_t)phoff + (size_t)i * (size_t)phentsize;
+            if (lp_rd32(p) != (uint32_t)LP_PT_LOAD) {
+                continue;
+            }
+            uint64_t off = lp_rd64(p + 8);
+            uint64_t vaddr = lp_rd64(p + 16);
+            uint64_t filesz = lp_rd64(p + 32);
+            if (strtab_vaddr >= vaddr &&
+                strtab_vaddr - vaddr <= filesz &&
+                strsz <= filesz - (strtab_vaddr - vaddr)) {
+                uint64_t diff = strtab_vaddr - vaddr;
+                if (diff <= UINT64_MAX - off) {
+                    str_off = off + diff;
+                } else {
+                    continue;
+                }
+                if (str_off <= (uint64_t)size &&
+                    strsz <= (uint64_t)size - str_off) {
+                    mapped = 1;
+                    break;
+                }
+            }
+        }
+        if (!mapped) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         index, in->name,
+                         "shared object DT_STRTAB is not mapped by a "
+                         "PT_LOAD segment");
+            return LANG_LINK_ERR_BAD_ELF;
+        }
+        const uint8_t *str = data + (size_t)str_off + (size_t)soname_off;
+        size_t avail = (size_t)(strsz - soname_off);
+        const uint8_t *nul = (const uint8_t *)memchr(str, 0, avail);
+        if (nul == NULL || nul == str) {
+            return lp_shared_basename_copy(in, index, opts, out_name);
+        }
+        size_t n = (size_t)(nul - str);
+        char *copy = (char *)malloc(n + 1u);
+        if (copy == NULL) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_NOMEM,
+                         index, in->name, "%s",
+                         lang_link_error_message(LANG_LINK_ERR_NOMEM));
+            return LANG_LINK_ERR_NOMEM;
+        }
+        memcpy(copy, str, n);
+        copy[n] = '\0';
+        *out_name = copy;
+        return LANG_LINK_OK;
+    }
+    return lp_shared_basename_copy(in, index, opts, out_name);
+}
+
+static int lp_collect_shared_inputs(const LangLinkInput *objects, size_t count,
+                                    const LangLinkOptions *opts,
+                                    LpSharedInputs *out) {
+    memset(out, 0, sizeof *out);
+    size_t shared_count = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        if (lp_input_is_shared_elf(objects[i].data, objects[i].size)) {
+            shared_count++;
+        }
+    }
+    if (shared_count == 0u) {
+        return LANG_LINK_OK;
+    }
+    if (opts->output_kind != LANG_LINK_OUTPUT_SHARED) {
+        for (size_t i = 0u; i < count; i++) {
+            if (lp_input_is_shared_elf(objects[i].data, objects[i].size)) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_UNSUPPORTED, i, objects[i].name,
+                             "shared object input is only supported with "
+                             "--shared output");
+                break;
+            }
+        }
+        return LANG_LINK_ERR_UNSUPPORTED;
+    }
+    LangLinkInput *filtered =
+        (LangLinkInput *)calloc(count == 0u ? 1u : count,
+                                sizeof *filtered);
+    char **needed =
+        (char **)calloc(shared_count, sizeof *needed);
+    if (filtered == NULL || needed == NULL) {
+        free(filtered);
+        free(needed);
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_NOMEM,
+                     SIZE_MAX, NULL, "%s",
+                     lang_link_error_message(LANG_LINK_ERR_NOMEM));
+        return LANG_LINK_ERR_NOMEM;
+    }
+    size_t fcount = 0u;
+    size_t ncount = 0u;
+    int rc = LANG_LINK_OK;
+    for (size_t i = 0u; i < count; i++) {
+        if (!lp_input_is_shared_elf(objects[i].data, objects[i].size)) {
+            filtered[fcount++] = objects[i];
+            continue;
+        }
+        char *name = NULL;
+        rc = lp_shared_need_name(&objects[i], i, opts, &name);
+        if (rc != LANG_LINK_OK) {
+            break;
+        }
+        needed[ncount++] = name;
+    }
+    if (rc == LANG_LINK_OK && fcount == 0u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL,
+                     "at least one relocatable object is required when "
+                     "linking shared object inputs");
+        rc = LANG_LINK_ERR_INVALID;
+    }
+    if (rc != LANG_LINK_OK) {
+        for (size_t i = 0u; i < ncount; i++) {
+            free(needed[i]);
+        }
+        free(needed);
+        free(filtered);
+        return rc;
+    }
+    out->filtered = filtered;
+    out->filtered_count = fcount;
+    out->needed = needed;
+    out->needed_count = ncount;
+    return LANG_LINK_OK;
+}
+
 /* ---------------------------------------------------------------------- */
 /* Linking                                                                 */
 /* ---------------------------------------------------------------------- */
 
-int lang_link_objects(const LangLinkInput *objects, size_t object_count,
-                      const LangLinkOptions *options, uint8_t **out_buf,
-                      size_t *out_len) {
-    if (out_buf != NULL) {
-        *out_buf = NULL;
-    }
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    LangLinkOptions defaults;
-    lang_link_options_init(&defaults);
-    const LangLinkOptions *opts = options != NULL ? options : &defaults;
-    if (out_buf == NULL || out_len == NULL) {
-        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
-                     SIZE_MAX, NULL, "output buffer pointers must not be null");
-        return LANG_LINK_ERR_INVALID;
-    }
-    int rc = lp_validate_options(opts);
-    if (rc != LANG_LINK_OK) {
-        return rc;
-    }
-    if (objects == NULL || object_count == 0u) {
-        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
-                     SIZE_MAX, NULL, "no input objects");
-        return LANG_LINK_ERR_INVALID;
-    }
-    if (!lp_linker_available()) {
-        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNAVAILABLE,
-                     SIZE_MAX, NULL, "%s",
-                     lang_link_error_message(LANG_LINK_ERR_UNAVAILABLE));
-        return LANG_LINK_ERR_UNAVAILABLE;
-    }
+static int lp_link_objects_core(const LangLinkInput *objects,
+                                size_t object_count,
+                                const LangLinkOptions *opts,
+                                const char *const *needed,
+                                size_t needed_count,
+                                uint8_t **out_buf, size_t *out_len) {
+    int rc = LANG_LINK_OK;
+    (void)object_count;
     LpResolvedInputs resolved;
     rc = lp_expand_inputs(objects, object_count, opts, &resolved);
     if (rc != LANG_LINK_OK) {
@@ -2391,6 +2683,8 @@ int lang_link_objects(const LangLinkInput *objects, size_t object_count,
         eopts.output_kind = ELF_LINK_OUTPUT_RELOCATABLE;
     } else if (opts->output_kind == LANG_LINK_OUTPUT_PIE) {
         eopts.output_kind = ELF_LINK_OUTPUT_PIE;
+    } else if (opts->output_kind == LANG_LINK_OUTPUT_SHARED) {
+        eopts.output_kind = ELF_LINK_OUTPUT_SHARED;
     } else {
         eopts.output_kind = ELF_LINK_OUTPUT_EXECUTABLE;
     }
@@ -2411,6 +2705,8 @@ int lang_link_objects(const LangLinkInput *objects, size_t object_count,
     eopts.lines = elf_lines;
     eopts.line_count = opts->line_count;
     eopts.debug_file = opts->debug_file;
+    eopts.needed_libraries = needed;
+    eopts.needed_library_count = needed_count;
     eopts.error_info = &einfo;
 
     int erc = elf_link(elf_objects, input_count, &eopts, out_buf, out_len);
@@ -2424,6 +2720,57 @@ int lang_link_objects(const LangLinkInput *objects, size_t object_count,
     free(elf_objects);
     free(views);
     lp_resolved_free(&resolved);
+    return rc;
+}
+
+int lang_link_objects(const LangLinkInput *objects, size_t object_count,
+                      const LangLinkOptions *options, uint8_t **out_buf,
+                      size_t *out_len) {
+    if (out_buf != NULL) {
+        *out_buf = NULL;
+    }
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    LangLinkOptions defaults;
+    lang_link_options_init(&defaults);
+    const LangLinkOptions *opts = options != NULL ? options : &defaults;
+    if (out_buf == NULL || out_len == NULL) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL, "output buffer pointers must not be null");
+        return LANG_LINK_ERR_INVALID;
+    }
+    int rc = lp_validate_options(opts);
+    if (rc != LANG_LINK_OK) {
+        return rc;
+    }
+    if (objects == NULL || object_count == 0u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL, "no input objects");
+        return LANG_LINK_ERR_INVALID;
+    }
+    if (!lp_linker_available()) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNAVAILABLE,
+                     SIZE_MAX, NULL, "%s",
+                     lang_link_error_message(LANG_LINK_ERR_UNAVAILABLE));
+        return LANG_LINK_ERR_UNAVAILABLE;
+    }
+    LpSharedInputs shared_inputs;
+    rc = lp_collect_shared_inputs(objects, object_count, opts,
+                                  &shared_inputs);
+    if (rc != LANG_LINK_OK) {
+        return rc;
+    }
+    const LangLinkInput *use_objects =
+        shared_inputs.filtered != NULL ? shared_inputs.filtered : objects;
+    size_t use_count = shared_inputs.filtered != NULL
+                           ? shared_inputs.filtered_count
+                           : object_count;
+    rc = lp_link_objects_core(
+        use_objects, use_count, opts,
+        (const char *const *)shared_inputs.needed,
+        shared_inputs.needed_count, out_buf, out_len);
+    lp_shared_inputs_free(&shared_inputs);
     return rc;
 }
 
