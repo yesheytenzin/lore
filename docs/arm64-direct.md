@@ -150,6 +150,19 @@ in code is an `ADRP`/`ADD :lo12:` fixup resolved by the linker (or directly in
 the executable). Startup code addresses data with `adrp`/`add :lo12:` symbol
 references.
 
+`.rela.data` is therefore intentionally not emitted for ARM64 objects. `.data`
+contains only raw operand bytes (string literal bytes and trap message text);
+there are no 64-bit data words holding symbol addresses, and no relocation
+type is required for any of them. All symbol-bearing relocations are code
+relocations in `.rela.text` (`ADR_PREL_PG_HI21`, `ADD_ABS_LO12_NC`,
+`LDST64_ABS_LO12_NC`, `MOVW_UABS_G*`, and direct branch relocations when not
+resolved locally). Keeping `.data` relocation-free also means `__lang_rt_init`
+can fill the `.bss` string descriptors at runtime without link-time pointer
+patching. The shared `arm64.h` object writer currently supports only
+`.rela.text`; if a future lowering ever stores a pointer in `.data`, a
+`.rela.data` section must be added there as well. The ARM64 test asserts that
+direct objects contain no `.rela.data` section.
+
 `_start` aligns `sp` to 16 bytes, calls `__lang_rt_init`, optionally calls
 the module init function, calls `main`, and exits with `main`'s return value
 (0 for `void main`).
@@ -175,12 +188,14 @@ The output is accepted by GNU `as` and clang's AArch64 integrated assembler.
 and BSS symbols and calls `a64_emit_object()`:
 
 - sections: null, `.text`, `.data`, `.bss`, `.symtab`, `.strtab`,
-  `.shstrtab`, `.rela.text`;
+  `.shstrtab`, `.rela.text`, `.note.GNU-stack` (non-executable stack marker)
+  and a deterministic DWARF v4 `.debug_line`;
 - symbols: local data/BSS/runtime symbols, global user functions (`main`,
   `lang_fn_*`) and undefined externals if referenced;
 - relocations: `R_AARCH64_JUMP26`/`CALL26`/`CONDBR19`,
   `ADR_PREL_PG_HI21`, `ADD_ABS_LO12_NC`, `LDST64_ABS_LO12_NC` and movw
-  absolute relocations for external/defined symbol references.
+  absolute relocations for external/defined symbol references, plus no
+  `.rela.data` (see "Data layout and relocations").
 
 The default object does not require `main` and omits `_start` so it can be
 linked under an external entry; `direct_arm64_emit_object_ex()` with
@@ -199,11 +214,39 @@ x86-64 direct backend:
 - ELF header + two `PT_LOAD` program headers;
 - R+X segment at base `0x400000` containing `.text` and read-only literal
   data, with `e_entry` pointing at `_start`;
-- page-aligned R+W segment containing zero-initialised BSS (no file bytes),
-- no `PT_INTERP`, no section headers, no W+X segment.
+- page-aligned R+W segment containing zero-initialised BSS (no file bytes);
+- non-alloc section headers for `.text`, `.rodata`, `.data`, `.bss`,
+  `.debug_line` and `.shstrtab` (`.debug_line` uses final virtual addresses);
+- no `PT_INTERP`, no W+X segment.
 
-A hello program is exactly 4096 bytes (RX payload under one page + page-aligned
-RW BSS segment).
+Non-alloc section payloads and headers are placed in the unused page padding
+between the RX payload and the page-aligned RW segment when they fit, so the
+hello executable remains exactly 4096 bytes (RX payload under one page plus
+page-aligned RW BSS segment); larger programs append the sections after the
+loadable payload.
+
+## Deterministic `.debug_line` and debug metadata
+
+`direct_arm64_emit_object()` and `direct_arm64_emit_executable()` record a
+row for each reachable IR instruction that emits code, using
+`LangIrInstr.line`/`col` and the deterministic DWARF v4 builder in
+`src/backend/dwarf_line.h` (the same module used by `direct_x64`). Rows for
+zero-code instructions (labels, `nop`, `pop`), duplicate addresses, and
+unreachable code are dropped; each function closes its own line sequence.
+
+The file-name policy matches `direct_x64`: a relative `LangIrModule.source_path`
+is normalized and emitted as directory + file entry, an absolute path is
+reduced to its leaf filename so host directories never leak, and modules with
+no attached source path fall back to the deterministic relative name
+`input.lore`. Identical modules produce byte-identical `.debug_line` sections.
+
+Object `.debug_line` addresses are `.text`-relative offsets; executable
+addresses are final virtual addresses (`0x400000` + `.text` file offset). The
+section is `SHT_PROGBITS`, non-alloc, alignment 1, and is listed in the
+ELF section headers. ARM64 objects always carry a zero-sized
+`.note.GNU-stack` section marking a non-executable stack. `readelf
+--debug-dump=decodedline` (and `rawline`) validate both objects and
+executables in `tests/backend/test_arm64_direct.py`.
 
 ## Tests
 
@@ -250,8 +293,14 @@ The Python test:
   relocations, but standalone executables cannot resolve external symbols.
   Linking an object into a non-Lang caller must enter through `_start` (or
   otherwise run `__lang_rt_init`) so string descriptors are initialised.
-- `arm64.h` object output has no `.note.GNU-stack` section, no `.rela.data`
-  (not needed here), no DWARF line tables and no `.data` writable descriptors.
+- `.rela.data` is intentionally not emitted (`.data` has no symbol-bearing
+  words; see "Data layout and relocations"); the shared `arm64.h` object
+  writer supports `.rela.text` only and would need a `.rela.data` path if a
+  future lowering stored pointers in `.data`.
+- ARM64 objects carry `.note.GNU-stack` and DWARF v4 `.debug_line` (no
+  `.debug_info`); executables carry `.debug_line` and section metadata.
+  `arm64.h` still has no `.data` writable descriptors, `.eh_frame`, or
+  per-function sections.
 - The runtime is single-threaded with a simple bump allocator and does not
   free; no atomics/threads/channels are implemented.
 - Features not lowered by the shared frontend/IR (generics, defer, array
