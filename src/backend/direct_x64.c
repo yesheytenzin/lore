@@ -39,6 +39,8 @@ extern int dwarf_line_build(const DwarfLineBuilder *builder,
                             uint8_t **out_buf, size_t *out_len)
     __attribute__((weak));
 extern void dwarf_line_free_buffer(uint8_t *buf) __attribute__((weak));
+extern int dwarf_line_normalize_path(const char *path, char *out,
+                                     size_t out_cap) __attribute__((weak));
 #endif
 
 /* ---------------------------------------------------------------------- */
@@ -253,6 +255,8 @@ typedef struct Cg {
   size_t *dline_ends;
   size_t n_dline_ends;
   size_t cap_dline_ends;
+  /* Source path for deterministic .debug_line file entries. */
+  const char *source_path;
 } Cg;
 
 static void cg_fail(Cg *cg, const char *msg) {
@@ -594,10 +598,36 @@ static int cg_build_debug_line(Cg *cg, int for_exec, size_t code_file_off,
     cg_fail(cg, "failed to create DWARF line builder");
     return 1;
   }
-  /* LangIrModule carries per-instruction line/col metadata but no source
-   * path, so the logical file name is a fixed deterministic relative name. */
+  /* Use the attached source path when it is a safe relative path; otherwise
+   * fall back to a deterministic logical name so object/executable output
+   * never leaks absolute host paths. */
+  const char *debug_file = "input.lore";
+  char rel_buf[512];
+  if (cg->source_path != NULL && cg->source_path[0] != '\0' &&
+      dwarf_line_normalize_path != NULL) {
+    const char *p = cg->source_path;
+    int absolute = (*p == '/' || *p == '\\') ? 1 : 0;
+    if (!absolute && strlen(p) < sizeof(rel_buf) &&
+        dwarf_line_normalize_path(p, rel_buf, sizeof(rel_buf)) == DWARF_LINE_OK) {
+      debug_file = rel_buf;
+    } else {
+      /* Absolute paths must not leak host directories into reproducible
+       * artifacts; keep the real leaf filename and drop the directory. */
+      const char *leaf = p;
+      for (const char *q = p; *q != '\0'; q++) {
+        if (*q == '/' || *q == '\\') {
+          leaf = q + 1;
+        }
+      }
+      if (*leaf != '\0' && strlen(leaf) < sizeof(rel_buf) &&
+          dwarf_line_normalize_path(leaf, rel_buf, sizeof(rel_buf)) ==
+              DWARF_LINE_OK) {
+        debug_file = rel_buf;
+      }
+    }
+  }
   uint32_t file = 0u;
-  rc = dwarf_line_add_file(builder, "input.lore", &file);
+  rc = dwarf_line_add_file(builder, debug_file, &file);
   if (rc != DWARF_LINE_OK) {
     dwarf_line_builder_free(builder);
     cg_fail(cg, "failed to add DWARF debug file");
@@ -1271,6 +1301,7 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
   cg->ds_msg_assert =
       cg_literal(cg, "lang_msg_assert", k_msg_assert, sizeof(k_msg_assert) - 1u);
   cg->len_assert = sizeof(k_msg_assert) - 1u;
+  cg->source_path = mod != NULL ? mod->source_path : NULL;
   cg->lbl_trap_r0001 = cg_label_new(cg);
   cg->lbl_trap_r0002 = cg_label_new(cg);
   cg->lbl_trap_r0003 = cg_label_new(cg);

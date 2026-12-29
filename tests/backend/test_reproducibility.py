@@ -287,18 +287,19 @@ def main() -> int:
             llvm_bytes[opt] = bytes_a
             checks += 1
 
-        # 3. Output does not depend on the absolute source path or filename.
+        # 3. Output does not depend on the absolute source directory (debug info
+        # records the source filename, not the host directory).
         alt_dir = tmp / "other-checkout" / "sub"
         alt_dir.mkdir(parents=True)
-        alt_source = alt_dir / "renamed_program.lore"
+        alt_source = alt_dir / "repro.lore"
         alt_source.write_text(PROGRAM, encoding="utf-8")
         direct_alt = tmp / "direct_alt"
         if build_direct(alt_source, direct_alt, 0, env) != (
                 tmp / "direct_a_O0").read_bytes():
-            fail("direct executable depends on source path/filename")
+            fail("direct executable depends on absolute source directory")
         llvm_alt = tmp / "llvm_alt"
         if build_llvm(alt_source, llvm_alt, 0, env) != llvm_bytes[0]:
-            fail("LLVM executable depends on source path/filename")
+            fail("LLVM executable depends on absolute source directory")
         run_executable(direct_alt, env)
         run_executable(llvm_alt, env)
         checks += 1

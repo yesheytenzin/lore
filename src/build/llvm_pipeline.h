@@ -61,6 +61,8 @@ typedef enum LangLlvmStageStatus {
 typedef struct LangLlvmPipelineOptions {
   /* LLVM optimization level 0..3. `lang_llvm_pipeline_options_init` sets 2. */
   int opt_level;
+  /* Run the deterministic IR min-size pass before LLVM emission. */
+  int min_size;
   /* Input classification for the `..._build_path` entry point. AUTO treats
    * `.ll`/`.llvm` files (and files whose header looks like LLVM IR) as IR and
    * everything else as Lang source. Ignored by `..._build_module`. */

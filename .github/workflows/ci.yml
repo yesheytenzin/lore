@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential binutils
+        run: sudo apt-get update && sudo apt-get install -y build-essential binutils clang llvm
       - name: Build
         run: make -s all
       - name: Gate
@@ -35,7 +35,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential binutils
+        run: sudo apt-get update && sudo apt-get install -y build-essential binutils clang llvm
       - name: Build
         run: make -s all
       - name: Run Python test suites

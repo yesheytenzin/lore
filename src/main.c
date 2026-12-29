@@ -388,8 +388,16 @@ static int cmd_build(int argc, char **argv) {
   }
   if (emit != NULL) {
     int erc = 0;
+    if (strcmp(emit, "ir") != 0 &&
+        ((backend != NULL && strcmp(backend, "llvm") == 0) ||
+         (backend != NULL && strcmp(backend, "fast") == 0))) {
+      fprintf(stderr,
+              "lang: error: --emit=%s is not supported with --backend=%s\n",
+              emit, backend);
+      return 2;
+    }
     if (strcmp(emit, "ir") == 0) {
-      return lang_emit_ir_file_opt(path, opt_seen ? opt : 1, json);
+      return lang_emit_ir_file_opts(path, opt_seen ? opt : 1, json, min_size);
     } else if (strcmp(emit, "asm") == 0) {
       erc = (backend != NULL && strcmp(backend, "arm64") == 0)
                 ? lang_emit_arm64_asm_file_opts(path, opt, json, min_size)
@@ -416,12 +424,28 @@ static int cmd_build(int argc, char **argv) {
   }
   int rc;
   char *owned_pgo_profile = NULL;
+  if (pgo_train && llvm_pgo_mode != 1) {
+    fprintf(stderr, "lang: error: --pgo-train requires --pgo=generate\n");
+    free(tmp);
+    return 2;
+  }
+  if (pgo_profile != NULL && llvm_pgo_mode == 0) {
+    fprintf(stderr, "lang: error: --pgo-profile requires --pgo=generate|use\n");
+    free(tmp);
+    return 2;
+  }
+  if (bolt_profile != NULL && !llvm_bolt) {
+    fprintf(stderr, "lang: error: --bolt-profile requires --bolt\n");
+    free(tmp);
+    return 2;
+  }
   if (backend != NULL && strcmp(backend, "llvm") == 0) {
     LangLlvmPipelineOptions lopts;
     LangLlvmPipelineReport lreport;
     lang_llvm_pipeline_options_init(&lopts);
     lang_llvm_pipeline_report_init(&lreport);
     lopts.opt_level = opt;
+    lopts.min_size = min_size;
     lopts.lto = llvm_lto;
     lopts.bolt = llvm_bolt;
     lopts.autofdo_profile_path = autofdo;

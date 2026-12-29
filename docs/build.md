@@ -251,8 +251,10 @@ functions reachable from `main`.
 - The section-level size pass (`src/backend/size_pass.{h,c}`) remains a
   standalone foundation; the CLI `--min-size` path uses `src/ir/min_size.c`.
 - Direct and LLVM binaries are deterministic for identical inputs; direct
-  objects/executables carry `.debug_line` with a logical `input.lore`
-  filename because the IR module does not carry the source path.
+  objects/executables carry `.debug_line` using the attached source path
+  (relative paths are normalized; absolute host directories are stripped to
+  the source filename). Modules without an attached path fall back to
+  `input.lore`.
 - `src/runtime/librt` ABI v2 is standalone (linked/tested directly by its
   harness); the direct backend still emits inline syscall helpers.
 - Signed shift/overflow corner cases follow checked semantics where

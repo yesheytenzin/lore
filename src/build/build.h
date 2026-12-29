@@ -8,6 +8,8 @@ int lang_build_file(const char *path, const char *out_path, int opt_level,
 /* Explicit optimization-level emit helpers. opt_level <= 0 disables the IR
  * optimizer (-O0); opt_level >= 1 runs verified per-function passes. */
 int lang_emit_ir_file_opt(const char *path, int opt_level, int json);
+int lang_emit_ir_file_opts(const char *path, int opt_level, int json,
+                           int min_size);
 int lang_emit_llvm_file_opt(const char *path, int opt_level, int json);
 int lang_build_llvm_file(const char *path, const char *out_path, int opt_level,
                          int json);

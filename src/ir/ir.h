@@ -206,9 +206,14 @@ typedef struct LangIrModule {
   size_t cap_funcs;
   int has_init;
   uint32_t init_func;
+  /* Optional source path attached by build/driver callers (owned copy).
+   * Used for deterministic debug line tables; NULL when unknown. */
+  char *source_path;
 } LangIrModule;
 
 void lang_ir_module_free(LangIrModule *mod);
+/* Attach/clear the source path on a module (copies `path`; NULL clears). */
+void lang_ir_module_set_source_path(LangIrModule *mod, const char *path);
 
 /* Builtin metadata. */
 const char *lang_ir_builtin_name(unsigned id);

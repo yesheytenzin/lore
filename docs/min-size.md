@@ -211,6 +211,6 @@ python3 tests/backend/test_min_size.py
   work).
 - Functions are folded only when structurally identical; functions with
   different but equivalent instruction sequences are not canonicalised.
-- CLI wiring (`lang build --min-size`) and backend consumption of this pass
-  are not added here because existing driver/backend files were out of scope
-  for this change.
+- Wired into the CLI: `lang build --min-size` applies this pass for the
+  direct/ARM64/fast emitters and `--emit=ir|asm|obj|elf`; the section-level
+  `size_pass` remains a separate foundation for future link-time GC.

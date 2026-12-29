@@ -166,6 +166,7 @@ static int compile_to_ir_opts(const char *path, int opt_level, int json,
   }
   lang_program_free(prog);
   free(src);
+  lang_ir_module_set_source_path(irm, path);
   lang_ir_issues_init(&issues);
   if (lang_ir_verify_module(irm, &issues) != 0) {
     print_issues(&issues, path, json);
@@ -311,13 +312,14 @@ static const char *temp_dir(void) {
 /* Public API                                                             */
 /* ---------------------------------------------------------------------- */
 
-int lang_emit_ir_file_opt(const char *path, int opt_level, int json) {
+int lang_emit_ir_file_opts(const char *path, int opt_level, int json,
+                           int min_size) {
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
     return 2;
   }
   LangIrModule *irm = NULL;
-  int rc = compile_to_ir(path, opt_level, json, &irm);
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
   if (rc != 0) {
     return rc;
   }
@@ -328,6 +330,10 @@ int lang_emit_ir_file_opt(const char *path, int opt_level, int json) {
     return 1;
   }
   return 0;
+}
+
+int lang_emit_ir_file_opt(const char *path, int opt_level, int json) {
+  return lang_emit_ir_file_opts(path, opt_level, json, 0);
 }
 
 int lang_emit_ir_file(const char *path, int json) {

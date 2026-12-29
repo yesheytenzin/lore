@@ -126,8 +126,8 @@ def main() -> int:
         secs = run(["readelf", "-S", str(obj)]).stdout
         check(".debug_line" in secs and "PROGBITS" in secs, secs)
         dec = decoded_lines(obj)
-        check("input.lore" in dec, f"missing logical file name:\n{dec}")
-        present = set(int(m) for m in re.findall(r"input\.lore\s+(\d+)", dec))
+        check("sample.lore" in dec, f"missing source file name:\n{dec}")
+        present = set(int(m) for m in re.findall(r"sample\.lore\s+(\d+)", dec))
         for line in (2, 3, 4, 5, 9, 10, 11, 12, 13, 15, 16):
             check(line in present,
                   f"object .debug_line missing source line {line}: {sorted(present)}")
@@ -152,7 +152,7 @@ def main() -> int:
         addrs = [int(a, 16) for a in re.findall(r"\s(0x[0-9a-fA-F]+)\s", edec)]
         check(addrs and all(a >= 0x400000 for a in addrs),
               f"executable debug addresses not virtual: {addrs[:4]}")
-        check("input.lore" in edec, f"missing file in executable debug:\n{edec}")
+        check("sample.lore" in edec, f"missing file in executable debug:\n{edec}")
         ph = run(["readelf", "-l", str(exe)]).stdout
         check("RWE" not in ph, f"W+X segment present:\n{ph}")
         erun = run([str(exe)])

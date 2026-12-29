@@ -216,10 +216,9 @@ cc -std=c11 -Isrc tests/backend/fast_dev_harness.c \
 
 ## Limitations / next steps
 
-- **Standalone, not wired to CLI/build:** new files only; there is no
-  `--backend=fast`/dev-profile switch yet. A follow-up should add the profile
-  selection, emit=asm/obj if desired, and run this backend inside `make gate`
-  (the existing `src/backend/*.c` wildcard already compiles it into `lang`).
+- **CLI wired:** `lang build --backend=fast` selects this backend and it is
+  covered by `make gate` (`tests/backend/test_fast_dev.py`). It remains
+  exe-only (no asm/obj emitters); `--emit=ir` still works generically.
 - **x86-64 Linux only;** freestanding `ET_EXEC` with raw syscalls. No object
   file / relocations, assembly listing, debug line table, PIE, dynamic
   linking or ARM64 counterpart.

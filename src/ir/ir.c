@@ -1257,10 +1257,26 @@ int lang_ir_inject_builtins(LangModule *mod) {
 /* Module lifetime                                                        */
 /* ---------------------------------------------------------------------- */
 
+void lang_ir_module_set_source_path(LangIrModule *mod, const char *path) {
+  if (mod == NULL) {
+    return;
+  }
+  free(mod->source_path);
+  mod->source_path = NULL;
+  if (path != NULL && path[0] != '\0') {
+    size_t n = strlen(path) + 1u;
+    mod->source_path = (char *)malloc(n);
+    if (mod->source_path != NULL) {
+      memcpy(mod->source_path, path, n);
+    }
+  }
+}
+
 void lang_ir_module_free(LangIrModule *mod) {
   if (mod == NULL) {
     return;
   }
+  free(mod->source_path);
   for (size_t i = LANG_IR_PRIM_COUNT; i < mod->n_types; i++) {
     LangIrType *t = &mod->types[i];
     free(t->name);

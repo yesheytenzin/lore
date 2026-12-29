@@ -8,6 +8,7 @@
 #include "../frontend/loader.h"
 #include "../frontend/sema.h"
 #include "../ir/ir.h"
+#include "../ir/min_size.h"
 #include "../ir/optimize.h"
 #include "../ir/verify.h"
 
@@ -278,7 +279,7 @@ static int copy_file_bytes(const char *src, const char *dst) {
 /* ---------------------------------------------------------------------- */
 
 static int compile_source_to_module(const char *path, int opt_level,
-                                    LangIrModule **out_ir) {
+                                    int min_size, LangIrModule **out_ir) {
   *out_ir = NULL;
   char *src = NULL;
   size_t src_len = 0;
@@ -337,6 +338,7 @@ static int compile_source_to_module(const char *path, int opt_level,
   }
   lang_program_free(prog);
   free(src);
+  lang_ir_module_set_source_path(irm, path);
   lang_ir_issues_init(&issues);
   if (lang_ir_verify_module(irm, &issues) != 0) {
     lang_ir_issues_print(stderr, &issues, path, 0);
@@ -346,6 +348,14 @@ static int compile_source_to_module(const char *path, int opt_level,
   }
   if (opt_level >= 1) {
     if (lang_ir_optimize_module(irm, opt_level, &issues) != 0) {
+      lang_ir_issues_print(stderr, &issues, path, 0);
+      lang_ir_issues_free(&issues);
+      lang_ir_module_free(irm);
+      return 1;
+    }
+  }
+  if (min_size) {
+    if (lang_ir_min_size_module(irm, NULL, &issues) != 0) {
       lang_ir_issues_print(stderr, &issues, path, 0);
       lang_ir_issues_free(&issues);
       lang_ir_module_free(irm);
@@ -874,7 +884,8 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
     } else {
       rep->input_was_ir = 0;
       LangIrModule *irm = NULL;
-      int crc = compile_source_to_module(input_path, options->opt_level, &irm);
+      int crc = compile_source_to_module(input_path, options->opt_level,
+                                       options->min_size, &irm);
       if (crc != 0) {
         result = crc;
         goto cleanup;

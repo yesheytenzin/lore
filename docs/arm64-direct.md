@@ -232,9 +232,8 @@ The Python test:
 
 ## Limitations / follow-ups
 
-- The existing CLI/build files were intentionally not modified for this task
-  (new-files-only scope), so the backend is exercised through the harness
-  rather than a new `lang build --backend=arm64` flag.
+- Wired into the CLI as `lang build --backend=arm64` (asm/object/ELF emit and
+  executable build); tests cover both the harness and CLI paths.
 - `f64` values use `x` registers as raw bits instead of AAPCS64 `v` registers,
   and arithmetic is software-emulated (correctness over speed); the shared
   encoder does not expose FP/SIMD instructions yet.
