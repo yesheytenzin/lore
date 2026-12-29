@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Tests for the deterministic IR-level `--min-size` pass (src/ir/min_size.*).
+
+Part 1 compiles and runs the strict C unit harness `tests/unit/test_min_size.c`
+with warnings-as-errors.  Part 2 builds a small end-to-end driver around the
+frontend + direct x86-64 backend and proves that enabling the IR min-size pass:
+
+  - reports reduced function/global/instruction counts via its public stats;
+  - folds identical functions (including structurally identical recursive
+    clones) and removes dead globals;
+  - preserves program output and exit status byte-for-byte on execution;
+  - reduces emitted assembly and executable size;
+  - is deterministic across repeated runs.
+
+Run from the repository root:
+
+    python3 tests/backend/test_min_size.py
+"""
+from __future__ import annotations
+
+import os
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SRC = ROOT / "src"
+UNIT_TEST = ROOT / "tests" / "unit" / "test_min_size.c"
+HARNESS = ROOT / "tests" / "backend" / "min_size_harness.c"
+
+FRONTEND_SRCS = sorted((SRC / "frontend").glob("*.c"))
+IR_SRCS = sorted((SRC / "ir").glob("*.c"))
+DIRECT_X64 = SRC / "backend" / "direct_x64.c"
+
+CFLAGS = [
+    "-std=c11",
+    f"-I{SRC}",
+    "-D_POSIX_C_SOURCE=200809L",
+    "-D_DEFAULT_SOURCE=1",
+    "-Wall", "-Wextra", "-Wpedantic", "-Wshadow", "-Wconversion",
+    "-Wcast-qual", "-Wstrict-prototypes", "-Wmissing-prototypes",
+    "-Wvla", "-Wformat=2", "-fno-common",
+    "-Werror=implicit-function-declaration", "-Werror",
+]
+
+PROGRAM = r"""
+global live: i32 = 10;
+global dead: i32 = 7;
+
+fn add_a(x: i32) -> i32 { return x * 2 + live; }
+fn add_b(x: i32) -> i32 { return x * 2 + live; }
+fn add_c(y: i32) -> i32 { return y * 2 + live; }
+
+fn rec_a(n: i32) -> i32 {
+  if n <= 0 { return 0; }
+  return 1 + rec_a(n - 1);
+}
+
+fn rec_b(n: i32) -> i32 {
+  if n <= 0 { return 0; }
+  return 1 + rec_b(n - 1);
+}
+
+fn main() -> i32 {
+  dead = 3;
+  print_i32(add_a(1));
+  print_nl();
+  print_i32(add_b(2));
+  print_nl();
+  print_i32(add_c(3));
+  print_nl();
+  print_i32(rec_a(4));
+  print_nl();
+  print_i32(rec_b(5));
+  print_nl();
+  return 0;
+}
+"""
+
+EXPECTED_OUTPUT = "12\n14\n16\n4\n5\n"
+
+
+def check(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+
+def compile_binary(cc: str, sources, output: Path, label: str):
+    cmd = [cc, *CFLAGS, *[str(s) for s in sources], "-o", str(output)]
+    print(f"compile {label}:", " ".join(cmd))
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(res.stdout)
+        print(res.stderr)
+        raise AssertionError(f"{label} compilation failed (warnings are errors)")
+    if res.stderr.strip():
+        raise AssertionError(f"{label} compiler emitted warnings:\n{res.stderr}")
+    return output
+
+
+def run_cmd(cmd, **kwargs):
+    return subprocess.run([str(c) for c in cmd], capture_output=True,
+                          text=True, **kwargs)
+
+
+def parse_stats(text: str):
+    stats = {}
+    for key, value in re.findall(r"([a-z_]+)=(\d+)", text):
+        stats[key] = int(value)
+    return stats
+
+
+def main() -> int:
+    cc = os.environ.get("CC", "cc")
+    with tempfile.TemporaryDirectory(prefix="lang-min-size-test-") as td:
+        tmp = Path(td)
+
+        # 1. Strict unit tests.
+        unit_bin = compile_binary(
+            cc,
+            [SRC / "ir" / "min_size.c", SRC / "ir" / "ir.c",
+             SRC / "ir" / "verify.c", *FRONTEND_SRCS, UNIT_TEST],
+            tmp / "test_min_size",
+            "unit tests",
+        )
+        unit = run_cmd([unit_bin])
+        sys.stdout.write(unit.stdout)
+        sys.stderr.write(unit.stderr)
+        check(unit.returncode == 0,
+              f"unit tests failed with rc {unit.returncode}")
+        check("checks passed" in unit.stdout,
+              f"unexpected unit test output: {unit.stdout!r}")
+
+        # 2. End-to-end driver with direct x86-64 backend.
+        harness = compile_binary(
+            cc,
+            [*IR_SRCS, *FRONTEND_SRCS, DIRECT_X64, HARNESS],
+            tmp / "min_size_harness",
+            "end-to-end harness",
+        )
+
+        src = tmp / "program.lore"
+        src.write_text(PROGRAM, encoding="utf-8")
+
+        # Stats before/after and expected reductions.
+        st_res = run_cmd([harness, "stats", src, 1, 0])
+        check(st_res.returncode == 0, f"stats failed: {st_res.stderr}")
+        st = parse_stats(st_res.stdout)
+        check(st, f"no stats parsed from {st_res.stdout!r}")
+        check(st["functions_folded"] >= 3,
+              f"expected >=3 folded functions, got {st}")
+        check(st["functions_dead"] == 0,
+              f"source lowering already removed unreachable functions: {st}")
+        check(st["functions_after"] == st["functions_before"] - st["functions_folded"],
+              f"function stats inconsistent: {st}")
+        check(st["functions_after"] < st["functions_before"],
+              f"function count not reduced: {st}")
+        check(st["globals_removed"] == 1 and st["globals_after"] == 1,
+              f"expected one dead global removed: {st}")
+        check(st["dead_global_stores"] == 2,
+              f"expected init+main stores to dead global rewritten: {st}")
+        check(st["instrs_removed"] > 0,
+              f"expected instruction count reduction: {st}")
+
+        # Emit original and min-size executables, compare execution.
+        orig_exe = tmp / "orig.elf"
+        opt_exe = tmp / "opt.elf"
+        r = run_cmd([harness, "emit-exe", src, orig_exe, 0, 0])
+        check(r.returncode == 0, f"original emit failed: {r.stderr}")
+        r = run_cmd([harness, "emit-exe", src, opt_exe, 1, 0])
+        check(r.returncode == 0, f"min-size emit failed: {r.stderr}")
+
+        orig_bytes = orig_exe.read_bytes()
+        opt_bytes = opt_exe.read_bytes()
+        check(len(opt_bytes) < len(orig_bytes),
+              f"optimized ELF not smaller: {len(opt_bytes)} vs "
+              f"{len(orig_bytes)}")
+
+        if platform.system() == "Linux" and platform.machine() in (
+            "x86_64", "AMD64"
+        ):
+            os.chmod(orig_exe, 0o755)
+            os.chmod(opt_exe, 0o755)
+            po = run_cmd([orig_exe])
+            pn = run_cmd([opt_exe])
+            check(po.returncode == 0,
+                  f"original run failed: rc={po.returncode} stderr={po.stderr!r}")
+            check(pn.returncode == po.returncode,
+                  f"exit mismatch: original={po.returncode} min={pn.returncode}")
+            check(po.stdout == EXPECTED_OUTPUT,
+                  f"unexpected original output: {po.stdout!r}")
+            check(pn.stdout == po.stdout,
+                  f"output mismatch: original={po.stdout!r} min={pn.stdout!r}")
+        else:
+            print(f"skipping ELF execution on {platform.system()}/"
+                  f"{platform.machine()}")
+
+        # Determinism across repeated runs.
+        opt_exe2 = tmp / "opt2.elf"
+        r = run_cmd([harness, "emit-exe", src, opt_exe2, 1, 0])
+        check(r.returncode == 0, f"second min-size emit failed: {r.stderr}")
+        check(opt_exe2.read_bytes() == opt_bytes,
+              "min-size ELF output not deterministic")
+
+        # Assembly is deterministic, smaller, and drops folded symbols.
+        asm_orig = run_cmd([harness, "emit-asm", src, 0, 0])
+        asm_opt1 = run_cmd([harness, "emit-asm", src, 1, 0])
+        asm_opt2 = run_cmd([harness, "emit-asm", src, 1, 0])
+        check(asm_orig.returncode == 0 and asm_opt1.returncode == 0 and
+              asm_opt2.returncode == 0, "asm emission failed")
+        check(asm_opt1.stdout == asm_opt2.stdout,
+              "min-size assembly not deterministic")
+        check(len(asm_opt1.stdout) < len(asm_orig.stdout),
+              "min-size assembly not smaller")
+        check("add_b" not in asm_opt1.stdout and
+              "add_c" not in asm_opt1.stdout,
+              "folded function symbols still present in assembly")
+        check("main" in asm_opt1.stdout and "add_a" in asm_opt1.stdout,
+              "expected representative/main symbols missing from assembly")
+
+        # No-op safety on a normal program with nothing to fold.
+        fib_src = ROOT / "tests" / "vm" / "fib.lore"
+        if fib_src.exists():
+            fib_orig = tmp / "fib_orig.elf"
+            fib_opt = tmp / "fib_opt.elf"
+            r1 = run_cmd([harness, "emit-exe", fib_src, fib_orig, 0, 0])
+            r2 = run_cmd([harness, "emit-exe", fib_src, fib_opt, 1, 0])
+            check(r1.returncode == 0 and r2.returncode == 0,
+                  "fib emit failed")
+            if platform.system() == "Linux" and platform.machine() in (
+                "x86_64", "AMD64"
+            ):
+                os.chmod(fib_orig, 0o755)
+                os.chmod(fib_opt, 0o755)
+                p1 = run_cmd([fib_orig])
+                p2 = run_cmd([fib_opt])
+                check(p1.returncode == p2.returncode and
+                      p1.stdout == p2.stdout,
+                      f"fib mismatch: {p1!r} vs {p2!r}")
+
+    print("min_size tests OK")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except AssertionError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        raise SystemExit(1)
