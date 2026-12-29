@@ -53,7 +53,13 @@ typedef struct {
 
 typedef enum {
     LANG_LINK_OUTPUT_EXECUTABLE = 0,
-    LANG_LINK_OUTPUT_RELOCATABLE = 1
+    LANG_LINK_OUTPUT_RELOCATABLE = 1,
+    /* Static PIE: deterministic ET_DYN executable with PT_LOAD segments
+     * based at 0, a PT_DYNAMIC table (DT_RELA/DT_RELASZ/DT_RELAENT/
+     * DT_NULL), R_X86_64_RELATIVE entries for absolute data/GOT pointers
+     * and a self-relocating startup that applies them before calling the
+     * entry function.  Selected by `lang link --pie`. */
+    LANG_LINK_OUTPUT_PIE = 2
 } LangLinkOutputKind;
 
 typedef enum {

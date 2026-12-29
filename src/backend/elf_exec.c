@@ -24,9 +24,11 @@
 
 #define ET_REL 1u
 #define ET_EXEC 2u
+#define ET_DYN 3u
 #define EM_X86_64 62u
 
 #define PT_LOAD 1u
+#define PT_DYNAMIC 2u
 #define PF_X 1u
 #define PF_W 2u
 #define PF_R 4u
@@ -36,6 +38,7 @@
 #define SHT_SYMTAB 2u
 #define SHT_STRTAB 3u
 #define SHT_RELA 4u
+#define SHT_DYNAMIC 6u
 #define SHT_NOBITS 8u
 #define SHT_REL 9u
 
@@ -66,6 +69,7 @@
 #define R_X86_64_PLT32 4u
 #define R_X86_64_GOTPCREL 9u
 #define R_X86_64_32 10u
+#define R_X86_64_RELATIVE 8u
 #define R_X86_64_32S 11u
 #define R_X86_64_PC64 24u
 #define R_X86_64_GOTPCRELX 41u
@@ -106,6 +110,13 @@ typedef struct {
     uint64_t load_file_end;
     uint64_t bss_align;
     uint64_t bss_align_eff;
+    int pie;
+    uint64_t rela_off;
+    uint64_t rela_vaddr;
+    uint64_t rela_size;
+    uint64_t dynamic_off;
+    uint64_t dynamic_vaddr;
+    uint64_t dynamic_size;
 } ExecLayout;
 
 /* --------------------------------------------------------------------- */
@@ -341,16 +352,22 @@ static int u64_to_u32(uint64_t v, uint32_t *out)
 /* Shared executable layout                                               */
 /* --------------------------------------------------------------------- */
 
-static int compute_layout(uint64_t base, size_t startup_len, size_t text_size,
-                          size_t rodata_size, size_t data_size,
-                          size_t bss_size, size_t bss_align,
-                          ExecLayout *lay)
+#define ELF_PIE_DYNAMIC_SIZE 64u /* 4 entries * 16 bytes */
+
+static int compute_layout(uint64_t base, int pie, size_t startup_len,
+                          size_t text_size, size_t rodata_size,
+                          size_t data_size, size_t bss_size, size_t bss_align,
+                          size_t rela_size, ExecLayout *lay)
 {
     memset(lay, 0, sizeof *lay);
-    if (base == 0u) {
+    if (pie) {
+        if (base != 0u) {
+            return ELF_EXEC_ERR_INVALID;
+        }
+    } else if (base == 0u) {
         base = (uint64_t)ELF_EXEC_DEFAULT_BASE;
     }
-    if (base % (uint64_t)ELF_PAGE_SIZE != 0u || base == 0u) {
+    if (base % (uint64_t)ELF_PAGE_SIZE != 0u) {
         return ELF_EXEC_ERR_INVALID;
     }
     uint64_t bss_align_eff = bss_align == 0u ? 16u : (uint64_t)bss_align;
@@ -358,11 +375,19 @@ static int compute_layout(uint64_t base, size_t startup_len, size_t text_size,
         return ELF_EXEC_ERR_INVALID;
     }
     lay->base = base;
+    lay->pie = pie;
     lay->startup_len = (uint64_t)startup_len;
     lay->bss_align = (uint64_t)bss_align;
     lay->bss_align_eff = bss_align_eff;
-    lay->writable = (data_size > 0u || bss_size > 0u) ? 1 : 0;
-    lay->phnum = lay->writable ? 2u : 1u;
+    if (pie) {
+        /* ET_DYN always maps a writable segment for the dynamic table and
+         * a PT_DYNAMIC program header alongside the PT_LOADs. */
+        lay->writable = 1;
+        lay->phnum = 3u;
+    } else {
+        lay->writable = (data_size > 0u || bss_size > 0u) ? 1 : 0;
+        lay->phnum = lay->writable ? 2u : 1u;
+    }
     lay->header_size = (uint64_t)ELF_HDR_SIZE +
                        (uint64_t)lay->phnum * (uint64_t)ELF_PHDR_SIZE;
 
@@ -395,9 +420,33 @@ static int compute_layout(uint64_t base, size_t startup_len, size_t text_size,
     if (rc != ELF_EXEC_OK) {
         return rc;
     }
-    rc = add_u64(lay->rodata_off, (uint64_t)rodata_size, &lay->rx_end);
-    if (rc != ELF_EXEC_OK) {
-        return rc;
+    if (pie) {
+        uint64_t ro_end = 0;
+        rc = add_u64(lay->rodata_off, (uint64_t)rodata_size, &ro_end);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        rc = align_up_u64(ro_end, 8u, &lay->rela_off);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        rc = add_u64(base, lay->rela_off, &lay->rela_vaddr);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        if ((uint64_t)rela_size > UINT64_MAX - lay->rela_off) {
+            return ELF_EXEC_ERR_TOO_LARGE;
+        }
+        lay->rela_size = (uint64_t)rela_size;
+        rc = add_u64(lay->rela_off, lay->rela_size, &lay->rx_end);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+    } else {
+        rc = add_u64(lay->rodata_off, (uint64_t)rodata_size, &lay->rx_end);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
     }
     if (lay->writable) {
         rc = align_up_u64(lay->rx_end, (uint64_t)ELF_PAGE_SIZE,
@@ -409,27 +458,74 @@ static int compute_layout(uint64_t base, size_t startup_len, size_t text_size,
         if (rc != ELF_EXEC_OK) {
             return rc;
         }
-        uint64_t data_end = 0;
-        rc = add_u64(lay->data_vaddr, (uint64_t)data_size, &data_end);
-        if (rc != ELF_EXEC_OK) {
-            return rc;
-        }
-        rc = align_up_u64(data_end, bss_align_eff, &lay->bss_vaddr);
-        if (rc != ELF_EXEC_OK) {
-            return rc;
-        }
-        uint64_t rw_memsz = 0;
-        rc = add_u64(lay->bss_vaddr - lay->data_vaddr, (uint64_t)bss_size,
-                     &rw_memsz);
-        if (rc != ELF_EXEC_OK) {
-            return rc;
-        }
-        lay->rw_filesz = (uint64_t)data_size;
-        lay->rw_memsz = rw_memsz;
-        rc = add_u64(lay->data_off, (uint64_t)data_size,
-                     &lay->load_file_end);
-        if (rc != ELF_EXEC_OK) {
-            return rc;
+        if (pie) {
+            uint64_t data_file_end = 0;
+            rc = add_u64(lay->data_off, (uint64_t)data_size, &data_file_end);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
+            rc = align_up_u64(data_file_end, 8u, &lay->dynamic_off);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
+            rc = add_u64(base, lay->dynamic_off, &lay->dynamic_vaddr);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
+            lay->dynamic_size = (uint64_t)ELF_PIE_DYNAMIC_SIZE;
+            uint64_t dynamic_end = 0;
+            rc = add_u64(lay->dynamic_off, lay->dynamic_size,
+                         &dynamic_end);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
+            uint64_t bss_start = 0;
+            rc = add_u64(base, dynamic_end, &bss_start);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
+            rc = align_up_u64(bss_start, bss_align_eff, &lay->bss_vaddr);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
+            lay->rw_filesz = dynamic_end - lay->data_off;
+            uint64_t rw_memsz = 0;
+            rc = add_u64(lay->bss_vaddr - lay->data_vaddr,
+                         (uint64_t)bss_size, &rw_memsz);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
+            lay->rw_memsz = rw_memsz;
+            lay->load_file_end = data_file_end;
+            /* load_file_end must cover the dynamic table too. */
+            rc = add_u64(lay->dynamic_off, lay->dynamic_size,
+                         &lay->load_file_end);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
+        } else {
+            uint64_t data_end = 0;
+            rc = add_u64(lay->data_vaddr, (uint64_t)data_size, &data_end);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
+            rc = align_up_u64(data_end, bss_align_eff, &lay->bss_vaddr);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
+            uint64_t rw_memsz = 0;
+            rc = add_u64(lay->bss_vaddr - lay->data_vaddr,
+                         (uint64_t)bss_size, &rw_memsz);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
+            lay->rw_filesz = (uint64_t)data_size;
+            lay->rw_memsz = rw_memsz;
+            rc = add_u64(lay->data_off, (uint64_t)data_size,
+                         &lay->load_file_end);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
         }
     } else {
         lay->data_off = lay->rx_end;
@@ -847,6 +943,123 @@ static const uint8_t k_startup_template[26] = {
     0x3cu, 0x00u, 0x00u, 0x00u, 0x0fu, 0x05u, 0x0fu, 0x0bu
 };
 
+/* Generated `_start` for static PIE (ET_DYN):
+ *
+ *   lea  rbx, [rip+0]        ; rbx = runtime address of next instruction
+ *   sub  rbx, <link addr+7>  ; rbx = load bias (runtime - link address)
+ *   lea  rdx, [rip+.<dynamic>] ; rdx = runtime address of .dynamic
+ *   xor  ecx, ecx            ; DT_RELA value (link-time address)
+ *   xor  r8d, r8d            ; DT_RELASZ value
+ *   mov  r9d, 24             ; default DT_RELAENT
+ * .dyn_loop:
+ *   mov  r10, [rdx]          ; d_tag
+ *   test r10, r10
+ *   jz   .dyn_done
+ *   cmp  r10, 7              ; DT_RELA:  save d_val in rcx
+ *   cmp  r10, 8              ; DT_RELASZ: save d_val in r8
+ *   cmp  r10, 9              ; DT_RELAENT: save d_val in r9
+ *   add  rdx, 16
+ *   jmp  .dyn_loop
+ * .dyn_done:
+ *   ... if rcx==0 or r8==0 skip to .relocs_done
+ *   add  rcx, rbx            ; runtime pointer to .rela.dyn
+ *   add  r8, rcx             ; runtime end pointer
+ * .rela_loop:
+ *   cmp  rcx, r8
+ *   jae  .relocs_done
+ *   mov  r10, [rcx]          ; r_offset (link-time)
+ *   mov  r11, [rcx+16]       ; r_addend (link-time target)
+ *   add  r10, rbx            ; runtime destination address
+ *   add  r11, rbx            ; runtime target address
+ *   mov  [r10], r11          ; apply R_X86_64_RELATIVE
+ *   add  rcx, r9             ; next entry
+ *   jmp  .rela_loop
+ * .relocs_done:
+ *   xor ebp, ebp; pop rdi; mov rsi, rsp; and rsp, -16
+ *   call <entry function>
+ *   mov edi, eax; mov eax, 60; syscall; ud2
+ *
+ * Inline data/rel32 placeholders are patched by pie_startup_build().  The
+ * loop preserves the initial stack (argc/argv) and only reads the dynamic
+ * table emitted in the writable PT_LOAD segment. */
+#define ELF_PIE_STARTUP_LEN 164u
+
+static const uint8_t k_pie_startup_template[ELF_PIE_STARTUP_LEN] = {
+    0x48u, 0x8du, 0x1du, 0x00u, 0x00u, 0x00u, 0x00u, /* 0: lea rbx,[rip+0] */
+    0x48u, 0x81u, 0xebu, 0x00u, 0x00u, 0x00u, 0x00u, /* 7: sub rbx,imm32 */
+    0x48u, 0x8du, 0x15u, 0x00u, 0x00u, 0x00u, 0x00u, /* 14: lea rdx,[rip+d] */
+    0x31u, 0xc9u,                                     /* 21: xor ecx,ecx */
+    0x45u, 0x31u, 0xc0u,                              /* 23: xor r8d,r8d */
+    0x41u, 0xb9u, 0x18u, 0x00u, 0x00u, 0x00u,        /* 26: mov r9d,24 */
+    0x4cu, 0x8bu, 0x12u,                              /* 32: mov r10,[rdx] */
+    0x4du, 0x85u, 0xd2u,                              /* 35: test r10,r10 */
+    0x0fu, 0x84u, 0x28u, 0x00u, 0x00u, 0x00u,        /* 38: jz 84 */
+    0x49u, 0x83u, 0xfau, 0x07u,                       /* 44: cmp r10,7 */
+    0x75u, 0x06u,                                     /* 48: jne 56 */
+    0x48u, 0x8bu, 0x4au, 0x08u,                       /* 50: mov rcx,[rdx+8] */
+    0xebu, 0x16u,                                     /* 54: jmp 78 */
+    0x49u, 0x83u, 0xfau, 0x08u,                       /* 56: cmp r10,8 */
+    0x75u, 0x06u,                                     /* 60: jne 68 */
+    0x4cu, 0x8bu, 0x42u, 0x08u,                       /* 62: mov r8,[rdx+8] */
+    0xebu, 0x0au,                                     /* 66: jmp 78 */
+    0x49u, 0x83u, 0xfau, 0x09u,                       /* 68: cmp r10,9 */
+    0x75u, 0x04u,                                     /* 72: jne 78 */
+    0x4cu, 0x8bu, 0x4au, 0x08u,                       /* 74: mov r9,[rdx+8] */
+    0x48u, 0x83u, 0xc2u, 0x10u,                       /* 78: add rdx,16 */
+    0xebu, 0xccu,                                     /* 82: jmp 32 */
+    0x48u, 0x85u, 0xc9u,                              /* 84: test rcx,rcx */
+    0x0fu, 0x84u, 0x2du, 0x00u, 0x00u, 0x00u,        /* 87: jz 138 */
+    0x4du, 0x85u, 0xc0u,                              /* 93: test r8,r8 */
+    0x0fu, 0x84u, 0x24u, 0x00u, 0x00u, 0x00u,        /* 96: jz 138 */
+    0x48u, 0x01u, 0xd9u,                              /* 102: add rcx,rbx */
+    0x49u, 0x01u, 0xc8u,                              /* 105: add r8,rcx */
+    0x4cu, 0x39u, 0xc1u,                              /* 108: cmp rcx,r8 */
+    0x0fu, 0x83u, 0x15u, 0x00u, 0x00u, 0x00u,        /* 111: jae 138 */
+    0x4cu, 0x8bu, 0x11u,                              /* 117: mov r10,[rcx] */
+    0x4cu, 0x8bu, 0x59u, 0x10u,                       /* 120: mov r11,[rcx+16] */
+    0x49u, 0x01u, 0xdau,                              /* 124: add r10,rbx */
+    0x49u, 0x01u, 0xdbu,                              /* 127: add r11,rbx */
+    0x4du, 0x89u, 0x1au,                              /* 130: mov [r10],r11 */
+    0x4cu, 0x01u, 0xc9u,                              /* 133: add rcx,r9 */
+    0xebu, 0xe2u,                                     /* 136: jmp 108 */
+    0x31u, 0xedu,                                     /* 138: xor ebp,ebp */
+    0x5fu,                                            /* 140: pop rdi */
+    0x48u, 0x89u, 0xe6u,                              /* 141: mov rsi,rsp */
+    0x48u, 0x83u, 0xe4u, 0xf0u,                       /* 144: and rsp,-16 */
+    0xe8u, 0x00u, 0x00u, 0x00u, 0x00u,                /* 148: call main */
+    0x89u, 0xc7u,                                     /* 153: mov edi,eax */
+    0xb8u, 0x3cu, 0x00u, 0x00u, 0x00u,                /* 155: mov eax,60 */
+    0x0fu, 0x05u,                                     /* 160: syscall */
+    0x0fu, 0x0bu                                      /* 162: ud2 */
+};
+
+static int pie_startup_build(uint8_t *out, const ExecLayout *lay,
+                             uint64_t main_addr)
+{
+    memcpy(out, k_pie_startup_template, ELF_PIE_STARTUP_LEN);
+    /* Link-time address of the instruction after `lea rbx,[rip+0]`. */
+    uint64_t next = lay->text_sec_vaddr + 7u;
+    if (next > (uint64_t)INT32_MAX) {
+        return ELF_EXEC_ERR_TOO_LARGE;
+    }
+    wr_u32(out + 10u, (uint32_t)next);
+    /* lea rdx,[rip+disp] -> dynamic table vaddr. */
+    uint64_t lea_next = lay->text_sec_vaddr + 21u;
+    int64_t disp = (int64_t)lay->dynamic_vaddr - (int64_t)lea_next;
+    if (disp > (int64_t)INT32_MAX || disp < (int64_t)INT32_MIN) {
+        return ELF_EXEC_ERR_TOO_LARGE;
+    }
+    wr_u32(out + 17u, (uint32_t)(int32_t)disp);
+    /* call <entry function>. */
+    uint64_t call_next = lay->text_sec_vaddr + 153u;
+    disp = (int64_t)main_addr - (int64_t)call_next;
+    if (disp > (int64_t)INT32_MAX || disp < (int64_t)INT32_MIN) {
+        return ELF_EXEC_ERR_TOO_LARGE;
+    }
+    wr_u32(out + 149u, (uint32_t)(int32_t)disp);
+    return ELF_EXEC_OK;
+}
+
 static int validate_image(const ElfExecImage *image)
 {
     if (image == NULL) {
@@ -862,6 +1075,20 @@ static int validate_image(const ElfExecImage *image)
     unsigned known = ELF_EXEC_OPT_SECTION_TABLE |
                      ELF_EXEC_OPT_SYMBOL_TABLE | ELF_EXEC_OPT_DEBUG_LINE;
     if ((image->options & ~known) != 0u) {
+        return ELF_EXEC_ERR_INVALID;
+    }
+    if (image->pie) {
+        if (image->base_vaddr != 0u ||
+            image->entry_mode != ELF_EXEC_ENTRY_STARTUP_MAIN) {
+            return ELF_EXEC_ERR_INVALID;
+        }
+        if (image->rela_count > 0u && image->relas == NULL) {
+            return ELF_EXEC_ERR_INVALID;
+        }
+        if (image->rela_count > SIZE_MAX / ELF_RELA_SIZE) {
+            return ELF_EXEC_ERR_TOO_LARGE;
+        }
+    } else if (image->rela_count != 0u) {
         return ELF_EXEC_ERR_INVALID;
     }
     if (image->entry_mode == ELF_EXEC_ENTRY_STARTUP_MAIN) {
@@ -1026,20 +1253,34 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
     if (rc != ELF_EXEC_OK) {
         return rc;
     }
-    size_t startup_len =
-        image->entry_mode == ELF_EXEC_ENTRY_STARTUP_MAIN ? 26u : 0u;
+    size_t startup_len = 0u;
+    if (image->entry_mode == ELF_EXEC_ENTRY_STARTUP_MAIN) {
+        startup_len = image->pie ? (size_t)ELF_PIE_STARTUP_LEN : 26u;
+    }
+    size_t rela_size = image->rela_count * (size_t)ELF_RELA_SIZE;
     ExecLayout lay;
-    rc = compute_layout(image->base_vaddr == 0u
-                            ? (uint64_t)ELF_EXEC_DEFAULT_BASE
-                            : image->base_vaddr,
-                        startup_len, image->text_size, image->rodata_size,
+    rc = compute_layout(image->base_vaddr, image->pie, startup_len,
+                        image->text_size, image->rodata_size,
                         image->data_size, image->bss_size, image->bss_align,
-                        &lay);
+                        rela_size, &lay);
     if (rc != ELF_EXEC_OK) {
         return rc;
     }
     if (lay.load_file_end > (uint64_t)SIZE_MAX) {
         return ELF_EXEC_ERR_TOO_LARGE;
+    }
+    if (image->pie) {
+        if (image->data_size < 8u && image->rela_count > 0u) {
+            return ELF_EXEC_ERR_RANGE;
+        }
+        for (size_t i = 0; i < image->rela_count; i++) {
+            uint64_t off = image->relas[i].offset;
+            if (off < lay.data_vaddr ||
+                off - lay.data_vaddr >
+                    (uint64_t)image->data_size - 8u) {
+                return ELF_EXEC_ERR_RANGE;
+            }
+        }
     }
     unsigned options = image->options;
     int want_symbols = (options & ELF_EXEC_OPT_SYMBOL_TABLE) != 0u;
@@ -1058,21 +1299,69 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
     if (rc == ELF_EXEC_OK && want_debug) {
         rc = build_debug_line(image, &lay, &debug);
     }
+    Buf rela = { NULL, 0u, 0u };
+    Buf dynamic = { NULL, 0u, 0u };
+    if (rc == ELF_EXEC_OK && image->pie) {
+        for (size_t i = 0; i < image->rela_count && rc == ELF_EXEC_OK; i++) {
+            rc = buf_u64(&rela, image->relas[i].offset);
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_u64(&rela, (uint64_t)R_X86_64_RELATIVE);
+            }
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_u64(&rela, image->relas[i].addend);
+            }
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynamic, 7u); /* DT_RELA */
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynamic, lay.rela_vaddr);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynamic, 8u); /* DT_RELASZ */
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynamic, lay.rela_size);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynamic, 9u); /* DT_RELAENT */
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynamic, (uint64_t)ELF_RELA_SIZE);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynamic, 0u); /* DT_NULL */
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynamic, 0u);
+        }
+        if (rc == ELF_EXEC_OK && rela.len != rela_size) {
+            rc = ELF_EXEC_ERR_INVALID;
+        }
+        if (rc == ELF_EXEC_OK &&
+            dynamic.len != (size_t)lay.dynamic_size) {
+            rc = ELF_EXEC_ERR_INVALID;
+        }
+    }
     if (rc != ELF_EXEC_OK) {
         buf_free(&symtab);
         buf_free(&strtab);
         buf_free(&debug);
+        buf_free(&rela);
+        buf_free(&dynamic);
         return rc;
     }
 
     Buf shstr = { NULL, 0u, 0u };
-    Shdr sh[12];
+    Shdr sh[16];
     memset(sh, 0, sizeof sh);
     uint32_t shnum = 0u;
     uint32_t text_idx = 0u, rodata_idx = 0u, data_idx = 0u, bss_idx = 0u;
     uint32_t symtab_idx = 0u, strtab_idx = 0u, debug_idx = 0u;
+    uint32_t rela_idx = 0u, dynamic_idx = 0u, dynstr_idx = 0u;
     uint32_t shstr_idx = 0u;
     uint64_t symtab_off = 0u, strtab_off = 0u, debug_off = 0u;
+    uint64_t dynstr_off = 0u;
     uint64_t shstr_off = 0u, shoff = 0u, total_len = lay.load_file_end;
     if (want_sections) {
         rc = buf_u8(&shstr, 0u);
@@ -1084,6 +1373,11 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
         rodata_idx = n++;
         data_idx = n++;
         bss_idx = n++;
+        if (image->pie) {
+            rela_idx = n++;
+            dynamic_idx = n++;
+            dynstr_idx = n++;
+        }
         if (want_symbols) {
             symtab_idx = n++;
             strtab_idx = n++;
@@ -1108,6 +1402,12 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
                 nm = ".data";
             } else if (idx == bss_idx) {
                 nm = ".bss";
+            } else if (idx == rela_idx) {
+                nm = ".rela.dyn";
+            } else if (idx == dynamic_idx) {
+                nm = ".dynamic";
+            } else if (idx == dynstr_idx) {
+                nm = ".dynstr";
             } else if (idx == symtab_idx) {
                 nm = ".symtab";
             } else if (idx == strtab_idx) {
@@ -1151,6 +1451,32 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
                          : 0u;
         sh[bss_idx].size = (uint64_t)image->bss_size;
         sh[bss_idx].addralign = lay.bss_align_eff;
+
+        if (image->pie) {
+            sh[rela_idx].type = SHT_RELA;
+            sh[rela_idx].flags = SHF_ALLOC;
+            sh[rela_idx].addr = lay.rela_vaddr;
+            sh[rela_idx].offset = lay.rela_off;
+            sh[rela_idx].size = lay.rela_size;
+            sh[rela_idx].link = want_symbols ? symtab_idx : 0u;
+            sh[rela_idx].info = 0u;
+            sh[rela_idx].addralign = 8u;
+            sh[rela_idx].entsize = ELF_RELA_SIZE;
+
+            sh[dynamic_idx].type = SHT_DYNAMIC;
+            sh[dynamic_idx].flags = SHF_ALLOC | SHF_WRITE;
+            sh[dynamic_idx].addr = lay.dynamic_vaddr;
+            sh[dynamic_idx].offset = lay.dynamic_off;
+            sh[dynamic_idx].size = lay.dynamic_size;
+            sh[dynamic_idx].link = dynstr_idx;
+            sh[dynamic_idx].info = 0u;
+            sh[dynamic_idx].addralign = 8u;
+            sh[dynamic_idx].entsize = 16u;
+
+            sh[dynstr_idx].type = SHT_STRTAB;
+            sh[dynstr_idx].size = 1u;
+            sh[dynstr_idx].addralign = 1u;
+        }
 
         if (want_symbols) {
             sh[symtab_idx].type = SHT_SYMTAB;
@@ -1201,6 +1527,14 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
                 goto cleanup;
             }
         }
+        if (image->pie) {
+            dynstr_off = cursor;
+            sh[dynstr_idx].offset = dynstr_off;
+            rc = add_u64(cursor, 1u, &cursor);
+            if (rc != ELF_EXEC_OK) {
+                goto cleanup;
+            }
+        }
         shstr_off = cursor;
         sh[shstr_idx].offset = shstr_off;
         rc = add_u64(cursor, (uint64_t)shstr.len, &cursor);
@@ -1233,7 +1567,7 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
     }
     rc = buf_put(&out, ident, sizeof ident);
     if (rc == ELF_EXEC_OK) {
-        rc = buf_u16(&out, (uint16_t)ET_EXEC);
+        rc = buf_u16(&out, (uint16_t)(image->pie ? ET_DYN : ET_EXEC));
     }
     if (rc == ELF_EXEC_OK) {
         rc = buf_u16(&out, (uint16_t)EM_X86_64);
@@ -1320,20 +1654,54 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
             rc = buf_u64(&out, (uint64_t)ELF_PAGE_SIZE);
         }
     }
+    if (rc == ELF_EXEC_OK && image->pie) {
+        rc = buf_u32(&out, PT_DYNAMIC);
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u32(&out, PF_R | PF_W);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&out, lay.dynamic_off);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&out, lay.dynamic_vaddr);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&out, lay.dynamic_vaddr);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&out, lay.dynamic_size);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&out, lay.dynamic_size);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&out, 8u);
+        }
+    }
     if (rc == ELF_EXEC_OK) {
         rc = buf_pad_to(&out, lay.text_off);
     }
     if (rc == ELF_EXEC_OK &&
         image->entry_mode == ELF_EXEC_ENTRY_STARTUP_MAIN) {
-        uint8_t st[sizeof k_startup_template];
-        memcpy(st, k_startup_template, sizeof st);
-        int64_t disp = (int64_t)lay.startup_len +
-                       (int64_t)image->main_offset - 15;
-        if (disp > (int64_t)INT32_MAX || disp < (int64_t)INT32_MIN) {
-            rc = ELF_EXEC_ERR_TOO_LARGE;
+        if (image->pie) {
+            uint8_t st[ELF_PIE_STARTUP_LEN];
+            uint64_t main_addr =
+                lay.text_vaddr + (uint64_t)image->main_offset;
+            rc = pie_startup_build(st, &lay, main_addr);
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_put(&out, st, sizeof st);
+            }
         } else {
-            wr_u32(st + 11u, (uint32_t)(int32_t)disp);
-            rc = buf_put(&out, st, sizeof st);
+            uint8_t st[sizeof k_startup_template];
+            memcpy(st, k_startup_template, sizeof st);
+            int64_t disp = (int64_t)lay.startup_len +
+                           (int64_t)image->main_offset - 15;
+            if (disp > (int64_t)INT32_MAX || disp < (int64_t)INT32_MIN) {
+                rc = ELF_EXEC_ERR_TOO_LARGE;
+            } else {
+                wr_u32(st + 11u, (uint32_t)(int32_t)disp);
+                rc = buf_put(&out, st, sizeof st);
+            }
         }
     }
     if (rc == ELF_EXEC_OK && image->text_size > 0u) {
@@ -1345,10 +1713,22 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
     if (rc == ELF_EXEC_OK && image->rodata_size > 0u) {
         rc = buf_put(&out, image->rodata, image->rodata_size);
     }
+    if (rc == ELF_EXEC_OK && image->pie) {
+        rc = buf_pad_to(&out, lay.rela_off);
+        if (rc == ELF_EXEC_OK && rela.len > 0u) {
+            rc = buf_put(&out, rela.data, rela.len);
+        }
+    }
     if (rc == ELF_EXEC_OK && lay.writable) {
         rc = buf_pad_to(&out, lay.data_off);
         if (rc == ELF_EXEC_OK && image->data_size > 0u) {
             rc = buf_put(&out, image->data, image->data_size);
+        }
+        if (rc == ELF_EXEC_OK && image->pie) {
+            rc = buf_pad_to(&out, lay.dynamic_off);
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_put(&out, dynamic.data, dynamic.len);
+            }
         }
     }
     if (rc == ELF_EXEC_OK && want_sections) {
@@ -1368,6 +1748,12 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
             rc = buf_pad_to(&out, debug_off);
             if (rc == ELF_EXEC_OK) {
                 rc = buf_put(&out, debug.data, debug.len);
+            }
+        }
+        if (rc == ELF_EXEC_OK && image->pie) {
+            rc = buf_pad_to(&out, dynstr_off);
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_u8(&out, 0u);
             }
         }
         if (rc == ELF_EXEC_OK) {
@@ -1396,6 +1782,8 @@ cleanup:
     buf_free(&symtab);
     buf_free(&strtab);
     buf_free(&debug);
+    buf_free(&rela);
+    buf_free(&dynamic);
     buf_free(&shstr);
     return rc;
 }
@@ -2748,7 +3136,7 @@ static int elf_expand_archives(const ElfLinkObject *objects,
         elf_namevec_free(&undefs);
     }
     if (rc == ELF_EXEC_OK &&
-        opts->output_kind == ELF_LINK_OUTPUT_EXECUTABLE) {
+        opts->output_kind != ELF_LINK_OUTPUT_RELOCATABLE) {
         const char *roots[2];
         size_t nroots = 0u;
         if (opts->entry_mode == ELF_LINK_ENTRY_SYMBOL) {
@@ -4758,17 +5146,70 @@ static int sections_pass(LinkCtx *ctx, const ElfLinkOptions *opts,
     return ELF_EXEC_OK;
 }
 
+typedef struct {
+    ElfExecRela *items;
+    size_t count;
+    size_t cap;
+} PieRelaVec;
+
+static int pie_rela_push(PieRelaVec *v, uint64_t offset, uint64_t addend)
+{
+    if (v->count == v->cap) {
+        size_t ncap = v->cap == 0u ? 16u : v->cap * 2u;
+        if (ncap < v->cap || ncap > SIZE_MAX / sizeof(ElfExecRela)) {
+            return ELF_EXEC_ERR_NOMEM;
+        }
+        ElfExecRela *p =
+            (ElfExecRela *)realloc(v->items, ncap * sizeof(ElfExecRela));
+        if (p == NULL) {
+            return ELF_EXEC_ERR_NOMEM;
+        }
+        v->items = p;
+        v->cap = ncap;
+    }
+    v->items[v->count].offset = offset;
+    v->items[v->count].addend = addend;
+    v->count++;
+    return ELF_EXEC_OK;
+}
+
 static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                            uint8_t **out_buf, size_t *out_len)
 {
     int rc = ELF_EXEC_OK;
+    int pie = opts->output_kind == ELF_LINK_OUTPUT_PIE;
 
     /* Determine entry symbol / startup generation. */
     int use_startup = 0;
     const char *entry_name = "_start";
     int mode = opts->entry_mode;
     const char *want_entry = opts->entry_symbol;
-    if (mode == ELF_LINK_ENTRY_AUTO) {
+    if (pie) {
+        if (opts->base_vaddr != 0u) {
+            return ELF_EXEC_ERR_INVALID;
+        }
+        if (mode == ELF_LINK_ENTRY_SYMBOL) {
+            entry_name = want_entry == NULL ? "_start" : want_entry;
+        } else if (mode == ELF_LINK_ENTRY_STARTUP_MAIN) {
+            entry_name = want_entry == NULL ? "main" : want_entry;
+        } else if (mode == ELF_LINK_ENTRY_AUTO) {
+            size_t idx = 0;
+            if (find_global_named(ctx, "main", &idx) &&
+                ctx->globals.items[idx].defined) {
+                entry_name = "main";
+            } else if (find_global_named(ctx, "_start", &idx) &&
+                       ctx->globals.items[idx].defined) {
+                entry_name = "_start";
+            } else {
+                return ELF_EXEC_ERR_UNDEFINED;
+            }
+        } else {
+            return ELF_EXEC_ERR_INVALID;
+        }
+        /* Static PIE always prepends the self-relocating startup, which
+         * calls the chosen entry function like a C `main`. */
+        use_startup = 1;
+    } else if (mode == ELF_LINK_ENTRY_AUTO) {
         size_t idx = 0;
         if (find_global_named(ctx, "_start", &idx) &&
             ctx->globals.items[idx].defined) {
@@ -4822,11 +5263,17 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         return ELF_EXEC_ERR_RANGE;
     }
 
-    /* Discover GOT slots and PLT stubs needed by relocations. */
+    /* Discover GOT slots and PLT stubs needed by relocations.  For PIE the
+     * GOT lives in the writable data segment (the startup must patch its
+     * absolute slots); for ET_EXEC it remains in read-only .rodata. */
     GotVec gots;
     PltVec plts;
+    PieRelaVec pie_relas;
     memset(&gots, 0, sizeof gots);
     memset(&plts, 0, sizeof plts);
+    memset(&pie_relas, 0, sizeof pie_relas);
+    uint64_t got_area_size = 0;
+    uint64_t got_base = 0;
     for (int g = 0; g < GRP_COUNT && rc == ELF_EXEC_OK; g++) {
         const RelocVec *rv = &ctx->relocs[g];
         for (size_t ri = 0; ri < rv->count; ri++) {
@@ -4843,7 +5290,9 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                     break;
                 }
                 size_t gi = 0;
-                rc = got_get_or_add(&gots, &res, &rodata_size, &gi);
+                rc = got_get_or_add(&gots, &res,
+                                    pie ? &got_area_size : &rodata_size,
+                                    &gi);
                 if (rc != ELF_EXEC_OK) {
                     break;
                 }
@@ -4862,7 +5311,9 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                     continue;
                 }
                 size_t gi = 0;
-                rc = got_get_or_add(&gots, &res, &rodata_size, &gi);
+                rc = got_get_or_add(&gots, &res,
+                                    pie ? &got_area_size : &rodata_size,
+                                    &gi);
                 if (rc != ELF_EXEC_OK) {
                     break;
                 }
@@ -4877,9 +5328,20 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
             }
         }
     }
+    if (rc == ELF_EXEC_OK && pie) {
+        rc = align_up_u64(data_size, 8u, &got_base);
+        if (rc == ELF_EXEC_OK &&
+            got_area_size > UINT64_MAX - got_base) {
+            rc = ELF_EXEC_ERR_TOO_LARGE;
+        }
+        if (rc == ELF_EXEC_OK) {
+            data_size = got_base + got_area_size;
+        }
+    }
     if (rc != ELF_EXEC_OK) {
         free(gots.items);
         free(plts.items);
+        free(pie_relas.items);
         return rc;
     }
     if (text_size > (uint64_t)SIZE_MAX ||
@@ -4887,24 +5349,105 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         data_size > (uint64_t)SIZE_MAX) {
         free(gots.items);
         free(plts.items);
+        free(pie_relas.items);
         return ELF_EXEC_ERR_TOO_LARGE;
     }
+
+    /* PIE pre-pass: reject non-PIC absolute/PC-relative relocations that
+     * cannot be fixed up by R_X86_64_RELATIVE and count the dynamic
+     * relocations so the layout (and .rela.dyn size) is fixed before we
+     * compute any link-time addresses. */
+    size_t pie_rela_count = 0u;
+    if (pie) {
+        for (int g = 0; g < GRP_COUNT && rc == ELF_EXEC_OK; g++) {
+            const RelocVec *rv = &ctx->relocs[g];
+            for (size_t ri = 0; ri < rv->count; ri++) {
+                const LinkReloc *rel = &rv->items[ri];
+                if (rel->type == R_X86_64_NONE ||
+                    reloc_width(rel->type) == 0u) {
+                    continue;
+                }
+                ResolvedSym res;
+                rc = resolve_reloc_sym(ctx, rel->obj_index,
+                                       rel->sym_index, 1, &res);
+                if (rc != ELF_EXEC_OK) {
+                    record_reloc_error(ctx, opts, rc, rel,
+                                       "cannot resolve relocation symbol");
+                    break;
+                }
+                int is_section = res.defined && res.kind == 1;
+                if (rel->type == R_X86_64_64) {
+                    if (is_section) {
+                        if (g != GRP_DATA) {
+                            rc = ELF_EXEC_ERR_UNSUPPORTED;
+                            record_reloc_error(
+                                ctx, opts, rc, rel,
+                                "PIE absolute relocation must target "
+                                "writable data");
+                            break;
+                        }
+                        pie_rela_count++;
+                    }
+                } else if (rel->type == R_X86_64_32 ||
+                           rel->type == R_X86_64_32S) {
+                    if (is_section) {
+                        rc = ELF_EXEC_ERR_UNSUPPORTED;
+                        record_reloc_error(
+                            ctx, opts, rc, rel,
+                            "32-bit absolute relocation is not "
+                            "PIE-compatible");
+                        break;
+                    }
+                } else if (rel->type == R_X86_64_PC32 ||
+                           rel->type == R_X86_64_PLT32 ||
+                           rel->type == R_X86_64_PC64) {
+                    if (!is_section) {
+                        rc = ELF_EXEC_ERR_UNSUPPORTED;
+                        record_reloc_error(
+                            ctx, opts, rc, rel,
+                            "PC-relative relocation against absolute or "
+                            "undefined symbol is not PIE-compatible");
+                        break;
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; rc == ELF_EXEC_OK && i < gots.count; i++) {
+            const ResolvedSym *gr = &gots.items[i].res;
+            if (gr->defined && gr->kind == 1) {
+                pie_rela_count++;
+            }
+        }
+        if (rc == ELF_EXEC_OK &&
+            pie_rela_count > SIZE_MAX / (size_t)ELF_RELA_SIZE) {
+            rc = ELF_EXEC_ERR_TOO_LARGE;
+        }
+    }
+    if (rc != ELF_EXEC_OK) {
+        free(gots.items);
+        free(plts.items);
+        free(pie_relas.items);
+        return rc;
+    }
+    size_t pie_rela_size =
+        pie ? pie_rela_count * (size_t)ELF_RELA_SIZE : 0u;
 
     uint64_t bss_align = ctx->group_align[GRP_BSS];
     if (bss_align == 0u) {
         bss_align = 16u;
     }
-    size_t startup_len = use_startup ? 26u : 0u;
+    size_t startup_len = use_startup
+                             ? (pie ? (size_t)ELF_PIE_STARTUP_LEN : 26u)
+                             : 0u;
     ExecLayout lay;
-    rc = compute_layout(opts->base_vaddr == 0u
-                            ? (uint64_t)ELF_EXEC_DEFAULT_BASE
-                            : opts->base_vaddr,
-                        startup_len, (size_t)text_size,
-                        (size_t)rodata_size, (size_t)data_size,
-                        (size_t)bss_size, (size_t)bss_align, &lay);
+    rc = compute_layout(pie ? 0u : opts->base_vaddr, pie, startup_len,
+                        (size_t)text_size, (size_t)rodata_size,
+                        (size_t)data_size, (size_t)bss_size,
+                        (size_t)bss_align, pie_rela_size, &lay);
     if (rc != ELF_EXEC_OK) {
         free(gots.items);
         free(plts.items);
+        free(pie_relas.items);
         return rc;
     }
 
@@ -4923,6 +5466,7 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         free(da_buf);
         free(gots.items);
         free(plts.items);
+        free(pie_relas.items);
         return ELF_EXEC_ERR_NOMEM;
     }
     for (size_t oi = 0; oi < ctx->obj_count; oi++) {
@@ -4973,12 +5517,36 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
     for (size_t i = 0; rc == ELF_EXEC_OK && i < gots.count; i++) {
         uint64_t S = 0;
         rc = sym_address(grp_vaddr, &gots.items[i].res, &S);
-        if (rc == ELF_EXEC_OK) {
-            if (gots.items[i].off > (uint64_t)rsz - 8u) {
+        if (rc != ELF_EXEC_OK) {
+            break;
+        }
+        uint64_t off = gots.items[i].off;
+        if (pie) {
+            if (off > (uint64_t)dsz - got_base ||
+                off + 8u > (uint64_t)dsz - got_base) {
                 rc = ELF_EXEC_ERR_RELOC;
-            } else {
-                wr_u64(ro_buf + (size_t)gots.items[i].off, S);
+                break;
             }
+            wr_u64(da_buf + (size_t)(got_base + off), S);
+            if (gots.items[i].res.defined && gots.items[i].res.kind == 1) {
+                uint64_t slot_vaddr = 0;
+                rc = add_u64(lay.data_vaddr, got_base, &slot_vaddr);
+                if (rc == ELF_EXEC_OK) {
+                    rc = add_u64(slot_vaddr, off, &slot_vaddr);
+                }
+                if (rc == ELF_EXEC_OK) {
+                    rc = pie_rela_push(&pie_relas, slot_vaddr, S);
+                }
+                if (rc != ELF_EXEC_OK) {
+                    break;
+                }
+            }
+        } else {
+            if (off > (uint64_t)rsz - 8u) {
+                rc = ELF_EXEC_ERR_RELOC;
+                break;
+            }
+            wr_u64(ro_buf + (size_t)off, S);
         }
     }
     /* Fill PLT stubs: ff 25 <disp32> ; nops. */
@@ -4986,7 +5554,11 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         size_t gi = plts.items[i].got_index;
         uint64_t slot_addr = 0;
         uint64_t stub_addr = 0;
-        rc = add_u64(lay.rodata_vaddr, gots.items[gi].off, &slot_addr);
+        rc = add_u64(pie ? lay.data_vaddr : lay.rodata_vaddr,
+                     pie ? got_base : 0u, &slot_addr);
+        if (rc == ELF_EXEC_OK) {
+            rc = add_u64(slot_addr, gots.items[gi].off, &slot_addr);
+        }
         if (rc == ELF_EXEC_OK) {
             rc = add_u64(lay.text_vaddr, plts.items[i].off, &stub_addr);
         }
@@ -5075,7 +5647,11 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                     break;
                 }
                 use_got = 1;
-                rc = add_u64(lay.rodata_vaddr, gots.items[gi].off, &G);
+                rc = add_u64(pie ? lay.data_vaddr : lay.rodata_vaddr,
+                             pie ? got_base : 0u, &G);
+                if (rc == ELF_EXEC_OK) {
+                    rc = add_u64(G, gots.items[gi].off, &G);
+                }
                 if (rc != ELF_EXEC_OK) {
                     record_reloc_error(ctx, opts, rc, rel,
                                        "GOT address arithmetic overflow");
@@ -5119,7 +5695,22 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                 record_reloc_error(ctx, opts, rc, rel, detail);
                 break;
             }
+            if (pie && rel->type == R_X86_64_64 && res.defined &&
+                res.kind == 1) {
+                uint64_t val = S + (uint64_t)rel->addend;
+                rc = pie_rela_push(&pie_relas, P, val);
+                if (rc != ELF_EXEC_OK) {
+                    record_reloc_error(
+                        ctx, opts, rc, rel,
+                        "cannot record PIE relative relocation");
+                    break;
+                }
+            }
         }
+    }
+    if (rc == ELF_EXEC_OK && pie &&
+        pie_relas.count != pie_rela_count) {
+        rc = ELF_EXEC_ERR_INVALID;
     }
     if (rc != ELF_EXEC_OK) {
         free(text_buf);
@@ -5127,6 +5718,7 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         free(da_buf);
         free(gots.items);
         free(plts.items);
+        free(pie_relas.items);
         return rc;
     }
 
@@ -5155,6 +5747,9 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         img.lines = opts->lines;
         img.line_count = opts->line_count;
         img.options = opts->options;
+        img.pie = pie;
+        img.relas = pie_relas.items;
+        img.rela_count = pie_relas.count;
         rc = elf_exec_emit(&img, out_buf, out_len);
     }
     free(exec_syms);
@@ -5163,6 +5758,7 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
     free(da_buf);
     free(gots.items);
     free(plts.items);
+    free(pie_relas.items);
     return rc;
 }
 
@@ -5727,7 +6323,12 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
         memset(opts->error_info, 0, sizeof *opts->error_info);
     }
     if (opts->output_kind != ELF_LINK_OUTPUT_EXECUTABLE &&
-        opts->output_kind != ELF_LINK_OUTPUT_RELOCATABLE) {
+        opts->output_kind != ELF_LINK_OUTPUT_RELOCATABLE &&
+        opts->output_kind != ELF_LINK_OUTPUT_PIE) {
+        return ELF_EXEC_ERR_INVALID;
+    }
+    if (opts->output_kind == ELF_LINK_OUTPUT_PIE &&
+        opts->base_vaddr != 0u) {
         return ELF_EXEC_ERR_INVALID;
     }
     ElfArchiveExpansion expansion;
@@ -5761,10 +6362,10 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
         rc = parse_relocations(&ctx, opts);
     }
     if (rc == ELF_EXEC_OK) {
-        if (opts->output_kind == ELF_LINK_OUTPUT_EXECUTABLE) {
-            rc = link_executable(&ctx, opts, out_buf, out_len);
-        } else {
+        if (opts->output_kind == ELF_LINK_OUTPUT_RELOCATABLE) {
             rc = link_relocatable(&ctx, out_buf, out_len);
+        } else {
+            rc = link_executable(&ctx, opts, out_buf, out_len);
         }
     }
     ctx_free(&ctx);
@@ -5796,5 +6397,20 @@ int elf_link_relocatable(const ElfLinkObject *objects, size_t object_count,
         memset(&opts, 0, sizeof opts);
     }
     opts.output_kind = ELF_LINK_OUTPUT_RELOCATABLE;
+    return elf_link(objects, object_count, &opts, out_buf, out_len);
+}
+
+int elf_link_pie(const ElfLinkObject *objects, size_t object_count,
+                 const ElfLinkOptions *options, uint8_t **out_buf,
+                 size_t *out_len)
+{
+    ElfLinkOptions opts;
+    if (options != NULL) {
+        opts = *options;
+    } else {
+        memset(&opts, 0, sizeof opts);
+    }
+    opts.output_kind = ELF_LINK_OUTPUT_PIE;
+    opts.base_vaddr = 0u;
     return elf_link(objects, object_count, &opts, out_buf, out_len);
 }

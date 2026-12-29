@@ -319,12 +319,21 @@ static void lp_diag_emit(const LangLinkOptions *opts, int severity, int code,
 
 static int lp_validate_options(const LangLinkOptions *opts) {
     if (opts->output_kind != LANG_LINK_OUTPUT_EXECUTABLE &&
-        opts->output_kind != LANG_LINK_OUTPUT_RELOCATABLE) {
+        opts->output_kind != LANG_LINK_OUTPUT_RELOCATABLE &&
+        opts->output_kind != LANG_LINK_OUTPUT_PIE) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
                      SIZE_MAX, NULL,
-                     "invalid output kind %d (expected executable or "
-                     "relocatable)",
+                     "invalid output kind %d (expected executable, "
+                     "relocatable or pie)",
                      opts->output_kind);
+        return LANG_LINK_ERR_INVALID;
+    }
+    if (opts->output_kind == LANG_LINK_OUTPUT_PIE &&
+        opts->base_vaddr != 0u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL,
+                     "PIE output requires base virtual address 0 (got 0x%llx)",
+                     (unsigned long long)opts->base_vaddr);
         return LANG_LINK_ERR_INVALID;
     }
     if (opts->entry_mode != LANG_LINK_ENTRY_AUTO &&
@@ -1301,7 +1310,7 @@ static void lp_diag_duplicates(const LangLinkOptions *opts,
 
 static void lp_diag_entry(const LangLinkOptions *opts, const LpSymTable *tab,
                           int *emitted) {
-    if (opts->output_kind != LANG_LINK_OUTPUT_EXECUTABLE) {
+    if (opts->output_kind == LANG_LINK_OUTPUT_RELOCATABLE) {
         return;
     }
     const char *entry_name = NULL;
@@ -1380,7 +1389,7 @@ static void lp_diag_unresolved(const LangLinkOptions *opts,
 static void lp_diag_unsupported_relocs(const LangLinkOptions *opts,
                                        const LpObject *views, size_t count,
                                        int *emitted) {
-    if (opts->output_kind != LANG_LINK_OUTPUT_EXECUTABLE) {
+    if (opts->output_kind == LANG_LINK_OUTPUT_RELOCATABLE) {
         return;
     }
     size_t total = 0u;
@@ -2022,7 +2031,8 @@ static int lp_expand_inputs(const LangLinkInput *objects, size_t count,
         lp_namevec_free(&defs);
         lp_namevec_free(&undefs);
     }
-    if (rc == LANG_LINK_OK && opts->output_kind == LANG_LINK_OUTPUT_EXECUTABLE) {
+    if (rc == LANG_LINK_OK &&
+        opts->output_kind != LANG_LINK_OUTPUT_RELOCATABLE) {
         const char *roots[2];
         size_t nroots = 0u;
         if (opts->entry_mode == LANG_LINK_ENTRY_SYMBOL) {
@@ -2195,6 +2205,38 @@ static void lp_diag_relocation_failure(const LangLinkOptions *opts,
     *emitted = 1;
 }
 
+static void lp_diag_unsupported_info(const LangLinkOptions *opts,
+                                     const LangLinkInput *inputs,
+                                     size_t count,
+                                     const ElfLinkErrorInfo *info,
+                                     int *emitted) {
+    if (info == NULL || info->code != LANG_LINK_ERR_UNSUPPORTED ||
+        info->detail == NULL) {
+        return;
+    }
+    size_t oi = info->object_index;
+    const char *oname = lp_obj_name(inputs, oi);
+    const char *sym =
+        (info->symbol_name != NULL && info->symbol_name[0] != '\0')
+            ? info->symbol_name
+            : "<unknown>";
+    const char *sec =
+        (info->section_name != NULL && info->section_name[0] != '\0')
+            ? info->section_name
+            : "<unknown>";
+    if (oi >= count) {
+        oi = SIZE_MAX;
+        oname = NULL;
+    }
+    lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNSUPPORTED, oi,
+                 oname,
+                 "unsupported relocation %s (type %u) in section '%s' at "
+                 "offset 0x%llx for symbol '%s': %s",
+                 elf_reloc_type_name(info->reloc_type), info->reloc_type, sec,
+                 (unsigned long long)info->section_offset, sym, info->detail);
+    *emitted = 1;
+}
+
 static void lp_diagnose_failure(int code, const LangLinkOptions *opts,
                                 const LangLinkInput *inputs,
                                 const LpObject *views, size_t count,
@@ -2216,7 +2258,10 @@ static void lp_diagnose_failure(int code, const LangLinkOptions *opts,
         }
         lp_symtab_free(&tab);
     } else if (code == LANG_LINK_ERR_UNSUPPORTED) {
-        lp_diag_unsupported_relocs(opts, views, count, &emitted);
+        lp_diag_unsupported_info(opts, inputs, count, einfo, &emitted);
+        if (!emitted) {
+            lp_diag_unsupported_relocs(opts, views, count, &emitted);
+        }
     }
     if (!emitted) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, code, SIZE_MAX, NULL, "%s",
@@ -2342,9 +2387,13 @@ int lang_link_objects(const LangLinkInput *objects, size_t object_count,
     ElfLinkOptions eopts;
     memset(&eopts, 0, sizeof eopts);
     eopts.base_vaddr = opts->base_vaddr;
-    eopts.output_kind = opts->output_kind == LANG_LINK_OUTPUT_RELOCATABLE
-                            ? ELF_LINK_OUTPUT_RELOCATABLE
-                            : ELF_LINK_OUTPUT_EXECUTABLE;
+    if (opts->output_kind == LANG_LINK_OUTPUT_RELOCATABLE) {
+        eopts.output_kind = ELF_LINK_OUTPUT_RELOCATABLE;
+    } else if (opts->output_kind == LANG_LINK_OUTPUT_PIE) {
+        eopts.output_kind = ELF_LINK_OUTPUT_PIE;
+    } else {
+        eopts.output_kind = ELF_LINK_OUTPUT_EXECUTABLE;
+    }
     switch (opts->entry_mode) {
     case LANG_LINK_ENTRY_SYMBOL:
         eopts.entry_mode = ELF_LINK_ENTRY_SYMBOL;

@@ -46,6 +46,7 @@ CFLAGS = [
 
 ET_REL = 1
 ET_EXEC = 2
+ET_DYN = 3
 EM_X86_64 = 62
 PT_LOAD = 1
 PT_INTERP = 3
@@ -1097,6 +1098,30 @@ def main():
             if parse_elf(cli_rel.read_bytes())["type"] != ET_REL:
                 fail("lang link --relocatable --icf is not ET_REL")
             print("PASS: lang link --icf / --min-size CLI flags and help")
+
+            # Static PIE via lang build --emit=pie and lang link --pie.
+            pie_src = tmp / "pie_src.lore"
+            pie_src.write_text("fn main() -> i32 { return 9; }\n")
+            pie_obj = tmp / "pie_src.o"
+            run_cmd([lang_bin, "build", "--emit=obj", "-o", pie_obj, pie_src])
+            pie_link = tmp / "pie_link.bin"
+            run_cmd([lang_bin, "link", "--pie", "-o", pie_link, pie_obj])
+            pli = parse_elf(pie_link.read_bytes())
+            if pli["type"] != ET_DYN:
+                fail("lang link --pie did not emit ET_DYN")
+            if not any(p["type"] == 2 for p in pli["phdrs"]):
+                fail("PIE output missing PT_DYNAMIC")
+            run_binary(pie_link, b"", 9)
+            pie_emit = tmp / "pie_emit.bin"
+            run_cmd([lang_bin, "build", "--emit=pie", "-o", pie_emit,
+                     pie_src])
+            pei = parse_elf(pie_emit.read_bytes())
+            if pei["type"] != ET_DYN:
+                fail("lang build --emit=pie did not emit ET_DYN")
+            run_binary(pie_emit, b"", 9)
+            if "--pie" not in cli_help.stdout:
+                fail("lang help does not document --pie")
+            print("PASS: static PIE (--emit=pie / lang link --pie)")
         else:
             print("SKIP: build/lang not built; CLI --icf flag tests skipped")
 
@@ -1229,7 +1254,8 @@ def main():
         badrel_o = write_obj(tmp, "badrel.o", badrel.build())
         rc, diags = run_diag(harness, ["exe", "0", "0", "auto", "-",
                                        badrel_o])
-        if rc != -5 or not any("unsupported relocation type 99" in d["message"]
+        if rc != -5 or not any("type 99" in d["message"] and
+                               "unsupported relocation" in d["message"]
                                for d in diags):
             fail(f"unsupported reloc diagnostics wrong: {rc} {diags}")
         rel_bad = tmp / "badrel_merged.o"

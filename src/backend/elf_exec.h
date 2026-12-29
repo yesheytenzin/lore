@@ -113,6 +113,16 @@ typedef struct {
     int type; /* ELF_EXEC_TYPE_* */
 } ElfExecSymbol;
 
+/* One R_X86_64_RELATIVE dynamic relocation for static PIE output.  `offset`
+ * is the link-time virtual address of the 8-byte field to patch (which must
+ * live in the writable data segment) and `addend` is the link-time target
+ * address.  The self-relocating startup applies every entry before calling
+ * `main`: *(load_bias + offset) = load_bias + addend. */
+typedef struct {
+    uint64_t offset;
+    uint64_t addend;
+} ElfExecRela;
+
 /* Description of an executable image. */
 typedef struct {
     const uint8_t *text; /* user machine code (may be NULL if text_size==0) */
@@ -133,9 +143,20 @@ typedef struct {
     const ElfExecLineEntry *lines;
     size_t line_count;
     unsigned options; /* ELF_EXEC_OPT_* */
+    /* Static PIE output: when nonzero, emit an ET_DYN image whose PT_LOAD
+     * segments are based at virtual address 0, with a PT_DYNAMIC table
+     * (DT_RELA/DT_RELASZ/DT_RELAENT/DT_NULL), a `.rela.dyn` table of
+     * R_X86_64_RELATIVE entries built from `relas`, and a self-relocating
+     * `_start` that computes the load bias, applies those relocations and
+     * then calls the entry function (entry_mode must be
+     * ELF_EXEC_ENTRY_STARTUP_MAIN and base_vaddr must be 0). */
+    int pie;
+    const ElfExecRela *relas;
+    size_t rela_count;
 } ElfExecImage;
 
-/* Emit an ET_EXEC Linux x86-64 executable for `image`. */
+/* Emit an ET_EXEC (or ET_DYN static PIE when image->pie is set) Linux
+ * x86-64 image for `image`. */
 int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
                   size_t *out_len);
 
@@ -157,7 +178,11 @@ typedef struct {
 
 enum {
     ELF_LINK_OUTPUT_EXECUTABLE = 0,
-    ELF_LINK_OUTPUT_RELOCATABLE = 1
+    ELF_LINK_OUTPUT_RELOCATABLE = 1,
+    /* Static PIE: deterministic ET_DYN executable with PT_LOAD segments
+     * based at 0, a PT_DYNAMIC table, R_X86_64_RELATIVE entries for
+     * absolute data/GOT pointers and a self-relocating startup. */
+    ELF_LINK_OUTPUT_PIE = 2
 };
 
 /* How the executable entry point is chosen. */
@@ -241,6 +266,9 @@ int elf_link_executable(const ElfLinkObject *objects, size_t object_count,
 int elf_link_relocatable(const ElfLinkObject *objects, size_t object_count,
                          const ElfLinkOptions *options, uint8_t **out_buf,
                          size_t *out_len);
+int elf_link_pie(const ElfLinkObject *objects, size_t object_count,
+                 const ElfLinkOptions *options, uint8_t **out_buf,
+                 size_t *out_len);
 
 #ifdef __cplusplus
 }

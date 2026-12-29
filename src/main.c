@@ -99,18 +99,19 @@ static void print_help(FILE *out) {
           "  check [--json] <path>            lex/parse/typecheck file or package\n"
           "  own [--json] <file>              ownership/origin/linearity check\n"
           "  run [--json] <file>              execute on the VM (traps exit 101)\n"
-          "  build [-O0..-O3] [--backend=direct|arm64|fast|llvm] [--emit=ir|asm|obj|elf]\n"
+          "  build [-O0..-O3] [--backend=direct|arm64|fast|llvm] [--emit=ir|asm|obj|elf|pie]\n"
           "        [--min-size] [--lto] [--pgo=generate|use] [--pgo-profile=PATH]\n"
           "        [--pgo-train] [--pgo-runs=N] [--autofdo=PATH] [--bolt]\n"
           "        [--bolt-profile=PATH] [--llvm-report] [-o PATH] <file>\n"
           "                                   lower, verify, emit/compile\n"
-          "  link [-o PATH] [--relocatable] [--entry SYM] [--force-plt]\n"
+          "  link [-o PATH] [--relocatable|--pie] [--entry SYM] [--force-plt]\n"
           "       [--gc-sections] [--icf] [--min-size] [--json]\n"
           "       <object.o|lib.a>...\n"
           "                                   link ELF64 x86-64 objects/archives\n"
-          "                                   (built-in linker; --icf folds identical\n"
-          "                                   sections via size_pass, --min-size\n"
-          "                                   enables section GC + ICF)\n"
+          "                                   (built-in linker; --pie emits a static\n"
+          "                                   ET_DYN PIE with self-relocating _start,\n"
+          "                                   --icf folds identical sections via\n"
+          "                                   size_pass, --min-size enables GC + ICF)\n"
           "  verify [--list] [--json] [--waivers FILE] <file>\n"
           "                                   contract/refinement obligations\n"
           "  fmt [--check] [--write] [--json] [--config FILE] [--width N]\n"
@@ -477,6 +478,61 @@ static int cmd_run(int argc, char **argv) {
   return lang_vm_run_file(path, json);
 }
 
+/* `lang build --emit=pie`: emit a direct x86-64 relocatable object to a
+ * temporary file, then link it into a deterministic static PIE executable
+ * with the built-in linker. */
+static int emit_direct_pie_to(const char *path, int opt_level, int json,
+                              int min_size, const char *out_path) {
+  char tmpl[] = "/tmp/lang-pie-XXXXXX";
+  int fd = mkstemp(tmpl);
+  if (fd < 0) {
+    fprintf(stderr, "lang: error: cannot create temporary object: %s\n",
+            strerror(errno));
+    return 1;
+  }
+  if (close(fd) != 0) {
+    int saved = errno;
+    (void)unlink(tmpl);
+    fprintf(stderr, "lang: error: cannot close temporary object: %s\n",
+            strerror(saved));
+    return 1;
+  }
+  int erc = lang_emit_obj_file_opts_path(path, opt_level, json, min_size,
+                                         tmpl);
+  if (erc != 0) {
+    (void)unlink(tmpl);
+    return erc;
+  }
+  LangLinkOptions opts;
+  lang_link_options_init(&opts);
+  opts.output_kind = LANG_LINK_OUTPUT_PIE;
+  const char *paths[1] = {tmpl};
+  int rc;
+  if (out_path != NULL) {
+    rc = lang_link_files(paths, 1, &opts, out_path);
+  } else {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    rc = lang_link_object_files(paths, 1, &opts, &buf, &len);
+    if (rc == LANG_LINK_OK) {
+      if (len > 0 && fwrite(buf, 1, len, stdout) != len) {
+        rc = LANG_LINK_ERR_IO;
+      } else if (flush_stdout_main("pie executable") != 0) {
+        rc = LANG_LINK_ERR_IO;
+      }
+    }
+    lang_link_free(buf);
+  }
+  (void)unlink(tmpl);
+  if (rc == LANG_LINK_OK) {
+    return 0;
+  }
+  if (rc == LANG_LINK_ERR_IO || rc == LANG_LINK_ERR_INVALID) {
+    return 2;
+  }
+  return 1;
+}
+
 static int cmd_build(int argc, char **argv) {
   const char *path = NULL;
   const char *out = NULL;
@@ -604,9 +660,10 @@ static int cmd_build(int argc, char **argv) {
     } else if (strncmp(a, "--emit=", 7) == 0) {
       emit = a + 7;
       if (strcmp(emit, "ir") != 0 && strcmp(emit, "asm") != 0 &&
-          strcmp(emit, "obj") != 0 && strcmp(emit, "elf") != 0) {
+          strcmp(emit, "obj") != 0 && strcmp(emit, "elf") != 0 &&
+          strcmp(emit, "pie") != 0) {
         fprintf(stderr, "lang: error: unknown --emit target '%s' "
-                        "(expected ir|asm|obj|elf)\n", emit);
+                        "(expected ir|asm|obj|elf|pie)\n", emit);
         return 2;
       }
     } else if (strcmp(a, "--emit") == 0) {
@@ -616,9 +673,10 @@ static int cmd_build(int argc, char **argv) {
       }
       emit = argv[++i];
       if (strcmp(emit, "ir") != 0 && strcmp(emit, "asm") != 0 &&
-          strcmp(emit, "obj") != 0 && strcmp(emit, "elf") != 0) {
+          strcmp(emit, "obj") != 0 && strcmp(emit, "elf") != 0 &&
+          strcmp(emit, "pie") != 0) {
         fprintf(stderr, "lang: error: unknown --emit target '%s' "
-                        "(expected ir|asm|obj|elf)\n", emit);
+                        "(expected ir|asm|obj|elf|pie)\n", emit);
         return 2;
       }
     } else if (strcmp(a, "-o") == 0) {
@@ -726,6 +784,12 @@ static int cmd_build(int argc, char **argv) {
               "(use --emit=asm|obj|elf)\n");
       return 2;
     }
+    if (strcmp(be, "arm64") == 0 && strcmp(emit, "pie") == 0) {
+      fprintf(stderr,
+              "lang: error: --emit=pie is not supported with --backend=arm64 "
+              "(PIE output is x86-64 only)\n");
+      return 2;
+    }
     if (out != NULL) {
       int same = check_distinct_io(path, out);
       if (same != 0) {
@@ -752,6 +816,8 @@ static int cmd_build(int argc, char **argv) {
       erc = lang_emit_asm_file_opts_path(path, opt, json, min_size, out);
     } else if (strcmp(emit, "obj") == 0) {
       erc = lang_emit_obj_file_opts_path(path, opt, json, min_size, out);
+    } else if (strcmp(emit, "pie") == 0) {
+      erc = emit_direct_pie_to(path, opt, json, min_size, out);
     } else {
       erc = lang_emit_elf_file_opts_path(path, opt, json, min_size, out);
     }
@@ -1402,6 +1468,7 @@ static int cmd_link(int argc, char **argv) {
   const char *out = NULL;
   const char *entry = NULL;
   int relocatable = 0;
+  int pie = 0;
   int force_plt = 0;
   int gc_sections = 0;
   int icf = 0;
@@ -1421,6 +1488,8 @@ static int cmd_link(int argc, char **argv) {
       out = a + 2;
     } else if (strcmp(a, "--relocatable") == 0 || strcmp(a, "-r") == 0) {
       relocatable = 1;
+    } else if (strcmp(a, "--pie") == 0) {
+      pie = 1;
     } else if (strcmp(a, "--entry") == 0 && i + 1 < argc) {
       entry = argv[++i];
     } else if (strncmp(a, "--entry=", 8) == 0) {
@@ -1448,6 +1517,12 @@ static int cmd_link(int argc, char **argv) {
     free(objs);
     return 2;
   }
+  if (pie && relocatable) {
+    fprintf(stderr,
+            "lang: error: --pie and --relocatable cannot be combined\n");
+    free(objs);
+    return 2;
+  }
   if (out == NULL) {
     out = "a.out";
   }
@@ -1460,8 +1535,13 @@ static int cmd_link(int argc, char **argv) {
   }
   LangLinkOptions opts;
   lang_link_options_init(&opts);
-  opts.output_kind = relocatable ? LANG_LINK_OUTPUT_RELOCATABLE
-                                 : LANG_LINK_OUTPUT_EXECUTABLE;
+  if (relocatable) {
+    opts.output_kind = LANG_LINK_OUTPUT_RELOCATABLE;
+  } else if (pie) {
+    opts.output_kind = LANG_LINK_OUTPUT_PIE;
+  } else {
+    opts.output_kind = LANG_LINK_OUTPUT_EXECUTABLE;
+  }
   if (entry != NULL) {
     opts.entry_mode = LANG_LINK_ENTRY_SYMBOL;
     opts.entry_symbol = entry;
