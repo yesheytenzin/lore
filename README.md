@@ -153,19 +153,19 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] conformance runner + fixtures (11 pass; E0000 internal covered by `tests/unit/test_ir.c`)
 - [x] freestanding ELF64 x86-64 emitter: 166-byte hello, no libc, deterministic
 - [x] native parser/sema support for `linear`/`copy`; ownership wired into `lang check` by default
-- [x] IR optimizer (`-O1+`: const folding/prop/DCE/jump cleanup, verified) + `--min-size` IR GC/ICF pass; structs/enums/match/strings in IR + direct/ARM64/fast/LLVM backends
+- [x] IR optimizer (`-O1+`: const folding/prop/DCE/jump cleanup, verified) + `--min-size` IR pass (CFG dead blocks, pure dead expressions, unused locals/types, globals/strings/ICF); structs/enums/match/strings in IR + direct/ARM64/fast/LLVM backends with deterministic `.debug_line`
 - [x] in-language stdlib (`stdlib/`: prelude, core, math, text, collections, io, testing) imported as namespaced modules (`import std::math; math::gcd_i32(...)`) and tested on VM + native build
 - [x] module linking in VM + build: recursive `std::*` and relative imports, cycle/missing diagnostics, reachable-function lowering
 - [x] 35 reserved keywords; primitive type names (`i32`, `str`, ...) are prelude type identifiers; `as` casts and `unchecked "reason" { ... }` blocks run on VM + native build
 - [x] `lang doc` (doc-comment check + Markdown), `lang audit` (unchecked/extern/raw-ptr/waiver scan), `lang bench` (scale gate)
 - [x] compile-scale gate (`benchmarks/scale/scale_gate.py`): cold/warm/leaf-edit check receipts, quick/standard/full modes
-- [x] `make gate` running all of the above (13 steps)
+- [x] `make gate` running all of the above (16 steps)
 - [x] release tooling (`scripts/release.sh`): deterministic source/binary tarballs, SPDX + CycloneDX SBOMs, provenance, `SHA256SUMS`, optional minisign/GPG signing, offline self-test; `SECURITY.md` + `docs/releases.md`
 - [x] Tree-sitter grammar + editor highlighting (Neovim/VSCode), validated against the 35 reserved keywords
 - [ ] Full runtime/memory benchmark corpus vs Rust/C (TPDE fast backend and LLVM LTO/PGO/AutoFDO/BOLT foundations implemented)
 - [ ] 100M-LOC scale run on 64+ cores (script supports `--full`; not run in CI); concurrency/async runtime + TSan suite
 - [x] `lang check` single-file import resolution/linking (`E0340`/`E0341`, imported modules checked)
-- [x] Built-in static ELF linker CLI (`lang link`), ABI v3 `librt` concurrency runtime (linked by LLVM backend; refcounted handles, guarded stacks, extended atomics/channels/sync), direct-vs-LLVM differential + reproducibility suites
+- [x] Built-in static ELF linker CLI (`lang link`; archives, `--gc-sections`, detailed relocation diagnostics), ABI v3 `librt` concurrency runtime (linked by LLVM backend; refcounted handles, guarded stacks, extended atomics/channels/rwlock/condvar/once), direct-vs-LLVM differential + reproducibility suites
 - [ ] generics payloads in IR/VM, traits/impls + effects (`needs`/`provide`) checking
 - [ ] runtime contract checks, FFI execution, package git/registry deps, LSP rename/semantic tokens, self-hosting subset (Phase 6)
 
