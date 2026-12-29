@@ -89,7 +89,8 @@
 #define LP_KNOWN_OPTIONS \
     ((unsigned)(LANG_LINK_OPT_SECTION_TABLE | \
                 LANG_LINK_OPT_SYMBOL_TABLE | LANG_LINK_OPT_DEBUG_LINE))
-#define LP_KNOWN_LINK_FLAGS ((unsigned)(LANG_LINK_FLAG_FORCE_PLT))
+#define LP_KNOWN_LINK_FLAGS \
+    ((unsigned)(LANG_LINK_FLAG_FORCE_PLT | LANG_LINK_FLAG_GC_SECTIONS))
 
 enum {
     LP_GRP_NONE = -1,
@@ -1447,10 +1448,760 @@ static void lp_diag_unsupported_relocs(const LangLinkOptions *opts,
     }
 }
 
+/* ---------------------------------------------------------------------- */
+/* Archive (.a) input expansion and on-demand member selection            */
+/* ---------------------------------------------------------------------- */
+
+typedef struct {
+    const char **items;
+    size_t count;
+    size_t cap;
+} LpNameVec;
+
+typedef struct {
+    char **items;
+    size_t count;
+    size_t cap;
+} LpLabels;
+
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+    const char *label;
+    int selected;
+    LpNameVec defs;
+    LpNameVec undefs;
+} LpArMember;
+
+typedef struct {
+    LpArMember *members;
+    size_t count;
+} LpArchive;
+
+typedef struct {
+    const LangLinkInput *view;
+    LangLinkInput *owned_items;
+    size_t count;
+    LpLabels labels;
+} LpResolvedInputs;
+
+static void lp_namevec_free(LpNameVec *v) {
+    free(v->items);
+    memset(v, 0, sizeof *v);
+}
+
+static int lp_namevec_push(LpNameVec *v, const char *name) {
+    if (v->count == v->cap) {
+        size_t ncap = v->cap == 0u ? 16u : v->cap * 2u;
+        if (ncap < v->cap || ncap > SIZE_MAX / sizeof *v->items) {
+            return LANG_LINK_ERR_NOMEM;
+        }
+        const char **p =
+            (const char **)realloc(v->items, ncap * sizeof *v->items);
+        if (p == NULL) {
+            return LANG_LINK_ERR_NOMEM;
+        }
+        v->items = p;
+        v->cap = ncap;
+    }
+    v->items[v->count++] = name;
+    return LANG_LINK_OK;
+}
+
+static void lp_labels_free(LpLabels *labels) {
+    for (size_t i = 0u; i < labels->count; i++) {
+        free(labels->items[i]);
+    }
+    free(labels->items);
+    memset(labels, 0, sizeof *labels);
+}
+
+static int lp_labels_add(LpLabels *labels, char *s) {
+    if (labels->count == labels->cap) {
+        size_t ncap = labels->cap == 0u ? 8u : labels->cap * 2u;
+        if (ncap < labels->cap || ncap > SIZE_MAX / sizeof *labels->items) {
+            free(s);
+            return LANG_LINK_ERR_NOMEM;
+        }
+        char **p = (char **)realloc(labels->items, ncap * sizeof *labels->items);
+        if (p == NULL) {
+            free(s);
+            return LANG_LINK_ERR_NOMEM;
+        }
+        labels->items = p;
+        labels->cap = ncap;
+    }
+    labels->items[labels->count++] = s;
+    return LANG_LINK_OK;
+}
+
+static char *lp_member_label(const char *base, const uint8_t *name,
+                             size_t len) {
+    size_t blen = strlen(base);
+    if (len > SIZE_MAX - blen - 3u) {
+        return NULL;
+    }
+    char *s = (char *)malloc(blen + len + 3u);
+    if (s == NULL) {
+        return NULL;
+    }
+    memcpy(s, base, blen);
+    s[blen] = '(';
+    memcpy(s + blen + 1u, name, len);
+    s[blen + 1u + len] = ')';
+    s[blen + len + 2u] = '\0';
+    return s;
+}
+
+static void lp_archive_free(LpArchive *ar) {
+    if (ar == NULL) {
+        return;
+    }
+    for (size_t i = 0u; i < ar->count; i++) {
+        lp_namevec_free(&ar->members[i].defs);
+        lp_namevec_free(&ar->members[i].undefs);
+    }
+    free(ar->members);
+    memset(ar, 0, sizeof *ar);
+}
+
+static void lp_resolved_free(LpResolvedInputs *r) {
+    if (r == NULL) {
+        return;
+    }
+    free(r->owned_items);
+    lp_labels_free(&r->labels);
+    memset(r, 0, sizeof *r);
+}
+
+static int lp_parse_ar_decimal(const uint8_t *p, size_t n, uint64_t *out) {
+    size_t i = 0u;
+    while (i < n && p[i] == ' ') {
+        i++;
+    }
+    if (i == n || p[i] < '0' || p[i] > '9') {
+        return 0;
+    }
+    uint64_t v = 0u;
+    while (i < n && p[i] >= '0' && p[i] <= '9') {
+        uint64_t d = (uint64_t)(p[i] - '0');
+        if (v > (UINT64_MAX - d) / 10u) {
+            return 0;
+        }
+        v = v * 10u + d;
+        i++;
+    }
+    while (i < n && p[i] == ' ') {
+        i++;
+    }
+    if (i != n) {
+        return 0;
+    }
+    *out = v;
+    return 1;
+}
+
+static int lp_view_init_quiet(const uint8_t *data, size_t size,
+                              const char *name, LpObject *out) {
+    memset(out, 0, sizeof *out);
+    if (data == NULL || size < (size_t)LP_ELF_HDR_SIZE) {
+        return -1;
+    }
+    if (memcmp(data, "\x7f" "ELF", 4) != 0 || data[4] != 2u ||
+        data[5] != 1u || data[6] != 1u) {
+        return -1;
+    }
+    if (lp_rd16(data + 16) != (uint16_t)LP_ET_REL ||
+        lp_rd16(data + 18) != (uint16_t)LP_EM_X86_64 ||
+        lp_rd32(data + 20) != 1u ||
+        lp_rd16(data + 52) != (uint16_t)LP_ELF_HDR_SIZE) {
+        return -1;
+    }
+    uint64_t shoff = lp_rd64(data + 40);
+    uint16_t shentsize = lp_rd16(data + 58);
+    uint32_t shnum = (uint32_t)lp_rd16(data + 60);
+    uint32_t shstrndx = (uint32_t)lp_rd16(data + 62);
+    if (shoff == 0u || shentsize != (uint16_t)LP_ELF_SHDR_SIZE ||
+        shoff > (uint64_t)size ||
+        (uint64_t)LP_ELF_SHDR_SIZE > (uint64_t)size - shoff) {
+        return -1;
+    }
+    const uint8_t *sh0p = data + (size_t)shoff;
+    uint64_t sh0_size = (uint64_t)lp_rd32(sh0p + 32) |
+                        ((uint64_t)lp_rd32(sh0p + 36) << 32);
+    uint32_t sh0_link = lp_rd32(sh0p + 40);
+    if (shnum == 0u) {
+        if (sh0_size == 0u || sh0_size > (uint64_t)UINT32_MAX) {
+            return -1;
+        }
+        shnum = (uint32_t)sh0_size;
+    }
+    if (shstrndx == (uint32_t)LP_SHN_XINDEX) {
+        shstrndx = sh0_link;
+    }
+    if (shnum == 0u ||
+        (uint64_t)shnum > (uint64_t)size / (uint64_t)LP_ELF_SHDR_SIZE ||
+        (uint64_t)shnum * (uint64_t)LP_ELF_SHDR_SIZE >
+            (uint64_t)size - shoff ||
+        shstrndx >= shnum) {
+        return -1;
+    }
+    out->data = data;
+    out->size = size;
+    out->name = name;
+    out->shoff = shoff;
+    out->shnum = shnum;
+    out->shstrndx = shstrndx;
+    LpShdr shstr_sh;
+    if (lp_shdr_at(out, shstrndx, &shstr_sh) != LANG_LINK_OK ||
+        shstr_sh.offset > (uint64_t)size ||
+        shstr_sh.size > (uint64_t)size - shstr_sh.offset) {
+        return -1;
+    }
+    out->shstr = data + (size_t)shstr_sh.offset;
+    out->shstr_len = (size_t)shstr_sh.size;
+    return 0;
+}
+
+static int lp_scan_symbol_names(const uint8_t *data, size_t size,
+                                LpNameVec *defs, LpNameVec *undefs) {
+    LpObject view;
+    if (lp_view_init_quiet(data, size, "", &view) != 0) {
+        return LANG_LINK_OK;
+    }
+    uint32_t symtab_idx = 0u;
+    uint32_t strtab_idx = 0u;
+    size_t sym_count = 0u;
+    LpShdr symtab_sh;
+    memset(&symtab_sh, 0, sizeof symtab_sh);
+    int have = lp_find_symtab(&view, &symtab_idx, &strtab_idx, &sym_count,
+                              &symtab_sh);
+    (void)symtab_idx;
+    if (have <= 0 || symtab_sh.entsize != (uint64_t)LP_ELF_SYM_SIZE) {
+        return LANG_LINK_OK;
+    }
+    LpShdr str_sh;
+    if (lp_shdr_at(&view, strtab_idx, &str_sh) != LANG_LINK_OK ||
+        str_sh.offset > (uint64_t)size ||
+        str_sh.size > (uint64_t)size - str_sh.offset) {
+        return LANG_LINK_OK;
+    }
+    const uint8_t *strdata = data + (size_t)str_sh.offset;
+    size_t str_len = (size_t)str_sh.size;
+    for (size_t s = 0u; s < sym_count; s++) {
+        const uint8_t *p = data + (size_t)symtab_sh.offset +
+                           s * (size_t)LP_ELF_SYM_SIZE;
+        uint32_t name_off = lp_rd32(p);
+        uint8_t info = p[4];
+        uint16_t shndx = lp_rd16(p + 6);
+        uint8_t bind = (uint8_t)(info >> 4);
+        if (bind == (uint8_t)LP_STB_LOCAL) {
+            continue;
+        }
+        if (bind != (uint8_t)LP_STB_GLOBAL &&
+            bind != (uint8_t)LP_STB_WEAK &&
+            bind != (uint8_t)LP_STB_GNU_UNIQUE) {
+            continue;
+        }
+        const char *sym_name = "";
+        if (name_off != 0u) {
+            if (lp_get_cstr(strdata, str_len, name_off, &sym_name) !=
+                LANG_LINK_OK) {
+                continue;
+            }
+        }
+        if (sym_name[0] == '\0') {
+            continue;
+        }
+        int is_def = 0;
+        if (shndx == (uint16_t)LP_SHN_UNDEF) {
+            if (bind == (uint8_t)LP_STB_GLOBAL ||
+                bind == (uint8_t)LP_STB_GNU_UNIQUE) {
+                int rc = lp_namevec_push(undefs, sym_name);
+                if (rc != LANG_LINK_OK) {
+                    return rc;
+                }
+            }
+            continue;
+        }
+        if (shndx == (uint16_t)LP_SHN_ABS ||
+            shndx == (uint16_t)LP_SHN_COMMON) {
+            is_def = 1;
+        } else if (shndx < view.shnum) {
+            LpShdr tsh;
+            const char *tname = "";
+            if (lp_shdr_at(&view, shndx, &tsh) == LANG_LINK_OK &&
+                lp_section_name(&view, &tsh, &tname) == LANG_LINK_OK &&
+                lp_section_group(tname, tsh.type) >= 0) {
+                is_def = 1;
+            }
+        }
+        if (is_def) {
+            int rc = lp_namevec_push(defs, sym_name);
+            if (rc != LANG_LINK_OK) {
+                return rc;
+            }
+        }
+    }
+    return LANG_LINK_OK;
+}
+
+static int lp_archive_parse(const LangLinkInput *in, size_t input_index,
+                            const LangLinkOptions *opts, LpLabels *labels,
+                            LpArchive *out) {
+    memset(out, 0, sizeof *out);
+    const char *base = (in->name != NULL && in->name[0] != '\0')
+                           ? in->name
+                           : "archive";
+    const uint8_t *data = in->data;
+    size_t size = in->size;
+    uint64_t off = 8u;
+    const uint8_t *long_data = NULL;
+    size_t long_len = 0u;
+    int have_long = 0;
+    int fail_rc = LANG_LINK_ERR_BAD_ELF;
+    while (off < (uint64_t)size) {
+        uint64_t hdr_off = off;
+        if ((uint64_t)size - off < 60u) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         input_index, in->name,
+                         "malformed ar archive: truncated member header at "
+                         "offset %llu",
+                         (unsigned long long)hdr_off);
+            goto fail;
+        }
+        const uint8_t *hdr = data + (size_t)off;
+        uint64_t msize = 0u;
+        if (!lp_parse_ar_decimal(hdr + 48, 10u, &msize)) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         input_index, in->name,
+                         "malformed ar archive: invalid member size at "
+                         "offset %llu",
+                         (unsigned long long)hdr_off);
+            goto fail;
+        }
+        if (hdr[58] != '`' || hdr[59] != '\n') {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         input_index, in->name,
+                         "malformed ar archive: bad member terminator at "
+                         "offset %llu",
+                         (unsigned long long)hdr_off);
+            goto fail;
+        }
+        if (msize > (uint64_t)size - off - 60u) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         input_index, in->name,
+                         "malformed ar archive: member at offset %llu "
+                         "extends past end of file",
+                         (unsigned long long)hdr_off);
+            goto fail;
+        }
+        const uint8_t *payload = data + (size_t)(off + 60u);
+        size_t payload_len = (size_t)msize;
+        char namebuf[17];
+        size_t field_len = 16u;
+        while (field_len > 0u && hdr[field_len - 1u] == ' ') {
+            field_len--;
+        }
+        memcpy(namebuf, hdr, field_len);
+        namebuf[field_len] = '\0';
+        const uint8_t *member_name = (const uint8_t *)namebuf;
+        size_t member_name_len = field_len;
+        int skip = 0;
+        if (field_len == 1u && namebuf[0] == '/') {
+            skip = 1; /* GNU/SysV symbol table */
+        } else if (field_len == 2u && namebuf[0] == '/' &&
+                   namebuf[1] == '/') {
+            long_data = payload;
+            long_len = payload_len;
+            have_long = 1;
+            skip = 1;
+        } else if (field_len >= 7u &&
+                   memcmp(namebuf, "/SYM64/", 7u) == 0) {
+            skip = 1; /* 64-bit symbol table */
+        } else if (field_len >= 3u && namebuf[0] == '#' &&
+                   namebuf[1] == '1' && namebuf[2] == '/') {
+            uint64_t ext_len = 0u;
+            if (!lp_parse_ar_decimal((const uint8_t *)namebuf + 3u,
+                                     field_len - 3u, &ext_len) ||
+                ext_len > (uint64_t)payload_len) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_BAD_ELF, input_index, in->name,
+                             "malformed ar archive: bad BSD extended name "
+                             "at offset %llu",
+                             (unsigned long long)hdr_off);
+                goto fail;
+            }
+            member_name = payload;
+            member_name_len = (size_t)ext_len;
+            while (member_name_len > 0u &&
+                   member_name[member_name_len - 1u] == '\0') {
+                member_name_len--;
+            }
+            payload += (size_t)ext_len;
+            payload_len -= (size_t)ext_len;
+        } else if (field_len > 1u && namebuf[0] == '/') {
+            uint64_t long_off = 0u;
+            if (!lp_parse_ar_decimal((const uint8_t *)namebuf + 1u,
+                                     field_len - 1u, &long_off)) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_BAD_ELF, input_index, in->name,
+                             "malformed ar archive: invalid long-name "
+                             "reference at offset %llu",
+                             (unsigned long long)hdr_off);
+                goto fail;
+            }
+            if (!have_long || long_off >= (uint64_t)long_len) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_BAD_ELF, input_index, in->name,
+                             "malformed ar archive: long-name offset is "
+                             "out of range at offset %llu",
+                             (unsigned long long)hdr_off);
+                goto fail;
+            }
+            const uint8_t *start = long_data + (size_t)long_off;
+            size_t avail = long_len - (size_t)long_off;
+            size_t nlen = 0u;
+            while (nlen < avail && start[nlen] != '/' &&
+                   start[nlen] != '\n' && start[nlen] != '\0') {
+                nlen++;
+            }
+            member_name = start;
+            member_name_len = nlen;
+        } else {
+            if (member_name_len > 0u &&
+                member_name[member_name_len - 1u] == '/') {
+                member_name_len--;
+            }
+        }
+        if (!skip) {
+            if (member_name_len == 0u) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_BAD_ELF, input_index, in->name,
+                             "malformed ar archive: empty member name at "
+                             "offset %llu",
+                             (unsigned long long)hdr_off);
+                goto fail;
+            }
+            LpArMember *nm = (LpArMember *)realloc(
+                out->members, (out->count + 1u) * sizeof *out->members);
+            if (nm == NULL) {
+                fail_rc = LANG_LINK_ERR_NOMEM;
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, fail_rc,
+                             input_index, in->name, "%s",
+                             lang_link_error_message(fail_rc));
+                goto fail;
+            }
+            out->members = nm;
+            LpArMember *m = &out->members[out->count];
+            memset(m, 0, sizeof *m);
+            m->data = payload;
+            m->size = payload_len;
+            char *label = lp_member_label(base, member_name,
+                                          member_name_len);
+            if (label == NULL) {
+                fail_rc = LANG_LINK_ERR_NOMEM;
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, fail_rc,
+                             input_index, in->name, "%s",
+                             lang_link_error_message(fail_rc));
+                goto fail;
+            }
+            int lrc = lp_labels_add(labels, label);
+            if (lrc != LANG_LINK_OK) {
+                fail_rc = lrc;
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, lrc, input_index,
+                             in->name, "%s", lang_link_error_message(lrc));
+                goto fail;
+            }
+            m->label = labels->items[labels->count - 1u];
+            int src = lp_scan_symbol_names(m->data, m->size, &m->defs,
+                                           &m->undefs);
+            if (src != LANG_LINK_OK) {
+                fail_rc = src;
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, src, input_index,
+                             in->name, "%s", lang_link_error_message(src));
+                out->count++;
+                goto fail;
+            }
+            out->count++;
+        }
+        off += 60u + msize;
+        if ((off & 1u) != 0u && off < (uint64_t)size) {
+            off++;
+        }
+    }
+    return LANG_LINK_OK;
+
+fail:
+    lp_archive_free(out);
+    return fail_rc;
+}
+
+static int lp_expand_inputs(const LangLinkInput *objects, size_t count,
+                            const LangLinkOptions *opts,
+                            LpResolvedInputs *out) {
+    memset(out, 0, sizeof *out);
+    size_t archive_count = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        if (objects[i].data == NULL || objects[i].size < 8u) {
+            continue;
+        }
+        if (memcmp(objects[i].data, "!<thin>\n", 8) == 0) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_UNSUPPORTED, i, objects[i].name,
+                         "thin ar archives are not supported");
+            return LANG_LINK_ERR_UNSUPPORTED;
+        }
+        if (memcmp(objects[i].data, "!<arch>\n", 8) == 0) {
+            archive_count++;
+        }
+    }
+    if (archive_count == 0u) {
+        out->view = objects;
+        out->count = count;
+        return LANG_LINK_OK;
+    }
+    size_t *slot_by_input = (size_t *)malloc(count * sizeof *slot_by_input);
+    LpArchive *archives =
+        (LpArchive *)calloc(archive_count, sizeof *archives);
+    LpSymTable defined;
+    LpSymTable unresolved;
+    memset(&defined, 0, sizeof defined);
+    memset(&unresolved, 0, sizeof unresolved);
+    if (slot_by_input == NULL || archives == NULL) {
+        free(slot_by_input);
+        free(archives);
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_NOMEM,
+                     SIZE_MAX, NULL, "%s",
+                     lang_link_error_message(LANG_LINK_ERR_NOMEM));
+        lp_labels_free(&out->labels);
+        return LANG_LINK_ERR_NOMEM;
+    }
+    for (size_t i = 0u; i < count; i++) {
+        slot_by_input[i] = SIZE_MAX;
+    }
+    size_t aslot = 0u;
+    int rc = LANG_LINK_OK;
+    for (size_t i = 0u; i < count; i++) {
+        if (objects[i].data == NULL || objects[i].size < 8u ||
+            memcmp(objects[i].data, "!<arch>\n", 8) != 0) {
+            continue;
+        }
+        slot_by_input[i] = aslot;
+        rc = lp_archive_parse(&objects[i], i, opts, &out->labels,
+                              &archives[aslot]);
+        if (rc != LANG_LINK_OK) {
+            goto fail;
+        }
+        aslot++;
+    }
+
+    for (size_t i = 0u; i < count && rc == LANG_LINK_OK; i++) {
+        if (slot_by_input[i] != SIZE_MAX) {
+            continue;
+        }
+        LpNameVec defs;
+        LpNameVec undefs;
+        memset(&defs, 0, sizeof defs);
+        memset(&undefs, 0, sizeof undefs);
+        rc = lp_scan_symbol_names(objects[i].data, objects[i].size, &defs,
+                                  &undefs);
+        for (size_t k = 0u; k < defs.count && rc == LANG_LINK_OK; k++) {
+            size_t idx = 0u;
+            if (lp_symtab_get(&defined, defs.items[k], 1, &idx) < 0) {
+                rc = LANG_LINK_ERR_NOMEM;
+            }
+        }
+        for (size_t k = 0u; k < undefs.count && rc == LANG_LINK_OK; k++) {
+            size_t idx = 0u;
+            if (lp_symtab_get(&unresolved, undefs.items[k], 1, &idx) < 0) {
+                rc = LANG_LINK_ERR_NOMEM;
+            }
+        }
+        lp_namevec_free(&defs);
+        lp_namevec_free(&undefs);
+    }
+    if (rc == LANG_LINK_OK && opts->output_kind == LANG_LINK_OUTPUT_EXECUTABLE) {
+        const char *roots[2];
+        size_t nroots = 0u;
+        if (opts->entry_mode == LANG_LINK_ENTRY_SYMBOL) {
+            roots[nroots++] = opts->entry_symbol != NULL
+                                  ? opts->entry_symbol
+                                  : "_start";
+        } else if (opts->entry_mode == LANG_LINK_ENTRY_STARTUP_MAIN) {
+            roots[nroots++] = opts->entry_symbol != NULL ? opts->entry_symbol
+                                                         : "main";
+        } else {
+            roots[nroots++] = "_start";
+            roots[nroots++] = "main";
+        }
+        for (size_t k = 0u; k < nroots && rc == LANG_LINK_OK; k++) {
+            size_t idx = 0u;
+            if (lp_symtab_get(&unresolved, roots[k], 1, &idx) < 0) {
+                rc = LANG_LINK_ERR_NOMEM;
+            }
+        }
+    }
+    int changed = 1;
+    while (changed && rc == LANG_LINK_OK) {
+        changed = 0;
+        for (size_t a = 0u; a < archive_count && rc == LANG_LINK_OK; a++) {
+            for (size_t m = 0u; m < archives[a].count; m++) {
+                LpArMember *mem = &archives[a].members[m];
+                if (mem->selected) {
+                    continue;
+                }
+                int need = 0;
+                for (size_t k = 0u; k < mem->defs.count; k++) {
+                    const char *name = mem->defs.items[k];
+                    if (lp_symtab_find(&unresolved, name) != NULL &&
+                        lp_symtab_find(&defined, name) == NULL) {
+                        need = 1;
+                        break;
+                    }
+                }
+                if (!need) {
+                    continue;
+                }
+                mem->selected = 1;
+                changed = 1;
+                for (size_t k = 0u; k < mem->defs.count; k++) {
+                    size_t idx = 0u;
+                    if (lp_symtab_get(&defined, mem->defs.items[k], 1,
+                                      &idx) < 0) {
+                        rc = LANG_LINK_ERR_NOMEM;
+                        break;
+                    }
+                }
+                for (size_t k = 0u; k < mem->undefs.count &&
+                                   rc == LANG_LINK_OK;
+                     k++) {
+                    size_t idx = 0u;
+                    if (lp_symtab_get(&unresolved, mem->undefs.items[k], 1,
+                                      &idx) < 0) {
+                        rc = LANG_LINK_ERR_NOMEM;
+                    }
+                }
+            }
+        }
+    }
+    lp_symtab_free(&defined);
+    lp_symtab_free(&unresolved);
+    if (rc != LANG_LINK_OK) {
+        goto fail;
+    }
+    size_t out_count = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        if (slot_by_input[i] == SIZE_MAX) {
+            out_count++;
+        } else {
+            LpArchive *ar = &archives[slot_by_input[i]];
+            for (size_t m = 0u; m < ar->count; m++) {
+                if (ar->members[m].selected) {
+                    out_count++;
+                }
+            }
+        }
+    }
+    if (out_count == 0u) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL,
+                     "no input objects (archives contained no selected "
+                     "members)");
+        rc = LANG_LINK_ERR_INVALID;
+        goto fail;
+    }
+    LangLinkInput *items =
+        (LangLinkInput *)calloc(out_count, sizeof *items);
+    if (items == NULL) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_NOMEM,
+                     SIZE_MAX, NULL, "%s",
+                     lang_link_error_message(LANG_LINK_ERR_NOMEM));
+        rc = LANG_LINK_ERR_NOMEM;
+        goto fail;
+    }
+    size_t pos = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        if (slot_by_input[i] == SIZE_MAX) {
+            items[pos++] = objects[i];
+            continue;
+        }
+        LpArchive *ar = &archives[slot_by_input[i]];
+        for (size_t m = 0u; m < ar->count; m++) {
+            LpArMember *mem = &ar->members[m];
+            if (!mem->selected) {
+                continue;
+            }
+            items[pos].data = mem->data;
+            items[pos].size = mem->size;
+            items[pos].name = mem->label;
+            pos++;
+        }
+    }
+    out->owned_items = items;
+    out->view = items;
+    out->count = out_count;
+    for (size_t a = 0u; a < archive_count; a++) {
+        lp_archive_free(&archives[a]);
+    }
+    free(archives);
+    free(slot_by_input);
+    return LANG_LINK_OK;
+
+fail:
+    lp_symtab_free(&defined);
+    lp_symtab_free(&unresolved);
+    for (size_t a = 0u; a < archive_count; a++) {
+        lp_archive_free(&archives[a]);
+    }
+    free(archives);
+    free(slot_by_input);
+    lp_labels_free(&out->labels);
+    memset(out, 0, sizeof *out);
+    return rc;
+}
+
+static void lp_diag_relocation_failure(const LangLinkOptions *opts,
+                                       const LangLinkInput *inputs,
+                                       size_t count,
+                                       const ElfLinkErrorInfo *info,
+                                       int *emitted) {
+    if (info == NULL || info->code != LANG_LINK_ERR_RELOC) {
+        return;
+    }
+    size_t oi = info->object_index;
+    const char *oname = lp_obj_name(inputs, oi);
+    const char *sym = (info->symbol_name != NULL && info->symbol_name[0] != '\0')
+                          ? info->symbol_name
+                          : "<unknown>";
+    const char *sec =
+        (info->section_name != NULL && info->section_name[0] != '\0')
+            ? info->section_name
+            : "<unknown>";
+    const char *detail = info->detail != NULL
+                             ? info->detail
+                             : lang_link_error_message(LANG_LINK_ERR_RELOC);
+    if (oi >= count) {
+        oi = SIZE_MAX;
+        oname = NULL;
+    }
+    lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_RELOC, oi, oname,
+                 "relocation %s (type %u) failed in section '%s' at offset "
+                 "0x%llx for symbol '%s' (addend %lld): %s",
+                 elf_reloc_type_name(info->reloc_type), info->reloc_type, sec,
+                 (unsigned long long)info->section_offset, sym,
+                 (long long)info->addend, detail);
+    *emitted = 1;
+}
+
 static void lp_diagnose_failure(int code, const LangLinkOptions *opts,
                                 const LangLinkInput *inputs,
-                                const LpObject *views, size_t count) {
+                                const LpObject *views, size_t count,
+                                const ElfLinkErrorInfo *einfo) {
     int emitted = 0;
+    if (code == LANG_LINK_ERR_RELOC) {
+        lp_diag_relocation_failure(opts, inputs, count, einfo, &emitted);
+    }
     if (code == LANG_LINK_ERR_DUPLICATE || code == LANG_LINK_ERR_UNDEFINED) {
         LpSymTable tab;
         memset(&tab, 0, sizeof tab);
@@ -1508,41 +2259,52 @@ int lang_link_objects(const LangLinkInput *objects, size_t object_count,
                      lang_link_error_message(LANG_LINK_ERR_UNAVAILABLE));
         return LANG_LINK_ERR_UNAVAILABLE;
     }
-    LpObject *views = (LpObject *)calloc(object_count, sizeof *views);
+    LpResolvedInputs resolved;
+    rc = lp_expand_inputs(objects, object_count, opts, &resolved);
+    if (rc != LANG_LINK_OK) {
+        return rc;
+    }
+    const LangLinkInput *inputs = resolved.view;
+    size_t input_count = resolved.count;
+    LpObject *views = (LpObject *)calloc(input_count, sizeof *views);
     if (views == NULL) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_NOMEM,
                      SIZE_MAX, NULL, "%s",
                      lang_link_error_message(LANG_LINK_ERR_NOMEM));
+        lp_resolved_free(&resolved);
         return LANG_LINK_ERR_NOMEM;
     }
-    for (size_t i = 0u; i < object_count; i++) {
-        rc = lp_preflight_parse(&objects[i], i, opts, &views[i]);
+    for (size_t i = 0u; i < input_count; i++) {
+        rc = lp_preflight_parse(&inputs[i], i, opts, &views[i]);
         if (rc != LANG_LINK_OK) {
             free(views);
+            lp_resolved_free(&resolved);
             return rc;
         }
     }
-    for (size_t i = 0u; i < object_count; i++) {
+    for (size_t i = 0u; i < input_count; i++) {
         rc = lp_preflight_relocations(&views[i], opts);
         if (rc != LANG_LINK_OK) {
             free(views);
+            lp_resolved_free(&resolved);
             return rc;
         }
     }
 
     ElfLinkObject *elf_objects =
-        (ElfLinkObject *)calloc(object_count, sizeof *elf_objects);
+        (ElfLinkObject *)calloc(input_count, sizeof *elf_objects);
     if (elf_objects == NULL) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_NOMEM,
                      SIZE_MAX, NULL, "%s",
                      lang_link_error_message(LANG_LINK_ERR_NOMEM));
         free(views);
+        lp_resolved_free(&resolved);
         return LANG_LINK_ERR_NOMEM;
     }
-    for (size_t i = 0u; i < object_count; i++) {
-        elf_objects[i].data = objects[i].data;
-        elf_objects[i].size = objects[i].size;
-        elf_objects[i].name = objects[i].name;
+    for (size_t i = 0u; i < input_count; i++) {
+        elf_objects[i].data = inputs[i].data;
+        elf_objects[i].size = inputs[i].size;
+        elf_objects[i].name = inputs[i].name;
     }
 
     ElfExecLineEntry *elf_lines = NULL;
@@ -1553,6 +2315,7 @@ int lang_link_objects(const LangLinkInput *objects, size_t object_count,
                          "line table is too large");
             free(elf_objects);
             free(views);
+            lp_resolved_free(&resolved);
             return LANG_LINK_ERR_TOO_LARGE;
         }
         elf_lines = (ElfExecLineEntry *)calloc(opts->line_count,
@@ -1563,6 +2326,7 @@ int lang_link_objects(const LangLinkInput *objects, size_t object_count,
                          lang_link_error_message(LANG_LINK_ERR_NOMEM));
             free(elf_objects);
             free(views);
+            lp_resolved_free(&resolved);
             return LANG_LINK_ERR_NOMEM;
         }
         for (size_t i = 0u; i < opts->line_count; i++) {
@@ -1572,6 +2336,8 @@ int lang_link_objects(const LangLinkInput *objects, size_t object_count,
         }
     }
 
+    ElfLinkErrorInfo einfo;
+    memset(&einfo, 0, sizeof einfo);
     ElfLinkOptions eopts;
     memset(&eopts, 0, sizeof eopts);
     eopts.base_vaddr = opts->base_vaddr;
@@ -1595,17 +2361,19 @@ int lang_link_objects(const LangLinkInput *objects, size_t object_count,
     eopts.lines = elf_lines;
     eopts.line_count = opts->line_count;
     eopts.debug_file = opts->debug_file;
+    eopts.error_info = &einfo;
 
-    int erc = elf_link(elf_objects, object_count, &eopts, out_buf, out_len);
+    int erc = elf_link(elf_objects, input_count, &eopts, out_buf, out_len);
     rc = lp_map_elf_error(erc);
     if (rc != LANG_LINK_OK) {
         *out_buf = NULL;
         *out_len = 0u;
-        lp_diagnose_failure(rc, opts, objects, views, object_count);
+        lp_diagnose_failure(rc, opts, inputs, views, input_count, &einfo);
     }
     free(elf_lines);
     free(elf_objects);
     free(views);
+    lp_resolved_free(&resolved);
     return rc;
 }
 

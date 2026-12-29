@@ -64,6 +64,9 @@ R_X86_64_64 = 1
 R_X86_64_PC32 = 2
 R_X86_64_PLT32 = 4
 R_X86_64_GOTPCREL = 9
+R_X86_64_32 = 10
+R_X86_64_32S = 11
+R_X86_64_PC64 = 24
 R_X86_64_GOTPCRELX = 41
 R_X86_64_REX_GOTPCRELX = 42
 
@@ -478,6 +481,48 @@ def write_obj(tmp, name, data):
     return path
 
 
+def _ar_append(out, name_field, data):
+    if isinstance(name_field, str):
+        name_field = name_field.encode()
+    if len(name_field) > 16:
+        fail(f"ar name field too long: {name_field!r}")
+    hdr = (name_field.ljust(16, b" ") +
+           b"0".ljust(12, b" ") + b"0".ljust(6, b" ") +
+           b"0".ljust(6, b" ") + b"644".ljust(8, b" ") +
+           str(len(data)).encode().ljust(10, b" ") + b"`\n")
+    if len(hdr) != 60:
+        fail(f"bad ar header length {len(hdr)}")
+    out.extend(hdr)
+    out.extend(data)
+    if len(out) % 2:
+        out.extend(b"\n")
+
+
+def build_ar(members, thin=False, include_symtab=False, long_names=False,
+             bsd_names=False):
+    out = bytearray(b"!<thin>\n" if thin else b"!<arch>\n")
+    long_offsets = {}
+    long_data = bytearray()
+    need_long = long_names or any(len(name) > 15 for name, _ in members)
+    if need_long and not bsd_names:
+        for name, _ in members:
+            if name not in long_offsets:
+                long_offsets[name] = len(long_data)
+                long_data.extend(name.encode() + b"/\n")
+        _ar_append(out, b"//", bytes(long_data))
+    if include_symtab:
+        _ar_append(out, b"/", b"\0" * 8)
+    for name, data in members:
+        if bsd_names:
+            enc = name.encode()
+            _ar_append(out, f"#1/{len(enc)}", enc + data)
+        elif need_long and len(name) > 15:
+            _ar_append(out, f"/{long_offsets[name]}", data)
+        else:
+            _ar_append(out, name + "/", data)
+    return bytes(out)
+
+
 def parse_diag_output(text):
     import json
     diags = []
@@ -677,6 +722,156 @@ def main():
             fail("missing-input link modified existing output file")
         print("PASS: file API, modes, atomic replacement/preservation")
 
+        # ---------------- archive (.a) inputs -------------------------
+        chain_main = Obj()
+        chain_main.text = bytes([0x48, 0x83, 0xec, 0x08,
+                                 0xe8, 0, 0, 0, 0,
+                                 0x48, 0x83, 0xc4, 0x08,
+                                 0xc3])
+        chain_main.sym("main", "text", 0, len(chain_main.text), "global",
+                       "func")
+        chain_main.sym("helper", "undef", 0, 0, "global", "notype")
+        chain_main.reloc("text", 5, "helper", R_X86_64_PLT32, -4)
+        chain_main_o = write_obj(tmp, "chain_main.o", chain_main.build())
+        chain_h1 = Obj()
+        chain_h1.text = bytes([0xe8, 0, 0, 0, 0, 0xc3])
+        chain_h1.sym("helper", "text", 0, len(chain_h1.text), "global",
+                     "func")
+        chain_h1.sym("helper2", "undef", 0, 0, "global", "notype")
+        chain_h1.reloc("text", 1, "helper2", R_X86_64_PLT32, -4)
+        chain_h2 = Obj()
+        chain_h2.text = bytes([0xb8, 17, 0, 0, 0, 0xc3])
+        chain_h2.sym("helper2", "text", 0, len(chain_h2.text), "global",
+                     "func")
+        dup_help = Obj()
+        dup_help.text = bytes([0xb8, 99, 0, 0, 0, 0xc3])
+        dup_help.sym("helper", "text", 0, len(dup_help.text), "global",
+                     "func")
+        unused_mem = build_undef_object()
+        lib_chain = write_obj(
+            tmp, "libchain.a",
+            build_ar([("h1.o", chain_h1.build()),
+                      ("helper2.o", chain_h2.build()),
+                      ("dup.o", dup_help.build()),
+                      ("unused.o", unused_mem.build())],
+                     include_symtab=True))
+        arch_exe = tmp / "archive.bin"
+        run_cmd([harness, "link-exe", arch_exe, "0", "0", "auto", "-",
+                 chain_main_o, lib_chain])
+        check_exec(arch_exe.read_bytes())
+        run_binary(arch_exe, b"", 17)
+        arch_files = tmp / "archive_files.bin"
+        run_cmd([harness, "link-files-exe", arch_files, chain_main_o,
+                 lib_chain])
+        if arch_files.read_bytes() != arch_exe.read_bytes():
+            fail("archive file link differs from in-memory link")
+        run_binary(arch_files, b"", 17)
+        # Long names via // table and BSD #1/ extended names.
+        helper_obj_bytes = build_main_helper()[1].build()
+        long_a = write_obj(
+            tmp, "long.a",
+            build_ar([("very_long_helper_object_name.o",
+                       helper_obj_bytes)], long_names=True))
+        long_exe = tmp / "long.bin"
+        run_cmd([harness, "link-exe", long_exe, "0", "0", "auto", "-",
+                 main_o, long_a])
+        run_binary(long_exe, b"linked\n", 11)
+        bsd_a = write_obj(
+            tmp, "bsd.a",
+            build_ar([("helper.o", helper_obj_bytes)], bsd_names=True))
+        bsd_exe = tmp / "bsd.bin"
+        run_cmd([harness, "link-exe", bsd_exe, "0", "0", "auto", "-",
+                 main_o, bsd_a])
+        run_binary(bsd_exe, b"linked\n", 11)
+        # Malformed and thin archives produce structured diagnostics.
+        malformed_ar = write_obj(tmp, "malformed.a",
+                                 b"!<arch>\nshort")
+        rc, diags = run_diag(harness, ["exe", "0", "0", "auto", "-",
+                                       malformed_ar])
+        if rc != -4 or not any(
+                d["code"] == -4 and
+                "malformed ar archive" in d["message"] and
+                d["object"] == str(malformed_ar) for d in diags):
+            fail(f"malformed archive diagnostics wrong: {rc} {diags}")
+        good_ar = build_ar([("helper.o", helper_obj_bytes)])
+        bad_fmag = bytearray(good_ar)
+        bad_fmag[8 + 58] = ord("X")
+        bad_fmag_o = write_obj(tmp, "badfmag.a", bytes(bad_fmag))
+        rc, diags = run_diag(harness, ["exe", "0", "0", "auto", "-",
+                                       bad_fmag_o])
+        if rc != -4 or not any("bad member terminator" in d["message"]
+                               for d in diags):
+            fail(f"bad ar terminator diagnostics wrong: {rc} {diags}")
+        bad_size = bytearray(good_ar)
+        bad_size[8 + 48:8 + 58] = b"999999999 "
+        bad_size_o = write_obj(tmp, "badsize.a", bytes(bad_size))
+        rc, diags = run_diag(harness, ["exe", "0", "0", "auto", "-",
+                                       bad_size_o])
+        if rc != -4 or not any("extends past end of file" in d["message"]
+                               for d in diags):
+            fail(f"bad ar size diagnostics wrong: {rc} {diags}")
+        thin_ar = write_obj(tmp, "thin.a",
+                            build_ar([("helper.o", helper_obj_bytes)],
+                                     thin=True))
+        rc, diags = run_diag(harness, ["exe", "0", "0", "auto", "-",
+                                       thin_ar])
+        if rc != -5 or not any("thin ar archives are not supported" in
+                               d["message"] for d in diags):
+            fail(f"thin archive diagnostics wrong: {rc} {diags}")
+        empty_ar = write_obj(tmp, "empty.a", b"!<arch>\n")
+        rc, diags = run_diag(harness, ["exe", "0", "0", "auto", "-",
+                                       empty_ar])
+        if rc != -1 or not any("no input objects" in d["message"]
+                               for d in diags):
+            fail(f"empty archive diagnostics wrong: {rc} {diags}")
+        print("PASS: Unix archive inputs (on-demand, long/BSD names, "
+              "malformed/thin diagnostics)")
+
+        # ---------------- --gc-sections -------------------------------
+        dead_obj = Obj()
+        dead_obj.text = bytes([0xb8, 3, 0, 0, 0, 0xc3])
+        dead_obj.rodata = b"DEADSTR"
+        dead_obj.data = bytes([0xde, 0xad, 0xbe, 0xef])
+        dead_obj.sym("dead", "text", 0, len(dead_obj.text), "global",
+                     "func")
+        dead_obj.sym("dead_msg", "rodata", 0, len(dead_obj.rodata),
+                     "local", "object")
+        dead_obj.sym("dead_data", "data", 0, len(dead_obj.data),
+                     "local", "object")
+        dead_o = write_obj(tmp, "dead.o", dead_obj.build())
+        nogc_bin = tmp / "nogc.bin"
+        run_cmd([harness, "link-exe", nogc_bin, "3", "0", "auto", "-",
+                 main_o, helper_o, dead_o])
+        gc_bin = tmp / "gc.bin"
+        run_cmd([harness, "link-exe", gc_bin, "3", "2", "auto", "-",
+                 main_o, helper_o, dead_o])
+        ni = check_exec(nogc_bin.read_bytes())
+        gi = check_exec(gc_bin.read_bytes())
+        for sec in (".text", ".rodata", ".data"):
+            gsz = section_by_name(gi, sec)["size"]
+            nsz = section_by_name(ni, sec)["size"]
+            if nsz > 0 and gsz >= nsz:
+                fail(f"--gc-sections did not shrink {sec}: {gsz} >= {nsz}")
+        if "dead" in gi["syms"] or "dead_msg" in gi["syms"]:
+            fail("--gc-sections kept dead symbols in output symbol table")
+        if "dead" not in ni["syms"]:
+            fail("non-GC image lost dead symbol")
+        run_binary(gc_bin, b"linked\n", 11)
+        gc_bin2 = tmp / "gc2.bin"
+        run_cmd([harness, "link-exe", gc_bin2, "3", "2", "auto", "-",
+                 main_o, helper_o, dead_o])
+        if gc_bin2.read_bytes() != gc_bin.read_bytes():
+            fail("--gc-sections output is not deterministic")
+        # Reachable GOT/data references survive GC and execute.
+        got_gc = tmp / "got_gc.bin"
+        run_cmd([harness, "link-exe", got_gc, "3", "2", "auto", "-",
+                 write_obj(tmp, "gotgc.o",
+                           build_got_object(R_X86_64_GOTPCREL).build())])
+        check_exec(got_gc.read_bytes(), writable=True)
+        run_binary(got_gc, b"", 42)
+        print("PASS: --gc-sections section GC, symbol filtering, "
+              "determinism, GOT/data retention")
+
         # Diagnostics + exit codes.
         rc, diags = run_diag(harness, ["exe", "0", "0", "auto", "-",
                                        undef_o])
@@ -763,6 +958,40 @@ def main():
         if rc != -8 or not any("targets .bss" in d["message"]
                                for d in diags):
             fail(f".bss relocation diagnostics wrong: {rc} {diags}")
+
+        # Relocation overflow diagnostics include symbol/section/offset/type.
+        ov = Obj()
+        ov.text = bytes([0xb8, 0, 0, 0, 0, 0xc3])
+        ov.sym("main", "text", 0, len(ov.text), "global", "func")
+        ov.sym("far", "abs", 0x100000000, 0, "global", "object")
+        ov.reloc("text", 1, "far", R_X86_64_32, 0)
+        ov_o = write_obj(tmp, "overflow32.o", ov.build())
+        rc, diags = run_diag(harness, ["exe", "0", "0", "auto", "-",
+                                       ov_o])
+        if rc != -8:
+            fail(f"overflow link returned {rc}, expected -8")
+        if not any(d["code"] == -8 and d["code_name"] == "reloc" and
+                   d["object"] == str(ov_o) and
+                   "R_X86_64_32" in d["message"] and
+                   "type 10" in d["message"] and
+                   "section '.text'" in d["message"] and
+                   "offset 0x1" in d["message"] and
+                   "symbol 'far'" in d["message"] and
+                   "overflow" in d["message"] for d in diags):
+            fail(f"overflow diagnostics wrong: {diags}")
+        ovpc = Obj()
+        ovpc.text = bytes([0xe8, 0, 0, 0, 0, 0xc3])
+        ovpc.sym("main", "text", 0, len(ovpc.text), "global", "func")
+        ovpc.sym("far", "abs", 0x100000000, 0, "global", "object")
+        ovpc.reloc("text", 1, "far", R_X86_64_PC32, -4)
+        ovpc_o = write_obj(tmp, "overflowpc.o", ovpc.build())
+        rc, diags = run_diag(harness, ["exe", "0", "0", "auto", "-",
+                                       ovpc_o])
+        if rc != -8 or not any("R_X86_64_PC32" in d["message"] and
+                               "symbol 'far'" in d["message"] and
+                               "section '.text'" in d["message"] and
+                               "offset 0x1" in d["message"] for d in diags):
+            fail(f"PC32 overflow diagnostics wrong: {rc} {diags}")
 
         # Unsupported relocation type: executable rejects; relocatable keeps.
         badrel = Obj()

@@ -11,9 +11,11 @@ in `src/backend/elf_exec.{h,c}` with the pieces a CLI linker command needs:
   `rename`, and parent-directory `fsync`).
 
 It handles the checklist #12 foundation: ELF64 x86-64 ET_REL inputs
-(including objects emitted by `direct_x64_emit_object`), section merging,
-global/weak/common symbol resolution, supported RELA relocations, GOT slots
-for GOTPCREL-family relocations, optional PLT stubs, diagnostics, and atomic
+(including objects emitted by `direct_x64_emit_object`), Unix `ar` archives
+(`.a`) with on-demand member extraction, section merging, global/weak/common
+symbol resolution, supported RELA relocations, GOT slots for GOTPCREL-family
+relocations, optional PLT stubs, optional `--gc-sections` section garbage
+collection for executables, detailed relocation diagnostics, and atomic
 output.  The `lang link` CLI command calls `lang_link_files()` directly,
 including the atomic output and input/output overwrite check.
 
@@ -70,7 +72,8 @@ linker was not linked into the current binary (see Build integration).
 - `options`: `LANG_LINK_OPT_SECTION_TABLE`,
   `LANG_LINK_OPT_SYMBOL_TABLE`, `LANG_LINK_OPT_DEBUG_LINE`;
 - `link_flags`: `LANG_LINK_FLAG_FORCE_PLT` to route eligible PLT32 calls
-  through generated PLT stubs;
+  through generated PLT stubs, and `LANG_LINK_FLAG_GC_SECTIONS` for
+  executable section GC (`lang link --gc-sections`);
 - optional debug-line rows (`lines`, `line_count`, `debug_file`);
 - `file_mode` (0 picks the default mode above);
 - `on_diagnostic` / `diag_user_data`, or default stderr rendering.
@@ -115,6 +118,16 @@ target `.bss`.  Linker failures are enriched where possible:
 - unsupported relocation types in executable output (with section and
   offset).
 
+Relocation failures reported by the underlying linker include the
+relocation type (number and `R_X86_64_*` name), the referencing input
+section and offset, the referenced symbol, the addend and a short overflow
+or invalid-target reason, attributed to the input object (for archive
+members the label is `lib.a(member.o)`), for example:
+
+```
+relocation R_X86_64_32 (type 10) failed in section '.text' at offset 0x1 for symbol 'far' (addend 0): 32-bit unsigned absolute value overflow
+```
+
 Diagnostic detail is capped at 32 records per category with a final summary
 record, so large failures do not flood the terminal.
 
@@ -122,9 +135,33 @@ record, so large failures do not flood the terminal.
 
 The pipeline preserves the behavior of the built-in linker:
 
+- **Archives**: inputs whose first 8 bytes are `!<arch>\n` are parsed as
+  Unix `ar` archives (including GNU `//` long names, `/offset` references,
+  BSD `#1/<len>` extended names, and skipped symbol-table members `/` and
+  `/SYM64/`).  Ordinary ELF64 x86-64 ET_REL members are extracted on demand
+  in archive order: the initial unresolved symbol set comes from the regular
+  input objects (plus the entry symbol candidate for executables), and
+  members defining a currently undefined symbol are selected iteratively
+  until a fixed point, so unused members do not contribute definitions or
+  unresolved references.  Member diagnostics use `archive.a(member.o)`
+  labels.  Thin archives (`!<thin>\n`) are rejected as unsupported; malformed
+  headers/terminators/sizes/long-name tables are reported as malformed
+  archives (`LANG_LINK_ERR_BAD_ELF`).  The lower-level `elf_link()` API
+  performs the same archive detection/on-demand expansion for direct
+  in-memory callers.
 - **Sections**: `.text`, `.rodata`, `.data`, `.bss` plus `.text.*`,
   `.rodata.*`, `.data.*`, `.bss.*` subsections are merged in input order with
   alignment.  Non-allocated or unknown sections are ignored.
+- **Section GC** (`--gc-sections` / `LANG_LINK_FLAG_GC_SECTIONS`): for
+  executable output, allocated `.text`/`.rodata`/`.data` input sections are
+  marked reachable from the entry symbol (including generated startup calling
+  `main`) through relocation symbol targets, then compacted in deterministic
+  input order.  Relocations in dead sections are dropped and dead local/global
+  symbols are omitted from the output symbol table.  GC operates at input
+  section granularity, so functions must live in separate `.text.*` sections
+  to be collected individually.  `.bss` sections are always retained so
+  common/local-common allocation stays stable.  Relocatable output currently
+  ignores the GC flag (all sections are preserved).
 - **Symbols**: local symbols are object-private; global/weak/common symbols
   are resolved across inputs.  Strong definitions beat weak definitions,
   commons are allocated in `.bss`, weak undefined references resolve to zero,
@@ -209,7 +246,13 @@ with the project's strict warnings-as-errors flags plus
 - file API output modes and atomic replacement/preservation on failures;
 - structured diagnostics for undefined symbols, duplicates, missing entry
   points, malformed ELF headers, wrong type/machine, `.bss` relocation
-  targets, unsupported relocation types, and missing input files;
+  targets, unsupported relocation types, relocation overflows (including
+  type/section/offset/symbol), and missing input files;
+- Unix archive inputs: on-demand iterative member extraction, unused-member
+  and duplicate-member suppression, GNU long-name and BSD extended-name
+  parsing, malformed/thin archive diagnostics;
+- `--gc-sections` section GC: dead text/rodata/data removal, symbol table
+  filtering, deterministic output, and GOT/data retention for reachable code;
 - emitting a `.lore` object with the existing direct backend harness, then
   linking it (directly, through files, and through a relocatable round-trip)
   and executing it.
@@ -224,9 +267,17 @@ python3 tests/build/test_link_pipeline.py
 
 - **Static freestanding only**: no dynamic linking, `ET_DYN`/PIE, shared
   objects, `PT_INTERP`, CRT startup files, libc, or runtime library search.
-- **No archives/linker scripts**: inputs are individual ET_REL files/objects;
-  `.a` members, `--start-group` semantics, `--gc-sections`, and ICF are not
-  implemented.
+- **Archive/linker-script limits**: `ar` archives are supported for ordinary
+  ELF64 ET_REL members, but thin archives, 32-bit/big-endian members,
+  non-ELF members, linker scripts and `--start-group` semantics are not.
+  Archive symbol tables are not required (members are scanned).
+- **GC/ICF limits**: `--gc-sections` is section-granular (functions in one
+  shared `.text` section stay together), retains `.bss`, and only affects
+  executable output.  ICF/identical code folding is not implemented; the
+  existing `src/backend/size_pass.{h,c}` model (function/constant items with
+  ABS64/ABS32/PC32 relocations) is not wired into this linker because the
+  ELF reloc set (`PLT32`, `GOTPCREL*`, section symbols, arbitrary merged
+  sections, relocatable output) does not map losslessly onto it.
 - **x86-64 little-endian ET_REL only**: ARM64 objects, 32-bit objects,
   big-endian files, and non-ET_REL inputs are rejected.
 - **RELA only**: `SHT_REL` relocation sections targeting allocated sections are
@@ -244,6 +295,6 @@ python3 tests/build/test_link_pipeline.py
   the built-in emitter, no symbol versioning, no debug info beyond optional
   `.debug_line`, and no relocation/addend diagnostics beyond the reported
   section/offset/type and width overflow errors.
-- **Error detail**: relocation overflow errors currently report the generic
-  relocation diagnostic (the underlying linker does not retain the exact
-  faulting relocation site).
+- **Error detail**: relocation overflow diagnostics report the first failing
+  relocation site (type/name, input section, section offset, symbol, addend
+  and reason) via `ElfLinkErrorInfo`; subsequent sites are not enumerated.

@@ -1403,6 +1403,34 @@ void elf_exec_free(uint8_t *buf)
     free(buf);
 }
 
+const char *elf_reloc_type_name(uint32_t type)
+{
+    switch (type) {
+    case R_X86_64_NONE:
+        return "R_X86_64_NONE";
+    case R_X86_64_64:
+        return "R_X86_64_64";
+    case R_X86_64_PC32:
+        return "R_X86_64_PC32";
+    case R_X86_64_PLT32:
+        return "R_X86_64_PLT32";
+    case R_X86_64_GOTPCREL:
+        return "R_X86_64_GOTPCREL";
+    case R_X86_64_32:
+        return "R_X86_64_32";
+    case R_X86_64_32S:
+        return "R_X86_64_32S";
+    case R_X86_64_PC64:
+        return "R_X86_64_PC64";
+    case R_X86_64_GOTPCRELX:
+        return "R_X86_64_GOTPCRELX";
+    case R_X86_64_REX_GOTPCRELX:
+        return "R_X86_64_REX_GOTPCRELX";
+    default:
+        return "R_X86_64_UNKNOWN";
+    }
+}
+
 /* Linker implementation follows. */
 
 /* --------------------------------------------------------------------- */
@@ -1412,6 +1440,7 @@ void elf_exec_free(uint8_t *buf)
 typedef struct {
     int group; /* >=0 merged group, -1 ignored */
     uint64_t out_off;
+    uint64_t orig_off; /* pre-GC merged offset */
     uint64_t size;
     uint64_t align;
     uint32_t sh_type;
@@ -1422,6 +1451,7 @@ typedef struct {
     uint64_t file_off;
     const uint8_t *data;
     const char *name;
+    uint8_t alive; /* GC liveness; 1 when GC is disabled */
 } LinkSection;
 
 typedef struct {
@@ -1438,6 +1468,8 @@ typedef struct {
     uint64_t value; /* mapped group offset, absolute value, or 0 */
     uint64_t size;
     uint64_t common_align;
+    uint32_t section_index; /* input section index or UINT32_MAX */
+    uint8_t alive;          /* GC liveness; 1 when GC is disabled */
 } LinkSym;
 
 typedef struct {
@@ -1470,6 +1502,9 @@ typedef struct {
     uint64_t common_align;
     uint8_t def_bind;
     uint32_t out_index;
+    size_t def_obj;        /* object index of group definition */
+    uint32_t def_section;  /* input section index of group definition */
+    uint8_t alive;         /* GC liveness */
 } GlobalSym;
 
 typedef struct {
@@ -1480,8 +1515,10 @@ typedef struct {
 
 typedef struct {
     int group;
-    uint64_t offset;
-    size_t obj_index;
+    uint64_t offset;       /* merged offset of relocation site */
+    uint64_t input_offset; /* offset within source input section */
+    size_t obj_index;      /* object owning the relocation site */
+    uint32_t src_section;  /* source input section index */
     uint32_t sym_index;
     uint32_t type;
     int64_t addend;
@@ -1631,6 +1668,9 @@ static int global_get_or_add(LinkCtx *ctx, const char *name, uint8_t bind,
     g->bind = bind == STB_WEAK ? STB_WEAK : STB_GLOBAL;
     g->type = type;
     g->other = other;
+    g->def_obj = SIZE_MAX;
+    g->def_section = UINT32_MAX;
+    g->alive = 1u;
     *out_idx = ctx->globals.count;
     ctx->globals.count++;
     return ELF_EXEC_OK;
@@ -1638,7 +1678,8 @@ static int global_get_or_add(LinkCtx *ctx, const char *name, uint8_t bind,
 
 static int update_global_definition(GlobalSym *g, int kind, int group,
                                     uint64_t value, uint64_t size,
-                                    uint8_t bind, uint8_t type)
+                                    uint8_t bind, uint8_t type,
+                                    size_t def_obj, uint32_t def_section)
 {
     int new_strong = bind != STB_WEAK;
     if (type != STT_NOTYPE && g->type == STT_NOTYPE) {
@@ -1652,6 +1693,9 @@ static int update_global_definition(GlobalSym *g, int kind, int group,
         g->value = value;
         g->size = size;
         g->def_bind = new_strong ? STB_GLOBAL : STB_WEAK;
+        g->def_obj = def_obj;
+        g->def_section = def_section;
+        g->alive = 1u;
         return ELF_EXEC_OK;
     }
     if (g->is_common) {
@@ -1663,6 +1707,9 @@ static int update_global_definition(GlobalSym *g, int kind, int group,
         g->value = value;
         g->size = size;
         g->def_bind = new_strong ? STB_GLOBAL : STB_WEAK;
+        g->def_obj = def_obj;
+        g->def_section = def_section;
+        g->alive = 1u;
         return ELF_EXEC_OK;
     }
     int old_strong = g->def_bind != STB_WEAK;
@@ -1675,12 +1722,16 @@ static int update_global_definition(GlobalSym *g, int kind, int group,
         g->value = value;
         g->size = size;
         g->def_bind = STB_GLOBAL;
+        g->def_obj = def_obj;
+        g->def_section = def_section;
+        g->alive = 1u;
     }
     return ELF_EXEC_OK;
 }
 
 static int parse_object(LinkCtx *ctx, const ElfLinkObject *in, LinkObj *obj)
 {
+    size_t obj_index = (size_t)(obj - ctx->objs);
     memset(obj, 0, sizeof *obj);
     if (in == NULL || in->data == NULL || in->size < ELF_HDR_SIZE) {
         return ELF_EXEC_ERR_BAD_ELF;
@@ -1819,6 +1870,8 @@ static int parse_object(LinkCtx *ctx, const ElfLinkObject *in, LinkObj *obj)
         }
         ls->group = group;
         ls->out_off = off;
+        ls->orig_off = off;
+        ls->alive = 1u;
         ctx->group_size[group] = off + ls->size;
         if (ls->align > ctx->group_align[group]) {
             ctx->group_align[group] = ls->align;
@@ -1884,6 +1937,8 @@ static int parse_object(LinkCtx *ctx, const ElfLinkObject *in, LinkObj *obj)
         }
         LinkSym *s = &obj->syms[i];
         memset(s, 0, sizeof *s);
+        s->section_index = UINT32_MAX;
+        s->alive = 1u;
         s->name = name;
         s->bind = (uint8_t)(info >> 4);
         s->type = (uint8_t)(info & 0x0fu);
@@ -1908,6 +1963,7 @@ static int parse_object(LinkCtx *ctx, const ElfLinkObject *in, LinkObj *obj)
                 }
                 s->group = target->group;
                 s->value = target->out_off + value;
+                s->section_index = shndx;
             } else {
                 s->group = -2;
             }
@@ -1984,7 +2040,8 @@ static int parse_object(LinkCtx *ctx, const ElfLinkObject *in, LinkObj *obj)
             int kind = s->is_abs ? 2 : 1;
             int group = s->is_abs ? -1 : s->group;
             rc = update_global_definition(g, kind, group, s->value, s->size,
-                                          s->bind, s->type);
+                                          s->bind, s->type, obj_index,
+                                          s->section_index);
             if (rc != ELF_EXEC_OK) {
                 return rc;
             }
@@ -2022,6 +2079,9 @@ static int allocate_commons(LinkCtx *ctx)
         g->group = GRP_BSS;
         g->value = off;
         g->def_bind = STB_GLOBAL;
+        g->def_obj = SIZE_MAX;
+        g->def_section = UINT32_MAX;
+        g->alive = 1u;
         ctx->group_size[GRP_BSS] = off + g->size;
         if (align > ctx->group_align[GRP_BSS]) {
             ctx->group_align[GRP_BSS] = align;
@@ -2049,7 +2109,79 @@ static uint64_t reloc_width(uint32_t type)
     }
 }
 
-static int parse_relocations(LinkCtx *ctx)
+static void record_link_error_site(const LinkCtx *ctx,
+                                   const ElfLinkOptions *opts, int code,
+                                   size_t obj_index,
+                                   const char *section_name,
+                                   uint64_t section_offset,
+                                   uint32_t reloc_type,
+                                   const char *symbol_name, int64_t addend,
+                                   const char *detail)
+{
+    if (ctx == NULL || opts == NULL || opts->error_info == NULL) {
+        return;
+    }
+    ElfLinkErrorInfo *info = opts->error_info;
+    memset(info, 0, sizeof *info);
+    info->code = code;
+    info->object_index = obj_index;
+    if (obj_index < ctx->obj_count) {
+        info->object_name = ctx->objs[obj_index].name;
+    }
+    info->section_name = section_name;
+    info->section_offset = section_offset;
+    info->reloc_type = reloc_type;
+    info->symbol_name = symbol_name;
+    info->addend = addend;
+    info->detail = detail;
+}
+
+static const char *reloc_symbol_name(const LinkCtx *ctx,
+                                     const LinkReloc *rel)
+{
+    if (ctx == NULL || rel == NULL || rel->obj_index >= ctx->obj_count) {
+        return NULL;
+    }
+    const LinkObj *obj = &ctx->objs[rel->obj_index];
+    if ((size_t)rel->sym_index >= obj->sym_count) {
+        return NULL;
+    }
+    const LinkSym *s = &obj->syms[rel->sym_index];
+    if (s->name != NULL && s->name[0] != '\0') {
+        return s->name;
+    }
+    if (s->global_index >= 0 &&
+        (size_t)s->global_index < ctx->globals.count) {
+        const char *gname = ctx->globals.items[s->global_index].name;
+        if (gname != NULL && gname[0] != '\0') {
+            return gname;
+        }
+    }
+    if (s->type == STT_SECTION &&
+        (size_t)s->section_index < obj->section_count) {
+        return obj->sections[s->section_index].name;
+    }
+    return NULL;
+}
+
+static void record_reloc_error(const LinkCtx *ctx,
+                               const ElfLinkOptions *opts, int code,
+                               const LinkReloc *rel, const char *detail)
+{
+    if (ctx == NULL || rel == NULL || rel->obj_index >= ctx->obj_count) {
+        return;
+    }
+    const LinkObj *obj = &ctx->objs[rel->obj_index];
+    const char *section_name = NULL;
+    if ((size_t)rel->src_section < obj->section_count) {
+        section_name = obj->sections[rel->src_section].name;
+    }
+    record_link_error_site(ctx, opts, code, rel->obj_index, section_name,
+                           rel->input_offset, rel->type,
+                           reloc_symbol_name(ctx, rel), rel->addend, detail);
+}
+
+static int parse_relocations(LinkCtx *ctx, const ElfLinkOptions *opts)
 {
     for (size_t oi = 0; oi < ctx->obj_count; oi++) {
         LinkObj *obj = &ctx->objs[oi];
@@ -2073,6 +2205,9 @@ static int parse_relocations(LinkCtx *ctx)
                 continue;
             }
             if (target->group == GRP_BSS) {
+                record_link_error_site(
+                    ctx, opts, ELF_EXEC_ERR_RELOC, oi, target->name, 0u, 0u,
+                    NULL, 0, ".bss has no file backing");
                 return ELF_EXEC_ERR_RELOC;
             }
             if (!obj->has_symtab) {
@@ -2111,9 +2246,12 @@ static int parse_relocations(LinkCtx *ctx)
                     return ELF_EXEC_ERR_BAD_ELF;
                 }
                 LinkReloc r;
+                memset(&r, 0, sizeof r);
                 r.group = target->group;
                 r.offset = off;
+                r.input_offset = r_offset;
                 r.obj_index = oi;
+                r.src_section = ls->sh_info;
                 r.sym_index = sym_idx;
                 r.type = type;
                 r.addend = r_addend;
@@ -2125,6 +2263,602 @@ static int parse_relocations(LinkCtx *ctx)
         }
     }
     return ELF_EXEC_OK;
+}
+
+/* --------------------------------------------------------------------- */
+/* Unix ar archive input expansion (direct elf_link() support)           */
+/* --------------------------------------------------------------------- */
+
+typedef struct {
+    const char **items;
+    size_t count;
+    size_t cap;
+} ElfNameVec;
+
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+    ElfNameVec defs;
+    ElfNameVec undefs;
+    int selected;
+} ElfArMember;
+
+typedef struct {
+    ElfArMember *members;
+    size_t count;
+} ElfAr;
+
+typedef struct {
+    ElfLinkObject *owned;
+    size_t count;
+} ElfArchiveExpansion;
+
+static void elf_namevec_free(ElfNameVec *v)
+{
+    free(v->items);
+    v->items = NULL;
+    v->count = 0u;
+    v->cap = 0u;
+}
+
+static int elf_namevec_push(ElfNameVec *v, const char *name)
+{
+    if (v->count == v->cap) {
+        size_t ncap = v->cap == 0u ? 16u : v->cap * 2u;
+        if (ncap < v->cap || ncap > SIZE_MAX / sizeof *v->items) {
+            return ELF_EXEC_ERR_NOMEM;
+        }
+        const char **p =
+            (const char **)realloc(v->items, ncap * sizeof *v->items);
+        if (p == NULL) {
+            return ELF_EXEC_ERR_NOMEM;
+        }
+        v->items = p;
+        v->cap = ncap;
+    }
+    v->items[v->count++] = name;
+    return ELF_EXEC_OK;
+}
+
+static int elf_namevec_contains(const ElfNameVec *v, const char *name)
+{
+    for (size_t i = 0; i < v->count; i++) {
+        if (strcmp(v->items[i], name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int elf_namevec_add_unique(ElfNameVec *v, const char *name)
+{
+    if (elf_namevec_contains(v, name)) {
+        return ELF_EXEC_OK;
+    }
+    return elf_namevec_push(v, name);
+}
+
+static int elf_section_group_of(const char *name, uint32_t type)
+{
+    if ((type == SHT_NOBITS || type == SHT_PROGBITS) &&
+        section_name_matches(name, ".bss")) {
+        return GRP_BSS;
+    }
+    if (type == SHT_PROGBITS) {
+        if (section_name_matches(name, ".text")) {
+            return GRP_TEXT;
+        }
+        if (section_name_matches(name, ".rodata")) {
+            return GRP_RODATA;
+        }
+        if (section_name_matches(name, ".data")) {
+            return GRP_DATA;
+        }
+    }
+    return -1;
+}
+
+static int elf_ar_decimal(const uint8_t *p, size_t n, uint64_t *out)
+{
+    size_t i = 0u;
+    while (i < n && p[i] == ' ') {
+        i++;
+    }
+    if (i == n || p[i] < '0' || p[i] > '9') {
+        return 0;
+    }
+    uint64_t v = 0u;
+    while (i < n && p[i] >= '0' && p[i] <= '9') {
+        uint64_t d = (uint64_t)(p[i] - '0');
+        if (v > (UINT64_MAX - d) / 10u) {
+            return 0;
+        }
+        v = v * 10u + d;
+        i++;
+    }
+    while (i < n && p[i] == ' ') {
+        i++;
+    }
+    return i == n ? (*out = v, 1) : 0;
+}
+
+static int elf_scan_symbol_names(const uint8_t *data, size_t size,
+                                 ElfNameVec *defs, ElfNameVec *undefs)
+{
+    if (data == NULL || size < ELF_HDR_SIZE ||
+        memcmp(data, "\x7f" "ELF", 4) != 0 || data[4] != 2u ||
+        data[5] != 1u || data[6] != 1u) {
+        return ELF_EXEC_OK;
+    }
+    if (rd_u16(data + 16u) != (uint16_t)ET_REL ||
+        rd_u16(data + 18u) != (uint16_t)EM_X86_64 ||
+        rd_u32(data + 20u) != 1u ||
+        rd_u16(data + 52u) != (uint16_t)ELF_HDR_SIZE) {
+        return ELF_EXEC_OK;
+    }
+    uint64_t shoff = rd_u64(data + 40u);
+    uint32_t shentsize = rd_u16(data + 58u);
+    uint32_t shnum = rd_u16(data + 60u);
+    uint32_t shstrndx = rd_u16(data + 62u);
+    if (shoff == 0u || shentsize != (uint32_t)ELF_SHDR_SIZE ||
+        shoff > (uint64_t)size ||
+        (uint64_t)ELF_SHDR_SIZE > (uint64_t)size - shoff) {
+        return ELF_EXEC_OK;
+    }
+    Shdr sh0;
+    if (read_shdr(data, size, shoff, &sh0) != ELF_EXEC_OK) {
+        return ELF_EXEC_OK;
+    }
+    if (shnum == 0u) {
+        if (sh0.size == 0u || sh0.size > (uint64_t)UINT32_MAX) {
+            return ELF_EXEC_OK;
+        }
+        shnum = (uint32_t)sh0.size;
+    }
+    if (shstrndx == (uint32_t)SHN_XINDEX) {
+        shstrndx = sh0.link;
+    }
+    if (shnum == 0u ||
+        (uint64_t)shnum > (uint64_t)size / (uint64_t)ELF_SHDR_SIZE ||
+        (uint64_t)shnum * (uint64_t)ELF_SHDR_SIZE >
+            (uint64_t)size - shoff ||
+        shstrndx >= shnum) {
+        return ELF_EXEC_OK;
+    }
+    Shdr shstr_sh;
+    if (read_shdr(data, size,
+                  shoff + (uint64_t)shstrndx * (uint64_t)ELF_SHDR_SIZE,
+                  &shstr_sh) != ELF_EXEC_OK ||
+        shstr_sh.offset > (uint64_t)size ||
+        shstr_sh.size > (uint64_t)size - shstr_sh.offset) {
+        return ELF_EXEC_OK;
+    }
+    const uint8_t *shstr = data + (size_t)shstr_sh.offset;
+    size_t shstr_len = (size_t)shstr_sh.size;
+    uint32_t symtab_sec = UINT32_MAX;
+    Shdr symtab_sh;
+    memset(&symtab_sh, 0, sizeof symtab_sh);
+    for (uint32_t i = 1u; i < shnum; i++) {
+        Shdr sh;
+        if (read_shdr(data, size,
+                      shoff + (uint64_t)i * (uint64_t)ELF_SHDR_SIZE,
+                      &sh) != ELF_EXEC_OK) {
+            return ELF_EXEC_OK;
+        }
+        if (sh.type == SHT_SYMTAB) {
+            if (symtab_sec != UINT32_MAX) {
+                return ELF_EXEC_OK;
+            }
+            symtab_sec = i;
+            symtab_sh = sh;
+        }
+    }
+    if (symtab_sec == UINT32_MAX || symtab_sh.link == 0u ||
+        symtab_sh.link >= shnum ||
+        symtab_sh.entsize != (uint64_t)ELF_SYM_SIZE ||
+        symtab_sh.offset > (uint64_t)size ||
+        symtab_sh.size > (uint64_t)size - symtab_sh.offset ||
+        symtab_sh.size % ELF_SYM_SIZE != 0u) {
+        return ELF_EXEC_OK;
+    }
+    Shdr str_sh;
+    if (read_shdr(data, size,
+                  shoff + (uint64_t)symtab_sh.link *
+                              (uint64_t)ELF_SHDR_SIZE,
+                  &str_sh) != ELF_EXEC_OK ||
+        str_sh.offset > (uint64_t)size ||
+        str_sh.size > (uint64_t)size - str_sh.offset) {
+        return ELF_EXEC_OK;
+    }
+    const uint8_t *str = data + (size_t)str_sh.offset;
+    size_t str_len = (size_t)str_sh.size;
+    size_t sym_count = (size_t)(symtab_sh.size / ELF_SYM_SIZE);
+    for (size_t i = 0; i < sym_count; i++) {
+        const uint8_t *p = data + (size_t)symtab_sh.offset +
+                           i * (size_t)ELF_SYM_SIZE;
+        uint32_t name_off = rd_u32(p);
+        uint8_t info = p[4];
+        uint16_t shndx = rd_u16(p + 6u);
+        uint8_t bind = (uint8_t)(info >> 4);
+        if (bind == STB_LOCAL) {
+            continue;
+        }
+        if (bind != STB_GLOBAL && bind != STB_WEAK &&
+            bind != STB_GNU_UNIQUE) {
+            continue;
+        }
+        const char *name = "";
+        if (name_off != 0u &&
+            get_cstr(str, str_len, name_off, &name) != ELF_EXEC_OK) {
+            continue;
+        }
+        if (name[0] == '\0') {
+            continue;
+        }
+        if (shndx == (uint16_t)SHN_UNDEF) {
+            if (bind == STB_GLOBAL || bind == STB_GNU_UNIQUE) {
+                int rc = elf_namevec_push(undefs, name);
+                if (rc != ELF_EXEC_OK) {
+                    return rc;
+                }
+            }
+            continue;
+        }
+        int is_def = 0;
+        if (shndx == (uint16_t)SHN_ABS || shndx == (uint16_t)SHN_COMMON) {
+            is_def = 1;
+        } else if (shndx < shnum) {
+            Shdr tsh;
+            const char *tname = "";
+            if (read_shdr(data, size,
+                          shoff + (uint64_t)shndx *
+                                      (uint64_t)ELF_SHDR_SIZE,
+                          &tsh) == ELF_EXEC_OK &&
+                get_cstr(shstr, shstr_len, tsh.name, &tname) ==
+                    ELF_EXEC_OK &&
+                elf_section_group_of(tname, tsh.type) >= 0) {
+                is_def = 1;
+            }
+        }
+        if (is_def) {
+            int rc = elf_namevec_push(defs, name);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
+        }
+    }
+    return ELF_EXEC_OK;
+}
+
+static void elf_ar_free(ElfAr *ar)
+{
+    if (ar == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < ar->count; i++) {
+        elf_namevec_free(&ar->members[i].defs);
+        elf_namevec_free(&ar->members[i].undefs);
+    }
+    free(ar->members);
+    ar->members = NULL;
+    ar->count = 0u;
+}
+
+static int elf_ar_parse(const uint8_t *data, size_t size, ElfAr *out)
+{
+    memset(out, 0, sizeof *out);
+    uint64_t off = 8u;
+    const uint8_t *long_data = NULL;
+    size_t long_len = 0u;
+    int have_long = 0;
+    while (off < (uint64_t)size) {
+        if ((uint64_t)size - off < 60u) {
+            goto fail;
+        }
+        const uint8_t *hdr = data + (size_t)off;
+        uint64_t msize = 0u;
+        if (!elf_ar_decimal(hdr + 48u, 10u, &msize) ||
+            hdr[58] != '`' || hdr[59] != '\n' ||
+            msize > (uint64_t)size - off - 60u) {
+            goto fail;
+        }
+        const uint8_t *payload = data + (size_t)(off + 60u);
+        size_t payload_len = (size_t)msize;
+        size_t field_len = 16u;
+        while (field_len > 0u && hdr[field_len - 1u] == ' ') {
+            field_len--;
+        }
+        char namebuf[17];
+        memcpy(namebuf, hdr, field_len);
+        namebuf[field_len] = '\0';
+        const uint8_t *member_name = (const uint8_t *)namebuf;
+        size_t member_name_len = field_len;
+        int skip = 0;
+        if (field_len == 1u && namebuf[0] == '/') {
+            skip = 1;
+        } else if (field_len == 2u && namebuf[0] == '/' &&
+                   namebuf[1] == '/') {
+            long_data = payload;
+            long_len = payload_len;
+            have_long = 1;
+            skip = 1;
+        } else if (field_len >= 7u &&
+                   memcmp(namebuf, "/SYM64/", 7u) == 0) {
+            skip = 1;
+        } else if (field_len >= 3u && namebuf[0] == '#' &&
+                   namebuf[1] == '1' && namebuf[2] == '/') {
+            uint64_t ext_len = 0u;
+            if (!elf_ar_decimal((const uint8_t *)namebuf + 3u,
+                                field_len - 3u, &ext_len) ||
+                ext_len > (uint64_t)payload_len) {
+                goto fail;
+            }
+            member_name = payload;
+            member_name_len = (size_t)ext_len;
+            while (member_name_len > 0u &&
+                   member_name[member_name_len - 1u] == '\0') {
+                member_name_len--;
+            }
+            payload += (size_t)ext_len;
+            payload_len -= (size_t)ext_len;
+        } else if (field_len > 1u && namebuf[0] == '/') {
+            uint64_t long_off = 0u;
+            if (!elf_ar_decimal((const uint8_t *)namebuf + 1u,
+                                field_len - 1u, &long_off) ||
+                !have_long || long_off >= (uint64_t)long_len) {
+                goto fail;
+            }
+            const uint8_t *start = long_data + (size_t)long_off;
+            size_t avail = long_len - (size_t)long_off;
+            size_t nlen = 0u;
+            while (nlen < avail && start[nlen] != '/' &&
+                   start[nlen] != '\n' && start[nlen] != '\0') {
+                nlen++;
+            }
+            member_name = start;
+            member_name_len = nlen;
+        } else if (member_name_len > 0u &&
+                   member_name[member_name_len - 1u] == '/') {
+            member_name_len--;
+        }
+        if (!skip) {
+            if (member_name_len == 0u) {
+                goto fail;
+            }
+            ElfArMember *nm = (ElfArMember *)realloc(
+                out->members, (out->count + 1u) * sizeof *out->members);
+            if (nm == NULL) {
+                goto fail_nomem;
+            }
+            out->members = nm;
+            ElfArMember *m = &out->members[out->count];
+            memset(m, 0, sizeof *m);
+            m->data = payload;
+            m->size = payload_len;
+            int rc = elf_scan_symbol_names(m->data, m->size, &m->defs,
+                                           &m->undefs);
+            if (rc != ELF_EXEC_OK) {
+                out->count++;
+                elf_ar_free(out);
+                return rc;
+            }
+            out->count++;
+        }
+        off += 60u + msize;
+        if ((off & 1u) != 0u && off < (uint64_t)size) {
+            off++;
+        }
+    }
+    return ELF_EXEC_OK;
+
+fail_nomem:
+    elf_ar_free(out);
+    return ELF_EXEC_ERR_NOMEM;
+fail:
+    elf_ar_free(out);
+    return ELF_EXEC_ERR_BAD_ELF;
+}
+
+static int elf_expand_archives(const ElfLinkObject *objects,
+                               size_t object_count,
+                               const ElfLinkOptions *opts,
+                               ElfArchiveExpansion *out)
+{
+    memset(out, 0, sizeof *out);
+    size_t archive_count = 0u;
+    for (size_t i = 0; i < object_count; i++) {
+        if (objects[i].data == NULL || objects[i].size < 8u) {
+            continue;
+        }
+        if (memcmp(objects[i].data, "!<thin>\n", 8u) == 0) {
+            if (opts->error_info != NULL) {
+                opts->error_info->code = ELF_EXEC_ERR_UNSUPPORTED;
+                opts->error_info->object_index = i;
+                opts->error_info->object_name = objects[i].name;
+                opts->error_info->detail = "thin ar archives are not supported";
+            }
+            return ELF_EXEC_ERR_UNSUPPORTED;
+        }
+        if (memcmp(objects[i].data, "!<arch>\n", 8u) == 0) {
+            archive_count++;
+        }
+    }
+    if (archive_count == 0u) {
+        return ELF_EXEC_OK;
+    }
+    size_t *slot_by_input = (size_t *)malloc(object_count * sizeof *slot_by_input);
+    ElfAr *archives = (ElfAr *)calloc(archive_count, sizeof *archives);
+    if (slot_by_input == NULL || archives == NULL) {
+        free(slot_by_input);
+        free(archives);
+        return ELF_EXEC_ERR_NOMEM;
+    }
+    for (size_t i = 0; i < object_count; i++) {
+        slot_by_input[i] = SIZE_MAX;
+    }
+    size_t aslot = 0u;
+    int rc = ELF_EXEC_OK;
+    for (size_t i = 0; i < object_count; i++) {
+        if (objects[i].data == NULL || objects[i].size < 8u ||
+            memcmp(objects[i].data, "!<arch>\n", 8u) != 0) {
+            continue;
+        }
+        slot_by_input[i] = aslot;
+        rc = elf_ar_parse(objects[i].data, objects[i].size,
+                          &archives[aslot]);
+        if (rc != ELF_EXEC_OK) {
+            if (opts->error_info != NULL) {
+                opts->error_info->code = rc;
+                opts->error_info->object_index = i;
+                opts->error_info->object_name = objects[i].name;
+                opts->error_info->detail = rc == ELF_EXEC_ERR_NOMEM
+                                               ? "out of memory"
+                                               : "malformed ar archive";
+            }
+            goto fail;
+        }
+        aslot++;
+    }
+    ElfNameVec defined;
+    ElfNameVec unresolved;
+    memset(&defined, 0, sizeof defined);
+    memset(&unresolved, 0, sizeof unresolved);
+    for (size_t i = 0; i < object_count && rc == ELF_EXEC_OK; i++) {
+        if (slot_by_input[i] != SIZE_MAX) {
+            continue;
+        }
+        ElfNameVec defs;
+        ElfNameVec undefs;
+        memset(&defs, 0, sizeof defs);
+        memset(&undefs, 0, sizeof undefs);
+        rc = elf_scan_symbol_names(objects[i].data, objects[i].size, &defs,
+                                   &undefs);
+        for (size_t k = 0; k < defs.count && rc == ELF_EXEC_OK; k++) {
+            rc = elf_namevec_add_unique(&defined, defs.items[k]);
+        }
+        for (size_t k = 0; k < undefs.count && rc == ELF_EXEC_OK; k++) {
+            rc = elf_namevec_add_unique(&unresolved, undefs.items[k]);
+        }
+        elf_namevec_free(&defs);
+        elf_namevec_free(&undefs);
+    }
+    if (rc == ELF_EXEC_OK &&
+        opts->output_kind == ELF_LINK_OUTPUT_EXECUTABLE) {
+        const char *roots[2];
+        size_t nroots = 0u;
+        if (opts->entry_mode == ELF_LINK_ENTRY_SYMBOL) {
+            roots[nroots++] = opts->entry_symbol != NULL
+                                  ? opts->entry_symbol
+                                  : "_start";
+        } else if (opts->entry_mode == ELF_LINK_ENTRY_STARTUP_MAIN) {
+            roots[nroots++] = opts->entry_symbol != NULL ? opts->entry_symbol
+                                                         : "main";
+        } else {
+            roots[nroots++] = "_start";
+            roots[nroots++] = "main";
+        }
+        for (size_t k = 0; k < nroots && rc == ELF_EXEC_OK; k++) {
+            rc = elf_namevec_add_unique(&unresolved, roots[k]);
+        }
+    }
+    int changed = 1;
+    while (changed && rc == ELF_EXEC_OK) {
+        changed = 0;
+        for (size_t a = 0; a < archive_count && rc == ELF_EXEC_OK; a++) {
+            for (size_t m = 0; m < archives[a].count; m++) {
+                ElfArMember *mem = &archives[a].members[m];
+                if (mem->selected) {
+                    continue;
+                }
+                int need = 0;
+                for (size_t k = 0; k < mem->defs.count; k++) {
+                    const char *name = mem->defs.items[k];
+                    if (elf_namevec_contains(&unresolved, name) &&
+                        !elf_namevec_contains(&defined, name)) {
+                        need = 1;
+                        break;
+                    }
+                }
+                if (!need) {
+                    continue;
+                }
+                mem->selected = 1;
+                changed = 1;
+                for (size_t k = 0; k < mem->defs.count && rc == ELF_EXEC_OK;
+                     k++) {
+                    rc = elf_namevec_add_unique(&defined,
+                                                mem->defs.items[k]);
+                }
+                for (size_t k = 0; k < mem->undefs.count &&
+                                   rc == ELF_EXEC_OK;
+                     k++) {
+                    rc = elf_namevec_add_unique(&unresolved,
+                                                mem->undefs.items[k]);
+                }
+            }
+        }
+    }
+    elf_namevec_free(&defined);
+    elf_namevec_free(&unresolved);
+    if (rc != ELF_EXEC_OK) {
+        goto fail;
+    }
+    size_t out_count = 0u;
+    for (size_t i = 0; i < object_count; i++) {
+        if (slot_by_input[i] == SIZE_MAX) {
+            out_count++;
+        } else {
+            ElfAr *ar = &archives[slot_by_input[i]];
+            for (size_t m = 0; m < ar->count; m++) {
+                if (ar->members[m].selected) {
+                    out_count++;
+                }
+            }
+        }
+    }
+    if (out_count == 0u) {
+        rc = ELF_EXEC_ERR_INVALID;
+        goto fail;
+    }
+    ElfLinkObject *items =
+        (ElfLinkObject *)calloc(out_count, sizeof *items);
+    if (items == NULL) {
+        rc = ELF_EXEC_ERR_NOMEM;
+        goto fail;
+    }
+    size_t pos = 0u;
+    for (size_t i = 0; i < object_count; i++) {
+        if (slot_by_input[i] == SIZE_MAX) {
+            items[pos++] = objects[i];
+            continue;
+        }
+        ElfAr *ar = &archives[slot_by_input[i]];
+        for (size_t m = 0; m < ar->count; m++) {
+            if (!ar->members[m].selected) {
+                continue;
+            }
+            items[pos].data = ar->members[m].data;
+            items[pos].size = ar->members[m].size;
+            items[pos].name = objects[i].name;
+            pos++;
+        }
+    }
+    out->owned = items;
+    out->count = out_count;
+    for (size_t a = 0; a < archive_count; a++) {
+        elf_ar_free(&archives[a]);
+    }
+    free(archives);
+    free(slot_by_input);
+    return ELF_EXEC_OK;
+
+fail:
+    for (size_t a = 0; a < archive_count; a++) {
+        elf_ar_free(&archives[a]);
+    }
+    free(archives);
+    free(slot_by_input);
+    return rc;
 }
 
 typedef struct {
@@ -2532,7 +3266,7 @@ static int build_exec_symbols(const LinkCtx *ctx,
         for (size_t si = 0; si < obj->sym_count; si++) {
             const LinkSym *s = &obj->syms[si];
             if (s->bind != STB_LOCAL || s->type == STT_SECTION ||
-                s->name[0] == '\0') {
+                s->name[0] == '\0' || !s->alive) {
                 continue;
             }
             ElfExecSymbol e;
@@ -2556,7 +3290,8 @@ static int build_exec_symbols(const LinkCtx *ctx,
     }
     for (size_t gi = 0; gi < ctx->globals.count; gi++) {
         const GlobalSym *g = &ctx->globals.items[gi];
-        if (!g->defined || g->name == NULL || g->name[0] == '\0') {
+        if (!g->defined || g->name == NULL || g->name[0] == '\0' ||
+            !g->alive) {
             continue;
         }
         ElfExecSymbol e;
@@ -2584,15 +3319,240 @@ static int build_exec_symbols(const LinkCtx *ctx,
     return ELF_EXEC_OK;
 }
 
+typedef struct {
+    size_t obj;
+    uint32_t sec;
+} GcWorkItem;
+
+static void gc_mark_section(LinkCtx *ctx, size_t obj_index, uint32_t sec_index,
+                            GcWorkItem *queue, size_t *tail)
+{
+    if (obj_index >= ctx->obj_count) {
+        return;
+    }
+    LinkObj *obj = &ctx->objs[obj_index];
+    if ((size_t)sec_index >= obj->section_count) {
+        return;
+    }
+    LinkSection *ls = &obj->sections[sec_index];
+    if (ls->group < 0 || ls->group == GRP_BSS || ls->alive) {
+        return;
+    }
+    ls->alive = 1u;
+    queue[*tail].obj = obj_index;
+    queue[*tail].sec = sec_index;
+    (*tail)++;
+}
+
+static void gc_mark_section_by_value(LinkCtx *ctx, int group, uint64_t value,
+                                     GcWorkItem *queue, size_t *tail)
+{
+    for (size_t oi = 0; oi < ctx->obj_count; oi++) {
+        LinkObj *obj = &ctx->objs[oi];
+        for (size_t si = 0; si < obj->section_count; si++) {
+            LinkSection *ls = &obj->sections[si];
+            if (ls->group != group) {
+                continue;
+            }
+            if (value >= ls->orig_off &&
+                value - ls->orig_off < ls->size) {
+                gc_mark_section(ctx, oi, (uint32_t)si, queue, tail);
+                return;
+            }
+        }
+    }
+}
+
+/* Mark-and-sweep section GC over the merged input model.  Only data-bearing
+ * allocated groups (text, rodata, data) are collected; `.bss` sections are
+ * retained so common/local-common offsets remain stable. */
+static int gc_sections(LinkCtx *ctx, const ElfLinkOptions *opts,
+                       GlobalSym *entry_g)
+{
+    size_t total_sections = 0u;
+    for (size_t oi = 0; oi < ctx->obj_count; oi++) {
+        total_sections += ctx->objs[oi].section_count;
+    }
+    GcWorkItem *queue = NULL;
+    if (total_sections > 0u) {
+        if (total_sections > SIZE_MAX / sizeof *queue) {
+            return ELF_EXEC_ERR_TOO_LARGE;
+        }
+        queue = (GcWorkItem *)calloc(total_sections, sizeof *queue);
+        if (queue == NULL) {
+            return ELF_EXEC_ERR_NOMEM;
+        }
+    }
+    for (size_t oi = 0; oi < ctx->obj_count; oi++) {
+        LinkObj *obj = &ctx->objs[oi];
+        for (size_t si = 0; si < obj->section_count; si++) {
+            LinkSection *ls = &obj->sections[si];
+            if (ls->group >= 0 && ls->group != GRP_BSS) {
+                ls->alive = 0u;
+            } else {
+                ls->alive = 1u;
+            }
+        }
+    }
+    size_t head = 0u;
+    size_t tail = 0u;
+    if (entry_g != NULL && entry_g->defined && entry_g->kind == 1 &&
+        entry_g->group >= 0 && entry_g->group != GRP_BSS) {
+        if (entry_g->def_obj < ctx->obj_count &&
+            entry_g->def_section != UINT32_MAX) {
+            gc_mark_section(ctx, entry_g->def_obj, entry_g->def_section,
+                            queue, &tail);
+        }
+        gc_mark_section_by_value(ctx, entry_g->group, entry_g->value, queue,
+                                 &tail);
+    }
+    while (head < tail) {
+        GcWorkItem item = queue[head++];
+        LinkSection *src = &ctx->objs[item.obj].sections[item.sec];
+        int group = src->group;
+        const RelocVec *rv = &ctx->relocs[group];
+        for (size_t ri = 0; ri < rv->count; ri++) {
+            const LinkReloc *rel = &rv->items[ri];
+            if (rel->obj_index != item.obj ||
+                rel->src_section != item.sec) {
+                continue;
+            }
+            const LinkObj *robj = &ctx->objs[rel->obj_index];
+            if ((size_t)rel->sym_index >= robj->sym_count) {
+                continue;
+            }
+            const LinkSym *s = &robj->syms[rel->sym_index];
+            if (s->bind == STB_LOCAL) {
+                if (s->group >= 0 && s->section_index != UINT32_MAX) {
+                    gc_mark_section(ctx, rel->obj_index, s->section_index,
+                                    queue, &tail);
+                }
+                continue;
+            }
+            if (s->global_index < 0 ||
+                (size_t)s->global_index >= ctx->globals.count) {
+                continue;
+            }
+            const GlobalSym *g = &ctx->globals.items[s->global_index];
+            if (!g->defined || g->kind != 1 || g->group < 0) {
+                continue;
+            }
+            if (g->def_obj < ctx->obj_count &&
+                g->def_section != UINT32_MAX) {
+                gc_mark_section(ctx, g->def_obj, g->def_section, queue,
+                                &tail);
+            }
+            gc_mark_section_by_value(ctx, g->group, g->value, queue, &tail);
+        }
+    }
+    free(queue);
+
+    /* Compact each collected group in deterministic input order. */
+    for (int g = 0; g < GRP_BSS; g++) {
+        uint64_t new_size = 0u;
+        uint64_t new_align = 0u;
+        for (size_t oi = 0; oi < ctx->obj_count; oi++) {
+            LinkObj *obj = &ctx->objs[oi];
+            for (size_t si = 0; si < obj->section_count; si++) {
+                LinkSection *ls = &obj->sections[si];
+                if (ls->group != g || !ls->alive) {
+                    continue;
+                }
+                uint64_t off = 0u;
+                int rc = align_up_u64(new_size, ls->align, &off);
+                if (rc != ELF_EXEC_OK) {
+                    return rc;
+                }
+                if (ls->size > UINT64_MAX - off) {
+                    return ELF_EXEC_ERR_TOO_LARGE;
+                }
+                ls->out_off = off;
+                new_size = off + ls->size;
+                if (ls->align > new_align) {
+                    new_align = ls->align;
+                }
+            }
+        }
+        ctx->group_size[g] = new_size;
+        ctx->group_align[g] = new_align;
+    }
+
+    /* Relocate symbols to the compacted offsets and mark dead ones. */
+    for (size_t oi = 0; oi < ctx->obj_count; oi++) {
+        LinkObj *obj = &ctx->objs[oi];
+        for (size_t si = 0; si < obj->sym_count; si++) {
+            LinkSym *s = &obj->syms[si];
+            s->alive = 1u;
+            if (s->group >= 0 && s->group != GRP_BSS) {
+                if ((size_t)s->section_index >= obj->section_count) {
+                    s->alive = 0u;
+                    continue;
+                }
+                const LinkSection *ls = &obj->sections[s->section_index];
+                if (!ls->alive) {
+                    s->alive = 0u;
+                    continue;
+                }
+                uint64_t delta = s->value - ls->orig_off;
+                s->value = ls->out_off + delta;
+            }
+        }
+    }
+    for (size_t gi = 0; gi < ctx->globals.count; gi++) {
+        GlobalSym *g = &ctx->globals.items[gi];
+        g->alive = 1u;
+        if (!g->defined || g->kind != 1 || g->group < 0 ||
+            g->group == GRP_BSS) {
+            continue;
+        }
+        if (g->def_obj >= ctx->obj_count ||
+            g->def_section == UINT32_MAX) {
+            g->alive = 0u;
+            continue;
+        }
+        const LinkSection *ls =
+            &ctx->objs[g->def_obj].sections[g->def_section];
+        if (!ls->alive) {
+            g->alive = 0u;
+            continue;
+        }
+        uint64_t delta = g->value - ls->orig_off;
+        g->value = ls->out_off + delta;
+    }
+
+    /* Drop relocations from dead sections and remap live offsets. */
+    for (int g = 0; g < GRP_BSS; g++) {
+        RelocVec *rv = &ctx->relocs[g];
+        size_t keep = 0u;
+        for (size_t ri = 0; ri < rv->count; ri++) {
+            LinkReloc rel = rv->items[ri];
+            if (rel.obj_index >= ctx->obj_count) {
+                continue;
+            }
+            LinkObj *obj = &ctx->objs[rel.obj_index];
+            if ((size_t)rel.src_section >= obj->section_count) {
+                continue;
+            }
+            LinkSection *src = &obj->sections[rel.src_section];
+            if (!src->alive) {
+                continue;
+            }
+            rel.offset = src->out_off + rel.input_offset;
+            if (keep != ri) {
+                rv->items[keep] = rel;
+            }
+            keep++;
+        }
+        rv->count = keep;
+    }
+    (void)opts;
+    return ELF_EXEC_OK;
+}
+
 static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                            uint8_t **out_buf, size_t *out_len)
 {
     int rc = ELF_EXEC_OK;
-    uint64_t orig_text_size = ctx->group_size[GRP_TEXT];
-    uint64_t text_size = ctx->group_size[GRP_TEXT];
-    uint64_t rodata_size = ctx->group_size[GRP_RODATA];
-    uint64_t data_size = ctx->group_size[GRP_DATA];
-    uint64_t bss_size = ctx->group_size[GRP_BSS];
 
     /* Determine entry symbol / startup generation. */
     int use_startup = 0;
@@ -2630,6 +3590,20 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         entry_g->group != GRP_TEXT) {
         return ELF_EXEC_ERR_UNDEFINED;
     }
+    if ((opts->link_flags & ELF_LINK_FLAG_GC_SECTIONS) != 0u) {
+        rc = gc_sections(ctx, opts, entry_g);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+    }
+    uint64_t orig_text_size = ctx->group_size[GRP_TEXT];
+    uint64_t text_size = ctx->group_size[GRP_TEXT];
+    uint64_t rodata_size = ctx->group_size[GRP_RODATA];
+    uint64_t data_size = ctx->group_size[GRP_DATA];
+    uint64_t bss_size = ctx->group_size[GRP_BSS];
+    if (!entry_g->alive) {
+        return ELF_EXEC_ERR_UNDEFINED;
+    }
     uint64_t entry_off = entry_g->value;
     if (entry_off >= orig_text_size) {
         return ELF_EXEC_ERR_RANGE;
@@ -2651,6 +3625,8 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                 rc = resolve_reloc_sym(ctx, rel->obj_index,
                                        rel->sym_index, 1, &res);
                 if (rc != ELF_EXEC_OK) {
+                    record_reloc_error(ctx, opts, rc, rel,
+                                       "cannot resolve relocation symbol");
                     break;
                 }
                 size_t gi = 0;
@@ -2664,6 +3640,8 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                 rc = resolve_reloc_sym(ctx, rel->obj_index,
                                        rel->sym_index, 1, &res);
                 if (rc != ELF_EXEC_OK) {
+                    record_reloc_error(ctx, opts, rc, rel,
+                                       "cannot resolve relocation symbol");
                     break;
                 }
                 if (!res.defined || !res.is_global || res.kind != 1 ||
@@ -2738,7 +3716,8 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         const LinkObj *obj = &ctx->objs[oi];
         for (size_t si = 0; si < obj->section_count; si++) {
             const LinkSection *ls = &obj->sections[si];
-            if (ls->group < 0 || ls->data == NULL || ls->size == 0u) {
+            if (ls->group < 0 || !ls->alive || ls->data == NULL ||
+                ls->size == 0u) {
                 continue;
             }
             uint8_t *dst = NULL;
@@ -2843,22 +3822,30 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
             }
             if (reloc_width(rel->type) == 0u) {
                 rc = ELF_EXEC_ERR_UNSUPPORTED;
+                record_reloc_error(ctx, opts, rc, rel,
+                                   "unsupported relocation type");
                 break;
             }
             ResolvedSym res;
             rc = resolve_reloc_sym(ctx, rel->obj_index, rel->sym_index, 1,
                                    &res);
             if (rc != ELF_EXEC_OK) {
+                record_reloc_error(ctx, opts, rc, rel,
+                                   "cannot resolve relocation symbol");
                 break;
             }
             uint64_t S = 0;
             rc = sym_address(grp_vaddr, &res, &S);
             if (rc != ELF_EXEC_OK) {
+                record_reloc_error(ctx, opts, rc, rel,
+                                   "invalid relocation target address");
                 break;
             }
             uint64_t P = 0;
             rc = add_u64(grp_vaddr[g], rel->offset, &P);
             if (rc != ELF_EXEC_OK) {
+                record_reloc_error(ctx, opts, rc, rel,
+                                   "relocation address arithmetic overflow");
                 break;
             }
             int use_got = 0;
@@ -2870,11 +3857,15 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                 size_t gi = 0;
                 if (!got_find(&gots, &key, &gi)) {
                     rc = ELF_EXEC_ERR_RELOC;
+                    record_reloc_error(ctx, opts, rc, rel,
+                                       "GOT slot missing for relocation");
                     break;
                 }
                 use_got = 1;
                 rc = add_u64(lay.rodata_vaddr, gots.items[gi].off, &G);
                 if (rc != ELF_EXEC_OK) {
+                    record_reloc_error(ctx, opts, rc, rel,
+                                       "GOT address arithmetic overflow");
                     break;
                 }
             }
@@ -2887,6 +3878,9 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                     use_plt = 1;
                     rc = add_u64(lay.text_vaddr, plts.items[pi].off, &L);
                     if (rc != ELF_EXEC_OK) {
+                        record_reloc_error(
+                            ctx, opts, rc, rel,
+                            "PLT address arithmetic overflow");
                         break;
                     }
                 }
@@ -2894,6 +3888,22 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
             rc = apply_reloc(buf, bufsz, rel->offset, rel->type, S,
                              rel->addend, P, use_plt, L, use_got, G);
             if (rc != ELF_EXEC_OK) {
+                const char *detail = "relocation value out of range";
+                if (rc == ELF_EXEC_ERR_UNSUPPORTED) {
+                    detail = "unsupported relocation type";
+                } else if (rel->type == R_X86_64_PC32 ||
+                           rel->type == R_X86_64_PLT32) {
+                    detail = "32-bit PC-relative displacement overflow";
+                } else if (rel->type == R_X86_64_GOTPCREL ||
+                           rel->type == R_X86_64_GOTPCRELX ||
+                           rel->type == R_X86_64_REX_GOTPCRELX) {
+                    detail = "32-bit GOT-relative displacement overflow";
+                } else if (rel->type == R_X86_64_32) {
+                    detail = "32-bit unsigned absolute value overflow";
+                } else if (rel->type == R_X86_64_32S) {
+                    detail = "32-bit signed absolute value overflow";
+                }
+                record_reloc_error(ctx, opts, rc, rel, detail);
                 break;
             }
         }
@@ -3500,9 +4510,23 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
     ElfLinkOptions defaults;
     memset(&defaults, 0, sizeof defaults);
     const ElfLinkOptions *opts = options == NULL ? &defaults : options;
+    if (opts->error_info != NULL) {
+        memset(opts->error_info, 0, sizeof *opts->error_info);
+    }
     if (opts->output_kind != ELF_LINK_OUTPUT_EXECUTABLE &&
         opts->output_kind != ELF_LINK_OUTPUT_RELOCATABLE) {
         return ELF_EXEC_ERR_INVALID;
+    }
+    ElfArchiveExpansion expansion;
+    int exp_rc = elf_expand_archives(objects, object_count, opts, &expansion);
+    if (exp_rc != ELF_EXEC_OK) {
+        return exp_rc;
+    }
+    if (expansion.owned != NULL) {
+        int rrc = elf_link(expansion.owned, expansion.count, opts, out_buf,
+                           out_len);
+        free(expansion.owned);
+        return rrc;
     }
     LinkCtx ctx;
     memset(&ctx, 0, sizeof ctx);
@@ -3521,7 +4545,7 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
     }
     rc = allocate_commons(&ctx);
     if (rc == ELF_EXEC_OK) {
-        rc = parse_relocations(&ctx);
+        rc = parse_relocations(&ctx, opts);
     }
     if (rc == ELF_EXEC_OK) {
         if (opts->output_kind == ELF_LINK_OUTPUT_EXECUTABLE) {

@@ -42,10 +42,12 @@ FFI ABI target and benchmark competitor.
   check `fflush(stdout)`/`ferror(stdout)` and return exit 2 on stdout write
   failure.
 
-`lang link [-o PATH] [--relocatable] [--entry SYM] [--force-plt] [--json]
-<object.o>...` links ELF64 x86-64 relocatable objects with the built-in
-static linker (sections/symbols/relocations/PLT/GOT, deterministic atomic
-output).
+`lang link [-o PATH] [--relocatable] [--entry SYM] [--force-plt]
+[--gc-sections] [--json] <object.o|lib.a>...` links ELF64 x86-64 relocatable
+objects and Unix `ar` archives (`.a`, ELF64 ET_REL members extracted on
+demand) with the built-in static linker (sections/symbols/relocations/PLT/GOT,
+optional executable section GC, deterministic atomic output).  Relocation
+failures report type, section, offset and symbol.
 
 `lang run` uses the bytecode VM interpreter for conformance/development.
 `lang build` produces freestanding native x86-64 ELF executables with raw

@@ -3,10 +3,12 @@
  * ELF64 x86-64 linker in src/backend/elf_exec.{h,c}.
  *
  * The pipeline links one or more ET_REL ELF64 x86-64 objects (including
- * objects emitted by the direct x86-64 backend) into a deterministic
- * executable, or optionally into a merged relocatable object.  It validates
- * inputs, emits structured diagnostics, and installs file outputs atomically
- * (temporary file in the destination directory, fsync, rename).
+ * objects emitted by the direct x86-64 backend) or Unix `ar` archives
+ * (`.a`, ordinary ELF64 ET_REL members extracted on demand) into a
+ * deterministic executable, or optionally into a merged relocatable object.
+ * It validates inputs, emits structured diagnostics, and installs file
+ * outputs atomically (temporary file in the destination directory, fsync,
+ * rename).
  *
  * All link entry points return 0 (LANG_LINK_OK) on success and a negative
  * LangLinkError on failure.  Output buffers are owned by the caller and
@@ -73,7 +75,10 @@ enum {
 /* Linker behavior flags (mapped to ELF_LINK_FLAG_*). */
 enum {
     /* Route eligible R_X86_64_PLT32 calls through generated PLT stubs. */
-    LANG_LINK_FLAG_FORCE_PLT = 1u << 0
+    LANG_LINK_FLAG_FORCE_PLT = 1u << 0,
+    /* Garbage-collect unreachable allocated input sections for executable
+     * output (entry symbol is the root; `.bss` is retained). */
+    LANG_LINK_FLAG_GC_SECTIONS = 1u << 1
 };
 
 /* Optional deterministic debug-line row.  `offset` is a byte offset into
@@ -145,9 +150,9 @@ int lang_link_objects(const LangLinkInput *objects, size_t object_count,
                       const LangLinkOptions *options, uint8_t **out_buf,
                       size_t *out_len);
 
-/* Read object files from `paths`, then link them as with
- * lang_link_objects().  File read failures return LANG_LINK_ERR_IO (or
- * LANG_LINK_ERR_TOO_LARGE for oversized inputs). */
+/* Read object files (or Unix `ar` archives, detected by magic) from `paths`,
+ * then link them as with lang_link_objects().  File read failures return
+ * LANG_LINK_ERR_IO (or LANG_LINK_ERR_TOO_LARGE for oversized inputs). */
 int lang_link_object_files(const char *const *paths, size_t path_count,
                            const LangLinkOptions *options, uint8_t **out_buf,
                            size_t *out_len);

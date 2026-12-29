@@ -175,8 +175,31 @@ enum {
 enum {
     /* Route eligible R_X86_64_PLT32 calls through generated PLT stubs
      * (each stub jumps indirectly through a read-only GOT slot). */
-    ELF_LINK_FLAG_FORCE_PLT = 1u << 0
+    ELF_LINK_FLAG_FORCE_PLT = 1u << 0,
+    /* Garbage-collect unreachable allocated input sections (text,
+     * rodata, data) for executable output.  Roots are the entry symbol
+     * (plus its startup wrapper).  Relocations in retained sections keep
+     * their target sections alive recursively.  `.bss` is always retained
+     * so common/local-common allocation stays stable.  Relocatable output
+     * treats every defined global symbol as a root. */
+    ELF_LINK_FLAG_GC_SECTIONS = 1u << 1
 };
+
+/* Detailed context for the most recent link failure.  All string pointers
+ * are borrowed from the input objects or static storage and are only valid
+ * while the input objects stay alive.  Zero-initialized `code` means no
+ * detail was recorded. */
+typedef struct {
+    int code;                   /* ElfExecError */
+    size_t object_index;        /* SIZE_MAX when not tied to an object */
+    const char *object_name;    /* borrowed diagnostic label */
+    const char *section_name;   /* input section containing the site */
+    uint64_t section_offset;    /* relocation offset within that section */
+    uint32_t reloc_type;        /* EM_X86_64 relocation type */
+    const char *symbol_name;    /* referenced symbol, if known */
+    int64_t addend;             /* relocation addend */
+    const char *detail;         /* static failure reason */
+} ElfLinkErrorInfo;
 
 typedef struct {
     uint64_t base_vaddr; /* 0 means ELF_EXEC_DEFAULT_BASE */
@@ -188,7 +211,13 @@ typedef struct {
     const ElfExecLineEntry *lines;
     size_t line_count;
     const char *debug_file;
+    /* Optional: filled with relocation/symbol context on failure. */
+    ElfLinkErrorInfo *error_info;
 } ElfLinkOptions;
+
+/* Stable human-readable name for a supported EM_X86_64 relocation type
+ * (for example "R_X86_64_PC32"); unknown types return "R_X86_64_UNKNOWN". */
+const char *elf_reloc_type_name(uint32_t type);
 
 /* Link objects according to options (options may be NULL for defaults). */
 int elf_link(const ElfLinkObject *objects, size_t object_count,

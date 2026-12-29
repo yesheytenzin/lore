@@ -197,7 +197,7 @@ static int load_objects(char **paths, int count, ElfLinkObject **out_objs,
     return 0;
 }
 
-static int cmd_link_exe(int argc, char **argv)
+static int cmd_link_exe(int argc, char **argv, int print_info)
 {
     if (argc < 7) {
         return 2;
@@ -226,6 +226,11 @@ static int cmd_link_exe(int argc, char **argv)
     opts.entry_symbol = entry_symbol;
     opts.options = options;
     opts.link_flags = link_flags;
+    ElfLinkErrorInfo info;
+    memset(&info, 0, sizeof info);
+    if (print_info) {
+        opts.error_info = &info;
+    }
     uint8_t *buf = NULL;
     size_t len = 0u;
     int rc = elf_link_executable(objs, (size_t)n_objs, &opts, &buf, &len);
@@ -236,6 +241,30 @@ static int cmd_link_exe(int argc, char **argv)
     } else {
         fail = write_file(path, buf, len);
         elf_exec_free(buf);
+    }
+    if (print_info) {
+        printf("rc %d\n", rc);
+        if (info.code != 0) {
+            printf("error_code %d\n", info.code);
+            printf("error_object_index %zu\n", info.object_index);
+            if (info.object_name != NULL) {
+                printf("error_object %s\n", info.object_name);
+            }
+            if (info.section_name != NULL) {
+                printf("error_section %s\n", info.section_name);
+            }
+            printf("error_offset %llu\n",
+                   (unsigned long long)info.section_offset);
+            printf("error_type %u %s\n", info.reloc_type,
+                   elf_reloc_type_name(info.reloc_type));
+            if (info.symbol_name != NULL) {
+                printf("error_symbol %s\n", info.symbol_name);
+            }
+            printf("error_addend %lld\n", (long long)info.addend);
+            if (info.detail != NULL) {
+                printf("error_detail %s\n", info.detail);
+            }
+        }
     }
     for (int i = 0; i < n_objs; i++) {
         free(bufs[i]);
@@ -285,7 +314,10 @@ int main(int argc, char **argv)
         return cmd_explicit(argv[2]);
     }
     if (argc >= 7 && strcmp(argv[1], "link-exe") == 0) {
-        return cmd_link_exe(argc, argv);
+        return cmd_link_exe(argc, argv, 0);
+    }
+    if (argc >= 7 && strcmp(argv[1], "link-exe-info") == 0) {
+        return cmd_link_exe(argc, argv, 1);
     }
     if (argc >= 4 && strcmp(argv[1], "link-rel") == 0) {
         return cmd_link_rel(argc, argv);
@@ -293,6 +325,7 @@ int main(int argc, char **argv)
     fprintf(stderr,
             "usage: %s direct <out> <opts> | explicit <out> |\n"
             "       link-exe <out> <opts> <flags> <mode> <sym|-> <obj>... |\n"
+            "       link-exe-info <out> <opts> <flags> <mode> <sym|-> <obj>... |\n"
             "       link-rel <out> <obj>...\n",
             argv[0]);
     return 2;

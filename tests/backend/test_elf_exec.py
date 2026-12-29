@@ -416,6 +416,30 @@ class Obj:
         return bytes(blob)
 
 
+def build_ar(members, thin=False, include_symtab=False):
+    out = bytearray(b"!<thin>\n" if thin else b"!<arch>\n")
+
+    def append(name_field, data):
+        if isinstance(name_field, str):
+            name_field = name_field.encode()
+        hdr = (name_field.ljust(16, b" ") +
+               b"0".ljust(12, b" ") + b"0".ljust(6, b" ") +
+               b"0".ljust(6, b" ") + b"644".ljust(8, b" ") +
+               str(len(data)).encode().ljust(10, b" ") + b"`\n")
+        if len(hdr) != 60:
+            fail("bad ar header length")
+        out.extend(hdr)
+        out.extend(data)
+        if len(out) % 2:
+            out.extend(b"\n")
+
+    if include_symtab:
+        append("/", b"\0" * 8)
+    for name, data in members:
+        append(name + "/", data)
+    return bytes(out)
+
+
 def build_handcrafted_ops_object() -> bytes:
     o = Obj()
     # main: mov answer@GOTPCREL(%rip), %rax; mov (%rax), %eax; ret
@@ -756,6 +780,141 @@ def main():
                  wu_o])
         os.chmod(wu_bin, 0o755)
         run_exe(wu_bin, b"", 0)
+
+        # ---------------- Unix archive (.a) inputs --------------------
+        ar_main = Obj()
+        ar_main.text = bytes([0x48, 0x83, 0xec, 0x08,
+                              0xe8, 0, 0, 0, 0,
+                              0x48, 0x83, 0xc4, 0x08,
+                              0xc3])
+        ar_main.sym("main", "text", 0, len(ar_main.text), "global",
+                    "func")
+        ar_main.sym("helper", "undef", 0, 0, "global", "notype")
+        ar_main.reloc("text", 5, "helper", R_X86_64_PLT32, -4)
+        ar_main_o = tmp / "ar_main.o"
+        ar_main_o.write_bytes(ar_main.build())
+        ar_helper = Obj()
+        ar_helper.text = bytes([0xb8, 4, 0, 0, 0, 0xc3])
+        ar_helper.sym("helper", "text", 0, len(ar_helper.text), "global",
+                      "func")
+        ar_dup = Obj()
+        ar_dup.text = bytes([0xb8, 9, 0, 0, 0, 0xc3])
+        ar_dup.sym("helper", "text", 0, len(ar_dup.text), "global",
+                   "func")
+        ar_unused = build_bad_undef_object()
+        ar_lib = tmp / "libhelper.a"
+        ar_lib.write_bytes(build_ar([
+            ("helper.o", ar_helper.build()),
+            ("dup.o", ar_dup.build()),
+            ("unused.o", ar_unused),
+        ], include_symtab=True))
+        ar_exe = tmp / "ar_link.bin"
+        run_cmd([harness, "link-exe", ar_exe, "0", "0", "auto", "-",
+                 ar_main_o, ar_lib])
+        os.chmod(ar_exe, 0o755)
+        run_exe(ar_exe, b"", 4)
+        bad_ar = tmp / "bad.a"
+        bad_ar.write_bytes(b"!<arch>\nshort")
+        res = run_cmd([harness, "link-exe-info", tmp / "bad_ar.bin", "0",
+                       "0", "auto", "-", bad_ar], expect=1)
+        if "error_code -4" not in res.stdout or \
+                "malformed ar archive" not in res.stdout:
+            fail(f"malformed archive info wrong: {res.stdout}")
+        thin_ar = tmp / "thin.a"
+        thin_ar.write_bytes(build_ar([("helper.o", ar_helper.build())],
+                                     thin=True))
+        res = run_cmd([harness, "link-exe-info", tmp / "thin.bin", "0",
+                       "0", "auto", "-", thin_ar], expect=1)
+        if "error_code -5" not in res.stdout or \
+                "thin ar archives are not supported" not in res.stdout:
+            fail(f"thin archive info wrong: {res.stdout}")
+
+        # ---------------- section GC (--gc-sections) -------------------
+        gc_main = Obj()
+        gc_main.text = bytes([0x31, 0xc0, 0xc3])  # xor eax,eax; ret
+        gc_main.sym("main", "text", 0, len(gc_main.text), "global", "func")
+        gc_main_o = tmp / "gc_main.o"
+        gc_main_o.write_bytes(gc_main.build())
+        gc_dead = Obj()
+        gc_dead.text = bytes([0xb8, 5, 0, 0, 0, 0xc3])
+        gc_dead.rodata = b"DEAD"
+        gc_dead.sym("dead", "text", 0, len(gc_dead.text), "global",
+                    "func")
+        gc_dead.sym("dead_msg", "rodata", 0, 4, "local", "object")
+        gc_dead_o = tmp / "gc_dead.o"
+        gc_dead_o.write_bytes(gc_dead.build())
+        gc_nogc_bin = tmp / "gc_nogc.bin"
+        run_cmd([harness, "link-exe", gc_nogc_bin, "3", "0", "auto",
+                 "-", gc_main_o, gc_dead_o])
+        gc_bin = tmp / "gc.bin"
+        run_cmd([harness, "link-exe", gc_bin, "3", "2", "auto", "-",
+                 gc_main_o, gc_dead_o])
+        ninfo = check_exec_invariants(gc_nogc_bin.read_bytes(),
+                                      expect_writable=False)
+        ginfo = check_exec_invariants(gc_bin.read_bytes(),
+                                      expect_writable=False)
+        if section_by_name(ginfo, ".text")["size"] >= \
+                section_by_name(ninfo, ".text")["size"]:
+            fail("--gc-sections did not shrink .text")
+        if section_by_name(ginfo, ".rodata")["size"] >= \
+                section_by_name(ninfo, ".rodata")["size"]:
+            fail("--gc-sections did not shrink .rodata")
+        if "dead" in ginfo["symtab"]:
+            fail("--gc-sections left dead symbol in output symbol table")
+        if "dead" not in ninfo["symtab"]:
+            fail("non-GC image missing dead symbol")
+        os.chmod(gc_bin, 0o755)
+        run_exe(gc_bin, b"", 0)
+        gc_bin2 = tmp / "gc2.bin"
+        run_cmd([harness, "link-exe", gc_bin2, "3", "2", "auto", "-",
+                 gc_main_o, gc_dead_o])
+        if gc_bin2.read_bytes() != gc_bin.read_bytes():
+            fail("--gc-sections output is not deterministic")
+
+        # ---------------- relocation overflow diagnostics --------------
+        ov = Obj()
+        ov.text = bytes([0xb8, 0, 0, 0, 0, 0xc3])
+        ov.sym("main", "text", 0, len(ov.text), "global", "func")
+        ov.sym("far", "abs", 0x100000000, 0, "global", "object")
+        ov.reloc("text", 1, "far", R_X86_64_32, 0)
+        ov_o = tmp / "overflow32.o"
+        ov_o.write_bytes(ov.build())
+        res = run_cmd([harness, "link-exe-info", tmp / "overflow.bin", "0",
+                       "0", "auto", "-", ov_o], expect=1)
+        fields = {}
+        for line in res.stdout.splitlines():
+            if " " in line:
+                k, v = line.split(" ", 1)
+                fields[k] = v
+        if fields.get("rc") != "-8" or fields.get("error_code") != "-8":
+            fail(f"overflow info rc wrong: {res.stdout}")
+        if fields.get("error_object_index") != "0" or \
+                fields.get("error_object") != str(ov_o):
+            fail(f"overflow info object wrong: {res.stdout}")
+        if fields.get("error_section") != ".text" or \
+                fields.get("error_offset") != "1":
+            fail(f"overflow info site wrong: {res.stdout}")
+        if fields.get("error_type") != "10 R_X86_64_32" or \
+                fields.get("error_symbol") != "far" or \
+                fields.get("error_addend") != "0":
+            fail(f"overflow info reloc wrong: {res.stdout}")
+        if "overflow" not in fields.get("error_detail", ""):
+            fail(f"overflow detail missing: {res.stdout}")
+
+        ovpc = Obj()
+        ovpc.text = bytes([0xe8, 0, 0, 0, 0, 0xc3])
+        ovpc.sym("main", "text", 0, len(ovpc.text), "global", "func")
+        ovpc.sym("far", "abs", 0x100000000, 0, "global", "object")
+        ovpc.reloc("text", 1, "far", R_X86_64_PC32, -4)
+        ovpc_o = tmp / "overflowpc.o"
+        ovpc_o.write_bytes(ovpc.build())
+        res = run_cmd([harness, "link-exe-info", tmp / "overflowpc.bin",
+                       "0", "0", "auto", "-", ovpc_o], expect=1)
+        if "error_type 2 R_X86_64_PC32" not in res.stdout or \
+                "error_symbol far" not in res.stdout or \
+                "error_section .text" not in res.stdout or \
+                "error_offset 1" not in res.stdout:
+            fail(f"PC32 overflow info wrong: {res.stdout}")
 
         # ---------------- error cases ----------------------------------
         bad_obj = tmp / "bad_undef.o"

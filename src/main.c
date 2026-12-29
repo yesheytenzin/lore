@@ -80,8 +80,10 @@ static void print_help(FILE *out) {
           "        [--pgo-train] [--autofdo=PATH] [--bolt] [--bolt-profile=PATH]\n"
           "        [--llvm-report] [-o PATH] <file>\n"
           "                                   lower, verify, emit/compile\n"
-          "  link [-o PATH] [--relocatable] [--entry SYM] [--force-plt] [--json]\n"
-          "       <object.o>...               link ELF64 x86-64 objects (built-in linker)\n"
+          "  link [-o PATH] [--relocatable] [--entry SYM] [--force-plt]\n"
+          "       [--gc-sections] [--json] <object.o|lib.a>...\n"
+          "                                   link ELF64 x86-64 objects/archives\n"
+          "                                   (built-in linker)\n"
           "  verify [--list] [--json] [--waivers FILE] <file>\n"
           "                                   contract/refinement obligations\n"
           "  fmt [--check] [--write] [--json] [--config FILE] [--width N]\n"
@@ -1346,6 +1348,7 @@ static int cmd_link(int argc, char **argv) {
   const char *entry = NULL;
   int relocatable = 0;
   int force_plt = 0;
+  int gc_sections = 0;
   int json = 0;
   const char **objs = (const char **)malloc((size_t)(argc + 1) * sizeof(char *));
   if (objs == NULL) {
@@ -1367,6 +1370,8 @@ static int cmd_link(int argc, char **argv) {
       entry = a + 8;
     } else if (strcmp(a, "--force-plt") == 0) {
       force_plt = 1;
+    } else if (strcmp(a, "--gc-sections") == 0) {
+      gc_sections = 1;
     } else if (strcmp(a, "--json") == 0) {
       json = 1;
     } else if (a[0] == '-') {
@@ -1402,6 +1407,9 @@ static int cmd_link(int argc, char **argv) {
   }
   if (force_plt) {
     opts.link_flags |= LANG_LINK_FLAG_FORCE_PLT;
+  }
+  if (gc_sections) {
+    opts.link_flags |= LANG_LINK_FLAG_GC_SECTIONS;
   }
   LinkDiagState dstate;
   dstate.json = json;
