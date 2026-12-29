@@ -182,7 +182,17 @@ enum {
      * their target sections alive recursively.  `.bss` is always retained
      * so common/local-common allocation stays stable.  Relocatable output
      * treats every defined global symbol as a root. */
-    ELF_LINK_FLAG_GC_SECTIONS = 1u << 1
+    ELF_LINK_FLAG_GC_SECTIONS = 1u << 1,
+    /* Identical Code Folding for executable output: fold byte-, relocation-
+     * and target-equivalent live code sections (and merge identical live
+     * read-only data sections) onto one representative.  Folding is
+     * computed by `size_pass_run()` over an adapter model of the live input
+     * sections and then verified against full ELF relocation semantics;
+     * symbols defined in folded sections are remapped to the representative
+     * address and relocations in folded duplicates are dropped.  Writable
+     * data sections are never folded.  Relocatable output ignores this
+     * flag, like GC. */
+    ELF_LINK_FLAG_ICF_SECTIONS = 1u << 2
 };
 
 /* Detailed context for the most recent link failure.  All string pointers

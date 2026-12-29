@@ -5,7 +5,12 @@
  * freestanding backend (the `size` profile in plan/05-backends.md).  It
  * consumes a simple description of sections, functions, constants and
  * relocations and produces a compact, deterministic layout plus alias and
- * symbol tables and a size report.  It performs, in order:
+ * symbol tables and a size report.  In production it is consumed by the
+ * built-in static linker's link-time ICF path (`ELF_LINK_FLAG_ICF_SECTIONS`,
+ * `lang link --icf` / `--min-size` in src/backend/elf_exec.c), which feeds
+ * live allocated sections as items and applies the fold classes after
+ * ELF-accurate verification; the packed layout below is available for a
+ * direct executable writer.  The pass performs, in order:
  *
  *   1. reachability / dead-function, dead-constant and dead-section GC
  *      from roots (the entry function, `SP_SYMBOL_F_ROOT` symbols and

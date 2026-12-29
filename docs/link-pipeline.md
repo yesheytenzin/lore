@@ -15,9 +15,11 @@ It handles the checklist #12 foundation: ELF64 x86-64 ET_REL inputs
 (`.a`) with on-demand member extraction, section merging, global/weak/common
 symbol resolution, supported RELA relocations, GOT slots for GOTPCREL-family
 relocations, optional PLT stubs, optional `--gc-sections` section garbage
-collection for executables, detailed relocation diagnostics, and atomic
-output.  The `lang link` CLI command calls `lang_link_files()` directly,
-including the atomic output and input/output overwrite check.
+collection for executables, optional `--icf` identical-code folding (backed
+by `src/backend/size_pass.c`; `--min-size` enables GC + ICF), detailed
+relocation diagnostics, and atomic output.  The `lang link` CLI command calls
+`lang_link_files()` directly, including the atomic output and input/output
+overwrite check.
 
 ## Public API
 
@@ -72,8 +74,10 @@ linker was not linked into the current binary (see Build integration).
 - `options`: `LANG_LINK_OPT_SECTION_TABLE`,
   `LANG_LINK_OPT_SYMBOL_TABLE`, `LANG_LINK_OPT_DEBUG_LINE`;
 - `link_flags`: `LANG_LINK_FLAG_FORCE_PLT` to route eligible PLT32 calls
-  through generated PLT stubs, and `LANG_LINK_FLAG_GC_SECTIONS` for
-  executable section GC (`lang link --gc-sections`);
+  through generated PLT stubs, `LANG_LINK_FLAG_GC_SECTIONS` for executable
+  section GC (`lang link --gc-sections`), and `LANG_LINK_FLAG_ICF` for
+  executable identical-section folding through the section-level size pass
+  (`lang link --icf`; `lang link --min-size` sets GC + ICF);
 - optional debug-line rows (`lines`, `line_count`, `debug_file`);
 - `file_mode` (0 picks the default mode above);
 - `on_diagnostic` / `diag_user_data`, or default stderr rendering.
@@ -162,6 +166,26 @@ The pipeline preserves the behavior of the built-in linker:
   to be collected individually.  `.bss` sections are always retained so
   common/local-common allocation stays stable.  Relocatable output currently
   ignores the GC flag (all sections are preserved).
+- **Section ICF** (`--icf` / `LANG_LINK_FLAG_ICF`, combined by `--min-size`):
+  for executable output, live allocated `.text*` sections (functions) and
+  `.rodata*` sections (constants) are compared by `size_pass_run()` over an
+  adapter model of the linker's sections and relocations.  The pass computes
+  the exact deterministic fixed point over bytes, relocation layout and
+  relocation targets, so identical recursive clones and wrapper/callee chains
+  fold; the linker then re-verifies each candidate pair against full ELF
+  relocation semantics (sorted offset/type/target/addend records and bytes
+  outside relocation fields) before applying it.  Folded duplicates share the
+  representative section's address with zero layout footprint; symbols
+  defined in folded sections (locals and globals) are rewritten to the
+  representative address as aliases, relocations in folded duplicates are
+  dropped, and the representative inherits the maximum alignment of its
+  members.  `.bss`, absolute, undefined, GOT-slot and FORCE_PLT PLT-stub
+  targets are pinned by deterministic keys, so sections that reference
+  different ones never fold.  Writable `.data` sections are never folded.
+  Relocatable output ignores the ICF flag (like GC).  Sections containing
+  `R_X86_64_PC64` or unknown relocation types are excluded from folding;
+  size_pass validation failures other than allocation failure make ICF a
+  no-op for that link.
 - **Symbols**: local symbols are object-private; global/weak/common symbols
   are resolved across inputs.  Strong definitions beat weak definitions,
   commons are allocated in `.bss`, weak undefined references resolve to zero,
@@ -207,7 +231,10 @@ succeeds, so failed links never create or truncate the output path.
 `src/build/*.c` wildcard in the Makefile and test scripts.  Because the IR unit
 test and build-driver test targets compile `src/build` sources without
 `src/backend/elf_exec.c`, the references to `elf_link` and `elf_exec_free`
-are weak on GCC/Clang.  In a binary that links `elf_exec.c` (the main `lang`
+are weak on GCC/Clang.  `elf_exec.c` now calls `size_pass_run()` for ICF, so
+targets that compile `elf_exec.c` must also compile
+`src/backend/size_pass.c` (the Makefile `src/backend/*.c` wildcard, the unit
+and build-driver targets, and both linker test harnesses do).  In a binary that links `elf_exec.c` (the main `lang`
 binary and dedicated linker tests), the real linker resolves normally.  In
 a binary that does not, `lang_link_objects` fails cleanly with
 `LANG_LINK_ERR_UNAVAILABLE` (-11) and a diagnostic instead of a link error.
@@ -234,7 +261,8 @@ and calling `lang_link_render_diagnostic(..., 1)`.
 
 `tests/build/test_link_pipeline.py` compiles `tests/build/link_pipeline_harness.c`
 with the project's strict warnings-as-errors flags plus
-`src/build/link_pipeline.c` and `src/backend/elf_exec.c`, and checks:
+`src/build/link_pipeline.c`, `src/backend/elf_exec.c` and
+`src/backend/size_pass.c`, and checks:
 
 - harness selftest (option defaults, error names, atomic writer failure and
   metadata handling);
@@ -253,6 +281,11 @@ with the project's strict warnings-as-errors flags plus
   parsing, malformed/thin archive diagnostics;
 - `--gc-sections` section GC: dead text/rodata/data removal, symbol table
   filtering, deterministic output, and GOT/data retention for reachable code;
+- `--icf` / `--min-size` folding: identical function section folding with
+  alias symbols and execution parity, GC+ICF dead removal, fixed-point
+  wrapper/callee folding, conservative non-folding of distinct targets,
+  rodata merging with writable data preserved, determinism, and the
+  `lang link --icf` / `--min-size` CLI flags and help text;
 - emitting a `.lore` object with the existing direct backend harness, then
   linking it (directly, through files, and through a relocatable round-trip)
   and executing it.
@@ -271,13 +304,16 @@ python3 tests/build/test_link_pipeline.py
   ELF64 ET_REL members, but thin archives, 32-bit/big-endian members,
   non-ELF members, linker scripts and `--start-group` semantics are not.
   Archive symbol tables are not required (members are scanned).
-- **GC/ICF limits**: `--gc-sections` is section-granular (functions in one
-  shared `.text` section stay together), retains `.bss`, and only affects
-  executable output.  ICF/identical code folding is not implemented; the
-  existing `src/backend/size_pass.{h,c}` model (function/constant items with
-  ABS64/ABS32/PC32 relocations) is not wired into this linker because the
-  ELF reloc set (`PLT32`, `GOTPCREL*`, section symbols, arbitrary merged
-  sections, relocatable output) does not map losslessly onto it.
+- **GC/ICF limits**: `--gc-sections` and `--icf` are section-granular
+  (functions in one shared `.text` section stay together; use `.text.*`
+  input sections to collect or fold functions individually), retain `.bss`,
+  never fold writable data, and only affect executable output.  The direct
+  x86-64 backend emits a single `.text` section per object, so direct objects
+  fold only whole-`.text` duplicates across objects.  ICF is computed by
+  `src/backend/size_pass.{h,c}` through the ELF adapter/verifier in
+  `elf_exec.c`; the size pass's packed layout and report are not used as the
+  final ELF layout, `R_X86_64_PC64`/unknown relocation sections are excluded
+  from folding, and relocatable output ignores both flags.
 - **x86-64 little-endian ET_REL only**: ARM64 objects, 32-bit objects,
   big-endian files, and non-ET_REL inputs are rejected.
 - **RELA only**: `SHT_REL` relocation sections targeting allocated sections are

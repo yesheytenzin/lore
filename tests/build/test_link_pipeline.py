@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 PIPELINE = SRC / "build" / "link_pipeline.c"
 ELF_EXEC = SRC / "backend" / "elf_exec.c"
+SIZE_PASS = SRC / "backend" / "size_pass.c"
 HARNESS = ROOT / "tests" / "build" / "link_pipeline_harness.c"
 DIRECT_HARNESS = ROOT / "tests" / "backend" / "direct_harness.c"
 
@@ -98,8 +99,8 @@ def run_binary(path, expected_stdout, expected_rc):
 def compile_harness(tmp: Path):
     cc = os.environ.get("CC", "cc")
     out = tmp / "link_pipeline_harness"
-    cmd = [cc, *CFLAGS, str(PIPELINE), str(ELF_EXEC), str(HARNESS),
-           "-o", str(out)]
+    cmd = [cc, *CFLAGS, str(PIPELINE), str(ELF_EXEC), str(SIZE_PASS),
+           str(HARNESS), "-o", str(out)]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         print(res.stdout)
@@ -871,6 +872,233 @@ def main():
         run_binary(got_gc, b"", 42)
         print("PASS: --gc-sections section GC, symbol filtering, "
               "determinism, GOT/data retention")
+
+        # ---------------- --icf / --min-size (size_pass-backed) -------
+        icf_dup_a = Obj()
+        icf_dup_a.text = bytes([0xb8, 7, 0, 0, 0, 0xc3])
+        icf_dup_a.sym("dup_a", "text", 0, len(icf_dup_a.text), "global",
+                      "func")
+        icf_dup_a_o = write_obj(tmp, "icf_dup_a.o", icf_dup_a.build())
+        icf_dup_b = Obj()
+        icf_dup_b.text = icf_dup_a.text
+        icf_dup_b.sym("dup_b", "text", 0, len(icf_dup_b.text), "global",
+                      "func")
+        icf_dup_b_o = write_obj(tmp, "icf_dup_b.o", icf_dup_b.build())
+        icf_main = Obj()
+        icf_main.text = bytes([0x48, 0x83, 0xec, 0x08,
+                               0xe8, 0, 0, 0, 0,
+                               0x89, 0xc7,
+                               0xe8, 0, 0, 0, 0,
+                               0x01, 0xf8,
+                               0x48, 0x83, 0xc4, 0x08,
+                               0xc3])
+        icf_main.sym("main", "text", 0, len(icf_main.text), "global",
+                     "func")
+        icf_main.sym("dup_a", "undef", 0, 0, "global", "notype")
+        icf_main.sym("dup_b", "undef", 0, 0, "global", "notype")
+        icf_main.reloc("text", 5, "dup_a", R_X86_64_PLT32, -4)
+        icf_main.reloc("text", 12, "dup_b", R_X86_64_PLT32, -4)
+        icf_main_o = write_obj(tmp, "icf_main.o", icf_main.build())
+        icf_dead = Obj()
+        icf_dead.text = bytes([0xb8, 99, 0, 0, 0, 0xc3])
+        icf_dead.rodata = b"DEADICF"
+        icf_dead.sym("dead_icf", "text", 0, len(icf_dead.text), "global",
+                     "func")
+        icf_dead.sym("dead_icf_msg", "rodata", 0, 7, "local", "object")
+        icf_dead_o = write_obj(tmp, "icf_dead.o", icf_dead.build())
+        icf_objs = [icf_main_o, icf_dup_a_o, icf_dup_b_o, icf_dead_o]
+        icf_plain = tmp / "icf_plain.bin"
+        run_cmd([harness, "link-exe", icf_plain, "3", "0", "auto", "-",
+                 *icf_objs])
+        icf_only = tmp / "icf_only.bin"
+        run_cmd([harness, "link-exe", icf_only, "3", "4", "auto", "-",
+                 *icf_objs])
+        icf_gc = tmp / "icf_gc.bin"
+        run_cmd([harness, "link-exe", icf_gc, "3", "6", "auto", "-",
+                 *icf_objs])
+        pinfo = check_exec(icf_plain.read_bytes())
+        iinfo = check_exec(icf_only.read_bytes())
+        giinfo = check_exec(icf_gc.read_bytes())
+        if pinfo["syms"]["dup_a"]["value"] == \
+                pinfo["syms"]["dup_b"]["value"]:
+            fail("plain link folded duplicate functions")
+        if iinfo["syms"]["dup_a"]["value"] != \
+                iinfo["syms"]["dup_b"]["value"]:
+            fail("--icf did not fold identical function sections")
+        if giinfo["syms"]["dup_a"]["value"] != \
+                giinfo["syms"]["dup_b"]["value"]:
+            fail("--gc-sections --icf did not fold identical functions")
+        if "dead_icf" in giinfo["syms"]:
+            fail("--gc-sections --icf kept dead symbol")
+        if "dead_icf" not in iinfo["syms"]:
+            fail("--icf without GC dropped a live symbol")
+        if section_by_name(iinfo, ".text")["size"] >= \
+                section_by_name(pinfo, ".text")["size"]:
+            fail("--icf did not shrink .text")
+        if section_by_name(giinfo, ".text")["size"] >= \
+                section_by_name(iinfo, ".text")["size"]:
+            fail("--gc-sections --icf did not shrink .text further")
+        for path, rc in ((icf_plain, 14), (icf_only, 14), (icf_gc, 14)):
+            os.chmod(path, 0o755)
+            run_binary(path, b"", rc)
+        icf_gc2 = tmp / "icf_gc2.bin"
+        run_cmd([harness, "link-exe", icf_gc2, "3", "6", "auto", "-",
+                 *icf_objs])
+        if icf_gc2.read_bytes() != icf_gc.read_bytes():
+            fail("--icf output is not deterministic")
+
+        # Fixed-point folding: wrappers fold only when their callee targets
+        # are equivalent.  Different targets must stay separate.
+        wrapper_body = bytes([0x48, 0x83, 0xec, 0x08,
+                              0xe8, 0, 0, 0, 0,
+                              0x48, 0x83, 0xc4, 0x08, 0xc3])
+
+        def build_fp_objects(tag, val_a, val_b):
+            m = Obj()
+            m.text = icf_main.text
+            m.sym("main", "text", 0, len(m.text), "global", "func")
+            m.sym("wrap_a", "undef", 0, 0, "global", "notype")
+            m.sym("wrap_b", "undef", 0, 0, "global", "notype")
+            m.reloc("text", 5, "wrap_a", R_X86_64_PLT32, -4)
+            m.reloc("text", 12, "wrap_b", R_X86_64_PLT32, -4)
+            paths = [write_obj(tmp, f"{tag}_main.o", m.build())]
+            for suf, val in (("a", val_a), ("b", val_b)):
+                w = Obj()
+                w.text = wrapper_body
+                w.sym(f"wrap_{suf}", "text", 0, len(w.text), "global",
+                      "func")
+                w.sym(f"help_{suf}", "undef", 0, 0, "global", "notype")
+                w.reloc("text", 5, f"help_{suf}", R_X86_64_PLT32, -4)
+                paths.append(
+                    write_obj(tmp, f"{tag}_wrap_{suf}.o", w.build()))
+                h = Obj()
+                h.text = bytes([0xb8, val, 0, 0, 0, 0xc3])
+                h.sym(f"help_{suf}", "text", 0, len(h.text), "global",
+                      "func")
+                paths.append(
+                    write_obj(tmp, f"{tag}_help_{suf}.o", h.build()))
+            return paths
+
+        fp_same = build_fp_objects("fpsame", 9, 9)
+        fp_icf = tmp / "fp_icf.bin"
+        run_cmd([harness, "link-exe", fp_icf, "3", "4", "auto", "-",
+                 *fp_same])
+        fp_plain = tmp / "fp_plain.bin"
+        run_cmd([harness, "link-exe", fp_plain, "3", "0", "auto", "-",
+                 *fp_same])
+        fp_info = check_exec(fp_icf.read_bytes())
+        fpn_info = check_exec(fp_plain.read_bytes())
+        if fp_info["syms"]["help_a"]["value"] != \
+                fp_info["syms"]["help_b"]["value"]:
+            fail("fixed-point ICF did not fold helpers")
+        if fp_info["syms"]["wrap_a"]["value"] != \
+                fp_info["syms"]["wrap_b"]["value"]:
+            fail("fixed-point ICF did not fold equivalent wrappers")
+        if section_by_name(fp_info, ".text")["size"] >= \
+                section_by_name(fpn_info, ".text")["size"]:
+            fail("fixed-point ICF did not shrink .text")
+        os.chmod(fp_icf, 0o755)
+        run_binary(fp_icf, b"", 18)
+        fp_diff = build_fp_objects("fpdiff", 1, 2)
+        fp_neg = tmp / "fp_neg.bin"
+        run_cmd([harness, "link-exe", fp_neg, "3", "4", "auto", "-",
+                 *fp_diff])
+        fpn = check_exec(fp_neg.read_bytes())
+        if fpn["syms"]["help_a"]["value"] == \
+                fpn["syms"]["help_b"]["value"]:
+            fail("fixed-point ICF folded distinct helper sections")
+        if fpn["syms"]["wrap_a"]["value"] == \
+                fpn["syms"]["wrap_b"]["value"]:
+            fail("fixed-point ICF folded wrappers with distinct targets")
+        os.chmod(fp_neg, 0o755)
+        run_binary(fp_neg, b"", 3)
+
+        # Read-only data merges; writable data never folds.
+        ro_a = Obj()
+        ro_a.rodata = b"DUPRO!"
+        ro_a.sym("ro_a", "rodata", 0, 7, "global", "object")
+        ro_a_o = write_obj(tmp, "ro_a.o", ro_a.build())
+        ro_b = Obj()
+        ro_b.rodata = b"DUPRO!"
+        ro_b.sym("ro_b", "rodata", 0, 7, "global", "object")
+        ro_b_o = write_obj(tmp, "ro_b.o", ro_b.build())
+        ro_main = build_main_ret_object(5)
+        ro_main_o = write_obj(tmp, "ro_main.o", ro_main.build())
+        ro_plain = tmp / "ro_plain.bin"
+        run_cmd([harness, "link-exe", ro_plain, "3", "0", "auto", "-",
+                 ro_main_o, ro_a_o, ro_b_o])
+        ro_icf = tmp / "ro_icf.bin"
+        run_cmd([harness, "link-exe", ro_icf, "3", "4", "auto", "-",
+                 ro_main_o, ro_a_o, ro_b_o])
+        rop = check_exec(ro_plain.read_bytes())
+        roi = check_exec(ro_icf.read_bytes())
+        if roi["syms"]["ro_a"]["value"] != roi["syms"]["ro_b"]["value"]:
+            fail("--icf did not merge identical rodata sections")
+        if section_by_name(roi, ".rodata")["size"] >= \
+                section_by_name(rop, ".rodata")["size"]:
+            fail("--icf did not shrink .rodata")
+        da = Obj()
+        da.data = struct.pack("<I", 0)
+        da.sym("da", "data", 0, 4, "global", "object")
+        da_o = write_obj(tmp, "da.o", da.build())
+        db = Obj()
+        db.data = struct.pack("<I", 0)
+        db.sym("db", "data", 0, 4, "global", "object")
+        db_o = write_obj(tmp, "db.o", db.build())
+        da_plain = tmp / "data_plain.bin"
+        run_cmd([harness, "link-exe", da_plain, "3", "0", "auto", "-",
+                 ro_main_o, da_o, db_o])
+        da_icf = tmp / "data_icf.bin"
+        run_cmd([harness, "link-exe", da_icf, "3", "4", "auto", "-",
+                 ro_main_o, da_o, db_o])
+        dpi = check_exec(da_plain.read_bytes())
+        dii = check_exec(da_icf.read_bytes())
+        if dii["syms"]["da"]["value"] == dii["syms"]["db"]["value"]:
+            fail("--icf folded writable data sections")
+        if section_by_name(dii, ".data")["size"] < 8:
+            fail("--icf shrank writable data sections")
+        if section_by_name(dii, ".data")["size"] != \
+                section_by_name(dpi, ".data")["size"]:
+            fail("--icf changed writable data layout")
+        print("PASS: --icf / --min-size folding, fixed point, rodata/data")
+
+        # CLI flags: --icf and --min-size through `lang link` and help.
+        lang_bin = ROOT / "build" / "lang"
+        if lang_bin.exists():
+            cli_plain = tmp / "cli_plain.bin"
+            run_cmd([lang_bin, "link", "-o", cli_plain, *icf_objs])
+            cli_icf = tmp / "cli_icf.bin"
+            run_cmd([lang_bin, "link", "--icf", "-o", cli_icf,
+                     *icf_objs])
+            cli_min = tmp / "cli_min.bin"
+            run_cmd([lang_bin, "link", "--min-size", "-o", cli_min,
+                     *icf_objs])
+            check_exec(cli_plain.read_bytes())
+            check_exec(cli_icf.read_bytes())
+            check_exec(cli_min.read_bytes())
+            # `lang link` emits no section/symbol tables by default, so the
+            # file size and execution parity demonstrate the shrinking layout:
+            # --icf folds the duplicate function, --min-size additionally
+            # garbage-collects the dead function and its .rodata string.
+            if not (cli_plain.stat().st_size > cli_icf.stat().st_size >
+                    cli_min.stat().st_size):
+                fail("CLI --icf/--min-size did not shrink the executable")
+            run_binary(cli_plain, b"", 14)
+            run_binary(cli_icf, b"", 14)
+            run_binary(cli_min, b"", 14)
+            cli_help = run_cmd([lang_bin, "help"])
+            if "--icf" not in cli_help.stdout or \
+                    "--min-size" not in cli_help.stdout:
+                fail("lang help does not document --icf/--min-size")
+            # Relocatable output keeps all sections (ICF ignored, like GC).
+            cli_rel = tmp / "cli_icf_rel.o"
+            run_cmd([lang_bin, "link", "--relocatable", "--icf", "-o",
+                     cli_rel, icf_dup_a_o, icf_dup_b_o])
+            if parse_elf(cli_rel.read_bytes())["type"] != ET_REL:
+                fail("lang link --relocatable --icf is not ET_REL")
+            print("PASS: lang link --icf / --min-size CLI flags and help")
+        else:
+            print("SKIP: build/lang not built; CLI --icf flag tests skipped")
 
         # Diagnostics + exit codes.
         rc, diags = run_diag(harness, ["exe", "0", "0", "auto", "-",

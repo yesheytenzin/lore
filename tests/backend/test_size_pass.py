@@ -50,6 +50,16 @@ def main() -> int:
         if run.returncode != 0:
             print(f"FAIL: tests exited {run.returncode}", file=sys.stderr)
             return run.returncode if run.returncode > 0 else 1
+    # The section-level pass is consumed by the built-in linker's ICF path
+    # (src/backend/elf_exec.c); run the link-time integration suite too.
+    link_test = Path(__file__).with_name("test_size_pass_link.py")
+    lr = subprocess.run([sys.executable, str(link_test)], capture_output=True,
+                        text=True)
+    sys.stdout.write(lr.stdout)
+    sys.stderr.write(lr.stderr)
+    if lr.returncode != 0:
+        print("FAIL: size_pass link integration tests failed", file=sys.stderr)
+        return lr.returncode if lr.returncode > 0 else 1
     print("size_pass tests OK")
     return 0
 

@@ -8,6 +8,8 @@
  */
 #include "backend/elf_exec.h"
 
+#include "backend/size_pass.h"
+
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1437,7 +1439,8 @@ const char *elf_reloc_type_name(uint32_t type)
 /* Built-in static linker: parsed input model                             */
 /* --------------------------------------------------------------------- */
 
-typedef struct {
+typedef struct LinkSection LinkSection;
+struct LinkSection {
     int group; /* >=0 merged group, -1 ignored */
     uint64_t out_off;
     uint64_t orig_off; /* pre-GC merged offset */
@@ -1452,7 +1455,9 @@ typedef struct {
     const uint8_t *data;
     const char *name;
     uint8_t alive; /* GC liveness; 1 when GC is disabled */
-} LinkSection;
+    uint8_t icf_folded;  /* folded into icf_rep by ICF */
+    LinkSection *icf_rep; /* representative section when folded */
+};
 
 typedef struct {
     const char *name;
@@ -3363,89 +3368,1286 @@ static void gc_mark_section_by_value(LinkCtx *ctx, int group, uint64_t value,
     }
 }
 
-/* Mark-and-sweep section GC over the merged input model.  Only data-bearing
- * allocated groups (text, rodata, data) are collected; `.bss` sections are
- * retained so common/local-common offsets remain stable. */
-static int gc_sections(LinkCtx *ctx, const ElfLinkOptions *opts,
-                       GlobalSym *entry_g)
+/* --------------------------------------------------------------------- */
+/* Link-time section-level ICF (size_pass-backed)                         */
+/* --------------------------------------------------------------------- */
+
+/* Canonical relocation target for section-level ICF.  Targets that resolve
+ * into an ICF-eligible allocated section are represented item-relative so
+ * equivalent folded sections yield equal targets; every other target (bss,
+ * absolute, undefined, GOT/PLT slot) is pinned by a deterministic key and
+ * modelled in size_pass by a unique phantom constant. */
+typedef enum {
+    ICF_TGT_ITEM = 0,
+    ICF_TGT_PIN_SECTION = 1,
+    ICF_TGT_PIN_GLOBAL = 2,
+    ICF_TGT_PIN_GOT = 3,
+    ICF_TGT_PIN_PLT = 4,
+    ICF_TGT_PIN_ABS = 5,
+    ICF_TGT_PIN_ZERO = 6,
+    ICF_TGT_PIN_UNDEF = 7
+} IcfTargetKind;
+
+typedef struct {
+    IcfTargetKind kind;
+    uint32_t item;        /* ICF_TGT_ITEM: SpInput item index */
+    uint8_t item_is_func; /* ICF_TGT_ITEM: item lives in functions[] */
+    size_t obj;           /* pinned section / GOT owner object */
+    uint32_t sec;         /* pinned section index */
+    uint64_t value;       /* global index, GOT/PLT key, or absolute value */
+    uint32_t sym_index;   /* local GOT symbol index */
+    const char *name;     /* undefined symbol name */
+    uint32_t phantom;     /* phantom SpInput constant index (pinned) */
+    int64_t addend;       /* canonical addend (A + target offset delta) */
+} IcfTarget;
+
+typedef struct {
+    size_t offset; /* offset inside the owning section */
+    SpRelocKind sp_kind;
+    uint32_t type; /* ELF relocation type */
+    IcfTarget tgt;
+} IcfReloc;
+
+typedef struct {
+    IcfTargetKind kind;
+    size_t obj;
+    uint32_t sec;
+    uint64_t value;
+    uint32_t sym_index;
+    const char *name;
+} IcfPhantomKey;
+
+typedef struct {
+    IcfPhantomKey key;
+    uint32_t const_index; /* SpInput constant index */
+} IcfPhantom;
+
+typedef struct {
+    size_t member; /* flat section id */
+    size_t rep;    /* flat section id of representative */
+} IcfFold;
+
+typedef struct {
+    LinkCtx *ctx;
+    int force_plt;
+    size_t total_sections;
+    size_t *obj_base;   /* [obj_count + 1] */
+    size_t *flat_obj;   /* [total_sections] */
+    uint32_t *flat_sec; /* [total_sections] */
+    size_t *rel_first;  /* [total_sections] offset in group reloc vector */
+    size_t *rel_num;    /* [total_sections] relocation count */
+    uint8_t *eligible;  /* [total_sections] */
+    uint32_t *item_of;  /* [total_sections] item index or SP_NO_INDEX */
+    uint8_t *item_is_func;
+    size_t nfunc;
+    size_t nconst;      /* includes phantoms */
+    size_t nconst_real; /* live eligible RODATA/DATA sections */
+    size_t *func_flat;
+    size_t *const_flat;
+    SpFunction *funcs;
+    SpConstant *consts;
+    SpReloc *sp_relocs;
+    IcfReloc *irelocs;
+    size_t nreloc;
+    size_t *reloc_start;
+    size_t *reloc_count;
+    IcfPhantom *phantoms;
+    size_t nphantoms;
+    size_t phantom_cap;
+    uint8_t *phantom_data;
+    size_t *rep_of;  /* [total_sections] canonical representative */
+    uint8_t *folded; /* [total_sections] still folded */
+    IcfFold *folds;
+    size_t nfolds;
+    size_t fold_cap;
+    IcfReloc *scratch;
+    size_t scratch_cap;
+    uint8_t *out_has_phantom;
+} IcfPlan;
+
+static void icf_plan_free(IcfPlan *p)
 {
-    size_t total_sections = 0u;
-    for (size_t oi = 0; oi < ctx->obj_count; oi++) {
-        total_sections += ctx->objs[oi].section_count;
+    if (p == NULL) {
+        return;
     }
-    GcWorkItem *queue = NULL;
-    if (total_sections > 0u) {
-        if (total_sections > SIZE_MAX / sizeof *queue) {
-            return ELF_EXEC_ERR_TOO_LARGE;
+    free(p->obj_base);
+    free(p->flat_obj);
+    free(p->flat_sec);
+    free(p->rel_first);
+    free(p->rel_num);
+    free(p->eligible);
+    free(p->item_of);
+    free(p->item_is_func);
+    free(p->func_flat);
+    free(p->const_flat);
+    free(p->funcs);
+    free(p->consts);
+    free(p->sp_relocs);
+    free(p->irelocs);
+    free(p->reloc_start);
+    free(p->reloc_count);
+    free(p->phantoms);
+    free(p->phantom_data);
+    free(p->rep_of);
+    free(p->folded);
+    free(p->folds);
+    free(p->scratch);
+    free(p->out_has_phantom);
+    memset(p, 0, sizeof *p);
+}
+
+static const LinkSection *icf_section_at(const IcfPlan *p, size_t flat)
+{
+    return &p->ctx->objs[p->flat_obj[flat]].sections[p->flat_sec[flat]];
+}
+
+static LinkSection *icf_section_mut(IcfPlan *p, size_t flat)
+{
+    return &p->ctx->objs[p->flat_obj[flat]].sections[p->flat_sec[flat]];
+}
+
+static int icf_reloc_supported(uint32_t type)
+{
+    switch (type) {
+    case R_X86_64_NONE:
+    case R_X86_64_64:
+    case R_X86_64_PC32:
+    case R_X86_64_PLT32:
+    case R_X86_64_GOTPCREL:
+    case R_X86_64_GOTPCRELX:
+    case R_X86_64_REX_GOTPCRELX:
+    case R_X86_64_32:
+    case R_X86_64_32S:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int icf_sp_kind(uint32_t type, SpRelocKind *out)
+{
+    switch (type) {
+    case R_X86_64_64:
+        *out = SP_RELOC_ABS64;
+        return 1;
+    case R_X86_64_32:
+    case R_X86_64_32S:
+        *out = SP_RELOC_ABS32;
+        return 1;
+    case R_X86_64_PC32:
+    case R_X86_64_PLT32:
+    case R_X86_64_GOTPCREL:
+    case R_X86_64_GOTPCRELX:
+    case R_X86_64_REX_GOTPCRELX:
+        *out = SP_RELOC_PC32;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int icf_phantom_key_eq(const IcfPhantomKey *a,
+                              const IcfPhantomKey *b)
+{
+    if (a->kind != b->kind || a->obj != b->obj || a->sec != b->sec ||
+        a->value != b->value || a->sym_index != b->sym_index) {
+        return 0;
+    }
+    if (a->kind == ICF_TGT_PIN_UNDEF) {
+        const char *na = a->name == NULL ? "" : a->name;
+        const char *nb = b->name == NULL ? "" : b->name;
+        return strcmp(na, nb) == 0;
+    }
+    return 1;
+}
+
+static int icf_add_phantom(IcfPlan *p, const IcfPhantomKey *key,
+                           uint32_t *out_const)
+{
+    for (size_t i = 0; i < p->nphantoms; i++) {
+        if (icf_phantom_key_eq(&p->phantoms[i].key, key)) {
+            *out_const = p->phantoms[i].const_index;
+            return ELF_EXEC_OK;
         }
-        queue = (GcWorkItem *)calloc(total_sections, sizeof *queue);
-        if (queue == NULL) {
+    }
+    if (p->nphantoms == p->phantom_cap) {
+        size_t ncap = p->phantom_cap == 0u ? 8u : p->phantom_cap * 2u;
+        if (ncap < p->phantom_cap ||
+            ncap > SIZE_MAX / sizeof(IcfPhantom)) {
             return ELF_EXEC_ERR_NOMEM;
         }
+        IcfPhantom *q =
+            (IcfPhantom *)realloc(p->phantoms, ncap * sizeof(IcfPhantom));
+        if (q == NULL) {
+            return ELF_EXEC_ERR_NOMEM;
+        }
+        p->phantoms = q;
+        p->phantom_cap = ncap;
     }
-    for (size_t oi = 0; oi < ctx->obj_count; oi++) {
-        LinkObj *obj = &ctx->objs[oi];
-        for (size_t si = 0; si < obj->section_count; si++) {
-            LinkSection *ls = &obj->sections[si];
-            if (ls->group >= 0 && ls->group != GRP_BSS) {
-                ls->alive = 0u;
+    uint64_t idx = (uint64_t)p->nconst_real + (uint64_t)p->nphantoms;
+    if (idx >= (uint64_t)SP_NO_INDEX) {
+        return ELF_EXEC_ERR_TOO_LARGE;
+    }
+    IcfPhantom *ph = &p->phantoms[p->nphantoms];
+    ph->key = *key;
+    ph->const_index = (uint32_t)idx;
+    p->nphantoms++;
+    *out_const = ph->const_index;
+    return ELF_EXEC_OK;
+}
+
+static int icf_bind_phantom(IcfPlan *p, IcfTarget *t)
+{
+    IcfPhantomKey key;
+    memset(&key, 0, sizeof key);
+    key.kind = t->kind;
+    key.obj = t->obj;
+    key.sec = t->sec;
+    key.value = t->value;
+    key.sym_index = t->sym_index;
+    key.name = t->kind == ICF_TGT_PIN_UNDEF ? t->name : NULL;
+    uint32_t const_index = 0u;
+    int rc = icf_add_phantom(p, &key, &const_index);
+    if (rc != ELF_EXEC_OK) {
+        return rc;
+    }
+    t->phantom = const_index;
+    return ELF_EXEC_OK;
+}
+
+/* Map one ELF relocation to a canonical ICF target.  The caller has already
+ * verified that the relocation type is supported for ICF (`icf_reloc_
+ * supported`).  Pinned targets are registered as phantom constants. */
+static int icf_map_target(IcfPlan *p, const LinkReloc *rel, IcfTarget *t)
+{
+    LinkCtx *ctx = p->ctx;
+    memset(t, 0, sizeof *t);
+    t->addend = rel->addend;
+    if (rel->obj_index >= ctx->obj_count) {
+        return ELF_EXEC_ERR_BAD_ELF;
+    }
+    const LinkObj *obj = &ctx->objs[rel->obj_index];
+    if ((size_t)rel->sym_index >= obj->sym_count) {
+        return ELF_EXEC_ERR_BAD_ELF;
+    }
+    const LinkSym *sym = &obj->syms[rel->sym_index];
+
+    /* GOT slots are keyed by the resolved symbol key (SymKey). */
+    if (rel->type == R_X86_64_GOTPCREL ||
+        rel->type == R_X86_64_GOTPCRELX ||
+        rel->type == R_X86_64_REX_GOTPCRELX) {
+        if (sym->bind != STB_LOCAL) {
+            if (sym->global_index < 0) {
+                t->kind = ICF_TGT_PIN_UNDEF;
+                t->name = sym->name;
             } else {
-                ls->alive = 1u;
+                t->kind = ICF_TGT_PIN_GOT;
+                t->obj = SIZE_MAX;
+                t->sym_index = UINT32_MAX;
+                t->value = (uint64_t)sym->global_index;
+            }
+        } else {
+            t->kind = ICF_TGT_PIN_GOT;
+            t->obj = rel->obj_index;
+            t->sym_index = rel->sym_index;
+            t->value = 0u;
+        }
+        return icf_bind_phantom(p, t);
+    }
+
+    int have_def = 0;
+    int have_pin_global = 0;
+    int have_pin_section = 0;
+    int have_abs = 0;
+    int have_zero = 0;
+    int have_undef = 0;
+    int is_global_sym = 0;
+    size_t def_obj = 0u;
+    size_t pin_obj = 0u;
+    size_t gidx = 0u;
+    uint32_t def_sec = UINT32_MAX;
+    uint32_t pin_sec = 0u;
+    uint64_t def_delta = 0u;
+    uint64_t abs_value = 0u;
+    const char *undef_name = "";
+
+    if (sym->bind == STB_LOCAL) {
+        if (sym->group == GRP_BSS) {
+            if (sym->section_index >= obj->section_count) {
+                have_undef = 1;
+                undef_name = sym->name;
+            } else {
+                const LinkSection *bss_ls =
+                    &obj->sections[sym->section_index];
+                have_pin_section = 1;
+                pin_obj = rel->obj_index;
+                pin_sec = sym->section_index;
+                def_delta = sym->value - bss_ls->orig_off;
+            }
+        } else if (sym->group >= 0) {
+            if (sym->section_index >= obj->section_count) {
+                have_undef = 1;
+                undef_name = sym->name;
+            } else {
+                const LinkSection *def_ls =
+                    &obj->sections[sym->section_index];
+                have_def = 1;
+                def_obj = rel->obj_index;
+                def_sec = sym->section_index;
+                def_delta = sym->value - def_ls->orig_off;
+            }
+        } else if (sym->is_abs) {
+            have_abs = 1;
+            abs_value = sym->value;
+        } else {
+            have_undef = 1;
+            undef_name = sym->name;
+        }
+    } else {
+        is_global_sym = 1;
+        if (sym->global_index < 0) {
+            have_undef = 1;
+            undef_name = sym->name;
+        } else {
+            gidx = (size_t)sym->global_index;
+            const GlobalSym *g = &ctx->globals.items[gidx];
+            if (g->defined) {
+                if (g->kind == 2) {
+                    have_abs = 1;
+                    abs_value = g->value;
+                } else if (g->kind == 1 && g->group == GRP_BSS) {
+                    have_pin_global = 1;
+                    def_delta = g->value;
+                } else if (g->kind == 1 && g->group >= 0 &&
+                           g->def_obj < ctx->obj_count &&
+                           (size_t)g->def_section <
+                               ctx->objs[g->def_obj].section_count) {
+                    const LinkSection *def_ls =
+                        &ctx->objs[g->def_obj].sections[g->def_section];
+                    have_def = 1;
+                    def_obj = g->def_obj;
+                    def_sec = g->def_section;
+                    def_delta = g->value >= def_ls->orig_off
+                                    ? g->value - def_ls->orig_off
+                                    : 0u;
+                } else {
+                    have_undef = 1;
+                    undef_name = g->name != NULL ? g->name : sym->name;
+                }
+            } else if (g->bind == STB_WEAK) {
+                have_zero = 1;
+            } else {
+                have_undef = 1;
+                undef_name = g->name != NULL ? g->name : sym->name;
             }
         }
     }
-    size_t head = 0u;
-    size_t tail = 0u;
-    if (entry_g != NULL && entry_g->defined && entry_g->kind == 1 &&
-        entry_g->group >= 0 && entry_g->group != GRP_BSS) {
-        if (entry_g->def_obj < ctx->obj_count &&
-            entry_g->def_section != UINT32_MAX) {
-            gc_mark_section(ctx, entry_g->def_obj, entry_g->def_section,
-                            queue, &tail);
-        }
-        gc_mark_section_by_value(ctx, entry_g->group, entry_g->value, queue,
-                                 &tail);
+
+    /* Under FORCE_PLT, PLT32 calls to defined global text symbols target a
+     * generated PLT stub keyed by the symbol (matching link_executable). */
+    if (rel->type == R_X86_64_PLT32 && p->force_plt && is_global_sym &&
+        have_def && ctx->objs[def_obj].sections[def_sec].group == GRP_TEXT) {
+        t->kind = ICF_TGT_PIN_PLT;
+        t->value = (uint64_t)gidx;
+        t->addend = rel->addend;
+        return icf_bind_phantom(p, t);
     }
-    while (head < tail) {
-        GcWorkItem item = queue[head++];
-        LinkSection *src = &ctx->objs[item.obj].sections[item.sec];
-        int group = src->group;
-        const RelocVec *rv = &ctx->relocs[group];
+
+    int64_t delta = 0;
+    if (have_def || have_pin_global || have_pin_section) {
+        if (def_delta > (uint64_t)INT64_MAX) {
+            /* Defensive: treat unrepresentable offsets as pinned names. */
+            have_def = 0;
+            have_pin_global = 0;
+            have_pin_section = 0;
+            have_abs = 0;
+            have_zero = 0;
+            have_undef = 1;
+            undef_name = sym->name;
+        } else {
+            delta = (int64_t)def_delta;
+        }
+    }
+
+    if (have_def) {
+        const LinkSection *def_ls = &ctx->objs[def_obj].sections[def_sec];
+        if (def_ls->group == GRP_BSS) {
+            if (is_global_sym) {
+                have_pin_global = 1;
+            } else {
+                have_pin_section = 1;
+                pin_obj = def_obj;
+                pin_sec = def_sec;
+            }
+            have_def = 0;
+        } else {
+            size_t flat = p->obj_base[def_obj] + (size_t)def_sec;
+            uint32_t item = p->item_of[flat];
+            if (item != SP_NO_INDEX) {
+                int64_t total = 0;
+                if (rel->addend > 0 && delta > INT64_MAX - rel->addend) {
+                    total = INT64_MAX;
+                } else if (rel->addend < 0 &&
+                           delta < INT64_MIN - rel->addend) {
+                    total = INT64_MIN;
+                } else {
+                    total = rel->addend + delta;
+                }
+                t->kind = ICF_TGT_ITEM;
+                t->item = item;
+                t->item_is_func = p->item_is_func[flat];
+                t->addend = total;
+                return ELF_EXEC_OK;
+            }
+            if (is_global_sym) {
+                have_pin_global = 1;
+            } else {
+                have_pin_section = 1;
+                pin_obj = def_obj;
+                pin_sec = def_sec;
+            }
+            have_def = 0;
+        }
+    }
+
+    if (have_pin_global) {
+        t->kind = ICF_TGT_PIN_GLOBAL;
+        t->value = (uint64_t)gidx;
+        t->addend = rel->addend + delta;
+        return icf_bind_phantom(p, t);
+    }
+    if (have_pin_section) {
+        t->kind = ICF_TGT_PIN_SECTION;
+        t->obj = pin_obj;
+        t->sec = pin_sec;
+        t->addend = rel->addend + delta;
+        return icf_bind_phantom(p, t);
+    }
+    if (have_abs) {
+        t->kind = ICF_TGT_PIN_ABS;
+        t->value = abs_value;
+        t->addend = rel->addend;
+        return icf_bind_phantom(p, t);
+    }
+    if (have_zero) {
+        t->kind = ICF_TGT_PIN_ZERO;
+        t->addend = rel->addend;
+        return icf_bind_phantom(p, t);
+    }
+    (void)have_undef;
+    t->kind = ICF_TGT_PIN_UNDEF;
+    t->name = undef_name;
+    t->addend = rel->addend;
+    return icf_bind_phantom(p, t);
+}
+
+static size_t icf_item_flat(const IcfPlan *p, uint32_t item, int is_func)
+{
+    if (is_func != 0) {
+        if ((size_t)item >= p->nfunc) {
+            return SIZE_MAX;
+        }
+        return p->func_flat[item];
+    }
+    if ((size_t)item >= p->nconst_real) {
+        return SIZE_MAX;
+    }
+    return p->const_flat[item];
+}
+
+static int icf_u64_cmp(uint64_t a, uint64_t b)
+{
+    if (a != b) {
+        return a < b ? -1 : 1;
+    }
+    return 0;
+}
+
+static int icf_target_cmp(const IcfPlan *p, const size_t *rep_of,
+                          const IcfTarget *a, const IcfTarget *b)
+{
+    int ak = a->kind == ICF_TGT_ITEM ? 0 : 1;
+    int bk = b->kind == ICF_TGT_ITEM ? 0 : 1;
+    if (ak != bk) {
+        return ak < bk ? -1 : 1;
+    }
+    if (ak == 0) {
+        size_t fa = icf_item_flat(p, a->item, a->item_is_func);
+        size_t fb = icf_item_flat(p, b->item, b->item_is_func);
+        if (fa < p->total_sections) {
+            fa = rep_of[fa];
+        }
+        if (fb < p->total_sections) {
+            fb = rep_of[fb];
+        }
+        int c = icf_u64_cmp((uint64_t)fa, (uint64_t)fb);
+        if (c != 0) {
+            return c;
+        }
+        return icf_u64_cmp((uint64_t)a->addend, (uint64_t)b->addend);
+    }
+    if (a->kind != b->kind) {
+        return (int)a->kind < (int)b->kind ? -1 : 1;
+    }
+    int c = icf_u64_cmp((uint64_t)a->obj, (uint64_t)b->obj);
+    if (c != 0) {
+        return c;
+    }
+    c = icf_u64_cmp((uint64_t)a->sec, (uint64_t)b->sec);
+    if (c != 0) {
+        return c;
+    }
+    c = icf_u64_cmp(a->value, b->value);
+    if (c != 0) {
+        return c;
+    }
+    c = icf_u64_cmp((uint64_t)a->sym_index, (uint64_t)b->sym_index);
+    if (c != 0) {
+        return c;
+    }
+    if (a->kind == ICF_TGT_PIN_UNDEF) {
+        const char *na = a->name == NULL ? "" : a->name;
+        const char *nb = b->name == NULL ? "" : b->name;
+        int sc = strcmp(na, nb);
+        if (sc != 0) {
+            return sc < 0 ? -1 : 1;
+        }
+    }
+    return icf_u64_cmp((uint64_t)a->addend, (uint64_t)b->addend);
+}
+
+static int icf_rec_cmp(const IcfPlan *p, const size_t *rep_of,
+                       const IcfReloc *a, const IcfReloc *b)
+{
+    if (a->offset != b->offset) {
+        return a->offset < b->offset ? -1 : 1;
+    }
+    if (a->type != b->type) {
+        return a->type < b->type ? -1 : 1;
+    }
+    return icf_target_cmp(p, rep_of, &a->tgt, &b->tgt);
+}
+
+static void icf_merge_sort_recs(const IcfPlan *p, const size_t *rep_of,
+                                IcfReloc *arr, IcfReloc *tmp, size_t lo,
+                                size_t hi)
+{
+    if (hi - lo < 2u) {
+        return;
+    }
+    size_t mid = lo + (hi - lo) / 2u;
+    icf_merge_sort_recs(p, rep_of, arr, tmp, lo, mid);
+    icf_merge_sort_recs(p, rep_of, arr, tmp, mid, hi);
+    size_t i = lo;
+    size_t j = mid;
+    size_t k = lo;
+    while (i < mid && j < hi) {
+        if (icf_rec_cmp(p, rep_of, &arr[i], &arr[j]) <= 0) {
+            tmp[k] = arr[i];
+            i++;
+        } else {
+            tmp[k] = arr[j];
+            j++;
+        }
+        k++;
+    }
+    while (i < mid) {
+        tmp[k] = arr[i];
+        i++;
+        k++;
+    }
+    while (j < hi) {
+        tmp[k] = arr[j];
+        j++;
+        k++;
+    }
+    for (size_t t = lo; t < hi; t++) {
+        arr[t] = tmp[t];
+    }
+}
+
+static int icf_scratch_reserve(IcfPlan *p, size_t n)
+{
+    if (n <= p->scratch_cap) {
+        return ELF_EXEC_OK;
+    }
+    if (n > SIZE_MAX / sizeof(IcfReloc)) {
+        return ELF_EXEC_ERR_TOO_LARGE;
+    }
+    IcfReloc *q = (IcfReloc *)realloc(p->scratch, n * sizeof(IcfReloc));
+    if (q == NULL) {
+        return ELF_EXEC_ERR_NOMEM;
+    }
+    p->scratch = q;
+    p->scratch_cap = n;
+    return ELF_EXEC_OK;
+}
+
+/* Full ELF-accurate equivalence check between two live sections under the
+ * current fold mapping: same group/size, identical sorted relocation records
+ * (offset, ELF type, canonical target) and identical bytes outside the
+ * relocation fields (relocations always overwrite their whole field). */
+static int icf_sections_equiv(IcfPlan *p, size_t flat_a, size_t flat_b)
+{
+    const LinkSection *a = icf_section_at(p, flat_a);
+    const LinkSection *b = icf_section_at(p, flat_b);
+    if (a->group != b->group) {
+        return 0;
+    }
+    if (a->group != GRP_TEXT && a->group != GRP_RODATA) {
+        return 0;
+    }
+    if (!a->alive || !b->alive) {
+        return 0;
+    }
+    if (a->size != b->size || a->size > (uint64_t)SIZE_MAX) {
+        return 0;
+    }
+    size_t size = (size_t)a->size;
+    size_t na = p->reloc_count[flat_a];
+    size_t nb = p->reloc_count[flat_b];
+    if (na != nb) {
+        return 0;
+    }
+    size_t sa = p->reloc_start[flat_a];
+    size_t sb = p->reloc_start[flat_b];
+    if (na > 0u) {
+        int rc = icf_scratch_reserve(p, na);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        icf_merge_sort_recs(p, p->rep_of, p->irelocs + sa, p->scratch, 0u,
+                            na);
+        icf_merge_sort_recs(p, p->rep_of, p->irelocs + sb, p->scratch, 0u,
+                            nb);
+        for (size_t i = 0; i < na; i++) {
+            if (icf_rec_cmp(p, p->rep_of, &p->irelocs[sa + i],
+                            &p->irelocs[sb + i]) != 0) {
+                return 0;
+            }
+        }
+    }
+    size_t pos = 0u;
+    for (size_t i = 0; i < na; i++) {
+        size_t off = p->irelocs[sa + i].offset;
+        size_t width =
+            (size_t)reloc_width(p->irelocs[sa + i].type);
+        if (off > size || width > size - off) {
+            return 0;
+        }
+        if (off > pos) {
+            if (a->data == NULL || b->data == NULL) {
+                return 0;
+            }
+            if (memcmp(a->data + pos, b->data + pos, off - pos) != 0) {
+                return 0;
+            }
+        }
+        if (off + width > pos) {
+            pos = off + width;
+        }
+    }
+    if (pos < size) {
+        if (a->data == NULL || b->data == NULL) {
+            return 0;
+        }
+        if (memcmp(a->data + pos, b->data + pos, size - pos) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int icf_add_fold(IcfPlan *p, size_t member, size_t rep)
+{
+    if (member == rep) {
+        return ELF_EXEC_OK;
+    }
+    if (p->nfolds == p->fold_cap) {
+        size_t ncap = p->fold_cap == 0u ? 8u : p->fold_cap * 2u;
+        if (ncap < p->fold_cap || ncap > SIZE_MAX / sizeof(IcfFold)) {
+            return ELF_EXEC_ERR_NOMEM;
+        }
+        IcfFold *q = (IcfFold *)realloc(p->folds, ncap * sizeof(IcfFold));
+        if (q == NULL) {
+            return ELF_EXEC_ERR_NOMEM;
+        }
+        p->folds = q;
+        p->fold_cap = ncap;
+    }
+    p->folds[p->nfolds].member = member;
+    p->folds[p->nfolds].rep = rep;
+    p->nfolds++;
+    p->folded[member] = 1u;
+    p->rep_of[member] = rep;
+    return ELF_EXEC_OK;
+}
+
+static int icf_build_input(IcfPlan *p, SpInput *input, SpSection sections[3])
+{
+    sections[0].name = "text";
+    sections[0].kind = SP_SECTION_CODE;
+    sections[0].alignment = 1u;
+    sections[0].flags = SP_SECTION_F_RETAIN;
+    sections[1].name = "rodata";
+    sections[1].kind = SP_SECTION_RODATA;
+    sections[1].alignment = 1u;
+    sections[1].flags = SP_SECTION_F_RETAIN;
+    sections[2].name = "data";
+    sections[2].kind = SP_SECTION_DATA;
+    sections[2].alignment = 1u;
+    sections[2].flags = SP_SECTION_F_RETAIN;
+
+    p->funcs = p->nfunc == 0u
+                   ? NULL
+                   : (SpFunction *)calloc(p->nfunc, sizeof(SpFunction));
+    if (p->nfunc > 0u && p->funcs == NULL) {
+        return ELF_EXEC_ERR_NOMEM;
+    }
+    p->consts = p->nconst == 0u
+                    ? NULL
+                    : (SpConstant *)calloc(p->nconst, sizeof(SpConstant));
+    if (p->nconst > 0u && p->consts == NULL) {
+        return ELF_EXEC_ERR_NOMEM;
+    }
+    for (size_t k = 0; k < p->nfunc; k++) {
+        size_t flat = p->func_flat[k];
+        const LinkSection *ls = icf_section_at(p, flat);
+        SpFunction *f = &p->funcs[k];
+        f->name = ls->name != NULL ? ls->name : "";
+        f->section = 0u;
+        f->code = ls->data;
+        f->code_len = (size_t)ls->size;
+        f->alignment = (uint32_t)ls->align;
+        if (p->reloc_count[flat] > 0u) {
+            f->relocs = &p->sp_relocs[p->reloc_start[flat]];
+            f->reloc_count = p->reloc_count[flat];
+        }
+    }
+    for (size_t k = 0; k < p->nconst_real; k++) {
+        size_t flat = p->const_flat[k];
+        const LinkSection *ls = icf_section_at(p, flat);
+        SpConstant *c = &p->consts[k];
+        c->name = ls->name != NULL ? ls->name : "";
+        c->section = ls->group == GRP_RODATA ? 1u : 2u;
+        c->kind = SP_CONST_BLOB;
+        c->data = ls->data;
+        c->len = (size_t)ls->size;
+        c->alignment = (uint32_t)ls->align;
+        if (p->reloc_count[flat] > 0u) {
+            c->relocs = &p->sp_relocs[p->reloc_start[flat]];
+            c->reloc_count = p->reloc_count[flat];
+        }
+    }
+    if (p->nphantoms > 0u) {
+        if (p->nphantoms > SIZE_MAX / 16u) {
+            return ELF_EXEC_ERR_TOO_LARGE;
+        }
+        p->phantom_data = (uint8_t *)calloc(p->nphantoms * 16u, 1u);
+        if (p->phantom_data == NULL) {
+            return ELF_EXEC_ERR_NOMEM;
+        }
+        static const uint8_t k_magic[8] = { 'L', 'A', 'N', 'G', 'I', 'C',
+                                            'F', 0x01 };
+        for (size_t i = 0; i < p->nphantoms; i++) {
+            uint8_t *pd = p->phantom_data + i * 16u;
+            memcpy(pd, k_magic, sizeof k_magic);
+            uint64_t ord = (uint64_t)i;
+            for (unsigned b = 0; b < 8u; b++) {
+                pd[8u + b] = (uint8_t)((ord >> (b * 8u)) & 0xffu);
+            }
+            SpConstant *c = &p->consts[p->nconst_real + i];
+            c->name = "icf.phantom";
+            c->section = 1u;
+            c->kind = SP_CONST_BLOB;
+            c->data = pd;
+            c->len = 16u;
+            c->alignment = 1u;
+        }
+    }
+    memset(input, 0, sizeof *input);
+    input->sections = sections;
+    input->section_count = 3u;
+    input->functions = p->funcs;
+    input->function_count = p->nfunc;
+    input->constants = p->consts;
+    input->constant_count = p->nconst;
+    input->entry_function = SP_NO_INDEX;
+    return ELF_EXEC_OK;
+}
+
+/* Run the size_pass-backed ICF stage over live input sections and mark
+ * folded sections on the linker model.  Folds are re-verified against full
+ * ELF relocation semantics until a fixed point; verification failures
+ * simply un-fold the affected member (deterministic, conservative).
+ * Validation errors from size_pass (for example overlapping relocations)
+ * make ICF a no-op; allocation failures propagate. */
+static int icf_apply(LinkCtx *ctx, const ElfLinkOptions *opts)
+{
+    IcfPlan p;
+    memset(&p, 0, sizeof p);
+    p.ctx = ctx;
+    p.force_plt = (opts->link_flags & ELF_LINK_FLAG_FORCE_PLT) != 0u;
+    SpResult res;
+    size_pass_result_init(&res);
+    int rc = ELF_EXEC_OK;
+    size_t total = 0u;
+    for (size_t oi = 0; oi < ctx->obj_count; oi++) {
+        if (ctx->objs[oi].section_count > SIZE_MAX - total) {
+            return ELF_EXEC_ERR_TOO_LARGE;
+        }
+        total += ctx->objs[oi].section_count;
+    }
+    if (total == 0u) {
+        return ELF_EXEC_OK;
+    }
+    p.total_sections = total;
+    p.obj_base = (size_t *)calloc(ctx->obj_count + 1u, sizeof(size_t));
+    p.flat_obj = (size_t *)calloc(total, sizeof(size_t));
+    p.flat_sec = (uint32_t *)calloc(total, sizeof(uint32_t));
+    p.rel_first = (size_t *)calloc(total, sizeof(size_t));
+    p.rel_num = (size_t *)calloc(total, sizeof(size_t));
+    p.eligible = (uint8_t *)calloc(total, 1u);
+    p.item_of = (uint32_t *)calloc(total, sizeof(uint32_t));
+    p.item_is_func = (uint8_t *)calloc(total, 1u);
+    p.reloc_start = (size_t *)calloc(total, sizeof(size_t));
+    p.reloc_count = (size_t *)calloc(total, sizeof(size_t));
+    p.rep_of = (size_t *)calloc(total, sizeof(size_t));
+    p.folded = (uint8_t *)calloc(total, 1u);
+    if (p.obj_base == NULL || p.flat_obj == NULL || p.flat_sec == NULL ||
+        p.rel_first == NULL || p.rel_num == NULL || p.eligible == NULL ||
+        p.item_of == NULL || p.item_is_func == NULL ||
+        p.reloc_start == NULL || p.reloc_count == NULL ||
+        p.rep_of == NULL || p.folded == NULL) {
+        rc = ELF_EXEC_ERR_NOMEM;
+        goto done;
+    }
+    for (size_t flat = 0; flat < total; flat++) {
+        p.item_of[flat] = SP_NO_INDEX;
+        p.rep_of[flat] = flat;
+    }
+    p.obj_base[0] = 0u;
+    for (size_t oi = 0; oi < ctx->obj_count; oi++) {
+        p.obj_base[oi + 1u] =
+            p.obj_base[oi] + ctx->objs[oi].section_count;
+        for (size_t si = 0; si < ctx->objs[oi].section_count; si++) {
+            size_t flat = p.obj_base[oi] + si;
+            p.flat_obj[flat] = oi;
+            p.flat_sec[flat] = (uint32_t)si;
+        }
+    }
+    /* Relocation sections are parsed in ascending (object, section) order,
+     * so each section's relocations are contiguous in its group vector. */
+    for (int g = 0; g < GRP_BSS; g++) {
+        const RelocVec *rv = &ctx->relocs[g];
         for (size_t ri = 0; ri < rv->count; ri++) {
             const LinkReloc *rel = &rv->items[ri];
-            if (rel->obj_index != item.obj ||
-                rel->src_section != item.sec) {
+            if (rel->obj_index >= ctx->obj_count) {
                 continue;
             }
-            const LinkObj *robj = &ctx->objs[rel->obj_index];
-            if ((size_t)rel->sym_index >= robj->sym_count) {
+            const LinkObj *obj = &ctx->objs[rel->obj_index];
+            if ((size_t)rel->src_section >= obj->section_count) {
                 continue;
             }
-            const LinkSym *s = &robj->syms[rel->sym_index];
-            if (s->bind == STB_LOCAL) {
-                if (s->group >= 0 && s->section_index != UINT32_MAX) {
-                    gc_mark_section(ctx, rel->obj_index, s->section_index,
-                                    queue, &tail);
-                }
-                continue;
+            size_t flat =
+                p.obj_base[rel->obj_index] + (size_t)rel->src_section;
+            if (p.rel_num[flat] == 0u) {
+                p.rel_first[flat] = ri;
             }
-            if (s->global_index < 0 ||
-                (size_t)s->global_index >= ctx->globals.count) {
-                continue;
-            }
-            const GlobalSym *g = &ctx->globals.items[s->global_index];
-            if (!g->defined || g->kind != 1 || g->group < 0) {
-                continue;
-            }
-            if (g->def_obj < ctx->obj_count &&
-                g->def_section != UINT32_MAX) {
-                gc_mark_section(ctx, g->def_obj, g->def_section, queue,
-                                &tail);
-            }
-            gc_mark_section_by_value(ctx, g->group, g->value, queue, &tail);
+            p.rel_num[flat]++;
         }
     }
-    free(queue);
+    /* ICF eligibility depends only on the relocation types of a section. */
+    for (size_t flat = 0; flat < total; flat++) {
+        const LinkSection *ls = icf_section_at(&p, flat);
+        if (!ls->alive) {
+            continue;
+        }
+        if (ls->group != GRP_TEXT && ls->group != GRP_RODATA &&
+            ls->group != GRP_DATA) {
+            continue;
+        }
+        const RelocVec *rv = &ctx->relocs[ls->group];
+        if (p.rel_first[flat] > rv->count ||
+            p.rel_num[flat] > rv->count - p.rel_first[flat]) {
+            continue;
+        }
+        int ok = 1;
+        for (size_t k = 0; k < p.rel_num[flat]; k++) {
+            if (!icf_reloc_supported(
+                    rv->items[p.rel_first[flat] + k].type)) {
+                ok = 0;
+                break;
+            }
+        }
+        p.eligible[flat] = ok != 0 ? 1u : 0u;
+    }
+    size_t nfunc = 0u;
+    size_t nconst_real = 0u;
+    for (size_t flat = 0; flat < total; flat++) {
+        if (!p.eligible[flat]) {
+            continue;
+        }
+        if (icf_section_at(&p, flat)->group == GRP_TEXT) {
+            nfunc++;
+        } else {
+            nconst_real++;
+        }
+    }
+    if (nfunc > (size_t)SP_NO_INDEX - 1u ||
+        nconst_real > (size_t)SP_NO_INDEX - 1u) {
+        rc = ELF_EXEC_ERR_TOO_LARGE;
+        goto done;
+    }
+    p.nfunc = nfunc;
+    p.nconst_real = nconst_real;
+    p.nconst = nconst_real;
+    p.func_flat =
+        nfunc == 0u ? NULL
+                    : (size_t *)calloc(nfunc, sizeof(size_t));
+    p.const_flat =
+        nconst_real == 0u ? NULL
+                          : (size_t *)calloc(nconst_real, sizeof(size_t));
+    if ((nfunc > 0u && p.func_flat == NULL) ||
+        (nconst_real > 0u && p.const_flat == NULL)) {
+        rc = ELF_EXEC_ERR_NOMEM;
+        goto done;
+    }
+    {
+        size_t fi = 0u;
+        size_t ci = 0u;
+        for (size_t flat = 0; flat < total; flat++) {
+            if (!p.eligible[flat]) {
+                continue;
+            }
+            if (icf_section_at(&p, flat)->group == GRP_TEXT) {
+                p.item_of[flat] = (uint32_t)fi;
+                p.item_is_func[flat] = 1u;
+                p.func_flat[fi] = flat;
+                fi++;
+            } else {
+                p.item_of[flat] = (uint32_t)ci;
+                p.item_is_func[flat] = 0u;
+                p.const_flat[ci] = flat;
+                ci++;
+            }
+        }
+    }
+    /* Count non-NONE relocations per eligible section. */
+    size_t nrel = 0u;
+    for (size_t flat = 0; flat < total; flat++) {
+        if (!p.eligible[flat]) {
+            continue;
+        }
+        const LinkSection *ls = icf_section_at(&p, flat);
+        const RelocVec *rv = &ctx->relocs[ls->group];
+        size_t count = 0u;
+        for (size_t k = 0; k < p.rel_num[flat]; k++) {
+            if (rv->items[p.rel_first[flat] + k].type != R_X86_64_NONE) {
+                count++;
+            }
+        }
+        p.reloc_start[flat] = nrel;
+        p.reloc_count[flat] = count;
+        if (count > SIZE_MAX - nrel) {
+            rc = ELF_EXEC_ERR_TOO_LARGE;
+            goto done;
+        }
+        nrel += count;
+    }
+    if (nrel > SIZE_MAX / sizeof(IcfReloc) ||
+        nrel > SIZE_MAX / sizeof(SpReloc)) {
+        rc = ELF_EXEC_ERR_TOO_LARGE;
+        goto done;
+    }
+    p.nreloc = nrel;
+    if (nrel > 0u) {
+        p.sp_relocs = (SpReloc *)calloc(nrel, sizeof(SpReloc));
+        p.irelocs = (IcfReloc *)calloc(nrel, sizeof(IcfReloc));
+        if (p.sp_relocs == NULL || p.irelocs == NULL) {
+            rc = ELF_EXEC_ERR_NOMEM;
+            goto done;
+        }
+    }
+    for (size_t flat = 0; flat < total; flat++) {
+        if (!p.eligible[flat]) {
+            continue;
+        }
+        const LinkSection *ls = icf_section_at(&p, flat);
+        const RelocVec *rv = &ctx->relocs[ls->group];
+        size_t dst = p.reloc_start[flat];
+        for (size_t k = 0; k < p.rel_num[flat]; k++) {
+            const LinkReloc *rel = &rv->items[p.rel_first[flat] + k];
+            if (rel->type == R_X86_64_NONE) {
+                continue;
+            }
+            IcfTarget tgt;
+            rc = icf_map_target(&p, rel, &tgt);
+            if (rc != ELF_EXEC_OK) {
+                goto done;
+            }
+            SpRelocKind sk = SP_RELOC_ABS64;
+            if (!icf_sp_kind(rel->type, &sk)) {
+                rc = ELF_EXEC_ERR_UNSUPPORTED;
+                goto done;
+            }
+            if (rel->input_offset > (uint64_t)SIZE_MAX) {
+                rc = ELF_EXEC_ERR_TOO_LARGE;
+                goto done;
+            }
+            IcfReloc *ir = &p.irelocs[dst];
+            ir->offset = (size_t)rel->input_offset;
+            ir->sp_kind = sk;
+            ir->type = rel->type;
+            ir->tgt = tgt;
+            SpReloc *sr = &p.sp_relocs[dst];
+            sr->offset = (size_t)rel->input_offset;
+            sr->kind = sk;
+            sr->addend = tgt.addend;
+            if (tgt.kind == ICF_TGT_ITEM) {
+                sr->target_kind = tgt.item_is_func != 0u
+                                      ? SP_TARGET_FUNCTION
+                                      : SP_TARGET_CONSTANT;
+                sr->target_index = tgt.item;
+            } else {
+                sr->target_kind = SP_TARGET_CONSTANT;
+                sr->target_index = tgt.phantom;
+            }
+            dst++;
+        }
+        if (dst != p.reloc_start[flat] + p.reloc_count[flat]) {
+            rc = ELF_EXEC_ERR_INVALID;
+            goto done;
+        }
+    }
+    if (nconst_real > (size_t)SP_NO_INDEX - 1u ||
+        p.nphantoms > (size_t)SP_NO_INDEX - 1u -
+                          nconst_real) {
+        rc = ELF_EXEC_ERR_TOO_LARGE;
+        goto done;
+    }
+    p.nconst = nconst_real + p.nphantoms;
+    SpSection sections[3];
+    SpInput input;
+    rc = icf_build_input(&p, &input, sections);
+    if (rc != ELF_EXEC_OK) {
+        goto done;
+    }
+    int sp_rc = size_pass_run(&input, &res);
+    if (sp_rc == SP_ERR_NOMEM) {
+        rc = ELF_EXEC_ERR_NOMEM;
+        goto done;
+    }
+    if (sp_rc != SP_OK) {
+        /* Conservative: unsupported/overlapping input shapes simply do not
+         * fold; the linker itself still validates and applies relocations. */
+        rc = ELF_EXEC_OK;
+        goto done;
+    }
+    for (size_t i = 0; i < p.nfunc; i++) {
+        const SpFunctionAlias *a = &res.function_aliases[i];
+        if (a->alive == 0u || a->output_index == SP_NO_INDEX) {
+            continue;
+        }
+        if (a->representative_input == a->input_index ||
+            (size_t)a->representative_input >= p.nfunc) {
+            continue;
+        }
+        rc = icf_add_fold(&p, p.func_flat[i],
+                          p.func_flat[a->representative_input]);
+        if (rc != ELF_EXEC_OK) {
+            goto done;
+        }
+    }
+    if (p.nphantoms > 0u && res.constant_alias_count > 0u) {
+        size_t nout = res.constant_count;
+        p.out_has_phantom =
+            (uint8_t *)calloc(nout == 0u ? 1u : nout, 1u);
+        if (p.out_has_phantom == NULL) {
+            rc = ELF_EXEC_ERR_NOMEM;
+            goto done;
+        }
+        for (size_t i = 0; i < p.nphantoms; i++) {
+            const SpConstantAlias *a =
+                &res.constant_aliases[nconst_real + i];
+            if (a->alive != 0u && a->output_index < nout) {
+                p.out_has_phantom[a->output_index] = 1u;
+            }
+        }
+    }
+    for (size_t i = 0; i < nconst_real; i++) {
+        size_t flat = p.const_flat[i];
+        if (icf_section_at(&p, flat)->group != GRP_RODATA) {
+            continue;
+        }
+        const SpConstantAlias *a = &res.constant_aliases[i];
+        if (a->alive == 0u || a->output_index == SP_NO_INDEX) {
+            continue;
+        }
+        if (p.out_has_phantom != NULL &&
+            a->output_index < res.constant_count &&
+            p.out_has_phantom[a->output_index] != 0u) {
+            continue;
+        }
+        if (a->representative_input == a->input_index ||
+            (size_t)a->representative_input >= nconst_real) {
+            continue;
+        }
+        size_t rep_flat = p.const_flat[a->representative_input];
+        if (icf_section_at(&p, rep_flat)->group != GRP_RODATA) {
+            continue;
+        }
+        rc = icf_add_fold(&p, flat, rep_flat);
+        if (rc != ELF_EXEC_OK) {
+            goto done;
+        }
+    }
+    /* Fixed point: drop any fold whose ELF-accurate verification fails under
+     * the current mapping (un-folding can invalidate dependent folds). */
+    int changed = 1;
+    while (changed != 0) {
+        changed = 0;
+        for (size_t f = 0; f < p.nfolds; f++) {
+            size_t member = p.folds[f].member;
+            size_t rep = p.folds[f].rep;
+            if (p.folded[member] == 0u || p.rep_of[member] != rep ||
+                p.rep_of[rep] != rep) {
+                continue;
+            }
+            int eq = icf_sections_equiv(&p, member, rep);
+            if (eq < 0) {
+                rc = eq;
+                goto done;
+            }
+            if (eq == 0) {
+                p.rep_of[member] = member;
+                p.folded[member] = 0u;
+                changed = 1;
+            }
+        }
+    }
+    for (size_t f = 0; f < p.nfolds; f++) {
+        size_t member = p.folds[f].member;
+        size_t rep = p.folds[f].rep;
+        if (p.folded[member] == 0u || p.rep_of[member] != rep ||
+            p.rep_of[rep] != rep || member == rep) {
+            continue;
+        }
+        LinkSection *mls = icf_section_mut(&p, member);
+        LinkSection *rls = icf_section_mut(&p, rep);
+        if (mls->group != rls->group || mls->size != rls->size) {
+            continue;
+        }
+        mls->icf_folded = 1u;
+        mls->icf_rep = rls;
+        if (mls->align > rls->align) {
+            rls->align = mls->align;
+        }
+    }
+
+done:
+    size_pass_result_free(&res);
+    icf_plan_free(&p);
+    return rc;
+}
+
+/* Section layout pass: optional mark-and-sweep GC, optional size_pass-
+ * backed ICF, then deterministic compaction, symbol remapping and relocation
+ * remapping.  Only data-bearing allocated groups (text, rodata, data) are
+ * collected; `.bss` sections are retained so common/local-common offsets
+ * remain stable.  Folded ICF sections share their representative's offset,
+ * have zero footprint in the compacted layout, keep their symbols (remapped
+ * to the representative address) and drop their duplicate relocations. */
+static int sections_pass(LinkCtx *ctx, const ElfLinkOptions *opts,
+                         GlobalSym *entry_g, int do_gc, int do_icf)
+{
+    if (do_gc) {
+        size_t total_sections = 0u;
+        for (size_t oi = 0; oi < ctx->obj_count; oi++) {
+            total_sections += ctx->objs[oi].section_count;
+        }
+        GcWorkItem *queue = NULL;
+        if (total_sections > 0u) {
+            if (total_sections > SIZE_MAX / sizeof *queue) {
+                return ELF_EXEC_ERR_TOO_LARGE;
+            }
+            queue = (GcWorkItem *)calloc(total_sections, sizeof *queue);
+            if (queue == NULL) {
+                return ELF_EXEC_ERR_NOMEM;
+            }
+        }
+        for (size_t oi = 0; oi < ctx->obj_count; oi++) {
+            LinkObj *obj = &ctx->objs[oi];
+            for (size_t si = 0; si < obj->section_count; si++) {
+                LinkSection *ls = &obj->sections[si];
+                if (ls->group >= 0 && ls->group != GRP_BSS) {
+                    ls->alive = 0u;
+                } else {
+                    ls->alive = 1u;
+                }
+            }
+        }
+        size_t head = 0u;
+        size_t tail = 0u;
+        if (entry_g != NULL && entry_g->defined && entry_g->kind == 1 &&
+            entry_g->group >= 0 && entry_g->group != GRP_BSS) {
+            if (entry_g->def_obj < ctx->obj_count &&
+                entry_g->def_section != UINT32_MAX) {
+                gc_mark_section(ctx, entry_g->def_obj, entry_g->def_section,
+                                queue, &tail);
+            }
+            gc_mark_section_by_value(ctx, entry_g->group, entry_g->value,
+                                     queue, &tail);
+        }
+        while (head < tail) {
+            GcWorkItem item = queue[head++];
+            LinkSection *src = &ctx->objs[item.obj].sections[item.sec];
+            int group = src->group;
+            const RelocVec *rv = &ctx->relocs[group];
+            for (size_t ri = 0; ri < rv->count; ri++) {
+                const LinkReloc *rel = &rv->items[ri];
+                if (rel->obj_index != item.obj ||
+                    rel->src_section != item.sec) {
+                    continue;
+                }
+                const LinkObj *robj = &ctx->objs[rel->obj_index];
+                if ((size_t)rel->sym_index >= robj->sym_count) {
+                    continue;
+                }
+                const LinkSym *s = &robj->syms[rel->sym_index];
+                if (s->bind == STB_LOCAL) {
+                    if (s->group >= 0 && s->section_index != UINT32_MAX) {
+                        gc_mark_section(ctx, rel->obj_index,
+                                        s->section_index, queue, &tail);
+                    }
+                    continue;
+                }
+                if (s->global_index < 0 ||
+                    (size_t)s->global_index >= ctx->globals.count) {
+                    continue;
+                }
+                const GlobalSym *g =
+                    &ctx->globals.items[s->global_index];
+                if (!g->defined || g->kind != 1 || g->group < 0) {
+                    continue;
+                }
+                if (g->def_obj < ctx->obj_count &&
+                    g->def_section != UINT32_MAX) {
+                    gc_mark_section(ctx, g->def_obj, g->def_section, queue,
+                                    &tail);
+                }
+                gc_mark_section_by_value(ctx, g->group, g->value, queue,
+                                         &tail);
+            }
+        }
+        free(queue);
+    }
+    if (do_icf) {
+        int irc = icf_apply(ctx, opts);
+        if (irc != ELF_EXEC_OK) {
+            return irc;
+        }
+    }
 
     /* Compact each collected group in deterministic input order. */
     for (int g = 0; g < GRP_BSS; g++) {
@@ -3456,6 +4658,14 @@ static int gc_sections(LinkCtx *ctx, const ElfLinkOptions *opts,
             for (size_t si = 0; si < obj->section_count; si++) {
                 LinkSection *ls = &obj->sections[si];
                 if (ls->group != g || !ls->alive) {
+                    continue;
+                }
+                if (ls->icf_folded != 0u) {
+                    if (ls->icf_rep == NULL ||
+                        ls->icf_rep->group != g) {
+                        return ELF_EXEC_ERR_INVALID;
+                    }
+                    ls->out_off = ls->icf_rep->out_off;
                     continue;
                 }
                 uint64_t off = 0u;
@@ -3534,7 +4744,7 @@ static int gc_sections(LinkCtx *ctx, const ElfLinkOptions *opts,
                 continue;
             }
             LinkSection *src = &obj->sections[rel.src_section];
-            if (!src->alive) {
+            if (!src->alive || src->icf_folded != 0u) {
                 continue;
             }
             rel.offset = src->out_off + rel.input_offset;
@@ -3545,7 +4755,6 @@ static int gc_sections(LinkCtx *ctx, const ElfLinkOptions *opts,
         }
         rv->count = keep;
     }
-    (void)opts;
     return ELF_EXEC_OK;
 }
 
@@ -3590,10 +4799,14 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         entry_g->group != GRP_TEXT) {
         return ELF_EXEC_ERR_UNDEFINED;
     }
-    if ((opts->link_flags & ELF_LINK_FLAG_GC_SECTIONS) != 0u) {
-        rc = gc_sections(ctx, opts, entry_g);
-        if (rc != ELF_EXEC_OK) {
-            return rc;
+    {
+        int do_gc = (opts->link_flags & ELF_LINK_FLAG_GC_SECTIONS) != 0u;
+        int do_icf = (opts->link_flags & ELF_LINK_FLAG_ICF_SECTIONS) != 0u;
+        if (do_gc || do_icf) {
+            rc = sections_pass(ctx, opts, entry_g, do_gc, do_icf);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
         }
     }
     uint64_t orig_text_size = ctx->group_size[GRP_TEXT];
@@ -3717,7 +4930,7 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         for (size_t si = 0; si < obj->section_count; si++) {
             const LinkSection *ls = &obj->sections[si];
             if (ls->group < 0 || !ls->alive || ls->data == NULL ||
-                ls->size == 0u) {
+                ls->size == 0u || ls->icf_folded != 0u) {
                 continue;
             }
             uint8_t *dst = NULL;

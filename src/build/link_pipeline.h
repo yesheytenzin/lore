@@ -78,7 +78,15 @@ enum {
     LANG_LINK_FLAG_FORCE_PLT = 1u << 0,
     /* Garbage-collect unreachable allocated input sections for executable
      * output (entry symbol is the root; `.bss` is retained). */
-    LANG_LINK_FLAG_GC_SECTIONS = 1u << 1
+    LANG_LINK_FLAG_GC_SECTIONS = 1u << 1,
+    /* Fold identical live executable sections (ICF) and merge identical
+     * read-only data sections in executable output.  The fold decision is
+     * computed by the section-level size pass (`src/backend/size_pass.{h,c}`)
+     * and verified against the linker's full relocation semantics; symbols
+     * and relocations are rewritten to the surviving representative.  The
+     * `lang link --min-size` CLI flag enables GC + ICF and
+     * `lang link --icf` enables ICF alone.  Ignored for relocatable output. */
+    LANG_LINK_FLAG_ICF = 1u << 2
 };
 
 /* Optional deterministic debug-line row.  `offset` is a byte offset into

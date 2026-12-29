@@ -43,11 +43,13 @@ FFI ABI target and benchmark competitor.
   failure.
 
 `lang link [-o PATH] [--relocatable] [--entry SYM] [--force-plt]
-[--gc-sections] [--json] <object.o|lib.a>...` links ELF64 x86-64 relocatable
-objects and Unix `ar` archives (`.a`, ELF64 ET_REL members extracted on
-demand) with the built-in static linker (sections/symbols/relocations/PLT/GOT,
-optional executable section GC, deterministic atomic output).  Relocation
-failures report type, section, offset and symbol.
+[--gc-sections] [--icf] [--min-size] [--json] <object.o|lib.a>...` links ELF64
+x86-64 relocatable objects and Unix `ar` archives (`.a`, ELF64 ET_REL members
+extracted on demand) with the built-in static linker
+(sections/symbols/relocations/PLT/GOT, optional executable section GC,
+optional `--icf` identical-section folding backed by
+`src/backend/size_pass.c`, `--min-size` = GC + ICF, deterministic atomic
+output).  Relocation failures report type, section, offset and symbol.
 
 `lang run` uses the bytecode VM interpreter for conformance/development.
 `lang build` produces freestanding native x86-64 ELF executables with raw
@@ -262,8 +264,10 @@ to a fixed-name object.
   executable) selected by `--backend=fast`.
 - `src/ir/min_size.{h,c}` implements the `--min-size` IR pass (CFG dead-block and
   pure dead-expression cleanup, unused local/type compaction, fixed-point dead
-  globals/strings, duplicate string merge, identical-function folding); `src/backend/size_pass.{h,c}` remains the section-level
-  GC/ICF/compact-layout foundation.
+  globals/strings, duplicate string merge, identical-function folding) used by
+  `lang build --min-size`; `src/backend/size_pass.{h,c}` is the section-level
+  GC/ICF/compact-layout foundation and is wired into the built-in linker's
+  link-time ICF path (`lang link --icf` / `lang link --min-size`).
 - `src/build/link_pipeline.{h,c}` wraps `src/backend/elf_exec.{h,c}` with the
   CLI-ready static linker pipeline used by `lang link`.
 - `src/runtime/librt.h` ABI v3 provides 8/16/32/64-bit atomics (including
@@ -354,8 +358,18 @@ functions reachable from `main`.
 - No array return types or struct/enum generic instances; zero-length arrays
   have IR length 0 for bounds checks; empty structs have a placeholder field.
 - Generated string concatenation allocates heap memory and does not free it.
-- The section-level size pass (`src/backend/size_pass.{h,c}`) remains a
-  standalone foundation; the CLI `--min-size` path uses `src/ir/min_size.c`.
+- Build-time `lang build --min-size` uses the IR pass `src/ir/min_size.c`.
+  Link-time minimization (`lang link --icf` / `lang link --min-size`,
+  `ELF_LINK_FLAG_ICF_SECTIONS` / `LANG_LINK_FLAG_ICF`) is section-granular and
+  size_pass-backed through `src/backend/elf_exec.c`: ICF folds identical live
+  `.text*` and `.rodata*` input sections with symbol/relocation rewriting and
+  ELF-accurate fixed-point verification, while the linker's own section GC
+  handles `--gc-sections` and `--min-size` dead removal. Functions fold
+  individually only when emitted in separate `.text.*` sections (the direct
+  backend emits one `.text` per object, so direct objects fold whole-`.text`
+  duplicates across objects); `.bss` is retained, writable data is never
+  folded, relocatable output ignores GC/ICF, and the size pass's packed
+  layout/size report is not used as the final image layout.
 - Direct, ARM64 and LLVM binaries are deterministic for identical inputs;
   direct and ARM64 objects/executables carry `.debug_line` using the attached
   source path (relative paths are normalized; absolute host directories are

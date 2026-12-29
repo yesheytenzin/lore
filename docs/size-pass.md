@@ -4,7 +4,9 @@
 `--min-size` pipeline (`plan/05-backends.md` §4, checklist item 14). It is a
 pure, deterministic, self-contained C11 pass over a generic section /
 function / constant / relocation description. It does not emit ELF itself;
-the existing and future ELF writers consume its result.
+its result is consumed by the built-in static linker's link-time ICF path
+(`src/backend/elf_exec.c`, `--icf` / `--min-size`) and is available to any
+future executable/object writer as described below.
 
 ## Pipeline
 
@@ -131,6 +133,46 @@ zero count by design; all call sites guard on the requested count).
   section header table are required for size mode; the report can feed size
   budget receipts.
 
+## Link-time consumer (production path)
+
+`src/backend/elf_exec.c` consumes this pass for link-time section ICF:
+
+- `ELF_LINK_FLAG_ICF_SECTIONS` (`LANG_LINK_FLAG_ICF`, CLI `lang link --icf`)
+  folds live executable/read-only section duplicates;
+- `ELF_LINK_FLAG_GC_SECTIONS | ELF_LINK_FLAG_ICF_SECTIONS`
+  (`LANG_LINK_FLAG_GC_SECTIONS | LANG_LINK_FLAG_ICF`, CLI `lang link
+  --min-size`) first garbage-collects unreachable sections with the
+  linker's section GC, then folds the surviving duplicates.
+
+The adapter in `elf_exec.c` builds an `SpInput` from the live allocated input
+sections: each live `.text*` section becomes one `SpFunction` (CODE) and each
+live `.rodata*`/`.data*` section becomes one `SpConstant` (RODATA/DATA), with
+all three output sections marked `SP_SECTION_F_RETAIN` so the linker's GC
+decision is preserved. Relocations are mapped as `R_X86_64_64` → `ABS64`,
+`R_X86_64_32`/`32S` → `ABS32`, and `R_X86_64_PC32`/`PLT32`/`GOTPCREL`/
+`GOTPCRELX`/`REX_GOTPCRELX` → `PC32`. Targets that resolve into an eligible
+allocated section are represented item-relative (the target offset is folded
+into the canonical addend); `.bss`, absolute, undefined, GOT-slot and
+(FORCE_PLT) PLT-stub targets are pinned by deterministic keys and modelled as
+unique 16-byte phantom constants. `size_pass_run()` then computes the exact
+greatest-fixed-point fold classes (including recursive clones and wrapper/
+callee chains).
+
+Before applying a fold, the linker re-verifies each candidate pair against
+full ELF relocation semantics under the current fold map: equal group/size,
+identical sorted (offset, ELF relocation type, canonical target, addend)
+records and identical non-relocation bytes. Verification runs to a fixed
+point, so an un-fold invalidates only dependent folds (deterministic and
+conservative). Applied folds mark duplicate sections as folded onto their
+representative: the representative is laid out with the maximum member
+alignment, folded sections take the representative's offset with zero
+footprint, symbols defined in folded sections (including globals) are
+rewritten to the representative address, and duplicate relocations in folded
+sections are dropped. Writable `.data` sections are never folded even though
+`size_pass` can merge identical DATA constants; only `.rodata` constant
+classes without phantom members are used. Relocatable output ignores the ICF
+flag, matching the GC flag.
+
 ## Tests
 
 `tests/backend/test_size_pass.c` verifies dead stripping (functions,
@@ -138,6 +180,16 @@ constants, sections, symbols), ICF with relocations and duplicate constants,
 recursive-clone folding, string/blob deduplication with alignment and
 permission-class safety, deterministic results (including normalized reloc
 ordering), packed-layout/report accounting, and validation failures.
+
+`tests/backend/test_size_pass_link.py` (also run by
+`tests/backend/test_size_pass.py`) compiles the built-in linker with
+`size_pass.c` and verifies the production path: dead section removal plus
+identical function folding with GC+ICF, alias symbol and relocation rewriting,
+fixed-point folding through targets (wrappers/callees, recursive clones,
+ABS64 pointer tables), conservative non-folding (different bytes/targets/
+addends, writable data, different bss targets, FORCE_PLT symbol keys),
+GOTPCREL handling, cross-object local section-symbol relocations,
+deterministic output and execution parity.
 
 Run manually from the repository root:
 
@@ -149,20 +201,31 @@ cc -std=c11 -Isrc -Wall -Wextra -Wpedantic -Wshadow -Wconversion \
 /tmp/test_size_pass
 ```
 
-or with the strict-flag Python wrapper:
+or with the strict-flag Python wrapper (unit tests plus link integration):
 
 ```sh
 python3 tests/backend/test_size_pass.py
 ```
 
-## Scope / next steps
+## Scope and residual limitations
 
-`src/backend/size_pass.{h,c}` is the section-level GC/ICF/compact-layout
-foundation and remains standalone. The CLI `--min-size` path uses the IR-level
-pass in `src/ir/min_size.{h,c}` (CFG dead blocks, dead/pure expressions,
-unused locals/types, globals/strings, duplicate folding), and `lang link
---gc-sections` performs link-time section GC independently of this API.
+`src/backend/size_pass.{h,c}` is wired into the deterministic production
+link path (`lang link --icf` and `lang link --min-size`). `lang build
+--min-size` still uses the IR-level pass in `src/ir/min_size.{h,c}` (CFG dead
+blocks, dead/pure expressions, unused locals/types, globals/strings, duplicate
+folding). At link time, `--gc-sections` alone uses the linker's own section GC;
+`--min-size` runs that GC and then routes the ICF fold decision through
+`size_pass_run()`. The pass's packed layout and size report are not used as
+the final ELF image layout (the linker keeps its own W^X segment layout); the
+consumer uses the alias/class result only.
 
-The section pass itself does not do `-Oz`-class instruction selection, cold
-path outlining, enum/struct layout packing, linker-script segment placement,
-or emit ELF sections.
+Link-time ICF is section-granular: functions must live in separate `.text.*`
+sections to fold individually (the direct backend emits one `.text` section
+per object, so direct objects only fold whole-`.text` duplicates across
+objects unless function sections are emitted). Sections containing
+`R_X86_64_PC64` or unknown relocation types are excluded from folding
+(conservative), `.bss` is retained, writable data is never folded, and
+`--min-size`/`--icf` only affect executable output. The section pass itself
+does not do `-Oz`-class instruction selection, cold path outlining,
+enum/struct layout packing, linker-script segment placement, or emit ELF
+sections.

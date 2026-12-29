@@ -28,6 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 BACKEND = SRC / "backend" / "elf_exec.c"
+SIZE_PASS = SRC / "backend" / "size_pass.c"
 HARNESS = ROOT / "tests" / "backend" / "elf_exec_harness.c"
 
 CFLAGS = [
@@ -88,7 +89,8 @@ def run_cmd(cmd, cwd=None, expect=0):
 def compile_harness(tmp: Path) -> Path:
     cc = os.environ.get("CC", "cc")
     out = tmp / "elf_exec_harness"
-    cmd = [cc, *CFLAGS, str(BACKEND), str(HARNESS), "-o", str(out)]
+    cmd = [cc, *CFLAGS, str(BACKEND), str(SIZE_PASS), str(HARNESS),
+           "-o", str(out)]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         print(res.stdout)
@@ -870,6 +872,142 @@ def main():
                  gc_main_o, gc_dead_o])
         if gc_bin2.read_bytes() != gc_bin.read_bytes():
             fail("--gc-sections output is not deterministic")
+
+        # ---------------- section ICF (--icf / --min-size) -------------
+        icf_dup_a = Obj()
+        icf_dup_a.text = bytes([0xb8, 7, 0, 0, 0, 0xc3])
+        icf_dup_a.sym("dup_a", "text", 0, len(icf_dup_a.text), "global",
+                      "func")
+        icf_dup_a_o = tmp / "icf_dup_a.o"
+        icf_dup_a_o.write_bytes(icf_dup_a.build())
+        icf_dup_b = Obj()
+        icf_dup_b.text = icf_dup_a.text
+        icf_dup_b.sym("dup_b", "text", 0, len(icf_dup_b.text), "global",
+                      "func")
+        icf_dup_b_o = tmp / "icf_dup_b.o"
+        icf_dup_b_o.write_bytes(icf_dup_b.build())
+        icf_main = Obj()
+        icf_main.text = bytes([0x48, 0x83, 0xec, 0x08,
+                               0xe8, 0, 0, 0, 0,
+                               0x89, 0xc7,
+                               0xe8, 0, 0, 0, 0,
+                               0x01, 0xf8,
+                               0x48, 0x83, 0xc4, 0x08,
+                               0xc3])
+        icf_main.sym("main", "text", 0, len(icf_main.text), "global",
+                     "func")
+        icf_main.sym("dup_a", "undef", 0, 0, "global", "notype")
+        icf_main.sym("dup_b", "undef", 0, 0, "global", "notype")
+        icf_main.reloc("text", 5, "dup_a", R_X86_64_PLT32, -4)
+        icf_main.reloc("text", 12, "dup_b", R_X86_64_PLT32, -4)
+        icf_main_o = tmp / "icf_main.o"
+        icf_main_o.write_bytes(icf_main.build())
+        icf_dead = Obj()
+        icf_dead.text = bytes([0xb8, 99, 0, 0, 0, 0xc3])
+        icf_dead.rodata = b"DEAD"
+        icf_dead.sym("dead", "text", 0, len(icf_dead.text), "global",
+                     "func")
+        icf_dead.sym("dead_msg", "rodata", 0, 4, "local", "object")
+        icf_dead_o = tmp / "icf_dead.o"
+        icf_dead_o.write_bytes(icf_dead.build())
+        icf_objs = [icf_main_o, icf_dup_a_o, icf_dup_b_o, icf_dead_o]
+        icf_plain = tmp / "icf_plain.bin"
+        run_cmd([harness, "link-exe", icf_plain, "3", "0", "auto",
+                 "-", *icf_objs])
+        icf_only = tmp / "icf_only.bin"
+        run_cmd([harness, "link-exe", icf_only, "3", "4", "auto",
+                 "-", *icf_objs])
+        icf_gc = tmp / "icf_gc.bin"
+        run_cmd([harness, "link-exe", icf_gc, "3", "6", "auto",
+                 "-", *icf_objs])
+        pinfo = check_exec_invariants(icf_plain.read_bytes(),
+                                      expect_writable=False)
+        iinfo = check_exec_invariants(icf_only.read_bytes(),
+                                      expect_writable=False)
+        ginfo = check_exec_invariants(icf_gc.read_bytes(),
+                                      expect_writable=False)
+        if pinfo["symtab"]["dup_a"]["value"] == \
+                pinfo["symtab"]["dup_b"]["value"]:
+            fail("plain link folded duplicate functions")
+        if iinfo["symtab"]["dup_a"]["value"] != \
+                iinfo["symtab"]["dup_b"]["value"]:
+            fail("--icf did not fold identical function sections")
+        if ginfo["symtab"]["dup_a"]["value"] != \
+                ginfo["symtab"]["dup_b"]["value"]:
+            fail("--gc-sections --icf did not fold identical functions")
+        if "dead" in ginfo["symtab"]:
+            fail("--gc-sections --icf kept dead symbol")
+        if "dead" not in iinfo["symtab"]:
+            fail("--icf without GC dropped a live symbol")
+        if section_by_name(iinfo, ".text")["size"] >= \
+                section_by_name(pinfo, ".text")["size"]:
+            fail("--icf did not shrink .text")
+        if section_by_name(ginfo, ".text")["size"] >= \
+                section_by_name(iinfo, ".text")["size"]:
+            fail("--gc-sections --icf did not shrink .text further")
+        for icf_path in (icf_plain, icf_only, icf_gc):
+            os.chmod(icf_path, 0o755)
+            run_exe(icf_path, b"", 14)
+        icf_gc2 = tmp / "icf_gc2.bin"
+        run_cmd([harness, "link-exe", icf_gc2, "3", "6", "auto",
+                 "-", *icf_objs])
+        if icf_gc2.read_bytes() != icf_gc.read_bytes():
+            fail("--icf output is not deterministic")
+
+        # Fixed-point folding through relocation targets across objects.
+        fp_main = Obj()
+        fp_main.text = icf_main.text
+        fp_main.sym("main", "text", 0, len(fp_main.text), "global",
+                    "func")
+        fp_main.sym("wrap_a", "undef", 0, 0, "global", "notype")
+        fp_main.sym("wrap_b", "undef", 0, 0, "global", "notype")
+        fp_main.reloc("text", 5, "wrap_a", R_X86_64_PLT32, -4)
+        fp_main.reloc("text", 12, "wrap_b", R_X86_64_PLT32, -4)
+        fp_main_o = tmp / "fp_main.o"
+        fp_main_o.write_bytes(fp_main.build())
+        wrapper_body = bytes([0x48, 0x83, 0xec, 0x08,
+                              0xe8, 0, 0, 0, 0,
+                              0x48, 0x83, 0xc4, 0x08, 0xc3])
+        fp_objs = [fp_main_o]
+        for suf, value in (("a", 9), ("b", 9)):
+            wrap = Obj()
+            wrap.text = wrapper_body
+            wrap.sym(f"wrap_{suf}", "text", 0, len(wrap.text),
+                     "global", "func")
+            wrap.sym(f"help_{suf}", "undef", 0, 0, "global", "notype")
+            wrap.reloc("text", 5, f"help_{suf}", R_X86_64_PLT32, -4)
+            wp = tmp / f"fp_wrap_{suf}.o"
+            wp.write_bytes(wrap.build())
+            fp_objs.append(wp)
+            helper = Obj()
+            helper.text = bytes([0xb8, value, 0, 0, 0, 0xc3])
+            helper.sym(f"help_{suf}", "text", 0, len(helper.text),
+                       "global", "func")
+            hp = tmp / f"fp_help_{suf}.o"
+            hp.write_bytes(helper.build())
+            fp_objs.append(hp)
+        fp_plain = tmp / "fp_plain.bin"
+        run_cmd([harness, "link-exe", fp_plain, "3", "0", "auto",
+                 "-", *fp_objs])
+        fp_icf = tmp / "fp_icf.bin"
+        run_cmd([harness, "link-exe", fp_icf, "3", "4", "auto",
+                 "-", *fp_objs])
+        fp_ninfo = check_exec_invariants(fp_plain.read_bytes(),
+                                         expect_writable=False)
+        fp_iinfo = check_exec_invariants(fp_icf.read_bytes(),
+                                         expect_writable=False)
+        if fp_iinfo["symtab"]["help_a"]["value"] != \
+                fp_iinfo["symtab"]["help_b"]["value"]:
+            fail("fixed-point ICF did not fold identical helpers")
+        if fp_iinfo["symtab"]["wrap_a"]["value"] != \
+                fp_iinfo["symtab"]["wrap_b"]["value"]:
+            fail("fixed-point ICF did not fold equivalent wrappers")
+        if section_by_name(fp_iinfo, ".text")["size"] >= \
+                section_by_name(fp_ninfo, ".text")["size"]:
+            fail("fixed-point ICF did not shrink .text")
+        os.chmod(fp_icf, 0o755)
+        run_exe(fp_icf, b"", 18)
+        print("PASS: --icf section folding, GC+ICF, aliases, determinism")
 
         # ---------------- relocation overflow diagnostics --------------
         ov = Obj()

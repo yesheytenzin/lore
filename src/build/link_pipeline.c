@@ -89,8 +89,9 @@
 #define LP_KNOWN_OPTIONS \
     ((unsigned)(LANG_LINK_OPT_SECTION_TABLE | \
                 LANG_LINK_OPT_SYMBOL_TABLE | LANG_LINK_OPT_DEBUG_LINE))
-#define LP_KNOWN_LINK_FLAGS \
-    ((unsigned)(LANG_LINK_FLAG_FORCE_PLT | LANG_LINK_FLAG_GC_SECTIONS))
+#define LP_KNOWN_LINK_FLAGS                                             \
+    ((unsigned)(LANG_LINK_FLAG_FORCE_PLT | LANG_LINK_FLAG_GC_SECTIONS | \
+                LANG_LINK_FLAG_ICF))
 
 enum {
     LP_GRP_NONE = -1,

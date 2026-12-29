@@ -105,9 +105,12 @@ static void print_help(FILE *out) {
           "        [--bolt-profile=PATH] [--llvm-report] [-o PATH] <file>\n"
           "                                   lower, verify, emit/compile\n"
           "  link [-o PATH] [--relocatable] [--entry SYM] [--force-plt]\n"
-          "       [--gc-sections] [--json] <object.o|lib.a>...\n"
+          "       [--gc-sections] [--icf] [--min-size] [--json]\n"
+          "       <object.o|lib.a>...\n"
           "                                   link ELF64 x86-64 objects/archives\n"
-          "                                   (built-in linker)\n"
+          "                                   (built-in linker; --icf folds identical\n"
+          "                                   sections via size_pass, --min-size\n"
+          "                                   enables section GC + ICF)\n"
           "  verify [--list] [--json] [--waivers FILE] <file>\n"
           "                                   contract/refinement obligations\n"
           "  fmt [--check] [--write] [--json] [--config FILE] [--width N]\n"
@@ -1401,6 +1404,8 @@ static int cmd_link(int argc, char **argv) {
   int relocatable = 0;
   int force_plt = 0;
   int gc_sections = 0;
+  int icf = 0;
+  int min_size = 0;
   int json = 0;
   const char **objs = (const char **)malloc((size_t)(argc + 1) * sizeof(char *));
   if (objs == NULL) {
@@ -1424,6 +1429,10 @@ static int cmd_link(int argc, char **argv) {
       force_plt = 1;
     } else if (strcmp(a, "--gc-sections") == 0) {
       gc_sections = 1;
+    } else if (strcmp(a, "--icf") == 0) {
+      icf = 1;
+    } else if (strcmp(a, "--min-size") == 0) {
+      min_size = 1;
     } else if (strcmp(a, "--json") == 0) {
       json = 1;
     } else if (a[0] == '-') {
@@ -1460,8 +1469,11 @@ static int cmd_link(int argc, char **argv) {
   if (force_plt) {
     opts.link_flags |= LANG_LINK_FLAG_FORCE_PLT;
   }
-  if (gc_sections) {
+  if (gc_sections || min_size) {
     opts.link_flags |= LANG_LINK_FLAG_GC_SECTIONS;
+  }
+  if (icf || min_size) {
+    opts.link_flags |= LANG_LINK_FLAG_ICF;
   }
   LinkDiagState dstate;
   dstate.json = json;
