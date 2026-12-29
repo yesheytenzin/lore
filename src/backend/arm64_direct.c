@@ -120,8 +120,10 @@ typedef struct Cg {
   int failed;
   A64Label trap_r0001;
   A64Label trap_r0002;
+  A64Label trap_cast;
   A64Label trap_r0003;
   A64Label trap_assert;
+  A64Label trap_oom;
 } Cg;
 
 static void cg_fail(Cg *cg, const char *msg) {
@@ -742,10 +744,14 @@ static const char k_msg_r0001[] =
     "lang: runtime error [R0001]: index out of bounds\n";
 static const char k_msg_r0002[] =
     "lang: runtime error [R0002]: integer overflow\n";
+static const char k_msg_cast_range[] =
+    "lang: runtime error [R0002]: cast out of range\n";
 static const char k_msg_r0003[] =
     "lang: runtime error [R0003]: divide by zero\n";
 static const char k_msg_assert[] =
     "lang: runtime error: assertion failed\n";
+static const char k_msg_oom[] =
+    "lang: runtime error: out of memory\n";
 
 static int cg_literal(Cg *cg, const char *name, const char *bytes,
                       size_t len) {
@@ -828,10 +834,14 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
                    sizeof(k_msg_r0001) - 1u);
   (void)cg_literal(cg, "lang_msg_R0002", k_msg_r0002,
                    sizeof(k_msg_r0002) - 1u);
+  (void)cg_literal(cg, "lang_msg_cast_range", k_msg_cast_range,
+                   sizeof(k_msg_cast_range) - 1u);
   (void)cg_literal(cg, "lang_msg_R0003", k_msg_r0003,
                    sizeof(k_msg_r0003) - 1u);
   (void)cg_literal(cg, "lang_msg_assert", k_msg_assert,
                    sizeof(k_msg_assert) - 1u);
+  (void)cg_literal(cg, "lang_msg_oom", k_msg_oom,
+                   sizeof(k_msg_oom) - 1u);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1346,6 +1356,25 @@ static uint32_t enum_total_payloads(const LangIrModule *mod,
   return total;
 }
 
+static int a64_cast_target_unsigned(uint32_t target_kind, uint32_t dst_type) {
+  switch (target_kind) {
+    case (uint32_t)LANG_TYPE_U8:
+    case (uint32_t)LANG_TYPE_U16:
+    case (uint32_t)LANG_TYPE_U32:
+    case (uint32_t)LANG_TYPE_U64:
+    case (uint32_t)LANG_TYPE_USIZE:
+      return 1;
+    case (uint32_t)LANG_TYPE_I8:
+    case (uint32_t)LANG_TYPE_I16:
+    case (uint32_t)LANG_TYPE_I32:
+    case (uint32_t)LANG_TYPE_I64:
+    case (uint32_t)LANG_TYPE_ISIZE:
+      return 0;
+    default:
+      return dst_type == LIR_T_U32 || dst_type == LIR_T_U64;
+  }
+}
+
 /* Emit integer conversion/cast in x9 (input and output) for source IR type
  * src_type and target described by `in`. */
 static void emit_cast_value(FnGen *g, const LangIrInstr *in,
@@ -1355,6 +1384,7 @@ static void emit_cast_value(FnGen *g, const LangIrInstr *in,
   uint32_t target_kind = in->a;
   int src_is_f64 = src_type == LIR_T_F64;
   int dst_is_f64 = dst_type == LIR_T_F64;
+  int target_unsigned = a64_cast_target_unsigned(target_kind, dst_type);
 
   if (target_kind == (uint32_t)LANG_TYPE_U8 ||
       target_kind == (uint32_t)LANG_TYPE_U16 ||
@@ -1362,7 +1392,8 @@ static void emit_cast_value(FnGen *g, const LangIrInstr *in,
       target_kind == (uint32_t)LANG_TYPE_I16) {
     if (src_is_f64) {
       e_mov_reg(cg, A64_X0, A64_X9);
-      e_bl_symbol(cg, "__lang_rt_f64_to_i64");
+      e_mov_imm(cg, A64_X1, target_unsigned ? 1u : 0u);
+      e_bl_symbol(cg, "__lang_rt_f64_to_int");
       e_mov_reg(cg, A64_X9, A64_X0);
     }
     if (target_kind == (uint32_t)LANG_TYPE_U8) {
@@ -1378,11 +1409,18 @@ static void emit_cast_value(FnGen *g, const LangIrInstr *in,
     }
     return;
   }
-  if (src_type == dst_type) {
+  if (src_type == dst_type &&
+      !(dst_is_f64 && target_kind == (uint32_t)LANG_TYPE_F32)) {
     return;
   }
   if (dst_is_f64) {
+    int f32_round = target_kind == (uint32_t)LANG_TYPE_F32;
     if (src_is_f64) {
+      if (f32_round) {
+        e_mov_reg(cg, A64_X0, A64_X9);
+        e_bl_symbol(cg, "__lang_rt_f64_round_f32");
+        e_mov_reg(cg, A64_X9, A64_X0);
+      }
       return;
     }
     int src_signed = lang_ir_type_is_signed(g->mod, src_type);
@@ -1391,6 +1429,9 @@ static void emit_cast_value(FnGen *g, const LangIrInstr *in,
       e_bl_symbol(cg, "__lang_rt_f64_from_i64");
     } else {
       e_bl_symbol(cg, "__lang_rt_f64_from_u64");
+    }
+    if (f32_round) {
+      e_bl_symbol(cg, "__lang_rt_f64_round_f32");
     }
     e_mov_reg(cg, A64_X9, A64_X0);
     return;
@@ -1408,7 +1449,8 @@ static void emit_cast_value(FnGen *g, const LangIrInstr *in,
       return;
     }
     e_mov_reg(cg, A64_X0, A64_X9);
-    e_bl_symbol(cg, "__lang_rt_f64_to_i64");
+    e_mov_imm(cg, A64_X1, target_unsigned ? 1u : 0u);
+    e_bl_symbol(cg, "__lang_rt_f64_to_int");
     e_mov_reg(cg, A64_X9, A64_X0);
   }
   if (dst_type == LIR_T_BOOL) {
@@ -1763,6 +1805,7 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
     case LIR_B_STR_LEN:
       emit_load_stack(g, base, A64_X0);
       emit_ld_off(cg, A64_X0, A64_X0, 8);
+      emit_zext32(cg, A64_X0, A64_X0);
       break;
     case LIR_B_STR_CONCAT:
       emit_load_stack(g, base, A64_X0);
@@ -2286,6 +2329,10 @@ static void emit_rt_alloc(Cg *cg) {
   e_mov_imm(cg, A64_X5, 0u);
   e_mov_imm(cg, A64_X8, 222u);
   e_svc(cg, 0u);
+  /* Linux mmap returns -errno in x0 on failure; do not turn it into a heap
+   * pointer. */
+  e_lsr_imm(cg, A64_X15, A64_X0, 63u);
+  e_cbnz(cg, A64_X15, cg->trap_oom);
   TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_SP, 0u));
   TRY(cg, a64_ldr_imm(cg->code, A64_X14, A64_SP, 8u));
   e_add_imm(cg, A64_SP, A64_SP, 16u, 0u);
@@ -2856,55 +2903,189 @@ static void emit_rt_mul_wide(Cg *cg) {
   e_ret(cg);
 }
 
-/* f64 -> signed i64 truncation (cvttsd2si-like indefinite INT64_MIN). */
-static void emit_rt_f64_to_i64(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_f64_to_i64", 0, 1);
+/* f64 -> integer conversion with Lang VM cast semantics:
+ * x0 = f64 bits, x1 = 0 (signed target) or 1 (unsigned target).
+ * Returns the VM cast integer value (pre-narrowing) in x0.
+ * NaN/infinity and values outside [-2^63, 2^64) trap R0002; signed
+ * out-of-signed-range [2^63,2^64) yields INT64_MIN like x86 cvttsd2si;
+ * unsigned targets map negative finite values to 0 and support [0,2^64). */
+static void emit_rt_f64_to_int(Cg *cg) {
+  (void)cg_begin_code(cg, "__lang_rt_f64_to_int", 0, 1);
+  A64Label l_check_e = cg_new_label(cg);
+  A64Label l_lt52 = cg_new_label(cg);
+  A64Label l_mag_done = cg_new_label(cg);
+  A64Label l_negative = cg_new_label(cg);
+  A64Label l_neg_ok = cg_new_label(cg);
+  A64Label l_positive = cg_new_label(cg);
+  A64Label l_return_x9 = cg_new_label(cg);
   A64Label l_zero = cg_new_label(cg);
-  A64Label l_overflow = cg_new_label(cg);
-  A64Label l_ge52 = cg_new_label(cg);
-  A64Label l_shift = cg_new_label(cg);
-  A64Label l_pos = cg_new_label(cg);
+  A64Label l_cleanup = cg_new_label(cg);
   if (cg->failed) {
     return;
   }
-  e_lsr_imm(cg, A64_X10, A64_X0, 63u); /* sign */
-  e_lsr_imm(cg, A64_X11, A64_X0, 52u);
-  e_and_imm(cg, A64_X11, A64_X11, UINT64_C(0x7ff)); /* expfield */
-  e_mov_imm(cg, A64_X12, F64_FRAC_MASK);
-  e_and_reg(cg, A64_X12, A64_X0, A64_X12);
-  e_mov_imm(cg, A64_X13, UINT64_C(0x7ff));
-  e_cmp_reg(cg, A64_X11, A64_X13);
-  e_b_cond(cg, A64_COND_EQ, l_overflow);
-  e_cmp_imm(cg, A64_X11, 0u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_zero);
-  e_sub_imm(cg, A64_X14, A64_X11, 1023u, 0u);
-  e_cmp_imm(cg, A64_X14, 0u, 0u);
-  e_b_cond(cg, A64_COND_LT, l_zero);
-  e_mov_imm(cg, A64_X13, 63u);
-  e_cmp_reg(cg, A64_X14, A64_X13);
-  e_b_cond(cg, A64_COND_GE, l_overflow);
-  e_mov_imm(cg, A64_X15, F64_IMPLICIT);
-  e_orr_reg(cg, A64_X12, A64_X12, A64_X15);
-  e_mov_imm(cg, A64_X13, 52u);
-  e_cmp_reg(cg, A64_X14, A64_X13);
-  e_b_cond(cg, A64_COND_GE, l_ge52);
-  e_sub_reg(cg, A64_X15, A64_X13, A64_X14); /* 52 - e */
-  e_lsr_reg(cg, A64_X15, A64_X12, A64_X15);
-  e_b(cg, l_shift);
-  bind_label(cg, l_ge52);
-  e_sub_reg(cg, A64_X15, A64_X14, A64_X13); /* e - 52 */
-  e_lsl_reg(cg, A64_X15, A64_X12, A64_X15);
-  bind_label(cg, l_shift);
-  e_cbz(cg, A64_X10, l_pos);
-  e_neg(cg, A64_X15, A64_X15);
-  bind_label(cg, l_pos);
-  e_mov_reg(cg, A64_X0, A64_X15);
-  e_ret(cg);
+  TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
+  e_mov_reg(cg, A64_X17, A64_X1); /* save signed/unsigned flag */
+  e_bl_symbol(cg, "__lang_rt_f64_unpack");
+  /* x0=M (top bit at bit 52), x1=unbiased exponent, x2=sign, x3=class
+   * (0 finite normal/subnormal, 1 zero, 2 inf, 3 nan). */
+  e_cmp_imm(cg, A64_X3, 2u, 0u);
+  emit_trap_if(cg, A64_COND_CS, cg->trap_cast);
+  e_cbz(cg, A64_X3, l_check_e);
+  e_b(cg, l_zero); /* class 1: +/-0.0 */
+  bind_label(cg, l_check_e);
+  e_cmp_imm(cg, A64_X1, 0u, 0u);
+  e_b_cond(cg, A64_COND_LT, l_zero); /* |d| < 1 truncates to 0 */
+  e_cmp_imm(cg, A64_X1, 64u, 0u);
+  emit_trap_if(cg, A64_COND_GE, cg->trap_cast); /* |d| >= 2^64 */
+  /* Compute magnitude = floor(M * 2^(e-52)) into x9 (e in [0,63]). */
+  e_cmp_imm(cg, A64_X1, 52u, 0u);
+  e_b_cond(cg, A64_COND_LT, l_lt52);
+  e_sub_imm(cg, A64_X11, A64_X1, 52u, 0u);
+  e_lsl_reg(cg, A64_X9, A64_X0, A64_X11);
+  e_b(cg, l_mag_done);
+  bind_label(cg, l_lt52);
+  e_mov_imm(cg, A64_X11, 52u);
+  e_sub_reg(cg, A64_X11, A64_X11, A64_X1);
+  e_lsr_reg(cg, A64_X9, A64_X0, A64_X11);
+  bind_label(cg, l_mag_done);
+  e_cbz(cg, A64_X2, l_positive);
+  bind_label(cg, l_negative);
+  /* Negative: e == 63 only valid for exactly -2^63 (M == 1<<52). */
+  e_cmp_imm(cg, A64_X1, 63u, 0u);
+  e_b_cond(cg, A64_COND_NE, l_neg_ok);
+  e_mov_imm(cg, A64_X12, UINT64_C(0x0010000000000000));
+  e_cmp_reg(cg, A64_X0, A64_X12);
+  emit_trap_if(cg, A64_COND_NE, cg->trap_cast);
+  bind_label(cg, l_neg_ok);
+  e_cbnz(cg, A64_X17, l_zero); /* unsigned target: negative -> 0 */
+  e_neg(cg, A64_X9, A64_X9);
+  e_b(cg, l_return_x9);
+  bind_label(cg, l_positive);
+  e_cbnz(cg, A64_X17, l_return_x9); /* unsigned: raw magnitude */
+  e_cmp_imm(cg, A64_X1, 63u, 0u);
+  e_b_cond(cg, A64_COND_NE, l_return_x9);
+  /* Signed positive value in [2^63,2^64): cvttsd2si-like INT64_MIN. */
+  e_mov_imm(cg, A64_X9, UINT64_C(0x8000000000000000));
+  bind_label(cg, l_return_x9);
+  e_mov_reg(cg, A64_X0, A64_X9);
+  e_b(cg, l_cleanup);
   bind_label(cg, l_zero);
   e_mov_imm(cg, A64_X0, 0u);
+  bind_label(cg, l_cleanup);
+  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
   e_ret(cg);
-  bind_label(cg, l_overflow);
-  e_mov_imm(cg, A64_X0, F64_SIGN);
+}
+
+/* Round an f64 bit pattern to IEEE binary32 precision, returning the
+ * widened f64 bit pattern (matches (double)(float)d in the VM).  Special
+ * values keep their original bits; finite values round-to-nearest-even,
+ * overflow to infinity, and underflow to binary32 subnormals/zero. */
+static void emit_rt_f64_round_f32(Cg *cg) {
+  (void)cg_begin_code(cg, "__lang_rt_f64_round_f32", 0, 1);
+  A64Label l_special = cg_new_label(cg);
+  A64Label l_normal = cg_new_label(cg);
+  A64Label l_norm_no_round = cg_new_label(cg);
+  A64Label l_norm_no_carry = cg_new_label(cg);
+  A64Label l_sub_rounded = cg_new_label(cg);
+  A64Label l_zero_signed = cg_new_label(cg);
+  A64Label l_inf = cg_new_label(cg);
+  A64Label l_bitlen = cg_new_label(cg);
+  A64Label l_h_done = cg_new_label(cg);
+  A64Label l_done = cg_new_label(cg);
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
+  e_mov_reg(cg, A64_X16, A64_X0); /* original bits */
+  e_bl_symbol(cg, "__lang_rt_f64_unpack");
+  /* x0=M, x1=e, x2=sign, x3=class (0 finite, 1 zero, 2 inf, 3 nan). */
+  e_cmp_imm(cg, A64_X3, 2u, 0u);
+  e_b_cond(cg, A64_COND_CS, l_special);
+  e_cbnz(cg, A64_X3, l_special); /* zero keeps sign/payload */
+  e_mov_imm(cg, A64_X4, (uint64_t)(int64_t)-126);
+  e_cmp_reg(cg, A64_X1, A64_X4);
+  e_b_cond(cg, A64_COND_GE, l_normal);
+  /* Binary32 subnormal range: result integer = round(M * 2^(e+97)). */
+  e_mov_imm(cg, A64_X5, (uint64_t)(int64_t)-97);
+  e_sub_reg(cg, A64_X5, A64_X5, A64_X1); /* s = -97 - e */
+  e_mov_imm(cg, A64_X6, 53u);
+  e_cmp_reg(cg, A64_X5, A64_X6);
+  e_b_cond(cg, A64_COND_HI, l_zero_signed); /* shift > 53 -> 0 */
+  e_lsr_reg(cg, A64_X6, A64_X0, A64_X5);    /* trunc = M >> s */
+  e_sub_imm(cg, A64_X7, A64_X5, 1u, 0u);    /* s-1 */
+  e_lsr_reg(cg, A64_X8, A64_X0, A64_X7);
+  e_and_imm(cg, A64_X8, A64_X8, 1u); /* guard */
+  e_mov_imm(cg, A64_X9, 1u);
+  e_lsl_reg(cg, A64_X9, A64_X9, A64_X7);
+  e_sub_imm(cg, A64_X9, A64_X9, 1u, 0u);
+  e_and_reg(cg, A64_X9, A64_X0, A64_X9);
+  e_cmp_imm(cg, A64_X9, 0u, 0u);
+  e_cset(cg, A64_X9, A64_COND_NE); /* sticky */
+  e_and_imm(cg, A64_X10, A64_X6, 1u); /* lsb */
+  e_orr_reg(cg, A64_X9, A64_X9, A64_X10);
+  e_and_reg(cg, A64_X9, A64_X9, A64_X8);
+  e_cbz(cg, A64_X9, l_sub_rounded);
+  e_add_imm(cg, A64_X6, A64_X6, 1u, 0u);
+  e_b(cg, l_sub_rounded);
+  /* Normal binary32 range: round M to 24 significant bits. */
+  bind_label(cg, l_normal);
+  e_lsr_imm(cg, A64_X6, A64_X0, 29u); /* kept 24 bits */
+  e_lsr_imm(cg, A64_X8, A64_X0, 28u);
+  e_and_imm(cg, A64_X8, A64_X8, 1u); /* guard */
+  e_mov_imm(cg, A64_X10, UINT64_C(0x0fffffff));
+  e_and_reg(cg, A64_X10, A64_X0, A64_X10);
+  e_cmp_imm(cg, A64_X10, 0u, 0u);
+  e_cset(cg, A64_X10, A64_COND_NE); /* sticky */
+  e_and_imm(cg, A64_X11, A64_X6, 1u);
+  e_orr_reg(cg, A64_X11, A64_X11, A64_X10);
+  e_and_reg(cg, A64_X11, A64_X11, A64_X8);
+  e_cbz(cg, A64_X11, l_norm_no_round);
+  e_add_imm(cg, A64_X6, A64_X6, 1u, 0u);
+  bind_label(cg, l_norm_no_round);
+  e_lsr_imm(cg, A64_X10, A64_X6, 24u);
+  e_cbz(cg, A64_X10, l_norm_no_carry);
+  e_lsr_imm(cg, A64_X6, A64_X6, 1u);
+  e_add_imm(cg, A64_X1, A64_X1, 1u, 0u);
+  bind_label(cg, l_norm_no_carry);
+  e_mov_imm(cg, A64_X10, 127u);
+  e_cmp_reg(cg, A64_X1, A64_X10);
+  e_b_cond(cg, A64_COND_GT, l_inf);
+  e_lsl_imm(cg, A64_X0, A64_X6, 39u); /* sig top bit -> bit 62 */
+  e_bl_symbol(cg, "__lang_rt_f64_pack");
+  e_b(cg, l_done);
+  bind_label(cg, l_sub_rounded);
+  e_cbz(cg, A64_X6, l_zero_signed);
+  /* Normalize subnormal integer sig: find h = floor(log2(sig)). */
+  e_mov_imm(cg, A64_X7, 0u);
+  e_mov_reg(cg, A64_X8, A64_X6);
+  bind_label(cg, l_bitlen);
+  e_lsr_imm(cg, A64_X8, A64_X8, 1u);
+  e_cbz(cg, A64_X8, l_h_done);
+  e_add_imm(cg, A64_X7, A64_X7, 1u, 0u);
+  e_b(cg, l_bitlen);
+  bind_label(cg, l_h_done);
+  e_mov_imm(cg, A64_X8, 62u);
+  e_sub_reg(cg, A64_X8, A64_X8, A64_X7);
+  e_lsl_reg(cg, A64_X0, A64_X6, A64_X8);
+  e_sub_imm(cg, A64_X1, A64_X7, 149u, 0u);
+  e_bl_symbol(cg, "__lang_rt_f64_pack");
+  e_b(cg, l_done);
+  bind_label(cg, l_zero_signed);
+  e_mov_imm(cg, A64_X0, 0u);
+  e_cbz(cg, A64_X2, l_done);
+  e_mov_imm(cg, A64_X7, F64_SIGN);
+  e_orr_reg(cg, A64_X0, A64_X0, A64_X7);
+  e_b(cg, l_done);
+  bind_label(cg, l_inf);
+  e_mov_imm(cg, A64_X0, F64_INF);
+  e_cbz(cg, A64_X2, l_done);
+  e_mov_imm(cg, A64_X7, F64_SIGN);
+  e_orr_reg(cg, A64_X0, A64_X0, A64_X7);
+  e_b(cg, l_done);
+  bind_label(cg, l_special);
+  e_mov_reg(cg, A64_X0, A64_X16);
+  bind_label(cg, l_done);
+  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
   e_ret(cg);
 }
 
@@ -3504,7 +3685,8 @@ static void emit_runtime_helpers(Cg *cg, const LangIrModule *mod) {
     emit_rt_f64_pack(cg);
     emit_rt_f64_cmp(cg);
     emit_rt_mul_wide(cg);
-    emit_rt_f64_to_i64(cg);
+    emit_rt_f64_to_int(cg);
+    emit_rt_f64_round_f32(cg);
     emit_rt_f64_from_u64(cg);
     emit_rt_f64_from_i64(cg);
     emit_rt_f64_addsub(cg);
@@ -3527,10 +3709,14 @@ static void emit_traps(Cg *cg) {
                   (uint64_t)(sizeof(k_msg_r0001) - 1u), 101u);
   emit_trap_block(cg, cg->trap_r0002, "lang_msg_R0002",
                   (uint64_t)(sizeof(k_msg_r0002) - 1u), 101u);
+  emit_trap_block(cg, cg->trap_cast, "lang_msg_cast_range",
+                  (uint64_t)(sizeof(k_msg_cast_range) - 1u), 101u);
   emit_trap_block(cg, cg->trap_r0003, "lang_msg_R0003",
                   (uint64_t)(sizeof(k_msg_r0003) - 1u), 101u);
   emit_trap_block(cg, cg->trap_assert, "lang_msg_assert",
                   (uint64_t)(sizeof(k_msg_assert) - 1u), 1u);
+  emit_trap_block(cg, cg->trap_oom, "lang_msg_oom",
+                  (uint64_t)(sizeof(k_msg_oom) - 1u), 1u);
 }
 
 static void emit_start(Cg *cg, const LangIrModule *mod, size_t main_idx) {
@@ -3593,11 +3779,11 @@ static int cg_find_main(const LangIrModule *mod) {
 }
 
 static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
-                    Cg *cg) {
+                    Cg *cg, int need_main, int emit_startup) {
   memset(cg, 0, sizeof(*cg));
   cg->issues = issues;
   int main_idx = cg_find_main(mod);
-  if (main_idx < 0) {
+  if ((need_main || emit_startup) && main_idx < 0) {
     (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
                             "cannot emit direct arm64: missing main "
                             "function");
@@ -3610,8 +3796,10 @@ static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
   }
   cg->trap_r0001 = cg_new_label(cg);
   cg->trap_r0002 = cg_new_label(cg);
+  cg->trap_cast = cg_new_label(cg);
   cg->trap_r0003 = cg_new_label(cg);
   cg->trap_assert = cg_new_label(cg);
+  cg->trap_oom = cg_new_label(cg);
   cg_init_data(cg, mod);
   if (cg->failed) {
     goto fail;
@@ -3627,7 +3815,9 @@ static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
   }
   emit_runtime_helpers(cg, mod);
   emit_traps(cg);
-  emit_start(cg, mod, (size_t)main_idx);
+  if (emit_startup) {
+    emit_start(cg, mod, (size_t)main_idx);
+  }
   if (cg->failed) {
     goto fail;
   }
@@ -3864,7 +4054,7 @@ int direct_arm64_emit_asm(const LangIrModule *mod, FILE *out,
     return 1;
   }
   Cg cg;
-  if (cg_build(mod, issues, &cg) != 0) {
+  if (cg_build(mod, issues, &cg, 1, 1) != 0) {
     return 1;
   }
   int rc = cg_write_asm(&cg, out);
@@ -3876,20 +4066,27 @@ int direct_arm64_emit_asm(const LangIrModule *mod, FILE *out,
   return rc;
 }
 
-int direct_arm64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
-                             size_t *out_len, LangIrIssueList *issues) {
+int direct_arm64_emit_object_ex(const LangIrModule *mod, int include_startup,
+                                uint8_t **out_buf, size_t *out_len,
+                                LangIrIssueList *issues) {
   if (mod == NULL || out_buf == NULL || out_len == NULL) {
     return 1;
   }
   *out_buf = NULL;
   *out_len = 0;
   Cg cg;
-  if (cg_build(mod, issues, &cg) != 0) {
+  if (cg_build(mod, issues, &cg, include_startup ? 1 : 0,
+               include_startup ? 1 : 0) != 0) {
     return 1;
   }
   int rc = cg_write_object(&cg, out_buf, out_len);
   cg_free(&cg);
   return rc;
+}
+
+int direct_arm64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
+                             size_t *out_len, LangIrIssueList *issues) {
+  return direct_arm64_emit_object_ex(mod, 0, out_buf, out_len, issues);
 }
 
 int direct_arm64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
@@ -3900,7 +4097,7 @@ int direct_arm64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
   *out_buf = NULL;
   *out_len = 0;
   Cg cg;
-  if (cg_build(mod, issues, &cg) != 0) {
+  if (cg_build(mod, issues, &cg, 1, 1) != 0) {
     return 1;
   }
   int rc = cg_write_executable(&cg, out_buf, out_len);

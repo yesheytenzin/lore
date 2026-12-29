@@ -179,8 +179,9 @@ parallel binary encoder and AT&T GAS textual emitter:
 - SysV calling convention for calls/returns (up to 6 GP / 8 SSE register
   args, stack args beyond that);
 - raw Linux syscalls for I/O and heap allocation (`mmap`-backed arena with
-  bump pointer); traps emit the `R0001` (bounds), `R0002` (overflow),
-  `R0003` (divide-by-zero) codes and exit `101`; assertion failures exit `1`;
+  bump pointer; failed `mmap` traps with "out of memory"); traps emit the
+  `R0001` (bounds), `R0002` (overflow/cast-out-of-range), `R0003`
+  (divide-by-zero) codes and exit `101`; assertion failures exit `1`;
 - `direct_x64_emit_asm` emits deterministic GAS assembly;
 - an SSA-based lowering path (`lang_ssa_convert_function` + liveness +
   linear-scan allocation) assigns values to callee-saved registers or spill
@@ -188,7 +189,10 @@ parallel binary encoder and AT&T GAS textual emitter:
 - `direct_x64_emit_object` emits a deterministic ELF64 `ET_REL` object with
   `.text/.rodata/.data/.bss`, `.rela.text/.rela.data`, `.symtab`, `.strtab`,
   `.shstrtab`, `.note.GNU-stack`, and DWARF v4 `.debug_line` when linked with
-  `dwarf_line.c`;
+  `dwarf_line.c`; it does not require `main` and does not define a strong
+  `_start` by default (`direct_x64_emit_object_ex(..., include_startup=1)`
+  opts into startup emission); `lang link` synthesizes startup when linking
+  objects that define `main` without `_start`;
 - `direct_x64_emit_executable` emits a deterministic freestanding x86-64
   Linux `ET_EXEC` executable with `_start`, R+X code, R+W data, no
   interpreter/CRT/libc, entry `_start`, and a deterministic `.debug_line`
@@ -197,7 +201,12 @@ parallel binary encoder and AT&T GAS textual emitter:
 
 The direct backend covers scalars, recursion, arrays, structs, enums/match,
 strings, compound assignments, casts, bit operations, calls, `print_*`/
-`eprint_*`/`assert`/`str_*` builtins. `lang build` defaults to this backend.
+`eprint_*`/`assert`/`str_*` builtins. Casts follow VM semantics: f64→integer
+traps `R0002` for NaN/infinity/out-of-range (`[-2^63, 2^64)`), unsigned
+targets map negative values to 0 and handle `>=2^63`, and f32 casts round
+via binary32. `str.len` canonicalizes its `u32` result, debug line rows are
+only recorded for emitted code, and encoder/OOM failures propagate. `lang
+build` defaults to this backend.
 
 ## LLVM backend and release pipeline
 

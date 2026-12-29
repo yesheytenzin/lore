@@ -51,6 +51,7 @@ typedef struct Buf {
   uint8_t *data;
   size_t len;
   size_t cap;
+  int oom; /* sticky allocation-failure flag for oversized writers */
 } Buf;
 
 static void buf_free(Buf *b) {
@@ -58,21 +59,31 @@ static void buf_free(Buf *b) {
   b->data = NULL;
   b->len = 0;
   b->cap = 0;
+  b->oom = 0;
 }
 
 static int buf_reserve(Buf *b, size_t extra) {
-  if (b->len + extra <= b->cap) {
+  if (b->oom) {
+    return -1;
+  }
+  if (extra > (size_t)-1 - b->len) {
+    b->oom = 1;
+    return -1;
+  }
+  if (extra <= b->cap - b->len) {
     return 0;
   }
   size_t want = b->cap == 0 ? 256u : b->cap;
   while (want < b->len + extra) {
     if (want > (size_t)-1 / 2u) {
+      b->oom = 1;
       return -1;
     }
     want *= 2u;
   }
   uint8_t *grown = (uint8_t *)realloc(b->data, want);
   if (grown == NULL) {
+    b->oom = 1;
     return -1;
   }
   b->data = grown;
@@ -133,7 +144,11 @@ static int buf_zeros(Buf *b, size_t n) {
 }
 
 static void buf_patch32(Buf *b, size_t off, uint32_t v) {
-  if (off + 4u > b->len) {
+  if (b->oom) {
+    return;
+  }
+  if (off > b->len || b->len - off < 4u) {
+    b->oom = 1;
     return;
   }
   b->data[off] = (uint8_t)(v & 0xffu);
@@ -143,7 +158,11 @@ static void buf_patch32(Buf *b, size_t off, uint32_t v) {
 }
 
 static void buf_patch64(Buf *b, size_t off, uint64_t v) {
-  if (off + 8u > b->len) {
+  if (b->oom) {
+    return;
+  }
+  if (off > b->len || b->len - off < 8u) {
+    b->oom = 1;
     return;
   }
   for (int i = 0; i < 8; i++) {
@@ -232,20 +251,26 @@ typedef struct Cg {
   int ds_false;
   int ds_msg_r0001;
   int ds_msg_r0002;
+  int ds_msg_cast_range;
   int ds_msg_r0003;
   int ds_msg_assert;
+  int ds_msg_oom;
   size_t len_nl;
   size_t len_true;
   size_t len_false;
   size_t len_r0001;
   size_t len_r0002;
+  size_t len_cast_range;
   size_t len_r0003;
   size_t len_assert;
+  size_t len_oom;
   /* Reserved code labels for traps. */
   size_t lbl_trap_r0001;
   size_t lbl_trap_r0002;
+  size_t lbl_trap_cast;
   size_t lbl_trap_r0003;
   size_t lbl_trap_assert;
+  size_t lbl_trap_oom;
   /* Data section base offsets in the merged executable data segment. */
   size_t sec_base[SEC_COUNT];
   /* DWARF .debug_line source rows, recorded as code is emitted. */
@@ -532,11 +557,20 @@ typedef struct DLineRow {
   size_t seq; /* per-function sequence ordinal */
 } DLineRow;
 
-/* Record that the code emitted from now on corresponds to source line/col
- * of the current function.  Rows are emitted in increasing code order. */
-static void cg_record_line(Cg *cg, uint32_t line, uint32_t col) {
-  if (cg->failed || line == 0u) {
+/* Record that the code emitted at [off, cg->code.len) corresponds to source
+ * line/col of the current function.  Callers only invoke this after an
+ * instruction actually emitted bytes, so zero-code instructions (labels,
+ * nops, stack pops) never create rows and row addresses are strictly inside
+ * the emitted text. */
+static void cg_record_line(Cg *cg, size_t off, uint32_t line, uint32_t col) {
+  if (cg->failed || line == 0u || off >= cg->code.len) {
     return;
+  }
+  if (cg->n_dline_rows > 0u) {
+    DLineRow *prev = &cg->dline_rows[cg->n_dline_rows - 1u];
+    if (prev->seq == cg->n_dline_ends && prev->off == off) {
+      return; /* never emit duplicate-address rows */
+    }
   }
   if (cg->n_dline_rows == cg->cap_dline_rows) {
     size_t nc = cg->cap_dline_rows == 0u ? 64u : cg->cap_dline_rows * 2u;
@@ -550,7 +584,7 @@ static void cg_record_line(Cg *cg, uint32_t line, uint32_t col) {
     cg->cap_dline_rows = nc;
   }
   DLineRow *row = &cg->dline_rows[cg->n_dline_rows++];
-  row->off = cg->code.len;
+  row->off = off;
   row->line = line;
   row->col = col;
   row->seq = cg->n_dline_ends;
@@ -637,6 +671,7 @@ static int cg_build_debug_line(Cg *cg, int for_exec, size_t code_file_off,
                       ? (uint64_t)DIRECT_X64_BASE_VADDR +
                             (uint64_t)code_file_off
                       : 0u;
+  uint64_t text_end = base + (uint64_t)cg->code.len;
   size_t ri = 0u;
   for (size_t seq = 0u; seq < cg->n_dline_ends; seq++) {
     size_t first = ri;
@@ -646,23 +681,41 @@ static int cg_build_debug_line(Cg *cg, int for_exec, size_t code_file_off,
     if (ri == first) {
       continue;
     }
+    uint64_t last_addr = 0u;
+    int have_row = 0;
     for (size_t k = first; k < ri; k++) {
       const DLineRow *row = &cg->dline_rows[k];
-      rc = dwarf_line_add_row(builder, file, base + (uint64_t)row->off,
-                              row->line, row->col);
+      if (row->off >= cg->code.len) {
+        continue; /* clamp: never emit rows past the text end */
+      }
+      uint64_t addr = base + (uint64_t)row->off;
+      if (have_row && addr <= last_addr) {
+        continue; /* drop duplicate/backwards addresses */
+      }
+      rc = dwarf_line_add_row(builder, file, addr, row->line, row->col);
       if (rc != DWARF_LINE_OK) {
         dwarf_line_builder_free(builder);
         cg_fail(cg, "failed to record DWARF debug line row");
         return 1;
       }
+      last_addr = addr;
+      have_row = 1;
+    }
+    if (!have_row) {
+      continue;
     }
     uint64_t end_addr = base + (uint64_t)cg->dline_ends[seq];
-    if (cg->n_dline_rows >= first && ri > first) {
-      uint64_t last_addr =
-          base + (uint64_t)cg->dline_rows[ri - 1u].off;
-      if (end_addr <= last_addr) {
-        end_addr = last_addr + 1u;
+    if (end_addr > text_end) {
+      end_addr = text_end;
+    }
+    if (end_addr <= last_addr) {
+      end_addr = last_addr + 1u;
+      if (end_addr > text_end) {
+        end_addr = text_end;
       }
+    }
+    if (end_addr <= last_addr) {
+      continue; /* no valid end address inside .text; skip sequence */
     }
     rc = dwarf_line_end_sequence(builder, end_addr);
     if (rc != DWARF_LINE_OK) {
@@ -672,13 +725,31 @@ static int cg_build_debug_line(Cg *cg, int for_exec, size_t code_file_off,
     }
   }
   /* Consume any rows whose sequence was not closed (e.g. failed path). */
+  uint64_t leftover_last = 0u;
+  int have_leftover = 0;
   while (ri < cg->n_dline_rows) {
     const DLineRow *row = &cg->dline_rows[ri++];
-    rc = dwarf_line_add_row(builder, file, base + (uint64_t)row->off,
-                            row->line, row->col);
+    if (row->off >= cg->code.len) {
+      continue;
+    }
+    uint64_t addr = base + (uint64_t)row->off;
+    if (have_leftover && addr <= leftover_last) {
+      continue;
+    }
+    rc = dwarf_line_add_row(builder, file, addr, row->line, row->col);
     if (rc != DWARF_LINE_OK) {
       dwarf_line_builder_free(builder);
       cg_fail(cg, "failed to record DWARF debug line row");
+      return 1;
+    }
+    leftover_last = addr;
+    have_leftover = 1;
+  }
+  if (have_leftover && text_end > leftover_last) {
+    rc = dwarf_line_end_sequence(builder, text_end);
+    if (rc != DWARF_LINE_OK) {
+      dwarf_line_builder_free(builder);
+      cg_fail(cg, "failed to close DWARF debug line sequence");
       return 1;
     }
   }
@@ -723,8 +794,10 @@ static const char *const k_reg32[16] = {
 static const char *const k_reg8[16] = {
     "%al",  "%cl",  "%dl",  "%bl",  "%spl", "%bpl", "%sil", "%dil",
     "%r8b", "%r9b", "%r10b", "%r11b", "%r12b", "%r13b", "%r14b", "%r15b"};
-static const char *const k_xmm[8] = {"%xmm0", "%xmm1", "%xmm2", "%xmm3",
-                                     "%xmm4", "%xmm5", "%xmm6", "%xmm7"};
+static const char *const k_xmm[16] = {
+    "%xmm0",  "%xmm1",  "%xmm2",  "%xmm3",  "%xmm4",  "%xmm5",
+    "%xmm6",  "%xmm7",  "%xmm8",  "%xmm9",  "%xmm10", "%xmm11",
+    "%xmm12", "%xmm13", "%xmm14", "%xmm15"};
 
 /* x86 condition codes. */
 typedef enum {
@@ -1128,6 +1201,19 @@ static void x_call_name(Cg *cg, const char *name) {
   cg_textf(cg, "\tcall %s\n", name);
 }
 
+/* tail-jump to symbol */
+static void x_jmp_name(Cg *cg, const char *name) {
+  int id = cg_codesym_get(cg, name);
+  if (cg->failed) {
+    return;
+  }
+  emit8(cg, 0xE9u);
+  size_t off = cg->code.len;
+  emit32(cg, 0);
+  cg_add_fixup(cg, FIX_CSYM, off, id, 0);
+  cg_textf(cg, "\tjmp %s\n", name);
+}
+
 static void x_ret(Cg *cg) {
   emit8(cg, 0xC3u);
   cg_textf(cg, "\tret\n");
@@ -1157,62 +1243,113 @@ static void x_rep_movsb(Cg *cg) {
   cg_textf(cg, "\trep movsb\n");
 }
 
-/* SSE2 moves/conversions. */
+/* SSE2 moves/conversions.  All helpers accept the full XMM0..XMM15 set
+ * and set REX.R/REX.B from the extended register numbers. */
+static int xmm_valid(Cg *cg, int xmm) {
+  if (xmm < 0 || xmm >= 16) {
+    cg_fail(cg, "invalid XMM register index");
+    return 0;
+  }
+  return 1;
+}
+
 static void x_movq_gpr_xmm(Cg *cg, Reg gpr, int xmm) {
+  if (!xmm_valid(cg, xmm)) {
+    return;
+  }
   emit8(cg, 0x66u);
-  emit_rex(cg, 1, 0, 0, (int)gpr, 0);
+  emit_rex(cg, 1, xmm, 0, (int)gpr, 0);
   emit8(cg, 0x0Fu);
   emit8(cg, 0x6Eu);
-  emit_modrm_reg(cg, xmm, (int)gpr);
+  emit_modrm_reg(cg, xmm & 15, (int)gpr & 15);
   cg_textf(cg, "\tmovq %s, %s\n", k_reg64[gpr], k_xmm[xmm]);
 }
 
 static void x_movq_xmm_gpr(Cg *cg, int xmm, Reg gpr) {
+  if (!xmm_valid(cg, xmm)) {
+    return;
+  }
   emit8(cg, 0x66u);
-  emit_rex(cg, 1, 0, 0, (int)gpr, 0);
+  emit_rex(cg, 1, xmm, 0, (int)gpr, 0);
   emit8(cg, 0x0Fu);
   emit8(cg, 0x7Eu);
-  emit_modrm_reg(cg, xmm, (int)gpr);
+  emit_modrm_reg(cg, xmm & 15, (int)gpr & 15);
   cg_textf(cg, "\tmovq %s, %s\n", k_xmm[xmm], k_reg64[gpr]);
 }
 
 static void x_sse_arith(Cg *cg, uint8_t opcode, const char *mn, int dst,
                         int src) {
+  if (!xmm_valid(cg, dst) || !xmm_valid(cg, src)) {
+    return;
+  }
   emit8(cg, 0xF2u);
+  emit_rex(cg, 0, dst, 0, src, 0);
   emit8(cg, 0x0Fu);
   emit8(cg, opcode);
-  emit_modrm_reg(cg, dst, src);
+  emit_modrm_reg(cg, dst & 15, src & 15);
   cg_textf(cg, "\t%s %s, %s\n", mn, k_xmm[src], k_xmm[dst]);
 }
 
 static void x_ucomisd(Cg *cg, int lhs, int rhs) {
+  if (!xmm_valid(cg, lhs) || !xmm_valid(cg, rhs)) {
+    return;
+  }
   emit8(cg, 0x66u);
+  emit_rex(cg, 0, lhs, 0, rhs, 0);
   emit8(cg, 0x0Fu);
   emit8(cg, 0x2Eu);
-  emit_modrm_reg(cg, lhs, rhs);
+  emit_modrm_reg(cg, lhs & 15, rhs & 15);
   cg_textf(cg, "\tucomisd %s, %s\n", k_xmm[rhs], k_xmm[lhs]);
 }
 
 /* cvtsi2sd: signed int (gpr) -> f64 (xmm). gpr64 selects 64-bit source. */
 static void x_cvtsi2sd(Cg *cg, int xmm, Reg gpr, int gpr64) {
+  if (!xmm_valid(cg, xmm)) {
+    return;
+  }
   emit8(cg, 0xF2u);
-  emit_rex(cg, gpr64 ? 1 : 0, 0, 0, (int)gpr, 0);
+  emit_rex(cg, gpr64 ? 1 : 0, xmm, 0, (int)gpr, 0);
   emit8(cg, 0x0Fu);
   emit8(cg, 0x2Au);
-  emit_modrm_reg(cg, xmm, (int)gpr);
+  emit_modrm_reg(cg, xmm & 15, (int)gpr & 15);
   cg_textf(cg, "\tcvtsi2s%s %s, %s\n", gpr64 ? "dq" : "dl",
            gpr64 ? k_reg64[gpr] : k_reg32[gpr], k_xmm[xmm]);
 }
 
 /* cvttsd2si: f64 (xmm) -> signed int (gpr). gpr64 selects 64-bit dest. */
 static void x_cvttsd2si(Cg *cg, Reg gpr, int gpr64, int xmm) {
+  if (!xmm_valid(cg, xmm)) {
+    return;
+  }
   emit8(cg, 0xF2u);
-  emit_rex(cg, gpr64 ? 1 : 0, 0, 0, (int)gpr, 0);
+  emit_rex(cg, gpr64 ? 1 : 0, (int)gpr, 0, xmm, 0);
   emit8(cg, 0x0Fu);
   emit8(cg, 0x2Cu);
-  emit_modrm_reg(cg, (int)gpr, xmm);
+  emit_modrm_reg(cg, (int)gpr & 15, xmm & 15);
   cg_textf(cg, "\tcvttsd2s%s %s, %s\n", gpr64 ? "iq" : "il", k_xmm[xmm],
            gpr64 ? k_reg64[gpr] : k_reg32[gpr]);
+}
+
+/* Scalar float/double conversions (dst/src xmm). */
+static void x_sse_cvt(Cg *cg, uint8_t prefix, uint8_t opcode,
+                      const char *mn, int dst, int src) {
+  if (!xmm_valid(cg, dst) || !xmm_valid(cg, src)) {
+    return;
+  }
+  emit8(cg, prefix);
+  emit_rex(cg, 0, dst, 0, src, 0);
+  emit8(cg, 0x0Fu);
+  emit8(cg, opcode);
+  emit_modrm_reg(cg, dst & 15, src & 15);
+  cg_textf(cg, "\t%s %s, %s\n", mn, k_xmm[src], k_xmm[dst]);
+}
+
+static void x_cvtsd2ss(Cg *cg, int dst, int src) {
+  x_sse_cvt(cg, 0xF2u, 0x5Au, "cvtsd2ss", dst, src);
+}
+
+static void x_cvtss2sd(Cg *cg, int dst, int src) {
+  x_sse_cvt(cg, 0xF3u, 0x5Au, "cvtss2sd", dst, src);
 }
 
 /* End of encoder core. */
@@ -1225,10 +1362,14 @@ static const char k_msg_r0001[] =
     "lang: runtime error [R0001]: index out of bounds\n";
 static const char k_msg_r0002[] =
     "lang: runtime error [R0002]: integer overflow\n";
+static const char k_msg_cast_range[] =
+    "lang: runtime error [R0002]: cast out of range\n";
 static const char k_msg_r0003[] =
     "lang: runtime error [R0003]: divide by zero\n";
 static const char k_msg_assert[] =
     "lang: runtime error: assertion failed\n";
+static const char k_msg_oom[] =
+    "lang: runtime error: out of memory\n";
 
 static int cg_literal(Cg *cg, const char *name, const char *bytes,
                       size_t len) {
@@ -1295,17 +1436,26 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
   cg->ds_msg_r0002 =
       cg_literal(cg, "lang_msg_R0002", k_msg_r0002, sizeof(k_msg_r0002) - 1u);
   cg->len_r0002 = sizeof(k_msg_r0002) - 1u;
+  cg->ds_msg_cast_range =
+      cg_literal(cg, "lang_msg_cast_range", k_msg_cast_range,
+                 sizeof(k_msg_cast_range) - 1u);
+  cg->len_cast_range = sizeof(k_msg_cast_range) - 1u;
   cg->ds_msg_r0003 =
       cg_literal(cg, "lang_msg_R0003", k_msg_r0003, sizeof(k_msg_r0003) - 1u);
   cg->len_r0003 = sizeof(k_msg_r0003) - 1u;
   cg->ds_msg_assert =
       cg_literal(cg, "lang_msg_assert", k_msg_assert, sizeof(k_msg_assert) - 1u);
   cg->len_assert = sizeof(k_msg_assert) - 1u;
+  cg->ds_msg_oom = cg_literal(cg, "lang_msg_oom", k_msg_oom,
+                              sizeof(k_msg_oom) - 1u);
+  cg->len_oom = sizeof(k_msg_oom) - 1u;
   cg->source_path = mod != NULL ? mod->source_path : NULL;
   cg->lbl_trap_r0001 = cg_label_new(cg);
   cg->lbl_trap_r0002 = cg_label_new(cg);
+  cg->lbl_trap_cast = cg_label_new(cg);
   cg->lbl_trap_r0003 = cg_label_new(cg);
   cg->lbl_trap_assert = cg_label_new(cg);
+  cg->lbl_trap_oom = cg_label_new(cg);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1349,14 +1499,6 @@ static int tstate_push(TState *s, uint32_t type) {
   return 0;
 }
 
-static void tstate_pop(TState *s, size_t n) {
-  if (n >= s->depth) {
-    s->depth = 0;
-  } else {
-    s->depth -= n;
-  }
-}
-
 static int tstate_copy(TState *dst, const TState *src) {
   memset(dst, 0, sizeof(*dst));
   dst->seen = 1;
@@ -1393,6 +1535,85 @@ static void analysis_free(FnAnalysis *a) {
   memset(a, 0, sizeof(*a));
 }
 
+static void analysis_issue(LangIrIssueList *issues, const LangIrFunction *fn,
+                           size_t pos, const char *fmt, ...) {
+  char msg[256];
+  va_list ap;
+  va_start(ap, fmt);
+  (void)vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  (void)lang_ir_issue_add(issues, "E0000", fn->name != NULL ? fn->name : "?",
+                          pos, "%s", msg);
+}
+
+static void analysis_type_name(const LangIrModule *mod, uint32_t type,
+                               char *buf, size_t cap) {
+  if (mod != NULL && type < mod->n_types) {
+    lang_ir_type_format(mod, type, buf, cap);
+  } else {
+    (void)snprintf(buf, cap, "type#%u", (unsigned)type);
+  }
+}
+
+static int analysis_pop_expect(const LangIrModule *mod,
+                               const LangIrFunction *fn, TState *st,
+                               uint32_t want, size_t pos,
+                               LangIrIssueList *issues, const char *what) {
+  if (st->depth == 0) {
+    analysis_issue(issues, fn, pos, "%s operand stack underflow", what);
+    return 1;
+  }
+  uint32_t got = st->types[st->depth - 1u];
+  if (got != want) {
+    char eb[64];
+    char gb[64];
+    analysis_type_name(mod, want, eb, sizeof(eb));
+    analysis_type_name(mod, got, gb, sizeof(gb));
+    analysis_issue(issues, fn, pos, "%s operand type mismatch: expected %s, found %s",
+                   what, eb, gb);
+    return 1;
+  }
+  st->depth--;
+  return 0;
+}
+
+static int analysis_pop_any(const LangIrFunction *fn, TState *st, size_t pos,
+                            LangIrIssueList *issues, const char *what,
+                            uint32_t *out_type) {
+  if (st->depth == 0) {
+    analysis_issue(issues, fn, pos, "%s operand stack underflow", what);
+    return 1;
+  }
+  st->depth--;
+  if (out_type != NULL) {
+    *out_type = st->types[st->depth];
+  }
+  return 0;
+}
+
+static int analysis_merge(TState *states, size_t target, const TState *cur,
+                          size_t **queue, size_t *qlen, size_t *qcap) {
+  TState *dst = &states[target];
+  if (!dst->seen) {
+    if (tstate_copy(dst, cur) != 0) {
+      return -1;
+    }
+    if (analyze_queue_push(queue, qlen, qcap, target) != 0) {
+      return -1;
+    }
+    return 0;
+  }
+  if (dst->depth != cur->depth) {
+    return 1;
+  }
+  for (size_t i = 0; i < cur->depth; i++) {
+    if (dst->types[i] != cur->types[i]) {
+      return 1;
+    }
+  }
+  return 2; /* consistent join, no enqueue */
+}
+
 static int analyze_function(const LangIrModule *mod,
                             const LangIrFunction *fn, FnAnalysis *out,
                             LangIrIssueList *issues) {
@@ -1403,8 +1624,8 @@ static int analyze_function(const LangIrModule *mod,
   out->top = (uint32_t *)malloc(nmax * sizeof(uint32_t));
   if (out->depth == NULL || out->top == NULL) {
     analysis_free(out);
-    (void)lang_ir_issue_add(issues, "E0000", fn->name, SIZE_MAX,
-                            "out of memory in direct x64 analysis");
+    analysis_issue(issues, fn, SIZE_MAX,
+                   "out of memory in direct x64 analysis");
     return 1;
   }
   for (size_t i = 0; i < nmax; i++) {
@@ -1416,8 +1637,8 @@ static int analyze_function(const LangIrModule *mod,
     label_pos = (uint32_t *)malloc(fn->n_labels * sizeof(uint32_t));
     if (label_pos == NULL) {
       analysis_free(out);
-      (void)lang_ir_issue_add(issues, "E0000", fn->name, SIZE_MAX,
-                              "out of memory in direct x64 analysis");
+      analysis_issue(issues, fn, SIZE_MAX,
+                     "out of memory in direct x64 analysis");
       return 1;
     }
     for (uint32_t l = 0; l < fn->n_labels; l++) {
@@ -1425,6 +1646,13 @@ static int analyze_function(const LangIrModule *mod,
     }
     for (size_t i = 0; i < n; i++) {
       if (fn->instrs[i].op == LIR_LABEL && fn->instrs[i].a < fn->n_labels) {
+        if (label_pos[fn->instrs[i].a] != LANG_IR_NO_INDEX) {
+          analysis_issue(issues, fn, i, "duplicate definition of label L%u",
+                         (unsigned)fn->instrs[i].a);
+          free(label_pos);
+          analysis_free(out);
+          return 1;
+        }
         label_pos[fn->instrs[i].a] = (uint32_t)i;
       }
     }
@@ -1433,47 +1661,44 @@ static int analyze_function(const LangIrModule *mod,
   if (states == NULL) {
     free(label_pos);
     analysis_free(out);
-    (void)lang_ir_issue_add(issues, "E0000", fn->name, SIZE_MAX,
-                            "out of memory in direct x64 analysis");
+    analysis_issue(issues, fn, SIZE_MAX,
+                   "out of memory in direct x64 analysis");
     return 1;
   }
   size_t *queue = NULL;
   size_t qlen = 0;
   size_t qcap = 0;
+  size_t qhead = 0;
   int rc = 0;
   if (n > 0) {
     states[0].seen = 1;
     if (analyze_queue_push(&queue, &qlen, &qcap, 0) != 0) {
       rc = 1;
+      analysis_issue(issues, fn, SIZE_MAX,
+                     "out of memory in direct x64 analysis");
     }
   }
-  while (qlen > 0 && rc == 0) {
-    size_t pos = queue[0];
-    if (qlen > 1u) {
-      memmove(&queue[0], &queue[1], (qlen - 1u) * sizeof(size_t));
-    }
-    qlen--;
-    TState base = states[pos];
-    /* Ownership of base.types moved to the local; keep visited flag set. */
-    states[pos].types = NULL;
-    states[pos].depth = 0;
-    states[pos].cap = 0;
-    states[pos].seen = 1;
-    out->depth[pos] = base.depth;
-    out->top[pos] = base.depth > 0 ? base.types[base.depth - 1u]
-                                   : LANG_IR_NO_INDEX;
-    if (base.depth > out->max_depth) {
-      out->max_depth = base.depth;
-    }
+  while (rc == 0 && qhead < qlen) {
+    size_t pos = queue[qhead++];
     TState cur;
-    if (tstate_copy(&cur, &base) != 0) {
+    memset(&cur, 0, sizeof(cur));
+    if (tstate_copy(&cur, &states[pos]) != 0) {
+      analysis_issue(issues, fn, pos,
+                     "out of memory in direct x64 analysis");
       rc = 1;
       break;
     }
+    out->depth[pos] = cur.depth;
+    out->top[pos] =
+        cur.depth > 0 ? cur.types[cur.depth - 1u] : LANG_IR_NO_INDEX;
+    if (cur.depth > out->max_depth) {
+      out->max_depth = cur.depth;
+    }
     const LangIrInstr *in = &fn->instrs[pos];
     int fallthrough = 1;
-    int jump_label = -1;
     int conditional = 0;
+    size_t jump_target = SIZE_MAX;
+    int type_ok = 1;
     switch (in->op) {
       case LIR_NOP:
       case LIR_LABEL:
@@ -1484,107 +1709,544 @@ static int analyze_function(const LangIrModule *mod,
       case LIR_PUSH_U64:
       case LIR_PUSH_BOOL:
       case LIR_PUSH_F64:
-      case LIR_PUSH_STR:
-      case LIR_LOAD_LOCAL:
-      case LIR_LOAD_GLOBAL:
-        if (tstate_push(&cur, in->type) != 0) {
+      case LIR_PUSH_STR: {
+        uint32_t want = LIR_T_VOID;
+        if (in->op == LIR_PUSH_I32) {
+          want = LIR_T_I32;
+        } else if (in->op == LIR_PUSH_I64) {
+          want = LIR_T_I64;
+        } else if (in->op == LIR_PUSH_U32) {
+          want = LIR_T_U32;
+        } else if (in->op == LIR_PUSH_U64) {
+          want = LIR_T_U64;
+        } else if (in->op == LIR_PUSH_BOOL) {
+          want = LIR_T_BOOL;
+        } else if (in->op == LIR_PUSH_F64) {
+          want = LIR_T_F64;
+        } else {
+          want = LIR_T_STR;
+        }
+        if (in->type != want) {
+          char eb[64];
+          char gb[64];
+          analysis_type_name(mod, want, eb, sizeof(eb));
+          analysis_type_name(mod, in->type, gb, sizeof(gb));
+          analysis_issue(issues, fn, pos,
+                         "push type mismatch: expected %s, found %s", eb, gb);
           rc = 1;
+          type_ok = 0;
+        } else if (in->op == LIR_PUSH_STR &&
+                   in->a >= mod->n_strings) {
+          analysis_issue(issues, fn, pos, "string index %u out of range",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      }
+      case LIR_LOAD_LOCAL:
+        if (in->a >= fn->n_locals) {
+          analysis_issue(issues, fn, pos, "local index %u out of range",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+        } else if (in->type != fn->locals[in->a].type) {
+          analysis_issue(issues, fn, pos, "local load type mismatch");
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       case LIR_STORE_LOCAL:
+        if (in->a >= fn->n_locals) {
+          analysis_issue(issues, fn, pos, "local index %u out of range",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+        } else if (in->type != fn->locals[in->a].type) {
+          analysis_issue(issues, fn, pos, "local store type mismatch");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos,
+                                       issues, "store.local") != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_LOAD_GLOBAL:
+        if (in->a >= mod->n_globals) {
+          analysis_issue(issues, fn, pos, "global index %u out of range",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+        } else if (in->type != mod->globals[in->a].type) {
+          analysis_issue(issues, fn, pos, "global load type mismatch");
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
       case LIR_STORE_GLOBAL:
-        tstate_pop(&cur, 1u);
-        break;
-      case LIR_ARRAY_NEW:
-        tstate_pop(&cur, (size_t)in->a);
-        if (tstate_push(&cur, in->type) != 0) {
+        if (in->a >= mod->n_globals) {
+          analysis_issue(issues, fn, pos, "global index %u out of range",
+                         (unsigned)in->a);
           rc = 1;
+          type_ok = 0;
+        } else if (in->type != mod->globals[in->a].type) {
+          analysis_issue(issues, fn, pos, "global store type mismatch");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos,
+                                       issues, "store.global") != 0) {
+          rc = 1;
+          type_ok = 0;
         }
         break;
+      case LIR_ARRAY_NEW: {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ARRAY) {
+          analysis_issue(issues, fn, pos, "array.new requires an array type");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        const LangIrType *t = &mod->types[in->type];
+        if ((int64_t)in->a != t->len) {
+          analysis_issue(issues, fn, pos, "array.new element count mismatch");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        for (uint32_t k = 0; k < in->a; k++) {
+          if (analysis_pop_expect(mod, fn, &cur, t->elem, pos, issues,
+                                  "array.new") != 0) {
+            rc = 1;
+            type_ok = 0;
+            break;
+          }
+        }
+        if (type_ok && tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      }
       case LIR_ARRAY_GET: {
-        uint32_t elem = mod->types[in->type].elem;
-        tstate_pop(&cur, 2u);
-        if (tstate_push(&cur, elem) != 0) {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ARRAY) {
+          analysis_issue(issues, fn, pos, "array.get requires an array type");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        uint32_t idx_t = LANG_IR_NO_INDEX;
+        if (analysis_pop_any(fn, &cur, pos, issues, "array.get", &idx_t) != 0 ||
+            !lang_ir_type_is_integer(mod, idx_t)) {
+          if (rc == 0) {
+            analysis_issue(issues, fn, pos, "array index must be an integer");
+          }
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "array.get") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, mod->types[in->type].elem) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       }
-      case LIR_ARRAY_SET:
-        tstate_pop(&cur, 3u);
-        if (tstate_push(&cur, in->type) != 0) {
+      case LIR_ARRAY_SET: {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ARRAY) {
+          analysis_issue(issues, fn, pos, "array.set requires an array type");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        const LangIrType *t = &mod->types[in->type];
+        if (analysis_pop_expect(mod, fn, &cur, t->elem, pos, issues,
+                                "array.set") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        uint32_t idx_t = LANG_IR_NO_INDEX;
+        if (analysis_pop_any(fn, &cur, pos, issues, "array.set", &idx_t) != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (!lang_ir_type_is_integer(mod, idx_t)) {
+          analysis_issue(issues, fn, pos, "array index must be an integer");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "array.set") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
-      case LIR_STRUCT_NEW:
-        tstate_pop(&cur, (size_t)in->a);
-        if (tstate_push(&cur, in->type) != 0) {
+      }
+      case LIR_STRUCT_NEW: {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_STRUCT ||
+            mod->types[in->type].fields == NULL) {
+          analysis_issue(issues, fn, pos, "struct.new requires a struct type");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        const LangIrType *t = &mod->types[in->type];
+        if (in->a != t->n_fields) {
+          analysis_issue(issues, fn, pos, "struct.new field count mismatch");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        for (uint32_t k = t->n_fields; k > 0; k--) {
+          if (analysis_pop_expect(mod, fn, &cur, t->fields[k - 1u].type, pos,
+                                  issues, "struct.new") != 0) {
+            rc = 1;
+            type_ok = 0;
+            break;
+          }
+        }
+        if (type_ok && tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
+      }
       case LIR_STRUCT_GET: {
-        uint32_t ft = mod->types[in->type].fields[in->a].type;
-        tstate_pop(&cur, 1u);
-        if (tstate_push(&cur, ft) != 0) {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_STRUCT ||
+            in->a >= mod->types[in->type].n_fields) {
+          analysis_issue(issues, fn, pos, "invalid struct.get");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        const LangIrType *t = &mod->types[in->type];
+        if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "struct.get") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, t->fields[in->a].type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       }
-      case LIR_STRUCT_SET:
-        tstate_pop(&cur, 2u);
-        if (tstate_push(&cur, in->type) != 0) {
+      case LIR_STRUCT_SET: {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_STRUCT ||
+            in->a >= mod->types[in->type].n_fields) {
+          analysis_issue(issues, fn, pos, "invalid struct.set");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        const LangIrType *t = &mod->types[in->type];
+        if (analysis_pop_expect(mod, fn, &cur, t->fields[in->a].type, pos,
+                                issues, "struct.set") != 0 ||
+            analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "struct.set") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
-      case LIR_ENUM_NEW:
-        tstate_pop(&cur, (size_t)in->b);
-        if (tstate_push(&cur, in->type) != 0) {
+      }
+      case LIR_ENUM_NEW: {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ENUM ||
+            mod->types[in->type].variants == NULL ||
+            in->a >= mod->types[in->type].n_variants) {
+          analysis_issue(issues, fn, pos, "invalid enum.new");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        const LangIrType *t = &mod->types[in->type];
+        const LangIrVariant *v = &t->variants[in->a];
+        if (in->b != v->n_payload ||
+            (v->n_payload > 0u && v->payload_types == NULL)) {
+          analysis_issue(issues, fn, pos, "enum.new payload mismatch");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        for (uint32_t k = v->n_payload; k > 0; k--) {
+          if (analysis_pop_expect(mod, fn, &cur, v->payload_types[k - 1u],
+                                  pos, issues, "enum.new") != 0) {
+            rc = 1;
+            type_ok = 0;
+            break;
+          }
+        }
+        if (type_ok && tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
+      }
       case LIR_ENUM_TAG:
-        tstate_pop(&cur, 1u);
-        if (tstate_push(&cur, LIR_T_I32) != 0) {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ENUM) {
+          analysis_issue(issues, fn, pos, "enum.tag requires an enum type");
           rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "enum.tag") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_I32) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       case LIR_ENUM_PAYLOAD: {
-        uint32_t pt =
-            mod->types[in->type].variants[in->a].payload_types[in->b];
-        tstate_pop(&cur, 1u);
-        if (tstate_push(&cur, pt) != 0) {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ENUM ||
+            mod->types[in->type].variants == NULL ||
+            in->a >= mod->types[in->type].n_variants ||
+            in->b >= mod->types[in->type].variants[in->a].n_payload) {
+          analysis_issue(issues, fn, pos, "invalid enum.payload");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        uint32_t pt = mod->types[in->type]
+                          .variants[in->a]
+                          .payload_types[in->b];
+        if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "enum.payload") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, pt) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       }
       case LIR_STR_LEN:
-      case LIR_STR_GET:
-        tstate_pop(&cur, in->op == LIR_STR_GET ? 2u : 1u);
-        if (tstate_push(&cur, LIR_T_U32) != 0) {
+        if (analysis_pop_expect(mod, fn, &cur, LIR_T_STR, pos, issues,
+                                "str.len") != 0) {
           rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_U32) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
-      case LIR_CAST:
-      case LIR_NEG:
-      case LIR_NOT:
-      case LIR_BITNOT:
-        tstate_pop(&cur, 1u);
-        if (tstate_push(&cur, in->type) != 0) {
+      case LIR_STR_GET: {
+        uint32_t idx_t = LANG_IR_NO_INDEX;
+        if (analysis_pop_any(fn, &cur, pos, issues, "str.get", &idx_t) != 0) {
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (!lang_ir_type_is_integer(mod, idx_t)) {
+          analysis_issue(issues, fn, pos, "string index must be an integer");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (analysis_pop_expect(mod, fn, &cur, LIR_T_STR, pos, issues,
+                                "str.get") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, LIR_T_U32) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      }
+      case LIR_CAST: {
+        uint32_t src_t = LANG_IR_NO_INDEX;
+        if (in->type >= mod->n_types ||
+            !(lang_ir_type_is_numeric(mod, in->type) ||
+              in->type == LIR_T_BOOL)) {
+          analysis_issue(issues, fn, pos, "cast target must be numeric or bool");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (analysis_pop_any(fn, &cur, pos, issues, "cast", &src_t) != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (!(lang_ir_type_is_numeric(mod, src_t) || src_t == LIR_T_BOOL)) {
+          analysis_issue(issues, fn, pos,
+                         "cast operand must be numeric or bool");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      }
+      case LIR_NEG:
+        if (in->type >= mod->n_types ||
+            !lang_ir_type_is_numeric(mod, in->type)) {
+          analysis_issue(issues, fn, pos, "neg requires a numeric type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "neg") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_NOT:
+        if (in->type != LIR_T_BOOL) {
+          analysis_issue(issues, fn, pos, "not requires bool type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, LIR_T_BOOL, pos, issues,
+                                       "not") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_BOOL) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_BITNOT:
+        if (in->type >= mod->n_types ||
+            !lang_ir_type_is_integer(mod, in->type)) {
+          analysis_issue(issues, fn, pos, "bitnot requires an integer type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "bitnot") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       case LIR_ADD:
       case LIR_SUB:
       case LIR_MUL:
       case LIR_DIV:
+        if (in->type >= mod->n_types ||
+            !(lang_ir_type_is_numeric(mod, in->type) ||
+              (in->op == LIR_ADD && in->type == LIR_T_STR))) {
+          analysis_issue(issues, fn, pos,
+                         "arithmetic requires a numeric type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "arithmetic") != 0 ||
+                   analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "arithmetic") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
       case LIR_MOD:
       case LIR_BITAND:
       case LIR_BITOR:
       case LIR_BITXOR:
       case LIR_SHL:
       case LIR_SHR:
-        tstate_pop(&cur, 2u);
-        if (tstate_push(&cur, in->type) != 0) {
+        if (in->type >= mod->n_types ||
+            !lang_ir_type_is_integer(mod, in->type)) {
+          analysis_issue(issues, fn, pos,
+                         "operator requires an integer type");
           rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "integer operator") != 0 ||
+                   analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "integer operator") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       case LIR_EQ:
@@ -1592,101 +2254,201 @@ static int analyze_function(const LangIrModule *mod,
       case LIR_LT:
       case LIR_LE:
       case LIR_GT:
-      case LIR_GE:
-        tstate_pop(&cur, 2u);
-        if (tstate_push(&cur, LIR_T_BOOL) != 0) {
+      case LIR_GE: {
+        int is_eq = in->op == LIR_EQ || in->op == LIR_NE;
+        int ok_type = in->type < mod->n_types &&
+                      (lang_ir_type_is_numeric(mod, in->type) ||
+                       in->type == LIR_T_STR ||
+                       (is_eq && in->type == LIR_T_BOOL));
+        if (!ok_type) {
+          analysis_issue(issues, fn, pos, "invalid comparison type");
           rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "comparison") != 0 ||
+                   analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "comparison") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_BOOL) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
+      }
       case LIR_DUP: {
-        uint32_t top = 0;
-        if (cur.depth > 0) {
-          top = cur.types[cur.depth - 1u];
-        }
-        if (tstate_push(&cur, top) != 0) {
+        if (cur.depth == 0) {
+          analysis_issue(issues, fn, pos, "dup operand stack underflow");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        uint32_t top = cur.types[cur.depth - 1u];
+        if (tstate_push(&cur, top) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       }
       case LIR_POP:
-        tstate_pop(&cur, 1u);
+        if (cur.depth == 0) {
+          analysis_issue(issues, fn, pos, "pop operand stack underflow");
+          rc = 1;
+          type_ok = 0;
+        } else {
+          cur.depth--;
+        }
         break;
       case LIR_JMP:
-        fallthrough = 0;
-        jump_label = (int)in->a;
-        break;
       case LIR_JZ:
       case LIR_JNZ:
-        tstate_pop(&cur, 1u);
-        conditional = 1;
-        jump_label = (int)in->a;
+        if (in->op != LIR_JMP &&
+            analysis_pop_expect(mod, fn, &cur, LIR_T_BOOL, pos, issues,
+                                "branch") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (in->a >= fn->n_labels || label_pos == NULL ||
+            label_pos[in->a] == LANG_IR_NO_INDEX) {
+          analysis_issue(issues, fn, pos, "jump target label %u is undefined",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        jump_target = label_pos[in->a];
+        if (in->op == LIR_JMP) {
+          fallthrough = 0;
+        } else {
+          conditional = 1;
+        }
         break;
       case LIR_CALL: {
+        if (in->a >= mod->n_funcs) {
+          analysis_issue(issues, fn, pos, "call target %u out of range",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
         const LangIrFunction *callee = &mod->funcs[in->a];
-        tstate_pop(&cur, callee->n_params);
-        if (callee->ret_type != LIR_T_VOID) {
-          if (tstate_push(&cur, callee->ret_type) != 0) {
+        for (size_t k = callee->n_params; k > 0; k--) {
+          if (analysis_pop_expect(mod, fn, &cur,
+                                  callee->param_types[k - 1u], pos, issues,
+                                  "call") != 0) {
             rc = 1;
+            type_ok = 0;
+            break;
           }
+        }
+        if (!type_ok) {
+          break;
+        }
+        if (callee->ret_type != LIR_T_VOID &&
+            tstate_push(&cur, callee->ret_type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       }
       case LIR_CALL_BUILTIN: {
-        tstate_pop(&cur, (size_t)in->b);
-        uint32_t rt = lang_ir_builtin_ret_type(in->a);
-        if (rt != LIR_T_VOID) {
-          if (tstate_push(&cur, rt) != 0) {
+        if (in->a >= (uint32_t)LIR_B_COUNT ||
+            lang_ir_builtin_arity(in->a) != (int)in->b) {
+          analysis_issue(issues, fn, pos, "invalid builtin call");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        for (uint32_t k = in->b; k > 0; k--) {
+          if (analysis_pop_expect(mod, fn, &cur,
+                                  lang_ir_builtin_arg_type(in->a, k - 1u), pos,
+                                  issues, "builtin") != 0) {
             rc = 1;
+            type_ok = 0;
+            break;
           }
+        }
+        if (!type_ok) {
+          break;
+        }
+        uint32_t rt = lang_ir_builtin_ret_type(in->a);
+        if (rt != LIR_T_VOID && tstate_push(&cur, rt) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       }
       case LIR_RET:
         fallthrough = 0;
         if (in->type != LIR_T_VOID) {
-          tstate_pop(&cur, 1u);
+          if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                  "ret") != 0) {
+            rc = 1;
+            type_ok = 0;
+          }
         }
         break;
       default:
+        analysis_issue(issues, fn, pos, "unsupported opcode %d in direct x64 analysis",
+                       (int)in->op);
         rc = 1;
+        type_ok = 0;
         break;
     }
     if (rc == 0 && cur.depth > out->max_depth) {
       out->max_depth = cur.depth;
     }
-    if (rc == 0 && conditional && jump_label >= 0 && label_pos != NULL &&
-        (uint32_t)jump_label < fn->n_labels &&
-        label_pos[jump_label] != LANG_IR_NO_INDEX) {
-      size_t target = label_pos[jump_label];
-      if (!states[target].seen) {
-        if (tstate_copy(&states[target], &cur) != 0 ||
-            analyze_queue_push(&queue, &qlen, &qcap, target) != 0) {
+    if (rc == 0 && type_ok) {
+      if (conditional && jump_target != SIZE_MAX) {
+        int mr = analysis_merge(states, jump_target, &cur, &queue, &qlen,
+                                &qcap);
+        if (mr < 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+        } else if (mr == 1) {
+          analysis_issue(issues, fn, pos,
+                         "inconsistent operand stack at branch target");
           rc = 1;
         }
       }
-    }
-    if (rc == 0 && fallthrough && pos + 1u < n) {
-      size_t target = pos + 1u;
-      if (!states[target].seen) {
-        if (tstate_copy(&states[target], &cur) != 0 ||
-            analyze_queue_push(&queue, &qlen, &qcap, target) != 0) {
+      if (rc == 0 && fallthrough && pos + 1u < n) {
+        int mr = analysis_merge(states, pos + 1u, &cur, &queue, &qlen,
+                                &qcap);
+        if (mr < 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+        } else if (mr == 1) {
+          analysis_issue(issues, fn, pos,
+                         "inconsistent operand stack at control-flow join");
           rc = 1;
         }
       }
-    }
-    if (rc == 0 && !conditional && jump_label >= 0 && label_pos != NULL &&
-        (uint32_t)jump_label < fn->n_labels &&
-        label_pos[jump_label] != LANG_IR_NO_INDEX) {
-      size_t target = label_pos[jump_label];
-      if (!states[target].seen) {
-        if (tstate_copy(&states[target], &cur) != 0 ||
-            analyze_queue_push(&queue, &qlen, &qcap, target) != 0) {
+      if (rc == 0 && !conditional && jump_target != SIZE_MAX) {
+        int mr = analysis_merge(states, jump_target, &cur, &queue, &qlen,
+                                &qcap);
+        if (mr < 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+        } else if (mr == 1) {
+          analysis_issue(issues, fn, pos,
+                         "inconsistent operand stack at jump target");
           rc = 1;
         }
       }
     }
     tstate_free(&cur);
-    free(base.types); /* base was a shallow copy of states[pos] */
   }
   for (size_t i = 0; i < nmax; i++) {
     tstate_free(&states[i]);
@@ -1696,13 +2458,18 @@ static int analyze_function(const LangIrModule *mod,
   free(queue);
   if (rc != 0) {
     analysis_free(out);
-    (void)lang_ir_issue_add(issues, "E0000", fn->name, SIZE_MAX,
-                            "unsupported instruction in direct x64 analysis");
+    if (issues != NULL && issues->count == 0u) {
+      analysis_issue(issues, fn, SIZE_MAX,
+                     "malformed function in direct x64 analysis");
+    }
     return 1;
   }
   /* Compute maximum outgoing stack arguments for user calls. */
   for (size_t i = 0; i < n; i++) {
     if (out->depth[i] == SIZE_MAX || fn->instrs[i].op != LIR_CALL) {
+      continue;
+    }
+    if (fn->instrs[i].a >= mod->n_funcs) {
       continue;
     }
     const LangIrFunction *callee = &mod->funcs[fn->instrs[i].a];
@@ -1863,6 +2630,82 @@ static uint32_t enum_total_payloads(const LangIrModule *mod,
   return total;
 }
 
+/* Trap R0002 unless the f64 in xmm0 is finite and in the VM's cast range
+ * [-2^63, 2^64).  NaN is rejected via UCOMISD parity; after that all
+ * comparisons are ordered. */
+static void emit_f64_cast_range_check(Cg *cg) {
+  x_ucomisd(cg, 0, 0);
+  x_jcc_label(cg, CC_P, cg->lbl_trap_cast);
+  x_mov_imm64(cg, RCX, UINT64_C(0xC3E0000000000000)); /* -2^63 */
+  x_movq_gpr_xmm(cg, RCX, 1);
+  x_ucomisd(cg, 0, 1);
+  x_jcc_label(cg, CC_B, cg->lbl_trap_cast);
+  x_mov_imm64(cg, RCX, UINT64_C(0x43F0000000000000)); /* 2^64 */
+  x_movq_gpr_xmm(cg, RCX, 1);
+  x_ucomisd(cg, 0, 1);
+  x_jcc_label(cg, CC_AE, cg->lbl_trap_cast);
+}
+
+/* Convert the f64 in xmm0 to an integer in RAX following Lang VM cast
+ * semantics: NaN/inf/out-of-range trap R0002; signed targets truncate
+ * toward zero (out-of-signed-range in [2^63,2^64) yields INT64_MIN like
+ * cvttsd2si); unsigned targets map negative values to 0 and support the
+ * full [0,2^64) range.  Narrow target masks/sign-extension are applied by
+ * the caller. */
+static void emit_f64_cast_to_int(Cg *cg, int target_unsigned) {
+  emit_f64_cast_range_check(cg);
+  if (!target_unsigned) {
+    x_cvttsd2si(cg, RAX, 1, 0);
+    return;
+  }
+  size_t lbl_nonneg = cg_label_new(cg);
+  size_t lbl_big = cg_label_new(cg);
+  size_t lbl_done = cg_label_new(cg);
+  x_mov_imm64(cg, RCX, 0u); /* +0.0 */
+  x_movq_gpr_xmm(cg, RCX, 1);
+  x_ucomisd(cg, 0, 1);
+  x_jcc_label(cg, CC_AE, lbl_nonneg);
+  x_alu_rr(cg, ALU_XOR, 0, RAX, RAX);
+  x_jmp_label(cg, lbl_done);
+  cg_label_def(cg, lbl_nonneg);
+  x_mov_imm64(cg, RCX, UINT64_C(0x43E0000000000000)); /* 2^63 */
+  x_movq_gpr_xmm(cg, RCX, 1);
+  x_ucomisd(cg, 0, 1);
+  x_jcc_label(cg, CC_AE, lbl_big);
+  x_cvttsd2si(cg, RAX, 1, 0);
+  x_jmp_label(cg, lbl_done);
+  cg_label_def(cg, lbl_big);
+  x_sse_arith(cg, 0x5Cu, "subsd", 0, 1);
+  x_cvttsd2si(cg, RAX, 1, 0);
+  x_mov_imm64(cg, RCX, UINT64_C(0x8000000000000000));
+  x_alu_rr(cg, ALU_ADD, 1, RAX, RCX);
+  cg_label_def(cg, lbl_done);
+}
+
+static void emit_round_f32_xmm0(Cg *cg) {
+  x_cvtsd2ss(cg, 0, 0);
+  x_cvtss2sd(cg, 0, 0);
+}
+
+static int cast_target_unsigned(uint32_t target_kind, uint32_t dst_type) {
+  switch (target_kind) {
+    case (uint32_t)LANG_TYPE_U8:
+    case (uint32_t)LANG_TYPE_U16:
+    case (uint32_t)LANG_TYPE_U32:
+    case (uint32_t)LANG_TYPE_U64:
+    case (uint32_t)LANG_TYPE_USIZE:
+      return 1;
+    case (uint32_t)LANG_TYPE_I8:
+    case (uint32_t)LANG_TYPE_I16:
+    case (uint32_t)LANG_TYPE_I32:
+    case (uint32_t)LANG_TYPE_I64:
+    case (uint32_t)LANG_TYPE_ISIZE:
+      return 0;
+    default:
+      return dst_type == LIR_T_U32 || dst_type == LIR_T_U64;
+  }
+}
+
 /* Emit integer conversion/cast in RAX (input and output) for source IR type
  * src_type and destination type/target kind. */
 static void emit_cast_core(Cg *cg, const LangIrModule *mod,
@@ -1870,14 +2713,17 @@ static void emit_cast_core(Cg *cg, const LangIrModule *mod,
                            uint32_t src_type) {
   int src_is_f64 = src_type == LIR_T_F64;
   int dst_is_f64 = dst_type == LIR_T_F64;
+  int narrow = target_kind == (uint32_t)LANG_TYPE_U8 ||
+               target_kind == (uint32_t)LANG_TYPE_U16 ||
+               target_kind == (uint32_t)LANG_TYPE_I8 ||
+               target_kind == (uint32_t)LANG_TYPE_I16;
+  int target_unsigned = cast_target_unsigned(target_kind, dst_type);
+  int f32_round = dst_is_f64 && target_kind == (uint32_t)LANG_TYPE_F32;
 
-  if (target_kind == (uint32_t)LANG_TYPE_U8 ||
-      target_kind == (uint32_t)LANG_TYPE_U16 ||
-      target_kind == (uint32_t)LANG_TYPE_I8 ||
-      target_kind == (uint32_t)LANG_TYPE_I16) {
+  if (narrow) {
     if (src_is_f64) {
       x_movq_gpr_xmm(cg, RAX, 0);
-      x_cvttsd2si(cg, RAX, 1, 0);
+      emit_f64_cast_to_int(cg, target_unsigned);
     }
     if (target_kind == (uint32_t)LANG_TYPE_U8) {
       x_alu_imm(cg, ALU_AND, 1, RAX, 0xff);
@@ -1892,11 +2738,16 @@ static void emit_cast_core(Cg *cg, const LangIrModule *mod,
     }
     return;
   }
-  if (src_type == dst_type) {
+  if (src_type == dst_type && !f32_round) {
     return;
   }
   if (dst_is_f64) {
     if (src_is_f64) {
+      if (f32_round) {
+        x_movq_gpr_xmm(cg, RAX, 0);
+        emit_round_f32_xmm0(cg);
+        x_movq_xmm_gpr(cg, 0, RAX);
+      }
       return;
     }
     int src_signed = lang_ir_type_is_signed(mod, src_type);
@@ -1923,13 +2774,16 @@ static void emit_cast_core(Cg *cg, const LangIrModule *mod,
     } else {
       x_cvtsi2sd(cg, 0, RAX, 1);
     }
+    if (f32_round) {
+      emit_round_f32_xmm0(cg);
+    }
     x_movq_xmm_gpr(cg, 0, RAX);
     return;
   }
   /* Destination is integer or bool. */
   if (src_is_f64) {
-    x_movq_gpr_xmm(cg, RAX, 0);
     if (dst_type == LIR_T_BOOL) {
+      x_movq_gpr_xmm(cg, RAX, 0);
       x_mov_imm64(cg, RCX, 0);
       x_movq_gpr_xmm(cg, RCX, 1);
       x_ucomisd(cg, 0, 1);
@@ -1937,7 +2791,8 @@ static void emit_cast_core(Cg *cg, const LangIrModule *mod,
       x_movzx_rr8(cg, RAX, RAX);
       return;
     }
-    x_cvttsd2si(cg, RAX, 1, 0);
+    x_movq_gpr_xmm(cg, RAX, 0);
+    emit_f64_cast_to_int(cg, target_unsigned);
     if (dst_type == LIR_T_I32) {
       x_movsxd(cg, RAX, RAX);
     } else if (dst_type == LIR_T_U32) {
@@ -2295,6 +3150,7 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
     case LIR_B_STR_LEN:
       emit_load_slot(g, base, RAX);
       x_mov_rm(cg, RAX, RAX, 8);
+      x_mov_rr32(cg, RAX, RAX);
       break;
     case LIR_B_STR_CONCAT:
       emit_load_slot(g, base, RDI);
@@ -2378,7 +3234,7 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi) {
       continue;
     }
     const LangIrInstr *in = &fn->instrs[pos];
-    cg_record_line(cg, in->line, in->col);
+    size_t line_off = cg->code.len;
     switch (in->op) {
       case LIR_NOP:
         break;
@@ -2701,6 +3557,9 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi) {
       default:
         cg_fail(cg, "unsupported instruction in direct x64 backend");
         break;
+    }
+    if (!cg->failed && cg->code.len > line_off) {
+      cg_record_line(cg, line_off, in->line, in->col);
     }
     if (cg->failed) {
       break;
@@ -3149,43 +4008,97 @@ static int ssa_instr_shape_ok(const LangIrModule *mod,
   }
 }
 
-static int ssa_plan_prepare(const LangIrModule *mod, size_t fi,
-                            SsaFnPlan *plan) {
+typedef enum {
+  SSA_PLAN_OK = 0,
+  SSA_PLAN_UNSUPPORTED = 1,
+  SSA_PLAN_ERROR = -1
+} SsaPlanResult;
+
+static void ssa_issue_copy(LangIrIssueList *dst, const LangIrIssueList *src) {
+  if (dst == NULL || src == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < src->count; i++) {
+    const LangIrIssue *it = &src->items[i];
+    (void)lang_ir_issue_add(dst, it->code,
+                            it->function[0] != '\0' ? it->function : NULL,
+                            it->instr, "%s", it->message);
+  }
+}
+
+static SsaPlanResult ssa_plan_malformed(LangIrIssueList *issues,
+                                        const LangIrFunction *fn,
+                                        const char *msg) {
+  if (issues != NULL) {
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "malformed IR in SSA direct x64 lowering: %s",
+                            msg);
+  }
+  return SSA_PLAN_ERROR;
+}
+
+static SsaPlanResult ssa_plan_prepare(const LangIrModule *mod, size_t fi,
+                                      SsaFnPlan *plan,
+                                      LangIrIssueList *issues) {
   memset(plan, 0, sizeof(*plan));
   const LangIrFunction *fn = &mod->funcs[fi];
   LangIrIssueList tmp_issues;
   lang_ir_issues_init(&tmp_issues);
   if (lang_ssa_convert_function(mod, fi, &plan->sf, &tmp_issues) != 0) {
+    int had_issue = tmp_issues.count > 0u;
+    ssa_issue_copy(issues, &tmp_issues);
     lang_ir_issues_free(&tmp_issues);
     ssa_plan_free(plan);
-    return 1;
+    if (!had_issue) {
+      return ssa_plan_malformed(issues, fn, "SSA conversion rejected IR");
+    }
+    return SSA_PLAN_ERROR;
   }
   plan->has_sf = 1;
-  if (plan->sf.n_blocks == 0u || plan->sf.n_instrs == 0u ||
-      plan->sf.entry_block >= plan->sf.n_blocks ||
-      plan->sf.blocks[plan->sf.entry_block].n_preds > 0u) {
+  if (plan->sf.n_blocks == 0u || plan->sf.n_instrs == 0u) {
+    /* Empty bodies are legal IR but have no SSA blocks to lower. */
+    lang_ir_issues_free(&tmp_issues);
+    ssa_plan_free(plan);
+    return SSA_PLAN_UNSUPPORTED;
+  }
+  if (plan->sf.entry_block >= plan->sf.n_blocks) {
+    lang_ir_issues_free(&tmp_issues);
+    ssa_plan_free(plan);
+    return ssa_plan_malformed(issues, fn, "SSA entry block out of range");
+  }
+  if (plan->sf.blocks[plan->sf.entry_block].n_preds > 0u) {
     /* Entry-block loop headers (e.g. a function whose first statement is a
      * while loop) need a synthetic preheader; use the stack lowering path
      * until SSA construction splits the entry block. */
     lang_ir_issues_free(&tmp_issues);
     ssa_plan_free(plan);
-    return 1;
+    return SSA_PLAN_UNSUPPORTED;
   }
   LangSsaLiveness lv;
+  memset(&lv, 0, sizeof(lv));
   if (lang_ssa_liveness_compute(&plan->sf, &lv, &tmp_issues) != 0) {
+    int had_issue = tmp_issues.count > 0u;
+    ssa_issue_copy(issues, &tmp_issues);
     lang_ir_issues_free(&tmp_issues);
+    lang_ssa_liveness_free(&lv);
     ssa_plan_free(plan);
-    return 1;
+    if (!had_issue) {
+      return ssa_plan_malformed(issues, fn, "SSA liveness computation failed");
+    }
+    return SSA_PLAN_ERROR;
   }
-  lang_ir_issues_free(&tmp_issues);
   LangSsaRegAlloc ra;
   memset(&ra, 0, sizeof(ra));
   if (ssa_alloc_with_reserved(&plan->sf, &lv, &ra) != 0) {
+    lang_ir_issues_free(&tmp_issues);
     lang_ssa_liveness_free(&lv);
     lang_ssa_regalloc_free(&ra);
     ssa_plan_free(plan);
-    return 1;
+    return ssa_plan_malformed(issues, fn,
+                              "SSA register allocation failed");
   }
+  lang_ir_issues_free(&tmp_issues);
   const LangSsaFunction *sf = &plan->sf;
   plan->n_vregs = (uint32_t)sf->n_vregs;
   plan->vreg_reg =
@@ -3196,7 +4109,7 @@ static int ssa_plan_prepare(const LangIrModule *mod, size_t fi,
     lang_ssa_liveness_free(&lv);
     lang_ssa_regalloc_free(&ra);
     ssa_plan_free(plan);
-    return 1;
+    return ssa_plan_malformed(issues, fn, "out of memory lowering SSA");
   }
   size_t next_spill = ra.spill_frame_bytes;
   for (uint32_t v = 0u; v < plan->n_vregs; v++) {
@@ -3252,15 +4165,20 @@ static int ssa_plan_prepare(const LangIrModule *mod, size_t fi,
     const LangSsaInstr *in = &sf->instrs[i];
     if (!ssa_instr_shape_ok(mod, sf, in)) {
       ssa_plan_free(plan);
-      return 1;
+      return ssa_plan_malformed(issues, fn,
+                                "SSA instruction operands/types are invalid");
     }
     if (in->op == LIR_CALL) {
+      if (in->a >= mod->n_funcs) {
+        ssa_plan_free(plan);
+        return ssa_plan_malformed(issues, fn,
+                                  "SSA call target index out of range");
+      }
       const LangIrFunction *callee = &mod->funcs[in->a];
       size_t gi = 0u;
       size_t xi = 0u;
       size_t spill = 0u;
-      size_t k;
-      for (k = 0u; k < callee->n_params; k++) {
+      for (size_t k = 0u; k < callee->n_params; k++) {
         if (callee->param_types[k] == LIR_T_F64) {
           if (xi < 8u) {
             xi++;
@@ -3284,7 +4202,7 @@ static int ssa_plan_prepare(const LangIrModule *mod, size_t fi,
                  plan->out_bytes;
   if (total > (size_t)INT32_MAX - 15u) {
     ssa_plan_free(plan);
-    return 1;
+    return ssa_plan_malformed(issues, fn, "SSA frame size overflow");
   }
   plan->frame_bytes = (total + 15u) & ~(size_t)15u;
 
@@ -3294,7 +4212,7 @@ static int ssa_plan_prepare(const LangIrModule *mod, size_t fi,
       (n_cfg == 0u ? 1u : n_cfg) * sizeof(uint32_t));
   if (plan->cfg_to_ssa == NULL) {
     ssa_plan_free(plan);
-    return 1;
+    return ssa_plan_malformed(issues, fn, "out of memory lowering SSA");
   }
   for (size_t c = 0u; c < n_cfg; c++) {
     plan->cfg_to_ssa[c] = LANG_SSA_NONE;
@@ -3303,7 +4221,8 @@ static int ssa_plan_prepare(const LangIrModule *mod, size_t fi,
     uint32_t cfg_id = sf->blocks[b].cfg_block;
     if ((size_t)cfg_id >= n_cfg) {
       ssa_plan_free(plan);
-      return 1;
+      return ssa_plan_malformed(issues, fn,
+                                "SSA block references invalid CFG block");
     }
     plan->cfg_to_ssa[cfg_id] = (uint32_t)b;
   }
@@ -3313,7 +4232,7 @@ static int ssa_plan_prepare(const LangIrModule *mod, size_t fi,
       (nl == 0u ? 1u : nl) * sizeof(uint32_t));
   if (plan->label_to_ssa == NULL) {
     ssa_plan_free(plan);
-    return 1;
+    return ssa_plan_malformed(issues, fn, "out of memory lowering SSA");
   }
   for (size_t l = 0u; l < nl; l++) {
     plan->label_to_ssa[l] = LANG_SSA_NONE;
@@ -3336,19 +4255,21 @@ static int ssa_plan_prepare(const LangIrModule *mod, size_t fi,
       sf->n_blocks == 0u ? 1u : sf->n_blocks, sizeof(size_t));
   if (plan->block_labels == NULL) {
     ssa_plan_free(plan);
-    return 1;
+    return ssa_plan_malformed(issues, fn, "out of memory lowering SSA");
   }
   /* Validate block layouts and branch targets before emitting any code. */
   for (size_t b = 0u; b < sf->n_blocks; b++) {
     const LangSsaBlock *blk = &sf->blocks[b];
     if ((size_t)blk->first_instr + blk->n_instrs > sf->n_instrs) {
       ssa_plan_free(plan);
-      return 1;
+      return ssa_plan_malformed(issues, fn,
+                                "SSA block instruction range out of bounds");
     }
     for (size_t e = 0u; e < blk->n_succs; e++) {
       if ((size_t)blk->succs[e] >= sf->n_blocks) {
         ssa_plan_free(plan);
-        return 1;
+        return ssa_plan_malformed(issues, fn,
+                                  "SSA block successor out of range");
       }
     }
   }
@@ -3358,11 +4279,12 @@ static int ssa_plan_prepare(const LangIrModule *mod, size_t fi,
       if ((size_t)in->a >= nl ||
           plan->label_to_ssa[in->a] == LANG_SSA_NONE) {
         ssa_plan_free(plan);
-        return 1;
+        return ssa_plan_malformed(issues, fn,
+                                  "SSA branch target label is unresolved");
       }
     }
   }
-  return 0;
+  return SSA_PLAN_OK;
 }
 
 static void ssa_load_vreg(const SsaFnPlan *p, Cg *cg, uint32_t v,
@@ -3575,6 +4497,7 @@ static void ssa_emit_builtin_call(Cg *cg, const SsaFnPlan *p,
     case LIR_B_STR_LEN:
       ssa_load_vreg(p, cg, u0, RAX);
       x_mov_rm(cg, RAX, RAX, 8);
+      x_mov_rr32(cg, RAX, RAX);
       break;
     case LIR_B_STR_CONCAT:
       ssa_load_vreg(p, cg, in->uses[0], RDI);
@@ -3960,7 +4883,7 @@ static void emit_function_ssa(Cg *cg, const LangIrModule *mod, size_t fi,
         break;
       }
       const LangSsaInstr *in = &sf->instrs[ii];
-      cg_record_line(cg, in->line, in->col);
+      size_t line_off = cg->code.len;
       if (in->op == LIR_JMP) {
         if ((size_t)in->a >= p->n_labels ||
             p->label_to_ssa[in->a] == LANG_SSA_NONE) {
@@ -4008,6 +4931,9 @@ static void emit_function_ssa(Cg *cg, const LangIrModule *mod, size_t fi,
       } else {
         ssa_emit_value_instr(cg, mod, p, in);
       }
+      if (!cg->failed && cg->code.len > line_off) {
+        cg_record_line(cg, line_off, in->line, in->col);
+      }
       if (cg->failed) {
         break;
       }
@@ -4049,14 +4975,22 @@ static void emit_function_ssa(Cg *cg, const LangIrModule *mod, size_t fi,
 
 static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
   SsaFnPlan plan;
-  if (ssa_plan_prepare(mod, fi, &plan) == 0) {
+  SsaPlanResult sr = ssa_plan_prepare(mod, fi, &plan, cg->issues);
+  if (sr == SSA_PLAN_OK) {
     emit_function_ssa(cg, mod, fi, &plan);
     cg_end_debug_sequence(cg);
     ssa_plan_free(&plan);
     return;
   }
-  /* Fallback to the stack-slot lowering if SSA/regalloc cannot represent
-   * the function (for example an empty body or uninitialized local). */
+  if (sr == SSA_PLAN_ERROR) {
+    if (!cg->failed) {
+      cg_fail(cg, "malformed IR rejected by SSA lowering");
+    }
+    return;
+  }
+  /* Fallback to the stack-slot lowering only for valid IR shapes that SSA
+   * cannot represent (currently empty bodies and entry-block loop headers).
+   * The fallback analyzer validates stack depth/types and fails closed. */
   emit_function_stack(cg, mod, fi);
   cg_end_debug_sequence(cg);
 }
@@ -4096,6 +5030,8 @@ static void emit_rt_alloc(Cg *cg) {
   x_alu_rr(cg, ALU_XOR, 0, R9, R9);
   x_mov_imm32(cg, RAX, 9u);
   x_syscall(cg);
+  x_test_rr(cg, 1, RAX, RAX);
+  x_jcc_label(cg, CC_S, cg->lbl_trap_oom);
   x_pop(cg, RCX); /* mmap length */
   x_pop(cg, RDX); /* aligned allocation size */
   x_mov_rr(cg, RSI, RAX);
@@ -4146,9 +5082,10 @@ static void emit_rt_print_i64(Cg *cg) {
   x_syscall(cg);
   x_pop(cg, RDI);
   x_unary(cg, 3, 1, RDI, "neg");
+  /* Tail-jump so the callee sees the SysV entry alignment (rsp%16 == 8). */
+  x_jmp_name(cg, "__lang_rt_print_u64");
   cg_label_def(cg, pos);
-  x_call_name(cg, "__lang_rt_print_u64");
-  x_ret(cg);
+  x_jmp_name(cg, "__lang_rt_print_u64");
 }
 
 static void emit_rt_print_u32(Cg *cg) {
@@ -4161,8 +5098,7 @@ static void emit_rt_print_u32(Cg *cg) {
 static void emit_rt_print_i32(Cg *cg) {
   (void)cg_begin_code(cg, "__lang_rt_print_i32", 0, 1);
   x_movsxd(cg, RDI, RDI);
-  x_call_name(cg, "__lang_rt_print_i64");
-  x_ret(cg);
+  x_jmp_name(cg, "__lang_rt_print_i64");
 }
 
 static void emit_rt_print_bool(Cg *cg) {
@@ -4327,10 +5263,13 @@ static void emit_traps(Cg *cg) {
                   101);
   emit_trap_block(cg, cg->lbl_trap_r0002, cg->ds_msg_r0002, cg->len_r0002,
                   101);
+  emit_trap_block(cg, cg->lbl_trap_cast, cg->ds_msg_cast_range,
+                  cg->len_cast_range, 101);
   emit_trap_block(cg, cg->lbl_trap_r0003, cg->ds_msg_r0003, cg->len_r0003,
                   101);
   emit_trap_block(cg, cg->lbl_trap_assert, cg->ds_msg_assert,
                   cg->len_assert, 1);
+  emit_trap_block(cg, cg->lbl_trap_oom, cg->ds_msg_oom, cg->len_oom, 1);
 }
 
 static void emit_start(Cg *cg, const LangIrModule *mod, size_t main_idx) {
@@ -4401,12 +5340,16 @@ static int cg_find_main(const LangIrModule *mod) {
   return -1;
 }
 
+/* Build code/data for `mod`.  `need_main` requires a non-extern main and
+ * `emit_startup` emits the strong `_start` entry sequence (which also
+ * requires main).  Objects pass 0/0 so library modules without main are
+ * accepted and no startup symbol is injected by default. */
 static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
-                    Cg *cg) {
+                    Cg *cg, int need_main, int emit_startup) {
   memset(cg, 0, sizeof(*cg));
   cg->issues = issues;
   int main_idx = cg_find_main(mod);
-  if (main_idx < 0) {
+  if ((need_main || emit_startup) && main_idx < 0) {
     (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
                             "cannot emit direct x64: missing main "
                             "function");
@@ -4427,7 +5370,9 @@ static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
   }
   emit_runtime_helpers(cg);
   emit_traps(cg);
-  emit_start(cg, mod, (size_t)main_idx);
+  if (emit_startup) {
+    emit_start(cg, mod, (size_t)main_idx);
+  }
   if (cg->failed) {
     goto fail;
   }
@@ -4528,6 +5473,71 @@ static void asm_emit_bytes(FILE *out, const uint8_t *data, size_t n) {
   }
 }
 
+static size_t asm_next_reloc(const Cg *cg, int sec, size_t from,
+                              size_t to) {
+  size_t best = SIZE_MAX;
+  for (size_t ri = 0; ri < cg->n_drelocs; ri++) {
+    const DataReloc *dr = &cg->drelocs[ri];
+    if (dr->sec != sec || dr->off < from || dr->off >= to) {
+      continue;
+    }
+    if (best == SIZE_MAX || dr->off < best) {
+      best = dr->off;
+    }
+  }
+  return best;
+}
+
+/* Emit [from, to) as raw bytes/zero-quad relocations, splitting at every
+ * relocation offset (not only chunk-aligned symbol starts). */
+static void asm_emit_data_range(Cg *cg, FILE *out, int sec, size_t from,
+                                size_t to) {
+  size_t at = from;
+  size_t section_len = cg->secs[sec].len;
+  while (at < to) {
+    size_t rel = asm_next_reloc(cg, sec, at, to);
+    if (rel == at) {
+      if (at + 8u > to || at + 8u > section_len) {
+        cg_fail(cg, "data relocation out of range in assembly output");
+        return;
+      }
+      size_t reloc_idx = SIZE_MAX;
+      for (size_t ri = 0; ri < cg->n_drelocs; ri++) {
+        const DataReloc *dr = &cg->drelocs[ri];
+        if (dr->sec == sec && dr->off == at) {
+          reloc_idx = ri;
+          break;
+        }
+      }
+      if (reloc_idx == SIZE_MAX) {
+        cg_fail(cg, "internal data relocation lookup failed");
+        return;
+      }
+      const DataReloc *dr = &cg->drelocs[reloc_idx];
+      if (dr->target < 0 || (size_t)dr->target >= cg->n_dsyms) {
+        cg_fail(cg, "data relocation target out of range");
+        return;
+      }
+      const DataSym *ts = &cg->dsyms[dr->target];
+      if (dr->addend != 0) {
+        fprintf(out, "\t.quad %s%+lld\n", ts->name,
+                (long long)dr->addend);
+      } else {
+        fprintf(out, "\t.quad %s\n", ts->name);
+      }
+      at += 8u;
+      continue;
+    }
+    size_t stop = (rel != SIZE_MAX && rel < to) ? rel : to;
+    size_t chunk = stop - at;
+    if (chunk > 16u) {
+      chunk = 16u;
+    }
+    asm_emit_bytes(out, cg->secs[sec].data + at, chunk);
+    at += chunk;
+  }
+}
+
 static void asm_emit_data_section(Cg *cg, FILE *out, int sec,
                                   const char *secname) {
   fprintf(out, "\t.section %s\n", secname);
@@ -4539,7 +5549,14 @@ static void asm_emit_data_section(Cg *cg, FILE *out, int sec,
       continue;
     }
     if (ds->off > cursor) {
-      fprintf(out, "\t.zero %zu\n", ds->off - cursor);
+      if (sec == SEC_BSS) {
+        fprintf(out, "\t.zero %zu\n", ds->off - cursor);
+      } else {
+        asm_emit_data_range(cg, out, sec, cursor, ds->off);
+        if (cg->failed) {
+          return;
+        }
+      }
       cursor = ds->off;
     }
     fprintf(out, "%s:\n", ds->name);
@@ -4550,39 +5567,18 @@ static void asm_emit_data_section(Cg *cg, FILE *out, int sec,
       cursor = ds->off + ds->size;
       continue;
     }
-    size_t local = 0;
-    while (local < ds->size) {
-      size_t at = ds->off + local;
-      size_t reloc_idx = SIZE_MAX;
-      for (size_t ri = 0; ri < cg->n_drelocs; ri++) {
-        const DataReloc *dr = &cg->drelocs[ri];
-        if (dr->sec == sec && dr->off == at) {
-          reloc_idx = ri;
-          break;
-        }
-      }
-      if (reloc_idx != SIZE_MAX && local + 8u <= ds->size) {
-        const DataReloc *dr = &cg->drelocs[reloc_idx];
-        const DataSym *ts = &cg->dsyms[dr->target];
-        if (dr->addend != 0) {
-          fprintf(out, "\t.quad %s%+lld\n", ts->name,
-                  (long long)dr->addend);
-        } else {
-          fprintf(out, "\t.quad %s\n", ts->name);
-        }
-        local += 8u;
-        cursor = at + 8u;
-      } else {
-        size_t remaining = ds->size - local;
-        size_t chunk = remaining < 16u ? remaining : 16u;
-        asm_emit_bytes(out, cg->secs[sec].data + at, chunk);
-        local += chunk;
-        cursor = at + chunk;
-      }
+    asm_emit_data_range(cg, out, sec, ds->off, ds->off + ds->size);
+    if (cg->failed) {
+      return;
     }
+    cursor = ds->off + ds->size;
   }
   if (cursor < section_len) {
-    fprintf(out, "\t.zero %zu\n", section_len - cursor);
+    if (sec == SEC_BSS) {
+      fprintf(out, "\t.zero %zu\n", section_len - cursor);
+    } else {
+      asm_emit_data_range(cg, out, sec, cursor, section_len);
+    }
   }
 }
 
@@ -4595,6 +5591,13 @@ static int cg_write_asm(Cg *cg, FILE *out) {
   asm_emit_data_section(cg, out, SEC_DATA, ".data");
   asm_emit_data_section(cg, out, SEC_BSS, ".bss");
   fputs("\t.section .note.GNU-stack,\"\",@progbits\n", out);
+  if (cg->failed) {
+    if (cg->issues != NULL) {
+      (void)lang_ir_issue_add(cg->issues, "E0000", NULL, SIZE_MAX,
+                              "direct x64 backend: failed to emit assembly");
+    }
+    return 1;
+  }
   return ferror(out) ? 1 : 0;
 }
 
@@ -4603,7 +5606,11 @@ static int cg_write_asm(Cg *cg, FILE *out) {
 /* ---------------------------------------------------------------------- */
 
 static void buf_patch16(Buf *b, size_t off, uint16_t v) {
-  if (off + 2u > b->len) {
+  if (b->oom) {
+    return;
+  }
+  if (off > b->len || b->len - off < 2u) {
+    b->oom = 1;
     return;
   }
   b->data[off] = (uint8_t)(v & 0xffu);
@@ -4688,13 +5695,20 @@ static int data_sec_to_obj_sec(int sec) {
 
 static size_t place_section(Buf *out, const uint8_t *data, size_t len,
                             size_t align) {
+  if (out->oom) {
+    return 0;
+  }
   size_t target = align_up(out->len, align);
   if (target > out->len) {
-    (void)buf_zeros(out, target - out->len);
+    if (buf_zeros(out, target - out->len) != 0) {
+      return 0;
+    }
   }
   size_t off = out->len;
   if (len > 0 && data != NULL) {
-    (void)buf_append(out, data, len);
+    if (buf_append(out, data, len) != 0) {
+      return 0;
+    }
   }
   return off;
 }
@@ -4721,18 +5735,34 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   if (cg_resolve_code(cg, 0, 0, 0) != 0) {
     return 1;
   }
+  if (cg->code.oom || cg->text.oom || cg->secs[SEC_RODATA].oom ||
+      cg->secs[SEC_DATA].oom || cg->secs[SEC_BSS].oom) {
+    cg_fail(cg, "out of memory emitting ELF object");
+    return 1;
+  }
+  int rc = 0;
   ObjSyms st;
   memset(&st, 0, sizeof(st));
   if (buf_u8(&st.str, 0) != 0) {
     cg_fail(cg, "out of memory");
     return 1;
   }
-  (void)objsyms_add(&st, 0, 0, 0, 0, 0, 0); /* null symbol */
+  if (objsyms_add(&st, 0, 0, 0, 0, 0, 0) < 0) { /* null symbol */
+    rc = 1;
+  }
   /* Section symbols (local). */
-  (void)objsyms_add(&st, 0, 0, 3, (uint16_t)O_TEXT, 0, 0);
-  (void)objsyms_add(&st, 0, 0, 3, (uint16_t)O_RODATA, 0, 0);
-  (void)objsyms_add(&st, 0, 0, 3, (uint16_t)O_DATA, 0, 0);
-  (void)objsyms_add(&st, 0, 0, 3, (uint16_t)O_BSS, 0, 0);
+  if (rc == 0 && objsyms_add(&st, 0, 0, 3, (uint16_t)O_TEXT, 0, 0) < 0) {
+    rc = 1;
+  }
+  if (rc == 0 && objsyms_add(&st, 0, 0, 3, (uint16_t)O_RODATA, 0, 0) < 0) {
+    rc = 1;
+  }
+  if (rc == 0 && objsyms_add(&st, 0, 0, 3, (uint16_t)O_DATA, 0, 0) < 0) {
+    rc = 1;
+  }
+  if (rc == 0 && objsyms_add(&st, 0, 0, 3, (uint16_t)O_BSS, 0, 0) < 0) {
+    rc = 1;
+  }
   int *data_idx = (int *)calloc(cg->n_dsyms == 0 ? 1u : cg->n_dsyms,
                                 sizeof(int));
   int *code_idx = (int *)calloc(cg->n_csyms == 0 ? 1u : cg->n_csyms,
@@ -4745,25 +5775,34 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     cg_fail(cg, "out of memory");
     return 1;
   }
-  for (size_t i = 0; i < cg->n_dsyms; i++) {
+  for (size_t i = 0; i < cg->n_dsyms && rc == 0; i++) {
     const DataSym *ds = &cg->dsyms[i];
     uint32_t name = strtab_add(&st.str, ds->name);
     data_idx[i] = objsyms_add(&st, name, 0, 1,
                               (uint16_t)data_sec_to_obj_sec(ds->sec),
                               (uint64_t)ds->off, (uint64_t)ds->size);
+    if (data_idx[i] < 0 || st.str.oom) {
+      rc = 1;
+    }
   }
   uint32_t first_global = (uint32_t)st.n;
-  for (size_t i = 0; i < cg->n_csyms; i++) {
+  for (size_t i = 0; i < cg->n_csyms && rc == 0; i++) {
     const CodeSym *cs = &cg->csyms[i];
+    int need_sym = 0;
     if (cs->defined && cs->global) {
       uint32_t name = strtab_add(&st.str, cs->name);
       code_idx[i] = objsyms_add(&st, name, 1, 2, (uint16_t)O_TEXT,
                                 (uint64_t)cs->off, 0u);
+      need_sym = 1;
     } else if (!cs->defined) {
       uint32_t name = strtab_add(&st.str, cs->name);
       code_idx[i] = objsyms_add(&st, name, 1, 0, 0u, 0u, 0u);
+      need_sym = 1;
     } else {
       code_idx[i] = -1;
+    }
+    if ((need_sym && code_idx[i] < 0) || st.str.oom) {
+      rc = 1;
     }
   }
   /* Relocations. */
@@ -4771,7 +5810,6 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   Buf rela_data;
   memset(&rela_text, 0, sizeof(rela_text));
   memset(&rela_data, 0, sizeof(rela_data));
-  int rc = 0;
   for (size_t i = 0; i < cg->n_fixups && rc == 0; i++) {
     const Fixup *f = &cg->fixups[i];
     if (f->kind == FIX_RIP_DSYM) {
@@ -4807,10 +5845,13 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     (void)buf_u64(&rela_data, info);
     (void)buf_u64(&rela_data, (uint64_t)dr->addend);
   }
+  if (rela_text.oom || rela_data.oom) {
+    rc = 1;
+  }
   Buf symtab;
   memset(&symtab, 0, sizeof(symtab));
   if (rc == 0) {
-    for (size_t i = 0; i < st.n; i++) {
+    for (size_t i = 0; i < st.n && !symtab.oom; i++) {
       const ObjSymEntry *e = &st.v[i];
       (void)buf_u32(&symtab, e->name);
       (void)buf_u8(&symtab, e->info);
@@ -4818,6 +5859,9 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
       (void)buf_u16(&symtab, e->shndx);
       (void)buf_u64(&symtab, e->value);
       (void)buf_u64(&symtab, e->size);
+    }
+    if (symtab.oom) {
+      rc = 1;
     }
   }
   /* Section-name string table. */
@@ -4833,6 +5877,9 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   for (int i = 1; i < O_SECCOUNT; i++) {
     shname[i] = strtab_add(&shstr, secnames[i]);
   }
+  if (shstr.oom || shstr.len < 1u) {
+    rc = 1;
+  }
   uint8_t *debug_data = NULL;
   size_t debug_len = 0u;
   if (rc == 0 && !cg->failed) {
@@ -4843,7 +5890,10 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   if (rc == 0 && !cg->failed) {
     Buf out;
     memset(&out, 0, sizeof(out));
-    (void)buf_zeros(&out, 64u); /* ELF header placeholder */
+    if (buf_zeros(&out, 64u) != 0) { /* ELF header placeholder */
+      cg_fail(cg, "out of memory writing ELF object");
+      rc = 1;
+    }
     size_t text_off =
         place_section(&out, cg->code.data, cg->code.len, 16u);
     size_t rodata_off = place_section(&out, cg->secs[SEC_RODATA].data,
@@ -4903,23 +5953,32 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     /* ELF header. */
     static const uint8_t hdr[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0,
                                     0,    0,   0,   0,   0, 0, 0, 0};
-    memcpy(out.data, hdr, sizeof(hdr));
-    buf_patch16(&out, 16u, 1u);  /* ET_REL */
-    buf_patch16(&out, 18u, 62u); /* EM_X86_64 */
-    buf_patch32(&out, 20u, 1u);  /* EV_CURRENT */
-    buf_patch64(&out, 24u, 0u);  /* e_entry */
-    buf_patch64(&out, 32u, 0u);  /* e_phoff */
-    buf_patch64(&out, 40u, (uint64_t)shoff);
-    buf_patch32(&out, 48u, 0u);
-    buf_patch16(&out, 52u, 64u);
-    buf_patch16(&out, 54u, 0u);
-    buf_patch16(&out, 56u, 0u);
-    buf_patch16(&out, 58u, 64u);
-    buf_patch16(&out, 60u, (uint16_t)O_SECCOUNT);
-    buf_patch16(&out, 62u, (uint16_t)O_SHSTRTAB);
-    *out_buf = out.data;
-    *out_len = out.len;
-    rc = cg->failed ? 1 : 0;
+    if (out.oom || cg->failed) {
+      cg_fail(cg, "out of memory writing ELF object");
+      rc = 1;
+    } else if (out.len < (size_t)O_SECCOUNT * 64u + 64u ||
+               shoff > out.len ||
+               out.len - shoff < (size_t)O_SECCOUNT * 64u) {
+      cg_fail(cg, "internal ELF object layout failure");
+      rc = 1;
+    } else {
+      memcpy(out.data, hdr, sizeof(hdr));
+      buf_patch16(&out, 16u, 1u);  /* ET_REL */
+      buf_patch16(&out, 18u, 62u); /* EM_X86_64 */
+      buf_patch32(&out, 20u, 1u);  /* EV_CURRENT */
+      buf_patch64(&out, 24u, 0u);  /* e_entry */
+      buf_patch64(&out, 32u, 0u);  /* e_phoff */
+      buf_patch64(&out, 40u, (uint64_t)shoff);
+      buf_patch32(&out, 48u, 0u);
+      buf_patch16(&out, 52u, 64u);
+      buf_patch16(&out, 54u, 0u);
+      buf_patch16(&out, 56u, 0u);
+      buf_patch16(&out, 58u, 64u);
+      buf_patch16(&out, 60u, (uint16_t)O_SECCOUNT);
+      buf_patch16(&out, 62u, (uint16_t)O_SHSTRTAB);
+      *out_buf = out.data;
+      *out_len = out.len;
+    }
     if (rc != 0) {
       free(out.data);
       *out_buf = NULL;
@@ -4958,6 +6017,11 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   if (cg_resolve_code(cg, 1, code_off, data_off) != 0) {
     return 1;
   }
+  if (cg->code.oom || cg->text.oom || cg->secs[SEC_RODATA].oom ||
+      cg->secs[SEC_DATA].oom || cg->secs[SEC_BSS].oom) {
+    cg_fail(cg, "out of memory emitting ELF executable");
+    return 1;
+  }
   uint64_t data_vaddr = (uint64_t)DIRECT_X64_BASE_VADDR + (uint64_t)data_off;
   for (size_t i = 0; i < cg->n_drelocs; i++) {
     const DataReloc *dr = &cg->drelocs[i];
@@ -4970,12 +6034,21 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     }
     buf_patch64(&cg->secs[dr->sec], dr->off, addr);
   }
+  if (cg->secs[SEC_RODATA].oom || cg->secs[SEC_DATA].oom ||
+      cg->secs[SEC_BSS].oom) {
+    cg_fail(cg, "out of memory emitting ELF executable");
+    return 1;
+  }
   size_t total_data = align_up(cg->sec_base[SEC_BSS] +
                                   cg->secs[SEC_BSS].len,
                               8u);
   Buf img;
   memset(&img, 0, sizeof(img));
-  (void)buf_zeros(&img, total_data);
+  if (buf_zeros(&img, total_data) != 0) {
+    cg_fail(cg, "out of memory writing ELF executable");
+    buf_free(&img);
+    return 1;
+  }
   if (cg->secs[SEC_RODATA].len > 0) {
     memcpy(img.data + cg->sec_base[SEC_RODATA],
            cg->secs[SEC_RODATA].data, cg->secs[SEC_RODATA].len);
@@ -4987,6 +6060,7 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   int start = cg_codesym_lookup(cg, "_start");
   if (start < 0 || !cg->csyms[start].defined) {
     cg_fail(cg, "missing _start entry symbol");
+    buf_free(&img);
     return 1;
   }
   uint64_t entry = (uint64_t)DIRECT_X64_BASE_VADDR + (uint64_t)code_off +
@@ -4995,12 +6069,17 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   memset(&out, 0, sizeof(out));
   (void)buf_zeros(&out, code_off);
   (void)buf_append(&out, cg->code.data, cg->code.len);
-  if (out.len < data_off) {
+  if (!out.oom && out.len < data_off) {
     (void)buf_zeros(&out, data_off - out.len);
   }
-  (void)buf_append(&out, img.data, img.len);
+  if (!out.oom) {
+    (void)buf_append(&out, img.data, img.len);
+  }
   buf_free(&img);
-  if (cg->failed) {
+  if (out.oom || cg->failed) {
+    if (out.oom) {
+      cg_fail(cg, "out of memory writing ELF executable");
+    }
     free(out.data);
     return 1;
   }
@@ -5025,6 +6104,9 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     uint32_t n_bss = strtab_add(&shstr, ".bss");
     uint32_t n_debug = strtab_add(&shstr, ".debug_line");
     uint32_t n_shstr = strtab_add(&shstr, ".shstrtab");
+    if (shstr.oom) {
+      cg_fail(cg, "out of memory writing ELF executable");
+    }
     size_t shstr_off = place_section(&out, shstr.data, shstr.len, 1u);
     shoff = align_up(out.len, 8u);
     if (shoff > out.len) {
@@ -5061,7 +6143,10 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   if (debug_data != NULL) {
     dwarf_line_free_buffer(debug_data);
   }
-  if (cg->failed) {
+  if (out.oom) {
+    cg_fail(cg, "out of memory writing ELF executable");
+  }
+  if (cg->failed || out.oom || out.len < code_off) {
     free(out.data);
     return 1;
   }
@@ -5107,7 +6192,10 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   buf_patch64(&out, ph1 + 32u, (uint64_t)total_data);
   buf_patch64(&out, ph1 + 40u, (uint64_t)total_data);
   buf_patch64(&out, ph1 + 48u, 0x1000u);
-  if (cg->failed) {
+  if (cg->failed || out.oom) {
+    if (out.oom) {
+      cg_fail(cg, "out of memory writing ELF executable");
+    }
     free(out.data);
     return 1;
   }
@@ -5126,7 +6214,7 @@ int direct_x64_emit_asm(const LangIrModule *mod, FILE *out,
     return 1;
   }
   Cg cg;
-  if (cg_build(mod, issues, &cg) != 0) {
+  if (cg_build(mod, issues, &cg, 1, 1) != 0) {
     return 1;
   }
   int rc = cg_write_asm(&cg, out);
@@ -5138,20 +6226,27 @@ int direct_x64_emit_asm(const LangIrModule *mod, FILE *out,
   return rc;
 }
 
-int direct_x64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
-                           size_t *out_len, LangIrIssueList *issues) {
+int direct_x64_emit_object_ex(const LangIrModule *mod, int include_startup,
+                              uint8_t **out_buf, size_t *out_len,
+                              LangIrIssueList *issues) {
   if (mod == NULL || out_buf == NULL || out_len == NULL) {
     return 1;
   }
   *out_buf = NULL;
   *out_len = 0;
   Cg cg;
-  if (cg_build(mod, issues, &cg) != 0) {
+  if (cg_build(mod, issues, &cg, include_startup ? 1 : 0,
+               include_startup ? 1 : 0) != 0) {
     return 1;
   }
   int rc = cg_write_object(&cg, out_buf, out_len);
   cg_free(&cg);
   return rc;
+}
+
+int direct_x64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
+                           size_t *out_len, LangIrIssueList *issues) {
+  return direct_x64_emit_object_ex(mod, 0, out_buf, out_len, issues);
 }
 
 int direct_x64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
@@ -5162,7 +6257,7 @@ int direct_x64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
   *out_buf = NULL;
   *out_len = 0;
   Cg cg;
-  if (cg_build(mod, issues, &cg) != 0) {
+  if (cg_build(mod, issues, &cg, 1, 1) != 0) {
     return 1;
   }
   int rc = cg_write_executable(&cg, out_buf, out_len);

@@ -47,9 +47,20 @@ extern "C" {
 int direct_x64_emit_asm(const LangIrModule *mod, FILE *out,
                         LangIrIssueList *issues);
 
-/* Emit a relocatable ELF64 object (ET_REL) for `mod`. */
+/* Emit a relocatable ELF64 object (ET_REL) for `mod`.  Object emission does
+ * not require a `main` function and does not define a strong `_start`
+ * startup symbol, so library/partial modules can be linked with an external
+ * entry point (or with `lang link`'s automatic `main` startup). */
 int direct_x64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
                            size_t *out_len, LangIrIssueList *issues);
+
+/* Object emission with an explicit startup choice: when
+ * `include_startup != 0` a strong `_start` entry sequence is emitted and a
+ * `main` function is required; when 0 this is identical to
+ * direct_x64_emit_object(). */
+int direct_x64_emit_object_ex(const LangIrModule *mod, int include_startup,
+                              uint8_t **out_buf, size_t *out_len,
+                              LangIrIssueList *issues);
 
 /* Emit a runnable freestanding ELF64 executable (ET_EXEC) for `mod`. */
 int direct_x64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,

@@ -136,8 +136,8 @@ def main() -> int:
 
         # Object still links and runs after adding the debug section.
         linked = tmpd / "sample_linked"
-        ldres = run(["ld", "-o", str(linked), str(obj)])
-        check(ldres.returncode == 0, f"ld failed: {ldres.stderr}")
+        ldres = run([str(LANG), "link", "-o", str(linked), str(obj)])
+        check(ldres.returncode == 0, f"lang link failed: {ldres.stderr}")
         lrun = run([str(linked)])
         check(lrun.returncode == 0, f"linked object run failed: {lrun.stderr}")
 

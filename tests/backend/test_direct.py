@@ -92,11 +92,48 @@ def main() -> int:
         secs = run(["readelf", "-S", o1]).stdout
         for sec in (".text", ".rodata", ".rela.text", ".symtab"):
             check(sec in secs, f"object missing {sec}")
+        syms = run(["readelf", "-s", o1]).stdout
+        check("_start" not in syms, "object unexpectedly defines _start")
+        check("main" in syms, "object missing main symbol")
         linked = os.path.join(tmp, "fib_obj")
-        ld = run(["ld", "-o", linked, o1])
-        check(ld.returncode == 0, f"ld failed: {ld.stderr}")
+        ld = run([LANG, "link", "-o", linked, o1])
+        check(ld.returncode == 0, f"lang link failed: {ld.stderr}")
         po = run_exe(linked)
         check(po.returncode == 0 and po.stdout == "55\n", f"linked obj: {po}")
+
+        # f64 -> integer casts follow VM range/unsigned semantics.
+        cast_src = os.path.join(tmp, "cast.lore")
+        with open(cast_src, "w", encoding="utf-8") as f:
+            f.write("""extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_u64(x: u64);
+extern "lang" fn print_nl();
+fn main() -> i32 {
+  f64 big = 9223372036854775808.0;
+  f64 neg = -42.9;
+  print_u64(big as u64); print_nl();
+  print_i64(big as i64); print_nl();
+  print_u64(neg as u64); print_nl();
+  print_i64(neg as i64);
+  print_nl();
+  return 0;
+}
+""")
+        cast_bin = os.path.join(tmp, "cast")
+        build(cast_src, cast_bin)
+        pc = run_exe(cast_bin)
+        check(pc.returncode == 0 and
+              pc.stdout == "9223372036854775808\n-9223372036854775808\n0\n-42\n",
+              f"cast semantics: {pc}")
+        trap_src = os.path.join(tmp, "cast_trap.lore")
+        with open(trap_src, "w", encoding="utf-8") as f:
+            f.write("""extern "lang" fn print_i64(x: i64);
+fn main() -> i32 { f64 x = 1.0 / 0.0; print_i64(x as i64); return 0; }
+""")
+        trap_bin = os.path.join(tmp, "cast_trap")
+        build(trap_src, trap_bin)
+        ptrap = run_exe(trap_bin)
+        check(ptrap.returncode == 101 and "R0002" in ptrap.stderr and
+              "cast out of range" in ptrap.stderr, f"cast trap: {ptrap}")
 
         # Deterministic freestanding ET_EXEC with W^X segments.
         e1 = os.path.join(tmp, "fib1.elf")

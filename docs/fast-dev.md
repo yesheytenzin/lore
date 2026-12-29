@@ -137,8 +137,11 @@ Runtime helpers are themselves emitted from the same templates:
   buffer and raw `write` (syscall 1);
 - `__lang_rt_str_eq/cmp/concat`: byte-wise comparison and concatenation via
   `rep movsb`;
-- trap blocks for `R0001`/`R0002`/`R0003` (exit 101) and assertion failure
-  (exit 1), writing the same messages as the direct backend.
+- trap blocks for `R0001`/`R0002`/`R0003` (exit 101), cast-out-of-range
+  (`R0002`, exit 101), out-of-memory (exit 1) and assertion failure
+  (exit 1), writing the same messages as the direct backend. Internal
+  print helpers tail-jump so SysV stack alignment is preserved; casts follow
+  the same f64/f32/u64 range and unsigned semantics as the direct backend.
 
 ### 4. Data blob and ELF layout
 

@@ -41,9 +41,18 @@ extern "C" {
 int direct_arm64_emit_asm(const LangIrModule *mod, FILE *out,
                           LangIrIssueList *issues);
 
-/* Emit a relocatable ELF64 AArch64 object (ET_REL) for `mod`. */
+/* Emit a relocatable ELF64 AArch64 object (ET_REL) for `mod`.  Like the
+ * x86-64 object writer this does not require `main` and does not define a
+ * strong `_start` symbol by default, so the object can be linked under an
+ * external entry/stub. */
 int direct_arm64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
                              size_t *out_len, LangIrIssueList *issues);
+
+/* Object emission with an explicit startup choice (include_startup != 0
+ * emits a strong `_start` and requires `main`). */
+int direct_arm64_emit_object_ex(const LangIrModule *mod, int include_startup,
+                                uint8_t **out_buf, size_t *out_len,
+                                LangIrIssueList *issues);
 
 /* Emit a runnable freestanding ELF64 AArch64 executable (ET_EXEC). */
 int direct_arm64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,

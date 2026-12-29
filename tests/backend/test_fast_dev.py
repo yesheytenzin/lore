@@ -358,8 +358,8 @@ fn main() -> i32 {
             fail(f"expected at least fib and main, got {kv['functions']}")
         if kv["call_sites"] < 1:
             fail("expected call sites in fib program")
-        if kv["trap_sites"] != 4:
-            fail(f"expected 4 trap blocks, got {kv['trap_sites']}")
+        if kv["trap_sites"] != 5:
+            fail(f"expected 5 trap blocks, got {kv['trap_sites']}")
         if kv["image_bytes"] <= kv["code_bytes"] or kv["code_bytes"] <= 0:
             fail("implausible code/image sizes")
 

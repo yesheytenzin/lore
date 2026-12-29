@@ -22,6 +22,9 @@ int direct_arm64_emit_asm(const LangIrModule *mod, FILE *out,
                           LangIrIssueList *issues);
 int direct_arm64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
                              size_t *out_len, LangIrIssueList *issues);
+int direct_arm64_emit_object_ex(const LangIrModule *mod, int include_startup,
+                                uint8_t **out_buf, size_t *out_len,
+                                LangIrIssueList *issues);
 int direct_arm64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                                  size_t *out_len, LangIrIssueList *issues);
 void direct_arm64_free(uint8_t *buf);
@@ -77,13 +80,16 @@ All verifier-accepted core IR instructions are implemented:
 - comparisons for integers, bools, strings (`__lang_rt_str_eq/cmp`) and
   floating point, including IEEE NaN unordered semantics;
 - casts between integer widths, bool, and f64, plus narrow `i8/u8/i16/u16`
-  mask/sign-extension;
+  mask/sign-extension; f64→integer casts follow Lang VM semantics (NaN/inf/
+  out-of-range trap `R0002` "cast out of range", unsigned negative maps to 0
+  and supports `[0,2^64)`, signed out-of-signed-range yields `INT64_MIN`),
+  and f32 targets round through binary32;
 - control flow (`label`, `jmp`, `jz`, `jnz`), `dup`, `pop`, calls and
   recursion, `ret`;
 - arrays (`new/get/set` with `R0001` bounds checks and copy-on-write value
   semantics), structs (`new/get/set`), enums (`new/tag/payload` using the
   module's payload-prefix layout);
-- strings (`str.len`, `str.get` byte loads with bounds checks, equality,
+- strings (`str.len` (u32 canonicalized), `str.get` byte loads with bounds checks, equality,
   ordering, concatenation);
 - builtins: `print_str/i32/i64/u32/u64/bool/nl`, `eprint_str/nl`, `assert`
   (exit status 1 on failure), `str_len`, `str_concat`.
@@ -176,6 +182,9 @@ and BSS symbols and calls `a64_emit_object()`:
   `ADR_PREL_PG_HI21`, `ADD_ABS_LO12_NC`, `LDST64_ABS_LO12_NC` and movw
   absolute relocations for external/defined symbol references.
 
+The default object does not require `main` and omits `_start` so it can be
+linked under an external entry; `direct_arm64_emit_object_ex()` with
+`include_startup != 0` opts into emitting `_start` (and requiring `main`).
 The object has no `PT_LOAD`, no `.rela.data`, and deterministic symbol and
 relocation ordering. It links and runs as a freestanding executable with a
 linker that honours `_start` as entry (for example `zig cc
