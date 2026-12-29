@@ -83,12 +83,36 @@ scaffold version and date.
   output).
 - `--min-size` deterministic IR pass (reachability GC, dead globals,
   duplicate string/function folding) wired into direct/ARM64/fast emission.
-- ABI v2 `librt` concurrency runtime: 64-bit atomics, futex, OS threads,
-  mutexes, bounded channels, tasks, per-thread frames (72 exports).
+- ABI v2/v3 `librt` concurrency runtime: extended atomics, futex, OS threads,
+  mutexes, rwlocks, condvars, once, bounded channels, tasks, per-thread frames
+  (122 exports at ABI v3).
 - Full direct-vs-LLVM differential harness over the corpus and
   reproducibility tests for direct/LLVM binaries.
 - Gate expanded to run all backend/foundation/runtime/linker/LLVM/
   differential/reproducibility suites.
+
+### Backend/codegen limitation closure pass
+
+- Runtime ABI v3 (`src/runtime/librt_x64.S`, header/LLVM declarations/docs in
+  sync): 122 exported `lang_rt_*` symbols with 8/16/32/64-bit atomics
+  (`load/store/cas/swap/fetch_add/fetch_sub/fetch_and/fetch_or/fetch_xor` and
+  ordering validation), non-blocking channel `try_send`/`try_recv` with typed
+  element-size checks, `rwlock_*`/`cond_*`/`once_*` futex primitives, and
+  1024-slot handle tables per subsystem; selftest/stress suites updated.
+- `--min-size` IR pass: CFG unreachable-block removal with dense label
+  renumbering, fixed-point dead-global/string cleanup, conservative pure
+  expression cleanup, unused local/type compaction with reference renumbering,
+  and expanded stats.
+- Direct/fast hardening: explicit XMM8–XMM15 encoding execution regression,
+  zero-code/boundary debug-line clamping regression, sticky fast-dev OOM and
+  layout-overflow propagation with allocation-failure sweep, malformed-IR
+  diagnostics tests, and allocator size-overflow/mmap-failure trap checks.
+- Linker: Unix `.a` archive parsing/on-demand extraction (GNU/BSD long names,
+  thin archive diagnostics), `lang link --gc-sections` mark-and-sweep reachability
+  from entry over relocations with compaction and dead-symbol filtering, and
+  structured relocation-overflow diagnostics with section/symbol/offset/type.
+- Docs/README/tests updated for ABI v3, release pipeline, linker, min-size, and
+  backend docs.
 
 ### Linus-style backend/codegen review fixes
 
@@ -104,7 +128,7 @@ scaffold version and date.
   default, zero-code debug rows/sequence ends clamped, malformed-IR rejection
   instead of silent fallback, canonicalized `str.len`, OOM propagation and
   section-buffer checks, general data relocations, and mmap failure trapping.
-- LLVM backend now emits declarations only and links the single shared ABI v2
+- LLVM backend now emits declarations only and links the single shared ABI v3
   `librt_x64.S` runtime (no duplicate `lang_rt_*` definitions); pipeline
   resolves runtime source robustly and assembles it to a fixed-name object for
   deterministic outputs.

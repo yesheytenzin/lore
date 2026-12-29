@@ -232,7 +232,7 @@ build` defaults to this backend.
 `src/codegen/emit_llvm.{h,c}` lowers the same verified IR to deterministic
 LLVM IR text (functions, globals, string literals, structs/enums,
 SSE2-compatible scalar arithmetic, traps/asserts). It does not define runtime
-helpers: the single shared runtime ABI v2 (`src/runtime/librt_x64.S`, with
+helpers: the single shared runtime ABI v3 (`src/runtime/librt_x64.S`, with
 headers `src/runtime/librt.h` and `src/runtime/librt_llvm.ll`) owns every strong
 `lang_rt_*` symbol. Emitted IR declares the shared `lang_rt_*` helpers, and
 LLVM-only helpers use private `internal` linkage under `__lang_llvm_*`
@@ -260,15 +260,16 @@ to a fixed-name object.
 - `src/backend/fast_dev.{h,c}` is a TPDE-style copy-and-patch x86-64
   development backend (240 pre-encoded template stubs, deterministic ELF
   executable) selected by `--backend=fast`.
-- `src/ir/min_size.{h,c}` implements the `--min-size` IR pass (reachability
-  GC, dead globals/strings, duplicate string merge, identical-function
-  folding); `src/backend/size_pass.{h,c}` remains the section-level
+- `src/ir/min_size.{h,c}` implements the `--min-size` IR pass (CFG dead-block and
+  pure dead-expression cleanup, unused local/type compaction, fixed-point dead
+  globals/strings, duplicate string merge, identical-function folding); `src/backend/size_pass.{h,c}` remains the section-level
   GC/ICF/compact-layout foundation.
 - `src/build/link_pipeline.{h,c}` wraps `src/backend/elf_exec.{h,c}` with the
   CLI-ready static linker pipeline used by `lang link`.
-- `src/runtime/librt.h` ABI v2 provides atomics, futex, threads, mutexes,
-  bounded channels, tasks, and per-thread frames in `librt_x64.S` and
-  `librt_llvm.ll` with tests under `tests/runtime/`. The LLVM backend links
+- `src/runtime/librt.h` ABI v3 provides 8/16/32/64-bit atomics (including
+  fetch-and/or/xor), futex, threads, mutexes, rwlock/condvar/once, bounded
+  channels with try-send/recv, tasks, and per-thread frames in `librt_x64.S` and
+  `librt_llvm.ll` with 1024-slot handle tables and tests under `tests/runtime/`. The LLVM backend links
   this same shared runtime (`librt_x64.S`) into every executable; the direct
   backend still emits inline syscall helpers.
 - `src/backend/arm64_direct.{h,c}` is the direct AArch64 backend
@@ -345,7 +346,7 @@ functions reachable from `main`.
   `input.lore`. LLVM builds assemble the shared runtime to a fixed-name object
   inside the build work directory so temp object names do not leak into
   symbol tables.
-- `src/runtime/librt` ABI v2 is linked into every LLVM backend executable
+- `src/runtime/librt` ABI v3 is linked into every LLVM backend executable
   (and tested standalone by `tests/runtime/`); it is currently x86-64 Linux
   assembly. The direct, ARM64 and fast backends emit self-contained
   equivalent freestanding syscall helpers so their standalone ELF output needs
