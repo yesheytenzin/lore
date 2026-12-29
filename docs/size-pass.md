@@ -1,0 +1,157 @@
+# Freestanding `--min-size` Optimization Pass
+
+`src/backend/size_pass.{h,c}` is the foundation of the `size` profile's
+`--min-size` pipeline (`plan/05-backends.md` §4, checklist item 14). It is a
+pure, deterministic, self-contained C11 pass over a generic section /
+function / constant / relocation description. It does not emit ELF itself;
+the existing and future ELF writers consume its result.
+
+## Pipeline
+
+1. **Reachability / GC** from roots: `entry_function`, every symbol with
+   `SP_SYMBOL_F_ROOT`, and every item in a section flagged
+   `SP_SECTION_F_RETAIN`. Relocations are followed transitively through both
+   functions and constants (pointer tables in data are handled). Dead
+   functions, dead constants and sections with no surviving output
+   representative are removed.
+2. **Canonical ICF / merging.** Live items are partitioned by an exact
+   canonical equivalence: item kind, constant kind, section permission class
+   (`RODATA` vs `DATA`, so read-only data never merges into writable data),
+   bytes, normalized relocations (offset, kind, target kind, addend) and
+   transitively equivalent targets. Deterministic partition refinement
+   computes the greatest fixed point, so structurally identical recursive
+   clones fold while self/mutual references remain correct. The lowest
+   input index is the representative; merged alignments become the maximum.
+   Output `digest` is an FNV-1a 64-bit key over the canonical record
+   (targets represented by final class id), used for diagnostics only;
+   equality is always checked structurally.
+3. **Compact deterministic layout.** Output sections are ordered by
+   permission class (`CODE`, `RODATA`, `DATA`) and input index. Items inside
+   each section are stably sorted by `(size, name, input index)`. Section
+   alignment is raised to cover its largest item alignment. Offsets are
+   packed from image offset 0 with alignment padding counted in the report.
+4. **Alias and symbol rewriting.** Input function/constant aliases map to
+   output indexes (or `SP_NO_INDEX` when dead) and mark folded/merged
+   entries. Output symbols mirror input symbols with targets rewritten to
+   the surviving representative, so no symbol points at dead or folded code.
+
+## API
+
+```c
+#include "backend/size_pass.h"
+
+int size_pass_run(const SpInput *input, SpResult *out);
+void size_pass_result_init(SpResult *result);
+void size_pass_result_free(SpResult *result);
+```
+
+`SpInput` contains:
+
+- `sections[]`: name, kind (`SP_SECTION_CODE`, `SP_SECTION_RODATA`,
+  `SP_SECTION_DATA`), alignment (0/1 or power of two), flags
+  (`SP_SECTION_F_RETAIN`).
+- `functions[]`: name, CODE section, raw bytes, alignment, and a reloc list.
+- `constants[]`: optional name, RODATA/DATA section, kind
+  (`SP_CONST_STRING` / `SP_CONST_BLOB`), bytes, alignment, reloc list.
+- `symbols[]`: name, target kind/index, flags (`SP_SYMBOL_F_ROOT`).
+- `entry_function`: input function index or `SP_NO_INDEX`.
+
+A relocation is `{ offset, kind, target_kind, target_index, addend }` with
+`SP_RELOC_ABS64` (8 bytes), `SP_RELOC_ABS32` or `SP_RELOC_PC32` (4 bytes).
+Input relocations may be unsorted but must not overlap; they are validated
+and normalized. Semantics are `S + A` for ABS and `S + A - P` for PC32,
+where `S` is the target item address and `P` is the address of the field.
+
+`SpResult` contains:
+
+- `sections[]`: output section metadata, packed `offset`, `size`,
+  `payload_bytes`, `padding_bytes`, item counts, effective alignment.
+- `functions[]` / `constants[]`: layout-ordered surviving items with
+  `input_index` (representative), `offset` (section-relative),
+  `image_offset` (packed-image relative), `size`, `alignment`, remapped
+  `relocs` (target indexes are output indexes), `digest`, `alias_count`.
+- `function_aliases[]` / `constant_aliases[]`: input -> output map, alive /
+  folded / merged flags and representative input index.
+- `symbols[]`: rewritten symbol table, including dead non-root symbols
+  (`alive = 0`, `output_index = SP_NO_INDEX`).
+- `image_size`, `image_alignment`, `entry_output_function`.
+- `report`: counts and byte breakdown (`input_*`, `live_*`, `dead_*`,
+  `icf_saved_bytes`, `merged_saved_bytes`, `gross_saved_bytes`,
+  `output_code/rodata/data/payload/image_bytes`, `layout_padding_bytes`).
+
+All names in the result are borrowed from the input. Relocation arrays and
+all result tables are owned by the result and released with
+`size_pass_result_free()`. On error `size_pass_run` leaves an initialized
+empty result and returns a negative `SpError`.
+
+## Consuming the result from ELF writers
+
+### Object writer (`--emit=obj`)
+
+- Emit one section per `result.sections[i]`, with flags from `kind`
+  (`CODE`: `SHF_ALLOC | SHF_EXECINSTR`, `RODATA`: `SHF_ALLOC`, `DATA`:
+  `SHF_ALLOC | SHF_WRITE`), alignment `section.alignment`, and size
+  `section.size`.
+- Copy bytes at `section.offset + item.offset` from the representative
+  input item (`functions[input_index].code` / `constants[input_index].data`);
+  fill alignment gaps with zero.
+- For each output item and each remapped relocation, emit a static ELF
+  relocation at `section.offset + item.offset + reloc.offset` against the
+  output item referenced by `reloc.target_index` (in `result.functions` or
+  `result.constants` for `target_kind`), with `reloc.addend`. Folded and
+  merged input symbols already resolve to the same output target, so the
+  writer can emit only live output items or the rewritten `result.symbols`.
+
+### Executable writer (`--min-size`, e.g. future `elf_x64.c` integration)
+
+- Allocate a zeroed buffer of `result.image_size` bytes. If the ELF headers
+  occupy `>= 0` bytes before the packed image, either place the image at an
+  aligned base satisfying `result.image_alignment` or add the aligned header
+  length to every `section.offset`, `item.image_offset` and symbol address
+  (alignment properties remain valid).
+- Copy all output item bytes to their `image_offset`. Section offsets and
+  item offsets are absolute within the image and already aligned.
+- Assign each section/item a virtual address `vaddr = base + offset`. For
+  every output item relocation patch little-endian:
+  - `ABS64`: `(target_addr + addend) & 0xffffffffffffffff`
+  - `ABS32`: `(target_addr + addend) & 0xffffffff`
+  - `PC32`: `(target_addr + addend - place_addr) & 0xffffffff`
+  where `target_addr = base + target_item.image_offset` and `place_addr` is
+  the patched field's virtual address.
+- Set the ELF entry to
+  `base + sections[functions[entry_output_function].output_section].offset
+  + functions[entry_output_function].offset` (when entry is not
+  `SP_NO_INDEX`). No dynamic relocations, symbol table, `.eh_frame` or
+  section header table are required for size mode; the report can feed size
+  budget receipts.
+
+## Tests
+
+`tests/backend/test_size_pass.c` verifies dead stripping (functions,
+constants, sections, symbols), ICF with relocations and duplicate constants,
+recursive-clone folding, string/blob deduplication with alignment and
+permission-class safety, deterministic results (including normalized reloc
+ordering), packed-layout/report accounting, and validation failures.
+
+Run manually from the repository root:
+
+```sh
+cc -std=c11 -Isrc -Wall -Wextra -Wpedantic -Wshadow -Wconversion \
+  -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wformat=2 \
+  -fno-common -Werror=implicit-function-declaration -Werror \
+  src/backend/size_pass.c tests/backend/test_size_pass.c -o /tmp/test_size_pass
+/tmp/test_size_pass
+```
+
+or with the strict-flag Python wrapper:
+
+```sh
+python3 tests/backend/test_size_pass.py
+```
+
+## Scope / next steps
+
+This pass is the foundation only. It does not yet do `-Oz`-class instruction
+selection, cold-path outlining, enum/struct layout packing, ELF header/
+section-table emission, linker-script segment placement, or CLI wiring for
+`lang build --min-size`; those consume this result in subsequent tasks.
