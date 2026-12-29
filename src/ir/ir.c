@@ -679,6 +679,52 @@ static int str_rewrite_expr(LangModule *mod, StrScope *sc, LangExpr *e) {
   }
 }
 
+/* Find the enum variant named by a path pattern (after loader mangling). */
+static const LangVariant *pattern_enum_variant(const LangModule *mod,
+                                               const LangPattern *pat) {
+  if (mod == NULL || pat == NULL || pat->kind != LANG_PAT_PATH ||
+      pat->path.count < 2 || pat->path.parts == NULL) {
+    return NULL;
+  }
+  const char *ename = pat->path.parts[pat->path.count - 2u];
+  const char *vname = pat->path.parts[pat->path.count - 1u];
+  LangItemKind kinds[1] = {LANG_ITEM_ENUM};
+  const LangItem *en = find_item_by_name(mod, ename, kinds, 1);
+  if (en == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < en->as.enum_decl.n_variants; i++) {
+    if (strcmp(en->as.enum_decl.variants[i].name, vname) == 0) {
+      return &en->as.enum_decl.variants[i];
+    }
+  }
+  return NULL;
+}
+
+/* Record payload-bound names so string operators in guards/bodies resolve. */
+static void strscope_push_pattern(const LangModule *mod, StrScope *sc,
+                                  const LangPattern *pat,
+                                  const LangType *type) {
+  if (pat == NULL) {
+    return;
+  }
+  if (pat->kind == LANG_PAT_IDENT) {
+    strscope_push(sc, pat->name, type,
+                  lang_type_is_str_resolved(mod, type, 0));
+    return;
+  }
+  if (pat->kind != LANG_PAT_PATH || pat->n_subpatterns == 0) {
+    return;
+  }
+  const LangVariant *var = pattern_enum_variant(mod, pat);
+  if (var == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < pat->n_subpatterns && i < var->n_payload; i++) {
+    strscope_push_pattern(mod, sc, &pat->subpatterns[i], var->payload[i]);
+  }
+}
+
 static void str_rewrite_stmt(LangModule *mod, StrScope *sc, LangStmt *st) {
   if (st == NULL) {
     return;
@@ -736,9 +782,7 @@ static void str_rewrite_stmt(LangModule *mod, StrScope *sc, LangStmt *st) {
       for (size_t a = 0; a < st->as.match_stmt.n_arms; a++) {
         LangMatchArm *arm = &st->as.match_stmt.arms[a];
         size_t mark = sc->n;
-        if (arm->pattern.kind == LANG_PAT_IDENT) {
-          strscope_push(sc, arm->pattern.name, sinfo.type, sinfo.is_str);
-        }
+        strscope_push_pattern(mod, sc, &arm->pattern, sinfo.type);
         (void)str_rewrite_expr(mod, sc, arm->guard);
         if (arm->block != NULL) {
           str_rewrite_block(mod, sc, arm->block);
@@ -4410,6 +4454,218 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
   return 1;
 }
 
+static int lower_pattern_jz(FnLower *F, uint32_t fail_label,
+                           LangSpan span) {
+  size_t jz = fn_emit(F, LIR_JZ, LIR_T_BOOL, span);
+  if (jz == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[jz].a = fail_label;
+  return 0;
+}
+
+/* Bind src_slot's value to a fresh immutable local visible in the arm
+ * body/guard. Locals are value copies, so binding payloads aliases no storage. */
+static int lower_pattern_bind(FnLower *F, const char *name, uint32_t type,
+                              uint32_t src_slot, LangSpan span) {
+  const char *nm = name != NULL ? name : "$pat";
+  uint32_t bind_slot = 0;
+  if (fn_add_local(F, nm, type, &bind_slot) != 0) {
+    return 1;
+  }
+  size_t l0 = fn_emit(F, LIR_LOAD_LOCAL, type, span);
+  if (l0 == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[l0].a = src_slot;
+  size_t s0 = fn_emit(F, LIR_STORE_LOCAL, type, span);
+  if (s0 == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[s0].a = bind_slot;
+  return fn_push_entry(F, nm, bind_slot);
+}
+
+/* Lower a pattern against the value held in src_slot. Any failing test jumps
+ * to fail_label (the next arm). Payload bindings are lowered to existing
+ * enum.payload + store.local operations so every backend inherits them. */
+static int lower_pattern_match(FnLower *F, const LangPattern *pat,
+                               uint32_t src_type, uint32_t src_slot,
+                               uint32_t fail_label) {
+  if (F->failed || pat == NULL) {
+    return 1;
+  }
+  switch (pat->kind) {
+    case LANG_PAT_WILD:
+      return 0;
+    case LANG_PAT_IDENT:
+      return lower_pattern_bind(F, pat->name, src_type, src_slot, pat->span);
+    case LANG_PAT_BOOL: {
+      if (src_type != LIR_T_BOOL) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "boolean pattern used with non-bool scrutinee");
+        return 1;
+      }
+      size_t l0 = fn_emit(F, LIR_LOAD_LOCAL, src_type, pat->span);
+      if (l0 == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[l0].a = src_slot;
+      size_t pb = fn_emit(F, LIR_PUSH_BOOL, LIR_T_BOOL, pat->span);
+      if (pb == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[pb].u64 = pat->bool_value != 0 ? 1u : 0u;
+      if (fn_emit(F, LIR_EQ, LIR_T_BOOL, pat->span) == SIZE_MAX) {
+        return 1;
+      }
+      return lower_pattern_jz(F, fail_label, pat->span);
+    }
+    case LANG_PAT_INT: {
+      if (!lang_ir_type_is_integer(F->L->irm, src_type)) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "integer pattern used with non-integer scrutinee");
+        return 1;
+      }
+      size_t l0 = fn_emit(F, LIR_LOAD_LOCAL, src_type, pat->span);
+      if (l0 == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[l0].a = src_slot;
+      if (emit_int_push(F, src_type, pat->int_value, pat->span) != 0) {
+        return 1;
+      }
+      if (fn_emit(F, LIR_EQ, src_type, pat->span) == SIZE_MAX) {
+        return 1;
+      }
+      return lower_pattern_jz(F, fail_label, pat->span);
+    }
+    case LANG_PAT_STRING: {
+      if (src_type != LIR_T_STR) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "string pattern used with non-string scrutinee");
+        return 1;
+      }
+      size_t l0 = fn_emit(F, LIR_LOAD_LOCAL, src_type, pat->span);
+      if (l0 == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[l0].a = src_slot;
+      const char *sdata = pat->string_data != NULL ? pat->string_data : "";
+      uint32_t sidx = add_string(F->L, sdata, pat->string_length);
+      if (sidx == LANG_IR_NO_INDEX) {
+        F->failed = 1;
+        return 1;
+      }
+      size_t ps = fn_emit(F, LIR_PUSH_STR, LIR_T_STR, pat->span);
+      if (ps == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[ps].a = sidx;
+      if (fn_emit(F, LIR_EQ, LIR_T_STR, pat->span) == SIZE_MAX) {
+        return 1;
+      }
+      return lower_pattern_jz(F, fail_label, pat->span);
+    }
+    case LANG_PAT_PATH: {
+      if (src_type >= F->L->irm->n_types ||
+          F->L->irm->types[src_type].kind != LIR_T_ENUM) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "enum pattern used with non-enum scrutinee");
+        return 1;
+      }
+      const LangNamePath *p = &pat->path;
+      if (p->count < 2 || p->parts == NULL) {
+        fn_issue(F, SIZE_MAX, "E0200", "malformed enum pattern path");
+        return 1;
+      }
+      const char *ename = p->parts[p->count - 2u];
+      const char *vname = p->parts[p->count - 1u];
+      const LangIrType *et = &F->L->irm->types[src_type];
+      if (et->name == NULL || strcmp(et->name, ename) != 0) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "enum pattern '%s' does not match scrutinee enum '%s'",
+                 ename, et->name != NULL ? et->name : "?");
+        return 1;
+      }
+      int vidx = -1;
+      for (uint32_t vi = 0; vi < et->n_variants; vi++) {
+        if (et->variants[vi].name != NULL &&
+            strcmp(et->variants[vi].name, vname) == 0) {
+          vidx = (int)vi;
+          break;
+        }
+      }
+      if (vidx < 0) {
+        fn_issue(F, SIZE_MAX, "E0100", "enum '%s' has no variant '%s'",
+                 ename, vname);
+        return 1;
+      }
+      const LangIrVariant *var = &et->variants[(uint32_t)vidx];
+      if (pat->n_subpatterns > 0 &&
+          pat->n_subpatterns != (size_t)var->n_payload) {
+        fn_issue(F, SIZE_MAX, "E0201",
+                 "enum variant '%s::%s' expects %u payload pattern(s), "
+                 "got %zu",
+                 ename, vname, (unsigned)var->n_payload,
+                 pat->n_subpatterns);
+        return 1;
+      }
+      size_t l0 = fn_emit(F, LIR_LOAD_LOCAL, src_type, pat->span);
+      if (l0 == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[l0].a = src_slot;
+      if (fn_emit(F, LIR_ENUM_TAG, src_type, pat->span) == SIZE_MAX) {
+        return 1;
+      }
+      size_t pv = fn_emit(F, LIR_PUSH_I32, LIR_T_I32, pat->span);
+      if (pv == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[pv].i64 = (int64_t)vidx;
+      if (fn_emit(F, LIR_EQ, LIR_T_I32, pat->span) == SIZE_MAX) {
+        return 1;
+      }
+      if (lower_pattern_jz(F, fail_label, pat->span) != 0) {
+        return 1;
+      }
+      for (size_t i = 0; i < pat->n_subpatterns; i++) {
+        const LangPattern *sub = &pat->subpatterns[i];
+        if (sub->kind == LANG_PAT_WILD) {
+          continue;
+        }
+        uint32_t ptype = var->payload_types[i];
+        uint32_t pslot = 0;
+        if (fn_add_local(F, "$payload", ptype, &pslot) != 0) {
+          return 1;
+        }
+        size_t lp = fn_emit(F, LIR_LOAD_LOCAL, src_type, sub->span);
+        if (lp == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[lp].a = src_slot;
+        size_t pe = fn_emit(F, LIR_ENUM_PAYLOAD, src_type, sub->span);
+        if (pe == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[pe].a = (uint32_t)vidx;
+        F->fn->instrs[pe].b = (uint32_t)i;
+        size_t st = fn_emit(F, LIR_STORE_LOCAL, ptype, sub->span);
+        if (st == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[st].a = pslot;
+        if (lower_pattern_match(F, sub, ptype, pslot, fail_label) != 0) {
+          return 1;
+        }
+      }
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static int lower_match(FnLower *F, const LangStmt *st) {
   const LangExpr *scrut = st->as.match_stmt.scrutinee;
   if (scrut == NULL || scrut->type == NULL) {
@@ -4435,146 +4691,11 @@ static int lower_match(FnLower *F, const LangStmt *st) {
   uint32_t end_label = fn_new_label(F);
   for (size_t ai = 0; ai < st->as.match_stmt.n_arms; ai++) {
     const LangMatchArm *arm = &st->as.match_stmt.arms[ai];
-    const LangPattern *pat = &arm->pattern;
     uint32_t next_label = fn_new_label(F);
     size_t save_entries = F->n_entries;
-    int bound = 0;
-    uint32_t bind_slot = 0;
-    int need_test = 1;
-    switch (pat->kind) {
-      case LANG_PAT_WILD:
-        need_test = 0;
-        break;
-      case LANG_PAT_IDENT: {
-        need_test = 0;
-        if (fn_add_local(F, pat->name != NULL ? pat->name : "$pat", stype,
-                         &bind_slot) != 0) {
-          return 1;
-        }
-        size_t l0 = fn_emit(F, LIR_LOAD_LOCAL, stype, pat->span);
-        if (l0 == SIZE_MAX) {
-          return 1;
-        }
-        F->fn->instrs[l0].a = tmp;
-        size_t s0 = fn_emit(F, LIR_STORE_LOCAL, stype, pat->span);
-        if (s0 == SIZE_MAX) {
-          return 1;
-        }
-        F->fn->instrs[s0].a = bind_slot;
-        if (fn_push_entry(F, pat->name != NULL ? pat->name : "$pat",
-                          bind_slot) != 0) {
-          F->n_entries = save_entries;
-          return 1;
-        }
-        bound = 1;
-        break;
-      }
-      case LANG_PAT_BOOL: {
-        size_t l0 = fn_emit(F, LIR_LOAD_LOCAL, stype, pat->span);
-        if (l0 == SIZE_MAX) {
-          return 1;
-        }
-        F->fn->instrs[l0].a = tmp;
-        size_t pb = fn_emit(F, LIR_PUSH_BOOL, LIR_T_BOOL, pat->span);
-        if (pb == SIZE_MAX) {
-          return 1;
-        }
-        F->fn->instrs[pb].u64 = pat->bool_value != 0 ? 1u : 0u;
-        if (fn_emit(F, LIR_EQ, LIR_T_BOOL, pat->span) == SIZE_MAX) {
-          return 1;
-        }
-        break;
-      }
-      case LANG_PAT_INT: {
-        if (!lang_ir_type_is_integer(F->L->irm, stype)) {
-          fn_issue(F, SIZE_MAX, "E0200",
-                   "integer pattern used with non-integer scrutinee");
-          F->n_entries = save_entries;
-          return 1;
-        }
-        size_t l0 = fn_emit(F, LIR_LOAD_LOCAL, stype, pat->span);
-        if (l0 == SIZE_MAX) {
-          return 1;
-        }
-        F->fn->instrs[l0].a = tmp;
-        if (emit_int_push(F, stype, pat->int_value, pat->span) != 0) {
-          F->n_entries = save_entries;
-          return 1;
-        }
-        if (fn_emit(F, LIR_EQ, stype, pat->span) == SIZE_MAX) {
-          return 1;
-        }
-        break;
-      }
-      case LANG_PAT_PATH: {
-        if (stype >= F->L->irm->n_types ||
-            F->L->irm->types[stype].kind != LIR_T_ENUM) {
-          fn_issue(F, SIZE_MAX, "E0200",
-                   "enum pattern used with non-enum scrutinee");
-          F->n_entries = save_entries;
-          return 1;
-        }
-        const LangNamePath *p = &pat->path;
-        if (p->count < 2 || p->parts == NULL) {
-          fn_issue(F, SIZE_MAX, "E0200", "malformed enum pattern path");
-          F->n_entries = save_entries;
-          return 1;
-        }
-        const char *ename = p->parts[p->count - 2u];
-        const char *vname = p->parts[p->count - 1u];
-        const LangIrType *et = &F->L->irm->types[stype];
-        if (et->name == NULL || strcmp(et->name, ename) != 0) {
-          fn_issue(F, SIZE_MAX, "E0200",
-                   "enum pattern '%s' does not match scrutinee enum '%s'",
-                   ename, et->name != NULL ? et->name : "?");
-          F->n_entries = save_entries;
-          return 1;
-        }
-        int vidx = -1;
-        for (uint32_t vi = 0; vi < et->n_variants; vi++) {
-          if (et->variants[vi].name != NULL &&
-              strcmp(et->variants[vi].name, vname) == 0) {
-            vidx = (int)vi;
-            break;
-          }
-        }
-        if (vidx < 0) {
-          fn_issue(F, SIZE_MAX, "E0100", "enum '%s' has no variant '%s'",
-                   ename, vname);
-          F->n_entries = save_entries;
-          return 1;
-        }
-        size_t l0 = fn_emit(F, LIR_LOAD_LOCAL, stype, pat->span);
-        if (l0 == SIZE_MAX) {
-          return 1;
-        }
-        F->fn->instrs[l0].a = tmp;
-        if (fn_emit(F, LIR_ENUM_TAG, stype, pat->span) == SIZE_MAX) {
-          return 1;
-        }
-        size_t pv = fn_emit(F, LIR_PUSH_I32, LIR_T_I32, pat->span);
-        if (pv == SIZE_MAX) {
-          return 1;
-        }
-        F->fn->instrs[pv].i64 = (int64_t)vidx;
-        if (fn_emit(F, LIR_EQ, LIR_T_I32, pat->span) == SIZE_MAX) {
-          return 1;
-        }
-        break;
-      }
-      case LANG_PAT_STRING:
-        fn_issue(F, SIZE_MAX, "E0200",
-                 "string patterns are not supported by the native backend");
-        F->n_entries = save_entries;
-        return 1;
-    }
-    if (need_test) {
-      size_t jz = fn_emit(F, LIR_JZ, LIR_T_BOOL, pat->span);
-      if (jz == SIZE_MAX) {
-        F->n_entries = save_entries;
-        return 1;
-      }
-      F->fn->instrs[jz].a = next_label;
+    if (lower_pattern_match(F, &arm->pattern, stype, tmp, next_label) != 0) {
+      F->n_entries = save_entries;
+      return 1;
     }
     if (arm->guard != NULL) {
       if (lower_expr(F, arm->guard) != 0) {
@@ -4619,7 +4740,6 @@ static int lower_match(FnLower *F, const LangStmt *st) {
       return 1;
     }
     F->fn->instrs[ln].a = next_label;
-    (void)bound;
     F->n_entries = save_entries;
   }
   /* No arm matched: fail closed with a clear runtime error (exit 1). */

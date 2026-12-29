@@ -613,6 +613,144 @@ static void test_parser_syntax(void) {
   lang_module_free(vmod);
 }
 
+static void test_pattern_ast_and_sema(void) {
+  /* Nested payload patterns and decoded string literal patterns. */
+  const char *src =
+      "enum Outer { Wrap(Inner), Plain }\n"
+      "enum Inner { Pair(bool, str), Solo(i32) }\n"
+      "fn f(o: Outer, s: str) {\n"
+      "  match o {\n"
+      "    Outer::Wrap(Inner::Pair(true, s)) => { },\n"
+      "    Outer::Wrap(Inner::Solo(v)) => { },\n"
+      "    Outer::Plain => { },\n"
+      "  }\n"
+      "  match s { \"a\\nb\" => { }, \"\\x41\" => { }, _ => { } }\n"
+      "}\n";
+  LangModule *mod = parse_module_ok(src);
+  CHECK(mod != NULL);
+  if (mod != NULL) {
+    CHECK_EQ_U64(mod->n_items, 3);
+    LangItem *fn = mod->items[2];
+    CHECK(fn->kind == LANG_ITEM_FN);
+    CHECK_EQ_U64(fn->as.fn.body->count, 2);
+    LangStmt *m1 = fn->as.fn.body->stmts[0];
+    CHECK(m1->kind == LANG_STMT_MATCH);
+    CHECK_EQ_U64(m1->as.match_stmt.n_arms, 3);
+    LangPattern *p0 = &m1->as.match_stmt.arms[0].pattern;
+    CHECK(p0->kind == LANG_PAT_PATH);
+    CHECK_EQ_U64(p0->path.count, 2);
+    CHECK_STR(p0->path.parts[0], "Outer");
+    CHECK_STR(p0->path.parts[1], "Wrap");
+    CHECK_EQ_U64(p0->n_subpatterns, 1);
+    if (p0->n_subpatterns == 1) {
+      LangPattern *p1 = &p0->subpatterns[0];
+      CHECK(p1->kind == LANG_PAT_PATH);
+      CHECK_EQ_U64(p1->n_subpatterns, 2);
+      if (p1->n_subpatterns == 2) {
+        CHECK(p1->subpatterns[0].kind == LANG_PAT_BOOL);
+        CHECK(p1->subpatterns[0].bool_value == 1);
+        CHECK(p1->subpatterns[1].kind == LANG_PAT_IDENT);
+        CHECK_STR(p1->subpatterns[1].name, "s");
+      }
+    }
+    LangPattern *p2 = &m1->as.match_stmt.arms[1].pattern;
+    CHECK(p2->kind == LANG_PAT_PATH);
+    CHECK_EQ_U64(p2->n_subpatterns, 1);
+    if (p2->n_subpatterns == 1) {
+      LangPattern *p2n = &p2->subpatterns[0];
+      CHECK(p2n->kind == LANG_PAT_PATH);
+      CHECK_EQ_U64(p2n->n_subpatterns, 1);
+      if (p2n->n_subpatterns == 1) {
+        CHECK(p2n->subpatterns[0].kind == LANG_PAT_IDENT);
+        CHECK_STR(p2n->subpatterns[0].name, "v");
+      }
+    }
+    LangPattern *p3 = &m1->as.match_stmt.arms[2].pattern;
+    CHECK(p3->kind == LANG_PAT_PATH);
+    CHECK_EQ_U64(p3->n_subpatterns, 0);
+
+    LangStmt *m2 = fn->as.fn.body->stmts[1];
+    CHECK(m2->kind == LANG_STMT_MATCH);
+    CHECK_EQ_U64(m2->as.match_stmt.n_arms, 3);
+    LangPattern *s0 = &m2->as.match_stmt.arms[0].pattern;
+    CHECK(s0->kind == LANG_PAT_STRING);
+    CHECK_EQ_U64(s0->string_length, 3);
+    CHECK(s0->string_data != NULL && s0->string_data[0] == 'a' &&
+          s0->string_data[1] == '\n' && s0->string_data[2] == 'b');
+    LangPattern *s1 = &m2->as.match_stmt.arms[1].pattern;
+    CHECK(s1->kind == LANG_PAT_STRING);
+    CHECK_EQ_U64(s1->string_length, 1);
+    CHECK(s1->string_data != NULL && s1->string_data[0] == 'A');
+    CHECK(m2->as.match_stmt.arms[2].pattern.kind == LANG_PAT_WILD);
+  }
+  lang_module_free(mod);
+
+  /* Concrete Option/Result-shaped enums and nested payload patterns. */
+  CHECK(expect_ok(
+      "enum Option { None, Some(i32) }\n"
+      "enum Result { Ok(i32), Err(str) }\n"
+      "enum Shape { Empty, Circle(i32), Rect(i32, i32) }\n"
+      "fn o(o: Option) -> i32 { match o { Option::None => { return 0; }, "
+      "Option::Some(x) => { return x; } } return -1; }\n"
+      "fn r(r: Result) -> i32 { match r { Result::Ok(x) => { return x; }, "
+      "Result::Err(e) if e == \"bad\" => { return 1; }, "
+      "Result::Err(_) => { return 2; } } return -1; }\n"
+      "fn s(s: Shape) -> i32 { match s { Shape::Empty => { return 0; }, "
+      "Shape::Circle(x) => { return x; }, "
+      "Shape::Rect(w, 0) => { return w; }, "
+      "Shape::Rect(w, h,) => { return w + h; } } return -1; }\n"));
+  CHECK(expect_ok(
+      "enum Outer { Wrap(Inner), Plain }\n"
+      "enum Inner { Pair(bool, str), Solo(i32) }\n"
+      "fn f(o: Outer) -> i32 { match o { "
+      "Outer::Wrap(Inner::Pair(true, s)) => { return str_len(s) as i32; }, "
+      "Outer::Wrap(Inner::Pair(false, _)) => { return 0; }, "
+      "Outer::Wrap(Inner::Solo(v)) => { return v; }, "
+      "Outer::Plain => { return 1; } } return -1; }\n"));
+  /* Frontend payload type substitution for generic enum instantiations. */
+  CHECK(expect_ok(
+      "enum Opt[T] { None, Some(T) }\n"
+      "fn f(o: Opt[i32]) -> i32 { match o { Opt::None => { return 0; }, "
+      "Opt::Some(x) => { return x; } } return -1; }\n"));
+  /* String literal patterns and payload string sub-patterns. */
+  CHECK(expect_ok(
+      "enum Msg { Text(str), Empty }\n"
+      "fn f(s: str, m: Msg) -> i32 { "
+      "match s { \"\" => { return 0; }, \"a\\nb\" => { return 1; }, "
+      "\"\\x41\" => { return 2; }, _ => { return 3; } } "
+      "match m { Msg::Text(\"hi\") => { return 4; }, "
+      "Msg::Text(t) => { return str_len(t) as i32; }, "
+      "Msg::Empty => { return 5; } } return -1; }\n"));
+
+  /* Pattern diagnostics: arity, type, enum mismatch, duplicate bindings,
+   * and unsupported forms. */
+  expect_error("enum E { A, B(i32, i32) }\n"
+               "fn f(e: E) { match e { E::B(x) => { }, _ => { } } }",
+               "E0201");
+  expect_error("enum E { A }\n"
+               "fn f(e: E) { match e { E::A(x) => { }, _ => { } } }",
+               "E0201");
+  expect_error("fn f(n: i32) { match n { \"x\" => { }, _ => { } } }",
+               "E0200");
+  expect_error("enum E { Flag(bool) }\n"
+               "fn f(e: E) { match e { E::Flag(0) => { }, _ => { } } }",
+               "E0200");
+  expect_error("enum A { X }\nenum B { X }\n"
+               "fn f(a: A) { match a { B::X => { }, _ => { } } }",
+               "E0200");
+  expect_error("enum E { B(i32, i32) }\n"
+               "fn f(e: E) { match e { E::B(x, x) => { }, _ => { } } }",
+               "E0100");
+  expect_error("fn f(x: f64) { match x { 1.5 => { }, _ => { } } }",
+               "E0001");
+  expect_error("struct P { x: i32 }\n"
+               "fn f(p: P) { match p { P(x) => { } } }",
+               "E0001");
+  expect_error("enum E { B(i32) }\n"
+               "fn f(e: E) { match e { E::B(x) => { }, E::Z => { } } }",
+               "E0100");
+}
+
 static void test_linear_copy_markers(void) {
   const char *src =
       "linear struct Fd { h: linear i32 }\n"
@@ -1346,6 +1484,7 @@ int main(int argc, char **argv) {
   test_lexer();
   test_precedence();
   test_parser_syntax();
+  test_pattern_ast_and_sema();
   test_linear_copy_markers();
   test_linear_copy_sema();
   test_fixture_check();

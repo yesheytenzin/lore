@@ -32,8 +32,8 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 
 - [ ] 19. Generic function calls in native backend
 - [ ] 20. Generic structs/enums + monomorphization in IR/direct/LLVM
-- [ ] 21. Generic enum payload construction/matching + destructuring (`Option::Some(x)`)
-- [ ] 22. Payload-binding patterns (`Shape::Circle(r)`); string literal patterns
+- [~] 21. Generic enum payload construction/matching + destructuring (`Option::Some(x)`) (concrete enum payload construction plus immutable payload-binding destructuring implemented across parser/sema/ownership/IR/VM/direct/ARM64/fast/LLVM, including canonical Option/Result-shaped enums `Option::Some(x)`/`Result::Ok(x)`/`Err(e)` and prelude `OptionI32`/`ResultI32`; frontend payload patterns substitute concrete generic arguments; remaining: true generic enum instantiation/constructor type-argument inference and monomorphization for `Option[T]`/`Result[T,E]` tracked under #20)
+- [x] 22. Payload-binding patterns (`Shape::Circle(r)`); string literal patterns (nested payload sub-patterns with `_`/identifier/int/bool/decoded-string literals, immutable arm-scoped bindings with type/scope/linearity/ownership checks, IR lowering to existing enum.tag/enum.payload/STR-equality ops inherited by VM/direct/ARM64/fast/LLVM; unsupported float/struct patterns and arity/type/enum mismatches rejected with E0001/E0201/E0200/E0100)
 - [ ] 23. Recursive aggregate types by value
 - [ ] 24. Array return types in IR/direct/LLVM
 - [ ] 25. Unsized arrays/slices unifying with fixed arrays

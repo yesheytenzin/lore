@@ -85,6 +85,23 @@ def main() -> int:
         check((pd.returncode, pd.stdout) == (pl.returncode, pl.stdout),
               f"try/coalesce/cleanup direct/llvm mismatch: {pd!r} vs {pl!r}")
 
+        # Payload-binding and string-literal patterns match direct vs LLVM.
+        for name, want in (
+            ("payload_patterns", "41\n100\n12\n3\n70\n"),
+            ("string_patterns", "1\n2\n7\n1\n5\n1\n"),
+        ):
+            src = os.path.join(ROOT, "tests/conformance", name + ".lore")
+            d_bin = os.path.join(tmp, name + "_direct")
+            l_bin = os.path.join(tmp, name + "_llvm")
+            build(src, d_bin)
+            build(src, l_bin, "--backend=llvm")
+            pd = run_exe(d_bin)
+            pl = run_exe(l_bin)
+            check(pd.returncode == 0 and pd.stdout == want,
+                  f"{name} direct pattern output: {pd}")
+            check((pd.returncode, pd.stdout) == (pl.returncode, pl.stdout),
+                  f"{name} direct/llvm mismatch: {pd!r} vs {pl!r}")
+
         # Trap parity.
         trap = os.path.join(ROOT, "tests/conformance/trap_bounds.lore")
         trap_bin = os.path.join(tmp, "trap")

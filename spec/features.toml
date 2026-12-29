@@ -294,3 +294,20 @@ tests = [
   "tests/unit/test_frontend.c",
   "tests/unit/test_vm.c",
 ]
+
+[[feature]]
+id = "payload-string-patterns"
+status = "accepted"
+spec = "spec/05-statements.md"
+section = "§05.8"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/payload_patterns.lore",
+  "tests/conformance/string_patterns.lore",
+  "tests/conformance/err_pattern_arity.lore",
+  "tests/conformance/err_pattern_type.lore",
+  "tests/conformance/err_pattern_float.lore",
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+]

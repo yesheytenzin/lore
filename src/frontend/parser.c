@@ -2135,6 +2135,58 @@ static LangStmt *parse_stmt(Parser *p) {
   return result;
 }
 
+/* Parse a parenthesized payload pattern list after '(' has been consumed.
+ * An empty list `()` yields zero sub-patterns. */
+static int parse_pattern_list(Parser *p, LangPattern **out_pats,
+                              size_t *out_n) {
+  *out_pats = NULL;
+  *out_n = 0;
+  if (match(p, LANG_TOK_RPAREN)) {
+    return 1;
+  }
+  LangPattern *subs = NULL;
+  size_t n = 0;
+  size_t cap = 0;
+  for (;;) {
+    LangPattern sub = parse_pattern(p);
+    if (p->failed) {
+      free(subs);
+      return 0;
+    }
+    LangPattern *grown = (LangPattern *)p_grow(p, subs, &cap, sizeof(*subs),
+                                               n + 1u);
+    if (grown == NULL) {
+      free(subs);
+      return 0;
+    }
+    subs = grown;
+    subs[n++] = sub;
+    if (match(p, LANG_TOK_COMMA)) {
+      if (match(p, LANG_TOK_RPAREN)) {
+        break;
+      }
+      continue;
+    }
+    if (expect_tok(p, LANG_TOK_RPAREN, "')'") == NULL) {
+      free(subs);
+      return 0;
+    }
+    break;
+  }
+  LangPattern *copy =
+      (LangPattern *)p_copy_array(p, subs, n, sizeof(*subs));
+  free(subs);
+  if (copy == NULL && !p->failed) {
+    parse_oom(p);
+  }
+  if (p->failed) {
+    return 0;
+  }
+  *out_pats = copy;
+  *out_n = n;
+  return 1;
+}
+
 static LangPattern parse_pattern(Parser *p) {
   LangPattern pat;
   memset(&pat, 0, sizeof(pat));
@@ -2163,10 +2215,23 @@ static LangPattern parse_pattern(Parser *p) {
     pat.int_suffix = tok->int_suffix;
     return pat;
   }
+  if (tok->kind == LANG_TOK_FLOAT) {
+    parse_error_at(p, tok, "E0001",
+                   "float literal patterns are not supported");
+    return pat;
+  }
   if (tok->kind == LANG_TOK_STRING) {
+    size_t slen = 0;
+    const char *decoded = decode_string_token(p, tok, &slen);
+    if (decoded == NULL) {
+      return pat;
+    }
     advance(p);
     pat.kind = LANG_PAT_STRING;
     pat.span = tok_span(tok);
+    pat.string_data = decoded;
+    pat.string_length = slen;
+    pat.string_is_byte = tok->is_byte_string ? 1 : 0;
     return pat;
   }
   if (tok->kind == LANG_TOK_IDENT) {
@@ -2178,6 +2243,21 @@ static LangPattern parse_pattern(Parser *p) {
       pat.kind = LANG_PAT_PATH;
       pat.path = path;
       pat.span = path.span;
+      if (match(p, LANG_TOK_LPAREN)) {
+        LangPattern *subs = NULL;
+        size_t n_subs = 0;
+        if (!parse_pattern_list(p, &subs, &n_subs)) {
+          return pat;
+        }
+        pat.subpatterns = subs;
+        pat.n_subpatterns = n_subs;
+      }
+      return pat;
+    }
+    if (peek_at(p, 1)->kind == LANG_TOK_LPAREN) {
+      parse_error_at(p, tok, "E0001",
+                     "struct patterns are not supported; use a binding or "
+                     "an enum 'Type::Variant(...)' pattern");
       return pat;
     }
     advance(p);

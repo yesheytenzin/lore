@@ -505,6 +505,31 @@ static void test_borrow_errors(void) {
   expect_code_src("fn f() { i32 x = 1; view i32 v = &x; "
                   "mut x; i32 y = *v; }\n",
                   "E0302");
+  /* Pattern payload bindings are immutable arm-scoped values. */
+  expect_code_src("enum O { Some(i32), None }\n"
+                  "fn f(o: O) { match o { O::Some(x) => { x = 1; }, "
+                  "O::None => {} } }\n",
+                  "E0302");
+  expect_code_src("enum O { Some(i32), None }\n"
+                  "fn f(o: O) { match o { O::Some(x) => { "
+                  "view mut i32 v = &mut x; }, O::None => {} } }\n",
+                  "E0302");
+  expect_code_src("struct P { x: i32 }\nenum E { B(P) }\n"
+                  "fn f(e: E) { match e { E::B(p) => { p.x = 1; } } }\n",
+                  "E0302");
+  expect_code_src("linear enum Res { A, B(linear i32) }\n"
+                  "fn bad() { match Res::B(1) { Res::A => {}, "
+                  "Res::B(x) => { print_i32(1); } } }\n",
+                  "E0303");
+  expect_code_src("linear enum Res { A, B(linear i32) }\n"
+                  "fn consume(move x: linear i32) -> linear i32 { return x; }\n"
+                  "fn bad() { match Res::B(1) { Res::A => {}, "
+                  "Res::B(x) => { consume(move x); consume(move x); } } }\n",
+                  "E0304");
+  expect_ok_src("linear enum Res { A, B(linear i32) }\n"
+                "fn consume(move x: linear i32) -> linear i32 { return x; }\n"
+                "fn ok() { match Res::B(1) { Res::A => {}, "
+                "Res::B(x) => { consume(move x); } } }\n");
 }
 
 static void test_view_escape_and_uninit(void) {

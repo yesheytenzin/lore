@@ -14,7 +14,7 @@ documented honestly in the Status section.
   spec/                    normative spec: 00-08 + concurrency, ffi, runtime,
                            contracts, modules, packages, tooling, stdlib,
                            bootstrap, diagnostics, features, budgets, version
-  grammar/grammar.ebnf     draft grammar (57 productions, cap 110)
+  grammar/grammar.ebnf     draft grammar (60 productions, cap 110)
   src/
     main.c                 CLI dispatcher
     frontend/              lexer, arena AST, recursive-descent parser, minimal
@@ -172,7 +172,8 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] Direct per-function/constant ELF sections and `size_pass` compact `--min-size` executable layout
 - [x] Built-in ELF linker CLI (`lang link`; archives, `--gc-sections`, `--icf`/`--min-size`, static PIE, `--shared` shared objects and `.so` inputs, detailed relocation diagnostics), ABI v5 `librt` concurrency runtime (linked by LLVM backend; refcounted handles, guarded stacks, extended atomics/channels/rwlock/condvar/once, timed waits, cancellation wakeups, bounded M:N task worker pool with pooled task stacks/TCBs, delayed tasks, timers, graceful shutdown, pthread/TSan protocol harness), direct-vs-LLVM differential + reproducibility suites
 - [x] runtime contract checks (`requires`/`ensures`/`invariant`/`decreases`) with `R0004` across VM/IR/direct/ARM64/fast/LLVM; effects `needs`/`provide` checking (`E0370`)
-- [ ] generics payloads in IR/VM, traits/impls, FFI execution, package git/registry deps, LSP rename/semantic tokens, self-hosting subset (Phase 6)
+- [x] Payload-binding patterns (`Shape::Circle(r)`, `Option::Some(x)`, nested sub-patterns) and string literal patterns (escapes, deterministic byte equality) in grammar/parser/sema/ownership/IR/VM and direct/ARM64/fast/LLVM backends; immutable arm-scoped bindings with linearity checks; concrete Option/Result-shaped enums and prelude shims supported
+- [ ] true generic struct/enum instantiation + monomorphization in IR/native backends (#20), traits/impls, FFI execution, package git/registry deps, LSP rename/semantic tokens, self-hosting subset (Phase 6)
 
 ## Non-negotiables (from `../plan/`)
 

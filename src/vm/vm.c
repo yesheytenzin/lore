@@ -3059,6 +3059,9 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
 static int match_pattern(LangVm *vm, const LangPattern *pat, const Value *val,
                          int *matched) {
   *matched = 0;
+  if (pat == NULL || val == NULL) {
+    return 0;
+  }
   switch (pat->kind) {
     case LANG_PAT_WILD:
       *matched = 1;
@@ -3089,12 +3092,24 @@ static int match_pattern(LangVm *vm, const LangPattern *pat, const Value *val,
         }
       }
       return 0;
+    case LANG_PAT_STRING: {
+      if (val->kind != VK_STR) {
+        return 0;
+      }
+      const char *pdata = pat->string_data != NULL ? pat->string_data : "";
+      size_t plen = pat->string_length;
+      if (val->as.str.len == plen &&
+          (plen == 0 || memcmp(val->as.str.data, pdata, plen) == 0)) {
+        *matched = 1;
+      }
+      return 0;
+    }
     case LANG_PAT_PATH: {
       if (val->kind != VK_ENUM || val->as.en.decl == NULL) {
         return 0;
       }
       const LangNamePath *p = &pat->path;
-      if (p->count < 2) {
+      if (p->count < 2 || p->parts == NULL) {
         return 0;
       }
       const char *ename = p->parts[p->count - 2u];
@@ -3103,20 +3118,38 @@ static int match_pattern(LangVm *vm, const LangPattern *pat, const Value *val,
         return 0;
       }
       int tag = val->as.en.tag;
-      if (tag >= 0 &&
-          (size_t)tag < val->as.en.decl->as.enum_decl.n_variants) {
-        const LangVariant *var =
-            &val->as.en.decl->as.enum_decl.variants[(size_t)tag];
-        if (str_eq(var->name, vname)) {
-          *matched = 1;
+      if (tag < 0 ||
+          (size_t)tag >= val->as.en.decl->as.enum_decl.n_variants) {
+        return 0;
+      }
+      const LangVariant *var =
+          &val->as.en.decl->as.enum_decl.variants[(size_t)tag];
+      if (!str_eq(var->name, vname)) {
+        return 0;
+      }
+      *matched = 1;
+      if (pat->n_subpatterns == 0) {
+        return 0;
+      }
+      if (pat->n_subpatterns != var->n_payload ||
+          val->as.en.npayload < pat->n_subpatterns) {
+        *matched = 0;
+        return 0;
+      }
+      for (size_t i = 0; i < pat->n_subpatterns; i++) {
+        int sub = 0;
+        if (match_pattern(vm, &pat->subpatterns[i],
+                          &val->as.en.payload[i], &sub) != 0) {
+          return -1;
+        }
+        if (!sub) {
+          *matched = 0;
+          return 0;
         }
       }
+      *matched = 1;
       return 0;
     }
-    case LANG_PAT_STRING:
-      vm_error(vm, "E0001", pat->span,
-               "string patterns are not supported by the VM");
-      return -1;
   }
   return 0;
 }

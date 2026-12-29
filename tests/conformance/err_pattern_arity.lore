@@ -1,0 +1,11 @@
+// test: enum payload pattern arity mismatch is rejected with E0201
+// expect-error: E0201
+enum Shape { Empty, Circle(i32) }
+
+fn code(s: Shape) -> i32 {
+  match s {
+    Shape::Circle(a, b) => { return a + b; },
+    Shape::Empty => { return 0; },
+  }
+  return -1;
+}

@@ -54,15 +54,14 @@ pub enum Error { InvalidArgument, OutOfRange, Overflow, Unsupported, NoValue }
 ```
 
 The generic `Option[T]` and `Result[T, E]` declarations parse and typecheck as
-declarations. Two limitations prevent using generic payload variants in
-expressions today:
+declarations, and payload patterns typecheck against concrete instantiations
+in the frontend. One limitation prevents using generic payload variants in
+expressions/builds today:
 
 1. An enum constructor such as `Option::Some(1)` is typed as the bare named enum
-   `Option` rather than an instantiated `Option[i32]`, and payload parameter
-   types are not substituted with call-site type arguments.
-2. Match patterns do not accept payload binders such as `Option::Some(v)`;
-   patterns are wildcard/identifier/path/literal only, and path patterns match
-   only the variant tag.
+   `Option` rather than an instantiated `Option[i32]`, and true generic enum
+   instantiation/monomorphization across IR and native backends is still
+   tracked under checklist item #20.
 
 To keep helpers executable now, `prelude.lore` also provides concrete
 monomorphic enums `OptionI32 { None, Some(i32) }` and
@@ -72,11 +71,15 @@ monomorphic enums `OptionI32 { None, Some(i32) }` and
 - `is_some(o: OptionI32) -> bool`, `is_none(o: OptionI32) -> bool`
 - `is_ok(r: ResultI32) -> bool`, `is_err(r: ResultI32) -> bool`
 
-`OptionI32`/`ResultI32` payloads can be extracted today with the `?` and
-`??` operators (and propagated across compatible result enums using a
-declared `impl From for Target { fn from(...) -> Target { ... } }`
-conversion). Named unwrap helpers (`unwrap_or`, `expect`, etc.) and payload
-pattern binding (`Some(v)`) remain planned.
+`OptionI32`/`ResultI32` payloads can be extracted with `?`/`??`, with payload
+pattern bindings such as `OptionI32::Some(v)` and `ResultI32::Ok(v)` /
+`ResultI32::Err(e)` in `match` arms, or propagated across compatible result
+enums using a declared
+`impl From for Target { fn from(...) -> Target { ... } }`
+conversion. Payload bindings are immutable arm-scoped values checked by the
+type and ownership passes; string literal patterns with escapes are also
+supported in `match`. Named unwrap helpers (`unwrap_or`, `expect`, etc.)
+remain planned.
 
 ## `stdlib/core.lore`
 
@@ -233,9 +236,11 @@ the project does not have yet:
   name takes precedence; stdlib modules still declare the externs explicitly
   for documentation. The IR build injects declarations for undeclared
   builtins before lowering, and the VM resolves them at run time.
-- **Generic enum payloads**: generic enum declarations parse/check, but
-  constructor instantiation and payload pattern matching are not implemented.
-  Concrete `OptionI32`/`ResultI32` shims provide executable tag helpers.
+- **Generic enum payloads**: generic enum declarations parse/check and
+  frontend payload patterns substitute concrete type arguments, but true
+  generic constructor instantiation/monomorphization (#20) is not implemented.
+  Concrete `OptionI32`/`ResultI32` shims support executable tag helpers and
+  immutable payload pattern bindings (`Some(v)` / `Ok(v)` / `Err(e)`).
 - **Structs**: struct declarations, field access, and constructor calls
   `Point(3, 4)` check; the constructor must supply every field in declaration
   order with matching types, and generic struct constructors are not supported

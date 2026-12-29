@@ -1404,6 +1404,9 @@ static void rewrite_pattern(ModuleRec *rec, LangPattern *pat) {
   if (pat->kind == LANG_PAT_PATH) {
     rewrite_named_path(rec, &pat->path, RW_PATTERN);
   }
+  for (size_t i = 0; i < pat->n_subpatterns; i++) {
+    rewrite_pattern(rec, &pat->subpatterns[i]);
+  }
 }
 
 static void rewrite_expr(ModuleRec *rec, LangExpr *e);

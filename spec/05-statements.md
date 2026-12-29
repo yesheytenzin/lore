@@ -124,11 +124,24 @@ and traps are defined in `04-expressions.md`.
 - `match scrutinee { arm* }` evaluates `scrutinee` once and selects the first
   matching arm in source order. Arms have syntax
   `pattern [if guard] => (block | expr) [,]` (`grammar.ebnf`).
-- Patterns: wildcard `_`, binding identifier, path/variant, literal, and
-  structured variant/struct/array patterns as the grammar formalizes them.
-  A binding pattern moves or borrows the matched value according to the
-  scrutinee's ownership mode; binding by value of a non-`Copy` scrutinee
-  moves it and is valid only when no later arm can observe it.
+- Patterns: wildcard `_`; binding identifier; integer/bool/string literals
+  (string escapes are decoded; equality is deterministic byte length and byte
+  content); and path/variant patterns `Enum::Variant` optionally followed by a
+  parenthesized payload pattern list `Enum::Variant(p1, ..., pn)` with nested
+  sub-patterns. A path pattern without `(...)` matches only the variant tag;
+  with `(...)` the sub-pattern count MUST equal the variant's payload arity
+  (`E0201`) and each sub-pattern is checked against the corresponding payload
+  type (`E0200`). Payload bindings are immutable fresh locals scoped to the
+  arm guard/body; duplicate bindings in one pattern are rejected (`E0100`) and
+  linear payload bindings must be consumed on every arm exit (`E0303`/
+  `E0304`). Float literal patterns and struct patterns are rejected clearly
+  (`E0001`). A binding pattern moves or borrows the matched value according to
+  the scrutinee's ownership mode; binding by value of a non-`Copy` scrutinee
+  moves it and is valid only when no later arm can observe it. Concrete
+  Option/Result-shaped enums (`Option::Some(x)`, `Result::Ok(x)`,
+  `Result::Err(e)`) and the prelude `OptionI32`/`ResultI32` shims are
+  supported; true generic `Option[T]`/`Result[T,E]` instantiation and
+  monomorphization remain checklist item #20.
 - Guards (`if expr`) are `bool` and are evaluated only after the pattern
   matches, in arm order; a side-effecting guard is permitted but its effects
   are sequenced and deterministic.

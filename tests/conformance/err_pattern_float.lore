@@ -1,0 +1,9 @@
+// test: unsupported float literal patterns are rejected clearly
+// expect-error: E0001
+fn code(x: f64) -> i32 {
+  match x {
+    1.5 => { return 1; },
+    _ => { return 0; },
+  }
+  return -1;
+}

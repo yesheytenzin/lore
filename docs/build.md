@@ -386,9 +386,17 @@ to a fixed-name object.
   by value (heap-represented in the direct/LLVM value model).
 - Enums with payloads: unit variants `Shape::Empty`, payload constructors
   `Shape::Circle(r)` / `Shape::Rect(w, h)`, and `match` statements with
-  enum-path patterns, wildcard `_`, binding patterns (`k`), integer/bool
-  literals, and guards (`if cond`). A non-exhaustive match fails closed at
-  runtime with exit `1` (assertion-style runtime error).
+  enum-path patterns, payload-binding patterns (`Shape::Circle(r)`,
+  `Option::Some(x)`, `Result::Ok(x)` / `Result::Err(e)`, nested sub-patterns
+  such as `Outer::Wrap(Inner::Pair(true, s))`), wildcard `_`, binding patterns
+  (`k`), integer/bool/string literal patterns with decoded string escapes, and
+  guards (`if cond`). Path patterns without `(...)` match only the tag; with
+  `(...)` the sub-pattern count must equal the variant payload arity (`E0201`)
+  and each payload is typechecked (`E0200`). Bindings are immutable fresh
+  locals scoped to the arm guard/body with linearity/ownership checks
+  (`E0302`-`E0304`). String patterns lower to deterministic byte-length +
+  byte-content equality. A non-exhaustive match fails closed at runtime with
+  exit `1` (assertion-style runtime error).
 - Strings: `str_len` (returns `usize`), `str_concat`, `str + str`
   concatenation, `s[i]` byte indexing with `R0001` bounds traps,
   `==`/`!=` equality, lexical `<`/`<=`/`>`/`>=` ordering, and `for` over
@@ -429,11 +437,14 @@ lowers functions reachable from `main`.
 - No generics/monomorphization, traits, impls, views/references/pointers,
   `test` declarations, or `for` over non-array/str iterables. `goto`/arbitrary
   statement labels remain deferred (`spec/05-statements.md` §05.11).
-- Parser grammar has no payload-binding pattern syntax (e.g.
-  `Shape::Circle(r)`); enum payloads can be constructed and enum tags
-  matched, but payload values cannot be bound/destructured in patterns.
-  String patterns are parsed without their literal text and are rejected with
-  `E0200`.
+- True generic enum instantiation/monomorphization (`Option[T]`,
+  `Result[T, E]` constructor and payload-type instantiation across IR/native
+  backends) remains checklist item #20. Concrete enums, including
+  Option/Result-shaped declarations and the prelude `OptionI32`/`ResultI32`
+  shims, support payload construction and payload-binding pattern matching;
+  generic payload patterns typecheck in the frontend using the scrutinee's
+  concrete type arguments. Float literal patterns and struct patterns are
+  rejected with `E0001`.
 - Recursive aggregate types (by value) are rejected with `E0200`.
 - No array return types or struct/enum generic instances; zero-length arrays
   have IR length 0 for bounds checks; empty structs have a placeholder field.
@@ -492,7 +503,8 @@ backend: hello, arithmetic loops, recursive fibonacci, if/else + array
 indexing + for loops, void main + stderr, deterministic IR/asm dumps,
 optimizer constant folding/dead-code checks at `-O1/-O2`, compile-error
 cleanup, bounds trap exit `101`, struct constructors and nested field
-read/write, enums with payloads and match patterns/guards, string
+read/write, enums with payloads and match patterns/guards, payload-binding
+and string-literal patterns across `-O0..-O2`, string
 concat/`+`/len/index/comparison/`for`, string bounds trap `R0001`, assert
 failure runtime error, compound assignments, and `lang_run_native_file`.
 Backend foundations have dedicated Python test suites under `tests/backend/`

@@ -394,6 +394,92 @@ static void test_contracts_lower(void) {
   }
 }
 
+static void test_payload_string_patterns_lower(void) {
+  const char *src =
+      "enum Option { None, Some(i32) }\n"
+      "enum Result { Ok(i32), Err(str) }\n"
+      "enum Inner { Pair(bool, str), Solo(i32) }\n"
+      "enum Outer { Wrap(Inner), Plain }\n"
+      "fn f(o: Outer, r: Result, s: str) -> i32 {\n"
+      "  match o {\n"
+      "    Outer::Wrap(Inner::Solo(v)) => { return v; },\n"
+      "    Outer::Wrap(Inner::Pair(true, t)) => { return str_len(t) as i32; },\n"
+      "    Outer::Wrap(Inner::Pair(false, _)) => { return 1; },\n"
+      "    Outer::Plain => { return 2; },\n"
+      "  }\n"
+      "  match r {\n"
+      "    Result::Ok(x) => { return x; },\n"
+      "    Result::Err(e) if e == \"bad\" => { return 3; },\n"
+      "    Result::Err(_) => { return 4; },\n"
+      "  }\n"
+      "  match s {\n"
+      "    \"hello\" => { return 5; },\n"
+      "    \"a\\nb\" => { return 6; },\n"
+      "    _ => { return 7; },\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  Option o = Option::Some(9);\n"
+      "  i32 r = 0;\n"
+      "  match o { Option::Some(x) => { r = x; }, Option::None => { r = 0; } }\n"
+      "  return r + f(Outer::Plain, Result::Ok(1), \"hello\");\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  int rc = parse_check_lower(src, &irm, &issues);
+  check(rc == 0, "payload/string pattern fixture lowers");
+  check(issues.count == 0, "payload/string pattern lowering has no issues");
+  check(irm != NULL, "payload/string pattern module exists");
+  if (irm != NULL) {
+    int payload_ops = 0;
+    int tag_ops = 0;
+    int str_eqs = 0;
+    int push_strs = 0;
+    for (size_t f = 0; f < irm->n_funcs; f++) {
+      const LangIrFunction *fn = &irm->funcs[f];
+      for (size_t i = 0; i < fn->n_instrs; i++) {
+        const LangIrInstr *in = &fn->instrs[i];
+        if (in->op == LIR_ENUM_PAYLOAD) {
+          payload_ops++;
+        } else if (in->op == LIR_ENUM_TAG) {
+          tag_ops++;
+        } else if (in->op == LIR_EQ && in->type == LIR_T_STR) {
+          str_eqs++;
+        } else if (in->op == LIR_PUSH_STR) {
+          push_strs++;
+        }
+      }
+    }
+    check(tag_ops >= 8, "enum tag checks lowered for payload/string arms");
+    check(payload_ops >= 4, "payload bindings lower to enum.payload ops");
+    check(str_eqs >= 3, "string patterns lower to STR equality");
+    check(push_strs >= 3, "string pattern literals interned as str constants");
+    lang_ir_issues_init(&issues);
+    int vrc = lang_ir_verify_module(irm, &issues);
+    check(vrc == 0, "payload/string pattern IR verifies");
+    check(issues.count == 0, "payload/string pattern IR has no verifier issues");
+    lang_ir_issues_free(&issues);
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module(irm, 1, &issues) == 0 &&
+              issues.count == 0,
+          "payload/string pattern fixture optimizes at -O1");
+    lang_ir_issues_free(&issues);
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(irm, &issues) == 0 &&
+              issues.count == 0,
+          "optimized payload/string pattern IR still verifies");
+    lang_ir_issues_free(&issues);
+    size_t clen = 0;
+    char *c = emit_asm_to_string(irm, &clen);
+    check(c != NULL, "payload/string pattern direct asm emits");
+    free(c);
+    lang_ir_module_free(irm);
+  }
+  lang_ir_issues_free(&issues);
+}
+
 static void test_optimizer_passes(void) {
   const char *src =
       "fn main() -> i32 {\n"
@@ -547,6 +633,7 @@ int main(void) {
   test_compound_assignment_lowers();
   test_contracts_lower();
   test_try_coalesce_drop_lower();
+  test_payload_string_patterns_lower();
   test_optimizer_passes();
   printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

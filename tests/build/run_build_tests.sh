@@ -303,6 +303,88 @@ for opt in 0 1 2; do
 done
 pass "enums with payloads + match (-O0..-O2)"
 
+# ---- payload-binding + string literal patterns -------------------------
+cat > "$TMP/patterns.lore" <<'EOF'
+enum Option { None, Some(i32) }
+enum Result { Ok(i32), Err(str) }
+enum Shape { Empty, Circle(i32), Rect(i32, i32) }
+enum Inner { Pair(bool, str), Solo(i32) }
+enum Outer { Wrap(Inner), Plain }
+enum Msg { Text(str), Empty }
+fn unwrap(o: Option, d: i32) -> i32 {
+    match o {
+        Option::None => { return d; }
+        Option::Some(x) => { return x; }
+    }
+    return -1;
+}
+fn result_code(r: Result) -> i32 {
+    match r {
+        Result::Ok(x) => { return x; }
+        Result::Err(e) if e == "bad" => { return 100; }
+        Result::Err(_) => { return 200; }
+    }
+    return -1;
+}
+fn area(s: Shape) -> i32 {
+    match s {
+        Shape::Empty => { return 0; }
+        Shape::Circle(r) => { return r * 2; }
+        Shape::Rect(w, 0) => { return w; }
+        Shape::Rect(w, h) => { return w * h; }
+    }
+    return -1;
+}
+fn nested(o: Outer) -> i32 {
+    match o {
+        Outer::Wrap(Inner::Solo(v)) => { return v; }
+        Outer::Wrap(Inner::Pair(true, s)) => { return str_len(s) as i32; }
+        Outer::Wrap(Inner::Pair(false, _)) => { return 77; }
+        Outer::Plain => { return 88; }
+    }
+    return -1;
+}
+fn classify(s: str) -> i32 {
+    match s {
+        "hello" => { return 1; }
+        "a\nb" => { return 2; }
+        "q\"z" => { return 3; }
+        "\x41" => { return 4; }
+        _ => { return 9; }
+    }
+    return -1;
+}
+fn msg_code(m: Msg) -> i32 {
+    match m {
+        Msg::Empty => { return 0; }
+        Msg::Text("hi") => { return 1; }
+        Msg::Text(s) => { return 3 + (str_len(s) as i32); }
+    }
+    return -1;
+}
+fn main() -> i32 {
+    print_i32(unwrap(Option::Some(41), 0)); print_nl();
+    print_i32(result_code(Result::Err("bad"))); print_nl();
+    print_i32(area(Shape::Rect(3, 4))); print_nl();
+    print_i32(nested(Outer::Wrap(Inner::Pair(true, "abc")))); print_nl();
+    print_i32(classify("a\nb")); print_nl();
+    print_i32(classify("A")); print_nl();
+    print_i32(msg_code(Msg::Text("hi"))); print_nl();
+    print_i32(msg_code(Msg::Text("xy"))); print_nl();
+    return 0;
+}
+EOF
+"$DRIVER" emit-ir "$TMP/patterns.lore" 0 > "$TMP/patterns.ir"
+grep -q "enum.payload" "$TMP/patterns.ir" || fail "patterns IR missing enum.payload"
+grep -q "enum.tag" "$TMP/patterns.ir" || fail "patterns IR missing enum.tag"
+for opt in 0 1 2; do
+  "$DRIVER" build "$TMP/patterns.lore" "$TMP/patterns$opt" "$opt"
+  "$TMP/patterns$opt" > "$TMP/patterns$opt.out"
+  expected=$'41\n100\n12\n3\n2\n4\n1\n5'
+  [ "$(cat "$TMP/patterns$opt.out")" = "$expected" ] || fail "patterns -O$opt stdout: $(cat "$TMP/patterns$opt.out")"
+done
+pass "payload-binding + string literal patterns (-O0..-O2)"
+
 # ---- strings: concat/len/index/equality/for over str -------------------
 cat > "$TMP/strings.lore" <<'EOF'
 fn main() -> i32 {

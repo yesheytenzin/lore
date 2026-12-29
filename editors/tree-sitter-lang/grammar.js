@@ -418,12 +418,23 @@ module.exports = grammar({
 
     pattern: $ => choice(
       $.wildcard_pattern,
-      $.path,
+      $.variant_pattern,
       $.identifier,
       $.integer_literal,
       $.string_literal,
       'true',
       'false',
+    ),
+
+    variant_pattern: $ => seq(
+      $.path,
+      optional(seq('(', optional($.pattern_list), ')')),
+    ),
+
+    pattern_list: $ => seq(
+      $.pattern,
+      repeat(seq(',', $.pattern)),
+      optional(','),
     ),
 
     wildcard_pattern: $ => token(prec(1, '_')),

@@ -1,0 +1,11 @@
+// test: nested payload pattern type mismatch is rejected with E0200
+// expect-error: E0200
+enum Wrap { Flag(bool), Text(str) }
+
+fn code(w: Wrap) -> i32 {
+  match w {
+    Wrap::Flag(0) => { return 0; },
+    Wrap::Text(_) => { return 1; },
+  }
+  return -1;
+}

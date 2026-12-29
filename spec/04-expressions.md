@@ -127,7 +127,9 @@ Precedence is C-like, highest first:
   explicitly supported (planned, requires `Copy` or move semantics of base).
   Field evaluation order is source order.
 - Enum construction uses `Enum::Variant(expr, ...)` or a unit variant path;
-  arity and payload types are checked (`E0201`, `E0200`).
+  arity and payload types are checked (`E0201`, `E0200`). Enum payloads are
+  destructured with payload-binding patterns (`Enum::Variant(p, ...)`,
+  recursively nested) in `match` arms (`§05.8`).
 - Tuple literals `(a, b)` are planned (§03.1); their evaluation order is
   left-to-right and layout is deterministic.
 - Aggregate literals MUST NOT leave fields uninitialized; partial

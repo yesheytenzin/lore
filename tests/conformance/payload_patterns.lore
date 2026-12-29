@@ -1,0 +1,84 @@
+// test: payload-binding patterns (Option/Result shapes, nested, literals, wildcards)
+// expect-exit: 0
+enum Option { None, Some(i32) }
+enum Result { Ok(i32), Err(str) }
+enum Shape { Empty, Circle(i32), Rect(i32, i32) }
+enum Inner { Solo(i32), Pair(bool, str) }
+enum Outer { Wrap(Inner), Plain }
+enum Code { Num(i32), Flag(bool) }
+
+fn unwrap_or(o: Option, d: i32) -> i32 {
+  match o {
+    Option::None => { return d; },
+    Option::Some(x) => { return x; },
+  }
+  return -1;
+}
+
+fn result_code(r: Result) -> i32 {
+  match r {
+    Result::Ok(x) => { return x; },
+    Result::Err(e) if e == "bad" => { return 100; },
+    Result::Err(_) => { return 200; },
+  }
+  return -1;
+}
+
+fn area_code(s: Shape) -> i32 {
+  match s {
+    Shape::Empty => { return 0; },
+    Shape::Circle(r) => { return r * 2; },
+    Shape::Rect(w, 0) => { return w; },
+    Shape::Rect(w, h) => { return w * h; },
+  }
+  return -1;
+}
+
+fn nested_code(o: Outer) -> i32 {
+  match o {
+    Outer::Wrap(Inner::Solo(v)) => { return v; },
+    Outer::Wrap(Inner::Pair(true, s)) => { return str_len(s) as i32; },
+    Outer::Wrap(Inner::Pair(false, _)) => { return 77; },
+    Outer::Plain => { return 88; },
+  }
+  return -1;
+}
+
+fn code_value(c: Code) -> i32 {
+  match c {
+    Code::Num(0) => { return 10; },
+    Code::Num(7) => { return 70; },
+    Code::Num(n) => { return n; },
+    Code::Flag(true) => { return 1; },
+    Code::Flag(false) => { return 0; },
+  }
+  return -1;
+}
+
+fn main() -> i32 {
+  assert(unwrap_or(Option::Some(41), 0) == 41);
+  assert(unwrap_or(Option::None, 5) == 5);
+  assert(result_code(Result::Ok(9)) == 9);
+  assert(result_code(Result::Err("bad")) == 100);
+  assert(result_code(Result::Err("other")) == 200);
+  assert(area_code(Shape::Empty) == 0);
+  assert(area_code(Shape::Circle(6)) == 12);
+  assert(area_code(Shape::Rect(3, 0)) == 3);
+  assert(area_code(Shape::Rect(3, 4)) == 12);
+  assert(nested_code(Outer::Wrap(Inner::Solo(5))) == 5);
+  assert(nested_code(Outer::Wrap(Inner::Pair(true, "abc"))) == 3);
+  assert(nested_code(Outer::Wrap(Inner::Pair(false, "zz"))) == 77);
+  assert(nested_code(Outer::Plain) == 88);
+  assert(code_value(Code::Num(0)) == 10);
+  assert(code_value(Code::Num(7)) == 70);
+  assert(code_value(Code::Num(5)) == 5);
+  assert(code_value(Code::Flag(true)) == 1);
+  assert(code_value(Code::Flag(false)) == 0);
+
+  print_i32(unwrap_or(Option::Some(41), 0)); print_nl();
+  print_i32(result_code(Result::Err("bad"))); print_nl();
+  print_i32(area_code(Shape::Rect(3, 4))); print_nl();
+  print_i32(nested_code(Outer::Wrap(Inner::Pair(true, "abc")))); print_nl();
+  print_i32(code_value(Code::Num(7))); print_nl();
+  return 0;
+}

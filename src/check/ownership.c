@@ -227,6 +227,7 @@ typedef struct VarInfo {
   int view_mut;
   int is_mut_binding;
   int is_param;
+  int is_pattern_binding; /* immutable arm payload binding */
   int scope_depth;
   int active;
   uint32_t decl_offset;
@@ -965,6 +966,22 @@ static void pre_block(UsePass *u, const LangBlock *blk) {
   use_pop_to(u, mark);
 }
 
+/* Register every binding introduced anywhere in a (possibly nested) pattern. */
+static void use_push_pattern(UsePass *u, const LangPattern *pat) {
+  if (pat == NULL) {
+    return;
+  }
+  if (pat->kind == LANG_PAT_IDENT) {
+    use_push(u, pat->name, pat->span.offset);
+    return;
+  }
+  if (pat->kind == LANG_PAT_PATH) {
+    for (size_t i = 0; i < pat->n_subpatterns; i++) {
+      use_push_pattern(u, &pat->subpatterns[i]);
+    }
+  }
+}
+
 static void pre_stmt(UsePass *u, const LangStmt *st) {
   if (st == NULL) {
     return;
@@ -1025,9 +1042,7 @@ static void pre_stmt(UsePass *u, const LangStmt *st) {
       for (size_t i = 0; i < st->as.match_stmt.n_arms; i++) {
         const LangMatchArm *arm = &st->as.match_stmt.arms[i];
         size_t mark = u->n_binds;
-        if (arm->pattern.kind == LANG_PAT_IDENT) {
-          use_push(u, arm->pattern.name, arm->pattern.span.offset);
-        }
+        use_push_pattern(u, &arm->pattern);
         pre_expr(u, arm->guard);
         if (arm->block != NULL) {
           pre_block(u, arm->block);
@@ -1277,6 +1292,97 @@ static void clear_function_vars(Analysis *a) {
     free(a->vars[i]);
   }
   a->n_vars = 0;
+}
+
+/* Look up the enum variant named by a path pattern (loader-mangled names). */
+static const LangVariant *pattern_enum_variant(const Analysis *a,
+                                               const LangPattern *pat) {
+  if (a == NULL || a->mod == NULL || pat == NULL ||
+      pat->kind != LANG_PAT_PATH || pat->path.count < 2 ||
+      pat->path.parts == NULL) {
+    return NULL;
+  }
+  const char *ename = pat->path.parts[pat->path.count - 2u];
+  const char *vname = pat->path.parts[pat->path.count - 1u];
+  if (ename == NULL || vname == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < a->mod->n_items; i++) {
+    const LangItem *it = a->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_ENUM || it->name == NULL ||
+        strcmp(it->name, ename) != 0) {
+      continue;
+    }
+    for (size_t v = 0; v < it->as.enum_decl.n_variants; v++) {
+      if (it->as.enum_decl.variants[v].name != NULL &&
+          strcmp(it->as.enum_decl.variants[v].name, vname) == 0) {
+        return &it->as.enum_decl.variants[v];
+      }
+    }
+  }
+  return NULL;
+}
+
+/* Best-effort static type of a scrutinee expression for binding ownership
+ * classification (the ownership pass can run before/without sema types). */
+static LangType *expr_static_type(Analysis *a, const LangExpr *e) {
+  if (e == NULL) {
+    return NULL;
+  }
+  if (e->kind == LANG_EXPR_IDENT) {
+    VarInfo *v = lookup_var(a, e->as.ident.name);
+    return v != NULL ? v->type : NULL;
+  }
+  if (e->kind == LANG_EXPR_UNARY && e->as.unary.operand != NULL) {
+    return expr_static_type(a, e->as.unary.operand);
+  }
+  return NULL;
+}
+
+/* Add immutable pattern bindings with their payload types and mark them
+ * initialized in the arm state. */
+static void pattern_bindings(Analysis *a, State *st, const LangPattern *pat,
+                             LangType *type) {
+  if (pat == NULL) {
+    return;
+  }
+  if (pat->kind == LANG_PAT_IDENT) {
+    if (pat->name == NULL) {
+      return;
+    }
+    int lin = type_is_linear(a, type);
+    int cp = type_is_copy(a, type);
+    int is_view = type != NULL && type->is_view;
+    int vmut = type != NULL ? type->view_mut : 0;
+    VarInfo *pv = add_var(a, pat->name, pat->span, type, lin, cp, is_view,
+                          vmut, 0, 0, pat->span.offset);
+    if (pv == NULL) {
+      return;
+    }
+    pv->is_pattern_binding = 1;
+    push_bind(a, pv->name, pv);
+    (void)state_ensure(st, (size_t)pv->id + 1u);
+    VState *vs = state_get(st, pv->id);
+    if (vs != NULL) {
+      vs->init_may = 1;
+      vs->init_must = 1;
+      vs->origin_id = -1;
+      if (is_view) {
+        vs->has_origin = 1;
+        vs->origin_kind = ORIGIN_UNKNOWN;
+      }
+    }
+    return;
+  }
+  if (pat->kind == LANG_PAT_PATH) {
+    const LangVariant *var = pattern_enum_variant(a, pat);
+    if (var == NULL) {
+      return;
+    }
+    for (size_t i = 0; i < pat->n_subpatterns && i < var->n_payload; i++) {
+      pattern_bindings(a, st, &pat->subpatterns[i], var->payload[i]);
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1622,6 +1728,11 @@ static void mutate_place(Analysis *a, State *st, const LangExpr *e,
     case LANG_EXPR_IDENT: {
       VarInfo *v = lookup_var(a, e->as.ident.name);
       if (v == NULL) {
+        return;
+      }
+      if (v->is_pattern_binding) {
+        diag_at(a, "E0302", e->span,
+                "cannot mutate immutable pattern binding '%s'", v->name);
         return;
       }
       VState *vs = state_get(st, v->id);
@@ -2000,6 +2111,12 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
       if (target->kind == LANG_EXPR_IDENT) {
         VarInfo *tv = lookup_var(a, target->as.ident.name);
         if (tv == NULL) {
+          return info;
+        }
+        if (tv->is_pattern_binding) {
+          diag_at(a, "E0302", target->span,
+                  "cannot assign to immutable pattern binding '%s'",
+                  tv->name);
           return info;
         }
         VState *vs = state_get(st, tv->id);
@@ -2569,7 +2686,9 @@ static int analyze_match(Analysis *a, State *st, const LangStmt *stm) {
   const LangStmt *ms = stm;
   size_t boundary = a->n_vars;
   (void)state_ensure(st, boundary);
+  LangType *scrut_type = NULL;
   if (ms->as.match_stmt.scrutinee != NULL) {
+    scrut_type = expr_static_type(a, ms->as.match_stmt.scrutinee);
     uint32_t saved = a->cur_stmt_end;
     a->cur_stmt_end = ms->as.match_stmt.scrutinee->span.offset +
                       ms->as.match_stmt.scrutinee->span.length;
@@ -2589,20 +2708,8 @@ static int analyze_match(Analysis *a, State *st, const LangStmt *stm) {
       continue;
     }
     size_t bind_mark = a->n_binds;
-    if (arm->pattern.kind == LANG_PAT_IDENT) {
-      VarInfo *pv = add_var(a, arm->pattern.name, arm->pattern.span, NULL, 0,
-                            1, 0, 0, 1, 0, arm->pattern.span.offset);
-      if (pv != NULL) {
-        push_bind(a, pv->name, pv);
-        (void)state_ensure(&arm_s, (size_t)pv->id + 1u);
-        VState *vs = state_get(&arm_s, pv->id);
-        if (vs != NULL) {
-          vs->init_may = 1;
-          vs->init_must = 1;
-          vs->origin_id = -1;
-        }
-      }
-    }
+    a->depth++;
+    pattern_bindings(a, &arm_s, &arm->pattern, scrut_type);
     if (arm->guard != NULL) {
       uint32_t saved = a->cur_stmt_end;
       a->cur_stmt_end =
@@ -2620,8 +2727,14 @@ static int analyze_match(Analysis *a, State *st, const LangStmt *stm) {
       a->cur_stmt_end = saved;
       arm_r = 1;
     }
+    if (arm_r) {
+      check_linear_exit(a, &arm_s, a->depth, 0, arm->span);
+    }
     pop_binds_to(a, bind_mark);
-    /* Pattern binding had no linear obligation; trim before merging. */
+    if (a->depth > 0) {
+      a->depth--;
+    }
+    /* Pattern bindings are trimmed before merging arm states. */
     if (arm_r) {
       state_trim(&arm_s, boundary);
       if (!have) {

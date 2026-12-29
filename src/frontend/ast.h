@@ -264,6 +264,14 @@ struct LangPattern {
   uint64_t int_value;
   LangIntSuffix int_suffix;
   int bool_value;
+  /* Decoded literal bytes for LANG_PAT_STRING (escapes resolved). */
+  const char *string_data;
+  size_t string_length;
+  int string_is_byte;
+  /* Sub-patterns for LANG_PAT_PATH payload patterns, e.g. Circle(r) /
+   * Rect(w, h); n_subpatterns == 0 is a tag-only variant pattern. */
+  LangPattern *subpatterns;
+  size_t n_subpatterns;
 };
 
 struct LangMatchArm {

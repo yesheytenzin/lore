@@ -4,6 +4,22 @@ extern "lang" fn print_bool(b: bool);
 extern "lang" fn print_nl();
 extern "lang" fn assert(cond: bool);
 
+fn unwrap_opt(o: prelude::OptionI32) -> i32 {
+  match o {
+    prelude::OptionI32::Some(x) => { return x; },
+    prelude::OptionI32::None => { return 0; },
+  }
+  return -1;
+}
+
+fn result_val(r: prelude::ResultI32) -> i32 {
+  match r {
+    prelude::ResultI32::Ok(x) => { return x; },
+    prelude::ResultI32::Err(e) => { return prelude::error_code(e); },
+  }
+  return -1;
+}
+
 fn main() -> i32 {
   prelude::OptionI32 a = prelude::OptionI32::Some(7);
   prelude::OptionI32 b = prelude::OptionI32::None;
@@ -23,6 +39,11 @@ fn main() -> i32 {
   assert(prelude::error_code(prelude::Error::Overflow) == 2);
   assert(prelude::error_code(prelude::Error::Unsupported) == 3);
   assert(prelude::error_code(prelude::Error::NoValue) == 4);
+
+  assert(unwrap_opt(a) == 7);
+  assert(unwrap_opt(b) == 0);
+  assert(result_val(okv) == 3);
+  assert(result_val(errv) == 1);
 
   print_i32(prelude::error_code(prelude::Error::NoValue));
   print_nl();

@@ -1,0 +1,67 @@
+// test: string literal patterns with escapes and deterministic equality
+// expect-exit: 0
+enum Msg { Text(str), Empty }
+enum Tag { Name(str), Id(i32) }
+
+fn classify(s: str) -> i32 {
+  match s {
+    "" => { return 0; },
+    "hello" => { return 1; },
+    "a\nb" => { return 2; },
+    "tab\there" => { return 3; },
+    "q\"z" => { return 4; },
+    "back\\slash" => { return 5; },
+    "\x41" => { return 6; },
+    "nul\0byte" => { return 7; },
+    _ => { return 9; },
+  }
+  return -1;
+}
+
+fn msg_code(m: Msg) -> i32 {
+  match m {
+    Msg::Empty => { return 0; },
+    Msg::Text("hi") => { return 1; },
+    Msg::Text(s) if s == "guard" => { return 2; },
+    Msg::Text(s) => { return 3 + (str_len(s) as i32); },
+  }
+  return -1;
+}
+
+fn tag_code(t: Tag) -> i32 {
+  match t {
+    Tag::Name("alpha") => { return 1; },
+    Tag::Name(s) => { return 2 + (str_len(s) as i32); },
+    Tag::Id(7) => { return 10; },
+    Tag::Id(_) => { return 11; },
+  }
+  return -1;
+}
+
+fn main() -> i32 {
+  assert(classify("") == 0);
+  assert(classify("hello") == 1);
+  assert(classify("a\nb") == 2);
+  assert(classify("tab\there") == 3);
+  assert(classify("q\"z") == 4);
+  assert(classify("back\\slash") == 5);
+  assert(classify("A") == 6);
+  assert(classify("nul\0byte") == 7);
+  assert(classify("other") == 9);
+  assert(msg_code(Msg::Empty) == 0);
+  assert(msg_code(Msg::Text("hi")) == 1);
+  assert(msg_code(Msg::Text("guard")) == 2);
+  assert(msg_code(Msg::Text("xy")) == 5);
+  assert(tag_code(Tag::Name("alpha")) == 1);
+  assert(tag_code(Tag::Name("beta")) == 6);
+  assert(tag_code(Tag::Id(7)) == 10);
+  assert(tag_code(Tag::Id(3)) == 11);
+
+  print_i32(classify("hello")); print_nl();
+  print_i32(classify("a\nb")); print_nl();
+  print_i32(classify("nul\0byte")); print_nl();
+  print_i32(msg_code(Msg::Text("hi"))); print_nl();
+  print_i32(msg_code(Msg::Text("xy"))); print_nl();
+  print_i32(tag_code(Tag::Name("alpha"))); print_nl();
+  return 0;
+}

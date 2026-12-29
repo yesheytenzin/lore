@@ -18,6 +18,15 @@ fn score(s: State) -> i32 {
   return -1;
 }
 
+fn payload_score(s: State) -> i32 {
+  match s {
+    State::Idle => { return 0; },
+    State::Running(v) => { return v * 10; },
+    State::Done => { return 20; },
+  }
+  return -1;
+}
+
 fn classify(n: i32) -> i32 {
   match n {
     0 => { return 100; },
@@ -35,6 +44,9 @@ fn main() -> i32 {
   assert(score(a) == 0);
   assert(score(b) == 10);
   assert(score(c) == 20);
+  assert(payload_score(a) == 0);
+  assert(payload_score(b) == 30);
+  assert(payload_score(c) == 20);
   assert(classify(0) == 100);
   assert(classify(5) == 1);
   assert(classify(11) == 200);

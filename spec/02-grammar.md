@@ -47,6 +47,10 @@ statement   := "fn" ... | decl_stmt | expr_stmt | if_stmt | match_stmt
              | break_stmt | continue_stmt | defer_stmt | test_decl
 decl_stmt   := type IDENT ("=" expr)? ";"
 return_stmt := "return" expr? ";"
+match_stmt  := "match" expr "{" match_arm* "}"
+match_arm   := pattern ("if" expr)? "=>" (block | expr) ","?
+pattern     := "_" | IDENT | path ("(" pattern_list? ")")? | literal
+pattern_list:= pattern ("," pattern)* ","?
 ```
 
 Expression precedence follows C (unary, multiplicative, additive, shifts,

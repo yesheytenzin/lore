@@ -37,6 +37,16 @@ scaffold version and date.
 - Labeled loops (`label: while/for/loop`, legacy `'label:` spelling) and
   labeled `break label;` / `continue label;` with validation and VM/native
   parity; `goto` remains deferred.
+- Payload-binding match patterns (`Shape::Circle(r)`, `Option::Some(x)`,
+  `Result::Ok(x)`/`Result::Err(e)`, nested `Outer::Wrap(Inner::Pair(true, s))`)
+  and string literal patterns with decoded escapes across grammar/parser/AST,
+  sema (types, nesting, payload arity `E0201`, type mismatch `E0200`),
+  ownership (immutable arm-scoped bindings, linear consume checks), IR
+  lowering (existing `enum.tag`/`enum.payload`/STR equality ops, no new
+  opcode), VM, and direct/ARM64/fast/LLVM backends; unsupported float/struct
+  patterns reject clearly (`E0001`); conformance, VM/IR/frontend/build/backend
+  parity tests and spec/docs updated (true generic enum instantiation remains
+  #20).
 - `?`/`??` propagation and lazy defaults for concrete Result/Option-shaped
   enums (including prelude `ResultI32`/`OptionI32`), declared non-generic
   `impl From for Target { fn from(...) }` conversions, error-path `errdefer`

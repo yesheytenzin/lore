@@ -1773,6 +1773,9 @@ static int check_local_stmt(Sema *s, LangStmt *st) {
 }
 
 static int check_pattern(Sema *s, const LangPattern *pat, LangType *scrut) {
+  if (pat == NULL) {
+    return 0;
+  }
   switch (pat->kind) {
     case LANG_PAT_WILD:
       return 1;
@@ -1786,33 +1789,85 @@ static int check_pattern(Sema *s, const LangPattern *pat, LangType *scrut) {
         return 0;
       }
       SemaSymbol *sym = find_type_symbol(s, pat->path.parts[0]);
-      if (sym == NULL || sym->kind != SYM_ENUM) {
+      if (sym == NULL || sym->kind != SYM_ENUM || sym->item == NULL) {
         char pbuf[160];
         format_path_lang(&pat->path, pbuf, sizeof(pbuf));
         sema_error(s, pat->span, "E0100", "undefined name '%s'", pbuf);
         return 0;
       }
       LangItem *eitem = sym->item;
-      int found = 0;
+      const LangVariant *var = NULL;
       for (size_t i = 0; i < eitem->as.enum_decl.n_variants; i++) {
         if (strcmp(eitem->as.enum_decl.variants[i].name,
                    pat->path.parts[1]) == 0) {
-          found = 1;
+          var = &eitem->as.enum_decl.variants[i];
           break;
         }
       }
-      if (!found) {
+      if (var == NULL) {
         sema_error(s, pat->span, "E0100",
                    "enum '%s' has no variant '%s'", sym->name,
                    pat->path.parts[1]);
         return 0;
       }
-      LangType *etype = sema_make_named(s, sym->name, pat->span);
-      if (etype == NULL) {
+      /* A pattern path names the bare enum; accept a concrete generic
+       * instance of the same enum (e.g. Option[i32]) so payload types can
+       * be substituted before true generic instantiation lands. */
+      int same_generic_enum = 0;
+      if (scrut != NULL && scrut->kind == LANG_TYPE_NAMED &&
+          scrut->path.count == 1 && scrut->path.parts != NULL &&
+          scrut->path.parts[0] != NULL &&
+          strcmp(scrut->path.parts[0], sym->name) == 0) {
+        if (scrut->n_generic_args == eitem->n_generics) {
+          same_generic_enum = 1;
+        } else {
+          sema_error(s, pat->span, "E0201",
+                     "type '%s' expects %zu type argument(s), got %zu",
+                     sym->name, eitem->n_generics, scrut->n_generic_args);
+          return 0;
+        }
+      }
+      if (!same_generic_enum) {
+        LangType *etype = sema_make_named(s, sym->name, pat->span);
+        if (etype == NULL) {
+          return 0;
+        }
+        if (!sema_check_expected(s, scrut, etype, pat->span,
+                                 "match pattern type mismatch")) {
+          return 0;
+        }
+      }
+      if (pat->n_subpatterns == 0) {
+        return 1;
+      }
+      if (pat->n_subpatterns != var->n_payload) {
+        sema_error(s, pat->span, "E0201",
+                   "enum variant '%s::%s' expects %zu payload pattern(s), "
+                   "got %zu",
+                   sym->name, var->name, var->n_payload,
+                   pat->n_subpatterns);
         return 0;
       }
-      return sema_check_expected(s, scrut, etype, pat->span,
-                                 "match pattern type mismatch");
+      for (size_t i = 0; i < pat->n_subpatterns; i++) {
+        LangType *pt = var->payload[i];
+        if (pt == NULL) {
+          sema_error(s, pat->span, "E0200",
+                     "enum variant '%s::%s' payload has unknown type",
+                     sym->name, var->name);
+          return 0;
+        }
+        if (same_generic_enum && scrut->n_generic_args > 0) {
+          pt = sema_subst_type(s, pt, eitem, scrut->generic_args,
+                               scrut->n_generic_args, 0);
+          if (pt == NULL) {
+            return 0;
+          }
+        }
+        if (!check_pattern(s, &pat->subpatterns[i], pt)) {
+          return 0;
+        }
+      }
+      return 1;
     }
     case LANG_PAT_INT: {
       if (lang_type_is_integer(scrut)) {
@@ -1833,7 +1888,7 @@ static int check_pattern(Sema *s, const LangPattern *pat, LangType *scrut) {
                                  "match pattern type mismatch");
     }
   }
-  return 1;
+  return 0;
 }
 
 static int sema_enter_loop(Sema *s, const char *label, LangSpan span) {

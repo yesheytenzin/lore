@@ -280,6 +280,54 @@ fn main() -> i32 {
 }
 """
 
+PATTERNS = """
+enum Option { None, Some(i32) }
+enum Shape { Empty, Circle(i32), Rect(i32, i32) }
+enum Msg { Text(str), Empty }
+
+fn unwrap(o: Option, d: i32) -> i32 {
+  match o {
+    Option::None => { return d; }
+    Option::Some(x) => { return x; }
+  }
+  return -1;
+}
+fn area(s: Shape) -> i32 {
+  match s {
+    Shape::Empty => { return 0; }
+    Shape::Circle(r) => { return r * r; }
+    Shape::Rect(w, h) => { return w * h; }
+  }
+  return -1;
+}
+fn classify(s: str) -> i32 {
+  match s {
+    "hello" => { return 1; }
+    "a\\nb" => { return 2; }
+    _ => { return 9; }
+  }
+  return -1;
+}
+fn msg_code(m: Msg) -> i32 {
+  match m {
+    Msg::Empty => { return 0; }
+    Msg::Text("hi") => { return 1; }
+    Msg::Text(s) => { return 3 + (str_len(s) as i32); }
+  }
+  return -1;
+}
+fn main() -> i32 {
+  print_i32(unwrap(Option::Some(7), 0)); print_nl();
+  print_i32(unwrap(Option::None, 4)); print_nl();
+  print_i32(area(Shape::Rect(3, 4))); print_nl();
+  print_i32(classify("a\\nb")); print_nl();
+  print_i32(msg_code(Msg::Text("hi"))); print_nl();
+  return 0;
+}
+"""
+
+PATTERNS_OUT = "7\n4\n12\n2\n1\n"
+
 AGGREGATES_OUT = (
     "hello\ninit\n8\n-123\n42\n18446744073709551615\ntrue false\n37\n"
     "abcd|xyz\n5\n"
@@ -613,6 +661,11 @@ def main() -> int:
         )
         checks += 1
 
+        pat_ll = check_program(
+            driver, tmp, "patterns", PATTERNS, PATTERNS_OUT,
+        )
+        checks += 1
+
         for name, src, code, trap_code, message in TRAPS:
             ll = emit_ir(driver, tmp, f"trap_{name}", src)
             res = compile_and_run(ll, f"trap_{name}", tmp)
@@ -650,7 +703,7 @@ def main() -> int:
         # llc must accept the emitted IR (textual assembly verification).
         llc = shutil.which("llc")
         if llc is not None:
-            for ll in (agg_ll, opt_ll):
+            for ll in (agg_ll, pat_ll, opt_ll):
                 asm = tmp / (ll.stem + ".s")
                 res = run([llc, str(ll), "-o", str(asm)])
                 if res.returncode != 0:
