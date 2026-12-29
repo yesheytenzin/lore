@@ -314,7 +314,7 @@ to a fixed-name object.
 ## Fast development backend, min-size, linker, and librt
 
 - `src/backend/fast_dev.{h,c}` is a TPDE-style copy-and-patch x86-64
-  development backend (240 pre-encoded template stubs, deterministic ELF
+  development backend (249 pre-encoded template stubs, deterministic ELF
   executable) selected by `--backend=fast`.
 - `src/ir/min_size.{h,c}` implements the `--min-size` IR pass (CFG dead-block and
   pure dead-expression cleanup, unused local/type compaction, fixed-point dead
