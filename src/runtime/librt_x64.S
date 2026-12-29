@@ -15,6 +15,7 @@
 
 .equ SYS_WRITE, 1
 .equ SYS_MMAP, 9
+.equ SYS_MPROTECT, 10
 .equ SYS_MUNMAP, 11
 .equ SYS_SCHED_YIELD, 24
 .equ SYS_CLONE, 56
@@ -24,6 +25,7 @@
 .equ SYS_FUTEX, 202
 .equ SYS_EXIT_GROUP, 231
 
+.equ PROT_NONE, 0
 .equ PROT_READ_WRITE, 3
 .equ MAP_PRIVATE_ANON, 0x22
 .equ HEAP_CHUNK_BYTES, 65536
@@ -58,40 +60,56 @@
 
 .equ ARCH_SET_FS, 0x1002
 
-/* Thread/task control block layout (one zero-filled 4 KiB mmap page). */
-.equ TCB_SELF, 0            /* self pointer, also TLS word at %fs:0 */
-.equ TCB_ENTRY, 8
-.equ TCB_ARG, 16
-.equ TCB_STACK_BASE, 24
-.equ TCB_STACK_SIZE, 32
-.equ TCB_STATE, 40          /* u32: 0 running, 1 entry returned */
-.equ TCB_CANCEL, 44         /* u32: non-zero once cancellation requested */
-.equ TCB_TID, 48            /* u32: child_tid; kernel clears on exit */
-.equ TCB_EXIT_CANCEL, 52    /* u32: cancel flag observed when entry returned */
-.equ TCB_IS_TASK, 56        /* u32 */
-.equ TCB_FRAME_COUNT, 64    /* u64 */
+/* All handle-backed objects begin with a 64-bit atomic reference count. */
+.equ OBJ_REF, 0
+
+/* Thread/task control block layout (one zero-filled 4 KiB mmap page).
+ * TCB_SELF is at %fs:8; %fs:0 is the object reference count. */
+.equ TCB_REF, 0
+.equ TCB_SELF, 8            /* self pointer, read via %fs:8 */
+.equ TCB_ENTRY, 16
+.equ TCB_ARG, 24
+.equ TCB_STACK_BASE, 32     /* usable stack base (above guard page) */
+.equ TCB_STACK_SIZE, 40     /* usable stack size */
+.equ TCB_STACK_MAP, 48      /* full stack mapping base (incl. guard page) */
+.equ TCB_STACK_MAP_SIZE, 56 /* full stack mapping size (incl. guard page) */
+.equ TCB_STATE, 64          /* u32: 0 running, 1 entry returned */
+.equ TCB_CANCEL, 68         /* u32: non-zero once cancellation requested */
+.equ TCB_TID, 72            /* u32: child_tid; kernel clears on exit */
+.equ TCB_EXIT_CANCEL, 76    /* u32: cancel flag observed when entry returned */
+.equ TCB_IS_TASK, 80        /* u32 */
+.equ TCB_FRAME_COUNT, 88    /* u64 */
 .equ TCB_FRAMES, 128        /* 256 * 8 pointer entries */
 .equ TCB_PAGE_BYTES, 4096
 .equ THREAD_STACK_BYTES, 524288
+.equ THREAD_STACK_TOTAL, (THREAD_STACK_BYTES + PAGE_BYTES)
 
-/* Fixed-size handle tables. */
+/* Fixed-size handle tables: 256 entries x {ptr, generation}. */
 .equ MAX_HANDLES, 256
+.equ HANDLE_ENTRY_BYTES, 16
+.equ HANDLE_SLOT_MASK, 255
+.equ HANDLE_GEN_MASK, 0x7fffffff
 
 /* Bounded channel layout (allocated with lang_rt_alloc). */
-.equ CHAN_LOCK, 0           /* u32 spinlock */
-.equ CHAN_STATE, 4          /* u32: 0 open, 1 closed */
-.equ CHAN_EPOCH, 8          /* u32 futex word bumped on every state change */
-.equ CHAN_COUNT, 16         /* u64 queued messages */
-.equ CHAN_HEAD, 24          /* u64 ring head */
-.equ CHAN_TAIL, 32          /* u64 ring tail */
-.equ CHAN_CAP, 40           /* u64 capacity (messages) */
-.equ CHAN_SLOTS, 48         /* pointer to ring of {ptr,len} pairs */
+.equ CHAN_REF, 0            /* u64 atomic reference count (OBJ_REF) */
+.equ CHAN_LOCK, 8           /* u32 spinlock */
+.equ CHAN_STATE, 12         /* u32: 0 open, 1 closed */
+.equ CHAN_EPOCH, 16         /* u32 futex word bumped on every state change */
+.equ CHAN_COUNT, 24         /* u64 queued messages */
+.equ CHAN_HEAD, 32          /* u64 ring head */
+.equ CHAN_TAIL, 40          /* u64 ring tail */
+.equ CHAN_CAP, 48           /* u64 capacity (messages) */
+.equ CHAN_SLOTS, 56         /* pointer to ring of {ptr,len} pairs */
 .equ CHAN_STRUCT_BYTES, 64
 .equ CHAN_SLOT_BYTES, 16
 
 /* Mutex layout (allocated with lang_rt_alloc). */
-.equ MUTEX_WORD, 0          /* u32: 0 unlocked, 1 locked, 2 locked+waiters */
-.equ MUTEX_STRUCT_BYTES, 8
+.equ MUTEX_REF, 0           /* u64 atomic reference count (OBJ_REF) */
+.equ MUTEX_WORD, 8          /* u32: 0 unlocked, 1 locked, 3 locked+waiters,
+                             * 0x80000000 destroyed sentinel */
+.equ MUTEX_STRUCT_BYTES, 16
+.equ MUTEX_WAITER, 2
+.equ MUTEX_DESTROYED, 0x80000000
 
 /* --------------------------------------------------------------------- */
 /* Read-only data                                                        */
@@ -173,13 +191,13 @@ lang_rt_main_tcb:
     .zero 4096
 .align 8
 lang_rt_thread_handles:
-    .zero 8 * 256
+    .zero 16 * 256
 lang_rt_task_handles:
-    .zero 8 * 256
+    .zero 16 * 256
 lang_rt_chan_handles:
-    .zero 8 * 256
+    .zero 16 * 256
 lang_rt_mutex_handles:
-    .zero 8 * 256
+    .zero 16 * 256
 
 /* --------------------------------------------------------------------- */
 /* Code                                                                  */
@@ -439,7 +457,7 @@ lang_rt_trap:
     movl $1, %edx
     call lang_rt_write
     call .Lensure_tls
-    movq %fs:0, %rax
+    movq %fs:8, %rax
     cmpq $0, TCB_FRAME_COUNT(%rax)
     je .Ltrap_exit
     movl $2, %edi
@@ -787,33 +805,189 @@ lang_rt_memset:
     syscall
     ret
 
-/* Handle table lookup (lock-free atomic pointer load).
- * rdi = handle index as signed i64, rsi = table base; rax = pointer or 0. */
-.Lhandle_get:
-    cmpq $0, %rdi
-    jl .Lhandle_get_none
-    cmpq $MAX_HANDLES, %rdi
-    jae .Lhandle_get_none
-    movq (%rsi,%rdi,8), %rax
-    ret
-.Lhandle_get_none:
-    xorl %eax, %eax
+/* --------------------------------------------------------------------- */
+/* Handle-table and object reference-count helpers                       */
+/*                                                                       */
+/* Every handle table entry is {object ptr (offset 0), generation (8)}.  */
+/* A handle encodes (generation << 8) | slot, so stale handles never      */
+/* alias a later object in the same slot.  Each handle-backed object      */
+/* starts with a 64-bit atomic reference count at offset 0.  A live table */
+/* entry owns one reference; every lookup acquires a temporary reference  */
+/* under the handle-table lock and drops it when the operation completes. */
+/* Unlink removes the table entry and drops the table reference; the      */
+/* object is freed by the last reference release (deferred free), never   */
+/* while another thread can still be touching it.                         */
+/* --------------------------------------------------------------------- */
+
+/* Free callbacks for handle-backed object types: rdi = object. */
+.Lfree_mutex_obj:
+    jmp lang_rt_free
+
+.Lfree_chan_obj:
+    pushq %rbx
+    movq %rdi, %rbx
+    movq CHAN_SLOTS(%rbx), %rdi
+    testq %rdi, %rdi
+    jz .Lfco_struct
+    call lang_rt_free
+.Lfco_struct:
+    movq %rbx, %rdi
+    call lang_rt_free
+    popq %rbx
     ret
 
-/* Find first zero slot in a fixed handle table (caller holds handle lock).
- * rdi = table base; rax = index or -1. */
-.Ltable_find_slot:
-    xorl %eax, %eax
-.Ltable_find_loop:
+.Lfree_tcb_obj:
+    pushq %rbx
+    movq %rdi, %rbx
+    movq TCB_STACK_MAP(%rbx), %rdi
+    testq %rdi, %rdi
+    jz .Lfto_tcb
+    movq TCB_STACK_MAP_SIZE(%rbx), %rsi
+    call .Lmunmap
+.Lfto_tcb:
+    movq %rbx, %rdi
+    movl $TCB_PAGE_BYTES, %esi
+    call .Lmunmap
+    popq %rbx
+    ret
+
+/* Drop one reference: rdi = object, rsi = free callback. */
+.Lobj_release:
+    testq %rdi, %rdi
+    jz .Lobj_release_ret
+    lock subq $1, OBJ_REF(%rdi)
+    jz .Lobj_release_free
+.Lobj_release_ret:
+    ret
+.Lobj_release_free:
+    jmp *%rsi
+
+/* Insert object (rsi) into table (rdi), caller initialized refcount = 1.
+ * Acquires the handle lock.  Returns handle >= 0 or -1 if table full. */
+.Lhandle_insert:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %r12           /* table base */
+    movq %rsi, %r13           /* object */
+    leaq lang_rt_handle_lock(%rip), %rdi
+    call .Lspin_lock
+    xorl %eax, %eax           /* slot index */
+    movq %r12, %rcx           /* entry pointer */
+.Lhi_loop:
     cmpq $MAX_HANDLES, %rax
-    jae .Ltable_find_full
-    cmpq $0, (%rdi,%rax,8)
-    je .Ltable_find_done
+    jae .Lhi_full
+    cmpq $0, (%rcx)
+    je .Lhi_found
+    addq $HANDLE_ENTRY_BYTES, %rcx
     incq %rax
-    jmp .Ltable_find_loop
-.Ltable_find_full:
+    jmp .Lhi_loop
+.Lhi_found:
+    movq 8(%rcx), %rdx        /* generation for this reuse count */
+    movq %r13, (%rcx)
+    movq %rdx, %rbx
+    shlq $8, %rbx
+    orq %rax, %rbx            /* handle = (gen << 8) | slot */
+    leaq lang_rt_handle_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %rbx, %rax
+    jmp .Lhi_done
+.Lhi_full:
+    leaq lang_rt_handle_lock(%rip), %rdi
+    call .Lspin_unlock
     movq $-1, %rax
-.Ltable_find_done:
+.Lhi_done:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* Lookup handle (rdi) in table (rsi), acquire a temporary reference.
+ * Returns object pointer in rax or 0 if invalid/stale. */
+.Lhandle_acquire:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %rbx           /* handle */
+    movq %rsi, %r12           /* table base */
+    testq %rbx, %rbx
+    js .Lha_invalid
+    leaq lang_rt_handle_lock(%rip), %rdi
+    call .Lspin_lock
+    movq %rbx, %rax
+    andq $HANDLE_SLOT_MASK, %rax
+    shlq $4, %rax
+    leaq (%r12,%rax), %rcx
+    movq (%rcx), %r13         /* object pointer */
+    testq %r13, %r13
+    jz .Lha_unlock_invalid
+    movq %rbx, %rax
+    shrq $8, %rax             /* requested generation */
+    movq 8(%rcx), %rdx
+    andq $HANDLE_GEN_MASK, %rdx
+    cmpq %rax, %rdx
+    jne .Lha_unlock_invalid
+    lock incq OBJ_REF(%r13)
+    leaq lang_rt_handle_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %r13, %rax
+    jmp .Lha_done
+.Lha_unlock_invalid:
+    leaq lang_rt_handle_lock(%rip), %rdi
+    call .Lspin_unlock
+.Lha_invalid:
+    xorl %eax, %eax
+.Lha_done:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* Unlink object (rdx) from handle (rdi) in table (rsi).
+ * Returns 0 if this call removed the live entry, else -EINVAL.
+ * Does not drop any reference; caller drops the table reference. */
+.Lhandle_unlink:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %rbx
+    movq %rsi, %r12
+    movq %rdx, %r13
+    testq %rbx, %rbx
+    js .Lhu_invalid
+    leaq lang_rt_handle_lock(%rip), %rdi
+    call .Lspin_lock
+    movq %rbx, %rax
+    andq $HANDLE_SLOT_MASK, %rax
+    shlq $4, %rax
+    leaq (%r12,%rax), %rcx
+    movq (%rcx), %rdx
+    cmpq %r13, %rdx
+    jne .Lhu_unlock_invalid
+    movq %rbx, %rax
+    shrq $8, %rax
+    movq 8(%rcx), %rdx
+    andq $HANDLE_GEN_MASK, %rdx
+    cmpq %rax, %rdx
+    jne .Lhu_unlock_invalid
+    movq $0, (%rcx)
+    movq 8(%rcx), %rdx        /* advance generation for the next object */
+    incq %rdx
+    andq $HANDLE_GEN_MASK, %rdx
+    movq %rdx, 8(%rcx)
+    leaq lang_rt_handle_lock(%rip), %rdi
+    call .Lspin_unlock
+    xorl %eax, %eax
+    jmp .Lhu_done
+.Lhu_unlock_invalid:
+    leaq lang_rt_handle_lock(%rip), %rdi
+    call .Lspin_unlock
+.Lhu_invalid:
+    movq $-ERR_EINVAL, %rax
+.Lhu_done:
+    popq %r13
+    popq %r12
+    popq %rbx
     ret
 
 /* void *lang_rt_alloc(uint64_t size) */
@@ -1102,7 +1276,7 @@ lang_rt_frame_push:
     subq $8, %rsp
     call .Lensure_tls
     addq $8, %rsp
-    movq %fs:0, %rdx
+    movq %fs:8, %rdx
     movq TCB_FRAME_COUNT(%rdx), %rax
     cmpq $LANG_RT_MAX_FRAMES, %rax
     jae .Lframe_push_ret
@@ -1120,7 +1294,7 @@ lang_rt_frame_pop:
     subq $8, %rsp
     call .Lensure_tls
     addq $8, %rsp
-    movq %fs:0, %rdx
+    movq %fs:8, %rdx
     movq TCB_FRAME_COUNT(%rdx), %rax
     testq %rax, %rax
     jz .Lframe_pop_ret
@@ -1137,7 +1311,7 @@ lang_rt_frame_reset:
     subq $8, %rsp
     call .Lensure_tls
     addq $8, %rsp
-    movq %fs:0, %rdx
+    movq %fs:8, %rdx
     movq $0, TCB_FRAME_COUNT(%rdx)
     ret
 .size lang_rt_frame_reset, .-lang_rt_frame_reset
@@ -1153,7 +1327,7 @@ lang_rt_backtrace_print:
     pushq %r15
     movl %edi, %r12d          /* fd */
     call .Lensure_tls
-    movq %fs:0, %r14
+    movq %fs:8, %r14
     movq TCB_FRAME_COUNT(%r14), %r13
     testq %r13, %r13
     jz .Lbt_done
@@ -1370,39 +1544,29 @@ lang_rt_futex_wake:
 .type lang_rt_mutex_create, @function
 lang_rt_mutex_create:
     pushq %rbx
-    pushq %r12
-    subq $8, %rsp
     movl $MUTEX_STRUCT_BYTES, %edi
     call lang_rt_alloc
     testq %rax, %rax
     jz .Lmc_nomem
     movq %rax, %rbx
+    movq $1, OBJ_REF(%rbx)
     movl $0, MUTEX_WORD(%rbx)
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_lock
     leaq lang_rt_mutex_handles(%rip), %rdi
-    call .Ltable_find_slot
+    movq %rbx, %rsi
+    call .Lhandle_insert
     cmpq $-1, %rax
     je .Lmc_full
-    movq %rax, %r12
-    leaq lang_rt_mutex_handles(%rip), %rcx
-    movq %rbx, (%rcx,%r12,8)
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
-    movq %r12, %rax
-    jmp .Lmc_done
+    popq %rbx
+    ret
 .Lmc_full:
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
     movq %rbx, %rdi
-    call lang_rt_free
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
     movq $-ERR_EAGAIN, %rax
-    jmp .Lmc_done
+    popq %rbx
+    ret
 .Lmc_nomem:
     movq $-ERR_ENOMEM, %rax
-.Lmc_done:
-    addq $8, %rsp
-    popq %r12
     popq %rbx
     ret
 .size lang_rt_mutex_create, .-lang_rt_mutex_create
@@ -1412,31 +1576,55 @@ lang_rt_mutex_create:
 .type lang_rt_mutex_lock, @function
 lang_rt_mutex_lock:
     pushq %rbx
+    pushq %r12
+    subq $8, %rsp
     leaq lang_rt_mutex_handles(%rip), %rsi
-    call .Lhandle_get
+    call .Lhandle_acquire
     testq %rax, %rax
     jz .Lml_invalid
     movq %rax, %rbx
+    xorl %r12d, %r12d
     xorl %eax, %eax
     movl $1, %edx
     lock cmpxchgl %edx, MUTEX_WORD(%rbx)
-    jz .Lml_ok
-.Lml_loop:
-    movl $2, %edx
-    xchgl %edx, MUTEX_WORD(%rbx)
-    testl %edx, %edx
-    jz .Lml_ok
-    movq %rbx, %rdi
-    movl $2, %esi
+    jz .Lml_release
+.Lml_contend:
+    testl $MUTEX_DESTROYED, %eax
+    jnz .Lml_destroyed
+    testl %eax, %eax
+    jnz .Lml_mark_wait
+    /* Word became unlocked: acquire via the waiter path, preserving
+     * the waiter bit (state 3) so the next unlock wakes other waiters. */
+    movl $3, %edx
+    lock cmpxchgl %edx, MUTEX_WORD(%rbx)
+    jz .Lml_release
+    jmp .Lml_contend
+.Lml_mark_wait:
+    movl %eax, %edx
+    orl $MUTEX_WAITER, %edx
+    lock cmpxchgl %edx, MUTEX_WORD(%rbx)
+    jne .Lml_contend
+    leaq MUTEX_WORD(%rbx), %rdi
+    movl %edx, %esi
     movq $-1, %rdx
     call lang_rt_futex_wait
-    jmp .Lml_loop
-.Lml_ok:
-    xorl %eax, %eax
+    movl MUTEX_WORD(%rbx), %eax
+    jmp .Lml_contend
+.Lml_destroyed:
+    movq $-ERR_EINVAL, %r12
+.Lml_release:
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rax
+    addq $8, %rsp
+    popq %r12
     popq %rbx
     ret
 .Lml_invalid:
     movq $-ERR_EINVAL, %rax
+    addq $8, %rsp
+    popq %r12
     popq %rbx
     ret
 .size lang_rt_mutex_lock, .-lang_rt_mutex_lock
@@ -1445,26 +1633,41 @@ lang_rt_mutex_lock:
 .globl lang_rt_mutex_trylock
 .type lang_rt_mutex_trylock, @function
 lang_rt_mutex_trylock:
+    pushq %rbx
+    pushq %r12
     subq $8, %rsp
     leaq lang_rt_mutex_handles(%rip), %rsi
-    call .Lhandle_get
+    call .Lhandle_acquire
     testq %rax, %rax
     jz .Lmt_invalid
-    movq %rax, %rcx
+    movq %rax, %rbx
     xorl %eax, %eax
     movl $1, %edx
-    lock cmpxchgl %edx, MUTEX_WORD(%rcx)
+    lock cmpxchgl %edx, MUTEX_WORD(%rbx)
     jz .Lmt_ok
-    movq $-ERR_EBUSY, %rax
-    addq $8, %rsp
-    ret
+    testl $MUTEX_DESTROYED, %eax
+    jnz .Lmt_destroyed
+    movq $-ERR_EBUSY, %r12
+    jmp .Lmt_release
 .Lmt_ok:
-    xorl %eax, %eax
+    xorl %r12d, %r12d
+    jmp .Lmt_release
+.Lmt_destroyed:
+    movq $-ERR_EINVAL, %r12
+.Lmt_release:
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rax
     addq $8, %rsp
+    popq %r12
+    popq %rbx
     ret
 .Lmt_invalid:
     movq $-ERR_EINVAL, %rax
     addq $8, %rsp
+    popq %r12
+    popq %rbx
     ret
 .size lang_rt_mutex_trylock, .-lang_rt_mutex_trylock
 
@@ -1472,26 +1675,45 @@ lang_rt_mutex_trylock:
 .globl lang_rt_mutex_unlock
 .type lang_rt_mutex_unlock, @function
 lang_rt_mutex_unlock:
+    pushq %rbx
+    pushq %r12
     subq $8, %rsp
     leaq lang_rt_mutex_handles(%rip), %rsi
-    call .Lhandle_get
+    call .Lhandle_acquire
     testq %rax, %rax
     jz .Lmu_invalid
-    movq %rax, %rcx
+    movq %rax, %rbx
+.Lmu_retry:
+    movl MUTEX_WORD(%rbx), %eax
+    testl $MUTEX_DESTROYED, %eax
+    jnz .Lmu_destroyed
     xorl %edx, %edx
-    xchgl %edx, MUTEX_WORD(%rcx)
-    cmpl $2, %edx
-    jne .Lmu_ok
-    movq %rcx, %rdi
+    lock cmpxchgl %edx, MUTEX_WORD(%rbx)
+    jne .Lmu_retry
+    testl $MUTEX_WAITER, %eax
+    jz .Lmu_ok
+    leaq MUTEX_WORD(%rbx), %rdi
     movl $1, %esi
     call lang_rt_futex_wake
 .Lmu_ok:
-    xorl %eax, %eax
+    xorl %r12d, %r12d
+    jmp .Lmu_release
+.Lmu_destroyed:
+    movq $-ERR_EINVAL, %r12
+.Lmu_release:
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rax
     addq $8, %rsp
+    popq %r12
+    popq %rbx
     ret
 .Lmu_invalid:
     movq $-ERR_EINVAL, %rax
     addq $8, %rsp
+    popq %r12
+    popq %rbx
     ret
 .size lang_rt_mutex_unlock, .-lang_rt_mutex_unlock
 
@@ -1501,37 +1723,51 @@ lang_rt_mutex_unlock:
 lang_rt_mutex_destroy:
     pushq %rbx
     pushq %r12
-    subq $8, %rsp
+    pushq %r13
     movq %rdi, %r12
     leaq lang_rt_mutex_handles(%rip), %rsi
-    call .Lhandle_get
+    call .Lhandle_acquire
     testq %rax, %rax
-    jz .Lmd_invalid
+    jz .Lmd_invalid_noref
     movq %rax, %rbx
-    cmpl $0, MUTEX_WORD(%rbx)
-    jne .Lmd_busy
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_lock
-    leaq lang_rt_mutex_handles(%rip), %rcx
-    cmpq %rbx, (%rcx,%r12,8)
-    jne .Lmd_raced
-    movq $0, (%rcx,%r12,8)
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
+    xorl %eax, %eax
+    movl $MUTEX_DESTROYED, %edx
+    lock cmpxchgl %edx, MUTEX_WORD(%rbx)
+    jz .Lmd_claimed
+    cmpl $MUTEX_DESTROYED, %eax
+    je .Lmd_already
+    movq $-ERR_EBUSY, %r13
+    jmp .Lmd_release_op
+.Lmd_already:
+    movq $-ERR_EINVAL, %r13
+    jmp .Lmd_release_op
+.Lmd_claimed:
+    movq %r12, %rdi
+    leaq lang_rt_mutex_handles(%rip), %rsi
+    movq %rbx, %rdx
+    call .Lhandle_unlink
+    testq %rax, %rax
+    jnz .Lmd_unlink_failed
     movq %rbx, %rdi
-    call lang_rt_free
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release         /* drop table reference */
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release         /* drop operation reference */
     xorl %eax, %eax
     jmp .Lmd_done
-.Lmd_raced:
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
-.Lmd_invalid:
-    movq $-ERR_EINVAL, %rax
+.Lmd_unlink_failed:
+    movq $-ERR_EINVAL, %r13
+.Lmd_release_op:
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r13, %rax
     jmp .Lmd_done
-.Lmd_busy:
-    movq $-ERR_EBUSY, %rax
+.Lmd_invalid_noref:
+    movq $-ERR_EINVAL, %rax
 .Lmd_done:
-    addq $8, %rsp
+    popq %r13
     popq %r12
     popq %rbx
     ret
@@ -1559,6 +1795,7 @@ lang_rt_chan_create:
     testq %rax, %rax
     jz .Lcc_nomem
     movq %rax, %rbx
+    movq $1, OBJ_REF(%rbx)
     movl $0, CHAN_LOCK(%rbx)
     movl $0, CHAN_STATE(%rbx)
     movl $0, CHAN_EPOCH(%rbx)
@@ -1566,38 +1803,29 @@ lang_rt_chan_create:
     movq $0, CHAN_HEAD(%rbx)
     movq $0, CHAN_TAIL(%rbx)
     movq %r12, CHAN_CAP(%rbx)
+    movq $0, CHAN_SLOTS(%rbx)
     movq %r12, %rdi
     shlq $4, %rdi
     call lang_rt_alloc
     testq %rax, %rax
     jz .Lcc_slots_nomem
     movq %rax, CHAN_SLOTS(%rbx)
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_lock
     leaq lang_rt_chan_handles(%rip), %rdi
-    call .Ltable_find_slot
+    movq %rbx, %rsi
+    call .Lhandle_insert
     cmpq $-1, %rax
     je .Lcc_full
-    movq %rax, %r13
-    leaq lang_rt_chan_handles(%rip), %rcx
-    movq %rbx, (%rcx,%r13,8)
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
-    movq %r13, %rax
     jmp .Lcc_done
 .Lcc_full:
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
-    movq CHAN_SLOTS(%rbx), %rdi
-    call lang_rt_free
-.Lcc_struct_free:
     movq %rbx, %rdi
-    call lang_rt_free
+    leaq .Lfree_chan_obj(%rip), %rsi
+    call .Lobj_release
     movq $-ERR_EAGAIN, %rax
     jmp .Lcc_done
 .Lcc_slots_nomem:
     movq %rbx, %rdi
-    call lang_rt_free
+    leaq .Lfree_chan_obj(%rip), %rsi
+    call .Lobj_release
     movq $-ERR_ENOMEM, %rax
     jmp .Lcc_done
 .Lcc_nomem:
@@ -1624,7 +1852,7 @@ lang_rt_chan_send:
     movq %rsi, %r13           /* value */
     movq %rdx, %r14           /* size */
     leaq lang_rt_chan_handles(%rip), %rsi
-    call .Lhandle_get
+    call .Lhandle_acquire
     testq %rax, %rax
     jz .Lcs_inval
     movq %rax, %r12
@@ -1678,8 +1906,8 @@ lang_rt_chan_send:
     leaq CHAN_EPOCH(%r12), %rdi
     movl $0x7fffffff, %esi
     call lang_rt_futex_wake
-    xorl %eax, %eax
-    jmp .Lcs_done
+    xorl %ebx, %ebx
+    jmp .Lcs_release
 .Lcs_full:
     movl CHAN_EPOCH(%r12), %ebx
     leaq CHAN_LOCK(%r12), %rdi
@@ -1692,18 +1920,23 @@ lang_rt_chan_send:
 .Lcs_closed:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
-    movq $-ERR_EPIPE, %rax
-    jmp .Lcs_done
+    movq $-ERR_EPIPE, %rbx
+    jmp .Lcs_release
 .Lcs_nomem:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
-    movq $-ERR_ENOMEM, %rax
+    movq $-ERR_ENOMEM, %rbx
+    jmp .Lcs_release
+.Lcs_fault:
+    movq $-ERR_EFAULT, %rbx
+.Lcs_release:
+    movq %r12, %rdi
+    leaq .Lfree_chan_obj(%rip), %rsi
+    call .Lobj_release
+    movq %rbx, %rax
     jmp .Lcs_done
 .Lcs_inval:
     movq $-ERR_EINVAL, %rax
-    jmp .Lcs_done
-.Lcs_fault:
-    movq $-ERR_EFAULT, %rax
 .Lcs_done:
     popq %r15
     popq %r14
@@ -1725,7 +1958,7 @@ lang_rt_chan_recv:
     movq %rsi, %r13           /* out */
     movq %rdx, %r14           /* size */
     leaq lang_rt_chan_handles(%rip), %rsi
-    call .Lhandle_get
+    call .Lhandle_acquire
     testq %rax, %rax
     jz .Lcr_inval
     movq %rax, %r12
@@ -1775,8 +2008,8 @@ lang_rt_chan_recv:
     movq %r15, %rdi
     call lang_rt_free
 .Lcr_ok:
-    xorl %eax, %eax
-    jmp .Lcr_done
+    xorl %ebx, %ebx
+    jmp .Lcr_release
 .Lcr_empty:
     cmpl $0, CHAN_STATE(%r12)
     jne .Lcr_closed_empty
@@ -1791,18 +2024,23 @@ lang_rt_chan_recv:
 .Lcr_closed_empty:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
-    movq $-ERR_ENODATA, %rax
-    jmp .Lcr_done
+    movq $-ERR_ENODATA, %rbx
+    jmp .Lcr_release
 .Lcr_mismatch:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
-    movq $-ERR_EINVAL, %rax
+    movq $-ERR_EINVAL, %rbx
+    jmp .Lcr_release
+.Lcr_fault:
+    movq $-ERR_EFAULT, %rbx
+.Lcr_release:
+    movq %r12, %rdi
+    leaq .Lfree_chan_obj(%rip), %rsi
+    call .Lobj_release
+    movq %rbx, %rax
     jmp .Lcr_done
 .Lcr_inval:
     movq $-ERR_EINVAL, %rax
-    jmp .Lcr_done
-.Lcr_fault:
-    movq $-ERR_EFAULT, %rax
 .Lcr_done:
     popq %r15
     popq %r14
@@ -1818,7 +2056,7 @@ lang_rt_chan_recv:
 lang_rt_chan_close:
     pushq %rbx
     leaq lang_rt_chan_handles(%rip), %rsi
-    call .Lhandle_get
+    call .Lhandle_acquire
     testq %rax, %rax
     jz .Lch_invalid
     movq %rax, %rbx
@@ -1833,6 +2071,9 @@ lang_rt_chan_close:
     leaq CHAN_EPOCH(%rbx), %rdi
     movl $0x7fffffff, %esi
     call lang_rt_futex_wake
+    movq %rbx, %rdi
+    leaq .Lfree_chan_obj(%rip), %rsi
+    call .Lobj_release
     xorl %eax, %eax
     popq %rbx
     ret
@@ -1851,7 +2092,7 @@ lang_rt_chan_destroy:
     pushq %r13
     movq %rdi, %r12
     leaq lang_rt_chan_handles(%rip), %rsi
-    call .Lhandle_get
+    call .Lhandle_acquire
     testq %rax, %rax
     jz .Lcd_inval
     movq %rax, %rbx
@@ -1885,30 +2126,35 @@ lang_rt_chan_destroy:
 .Lcd_drained:
     leaq CHAN_LOCK(%rbx), %rdi
     call .Lspin_unlock
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_lock
-    leaq lang_rt_chan_handles(%rip), %rcx
-    cmpq %rbx, (%rcx,%r12,8)
-    jne .Lcd_raced
-    movq $0, (%rcx,%r12,8)
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
-    movq CHAN_SLOTS(%rbx), %rdi
-    call lang_rt_free
+    movq %r12, %rdi
+    leaq lang_rt_chan_handles(%rip), %rsi
+    movq %rbx, %rdx
+    call .Lhandle_unlink
+    testq %rax, %rax
+    jnz .Lcd_unlink_failed
     movq %rbx, %rdi
-    call lang_rt_free
+    leaq .Lfree_chan_obj(%rip), %rsi
+    call .Lobj_release         /* drop table reference */
+    movq %rbx, %rdi
+    leaq .Lfree_chan_obj(%rip), %rsi
+    call .Lobj_release         /* drop operation reference */
     xorl %eax, %eax
-    jmp .Lcd_done
-.Lcd_raced:
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
-.Lcd_inval:
-    movq $-ERR_EINVAL, %rax
     jmp .Lcd_done
 .Lcd_busy:
     leaq CHAN_LOCK(%rbx), %rdi
     call .Lspin_unlock
-    movq $-ERR_EBUSY, %rax
+    movq $-ERR_EBUSY, %r13
+    jmp .Lcd_release_op
+.Lcd_unlink_failed:
+    movq $-ERR_EINVAL, %r13
+.Lcd_release_op:
+    movq %rbx, %rdi
+    leaq .Lfree_chan_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r13, %rax
+    jmp .Lcd_done
+.Lcd_inval:
+    movq $-ERR_EINVAL, %rax
 .Lcd_done:
     popq %r13
     popq %r12
@@ -1953,89 +2199,105 @@ lang_rt_task_spawn:
     movq %rdx, %r13           /* handle table */
     movl %ecx, %r14d          /* is_task */
     call .Lensure_tls
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_lock
-    movq %r13, %rdi
-    call .Ltable_find_slot
-    cmpq $-1, %rax
-    je .Lspawn_no_slot
-    movq %rax, 16(%rsp)       /* slot index */
     movl $TCB_PAGE_BYTES, %edi
     call .Lmmap_zero
     cmpq $-4095, %rax
     jae .Lspawn_tcb_fail
-    movq %rax, 0(%rsp)        /* tcb */
-    movq %rax, TCB_SELF(%rax)
-    movq %rbx, TCB_ENTRY(%rax)
-    movq %r12, TCB_ARG(%rax)
-    movl %r14d, TCB_IS_TASK(%rax)
-    movl $0, TCB_STATE(%rax)
-    movl $0, TCB_CANCEL(%rax)
-    movl $0, TCB_TID(%rax)
-    movl $0, TCB_EXIT_CANCEL(%rax)
-    movq $0, TCB_FRAME_COUNT(%rax)
-    movl $THREAD_STACK_BYTES, %edi
+    movq %rax, %r15           /* tcb */
+    movq $1, OBJ_REF(%r15)
+    movq %r15, TCB_SELF(%r15)
+    movq %rbx, TCB_ENTRY(%r15)
+    movq %r12, TCB_ARG(%r15)
+    movl %r14d, TCB_IS_TASK(%r15)
+    movl $0, TCB_STATE(%r15)
+    movl $0, TCB_CANCEL(%r15)
+    movl $0, TCB_TID(%r15)
+    movl $0, TCB_EXIT_CANCEL(%r15)
+    movq $0, TCB_FRAME_COUNT(%r15)
+    movq $0, TCB_STACK_MAP(%r15)
+    movq $0, TCB_STACK_MAP_SIZE(%r15)
+    /* Map one guard page + usable stack; protect lowest page PROT_NONE. */
+    movl $THREAD_STACK_TOTAL, %edi
     call .Lmmap_zero
     cmpq $-4095, %rax
     jae .Lspawn_stack_fail
-    movq %rax, 8(%rsp)        /* stack base */
-    movq 0(%rsp), %rcx        /* tcb */
-    movq %rax, TCB_STACK_BASE(%rcx)
-    movq $THREAD_STACK_BYTES, TCB_STACK_SIZE(%rcx)
-    leaq THREAD_STACK_BYTES(%rax), %rdx
-    andq $-16, %rdx
-    subq $8, %rdx
-    movq %rcx, (%rdx)
-    movq %rdx, 24(%rsp)       /* child stack pointer */
+    movq %rax, 8(%rsp)        /* raw stack mapping base */
+    movq %rax, %rdi
+    movl $PAGE_BYTES, %esi
+    movl $PROT_NONE, %edx
+    movl $SYS_MPROTECT, %eax
+    syscall
+    cmpq $-4095, %rax
+    jae .Lspawn_mprotect_fail
+    movq 8(%rsp), %rax
+    movq %rax, TCB_STACK_MAP(%r15)
+    movq $THREAD_STACK_TOTAL, TCB_STACK_MAP_SIZE(%r15)
+    leaq PAGE_BYTES(%rax), %rcx
+    movq %rcx, TCB_STACK_BASE(%r15)
+    movq $THREAD_STACK_BYTES, TCB_STACK_SIZE(%r15)
+    /* Child stack top = end of mapping, 16-byte aligned, with tcb at top. */
+    addq $THREAD_STACK_TOTAL, %rax
+    andq $-16, %rax
+    subq $8, %rax
+    movq %r15, (%rax)
+    movq %rax, 24(%rsp)
+    /* Allocate a handle-table slot (object owns one table reference). */
+    movq %r13, %rdi
+    movq %r15, %rsi
+    call .Lhandle_insert
+    cmpq $-1, %rax
+    je .Lspawn_full
+    movq %rax, 16(%rsp)       /* handle */
     movl $CLONE_FLAGS, %edi
-    movq %rdx, %rsi
+    movq 24(%rsp), %rsi
     xorl %edx, %edx
-    leaq TCB_TID(%rcx), %r10  /* child_tid / clear-on-exit word */
-    movq %rcx, %r8            /* TLS pointer = tcb */
+    leaq TCB_TID(%r15), %r10  /* child_tid / clear-on-exit word */
+    movq %r15, %r8            /* TLS pointer = tcb */
     movl $SYS_CLONE, %eax
     syscall
     testq %rax, %rax
     js .Lspawn_clone_fail
     jz .Lspawn_child
-    movq 0(%rsp), %rcx
-    movq 16(%rsp), %rdx
-    movq %rcx, (%r13,%rdx,8)
-    movq %rdx, %rbx
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
-    movq %rbx, %rax
+    movq 16(%rsp), %rax
     jmp .Lspawn_return
-.Lspawn_no_slot:
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
+.Lspawn_full:
+    movq %r15, %rdi
+    leaq .Lfree_tcb_obj(%rip), %rsi
+    call .Lobj_release
     movq $-ERR_EAGAIN, %rax
-    jmp .Lspawn_return
-.Lspawn_tcb_fail:
-    movq %rax, 32(%rsp)
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
-    movq 32(%rsp), %rax
     jmp .Lspawn_return
 .Lspawn_stack_fail:
     movq %rax, 32(%rsp)
-    movq 0(%rsp), %rdi
+    movq %r15, %rdi
     movl $TCB_PAGE_BYTES, %esi
     call .Lmunmap
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
+    movq 32(%rsp), %rax
+    jmp .Lspawn_return
+.Lspawn_mprotect_fail:
+    movq %rax, 32(%rsp)
+    movq 8(%rsp), %rdi
+    movl $THREAD_STACK_TOTAL, %esi
+    call .Lmunmap
+    movq %r15, %rdi
+    movl $TCB_PAGE_BYTES, %esi
+    call .Lmunmap
     movq 32(%rsp), %rax
     jmp .Lspawn_return
 .Lspawn_clone_fail:
     movq %rax, 32(%rsp)
-    movq 8(%rsp), %rdi
-    movl $THREAD_STACK_BYTES, %esi
-    call .Lmunmap
-    movq 0(%rsp), %rdi
-    movl $TCB_PAGE_BYTES, %esi
-    call .Lmunmap
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
+    movq 16(%rsp), %rdi
+    movq %r13, %rsi
+    movq %r15, %rdx
+    call .Lhandle_unlink
+    testq %rax, %rax
+    jnz .Lspawn_clone_nofree
+    movq %r15, %rdi
+    leaq .Lfree_tcb_obj(%rip), %rsi
+    call .Lobj_release
+.Lspawn_clone_nofree:
     movq 32(%rsp), %rax
+    jmp .Lspawn_return
+.Lspawn_tcb_fail:
     jmp .Lspawn_return
 .Lspawn_return:
     addq $64, %rsp
@@ -2086,16 +2348,17 @@ lang_rt_task_spawn:
     pushq %r12
     pushq %r13
     pushq %r14
-    subq $8, %rsp
+    pushq %r15
+    subq $16, %rsp
     movq %rdi, %r12
     movq %rsi, %r13
     movl %edx, %r14d
-    call .Lhandle_get
+    call .Lhandle_acquire
     testq %rax, %rax
     jz .Lj_invalid
     movq %rax, %rbx
     call .Lensure_tls
-    movq %fs:0, %rcx
+    movq %fs:8, %rcx
     cmpq %rbx, %rcx
     je .Lj_deadlk
 .Lj_wait_state:
@@ -2127,19 +2390,18 @@ lang_rt_task_spawn:
 .Lj_exited:
     movl TCB_EXIT_CANCEL(%rbx), %eax
     movl %eax, (%rsp)
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_lock
-    cmpq %rbx, (%r13,%r12,8)
-    jne .Lj_raced
-    movq $0, (%r13,%r12,8)
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
-    movq TCB_STACK_BASE(%rbx), %rdi
-    movl $THREAD_STACK_BYTES, %esi
-    call .Lmunmap
+    movq %r12, %rdi
+    movq %r13, %rsi
+    movq %rbx, %rdx
+    call .Lhandle_unlink
+    testq %rax, %rax
+    jnz .Lj_raced
     movq %rbx, %rdi
-    movl $TCB_PAGE_BYTES, %esi
-    call .Lmunmap
+    leaq .Lfree_tcb_obj(%rip), %rsi
+    call .Lobj_release         /* drop table reference */
+    movq %rbx, %rdi
+    leaq .Lfree_tcb_obj(%rip), %rsi
+    call .Lobj_release         /* drop join reference; may unmap stack+tcb */
     testl %r14d, %r14d
     jz .Lj_ok
     cmpl $0, (%rsp)
@@ -2151,15 +2413,22 @@ lang_rt_task_spawn:
     movq $-ERR_ECANCELED, %rax
     jmp .Lj_done
 .Lj_raced:
-    leaq lang_rt_handle_lock(%rip), %rdi
-    call .Lspin_unlock
+    movq %rbx, %rdi
+    leaq .Lfree_tcb_obj(%rip), %rsi
+    call .Lobj_release         /* drop join reference only */
+    movq $-ERR_EINVAL, %rax
+    jmp .Lj_done
 .Lj_invalid:
     movq $-ERR_EINVAL, %rax
     jmp .Lj_done
 .Lj_deadlk:
+    movq %rbx, %rdi
+    leaq .Lfree_tcb_obj(%rip), %rsi
+    call .Lobj_release
     movq $-ERR_EDEADLK, %rax
 .Lj_done:
-    addq $8, %rsp
+    addq $16, %rsp
+    popq %r15
     popq %r14
     popq %r13
     popq %r12
@@ -2206,20 +2475,23 @@ lang_rt_task_yield:
 .globl lang_rt_task_cancel
 .type lang_rt_task_cancel, @function
 lang_rt_task_cancel:
-    subq $8, %rsp
+    pushq %rbx
     leaq lang_rt_task_handles(%rip), %rsi
-    call .Lhandle_get
+    call .Lhandle_acquire
     testq %rax, %rax
     jz .Ltk_invalid
-    movq %rax, %rdx
+    movq %rax, %rbx
     movl $1, %eax
-    xchgl %eax, TCB_CANCEL(%rdx)
+    xchgl %eax, TCB_CANCEL(%rbx)
+    movq %rbx, %rdi
+    leaq .Lfree_tcb_obj(%rip), %rsi
+    call .Lobj_release
     xorl %eax, %eax
-    addq $8, %rsp
+    popq %rbx
     ret
 .Ltk_invalid:
     movq $-ERR_EINVAL, %rax
-    addq $8, %rsp
+    popq %rbx
     ret
 .size lang_rt_task_cancel, .-lang_rt_task_cancel
 
@@ -2229,7 +2501,7 @@ lang_rt_task_cancel:
 lang_rt_task_cancelled:
     subq $8, %rsp
     call .Lensure_tls
-    movq %fs:0, %rax
+    movq %fs:8, %rax
     movl TCB_CANCEL(%rax), %eax
     addq $8, %rsp
     ret

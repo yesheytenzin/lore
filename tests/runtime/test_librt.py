@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Self-test for the shared ABI-versioned librt (task #13, ABI v2).
 
-Assembles src/runtime/librt_x64.S and tests/runtime/selftest_x64.S with GNU
-`as` and links them directly with GNU `ld` (no libc, no CRT, no C compiler),
-then runs the test program in many modes and checks stdout/stderr/exit status,
-traps, ABI version, the exported symbol table, atomics/futex, and concurrent
-thread/mutex/channel/task smoke tests.
+Assembles src/runtime/librt_x64.S plus tests/runtime/selftest_x64.S and
+tests/runtime/stress_x64.S with GNU `as` and links them directly with GNU
+`ld` (no libc, no CRT, no C compiler), then runs the test programs in many
+modes and checks stdout/stderr/exit status, traps, ABI version, the exported
+symbol table, atomics/futex, concurrent thread/mutex/channel/task behavior,
+handle-table race stress, and thread stack guard-page layout/unmapping.
 
 Usage:
     python3 tests/runtime/test_librt.py
@@ -26,6 +27,7 @@ HEADER = RUNTIME / "librt.h"
 ASM_SRC = RUNTIME / "librt_x64.S"
 LLVM_SRC = RUNTIME / "librt_llvm.ll"
 SELFTEST = ROOT / "tests" / "runtime" / "selftest_x64.S"
+STRESS = ROOT / "tests" / "runtime" / "stress_x64.S"
 
 ET_EXEC = 2
 EM_X86_64 = 62
@@ -109,23 +111,27 @@ def main():
         tmp = Path(tmp)
         rt_obj = tmp / "librt.o"
         test_obj = tmp / "selftest.o"
+        stress_obj = tmp / "stress.o"
         exe = tmp / "selftest"
+        stress_exe = tmp / "stress"
 
-        for src, obj in ((ASM_SRC, rt_obj), (SELFTEST, test_obj)):
+        for src, obj in ((ASM_SRC, rt_obj), (SELFTEST, test_obj),
+                         (STRESS, stress_obj)):
             res = subprocess.run(
                 [as_bin, "--64", "--fatal-warnings", "-o", str(obj), str(src)],
                 capture_output=True, text=True)
             if res.returncode != 0 or res.stderr.strip():
                 fail(f"assembling {src.name} failed:\n{res.stdout}{res.stderr}")
 
-        res = subprocess.run(
-            [ld_bin, "--build-id=none", "-z", "noexecstack",
-             "-o", str(exe), str(test_obj), str(rt_obj)],
-            capture_output=True, text=True)
-        if res.returncode != 0 or res.stderr.strip():
-            fail(f"linking selftest failed:\n{res.stdout}{res.stderr}")
-
-        check_static_elf(exe)
+        for obj, out_exe, label in ((test_obj, exe, "selftest"),
+                                    (stress_obj, stress_exe, "stress")):
+            res = subprocess.run(
+                [ld_bin, "--build-id=none", "-z", "noexecstack",
+                 "-o", str(out_exe), str(obj), str(rt_obj)],
+                capture_output=True, text=True)
+            if res.returncode != 0 or res.stderr.strip():
+                fail(f"linking {label} failed:\n{res.stdout}{res.stderr}")
+            check_static_elf(out_exe)
 
         nm_def = run_cmd([nm_bin, "-g", "--defined-only", str(rt_obj)])
         exported = set()
@@ -179,6 +185,7 @@ def main():
             ("M", 0, b"mutex-ok\n", b""),
             ("C", 0, b"chan-ok\n", b""),
             ("K", 0, b"tasks-ok\n", b""),
+            ("R", 0, b"race-ok\n", b""),
             ("t", 101, b"", b"lang: runtime error [R0001]: boom\n"),
             ("f", 101, b"",
              b"lang: runtime error [R0001]: index out of bounds\n"
@@ -199,7 +206,8 @@ def main():
         ]
 
         for mode, want_rc, want_out, want_err in cases:
-            res = subprocess.run([str(exe), mode], capture_output=True,
+            runner = stress_exe if mode == "R" else exe
+            res = subprocess.run([str(runner), mode], capture_output=True,
                                  timeout=30)
             if res.returncode != want_rc:
                 fail(f"mode {mode!r}: exit {res.returncode}, want {want_rc}\n"
@@ -211,7 +219,61 @@ def main():
                 fail(f"mode {mode!r}: stderr={res.stderr!r}, "
                      f"want {want_err!r}")
 
-        print(f"test_librt: OK — {len(cases)} cases, ABI v{hdr_version}, "
+        # Stack guard-page test mode G: inspect /proc/self/maps snapshots
+        # emitted before/after joining a worker thread.  The runtime must
+        # map a 4 KiB PROT_NONE guard page immediately below a >=512 KiB
+        # writable stack region while the thread lives, and unmap the full
+        # region (guard + stack + TCB) when join releases the last reference.
+        res = subprocess.run([str(stress_exe), "G"], capture_output=True,
+                             timeout=30)
+        if res.returncode != 0:
+            fail(f"mode 'G': exit {res.returncode}\n"
+                 f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+        if res.stderr:
+            fail(f"mode 'G': unexpected stderr={res.stderr!r}")
+        out = res.stdout
+        mb = b"maps-before\n"
+        ma = b"maps-after\n"
+        ok = b"guard-ok\n"
+        if not out.startswith(mb):
+            fail("mode 'G': missing maps-before marker")
+        i_after = out.find(ma, len(mb))
+        if i_after < 0:
+            fail("mode 'G': missing maps-after marker")
+        if not out.endswith(ok):
+            fail("mode 'G': missing guard-ok marker")
+        before_maps = out[len(mb):i_after]
+        after_maps = out[i_after + len(ma):len(out) - len(ok)]
+
+        def count_stack_guards(maps):
+            regions = []
+            for line in maps.decode("ascii", "replace").splitlines():
+                parts = line.split()
+                if len(parts) < 2 or "-" not in parts[0]:
+                    continue
+                try:
+                    lo, hi = (int(x, 16) for x in parts[0].split("-", 1))
+                except ValueError:
+                    continue
+                regions.append((lo, hi, parts[1]))
+            count = 0
+            for (a1, b1, p1), (a2, b2, p2) in zip(regions, regions[1:]):
+                if (p1 == "---p" and b1 - a1 == 4096 and a2 == b1 and
+                        p2 == "rw-p" and b2 - a2 >= 524288):
+                    count += 1
+            return count
+
+        guards_before = count_stack_guards(before_maps)
+        guards_after = count_stack_guards(after_maps)
+        if guards_before != 1:
+            fail(f"mode 'G': expected 1 guarded thread stack before join, "
+                 f"found {guards_before}\n{before_maps.decode('ascii', 'replace')}")
+        if guards_after != 0:
+            fail(f"mode 'G': thread stack/guard still mapped after join, "
+                 f"found {guards_after}\n{after_maps.decode('ascii', 'replace')}")
+        total_modes = len(cases) + 1
+
+        print(f"test_librt: OK — {total_modes} modes, ABI v{hdr_version}, "
               f"{len(exported)} exported symbols")
     return 0
 

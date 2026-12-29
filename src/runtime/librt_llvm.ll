@@ -8,9 +8,11 @@
 ;   LangStr { ptr, i64 } is passed/returned by value (rdi/rsi, rdx/rcx;
 ;   return rax/rdx).  bool maps to zero-extended i1 in the low byte.
 ;   Trap/fatal calls are noreturn.  ABI v2 provides real atomics, futex
-;   wait/wake, clone-backed OS threads, futex mutexes, bounded channels,
-;   and tasks.  Concurrency handles are i64 slot indices; negative results
-;   are negated Linux errno values.
+;   wait/wake, clone-backed OS threads (guarded stacks), futex mutexes,
+;   bounded channels, and tasks.  Concurrency handles are opaque non-negative
+;   i64 tokens (slot index + generation); negative results are negated Linux
+;   errno values.  Handle lookups/destroys are internally locked and
+;   reference-counted for concurrent safety.
 
 target triple = "x86_64-unknown-linux-gnu"
 

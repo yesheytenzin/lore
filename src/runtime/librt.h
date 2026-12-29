@@ -24,8 +24,16 @@
  *     wait/wake, clone(2)-backed OS threads, futex mutexes, bounded
  *     channels, and structured tasks with cooperative cancellation.  The
  *     allocator and frame/backtrace stack are thread-safe / thread-local.
- *     Handles are small non-negative slot indices; negative results are
- *     Linux errno values (e.g. -22 = -EINVAL).
+ *     Handles are non-negative opaque 64-bit tokens encoding a 256-entry
+ *     slot index plus a per-slot generation counter (so stale handles do
+ *     not alias reused slots); negative results are Linux errno values
+ *     (e.g. -22 = -EINVAL).
+ *   - Handle-table lookups take an internal table lock and acquire a
+ *     temporary reference on the object; destroy/join unlink the slot and
+ *     drop the table reference, and memory is freed only when the last
+ *     reference is released.  Concurrent lookup/destroy/join/cancel and
+ *     channel operations are therefore memory-safe; double join/destroy
+ *     returns -EINVAL (or -EBUSY for destroy of a live mutex).
  *
  * Do not change an existing signature or struct layout without bumping
  * LANG_RT_ABI_VERSION.
@@ -253,10 +261,15 @@ int64_t lang_rt_futex_wake(void *addr, int32_t count);
 /* ---------------------------------------------------------------------- */
 
 /* Returns a thread handle (>=0) or negative errno. entry(arg) runs on a
- * new OS thread with its own stack, TLS and frame stack. */
+ * new OS thread with its own guarded stack (4 KiB PROT_NONE guard page
+ * below 512 KiB usable), TLS and frame stack. */
 int64_t lang_rt_thread_spawn(void (*entry)(void *), void *arg);
-/* Waits for thread exit, frees its resources and releases the handle.
- * Returns 0, or -EINVAL/-EDEADLK on invalid/self join. */
+/* Waits for thread exit, unlinks the handle and releases its references;
+ * the full guard page + stack + TCB mappings are unmapped when the last
+ * concurrent reference drops (normally before this call returns).  Safe
+ * against concurrent duplicate joins: exactly one join succeeds and later
+ * /losing joins return -EINVAL.  Returns 0, or -EINVAL/-EDEADLK on
+ * invalid/stale/self join. */
 int64_t lang_rt_thread_join(int64_t handle);
 /* sched_yield(2); returns 0. */
 int64_t lang_rt_thread_yield(void);
@@ -267,7 +280,10 @@ int64_t lang_rt_thread_yield(void);
 
 /* create returns a mutex handle >=0 or negative errno.
  * lock/trylock/unlock/destroy return 0 or negative errno
- * (trylock returns -EBUSY if already locked; destroy requires unlocked). */
+ * (trylock returns -EBUSY if already locked; destroy requires unlocked).
+ * Destroy atomically claims the mutex as destroyed before unlinking it:
+ * concurrent destroy loses with -EINVAL, concurrent lock/trylock/unlock
+ * either complete before destruction or return -EINVAL. */
 int64_t lang_rt_mutex_create(void);
 int64_t lang_rt_mutex_lock(int64_t mutex);
 int64_t lang_rt_mutex_trylock(int64_t mutex);
@@ -288,7 +304,11 @@ int64_t lang_rt_chan_recv(int64_t chan, void *out, uint64_t size);
 /* close wakes all waiters; idempotent. send on closed = -EPIPE;
  * recv on closed+empty = -ENODATA; buffered messages remain drainable. */
 int64_t lang_rt_chan_close(int64_t chan);
-/* destroy frees a closed channel (freeing any undrained messages). */
+/* destroy requires a closed channel, drains undrained messages and
+ * unlinks the handle.  Concurrent send/recv/close/destroy calls already
+ * holding a reference remain safe; storage is freed after the last
+ * operation releases its reference.  Losing duplicate destroys return
+ * -EINVAL. */
 int64_t lang_rt_chan_destroy(int64_t chan);
 
 /* ---------------------------------------------------------------------- */
@@ -298,9 +318,12 @@ int64_t lang_rt_chan_destroy(int64_t chan);
 /* Returns a task handle (>=0) or negative errno. */
 int64_t lang_rt_task_spawn(void (*entry)(void *), void *arg);
 /* join returns 0, or -ECANCELED if cancellation was requested and observed
- * when the task's entry returned, or -EINVAL on invalid handle. */
+ * when the task's entry returned, or -EINVAL on invalid/stale handle.
+ * Double join is safe (one winner, others -EINVAL); cancel racing join is
+ * reference-safe (cancel returns 0 before unlink, -EINVAL after). */
 int64_t lang_rt_task_join(int64_t handle);
-/* Requests cooperative cancellation of the task; returns 0. */
+/* Requests cooperative cancellation of the task; returns 0, or -EINVAL for
+ * an invalid/stale handle. */
 int64_t lang_rt_task_cancel(int64_t handle);
 /* sched_yield(2); returns 0. */
 int64_t lang_rt_task_yield(void);
