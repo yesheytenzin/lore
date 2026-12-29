@@ -97,6 +97,8 @@ typedef struct LangVm {
   int aborted;
   int result; /* 0 ok, 1 error, 101 trap */
   int pending_flow; /* Flow returned from a block expression */
+  int error_exit;   /* early return is via Err/None (runs errdefer) */
+  unsigned drop_depth; /* recursive drop-body guard */
   const char *flow_label; /* target label for pending break/continue */
   Value ret_val;
   void **allocs;
@@ -1038,6 +1040,121 @@ static const LangType *static_target_type(LangVm *vm, const LangExpr *e) {
   return NULL;
 }
 
+/* Resolve a static return/local type to a canonical Option/Result enum item
+ * and shape. Returns 1 on success. */
+static int vm_try_type_info(LangVm *vm, const LangType *raw_t,
+                            LangTryShape *shape, const LangItem **item) {
+  if (shape != NULL) {
+    shape->kind = LANG_TRY_ENUM_NONE;
+    shape->ok_variant = -1;
+    shape->err_variant = -1;
+  }
+  if (item != NULL) {
+    *item = NULL;
+  }
+  const LangType *t = resolve_type(vm, raw_t);
+  if (t == NULL || t->kind != LANG_TYPE_NAMED || t->path.count == 0) {
+    return 0;
+  }
+  const LangItem *it = lang_module_find_enum(vm->mod, &t->path);
+  if (it == NULL) {
+    it = find_item_any(vm, path_last(&t->path));
+  }
+  LangTryShape sh;
+  if (lang_enum_try_shape(it, &sh) == LANG_TRY_ENUM_NONE) {
+    return 0;
+  }
+  if (shape != NULL) {
+    *shape = sh;
+  }
+  if (item != NULL) {
+    *item = it;
+  }
+  return 1;
+}
+
+static int vm_types_equal(LangVm *vm, const LangType *raw_a,
+                          const LangType *raw_b) {
+  const LangType *a = resolve_type(vm, raw_a);
+  const LangType *b = resolve_type(vm, raw_b);
+  if (a == NULL || b == NULL) {
+    return a == b;
+  }
+  if (a->is_view != b->is_view || a->view_mut != b->view_mut ||
+      a->kind != b->kind) {
+    return 0;
+  }
+  if (a->kind == LANG_TYPE_NAMED) {
+    const char *pa = path_last(&a->path);
+    const char *pb = path_last(&b->path);
+    return pa != NULL && pb != NULL && strcmp(pa, pb) == 0 &&
+           a->n_generic_args == b->n_generic_args;
+  }
+  if (a->kind == LANG_TYPE_ARRAY) {
+    return a->array_len == b->array_len &&
+           vm_types_equal(vm, a->elem, b->elem);
+  }
+  if (a->kind == LANG_TYPE_FN) {
+    if (a->n_param_types != b->n_param_types) {
+      return 0;
+    }
+    for (size_t i = 0; i < a->n_param_types; i++) {
+      if (!vm_types_equal(vm, a->param_types[i], b->param_types[i])) {
+        return 0;
+      }
+    }
+    return vm_types_equal(vm, a->return_type, b->return_type);
+  }
+  return 1;
+}
+
+static const LangItem *vm_find_from_method(LangVm *vm, const LangType *src,
+                                           const LangType *dst) {
+  if (vm == NULL || vm->mod == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < vm->mod->n_items; i++) {
+    const LangItem *it = vm->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, "From") != 0) {
+      continue;
+    }
+    if (!vm_types_equal(vm, it->as.methods.for_type, dst)) {
+      continue;
+    }
+    for (size_t j = 0; j < it->as.methods.n_methods; j++) {
+      const LangItem *m = it->as.methods.methods[j];
+      if (m == NULL || m->kind != LANG_ITEM_FN || m->name == NULL ||
+          strcmp(m->name, "from") != 0 || m->as.fn.n_params != 1 ||
+          m->as.fn.body == NULL) {
+        continue;
+      }
+      if (vm_types_equal(vm, m->as.fn.params[0].type, src) &&
+          vm_types_equal(vm, m->as.fn.return_type, dst)) {
+        return m;
+      }
+    }
+  }
+  return NULL;
+}
+
+static const LangItem *vm_find_drop_for_type(LangVm *vm,
+                                             const LangType *raw_t) {
+  if (vm == NULL || vm->mod == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < vm->mod->n_items; i++) {
+    const LangItem *it = vm->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_DROP) {
+      continue;
+    }
+    if (vm_types_equal(vm, it->as.drop_decl.type, raw_t)) {
+      return it;
+    }
+  }
+  return NULL;
+}
+
 /* ------------------------------------------------------------------ */
 /* Integer arithmetic                                                  */
 /* ------------------------------------------------------------------ */
@@ -1405,10 +1522,12 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
   const LangItem *saved_cur = vm->cur_fn;
   Value saved_ret = vm->ret_val;
   const char *saved_flow_label = vm->flow_label;
+  int saved_error_exit = vm->error_exit;
   vm->env = NULL;
   vm->fn_name = fn->name != NULL ? fn->name : "?";
   vm->cur_fn = fn;
   vm->flow_label = NULL;
+  vm->error_exit = 0;
 
   for (size_t i = 0; i < nargs; i++) {
     Value copy;
@@ -1456,6 +1575,7 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
   vm->depth--;
   vm->ret_val = saved_ret;
   vm->flow_label = saved_flow_label;
+  vm->error_exit = saved_error_exit;
   if (value_copy(vm, &result, out) != 0) {
     return -1;
   }
@@ -1467,6 +1587,7 @@ fail:
   vm->fn_name = saved_fn;
   vm->cur_fn = saved_cur;
   vm->depth--;
+  vm->error_exit = saved_error_exit;
   return -1;
 }
 
@@ -2727,6 +2848,115 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
       *out = unit_value();
       return EVAL_OK;
     }
+    case LANG_EXPR_TRY: {
+      Value v;
+      int rc = eval_expr(vm, e->as.try_expr.operand, NULL, &v);
+      if (rc != EVAL_OK) {
+        return rc;
+      }
+      LangTryShape sh;
+      if (v.kind != VK_ENUM ||
+          lang_enum_try_shape(v.as.en.decl, &sh) == LANG_TRY_ENUM_NONE) {
+        vm_error(vm, "E0200", e->span,
+                 "operator '?' requires a Result or Option value");
+        return EVAL_ABORT;
+      }
+      if (v.as.en.tag == sh.ok_variant) {
+        if (v.as.en.npayload < 1) {
+          vm_error(vm, "E0001", e->span, "malformed success enum payload");
+          return EVAL_ABORT;
+        }
+        if (value_copy(vm, &v.as.en.payload[0], out) != 0) {
+          return EVAL_ABORT;
+        }
+        return EVAL_OK;
+      }
+      if (vm->cur_fn == NULL ||
+          vm->cur_fn->as.fn.return_type == NULL) {
+        vm_error(vm, "E0200", e->span,
+                 "cannot use '?' outside a returning function");
+        return EVAL_ABORT;
+      }
+      LangTryShape rsh;
+      const LangItem *ritem = NULL;
+      if (!vm_try_type_info(vm, vm->cur_fn->as.fn.return_type, &rsh,
+                            &ritem) ||
+          rsh.kind != sh.kind) {
+        vm_error(vm, "E0200", e->span,
+                 "cannot use '?' in a function without a compatible return "
+                 "type");
+        return EVAL_ABORT;
+      }
+      Value ret;
+      memset(&ret, 0, sizeof(ret));
+      ret.kind = VK_ENUM;
+      ret.as.en.decl = ritem;
+      ret.as.en.tag = rsh.err_variant;
+      if (sh.kind == LANG_TRY_ENUM_RESULT) {
+        if (v.as.en.npayload < 1) {
+          vm_error(vm, "E0001", e->span, "malformed error enum payload");
+          return EVAL_ABORT;
+        }
+        const LangType *src_err =
+            v.as.en.decl->as.enum_decl.variants[(size_t)sh.err_variant]
+                .payload[0];
+        const LangType *dst_err =
+            ritem->as.enum_decl.variants[(size_t)rsh.err_variant].payload[0];
+        Value converted;
+        memset(&converted, 0, sizeof(converted));
+        const Value *src_val = &v.as.en.payload[0];
+        if (!vm_types_equal(vm, src_err, dst_err)) {
+          const LangItem *conv = vm_find_from_method(vm, src_err, dst_err);
+          if (conv == NULL) {
+            vm_error(vm, "E0200", e->span,
+                     "no From conversion between these error types");
+            return EVAL_ABORT;
+          }
+          if (invoke_function(vm, conv, e, src_val, 1, &converted) != 0) {
+            return EVAL_ABORT;
+          }
+          src_val = &converted;
+        }
+        Value *payload = (Value *)vm_alloc(vm, sizeof(Value));
+        if (payload == NULL) {
+          return EVAL_ABORT;
+        }
+        if (value_copy(vm, src_val, &payload[0]) != 0) {
+          return EVAL_ABORT;
+        }
+        ret.as.en.payload = payload;
+        ret.as.en.npayload = 1;
+      }
+      vm->ret_val = ret;
+      vm->error_exit = 1;
+      vm->pending_flow = FLOW_RETURN;
+      return EVAL_FLOW;
+    }
+    case LANG_EXPR_COALESCE: {
+      Value v;
+      int rc = eval_expr(vm, e->as.coalesce.lhs, NULL, &v);
+      if (rc != EVAL_OK) {
+        return rc;
+      }
+      LangTryShape sh;
+      if (v.kind != VK_ENUM ||
+          lang_enum_try_shape(v.as.en.decl, &sh) == LANG_TRY_ENUM_NONE) {
+        vm_error(vm, "E0200", e->span,
+                 "operator ?? requires a Result or Option value");
+        return EVAL_ABORT;
+      }
+      if (v.as.en.tag == sh.ok_variant) {
+        if (v.as.en.npayload < 1) {
+          vm_error(vm, "E0001", e->span, "malformed success enum payload");
+          return EVAL_ABORT;
+        }
+        if (value_copy(vm, &v.as.en.payload[0], out) != 0) {
+          return EVAL_ABORT;
+        }
+        return EVAL_OK;
+      }
+      return eval_expr(vm, e->as.coalesce.rhs, e->type, out);
+    }
   }
   vm_error(vm, "E0001", e->span, "unsupported expression kind");
   return EVAL_ABORT;
@@ -2809,6 +3039,40 @@ typedef struct DeferEntry {
   const LangStmt *st;
 } DeferEntry;
 
+static int vm_run_drop_body(LangVm *vm, const LangItem *drop,
+                            const Binding *b) {
+  if (drop == NULL || drop->kind != LANG_ITEM_DROP ||
+      drop->as.drop_decl.body == NULL || b == NULL) {
+    return 0;
+  }
+  if (vm->drop_depth >= 64u) {
+    vm_error(vm, "E0001", drop->span,
+             "drop recursion limit exceeded");
+    return -1;
+  }
+  Value selfcopy;
+  if (value_copy(vm, &b->val, &selfcopy) != 0) {
+    return -1;
+  }
+  Binding *marker = vm->env;
+  if (env_push(vm, "self", selfcopy, b->decl_type) != 0) {
+    return -1;
+  }
+  vm->drop_depth++;
+  Flow df = exec_block(vm, drop->as.drop_decl.body);
+  vm->drop_depth--;
+  env_pop(vm, marker);
+  if (df == FLOW_ABORT || vm->aborted) {
+    return -1;
+  }
+  if (df != FLOW_NORMAL) {
+    vm_error(vm, "E0001", drop->span,
+             "control flow inside a drop body is not allowed");
+    return -1;
+  }
+  return 0;
+}
+
 static Flow exec_block(LangVm *vm, const LangBlock *blk) {
   if (vm->aborted) {
     return FLOW_ABORT;
@@ -2817,6 +3081,9 @@ static Flow exec_block(LangVm *vm, const LangBlock *blk) {
   DeferEntry *defers = NULL;
   size_t n_defers = 0;
   size_t cap_defers = 0;
+  Binding **locals = NULL;
+  size_t n_locals = 0;
+  size_t cap_locals = 0;
   Flow flow = FLOW_NORMAL;
   for (size_t i = 0; blk != NULL && i < blk->count; i++) {
     if (vm_step(vm, blk->stmts[i]->span) != 0) {
@@ -2846,15 +3113,38 @@ static Flow exec_block(LangVm *vm, const LangBlock *blk) {
       n_defers++;
       continue;
     }
+    Binding *before = vm->env;
     flow = exec_stmt(vm, st);
+    if (st->kind == LANG_STMT_LOCAL && flow == FLOW_NORMAL &&
+        vm->env != before) {
+      if (n_locals == cap_locals) {
+        size_t nc = cap_locals == 0 ? 8u : cap_locals * 2u;
+        if (nc > SIZE_MAX / sizeof(Binding *)) {
+          vm_oom(vm);
+          flow = FLOW_ABORT;
+          break;
+        }
+        Binding **grown =
+            (Binding **)realloc(locals, nc * sizeof(Binding *));
+        if (grown == NULL) {
+          vm_oom(vm);
+          flow = FLOW_ABORT;
+          break;
+        }
+        locals = grown;
+        cap_locals = nc;
+      }
+      locals[n_locals++] = vm->env;
+    }
     if (flow != FLOW_NORMAL) {
       break;
     }
   }
   if (flow != FLOW_ABORT && !vm->aborted) {
+    int err_path = (flow == FLOW_RETURN && vm->error_exit);
     for (size_t i = n_defers; i > 0; i--) {
       const LangStmt *dst = defers[i - 1u].st;
-      if (dst->as.defer_stmt.is_errdefer) {
+      if (dst->as.defer_stmt.is_errdefer && !err_path) {
         continue;
       }
       Flow dflow = exec_block(vm, dst->as.defer_stmt.body);
@@ -2869,7 +3159,18 @@ static Flow exec_block(LangVm *vm, const LangBlock *blk) {
         break;
       }
     }
+    if (flow != FLOW_ABORT && !vm->aborted) {
+      for (size_t i = n_locals; i > 0; i--) {
+        Binding *b = locals[i - 1u];
+        const LangItem *drop = vm_find_drop_for_type(vm, b->decl_type);
+        if (drop != NULL && vm_run_drop_body(vm, drop, b) != 0) {
+          flow = FLOW_ABORT;
+          break;
+        }
+      }
+    }
   }
+  free(locals);
   free(defers);
   env_pop(vm, marker);
   return flow;
@@ -3169,6 +3470,7 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
       if (vm->cur_fn != NULL) {
         ret_t = vm->cur_fn->as.fn.return_type;
       }
+      vm->error_exit = 0;
       if (st->as.return_stmt.value != NULL) {
         Value v;
         int rc = eval_expr(vm, st->as.return_stmt.value, ret_t, &v);
@@ -3183,6 +3485,14 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
                         st->as.return_stmt.value->span) != 0) {
             return FLOW_ABORT;
           }
+          LangTryShape rsh;
+          const LangItem *ritem = NULL;
+          if (v.kind == VK_ENUM &&
+              vm_try_type_info(vm, ret_t, &rsh, &ritem) &&
+              v.as.en.decl == ritem &&
+              v.as.en.tag == rsh.err_variant) {
+            vm->error_exit = 1;
+          }
         }
         vm->ret_val = v;
       } else {
@@ -3191,9 +3501,11 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
       return FLOW_RETURN;
     }
     case LANG_STMT_BREAK:
+      vm->error_exit = 0;
       vm->flow_label = st->as.break_continue.label;
       return FLOW_BREAK;
     case LANG_STMT_CONTINUE:
+      vm->error_exit = 0;
       vm->flow_label = st->as.break_continue.label;
       return FLOW_CONTINUE;
     case LANG_STMT_UNCHECKED:

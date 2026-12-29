@@ -323,6 +323,8 @@ def main() -> int:
              None, None, None),
             ("defer_labeled", ROOT / "tests/conformance/defer_labeled.lore",
              "f21:41\n31:7\nd:0\n415\n", 0, None),
+            ("try_coalesce", ROOT / "tests/conformance/try_coalesce_errdefer.lore",
+             "-g7:!-g7:12\nd:de:12\n5:s9:3:s6\n", 0, None),
             ("trap_bounds", ROOT / "tests/conformance/trap_bounds.lore",
              "", 101, "[R0001]"),
             ("trap_div0", ROOT / "tests/conformance/trap_divide_by_zero.lore",

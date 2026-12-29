@@ -1,0 +1,10 @@
+// test: `?` is rejected inside a defer block
+// expect-error: E0200
+enum R { Ok(i32), Err(i32) }
+fn main() -> R {
+  defer {
+    R r = R::Ok(1);
+    i32 x = r?;
+  }
+  return R::Ok(0);
+}

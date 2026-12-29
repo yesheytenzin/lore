@@ -437,12 +437,70 @@ static void test_optimizer_passes(void) {
   lang_ir_module_free(zero);
 }
 
+static void test_try_coalesce_drop_lower(void) {
+  const char *src =
+      "enum A { Bad }\n"
+      "enum B { Wrap(A) }\n"
+      "enum R1 { Ok(i32), Err(A) }\n"
+      "enum R2 { Ok(i32), Err(B) }\n"
+      "enum O { None, Some(i32) }\n"
+      "struct S { x: i32 }\n"
+      "drop S { print_i32(self.x); }\n"
+      "impl From for B { fn from(e: A) -> B { return B::Wrap(e); } }\n"
+      "fn prop(r: R1) -> R2 {\n"
+      "  defer { print_i32(1); }\n"
+      "  errdefer { print_i32(2); }\n"
+      "  S s = S(3);\n"
+      "  i32 v = r?;\n"
+      "  return R2::Ok(v);\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  R2 a = prop(R1::Ok(1));\n"
+      "  match a {\n"
+      "    R2::Ok => { return O::None ?? 2; },\n"
+      "    R2::Err => { return 0; },\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  int rc = parse_check_lower(src, &irm, &issues);
+  check(rc == 0, "try/coalesce/drop fixture lowers");
+  check(irm != NULL, "try/coalesce/drop module exists");
+  if (irm != NULL) {
+    int payload_ops = 0;
+    int call_ops = 0;
+    for (size_t f = 0; f < irm->n_funcs; f++) {
+      for (size_t i = 0; i < irm->funcs[f].n_instrs; i++) {
+        if (irm->funcs[f].instrs[i].op == LIR_ENUM_PAYLOAD) {
+          payload_ops++;
+        }
+        if (irm->funcs[f].instrs[i].op == LIR_CALL) {
+          call_ops++;
+        }
+      }
+    }
+    check(payload_ops >= 2, "try/coalesce lowering extracts enum payloads");
+    check(call_ops >= 1, "From conversion is lowered as a call");
+    check(irm->n_funcs >= 3, "From impl method lowered as hidden function");
+    lang_ir_issues_init(&issues);
+    int vrc = lang_ir_verify_module(irm, &issues);
+    check(vrc == 0, "try/coalesce/drop IR verifies");
+    check(issues.count == 0, "try/coalesce/drop IR has no verifier issues");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+  lang_ir_issues_free(&issues);
+}
+
 int main(void) {
   test_lower_and_verify();
   test_verifier_rejects_corruption();
   test_deterministic_dumps();
   test_struct_enum_strings_lower();
   test_compound_assignment_lowers();
+  test_try_coalesce_drop_lower();
   test_optimizer_passes();
   printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

@@ -41,6 +41,7 @@ typedef struct Sema {
   const char *loop_labels[LANG_MAX_NESTING_DEPTH];
   unsigned n_loop_labels;
   unsigned defer_depth;
+  unsigned drop_depth;
   LangItem *cur_fn;
   LangType *cur_return;
   const char *cur_path;
@@ -609,6 +610,106 @@ static LangType *sema_subst_type(Sema *s, LangType *t, LangItem *fn,
     return c;
   }
   return t;
+}
+
+/* Resolve Result/Option enum shape info for a checked type. Returns 1 when
+ * `t` names a concrete enum with canonical Ok/Err or Some/None variants and
+ * writes the substituted payload types. */
+static int sema_try_type_info(Sema *s, const LangType *t, LangTryShape *shape,
+                              const LangItem **item_out, LangType **ok_out,
+                              LangType **err_out) {
+  if (shape != NULL) {
+    shape->kind = LANG_TRY_ENUM_NONE;
+    shape->ok_variant = -1;
+    shape->err_variant = -1;
+  }
+  if (ok_out != NULL) {
+    *ok_out = NULL;
+  }
+  if (err_out != NULL) {
+    *err_out = NULL;
+  }
+  if (item_out != NULL) {
+    *item_out = NULL;
+  }
+  if (s == NULL || t == NULL || t->kind != LANG_TYPE_NAMED ||
+      t->path.count == 0 || t->path.parts == NULL) {
+    return 0;
+  }
+  const char *name = t->path.parts[t->path.count - 1u];
+  if (name == NULL) {
+    return 0;
+  }
+  SemaSymbol *sym = find_type_symbol(s, name);
+  if (sym == NULL || sym->kind != SYM_ENUM || sym->item == NULL) {
+    return 0;
+  }
+  LangItem *item = sym->item;
+  LangTryShape sh;
+  if (lang_enum_try_shape(item, &sh) == LANG_TRY_ENUM_NONE) {
+    return 0;
+  }
+  LangType *ok = item->as.enum_decl.variants[(size_t)sh.ok_variant].payload[0];
+  LangType *ot = sema_subst_type(s, ok, item, t->generic_args,
+                                 t->n_generic_args, 0);
+  if (ot == NULL) {
+    return 0;
+  }
+  LangType *errt = NULL;
+  if (sh.kind == LANG_TRY_ENUM_RESULT) {
+    LangType *ep =
+        item->as.enum_decl.variants[(size_t)sh.err_variant].payload[0];
+    errt = sema_subst_type(s, ep, item, t->generic_args,
+                           t->n_generic_args, 0);
+    if (errt == NULL) {
+      return 0;
+    }
+  }
+  if (shape != NULL) {
+    *shape = sh;
+  }
+  if (item_out != NULL) {
+    *item_out = item;
+  }
+  if (ok_out != NULL) {
+    *ok_out = ot;
+  }
+  if (err_out != NULL) {
+    *err_out = errt;
+  }
+  return 1;
+}
+
+/* Find a declared `impl From for Dst { fn from(x: Src) -> Dst { ... } }`.
+ * Returns the method item when present with matching parameter/return types. */
+static const LangItem *sema_find_from_method(Sema *s, const LangType *src,
+                                             const LangType *dst) {
+  if (s == NULL || s->mod == NULL || src == NULL || dst == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < s->mod->n_items; i++) {
+    LangItem *it = s->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, "From") != 0) {
+      continue;
+    }
+    if (!sema_type_equal(it->as.methods.for_type, dst)) {
+      continue;
+    }
+    for (size_t j = 0; j < it->as.methods.n_methods; j++) {
+      LangItem *m = it->as.methods.methods[j];
+      if (m == NULL || m->kind != LANG_ITEM_FN || m->name == NULL ||
+          strcmp(m->name, "from") != 0 || m->as.fn.n_params != 1 ||
+          m->as.fn.body == NULL) {
+        continue;
+      }
+      if (sema_type_equal(m->as.fn.params[0].type, src) &&
+          sema_type_equal(m->as.fn.return_type, dst)) {
+        return m;
+      }
+    }
+  }
+  return NULL;
 }
 
 typedef struct FnSig {
@@ -1436,6 +1537,105 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       result = tt;
       break;
     }
+    case LANG_EXPR_TRY: {
+      if (s->defer_depth > 0 || s->drop_depth > 0) {
+        sema_error(s, e->span, "E0200",
+                   "cannot use '?' inside a defer or drop body");
+        return NULL;
+      }
+      LangType *ot = check_expr(s, e->as.try_expr.operand, NULL);
+      if (ot == NULL) {
+        return NULL;
+      }
+      LangTryShape oshape;
+      LangType *ook = NULL;
+      LangType *oerr = NULL;
+      if (!sema_try_type_info(s, ot, &oshape, NULL, &ook, &oerr)) {
+        char ob[128];
+        lang_type_format(ot, ob, sizeof(ob));
+        sema_error(s, e->span, "E0200",
+                   "operator '?' requires a Result or Option enum, found '%s'",
+                   ob);
+        return NULL;
+      }
+      LangType *ret = s->cur_fn != NULL ? s->cur_return : NULL;
+      if (ret == NULL || ret->kind == LANG_TYPE_VOID) {
+        sema_error(s, e->span, "E0200",
+                   "cannot use '?' in a function without a compatible return "
+                   "type");
+        return NULL;
+      }
+      LangTryShape rshape;
+      LangType *rok = NULL;
+      LangType *rerr = NULL;
+      if (!sema_try_type_info(s, ret, &rshape, NULL, &rok, &rerr)) {
+        char rb[128];
+        lang_type_format(ret, rb, sizeof(rb));
+        sema_error(s, e->span, "E0200",
+                   "cannot use '?' in a function returning '%s'", rb);
+        return NULL;
+      }
+      if (oshape.kind != rshape.kind) {
+        char sb[128];
+        char rb[128];
+        lang_type_format(ot, sb, sizeof(sb));
+        lang_type_format(ret, rb, sizeof(rb));
+        sema_error(s, e->span, "E0200",
+                   "cannot propagate '%s' in a function returning '%s'", sb,
+                   rb);
+        return NULL;
+      }
+      if (!sema_type_equal(rok, ook)) {
+        char eb[128];
+        char ab[128];
+        lang_type_format(rok, eb, sizeof(eb));
+        lang_type_format(ook, ab, sizeof(ab));
+        sema_error(s, e->span, "E0200",
+                   "error propagation payload type mismatch: expected '%s', "
+                   "found '%s'",
+                   eb, ab);
+        return NULL;
+      }
+      if (oshape.kind == LANG_TRY_ENUM_RESULT &&
+          !sema_type_equal(oerr, rerr) &&
+          sema_find_from_method(s, oerr, rerr) == NULL) {
+        char eb[128];
+        char ab[128];
+        lang_type_format(oerr, ab, sizeof(ab));
+        lang_type_format(rerr, eb, sizeof(eb));
+        sema_error(s, e->span, "E0200",
+                   "no From conversion from '%s' to '%s'", ab, eb);
+        return NULL;
+      }
+      result = ook;
+      break;
+    }
+    case LANG_EXPR_COALESCE: {
+      LangType *lt = check_expr(s, e->as.coalesce.lhs, NULL);
+      if (lt == NULL) {
+        return NULL;
+      }
+      LangTryShape lshape;
+      LangType *lok = NULL;
+      if (!sema_try_type_info(s, lt, &lshape, NULL, &lok, NULL)) {
+        char lb[128];
+        lang_type_format(lt, lb, sizeof(lb));
+        sema_error(s, e->span, "E0200",
+                   "operator ?? requires a Result or Option enum, found '%s'",
+                   lb);
+        return NULL;
+      }
+      LangType *rt = check_expr(s, e->as.coalesce.rhs, lok);
+      if (rt == NULL) {
+        return NULL;
+      }
+      if (!sema_check_expected(s, lok, rt, e->as.coalesce.rhs->span,
+                               "default value type mismatch")) {
+        return NULL;
+      }
+      result = lok;
+      break;
+    }
   }
   if (result == NULL) {
     return NULL;
@@ -1671,9 +1871,9 @@ static int check_stmt(Sema *s, LangStmt *st) {
       return ok;
     }
     case LANG_STMT_RETURN: {
-      if (s->defer_depth > 0) {
+      if (s->defer_depth > 0 || s->drop_depth > 0) {
         sema_error(s, st->span, "E0001",
-                   "control flow inside a defer block is not allowed");
+                   "control flow inside a defer/drop block is not allowed");
         return 0;
       }
       LangExpr *val = st->as.return_stmt.value;
@@ -1711,9 +1911,9 @@ static int check_stmt(Sema *s, LangStmt *st) {
     }
     case LANG_STMT_BREAK:
     case LANG_STMT_CONTINUE: {
-      if (s->defer_depth > 0) {
+      if (s->defer_depth > 0 || s->drop_depth > 0) {
         sema_error(s, st->span, "E0001",
-                   "control flow inside a defer block is not allowed");
+                   "control flow inside a defer/drop block is not allowed");
         return 0;
       }
       if (s->loop_depth == 0) {
@@ -2098,6 +2298,60 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
         }
         break;
       }
+      case LANG_ITEM_IMPL: {
+        LangType *ft =
+            sema_resolve_type(&s, it->as.methods.for_type);
+        if (ft == NULL) {
+          break;
+        }
+        it->as.methods.for_type = ft;
+        for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+          LangItem *mi = it->as.methods.methods[m];
+          if (mi != NULL && mi->kind == LANG_ITEM_FN &&
+              mi->as.fn.body != NULL) {
+            (void)resolve_fn_signature(&s, mi);
+          }
+        }
+        break;
+      }
+      case LANG_ITEM_DROP: {
+        LangType *dt = sema_resolve_type(&s, it->as.drop_decl.type);
+        if (dt == NULL) {
+          break;
+        }
+        it->as.drop_decl.type = dt;
+        if (dt->kind != LANG_TYPE_NAMED) {
+          char db[128];
+          lang_type_format(dt, db, sizeof(db));
+          sema_error(&s, it->span, "E0200",
+                     "drop target '%s' must be a struct or enum type", db);
+          break;
+        }
+        const char *tname = dt->path.count > 0 ? dt->path.parts[dt->path.count - 1u] : NULL;
+        SemaSymbol *tsym = tname != NULL ? find_type_symbol(&s, tname) : NULL;
+        if (tsym == NULL ||
+            (tsym->kind != SYM_STRUCT && tsym->kind != SYM_ENUM)) {
+          sema_error(&s, it->span, "E0200",
+                     "drop target must be a struct or enum type");
+          break;
+        }
+        if (tsym->item != NULL && tsym->item->is_copy) {
+          sema_error(&s, it->span, "E0200",
+                     "cannot declare drop for copy type '%s'", tname);
+          break;
+        }
+        for (size_t j = 0; j < i; j++) {
+          LangItem *prev = s.mod->items[j];
+          if (prev != NULL && prev->kind == LANG_ITEM_DROP &&
+              prev->as.drop_decl.type != NULL &&
+              sema_type_equal(prev->as.drop_decl.type, dt)) {
+            sema_error(&s, it->span, "E0100",
+                       "duplicate drop declaration for '%s'", tname);
+            break;
+          }
+        }
+        break;
+      }
       case LANG_ITEM_CONST:
       case LANG_ITEM_GLOBAL: {
         LangType *ty = sema_resolve_type(&s, it->as.const_decl.type);
@@ -2137,6 +2391,36 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
           (void)sema_check_expected(&s, ty, vt,
                                     it->as.const_decl.init->span,
                                     "initializer type mismatch");
+        }
+        break;
+      }
+      case LANG_ITEM_DROP: {
+        LangType *dt = it->as.drop_decl.type;
+        if (dt != NULL && it->as.drop_decl.body != NULL) {
+          s.cur_fn = NULL;
+          s.cur_return = sema_prim(&s, LANG_TYPE_VOID);
+          s.loop_depth = 0;
+          s.n_loop_labels = 0;
+          s.defer_depth = 0;
+          s.drop_depth++;
+          sema_enter_scope(&s);
+          (void)sema_push_symbol(&s, "self", SYM_VAR, it->span, NULL, dt);
+          (void)check_block(&s, it->as.drop_decl.body, 0);
+          sema_leave_scope(&s);
+          s.drop_depth--;
+          s.cur_fn = NULL;
+          s.cur_return = NULL;
+        }
+        break;
+      }
+      case LANG_ITEM_IMPL: {
+        for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+          LangItem *mi = it->as.methods.methods[m];
+          if (mi != NULL && mi->kind == LANG_ITEM_FN &&
+              mi->as.fn.body != NULL) {
+            (void)check_fn_body(&s, mi, mi->as.fn.params, mi->as.fn.n_params,
+                                mi->as.fn.body, mi->as.fn.return_type);
+          }
         }
         break;
       }

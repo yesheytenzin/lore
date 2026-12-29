@@ -193,12 +193,18 @@ and traps are defined in `04-expressions.md`.
   unwinding; cleanup on trap is NOT guaranteed and code MUST NOT rely on it.
   This is documented as abort-on-trap (`§08.3`).
 - Implementation status: the VM, IR verifier/lowering, and all native
-  backends implement `defer` cleanup on normal fallthrough, `return`, `break`,
-  and `continue` (including nested and labeled-loop exits) by lowering cleanup
-  into existing IR jumps/labels. Error propagation (`?`) is not yet available,
-  so `errdefer` blocks are skipped on normal exits consistently across the VM
-  and native backends; full error-path `errdefer` and automatic `drop`
-  execution remain tracked by checklist item 31.
+  backends (direct x86-64, ARM64, fast dev, LLVM) implement `defer` cleanup on
+  normal fallthrough, `return`, `break`, and `continue` (including nested and
+  labeled-loop exits) by lowering cleanup into existing IR jumps/labels.
+  `errdefer` blocks run in the same LIFO order on `?` error propagation and
+  explicit `return` of an `Err`/`None` value, and are skipped on normal
+  returns; the VM and IR lowerings emit identical cleanup order. A limited
+  deterministic `drop Type { ... }` form (concrete struct/enum targets,
+  `self` bound to a copy of the dropped value) also runs after defers in
+  reverse declaration order on every non-trap scope exit. Remaining from
+  checklist item 31: assignment/overwrite drops, parameter/temporary/match
+  payload drops, move-aware drop flags, ownership-checker integration for
+  drop bodies, and generic/recursive drop rejection.
 - Defer body diagnostics use the span of the defer statement and the
   enclosing function frame; trap frames inside a defer report the defer's
   source span.

@@ -3,11 +3,11 @@
 // Scaffold status:
 // - `Option[T]` and `Result[T, E]` are declared with the generic enum syntax
 //   accepted by the current parser/checker.
-// - The current frontend cannot yet instantiate generic enum payload variants
-//   or destructure payloads in match patterns, so this module also provides
-//   concrete bootstrap enums (`OptionI32`, `ResultI32`) whose tag helpers can
-//   be typechecked and executed today. Payload extraction is documented as
-//   planned; see docs/stdlib.md.
+// - Generic enum payload construction/destructuring is still pending, so this
+//   module also provides concrete bootstrap enums (`OptionI32`, `ResultI32`)
+//   whose tag helpers can be typechecked and executed today. Their payloads
+//   can be extracted with `?`/`??` and declared `From` conversions; see
+//   docs/stdlib.md.
 
 /// Optional value: either `None` or `Some(T)`.
 pub enum Option[T] {

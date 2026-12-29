@@ -216,3 +216,33 @@ spec = "spec/08-errors.md"
 section = "§08.1"
 grammar = "grammar/grammar.ebnf"
 tests = ["tests/fuzz/run_fuzz.py"]
+
+[[feature]]
+id = "error-propagation-cleanup"
+status = "accepted"
+spec = "spec/04-expressions.md"
+section = "§04.9"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/try_coalesce_errdefer.lore",
+  "tests/conformance/err_try_no_return.lore",
+  "tests/conformance/err_from_missing.lore",
+  "tests/conformance/err_coalesce_type.lore",
+  "tests/conformance/err_try_in_defer.lore",
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+]
+
+[[feature]]
+id = "deterministic-drop"
+status = "accepted"
+spec = "spec/07-memory.md"
+section = "§07.5"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/try_coalesce_errdefer.lore",
+  "tests/conformance/err_drop_duplicate.lore",
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_vm.c",
+]

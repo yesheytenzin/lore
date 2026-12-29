@@ -1,0 +1,86 @@
+// test: `?`/`??` propagation, From conversion, errdefer and drop cleanup order
+// expect: ok
+enum TinyErr { Bad, Worse }
+enum BigErr { Wrapped(TinyErr), Other }
+enum ResSmall { Ok(i32), Err(TinyErr) }
+enum ResBig { Ok(i32), Err(BigErr) }
+enum Opt { None, Some(i32) }
+
+struct Gadget { id: i32 }
+drop Gadget {
+  print_str("g");
+  print_i32(self.id);
+}
+
+impl From for BigErr {
+  fn from(e: TinyErr) -> BigErr {
+    return BigErr::Wrapped(e);
+  }
+}
+
+fn side(x: i32) -> i32 {
+  print_str("s");
+  return x;
+}
+
+fn propagate(r: ResSmall) -> ResBig {
+  defer { print_str("-"); }
+  errdefer { print_str("!"); }
+  Gadget g = Gadget(7);
+  i32 v = r?;
+  return ResBig::Ok(v + 1);
+}
+
+fn optional(o: Opt, flag: bool) -> Opt {
+  errdefer { print_str("e"); }
+  defer { print_str("d"); }
+  if flag {
+    i32 v = o?;
+    return Opt::Some(v + 10);
+  }
+  return o;
+}
+
+fn tag_big(r: ResBig) -> i32 {
+  match r {
+    ResBig::Ok => { return 1; },
+    ResBig::Err => { return 2; },
+  }
+  return 0;
+}
+
+fn tag_opt(o: Opt) -> i32 {
+  match o {
+    Opt::Some => { return 1; },
+    Opt::None => { return 2; },
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  ResBig a = propagate(ResSmall::Ok(4));
+  print_str(":");
+  ResBig b = propagate(ResSmall::Err(TinyErr::Worse));
+  print_str(":");
+  print_i32(tag_big(a));
+  print_i32(tag_big(b));
+  print_nl();
+
+  Opt o1 = optional(Opt::Some(2), true);
+  print_str(":");
+  Opt o2 = optional(Opt::None, true);
+  print_str(":");
+  print_i32(tag_opt(o1));
+  print_i32(tag_opt(o2));
+  print_nl();
+
+  print_i32(ResSmall::Err(TinyErr::Bad) ?? 5);
+  print_str(":");
+  print_i32(Opt::None ?? side(9));
+  print_str(":");
+  print_i32(Opt::Some(3) ?? side(8));
+  print_str(":");
+  print_i32(Opt::None ?? Opt::None ?? side(6));
+  print_nl();
+  return 0;
+}

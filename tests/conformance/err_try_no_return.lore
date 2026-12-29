@@ -1,0 +1,7 @@
+// test: `?` in a function returning a non-Result/Option type is E0200
+// expect-error: E0200
+enum R { Ok(i32), Err(i32) }
+fn main() -> i32 {
+  R r = R::Ok(1);
+  return r?;
+}

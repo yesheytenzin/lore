@@ -327,8 +327,16 @@ to a fixed-name object.
   (fallthrough, `return`, `break`, `continue`, including exits from nested
   scopes and labeled jumps) in the VM and all native backends; the lowering
   emits cleanup using existing IR operations so direct/ARM64/fast/LLVM share
-  one implementation. `errdefer` is parsed and checked by ownership but is
-  skipped on normal exits until `?` error propagation lands (checklist 31).
+  one implementation. `errdefer` runs in the same LIFO order on `?` error
+  propagation and explicit `return` of `Err`/`None`, and is skipped on
+  normal returns.
+- `?`/`??` propagation lowers to existing enum tag/payload ops plus branches
+  and temporary locals (no new IR opcode), so VM/direct/ARM64/fast/LLVM
+  share identical success/error/default semantics; declared non-generic
+  `impl From for Target { fn from(src: Source) -> Target { ... } }`
+  conversions are lowered as hidden IR functions and invoked on `?` error
+  paths. Local `drop Type { ... }` bodies are inlined after defer cleanup in
+  reverse declaration order on every structured scope exit.
 - Fixed-size arrays with literals, indexing, indexed assignment, `for`
   iteration, and runtime bounds checking.
 - Structs: constructor calls `Pair(a, b)`, field reads `p.a`, field writes

@@ -200,6 +200,17 @@ Precedence is C-like, highest first:
 - Unwrap helpers (`or_else`, `expect`, etc.) live in the prelude; unwrapping
   `None`/`Err` outside safe combinators traps with a reserved unwrap trap
   code (planned, add to `diagnostics.md` with tests).
+- Implementation status: `?` and `??` are implemented for concrete
+  two-variant enums with canonical `Ok`/`Err` (payloads: one each) or
+  `Some`/`None` (`Some` one payload, `None` unit) shapes, including the
+  prelude `ResultI32`/`OptionI32` shims. `?` checks compatible enclosing
+  return shapes/payload types, requires identity or a declared
+  `impl From for Target { fn from(src: Source) -> Target { ... } }` error
+  conversion (missing conversion is `E0200`), and is rejected in `defer`/
+  drop bodies and functions without a compatible return type (`E0200`).
+  `??` is right-associative, lazy in its default branch, and requires the
+  default to match the success payload (`E0200`). Generic `Option[T]`/
+  `Result[T, E]` instantiation remains blocked on checklist items 20/30.
 
 ## §04.10 Expressions in contracts and contracts on expressions
 

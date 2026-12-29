@@ -1,0 +1,6 @@
+// test: duplicate drop declarations for one type are rejected
+// expect-error: E0100
+struct Box { v: i32 }
+drop Box { print_str("a"); }
+drop Box { print_str("b"); }
+fn main() -> i32 { return 0; }

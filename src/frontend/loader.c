@@ -555,6 +555,13 @@ static void rewrite_expr(ModuleRec *rec, LangExpr *e) {
       rewrite_expr(rec, e->as.cast.operand);
       rewrite_type(rec, e->as.cast.type);
       break;
+    case LANG_EXPR_TRY:
+      rewrite_expr(rec, e->as.try_expr.operand);
+      break;
+    case LANG_EXPR_COALESCE:
+      rewrite_expr(rec, e->as.coalesce.lhs);
+      rewrite_expr(rec, e->as.coalesce.rhs);
+      break;
     default:
       break;
   }
@@ -677,6 +684,13 @@ static void rewrite_item(ModuleRec *rec, LangItem *it) {
     case LANG_ITEM_DROP:
       rewrite_type(rec, it->as.drop_decl.type);
       rewrite_block(rec, it->as.drop_decl.body);
+      break;
+    case LANG_ITEM_IMPL:
+    case LANG_ITEM_TRAIT:
+      rewrite_type(rec, it->as.methods.for_type);
+      for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+        rewrite_item(rec, it->as.methods.methods[m]);
+      }
       break;
     case LANG_ITEM_TEST:
       for (size_t p = 0; p < it->as.test_decl.n_params; p++) {

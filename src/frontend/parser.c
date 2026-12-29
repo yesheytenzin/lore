@@ -1313,6 +1313,17 @@ static LangExpr *parse_postfix(Parser *p) {
     return NULL;
   }
   for (;;) {
+    if (check(p, LANG_TOK_QUESTION)) {
+      const LangToken *qtok = advance(p);
+      LangExpr *e = new_expr(p, LANG_EXPR_TRY,
+                             span_join(expr->span, tok_span(qtok)));
+      if (e == NULL) {
+        return NULL;
+      }
+      e->as.try_expr.operand = expr;
+      expr = e;
+      continue;
+    }
     if (check(p, LANG_TOK_LPAREN)) {
       expr = parse_call_args(p, expr, NULL, 0, expr->span);
       if (expr == NULL) {
@@ -1507,6 +1518,37 @@ static LangExpr *parse_binary(Parser *p, int min_prec) {
   return lhs;
 }
 
+static LangExpr *parse_coalesce(Parser *p) {
+  if (p->failed) {
+    return NULL;
+  }
+  LangExpr *lhs = parse_binary(p, 2);
+  if (lhs == NULL) {
+    return NULL;
+  }
+  if (check(p, LANG_TOK_QUESTIONQUESTION)) {
+    const LangToken *qtok = peek(p);
+    if (!depth_push(p, qtok)) {
+      return NULL;
+    }
+    advance(p);
+    LangExpr *rhs = parse_coalesce(p); /* right-associative */
+    depth_pop(p);
+    if (rhs == NULL) {
+      return NULL;
+    }
+    LangExpr *e = new_expr(p, LANG_EXPR_COALESCE,
+                           span_join(lhs->span, rhs->span));
+    if (e == NULL) {
+      return NULL;
+    }
+    e->as.coalesce.lhs = lhs;
+    e->as.coalesce.rhs = rhs;
+    return e;
+  }
+  return lhs;
+}
+
 static LangExpr *parse_expr(Parser *p) {
   if (p->failed) {
     return NULL;
@@ -1515,7 +1557,7 @@ static LangExpr *parse_expr(Parser *p) {
   if (!depth_push(p, tok)) {
     return NULL;
   }
-  LangExpr *lhs = parse_binary(p, 2);
+  LangExpr *lhs = parse_coalesce(p);
   if (lhs == NULL) {
     depth_pop(p);
     return NULL;

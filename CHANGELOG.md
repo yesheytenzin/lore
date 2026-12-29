@@ -31,6 +31,12 @@ scaffold version and date.
 - Labeled loops (`label: while/for/loop`, legacy `'label:` spelling) and
   labeled `break label;` / `continue label;` with validation and VM/native
   parity; `goto` remains deferred.
+- `?`/`??` propagation and lazy defaults for concrete Result/Option-shaped
+  enums (including prelude `ResultI32`/`OptionI32`), declared non-generic
+  `impl From for Target { fn from(...) }` conversions, error-path `errdefer`
+  execution on `?` and explicit `Err`/`None` returns, and deterministic
+  local `drop Type { ... }` cleanup ordering across the VM, IR verifier, and
+  direct/ARM64/fast/LLVM backends.
   contextual `needs` effect clause; `as` casts and `unchecked` blocks.
 - CI workflow running the full gate and Python tooling suites.
 - Tree-sitter grammar and editor integrations under `editors/tree-sitter-lang/`

@@ -1,0 +1,11 @@
+// test: `?` across error types without a declared From impl is E0200
+// expect-error: E0200
+enum Small { Bad }
+enum Big { Wrapped(Small) }
+enum R1 { Ok(i32), Err(Small) }
+enum R2 { Ok(i32), Err(Big) }
+fn conv(r: R1) -> R2 {
+  i32 v = r?;
+  return R2::Ok(v);
+}
+fn main() -> i32 { return 0; }

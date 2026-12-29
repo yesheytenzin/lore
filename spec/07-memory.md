@@ -159,6 +159,15 @@ in ordinary source).
 - Drop bodies MUST be infallible (no error propagation/trapping) and MUST NOT
   access values already dropped earlier in the same scope; borrow checking
   of drop bodies enforces exclusive access to `self` only.
+- Implementation status: the VM and all native backends share the
+  deterministic cleanup order — `defer`/`errdefer` blocks LIFO (with
+  `errdefer` only on error exits), then local `drop` bodies in reverse
+  declaration order — across fallthrough, `return`, `?`, `break`, and
+  `continue`. `drop` currently applies to initialized local bindings of
+  concrete struct/enum types and binds `self` by value copy in its body;
+  assignment/overwrite drops, parameter/temporary/match-payload drops,
+  move-aware drop flags, and linear/borrow integration with drop bodies are
+  deferred (checklist items 31 and 70).
 
 ## §07.6 Arenas and regions
 

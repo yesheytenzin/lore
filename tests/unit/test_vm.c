@@ -403,6 +403,78 @@ int main(void) {
          "}\n",
          "dacb");
 
+  /* ? / ?? propagation, From conversion, errdefer error path, and drops. */
+  run_ok("try_coalesce_from_drop",
+         "enum A { Bad }\n"
+         "enum B { Wrap(A) }\n"
+         "enum R1 { Ok(i32), Err(A) }\n"
+         "enum R2 { Ok(i32), Err(B) }\n"
+         "enum O { None, Some(i32) }\n"
+         "struct S { x: i32 }\n"
+         "drop S { print_str(\"D\"); print_i32(self.x); }\n"
+         "impl From for B { fn from(e: A) -> B { return B::Wrap(e); } }\n"
+         "fn side(x: i32) -> i32 { print_str(\"s\"); return x; }\n"
+         "fn prop(r: R1) -> R2 {\n"
+         "  defer { print_str(\"d\"); }\n"
+         "  errdefer { print_str(\"e\"); }\n"
+         "  S s = S(3);\n"
+         "  i32 v = r?;\n"
+         "  return R2::Ok(v + 1);\n"
+         "}\n"
+         "fn opt(o: O) -> O {\n"
+         "  errdefer { print_str(\"E\"); }\n"
+         "  defer { print_str(\"F\"); }\n"
+         "  i32 v = o?;\n"
+         "  return O::Some(v + 1);\n"
+         "}\n"
+         "fn main() -> i32 {\n"
+         "  R2 a = prop(R1::Ok(4));\n"
+         "  print_str(\":\");\n"
+         "  R2 b = prop(R1::Err(A::Bad));\n"
+         "  print_str(\":\");\n"
+         "  O c = opt(O::Some(5));\n"
+         "  print_str(\":\");\n"
+         "  O d = opt(O::None);\n"
+         "  print_str(\":\");\n"
+         "  print_i32(O::None ?? O::Some(2) ?? side(9));\n"
+         "  print_str(\":\");\n"
+         "  print_i32(opt(O::None) ?? 7);\n"
+         "  print_str(\":\");\n"
+         "  match a { R2::Ok => { print_str(\"k\"); }, "
+         "R2::Err => { print_str(\"r\"); }, }\n"
+         "  match b { R2::Ok => { print_str(\"k\"); }, "
+         "R2::Err => { print_str(\"r\"); }, }\n"
+         "  match c { O::Some => { print_str(\"s\"); }, "
+         "O::None => { print_str(\"n\"); }, }\n"
+         "  match d { O::Some => { print_str(\"s\"); }, "
+         "O::None => { print_str(\"n\"); }, }\n"
+         "  print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "dD3:edD3:F:FE:2:FE7:krsn\n");
+
+  /* Explicit return of Err/None also runs errdefer. */
+  run_ok("errdefer_explicit_return",
+         "enum R { Ok(i32), Err(i32) }\n"
+         "fn f(r: R) -> R {\n"
+         "  defer { print_str(\"d\"); }\n"
+         "  errdefer { print_str(\"e\"); }\n"
+         "  return r;\n"
+         "}\n"
+         "fn main() -> i32 {\n"
+         "  R a = f(R::Ok(1));\n"
+         "  print_str(\":\");\n"
+         "  R b = f(R::Err(2));\n"
+         "  print_str(\":\");\n"
+         "  match a { R::Ok => { print_str(\"k\"); }, "
+         "R::Err => { print_str(\"r\"); }, }\n"
+         "  match b { R::Ok => { print_str(\"k\"); }, "
+         "R::Err => { print_str(\"r\"); }, }\n"
+         "  print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "d:ed:kr\n");
+
   /* Labeled break/continue target the named enclosing loop across nesting. */
   run_ok("labeled_loops",
          "fn main() -> i32 {\n"

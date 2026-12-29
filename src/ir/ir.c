@@ -340,6 +340,13 @@ uint32_t lang_ir_builtin_ret_type(unsigned id) {
 
 #define LANG_CTOR_PREFIX "__lang_ctor_"
 #define LANG_STR_OP_PREFIX "__lang_str_"
+#define LANG_IMPL_FN_PREFIX "__lang_impl_"
+
+static void impl_method_ir_name(size_t item_index, size_t method_index,
+                                char *buf, size_t cap) {
+  (void)snprintf(buf, cap, "%s%zu_%zu", LANG_IMPL_FN_PREFIX, item_index,
+                 method_index);
+}
 
 /* ---------------------------------------------------------------------- */
 /* Pre-sema string operator compatibility rewrite                         */
@@ -653,6 +660,14 @@ static int str_rewrite_expr(LangModule *mod, StrScope *sc, LangExpr *e) {
       return 0;
     case LANG_EXPR_CAST:
       return str_rewrite_expr(mod, sc, e->as.cast.operand);
+    case LANG_EXPR_TRY:
+      return str_rewrite_expr(mod, sc, e->as.try_expr.operand);
+    case LANG_EXPR_COALESCE:
+      if (str_rewrite_expr(mod, sc, e->as.coalesce.lhs) != 0 ||
+          str_rewrite_expr(mod, sc, e->as.coalesce.rhs) != 0) {
+        return -1;
+      }
+      return 0;
     default:
       return 0;
   }
@@ -933,6 +948,13 @@ static void rewrite_ctor_expr(LangModule *mod, LangExpr *e) {
       break;
     case LANG_EXPR_CAST:
       rewrite_ctor_expr(mod, e->as.cast.operand);
+      break;
+    case LANG_EXPR_TRY:
+      rewrite_ctor_expr(mod, e->as.try_expr.operand);
+      break;
+    case LANG_EXPR_COALESCE:
+      rewrite_ctor_expr(mod, e->as.coalesce.lhs);
+      rewrite_ctor_expr(mod, e->as.coalesce.rhs);
       break;
     default:
       break;
@@ -1608,6 +1630,13 @@ typedef struct DeferEntry {
   size_t scope_depth;
 } DeferEntry;
 
+typedef struct DropEntry {
+  uint32_t slot;
+  uint32_t type;
+  const LangItem *drop;
+  size_t scope_depth;
+} DropEntry;
+
 typedef struct Lower {
   const LangModule *mod;
   const char *src;
@@ -1629,6 +1658,9 @@ typedef struct FnLower {
   DeferEntry *defers;
   size_t n_defers;
   size_t cap_defers;
+  DropEntry *drops;
+  size_t n_drops;
+  size_t cap_drops;
   size_t scope_depth;
   int in_defer;
   int skip_locals;
@@ -1782,6 +1814,57 @@ static int enum_variant_index(const LangItem *en, const char *name) {
   return -1;
 }
 
+/* Classify an IR enum type by its canonical Result/Option variant names. */
+static LangTryEnumKind lir_try_shape(const LangIrType *t, LangTryShape *out) {
+  if (out != NULL) {
+    out->kind = LANG_TRY_ENUM_NONE;
+    out->ok_variant = -1;
+    out->err_variant = -1;
+  }
+  if (t == NULL || t->kind != LIR_T_ENUM || t->n_variants != 2) {
+    return LANG_TRY_ENUM_NONE;
+  }
+  int some = -1;
+  int none = -1;
+  int ok = -1;
+  int err = -1;
+  for (uint32_t i = 0; i < t->n_variants; i++) {
+    const char *nm = t->variants[i].name;
+    if (nm == NULL) {
+      return LANG_TRY_ENUM_NONE;
+    }
+    uint32_t np = t->variants[i].n_payload;
+    if (strcmp(nm, "Some") == 0 && np == 1) {
+      some = (int)i;
+    } else if (strcmp(nm, "None") == 0 && np == 0) {
+      none = (int)i;
+    } else if (strcmp(nm, "Ok") == 0 && np == 1) {
+      ok = (int)i;
+    } else if (strcmp(nm, "Err") == 0 && np == 1) {
+      err = (int)i;
+    } else {
+      return LANG_TRY_ENUM_NONE;
+    }
+  }
+  if (some >= 0 && none >= 0) {
+    if (out != NULL) {
+      out->kind = LANG_TRY_ENUM_OPTION;
+      out->ok_variant = some;
+      out->err_variant = none;
+    }
+    return LANG_TRY_ENUM_OPTION;
+  }
+  if (ok >= 0 && err >= 0) {
+    if (out != NULL) {
+      out->kind = LANG_TRY_ENUM_RESULT;
+      out->ok_variant = ok;
+      out->err_variant = err;
+    }
+    return LANG_TRY_ENUM_RESULT;
+  }
+  return LANG_TRY_ENUM_NONE;
+}
+
 static int find_func_index(Lower *L, const char *name, uint32_t *out) {
   for (size_t i = 0; i < L->irm->n_funcs; i++) {
     if (!L->irm->funcs[i].is_extern &&
@@ -1797,6 +1880,125 @@ static int find_func_index(Lower *L, const char *name, uint32_t *out) {
     }
   }
   return 0;
+}
+
+static const char *lang_path_last(const LangNamePath *p) {
+  if (p == NULL || p->count == 0 || p->parts == NULL) {
+    return "";
+  }
+  return p->parts[p->count - 1u] != NULL ? p->parts[p->count - 1u] : "";
+}
+
+/* Structural LangType equality for concrete (non-generic) conversion impl
+ * matching in the IR layer. */
+static int ir_lang_type_equal(const LangType *a, const LangType *b) {
+  if (a == NULL || b == NULL) {
+    return a == b;
+  }
+  if (a->is_view != b->is_view || a->view_mut != b->view_mut) {
+    return 0;
+  }
+  if (a->kind != b->kind) {
+    return 0;
+  }
+  if (a->kind == LANG_TYPE_NAMED) {
+    return strcmp(lang_path_last(&a->path), lang_path_last(&b->path)) == 0 &&
+           a->n_generic_args == b->n_generic_args;
+  }
+  if (a->kind == LANG_TYPE_ARRAY) {
+    return a->array_len == b->array_len &&
+           ir_lang_type_equal(a->elem, b->elem);
+  }
+  if (a->kind == LANG_TYPE_FN) {
+    if (a->n_param_types != b->n_param_types) {
+      return 0;
+    }
+    for (size_t i = 0; i < a->n_param_types; i++) {
+      if (!ir_lang_type_equal(a->param_types[i], b->param_types[i])) {
+        return 0;
+      }
+    }
+    return ir_lang_type_equal(a->return_type, b->return_type);
+  }
+  return 1;
+}
+
+static const LangItem *ir_find_module_fn(const LangModule *mod,
+                                         const char *name) {
+  if (mod == NULL || name == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < mod->n_items; i++) {
+    const LangItem *it = mod->items[i];
+    if (it != NULL && it->kind == LANG_ITEM_FN && it->name != NULL &&
+        strcmp(it->name, name) == 0) {
+      return it;
+    }
+  }
+  return NULL;
+}
+
+/* Find a declared `impl From for Dst { fn from(x: Src) -> Dst { ... } }` and
+ * return its lowered function index. Returns 1 when found. */
+static int find_from_conversion(Lower *L, const LangType *src,
+                                const LangType *dst, uint32_t *out_fidx) {
+  if (L == NULL || L->mod == NULL || src == NULL || dst == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < L->mod->n_items; i++) {
+    const LangItem *it = L->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, "From") != 0) {
+      continue;
+    }
+    if (!ir_lang_type_equal(it->as.methods.for_type, dst)) {
+      continue;
+    }
+    for (size_t j = 0; j < it->as.methods.n_methods; j++) {
+      const LangItem *m = it->as.methods.methods[j];
+      if (m == NULL || m->kind != LANG_ITEM_FN || m->name == NULL ||
+          strcmp(m->name, "from") != 0 || m->as.fn.n_params != 1 ||
+          m->as.fn.body == NULL) {
+        continue;
+      }
+      if (!ir_lang_type_equal(m->as.fn.params[0].type, src) ||
+          !ir_lang_type_equal(m->as.fn.return_type, dst)) {
+        continue;
+      }
+      char nm[64];
+      impl_method_ir_name(i, j, nm, sizeof(nm));
+      uint32_t fidx = 0;
+      if (find_func_index(L, nm, &fidx)) {
+        if (out_fidx != NULL) {
+          *out_fidx = fidx;
+        }
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static const LangType *enum_error_payload_type(const LangModule *mod,
+                                               const LangType *t) {
+  if (mod == NULL || t == NULL || t->kind != LANG_TYPE_NAMED ||
+      t->path.count == 0) {
+    return NULL;
+  }
+  const char *name = lang_path_last(&t->path);
+  for (size_t i = 0; i < mod->n_items; i++) {
+    const LangItem *it = mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_ENUM || it->name == NULL ||
+        strcmp(it->name, name) != 0) {
+      continue;
+    }
+    LangTryShape sh;
+    if (lang_enum_try_shape(it, &sh) != LANG_TRY_ENUM_RESULT) {
+      return NULL;
+    }
+    return it->as.enum_decl.variants[(size_t)sh.err_variant].payload[0];
+  }
+  return NULL;
 }
 
 static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
@@ -2175,10 +2377,12 @@ static int lower_expr(FnLower *F, const LangExpr *e);
 static int lower_stmt(FnLower *F, const LangStmt *st);
 static int lower_block(FnLower *F, const LangBlock *blk);
 
-/* Run one deferred block. `errdefer` blocks are skipped because the native
- * IR has no error-return path yet (matching the VM's normal-exit behavior). */
-static int fn_emit_defer_one(FnLower *F, const LangStmt *st) {
-  if (st == NULL || st->as.defer_stmt.is_errdefer) {
+/* Run one deferred block. `errdefer` blocks only run on error exits. */
+static int fn_emit_defer_one(FnLower *F, const LangStmt *st, int is_error) {
+  if (st == NULL) {
+    return 0;
+  }
+  if (st->as.defer_stmt.is_errdefer && !is_error) {
     return 0;
   }
   F->in_defer++;
@@ -2192,7 +2396,7 @@ static int fn_emit_defer_one(FnLower *F, const LangStmt *st) {
 static int fn_emit_defers_from(FnLower *F, size_t lower_bound) {
   for (size_t i = F->n_defers; i > lower_bound; i--) {
     const LangStmt *dst = F->defers[i - 1u].st;
-    if (fn_emit_defer_one(F, dst) != 0) {
+    if (fn_emit_defer_one(F, dst, 0) != 0) {
       return 1;
     }
   }
@@ -2200,14 +2404,15 @@ static int fn_emit_defers_from(FnLower *F, size_t lower_bound) {
 }
 
 /* Emit deferred blocks for all scopes deeper than `keep_depth` (LIFO). Used
- * for return/break/continue transfers that exit one or more scopes. */
-static int fn_emit_defers_exiting_depth(FnLower *F, size_t keep_depth) {
+ * for return/break/continue/error transfers that exit one or more scopes. */
+static int fn_emit_defers_exiting_depth(FnLower *F, size_t keep_depth,
+                                        int is_error) {
   for (size_t i = F->n_defers; i > 0; i--) {
     if (F->defers[i - 1u].scope_depth <= keep_depth) {
       continue;
     }
     const LangStmt *dst = F->defers[i - 1u].st;
-    if (fn_emit_defer_one(F, dst) != 0) {
+    if (fn_emit_defer_one(F, dst, is_error) != 0) {
       return 1;
     }
   }
@@ -2217,6 +2422,17 @@ static int fn_emit_defers_exiting_depth(FnLower *F, size_t keep_depth) {
 static int fn_has_active_defer(const FnLower *F) {
   for (size_t i = F->n_defers; i > 0; i--) {
     if (!F->defers[i - 1u].st->as.defer_stmt.is_errdefer) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int fn_has_any_defer(const FnLower *F) { return F->n_defers > 0; }
+
+static int fn_has_active_errdefer(const FnLower *F) {
+  for (size_t i = F->n_defers; i > 0; i--) {
+    if (F->defers[i - 1u].st->as.defer_stmt.is_errdefer) {
       return 1;
     }
   }
@@ -2242,6 +2458,102 @@ static int fn_add_defer(FnLower *F, const LangStmt *st) {
   F->defers[F->n_defers].st = st;
   F->defers[F->n_defers].scope_depth = F->scope_depth;
   F->n_defers++;
+  return 0;
+}
+
+static int fn_has_any_drop(const FnLower *F) { return F->n_drops > 0; }
+
+static const LangItem *find_drop_item_for_type(Lower *L, const LangType *t) {
+  if (L == NULL || L->mod == NULL || t == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < L->mod->n_items; i++) {
+    const LangItem *it = L->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_DROP) {
+      continue;
+    }
+    if (ir_lang_type_equal(it->as.drop_decl.type, t)) {
+      return it;
+    }
+  }
+  return NULL;
+}
+
+static int fn_add_drop(FnLower *F, uint32_t slot, uint32_t type,
+                       const LangItem *drop) {
+  if (F->n_drops == F->cap_drops) {
+    size_t nc = F->cap_drops == 0 ? 8u : F->cap_drops * 2u;
+    if (nc < F->cap_drops || nc > SIZE_MAX / sizeof(DropEntry)) {
+      fn_issue(F, SIZE_MAX, "E0000", "drop stack overflow");
+      return 1;
+    }
+    DropEntry *grown =
+        (DropEntry *)realloc(F->drops, nc * sizeof(DropEntry));
+    if (grown == NULL) {
+      fn_issue(F, SIZE_MAX, "E0000", "out of memory recording drop");
+      return 1;
+    }
+    F->drops = grown;
+    F->cap_drops = nc;
+  }
+  DropEntry *e = &F->drops[F->n_drops++];
+  e->slot = slot;
+  e->type = type;
+  e->drop = drop;
+  e->scope_depth = F->scope_depth;
+  return 0;
+}
+
+static int fn_emit_drop_one(FnLower *F, const DropEntry *d, LangSpan span) {
+  if (d == NULL || d->drop == NULL ||
+      d->drop->as.drop_decl.body == NULL) {
+    return 0;
+  }
+  uint32_t tmp = 0;
+  if (fn_add_local(F, "$drop_self", d->type, &tmp) != 0) {
+    return 1;
+  }
+  size_t ld = fn_emit(F, LIR_LOAD_LOCAL, d->type, span);
+  if (ld == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[ld].a = d->slot;
+  size_t st = fn_emit(F, LIR_STORE_LOCAL, d->type, span);
+  if (st == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[st].a = tmp;
+  size_t save_entries = F->n_entries;
+  if (fn_push_entry(F, "self", tmp) != 0) {
+    return 1;
+  }
+  F->in_defer++;
+  int rc = lower_block(F, d->drop->as.drop_decl.body);
+  F->in_defer--;
+  F->n_entries = save_entries;
+  return rc;
+}
+
+static int fn_emit_drops_from(FnLower *F, size_t lower_bound) {
+  for (size_t i = F->n_drops; i > lower_bound; i--) {
+    if (fn_emit_drop_one(F, &F->drops[i - 1u], F->drops[i - 1u].drop->span) !=
+        0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int fn_emit_drops_exiting_depth(FnLower *F, size_t keep_depth) {
+  for (size_t i = F->n_drops; i > 0; i--) {
+    if (F->drops[i - 1u].scope_depth <= keep_depth) {
+      continue;
+    }
+    if (fn_emit_drop_one(F, &F->drops[i - 1u], F->drops[i - 1u].drop->span) !=
+        0) {
+      return 1;
+    }
+  }
   return 0;
 }
 
@@ -2409,12 +2721,66 @@ static int lower_ident_load(FnLower *F, const char *name, LangSpan span) {
   return 1;
 }
 
+static int block_always_exits(const LangBlock *blk);
+
+static int stmt_always_exits(const LangStmt *st) {
+  if (st == NULL) {
+    return 0;
+  }
+  switch (st->kind) {
+    case LANG_STMT_RETURN:
+    case LANG_STMT_BREAK:
+    case LANG_STMT_CONTINUE:
+      return 1;
+    case LANG_STMT_IF: {
+      if (!block_always_exits(st->as.if_stmt.then_block)) {
+        return 0;
+      }
+      if (st->as.if_stmt.else_if != NULL) {
+        return stmt_always_exits(st->as.if_stmt.else_if);
+      }
+      return st->as.if_stmt.else_block != NULL &&
+             block_always_exits(st->as.if_stmt.else_block);
+    }
+    case LANG_STMT_MATCH: {
+      if (st->as.match_stmt.n_arms == 0) {
+        return 0;
+      }
+      for (size_t i = 0; i < st->as.match_stmt.n_arms; i++) {
+        const LangMatchArm *arm = &st->as.match_stmt.arms[i];
+        if (arm->block == NULL || !block_always_exits(arm->block)) {
+          return 0;
+        }
+      }
+      return 1;
+    }
+    case LANG_STMT_UNCHECKED:
+      return block_always_exits(st->as.unchecked_stmt.body);
+    default:
+      return 0;
+  }
+}
+
+static int block_always_exits(const LangBlock *blk) {
+  if (blk == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < blk->count; i++) {
+    if (stmt_always_exits(blk->stmts[i])) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int lower_block(FnLower *F, const LangBlock *blk) {
   if (blk == NULL) {
     return 1;
   }
   size_t save_entries = F->n_entries;
   size_t save_defers = F->n_defers;
+  size_t save_drops = F->n_drops;
+  int exits = block_always_exits(blk);
   F->scope_depth++;
   int rc = 0;
   for (size_t i = 0; i < blk->count; i++) {
@@ -2423,12 +2789,16 @@ static int lower_block(FnLower *F, const LangBlock *blk) {
       break;
     }
   }
-  /* Normal fallthrough exits this block: run its defers in LIFO order. */
-  if (rc == 0 && fn_emit_defers_from(F, save_defers) != 0) {
-    rc = 1;
+  /* Normal fallthrough exits this block: defers LIFO, then drops LIFO. */
+  if (rc == 0 && !exits) {
+    if (fn_emit_defers_from(F, save_defers) != 0 ||
+        fn_emit_drops_from(F, save_drops) != 0) {
+      rc = 1;
+    }
   }
   F->scope_depth--;
   F->n_defers = save_defers;
+  F->n_drops = save_drops;
   F->n_entries = save_entries;
   return rc;
 }
@@ -3264,6 +3634,263 @@ static int lower_for(FnLower *F, const LangStmt *st) {
   return 0;
 }
 
+/* Lower `expr ?? default`: evaluate the default only on the empty/error
+ * branch. Uses an enum temporary plus tag test so every backend inherits the
+ * same lowering through existing IR operations. */
+static int lower_coalesce(FnLower *F, const LangExpr *e) {
+  const LangExpr *lhs = e->as.coalesce.lhs;
+  const LangExpr *rhs = e->as.coalesce.rhs;
+  uint32_t ltype = 0;
+  if (lower_expr_type(F, lhs, &ltype) != 0) {
+    return 1;
+  }
+  const LangIrType *lt = &F->L->irm->types[ltype];
+  LangTryShape lshape;
+  if (lir_try_shape(lt, &lshape) == LANG_TRY_ENUM_NONE) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "operator ?? requires a Result or Option enum");
+    return 1;
+  }
+  uint32_t tmp = 0;
+  if (fn_add_local(F, "$coalesce", ltype, &tmp) != 0) {
+    return 1;
+  }
+  if (lower_expr(F, lhs) != 0) {
+    return 1;
+  }
+  size_t st = fn_emit(F, LIR_STORE_LOCAL, ltype, e->span);
+  if (st == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[st].a = tmp;
+  uint32_t lbl_default = fn_new_label(F);
+  uint32_t lbl_end = fn_new_label(F);
+  size_t ld = fn_emit(F, LIR_LOAD_LOCAL, ltype, e->span);
+  if (ld == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[ld].a = tmp;
+  if (fn_emit(F, LIR_ENUM_TAG, ltype, e->span) == SIZE_MAX) {
+    return 1;
+  }
+  if (emit_int_push(F, LIR_T_I32, (uint64_t)lshape.ok_variant, e->span) != 0) {
+    return 1;
+  }
+  if (fn_emit(F, LIR_EQ, LIR_T_I32, e->span) == SIZE_MAX) {
+    return 1;
+  }
+  size_t jz = fn_emit(F, LIR_JZ, LIR_T_BOOL, e->span);
+  if (jz == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[jz].a = lbl_default;
+  size_t ld2 = fn_emit(F, LIR_LOAD_LOCAL, ltype, e->span);
+  if (ld2 == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[ld2].a = tmp;
+  size_t pl = fn_emit(F, LIR_ENUM_PAYLOAD, ltype, e->span);
+  if (pl == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[pl].a = (uint32_t)lshape.ok_variant;
+  F->fn->instrs[pl].b = 0;
+  size_t jm = fn_emit(F, LIR_JMP, LANG_IR_NO_INDEX, e->span);
+  if (jm == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[jm].a = lbl_end;
+  size_t ldef = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, e->span);
+  if (ldef == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[ldef].a = lbl_default;
+  if (lower_expr(F, rhs) != 0) {
+    return 1;
+  }
+  size_t lend = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, e->span);
+  if (lend == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[lend].a = lbl_end;
+  return 0;
+}
+
+/* Lower postfix `?`: success yields the Ok/Some payload; failure builds the
+ * enclosing function's Err/None return value, runs error-path cleanup (all
+ * defer/errdefer blocks in LIFO order), and returns early. */
+static int lower_try(FnLower *F, const LangExpr *e) {
+  const LangExpr *operand = e->as.try_expr.operand;
+  uint32_t otype = 0;
+  if (lower_expr_type(F, operand, &otype) != 0) {
+    return 1;
+  }
+  const LangIrType *ot = &F->L->irm->types[otype];
+  LangTryShape oshape;
+  if (lir_try_shape(ot, &oshape) == LANG_TRY_ENUM_NONE) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "operator '?' requires a Result or Option enum");
+    return 1;
+  }
+  uint32_t rtype = F->fn->ret_type;
+  if (rtype == LIR_T_VOID || rtype >= F->L->irm->n_types) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "cannot use '?' in a function without a compatible return type");
+    return 1;
+  }
+  const LangIrType *rt = &F->L->irm->types[rtype];
+  LangTryShape rshape;
+  if (lir_try_shape(rt, &rshape) == LANG_TRY_ENUM_NONE ||
+      rshape.kind != oshape.kind) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "cannot use '?' in a function without a compatible return type");
+    return 1;
+  }
+  uint32_t opayload = ot->variants[(size_t)oshape.ok_variant].payload_types[0];
+  uint32_t rpayload = rt->variants[(size_t)rshape.ok_variant].payload_types[0];
+  if (opayload != rpayload) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "error propagation payload type mismatch");
+    return 1;
+  }
+  uint32_t conv_fidx = LANG_IR_NO_INDEX;
+  uint32_t target_err_ir = LANG_IR_NO_INDEX;
+  if (oshape.kind == LANG_TRY_ENUM_RESULT) {
+    uint32_t oerr = ot->variants[(size_t)oshape.err_variant].payload_types[0];
+    uint32_t rerr = rt->variants[(size_t)rshape.err_variant].payload_types[0];
+    target_err_ir = rerr;
+    if (oerr != rerr) {
+      const LangItem *fn_item = ir_find_module_fn(F->L->mod, F->fn->name);
+      const LangType *oerr_lang =
+          enum_error_payload_type(F->L->mod, operand->type);
+      const LangType *rerr_lang =
+          fn_item != NULL
+              ? enum_error_payload_type(F->L->mod,
+                                        fn_item->as.fn.return_type)
+              : NULL;
+      if (oerr_lang == NULL || rerr_lang == NULL ||
+          !find_from_conversion(F->L, oerr_lang, rerr_lang, &conv_fidx)) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "no From conversion between these error types");
+        return 1;
+      }
+    }
+  }
+  uint32_t tmp = 0;
+  if (fn_add_local(F, "$try", otype, &tmp) != 0) {
+    return 1;
+  }
+  if (lower_expr(F, operand) != 0) {
+    return 1;
+  }
+  size_t st = fn_emit(F, LIR_STORE_LOCAL, otype, e->span);
+  if (st == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[st].a = tmp;
+  uint32_t lbl_err = fn_new_label(F);
+  uint32_t lbl_end = fn_new_label(F);
+  size_t ld = fn_emit(F, LIR_LOAD_LOCAL, otype, e->span);
+  if (ld == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[ld].a = tmp;
+  if (fn_emit(F, LIR_ENUM_TAG, otype, e->span) == SIZE_MAX) {
+    return 1;
+  }
+  if (emit_int_push(F, LIR_T_I32, (uint64_t)oshape.ok_variant, e->span) != 0) {
+    return 1;
+  }
+  if (fn_emit(F, LIR_EQ, LIR_T_I32, e->span) == SIZE_MAX) {
+    return 1;
+  }
+  size_t jz = fn_emit(F, LIR_JZ, LIR_T_BOOL, e->span);
+  if (jz == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[jz].a = lbl_err;
+  /* Success path: extract Ok/Some payload. */
+  size_t ld2 = fn_emit(F, LIR_LOAD_LOCAL, otype, e->span);
+  if (ld2 == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[ld2].a = tmp;
+  size_t pl = fn_emit(F, LIR_ENUM_PAYLOAD, otype, e->span);
+  if (pl == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[pl].a = (uint32_t)oshape.ok_variant;
+  F->fn->instrs[pl].b = 0;
+  size_t jm = fn_emit(F, LIR_JMP, LANG_IR_NO_INDEX, e->span);
+  if (jm == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[jm].a = lbl_end;
+  /* Error path: construct the function's Err/None value and return. */
+  size_t lerr = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, e->span);
+  if (lerr == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[lerr].a = lbl_err;
+  if (oshape.kind == LANG_TRY_ENUM_RESULT) {
+    size_t lde = fn_emit(F, LIR_LOAD_LOCAL, otype, e->span);
+    if (lde == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[lde].a = tmp;
+    size_t pe = fn_emit(F, LIR_ENUM_PAYLOAD, otype, e->span);
+    if (pe == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[pe].a = (uint32_t)oshape.err_variant;
+    F->fn->instrs[pe].b = 0;
+    if (conv_fidx != LANG_IR_NO_INDEX) {
+      size_t ci = fn_emit(F, LIR_CALL, target_err_ir, e->span);
+      if (ci == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[ci].a = conv_fidx;
+      F->fn->instrs[ci].b = 1;
+    }
+  }
+  size_t en = fn_emit(F, LIR_ENUM_NEW, rtype, e->span);
+  if (en == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[en].a = (uint32_t)rshape.err_variant;
+  F->fn->instrs[en].b =
+      oshape.kind == LANG_TRY_ENUM_RESULT ? 1u : 0u;
+  if (fn_has_any_defer(F) || fn_has_any_drop(F)) {
+    uint32_t rettmp = 0;
+    if (fn_add_local(F, "$tryret", rtype, &rettmp) != 0) {
+      return 1;
+    }
+    size_t sret = fn_emit(F, LIR_STORE_LOCAL, rtype, e->span);
+    if (sret == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[sret].a = rettmp;
+    if (fn_emit_defers_exiting_depth(F, 0, 1) != 0 ||
+        fn_emit_drops_exiting_depth(F, 0) != 0) {
+      return 1;
+    }
+    size_t lret = fn_emit(F, LIR_LOAD_LOCAL, rtype, e->span);
+    if (lret == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[lret].a = rettmp;
+  }
+  if (fn_emit(F, LIR_RET, rtype, e->span) == SIZE_MAX) {
+    return 1;
+  }
+  size_t lend = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, e->span);
+  if (lend == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[lend].a = lbl_end;
+  return 0;
+}
+
 static int lower_expr(FnLower *F, const LangExpr *e) {
   if (F->failed || e == NULL) {
     return 1;
@@ -3605,6 +4232,10 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
           e->as.cast.type != NULL ? (uint32_t)e->as.cast.type->kind : 0u;
       return 0;
     }
+    case LANG_EXPR_TRY:
+      return lower_try(F, e);
+    case LANG_EXPR_COALESCE:
+      return lower_coalesce(F, e);
   }
   fn_issue(F, SIZE_MAX, "E0200", "expression is not supported");
   return 1;
@@ -3871,7 +4502,15 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
         return 1;
       }
       F->fn->instrs[si].a = slot;
-      return fn_push_entry(F, st->as.local.name, slot);
+      if (fn_push_entry(F, st->as.local.name, slot) != 0) {
+        return 1;
+      }
+      const LangItem *drop = find_drop_item_for_type(F->L,
+                                                     st->as.local.type);
+      if (drop != NULL && fn_add_drop(F, slot, t, drop) != 0) {
+        return 1;
+      }
+      return 0;
     }
     case LANG_STMT_EXPR: {
       const LangExpr *e = st->as.expr_stmt.expr;
@@ -4007,7 +4646,10 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
           return 1;
         }
         if (fn_has_active_defer(F) &&
-            fn_emit_defers_exiting_depth(F, 0) != 0) {
+            fn_emit_defers_exiting_depth(F, 0, 0) != 0) {
+          return 1;
+        }
+        if (fn_emit_drops_exiting_depth(F, 0) != 0) {
           return 1;
         }
         return fn_emit(F, LIR_RET, LIR_T_VOID, st->span) == SIZE_MAX ? 1 : 0;
@@ -4020,7 +4662,72 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
       if (lower_expr(F, st->as.return_stmt.value) != 0) {
         return 1;
       }
-      if (fn_has_active_defer(F)) {
+      LangTryShape rshape;
+      if (fn_has_active_errdefer(F) &&
+          lir_try_shape(&F->L->irm->types[rt], &rshape) !=
+              LANG_TRY_ENUM_NONE) {
+        /* Returning Err/None is an explicit error-path exit: run errdefer
+         * blocks only on that path, while normal defers run on both. */
+        uint32_t tmp = 0;
+        if (fn_add_local(F, "$ret", rt, &tmp) != 0) {
+          return 1;
+        }
+        size_t si = fn_emit(F, LIR_STORE_LOCAL, rt, st->span);
+        if (si == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[si].a = tmp;
+        size_t li = fn_emit(F, LIR_LOAD_LOCAL, rt, st->span);
+        if (li == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[li].a = tmp;
+        if (fn_emit(F, LIR_ENUM_TAG, rt, st->span) == SIZE_MAX) {
+          return 1;
+        }
+        if (emit_int_push(F, LIR_T_I32, (uint64_t)rshape.err_variant,
+                          st->span) != 0) {
+          return 1;
+        }
+        if (fn_emit(F, LIR_EQ, LIR_T_I32, st->span) == SIZE_MAX) {
+          return 1;
+        }
+        uint32_t lbl_err = fn_new_label(F);
+        uint32_t lbl_common = fn_new_label(F);
+        size_t jnz = fn_emit(F, LIR_JNZ, LIR_T_BOOL, st->span);
+        if (jnz == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[jnz].a = lbl_err;
+        if (fn_emit_defers_exiting_depth(F, 0, 0) != 0 ||
+            fn_emit_drops_exiting_depth(F, 0) != 0) {
+          return 1;
+        }
+        size_t jm = fn_emit(F, LIR_JMP, LANG_IR_NO_INDEX, st->span);
+        if (jm == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[jm].a = lbl_common;
+        size_t le = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, st->span);
+        if (le == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[le].a = lbl_err;
+        if (fn_emit_defers_exiting_depth(F, 0, 1) != 0 ||
+            fn_emit_drops_exiting_depth(F, 0) != 0) {
+          return 1;
+        }
+        size_t lc = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, st->span);
+        if (lc == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[lc].a = lbl_common;
+        size_t lret = fn_emit(F, LIR_LOAD_LOCAL, rt, st->span);
+        if (lret == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[lret].a = tmp;
+      } else if (fn_has_active_defer(F) || fn_has_any_drop(F)) {
         /* Preserve the return value across deferred cleanup. */
         uint32_t tmp = 0;
         if (fn_add_local(F, "$ret", rt, &tmp) != 0) {
@@ -4031,7 +4738,8 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
           return 1;
         }
         F->fn->instrs[si].a = tmp;
-        if (fn_emit_defers_exiting_depth(F, 0) != 0) {
+        if (fn_emit_defers_exiting_depth(F, 0, 0) != 0 ||
+            fn_emit_drops_exiting_depth(F, 0) != 0) {
           return 1;
         }
         size_t li = fn_emit(F, LIR_LOAD_LOCAL, rt, st->span);
@@ -4062,7 +4770,8 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
       uint32_t target = st->kind == LANG_STMT_BREAK ? lc->break_label
                                                     : lc->continue_label;
       size_t keep_depth = lc->scope_depth;
-      if (fn_emit_defers_exiting_depth(F, keep_depth) != 0) {
+      if (fn_emit_defers_exiting_depth(F, keep_depth, 0) != 0 ||
+          fn_emit_drops_exiting_depth(F, keep_depth) != 0) {
         return 1;
       }
       size_t j = fn_emit(F, LIR_JMP, LANG_IR_NO_INDEX, st->span);
@@ -4084,7 +4793,7 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
 }
 
 static int fn_add_header(Lower *L, const LangItem *it, int is_extern,
-                         uint32_t *out_index) {
+                         const char *name_override, uint32_t *out_index) {
   LangIrModule *m = L->irm;
   if (m->n_funcs == m->cap_funcs) {
     size_t nc = m->cap_funcs == 0 ? 16u : m->cap_funcs * 2u;
@@ -4099,7 +4808,7 @@ static int fn_add_header(Lower *L, const LangItem *it, int is_extern,
   }
   LangIrFunction *fn = &m->funcs[m->n_funcs];
   memset(fn, 0, sizeof(*fn));
-  fn->name = ir_strdup(it->name);
+  fn->name = ir_strdup(name_override != NULL ? name_override : it->name);
   if (fn->name == NULL) {
     mod_issue(L, "E0000", "out of memory adding function");
     return 1;
@@ -4177,25 +4886,29 @@ static int lower_one_function(Lower *L, uint32_t fidx, const LangItem *it) {
                      fn->param_types[i], &slot) != 0) {
       free(F.entries);
       free(F.defers);
+      free(F.drops);
       return 1;
     }
     if (slot != (uint32_t)i) {
       fn_issue(&F, SIZE_MAX, "E0000", "parameter slot mismatch");
       free(F.entries);
       free(F.defers);
+      free(F.drops);
       return 1;
     }
     if (fn_push_entry(&F, fn->locals[slot].name, slot) != 0) {
       free(F.entries);
       free(F.defers);
+      free(F.drops);
       return 1;
     }
   }
+  int exits = block_always_exits(it->as.fn.body);
   int rc = lower_block(&F, it->as.fn.body);
   if (rc == 0 && !F.failed) {
     LangIrOp last = fn->n_instrs > 0 ? fn->instrs[fn->n_instrs - 1u].op
                                      : LIR_NOP;
-    if (last != LIR_RET) {
+    if (!exits && last != LIR_RET) {
       LangSpan sp;
       memset(&sp, 0, sizeof(sp));
       if (fn->n_instrs > 0) {
@@ -4215,6 +4928,7 @@ static int lower_one_function(Lower *L, uint32_t fidx, const LangItem *it) {
   }
   free(F.entries);
   free(F.defers);
+  free(F.drops);
   return (rc != 0 || F.failed) ? 1 : 0;
 }
 
@@ -4260,6 +4974,7 @@ static int lower_init_function(Lower *L, uint32_t fidx) {
   }
   free(F.entries);
   free(F.defers);
+  free(F.drops);
   return (rc != 0 || F.failed) ? 1 : 0;
 }
 
@@ -4356,6 +5071,13 @@ static void reach_expr(ReachCtx *rc, const LangExpr *e) {
     case LANG_EXPR_CAST:
       reach_expr(rc, e->as.cast.operand);
       break;
+    case LANG_EXPR_TRY:
+      reach_expr(rc, e->as.try_expr.operand);
+      break;
+    case LANG_EXPR_COALESCE:
+      reach_expr(rc, e->as.coalesce.lhs);
+      reach_expr(rc, e->as.coalesce.rhs);
+      break;
     default:
       break;
   }
@@ -4436,6 +5158,8 @@ static void reach_item_exprs(ReachCtx *rc, const LangItem *it) {
   } else if (it->kind == LANG_ITEM_CONST ||
              it->kind == LANG_ITEM_GLOBAL) {
     reach_expr(rc, it->as.const_decl.init);
+  } else if (it->kind == LANG_ITEM_DROP) {
+    reach_block(rc, it->as.drop_decl.body);
   }
 }
 
@@ -4459,6 +5183,9 @@ static unsigned char *compute_reachable_fns(const LangModule *mod) {
     const LangItem *it = mod->items[i];
     if (it != NULL && it->kind == LANG_ITEM_FN && it->name != NULL &&
         strcmp(it->name, "main") == 0 && it->as.fn.body != NULL) {
+      reach_enqueue(&rc, i);
+    }
+    if (it != NULL && it->kind == LANG_ITEM_DROP) {
       reach_enqueue(&rc, i);
     }
   }
@@ -4545,7 +5272,7 @@ int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
         continue;
       }
       uint32_t fidx = 0;
-      if (fn_add_header(&L, it, 0, &fidx) != 0) {
+      if (fn_add_header(&L, it, 0, NULL, &fidx) != 0) {
         failed = 1;
         break;
       }
@@ -4561,11 +5288,31 @@ int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
         continue;
       }
       uint32_t fidx = 0;
-      if (fn_add_header(&L, it, 1, &fidx) != 0) {
+      if (fn_add_header(&L, it, 1, NULL, &fidx) != 0) {
         failed = 1;
         break;
       }
       item_func[i] = fidx;
+    } else if (it->kind == LANG_ITEM_IMPL && it->name != NULL &&
+               strcmp(it->name, "From") == 0) {
+      for (size_t j = 0; j < it->as.methods.n_methods; j++) {
+        const LangItem *mi = it->as.methods.methods[j];
+        if (mi == NULL || mi->kind != LANG_ITEM_FN ||
+            mi->as.fn.body == NULL || mi->name == NULL ||
+            strcmp(mi->name, "from") != 0) {
+          continue;
+        }
+        char nm[64];
+        impl_method_ir_name(i, j, nm, sizeof(nm));
+        uint32_t fidx = 0;
+        if (fn_add_header(&L, mi, 0, nm, &fidx) != 0) {
+          failed = 1;
+          break;
+        }
+      }
+      if (failed) {
+        break;
+      }
     } else if (it->kind == LANG_ITEM_GLOBAL) {
       if (it->name == NULL) {
         mod_issue(&L, "E0200", "global without a name");
@@ -4677,6 +5424,31 @@ int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
     if (lower_one_function(&L, item_func[i], it) != 0) {
       failed = 1;
       break;
+    }
+  }
+  /* Pass 2b: From-conversion impl methods lowered as hidden functions. */
+  for (size_t i = 0; i < mod->n_items && !failed; i++) {
+    const LangItem *it = mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, "From") != 0) {
+      continue;
+    }
+    for (size_t j = 0; j < it->as.methods.n_methods; j++) {
+      const LangItem *mi = it->as.methods.methods[j];
+      if (mi == NULL || mi->kind != LANG_ITEM_FN ||
+          mi->as.fn.body == NULL || mi->name == NULL ||
+          strcmp(mi->name, "from") != 0) {
+        continue;
+      }
+      char nm[64];
+      impl_method_ir_name(i, j, nm, sizeof(nm));
+      uint32_t fidx = 0;
+      if (find_func_index(&L, nm, &fidx)) {
+        if (lower_one_function(&L, fidx, mi) != 0) {
+          failed = 1;
+          break;
+        }
+      }
     }
   }
   if (!failed && m->has_init) {

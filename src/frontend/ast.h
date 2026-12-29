@@ -151,7 +151,9 @@ typedef enum LangExprKind {
   LANG_EXPR_FIELD,
   LANG_EXPR_ARRAY,
   LANG_EXPR_BLOCK,
-  LANG_EXPR_CAST
+  LANG_EXPR_CAST,
+  LANG_EXPR_TRY,
+  LANG_EXPR_COALESCE
 } LangExprKind;
 
 struct LangExpr {
@@ -220,6 +222,13 @@ struct LangExpr {
       LangExpr *operand;
       LangType *type;
     } cast;
+    struct {
+      LangExpr *operand;
+    } try_expr;
+    struct {
+      LangExpr *lhs;
+      LangExpr *rhs;
+    } coalesce;
   } as;
 };
 
@@ -439,6 +448,27 @@ typedef struct LangBuiltinFnSig {
 
 int lang_builtin_fn_count(void);
 const LangBuiltinFnSig *lang_builtin_fn(unsigned index);
+
+/* Result/Option-like enum shape used by `?` and `??`. */
+typedef enum LangTryEnumKind {
+  LANG_TRY_ENUM_NONE = 0,
+  LANG_TRY_ENUM_OPTION,
+  LANG_TRY_ENUM_RESULT
+} LangTryEnumKind;
+
+typedef struct LangTryShape {
+  LangTryEnumKind kind;
+  int ok_variant;  /* Some / Ok variant index */
+  int err_variant; /* None / Err variant index */
+} LangTryShape;
+
+/* Classify a concrete Option/Result-style enum by its two canonical variants
+ * (Some/None or Ok/Err). Returns LANG_TRY_ENUM_NONE when the declaration is
+ * not one of those shapes; out is always initialized when non-NULL. */
+LangTryEnumKind lang_enum_try_shape(const LangItem *item, LangTryShape *out);
+/* Find a named enum item in a module by the last component of a type path. */
+const LangItem *lang_module_find_enum(const LangModule *mod,
+                                      const LangNamePath *path);
 
 /* Format a type for diagnostics into buf; always NUL-terminated. */
 void lang_type_format(const LangType *type, char *buf, size_t cap);

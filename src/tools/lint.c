@@ -236,6 +236,10 @@ static int is_pure_expr(const LangExpr *e) {
       }
       return 1;
     }
+    case LANG_EXPR_COALESCE:
+      return is_pure_expr(e->as.coalesce.lhs) &&
+             is_pure_expr(e->as.coalesce.rhs);
+    case LANG_EXPR_TRY:
     case LANG_EXPR_ASSIGN:
     case LANG_EXPR_CALL:
     case LANG_EXPR_INDEX:
@@ -413,6 +417,13 @@ static void walk_expr(LintCtx *ctx, const LangExpr *e) {
       break;
     case LANG_EXPR_CAST:
       walk_expr(ctx, e->as.cast.operand);
+      break;
+    case LANG_EXPR_TRY:
+      walk_expr(ctx, e->as.try_expr.operand);
+      break;
+    case LANG_EXPR_COALESCE:
+      walk_expr(ctx, e->as.coalesce.lhs);
+      walk_expr(ctx, e->as.coalesce.rhs);
       break;
   }
 }

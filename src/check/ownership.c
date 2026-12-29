@@ -944,6 +944,13 @@ static void pre_expr(UsePass *u, const LangExpr *e) {
     case LANG_EXPR_CAST:
       pre_expr(u, e->as.cast.operand);
       return;
+    case LANG_EXPR_TRY:
+      pre_expr(u, e->as.try_expr.operand);
+      return;
+    case LANG_EXPR_COALESCE:
+      pre_expr(u, e->as.coalesce.lhs);
+      pre_expr(u, e->as.coalesce.rhs);
+      return;
   }
 }
 
@@ -2139,6 +2146,13 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
     }
     case LANG_EXPR_CAST:
       (void)analyze_expr_flags(a, st, e->as.cast.operand, 0);
+      return info;
+    case LANG_EXPR_TRY:
+      (void)analyze_expr_flags(a, st, e->as.try_expr.operand, 0);
+      return info;
+    case LANG_EXPR_COALESCE:
+      (void)analyze_expr_flags(a, st, e->as.coalesce.lhs, 0);
+      (void)analyze_expr_flags(a, st, e->as.coalesce.rhs, 0);
       return info;
   }
   return info;

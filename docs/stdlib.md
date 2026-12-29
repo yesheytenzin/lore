@@ -72,8 +72,11 @@ monomorphic enums `OptionI32 { None, Some(i32) }` and
 - `is_some(o: OptionI32) -> bool`, `is_none(o: OptionI32) -> bool`
 - `is_ok(r: ResultI32) -> bool`, `is_err(r: ResultI32) -> bool`
 
-Payload extraction (`unwrap_or`, etc.) is planned and blocked on payload
-pattern matching.
+`OptionI32`/`ResultI32` payloads can be extracted today with the `?` and
+`??` operators (and propagated across compatible result enums using a
+declared `impl From for Target { fn from(...) -> Target { ... } }`
+conversion). Named unwrap helpers (`unwrap_or`, `expect`, etc.) and payload
+pattern binding (`Some(v)`) remain planned.
 
 ## `stdlib/core.lore`
 

@@ -881,6 +881,24 @@ static void test_sema_valid(void) {
   CHECK(expect_ok("fn f() -> i32 { i32[2] a = [1, 2]; for v in a { "
                   "if v == 1 { continue; } } while false { break; } "
                   "return a[0]; }"));
+  /* ? / ?? propagation, From conversions, and drop declarations. */
+  CHECK(expect_ok("enum R { Ok(i32), Err(i32) }\n"
+                  "fn f(r: R) -> R { i32 v = r?; return R::Ok(v + 1); }"));
+  CHECK(expect_ok("enum O { None, Some(i32) }\n"
+                  "fn f(o: O) -> i32 { return o ?? 7; }\n"
+                  "fn g(o: O) -> O { i32 v = o?; return O::Some(v); }"));
+  CHECK(expect_ok("enum O { None, Some(i32) }\n"
+                  "fn f() -> i32 { return O::None ?? O::Some(1) ?? 2; }"));
+  CHECK(expect_ok("enum A { Bad }\n"
+                  "enum B { Wrapped(A) }\n"
+                  "impl From for B { fn from(e: A) -> B { "
+                  "return B::Wrapped(e); } }\n"
+                  "enum R1 { Ok(i32), Err(A) }\n"
+                  "enum R2 { Ok(i32), Err(B) }\n"
+                  "fn f(r: R1) -> R2 { i32 v = r?; return R2::Ok(v); }"));
+  CHECK(expect_ok("struct S { x: i32 }\n"
+                  "drop S { print_i32(self.x); }\n"
+                  "fn f() -> i32 { S s = S(3); return s.x; }"));
 }
 
 static void test_sema_errors(void) {
@@ -986,6 +1004,35 @@ static void test_sema_errors(void) {
   expect_error("struct Box[T] { v: T }\n"
                "fn f(b: Box[i32, i32]) {}",
                "E0201");
+
+  /* Propagation, From conversion, and drop diagnostics. */
+  expect_error("fn f() -> i32 { i32 x = 1; return x?; }", "E0200");
+  expect_error("enum R { Ok(i32), Err(i32) }\n"
+               "fn f() -> i32 { R r = R::Ok(1); return r?; }", "E0200");
+  expect_error("enum R { Ok(i32), Err(i32) }\n"
+               "enum Q { Ok(i64), Err(i32) }\n"
+               "fn f(q: Q) -> R { i32 v = q?; return R::Ok(v); }", "E0200");
+  expect_error("enum A { Bad }\n"
+               "enum B { Wrapped(A) }\n"
+               "enum R1 { Ok(i32), Err(A) }\n"
+               "enum R2 { Ok(i32), Err(B) }\n"
+               "fn f(r: R1) -> R2 { i32 v = r?; return R2::Ok(v); }",
+               "E0200");
+  expect_error("enum O { None, Some(i32) }\n"
+               "fn f() -> i32 { return O::None ?? true; }", "E0200");
+  expect_error("enum R { Ok(i32), Err(i32) }\n"
+               "fn f() -> R { defer { R r = R::Ok(1); i32 x = r?; } "
+               "return R::Ok(0); }", "E0200");
+  expect_error("struct S { x: i32 }\n"
+               "drop S { print_i32(self.x); }\n"
+               "drop S { print_i32(self.x); }\n"
+               "fn f() -> i32 { return 0; }", "E0100");
+  expect_error("struct S { x: i32 }\n"
+               "drop S { return; }\n"
+               "fn f() -> i32 { return 0; }", "E0001");
+  expect_error("copy struct S { x: i32 }\n"
+               "drop S { print_i32(self.x); }\n"
+               "fn f() -> i32 { return 0; }", "E0200");
 }
 
 /* ---- JSON output and lang_check_file tests ---------------------------- */

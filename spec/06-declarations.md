@@ -204,6 +204,14 @@ rules. Syntax productions are in `grammar/grammar.ebnf`; type structure is in
 - Recursive drop types (a type whose drop transitively contains itself
   without indirection) are rejected to bound destruction depth
   (`plan/06-safety.md` §2).
+- Implementation status: non-generic `drop Type { body }` declarations are
+  accepted for concrete struct/enum targets (duplicate targets `E0100`,
+  `copy` targets and control flow/`?` in the body rejected with `E0200`/
+  `E0001`). The body may read `self` (a by-value copy is currently bound);
+  local bindings with a drop declaration run their body deterministically at
+  scope exit on all backends. Recursive/generic drop checks, assignment and
+  temporary drops, and full exclusive-borrow enforcement remain open under
+  checklist item 31.
 
 ## §06.12 Test declarations
 

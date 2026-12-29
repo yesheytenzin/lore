@@ -318,3 +318,76 @@ int lang_type_is_float(const LangType *type) {
 int lang_type_is_numeric(const LangType *type) {
   return lang_type_is_integer(type) || lang_type_is_float(type);
 }
+
+LangTryEnumKind lang_enum_try_shape(const LangItem *item, LangTryShape *out) {
+  if (out != NULL) {
+    out->kind = LANG_TRY_ENUM_NONE;
+    out->ok_variant = -1;
+    out->err_variant = -1;
+  }
+  if (item == NULL || item->kind != LANG_ITEM_ENUM) {
+    return LANG_TRY_ENUM_NONE;
+  }
+  const LangItem *en = item;
+  if (en->as.enum_decl.n_variants != 2) {
+    return LANG_TRY_ENUM_NONE;
+  }
+  int some = -1;
+  int none = -1;
+  int ok = -1;
+  int err = -1;
+  for (size_t i = 0; i < en->as.enum_decl.n_variants; i++) {
+    const LangVariant *v = &en->as.enum_decl.variants[i];
+    if (v->name == NULL) {
+      return LANG_TRY_ENUM_NONE;
+    }
+    if (strcmp(v->name, "Some") == 0 && v->n_payload == 1) {
+      some = (int)i;
+    } else if (strcmp(v->name, "None") == 0 && v->n_payload == 0) {
+      none = (int)i;
+    } else if (strcmp(v->name, "Ok") == 0 && v->n_payload == 1) {
+      ok = (int)i;
+    } else if (strcmp(v->name, "Err") == 0 && v->n_payload == 1) {
+      err = (int)i;
+    } else {
+      return LANG_TRY_ENUM_NONE;
+    }
+  }
+  if (some >= 0 && none >= 0) {
+    if (out != NULL) {
+      out->kind = LANG_TRY_ENUM_OPTION;
+      out->ok_variant = some;
+      out->err_variant = none;
+    }
+    return LANG_TRY_ENUM_OPTION;
+  }
+  if (ok >= 0 && err >= 0) {
+    if (out != NULL) {
+      out->kind = LANG_TRY_ENUM_RESULT;
+      out->ok_variant = ok;
+      out->err_variant = err;
+    }
+    return LANG_TRY_ENUM_RESULT;
+  }
+  return LANG_TRY_ENUM_NONE;
+}
+
+const LangItem *lang_module_find_enum(const LangModule *mod,
+                                      const LangNamePath *path) {
+  if (mod == NULL || path == NULL || path->count == 0 ||
+      path->parts == NULL) {
+    return NULL;
+  }
+  const char *name = path->parts[path->count - 1u];
+  if (name == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < mod->n_items; i++) {
+    const LangItem *it = mod->items[i];
+    if (it != NULL && it->kind == LANG_ITEM_ENUM && it->name != NULL &&
+        strcmp(it->name, name) == 0) {
+      return it;
+    }
+  }
+  return NULL;
+}

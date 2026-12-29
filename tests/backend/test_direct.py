@@ -70,6 +70,21 @@ def main() -> int:
         check((pd.returncode, pd.stdout) == (pl.returncode, pl.stdout),
               f"defer/labeled direct/llvm mismatch: {pd!r} vs {pl!r}")
 
+        # ?/??, From conversion, errdefer error paths, and drop cleanup.
+        tc_src = os.path.join(
+            ROOT, "tests/conformance/try_coalesce_errdefer.lore")
+        tc_direct = os.path.join(tmp, "try_direct")
+        tc_llvm = os.path.join(tmp, "try_llvm")
+        build(tc_src, tc_direct)
+        build(tc_src, tc_llvm, "--backend=llvm")
+        pd = run_exe(tc_direct)
+        pl = run_exe(tc_llvm)
+        want_tc = "-g7:!-g7:12\nd:de:12\n5:s9:3:s6\n"
+        check(pd.returncode == 0 and pd.stdout == want_tc,
+              f"try/coalesce/cleanup direct: {pd}")
+        check((pd.returncode, pd.stdout) == (pl.returncode, pl.stdout),
+              f"try/coalesce/cleanup direct/llvm mismatch: {pd!r} vs {pl!r}")
+
         # Trap parity.
         trap = os.path.join(ROOT, "tests/conformance/trap_bounds.lore")
         trap_bin = os.path.join(tmp, "trap")
