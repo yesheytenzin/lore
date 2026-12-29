@@ -155,7 +155,7 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] conformance runner + fixtures (11 pass; E0000 internal covered by `tests/unit/test_ir.c`)
 - [x] freestanding ELF64 x86-64 emitter: 166-byte hello, no libc, deterministic
 - [x] native parser/sema support for `linear`/`copy`; ownership wired into `lang check` by default
-- [x] IR optimizer (`-O1+`: const folding/prop/DCE/jump cleanup, verified) + `--min-size` IR pass (CFG dead blocks, pure dead expressions, unused locals/types, globals/strings/ICF); structs/enums/match/strings in IR + direct/ARM64/fast/LLVM backends with deterministic `.debug_line`
+- [x] IR optimizer (`-O1+`: const folding/prop/DCE/jump cleanup + copy propagation + `-O2`/`-O3` small-function inlining, stats/verified) + `--min-size` IR pass (CFG dead blocks, pure dead expressions, unused locals/types, globals/strings/ICF); structs/enums/match/strings in IR + direct/ARM64/fast/LLVM backends with deterministic `.debug_line`
 - [x] in-language stdlib (`stdlib/`: prelude, core, math, text, collections, io, testing) imported as namespaced modules (`import std::math; math::gcd_i32(...)`) and tested on VM + native build
 - [x] module linking in VM + build: recursive `std::*` and relative imports, cycle/missing diagnostics, reachable-function lowering
 - [x] 35 reserved keywords; primitive type names (`i32`, `str`, ...) are prelude type identifiers; `as` casts and `unchecked "reason" { ... }` blocks run on VM + native build

@@ -246,6 +246,20 @@ scaffold version and date.
 - Docs fixes (`45a2597`): test names quoted in generated Markdown headings and
   signatures.
 
+### Test selection, inlining, and checked casts pass
+
+- `lang test` reachability selection: module/import-closure hashes produce
+  per-test receipts (engine/path/test-name keyed), with `--list`, `--changed`,
+  `--all`, `--engine=vm|native`, `--cache-dir`, and skip-unchanged behavior.
+- IR optimizer: deterministic small-function inlining at `-O2`/`-O3` with
+  cycle/depth/instruction/call-site budgets, stats/rejection counters, and
+  trap/order-preserving execution parity tests.
+- Checked narrowing/signedness casts trap `R0002` out of range across VM, IR,
+  direct, ARM64, fast, and LLVM; LLVM float→int NaN/inf/range parity added.
+- `unchecked` gating: non-empty reason required, optional `requires cond`
+  runtime precondition (`R0004`), and non-`lang` extern/FFI calls outside
+  `unchecked` rejected; remaining raw-pointer/unchecked-impl items documented.
+
 ### Linus-style backend/codegen review fixes
 
 - Source paths now attach to `LangIrModule` and flow into deterministic
