@@ -1,0 +1,166 @@
+#ifndef LANG_BUILD_LLVM_PIPELINE_H
+#define LANG_BUILD_LLVM_PIPELINE_H
+
+#include "../ir/ir.h"
+
+#include <stdio.h>
+
+/* ---------------------------------------------------------------------- */
+/* LLVM release pipeline                                                   */
+/* ---------------------------------------------------------------------- */
+/*
+ * This pipeline sits on top of `lang_emit_llvm` and `clang`. It builds a
+ * deterministic native executable from either a verified `LangIrModule`, a
+ * Lang source file, or a textual LLVM IR (`.ll`) file, and optionally applies:
+ *
+ *   - LTO                  (`-flto`);
+ *   - PGO generation       (`-fprofile-instr-generate`, training run, and
+ *                           `llvm-profdata merge` when available);
+ *   - PGO use              (`-fprofile-instr-use=<profile>`);
+ *   - AutoFDO sample use   (`-fprofile-sample-use=<profile>`);
+ *   - BOLT post-link pass  (`llvm-bolt`, when available).
+ *
+ * All external tools run with a fixed deterministic environment (`LC_ALL=C`,
+ * `LANG=C`, `TZ=UTC`, `SOURCE_DATE_EPOCH=0`, `ZERO_AR_DATE=1`) and clang
+ * always receives `-frandom-seed=<seed>`. Optional stages fall back or are
+ * skipped when their external tools or profile files are unavailable; see
+ * `docs/llvm-pipeline.md` for the exact fallback matrix.
+ *
+ * Public entry points return 0 on success, 1 on a compile/verify/build
+ * failure, and 2 on usage or I/O errors. `options` and `report` may be NULL;
+ * a NULL options pointer uses `lang_llvm_pipeline_options_init` defaults and
+ * a NULL report pointer discards status information.
+ */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define LANG_LLVM_PIPELINE_DEFAULT_SEED "lang-llvm-pipeline"
+#define LANG_LLVM_PIPELINE_WORK_DIR_MAX 1024
+
+typedef enum LangLlvmInputKind {
+  LANG_LLVM_INPUT_AUTO = 0,
+  LANG_LLVM_INPUT_SOURCE = 1,
+  LANG_LLVM_INPUT_IR = 2
+} LangLlvmInputKind;
+
+typedef enum LangLlvmPgoMode {
+  LANG_LLVM_PGO_NONE = 0,
+  LANG_LLVM_PGO_GENERATE = 1,
+  LANG_LLVM_PGO_USE = 2
+} LangLlvmPgoMode;
+
+typedef enum LangLlvmStageStatus {
+  LANG_LLVM_STAGE_SKIPPED = 0,
+  LANG_LLVM_STAGE_USED = 1,
+  LANG_LLVM_STAGE_FALLBACK = 2,
+  LANG_LLVM_STAGE_FAILED = 3
+} LangLlvmStageStatus;
+
+typedef struct LangLlvmPipelineOptions {
+  /* LLVM optimization level 0..3. `lang_llvm_pipeline_options_init` sets 2. */
+  int opt_level;
+  /* Input classification for the `..._build_path` entry point. AUTO treats
+   * `.ll`/`.llvm` files (and files whose header looks like LLVM IR) as IR and
+   * everything else as Lang source. Ignored by `..._build_module`. */
+  LangLlvmInputKind input_kind;
+
+  /* PGO mode. GENERATE requires pgo_profile_path; USE treats
+   * pgo_profile_path as the input `.profdata`. */
+  LangLlvmPgoMode pgo_mode;
+  const char *pgo_profile_path;
+  /* Optional raw profile path for GENERATE. Defaults to
+   * `<pgo_profile_path>.raw`, removed after a successful merge unless the
+   * path was supplied explicitly. */
+  const char *pgo_raw_profile_path;
+  /* When nonzero in GENERATE mode, run the instrumented executable after
+   * clang links it and merge the resulting raw profile with llvm-profdata. */
+  int pgo_train;
+  /* Arguments passed to the instrumented executable during training (argv[0]
+   * is supplied by the pipeline). May be NULL when train_argc == 0. */
+  const char *const *train_argv;
+  int train_argc;
+
+  /* AutoFDO sample profile for `-fprofile-sample-use=<path>`. */
+  const char *autofdo_profile_path;
+
+  /* Optional optimization toggles. */
+  int lto;
+  int bolt;
+  /* Optional BOLT data profile (`-data=<path>`). */
+  const char *bolt_profile_path;
+
+  /* Tool overrides. NULL/empty falls back to CLANG / LLVM_PROFDATA /
+   * LLVM_BOLT environment variables, then `clang` / `llvm-profdata` /
+   * `llvm-bolt` on PATH. */
+  const char *clang_path;
+  const char *llvm_profdata_path;
+  const char *llvm_bolt_path;
+
+  /* `-frandom-seed=<seed>`. NULL/empty uses LANG_LLVM_PIPELINE_DEFAULT_SEED. */
+  const char *random_seed;
+
+  /* Keep the per-build temporary work directory next to the output and
+   * report its path in `report->retained_work_dir`. */
+  int keep_temps;
+  /* Print external commands to stderr before running them. */
+  int verbose;
+} LangLlvmPipelineOptions;
+
+typedef struct LangLlvmPipelineReport {
+  LangLlvmStageStatus lto;
+  LangLlvmStageStatus pgo;
+  LangLlvmStageStatus autofdo;
+  LangLlvmStageStatus bolt;
+  /* 1 when the input was textual LLVM IR, 0 for source/module input. */
+  int input_was_ir;
+  /* PGO generation details. */
+  int pgo_instrumented;
+  int pgo_trained;
+  int pgo_profile_written;
+  /* Tool discovery results. */
+  int clang_available;
+  int llvm_profdata_available;
+  int llvm_bolt_available;
+  /* Number of clang invocations (including fallback retries). */
+  int clang_invocations;
+  /* Path of the retained temporary work directory when keep_temps is set. */
+  char retained_work_dir[LANG_LLVM_PIPELINE_WORK_DIR_MAX];
+} LangLlvmPipelineReport;
+
+/* Populate `options` with deterministic defaults (opt_level 2, no optional
+ * stages, default seed, tool overrides unset). Safe with NULL. */
+void lang_llvm_pipeline_options_init(LangLlvmPipelineOptions *options);
+
+/* Zero-initialise a report (all stage statuses SKIPPED). Safe with NULL. */
+void lang_llvm_pipeline_report_init(LangLlvmPipelineReport *report);
+
+/* Human/stable names: "skipped", "used", "fallback", "failed". */
+const char *lang_llvm_pipeline_stage_status_name(LangLlvmStageStatus status);
+
+/* Build a native executable from a verified `LangIrModule`. The module is not
+ * modified. `out_path` is installed atomically on success. */
+int lang_llvm_pipeline_build_module(const LangIrModule *mod,
+                                    const char *out_path,
+                                    const LangLlvmPipelineOptions *options,
+                                    LangLlvmPipelineReport *report);
+
+/* Build a native executable from a Lang source path or textual LLVM IR path
+ * (selected by `options->input_kind`; AUTO by default). */
+int lang_llvm_pipeline_build_path(const char *input_path, const char *out_path,
+                                  const LangLlvmPipelineOptions *options,
+                                  LangLlvmPipelineReport *report);
+
+/* Print a deterministic one-line human summary (`json == 0`) or a
+ * schema_version 1 JSON object (`json != 0`) describing stage statuses and
+ * tool availability. Safe with NULL output/report (no-op). */
+void lang_llvm_pipeline_report_print(FILE *out,
+                                     const LangLlvmPipelineReport *report,
+                                     int json);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LANG_BUILD_LLVM_PIPELINE_H */

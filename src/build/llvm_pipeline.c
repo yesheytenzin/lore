@@ -1,0 +1,1262 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "llvm_pipeline.h"
+
+#include "../codegen/emit_llvm.h"
+#include "../frontend/diag.h"
+#include "../frontend/lexer.h"
+#include "../frontend/loader.h"
+#include "../frontend/sema.h"
+#include "../ir/ir.h"
+#include "../ir/optimize.h"
+#include "../ir/verify.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define LANG_LLVM_TOOL_PATH_MAX 4096
+#define LANG_LLVM_ARG_MAX 128
+
+/* ---------------------------------------------------------------------- */
+/* Options / report helpers                                               */
+/* ---------------------------------------------------------------------- */
+
+void lang_llvm_pipeline_options_init(LangLlvmPipelineOptions *options) {
+  if (options == NULL) {
+    return;
+  }
+  memset(options, 0, sizeof(*options));
+  options->opt_level = 2;
+  options->input_kind = LANG_LLVM_INPUT_AUTO;
+  options->pgo_mode = LANG_LLVM_PGO_NONE;
+  options->random_seed = LANG_LLVM_PIPELINE_DEFAULT_SEED;
+}
+
+void lang_llvm_pipeline_report_init(LangLlvmPipelineReport *report) {
+  if (report == NULL) {
+    return;
+  }
+  memset(report, 0, sizeof(*report));
+  report->lto = LANG_LLVM_STAGE_SKIPPED;
+  report->pgo = LANG_LLVM_STAGE_SKIPPED;
+  report->autofdo = LANG_LLVM_STAGE_SKIPPED;
+  report->bolt = LANG_LLVM_STAGE_SKIPPED;
+}
+
+const char *lang_llvm_pipeline_stage_status_name(LangLlvmStageStatus status) {
+  switch (status) {
+  case LANG_LLVM_STAGE_SKIPPED:
+    return "skipped";
+  case LANG_LLVM_STAGE_USED:
+    return "used";
+  case LANG_LLVM_STAGE_FALLBACK:
+    return "fallback";
+  case LANG_LLVM_STAGE_FAILED:
+    return "failed";
+  }
+  return "unknown";
+}
+
+/* ---------------------------------------------------------------------- */
+/* Small file/path helpers                                                */
+/* ---------------------------------------------------------------------- */
+
+static int read_whole_file(const char *path, char **out_buf, size_t *out_len) {
+  *out_buf = NULL;
+  *out_len = 0;
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) {
+    return -1;
+  }
+  if (fseek(f, 0, SEEK_END) != 0) {
+    fclose(f);
+    return -1;
+  }
+  long sz = ftell(f);
+  if (sz < 0) {
+    fclose(f);
+    return -1;
+  }
+  if ((unsigned long long)sz > (unsigned long long)LANG_MAX_FILE_SIZE) {
+    fclose(f);
+    return -2;
+  }
+  if (fseek(f, 0, SEEK_SET) != 0) {
+    fclose(f);
+    return -1;
+  }
+  size_t len = (size_t)sz;
+  char *buf = (char *)malloc(len + 1u);
+  if (buf == NULL) {
+    fclose(f);
+    return -1;
+  }
+  size_t got = 0;
+  if (len > 0) {
+    got = fread(buf, 1, len, f);
+  }
+  if (got != len || ferror(f)) {
+    free(buf);
+    fclose(f);
+    return -1;
+  }
+  fclose(f);
+  buf[len] = '\0';
+  *out_buf = buf;
+  *out_len = len;
+  return 0;
+}
+
+static int is_regular_readable(const char *path) {
+  if (path == NULL || path[0] == '\0') {
+    return 0;
+  }
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    return 0;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    return 0;
+  }
+  return access(path, R_OK) == 0;
+}
+
+static int is_nonempty_file(const char *path) {
+  if (path == NULL || path[0] == '\0') {
+    return 0;
+  }
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    return 0;
+  }
+  return S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+static int is_executable_file(const char *path) {
+  if (path == NULL || path[0] == '\0') {
+    return 0;
+  }
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    return 0;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    return 0;
+  }
+  return access(path, X_OK) == 0;
+}
+
+static char *join_path(const char *dir, const char *name) {
+  size_t dl = strlen(dir);
+  size_t nl = strlen(name);
+  int need_slash = !(dl > 0 && dir[dl - 1u] == '/');
+  size_t total = dl + (size_t)need_slash + nl + 1u;
+  char *out = (char *)malloc(total);
+  if (out == NULL) {
+    return NULL;
+  }
+  memcpy(out, dir, dl);
+  size_t pos = dl;
+  if (need_slash) {
+    out[pos++] = '/';
+  }
+  memcpy(out + pos, name, nl + 1u);
+  return out;
+}
+
+static char *concat_strings(const char *a, const char *b) {
+  size_t al = strlen(a);
+  size_t bl = strlen(b);
+  char *out = (char *)malloc(al + bl + 1u);
+  if (out == NULL) {
+    return NULL;
+  }
+  memcpy(out, a, al);
+  memcpy(out + al, b, bl + 1u);
+  return out;
+}
+
+static int split_out_path(const char *out_path, char **out_dir,
+                          char **out_base) {
+  const char *slash = strrchr(out_path, '/');
+  if (slash == NULL) {
+    *out_dir = (char *)malloc(2u);
+    if (*out_dir == NULL) {
+      return -1;
+    }
+    (*out_dir)[0] = '.';
+    (*out_dir)[1] = '\0';
+    *out_base = (char *)malloc(strlen(out_path) + 1u);
+    if (*out_base == NULL) {
+      free(*out_dir);
+      *out_dir = NULL;
+      return -1;
+    }
+    strcpy(*out_base, out_path);
+    return 0;
+  }
+  size_t dlen = (size_t)(slash - out_path);
+  if (dlen == 0) {
+    dlen = 1; /* root directory */
+  }
+  *out_dir = (char *)malloc(dlen + 1u);
+  if (*out_dir == NULL) {
+    return -1;
+  }
+  memcpy(*out_dir, out_path, dlen);
+  (*out_dir)[dlen] = '\0';
+  *out_base = (char *)malloc(strlen(slash + 1) + 1u);
+  if (*out_base == NULL) {
+    free(*out_dir);
+    *out_dir = NULL;
+    return -1;
+  }
+  strcpy(*out_base, slash + 1);
+  return 0;
+}
+
+static int copy_file_bytes(const char *src, const char *dst) {
+  FILE *in = fopen(src, "rb");
+  if (in == NULL) {
+    fprintf(stderr, "lang: error: cannot read '%s': %s\n", src,
+            strerror(errno));
+    return 2;
+  }
+  FILE *out = fopen(dst, "wb");
+  if (out == NULL) {
+    fprintf(stderr, "lang: error: cannot create '%s': %s\n", dst,
+            strerror(errno));
+    fclose(in);
+    return 2;
+  }
+  unsigned char buf[65536];
+  int rc = 0;
+  for (;;) {
+    size_t got = fread(buf, 1, sizeof(buf), in);
+    if (got > 0) {
+      if (fwrite(buf, 1, got, out) != got) {
+        fprintf(stderr, "lang: error: failed writing '%s': %s\n", dst,
+                strerror(errno));
+        rc = 2;
+        break;
+      }
+    }
+    if (got < sizeof(buf)) {
+      if (ferror(in)) {
+        fprintf(stderr, "lang: error: failed reading '%s': %s\n", src,
+                strerror(errno));
+        rc = 2;
+      }
+      break;
+    }
+  }
+  if (fclose(in) != 0 && rc == 0) {
+    rc = 2;
+  }
+  if (fclose(out) != 0 && rc == 0) {
+    fprintf(stderr, "lang: error: failed closing '%s': %s\n", dst,
+            strerror(errno));
+    rc = 2;
+  }
+  if (rc != 0) {
+    (void)unlink(dst);
+  }
+  return rc;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Source compilation (module input path)                                 */
+/* ---------------------------------------------------------------------- */
+
+static int compile_source_to_module(const char *path, int opt_level,
+                                    LangIrModule **out_ir) {
+  *out_ir = NULL;
+  char *src = NULL;
+  size_t src_len = 0;
+  int rr = read_whole_file(path, &src, &src_len);
+  if (rr == -2) {
+    fprintf(stderr,
+            "lang: error: '%s' exceeds maximum source size (%u bytes)\n", path,
+            (unsigned)LANG_MAX_FILE_SIZE);
+    return 1;
+  }
+  if (rr != 0) {
+    fprintf(stderr, "lang: error: cannot read '%s': %s\n", path,
+            strerror(errno));
+    return 2;
+  }
+  LangDiag diag;
+  lang_diag_init(&diag);
+  LangProgram *prog = NULL;
+  int lrc = lang_program_load_source(path, src, src_len, &prog, &diag);
+  if (lrc != 0) {
+    if (diag.has_error) {
+      lang_diag_render_human(stderr, &diag, src, src_len);
+    } else {
+      fprintf(stderr, "lang: error: failed to load '%s'\n", path);
+    }
+    free(src);
+    return 1;
+  }
+  LangModule *mod = lang_program_module(prog);
+  if (lang_ir_inject_builtins(mod) != 0) {
+    fprintf(stderr,
+            "lang: error: out of memory preparing builtins for '%s'\n", path);
+    lang_program_free(prog);
+    free(src);
+    return 1;
+  }
+  if (lang_check_module(mod, &diag) != 0) {
+    if (diag.has_error) {
+      lang_diag_render_human(stderr, &diag, src, src_len);
+    } else {
+      fprintf(stderr, "lang: error: type checking failed for '%s'\n", path);
+    }
+    lang_program_free(prog);
+    free(src);
+    return 1;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  if (lang_ir_lower_module(mod, src, src_len, &irm, &issues) != 0) {
+    lang_ir_issues_print(stderr, &issues, path, 0);
+    lang_ir_issues_free(&issues);
+    lang_program_free(prog);
+    free(src);
+    return 1;
+  }
+  lang_program_free(prog);
+  free(src);
+  lang_ir_issues_init(&issues);
+  if (lang_ir_verify_module(irm, &issues) != 0) {
+    lang_ir_issues_print(stderr, &issues, path, 0);
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+    return 1;
+  }
+  if (opt_level >= 1) {
+    if (lang_ir_optimize_module(irm, opt_level, &issues) != 0) {
+      lang_ir_issues_print(stderr, &issues, path, 0);
+      lang_ir_issues_free(&issues);
+      lang_ir_module_free(irm);
+      return 1;
+    }
+  }
+  lang_ir_issues_free(&issues);
+  *out_ir = irm;
+  return 0;
+}
+
+static int emit_module_ir_file(const LangIrModule *mod, const char *ll_path,
+                               int opt_level) {
+  int fd = open(ll_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) {
+    fprintf(stderr, "lang: error: cannot create temp LLVM IR '%s': %s\n",
+            ll_path, strerror(errno));
+    return 2;
+  }
+  FILE *f = fdopen(fd, "wb");
+  if (f == NULL) {
+    close(fd);
+    (void)unlink(ll_path);
+    fprintf(stderr, "lang: error: fdopen failed: %s\n", strerror(errno));
+    return 2;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  int erc = lang_emit_llvm(mod, f, opt_level, &issues);
+  if (erc != 0) {
+    lang_ir_issues_print(stderr, &issues, ll_path, 0);
+  }
+  lang_ir_issues_free(&issues);
+  if (fclose(f) != 0 && erc == 0) {
+    fprintf(stderr, "lang: error: failed writing temp LLVM IR: %s\n",
+            strerror(errno));
+    erc = 1;
+  }
+  if (erc != 0) {
+    (void)unlink(ll_path);
+    return erc == 2 ? 2 : 1;
+  }
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Input kind detection                                                    */
+/* ---------------------------------------------------------------------- */
+
+static int has_llvm_ir_extension(const char *path) {
+  size_t n = strlen(path);
+  if (n >= 3u) {
+    char a = (char)tolower((unsigned char)path[n - 3u]);
+    char b = (char)tolower((unsigned char)path[n - 2u]);
+    char c = (char)tolower((unsigned char)path[n - 1u]);
+    if (a == '.' && b == 'l' && c == 'l') {
+      return 1;
+    }
+  }
+  if (n >= 5u) {
+    char a = (char)tolower((unsigned char)path[n - 5u]);
+    char b = (char)tolower((unsigned char)path[n - 4u]);
+    char c = (char)tolower((unsigned char)path[n - 3u]);
+    char d = (char)tolower((unsigned char)path[n - 2u]);
+    char e = (char)tolower((unsigned char)path[n - 1u]);
+    if (a == '.' && b == 'l' && c == 'l' && d == 'v' && e == 'm') {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int looks_like_llvm_ir(const char *path) {
+  if (has_llvm_ir_extension(path)) {
+    return 1;
+  }
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) {
+    return 0;
+  }
+  char buf[4096];
+  size_t got = fread(buf, 1, sizeof(buf) - 1u, f);
+  fclose(f);
+  buf[got] = '\0';
+  if (strstr(buf, "source_filename") != NULL ||
+      strstr(buf, "target triple") != NULL) {
+    return 1;
+  }
+  size_t i = 0;
+  while (i < got && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n' ||
+                     buf[i] == '\r')) {
+    i++;
+  }
+  return i < got && buf[i] == ';';
+}
+
+/* ---------------------------------------------------------------------- */
+/* Tool lookup and process execution                                      */
+/* ---------------------------------------------------------------------- */
+
+static int resolve_tool(const char *override_path, const char *env_name,
+                        const char *fallback, char *out, size_t out_size) {
+  const char *choice = NULL;
+  if (override_path != NULL && override_path[0] != '\0') {
+    choice = override_path;
+  } else if (env_name != NULL) {
+    const char *env = getenv(env_name);
+    if (env != NULL && env[0] != '\0') {
+      choice = env;
+    }
+  }
+  if (choice == NULL) {
+    choice = fallback;
+  }
+  if (strchr(choice, '/') != NULL) {
+    if (!is_executable_file(choice) || strlen(choice) >= out_size) {
+      return 0;
+    }
+    strcpy(out, choice);
+    return 1;
+  }
+  const char *path_env = getenv("PATH");
+  if (path_env == NULL || path_env[0] == '\0') {
+    path_env = "/usr/local/bin:/usr/bin:/bin";
+  }
+  const char *p = path_env;
+  for (;;) {
+    const char *colon = strchr(p, ':');
+    size_t seg_len = colon != NULL ? (size_t)(colon - p) : strlen(p);
+    char cand[LANG_LLVM_TOOL_PATH_MAX];
+    int n;
+    if (seg_len == 0) {
+      n = snprintf(cand, sizeof(cand), "./%s", choice);
+    } else {
+      if (seg_len > 4000u) {
+        seg_len = 4000u;
+      }
+      n = snprintf(cand, sizeof(cand), "%.*s/%s", (int)seg_len, p, choice);
+    }
+    if (n > 0 && (size_t)n < sizeof(cand) && is_executable_file(cand) &&
+        (size_t)n < out_size) {
+      strcpy(out, cand);
+      return 1;
+    }
+    if (colon == NULL) {
+      break;
+    }
+    p = colon + 1;
+  }
+  return 0;
+}
+
+typedef struct LangArgv {
+  char *items[LANG_LLVM_ARG_MAX];
+  size_t count;
+  int oom;
+} LangArgv;
+
+static void argv_init(LangArgv *a) {
+  memset(a, 0, sizeof(*a));
+  a->items[0] = NULL;
+}
+
+static void argv_add(LangArgv *a, const char *text) {
+  if (a->oom) {
+    return;
+  }
+  if (a->count + 1u >= LANG_LLVM_ARG_MAX) {
+    a->oom = 1;
+    return;
+  }
+  char *copy = (char *)malloc(strlen(text) + 1u);
+  if (copy == NULL) {
+    a->oom = 1;
+    return;
+  }
+  strcpy(copy, text);
+  a->items[a->count++] = copy;
+  a->items[a->count] = NULL;
+}
+
+static void argv_addf(LangArgv *a, const char *fmt, ...) {
+  if (a->oom) {
+    return;
+  }
+  va_list ap;
+  va_list ap2;
+  va_start(ap, fmt);
+  va_copy(ap2, ap);
+  int n = vsnprintf(NULL, 0, fmt, ap);
+  va_end(ap);
+  if (n < 0) {
+    va_end(ap2);
+    a->oom = 1;
+    return;
+  }
+  size_t need = (size_t)n + 1u;
+  char *buf = (char *)malloc(need);
+  if (buf == NULL) {
+    va_end(ap2);
+    a->oom = 1;
+    return;
+  }
+  (void)vsnprintf(buf, need, fmt, ap2);
+  va_end(ap2);
+  if (a->count + 1u >= LANG_LLVM_ARG_MAX) {
+    free(buf);
+    a->oom = 1;
+    return;
+  }
+  a->items[a->count++] = buf;
+  a->items[a->count] = NULL;
+}
+
+static void argv_free(LangArgv *a) {
+  for (size_t i = 0; i < a->count; i++) {
+    free(a->items[i]);
+  }
+  memset(a, 0, sizeof(*a));
+}
+
+static void print_command(const LangArgv *a) {
+  fprintf(stderr, "lang-llvm: exec");
+  for (size_t i = 0; i < a->count; i++) {
+    fprintf(stderr, " %s", a->items[i]);
+  }
+  fputc('\n', stderr);
+}
+
+/* Returns 0 on child exit 0, 1 on nonzero child exit/signal, 2 on
+ * fork/wait error. */
+static int run_process(const LangArgv *a, const char *env_key,
+                       const char *env_val, int verbose, int quiet_stdout) {
+  if (a->count == 0 || a->oom) {
+    fprintf(stderr, "lang: error: invalid command construction\n");
+    return 2;
+  }
+  if (verbose) {
+    print_command(a);
+  }
+  pid_t pid = fork();
+  if (pid < 0) {
+    fprintf(stderr, "lang: error: fork failed: %s\n", strerror(errno));
+    return 2;
+  }
+  if (pid == 0) {
+    if (quiet_stdout) {
+      int devnull = open("/dev/null", O_WRONLY);
+      if (devnull >= 0) {
+        (void)dup2(devnull, STDOUT_FILENO);
+        if (devnull != STDOUT_FILENO) {
+          close(devnull);
+        }
+      }
+    }
+    (void)setenv("LC_ALL", "C", 1);
+    (void)setenv("LANG", "C", 1);
+    (void)setenv("TZ", "UTC", 1);
+    (void)setenv("SOURCE_DATE_EPOCH", "0", 1);
+    (void)setenv("ZERO_AR_DATE", "1", 1);
+    if (env_key != NULL && env_val != NULL) {
+      (void)setenv(env_key, env_val, 1);
+    }
+    execv(a->items[0], a->items);
+    _exit(127);
+  }
+  int status = 0;
+  for (;;) {
+    pid_t w = waitpid(pid, &status, 0);
+    if (w < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      fprintf(stderr, "lang: error: waitpid failed: %s\n", strerror(errno));
+      return 2;
+    }
+    break;
+  }
+  if (WIFEXITED(status)) {
+    int code = WEXITSTATUS(status);
+    if (code == 0) {
+      return 0;
+    }
+    if (code == 127) {
+      fprintf(stderr, "lang: error: command '%s' could not be executed\n",
+              a->items[0]);
+      return 2;
+    }
+    return 1;
+  }
+  if (WIFSIGNALED(status)) {
+    fprintf(stderr, "lang: error: command '%s' terminated by signal %d\n",
+            a->items[0], WTERMSIG(status));
+    return 1;
+  }
+  return 1;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Clang invocation                                                       */
+/* ---------------------------------------------------------------------- */
+
+static int invoke_clang(const char *clang_path, const char *ll_path,
+                        const char *out_path, int opt_level, const char *seed,
+                        int use_lto, int pgo_generate,
+                        const char *pgo_use_profile,
+                        const char *autofdo_profile, int verbose,
+                        LangLlvmPipelineReport *report) {
+  LangArgv a;
+  argv_init(&a);
+  argv_add(&a, clang_path);
+  argv_add(&a, "-x");
+  argv_add(&a, "ir");
+  argv_addf(&a, "-O%d", opt_level);
+  argv_add(&a, "-Wno-override-module");
+  argv_addf(&a, "-frandom-seed=%s", seed);
+  argv_add(&a, "-fno-ident");
+  if (use_lto) {
+    argv_add(&a, "-flto");
+  }
+  if (pgo_generate) {
+    argv_add(&a, "-fprofile-instr-generate");
+  } else if (pgo_use_profile != NULL && pgo_use_profile[0] != '\0') {
+    argv_addf(&a, "-fprofile-instr-use=%s", pgo_use_profile);
+  }
+  if (autofdo_profile != NULL && autofdo_profile[0] != '\0') {
+    argv_addf(&a, "-fprofile-sample-use=%s", autofdo_profile);
+  }
+  argv_add(&a, "-o");
+  argv_add(&a, out_path);
+  argv_add(&a, ll_path);
+  if (report != NULL) {
+    report->clang_invocations++;
+  }
+  int rc = run_process(&a, NULL, NULL, verbose, 0);
+  argv_free(&a);
+  return rc;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Pipeline context                                                       */
+/* ---------------------------------------------------------------------- */
+
+typedef struct PipelineCtx {
+  char *out_dir;
+  char *workdir;
+  char *ll_path;
+  char *link_out;
+  char *bolt_out;
+  char *auto_raw_path;
+} PipelineCtx;
+
+static void ctx_dispose(PipelineCtx *ctx, int keep_temps,
+                        LangLlvmPipelineReport *report) {
+  if (ctx == NULL) {
+    return;
+  }
+  if (ctx->workdir != NULL) {
+    if (keep_temps) {
+      fprintf(stderr,
+              "lang: llvm pipeline: retained temporary files in '%s'\n",
+              ctx->workdir);
+      if (report != NULL) {
+        snprintf(report->retained_work_dir,
+                 sizeof(report->retained_work_dir), "%s", ctx->workdir);
+      }
+    } else {
+      if (ctx->ll_path != NULL) {
+        (void)unlink(ctx->ll_path);
+      }
+      if (ctx->link_out != NULL) {
+        (void)unlink(ctx->link_out);
+      }
+      if (ctx->bolt_out != NULL) {
+        (void)unlink(ctx->bolt_out);
+      }
+      (void)rmdir(ctx->workdir);
+    }
+  }
+  free(ctx->out_dir);
+  free(ctx->workdir);
+  free(ctx->ll_path);
+  free(ctx->link_out);
+  free(ctx->bolt_out);
+  free(ctx->auto_raw_path);
+  memset(ctx, 0, sizeof(*ctx));
+}
+
+/* ---------------------------------------------------------------------- */
+/* Core pipeline                                                          */
+/* ---------------------------------------------------------------------- */
+
+static int validate_options(const LangLlvmPipelineOptions *opts) {
+  if (opts->opt_level < 0 || opts->opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  if (opts->input_kind != LANG_LLVM_INPUT_AUTO &&
+      opts->input_kind != LANG_LLVM_INPUT_SOURCE &&
+      opts->input_kind != LANG_LLVM_INPUT_IR) {
+    fprintf(stderr, "lang: error: invalid LLVM pipeline input kind\n");
+    return 2;
+  }
+  if (opts->pgo_mode != LANG_LLVM_PGO_NONE &&
+      opts->pgo_mode != LANG_LLVM_PGO_GENERATE &&
+      opts->pgo_mode != LANG_LLVM_PGO_USE) {
+    fprintf(stderr, "lang: error: invalid LLVM pipeline PGO mode\n");
+    return 2;
+  }
+  if (opts->train_argc < 0 || (opts->train_argc > 0 && opts->train_argv == NULL)) {
+    fprintf(stderr, "lang: error: invalid PGO training arguments\n");
+    return 2;
+  }
+  if (opts->pgo_train && opts->pgo_mode != LANG_LLVM_PGO_GENERATE) {
+    fprintf(stderr,
+            "lang: error: PGO training requires --pgo=generate mode\n");
+    return 2;
+  }
+  if (opts->pgo_mode == LANG_LLVM_PGO_GENERATE &&
+      (opts->pgo_profile_path == NULL || opts->pgo_profile_path[0] == '\0')) {
+    fprintf(stderr,
+            "lang: error: PGO generate mode requires a profile output path\n");
+    return 2;
+  }
+  if (opts->pgo_mode == LANG_LLVM_PGO_USE &&
+      (opts->pgo_profile_path == NULL || opts->pgo_profile_path[0] == '\0')) {
+    fprintf(stderr, "lang: error: PGO use mode requires a profile path\n");
+    return 2;
+  }
+  return 0;
+}
+
+static int run_pipeline(const LangIrModule *mod, const char *input_path,
+                        const char *out_path,
+                        const LangLlvmPipelineOptions *options,
+                        LangLlvmPipelineReport *report) {
+  LangLlvmPipelineOptions defaults;
+  if (options == NULL) {
+    lang_llvm_pipeline_options_init(&defaults);
+    options = &defaults;
+  }
+  LangLlvmPipelineReport local_report;
+  LangLlvmPipelineReport *rep = report != NULL ? report : &local_report;
+  lang_llvm_pipeline_report_init(rep);
+
+  if (out_path == NULL || out_path[0] == '\0') {
+    fprintf(stderr, "lang: error: missing output path\n");
+    return 2;
+  }
+  if (mod == NULL && (input_path == NULL || input_path[0] == '\0')) {
+    fprintf(stderr, "lang: error: missing input path or module\n");
+    return 2;
+  }
+  int vrc = validate_options(options);
+  if (vrc != 0) {
+    return vrc;
+  }
+
+  const char *seed = options->random_seed;
+  if (seed == NULL || seed[0] == '\0') {
+    seed = LANG_LLVM_PIPELINE_DEFAULT_SEED;
+  }
+
+  PipelineCtx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  char *out_base = NULL;
+  int result = 1;
+
+  if (split_out_path(out_path, &ctx.out_dir, &out_base) != 0) {
+    fprintf(stderr, "lang: error: out of memory\n");
+    return 2;
+  }
+  char *work_template = join_path(ctx.out_dir, ".lang-llvm-XXXXXX");
+  if (work_template == NULL) {
+    fprintf(stderr, "lang: error: out of memory\n");
+    free(out_base);
+    free(ctx.out_dir);
+    return 2;
+  }
+  char *workdir = mkdtemp(work_template);
+  if (workdir == NULL) {
+    fprintf(stderr, "lang: error: cannot create temp directory in '%s': %s\n",
+            ctx.out_dir, strerror(errno));
+    free(work_template);
+    free(out_base);
+    free(ctx.out_dir);
+    return 2;
+  }
+  ctx.workdir = work_template;
+  ctx.ll_path = join_path(ctx.workdir, "input.ll");
+  ctx.link_out = join_path(ctx.workdir, "linked.bin");
+  ctx.bolt_out = join_path(ctx.workdir, "bolted.bin");
+  if (ctx.ll_path == NULL || ctx.link_out == NULL || ctx.bolt_out == NULL) {
+    fprintf(stderr, "lang: error: out of memory\n");
+    free(out_base);
+    ctx_dispose(&ctx, 0, rep);
+    return 2;
+  }
+  free(out_base);
+  out_base = NULL;
+
+  /* Produce textual LLVM IR inside the work directory. */
+  if (mod != NULL) {
+    rep->input_was_ir = 0;
+    int erc = emit_module_ir_file(mod, ctx.ll_path, options->opt_level);
+    if (erc != 0) {
+      result = erc;
+      goto cleanup;
+    }
+  } else {
+    int as_ir = 0;
+    if (options->input_kind == LANG_LLVM_INPUT_IR) {
+      as_ir = 1;
+    } else if (options->input_kind == LANG_LLVM_INPUT_SOURCE) {
+      as_ir = 0;
+    } else {
+      as_ir = looks_like_llvm_ir(input_path);
+    }
+    if (as_ir) {
+      rep->input_was_ir = 1;
+      int crc = copy_file_bytes(input_path, ctx.ll_path);
+      if (crc != 0) {
+        result = crc;
+        goto cleanup;
+      }
+    } else {
+      rep->input_was_ir = 0;
+      LangIrModule *irm = NULL;
+      int crc = compile_source_to_module(input_path, options->opt_level, &irm);
+      if (crc != 0) {
+        result = crc;
+        goto cleanup;
+      }
+      int erc = emit_module_ir_file(irm, ctx.ll_path, options->opt_level);
+      lang_ir_module_free(irm);
+      if (erc != 0) {
+        result = erc;
+        goto cleanup;
+      }
+    }
+  }
+
+  /* Resolve external tools once; optional tools may be missing. */
+  char clang_path[LANG_LLVM_TOOL_PATH_MAX];
+  char profdata_path[LANG_LLVM_TOOL_PATH_MAX];
+  char bolt_path[LANG_LLVM_TOOL_PATH_MAX];
+  if (!resolve_tool(options->clang_path, "CLANG", "clang", clang_path,
+                    sizeof(clang_path))) {
+    fprintf(stderr,
+            "lang: error: LLVM pipeline cannot find 'clang' "
+            "(set CLANG or options->clang_path)\n");
+    result = 1;
+    goto cleanup;
+  }
+  rep->clang_available = 1;
+  rep->llvm_profdata_available =
+      resolve_tool(options->llvm_profdata_path, "LLVM_PROFDATA",
+                   "llvm-profdata", profdata_path, sizeof(profdata_path));
+  rep->llvm_bolt_available =
+      resolve_tool(options->llvm_bolt_path, "LLVM_BOLT", "llvm-bolt",
+                   bolt_path, sizeof(bolt_path));
+
+  /* Profile availability checks and explicit fallback statuses. */
+  int want_autofdo = 0;
+  const char *autofdo_path = options->autofdo_profile_path;
+  if (autofdo_path != NULL && autofdo_path[0] != '\0') {
+    if (is_regular_readable(autofdo_path)) {
+      want_autofdo = 1;
+    } else {
+      fprintf(stderr,
+              "lang: warning: AutoFDO sample profile '%s' is not readable; "
+              "skipping AutoFDO\n",
+              autofdo_path);
+    }
+  }
+  int want_pgo_use = 0;
+  if (options->pgo_mode == LANG_LLVM_PGO_USE) {
+    if (is_regular_readable(options->pgo_profile_path)) {
+      want_pgo_use = 1;
+    } else {
+      fprintf(stderr,
+              "lang: warning: PGO profile '%s' is not readable; "
+              "falling back to a non-PGO build\n",
+              options->pgo_profile_path);
+      rep->pgo = LANG_LLVM_STAGE_FALLBACK;
+    }
+  }
+  int pgo_generate = options->pgo_mode == LANG_LLVM_PGO_GENERATE;
+
+  /* Compile and link with clang, retrying without optional optimization
+   * stages if a stage fails (LTO plugin missing, incompatible profile, ...). */
+  int use_lto = options->lto ? 1 : 0;
+  int use_pgo_use = want_pgo_use;
+  int use_autofdo = want_autofdo;
+  int build_rc = 1;
+  for (;;) {
+    (void)unlink(ctx.link_out);
+    build_rc = invoke_clang(clang_path, ctx.ll_path, ctx.link_out,
+                            options->opt_level, seed, use_lto, pgo_generate,
+                            use_pgo_use ? options->pgo_profile_path : NULL,
+                            use_autofdo ? autofdo_path : NULL,
+                            options->verbose, rep);
+    if (build_rc == 0 || build_rc != 1) {
+      break;
+    }
+    if (use_autofdo) {
+      fprintf(stderr,
+              "lang: warning: clang failed with AutoFDO enabled; "
+              "retrying without AutoFDO\n");
+      use_autofdo = 0;
+      continue;
+    }
+    if (use_pgo_use) {
+      fprintf(stderr,
+              "lang: warning: clang failed with PGO profile; "
+              "retrying without PGO\n");
+      use_pgo_use = 0;
+      continue;
+    }
+    if (use_lto) {
+      fprintf(stderr,
+              "lang: warning: clang LTO link failed; "
+              "retrying without LTO\n");
+      use_lto = 0;
+      continue;
+    }
+    break;
+  }
+  if (build_rc != 0) {
+    if (options->lto) {
+      rep->lto = LANG_LLVM_STAGE_FAILED;
+    }
+    if (want_autofdo) {
+      rep->autofdo = LANG_LLVM_STAGE_FAILED;
+    }
+    if (want_pgo_use || pgo_generate) {
+      rep->pgo = LANG_LLVM_STAGE_FAILED;
+    }
+    fprintf(stderr, "lang: error: clang failed to build '%s'\n", out_path);
+    result = 1;
+    goto cleanup;
+  }
+  rep->lto = options->lto != 0
+                 ? (use_lto ? LANG_LLVM_STAGE_USED : LANG_LLVM_STAGE_FALLBACK)
+                 : LANG_LLVM_STAGE_SKIPPED;
+  if (want_autofdo) {
+    rep->autofdo = use_autofdo ? LANG_LLVM_STAGE_USED
+                               : LANG_LLVM_STAGE_FALLBACK;
+  }
+  if (want_pgo_use) {
+    rep->pgo = use_pgo_use ? LANG_LLVM_STAGE_USED : LANG_LLVM_STAGE_FALLBACK;
+  }
+
+  /* PGO generation: train the instrumented binary and merge the raw profile
+   * with llvm-profdata when available. */
+  if (pgo_generate) {
+    rep->pgo_instrumented = 1;
+    if (!options->pgo_train) {
+      rep->pgo = LANG_LLVM_STAGE_USED;
+    } else {
+      const char *raw_path = options->pgo_raw_profile_path;
+      char *auto_raw = NULL;
+      if (raw_path == NULL || raw_path[0] == '\0') {
+        auto_raw = concat_strings(options->pgo_profile_path, ".raw");
+        if (auto_raw == NULL) {
+          fprintf(stderr, "lang: error: out of memory\n");
+          result = 2;
+          goto cleanup;
+        }
+        ctx.auto_raw_path = auto_raw;
+        raw_path = auto_raw;
+      }
+      (void)unlink(raw_path);
+      LangArgv train;
+      argv_init(&train);
+      argv_add(&train, ctx.link_out);
+      for (int i = 0; i < options->train_argc; i++) {
+        if (options->train_argv == NULL || options->train_argv[i] == NULL) {
+          argv_free(&train);
+          fprintf(stderr, "lang: error: invalid PGO training arguments\n");
+          result = 2;
+          goto cleanup;
+        }
+        argv_add(&train, options->train_argv[i]);
+      }
+      int trc = run_process(&train, "LLVM_PROFILE_FILE", raw_path,
+                            options->verbose, 1);
+      argv_free(&train);
+      if (trc != 0) {
+        fprintf(stderr, "lang: error: PGO training run failed\n");
+        result = 1;
+        goto cleanup;
+      }
+      rep->pgo_trained = 1;
+      if (!is_nonempty_file(raw_path)) {
+        fprintf(stderr,
+                "lang: error: PGO training run produced no raw profile '%s'\n",
+                raw_path);
+        result = 1;
+        goto cleanup;
+      }
+      if (!rep->llvm_profdata_available) {
+        fprintf(stderr,
+                "lang: warning: llvm-profdata not found; skipping profile "
+                "merge (raw profile kept at '%s')\n",
+                raw_path);
+        rep->pgo = LANG_LLVM_STAGE_FALLBACK;
+        rep->pgo_profile_written = 0;
+      } else {
+        (void)unlink(options->pgo_profile_path);
+        LangArgv merge;
+        argv_init(&merge);
+        argv_add(&merge, profdata_path);
+        argv_add(&merge, "merge");
+        argv_add(&merge, "-sparse");
+        argv_add(&merge, raw_path);
+        argv_add(&merge, "-o");
+        argv_add(&merge, options->pgo_profile_path);
+        int mrc = run_process(&merge, NULL, NULL, options->verbose, 0);
+        argv_free(&merge);
+        if (mrc != 0) {
+          fprintf(stderr, "lang: error: llvm-profdata merge failed\n");
+          result = 1;
+          goto cleanup;
+        }
+        rep->pgo_profile_written = 1;
+        rep->pgo = LANG_LLVM_STAGE_USED;
+        if (auto_raw != NULL) {
+          (void)unlink(auto_raw);
+        }
+      }
+    }
+  }
+
+  /* BOLT post-link optimization, skipped or fallen back when unavailable. */
+  const char *final_path = ctx.link_out;
+  if (options->bolt) {
+    if (!rep->llvm_bolt_available) {
+      fprintf(stderr,
+              "lang: warning: llvm-bolt not found; skipping BOLT\n");
+      rep->bolt = LANG_LLVM_STAGE_SKIPPED;
+    } else {
+      (void)unlink(ctx.bolt_out);
+      LangArgv bolt;
+      argv_init(&bolt);
+      argv_add(&bolt, bolt_path);
+      argv_add(&bolt, ctx.link_out);
+      argv_add(&bolt, "-o");
+      argv_add(&bolt, ctx.bolt_out);
+      argv_add(&bolt, "-reorder-blocks=ext-tsp");
+      argv_add(&bolt, "-reorder-functions=hfsort");
+      argv_add(&bolt, "-split-functions");
+      if (options->bolt_profile_path != NULL &&
+          options->bolt_profile_path[0] != '\0') {
+        if (is_regular_readable(options->bolt_profile_path)) {
+          argv_addf(&bolt, "-data=%s", options->bolt_profile_path);
+        } else {
+          fprintf(stderr,
+                  "lang: warning: BOLT profile '%s' is not readable; "
+                  "running llvm-bolt without profile\n",
+                  options->bolt_profile_path);
+        }
+      }
+      int brc = run_process(&bolt, NULL, NULL, options->verbose, 0);
+      argv_free(&bolt);
+      if (brc == 0 && is_nonempty_file(ctx.bolt_out)) {
+        final_path = ctx.bolt_out;
+        rep->bolt = LANG_LLVM_STAGE_USED;
+      } else {
+        fprintf(stderr,
+                "lang: warning: llvm-bolt failed; falling back to the "
+                "pre-BOLT executable\n");
+        (void)unlink(ctx.bolt_out);
+        rep->bolt = LANG_LLVM_STAGE_FALLBACK;
+      }
+    }
+  }
+
+  if (chmod(final_path, 0755) != 0) {
+    fprintf(stderr, "lang: error: cannot chmod '%s': %s\n", final_path,
+            strerror(errno));
+    result = 2;
+    goto cleanup;
+  }
+  if (rename(final_path, out_path) != 0) {
+    fprintf(stderr, "lang: error: cannot install '%s': %s\n", out_path,
+            strerror(errno));
+    result = 2;
+    goto cleanup;
+  }
+  result = 0;
+
+cleanup:
+  ctx_dispose(&ctx, options->keep_temps, rep);
+  return result;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Public entry points                                                    */
+/* ---------------------------------------------------------------------- */
+
+int lang_llvm_pipeline_build_module(const LangIrModule *mod,
+                                    const char *out_path,
+                                    const LangLlvmPipelineOptions *options,
+                                    LangLlvmPipelineReport *report) {
+  if (mod == NULL) {
+    fprintf(stderr, "lang: error: missing LLVM pipeline module\n");
+    if (report != NULL) {
+      lang_llvm_pipeline_report_init(report);
+    }
+    return 2;
+  }
+  return run_pipeline(mod, NULL, out_path, options, report);
+}
+
+int lang_llvm_pipeline_build_path(const char *input_path, const char *out_path,
+                                  const LangLlvmPipelineOptions *options,
+                                  LangLlvmPipelineReport *report) {
+  return run_pipeline(NULL, input_path, out_path, options, report);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Report printing                                                        */
+/* ---------------------------------------------------------------------- */
+
+static void print_json_string(FILE *out, const char *text) {
+  fputc('"', out);
+  for (const char *p = text; *p != '\0'; p++) {
+    unsigned char c = (unsigned char)*p;
+    switch (c) {
+    case '"':
+      fputs("\\\"", out);
+      break;
+    case '\\':
+      fputs("\\\\", out);
+      break;
+    case '\n':
+      fputs("\\n", out);
+      break;
+    case '\r':
+      fputs("\\r", out);
+      break;
+    case '\t':
+      fputs("\\t", out);
+      break;
+    default:
+      if (c < 0x20u) {
+        fprintf(out, "\\u%04x", (unsigned int)c);
+      } else {
+        fputc((int)c, out);
+      }
+      break;
+    }
+  }
+  fputc('"', out);
+}
+
+void lang_llvm_pipeline_report_print(FILE *out,
+                                     const LangLlvmPipelineReport *report,
+                                     int json) {
+  if (out == NULL || report == NULL) {
+    return;
+  }
+  if (json) {
+    fputs("{\"schema_version\":1,\"input\":", out);
+    print_json_string(out, report->input_was_ir ? "ir" : "source");
+    fputs(",\"lto\":", out);
+    print_json_string(out,
+                      lang_llvm_pipeline_stage_status_name(report->lto));
+    fputs(",\"pgo\":", out);
+    print_json_string(out,
+                      lang_llvm_pipeline_stage_status_name(report->pgo));
+    fputs(",\"autofdo\":", out);
+    print_json_string(out,
+                      lang_llvm_pipeline_stage_status_name(report->autofdo));
+    fputs(",\"bolt\":", out);
+    print_json_string(out,
+                      lang_llvm_pipeline_stage_status_name(report->bolt));
+    fprintf(out,
+            ",\"pgo_instrumented\":%s,\"pgo_trained\":%s,"
+            "\"pgo_profile_written\":%s,\"clang_available\":%s,"
+            "\"llvm_profdata_available\":%s,\"llvm_bolt_available\":%s,"
+            "\"clang_invocations\":%d,\"retained_work_dir\":",
+            report->pgo_instrumented ? "true" : "false",
+            report->pgo_trained ? "true" : "false",
+            report->pgo_profile_written ? "true" : "false",
+            report->clang_available ? "true" : "false",
+            report->llvm_profdata_available ? "true" : "false",
+            report->llvm_bolt_available ? "true" : "false",
+            report->clang_invocations);
+    print_json_string(out, report->retained_work_dir);
+    fputs("}\n", out);
+    return;
+  }
+  fprintf(out,
+          "llvm-pipeline: input=%s lto=%s pgo=%s autofdo=%s bolt=%s "
+          "pgo_instrumented=%d pgo_trained=%d pgo_profile_written=%d "
+          "clang=%s llvm-profdata=%s llvm-bolt=%s clang_invocations=%d",
+          report->input_was_ir ? "ir" : "source",
+          lang_llvm_pipeline_stage_status_name(report->lto),
+          lang_llvm_pipeline_stage_status_name(report->pgo),
+          lang_llvm_pipeline_stage_status_name(report->autofdo),
+          lang_llvm_pipeline_stage_status_name(report->bolt),
+          report->pgo_instrumented, report->pgo_trained,
+          report->pgo_profile_written,
+          report->clang_available ? "yes" : "no",
+          report->llvm_profdata_available ? "yes" : "no",
+          report->llvm_bolt_available ? "yes" : "no",
+          report->clang_invocations);
+  if (report->retained_work_dir[0] != '\0') {
+    fprintf(out, " retained_work_dir=%s", report->retained_work_dir);
+  }
+  fputc('\n', out);
+}
