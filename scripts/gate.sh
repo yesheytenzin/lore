@@ -232,6 +232,8 @@ step "backend foundation suites"
 "$PYTHON" tests/backend/test_fast_dev.py
 "$PYTHON" tests/backend/test_min_size.py
 "$PYTHON" tests/build/test_link_pipeline.py
+"$PYTHON" tests/build/test_shared_link.py
+"$PYTHON" tests/backend/test_size_pass_link.py
 "$PYTHON" tests/build/test_llvm_pipeline.py
 "$PYTHON" tests/unit/test_llvm_emit.py
 "$PYTHON" tests/runtime/test_librt.py
