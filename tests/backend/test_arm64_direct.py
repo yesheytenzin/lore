@@ -32,6 +32,7 @@ HARNESS = ROOT / "tests" / "backend" / "arm64_direct_harness.c"
 BACKEND_C = [
     SRC / "backend" / "arm64.c",
     SRC / "backend" / "arm64_direct.c",
+    SRC / "backend" / "dwarf_line.c",
 ]
 FRONTEND_C = sorted((SRC / "frontend").glob("*.c"))
 IR_C = [
@@ -169,7 +170,7 @@ def check_object(data: bytes):
     sections = parse_sections(data, hdr)
     names = [s["name"] for s in sections]
     for want in ("", ".text", ".data", ".bss", ".symtab", ".strtab",
-                 ".shstrtab", ".rela.text"):
+                 ".shstrtab", ".rela.text", ".debug_line"):
         if want not in names:
             fail(f"object missing section {want!r}: {names}")
     by_name = {s["name"]: s for s in sections}
@@ -177,6 +178,11 @@ def check_object(data: bytes):
         fail("empty .text")
     if by_name[".bss"]["type"] != 8:
         fail(".bss must be NOBITS")
+    if ".rela.data" in names:
+        fail("unexpected .rela.data: ARM64 data has no absolute relocations")
+    dbg = by_name[".debug_line"]
+    if dbg["type"] != 1 or dbg["flags"] != 0 or dbg["size"] == 0:
+        fail(f"bad .debug_line section metadata: {dbg}")
     rela = by_name[".rela.text"]
     if rela["type"] != 4 or rela["entsize"] != 24:
         fail("bad .rela.text")
@@ -196,8 +202,25 @@ def check_executable(data: bytes):
     hdr = parse_ehdr(data)
     if hdr["type"] != ET_EXEC:
         fail(f"exe e_type={hdr['type']}, expected ET_EXEC")
-    if hdr["phoff"] != 64 or hdr["shoff"] != 0 or hdr["shnum"] != 0:
+    if hdr["phoff"] != 64 or hdr["shentsize"] != 64:
         fail("freestanding executable header layout unexpected")
+    if hdr["shoff"] == 0 or hdr["shnum"] != 7 or hdr["shstrndx"] != 6:
+        fail(f"executable section metadata unexpected: "
+             f"shoff={hdr['shoff']} shnum={hdr['shnum']} "
+             f"shstrndx={hdr['shstrndx']}")
+    sections = parse_sections(data, hdr)
+    names = [s["name"] for s in sections]
+    want_names = ["", ".text", ".rodata", ".data", ".bss", ".debug_line",
+                  ".shstrtab"]
+    if names != want_names:
+        fail(f"executable section names {names}, expected {want_names}")
+    by_name = {s["name"]: s for s in sections}
+    if by_name[".debug_line"]["type"] != 1 or \
+            by_name[".debug_line"]["flags"] != 0 or \
+            by_name[".debug_line"]["size"] == 0:
+        fail(f"bad executable .debug_line: {by_name['.debug_line']}")
+    if by_name[".text"]["flags"] != 0x6 or by_name[".text"]["size"] == 0:
+        fail(f"bad executable .text: {by_name['.text']}")
     phdrs = parse_phdrs(data, hdr)
     if len(phdrs) != 2:
         fail(f"expected 2 PT_LOAD segments, got {len(phdrs)}")
@@ -236,8 +259,8 @@ def check_readelf(tmp: Path, obj: Path, exe: Path):
     if res.returncode != 0:
         fail(f"readelf object sections failed: {res.stderr}")
     for marker in (".text", ".data", ".bss", ".symtab", ".rela.text",
-                   "main", "R_AARCH64_CALL26", "R_AARCH64_ADR_PRE",
-                   "R_AARCH64_ADD_ABS"):
+                   ".debug_line", "main", "R_AARCH64_CALL26",
+                   "R_AARCH64_ADR_PRE", "R_AARCH64_ADD_ABS"):
         if marker not in res.stdout:
             fail(f"readelf object output missing {marker}")
     res = run([readelf, "-h", "-l", exe])
@@ -248,6 +271,95 @@ def check_readelf(tmp: Path, obj: Path, exe: Path):
     if "INTERP" in res.stdout:
         fail("executable contains PT_INTERP")
     print("readelf validation: OK")
+
+
+def readelf_decoded(path: Path) -> str:
+    readelf = shutil.which("readelf")
+    if not readelf:
+        return ""
+    res = run([readelf, "--debug-dump=decodedline", str(path)])
+    if res.returncode != 0:
+        fail(f"readelf --debug-dump=decodedline failed: {res.stderr}")
+    return res.stdout
+
+
+def readelf_rawline(path: Path) -> str:
+    readelf = shutil.which("readelf")
+    if not readelf:
+        return ""
+    res = run([readelf, "--debug-dump=rawline", str(path)])
+    if res.returncode != 0:
+        fail(f"readelf --debug-dump=rawline failed: {res.stderr}")
+    return res.stdout
+
+
+def check_debug_lines(tmp: Path, harness: Path):
+    if not shutil.which("readelf"):
+        print("readelf not found: skipping DWARF line-table checks")
+        return
+    src = tmp / "debug-sample.lore"
+    src.write_text(
+        "fn add(a: i32, b: i32) -> i32 {\n"
+        "    i32 x = a + b;\n"
+        "    return x * 2;\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    i32 y = add(2, 3);\n"
+        "    print_i32(y);\n"
+        "    print_nl();\n"
+        "    return 0;\n"
+        "}\n"
+        "\n"
+        "\n", encoding="utf-8")
+    obj = tmp / "debug-sample.o"
+    exe = tmp / "debug-sample.elf"
+    emit(harness, ["emit-obj", str(src), str(obj)])
+    emit(harness, ["emit-exe", str(src), str(exe)])
+
+    # Absolute source path must not leak host directories: leaf only.
+    for path, executable in ((obj, False), (exe, True)):
+        dec = readelf_decoded(path)
+        for line in ("2", "3", "6", "7", "8", "9"):
+            if f"debug-sample.lore" not in dec:
+                fail(f"missing debug file name in decodedline:\n{dec}")
+        if str(tmp) in dec:
+            fail(f"absolute host path leaked into .debug_line:\n{dec}")
+        # Parse line rows with file/line/address columns.
+        rows = []
+        import re
+        for row in dec.splitlines():
+            m = re.match(r"^\s*\S+\s+(\d+|-)\s+(0x[0-9a-fA-F]+)\b", row)
+            if m:
+                rows.append((m.group(1), int(m.group(2), 16)))
+        present = {ln for ln, _addr in rows}
+        for line in ("2", "3", "6", "7", "8", "9"):
+            if line not in present:
+                fail(f"missing source line {line}: {sorted(present)}\n{dec}")
+        addrs = [a for _ln, a in rows if _ln != "-"]
+        if not addrs:
+            fail(f"no debug line addresses:\n{dec}")
+        if executable:
+            if any(a < 0x400000 for a in addrs):
+                fail(f"executable debug addresses not virtual: {addrs[:4]}")
+        else:
+            if any(a >= 0x400000 for a in addrs):
+                fail(f"object debug addresses not .text-relative: {addrs[:4]}")
+        raw = readelf_rawline(path)
+        if "debug-sample.lore" not in raw:
+            fail(f"missing file name in rawline:\n{raw}")
+
+    # Relative path policy: normalized relative path retained (directory+leaf).
+    rel_obj = tmp / "relative.o"
+    res = run([str(harness), "emit-obj", "tests/vm/hello.lore",
+               str(rel_obj)], cwd=str(ROOT))
+    if res.returncode != 0:
+        fail(f"relative-path emit failed: {res.stderr}")
+    raw_rel = readelf_rawline(rel_obj)
+    if "tests/vm" not in raw_rel or "hello.lore" not in raw_rel:
+        fail(f"relative source directory was not preserved:\n{raw_rel}")
+    # Fallback file name when no source path is attached is exercised by
+    # direct_arm64_emit_object tests in the C harness ("input.lore").
+    print("DWARF .debug_line checks: OK")
 
 
 def run_binary(qemu: str, path: Path):
@@ -462,6 +574,7 @@ def main() -> int:
             fail(f"hello executable {len(h1)} bytes exceeds 4 KiB budget")
         print(f"hello ELF size: {len(h1)} bytes, entry={hdr['entry']:#x}")
         check_readelf(tmp, obj1, hello1)
+        check_debug_lines(tmp, harness)
 
         # 4. Execution (qemu-aarch64-static) + optional x86-64 parity.
         qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")

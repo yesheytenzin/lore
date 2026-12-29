@@ -9,12 +9,40 @@
 #include "arm64_direct.h"
 
 #include "arm64.h"
+#include "dwarf_line.h"
 
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* The standalone IR test drivers may link arm64_direct.c without
+ * dwarf_line.c.  Weak declarations let those links succeed while the full
+ * compiler (and the regular harness build) uses the real deterministic
+ * line-table builder. */
+#if defined(__GNUC__)
+#define DIRECT_ARM64_WEAK_DWARF 1
+extern int dwarf_line_builder_new(const DwarfLineOptions *options,
+                                  DwarfLineBuilder **out_builder)
+    __attribute__((weak));
+extern void dwarf_line_builder_free(DwarfLineBuilder *builder)
+    __attribute__((weak));
+extern int dwarf_line_add_file(DwarfLineBuilder *builder, const char *path,
+                               uint32_t *out_file) __attribute__((weak));
+extern int dwarf_line_add_row(DwarfLineBuilder *builder, uint32_t file,
+                              uint64_t address, uint32_t line,
+                              uint32_t column) __attribute__((weak));
+extern int dwarf_line_end_sequence(DwarfLineBuilder *builder,
+                                   uint64_t end_address)
+    __attribute__((weak));
+extern int dwarf_line_build(const DwarfLineBuilder *builder,
+                            uint8_t **out_buf, size_t *out_len)
+    __attribute__((weak));
+extern void dwarf_line_free_buffer(uint8_t *buf) __attribute__((weak));
+extern int dwarf_line_normalize_path(const char *path, char *out,
+                                     size_t out_cap) __attribute__((weak));
+#endif
 
 /* IEEE-754 double bit constants shared by the soft-float helpers. */
 #define F64_QNAN UINT64_C(0x7ff8000000000000)
@@ -106,6 +134,13 @@ typedef struct CodeSym {
   int emitted;
 } CodeSym;
 
+typedef struct DLineRow {
+  size_t off; /* offset within .text */
+  uint32_t line;
+  uint32_t col;
+  size_t seq; /* per-function sequence ordinal */
+} DLineRow;
+
 typedef struct Cg {
   A64Code *code;
   Buf data;
@@ -124,6 +159,15 @@ typedef struct Cg {
   A64Label trap_r0003;
   A64Label trap_assert;
   A64Label trap_oom;
+  /* DWARF .debug_line source rows, recorded as code is emitted. */
+  DLineRow *dline_rows;
+  size_t n_dline_rows;
+  size_t cap_dline_rows;
+  size_t *dline_ends;
+  size_t n_dline_ends;
+  size_t cap_dline_ends;
+  /* Source path for deterministic .debug_line file entries. */
+  const char *source_path;
 } Cg;
 
 static void cg_fail(Cg *cg, const char *msg) {
@@ -158,6 +202,61 @@ static char *dup_name(const char *name) {
   }
   copy[n] = '\0';
   return copy;
+}
+
+/* ---------------------------------------------------------------------- */
+/* DWARF .debug_line row collection                                       */
+/* ---------------------------------------------------------------------- */
+
+/* Record that the code emitted at [off, current code end) corresponds to the
+ * instruction's source line/column.  Callers invoke this only after an
+ * instruction emitted at least one byte, so zero-code instructions (labels,
+ * nops, pops) never create rows. */
+static void cg_record_line(Cg *cg, size_t off, uint32_t line, uint32_t col) {
+  if (cg->failed || line == 0u || off >= a64_code_size(cg->code)) {
+    return;
+  }
+  if (cg->n_dline_rows > 0u) {
+    DLineRow *prev = &cg->dline_rows[cg->n_dline_rows - 1u];
+    if (prev->seq == cg->n_dline_ends && prev->off == off) {
+      return; /* never emit duplicate-address rows */
+    }
+  }
+  if (cg->n_dline_rows == cg->cap_dline_rows) {
+    size_t nc = cg->cap_dline_rows == 0u ? 64u : cg->cap_dline_rows * 2u;
+    DLineRow *grown =
+        (DLineRow *)realloc(cg->dline_rows, nc * sizeof(DLineRow));
+    if (grown == NULL) {
+      cg_fail(cg, "out of memory recording debug lines");
+      return;
+    }
+    cg->dline_rows = grown;
+    cg->cap_dline_rows = nc;
+  }
+  DLineRow *row = &cg->dline_rows[cg->n_dline_rows++];
+  row->off = off;
+  row->line = line;
+  row->col = col;
+  row->seq = cg->n_dline_ends;
+}
+
+/* Close the current function's line sequence at the current code offset. */
+static void cg_end_debug_sequence(Cg *cg) {
+  if (cg->failed) {
+    return;
+  }
+  if (cg->n_dline_ends == cg->cap_dline_ends) {
+    size_t nc = cg->cap_dline_ends == 0u ? 16u : cg->cap_dline_ends * 2u;
+    size_t *grown =
+        (size_t *)realloc(cg->dline_ends, nc * sizeof(size_t));
+    if (grown == NULL) {
+      cg_fail(cg, "out of memory recording debug sequences");
+      return;
+    }
+    cg->dline_ends = grown;
+    cg->cap_dline_ends = nc;
+  }
+  cg->dline_ends[cg->n_dline_ends++] = a64_code_size(cg->code);
 }
 
 static int cg_add_dsym(Cg *cg, const char *name, int sec, size_t off,
@@ -1878,6 +1977,7 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
       continue;
     }
     const LangIrInstr *in = &fn->instrs[pos];
+    size_t line_off = a64_code_size(cg->code);
     switch (in->op) {
       case LIR_NOP:
         break;
@@ -2246,6 +2346,12 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         cg_fail(cg, "unsupported instruction in direct arm64 backend");
         break;
     }
+    if (!cg->failed && a64_code_size(cg->code) > line_off) {
+      cg_record_line(cg, line_off, in->line, in->col);
+    }
+    if (cg->failed) {
+      break;
+    }
   }
   if (!cg->failed) {
     if (fn->ret_type == LIR_T_VOID) {
@@ -2258,6 +2364,7 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
     TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
     e_ret(cg);
   }
+  cg_end_debug_sequence(cg);
 cleanup:
   free(g.ulabels);
   free(g.ulabel_def);
@@ -3765,6 +3872,8 @@ static void cg_free(Cg *cg) {
     free(cg->csyms[i].name);
   }
   free(cg->csyms);
+  free(cg->dline_rows);
+  free(cg->dline_ends);
   memset(cg, 0, sizeof(*cg));
 }
 
@@ -3782,6 +3891,7 @@ static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
                     Cg *cg, int need_main, int emit_startup) {
   memset(cg, 0, sizeof(*cg));
   cg->issues = issues;
+  cg->source_path = mod != NULL ? mod->source_path : NULL;
   int main_idx = cg_find_main(mod);
   if ((need_main || emit_startup) && main_idx < 0) {
     (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
@@ -3942,6 +4052,161 @@ static int cg_write_asm(Cg *cg, FILE *out) {
 /* ELF64 object and executable emission via arm64.{h,c}                   */
 /* ---------------------------------------------------------------------- */
 
+/* Build the deterministic .debug_line image.  For objects addresses are
+ * .text-relative offsets; for executables they are final virtual addresses
+ * (DIRECT_ARM64_BASE_VADDR + code file offset).  The filename policy matches
+ * direct_x64: a safe relative normalized source path, otherwise the leaf of
+ * an absolute path, otherwise the deterministic fallback "input.lore". */
+static int cg_build_debug_line(Cg *cg, int for_exec, size_t code_file_off,
+                               uint8_t **out_buf, size_t *out_len) {
+  *out_buf = NULL;
+  *out_len = 0u;
+#if defined(DIRECT_ARM64_WEAK_DWARF)
+  if (dwarf_line_builder_new == NULL || dwarf_line_builder_free == NULL ||
+      dwarf_line_add_file == NULL || dwarf_line_add_row == NULL ||
+      dwarf_line_end_sequence == NULL || dwarf_line_build == NULL ||
+      dwarf_line_free_buffer == NULL) {
+    return 0; /* dwarf_line.c is not linked in this standalone driver */
+  }
+#endif
+  DwarfLineOptions opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.flags = DWARF_LINE_OPT_NORMALIZE_PATHS;
+  DwarfLineBuilder *builder = NULL;
+  int rc = dwarf_line_builder_new(&opts, &builder);
+  if (rc != DWARF_LINE_OK) {
+    cg_fail(cg, "failed to create DWARF line builder");
+    return 1;
+  }
+  const char *debug_file = "input.lore";
+  char rel_buf[512];
+  if (cg->source_path != NULL && cg->source_path[0] != '\0' &&
+      dwarf_line_normalize_path != NULL) {
+    const char *p = cg->source_path;
+    int absolute = (*p == '/' || *p == '\\') ? 1 : 0;
+    if (!absolute && strlen(p) < sizeof(rel_buf) &&
+        dwarf_line_normalize_path(p, rel_buf, sizeof(rel_buf)) ==
+            DWARF_LINE_OK) {
+      debug_file = rel_buf;
+    } else {
+      /* Absolute paths must not leak host directories into reproducible
+       * artifacts; keep only the leaf filename. */
+      const char *leaf = p;
+      for (const char *q = p; *q != '\0'; q++) {
+        if (*q == '/' || *q == '\\') {
+          leaf = q + 1;
+        }
+      }
+      if (*leaf != '\0' && strlen(leaf) < sizeof(rel_buf) &&
+          dwarf_line_normalize_path(leaf, rel_buf, sizeof(rel_buf)) ==
+              DWARF_LINE_OK) {
+        debug_file = rel_buf;
+      }
+    }
+  }
+  uint32_t file = 0u;
+  rc = dwarf_line_add_file(builder, debug_file, &file);
+  if (rc != DWARF_LINE_OK) {
+    dwarf_line_builder_free(builder);
+    cg_fail(cg, "failed to add DWARF debug file");
+    return 1;
+  }
+  size_t text_len = a64_code_size(cg->code);
+  uint64_t base = for_exec
+                      ? (uint64_t)DIRECT_ARM64_BASE_VADDR +
+                            (uint64_t)code_file_off
+                      : 0u;
+  uint64_t text_end = base + (uint64_t)text_len;
+  size_t ri = 0u;
+  for (size_t seq = 0u; seq < cg->n_dline_ends; seq++) {
+    size_t first = ri;
+    while (ri < cg->n_dline_rows && cg->dline_rows[ri].seq == seq) {
+      ri++;
+    }
+    if (ri == first) {
+      continue;
+    }
+    uint64_t last_addr = 0u;
+    int have_row = 0;
+    for (size_t k = first; k < ri; k++) {
+      const DLineRow *row = &cg->dline_rows[k];
+      if (row->off >= text_len) {
+        continue;
+      }
+      uint64_t addr = base + (uint64_t)row->off;
+      if (have_row && addr <= last_addr) {
+        continue;
+      }
+      rc = dwarf_line_add_row(builder, file, addr, row->line, row->col);
+      if (rc != DWARF_LINE_OK) {
+        dwarf_line_builder_free(builder);
+        cg_fail(cg, "failed to record DWARF debug line row");
+        return 1;
+      }
+      last_addr = addr;
+      have_row = 1;
+    }
+    if (!have_row) {
+      continue;
+    }
+    uint64_t end_addr = base + (uint64_t)cg->dline_ends[seq];
+    if (end_addr > text_end) {
+      end_addr = text_end;
+    }
+    if (end_addr <= last_addr) {
+      end_addr = last_addr + 1u;
+      if (end_addr > text_end) {
+        end_addr = text_end;
+      }
+    }
+    if (end_addr <= last_addr) {
+      continue;
+    }
+    rc = dwarf_line_end_sequence(builder, end_addr);
+    if (rc != DWARF_LINE_OK) {
+      dwarf_line_builder_free(builder);
+      cg_fail(cg, "failed to close DWARF debug line sequence");
+      return 1;
+    }
+  }
+  /* Consume any rows whose sequence was not closed. */
+  uint64_t leftover_last = 0u;
+  int have_leftover = 0;
+  while (ri < cg->n_dline_rows) {
+    const DLineRow *row = &cg->dline_rows[ri++];
+    if (row->off >= text_len) {
+      continue;
+    }
+    uint64_t addr = base + (uint64_t)row->off;
+    if (have_leftover && addr <= leftover_last) {
+      continue;
+    }
+    rc = dwarf_line_add_row(builder, file, addr, row->line, row->col);
+    if (rc != DWARF_LINE_OK) {
+      dwarf_line_builder_free(builder);
+      cg_fail(cg, "failed to record DWARF debug line row");
+      return 1;
+    }
+    leftover_last = addr;
+    have_leftover = 1;
+  }
+  if (have_leftover && text_end > leftover_last) {
+    rc = dwarf_line_end_sequence(builder, text_end);
+    if (rc != DWARF_LINE_OK) {
+      dwarf_line_builder_free(builder);
+      cg_fail(cg, "failed to close DWARF debug line sequence");
+      return 1;
+    }
+  }
+  rc = dwarf_line_build(builder, out_buf, out_len);
+  dwarf_line_builder_free(builder);
+  if (rc != DWARF_LINE_OK) {
+    cg_fail(cg, "failed to build DWARF .debug_line section");
+    return 1;
+  }
+  return 0;
+}
+
 static size_t cg_collect_symbols(Cg *cg, A64Symbol **out_syms) {
   size_t total = cg->n_dsyms + cg->n_csyms;
   A64Symbol *syms = NULL;
@@ -3988,10 +4253,18 @@ static size_t cg_collect_symbols(Cg *cg, A64Symbol **out_syms) {
 static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   *out_buf = NULL;
   *out_len = 0;
+  uint8_t *debug_data = NULL;
+  size_t debug_len = 0u;
+  if (cg_build_debug_line(cg, 0, 0u, &debug_data, &debug_len) != 0) {
+    return 1;
+  }
   A64Symbol *syms = NULL;
   size_t nsyms = cg_collect_symbols(cg, &syms);
   if (cg->failed) {
     free(syms);
+    if (debug_data != NULL) {
+      dwarf_line_free_buffer(debug_data);
+    }
     return 1;
   }
   A64ObjectSpec spec;
@@ -4002,8 +4275,13 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   spec.bss_size = cg->bss_len;
   spec.symbols = syms;
   spec.symbol_count = nsyms;
+  spec.debug_line = debug_data;
+  spec.debug_line_len = debug_len;
   int rc = a64_emit_object(&spec, out_buf, out_len);
   free(syms);
+  if (debug_data != NULL) {
+    dwarf_line_free_buffer(debug_data);
+  }
   if (rc != A64_OK) {
     cg_a64_fail(cg, "a64_emit_object", rc);
     return 1;
@@ -4019,10 +4297,20 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     cg_fail(cg, "missing _start entry symbol");
     return 1;
   }
+  size_t code_off =
+      a64_executable_code_offset(cg->data.len, cg->bss_len, 0);
+  uint8_t *debug_data = NULL;
+  size_t debug_len = 0u;
+  if (cg_build_debug_line(cg, 1, code_off, &debug_data, &debug_len) != 0) {
+    return 1;
+  }
   A64Symbol *syms = NULL;
   size_t nsyms = cg_collect_symbols(cg, &syms);
   if (cg->failed) {
     free(syms);
+    if (debug_data != NULL) {
+      dwarf_line_free_buffer(debug_data);
+    }
     return 1;
   }
   A64ExecSpec spec;
@@ -4035,8 +4323,13 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   spec.symbol_count = nsyms;
   spec.entry = (uint64_t)cg->csyms[start].off;
   spec.data_writable = 0;
+  spec.debug_line = debug_data;
+  spec.debug_line_len = debug_len;
   int rc = a64_emit_executable(&spec, out_buf, out_len);
   free(syms);
+  if (debug_data != NULL) {
+    dwarf_line_free_buffer(debug_data);
+  }
   if (rc != A64_OK) {
     cg_a64_fail(cg, "a64_emit_executable", rc);
     return 1;

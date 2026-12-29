@@ -458,6 +458,12 @@ typedef struct {
     size_t bss_size;
     const A64Symbol *symbols;
     size_t symbol_count;
+    /* Optional prebuilt deterministic DWARF v4 `.debug_line` section image
+     * (built by the caller from source line/column metadata).  When
+     * debug_line_len > 0 it is emitted as a non-alloc SHT_PROGBITS
+     * ".debug_line" section; debug_line must then be non-NULL. */
+    const uint8_t *debug_line;
+    size_t debug_line_len;
 } A64ObjectSpec;
 
 /* Input for a freestanding ET_EXEC image (Linux AArch64).
@@ -484,7 +490,19 @@ typedef struct {
     size_t symbol_count;
     uint64_t entry;
     int data_writable;
+    /* Optional prebuilt deterministic DWARF v4 `.debug_line` section image
+     * whose addresses are final virtual addresses (A64_EXEC_BASE_VADDR +
+     * code offset).  When debug_line_len > 0 the executable carries section
+     * headers for .text/.rodata/.data/.bss/.debug_line/.shstrtab. */
+    const uint8_t *debug_line;
+    size_t debug_line_len;
 } A64ExecSpec;
+
+/* Return the file offset of `.text` for a64_emit_executable() with the
+ * given data/BSS layout.  Callers building `.debug_line` addresses for a
+ * freestanding executable use A64_EXEC_BASE_VADDR + this offset. */
+size_t a64_executable_code_offset(size_t data_len, size_t bss_size,
+                                  int data_writable);
 
 /* Emit a relocatable ELF64 relocatable object (ET_REL, EM_AARCH64). */
 int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
