@@ -1,17 +1,19 @@
 # Lang scaffold build + gates.
 #
 #   make                 build build/lang and all unit-test binaries
-#   make unit            run all unit tests (query/frontend/store/driver/vm/
-#                        ir/verify/tools/pkg/check if present)
+#   make unit            run all C unit tests
 #   make spec-check      validate spec/grammar/features/diagnostics/budgets
 #   make conformance     run tests/conformance/*.lore via `lang check/run/lint`
-#   make python-tests    bbench + bench_gate + LSP self-tests
-#   make release-test    release tooling self-test + unit tests (offline)
+#   make python-tests    Python self-tests (spec tree-sitter, stdlib, LSP,
+#                        benchmarks, release)
+#   make release-test    release tooling self-test + Python release tests
 #   make build-tests     native build integration tests
+#   make cli-tests       build/CLI flag, overwrite, emit -o, exec and stdout tests
 #   make elf-test        freestanding ELF backend test (hello <= 4 KiB)
 #   make bench-smoke     generated-corpus determinism + timed receipt smoke
 #   make gate            definition-of-done gate (runs everything via gate.sh)
 #   make clean           remove build/ and scratch outputs
+#   make help            list targets and descriptions
 
 CC ?= cc
 PYTHON ?= python3
@@ -77,11 +79,11 @@ COMPILE = $(CC) $(CPPFLAGS) $(CFLAGS) $(PROJECT_CFLAGS) $(THREAD_FLAGS) -MMD -MP
 LINK = $(CC) $(CFLAGS) $(THREAD_FLAGS) $(LDFLAGS)
 
 .PHONY: all unit spec-check conformance python-tests release-test \
-	build-tests elf-test gate bench-smoke clean help
+	build-tests cli-tests elf-test gate bench-smoke clean help
 
-all: $(BIN) $(ALL_BINS)
+all: $(BIN) $(ALL_BINS) ## build lang and all unit-test binaries
 
-$(OBJDIR)/obj/%.o: %.c
+$(OBJDIR)/obj/%.o: %.c VERSION
 	@mkdir -p "$(dir $@)"
 	$(COMPILE) "$<" -o "$@"
 
@@ -133,7 +135,7 @@ $(DOCAUDIT_BIN): $(call objs,tests/unit/test_docaudit.c src/tools/doc.c src/tool
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^
 
-unit: $(ALL_BINS)
+unit: $(ALL_BINS) ## run all C unit tests
 	"$(UNIT_BIN)"
 	"$(FRONTEND_BIN)" tests/frontend
 	"$(STORE_BIN)"
@@ -149,20 +151,21 @@ else
 	"$(CHECK_BIN)" tests/ownership
 endif
 
-spec-check: $(BIN)
+spec-check: $(BIN) ## validate spec/grammar/features/diagnostics/budgets
 	"$(PYTHON)" scripts/spec-check.py --root .
 
-conformance: $(BIN)
+conformance: $(BIN) ## run conformance fixtures via lang check/run/lint
 	"$(PYTHON)" scripts/run_conformance.py --bin "$(BIN)" tests/conformance
 
-python-tests:
+python-tests: ## run Python self-tests (spec, stdlib, LSP, benchmarks, release)
 	"$(PYTHON)" -m py_compile scripts/spec-check.py scripts/run_conformance.py \
 		scripts/check-tree-sitter.py scripts/release.py \
 		benchmarks/scale/gen.py benchmarks/scale/scale_gate.py \
 		benchmarks/scale/test_scale_gate.py benchmarks/harness/bbench.py \
 		benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
 		tests/stdlib/test_stdlib.py tests/lsp/test_lsp.py \
-		tests/release/test_release.py tests/editors/test_tree_sitter.py
+		tests/release/test_release.py tests/editors/test_tree_sitter.py \
+		tests/cli/test_build_cli.py
 	"$(PYTHON)" scripts/check-tree-sitter.py --root .
 	"$(PYTHON)" tests/editors/test_tree_sitter.py
 	"$(PYTHON)" benchmarks/harness/bbench.py self-test
@@ -172,18 +175,21 @@ python-tests:
 	"$(PYTHON)" tests/lsp/test_lsp.py
 	"$(PYTHON)" tests/release/test_release.py
 
-release-test:
+release-test: ## release tooling self-test + Python release tests
 	"$(PYTHON)" -m py_compile scripts/release.py tests/release/test_release.py
 	"$(PYTHON)" scripts/release.py self-test
 	"$(PYTHON)" tests/release/test_release.py
 
-build-tests: $(BIN)
+build-tests: $(BIN) ## native build integration tests
 	tests/build/run_build_tests.sh
 
-elf-test:
+cli-tests: $(BIN) ## build/CLI flag, overwrite, emit -o, exec and stdout tests
+	"$(PYTHON)" tests/cli/test_build_cli.py
+
+elf-test: ## freestanding ELF backend test (hello <= 4 KiB)
 	"$(PYTHON)" tests/backend/test_elf.py
 
-bench-smoke: $(BIN)
+bench-smoke: $(BIN) ## generated-corpus determinism + timed receipt smoke
 	rm -rf "$(OBJDIR)/scale-smoke"
 	"$(PYTHON)" benchmarks/scale/gen.py --loc 20000 --packages 4 --out "$(OBJDIR)/scale-smoke/a"
 	"$(PYTHON)" benchmarks/scale/gen.py --loc 20000 --packages 4 --out "$(OBJDIR)/scale-smoke/b"
@@ -191,13 +197,13 @@ bench-smoke: $(BIN)
 	"$(PYTHON)" benchmarks/harness/bbench.py time --runs 3 --warmups 1 \
 		--json "$(OBJDIR)/scale-smoke/receipt.json" -- "$(BIN)" version --json
 
-gate: all
+gate: all ## definition-of-done gate (runs everything via gate.sh)
 	scripts/gate.sh
 
-clean:
+clean: ## remove build/ and scratch outputs
 	rm -rf "$(OBJDIR)" .lang
 
-help:
+help: ## list targets and descriptions
 	@awk 'BEGIN { FS = ":.*## " } /^[a-zA-Z0-9_-]+:.*## / { printf "  %-14s %s\n", $$1, $$2 }' Makefile
 
 -include $(DEPS)

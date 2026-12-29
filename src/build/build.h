@@ -5,22 +5,50 @@
  * compile/verify/build failure, and 2 on usage or I/O errors. */
 int lang_build_file(const char *path, const char *out_path, int opt_level,
                     int json);
+/* Returns 1 when `a` and `b` name the same file (identical path strings,
+ * identical stat() device/inode, or identical canonical path, including
+ * symlinked parents). Returns 0 otherwise. Used to refuse overwriting the
+ * source file with build/emit output. */
+int lang_paths_refer_to_same_file(const char *a, const char *b);
 /* Explicit optimization-level emit helpers. opt_level <= 0 disables the IR
- * optimizer (-O0); opt_level >= 1 runs verified per-function passes. */
+ * optimizer (-O0); opt_level >= 1 runs verified per-function passes.
+ *
+ * The plain emit functions write to stdout and verify that stdout was
+ * flushed successfully. The `_path` variants take an optional output path:
+ * NULL writes to stdout, non-NULL installs the emitted content atomically
+ * (mkstemp in the destination directory, write through the fd, fchmod,
+ * fsync, rename, fsync parent directory). Text modes are created 0644,
+ * relocatable objects 0644, and ELF executables 0755. `out_path` must not
+ * refer to the input file. */
 int lang_emit_ir_file_opt(const char *path, int opt_level, int json);
 int lang_emit_ir_file_opts(const char *path, int opt_level, int json,
                            int min_size);
+int lang_emit_ir_file_opts_path(const char *path, int opt_level, int json,
+                                int min_size, const char *out_path);
 int lang_emit_llvm_file_opt(const char *path, int opt_level, int json);
+int lang_emit_llvm_file_opts(const char *path, int opt_level, int json,
+                             int min_size);
+int lang_emit_llvm_file_opts_path(const char *path, int opt_level, int json,
+                                  int min_size, const char *out_path);
 int lang_build_llvm_file(const char *path, const char *out_path, int opt_level,
                          int json);
 int lang_build_fast_file(const char *path, const char *out_path, int opt_level,
                          int json, int min_size);
 int lang_emit_arm64_asm_file_opts(const char *path, int opt_level, int json,
                                   int min_size);
+int lang_emit_arm64_asm_file_opts_path(const char *path, int opt_level,
+                                       int json, int min_size,
+                                       const char *out_path);
 int lang_emit_arm64_obj_file_opts(const char *path, int opt_level, int json,
                                   int min_size);
+int lang_emit_arm64_obj_file_opts_path(const char *path, int opt_level,
+                                       int json, int min_size,
+                                       const char *out_path);
 int lang_emit_arm64_elf_file_opts(const char *path, int opt_level, int json,
                                   int min_size);
+int lang_emit_arm64_elf_file_opts_path(const char *path, int opt_level,
+                                       int json, int min_size,
+                                       const char *out_path);
 int lang_build_arm64_file(const char *path, const char *out_path, int opt_level,
                           int json, int min_size);
 int lang_emit_asm_file_opt(const char *path, int opt_level, int json);
@@ -31,10 +59,16 @@ int lang_build_direct_file(const char *path, const char *out_path, int opt_level
 /* Same direct-backend entry points with the `--min-size` IR pass enabled. */
 int lang_emit_asm_file_opts(const char *path, int opt_level, int json,
                             int min_size);
+int lang_emit_asm_file_opts_path(const char *path, int opt_level, int json,
+                                 int min_size, const char *out_path);
 int lang_emit_obj_file_opts(const char *path, int opt_level, int json,
                             int min_size);
+int lang_emit_obj_file_opts_path(const char *path, int opt_level, int json,
+                                 int min_size, const char *out_path);
 int lang_emit_elf_file_opts(const char *path, int opt_level, int json,
                             int min_size);
+int lang_emit_elf_file_opts_path(const char *path, int opt_level, int json,
+                                 int min_size, const char *out_path);
 int lang_build_direct_file_ex(const char *path, const char *out_path,
                               int opt_level, int json, int min_size);
 /* Legacy emit helpers kept for the CLI: they default to optimization level 1

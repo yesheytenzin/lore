@@ -6,15 +6,16 @@ in `src/backend/elf_exec.{h,c}` with the pieces a CLI linker command needs:
 - a small public header API (`lang_link_objects`, `lang_link_files`, ...);
 - input preflight and structured, object-attributed diagnostics;
 - deterministic executable and merged-relocatable output;
-- file input loading and atomic output installation (temp file + `fsync` +
-  `rename`).
+- file input loading and atomic output installation (temp file in the
+  destination directory, written through the open fd, `fchmod`, file `fsync`,
+  `rename`, and parent-directory `fsync`).
 
 It handles the checklist #12 foundation: ELF64 x86-64 ET_REL inputs
 (including objects emitted by `direct_x64_emit_object`), section merging,
 global/weak/common symbol resolution, supported RELA relocations, GOT slots
 for GOTPCREL-family relocations, optional PLT stubs, diagnostics, and atomic
-output.  No existing CLI option was changed in this slice; wiring a `lang
-link` subcommand can call the functions below directly.
+output.  The `lang link` CLI command calls `lang_link_files()` directly,
+including the atomic output and input/output overwrite check.
 
 ## Public API
 
@@ -151,12 +152,17 @@ The pipeline preserves the behavior of the built-in linker:
 ## Atomic output
 
 `lang_link_files` and `lang_link_write_file_atomic` create a temporary file
-named `.lang-link-XXXXXX` in the destination directory with `mkstemp`, write
-all bytes (retrying short writes and `EINTR`), set the requested mode, call
-`fsync`, close, and `rename` over the target.  On any failure the temporary
-file is unlinked and the previous target (if any) is untouched.  `lang_link_files`
-only performs the write after linking succeeds, so failed links never create
-or truncate the output path.
+named `.lang-link-XXXXXX` in the destination directory with `mkstemp` and keep
+the returned descriptor open for the whole write (no unlink/reopen race).
+They write all bytes through that descriptor (retrying short writes and
+`EINTR`), `fchmod` it to the requested mode, `fsync` the file, close it,
+`rename` over the target, and then open and `fsync` the parent directory so
+the rename is durable. `EINVAL`/`EROFS`/`ENOTSUP` from file or directory
+`fsync` are treated as filesystem sync being unavailable; other `fsync`,
+short-write, close, or rename errors fail the call with `errno` preserved.
+On any failure the temporary file is unlinked and the previous target (if
+any) is untouched.  `lang_link_files` only performs the write after linking
+succeeds, so failed links never create or truncate the output path.
 
 ## Build integration
 

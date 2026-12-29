@@ -23,7 +23,9 @@
 #include "vm/vm.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +38,22 @@
 #endif
 
 static const char *const kPlanned[] = {NULL};
+
+static int flush_stdout_main(const char *what) {
+  int saved = 0;
+  if (fflush(stdout) != 0) {
+    saved = errno != 0 ? errno : EIO;
+  } else if (ferror(stdout)) {
+    saved = errno != 0 ? errno : EIO;
+  }
+  if (saved != 0) {
+    fprintf(stderr, "lang: error: failed to write %s to stdout: %s\n", what,
+            strerror(saved));
+    errno = saved;
+    return 2;
+  }
+  return 0;
+}
 
 static int is_planned(const char *cmd) {
   for (size_t i = 0; kPlanned[i] != NULL; i++) {
@@ -164,6 +182,9 @@ static int cmd_qe_demo(int json) {
     print_stats_text("cutoff", s_cutoff);
   }
   qe_free(q);
+  if (flush_stdout_main("qe-demo output") != 0) {
+    return 2;
+  }
   return consistent ? 0 : 1;
 }
 
@@ -173,41 +194,187 @@ static int is_flag(const char *s, const char *name) {
   return strcmp(s, name) == 0;
 }
 
-/* Strip a trailing ".lore" from path and return malloc'd string (or copy). */
+/* Derive the default output path. A trailing ".lore" is stripped; every
+ * other input (including extensionless files) gets ".out" appended so the
+ * output can never equal the input. */
 static char *default_out_path(const char *in) {
   size_t n = strlen(in);
-  size_t cut = n;
-  if (n >= 5 && strcmp(in + n - 5, ".lore") == 0) {
-    cut = n - 5;
+  if (n > 5u && strcmp(in + n - 5u, ".lore") == 0) {
+    size_t cut = n - 5u;
+    if (cut > 0u && in[cut - 1u] != '/') {
+      char *out = (char *)malloc(cut + 1u);
+      if (out == NULL) {
+        return NULL;
+      }
+      memcpy(out, in, cut);
+      out[cut] = '\0';
+      return out;
+    }
   }
-  char *out = (char *)malloc(cut + 1);
-  if (!out) {
+  char *out = (char *)malloc(n + 5u);
+  if (out == NULL) {
     return NULL;
   }
-  memcpy(out, in, cut);
-  out[cut] = '\0';
-  /* If the result has no slash component or path is just "x", fine. */
+  memcpy(out, in, n);
+  memcpy(out + n, ".out", 5u);
   return out;
 }
 
-/* Run an external argv (no shell) and return its exit status (-1 on error). */
-static int run_execvp(char *const argv[]) {
+static int make_cloexec_pipe(int fds[2]) {
+  if (pipe(fds) != 0) {
+    return -1;
+  }
+  if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 ||
+      fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+    int saved = errno;
+    (void)close(fds[0]);
+    (void)close(fds[1]);
+    errno = saved;
+    return -1;
+  }
+  return 0;
+}
+
+static int wait_child_retry(pid_t pid, int *status) {
+  for (;;) {
+    pid_t w = waitpid(pid, status, 0);
+    if (w == pid) {
+      return 0;
+    }
+    if (w < 0 && errno == EINTR) {
+      continue;
+    }
+    return -1;
+  }
+}
+
+/* Run an external argv (no shell). Returns the child's exit status, 128+signal
+ * when signaled, or -1 on fork/wait/exec failure. On exec failure
+ * *out_exec_errno receives the child's errno (0 for other failures). */
+static int run_execvp(char *const argv[], int *out_exec_errno) {
+  if (out_exec_errno != NULL) {
+    *out_exec_errno = 0;
+  }
+  int pipefd[2];
+  if (make_cloexec_pipe(pipefd) != 0) {
+    if (out_exec_errno != NULL) {
+      *out_exec_errno = errno;
+    }
+    return -1;
+  }
   pid_t pid = fork();
   if (pid < 0) {
+    int saved = errno;
+    (void)close(pipefd[0]);
+    (void)close(pipefd[1]);
+    if (out_exec_errno != NULL) {
+      *out_exec_errno = saved;
+    }
     return -1;
   }
   if (pid == 0) {
+    (void)close(pipefd[0]);
     execvp(argv[0], argv);
+    int err = errno != 0 ? errno : EIO;
+    const uint8_t *bytes = (const uint8_t *)&err;
+    size_t off = 0;
+    while (off < sizeof(err)) {
+      ssize_t n = write(pipefd[1], bytes + off, sizeof(err) - off);
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      off += (size_t)n;
+    }
     _exit(127);
   }
+  (void)close(pipefd[1]);
+  uint8_t errbuf[sizeof(int)];
+  size_t got = 0;
+  while (got < sizeof(errbuf)) {
+    ssize_t n = read(pipefd[0], errbuf + got, sizeof(errbuf) - got);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (n == 0) {
+      break;
+    }
+    got += (size_t)n;
+  }
+  (void)close(pipefd[0]);
   int status = 0;
-  if (waitpid(pid, &status, 0) < 0) {
+  if (wait_child_retry(pid, &status) != 0) {
+    if (out_exec_errno != NULL) {
+      *out_exec_errno = errno;
+    }
+    return -1;
+  }
+  if (got == sizeof(errbuf)) {
+    int child_err = 0;
+    memcpy(&child_err, errbuf, sizeof(child_err));
+    if (out_exec_errno != NULL) {
+      *out_exec_errno = child_err;
+    }
     return -1;
   }
   if (WIFEXITED(status)) {
     return WEXITSTATUS(status);
   }
+  if (WIFSIGNALED(status)) {
+    return 128 + WTERMSIG(status);
+  }
   return -1;
+}
+
+static void report_delegate_failure(const char *program, const char *script,
+                                    int err) {
+  if (err != 0) {
+    const char *hint = "";
+    if (err == ENOENT) {
+      hint = " (delegate program or script is missing; run from the lang/ "
+             "scaffold root)";
+    } else if (err == EACCES || err == ENOEXEC) {
+      hint = " (delegate is not executable or has a bad interpreter; check "
+             "permissions/shebang)";
+    }
+    fprintf(stderr,
+            "lang: error: cannot execute delegate program '%s' for '%s': "
+            "%s%s\n",
+            program, script, strerror(err), hint);
+  } else {
+    fprintf(stderr,
+            "lang: error: delegate '%s' failed to run or was terminated by "
+            "a signal\n",
+            script);
+  }
+}
+
+static int check_delegate_script(const char *script) {
+  if (access(script, R_OK) == 0) {
+    return 0;
+  }
+  int saved = errno != 0 ? errno : ENOENT;
+  fprintf(stderr,
+          "lang: error: delegate script '%s' is missing or unreadable: %s "
+          "(run from the lang/ scaffold root)\n",
+          script, strerror(saved));
+  return 2;
+}
+
+static int check_distinct_io(const char *in, const char *out) {
+  if (!lang_paths_refer_to_same_file(in, out)) {
+    return 0;
+  }
+  fprintf(stderr,
+          "lang: error: refusing to overwrite input '%s' with output '%s' "
+          "(input and output must be distinct files)\n",
+          in, out);
+  return 2;
 }
 
 /* ---- command implementations ---------------------------------------- */
@@ -290,15 +457,19 @@ static int cmd_build(int argc, char **argv) {
   int opt_seen = 0;
   int json = 0;
   int min_size = 0;
-  int llvm_lto = 0;
+  int lto_seen = 0;
+  int pgo_seen = 0;
   int llvm_pgo_mode = 0; /* 0 none, 1 generate, 2 use */
   const char *pgo_profile = NULL;
+  int pgo_profile_seen = 0;
   const char *autofdo = NULL;
-  int pgo_train = 0;
-  int llvm_bolt = 0;
+  int autofdo_seen = 0;
+  int pgo_train_seen = 0;
+  int bolt_seen = 0;
   const char *bolt_profile = NULL;
-  int llvm_report = 0;
-  int keep_temps = 0;
+  int bolt_profile_seen = 0;
+  int llvm_report_seen = 0;
+  int keep_temps_seen = 0;
   for (int i = 0; i < argc; i++) {
     const char *a = argv[i];
     if (is_flag(a, "--json")) {
@@ -306,7 +477,7 @@ static int cmd_build(int argc, char **argv) {
     } else if (strcmp(a, "--min-size") == 0) {
       min_size = 1;
     } else if (strcmp(a, "--lto") == 0) {
-      llvm_lto = 1;
+      lto_seen = 1;
     } else if (strncmp(a, "--pgo=", 6) == 0) {
       if (strcmp(a + 6, "generate") == 0) {
         llvm_pgo_mode = 1;
@@ -317,29 +488,68 @@ static int cmd_build(int argc, char **argv) {
                         "(expected generate|use)\n", a + 6);
         return 2;
       }
+      pgo_seen = 1;
     } else if (strncmp(a, "--pgo-profile=", 14) == 0) {
       pgo_profile = a + 14;
-    } else if (strcmp(a, "--pgo-profile") == 0 && i + 1 < argc) {
+      pgo_profile_seen = 1;
+      if (pgo_profile[0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --pgo-profile requires a non-empty path\n");
+        return 2;
+      }
+    } else if (strcmp(a, "--pgo-profile") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --pgo-profile requires a path for build\n");
+        return 2;
+      }
       pgo_profile = argv[++i];
+      pgo_profile_seen = 1;
     } else if (strcmp(a, "--pgo-train") == 0) {
-      pgo_train = 1;
+      pgo_train_seen = 1;
     } else if (strncmp(a, "--autofdo=", 10) == 0) {
       autofdo = a + 10;
-    } else if (strcmp(a, "--autofdo") == 0 && i + 1 < argc) {
+      autofdo_seen = 1;
+      if (autofdo[0] == '\0') {
+        fprintf(stderr, "lang: error: --autofdo requires a non-empty path\n");
+        return 2;
+      }
+    } else if (strcmp(a, "--autofdo") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: --autofdo requires a path for build\n");
+        return 2;
+      }
       autofdo = argv[++i];
+      autofdo_seen = 1;
     } else if (strcmp(a, "--bolt") == 0) {
-      llvm_bolt = 1;
+      bolt_seen = 1;
     } else if (strncmp(a, "--bolt-profile=", 15) == 0) {
       bolt_profile = a + 15;
-    } else if (strcmp(a, "--bolt-profile") == 0 && i + 1 < argc) {
+      bolt_profile_seen = 1;
+      if (bolt_profile[0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --bolt-profile requires a non-empty path\n");
+        return 2;
+      }
+    } else if (strcmp(a, "--bolt-profile") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --bolt-profile requires a path for build\n");
+        return 2;
+      }
       bolt_profile = argv[++i];
+      bolt_profile_seen = 1;
     } else if (strcmp(a, "--llvm-report") == 0) {
-      llvm_report = 1;
+      llvm_report_seen = 1;
     } else if (strcmp(a, "--keep-temps") == 0) {
-      keep_temps = 1;
+      keep_temps_seen = 1;
     } else if (strncmp(a, "--backend=", 10) == 0) {
       backend = a + 10;
-    } else if (strcmp(a, "--backend") == 0 && i + 1 < argc) {
+    } else if (strcmp(a, "--backend") == 0) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "lang: error: --backend requires a value for build\n");
+        return 2;
+      }
       backend = argv[++i];
     } else if (strncmp(a, "--emit=", 7) == 0) {
       emit = a + 7;
@@ -349,7 +559,11 @@ static int cmd_build(int argc, char **argv) {
                         "(expected ir|asm|obj|elf)\n", emit);
         return 2;
       }
-    } else if (strcmp(a, "--emit") == 0 && i + 1 < argc) {
+    } else if (strcmp(a, "--emit") == 0) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "lang: error: --emit requires a target for build\n");
+        return 2;
+      }
       emit = argv[++i];
       if (strcmp(emit, "ir") != 0 && strcmp(emit, "asm") != 0 &&
           strcmp(emit, "obj") != 0 && strcmp(emit, "elf") != 0) {
@@ -357,7 +571,11 @@ static int cmd_build(int argc, char **argv) {
                         "(expected ir|asm|obj|elf)\n", emit);
         return 2;
       }
-    } else if (strcmp(a, "-o") == 0 && i + 1 < argc) {
+    } else if (strcmp(a, "-o") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: -o requires an output path for build\n");
+        return 2;
+      }
       out = argv[++i];
     } else if (strncmp(a, "-O", 2) == 0 && a[2] >= '0' && a[2] <= '3' &&
                a[3] == '\0') {
@@ -373,85 +591,145 @@ static int cmd_build(int argc, char **argv) {
       return 2;
     }
   }
-  if (backend != NULL && strcmp(backend, "direct") != 0 &&
-      strcmp(backend, "llvm") != 0 && strcmp(backend, "fast") != 0 &&
-      strcmp(backend, "arm64") != 0) {
+  const char *be = backend != NULL ? backend : "direct";
+  if (strcmp(be, "direct") != 0 && strcmp(be, "llvm") != 0 &&
+      strcmp(be, "fast") != 0 && strcmp(be, "arm64") != 0) {
     fprintf(stderr,
             "lang: error: unknown backend '%s' "
             "(expected direct|arm64|fast|llvm)\n",
-            backend);
+            be);
     return 2;
   }
   if (!path) {
     fprintf(stderr, "lang: error: missing input file for 'build'\n");
     return 2;
   }
-  if (emit != NULL) {
-    int erc = 0;
-    if (strcmp(emit, "ir") != 0 &&
-        ((backend != NULL && strcmp(backend, "llvm") == 0) ||
-         (backend != NULL && strcmp(backend, "fast") == 0))) {
+  int is_llvm = strcmp(be, "llvm") == 0;
+  if (bolt_profile_seen && !bolt_seen) {
+    fprintf(stderr, "lang: error: --bolt-profile requires --bolt\n");
+    return 2;
+  }
+  if (pgo_profile_seen && !pgo_seen) {
+    fprintf(stderr, "lang: error: --pgo-profile requires --pgo=generate|use\n");
+    return 2;
+  }
+  if (pgo_train_seen && llvm_pgo_mode != 1) {
+    fprintf(stderr, "lang: error: --pgo-train requires --pgo=generate\n");
+    return 2;
+  }
+  if (llvm_pgo_mode == 2 && !pgo_profile_seen) {
+    fprintf(stderr, "lang: error: --pgo=use requires --pgo-profile=PATH\n");
+    return 2;
+  }
+  if (!is_llvm) {
+    const char *bad = NULL;
+    if (lto_seen) {
+      bad = "--lto";
+    } else if (pgo_seen) {
+      bad = "--pgo";
+    } else if (pgo_profile_seen) {
+      bad = "--pgo-profile";
+    } else if (pgo_train_seen) {
+      bad = "--pgo-train";
+    } else if (autofdo_seen) {
+      bad = "--autofdo";
+    } else if (bolt_seen) {
+      bad = "--bolt";
+    } else if (bolt_profile_seen) {
+      bad = "--bolt-profile";
+    } else if (llvm_report_seen) {
+      bad = "--llvm-report";
+    } else if (keep_temps_seen) {
+      bad = "--keep-temps";
+    }
+    if (bad != NULL) {
       fprintf(stderr,
-              "lang: error: --emit=%s is not supported with --backend=%s\n",
-              emit, backend);
+              "lang: error: %s is only supported with --backend=llvm\n",
+              bad);
       return 2;
     }
+  }
+  if (emit != NULL) {
+    if (strcmp(be, "llvm") == 0) {
+      fprintf(stderr,
+              "lang: error: --emit=%s is not supported with --backend=llvm "
+              "(LLVM backend builds executables only)\n",
+              emit);
+      return 2;
+    }
+    if (strcmp(be, "fast") == 0) {
+      fprintf(stderr,
+              "lang: error: --emit=%s is not supported with --backend=fast "
+              "(fast backend builds executables only)\n",
+              emit);
+      return 2;
+    }
+    if (strcmp(be, "arm64") == 0 && strcmp(emit, "ir") == 0) {
+      fprintf(stderr,
+              "lang: error: --emit=ir is not supported with --backend=arm64 "
+              "(use --emit=asm|obj|elf)\n");
+      return 2;
+    }
+    if (out != NULL) {
+      int same = check_distinct_io(path, out);
+      if (same != 0) {
+        return same;
+      }
+    }
     if (strcmp(emit, "ir") == 0) {
-      return lang_emit_ir_file_opts(path, opt_seen ? opt : 1, json, min_size);
+      return lang_emit_ir_file_opts_path(path, opt_seen ? opt : 1, json,
+                                         min_size, out);
+    }
+    int erc;
+    if (strcmp(be, "arm64") == 0) {
+      if (strcmp(emit, "asm") == 0) {
+        erc = lang_emit_arm64_asm_file_opts_path(path, opt, json, min_size,
+                                                 out);
+      } else if (strcmp(emit, "obj") == 0) {
+        erc = lang_emit_arm64_obj_file_opts_path(path, opt, json, min_size,
+                                                 out);
+      } else {
+        erc = lang_emit_arm64_elf_file_opts_path(path, opt, json, min_size,
+                                                 out);
+      }
     } else if (strcmp(emit, "asm") == 0) {
-      erc = (backend != NULL && strcmp(backend, "arm64") == 0)
-                ? lang_emit_arm64_asm_file_opts(path, opt, json, min_size)
-                : lang_emit_asm_file_opts(path, opt, json, min_size);
+      erc = lang_emit_asm_file_opts_path(path, opt, json, min_size, out);
     } else if (strcmp(emit, "obj") == 0) {
-      erc = (backend != NULL && strcmp(backend, "arm64") == 0)
-                ? lang_emit_arm64_obj_file_opts(path, opt, json, min_size)
-                : lang_emit_obj_file_opts(path, opt, json, min_size);
+      erc = lang_emit_obj_file_opts_path(path, opt, json, min_size, out);
     } else {
-      erc = (backend != NULL && strcmp(backend, "arm64") == 0)
-                ? lang_emit_arm64_elf_file_opts(path, opt, json, min_size)
-                : lang_emit_elf_file_opts(path, opt, json, min_size);
+      erc = lang_emit_elf_file_opts_path(path, opt, json, min_size, out);
     }
     return erc;
   }
   char *tmp = NULL;
-  if (!out) {
+  if (out == NULL) {
     tmp = default_out_path(path);
-    if (!tmp) {
+    if (tmp == NULL) {
       fprintf(stderr, "lang: error: out of memory\n");
       return 2;
     }
     out = tmp;
   }
+  int same = check_distinct_io(path, out);
+  if (same != 0) {
+    free(tmp);
+    return same;
+  }
   int rc;
   char *owned_pgo_profile = NULL;
-  if (pgo_train && llvm_pgo_mode != 1) {
-    fprintf(stderr, "lang: error: --pgo-train requires --pgo=generate\n");
-    free(tmp);
-    return 2;
-  }
-  if (pgo_profile != NULL && llvm_pgo_mode == 0) {
-    fprintf(stderr, "lang: error: --pgo-profile requires --pgo=generate|use\n");
-    free(tmp);
-    return 2;
-  }
-  if (bolt_profile != NULL && !llvm_bolt) {
-    fprintf(stderr, "lang: error: --bolt-profile requires --bolt\n");
-    free(tmp);
-    return 2;
-  }
-  if (backend != NULL && strcmp(backend, "llvm") == 0) {
+  if (is_llvm) {
     LangLlvmPipelineOptions lopts;
     LangLlvmPipelineReport lreport;
     lang_llvm_pipeline_options_init(&lopts);
     lang_llvm_pipeline_report_init(&lreport);
     lopts.opt_level = opt;
     lopts.min_size = min_size;
-    lopts.lto = llvm_lto;
-    lopts.bolt = llvm_bolt;
+    lopts.lto = lto_seen;
+    lopts.bolt = bolt_seen;
     lopts.autofdo_profile_path = autofdo;
     lopts.bolt_profile_path = bolt_profile;
-    lopts.pgo_train = pgo_train;
-    lopts.keep_temps = keep_temps;
+    lopts.pgo_train = pgo_train_seen;
+    lopts.keep_temps = keep_temps_seen;
     if (llvm_pgo_mode == 1) {
       lopts.pgo_mode = LANG_LLVM_PGO_GENERATE;
       lopts.pgo_profile_path = pgo_profile;
@@ -470,20 +748,22 @@ static int cmd_build(int argc, char **argv) {
     } else if (llvm_pgo_mode == 2) {
       lopts.pgo_mode = LANG_LLVM_PGO_USE;
       lopts.pgo_profile_path = pgo_profile;
-      if (lopts.pgo_profile_path == NULL) {
-        fprintf(stderr, "lang: error: --pgo=use requires --pgo-profile=PATH\n");
-        free(tmp);
-        return 2;
-      }
     }
     rc = lang_llvm_pipeline_build_path(path, out, &lopts, &lreport);
-    if (llvm_report) {
+    if (llvm_report_seen) {
       lang_llvm_pipeline_report_print(json ? stdout : stderr, &lreport, json);
+      if (json && (fflush(stdout) != 0 || ferror(stdout))) {
+        int saved = errno != 0 ? errno : EIO;
+        fprintf(stderr,
+                "lang: error: failed to write LLVM report to stdout: %s\n",
+                strerror(saved));
+        rc = 2;
+      }
     }
     free(owned_pgo_profile);
-  } else if (backend != NULL && strcmp(backend, "fast") == 0) {
+  } else if (strcmp(be, "fast") == 0) {
     rc = lang_build_fast_file(path, out, opt, json, min_size);
-  } else if (backend != NULL && strcmp(backend, "arm64") == 0) {
+  } else if (strcmp(be, "arm64") == 0) {
     rc = lang_build_arm64_file(path, out, opt, json, min_size);
   } else {
     rc = lang_build_direct_file_ex(path, out, opt, json, min_size);
@@ -819,11 +1099,14 @@ static int cmd_test(int argc, char **argv) {
     }
   }
   args[n] = NULL;
-  int rc = run_execvp(args);
+  int scr = check_delegate_script(args[1]);
+  if (scr != 0) {
+    return scr;
+  }
+  int exec_err = 0;
+  int rc = run_execvp(args, &exec_err);
   if (rc < 0) {
-    fprintf(stderr,
-            "lang: error: cannot run scripts/run_conformance.py from the "
-            "current directory (run from the lang/ scaffold root)\n");
+    report_delegate_failure(args[0], args[1], exec_err);
     return 2;
   }
   return rc;
@@ -1028,11 +1311,14 @@ static int cmd_bench(int argc, char **argv) {
     args[n++] = (char *)"--quick";
   }
   args[n] = NULL;
-  int rc = run_execvp(args);
+  int scr = check_delegate_script(args[1]);
+  if (scr != 0) {
+    return scr;
+  }
+  int exec_err = 0;
+  int rc = run_execvp(args, &exec_err);
   if (rc < 0) {
-    fprintf(stderr,
-            "lang: error: cannot run benchmarks/scale/scale_gate.py from the "
-            "current directory (run from the lang/ scaffold root)\n");
+    report_delegate_failure(args[0], args[1], exec_err);
     return 2;
   }
   return rc;
@@ -1040,9 +1326,19 @@ static int cmd_bench(int argc, char **argv) {
 
 /* ---- link command ---------------------------------------------------- */
 
+typedef struct {
+  int json;
+  int write_failed;
+} LinkDiagState;
+
 static void link_diag_cb(void *user_data, const LangLinkDiagnostic *diag) {
-  int json = *(const int *)user_data;
-  lang_link_render_diagnostic(json ? stdout : stderr, diag, json);
+  LinkDiagState *st = (LinkDiagState *)user_data;
+  lang_link_render_diagnostic(st->json ? stdout : stderr, diag, st->json);
+  if (st->json && !st->write_failed) {
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+      st->write_failed = 1;
+    }
+  }
 }
 
 static int cmd_link(int argc, char **argv) {
@@ -1089,6 +1385,13 @@ static int cmd_link(int argc, char **argv) {
   if (out == NULL) {
     out = "a.out";
   }
+  for (int i = 0; i < nobjs; i++) {
+    int same = check_distinct_io(objs[i], out);
+    if (same != 0) {
+      free(objs);
+      return same;
+    }
+  }
   LangLinkOptions opts;
   lang_link_options_init(&opts);
   opts.output_kind = relocatable ? LANG_LINK_OUTPUT_RELOCATABLE
@@ -1100,10 +1403,17 @@ static int cmd_link(int argc, char **argv) {
   if (force_plt) {
     opts.link_flags |= LANG_LINK_FLAG_FORCE_PLT;
   }
+  LinkDiagState dstate;
+  dstate.json = json;
+  dstate.write_failed = 0;
   opts.on_diagnostic = link_diag_cb;
-  opts.diag_user_data = &json;
+  opts.diag_user_data = &dstate;
   int rc = lang_link_files(objs, (size_t)nobjs, &opts, out);
   free(objs);
+  if (dstate.write_failed) {
+    fprintf(stderr, "lang: error: failed to write link diagnostics to stdout\n");
+    return 2;
+  }
   if (rc == 0) {
     return 0;
   }
@@ -1136,7 +1446,7 @@ int main(int argc, char **argv) {
   if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0 ||
       strcmp(cmd, "-h") == 0) {
     print_help(stdout);
-    return 0;
+    return flush_stdout_main("help") == 0 ? 0 : 2;
   }
   if (strcmp(cmd, "version") == 0 || strcmp(cmd, "--version") == 0) {
     if (argi != argc) {
@@ -1150,7 +1460,7 @@ int main(int argc, char **argv) {
     } else {
       printf("lang %s\n", LANG_VERSION);
     }
-    return 0;
+    return flush_stdout_main("version") == 0 ? 0 : 2;
   }
   int sub_argc = argc - argi;
   char **sub_argv = argv + argi;

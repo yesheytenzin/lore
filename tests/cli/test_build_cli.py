@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""CLI/build review regression tests.
+
+Covers the build/CLI fixes in src/main.c, src/build/build.c and
+src/build/link_pipeline.c:
+
+  * default output derivation never overwrites extensionless source files;
+  * input == output (path, symlink, hardlink, canonical form) is rejected;
+  * `--emit=...` supports atomic `-o PATH` output and still works on stdout;
+  * flag/backend/emit combinations are validated with exit code 2;
+  * `--min-size` reaches IR emit;
+  * delegate/exec failures report a clear errno-based diagnostic;
+  * stdout write failures (for example /dev/full) return nonzero.
+
+Standard library only. Run from the repository root after `make -s all`:
+
+    python3 tests/cli/test_build_cli.py
+"""
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+LANG = ROOT / "build" / "lang"
+
+HELLO = """\
+fn main() -> i32 {
+    print_str("ok");
+    print_nl();
+    return 0;
+}
+"""
+
+BAD = """\
+fn main() -> i32 {
+    return missing_name;
+}
+"""
+
+MIN_PROGRAM = """\
+global live: i32 = 1;
+global dead: i32 = 2;
+fn same_a(x: i32) -> i32 { return x * 2 + live; }
+fn same_b(x: i32) -> i32 { return x * 2 + live; }
+fn main() -> i32 {
+    dead = 3;
+    print_i32(same_a(2));
+    print_nl();
+    print_i32(same_b(3));
+    print_nl();
+    return 0;
+}
+"""
+
+
+def fail(message: str) -> None:
+    raise AssertionError(message)
+
+
+def check(cond: bool, message: str) -> None:
+    if not cond:
+        fail(message)
+
+
+def run(args, cwd: Path, env: dict[str, str] | None = None,
+        timeout: int = 90) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(a) for a in args],
+        cwd=str(cwd),
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+    )
+
+
+def run_to_dev_full(args, cwd: Path) -> subprocess.CompletedProcess[bytes]:
+    with open("/dev/full", "wb") as full:
+        return subprocess.run(
+            [str(a) for a in args],
+            cwd=str(cwd),
+            stdout=full,
+            stderr=subprocess.PIPE,
+            timeout=90,
+        )
+
+
+def write(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def check_no_temp_files(tmp: Path) -> None:
+    leftovers = list(tmp.glob(".lang-out-*")) + list(tmp.glob(".lang-link-*"))
+    if leftovers:
+        fail(f"temporary output files left behind: {leftovers}")
+
+
+def test_source_overwrite_protection() -> None:
+    with tempfile.TemporaryDirectory(prefix="lang-cli-overwrite-") as td:
+        tmp = Path(td)
+        # Extensionless input: default output must be distinct ("prog.out").
+        src = write(tmp / "prog", HELLO)
+        before = src.read_bytes()
+        res = run([LANG, "build", "prog"], tmp)
+        check(res.returncode == 0,
+              f"build extensionless source failed: {res.stderr}")
+        check(src.read_bytes() == before,
+              "extensionless source file was overwritten")
+        out = tmp / "prog.out"
+        check(out.exists(), "default extensionless output 'prog.out' missing")
+        exe = run([out], tmp)
+        check(exe.returncode == 0 and exe.stdout == "ok\n",
+              f"default output execution failed: {exe.stdout!r} {exe.stderr!r}")
+        check_no_temp_files(tmp)
+
+        # Regular .lore input still defaults to the extension-stripped path.
+        src2 = write(tmp / "hello.lore", HELLO)
+        res = run([LANG, "build", "hello.lore"], tmp)
+        check(res.returncode == 0, f"default .lore build failed: {res.stderr}")
+        check((tmp / "hello").exists(), "default .lore output missing")
+        check(src2.read_text(encoding="utf-8") == HELLO,
+              ".lore source was modified by default build")
+
+        # Explicit -o equal to input, via path variants, symlink and hardlink.
+        src3 = write(tmp / "same.lore", HELLO)
+        original = src3.read_bytes()
+        symlink = tmp / "link.lore"
+        os.symlink(src3.name, symlink)
+        hardlink = tmp / "hard.lore"
+        os.link(src3, hardlink)
+        cases = [
+            [LANG, "build", "same.lore", "-o", "same.lore"],
+            [LANG, "build", "same.lore", "-o", "./same.lore"],
+            [LANG, "build", "same.lore", "-o", "link.lore"],
+            [LANG, "build", "same.lore", "-o", "hard.lore"],
+            [LANG, "build", "--emit=ir", "same.lore", "-o", "same.lore"],
+            [LANG, "build", "--emit=asm", "same.lore", "-o", "same.lore"],
+            [LANG, "build", "--emit=elf", "same.lore", "-o", "same.lore"],
+        ]
+        for args in cases:
+            res = run(args, tmp)
+            check(res.returncode == 2,
+                  f"{args!r}: expected rc 2, got {res.returncode}: "
+                  f"{res.stderr}")
+            check("refusing to overwrite input" in res.stderr,
+                  f"{args!r}: diagnostic missing input/output message: "
+                  f"{res.stderr!r}")
+            check(src3.read_bytes() == original,
+                  f"{args!r}: source bytes changed")
+
+
+def test_emit_output_paths() -> None:
+    with tempfile.TemporaryDirectory(prefix="lang-cli-emit-") as td:
+        tmp = Path(td)
+        src = write(tmp / "hello.lore", HELLO)
+
+        # IR -> file, stdout must be empty, mode 0644, no temp files.
+        out_ir = tmp / "out.ir"
+        res = run([LANG, "build", "--emit=ir", src, "-o", out_ir], tmp)
+        check(res.returncode == 0 and res.stdout == "",
+              f"emit=ir -o failed: rc={res.returncode} out={res.stdout!r} "
+              f"err={res.stderr!r}")
+        check(out_ir.read_text(encoding="utf-8").startswith("ir v1"),
+              "emitted IR file missing header")
+        check(stat.S_IMODE(out_ir.stat().st_mode) == 0o644,
+              "IR output mode is not 0644")
+
+        # ASM -> file.
+        out_asm = tmp / "out.s"
+        res = run([LANG, "build", "--emit=asm", src, "-o", out_asm], tmp)
+        check(res.returncode == 0 and res.stdout == "",
+              f"emit=asm -o failed: rc={res.returncode} err={res.stderr!r}")
+        asm = out_asm.read_text(encoding="utf-8")
+        check(".text" in asm and "main:" in asm, "asm output missing content")
+        check(stat.S_IMODE(out_asm.stat().st_mode) == 0o644,
+              "asm output mode is not 0644")
+
+        # OBJ -> file.
+        out_obj = tmp / "out.o"
+        res = run([LANG, "build", "--emit=obj", src, "-o", out_obj], tmp)
+        check(res.returncode == 0 and res.stdout == "",
+              f"emit=obj -o failed: rc={res.returncode} err={res.stderr!r}")
+        check(out_obj.read_bytes()[:4] == b"\x7fELF",
+              "object output is not ELF")
+        check(stat.S_IMODE(out_obj.stat().st_mode) == 0o644,
+              "object output mode is not 0644")
+
+        # ELF -> file, executable mode, actually runs.
+        out_elf = tmp / "out.elf"
+        res = run([LANG, "build", "--emit=elf", src, "-o", out_elf], tmp)
+        check(res.returncode == 0 and res.stdout == "",
+              f"emit=elf -o failed: rc={res.returncode} err={res.stderr!r}")
+        check(stat.S_IMODE(out_elf.stat().st_mode) == 0o755,
+              "ELF output mode is not 0755")
+        exe = run([out_elf], tmp)
+        check(exe.returncode == 0 and exe.stdout == "ok\n",
+              f"emitted ELF did not run: {exe.stdout!r} {exe.stderr!r}")
+
+        # Default emit without -o still writes to stdout.
+        res = run([LANG, "build", "--emit=ir", src], tmp)
+        check(res.returncode == 0 and res.stdout.startswith("ir v1"),
+              "emit=ir without -o no longer writes IR to stdout")
+        res_bin = subprocess.run(
+            [str(LANG), "build", "--emit=obj", str(src)],
+            cwd=str(tmp), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=90,
+        )
+        check(res_bin.returncode == 0 and
+              res_bin.stdout[:1] == b"\x7f",
+              "emit=obj without -o no longer writes object to stdout")
+
+        # A failing emit must not clobber an existing target.
+        bad = write(tmp / "bad.lore", BAD)
+        keep = tmp / "keep.ir"
+        keep.write_text("sentinel\n", encoding="utf-8")
+        res = run([LANG, "build", "--emit=ir", bad, "-o", keep], tmp)
+        check(res.returncode == 1,
+              f"bad emit expected rc 1, got {res.returncode}")
+        check(keep.read_text(encoding="utf-8") == "sentinel\n",
+              "failed emit clobbered existing output")
+
+        # Missing output directory is an I/O failure (exit 2).
+        res = run([LANG, "build", "--emit=ir", src, "-o",
+                   tmp / "missing" / "x.ir"], tmp)
+        check(res.returncode == 2,
+              f"emit to missing directory expected rc 2, got {res.returncode}")
+
+        # --min-size reaches IR emit.
+        msrc = write(tmp / "min.lore", MIN_PROGRAM)
+        base_ir = tmp / "base.ir"
+        min_ir = tmp / "min.ir"
+        res = run([LANG, "build", "--emit=ir", "-O1", msrc, "-o", base_ir], tmp)
+        check(res.returncode == 0, f"baseline IR emit failed: {res.stderr}")
+        res = run([LANG, "build", "--emit=ir", "-O1", "--min-size", msrc,
+                   "-o", min_ir], tmp)
+        check(res.returncode == 0, f"min-size IR emit failed: {res.stderr}")
+        base_text = base_ir.read_text(encoding="utf-8")
+        min_text = min_ir.read_text(encoding="utf-8")
+        check("dead" in base_text, "baseline IR unexpectedly missing dead")
+        check("dead" not in min_text,
+              "--min-size did not reach --emit=ir (dead global kept)")
+        check(len(min_text) < len(base_text),
+              "--min-size did not shrink emitted IR")
+        check_no_temp_files(tmp)
+
+
+def test_flag_combinations() -> None:
+    with tempfile.TemporaryDirectory(prefix="lang-cli-flags-") as td:
+        tmp = Path(td)
+        src = write(tmp / "hello.lore", HELLO)
+
+        llvm_only = [
+            "--lto",
+            "--pgo=generate",
+            "--autofdo=sample.prof",
+            "--bolt",
+            "--llvm-report",
+            "--keep-temps",
+        ]
+        for flag in llvm_only:
+            res = run([LANG, "build", flag, src, "-o", tmp / "x"], tmp)
+            check(res.returncode == 2,
+                  f"{flag} without --backend=llvm expected rc 2, got "
+                  f"{res.returncode}: {res.stderr}")
+            check("--backend=llvm" in res.stderr and flag.split("=")[0] in
+                  res.stderr,
+                  f"{flag} diagnostic unclear: {res.stderr!r}")
+            check(not (tmp / "x").exists(),
+                  f"{flag} created an output despite rejection")
+
+        dependency_flags = [
+            ("--bolt-profile=bolt.prof", "requires --bolt"),
+            ("--pgo-profile=profile.profdata", "requires --pgo=generate"),
+            ("--pgo-train", "requires --pgo=generate"),
+            ("--pgo=use", "requires --pgo-profile"),
+        ]
+        for flag, needle in dependency_flags:
+            res = run([LANG, "build", flag, src, "-o", tmp / "x"], tmp)
+            check(res.returncode == 2,
+                  f"{flag} expected rc 2, got {res.returncode}: {res.stderr}")
+            check(needle in res.stderr and flag.split("=")[0] in res.stderr,
+                  f"{flag} diagnostic unclear: {res.stderr!r}")
+            check(not (tmp / "x").exists(),
+                  f"{flag} created an output despite rejection")
+
+        backend_cases = [
+            (["--backend=llvm", "--pgo-train"], "requires --pgo=generate"),
+            (["--backend=llvm", "--pgo-profile=p"], "requires --pgo=generate"),
+            (["--backend=llvm", "--pgo=use"], "requires --pgo-profile"),
+            (["--backend=llvm", "--bolt-profile=p"], "requires --bolt"),
+            (["--backend=direct", "--bolt-profile=p", "--bolt"],
+             "only supported with --backend=llvm"),
+            (["--backend=direct", "--pgo=use", "--pgo-profile=p"],
+             "only supported with --backend=llvm"),
+            (["--backend=llvm", "--emit=ir"], "not supported with --backend=llvm"),
+            (["--backend=fast", "--emit=asm"], "not supported with --backend=fast"),
+            (["--backend=fast", "--emit=ir"], "not supported with --backend=fast"),
+            (["--backend=fast", "--emit=obj"], "not supported with --backend=fast"),
+            (["--backend=fast", "--emit=elf"], "not supported with --backend=fast"),
+            (["--backend=arm64", "--emit=ir"], "not supported with --backend=arm64"),
+            (["--backend=bogus"], "unknown backend"),
+            (["--emit=bogus"], "unknown --emit target"),
+        ]
+        for flags, needle in backend_cases:
+            res = run([LANG, "build", *flags, src], tmp)
+            check(res.returncode == 2,
+                  f"{flags!r}: expected rc 2, got {res.returncode}: "
+                  f"{res.stderr}")
+            check(needle in res.stderr,
+                  f"{flags!r}: expected {needle!r} in stderr, got "
+                  f"{res.stderr!r}")
+
+        res = run([LANG, "build", "--min-size"], tmp)
+        check(res.returncode == 2 and "missing input file" in res.stderr,
+              f"missing input expected rc 2, got {res.returncode}: "
+              f"{res.stderr}")
+
+        missing_value_cases = [
+            [LANG, "build", src, "-o"],
+            [LANG, "build", "--backend"],
+            [LANG, "build", "--emit"],
+            [LANG, "build", "--pgo-profile"],
+            [LANG, "build", "--autofdo"],
+            [LANG, "build", "--bolt-profile"],
+        ]
+        for args in missing_value_cases:
+            res = run(args, tmp)
+            check(res.returncode == 2,
+                  f"{args!r}: expected rc 2, got {res.returncode}: "
+                  f"{res.stderr}")
+            check("requires" in res.stderr,
+                  f"{args!r}: expected missing-value diagnostic, got "
+                  f"{res.stderr!r}")
+
+        # Explicit direct backend still supports every emit target.
+        for emit in ("ir", "asm", "obj", "elf"):
+            out = tmp / f"d.{emit}"
+            res = run([LANG, "build", "--backend=direct", f"--emit={emit}",
+                       src, "-o", out], tmp)
+            check(res.returncode == 0,
+                  f"direct --emit={emit} failed: {res.stderr}")
+            check(out.exists(), f"direct --emit={emit} did not create output")
+
+
+def test_exec_failure_reporting() -> None:
+    with tempfile.TemporaryDirectory(prefix="lang-cli-exec-") as td:
+        tmp = Path(td)
+        empty_path = tmp / "empty-bin"
+        empty_path.mkdir()
+        env = os.environ.copy()
+        env["PATH"] = str(empty_path)
+
+        # Missing python3 on PATH reports exec failure via the CLOEXEC pipe,
+        # not an ambiguous exit code 127. Run from ROOT so the scripts exist.
+        for cmd, script in (
+            (["test"], "scripts/run_conformance.py"),
+            (["bench"], "benchmarks/scale/scale_gate.py"),
+        ):
+            res = run([LANG, *cmd], ROOT, env=env)
+            check(res.returncode == 2,
+                  f"{cmd} with missing python3 expected rc 2, got "
+                  f"{res.returncode}: {res.stderr}")
+            check("cannot execute delegate program" in res.stderr and
+                  script in res.stderr,
+                  f"{cmd} exec diagnostic unclear: {res.stderr!r}")
+            check("No such file or directory" in res.stderr,
+                  f"{cmd} exec diagnostic missing errno text: {res.stderr!r}")
+
+        # Missing delegate script is reported clearly before spawning.
+        for cmd, script in (
+            (["test"], "scripts/run_conformance.py"),
+            (["bench"], "benchmarks/scale/scale_gate.py"),
+        ):
+            res = run([LANG, *cmd], tmp)
+            check(res.returncode == 2,
+                  f"{cmd} missing script expected rc 2, got "
+                  f"{res.returncode}: {res.stderr}")
+            check("delegate script" in res.stderr and script in res.stderr,
+                  f"{cmd} missing-script diagnostic unclear: {res.stderr!r}")
+            check("No such file or directory" in res.stderr,
+                  f"{cmd} missing-script diagnostic lacks errno: {res.stderr!r}")
+
+        # Non-executable python3 on PATH reports EACCES, not an exit-127 lie.
+        noexec_bin = tmp / "noexec-bin"
+        noexec_bin.mkdir()
+        fake_python = noexec_bin / "python3"
+        fake_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_python.chmod(0o644)
+        env2 = os.environ.copy()
+        env2["PATH"] = str(noexec_bin)
+        res = run([LANG, "test"], ROOT, env=env2)
+        check(res.returncode == 2,
+              f"noexec python3 expected rc 2, got {res.returncode}: "
+              f"{res.stderr}")
+        check("cannot execute delegate program" in res.stderr and
+              "scripts/run_conformance.py" in res.stderr,
+              f"noexec diagnostic unclear: {res.stderr!r}")
+        check("Permission denied" in res.stderr or
+              "not executable" in res.stderr,
+              f"noexec diagnostic missing permission detail: {res.stderr!r}")
+
+
+def test_stdout_failure() -> None:
+    if not Path("/dev/full").exists():
+        print("skip: /dev/full not available")
+        return
+    with tempfile.TemporaryDirectory(prefix="lang-cli-stdout-") as td:
+        tmp = Path(td)
+        src = write(tmp / "hello.lore", HELLO)
+        bad = write(tmp / "bad.lore", BAD)
+
+        for emit in ("ir", "asm", "obj", "elf"):
+            res = run_to_dev_full(
+                [LANG, "build", f"--emit={emit}", src], tmp)
+            check(res.returncode != 0,
+                  f"--emit={emit} to /dev/full returned 0")
+            check(b"error" in res.stderr.lower(),
+                  f"--emit={emit} to /dev/full printed no diagnostic: "
+                  f"{res.stderr!r}")
+
+        res = run_to_dev_full([LANG, "build", "--json", bad], tmp)
+        check(res.returncode != 0,
+              "--json compile diagnostic to /dev/full returned 0")
+        check(b"stdout" in res.stderr.lower() or
+              b"error" in res.stderr.lower(),
+              f"JSON diagnostic stdout failure had no stderr message: "
+              f"{res.stderr!r}")
+
+        # Link JSON diagnostics also detect stdout failure.
+        res = run_to_dev_full(
+            [LANG, "link", "--json", tmp / "missing.o"], tmp)
+        check(res.returncode != 0,
+              "link --json diagnostic to /dev/full returned 0")
+        check(b"stdout" in res.stderr.lower() or
+              b"error" in res.stderr.lower(),
+              f"link JSON stdout failure had no stderr message: "
+              f"{res.stderr!r}")
+
+        res = run_to_dev_full([LANG, "version", "--json"], tmp)
+        check(res.returncode != 0,
+              "version --json to /dev/full returned 0")
+        res = run_to_dev_full([LANG, "qe-demo", "--json"], tmp)
+        check(res.returncode != 0,
+              "qe-demo --json to /dev/full returned 0")
+
+
+def main() -> int:
+    if not LANG.exists():
+        fail(f"{LANG} not built; run `make -s all` first")
+
+    tests = [
+        test_source_overwrite_protection,
+        test_emit_output_paths,
+        test_flag_combinations,
+        test_exec_failure_reporting,
+        test_stdout_failure,
+    ]
+    for test in tests:
+        test()
+        print(f"PASS: {test.__name__}")
+    print("build CLI tests: OK")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except AssertionError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        raise SystemExit(1)

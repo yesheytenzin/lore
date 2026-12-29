@@ -12,18 +12,35 @@ FFI ABI target and benchmark competitor.
 
 - `--backend=direct|arm64|fast|llvm` (default `direct`; `fast` uses the
   copy-and-patch development backend; `arm64` emits AArch64 asm/object/ELF);
-- `--emit=ir|asm|obj|elf` (writes to stdout or `-o PATH`; `asm`/`obj`/`elf`
-  use the direct x86-64 backend);
-- `--min-size` runs the deterministic IR min-size pass before direct/fast
-  emission;
+- `--emit=ir|asm|obj|elf` writes to stdout by default, or atomically to
+  `-o PATH` when given. `ir` is the textual Lang IR dump (available with
+  the direct backend); `asm`/`obj`/`elf` use the direct x86-64 backend or
+  the AArch64 backend with `--backend=arm64`. `--backend=llvm` and `--backend=fast` build
+  executables only and reject `--emit`; `--backend=arm64` rejects
+  `--emit=ir`;
+- `--min-size` runs the deterministic IR min-size pass before direct,
+  arm64, fast, and LLVM native builds, and before `--emit=ir` / direct and
+  arm64 `--emit` modes;
 - `-O0..-O3` (IR optimizer for `-O1+`; LLVM optimization level for the
-  `llvm` backend);
+  `llvm` backend). `--emit=ir` defaults to `-O1` when no `-O` flag is given;
+  other emit/build modes default to `-O0`;
 - LLVM release options: `--lto`, `--pgo=generate|use`, `--pgo-profile=PATH`,
   `--pgo-train`, `--autofdo=PATH`, `--bolt`, `--bolt-profile=PATH`,
-  `--llvm-report`, `--keep-temps`;
-- `-o PATH` output binary (default: input basename without extension, in the
-  current directory);
-- `--json` JSON diagnostics on stdout.
+  `--llvm-report`, `--keep-temps`. These require `--backend=llvm`; the CLI
+  rejects LLVM-only flags with any other backend (exit 2). `--bolt-profile`
+  requires `--bolt`, `--pgo-profile` requires `--pgo=generate|use`,
+  `--pgo-train` requires `--pgo=generate`, and `--pgo=use` requires
+  `--pgo-profile=PATH`;
+- `-o PATH` output path. For a native build the default strips a trailing
+  `.lore`; every other input (including extensionless files) gets `.out`
+  appended, so the output can never be the source path. Input and output
+  resolving to the same path string, device/inode, or canonical target
+  (hardlinks, symlinks, relative aliases) are rejected with exit 2 before
+  compiling or writing. The same check applies to `--emit=... -o PATH` and
+  `lang link -o`;
+- `--json` JSON diagnostics on stdout. All emit and JSON diagnostic writes
+  check `fflush(stdout)`/`ferror(stdout)` and return exit 2 on stdout write
+  failure.
 
 `lang link [-o PATH] [--relocatable] [--entry SYM] [--force-plt] [--json]
 <object.o>...` links ELF64 x86-64 relocatable objects with the built-in
@@ -43,29 +60,48 @@ int lang_build_direct_file(const char *path, const char *out_path,
                            int opt_level, int json);
 int lang_build_llvm_file(const char *path, const char *out_path,
                          int opt_level, int json);
+int lang_paths_refer_to_same_file(const char *a, const char *b);
 int lang_emit_ir_file_opt(const char *path, int opt_level, int json);
+int lang_emit_ir_file_opts(const char *path, int opt_level, int json,
+                           int min_size);
+int lang_emit_ir_file_opts_path(const char *path, int opt_level, int json,
+                                int min_size, const char *out_path);
 int lang_emit_asm_file_opt(const char *path, int opt_level, int json);
 int lang_emit_obj_file_opt(const char *path, int opt_level, int json);
 int lang_emit_elf_file_opt(const char *path, int opt_level, int json);
 int lang_emit_llvm_file_opt(const char *path, int opt_level, int json);
+int lang_emit_llvm_file_opts(const char *path, int opt_level, int json,
+                             int min_size);
+int lang_emit_llvm_file_opts_path(const char *path, int opt_level, int json,
+                                  int min_size, const char *out_path);
+/* Direct/arm64 emit `_opts` and `_opts_path` variants follow the same shape. */
 /* Legacy wrappers kept for the CLI: default optimization level 1. */
 int lang_emit_ir_file(const char *path, int json);
 int lang_run_native_file(const char *path, int json);
 ```
 
-Return values are `0` success, `1` compile/verify/optimizer/backend failure,
-and `2` usage or I/O error. Human diagnostics go to stderr; with `json != 0`
-diagnostics use the schema_version 1 JSON document on stdout.
+The plain `lang_emit_*` functions write to stdout and verify stdout was
+flushed successfully. Every emit family also has `*_opts_path(...,
+min_size, out_path)` variants: `out_path == NULL` writes to stdout, while a
+non-NULL path installs the output atomically and refuses an output path that
+refers to the input file. Text outputs (IR/assembly) and relocatable objects
+are created with mode `0644`; ELF executables and native builds use `0755`.
 
-`lang_build_file` is an alias for `lang_build_direct_file`. The direct
-backend emits an executable in memory, writes it to a temp file in the
-destination directory, marks it `0755`, and installs it with `rename`.
 The `--backend=llvm` CLI path goes through `lang_llvm_pipeline_build_path`: it
 emits deterministic textual LLVM IR, assembles the shared runtime
-`src/runtime/librt_x64.S` to a fixed-name object, links both with `clang -x ir`
+`src/runtime/librt_x64.S` to a fixed-name object, links both with `clang`
 (`CLANG` overrides) in a deterministic environment, and installs the output
-atomically. `lang_build_llvm_file` is a legacy IR-only wrapper with no CLI
-caller; it does not link the shared runtime.
+atomically. `lang_build_llvm_file` is a thin wrapper over the same pipeline
+with deterministic defaults.
+
+Return values are `0` success, `1` compile/verify/optimizer/backend failure,
+and `2` usage or I/O error (including stdout write failures). Human
+diagnostics go to stderr; with `json != 0` diagnostics use the schema_version
+1 JSON document on stdout.
+
+`lang_build_file` is an alias for `lang_build_direct_file`. The
+direct/ARM64/fast backends emit into memory and install atomically as
+described below.
 
 ## Pipeline
 
@@ -184,10 +220,12 @@ links it with the generated IR. It supports LTO, PGO generate/use
 (`llvm-profdata`), AutoFDO sample profiles, and BOLT (`llvm-bolt`) with
 deterministic fallback/skip behavior documented in `docs/llvm-pipeline.md`. A
 missing runtime source fails cleanly with an error naming `librt_x64.S` and
-`LANG_LLVM_RUNTIME`. `--emit=llvm` is available through the API
-(`lang_emit_llvm_file_opt`) and emits declarations only; manual linkers must
-supply `src/runtime/librt_x64.S` (assembled to a fixed-name object for
-deterministic output).
+`LANG_LLVM_RUNTIME`. LLVM IR text emission is available through the API
+(`lang_emit_llvm_file_opts` / `lang_emit_llvm_file_opts_path`, including
+`--min-size`); `--emit=llvm` is not a CLI target (the CLI `--emit` list remains
+`ir|asm|obj|elf` and `--backend=llvm` builds native executables). Manual users
+of `--emit=llvm`-style API IR must supply `src/runtime/librt_x64.S` assembled
+to a fixed-name object.
 
 ## Fast development backend, min-size, linker, and librt
 

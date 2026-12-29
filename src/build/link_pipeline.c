@@ -37,6 +37,10 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 #pragma weak elf_link
 #pragma weak elf_exec_free
@@ -1750,6 +1754,65 @@ int lang_link_object_files(const char *const *paths, size_t path_count,
 /* Atomic output                                                           */
 /* ---------------------------------------------------------------------- */
 
+static int lp_parent_dir_dup(const char *path, char **out_dir) {
+    const char *slash = strrchr(path, '/');
+    if (slash == NULL) {
+        *out_dir = (char *)malloc(2u);
+        if (*out_dir != NULL) {
+            (*out_dir)[0] = '.';
+            (*out_dir)[1] = '\0';
+        }
+    } else if (slash == path) {
+        *out_dir = (char *)malloc(2u);
+        if (*out_dir != NULL) {
+            (*out_dir)[0] = '/';
+            (*out_dir)[1] = '\0';
+        }
+    } else {
+        size_t n = (size_t)(slash - path);
+        *out_dir = (char *)malloc(n + 1u);
+        if (*out_dir != NULL) {
+            memcpy(*out_dir, path, n);
+            (*out_dir)[n] = '\0';
+        }
+    }
+    return *out_dir == NULL ? -1 : 0;
+}
+
+/* fsync the directory containing `path` so the rename is durable. Unsupported
+ * fsync errors on special filesystems are ignored; real I/O errors fail. */
+static int lp_fsync_parent_dir(const char *path) {
+    char *dir = NULL;
+    if (lp_parent_dir_dup(path, &dir) != 0) {
+        errno = ENOMEM;
+        return -1;
+    }
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0) {
+        int saved = errno;
+        free(dir);
+        errno = saved;
+        return -1;
+    }
+    int rc = 0;
+    int saved_errno = 0;
+    if (fsync(dfd) != 0) {
+        if (errno != EINVAL && errno != EROFS && errno != ENOTSUP) {
+            saved_errno = errno;
+            rc = -1;
+        }
+    }
+    if (close(dfd) != 0 && rc == 0) {
+        saved_errno = errno;
+        rc = -1;
+    }
+    free(dir);
+    if (rc != 0) {
+        errno = saved_errno != 0 ? saved_errno : EIO;
+    }
+    return rc;
+}
+
 int lang_link_write_file_atomic(const char *path, const uint8_t *data,
                                 size_t size, unsigned mode) {
     if (path == NULL || path[0] == '\0' ||
@@ -1830,7 +1893,7 @@ int lang_link_write_file_atomic(const char *path, const uint8_t *data,
         failed = 1;
     }
     if (!failed && fsync(fd) != 0) {
-        if (errno != EINVAL && errno != EROFS) {
+        if (errno != EINVAL && errno != EROFS && errno != ENOTSUP) {
             saved_errno = errno;
             failed = 1;
         }
@@ -1840,6 +1903,10 @@ int lang_link_write_file_atomic(const char *path, const uint8_t *data,
         failed = 1;
     }
     if (!failed && rename(tmpl, path) != 0) {
+        saved_errno = errno;
+        failed = 1;
+    }
+    if (!failed && lp_fsync_parent_dir(path) != 0) {
         saved_errno = errno;
         failed = 1;
     }
