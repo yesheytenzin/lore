@@ -14,6 +14,7 @@
  * assembler, linker, libc, CRT or C codegen is involved.
  */
 #include "fast_dev.h"
+#include "dwarf_line.h"
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -422,6 +423,42 @@ static int buf_zeros(Buf *b, size_t n) {
   return 0;
 }
 
+static void buf_u8(Buf *b, uint8_t v) { (void)buf_append(b, &v, 1u); }
+
+static void buf_u16(Buf *b, uint16_t v) {
+  uint8_t tmp[2];
+  tmp[0] = (uint8_t)(v & 0xffu);
+  tmp[1] = (uint8_t)((v >> 8) & 0xffu);
+  (void)buf_append(b, tmp, sizeof(tmp));
+}
+
+static void buf_u32(Buf *b, uint32_t v) {
+  uint8_t tmp[4];
+  for (size_t i = 0; i < 4u; i++) {
+    tmp[i] = (uint8_t)((v >> (8u * i)) & 0xffu);
+  }
+  (void)buf_append(b, tmp, sizeof(tmp));
+}
+
+static void buf_u64(Buf *b, uint64_t v) {
+  uint8_t tmp[8];
+  for (size_t i = 0; i < 8u; i++) {
+    tmp[i] = (uint8_t)((v >> (8u * i)) & 0xffu);
+  }
+  (void)buf_append(b, tmp, sizeof(tmp));
+}
+
+static void buf_write(Buf *b, size_t off, const void *src, size_t n) {
+  if (n == 0u || b->oom) {
+    return;
+  }
+  if (src == NULL || off > b->len || b->len - off < n) {
+    b->oom = 1;
+    return;
+  }
+  memcpy(b->data + off, src, n);
+}
+
 static void buf_patch16(Buf *b, size_t off, uint16_t v) {
   if (b->oom) {
     return;
@@ -507,6 +544,13 @@ typedef struct FdCodeSym {
   int defined;
 } FdCodeSym;
 
+typedef struct FdLineRow {
+  size_t off; /* offset within .text/code buffer */
+  uint32_t line;
+  uint32_t col;
+  size_t seq; /* per-function sequence ordinal */
+} FdLineRow;
+
 typedef struct Fd {
   Buf code;
   Buf data;
@@ -559,6 +603,14 @@ typedef struct Fd {
   size_t lbl_trap_r0003;
   size_t lbl_trap_assert;
   size_t lbl_trap_oom;
+  /* DWARF .debug_line row collection. */
+  const char *source_path;
+  FdLineRow *dline_rows;
+  size_t n_dline_rows;
+  size_t cap_dline_rows;
+  size_t *dline_ends;
+  size_t n_dline_ends;
+  size_t cap_dline_ends;
 } Fd;
 
 static void fd_fail(Fd *fd, const char *msg) {
@@ -571,6 +623,57 @@ static void fd_fail(Fd *fd, const char *msg) {
                             fd->cur_fn != NULL ? fd->cur_fn : NULL, SIZE_MAX,
                             "fast dev x64 backend: %s", msg);
   }
+}
+
+/* Record that the code emitted at [off, fd->code.len) corresponds to the
+ * source line/column of the instruction currently being lowered.  Callers
+ * only invoke this after an instruction actually emitted bytes, so zero-code
+ * instructions (NOP/POP/LABEL/unreachable tail) never create rows. */
+static void fd_record_line(Fd *fd, size_t off, uint32_t line, uint32_t col) {
+  if (fd->failed || line == 0u || off >= fd->code.len) {
+    return;
+  }
+  if (fd->n_dline_rows > 0u) {
+    const FdLineRow *prev = &fd->dline_rows[fd->n_dline_rows - 1u];
+    if (prev->seq == fd->n_dline_ends && prev->off == off) {
+      return; /* never emit duplicate-address rows */
+    }
+  }
+  if (fd->n_dline_rows == fd->cap_dline_rows) {
+    size_t nc = fd->cap_dline_rows == 0u ? 64u : fd->cap_dline_rows * 2u;
+    FdLineRow *grown =
+        (FdLineRow *)FD_REALLOC(fd->dline_rows, nc * sizeof(FdLineRow));
+    if (grown == NULL) {
+      fd_fail(fd, "out of memory recording DWARF debug lines");
+      return;
+    }
+    fd->dline_rows = grown;
+    fd->cap_dline_rows = nc;
+  }
+  FdLineRow *row = &fd->dline_rows[fd->n_dline_rows++];
+  row->off = off;
+  row->line = line;
+  row->col = col;
+  row->seq = fd->n_dline_ends;
+}
+
+/* Close the current function's line sequence at the current code offset. */
+static void fd_end_debug_sequence(Fd *fd) {
+  if (fd->failed) {
+    return;
+  }
+  if (fd->n_dline_ends == fd->cap_dline_ends) {
+    size_t nc = fd->cap_dline_ends == 0u ? 16u : fd->cap_dline_ends * 2u;
+    size_t *grown =
+        (size_t *)FD_REALLOC(fd->dline_ends, nc * sizeof(size_t));
+    if (grown == NULL) {
+      fd_fail(fd, "out of memory recording DWARF debug sequences");
+      return;
+    }
+    fd->dline_ends = grown;
+    fd->cap_dline_ends = nc;
+  }
+  fd->dline_ends[fd->n_dline_ends++] = fd->code.len;
 }
 
 static size_t fd_emit_raw(Fd *fd, FastTpl tpl, uint64_t imm) {
@@ -2074,6 +2177,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       continue;
     }
     const LangIrInstr *in = &fn->instrs[pos];
+    size_t line_off = fd->code.len;
     switch (in->op) {
       case LIR_NOP:
         break;
@@ -2420,6 +2524,12 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         fd_fail(fd, "unsupported instruction in fast dev x64 backend");
         break;
     }
+    if (!fd->failed && fd->code.len > line_off) {
+      fd_record_line(fd, line_off, in->line, in->col);
+    }
+    if (fd->failed) {
+      break;
+    }
   }
   if (!fd->failed) {
     if (fn->ret_type == LIR_T_F64) {
@@ -2432,6 +2542,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
     fd_plain(fd, TPL_MOV_RSP_RBP);
     fd_plain(fd, TPL_POP_RBP);
     fd_plain(fd, TPL_RET);
+    fd_end_debug_sequence(fd);
   }
 cleanup:
   free(g.ulabels);
@@ -2794,6 +2905,8 @@ static void fd_free(Fd *fd) {
   free(fd->str_data);
   free(fd->str_desc);
   free(fd->global_off);
+  free(fd->dline_rows);
+  free(fd->dline_ends);
   memset(fd, 0, sizeof(*fd));
 }
 
@@ -2801,6 +2914,7 @@ static int fd_build(const LangIrModule *mod, LangIrIssueList *issues,
                     Fd *fd) {
   memset(fd, 0, sizeof(*fd));
   fd->issues = issues;
+  fd->source_path = mod->source_path;
   int main_idx = fd_find_main(mod);
   if (main_idx < 0) {
     fd_fail(fd, "missing main function");
@@ -2892,6 +3006,299 @@ static int fd_resolve(Fd *fd, size_t code_off, size_t data_off) {
   return 0;
 }
 
+/* ---------------------------------------------------------------------- */
+/* DWARF .debug_line and section metadata                                 */
+/* ---------------------------------------------------------------------- */
+
+enum {
+  FD_SEC_NULL = 0,
+  FD_SEC_TEXT,
+  FD_SEC_DATA,
+  FD_SEC_SYMTAB,
+  FD_SEC_STRTAB,
+  FD_SEC_DEBUG_LINE,
+  FD_SEC_SHSTRTAB,
+  FD_SEC_COUNT
+};
+
+typedef struct FdMetaLayout {
+  size_t debug_off;
+  size_t sym_off;
+  size_t str_off;
+  size_t shstr_off;
+  size_t shdr_off;
+  size_t end;
+} FdMetaLayout;
+
+static const char *fd_debug_file_name(const char *source_path, char *buf,
+                                      size_t cap) {
+  const char *debug_file = "input.lore";
+  if (source_path != NULL && source_path[0] != '\0' && buf != NULL &&
+      cap > 0u) {
+    const char *p = source_path;
+    int absolute = (*p == '/' || *p == '\\') ? 1 : 0;
+    if (!absolute && strlen(p) < cap &&
+        dwarf_line_normalize_path(p, buf, cap) == DWARF_LINE_OK) {
+      return buf;
+    }
+    /* Absolute paths must not leak host directories into reproducible
+     * artifacts; keep the real leaf filename and drop the directory. */
+    const char *leaf = p;
+    for (const char *q = p; *q != '\0'; q++) {
+      if (*q == '/' || *q == '\\') {
+        leaf = q + 1;
+      }
+    }
+    if (*leaf != '\0' && strlen(leaf) < cap &&
+        dwarf_line_normalize_path(leaf, buf, cap) == DWARF_LINE_OK) {
+      return buf;
+    }
+  }
+  return debug_file;
+}
+
+static int fd_build_debug_line(Fd *fd, size_t code_off, uint8_t **out_buf,
+                               size_t *out_len, size_t *out_rows) {
+  *out_buf = NULL;
+  *out_len = 0u;
+  *out_rows = 0u;
+  DwarfLineOptions opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.flags = DWARF_LINE_OPT_NORMALIZE_PATHS;
+  DwarfLineBuilder *builder = NULL;
+  int rc = dwarf_line_builder_new(&opts, &builder);
+  if (rc != DWARF_LINE_OK) {
+    if (rc == DWARF_LINE_ERR_NOMEM) {
+      fd_fail(fd, "out of memory creating DWARF line builder");
+    } else {
+      fd_fail(fd, "failed to create DWARF line builder");
+    }
+    return 1;
+  }
+  char rel_buf[512];
+  const char *debug_file =
+      fd_debug_file_name(fd->source_path, rel_buf, sizeof(rel_buf));
+  uint32_t file = 0u;
+  rc = dwarf_line_add_file(builder, debug_file, &file);
+  if (rc != DWARF_LINE_OK) {
+    dwarf_line_builder_free(builder);
+    if (rc == DWARF_LINE_ERR_NOMEM) {
+      fd_fail(fd, "out of memory adding DWARF debug file");
+    } else {
+      fd_fail(fd, "failed to add DWARF debug file");
+    }
+    return 1;
+  }
+  uint64_t base = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)code_off;
+  uint64_t text_end = base + (uint64_t)fd->code.len;
+  size_t ri = 0u;
+  size_t added = 0u;
+  const char *err = NULL;
+  for (size_t seq = 0u; seq < fd->n_dline_ends; seq++) {
+    size_t first = ri;
+    while (ri < fd->n_dline_rows && fd->dline_rows[ri].seq == seq) {
+      ri++;
+    }
+    if (ri == first) {
+      continue;
+    }
+    uint64_t last_addr = 0u;
+    int have_row = 0;
+    for (size_t k = first; k < ri; k++) {
+      const FdLineRow *row = &fd->dline_rows[k];
+      if (row->off >= fd->code.len) {
+        continue; /* clamp: never emit rows past the text end */
+      }
+      uint64_t addr = base + (uint64_t)row->off;
+      if (have_row && addr <= last_addr) {
+        continue; /* drop duplicate/backwards addresses */
+      }
+      rc = dwarf_line_add_row(builder, file, addr, row->line, row->col);
+      if (rc != DWARF_LINE_OK) {
+        err = "failed to record DWARF debug line row";
+        goto debug_fail;
+      }
+      last_addr = addr;
+      have_row = 1;
+      added++;
+    }
+    if (!have_row) {
+      continue;
+    }
+    uint64_t end_addr = base + (uint64_t)fd->dline_ends[seq];
+    if (end_addr > text_end) {
+      end_addr = text_end;
+    }
+    if (end_addr <= last_addr) {
+      end_addr = last_addr + 1u;
+      if (end_addr > text_end) {
+        end_addr = text_end;
+      }
+    }
+    if (end_addr <= last_addr) {
+      continue; /* no valid end address inside .text; skip sequence */
+    }
+    rc = dwarf_line_end_sequence(builder, end_addr);
+    if (rc != DWARF_LINE_OK) {
+      err = "failed to close DWARF debug line sequence";
+      goto debug_fail;
+    }
+  }
+  /* Consume rows whose sequence was not closed (defensive; failures stop
+   * lowering before metadata is built). */
+  uint64_t leftover_last = 0u;
+  int have_leftover = 0;
+  while (ri < fd->n_dline_rows) {
+    const FdLineRow *row = &fd->dline_rows[ri++];
+    if (row->off >= fd->code.len) {
+      continue;
+    }
+    uint64_t addr = base + (uint64_t)row->off;
+    if (have_leftover && addr <= leftover_last) {
+      continue;
+    }
+    rc = dwarf_line_add_row(builder, file, addr, row->line, row->col);
+    if (rc != DWARF_LINE_OK) {
+      err = "failed to record DWARF debug line row";
+      goto debug_fail;
+    }
+    leftover_last = addr;
+    have_leftover = 1;
+    added++;
+  }
+  if (have_leftover && text_end > leftover_last) {
+    rc = dwarf_line_end_sequence(builder, text_end);
+    if (rc != DWARF_LINE_OK) {
+      err = "failed to close DWARF debug line sequence";
+      goto debug_fail;
+    }
+  }
+  rc = dwarf_line_build(builder, out_buf, out_len);
+  if (rc != DWARF_LINE_OK) {
+    err = "failed to build DWARF .debug_line section";
+    goto debug_fail;
+  }
+  *out_rows = added;
+  dwarf_line_builder_free(builder);
+  return 0;
+debug_fail:
+  dwarf_line_builder_free(builder);
+  if (rc == DWARF_LINE_ERR_NOMEM) {
+    fd_fail(fd, "out of memory building DWARF .debug_line");
+  } else {
+    fd_fail(fd, err != NULL ? err : "failed to build DWARF .debug_line");
+  }
+  return 1;
+}
+
+static uint32_t fd_strtab_add(Buf *str, const char *s) {
+  if (str->oom || s == NULL) {
+    return 0u;
+  }
+  size_t n = strlen(s) + 1u;
+  if (str->len > (size_t)UINT32_MAX ||
+      n > (size_t)UINT32_MAX - str->len) {
+    str->oom = 1;
+    return 0u;
+  }
+  uint32_t off = (uint32_t)str->len;
+  (void)buf_append(str, s, n);
+  return off;
+}
+
+static int fd_build_symbols(Fd *fd, size_t code_off, Buf *symtab,
+                            Buf *strtab) {
+  buf_u8(strtab, 0u);
+  buf_zeros(symtab, 24u); /* null symbol */
+  if (strtab->oom || symtab->oom) {
+    fd_fail(fd, "out of memory building ELF symbol table");
+    return 1;
+  }
+  for (size_t i = 0; i < fd->n_csyms; i++) {
+    const FdCodeSym *cs = &fd->csyms[i];
+    if (!cs->defined) {
+      continue;
+    }
+    uint32_t name = fd_strtab_add(strtab, cs->name);
+    if (strtab->oom) {
+      fd_fail(fd, "out of memory building ELF symbol table");
+      return 1;
+    }
+    uint64_t value = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)code_off +
+                     (uint64_t)cs->off;
+    buf_u32(symtab, name);
+    buf_u8(symtab, 0x12u); /* STB_GLOBAL | STT_FUNC */
+    buf_u8(symtab, 0u);
+    buf_u16(symtab, (uint16_t)FD_SEC_TEXT);
+    buf_u64(symtab, value);
+    buf_u64(symtab, 0u);
+    if (symtab->oom) {
+      fd_fail(fd, "out of memory building ELF symbol table");
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int fd_meta_layout(size_t base, size_t debug_len, size_t sym_len,
+                          size_t str_len, size_t shstr_len,
+                          FdMetaLayout *out) {
+  if (out == NULL) {
+    return -1;
+  }
+  size_t pos = base;
+  out->debug_off = pos;
+  if (debug_len > SIZE_MAX - pos) {
+    return -1;
+  }
+  pos += debug_len;
+  if (align_up_checked(pos, 8u, &pos) != 0) {
+    return -1;
+  }
+  out->sym_off = pos;
+  if (sym_len > SIZE_MAX - pos) {
+    return -1;
+  }
+  pos += sym_len;
+  out->str_off = pos;
+  if (str_len > SIZE_MAX - pos) {
+    return -1;
+  }
+  pos += str_len;
+  out->shstr_off = pos;
+  if (shstr_len > SIZE_MAX - pos) {
+    return -1;
+  }
+  pos += shstr_len;
+  if (align_up_checked(pos, 8u, &pos) != 0) {
+    return -1;
+  }
+  out->shdr_off = pos;
+  size_t shdr_len = (size_t)FD_SEC_COUNT * 64u;
+  if (shdr_len > SIZE_MAX - pos) {
+    return -1;
+  }
+  pos += shdr_len;
+  out->end = pos;
+  return 0;
+}
+
+static void fd_write_shdr(Buf *out, size_t at, uint32_t name, uint32_t type,
+                          uint64_t flags, uint64_t off, uint64_t size,
+                          uint32_t link, uint32_t info, uint64_t align,
+                          uint64_t entsize) {
+  buf_patch32(out, at + 0u, name);
+  buf_patch32(out, at + 4u, type);
+  buf_patch64(out, at + 8u, flags);
+  buf_patch64(out, at + 16u, 0u); /* sh_addr patched for allocated sections */
+  buf_patch64(out, at + 24u, off);
+  buf_patch64(out, at + 32u, size);
+  buf_patch32(out, at + 40u, link);
+  buf_patch32(out, at + 44u, info);
+  buf_patch64(out, at + 48u, align);
+  buf_patch64(out, at + 56u, entsize);
+}
+
 static int fd_write_elf(Fd *fd, FastDevResult *res) {
   size_t code_off = 64u + 2u * 56u;
   size_t code_len = fd->code.len;
@@ -2899,8 +3306,9 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
     fd_fail(fd, "image layout overflow");
     return 1;
   }
+  size_t code_end = code_off + code_len;
   size_t data_off = 0;
-  if (align_up_checked(code_off + code_len, 0x1000u, &data_off) != 0) {
+  if (align_up_checked(code_end, 0x1000u, &data_off) != 0) {
     fd_fail(fd, "image layout overflow");
     return 1;
   }
@@ -2927,21 +3335,80 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
     fd_fail(fd, "image layout overflow");
     return 1;
   }
+  uint8_t *debug_data = NULL;
+  size_t debug_len = 0u;
+  size_t debug_rows = 0u;
+  if (fd_build_debug_line(fd, code_off, &debug_data, &debug_len,
+                          &debug_rows) != 0) {
+    return 1;
+  }
+  Buf shstr;
+  Buf strtab;
+  Buf symtab;
   Buf out;
+  memset(&shstr, 0, sizeof(shstr));
+  memset(&strtab, 0, sizeof(strtab));
+  memset(&symtab, 0, sizeof(symtab));
   memset(&out, 0, sizeof(out));
-  int rc = 0;
+  int rc = 1;
+  const char *err = NULL;
+  buf_u8(&shstr, 0u);
+  uint32_t n_text = fd_strtab_add(&shstr, ".text");
+  uint32_t n_data = fd_strtab_add(&shstr, ".data");
+  uint32_t n_symtab = fd_strtab_add(&shstr, ".symtab");
+  uint32_t n_strtab = fd_strtab_add(&shstr, ".strtab");
+  uint32_t n_debug = fd_strtab_add(&shstr, ".debug_line");
+  uint32_t n_shstr = fd_strtab_add(&shstr, ".shstrtab");
+  if (shstr.oom) {
+    err = "out of memory writing ELF section names";
+    goto cleanup;
+  }
+  if (fd_build_symbols(fd, code_off, &symtab, &strtab) != 0) {
+    goto cleanup;
+  }
+  FdMetaLayout layout;
+  if (fd_meta_layout(code_end, debug_len, symtab.len, strtab.len,
+                     shstr.len, &layout) != 0) {
+    err = "ELF metadata layout overflow";
+    goto cleanup;
+  }
+  size_t final_size = image_size;
+  if (layout.end > data_off) {
+    size_t meta_start = 0;
+    if (align_up_checked(image_size, 8u, &meta_start) != 0 ||
+        fd_meta_layout(meta_start, debug_len, symtab.len, strtab.len,
+                       shstr.len, &layout) != 0) {
+      err = "ELF metadata layout overflow";
+      goto cleanup;
+    }
+    final_size = layout.end;
+    if (final_size < image_size) {
+      err = "ELF metadata layout overflow";
+      goto cleanup;
+    }
+  }
   if (buf_zeros(&out, code_off) != 0 ||
       buf_append(&out, fd->code.data, code_len) != 0 ||
       (out.len < data_off && buf_zeros(&out, data_off - out.len) != 0) ||
       buf_append(&out, fd->data.data, fd->data.len) != 0 ||
       (out.len < image_size &&
-       buf_zeros(&out, image_size - out.len) != 0)) {
-    rc = 1;
+       buf_zeros(&out, image_size - out.len) != 0) ||
+      (out.len < final_size &&
+       buf_zeros(&out, final_size - out.len) != 0)) {
+    err = "out of memory writing ELF image";
+    goto cleanup;
   }
-  if (rc != 0 || out.oom) {
-    buf_free(&out);
-    fd_fail(fd, "out of memory");
-    return 1;
+  if (out.oom) {
+    err = "out of memory writing ELF image";
+    goto cleanup;
+  }
+  buf_write(&out, layout.debug_off, debug_data, debug_len);
+  buf_write(&out, layout.sym_off, symtab.data, symtab.len);
+  buf_write(&out, layout.str_off, strtab.data, strtab.len);
+  buf_write(&out, layout.shstr_off, shstr.data, shstr.len);
+  if (out.oom) {
+    err = "out of memory writing ELF metadata";
+    goto cleanup;
   }
   static const uint8_t ehdr[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0,
                                   0,    0,   0,   0,   0, 0, 0, 0};
@@ -2951,14 +3418,14 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   buf_patch32(&out, 20u, 1u);
   buf_patch64(&out, 24u, entry_vaddr);
   buf_patch64(&out, 32u, 64u); /* e_phoff */
-  buf_patch64(&out, 40u, 0u);  /* e_shoff */
+  buf_patch64(&out, 40u, (uint64_t)layout.shdr_off);
   buf_patch32(&out, 48u, 0u);
   buf_patch16(&out, 52u, 64u);
   buf_patch16(&out, 54u, 56u);
   buf_patch16(&out, 56u, 2u);
-  buf_patch16(&out, 58u, 0u);
-  buf_patch16(&out, 60u, 0u);
-  buf_patch16(&out, 62u, 0u);
+  buf_patch16(&out, 58u, 64u); /* e_shentsize */
+  buf_patch16(&out, 60u, (uint16_t)FD_SEC_COUNT);
+  buf_patch16(&out, 62u, (uint16_t)FD_SEC_SHSTRTAB);
   size_t ph0 = 64u;
   buf_patch32(&out, ph0 + 0u, 1u); /* PT_LOAD */
   buf_patch32(&out, ph0 + 4u, 5u); /* PF_R | PF_X */
@@ -2977,26 +3444,58 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   buf_patch64(&out, ph1 + 32u, (uint64_t)total_data);
   buf_patch64(&out, ph1 + 40u, (uint64_t)total_data);
   buf_patch64(&out, ph1 + 48u, 0x1000u);
+  size_t sh = layout.shdr_off;
+  fd_write_shdr(&out, sh + 1u * 64u, n_text, 1u, 6u, (uint64_t)code_off,
+                (uint64_t)code_len, 0u, 0u, 16u, 0u);
+  buf_patch64(&out, sh + 1u * 64u + 16u,
+              (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)code_off);
+  fd_write_shdr(&out, sh + 2u * 64u, n_data, 1u, 3u, (uint64_t)data_off,
+                (uint64_t)fd->data.len, 0u, 0u, 8u, 0u);
+  buf_patch64(&out, sh + 2u * 64u + 16u, data_vaddr);
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_SYMTAB * 64u, n_symtab, 2u, 0u,
+                (uint64_t)layout.sym_off, (uint64_t)symtab.len,
+                (uint32_t)FD_SEC_STRTAB, 1u, 8u, 24u);
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_STRTAB * 64u, n_strtab, 3u, 0u,
+                (uint64_t)layout.str_off, (uint64_t)strtab.len, 0u, 0u, 1u,
+                0u);
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_DEBUG_LINE * 64u, n_debug, 1u, 0u,
+                (uint64_t)layout.debug_off, (uint64_t)debug_len, 0u, 0u, 1u,
+                0u);
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_SHSTRTAB * 64u, n_shstr, 3u, 0u,
+                (uint64_t)layout.shstr_off, (uint64_t)shstr.len, 0u, 0u, 1u,
+                0u);
   if (out.oom || fd->code.oom || fd->data.oom || fd->failed ||
-      out.len != image_size) {
-    if (!fd->failed) {
-      fd_fail(fd, "out of memory writing ELF image");
-    }
-    buf_free(&out);
-    return 1;
+      out.len != final_size) {
+    err = "out of memory writing ELF image";
+    goto cleanup;
   }
   fd->stats.code_bytes = code_len;
   fd->stats.data_bytes = fd->data.len;
   fd->stats.image_bytes = out.len;
+  fd->stats.debug_line_bytes = debug_len;
+  fd->stats.debug_rows = debug_rows;
   res->image = out.data;
   res->len = out.len;
   res->entry_vaddr = (size_t)entry_vaddr;
   res->code_offset = code_off;
   res->data_offset = data_off;
   res->stats = fd->stats;
-  return 0;
+  rc = 0;
+cleanup:
+  if (rc != 0) {
+    if (!fd->failed) {
+      fd_fail(fd, err != NULL ? err : "out of memory writing ELF image");
+    }
+    buf_free(&out);
+  }
+  buf_free(&shstr);
+  buf_free(&strtab);
+  buf_free(&symtab);
+  if (debug_data != NULL) {
+    dwarf_line_free_buffer(debug_data);
+  }
+  return rc;
 }
-
 /* ---------------------------------------------------------------------- */
 /* Public API                                                             */
 /* ---------------------------------------------------------------------- */

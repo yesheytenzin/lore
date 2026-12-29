@@ -27,6 +27,8 @@ typedef struct FastDevStats {
   size_t labels;
   size_t call_sites;
   size_t trap_sites;
+  size_t debug_line_bytes; /* emitted .debug_line section bytes */
+  size_t debug_rows;       /* source rows recorded in .debug_line */
 } FastDevStats;
 
 typedef struct FastDevResult {
@@ -169,11 +171,29 @@ The image is an `ET_EXEC` ELF64 for `EM_X86_64` at base `0x400000`:
 - `PT_LOAD #0` (`PF_R|PF_X`, file offset 0): ELF header + 2 program headers
   (176 B) followed by machine code. `entry` is `_start`.
 - `PT_LOAD #1` (`PF_R|PF_W`, page-aligned file/virtual offset): merged data
-  blob. There is no `PT_INTERP`, section table or symbol table.
+  blob. There is no `PT_INTERP` and no writable+executable segment.
+- Non-allocated section metadata: `.debug_line` (deterministic DWARF v4 line
+  table), `.symtab`/`.strtab` (defined code symbols with final virtual
+  addresses), `.shstrtab` and a 7-entry section header table describing
+  `.text`, `.data`, `.debug_line`, `.symtab`, `.strtab` and `.shstrtab`.
+  Metadata is packed into the unused gap between the end of `.text` and the
+  page-aligned data segment when it fits, so the hello image keeps its exact
+  4408-byte size; otherwise it is appended after the data blob. Non-alloc
+  metadata is never mapped by a `PT_LOAD`.
 
 No loadable segment is writable and executable at the same time (W^X).
 Read-only string/literal bytes live in the R+W blob along with descriptors and
 globals (same trade-off as the direct backend's merged data segment).
+
+`.debug_line` uses `src/backend/dwarf_line.h` with
+`DWARF_LINE_OPT_NORMALIZE_PATHS` and embeds final virtual addresses
+(`FAST_DEV_BASE_VADDR + code_offset + row_offset`). Rows are recorded during
+lowering only after an instruction emits code, so `NOP`/`POP`/`LABEL` and
+unreachable instructions produce no rows; per-function sequences end at the
+function's code end and are clamped to `.text`. Source filenames follow the
+same deterministic policy as the direct x86-64/ARM64 backends: relative paths
+are normalized, absolute paths are reduced to their leaf filename, and
+unknown/empty paths fall back to `input.lore` (no host directory leak).
 
 `_start` clears `rbp`, aligns `rsp` to 16 bytes, calls `init` when present,
 calls `main`, moves the return value to `edi` (or 0 for void), and issues raw
@@ -183,10 +203,10 @@ calls `main`, moves the return value to `edi` (or 0 for void), and issues raw
 
 The output is a pure function of the input `LangIrModule`: template order,
 data ordering, symbol naming (`lang_fn_<index>_<sanitized-name>`, `main`,
-`_start`, runtime names), fixup resolution and ELF layout contain no
-timestamps, build IDs, pointer values or host paths. Rebuilding the same
-module yields byte-identical executables and identical `FastDevStats`, as
-checked by the tests.
+`_start`, runtime names), fixup resolution, ELF layout, `.debug_line`
+file/row tables and section/symbol metadata contain no timestamps, build IDs,
+pointer values or host paths. Rebuilding the same module yields byte-identical
+executables and identical `FastDevStats`, as checked by the tests.
 
 ## Tests
 
@@ -194,8 +214,8 @@ checked by the tests.
 with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
 -Wpedantic -Wshadow -Wconversion -Wcast-qual -Wstrict-prototypes
 -Wmissing-prototypes -Wvla -Wformat=2 -fno-common -Werror=implicit-function-declaration
--Werror`) together with `fast_dev.c`, `direct_x64.c`, `frontend/*.c` and
-`ir/*.c`. It checks:
+-Werror`) together with `fast_dev.c`, `direct_x64.c`, `dwarf_line.c`,
+`frontend/*.c` and `ir/*.c`. It checks:
 
 - template table: count, required stubs, exact known-byte stubs;
 - allocation fault injection (`fast_dev_test_fail_alloc_after`, compiled
@@ -215,7 +235,12 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
   mixed spills, f64 comparisons/casts/negation, arithmetic and branches;
 - deterministic byte-identical output and stats across rebuilds;
 - ELF64 ET_EXEC layout: two `PT_LOAD`s, no `PT_INTERP`, no W+X flags,
-  page-aligned load segments, entry inside the R+X segment;
+  page-aligned load segments, entry inside the R+X segment; section metadata
+  (`.text`/`.data`/`.symtab`/`.strtab`/`.debug_line`/`.shstrtab`) present
+  with unchanged 4408-byte hello image and `readelf --debug-dump=decodedline`
+  rows; filename policy (relative normalized, absolute leaf-only, fallback
+  `input.lore`), zero-code row suppression and `.text` clamping verified via
+  a synthetic debug-edge module;
 - real machine code: `_start` begins with the expected pre-encoded template
   bytes and `exit7` contains the patched `movabs rax, 7` template bytes;
 - diagnostics for programs without `main`.
@@ -230,7 +255,7 @@ The harness also supports manual inspection:
 
 ```sh
 cc -std=c11 -Isrc tests/backend/fast_dev_harness.c \
-  src/backend/fast_dev.c src/backend/direct_x64.c \
+  src/backend/fast_dev.c src/backend/direct_x64.c src/backend/dwarf_line.c \
   src/frontend/*.c src/ir/*.c -o /tmp/fast_dev_harness
 /tmp/fast_dev_harness templates
 /tmp/fast_dev_harness stats tests/vm/fib.lore
@@ -248,8 +273,9 @@ compiler builds do not define the hook or use allocator indirection.
   covered by `make gate` (`tests/backend/test_fast_dev.py`). It remains
   exe-only (no asm/obj emitters); `--emit=ir` still works generically.
 - **x86-64 Linux only;** freestanding `ET_EXEC` with raw syscalls. No object
-  file / relocations, assembly listing, debug line table, PIE, dynamic
-  linking or ARM64 counterpart.
+  file / relocations, assembly listing, `.debug_info` metadata, PIE, dynamic
+  linking or ARM64 counterpart (the deterministic `.debug_line` table is
+  present and readable with `readelf --debug-dump=decodedline`).
 - **Stack-slot lowering:** values stay in frame slots rather than registers;
   templates are correctness-first and not size- or speed-optimised. A real
   dev-profile fast path should add an SSA/register allocator (items #1/#2)

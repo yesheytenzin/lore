@@ -8,6 +8,7 @@
  *   fast_dev_harness templates
  *   fast_dev_harness oom-sweep   <in.lore> [max-iters]  (test-hooks build)
  *   fast_dev_harness alloc-overflow <wrap|mmap> <out>
+ *   fast_dev_harness debug-edge <out>
  */
 #include "backend/direct_x64.h"
 #include "backend/fast_dev.h"
@@ -113,6 +114,7 @@ static int compile_ir(const char *path, int opt, LangIrModule **out_ir) {
   }
   lang_program_free(prog);
   free(src);
+  lang_ir_module_set_source_path(irm, path);
   lang_ir_issues_init(&issues);
   if (lang_ir_verify_module(irm, &issues) != 0) {
     lang_ir_issues_print(stderr, &issues, path, 0);
@@ -186,6 +188,8 @@ static int print_stats(LangIrModule *irm, const char *path) {
   printf("labels=%zu\n", res.stats.labels);
   printf("call_sites=%zu\n", res.stats.call_sites);
   printf("trap_sites=%zu\n", res.stats.trap_sites);
+  printf("debug_line_bytes=%zu\n", res.stats.debug_line_bytes);
+  printf("debug_rows=%zu\n", res.stats.debug_rows);
   printf("entry_vaddr=%zu\n", res.entry_vaddr);
   printf("code_offset=%zu\n", res.code_offset);
   printf("data_offset=%zu\n", res.data_offset);
@@ -279,6 +283,96 @@ static char *fdharness_strdup(const char *s) {
     memcpy(p, s, n);
   }
   return p;
+}
+
+/* Valid module whose trailing reachable instructions (POP/LABEL/NOP) emit
+ * no code and whose post-RET unreachable tail is also zero-code, exercising
+ * fast-dev debug-line row collection and sequence-end clamping. */
+static LangIrModule *build_debug_edge_module(void) {
+  LangIrModule *m = (LangIrModule *)calloc(1, sizeof(*m));
+  if (m == NULL) {
+    return NULL;
+  }
+  m->cap_types = 16u;
+  m->types = (LangIrType *)calloc(m->cap_types, sizeof(LangIrType));
+  m->cap_funcs = 1u;
+  m->funcs = (LangIrFunction *)calloc(1u, sizeof(LangIrFunction));
+  if (m->types == NULL || m->funcs == NULL) {
+    lang_ir_module_free(m);
+    return NULL;
+  }
+  for (unsigned i = 0; i < LANG_IR_PRIM_COUNT; i++) {
+    m->types[i].kind = (LangIrTypeKind)i;
+    m->types[i].elem = LANG_IR_NO_INDEX;
+    m->types[i].len = 0;
+  }
+  m->n_types = LANG_IR_PRIM_COUNT;
+  m->n_funcs = 1u;
+  LangIrFunction *fn = &m->funcs[0];
+  fn->name = fdharness_strdup("main");
+  fn->ret_type = LIR_T_I32;
+  fn->n_labels = 2u;
+  fn->n_instrs = 9u;
+  fn->instrs = (LangIrInstr *)calloc(fn->n_instrs, sizeof(LangIrInstr));
+  if (fn->name == NULL || fn->instrs == NULL) {
+    lang_ir_module_free(m);
+    return NULL;
+  }
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    fn->instrs[i].op = LIR_NOP;
+    fn->instrs[i].type = LANG_IR_NO_INDEX;
+    fn->instrs[i].line = 1u;
+    fn->instrs[i].col = 1u;
+  }
+  LangIrInstr *in = fn->instrs;
+  in[0].op = LIR_PUSH_I32;
+  in[0].type = LIR_T_I32;
+  in[0].i64 = 7;
+  in[0].line = 10u;
+  in[1].op = LIR_POP;
+  in[1].line = 11u;
+  in[2].op = LIR_LABEL;
+  in[2].a = 0u;
+  in[2].line = 12u;
+  in[3].op = LIR_NOP;
+  in[3].line = 13u;
+  in[4].op = LIR_PUSH_I32;
+  in[4].type = LIR_T_I32;
+  in[4].i64 = 0;
+  in[4].line = 14u;
+  in[5].op = LIR_RET;
+  in[5].type = LIR_T_I32;
+  in[5].line = 14u;
+  in[6].op = LIR_LABEL;
+  in[6].a = 1u;
+  in[6].line = 90u;
+  in[7].op = LIR_NOP;
+  in[7].line = 91u;
+  in[8].op = LIR_NOP;
+  in[8].line = 92u;
+  return m;
+}
+
+static int run_debug_edge(const char *out_path) {
+  LangIrModule *m = build_debug_edge_module();
+  if (m == NULL) {
+    fprintf(stderr, "fast_dev_harness: out of memory building debug-edge IR\n");
+    return 1;
+  }
+  lang_ir_module_set_source_path(m, "samples/../src/debug_edge.lore");
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  FastDevResult res;
+  int rc = fast_dev_emit_result(m, &res, &issues);
+  if (rc == 0) {
+    rc = write_file(out_path, res.image, res.len);
+  } else {
+    lang_ir_issues_print(stderr, &issues, "debug-edge.lore", 0);
+  }
+  fast_dev_free(res.image);
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(m);
+  return rc;
 }
 
 static LangIrModule *build_alloc_case_module(const char *kind) {
@@ -377,7 +471,8 @@ int main(int argc, char **argv) {
                     "emit-direct <in.lore> <out> [opt] | "
                     "emit-both <in.lore> <fast-out> <direct-out> [opt] | "
                     "oom-sweep <in.lore> [max-iters] | "
-                    "alloc-overflow <wrap|mmap> <out>\n");
+                    "alloc-overflow <wrap|mmap> <out> | "
+                    "debug-edge <out>\n");
     return 2;
   }
   const char *cmd = argv[1];
@@ -406,6 +501,9 @@ int main(int argc, char **argv) {
   }
   const char *in = argv[2];
   int opt = 0;
+  if (strcmp(cmd, "debug-edge") == 0) {
+    return run_debug_edge(argv[2]);
+  }
   if (strcmp(cmd, "alloc-overflow") == 0) {
     if (argc < 4) {
       return 2;

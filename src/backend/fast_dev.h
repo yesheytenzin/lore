@@ -52,6 +52,8 @@ typedef struct FastDevStats {
   size_t labels;          /* internal code labels allocated */
   size_t call_sites;      /* direct call rel32 sites */
   size_t trap_sites;      /* emitted runtime trap blocks */
+  size_t debug_line_bytes; /* emitted .debug_line section bytes */
+  size_t debug_rows;       /* source rows recorded in .debug_line */
 } FastDevStats;
 
 /* A fully linked executable plus layout metadata. */

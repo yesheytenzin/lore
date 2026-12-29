@@ -17,6 +17,7 @@ Standard library only.  Uses gcc/clang as the host C compiler; the emitted
 ELF executables are freestanding (no host libc/CRT).
 """
 import os
+import re
 import resource
 import struct
 import subprocess
@@ -59,7 +60,8 @@ def run(cmd, env=None, timeout=30, preexec_fn=None):
 
 def harness_sources():
     srcs = [HARNESS, SRC / "backend" / "fast_dev.c",
-            SRC / "backend" / "direct_x64.c"]
+            SRC / "backend" / "direct_x64.c",
+            SRC / "backend" / "dwarf_line.c"]
     srcs += sorted((SRC / "frontend").glob("*.c"))
     srcs += sorted((SRC / "ir").glob("*.c"))
     return [str(p) for p in srcs]
@@ -101,6 +103,67 @@ def parse_elf_image(data: bytes):
                 e_ehsize=e_ehsize, e_phentsize=e_phentsize,
                 e_phnum=e_phnum, e_shentsize=e_shentsize, e_shnum=e_shnum,
                 e_shstrndx=e_shstrndx, phdrs=phdrs)
+
+
+def parse_sections(path: Path):
+    data = path.read_bytes()
+    elf = parse_elf_image(data)
+    if elf["e_shoff"] == 0 or elf["e_shnum"] == 0:
+        return {}
+    if elf["e_shentsize"] != 64:
+        fail(f"{path}: unexpected section header size")
+    raw = []
+    for i in range(elf["e_shnum"]):
+        off = elf["e_shoff"] + i * 64
+        if off + 64 > len(data):
+            fail(f"{path}: section header {i} outside file")
+        (sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size,
+         sh_link, sh_info, sh_addralign,
+         sh_entsize) = struct.unpack_from("<IIQQQQIIQQ", data, off)
+        raw.append(dict(name=sh_name, type=sh_type, flags=sh_flags,
+                        addr=sh_addr, offset=sh_offset, size=sh_size,
+                        link=sh_link, info=sh_info, align=sh_addralign,
+                        entsize=sh_entsize))
+    if elf["e_shstrndx"] >= len(raw):
+        fail(f"{path}: bad e_shstrndx")
+    shstr = raw[elf["e_shstrndx"]]
+    if shstr["offset"] + shstr["size"] > len(data):
+        fail(f"{path}: shstrtab outside file")
+    names = data[shstr["offset"]:shstr["offset"] + shstr["size"]]
+    out = {}
+    for sec in raw:
+        n = sec["name"]
+        if n >= len(names):
+            fail(f"{path}: bad section name offset")
+        end = names.find(b"\0", n)
+        if end < 0:
+            fail(f"{path}: unterminated section name")
+        name = names[n:end].decode("utf-8", "replace")
+        out[name] = sec
+    return out
+
+
+def decoded_lines(path: Path):
+    res = run(["readelf", "--debug-dump=decodedline", str(path)])
+    if res.returncode != 0:
+        fail(f"readelf decodedline failed for {path}: {res.stderr}")
+    return res.stdout
+
+
+def raw_lines(path: Path):
+    res = run(["readelf", "--debug-dump=rawline", str(path)])
+    if res.returncode != 0:
+        fail(f"readelf rawline failed for {path}: {res.stderr}")
+    return res.stdout
+
+
+def parse_decoded_rows(text: str):
+    rows = []
+    for line in text.splitlines():
+        m = re.match(r"^\s*\S+\s+(\d+|-)\s+(0x[0-9a-fA-F]+)\b", line)
+        if m:
+            rows.append((m.group(1), int(m.group(2), 16)))
+    return rows
 
 
 def check_elf(path: Path, expect_entry=None):
@@ -347,6 +410,7 @@ fn main() -> i32 {
         for required in ("templates", "template_copies", "patched_sites",
                          "code_bytes", "data_bytes", "image_bytes",
                          "functions", "labels", "call_sites", "trap_sites",
+                         "debug_line_bytes", "debug_rows",
                          "entry_vaddr", "code_offset", "data_offset"):
             if required not in kv:
                 fail(f"stats missing {required}")
@@ -364,6 +428,10 @@ fn main() -> i32 {
             fail(f"expected 5 trap blocks, got {kv['trap_sites']}")
         if kv["image_bytes"] <= kv["code_bytes"] or kv["code_bytes"] <= 0:
             fail("implausible code/image sizes")
+        if kv["debug_line_bytes"] <= 0 or kv["debug_rows"] <= 0:
+            fail(f"expected non-empty .debug_line metadata, got {kv}")
+        if kv["debug_rows"] > kv["code_bytes"]:
+            fail("implausible debug row count")
 
         fib_fast = tmp / "fib.fast"
         res = run([harness, "emit-fast", ROOT / "tests/vm/fib.lore",
@@ -377,6 +445,45 @@ fn main() -> i32 {
         expected_head = bytes.fromhex("31ed4881e4f0ffffff")
         if data[entry_off:entry_off + len(expected_head)] != expected_head:
             fail("_start entry does not start with the expected template bytes")
+        # Section metadata: .debug_line plus symbol/string tables.
+        fib_secs = parse_sections(fib_fast)
+        for sec in (".text", ".data", ".symtab", ".strtab",
+                    ".debug_line", ".shstrtab"):
+            if sec not in fib_secs:
+                fail(f"fib executable missing {sec} section")
+        if fib_secs[".text"]["size"] != kv["code_bytes"]:
+            fail("stats .text size mismatch")
+        if fib_secs[".data"]["size"] != kv["data_bytes"]:
+            fail("stats .data size mismatch")
+        if fib_secs[".debug_line"]["size"] != kv["debug_line_bytes"]:
+            fail("stats .debug_line size mismatch")
+        symres = run(["readelf", "-s", str(fib_fast)])
+        if symres.returncode != 0 or "main" not in symres.stdout or \
+           "_start" not in symres.stdout:
+            fail(f"symbol table missing main/_start: {symres.stdout}")
+        text_addr = fib_secs[".text"]["addr"]
+        text_size = fib_secs[".text"]["size"]
+        dec = decoded_lines(fib_fast)
+        raw = raw_lines(fib_fast)
+        if "fib.lore" not in dec:
+            fail(f"missing leaf filename in .debug_line:\n{dec}")
+        if str(ROOT) in dec or str(ROOT) in raw:
+            fail("absolute host path leaked into .debug_line")
+        if "tests/vm" in raw:
+            fail(f"absolute source path was not reduced to leaf:\n{raw}")
+        frows = parse_decoded_rows(dec)
+        if not frows:
+            fail("no decoded rows in fib .debug_line")
+        flines = {tok for tok, _a in frows if tok != "-"}
+        for want in ("2", "3", "7", "8", "9"):
+            if want not in flines:
+                fail(f"fib .debug_line missing line {want}: {sorted(flines)}")
+        for tok, a in frows:
+            if tok == "-":
+                if a > text_addr + text_size:
+                    fail(f"fib sequence end {a:#x} exceeds .text end")
+            elif not (text_addr <= a < text_addr + text_size):
+                fail(f"fib debug row {a:#x} outside .text")
         # exit7 pushes immediate 7 via the patched MOV_IMM64_RAX stub.
         exit7_fast = tmp / "exit7.fast"
         res = run([harness, "emit-fast", ROOT / "tests/vm/exit7.lore",
@@ -387,6 +494,57 @@ fn main() -> i32 {
         patched_imm7 = bytes.fromhex("48b80700000000000000")
         if patched_imm7 not in ex_data:
             fail("patched MOV_IMM64_RAX $7 stub not found in exit7 image")
+
+        # Zero-code instructions and unreachable tails must not create
+        # debug rows; sequence ends are clamped to .text, and source paths
+        # follow the shared relative-normalized / absolute-leaf policy.
+        edge_fast = tmp / "debug_edge.fast"
+        res = run([harness, "debug-edge", edge_fast], env=env)
+        if res.returncode != 0:
+            fail(f"debug-edge emit failed: {res.stderr}")
+        check_elf(edge_fast)
+        edge_secs = parse_sections(edge_fast)
+        et_addr = edge_secs[".text"]["addr"]
+        et_size = edge_secs[".text"]["size"]
+        edec = decoded_lines(edge_fast)
+        eraw = raw_lines(edge_fast)
+        if "debug_edge.lore" not in edec or "src" not in eraw or \
+           "samples" in eraw:
+            fail(f"relative path normalization mismatch:\n{eraw}")
+        erows = parse_decoded_rows(edec)
+        elines = {tok for tok, _a in erows if tok != "-"}
+        for present in ("10", "14"):
+            if present not in elines:
+                fail(f"debug-edge missing line {present}:\n{edec}")
+        for absent in ("11", "12", "13", "90", "91", "92"):
+            if absent in elines:
+                fail(f"debug-edge emitted zero-code line {absent}:\n{edec}")
+        prev = None
+        eends = []
+        eline_addrs = []
+        for tok, a in erows:
+            if prev is not None and a <= prev:
+                fail(f"debug-edge non-increasing row address {a:#x}")
+            prev = a
+            if tok == "-":
+                eends.append(a)
+            else:
+                eline_addrs.append(a)
+                if not (et_addr <= a < et_addr + et_size):
+                    fail(f"debug-edge row {a:#x} outside .text")
+        if len(eends) != 1:
+            fail(f"debug-edge expected one sequence end, got {eends}")
+        if eends[0] > et_addr + et_size:
+            fail(f"debug-edge sequence end {eends[0]:#x} exceeds .text")
+        if eline_addrs and eends[0] <= max(eline_addrs):
+            fail("debug-edge sequence end not after last code row")
+
+        # The 4KB hello image keeps its exact size: non-alloc debug and
+        # section metadata are packed into the existing page gap.
+        hello_fast = tmp / "hello.fast"
+        if hello_fast.stat().st_size != 4408:
+            fail(f"hello fast image size changed: "
+                 f"{hello_fast.stat().st_size} != 4408")
         # Determinism: identical bytes and statistics across rebuilds.
         a1 = tmp / "det1.bin"
         a2 = tmp / "det2.bin"
@@ -437,6 +595,10 @@ fn main() -> i32 {
                 fail(f"alloc-overflow {kind}: expected OOM trap, got "
                      f"rc={orun.returncode} out={orun.stdout!r} "
                      f"err={orun.stderr!r}")
+            if kind == "wrap":
+                adec = decoded_lines(ov)
+                if "input.lore" not in adec:
+                    fail(f"missing fallback input.lore filename:\n{adec}")
         print("runtime allocator overflow/mmap traps: OK")
 
         # Runtime mmap failure trap parity under RLIMIT_AS (both backends
