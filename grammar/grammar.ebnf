@@ -14,7 +14,8 @@ item            = [ "pub" ] , [ "linear" | "copy" ] , ( fn_decl
                 | drop_decl | test_decl ) ;
 
 fn_decl         = "fn" , IDENT , [ generics ] , "(" , [ params ] , ")"
-                , [ "->" , type ] , [ needs_clause ] , [ contract ] , block ;
+                , [ "->" , type ] , [ needs_clause ] , [ provide_clause ]
+                , [ contract ] , block ;
 
 generics        = "[" , generic_param , { "," , generic_param } , "]" ;
 generic_param   = IDENT , [ ":" , bound_list ] ;
@@ -24,6 +25,7 @@ params          = param , { "," , param } ;
 param           = [ "mut" | "move" ] , IDENT , ":" , type ;
 
 needs_clause    = "needs" , "{" , [ path , { "," , path } ] , "}" ;
+provide_clause  = "provide" , "{" , [ path , { "," , path } ] , "}" ;
 
 contract        = { contract_clause } ;
 contract_clause = ( "requires" | "ensures" | "invariant" | "decreases" )
@@ -49,7 +51,8 @@ global_decl     = "global" , IDENT , ":" , type , "=" , expr , ";" ;
 extern_decl     = "extern" , STRING , "fn" , IDENT , "(" , [ params ] , ")"
                 , [ "->" , type ] , ";" ;
 drop_decl       = "drop" , type , block ;
-test_decl       = "test" , STRING , [ "(" , params , ")" ] , block ;
+test_decl       = "test" , STRING , [ "(" , params , ")" ]
+                , [ needs_clause ] , [ provide_clause ] , block ;
 
 type            = { "linear" | "copy" } , [ "view" , [ "mut" ] ]
                 , base_type , { type_suffix } ;

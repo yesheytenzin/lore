@@ -92,6 +92,9 @@ typedef enum LangIrBuiltin {
   LIR_B_ASSERT,
   LIR_B_STR_LEN,
   LIR_B_STR_CONCAT,
+  /* Internal: runtime contract check (R0004) on a bool condition. Not part
+   * of the source-level prelude builtin table. */
+  LIR_B_CONTRACT,
   LIR_B_COUNT
 } LangIrBuiltin;
 

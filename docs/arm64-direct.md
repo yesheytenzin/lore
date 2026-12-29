@@ -159,7 +159,8 @@ Runtime helpers (local symbols) include:
 - the `__lang_rt_f64_*` helpers described above.
 
 Trap blocks print the same `R0001` (bounds), `R0002` (integer overflow),
-`R0003` (divide by zero) and assertion messages as the direct x86-64 backend
+`R0003` (divide by zero), `R0004` (contract violation) and assertion messages
+as the direct x86-64 backend
 and exit with status `101` (traps) or `1` (assertion).
 
 ## Data layout and relocations
@@ -338,7 +339,8 @@ The Python test:
    debug line output and clean malformed-source rejection) when `build/lang`
    exists;
 6. executes programs under `qemu-aarch64-static` (skipped gracefully when
-   absent): hello, fib, loops/recursion, traps (`R0001`/`R0002`/`R0003`),
+   absent): hello, fib, loops/recursion, traps
+   (`R0001`/`R0002`/`R0003`/`R0004`),
    assertion failure, prelude/enum/struct/array/string idioms, stdlib drivers
    (`math`, `io`, `text`, `testing`), a comprehensive custom core test and a
    custom software-`f64` test;

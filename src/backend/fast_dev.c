@@ -600,7 +600,9 @@ typedef struct Fd {
   size_t off_msg_r0003;
   size_t len_r0003;
   size_t off_msg_assert;
+  size_t off_msg_contract;
   size_t len_assert;
+  size_t len_contract;
   size_t off_msg_oom;
   size_t len_oom;
   size_t lbl_trap_r0001;
@@ -608,6 +610,7 @@ typedef struct Fd {
   size_t lbl_trap_cast;
   size_t lbl_trap_r0003;
   size_t lbl_trap_assert;
+  size_t lbl_trap_contract;
   size_t lbl_trap_oom;
   /* DWARF .debug_line row collection. */
   const char *source_path;
@@ -898,6 +901,8 @@ static const char k_msg_r0003[] =
     "lang: runtime error [R0003]: divide by zero\n";
 static const char k_msg_assert[] =
     "lang: runtime error: assertion failed\n";
+static const char k_msg_contract[] =
+    "lang: runtime error [R0004]: contract violation\n";
 static const char k_msg_oom[] =
     "lang: runtime error: out of memory\n";
 
@@ -1012,6 +1017,9 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
   fd->off_msg_assert = fd_data_literal(fd, "lang_msg_assert", k_msg_assert,
                                        sizeof(k_msg_assert) - 1u,
                                        &fd->len_assert);
+  fd->off_msg_contract = fd_data_literal(
+      fd, "lang_msg_contract", k_msg_contract,
+      sizeof(k_msg_contract) - 1u, &fd->len_contract);
   fd->off_msg_oom = fd_data_literal(fd, "lang_msg_oom", k_msg_oom,
                                     sizeof(k_msg_oom) - 1u, &fd->len_oom);
   if (fd->failed) {
@@ -2156,6 +2164,11 @@ static void emit_builtin_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
       fd_plain(fd, TPL_TEST_RAX_RAX);
       fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_assert);
       break;
+    case LIR_B_CONTRACT:
+      emit_load_arg_reg(g, base, TPL_MOV_RBP_TO_RAX, TPL_COUNT);
+      fd_plain(fd, TPL_TEST_RAX_RAX);
+      fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_contract);
+      break;
     case LIR_B_STR_LEN:
       emit_load_arg_reg(g, base, TPL_MOV_RBP_TO_RAX, TPL_COUNT);
       fd_plain(fd, TPL_MOV_RAX_DISP8_8_TO_RAX);
@@ -3024,6 +3037,8 @@ static void emit_traps(Fd *fd) {
                   101);
   emit_trap_block(fd, fd->lbl_trap_assert, fd->off_msg_assert,
                   fd->len_assert, 1);
+  emit_trap_block(fd, fd->lbl_trap_contract, fd->off_msg_contract,
+                  fd->len_contract, 101);
   emit_fatal_block(fd, fd->lbl_trap_oom, fd->off_msg_oom, fd->len_oom, 1);
 }
 
@@ -3102,6 +3117,7 @@ static int fd_build(const LangIrModule *mod, LangIrIssueList *issues,
   fd->lbl_trap_cast = fd_label_new(fd);
   fd->lbl_trap_r0003 = fd_label_new(fd);
   fd->lbl_trap_assert = fd_label_new(fd);
+  fd->lbl_trap_contract = fd_label_new(fd);
   fd->lbl_trap_oom = fd_label_new(fd);
   for (size_t i = 0; i < mod->n_funcs; i++) {
     if (mod->funcs[i].is_extern) {

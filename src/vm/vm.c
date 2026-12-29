@@ -1497,6 +1497,54 @@ static int eval_builtin(LangVm *vm, Builtin bi, const LangExpr *call,
 
 static Flow exec_block(LangVm *vm, const LangBlock *blk);
 
+static int vm_check_contract_clause(LangVm *vm,
+                                    const LangContractClause *cl) {
+  const char *kw = cl->keyword != NULL ? cl->keyword : "requires";
+  if (cl->expr == NULL) {
+    return 0;
+  }
+  Value v;
+  int rc = eval_expr(vm, cl->expr, NULL, &v);
+  if (rc != EVAL_OK) {
+    return -1;
+  }
+  if (strcmp(kw, "decreases") == 0) {
+    if (!vk_is_int(v.kind)) {
+      vm_error(vm, "E0200", cl->expr->span,
+               "'decreases' clause must be an integer expression");
+      return -1;
+    }
+    if (vk_is_signed_int(v.kind) && (int64_t)v.as.u < 0) {
+      vm_trap(vm, "R0004", "contract violation", cl->span);
+      return -1;
+    }
+    return 0;
+  }
+  if (v.kind != VK_BOOL) {
+    vm_error(vm, "E0200", cl->expr->span,
+             "'%s' contract clause must be 'bool'", kw);
+    return -1;
+  }
+  if (!v.as.b) {
+    vm_trap(vm, "R0004", "contract violation", cl->span);
+    return -1;
+  }
+  return 0;
+}
+
+static int visa_contract_kind(const LangItem *fn, const char *kw) {
+  if (fn == NULL || fn->kind != LANG_ITEM_FN) {
+    return 0;
+  }
+  for (size_t i = 0; i < fn->as.fn.n_contracts; i++) {
+    const char *k = fn->as.fn.contracts[i].keyword;
+    if (k != NULL && strcmp(k, kw) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
                            const Value *args, size_t nargs, Value *out) {
   LangSpan span = call != NULL ? call->span : fn->name_span;
@@ -1539,6 +1587,16 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
       goto fail;
     }
   }
+  for (size_t ci = 0; ci < fn->as.fn.n_contracts; ci++) {
+    const LangContractClause *cl = &fn->as.fn.contracts[ci];
+    const char *kw = cl->keyword != NULL ? cl->keyword : "requires";
+    if (strcmp(kw, "requires") == 0 || strcmp(kw, "invariant") == 0 ||
+        strcmp(kw, "decreases") == 0) {
+      if (vm_check_contract_clause(vm, cl) != 0) {
+        goto fail;
+      }
+    }
+  }
   Flow flow = exec_block(vm, fn->as.fn.body);
   Value result = unit_value();
   if (flow == FLOW_ABORT || vm->aborted) {
@@ -1567,6 +1625,38 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
   } else {
     vm_error(vm, "E0001", span, "'break'/'continue' outside a loop");
     goto fail;
+  }
+  if (visa_contract_kind(fn, "invariant") ||
+      visa_contract_kind(fn, "ensures")) {
+    for (size_t ci = 0; ci < fn->as.fn.n_contracts; ci++) {
+      const LangContractClause *cl = &fn->as.fn.contracts[ci];
+      const char *kw = cl->keyword != NULL ? cl->keyword : "requires";
+      if (strcmp(kw, "invariant") == 0) {
+        if (vm_check_contract_clause(vm, cl) != 0) {
+          goto fail;
+        }
+      }
+    }
+    if (visa_contract_kind(fn, "ensures")) {
+      Binding *marker = vm->env;
+      Value rcopy;
+      if (value_copy(vm, &result, &rcopy) != 0) {
+        goto fail;
+      }
+      if (env_push(vm, "result", rcopy, fn->as.fn.return_type) != 0) {
+        goto fail;
+      }
+      for (size_t ci = 0; ci < fn->as.fn.n_contracts; ci++) {
+        const LangContractClause *cl = &fn->as.fn.contracts[ci];
+        const char *kw = cl->keyword != NULL ? cl->keyword : "requires";
+        if (strcmp(kw, "ensures") == 0) {
+          if (vm_check_contract_clause(vm, cl) != 0) {
+            goto fail;
+          }
+        }
+      }
+      env_pop(vm, marker);
+    }
   }
   env_pop(vm, NULL);
   vm->env = saved_env;

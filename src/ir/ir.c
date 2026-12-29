@@ -265,7 +265,13 @@ void lang_ir_type_format(const LangIrModule *mod, uint32_t type, char *buf,
  * lowering share one prelude surface table. Ordering here must match
  * LangIrBuiltin in ir.h. */
 static const LangBuiltinFnSig *builtin_sig(unsigned id) {
-  if (id >= (unsigned)LIR_B_COUNT) {
+  if (id == (unsigned)LIR_B_CONTRACT) {
+    static const LangBuiltinFnSig contract_sig = {
+        "__lang_contract_check", 1, LANG_TYPE_BOOL, LANG_TYPE_VOID,
+        LANG_TYPE_VOID};
+    return &contract_sig;
+  }
+  if (id >= (unsigned)lang_builtin_fn_count()) {
     return NULL;
   }
   return lang_builtin_fn(id);
@@ -1020,6 +1026,9 @@ int lang_ir_inject_builtins(LangModule *mod) {
   }
   size_t n_add = 0;
   for (int b = 0; b < (int)LIR_B_COUNT; b++) {
+    if (b == (int)LIR_B_CONTRACT) {
+      continue;
+    }
     const LangBuiltinFnSig *sig = builtin_sig((unsigned)b);
     if (sig == NULL) {
       free(add);
@@ -1666,6 +1675,9 @@ typedef struct FnLower {
   int skip_locals;
   int const_depth;
   int failed;
+  const LangItem *contract_item; /* function whose contracts are active */
+  uint32_t result_slot;        /* hidden local slot for `result` in ensures */
+  int has_result_slot;
 } FnLower;
 
 #define MAX_IR_DEPTH 256
@@ -2683,6 +2695,160 @@ static int emit_zero_value(FnLower *F, uint32_t ptype, LangSpan span) {
       return 1;
   }
   return idx == SIZE_MAX ? 1 : 0;
+}
+
+static int fn_contract_has_kind(const FnLower *F, const char *kw) {
+  const LangItem *it = F->contract_item;
+  if (it == NULL || it->kind != LANG_ITEM_FN) {
+    return 0;
+  }
+  for (size_t i = 0; i < it->as.fn.n_contracts; i++) {
+    const char *k = it->as.fn.contracts[i].keyword;
+    if (k != NULL && strcmp(k, kw) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Emit a contract assertion for the bool condition currently on top of the
+ * stack. Lowers to the internal contract builtin (R0004 on failure). */
+static int fn_emit_contract_check(FnLower *F, LangSpan span) {
+  size_t ci = fn_emit(F, LIR_CALL_BUILTIN, LIR_T_VOID, span);
+  if (ci == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[ci].a = (uint32_t)LIR_B_CONTRACT;
+  F->fn->instrs[ci].b = 1u;
+  return 0;
+}
+
+static int fn_emit_contract_clause(FnLower *F,
+                                   const LangContractClause *cl) {
+  if (lower_expr(F, cl->expr) != 0) {
+    return 1;
+  }
+  return fn_emit_contract_check(F, cl->span);
+}
+
+static int fn_emit_contract_entry(FnLower *F) {
+  const LangItem *it = F->contract_item;
+  if (it == NULL || it->kind != LANG_ITEM_FN ||
+      it->as.fn.n_contracts == 0) {
+    return 0;
+  }
+  for (size_t i = 0; i < it->as.fn.n_contracts; i++) {
+    const LangContractClause *cl = &it->as.fn.contracts[i];
+    const char *kw = cl->keyword != NULL ? cl->keyword : "requires";
+    if (strcmp(kw, "requires") == 0 || strcmp(kw, "invariant") == 0) {
+      if (fn_emit_contract_clause(F, cl) != 0) {
+        return 1;
+      }
+    } else if (strcmp(kw, "decreases") == 0) {
+      if (lower_expr(F, cl->expr) != 0) {
+        return 1;
+      }
+      uint32_t pt = 0;
+      if (lower_type(F->L, cl->expr->type, &pt) != 0) {
+        return 1;
+      }
+      if (emit_zero_value(F, pt, cl->span) != 0) {
+        return 1;
+      }
+      if (fn_emit(F, LIR_GE, pt, cl->span) == SIZE_MAX) {
+        return 1;
+      }
+      if (fn_emit_contract_check(F, cl->span) != 0) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+/* Emit exit contracts (ensures and invariant) just before a return. For a
+ * non-void return the value is on top of the operand stack; it is preserved
+ * across the checks by using a hidden `$result` local when ensures clauses
+ * exist. */
+static int fn_emit_contract_exit(FnLower *F, uint32_t rt, LangSpan span) {
+  const LangItem *it = F->contract_item;
+  if (it == NULL || it->kind != LANG_ITEM_FN ||
+      it->as.fn.n_contracts == 0) {
+    return 0;
+  }
+  int has_ensures = fn_contract_has_kind(F, "ensures");
+  int has_invariant = fn_contract_has_kind(F, "invariant");
+  if (!has_ensures && !has_invariant) {
+    return 0;
+  }
+  int stored_result = 0;
+  if (has_ensures && rt != LIR_T_VOID) {
+    if (!F->has_result_slot) {
+      uint32_t slot = 0;
+      if (fn_add_local(F, "$result", rt, &slot) != 0) {
+        return 1;
+      }
+      F->result_slot = slot;
+      F->has_result_slot = 1;
+    }
+    size_t si = fn_emit(F, LIR_STORE_LOCAL, rt, span);
+    if (si == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[si].a = F->result_slot;
+    stored_result = 1;
+  }
+  /* Contract expressions see only parameters (+ `result` in ensures), never
+   * body locals or temporaries. */
+  size_t save_entries = F->n_entries;
+  LocalEntry saved_entry;
+  memset(&saved_entry, 0, sizeof(saved_entry));
+  int have_saved = 0;
+  int pushed_result = 0;
+  F->n_entries = F->fn->n_params;
+  int rc = 0;
+  for (size_t pass = 0; pass < 2 && rc == 0; pass++) {
+    if (pass == 1 && has_ensures && rt != LIR_T_VOID) {
+      if (save_entries > F->fn->n_params) {
+        saved_entry = F->entries[F->fn->n_params];
+        have_saved = 1;
+      }
+      if (fn_push_entry(F, "result", F->result_slot) != 0) {
+        F->n_entries = save_entries;
+        return 1;
+      }
+      pushed_result = 1;
+    }
+    for (size_t i = 0; i < it->as.fn.n_contracts && rc == 0; i++) {
+      const LangContractClause *cl = &it->as.fn.contracts[i];
+      const char *kw = cl->keyword != NULL ? cl->keyword : "requires";
+      if (pass == 0 && strcmp(kw, "invariant") == 0) {
+        if (fn_emit_contract_clause(F, cl) != 0) {
+          rc = 1;
+        }
+      } else if (pass == 1 && strcmp(kw, "ensures") == 0) {
+        if (fn_emit_contract_clause(F, cl) != 0) {
+          rc = 1;
+        }
+      }
+    }
+  }
+  (void)pushed_result;
+  F->n_entries = save_entries;
+  if (have_saved) {
+    F->entries[F->fn->n_params] = saved_entry;
+  }
+  if (rc != 0) {
+    return rc;
+  }
+  if (stored_result) {
+    size_t li = fn_emit(F, LIR_LOAD_LOCAL, rt, span);
+    if (li == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[li].a = F->result_slot;
+  }
+  return 0;
 }
 
 static int lower_ident_load(FnLower *F, const char *name, LangSpan span) {
@@ -3880,6 +4046,9 @@ static int lower_try(FnLower *F, const LangExpr *e) {
     }
     F->fn->instrs[lret].a = rettmp;
   }
+  if (fn_emit_contract_exit(F, rtype, e->span) != 0) {
+    return 1;
+  }
   if (fn_emit(F, LIR_RET, rtype, e->span) == SIZE_MAX) {
     return 1;
   }
@@ -4652,6 +4821,9 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
         if (fn_emit_drops_exiting_depth(F, 0) != 0) {
           return 1;
         }
+        if (fn_emit_contract_exit(F, LIR_T_VOID, st->span) != 0) {
+          return 1;
+        }
         return fn_emit(F, LIR_RET, LIR_T_VOID, st->span) == SIZE_MAX ? 1 : 0;
       }
       if (rt == LIR_T_VOID) {
@@ -4747,6 +4919,9 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
           return 1;
         }
         F->fn->instrs[li].a = tmp;
+      }
+      if (fn_emit_contract_exit(F, rt, st->span) != 0) {
+        return 1;
       }
       return fn_emit(F, LIR_RET, rt, st->span) == SIZE_MAX ? 1 : 0;
     }
@@ -4879,6 +5054,8 @@ static int lower_one_function(Lower *L, uint32_t fidx, const LangItem *it) {
   memset(&F, 0, sizeof(F));
   F.L = L;
   F.fn = fn;
+  F.contract_item = it;
+  F.result_slot = 0;
   const LangParam *params = it->as.fn.params;
   for (size_t i = 0; i < fn->n_params; i++) {
     uint32_t slot = 0;
@@ -4903,26 +5080,30 @@ static int lower_one_function(Lower *L, uint32_t fidx, const LangItem *it) {
       return 1;
     }
   }
-  int exits = block_always_exits(it->as.fn.body);
-  int rc = lower_block(&F, it->as.fn.body);
-  if (rc == 0 && !F.failed) {
-    LangIrOp last = fn->n_instrs > 0 ? fn->instrs[fn->n_instrs - 1u].op
-                                     : LIR_NOP;
-    if (!exits && last != LIR_RET) {
-      LangSpan sp;
-      memset(&sp, 0, sizeof(sp));
-      if (fn->n_instrs > 0) {
-        sp.line = fn->instrs[fn->n_instrs - 1u].line;
-        sp.column = fn->instrs[fn->n_instrs - 1u].col;
-      }
-      if (fn->ret_type == LIR_T_VOID) {
-        if (fn_emit(&F, LIR_RET, LIR_T_VOID, sp) == SIZE_MAX) {
+  int rc = fn_emit_contract_entry(&F);
+  if (rc == 0) {
+    int exits = block_always_exits(it->as.fn.body);
+    rc = lower_block(&F, it->as.fn.body);
+    if (rc == 0 && !F.failed) {
+      LangIrOp last = fn->n_instrs > 0 ? fn->instrs[fn->n_instrs - 1u].op
+                                       : LIR_NOP;
+      if (!exits && last != LIR_RET) {
+        LangSpan sp;
+        memset(&sp, 0, sizeof(sp));
+        if (fn->n_instrs > 0) {
+          sp.line = fn->instrs[fn->n_instrs - 1u].line;
+          sp.column = fn->instrs[fn->n_instrs - 1u].col;
+        }
+        if (fn->ret_type == LIR_T_VOID) {
+          if (fn_emit_contract_exit(&F, LIR_T_VOID, sp) != 0 ||
+              fn_emit(&F, LIR_RET, LIR_T_VOID, sp) == SIZE_MAX) {
+            rc = 1;
+          }
+        } else if (emit_zero_value(&F, fn->ret_type, sp) != 0 ||
+                   fn_emit_contract_exit(&F, fn->ret_type, sp) != 0 ||
+                   fn_emit(&F, LIR_RET, fn->ret_type, sp) == SIZE_MAX) {
           rc = 1;
         }
-      } else if (emit_zero_value(&F, fn->ret_type, sp) != 0) {
-        rc = 1;
-      } else if (fn_emit(&F, LIR_RET, fn->ret_type, sp) == SIZE_MAX) {
-        rc = 1;
       }
     }
   }
@@ -5154,7 +5335,20 @@ static void reach_item_exprs(ReachCtx *rc, const LangItem *it) {
     return;
   }
   if (it->kind == LANG_ITEM_FN && it->as.fn.body != NULL) {
+    for (size_t c = 0; c < it->as.fn.n_contracts; c++) {
+      reach_expr(rc, it->as.fn.contracts[c].expr);
+    }
     reach_block(rc, it->as.fn.body);
+  } else if (it->kind == LANG_ITEM_IMPL) {
+    for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+      const LangItem *mi = it->as.methods.methods[m];
+      if (mi != NULL && mi->kind == LANG_ITEM_FN && mi->as.fn.body != NULL) {
+        for (size_t c = 0; c < mi->as.fn.n_contracts; c++) {
+          reach_expr(rc, mi->as.fn.contracts[c].expr);
+        }
+        reach_block(rc, mi->as.fn.body);
+      }
+    }
   } else if (it->kind == LANG_ITEM_CONST ||
              it->kind == LANG_ITEM_GLOBAL) {
     reach_expr(rc, it->as.const_decl.init);

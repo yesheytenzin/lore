@@ -266,7 +266,7 @@ class LanguageFeatureTest(unittest.TestCase):
             'extern "lang" fn print_i64(x: i64);\n'
             'extern "lang" fn print_nl();\n'
             'fn helper() needs { Clock, Fs } { return; }\n'
-            'fn main() -> i32 {\n'
+            'fn main() -> i32 needs { Clock, Fs } {\n'
             '  helper();\n'
             '  i32 use = 7;\n'
             '  i32 needs = 3;\n'

@@ -62,6 +62,8 @@ diagnostics.
   - `R0002` `overflow` — checked arithmetic overflow/underflow, invalid
     shift/div edge (`MIN / -1`), (`§04.3`).
   - `R0003` `divide_by_zero` — integer division/remainder by zero (`§04.3`).
+  - `R0004` `contract_violation` — runtime contract check failed
+    (`requires`/`ensures`/`invariant`/`decreases`, `§13.2`).
 - Traps are **defined runtime failures**, never undefined behavior. A trap
   reports code, message, and a source-located frame (module, function, line,
   column). Debug/dev builds include full frames; release builds flush stderr
@@ -75,7 +77,6 @@ diagnostics.
 - Planned/reserved trap codes (NOT yet in `diagnostics.md`; each must be
   added with conformance tests before emission):
   - invalid unwrap of `None`/`Err`;
-  - contract violation (`requires`/`ensures`/`invariant`/`decreases`);
   - invalid integer/float/bool cast;
   - allocation/capacity failure (checked abort/result boundary);
   - unreachable statement reached (`unreachable`);

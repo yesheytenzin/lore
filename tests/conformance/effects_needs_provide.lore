@@ -1,0 +1,28 @@
+// expect: ok
+fn helper() needs {
+    Clock,
+    fs::File}
+{
+    return;
+}
+
+fn wrapper() provide {
+    Clock,
+    fs::File}
+{
+    helper();
+    return;
+}
+
+fn forwards() needs {
+    Clock,
+    fs::File}
+{
+    helper();
+    return;
+}
+
+fn main() -> i32 {
+    wrapper();
+    return 0;
+}

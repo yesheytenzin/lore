@@ -1,0 +1,10 @@
+// expect-error: E0100
+fn bad(x: i32) -> i32
+  requires result > 0
+{
+  return x;
+}
+
+fn main() -> i32 {
+  return 0;
+}

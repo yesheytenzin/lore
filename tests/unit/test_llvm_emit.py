@@ -322,6 +322,22 @@ TRAPS = [
         "R0001",
         "index out of bounds",
     ),
+    (
+        "contract_requires",
+        "fn positive(x: i32) -> i32 requires x > 0 { return x; }\n"
+        "fn main() -> i32 { return positive(0); }",
+        101,
+        "R0004",
+        "contract violation",
+    ),
+    (
+        "contract_ensures",
+        "fn unchanged(x: i32) -> i32 ensures result > x { return x; }\n"
+        "fn main() -> i32 { return unchanged(3); }",
+        101,
+        "R0004",
+        "contract violation",
+    ),
 ]
 
 
@@ -580,6 +596,15 @@ def main() -> int:
         checks += 1
 
         check_program(driver, tmp, "recursion", RECURSION, "55\n720\n")
+        checks += 1
+
+        check_program(
+            driver, tmp, "contracts",
+            "fn bump(x: i32) -> i32 requires x >= 0 ensures result == x + 1\n"
+            "{ return x + 1; }\n"
+            "fn main() -> i32 { print_i32(bump(4)); print_nl(); return 0; }\n",
+            "5\n",
+        )
         checks += 1
 
         agg_ll = check_program(

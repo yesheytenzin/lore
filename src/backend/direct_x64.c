@@ -270,6 +270,7 @@ typedef struct Cg {
   int ds_msg_cast_range;
   int ds_msg_r0003;
   int ds_msg_assert;
+  int ds_msg_contract;
   int ds_msg_oom;
   size_t len_nl;
   size_t len_true;
@@ -279,6 +280,7 @@ typedef struct Cg {
   size_t len_cast_range;
   size_t len_r0003;
   size_t len_assert;
+  size_t len_contract;
   size_t len_oom;
   /* Reserved code labels for traps. */
   size_t lbl_trap_r0001;
@@ -286,6 +288,7 @@ typedef struct Cg {
   size_t lbl_trap_cast;
   size_t lbl_trap_r0003;
   size_t lbl_trap_assert;
+  size_t lbl_trap_contract;
   size_t lbl_trap_oom;
   /* Data section base offsets in the merged executable data segment. */
   size_t sec_base[SEC_COUNT];
@@ -1503,6 +1506,8 @@ static const char k_msg_r0003[] =
     "lang: runtime error [R0003]: divide by zero\n";
 static const char k_msg_assert[] =
     "lang: runtime error: assertion failed\n";
+static const char k_msg_contract[] =
+    "lang: runtime error [R0004]: contract violation\n";
 static const char k_msg_oom[] =
     "lang: runtime error: out of memory\n";
 
@@ -1581,6 +1586,9 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
   cg->ds_msg_assert =
       cg_literal(cg, "lang_msg_assert", k_msg_assert, sizeof(k_msg_assert) - 1u);
   cg->len_assert = sizeof(k_msg_assert) - 1u;
+  cg->ds_msg_contract = cg_literal(cg, "lang_msg_contract", k_msg_contract,
+                                   sizeof(k_msg_contract) - 1u);
+  cg->len_contract = sizeof(k_msg_contract) - 1u;
   cg->ds_msg_oom = cg_literal(cg, "lang_msg_oom", k_msg_oom,
                               sizeof(k_msg_oom) - 1u);
   cg->len_oom = sizeof(k_msg_oom) - 1u;
@@ -1590,6 +1598,7 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
   cg->lbl_trap_cast = cg_label_new(cg);
   cg->lbl_trap_r0003 = cg_label_new(cg);
   cg->lbl_trap_assert = cg_label_new(cg);
+  cg->lbl_trap_contract = cg_label_new(cg);
   cg->lbl_trap_oom = cg_label_new(cg);
 }
 
@@ -3294,6 +3303,11 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
       x_test_rr(cg, 1, RAX, RAX);
       x_jcc_label(cg, CC_E, cg->lbl_trap_assert);
       break;
+    case LIR_B_CONTRACT:
+      emit_load_slot(g, base, RAX);
+      x_test_rr(cg, 1, RAX, RAX);
+      x_jcc_label(cg, CC_E, cg->lbl_trap_contract);
+      break;
     case LIR_B_STR_LEN:
       emit_load_slot(g, base, RAX);
       x_mov_rm(cg, RAX, RAX, 8);
@@ -4655,6 +4669,11 @@ static void ssa_emit_builtin_call(Cg *cg, const SsaFnPlan *p,
       x_test_rr(cg, 1, RAX, RAX);
       x_jcc_label(cg, CC_E, cg->lbl_trap_assert);
       break;
+    case LIR_B_CONTRACT:
+      ssa_load_vreg(p, cg, u0, RAX);
+      x_test_rr(cg, 1, RAX, RAX);
+      x_jcc_label(cg, CC_E, cg->lbl_trap_contract);
+      break;
     case LIR_B_STR_LEN:
       ssa_load_vreg(p, cg, u0, RAX);
       x_mov_rm(cg, RAX, RAX, 8);
@@ -5449,6 +5468,8 @@ static void emit_traps(Cg *cg) {
                   101);
   emit_trap_block(cg, cg->lbl_trap_assert, cg->ds_msg_assert,
                   cg->len_assert, 1);
+  emit_trap_block(cg, cg->lbl_trap_contract, cg->ds_msg_contract,
+                  cg->len_contract, 101);
   emit_trap_block(cg, cg->lbl_trap_oom, cg->ds_msg_oom, cg->len_oom, 1);
 }
 

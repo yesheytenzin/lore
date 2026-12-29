@@ -44,6 +44,10 @@ typedef struct Sema {
   unsigned drop_depth;
   LangItem *cur_fn;
   LangType *cur_return;
+  const LangNamePath *cur_needs;
+  size_t n_cur_needs;
+  const LangNamePath *cur_provides;
+  size_t n_cur_provides;
   const char *cur_path;
   LangType *prims[LANG_TYPE_NAMED];
 } Sema;
@@ -138,6 +142,60 @@ static void format_path_lang(const LangNamePath *p, char *buf, size_t cap) {
       size_t add = (size_t)n;
       used = used + add < cap ? used + add : cap - 1u;
     }
+  }
+}
+
+static int sema_path_effect_equal(const LangNamePath *a,
+                                    const LangNamePath *b) {
+  if (a == NULL || b == NULL || a->count != b->count) {
+    return 0;
+  }
+  for (size_t i = 0; i < a->count; i++) {
+    const char *pa = a->parts != NULL ? a->parts[i] : NULL;
+    const char *pb = b->parts != NULL ? b->parts[i] : NULL;
+    if (pa == NULL || pb == NULL || strcmp(pa, pb) != 0) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int sema_effect_available(const Sema *s, const LangNamePath *need) {
+  for (size_t i = 0; i < s->n_cur_needs; i++) {
+    if (sema_path_effect_equal(&s->cur_needs[i], need)) {
+      return 1;
+    }
+  }
+  for (size_t i = 0; i < s->n_cur_provides; i++) {
+    if (sema_path_effect_equal(&s->cur_provides[i], need)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void sema_check_call_effects(Sema *s, const LangItem *fn_item,
+                                    LangSpan span) {
+  if (s == NULL || fn_item == NULL || fn_item->kind != LANG_ITEM_FN) {
+    return;
+  }
+  for (size_t i = 0; i < fn_item->as.fn.n_needs; i++) {
+    const LangNamePath *need = &fn_item->as.fn.needs[i];
+    if (sema_effect_available(s, need)) {
+      continue;
+    }
+    char eff[160];
+    format_path_lang(need, eff, sizeof(eff));
+    const char *caller =
+        s->cur_fn != NULL && s->cur_fn->name != NULL ? s->cur_fn->name
+                                                     : "<top-level>";
+    const char *callee =
+        fn_item->name != NULL ? fn_item->name : "<anonymous>";
+    sema_error(s, span, "E0370",
+               "call to '%s' requires effect '%s' not declared in 'needs' or "
+               "'provide' of '%s'",
+               callee, eff, caller);
+    return;
   }
 }
 
@@ -1361,6 +1419,10 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
           }
         }
       }
+      sema_check_call_effects(s, fn_item, e->span);
+      if (s->failed) {
+        return NULL;
+      }
       if (sig.ret == NULL) {
         result = sema_prim(s, LANG_TYPE_VOID);
       } else {
@@ -2094,10 +2156,134 @@ static int resolve_enum_signature(Sema *s, LangItem *it) {
   return 1;
 }
 
+static int sema_contract_expr_pure(const LangExpr *e) {
+  if (e == NULL) {
+    return 1;
+  }
+  switch (e->kind) {
+    case LANG_EXPR_ASSIGN:
+    case LANG_EXPR_TRY:
+    case LANG_EXPR_BLOCK:
+      return 0;
+    case LANG_EXPR_UNARY:
+      return sema_contract_expr_pure(e->as.unary.operand);
+    case LANG_EXPR_BINARY:
+      return sema_contract_expr_pure(e->as.binary.lhs) &&
+             sema_contract_expr_pure(e->as.binary.rhs);
+    case LANG_EXPR_CALL:
+      for (size_t i = 0; i < e->as.call.n_args; i++) {
+        if (!sema_contract_expr_pure(e->as.call.args[i])) {
+          return 0;
+        }
+      }
+      return sema_contract_expr_pure(e->as.call.callee);
+    case LANG_EXPR_INDEX:
+      return sema_contract_expr_pure(e->as.index.base) &&
+             sema_contract_expr_pure(e->as.index.index);
+    case LANG_EXPR_FIELD:
+      return sema_contract_expr_pure(e->as.field.base);
+    case LANG_EXPR_ARRAY:
+      for (size_t i = 0; i < e->as.array.count; i++) {
+        if (!sema_contract_expr_pure(e->as.array.elems[i])) {
+          return 0;
+        }
+      }
+      return 1;
+    case LANG_EXPR_CAST:
+      return sema_contract_expr_pure(e->as.cast.operand);
+    case LANG_EXPR_COALESCE:
+      return sema_contract_expr_pure(e->as.coalesce.lhs) &&
+             sema_contract_expr_pure(e->as.coalesce.rhs);
+    default:
+      return 1;
+  }
+}
+
+static int sema_check_contract_clause(Sema *s,
+                                      const LangContractClause *cl) {
+  if (cl == NULL || cl->expr == NULL) {
+    return 1;
+  }
+  const char *kw = cl->keyword != NULL ? cl->keyword : "requires";
+  int is_ensures = strcmp(kw, "ensures") == 0;
+  int is_decreases = strcmp(kw, "decreases") == 0;
+  int is_requires = strcmp(kw, "requires") == 0;
+  int is_invariant = strcmp(kw, "invariant") == 0;
+  if (!is_ensures && !is_decreases && !is_requires && !is_invariant) {
+    sema_error(s, cl->span, "E0200", "unsupported contract clause '%s'", kw);
+    return 0;
+  }
+  if (!sema_contract_expr_pure(cl->expr)) {
+    sema_error(s, cl->span, "E0200",
+               "'%s' contract expression must be pure (no assignment, "
+               "try, or block expressions)",
+               kw);
+    return 0;
+  }
+  int entered = 0;
+  int ok = 1;
+  if (is_ensures) {
+    sema_enter_scope(s);
+    entered = 1;
+    LangType *rt = s->cur_return != NULL
+                       ? s->cur_return
+                       : sema_prim(s, LANG_TYPE_VOID);
+    ok = sema_push_symbol(s, "result", SYM_VAR, cl->span, NULL, rt);
+  }
+  LangType *want = is_decreases ? NULL : sema_prim(s, LANG_TYPE_BOOL);
+  LangType *ct = ok ? check_expr(s, cl->expr, want) : NULL;
+  if (ct == NULL) {
+    ok = 0;
+  } else if (is_decreases) {
+    if (!lang_type_is_integer(ct)) {
+      char tb[128];
+      lang_type_format(ct, tb, sizeof(tb));
+      sema_error(s, cl->expr->span, "E0200",
+                 "'decreases' clause must be an integer expression, found "
+                 "'%s'",
+                 tb);
+      ok = 0;
+    }
+  } else if (ct->kind != LANG_TYPE_BOOL) {
+    char tb[128];
+    lang_type_format(ct, tb, sizeof(tb));
+    sema_error(s, cl->expr->span, "E0200",
+               "'%s' contract clause must be 'bool', found '%s'", kw, tb);
+    ok = 0;
+  }
+  if (entered) {
+    sema_leave_scope(s);
+  }
+  return ok;
+}
+
+static int sema_check_fn_contracts(Sema *s, const LangItem *it) {
+  if (it == NULL || it->kind != LANG_ITEM_FN) {
+    return 1;
+  }
+  for (size_t i = 0; i < it->as.fn.n_contracts; i++) {
+    if (!sema_check_contract_clause(s, &it->as.fn.contracts[i])) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static int check_fn_body(Sema *s, LangItem *it, LangParam *params,
                          size_t n_params, LangBlock *body, LangType *ret) {
   s->cur_fn = it;
   s->cur_return = ret != NULL ? ret : sema_prim(s, LANG_TYPE_VOID);
+  if (it != NULL && it->kind == LANG_ITEM_FN) {
+    s->cur_needs = it->as.fn.needs;
+    s->n_cur_needs = it->as.fn.n_needs;
+    s->cur_provides = it->as.fn.provides;
+    s->n_cur_provides = it->as.fn.n_provides;
+  } else {
+    s->cur_needs = NULL;
+    s->n_cur_needs = 0;
+    s->cur_provides = NULL;
+    s->n_cur_provides = 0;
+  }
   s->loop_depth = 0;
   s->n_loop_labels = 0;
   s->defer_depth = 0;
@@ -2108,11 +2294,18 @@ static int check_fn_body(Sema *s, LangItem *it, LangParam *params,
                           params[i].type);
   }
   if (ok) {
+    ok = sema_check_fn_contracts(s, it);
+  }
+  if (ok) {
     ok = check_block(s, body, 0);
   }
   sema_leave_scope(s);
   s->cur_fn = NULL;
   s->cur_return = NULL;
+  s->cur_needs = NULL;
+  s->n_cur_needs = 0;
+  s->cur_provides = NULL;
+  s->n_cur_provides = 0;
   return ok;
 }
 
@@ -2428,6 +2621,10 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
         if (it->as.test_decl.body != NULL) {
           s.cur_fn = it;
           s.cur_return = sema_prim(&s, LANG_TYPE_VOID);
+          s.cur_needs = it->as.test_decl.needs;
+          s.n_cur_needs = it->as.test_decl.n_needs;
+          s.cur_provides = it->as.test_decl.provides;
+          s.n_cur_provides = it->as.test_decl.n_provides;
           s.loop_depth = 0;
           s.n_loop_labels = 0;
           s.defer_depth = 0;
@@ -2451,6 +2648,10 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
           sema_leave_scope(&s);
           s.cur_fn = NULL;
           s.cur_return = NULL;
+          s.cur_needs = NULL;
+          s.n_cur_needs = 0;
+          s.cur_provides = NULL;
+          s.n_cur_provides = 0;
           (void)ok;
         }
         break;

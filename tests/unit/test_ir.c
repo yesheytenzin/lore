@@ -349,6 +349,51 @@ static void test_compound_assignment_lowers(void) {
   lang_ir_module_free(irm);
 }
 
+static void test_contracts_lower(void) {
+  const char *src =
+      "fn bump(x: i32) -> i32\n"
+      "  requires x >= 0\n"
+      "  ensures result == x + 1\n"
+      "{ return x + 1; }\n"
+      "fn main() -> i32 { return bump(4); }\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  int rc = parse_check_lower(src, &irm, &issues);
+  check(rc == 0, "contract fixture lowers");
+  check(irm != NULL, "contract fixture returns module");
+  if (irm != NULL) {
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(irm, &issues) == 0,
+          "contract fixture IR verifies");
+    check(issues.count == 0, "contract fixture has no IR issues");
+    int contract_calls = 0;
+    int result_locals = 0;
+    for (size_t f = 0; f < irm->n_funcs; f++) {
+      const LangIrFunction *fn = &irm->funcs[f];
+      if (fn->name != NULL && strcmp(fn->name, "bump") == 0) {
+        for (size_t l = 0; l < fn->n_locals; l++) {
+          if (fn->locals[l].name != NULL &&
+              strcmp(fn->locals[l].name, "$result") == 0) {
+            result_locals++;
+          }
+        }
+        for (size_t i = 0; i < fn->n_instrs; i++) {
+          const LangIrInstr *in = &fn->instrs[i];
+          if (in->op == LIR_CALL_BUILTIN &&
+              in->a == (uint32_t)LIR_B_CONTRACT) {
+            contract_calls++;
+          }
+        }
+      }
+    }
+    check(contract_calls == 2, "requires+ensures lower to two checks");
+    check(result_locals == 1, "ensures binds hidden $result local");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+}
+
 static void test_optimizer_passes(void) {
   const char *src =
       "fn main() -> i32 {\n"
@@ -500,6 +545,7 @@ int main(void) {
   test_deterministic_dumps();
   test_struct_enum_strings_lower();
   test_compound_assignment_lowers();
+  test_contracts_lower();
   test_try_coalesce_drop_lower();
   test_optimizer_passes();
   printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);

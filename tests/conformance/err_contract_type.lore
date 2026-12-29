@@ -1,0 +1,10 @@
+// expect-error: E0200
+fn bad(x: i32) -> i32
+  ensures x
+{
+  return x;
+}
+
+fn main() -> i32 {
+  return 0;
+}

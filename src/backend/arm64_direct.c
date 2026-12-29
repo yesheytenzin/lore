@@ -174,6 +174,7 @@ typedef struct Cg {
   A64Label trap_cast;
   A64Label trap_r0003;
   A64Label trap_assert;
+  A64Label trap_contract;
   A64Label trap_oom;
   /* DWARF .debug_line source rows, recorded as code is emitted. */
   DLineRow *dline_rows;
@@ -900,6 +901,8 @@ static const char k_msg_r0003[] =
     "lang: runtime error [R0003]: divide by zero\n";
 static const char k_msg_assert[] =
     "lang: runtime error: assertion failed\n";
+static const char k_msg_contract[] =
+    "lang: runtime error [R0004]: contract violation\n";
 static const char k_msg_oom[] =
     "lang: runtime error: out of memory\n";
 
@@ -990,6 +993,8 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
                    sizeof(k_msg_r0003) - 1u);
   (void)cg_literal(cg, "lang_msg_assert", k_msg_assert,
                    sizeof(k_msg_assert) - 1u);
+  (void)cg_literal(cg, "lang_msg_contract", k_msg_contract,
+                   sizeof(k_msg_contract) - 1u);
   (void)cg_literal(cg, "lang_msg_oom", k_msg_oom,
                    sizeof(k_msg_oom) - 1u);
 }
@@ -2578,6 +2583,11 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
       emit_load_stack(g, base, A64_X9);
       e_cmp_imm(cg, A64_X9, 0u, 0u);
       emit_trap_if(cg, A64_COND_EQ, cg->trap_assert);
+      break;
+    case LIR_B_CONTRACT:
+      emit_load_stack(g, base, A64_X9);
+      e_cmp_imm(cg, A64_X9, 0u, 0u);
+      emit_trap_if(cg, A64_COND_EQ, cg->trap_contract);
       break;
     case LIR_B_STR_LEN:
       emit_load_stack(g, base, A64_X0);
@@ -4509,6 +4519,8 @@ static void emit_traps(Cg *cg) {
                   (uint64_t)(sizeof(k_msg_r0003) - 1u), 101u);
   emit_trap_block(cg, cg->trap_assert, "lang_msg_assert",
                   (uint64_t)(sizeof(k_msg_assert) - 1u), 1u);
+  emit_trap_block(cg, cg->trap_contract, "lang_msg_contract",
+                  (uint64_t)(sizeof(k_msg_contract) - 1u), 101u);
   emit_trap_block(cg, cg->trap_oom, "lang_msg_oom",
                   (uint64_t)(sizeof(k_msg_oom) - 1u), 1u);
 }
@@ -4600,6 +4612,7 @@ static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
   cg->trap_cast = cg_new_label(cg);
   cg->trap_r0003 = cg_new_label(cg);
   cg->trap_assert = cg_new_label(cg);
+  cg->trap_contract = cg_new_label(cg);
   cg->trap_oom = cg_new_label(cg);
   cg_init_data(cg, mod);
   if (cg->failed) {

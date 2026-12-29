@@ -31,8 +31,9 @@ runtime traps), `2` usage error.
 | `E0340` | `import_cycle` | Cyclic module/import graph (self-import or cycle). |
 | `E0341` | `missing_module` | Imported module or package dependency not found. |
 | `E0345` | `forbidden_package_key` | Package manifest (`lang.toml`) has forbidden `build`/`scripts`/`hooks` keys or tables. Tool diagnostic emitted by `lang pkg` commands with exit `1` and an `E0345:` prefix; exercised by `tests/unit/test_pkg.c`. |
+| `E0370` | `effect_undeclared` | Call to a function whose `needs` clause requires an effect not present in the caller's `needs`/`provide` clauses. |
 
-(Reserved for later phases: module privacy `E0371`, effects, refinement, FFI.)
+(Reserved for later phases: module privacy `E0371`, refinement, FFI.)
 
 ## Runtime traps (`R####`)
 
@@ -41,9 +42,10 @@ runtime traps), `2` usage error.
 | `R0001` | `bounds_error` | Index out of bounds of array/slice. |
 | `R0002` | `overflow` | Checked arithmetic overflow/underflow. |
 | `R0003` | `divide_by_zero` | Division or remainder by zero. |
+| `R0004` | `contract_violation` | Runtime contract check failed (`requires`/`ensures`/`invariant`/`decreases`). |
 
-(Reserved for later phases: unwrap error, contract violation, invalid cast,
-allocation failure, unreachable, concurrency boundary.)
+(Reserved for later phases: unwrap error, invalid cast, allocation failure,
+unreachable, concurrency boundary.)
 
 ## Lint warnings (`W####`)
 

@@ -548,6 +548,16 @@ static char *doc_build_signature(const LangItem *it) {
         }
         db_append_cstr(&b, " }");
       }
+      if (it->as.fn.n_provides > 0) {
+        db_append_cstr(&b, " provide { ");
+        for (size_t i = 0; i < it->as.fn.n_provides; i++) {
+          if (i > 0) {
+            db_append_cstr(&b, ", ");
+          }
+          sig_append_path(&b, &it->as.fn.provides[i]);
+        }
+        db_append_cstr(&b, " }");
+      }
       break;
     case LANG_ITEM_STRUCT:
       db_append_cstr(&b, "struct ");

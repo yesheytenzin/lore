@@ -42,6 +42,11 @@ fn main() -> i32 {
 }
 """
 
+CONTRACT_TRAP = """\
+fn positive(x: i32) -> i32 requires x > 0 { return x; }
+fn main() -> i32 { return positive(0); }
+"""
+
 MIN_PROGRAM = """\
 global live: i32 = 1;
 global dead: i32 = 2;
@@ -465,6 +470,21 @@ def test_stdout_failure() -> None:
               "qe-demo --json to /dev/full returned 0")
 
 
+def test_contract_runtime_cli() -> None:
+    with tempfile.TemporaryDirectory(prefix="lang-cli-contract-") as td:
+        tmp = Path(td)
+        src = write(tmp / "contract.lore", CONTRACT_TRAP)
+        check_res = run([LANG, "check", src], tmp)
+        check(check_res.returncode == 0,
+              f"contract fixture rejected by check: {check_res.stderr}")
+        out = tmp / "contract"
+        b = run([LANG, "build", src, "-o", out], tmp)
+        check(b.returncode == 0, f"contract build failed: {b.stderr}")
+        r = run([out], tmp)
+        check(r.returncode == 101 and "R0004" in r.stderr,
+              f"contract trap mismatch: rc={r.returncode} err={r.stderr!r}")
+
+
 def main() -> int:
     if not LANG.exists():
         fail(f"{LANG} not built; run `make -s all` first")
@@ -475,6 +495,7 @@ def main() -> int:
         test_flag_combinations,
         test_exec_failure_reporting,
         test_stdout_failure,
+        test_contract_runtime_cli,
     ]
     for test in tests:
         test()

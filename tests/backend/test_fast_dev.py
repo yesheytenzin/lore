@@ -331,6 +331,14 @@ def main() -> int:
              "", 101, "[R0003]"),
             ("trap_overflow", ROOT / "tests/conformance/trap_overflow.lore",
              "", 101, "[R0002]"),
+            ("trap_contract_requires",
+             ROOT / "tests/conformance/trap_contract_requires.lore",
+             "", 101, "[R0004]"),
+            ("trap_contract_ensures",
+             ROOT / "tests/conformance/trap_contract_ensures.lore",
+             "", 101, "[R0004]"),
+            ("contract_ok", ROOT / "tests/conformance/contract_runtime_ok.lore",
+             "", 0, None),
             ("loops_rec", ROOT / "tests/stdlib/idioms_loops_recursion.lore",
              "55\n120\n43\n", 0, None),
             ("struct", ROOT / "tests/stdlib/idioms_struct.lore",
@@ -508,8 +516,8 @@ fn main() -> i32 {
             fail(f"expected at least fib and main, got {kv['functions']}")
         if kv["call_sites"] < 1:
             fail("expected call sites in fib program")
-        if kv["trap_sites"] != 5:
-            fail(f"expected 5 trap blocks, got {kv['trap_sites']}")
+        if kv["trap_sites"] != 6:
+            fail(f"expected 6 trap blocks, got {kv['trap_sites']}")
         if kv["image_bytes"] <= kv["code_bytes"] or kv["code_bytes"] <= 0:
             fail("implausible code/image sizes")
         if kv["rodata_bytes"] <= 0 or kv["data_bytes"] <= 0:
@@ -586,6 +594,7 @@ fn main() -> i32 {
         for blob in (b"lang: runtime error [R0001]",
                      b"lang: runtime error [R0002]",
                      b"lang: runtime error [R0003]",
+                     b"lang: runtime error [R0004]",
                      b"lang: runtime error", b"true", b"false"):
             if blob not in ro_bytes:
                 fail(f"read-only literal missing from .rodata: {blob!r}")

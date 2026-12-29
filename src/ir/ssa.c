@@ -1940,6 +1940,8 @@ static uint32_t trap_flags_for(const LangIrModule *mod,
     case LIR_CALL_BUILTIN:
       if (in->a == (uint32_t)LIR_B_ASSERT) {
         flags |= LANG_SSA_TRAP_ASSERT;
+      } else if (in->a == (uint32_t)LIR_B_CONTRACT) {
+        flags |= LANG_SSA_TRAP_CONTRACT;
       }
       break;
     default:

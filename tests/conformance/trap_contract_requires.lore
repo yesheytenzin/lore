@@ -1,0 +1,10 @@
+// expect-trap: R0004
+fn positive(x: i32) -> i32
+  requires x > 0
+{
+  return x;
+}
+
+fn main() -> i32 {
+  return positive(0);
+}

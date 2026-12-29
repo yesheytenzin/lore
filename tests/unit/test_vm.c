@@ -658,6 +658,33 @@ int main(void) {
            "}\n",
            "R0003", "test.lore:3:3 in main");
 
+  /* Runtime contract checks (R0004). */
+  run_ok("contract_ok_plain",
+         "fn bump(x: i32) -> i32\n"
+         "  requires x >= 0\n"
+         "  ensures result == x + 1\n"
+         "{ return x + 1; }\n"
+         "fn main() -> i32 { return bump(4) - 5; }\n",
+         "");
+  run_trap("trap_contract_requires",
+           "fn positive(x: i32) -> i32\n"
+           "  requires x > 0\n"
+           "{ return x; }\n"
+           "fn main() -> i32 { return positive(0); }\n",
+           "R0004", "trap: R0004 contract violation");
+  run_trap("trap_contract_ensures",
+           "fn unchanged(x: i32) -> i32\n"
+           "  ensures result > x\n"
+           "{ return x; }\n"
+           "fn main() -> i32 { return unchanged(3); }\n",
+           "R0004", "trap: R0004 contract violation");
+  run_trap("trap_contract_decreases",
+           "fn bad(x: i32) -> i32\n"
+           "  decreases x\n"
+           "{ return x; }\n"
+           "fn main() -> i32 { return bad(-1); }\n",
+           "R0004", "trap: R0004 contract violation");
+
   /* Assert success and failure diagnostic (not an unregistered trap). */
   run_ok("assert_true",
          "fn main() -> i32 {\n"

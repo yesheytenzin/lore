@@ -1,0 +1,9 @@
+// expect-error: E0370
+fn helper() needs { Clock } {
+  return;
+}
+
+fn main() -> i32 {
+  helper();
+  return 0;
+}

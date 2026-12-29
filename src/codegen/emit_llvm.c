@@ -695,6 +695,21 @@ static void emit_runtime(FILE *out) {
       "ret_zero:\n"
       "  ret i32 0\n"
       "}\n"
+      "\n"
+      "; Contract check helper (internal): traps R0004 on false.\n"
+      "@.contract_code = private unnamed_addr constant [6 x i8] "
+      "c\"R0004\\00\"\n"
+      "@.contract_msg = private unnamed_addr constant [19 x i8] "
+      "c\"contract violation\\00\"\n"
+      "define private void @__lang_llvm_contract_check(i1 zeroext %v) {\n"
+      "entry:\n"
+      "  br i1 %v, label %ok, label %fail\n"
+      "fail:\n"
+      "  call void @lang_rt_trap(ptr @.contract_code, ptr @.contract_msg)\n"
+      "  unreachable\n"
+      "ok:\n"
+      "  ret void\n"
+      "}\n"
       "\n",
       out);
 }
@@ -2033,6 +2048,9 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
             break;
           case LIR_B_ASSERT:
             helper = "lang_rt_assert";
+            break;
+          case LIR_B_CONTRACT:
+            helper = "__lang_llvm_contract_check";
             break;
           case LIR_B_STR_LEN:
             helper = "lang_rt_str_len";

@@ -52,7 +52,8 @@ EBNF_TOKEN_RE = re.compile(
     r'|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)'
     r'|(?P<op>[=;,\|{}\[\]()?*+]))')
 TOKEN_CLASSES = {"IDENT", "INT", "FLOAT", "STRING"}
-CONTEXTUAL_KEYWORDS = {"needs", "requires", "ensures", "invariant", "decreases"}
+CONTEXTUAL_KEYWORDS = {"needs", "provide", "requires", "ensures", "invariant",
+                       "decreases"}
 
 
 def read_text(path: str) -> str:

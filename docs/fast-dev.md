@@ -177,8 +177,9 @@ Runtime helpers are themselves emitted from the same templates:
   buffer and raw `write` (syscall 1);
 - `__lang_rt_str_eq/cmp/concat`: byte-wise comparison and concatenation via
   `rep movsb`;
-- trap blocks for `R0001`/`R0002`/`R0003` (exit 101), cast-out-of-range
-  (`R0002`, exit 101), out-of-memory (exit 1) and assertion failure
+- trap blocks for `R0001`/`R0002`/`R0003`/`R0004` (exit 101),
+  cast-out-of-range (`R0002`, exit 101), out-of-memory (exit 1) and assertion
+  failure
   (exit 1), writing the same messages as the direct backend. Internal
   print helpers tail-jump so SysV stack alignment is preserved; casts follow
   the same f64/f32/u64 range and unsigned semantics as the direct backend.
@@ -352,7 +353,7 @@ compiler builds do not define the hook or use allocator indirection.
   development; upstream should keep a stub-level golden/asm cross-check when
   new templates are added.
 - **Expected platform gaps:** extern `C` calls are rejected as unresolved
-  functions in executables; no runtime contract checks, generators,
+  functions in executables; generators,
   traits/monomorphization, closures, variadics, or stdlib full corpus parity
   beyond the fixtures above (frontend-lowered `defer`/labeled loops are
   covered by the parity fixtures).

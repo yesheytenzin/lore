@@ -32,10 +32,11 @@ type namespace, like user-defined type names. They are lexed as identifiers and
 cannot be redefined as user types. This keeps the keyword budget for syntax
 while leaving room for future primitive types.
 
-`needs` is likewise a contextual identifier, recognized only for the optional
-function effect clause (`needs { ... }`); it remains usable as a local or
-parameter name elsewhere. `requires`, `ensures`, `invariant`, and `decreases`
-are contextual identifiers for contracts.
+`needs` and `provide` are contextual identifiers, recognized only for the
+optional effect clauses (`needs { ... }`, `provide { ... }`) on functions and
+tests; they remain usable as local or parameter names elsewhere. `requires`,
+`ensures`, `invariant`, and `decreases` are contextual identifiers for
+contracts.
 
 (`Grammar/current keyword counts are validated by `spec-check`.)
 

@@ -93,6 +93,19 @@ def main() -> int:
         check(pt.returncode == 101 and "R0001" in pt.stderr,
               f"trap: rc={pt.returncode} err={pt.stderr!r}")
 
+        # Runtime contract checks trap R0004 consistently on direct and LLVM.
+        for name in ("trap_contract_requires", "trap_contract_ensures"):
+            src = os.path.join(ROOT, "tests/conformance", name + ".lore")
+            d_bin = os.path.join(tmp, name + "_direct")
+            l_bin = os.path.join(tmp, name + "_llvm")
+            build(src, d_bin)
+            build(src, l_bin, "--backend=llvm")
+            pd = run_exe(d_bin)
+            pl = run_exe(l_bin)
+            check(pd.returncode == 101 and pl.returncode == 101 and
+                  "R0004" in pd.stderr and "R0004" in pl.stderr,
+                  f"contract trap {name}: direct={pd!r} llvm={pl!r}")
+
         # Deterministic asm and expected symbols.
         a1 = run([LANG, "build", "--emit=asm",
                   os.path.join(ROOT, "tests/vm/fib.lore")])

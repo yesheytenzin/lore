@@ -2214,6 +2214,66 @@ static LangType *parse_return_type(Parser *p) {
   return NULL;
 }
 
+/* Parse an optional contextual effect clause `needs { A, B }` or
+ * `provide { A, B }`. Sets *matched when the contextual keyword was present.
+ * Returns 1 on success (including absent clause), 0 on syntax/OOM error. */
+static int parse_effect_clause(Parser *p, const char *kw, LangNamePath **out,
+                               size_t *out_n, int *matched,
+                               LangSpan *out_span) {
+  *out = NULL;
+  *out_n = 0;
+  *matched = 0;
+  if (!match_contextual(p, kw)) {
+    return 1;
+  }
+  *matched = 1;
+  if (expect_tok(p, LANG_TOK_LBRACE, "'{'") == NULL) {
+    return 0;
+  }
+  LangNamePath *list = NULL;
+  size_t n = 0;
+  size_t cap = 0;
+  if (!check(p, LANG_TOK_RBRACE)) {
+    for (;;) {
+      LangNamePath np = parse_path(p);
+      if (p->failed) {
+        free(list);
+        return 0;
+      }
+      LangNamePath *grown = (LangNamePath *)p_grow(
+          p, list, &cap, sizeof(*list), n + 1u);
+      if (grown == NULL) {
+        free(list);
+        return 0;
+      }
+      list = grown;
+      list[n++] = np;
+      if (match(p, LANG_TOK_COMMA)) {
+        if (check(p, LANG_TOK_RBRACE)) {
+          break;
+        }
+        continue;
+      }
+      break;
+    }
+  }
+  const LangToken *rb = expect_tok(p, LANG_TOK_RBRACE, "'}'");
+  if (rb == NULL) {
+    free(list);
+    return 0;
+  }
+  if (out_span != NULL) {
+    *out_span = tok_span(rb);
+  }
+  if (n > 0) {
+    *out = list;
+    *out_n = n;
+  } else {
+    free(list);
+  }
+  return 1;
+}
+
 static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
                                int signature_only) {
   if (expect_tok(p, LANG_TOK_KW_FN, "'fn'") == NULL) {
@@ -2247,43 +2307,28 @@ static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
   }
   LangNamePath *needs = NULL;
   size_t n_needs = 0;
+  LangNamePath *provides = NULL;
+  size_t n_provides = 0;
   LangSpan end_span = ret != NULL ? ret->span : tok_span(rp);
-  if (match_contextual(p, "needs")) {
-    if (expect_tok(p, LANG_TOK_LBRACE, "'{'") == NULL) {
-      return NULL;
-    }
-    size_t cap = 0;
-    if (!check(p, LANG_TOK_RBRACE)) {
-      for (;;) {
-        LangNamePath np = parse_path(p);
-        if (p->failed) {
-          free(needs);
-          return NULL;
-        }
-        LangNamePath *grown = (LangNamePath *)p_grow(
-            p, needs, &cap, sizeof(*needs), n_needs + 1u);
-        if (grown == NULL) {
-          free(needs);
-          return NULL;
-        }
-        needs = grown;
-        needs[n_needs++] = np;
-        if (match(p, LANG_TOK_COMMA)) {
-          if (check(p, LANG_TOK_RBRACE)) {
-            break;
-          }
-          continue;
-        }
-        break;
-      }
-    }
-    const LangToken *rb = expect_tok(p, LANG_TOK_RBRACE, "'}'");
-    if (rb == NULL) {
-      free(needs);
-      return NULL;
-    }
-    end_span = tok_span(rb);
+  int seen_needs = 0;
+  if (!parse_effect_clause(p, "needs", &needs, &n_needs, &seen_needs,
+                           &end_span)) {
+    return NULL;
   }
+  int seen_provides = 0;
+  if (!parse_effect_clause(p, "provide", &provides, &n_provides,
+                           &seen_provides, &end_span)) {
+    free(needs);
+    return NULL;
+  }
+  if (!seen_needs) {
+    if (!parse_effect_clause(p, "needs", &needs, &n_needs, &seen_needs,
+                             &end_span)) {
+      free(provides);
+      return NULL;
+    }
+  }
+  (void)seen_provides;
   LangContractClause *contracts = NULL;
   size_t n_contracts = 0;
   size_t cap_c = 0;
@@ -2295,12 +2340,14 @@ static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
     const char *kw = copy_token_text(p, kw_tok);
     if (kw == NULL) {
       free(needs);
+      free(provides);
       free(contracts);
       return NULL;
     }
     LangExpr *ce = parse_expr(p);
     if (ce == NULL) {
       free(needs);
+      free(provides);
       free(contracts);
       return NULL;
     }
@@ -2308,6 +2355,7 @@ static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
         p, contracts, &cap_c, sizeof(*contracts), n_contracts + 1u);
     if (grown == NULL) {
       free(needs);
+      free(provides);
       free(contracts);
       return NULL;
     }
@@ -2323,6 +2371,7 @@ static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
     const LangToken *semi = expect_tok(p, LANG_TOK_SEMI, "';'");
     if (semi == NULL) {
       free(needs);
+      free(provides);
       free(contracts);
       return NULL;
     }
@@ -2331,6 +2380,7 @@ static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
     body = parse_block(p);
     if (body == NULL) {
       free(needs);
+      free(provides);
       free(contracts);
       return NULL;
     }
@@ -2342,6 +2392,7 @@ static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
                                     stored_needs_span));
   if (it == NULL) {
     free(needs);
+    free(provides);
     free(contracts);
     return NULL;
   }
@@ -2358,6 +2409,7 @@ static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
         (LangNamePath *)p_copy_array(p, needs, n_needs, sizeof(*needs));
     if (stored == NULL) {
       free(needs);
+      free(provides);
       free(contracts);
       return NULL;
     }
@@ -2365,6 +2417,19 @@ static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
   }
   it->as.fn.n_needs = n_needs;
   free(needs);
+  if (n_provides > 0) {
+    LangNamePath *stored =
+        (LangNamePath *)p_copy_array(p, provides, n_provides,
+                                     sizeof(*provides));
+    if (stored == NULL) {
+      free(provides);
+      free(contracts);
+      return NULL;
+    }
+    it->as.fn.provides = stored;
+  }
+  it->as.fn.n_provides = n_provides;
+  free(provides);
   if (n_contracts > 0) {
     LangContractClause *stored = (LangContractClause *)p_copy_array(
         p, contracts, n_contracts, sizeof(*contracts));
@@ -2710,8 +2775,29 @@ static LangItem *parse_test_item(Parser *p, int is_pub, LangToken start_tok) {
       return NULL;
     }
   }
+  LangNamePath *needs = NULL;
+  size_t n_needs = 0;
+  LangNamePath *provides = NULL;
+  size_t n_provides = 0;
+  int seen_needs = 0;
+  int seen_provides = 0;
+  LangSpan effect_span;
+  memset(&effect_span, 0, sizeof(effect_span));
+  if (!parse_effect_clause(p, "needs", &needs, &n_needs, &seen_needs,
+                           &effect_span) ||
+      !parse_effect_clause(p, "provide", &provides, &n_provides,
+                           &seen_provides, &effect_span) ||
+      (!seen_needs &&
+       !parse_effect_clause(p, "needs", &needs, &n_needs, &seen_needs,
+                            &effect_span))) {
+    free(needs);
+    free(provides);
+    return NULL;
+  }
   LangBlock *body = parse_block(p);
   if (body == NULL) {
+    free(needs);
+    free(provides);
     return NULL;
   }
   LangItem *it = new_item(p, LANG_ITEM_TEST,
@@ -2725,6 +2811,31 @@ static LangItem *parse_test_item(Parser *p, int is_pub, LangToken start_tok) {
   it->as.test_decl.test_name = test_name;
   it->as.test_decl.params = params;
   it->as.test_decl.n_params = n_params;
+  if (n_needs > 0) {
+    LangNamePath *stored =
+        (LangNamePath *)p_copy_array(p, needs, n_needs, sizeof(*needs));
+    if (stored == NULL) {
+      free(needs);
+      free(provides);
+      return NULL;
+    }
+    it->as.test_decl.needs = stored;
+  }
+  it->as.test_decl.n_needs = n_needs;
+  if (n_provides > 0) {
+    LangNamePath *stored =
+        (LangNamePath *)p_copy_array(p, provides, n_provides,
+                                     sizeof(*provides));
+    if (stored == NULL) {
+      free(needs);
+      free(provides);
+      return NULL;
+    }
+    it->as.test_decl.provides = stored;
+  }
+  it->as.test_decl.n_provides = n_provides;
+  free(needs);
+  free(provides);
   it->as.test_decl.body = body;
   return it;
 }

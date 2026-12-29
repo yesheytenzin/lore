@@ -30,21 +30,36 @@ governed by `diagnostics.md`.
   `plan/04-compiler.md` §3.3) so body edits do not invalidate callers.
 - Recursive functions with `decreases` must have the measure checked on every
   recursive call; missing/provably non-decreasing measure is a verification
-  diagnostic (reserved code; register with feature). Termination is not
-  inferred without `decreases` (loops/recursion may run forever unless a
-  contract requires termination).
+  diagnostic (reserved code; register with feature). Currently the measure is
+  typechecked and checked non-negative at runtime on entry; strict
+  call-to-call decrease checking remains planned. Termination is not inferred
+  without `decreases` (loops/recursion may run forever unless a contract
+  requires termination).
 
 ## §13.2 Semantics: runtime checks vs static proof
 
-- `requires` checks execute on function entry, `ensures` on every return
-  path (including `?`/error return where the contract applies to that path as
-  declared), and loop `invariant`/`decreases` at loop entry and per
-  iteration, in debug and test builds by default.
-- Contract failure at runtime is a defined trap (reserved contract-violation
-  trap code; add to `diagnostics.md` with tests) with the clause span and the
-  function/loop context. Release builds elide proved checks; unproved
-  contracts remain runtime checks by default or fail verification in
-  `verified` modules per `§13.8`.
+- `requires` checks execute on function entry and `ensures` on every return
+  path (including explicit returns, implicit fallthrough, and `?`/error
+  returns), in every execution engine. Function-level `invariant` is checked
+  on entry and on every return; function-level `decreases` is typechecked as
+  an integer expression and runtime-checked as non-negative on entry. Loop
+  `invariant`/`decreases` remain planned with the loop-contract grammar
+  extension.
+- Contract expressions are typechecked in function scope by the semantic
+  checker: `requires`/`invariant`/`ensures` must be `bool`, `decreases` must
+  be an integer expression, parameters and constants/globals are visible, and
+  `result` is bound only inside `ensures` (using it elsewhere is `E0100`).
+  Invalid contract types are `E0200`. Assignment, `?`, and block expressions
+  are rejected as impure (`E0200`); static purity classification of function
+  calls is not yet enforced.
+- Contract failure at runtime is the registered trap `R0004`
+  `contract_violation` (exit `101`) with the clause keyword/span and function
+  context. VM reports the clause location and function; native backends emit
+  the deterministic `lang: runtime error [R0004]: contract violation`
+  diagnostic. All engines lower the check to a single IR contract-check
+  operation so direct x86-64, ARM64, fast and LLVM inherit identical
+  semantics. Release builds currently retain runtime checks (proof-driven
+  check elision and `verified` module enforcement remain `§13.8`/`#69`).
 - Contract facts feed the optimizer: ranges, non-null, alignment, no-alias,
   length relations, and monotonic measures may justify elision of bounds/
   overflow checks and IR metadata (`§04.3`, `§12.3`). Any elision requires a
@@ -54,9 +69,9 @@ governed by `diagnostics.md`.
   discharge callee `requires` or keep a runtime check when calling). The
   verifier checks that a caller can prove the callee's precondition when the
   caller is in a verified module, otherwise inserts a runtime check.
-- Provision for tests: `provide` can substitute deterministic services
-  (`§06.13`); contract failures are testable with directives/expect-trap once
-  the trap code is registered.
+- Provision for tests: `provide` can mark deterministic services available
+  to a function/test body (`§06.13`); contract failures are testable with
+  `// expect-trap: R0004`.
 
 ## §13.3 Refinement types
 

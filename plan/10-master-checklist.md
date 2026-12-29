@@ -39,7 +39,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 25. Unsized arrays/slices unifying with fixed arrays
 - [ ] 26. Traits/impls checking, static dispatch, coherence, bounds, associated types, default methods
 - [x] 27. Fix `impl Trait for Type` parsing collision with `for`
-- [~] 28. Effects `needs`/`provide` checking; contextual `needs` parsing fixed, checking pending
+- [x] 28. Effects `needs`/`provide` checking; contextual `needs`/`provide` parsing; call-site subset checking against `needs ∪ provide` with `E0370` on functions/tests (accepted subset: opaque path labels; service declarations/module resolution and compile-time `provide` impl substitution remain planned)
 - [~] 29. `?` / `??` propagation and `From` conversion semantics (concrete two-variant Ok/Err and Some/None enums + prelude shims implemented across VM/IR/all native backends; identity error conversion plus declared non-generic `impl From for Target { fn from(...) -> Target }`; missing conversions/unusable `?` rejected E0200; remaining: generic `Option[T]`/`Result[T,E]` instantiation tied to #20/#30, trait/impl checking & coherence #26, error-set annotations)
 - [ ] 30. Usable generic `Option`/`Result`; remove `OptionI32`/`ResultI32` shims
 - [~] 31. `errdefer` semantics; deterministic drop (`errdefer` runs LIFO with `defer` on `?` and explicit `Err`/`None` returns and is skipped on normal returns across VM/IR/direct/ARM64/fast/LLVM; local `drop Type { ... }` runs after defers in reverse declaration order on every structured exit with `self` value copy; remaining: assignment/overwrite drops, parameter/temporary/match-payload drops, move-aware drop flags, ownership-checker integration/borrow validation for drop bodies, generic/recursive drop checks — see #70)
@@ -83,7 +83,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 
 ## Safety / ownership / contracts / verification
 
-- [ ] 66. Runtime contract checks (`requires`/`ensures`) in IR/direct/LLVM
+- [x] 66. Runtime contract checks (`requires`/`ensures`/`invariant`/`decreases`) in IR/direct/ARM64/fast/LLVM/VM: sema typechecking/purity subset, `result` binding in `ensures`, entry/exit lowering to internal IR contract builtin, registered `R0004` trap (`contract_violation`, exit 101), conformance/unit/native parity tests (loop contracts, strict recursive `decreases`, and proof-driven check elision remain follow-ups)
 - [ ] 67. Runtime refinement enforcement
 - [ ] 68. `lang verify` SMT/Z3 backend
 - [ ] 69. Obligation cache, `--verify-explain`, richer predicate support

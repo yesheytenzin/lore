@@ -375,6 +375,8 @@ struct LangItem {
       LangType *return_type; /* NULL means void */
       LangNamePath *needs;
       size_t n_needs;
+      LangNamePath *provides;
+      size_t n_provides;
       LangContractClause *contracts;
       size_t n_contracts;
       LangBlock *body; /* NULL for signatures/trait methods */
@@ -408,6 +410,10 @@ struct LangItem {
       const char *test_name;
       LangParam *params;
       size_t n_params;
+      LangNamePath *needs;
+      size_t n_needs;
+      LangNamePath *provides;
+      size_t n_provides;
       LangBlock *body;
     } test_decl;
     struct {

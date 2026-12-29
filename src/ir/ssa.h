@@ -20,6 +20,7 @@
 #define LANG_SSA_TRAP_OVERFLOW 0x02u
 #define LANG_SSA_TRAP_DIVZERO 0x04u
 #define LANG_SSA_TRAP_ASSERT 0x08u
+#define LANG_SSA_TRAP_CONTRACT 0x10u
 
 /* ---------------------------------------------------------------------- */
 /* Per-function CFG                                                       */

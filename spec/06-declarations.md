@@ -232,16 +232,22 @@ rules. Syntax productions are in `grammar/grammar.ebnf`; type structure is in
 
 - A function or test may declare `needs { Service, ... }`; the declared set
   is part of the exported interface hash. Body calls may only require
-  services present in the enclosing declaration's set.
-- Calling a function whose needs are not a subset of the caller's declared
-  needs is a compile error (reserved effect diagnostics; register with
-  feature). The implementation is purely syntactic set inclusion, no
-  inference beyond explicit declarations (`§03.4`).
-- `provide { Impl } { ... }` substitutes service implementations at compile
-  time for tests; there is no dynamic dispatch. Provided impls must satisfy
-  the service interface statically.
-- Service names/types are resolved via modules (`14-modules.md`); unknown
-  service is `E0100`.
+  services present in the enclosing declaration's available set.
+- `provide { Service, ... }` is accepted as a contextual clause after
+  `needs` on functions and tests. It marks services as locally provided for
+  call checking inside that declaration's body; it does not alter the
+  declaration's exported `needs` set and does not currently substitute
+  service implementation bodies. The available set is `needs ∪ provide`.
+- Calling a function whose needs are not a subset of the caller's available
+  effects is a compile error with `E0370` (`effect_undeclared`). The
+  implementation is purely syntactic set inclusion over opaque path labels,
+  with no inference beyond explicit clauses (`§03.4`).
+- Accepted subset: effect labels are compared structurally as paths (e.g.
+  `Clock`, `fs::File`); service declaration items, module/package resolution
+  of service names (`E0100` for unknown services), and compile-time `provide`
+  impl substitution remain planned. `main` has no implicit ambient effects,
+  so calls from `main` to effectful functions require a `provide` clause or
+  an effect-free wrapper.
 
 ## §06.14 `main` entry point
 

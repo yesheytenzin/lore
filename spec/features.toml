@@ -18,7 +18,11 @@ status = "planned"
 spec = "spec/02-grammar.md"
 section = "§02.1"
 grammar = "grammar/grammar.ebnf"
-tests = ["tests/conformance/needs_clause.lore"]
+tests = [
+  "tests/conformance/needs_clause.lore",
+  "tests/conformance/effects_needs_provide.lore",
+  "tests/conformance/err_effect_missing.lore",
+]
 
 [[feature]]
 id = "hello-program"
@@ -44,6 +48,8 @@ tests = [
   "tests/conformance/trap_bounds.lore",
   "tests/conformance/trap_overflow.lore",
   "tests/conformance/trap_divide_by_zero.lore",
+  "tests/conformance/trap_contract_requires.lore",
+  "tests/conformance/err_effect_missing.lore",
   "tests/conformance/lint_unused_value.lore",
 ]
 
@@ -105,7 +111,15 @@ status = "accepted"
 spec = "spec/contracts.md"
 section = "§13.1"
 grammar = "grammar/grammar.ebnf"
-tests = ["tests/unit/test_verify.c"]
+tests = [
+  "tests/unit/test_verify.c",
+  "tests/conformance/contract_runtime_ok.lore",
+  "tests/conformance/trap_contract_requires.lore",
+  "tests/conformance/trap_contract_ensures.lore",
+  "tests/conformance/err_contract_result_scope.lore",
+  "tests/conformance/err_contract_type.lore",
+  "tests/conformance/err_contract_impure.lore",
+]
 
 [[feature]]
 id = "tools-fmt-lint-fix"
@@ -183,7 +197,11 @@ status = "accepted"
 spec = "spec/06-declarations.md"
 section = "§06.13"
 grammar = "grammar/grammar.ebnf"
-tests = ["tests/conformance/needs_clause.lore"]
+tests = [
+  "tests/conformance/needs_clause.lore",
+  "tests/conformance/effects_needs_provide.lore",
+  "tests/conformance/err_effect_missing.lore",
+]
 
 [[feature]]
 id = "traits-impl-parsing"

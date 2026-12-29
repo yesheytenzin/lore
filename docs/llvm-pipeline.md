@@ -42,13 +42,14 @@ There is exactly one runtime implementation for LLVM output:
   `lang_rt_bounds`, checked arithmetic, `lang_rt_str_len`,
   `lang_rt_str_concat`, and all `lang_rt_print_*`/`lang_rt_eprint_*` helpers)
   are emitted as LLVM `declare` directives only;
-- LLVM-only helpers (currently string equality/ordering byte loops) are
-  emitted with private `internal` linkage under the `__lang_llvm_*` prefix
-  (`__lang_llvm_str_eq`, `__lang_llvm_str_cmp`), so they cannot collide with the
-  shared runtime symbol namespace;
+- LLVM-only helpers (string equality/ordering byte loops and the contract
+  check helper `__lang_llvm_contract_check`) are emitted with private
+  `internal` linkage under the `__lang_llvm_*` prefix (`__lang_llvm_str_eq`,
+  `__lang_llvm_str_cmp`), so they cannot collide with the shared runtime
+  symbol namespace;
 - the emitted IR has no libc helper definitions of its own; traps, printing,
   string allocation, and checked arithmetic have the same messages, exit codes
-  (`R0001`/`R0002`/`R0003` exit `101`, fatal/assert exit `1`), and ABI semantics
+  (`R0001`/`R0002`/`R0003`/`R0004` exit `101`, fatal/assert exit `1`), and ABI semantics
   as the shared runtime used by the direct backend.
 
 The runtime assembly source is resolved in this order:

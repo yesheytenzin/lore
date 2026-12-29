@@ -1,0 +1,10 @@
+// expect-trap: R0004
+fn unchanged(x: i32) -> i32
+  ensures result > x
+{
+  return x;
+}
+
+fn main() -> i32 {
+  return unchanged(3);
+}
