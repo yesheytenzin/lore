@@ -33,6 +33,26 @@ extern "C" {
 
 int lang_vm_run_file(const char *path, int json);
 
+/* Execute one in-language `test "..." { ... }` declaration from a loaded
+ * module.  Parameterized tests receive deterministic zero/default values for
+ * scalar parameter types.  Returns the status category (0 pass, 1 fail,
+ * 101 trap, 2 usage/unsupported) and fills `out`.  `out->stdout_text` is
+ * malloc'ed when non-NULL and must be freed by the caller. */
+struct LangModule;
+typedef struct LangVmTestOutcome {
+  int status;
+  int exit_code;
+  char trap_code[8];
+  char message[256];
+  int returned_bool;
+  int bool_value;
+  char *stdout_text;
+} LangVmTestOutcome;
+
+int lang_vm_run_test_item(const struct LangModule *mod, const char *path,
+                          const char *src, size_t src_len, size_t item_index,
+                          LangVmTestOutcome *out);
+
 /* Same as lang_vm_run_file but returns the status category (0/1/2/101) and
  * writes the process exit code to *out_exit_code when non-NULL. */
 int lang_vm_run_file_ex(const char *path, int json, int *out_exit_code);

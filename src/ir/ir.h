@@ -237,6 +237,14 @@ int lang_ir_inject_builtins(LangModule *mod);
 int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
                          LangIrModule **out, LangIrIssueList *issues);
 
+/* Lower a single `test "..." { ... }` declaration as a native executable
+ * program: the selected test body becomes a hidden wrapper function and a
+ * synthetic `main() -> i32` calls it with default arguments, returning 0 for
+ * pass and 1 for a bool test that returned false. */
+int lang_ir_lower_test_module(const LangModule *mod, const char *src,
+                              size_t src_len, size_t test_item_index,
+                              LangIrModule **out, LangIrIssueList *issues);
+
 /* Deterministic textual IR dump. Returns 0 on success, -1 on write error. */
 int lang_ir_emit_text(const LangIrModule *mod, FILE *out);
 

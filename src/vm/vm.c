@@ -75,16 +75,21 @@ typedef struct Binding {
 } Binding;
 
 typedef struct LangVm {
-  LangModule *mod;
+  const LangModule *mod;
   const char *path;
   const char *src;
   size_t src_len;
   FILE *out;
   FILE *err;
   int capture;
+  int capture_err;
   char *cap_buf;
   size_t cap_len;
   size_t cap_cap;
+  char *err_buf;
+  size_t err_len;
+  size_t err_cap;
+  char trap_code[8];
   Binding *env;
   Binding *module_env;
   unsigned const_depth;
@@ -321,6 +326,49 @@ static Value int_from_bits(VKind k, uint64_t bits) {
 /* Diagnostics, traps, allocation                                      */
 /* ------------------------------------------------------------------ */
 
+static void vm_err_append(LangVm *vm, const char *text, size_t len) {
+  if (!vm->capture_err) {
+    return;
+  }
+  if (vm->err_len > SIZE_MAX - len - 1u) {
+    return;
+  }
+  size_t need = vm->err_len + len + 1u;
+  if (need > vm->err_cap) {
+    size_t nc = vm->err_cap == 0 ? 128u : vm->err_cap;
+    while (nc < need) {
+      nc *= 2u;
+    }
+    char *grown = (char *)realloc(vm->err_buf, nc);
+    if (grown == NULL) {
+      return;
+    }
+    vm->err_buf = grown;
+    vm->err_cap = nc;
+  }
+  memcpy(vm->err_buf + vm->err_len, text, len);
+  vm->err_len += len;
+  vm->err_buf[vm->err_len] = '\0';
+}
+
+static void vm_err_printf(LangVm *vm, const char *fmt, ...) {
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (n < 0) {
+    return;
+  }
+  size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1u;
+  if (vm->capture_err) {
+    vm_err_append(vm, buf, len);
+  } else {
+    (void)fwrite(buf, 1, len, vm->err);
+    fflush(vm->err);
+  }
+}
+
 static void vm_error(LangVm *vm, const char *code, LangSpan span,
                      const char *fmt, ...) {
   if (vm->aborted) {
@@ -344,9 +392,8 @@ static void vm_error(LangVm *vm, const char *code, LangSpan span,
   if (span.column == 0) {
     span.column = 1;
   }
-  fprintf(vm->err, "%s:%u:%u: error: %s [%s]\n", vm->path, span.line,
-          span.column, msg, code);
-  fflush(vm->err);
+  vm_err_printf(vm, "%s:%u:%u: error: %s [%s]\n", vm->path, span.line,
+                span.column, msg, code);
 }
 
 static void vm_trap(LangVm *vm, const char *code, const char *msg,
@@ -362,9 +409,10 @@ static void vm_trap(LangVm *vm, const char *code, const char *msg,
   if (span.column == 0) {
     span.column = 1;
   }
-  fprintf(vm->err, "trap: %s %s at %s:%u:%u in %s\n", code, msg, vm->path,
-          span.line, span.column, vm->fn_name != NULL ? vm->fn_name : "main");
-  fflush(vm->err);
+  (void)snprintf(vm->trap_code, sizeof(vm->trap_code), "%s", code);
+  vm_err_printf(vm, "trap: %s %s at %s:%u:%u in %s\n", code, msg, vm->path,
+                span.line, span.column,
+                vm->fn_name != NULL ? vm->fn_name : "main");
 }
 
 static void vm_oom(LangVm *vm) {
@@ -373,8 +421,7 @@ static void vm_oom(LangVm *vm) {
   }
   vm->aborted = 1;
   vm->result = 1;
-  fprintf(vm->err, "%s:1:1: error: out of memory [E0001]\n", vm->path);
-  fflush(vm->err);
+  vm_err_printf(vm, "%s:1:1: error: out of memory [E0001]\n", vm->path);
 }
 
 static void *vm_alloc(LangVm *vm, size_t size) {
@@ -918,6 +965,10 @@ static int vm_write(LangVm *vm, const char *data, size_t len, int to_err) {
     return 0;
   }
   if (to_err) {
+    if (vm->capture_err) {
+      vm_err_append(vm, data, len);
+      return 0;
+    }
     if (fwrite(data, 1, len, vm->err) != len) {
       return -1;
     }
@@ -1532,6 +1583,48 @@ static int vm_check_contract_clause(LangVm *vm,
   return 0;
 }
 
+static int item_is_callable(const LangItem *fn) {
+  return fn != NULL && (fn->kind == LANG_ITEM_FN || fn->kind == LANG_ITEM_TEST);
+}
+
+static const LangParam *item_call_params(const LangItem *fn, size_t *n) {
+  if (fn == NULL) {
+    if (n != NULL) {
+      *n = 0;
+    }
+    return NULL;
+  }
+  if (fn->kind == LANG_ITEM_TEST) {
+    if (n != NULL) {
+      *n = fn->as.test_decl.n_params;
+    }
+    return fn->as.test_decl.params;
+  }
+  if (n != NULL) {
+    *n = fn->as.fn.n_params;
+  }
+  return fn->as.fn.params;
+}
+
+static const LangBlock *item_call_body(const LangItem *fn) {
+  if (fn == NULL) {
+    return NULL;
+  }
+  return fn->kind == LANG_ITEM_TEST ? fn->as.test_decl.body : fn->as.fn.body;
+}
+
+static const LangType *item_call_ret(const LangItem *fn) {
+  if (fn == NULL) {
+    return NULL;
+  }
+  return fn->kind == LANG_ITEM_TEST ? fn->as.test_decl.return_type
+                                    : fn->as.fn.return_type;
+}
+
+static size_t item_call_n_contracts(const LangItem *fn) {
+  return fn != NULL && fn->kind == LANG_ITEM_FN ? fn->as.fn.n_contracts : 0;
+}
+
 static int visa_contract_kind(const LangItem *fn, const char *kw) {
   if (fn == NULL || fn->kind != LANG_ITEM_FN) {
     return 0;
@@ -1548,15 +1641,16 @@ static int visa_contract_kind(const LangItem *fn, const char *kw) {
 static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
                            const Value *args, size_t nargs, Value *out) {
   LangSpan span = call != NULL ? call->span : fn->name_span;
-  if (fn->kind != LANG_ITEM_FN || fn->as.fn.body == NULL) {
+  if (!item_is_callable(fn) || item_call_body(fn) == NULL) {
     vm_error(vm, "E0100", span, "function '%s' has no body",
              fn->name != NULL ? fn->name : "?");
     return -1;
   }
-  if (nargs != fn->as.fn.n_params) {
+  size_t fn_nparams = 0;
+  const LangParam *fn_params = item_call_params(fn, &fn_nparams);
+  if (nargs != fn_nparams) {
     vm_error(vm, "E0201", span, "function '%s' expects %zu arguments, got %zu",
-             fn->name != NULL ? fn->name : "?",
-             fn->as.fn.n_params, nargs);
+             fn->name != NULL ? fn->name : "?", fn_nparams, nargs);
     return -1;
   }
   if (vm->depth >= vm->max_depth) {
@@ -1582,12 +1676,12 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
     if (value_copy(vm, &args[i], &copy) != 0) {
       goto fail;
     }
-    if (env_push(vm, fn->as.fn.params[i].name, copy,
-                 fn->as.fn.params[i].type) != 0) {
+    if (env_push(vm, fn_params[i].name, copy,
+                 fn_params[i].type) != 0) {
       goto fail;
     }
   }
-  for (size_t ci = 0; ci < fn->as.fn.n_contracts; ci++) {
+  for (size_t ci = 0; ci < item_call_n_contracts(fn); ci++) {
     const LangContractClause *cl = &fn->as.fn.contracts[ci];
     const char *kw = cl->keyword != NULL ? cl->keyword : "requires";
     if (strcmp(kw, "requires") == 0 || strcmp(kw, "invariant") == 0 ||
@@ -1597,7 +1691,8 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
       }
     }
   }
-  Flow flow = exec_block(vm, fn->as.fn.body);
+  const LangType *fn_ret = item_call_ret(fn);
+  Flow flow = exec_block(vm, item_call_body(fn));
   Value result = unit_value();
   if (flow == FLOW_ABORT || vm->aborted) {
     goto fail;
@@ -1605,17 +1700,15 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
   if (flow == FLOW_RETURN) {
     result = vm->ret_val;
     vm->ret_val = unit_value();
-    if (fn->as.fn.return_type != NULL &&
-        fn->as.fn.return_type->kind != LANG_TYPE_VOID) {
-      if (vm_coerce(vm, &result, fn->as.fn.return_type, span) != 0) {
+    if (fn_ret != NULL && fn_ret->kind != LANG_TYPE_VOID) {
+      if (vm_coerce(vm, &result, fn_ret, span) != 0) {
         goto fail;
       }
     } else {
       result = unit_value();
     }
   } else if (flow == FLOW_NORMAL) {
-    if (fn->as.fn.return_type != NULL &&
-        fn->as.fn.return_type->kind != LANG_TYPE_VOID) {
+    if (fn_ret != NULL && fn_ret->kind != LANG_TYPE_VOID) {
       vm_error(vm, "E0001", span,
                "function '%s' reached end without returning a value",
                fn->name != NULL ? fn->name : "?");
@@ -1628,7 +1721,7 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
   }
   if (visa_contract_kind(fn, "invariant") ||
       visa_contract_kind(fn, "ensures")) {
-    for (size_t ci = 0; ci < fn->as.fn.n_contracts; ci++) {
+    for (size_t ci = 0; ci < item_call_n_contracts(fn); ci++) {
       const LangContractClause *cl = &fn->as.fn.contracts[ci];
       const char *kw = cl->keyword != NULL ? cl->keyword : "requires";
       if (strcmp(kw, "invariant") == 0) {
@@ -1643,10 +1736,10 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
       if (value_copy(vm, &result, &rcopy) != 0) {
         goto fail;
       }
-      if (env_push(vm, "result", rcopy, fn->as.fn.return_type) != 0) {
+      if (env_push(vm, "result", rcopy, fn_ret) != 0) {
         goto fail;
       }
-      for (size_t ci = 0; ci < fn->as.fn.n_contracts; ci++) {
+      for (size_t ci = 0; ci < item_call_n_contracts(fn); ci++) {
         const LangContractClause *cl = &fn->as.fn.contracts[ci];
         const char *kw = cl->keyword != NULL ? cl->keyword : "requires";
         if (strcmp(kw, "ensures") == 0) {
@@ -2962,14 +3055,14 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
         return EVAL_OK;
       }
       if (vm->cur_fn == NULL ||
-          vm->cur_fn->as.fn.return_type == NULL) {
+          item_call_ret(vm->cur_fn) == NULL) {
         vm_error(vm, "E0200", e->span,
                  "cannot use '?' outside a returning function");
         return EVAL_ABORT;
       }
       LangTryShape rsh;
       const LangItem *ritem = NULL;
-      if (!vm_try_type_info(vm, vm->cur_fn->as.fn.return_type, &rsh,
+      if (!vm_try_type_info(vm, item_call_ret(vm->cur_fn), &rsh,
                             &ritem) ||
           rsh.kind != sh.kind) {
         vm_error(vm, "E0200", e->span,
@@ -3591,7 +3684,7 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
     case LANG_STMT_RETURN: {
       const LangType *ret_t = NULL;
       if (vm->cur_fn != NULL) {
-        ret_t = vm->cur_fn->as.fn.return_type;
+        ret_t = item_call_ret(vm->cur_fn);
       }
       vm->error_exit = 0;
       if (st->as.return_stmt.value != NULL) {
@@ -3859,7 +3952,7 @@ static int vm_execute(LangVm *vm, int *out_exit_code) {
   return 0;
 }
 
-static void vm_init(LangVm *vm, LangModule *mod, const char *path,
+static void vm_init(LangVm *vm, const LangModule *mod, const char *path,
                     const char *src, size_t src_len, int capture) {
   memset(vm, 0, sizeof(*vm));
   vm->mod = mod;
@@ -3886,6 +3979,10 @@ static void vm_cleanup(LangVm *vm) {
     free(vm->allocs[i]);
   }
   free(vm->allocs);
+  free(vm->err_buf);
+  vm->err_buf = NULL;
+  vm->err_len = 0;
+  vm->err_cap = 0;
   vm->allocs = NULL;
   vm->n_allocs = 0;
   vm->cap_allocs = 0;
@@ -3936,6 +4033,133 @@ static int read_source_file(const char *path, char **out_buf, size_t *out_len) {
   *out_buf = buf;
   *out_len = len;
   return 0;
+}
+
+static int vm_test_param_supported(LangVm *vm, const LangType *raw) {
+  const LangType *t = resolve_type(vm, raw);
+  if (t == NULL) {
+    return 0;
+  }
+  switch (t->kind) {
+    case LANG_TYPE_BOOL:
+    case LANG_TYPE_I8:
+    case LANG_TYPE_I16:
+    case LANG_TYPE_I32:
+    case LANG_TYPE_I64:
+    case LANG_TYPE_ISIZE:
+    case LANG_TYPE_U8:
+    case LANG_TYPE_U16:
+    case LANG_TYPE_U32:
+    case LANG_TYPE_U64:
+    case LANG_TYPE_USIZE:
+    case LANG_TYPE_F32:
+    case LANG_TYPE_F64:
+    case LANG_TYPE_STR:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+int lang_vm_run_test_item(const struct LangModule *mod, const char *path,
+                          const char *src, size_t src_len, size_t item_index,
+                          LangVmTestOutcome *out) {
+  if (out != NULL) {
+    memset(out, 0, sizeof(*out));
+    out->status = 2;
+  }
+  if (mod == NULL || out == NULL || item_index >= mod->n_items) {
+    return 2;
+  }
+  const LangItem *test = mod->items[item_index];
+  if (test == NULL || test->kind != LANG_ITEM_TEST ||
+      test->as.test_decl.body == NULL) {
+    return 2;
+  }
+  LangVm vm;
+  vm_init(&vm, mod, path, src, src_len, 1);
+  vm.capture_err = 1;
+  size_t n_params = test->as.test_decl.n_params;
+  Value *args = NULL;
+  if (n_params > 0) {
+    args = (Value *)calloc(n_params, sizeof(Value));
+    if (args == NULL) {
+      vm_cleanup(&vm);
+      out->status = 2;
+      return 2;
+    }
+  }
+  for (size_t i = 0; i < n_params; i++) {
+    const LangType *pt = test->as.test_decl.params[i].type;
+    if (!vm_test_param_supported(&vm, pt)) {
+      free(args);
+      vm_cleanup(&vm);
+      out->status = 2;
+      (void)snprintf(out->message, sizeof(out->message),
+                     "unsupported test parameter type");
+      return 2;
+    }
+    args[i] = zero_value(&vm, pt);
+  }
+  int status = 0;
+  int init_rc = vm_init_module(&vm);
+  if (init_rc != 0) {
+    status = vm.result == 101 ? 101 : 1;
+  } else {
+    Value result = unit_value();
+    int rc = invoke_function(&vm, test, NULL, args, n_params, &result);
+    if (rc != 0 || vm.aborted) {
+      status = vm.result == 101 ? 101 : 1;
+    } else {
+      const LangType *rt = item_call_ret(test);
+      if (rt != NULL && rt->kind == LANG_TYPE_BOOL) {
+        if (vm_coerce(&vm, &result, rt, test->name_span) != 0) {
+          status = 1;
+        } else {
+          out->returned_bool = 1;
+          out->bool_value = result.kind == VK_BOOL && result.as.b ? 1 : 0;
+          status = out->bool_value ? 0 : 1;
+          if (status == 1) {
+            (void)snprintf(out->message, sizeof(out->message),
+                           "test returned false");
+          }
+        }
+      }
+    }
+  }
+  out->status = status;
+  out->exit_code = status == 101 ? 101 : (status == 0 ? 0 : 1);
+  if (status == 101) {
+    (void)snprintf(out->trap_code, sizeof(out->trap_code), "%s",
+                   vm.trap_code[0] != '\0' ? vm.trap_code : "R0001");
+  }
+  if (status != 0 && out->message[0] == '\0') {
+    const char *eb = vm.err_buf != NULL ? vm.err_buf : "";
+    const char *nl = strchr(eb, '\n');
+    size_t n = nl != NULL ? (size_t)(nl - eb) : strlen(eb);
+    if (n >= sizeof(out->message)) {
+      n = sizeof(out->message) - 1u;
+    }
+    memcpy(out->message, eb, n);
+    out->message[n] = '\0';
+    if (out->message[0] == '\0' && status == 101) {
+      (void)snprintf(out->message, sizeof(out->message), "runtime trap");
+    }
+  }
+  char *captured = vm.cap_buf;
+  if (captured == NULL) {
+    captured = (char *)malloc(1);
+    if (captured != NULL) {
+      captured[0] = '\0';
+    }
+  } else if (vm.cap_cap > vm.cap_len) {
+    captured[vm.cap_len] = '\0';
+  }
+  vm.cap_buf = NULL;
+  free(args);
+  vm_cleanup(&vm);
+  out->stdout_text = captured;
+  return out->status;
 }
 
 int lang_vm_run_source(const char *path, const char *src, size_t len,

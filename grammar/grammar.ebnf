@@ -15,7 +15,7 @@ import          = [ "pub" ] , ( "import" | "use" ) , import_spec , ";" ;
 import_spec     = path , [ "as" , IDENT ] | path , "::" , "*" ;
 path            = IDENT , { "::" , IDENT } ;
 
-item            = [ "pub" ] , [ "linear" | "copy" ] , ( fn_decl
+item            = { "@" , IDENT } , [ "pub" ] , [ "linear" | "copy" ] , ( fn_decl
                 | struct_decl | enum_decl | trait_decl | impl_decl
                 | type_decl | const_decl | global_decl | extern_decl
                 | drop_decl | test_decl ) ;
@@ -58,8 +58,8 @@ global_decl     = "global" , IDENT , ":" , type , "=" , expr , ";" ;
 extern_decl     = "extern" , STRING , "fn" , IDENT , "(" , [ params ] , ")"
                 , [ "->" , type ] , ";" ;
 drop_decl       = "drop" , type , block ;
-test_decl       = "test" , STRING , [ "(" , params , ")" ]
-                , [ needs_clause ] , [ provide_clause ] , block ;
+test_decl       = "test" , [ STRING ] , [ "(" , params , ")" ]
+                , [ "->" , type ] , [ needs_clause ] , [ provide_clause ] , block ;
 
 type            = { "linear" | "copy" } , [ "view" , [ "mut" ] ]
                 , base_type , { type_suffix } ;

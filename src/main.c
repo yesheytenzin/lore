@@ -2,7 +2,8 @@
  *
  * Implemented commands: version, help, check (driver), run (VM), build
  * (IR -> direct x86-64 / LLVM), verify (contracts/refinements), fmt, lint, fix, pkg,
- * lsp, test (conformance runner delegate), qe-demo (query-engine smoke).
+ * lsp, test (in-language tests on VM/native; directories delegate to the
+ * conformance runner), qe-demo (query-engine smoke).
  * Remaining planned commands return "not implemented in scaffold" errors;
  * see ../plan/08-roadmap.md. */
 #include "build/build.h"
@@ -11,6 +12,8 @@
 #include "check/ownership.h"
 #include "driver/driver.h"
 #include "frontend/frontend.h"
+#include "frontend/loader.h"
+#include "ir/ir.h"
 #include "lsp/lsp.h"
 #include "pkg/pkg.h"
 #include "query/qe.h"
@@ -30,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -131,7 +135,10 @@ static void print_help(FILE *out) {
           "        [--allow-unproved-unchecked] <path>\n"
           "                                   scan unchecked/extern/raw-ptr sites\n"
           "  bench [options]                  compile-scale gate (delegates)\n"
-          "  test [--json] [paths...]         conformance runner (delegates)\n"
+          "  test [--json] [--native|--vm] [--filter SUBSTR] <file.lore>...\n"
+          "                                   run in-language tests (VM or direct\n"
+          "                                   native executable)\n"
+          "  test [--json] [dirs...]          conformance runner (delegates)\n"
           "  qe-demo [--json]                 query-engine smoke demo\n"
           "  help                             show this help\n",
           LANG_VERSION);
@@ -1201,16 +1208,419 @@ static int cmd_lsp(int argc, char **argv) {
   return lang_lsp_run(0, 1);
 }
 
+typedef struct {
+  char *file;
+  char *name;
+  const char *status; /* "pass", "fail", "trap", or "skip" */
+  int exit_code;
+  char message[256];
+  char trap_code[8];
+  char *stdout_text;
+} TestCliResult;
+
+typedef struct {
+  TestCliResult *items;
+  size_t n;
+  size_t cap;
+} TestCliResults;
+
+static char *test_strdup(const char *s) {
+  if (s == NULL) {
+    return NULL;
+  }
+  size_t n = strlen(s) + 1u;
+  char *copy = (char *)malloc(n);
+  if (copy != NULL) {
+    memcpy(copy, s, n);
+  }
+  return copy;
+}
+
+static void test_results_free(TestCliResults *results) {
+  for (size_t i = 0; i < results->n; i++) {
+    free(results->items[i].file);
+    free(results->items[i].name);
+    free(results->items[i].stdout_text);
+  }
+  free(results->items);
+  results->items = NULL;
+  results->n = 0;
+  results->cap = 0;
+}
+
+static TestCliResult *test_results_add(TestCliResults *results,
+                                       const char *file, const char *name) {
+  if (results->n == results->cap) {
+    size_t nc = results->cap == 0 ? 8u : results->cap * 2u;
+    TestCliResult *grown = (TestCliResult *)realloc(
+        results->items, nc * sizeof(TestCliResult));
+    if (grown == NULL) {
+      return NULL;
+    }
+    results->items = grown;
+    results->cap = nc;
+  }
+  TestCliResult *r = &results->items[results->n];
+  memset(r, 0, sizeof(*r));
+  r->file = test_strdup(file != NULL ? file : "<input>");
+  r->name = test_strdup(name != NULL ? name : "<unnamed>");
+  if (r->file == NULL || r->name == NULL) {
+    free(r->file);
+    free(r->name);
+    return NULL;
+  }
+  r->status = "fail";
+  results->n++;
+  return r;
+}
+
+static void test_json_string(FILE *out, const char *s) {
+  if (s == NULL) {
+    s = "";
+  }
+  fputc('"', out);
+  for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+    switch (*p) {
+      case '"':
+        fputs("\\\"", out);
+        break;
+      case '\\':
+        fputs("\\\\", out);
+        break;
+      case '\n':
+        fputs("\\n", out);
+        break;
+      case '\r':
+        fputs("\\r", out);
+        break;
+      case '\t':
+        fputs("\\t", out);
+        break;
+      case '\b':
+        fputs("\\b", out);
+        break;
+      case '\f':
+        fputs("\\f", out);
+        break;
+      default:
+        if (*p < 0x20u) {
+          fprintf(out, "\\u%04x", (unsigned)*p);
+        } else {
+          fputc((int)*p, out);
+        }
+        break;
+    }
+  }
+  fputc('"', out);
+}
+
+static int read_test_source(const char *path, char **out_buf,
+                            size_t *out_len) {
+  *out_buf = NULL;
+  *out_len = 0;
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) {
+    return -1;
+  }
+  int saved = 0;
+  if (fseek(f, 0, SEEK_END) != 0) {
+    saved = errno != 0 ? errno : EIO;
+    (void)fclose(f);
+    errno = saved;
+    return -1;
+  }
+  long sz = ftell(f);
+  if (sz < 0) {
+    saved = errno != 0 ? errno : EIO;
+    (void)fclose(f);
+    errno = saved;
+    return -1;
+  }
+  if (fseek(f, 0, SEEK_SET) != 0) {
+    saved = errno != 0 ? errno : EIO;
+    (void)fclose(f);
+    errno = saved;
+    return -1;
+  }
+  size_t len = (size_t)sz;
+  char *buf = (char *)malloc(len + 1u);
+  if (buf == NULL) {
+    saved = errno != 0 ? errno : ENOMEM;
+    (void)fclose(f);
+    errno = saved;
+    return -1;
+  }
+  size_t got = len > 0 ? fread(buf, 1, len, f) : 0;
+  if (got != len || ferror(f)) {
+    saved = errno != 0 ? errno : EIO;
+    free(buf);
+    (void)fclose(f);
+    errno = saved;
+    return -1;
+  }
+  if (fclose(f) != 0) {
+    saved = errno != 0 ? errno : EIO;
+    free(buf);
+    errno = saved;
+    return -1;
+  }
+  buf[len] = '\0';
+  *out_buf = buf;
+  *out_len = len;
+  return 0;
+}
+
+static int run_test_file_direct(const char *path, int native, int json,
+                                const char *filter, TestCliResults *results) {
+  char *src = NULL;
+  size_t len = 0;
+  if (read_test_source(path, &src, &len) != 0) {
+    int saved = errno != 0 ? errno : EIO;
+    fprintf(stderr, "lang: error: cannot read '%s': %s\n", path,
+            strerror(saved));
+    return 2;
+  }
+  LangDiag diag;
+  lang_diag_init(&diag);
+  LangProgram *prog = NULL;
+  int pr = lang_program_load_source(path, src, len, &prog, &diag);
+  if (pr != 0) {
+    if (diag.has_error) {
+      if (json) {
+        lang_diag_render_json(stdout, &diag);
+      } else {
+        lang_diag_print(stderr, &diag, src, len, 0);
+      }
+    } else {
+      fprintf(stderr, "lang: error: cannot load '%s'\n", path);
+    }
+    free(src);
+    return pr == 2 ? 2 : 1;
+  }
+  LangModule *mod = lang_program_module(prog);
+  if (lang_ir_inject_builtins(mod) != 0) {
+    LangSpan sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.line = 1;
+    sp.column = 1;
+    sp.end_line = 1;
+    sp.end_column = 2;
+    lang_diag_init(&diag);
+    (void)lang_diag_set(&diag, "E0000", path, sp,
+                        "out of memory preparing builtins");
+    if (json) {
+      lang_diag_render_json(stdout, &diag);
+    } else {
+      lang_diag_print(stderr, &diag, src, len, 0);
+    }
+    lang_program_free(prog);
+    free(src);
+    return 1;
+  }
+  if (lang_check_module(mod, &diag) != 0) {
+    if (json) {
+      lang_diag_render_json(stdout, &diag);
+    } else {
+      lang_diag_print(stderr, &diag, src, len, 0);
+    }
+    lang_program_free(prog);
+    free(src);
+    return 1;
+  }
+  int rc = 0;
+  for (size_t i = 0; i < mod->n_items; i++) {
+    LangItem *it = mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_TEST ||
+        it->as.test_decl.body == NULL) {
+      continue;
+    }
+    const char *tname = it->as.test_decl.test_name;
+    if (tname == NULL) {
+      tname = it->name != NULL ? it->name : "<test>";
+    }
+    if (filter != NULL && strstr(tname, filter) == NULL) {
+      continue;
+    }
+    TestCliResult *r = test_results_add(results, path, tname);
+    if (r == NULL) {
+      rc = 2;
+      break;
+    }
+    if (it->attr_skip) {
+      r->status = "skip";
+      continue;
+    }
+    if (native) {
+      int exit_code = 1;
+      char trap_code[8] = {0};
+      int nrc = lang_run_native_test_item(mod, path, src, len, i, 0,
+                                          &exit_code, trap_code,
+                                          sizeof(trap_code));
+      if (nrc != 0) {
+        rc = nrc == 2 ? 2 : 1;
+        break;
+      }
+      r->exit_code = exit_code;
+      if (exit_code == 0) {
+        r->status = "pass";
+      } else if (exit_code == 101) {
+        r->status = "trap";
+        (void)snprintf(r->trap_code, sizeof(r->trap_code), "%s",
+                       trap_code[0] != '\0' ? trap_code : "R0001");
+        (void)snprintf(r->message, sizeof(r->message), "runtime trap");
+      } else {
+        r->status = "fail";
+        (void)snprintf(r->message, sizeof(r->message),
+                       "test exited with status %d", exit_code);
+      }
+    } else {
+      LangVmTestOutcome out;
+      int vrc = lang_vm_run_test_item(mod, path, src, len, i, &out);
+      r->exit_code = out.exit_code;
+      r->stdout_text = out.stdout_text;
+      out.stdout_text = NULL;
+      if (vrc == 0) {
+        r->status = "pass";
+      } else if (vrc == 101) {
+        r->status = "trap";
+        (void)snprintf(r->trap_code, sizeof(r->trap_code), "%s",
+                       out.trap_code[0] != '\0' ? out.trap_code : "R0001");
+        (void)snprintf(r->message, sizeof(r->message), "%s",
+                       out.message[0] != '\0' ? out.message : "runtime trap");
+      } else if (vrc == 1) {
+        r->status = "fail";
+        (void)snprintf(r->message, sizeof(r->message), "%s",
+                       out.message[0] != '\0' ? out.message : "test failed");
+      } else {
+        r->status = "fail";
+        (void)snprintf(r->message, sizeof(r->message), "%s",
+                       out.message[0] != '\0' ? out.message
+                                              : "unsupported test");
+      }
+      free(out.stdout_text);
+    }
+  }
+  lang_program_free(prog);
+  free(src);
+  return rc;
+}
+
+static int run_test_files_direct(char **paths, size_t npaths, int native,
+                                 int json, const char *filter) {
+  TestCliResults results;
+  memset(&results, 0, sizeof(results));
+  int rc = 0;
+  for (size_t i = 0; i < npaths; i++) {
+    int frc = run_test_file_direct(paths[i], native, json, filter, &results);
+    if (frc != 0) {
+      rc = frc;
+      break;
+    }
+  }
+  if (rc != 0) {
+    test_results_free(&results);
+    return rc;
+  }
+  size_t passed = 0;
+  size_t failed = 0;
+  size_t skipped = 0;
+  int any_trap = 0;
+  for (size_t i = 0; i < results.n; i++) {
+    const TestCliResult *r = &results.items[i];
+    if (r->status[0] == 'p') {
+      passed++;
+    } else if (r->status[0] == 's') {
+      skipped++;
+    } else {
+      failed++;
+      if (r->status[0] == 't') {
+        any_trap = 1;
+      }
+    }
+  }
+  if (json) {
+    printf("{\"schema_version\":1,\"command\":\"test\",\"mode\":\"%s\","
+           "\"passed\":%zu,\"failed\":%zu,\"skipped\":%zu,\"results\":[",
+           native ? "native" : "vm", passed, failed, skipped);
+    for (size_t i = 0; i < results.n; i++) {
+      const TestCliResult *r = &results.items[i];
+      if (i > 0) {
+        fputc(',', stdout);
+      }
+      fputs("{\"file\":", stdout);
+      test_json_string(stdout, r->file);
+      fputs(",\"name\":", stdout);
+      test_json_string(stdout, r->name);
+      fputs(",\"status\":", stdout);
+      test_json_string(stdout, r->status);
+      fprintf(stdout, ",\"exit\":%d", r->exit_code);
+      fputs(",\"message\":", stdout);
+      test_json_string(stdout, r->message);
+      fputs(",\"trap\":", stdout);
+      test_json_string(stdout, r->trap_code);
+      fputs(",\"stdout\":", stdout);
+      test_json_string(stdout, r->stdout_text != NULL ? r->stdout_text : "");
+      fputc('}', stdout);
+    }
+    fputs("]}\n", stdout);
+  } else {
+    for (size_t i = 0; i < results.n; i++) {
+      const TestCliResult *r = &results.items[i];
+      if (r->status[0] == 'p') {
+        printf("ok %s::%s\n", r->file, r->name);
+      } else if (r->status[0] == 's') {
+        printf("skip %s::%s\n", r->file, r->name);
+      } else if (r->status[0] == 't') {
+        printf("TRAP %s::%s: %s %s\n", r->file, r->name, r->trap_code,
+               r->message);
+      } else {
+        printf("FAIL %s::%s: %s\n", r->file, r->name, r->message);
+      }
+    }
+    printf("test: %zu passed, %zu failed, %zu skipped\n", passed, failed,
+           skipped);
+  }
+  int out_rc = any_trap ? 101 : (failed > 0 ? 1 : 0);
+  test_results_free(&results);
+  if (flush_stdout_main("test output") != 0) {
+    return 2;
+  }
+  return out_rc;
+}
+
 static int cmd_test(int argc, char **argv) {
-  /* Delegate to the scaffold conformance runner (Python stdlib). */
   int json = 0;
+  int native = 0;
+  int force_direct = 0;
+  const char *filter = NULL;
   char *paths[64];
   size_t npaths = 0;
   for (int i = 0; i < argc; i++) {
-    if (is_flag(argv[i], "--json")) {
+    const char *a = argv[i];
+    if (is_flag(a, "--json")) {
       json = 1;
-    } else if (argv[i][0] == '-') {
-      fprintf(stderr, "lang: error: unknown option '%s' for test\n", argv[i]);
+    } else if (is_flag(a, "--native")) {
+      native = 1;
+      force_direct = 1;
+    } else if (is_flag(a, "--vm")) {
+      native = 0;
+      force_direct = 1;
+    } else if (strcmp(a, "--filter") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: --filter requires a value for test\n");
+        return 2;
+      }
+      filter = argv[++i];
+      force_direct = 1;
+    } else if (strncmp(a, "--filter=", 9) == 0) {
+      filter = a + 9;
+      if (filter[0] == '\0') {
+        fprintf(stderr, "lang: error: --filter requires a non-empty value\n");
+        return 2;
+      }
+      force_direct = 1;
+    } else if (a[0] == '-') {
+      fprintf(stderr, "lang: error: unknown option '%s' for test\n", a);
       return 2;
     } else if (npaths < 64) {
       paths[npaths++] = argv[i];
@@ -1219,7 +1629,30 @@ static int cmd_test(int argc, char **argv) {
       return 2;
     }
   }
-  /* Locate scripts/run_conformance.py relative to cwd; scaffold-only. */
+  int has_file = 0;
+  int has_dir = 0;
+  for (size_t i = 0; i < npaths; i++) {
+    struct stat st;
+    if (stat(paths[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+      has_dir = 1;
+    } else {
+      has_file = 1;
+    }
+  }
+  if (force_direct || has_file) {
+    if (has_dir) {
+      fprintf(stderr,
+              "lang: error: in-language test execution accepts .lore files, "
+              "not directories\n");
+      return 2;
+    }
+    if (npaths == 0) {
+      fprintf(stderr, "lang: error: missing .lore file for 'test'\n");
+      return 2;
+    }
+    return run_test_files_direct(paths, npaths, native, json, filter);
+  }
+  /* Delegate to the scaffold conformance runner (Python stdlib). */
   char *args[80];
   size_t n = 0;
   args[n++] = (char *)"python3";

@@ -2836,13 +2836,26 @@ static LangItem *parse_const_item(Parser *p, int is_pub, LangToken start_tok,
 
 static LangItem *parse_test_item(Parser *p, int is_pub, LangToken start_tok) {
   advance(p); /* test */
-  const LangToken *name_tok = expect_tok(p, LANG_TOK_STRING, "test name");
-  if (name_tok == NULL) {
-    return NULL;
-  }
-  const char *test_name = copy_token_text(p, name_tok);
-  if (test_name == NULL) {
-    return NULL;
+  const char *test_name = NULL;
+  LangSpan name_span = tok_span(&start_tok);
+  if (check(p, LANG_TOK_STRING)) {
+    const LangToken *name_tok = advance(p);
+    name_span = tok_span(name_tok);
+    size_t name_len = 0;
+    test_name = decode_string_token(p, name_tok, &name_len);
+    if (test_name == NULL) {
+      return NULL;
+    }
+  } else {
+    /* Optional name: synthesize a deterministic source-position name. */
+    char auto_name[48];
+    (void)snprintf(auto_name, sizeof(auto_name), "test_%u", start_tok.line);
+    test_name = lang_arena_strndup(p->arena, auto_name,
+                                   strlen(auto_name));
+    if (test_name == NULL) {
+      parse_oom(p);
+      return NULL;
+    }
   }
   LangParam *params = NULL;
   size_t n_params = 0;
@@ -2854,6 +2867,10 @@ static LangItem *parse_test_item(Parser *p, int is_pub, LangToken start_tok) {
     if (expect_tok(p, LANG_TOK_RPAREN, "')'") == NULL) {
       return NULL;
     }
+  }
+  LangType *return_type = parse_return_type(p);
+  if (p->failed) {
+    return NULL;
   }
   LangNamePath *needs = NULL;
   size_t n_needs = 0;
@@ -2887,10 +2904,11 @@ static LangItem *parse_test_item(Parser *p, int is_pub, LangToken start_tok) {
   }
   it->is_pub = is_pub;
   it->name = test_name;
-  it->name_span = tok_span(name_tok);
+  it->name_span = name_span;
   it->as.test_decl.test_name = test_name;
   it->as.test_decl.params = params;
   it->as.test_decl.n_params = n_params;
+  it->as.test_decl.return_type = return_type;
   if (n_needs > 0) {
     LangNamePath *stored =
         (LangNamePath *)p_copy_array(p, needs, n_needs, sizeof(*needs));
@@ -3169,6 +3187,36 @@ static LangItem *parse_item(Parser *p) {
   int is_pub = 0;
   int item_linear = 0;
   int item_copy = 0;
+  int attr_skip = 0;
+  int attr_seen = 0;
+  while (match(p, LANG_TOK_AT)) {
+    const LangToken *attr_tok = peek(p);
+    if (attr_tok->kind != LANG_TOK_IDENT) {
+      parse_error_at(p, attr_tok, "E0002",
+                     "unexpected token %s at top level",
+                     lang_token_kind_name(attr_tok->kind));
+      return NULL;
+    }
+    advance(p);
+    const char *attr_name = copy_token_text(p, attr_tok);
+    if (attr_name == NULL) {
+      return NULL;
+    }
+    attr_seen = 1;
+    if (strcmp(attr_name, "skip") == 0 ||
+        strcmp(attr_name, "ignore") == 0) {
+      attr_skip = 1;
+    } else {
+      parse_error_at(p, attr_tok, "E0001", "unknown attribute '@%s'",
+                     attr_name);
+      return NULL;
+    }
+    if (check(p, LANG_TOK_LPAREN)) {
+      parse_error_at(p, peek(p), "E0001",
+                     "attribute '@%s' does not take arguments", attr_name);
+      return NULL;
+    }
+  }
   for (;;) {
     if (match(p, LANG_TOK_KW_PUB)) {
       is_pub = 1;
@@ -3185,6 +3233,11 @@ static LangItem *parse_item(Parser *p) {
     break;
   }
   const LangToken *tok = peek(p);
+  if (attr_seen && tok->kind != LANG_TOK_KW_TEST) {
+    parse_error_at(p, tok, "E0001",
+                   "attributes are only supported on test declarations");
+    return NULL;
+  }
   if ((item_linear || item_copy) && tok->kind != LANG_TOK_KW_STRUCT &&
       tok->kind != LANG_TOK_KW_ENUM && tok->kind != LANG_TOK_KW_TYPE) {
     parse_error_at(p, tok, "E0001",
@@ -3235,7 +3288,11 @@ static LangItem *parse_item(Parser *p) {
     }
     case LANG_TOK_KW_TEST: {
       LangToken start = *start_tok;
-      return parse_test_item(p, is_pub, start);
+      LangItem *it = parse_test_item(p, is_pub, start);
+      if (it != NULL) {
+        it->attr_skip = attr_skip;
+      }
+      return it;
     }
     case LANG_TOK_KW_TRAIT: {
       LangToken start = *start_tok;

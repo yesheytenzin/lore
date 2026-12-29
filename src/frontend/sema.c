@@ -2678,6 +2678,27 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
             }
           }
         }
+      } else if (it->kind == LANG_ITEM_TEST) {
+        const char *tname = it->as.test_decl.test_name;
+        for (size_t j = 0; j < i && !s.failed; j++) {
+          LangItem *prev = module->items[j];
+          if (prev == NULL || prev->kind != LANG_ITEM_TEST) {
+            continue;
+          }
+          const char *pname = prev->as.test_decl.test_name;
+          if (tname == NULL || pname == NULL || strcmp(tname, pname) != 0) {
+            continue;
+          }
+          int same_module =
+              (prev->src_path == NULL && it->src_path == NULL) ||
+              (prev->src_path != NULL && it->src_path != NULL &&
+               strcmp(prev->src_path, it->src_path) == 0);
+          if (same_module) {
+            sema_error(&s, it->name_span, "E0100",
+                       "duplicate test name '%s'", tname);
+            break;
+          }
+        }
       }
     }
   }
@@ -2832,8 +2853,27 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
       }
       case LANG_ITEM_TEST: {
         if (it->as.test_decl.body != NULL) {
+          LangType *test_ret = it->as.test_decl.return_type;
+          if (test_ret != NULL) {
+            test_ret = sema_resolve_type(&s, test_ret);
+            if (test_ret == NULL) {
+              break;
+            }
+            it->as.test_decl.return_type = test_ret;
+            if (test_ret->kind != LANG_TYPE_VOID &&
+                test_ret->kind != LANG_TYPE_BOOL) {
+              char tb[128];
+              lang_type_format(test_ret, tb, sizeof(tb));
+              sema_error(&s, it->span, "E0200",
+                         "test return type must be void or bool, found %s",
+                         tb);
+              break;
+            }
+          }
           s.cur_fn = it;
-          s.cur_return = sema_prim(&s, LANG_TYPE_VOID);
+          s.cur_return = test_ret != NULL
+                             ? test_ret
+                             : sema_prim(&s, LANG_TYPE_VOID);
           s.cur_needs = it->as.test_decl.needs;
           s.n_cur_needs = it->as.test_decl.n_needs;
           s.cur_provides = it->as.test_decl.provides;

@@ -741,6 +741,116 @@ static void test_try_coalesce_drop_lower(void) {
   lang_ir_issues_free(&issues);
 }
 
+static int parse_check_lower_test(const char *src, size_t item_index,
+                                  LangIrModule **out_ir,
+                                  LangIrIssueList *issues) {
+  const char *path = "<test>";
+  size_t len = strlen(src);
+  LangDiag diag;
+  lang_diag_init(&diag);
+  LangModule *mod = NULL;
+  if (lang_parse_source(path, src, len, &mod, &diag) != 0) {
+    fprintf(stderr, "parse failed: %s [%s]\n", diag.message, diag.code);
+    return 1;
+  }
+  if (lang_ir_inject_builtins(mod) != 0) {
+    fprintf(stderr, "inject builtins failed\n");
+    lang_module_free(mod);
+    return 1;
+  }
+  if (lang_check_module(mod, &diag) != 0) {
+    fprintf(stderr, "check failed: %s [%s]\n", diag.message, diag.code);
+    lang_module_free(mod);
+    return 1;
+  }
+  int rc = lang_ir_lower_test_module(mod, src, len, item_index, out_ir,
+                                     issues);
+  lang_module_free(mod);
+  return rc;
+}
+
+static void test_lower_test_module(void) {
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  const char *void_src = "test \"void\" { assert(1 + 1 == 2); }\n";
+  int rc = parse_check_lower_test(void_src, 0, &irm, &issues);
+  check(rc == 0 && irm != NULL, "void test lowers to IR");
+  if (irm != NULL) {
+    check(irm->n_funcs >= 2, "test module has wrapper and synthetic main");
+    int has_test = 0;
+    int has_main = 0;
+    int main_calls = 0;
+    for (size_t f = 0; f < irm->n_funcs; f++) {
+      if (strcmp(irm->funcs[f].name, "__lang_test") == 0) {
+        has_test = 1;
+      }
+      if (strcmp(irm->funcs[f].name, "main") == 0) {
+        has_main = 1;
+        for (size_t i = 0; i < irm->funcs[f].n_instrs; i++) {
+          if (irm->funcs[f].instrs[i].op == LIR_CALL) {
+            main_calls++;
+          }
+        }
+      }
+    }
+    check(has_test, "test wrapper function is emitted");
+    check(has_main, "synthetic main function is emitted");
+    check(main_calls == 1, "synthetic main calls the test wrapper");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(irm, &issues) == 0,
+          "lowered test IR verifies");
+    check(issues.count == 0, "lowered test IR has no verifier issues");
+    lang_ir_issues_free(&issues);
+    size_t asm_len = 0;
+    char *asm_text = emit_asm_to_string(irm, &asm_len);
+    check(asm_text != NULL && asm_len > 0,
+          "direct backend emits asm for test module");
+    free(asm_text);
+    lang_ir_module_free(irm);
+  }
+  lang_ir_issues_free(&issues);
+
+  lang_ir_issues_init(&issues);
+  irm = NULL;
+  const char *bool_src = "test \"bool\" () -> bool { return 3 > 2; }\n";
+  rc = parse_check_lower_test(bool_src, 0, &irm, &issues);
+  check(rc == 0 && irm != NULL, "bool test lowers to IR");
+  if (irm != NULL) {
+    int has_jz = 0;
+    for (size_t f = 0; f < irm->n_funcs; f++) {
+      if (strcmp(irm->funcs[f].name, "main") != 0) {
+        continue;
+      }
+      check(irm->funcs[f].ret_type != LIR_T_VOID,
+            "synthetic main returns i32");
+      for (size_t i = 0; i < irm->funcs[f].n_instrs; i++) {
+        if (irm->funcs[f].instrs[i].op == LIR_JZ) {
+          has_jz = 1;
+        }
+      }
+    }
+    check(has_jz, "bool test main branches on false result");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(irm, &issues) == 0,
+          "bool test IR verifies");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+  lang_ir_issues_free(&issues);
+
+  lang_ir_issues_init(&issues);
+  irm = NULL;
+  const char *param_src = "test \"param\" (x: i32) { assert(x == 0); }\n";
+  rc = parse_check_lower_test(param_src, 0, &irm, &issues);
+  check(rc != 0 && irm == NULL,
+        "parameterized native test lowering is rejected");
+  check(issues.count > 0 && strcmp(issues.items[0].code, "E0201") == 0,
+        "parameterized native test reports E0201");
+  lang_ir_module_free(irm);
+  lang_ir_issues_free(&issues);
+}
+
 int main(void) {
   test_lower_and_verify();
   test_verifier_rejects_corruption();
@@ -752,6 +862,7 @@ int main(void) {
   test_payload_string_patterns_lower();
   test_optimizer_passes();
   test_optimizer_copy_propagation_stats();
+  test_lower_test_module();
   printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

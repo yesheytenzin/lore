@@ -5087,6 +5087,54 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
   return 1;
 }
 
+static const LangParam *ir_item_params(const LangItem *it, size_t *n) {
+  if (it != NULL && it->kind == LANG_ITEM_TEST) {
+    if (n != NULL) {
+      *n = it->as.test_decl.n_params;
+    }
+    return it->as.test_decl.params;
+  }
+  if (it != NULL && it->kind == LANG_ITEM_FN) {
+    if (n != NULL) {
+      *n = it->as.fn.n_params;
+    }
+    return it->as.fn.params;
+  }
+  if (it != NULL && it->kind == LANG_ITEM_EXTERN) {
+    if (n != NULL) {
+      *n = it->as.extern_decl.n_params;
+    }
+    return it->as.extern_decl.params;
+  }
+  if (n != NULL) {
+    *n = 0;
+  }
+  return NULL;
+}
+
+static const LangBlock *ir_item_body(const LangItem *it) {
+  if (it == NULL) {
+    return NULL;
+  }
+  if (it->kind == LANG_ITEM_TEST) {
+    return it->as.test_decl.body;
+  }
+  return it->kind == LANG_ITEM_FN ? it->as.fn.body : NULL;
+}
+
+static const LangType *ir_item_return_type(const LangItem *it) {
+  if (it == NULL) {
+    return NULL;
+  }
+  if (it->kind == LANG_ITEM_TEST) {
+    return it->as.test_decl.return_type;
+  }
+  if (it->kind == LANG_ITEM_FN) {
+    return it->as.fn.return_type;
+  }
+  return it->kind == LANG_ITEM_EXTERN ? it->as.extern_decl.return_type : NULL;
+}
+
 static int fn_add_header(Lower *L, const LangItem *it, int is_extern,
                          const char *name_override, uint32_t *out_index) {
   LangIrModule *m = L->irm;
@@ -5109,18 +5157,9 @@ static int fn_add_header(Lower *L, const LangItem *it, int is_extern,
     return 1;
   }
   fn->is_extern = is_extern;
-  const LangParam *params = NULL;
   size_t n_params = 0;
-  const LangType *ret = NULL;
-  if (it->kind == LANG_ITEM_FN) {
-    params = it->as.fn.params;
-    n_params = it->as.fn.n_params;
-    ret = it->as.fn.return_type;
-  } else {
-    params = it->as.extern_decl.params;
-    n_params = it->as.extern_decl.n_params;
-    ret = it->as.extern_decl.return_type;
-  }
+  const LangParam *params = ir_item_params(it, &n_params);
+  const LangType *ret = ir_item_return_type(it);
   if (ret == NULL) {
     fn->ret_type = LIR_T_VOID;
   } else {
@@ -5176,7 +5215,9 @@ static int lower_one_function(Lower *L, uint32_t fidx, const LangItem *it) {
   F.fn = fn;
   F.contract_item = it;
   F.result_slot = 0;
-  const LangParam *params = it->as.fn.params;
+  size_t ast_n_params = 0;
+  const LangParam *params = ir_item_params(it, &ast_n_params);
+  (void)ast_n_params;
   for (size_t i = 0; i < fn->n_params; i++) {
     uint32_t slot = 0;
     if (fn_add_local(&F, params[i].name != NULL ? params[i].name : "$p",
@@ -5201,9 +5242,13 @@ static int lower_one_function(Lower *L, uint32_t fidx, const LangItem *it) {
     }
   }
   int rc = fn_emit_contract_entry(&F);
+  const LangBlock *body = ir_item_body(it);
+  if (body == NULL) {
+    rc = 1;
+  }
   if (rc == 0) {
-    int exits = block_always_exits(it->as.fn.body);
-    rc = lower_block(&F, it->as.fn.body);
+    int exits = block_always_exits(body);
+    rc = lower_block(&F, body);
     if (rc == 0 && !F.failed) {
       LangIrOp last = fn->n_instrs > 0 ? fn->instrs[fn->n_instrs - 1u].op
                                        : LIR_NOP;
@@ -5469,6 +5514,8 @@ static void reach_item_exprs(ReachCtx *rc, const LangItem *it) {
         reach_block(rc, mi->as.fn.body);
       }
     }
+  } else if (it->kind == LANG_ITEM_TEST && it->as.test_decl.body != NULL) {
+    reach_block(rc, it->as.test_decl.body);
   } else if (it->kind == LANG_ITEM_CONST ||
              it->kind == LANG_ITEM_GLOBAL) {
     reach_expr(rc, it->as.const_decl.init);
@@ -5477,7 +5524,9 @@ static void reach_item_exprs(ReachCtx *rc, const LangItem *it) {
   }
 }
 
-static unsigned char *compute_reachable_fns(const LangModule *mod) {
+static unsigned char *compute_reachable_fns(const LangModule *mod,
+                                             int test_mode,
+                                             size_t test_seed_index) {
   unsigned char *mark =
       (unsigned char *)calloc(mod->n_items == 0 ? 1u : mod->n_items, 1u);
   size_t *queue =
@@ -5495,13 +5544,17 @@ static unsigned char *compute_reachable_fns(const LangModule *mod) {
   rc.qcap = mod->n_items == 0 ? 1u : mod->n_items;
   for (size_t i = 0; i < mod->n_items; i++) {
     const LangItem *it = mod->items[i];
-    if (it != NULL && it->kind == LANG_ITEM_FN && it->name != NULL &&
-        strcmp(it->name, "main") == 0 && it->as.fn.body != NULL) {
+    if (!test_mode && it != NULL && it->kind == LANG_ITEM_FN &&
+        it->name != NULL && strcmp(it->name, "main") == 0 &&
+        it->as.fn.body != NULL) {
       reach_enqueue(&rc, i);
     }
     if (it != NULL && it->kind == LANG_ITEM_DROP) {
       reach_enqueue(&rc, i);
     }
+  }
+  if (test_mode && test_seed_index < mod->n_items) {
+    reach_enqueue(&rc, test_seed_index);
   }
   while (rc.qhead < rc.qtail) {
     size_t idx = rc.queue[rc.qhead++];
@@ -5511,8 +5564,141 @@ static unsigned char *compute_reachable_fns(const LangModule *mod) {
   return mark;
 }
 
-int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
-                         LangIrModule **out, LangIrIssueList *issues) {
+static int add_plain_function_header(Lower *L, const char *name,
+                                     uint32_t ret_type, uint32_t *out_index) {
+  LangIrModule *m = L->irm;
+  if (m->n_funcs == m->cap_funcs) {
+    size_t nc = m->cap_funcs == 0 ? 16u : m->cap_funcs * 2u;
+    LangIrFunction *grown = (LangIrFunction *)realloc(
+        m->funcs, nc * sizeof(LangIrFunction));
+    if (grown == NULL) {
+      mod_issue(L, "E0000", "out of memory adding function");
+      return 1;
+    }
+    m->funcs = grown;
+    m->cap_funcs = nc;
+  }
+  LangIrFunction *fn = &m->funcs[m->n_funcs];
+  memset(fn, 0, sizeof(*fn));
+  fn->name = ir_strdup(name);
+  if (fn->name == NULL) {
+    mod_issue(L, "E0000", "out of memory adding function");
+    return 1;
+  }
+  fn->is_extern = 0;
+  fn->ret_type = ret_type;
+  *out_index = (uint32_t)m->n_funcs;
+  m->n_funcs++;
+  return 0;
+}
+
+/* Lower a generated `fn main() -> i32` that calls the selected test wrapper
+ * with deterministic default arguments and returns 1 when a bool-returning
+ * test yields false. */
+static int lower_test_main(Lower *L, uint32_t main_fidx, uint32_t test_fidx,
+                           LangSpan span) {
+  LangIrFunction *main_fn = &L->irm->funcs[main_fidx];
+  LangIrFunction *test_fn = &L->irm->funcs[test_fidx];
+  FnLower F;
+  memset(&F, 0, sizeof(F));
+  F.L = L;
+  F.fn = main_fn;
+  for (size_t i = 0; i < test_fn->n_params; i++) {
+    if (emit_zero_value(&F, test_fn->param_types[i], span) != 0) {
+      free(F.entries);
+      free(F.defers);
+      free(F.drops);
+      return 1;
+    }
+  }
+  uint32_t ret_type = test_fn->ret_type;
+  if (ret_type != LIR_T_VOID && ret_type != LIR_T_BOOL) {
+    free(F.entries);
+    free(F.defers);
+    free(F.drops);
+    return 1;
+  }
+  size_t ci = fn_emit(&F, LIR_CALL, ret_type, span);
+  if (ci == SIZE_MAX) {
+    free(F.entries);
+    free(F.defers);
+    free(F.drops);
+    return 1;
+  }
+  main_fn->instrs[ci].a = test_fidx;
+  main_fn->instrs[ci].b = (uint32_t)test_fn->n_params;
+  if (ret_type == LIR_T_BOOL) {
+    uint32_t fail_label = fn_new_label(&F);
+    size_t jz = fn_emit(&F, LIR_JZ, LIR_T_BOOL, span);
+    if (jz == SIZE_MAX) {
+      free(F.entries);
+      free(F.defers);
+      free(F.drops);
+      return 1;
+    }
+    main_fn->instrs[jz].a = fail_label;
+    size_t z = fn_emit(&F, LIR_PUSH_I32, LIR_T_I32, span);
+    if (z == SIZE_MAX) {
+      free(F.entries);
+      free(F.defers);
+      free(F.drops);
+      return 1;
+    }
+    main_fn->instrs[z].i64 = 0;
+    if (fn_emit(&F, LIR_RET, LIR_T_I32, span) == SIZE_MAX) {
+      free(F.entries);
+      free(F.defers);
+      free(F.drops);
+      return 1;
+    }
+    size_t lab = fn_emit(&F, LIR_LABEL, LANG_IR_NO_INDEX, span);
+    if (lab == SIZE_MAX) {
+      free(F.entries);
+      free(F.defers);
+      free(F.drops);
+      return 1;
+    }
+    main_fn->instrs[lab].a = fail_label;
+    size_t o = fn_emit(&F, LIR_PUSH_I32, LIR_T_I32, span);
+    if (o == SIZE_MAX) {
+      free(F.entries);
+      free(F.defers);
+      free(F.drops);
+      return 1;
+    }
+    main_fn->instrs[o].i64 = 1;
+    if (fn_emit(&F, LIR_RET, LIR_T_I32, span) == SIZE_MAX) {
+      free(F.entries);
+      free(F.defers);
+      free(F.drops);
+      return 1;
+    }
+  } else {
+    size_t z = fn_emit(&F, LIR_PUSH_I32, LIR_T_I32, span);
+    if (z == SIZE_MAX) {
+      free(F.entries);
+      free(F.defers);
+      free(F.drops);
+      return 1;
+    }
+    main_fn->instrs[z].i64 = 0;
+    if (fn_emit(&F, LIR_RET, LIR_T_I32, span) == SIZE_MAX) {
+      free(F.entries);
+      free(F.defers);
+      free(F.drops);
+      return 1;
+    }
+  }
+  free(F.entries);
+  free(F.defers);
+  free(F.drops);
+  return F.failed ? 1 : 0;
+}
+
+static int lower_module_impl(const LangModule *mod, const char *src,
+                             size_t src_len, int test_mode,
+                             size_t test_seed_index, LangIrModule **out,
+                             LangIrIssueList *issues) {
   if (out != NULL) {
     *out = NULL;
   }
@@ -5525,6 +5711,16 @@ int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
     (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
                             "no module to lower");
     return 1;
+  }
+  if (test_mode) {
+    if (test_seed_index >= mod->n_items ||
+        mod->items[test_seed_index] == NULL ||
+        mod->items[test_seed_index]->kind != LANG_ITEM_TEST ||
+        mod->items[test_seed_index]->as.test_decl.body == NULL) {
+      (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                              "invalid test item index");
+      return 1;
+    }
   }
   LangIrModule *m = (LangIrModule *)calloc(1, sizeof(LangIrModule));
   if (m == NULL) {
@@ -5567,7 +5763,10 @@ int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
     item_func[i] = LANG_IR_NO_INDEX;
   }
   int failed = 0;
-  unsigned char *reach = compute_reachable_fns(mod);
+  uint32_t gen_main_fidx = LANG_IR_NO_INDEX;
+  uint32_t test_fidx = LANG_IR_NO_INDEX;
+  unsigned char *reach = compute_reachable_fns(mod, test_mode,
+                                               test_seed_index);
   if (reach == NULL) {
     lang_ir_module_free(m);
     free(item_func);
@@ -5585,12 +5784,29 @@ int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
       if (it->n_generics > 0 || !reach[i]) {
         continue;
       }
+      if (test_mode && it->name != NULL && strcmp(it->name, "main") == 0) {
+        continue;
+      }
       uint32_t fidx = 0;
       if (fn_add_header(&L, it, 0, NULL, &fidx) != 0) {
         failed = 1;
         break;
       }
       item_func[i] = fidx;
+    } else if (test_mode && it->kind == LANG_ITEM_TEST &&
+               i == test_seed_index) {
+      if (it->as.test_decl.n_params > 0) {
+        mod_issue(&L, "E0201",
+                  "parameterized tests are not supported by native test "
+                  "execution");
+        failed = 1;
+        break;
+      }
+      if (fn_add_header(&L, it, 0, "__lang_test", &test_fidx) != 0) {
+        failed = 1;
+        break;
+      }
+      item_func[i] = test_fidx;
     } else if (it->kind == LANG_ITEM_EXTERN) {
       if (it->name != NULL &&
           (lang_ir_builtin_lookup(it->name) >= 0 ||
@@ -5667,8 +5883,9 @@ int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
       m->n_globals++;
     }
   }
-  /* Require main (if we got this far). */
-  if (!failed) {
+  /* Require main (if we got this far). In test mode a synthetic main is
+   * generated below. */
+  if (!failed && !test_mode) {
     uint32_t main_idx = 0;
     int has_main = 0;
     for (size_t i = 0; i < m->n_funcs; i++) {
@@ -5693,6 +5910,12 @@ int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
                   "'main' must return void or an integer type");
         failed = 1;
       }
+    }
+  }
+  if (!failed && test_mode) {
+    if (add_plain_function_header(&L, "main", LIR_T_I32,
+                                  &gen_main_fidx) != 0) {
+      failed = 1;
     }
   }
   /* Add init function if needed. */
@@ -5731,7 +5954,8 @@ int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
       continue;
     }
     const LangItem *it = mod->items[i];
-    if (it->kind != LANG_ITEM_FN ||
+    if (!(it->kind == LANG_ITEM_FN ||
+          (test_mode && it->kind == LANG_ITEM_TEST)) ||
         (m->has_init && item_func[i] == m->init_func)) {
       continue;
     }
@@ -5770,6 +5994,14 @@ int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
       failed = 1;
     }
   }
+  if (!failed && test_mode) {
+    if (gen_main_fidx == LANG_IR_NO_INDEX ||
+        test_fidx == LANG_IR_NO_INDEX ||
+        lower_test_main(&L, gen_main_fidx, test_fidx,
+                        mod->items[test_seed_index]->span) != 0) {
+      failed = 1;
+    }
+  }
   free(reach);
   free(item_func);
   if (failed) {
@@ -5778,4 +6010,16 @@ int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
   }
   *out = m;
   return 0;
+}
+
+int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
+                         LangIrModule **out, LangIrIssueList *issues) {
+  return lower_module_impl(mod, src, src_len, 0, 0, out, issues);
+}
+
+int lang_ir_lower_test_module(const LangModule *mod, const char *src,
+                              size_t src_len, size_t test_item_index,
+                              LangIrModule **out, LangIrIssueList *issues) {
+  return lower_module_impl(mod, src, src_len, 1, test_item_index, out,
+                           issues);
 }

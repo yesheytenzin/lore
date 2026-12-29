@@ -1,6 +1,8 @@
 #ifndef LANG_BUILD_BUILD_H
 #define LANG_BUILD_BUILD_H
 
+#include <stddef.h>
+
 /* Public build/emit/run API. All functions return 0 on success, 1 on a
  * compile/verify/build failure, and 2 on usage or I/O errors. */
 int lang_build_file(const char *path, const char *out_path, int opt_level,
@@ -81,5 +83,17 @@ int lang_build_direct_file_ex(const char *path, const char *out_path,
  * so `lang build --emit=ir` shows optimized IR deterministically. */
 int lang_emit_ir_file(const char *path, int json);
 int lang_run_native_file(const char *path, int json);
+
+/* Compile and run one in-language `test` declaration from an already
+ * loaded/checked module natively with the direct x86-64 backend.  Diagnostics
+ * are printed to stderr.  Returns 0 when the test binary ran (*out_exit_code
+ * receives its exit status: 0 pass, 1 fail, 101 trap), 1 on a lowering /
+ * verification / codegen failure, and 2 on an I/O or usage error. */
+struct LangModule;
+int lang_run_native_test_item(const struct LangModule *mod, const char *path,
+                              const char *src, size_t src_len,
+                              size_t item_index, int json,
+                              int *out_exit_code, char *out_trap_code,
+                              size_t out_trap_cap);
 
 #endif /* LANG_BUILD_BUILD_H */

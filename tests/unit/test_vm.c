@@ -11,6 +11,7 @@
  *   /tmp/vm_test
  */
 #include "vm/vm.h"
+#include "frontend/frontend.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,6 +133,99 @@ static void run_trap(const char *label, const char *src, const char *code,
 
 static void test_parse_error(const char *label, const char *src) {
   run_case_ex(label, src, 1, 1, "", "error:");
+}
+
+static size_t find_test_item(const LangModule *mod, const char *name) {
+  for (size_t i = 0; i < mod->n_items; i++) {
+    const LangItem *it = mod->items[i];
+    if (it != NULL && it->kind == LANG_ITEM_TEST && it->name != NULL &&
+        strcmp(it->name, name) == 0) {
+      return i;
+    }
+  }
+  return SIZE_MAX;
+}
+
+static void test_test_items(void) {
+  const char *src =
+      "test \"pass\" { assert(1 + 1 == 2); }\n"
+      "test \"bool_true\" () -> bool { return true; }\n"
+      "test \"bool_false\" () -> bool { return false; }\n"
+      "test \"defaults\" (x: i32, b: bool) -> bool {\n"
+      "  return x == 0 && !b;\n"
+      "}\n"
+      "test \"prints\" { print_str(\"hi\"); print_nl(); }\n"
+      "test \"trap\" { i32[2] a = [1, 2]; print_i32(a[5]); }\n"
+      "test \"assert_fail\" { assert(false); }\n";
+  LangDiag diag;
+  lang_diag_init(&diag);
+  LangModule *mod = NULL;
+  int pr = lang_parse_source("test.lore", src, strlen(src), &mod, &diag);
+  CHECK(pr == 0 && mod != NULL);
+  if (mod == NULL) {
+    return;
+  }
+  struct {
+    const char *name;
+    int want_status;
+    int want_bool_flag;
+    int want_bool_value;
+    const char *want_msg;
+    const char *want_out;
+    const char *want_trap;
+  } cases[] = {
+      {"pass", 0, 0, 0, NULL, "", ""},
+      {"bool_true", 0, 1, 1, NULL, "", ""},
+      {"bool_false", 1, 1, 0, "test returned false", "", ""},
+      {"defaults", 0, 1, 1, NULL, "", ""},
+      {"prints", 0, 0, 0, NULL, "hi\n", ""},
+      {"trap", 101, 0, 0, NULL, "", "R0001"},
+      {"assert_fail", 1, 0, 0, "assertion failed", "", ""},
+  };
+  for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+    size_t idx = find_test_item(mod, cases[c].name);
+    CHECK(idx != SIZE_MAX);
+    if (idx == SIZE_MAX) {
+      continue;
+    }
+    LangVmTestOutcome out;
+    int status = lang_vm_run_test_item(mod, "test.lore", src, strlen(src), idx,
+                                       &out);
+    CHECK(status == cases[c].want_status);
+    CHECK(out.status == cases[c].want_status);
+    CHECK(out.returned_bool == cases[c].want_bool_flag);
+    if (cases[c].want_bool_flag) {
+      CHECK(out.bool_value == cases[c].want_bool_value);
+    }
+    if (cases[c].want_msg != NULL) {
+      CHECK(contains(out.message, cases[c].want_msg));
+    }
+    if (cases[c].want_out != NULL) {
+      CHECK(out.stdout_text != NULL &&
+            strcmp(out.stdout_text, cases[c].want_out) == 0);
+    }
+    if (cases[c].want_trap[0] != '\0') {
+      CHECK(strcmp(out.trap_code, cases[c].want_trap) == 0);
+    }
+    free(out.stdout_text);
+  }
+  lang_module_free(mod);
+
+  /* Unnamed tests get a deterministic synthesized name. */
+  const char *unnamed = "test { assert(true); }\n";
+  lang_diag_init(&diag);
+  mod = NULL;
+  pr = lang_parse_source("test.lore", unnamed, strlen(unnamed), &mod, &diag);
+  CHECK(pr == 0 && mod != NULL);
+  if (mod != NULL) {
+    LangVmTestOutcome out;
+    int status = lang_vm_run_test_item(mod, "test.lore", unnamed,
+                                       strlen(unnamed), 0, &out);
+    CHECK(status == 0);
+    CHECK(out.status == 0);
+    free(out.stdout_text);
+    lang_module_free(mod);
+  }
 }
 
 int main(void) {
@@ -871,6 +965,8 @@ int main(void) {
     CHECK(exit_code == 7);
     free(err);
   }
+
+  test_test_items();
 
   if (g_failures != 0) {
     fprintf(stderr, "%d failure(s) in %d checks\n", g_failures, g_checks);

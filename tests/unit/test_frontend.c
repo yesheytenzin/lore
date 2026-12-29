@@ -885,6 +885,18 @@ static void test_linear_copy_markers(void) {
   expect_error("copy struct S { x: }", "E0001");
 }
 
+static void test_test_declarations(void) {
+  CHECK(expect_ok("test \"basic\" { assert(1 + 1 == 2); }\n"));
+  CHECK(expect_ok("test \"returns\" () -> bool { return true; }\n"));
+  CHECK(expect_ok("test { assert(true); }\n"));
+  CHECK(expect_ok("@skip test \"skipped\" { assert(false); }\n"
+                  "@ignore test \"ignored\" () -> bool { return false; }\n"));
+  expect_error("test \"dup\" {}\ntest \"dup\" {}\n", "E0100");
+  expect_error("test \"badret\" () -> i32 { return 1; }\n", "E0200");
+  expect_error("@skip fn f() {}\n", "E0001");
+  expect_error("@bogus test \"x\" {}\n", "E0001");
+}
+
 static void test_linear_copy_sema(void) {
   CHECK(expect_ok(
       "linear struct Fd { h: linear i32 }\n"
@@ -1487,6 +1499,7 @@ int main(int argc, char **argv) {
   test_pattern_ast_and_sema();
   test_linear_copy_markers();
   test_linear_copy_sema();
+  test_test_declarations();
   test_fixture_check();
   test_sema_valid();
   test_sema_errors();

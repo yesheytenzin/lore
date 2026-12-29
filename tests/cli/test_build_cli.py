@@ -20,6 +20,7 @@ Standard library only. Run from the repository root after `make -s all`:
 """
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -606,6 +607,86 @@ def test_module_import_cli() -> None:
               f"missing self import did not report E0341: {mcheck.stdout}")
 
 
+TEST_DECLS = """\
+test "passes" {
+    assert(1 + 1 == 2);
+}
+test "bool passes" () -> bool {
+    return 3 > 2;
+}
+@skip test "skipped" {
+    assert(false);
+}
+"""
+
+TEST_DECLS_FAIL = """\
+test "bool fails" () -> bool { return false; }
+@ignore test "ignored" { assert(false); }
+"""
+
+TEST_DECLS_TRAP = """\
+test "bounds" {
+    i32[2] a = [1, 2];
+    print_i32(a[5]);
+}
+"""
+
+
+def test_in_language_test_cli() -> None:
+    with tempfile.TemporaryDirectory(prefix="lang-cli-test-decl-") as td:
+        tmp = Path(td)
+        ok_src = write(tmp / "tests.lore", TEST_DECLS)
+
+        for mode in ([], ["--native"]):
+            res = run([LANG, "test", *mode, ok_src], tmp)
+            check(res.returncode == 0,
+                  f"test {mode} ok fixture failed rc={res.returncode}: "
+                  f"{res.stdout}{res.stderr}")
+            check("passes" in res.stdout and "skipped" in res.stdout,
+                  f"test {mode} output missing test names: {res.stdout!r}")
+            check("2 passed, 0 failed, 1 skipped" in res.stdout,
+                  f"test {mode} summary mismatch: {res.stdout!r}")
+
+            jres = run([LANG, "test", "--json", *mode, ok_src], tmp)
+            check(jres.returncode == 0,
+                  f"test --json {mode} failed: {jres.stderr}")
+            doc = json.loads(jres.stdout)
+            check(doc.get("schema_version") == 1 and
+                  doc.get("command") == "test",
+                  f"test --json header mismatch: {doc}")
+            check(doc.get("passed") == 2 and doc.get("failed") == 0 and
+                  doc.get("skipped") == 1,
+                  f"test --json counts mismatch: {doc}")
+            statuses = [r["status"] for r in doc.get("results", [])]
+            check(statuses == ["pass", "pass", "skip"],
+                  f"test --json statuses mismatch: {statuses}")
+
+        fres = run([LANG, "test", "--filter", "bool", ok_src], tmp)
+        check(fres.returncode == 0 and
+              "1 passed, 0 failed, 0 skipped" in fres.stdout,
+              f"test --filter mismatch: {fres.stdout}{fres.stderr}")
+
+        fail_src = write(tmp / "fail.lore", TEST_DECLS_FAIL)
+        for mode in ([], ["--native"]):
+            res = run([LANG, "test", *mode, fail_src], tmp)
+            check(res.returncode == 1,
+                  f"test {mode} fail fixture expected rc 1, got "
+                  f"{res.returncode}: {res.stdout}{res.stderr}")
+            check("FAIL" in res.stdout and "bool fails" in res.stdout,
+                  f"test {mode} fail output mismatch: {res.stdout!r}")
+            check("ignored" in res.stdout and "skip" in res.stdout,
+                  f"test {mode} skipped test not reported: {res.stdout!r}")
+
+        trap_src = write(tmp / "trap.lore", TEST_DECLS_TRAP)
+        for mode in ([], ["--native"]):
+            res = run([LANG, "test", *mode, trap_src], tmp)
+            check(res.returncode == 101,
+                  f"test {mode} trap fixture expected rc 101, got "
+                  f"{res.returncode}: {res.stdout}{res.stderr}")
+            check("TRAP" in res.stdout and "bounds" in res.stdout,
+                  f"test {mode} trap output mismatch: {res.stdout!r}")
+
+
 def main() -> int:
     if not LANG.exists():
         fail(f"{LANG} not built; run `make -s all` first")
@@ -619,6 +700,7 @@ def main() -> int:
         test_stdout_failure,
         test_contract_runtime_cli,
         test_module_import_cli,
+        test_in_language_test_cli,
     ]
     for test in tests:
         test()

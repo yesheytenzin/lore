@@ -1270,27 +1270,12 @@ static int read_exec_errno(int read_fd) {
   return code;
 }
 
-int lang_run_native_file(const char *path, int json) {
-  char *tmp_out = NULL;
-  if (make_temp_path(temp_dir(), "lang-run-", &tmp_out) != 0) {
-    int saved = errno != 0 ? errno : EIO;
-    fprintf(stderr, "lang: error: cannot create temp path: %s\n",
-            strerror(saved));
-    return 2;
-  }
-  int brc = lang_build_file(path, tmp_out, 0, json);
-  if (brc != 0) {
-    (void)unlink(tmp_out);
-    free(tmp_out);
-    return brc;
-  }
+static int run_binary_and_wait_opts(char *exe_path, FILE *err_sink) {
   int pipefd[2];
   if (make_cloexec_pipe(pipefd) != 0) {
     int saved = errno != 0 ? errno : EIO;
     fprintf(stderr, "lang: error: cannot create exec-status pipe: %s\n",
             strerror(saved));
-    (void)unlink(tmp_out);
-    free(tmp_out);
     return 2;
   }
   pid_t pid = fork();
@@ -1299,16 +1284,17 @@ int lang_run_native_file(const char *path, int json) {
     fprintf(stderr, "lang: error: fork failed: %s\n", strerror(saved));
     (void)close(pipefd[0]);
     (void)close(pipefd[1]);
-    (void)unlink(tmp_out);
-    free(tmp_out);
     return 2;
   }
   if (pid == 0) {
     (void)close(pipefd[0]);
+    if (err_sink != NULL) {
+      (void)dup2(fileno(err_sink), STDERR_FILENO);
+    }
     char *argv[2];
-    argv[0] = tmp_out;
+    argv[0] = exe_path;
     argv[1] = NULL;
-    execv(tmp_out, argv);
+    execv(exe_path, argv);
     int err = errno != 0 ? errno : EIO;
     const uint8_t *bytes = (const uint8_t *)&err;
     size_t off = 0;
@@ -1330,10 +1316,8 @@ int lang_run_native_file(const char *path, int json) {
   if (exec_errno != 0) {
     int status = 0;
     (void)wait_child_retry(pid, &status);
-    fprintf(stderr, "lang: error: cannot execute '%s': %s\n", tmp_out,
+    fprintf(stderr, "lang: error: cannot execute '%s': %s\n", exe_path,
             strerror(exec_errno));
-    (void)unlink(tmp_out);
-    free(tmp_out);
     return 2;
   }
   int status = 0;
@@ -1348,7 +1332,134 @@ int lang_run_native_file(const char *path, int json) {
   } else {
     rc = 1;
   }
+  return rc;
+}
+
+static int run_binary_and_wait(char *exe_path) {
+  return run_binary_and_wait_opts(exe_path, NULL);
+}
+
+int lang_run_native_file(const char *path, int json) {
+  char *tmp_out = NULL;
+  if (make_temp_path(temp_dir(), "lang-run-", &tmp_out) != 0) {
+    int saved = errno != 0 ? errno : EIO;
+    fprintf(stderr, "lang: error: cannot create temp path: %s\n",
+            strerror(saved));
+    return 2;
+  }
+  int brc = lang_build_file(path, tmp_out, 0, json);
+  if (brc != 0) {
+    (void)unlink(tmp_out);
+    free(tmp_out);
+    return brc;
+  }
+  int rc = run_binary_and_wait(tmp_out);
   (void)unlink(tmp_out);
   free(tmp_out);
   return rc;
+}
+
+int lang_run_native_test_item(const LangModule *mod, const char *path,
+                              const char *src, size_t src_len,
+                              size_t item_index, int json,
+                              int *out_exit_code, char *out_trap_code,
+                              size_t out_trap_cap) {
+  if (out_exit_code != NULL) {
+    *out_exit_code = 1;
+  }
+  if (out_trap_code != NULL && out_trap_cap > 0) {
+    out_trap_code[0] = '\0';
+  }
+  if (mod == NULL || path == NULL || (src == NULL && src_len > 0)) {
+    return 2;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  if (lang_ir_lower_test_module(mod, src, src_len, item_index, &irm,
+                                &issues) != 0) {
+    int drc = print_issues(&issues, path, json);
+    lang_ir_issues_free(&issues);
+    return drc != 0 ? drc : 1;
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_set_source_path(irm, path);
+  lang_ir_issues_init(&issues);
+  if (lang_ir_verify_module(irm, &issues) != 0) {
+    int drc = print_issues(&issues, path, json);
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+    return drc != 0 ? drc : 1;
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int erc = direct_x64_emit_executable(irm, &buf, &len, &issues);
+  int result = 0;
+  if (erc != 0) {
+    int drc = print_issues(&issues, path, json);
+    result = drc != 0 ? drc : 1;
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  if (result != 0) {
+    direct_x64_free(buf);
+    return result;
+  }
+  char *tmp_out = NULL;
+  if (make_temp_path(temp_dir(), "lang-test-", &tmp_out) != 0) {
+    int saved = errno != 0 ? errno : EIO;
+    fprintf(stderr, "lang: error: cannot create temp path: %s\n",
+            strerror(saved));
+    direct_x64_free(buf);
+    return 2;
+  }
+  int wrc = atomic_write_buffer(tmp_out, buf, len, 0755u, "executable");
+  direct_x64_free(buf);
+  if (wrc != 0) {
+    (void)unlink(tmp_out);
+    free(tmp_out);
+    return wrc;
+  }
+  FILE *err_sink = tmpfile();
+  int rc = run_binary_and_wait_opts(tmp_out, err_sink);
+  (void)unlink(tmp_out);
+  free(tmp_out);
+  if (rc == 2) {
+    if (err_sink != NULL) {
+      (void)fclose(err_sink);
+    }
+    return 2;
+  }
+  if (out_exit_code != NULL) {
+    *out_exit_code = rc;
+  }
+  if (err_sink != NULL) {
+    char errbuf[1024];
+    size_t got = 0;
+    if (fseek(err_sink, 0, SEEK_SET) == 0) {
+      got = fread(errbuf, 1, sizeof(errbuf) - 1u, err_sink);
+    }
+    errbuf[got] = '\0';
+    (void)fclose(err_sink);
+    if (got > 0) {
+      (void)fwrite(errbuf, 1, got, stderr);
+      fflush(stderr);
+    }
+    if (out_trap_code != NULL && out_trap_cap > 0 && rc == 101) {
+      const char *p = strstr(errbuf, "[R");
+      if (p != NULL && p[2] != '\0' && p[3] != '\0' && p[4] != '\0' &&
+          p[5] != '\0') {
+        (void)snprintf(out_trap_code, out_trap_cap, "%.5s", p + 1);
+      } else {
+        p = strstr(errbuf, "trap: R");
+        if (p != NULL && p[6] != '\0' && p[7] != '\0' && p[8] != '\0' &&
+            p[9] != '\0') {
+          (void)snprintf(out_trap_code, out_trap_cap, "%.5s", p + 6);
+        }
+      }
+    }
+  }
+  return 0;
 }

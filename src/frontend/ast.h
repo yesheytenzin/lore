@@ -371,6 +371,7 @@ struct LangItem {
   int is_pub;
   int is_linear; /* `linear struct/enum/type` marker */
   int is_copy;   /* `copy struct/enum/type` marker */
+  int attr_skip; /* `@skip`/`@ignore` attribute on a test declaration */
   const char *name;
   LangSpan name_span;
   const char *src_path; /* originating module path after loader merge */
@@ -418,6 +419,7 @@ struct LangItem {
       const char *test_name;
       LangParam *params;
       size_t n_params;
+      LangType *return_type; /* NULL/void or bool */
       LangNamePath *needs;
       size_t n_needs;
       LangNamePath *provides;
