@@ -19,6 +19,7 @@ ELF executables are freestanding (no host libc/CRT).
 import os
 import re
 import resource
+import shutil
 import struct
 import subprocess
 import sys
@@ -28,6 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 HARNESS = ROOT / "tests" / "backend" / "fast_dev_harness.c"
+LANG = ROOT / "build" / "lang"
 
 CFLAGS = [
     "-std=c11",
@@ -44,13 +46,27 @@ PT_LOAD = 1
 PF_X = 1
 PF_W = 2
 PF_R = 4
+ET_REL = 1
 ET_EXEC = 2
 EM_X86_64 = 62
 SHF_WRITE = 1
 SHF_ALLOC = 2
 SHF_EXECINSTR = 4
+SHF_INFO_LINK = 0x40
 SHT_PROGBITS = 1
+SHT_SYMTAB = 2
+SHT_STRTAB = 3
+SHT_RELA = 4
 SHT_NOBITS = 8
+STB_LOCAL = 0
+STB_GLOBAL = 1
+STT_NOTYPE = 0
+STT_OBJECT = 1
+STT_FUNC = 2
+STT_SECTION = 3
+R_X86_64_64 = 1
+R_X86_64_PC32 = 2
+R_X86_64_PLT32 = 4
 
 
 def fail(msg):
@@ -66,7 +82,8 @@ def run(cmd, env=None, timeout=30, preexec_fn=None):
 def harness_sources():
     srcs = [HARNESS, SRC / "backend" / "fast_dev.c",
             SRC / "backend" / "direct_x64.c",
-            SRC / "backend" / "dwarf_line.c"]
+            SRC / "backend" / "dwarf_line.c",
+            SRC / "backend" / "dwarf_info.c"]
     srcs += sorted((SRC / "frontend").glob("*.c"))
     srcs += sorted((SRC / "ir").glob("*.c"))
     return [str(p) for p in srcs]
@@ -146,6 +163,158 @@ def parse_sections(path: Path):
         name = names[n:end].decode("utf-8", "replace")
         out[name] = sec
     return out
+
+
+def parse_object(path: Path):
+    """Parse an ELF64 ET_REL object with named sections, symbols, relocs."""
+    data = path.read_bytes()
+    elf = parse_elf_image(data)
+    if elf["e_shoff"] == 0 or elf["e_shnum"] == 0:
+        fail(f"{path}: missing section table")
+    if elf["e_shentsize"] != 64:
+        fail(f"{path}: unexpected section header size")
+    raw = []
+    for i in range(elf["e_shnum"]):
+        off = elf["e_shoff"] + i * 64
+        (sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size,
+         sh_link, sh_info, sh_addralign,
+         sh_entsize) = struct.unpack_from("<IIQQQQIIQQ", data, off)
+        raw.append(dict(index=i, name=sh_name, type=sh_type,
+                        flags=sh_flags, addr=sh_addr, offset=sh_offset,
+                        size=sh_size, link=sh_link, info=sh_info,
+                        align=sh_addralign, entsize=sh_entsize))
+    if elf["e_shstrndx"] >= len(raw):
+        fail(f"{path}: bad e_shstrndx")
+    shstr = raw[elf["e_shstrndx"]]
+    names = data[shstr["offset"]:shstr["offset"] + shstr["size"]]
+    by_name = {}
+    for sec in raw:
+        n = sec["name"]
+        end = names.find(b"\0", n)
+        if end < 0:
+            fail(f"{path}: unterminated section name")
+        sec["name"] = names[n:end].decode("utf-8", "replace")
+        by_name[sec["name"]] = sec
+
+    def symtab_parse(sym_sec, str_sec):
+        strtab = data[str_sec["offset"]:
+                       str_sec["offset"] + str_sec["size"]]
+        out = []
+        for off in range(sym_sec["offset"],
+                         sym_sec["offset"] + sym_sec["size"], 24):
+            nameoff, info, other, shndx, value, size = struct.unpack_from(
+                "<IBBHQQ", data, off)
+            end = strtab.find(b"\0", nameoff)
+            name = strtab[nameoff:end].decode("utf-8", "replace") \
+                if end >= 0 else ""
+            out.append(dict(name=name, bind=info >> 4, type=info & 0xf,
+                            other=other, shndx=shndx, value=value,
+                            size=size))
+        return out
+
+    symbols = {}
+    if ".symtab" in by_name:
+        st = by_name[".symtab"]
+        str_sec = raw[st["link"]]
+        symbols = symtab_parse(st, str_sec)
+    relocs = {}
+    for sec in raw:
+        if sec["type"] != SHT_RELA:
+            continue
+        target = raw[sec["info"]]["name"] if sec["info"] < len(raw) \
+            else "?"
+        entries = []
+        for off in range(sec["offset"], sec["offset"] + sec["size"], 24):
+            r_offset, r_info, r_addend = struct.unpack_from(
+                "<QQq", data, off)
+            entries.append(dict(offset=r_offset, sym=r_info >> 32,
+                                type=r_info & 0xffffffff, addend=r_addend))
+        relocs[target] = entries
+    return dict(data=data, elf=elf, sections=raw, by_name=by_name,
+                symbols=symbols, relocs=relocs)
+
+
+def check_object(path: Path):
+    obj = parse_object(path)
+    elf = obj["elf"]
+    if elf["e_type"] != ET_REL:
+        fail(f"{path}: expected ET_REL, got {elf['e_type']}")
+    if elf["e_machine"] != EM_X86_64 or elf["e_version"] != 1:
+        fail(f"{path}: expected EM_X86_64 ELF64 object")
+    if elf["e_phnum"] != 0 or elf["e_entry"] != 0:
+        fail(f"{path}: ET_REL must not have program headers or entry")
+    by = obj["by_name"]
+    for name in (".text", ".rodata", ".data", ".bss", ".rela.text",
+                 ".rela.rodata", ".rela.data", ".symtab", ".strtab",
+                 ".shstrtab", ".note.GNU-stack", ".debug_line",
+                 ".debug_info", ".debug_abbrev", ".debug_str",
+                 ".eh_frame"):
+        if name not in by:
+            fail(f"{path}: object missing {name} section")
+    if by[".text"]["flags"] != (SHF_ALLOC | SHF_EXECINSTR):
+        fail(f"{path}: .text flags {by['.text']['flags']:#x}")
+    if by[".rodata"]["flags"] != SHF_ALLOC:
+        fail(f"{path}: .rodata flags {by['.rodata']['flags']:#x}")
+    for name in (".data", ".bss"):
+        if by[name]["flags"] != (SHF_ALLOC | SHF_WRITE):
+            fail(f"{path}: {name} flags {by[name]['flags']:#x}")
+    if by[".bss"]["type"] != SHT_NOBITS:
+        fail(f"{path}: .bss is not NOBITS")
+    symtab = by[".symtab"]
+    if symtab["type"] != SHT_SYMTAB or symtab["entsize"] != 24:
+        fail(f"{path}: malformed .symtab")
+    if symtab["link"] != by[".strtab"]["index"]:
+        fail(f"{path}: .symtab does not link .strtab")
+    if symtab["info"] == 0 or symtab["info"] >= len(obj["symbols"]):
+        fail(f"{path}: bad symtab sh_info")
+    for name, target in ((".rela.text", ".text"),
+                         (".rela.rodata", ".rodata"),
+                         (".rela.data", ".data")):
+        sec = by[name]
+        if sec["type"] != SHT_RELA or sec["entsize"] != 24:
+            fail(f"{path}: malformed {name}")
+        if sec["flags"] != SHF_INFO_LINK:
+            fail(f"{path}: {name} flags {sec['flags']:#x}")
+        if sec["link"] != symtab["index"] or sec["info"] != by[target]["index"]:
+            fail(f"{path}: {name} link/info mismatch")
+    return obj
+
+
+def make_helper_object(text: bytes, name: str = "helper") -> bytes:
+    """Build a minimal ELF64 ET_REL object defining one global text func."""
+    strtab = b"\0" + name.encode() + b"\0"
+    shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0"
+    text_off = 64
+    symtab_off = (text_off + len(text) + 7) & ~7
+    symtab = b"\0" * 24 + struct.pack(
+        "<IBBHQQ", 1, (STB_GLOBAL << 4) | STT_FUNC, 0, 1, 0, len(text))
+    strtab_off = symtab_off + len(symtab)
+    shstrtab_off = strtab_off + len(strtab)
+    shoff = (shstrtab_off + len(shstrtab) + 7) & ~7
+    shnum = 5
+    out = bytearray(shoff + shnum * 64)
+    out[:4] = b"\x7fELF"
+    out[4:7] = bytes([2, 1, 1])
+    struct.pack_into("<HHIQQQIHHHHHH", out, 16, ET_REL, EM_X86_64, 1, 0,
+                     0, shoff, 0, 64, 0, 0, 64, shnum, 4)
+    out[text_off:text_off + len(text)] = text
+    out[symtab_off:symtab_off + len(symtab)] = symtab
+    out[strtab_off:strtab_off + len(strtab)] = strtab
+    out[shstrtab_off:shstrtab_off + len(shstrtab)] = shstrtab
+
+    def shdr(idx, name_off, typ, flags, off, size, link, info, align,
+             entsize):
+        struct.pack_into("<IIQQQQIIQQ", out, shoff + idx * 64, name_off,
+                         typ, flags, 0, off, size, link, info, align,
+                         entsize)
+
+    shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    shdr(1, 1, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text_off, len(text),
+         0, 0, 16, 0)
+    shdr(2, 7, SHT_SYMTAB, 0, symtab_off, len(symtab), 3, 1, 8, 24)
+    shdr(3, 15, SHT_STRTAB, 0, strtab_off, len(strtab), 0, 0, 1, 0)
+    shdr(4, 23, SHT_STRTAB, 0, shstrtab_off, len(shstrtab), 0, 0, 1, 0)
+    return bytes(out)
 
 
 def decoded_lines(path: Path):
@@ -806,6 +975,267 @@ fn main() -> i32 {
             print("runtime mmap OOM trap parity: OK")
         else:
             print("runtime mmap OOM trap parity: skipped (no RLIMIT_AS)")
+
+        # # Relocatable ELF64 ET_REL object emission and link round-trip.
+        if not LANG.exists():
+            fail(f"missing {LANG}; run `make -s all` first")
+        obj_cases = [
+            ("hello", ROOT / "tests/vm/hello.lore", "hello\n", 0),
+            ("fib", ROOT / "tests/vm/fib.lore", "55\n", 0),
+            ("globals", globals_src, "3\n3\n", 0),
+            ("arrays_str", ROOT / "tests/stdlib/idioms_arrays_strings.lore",
+             "30\n9\n37\n", 0),
+            ("struct", ROOT / "tests/stdlib/idioms_struct.lore",
+             "10\n14\n", 0),
+        ]
+        for name, src, want, want_rc in obj_cases:
+            obj1 = tmp / f"{name}.fast.o"
+            obj2 = tmp / f"{name}.fast2.o"
+            for out in (obj1, obj2):
+                res = run([harness, "emit-fast-obj", src, out], env=env)
+                if res.returncode != 0:
+                    fail(f"{name}: emit-fast-obj failed: {res.stderr}")
+            if obj1.read_bytes() != obj2.read_bytes():
+                fail(f"{name}: object output is not deterministic")
+            obj = check_object(obj1)
+            syms = obj["symbols"]
+            by = obj["by_name"]
+            names = [s["name"] for s in syms]
+            if "_start" in names:
+                fail(f"{name}: object unexpectedly defines _start")
+            mains = [s for s in syms if s["name"] == "main"]
+            if len(mains) != 1 or mains[0]["bind"] != STB_GLOBAL or \
+               mains[0]["type"] != STT_FUNC or \
+               mains[0]["shndx"] != by[".text"]["index"]:
+                fail(f"{name}: invalid main symbol: {mains}")
+            if "lang_lit_nl" not in names or "lang_heap_cur" not in names:
+                fail(f"{name}: missing expected data symbols")
+            for dn in ("lang_lit_nl", "lang_heap_cur"):
+                ds = [s for s in syms if s["name"] == dn][0]
+                if ds["bind"] != STB_LOCAL or ds["type"] != STT_OBJECT:
+                    fail(f"{name}: {dn} binding/type invalid: {ds}")
+            rt = [s for s in syms if s["name"] == "__lang_rt_alloc"]
+            if not rt or rt[0]["bind"] != STB_LOCAL or \
+               rt[0]["type"] != STT_FUNC:
+                fail(f"{name}: runtime helper not local FUNC: {rt}")
+            first_global = obj["by_name"][".symtab"]["info"]
+            for idx, sym in enumerate(syms):
+                if idx == 0:
+                    continue
+                if idx < first_global and sym["bind"] != STB_LOCAL:
+                    fail(f"{name}: non-local symbol before sh_info: {sym}")
+                if idx >= first_global and sym["bind"] == STB_LOCAL:
+                    fail(f"{name}: local symbol after sh_info: {sym}")
+            # Relocations: text entries are PC32/PLT32 with -4 addend;
+            # .rodata pointer relocations are R_X86_64_64.
+            for r in obj["relocs"].get(".text", []):
+                if r["type"] not in (R_X86_64_PC32, R_X86_64_PLT32):
+                    fail(f"{name}: unexpected .rela.text type {r['type']}")
+                if r["type"] == R_X86_64_PC32 and r["addend"] != -4:
+                    fail(f"{name}: .rela.text addend {r['addend']} != -4")
+                if r["sym"] >= len(syms):
+                    fail(f"{name}: .rela.text bad symbol index")
+            for r in obj["relocs"].get(".rodata", []):
+                if r["type"] != R_X86_64_64 or r["addend"] != 0:
+                    fail(f"{name}: unexpected .rela.rodata {r}")
+                if not syms[r["sym"]]["name"].startswith("lang_str_data_"):
+                    fail(f"{name}: .rela.rodata bad target {syms[r['sym']]}")
+            text_rel_names = [syms[r["sym"]]["name"]
+                              for r in obj["relocs"].get(".text", [])]
+            if name == "globals":
+                if len(obj["relocs"].get(".text", [])) == 0:
+                    fail("globals: missing text relocations")
+                if "lang_global_0" not in [s["name"] for s in syms] or \
+                   "lang_global_0" not in text_rel_names:
+                    fail("globals: missing .bss global symbol/relocation")
+                if by[".bss"]["size"] < 8:
+                    fail("globals: .bss does not cover global")
+            if name in ("hello", "arrays_str"):
+                if not any(n.startswith("lang_str_desc_")
+                           for n in text_rel_names):
+                    fail(f"{name}: missing string descriptor relocation")
+                if not any(syms[r["sym"]]["name"].startswith("lang_str_data_")
+                           for r in obj["relocs"].get(".rodata", [])):
+                    fail(f"{name}: missing .rela.rodata pointer relocation")
+            # Section-relative DWARF debug/unwind metadata.
+            text_size = by[".text"]["size"]
+            dec = decoded_lines(obj1)
+            if src.name not in dec:
+                fail(f"{name}: missing source leaf in object .debug_line")
+            if str(ROOT) in dec:
+                fail(f"{name}: host path leaked into object .debug_line")
+            orows = parse_decoded_rows(dec)
+            if not orows:
+                fail(f"{name}: no decoded rows in object .debug_line")
+            for tok, addr in orows:
+                if tok != "-" and not (0 <= addr < text_size):
+                    fail(f"{name}: object debug row {addr:#x} outside .text")
+            info_out = run(["readelf", "--debug-dump=info", str(obj1)])
+            if info_out.returncode != 0 or "DW_TAG_compile_unit" not in \
+               info_out.stdout or "main" not in info_out.stdout:
+                fail(f"{name}: object .debug_info missing CU/main")
+            frames_out = run(["readelf", "--debug-dump=frames", str(obj1)])
+            if frames_out.returncode != 0 or "CIE" not in frames_out.stdout \
+               or "FDE" not in frames_out.stdout:
+                fail(f"{name}: object .eh_frame missing CIE/FDE")
+            # Link round-trip with the built-in linker.
+            linked = tmp / f"{name}.linked"
+            res = run([LANG, "link", "-o", linked, obj1], env=env)
+            if res.returncode != 0:
+                fail(f"{name}: lang link object failed: {res.stderr}")
+            linked.chmod(0o755)
+            lr = run([linked], env=env, timeout=10)
+            if lr.returncode != want_rc or lr.stdout != want:
+                fail(f"{name}: linked fast object mismatch: rc={lr.returncode} "
+                     f"out={lr.stdout!r} err={lr.stderr!r}")
+        print("fast object emission + lang link round-trip: OK")
+
+        # Object with explicit startup symbol.
+        startup_obj = tmp / "fib_startup.fast.o"
+        res = run([harness, "emit-fast-obj-startup",
+                   ROOT / "tests/vm/fib.lore", startup_obj], env=env)
+        if res.returncode != 0:
+            fail(f"emit-fast-obj-startup failed: {res.stderr}")
+        sobj = check_object(startup_obj)
+        sstart = [s for s in sobj["symbols"] if s["name"] == "_start"]
+        if len(sstart) != 1 or sstart[0]["bind"] != STB_GLOBAL:
+            fail(f"startup object bad _start symbol: {sstart}")
+        s_linked = tmp / "fib_startup.linked"
+        res = run([LANG, "link", "-o", s_linked, startup_obj], env=env)
+        if res.returncode != 0:
+            fail(f"startup object link failed: {res.stderr}")
+        s_linked.chmod(0o755)
+        sr = run([s_linked], env=env, timeout=10)
+        if sr.returncode != 0 or sr.stdout != "55\n":
+            fail(f"startup object run mismatch: {sr.returncode} {sr.stdout!r}")
+        print("fast object startup option: OK")
+
+        # External unresolved function -> undefined symbol + PLT32 relocation,
+        # resolvable by linking a second object defining the symbol.
+        ext_src = tmp / "extern_fn.lore"
+        write_lore(ext_src, """
+extern "C" fn helper(x: i32) -> i32;
+fn main() -> i32 {
+  print_i32(helper(5));
+  print_nl();
+  return 0;
+}
+""")
+        ext_obj = tmp / "extern_fn.fast.o"
+        res = run([harness, "emit-fast-obj", ext_src, ext_obj], env=env)
+        if res.returncode != 0:
+            fail(f"extern emit-fast-obj failed: {res.stderr}")
+        eobj = check_object(ext_obj)
+        esyms = eobj["symbols"]
+        esym_names = [s["name"] for s in esyms]
+        if "helper" not in esym_names or "main" not in esym_names:
+            fail(f"extern object symbols missing: {esym_names}")
+        hsym = esyms[esym_names.index("helper")]
+        if hsym["shndx"] != 0 or hsym["bind"] != STB_GLOBAL:
+            fail(f"extern helper symbol should be undefined global: {hsym}")
+        hrel = [r for r in eobj["relocs"].get(".text", [])
+                if esyms[r["sym"]]["name"] == "helper"]
+        if len(hrel) != 1 or hrel[0]["type"] != R_X86_64_PLT32 or \
+           hrel[0]["addend"] != -4:
+            fail(f"extern helper relocation invalid: {hrel}")
+        bad_link = run([LANG, "link", "-o", tmp / "extern_missing", ext_obj],
+                       env=env)
+        if bad_link.returncode == 0 or "helper" not in bad_link.stderr:
+            fail(f"unresolved external link should fail: {bad_link.stderr!r}")
+        helper_obj = tmp / "helper.o"
+        helper_obj.write_bytes(make_helper_object(bytes.fromhex("89f801f8c3")))
+        ext_exe = tmp / "extern_linked"
+        res = run([LANG, "link", "-o", ext_exe, ext_obj, helper_obj], env=env)
+        if res.returncode != 0:
+            fail(f"extern object link with helper failed: {res.stderr}")
+        ext_exe.chmod(0o755)
+        er = run([ext_exe], env=env, timeout=10)
+        if er.returncode != 0 or er.stdout != "10\n":
+            fail(f"extern object run mismatch: {er.returncode} {er.stdout!r}")
+        print("fast object external function relocation: OK")
+
+        # Deterministic GAS assembly emission; assemble + link if tools exist.
+        as_bin = shutil.which("as")
+        ld_bin = shutil.which("ld")
+        for name, src, want, want_rc in obj_cases:
+            s1 = tmp / f"{name}.fast.s"
+            s2 = tmp / f"{name}.fast2.s"
+            for out in (s1, s2):
+                res = run([harness, "emit-fast-asm", src, out], env=env)
+                if res.returncode != 0:
+                    fail(f"{name}: emit-fast-asm failed: {res.stderr}")
+            text = s1.read_text(encoding="utf-8")
+            if text != s2.read_text(encoding="utf-8"):
+                fail(f"{name}: assembly output is not deterministic")
+            for needle in ("\t.text", "main:", "\t.section .rodata",
+                           "\t.section .data", "\t.section .bss",
+                           ".note.GNU-stack"):
+                if needle not in text:
+                    fail(f"{name}: asm missing {needle!r}")
+            if str(ROOT) in text:
+                fail(f"{name}: host path leaked into asm output")
+            if as_bin:
+                asm_obj = tmp / f"{name}.asm.o"
+                res = run([as_bin, "--64", "-o", asm_obj, s1], env=env)
+                if res.returncode != 0:
+                    fail(f"{name}: as failed: {res.stderr}")
+                linked = tmp / f"{name}.asm_linked"
+                res = run([LANG, "link", "-o", linked, asm_obj], env=env)
+                if res.returncode != 0:
+                    fail(f"{name}: lang link asm object failed: {res.stderr}")
+                linked.chmod(0o755)
+                lr = run([linked], env=env, timeout=10)
+                if lr.returncode != want_rc or lr.stdout != want:
+                    fail(f"{name}: linked asm mismatch: rc={lr.returncode} "
+                         f"out={lr.stdout!r} err={lr.stderr!r}")
+                if ld_bin:
+                    ld_exe = tmp / f"{name}.ld_linked"
+                    res = run([ld_bin, "-o", ld_exe, asm_obj], env=env)
+                    if res.returncode != 0:
+                        fail(f"{name}: ld link asm failed: {res.stderr}")
+                    ld_exe.chmod(0o755)
+                    lr = run([ld_exe], env=env, timeout=10)
+                    if lr.returncode != want_rc or lr.stdout != want:
+                        fail(f"{name}: ld-linked asm mismatch: "
+                             f"rc={lr.returncode} out={lr.stdout!r}")
+        if as_bin:
+            ext_s = tmp / "extern_fn.fast.s"
+            res = run([harness, "emit-fast-asm", ext_src, ext_s], env=env)
+            if res.returncode != 0:
+                fail(f"extern emit-fast-asm failed: {res.stderr}")
+            if "helper" not in ext_s.read_text(encoding="utf-8"):
+                fail("extern asm missing helper symbol")
+            ext_asm_obj = tmp / "extern_fn.asm.o"
+            res = run([as_bin, "--64", "-o", ext_asm_obj, ext_s], env=env)
+            if res.returncode != 0:
+                fail(f"extern asm assemble failed: {res.stderr}")
+            ext_asm_exe = tmp / "extern_asm_linked"
+            res = run([LANG, "link", "-o", ext_asm_exe, ext_asm_obj,
+                       helper_obj], env=env)
+            if res.returncode != 0:
+                fail(f"extern asm link failed: {res.stderr}")
+            ext_asm_exe.chmod(0o755)
+            er = run([ext_asm_exe], env=env, timeout=10)
+            if er.returncode != 0 or er.stdout != "10\n":
+                fail(f"extern asm run mismatch: {er.returncode} {er.stdout!r}")
+        else:
+            print("asm assemble/link checks: skipped (no as)")
+        print("fast GAS assembly emission: OK")
+
+        # Object allocation fault injection sweep.
+        for sweep_fixture in (ROOT / "tests/vm/fib.lore",
+                              ROOT / "tests/stdlib/idioms_arrays_strings.lore"):
+            sw = run([harness, "oom-sweep-obj", sweep_fixture], env=env)
+            if sw.returncode != 0:
+                fail(f"oom-sweep-obj {sweep_fixture.name} failed: {sw.stderr}")
+            parts = sw.stdout.split()
+            if len(parts) < 2:
+                fail(f"bad oom-sweep-obj output: {sw.stdout!r}")
+            success_at = int(parts[0].split("=")[1])
+            failures = int(parts[1].split("=")[1])
+            if success_at < 10 or failures != success_at:
+                fail(f"unexpected oom-sweep-obj stats: {sw.stdout!r}")
+        print("object oom fault injection: OK")
 
         # Programs without main are rejected cleanly (frontend/IR check).
         nomain = tmp / "nomain.lore"

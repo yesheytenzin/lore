@@ -2,13 +2,17 @@
 
 `src/backend/fast_dev.{h,c}` implements checklist item #10: a TPDE-style /
 copy-and-patch fast development backend for verified `LangIrModule` inputs.
-It lowers the stack-machine IR into deterministic x86-64 machine code and a
-freestanding Linux ELF64 executable using **pre-encoded template stubs**
-patched with immediates and relative offsets. No external assembler, linker,
-libc, CRT or C code generation is involved.
+It lowers the stack-machine IR into deterministic x86-64 machine code and
+emits a freestanding Linux ELF64 executable, a linkable ELF64 `ET_REL`
+relocatable object, or deterministic GAS assembly using **pre-encoded template
+stubs** patched with immediates and relative offsets. No external assembler,
+linker, libc, CRT or C code generation is involved in executable/object
+emission.
 
 The implementation exposes an in-process C API and is selectable from the CLI
-with `lang build --backend=fast` (it is covered by `make gate`).
+with `lang build --backend=fast` (executables) and
+`lang build --backend=fast --emit=obj|asm` (objects/assembly). It is covered
+by `make gate`.
 
 ## API (`src/backend/fast_dev.h`)
 
@@ -49,6 +53,13 @@ int fast_dev_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                              size_t *out_len, LangIrIssueList *issues);
 int fast_dev_emit_result(const LangIrModule *mod, FastDevResult *out,
                          LangIrIssueList *issues);
+int fast_dev_emit_object(const LangIrModule *mod, uint8_t **out_buf,
+                         size_t *out_len, LangIrIssueList *issues);
+int fast_dev_emit_object_ex(const LangIrModule *mod, int include_startup,
+                            uint8_t **out_buf, size_t *out_len,
+                            LangIrIssueList *issues);
+int fast_dev_emit_asm(const LangIrModule *mod, FILE *out,
+                      LangIrIssueList *issues);
 void fast_dev_free(uint8_t *buf);
 
 /* Pre-encoded template table introspection. */
@@ -242,6 +253,57 @@ unknown/empty paths fall back to `input.lore` (no host directory leak).
 calls `main`, moves the return value to `edi` (or 0 for void), and issues raw
 `exit` (syscall 60).
 
+### 5. Relocatable object (`--emit=obj`)
+
+`fast_dev_emit_object()` emits a deterministic ELF64 `ET_REL` (`EM_X86_64`)
+object from the same lowered code and data buffers. `fast_dev_emit_object_ex()`
+optionally includes `_start` (default `0`, matching
+`direct_x64_emit_object()` so `lang link` synthesises startup around `main`).
+
+Sections and metadata:
+
+- `.text` (AX), `.rodata` (A), `.data` (WA), `.bss` (WA, `SHT_NOBITS`);
+- `.rela.text`, `.rela.rodata`, `.rela.data` (`SHT_RELA`, `SHF_INFO_LINK`,
+  linked to `.symtab` and their target section);
+- `.symtab` with null, section symbols, local data/runtime symbols and global
+  user functions; `sh_info` points at the first global symbol;
+- `.strtab`, `.shstrtab`, `.note.GNU-stack`;
+- section-relative `.debug_line`, `.debug_info`, `.debug_abbrev`,
+  `.debug_str` and `.eh_frame` (same `dwarf_line.h` / `dwarf_info.h` builders
+  as the direct backend, addresses starting at 0). As with direct objects, the
+  debug/unwind address fields carry `.text`-relative offsets and no
+  relocations, so linked `.debug_info`/`.eh_frame` ranges describe the
+  unrelocated section; `.debug_line` is readable directly on the object.
+
+Relocations emitted:
+
+- internal labels, internal branches and calls to functions defined in the
+  same object are resolved in place (all in `.text`);
+- RIP-relative references into `.rodata`/`.data`/`.bss` become
+  `R_X86_64_PC32` relocations against the corresponding local data symbol
+  with addend `-4`;
+- string descriptor pointers in `.rodata` become `R_X86_64_64` relocations
+  against the raw string data symbol (in `.rela.rodata`);
+- unresolved external functions become undefined global symbols plus
+  `R_X86_64_PLT32` call relocations (addend `-4`), so a second object or
+  archive defining the symbol resolves them with `lang link`.
+
+The resulting object links with both the built-in `lang link` pipeline and
+system ELF64 linkers into a runnable executable; the object bytes are a pure
+function of the module.
+
+### 6. GAS assembly (`--emit=asm`)
+
+`fast_dev_emit_asm()` writes deterministic AT&T-syntax GAS assembly for the
+same module (including runtime helpers and `_start`). Internal branches and
+calls are emitted as raw `.byte` rows at their final in-section offsets; data
+references are emitted as `.long <symbol> - 4 - .`, external calls as
+`.long <symbol> - 4 - .` (PC32), data pointers as `.quad <symbol>` and `.bss`
+as `.zero`; all symbols are defined at exact offsets. Assembling with GNU
+`as --64` yields a linkable `ET_REL` object that `lang link` or `ld` turns
+into a working executable. No debug sections are emitted in asm mode (same
+convention as the direct x86-64 backend).
+
 ## Determinism
 
 The output is a pure function of the input `LangIrModule`: template order,
@@ -249,7 +311,8 @@ data ordering, symbol naming (`lang_fn_<index>_<sanitized-name>`, `main`,
 `_start`, runtime names), fixup resolution, ELF layout, `.debug_line`
 file/row tables and section/symbol metadata contain no timestamps, build IDs,
 pointer values or host paths. Rebuilding the same module yields byte-identical
-executables and identical `FastDevStats`, as checked by the tests.
+executables, relocatable objects and assembly listings, plus identical
+`FastDevStats` for executables, as checked by the tests.
 
 ## Tests
 
@@ -258,14 +321,14 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
 -Wpedantic -Wshadow -Wconversion -Wcast-qual -Wstrict-prototypes
 -Wmissing-prototypes -Wvla -Wformat=2 -fno-common -Werror=implicit-function-declaration
 -Werror`) together with `fast_dev.c`, `direct_x64.c`, `dwarf_line.c`,
-`frontend/*.c` and `ir/*.c`. It checks:
+`dwarf_info.c`, `frontend/*.c` and `ir/*.c`. It checks:
 
 - template table: count, required stubs, exact known-byte stubs;
 - allocation fault injection (`fast_dev_test_fail_alloc_after`, compiled
-  only with `-DFAST_DEV_ENABLE_TEST_HOOKS`): `oom-sweep` fails every
-  allocation point in turn for fib and arrays+strings fixtures and checks
-  each failure returns nonzero, leaves the result buffer zeroed, and emits an
-  `out of memory` diagnostic;
+  only with `-DFAST_DEV_ENABLE_TEST_HOOKS`): `oom-sweep` and `oom-sweep-obj`
+  fail every allocation point in turn for fib and arrays+strings fixtures and
+  check each failure returns nonzero, leaves result/output buffers zeroed,
+  and emits an `out of memory` diagnostic;
 - runtime allocator overflow/mmap traps: a synthetic caller passes an
   alignment-wrapping size and an unmappable size to `__lang_rt_alloc`, and
   both exit `1` with the OOM diagnostic; `RLIMIT_AS` forces a real `mmap`
@@ -292,6 +355,16 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
   suppression and `.text` clamping verified via a synthetic debug-edge module;
 - real machine code: `_start` begins with the expected pre-encoded template
   bytes and `exit7` contains the patched `movabs rax, 7` template bytes;
+- relocatable object emission: `ET_REL` header/no phdrs, section flags/types/
+  links for `.text`/`.rodata`/`.data`/`.bss`/`.rela.*`/`.symtab`/`.strtab`/
+  debug/unwind sections, local-before-global symbol ordering, undefined
+  external symbols + `PLT32`, `PC32` data references, `R_X86_64_64` string
+  descriptor relocations, deterministic bytes, `lang link` round-trips
+  (including `emit-fast-obj-startup`), object debug lines/info/frames, and
+  linking an extern call against a second helper object;
+- GAS assembly emission: deterministic text with expected sections/symbols,
+  assembled with `as --64` when available and linked through both `lang link`
+  and `ld` to matching executable output;
 - diagnostics for programs without `main`.
 
 Run:
@@ -305,35 +378,44 @@ The harness also supports manual inspection:
 ```sh
 cc -std=c11 -Isrc tests/backend/fast_dev_harness.c \
   src/backend/fast_dev.c src/backend/direct_x64.c src/backend/dwarf_line.c \
-  src/frontend/*.c src/ir/*.c -o /tmp/fast_dev_harness
+  src/backend/dwarf_info.c src/frontend/*.c src/ir/*.c \
+  -o /tmp/fast_dev_harness
 /tmp/fast_dev_harness templates
 /tmp/fast_dev_harness stats tests/vm/fib.lore
 /tmp/fast_dev_harness emit-both tests/vm/fib.lore /tmp/fast.bin /tmp/direct.bin
+/tmp/fast_dev_harness emit-fast-obj tests/vm/fib.lore /tmp/fib.o
+/tmp/fast_dev_harness emit-fast-obj-startup tests/vm/fib.lore /tmp/fib_s.o
+/tmp/fast_dev_harness emit-fast-asm tests/vm/fib.lore /tmp/fib.s
 ```
 
 The allocation fault-injection sweep is a test-build feature: add
 `-DFAST_DEV_ENABLE_TEST_HOOKS` to both `fast_dev.c` and the harness to expose
-`fast_dev_test_fail_alloc_after()` and the `oom-sweep` command. Normal
-compiler builds do not define the hook or use allocator indirection.
+`fast_dev_test_fail_alloc_after()` and the `oom-sweep` / `oom-sweep-obj`
+commands. Normal compiler builds do not define the hook or use allocator
+indirection.
 
 ## Limitations / next steps
 
-- **CLI wired:** `lang build --backend=fast` selects this backend and it is
-  covered by `make gate` (`tests/backend/test_fast_dev.py`). It remains
-  executable-only: the CLI rejects every `--emit=...` target with
-  `--backend=fast` (including `--emit=ir|asm|obj|elf`) with exit status 2.
-  `fast_dev_emit_object()` / `--emit=obj` and `--emit=asm` are still not
-  implemented. This is deliberate for this pass: the copy-and-patch backend
-  resolves absolute RIP/relative branch/data addresses in place for a
-  fixed-base freestanding `ET_EXEC`, and has no relocatable symbol/relocation
-  model, section GC/merge semantics, or text disassembler to make an `ET_REL`
-  object or asm listing genuinely correct. A partial object writer would be
-  link-unsafe, so callers should use `--backend=direct` (or `arm64`) for
-  `--emit=obj` / `--emit=asm` and keep the fast backend exe-only.
-- **x86-64 Linux only;** freestanding `ET_EXEC` with raw syscalls. No object
-  file / relocations, assembly listing, `.debug_info` metadata, PIE, dynamic
-  linking or ARM64 counterpart (the deterministic `.debug_line` table is
-  present and readable with `readelf --debug-dump=decodedline`).
+- **CLI emit targets:** `lang build --backend=fast` supports executables and
+  `--emit=asm` / `--emit=obj` (with `-o PATH` or stdout, deterministic,
+  0644 for asm/object). `--emit=ir`, `--emit=elf` (use plain executable build)
+  and `--emit=pie` remain rejected with exit status 2 for the fast backend;
+  `--backend=direct` covers those targets.
+- **Object startup / init:** `--emit=obj` and `fast_dev_emit_object()` omit
+  `_start` (matching direct objects) and rely on `lang link` synthesising a
+  startup that calls `main`; a module with an `init` hook should use
+  `fast_dev_emit_object_ex(mod, 1, ...)` (which includes `_start` and calls
+  `init`) or emit an executable.
+- **Object debug/unwind metadata:** `.debug_line`, `.debug_info`,
+  `.debug_abbrev`, `.debug_str` and `.eh_frame` are emitted with
+  `.text`-relative addresses (no relocations), mirroring the direct object
+  convention. They are readable on the object but address ranges are not
+  relocated when linked; system `ld` may report an `.eh_frame_hdr` warning
+  when linking such an object.
+- **x86-64 Linux only;** freestanding `ET_EXEC`/`ET_REL` with raw syscalls.
+  No PIE, dynamic linking or ARM64 counterpart. External `C` functions are
+  supported as relocations in objects/asm, but remain unresolved errors in
+  executables (the freestanding executable path has no dynamic loader).
 - **Accumulator, not a register allocator:** lowering keeps only the top
   operand stack value cached in `RAX`; it still materialises every other IR
   value in a frame slot at control-flow joins/calls. Templates remain

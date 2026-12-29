@@ -687,6 +687,11 @@ static int write_arm64_asm(FILE *out, void *ctx) {
   return direct_arm64_emit_asm(c->irm, out, c->issues);
 }
 
+static int write_fast_asm(FILE *out, void *ctx) {
+  const AsmEmitCtx *c = (const AsmEmitCtx *)ctx;
+  return fast_dev_emit_asm(c->irm, out, c->issues);
+}
+
 /* ---------------------------------------------------------------------- */
 /* Public API: IR / LLVM emit                                             */
 /* ---------------------------------------------------------------------- */
@@ -1132,6 +1137,74 @@ int lang_build_fast_file(const char *path, const char *out_path, int opt_level,
   lang_ir_module_free(irm);
   fast_dev_free(buf);
   return result;
+}
+
+int lang_emit_fast_asm_file_opts_path(const char *path, int opt_level,
+                                      int json, int min_size,
+                                      const char *out_path) {
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  int same = reject_same_path(path, out_path);
+  if (same != 0) {
+    return same;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  AsmEmitCtx ctx = {irm, &issues};
+  int erc = write_stream_output(out_path, 0644u, write_fast_asm, &ctx,
+                                "assembly");
+  if (erc == 1) {
+    int drc = print_issues(&issues, path, json);
+    if (drc != 0) {
+      erc = drc;
+    }
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  return erc;
+}
+
+int lang_emit_fast_obj_file_opts_path(const char *path, int opt_level,
+                                      int json, int min_size,
+                                      const char *out_path) {
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  int same = reject_same_path(path, out_path);
+  if (same != 0) {
+    return same;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int erc = fast_dev_emit_object(irm, &buf, &len, &issues);
+  int wrc = 0;
+  if (erc != 0) {
+    int drc = print_issues(&issues, path, json);
+    wrc = drc != 0 ? drc : 1;
+  } else if (out_path == NULL) {
+    wrc = write_stdout_bytes(buf, len, "object");
+  } else {
+    wrc = atomic_write_buffer(out_path, buf, len, 0644u, "object");
+  }
+  fast_dev_free(buf);
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  return wrc;
 }
 
 /* ---------------------------------------------------------------------- */

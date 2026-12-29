@@ -168,6 +168,45 @@ static int emit_direct(LangIrModule *irm, const char *path) {
   return rc;
 }
 
+static int emit_fast_obj(LangIrModule *irm, const char *path,
+                         int include_startup) {
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int rc = fast_dev_emit_object_ex(irm, include_startup, &buf, &len,
+                                   &issues);
+  if (rc == 0) {
+    rc = write_file(path, buf, len);
+  }
+  if (rc != 0) {
+    lang_ir_issues_print(stderr, &issues, path, 0);
+  }
+  fast_dev_free(buf);
+  lang_ir_issues_free(&issues);
+  return rc;
+}
+
+static int emit_fast_asm(LangIrModule *irm, const char *path) {
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  FILE *f = fopen(path, "wb");
+  if (f == NULL) {
+    fprintf(stderr, "harness: cannot create '%s'\n", path);
+    lang_ir_issues_free(&issues);
+    return 1;
+  }
+  int rc = fast_dev_emit_asm(irm, f, &issues);
+  if (fclose(f) != 0 && rc == 0) {
+    rc = 1;
+  }
+  if (rc != 0) {
+    lang_ir_issues_print(stderr, &issues, path, 0);
+  }
+  lang_ir_issues_free(&issues);
+  return rc;
+}
+
 static int print_stats(LangIrModule *irm, const char *path) {
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
@@ -276,6 +315,67 @@ static int run_oom_sweep(LangIrModule *irm, const char *path, size_t max_n) {
     lang_ir_issues_free(&issues);
   }
   fprintf(stderr, "oom-sweep: %s exceeded %zu allocations without success\n",
+          path, max_n);
+  return 1;
+}
+
+static int run_oom_sweep_obj(LangIrModule *irm, const char *path,
+                             size_t max_n) {
+  size_t failures = 0u;
+  for (size_t n = 0u; n < max_n; n++) {
+    LangIrIssueList issues;
+    lang_ir_issues_init(&issues);
+    uint8_t *buf = (uint8_t *)&n;
+    size_t len = 123u;
+    fast_dev_test_fail_alloc_after(n);
+    int rc = fast_dev_emit_object(irm, &buf, &len, &issues);
+    fast_dev_test_fail_alloc_after(SIZE_MAX);
+    if (rc == 0) {
+      if (buf == NULL || len < 64u ||
+          memcmp(buf, "\x7f" "ELF", 4) != 0) {
+        fprintf(stderr, "oom-sweep-obj: successful object malformed at "
+                        "n=%zu\n", n);
+        fast_dev_free(buf);
+        lang_ir_issues_free(&issues);
+        return 1;
+      }
+      fast_dev_free(buf);
+      printf("success_at=%zu failures=%zu\n", n, failures);
+      lang_ir_issues_free(&issues);
+      return 0;
+    }
+    if (buf != NULL || len != 0u) {
+      fprintf(stderr,
+              "oom-sweep-obj: failed emission left outputs at n=%zu\n", n);
+      fast_dev_free(buf);
+      lang_ir_issues_free(&issues);
+      return 1;
+    }
+    if (issues.count == 0u) {
+      fprintf(stderr, "oom-sweep-obj: failure at n=%zu had no diagnostics\n",
+              n);
+      lang_ir_issues_free(&issues);
+      return 1;
+    }
+    int has_oom = 0;
+    for (size_t i = 0u; i < issues.count; i++) {
+      if (strstr(issues.items[i].message, "out of memory") != NULL) {
+        has_oom = 1;
+      }
+    }
+    if (!has_oom) {
+      fprintf(stderr,
+              "oom-sweep-obj: failure at n=%zu missing out-of-memory "
+              "diagnostic: %s\n",
+              n, issues.items[0].message);
+      lang_ir_issues_free(&issues);
+      return 1;
+    }
+    failures++;
+    lang_ir_issues_free(&issues);
+  }
+  fprintf(stderr,
+          "oom-sweep-obj: %s exceeded %zu allocations without success\n",
           path, max_n);
   return 1;
 }
@@ -475,7 +575,11 @@ int main(int argc, char **argv) {
                     "stats <in.lore> [opt] | emit-fast <in.lore> <out> [opt] | "
                     "emit-direct <in.lore> <out> [opt] | "
                     "emit-both <in.lore> <fast-out> <direct-out> [opt] | "
+                    "emit-fast-obj <in.lore> <out> [opt] | "
+                    "emit-fast-obj-startup <in.lore> <out> [opt] | "
+                    "emit-fast-asm <in.lore> <out> [opt] | "
                     "oom-sweep <in.lore> [max-iters] | "
+                    "oom-sweep-obj <in.lore> [max-iters] | "
                     "alloc-overflow <wrap|mmap> <out> | "
                     "debug-edge <out>\n");
     return 2;
@@ -515,7 +619,7 @@ int main(int argc, char **argv) {
     }
     return run_alloc_overflow(argv[2], argv[3]);
   }
-  if (strcmp(cmd, "oom-sweep") == 0) {
+  if (strcmp(cmd, "oom-sweep") == 0 || strcmp(cmd, "oom-sweep-obj") == 0) {
 #ifdef FAST_DEV_ENABLE_TEST_HOOKS
     size_t max_n = argc >= 4 ? (size_t)strtoull(argv[3], NULL, 10) : 100000u;
     LangIrModule *irm = NULL;
@@ -523,7 +627,11 @@ int main(int argc, char **argv) {
     if (rc != 0) {
       return rc;
     }
-    rc = run_oom_sweep(irm, in, max_n);
+    if (strcmp(cmd, "oom-sweep-obj") == 0) {
+      rc = run_oom_sweep_obj(irm, in, max_n);
+    } else {
+      rc = run_oom_sweep(irm, in, max_n);
+    }
     lang_ir_module_free(irm);
     return rc;
 #else
@@ -564,7 +672,10 @@ int main(int argc, char **argv) {
     lang_ir_module_free(irm);
     return rc;
   }
-  if (strcmp(cmd, "emit-fast") == 0 || strcmp(cmd, "emit-direct") == 0) {
+  if (strcmp(cmd, "emit-fast") == 0 || strcmp(cmd, "emit-direct") == 0 ||
+      strcmp(cmd, "emit-fast-obj") == 0 ||
+      strcmp(cmd, "emit-fast-obj-startup") == 0 ||
+      strcmp(cmd, "emit-fast-asm") == 0) {
     if (argc < 4) {
       return 2;
     }
@@ -576,8 +687,17 @@ int main(int argc, char **argv) {
     if (rc != 0) {
       return rc;
     }
-    rc = strcmp(cmd, "emit-fast") == 0 ? emit_fast(irm, argv[3])
-                                       : emit_direct(irm, argv[3]);
+    if (strcmp(cmd, "emit-fast") == 0) {
+      rc = emit_fast(irm, argv[3]);
+    } else if (strcmp(cmd, "emit-direct") == 0) {
+      rc = emit_direct(irm, argv[3]);
+    } else if (strcmp(cmd, "emit-fast-obj") == 0) {
+      rc = emit_fast_obj(irm, argv[3], 0);
+    } else if (strcmp(cmd, "emit-fast-obj-startup") == 0) {
+      rc = emit_fast_obj(irm, argv[3], 1);
+    } else {
+      rc = emit_fast_asm(irm, argv[3]);
+    }
     lang_ir_module_free(irm);
     return rc;
   }

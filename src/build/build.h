@@ -34,6 +34,12 @@ int lang_build_llvm_file(const char *path, const char *out_path, int opt_level,
                          int json);
 int lang_build_fast_file(const char *path, const char *out_path, int opt_level,
                          int json, int min_size);
+int lang_emit_fast_asm_file_opts_path(const char *path, int opt_level,
+                                      int json, int min_size,
+                                      const char *out_path);
+int lang_emit_fast_obj_file_opts_path(const char *path, int opt_level,
+                                      int json, int min_size,
+                                      const char *out_path);
 int lang_emit_arm64_asm_file_opts(const char *path, int opt_level, int json,
                                   int min_size);
 int lang_emit_arm64_asm_file_opts_path(const char *path, int opt_level,

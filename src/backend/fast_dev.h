@@ -33,6 +33,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -75,6 +76,33 @@ typedef struct FastDevResult {
  * *out_buf receives a malloc'd buffer released with fast_dev_free(). */
 int fast_dev_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                              size_t *out_len, LangIrIssueList *issues);
+
+/* Emit a relocatable ELF64 ET_REL object (EM_X86_64) for `mod`.  The object
+ * contains `.text`, `.rodata`, `.data`, `.bss`, symbol/string tables, RELA
+ * relocations for RIP-relative data references, data pointers and unresolved
+ * external functions, plus section-relative `.debug_line`, `.debug_info`,
+ * `.debug_abbrev`, `.debug_str` and `.eh_frame` metadata.  It omits `_start`
+ * so `lang link` synthesises the startup wrapper around `main`, matching
+ * direct_x64_emit_object().  The emitted bytes are deterministic and safe to
+ * link with the built-in linker or a system ELF64 linker.  Released with
+ * fast_dev_free(); on failure *out_buf is NULL and *out_len is 0. */
+int fast_dev_emit_object(const LangIrModule *mod, uint8_t **out_buf,
+                         size_t *out_len, LangIrIssueList *issues);
+
+/* Same object emission with optional startup (`_start` included when
+ * include_startup is nonzero), mirroring direct_x64_emit_object_ex(). */
+int fast_dev_emit_object_ex(const LangIrModule *mod, int include_startup,
+                            uint8_t **out_buf, size_t *out_len,
+                            LangIrIssueList *issues);
+
+/* Emit deterministic GAS (AT&T) assembly text for `mod` into `out`.  The
+ * output includes `.text` with all symbols, `.rodata`/`.data`/`.bss` with
+ * symbolic relocations (`call sym`, `.long sym - . - 4`, `.quad sym`) and a
+ * `.note.GNU-stack` section; assembling it produces a linkable ELF64 object.
+ * Addresses/debug sections are not emitted in asm mode (same as the direct
+ * x86-64 backend).  Returns 0 on success and nonzero on failure/ferror. */
+int fast_dev_emit_asm(const LangIrModule *mod, FILE *out,
+                      LangIrIssueList *issues);
 
 /* Same emission, returning the full image plus deterministic statistics.
  * `out` must be zero-initialised or its previous contents will be

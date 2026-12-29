@@ -14,6 +14,7 @@
  * assembler, linker, libc, CRT or C codegen is involved.
  */
 #include "fast_dev.h"
+#include "dwarf_info.h"
 #include "dwarf_line.h"
 
 #include <stdarg.h>
@@ -542,7 +543,22 @@ typedef struct FdCodeSym {
   char *name;
   size_t off;
   int defined;
+  int global;
+  int is_func;
 } FdCodeSym;
+
+typedef struct FdDataSym {
+  char *name;
+  size_t off; /* offset in combined data buffer */
+  size_t size;
+} FdDataSym;
+
+typedef struct FdFunc {
+  char *name;
+  size_t low_off;
+  size_t high_off;
+  uint32_t decl_line;
+} FdFunc;
 
 typedef struct FdLineRow {
   size_t off; /* offset within .text/code buffer */
@@ -566,6 +582,9 @@ typedef struct Fd {
   FdCodeSym *csyms;
   size_t n_csyms;
   size_t cap_csyms;
+  FdDataSym *dsyms;
+  size_t n_dsyms;
+  size_t cap_dsyms;
   LangIrIssueList *issues;
   const char *cur_fn;
   int failed;
@@ -620,6 +639,10 @@ typedef struct Fd {
   size_t *dline_ends;
   size_t n_dline_ends;
   size_t cap_dline_ends;
+  /* Source-level function ranges for object .debug_info/.eh_frame. */
+  FdFunc *dfuncs;
+  size_t n_dfuncs;
+  size_t cap_dfuncs;
 } Fd;
 
 static void fd_fail(Fd *fd, const char *msg) {
@@ -809,10 +832,13 @@ static size_t fd_codesym_get(Fd *fd, const char *name) {
   fd->csyms[id].name = copy;
   fd->csyms[id].off = 0;
   fd->csyms[id].defined = 0;
+  fd->csyms[id].global = 0;
+  fd->csyms[id].is_func = 0;
   return id;
 }
 
-static size_t fd_begin_code(Fd *fd, const char *name) {
+static size_t fd_begin_code_ex(Fd *fd, const char *name, int global,
+                               int is_func) {
   size_t id = fd_codesym_get(fd, name);
   if (fd->failed) {
     return 0;
@@ -823,7 +849,13 @@ static size_t fd_begin_code(Fd *fd, const char *name) {
   }
   fd->csyms[id].off = fd->code.len;
   fd->csyms[id].defined = 1;
+  fd->csyms[id].global = global ? 1 : 0;
+  fd->csyms[id].is_func = is_func ? 1 : 0;
   return id;
+}
+
+static size_t fd_begin_code(Fd *fd, const char *name) {
+  return fd_begin_code_ex(fd, name, 0, 1);
 }
 
 static void fd_emit_call(Fd *fd, const char *name) {
@@ -940,17 +972,50 @@ static void fd_data_align(Fd *fd, size_t align) {
   }
 }
 
+static void fd_data_sym_add(Fd *fd, const char *name, size_t off,
+                            size_t size) {
+  if (fd->failed || name == NULL) {
+    return;
+  }
+  if (fd->n_dsyms == fd->cap_dsyms) {
+    size_t ncap = fd->cap_dsyms == 0 ? 32u : fd->cap_dsyms * 2u;
+    FdDataSym *grown =
+        (FdDataSym *)FD_REALLOC(fd->dsyms, ncap * sizeof(FdDataSym));
+    if (grown == NULL) {
+      fd_fail(fd, "out of memory");
+      return;
+    }
+    fd->dsyms = grown;
+    fd->cap_dsyms = ncap;
+  }
+  size_t n = strlen(name);
+  char *copy = (char *)FD_MALLOC(n + 1u);
+  if (copy == NULL) {
+    fd_fail(fd, "out of memory");
+    return;
+  }
+  memcpy(copy, name, n + 1u);
+  size_t id = fd->n_dsyms++;
+  fd->dsyms[id].name = copy;
+  fd->dsyms[id].off = off;
+  fd->dsyms[id].size = size;
+}
+
 static size_t fd_data_literal(Fd *fd, const char *name, const void *bytes,
                               size_t len, size_t *out_len) {
-  (void)name;
   size_t off = fd->data.len;
+  size_t stored = len;
   if (len == 0u) {
     (void)fd_data_zeros(fd, 1u);
+    stored = 1u;
   } else {
     (void)fd_data_append(fd, bytes, len);
   }
   if (out_len != NULL) {
     *out_len = len;
+  }
+  if (!fd->failed) {
+    fd_data_sym_add(fd, name, off, stored);
   }
   return off;
 }
@@ -1032,6 +1097,9 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
     fd_add_dreloc(fd, off, fd->str_data[i]);
     if (!fd->failed) {
       buf_patch64(&fd->data, off + 8u, (uint64_t)mod->strings[i].len);
+      char nm[64];
+      (void)snprintf(nm, sizeof(nm), "lang_str_desc_%zu", i);
+      fd_data_sym_add(fd, nm, off, 16u);
     }
   }
   if (fd->failed) {
@@ -1047,7 +1115,9 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
   /* Writable initialized state (0 in the file, materialised by the PT_LOAD)
    * lives in .data ahead of the zero-initialised .bss globals. */
   fd->off_heap_cur = fd_data_zeros(fd, 8u);
+  fd_data_sym_add(fd, "lang_heap_cur", fd->off_heap_cur, 8u);
   fd->off_heap_end = fd_data_zeros(fd, 8u);
+  fd_data_sym_add(fd, "lang_heap_end", fd->off_heap_end, 8u);
   fd_data_align(fd, 8u);
   if (fd->failed) {
     return 1;
@@ -1055,6 +1125,9 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
   fd->bss_start = fd->data.len;
   for (size_t i = 0; i < mod->n_globals; i++) {
     fd->global_off[i] = fd_data_zeros(fd, 8u);
+    char nm[64];
+    (void)snprintf(nm, sizeof(nm), "lang_global_%zu", i);
+    fd_data_sym_add(fd, nm, fd->global_off[i], 8u);
   }
   if (fd->failed || fd->data.oom) {
     if (!fd->failed) {
@@ -2193,6 +2266,49 @@ static void emit_builtin_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
   }
 }
 
+static uint32_t fn_decl_line(const LangIrFunction *fn) {
+  if (fn == NULL) {
+    return 1u;
+  }
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    if (fn->instrs[i].line != 0u) {
+      return fn->instrs[i].line;
+    }
+  }
+  return 1u;
+}
+
+static void fd_add_dfunc(Fd *fd, const char *name, size_t low_off,
+                         size_t high_off, uint32_t decl_line) {
+  if (fd->failed || high_off <= low_off) {
+    return;
+  }
+  if (fd->n_dfuncs == fd->cap_dfuncs) {
+    size_t ncap = fd->cap_dfuncs == 0 ? 16u : fd->cap_dfuncs * 2u;
+    FdFunc *grown =
+        (FdFunc *)FD_REALLOC(fd->dfuncs, ncap * sizeof(FdFunc));
+    if (grown == NULL) {
+      fd_fail(fd, "out of memory recording debug functions");
+      return;
+    }
+    fd->dfuncs = grown;
+    fd->cap_dfuncs = ncap;
+  }
+  const char *src = (name != NULL && name[0] != '\0') ? name : "?";
+  size_t n = strlen(src);
+  char *copy = (char *)FD_MALLOC(n + 1u);
+  if (copy == NULL) {
+    fd_fail(fd, "out of memory recording debug functions");
+    return;
+  }
+  memcpy(copy, src, n + 1u);
+  FdFunc *df = &fd->dfuncs[fd->n_dfuncs++];
+  df->name = copy;
+  df->low_off = low_off;
+  df->high_off = high_off;
+  df->decl_line = decl_line == 0u ? 1u : decl_line;
+}
+
 static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
   const LangIrFunction *fn = &mod->funcs[fi];
   EmitCtx g;
@@ -2203,6 +2319,8 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
   g.n_locals = fn->n_locals;
   const char *saved_fn = fd->cur_fn;
   fd->cur_fn = fn->name;
+  size_t start_off = fd->code.len;
+  uint32_t decl_line = fn_decl_line(fn);
   if (analyze_function(fd, mod, fn, &g.an) != 0) {
     goto cleanup;
   }
@@ -2238,7 +2356,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
   }
   char sym[160];
   fn_symbol_name(mod, fi, sym, sizeof(sym));
-  (void)fd_begin_code(fd, sym);
+  (void)fd_begin_code_ex(fd, sym, 1, 1);
   fd_plain(fd, TPL_PUSH_RBP);
   fd_plain(fd, TPL_MOV_RBP_RSP);
   if (g.framesize > 0) {
@@ -2729,6 +2847,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
     fd_plain(fd, TPL_MOV_RSP_RBP);
     fd_plain(fd, TPL_POP_RBP);
     fd_plain(fd, TPL_RET);
+    fd_add_dfunc(fd, fn->name, start_off, fd->code.len, decl_line);
     fd_end_debug_sequence(fd);
   }
 cleanup:
@@ -3043,7 +3162,7 @@ static void emit_traps(Fd *fd) {
 }
 
 static void emit_start(Fd *fd, const LangIrModule *mod, size_t main_idx) {
-  (void)fd_begin_code(fd, "_start");
+  (void)fd_begin_code_ex(fd, "_start", 1, 1);
   fd_plain(fd, TPL_XOR_EBP_EBP);
   fd_imm32(fd, TPL_AND_RSP_IMM32, (uint32_t)(int32_t)-16);
   if (mod->has_init) {
@@ -3091,6 +3210,14 @@ static void fd_free(Fd *fd) {
     free(fd->csyms[i].name);
   }
   free(fd->csyms);
+  for (size_t i = 0; i < fd->n_dsyms; i++) {
+    free(fd->dsyms[i].name);
+  }
+  free(fd->dsyms);
+  for (size_t i = 0; i < fd->n_dfuncs; i++) {
+    free(fd->dfuncs[i].name);
+  }
+  free(fd->dfuncs);
   free(fd->str_data);
   free(fd->str_desc);
   free(fd->global_off);
@@ -3099,8 +3226,8 @@ static void fd_free(Fd *fd) {
   memset(fd, 0, sizeof(*fd));
 }
 
-static int fd_build(const LangIrModule *mod, LangIrIssueList *issues,
-                    Fd *fd) {
+static int fd_build_ex(const LangIrModule *mod, LangIrIssueList *issues,
+                       Fd *fd, int include_startup) {
   memset(fd, 0, sizeof(*fd));
   fd->issues = issues;
   fd->source_path = mod->source_path;
@@ -3136,11 +3263,18 @@ static int fd_build(const LangIrModule *mod, LangIrIssueList *issues,
     return 1;
   }
   emit_traps(fd);
-  emit_start(fd, mod, (size_t)main_idx);
+  if (include_startup) {
+    emit_start(fd, mod, (size_t)main_idx);
+  }
   if (fd->failed) {
     return 1;
   }
   return 0;
+}
+
+static int fd_build(const LangIrModule *mod, LangIrIssueList *issues,
+                    Fd *fd) {
+  return fd_build_ex(mod, issues, fd, 1);
 }
 
 static int fd_resolve(Fd *fd, size_t code_off, size_t ro_off,
@@ -3260,8 +3394,9 @@ static const char *fd_debug_file_name(const char *source_path, char *buf,
   return debug_file;
 }
 
-static int fd_build_debug_line(Fd *fd, size_t code_off, uint8_t **out_buf,
-                               size_t *out_len, size_t *out_rows) {
+static int fd_build_debug_line(Fd *fd, int for_exec, size_t code_off,
+                               uint8_t **out_buf, size_t *out_len,
+                               size_t *out_rows) {
   *out_buf = NULL;
   *out_len = 0u;
   *out_rows = 0u;
@@ -3292,7 +3427,9 @@ static int fd_build_debug_line(Fd *fd, size_t code_off, uint8_t **out_buf,
     }
     return 1;
   }
-  uint64_t base = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)code_off;
+  uint64_t base = for_exec
+                      ? (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)code_off
+                      : 0u;
   uint64_t text_end = base + (uint64_t)fd->code.len;
   size_t ri = 0u;
   size_t added = 0u;
@@ -3566,7 +3703,7 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   uint8_t *debug_data = NULL;
   size_t debug_len = 0u;
   size_t debug_rows = 0u;
-  if (fd_build_debug_line(fd, code_off, &debug_data, &debug_len,
+  if (fd_build_debug_line(fd, 1, code_off, &debug_data, &debug_len,
                           &debug_rows) != 0) {
     return 1;
   }
@@ -3751,6 +3888,1032 @@ cleanup:
   return rc;
 }
 /* ---------------------------------------------------------------------- */
+/* Relocatable ELF64 ET_REL object writer                                 */
+/* ---------------------------------------------------------------------- */
+
+enum {
+  FDO_NULL = 0,
+  FDO_TEXT,
+  FDO_RODATA,
+  FDO_DATA,
+  FDO_BSS,
+  FDO_RELA_TEXT,
+  FDO_RELA_RODATA,
+  FDO_RELA_DATA,
+  FDO_SYMTAB,
+  FDO_STRTAB,
+  FDO_SHSTRTAB,
+  FDO_NOTE,
+  FDO_DEBUG_LINE,
+  FDO_DEBUG_INFO,
+  FDO_DEBUG_ABBREV,
+  FDO_DEBUG_STR,
+  FDO_EH_FRAME,
+  FDO_COUNT
+};
+
+typedef struct FdoSym {
+  uint32_t name;
+  uint8_t info;
+  uint8_t other;
+  uint16_t shndx;
+  uint64_t value;
+  uint64_t size;
+} FdoSym;
+
+typedef struct FdoSymTab {
+  FdoSym *v;
+  size_t n;
+  size_t cap;
+  Buf str;
+} FdoSymTab;
+
+static int fd_resolve_internal_code(Fd *fd) {
+  for (size_t i = 0; i < fd->n_fixups; i++) {
+    const FdFixup *f = &fd->fixups[i];
+    if (f->kind == FIX_LABEL) {
+      if (f->id >= fd->n_labels || fd->label_off[f->id] == SIZE_MAX) {
+        fd_fail(fd, "unresolved internal label");
+        return 1;
+      }
+      if (f->off > fd->code.len || fd->code.len - f->off < 4u) {
+        fd_fail(fd, "fixup offset out of range");
+        return 1;
+      }
+      int64_t disp = (int64_t)fd->label_off[f->id] -
+                     ((int64_t)f->off + 4) + f->addend;
+      if (disp < INT32_MIN || disp > INT32_MAX) {
+        fd_fail(fd, "branch out of range");
+        return 1;
+      }
+      buf_patch32(&fd->code, f->off, (uint32_t)(int32_t)disp);
+    } else if (f->kind == FIX_CSYM) {
+      if (f->id >= fd->n_csyms) {
+        fd_fail(fd, "invalid code symbol fixup");
+        return 1;
+      }
+      const FdCodeSym *cs = &fd->csyms[f->id];
+      if (!cs->defined) {
+        continue; /* leave zero for PLT32 relocation */
+      }
+      if (f->off > fd->code.len || fd->code.len - f->off < 4u) {
+        fd_fail(fd, "fixup offset out of range");
+        return 1;
+      }
+      int64_t disp = (int64_t)cs->off - ((int64_t)f->off + 4) + f->addend;
+      if (disp < INT32_MIN || disp > INT32_MAX) {
+        fd_fail(fd, "call out of range");
+        return 1;
+      }
+      buf_patch32(&fd->code, f->off, (uint32_t)(int32_t)disp);
+    } else {
+      if (f->off > fd->code.len || fd->code.len - f->off < 4u) {
+        fd_fail(fd, "fixup offset out of range");
+        return 1;
+      }
+    }
+  }
+  if (fd->code.oom) {
+    fd_fail(fd, "out of memory resolving fixups");
+    return 1;
+  }
+  return 0;
+}
+
+static size_t fd_find_dsym(const Fd *fd, size_t off) {
+  for (size_t i = 0; i < fd->n_dsyms; i++) {
+    if (fd->dsyms[i].off == off) {
+      return i;
+    }
+  }
+  return SIZE_MAX;
+}
+
+static int fd_data_off_section(const Fd *fd, size_t off, uint16_t *shndx,
+                               uint64_t *value) {
+  if (off < fd->rodata_len) {
+    *shndx = (uint16_t)FDO_RODATA;
+    *value = (uint64_t)off;
+    return 0;
+  }
+  if (off < fd->bss_start) {
+    *shndx = (uint16_t)FDO_DATA;
+    *value = (uint64_t)(off - fd->rodata_len);
+    return 0;
+  }
+  if (off < fd->data.len) {
+    *shndx = (uint16_t)FDO_BSS;
+    *value = (uint64_t)(off - fd->bss_start);
+    return 0;
+  }
+  return -1;
+}
+
+static int fdo_sym_add(Fd *fd, FdoSymTab *st, uint32_t name, uint8_t bind,
+                       uint8_t type, uint16_t shndx, uint64_t value,
+                       uint64_t size, size_t *out_idx) {
+  if (fd->failed) {
+    return 1;
+  }
+  if (st->n == st->cap) {
+    size_t ncap = st->cap == 0 ? 32u : st->cap * 2u;
+    FdoSym *grown = (FdoSym *)FD_REALLOC(st->v, ncap * sizeof(FdoSym));
+    if (grown == NULL) {
+      fd_fail(fd, "out of memory building ELF symbol table");
+      return 1;
+    }
+    st->v = grown;
+    st->cap = ncap;
+  }
+  FdoSym *e = &st->v[st->n];
+  e->name = name;
+  e->info = (uint8_t)(((unsigned)bind << 4) | ((unsigned)type & 0x0fu));
+  e->other = 0;
+  e->shndx = shndx;
+  e->value = value;
+  e->size = size;
+  if (out_idx != NULL) {
+    *out_idx = st->n;
+  }
+  st->n++;
+  return 0;
+}
+
+static int fdo_rela_add(Buf *b, uint64_t off, uint32_t sym, uint32_t type,
+                        int64_t addend) {
+  buf_u64(b, off);
+  buf_u64(b, ((uint64_t)sym << 32) | (uint64_t)type);
+  buf_u64(b, (uint64_t)addend);
+  return b->oom ? 1 : 0;
+}
+
+static size_t fdo_place_section(Buf *out, const uint8_t *data, size_t len,
+                                size_t align) {
+  if (out->oom) {
+    return 0;
+  }
+  size_t target = 0;
+  if (align_up_checked(out->len, align, &target) != 0) {
+    out->oom = 1;
+    return 0;
+  }
+  if (target > out->len && buf_zeros(out, target - out->len) != 0) {
+    return 0;
+  }
+  size_t off = out->len;
+  if (len > 0u && data != NULL && buf_append(out, data, len) != 0) {
+    return 0;
+  }
+  return off;
+}
+
+typedef struct FdoDwarf {
+  uint8_t *info;
+  size_t info_len;
+  uint8_t *abbrev;
+  size_t abbrev_len;
+  uint8_t *str;
+  size_t str_len;
+  uint8_t *eh_frame;
+  size_t eh_frame_len;
+} FdoDwarf;
+
+static void fdo_dwarf_free(FdoDwarf *d) {
+  if (d->info != NULL) {
+    dwarf_info_free_buffer(d->info);
+  }
+  if (d->abbrev != NULL) {
+    dwarf_info_free_buffer(d->abbrev);
+  }
+  if (d->str != NULL) {
+    dwarf_info_free_buffer(d->str);
+  }
+  if (d->eh_frame != NULL) {
+    dwarf_info_free_buffer(d->eh_frame);
+  }
+  memset(d, 0, sizeof(*d));
+}
+
+static int fd_build_object_dwarf(Fd *fd, FdoDwarf *out) {
+  memset(out, 0, sizeof(*out));
+  size_t nf = fd->n_dfuncs;
+  DwarfFuncInfo *fi = NULL;
+  if (nf > 0u) {
+    fi = (DwarfFuncInfo *)FD_CALLOC(nf, sizeof(DwarfFuncInfo));
+    if (fi == NULL) {
+      fd_fail(fd, "out of memory building DWARF info");
+      return 1;
+    }
+    for (size_t i = 0; i < nf; i++) {
+      const FdFunc *df = &fd->dfuncs[i];
+      fi[i].name = df->name;
+      fi[i].low_pc = (uint64_t)df->low_off;
+      fi[i].high_pc = (uint64_t)df->high_off;
+      fi[i].decl_file = 1u;
+      fi[i].decl_line = df->decl_line;
+      fi[i].body_pc = (uint64_t)df->low_off;
+      fi[i].frame_size = 0u;
+    }
+  }
+  char rel_buf[512];
+  const char *debug_file =
+      fd_debug_file_name(fd->source_path, rel_buf, sizeof(rel_buf));
+  DwarfInfoModule mod;
+  memset(&mod, 0, sizeof(mod));
+  mod.arch = DWARF_ARCH_X86_64;
+  mod.source_name = debug_file;
+  mod.comp_dir = ".";
+  mod.text_low = 0u;
+  mod.text_high = (uint64_t)fd->code.len;
+  mod.funcs = fi;
+  mod.n_funcs = nf;
+  int rc = dwarf_info_build(&mod, &out->info, &out->info_len, &out->abbrev,
+                            &out->abbrev_len, &out->str, &out->str_len,
+                            &out->eh_frame, &out->eh_frame_len);
+  free(fi);
+  if (rc != 0) {
+    fdo_dwarf_free(out);
+    fd_fail(fd, "failed to build DWARF info/unwind sections");
+    return 1;
+  }
+  return 0;
+}
+
+static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
+  *out_buf = NULL;
+  *out_len = 0u;
+  if (fd->rodata_len > fd->data.len || fd->bss_start < fd->rodata_len ||
+      fd->bss_start > fd->data.len) {
+    fd_fail(fd, "invalid data section split");
+    return 1;
+  }
+  if (fd->code.len > 0u && fd->code.data == NULL) {
+    fd_fail(fd, "missing code buffer");
+    return 1;
+  }
+  if (fd_resolve_internal_code(fd) != 0) {
+    return 1;
+  }
+  FdoSymTab st;
+  memset(&st, 0, sizeof(st));
+  buf_u8(&st.str, 0u);
+  if (st.str.oom) {
+    fd_fail(fd, "out of memory building ELF symbol table");
+    return 1;
+  }
+  int rc = 1;
+  const char *err = NULL;
+  size_t *data_idx = NULL;
+  size_t *code_idx = NULL;
+  Buf rela_text;
+  Buf rela_rodata;
+  Buf rela_data;
+  Buf symtab;
+  Buf shstr;
+  Buf out;
+  memset(&rela_text, 0, sizeof(rela_text));
+  memset(&rela_rodata, 0, sizeof(rela_rodata));
+  memset(&rela_data, 0, sizeof(rela_data));
+  memset(&symtab, 0, sizeof(symtab));
+  memset(&shstr, 0, sizeof(shstr));
+  memset(&out, 0, sizeof(out));
+  uint8_t *debug_data = NULL;
+  size_t debug_len = 0u;
+  size_t debug_rows = 0u;
+  FdoDwarf dw;
+  memset(&dw, 0, sizeof(dw));
+
+  /* Build symbol table. */
+  if (fdo_sym_add(fd, &st, 0u, 0u, 0u, 0u, 0u, 0u, NULL) != 0) {
+    goto cleanup;
+  }
+  for (int sec = FDO_TEXT; sec <= FDO_BSS; sec++) {
+    if (fdo_sym_add(fd, &st, 0u, 0u, 3u, (uint16_t)sec, 0u, 0u, NULL) != 0) {
+      goto cleanup;
+    }
+  }
+  data_idx = (size_t *)FD_CALLOC(fd->n_dsyms == 0u ? 1u : fd->n_dsyms,
+                                 sizeof(size_t));
+  code_idx = (size_t *)FD_CALLOC(fd->n_csyms == 0u ? 1u : fd->n_csyms,
+                                 sizeof(size_t));
+  if (data_idx == NULL || code_idx == NULL) {
+    err = "out of memory building ELF symbol table";
+    goto cleanup;
+  }
+  for (size_t i = 0; i < fd->n_dsyms; i++) {
+    const FdDataSym *ds = &fd->dsyms[i];
+    uint16_t shndx = 0u;
+    uint64_t value = 0u;
+    if (fd_data_off_section(fd, ds->off, &shndx, &value) != 0) {
+      err = "data symbol out of range";
+      goto cleanup;
+    }
+    uint32_t name = fd_strtab_add(&st.str, ds->name);
+    if (st.str.oom ||
+        fdo_sym_add(fd, &st, name, 0u, 1u, shndx, value, ds->size,
+                    &data_idx[i]) != 0) {
+      err = "out of memory building ELF symbol table";
+      goto cleanup;
+    }
+  }
+  /* Local code symbols first (ELF requires locals before globals). */
+  for (size_t i = 0; i < fd->n_csyms; i++) {
+    const FdCodeSym *cs = &fd->csyms[i];
+    code_idx[i] = SIZE_MAX;
+    if (!cs->defined || cs->global) {
+      continue;
+    }
+    uint32_t name = fd_strtab_add(&st.str, cs->name);
+    if (st.str.oom ||
+        fdo_sym_add(fd, &st, name, 0u, cs->is_func ? 2u : 0u,
+                    (uint16_t)FDO_TEXT, (uint64_t)cs->off, 0u,
+                    &code_idx[i]) != 0) {
+      err = "out of memory building ELF symbol table";
+      goto cleanup;
+    }
+  }
+  uint32_t first_global = (uint32_t)st.n;
+  for (size_t i = 0; i < fd->n_csyms; i++) {
+    const FdCodeSym *cs = &fd->csyms[i];
+    if (cs->defined && cs->global) {
+      uint32_t name = fd_strtab_add(&st.str, cs->name);
+      if (st.str.oom ||
+          fdo_sym_add(fd, &st, name, 1u, cs->is_func ? 2u : 0u,
+                      (uint16_t)FDO_TEXT, (uint64_t)cs->off, 0u,
+                      &code_idx[i]) != 0) {
+        err = "out of memory building ELF symbol table";
+        goto cleanup;
+      }
+    } else if (!cs->defined) {
+      uint32_t name = fd_strtab_add(&st.str, cs->name);
+      if (st.str.oom ||
+          fdo_sym_add(fd, &st, name, 1u, 0u, 0u, 0u, 0u, &code_idx[i]) != 0) {
+        err = "out of memory building ELF symbol table";
+        goto cleanup;
+      }
+    }
+  }
+  if (st.str.oom) {
+    err = "out of memory building ELF string table";
+    goto cleanup;
+  }
+
+  /* Text relocations: RIP-relative data references and external calls. */
+  for (size_t i = 0; i < fd->n_fixups; i++) {
+    const FdFixup *f = &fd->fixups[i];
+    if (f->kind == FIX_DATA_RIP) {
+      size_t di = fd_find_dsym(fd, f->id);
+      if (di == SIZE_MAX) {
+        err = "missing data symbol for relocation";
+        goto cleanup;
+      }
+      if (fdo_rela_add(&rela_text, (uint64_t)f->off,
+                       (uint32_t)data_idx[di], 2u,
+                       f->addend - 4) != 0) {
+        err = "out of memory building ELF relocations";
+        goto cleanup;
+      }
+    } else if (f->kind == FIX_CSYM) {
+      if (f->id >= fd->n_csyms) {
+        err = "invalid code symbol fixup";
+        goto cleanup;
+      }
+      if (fd->csyms[f->id].defined) {
+        continue;
+      }
+      if (code_idx[f->id] == SIZE_MAX) {
+        err = "unresolved external symbol";
+        goto cleanup;
+      }
+      if (fdo_rela_add(&rela_text, (uint64_t)f->off,
+                       (uint32_t)code_idx[f->id], 4u,
+                       f->addend - 4) != 0) {
+        err = "out of memory building ELF relocations";
+        goto cleanup;
+      }
+    }
+  }
+  /* Data pointer relocations (string descriptors, etc.). */
+  for (size_t i = 0; i < fd->n_drelocs; i++) {
+    const FdDataReloc *dr = &fd->drelocs[i];
+    if (dr->at > fd->data.len || fd->data.len - dr->at < 8u) {
+      err = "data relocation out of range";
+      goto cleanup;
+    }
+    if (dr->at >= fd->bss_start) {
+      err = "data relocation in .bss";
+      goto cleanup;
+    }
+    Buf *rb = &rela_data;
+    if (dr->at < fd->rodata_len) {
+      if (dr->at > fd->rodata_len || fd->rodata_len - dr->at < 8u) {
+        err = "data relocation crosses section boundary";
+        goto cleanup;
+      }
+      rb = &rela_rodata;
+    } else if (dr->at > fd->bss_start || fd->bss_start - dr->at < 8u) {
+      err = "data relocation crosses section boundary";
+      goto cleanup;
+    }
+    size_t ti = fd_find_dsym(fd, dr->target);
+    if (ti == SIZE_MAX) {
+      err = "missing data relocation target symbol";
+      goto cleanup;
+    }
+    if (fdo_rela_add(rb, (uint64_t)dr->at, (uint32_t)data_idx[ti], 1u,
+                     0) != 0) {
+      err = "out of memory building ELF relocations";
+      goto cleanup;
+    }
+  }
+  if (rela_text.oom || rela_rodata.oom || rela_data.oom) {
+    err = "out of memory building ELF relocations";
+    goto cleanup;
+  }
+
+  /* Serialize symbol table. */
+  for (size_t i = 0; i < st.n; i++) {
+    const FdoSym *e = &st.v[i];
+    buf_u32(&symtab, e->name);
+    buf_u8(&symtab, e->info);
+    buf_u8(&symtab, e->other);
+    buf_u16(&symtab, e->shndx);
+    buf_u64(&symtab, e->value);
+    buf_u64(&symtab, e->size);
+  }
+  if (symtab.oom) {
+    err = "out of memory building ELF symbol table";
+    goto cleanup;
+  }
+
+  /* Section-name string table. */
+  static const char *const secnames[FDO_COUNT] = {
+      "",          ".text",        ".rodata",     ".data",
+      ".bss",      ".rela.text",   ".rela.rodata", ".rela.data",
+      ".symtab",   ".strtab",      ".shstrtab",   ".note.GNU-stack",
+      ".debug_line", ".debug_info", ".debug_abbrev", ".debug_str",
+      ".eh_frame"};
+  uint32_t shname[FDO_COUNT];
+  shname[FDO_NULL] = 0u;
+  buf_u8(&shstr, 0u);
+  for (int i = 1; i < FDO_COUNT; i++) {
+    shname[i] = fd_strtab_add(&shstr, secnames[i]);
+  }
+  if (shstr.oom) {
+    err = "out of memory writing ELF section names";
+    goto cleanup;
+  }
+
+  /* Debug/unwind metadata uses .text-relative addresses for objects. */
+  if (fd_build_debug_line(fd, 0, 0u, &debug_data, &debug_len,
+                          &debug_rows) != 0) {
+    err = "failed to build DWARF debug line section";
+    goto cleanup;
+  }
+  if (fd_build_object_dwarf(fd, &dw) != 0) {
+    err = "failed to build DWARF info/unwind sections";
+    goto cleanup;
+  }
+  fd->stats.debug_line_bytes = debug_len;
+  fd->stats.debug_rows = debug_rows;
+  fd->stats.code_bytes = fd->code.len;
+  fd->stats.rodata_bytes = fd->rodata_len;
+  fd->stats.data_bytes = fd->bss_start - fd->rodata_len;
+  fd->stats.bss_bytes = fd->data.len - fd->bss_start;
+
+  /* Lay out file contents. */
+  if (buf_zeros(&out, 64u) != 0) {
+    err = "out of memory writing ELF object";
+    goto cleanup;
+  }
+  size_t text_off = fdo_place_section(&out, fd->code.data, fd->code.len, 16u);
+  size_t rodata_off = fdo_place_section(&out, fd->data.data, fd->rodata_len,
+                                        8u);
+  size_t data_len = fd->bss_start - fd->rodata_len;
+  const uint8_t *data_ptr =
+      data_len > 0u ? fd->data.data + fd->rodata_len : NULL;
+  size_t data_off = fdo_place_section(&out, data_ptr, data_len, 8u);
+  size_t bss_off = 0u;
+  if (align_up_checked(out.len, 8u, &bss_off) != 0) {
+    err = "ELF object layout overflow";
+    goto cleanup;
+  }
+  if (bss_off > out.len && buf_zeros(&out, bss_off - out.len) != 0) {
+    err = "out of memory writing ELF object";
+    goto cleanup;
+  }
+  size_t rela_text_off =
+      fdo_place_section(&out, rela_text.data, rela_text.len, 8u);
+  size_t rela_rodata_off =
+      fdo_place_section(&out, rela_rodata.data, rela_rodata.len, 8u);
+  size_t rela_data_off =
+      fdo_place_section(&out, rela_data.data, rela_data.len, 8u);
+  size_t symtab_off =
+      fdo_place_section(&out, symtab.data, symtab.len, 8u);
+  size_t strtab_off =
+      fdo_place_section(&out, st.str.data, st.str.len, 1u);
+  size_t shstr_off =
+      fdo_place_section(&out, shstr.data, shstr.len, 1u);
+  size_t note_off = out.len;
+  size_t debug_off =
+      fdo_place_section(&out, debug_data, debug_len, 1u);
+  size_t info_off =
+      fdo_place_section(&out, dw.info, dw.info_len, 1u);
+  size_t abbrev_off =
+      fdo_place_section(&out, dw.abbrev, dw.abbrev_len, 1u);
+  size_t debug_str_off =
+      fdo_place_section(&out, dw.str, dw.str_len, 1u);
+  size_t eh_off =
+      fdo_place_section(&out, dw.eh_frame, dw.eh_frame_len, 8u);
+  size_t shoff = 0u;
+  if (align_up_checked(out.len, 8u, &shoff) != 0 ||
+      (shoff > out.len && buf_zeros(&out, shoff - out.len) != 0) ||
+      buf_zeros(&out, (size_t)FDO_COUNT * 64u) != 0 || out.oom) {
+    err = "out of memory writing ELF object";
+    goto cleanup;
+  }
+  size_t bss_len = fd->data.len - fd->bss_start;
+  size_t sh = shoff;
+  fd_write_shdr(&out, sh + (size_t)FDO_TEXT * 64u, shname[FDO_TEXT], 1u,
+                6u, (uint64_t)text_off, (uint64_t)fd->code.len, 0u, 0u, 16u,
+                0u);
+  fd_write_shdr(&out, sh + (size_t)FDO_RODATA * 64u,
+                shname[FDO_RODATA], 1u, 2u, (uint64_t)rodata_off,
+                (uint64_t)fd->rodata_len, 0u, 0u, 8u, 0u);
+  fd_write_shdr(&out, sh + (size_t)FDO_DATA * 64u, shname[FDO_DATA], 1u,
+                3u, (uint64_t)data_off, (uint64_t)data_len, 0u, 0u, 8u, 0u);
+  fd_write_shdr(&out, sh + (size_t)FDO_BSS * 64u, shname[FDO_BSS], 8u, 3u,
+                (uint64_t)bss_off, (uint64_t)bss_len, 0u, 0u, 8u, 0u);
+  fd_write_shdr(&out, sh + (size_t)FDO_RELA_TEXT * 64u,
+                shname[FDO_RELA_TEXT], 4u, 0x40u, (uint64_t)rela_text_off,
+                (uint64_t)rela_text.len, (uint32_t)FDO_SYMTAB,
+                (uint32_t)FDO_TEXT, 8u, 24u);
+  fd_write_shdr(&out, sh + (size_t)FDO_RELA_RODATA * 64u,
+                shname[FDO_RELA_RODATA], 4u, 0x40u,
+                (uint64_t)rela_rodata_off, (uint64_t)rela_rodata.len,
+                (uint32_t)FDO_SYMTAB, (uint32_t)FDO_RODATA, 8u, 24u);
+  fd_write_shdr(&out, sh + (size_t)FDO_RELA_DATA * 64u,
+                shname[FDO_RELA_DATA], 4u, 0x40u, (uint64_t)rela_data_off,
+                (uint64_t)rela_data.len, (uint32_t)FDO_SYMTAB,
+                (uint32_t)FDO_DATA, 8u, 24u);
+  fd_write_shdr(&out, sh + (size_t)FDO_SYMTAB * 64u, shname[FDO_SYMTAB],
+                2u, 0u, (uint64_t)symtab_off, (uint64_t)symtab.len,
+                (uint32_t)FDO_STRTAB, first_global, 8u, 24u);
+  fd_write_shdr(&out, sh + (size_t)FDO_STRTAB * 64u, shname[FDO_STRTAB],
+                3u, 0u, (uint64_t)strtab_off, (uint64_t)st.str.len, 0u, 0u, 1u,
+                0u);
+  fd_write_shdr(&out, sh + (size_t)FDO_SHSTRTAB * 64u,
+                shname[FDO_SHSTRTAB], 3u, 0u, (uint64_t)shstr_off,
+                (uint64_t)shstr.len, 0u, 0u, 1u, 0u);
+  fd_write_shdr(&out, sh + (size_t)FDO_NOTE * 64u, shname[FDO_NOTE], 1u,
+                0u, (uint64_t)note_off, 0u, 0u, 0u, 1u, 0u);
+  fd_write_shdr(&out, sh + (size_t)FDO_DEBUG_LINE * 64u,
+                shname[FDO_DEBUG_LINE], 1u, 0u, (uint64_t)debug_off,
+                (uint64_t)debug_len, 0u, 0u, 1u, 0u);
+  fd_write_shdr(&out, sh + (size_t)FDO_DEBUG_INFO * 64u,
+                shname[FDO_DEBUG_INFO], 1u, 0u, (uint64_t)info_off,
+                (uint64_t)dw.info_len, 0u, 0u, 1u, 0u);
+  fd_write_shdr(&out, sh + (size_t)FDO_DEBUG_ABBREV * 64u,
+                shname[FDO_DEBUG_ABBREV], 1u, 0u, (uint64_t)abbrev_off,
+                (uint64_t)dw.abbrev_len, 0u, 0u, 1u, 0u);
+  fd_write_shdr(&out, sh + (size_t)FDO_DEBUG_STR * 64u,
+                shname[FDO_DEBUG_STR], 1u, 0u, (uint64_t)debug_str_off,
+                (uint64_t)dw.str_len, 0u, 0u, 1u, 0u);
+  fd_write_shdr(&out, sh + (size_t)FDO_EH_FRAME * 64u,
+                shname[FDO_EH_FRAME], 1u, 0u, (uint64_t)eh_off,
+                (uint64_t)dw.eh_frame_len, 0u, 0u, 8u, 0u);
+  if (out.oom || fd->failed || out.len < (size_t)FDO_COUNT * 64u + 64u ||
+      shoff > out.len || out.len - shoff < (size_t)FDO_COUNT * 64u) {
+    err = "out of memory writing ELF object";
+    goto cleanup;
+  }
+  static const uint8_t ehdr[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0,
+                                   0,    0,   0,   0,   0, 0, 0, 0};
+  memcpy(out.data, ehdr, sizeof(ehdr));
+  buf_patch16(&out, 16u, 1u);  /* ET_REL */
+  buf_patch16(&out, 18u, 62u); /* EM_X86_64 */
+  buf_patch32(&out, 20u, 1u);
+  buf_patch64(&out, 24u, 0u);
+  buf_patch64(&out, 32u, 0u);
+  buf_patch64(&out, 40u, (uint64_t)shoff);
+  buf_patch32(&out, 48u, 0u);
+  buf_patch16(&out, 52u, 64u);
+  buf_patch16(&out, 54u, 0u);
+  buf_patch16(&out, 56u, 0u);
+  buf_patch16(&out, 58u, 64u);
+  buf_patch16(&out, 60u, (uint16_t)FDO_COUNT);
+  buf_patch16(&out, 62u, (uint16_t)FDO_SHSTRTAB);
+  if (out.oom) {
+    err = "out of memory writing ELF object";
+    goto cleanup;
+  }
+  *out_buf = out.data;
+  *out_len = out.len;
+  out.data = NULL;
+  out.len = 0u;
+  out.cap = 0u;
+  rc = 0;
+cleanup:
+  if (rc != 0) {
+    if (!fd->failed) {
+      fd_fail(fd, err != NULL ? err : "out of memory writing ELF object");
+    }
+  }
+  buf_free(&out);
+  buf_free(&shstr);
+  buf_free(&symtab);
+  buf_free(&rela_data);
+  buf_free(&rela_rodata);
+  buf_free(&rela_text);
+  buf_free(&st.str);
+  free(st.v);
+  free(data_idx);
+  free(code_idx);
+  if (debug_data != NULL) {
+    dwarf_line_free_buffer(debug_data);
+  }
+  fdo_dwarf_free(&dw);
+  return rc;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Deterministic GAS (AT&T) assembly writer                               */
+/* ---------------------------------------------------------------------- */
+
+typedef struct FdAsmReloc {
+  size_t off;
+  int kind; /* 0 = external code symbol, 1 = data reference */
+  size_t id;
+  int64_t addend;
+} FdAsmReloc;
+
+typedef struct FdAsmSymRef {
+  size_t off;
+  size_t id;
+} FdAsmSymRef;
+
+static int fd_asm_symref_cmp(const void *a, const void *b) {
+  const FdAsmSymRef *pa = (const FdAsmSymRef *)a;
+  const FdAsmSymRef *pb = (const FdAsmSymRef *)b;
+  if (pa->off < pb->off) {
+    return -1;
+  }
+  if (pa->off > pb->off) {
+    return 1;
+  }
+  if (pa->id < pb->id) {
+    return -1;
+  }
+  if (pa->id > pb->id) {
+    return 1;
+  }
+  return 0;
+}
+
+static int fd_asm_reloc_cmp(const void *a, const void *b) {
+  const FdAsmReloc *pa = (const FdAsmReloc *)a;
+  const FdAsmReloc *pb = (const FdAsmReloc *)b;
+  if (pa->off < pb->off) {
+    return -1;
+  }
+  if (pa->off > pb->off) {
+    return 1;
+  }
+  if (pa->kind < pb->kind) {
+    return -1;
+  }
+  if (pa->kind > pb->kind) {
+    return 1;
+  }
+  if (pa->id < pb->id) {
+    return -1;
+  }
+  if (pa->id > pb->id) {
+    return 1;
+  }
+  return 0;
+}
+
+static void asm_emit_bytes(FILE *out, const uint8_t *data, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    fputs("\t.byte ", out);
+    size_t line = n - i < 16u ? n - i : 16u;
+    for (size_t k = 0; k < line; k++) {
+      if (k > 0) {
+        fputc(',', out);
+      }
+      fprintf(out, "0x%02x", (unsigned)data[i + k]);
+    }
+    fputc('\n', out);
+    i += line;
+  }
+}
+
+static int fd_asm_emit_pc32(FILE *out, const char *name, int64_t addend) {
+  int64_t adj = addend - 4;
+  if (adj == 0) {
+    return fprintf(out, "\t.long %s - .\n", name) < 0 ? 1 : 0;
+  }
+  if (adj > 0) {
+    return fprintf(out, "\t.long %s + %lld - .\n", name,
+                   (long long)adj) < 0
+               ? 1
+               : 0;
+  }
+  return fprintf(out, "\t.long %s - %lld - .\n", name,
+                 (long long)(-adj)) < 0
+             ? 1
+             : 0;
+}
+
+static const char *fd_dsym_name(const Fd *fd, size_t off) {
+  size_t i = fd_find_dsym(fd, off);
+  return i == SIZE_MAX ? NULL : fd->dsyms[i].name;
+}
+
+static int fd_asm_emit_data_section(Fd *fd, FILE *out, const char *secname,
+                                    size_t start, size_t end, int is_bss,
+                                    const FdAsmSymRef *ds_order,
+                                    size_t n_ds, const FdAsmReloc *rel_order,
+                                    size_t n_rel) {
+  if (fprintf(out, "\t.section %s\n", secname) < 0) {
+    return 1;
+  }
+  size_t di = 0u;
+  size_t ri = 0u;
+  size_t cur = start;
+  while (cur < end) {
+    while (di < n_ds && fd->dsyms[ds_order[di].id].off < cur) {
+      di++;
+    }
+    while (ri < n_rel && rel_order[ri].off < cur) {
+      ri++;
+    }
+    size_t next_sym = di < n_ds ? fd->dsyms[ds_order[di].id].off : end;
+    size_t next_rel = ri < n_rel ? rel_order[ri].off : end;
+    size_t stop = next_sym < next_rel ? next_sym : next_rel;
+    if (stop > end) {
+      stop = end;
+    }
+    if (stop > cur) {
+      if (is_bss) {
+        if (fprintf(out, "\t.zero %zu\n", stop - cur) < 0) {
+          return 1;
+        }
+      } else {
+        asm_emit_bytes(out, fd->data.data + cur, stop - cur);
+      }
+      cur = stop;
+      if (cur >= end) {
+        break;
+      }
+    }
+    int emitted = 0;
+    while (di < n_ds && fd->dsyms[ds_order[di].id].off == cur) {
+      if (fprintf(out, "%s:\n", fd->dsyms[ds_order[di].id].name) < 0) {
+        return 1;
+      }
+      di++;
+      emitted = 1;
+    }
+    if (ri < n_rel && rel_order[ri].off == cur) {
+      if (is_bss) {
+        fd_fail(fd, "data relocation in .bss in assembly output");
+        return 1;
+      }
+      if (end - cur < 8u) {
+        fd_fail(fd, "data relocation out of range in assembly output");
+        return 1;
+      }
+      const char *target = fd_dsym_name(fd, rel_order[ri].id);
+      if (target == NULL) {
+        fd_fail(fd, "missing data relocation target in assembly output");
+        return 1;
+      }
+      if (fprintf(out, "\t.quad %s\n", target) < 0) {
+        return 1;
+      }
+      ri++;
+      cur += 8u;
+      emitted = 1;
+    }
+    if (!emitted && stop == cur) {
+      fd_fail(fd, "internal assembly layout failure");
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int fd_write_asm(Fd *fd, FILE *out) {
+  if (fd_resolve_internal_code(fd) != 0) {
+    return 1;
+  }
+  /* Collect and sort code-symbol and relocation events. */
+  FdAsmSymRef *cs_order = (FdAsmSymRef *)FD_CALLOC(
+      fd->n_csyms == 0u ? 1u : fd->n_csyms, sizeof(FdAsmSymRef));
+  FdAsmSymRef *ds_order = (FdAsmSymRef *)FD_CALLOC(
+      fd->n_dsyms == 0u ? 1u : fd->n_dsyms, sizeof(FdAsmSymRef));
+  FdAsmReloc *dre_order = (FdAsmReloc *)FD_CALLOC(
+      fd->n_drelocs == 0u ? 1u : fd->n_drelocs, sizeof(FdAsmReloc));
+  /* Upper bound: every fixup may need a relocation (external/data only). */
+  FdAsmReloc *rel_order = (FdAsmReloc *)FD_CALLOC(
+      fd->n_fixups == 0u ? 1u : fd->n_fixups, sizeof(FdAsmReloc));
+  if (cs_order == NULL || ds_order == NULL || dre_order == NULL ||
+      rel_order == NULL) {
+    fd_fail(fd, "out of memory emitting assembly");
+    free(cs_order);
+    free(ds_order);
+    free(dre_order);
+    free(rel_order);
+    return 1;
+  }
+  size_t n_cs = 0u;
+  for (size_t i = 0; i < fd->n_csyms; i++) {
+    if (fd->csyms[i].defined) {
+      cs_order[n_cs].off = fd->csyms[i].off;
+      cs_order[n_cs].id = i;
+      n_cs++;
+    }
+  }
+  qsort(cs_order, n_cs, sizeof(FdAsmSymRef), fd_asm_symref_cmp);
+  size_t n_ds = 0u;
+  for (size_t i = 0; i < fd->n_dsyms; i++) {
+    ds_order[n_ds].off = fd->dsyms[i].off;
+    ds_order[n_ds].id = i;
+    n_ds++;
+  }
+  qsort(ds_order, n_ds, sizeof(FdAsmSymRef), fd_asm_symref_cmp);
+  size_t n_dre = 0u;
+  for (size_t i = 0; i < fd->n_drelocs; i++) {
+    dre_order[n_dre].off = fd->drelocs[i].at;
+    dre_order[n_dre].kind = 1;
+    dre_order[n_dre].id = fd->drelocs[i].target;
+    dre_order[n_dre].addend = 0;
+    n_dre++;
+  }
+  qsort(dre_order, n_dre, sizeof(FdAsmReloc), fd_asm_reloc_cmp);
+  size_t n_rel = 0u;
+  for (size_t i = 0; i < fd->n_fixups; i++) {
+    const FdFixup *f = &fd->fixups[i];
+    if (f->kind == FIX_DATA_RIP) {
+      rel_order[n_rel].off = f->off;
+      rel_order[n_rel].kind = 1;
+      rel_order[n_rel].id = f->id;
+      rel_order[n_rel].addend = f->addend;
+      n_rel++;
+    } else if (f->kind == FIX_CSYM && f->id < fd->n_csyms &&
+               !fd->csyms[f->id].defined) {
+      rel_order[n_rel].off = f->off;
+      rel_order[n_rel].kind = 0;
+      rel_order[n_rel].id = f->id;
+      rel_order[n_rel].addend = f->addend;
+      n_rel++;
+    }
+  }
+  qsort(rel_order, n_rel, sizeof(FdAsmReloc), fd_asm_reloc_cmp);
+  for (size_t i = 1; i < n_rel; i++) {
+    if (rel_order[i].off == rel_order[i - 1].off) {
+      fd_fail(fd, "overlapping relocations in assembly output");
+      goto fail;
+    }
+  }
+
+  if (fputs("\t.text\n", out) == EOF) {
+    goto io_fail;
+  }
+  size_t ci = 0u;
+  size_t ri = 0u;
+  size_t cur = 0u;
+  while (cur < fd->code.len || ci < n_cs || ri < n_rel) {
+    size_t next = fd->code.len;
+    if (ci < n_cs && cs_order[ci].off < next) {
+      next = cs_order[ci].off;
+    }
+    if (ri < n_rel && rel_order[ri].off < next) {
+      next = rel_order[ri].off;
+    }
+    if (next > fd->code.len) {
+      fd_fail(fd, "assembly symbol/relocation out of range");
+      goto fail;
+    }
+    if (next > cur) {
+      asm_emit_bytes(out, fd->code.data + cur, next - cur);
+      cur = next;
+    }
+    int emitted = 0;
+    while (ci < n_cs && cs_order[ci].off == cur) {
+      const FdCodeSym *cs = &fd->csyms[cs_order[ci].id];
+      if (cs->global && fprintf(out, "\t.globl %s\n", cs->name) < 0) {
+        goto io_fail;
+      }
+      if (cs->is_func && fprintf(out, "\t.type %s, @function\n", cs->name) < 0) {
+        goto io_fail;
+      }
+      if (fprintf(out, "%s:\n", cs->name) < 0) {
+        goto io_fail;
+      }
+      ci++;
+      emitted = 1;
+    }
+    if (ri < n_rel && rel_order[ri].off == cur) {
+      const FdAsmReloc *r = &rel_order[ri];
+      if (r->off > fd->code.len || fd->code.len - r->off < 4u) {
+        fd_fail(fd, "relocation offset out of range in assembly output");
+        goto fail;
+      }
+      if (r->kind == 0) {
+        const FdCodeSym *cs = &fd->csyms[r->id];
+        if (cs->name == NULL) {
+          fd_fail(fd, "missing external symbol in assembly output");
+          goto fail;
+        }
+        if (fd_asm_emit_pc32(out, cs->name, r->addend) != 0) {
+          goto io_fail;
+        }
+      } else {
+        const char *target = fd_dsym_name(fd, r->id);
+        if (target == NULL) {
+          fd_fail(fd, "missing data symbol in assembly output");
+          goto fail;
+        }
+        if (fd_asm_emit_pc32(out, target, r->addend) != 0) {
+          goto io_fail;
+        }
+      }
+      cur = r->off + 4u;
+      ri++;
+      emitted = 1;
+    }
+    if (!emitted) {
+      if (next == cur && cur < fd->code.len) {
+        fd_fail(fd, "internal assembly layout failure");
+        goto fail;
+      }
+      if (cur >= fd->code.len && ci >= n_cs && ri >= n_rel) {
+        break;
+      }
+      if (next == cur) {
+        break;
+      }
+    }
+  }
+  if (ferror(out)) {
+    goto io_fail;
+  }
+
+  if (fd_asm_emit_data_section(fd, out, ".rodata", 0u, fd->rodata_len, 0,
+                               ds_order, n_ds, dre_order, n_dre) != 0) {
+    if (fd->failed) {
+      goto fail;
+    }
+    goto io_fail;
+  }
+  if (fd_asm_emit_data_section(fd, out, ".data", fd->rodata_len,
+                               fd->bss_start, 0, ds_order, n_ds, dre_order,
+                               n_dre) != 0) {
+    if (fd->failed) {
+      goto fail;
+    }
+    goto io_fail;
+  }
+  if (fd_asm_emit_data_section(fd, out, ".bss", fd->bss_start,
+                               fd->data.len, 1, ds_order, n_ds, dre_order,
+                               n_dre) != 0) {
+    if (fd->failed) {
+      goto fail;
+    }
+    goto io_fail;
+  }
+  if (fputs("\t.section .note.GNU-stack,\"\",@progbits\n", out) == EOF ||
+      ferror(out)) {
+    goto io_fail;
+  }
+  free(cs_order);
+  free(ds_order);
+  free(dre_order);
+  free(rel_order);
+  return 0;
+
+io_fail:
+  if (!fd->failed) {
+    fd_fail(fd, "failed to write assembly");
+  }
+  free(cs_order);
+  free(ds_order);
+  free(dre_order);
+  free(rel_order);
+  return 1;
+fail:
+  free(cs_order);
+  free(ds_order);
+  free(dre_order);
+  free(rel_order);
+  return 1;
+}
+
+/* ---------------------------------------------------------------------- */
 /* Public API                                                             */
 /* ---------------------------------------------------------------------- */
 
@@ -3795,6 +4958,60 @@ int fast_dev_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
   *out_buf = res.image;
   *out_len = res.len;
   return 0;
+}
+
+int fast_dev_emit_object_ex(const LangIrModule *mod, int include_startup,
+                            uint8_t **out_buf, size_t *out_len,
+                            LangIrIssueList *issues) {
+  if (out_buf == NULL || out_len == NULL) {
+    return 1;
+  }
+  *out_buf = NULL;
+  *out_len = 0u;
+  if (mod == NULL) {
+    if (issues != NULL) {
+      (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                              "fast dev x64 backend: null module");
+    }
+    return 1;
+  }
+  Fd fd;
+  if (fd_build_ex(mod, issues, &fd, include_startup ? 1 : 0) != 0) {
+    fd_free(&fd);
+    return 1;
+  }
+  int rc = fd_write_object(&fd, out_buf, out_len);
+  fd_free(&fd);
+  if (rc != 0) {
+    *out_buf = NULL;
+    *out_len = 0u;
+    return 1;
+  }
+  return 0;
+}
+
+int fast_dev_emit_object(const LangIrModule *mod, uint8_t **out_buf,
+                         size_t *out_len, LangIrIssueList *issues) {
+  return fast_dev_emit_object_ex(mod, 0, out_buf, out_len, issues);
+}
+
+int fast_dev_emit_asm(const LangIrModule *mod, FILE *out,
+                      LangIrIssueList *issues) {
+  if (mod == NULL || out == NULL) {
+    if (mod == NULL && issues != NULL) {
+      (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                              "fast dev x64 backend: null module");
+    }
+    return 1;
+  }
+  Fd fd;
+  if (fd_build_ex(mod, issues, &fd, 1) != 0) {
+    fd_free(&fd);
+    return 1;
+  }
+  int rc = fd_write_asm(&fd, out);
+  fd_free(&fd);
+  return rc;
 }
 
 void fast_dev_free(uint8_t *buf) { free(buf); }

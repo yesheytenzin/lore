@@ -7,6 +7,8 @@ src/build/link_pipeline.c:
   * default output derivation never overwrites extensionless source files;
   * input == output (path, symlink, hardlink, canonical form) is rejected;
   * `--emit=...` supports atomic `-o PATH` output and still works on stdout;
+  * `--backend=fast --emit=asm|obj` emits deterministic asm/ET_REL objects
+    (and the object round-trips through `lang link`);
   * flag/backend/emit combinations are validated with exit code 2;
   * `--min-size` reaches IR emit;
   * delegate/exec failures report a clear errno-based diagnostic;
@@ -148,6 +150,10 @@ def test_source_overwrite_protection() -> None:
             [LANG, "build", "--emit=ir", "same.lore", "-o", "same.lore"],
             [LANG, "build", "--emit=asm", "same.lore", "-o", "same.lore"],
             [LANG, "build", "--emit=elf", "same.lore", "-o", "same.lore"],
+            [LANG, "build", "--backend=fast", "--emit=asm", "same.lore",
+             "-o", "same.lore"],
+            [LANG, "build", "--backend=fast", "--emit=obj", "same.lore",
+             "-o", "same.lore"],
         ]
         for args in cases:
             res = run(args, tmp)
@@ -256,6 +262,68 @@ def test_emit_output_paths() -> None:
         check_no_temp_files(tmp)
 
 
+def test_fast_emit_targets() -> None:
+    with tempfile.TemporaryDirectory(prefix="lang-cli-fast-emit-") as td:
+        tmp = Path(td)
+        src = write(tmp / "hello.lore", HELLO)
+
+        # Deterministic asm and obj outputs installed atomically at 0644.
+        for emit, magic in (("asm", None), ("obj", b"\x7fELF")):
+            out1 = tmp / f"fast1.{emit}"
+            out2 = tmp / f"fast2.{emit}"
+            for out in (out1, out2):
+                res = run([LANG, "build", "--backend=fast",
+                           f"--emit={emit}", src, "-o", out], tmp)
+                check(res.returncode == 0 and res.stdout == "",
+                      f"fast emit={emit} -o failed: rc={res.returncode} "
+                      f"out={res.stdout!r} err={res.stderr!r}")
+                check(out.exists(),
+                      f"fast emit={emit} did not create output")
+                check(stat.S_IMODE(out.stat().st_mode) == 0o644,
+                      f"fast emit={emit} output mode is not 0644")
+            if out1.read_bytes() != out2.read_bytes():
+                fail(f"fast emit={emit} output is not deterministic")
+            if magic is not None:
+                check(out1.read_bytes()[:4] == magic,
+                      "fast emit=obj output is not ELF")
+
+        asm = (tmp / "fast1.asm").read_text(encoding="utf-8")
+        check(".text" in asm and "main:" in asm,
+              "fast asm output missing content")
+
+        # Emit without -o writes to stdout (binary for obj, text for asm).
+        res_s = subprocess.run(
+            [str(LANG), "build", "--backend=fast", "--emit=asm", str(src)],
+            cwd=str(tmp), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=90,
+        )
+        check(res_s.returncode == 0 and
+              res_s.stdout == (tmp / "fast1.asm").read_bytes(),
+              f"fast emit=asm stdout mismatch: rc={res_s.returncode} "
+              f"err={res_s.stderr!r}")
+        res_o = subprocess.run(
+            [str(LANG), "build", "--backend=fast", "--emit=obj", str(src)],
+            cwd=str(tmp), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=90,
+        )
+        check(res_o.returncode == 0 and
+              res_o.stdout == (tmp / "fast1.obj").read_bytes(),
+              f"fast emit=obj stdout mismatch: rc={res_o.returncode} "
+              f"err={res_o.stderr!r}")
+
+        # Object is ET_REL and round-trips through `lang link`.
+        hdr = run(["readelf", "-h", tmp / "fast1.obj"], tmp)
+        check("REL (Relocatable file)" in hdr.stdout, hdr.stdout)
+        linked = tmp / "fast_linked"
+        res = run([LANG, "link", "-o", linked, tmp / "fast1.obj"], tmp)
+        check(res.returncode == 0, f"lang link fast obj failed: {res.stderr}")
+        exe = run([linked], tmp)
+        check(exe.returncode == 0 and exe.stdout == "ok\n",
+              f"linked fast obj failed: rc={exe.returncode} "
+              f"out={exe.stdout!r} err={exe.stderr!r}")
+        check_no_temp_files(tmp)
+
+
 def test_flag_combinations() -> None:
     with tempfile.TemporaryDirectory(prefix="lang-cli-flags-") as td:
         tmp = Path(td)
@@ -314,10 +382,9 @@ def test_flag_combinations() -> None:
             (["--backend=direct", "--pgo=use", "--pgo-profile=p"],
              "only supported with --backend=llvm"),
             (["--backend=llvm", "--emit=ir"], "not supported with --backend=llvm"),
-            (["--backend=fast", "--emit=asm"], "not supported with --backend=fast"),
             (["--backend=fast", "--emit=ir"], "not supported with --backend=fast"),
-            (["--backend=fast", "--emit=obj"], "not supported with --backend=fast"),
             (["--backend=fast", "--emit=elf"], "not supported with --backend=fast"),
+            (["--backend=fast", "--emit=pie"], "not supported with --backend=fast"),
             (["--backend=arm64", "--emit=ir"], "not supported with --backend=arm64"),
             (["--backend=bogus"], "unknown backend"),
             (["--emit=bogus"], "unknown --emit target"),
@@ -443,6 +510,15 @@ def test_stdout_failure() -> None:
             check(b"error" in res.stderr.lower(),
                   f"--emit={emit} to /dev/full printed no diagnostic: "
                   f"{res.stderr!r}")
+        for emit in ("asm", "obj"):
+            res = run_to_dev_full(
+                [LANG, "build", "--backend=fast", f"--emit={emit}", src],
+                tmp)
+            check(res.returncode != 0,
+                  f"fast --emit={emit} to /dev/full returned 0")
+            check(b"error" in res.stderr.lower(),
+                  f"fast --emit={emit} to /dev/full printed no diagnostic: "
+                  f"{res.stderr!r}")
 
         res = run_to_dev_full([LANG, "build", "--json", bad], tmp)
         check(res.returncode != 0,
@@ -492,6 +568,7 @@ def main() -> int:
     tests = [
         test_source_overwrite_protection,
         test_emit_output_paths,
+        test_fast_emit_targets,
         test_flag_combinations,
         test_exec_failure_reporting,
         test_stdout_failure,

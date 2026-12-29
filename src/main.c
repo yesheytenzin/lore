@@ -774,10 +774,11 @@ static int cmd_build(int argc, char **argv) {
               emit);
       return 2;
     }
-    if (strcmp(be, "fast") == 0) {
+    if (strcmp(be, "fast") == 0 && strcmp(emit, "asm") != 0 &&
+        strcmp(emit, "obj") != 0) {
       fprintf(stderr,
               "lang: error: --emit=%s is not supported with --backend=fast "
-              "(fast backend builds executables only)\n",
+              "(fast backend supports --emit=asm|obj and executables only)\n",
               emit);
       return 2;
     }
@@ -814,6 +815,14 @@ static int cmd_build(int argc, char **argv) {
       } else {
         erc = lang_emit_arm64_elf_file_opts_path(path, opt, json, min_size,
                                                  out);
+      }
+    } else if (strcmp(be, "fast") == 0) {
+      if (strcmp(emit, "asm") == 0) {
+        erc = lang_emit_fast_asm_file_opts_path(path, opt, json, min_size,
+                                                out);
+      } else {
+        erc = lang_emit_fast_obj_file_opts_path(path, opt, json, min_size,
+                                                out);
       }
     } else if (strcmp(emit, "asm") == 0) {
       erc = lang_emit_asm_file_opts_path(path, opt, json, min_size, out);
