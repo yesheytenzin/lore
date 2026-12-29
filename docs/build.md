@@ -341,7 +341,9 @@ to a fixed-name object.
 - `src/backend/arm64_direct.{h,c}` is the direct AArch64 backend
   (`direct_arm64_emit_asm/object/executable` and
   `direct_arm64_analyze_module`) used by `--backend=arm64`, with Linux
-  syscalls, traps, aggregate/string lowering, QEMU parity tests, deterministic
+  syscalls, traps, aggregate/string lowering, hardware scalar FP/SIMD `f64`
+  arithmetic/comparisons/conversions (no floating-point runtime helpers),
+  QEMU parity tests, deterministic
   DWARF v4 `.debug_line` in objects and debug executables, `.note.GNU-stack`
   objects, ELF section metadata for debug executables, and a hardened
   malformed-IR analyzer matching `direct_x64` (fail-closed `E0000`

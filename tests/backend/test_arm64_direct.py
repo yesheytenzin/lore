@@ -10,7 +10,8 @@ Covers:
   - execution under qemu-aarch64-static when installed:
     hello/fib/loops/traps/asserts/prelude/stdlib idioms, strings, arrays,
     structs, enums, globals, >8 arguments, signed/unsigned overflow traps,
-    narrow casts and software f64 arithmetic/conversions/comparisons,
+    narrow casts and hardware scalar FP/SIMD f64 arithmetic, negation,
+    comparisons, conversions (i64/u64/f32), cast-range traps and branches,
   - optional behavior parity with the direct x86-64 backend when build/lang
     has been built.
 
@@ -648,6 +649,41 @@ def check_cli_paths(tmp: Path):
         if rr.returncode != 0 or rr.stdout != "5\n":
             fail(f"CLI arm64 elf run failed: rc={rr.returncode} "
                  f"out={rr.stdout!r} err={rr.stderr!r}")
+    # CLI arm64 build of a hardware-FP program runs and matches x86-64.
+    fpcli = tmp / "cli-fp.lore"
+    fpcli.write_text(
+        'extern "lang" fn print_i64(x: i64);\n'
+        'extern "lang" fn print_bool(b: bool);\n'
+        'extern "lang" fn print_nl();\n'
+        'fn main() -> i32 {\n'
+        '  f64 a = 7.0 / 2.0;\n'
+        '  f64 b = 0.0 / 0.0;\n'
+        '  print_i64((a * 4.0) as i64); print_nl();\n'
+        '  print_bool(b < 1.0); print_nl();\n'
+        '  print_i64((-9.5) as i64); print_nl();\n'
+        '  return 0;\n'
+        '}\n', encoding="utf-8")
+    fparm = tmp / "cli-fp.arm64"
+    res = run([lang, "build", "--backend=arm64", str(fpcli), "-o",
+               str(fparm)])
+    if res.returncode != 0:
+        fail(f"CLI arm64 f64 build failed: {res.stderr}")
+    fpx64 = tmp / "cli-fp.x64"
+    res = run([lang, "build", str(fpcli), "-o", str(fpx64)])
+    if res.returncode != 0:
+        fail(f"CLI x86-64 f64 build failed: {res.stderr}")
+    qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+    if qemu:
+        os.chmod(fparm, 0o755)
+        rr = run([qemu, str(fparm)])
+        xr = run([fpx64])
+        if (rr.returncode, rr.stdout, rr.stderr) != (xr.returncode,
+                                                     xr.stdout, xr.stderr):
+            fail(f"CLI arm64/x86 f64 mismatch: arm64=({rr.returncode}, "
+                 f"{rr.stdout!r}, {rr.stderr!r}) "
+                 f"x64=({xr.returncode}, {xr.stdout!r}, {xr.stderr!r})")
+        if rr.stdout != "14\nfalse\n-9\n":
+            fail(f"CLI arm64 f64 unexpected stdout {rr.stdout!r}")
     # CLI compile diagnostics still fail closed with no output artifact.
     bad = tmp / "cli-bad.lore"
     bad.write_text("fn main() -> i32 { return missing_name; }\n",
@@ -815,14 +851,155 @@ fn main() -> i32 {
   return 0;
 }
 ''')
-    return core, f64, abort
+    hwfp = tmp / "hwfp.lore"
+    hwfp.write_text('''\
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_u64(x: u64);
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+
+fn poly(a: f64, b: f64, c: f64) -> f64 {
+  return a * b + c;
+}
+fn mix(i: i64, u: u64, d: f64) -> f64 {
+  return (i as f64) * d + (u as f64);
+}
+fn pick(a: f64, b: f64) -> f64 {
+  if a < b { return a; }
+  return b;
+}
+fn main() -> i32 {
+  f64 inf = 1.0 / 0.0;
+  f64 nan = 0.0 / 0.0;
+  // scalar arithmetic and negation in FP registers
+  assert(poly(1.5, 4.0, -2.25) == 3.75);
+  assert(pick(9.5, -3.5) == -3.5);
+  assert(-(3.0 * -2.0) == 6.0);
+  assert(7.0 / 4.0 == 1.75);
+  assert(10.0 / 4.0 == 2.5);
+  assert(inf * 2.0 == inf);
+  assert(inf - inf != inf - inf);
+  assert(1.0 + 2.0 * 3.0 == 7.0);
+  // ordered/unordered comparisons and branches
+  assert(!(nan == 1.0) && (nan != 1.0));
+  assert(!(nan < nan) && !(nan <= nan) && !(nan > nan) && !(nan >= nan));
+  assert(1.0 < 2.0 && 1.0 <= 1.0 && 2.0 > 1.0 && 1.0 >= 1.0);
+  assert(!(2.0 < 1.0) && !(1.0 < 1.0) && !(1.0 > 2.0));
+  assert(-0.0 == 0.0 && !(-0.0 < 0.0));
+  if nan < 1.0 { assert(false); }
+  if nan >= 1.0 { assert(false); }
+  if !(nan != nan) { assert(false); }
+  // integer <-> f64 conversions, both signednesses
+  assert((0 as f64) == 0.0 && (-1 as f64) == -1.0);
+  assert((9007199254740992i64 as f64) == 9007199254740992.0);
+  assert((18446744073709551615u64 as f64) == 18446744073709551616.0);
+  assert(mix(-7i64, 42u64, 2.0) == 28.0);
+  assert((123.99) as i64 == 123i64);
+  assert((-123.99) as i64 == -123i64);
+  assert((0.0) as i64 == 0i64);
+  assert((-0.0) as i64 == 0i64);
+  assert((9223372036854775808.0) as i64 == -9223372036854775807i64 - 1i64);
+  assert((1.5e19) as i64 == -9223372036854775807i64 - 1i64);
+  assert((0.0) as u64 == 0u64);
+  assert((-1.5) as u64 == 0u64);
+  assert((-9223372036854775808.0) as u64 == 0u64);
+  assert((1.5e19) as u64 == 15000000000000000000u64);
+  assert((-1.5) as i32 == -1);
+  assert((300.5) as u8 == 44u8);
+  assert((128.7) as i8 == -128i8);
+  // binary32 rounding through fcvt s,d / fcvt d,s
+  assert(((0.1 as f32) as f64) != 0.1);
+  assert(((0.5 as f32) as f64) == 0.5);
+  assert(((16777217.0 as f32) as f64) == 16777216.0);
+  assert(((1.0e300 as f32) as f64) > 1.0e38);
+  assert(((1.0e-300 as f32) as f64) == 0.0);
+  // subnormals must not be flushed to zero
+  assert(5.0e-324 > 0.0);
+  assert(5.0e-324 + 5.0e-324 == 1.0e-323);
+  assert(2.2250738585072014e-308 / 2.0 > 0.0);
+  assert(1.0e-320 * 2.0 == 2.0e-320);
+  print_i64(poly(1.5, 4.0, -2.25) as i64); print_nl();
+  print_u64((1.5e19) as u64); print_nl();
+  print_bool(nan == nan); print_nl();
+  print_bool(nan != nan); print_nl();
+  return 0;
+}
+''')
+    hwfpagg = tmp / "hwfp_agg.lore"
+    hwfpagg.write_text('''\
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+
+global gsum: f64 = 0.0;
+struct Vec { x: f64, y: f64 }
+
+fn many(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64,
+        i: f64, j: f64) -> f64 {
+  return a + b * 2.0 + c + d + e + f + g + h + i + j;
+}
+fn scale(v: Vec, k: f64) -> Vec {
+  return Vec(v.x * k, v.y * k);
+}
+fn accum(v: f64) -> f64 {
+  gsum = gsum + v;
+  return gsum;
+}
+fn rec(n: i32, acc: f64) -> f64 {
+  if n <= 0 { return acc; }
+  return rec(n - 1, acc + (n as f64) * 0.5);
+}
+fn main() -> i32 {
+  assert(many(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0) == 57.0);
+  assert(rec(4, 0.0) == 5.0);
+  Vec v = Vec(1.5, -2.5);
+  Vec w = scale(v, 2.0);
+  assert(w.x == 3.0 && w.y == -5.0);
+  assert(accum(1.25) == 1.25);
+  assert(accum(2.75) == 4.0);
+  assert(gsum == 4.0);
+  f64[3] arr = [1.5, 2.5, 3.5];
+  assert(arr[0] + arr[1] + arr[2] == 7.5);
+  arr[1] = arr[1] * 2.0;
+  assert(arr[1] == 5.0);
+  assert(scale(Vec(1.0, 2.0), 3.0).y + 4.0 == 10.0);
+  print_i64((gsum * 1.5) as i64); print_nl();
+  print_bool(rec(4, 0.0) == 5.0); print_nl();
+  return 0;
+}
+''')
+    ctraps = []
+    trap_exprs = [
+        ("nan_signed", "0.0 / 0.0", "i64"),
+        ("inf_signed", "1.0 / 0.0", "i64"),
+        ("neginf_signed", "-1.0 / 0.0", "i64"),
+        ("pow2_64_u64", "1.8446744073709552e19", "u64"),
+        ("pow2_64_signed", "1.8446744073709552e19", "i64"),
+        ("below_neg2_63", "-9.2233720368547776e18", "i64"),
+        ("below_neg2_63_u64", "-9.2233720368547776e18", "u64"),
+        ("nan_u8", "0.0 / 0.0", "u8"),
+        ("inf_i16", "1.0 / 0.0", "i16"),
+    ]
+    for name, expr, ty in trap_exprs:
+        src = tmp / f"cast_trap_{name}.lore"
+        src.write_text(
+            'extern "lang" fn print_i64(x: i64);\n'
+            'fn main() -> i32 {\n'
+            f'  f64 v = {expr};\n'
+            f'  print_i64((v as {ty}) as i64);\n'
+            '  return 0;\n'
+            '}\n')
+        ctraps.append(src)
+    return core, f64, abort, hwfp, hwfpagg, ctraps
 
 
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="lang-arm64-direct-test-"))
     try:
         harness = compile_harness(tmp)
-        core, f64src, abort = make_tmp_tests(tmp)
+        core, f64src, abort, hwfp, hwfpagg, ctraps = make_tmp_tests(tmp)
 
         # 1. Deterministic assembly and clang syntax cross-check.
         asm1 = emit(harness, ["emit-asm", str(ROOT / "tests/vm/fib.lore")]).stdout
@@ -834,17 +1011,51 @@ def main() -> int:
             if marker not in asm1:
                 fail(f"assembly missing expected marker {marker!r}")
         f64asm = emit(harness, ["emit-asm", str(f64src)]).stdout
-        if "__lang_rt_f64_addsub" not in f64asm:
-            fail("f64 assembly missing soft-float helpers")
+        hwfpasma = emit(harness, ["emit-asm", str(hwfp)]).stdout
+        hwfpaggasm = emit(harness, ["emit-asm", str(hwfpagg)]).stdout
+        if "__lang_rt_f64" in hwfpaggasm:
+            fail("aggregate f64 assembly uses software float helpers")
+        if "__lang_rt_f64" in f64asm or "__lang_rt_f64" in hwfpasma:
+            fail("f64 assembly still uses software float helpers")
+        fpasm = f64asm + hwfpasma
+        for marker in ("\tfadd d0", "\tfsub d0", "\tfmul d0",
+                       "\tfdiv d0", "\tfneg d0", "\tfcmp d0, d1",
+                       "\tscvtf d0", "\tucvtf d0", "\tfcvtzs x9, d0",
+                       "\tfcvtzu x9, d0", "\tfcvt s0, d0",
+                       "\tfcvt d0, s0", "\tfmov d0, x9",
+                       "\tfmov x9, d0", "\tldr d0, [sp"):
+            if marker not in fpasm:
+                fail(f"f64 assembly missing hardware FP marker "
+                     f"{marker!r}")
+        # Integer-only programs must not grow any FP code.
+        for marker in ("fadd", "fdiv", "scvtf", "fcvtzs"):
+            if marker in asm1:
+                fail(f"integer-only assembly unexpectedly contains {marker}")
+        # Hardware-FP object and executable emission stay deterministic.
+        fpobj1 = tmp / "hwfp1.o"
+        fpobj2 = tmp / "hwfp2.o"
+        emit(harness, ["emit-obj", str(hwfp), str(fpobj1)])
+        emit(harness, ["emit-obj", str(hwfp), str(fpobj2)])
+        if fpobj1.read_bytes() != fpobj2.read_bytes():
+            fail("hardware-FP object emission is not deterministic")
+        fpexe1 = tmp / "hwfp1.elf"
+        fpexe2 = tmp / "hwfp2.elf"
+        emit_exe(harness, hwfp, fpexe1)
+        emit_exe(harness, hwfp, fpexe2)
+        if fpexe1.read_bytes() != fpexe2.read_bytes():
+            fail("hardware-FP executable emission is not deterministic")
         fibasm = tmp / "fib.s"
         fibasm.write_text(asm1)
+        hwfpasmfile = tmp / "hwfp.s"
+        hwfpasmfile.write_text(hwfpasma)
         clang = shutil.which("clang")
         if clang:
-            res = run([clang, "--target=aarch64-linux-gnu", "-c",
-                       str(fibasm), "-o", str(tmp / "fib_clang.o")])
-            if res.returncode != 0:
-                fail(f"clang failed to assemble rendered GAS text:\n"
-                     f"{res.stderr}")
+            for name, path in (("fib", fibasm), ("hwfp", hwfpasmfile)):
+                res = run([clang, "--target=aarch64-linux-gnu", "-c",
+                           str(path), "-o", str(tmp / f"{name}_clang.o")])
+                if res.returncode != 0:
+                    fail(f"clang failed to assemble rendered GAS text "
+                         f"({name}):\n{res.stderr}")
             print("clang assembly cross-check: OK")
         else:
             print("clang not found: skipping assembly syntax cross-check")
@@ -919,8 +1130,12 @@ def main() -> int:
             (core, b"8\n145\n12\n-123456789\n18446744073709551615\ntrue\n",
              0, b""),
             (f64src, b"true\ntrue\n42\n-42\n", 0, b""),
+            (hwfp, b"3\n15000000000000000000\nfalse\ntrue\n", 0, b""),
+            (hwfpagg, b"6\ntrue\n", 0, b""),
             (abort, b"", 1, b"assertion failed"),
         ]
+        for trap_src in ctraps:
+            cases.append((trap_src, b"", 101, b"R0002"))
 
         if not qemu:
             print("qemu-aarch64-static not found: skipping execution tests")

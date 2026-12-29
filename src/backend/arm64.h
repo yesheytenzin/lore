@@ -37,11 +37,18 @@
  *   ldr/str (unsigned offset and low-12 symbol fixup),
  *   ldur/stur (unscaled signed imm9),
  *   ldp/stp (signed offset, pre-index and post-index),
- *   movz/movk absolute-address sequences for labels/symbols.
+ *   movz/movk absolute-address sequences for labels/symbols,
+ *   scalar FP/SIMD (AArch64 FP/SIMD register file, 128-bit V registers
+ *   accessed as 64-bit D and 32-bit S): ldr/str/ldur/stur dT,
+ *   fmov d<->x, fadd/fsub/fmul/fdiv d, fneg d, fcmp d,d and d,#0.0,
+ *   fcsel d, scvtf/ucvtf d,x, fcvtzs/fcvtzu x,d, fcvt d,s and fcvt s,d.
  *
  * Registers: A64_X0..A64_X30, A64_XZR (zero register) and A64_SP.  SP is
  * only accepted where the encoding permits it (add/sub immediate, base
- * registers of loads/stores); other uses return A64_ERR_INVALID.
+ * registers of loads/stores); other uses return A64_ERR_INVALID.  Scalar
+ * floating-point operands use A64_D0..A64_D31 (64-bit) and A64_S0..A64_S31
+ * (32-bit), which name the same 32 architectural FP registers at different
+ * widths.
  *
  * Errors are negative A64Error values.  Output buffers returned through
  * out_buf are malloc'd, owned by the caller, and released with
@@ -160,8 +167,84 @@ typedef enum {
     A64_SHIFT_ROR = 3
 } A64Shift;
 
+/* Scalar floating-point registers.  A64_D* names the 64-bit view and A64_S*
+ * the 32-bit view of architectural FP/SIMD register file entry 0..31; the
+ * instruction chooses the width (for example fcvt d0, s0 uses both). */
+typedef enum {
+    A64_D0 = 0,
+    A64_D1 = 1,
+    A64_D2 = 2,
+    A64_D3 = 3,
+    A64_D4 = 4,
+    A64_D5 = 5,
+    A64_D6 = 6,
+    A64_D7 = 7,
+    A64_D8 = 8,
+    A64_D9 = 9,
+    A64_D10 = 10,
+    A64_D11 = 11,
+    A64_D12 = 12,
+    A64_D13 = 13,
+    A64_D14 = 14,
+    A64_D15 = 15,
+    A64_D16 = 16,
+    A64_D17 = 17,
+    A64_D18 = 18,
+    A64_D19 = 19,
+    A64_D20 = 20,
+    A64_D21 = 21,
+    A64_D22 = 22,
+    A64_D23 = 23,
+    A64_D24 = 24,
+    A64_D25 = 25,
+    A64_D26 = 26,
+    A64_D27 = 27,
+    A64_D28 = 28,
+    A64_D29 = 29,
+    A64_D30 = 30,
+    A64_D31 = 31
+} A64DReg;
+
+typedef enum {
+    A64_S0 = 0,
+    A64_S1 = 1,
+    A64_S2 = 2,
+    A64_S3 = 3,
+    A64_S4 = 4,
+    A64_S5 = 5,
+    A64_S6 = 6,
+    A64_S7 = 7,
+    A64_S8 = 8,
+    A64_S9 = 9,
+    A64_S10 = 10,
+    A64_S11 = 11,
+    A64_S12 = 12,
+    A64_S13 = 13,
+    A64_S14 = 14,
+    A64_S15 = 15,
+    A64_S16 = 16,
+    A64_S17 = 17,
+    A64_S18 = 18,
+    A64_S19 = 19,
+    A64_S20 = 20,
+    A64_S21 = 21,
+    A64_S22 = 22,
+    A64_S23 = 23,
+    A64_S24 = 24,
+    A64_S25 = 25,
+    A64_S26 = 26,
+    A64_S27 = 27,
+    A64_S28 = 28,
+    A64_S29 = 29,
+    A64_S30 = 30,
+    A64_S31 = 31
+} A64SReg;
+
 /* Canonical lowercase names ("x0".."x30", "xzr", "sp"), or NULL. */
 const char *a64_reg_name(A64Reg reg);
+/* Canonical lowercase FP names ("d0".."d31" / "s0".."s31"), or NULL. */
+const char *a64_dreg_name(A64DReg reg);
+const char *a64_sreg_name(A64SReg reg);
 /* Canonical lowercase condition name ("eq", "ne", ...), or NULL. */
 const char *a64_cond_name(A64Cond cond);
 
@@ -316,6 +399,37 @@ int a64_cmp_imm(A64Code *code, A64Reg rn, uint32_t imm12, unsigned lsl);
 /* cset rd, cond  (CSINC rd, xzr, xzr, invert(cond)). */
 int a64_cset(A64Code *code, A64Reg rd, A64Cond cond);
 
+/* --- Scalar floating point (IEEE-754 double, plus binary32 narrowing) --- */
+
+/* Bitwise move between a 64-bit general register and a D register. */
+int a64_fmov_d_from_x(A64Code *code, A64DReg dd, A64Reg xn);
+int a64_fmov_x_from_d(A64Code *code, A64Reg xd, A64DReg dn);
+/* Scalar double-precision arithmetic (IEEE-754 operation per FPCR). */
+int a64_fadd(A64Code *code, A64DReg dd, A64DReg dn, A64DReg dm);
+int a64_fsub(A64Code *code, A64DReg dd, A64DReg dn, A64DReg dm);
+int a64_fmul(A64Code *code, A64DReg dd, A64DReg dn, A64DReg dm);
+int a64_fdiv(A64Code *code, A64DReg dd, A64DReg dn, A64DReg dm);
+/* fneg dd, dn (flips the sign bit). */
+int a64_fneg(A64Code *code, A64DReg dd, A64DReg dn);
+/* fcmp dn, dm / fcmp dn, #0.0: NZCV = equal(Z=C=1), less(N=1),
+ * greater(C=1), or unordered(N=0,Z=0,C=1,V=1). */
+int a64_fcmp(A64Code *code, A64DReg dn, A64DReg dm);
+int a64_fcmp_zero(A64Code *code, A64DReg dn);
+/* fcsel dd, dn, dm, cond (select dn when cond holds, else dm). */
+int a64_fcsel(A64Code *code, A64DReg dd, A64DReg dn, A64DReg dm,
+              A64Cond cond);
+/* scvtf/ucvtf dd, xn: 64-bit signed/unsigned integer to double. */
+int a64_scvtf_d(A64Code *code, A64DReg dd, A64Reg xn);
+int a64_ucvtf_d(A64Code *code, A64DReg dd, A64Reg xn);
+/* fcvtzs/fcvtzu xd, dn: double to 64-bit signed/unsigned integer with
+ * round-toward-zero; out-of-range values saturate. */
+int a64_fcvtzs_x(A64Code *code, A64Reg xd, A64DReg dn);
+int a64_fcvtzu_x(A64Code *code, A64Reg xd, A64DReg dn);
+/* fcvt dd, sn (binary32 -> binary64) and fcvt sd, dn (binary64 -> binary32,
+ * rounding to single precision). */
+int a64_fcvt_d_from_s(A64Code *code, A64DReg dd, A64SReg sn);
+int a64_fcvt_s_from_d(A64Code *code, A64SReg sd, A64DReg dn);
+
 /* --- Memory -------------------------------------------------------- */
 
 /* ldr/str xt, [xn, #offset] (unsigned scaled offset, multiple of 8,
@@ -325,6 +439,14 @@ int a64_str_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
 /* ldur/stur xt, [xn, #simm9] (unscaled signed byte offset -256..255). */
 int a64_ldur(A64Code *code, A64Reg rt, A64Reg rn, int32_t offset_bytes);
 int a64_stur(A64Code *code, A64Reg rt, A64Reg rn, int32_t offset_bytes);
+/* ldr/str dt, [xn, #offset] (unsigned scaled by 8, multiple of 8,
+ * 0..32760 bytes) and ldur/stur dt (unscaled -256..255). */
+int a64_ldr_d_imm(A64Code *code, A64DReg rt, A64Reg rn,
+                  uint32_t offset_bytes);
+int a64_str_d_imm(A64Code *code, A64DReg rt, A64Reg rn,
+                  uint32_t offset_bytes);
+int a64_ldur_d(A64Code *code, A64DReg rt, A64Reg rn, int32_t offset_bytes);
+int a64_stur_d(A64Code *code, A64DReg rt, A64Reg rn, int32_t offset_bytes);
 /* ldp/stp rt, rt2, [rn, #offset] (signed scaled offset, multiple of 8,
  * -512..504 bytes). */
 int a64_ldp(A64Code *code, A64Reg rt, A64Reg rt2, A64Reg rn,

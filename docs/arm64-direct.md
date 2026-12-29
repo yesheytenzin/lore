@@ -3,9 +3,10 @@
 `src/backend/arm64_direct.{h,c}` is the AArch64 direct backend for the Lang
 stack-machine IR (checklist item #6). It consumes a verified
 `LangIrModule` and lowers it directly to AArch64 machine code using only the
-existing `src/backend/arm64.{h,c}` encoder/ELF writers plus raw Linux
-AArch64 syscalls. No C is generated and no assembler, linker, libc or
-runtime library is required at compile time or in the emitted program.
+existing `src/backend/arm64.{h,c}` encoder/ELF writers (integer and scalar
+FP/SIMD instructions) plus raw Linux AArch64 syscalls. No C is generated and
+no assembler, linker, libc or runtime library is required at compile time or
+in the emitted program.
 
 Three output forms are produced from the same lowering pass:
 
@@ -47,8 +48,9 @@ Every IR local, operand-stack slot and global is one 64-bit word:
 - `i32` values are canonical sign-extended 32-bit values; `u32` values are
   zero-extended 32-bit values; `i64`/`u64` occupy the full word.
 - `bool` is `0` or `1`.
-- `f64` is stored as its raw IEEE-754 bit pattern (no SIMD/FP registers are
-  needed; see the software floating-point section below).
+- `f64` is stored as its raw IEEE-754 bit pattern; arithmetic, negation,
+  comparisons and conversions execute on the hardware FP/SIMD registers (see
+  the hardware floating-point section below).
 - `str` is a pointer to a 16-byte `{data, len}` descriptor.
 - arrays, structs and enums are pointers to immutable heap blocks; updates
   copy the block and return the new pointer, matching value semantics.
@@ -64,8 +66,13 @@ Function bodies use a stack-slot lowering with a per-function frame:
 - `x19..x28` are never touched, and `sp` is 16-byte aligned at every `bl`,
   so the integer/pointer subset follows the AAPCS64 calling convention.
 - `f64` values are passed and returned as raw 64-bit bit patterns in the same
-  `x` registers rather than `v0..v7` because the shared `arm64.h` encoder does
-  not yet expose floating-point/SIMD instructions.
+  `x` registers rather than `v0..v7`. This keeps the object-level call
+  convention of the backend unchanged. Inside a function, `d0`/`d1`/`d2`
+  (caller-saved scratch) hold the operands of one FP operation at a time;
+  live `f64` values always sit in their frame slots, so nothing has to be
+  preserved across calls and none of the AAPCS64 callee-saved `d8..d15`
+  registers is ever touched. The FPCR is left at its Linux default
+  (round-to-nearest-even, no flush-to-zero), so subnormals are preserved.
 
 A per-function reachability/stack-depth pass determines the maximum operand
 depth, local slots and outgoing spill area (including stack arguments for
@@ -120,25 +127,45 @@ produce a partially written buffer. `tests/backend/test_arm64_direct.py`
 exercises every category through both the analyzer API and the public emit
 entry points.
 
-### Software `f64`
+### Hardware scalar FP (`f64`)
 
-Because `arm64.h` currently exposes only integer instructions, `f64` is
-lowered using generated integer-only helper routines:
+`f64` values are lowered inline to AArch64 scalar FP/SIMD instructions on
+the `d` registers; no floating-point runtime helper is emitted and
+integer-only programs contain no FP instructions at all:
 
-- `__lang_rt_f64_unpack` / `__lang_rt_f64_pack` (normalisation, round-to-
-  nearest-even, subnormal/underflow handling, overflow to infinity),
-- `__lang_rt_f64_addsub`, `__lang_rt_f64_mul` (using an emulated 64x64 to
-  128-bit multiply), `__lang_rt_f64_div` (restoring long division over 62
-  fractional bits),
-- `__lang_rt_f64_cmp` (ordered/unordered three-way comparison),
-- conversions `__lang_rt_f64_to_i64` (truncating, x86 `cvttsd2si`-like
-  indefinite `INT64_MIN` for NaN/out-of-range) and
-  `__lang_rt_f64_from_i64/u64`.
+- `add`/`sub`/`mul`/`div`: `fadd`/`fsub`/`fmul`/`fdiv d0, d0, d1`, with the
+  operands loaded straight from their stack slots (`ldr d0, [sp, #off]`) and
+  the result stored back with `str d0, [sp, #off]`;
+- `neg`: `fneg d0, d0` (sign-bit flip, NaN payload preserved);
+- comparisons `== != < <= > >=`: `fcmp d0, d1` plus `cset` with the ordered
+  conditions `eq`/`ne`/`mi`/`ls`/`gt`/`ge`. `fcmp` sets NZCV to `equal`,
+  `less`, `greater` or `unordered` (`N=0,Z=0,C=1,V=1`), so `MI`, `LS`, `GT`
+  and `GE` are false for NaN while `EQ` is false and `NE` is true — the same
+  IEEE unordered semantics as the direct x86-64 backend's
+  `ucomisd` + `setcc` sequences;
+- integer -> `f64`: `scvtf d0, x9` for signed sources and `ucvtf d0, x9` for
+  unsigned/bool sources, followed by `fmov x9, d0`;
+- `f64` -> integer: a range check (`fcmp d0, d0` traps NaN via `VS`, then
+  `fcmp` against `-2^63` and `2^64`) followed by `fcvtzs`/`fcvtzu`, which
+  round toward zero. `fcvtzs` saturates, so `[2^63, 2^64)` is remapped with
+  `fmov` + `fcmp` + `fcsel d0, d_min, d0, ge` to `-2^63` and converted to
+  `INT64_MIN` like x86 `cvttsd2si`; `fcvtzu` saturates negative values to
+  `0`. NaN, infinity and values outside `[-2^63, 2^64)` trap `R0002`
+  ("cast out of range"), matching the direct x86-64 backend, the VM and
+  `tests/backend/test_arm64_direct.py`;
+- `f32` narrowing (`as f32`): `fcvt s0, d0` followed by `fcvt d0, s0`
+  (round to binary32 then widen), the hardware equivalent of x86
+  `cvtsd2ss` + `cvtss2sd`;
+- `f64` -> `bool`: `fmov d0, x9`, `fcmp d0, #0.0`, `cset ne` masked with
+  `cset vc` so NaN is false and `±0.0` is false, matching the x86-64
+  `ucomisd`/`setne` pair.
 
-These helpers are emitted only when the module actually uses `f64`, keeping
-integer-only programs (such as `hello`) small. Correctness is covered by
+All emitted code is a deterministic function of the IR; there are no
+runtime helper symbols for floating point. Correctness is covered by
 comparison against the direct x86-64 backend for arithmetic, casts,
-comparisons, NaN/infinity, subnormals and random normal values.
+comparisons, NaN/infinity, subnormals, `f32` rounding, cast-range traps and
+`f64` branches, and by the encoder-level qemu test in
+`tests/backend/test_arm64.py`.
 
 ## Runtime helpers and raw syscalls
 
@@ -155,8 +182,10 @@ Runtime helpers (local symbols) include:
 - `__lang_rt_alloc`: bump allocator over BSS `lang_heap_cur`/`lang_heap_end`
   backed by `mmap` chunks (minimum 1 MiB);
 - `__lang_rt_memcpy`: byte copy helper used by string concatenation;
-- `__lang_rt_print_u64/i64/u32/i32/bool`, `__lang_rt_str_eq/cmp/concat`;
-- the `__lang_rt_f64_*` helpers described above.
+- `__lang_rt_print_u64/i64/u32/i32/bool`, `__lang_rt_str_eq/cmp/concat`.
+
+`f64` has no runtime helpers: it is lowered inline to hardware scalar
+FP/SIMD instructions.
 
 Trap blocks print the same `R0001` (bounds), `R0002` (integer overflow),
 `R0003` (divide by zero), `R0004` (contract violation) and assertion messages
@@ -320,7 +349,9 @@ The Python test:
    (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wcast-qual ... -Werror`)
    and checks that no warnings are emitted;
 2. verifies deterministic `.s`, `.o` and executable output, expected
-   assembly markers, and clang `--target=aarch64-linux-gnu` assembly of the
+   assembly markers (including the hardware scalar FP/SIMD mnemonics and the
+   absence of `__lang_rt_f64_*` helpers, while integer-only programs stay free
+   of FP instructions), and clang `--target=aarch64-linux-gnu` assembly of the
    rendered GAS text (when clang is available);
 3. parses ELF headers/sections/relocations and checks `ET_REL` `EM_AARCH64`
    sections (including `.note.GNU-stack`, `.debug_line`, and absence of
@@ -336,14 +367,17 @@ The Python test:
    undefined/unresolved/duplicate labels, and out-of-range local/global/
    string/struct indices);
 5. runs CLI regressions against `build/lang --backend=arm64` (object/ELF
-   debug line output and clean malformed-source rejection) when `build/lang`
-   exists;
+   debug line output, hardware-FP executable build/run with x86-64 parity,
+   and clean malformed-source rejection) when `build/lang` exists;
 6. executes programs under `qemu-aarch64-static` (skipped gracefully when
    absent): hello, fib, loops/recursion, traps
    (`R0001`/`R0002`/`R0003`/`R0004`),
    assertion failure, prelude/enum/struct/array/string idioms, stdlib drivers
-   (`math`, `io`, `text`, `testing`), a comprehensive custom core test and a
-   custom software-`f64` test;
+   (`math`, `io`, `text`, `testing`), a comprehensive custom core test, a
+   focused hardware-FP arithmetic/negation/comparison/cast test, a hardware-FP
+   aggregate test (`f64` parameters and returns, spilled `>8` arguments,
+   struct/array/global `f64`, recursion) and `f64` cast-range trap cases
+   (NaN, ±infinity, `>= 2^64`, `<-2^63` → `R0002` "cast out of range");
 7. when `build/lang` exists, builds the same sources with the direct x86-64
    backend and requires identical exit code, stdout and stderr for every
    executed case.
@@ -352,9 +386,12 @@ The Python test:
 
 - Wired into the CLI as `lang build --backend=arm64` (asm/object/ELF emit and
   executable build); tests cover both the harness and CLI paths.
-- `f64` values use `x` registers as raw bits instead of AAPCS64 `v` registers,
-  and arithmetic is software-emulated (correctness over speed); the shared
-  encoder does not expose FP/SIMD instructions yet.
+- `f64` arithmetic, negation, comparisons and conversions are hardware
+  scalar FP/SIMD instructions, but values still live in stack slots and are
+  passed/returned as raw bits in `x` registers instead of AAPCS64 `v`
+  registers (so a foreign AAPCS64 callee cannot receive `f64` parameters
+  directly); `d0..d2` are used as caller-saved scratch and `d8..d15` are
+  never touched.
 - The relocatable object supports calls to undefined external functions via
   relocations, but standalone executables cannot resolve external symbols.
   Linking an object into a non-Lang caller must enter through `_start` (or

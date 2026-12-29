@@ -369,8 +369,10 @@ def check_object(tmp: Path, obj: bytes):
         fail(f"expected 19 relocations, got {len(relocs)}")
     # Expected relocations for the sample program (offset in .text, type,
     # symbol, addend).  Local label branches are resolved in place, so only
-    # cross-section/absolute fixups appear here.
-    loop_off = 0x120
+    # cross-section/absolute fixups appear here.  The sample emits a block of
+    # scalar FP/SIMD instructions after the address-materialisation fixups
+    # (shifting the tail and the .L0 label by 20 * 4 = 0x50 bytes).
+    loop_off = 0x170
     expected_relocs = [
         (0xB0, R_AARCH64_ADR_PREL_PG_HI21, "msg", 0),
         (0xB4, R_AARCH64_ADD_ABS_LO12_NC, "msg", 0),
@@ -388,9 +390,9 @@ def check_object(tmp: Path, obj: bytes):
         (0xE4, R_AARCH64_MOVW_UABS_G1_NC, ".text", loop_off),
         (0xE8, R_AARCH64_MOVW_UABS_G2_NC, ".text", loop_off),
         (0xEC, R_AARCH64_MOVW_UABS_G3, ".text", loop_off),
-        (0xF4, R_AARCH64_CALL26, "ext_func", 0),
-        (0xFC, R_AARCH64_CONDBR19, "ext_func", 0),
-        (0x104, R_AARCH64_CONDBR19, "ext_func", 0),
+        (0x144, R_AARCH64_CALL26, "ext_func", 0),
+        (0x14C, R_AARCH64_CONDBR19, "ext_func", 0),
+        (0x154, R_AARCH64_CONDBR19, "ext_func", 0),
     ]
     got = [(r["offset"], r["type"], r["sym_name"], r["addend"])
            for r in relocs]
@@ -519,6 +521,15 @@ def main():
             fail("assembly missing symbol branch rendering")
         if "\tmovk x7, #:abs_g1_nc:msg\n" not in a1:
             fail("assembly missing abs_g1 movk rendering")
+        for marker in ("\tfadd d0, d1, d2\n", "\tfdiv d3, d4, d5\n",
+                       "\tfneg d4, d5\n", "\tfcmp d6, #0.0\n",
+                       "\tfcsel d7, d8, d9, ge\n",
+                       "\tfmov d10, x11\n", "\tfmov x12, d13\n",
+                       "\tscvtf d14, x15\n", "\tfcvtzu x20, d21\n",
+                       "\tfcvt d22, s23\n", "\tfcvt s24, d25\n",
+                       "\tldr d26, [x27, #16]\n", "\tstur d31, [x0, #8]\n"):
+            if marker not in a1:
+                fail(f"assembly missing FP rendering {marker!r}")
         sections, syms, relocs = check_object(tmp, o1)
         print(f"object: {len(o1)} bytes, .text={len(section_bytes(o1, sections, '.text'))} bytes, "
               f"{len(syms)} symbols, {len(relocs)} relocations")
@@ -578,6 +589,14 @@ def main():
             check_exec_elf(bdata, writable=True, allow_zero_rw=True)
             run_binary(qemu, bss, b"", 42)
             print("qemu bss store/load: OK (exit 42)")
+
+            # Scalar FP/SIMD program: (int)(9.0 / 2.0) = 4, and 4.0 < 4.5.
+            fp = tmp / "fp.elf"
+            emit(harness, ["fp", str(fp)])
+            fdata = fp.read_bytes()
+            check_exec_elf(fdata, writable=False)
+            run_binary(qemu, fp, b"", 4)
+            print("qemu scalar FP (fdiv/fcvtzs/fcmp/branch): OK (exit 4)")
         else:
             print("qemu-aarch64-static not found: skipping execution tests")
 

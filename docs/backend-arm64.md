@@ -21,10 +21,14 @@ const uint8_t *a64_code_data(const A64Code *code);
 size_t a64_code_size(const A64Code *code);
 ```
 
-All instructions are 64-bit X-register forms (`A64_X0`..`A64_X30`,
+Integer instructions use the 64-bit X-register forms (`A64_X0`..`A64_X30`,
 `A64_XZR`, `A64_SP`). SP is validated per instruction: it is accepted only
 where the encoding allows it (add/sub immediate, load/store base, logical
-immediate destination/SP, ldp/stp base) and rejected elsewhere.
+immediate destination/SP, ldp/stp base) and rejected elsewhere. Scalar
+floating-point instructions use the FP/SIMD register file through
+`A64_D0`..`A64_D31` (64-bit double view) and `A64_S0`..`A64_S31` (32-bit
+single view); both name the same 32 architectural registers and the
+instruction selects the width.
 
 Implemented instruction families:
 
@@ -41,9 +45,18 @@ Implemented instruction families:
   `a64_lsl_reg`, `a64_lsr_reg`, `a64_asr_reg`.
 - Multiply/divide: `a64_mul`, `a64_sdiv`, `a64_udiv`.
 - Compare/select: `a64_cmp_reg`, `a64_cmp_imm`, `a64_cset`.
+- Scalar FP/SIMD: `a64_fadd`, `a64_fsub`, `a64_fmul`, `a64_fdiv`,
+  `a64_fneg`, `a64_fcmp` (`fcmp d, d`), `a64_fcmp_zero` (`fcmp d, #0.0`),
+  `a64_fcsel` (conditional select), `a64_fmov_d_from_x` / `a64_fmov_x_from_d`
+  (bitwise X<->D moves), `a64_scvtf_d` / `a64_ucvtf_d` (64-bit integer to
+  double), `a64_fcvtzs_x` / `a64_fcvtzu_x` (double to 64-bit integer,
+  round toward zero, saturating), `a64_fcvt_d_from_s` / `a64_fcvt_s_from_d`
+  (binary32 <-> binary64, used for `f32` rounding).
 - Memory: `a64_ldr_imm`, `a64_str_imm` (unsigned scaled offset),
   `a64_ldur`, `a64_stur` (unscaled signed imm9), `a64_ldp`, `a64_stp`
-  (signed offset), `a64_ldp_pre/post`, `a64_stp_pre/post`, plus
+  (signed offset), `a64_ldp_pre/post`, `a64_stp_pre/post`,
+  `a64_ldr_d_imm`, `a64_str_d_imm` (64-bit FP load/store), `a64_ldur_d`,
+  `a64_stur_d` (unscaled FP load/store), plus
   `a64_ldr_lo12_label/symbol`, `a64_str_lo12_label/symbol`.
 - PC-relative: `a64_adrp_label/symbol`, `a64_add_lo12_label/symbol`,
   `a64_adrp_add_label/symbol`.
@@ -166,17 +179,21 @@ python3 tests/backend/test_arm64.py
 The test builds the harness with the project's strict warning flags and
 checks:
 
-- exact encodings for every instruction family and error paths;
+- exact encodings for every instruction family and error paths, including
+  the scalar FP/SIMD instructions (fadd/fsub/fmul/fdiv/fneg/fcmp/fcsel,
+  fmov X<->D, scvtf/ucvtf, fcvtzs/fcvtzu, fcvt d<->s, ldr/str/ldur/stur d);
 - label resolution and emitter validation errors;
 - deterministic assembly and object output;
 - ELF64 `ET_REL` header/section/symbol/relocation invariants (parsed with
   Python `struct`), 19 expected relocations;
 - optional clang cross-check: clang assembles the rendered `.s` and its
-  `.text` bytes and `.rela.text` entries match ours exactly;
+  `.text` bytes and `.rela.text` entries match ours exactly (the sample
+  includes a block of every scalar FP/SIMD instruction);
 - `readelf` sanity checks;
 - under `qemu-aarch64-static` (when installed): hello, empty message,
   writable-data hello (2nd R+W PT_LOAD), `1..10` loop/stack/arithmetic
-  program exiting 55, BSS store/load program exiting 42.
+  program exiting 55, BSS store/load program exiting 42, and a scalar FP
+  program (`(int)(9.0 / 2.0)` plus `fcmp` branch) exiting 4.
 
 ## Current status
 
@@ -184,13 +201,15 @@ This document originally described the standalone AArch64 encoding/object/
 executable foundation. The production ARM64 backend now lives in
 `src/backend/arm64_direct.{h,c}` (selectable with `lang build --backend=arm64`)
 and builds on this foundation: it lowers verified Lang IR, uses the AAPCS64
-call/stack conventions, supports integers/floats/aggregates/strings/traps,
-emits `.debug_line`, `.note.GNU-stack`, objects and freestanding executables,
-and is covered by the direct-vs-ARM64 QEMU parity suite. See
+call/stack conventions, supports integers/floats (hardware scalar FP/SIMD)
+/aggregates/strings/traps, emits `.debug_line`/`.debug_info`/`.eh_frame`,
+`.note.GNU-stack`, objects and freestanding executables, and is covered by
+the direct-vs-ARM64 QEMU parity suite. See
 `docs/arm64-direct.md` and `docs/build.md` for the current feature set and
 limitations.
 
-Remaining ARM64 limitations are tracked in `docs/arm64-direct.md`: software
-`f64` scalar lowering rather than hardware FP/SIMD, no ARM64 `librt`
-(atomics/threads/channels), no `.debug_info`/`.eh_frame`, and no dynamic
-linking/PIE.
+Remaining ARM64 limitations are tracked in `docs/arm64-direct.md`: no ARM64
+`librt` (atomics/threads/channels), no dynamic linking/PIE, and an internal
+call convention that still passes `f64` values as raw bits in `x` registers
+rather than AAPCS64 `v` registers (the arithmetic itself is hardware scalar
+FP/SIMD).

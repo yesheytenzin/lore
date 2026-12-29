@@ -16,9 +16,10 @@
  * a pointer to a {data,len} descriptor, and arrays/structs/enums are pointers
  * to immutable heap blocks (updates copy, matching value semantics).  User
  * functions use AAPCS64-style argument passing for the integer/pointer subset
- * (x0..x7, remaining arguments on the stack); f64 values use the same x
- * registers as raw bit patterns because the shared encoder does not expose
- * floating-point/SIMD instructions yet.
+ * (x0..x7, remaining arguments on the stack); f64 values are passed and
+ * returned in the same x registers as raw bit patterns, while f64 arithmetic,
+ * negation, comparisons and conversions run on the hardware scalar FP/SIMD
+ * registers d0..d2 (caller-saved scratch; d8..d15 are never touched).
  *
  * All emitters return 0 on success and nonzero on failure (diagnostics are
  * appended to `issues` when non-NULL).  Buffer outputs are malloc'd and must

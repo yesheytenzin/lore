@@ -168,6 +168,58 @@ static int check_encodings(void)
     TRY(a64_cset(c, A64_X0, A64_COND_NE));
     expect_word("cset ne", c, idx++, 0x9A9F07E0u);
 
+    /* Scalar floating point (FP/SIMD register file). */
+    TRY(a64_fadd(c, A64_D0, A64_D1, A64_D2));
+    expect_word("fadd", c, idx++, 0x1E622820u);
+    TRY(a64_fsub(c, A64_D3, A64_D4, A64_D5));
+    expect_word("fsub", c, idx++, 0x1E653883u);
+    TRY(a64_fmul(c, A64_D6, A64_D7, A64_D8));
+    expect_word("fmul", c, idx++, 0x1E6808E6u);
+    TRY(a64_fdiv(c, A64_D9, A64_D10, A64_D11));
+    expect_word("fdiv", c, idx++, 0x1E6B1949u);
+    TRY(a64_fneg(c, A64_D12, A64_D13));
+    expect_word("fneg", c, idx++, 0x1E6141ACu);
+    TRY(a64_fcmp(c, A64_D16, A64_D17));
+    expect_word("fcmp", c, idx++, 0x1E712200u);
+    TRY(a64_fcmp_zero(c, A64_D18));
+    expect_word("fcmp #0.0", c, idx++, 0x1E602248u);
+    TRY(a64_fcsel(c, A64_D19, A64_D20, A64_D21, A64_COND_EQ));
+    expect_word("fcsel", c, idx++, 0x1E750E93u);
+    TRY(a64_fcsel(c, A64_D31, A64_D30, A64_D29, A64_COND_LS));
+    expect_word("fcsel ls d31", c, idx++, 0x1E7D9FDFu);
+    TRY(a64_fmov_d_from_x(c, A64_D22, A64_X23));
+    expect_word("fmov d,x", c, idx++, 0x9E6702F6u);
+    TRY(a64_fmov_x_from_d(c, A64_X24, A64_D25));
+    expect_word("fmov x,d", c, idx++, 0x9E660338u);
+    TRY(a64_fmov_d_from_x(c, A64_D31, A64_XZR));
+    expect_word("fmov d31,xzr", c, idx++, 0x9E6703FFu);
+    TRY(a64_fmov_x_from_d(c, A64_XZR, A64_D31));
+    expect_word("fmov xzr,d31", c, idx++, 0x9E6603FFu);
+    TRY(a64_scvtf_d(c, A64_D26, A64_X27));
+    expect_word("scvtf", c, idx++, 0x9E62037Au);
+    TRY(a64_ucvtf_d(c, A64_D28, A64_X29));
+    expect_word("ucvtf", c, idx++, 0x9E6303BCu);
+    TRY(a64_fcvtzs_x(c, A64_X0, A64_D1));
+    expect_word("fcvtzs", c, idx++, 0x9E780020u);
+    TRY(a64_fcvtzu_x(c, A64_X2, A64_D3));
+    expect_word("fcvtzu", c, idx++, 0x9E790062u);
+    TRY(a64_fcvt_d_from_s(c, A64_D4, A64_S5));
+    expect_word("fcvt d,s", c, idx++, 0x1E22C0A4u);
+    TRY(a64_fcvt_s_from_d(c, A64_S6, A64_D7));
+    expect_word("fcvt s,d", c, idx++, 0x1E6240E6u);
+    TRY(a64_ldr_d_imm(c, A64_D0, A64_SP, 16u));
+    expect_word("ldr d", c, idx++, 0xFD400BE0u);
+    TRY(a64_str_d_imm(c, A64_D1, A64_X2, 24u));
+    expect_word("str d", c, idx++, 0xFD000C41u);
+    TRY(a64_ldur_d(c, A64_D3, A64_X4, -8));
+    expect_word("ldur d", c, idx++, 0xFC5F8083u);
+    TRY(a64_stur_d(c, A64_D5, A64_X6, 8));
+    expect_word("stur d", c, idx++, 0xFC0080C5u);
+    TRY(a64_ldur_d(c, A64_D0, A64_X0, -1));
+    expect_word("ldur d -1", c, idx++, 0xFC5FF000u);
+    TRY(a64_stur_d(c, A64_D31, A64_X30, 255));
+    expect_word("stur d 255", c, idx++, 0xFC0FF3DFu);
+
     /* Memory. */
     TRY(a64_ldr_imm(c, A64_X0, A64_X1, 8u));
     expect_word("ldr imm", c, idx++, 0xF9400420u);
@@ -243,6 +295,18 @@ static int check_encodings(void)
         expect_true("asm abs_g0 line", strstr(asm1, "#:abs_g0_nc:.L0") != NULL);
         expect_true("asm mvn line", strstr(asm1, "\tmvn x0, x1\n") != NULL);
         expect_true("asm svc line", strstr(asm1, "\tsvc #0x0\n") != NULL);
+        expect_true("asm fadd line",
+                    strstr(asm1, "\tfadd d0, d1, d2\n") != NULL);
+        expect_true("asm fcmp zero line",
+                    strstr(asm1, "\tfcmp d18, #0.0\n") != NULL);
+        expect_true("asm fcsel line",
+                    strstr(asm1, "\tfcsel d19, d20, d21, eq\n") != NULL);
+        expect_true("asm fmov line",
+                    strstr(asm1, "\tfmov d22, x23\n") != NULL);
+        expect_true("asm fcvt line",
+                    strstr(asm1, "\tfcvt s6, d7\n") != NULL);
+        expect_true("asm ldr d line",
+                    strstr(asm1, "\tldr d0, [sp, #16]\n") != NULL);
     }
     a64_asm_free(asm1);
     a64_asm_free(asm2);
@@ -266,6 +330,27 @@ static int check_encodings(void)
               A64_ERR_RANGE);
     expect_rc("cset bad cond", a64_cset(c, A64_X0, (A64Cond)99),
               A64_ERR_INVALID);
+    expect_rc("fadd bad reg", a64_fadd(c, (A64DReg)32, A64_D0, A64_D0),
+              A64_ERR_INVALID);
+    expect_rc("fmov bad dreg", a64_fmov_d_from_x(c, (A64DReg)40, A64_X0),
+              A64_ERR_INVALID);
+    expect_rc("fcvt bad sreg",
+              a64_fcvt_d_from_s(c, A64_D0, (A64SReg)33), A64_ERR_INVALID);
+    expect_rc("fcsel bad cond",
+              a64_fcsel(c, A64_D0, A64_D0, A64_D0, (A64Cond)99),
+              A64_ERR_INVALID);
+    expect_rc("ldr d unaligned", a64_ldr_d_imm(c, A64_D0, A64_X0, 4u),
+              A64_ERR_RANGE);
+    expect_rc("ldr d range", a64_ldr_d_imm(c, A64_D0, A64_X0, 32768u),
+              A64_ERR_RANGE);
+    expect_rc("stur d range", a64_stur_d(c, A64_D0, A64_X0, 256),
+              A64_ERR_RANGE);
+    expect_rc("ldur d range", a64_ldur_d(c, A64_D0, A64_X0, -257),
+              A64_ERR_RANGE);
+    expect_true("dreg name d31", strcmp(a64_dreg_name(A64_D31), "d31") == 0);
+    expect_true("sreg name s0", strcmp(a64_sreg_name(A64_S0), "s0") == 0);
+    expect_true("dreg name oob", a64_dreg_name((A64DReg)32) == NULL);
+    expect_true("sreg name oob", a64_sreg_name((A64SReg)32) == NULL);
     expect_rc("and zero imm", a64_and_imm(c, A64_X0, A64_X1, 0u),
               A64_ERR_RANGE);
     expect_rc("and all-ones imm", a64_and_imm(c, A64_X0, A64_X1, UINT64_MAX),
@@ -502,6 +587,54 @@ static int cmd_bss(const char *outfile)
     return bad;
 }
 
+/* Scalar FP executable: (9.0 / 2.0) truncated toward zero, exit status 4. */
+static int cmd_fp(const char *outfile)
+{
+    A64Code *c = a64_code_new();
+    if (c == NULL) {
+        return 1;
+    }
+    int rc = A64_OK;
+    A64Label lt = 0u;
+    if (rc == A64_OK) rc = a64_label_new(c, &lt);
+    if (rc == A64_OK) rc = a64_mov_imm(c, A64_X0, UINT64_C(0x4022000000000000));
+    if (rc == A64_OK) rc = a64_fmov_d_from_x(c, A64_D0, A64_X0);
+    if (rc == A64_OK) rc = a64_mov_imm(c, A64_X1, UINT64_C(0x4000000000000000));
+    if (rc == A64_OK) rc = a64_fmov_d_from_x(c, A64_D1, A64_X1);
+    if (rc == A64_OK) rc = a64_fdiv(c, A64_D0, A64_D0, A64_D1);
+    /* 4.5 -> 4; 4.0 < 4.5, so the branch is taken and the nops are skipped. */
+    if (rc == A64_OK) rc = a64_fcvtzs_x(c, A64_X2, A64_D0);
+    if (rc == A64_OK) rc = a64_scvtf_d(c, A64_D2, A64_X2);
+    if (rc == A64_OK) rc = a64_fcmp(c, A64_D2, A64_D0);
+    if (rc == A64_OK) rc = a64_b_cond_label(c, A64_COND_MI, lt);
+    if (rc == A64_OK) rc = a64_movz(c, A64_X2, 0u, 0u);
+    if (rc == A64_OK) rc = a64_label_bind(c, lt);
+    if (rc == A64_OK) rc = a64_add_imm(c, A64_X0, A64_X2, 0u, 0u);
+    if (rc == A64_OK) rc = a64_movz(c, A64_X8, 93u, 0u);
+    if (rc == A64_OK) rc = a64_svc(c, 0u);
+    if (rc != A64_OK) {
+        fprintf(stderr, "fp build failed: %d\n", rc);
+        a64_code_free(c);
+        return 1;
+    }
+    A64ExecSpec spec;
+    memset(&spec, 0, sizeof spec);
+    spec.code = c;
+    spec.entry = 0u;
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    rc = a64_emit_executable(&spec, &buf, &len);
+    if (rc != A64_OK) {
+        fprintf(stderr, "fp emit failed: %d\n", rc);
+        a64_code_free(c);
+        return 1;
+    }
+    int bad = write_file(outfile, buf, len);
+    a64_buf_free(buf);
+    a64_code_free(c);
+    return bad;
+}
+
 /* Comprehensive sample used for object/assembly cross-checks. */
 static int check_emitters(void)
 {
@@ -668,6 +801,26 @@ static int build_sample_code(A64Code *c)
     TRY(a64_str_lo12_label(c, A64_X2, A64_X0, loop));
     TRY(a64_mov_abs_symbol(c, A64_X7, "msg"));
     TRY(a64_mov_abs_label(c, A64_X9, loop));
+    TRY(a64_fadd(c, A64_D0, A64_D1, A64_D2));
+    TRY(a64_fsub(c, A64_D1, A64_D2, A64_D3));
+    TRY(a64_fmul(c, A64_D2, A64_D3, A64_D4));
+    TRY(a64_fdiv(c, A64_D3, A64_D4, A64_D5));
+    TRY(a64_fneg(c, A64_D4, A64_D5));
+    TRY(a64_fcmp(c, A64_D5, A64_D6));
+    TRY(a64_fcmp_zero(c, A64_D6));
+    TRY(a64_fcsel(c, A64_D7, A64_D8, A64_D9, A64_COND_GE));
+    TRY(a64_fmov_d_from_x(c, A64_D10, A64_X11));
+    TRY(a64_fmov_x_from_d(c, A64_X12, A64_D13));
+    TRY(a64_scvtf_d(c, A64_D14, A64_X15));
+    TRY(a64_ucvtf_d(c, A64_D16, A64_X17));
+    TRY(a64_fcvtzs_x(c, A64_X18, A64_D19));
+    TRY(a64_fcvtzu_x(c, A64_X20, A64_D21));
+    TRY(a64_fcvt_d_from_s(c, A64_D22, A64_S23));
+    TRY(a64_fcvt_s_from_d(c, A64_S24, A64_D25));
+    TRY(a64_ldr_d_imm(c, A64_D26, A64_X27, 16u));
+    TRY(a64_str_d_imm(c, A64_D28, A64_X29, 24u));
+    TRY(a64_ldur_d(c, A64_D30, A64_SP, -8));
+    TRY(a64_stur_d(c, A64_D31, A64_X0, 8));
     TRY(a64_b_label(c, end));
     TRY(a64_bl_symbol(c, "ext_func"));
     TRY(a64_b_cond_label(c, A64_COND_EQ, loop));
@@ -798,6 +951,9 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "bss") == 0 && argc == 3) {
         return cmd_bss(argv[2]);
+    }
+    if (strcmp(argv[1], "fp") == 0 && argc == 3) {
+        return cmd_fp(argv[2]);
     }
     if (strcmp(argv[1], "sample") == 0 && argc == 4) {
         return cmd_sample(argv[2], argv[3]);

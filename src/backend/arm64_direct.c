@@ -51,12 +51,10 @@ extern int dwarf_info_build(const DwarfInfoModule *mod,
                             size_t *out_eh_frame_len) __attribute__((weak));
 #endif
 
-/* IEEE-754 double bit constants shared by the soft-float helpers. */
-#define F64_QNAN UINT64_C(0x7ff8000000000000)
-#define F64_INF UINT64_C(0x7ff0000000000000)
-#define F64_SIGN UINT64_C(0x8000000000000000)
-#define F64_FRAC_MASK UINT64_C(0x000fffffffffffff)
-#define F64_IMPLICIT UINT64_C(0x0010000000000000)
+/* IEEE-754 double bit patterns used by the scalar FP lowering. */
+#define F64_2P63 UINT64_C(0x43e0000000000000) /* +2^63 */
+#define F64_NEG_2P63 UINT64_C(0xc3e0000000000000) /* -2^63 */
+#define F64_2P64 UINT64_C(0x43f0000000000000) /* +2^64 */
 
 /* ---------------------------------------------------------------------- */
 /* Small growable buffers and diagnostics                                 */
@@ -617,6 +615,119 @@ static void e_cset(Cg *cg, A64Reg rd, A64Cond cond) {
   TRY(cg, a64_cset(cg->code, rd, cond));
 }
 
+static void e_fmov_d_from_x(Cg *cg, A64DReg dd, A64Reg xn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fmov_d_from_x(cg->code, dd, xn));
+}
+
+static void e_fmov_x_from_d(Cg *cg, A64Reg xd, A64DReg dn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fmov_x_from_d(cg->code, xd, dn));
+}
+
+static void e_fadd(Cg *cg, A64DReg dd, A64DReg dn, A64DReg dm) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fadd(cg->code, dd, dn, dm));
+}
+
+static void e_fsub(Cg *cg, A64DReg dd, A64DReg dn, A64DReg dm) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fsub(cg->code, dd, dn, dm));
+}
+
+static void e_fmul(Cg *cg, A64DReg dd, A64DReg dn, A64DReg dm) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fmul(cg->code, dd, dn, dm));
+}
+
+static void e_fdiv(Cg *cg, A64DReg dd, A64DReg dn, A64DReg dm) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fdiv(cg->code, dd, dn, dm));
+}
+
+static void e_fneg(Cg *cg, A64DReg dd, A64DReg dn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fneg(cg->code, dd, dn));
+}
+
+static void e_fcmp(Cg *cg, A64DReg dn, A64DReg dm) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcmp(cg->code, dn, dm));
+}
+
+static void e_fcmp_zero(Cg *cg, A64DReg dn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcmp_zero(cg->code, dn));
+}
+
+static void e_fcsel(Cg *cg, A64DReg dd, A64DReg dn, A64DReg dm,
+                    A64Cond cond) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcsel(cg->code, dd, dn, dm, cond));
+}
+
+static void e_scvtf_d(Cg *cg, A64DReg dd, A64Reg xn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_scvtf_d(cg->code, dd, xn));
+}
+
+static void e_ucvtf_d(Cg *cg, A64DReg dd, A64Reg xn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_ucvtf_d(cg->code, dd, xn));
+}
+
+static void e_fcvtzs_x(Cg *cg, A64Reg xd, A64DReg dn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcvtzs_x(cg->code, xd, dn));
+}
+
+static void e_fcvtzu_x(Cg *cg, A64Reg xd, A64DReg dn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcvtzu_x(cg->code, xd, dn));
+}
+
+static void e_fcvt_d_from_s(Cg *cg, A64DReg dd, A64SReg sn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcvt_d_from_s(cg->code, dd, sn));
+}
+
+static void e_fcvt_s_from_d(Cg *cg, A64SReg sd, A64DReg dn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcvt_s_from_d(cg->code, sd, dn));
+}
+
 static void e_b(Cg *cg, A64Label label) {
   if (cg->failed) {
     return;
@@ -751,18 +862,30 @@ static void emit_st_off(Cg *cg, A64Reg rt, A64Reg rn, int64_t off) {
   TRY(cg, a64_str_imm(cg->code, rt, A64_X16, 0u));
 }
 
-static void e_ldr_sp(Cg *cg, A64Reg rt, uint32_t off) {
+/* Load/store a 64-bit scalar FP value at [rn + off]; uses x16 as scratch if
+ * the offset does not fit the scaled 12-bit immediate. */
+static void emit_ld_d_off(Cg *cg, A64DReg dt, A64Reg rn, int64_t off) {
   if (cg->failed) {
     return;
   }
-  TRY(cg, a64_ldr_imm(cg->code, rt, A64_SP, off));
+  if (off >= 0 && off <= 32760 && (off & 7) == 0) {
+    TRY(cg, a64_ldr_d_imm(cg->code, dt, rn, (uint32_t)off));
+    return;
+  }
+  emit_addr_off(cg, A64_X16, rn, off);
+  TRY(cg, a64_ldr_d_imm(cg->code, dt, A64_X16, 0u));
 }
 
-static void e_str_sp(Cg *cg, A64Reg rt, uint32_t off) {
+static void emit_st_d_off(Cg *cg, A64DReg dt, A64Reg rn, int64_t off) {
   if (cg->failed) {
     return;
   }
-  TRY(cg, a64_str_imm(cg->code, rt, A64_SP, off));
+  if (off >= 0 && off <= 32760 && (off & 7) == 0) {
+    TRY(cg, a64_str_d_imm(cg->code, dt, rn, (uint32_t)off));
+    return;
+  }
+  emit_addr_off(cg, A64_X16, rn, off);
+  TRY(cg, a64_str_d_imm(cg->code, dt, A64_X16, 0u));
 }
 
 static void emit_sext32(Cg *cg, A64Reg rd, A64Reg rn) {
@@ -2118,6 +2241,16 @@ static void emit_store_stack(FnGen *g, size_t idx, A64Reg r) {
   emit_st_off(g->cg, r, A64_SP, (int64_t)fn_stack_off(g, idx));
 }
 
+/* f64 stack slots hold raw IEEE-754 bits, so they can be loaded/stored either
+ * through an integer register or directly into/from a D register. */
+static void emit_load_d_stack(FnGen *g, size_t idx, A64DReg r) {
+  emit_ld_d_off(g->cg, r, A64_SP, (int64_t)fn_stack_off(g, idx));
+}
+
+static void emit_store_d_stack(FnGen *g, size_t idx, A64DReg r) {
+  emit_st_d_off(g->cg, r, A64_SP, (int64_t)fn_stack_off(g, idx));
+}
+
 static uint32_t enum_variant_prefix(const LangIrModule *mod, uint32_t etype,
                                     uint32_t variant) {
   uint32_t prefix = 0;
@@ -2157,6 +2290,47 @@ static int a64_cast_target_unsigned(uint32_t target_kind, uint32_t dst_type) {
   }
 }
 
+/* Convert the f64 bits in x9 to a 64-bit integer in x9 with hardware scalar
+ * FP instructions, matching Lang VM cast semantics: NaN, infinity and values
+ * outside [-2^63, 2^64) trap R0002; signed targets map [2^63, 2^64) to
+ * INT64_MIN like x86 cvttsd2si; unsigned targets map negative values to 0
+ * and cover the full [0, 2^64) range. */
+static void emit_f64_to_int_fp(Cg *cg, int target_unsigned) {
+  if (cg->failed) {
+    return;
+  }
+  /* d0 = value, d1 = -2^63 (also the signed out-of-range result). */
+  e_fmov_d_from_x(cg, A64_D0, A64_X9);
+  e_fcmp(cg, A64_D0, A64_D0);
+  emit_trap_if(cg, A64_COND_VS, cg->trap_cast); /* unordered (NaN) */
+  e_mov_imm(cg, A64_X10, F64_NEG_2P63);
+  e_fmov_d_from_x(cg, A64_D1, A64_X10);
+  e_fcmp(cg, A64_D0, A64_D1);
+  emit_trap_if(cg, A64_COND_MI, cg->trap_cast); /* < -2^63 */
+  e_mov_imm(cg, A64_X10, F64_2P64);
+  e_fmov_d_from_x(cg, A64_D2, A64_X10);
+  e_fcmp(cg, A64_D0, A64_D2);
+  emit_trap_if(cg, A64_COND_CS, cg->trap_cast); /* >= 2^64 */
+  if (target_unsigned) {
+    /* fcvtzs/fcvtzu round toward zero; fcvtzu saturates negatives to 0. */
+    e_fcvtzu_x(cg, A64_X9, A64_D0);
+    return;
+  }
+  e_mov_imm(cg, A64_X10, F64_2P63);
+  e_fmov_d_from_x(cg, A64_D2, A64_X10);
+  e_fcmp(cg, A64_D0, A64_D2);
+  e_fcsel(cg, A64_D0, A64_D1, A64_D0, A64_COND_GE);
+  e_fcvtzs_x(cg, A64_X9, A64_D0);
+}
+
+/* Round the f64 bits in x9 to binary32 precision via the FP registers. */
+static void emit_f64_round_f32_fp(Cg *cg) {
+  e_fmov_d_from_x(cg, A64_D0, A64_X9);
+  e_fcvt_s_from_d(cg, A64_S0, A64_D0);
+  e_fcvt_d_from_s(cg, A64_D0, A64_S0);
+  e_fmov_x_from_d(cg, A64_X9, A64_D0);
+}
+
 /* Emit integer conversion/cast in x9 (input and output) for source IR type
  * src_type and target described by `in`. */
 static void emit_cast_value(FnGen *g, const LangIrInstr *in,
@@ -2173,10 +2347,7 @@ static void emit_cast_value(FnGen *g, const LangIrInstr *in,
       target_kind == (uint32_t)LANG_TYPE_I8 ||
       target_kind == (uint32_t)LANG_TYPE_I16) {
     if (src_is_f64) {
-      e_mov_reg(cg, A64_X0, A64_X9);
-      e_mov_imm(cg, A64_X1, target_unsigned ? 1u : 0u);
-      e_bl_symbol(cg, "__lang_rt_f64_to_int");
-      e_mov_reg(cg, A64_X9, A64_X0);
+      emit_f64_to_int_fp(cg, target_unsigned);
     }
     if (target_kind == (uint32_t)LANG_TYPE_U8) {
       e_and_imm(cg, A64_X9, A64_X9, UINT64_C(0xff));
@@ -2199,41 +2370,37 @@ static void emit_cast_value(FnGen *g, const LangIrInstr *in,
     int f32_round = target_kind == (uint32_t)LANG_TYPE_F32;
     if (src_is_f64) {
       if (f32_round) {
-        e_mov_reg(cg, A64_X0, A64_X9);
-        e_bl_symbol(cg, "__lang_rt_f64_round_f32");
-        e_mov_reg(cg, A64_X9, A64_X0);
+        emit_f64_round_f32_fp(cg);
       }
       return;
     }
     int src_signed = lang_ir_type_is_signed(g->mod, src_type);
-    e_mov_reg(cg, A64_X0, A64_X9);
+    /* scvtf/ucvtf convert the full 64-bit register; integer values are
+     * already canonical in x9 (i32 sign-extended, u32/bool zero-extended). */
     if (src_type != LIR_T_BOOL && src_signed) {
-      e_bl_symbol(cg, "__lang_rt_f64_from_i64");
+      e_scvtf_d(cg, A64_D0, A64_X9);
     } else {
-      e_bl_symbol(cg, "__lang_rt_f64_from_u64");
+      e_ucvtf_d(cg, A64_D0, A64_X9);
     }
     if (f32_round) {
-      e_bl_symbol(cg, "__lang_rt_f64_round_f32");
+      e_fcvt_s_from_d(cg, A64_S0, A64_D0);
+      e_fcvt_d_from_s(cg, A64_D0, A64_S0);
     }
-    e_mov_reg(cg, A64_X9, A64_X0);
+    e_fmov_x_from_d(cg, A64_X9, A64_D0);
     return;
   }
   if (src_is_f64) {
     if (dst_type == LIR_T_BOOL) {
-      e_mov_imm(cg, A64_X10, UINT64_C(0x7fffffffffffffff));
-      e_and_reg(cg, A64_X11, A64_X9, A64_X10);
-      e_cmp_imm(cg, A64_X11, 0u, 0u);
+      /* Non-zero and ordered (NaN is false), like the x86-64 ucomisd+setne
+       * pair and the VM's true-if-non-zero conversion. */
+      e_fmov_d_from_x(cg, A64_D0, A64_X9);
+      e_fcmp_zero(cg, A64_D0);
       e_cset(cg, A64_X9, A64_COND_NE);
-      e_mov_imm(cg, A64_X10, F64_INF);
-      e_cmp_reg(cg, A64_X11, A64_X10);
-      e_cset(cg, A64_X10, A64_COND_LS);
+      e_cset(cg, A64_X10, A64_COND_VC);
       e_and_reg(cg, A64_X9, A64_X9, A64_X10);
       return;
     }
-    e_mov_reg(cg, A64_X0, A64_X9);
-    e_mov_imm(cg, A64_X1, target_unsigned ? 1u : 0u);
-    e_bl_symbol(cg, "__lang_rt_f64_to_int");
-    e_mov_reg(cg, A64_X9, A64_X0);
+    emit_f64_to_int_fp(cg, target_unsigned);
   }
   if (dst_type == LIR_T_BOOL) {
     e_cmp_imm(cg, A64_X9, 0u, 0u);
@@ -2406,6 +2573,31 @@ static void emit_int_binop_regs(Cg *cg, const LangIrModule *mod,
   }
 }
 
+/* Emit an f64 binary operation with hardware scalar FP instructions: the
+ * operands are loaded from their stack slots into d0/d1 and the result is
+ * stored back into the lhs slot. */
+static void emit_f64_binop(FnGen *g, LangIrOp op, size_t lhs_slot,
+                           size_t rhs_slot) {
+  Cg *cg = g->cg;
+  emit_load_d_stack(g, lhs_slot, A64_D0);
+  emit_load_d_stack(g, rhs_slot, A64_D1);
+  switch (op) {
+    case LIR_ADD:
+      e_fadd(cg, A64_D0, A64_D0, A64_D1);
+      break;
+    case LIR_SUB:
+      e_fsub(cg, A64_D0, A64_D0, A64_D1);
+      break;
+    case LIR_MUL:
+      e_fmul(cg, A64_D0, A64_D0, A64_D1);
+      break;
+    default:
+      e_fdiv(cg, A64_D0, A64_D0, A64_D1);
+      break;
+  }
+  emit_store_d_stack(g, lhs_slot, A64_D0);
+}
+
 static void emit_compare(FnGen *g, const LangIrInstr *in, size_t lhs_slot,
                          size_t rhs_slot, size_t res_slot) {
   Cg *cg = g->cg;
@@ -2435,36 +2627,34 @@ static void emit_compare(FnGen *g, const LangIrInstr *in, size_t lhs_slot,
     return;
   }
   if (type == LIR_T_F64) {
-    emit_load_stack(g, lhs_slot, A64_X0);
-    emit_load_stack(g, rhs_slot, A64_X1);
-    e_bl_symbol(cg, "__lang_rt_f64_cmp");
+    /* fcmp sets NZCV to equal (Z=C=1), less (N=1), greater (C=1) or
+     * unordered (N=0,Z=0,C=1,V=1).  MI/LS/GT/GE are false for unordered,
+     * EQ is false and NE is true, matching the x86-64 backend. */
+    emit_load_d_stack(g, lhs_slot, A64_D0);
+    emit_load_d_stack(g, rhs_slot, A64_D1);
+    e_fcmp(cg, A64_D0, A64_D1);
+    A64Cond cond = A64_COND_EQ;
     switch (in->op) {
       case LIR_EQ:
-        e_cmp_imm(cg, A64_X0, 0u, 0u);
-        e_cset(cg, A64_X0, A64_COND_EQ);
+        cond = A64_COND_EQ;
         break;
       case LIR_NE:
-        e_cmp_imm(cg, A64_X0, 0u, 0u);
-        e_cset(cg, A64_X0, A64_COND_NE);
+        cond = A64_COND_NE;
         break;
       case LIR_LT:
-        e_mov_imm(cg, A64_X1, UINT64_C(0xffffffffffffffff));
-        e_cmp_reg(cg, A64_X0, A64_X1);
-        e_cset(cg, A64_X0, A64_COND_EQ);
+        cond = A64_COND_MI; /* ordered less-than */
         break;
       case LIR_LE:
-        e_cmp_imm(cg, A64_X0, 0u, 0u);
-        e_cset(cg, A64_X0, A64_COND_LE);
+        cond = A64_COND_LS; /* ordered less-or-equal (C==0 || Z==1) */
         break;
       case LIR_GT:
-        e_cmp_imm(cg, A64_X0, 1u, 0u);
-        e_cset(cg, A64_X0, A64_COND_EQ);
+        cond = A64_COND_GT; /* ordered greater-than */
         break;
       default:
-        e_cmp_imm(cg, A64_X0, 1u, 0u);
-        e_cset(cg, A64_X0, A64_COND_LS);
+        cond = A64_COND_GE; /* ordered greater-or-equal (N==V) */
         break;
     }
+    e_cset(cg, A64_X0, cond);
     emit_store_stack(g, res_slot, A64_X0);
     return;
   }
@@ -2896,11 +3086,14 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         break;
       }
       case LIR_NEG:
-        emit_load_stack(&g, d - 1u, A64_X9);
         if (in->type == LIR_T_F64) {
-          e_mov_imm(cg, A64_X10, UINT64_C(0x8000000000000000));
-          e_eor_reg(cg, A64_X9, A64_X9, A64_X10);
-        } else {
+          emit_load_d_stack(&g, d - 1u, A64_D0);
+          e_fneg(cg, A64_D0, A64_D0);
+          emit_store_d_stack(&g, d - 1u, A64_D0);
+          break;
+        }
+        emit_load_stack(&g, d - 1u, A64_X9);
+        {
           uint32_t ty = in->type;
           IntTypes it = int_types(mod, ty);
           if (it.is_signed) {
@@ -2944,11 +3137,7 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
           e_bl_symbol(cg, "__lang_rt_str_concat");
           emit_store_stack(&g, d - 2u, A64_X0);
         } else if (in->type == LIR_T_F64) {
-          emit_load_stack(&g, d - 2u, A64_X0);
-          emit_load_stack(&g, d - 1u, A64_X1);
-          e_mov_imm(cg, A64_X2, 0u);
-          e_bl_symbol(cg, "__lang_rt_f64_addsub");
-          emit_store_stack(&g, d - 2u, A64_X0);
+          emit_f64_binop(&g, in->op, d - 2u, d - 1u);
         } else {
           emit_load_stack(&g, d - 2u, A64_X9);
           emit_load_stack(&g, d - 1u, A64_X10);
@@ -2960,17 +3149,7 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
       case LIR_MUL:
       case LIR_DIV:
         if (in->type == LIR_T_F64) {
-          emit_load_stack(&g, d - 2u, A64_X0);
-          emit_load_stack(&g, d - 1u, A64_X1);
-          if (in->op == LIR_SUB) {
-            e_mov_imm(cg, A64_X2, 1u);
-            e_bl_symbol(cg, "__lang_rt_f64_addsub");
-          } else if (in->op == LIR_MUL) {
-            e_bl_symbol(cg, "__lang_rt_f64_mul");
-          } else {
-            e_bl_symbol(cg, "__lang_rt_f64_div");
-          }
-          emit_store_stack(&g, d - 2u, A64_X0);
+          emit_f64_binop(&g, in->op, d - 2u, d - 1u);
         } else {
           emit_load_stack(&g, d - 2u, A64_X9);
           emit_load_stack(&g, d - 1u, A64_X10);
@@ -3436,1042 +3615,8 @@ static void emit_rt_str_concat(Cg *cg) {
   e_ret(cg);
 }
 
-/* ---------------------------------------------------------------------- */
-/* Software floating-point helpers (integer-only A64 operations)          */
-/* ---------------------------------------------------------------------- */
-
-/* unpack(bits in x0) -> x0=M(normalised, bit52 set or 0), x1=e,
- * x2=sign, x3=class (0 finite nonzero, 1 zero, 2 inf, 3 nan). */
-static void emit_rt_f64_unpack(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_f64_unpack", 0, 1);
-  A64Label l_not_special = cg_new_label(cg);
-  A64Label l_nan = cg_new_label(cg);
-  A64Label l_sub = cg_new_label(cg);
-  A64Label l_normal = cg_new_label(cg);
-  A64Label l_sub_loop = cg_new_label(cg);
-  A64Label l_sub_done = cg_new_label(cg);
-  if (cg->failed) {
-    return;
-  }
-  e_lsr_imm(cg, A64_X2, A64_X0, 63u); /* sign */
-  e_lsr_imm(cg, A64_X4, A64_X0, 52u);
-  e_and_imm(cg, A64_X4, A64_X4, UINT64_C(0x7ff)); /* expfield */
-  e_mov_imm(cg, A64_X6, F64_FRAC_MASK);
-  e_and_reg(cg, A64_X5, A64_X0, A64_X6); /* frac */
-  e_mov_imm(cg, A64_X6, UINT64_C(0x7ff));
-  e_cmp_reg(cg, A64_X4, A64_X6);
-  e_b_cond(cg, A64_COND_NE, l_not_special);
-  e_cmp_imm(cg, A64_X5, 0u, 0u);
-  e_b_cond(cg, A64_COND_NE, l_nan);
-  /* infinity */
-  e_mov_imm(cg, A64_X0, 0u);
-  e_mov_imm(cg, A64_X1, 0u);
-  e_mov_imm(cg, A64_X3, 2u);
-  e_ret(cg);
-  bind_label(cg, l_nan);
-  e_mov_imm(cg, A64_X0, 0u);
-  e_mov_imm(cg, A64_X1, 0u);
-  e_mov_imm(cg, A64_X3, 3u);
-  e_ret(cg);
-  bind_label(cg, l_not_special);
-  e_cmp_imm(cg, A64_X4, 0u, 0u);
-  e_b_cond(cg, A64_COND_NE, l_normal);
-  e_cmp_imm(cg, A64_X5, 0u, 0u);
-  e_b_cond(cg, A64_COND_NE, l_sub);
-  /* zero */
-  e_mov_imm(cg, A64_X0, 0u);
-  e_mov_imm(cg, A64_X1, 0u);
-  e_mov_imm(cg, A64_X3, 1u);
-  e_ret(cg);
-  bind_label(cg, l_sub);
-  e_mov_reg(cg, A64_X0, A64_X5);
-  e_mov_imm(cg, A64_X1, (uint64_t)(int64_t)-1022);
-  e_mov_imm(cg, A64_X3, 0u);
-  bind_label(cg, l_sub_loop);
-  e_lsr_imm(cg, A64_X6, A64_X0, 52u);
-  e_and_imm(cg, A64_X6, A64_X6, UINT64_C(1));
-  e_cbnz(cg, A64_X6, l_sub_done);
-  e_lsl_imm(cg, A64_X0, A64_X0, 1u);
-  e_sub_imm(cg, A64_X1, A64_X1, 1u, 0u);
-  e_b(cg, l_sub_loop);
-  bind_label(cg, l_sub_done);
-  e_ret(cg);
-  bind_label(cg, l_normal);
-  e_mov_imm(cg, A64_X6, F64_IMPLICIT);
-  e_orr_reg(cg, A64_X0, A64_X5, A64_X6);
-  e_sub_imm(cg, A64_X1, A64_X4, 1023u, 0u);
-  e_mov_imm(cg, A64_X3, 0u);
-  e_ret(cg);
-}
-
-/* pack(x0=R scaled with top bit62, x1=unbiased exponent, x2=sign) -> bits. */
-static void emit_rt_f64_pack(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_f64_pack", 0, 1);
-  A64Label l_no_round = cg_new_label(cg);
-  A64Label l_do_round = cg_new_label(cg);
-  A64Label l_no_ovf = cg_new_label(cg);
-  A64Label l_inf = cg_new_label(cg);
-  A64Label l_sub = cg_new_label(cg);
-  A64Label l_normal = cg_new_label(cg);
-  A64Label l_sub_noround = cg_new_label(cg);
-  A64Label l_sub_sign = cg_new_label(cg);
-  A64Label l_frac_zero = cg_new_label(cg);
-  A64Label l_add_sign = cg_new_label(cg);
-  A64Label l_done = cg_new_label(cg);
-  if (cg->failed) {
-    return;
-  }
-  e_sub_imm(cg, A64_SP, A64_SP, 32u, 0u);
-  e_str_sp(cg, A64_X2, 0u);  /* sign */
-  e_str_sp(cg, A64_X1, 8u);  /* exponent */
-  e_str_sp(cg, A64_X0, 16u); /* R */
-  /* Round-to-nearest-even at bit 10 (10 extra bits kept). */
-  e_lsr_imm(cg, A64_X3, A64_X0, 9u);
-  e_and_imm(cg, A64_X3, A64_X3, UINT64_C(1)); /* guard */
-  e_cbz(cg, A64_X3, l_no_round);
-  e_and_imm(cg, A64_X4, A64_X0, UINT64_C(0x1ff));
-  e_cbnz(cg, A64_X4, l_do_round);
-  e_lsr_imm(cg, A64_X5, A64_X0, 10u);
-  e_and_imm(cg, A64_X5, A64_X5, UINT64_C(1)); /* lsb */
-  e_cbz(cg, A64_X5, l_no_round);
-  bind_label(cg, l_do_round);
-  e_add_imm(cg, A64_X0, A64_X0, 0x400u, 0u);
-  bind_label(cg, l_no_round);
-  e_lsr_imm(cg, A64_X0, A64_X0, 10u);
-  e_lsl_imm(cg, A64_X0, A64_X0, 10u);
-  /* Rounding carry can set bit 63: renormalise once. */
-  e_lsr_imm(cg, A64_X3, A64_X0, 63u);
-  e_cbz(cg, A64_X3, l_no_ovf);
-  e_lsr_imm(cg, A64_X0, A64_X0, 1u);
-  e_ldr_sp(cg, A64_X1, 8u);
-  e_add_imm(cg, A64_X1, A64_X1, 1u, 0u);
-  e_str_sp(cg, A64_X1, 8u);
-  bind_label(cg, l_no_ovf);
-  e_str_sp(cg, A64_X0, 16u);
-  e_ldr_sp(cg, A64_X1, 8u);
-  e_mov_imm(cg, A64_X2, 1023u);
-  e_cmp_reg(cg, A64_X1, A64_X2);
-  e_b_cond(cg, A64_COND_GT, l_inf);
-  e_mov_imm(cg, A64_X2, (uint64_t)(int64_t)-1022);
-  e_cmp_reg(cg, A64_X1, A64_X2);
-  e_b_cond(cg, A64_COND_LT, l_sub);
-  /* Normal result. */
-  bind_label(cg, l_normal);
-  e_ldr_sp(cg, A64_X0, 16u);
-  e_lsr_imm(cg, A64_X0, A64_X0, 10u);
-  e_mov_imm(cg, A64_X2, F64_FRAC_MASK);
-  e_and_reg(cg, A64_X0, A64_X0, A64_X2);
-  e_ldr_sp(cg, A64_X1, 8u);
-  e_add_imm(cg, A64_X1, A64_X1, 1023u, 0u);
-  e_lsl_imm(cg, A64_X1, A64_X1, 52u);
-  e_orr_reg(cg, A64_X0, A64_X0, A64_X1);
-  e_b(cg, l_add_sign);
-  /* Subnormal/underflow: shift R right by S = -1012 - e with RNE. */
-  bind_label(cg, l_sub);
-  e_ldr_sp(cg, A64_X0, 16u);
-  e_ldr_sp(cg, A64_X1, 8u);
-  e_mov_imm(cg, A64_X2, (uint64_t)(int64_t)-1012);
-  e_sub_reg(cg, A64_X2, A64_X2, A64_X1); /* S */
-  e_mov_imm(cg, A64_X3, 64u);
-  e_cmp_reg(cg, A64_X2, A64_X3);
-  e_b_cond(cg, A64_COND_CS, l_frac_zero);
-  e_sub_imm(cg, A64_X3, A64_X2, 1u, 0u); /* S-1 */
-  e_lsr_reg(cg, A64_X4, A64_X0, A64_X3);
-  e_and_imm(cg, A64_X4, A64_X4, UINT64_C(1)); /* guard */
-  e_lsr_reg(cg, A64_X5, A64_X0, A64_X2);      /* truncated result */
-  e_mov_imm(cg, A64_X6, 1u);
-  e_lsl_reg(cg, A64_X6, A64_X6, A64_X3);
-  e_sub_imm(cg, A64_X6, A64_X6, 1u, 0u);
-  e_and_reg(cg, A64_X6, A64_X0, A64_X6);
-  e_cmp_imm(cg, A64_X6, 0u, 0u);
-  e_cset(cg, A64_X6, A64_COND_NE); /* stale bits nonzero */
-  e_and_imm(cg, A64_X8, A64_X5, UINT64_C(1)); /* lsb */
-  e_orr_reg(cg, A64_X6, A64_X6, A64_X8);
-  e_and_reg(cg, A64_X6, A64_X6, A64_X4);
-  e_cbz(cg, A64_X6, l_sub_noround);
-  e_add_imm(cg, A64_X5, A64_X5, 1u, 0u);
-  bind_label(cg, l_sub_noround);
-  e_mov_reg(cg, A64_X0, A64_X5);
-  e_mov_imm(cg, A64_X2, F64_IMPLICIT);
-  e_cmp_reg(cg, A64_X0, A64_X2);
-  e_b_cond(cg, A64_COND_CC, l_sub_sign);
-  e_mov_reg(cg, A64_X0, A64_X2); /* rounded up to smallest normal */
-  e_b(cg, l_add_sign);
-  bind_label(cg, l_sub_sign);
-  e_b(cg, l_add_sign);
-  bind_label(cg, l_frac_zero);
-  e_mov_imm(cg, A64_X0, 0u);
-  bind_label(cg, l_add_sign);
-  e_ldr_sp(cg, A64_X2, 0u);
-  e_cbz(cg, A64_X2, l_done);
-  e_mov_imm(cg, A64_X3, F64_SIGN);
-  e_orr_reg(cg, A64_X0, A64_X0, A64_X3);
-  e_b(cg, l_done);
-  bind_label(cg, l_inf);
-  e_mov_imm(cg, A64_X0, F64_INF);
-  e_ldr_sp(cg, A64_X2, 0u);
-  e_cbz(cg, A64_X2, l_done);
-  e_mov_imm(cg, A64_X3, F64_SIGN);
-  e_orr_reg(cg, A64_X0, A64_X0, A64_X3);
-  bind_label(cg, l_done);
-  e_add_imm(cg, A64_SP, A64_SP, 32u, 0u);
-  e_ret(cg);
-}
-
-/* f64 comparison: x0=a, x1=b -> x0 in {-1 less, 0 equal, 1 greater,
- * 3 unordered}. */
-static void emit_rt_f64_cmp(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_f64_cmp", 0, 1);
-  A64Label l_nan = cg_new_label(cg);
-  A64Label l_not_both_zero = cg_new_label(cg);
-  A64Label l_same_sign = cg_new_label(cg);
-  A64Label l_abs_less = cg_new_label(cg);
-  A64Label l_abs_greater = cg_new_label(cg);
-  A64Label l_ret_less = cg_new_label(cg);
-  A64Label l_ret_greater = cg_new_label(cg);
-  A64Label l_ret_zero = cg_new_label(cg);
-  if (cg->failed) {
-    return;
-  }
-  e_mov_imm(cg, A64_X2, UINT64_C(0x7fffffffffffffff));
-  e_and_reg(cg, A64_X3, A64_X0, A64_X2); /* absA */
-  e_and_reg(cg, A64_X4, A64_X1, A64_X2); /* absB */
-  e_mov_imm(cg, A64_X5, F64_INF);
-  e_cmp_reg(cg, A64_X3, A64_X5);
-  e_b_cond(cg, A64_COND_HI, l_nan);
-  e_cmp_reg(cg, A64_X4, A64_X5);
-  e_b_cond(cg, A64_COND_HI, l_nan);
-  e_cmp_imm(cg, A64_X3, 0u, 0u);
-  e_b_cond(cg, A64_COND_NE, l_not_both_zero);
-  e_cmp_imm(cg, A64_X4, 0u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_ret_zero);
-  bind_label(cg, l_not_both_zero);
-  e_lsr_imm(cg, A64_X6, A64_X0, 63u); /* signA */
-  e_lsr_imm(cg, A64_X7, A64_X1, 63u); /* signB */
-  e_cmp_reg(cg, A64_X6, A64_X7);
-  e_b_cond(cg, A64_COND_EQ, l_same_sign);
-  e_cbz(cg, A64_X6, l_ret_greater);
-  e_b(cg, l_ret_less);
-  bind_label(cg, l_same_sign);
-  e_cmp_reg(cg, A64_X3, A64_X4);
-  e_b_cond(cg, A64_COND_EQ, l_ret_zero);
-  e_b_cond(cg, A64_COND_HI, l_abs_greater);
-  bind_label(cg, l_abs_less);
-  e_cbz(cg, A64_X6, l_ret_less);
-  e_b(cg, l_ret_greater);
-  bind_label(cg, l_abs_greater);
-  e_cbz(cg, A64_X6, l_ret_greater);
-  e_b(cg, l_ret_less);
-  bind_label(cg, l_nan);
-  e_mov_imm(cg, A64_X0, 3u);
-  e_ret(cg);
-  bind_label(cg, l_ret_less);
-  e_mov_imm(cg, A64_X0, UINT64_C(0xffffffffffffffff));
-  e_ret(cg);
-  bind_label(cg, l_ret_greater);
-  e_mov_imm(cg, A64_X0, 1u);
-  e_ret(cg);
-  bind_label(cg, l_ret_zero);
-  e_mov_imm(cg, A64_X0, 0u);
-  e_ret(cg);
-}
-
-/* unsigned 64x64 -> 128 multiply: x0=a, x1=b -> x0=low, x1=high. */
-static void emit_rt_mul_wide(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_mul_wide", 0, 1);
-  e_mov_imm(cg, A64_X2, UINT64_C(0xffffffff));
-  e_and_reg(cg, A64_X3, A64_X0, A64_X2); /* al */
-  e_lsr_imm(cg, A64_X4, A64_X0, 32u);     /* ah */
-  e_and_reg(cg, A64_X5, A64_X1, A64_X2); /* bl */
-  e_lsr_imm(cg, A64_X6, A64_X1, 32u);     /* bh */
-  e_mul(cg, A64_X7, A64_X3, A64_X5);      /* p0 */
-  e_mul(cg, A64_X8, A64_X3, A64_X6);      /* p1 */
-  e_mul(cg, A64_X9, A64_X4, A64_X5);      /* p2 */
-  e_mul(cg, A64_X10, A64_X4, A64_X6);     /* p3 */
-  e_lsl_imm(cg, A64_X11, A64_X8, 32u);
-  e_add_reg(cg, A64_X12, A64_X7, A64_X11);
-  e_cmp_reg(cg, A64_X12, A64_X7);
-  e_cset(cg, A64_X13, A64_COND_CC); /* carry1 */
-  e_lsl_imm(cg, A64_X14, A64_X9, 32u);
-  e_add_reg(cg, A64_X15, A64_X12, A64_X14);
-  e_cmp_reg(cg, A64_X15, A64_X12);
-  e_cset(cg, A64_X16, A64_COND_CC); /* carry2 */
-  e_lsr_imm(cg, A64_X8, A64_X8, 32u);
-  e_lsr_imm(cg, A64_X9, A64_X9, 32u);
-  e_add_reg(cg, A64_X10, A64_X10, A64_X8);
-  e_add_reg(cg, A64_X10, A64_X10, A64_X9);
-  e_add_reg(cg, A64_X10, A64_X10, A64_X13);
-  e_add_reg(cg, A64_X10, A64_X10, A64_X16);
-  e_mov_reg(cg, A64_X0, A64_X15);
-  e_mov_reg(cg, A64_X1, A64_X10);
-  e_ret(cg);
-}
-
-/* f64 -> integer conversion with Lang VM cast semantics:
- * x0 = f64 bits, x1 = 0 (signed target) or 1 (unsigned target).
- * Returns the VM cast integer value (pre-narrowing) in x0.
- * NaN/infinity and values outside [-2^63, 2^64) trap R0002; signed
- * out-of-signed-range [2^63,2^64) yields INT64_MIN like x86 cvttsd2si;
- * unsigned targets map negative finite values to 0 and support [0,2^64). */
-static void emit_rt_f64_to_int(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_f64_to_int", 0, 1);
-  A64Label l_check_e = cg_new_label(cg);
-  A64Label l_lt52 = cg_new_label(cg);
-  A64Label l_mag_done = cg_new_label(cg);
-  A64Label l_negative = cg_new_label(cg);
-  A64Label l_neg_ok = cg_new_label(cg);
-  A64Label l_positive = cg_new_label(cg);
-  A64Label l_return_x9 = cg_new_label(cg);
-  A64Label l_zero = cg_new_label(cg);
-  A64Label l_cleanup = cg_new_label(cg);
-  if (cg->failed) {
-    return;
-  }
-  TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
-  e_mov_reg(cg, A64_X17, A64_X1); /* save signed/unsigned flag */
-  e_bl_symbol(cg, "__lang_rt_f64_unpack");
-  /* x0=M (top bit at bit 52), x1=unbiased exponent, x2=sign, x3=class
-   * (0 finite normal/subnormal, 1 zero, 2 inf, 3 nan). */
-  e_cmp_imm(cg, A64_X3, 2u, 0u);
-  emit_trap_if(cg, A64_COND_CS, cg->trap_cast);
-  e_cbz(cg, A64_X3, l_check_e);
-  e_b(cg, l_zero); /* class 1: +/-0.0 */
-  bind_label(cg, l_check_e);
-  e_cmp_imm(cg, A64_X1, 0u, 0u);
-  e_b_cond(cg, A64_COND_LT, l_zero); /* |d| < 1 truncates to 0 */
-  e_cmp_imm(cg, A64_X1, 64u, 0u);
-  emit_trap_if(cg, A64_COND_GE, cg->trap_cast); /* |d| >= 2^64 */
-  /* Compute magnitude = floor(M * 2^(e-52)) into x9 (e in [0,63]). */
-  e_cmp_imm(cg, A64_X1, 52u, 0u);
-  e_b_cond(cg, A64_COND_LT, l_lt52);
-  e_sub_imm(cg, A64_X11, A64_X1, 52u, 0u);
-  e_lsl_reg(cg, A64_X9, A64_X0, A64_X11);
-  e_b(cg, l_mag_done);
-  bind_label(cg, l_lt52);
-  e_mov_imm(cg, A64_X11, 52u);
-  e_sub_reg(cg, A64_X11, A64_X11, A64_X1);
-  e_lsr_reg(cg, A64_X9, A64_X0, A64_X11);
-  bind_label(cg, l_mag_done);
-  e_cbz(cg, A64_X2, l_positive);
-  bind_label(cg, l_negative);
-  /* Negative: e == 63 only valid for exactly -2^63 (M == 1<<52). */
-  e_cmp_imm(cg, A64_X1, 63u, 0u);
-  e_b_cond(cg, A64_COND_NE, l_neg_ok);
-  e_mov_imm(cg, A64_X12, UINT64_C(0x0010000000000000));
-  e_cmp_reg(cg, A64_X0, A64_X12);
-  emit_trap_if(cg, A64_COND_NE, cg->trap_cast);
-  bind_label(cg, l_neg_ok);
-  e_cbnz(cg, A64_X17, l_zero); /* unsigned target: negative -> 0 */
-  e_neg(cg, A64_X9, A64_X9);
-  e_b(cg, l_return_x9);
-  bind_label(cg, l_positive);
-  e_cbnz(cg, A64_X17, l_return_x9); /* unsigned: raw magnitude */
-  e_cmp_imm(cg, A64_X1, 63u, 0u);
-  e_b_cond(cg, A64_COND_NE, l_return_x9);
-  /* Signed positive value in [2^63,2^64): cvttsd2si-like INT64_MIN. */
-  e_mov_imm(cg, A64_X9, UINT64_C(0x8000000000000000));
-  bind_label(cg, l_return_x9);
-  e_mov_reg(cg, A64_X0, A64_X9);
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_zero);
-  e_mov_imm(cg, A64_X0, 0u);
-  bind_label(cg, l_cleanup);
-  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
-  e_ret(cg);
-}
-
-/* Round an f64 bit pattern to IEEE binary32 precision, returning the
- * widened f64 bit pattern (matches (double)(float)d in the VM).  Special
- * values keep their original bits; finite values round-to-nearest-even,
- * overflow to infinity, and underflow to binary32 subnormals/zero. */
-static void emit_rt_f64_round_f32(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_f64_round_f32", 0, 1);
-  A64Label l_special = cg_new_label(cg);
-  A64Label l_normal = cg_new_label(cg);
-  A64Label l_norm_no_round = cg_new_label(cg);
-  A64Label l_norm_no_carry = cg_new_label(cg);
-  A64Label l_sub_rounded = cg_new_label(cg);
-  A64Label l_zero_signed = cg_new_label(cg);
-  A64Label l_inf = cg_new_label(cg);
-  A64Label l_bitlen = cg_new_label(cg);
-  A64Label l_h_done = cg_new_label(cg);
-  A64Label l_done = cg_new_label(cg);
-  if (cg->failed) {
-    return;
-  }
-  TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
-  e_mov_reg(cg, A64_X16, A64_X0); /* original bits */
-  e_bl_symbol(cg, "__lang_rt_f64_unpack");
-  /* x0=M, x1=e, x2=sign, x3=class (0 finite, 1 zero, 2 inf, 3 nan). */
-  e_cmp_imm(cg, A64_X3, 2u, 0u);
-  e_b_cond(cg, A64_COND_CS, l_special);
-  e_cbnz(cg, A64_X3, l_special); /* zero keeps sign/payload */
-  e_mov_imm(cg, A64_X4, (uint64_t)(int64_t)-126);
-  e_cmp_reg(cg, A64_X1, A64_X4);
-  e_b_cond(cg, A64_COND_GE, l_normal);
-  /* Binary32 subnormal range: result integer = round(M * 2^(e+97)). */
-  e_mov_imm(cg, A64_X5, (uint64_t)(int64_t)-97);
-  e_sub_reg(cg, A64_X5, A64_X5, A64_X1); /* s = -97 - e */
-  e_mov_imm(cg, A64_X6, 53u);
-  e_cmp_reg(cg, A64_X5, A64_X6);
-  e_b_cond(cg, A64_COND_HI, l_zero_signed); /* shift > 53 -> 0 */
-  e_lsr_reg(cg, A64_X6, A64_X0, A64_X5);    /* trunc = M >> s */
-  e_sub_imm(cg, A64_X7, A64_X5, 1u, 0u);    /* s-1 */
-  e_lsr_reg(cg, A64_X8, A64_X0, A64_X7);
-  e_and_imm(cg, A64_X8, A64_X8, 1u); /* guard */
-  e_mov_imm(cg, A64_X9, 1u);
-  e_lsl_reg(cg, A64_X9, A64_X9, A64_X7);
-  e_sub_imm(cg, A64_X9, A64_X9, 1u, 0u);
-  e_and_reg(cg, A64_X9, A64_X0, A64_X9);
-  e_cmp_imm(cg, A64_X9, 0u, 0u);
-  e_cset(cg, A64_X9, A64_COND_NE); /* sticky */
-  e_and_imm(cg, A64_X10, A64_X6, 1u); /* lsb */
-  e_orr_reg(cg, A64_X9, A64_X9, A64_X10);
-  e_and_reg(cg, A64_X9, A64_X9, A64_X8);
-  e_cbz(cg, A64_X9, l_sub_rounded);
-  e_add_imm(cg, A64_X6, A64_X6, 1u, 0u);
-  e_b(cg, l_sub_rounded);
-  /* Normal binary32 range: round M to 24 significant bits. */
-  bind_label(cg, l_normal);
-  e_lsr_imm(cg, A64_X6, A64_X0, 29u); /* kept 24 bits */
-  e_lsr_imm(cg, A64_X8, A64_X0, 28u);
-  e_and_imm(cg, A64_X8, A64_X8, 1u); /* guard */
-  e_mov_imm(cg, A64_X10, UINT64_C(0x0fffffff));
-  e_and_reg(cg, A64_X10, A64_X0, A64_X10);
-  e_cmp_imm(cg, A64_X10, 0u, 0u);
-  e_cset(cg, A64_X10, A64_COND_NE); /* sticky */
-  e_and_imm(cg, A64_X11, A64_X6, 1u);
-  e_orr_reg(cg, A64_X11, A64_X11, A64_X10);
-  e_and_reg(cg, A64_X11, A64_X11, A64_X8);
-  e_cbz(cg, A64_X11, l_norm_no_round);
-  e_add_imm(cg, A64_X6, A64_X6, 1u, 0u);
-  bind_label(cg, l_norm_no_round);
-  e_lsr_imm(cg, A64_X10, A64_X6, 24u);
-  e_cbz(cg, A64_X10, l_norm_no_carry);
-  e_lsr_imm(cg, A64_X6, A64_X6, 1u);
-  e_add_imm(cg, A64_X1, A64_X1, 1u, 0u);
-  bind_label(cg, l_norm_no_carry);
-  e_mov_imm(cg, A64_X10, 127u);
-  e_cmp_reg(cg, A64_X1, A64_X10);
-  e_b_cond(cg, A64_COND_GT, l_inf);
-  e_lsl_imm(cg, A64_X0, A64_X6, 39u); /* sig top bit -> bit 62 */
-  e_bl_symbol(cg, "__lang_rt_f64_pack");
-  e_b(cg, l_done);
-  bind_label(cg, l_sub_rounded);
-  e_cbz(cg, A64_X6, l_zero_signed);
-  /* Normalize subnormal integer sig: find h = floor(log2(sig)). */
-  e_mov_imm(cg, A64_X7, 0u);
-  e_mov_reg(cg, A64_X8, A64_X6);
-  bind_label(cg, l_bitlen);
-  e_lsr_imm(cg, A64_X8, A64_X8, 1u);
-  e_cbz(cg, A64_X8, l_h_done);
-  e_add_imm(cg, A64_X7, A64_X7, 1u, 0u);
-  e_b(cg, l_bitlen);
-  bind_label(cg, l_h_done);
-  e_mov_imm(cg, A64_X8, 62u);
-  e_sub_reg(cg, A64_X8, A64_X8, A64_X7);
-  e_lsl_reg(cg, A64_X0, A64_X6, A64_X8);
-  e_sub_imm(cg, A64_X1, A64_X7, 149u, 0u);
-  e_bl_symbol(cg, "__lang_rt_f64_pack");
-  e_b(cg, l_done);
-  bind_label(cg, l_zero_signed);
-  e_mov_imm(cg, A64_X0, 0u);
-  e_cbz(cg, A64_X2, l_done);
-  e_mov_imm(cg, A64_X7, F64_SIGN);
-  e_orr_reg(cg, A64_X0, A64_X0, A64_X7);
-  e_b(cg, l_done);
-  bind_label(cg, l_inf);
-  e_mov_imm(cg, A64_X0, F64_INF);
-  e_cbz(cg, A64_X2, l_done);
-  e_mov_imm(cg, A64_X7, F64_SIGN);
-  e_orr_reg(cg, A64_X0, A64_X0, A64_X7);
-  e_b(cg, l_done);
-  bind_label(cg, l_special);
-  e_mov_reg(cg, A64_X0, A64_X16);
-  bind_label(cg, l_done);
-  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
-  e_ret(cg);
-}
-
-/* unsigned i64 -> f64. */
-static void emit_rt_f64_from_u64(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_f64_from_u64", 0, 1);
-  A64Label l_zero = cg_new_label(cg);
-  A64Label l_loop = cg_new_label(cg);
-  A64Label l_done_cnt = cg_new_label(cg);
-  A64Label l_le62 = cg_new_label(cg);
-  A64Label l_shifted = cg_new_label(cg);
-  if (cg->failed) {
-    return;
-  }
-  TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
-  e_mov_reg(cg, A64_X9, A64_X0);
-  e_cbz(cg, A64_X9, l_zero);
-  e_mov_imm(cg, A64_X10, 0u);
-  bind_label(cg, l_loop);
-  e_cbz(cg, A64_X9, l_done_cnt);
-  e_lsr_imm(cg, A64_X9, A64_X9, 1u);
-  e_add_imm(cg, A64_X10, A64_X10, 1u, 0u);
-  e_b(cg, l_loop);
-  bind_label(cg, l_done_cnt);
-  /* x10 = bit length, h = x10 - 1 (x11). */
-  e_sub_imm(cg, A64_X11, A64_X10, 1u, 0u);
-  e_mov_imm(cg, A64_X13, 62u);
-  e_cmp_reg(cg, A64_X11, A64_X13);
-  e_b_cond(cg, A64_COND_LS, l_le62);
-  /* h == 63: shift right 1 with sticky. */
-  e_lsr_imm(cg, A64_X14, A64_X0, 1u);
-  e_and_imm(cg, A64_X15, A64_X0, UINT64_C(1));
-  e_orr_reg(cg, A64_X14, A64_X14, A64_X15);
-  e_b(cg, l_shifted);
-  bind_label(cg, l_le62);
-  e_sub_reg(cg, A64_X15, A64_X13, A64_X11); /* 62 - h */
-  e_lsl_reg(cg, A64_X14, A64_X0, A64_X15);
-  bind_label(cg, l_shifted);
-  e_mov_reg(cg, A64_X0, A64_X14);
-  e_mov_reg(cg, A64_X1, A64_X11); /* exponent = h */
-  e_mov_imm(cg, A64_X2, 0u);
-  e_bl_symbol(cg, "__lang_rt_f64_pack");
-  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
-  e_ret(cg);
-  bind_label(cg, l_zero);
-  e_mov_imm(cg, A64_X0, 0u);
-  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
-  e_ret(cg);
-}
-
-/* signed i64 -> f64. */
-static void emit_rt_f64_from_i64(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_f64_from_i64", 0, 1);
-  A64Label l_pos = cg_new_label(cg);
-  if (cg->failed) {
-    return;
-  }
-  TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
-  e_lsr_imm(cg, A64_X9, A64_X0, 63u);
-  e_cbz(cg, A64_X9, l_pos);
-  e_neg(cg, A64_X0, A64_X0);
-  e_bl_symbol(cg, "__lang_rt_f64_from_u64");
-  e_mov_imm(cg, A64_X9, F64_SIGN);
-  e_orr_reg(cg, A64_X0, A64_X0, A64_X9);
-  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
-  e_ret(cg);
-  bind_label(cg, l_pos);
-  e_bl_symbol(cg, "__lang_rt_f64_from_u64");
-  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
-  e_ret(cg);
-}
-
-/* f64 add/sub: x0=a, x1=b, x2=flag (0 add, 1 sub) -> x0=result. */
-static void emit_rt_f64_addsub(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_f64_addsub", 0, 1);
-  A64Label l_flip_done = cg_new_label(cg);
-  A64Label l_a_inf = cg_new_label(cg);
-  A64Label l_b_inf = cg_new_label(cg);
-  A64Label l_a_zero = cg_new_label(cg);
-  A64Label l_b_zero = cg_new_label(cg);
-  A64Label l_both_zero = cg_new_label(cg);
-  A64Label l_both_inf = cg_new_label(cg);
-  A64Label l_inf_sign_same = cg_new_label(cg);
-  A64Label l_finite = cg_new_label(cg);
-  A64Label l_ordered = cg_new_label(cg);
-  A64Label l_ordered2 = cg_new_label(cg);
-  A64Label l_d_far = cg_new_label(cg);
-  A64Label l_shift_right = cg_new_label(cg);
-  A64Label l_align_done = cg_new_label(cg);
-  A64Label l_diff_signs = cg_new_label(cg);
-  A64Label l_have_r = cg_new_label(cg);
-  A64Label l_y_bigger = cg_new_label(cg);
-  A64Label l_exact_zero = cg_new_label(cg);
-  A64Label l_bit63 = cg_new_label(cg);
-  A64Label l_left_loop = cg_new_label(cg);
-  A64Label l_left_done = cg_new_label(cg);
-  A64Label l_norm_done = cg_new_label(cg);
-  A64Label l_ret_qnan = cg_new_label(cg);
-  A64Label l_ret_zero = cg_new_label(cg);
-  A64Label l_ret_neginf = cg_new_label(cg);
-  A64Label l_ret_posinf = cg_new_label(cg);
-  A64Label l_cleanup = cg_new_label(cg);
-  if (cg->failed) {
-    return;
-  }
-  TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
-  e_sub_imm(cg, A64_SP, A64_SP, 112u, 0u);
-  e_cbz(cg, A64_X2, l_flip_done);
-  e_mov_imm(cg, A64_X9, F64_SIGN);
-  e_eor_reg(cg, A64_X1, A64_X1, A64_X9);
-  bind_label(cg, l_flip_done);
-  e_str_sp(cg, A64_X0, 0u);
-  e_str_sp(cg, A64_X1, 8u);
-  e_bl_symbol(cg, "__lang_rt_f64_unpack");
-  e_str_sp(cg, A64_X0, 16u);
-  e_str_sp(cg, A64_X1, 24u);
-  e_str_sp(cg, A64_X2, 32u);
-  e_str_sp(cg, A64_X3, 40u);
-  e_ldr_sp(cg, A64_X0, 8u);
-  e_bl_symbol(cg, "__lang_rt_f64_unpack");
-  e_str_sp(cg, A64_X0, 48u);
-  e_str_sp(cg, A64_X1, 56u);
-  e_str_sp(cg, A64_X2, 64u);
-  e_str_sp(cg, A64_X3, 72u);
-  /* NaN */
-  e_ldr_sp(cg, A64_X9, 40u);
-  e_cmp_imm(cg, A64_X9, 3u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_ret_qnan);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 3u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_ret_qnan);
-  /* Infinities */
-  e_ldr_sp(cg, A64_X9, 40u);
-  e_cmp_imm(cg, A64_X9, 2u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_a_inf);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 2u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_b_inf);
-  /* Zeros */
-  e_ldr_sp(cg, A64_X9, 40u);
-  e_cmp_imm(cg, A64_X9, 1u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_a_zero);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 1u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_b_zero);
-  /* Both finite nonzero. */
-  bind_label(cg, l_finite);
-  e_ldr_sp(cg, A64_X9, 16u);  /* Ma */
-  e_ldr_sp(cg, A64_X10, 24u); /* ea */
-  e_ldr_sp(cg, A64_X11, 32u); /* sa */
-  e_ldr_sp(cg, A64_X12, 48u); /* Mb */
-  e_ldr_sp(cg, A64_X13, 56u); /* eb */
-  e_ldr_sp(cg, A64_X14, 64u); /* sb */
-  e_cmp_reg(cg, A64_X10, A64_X13);
-  e_b_cond(cg, A64_COND_GE, l_ordered);
-  /* Swap operands so A has the larger exponent. */
-  e_mov_reg(cg, A64_X15, A64_X9);
-  e_mov_reg(cg, A64_X9, A64_X12);
-  e_mov_reg(cg, A64_X12, A64_X15);
-  e_mov_reg(cg, A64_X15, A64_X10);
-  e_mov_reg(cg, A64_X10, A64_X13);
-  e_mov_reg(cg, A64_X13, A64_X15);
-  e_mov_reg(cg, A64_X15, A64_X11);
-  e_mov_reg(cg, A64_X11, A64_X14);
-  e_mov_reg(cg, A64_X14, A64_X15);
-  e_ldr_sp(cg, A64_X15, 8u);
-  e_str_sp(cg, A64_X15, 80u);
-  e_b(cg, l_ordered2);
-  bind_label(cg, l_ordered);
-  e_ldr_sp(cg, A64_X15, 0u);
-  e_str_sp(cg, A64_X15, 80u);
-  bind_label(cg, l_ordered2);
-  e_sub_reg(cg, A64_X13, A64_X10, A64_X13); /* d */
-  e_mov_imm(cg, A64_X16, 62u);
-  e_cmp_reg(cg, A64_X13, A64_X16);
-  e_b_cond(cg, A64_COND_GT, l_d_far);
-  e_lsl_imm(cg, A64_X15, A64_X9, 10u); /* X */
-  e_mov_imm(cg, A64_X16, 10u);
-  e_cmp_reg(cg, A64_X13, A64_X16);
-  e_b_cond(cg, A64_COND_HI, l_shift_right);
-  e_sub_reg(cg, A64_X16, A64_X16, A64_X13); /* 10-d */
-  e_lsl_reg(cg, A64_X17, A64_X12, A64_X16);
-  e_b(cg, l_align_done);
-  bind_label(cg, l_shift_right);
-  e_sub_reg(cg, A64_X16, A64_X13, A64_X16); /* d-10 */
-  e_lsr_reg(cg, A64_X17, A64_X12, A64_X16);
-  e_mov_imm(cg, A64_X9, 1u);
-  e_lsl_reg(cg, A64_X9, A64_X9, A64_X16);
-  e_sub_imm(cg, A64_X9, A64_X9, 1u, 0u);
-  e_and_reg(cg, A64_X9, A64_X12, A64_X9);
-  e_cmp_imm(cg, A64_X9, 0u, 0u);
-  e_cset(cg, A64_X9, A64_COND_NE);
-  e_orr_reg(cg, A64_X17, A64_X17, A64_X9);
-  bind_label(cg, l_align_done);
-  e_cmp_reg(cg, A64_X11, A64_X14);
-  e_b_cond(cg, A64_COND_NE, l_diff_signs);
-  e_add_reg(cg, A64_X9, A64_X15, A64_X17);
-  e_b(cg, l_have_r);
-  bind_label(cg, l_diff_signs);
-  e_cmp_reg(cg, A64_X15, A64_X17);
-  e_b_cond(cg, A64_COND_EQ, l_exact_zero);
-  e_b_cond(cg, A64_COND_CC, l_y_bigger);
-  e_sub_reg(cg, A64_X9, A64_X15, A64_X17);
-  e_b(cg, l_have_r);
-  bind_label(cg, l_exact_zero);
-  e_mov_imm(cg, A64_X0, 0u);
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_y_bigger);
-  e_sub_reg(cg, A64_X9, A64_X17, A64_X15);
-  e_mov_reg(cg, A64_X11, A64_X14);
-  bind_label(cg, l_have_r);
-  e_cmp_imm(cg, A64_X9, 0u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_ret_zero);
-  e_lsr_imm(cg, A64_X12, A64_X9, 63u);
-  e_cbnz(cg, A64_X12, l_bit63);
-  e_mov_reg(cg, A64_X12, A64_X9);
-  e_mov_imm(cg, A64_X13, 0u);
-  bind_label(cg, l_left_loop);
-  e_lsr_imm(cg, A64_X14, A64_X12, 62u);
-  e_and_imm(cg, A64_X14, A64_X14, UINT64_C(1));
-  e_cbnz(cg, A64_X14, l_left_done);
-  e_lsl_imm(cg, A64_X12, A64_X12, 1u);
-  e_sub_imm(cg, A64_X13, A64_X13, 1u, 0u);
-  e_b(cg, l_left_loop);
-  bind_label(cg, l_left_done);
-  e_b(cg, l_norm_done);
-  bind_label(cg, l_bit63);
-  e_and_imm(cg, A64_X13, A64_X9, UINT64_C(1));
-  e_lsr_imm(cg, A64_X12, A64_X9, 1u);
-  e_orr_reg(cg, A64_X12, A64_X12, A64_X13);
-  e_mov_imm(cg, A64_X13, 1u);
-  bind_label(cg, l_norm_done);
-  e_add_reg(cg, A64_X1, A64_X10, A64_X13); /* e */
-  e_mov_reg(cg, A64_X0, A64_X12);
-  e_mov_reg(cg, A64_X2, A64_X11); /* sign */
-  e_bl_symbol(cg, "__lang_rt_f64_pack");
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_d_far);
-  e_ldr_sp(cg, A64_X0, 80u);
-  e_b(cg, l_cleanup);
-  /* Infinities. */
-  bind_label(cg, l_a_inf);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 2u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_both_inf);
-  e_ldr_sp(cg, A64_X2, 32u);
-  e_b(cg, l_inf_sign_same);
-  bind_label(cg, l_b_inf);
-  e_ldr_sp(cg, A64_X2, 64u);
-  bind_label(cg, l_inf_sign_same);
-  e_cbz(cg, A64_X2, l_ret_posinf);
-  e_b(cg, l_ret_neginf);
-  bind_label(cg, l_both_inf);
-  e_ldr_sp(cg, A64_X10, 32u);
-  e_ldr_sp(cg, A64_X11, 64u);
-  e_cmp_reg(cg, A64_X10, A64_X11);
-  e_b_cond(cg, A64_COND_NE, l_ret_qnan);
-  e_cbz(cg, A64_X10, l_ret_posinf);
-  e_b(cg, l_ret_neginf);
-  /* Zeros. */
-  bind_label(cg, l_a_zero);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 1u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_both_zero);
-  e_ldr_sp(cg, A64_X0, 8u);
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_b_zero);
-  e_ldr_sp(cg, A64_X0, 0u);
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_both_zero);
-  e_ldr_sp(cg, A64_X10, 32u);
-  e_ldr_sp(cg, A64_X11, 64u);
-  e_and_reg(cg, A64_X10, A64_X10, A64_X11);
-  e_cbz(cg, A64_X10, l_ret_zero);
-  e_mov_imm(cg, A64_X0, F64_SIGN);
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_ret_qnan);
-  e_mov_imm(cg, A64_X0, F64_QNAN);
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_ret_zero);
-  e_mov_imm(cg, A64_X0, 0u);
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_ret_neginf);
-  e_mov_imm(cg, A64_X0, F64_INF | F64_SIGN);
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_ret_posinf);
-  e_mov_imm(cg, A64_X0, F64_INF);
-  bind_label(cg, l_cleanup);
-  e_add_imm(cg, A64_SP, A64_SP, 112u, 0u);
-  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
-  e_ret(cg);
-}
-
-/* f64 multiply: x0=a, x1=b -> x0=result. */
-static void emit_rt_f64_mul(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_f64_mul", 0, 1);
-  A64Label l_nan = cg_new_label(cg);
-  A64Label l_a_inf = cg_new_label(cg);
-  A64Label l_b_inf = cg_new_label(cg);
-  A64Label l_a_zero = cg_new_label(cg);
-  A64Label l_b_zero = cg_new_label(cg);
-  A64Label l_zero_result = cg_new_label(cg);
-  A64Label l_inf_result = cg_new_label(cg);
-  A64Label l_finite = cg_new_label(cg);
-  A64Label l_shift43 = cg_new_label(cg);
-  A64Label l_shift_done = cg_new_label(cg);
-  A64Label l_cleanup = cg_new_label(cg);
-  if (cg->failed) {
-    return;
-  }
-  TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
-  e_sub_imm(cg, A64_SP, A64_SP, 96u, 0u);
-  e_str_sp(cg, A64_X0, 0u);
-  e_str_sp(cg, A64_X1, 8u);
-  e_bl_symbol(cg, "__lang_rt_f64_unpack");
-  e_str_sp(cg, A64_X0, 16u);
-  e_str_sp(cg, A64_X1, 24u);
-  e_str_sp(cg, A64_X2, 32u);
-  e_str_sp(cg, A64_X3, 40u);
-  e_ldr_sp(cg, A64_X0, 8u);
-  e_bl_symbol(cg, "__lang_rt_f64_unpack");
-  e_str_sp(cg, A64_X0, 48u);
-  e_str_sp(cg, A64_X1, 56u);
-  e_str_sp(cg, A64_X2, 64u);
-  e_str_sp(cg, A64_X3, 72u);
-  e_ldr_sp(cg, A64_X9, 40u);
-  e_cmp_imm(cg, A64_X9, 3u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_nan);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 3u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_nan);
-  e_ldr_sp(cg, A64_X9, 40u);
-  e_cmp_imm(cg, A64_X9, 2u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_a_inf);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 2u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_b_inf);
-  e_ldr_sp(cg, A64_X9, 40u);
-  e_cmp_imm(cg, A64_X9, 1u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_a_zero);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 1u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_b_zero);
-  bind_label(cg, l_finite);
-  e_ldr_sp(cg, A64_X0, 16u);
-  e_ldr_sp(cg, A64_X1, 48u);
-  e_bl_symbol(cg, "__lang_rt_mul_wide");
-  e_str_sp(cg, A64_X0, 80u); /* low */
-  e_str_sp(cg, A64_X1, 88u); /* high */
-  e_lsr_imm(cg, A64_X9, A64_X1, 41u);
-  e_and_imm(cg, A64_X9, A64_X9, UINT64_C(1));
-  e_cbnz(cg, A64_X9, l_shift43);
-  /* h = 104 -> shift 42, exponent adj 0 */
-  e_mov_imm(cg, A64_X10, 42u);
-  e_mov_imm(cg, A64_X11, 0u);
-  e_b(cg, l_shift_done);
-  bind_label(cg, l_shift43);
-  e_mov_imm(cg, A64_X10, 43u);
-  e_mov_imm(cg, A64_X11, 1u);
-  bind_label(cg, l_shift_done);
-  e_mov_imm(cg, A64_X12, 64u);
-  e_sub_reg(cg, A64_X12, A64_X12, A64_X10); /* 64-s */
-  e_lsl_reg(cg, A64_X13, A64_X1, A64_X12);
-  e_ldr_sp(cg, A64_X14, 80u);
-  e_lsr_reg(cg, A64_X15, A64_X14, A64_X10);
-  e_orr_reg(cg, A64_X13, A64_X13, A64_X15);
-  e_mov_imm(cg, A64_X16, 1u);
-  e_lsl_reg(cg, A64_X16, A64_X16, A64_X10);
-  e_sub_imm(cg, A64_X16, A64_X16, 1u, 0u);
-  e_and_reg(cg, A64_X16, A64_X14, A64_X16);
-  e_cmp_imm(cg, A64_X16, 0u, 0u);
-  e_cset(cg, A64_X16, A64_COND_NE);
-  e_orr_reg(cg, A64_X13, A64_X13, A64_X16); /* R with sticky bit0 */
-  e_ldr_sp(cg, A64_X1, 24u);
-  e_ldr_sp(cg, A64_X2, 56u);
-  e_add_reg(cg, A64_X1, A64_X1, A64_X2);
-  e_add_reg(cg, A64_X1, A64_X1, A64_X11); /* e = ea+eb+adj */
-  e_ldr_sp(cg, A64_X2, 32u);
-  e_ldr_sp(cg, A64_X3, 64u);
-  e_eor_reg(cg, A64_X2, A64_X2, A64_X3);
-  e_mov_reg(cg, A64_X0, A64_X13);
-  e_bl_symbol(cg, "__lang_rt_f64_pack");
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_a_inf);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 1u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_nan);
-  e_b(cg, l_inf_result);
-  bind_label(cg, l_b_inf);
-  e_ldr_sp(cg, A64_X9, 40u);
-  e_cmp_imm(cg, A64_X9, 1u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_nan);
-  bind_label(cg, l_inf_result);
-  e_ldr_sp(cg, A64_X2, 32u);
-  e_ldr_sp(cg, A64_X3, 64u);
-  e_eor_reg(cg, A64_X2, A64_X2, A64_X3);
-  e_mov_imm(cg, A64_X0, F64_INF);
-  e_cbz(cg, A64_X2, l_cleanup);
-  e_mov_imm(cg, A64_X9, F64_SIGN);
-  e_orr_reg(cg, A64_X0, A64_X0, A64_X9);
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_a_zero);
-  bind_label(cg, l_b_zero);
-  bind_label(cg, l_zero_result);
-  e_ldr_sp(cg, A64_X2, 32u);
-  e_ldr_sp(cg, A64_X3, 64u);
-  e_eor_reg(cg, A64_X2, A64_X2, A64_X3);
-  e_mov_imm(cg, A64_X0, 0u);
-  e_cbz(cg, A64_X2, l_cleanup);
-  e_mov_imm(cg, A64_X0, F64_SIGN);
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_nan);
-  e_mov_imm(cg, A64_X0, F64_QNAN);
-  bind_label(cg, l_cleanup);
-  e_add_imm(cg, A64_SP, A64_SP, 96u, 0u);
-  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
-  e_ret(cg);
-}
-
-/* f64 divide: x0=a, x1=b -> x0=result. */
-static void emit_rt_f64_div(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_f64_div", 0, 1);
-  A64Label l_nan = cg_new_label(cg);
-  A64Label l_a_inf = cg_new_label(cg);
-  A64Label l_b_inf = cg_new_label(cg);
-  A64Label l_a_zero = cg_new_label(cg);
-  A64Label l_b_zero = cg_new_label(cg);
-  A64Label l_zero_result = cg_new_label(cg);
-  A64Label l_inf_result = cg_new_label(cg);
-  A64Label l_finite = cg_new_label(cg);
-  A64Label l_no_intbit = cg_new_label(cg);
-  A64Label l_div_loop = cg_new_label(cg);
-  A64Label l_no_sub = cg_new_label(cg);
-  A64Label l_q_norm = cg_new_label(cg);
-  A64Label l_cleanup = cg_new_label(cg);
-  if (cg->failed) {
-    return;
-  }
-  TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
-  e_sub_imm(cg, A64_SP, A64_SP, 112u, 0u);
-  e_str_sp(cg, A64_X0, 0u);
-  e_str_sp(cg, A64_X1, 8u);
-  e_bl_symbol(cg, "__lang_rt_f64_unpack");
-  e_str_sp(cg, A64_X0, 16u);
-  e_str_sp(cg, A64_X1, 24u);
-  e_str_sp(cg, A64_X2, 32u);
-  e_str_sp(cg, A64_X3, 40u);
-  e_ldr_sp(cg, A64_X0, 8u);
-  e_bl_symbol(cg, "__lang_rt_f64_unpack");
-  e_str_sp(cg, A64_X0, 48u);
-  e_str_sp(cg, A64_X1, 56u);
-  e_str_sp(cg, A64_X2, 64u);
-  e_str_sp(cg, A64_X3, 72u);
-  e_ldr_sp(cg, A64_X9, 40u);
-  e_cmp_imm(cg, A64_X9, 3u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_nan);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 3u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_nan);
-  e_ldr_sp(cg, A64_X9, 40u);
-  e_cmp_imm(cg, A64_X9, 2u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_a_inf);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 2u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_b_inf);
-  e_ldr_sp(cg, A64_X9, 40u);
-  e_cmp_imm(cg, A64_X9, 1u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_a_zero);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 1u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_b_zero);
-  bind_label(cg, l_finite);
-  e_ldr_sp(cg, A64_X9, 16u);  /* remainder = Ma */
-  e_ldr_sp(cg, A64_X12, 48u); /* Mb */
-  e_mov_imm(cg, A64_X10, 0u); /* q */
-  e_mov_imm(cg, A64_X14, 1u);
-  e_cmp_reg(cg, A64_X9, A64_X12);
-  e_b_cond(cg, A64_COND_CC, l_no_intbit);
-  e_sub_reg(cg, A64_X9, A64_X9, A64_X12);
-  e_mov_imm(cg, A64_X10, 1u);
-  bind_label(cg, l_no_intbit);
-  e_mov_imm(cg, A64_X11, 62u);
-  bind_label(cg, l_div_loop);
-  e_lsl_imm(cg, A64_X9, A64_X9, 1u);
-  e_lsl_imm(cg, A64_X10, A64_X10, 1u);
-  e_cmp_reg(cg, A64_X9, A64_X12);
-  e_b_cond(cg, A64_COND_CC, l_no_sub);
-  e_sub_reg(cg, A64_X9, A64_X9, A64_X12);
-  e_orr_reg(cg, A64_X10, A64_X10, A64_X14);
-  bind_label(cg, l_no_sub);
-  e_sub_imm(cg, A64_X11, A64_X11, 1u, 0u);
-  e_cbnz(cg, A64_X11, l_div_loop);
-  /* q in x10 (top bit 61 or 62), remainder in x9. */
-  e_ldr_sp(cg, A64_X13, 24u);
-  e_ldr_sp(cg, A64_X15, 56u);
-  e_sub_reg(cg, A64_X1, A64_X13, A64_X15); /* e = ea - eb */
-  e_lsr_imm(cg, A64_X13, A64_X10, 62u);
-  e_and_imm(cg, A64_X13, A64_X13, UINT64_C(1));
-  e_cbnz(cg, A64_X13, l_q_norm);
-  e_lsl_imm(cg, A64_X10, A64_X10, 1u);
-  e_sub_imm(cg, A64_X1, A64_X1, 1u, 0u);
-  bind_label(cg, l_q_norm);
-  e_cmp_imm(cg, A64_X9, 0u, 0u);
-  e_cset(cg, A64_X13, A64_COND_NE);
-  e_orr_reg(cg, A64_X10, A64_X10, A64_X13);
-  e_ldr_sp(cg, A64_X2, 32u);
-  e_ldr_sp(cg, A64_X3, 64u);
-  e_eor_reg(cg, A64_X2, A64_X2, A64_X3);
-  e_mov_reg(cg, A64_X0, A64_X10);
-  e_bl_symbol(cg, "__lang_rt_f64_pack");
-  e_b(cg, l_cleanup);
-  /* Special cases. */
-  bind_label(cg, l_a_inf);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 2u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_nan);
-  e_b(cg, l_inf_result);
-  bind_label(cg, l_b_inf);
-  e_b(cg, l_zero_result);
-  bind_label(cg, l_a_zero);
-  e_ldr_sp(cg, A64_X9, 72u);
-  e_cmp_imm(cg, A64_X9, 1u, 0u);
-  e_b_cond(cg, A64_COND_EQ, l_nan);
-  e_b(cg, l_zero_result);
-  bind_label(cg, l_b_zero);
-  e_b(cg, l_inf_result);
-  bind_label(cg, l_inf_result);
-  e_ldr_sp(cg, A64_X2, 32u);
-  e_ldr_sp(cg, A64_X3, 64u);
-  e_eor_reg(cg, A64_X2, A64_X2, A64_X3);
-  e_mov_imm(cg, A64_X0, F64_INF);
-  e_cbz(cg, A64_X2, l_cleanup);
-  e_mov_imm(cg, A64_X9, F64_SIGN);
-  e_orr_reg(cg, A64_X0, A64_X0, A64_X9);
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_zero_result);
-  e_ldr_sp(cg, A64_X2, 32u);
-  e_ldr_sp(cg, A64_X3, 64u);
-  e_eor_reg(cg, A64_X2, A64_X2, A64_X3);
-  e_mov_imm(cg, A64_X0, 0u);
-  e_cbz(cg, A64_X2, l_cleanup);
-  e_mov_imm(cg, A64_X0, F64_SIGN);
-  e_b(cg, l_cleanup);
-  bind_label(cg, l_nan);
-  e_mov_imm(cg, A64_X0, F64_QNAN);
-  bind_label(cg, l_cleanup);
-  e_add_imm(cg, A64_SP, A64_SP, 112u, 0u);
-  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
-  e_ret(cg);
-}
-
-static int module_uses_f64(const LangIrModule *mod) {
-  for (size_t i = 0; i < mod->n_globals; i++) {
-    if (mod->globals[i].type == LIR_T_F64) {
-      return 1;
-    }
-  }
-  for (size_t i = 0; i < mod->n_funcs; i++) {
-    const LangIrFunction *fn = &mod->funcs[i];
-    if (fn->ret_type == LIR_T_F64) {
-      return 1;
-    }
-    for (size_t k = 0; k < fn->n_params; k++) {
-      if (fn->param_types[k] == LIR_T_F64) {
-        return 1;
-      }
-    }
-    for (size_t k = 0; k < fn->n_locals; k++) {
-      if (fn->locals[k].type == LIR_T_F64) {
-        return 1;
-      }
-    }
-    for (size_t k = 0; k < fn->n_instrs; k++) {
-      if (fn->instrs[k].type == LIR_T_F64 ||
-          fn->instrs[k].op == LIR_PUSH_F64) {
-        return 1;
-      }
-    }
-  }
-  return 0;
-}
-
+/* f64 operations are lowered inline to scalar FP/SIMD instructions, so no
+ * floating-point runtime helpers are emitted. */
 static void emit_runtime_helpers(Cg *cg, const LangIrModule *mod) {
   emit_rt_init(cg, mod);
   emit_rt_alloc(cg);
@@ -4484,19 +3629,6 @@ static void emit_runtime_helpers(Cg *cg, const LangIrModule *mod) {
   emit_rt_str_eq(cg);
   emit_rt_str_cmp(cg);
   emit_rt_str_concat(cg);
-  if (module_uses_f64(mod)) {
-    emit_rt_f64_unpack(cg);
-    emit_rt_f64_pack(cg);
-    emit_rt_f64_cmp(cg);
-    emit_rt_mul_wide(cg);
-    emit_rt_f64_to_int(cg);
-    emit_rt_f64_round_f32(cg);
-    emit_rt_f64_from_u64(cg);
-    emit_rt_f64_from_i64(cg);
-    emit_rt_f64_addsub(cg);
-    emit_rt_f64_mul(cg);
-    emit_rt_f64_div(cg);
-  }
 }
 
 static void emit_trap_block(Cg *cg, A64Label label, const char *msg_symbol,

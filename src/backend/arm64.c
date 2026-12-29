@@ -206,6 +206,36 @@ const char *a64_reg_name(A64Reg reg)
     return NULL;
 }
 
+const char *a64_dreg_name(A64DReg reg)
+{
+    static const char *const names[32] = {
+        "d0",  "d1",  "d2",  "d3",  "d4",  "d5",  "d6",  "d7",
+        "d8",  "d9",  "d10", "d11", "d12", "d13", "d14", "d15",
+        "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23",
+        "d24", "d25", "d26", "d27", "d28", "d29", "d30", "d31"
+    };
+    unsigned r = (unsigned)reg;
+    if (r > 31u) {
+        return NULL;
+    }
+    return names[r];
+}
+
+const char *a64_sreg_name(A64SReg reg)
+{
+    static const char *const names[32] = {
+        "s0",  "s1",  "s2",  "s3",  "s4",  "s5",  "s6",  "s7",
+        "s8",  "s9",  "s10", "s11", "s12", "s13", "s14", "s15",
+        "s16", "s17", "s18", "s19", "s20", "s21", "s22", "s23",
+        "s24", "s25", "s26", "s27", "s28", "s29", "s30", "s31"
+    };
+    unsigned r = (unsigned)reg;
+    if (r > 31u) {
+        return NULL;
+    }
+    return names[r];
+}
+
 const char *a64_cond_name(A64Cond cond)
 {
     static const char *const names[16] = {
@@ -224,6 +254,27 @@ const char *a64_cond_name(A64Cond cond)
 /* ------------------------------------------------------------------ */
 
 static int enc_x(A64Reg reg, unsigned *out)
+{
+    unsigned r = (unsigned)reg;
+    if (r > 31u) {
+        return A64_ERR_INVALID;
+    }
+    *out = r;
+    return A64_OK;
+}
+
+/* 5-bit scalar FP register fields (d/s share the same register number). */
+static int enc_d(A64DReg reg, unsigned *out)
+{
+    unsigned r = (unsigned)reg;
+    if (r > 31u) {
+        return A64_ERR_INVALID;
+    }
+    *out = r;
+    return A64_OK;
+}
+
+static int enc_s(A64SReg reg, unsigned *out)
 {
     unsigned r = (unsigned)reg;
     if (r > 31u) {
@@ -1189,6 +1240,280 @@ int a64_cset(A64Code *code, A64Reg rd, A64Cond cond)
 }
 
 /* ------------------------------------------------------------------ */
+/* Scalar floating point                                             */
+/* ------------------------------------------------------------------ */
+
+/* fadd/fsub/fmul/fdiv dd, dn, dm (scalar double-precision 2-source). */
+static int emit_fp_arith(A64Code *code, uint32_t base, const char *mn,
+                         A64DReg dd, A64DReg dn, A64DReg dm)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d, n, m;
+    int rc = enc_d(dd, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_d(dn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_d(dm, &m);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = base | (m << 16) | (n << 5) | d;
+    return emit_insn(code, word, "%s %s, %s, %s", mn, a64_dreg_name(dd),
+                     a64_dreg_name(dn), a64_dreg_name(dm));
+}
+
+int a64_fadd(A64Code *code, A64DReg dd, A64DReg dn, A64DReg dm)
+{
+    return emit_fp_arith(code, UINT32_C(0x1E602800), "fadd", dd, dn, dm);
+}
+
+int a64_fsub(A64Code *code, A64DReg dd, A64DReg dn, A64DReg dm)
+{
+    return emit_fp_arith(code, UINT32_C(0x1E603800), "fsub", dd, dn, dm);
+}
+
+int a64_fmul(A64Code *code, A64DReg dd, A64DReg dn, A64DReg dm)
+{
+    return emit_fp_arith(code, UINT32_C(0x1E600800), "fmul", dd, dn, dm);
+}
+
+int a64_fdiv(A64Code *code, A64DReg dd, A64DReg dn, A64DReg dm)
+{
+    return emit_fp_arith(code, UINT32_C(0x1E601800), "fdiv", dd, dn, dm);
+}
+
+int a64_fneg(A64Code *code, A64DReg dd, A64DReg dn)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d, n;
+    int rc = enc_d(dd, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_d(dn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = UINT32_C(0x1E614000) | (n << 5) | d;
+    return emit_insn(code, word, "fneg %s, %s", a64_dreg_name(dd),
+                     a64_dreg_name(dn));
+}
+
+int a64_fcmp(A64Code *code, A64DReg dn, A64DReg dm)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned n, m;
+    int rc = enc_d(dn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_d(dm, &m);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = UINT32_C(0x1E602000) | (m << 16) | (n << 5);
+    return emit_insn(code, word, "fcmp %s, %s", a64_dreg_name(dn),
+                     a64_dreg_name(dm));
+}
+
+int a64_fcmp_zero(A64Code *code, A64DReg dn)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned n;
+    int rc = enc_d(dn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = UINT32_C(0x1E602008) | (n << 5);
+    return emit_insn(code, word, "fcmp %s, #0.0", a64_dreg_name(dn));
+}
+
+int a64_fcsel(A64Code *code, A64DReg dd, A64DReg dn, A64DReg dm,
+              A64Cond cond)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d, n, m, c;
+    int rc = enc_d(dd, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_d(dn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_d(dm, &m);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = valid_cond(cond, &c);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = UINT32_C(0x1E600C00) | (m << 16) | (c << 12) | (n << 5) | d;
+    return emit_insn(code, word, "fcsel %s, %s, %s, %s", a64_dreg_name(dd),
+                     a64_dreg_name(dn), a64_dreg_name(dm),
+                     a64_cond_name(cond));
+}
+
+/* fmov dd, xn / fmov xd, dn: bitwise move between X and D views. */
+static int emit_fmov_xd(A64Code *code, uint32_t base, const char *fmt,
+                        A64DReg dreg, A64Reg xreg)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d, x;
+    int rc = enc_d(dreg, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_x(xreg, &x);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = base | (x << 5) | d;
+    return emit_insn(code, word, fmt, a64_dreg_name(dreg), a64_reg_name(xreg));
+}
+
+int a64_fmov_d_from_x(A64Code *code, A64DReg dd, A64Reg xn)
+{
+    return emit_fmov_xd(code, UINT32_C(0x9E670000), "fmov %s, %s", dd, xn);
+}
+
+int a64_fmov_x_from_d(A64Code *code, A64Reg xd, A64DReg dn)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d, x;
+    int rc = enc_d(dn, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_x(xd, &x);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = UINT32_C(0x9E660000) | (d << 5) | x;
+    return emit_insn(code, word, "fmov %s, %s", a64_reg_name(xd),
+                     a64_dreg_name(dn));
+}
+
+/* scvtf/ucvtf dd, xn: 64-bit signed/unsigned integer to double. */
+static int emit_cvtf_d_x(A64Code *code, uint32_t base, const char *mn,
+                         A64DReg dd, A64Reg xn)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d, x;
+    int rc = enc_d(dd, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_x(xn, &x);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = base | (x << 5) | d;
+    return emit_insn(code, word, "%s %s, %s", mn, a64_dreg_name(dd),
+                     a64_reg_name(xn));
+}
+
+int a64_scvtf_d(A64Code *code, A64DReg dd, A64Reg xn)
+{
+    return emit_cvtf_d_x(code, UINT32_C(0x9E620000), "scvtf", dd, xn);
+}
+
+int a64_ucvtf_d(A64Code *code, A64DReg dd, A64Reg xn)
+{
+    return emit_cvtf_d_x(code, UINT32_C(0x9E630000), "ucvtf", dd, xn);
+}
+
+/* fcvtzs/fcvtzu xd, dn: double to 64-bit integer, round toward zero. */
+static int emit_fcvt_x_d(A64Code *code, uint32_t base, const char *mn,
+                         A64Reg xd, A64DReg dn)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d, x;
+    int rc = enc_d(dn, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_x(xd, &x);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = base | (d << 5) | x;
+    return emit_insn(code, word, "%s %s, %s", mn, a64_reg_name(xd),
+                     a64_dreg_name(dn));
+}
+
+int a64_fcvtzs_x(A64Code *code, A64Reg xd, A64DReg dn)
+{
+    return emit_fcvt_x_d(code, UINT32_C(0x9E780000), "fcvtzs", xd, dn);
+}
+
+int a64_fcvtzu_x(A64Code *code, A64Reg xd, A64DReg dn)
+{
+    return emit_fcvt_x_d(code, UINT32_C(0x9E790000), "fcvtzu", xd, dn);
+}
+
+int a64_fcvt_d_from_s(A64Code *code, A64DReg dd, A64SReg sn)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d, n;
+    int rc = enc_d(dd, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_s(sn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = UINT32_C(0x1E22C000) | (n << 5) | d;
+    return emit_insn(code, word, "fcvt %s, %s", a64_dreg_name(dd),
+                     a64_sreg_name(sn));
+}
+
+int a64_fcvt_s_from_d(A64Code *code, A64SReg sd, A64DReg dn)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d, n;
+    int rc = enc_s(sd, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_d(dn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = UINT32_C(0x1E624000) | (n << 5) | d;
+    return emit_insn(code, word, "fcvt %s, %s", a64_sreg_name(sd),
+                     a64_dreg_name(dn));
+}
+
+/* ------------------------------------------------------------------ */
 /* Memory                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -1268,6 +1593,86 @@ int a64_stur(A64Code *code, A64Reg rt, A64Reg rn, int32_t offset_bytes)
 {
     return emit_ldst_unscaled(code, 0, "stur", UINT32_C(0xF8000000), rt, rn,
                               offset_bytes);
+}
+
+/* ldr/str dt, [xn, #offset] (64-bit scalar FP, unsigned offset scaled by 8). */
+static int emit_ldst_d_imm(A64Code *code, int is_load, A64DReg rt, A64Reg rn,
+                           uint32_t offset_bytes)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    if ((offset_bytes % 8u) != 0u || offset_bytes > 32760u) {
+        return A64_ERR_RANGE;
+    }
+    unsigned t, n;
+    int rc = enc_d(rt, &t);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_sp(rn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t base = is_load ? UINT32_C(0xFD400000) : UINT32_C(0xFD000000);
+    uint32_t imm12 = offset_bytes / 8u;
+    uint32_t word = base | (imm12 << 10) | (n << 5) | t;
+    const char *mn = is_load ? "ldr" : "str";
+    if (offset_bytes == 0u) {
+        return emit_insn(code, word, "%s %s, [%s]", mn, a64_dreg_name(rt),
+                         a64_reg_name(rn));
+    }
+    return emit_insn(code, word, "%s %s, [%s, #%u]", mn, a64_dreg_name(rt),
+                     a64_reg_name(rn), offset_bytes);
+}
+
+int a64_ldr_d_imm(A64Code *code, A64DReg rt, A64Reg rn, uint32_t offset_bytes)
+{
+    return emit_ldst_d_imm(code, 1, rt, rn, offset_bytes);
+}
+
+int a64_str_d_imm(A64Code *code, A64DReg rt, A64Reg rn, uint32_t offset_bytes)
+{
+    return emit_ldst_d_imm(code, 0, rt, rn, offset_bytes);
+}
+
+/* ldur/stur dt, [xn, #simm9] (64-bit scalar FP, unscaled signed offset). */
+static int emit_ldst_d_unscaled(A64Code *code, int is_load, const char *mn,
+                                uint32_t base, A64DReg rt, A64Reg rn,
+                                int32_t offset_bytes)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    if (offset_bytes < -256 || offset_bytes > 255) {
+        return A64_ERR_RANGE;
+    }
+    unsigned t, n;
+    int rc = enc_d(rt, &t);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_sp(rn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    (void)is_load;
+    uint32_t imm9 = (uint32_t)offset_bytes & UINT32_C(0x1ff);
+    uint32_t word = base | (imm9 << 12) | (n << 5) | t;
+    return emit_insn(code, word, "%s %s, [%s, #%d]", mn, a64_dreg_name(rt),
+                     a64_reg_name(rn), (int)offset_bytes);
+}
+
+int a64_ldur_d(A64Code *code, A64DReg rt, A64Reg rn, int32_t offset_bytes)
+{
+    return emit_ldst_d_unscaled(code, 1, "ldur", UINT32_C(0xFC400000), rt,
+                                rn, offset_bytes);
+}
+
+int a64_stur_d(A64Code *code, A64DReg rt, A64Reg rn, int32_t offset_bytes)
+{
+    return emit_ldst_d_unscaled(code, 0, "stur", UINT32_C(0xFC000000), rt,
+                                rn, offset_bytes);
 }
 
 static int emit_ldst_pair(A64Code *code, int is_load, int mode, A64Reg rt,
