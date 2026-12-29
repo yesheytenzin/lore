@@ -1,0 +1,8 @@
+// Public module item and field access across modules succeed.
+// expect-exit: 0
+import privacy_helper;
+
+fn main() -> i32 {
+  privacy_helper::PublicPoint p = privacy_helper::PublicPoint(1, 2);
+  return privacy_helper::public_value() + p.x + p.y;
+}

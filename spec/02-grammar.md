@@ -17,7 +17,8 @@ with the parser (validated by `spec-check` + conformance tests).
 
 ```
 file        := import* item*
-import      := "import" path ";"
+import      := "pub"? ("import" | "use") import_spec ";"
+import_spec := path ("as" IDENT)? | path "::" "*"
 path        := IDENT ("::" IDENT)*
 item        := visibility? (fn_decl | struct_decl | enum_decl | trait_decl
              | impl_decl | type_decl | const_decl | global_decl

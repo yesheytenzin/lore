@@ -1979,6 +1979,42 @@ static int resolve_import(Run *run, Module *m, const char *imp_path,
     free(parts);
     return 0;
   }
+  /* Resolve leading self::/super:: relative prefixes against the importing
+   * module's directory before module-root/package/stdlib lookup. */
+  size_t start = 0;
+  int relative = 0;
+  char *base_dir = dirname_dup(m->path);
+  while (start < nparts && strcmp(parts[start], "self") == 0) {
+    relative = 1;
+    start++;
+  }
+  while (start < nparts && strcmp(parts[start], "super") == 0) {
+    relative = 1;
+    start++;
+    if (base_dir != NULL) {
+      char *parent = dirname_dup(base_dir);
+      free(base_dir);
+      base_dir = parent;
+    }
+  }
+  if (start < nparts && relative && base_dir != NULL) {
+    char *rfound = try_pkg_candidate(base_dir, parts + start,
+                                     nparts - start);
+    if (rfound != NULL) {
+      *out_path = rfound;
+      *out_pkg_root = xstrdup(m->pkg_root);
+      free(base_dir);
+      free(parts[0]);
+      free(parts);
+      return *out_pkg_root != NULL;
+    }
+  }
+  free(base_dir);
+  if (relative) {
+    free(parts[0]);
+    free(parts);
+    return 0;
+  }
   Package *pkg = run_find_package(run, m->pkg_root);
   if (pkg == NULL) {
     pkg = run_get_package(run, m->pkg_root, NULL);

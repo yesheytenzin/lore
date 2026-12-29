@@ -32,8 +32,9 @@ runtime traps), `2` usage error.
 | `E0341` | `missing_module` | Imported module or package dependency not found. |
 | `E0345` | `forbidden_package_key` | Package manifest (`lang.toml`) has forbidden `build`/`scripts`/`hooks` keys or tables. Tool diagnostic emitted by `lang pkg` commands with exit `1` and an `E0345:` prefix; exercised by `tests/unit/test_pkg.c`. |
 | `E0370` | `effect_undeclared` | Call to a function whose `needs` clause requires an effect not present in the caller's `needs`/`provide` clauses. |
+| `E0371` | `module_privacy` | Cross-module reference to a module-private declaration/type/import, or a public interface/field exposing a module-private type. |
 
-(Reserved for later phases: module privacy `E0371`, refinement, FFI.)
+(Reserved for later phases: refinement, FFI, module layout conflicts.)
 
 ## Runtime traps (`R####`)
 

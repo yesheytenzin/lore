@@ -425,9 +425,22 @@ struct LangItem {
 };
 
 typedef struct LangImport {
-  LangNamePath path;
+  LangNamePath path;      /* module path; trailing ::* removed */
   LangSpan span;
+  const char *alias;      /* explicit `as alias`, NULL when absent */
+  int is_pub;             /* `pub import` / `pub use` re-export */
+  int is_wildcard;        /* `import path::*;` */
+  int is_use;             /* `use` spelling (semantically == import) */
 } LangImport;
+
+/* A private item exposed by a wildcard import, retained after module merging
+ * so the checker can distinguish "private" (E0371) from "not found" (E0100)
+ * for unqualified references. */
+typedef struct LangPrivateImport {
+  const char *name;
+  const char *module;
+  const char *src_path;
+} LangPrivateImport;
 
 struct LangModule {
   LangArena arena;
@@ -436,6 +449,8 @@ struct LangModule {
   LangItem **items;
   size_t n_items;
   const char *path;
+  LangPrivateImport *private_imports;
+  size_t n_private_imports;
 };
 
 /* Resolve a built-in primitive type name ("i32", "str", ...). Returns 1 and

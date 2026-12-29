@@ -561,6 +561,51 @@ def test_contract_runtime_cli() -> None:
               f"contract trap mismatch: rc={r.returncode} err={r.stderr!r}")
 
 
+def test_module_import_cli() -> None:
+    with tempfile.TemporaryDirectory(prefix="lang-cli-imports-") as td:
+        tmp = Path(td)
+        write(tmp / "shared.lore",
+              "pub fn base() -> i32 { return 6; }\n"
+              "fn hidden() -> i32 { return 1; }\n")
+        write(tmp / "mid.lore", "pub use shared::*;\n")
+        sub = tmp / "sub"
+        sub.mkdir()
+        write(sub / "main.lore",
+              "import super::mid;\n"
+              "import self::super::shared as s;\n"
+              "fn main() -> i32 {\n"
+              "  print_i32(mid::base() + s::base());\n"
+              "  print_nl();\n"
+              "  return 0;\n"
+              "}\n")
+        main_src = sub / "main.lore"
+        chk = run([LANG, "check", main_src, "--json"], tmp)
+        check(chk.returncode == 0,
+              f"module import check failed: {chk.stdout}{chk.stderr}")
+        out = tmp / "imports_bin"
+        bld = run([LANG, "build", main_src, "-o", out], tmp)
+        check(bld.returncode == 0,
+              f"module import build failed: {bld.stdout}{bld.stderr}")
+        res = run([out], tmp)
+        check(res.returncode == 0 and res.stdout == "12\n",
+              f"module import program output mismatch: rc={res.returncode} "
+              f"out={res.stdout!r} err={res.stderr!r}")
+
+        priv = write(sub / "priv.lore",
+                     "import super::shared;\n"
+                     "fn main() -> i32 { return shared::hidden(); }\n")
+        pcheck = run([LANG, "check", priv, "--json"], tmp)
+        check(pcheck.returncode == 1 and '"code":"E0371"' in pcheck.stdout,
+              f"private import did not report E0371: {pcheck.stdout}")
+
+        missing = write(sub / "missing.lore",
+                        "import self::does_not_exist;\n"
+                        "fn main() -> i32 { return 0; }\n")
+        mcheck = run([LANG, "check", missing, "--json"], tmp)
+        check(mcheck.returncode == 1 and '"code":"E0341"' in mcheck.stdout,
+              f"missing self import did not report E0341: {mcheck.stdout}")
+
+
 def main() -> int:
     if not LANG.exists():
         fail(f"{LANG} not built; run `make -s all` first")
@@ -573,6 +618,7 @@ def main() -> int:
         test_exec_failure_reporting,
         test_stdout_failure,
         test_contract_runtime_cli,
+        test_module_import_cli,
     ]
     for test in tests:
         test()

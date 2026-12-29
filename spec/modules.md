@@ -3,7 +3,7 @@
 Normative keywords follow RFC 2119. Modules provide the compilation and
 privacy boundary; imports form an acyclic dependency graph (`plan/03-language.md`
 §1, `plan/04-compiler.md` §3.3). Syntax is fixed by `grammar/grammar.ebnf`
-(`file`, `import`, `path`, `item`, `visibility`).
+(`file`, `import`, `import_spec`, `path`, `item`, `visibility`).
 
 ## §14.1 Modules and files
 
@@ -27,33 +27,53 @@ privacy boundary; imports form an acyclic dependency graph (`plan/03-language.md
   dependents see "unknown/errored" consistently (`§08.1`).
 - A file without any items is valid (empty module). Duplicate module
   declarations for the same canonical path (two files mapping to one module)
-  are an error (reserved; register with feature).
+  are an error (layout-conflict detail reserved for a later feature).
 
 ## §14.2 Imports and resolution roots
 
-- `import path;` imports a module/namespace. Items are referenced by
-  qualified path or brought into scope per the import form (glob/wildcard
-  imports are deferred; initial form is explicit `import a::b;` and qualified
-  or selective `use` if added by grammar). `use` keyword is reserved in
-  `§01.3` but its final grammar is a Phase 1 decision.
-- Resolution roots, in order:
-  1. the entry file/package module root (files relative to the package
-     source root, `src/` convention fixed by the package phase);
+Import declarations use one of the following forms (each can also be written
+with the synonymous `use` keyword, which is contextual and remains usable as an
+identifier elsewhere):
+
+- `import path;` imports the module at `path` and binds it to a namespace
+  alias named by the final path segment. Items are referenced qualified as
+  `alias::item` (and enum variants as `alias::Enum::Variant`).
+- `import path as alias;` imports the module under an explicit namespace alias.
+- `import path::*;` wildcard-imports every public exported item (and re-exported
+  namespace) of `path` into unqualified scope. Local top-level declarations
+  shadow wildcard-imported names deterministically.
+- `pub` may prefix any form (`pub import ...`, `pub use ...`). The binding
+  becomes part of the importing module's public interface: `pub import path;`
+  re-exports the namespace alias, `pub import path as alias;` re-exports the
+  explicit alias, and `pub import path::*;` re-exports every public exported
+  name of the target. Re-exports resolve transitively through the acyclic
+  module graph and never expose private target items.
+- Leading `self::` and `super::` segments select a relative base directory
+  before normal path resolution: `self::` keeps the importing file's directory
+  and each `super::` moves up one directory. Relative-prefixed imports resolve
+  only under the resulting directory (module-root and stdlib search do not
+  apply). For example, from `src/a/b.lore`, `import super::util;` resolves
+  `src/util.lore` and `import self::helper;` resolves `src/a/helper.lore`.
+- Resolution roots for non-relative imports, in order:
+  1. the importing file's directory / entry package module root (`src/`
+     convention fixed by the package phase);
   2. dependency packages declared in the manifest (`packages.md` §15),
      imported by package-qualified path;
   3. the standard library modules (`stdlib.md` §18) resolved by their
-     canonical names;
+     canonical names (including `import std::math;`);
   4. the prelude auto-import (`§14.3`), lowest priority after explicit
-     imports (or shadowing rules fixed below).
-- An import path MUST resolve uniquely under these roots. Ambiguity between
-  a local item/module and an imported/prelude name is resolved by explicit
-  local declaration shadowing only where allowed (`§14.4`); otherwise a
-  duplicate/undefined-name diagnostic (`E0100` for unresolved; ambiguity
-  detail reserved with feature).
-- Import paths that are not well-formed (`::` syntax) are syntax errors
-  `E0001`/`E0002`; imports may be relative to the current module by a
-  documented rule (initial: absolute from module root only; relative prefix
-  `self::`/`super::` planned and deferred).
+     imports and local declarations.
+- An import path MUST resolve uniquely under these roots. Namespace import
+  aliases MUST be unique within a module and MUST NOT collide with a top-level
+  declaration (`E0100`). Imported names from different wildcard imports MUST
+  be unambiguous and MUST NOT collide with an import alias (`E0100`); a local
+  declaration shadows a wildcard-imported name. Re-exported namespace aliases
+  and names MUST not collide with other exports (`E0100`). Duplicate imports
+  that bind the same alias are rejected deterministically.
+- Import paths that are not well-formed (`::` syntax, `*` placement, invalid
+  alias) are syntax errors `E0001`/`E0002`. Missing/unresolvable import paths
+  report `E0341` with the import span; cycles report `E0340`; private
+  cross-module references report `E0371`.
 - Built-in/stdlib names cannot be redefined in a way that breaks prelude
   contracts; shadowing a prelude item in module scope is permitted only if
   explicit and linted/resolved deterministically (rules fixed with prelude
@@ -82,67 +102,72 @@ privacy boundary; imports form an acyclic dependency graph (`plan/03-language.md
 ## §14.4 Visibility (`pub`)
 
 - An item without `pub` is module-private: accessible only within its
-  defining module (and its child modules only if the module tree rules say
-  children can see parent private items—initial rule: children cannot see
-  sibling/parent private items absent explicit `pub`, keeping privacy simple
-  and lexical).
+  defining module. Children cannot see sibling/parent private items absent
+  explicit `pub` (including through `super::` references), keeping privacy
+  simple and lexical.
 - `pub` items are part of the module's public interface and are serialized
   into the interface hash (`plan/04-compiler.md` §3.3): signatures, generic
   bounds, param modes, return type, `needs`, contract summary, trait impls
   visible externally, public type definitions/layout-stable info. Bodies and
-  private items are excluded.
-- Only `pub` items may be imported/referenced from another module; referencing
-  a private item is an error (reserved diagnostic detail; register with
-  feature). Error messages MUST distinguish "not found" (`E0100`) from
-  "private" once the code is registered.
+  private items are excluded. Test declarations are never part of the exported
+  interface.
+- Only `pub` declarations and `pub` re-exports may be imported/referenced from
+  another module. Referencing a private function, type, constant/global, enum
+  variant (through a private enum), namespace import alias, or item brought in
+  only by a wildcard import is `E0371`; messages MUST distinguish "not found"
+  (`E0100`) from "private" (`E0371`).
+- A `pub` declaration's exposed signature MUST NOT name a module-private type
+  of the defining module; this includes function/extern parameters and return
+  types, public struct field types, public enum payload types, type-alias
+  targets, and public const/global types. Violations report `E0371`.
 - Struct fields and enum variants inherit the type's visibility as per
-  `§06.1`; public types expose field access only under the field visibility
-  rule decided with the struct feature (initial: fields are accessible when
-  the type is visible and public struct literal construction is allowed for
-  `pub` types; private fields/constructors are a later refinement requiring a
-  registered diagnostic).
-- Visibility is checked at every cross-module reference and re-export (if
-  re-exports are added, they must carry `pub` and resolve transitively with
-  cycle checks); interface privacy is a hard boundary for incremental
-  invalidation (private changes never propagate interface hash changes).
+  `§06.1`: for a `pub` struct/enum all fields/variants are accessible from
+  other modules (public construction and field access are allowed); a
+  non-`pub` type cannot be named or constructed across module boundaries.
+  Per-field `pub` and private-field refinements remain deferred with a future
+  registered diagnostic.
+- Re-exports must carry `pub`; non-`pub` import bindings (namespace aliases and
+  wildcard imports) are private to the importing module. Visibility is checked
+  at every cross-module reference and re-export; interface privacy is a hard
+  boundary for incremental invalidation (private changes never propagate
+  interface hash changes).
 
 ## §14.5 Import cycles (E0340)
 
-- The module import graph MUST be acyclic (a DAG). A cycle (including
-  self-import) is a compile error reported with code `E0340` (reserved code
-  per `diagnostics.md`; it MUST be registered in `diagnostics.md` with a
-  conformance test when module cycles are implemented).
-- Cycle detection reports the cycle path deterministically (start module and
-  ordered edges) with exact import spans for every edge in the reported cycle.
-  Reporting order is deterministic regardless of parallel resolution.
+- The module import graph MUST be acyclic (a DAG). A cycle (including a
+  self-import, `self::` import resolving to the same file, or `super::`
+  back-edge) is a compile error reported with code `E0340` at the offending
+  import span.
+- Cycle detection is deterministic and reports the participating module/edge
+  deterministically regardless of resolution order; package-level checks also
+  report the ordered cycle path with import spans.
 - There is no forward module declaration or cycle-breaking mechanism; cyclic
   dependencies between modules are rejected by design (`plan/03-language.md`
   §1). Within a module, mutually recursive functions/types are allowed via SCC
   grouping (`plan/04-compiler.md` §2.1).
 - Because the import graph is acyclic, modules resolve in topological waves
   and can be checked in parallel safely (`plan/04-compiler.md` §2.3).
-- The reserved code `E0340` MUST NOT be emitted before registration with a
-  conformance test; the implementation may initially reuse a generic error
-  only if consistent with `diagnostics.md` (no unregistered codes rule,
-  `§08.7`).
+- Re-export chains follow import edges and therefore cannot introduce cycles;
+  `pub import` cycles are rejected with the same `E0340` diagnostic.
 
 ## §14.6 Missing modules and items (E0341, E0371)
 
-- `E0341` (reserved): missing/unresolvable module or import path error —
-  requested module does not exist under roots, is misspelled, or package not
-  in manifest. Includes the import span and the searched-root explanation
-  (without leaking absolute host paths in deterministic JSON).
-- `E0371` (reserved): module/package layout or visibility boundary error
-  reserved for module-system path/layout failures as allocated in
-  `diagnostics.md` (e.g. module file mapping conflict/invalid layout).
-  Exact meaning is fixed when the module feature is implemented; both codes
-  MUST be registered with conformance tests before emission.
-- Until registered, unresolved imports that are not ordinary unknown names
-  are reported through the closest registered diagnostic documented in the
-  feature change (e.g. `E0100` for unknown name within a resolved module);
-  no unregistered `E####` codes may be emitted (`diagnostics.md` rule).
+- `E0341` (missing module/import path): requested module does not exist under
+  the applicable roots or relative prefix (`self::`/`super::`), is misspelled,
+  or package is not in manifest. Includes the import span and the import path
+  spelling.
+- `E0371` (module privacy/boundary): cross-module reference to a private
+  declaration, field's private type, private enum, private import alias, or
+  wildcard-private item; also emitted when a public declaration's exposed
+  signature/fields/payloads leak a module-private type. Module-layout conflict
+  diagnostics (e.g. duplicate canonical module files) remain reserved for a
+  later feature and will use a separately registered detail.
+- Unresolved names inside a resolved module report `E0100`; private names are
+  reported as `E0371`. No unregistered `E####` codes may be emitted
+  (`diagnostics.md` rule).
 - Diagnostics include all relevant spans: the import statement/path, and for
-  item errors, the reference site plus the declaration site when visible.
+  item errors, the reference site (declaration-site notes remain a later
+  refinement).
 
 ## §14.7 Compilation limits and determinism
 
@@ -153,10 +178,12 @@ privacy boundary; imports form an acyclic dependency graph (`plan/03-language.md
 - Every resolved module's public interface is hashed deterministically;
   reordering imports/whitespace/comments must not change interface hashes.
   `pub` interface hashes include contract summaries and effect sets.
-- Module-level duplicate definitions, duplicate imports of the same path
-  (harmless or error fixed by feature; duplicate wildcard imports deferred),
-  and shadowing rules are tested in conformance tests and must be stable
-  across incremental and cold builds.
+- Module-level duplicate definitions, duplicate import bindings (same alias is
+  `E0100`; identical wildcard reimports of the same exported item are
+  harmless, while differing origins are ambiguous `E0100`), shadowing rules
+  (local declarations shadow wildcard imports), and alias collisions are
+  tested in conformance tests and must be stable across incremental and cold
+  builds.
 - Cross-reference: package-level dependency resolution, lockfile, and vendor
   paths are in `packages.md` §15; test-only visibility rules and stdlib
   module names are in `stdlib.md` §18; diagnostics rendering/JSON in

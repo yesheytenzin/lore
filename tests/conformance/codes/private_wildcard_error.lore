@@ -1,0 +1,7 @@
+// Registry fixture: E0371 wildcard import does not expose private items.
+// expect-error: E0371
+import privacy_helper::*;
+
+fn main() -> i32 {
+  return private_value();
+}

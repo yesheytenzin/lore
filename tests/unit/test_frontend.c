@@ -1271,6 +1271,74 @@ static void test_json_and_cli(void) {
   }
 }
 
+static void test_import_forms(void) {
+  const char *src =
+      "import foo;\n"
+      "import foo::bar as baz;\n"
+      "import foo::bar::*;\n"
+      "pub import std::io as out;\n"
+      "pub use util::*;\n"
+      "use self::local;\n"
+      "import super::parent;\n";
+  LangModule *mod = NULL;
+  LangDiag d;
+  lang_diag_init(&d);
+  int rc = lang_parse_source("imports.lore", src, strlen(src), &mod, &d);
+  CHECK(rc == 0);
+  if (rc == 0 && mod != NULL) {
+    CHECK_EQ_U64(mod->n_imports, 7);
+    if (mod->n_imports == 7) {
+      const LangImport *im = mod->imports;
+      CHECK(im[0].path.count == 1 && im[0].alias == NULL &&
+            im[0].is_pub == 0 && im[0].is_wildcard == 0);
+      CHECK_STR(im[0].path.parts[0], "foo");
+      CHECK(im[1].path.count == 2 && im[1].path.parts[0] != NULL);
+      CHECK_STR(im[1].path.parts[0], "foo");
+      CHECK_STR(im[1].path.parts[1], "bar");
+      CHECK_STR(im[1].alias, "baz");
+      CHECK(im[1].is_wildcard == 0);
+      CHECK(im[2].path.count == 2 && im[2].is_wildcard == 1 &&
+            im[2].alias == NULL);
+      CHECK_STR(im[2].path.parts[1], "bar");
+      CHECK(im[3].is_pub == 1 && im[3].is_wildcard == 0);
+      CHECK_STR(im[3].alias, "out");
+      CHECK_EQ_U64(im[3].path.count, 2);
+      CHECK_STR(im[3].path.parts[1], "io");
+      CHECK(im[4].is_pub == 1 && im[4].is_wildcard == 1 &&
+            im[4].is_use == 1);
+      CHECK_STR(im[4].path.parts[0], "util");
+      CHECK(im[5].is_use == 1 && im[5].is_wildcard == 0);
+      CHECK_STR(im[5].path.parts[0], "self");
+      CHECK_STR(im[5].path.parts[1], "local");
+      CHECK_STR(im[6].path.parts[0], "super");
+      CHECK_STR(im[6].path.parts[1], "parent");
+    }
+  }
+  lang_module_free(mod);
+
+  /* Invalid import forms are syntax errors. */
+  {
+    LangDiag bad;
+    lang_diag_init(&bad);
+    LangModule *m = NULL;
+    const char *bad1 = "import foo as;\n";
+    CHECK(lang_parse_source("bad1.lore", bad1, strlen(bad1), &m, &bad) == 1);
+    CHECK_STR(bad.code, "E0001");
+    lang_module_free(m);
+  }
+  {
+    LangDiag bad;
+    lang_diag_init(&bad);
+    LangModule *m = NULL;
+    const char *bad2 = "import foo::* as bar;\n";
+    CHECK(lang_parse_source("bad2.lore", bad2, strlen(bad2), &m, &bad) == 1);
+    CHECK_STR(bad.code, "E0001");
+    lang_module_free(m);
+  }
+  /* `use` remains usable as an identifier inside declarations. */
+  CHECK(expect_ok("fn f() -> i32 { i32 use = 3; return use; }\n"));
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     g_fixture_dir = argv[1];
@@ -1284,6 +1352,7 @@ int main(int argc, char **argv) {
   test_sema_valid();
   test_sema_errors();
   test_json_and_cli();
+  test_import_forms();
   if (g_failures != 0) {
     fprintf(stderr, "%d/%d checks failed\n", g_failures, g_checks);
     return 1;

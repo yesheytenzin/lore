@@ -1,0 +1,14 @@
+// Helper module for module import/privacy conformance fixtures.
+// expect-exit: 0
+pub fn public_value() -> i32 {
+  return 41;
+}
+
+fn private_value() -> i32 {
+  return 99;
+}
+
+pub struct PublicPoint {
+  x: i32,
+  y: i32,
+}

@@ -36,7 +36,10 @@ while leaving room for future primitive types.
 optional effect clauses (`needs { ... }`, `provide { ... }`) on functions and
 tests; they remain usable as local or parameter names elsewhere. `requires`,
 `ensures`, `invariant`, and `decreases` are contextual identifiers for
-contracts.
+contracts. `use` is contextual at the start of a top-level import declaration
+(`use path;`, synonymous with `import path;`); `self` and `super` are
+contextual leading segments in import/qualified paths and remain usable as
+identifiers elsewhere.
 
 (`Grammar/current keyword counts are validated by `spec-check`.)
 

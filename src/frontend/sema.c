@@ -90,6 +90,31 @@ static void sema_error(Sema *s, LangSpan span, const char *code,
   (void)lang_diag_set(s->diag, code, file, span, "%s", buf);
 }
 
+/* If `name` is not declared locally but was exposed by a wildcard import
+ * while remaining private in its defining module, report E0371 (private)
+ * instead of E0100 (undefined). */
+static int sema_private_import_error(Sema *s, const char *name, LangSpan span,
+                                     const char *kind) {
+  if (s == NULL || s->mod == NULL || name == NULL ||
+      s->mod->private_imports == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < s->mod->n_private_imports; i++) {
+    const LangPrivateImport *p = &s->mod->private_imports[i];
+    if (p->name == NULL || strcmp(p->name, name) != 0) {
+      continue;
+    }
+    if (p->src_path != NULL && s->cur_path != NULL &&
+        strcmp(p->src_path, s->cur_path) != 0) {
+      continue;
+    }
+    sema_error(s, span, "E0371", "%s '%s' is private in module '%s'", kind,
+               name, p->module != NULL ? p->module : "?");
+    return 1;
+  }
+  return 0;
+}
+
 static void sema_oom(Sema *s) {
   LangSpan sp;
   memset(&sp, 0, sizeof(sp));
@@ -470,8 +495,10 @@ static LangType *sema_resolve_type(Sema *s, LangType *t) {
       }
       SemaSymbol *sym = find_type_symbol(s, t->path.parts[0]);
       if (sym == NULL) {
-        sema_error(s, t->span, "E0100", "undefined type '%s'",
-                   t->path.parts[0]);
+        if (!sema_private_import_error(s, t->path.parts[0], t->span, "type")) {
+          sema_error(s, t->span, "E0100", "undefined type '%s'",
+                     t->path.parts[0]);
+        }
         return NULL;
       }
       if (sym->kind == SYM_GENERIC_PARAM) {
@@ -902,8 +929,11 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
     case LANG_EXPR_IDENT: {
       SemaSymbol *sym = find_value_symbol(s, e->as.ident.name);
       if (sym == NULL) {
-        sema_error(s, e->span, "E0100", "undefined name '%s'",
-                   e->as.ident.name);
+        if (!sema_private_import_error(s, e->as.ident.name, e->span,
+                                       "item")) {
+          sema_error(s, e->span, "E0100", "undefined name '%s'",
+                     e->as.ident.name);
+        }
         return NULL;
       }
       if (sym->kind == SYM_FN) {
@@ -930,7 +960,10 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       if (sym == NULL || sym->kind != SYM_ENUM) {
         char pbuf[160];
         format_path_lang(path, pbuf, sizeof(pbuf));
-        sema_error(s, e->span, "E0100", "undefined name '%s'", pbuf);
+        if (!sema_private_import_error(s, path->parts[0], e->span,
+                                       "item")) {
+          sema_error(s, e->span, "E0100", "undefined name '%s'", pbuf);
+        }
         return NULL;
       }
       LangItem *eitem = sym->item;
@@ -1185,8 +1218,11 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       if (target->kind == LANG_EXPR_IDENT) {
         SemaSymbol *sym = find_value_symbol(s, target->as.ident.name);
         if (sym == NULL) {
-          sema_error(s, target->span, "E0100", "undefined name '%s'",
-                     target->as.ident.name);
+          if (!sema_private_import_error(s, target->as.ident.name,
+                                         target->span, "item")) {
+            sema_error(s, target->span, "E0100", "undefined name '%s'",
+                       target->as.ident.name);
+          }
           return NULL;
         }
         if (sym->kind != SYM_VAR && sym->kind != SYM_GLOBAL) {
@@ -1257,9 +1293,12 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
                        "cannot call enum type '%s'; use '%s::Variant'",
                        callee->as.ident.name, callee->as.ident.name);
             return NULL;
-          } else {
+          } else if (!sema_private_import_error(s, callee->as.ident.name,
+                                                callee->span, "item")) {
             sema_error(s, callee->span, "E0100", "undefined name '%s'",
                        callee->as.ident.name);
+            return NULL;
+          } else {
             return NULL;
           }
         } else if (sym->kind != SYM_FN || sym->item == NULL) {
@@ -1297,7 +1336,10 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         if (enum_variant == NULL) {
           char pbuf[160];
           format_path_lang(cpath, pbuf, sizeof(pbuf));
-          sema_error(s, callee->span, "E0100", "undefined name '%s'", pbuf);
+          if (!sema_private_import_error(s, cpath->parts[0], callee->span,
+                                         "item")) {
+            sema_error(s, callee->span, "E0100", "undefined name '%s'", pbuf);
+          }
           return NULL;
         }
       } else {
@@ -2370,6 +2412,119 @@ static void register_prelude_builtins(Sema *s) {
   }
 }
 
+/* Public declarations must not expose module-private types in their exposed
+ * signatures/fields/payloads (E0371). Loader linking validates cross-module
+ * cases; this also covers single-file `lang check` without the loader. */
+static int sema_check_pub_type_refs(Sema *s, const LangType *t) {
+  if (t == NULL || s->failed) {
+    return 0;
+  }
+  if (t->kind == LANG_TYPE_NAMED && t->path.parts != NULL &&
+      t->path.count == 1u && t->path.parts[0] != NULL) {
+    const char *name = t->path.parts[0];
+    LangTypeKind bk;
+    if (!lang_builtin_type_kind(name, &bk)) {
+      SemaSymbol *sym = find_type_symbol(s, name);
+      if (sym != NULL && sym->kind != SYM_GENERIC_PARAM && sym->item != NULL &&
+          (sym->kind == SYM_STRUCT || sym->kind == SYM_ENUM ||
+           sym->kind == SYM_TYPE_ALIAS) &&
+          !sym->item->is_pub) {
+        int same_module =
+            sym->item->src_path == NULL || s->cur_path == NULL ||
+            strcmp(sym->item->src_path, s->cur_path) == 0;
+        if (same_module) {
+          sema_error(s, t->span, "E0371",
+                     "public interface exposes private type '%s'", name);
+          return 0;
+        }
+      }
+    }
+  }
+  if (sema_check_pub_type_refs(s, t->elem) == 0) {
+    return 0;
+  }
+  for (size_t i = 0; i < t->n_generic_args; i++) {
+    if (sema_check_pub_type_refs(s, t->generic_args[i]) == 0) {
+      return 0;
+    }
+  }
+  for (size_t i = 0; i < t->n_param_types; i++) {
+    if (sema_check_pub_type_refs(s, t->param_types[i]) == 0) {
+      return 0;
+    }
+  }
+  if (t->return_type != NULL &&
+      sema_check_pub_type_refs(s, t->return_type) == 0) {
+    return 0;
+  }
+  return 1;
+}
+
+static void sema_check_pub_interface(Sema *s) {
+  for (size_t i = 0; i < s->mod->n_items && !s->failed; i++) {
+    LangItem *it = s->mod->items[i];
+    s->cur_path = it->src_path;
+    if (it->kind == LANG_ITEM_TRAIT) {
+      for (size_t m = 0; m < it->as.methods.n_methods && !s->failed; m++) {
+        LangItem *mi = it->as.methods.methods[m];
+        if (mi == NULL) {
+          continue;
+        }
+        for (size_t p = 0; p < mi->as.fn.n_params && !s->failed; p++) {
+          (void)sema_check_pub_type_refs(s, mi->as.fn.params[p].type);
+        }
+        (void)sema_check_pub_type_refs(s, mi->as.fn.return_type);
+      }
+      continue;
+    }
+    if (!it->is_pub) {
+      continue;
+    }
+    switch (it->kind) {
+      case LANG_ITEM_FN:
+        for (size_t p = 0; p < it->as.fn.n_params && !s->failed; p++) {
+          (void)sema_check_pub_type_refs(s, it->as.fn.params[p].type);
+        }
+        (void)sema_check_pub_type_refs(s, it->as.fn.return_type);
+        break;
+      case LANG_ITEM_EXTERN:
+        for (size_t p = 0; p < it->as.extern_decl.n_params && !s->failed;
+             p++) {
+          (void)sema_check_pub_type_refs(s,
+                                         it->as.extern_decl.params[p].type);
+        }
+        (void)sema_check_pub_type_refs(s, it->as.extern_decl.return_type);
+        break;
+      case LANG_ITEM_STRUCT:
+        for (size_t f = 0; f < it->as.struct_decl.n_fields && !s->failed;
+             f++) {
+          (void)sema_check_pub_type_refs(s,
+                                         it->as.struct_decl.fields[f].type);
+        }
+        break;
+      case LANG_ITEM_ENUM:
+        for (size_t v = 0; v < it->as.enum_decl.n_variants && !s->failed;
+             v++) {
+          const LangVariant *var = &it->as.enum_decl.variants[v];
+          for (size_t p = 0; p < var->n_payload && !s->failed; p++) {
+            (void)sema_check_pub_type_refs(s, var->payload[p]);
+          }
+        }
+        break;
+      case LANG_ITEM_TYPE:
+        (void)sema_check_pub_type_refs(s, it->as.type_decl.type);
+        break;
+      case LANG_ITEM_CONST:
+      case LANG_ITEM_GLOBAL:
+        (void)sema_check_pub_type_refs(s, it->as.const_decl.type);
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+
 int lang_check_module(LangModule *module, LangDiag *diag) {
   if (module == NULL) {
     return 0;
@@ -2433,6 +2588,9 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
   }
   if (!s.failed) {
     register_prelude_builtins(&s);
+  }
+  if (!s.failed) {
+    sema_check_pub_interface(&s);
   }
   if (!s.failed) {
     /* Duplicate fields and enum variants. */

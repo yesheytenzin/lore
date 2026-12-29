@@ -406,18 +406,26 @@ to a fixed-name object.
 
 Before type checking and lowering, the build pipeline loads the root file and
 all transitive imports (`import std::math;` resolves to `stdlib/math.lore`;
-relative imports resolve against the importing file and its `src/` directory).
-Imported modules are flattened into one module with module-qualified internal
-names; cycles report `E0340` and missing modules report `E0341`. Duplicate
-builtin/extern declarations are deduplicated. The IR lowerer only lowers
-functions reachable from `main`.
+relative imports resolve against the importing file and its `src/` directory,
+`self::`/`super::` prefixes select the current/parent directory, aliases use
+`import path as alias;`, wildcards use `import path::*;`, and `pub import`/
+`pub use` re-exports public exports transitively). Imported modules are
+flattened into one module with module-qualified internal names. Visibility is
+enforced during linking: only `pub` exports (including re-exported names) are
+visible across modules, private declarations/types/import aliases and
+private wildcard items report `E0371`, alias/wildcard/re-export collisions
+report `E0100`, cycles report `E0340`, and missing modules report `E0341`.
+Duplicate builtin/extern declarations are deduplicated. The IR lowerer only
+lowers functions reachable from `main`.
 
 ## Limitations (current baseline)
 
 - `lang check` on a single file links imports and checks imported modules
-  (`E0340` cycles, `E0341` missing imports); import-free files keep the
-  driver's incremental cache/stats. Module privacy diagnostics, import
-  aliases, and wildcard imports are not implemented yet.
+  (`E0340` cycles, `E0341` missing imports, `E0371` privacy, `E0100`
+  alias/wildcard collisions); import-free files keep the driver's incremental
+  cache/stats. Package-directory checking keeps per-file checking without
+  cross-module name rewriting; use single-file `lang check`/`run`/`build` or
+  the loader for cross-module linking and privacy enforcement.
 - No generics/monomorphization, traits, impls, views/references/pointers,
   `test` declarations, or `for` over non-array/str iterables. `goto`/arbitrary
   statement labels remain deferred (`spec/05-statements.md` §05.11).

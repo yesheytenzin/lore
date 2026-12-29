@@ -5,7 +5,14 @@
 
 file            = { import } , { item } ;
 
-import          = "import" , path , ";" ;
+% Imports: `import` and `use` are synonymous declaration forms; `use` is a
+% contextual identifier recognized only here. Optional `pub` re-exports the
+% imported namespace or wildcard-exported public names. Leading path segments
+% `self` and `super` (contextual identifiers) select the current module
+% directory or its parent directory; path segments after the prefix resolve
+% from module roots as usual.
+import          = [ "pub" ] , ( "import" | "use" ) , import_spec , ";" ;
+import_spec     = path , [ "as" , IDENT ] | path , "::" , "*" ;
 path            = IDENT , { "::" , IDENT } ;
 
 item            = [ "pub" ] , [ "linear" | "copy" ] , ( fn_decl

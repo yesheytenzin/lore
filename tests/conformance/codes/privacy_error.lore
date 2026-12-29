@@ -1,0 +1,7 @@
+// Registry fixture: E0371 reference to a private module item.
+// expect-error: E0371
+import privacy_helper;
+
+fn main() -> i32 {
+  return privacy_helper::private_value();
+}

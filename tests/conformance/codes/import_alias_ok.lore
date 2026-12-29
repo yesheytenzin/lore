@@ -1,0 +1,9 @@
+// Import aliases and wildcard imports resolve public items.
+// expect-exit: 0
+import privacy_helper as ph;
+import privacy_helper::*;
+
+fn main() -> i32 {
+  ph::PublicPoint p = PublicPoint(1, 2);
+  return ph::public_value() + p.x + p.y + public_value();
+}

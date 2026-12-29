@@ -3181,20 +3181,133 @@ static LangItem *parse_item(Parser *p) {
   return NULL;
 }
 
+/* Parse the path of an import declaration. A trailing `::*` marks a wildcard
+ * import (the star is not part of the module path). */
+static LangNamePath parse_import_path(Parser *p, int *out_wildcard) {
+  LangNamePath path;
+  memset(&path, 0, sizeof(path));
+  *out_wildcard = 0;
+  if (p->failed) {
+    return path;
+  }
+  const LangToken *tok = peek(p);
+  if (tok->kind != LANG_TOK_IDENT) {
+    parse_error_at(p, tok, "E0001", "expected import path, found %s",
+                   lang_token_kind_name(tok->kind));
+    return path;
+  }
+  advance(p);
+  const char **parts = NULL;
+  size_t count = 0;
+  size_t cap = 0;
+  const char *first = copy_token_text(p, tok);
+  if (first == NULL) {
+    return path;
+  }
+  LangSpan start_span = tok_span(tok);
+  LangSpan end_span = start_span;
+  const char **grown =
+      (const char **)p_grow(p, parts, &cap, sizeof(*parts), count + 1u);
+  if (grown == NULL) {
+    free(parts);
+    return path;
+  }
+  parts = grown;
+  parts[count++] = first;
+  while (check(p, LANG_TOK_COLONCOLON)) {
+    advance(p); /* :: */
+    if (check(p, LANG_TOK_STAR)) {
+      const LangToken *star = advance(p);
+      end_span = tok_span(star);
+      *out_wildcard = 1;
+      break;
+    }
+    const LangToken *seg = peek(p);
+    if (seg->kind != LANG_TOK_IDENT) {
+      parse_error_at(p, seg, "E0001",
+                     "expected identifier or '*' after '::', found %s",
+                     lang_token_kind_name(seg->kind));
+      free(parts);
+      return path;
+    }
+    advance(p);
+    const char *seg_copy = copy_token_text(p, seg);
+    if (seg_copy == NULL) {
+      free(parts);
+      return path;
+    }
+    grown = (const char **)p_grow(p, parts, &cap, sizeof(*parts), count + 1u);
+    if (grown == NULL) {
+      free(parts);
+      return path;
+    }
+    parts = grown;
+    parts[count++] = seg_copy;
+    end_span = tok_span(seg);
+  }
+  path.parts = (const char **)p_copy_array(p, parts, count, sizeof(*parts));
+  free(parts);
+  if (path.parts == NULL) {
+    return path;
+  }
+  path.count = count;
+  path.span = span_join(start_span, end_span);
+  return path;
+}
+
+/* Parse one leading import declaration: `[pub] (import|use) path [as IDENT];`
+ * or `[pub] (import|use) path::*;`. Returns 1 on success. */
 static int parse_import(Parser *p) {
   const LangToken *start = peek(p);
-  advance(p); /* import */
-  LangNamePath path = parse_path(p);
+  int is_pub = 0;
+  if (match(p, LANG_TOK_KW_PUB)) {
+    is_pub = 1;
+  }
+  int is_use = 0;
+  if (match(p, LANG_TOK_KW_IMPORT)) {
+    is_use = 0;
+  } else if (match_contextual(p, "use")) {
+    is_use = 1;
+  } else {
+    parse_error_at(p, peek(p), "E0001", "expected 'import' or 'use'");
+    return 0;
+  }
+  int is_wildcard = 0;
+  LangNamePath path = parse_import_path(p, &is_wildcard);
   if (p->failed) {
     return 0;
+  }
+  const char *alias = NULL;
+  if (match(p, LANG_TOK_KW_AS)) {
+    if (is_wildcard) {
+      parse_error_at(p, peek(p), "E0001",
+                     "wildcard import cannot have an alias");
+      return 0;
+    }
+    const LangToken *atok = peek(p);
+    alias = expect_ident(p, "import alias");
+    if (alias == NULL) {
+      return 0;
+    }
+    if (tok_is_ident(p, atok, "self") || tok_is_ident(p, atok, "super") ||
+        tok_is_ident(p, atok, "use")) {
+      parse_error_at(p, atok, "E0001", "'%s' is not a valid import alias",
+                     alias);
+      return 0;
+    }
   }
   const LangToken *semi = expect_tok(p, LANG_TOK_SEMI, "';'");
   if (semi == NULL) {
     return 0;
   }
   LangImport imp;
+  memset(&imp, 0, sizeof(imp));
   imp.path = path;
   imp.span = span_join(tok_span(start), tok_span(semi));
+  imp.alias = alias;
+  imp.is_pub = is_pub;
+  imp.is_wildcard = is_wildcard;
+  imp.is_use = is_use;
   LangImport *grown = (LangImport *)p_grow(
       p, p->tmp_imports, &p->cap_imports, sizeof(*p->tmp_imports),
       p->n_imports + 1u);
@@ -3204,6 +3317,25 @@ static int parse_import(Parser *p) {
   p->tmp_imports = grown;
   p->tmp_imports[p->n_imports++] = imp;
   return 1;
+}
+
+/* True when the next token begins an import declaration (`import`, `use`, or
+ * `pub` followed by either). */
+static int at_import_start(Parser *p) {
+  if (check(p, LANG_TOK_KW_IMPORT)) {
+    return 1;
+  }
+  if (tok_is_ident(p, peek(p), "use")) {
+    return 1;
+  }
+  if (check(p, LANG_TOK_KW_PUB)) {
+    const LangToken *next = peek_at(p, 1);
+    if (next->kind == LANG_TOK_KW_IMPORT ||
+        tok_is_ident(p, next, "use")) {
+      return 1;
+    }
+  }
+  return 0;
 }
 
 int lang_parse_tokens(const char *path, const char *src,
@@ -3261,7 +3393,7 @@ int lang_parse_tokens(const char *path, const char *src,
   p.arena = &mod->arena;
   p.diag = diag;
 
-  while (check(&p, LANG_TOK_KW_IMPORT) && !p.failed) {
+  while (at_import_start(&p) && !p.failed) {
     if (!parse_import(&p)) {
       break;
     }

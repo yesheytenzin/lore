@@ -1236,16 +1236,42 @@ static char *resolve_import_for_index(const char *from_path,
   if (imp == NULL || imp->path.parts == NULL || imp->path.count == 0) {
     return NULL;
   }
-  const char *const *parts = imp->path.parts;
-  size_t n = imp->path.count;
+  const char *const *all_parts = imp->path.parts;
+  size_t all_n = imp->path.count;
   char *from_dir = from_path != NULL ? dirname_dup_simple(from_path) : NULL;
+  size_t start = 0;
+  int relative = 0;
+  while (start < all_n) {
+    if (strcmp(all_parts[start], "self") == 0) {
+      relative = 1;
+      start++;
+      continue;
+    }
+    if (strcmp(all_parts[start], "super") == 0) {
+      relative = 1;
+      start++;
+      if (from_dir != NULL) {
+        char *parent = dirname_dup_simple(from_dir);
+        free(from_dir);
+        from_dir = parent;
+      }
+      continue;
+    }
+    break;
+  }
+  if (start >= all_n) {
+    free(from_dir);
+    return NULL;
+  }
+  const char *const *parts = all_parts + start;
+  size_t n = all_n - start;
   char *found = NULL;
   if (from_dir != NULL) {
     found = try_import_candidate(from_dir, parts, 0, n);
-    if (found == NULL && n > 1) {
+    if (!relative && found == NULL && n > 1) {
       found = try_import_candidate(from_dir, parts, 0, 1);
     }
-    if (found == NULL) {
+    if (!relative && found == NULL) {
       size_t dn = strlen(from_dir);
       char *srcdir = (char *)malloc(dn + 6u);
       if (srcdir != NULL) {
@@ -1259,7 +1285,7 @@ static char *resolve_import_for_index(const char *from_path,
       }
     }
   }
-  if (found == NULL && strcmp(parts[0], "std") == 0 && n >= 2) {
+  if (found == NULL && !relative && strcmp(parts[0], "std") == 0 && n >= 2) {
     const char *env = getenv("LANG_STDLIB");
     if (env != NULL && env[0] != '\0') {
       found = try_import_candidate(env, parts, 1, n);
@@ -1268,10 +1294,11 @@ static char *resolve_import_for_index(const char *from_path,
       found = try_import_candidate("stdlib", parts, 1, n);
     }
   }
-  if (found == NULL && workspace_root != NULL && workspace_root[0] != '\0') {
+  if (found == NULL && !relative && workspace_root != NULL &&
+      workspace_root[0] != '\0') {
     found = try_import_candidate(workspace_root, parts, 0, n);
   }
-  if (found == NULL && from_dir == NULL) {
+  if (found == NULL && !relative && from_dir == NULL) {
     found = try_import_candidate(".", parts, 0, n);
   }
   free(from_dir);

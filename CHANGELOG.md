@@ -24,6 +24,12 @@ scaffold version and date.
   done gate (`scripts/gate.sh`).
 - Query engine and content-addressed persistent store foundations.
 - 35 reserved keywords; primitive type names moved to prelude type identifiers;
+- Module privacy (`E0371`) for `pub` declarations/types/functions/fields/imports
+  and public-interface leak checks; import aliases (`import path as alias;`),
+  wildcard imports (`import path::*;`), `use` synonym, `self::`/`super::`
+  relative import prefixes, `pub import`/`pub use` transitive re-exports, and
+  alias/wildcard/re-export collision diagnostics (`E0100`) with loader,
+  single-file check, and LSP workspace-index support;
 - `defer` cleanup semantics in IR and all native backends (direct x86-64,
   ARM64, fast dev, LLVM) plus VM parity: LIFO cleanup runs on fallthrough,
   `return`, `break`, `continue`, and nested/labeled scope exits via shared

@@ -309,8 +309,10 @@ cc -std=c11 -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
 - Diagnostics come from the single-error frontend plus the W0101 lint pass;
   additional sema/ownership diagnostics and fixes are not published yet.
 - The workspace index is a per-request scan of open documents and their
-  transitively imported `.lore` files (bounded depth/file count). It does not
-  crawl the whole workspace, cache across edits, or resolve package manifests.
+  transitively imported `.lore` files (bounded depth/file count), following
+  `import`/`use` declarations including aliases, wildcards, re-exports, and
+  `self::`/`super::` relative prefixes. It does not crawl the whole workspace,
+  cache across edits, or resolve package manifests.
 - Hover/definition/document symbols require the document to parse cleanly
   with the current frontend; completion degrades to keyword/token items on
   parse errors. Completion is not context-sensitive: it ignores the cursor

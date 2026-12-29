@@ -1027,6 +1027,80 @@ def test_cross_file_index(binary):
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def test_import_forms_index(binary):
+    workdir = tempfile.mkdtemp(prefix="lang_lsp_imports_")
+    client = Client([binary])
+    try:
+        lib_path = os.path.join(workdir, "lib.lore")
+        lib_text = "pub fn helper(x: i32) -> i32 {\n    return x + 1;\n}\n"
+        with open(lib_path, "w", encoding="utf-8") as f:
+            f.write(lib_text)
+        lib_uri = "file://" + lib_path
+        sub = os.path.join(workdir, "sub")
+        os.makedirs(sub, exist_ok=True)
+        main_path = os.path.join(sub, "main.lore")
+        main_text = (
+            "import super::lib;\n"
+            "import self::super::lib as l;\n"
+            "import super::lib::*;\n"
+            "fn local() -> i32 {\n"
+            "    return helper(1) + l::helper(2);\n"
+            "}\n"
+        )
+        with open(main_path, "w", encoding="utf-8") as f:
+            f.write(main_text)
+        main_uri = "file://" + main_path
+
+        client.request(
+            "initialize",
+            {"rootUri": "file://" + workdir, "capabilities": {}},
+        )
+        client.notify("initialized", {})
+        client.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": main_uri,
+                    "languageId": "lore",
+                    "version": 1,
+                    "text": main_text,
+                }
+            },
+        )
+        msg = client.read_message()
+        assert msg["method"] == "textDocument/publishDiagnostics", msg
+
+        line, char = position_of(main_text, "helper")
+        resp = client.request(
+            "textDocument/definition",
+            {
+                "textDocument": {"uri": main_uri},
+                "position": {"line": line, "character": char + 1},
+            },
+        )
+        loc = resp["result"]
+        assert loc is not None and loc["uri"] == lib_uri, (loc, resp)
+        lib_line, lib_char = position_of(lib_text, "helper")
+        assert loc["range"]["start"] == {
+            "line": lib_line,
+            "character": lib_char,
+        }, loc
+
+        resp = client.request("workspace/symbol", {"query": "helper"})
+        syms = resp["result"]
+        assert any(
+            s["name"] == "helper" and s["location"]["uri"] == lib_uri
+            for s in syms
+        ), syms
+
+        client.request("shutdown")
+        client.notify("exit")
+        assert client.wait() == 0
+    finally:
+        client.close()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def main():
     workdir = tempfile.mkdtemp(prefix="lang_lsp_", dir="/tmp/opencode"
                                if os.path.isdir("/tmp/opencode") else None)
@@ -1043,6 +1117,7 @@ def main():
             test_incremental_sync,
             test_diagnostics_warnings,
             test_cross_file_index,
+            test_import_forms_index,
             test_exit_without_shutdown,
             test_oversized_content_length,
             test_missing_content_length,

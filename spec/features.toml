@@ -50,6 +50,8 @@ tests = [
   "tests/conformance/trap_divide_by_zero.lore",
   "tests/conformance/trap_contract_requires.lore",
   "tests/conformance/err_effect_missing.lore",
+  "tests/conformance/codes/privacy_error.lore",
+  "tests/conformance/codes/private_wildcard_error.lore",
   "tests/conformance/lint_unused_value.lore",
 ]
 
@@ -226,6 +228,34 @@ spec = "spec/runtime.md"
 section = "§12.1"
 grammar = "grammar/grammar.ebnf"
 tests = ["tests/differential/run_diff.py"]
+
+[[feature]]
+id = "module-privacy"
+status = "accepted"
+spec = "spec/modules.md"
+section = "§14.4"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_driver.c",
+  "tests/conformance/codes/privacy_ok.lore",
+  "tests/conformance/codes/privacy_error.lore",
+  "tests/conformance/codes/private_wildcard_error.lore",
+]
+
+[[feature]]
+id = "import-alias-wildcard-reexports"
+status = "accepted"
+spec = "spec/modules.md"
+section = "§14.2"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_driver.c",
+  "tests/conformance/codes/import_alias_ok.lore",
+  "tests/lsp/test_lsp.py",
+  "tests/cli/test_build_cli.py",
+]
 
 [[feature]]
 id = "frontend-fuzz-harness"

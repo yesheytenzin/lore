@@ -196,7 +196,9 @@ The harness (`tests/stdlib/test_stdlib.py`, Python stdlib `unittest`) checks:
    array-returning helpers the native backend does not support yet; importing `core`
    and using a simple helper is build-tested separately.
 4. Module-linking tests cover local relative imports (`import util;`), nested
-   imports, missing-import `E0341` and cycle `E0340` diagnostics.
+   imports, aliases/wildcards/`pub` re-exports, `self::`/`super::` prefixes,
+   missing-import `E0341`, cycle `E0340`, privacy `E0371`, and alias collision
+   `E0100` diagnostics.
 5. A failing assertion in the testing module exits non-zero and reports
    `assertion failed`.
 6. Standalone idiom programs (`tests/stdlib/idioms_*.lore`) exercise arrays,
@@ -218,10 +220,12 @@ These are recorded so stdlib work does not appear to require language features
 the project does not have yet:
 
 - **Imports / linking**: `lang check` on a single file, `lang run`, and
-  native build resolve imports (`import std::math;`, relative `import util;`),
-  detect missing imports (`E0341`) and cycles (`E0340`), and flatten modules
-  with module-qualified internal names. Module privacy `E0371`, import aliases,
-  and wildcard imports are not implemented yet.
+  native build resolve imports (`import std::math;`, relative `import util;`,
+  `self::`/`super::` relative prefixes), import aliases (`import path as a;`),
+  wildcard imports (`import path::*;`), and re-exports (`pub import`/`pub use`),
+  detect missing imports (`E0341`), cycles (`E0340`), alias/wildcard collisions
+  (`E0100`), and privacy violations (`E0371`), and flatten modules with
+  module-qualified internal names.
 - **Builtins vs checker**: the type checker pre-registers the builtin prelude
   surface (`print_*`, `eprint_*`, `assert`, `str_len`, `str_concat`), so
   single-file `lang check` accepts calls to them without an

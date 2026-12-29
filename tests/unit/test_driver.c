@@ -895,6 +895,236 @@ static void test_dependency_package(void) {
   free(err);
 }
 
+/* Module privacy and import-system coverage:
+ * expect-error: E0371 (private declarations/types/imports)
+ * expect-error: E0341 (missing self/super/alias imports)
+ * expect-error: E0340 (self:: / super:: cycles)
+ */
+static int check_file_rc(const char *path, int want_rc, const char *want,
+                         const char *desc) {
+  lang_driver_reset();
+  char *out = NULL;
+  char *err = NULL;
+  int rc = run_capture(path, 1, &out, &err);
+  int ok = (rc == want_rc);
+  if (want != NULL) {
+    ok = ok && out != NULL && strstr(out, want) != NULL;
+  }
+  if (!ok) {
+    fprintf(stderr,
+            "FAIL module test %s: rc=%d want=%d want_substr=%s out=%s err=%s\n",
+            desc, rc, want_rc, want != NULL ? want : "(null)",
+            out != NULL ? out : "(null)", err != NULL ? err : "(null)");
+    g_failures++;
+  }
+  g_checks++;
+  free(out);
+  free(err);
+  return ok;
+}
+
+static void test_module_privacy_and_imports(void) {
+  char root[PATH_MAX];
+  join_path(root, sizeof(root), g_tmp, "module_privacy");
+  write_rel(root, "util.lore",
+            "pub fn double(x: i32) -> i32 { return x * 2; }\n"
+            "fn secret() -> i32 { return 9; }\n"
+            "pub fn visible() -> i32 { return 5; }\n"
+            "pub struct Point { x: i32, y: i32 }\n"
+            "struct Hidden { z: i32 }\n");
+  write_rel(root, "other.lore",
+            "pub fn value() -> i32 { return 3; }\n");
+  char path[PATH_MAX];
+
+  /* Qualified and aliased public imports work; private items are accessible
+   * only inside their defining module. */
+  write_rel(root, "ok_main.lore",
+            "import util;\n"
+            "import util as u;\n"
+            "fn main() -> i32 {\n"
+            "  util::Point p = u::Point(3, 4);\n"
+            "  return util::double(p.x) + u::visible();\n"
+            "}\n");
+  join_path(path, sizeof(path), root, "ok_main.lore");
+  check_file_rc(path, 0, "\"ok\":true", "qualified+alias public import");
+
+  write_rel(root, "priv_fn.lore",
+            "import util;\n"
+            "fn main() -> i32 { return util::secret(); }\n");
+  join_path(path, sizeof(path), root, "priv_fn.lore");
+  check_file_rc(path, 1, "E0371", "private function reference");
+  check_file_rc(path, 1, "is private in module 'util'",
+                "private function message");
+
+  write_rel(root, "priv_type.lore",
+            "import util;\n"
+            "fn main() -> i32 { util::Hidden h = util::Hidden(1); return 0; }\n");
+  join_path(path, sizeof(path), root, "priv_type.lore");
+  check_file_rc(path, 1, "E0371", "private type reference");
+
+  write_rel(root, "priv_wild_fn.lore",
+            "import util::*;\n"
+            "fn main() -> i32 { return secret(); }\n");
+  join_path(path, sizeof(path), root, "priv_wild_fn.lore");
+  check_file_rc(path, 1, "E0371", "private wildcard function");
+
+  write_rel(root, "priv_wild_type.lore",
+            "import util::*;\n"
+            "fn main() -> i32 { Hidden h = Hidden(1); return 0; }\n");
+  join_path(path, sizeof(path), root, "priv_wild_type.lore");
+  check_file_rc(path, 1, "E0371", "private wildcard type");
+
+  /* Wildcard imports bring public names into unqualified scope; public struct
+   * fields remain accessible through the public type. */
+  write_rel(root, "ok_wild.lore",
+            "import util::*;\n"
+            "fn main() -> i32 {\n"
+            "  Point p = Point(1, 2);\n"
+            "  return double(p.x) + visible() + p.y;\n"
+            "}\n");
+  join_path(path, sizeof(path), root, "ok_wild.lore");
+  check_file_rc(path, 0, "\"ok\":true", "wildcard public import");
+
+  /* Alias collision diagnostics. */
+  write_rel(root, "alias_collision.lore",
+            "import util as x;\n"
+            "import other as x;\n"
+            "fn main() -> i32 { return 0; }\n");
+  join_path(path, sizeof(path), root, "alias_collision.lore");
+  check_file_rc(path, 1, "E0100", "alias collision");
+  check_file_rc(path, 1, "import alias 'x' collides", "alias collision msg");
+
+  write_rel(root, "alias_local_collision.lore",
+            "import util as main;\n"
+            "fn main() -> i32 { return 0; }\n");
+  join_path(path, sizeof(path), root, "alias_local_collision.lore");
+  check_file_rc(path, 1, "E0100", "alias collides with declaration");
+
+  write_rel(root, "clash_a.lore", "pub fn clash() -> i32 { return 1; }\n");
+  write_rel(root, "clash_b.lore", "pub fn clash() -> i32 { return 2; }\n");
+  write_rel(root, "wild_collision.lore",
+            "import clash_a::*;\n"
+            "import clash_b::*;\n"
+            "fn main() -> i32 { return clash(); }\n");
+  join_path(path, sizeof(path), root, "wild_collision.lore");
+  check_file_rc(path, 1, "E0100", "wildcard collision");
+  check_file_rc(path, 1, "ambiguous between multiple imports",
+                "wildcard collision msg");
+
+  /* Local declarations shadow wildcard imports. */
+  write_rel(root, "wild_shadow.lore",
+            "import util::*;\n"
+            "fn double(x: i32) -> i32 { return x + 1; }\n"
+            "fn main() -> i32 { return double(2); }\n");
+  join_path(path, sizeof(path), root, "wild_shadow.lore");
+  check_file_rc(path, 0, "\"ok\":true", "local shadows wildcard");
+
+  /* self:: imports resolve relative to the importing file directory. */
+  write_rel(root, "self_import.lore",
+            "import self::util;\n"
+            "fn main() -> i32 { return util::double(4); }\n");
+  join_path(path, sizeof(path), root, "self_import.lore");
+  check_file_rc(path, 0, "\"ok\":true", "self:: import");
+
+  write_rel(root, "self_missing.lore",
+            "import self::nope;\n"
+            "fn main() -> i32 { return 0; }\n");
+  join_path(path, sizeof(path), root, "self_missing.lore");
+  check_file_rc(path, 1, "E0341", "missing self:: import");
+
+  write_rel(root, "self_cycle.lore",
+            "import self;\n"
+            "fn main() -> i32 { return 0; }\n");
+  join_path(path, sizeof(path), root, "self_cycle.lore");
+  check_file_rc(path, 1, "E0340", "self import cycle");
+
+  /* super:: imports resolve relative to the parent directory. */
+  write_rel(root, "shared.lore", "pub fn shared_value() -> i32 { return 7; }\n");
+  write_rel(root, "lib/child.lore",
+            "import super::shared;\n"
+            "pub fn call() -> i32 { return shared::shared_value(); }\n");
+  write_rel(root, "super_main.lore",
+            "import lib::child;\n"
+            "fn main() -> i32 { return child::call(); }\n");
+  join_path(path, sizeof(path), root, "super_main.lore");
+  check_file_rc(path, 0, "\"ok\":true", "super:: import");
+
+  write_rel(root, "lib/child_missing.lore",
+            "import super::nope;\n"
+            "pub fn call() -> i32 { return 0; }\n");
+  join_path(path, sizeof(path), root, "lib/child_missing.lore");
+  check_file_rc(path, 1, "E0341", "missing super:: import");
+
+  /* Re-exports: pub import namespace, pub import wildcard, and pub use. */
+  write_rel(root, "mid_ns.lore", "pub import util;\n");
+  write_rel(root, "main_reexp_ns.lore",
+            "import mid_ns;\n"
+            "fn main() -> i32 { return mid_ns::util::double(2); }\n");
+  join_path(path, sizeof(path), root, "main_reexp_ns.lore");
+  check_file_rc(path, 0, "\"ok\":true", "pub import namespace re-export");
+
+  write_rel(root, "mid_wild.lore", "pub use util::*;\n");
+  write_rel(root, "main_reexp_wild.lore",
+            "import mid_wild;\n"
+            "fn main() -> i32 {\n"
+            "  mid_wild::Point p = mid_wild::Point(1, 2);\n"
+            "  return mid_wild::double(p.x) + mid_wild::visible();\n"
+            "}\n");
+  join_path(path, sizeof(path), root, "main_reexp_wild.lore");
+  check_file_rc(path, 0, "\"ok\":true", "pub use wildcard re-export");
+
+  write_rel(root, "mid_alias.lore", "pub import util as ut;\n");
+  write_rel(root, "main_reexp_alias.lore",
+            "import mid_alias;\n"
+            "fn main() -> i32 { return mid_alias::ut::double(2); }\n");
+  join_path(path, sizeof(path), root, "main_reexp_alias.lore");
+  check_file_rc(path, 0, "\"ok\":true", "pub import alias re-export");
+
+  /* A private import in a module is not visible to its importers. */
+  write_rel(root, "mid_priv.lore", "import util;\n");
+  write_rel(root, "main_priv_import.lore",
+            "import mid_priv;\n"
+            "fn main() -> i32 { return mid_priv::util::double(2); }\n");
+  join_path(path, sizeof(path), root, "main_priv_import.lore");
+  check_file_rc(path, 1, "E0371", "private import alias");
+
+  /* Public interfaces must not expose private types (functions, fields). */
+  write_rel(root, "leaky.lore",
+            "struct Secret { v: i32 }\n"
+            "pub fn leak() -> Secret { return Secret(1); }\n");
+  write_rel(root, "main_leaky.lore",
+            "import leaky;\n"
+            "fn main() -> i32 { return 0; }\n");
+  join_path(path, sizeof(path), root, "main_leaky.lore");
+  check_file_rc(path, 1, "E0371", "public fn leaks private type");
+
+  write_rel(root, "leaky_field.lore",
+            "struct Hidden { v: i32 }\n"
+            "pub struct Exposed { h: Hidden }\n");
+  write_rel(root, "main_leaky_field.lore",
+            "import leaky_field;\n"
+            "fn main() -> i32 { return 0; }\n");
+  join_path(path, sizeof(path), root, "main_leaky_field.lore");
+  check_file_rc(path, 1, "E0371", "public field leaks private type");
+
+  /* Single-file check also rejects public interfaces exposing private types. */
+  write_rel(root, "leak_single.lore",
+            "struct Hidden { z: i32 }\n"
+            "pub fn leak() -> Hidden { return Hidden(1); }\n");
+  join_path(path, sizeof(path), root, "leak_single.lore");
+  check_file_rc(path, 1, "E0371", "single-file public interface leak");
+
+  /* Re-export collision diagnostics. */
+  write_rel(root, "bad_reexp.lore",
+            "pub import util;\n"
+            "pub import other as util;\n");
+  write_rel(root, "main_bad_reexp.lore",
+            "import bad_reexp;\n"
+            "fn main() -> i32 { return 0; }\n");
+  join_path(path, sizeof(path), root, "main_bad_reexp.lore");
+  check_file_rc(path, 1, "E0100", "re-export namespace collision");
+}
+
 int main(void) {
   make_tmpdir();
   test_single_file();
@@ -910,6 +1140,7 @@ int main(void) {
   test_ownership_package_and_fix();
   test_ownership_merge_and_order();
   test_dependency_package();
+  test_module_privacy_and_imports();
   printf("test_driver: %d checks, %d failures (tmp %s)\n", g_checks, g_failures,
          g_tmp);
   return g_failures == 0 ? 0 : 1;

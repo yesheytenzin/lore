@@ -63,7 +63,7 @@ design-review process in `../plan/03-language.md`).
 | `ffi.md` | `extern "C"`, `@repr(c)`, pointers/slices/`str`/callbacks, ownership helpers, `unchecked`, headers, safety (§11.1–§11.6) |
 | `runtime.md` | verified IR, verifier invariants, optimizer passes, runtime ABI, layout, debug info, caching/store keys, trap frames, profiles/parity (§12.1–§12.8) |
 | `contracts.md` | contracts, refinement types, obligations/stable IDs, solver, waivers, proof cache, `lang verify` (§13.1–§13.8) |
-| `modules.md` | modules, imports/resolution roots, prelude, `pub` visibility, cycle/missing errors `E0340`/`E0341`/`E0371` (planned), limits (§14.1–§14.7) |
+| `modules.md` | modules, imports/resolution roots, aliases/wildcards/re-exports, prelude, `pub` visibility, cycle/missing/privacy errors `E0340`/`E0341`/`E0371`, limits (§14.1–§14.7) |
 | `packages.md` | `lang.toml` manifest, lockfile, semver, path/git/registry deps, vendor/offline, content-addressed keys, no build scripts (§15.1–§15.8) |
 | `tooling.md` | CLI commands/flags, JSON schemas, formatter, linter/fixer, docs, LSP, bench/pkg/audit/version, determinism (§17.1–§17.9) |
 | `stdlib.md` | module layout (`prelude`, `core`, `io`, `fs`, `os`, `time`, `math`, `text`, `collections`, `json`, `compress`, `regex`, `csv`, `hash`, `sync`, `tasks`, `testing`, `verify`, optional `net`/`sql`/`ui`) and API sketches (§18.1–§18.12) |
@@ -83,10 +83,9 @@ design-review process in `../plan/03-language.md`).
 - A conforming implementation MUST be checked by `scripts/spec-check.py`
   (grammar/spec/feature/diagnostic/budget lockstep) and MUST pass the
   conformance/differential gates described in `08-errors.md` and `plan/`.
-- Reserved codes/features in this skeleton (notably `E0340`, `E0341`,
-  `E0371`, `E0303`, `E0304`, `E0343`, and most `E03xx`/`E04xx`/`R`/`W`
-  ranges) MUST NOT be emitted until they are registered in `diagnostics.md`
-  with conformance tests. This spec uses "reserved/planned" wording to keep
+- Reserved codes/features in this skeleton (notably `E0343`, `E04xx`, and
+  most `E03xx`/`R`/`W` ranges) MUST NOT be emitted until they are registered
+  in `diagnostics.md` with conformance tests. This spec uses "reserved/planned" wording to keep
   the skeleton honest; each future feature change fills in its sections.
 
 ## §00.6 Compatibility and stability
