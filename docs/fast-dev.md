@@ -7,8 +7,8 @@ freestanding Linux ELF64 executable using **pre-encoded template stubs**
 patched with immediates and relative offsets. No external assembler, linker,
 libc, CRT or C code generation is involved.
 
-The implementation is intentionally standalone (new files only); it exposes
-an in-process C API and is not yet wired to a `lang` CLI flag.
+The implementation exposes an in-process C API and is selectable from the CLI
+with `lang build --backend=fast` (it is covered by `make gate`).
 
 ## API (`src/backend/fast_dev.h`)
 

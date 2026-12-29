@@ -1,5 +1,10 @@
 # Freestanding ELF64 x86-64 Backend (Spike C)
 
+> **Historical foundation:** this document describes the early `elf_x64` spike
+> retained for focused tests. The production x86-64 backend is
+> `src/backend/direct_x64.c` (docs/build.md), with the linker in
+> `src/build/link_pipeline.c` / `src/backend/elf_exec.c` (docs/link-pipeline.md).
+
 `src/backend/elf_x64.{h,c}` emits tiny, deterministic Linux x86-64
 executables in-process — no external assembler, linker, libc or CRT. It is
 the seed of the `size` profile's freestanding direct ELF writer described

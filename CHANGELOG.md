@@ -132,7 +132,7 @@ scaffold version and date.
   `librt_x64.S` runtime (no duplicate `lang_rt_*` definitions); pipeline
   resolves runtime source robustly and assembles it to a fixed-name object for
   deterministic outputs.
-- Runtime ABI v2: generation-tagged refcounted handle tables with deferred
+- Runtime ABI v2/v3: generation-tagged refcounted handle tables with deferred
   free, safe concurrent mutex/channel/task/thread join/destroy, and guarded
   thread stacks (`PROT_NONE` guard page); added race/guard stress tests.
 - Build/CLI hardening: source-overwrite protection, atomic emit `-o` path

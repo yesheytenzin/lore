@@ -178,32 +178,19 @@ checks:
   writable-data hello (2nd R+W PT_LOAD), `1..10` loop/stack/arithmetic
   program exiting 55, BSS store/load program exiting 42.
 
-## What remains for a full ARM64 backend / QEMU parity
+## Current status
 
-The foundation provides encoding, assembly rendering, object relocations
-and tiny static executables, but is not yet wired to Lore IR or a full
-calling convention:
+This document originally described the standalone AArch64 encoding/object/
+executable foundation. The production ARM64 backend now lives in
+`src/backend/arm64_direct.{h,c}` (selectable with `lang build --backend=arm64`)
+and builds on this foundation: it lowers verified Lang IR, uses the AAPCS64
+call/stack conventions, supports integers/floats/aggregates/strings/traps,
+emits `.debug_line`, `.note.GNU-stack`, objects and freestanding executables,
+and is covered by the direct-vs-ARM64 QEMU parity suite. See
+`docs/arm64-direct.md` and `docs/build.md` for the current feature set and
+limitations.
 
-1. IR lowering, instruction selection, liveness/regalloc and stack frame
-   layout, including spill slots and callee-saved register save/restore.
-2. Full AAPCS64 ABI: calls/returns across functions, indirect calls, stack
-   arguments, 16-byte stack alignment at calls, preserved x19–x29, frame
-   pointer chains, varargs, struct returns.
-3. 32-bit `W` forms (`add w`, `ldr w`, `mov w`, `sxtw`/`uxtw`), sign/zero
-   extend, `ldrsb/ldrsh/ldrsw`, byte/halfword loads/stores, register-offset
-   and literal addressing, pre/post-indexed single load/store, `madd`/
-   `msub`/`mneg`, `clz`, `rev`, `rbit`, bitfield aliases (`ubfx`/`sbfx`),
-   conditional select variants beyond `cset`.
-4. Floating point/SIMD (`fadd`, `fsub`, `fmul`, `fdiv`, conversions,
-   comparisons), atomics/exclusives (`ldxr`/`stxr`, `ldadd`, `dmb`), and
-   diagnostics/trap helpers (`brk`/`udf`/trap exit).
-5. Object writer extensions: data relocations (`.rela.data`), multiple
-   code/data sections, local labels in `.symtab`/DWARF, `.note.GNU-stack`,
-   function/object sections for GC/ICF, PIC/PIE (`R_AARCH64_ADR_GOT_PAGE`,
-   `LD64_GOT_LO12_NC`), PLT/linker integration, `.eh_frame` optional.
-6. Executable writer extensions: general multi-function startup (`_start`
-   stack setup, argc/argv/envp, auxv), W^X split for read-only data, traps/
-   frame diagnostics, syscall/runtime `librt`, and `--min-size` integration.
-7. Full backend parity suite: run the same Lore programs through the
-   x86-64 direct backend, ARM64 direct backend under QEMU, and reference
-   engine, checking stdout/exit/traps and determinism.
+Remaining ARM64 limitations are tracked in `docs/arm64-direct.md`: software
+`f64` scalar lowering rather than hardware FP/SIMD, no ARM64 `librt`
+(atomics/threads/channels), no `.debug_info`/`.eh_frame`, and no dynamic
+linking/PIE.

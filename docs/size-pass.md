@@ -157,7 +157,12 @@ python3 tests/backend/test_size_pass.py
 
 ## Scope / next steps
 
-This pass is the foundation only. It does not yet do `-Oz`-class instruction
-selection, cold-path outlining, enum/struct layout packing, ELF header/
-section-table emission, linker-script segment placement, or CLI wiring for
-`lang build --min-size`; those consume this result in subsequent tasks.
+`src/backend/size_pass.{h,c}` is the section-level GC/ICF/compact-layout
+foundation and remains standalone. The CLI `--min-size` path uses the IR-level
+pass in `src/ir/min_size.{h,c}` (CFG dead blocks, dead/pure expressions,
+unused locals/types, globals/strings, duplicate folding), and `lang link
+--gc-sections` performs link-time section GC independently of this API.
+
+The section pass itself does not do `-Oz`-class instruction selection, cold
+path outlining, enum/struct layout packing, linker-script segment placement,
+or emit ELF sections.
