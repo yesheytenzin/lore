@@ -117,6 +117,8 @@ build/lang pkg tree tests/pkg/fixtures/basic/root --json
 build/lang pkg lock tests/pkg/fixtures/basic/root
 build/lang lsp --stdio
 build/lang test tests/conformance
+build/lang test --list tests/conformance/hello.lore
+build/lang test --changed --engine=native tests/conformance/hello.lore
 build/lang qe-demo --json
 ```
 
@@ -157,7 +159,7 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] in-language stdlib (`stdlib/`: prelude, core, math, text, collections, io, testing) imported as namespaced modules (`import std::math; math::gcd_i32(...)`) and tested on VM + native build
 - [x] module linking in VM + build: recursive `std::*` and relative imports, cycle/missing diagnostics, reachable-function lowering
 - [x] 35 reserved keywords; primitive type names (`i32`, `str`, ...) are prelude type identifiers; `as` casts and `unchecked "reason" { ... }` blocks run on VM + native build
-- [x] `lang doc` (doc-comment check + Markdown), `lang audit` (unchecked/extern/raw-ptr/waiver scan), `lang test` (in-language tests on VM/native direct engine), `lang bench` (scale gate)
+- [x] `lang doc` (doc-comment check + Markdown), `lang audit` (unchecked/extern/raw-ptr/waiver scan), `lang test` (in-language tests on VM/native direct engine with `--engine`, reachability-based `--list`/`--changed` receipts and `--all`), `lang bench` (scale gate)
 - [x] compile-scale gate (`benchmarks/scale/scale_gate.py`): cold/warm/leaf-edit check receipts, quick/standard/full modes
 - [x] `make gate` running all of the above (16 steps)
 - [x] release tooling (`scripts/release.sh`): deterministic source/binary tarballs, SPDX + CycloneDX SBOMs, provenance, `SHA256SUMS`, optional minisign/GPG signing, offline self-test; `SECURITY.md` + `docs/releases.md`

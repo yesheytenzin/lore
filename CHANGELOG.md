@@ -68,6 +68,16 @@ scaffold version and date.
   security policy; grammar/builtin/prelude budget validation in `spec-check`;
   VM-vs-native differential harness; deterministic frontend fuzz harness;
   nightly CI workflow; master checklist status file.
+- `lang test` reachability selection and skip-unchanged caching: loader now
+  exposes the resolved module import graph; each test gets a deterministic
+  source/import receipt (test declaration slice + non-test source of declaring
+  and transitively imported modules, keyed by engine) stored under
+  `--cache-dir`/`$LANG_TEST_CACHE` (default `.lang-cache/test`). New `--list`
+  (text/JSON digest + changed flag), `--changed`/`--all`, `--engine=vm|native`
+  (alias for `--vm`/`--native`), and `--cache-dir` flags; editing one test only
+  invalidates that receipt while helper/import edits invalidate dependents.
+  Existing VM/native/`--json`/`--filter`/`@skip` behavior and conformance
+  directory delegation are preserved.
 
 ### Changed
 

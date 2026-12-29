@@ -46,7 +46,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [x] 32. `defer` in IR + direct/LLVM backends (LIFO cleanup on all scope exits; VM/ARM64/fast parity; errdefer error path landed under #31)
 - [x] 33. Compound assignment `+= -= *= /= %=`
 - [~] 34. `goto`, labeled loops, labeled `break`/`continue` in IR/direct/LLVM (labeled loops/break/continue done in VM + all native backends; `goto` remains deferred per §05.11)
-- [x] 35. Execute in-language `test "..." { }` declarations (`lang test` runs VM by default or native direct backend with `--native`, `--json`, `--filter`, `@skip`/`@ignore`, bool/trap reporting)
+- [x] 35. Execute in-language `test "..." { }` declarations (`lang test` runs VM by default or native direct backend with `--native`/`--engine=vm|native`, `--json`, `--filter`, `--list`, `--changed`/`--all`, `@skip`/`@ignore`, bool/trap reporting)
 - [ ] 36. Tuples, function values/closures, variadics
 - [ ] 37. Macros/derive system
 - [ ] 38. Operator overloading (if accepted)
@@ -72,7 +72,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 55. Sharded interning; arena lifecycle/free-on-emit
 - [ ] 56. Precompiled stdlib/runtime headers
 - [ ] 57. Multi-module parallel emit; incremental build of one module + link
-- [ ] 58. Test-selection reachability graph; `lang test` skip-unchanged
+- [x] 58. Test-selection reachability graph; `lang test` skip-unchanged (per-program module/import reachability closure hashed into per-test source/import receipts under `--cache-dir`/`$LANG_TEST_CACHE`; `--list`, `--changed`, `--all`, engine separation; 100M-scale timing remains tracked by #64)
 - [ ] 59. Store scale: 100M size/RSS, crash/torn-write, cache budgets, concurrent readers
 - [ ] 60. Optimizer: inlining, SSA/loop opts, copy/scalar replacement
 - [ ] 61. Proof-backed bounds/overflow check elision
@@ -123,7 +123,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 94. fix: migration/deprecation codemods, compatibility corpus
 - [x] 95. doc: full reference tree generation, doc-tests (`lang doc --out DIR`, `--test`)
 - [x] 96. audit: policy config, waiver enforcement, improve raw-pointer heuristics
-- [~] 97. test: execute in-language tests, reachability selection, `--native`/engine flags (execution + VM/native flags + filtering/JSON implemented; reachability/unchanged-test selection remains)
+- [x] 97. test: execute in-language tests, reachability selection, `--native`/engine flags (execution + `--vm`/`--native`/`--engine=vm|native` + filtering/JSON + directory delegation + module reachability selection with `--list`, `--changed`/`--all`, and skip-unchanged receipts under a cache dir)
 - [x] 98. LSP: incremental sync, warnings/lints, cross-file/workspace index
 - [ ] 99. LSP: references, rename, code actions, signature help, semantic tokens
 - [ ] 100. LSP: context-aware completion, resolve, cancellation, tracing/config

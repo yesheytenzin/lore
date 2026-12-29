@@ -68,6 +68,21 @@ failures report type, section, offset and symbol.
 `lang build` produces freestanding native x86-64 ELF executables with raw
 Linux syscalls (no libc/CRT).
 
+`lang test [--json] [--engine=vm|native] [--list] [--changed|--all]
+[--cache-dir DIR] [--filter SUBSTR] <file.lore>...` runs in-language
+`test "..."` declarations on the VM (default) or the direct native engine
+(`--native`/`--engine=native`; `--vm`/`--engine=vm` select VM). Test/import
+reachability is computed from the loader's resolved module graph: each test
+receipt hashes its declaration slice plus the non-test source of its
+declaring module and transitively imported modules, keyed by engine so VM and
+native receipts stay separate. Receipts live under `--cache-dir` (or
+`$LANG_TEST_CACHE`, default `.lang-cache/test`). `--list` prints selected
+tests (`--json` adds digest/changed fields) without executing;
+`--changed` executes only missing or invalidated tests and reports cached
+tests separately; `--all` forces execution and is mutually exclusive with
+`--changed`. Plain `.lore` execution remains the default and directories
+still delegate to `scripts/run_conformance.py`.
+
 The public API lives in `src/build/build.h`:
 
 ```c

@@ -21,6 +21,9 @@ struct LangProgram {
   ModuleRec *root;
   char *root_path;
   int root_has_imports;
+  size_t *edge_from;
+  size_t *edge_to;
+  size_t n_edges;
 };
 
 typedef struct ImportLink {
@@ -2199,6 +2202,42 @@ static int link_program(Loader *L, ModuleRec *root, LangProgram **out) {
     prog->owned[i] = L->recs[i]->mod;
     L->recs[i]->mod = NULL;
   }
+  size_t n_edges = 0;
+  for (size_t i = 0; i < L->n_recs; i++) {
+    n_edges += L->recs[i]->n_links;
+  }
+  if (n_edges > 0) {
+    prog->edge_from = (size_t *)calloc(n_edges, sizeof(size_t));
+    prog->edge_to = (size_t *)calloc(n_edges, sizeof(size_t));
+    if (prog->edge_from == NULL || prog->edge_to == NULL) {
+      loader_error(L, "E0001", root->path, (LangSpan){0}, "out of memory");
+      lang_program_free(prog);
+      return -1;
+    }
+    size_t e = 0;
+    for (size_t i = 0; i < L->n_recs; i++) {
+      ModuleRec *rec = L->recs[i];
+      for (size_t l = 0; l < rec->n_links; l++) {
+        ModuleRec *target = rec->links[l].target;
+        if (target == NULL) {
+          continue;
+        }
+        size_t to = L->n_recs;
+        for (size_t k = 0; k < L->n_recs; k++) {
+          if (L->recs[k] == target) {
+            to = k;
+            break;
+          }
+        }
+        if (to < L->n_recs) {
+          prog->edge_from[e] = i;
+          prog->edge_to[e] = to;
+          e++;
+        }
+      }
+    }
+    prog->n_edges = e;
+  }
   *out = prog;
   return 0;
 }
@@ -2311,10 +2350,39 @@ size_t lang_program_import_count(const LangProgram *prog) {
   return n;
 }
 
+const char *lang_program_module_path(const LangProgram *prog, size_t index) {
+  if (prog == NULL || prog->owned == NULL || index >= prog->n_owned ||
+      prog->owned[index] == NULL) {
+    return NULL;
+  }
+  return prog->owned[index]->path;
+}
+
+size_t lang_program_import_edge_count(const LangProgram *prog) {
+  return prog != NULL ? prog->n_edges : 0;
+}
+
+int lang_program_import_edge(const LangProgram *prog, size_t index,
+                             size_t *from_index, size_t *to_index) {
+  if (prog == NULL || index >= prog->n_edges || prog->edge_from == NULL ||
+      prog->edge_to == NULL) {
+    return -1;
+  }
+  if (from_index != NULL) {
+    *from_index = prog->edge_from[index];
+  }
+  if (to_index != NULL) {
+    *to_index = prog->edge_to[index];
+  }
+  return 0;
+}
+
 void lang_program_free(LangProgram *prog) {
   if (prog == NULL) {
     return;
   }
+  free(prog->edge_from);
+  free(prog->edge_to);
   if (prog->module != NULL) {
     lang_module_free(prog->module);
   }

@@ -687,6 +687,132 @@ def test_in_language_test_cli() -> None:
                   f"test {mode} trap output mismatch: {res.stdout!r}")
 
 
+def test_test_selection_and_engine_cli() -> None:
+    with tempfile.TemporaryDirectory(prefix="lang-cli-test-select-") as td:
+        tmp = Path(td)
+        lib = write(tmp / "lib.lore", "pub fn value() -> i32 { return 7; }\n")
+        src = write(tmp / "tests.lore", """\
+import lib;
+test "uses lib" {
+    assert(lib::value() > 0);
+}
+test "second" {
+    assert(2 + 2 == 4);
+}
+""")
+        cache = tmp / "cache"
+
+        # Listing selected tests does not execute them.
+        listed = run([LANG, "test", "--list", "--cache-dir", cache, src], tmp)
+        check(listed.returncode == 0,
+              f"test --list failed: {listed.stdout}{listed.stderr}")
+        lines = [ln for ln in listed.stdout.splitlines() if ln]
+        check(len(lines) == 2 and any("uses lib" in ln for ln in lines) and
+              any("second" in ln for ln in lines),
+              f"test --list output mismatch: {listed.stdout!r}")
+        jlist = run([LANG, "test", "--list", "--json", "--cache-dir", cache,
+                     src], tmp)
+        check(jlist.returncode == 0,
+              f"test --list --json failed: {jlist.stdout}{jlist.stderr}")
+        doc = json.loads(jlist.stdout)
+        check(doc.get("list") is True and len(doc.get("tests", [])) == 2,
+              f"test --list --json shape mismatch: {doc}")
+        check(all(len(t.get("digest", "")) == 64 and t.get("changed") is True
+                  for t in doc.get("tests", [])),
+              f"test --list --json digests mismatch: {doc}")
+
+        # Engine flag aliases and validation.
+        for flag in ("--engine=vm", "--engine=native"):
+            res = run([LANG, "test", flag, src], tmp)
+            check(res.returncode == 0 and
+                  "2 passed, 0 failed, 0 skipped" in res.stdout,
+                  f"test {flag} failed: {res.stdout}{res.stderr}")
+        bad_engine = run([LANG, "test", "--engine=bogus", src], tmp)
+        check(bad_engine.returncode == 2,
+              f"invalid --engine expected rc 2, got {bad_engine.returncode}")
+
+        # First --changed run executes and records receipts; repeat is cached.
+        first = run([LANG, "test", "--changed", "--json", "--cache-dir", cache,
+                     src], tmp)
+        check(first.returncode == 0,
+              f"test --changed first run failed: {first.stdout}{first.stderr}")
+        fdoc = json.loads(first.stdout)
+        check(fdoc.get("passed") == 2 and fdoc.get("cached") == 0,
+              f"test --changed first counts mismatch: {fdoc}")
+        second = run([LANG, "test", "--changed", "--json", "--cache-dir", cache,
+                      src], tmp)
+        check(second.returncode == 0,
+              f"test --changed repeat failed: {second.stdout}{second.stderr}")
+        sdoc = json.loads(second.stdout)
+        check(sdoc.get("passed") == 0 and sdoc.get("failed") == 0 and
+              sdoc.get("cached") == 2 and sdoc.get("results") == [],
+              f"test --changed repeat did not use cache: {sdoc}")
+        text_cached = run([LANG, "test", "--changed", "--cache-dir", cache,
+                           src], tmp)
+        check(text_cached.returncode == 0 and
+              "2 cached" in text_cached.stdout and
+              "0 passed" in text_cached.stdout,
+              f"test --changed cached text mismatch: "
+              f"{text_cached.stdout!r}")
+
+        # Editing one test only invalidates that test's receipt.
+        write(src, """\
+import lib;
+test "uses lib" {
+    assert(lib::value() > 0);
+    assert(1 + 1 == 2);
+}
+test "second" {
+    assert(2 + 2 == 4);
+}
+""")
+        one_edit = run([LANG, "test", "--changed", "--json", "--cache-dir",
+                        cache, src], tmp)
+        check(one_edit.returncode == 0,
+              f"test --changed after edit failed: "
+              f"{one_edit.stdout}{one_edit.stderr}")
+        edoc = json.loads(one_edit.stdout)
+        names = [r["name"] for r in edoc.get("results", [])]
+        check(edoc.get("passed") == 1 and edoc.get("cached") == 1 and
+              names == ["uses lib"],
+              f"single-test edit selection mismatch: {edoc}")
+
+        # Editing an imported module invalidates dependent test receipts.
+        write(lib, "pub fn value() -> i32 { return 8; }\n")
+        imp_edit = run([LANG, "test", "--changed", "--json", "--cache-dir",
+                        cache, src], tmp)
+        check(imp_edit.returncode == 0,
+              f"test --changed after import edit failed: "
+              f"{imp_edit.stdout}{imp_edit.stderr}")
+        idoc = json.loads(imp_edit.stdout)
+        check(idoc.get("passed") == 2 and idoc.get("cached") == 0,
+              f"import edit did not invalidate tests: {idoc}")
+
+        # Engine is part of the receipt key.
+        native_changed = run([LANG, "test", "--changed", "--engine=native",
+                              "--json", "--cache-dir", cache, src], tmp)
+        check(native_changed.returncode == 0,
+              f"native changed run failed: "
+              f"{native_changed.stdout}{native_changed.stderr}")
+        ndoc = json.loads(native_changed.stdout)
+        check(ndoc.get("mode") == "native" and ndoc.get("passed") == 2 and
+              ndoc.get("cached") == 0,
+              f"engine key separation mismatch: {ndoc}")
+
+        # --all forces execution even when receipts exist; --all/--changed
+        # are mutually exclusive.
+        all_run = run([LANG, "test", "--all", "--json", "--cache-dir", cache,
+                       src], tmp)
+        check(all_run.returncode == 0,
+              f"test --all failed: {all_run.stdout}{all_run.stderr}")
+        adoc = json.loads(all_run.stdout)
+        check(adoc.get("passed") == 2 and adoc.get("cached") == 0,
+              f"test --all did not execute: {adoc}")
+        conflict = run([LANG, "test", "--changed", "--all", src], tmp)
+        check(conflict.returncode == 2,
+              f"--changed --all expected rc 2, got {conflict.returncode}")
+
+
 def main() -> int:
     if not LANG.exists():
         fail(f"{LANG} not built; run `make -s all` first")
@@ -701,6 +827,7 @@ def main() -> int:
         test_contract_runtime_cli,
         test_module_import_cli,
         test_in_language_test_cli,
+        test_test_selection_and_engine_cli,
     ]
     for test in tests:
         test()

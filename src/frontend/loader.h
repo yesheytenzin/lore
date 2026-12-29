@@ -33,6 +33,16 @@ size_t lang_program_module_count(const LangProgram *prog);
 /* Number of import declarations across all loaded modules. */
 size_t lang_program_import_count(const LangProgram *prog);
 
+/* Canonical source path of loaded module `index` (0 is the root module).
+ * Returns NULL when `index` is out of range. Valid until lang_program_free. */
+const char *lang_program_module_path(const LangProgram *prog, size_t index);
+
+/* Resolved import graph between loaded modules as index pairs into
+ * lang_program_module_path(). Deterministic load order. */
+size_t lang_program_import_edge_count(const LangProgram *prog);
+int lang_program_import_edge(const LangProgram *prog, size_t index,
+                             size_t *from_index, size_t *to_index);
+
 void lang_program_free(LangProgram *prog);
 
 #endif /* LANG_FRONTEND_LOADER_H */

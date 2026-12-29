@@ -17,6 +17,7 @@
 #include "lsp/lsp.h"
 #include "pkg/pkg.h"
 #include "query/qe.h"
+#include "store/sha256.h"
 #include "tools/audit.h"
 #include "tools/doc.h"
 #include "tools/fix.h"
@@ -135,9 +136,12 @@ static void print_help(FILE *out) {
           "        [--allow-unproved-unchecked] <path>\n"
           "                                   scan unchecked/extern/raw-ptr sites\n"
           "  bench [options]                  compile-scale gate (delegates)\n"
-          "  test [--json] [--native|--vm] [--filter SUBSTR] <file.lore>...\n"
+          "  test [--json] [--vm|--native|--engine=vm|native] [--filter SUBSTR]\n"
+          "       [--list] [--changed|--all] [--cache-dir DIR] <file.lore>...\n"
           "                                   run in-language tests (VM or direct\n"
-          "                                   native executable)\n"
+          "                                   native executable); --list prints\n"
+          "                                   selected tests, --changed skips tests\n"
+          "                                   whose source/import receipt is unchanged\n"
           "  test [--json] [dirs...]          conformance runner (delegates)\n"
           "  qe-demo [--json]                 query-engine smoke demo\n"
           "  help                             show this help\n",
@@ -1211,11 +1215,13 @@ static int cmd_lsp(int argc, char **argv) {
 typedef struct {
   char *file;
   char *name;
-  const char *status; /* "pass", "fail", "trap", or "skip" */
+  const char *status; /* "pass", "fail", "trap", "skip", or "list" */
   int exit_code;
   char message[256];
   char trap_code[8];
   char *stdout_text;
+  char digest[65];
+  int changed;
 } TestCliResult;
 
 typedef struct {
@@ -1223,6 +1229,24 @@ typedef struct {
   size_t n;
   size_t cap;
 } TestCliResults;
+
+typedef struct {
+  int native;
+  int json;
+  const char *filter;
+  int list;
+  int changed;
+  int all;
+  const char *cache_dir;
+} TestCliOptions;
+
+typedef struct {
+  char *path;
+  char *src;
+  size_t len;
+  int ok;
+  uint8_t shared[32];
+} TestModuleSource;
 
 static char *test_strdup(const char *s) {
   if (s == NULL) {
@@ -1314,6 +1338,32 @@ static void test_json_string(FILE *out, const char *s) {
   fputc('"', out);
 }
 
+static void test_hash_u64(Sha256 *ctx, uint64_t value) {
+  uint8_t bytes[8];
+  for (int i = 7; i >= 0; i--) {
+    bytes[i] = (uint8_t)(value & 0xffu);
+    value >>= 8;
+  }
+  sha256_update(ctx, bytes, sizeof(bytes));
+}
+
+static void test_hash_str(Sha256 *ctx, const char *s) {
+  size_t n = s != NULL ? strlen(s) : 0;
+  test_hash_u64(ctx, (uint64_t)n);
+  if (n > 0) {
+    sha256_update(ctx, s, n);
+  }
+}
+
+static void test_hex_encode(const uint8_t digest[32], char out[65]) {
+  static const char kHex[] = "0123456789abcdef";
+  for (size_t i = 0; i < 32; i++) {
+    out[i * 2] = kHex[(digest[i] >> 4) & 0x0fu];
+    out[i * 2 + 1] = kHex[digest[i] & 0x0fu];
+  }
+  out[64] = '\0';
+}
+
 static int read_test_source(const char *path, char **out_buf,
                             size_t *out_len) {
   *out_buf = NULL;
@@ -1370,8 +1420,307 @@ static int read_test_source(const char *path, char **out_buf,
   return 0;
 }
 
-static int run_test_file_direct(const char *path, int native, int json,
-                                const char *filter, TestCliResults *results) {
+/* Hash a module's non-test source bytes so edits to one test declaration do
+ * not invalidate sibling test receipts, while helper/import edits do. */
+static void test_module_shared_digest(TestModuleSource *m,
+                                      const LangModule *mod) {
+  typedef struct {
+    uint32_t off;
+    uint32_t len;
+  } SpanRec;
+  SpanRec *spans = NULL;
+  size_t n_spans = 0;
+  size_t cap_spans = 0;
+  if (mod != NULL) {
+    for (size_t i = 0; i < mod->n_items; i++) {
+      const LangItem *it = mod->items[i];
+      if (it == NULL || it->kind != LANG_ITEM_TEST ||
+          it->as.test_decl.body == NULL || it->src_path == NULL ||
+          m->path == NULL || strcmp(it->src_path, m->path) != 0) {
+        continue;
+      }
+      if (n_spans == cap_spans) {
+        size_t nc = cap_spans == 0 ? 8u : cap_spans * 2u;
+        SpanRec *grown =
+            (SpanRec *)realloc(spans, nc * sizeof(SpanRec));
+        if (grown == NULL) {
+          break;
+        }
+        spans = grown;
+        cap_spans = nc;
+      }
+      spans[n_spans].off = it->span.offset;
+      spans[n_spans].len = it->span.length;
+      n_spans++;
+    }
+  }
+  for (size_t i = 1; i < n_spans; i++) {
+    SpanRec cur = spans[i];
+    size_t j = i;
+    while (j > 0 && spans[j - 1].off > cur.off) {
+      spans[j] = spans[j - 1];
+      j--;
+    }
+    spans[j] = cur;
+  }
+  Sha256 ctx;
+  sha256_init(&ctx);
+  test_hash_str(&ctx, "lang-test-module-v1");
+  test_hash_str(&ctx, m->path != NULL ? m->path : "");
+  test_hash_u64(&ctx, m->ok ? 1u : 0u);
+  size_t pos = 0;
+  if (m->ok) {
+    for (size_t i = 0; i < n_spans; i++) {
+      size_t start = (size_t)spans[i].off;
+      size_t end = start + (size_t)spans[i].len;
+      if (start > m->len) {
+        start = m->len;
+      }
+      if (end > m->len) {
+        end = m->len;
+      }
+      if (start > pos) {
+        sha256_update(&ctx, m->src + pos, start - pos);
+      }
+      if (end > pos) {
+        pos = end;
+      }
+    }
+    if (pos < m->len) {
+      sha256_update(&ctx, m->src + pos, m->len - pos);
+    }
+  }
+  sha256_final(&ctx, m->shared);
+  free(spans);
+}
+
+static size_t test_module_closure(const LangProgram *prog, size_t start,
+                                  size_t nmods, size_t *out) {
+  if (nmods == 0) {
+    return 0;
+  }
+  if (start >= nmods) {
+    start = 0;
+  }
+  int *seen = (int *)calloc(nmods, sizeof(int));
+  size_t *queue = (size_t *)calloc(nmods, sizeof(size_t));
+  if (seen == NULL || queue == NULL) {
+    free(seen);
+    free(queue);
+    out[0] = start;
+    return 1;
+  }
+  size_t head = 0;
+  size_t tail = 0;
+  seen[start] = 1;
+  queue[tail++] = start;
+  size_t edges = lang_program_import_edge_count(prog);
+  while (head < tail) {
+    size_t u = queue[head++];
+    for (size_t e = 0; e < edges; e++) {
+      size_t from = 0;
+      size_t to = 0;
+      if (lang_program_import_edge(prog, e, &from, &to) != 0) {
+        continue;
+      }
+      if (from == u && to < nmods && !seen[to]) {
+        seen[to] = 1;
+        queue[tail++] = to;
+      }
+    }
+  }
+  size_t count = 0;
+  for (size_t i = 0; i < nmods; i++) {
+    if (seen[i]) {
+      out[count++] = i;
+    }
+  }
+  /* Sort by canonical module path for order-independent digests. */
+  for (size_t i = 1; i < count; i++) {
+    size_t cur = out[i];
+    const char *cur_path = lang_program_module_path(prog, cur);
+    size_t j = i;
+    while (j > 0) {
+      const char *prev_path = lang_program_module_path(prog, out[j - 1]);
+      const char *a = prev_path != NULL ? prev_path : "";
+      const char *b = cur_path != NULL ? cur_path : "";
+      if (strcmp(a, b) <= 0) {
+        break;
+      }
+      out[j] = out[j - 1];
+      j--;
+    }
+    out[j] = cur;
+  }
+  free(seen);
+  free(queue);
+  return count;
+}
+
+static void test_compute_digest(const TestCliOptions *opts,
+                                const char *engine, const LangItem *it,
+                                const char *file_path, size_t decl_index,
+                                const TestModuleSource *modules,
+                                const size_t *closure, size_t nclosure,
+                                char out[65]) {
+  Sha256 ctx;
+  sha256_init(&ctx);
+  test_hash_str(&ctx, "lang-test-digest-v1");
+  test_hash_str(&ctx, engine);
+  test_hash_str(&ctx, file_path);
+  test_hash_str(&ctx, it->name != NULL ? it->name : "");
+  test_hash_u64(&ctx, it->attr_skip ? 1u : 0u);
+  sha256_update(&ctx, modules[decl_index].shared, 32);
+  if (modules[decl_index].ok) {
+    size_t off = (size_t)it->span.offset;
+    size_t len = (size_t)it->span.length;
+    if (off > modules[decl_index].len) {
+      off = modules[decl_index].len;
+    }
+    if (len > modules[decl_index].len - off) {
+      len = modules[decl_index].len - off;
+    }
+    test_hash_u64(&ctx, (uint64_t)len);
+    sha256_update(&ctx, modules[decl_index].src + off, len);
+  } else {
+    test_hash_u64(&ctx, 0);
+  }
+  test_hash_u64(&ctx, (uint64_t)nclosure);
+  for (size_t i = 0; i < nclosure; i++) {
+    size_t idx = closure[i];
+    test_hash_str(&ctx, modules[idx].path != NULL ? modules[idx].path : "");
+    sha256_update(&ctx, modules[idx].shared, 32);
+  }
+  uint8_t digest[32];
+  sha256_final(&ctx, digest);
+  test_hex_encode(digest, out);
+  (void)opts;
+}
+
+static void test_receipt_key(const char *engine, const char *file,
+                             const char *name, char out[65]) {
+  Sha256 ctx;
+  sha256_init(&ctx);
+  test_hash_str(&ctx, "lang-test-key-v1");
+  test_hash_str(&ctx, engine);
+  test_hash_str(&ctx, file);
+  test_hash_str(&ctx, name);
+  uint8_t digest[32];
+  sha256_final(&ctx, digest);
+  test_hex_encode(digest, out);
+}
+
+static int test_mkdir_p(const char *path) {
+  if (path == NULL || path[0] == '\0') {
+    return -1;
+  }
+  char tmp[PATH_MAX];
+  size_t len = strlen(path);
+  if (len >= sizeof(tmp)) {
+    return -1;
+  }
+  memcpy(tmp, path, len + 1u);
+  while (len > 1u && tmp[len - 1u] == '/') {
+    tmp[--len] = '\0';
+  }
+  for (char *p = tmp + 1; *p != '\0'; p++) {
+    if (*p == '/') {
+      *p = '\0';
+      if (mkdir(tmp, 0777) != 0 && errno != EEXIST) {
+        return -1;
+      }
+      *p = '/';
+    }
+  }
+  if (mkdir(tmp, 0777) != 0 && errno != EEXIST) {
+    return -1;
+  }
+  return 0;
+}
+
+static int test_cache_lookup(const char *dir, const char *key,
+                             const char *digest) {
+  if (dir == NULL || dir[0] == '\0') {
+    return 0;
+  }
+  char path[PATH_MAX];
+  int n = snprintf(path, sizeof(path), "%s/%s.receipt", dir, key);
+  if (n < 0 || (size_t)n >= sizeof(path)) {
+    return 0;
+  }
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) {
+    return 0;
+  }
+  char buf[256];
+  size_t got = fread(buf, 1, sizeof(buf) - 1u, f);
+  (void)fclose(f);
+  buf[got] = '\0';
+  char got_digest[96];
+  char got_status[32];
+  if (sscanf(buf, "v1 %95s %31s", got_digest, got_status) != 2) {
+    return 0;
+  }
+  return strcmp(got_digest, digest) == 0 && strcmp(got_status, "pass") == 0;
+}
+
+static void test_cache_store(const char *dir, const char *key,
+                             const char *digest) {
+  if (dir == NULL || dir[0] == '\0') {
+    return;
+  }
+  if (test_mkdir_p(dir) != 0) {
+    return;
+  }
+  char path[PATH_MAX];
+  char tmp[PATH_MAX];
+  int n = snprintf(path, sizeof(path), "%s/%s.receipt", dir, key);
+  if (n < 0 || (size_t)n >= sizeof(path)) {
+    return;
+  }
+  n = snprintf(tmp, sizeof(tmp), "%s/%s.tmp.%ld", dir, key, (long)getpid());
+  if (n < 0 || (size_t)n >= sizeof(tmp)) {
+    return;
+  }
+  FILE *f = fopen(tmp, "wb");
+  if (f == NULL) {
+    return;
+  }
+  if (fprintf(f, "v1 %s pass\n", digest) < 0) {
+    (void)fclose(f);
+    (void)remove(tmp);
+    return;
+  }
+  if (fclose(f) != 0) {
+    (void)remove(tmp);
+    return;
+  }
+  (void)rename(tmp, path);
+}
+
+static int test_ensure_checked(const char *path, LangModule *mod,
+                               const char *src, size_t len, int json,
+                               int *checked) {
+  if (*checked) {
+    return 0;
+  }
+  LangDiag diag;
+  lang_diag_init(&diag);
+  if (lang_check_module(mod, &diag) != 0) {
+    if (json) {
+      lang_diag_render_json(stdout, &diag);
+    } else {
+      lang_diag_print(stderr, &diag, src, len, 0);
+    }
+    return 1;
+  }
+  *checked = 1;
+  (void)path;
+  return 0;
+}
+
+static int run_test_file_direct(const char *path, const TestCliOptions *opts,
+                                TestCliResults *results, size_t *cached_out) {
   char *src = NULL;
   size_t len = 0;
   if (read_test_source(path, &src, &len) != 0) {
@@ -1386,7 +1735,7 @@ static int run_test_file_direct(const char *path, int native, int json,
   int pr = lang_program_load_source(path, src, len, &prog, &diag);
   if (pr != 0) {
     if (diag.has_error) {
-      if (json) {
+      if (opts->json) {
         lang_diag_render_json(stdout, &diag);
       } else {
         lang_diag_print(stderr, &diag, src, len, 0);
@@ -1408,17 +1757,7 @@ static int run_test_file_direct(const char *path, int native, int json,
     lang_diag_init(&diag);
     (void)lang_diag_set(&diag, "E0000", path, sp,
                         "out of memory preparing builtins");
-    if (json) {
-      lang_diag_render_json(stdout, &diag);
-    } else {
-      lang_diag_print(stderr, &diag, src, len, 0);
-    }
-    lang_program_free(prog);
-    free(src);
-    return 1;
-  }
-  if (lang_check_module(mod, &diag) != 0) {
-    if (json) {
+    if (opts->json) {
       lang_diag_render_json(stdout, &diag);
     } else {
       lang_diag_print(stderr, &diag, src, len, 0);
@@ -1428,6 +1767,38 @@ static int run_test_file_direct(const char *path, int native, int json,
     return 1;
   }
   int rc = 0;
+  int checked = 0;
+  if (!opts->changed && !opts->list) {
+    if (test_ensure_checked(path, mod, src, len, opts->json, &checked) != 0) {
+      lang_program_free(prog);
+      free(src);
+      return 1;
+    }
+  }
+  size_t nmods = lang_program_module_count(prog);
+  TestModuleSource *modules =
+      (TestModuleSource *)calloc(nmods == 0 ? 1u : nmods,
+                                 sizeof(TestModuleSource));
+  size_t *closure = (size_t *)calloc(nmods == 0 ? 1u : nmods,
+                                     sizeof(size_t));
+  if (modules == NULL || closure == NULL) {
+    fprintf(stderr, "lang: error: out of memory\n");
+    free(modules);
+    free(closure);
+    lang_program_free(prog);
+    free(src);
+    return 2;
+  }
+  for (size_t i = 0; i < nmods; i++) {
+    const char *mpath = lang_program_module_path(prog, i);
+    modules[i].path = test_strdup(mpath != NULL ? mpath : "");
+    if (mpath != NULL &&
+        read_test_source(mpath, &modules[i].src, &modules[i].len) == 0) {
+      modules[i].ok = 1;
+    }
+    test_module_shared_digest(&modules[i], mod);
+  }
+  const char *engine = opts->native ? "native" : "vm";
   for (size_t i = 0; i < mod->n_items; i++) {
     LangItem *it = mod->items[i];
     if (it == NULL || it->kind != LANG_ITEM_TEST ||
@@ -1438,19 +1809,66 @@ static int run_test_file_direct(const char *path, int native, int json,
     if (tname == NULL) {
       tname = it->name != NULL ? it->name : "<test>";
     }
-    if (filter != NULL && strstr(tname, filter) == NULL) {
+    if (opts->filter != NULL && strstr(tname, opts->filter) == NULL) {
       continue;
+    }
+    size_t decl_index = 0;
+    int found_decl = 0;
+    for (size_t m = 0; m < nmods; m++) {
+      if (it->src_path != NULL && modules[m].path != NULL &&
+          strcmp(it->src_path, modules[m].path) == 0) {
+        decl_index = m;
+        found_decl = 1;
+        break;
+      }
+    }
+    if (!found_decl) {
+      decl_index = 0;
+    }
+    size_t nclosure = test_module_closure(prog, decl_index, nmods, closure);
+    char digest[65];
+    char key[65];
+    const char *decl_path =
+        modules[decl_index].path != NULL ? modules[decl_index].path : path;
+    test_compute_digest(opts, engine, it, decl_path, decl_index, modules,
+                        closure, nclosure, digest);
+    test_receipt_key(engine, decl_path, tname, key);
+    int cached = test_cache_lookup(opts->cache_dir, key, digest);
+    if (opts->list) {
+      TestCliResult *r = test_results_add(results, path, tname);
+      if (r == NULL) {
+        rc = 2;
+        break;
+      }
+      r->status = "list";
+      (void)snprintf(r->digest, sizeof(r->digest), "%s", digest);
+      r->changed = cached ? 0 : 1;
+      continue;
+    }
+    if (it->attr_skip) {
+      TestCliResult *r = test_results_add(results, path, tname);
+      if (r == NULL) {
+        rc = 2;
+        break;
+      }
+      r->status = "skip";
+      continue;
+    }
+    if (opts->changed && !opts->all && cached) {
+      (*cached_out)++;
+      continue;
+    }
+    if (test_ensure_checked(path, mod, src, len, opts->json, &checked) != 0) {
+      rc = 1;
+      break;
     }
     TestCliResult *r = test_results_add(results, path, tname);
     if (r == NULL) {
       rc = 2;
       break;
     }
-    if (it->attr_skip) {
-      r->status = "skip";
-      continue;
-    }
-    if (native) {
+    (void)snprintf(r->digest, sizeof(r->digest), "%s", digest);
+    if (opts->native) {
       int exit_code = 1;
       char trap_code[8] = {0};
       int nrc = lang_run_native_test_item(mod, path, src, len, i, 0,
@@ -1499,19 +1917,30 @@ static int run_test_file_direct(const char *path, int native, int json,
       }
       free(out.stdout_text);
     }
+    if (r->status[0] == 'p') {
+      test_cache_store(opts->cache_dir, key, digest);
+    }
   }
+  for (size_t i = 0; i < nmods; i++) {
+    free(modules[i].path);
+    free(modules[i].src);
+  }
+  free(modules);
+  free(closure);
   lang_program_free(prog);
   free(src);
   return rc;
 }
 
-static int run_test_files_direct(char **paths, size_t npaths, int native,
-                                 int json, const char *filter) {
+static int run_test_files_direct(char **paths, size_t npaths,
+                                 const TestCliOptions *opts) {
   TestCliResults results;
   memset(&results, 0, sizeof(results));
+  size_t cached = 0;
   int rc = 0;
   for (size_t i = 0; i < npaths; i++) {
-    int frc = run_test_file_direct(paths[i], native, json, filter, &results);
+    int frc =
+        run_test_file_direct(paths[i], opts, &results, &cached);
     if (frc != 0) {
       rc = frc;
       break;
@@ -1520,6 +1949,39 @@ static int run_test_files_direct(char **paths, size_t npaths, int native,
   if (rc != 0) {
     test_results_free(&results);
     return rc;
+  }
+  const char *engine = opts->native ? "native" : "vm";
+  if (opts->list) {
+    if (opts->json) {
+      printf("{\"schema_version\":1,\"command\":\"test\",\"mode\":\"%s\","
+             "\"list\":true,\"tests\":[",
+             engine);
+      for (size_t i = 0; i < results.n; i++) {
+        const TestCliResult *r = &results.items[i];
+        if (i > 0) {
+          fputc(',', stdout);
+        }
+        fputs("{\"file\":", stdout);
+        test_json_string(stdout, r->file);
+        fputs(",\"name\":", stdout);
+        test_json_string(stdout, r->name);
+        fputs(",\"digest\":", stdout);
+        test_json_string(stdout, r->digest);
+        fprintf(stdout, ",\"changed\":%s}",
+                r->changed ? "true" : "false");
+      }
+      fputs("]}\n", stdout);
+    } else {
+      for (size_t i = 0; i < results.n; i++) {
+        const TestCliResult *r = &results.items[i];
+        printf("%s::%s\n", r->file, r->name);
+      }
+    }
+    test_results_free(&results);
+    if (flush_stdout_main("test output") != 0) {
+      return 2;
+    }
+    return 0;
   }
   size_t passed = 0;
   size_t failed = 0;
@@ -1538,10 +2000,11 @@ static int run_test_files_direct(char **paths, size_t npaths, int native,
       }
     }
   }
-  if (json) {
+  if (opts->json) {
     printf("{\"schema_version\":1,\"command\":\"test\",\"mode\":\"%s\","
-           "\"passed\":%zu,\"failed\":%zu,\"skipped\":%zu,\"results\":[",
-           native ? "native" : "vm", passed, failed, skipped);
+           "\"passed\":%zu,\"failed\":%zu,\"skipped\":%zu,\"cached\":%zu,"
+           "\"results\":[",
+           engine, passed, failed, skipped, cached);
     for (size_t i = 0; i < results.n; i++) {
       const TestCliResult *r = &results.items[i];
       if (i > 0) {
@@ -1577,8 +2040,12 @@ static int run_test_files_direct(char **paths, size_t npaths, int native,
         printf("FAIL %s::%s: %s\n", r->file, r->name, r->message);
       }
     }
-    printf("test: %zu passed, %zu failed, %zu skipped\n", passed, failed,
+    printf("test: %zu passed, %zu failed, %zu skipped", passed, failed,
            skipped);
+    if (cached > 0) {
+      printf(", %zu cached", cached);
+    }
+    printf("\n");
   }
   int out_rc = any_trap ? 101 : (failed > 0 ? 1 : 0);
   test_results_free(&results);
@@ -1589,35 +2056,89 @@ static int run_test_files_direct(char **paths, size_t npaths, int native,
 }
 
 static int cmd_test(int argc, char **argv) {
-  int json = 0;
-  int native = 0;
+  TestCliOptions opts;
+  memset(&opts, 0, sizeof(opts));
   int force_direct = 0;
-  const char *filter = NULL;
   char *paths[64];
   size_t npaths = 0;
   for (int i = 0; i < argc; i++) {
     const char *a = argv[i];
     if (is_flag(a, "--json")) {
-      json = 1;
+      opts.json = 1;
     } else if (is_flag(a, "--native")) {
-      native = 1;
+      opts.native = 1;
       force_direct = 1;
     } else if (is_flag(a, "--vm")) {
-      native = 0;
+      opts.native = 0;
+      force_direct = 1;
+    } else if (strncmp(a, "--engine=", 9) == 0) {
+      const char *value = a + 9;
+      if (strcmp(value, "vm") == 0) {
+        opts.native = 0;
+      } else if (strcmp(value, "native") == 0) {
+        opts.native = 1;
+      } else {
+        fprintf(stderr,
+                "lang: error: invalid --engine value '%s' (expected vm or "
+                "native)\n",
+                value);
+        return 2;
+      }
+      force_direct = 1;
+    } else if (strcmp(a, "--engine") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: --engine requires vm or native\n");
+        return 2;
+      }
+      const char *value = argv[++i];
+      if (strcmp(value, "vm") == 0) {
+        opts.native = 0;
+      } else if (strcmp(value, "native") == 0) {
+        opts.native = 1;
+      } else {
+        fprintf(stderr,
+                "lang: error: invalid --engine value '%s' (expected vm or "
+                "native)\n",
+                value);
+        return 2;
+      }
       force_direct = 1;
     } else if (strcmp(a, "--filter") == 0) {
       if (i + 1 >= argc || argv[i + 1][0] == '\0') {
         fprintf(stderr, "lang: error: --filter requires a value for test\n");
         return 2;
       }
-      filter = argv[++i];
+      opts.filter = argv[++i];
       force_direct = 1;
     } else if (strncmp(a, "--filter=", 9) == 0) {
-      filter = a + 9;
-      if (filter[0] == '\0') {
+      opts.filter = a + 9;
+      if (opts.filter[0] == '\0') {
         fprintf(stderr, "lang: error: --filter requires a non-empty value\n");
         return 2;
       }
+      force_direct = 1;
+    } else if (is_flag(a, "--list")) {
+      opts.list = 1;
+      force_direct = 1;
+    } else if (is_flag(a, "--changed")) {
+      opts.changed = 1;
+      force_direct = 1;
+    } else if (is_flag(a, "--all")) {
+      opts.all = 1;
+      force_direct = 1;
+    } else if (strncmp(a, "--cache-dir=", 12) == 0) {
+      opts.cache_dir = a + 12;
+      if (opts.cache_dir[0] == '\0') {
+        fprintf(stderr, "lang: error: --cache-dir requires a non-empty value\n");
+        return 2;
+      }
+      force_direct = 1;
+    } else if (strcmp(a, "--cache-dir") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: --cache-dir requires a value\n");
+        return 2;
+      }
+      opts.cache_dir = argv[++i];
       force_direct = 1;
     } else if (a[0] == '-') {
       fprintf(stderr, "lang: error: unknown option '%s' for test\n", a);
@@ -1627,6 +2148,18 @@ static int cmd_test(int argc, char **argv) {
     } else {
       fprintf(stderr, "lang: error: too many paths\n");
       return 2;
+    }
+  }
+  if (opts.changed && opts.all) {
+    fprintf(stderr, "lang: error: --changed cannot be combined with --all\n");
+    return 2;
+  }
+  if (opts.cache_dir == NULL) {
+    const char *env_cache = getenv("LANG_TEST_CACHE");
+    if (env_cache != NULL && env_cache[0] != '\0') {
+      opts.cache_dir = env_cache;
+    } else {
+      opts.cache_dir = ".lang-cache/test";
     }
   }
   int has_file = 0;
@@ -1650,7 +2183,7 @@ static int cmd_test(int argc, char **argv) {
       fprintf(stderr, "lang: error: missing .lore file for 'test'\n");
       return 2;
     }
-    return run_test_files_direct(paths, npaths, native, json, filter);
+    return run_test_files_direct(paths, npaths, &opts);
   }
   /* Delegate to the scaffold conformance runner (Python stdlib). */
   char *args[80];
@@ -1659,7 +2192,7 @@ static int cmd_test(int argc, char **argv) {
   args[n++] = (char *)"scripts/run_conformance.py";
   args[n++] = (char *)"--bin";
   args[n++] = (char *)"build/lang";
-  if (json) {
+  if (opts.json) {
     args[n++] = (char *)"--json";
   }
   if (npaths == 0) {
