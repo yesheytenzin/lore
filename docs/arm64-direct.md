@@ -27,11 +27,15 @@ int direct_arm64_emit_object_ex(const LangIrModule *mod, int include_startup,
                                 LangIrIssueList *issues);
 int direct_arm64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                                  size_t *out_len, LangIrIssueList *issues);
+int direct_arm64_analyze_module(const LangIrModule *mod,
+                                LangIrIssueList *issues);
 void direct_arm64_free(uint8_t *buf);
 ```
 
 All emitters return `0` on success and nonzero on failure, appending
-diagnostics to `issues` when non-NULL. Buffers returned by the object and
+diagnostics to `issues` when non-NULL. `direct_arm64_analyze_module()` runs
+the same fail-closed stack-depth/type analyzer used by the emitters over every
+non-extern function without generating code. Buffers returned by the object and
 executable emitters are `malloc`-owned and released with
 `direct_arm64_free()`. Output is byte-identical for identical input: no
 timestamps, host pointers or paths are emitted.
@@ -97,6 +101,24 @@ All verifier-accepted core IR instructions are implemented:
 Branch fixups are emitted through `arm64.h`; conditional traps use a local
 inverted conditional branch plus an unconditional `B` so shared trap targets
 are not limited by the `B.cond` range.
+
+### Malformed-IR validation
+
+The per-function analyzer (`analyze_function`,
+`direct_arm64_analyze_module`) matches the hardened `direct_x64` analyzer:
+malformed IR fails closed with `E0000` diagnostics instead of reaching code
+generation. It validates stack underflow and duplicate-address/zero-depth
+operations (`pop`/`dup`), operand/result/principal type consistency for every
+opcode (including numeric/integer/bool/string restrictions and casts),
+local/global/string/struct-field/enum-variant/payload indices, array element
+counts, call target indices and callee argument types, builtin ids and
+arity/argument types, label indices and undefined/duplicate labels,
+control-flow stack-depth/type consistency at branch targets and joins, and
+frame-spill bounds for calls with more than eight arguments. The emitters and
+`direct_arm64_analyze_module()` share this analyzer; malformed modules never
+produce a partially written buffer. `tests/backend/test_arm64_direct.py`
+exercises every category through both the analyzer API and the public emit
+entry points.
 
 ### Software `f64`
 
@@ -271,14 +293,27 @@ The Python test:
    assembly markers, and clang `--target=aarch64-linux-gnu` assembly of the
    rendered GAS text (when clang is available);
 3. parses ELF headers/sections/relocations and checks `ET_REL` `EM_AARCH64`
-   sections and relocation types, plus `ET_EXEC` W^X program headers and
-   absence of `PT_INTERP`; runs `readelf` checks when available;
-4. executes programs under `qemu-aarch64-static` (skipped gracefully when
+   sections (including `.note.GNU-stack`, `.debug_line`, and absence of
+   `.rela.data`) and relocation types, plus `ET_EXEC` W^X program headers,
+   section metadata, `4 KiB` hello budget, and absence of `PT_INTERP`; runs
+   `readelf --debug-dump=decodedline`/`rawline` checks for both objects and
+   executables (relative normalization, absolute leaf policy, `input.lore`
+   fallback, zero-code row suppression, sequence-end clamping, and virtual
+   vs `.text`-relative addresses);
+4. exercises malformed-IR regression cases through
+   `direct_arm64_analyze_module()` and the public object/executable emit
+   entry points (underflow, type mismatch, bad call/builtin id or arity,
+   undefined/unresolved/duplicate labels, and out-of-range local/global/
+   string/struct indices);
+5. runs CLI regressions against `build/lang --backend=arm64` (object/ELF
+   debug line output and clean malformed-source rejection) when `build/lang`
+   exists;
+6. executes programs under `qemu-aarch64-static` (skipped gracefully when
    absent): hello, fib, loops/recursion, traps (`R0001`/`R0002`/`R0003`),
    assertion failure, prelude/enum/struct/array/string idioms, stdlib drivers
    (`math`, `io`, `text`, `testing`), a comprehensive custom core test and a
    custom software-`f64` test;
-5. when `build/lang` exists, builds the same sources with the direct x86-64
+7. when `build/lang` exists, builds the same sources with the direct x86-64
    backend and requires identical exit code, stdout and stderr for every
    executed case.
 

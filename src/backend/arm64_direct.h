@@ -58,6 +58,15 @@ int direct_arm64_emit_object_ex(const LangIrModule *mod, int include_startup,
 int direct_arm64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                                  size_t *out_len, LangIrIssueList *issues);
 
+/* Run the direct stack-depth/type analyzer over every non-extern function in
+ * `mod` without emitting code.  Returns 0 when all functions are well formed;
+ * malformed IR returns nonzero and appends E0000 diagnostics to `issues`.
+ * This matches direct_x64_analyze_module(): stack underflow, operand type
+ * mismatches, invalid indices/targets, duplicate/undefined labels, bad
+ * builtin calls and invalid call targets are rejected fail-closed. */
+int direct_arm64_analyze_module(const LangIrModule *mod,
+                                LangIrIssueList *issues);
+
 /* Release a buffer returned by direct_arm64_emit_object/executable. */
 void direct_arm64_free(uint8_t *buf);
 

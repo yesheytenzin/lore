@@ -955,8 +955,8 @@ typedef struct TState {
 } TState;
 
 typedef struct FnAnalysis {
-  size_t *depth;
-  uint32_t *top;
+  size_t *depth;  /* SIZE_MAX when unreachable */
+  uint32_t *top;  /* type of top before instruction, or NO_INDEX */
   size_t max_depth;
   size_t max_spill;
 } FnAnalysis;
@@ -972,7 +972,8 @@ static void tstate_free(TState *s) {
 static int tstate_push(TState *s, uint32_t type) {
   if (s->depth == s->cap) {
     size_t nc = s->cap == 0 ? 8u : s->cap * 2u;
-    uint32_t *grown = (uint32_t *)realloc(s->types, nc * sizeof(uint32_t));
+    uint32_t *grown =
+        (uint32_t *)realloc(s->types, nc * sizeof(uint32_t));
     if (grown == NULL) {
       return -1;
     }
@@ -981,14 +982,6 @@ static int tstate_push(TState *s, uint32_t type) {
   }
   s->types[s->depth++] = type;
   return 0;
-}
-
-static void tstate_pop(TState *s, size_t n) {
-  if (n >= s->depth) {
-    s->depth = 0;
-  } else {
-    s->depth -= n;
-  }
 }
 
 static int tstate_copy(TState *dst, const TState *src) {
@@ -1027,6 +1020,85 @@ static void analysis_free(FnAnalysis *a) {
   memset(a, 0, sizeof(*a));
 }
 
+static void analysis_issue(LangIrIssueList *issues, const LangIrFunction *fn,
+                           size_t pos, const char *fmt, ...) {
+  char msg[256];
+  va_list ap;
+  va_start(ap, fmt);
+  (void)vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  (void)lang_ir_issue_add(issues, "E0000", fn->name != NULL ? fn->name : "?",
+                          pos, "%s", msg);
+}
+
+static void analysis_type_name(const LangIrModule *mod, uint32_t type,
+                               char *buf, size_t cap) {
+  if (mod != NULL && type < mod->n_types) {
+    lang_ir_type_format(mod, type, buf, cap);
+  } else {
+    (void)snprintf(buf, cap, "type#%u", (unsigned)type);
+  }
+}
+
+static int analysis_pop_expect(const LangIrModule *mod,
+                               const LangIrFunction *fn, TState *st,
+                               uint32_t want, size_t pos,
+                               LangIrIssueList *issues, const char *what) {
+  if (st->depth == 0) {
+    analysis_issue(issues, fn, pos, "%s operand stack underflow", what);
+    return 1;
+  }
+  uint32_t got = st->types[st->depth - 1u];
+  if (got != want) {
+    char eb[64];
+    char gb[64];
+    analysis_type_name(mod, want, eb, sizeof(eb));
+    analysis_type_name(mod, got, gb, sizeof(gb));
+    analysis_issue(issues, fn, pos, "%s operand type mismatch: expected %s, found %s",
+                   what, eb, gb);
+    return 1;
+  }
+  st->depth--;
+  return 0;
+}
+
+static int analysis_pop_any(const LangIrFunction *fn, TState *st, size_t pos,
+                            LangIrIssueList *issues, const char *what,
+                            uint32_t *out_type) {
+  if (st->depth == 0) {
+    analysis_issue(issues, fn, pos, "%s operand stack underflow", what);
+    return 1;
+  }
+  st->depth--;
+  if (out_type != NULL) {
+    *out_type = st->types[st->depth];
+  }
+  return 0;
+}
+
+static int analysis_merge(TState *states, size_t target, const TState *cur,
+                          size_t **queue, size_t *qlen, size_t *qcap) {
+  TState *dst = &states[target];
+  if (!dst->seen) {
+    if (tstate_copy(dst, cur) != 0) {
+      return -1;
+    }
+    if (analyze_queue_push(queue, qlen, qcap, target) != 0) {
+      return -1;
+    }
+    return 0;
+  }
+  if (dst->depth != cur->depth) {
+    return 1;
+  }
+  for (size_t i = 0; i < cur->depth; i++) {
+    if (dst->types[i] != cur->types[i]) {
+      return 1;
+    }
+  }
+  return 2; /* consistent join, no enqueue */
+}
+
 static int analyze_function(const LangIrModule *mod,
                             const LangIrFunction *fn, FnAnalysis *out,
                             LangIrIssueList *issues) {
@@ -1037,8 +1109,8 @@ static int analyze_function(const LangIrModule *mod,
   out->top = (uint32_t *)malloc(nmax * sizeof(uint32_t));
   if (out->depth == NULL || out->top == NULL) {
     analysis_free(out);
-    (void)lang_ir_issue_add(issues, "E0000", fn->name, SIZE_MAX,
-                            "out of memory in direct arm64 analysis");
+    analysis_issue(issues, fn, SIZE_MAX,
+                   "out of memory in direct arm64 analysis");
     return 1;
   }
   for (size_t i = 0; i < nmax; i++) {
@@ -1050,8 +1122,8 @@ static int analyze_function(const LangIrModule *mod,
     label_pos = (uint32_t *)malloc(fn->n_labels * sizeof(uint32_t));
     if (label_pos == NULL) {
       analysis_free(out);
-      (void)lang_ir_issue_add(issues, "E0000", fn->name, SIZE_MAX,
-                              "out of memory in direct arm64 analysis");
+      analysis_issue(issues, fn, SIZE_MAX,
+                     "out of memory in direct arm64 analysis");
       return 1;
     }
     for (uint32_t l = 0; l < fn->n_labels; l++) {
@@ -1059,6 +1131,13 @@ static int analyze_function(const LangIrModule *mod,
     }
     for (size_t i = 0; i < n; i++) {
       if (fn->instrs[i].op == LIR_LABEL && fn->instrs[i].a < fn->n_labels) {
+        if (label_pos[fn->instrs[i].a] != LANG_IR_NO_INDEX) {
+          analysis_issue(issues, fn, i, "duplicate definition of label L%u",
+                         (unsigned)fn->instrs[i].a);
+          free(label_pos);
+          analysis_free(out);
+          return 1;
+        }
         label_pos[fn->instrs[i].a] = (uint32_t)i;
       }
     }
@@ -1067,46 +1146,44 @@ static int analyze_function(const LangIrModule *mod,
   if (states == NULL) {
     free(label_pos);
     analysis_free(out);
-    (void)lang_ir_issue_add(issues, "E0000", fn->name, SIZE_MAX,
-                            "out of memory in direct arm64 analysis");
+    analysis_issue(issues, fn, SIZE_MAX,
+                   "out of memory in direct arm64 analysis");
     return 1;
   }
   size_t *queue = NULL;
   size_t qlen = 0;
   size_t qcap = 0;
+  size_t qhead = 0;
   int rc = 0;
   if (n > 0) {
     states[0].seen = 1;
     if (analyze_queue_push(&queue, &qlen, &qcap, 0) != 0) {
       rc = 1;
+      analysis_issue(issues, fn, SIZE_MAX,
+                     "out of memory in direct arm64 analysis");
     }
   }
-  while (qlen > 0 && rc == 0) {
-    size_t pos = queue[0];
-    if (qlen > 1u) {
-      memmove(&queue[0], &queue[1], (qlen - 1u) * sizeof(size_t));
-    }
-    qlen--;
-    TState base = states[pos];
-    states[pos].types = NULL;
-    states[pos].depth = 0;
-    states[pos].cap = 0;
-    states[pos].seen = 1;
-    out->depth[pos] = base.depth;
-    out->top[pos] = base.depth > 0 ? base.types[base.depth - 1u]
-                                   : LANG_IR_NO_INDEX;
-    if (base.depth > out->max_depth) {
-      out->max_depth = base.depth;
-    }
+  while (rc == 0 && qhead < qlen) {
+    size_t pos = queue[qhead++];
     TState cur;
-    if (tstate_copy(&cur, &base) != 0) {
+    memset(&cur, 0, sizeof(cur));
+    if (tstate_copy(&cur, &states[pos]) != 0) {
+      analysis_issue(issues, fn, pos,
+                     "out of memory in direct arm64 analysis");
       rc = 1;
       break;
     }
+    out->depth[pos] = cur.depth;
+    out->top[pos] =
+        cur.depth > 0 ? cur.types[cur.depth - 1u] : LANG_IR_NO_INDEX;
+    if (cur.depth > out->max_depth) {
+      out->max_depth = cur.depth;
+    }
     const LangIrInstr *in = &fn->instrs[pos];
     int fallthrough = 1;
-    int jump_label = -1;
     int conditional = 0;
+    size_t jump_target = SIZE_MAX;
+    int type_ok = 1;
     switch (in->op) {
       case LIR_NOP:
       case LIR_LABEL:
@@ -1117,107 +1194,544 @@ static int analyze_function(const LangIrModule *mod,
       case LIR_PUSH_U64:
       case LIR_PUSH_BOOL:
       case LIR_PUSH_F64:
-      case LIR_PUSH_STR:
-      case LIR_LOAD_LOCAL:
-      case LIR_LOAD_GLOBAL:
-        if (tstate_push(&cur, in->type) != 0) {
+      case LIR_PUSH_STR: {
+        uint32_t want = LIR_T_VOID;
+        if (in->op == LIR_PUSH_I32) {
+          want = LIR_T_I32;
+        } else if (in->op == LIR_PUSH_I64) {
+          want = LIR_T_I64;
+        } else if (in->op == LIR_PUSH_U32) {
+          want = LIR_T_U32;
+        } else if (in->op == LIR_PUSH_U64) {
+          want = LIR_T_U64;
+        } else if (in->op == LIR_PUSH_BOOL) {
+          want = LIR_T_BOOL;
+        } else if (in->op == LIR_PUSH_F64) {
+          want = LIR_T_F64;
+        } else {
+          want = LIR_T_STR;
+        }
+        if (in->type != want) {
+          char eb[64];
+          char gb[64];
+          analysis_type_name(mod, want, eb, sizeof(eb));
+          analysis_type_name(mod, in->type, gb, sizeof(gb));
+          analysis_issue(issues, fn, pos,
+                         "push type mismatch: expected %s, found %s", eb, gb);
           rc = 1;
+          type_ok = 0;
+        } else if (in->op == LIR_PUSH_STR &&
+                   in->a >= mod->n_strings) {
+          analysis_issue(issues, fn, pos, "string index %u out of range",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      }
+      case LIR_LOAD_LOCAL:
+        if (in->a >= fn->n_locals) {
+          analysis_issue(issues, fn, pos, "local index %u out of range",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+        } else if (in->type != fn->locals[in->a].type) {
+          analysis_issue(issues, fn, pos, "local load type mismatch");
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       case LIR_STORE_LOCAL:
+        if (in->a >= fn->n_locals) {
+          analysis_issue(issues, fn, pos, "local index %u out of range",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+        } else if (in->type != fn->locals[in->a].type) {
+          analysis_issue(issues, fn, pos, "local store type mismatch");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos,
+                                       issues, "store.local") != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_LOAD_GLOBAL:
+        if (in->a >= mod->n_globals) {
+          analysis_issue(issues, fn, pos, "global index %u out of range",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+        } else if (in->type != mod->globals[in->a].type) {
+          analysis_issue(issues, fn, pos, "global load type mismatch");
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
       case LIR_STORE_GLOBAL:
-        tstate_pop(&cur, 1u);
-        break;
-      case LIR_ARRAY_NEW:
-        tstate_pop(&cur, (size_t)in->a);
-        if (tstate_push(&cur, in->type) != 0) {
+        if (in->a >= mod->n_globals) {
+          analysis_issue(issues, fn, pos, "global index %u out of range",
+                         (unsigned)in->a);
           rc = 1;
+          type_ok = 0;
+        } else if (in->type != mod->globals[in->a].type) {
+          analysis_issue(issues, fn, pos, "global store type mismatch");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos,
+                                       issues, "store.global") != 0) {
+          rc = 1;
+          type_ok = 0;
         }
         break;
+      case LIR_ARRAY_NEW: {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ARRAY) {
+          analysis_issue(issues, fn, pos, "array.new requires an array type");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        const LangIrType *t = &mod->types[in->type];
+        if ((int64_t)in->a != t->len) {
+          analysis_issue(issues, fn, pos, "array.new element count mismatch");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        for (uint32_t k = 0; k < in->a; k++) {
+          if (analysis_pop_expect(mod, fn, &cur, t->elem, pos, issues,
+                                  "array.new") != 0) {
+            rc = 1;
+            type_ok = 0;
+            break;
+          }
+        }
+        if (type_ok && tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      }
       case LIR_ARRAY_GET: {
-        uint32_t elem = mod->types[in->type].elem;
-        tstate_pop(&cur, 2u);
-        if (tstate_push(&cur, elem) != 0) {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ARRAY) {
+          analysis_issue(issues, fn, pos, "array.get requires an array type");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        uint32_t idx_t = LANG_IR_NO_INDEX;
+        if (analysis_pop_any(fn, &cur, pos, issues, "array.get", &idx_t) != 0 ||
+            !lang_ir_type_is_integer(mod, idx_t)) {
+          if (rc == 0) {
+            analysis_issue(issues, fn, pos, "array index must be an integer");
+          }
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "array.get") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, mod->types[in->type].elem) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       }
-      case LIR_ARRAY_SET:
-        tstate_pop(&cur, 3u);
-        if (tstate_push(&cur, in->type) != 0) {
+      case LIR_ARRAY_SET: {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ARRAY) {
+          analysis_issue(issues, fn, pos, "array.set requires an array type");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        const LangIrType *t = &mod->types[in->type];
+        if (analysis_pop_expect(mod, fn, &cur, t->elem, pos, issues,
+                                "array.set") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        uint32_t idx_t = LANG_IR_NO_INDEX;
+        if (analysis_pop_any(fn, &cur, pos, issues, "array.set", &idx_t) != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (!lang_ir_type_is_integer(mod, idx_t)) {
+          analysis_issue(issues, fn, pos, "array index must be an integer");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "array.set") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
-      case LIR_STRUCT_NEW:
-        tstate_pop(&cur, (size_t)in->a);
-        if (tstate_push(&cur, in->type) != 0) {
+      }
+      case LIR_STRUCT_NEW: {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_STRUCT ||
+            mod->types[in->type].fields == NULL) {
+          analysis_issue(issues, fn, pos, "struct.new requires a struct type");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        const LangIrType *t = &mod->types[in->type];
+        if (in->a != t->n_fields) {
+          analysis_issue(issues, fn, pos, "struct.new field count mismatch");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        for (uint32_t k = t->n_fields; k > 0; k--) {
+          if (analysis_pop_expect(mod, fn, &cur, t->fields[k - 1u].type, pos,
+                                  issues, "struct.new") != 0) {
+            rc = 1;
+            type_ok = 0;
+            break;
+          }
+        }
+        if (type_ok && tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
+      }
       case LIR_STRUCT_GET: {
-        uint32_t ft = mod->types[in->type].fields[in->a].type;
-        tstate_pop(&cur, 1u);
-        if (tstate_push(&cur, ft) != 0) {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_STRUCT ||
+            in->a >= mod->types[in->type].n_fields) {
+          analysis_issue(issues, fn, pos, "invalid struct.get");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        const LangIrType *t = &mod->types[in->type];
+        if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "struct.get") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, t->fields[in->a].type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       }
-      case LIR_STRUCT_SET:
-        tstate_pop(&cur, 2u);
-        if (tstate_push(&cur, in->type) != 0) {
+      case LIR_STRUCT_SET: {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_STRUCT ||
+            in->a >= mod->types[in->type].n_fields) {
+          analysis_issue(issues, fn, pos, "invalid struct.set");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        const LangIrType *t = &mod->types[in->type];
+        if (analysis_pop_expect(mod, fn, &cur, t->fields[in->a].type, pos,
+                                issues, "struct.set") != 0 ||
+            analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "struct.set") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
-      case LIR_ENUM_NEW:
-        tstate_pop(&cur, (size_t)in->b);
-        if (tstate_push(&cur, in->type) != 0) {
+      }
+      case LIR_ENUM_NEW: {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ENUM ||
+            mod->types[in->type].variants == NULL ||
+            in->a >= mod->types[in->type].n_variants) {
+          analysis_issue(issues, fn, pos, "invalid enum.new");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        const LangIrType *t = &mod->types[in->type];
+        const LangIrVariant *v = &t->variants[in->a];
+        if (in->b != v->n_payload ||
+            (v->n_payload > 0u && v->payload_types == NULL)) {
+          analysis_issue(issues, fn, pos, "enum.new payload mismatch");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        for (uint32_t k = v->n_payload; k > 0; k--) {
+          if (analysis_pop_expect(mod, fn, &cur, v->payload_types[k - 1u],
+                                  pos, issues, "enum.new") != 0) {
+            rc = 1;
+            type_ok = 0;
+            break;
+          }
+        }
+        if (type_ok && tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
+      }
       case LIR_ENUM_TAG:
-        tstate_pop(&cur, 1u);
-        if (tstate_push(&cur, LIR_T_I32) != 0) {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ENUM) {
+          analysis_issue(issues, fn, pos, "enum.tag requires an enum type");
           rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "enum.tag") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_I32) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       case LIR_ENUM_PAYLOAD: {
-        uint32_t pt =
-            mod->types[in->type].variants[in->a].payload_types[in->b];
-        tstate_pop(&cur, 1u);
-        if (tstate_push(&cur, pt) != 0) {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ENUM ||
+            mod->types[in->type].variants == NULL ||
+            in->a >= mod->types[in->type].n_variants ||
+            in->b >= mod->types[in->type].variants[in->a].n_payload) {
+          analysis_issue(issues, fn, pos, "invalid enum.payload");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        uint32_t pt = mod->types[in->type]
+                          .variants[in->a]
+                          .payload_types[in->b];
+        if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "enum.payload") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, pt) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       }
       case LIR_STR_LEN:
-      case LIR_STR_GET:
-        tstate_pop(&cur, in->op == LIR_STR_GET ? 2u : 1u);
-        if (tstate_push(&cur, LIR_T_U32) != 0) {
+        if (analysis_pop_expect(mod, fn, &cur, LIR_T_STR, pos, issues,
+                                "str.len") != 0) {
           rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_U32) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
-      case LIR_CAST:
-      case LIR_NEG:
-      case LIR_NOT:
-      case LIR_BITNOT:
-        tstate_pop(&cur, 1u);
-        if (tstate_push(&cur, in->type) != 0) {
+      case LIR_STR_GET: {
+        uint32_t idx_t = LANG_IR_NO_INDEX;
+        if (analysis_pop_any(fn, &cur, pos, issues, "str.get", &idx_t) != 0) {
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (!lang_ir_type_is_integer(mod, idx_t)) {
+          analysis_issue(issues, fn, pos, "string index must be an integer");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (analysis_pop_expect(mod, fn, &cur, LIR_T_STR, pos, issues,
+                                "str.get") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, LIR_T_U32) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      }
+      case LIR_CAST: {
+        uint32_t src_t = LANG_IR_NO_INDEX;
+        if (in->type >= mod->n_types ||
+            !(lang_ir_type_is_numeric(mod, in->type) ||
+              in->type == LIR_T_BOOL)) {
+          analysis_issue(issues, fn, pos, "cast target must be numeric or bool");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (analysis_pop_any(fn, &cur, pos, issues, "cast", &src_t) != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (!(lang_ir_type_is_numeric(mod, src_t) || src_t == LIR_T_BOOL)) {
+          analysis_issue(issues, fn, pos,
+                         "cast operand must be numeric or bool");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      }
+      case LIR_NEG:
+        if (in->type >= mod->n_types ||
+            !lang_ir_type_is_numeric(mod, in->type)) {
+          analysis_issue(issues, fn, pos, "neg requires a numeric type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "neg") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_NOT:
+        if (in->type != LIR_T_BOOL) {
+          analysis_issue(issues, fn, pos, "not requires bool type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, LIR_T_BOOL, pos, issues,
+                                       "not") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_BOOL) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_BITNOT:
+        if (in->type >= mod->n_types ||
+            !lang_ir_type_is_integer(mod, in->type)) {
+          analysis_issue(issues, fn, pos, "bitnot requires an integer type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "bitnot") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       case LIR_ADD:
       case LIR_SUB:
       case LIR_MUL:
       case LIR_DIV:
+        if (in->type >= mod->n_types ||
+            !(lang_ir_type_is_numeric(mod, in->type) ||
+              (in->op == LIR_ADD && in->type == LIR_T_STR))) {
+          analysis_issue(issues, fn, pos,
+                         "arithmetic requires a numeric type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "arithmetic") != 0 ||
+                   analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "arithmetic") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
       case LIR_MOD:
       case LIR_BITAND:
       case LIR_BITOR:
       case LIR_BITXOR:
       case LIR_SHL:
       case LIR_SHR:
-        tstate_pop(&cur, 2u);
-        if (tstate_push(&cur, in->type) != 0) {
+        if (in->type >= mod->n_types ||
+            !lang_ir_type_is_integer(mod, in->type)) {
+          analysis_issue(issues, fn, pos,
+                         "operator requires an integer type");
           rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "integer operator") != 0 ||
+                   analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "integer operator") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       case LIR_EQ:
@@ -1225,101 +1739,201 @@ static int analyze_function(const LangIrModule *mod,
       case LIR_LT:
       case LIR_LE:
       case LIR_GT:
-      case LIR_GE:
-        tstate_pop(&cur, 2u);
-        if (tstate_push(&cur, LIR_T_BOOL) != 0) {
+      case LIR_GE: {
+        int is_eq = in->op == LIR_EQ || in->op == LIR_NE;
+        int ok_type = in->type < mod->n_types &&
+                      (lang_ir_type_is_numeric(mod, in->type) ||
+                       in->type == LIR_T_STR ||
+                       (is_eq && in->type == LIR_T_BOOL));
+        if (!ok_type) {
+          analysis_issue(issues, fn, pos, "invalid comparison type");
           rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "comparison") != 0 ||
+                   analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "comparison") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_BOOL) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
+      }
       case LIR_DUP: {
-        uint32_t top = 0;
-        if (cur.depth > 0) {
-          top = cur.types[cur.depth - 1u];
-        }
-        if (tstate_push(&cur, top) != 0) {
+        if (cur.depth == 0) {
+          analysis_issue(issues, fn, pos, "dup operand stack underflow");
           rc = 1;
+          type_ok = 0;
+          break;
+        }
+        uint32_t top = cur.types[cur.depth - 1u];
+        if (tstate_push(&cur, top) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       }
       case LIR_POP:
-        tstate_pop(&cur, 1u);
+        if (cur.depth == 0) {
+          analysis_issue(issues, fn, pos, "pop operand stack underflow");
+          rc = 1;
+          type_ok = 0;
+        } else {
+          cur.depth--;
+        }
         break;
       case LIR_JMP:
-        fallthrough = 0;
-        jump_label = (int)in->a;
-        break;
       case LIR_JZ:
       case LIR_JNZ:
-        tstate_pop(&cur, 1u);
-        conditional = 1;
-        jump_label = (int)in->a;
+        if (in->op != LIR_JMP &&
+            analysis_pop_expect(mod, fn, &cur, LIR_T_BOOL, pos, issues,
+                                "branch") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (in->a >= fn->n_labels || label_pos == NULL ||
+            label_pos[in->a] == LANG_IR_NO_INDEX) {
+          analysis_issue(issues, fn, pos, "jump target label %u is undefined",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        jump_target = label_pos[in->a];
+        if (in->op == LIR_JMP) {
+          fallthrough = 0;
+        } else {
+          conditional = 1;
+        }
         break;
       case LIR_CALL: {
+        if (in->a >= mod->n_funcs) {
+          analysis_issue(issues, fn, pos, "call target %u out of range",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
         const LangIrFunction *callee = &mod->funcs[in->a];
-        tstate_pop(&cur, callee->n_params);
-        if (callee->ret_type != LIR_T_VOID) {
-          if (tstate_push(&cur, callee->ret_type) != 0) {
+        for (size_t k = callee->n_params; k > 0; k--) {
+          if (analysis_pop_expect(mod, fn, &cur,
+                                  callee->param_types[k - 1u], pos, issues,
+                                  "call") != 0) {
             rc = 1;
+            type_ok = 0;
+            break;
           }
+        }
+        if (!type_ok) {
+          break;
+        }
+        if (callee->ret_type != LIR_T_VOID &&
+            tstate_push(&cur, callee->ret_type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       }
       case LIR_CALL_BUILTIN: {
-        tstate_pop(&cur, (size_t)in->b);
-        uint32_t rt = lang_ir_builtin_ret_type(in->a);
-        if (rt != LIR_T_VOID) {
-          if (tstate_push(&cur, rt) != 0) {
+        if (in->a >= (uint32_t)LIR_B_COUNT ||
+            lang_ir_builtin_arity(in->a) != (int)in->b) {
+          analysis_issue(issues, fn, pos, "invalid builtin call");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        for (uint32_t k = in->b; k > 0; k--) {
+          if (analysis_pop_expect(mod, fn, &cur,
+                                  lang_ir_builtin_arg_type(in->a, k - 1u), pos,
+                                  issues, "builtin") != 0) {
             rc = 1;
+            type_ok = 0;
+            break;
           }
+        }
+        if (!type_ok) {
+          break;
+        }
+        uint32_t rt = lang_ir_builtin_ret_type(in->a);
+        if (rt != LIR_T_VOID && tstate_push(&cur, rt) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
         }
         break;
       }
       case LIR_RET:
         fallthrough = 0;
         if (in->type != LIR_T_VOID) {
-          tstate_pop(&cur, 1u);
+          if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                  "ret") != 0) {
+            rc = 1;
+            type_ok = 0;
+          }
         }
         break;
       default:
+        analysis_issue(issues, fn, pos, "unsupported opcode %d in direct arm64 analysis",
+                       (int)in->op);
         rc = 1;
+        type_ok = 0;
         break;
     }
     if (rc == 0 && cur.depth > out->max_depth) {
       out->max_depth = cur.depth;
     }
-    if (rc == 0 && conditional && jump_label >= 0 && label_pos != NULL &&
-        (uint32_t)jump_label < fn->n_labels &&
-        label_pos[jump_label] != LANG_IR_NO_INDEX) {
-      size_t target = label_pos[jump_label];
-      if (!states[target].seen) {
-        if (tstate_copy(&states[target], &cur) != 0 ||
-            analyze_queue_push(&queue, &qlen, &qcap, target) != 0) {
+    if (rc == 0 && type_ok) {
+      if (conditional && jump_target != SIZE_MAX) {
+        int mr = analysis_merge(states, jump_target, &cur, &queue, &qlen,
+                                &qcap);
+        if (mr < 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+        } else if (mr == 1) {
+          analysis_issue(issues, fn, pos,
+                         "inconsistent operand stack at branch target");
           rc = 1;
         }
       }
-    }
-    if (rc == 0 && fallthrough && pos + 1u < n) {
-      size_t target = pos + 1u;
-      if (!states[target].seen) {
-        if (tstate_copy(&states[target], &cur) != 0 ||
-            analyze_queue_push(&queue, &qlen, &qcap, target) != 0) {
+      if (rc == 0 && fallthrough && pos + 1u < n) {
+        int mr = analysis_merge(states, pos + 1u, &cur, &queue, &qlen,
+                                &qcap);
+        if (mr < 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+        } else if (mr == 1) {
+          analysis_issue(issues, fn, pos,
+                         "inconsistent operand stack at control-flow join");
           rc = 1;
         }
       }
-    }
-    if (rc == 0 && !conditional && jump_label >= 0 && label_pos != NULL &&
-        (uint32_t)jump_label < fn->n_labels &&
-        label_pos[jump_label] != LANG_IR_NO_INDEX) {
-      size_t target = label_pos[jump_label];
-      if (!states[target].seen) {
-        if (tstate_copy(&states[target], &cur) != 0 ||
-            analyze_queue_push(&queue, &qlen, &qcap, target) != 0) {
+      if (rc == 0 && !conditional && jump_target != SIZE_MAX) {
+        int mr = analysis_merge(states, jump_target, &cur, &queue, &qlen,
+                                &qcap);
+        if (mr < 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+        } else if (mr == 1) {
+          analysis_issue(issues, fn, pos,
+                         "inconsistent operand stack at jump target");
           rc = 1;
         }
       }
     }
     tstate_free(&cur);
-    free(base.types);
   }
   for (size_t i = 0; i < nmax; i++) {
     tstate_free(&states[i]);
@@ -1329,15 +1943,20 @@ static int analyze_function(const LangIrModule *mod,
   free(queue);
   if (rc != 0) {
     analysis_free(out);
-    (void)lang_ir_issue_add(issues, "E0000", fn->name, SIZE_MAX,
-                            "unsupported instruction in direct arm64 "
-                            "analysis");
+    if (issues != NULL && issues->count == 0u) {
+      analysis_issue(issues, fn, SIZE_MAX,
+                     "malformed function in direct arm64 analysis");
+    }
     return 1;
   }
-  /* AAPCS64 integer-register convention used here: x0..x7 carry arguments;
-   * every extra argument spills to the outgoing stack area. */
+  /* Compute maximum outgoing stack arguments for user calls.  AAPCS64
+   * integer/pointer convention used here: x0..x7 carry all argument kinds
+   * (f64 as raw bits), every extra argument spills to the stack. */
   for (size_t i = 0; i < n; i++) {
     if (out->depth[i] == SIZE_MAX || fn->instrs[i].op != LIR_CALL) {
+      continue;
+    }
+    if (fn->instrs[i].a >= mod->n_funcs) {
       continue;
     }
     const LangIrFunction *callee = &mod->funcs[fn->instrs[i].a];
@@ -1349,7 +1968,6 @@ static int analyze_function(const LangIrModule *mod,
   return 0;
 }
 
-/* ---------------------------------------------------------------------- */
 /* Naming / per-function emission helpers                                 */
 /* ---------------------------------------------------------------------- */
 
@@ -4340,6 +4958,26 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
 /* ---------------------------------------------------------------------- */
 /* Public API                                                             */
 /* ---------------------------------------------------------------------- */
+
+int direct_arm64_analyze_module(const LangIrModule *mod,
+                                LangIrIssueList *issues) {
+  if (mod == NULL) {
+    return 1;
+  }
+  for (size_t i = 0; i < mod->n_funcs; i++) {
+    const LangIrFunction *fn = &mod->funcs[i];
+    if (fn->is_extern) {
+      continue;
+    }
+    FnAnalysis an;
+    int rc = analyze_function(mod, fn, &an, issues);
+    analysis_free(&an);
+    if (rc != 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
 
 int direct_arm64_emit_asm(const LangIrModule *mod, FILE *out,
                           LangIrIssueList *issues) {

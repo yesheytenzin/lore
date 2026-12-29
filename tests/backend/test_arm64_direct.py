@@ -19,6 +19,7 @@ Standard library only; skipped tool-dependent checks are reported gracefully.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -147,9 +148,9 @@ def parse_sections(data: bytes, hdr):
          sh_link, sh_info, sh_align, sh_entsize) = vals
         sections.append({
             "index": i, "name_off": sh_name, "type": sh_type,
-            "flags": sh_flags, "offset": sh_offset, "size": sh_size,
-            "link": sh_link, "info": sh_info, "align": sh_align,
-            "entsize": sh_entsize,
+            "flags": sh_flags, "addr": sh_addr, "offset": sh_offset,
+            "size": sh_size, "link": sh_link, "info": sh_info,
+            "align": sh_align, "entsize": sh_entsize,
         })
     shstr = sections[hdr["shstrndx"]]
     blob = data[shstr["offset"]:shstr["offset"] + shstr["size"]]
@@ -331,7 +332,6 @@ def check_debug_lines(tmp: Path, harness: Path):
             fail(f"absolute host path leaked into .debug_line:\n{dec}")
         # Parse line rows with file/line/address columns.
         rows = []
-        import re
         for row in dec.splitlines():
             m = re.match(r"^\s*\S+\s+(\d+|-)\s+(0x[0-9a-fA-F]+)\b", row)
             if m:
@@ -365,6 +365,181 @@ def check_debug_lines(tmp: Path, harness: Path):
     # Fallback file name when no source path is attached is exercised by
     # direct_arm64_emit_object tests in the C harness ("input.lore").
     print("DWARF .debug_line checks: OK")
+
+
+def parse_decoded_rows(path: Path):
+    dec = readelf_decoded(path)
+    rows = []
+    for row in dec.splitlines():
+        m = re.match(r"^\s*\S+\s+(\d+|-)\s+(0x[0-9a-fA-F]+)\b", row)
+        if m:
+            rows.append((m.group(1), int(m.group(2), 16)))
+    return dec, rows
+
+
+def parse_text_section(path: Path):
+    readelf = shutil.which("readelf")
+    if not readelf:
+        return None
+    res = run([readelf, "-SW", str(path)])
+    if res.returncode != 0:
+        fail(f"readelf -SW failed: {res.stderr}")
+    for line in res.stdout.splitlines():
+        m = re.search(
+            r"\]\s+\.text\s+\S+\s+([0-9a-fA-F]+)\s+"
+            r"([0-9a-fA-F]+)\s+([0-9a-fA-F]+)", line)
+        if m:
+            return int(m.group(1), 16), int(m.group(2), 16), int(m.group(3), 16)
+    fail(f"missing .text section in {path}:\n{res.stdout}")
+
+
+def check_malformed_and_edge(tmp: Path, harness: Path):
+    # Malformed-IR analyzer diagnostics and clean public-API rejection,
+    # mirroring the direct x64 hardened analyzer coverage.
+    malformed = [
+        ("underflow", "stack underflow"),
+        ("type-mismatch", "type mismatch"),
+        ("bad-call", "call target"),
+        ("bad-builtin", "invalid builtin call"),
+        ("bad-builtin-arity", "invalid builtin call"),
+        ("bad-label", "jump target label"),
+        ("unresolved-label", "jump target label"),
+        ("duplicate-label", "duplicate definition of label"),
+        ("bad-local", "local index"),
+        ("bad-global", "global index"),
+        ("bad-string", "string index"),
+        ("bad-struct-get", "invalid struct.get"),
+    ]
+    for case, needle in malformed:
+        ar = emit(harness, ["analyze", case], expect_ok=False)
+        if ar.returncode != 1:
+            fail(f"analyze {case}: expected rc=1, got {ar.returncode} "
+                 f"out={ar.stdout!r} err={ar.stderr!r}")
+        if "E0000" not in ar.stderr or needle not in ar.stderr:
+            fail(f"analyze {case}: missing diagnostic {needle!r}: "
+                 f"{ar.stderr!r}")
+        m = re.search(r"rc=1 issues=(\d+)", ar.stdout)
+        if not m or int(m.group(1)) < 1:
+            fail(f"analyze {case}: issue count missing: {ar.stdout!r}")
+        mr = emit(harness, ["malformed", case], expect_ok=False)
+        if mr.returncode != 1:
+            fail(f"malformed {case}: expected clean rejection rc=1, got "
+                 f"{mr.returncode} err={mr.stderr!r}")
+        if "E0000" not in mr.stderr or needle not in mr.stderr:
+            fail(f"malformed {case}: missing diagnostic {needle!r}: "
+                 f"{mr.stderr!r}")
+    print("malformed-IR analyzer/emit regression: OK")
+
+    # Synthetic module without source_path: rows only for emitted code,
+    # unreachable/zero-code lines absent, sequence end clamped, and the
+    # deterministic "input.lore" fallback filename.
+    for mode in ("obj", "exe"):
+        out = tmp / f"edge.{mode}"
+        emit(harness, [f"debug-edge-{mode}", str(out)])
+        if not shutil.which("readelf"):
+            continue
+        addr, _off, size = parse_text_section(out)
+        if size == 0:
+            fail(f"debug-edge {mode}: empty .text")
+        dec, rows = parse_decoded_rows(out)
+        if "input.lore" not in dec:
+            fail(f"debug-edge {mode}: fallback input.lore missing:\n{dec}")
+        lines = {tok for tok, _a in rows}
+        for present in ("10", "14"):
+            if present not in lines:
+                fail(f"debug-edge {mode}: missing line {present}:\n{dec}")
+        for absent in ("11", "12", "13", "90", "91", "92"):
+            if absent in lines:
+                fail(f"debug-edge {mode}: zero-code/unreachable line {absent} "
+                     f"got a row:\n{dec}")
+        if not rows:
+            fail(f"debug-edge {mode}: no decoded rows")
+        prev = None
+        end_rows = []
+        for tok, a in rows:
+            if prev is not None and a <= prev:
+                fail(f"debug-edge {mode}: non-increasing row address {a:#x} "
+                     f"after {prev:#x}:\n{dec}")
+            prev = a
+            if tok == "-":
+                end_rows.append(a)
+            elif not (addr <= a < addr + size):
+                fail(f"debug-edge {mode}: row {a:#x} outside .text "
+                     f"[{addr:#x},{addr + size:#x})")
+        if len(end_rows) != 1:
+            fail(f"debug-edge {mode}: expected one sequence end, got "
+                 f"{end_rows}")
+        end_a = end_rows[0]
+        if end_a > addr + size:
+            fail(f"debug-edge {mode}: end sequence {end_a:#x} exceeds .text "
+                 f"end {addr + size:#x}")
+        if end_a <= max(a for t, a in rows if t != "-"):
+            fail(f"debug-edge {mode}: end sequence not after last code row")
+        if mode == "exe":
+            qemu = shutil.which("qemu-aarch64-static") or \
+                shutil.which("qemu-aarch64")
+            if qemu:
+                os.chmod(out, 0o755)
+                rr = run([qemu, str(out)])
+                if rr.returncode != 0 or rr.stdout != "":
+                    fail(f"debug-edge exe run failed: rc={rr.returncode} "
+                         f"out={rr.stdout!r} err={rr.stderr!r}")
+    print("debug-line row collection / fallback filename: OK")
+
+
+def check_cli_paths(tmp: Path):
+    lang = ROOT / "build" / "lang"
+    if not lang.is_file() or not os.access(lang, os.X_OK):
+        print("build/lang not built: skipping ARM64 CLI regression checks")
+        return
+    src = tmp / "cli-debug.lore"
+    src.write_text(
+        "fn add(a: i32, b: i32) -> i32 {\n"
+        "    return a + b;\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    print_i32(add(2, 3));\n"
+        "    print_nl();\n"
+        "    return 0;\n"
+        "}\n", encoding="utf-8")
+    for emit_kind in ("obj", "elf"):
+        out = tmp / f"cli-debug.{emit_kind}"
+        res = run([lang, "build", "--backend=arm64", f"--emit={emit_kind}",
+                   str(src), "-o", str(out)])
+        if res.returncode != 0:
+            fail(f"CLI arm64 --emit={emit_kind} failed: {res.stderr}")
+        if not shutil.which("readelf"):
+            continue
+        dec = readelf_decoded(out)
+        if "cli-debug.lore" not in dec:
+            fail(f"CLI arm64 {emit_kind}: missing leaf source filename:\n{dec}")
+        if str(tmp) in dec:
+            fail(f"CLI arm64 {emit_kind}: absolute host path leaked:\n{dec}")
+        present = set(re.findall(r"cli-debug\.lore\s+(\d+)", dec))
+        for line in ("2", "5", "6", "7"):
+            if line not in present:
+                fail(f"CLI arm64 {emit_kind}: missing source line {line}: "
+                     f"{sorted(present)}")
+    elf = tmp / "cli-debug.elf"
+    if elf.exists() and shutil.which("qemu-aarch64-static"):
+        os.chmod(elf, 0o755)
+        rr = run([shutil.which("qemu-aarch64-static"), str(elf)])
+        if rr.returncode != 0 or rr.stdout != "5\n":
+            fail(f"CLI arm64 elf run failed: rc={rr.returncode} "
+                 f"out={rr.stdout!r} err={rr.stderr!r}")
+    # CLI compile diagnostics still fail closed with no output artifact.
+    bad = tmp / "cli-bad.lore"
+    bad.write_text("fn main() -> i32 { return missing_name; }\n",
+                   encoding="utf-8")
+    bad_out = tmp / "cli-bad.o"
+    res = run([lang, "build", "--backend=arm64", "--emit=obj", str(bad),
+               "-o", str(bad_out)])
+    if res.returncode != 1:
+        fail(f"CLI arm64 malformed source expected rc=1, got "
+             f"{res.returncode}: {res.stderr}")
+    if bad_out.exists():
+        fail("CLI arm64 malformed source left an output artifact")
+    print("ARM64 CLI emit/debug-line regression: OK")
 
 
 def run_binary(qemu: str, path: Path):
@@ -580,6 +755,8 @@ def main() -> int:
         print(f"hello ELF size: {len(h1)} bytes, entry={hdr['entry']:#x}")
         check_readelf(tmp, obj1, hello1)
         check_debug_lines(tmp, harness)
+        check_malformed_and_edge(tmp, harness)
+        check_cli_paths(tmp)
 
         # 4. Execution (qemu-aarch64-static) + optional x86-64 parity.
         qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")

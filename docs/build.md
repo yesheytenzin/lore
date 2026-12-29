@@ -273,9 +273,17 @@ to a fixed-name object.
   this same shared runtime (`librt_x64.S`) into every executable; the direct
   backend still emits inline syscall helpers.
 - `src/backend/arm64_direct.{h,c}` is the direct AArch64 backend
-  (`direct_arm64_emit_asm/object/executable`) used by `--backend=arm64`,
-  with Linux syscalls, traps, aggregate/string lowering, and QEMU parity
-  tests.
+  (`direct_arm64_emit_asm/object/executable` and
+  `direct_arm64_analyze_module`) used by `--backend=arm64`, with Linux
+  syscalls, traps, aggregate/string lowering, QEMU parity tests, deterministic
+  DWARF v4 `.debug_line` in objects and debug executables, `.note.GNU-stack`
+  objects, ELF section metadata for debug executables, and a hardened
+  malformed-IR analyzer matching `direct_x64` (fail-closed `E0000`
+  diagnostics for stack underflow/type mismatch/invalid indices or targets/
+  duplicate labels/bad builtins/calls). ARM64 objects intentionally emit no
+  `.rela.data`: `.data` contains only raw literal/message bytes (no
+  symbol-bearing words), string descriptors live in `.bss` and are filled at
+  startup, and all symbol references are `.rela.text` entries.
 
 ## Supported language subset
 
@@ -339,13 +347,15 @@ functions reachable from `main`.
 - Generated string concatenation allocates heap memory and does not free it.
 - The section-level size pass (`src/backend/size_pass.{h,c}`) remains a
   standalone foundation; the CLI `--min-size` path uses `src/ir/min_size.c`.
-- Direct and LLVM binaries are deterministic for identical inputs; direct
-  objects/executables carry `.debug_line` using the attached source path
-  (relative paths are normalized; absolute host directories are stripped to
-  the source filename). Modules without an attached path fall back to
-  `input.lore`. LLVM builds assemble the shared runtime to a fixed-name object
-  inside the build work directory so temp object names do not leak into
-  symbol tables.
+- Direct, ARM64 and LLVM binaries are deterministic for identical inputs;
+  direct and ARM64 objects/executables carry `.debug_line` using the attached
+  source path (relative paths are normalized; absolute host directories are
+  stripped to the source filename). Modules without an attached path fall back
+  to `input.lore`. ARM64 objects also carry `.note.GNU-stack`; ARM64
+  executables carry section metadata only when `.debug_line` is present, and
+  ARM64 objects have no `.rela.data` (`.data` stores no absolute addresses).
+  LLVM builds assemble the shared runtime to a fixed-name object inside the
+  build work directory so temp object names do not leak into symbol tables.
 - `src/runtime/librt` ABI v3 is linked into every LLVM backend executable
   (and tested standalone by `tests/runtime/`); it is currently x86-64 Linux
   assembly. The direct, ARM64 and fast backends emit self-contained
