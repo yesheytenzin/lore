@@ -1,0 +1,29 @@
+// Differential corpus: strings, byte iteration, arrays and indexing.
+fn main() -> i32 {
+  str s = str_concat("differential", "-corpus");
+  print_str(s);
+  print_nl();
+  print_i32(str_len(s) as i32);
+  print_nl();
+  print_bool(s == "differential-corpus");
+  print_nl();
+  print_bool(s < "z");
+  print_nl();
+  i32 dashes = 0;
+  for c in s {
+    if c == 45u8 {
+      dashes += 1;
+    }
+  }
+  print_i32(dashes);
+  print_nl();
+  i32[5] a = [5, 4, 3, 2, 1];
+  a[2] = 30;
+  i32 total = 0;
+  for v in a {
+    total += v;
+  }
+  print_i32(total);
+  print_nl();
+  return 0;
+}

@@ -1,25 +1,82 @@
 #!/usr/bin/env python3
-"""Differential harness: compare VM execution against native direct-backend output.
+"""Differential harness for Lang execution engines.
 
-For each valid source file, compile it with `lang build`, run the native binary,
-and compare stdout, exit status, and (for traps) the R#### trap code against
-`lang run`. Parse-error fixtures are skipped because they are compile-time
-failures and are covered by the frontend/conformance suites.
+By default every executable fixture is built twice -- once with the direct
+x86-64 backend (`lang build --backend=direct`) and once with the LLVM backend
+(`lang build --backend=llvm`) -- then both native executables are run and
+their stdout, exit status and runtime trap codes (R####) are compared.
 
-Usage: run_diff.py [--bin build/lang] [paths...]
-Paths default to tests/vm and tests/differential/corpus.
+Compile-error fixtures are not executed.  A fixture is treated as a
+compile-error fixture when it declares `// expect-error: ...` or when the
+frontend rejects it with a registered `E####` diagnostic.  Both engines must
+agree on rejection; one engine accepting/rejecting while the other does not is
+reported as a failure.  A build failure that is *not* a registered compile
+diagnostic (for example a missing/broken clang toolchain for the LLVM backend)
+is also a failure, never a silent skip.
+
+Corpus selection (`--corpus`, repeatable or comma-separated):
+  full, default, all, gate   tests/vm + tests/differential/corpus + tests/conformance
+  vm                         tests/vm
+  differential, corpus       tests/differential/corpus
+  conformance                tests/conformance (executable fixtures; errors skipped)
+  prelude                    tests/stdlib/driver_prelude.lore
+  <path>                     any directory (recursive *.lore) or single file
+
+Positional paths are still accepted.  If neither `--corpus` nor paths are
+given, the full corpus is used.  Named corpora resolve relative to the
+repository root, so the harness also works when invoked from another cwd.
+
+Engine pairs (`--pair` / `--engines` / `--engine-pair`, default direct-llvm):
+  direct-llvm   native direct x86-64 vs native LLVM (default; checklist #15)
+  vm-direct     VM (`lang run`) vs native direct x86-64
+  vm-llvm       VM (`lang run`) vs native LLVM
+The separator may be `-`, `,`, `:` or `/`.
+
+Examples (gate-ready):
+  python3 tests/differential/run_diff.py --pair direct-llvm --corpus full
+  python3 tests/differential/run_diff.py --pair vm-direct --corpus vm
+  python3 tests/differential/run_diff.py --json --corpus full
+
+LLVM builds require clang (the `CLANG` environment variable overrides the
+binary).  A missing toolchain is reported as a build failure.
 """
 from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass, field
 
-TRAP_RE = re.compile(r"R\d{4}")
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DEFAULT_BIN = os.path.join(ROOT, "build", "lang")
+
+ENGINES = ("vm", "direct", "llvm")
+DEFAULT_PAIR = "direct-llvm"
+
+# Registered compile-time diagnostic codes (E0001, E0200, E0341, ...).
+DIAG_RE = re.compile(r"\bE\d{4}\b")
+TRAP_RE = re.compile(r"\bR\d{4}\b")
+DIRECTIVE_RE = re.compile(r"^\s*//\s*([a-z][a-z0-9-]*)\s*:\s*(.*?)\s*$")
+
+# Named corpus presets.  Paths are relative to the repository root.
+FULL_CORPUS = ["tests/vm", "tests/differential/corpus", "tests/conformance"]
+CORPUS_PRESETS: dict[str, list[str]] = {
+    "full": FULL_CORPUS,
+    "default": FULL_CORPUS,
+    "all": FULL_CORPUS,
+    "gate": FULL_CORPUS,
+    "vm": ["tests/vm"],
+    "differential": ["tests/differential/corpus"],
+    "corpus": ["tests/differential/corpus"],
+    "conformance": ["tests/conformance"],
+    "prelude": ["tests/stdlib/driver_prelude.lore"],
+}
 
 
 def run_cmd(cmd: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
@@ -27,68 +84,367 @@ def run_cmd(cmd: list[str], timeout: float = 20.0) -> subprocess.CompletedProces
                           stderr=subprocess.PIPE, timeout=timeout)
 
 
-def compare_one(binary: str, source: str, workdir: str) -> tuple[bool, str]:
-    vm = run_cmd([binary, "run", source])
-    if vm.returncode in (1, 2) and "E0001" in vm.stderr and "R000" not in vm.stderr:
-        # Parse-error fixture: compile-time rejection, not an execution test.
-        return True, "skip(parse)"
-    if vm.stderr.strip() == "" and vm.returncode == 0:
-        pass
-    exe = os.path.join(workdir, "native_bin")
-    bld = run_cmd([binary, "build", source, "-o", exe])
-    if bld.returncode != 0:
-        return False, f"native build failed rc={bld.returncode}: {bld.stderr.strip()}"
+def parse_pair(value: str) -> tuple[str, str]:
+    text = value.strip().lower()
+    if "->" in text:
+        parts = text.split("->")
+    else:
+        for sep in (",", ":", "/", "-"):
+            if sep in text:
+                parts = text.split(sep)
+                break
+        else:
+            parts = []
+    if len(parts) != 2:
+        raise ValueError(
+            f"invalid engine pair {value!r}: expected A-B with engines "
+            f"{', '.join(ENGINES)} (for example direct-llvm)"
+        )
+    first, second = (p.strip() for p in parts)
+    if first not in ENGINES or second not in ENGINES:
+        raise ValueError(
+            f"invalid engine pair {value!r}: engines must be one of "
+            f"{', '.join(ENGINES)}"
+        )
+    if first == second:
+        raise ValueError(f"invalid engine pair {value!r}: engines must differ")
+    return first, second
+
+
+def resolve_corpus_paths(names: list[str]) -> list[str]:
+    paths: list[str] = []
+    for raw in names:
+        for token in raw.split(","):
+            name = token.strip()
+            if not name:
+                continue
+            preset = CORPUS_PRESETS.get(name.lower())
+            if preset is not None:
+                for p in preset:
+                    full = p if os.path.isabs(p) else os.path.join(ROOT, p)
+                    if os.path.exists(full):
+                        paths.append(full)
+            elif os.path.exists(name):
+                paths.append(name)
+            elif os.path.exists(os.path.join(ROOT, name)):
+                paths.append(os.path.join(ROOT, name))
+            else:
+                raise ValueError(f"unknown corpus {name!r}")
+    return paths
+
+
+def collect_files(paths: list[str]) -> list[str]:
+    files: list[str] = []
+    seen: set[str] = set()
+    for path in paths:
+        if os.path.isdir(path):
+            matches = sorted(glob.glob(os.path.join(path, "**", "*.lore"),
+                                       recursive=True))
+        elif os.path.isfile(path):
+            matches = [path]
+        elif "://" in path:
+            matches = [path]
+        else:
+            raise ValueError(f"path not found: {path}")
+        for item in matches:
+            key = os.path.realpath(item)
+            if key not in seen:
+                seen.add(key)
+                files.append(item)
+    return files
+
+
+def parse_directives(source: str) -> dict[str, list[str]]:
+    """Read conformance `// key: value` directives from the leading comment block."""
+    directives: dict[str, list[str]] = {}
+    with open(source, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if stripped == "":
+                continue
+            if not stripped.startswith("//"):
+                break
+            match = DIRECTIVE_RE.match(line)
+            if match:
+                key = match.group(1).lower()
+                value = match.group(2).strip()
+                directives.setdefault(key, []).append(value)
+    return directives
+
+
+@dataclass
+class Prepared:
+    """Result of preparing one engine for a source file."""
+
+    kind: str  # "built", "ran", "compile-error", "error"
+    detail: str = ""
+    codes: list[str] = field(default_factory=list)
+    exe: str | None = None
+    result: subprocess.CompletedProcess[str] | None = None
+
+
+def classify_build_failure(engine: str,
+                           proc: subprocess.CompletedProcess[str]) -> Prepared:
+    output = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    codes = sorted(set(DIAG_RE.findall(output)))
+    if proc.returncode in (1, 2) and codes:
+        return Prepared(
+            kind="compile-error",
+            detail=f"{engine} rejected source [{','.join(codes)}]",
+            codes=codes,
+        )
+    message = (proc.stderr or proc.stdout or "").strip()
+    if not message:
+        message = "no diagnostics"
+    return Prepared(
+        kind="error",
+        detail=f"{engine} build failed rc={proc.returncode}: {message}",
+    )
+
+
+def prepare_engine(binary: str, engine: str, source: str, workdir: str,
+                   opt: int, timeout: float) -> Prepared:
+    if engine == "vm":
+        try:
+            proc = run_cmd([binary, "run", source], timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return Prepared(kind="error", detail="vm execution timed out")
+        codes = sorted(set(DIAG_RE.findall(proc.stderr or "")))
+        if proc.returncode in (1, 2) and codes:
+            return Prepared(
+                kind="compile-error",
+                detail=f"vm rejected source [{','.join(codes)}]",
+                codes=codes,
+            )
+        return Prepared(kind="ran", detail="ok", result=proc)
+
+    if engine not in ("direct", "llvm"):
+        return Prepared(kind="error", detail=f"unknown engine {engine!r}")
+
+    exe = os.path.join(workdir, f"{engine}.bin")
+    cmd = [binary, "build", f"--backend={engine}", f"-O{opt}", source,
+           "-o", exe]
     try:
-        nat = run_cmd([exe])
+        proc = run_cmd(cmd, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return False, "native execution timed out"
-    if vm.stdout != nat.stdout:
-        return False, f"stdout mismatch: vm={vm.stdout!r} native={nat.stdout!r}"
-    if vm.returncode != nat.returncode:
-        return False, f"exit mismatch: vm={vm.returncode} native={nat.returncode}"
-    traps_vm = TRAP_RE.findall(vm.stderr)
-    traps_nat = TRAP_RE.findall(nat.stderr)
-    if traps_vm != traps_nat:
-        return False, f"trap mismatch: vm={traps_vm} native={traps_nat}"
-    return True, "ok"
+        return Prepared(kind="error",
+                        detail=f"{engine} build timed out")
+    if proc.returncode == 0:
+        if not os.path.exists(exe):
+            return Prepared(
+                kind="error",
+                detail=f"{engine} build reported success but did not create {exe}",
+            )
+        return Prepared(kind="built", detail="ok", exe=exe)
+    return classify_build_failure(engine, proc)
+
+
+def execute_prepared(engine: str, prep: Prepared,
+                     timeout: float) -> tuple[Prepared, str | None]:
+    if prep.kind == "ran":
+        return prep, None
+    if prep.kind != "built" or prep.exe is None:
+        return prep, f"{engine} was not executed ({prep.kind})"
+    try:
+        result = run_cmd([prep.exe], timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return prep, f"{engine} execution timed out"
+    except OSError as exc:
+        return prep, f"{engine} execution failed: {exc}"
+    return Prepared(kind="ran", detail="ok", result=result), None
+
+
+def compare_results(first_engine: str, first: Prepared,
+                    second_engine: str, second: Prepared) -> tuple[str, str]:
+    a = first.result
+    b = second.result
+    assert a is not None and b is not None
+    if a.stdout != b.stdout:
+        return "fail", (
+            f"stdout mismatch: {first_engine}={a.stdout!r} "
+            f"{second_engine}={b.stdout!r}"
+        )
+    if a.returncode != b.returncode:
+        return "fail", (
+            f"exit mismatch: {first_engine}={a.returncode} "
+            f"{second_engine}={b.returncode}"
+        )
+    traps_a = TRAP_RE.findall(a.stderr)
+    traps_b = TRAP_RE.findall(b.stderr)
+    if traps_a != traps_b:
+        return "fail", (
+            f"trap mismatch: {first_engine}={traps_a} "
+            f"{second_engine}={traps_b}"
+        )
+    return "pass", "ok"
+
+
+def compare_source(binary: str, source: str, workdir: str,
+                   engines: tuple[str, str] = ("direct", "llvm"),
+                   opt: int = 0, timeout: float = 20.0) -> tuple[str, str]:
+    """Compare two engines on one source file.
+
+    Returns (status, detail) with status in {"pass", "skip", "fail"}.
+    """
+    first_engine, second_engine = engines
+    try:
+        directives = parse_directives(source)
+    except OSError as exc:
+        return "fail", f"cannot read source: {exc}"
+    expect_errors = directives.get("expect-error", [])
+    if expect_errors:
+        # Compile-error fixtures are frontend/conformance tests, not
+        # executable differential inputs; never build or execute them.
+        expected = ",".join(expect_errors)
+        return "skip", (
+            f"skip(compile-error-directive): expect-error {expected}"
+        )
+
+    first = prepare_engine(binary, first_engine, source, workdir, opt, timeout)
+    second = prepare_engine(binary, second_engine, source, workdir, opt, timeout)
+
+    both_rejected = (first.kind == "compile-error" and
+                     second.kind == "compile-error")
+    any_rejected = (first.kind == "compile-error" or
+                    second.kind == "compile-error")
+
+    if both_rejected:
+        return "skip", (
+            f"skip(compile-error): {first.detail}; {second.detail}"
+        )
+    if first.kind == "error" or second.kind == "error":
+        detail = first.detail if first.kind == "error" else second.detail
+        return "fail", detail
+    if any_rejected:
+        rejected = first if first.kind == "compile-error" else second
+        built = second if first.kind == "compile-error" else first
+        built_name = second_engine if first.kind == "compile-error" else first_engine
+        return "fail", (
+            f"compile mismatch: {rejected.detail} but "
+            f"{built_name} {built.kind}"
+        )
+    first, err = execute_prepared(first_engine, first, timeout)
+    if err is not None:
+        return "fail", err
+    second, err = execute_prepared(second_engine, second, timeout)
+    if err is not None:
+        return "fail", err
+    return compare_results(first_engine, first, second_engine, second)
+
+
+def compare_one(binary: str, source: str, workdir: str,
+                engines: tuple[str, str] = ("direct", "llvm"),
+                opt: int = 0, timeout: float = 20.0) -> tuple[bool, str]:
+    """Backwards-compatible wrapper returning (ok, detail)."""
+    status, detail = compare_source(binary, source, workdir, engines, opt,
+                                    timeout)
+    return status != "fail", detail
 
 
 def main(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default="build/lang")
-    ap.add_argument("paths", nargs="*", default=[])
+    ap = argparse.ArgumentParser(
+        description="Differential harness comparing Lang execution engines.",
+        usage="%(prog)s [options] [paths...]",
+    )
+    ap.add_argument("--bin", default=DEFAULT_BIN,
+                    help=f"lang compiler binary (default: {DEFAULT_BIN})")
+    ap.add_argument("--pair", "--engines", "--engine-pair", dest="pair",
+                    default=DEFAULT_PAIR, metavar="A-B",
+                    help="engine pair to compare: direct-llvm (default), "
+                         "vm-direct, vm-llvm (separator - , : or /)")
+    ap.add_argument("--corpus", action="append", default=[], metavar="NAME",
+                    help="corpus preset or path; repeatable or comma-separated "
+                         "(full, vm, differential, conformance, prelude)")
+    ap.add_argument("--opt", "-O", type=int, choices=(0, 1, 2, 3), default=0,
+                    help="optimization level passed to native builds (default: 0)")
+    ap.add_argument("--timeout", type=float, default=20.0,
+                    help="per-command timeout in seconds (default: 20)")
+    ap.add_argument("--json", action="store_true",
+                    help="print a machine-readable JSON summary on stdout")
+    ap.add_argument("--list", action="store_true",
+                    help="list selected fixture files and exit")
+    ap.add_argument("--verbose", "-v", action="store_true",
+                    help="print skip reasons and per-file details")
+    ap.add_argument("--gate", action="store_true",
+                    help="gate profile: full corpus, direct vs LLVM "
+                         "(same as the defaults)")
+    ap.add_argument("paths", nargs="*", help="source files or directories")
     args = ap.parse_args(argv)
-    paths = args.paths or ["tests/vm", "tests/differential/corpus"]
-    files: list[str] = []
-    for p in paths:
-        if os.path.isdir(p):
-            files.extend(sorted(glob.glob(os.path.join(p, "**", "*.lore"),
-                                          recursive=True)))
-        elif os.path.isfile(p):
-            files.append(p)
+
+    if args.gate and not args.corpus and not args.paths:
+        args.corpus = ["full"]
+    try:
+        engines = parse_pair(args.pair)
+    except ValueError as exc:
+        ap.error(str(exc))
+        return 2
+
+    try:
+        if args.corpus:
+            selected_paths = resolve_corpus_paths(args.corpus)
+            selected_paths.extend(args.paths)
+        elif args.paths:
+            selected_paths = list(args.paths)
+        else:
+            selected_paths = resolve_corpus_paths(["full"])
+        files = collect_files(selected_paths)
+    except ValueError as exc:
+        print(f"differential: error: {exc}", file=sys.stderr)
+        return 2
+
     if not files:
         print("differential: no input files", file=sys.stderr)
         return 1
+
+    if args.list:
+        for path in files:
+            print(path)
+        return 0
+
+    if not (os.path.exists(args.bin) or shutil.which(args.bin)):
+        print(f"differential: error: compiler binary not found: {args.bin}",
+              file=sys.stderr)
+        return 2
+
     passed = failed = skipped = 0
-    failures: list[str] = []
+    results: list[dict[str, str]] = []
     with tempfile.TemporaryDirectory(prefix="lang-diff-") as tmp:
         for i, path in enumerate(files):
             sub = os.path.join(tmp, str(i))
             os.makedirs(sub, exist_ok=True)
             try:
-                ok, detail = compare_one(args.bin, path, sub)
+                status, detail = compare_source(args.bin, path, sub, engines,
+                                                args.opt, args.timeout)
             except Exception as exc:  # pragma: no cover - harness safety
-                ok, detail = False, f"harness error: {exc}"
-            if ok and detail.startswith("skip"):
+                status, detail = "fail", f"harness error: {exc}"
+            if status == "skip":
                 skipped += 1
-            elif ok:
+                if args.verbose:
+                    print(f"differential: SKIP {path}: {detail}",
+                          file=sys.stderr)
+            elif status == "pass":
                 passed += 1
+                if args.verbose:
+                    print(f"differential: PASS {path}", file=sys.stderr)
             else:
                 failed += 1
-                failures.append(f"{path}: {detail}")
                 print(f"differential: FAIL {path}: {detail}", file=sys.stderr)
-    print(f"differential: {'OK' if failed == 0 else 'FAILED'} "
-          f"(passed={passed} skipped={skipped} failed={failed})")
+            results.append({"file": path, "status": status, "detail": detail})
+
+    if args.json:
+        payload = {
+            "schema_version": 1,
+            "pair": f"{engines[0]}-{engines[1]}",
+            "opt": args.opt,
+            "passed": passed,
+            "skipped": skipped,
+            "failed": failed,
+            "results": results,
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(f"differential: {'OK' if failed == 0 else 'FAILED'} "
+              f"(passed={passed} skipped={skipped} failed={failed})")
     return 0 if failed == 0 else 1
 
 

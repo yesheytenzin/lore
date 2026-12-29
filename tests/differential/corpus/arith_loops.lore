@@ -1,0 +1,29 @@
+// Differential corpus: checked integer arithmetic, compound assignment, loops.
+fn gcd(a: i32, b: i32) -> i32 {
+  while b != 0 {
+    i32 t = a % b;
+    a = b;
+    b = t;
+  }
+  return a;
+}
+
+fn main() -> i32 {
+  i32 sum = 0;
+  i32 i = 1;
+  while i <= 10 {
+    sum += i;
+    i += 1;
+  }
+  print_i32(sum);
+  print_nl();
+  print_i32(gcd(48, 18));
+  print_nl();
+  i32 acc = 0;
+  for v in [2, 4, 6, 8] {
+    acc = acc + v;
+  }
+  print_i32(acc);
+  print_nl();
+  return 7;
+}

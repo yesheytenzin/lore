@@ -1,0 +1,35 @@
+// Differential corpus: structs, enums and match dispatch.
+struct Point {
+  x: i32,
+  y: i64,
+}
+
+enum Shape {
+  Empty,
+  Circle(i32),
+  Rect(i32, i32),
+}
+
+fn code(s: Shape) -> i32 {
+  match s {
+    Shape::Empty => { return 0; }
+    Shape::Circle => { return 1; }
+    Shape::Rect => { return 2; }
+  }
+  return -1;
+}
+
+fn main() -> i32 {
+  Point p = Point(3, -4i64);
+  p.x = p.x + 2;
+  print_i32(p.x);
+  print_nl();
+  print_i64(p.y);
+  print_nl();
+  Shape e = Shape::Empty;
+  Shape c = Shape::Circle(7);
+  Shape r = Shape::Rect(2, 9);
+  print_i32(code(e) + code(c) + code(r));
+  print_nl();
+  return 0;
+}

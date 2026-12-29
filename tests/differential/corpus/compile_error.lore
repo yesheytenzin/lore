@@ -1,0 +1,5 @@
+// Differential corpus: compile-error fixture must be skipped by the harness.
+// expect-error: E0200
+fn main() -> i32 {
+  return "not an integer";
+}
