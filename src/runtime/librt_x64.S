@@ -1,4 +1,4 @@
-# librt_x64.S — Lang freestanding runtime ABI v2 for x86-64 Linux.
+# librt_x64.S — Lang freestanding runtime ABI v3 for x86-64 Linux.
 #
 # GNU as (AT&T syntax), no libc, no CRT, no C compiler path.  All OS access
 # is via raw Linux x86-64 syscalls.  ABI contract and struct layouts are
@@ -7,7 +7,7 @@
 # Assemble:  as --64 --fatal-warnings -o librt.o src/runtime/librt_x64.S
 # Link:      ld --build-id=none -o prog prog.o librt.o
 
-.equ LANG_RT_ABI_VERSION, 2
+.equ LANG_RT_ABI_VERSION, 3
 .equ LANG_RT_ENOSYS, 38
 .equ LANG_RT_MAX_FRAMES, 256
 .equ LANG_RT_TRAP_EXIT_CODE, 101
@@ -84,10 +84,13 @@
 .equ THREAD_STACK_BYTES, 524288
 .equ THREAD_STACK_TOTAL, (THREAD_STACK_BYTES + PAGE_BYTES)
 
-/* Fixed-size handle tables: 256 entries x {ptr, generation}. */
-.equ MAX_HANDLES, 256
+/* Fixed-size handle tables: 1024 entries x {ptr, generation}.
+ * Handle = (generation << 10) | slot. */
+.equ MAX_HANDLES, 1024
 .equ HANDLE_ENTRY_BYTES, 16
-.equ HANDLE_SLOT_MASK, 255
+.equ HANDLE_TABLE_BYTES, (MAX_HANDLES * HANDLE_ENTRY_BYTES)
+.equ HANDLE_SLOT_BITS, 10
+.equ HANDLE_SLOT_MASK, (MAX_HANDLES - 1)
 .equ HANDLE_GEN_MASK, 0x7fffffff
 
 /* Bounded channel layout (allocated with lang_rt_alloc). */
@@ -100,7 +103,8 @@
 .equ CHAN_TAIL, 40          /* u64 ring tail */
 .equ CHAN_CAP, 48           /* u64 capacity (messages) */
 .equ CHAN_SLOTS, 56         /* pointer to ring of {ptr,len} pairs */
-.equ CHAN_STRUCT_BYTES, 64
+.equ CHAN_ELEM_SIZE, 64     /* u64 fixed element size, 0 = untyped */
+.equ CHAN_STRUCT_BYTES, 72
 .equ CHAN_SLOT_BYTES, 16
 
 /* Mutex layout (allocated with lang_rt_alloc). */
@@ -110,6 +114,33 @@
 .equ MUTEX_STRUCT_BYTES, 16
 .equ MUTEX_WAITER, 2
 .equ MUTEX_DESTROYED, 0x80000000
+
+/* RwLock layout (allocated with lang_rt_alloc; spinlock + futex epoch). */
+.equ RW_REF, 0              /* u64 atomic reference count (OBJ_REF) */
+.equ RW_LOCK, 8             /* u32 spinlock protecting the fields below */
+.equ RW_STATE, 12           /* u32: 0 alive, 1 destroyed */
+.equ RW_READERS, 16         /* u32 active readers */
+.equ RW_WRITER, 20          /* u32 active writer (0/1) */
+.equ RW_WAITERS, 24         /* u32 waiting writers (publish fairness) */
+.equ RW_EPOCH, 28           /* u32 futex word bumped on unlock/state change */
+.equ RW_STRUCT_BYTES, 32
+.equ RW_DESTROYED, 1
+
+/* Condvar layout (allocated with lang_rt_alloc). */
+.equ COND_REF, 0            /* u64 atomic reference count (OBJ_REF) */
+.equ COND_LOCK, 8           /* u32 spinlock protecting the fields below */
+.equ COND_STATE, 12         /* u32: 0 alive, 1 destroyed */
+.equ COND_SEQ, 16           /* u32 sequence/futex word bumped on signal */
+.equ COND_WAITERS, 20       /* u32 current waiter count */
+.equ COND_STRUCT_BYTES, 32
+.equ COND_DESTROYED, 1
+
+/* Once layout (allocated with lang_rt_alloc). */
+.equ ONCE_REF, 0            /* u64 atomic reference count (OBJ_REF) */
+.equ ONCE_STATE, 8          /* u32 atomic/futex word: 0 pending, 1 running,
+                             * 2 done, 0x80000000 destroyed */
+.equ ONCE_STRUCT_BYTES, 16
+.equ ONCE_DESTROYED, 0x80000000
 
 /* --------------------------------------------------------------------- */
 /* Read-only data                                                        */
@@ -191,13 +222,19 @@ lang_rt_main_tcb:
     .zero 4096
 .align 8
 lang_rt_thread_handles:
-    .zero 16 * 256
+    .zero HANDLE_TABLE_BYTES
 lang_rt_task_handles:
-    .zero 16 * 256
+    .zero HANDLE_TABLE_BYTES
 lang_rt_chan_handles:
-    .zero 16 * 256
+    .zero HANDLE_TABLE_BYTES
 lang_rt_mutex_handles:
-    .zero 16 * 256
+    .zero HANDLE_TABLE_BYTES
+lang_rt_rwlock_handles:
+    .zero HANDLE_TABLE_BYTES
+lang_rt_cond_handles:
+    .zero HANDLE_TABLE_BYTES
+lang_rt_once_handles:
+    .zero HANDLE_TABLE_BYTES
 
 /* --------------------------------------------------------------------- */
 /* Code                                                                  */
@@ -823,6 +860,15 @@ lang_rt_memset:
 .Lfree_mutex_obj:
     jmp lang_rt_free
 
+.Lfree_rwlock_obj:
+    jmp lang_rt_free
+
+.Lfree_cond_obj:
+    jmp lang_rt_free
+
+.Lfree_once_obj:
+    jmp lang_rt_free
+
 .Lfree_chan_obj:
     pushq %rbx
     movq %rdi, %rbx
@@ -886,8 +932,8 @@ lang_rt_memset:
     movq 8(%rcx), %rdx        /* generation for this reuse count */
     movq %r13, (%rcx)
     movq %rdx, %rbx
-    shlq $8, %rbx
-    orq %rax, %rbx            /* handle = (gen << 8) | slot */
+    shlq $HANDLE_SLOT_BITS, %rbx
+    orq %rax, %rbx            /* handle = (gen << 10) | slot */
     leaq lang_rt_handle_lock(%rip), %rdi
     call .Lspin_unlock
     movq %rbx, %rax
@@ -922,7 +968,7 @@ lang_rt_memset:
     testq %r13, %r13
     jz .Lha_unlock_invalid
     movq %rbx, %rax
-    shrq $8, %rax             /* requested generation */
+    shrq $HANDLE_SLOT_BITS, %rax /* requested generation */
     movq 8(%rcx), %rdx
     andq $HANDLE_GEN_MASK, %rdx
     cmpq %rax, %rdx
@@ -965,7 +1011,7 @@ lang_rt_memset:
     cmpq %r13, %rdx
     jne .Lhu_unlock_invalid
     movq %rbx, %rax
-    shrq $8, %rax
+    shrq $HANDLE_SLOT_BITS, %rax
     movq 8(%rcx), %rdx
     andq $HANDLE_GEN_MASK, %rdx
     cmpq %rax, %rdx
@@ -1419,74 +1465,302 @@ lang_rt_backtrace_print:
     ret
 
 /* ===================================================================== */
-/* Atomics (x86-64 TSO; ordering values 0..4 all accepted)               */
+/* Atomics (8/16/32/64-bit, x86-64 TSO; explicit ordering validation)     */
+/*                                                                        */
+/* Valid orderings: Relaxed=0 Acquire=1 Release=2 AcqRel=3 SeqCst=4.     */
+/* Pure loads accept 0/1/4; pure stores accept 0/2/4; RMW accepts 0..4.  */
+/* Any other ordering returns -EINVAL without accessing memory.  Narrow  */
+/* observed values are zero-extended to 64 bits.                          */
 /* ===================================================================== */
 
-/* int64_t lang_rt_atomic_load_i64(const void *ptr, uint32_t ordering) */
-.globl lang_rt_atomic_load_i64
-.type lang_rt_atomic_load_i64, @function
-lang_rt_atomic_load_i64:
+.macro DEF_ATOMIC_LOAD name, width
+.globl \name
+.type \name, @function
+\name:
+    cmpl $4, %esi
+    ja 8f
+    cmpl $2, %esi
+    je 8f
+    cmpl $3, %esi
+    je 8f
+    .if \width == 8
+    movzbl (%rdi), %eax
+    .elseif \width == 16
+    movzwl (%rdi), %eax
+    .elseif \width == 32
+    movl (%rdi), %eax
+    .else
     movq (%rdi), %rax
+    .endif
     ret
-.size lang_rt_atomic_load_i64, .-lang_rt_atomic_load_i64
+8:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size \name, .-\name
+.endm
 
-/* int64_t lang_rt_atomic_store_i64(void *ptr, int64_t value, uint32_t ord) */
-.globl lang_rt_atomic_store_i64
-.type lang_rt_atomic_store_i64, @function
-lang_rt_atomic_store_i64:
-    cmpl $4, %edx             /* SeqCst store uses xchg (full barrier) */
-    je .Latom_store_seqcst
+.macro DEF_ATOMIC_STORE name, width
+.globl \name
+.type \name, @function
+\name:
+    cmpl $4, %edx
+    ja 8f
+    cmpl $1, %edx
+    je 8f
+    cmpl $3, %edx
+    je 8f
+    cmpl $4, %edx
+    je 7f
+    .if \width == 8
+    movb %sil, (%rdi)
+    .elseif \width == 16
+    movw %si, (%rdi)
+    .elseif \width == 32
+    movl %esi, (%rdi)
+    .else
     movq %rsi, (%rdi)
+    .endif
     xorl %eax, %eax
     ret
-.Latom_store_seqcst:
+7:
+    .if \width == 8
+    movb %sil, %al
+    xchgb %al, (%rdi)
+    .elseif \width == 16
+    movw %si, %ax
+    xchgw %ax, (%rdi)
+    .elseif \width == 32
+    movl %esi, %eax
+    xchgl %eax, (%rdi)
+    .else
     movq %rsi, %rax
     xchgq %rax, (%rdi)
+    .endif
     xorl %eax, %eax
     ret
-.size lang_rt_atomic_store_i64, .-lang_rt_atomic_store_i64
+8:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size \name, .-\name
+.endm
 
-/* int64_t lang_rt_atomic_cas_i64(void *ptr, int64_t expected,
- *                               int64_t desired, uint32_t ordering)
- * Returns the previously observed value (compare to expected). */
-.globl lang_rt_atomic_cas_i64
-.type lang_rt_atomic_cas_i64, @function
-lang_rt_atomic_cas_i64:
+.macro DEF_ATOMIC_CAS name, width
+.globl \name
+.type \name, @function
+\name:
+    cmpl $4, %ecx
+    ja 8f
+    .if \width == 8
+    movb %sil, %al
+    lock cmpxchgb %dl, (%rdi)
+    movzbl %al, %eax
+    ret
+    .elseif \width == 16
+    movw %si, %ax
+    lock cmpxchgw %dx, (%rdi)
+    movzwl %ax, %eax
+    ret
+    .elseif \width == 32
+    movl %esi, %eax
+    lock cmpxchgl %edx, (%rdi)
+    ret
+    .else
     movq %rsi, %rax
     lock cmpxchgq %rdx, (%rdi)
     ret
-.size lang_rt_atomic_cas_i64, .-lang_rt_atomic_cas_i64
+    .endif
+8:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size \name, .-\name
+.endm
 
-/* int64_t lang_rt_atomic_fetch_add_i64(void *ptr, int64_t delta, uint32_t ord)
- * Returns the previous value. */
-.globl lang_rt_atomic_fetch_add_i64
-.type lang_rt_atomic_fetch_add_i64, @function
-lang_rt_atomic_fetch_add_i64:
+.macro DEF_ATOMIC_FETCH_ADD name, width
+.globl \name
+.type \name, @function
+\name:
+    cmpl $4, %edx
+    ja 8f
+    .if \width == 8
+    movb %sil, %al
+    lock xaddb %al, (%rdi)
+    movzbl %al, %eax
+    ret
+    .elseif \width == 16
+    movw %si, %ax
+    lock xaddw %ax, (%rdi)
+    movzwl %ax, %eax
+    ret
+    .elseif \width == 32
+    movl %esi, %eax
+    lock xaddl %eax, (%rdi)
+    ret
+    .else
     movq %rsi, %rax
     lock xaddq %rax, (%rdi)
     ret
-.size lang_rt_atomic_fetch_add_i64, .-lang_rt_atomic_fetch_add_i64
+    .endif
+8:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size \name, .-\name
+.endm
 
-/* int64_t lang_rt_atomic_fetch_sub_i64(void *ptr, int64_t delta, uint32_t ord)
- * Returns the previous value. */
-.globl lang_rt_atomic_fetch_sub_i64
-.type lang_rt_atomic_fetch_sub_i64, @function
-lang_rt_atomic_fetch_sub_i64:
+.macro DEF_ATOMIC_FETCH_SUB name, width
+.globl \name
+.type \name, @function
+\name:
+    cmpl $4, %edx
+    ja 8f
+    .if \width == 8
+    movb %sil, %al
+    negb %al
+    lock xaddb %al, (%rdi)
+    movzbl %al, %eax
+    ret
+    .elseif \width == 16
+    movw %si, %ax
+    negw %ax
+    lock xaddw %ax, (%rdi)
+    movzwl %ax, %eax
+    ret
+    .elseif \width == 32
+    movl %esi, %eax
+    negl %eax
+    lock xaddl %eax, (%rdi)
+    ret
+    .else
     movq %rsi, %rax
     negq %rax
     lock xaddq %rax, (%rdi)
     ret
-.size lang_rt_atomic_fetch_sub_i64, .-lang_rt_atomic_fetch_sub_i64
+    .endif
+8:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size \name, .-\name
+.endm
 
-/* int64_t lang_rt_atomic_swap_i64(void *ptr, int64_t value, uint32_t ord)
- * Returns the previous value. */
-.globl lang_rt_atomic_swap_i64
-.type lang_rt_atomic_swap_i64, @function
-lang_rt_atomic_swap_i64:
+.macro DEF_ATOMIC_SWAP name, width
+.globl \name
+.type \name, @function
+\name:
+    cmpl $4, %edx
+    ja 8f
+    .if \width == 8
+    movb %sil, %al
+    xchgb %al, (%rdi)
+    movzbl %al, %eax
+    ret
+    .elseif \width == 16
+    movw %si, %ax
+    xchgw %ax, (%rdi)
+    movzwl %ax, %eax
+    ret
+    .elseif \width == 32
+    movl %esi, %eax
+    xchgl %eax, (%rdi)
+    ret
+    .else
     movq %rsi, %rax
     xchgq %rax, (%rdi)
     ret
-.size lang_rt_atomic_swap_i64, .-lang_rt_atomic_swap_i64
+    .endif
+8:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size \name, .-\name
+.endm
+
+/* Fetch bitwise RMW implemented as a lock cmpxchg retry loop. */
+.macro DEF_ATOMIC_BITOP name, width, op8, op16, op32, op64
+.globl \name
+.type \name, @function
+\name:
+    cmpl $4, %edx
+    ja 8f
+    .if \width == 8
+    movzbl (%rdi), %eax
+7:
+    movb %al, %cl
+    \op8 %sil, %cl
+    lock cmpxchgb %cl, (%rdi)
+    jne 7b
+    movzbl %al, %eax
+    ret
+    .elseif \width == 16
+    movzwl (%rdi), %eax
+7:
+    movw %ax, %cx
+    \op16 %si, %cx
+    lock cmpxchgw %cx, (%rdi)
+    jne 7b
+    movzwl %ax, %eax
+    ret
+    .elseif \width == 32
+    movl (%rdi), %eax
+7:
+    movl %eax, %ecx
+    \op32 %esi, %ecx
+    lock cmpxchgl %ecx, (%rdi)
+    jne 7b
+    ret
+    .else
+    movq (%rdi), %rax
+7:
+    movq %rax, %rcx
+    \op64 %rsi, %rcx
+    lock cmpxchgq %rcx, (%rdi)
+    jne 7b
+    ret
+    .endif
+8:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size \name, .-\name
+.endm
+
+/* 8/16/32-bit atomics. */
+DEF_ATOMIC_LOAD lang_rt_atomic_load_i8, 8
+DEF_ATOMIC_LOAD lang_rt_atomic_load_i16, 16
+DEF_ATOMIC_LOAD lang_rt_atomic_load_i32, 32
+DEF_ATOMIC_STORE lang_rt_atomic_store_i8, 8
+DEF_ATOMIC_STORE lang_rt_atomic_store_i16, 16
+DEF_ATOMIC_STORE lang_rt_atomic_store_i32, 32
+DEF_ATOMIC_CAS lang_rt_atomic_cas_i8, 8
+DEF_ATOMIC_CAS lang_rt_atomic_cas_i16, 16
+DEF_ATOMIC_CAS lang_rt_atomic_cas_i32, 32
+DEF_ATOMIC_FETCH_ADD lang_rt_atomic_fetch_add_i8, 8
+DEF_ATOMIC_FETCH_ADD lang_rt_atomic_fetch_add_i16, 16
+DEF_ATOMIC_FETCH_ADD lang_rt_atomic_fetch_add_i32, 32
+DEF_ATOMIC_FETCH_SUB lang_rt_atomic_fetch_sub_i8, 8
+DEF_ATOMIC_FETCH_SUB lang_rt_atomic_fetch_sub_i16, 16
+DEF_ATOMIC_FETCH_SUB lang_rt_atomic_fetch_sub_i32, 32
+DEF_ATOMIC_SWAP lang_rt_atomic_swap_i8, 8
+DEF_ATOMIC_SWAP lang_rt_atomic_swap_i16, 16
+DEF_ATOMIC_SWAP lang_rt_atomic_swap_i32, 32
+
+/* 64-bit atomics. */
+DEF_ATOMIC_LOAD lang_rt_atomic_load_i64, 64
+DEF_ATOMIC_STORE lang_rt_atomic_store_i64, 64
+DEF_ATOMIC_CAS lang_rt_atomic_cas_i64, 64
+DEF_ATOMIC_FETCH_ADD lang_rt_atomic_fetch_add_i64, 64
+DEF_ATOMIC_FETCH_SUB lang_rt_atomic_fetch_sub_i64, 64
+DEF_ATOMIC_SWAP lang_rt_atomic_swap_i64, 64
+
+/* Fetch bitwise ops at all widths. */
+DEF_ATOMIC_BITOP lang_rt_atomic_fetch_and_i8, 8, andb, andw, andl, andq
+DEF_ATOMIC_BITOP lang_rt_atomic_fetch_and_i16, 16, andb, andw, andl, andq
+DEF_ATOMIC_BITOP lang_rt_atomic_fetch_and_i32, 32, andb, andw, andl, andq
+DEF_ATOMIC_BITOP lang_rt_atomic_fetch_and_i64, 64, andb, andw, andl, andq
+DEF_ATOMIC_BITOP lang_rt_atomic_fetch_or_i8, 8, orb, orw, orl, orq
+DEF_ATOMIC_BITOP lang_rt_atomic_fetch_or_i16, 16, orb, orw, orl, orq
+DEF_ATOMIC_BITOP lang_rt_atomic_fetch_or_i32, 32, orb, orw, orl, orq
+DEF_ATOMIC_BITOP lang_rt_atomic_fetch_or_i64, 64, orb, orw, orl, orq
+DEF_ATOMIC_BITOP lang_rt_atomic_fetch_xor_i8, 8, xorb, xorw, xorl, xorq
+DEF_ATOMIC_BITOP lang_rt_atomic_fetch_xor_i16, 16, xorb, xorw, xorl, xorq
+DEF_ATOMIC_BITOP lang_rt_atomic_fetch_xor_i32, 32, xorb, xorw, xorl, xorq
+DEF_ATOMIC_BITOP lang_rt_atomic_fetch_xor_i64, 64, xorb, xorw, xorl, xorq
 
 /* ===================================================================== */
 /* Raw futex wrappers                                                     */
@@ -1781,14 +2055,35 @@ lang_rt_mutex_destroy:
 .globl lang_rt_chan_create
 .type lang_rt_chan_create, @function
 lang_rt_chan_create:
+    xorl %esi, %esi           /* untyped: elem_size = 0 */
+    jmp .Lchan_create_common
+.size lang_rt_chan_create, .-lang_rt_chan_create
+
+/* int64_t lang_rt_chan_create_typed(uint64_t capacity, uint64_t elem_size) */
+.globl lang_rt_chan_create_typed
+.type lang_rt_chan_create_typed, @function
+lang_rt_chan_create_typed:
+    testq %rsi, %rsi
+    jz .Lchan_typed_zero
+    jmp .Lchan_create_common
+.Lchan_typed_zero:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size lang_rt_chan_create_typed, .-lang_rt_chan_create_typed
+
+/* Common create helper: rdi=capacity, rsi=elem_size (0 = untyped). */
+.Lchan_create_common:
     pushq %rbx
     pushq %r12
     pushq %r13
-    movq %rdi, %r12
+    movq %rdi, %r12           /* capacity */
+    movq %rsi, %r13           /* elem_size */
     testq %r12, %r12
     jz .Lcc_inval
     movq $0x7fffffff, %rax
     cmpq %rax, %r12
+    ja .Lcc_inval
+    cmpq %rax, %r13
     ja .Lcc_inval
     movl $CHAN_STRUCT_BYTES, %edi
     call lang_rt_alloc
@@ -1804,6 +2099,7 @@ lang_rt_chan_create:
     movq $0, CHAN_TAIL(%rbx)
     movq %r12, CHAN_CAP(%rbx)
     movq $0, CHAN_SLOTS(%rbx)
+    movq %r13, CHAN_ELEM_SIZE(%rbx)
     movq %r12, %rdi
     shlq $4, %rdi
     call lang_rt_alloc
@@ -1838,17 +2134,61 @@ lang_rt_chan_create:
     popq %r12
     popq %rbx
     ret
-.size lang_rt_chan_create, .-lang_rt_chan_create
+
+/* int64_t lang_rt_chan_elem_size(int64_t chan) */
+.globl lang_rt_chan_elem_size
+.type lang_rt_chan_elem_size, @function
+lang_rt_chan_elem_size:
+    pushq %rbx
+    pushq %r12
+    subq $8, %rsp
+    leaq lang_rt_chan_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lce_invalid
+    movq %rax, %rbx
+    movq CHAN_ELEM_SIZE(%rbx), %r12
+    movq %rbx, %rdi
+    leaq .Lfree_chan_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rax
+    jmp .Lce_done
+.Lce_invalid:
+    movq $-ERR_EINVAL, %rax
+.Lce_done:
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_chan_elem_size, .-lang_rt_chan_elem_size
 
 /* int64_t lang_rt_chan_send(int64_t chan, const void *value, uint64_t size) */
 .globl lang_rt_chan_send
 .type lang_rt_chan_send, @function
 lang_rt_chan_send:
+    xorl %r8d, %r8d           /* blocking */
+    jmp .Lchan_send_impl
+.size lang_rt_chan_send, .-lang_rt_chan_send
+
+/* int64_t lang_rt_chan_try_send(int64_t chan, const void *value,
+ *                               uint64_t size) */
+.globl lang_rt_chan_try_send
+.type lang_rt_chan_try_send, @function
+lang_rt_chan_try_send:
+    movl $1, %r8d             /* nonblocking */
+    jmp .Lchan_send_impl
+.size lang_rt_chan_try_send, .-lang_rt_chan_try_send
+
+/* Common send helper: rdi=chan, rsi=value, rdx=size, r8d=nonblock. */
+.Lchan_send_impl:
     pushq %rbx
     pushq %r12
     pushq %r13
     pushq %r14
     pushq %r15
+    pushq %rbp
+    subq $8, %rsp
+    movl %r8d, %ebp
     movq %rsi, %r13           /* value */
     movq %rdx, %r14           /* size */
     leaq lang_rt_chan_handles(%rip), %rsi
@@ -1856,6 +2196,13 @@ lang_rt_chan_send:
     testq %rax, %rax
     jz .Lcs_inval
     movq %rax, %r12
+    /* Typed channels require the exact fixed element size. */
+    movq CHAN_ELEM_SIZE(%r12), %rax
+    testq %rax, %rax
+    jz .Lcs_ptrcheck
+    cmpq %r14, %rax
+    jne .Lcs_badsize
+.Lcs_ptrcheck:
     testq %r14, %r14
     jz .Lcs_loop
     testq %r13, %r13
@@ -1909,6 +2256,8 @@ lang_rt_chan_send:
     xorl %ebx, %ebx
     jmp .Lcs_release
 .Lcs_full:
+    testl %ebp, %ebp
+    jnz .Lcs_full_nonblock
     movl CHAN_EPOCH(%r12), %ebx
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
@@ -1917,6 +2266,11 @@ lang_rt_chan_send:
     movq $-1, %rdx
     call lang_rt_futex_wait
     jmp .Lcs_loop
+.Lcs_full_nonblock:
+    leaq CHAN_LOCK(%r12), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EAGAIN, %rbx
+    jmp .Lcs_release
 .Lcs_closed:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
@@ -1926,6 +2280,9 @@ lang_rt_chan_send:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
     movq $-ERR_ENOMEM, %rbx
+    jmp .Lcs_release
+.Lcs_badsize:
+    movq $-ERR_EINVAL, %rbx
     jmp .Lcs_release
 .Lcs_fault:
     movq $-ERR_EFAULT, %rbx
@@ -1938,23 +2295,41 @@ lang_rt_chan_send:
 .Lcs_inval:
     movq $-ERR_EINVAL, %rax
 .Lcs_done:
+    addq $8, %rsp
+    popq %rbp
     popq %r15
     popq %r14
     popq %r13
     popq %r12
     popq %rbx
     ret
-.size lang_rt_chan_send, .-lang_rt_chan_send
 
 /* int64_t lang_rt_chan_recv(int64_t chan, void *out, uint64_t size) */
 .globl lang_rt_chan_recv
 .type lang_rt_chan_recv, @function
 lang_rt_chan_recv:
+    xorl %r8d, %r8d           /* blocking */
+    jmp .Lchan_recv_impl
+.size lang_rt_chan_recv, .-lang_rt_chan_recv
+
+/* int64_t lang_rt_chan_try_recv(int64_t chan, void *out, uint64_t size) */
+.globl lang_rt_chan_try_recv
+.type lang_rt_chan_try_recv, @function
+lang_rt_chan_try_recv:
+    movl $1, %r8d             /* nonblocking */
+    jmp .Lchan_recv_impl
+.size lang_rt_chan_try_recv, .-lang_rt_chan_try_recv
+
+/* Common recv helper: rdi=chan, rsi=out, rdx=size, r8d=nonblock. */
+.Lchan_recv_impl:
     pushq %rbx
     pushq %r12
     pushq %r13
     pushq %r14
     pushq %r15
+    pushq %rbp
+    subq $8, %rsp
+    movl %r8d, %ebp
     movq %rsi, %r13           /* out */
     movq %rdx, %r14           /* size */
     leaq lang_rt_chan_handles(%rip), %rsi
@@ -1962,6 +2337,12 @@ lang_rt_chan_recv:
     testq %rax, %rax
     jz .Lcr_inval
     movq %rax, %r12
+    movq CHAN_ELEM_SIZE(%r12), %rax
+    testq %rax, %rax
+    jz .Lcr_ptrcheck
+    cmpq %r14, %rax
+    jne .Lcr_badsize
+.Lcr_ptrcheck:
     testq %r14, %r14
     jz .Lcr_loop
     testq %r13, %r13
@@ -2013,6 +2394,8 @@ lang_rt_chan_recv:
 .Lcr_empty:
     cmpl $0, CHAN_STATE(%r12)
     jne .Lcr_closed_empty
+    testl %ebp, %ebp
+    jnz .Lcr_empty_nonblock
     movl CHAN_EPOCH(%r12), %ebx
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
@@ -2021,6 +2404,11 @@ lang_rt_chan_recv:
     movq $-1, %rdx
     call lang_rt_futex_wait
     jmp .Lcr_loop
+.Lcr_empty_nonblock:
+    leaq CHAN_LOCK(%r12), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EAGAIN, %rbx
+    jmp .Lcr_release
 .Lcr_closed_empty:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
@@ -2029,6 +2417,9 @@ lang_rt_chan_recv:
 .Lcr_mismatch:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
+    movq $-ERR_EINVAL, %rbx
+    jmp .Lcr_release
+.Lcr_badsize:
     movq $-ERR_EINVAL, %rbx
     jmp .Lcr_release
 .Lcr_fault:
@@ -2042,13 +2433,14 @@ lang_rt_chan_recv:
 .Lcr_inval:
     movq $-ERR_EINVAL, %rax
 .Lcr_done:
+    addq $8, %rsp
+    popq %rbp
     popq %r15
     popq %r14
     popq %r13
     popq %r12
     popq %rbx
     ret
-.size lang_rt_chan_recv, .-lang_rt_chan_recv
 
 /* int64_t lang_rt_chan_close(int64_t chan) */
 .globl lang_rt_chan_close
@@ -2161,6 +2553,916 @@ lang_rt_chan_destroy:
     popq %rbx
     ret
 .size lang_rt_chan_destroy, .-lang_rt_chan_destroy
+
+/* ===================================================================== */
+/* RwLock handles: reader/writer exclusion via spinlock + futex epoch     */
+/* ===================================================================== */
+
+/* int64_t lang_rt_rwlock_create(void) */
+.globl lang_rt_rwlock_create
+.type lang_rt_rwlock_create, @function
+lang_rt_rwlock_create:
+    pushq %rbx
+    movl $RW_STRUCT_BYTES, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lrwc_nomem
+    movq %rax, %rbx
+    movq $1, OBJ_REF(%rbx)
+    movl $0, RW_LOCK(%rbx)
+    movl $0, RW_STATE(%rbx)
+    movl $0, RW_READERS(%rbx)
+    movl $0, RW_WRITER(%rbx)
+    movl $0, RW_WAITERS(%rbx)
+    movl $0, RW_EPOCH(%rbx)
+    leaq lang_rt_rwlock_handles(%rip), %rdi
+    movq %rbx, %rsi
+    call .Lhandle_insert
+    cmpq $-1, %rax
+    je .Lrwc_full
+    popq %rbx
+    ret
+.Lrwc_full:
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+    movq $-ERR_EAGAIN, %rax
+    popq %rbx
+    ret
+.Lrwc_nomem:
+    movq $-ERR_ENOMEM, %rax
+    popq %rbx
+    ret
+.size lang_rt_rwlock_create, .-lang_rt_rwlock_create
+
+/* int64_t lang_rt_rwlock_read_lock(int64_t rwlock) */
+.globl lang_rt_rwlock_read_lock
+.type lang_rt_rwlock_read_lock, @function
+lang_rt_rwlock_read_lock:
+    pushq %rbx
+    pushq %r12
+    subq $8, %rsp
+    leaq lang_rt_rwlock_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lrl_invalid
+    movq %rax, %rbx
+.Lrl_loop:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $RW_DESTROYED, RW_STATE(%rbx)
+    je .Lrl_destroyed
+    cmpl $0, RW_WRITER(%rbx)
+    jne .Lrl_wait
+    cmpl $0, RW_WAITERS(%rbx)
+    jne .Lrl_wait
+    incl RW_READERS(%rbx)
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    xorl %r12d, %r12d
+    jmp .Lrl_release
+.Lrl_wait:
+    movl RW_EPOCH(%rbx), %r12d
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    leaq RW_EPOCH(%rbx), %rdi
+    movl %r12d, %esi
+    movq $-1, %rdx
+    call lang_rt_futex_wait
+    jmp .Lrl_loop
+.Lrl_destroyed:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, %r12
+.Lrl_release:
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rax
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.Lrl_invalid:
+    movq $-ERR_EINVAL, %rax
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_rwlock_read_lock, .-lang_rt_rwlock_read_lock
+
+/* int64_t lang_rt_rwlock_read_trylock(int64_t rwlock) */
+.globl lang_rt_rwlock_read_trylock
+.type lang_rt_rwlock_read_trylock, @function
+lang_rt_rwlock_read_trylock:
+    pushq %rbx
+    pushq %r12
+    subq $8, %rsp
+    leaq lang_rt_rwlock_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lrrt_invalid
+    movq %rax, %rbx
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $RW_DESTROYED, RW_STATE(%rbx)
+    je .Lrrt_destroyed
+    cmpl $0, RW_WRITER(%rbx)
+    jne .Lrrt_busy
+    cmpl $0, RW_WAITERS(%rbx)
+    jne .Lrrt_busy
+    incl RW_READERS(%rbx)
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    xorl %r12d, %r12d
+    jmp .Lrrt_release
+.Lrrt_busy:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EBUSY, %r12
+    jmp .Lrrt_release
+.Lrrt_destroyed:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, %r12
+.Lrrt_release:
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rax
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.Lrrt_invalid:
+    movq $-ERR_EINVAL, %rax
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_rwlock_read_trylock, .-lang_rt_rwlock_read_trylock
+
+/* int64_t lang_rt_rwlock_read_unlock(int64_t rwlock) */
+.globl lang_rt_rwlock_read_unlock
+.type lang_rt_rwlock_read_unlock, @function
+lang_rt_rwlock_read_unlock:
+    pushq %rbx
+    pushq %r12
+    subq $8, %rsp
+    leaq lang_rt_rwlock_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lru_invalid
+    movq %rax, %rbx
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $RW_DESTROYED, RW_STATE(%rbx)
+    je .Lru_inval_locked
+    cmpl $0, RW_READERS(%rbx)
+    je .Lru_inval_locked
+    decl RW_READERS(%rbx)
+    xorl %r12d, %r12d          /* wake flag */
+    cmpl $0, RW_READERS(%rbx)
+    jne .Lru_unlock
+    cmpl $0, RW_WAITERS(%rbx)
+    je .Lru_unlock
+    movl RW_EPOCH(%rbx), %eax
+    incl %eax
+    movl %eax, RW_EPOCH(%rbx)
+    movl $1, %r12d
+.Lru_unlock:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    testl %r12d, %r12d
+    jz .Lru_ok
+    leaq RW_EPOCH(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+.Lru_ok:
+    xorl %r12d, %r12d
+    jmp .Lru_release
+.Lru_inval_locked:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, %r12
+.Lru_release:
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rax
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.Lru_invalid:
+    movq $-ERR_EINVAL, %rax
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_rwlock_read_unlock, .-lang_rt_rwlock_read_unlock
+
+/* int64_t lang_rt_rwlock_write_lock(int64_t rwlock) */
+.globl lang_rt_rwlock_write_lock
+.type lang_rt_rwlock_write_lock, @function
+lang_rt_rwlock_write_lock:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    leaq lang_rt_rwlock_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lwl_invalid
+    movq %rax, %rbx
+    xorl %r12d, %r12d          /* counted in RW_WAITERS? */
+.Lwl_loop:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $RW_DESTROYED, RW_STATE(%rbx)
+    je .Lwl_destroyed
+    cmpl $0, RW_WRITER(%rbx)
+    jne .Lwl_wait
+    cmpl $0, RW_READERS(%rbx)
+    jne .Lwl_wait
+    movl $1, RW_WRITER(%rbx)
+    testl %r12d, %r12d
+    jz .Lwl_acquired
+    decl RW_WAITERS(%rbx)
+    xorl %r12d, %r12d
+.Lwl_acquired:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    xorl %r13d, %r13d
+    jmp .Lwl_release
+.Lwl_wait:
+    testl %r12d, %r12d
+    jnz .Lwl_counted
+    incl RW_WAITERS(%rbx)
+    movl $1, %r12d
+.Lwl_counted:
+    movl RW_EPOCH(%rbx), %r13d
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    leaq RW_EPOCH(%rbx), %rdi
+    movl %r13d, %esi
+    movq $-1, %rdx
+    call lang_rt_futex_wait
+    jmp .Lwl_loop
+.Lwl_destroyed:
+    testl %r12d, %r12d
+    jz .Lwl_destroyed_uncounted
+    decl RW_WAITERS(%rbx)
+.Lwl_destroyed_uncounted:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, %r13
+.Lwl_release:
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r13, %rax
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Lwl_invalid:
+    movq $-ERR_EINVAL, %rax
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_rwlock_write_lock, .-lang_rt_rwlock_write_lock
+
+/* int64_t lang_rt_rwlock_write_trylock(int64_t rwlock) */
+.globl lang_rt_rwlock_write_trylock
+.type lang_rt_rwlock_write_trylock, @function
+lang_rt_rwlock_write_trylock:
+    pushq %rbx
+    pushq %r12
+    subq $8, %rsp
+    leaq lang_rt_rwlock_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lrwt_invalid
+    movq %rax, %rbx
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $RW_DESTROYED, RW_STATE(%rbx)
+    je .Lrwt_destroyed
+    cmpl $0, RW_WRITER(%rbx)
+    jne .Lrwt_busy
+    cmpl $0, RW_READERS(%rbx)
+    jne .Lrwt_busy
+    cmpl $0, RW_WAITERS(%rbx)
+    jne .Lrwt_busy
+    movl $1, RW_WRITER(%rbx)
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    xorl %r12d, %r12d
+    jmp .Lrwt_release
+.Lrwt_busy:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EBUSY, %r12
+    jmp .Lrwt_release
+.Lrwt_destroyed:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, %r12
+.Lrwt_release:
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rax
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.Lrwt_invalid:
+    movq $-ERR_EINVAL, %rax
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_rwlock_write_trylock, .-lang_rt_rwlock_write_trylock
+
+/* int64_t lang_rt_rwlock_write_unlock(int64_t rwlock) */
+.globl lang_rt_rwlock_write_unlock
+.type lang_rt_rwlock_write_unlock, @function
+lang_rt_rwlock_write_unlock:
+    pushq %rbx
+    pushq %r12
+    subq $8, %rsp
+    leaq lang_rt_rwlock_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lwu_invalid
+    movq %rax, %rbx
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $RW_DESTROYED, RW_STATE(%rbx)
+    je .Lwu_inval_locked
+    cmpl $0, RW_WRITER(%rbx)
+    je .Lwu_inval_locked
+    movl $0, RW_WRITER(%rbx)
+    movl RW_EPOCH(%rbx), %eax
+    incl %eax
+    movl %eax, RW_EPOCH(%rbx)
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    leaq RW_EPOCH(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+    xorl %r12d, %r12d
+    jmp .Lwu_release
+.Lwu_inval_locked:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, %r12
+.Lwu_release:
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rax
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.Lwu_invalid:
+    movq $-ERR_EINVAL, %rax
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_rwlock_write_unlock, .-lang_rt_rwlock_write_unlock
+
+/* int64_t lang_rt_rwlock_destroy(int64_t rwlock) */
+.globl lang_rt_rwlock_destroy
+.type lang_rt_rwlock_destroy, @function
+lang_rt_rwlock_destroy:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %r12
+    leaq lang_rt_rwlock_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lrwd_invalid
+    movq %rax, %rbx
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $RW_DESTROYED, RW_STATE(%rbx)
+    je .Lrwd_already
+    cmpl $0, RW_READERS(%rbx)
+    jne .Lrwd_busy
+    cmpl $0, RW_WRITER(%rbx)
+    jne .Lrwd_busy
+    cmpl $0, RW_WAITERS(%rbx)
+    jne .Lrwd_busy
+    movl $RW_DESTROYED, RW_STATE(%rbx)
+    movl RW_EPOCH(%rbx), %eax
+    incl %eax
+    movl %eax, RW_EPOCH(%rbx)
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    leaq RW_EPOCH(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+    movq %r12, %rdi
+    leaq lang_rt_rwlock_handles(%rip), %rsi
+    movq %rbx, %rdx
+    call .Lhandle_unlink
+    testq %rax, %rax
+    jnz .Lrwd_unlink_failed
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release         /* drop table reference */
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release         /* drop operation reference */
+    xorl %eax, %eax
+    jmp .Lrwd_done
+.Lrwd_busy:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EBUSY, %r13
+    jmp .Lrwd_release_op
+.Lrwd_already:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, %r13
+    jmp .Lrwd_release_op
+.Lrwd_unlink_failed:
+    movq $-ERR_EINVAL, %r13
+.Lrwd_release_op:
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r13, %rax
+    jmp .Lrwd_done
+.Lrwd_invalid:
+    movq $-ERR_EINVAL, %rax
+.Lrwd_done:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_rwlock_destroy, .-lang_rt_rwlock_destroy
+
+/* ===================================================================== */
+/* Condvar handles: futex sequence epoch with mutex handoff              */
+/* ===================================================================== */
+
+/* int64_t lang_rt_cond_create(void) */
+.globl lang_rt_cond_create
+.type lang_rt_cond_create, @function
+lang_rt_cond_create:
+    pushq %rbx
+    movl $COND_STRUCT_BYTES, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lcondc_nomem
+    movq %rax, %rbx
+    movq $1, OBJ_REF(%rbx)
+    movl $0, COND_LOCK(%rbx)
+    movl $0, COND_STATE(%rbx)
+    movl $0, COND_SEQ(%rbx)
+    movl $0, COND_WAITERS(%rbx)
+    leaq lang_rt_cond_handles(%rip), %rdi
+    movq %rbx, %rsi
+    call .Lhandle_insert
+    cmpq $-1, %rax
+    je .Lcondc_full
+    popq %rbx
+    ret
+.Lcondc_full:
+    movq %rbx, %rdi
+    leaq .Lfree_cond_obj(%rip), %rsi
+    call .Lobj_release
+    movq $-ERR_EAGAIN, %rax
+    popq %rbx
+    ret
+.Lcondc_nomem:
+    movq $-ERR_ENOMEM, %rax
+    popq %rbx
+    ret
+.size lang_rt_cond_create, .-lang_rt_cond_create
+
+/* int64_t lang_rt_cond_signal(int64_t cond) */
+.globl lang_rt_cond_signal
+.type lang_rt_cond_signal, @function
+lang_rt_cond_signal:
+    pushq %rbx
+    leaq lang_rt_cond_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lcsig_invalid
+    movq %rax, %rbx
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $COND_DESTROYED, COND_STATE(%rbx)
+    je .Lcsig_destroyed
+    incl COND_SEQ(%rbx)
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    leaq COND_SEQ(%rbx), %rdi
+    movl $1, %esi
+    call lang_rt_futex_wake
+    movq %rbx, %rdi
+    leaq .Lfree_cond_obj(%rip), %rsi
+    call .Lobj_release
+    xorl %eax, %eax
+    popq %rbx
+    ret
+.Lcsig_destroyed:
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq %rbx, %rdi
+    leaq .Lfree_cond_obj(%rip), %rsi
+    call .Lobj_release
+    movq $-ERR_EINVAL, %rax
+    popq %rbx
+    ret
+.Lcsig_invalid:
+    movq $-ERR_EINVAL, %rax
+    popq %rbx
+    ret
+.size lang_rt_cond_signal, .-lang_rt_cond_signal
+
+/* int64_t lang_rt_cond_broadcast(int64_t cond) */
+.globl lang_rt_cond_broadcast
+.type lang_rt_cond_broadcast, @function
+lang_rt_cond_broadcast:
+    pushq %rbx
+    leaq lang_rt_cond_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lcb_invalid
+    movq %rax, %rbx
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $COND_DESTROYED, COND_STATE(%rbx)
+    je .Lcb_destroyed
+    incl COND_SEQ(%rbx)
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    leaq COND_SEQ(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+    movq %rbx, %rdi
+    leaq .Lfree_cond_obj(%rip), %rsi
+    call .Lobj_release
+    xorl %eax, %eax
+    popq %rbx
+    ret
+.Lcb_destroyed:
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq %rbx, %rdi
+    leaq .Lfree_cond_obj(%rip), %rsi
+    call .Lobj_release
+    movq $-ERR_EINVAL, %rax
+    popq %rbx
+    ret
+.Lcb_invalid:
+    movq $-ERR_EINVAL, %rax
+    popq %rbx
+    ret
+.size lang_rt_cond_broadcast, .-lang_rt_cond_broadcast
+
+/* int64_t lang_rt_cond_wait(int64_t cond, int64_t mutex) */
+.globl lang_rt_cond_wait
+.type lang_rt_cond_wait, @function
+lang_rt_cond_wait:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsi, %r13            /* mutex handle (must be held) */
+    leaq lang_rt_cond_handles(%rip), %rsi
+    call .Lhandle_acquire      /* rdi = cond handle */
+    testq %rax, %rax
+    jz .Lcw_invalid
+    movq %rax, %rbx
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $COND_DESTROYED, COND_STATE(%rbx)
+    je .Lcw_destroyed_locked
+    movl COND_SEQ(%rbx), %r14d
+    incl COND_WAITERS(%rbx)
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq %r13, %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lcw_unlock_mutex_failed
+.Lcw_wait_loop:
+    leaq COND_SEQ(%rbx), %rdi
+    movl %r14d, %esi
+    movq $-1, %rdx
+    call lang_rt_futex_wait
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $COND_DESTROYED, COND_STATE(%rbx)
+    je .Lcw_destroyed_waiting
+    movl COND_SEQ(%rbx), %eax
+    cmpl %r14d, %eax
+    jne .Lcw_notified
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    jmp .Lcw_wait_loop
+.Lcw_notified:
+    decl COND_WAITERS(%rbx)
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq %r13, %rdi
+    call lang_rt_mutex_lock
+    movq %rax, %r12
+    jmp .Lcw_release
+.Lcw_unlock_mutex_failed:
+    movq %rax, %r12
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    decl COND_WAITERS(%rbx)
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    jmp .Lcw_release
+.Lcw_destroyed_locked:
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, %r12
+    jmp .Lcw_release
+.Lcw_destroyed_waiting:
+    /* Defensive: destroy should fail with -EBUSY while waiters > 0. */
+    decl COND_WAITERS(%rbx)
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, %r12
+.Lcw_release:
+    movq %rbx, %rdi
+    leaq .Lfree_cond_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rax
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Lcw_invalid:
+    movq $-ERR_EINVAL, %rax
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_cond_wait, .-lang_rt_cond_wait
+
+/* int64_t lang_rt_cond_destroy(int64_t cond) */
+.globl lang_rt_cond_destroy
+.type lang_rt_cond_destroy, @function
+lang_rt_cond_destroy:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %r12
+    leaq lang_rt_cond_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lcondd_invalid
+    movq %rax, %rbx
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $COND_DESTROYED, COND_STATE(%rbx)
+    je .Lcondd_already
+    cmpl $0, COND_WAITERS(%rbx)
+    jne .Lcondd_busy
+    movl $COND_DESTROYED, COND_STATE(%rbx)
+    movl COND_SEQ(%rbx), %eax
+    incl %eax
+    movl %eax, COND_SEQ(%rbx)
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    leaq COND_SEQ(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+    movq %r12, %rdi
+    leaq lang_rt_cond_handles(%rip), %rsi
+    movq %rbx, %rdx
+    call .Lhandle_unlink
+    testq %rax, %rax
+    jnz .Lcondd_unlink_failed
+    movq %rbx, %rdi
+    leaq .Lfree_cond_obj(%rip), %rsi
+    call .Lobj_release         /* drop table reference */
+    movq %rbx, %rdi
+    leaq .Lfree_cond_obj(%rip), %rsi
+    call .Lobj_release         /* drop operation reference */
+    xorl %eax, %eax
+    jmp .Lcondd_done
+.Lcondd_busy:
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EBUSY, %r13
+    jmp .Lcondd_release_op
+.Lcondd_already:
+    leaq COND_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, %r13
+    jmp .Lcondd_release_op
+.Lcondd_unlink_failed:
+    movq $-ERR_EINVAL, %r13
+.Lcondd_release_op:
+    movq %rbx, %rdi
+    leaq .Lfree_cond_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r13, %rax
+    jmp .Lcondd_done
+.Lcondd_invalid:
+    movq $-ERR_EINVAL, %rax
+.Lcondd_done:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_cond_destroy, .-lang_rt_cond_destroy
+
+/* ===================================================================== */
+/* Once handles: atomic state transitions + futex completion wake        */
+/* ===================================================================== */
+
+/* int64_t lang_rt_once_create(void) */
+.globl lang_rt_once_create
+.type lang_rt_once_create, @function
+lang_rt_once_create:
+    pushq %rbx
+    movl $ONCE_STRUCT_BYTES, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Loncec_nomem
+    movq %rax, %rbx
+    movq $1, OBJ_REF(%rbx)
+    movl $0, ONCE_STATE(%rbx)
+    leaq lang_rt_once_handles(%rip), %rdi
+    movq %rbx, %rsi
+    call .Lhandle_insert
+    cmpq $-1, %rax
+    je .Loncec_full
+    popq %rbx
+    ret
+.Loncec_full:
+    movq %rbx, %rdi
+    leaq .Lfree_once_obj(%rip), %rsi
+    call .Lobj_release
+    movq $-ERR_EAGAIN, %rax
+    popq %rbx
+    ret
+.Loncec_nomem:
+    movq $-ERR_ENOMEM, %rax
+    popq %rbx
+    ret
+.size lang_rt_once_create, .-lang_rt_once_create
+
+/* int64_t lang_rt_once_call(int64_t once, void (*init)(void *), void *arg) */
+.globl lang_rt_once_call
+.type lang_rt_once_call, @function
+lang_rt_once_call:
+    testq %rsi, %rsi
+    jz .Loc_bad_early
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsi, %r12           /* init fn */
+    movq %rdx, %r13           /* arg */
+    leaq lang_rt_once_handles(%rip), %rsi
+    call .Lhandle_acquire     /* rdi = once handle */
+    testq %rax, %rax
+    jz .Loc_invalid
+    movq %rax, %rbx
+.Loc_retry:
+    movl ONCE_STATE(%rbx), %eax
+    cmpl $ONCE_DESTROYED, %eax
+    je .Loc_destroyed
+    cmpl $2, %eax
+    je .Loc_already
+    cmpl $1, %eax
+    je .Loc_wait
+    testl %eax, %eax
+    jnz .Loc_wait
+    movl $1, %edx
+    lock cmpxchgl %edx, ONCE_STATE(%rbx)
+    jne .Loc_retry
+    /* We won initialization: run init(arg) without holding any lock. */
+    movq %r13, %rdi
+    call *%r12
+    /* Release-store completed state and wake all waiters. */
+    movl $2, %eax
+    xchgl %eax, ONCE_STATE(%rbx)
+    leaq ONCE_STATE(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+    xorl %r14d, %r14d
+    jmp .Loc_release
+.Loc_wait:
+    leaq ONCE_STATE(%rbx), %rdi
+    movl %eax, %esi
+    movq $-1, %rdx
+    call lang_rt_futex_wait
+    jmp .Loc_retry
+.Loc_already:
+    xorl %r14d, %r14d
+    jmp .Loc_release
+.Loc_destroyed:
+    movq $-ERR_EINVAL, %r14
+.Loc_release:
+    movq %rbx, %rdi
+    leaq .Lfree_once_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r14, %rax
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Loc_invalid:
+    movq $-ERR_EINVAL, %rax
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Loc_bad_early:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size lang_rt_once_call, .-lang_rt_once_call
+
+/* int64_t lang_rt_once_destroy(int64_t once) */
+.globl lang_rt_once_destroy
+.type lang_rt_once_destroy, @function
+lang_rt_once_destroy:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %r12
+    leaq lang_rt_once_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lod_invalid
+    movq %rax, %rbx
+.Lod_retry:
+    movl ONCE_STATE(%rbx), %eax
+    cmpl $ONCE_DESTROYED, %eax
+    je .Lod_already
+    cmpl $1, %eax
+    je .Lod_busy
+    movl $ONCE_DESTROYED, %edx
+    lock cmpxchgl %edx, ONCE_STATE(%rbx)
+    jne .Lod_retry
+    leaq ONCE_STATE(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+    movq %r12, %rdi
+    leaq lang_rt_once_handles(%rip), %rsi
+    movq %rbx, %rdx
+    call .Lhandle_unlink
+    testq %rax, %rax
+    jnz .Lod_unlink_failed
+    movq %rbx, %rdi
+    leaq .Lfree_once_obj(%rip), %rsi
+    call .Lobj_release         /* drop table reference */
+    movq %rbx, %rdi
+    leaq .Lfree_once_obj(%rip), %rsi
+    call .Lobj_release         /* drop operation reference */
+    xorl %eax, %eax
+    jmp .Lod_done
+.Lod_busy:
+    movq $-ERR_EBUSY, %r13
+    jmp .Lod_release_op
+.Lod_already:
+    movq $-ERR_EINVAL, %r13
+    jmp .Lod_release_op
+.Lod_unlink_failed:
+    movq $-ERR_EINVAL, %r13
+.Lod_release_op:
+    movq %rbx, %rdi
+    leaq .Lfree_once_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r13, %rax
+    jmp .Lod_done
+.Lod_invalid:
+    movq $-ERR_EINVAL, %rax
+.Lod_done:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_once_destroy, .-lang_rt_once_destroy
 
 /* ===================================================================== */
 /* OS threads and tasks: raw clone(2) with CLONE_THREAD + futex join      */

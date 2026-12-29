@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Self-test for the shared ABI-versioned librt (task #13, ABI v2).
+"""Self-test for the shared ABI-versioned librt (task #13, ABI v3).
 
 Assembles src/runtime/librt_x64.S plus tests/runtime/selftest_x64.S and
 tests/runtime/stress_x64.S with GNU `as` and links them directly with GNU
 `ld` (no libc, no CRT, no C compiler), then runs the test programs in many
 modes and checks stdout/stderr/exit status, traps, ABI version, the exported
-symbol table, atomics/futex, concurrent thread/mutex/channel/task behavior,
-handle-table race stress, and thread stack guard-page layout/unmapping.
+symbol table, 8/16/32/64-bit atomics and ordering validation, futex
+wait/wake, concurrent thread/mutex/channel/task behavior, nonblocking and
+typed channels, RwLock/condvar/once primitives, handle-table race stress,
+and thread stack guard-page layout/unmapping.
 
 Usage:
     python3 tests/runtime/test_librt.py
@@ -185,6 +187,10 @@ def main():
             ("M", 0, b"mutex-ok\n", b""),
             ("C", 0, b"chan-ok\n", b""),
             ("K", 0, b"tasks-ok\n", b""),
+            ("A", 0, b"atomics2-ok\n", b""),
+            ("N", 0, b"chan2-ok\n", b""),
+            ("W", 0, b"rwlock-ok\n", b""),
+            ("V", 0, b"sync-ok\n", b""),
             ("R", 0, b"race-ok\n", b""),
             ("t", 101, b"", b"lang: runtime error [R0001]: boom\n"),
             ("f", 101, b"",

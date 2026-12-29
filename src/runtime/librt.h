@@ -1,4 +1,4 @@
-/* librt.h — Lang shared runtime ABI (ABI version 2, x86-64 Linux).
+/* librt.h — Lang shared runtime ABI (ABI version 3, x86-64 Linux).
  *
  * This header is the single source of truth for the versioned runtime ABI
  * shared by the direct x86-64 backend and the LLVM backend.  The freestanding
@@ -20,20 +20,22 @@
  *   - A trap writes one line "lang: runtime error [R####]: msg\n" to stderr
  *     (plus active frame lines, if any), then exits with status 101.
  *   - lang_rt_fatal writes "lang: runtime error: msg\n" and exits 1.
- *   - ABI v2 implements the concurrency surface: 64-bit atomics, raw futex
- *     wait/wake, clone(2)-backed OS threads, futex mutexes, bounded
- *     channels, and structured tasks with cooperative cancellation.  The
- *     allocator and frame/backtrace stack are thread-safe / thread-local.
- *     Handles are non-negative opaque 64-bit tokens encoding a 256-entry
- *     slot index plus a per-slot generation counter (so stale handles do
- *     not alias reused slots); negative results are Linux errno values
- *     (e.g. -22 = -EINVAL).
+ *   - ABI v3 implements the concurrency surface: 8/16/32/64-bit atomics
+ *     with explicit ordering validation, raw futex wait/wake, clone(2)-backed
+ *     OS threads, futex mutexes, RwLocks, condvars, once, bounded and typed
+ *     channels with nonblocking try ops, and structured tasks with
+ *     cooperative cancellation.  The allocator and frame/backtrace stack are
+ *     thread-safe / thread-local.  Handles are non-negative opaque 64-bit
+ *     tokens encoding a 1024-entry slot index plus a per-slot generation
+ *     counter (so stale handles do not alias reused slots); negative results
+ *     are Linux errno values (e.g. -22 = -EINVAL).
  *   - Handle-table lookups take an internal table lock and acquire a
  *     temporary reference on the object; destroy/join unlink the slot and
  *     drop the table reference, and memory is freed only when the last
  *     reference is released.  Concurrent lookup/destroy/join/cancel and
  *     channel operations are therefore memory-safe; double join/destroy
- *     returns -EINVAL (or -EBUSY for destroy of a live mutex).
+ *     returns -EINVAL (or -EBUSY for delete/destroy of a live/in-use
+ *     mutex, rwlock, condvar, or open channel).
  *
  * Do not change an existing signature or struct layout without bumping
  * LANG_RT_ABI_VERSION.
@@ -48,8 +50,8 @@
 extern "C" {
 #endif
 
-#define LANG_RT_ABI_VERSION 2u
-#define LANG_RT_ABI_VERSION_MAJOR 2u
+#define LANG_RT_ABI_VERSION 3u
+#define LANG_RT_ABI_VERSION_MAJOR 3u
 #define LANG_RT_ABI_VERSION_MINOR 0u
 
 #define LANG_RT_TRAP_EXIT_CODE 101
@@ -73,7 +75,10 @@ extern "C" {
 #define LANG_RT_ENODATA 61
 #define LANG_RT_ECANCELED 125
 
-/* Lang atomic orderings (0..4) accepted by the atomic entry points. */
+/* Lang atomic orderings (0..4) accepted by the atomic entry points.
+ * Ordering values outside 0..4 are rejected with -EINVAL.  Pure loads
+ * accept Relaxed/Acquire/SeqCst; pure stores accept Relaxed/Release/SeqCst;
+ * read-modify-write ops (cas/swap/fetch_*) accept all five orderings. */
 #define LANG_RT_ORDERING_RELAXED 0u
 #define LANG_RT_ORDERING_ACQUIRE 1u
 #define LANG_RT_ORDERING_RELEASE 2u
@@ -228,22 +233,75 @@ void lang_rt_frame_reset(void);
 void lang_rt_backtrace_print(int fd);
 
 /* ---------------------------------------------------------------------- */
-/* Atomics (64-bit, x86-64; all orderings 0..4 accepted)                  */
+/* Atomics (8/16/32/64-bit, x86-64; explicit ordering validation)         */
 /* ---------------------------------------------------------------------- */
 
 /* load returns the loaded value. store returns 0. cas/swap/fetch_* return
- * the previously observed value (cas: compare result to expected). */
+ * the previously observed value (cas: compare result to expected; success
+ * is when the returned value equals the expected value truncated to the
+ * operation width).  Narrow (i8/i16/i32) results are zero-extended from the
+ * operand width; store/CAS/RMW operands are truncated to the width.
+ * Invalid orderings return -EINVAL without accessing memory. */
+int64_t lang_rt_atomic_load_i8(const void *ptr, uint32_t ordering);
+int64_t lang_rt_atomic_load_i16(const void *ptr, uint32_t ordering);
+int64_t lang_rt_atomic_load_i32(const void *ptr, uint32_t ordering);
 int64_t lang_rt_atomic_load_i64(const void *ptr, uint32_t ordering);
-int64_t lang_rt_atomic_store_i64(void *ptr, int64_t value,
-                                 uint32_t ordering);
+int64_t lang_rt_atomic_store_i8(void *ptr, int64_t value, uint32_t ordering);
+int64_t lang_rt_atomic_store_i16(void *ptr, int64_t value, uint32_t ordering);
+int64_t lang_rt_atomic_store_i32(void *ptr, int64_t value, uint32_t ordering);
+int64_t lang_rt_atomic_store_i64(void *ptr, int64_t value, uint32_t ordering);
+int64_t lang_rt_atomic_cas_i8(void *ptr, int64_t expected, int64_t desired,
+                              uint32_t ordering);
+int64_t lang_rt_atomic_cas_i16(void *ptr, int64_t expected, int64_t desired,
+                               uint32_t ordering);
+int64_t lang_rt_atomic_cas_i32(void *ptr, int64_t expected, int64_t desired,
+                               uint32_t ordering);
 int64_t lang_rt_atomic_cas_i64(void *ptr, int64_t expected, int64_t desired,
                                uint32_t ordering);
+int64_t lang_rt_atomic_fetch_add_i8(void *ptr, int64_t delta,
+                                    uint32_t ordering);
+int64_t lang_rt_atomic_fetch_add_i16(void *ptr, int64_t delta,
+                                     uint32_t ordering);
+int64_t lang_rt_atomic_fetch_add_i32(void *ptr, int64_t delta,
+                                     uint32_t ordering);
 int64_t lang_rt_atomic_fetch_add_i64(void *ptr, int64_t delta,
+                                     uint32_t ordering);
+int64_t lang_rt_atomic_fetch_sub_i8(void *ptr, int64_t delta,
+                                    uint32_t ordering);
+int64_t lang_rt_atomic_fetch_sub_i16(void *ptr, int64_t delta,
+                                     uint32_t ordering);
+int64_t lang_rt_atomic_fetch_sub_i32(void *ptr, int64_t delta,
                                      uint32_t ordering);
 int64_t lang_rt_atomic_fetch_sub_i64(void *ptr, int64_t delta,
                                      uint32_t ordering);
-int64_t lang_rt_atomic_swap_i64(void *ptr, int64_t value,
-                                uint32_t ordering);
+int64_t lang_rt_atomic_swap_i8(void *ptr, int64_t value, uint32_t ordering);
+int64_t lang_rt_atomic_swap_i16(void *ptr, int64_t value, uint32_t ordering);
+int64_t lang_rt_atomic_swap_i32(void *ptr, int64_t value, uint32_t ordering);
+int64_t lang_rt_atomic_swap_i64(void *ptr, int64_t value, uint32_t ordering);
+int64_t lang_rt_atomic_fetch_and_i8(void *ptr, int64_t value,
+                                    uint32_t ordering);
+int64_t lang_rt_atomic_fetch_and_i16(void *ptr, int64_t value,
+                                     uint32_t ordering);
+int64_t lang_rt_atomic_fetch_and_i32(void *ptr, int64_t value,
+                                     uint32_t ordering);
+int64_t lang_rt_atomic_fetch_and_i64(void *ptr, int64_t value,
+                                     uint32_t ordering);
+int64_t lang_rt_atomic_fetch_or_i8(void *ptr, int64_t value,
+                                   uint32_t ordering);
+int64_t lang_rt_atomic_fetch_or_i16(void *ptr, int64_t value,
+                                    uint32_t ordering);
+int64_t lang_rt_atomic_fetch_or_i32(void *ptr, int64_t value,
+                                    uint32_t ordering);
+int64_t lang_rt_atomic_fetch_or_i64(void *ptr, int64_t value,
+                                    uint32_t ordering);
+int64_t lang_rt_atomic_fetch_xor_i8(void *ptr, int64_t value,
+                                    uint32_t ordering);
+int64_t lang_rt_atomic_fetch_xor_i16(void *ptr, int64_t value,
+                                     uint32_t ordering);
+int64_t lang_rt_atomic_fetch_xor_i32(void *ptr, int64_t value,
+                                     uint32_t ordering);
+int64_t lang_rt_atomic_fetch_xor_i64(void *ptr, int64_t value,
+                                     uint32_t ordering);
 
 /* ---------------------------------------------------------------------- */
 /* Raw futex(2) wrappers (32-bit futex word at addr)                      */
@@ -295,12 +353,23 @@ int64_t lang_rt_mutex_destroy(int64_t mutex);
 /* ---------------------------------------------------------------------- */
 
 /* capacity is the maximum number of queued messages (1..2^31-1).
- * send/recv copy exactly size bytes; recv size must equal the queued
- * message size (otherwise -EINVAL and the message stays queued).
- * Blocking send waits when full; blocking recv waits when empty. */
+ * create() is untyped: send/recv carry arbitrary size and recv size must
+ * equal the queued message size (otherwise -EINVAL and the message stays
+ * queued).  create_typed(capacity, elem_size) creates a channel with a
+ * fixed element size (1..2^31-1): every send/try_send/recv/try_recv must
+ * pass exactly elem_size (otherwise -EINVAL before queueing/blocking).
+ * elem_size() returns 0 for untyped channels, the fixed size for typed
+ * channels, or -EINVAL for invalid handles.
+ * Blocking send waits when full and blocking recv waits when empty;
+ * try_send/try_recv never block and return -EAGAIN when full/empty-open
+ * (closed semantics match blocking ops). */
 int64_t lang_rt_chan_create(uint64_t capacity);
+int64_t lang_rt_chan_create_typed(uint64_t capacity, uint64_t elem_size);
+int64_t lang_rt_chan_elem_size(int64_t chan);
 int64_t lang_rt_chan_send(int64_t chan, const void *value, uint64_t size);
 int64_t lang_rt_chan_recv(int64_t chan, void *out, uint64_t size);
+int64_t lang_rt_chan_try_send(int64_t chan, const void *value, uint64_t size);
+int64_t lang_rt_chan_try_recv(int64_t chan, void *out, uint64_t size);
 /* close wakes all waiters; idempotent. send on closed = -EPIPE;
  * recv on closed+empty = -ENODATA; buffered messages remain drainable. */
 int64_t lang_rt_chan_close(int64_t chan);
@@ -310,6 +379,55 @@ int64_t lang_rt_chan_close(int64_t chan);
  * operation releases its reference.  Losing duplicate destroys return
  * -EINVAL. */
 int64_t lang_rt_chan_destroy(int64_t chan);
+
+/* ---------------------------------------------------------------------- */
+/* RwLocks (futex/spinlock-based handle rwlocks, reader/writer exclusion) */
+/* ---------------------------------------------------------------------- */
+
+/* create returns a rwlock handle >=0 or negative errno.
+ * read_lock/write_lock block until the lock is acquired; read_trylock/
+ * write_trylock return 0 on success or -EBUSY if unavailable.  Multiple
+ * readers may hold the read side concurrently; a writer requires exclusive
+ * access.  A pending writer blocks new readers to reduce starvation (best
+ * effort, not a strict fairness guarantee).  Unlock returns 0 or -EINVAL.
+ * destroy requires no active readers/writer/waiters: returns 0, -EBUSY if
+ * in use, or -EINVAL for invalid/stale/destroyed handles. */
+int64_t lang_rt_rwlock_create(void);
+int64_t lang_rt_rwlock_read_lock(int64_t rwlock);
+int64_t lang_rt_rwlock_read_trylock(int64_t rwlock);
+int64_t lang_rt_rwlock_read_unlock(int64_t rwlock);
+int64_t lang_rt_rwlock_write_lock(int64_t rwlock);
+int64_t lang_rt_rwlock_write_trylock(int64_t rwlock);
+int64_t lang_rt_rwlock_write_unlock(int64_t rwlock);
+int64_t lang_rt_rwlock_destroy(int64_t rwlock);
+
+/* ---------------------------------------------------------------------- */
+/* Condvars (futex epoch waits; used with a mutex handle)                 */
+/* ---------------------------------------------------------------------- */
+
+/* cond_wait(cond, mutex) atomically snapshots the condvar sequence,
+ * releases mutex (must be held by caller), waits for signal/broadcast, and
+ * re-acquires mutex before returning.  May spuriously wake: callers must
+ * re-check their predicate in a loop.  signal wakes one waiter, broadcast
+ * wakes all.  destroy requires no waiters (returns -EBUSY otherwise). */
+int64_t lang_rt_cond_create(void);
+int64_t lang_rt_cond_wait(int64_t cond, int64_t mutex);
+int64_t lang_rt_cond_signal(int64_t cond);
+int64_t lang_rt_cond_broadcast(int64_t cond);
+int64_t lang_rt_cond_destroy(int64_t cond);
+
+/* ---------------------------------------------------------------------- */
+/* Once (one-time initialization, blocking concurrent callers)            */
+/* ---------------------------------------------------------------------- */
+
+/* once_call runs init(arg) exactly once across all callers of the handle;
+ * concurrent callers block until init returns (or the once is destroyed).
+ * init == NULL returns -EINVAL without running.  destroy returns -EBUSY
+ * while init is running, otherwise unlinks the handle; calls racing a
+ * successful destroy return -EINVAL. */
+int64_t lang_rt_once_create(void);
+int64_t lang_rt_once_call(int64_t once, void (*init)(void *), void *arg);
+int64_t lang_rt_once_destroy(int64_t once);
 
 /* ---------------------------------------------------------------------- */
 /* Tasks (OS thread per task + cooperative cancellation)                  */
