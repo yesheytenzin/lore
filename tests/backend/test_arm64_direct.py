@@ -34,6 +34,7 @@ BACKEND_C = [
     SRC / "backend" / "arm64.c",
     SRC / "backend" / "arm64_direct.c",
     SRC / "backend" / "dwarf_line.c",
+    SRC / "backend" / "dwarf_info.c",
 ]
 FRONTEND_C = sorted((SRC / "frontend").glob("*.c"))
 IR_C = [
@@ -171,7 +172,9 @@ def check_object(data: bytes):
     sections = parse_sections(data, hdr)
     names = [s["name"] for s in sections]
     for want in ("", ".text", ".data", ".bss", ".symtab", ".strtab",
-                 ".shstrtab", ".rela.text", ".note.GNU-stack", ".debug_line"):
+                 ".shstrtab", ".rela.text", ".note.GNU-stack",
+                 ".debug_line", ".debug_info", ".debug_abbrev",
+                 ".debug_str", ".eh_frame"):
         if want not in names:
             fail(f"object missing section {want!r}: {names}")
     by_name = {s["name"]: s for s in sections}
@@ -185,9 +188,15 @@ def check_object(data: bytes):
         fail(".bss must be NOBITS")
     if ".rela.data" in names:
         fail("unexpected .rela.data: ARM64 data has no absolute relocations")
-    dbg = by_name[".debug_line"]
-    if dbg["type"] != 1 or dbg["flags"] != 0 or dbg["size"] == 0:
-        fail(f"bad .debug_line section metadata: {dbg}")
+    for secname in (".debug_line", ".debug_info", ".debug_abbrev",
+                    ".debug_str"):
+        dbg = by_name[secname]
+        if dbg["type"] != 1 or dbg["flags"] != 0 or dbg["size"] == 0:
+            fail(f"bad {secname} section metadata: {dbg}")
+    ehf = by_name[".eh_frame"]
+    if ehf["type"] != 1 or ehf["flags"] != 0 or ehf["size"] == 0 or \
+            ehf["align"] != 8:
+        fail(f"bad .eh_frame section metadata: {ehf}")
     rela = by_name[".rela.text"]
     if rela["type"] != 4 or rela["entsize"] != 24:
         fail("bad .rela.text")
@@ -209,21 +218,29 @@ def check_executable(data: bytes):
         fail(f"exe e_type={hdr['type']}, expected ET_EXEC")
     if hdr["phoff"] != 64 or hdr["shentsize"] != 64:
         fail("freestanding executable header layout unexpected")
-    if hdr["shoff"] == 0 or hdr["shnum"] != 7 or hdr["shstrndx"] != 6:
+    if hdr["shoff"] == 0 or hdr["shnum"] != 11 or hdr["shstrndx"] != 10:
         fail(f"executable section metadata unexpected: "
              f"shoff={hdr['shoff']} shnum={hdr['shnum']} "
              f"shstrndx={hdr['shstrndx']}")
     sections = parse_sections(data, hdr)
     names = [s["name"] for s in sections]
     want_names = ["", ".text", ".rodata", ".data", ".bss", ".debug_line",
+                  ".debug_info", ".debug_abbrev", ".debug_str", ".eh_frame",
                   ".shstrtab"]
     if names != want_names:
         fail(f"executable section names {names}, expected {want_names}")
     by_name = {s["name"]: s for s in sections}
-    if by_name[".debug_line"]["type"] != 1 or \
-            by_name[".debug_line"]["flags"] != 0 or \
-            by_name[".debug_line"]["size"] == 0:
-        fail(f"bad executable .debug_line: {by_name['.debug_line']}")
+    for secname in (".debug_line", ".debug_info", ".debug_abbrev",
+                    ".debug_str"):
+        if by_name[secname]["type"] != 1 or \
+                by_name[secname]["flags"] != 0 or \
+                by_name[secname]["size"] == 0:
+            fail(f"bad executable {secname}: {by_name[secname]}")
+    if by_name[".eh_frame"]["type"] != 1 or \
+            by_name[".eh_frame"]["flags"] != 0 or \
+            by_name[".eh_frame"]["size"] == 0 or \
+            by_name[".eh_frame"]["align"] != 8:
+        fail(f"bad executable .eh_frame: {by_name['.eh_frame']}")
     if by_name[".text"]["flags"] != 0x6 or by_name[".text"]["size"] == 0:
         fail(f"bad executable .text: {by_name['.text']}")
     phdrs = parse_phdrs(data, hdr)
@@ -264,7 +281,8 @@ def check_readelf(tmp: Path, obj: Path, exe: Path):
     if res.returncode != 0:
         fail(f"readelf object sections failed: {res.stderr}")
     for marker in (".text", ".data", ".bss", ".symtab", ".rela.text",
-                   ".note.GNU-stack", ".debug_line", "main",
+                   ".note.GNU-stack", ".debug_line", ".debug_info",
+                   ".debug_abbrev", ".debug_str", ".eh_frame", "main",
                    "R_AARCH64_CALL26", "R_AARCH64_ADR_PRE",
                    "R_AARCH64_ADD_ABS"):
         if marker not in res.stdout:
@@ -297,6 +315,97 @@ def readelf_rawline(path: Path) -> str:
     if res.returncode != 0:
         fail(f"readelf --debug-dump=rawline failed: {res.stderr}")
     return res.stdout
+
+
+def readelf_info_frames_fail(path: Path, what: str) -> str:
+    readelf = shutil.which("readelf")
+    if not readelf:
+        return ""
+    res = run([readelf, f"--debug-dump={what}", str(path)])
+    if res.returncode != 0:
+        fail(f"readelf --debug-dump={what} failed for {path.name}: "
+             f"{res.stderr}")
+    return res.stdout
+
+
+def check_dwarf_info_unwind(path: Path, executable: bool):
+    readelf = shutil.which("readelf")
+    if not readelf:
+        return
+    info = readelf_info_frames_fail(path, "info")
+    for marker in ("Version:       4", "DW_TAG_compile_unit",
+                   "DW_TAG_subprogram", "DW_AT_name", "DW_AT_low_pc",
+                   "DW_AT_high_pc", "DW_AT_decl_file", "DW_AT_decl_line",
+                   "DW_AT_frame_base", "DW_OP_call_frame_cfa"):
+        if marker not in info:
+            fail(f"{path.name}: .debug_info missing {marker!r}:\n"
+                 f"{info[:2000]}")
+    for fn in ("add", "main"):
+        if f": {fn}" not in info:
+            fail(f"{path.name}: .debug_info missing subprogram {fn!r}:\n"
+                 f"{info}")
+    if "debug-sample.lore" not in info:
+        fail(f"{path.name}: .debug_info missing file name:\n{info}")
+    addrs = [int(a, 16) for a in
+             re.findall(r"DW_AT_low_pc\s*:\s*(0x[0-9a-fA-F]+)", info)]
+    if not addrs:
+        fail(f"{path.name}: no .debug_info low_pc values")
+    if executable:
+        if any(a < 0x400000 for a in addrs):
+            fail(f"{path.name}: executable .debug_info low_pc not virtual: "
+                 f"{addrs[:4]}")
+    elif any(a >= 0x400000 for a in addrs):
+        fail(f"{path.name}: object .debug_info low_pc not .text-relative: "
+             f"{addrs[:4]}")
+
+    comb = run([readelf, "--debug-dump=info,decodedline", str(path)])
+    if comb.returncode != 0:
+        fail(f"{path.name}: combined debug dump failed: {comb.stderr}")
+    if "DW_TAG_subprogram" not in comb.stdout or \
+            "Line number" not in comb.stdout:
+        fail(f"{path.name}: combined info,decodedline missing tables")
+
+    frames = readelf_info_frames_fail(path, "frames")
+    for marker in ("CIE", "FDE", "Version:               1",
+                   "Return address column: 30", "DW_CFA_def_cfa",
+                   "DW_CFA_def_cfa_offset", "DW_CFA_offset"):
+        if marker not in frames:
+            fail(f"{path.name}: .eh_frame missing {marker!r}:\n"
+                 f"{frames[:2000]}")
+    if "r31 (sp)" not in frames or "r29 (x29)" not in frames or \
+            "r30 (x30)" not in frames:
+        fail(f"{path.name}: .eh_frame missing sp/x29/x30 rules:\n{frames}")
+    pcs = re.findall(r"pc=([0-9a-fA-F]+)\.\.([0-9a-fA-F]+)", frames)
+    if len(pcs) < 2:
+        fail(f"{path.name}: expected >=2 FDEs, got {pcs}")
+    for lo_s, hi_s in pcs:
+        lo, hi = int(lo_s, 16), int(hi_s, 16)
+        if hi <= lo:
+            fail(f"{path.name}: empty FDE range {lo:#x}..{hi:#x}")
+        if executable and lo < 0x400000:
+            fail(f"{path.name}: executable FDE pc not virtual: {lo:#x}")
+    if "DW_CFA_def_cfa_offset: 16" not in frames:
+        fail(f"{path.name}: .eh_frame missing post-prologue CFA offset")
+
+    unw = run([readelf, "--unwind", str(path)])
+    if unw.returncode != 0:
+        fail(f"{path.name}: readelf --unwind failed: {unw.stderr}")
+    llvm_readelf = shutil.which("llvm-readelf")
+    if llvm_readelf:
+        lres = run([llvm_readelf, "--unwind", str(path)])
+        if lres.returncode != 0:
+            fail(f"{path.name}: llvm-readelf --unwind failed: {lres.stderr}")
+        for marker in (".eh_frame", "CIE", "FDE", "DW_CFA_def_cfa",
+                       "return_address_register: 30"):
+            if marker not in lres.stdout:
+                fail(f"{path.name}: llvm-readelf unwind missing "
+                     f"{marker!r}:\n{lres.stdout[:2000]}")
+    llvm_dwarf = shutil.which("llvm-dwarfdump")
+    if llvm_dwarf:
+        vres = run([llvm_dwarf, "--verify", str(path)])
+        if vres.returncode != 0:
+            fail(f"{path.name}: llvm-dwarfdump --verify failed: "
+                 f"{vres.stdout}{vres.stderr}")
 
 
 def check_debug_lines(tmp: Path, harness: Path):
@@ -352,6 +461,10 @@ def check_debug_lines(tmp: Path, harness: Path):
         raw = readelf_rawline(path)
         if "debug-sample.lore" not in raw:
             fail(f"missing file name in rawline:\n{raw}")
+        check_dwarf_info_unwind(path, executable)
+        info = readelf_info_frames_fail(path, "info")
+        if str(tmp) in info:
+            fail(f"absolute host path leaked into .debug_info:\n{info}")
 
     # Relative path policy: normalized relative path retained (directory+leaf).
     rel_obj = tmp / "relative.o"
@@ -362,6 +475,10 @@ def check_debug_lines(tmp: Path, harness: Path):
     raw_rel = readelf_rawline(rel_obj)
     if "tests/vm" not in raw_rel or "hello.lore" not in raw_rel:
         fail(f"relative source directory was not preserved:\n{raw_rel}")
+    info_rel = readelf_info_frames_fail(rel_obj, "info")
+    if "tests/vm/hello.lore" not in info_rel:
+        fail(f".debug_info did not preserve relative source path:\n"
+             f"{info_rel}")
     # Fallback file name when no source path is attached is exercised by
     # direct_arm64_emit_object tests in the C harness ("input.lore").
     print("DWARF .debug_line checks: OK")
@@ -444,6 +561,10 @@ def check_malformed_and_edge(tmp: Path, harness: Path):
         dec, rows = parse_decoded_rows(out)
         if "input.lore" not in dec:
             fail(f"debug-edge {mode}: fallback input.lore missing:\n{dec}")
+        info = readelf_info_frames_fail(out, "info")
+        if "input.lore" not in info:
+            fail(f"debug-edge {mode}: fallback input.lore missing from "
+                 f".debug_info:\n{info}")
         lines = {tok for tok, _a in rows}
         for present in ("10", "14"):
             if present not in lines:

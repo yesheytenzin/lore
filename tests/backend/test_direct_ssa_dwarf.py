@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import resource
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -96,7 +97,8 @@ def compile_direct_harness(tmp: Path) -> Path:
     cc = os.environ.get("CC", "cc")
     out = tmp / "direct_harness"
     sources = [DIRECT_HARNESS, SRC / "backend" / "direct_x64.c",
-               SRC / "backend" / "dwarf_line.c"]
+               SRC / "backend" / "dwarf_line.c",
+               SRC / "backend" / "dwarf_info.c"]
     sources += sorted((SRC / "frontend").glob("*.c"))
     sources += sorted((SRC / "ir").glob("*.c"))
     cmd = [cc, *CFLAGS, *[str(p) for p in sources], "-o", str(out)]
@@ -149,6 +151,78 @@ def decoded_lines(path: Path) -> str:
     return res.stdout
 
 
+def check_debug_info_and_unwind(path: Path, executable: bool, label: str):
+    res = run(["readelf", "--debug-dump=info", str(path)])
+    check(res.returncode == 0, f"{label}: readelf info failed: {res.stderr}")
+    info = res.stdout
+    for marker in ("Version:       4",
+                   "DW_TAG_compile_unit", "DW_TAG_subprogram",
+                   "DW_AT_name", "DW_AT_low_pc", "DW_AT_high_pc",
+                   "DW_AT_decl_file", "DW_AT_decl_line",
+                   "DW_AT_frame_base", "DW_OP_call_frame_cfa"):
+        check(marker in info,
+              f"{label}: .debug_info missing {marker!r}:\n{info[:2000]}")
+    for fn in ("mix", "main"):
+        check(f": {fn}" in info or f" {fn}\n" in info,
+              f"{label}: .debug_info missing subprogram {fn!r}:\n{info}")
+    check("sample.lore" in info,
+          f"{label}: .debug_info missing source file name:\n{info}")
+    check("/" not in info.split("DW_AT_name")[1].splitlines()[0],
+          f"{label}: host directory leaked into DW_AT_name:\n{info}")
+    if executable:
+        addrs = [int(a, 16) for a in
+                 re.findall(r"DW_AT_low_pc\s*:\s*(0x[0-9a-fA-F]+)", info)]
+        check(addrs and all(a >= 0x400000 for a in addrs),
+              f"{label}: executable .debug_info low_pc not virtual: {addrs[:4]}")
+
+    # Combined info + decodedline dump must contain both tables.
+    comb = run(["readelf", "--debug-dump=info,decodedline", str(path)])
+    check(comb.returncode == 0,
+          f"{label}: combined info,decodedline failed: {comb.stderr}")
+    check("DW_TAG_subprogram" in comb.stdout and
+          "sample.lore" in comb.stdout and "Line number" in comb.stdout,
+          f"{label}: combined debug dump missing tables")
+
+    res = run(["readelf", "--debug-dump=frames", str(path)])
+    check(res.returncode == 0, f"{label}: readelf frames failed: {res.stderr}")
+    frames = res.stdout
+    for marker in ("CIE", "FDE", "Version:               1",
+                   "Return address column: 16", "DW_CFA_def_cfa",
+                   "DW_CFA_def_cfa_register", "DW_CFA_offset"):
+        check(marker in frames,
+              f"{label}: .eh_frame missing {marker!r}:\n{frames[:2000]}")
+    check("r7 (rsp)" in frames and "r6 (rbp)" in frames,
+          f"{label}: .eh_frame missing rsp/rbp rules:\n{frames}")
+    pcs = re.findall(r"pc=([0-9a-fA-F]+)\.\.([0-9a-fA-F]+)", frames)
+    check(len(pcs) >= 2, f"{label}: expected >=2 FDEs, got {pcs}")
+    for lo_s, hi_s in pcs:
+        lo, hi = int(lo_s, 16), int(hi_s, 16)
+        check(hi > lo, f"{label}: empty FDE range {lo:#x}..{hi:#x}")
+        if executable:
+            check(lo >= 0x400000,
+                  f"{label}: executable FDE pc not virtual: {lo:#x}")
+
+    # GNU readelf --unwind and llvm-readelf --unwind (when present).
+    unw = run(["readelf", "--unwind", str(path)])
+    check(unw.returncode == 0, f"{label}: readelf --unwind failed: {unw.stderr}")
+    llvm_readelf = shutil.which("llvm-readelf")
+    if llvm_readelf:
+        lres = run([llvm_readelf, "--unwind", str(path)])
+        check(lres.returncode == 0,
+              f"{label}: llvm-readelf --unwind failed: {lres.stderr}")
+        for marker in (".eh_frame", "CIE", "FDE", "DW_CFA_def_cfa",
+                       "return_address_register: 16"):
+            check(marker in lres.stdout,
+                  f"{label}: llvm-readelf unwind missing {marker!r}:\n"
+                  f"{lres.stdout[:2000]}")
+    llvm_dwarf = shutil.which("llvm-dwarfdump")
+    if llvm_dwarf:
+        vres = run([llvm_dwarf, "--verify", str(path)])
+        check(vres.returncode == 0,
+              f"{label}: llvm-dwarfdump --verify failed: {vres.stdout}"
+              f"{vres.stderr}")
+
+
 def main() -> int:
     check(LANG.exists(), f"missing compiler binary: {LANG}")
     with tempfile.TemporaryDirectory(prefix="lang-direct-ssa-dwarf-") as tmp:
@@ -182,6 +256,11 @@ def main() -> int:
         check("REL (Relocatable file)" in hdr, hdr)
         secs = run(["readelf", "-S", str(obj)]).stdout
         check(".debug_line" in secs and "PROGBITS" in secs, secs)
+        for sec in (".debug_line", ".debug_info", ".debug_abbrev",
+                    ".debug_str", ".eh_frame"):
+            check(sec in secs, f"object missing {sec}:\n{secs}")
+        info = run(["readelf", "--debug-dump=info", str(obj)])
+        check(info.returncode == 0, info.stderr)
         dec = decoded_lines(obj)
         check("sample.lore" in dec, f"missing source file name:\n{dec}")
         present = set(int(m) for m in re.findall(r"sample\.lore\s+(\d+)", dec))
@@ -191,7 +270,13 @@ def main() -> int:
         check("/" not in dec.splitlines()[2],
               "absolute host path leaked into object .debug_line")
 
-        # Object still links and runs after adding the debug section.
+        check_debug_info_and_unwind(obj, False, "object")
+        obj2 = tmpd / "sample2.o"
+        build_emit(src, obj2, "obj")
+        check(obj.read_bytes() == obj2.read_bytes(),
+              "object with DWARF info/.eh_frame is not deterministic")
+
+        # Object still links and runs after adding the debug sections.
         linked = tmpd / "sample_linked"
         ldres = run([str(LANG), "link", "-o", str(linked), str(obj)])
         check(ldres.returncode == 0, f"lang link failed: {ldres.stderr}")
@@ -204,12 +289,19 @@ def main() -> int:
         build_emit(src, exe, "elf")
         os.chmod(exe, 0o755)
         eh = run(["readelf", "-S", str(exe)]).stdout
-        check(".debug_line" in eh, f"executable missing .debug_line:\n{eh}")
+        for sec in (".debug_line", ".debug_info", ".debug_abbrev",
+                    ".debug_str", ".eh_frame"):
+            check(sec in eh, f"executable missing {sec}:\n{eh}")
         edec = decoded_lines(exe)
         addrs = [int(a, 16) for a in re.findall(r"\s(0x[0-9a-fA-F]+)\s", edec)]
         check(addrs and all(a >= 0x400000 for a in addrs),
               f"executable debug addresses not virtual: {addrs[:4]}")
         check("sample.lore" in edec, f"missing file in executable debug:\n{edec}")
+        check_debug_info_and_unwind(exe, True, "executable")
+        exe2 = tmpd / "sample2.elf"
+        build_emit(src, exe2, "elf")
+        check(exe.read_bytes() == exe2.read_bytes(),
+              "executable with DWARF info/.eh_frame is not deterministic")
         ph = run(["readelf", "-l", str(exe)]).stdout
         check("RWE" not in ph, f"W+X segment present:\n{ph}")
         erun = run([str(exe)])
@@ -292,6 +384,10 @@ def main() -> int:
             addr, _off, size = parse_text_section(out)
             check(size > 0, f"{mode}: empty .text")
             dec, rows = parse_decoded_rows(out)
+            info = run(["readelf", "--debug-dump=info", str(out)]).stdout
+            check("input.lore" in info,
+                  f"{mode}: fallback input.lore missing from .debug_info:\n"
+                  f"{info}")
             lines = {tok for tok, _a in rows}
             for present in ("10", "14"):
                 check(present in lines,

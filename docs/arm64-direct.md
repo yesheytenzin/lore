@@ -211,7 +211,8 @@ and BSS symbols and calls `a64_emit_object()`:
 
 - sections: null, `.text`, `.data`, `.bss`, `.symtab`, `.strtab`,
   `.shstrtab`, `.rela.text`, `.note.GNU-stack` (non-executable stack marker)
-  and a deterministic DWARF v4 `.debug_line`;
+  and deterministic non-alloc DWARF v4 `.debug_line`, `.debug_info`,
+  `.debug_abbrev`, `.debug_str`, plus `.eh_frame`;
 - symbols: local data/BSS/runtime symbols, global user functions (`main`,
   `lang_fn_*`) and undefined externals if referenced;
 - relocations: `R_AARCH64_JUMP26`/`CALL26`/`CONDBR19`,
@@ -238,14 +239,16 @@ x86-64 direct backend:
   data, with `e_entry` pointing at `_start`;
 - page-aligned R+W segment containing zero-initialised BSS (no file bytes);
 - non-alloc section headers for `.text`, `.rodata`, `.data`, `.bss`,
-  `.debug_line` and `.shstrtab` (`.debug_line` uses final virtual addresses);
-- no `PT_INTERP`, no W+X segment.
+  `.debug_line`, `.debug_info`, `.debug_abbrev`, `.debug_str`, `.eh_frame`
+  and `.shstrtab` (debug/eht metadata uses final virtual addresses);
+- no `PT_INTERP`, no W+X segment, no `.eh_frame_hdr` (metadata is non-alloc
+  and not mapped into the loadable segments; there is no dynamic unwinder).
 
 Non-alloc section payloads and headers are placed in the unused page padding
 between the RX payload and the page-aligned RW segment when they fit, so the
 hello executable remains exactly 4096 bytes (RX payload under one page plus
 page-aligned RW BSS segment); larger programs append the sections after the
-loadable payload.
+loadable payload. Section ordering and alignment are deterministic.
 
 ## Deterministic `.debug_line` and debug metadata
 
@@ -269,6 +272,32 @@ ELF section headers. ARM64 objects always carry a zero-sized
 `.note.GNU-stack` section marking a non-executable stack. `readelf
 --debug-dump=decodedline` (and `rawline`) validate both objects and
 executables in `tests/backend/test_arm64_direct.py`.
+
+`src/backend/dwarf_info.{h,c}` (shared with the direct x86-64 backend)
+additionally emits deterministic minimal DWARF v4 `.debug_info`,
+`.debug_abbrev`, `.debug_str` and `.eh_frame` metadata:
+
+- `.debug_info` carries one compile unit with `DW_AT_name`,
+  `DW_AT_low_pc`/`DW_AT_high_pc`, and one `DW_TAG_subprogram` per source
+  function with `DW_AT_name`, `DW_AT_low_pc`/`DW_AT_high_pc`,
+  `DW_AT_decl_file` (file 1 of `.debug_line`), `DW_AT_decl_line` (first IR
+  instruction line), and `DW_AT_frame_base` = `DW_OP_call_frame_cfa`;
+- `.debug_str` is deduplicated and sorted (no timestamps, PIDs, host paths,
+  or build IDs); `.debug_abbrev` is a fixed table;
+- `.eh_frame` has one CIE (`sp+0` entry CFA, return address column `x30`) and
+  one FDE per function with its PC range, the prologue `stp x29,x30` rule
+  (`sp+16`, `x29` at CFA-16, `x30` at CFA-8), and the post-stack-adjustment
+  `sp+16+framesize` rule.
+- All four sections are `SHT_PROGBITS`, non-alloc, with alignment 1 (8 for
+  `.eh_frame`). No relocations are emitted and `.eh_frame_hdr` is omitted;
+  addresses are `.text`-relative in objects and final virtual addresses in
+  executables. They are packed with the page-gap layout above.
+
+Tests validate `readelf --debug-dump=info,decodedline`, `readelf
+--debug-dump=frames`, and `readelf --unwind` (plus `llvm-readelf --unwind`
+and `llvm-dwarfdump --verify` where available) on real compiled objects and
+executables, including the relative/leaf/`input.lore` filename policy and
+byte-for-byte determinism.
 
 ## Tests
 
@@ -332,9 +361,11 @@ The Python test:
   words; see "Data layout and relocations"); the shared `arm64.h` object
   writer supports `.rela.text` only and would need a `.rela.data` path if a
   future lowering stored pointers in `.data`.
-- ARM64 objects carry `.note.GNU-stack` and DWARF v4 `.debug_line` (no
-  `.debug_info`); executables carry `.debug_line` and section metadata.
-  `arm64.h` still has no `.data` writable descriptors, `.eh_frame`, or
+- ARM64 objects carry `.note.GNU-stack` and DWARF v4
+  `.debug_line/.debug_info/.debug_abbrev/.debug_str` plus `.eh_frame`;
+  executables carry the same debug/eht sections in section metadata. The
+  `.eh_frame` section is non-alloc metadata (no `.eh_frame_hdr`, no
+  `.ARM.exidx`), and `arm64.h` still has no `.data` writable descriptors or
   per-function sections.
 - The runtime is single-threaded with a simple bump allocator and does not
   free; no atomics/threads/channels are implemented.

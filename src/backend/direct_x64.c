@@ -10,6 +10,7 @@
 #include "direct_x64.h"
 #include "../ir/ssa.h"
 #include "dwarf_line.h"
+#include "dwarf_info.h"
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -41,6 +42,12 @@ extern int dwarf_line_build(const DwarfLineBuilder *builder,
 extern void dwarf_line_free_buffer(uint8_t *buf) __attribute__((weak));
 extern int dwarf_line_normalize_path(const char *path, char *out,
                                      size_t out_cap) __attribute__((weak));
+extern int dwarf_info_build(const DwarfInfoModule *mod,
+                            uint8_t **out_info, size_t *out_info_len,
+                            uint8_t **out_abbrev, size_t *out_abbrev_len,
+                            uint8_t **out_str, size_t *out_str_len,
+                            uint8_t **out_eh_frame,
+                            size_t *out_eh_frame_len) __attribute__((weak));
 #endif
 
 /* ---------------------------------------------------------------------- */
@@ -216,6 +223,15 @@ typedef struct Fixup {
   int64_t addend;
 } Fixup;
 
+typedef struct DFunc {
+  char *name;
+  size_t low_off;
+  size_t high_off;
+  uint32_t decl_line;
+  size_t body_off;
+  uint32_t frame_size;
+} DFunc;
+
 typedef struct Cg {
   Buf code;
   Buf text;
@@ -282,6 +298,10 @@ typedef struct Cg {
   size_t cap_dline_ends;
   /* Source path for deterministic .debug_line file entries. */
   const char *source_path;
+  /* Source-level function ranges for .debug_info and .eh_frame. */
+  DFunc *dfuncs;
+  size_t n_dfuncs;
+  size_t cap_dfuncs;
 } Cg;
 
 static void cg_fail(Cg *cg, const char *msg) {
@@ -609,6 +629,36 @@ static void cg_end_debug_sequence(Cg *cg) {
   cg->dline_ends[cg->n_dline_ends++] = cg->code.len;
 }
 
+/* Choose the deterministic logical source name shared by .debug_line and
+ * .debug_info: safe relative normalized path, otherwise the leaf of an
+ * absolute path, otherwise the fixed fallback "input.lore". */
+static const char *cg_debug_source_name(Cg *cg, char *buf, size_t cap) {
+  const char *fallback = "input.lore";
+  if (cg->source_path == NULL || cg->source_path[0] == '\0' || cap == 0u) {
+    return fallback;
+  }
+  const char *p = cg->source_path;
+  int absolute = (*p == '/' || *p == '\\') ? 1 : 0;
+  if (dwarf_line_normalize_path == NULL) {
+    return fallback;
+  }
+  if (!absolute && strlen(p) < cap &&
+      dwarf_line_normalize_path(p, buf, cap) == DWARF_LINE_OK) {
+    return buf;
+  }
+  const char *leaf = p;
+  for (const char *q = p; *q != '\0'; q++) {
+    if (*q == '/' || *q == '\\') {
+      leaf = q + 1;
+    }
+  }
+  if (*leaf != '\0' && strlen(leaf) < cap &&
+      dwarf_line_normalize_path(leaf, buf, cap) == DWARF_LINE_OK) {
+    return buf;
+  }
+  return fallback;
+}
+
 /* Build the deterministic .debug_line image.  For objects addresses are
  * .text-relative offsets; for executables they are final virtual addresses. */
 static int cg_build_debug_line(Cg *cg, int for_exec, size_t code_file_off,
@@ -632,34 +682,10 @@ static int cg_build_debug_line(Cg *cg, int for_exec, size_t code_file_off,
     cg_fail(cg, "failed to create DWARF line builder");
     return 1;
   }
-  /* Use the attached source path when it is a safe relative path; otherwise
-   * fall back to a deterministic logical name so object/executable output
-   * never leaks absolute host paths. */
-  const char *debug_file = "input.lore";
+  /* Same logical source name policy as .debug_info so decl_file in the
+   * subprogram DIEs matches file index 1 in .debug_line. */
   char rel_buf[512];
-  if (cg->source_path != NULL && cg->source_path[0] != '\0' &&
-      dwarf_line_normalize_path != NULL) {
-    const char *p = cg->source_path;
-    int absolute = (*p == '/' || *p == '\\') ? 1 : 0;
-    if (!absolute && strlen(p) < sizeof(rel_buf) &&
-        dwarf_line_normalize_path(p, rel_buf, sizeof(rel_buf)) == DWARF_LINE_OK) {
-      debug_file = rel_buf;
-    } else {
-      /* Absolute paths must not leak host directories into reproducible
-       * artifacts; keep the real leaf filename and drop the directory. */
-      const char *leaf = p;
-      for (const char *q = p; *q != '\0'; q++) {
-        if (*q == '/' || *q == '\\') {
-          leaf = q + 1;
-        }
-      }
-      if (*leaf != '\0' && strlen(leaf) < sizeof(rel_buf) &&
-          dwarf_line_normalize_path(leaf, rel_buf, sizeof(rel_buf)) ==
-              DWARF_LINE_OK) {
-        debug_file = rel_buf;
-      }
-    }
-  }
+  const char *debug_file = cg_debug_source_name(cg, rel_buf, sizeof(rel_buf));
   uint32_t file = 0u;
   rc = dwarf_line_add_file(builder, debug_file, &file);
   if (rc != DWARF_LINE_OK) {
@@ -757,6 +783,115 @@ static int cg_build_debug_line(Cg *cg, int for_exec, size_t code_file_off,
   dwarf_line_builder_free(builder);
   if (rc != DWARF_LINE_OK) {
     cg_fail(cg, "failed to build DWARF .debug_line section");
+    return 1;
+  }
+  return 0;
+}
+
+typedef struct DwarfSections {
+  uint8_t *info;
+  size_t info_len;
+  uint8_t *abbrev;
+  size_t abbrev_len;
+  uint8_t *str;
+  size_t str_len;
+  uint8_t *eh_frame;
+  size_t eh_frame_len;
+} DwarfSections;
+
+static void dwarf_sections_free(DwarfSections *d) {
+  free(d->info);
+  free(d->abbrev);
+  free(d->str);
+  free(d->eh_frame);
+  memset(d, 0, sizeof(*d));
+}
+
+static void cg_add_dfunc(Cg *cg, const char *name, size_t low_off,
+                         size_t high_off, uint32_t decl_line,
+                         size_t body_off, uint32_t frame_size) {
+  if (cg->failed || high_off <= low_off) {
+    return;
+  }
+  if (cg->n_dfuncs == cg->cap_dfuncs) {
+    size_t nc = cg->cap_dfuncs == 0u ? 16u : cg->cap_dfuncs * 2u;
+    DFunc *grown = (DFunc *)realloc(cg->dfuncs, nc * sizeof(DFunc));
+    if (grown == NULL) {
+      cg_fail(cg, "out of memory recording debug functions");
+      return;
+    }
+    cg->dfuncs = grown;
+    cg->cap_dfuncs = nc;
+  }
+  const char *src = (name != NULL && name[0] != '\0') ? name : "?";
+  char *copy = (char *)malloc(strlen(src) + 1u);
+  if (copy == NULL) {
+    cg_fail(cg, "out of memory recording debug functions");
+    return;
+  }
+  memcpy(copy, src, strlen(src) + 1u);
+  DFunc *df = &cg->dfuncs[cg->n_dfuncs++];
+  df->name = copy;
+  df->low_off = low_off;
+  df->high_off = high_off;
+  df->decl_line = decl_line;
+  df->body_off = body_off;
+  df->frame_size = frame_size;
+}
+
+/* Build deterministic .debug_info/.debug_abbrev/.debug_str/.eh_frame images
+ * from the recorded source functions.  Addresses follow the same object
+ * (.text-relative) vs executable (final virtual) policy as .debug_line. */
+static int cg_build_dwarf_sections(Cg *cg, int for_exec, size_t code_file_off,
+                                   DwarfSections *out) {
+  memset(out, 0, sizeof(*out));
+#if defined(DIRECT_X64_WEAK_DWARF)
+  if (dwarf_info_build == NULL) {
+    return 0; /* standalone driver without dwarf_info.c */
+  }
+#endif
+  uint64_t base = for_exec
+                      ? (uint64_t)DIRECT_X64_BASE_VADDR +
+                            (uint64_t)code_file_off
+                      : 0u;
+  DwarfFuncInfo *fi = NULL;
+  size_t nf = cg->n_dfuncs;
+  if (nf > 0u) {
+    fi = (DwarfFuncInfo *)calloc(nf, sizeof(DwarfFuncInfo));
+    if (fi == NULL) {
+      cg_fail(cg, "out of memory building DWARF info");
+      return 1;
+    }
+    for (size_t i = 0u; i < nf; i++) {
+      const DFunc *df = &cg->dfuncs[i];
+      fi[i].name = df->name;
+      fi[i].low_pc = base + (uint64_t)df->low_off;
+      fi[i].high_pc = base + (uint64_t)df->high_off;
+      fi[i].decl_file = 1u;
+      fi[i].decl_line = df->decl_line == 0u ? 1u : df->decl_line;
+      fi[i].body_pc = base + (uint64_t)df->body_off;
+      fi[i].frame_size = df->frame_size;
+    }
+  }
+  char rel_buf[512];
+  const char *debug_file = cg_debug_source_name(cg, rel_buf, sizeof(rel_buf));
+  DwarfInfoModule mod;
+  memset(&mod, 0, sizeof(mod));
+  mod.arch = DWARF_ARCH_X86_64;
+  mod.source_name = debug_file;
+  mod.comp_dir = ".";
+  mod.text_low = base;
+  mod.text_high = base + (uint64_t)cg->code.len;
+  mod.funcs = fi;
+  mod.n_funcs = nf;
+  int rc = dwarf_info_build(&mod, &out->info, &out->info_len,
+                            &out->abbrev, &out->abbrev_len, &out->str,
+                            &out->str_len, &out->eh_frame,
+                            &out->eh_frame_len);
+  free(fi);
+  if (rc != 0) {
+    dwarf_sections_free(out);
+    cg_fail(cg, "failed to build DWARF info/unwind sections");
     return 1;
   }
   return 0;
@@ -2538,6 +2673,18 @@ static void fn_symbol_name(const LangIrModule *mod, size_t fi, char *buf,
   char san[65];
   sanitize_ident(fn->name, san, sizeof(san));
   (void)snprintf(buf, cap, "lang_fn_%zu_%s", fi, san);
+}
+
+/* The IR carries source lines on instructions but not on the function
+ * declaration itself; use the first real instruction line as decl_line,
+ * falling back to line 1 for empty/synthetic bodies. */
+static uint32_t fn_decl_line(const LangIrFunction *fn) {
+  for (size_t i = 0u; i < fn->n_instrs; i++) {
+    if (fn->instrs[i].line != 0u) {
+      return fn->instrs[i].line;
+    }
+  }
+  return 1u;
 }
 
 typedef struct FnGen {
@@ -4988,12 +5135,19 @@ static void emit_function_ssa(Cg *cg, const LangIrModule *mod, size_t fi,
 }
 
 static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
+  const LangIrFunction *fn = &mod->funcs[fi];
+  uint32_t decl_line = fn_decl_line(fn);
+  size_t start_off = cg->code.len;
   SsaFnPlan plan;
   SsaPlanResult sr = ssa_plan_prepare(mod, fi, &plan, cg->issues);
   if (sr == SSA_PLAN_OK) {
     emit_function_ssa(cg, mod, fi, &plan);
     cg_end_debug_sequence(cg);
     ssa_plan_free(&plan);
+    if (!cg->failed) {
+      cg_add_dfunc(cg, fn->name, start_off, cg->code.len, decl_line,
+                   start_off, 0u);
+    }
     return;
   }
   if (sr == SSA_PLAN_ERROR) {
@@ -5007,6 +5161,10 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
    * The fallback analyzer validates stack depth/types and fails closed. */
   emit_function_stack(cg, mod, fi);
   cg_end_debug_sequence(cg);
+  if (!cg->failed) {
+    cg_add_dfunc(cg, fn->name, start_off, cg->code.len, decl_line,
+                 start_off, 0u);
+  }
 }
 
 static void emit_rt_alloc(Cg *cg) {
@@ -5334,6 +5492,10 @@ static void cg_free(Cg *cg) {
     free(cg->csyms[i].name);
   }
   free(cg->csyms);
+  for (size_t i = 0; i < cg->n_dfuncs; i++) {
+    free(cg->dfuncs[i].name);
+  }
+  free(cg->dfuncs);
   free(cg->fixups);
   free(cg->label_off);
   free(cg->str_data);
@@ -5652,6 +5814,10 @@ enum {
   O_SHSTRTAB,
   O_NOTE,
   O_DEBUG_LINE,
+  O_DEBUG_INFO,
+  O_DEBUG_ABBREV,
+  O_DEBUG_STR,
+  O_EH_FRAME,
   O_SECCOUNT
 };
 
@@ -5891,9 +6057,10 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   memset(&shstr, 0, sizeof(shstr));
   (void)buf_u8(&shstr, 0);
   const char *secnames[O_SECCOUNT] = {
-      "",          ".text",     ".rodata",   ".data",
-      ".bss",      ".rela.text", ".rela.data", ".symtab",
-      ".strtab",   ".shstrtab", ".note.GNU-stack", ".debug_line"};
+      "",          ".text",        ".rodata",     ".data",
+      ".bss",      ".rela.text",   ".rela.data",  ".symtab",
+      ".strtab",   ".shstrtab",    ".note.GNU-stack", ".debug_line",
+      ".debug_info", ".debug_abbrev", ".debug_str", ".eh_frame"};
   uint32_t shname[O_SECCOUNT];
   shname[O_NULL] = 0;
   for (int i = 1; i < O_SECCOUNT; i++) {
@@ -5904,8 +6071,15 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   }
   uint8_t *debug_data = NULL;
   size_t debug_len = 0u;
+  DwarfSections dw;
+  memset(&dw, 0, sizeof(dw));
   if (rc == 0 && !cg->failed) {
     if (cg_build_debug_line(cg, 0, 0u, &debug_data, &debug_len) != 0) {
+      rc = 1;
+    }
+  }
+  if (rc == 0 && !cg->failed) {
+    if (cg_build_dwarf_sections(cg, 0, 0u, &dw) != 0) {
       rc = 1;
     }
   }
@@ -5939,6 +6113,12 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     size_t note_off = out.len;
     size_t debug_off =
         place_section(&out, debug_data, debug_len, 1u);
+    size_t info_off = place_section(&out, dw.info, dw.info_len, 1u);
+    size_t abbrev_off =
+        place_section(&out, dw.abbrev, dw.abbrev_len, 1u);
+    size_t str_off = place_section(&out, dw.str, dw.str_len, 1u);
+    size_t eh_off =
+        place_section(&out, dw.eh_frame, dw.eh_frame_len, 8u);
     size_t shoff = align_up(out.len, 8u);
     if (shoff > out.len) {
       (void)buf_zeros(&out, shoff - out.len);
@@ -5972,6 +6152,18 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     write_shdr(&out, shoff + (size_t)O_DEBUG_LINE * 64u,
                shname[O_DEBUG_LINE], 1u, 0u, debug_off, debug_len, 0u, 0u,
                1u, 0u);
+    write_shdr(&out, shoff + (size_t)O_DEBUG_INFO * 64u,
+               shname[O_DEBUG_INFO], 1u, 0u, info_off, dw.info_len, 0u, 0u,
+               1u, 0u);
+    write_shdr(&out, shoff + (size_t)O_DEBUG_ABBREV * 64u,
+               shname[O_DEBUG_ABBREV], 1u, 0u, abbrev_off, dw.abbrev_len,
+               0u, 0u, 1u, 0u);
+    write_shdr(&out, shoff + (size_t)O_DEBUG_STR * 64u,
+               shname[O_DEBUG_STR], 1u, 0u, str_off, dw.str_len, 0u, 0u,
+               1u, 0u);
+    write_shdr(&out, shoff + (size_t)O_EH_FRAME * 64u,
+               shname[O_EH_FRAME], 1u, 0u, eh_off, dw.eh_frame_len, 0u, 0u,
+               8u, 0u);
     /* ELF header. */
     static const uint8_t hdr[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0,
                                     0,    0,   0,   0,   0, 0, 0, 0};
@@ -6018,6 +6210,7 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   if (debug_data != NULL) {
     dwarf_line_free_buffer(debug_data);
   }
+  dwarf_sections_free(&dw);
   if (rc != 0) {
     cg_fail(cg, "failed to emit ELF object");
     return 1;
@@ -6107,6 +6300,8 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   }
   uint8_t *debug_data = NULL;
   size_t debug_len = 0u;
+  DwarfSections dw;
+  memset(&dw, 0, sizeof(dw));
   uint64_t shoff = 0u;
   uint16_t shnum = 0u;
   uint16_t shstrndx = 0u;
@@ -6114,9 +6309,22 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     free(out.data);
     return 1;
   }
-  if (debug_len > 0u) {
+  if (cg_build_dwarf_sections(cg, 1, code_off, &dw) != 0) {
+    if (debug_data != NULL) {
+      dwarf_line_free_buffer(debug_data);
+    }
+    free(out.data);
+    return 1;
+  }
+  if (debug_len > 0u || dw.info_len > 0u || dw.eh_frame_len > 0u) {
     uint64_t base = (uint64_t)DIRECT_X64_BASE_VADDR;
     size_t debug_off = place_section(&out, debug_data, debug_len, 1u);
+    size_t info_off = place_section(&out, dw.info, dw.info_len, 1u);
+    size_t abbrev_off =
+        place_section(&out, dw.abbrev, dw.abbrev_len, 1u);
+    size_t str_off = place_section(&out, dw.str, dw.str_len, 1u);
+    size_t eh_off =
+        place_section(&out, dw.eh_frame, dw.eh_frame_len, 8u);
     Buf shstr;
     memset(&shstr, 0, sizeof(shstr));
     (void)buf_u8(&shstr, 0);
@@ -6125,6 +6333,10 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     uint32_t n_data = strtab_add(&shstr, ".data");
     uint32_t n_bss = strtab_add(&shstr, ".bss");
     uint32_t n_debug = strtab_add(&shstr, ".debug_line");
+    uint32_t n_info = strtab_add(&shstr, ".debug_info");
+    uint32_t n_abbrev = strtab_add(&shstr, ".debug_abbrev");
+    uint32_t n_str = strtab_add(&shstr, ".debug_str");
+    uint32_t n_eh = strtab_add(&shstr, ".eh_frame");
     uint32_t n_shstr = strtab_add(&shstr, ".shstrtab");
     if (shstr.oom) {
       cg_fail(cg, "out of memory writing ELF executable");
@@ -6134,8 +6346,8 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     if (shoff > out.len) {
       (void)buf_zeros(&out, shoff - out.len);
     }
-    shnum = 7u;
-    shstrndx = 6u;
+    shnum = 11u;
+    shstrndx = 10u;
     (void)buf_zeros(&out, (size_t)shnum * 64u);
     write_shdr(&out, shoff + 1u * 64u, n_text, 1u, 6u, code_off, code_len,
                0u, 0u, 16u, 0u);
@@ -6150,7 +6362,15 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
                cg->secs[SEC_BSS].len, 0u, 0u, 8u, 0u);
     write_shdr(&out, shoff + 5u * 64u, n_debug, 1u, 0u, debug_off,
                debug_len, 0u, 0u, 1u, 0u);
-    write_shdr(&out, shoff + 6u * 64u, n_shstr, 3u, 0u, shstr_off,
+    write_shdr(&out, shoff + 6u * 64u, n_info, 1u, 0u, info_off,
+               dw.info_len, 0u, 0u, 1u, 0u);
+    write_shdr(&out, shoff + 7u * 64u, n_abbrev, 1u, 0u, abbrev_off,
+               dw.abbrev_len, 0u, 0u, 1u, 0u);
+    write_shdr(&out, shoff + 8u * 64u, n_str, 1u, 0u, str_off,
+               dw.str_len, 0u, 0u, 1u, 0u);
+    write_shdr(&out, shoff + 9u * 64u, n_eh, 1u, 0u, eh_off,
+               dw.eh_frame_len, 0u, 0u, 8u, 0u);
+    write_shdr(&out, shoff + 10u * 64u, n_shstr, 3u, 0u, shstr_off,
                shstr.len, 0u, 0u, 1u, 0u);
     /* Populate section virtual addresses after write_shdr. */
     buf_patch64(&out, shoff + 1u * 64u + 16u, base + (uint64_t)code_off);
@@ -6165,6 +6385,7 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   if (debug_data != NULL) {
     dwarf_line_free_buffer(debug_data);
   }
+  dwarf_sections_free(&dw);
   if (out.oom) {
     cg_fail(cg, "out of memory writing ELF executable");
   }

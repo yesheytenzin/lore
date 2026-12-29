@@ -464,6 +464,18 @@ typedef struct {
      * ".debug_line" section; debug_line must then be non-NULL. */
     const uint8_t *debug_line;
     size_t debug_line_len;
+    /* Optional prebuilt deterministic metadata images (non-alloc
+     * SHT_PROGBITS, no relocations): `.debug_info`, `.debug_abbrev`,
+     * `.debug_str` and `.eh_frame`.  A non-zero length requires a non-NULL
+     * pointer and emits the matching section after `.debug_line`. */
+    const uint8_t *debug_info;
+    size_t debug_info_len;
+    const uint8_t *debug_abbrev;
+    size_t debug_abbrev_len;
+    const uint8_t *debug_str;
+    size_t debug_str_len;
+    const uint8_t *eh_frame;
+    size_t eh_frame_len;
 } A64ObjectSpec;
 
 /* Input for a freestanding ET_EXEC image (Linux AArch64).
@@ -496,6 +508,18 @@ typedef struct {
      * headers for .text/.rodata/.data/.bss/.debug_line/.shstrtab. */
     const uint8_t *debug_line;
     size_t debug_line_len;
+    /* Optional prebuilt deterministic metadata images (non-alloc
+     * SHT_PROGBITS, no relocations): `.debug_info`, `.debug_abbrev`,
+     * `.debug_str` and `.eh_frame`.  Any non-zero length enables section
+     * metadata; all sections are packed in the page gap when they fit. */
+    const uint8_t *debug_info;
+    size_t debug_info_len;
+    const uint8_t *debug_abbrev;
+    size_t debug_abbrev_len;
+    const uint8_t *debug_str;
+    size_t debug_str_len;
+    const uint8_t *eh_frame;
+    size_t eh_frame_len;
 } A64ExecSpec;
 
 /* Return the file offset of `.text` for a64_emit_executable() with the

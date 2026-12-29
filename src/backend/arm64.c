@@ -2385,6 +2385,12 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     if (spec->debug_line_len > 0u && spec->debug_line == NULL) {
         return A64_ERR_INVALID;
     }
+    if ((spec->debug_info_len > 0u && spec->debug_info == NULL) ||
+        (spec->debug_abbrev_len > 0u && spec->debug_abbrev == NULL) ||
+        (spec->debug_str_len > 0u && spec->debug_str == NULL) ||
+        (spec->eh_frame_len > 0u && spec->eh_frame == NULL)) {
+        return A64_ERR_INVALID;
+    }
     const A64Code *code = spec->code;
     size_t text_len = code->code_len;
     int rc = validate_symbols(spec->symbols, spec->symbol_count, text_len,
@@ -2584,12 +2590,42 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         }
     }
 
+    /* Optional metadata sections in deterministic order. */
+    const char *meta_src_name[5] = {".debug_line", ".debug_info",
+                                    ".debug_abbrev", ".debug_str",
+                                    ".eh_frame"};
+    const uint8_t *meta_src_data[5] = {spec->debug_line, spec->debug_info,
+                                       spec->debug_abbrev, spec->debug_str,
+                                       spec->eh_frame};
+    size_t meta_src_len[5] = {spec->debug_line_len, spec->debug_info_len,
+                              spec->debug_abbrev_len, spec->debug_str_len,
+                              spec->eh_frame_len};
+    size_t meta_src_align[5] = {1u, 1u, 1u, 1u, 8u};
+    const char *meta_name[5];
+    const uint8_t *meta_data[5];
+    size_t meta_len[5];
+    size_t meta_align[5];
+    size_t meta_off[5];
+    uint32_t meta_shname[5];
+    size_t meta_count = 0u;
+    for (size_t i = 0u; i < 5u; i++) {
+        if (meta_src_len[i] == 0u) {
+            continue;
+        }
+        meta_name[meta_count] = meta_src_name[i];
+        meta_data[meta_count] = meta_src_data[i];
+        meta_len[meta_count] = meta_src_len[i];
+        meta_align[meta_count] = meta_src_align[i];
+        meta_off[meta_count] = 0u;
+        meta_shname[meta_count] = 0u;
+        meta_count++;
+    }
+
     /* Build section header string table. */
     uint32_t sh_name_text = 0u, sh_name_data = 0u, sh_name_bss = 0u;
     uint32_t sh_name_symtab = 0u, sh_name_strtab = 0u;
     uint32_t sh_name_shstrtab = 0u, sh_name_rela = 0u;
-    uint32_t sh_name_note = 0u, sh_name_debug = 0u;
-    int have_debug = spec->debug_line_len > 0u;
+    uint32_t sh_name_note = 0u;
     rc = out_put_u8(&shstrtab, 0u);
     if (rc == A64_OK) rc = add_strtab(&shstrtab, ".text", &sh_name_text);
     if (rc == A64_OK) rc = add_strtab(&shstrtab, ".data", &sh_name_data);
@@ -2601,8 +2637,9 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     if (rc == A64_OK) rc = add_strtab(&shstrtab, ".rela.text", &sh_name_rela);
     if (rc == A64_OK)
         rc = add_strtab(&shstrtab, ".note.GNU-stack", &sh_name_note);
-    if (rc == A64_OK && have_debug)
-        rc = add_strtab(&shstrtab, ".debug_line", &sh_name_debug);
+    for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
+        rc = add_strtab(&shstrtab, meta_name[i], &meta_shname[i]);
+    }
     if (rc != A64_OK) {
         goto obj_cleanup;
     }
@@ -2610,9 +2647,9 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     /* Lay out the file. */
     size_t text_off = 64u;
     size_t data_off = 0u, bss_off = 0u, symtab_off = 0u, strtab_off = 0u;
-    size_t shstrtab_off = 0u, rela_off = 0u, debug_off = 0u;
+    size_t shstrtab_off = 0u, rela_off = 0u;
     size_t note_off = 0u, shoff = 0u;
-    size_t nshdr = 9u + (have_debug ? 1u : 0u);
+    size_t nshdr = 9u + meta_count;
     rc = align_up_size(text_off + text_len, 8u, &data_off);
     if (rc == A64_OK) rc = align_up_size(data_off + spec->data_len, 8u,
                                          &bss_off);
@@ -2645,13 +2682,25 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
             rc = A64_ERR_TOO_LARGE;
         } else {
             size_t sec_end = rela_off + rela_size;
-            debug_off = sec_end;
-            if (have_debug) {
-                if (spec->debug_line_len > SIZE_MAX - sec_end) {
-                    rc = A64_ERR_TOO_LARGE;
-                } else {
-                    sec_end += spec->debug_line_len;
+            for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
+                size_t al = meta_align[i];
+                if (al > 1u) {
+                    size_t rem = sec_end % al;
+                    if (rem != 0u) {
+                        size_t pad = al - rem;
+                        if (pad > SIZE_MAX - sec_end) {
+                            rc = A64_ERR_TOO_LARGE;
+                            break;
+                        }
+                        sec_end += pad;
+                    }
                 }
+                meta_off[i] = sec_end;
+                if (meta_len[i] > SIZE_MAX - sec_end) {
+                    rc = A64_ERR_TOO_LARGE;
+                    break;
+                }
+                sec_end += meta_len[i];
             }
             if (rc == A64_OK) {
                 note_off = sec_end;
@@ -2680,12 +2729,15 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     if (rc == A64_OK) rc = out_put(&file, shstrtab.data, shstrtab.len);
     if (rc == A64_OK) rc = out_pad_to(&file, rela_off);
     if (rc == A64_OK) rc = out_put(&file, rela.data, rela.len);
-    if (rc == A64_OK && have_debug)
-        rc = out_put(&file, spec->debug_line, spec->debug_line_len);
+    for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
+        rc = out_pad_to(&file, meta_off[i]);
+        if (rc == A64_OK)
+            rc = out_put(&file, meta_data[i], meta_len[i]);
+    }
     if (rc == A64_OK) rc = out_pad_to(&file, shoff);
 
     /* Section headers: null, .text, .data, .bss, .symtab, .strtab,
-     * .shstrtab, .rela.text, .note.GNU-stack[, .debug_line]. */
+     * .shstrtab, .rela.text, .note.GNU-stack[, metadata sections]. */
     if (rc == A64_OK)
         rc = put_shdr(&file, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     if (rc == A64_OK)
@@ -2712,9 +2764,10 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     if (rc == A64_OK)
         rc = put_shdr(&file, sh_name_note, 1u, 0u, note_off, 0u, 0u, 0u, 1u,
                       0u);
-    if (rc == A64_OK && have_debug)
-        rc = put_shdr(&file, sh_name_debug, 1u, 0u, debug_off,
-                      spec->debug_line_len, 0u, 0u, 1u, 0u);
+    for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
+        rc = put_shdr(&file, meta_shname[i], 1u, 0u, meta_off[i],
+                      meta_len[i], 0u, 0u, meta_align[i], 0u);
+    }
     if (rc != A64_OK) {
         goto obj_cleanup;
     }
@@ -2772,6 +2825,12 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
         return A64_ERR_INVALID;
     }
     if (spec->debug_line_len > 0u && spec->debug_line == NULL) {
+        return A64_ERR_INVALID;
+    }
+    if ((spec->debug_info_len > 0u && spec->debug_info == NULL) ||
+        (spec->debug_abbrev_len > 0u && spec->debug_abbrev == NULL) ||
+        (spec->debug_str_len > 0u && spec->debug_str == NULL) ||
+        (spec->eh_frame_len > 0u && spec->eh_frame == NULL)) {
         return A64_ERR_INVALID;
     }
     const A64Code *code = spec->code;
@@ -2918,62 +2977,139 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
         }
     }
 
-    /* Optional section metadata (only when .debug_line is supplied; the
-     * bare freestanding image keeps the minimal header-only layout). */
-    int have_debug = spec->debug_line_len > 0u;
+    /* Optional section metadata (only when at least one debug/eht metadata
+     * section is supplied; the bare freestanding image keeps the minimal
+     * header-only layout). */
+    const char *meta_src_name[5] = {".debug_line", ".debug_info",
+                                    ".debug_abbrev", ".debug_str",
+                                    ".eh_frame"};
+    const uint8_t *meta_src_data[5] = {spec->debug_line, spec->debug_info,
+                                       spec->debug_abbrev, spec->debug_str,
+                                       spec->eh_frame};
+    size_t meta_src_len[5] = {spec->debug_line_len, spec->debug_info_len,
+                              spec->debug_abbrev_len, spec->debug_str_len,
+                              spec->eh_frame_len};
+    size_t meta_src_align[5] = {1u, 1u, 1u, 1u, 8u};
+    const char *meta_name[5];
+    const uint8_t *meta_data[5];
+    size_t meta_len[5];
+    size_t meta_align[5];
+    size_t meta_off[5];
+    uint32_t meta_shname[5];
+    size_t meta_count = 0u;
+    for (size_t i = 0u; i < 5u; i++) {
+        if (meta_src_len[i] == 0u) {
+            continue;
+        }
+        meta_name[meta_count] = meta_src_name[i];
+        meta_data[meta_count] = meta_src_data[i];
+        meta_len[meta_count] = meta_src_len[i];
+        meta_align[meta_count] = meta_src_align[i];
+        meta_off[meta_count] = 0u;
+        meta_shname[meta_count] = 0u;
+        meta_count++;
+    }
+    int have_meta = meta_count > 0u;
     OutBuf shstr;
     OutBuf shdrs;
     memset(&shstr, 0, sizeof shstr);
     memset(&shdrs, 0, sizeof shdrs);
-    size_t const nshdr = 7u;
+    size_t const nshdr = 6u + meta_count;
     uint32_t n_text = 0u, n_rodata = 0u, n_data = 0u, n_bss = 0u;
-    uint32_t n_debug = 0u, n_shstr = 0u;
-    size_t debug_off = 0u, shstr_off = 0u, shoff = 0u;
+    uint32_t n_shstr = 0u;
+    size_t shstr_off = 0u, shoff = 0u;
     size_t final_len = total_file;
     int place_in_gap = 0;
-    if (have_debug) {
+    if (have_meta) {
         rc = out_put_u8(&shstr, 0u);
         if (rc == A64_OK) rc = add_strtab(&shstr, ".text", &n_text);
         if (rc == A64_OK) rc = add_strtab(&shstr, ".rodata", &n_rodata);
         if (rc == A64_OK) rc = add_strtab(&shstr, ".data", &n_data);
         if (rc == A64_OK) rc = add_strtab(&shstr, ".bss", &n_bss);
-        if (rc == A64_OK) rc = add_strtab(&shstr, ".debug_line", &n_debug);
-        if (rc == A64_OK) rc = add_strtab(&shstr, ".shstrtab", &n_shstr);
+        for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
+            rc = add_strtab(&shstr, meta_name[i], &meta_shname[i]);
+        }
+        if (rc == A64_OK)
+            rc = add_strtab(&shstr, ".shstrtab", &n_shstr);
         if (rc != A64_OK) {
             free(shstr.data);
             free(text_copy);
             return rc;
         }
-        size_t span = 0u;
-        if (spec->debug_line_len > SIZE_MAX - shstr.len) {
-            free(shstr.data);
-            free(text_copy);
-            return A64_ERR_TOO_LARGE;
-        }
-        span = spec->debug_line_len + shstr.len;
-        /* Prefer the unused file gap between the RX payload and the
-         * page-aligned RW segment so small executables keep their 4 KiB
-         * budget; otherwise append after the loadable payload. */
-        if (has_rw && rw_off > rx_end) {
-            size_t al = 0u;
-            size_t sec_end = rx_end + span;
-            if (sec_end >= rx_end &&
-                align_up_size(sec_end, 8u, &al) == A64_OK &&
-                al <= rw_off && rw_off - al >= nshdr * 64u) {
-                place_in_gap = 1;
-                debug_off = rx_end;
-                shstr_off = debug_off + spec->debug_line_len;
-                shoff = al;
-                final_len = total_file;
+        /* Try the unused file gap between the RX payload and the
+         * page-aligned RW segment first so small executables keep their
+         * 4 KiB budget; otherwise append metadata after the payload. */
+        size_t cur = rx_end;
+        int fit = has_rw && rw_off > rx_end;
+        if (fit) {
+            for (size_t i = 0u; i < meta_count; i++) {
+                size_t al = meta_align[i];
+                size_t rem = cur % al;
+                if (rem != 0u) {
+                    size_t pad = al - rem;
+                    if (pad > SIZE_MAX - cur) {
+                        fit = 0;
+                        break;
+                    }
+                    cur += pad;
+                }
+                meta_off[i] = cur;
+                if (meta_len[i] > SIZE_MAX - cur) {
+                    fit = 0;
+                    break;
+                }
+                cur += meta_len[i];
+            }
+            if (fit) {
+                shstr_off = cur;
+                if (shstr.len > SIZE_MAX - cur) {
+                    fit = 0;
+                } else {
+                    cur += shstr.len;
+                    size_t al = 0u;
+                    if (align_up_size(cur, 8u, &al) != A64_OK ||
+                        al > rw_off || rw_off - al < nshdr * 64u) {
+                        fit = 0;
+                    } else {
+                        shoff = al;
+                        final_len = total_file;
+                    }
+                }
             }
         }
-        if (!place_in_gap) {
-            debug_off = total_file;
-            shstr_off = debug_off + spec->debug_line_len;
-            size_t sec_end = shstr_off + shstr.len;
+        if (fit) {
+            place_in_gap = 1;
+        } else {
+            cur = total_file;
+            for (size_t i = 0u; i < meta_count; i++) {
+                size_t al = meta_align[i];
+                size_t rem = cur % al;
+                if (rem != 0u) {
+                    size_t pad = al - rem;
+                    if (pad > SIZE_MAX - cur) {
+                        free(shstr.data);
+                        free(text_copy);
+                        return A64_ERR_TOO_LARGE;
+                    }
+                    cur += pad;
+                }
+                meta_off[i] = cur;
+                if (meta_len[i] > SIZE_MAX - cur) {
+                    free(shstr.data);
+                    free(text_copy);
+                    return A64_ERR_TOO_LARGE;
+                }
+                cur += meta_len[i];
+            }
+            shstr_off = cur;
+            if (shstr.len > SIZE_MAX - cur) {
+                free(shstr.data);
+                free(text_copy);
+                return A64_ERR_TOO_LARGE;
+            }
+            cur += shstr.len;
             size_t al = 0u;
-            if (sec_end < shstr_off ||
-                align_up_size(sec_end, 8u, &al) != A64_OK ||
+            if (align_up_size(cur, 8u, &al) != A64_OK ||
                 al > SIZE_MAX - nshdr * 64u) {
                 free(shstr.data);
                 free(text_copy);
@@ -3004,9 +3140,11 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
         if (rc == A64_OK)
             rc = put_shdr_addr(&shdrs, n_bss, 8u, UINT64_C(0x3), bss_vaddr,
                                bss_off, spec->bss_size, 0u, 0u, 8u, 0u);
-        if (rc == A64_OK)
-            rc = put_shdr_addr(&shdrs, n_debug, 1u, 0u, 0u, debug_off,
-                               spec->debug_line_len, 0u, 0u, 1u, 0u);
+        for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
+            rc = put_shdr_addr(&shdrs, meta_shname[i], 1u, 0u, 0u,
+                               meta_off[i], meta_len[i], 0u, 0u,
+                               meta_align[i], 0u);
+        }
         if (rc == A64_OK)
             rc = put_shdr_addr(&shdrs, n_shstr, 3u, 0u, 0u, shstr_off,
                                shstr.len, 0u, 0u, 1u, 0u);
@@ -3021,9 +3159,9 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
     OutBuf file;
     memset(&file, 0, sizeof file);
     rc = put_ehdr(&file, 2u, text_vaddr + spec->entry, 64u,
-                  have_debug ? (uint64_t)shoff : 0u, 56u, phnum,
-                  have_debug ? 64u : 0u, have_debug ? (uint16_t)nshdr : 0u,
-                  have_debug ? (uint16_t)6u : 0u);
+                  have_meta ? (uint64_t)shoff : 0u, 56u, phnum,
+                  have_meta ? 64u : 0u, have_meta ? (uint16_t)nshdr : 0u,
+                  have_meta ? (uint16_t)(5u + meta_count) : 0u);
     if (rc == A64_OK) {
         rc = put_phdr(&file, 1u, 5u, 0u, base, (uint64_t)rx_end,
                       (uint64_t)rx_end, 0x1000u);
@@ -3035,10 +3173,13 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
     if (rc == A64_OK) rc = out_put(&file, text_copy, code_len);
     if (rc == A64_OK && data_in_rx)
         rc = out_put(&file, spec->data, spec->data_len);
-    if (rc == A64_OK && have_debug && place_in_gap) {
-        if (rc == A64_OK) rc = out_pad_to(&file, debug_off);
-        if (rc == A64_OK)
-            rc = out_put(&file, spec->debug_line, spec->debug_line_len);
+    if (rc == A64_OK && have_meta && place_in_gap) {
+        for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
+            rc = out_pad_to(&file, meta_off[i]);
+            if (rc == A64_OK)
+                rc = out_put(&file, meta_data[i], meta_len[i]);
+        }
+        if (rc == A64_OK) rc = out_pad_to(&file, shstr_off);
         if (rc == A64_OK)
             rc = out_put(&file, shstr.data, shstr.len);
         if (rc == A64_OK) rc = out_pad_to(&file, shoff);
@@ -3047,10 +3188,13 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
     if (rc == A64_OK && has_rw) rc = out_pad_to(&file, rw_off);
     if (rc == A64_OK && data_in_rw)
         rc = out_put(&file, spec->data, spec->data_len);
-    if (rc == A64_OK && have_debug && !place_in_gap) {
-        if (rc == A64_OK) rc = out_pad_to(&file, debug_off);
-        if (rc == A64_OK)
-            rc = out_put(&file, spec->debug_line, spec->debug_line_len);
+    if (rc == A64_OK && have_meta && !place_in_gap) {
+        for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
+            rc = out_pad_to(&file, meta_off[i]);
+            if (rc == A64_OK)
+                rc = out_put(&file, meta_data[i], meta_len[i]);
+        }
+        if (rc == A64_OK) rc = out_pad_to(&file, shstr_off);
         if (rc == A64_OK)
             rc = out_put(&file, shstr.data, shstr.len);
         if (rc == A64_OK) rc = out_pad_to(&file, shoff);

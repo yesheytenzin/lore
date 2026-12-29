@@ -203,16 +203,37 @@ parallel binary encoder and AT&T GAS textual emitter:
   slots, with stack-slot lowering as fallback;
 - `direct_x64_emit_object` emits a deterministic ELF64 `ET_REL` object with
   `.text/.rodata/.data/.bss`, `.rela.text/.rela.data`, `.symtab`, `.strtab`,
-  `.shstrtab`, `.note.GNU-stack`, and DWARF v4 `.debug_line` when linked with
-  `dwarf_line.c`; it does not require `main` and does not define a strong
-  `_start` by default (`direct_x64_emit_object_ex(..., include_startup=1)`
-  opts into startup emission); `lang link` synthesizes startup when linking
-  objects that define `main` without `_start`;
+  `.shstrtab`, `.note.GNU-stack`, and non-alloc DWARF v4
+  `.debug_line/.debug_info/.debug_abbrev/.debug_str` plus `.eh_frame` when
+  linked with `dwarf_line.c`/`dwarf_info.c`; it does not require `main` and
+  does not define a strong `_start` by default
+  (`direct_x64_emit_object_ex(..., include_startup=1)` opts into startup
+  emission); `lang link` synthesizes startup when linking objects that define
+  `main` without `_start`;
 - `direct_x64_emit_executable` emits a deterministic freestanding x86-64
   Linux `ET_EXEC` executable with `_start`, R+X code, R+W data, no
-  interpreter/CRT/libc, entry `_start`, and a deterministic `.debug_line`
-  section;
+  interpreter/CRT/libc, entry `_start`, and non-alloc DWARF v4 line/info
+  sections plus `.eh_frame`;
 - `direct_x64_free` releases emitter buffers.
+
+`src/backend/dwarf_info.{h,c}` builds deterministic minimal DWARF v4
+compile-unit metadata (one `DW_TAG_compile_unit` with
+`DW_TAG_subprogram` children carrying `DW_AT_name`,
+`DW_AT_low_pc`/`DW_AT_high_pc`, `DW_AT_decl_file` (file 1 of `.debug_line`),
+`DW_AT_decl_line` (first real IR instruction line, 1 when empty), and
+`DW_AT_frame_base` = `DW_OP_call_frame_cfa`) together with `.debug_abbrev`,
+a deduplicated sorted `.debug_str`, and `.eh_frame` CIE/FDE records. The
+x86-64 CFI uses `rsp+8` at entry with `rip` at CFA-8 and the standard
+`push rbp; mov rsp,rbp` prologue (`rbp+16` body rule); the AArch64 CFI uses
+`sp+0` at entry and the `stp x29,x30,[sp,#-16]!` + stack-adjustment
+prologue (`sp+16`..`sp+16+framesize`, `x29` at CFA-16, `x30` at CFA-8).
+Both emit one FDE with a PC range per source function. Addresses follow the
+`.debug_line` convention (`.text`-relative for objects, final virtual
+addresses for executables) and no relocations are emitted; `.eh_frame` and
+the debug sections are non-alloc `SHT_PROGBITS` metadata. `.eh_frame_hdr`
+is intentionally not emitted because these freestanding images have no
+loaded dynamic unwinder. The new sections are ignored by the Lang linker,
+so object round-trip/link behavior is unchanged.
 
 Debug-line rows are recorded only for instructions that actually emit code:
 zero-code NOP/POP/label rows and unreachable tails produce no rows, duplicate
@@ -372,12 +393,14 @@ functions reachable from `main`.
   folded, relocatable output ignores GC/ICF, and the size pass's packed
   layout/size report is not used as the final image layout.
 - Direct, ARM64 and LLVM binaries are deterministic for identical inputs;
-  direct and ARM64 objects/executables carry `.debug_line` using the attached
-  source path (relative paths are normalized; absolute host directories are
-  stripped to the source filename). Modules without an attached path fall back
-  to `input.lore`. ARM64 objects also carry `.note.GNU-stack`; ARM64
-  executables carry section metadata only when `.debug_line` is present, and
-  ARM64 objects have no `.rela.data` (`.data` stores no absolute addresses).
+  direct and ARM64 objects/executables carry `.debug_line`, `.debug_info`,
+  `.debug_abbrev`, `.debug_str`, and `.eh_frame` using the attached source
+  path (relative paths are normalized; absolute host directories are stripped
+  to the source filename). Modules without an attached path fall back to
+  `input.lore`. ARM64 objects also carry `.note.GNU-stack`; ARM64
+  executables carry section metadata only when debug/meta sections are
+  present, and ARM64 objects have no `.rela.data` (`.data` stores no absolute
+  addresses).
   LLVM builds assemble the shared runtime to a fixed-name object inside the
   build work directory so temp object names do not leak into symbol tables.
 - `src/runtime/librt` ABI v4 is linked into every LLVM backend executable
@@ -408,6 +431,8 @@ concat/`+`/len/index/comparison/`for`, string bounds trap `R0001`, assert
 failure runtime error, compound assignments, and `lang_run_native_file`.
 Backend foundations have dedicated Python test suites under `tests/backend/`
 and `tests/runtime/`; in particular `test_direct_ssa_dwarf.py` covers SSA
-allocation, `.debug_line` zero-code/end clamping, XMM8..XMM15 encoding
-execution, malformed-IR diagnostics, runtime allocator overflow/mmap traps,
-and `test_fast_dev.py` covers copy-and-patch parity plus OOM fault injection.
+allocation, `.debug_line` zero-code/end clamping, `.debug_info`/`.eh_frame`
+`readelf` and `llvm-readelf --unwind` validation, deterministic debug bytes,
+XMM8..XMM15 encoding execution, malformed-IR diagnostics, runtime allocator
+overflow/mmap traps, and `test_fast_dev.py` covers copy-and-patch parity plus
+OOM fault injection.
