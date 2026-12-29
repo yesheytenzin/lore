@@ -165,7 +165,8 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [ ] Full runtime/memory benchmark corpus vs Rust/C (TPDE fast backend and LLVM LTO/PGO/AutoFDO/BOLT foundations implemented)
 - [ ] 100M-LOC scale run on 64+ cores (script supports `--full`; not run in CI); concurrency/async runtime + TSan suite
 - [x] `lang check` single-file import resolution/linking (`E0340`/`E0341`, imported modules checked)
-- [x] Built-in static ELF linker CLI (`lang link`; archives, `--gc-sections`, detailed relocation diagnostics), ABI v3 `librt` concurrency runtime (linked by LLVM backend; refcounted handles, guarded stacks, extended atomics/channels/rwlock/condvar/once), direct-vs-LLVM differential + reproducibility suites
+- [x] `defer` cleanup and labeled loops/labeled `break`/`continue` in IR, VM, and all native backends
+- [x] Built-in static ELF linker CLI (`lang link`; archives, `--gc-sections`, detailed relocation diagnostics), ABI v4 `librt` concurrency runtime (linked by LLVM backend; refcounted handles, guarded stacks, extended atomics/channels/rwlock/condvar/once, timed waits, cancellation wakeups), direct-vs-LLVM differential + reproducibility suites
 - [ ] generics payloads in IR/VM, traits/impls + effects (`needs`/`provide`) checking
 - [ ] runtime contract checks, FFI execution, package git/registry deps, LSP rename/semantic tokens, self-hosting subset (Phase 6)
 

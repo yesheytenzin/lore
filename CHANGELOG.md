@@ -90,9 +90,10 @@ scaffold version and date.
   output).
 - `--min-size` deterministic IR pass (reachability GC, dead globals,
   duplicate string/function folding) wired into direct/ARM64/fast emission.
-- ABI v2/v3 `librt` concurrency runtime: extended atomics, futex, OS threads,
-  mutexes, rwlocks, condvars, once, bounded channels, tasks, per-thread frames
-  (122 exports at ABI v3).
+- ABI v2-v4 `librt` concurrency runtime: extended atomics, futex, OS threads,
+  mutexes, rwlocks, condvars, once, bounded/try/timed channels, tasks, per-thread
+  frames, monotonic timing/timed waits, and cancellation wakeups (134 exports at
+  ABI v4).
 - Full direct-vs-LLVM differential harness over the corpus and
   reproducibility tests for direct/LLVM binaries.
 - Gate expanded to run all backend/foundation/runtime/linker/LLVM/
@@ -100,8 +101,8 @@ scaffold version and date.
 
 ### Backend/codegen limitation closure pass
 
-- Runtime ABI v3 (`src/runtime/librt_x64.S`, header/LLVM declarations/docs in
-  sync): 122 exported `lang_rt_*` symbols with 8/16/32/64-bit atomics
+- Runtime ABI v3/v4 (`src/runtime/librt_x64.S`, header/LLVM declarations/docs
+  in sync): 134 exported `lang_rt_*` symbols at v4 with 8/16/32/64-bit atomics
   (`load/store/cas/swap/fetch_add/fetch_sub/fetch_and/fetch_or/fetch_xor` and
   ordering validation), non-blocking channel `try_send`/`try_recv` with typed
   element-size checks, `rwlock_*`/`cond_*`/`once_*` futex primitives, and
@@ -118,7 +119,20 @@ scaffold version and date.
   thin archive diagnostics), `lang link --gc-sections` mark-and-sweep reachability
   from entry over relocations with compaction and dead-symbol filtering, and
   structured relocation-overflow diagnostics with section/symbol/offset/type.
-- Docs/README/tests updated for ABI v3, release pipeline, linker, min-size, and
+- Runtime ABI v4: monotonic timing/timed waits (`mutex_lock_timeout`,
+  `chan_*_timeout`, `rwlock_*_lock_timeout`, `cond_wait_timeout`,
+  `*_join_timeout`, `monotonic_ns`, `sleep_ns`), cancellation APIs and
+  cancellation-aware blocked futex waits returning `-ECANCELED`, and 4096-slot
+  handle tables.
+- `defer` cleanup lowered to existing IR jumps/labels and verified across VM and
+  all native backends (including return-value preservation and nested scopes);
+  labeled loops and labeled `break`/`continue` supported end-to-end in parser,
+  sema, VM, IR, and native backends.
+- Link-time ICF (`lang link --icf` / `--min-size`) backed by `size_pass` with
+  relocation/symbol remapping and deterministic execution parity tests.
+- LLVM pipeline multi-run PGO (`--pgo-runs=N`) aggregating raw profiles and
+  improved BOLT tool discovery/reporting (versioned/standard paths, CI reporting).
+- Docs/README/tests updated for ABI v4, release pipeline, linker, min-size, and
   backend docs.
 
 ### Linus-style backend/codegen review fixes
@@ -135,7 +149,7 @@ scaffold version and date.
   default, zero-code debug rows/sequence ends clamped, malformed-IR rejection
   instead of silent fallback, canonicalized `str.len`, OOM propagation and
   section-buffer checks, general data relocations, and mmap failure trapping.
-- LLVM backend now emits declarations only and links the single shared ABI v3
+- LLVM backend now emits declarations only and links the single shared ABI v4
   `librt_x64.S` runtime (no duplicate `lang_rt_*` definitions); pipeline
   resolves runtime source robustly and assembles it to a fixed-name object for
   deterministic outputs.
