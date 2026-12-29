@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Tests for the TPDE-style copy-and-patch fast development x86-64 backend.
+
+Builds `tests/backend/fast_dev_harness.c` with the project's strict
+warnings-as-errors flags and compares the fast backend against the direct
+x86-64 backend on stdout, stderr and exit status for hello, arithmetic and
+loops, recursion/calls, branches, print/exit, arrays/strings, structs, enums,
+stack-spilled arguments, f64 operations and traps.
+
+Also checks:
+  * pre-encoded template table contents and patched immediate bytes;
+  * deterministic byte-identical builds and deterministic statistics;
+  * ELF64 ET_EXEC layout with W^X segments and no interpreter;
+  * anti-cheating sanity: real x86-64 machine code at `_start`.
+
+Standard library only.  Uses gcc/clang as the host C compiler; the emitted
+ELF executables are freestanding (no host libc/CRT).
+"""
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SRC = ROOT / "src"
+HARNESS = ROOT / "tests" / "backend" / "fast_dev_harness.c"
+
+CFLAGS = [
+    "-std=c11",
+    f"-I{SRC}",
+    "-D_POSIX_C_SOURCE=200809L",
+    "-D_DEFAULT_SOURCE=1",
+    "-Wall", "-Wextra", "-Wpedantic", "-Wshadow", "-Wconversion",
+    "-Wcast-qual", "-Wstrict-prototypes", "-Wmissing-prototypes",
+    "-Wvla", "-Wformat=2", "-fno-common",
+    "-Werror=implicit-function-declaration", "-Werror",
+]
+
+PT_LOAD = 1
+PF_X = 1
+PF_W = 2
+PF_R = 4
+ET_EXEC = 2
+EM_X86_64 = 62
+
+
+def fail(msg):
+    raise AssertionError(msg)
+
+
+def run(cmd, env=None, timeout=30):
+    return subprocess.run([str(c) for c in cmd], text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=env, timeout=timeout)
+
+
+def harness_sources():
+    srcs = [HARNESS, SRC / "backend" / "fast_dev.c",
+            SRC / "backend" / "direct_x64.c"]
+    srcs += sorted((SRC / "frontend").glob("*.c"))
+    srcs += sorted((SRC / "ir").glob("*.c"))
+    return [str(p) for p in srcs]
+
+
+def compile_harness(tmp: Path) -> Path:
+    cc = os.environ.get("CC", "cc")
+    out = tmp / "fast_dev_harness"
+    cmd = [cc, *CFLAGS, *harness_sources(), "-o", str(out)]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(res.stdout)
+        print(res.stderr)
+        fail("harness compilation failed (warnings are errors)")
+    if res.stderr.strip():
+        fail(f"compiler emitted warnings:\n{res.stderr}")
+    return out
+
+
+def parse_elf_image(data: bytes):
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        fail("not an ELF image")
+    if data[4] != 2 or data[5] != 1 or data[6] != 1:
+        fail("expected ELF64 little-endian version 1")
+    (e_type, e_machine, e_version, e_entry, e_phoff, e_shoff, e_flags,
+     e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum,
+     e_shstrndx) = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
+    phdrs = []
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        (p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz,
+         p_align) = struct.unpack_from("<IIQQQQQQ", data, off)
+        phdrs.append(dict(type=p_type, flags=p_flags, offset=p_offset,
+                          vaddr=p_vaddr, paddr=p_paddr, filesz=p_filesz,
+                          memsz=p_memsz, align=p_align))
+    return dict(e_type=e_type, e_machine=e_machine, e_version=e_version,
+                e_entry=e_entry, e_phoff=e_phoff, e_shoff=e_shoff,
+                e_ehsize=e_ehsize, e_phentsize=e_phentsize,
+                e_phnum=e_phnum, e_shentsize=e_shentsize, e_shnum=e_shnum,
+                e_shstrndx=e_shstrndx, phdrs=phdrs)
+
+
+def check_elf(path: Path, expect_entry=None):
+    data = path.read_bytes()
+    elf = parse_elf_image(data)
+    if elf["e_type"] != ET_EXEC:
+        fail(f"{path}: expected ET_EXEC")
+    if elf["e_machine"] != EM_X86_64:
+        fail(f"{path}: expected EM_X86_64")
+    if elf["e_version"] != 1:
+        fail(f"{path}: expected ELF version 1")
+    if elf["e_phnum"] < 1:
+        fail(f"{path}: no program headers")
+    loads = [p for p in elf["phdrs"] if p["type"] == PT_LOAD]
+    if len(loads) != 2:
+        fail(f"{path}: expected 2 PT_LOAD segments, got {len(loads)}")
+    for p in elf["phdrs"]:
+        if p["type"] == 3:  # PT_INTERP
+            fail(f"{path}: unexpected PT_INTERP")
+        if p["flags"] & PF_W and p["flags"] & PF_X:
+            fail(f"{path}: W+X segment present")
+        if p["align"] != 0x1000:
+            fail(f"{path}: segment p_align != 0x1000")
+        if (p["offset"] % 0x1000) != (p["vaddr"] % 0x1000):
+            fail(f"{path}: p_offset != p_vaddr (mod page)")
+    rx = loads[0]
+    rw = loads[1]
+    if not (rx["flags"] & PF_R and rx["flags"] & PF_X):
+        fail(f"{path}: first segment not R+X")
+    if not (rw["flags"] & PF_R and rw["flags"] & PF_W):
+        fail(f"{path}: second segment not R+W")
+    if not (rx["vaddr"] <= elf["e_entry"] < rx["vaddr"] + rx["memsz"]):
+        fail(f"{path}: entry not inside R+X segment")
+    if rx["offset"] != 0:
+        fail(f"{path}: text segment does not start at file offset 0")
+    if expect_entry is not None and elf["e_entry"] != expect_entry:
+        fail(f"{path}: entry mismatch")
+    return data, elf
+
+
+def parse_kv(text: str):
+    stats = {}
+    for line in text.strip().splitlines():
+        key, _, val = line.partition("=")
+        if not key or not val:
+            fail(f"bad stats line: {line!r}")
+        stats[key] = int(val)
+    return stats
+
+
+def write_lore(path: Path, text: str):
+    path.write_text(text)
+
+
+def compare_case(harness: Path, src: Path, tmp: Path, name: str,
+                 expected_stdout=None, expected_rc=None,
+                 expected_stderr_contains=None, env=None):
+    fast = tmp / f"{name}.fast"
+    direct = tmp / f"{name}.direct"
+    res = run([harness, "emit-both", src, fast, direct], env=env)
+    if res.returncode != 0:
+        fail(f"{name}: emit-both failed: {res.stderr}")
+    fast.chmod(0o755)
+    direct.chmod(0o755)
+    check_elf(fast)
+    rf = run([fast], env=env, timeout=10)
+    rd = run([direct], env=env, timeout=10)
+    if (rf.returncode, rf.stdout, rf.stderr) != \
+       (rd.returncode, rd.stdout, rd.stderr):
+        fail(f"{name}: fast/direct mismatch\n"
+             f"  fast  : rc={rf.returncode} out={rf.stdout!r} "
+             f"err={rf.stderr!r}\n"
+             f"  direct: rc={rd.returncode} out={rd.stdout!r} "
+             f"err={rd.stderr!r}")
+    if expected_rc is not None and rf.returncode != expected_rc:
+        fail(f"{name}: expected rc={expected_rc}, got {rf.returncode}")
+    if expected_stdout is not None and rf.stdout != expected_stdout:
+        fail(f"{name}: expected stdout {expected_stdout!r}, got {rf.stdout!r}")
+    if expected_stderr_contains is not None and \
+       expected_stderr_contains not in rf.stderr:
+        fail(f"{name}: expected stderr to contain "
+             f"{expected_stderr_contains!r}, got {rf.stderr!r}")
+    return rf, rd
+
+
+def check_templates(harness: Path):
+    res = run([harness, "templates"])
+    if res.returncode != 0:
+        fail(f"templates command failed: {res.stderr}")
+    lines = res.stdout.strip().splitlines()
+    if len(lines) < 100:
+        fail(f"expected a substantial template table, got {len(lines)}")
+    names = {}
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 4:
+            fail(f"malformed template row: {line!r}")
+        idx = int(parts[0])
+        names[parts[1]] = (idx, int(parts[2]), bytes(
+            int(x, 16) for x in parts[3:]))
+    for required in ("MOV_IMM64_RAX", "MOV_RBP_TO_RAX", "LEA_RIP_RSI",
+                     "CALL_REL32", "JMP_REL32", "JE_REL32", "JAE_REL32",
+                     "ADDSD_XMM0_XMM1", "DIV_RCX", "SYSCALL"):
+        if required not in names:
+            fail(f"template table missing {required}")
+    # Pre-encoded stub with an unpatched 64-bit immediate hole.
+    _, n, b = names["MOV_IMM64_RAX"]
+    if n != 10 or b[:2] != b"\x48\xb8" or b[2:] != b"\x00" * 8:
+        fail(f"unexpected MOV_IMM64_RAX template bytes: {b.hex()}")
+    # Relative branch stub ends in a 4-byte rel32 hole.
+    _, n, b = names["JMP_REL32"]
+    if n != 5 or b[0] != 0xE9 or b[1:] != b"\x00" * 4:
+        fail(f"unexpected JMP_REL32 template bytes: {b.hex()}")
+    # SSE template is a fixed pre-encoded instruction.
+    _, n, b = names["ADDSD_XMM0_XMM1"]
+    if n != 4 or b != bytes.fromhex("f20f58c1"):
+        fail(f"unexpected ADDSD template bytes: {b.hex()}")
+    return len(lines)
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="lang-fast-dev-") as td:
+        tmp = Path(td)
+        harness = compile_harness(tmp)
+        env = dict(os.environ)
+        env["LANG_STDLIB"] = str(ROOT / "stdlib")
+
+        ntemplates = check_templates(harness)
+        print(f"templates: {ntemplates} pre-encoded stubs")
+
+        # Existing corpus fixtures: compare fast vs direct exactly.
+        fixtures = [
+            ("hello", ROOT / "tests/vm/hello.lore", "hello\n", 0, None),
+            ("fib", ROOT / "tests/vm/fib.lore", "55\n", 0, None),
+            ("exit7", ROOT / "tests/vm/exit7.lore", "", 7, None),
+            ("compound", ROOT / "tests/conformance/compound_assignment.lore",
+             None, None, None),
+            ("trap_bounds", ROOT / "tests/conformance/trap_bounds.lore",
+             "", 101, "[R0001]"),
+            ("trap_div0", ROOT / "tests/conformance/trap_divide_by_zero.lore",
+             "", 101, "[R0003]"),
+            ("trap_overflow", ROOT / "tests/conformance/trap_overflow.lore",
+             "", 101, "[R0002]"),
+            ("loops_rec", ROOT / "tests/stdlib/idioms_loops_recursion.lore",
+             "55\n120\n43\n", 0, None),
+            ("struct", ROOT / "tests/stdlib/idioms_struct.lore",
+             "10\n14\n", 0, None),
+            ("arrays_str", ROOT / "tests/stdlib/idioms_arrays_strings.lore",
+             "30\n9\n37\n", 0, None),
+            ("enum_match", ROOT / "tests/stdlib/idioms_enum_match.lore",
+             "10\n200\n", 0, None),
+            ("prelude", ROOT / "tests/stdlib/driver_prelude.lore",
+             "4\ntrue\nfalse\n", 0, None),
+            ("math_f64", ROOT / "tests/stdlib/driver_math.lore",
+             None, 0, None),
+        ]
+        for name, path, out, rc, err in fixtures:
+            compare_case(harness, path, tmp, name, out, rc, err, env=env)
+            print(f"parity: {name}: OK")
+
+        # Generated sources cover branchy arithmetic/loops, stack-spilled
+        # integer/f64/mixed calls, and f64 comparisons/casts.
+        arg_src = tmp / "args.lore"
+        write_lore(arg_src, """
+fn sum10(a: i32, b: i32, c: i32, d: i32, e: i32,
+         f: i32, g: i32, h: i32, i: i32, j: i32) -> i32 {
+  return a + b + c + d + e + f + g + h + i + j;
+}
+fn sumf10(a: f64, b: f64, c: f64, d: f64, e: f64,
+          f: f64, g: f64, h: f64, i: f64, j: f64) -> f64 {
+  return a + b + c + d + e + f + g + h + i + j;
+}
+fn mixed(a: f64, b: i32, c: f64, d: i32, e: f64, f: i32,
+         g: f64, h: i32, i: f64, j: i32, k: f64, l: i32,
+         m: f64, n: i32) -> i32 {
+  f64 s = a + c + e + g + i + k + m;
+  i32 t = b + d + f + h + j + l + n;
+  return (s as i32) + t;
+}
+fn main() -> i32 {
+  print_i32(sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
+  print_nl();
+  print_i32(sumf10(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0) as i32);
+  print_nl();
+  print_i32(mixed(1.0, 1, 2.0, 2, 3.0, 3, 4.0, 4,
+                  5.0, 5, 6.0, 6, 7.0, 7));
+  print_nl();
+  return 0;
+}
+""")
+        compare_case(harness, arg_src, tmp, "args", "55\n55\n56\n", 0, None,
+                     env=env)
+        print("parity: stack_spills_f64: OK")
+
+        f64_src = tmp / "f64.lore"
+        write_lore(f64_src, """
+fn main() -> i32 {
+  f64 x = 1.5;
+  f64 y = 2.5;
+  f64 z = x + y * 2.0;
+  print_bool(z == 6.5);
+  print_nl();
+  print_bool(z != 6.5);
+  print_nl();
+  print_bool(x < y);
+  print_nl();
+  print_bool(x > y);
+  print_nl();
+  print_bool(-x < 0.0);
+  print_nl();
+  print_i32(z as i32);
+  print_nl();
+  print_i32(3 << 4);
+  print_nl();
+  print_i32(-7 / 2);
+  print_nl();
+  print_i32(-7 % 2);
+  print_nl();
+  i32 acc = 0;
+  i32 i = 0;
+  while i < 10 {
+    if (i % 2) == 0 {
+      acc = acc + i;
+    } else {
+      acc = acc - 1;
+    }
+    i = i + 1;
+  }
+  print_i32(acc);
+  print_nl();
+  return 0;
+}
+""")
+        compare_case(harness, f64_src, tmp, "f64",
+                     "true\nfalse\ntrue\nfalse\ntrue\n6\n48\n-3\n-1\n15\n",
+                     0, None, env=env)
+        print("parity: f64_branches_arith: OK")
+
+        # Statistics and patched machine code sanity.
+        stats = run([harness, "stats", ROOT / "tests/vm/fib.lore"], env=env)
+        if stats.returncode != 0:
+            fail(f"stats failed: {stats.stderr}")
+        kv = parse_kv(stats.stdout)
+        for required in ("templates", "template_copies", "patched_sites",
+                         "code_bytes", "data_bytes", "image_bytes",
+                         "functions", "labels", "call_sites", "trap_sites",
+                         "entry_vaddr", "code_offset", "data_offset"):
+            if required not in kv:
+                fail(f"stats missing {required}")
+        if kv["templates"] != ntemplates:
+            fail("stats template count mismatch")
+        if kv["template_copies"] <= 0 or kv["patched_sites"] <= 0:
+            fail(f"expected template copies/patches, got {kv}")
+        if kv["patched_sites"] > kv["template_copies"]:
+            fail("patched sites exceed template copies")
+        if kv["functions"] < 2:
+            fail(f"expected at least fib and main, got {kv['functions']}")
+        if kv["call_sites"] < 1:
+            fail("expected call sites in fib program")
+        if kv["trap_sites"] != 4:
+            fail(f"expected 4 trap blocks, got {kv['trap_sites']}")
+        if kv["image_bytes"] <= kv["code_bytes"] or kv["code_bytes"] <= 0:
+            fail("implausible code/image sizes")
+
+        fib_fast = tmp / "fib.fast"
+        res = run([harness, "emit-fast", ROOT / "tests/vm/fib.lore",
+                   fib_fast], env=env)
+        if res.returncode != 0:
+            fail(f"emit-fast fib failed: {res.stderr}")
+        data, elf = check_elf(fib_fast, expect_entry=kv["entry_vaddr"])
+        if (elf["e_entry"] - 0x400000) != kv["entry_vaddr"] - 0x400000:
+            fail("entry address layout mismatch")
+        entry_off = kv["entry_vaddr"] - 0x400000
+        expected_head = bytes.fromhex("31ed4881e4f0ffffff")
+        if data[entry_off:entry_off + len(expected_head)] != expected_head:
+            fail("_start entry does not start with the expected template bytes")
+        # exit7 pushes immediate 7 via the patched MOV_IMM64_RAX stub.
+        exit7_fast = tmp / "exit7.fast"
+        res = run([harness, "emit-fast", ROOT / "tests/vm/exit7.lore",
+                   exit7_fast], env=env)
+        if res.returncode != 0:
+            fail(f"emit-fast exit7 failed: {res.stderr}")
+        ex_data, _ = check_elf(exit7_fast)
+        patched_imm7 = bytes.fromhex("48b80700000000000000")
+        if patched_imm7 not in ex_data:
+            fail("patched MOV_IMM64_RAX $7 stub not found in exit7 image")
+        # Determinism: identical bytes and statistics across rebuilds.
+        a1 = tmp / "det1.bin"
+        a2 = tmp / "det2.bin"
+        for out in (a1, a2):
+            res = run([harness, "emit-fast", ROOT / "tests/vm/fib.lore", out],
+                      env=env)
+            if res.returncode != 0:
+                fail(f"determinism emit failed: {res.stderr}")
+        if a1.read_bytes() != a2.read_bytes():
+            fail("fast backend output is not deterministic")
+        s1 = run([harness, "stats", ROOT / "tests/stdlib/idioms_struct.lore"],
+                 env=env)
+        s2 = run([harness, "stats", ROOT / "tests/stdlib/idioms_struct.lore"],
+                 env=env)
+        if s1.stdout != s2.stdout or parse_kv(s1.stdout) != \
+           parse_kv(s2.stdout):
+            fail("fast backend statistics are not deterministic")
+        print("determinism: OK")
+
+        # Programs without main are rejected cleanly (frontend/IR check).
+        nomain = tmp / "nomain.lore"
+        write_lore(nomain, "fn helper(x: i32) -> i32 { return x + 1; }\n")
+        res = run([harness, "emit-fast", nomain, tmp / "nomain.bin"],
+                  env=env)
+        if res.returncode == 0 or "main" not in res.stderr:
+            fail(f"expected missing-main diagnostic, got rc={res.returncode} "
+                 f"stderr={res.stderr!r}")
+        print("diagnostics: OK")
+
+    print("fast dev backend tests: OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

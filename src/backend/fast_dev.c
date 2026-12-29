@@ -1,0 +1,2811 @@
+/*
+ * fast_dev.c — TPDE-style copy-and-patch fast development backend for
+ * verified LangIrModule inputs.
+ *
+ * The backend lowers the stack-machine IR into a stream of copies from a
+ * deterministic table of pre-encoded x86-64 template stubs.  Every template
+ * carries one patch site (or none) for its immediate, stack-slot
+ * displacement, RIP-relative data displacement, or relative branch/call
+ * offset; lowering only selects templates and computes patch values.
+ *
+ * The generated program is linked directly into a freestanding Linux x86-64
+ * ELF64 ET_EXEC image with raw syscalls and in-process runtime helpers
+ * (allocator, decimal printers, string operations, trap handlers).  No
+ * assembler, linker, libc, CRT or C codegen is involved.
+ */
+#include "fast_dev.h"
+
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---------------------------------------------------------------------- */
+/* Pre-encoded template stubs (x86-64)                                    */
+/* ---------------------------------------------------------------------- */
+
+typedef enum FastPatchKind {
+  PATCH_NONE = 0,
+  PATCH_DISP32, /* signed disp32 in an rbp-relative memory operand */
+  PATCH_IMM32,  /* 32-bit immediate */
+  PATCH_IMM64,  /* 64-bit immediate */
+  PATCH_IMM8,   /* 8-bit immediate (shift counts) */
+  PATCH_REL32   /* rel32 branch/call/RIP-relative displacement */
+} FastPatchKind;
+
+#define FAST_DEV_TEMPLATE_LIST(X)                                             \
+  /* --- control / simple register moves --- */                               \
+  X(PUSH_RBP, PATCH_NONE, 0, 0x55)                                            \
+  X(POP_RBP, PATCH_NONE, 0, 0x5D)                                             \
+  X(PUSH_RAX, PATCH_NONE, 0, 0x50)                                            \
+  X(POP_RAX, PATCH_NONE, 0, 0x58)                                             \
+  X(PUSH_RCX, PATCH_NONE, 0, 0x51)                                            \
+  X(POP_RCX, PATCH_NONE, 0, 0x59)                                             \
+  X(PUSH_RDX, PATCH_NONE, 0, 0x52)                                            \
+  X(POP_RDX, PATCH_NONE, 0, 0x5A)                                             \
+  X(PUSH_RSI, PATCH_NONE, 0, 0x56)                                            \
+  X(POP_RSI, PATCH_NONE, 0, 0x5E)                                             \
+  X(PUSH_RDI, PATCH_NONE, 0, 0x57)                                            \
+  X(POP_RDI, PATCH_NONE, 0, 0x5F)                                             \
+  X(MOV_RBP_RSP, PATCH_NONE, 0, 0x48, 0x89, 0xE5)                             \
+  X(MOV_RSP_RBP, PATCH_NONE, 0, 0x48, 0x89, 0xEC)                             \
+  X(RET, PATCH_NONE, 0, 0xC3)                                                 \
+  X(SYSCALL, PATCH_NONE, 0, 0x0F, 0x05)                                       \
+  X(REP_MOVSB, PATCH_NONE, 0, 0xF3, 0xA4)                                     \
+  X(XOR_EAX_EAX, PATCH_NONE, 0, 0x31, 0xC0)                                   \
+  X(XOR_EDI_EDI, PATCH_NONE, 0, 0x31, 0xFF)                                   \
+  X(XOR_EBP_EBP, PATCH_NONE, 0, 0x31, 0xED)                                   \
+  X(XOR_EDX_EDX, PATCH_NONE, 0, 0x31, 0xD2)                                   \
+  X(CQO, PATCH_NONE, 0, 0x48, 0x99)                                           \
+  X(CDQ, PATCH_NONE, 0, 0x99)                                                 \
+  X(MOV_EAX_EAX, PATCH_NONE, 0, 0x89, 0xC0)                                   \
+  X(MOV_EDI_EDI, PATCH_NONE, 0, 0x89, 0xFF)                                   \
+  X(MOV_EAX_EDX, PATCH_NONE, 0, 0x89, 0xD0)                                   \
+  X(MOV_EDI_EAX, PATCH_NONE, 0, 0x89, 0xC7)                                   \
+  X(MOVSXD_RAX_EAX, PATCH_NONE, 0, 0x48, 0x63, 0xC0)                          \
+  X(MOVSXD_RDI_EDI, PATCH_NONE, 0, 0x48, 0x63, 0xFF)                          \
+  X(MOV_RAX_RCX, PATCH_NONE, 0, 0x48, 0x89, 0xC8)                             \
+  X(MOV_RAX_RDX, PATCH_NONE, 0, 0x48, 0x89, 0xD0)                             \
+  X(MOV_RAX_RDI, PATCH_NONE, 0, 0x48, 0x89, 0xF8)                             \
+  X(MOV_RAX_RSI, PATCH_NONE, 0, 0x48, 0x89, 0xF0)                             \
+  X(MOV_RAX_R8, PATCH_NONE, 0, 0x4C, 0x89, 0xC0)                              \
+  X(MOV_RCX_RAX, PATCH_NONE, 0, 0x48, 0x89, 0xC1)                             \
+  X(MOV_RDX_RAX, PATCH_NONE, 0, 0x48, 0x89, 0xC2)                             \
+  X(MOV_RDI_RAX, PATCH_NONE, 0, 0x48, 0x89, 0xC7)                             \
+  X(MOV_RSI_RAX, PATCH_NONE, 0, 0x48, 0x89, 0xC6)                             \
+  X(MOV_R8_RAX, PATCH_NONE, 0, 0x49, 0x89, 0xC0)                              \
+  X(MOV_RSI_RDX, PATCH_NONE, 0, 0x48, 0x89, 0xD6)                             \
+  X(MOV_RCX_R10, PATCH_NONE, 0, 0x4C, 0x89, 0xD1)                             \
+  X(MOV_RCX_R11, PATCH_NONE, 0, 0x4C, 0x89, 0xD9)                             \
+  /* --- 64-bit immediates --- */                                             \
+  X(MOV_IMM64_RAX, PATCH_IMM64, 2, 0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_IMM64_RCX, PATCH_IMM64, 2, 0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_IMM64_RDX, PATCH_IMM64, 2, 0x48, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_IMM64_RSI, PATCH_IMM64, 2, 0x48, 0xBE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_IMM64_RDI, PATCH_IMM64, 2, 0x48, 0xBF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_IMM64_R8, PATCH_IMM64, 2, 0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_IMM64_R9, PATCH_IMM64, 2, 0x49, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_IMM64_R10, PATCH_IMM64, 2, 0x49, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
+  /* --- ALU with imm32 --- */                                                \
+  X(ADD_RAX_IMM32, PATCH_IMM32, 2, 0x48, 0x05, 0x00, 0x00, 0x00, 0x00) \
+  X(SUB_RAX_IMM32, PATCH_IMM32, 2, 0x48, 0x2D, 0x00, 0x00, 0x00, 0x00) \
+  X(AND_RAX_IMM32, PATCH_IMM32, 2, 0x48, 0x25, 0x00, 0x00, 0x00, 0x00) \
+  X(CMP_RAX_IMM32, PATCH_IMM32, 2, 0x48, 0x3D, 0x00, 0x00, 0x00, 0x00) \
+  X(XOR_EAX_IMM32, PATCH_IMM32, 1, 0x35, 0x00, 0x00, 0x00, 0x00) \
+  X(ADD_RCX_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xC1, 0x00, 0x00, 0x00, 0x00) \
+  X(AND_RCX_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xE1, 0x00, 0x00, 0x00, 0x00) \
+  X(SUB_RCX_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xE9, 0x00, 0x00, 0x00, 0x00) \
+  X(CMP_RCX_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xF9, 0x00, 0x00, 0x00, 0x00) \
+  X(ADD_RDX_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xC2, 0x00, 0x00, 0x00, 0x00) \
+  X(ADD_RDI_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xC7, 0x00, 0x00, 0x00, 0x00) \
+  X(AND_RDI_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xE7, 0x00, 0x00, 0x00, 0x00) \
+  X(SUB_RSI_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xEE, 0x00, 0x00, 0x00, 0x00) \
+  X(ADD_R8_IMM32, PATCH_IMM32, 3, 0x49, 0x81, 0xC0, 0x00, 0x00, 0x00, 0x00) \
+  X(ADD_R9_IMM32, PATCH_IMM32, 3, 0x49, 0x81, 0xC1, 0x00, 0x00, 0x00, 0x00) \
+  X(CMP_RSI_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xFE, 0x00, 0x00, 0x00, 0x00) \
+  X(ADD_RSP_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xC4, 0x00, 0x00, 0x00, 0x00) \
+  X(SUB_RSP_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00) \
+  X(AND_RSP_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xE4, 0x00, 0x00, 0x00, 0x00) \
+  /* --- shifts by imm8 --- */                                               \
+  X(SHL_RAX_IMM8, PATCH_IMM8, 3, 0x48, 0xC1, 0xE0, 0x00) \
+  X(SHR_RAX_IMM8, PATCH_IMM8, 3, 0x48, 0xC1, 0xE8, 0x00) \
+  X(SAR_RAX_IMM8, PATCH_IMM8, 3, 0x48, 0xC1, 0xF8, 0x00) \
+  /* --- rbp-relative loads/stores --- */                                     \
+  X(MOV_RBP_TO_RAX, PATCH_DISP32, 3, 0x48, 0x8B, 0x85, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RBP_TO_RCX, PATCH_DISP32, 3, 0x48, 0x8B, 0x8D, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RBP_TO_RDX, PATCH_DISP32, 3, 0x48, 0x8B, 0x95, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RBP_TO_RSI, PATCH_DISP32, 3, 0x48, 0x8B, 0xB5, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RBP_TO_RDI, PATCH_DISP32, 3, 0x48, 0x8B, 0xBD, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RBP_TO_R8, PATCH_DISP32, 3, 0x4C, 0x8B, 0x85, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RBP_TO_R9, PATCH_DISP32, 3, 0x4C, 0x8B, 0x8D, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RAX_TO_RBP, PATCH_DISP32, 3, 0x48, 0x89, 0x85, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RCX_TO_RBP, PATCH_DISP32, 3, 0x48, 0x89, 0x8D, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RDX_TO_RBP, PATCH_DISP32, 3, 0x48, 0x89, 0x95, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RSI_TO_RBP, PATCH_DISP32, 3, 0x48, 0x89, 0xB5, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RDI_TO_RBP, PATCH_DISP32, 3, 0x48, 0x89, 0xBD, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_R8_TO_RBP, PATCH_DISP32, 3, 0x4C, 0x89, 0x85, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_R9_TO_RBP, PATCH_DISP32, 3, 0x4C, 0x89, 0x8D, 0x00, 0x00, 0x00, 0x00) \
+  /* --- RIP-relative LEA --- */                                              \
+  X(LEA_RIP_RAX, PATCH_REL32, 3, 0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00) \
+  X(LEA_RIP_RCX, PATCH_REL32, 3, 0x48, 0x8D, 0x0D, 0x00, 0x00, 0x00, 0x00) \
+  X(LEA_RIP_RDX, PATCH_REL32, 3, 0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00) \
+  X(LEA_RIP_RSI, PATCH_REL32, 3, 0x48, 0x8D, 0x35, 0x00, 0x00, 0x00, 0x00) \
+  X(LEA_RIP_RDI, PATCH_REL32, 3, 0x48, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00) \
+  X(LEA_RIP_R8, PATCH_REL32, 3, 0x4C, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00) \
+  X(LEA_RIP_R9, PATCH_REL32, 3, 0x4C, 0x8D, 0x0D, 0x00, 0x00, 0x00, 0x00) \
+  X(LEA_RIP_R10, PATCH_REL32, 3, 0x4C, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00) \
+  /* --- ALU reg,reg (64-bit) --- */                                          \
+  X(ADD_RAX_RCX, PATCH_NONE, 0, 0x48, 0x01, 0xC8)                             \
+  X(SUB_RAX_RCX, PATCH_NONE, 0, 0x48, 0x29, 0xC8)                             \
+  X(CMP_RAX_RCX, PATCH_NONE, 0, 0x48, 0x39, 0xC8)                             \
+  X(CMP_RAX_RDX, PATCH_NONE, 0, 0x48, 0x39, 0xD0)                             \
+  X(AND_RAX_RCX, PATCH_NONE, 0, 0x48, 0x21, 0xC8)                             \
+  X(OR_RAX_RCX, PATCH_NONE, 0, 0x48, 0x09, 0xC8)                              \
+  X(XOR_RAX_RCX, PATCH_NONE, 0, 0x48, 0x31, 0xC8)                             \
+  X(XOR_RAX_RAX, PATCH_NONE, 0, 0x48, 0x31, 0xC0)                             \
+  X(TEST_RAX_RAX, PATCH_NONE, 0, 0x48, 0x85, 0xC0)                            \
+  X(TEST_RCX_RCX, PATCH_NONE, 0, 0x48, 0x85, 0xC9)                            \
+  X(TEST_RDX_RDX, PATCH_NONE, 0, 0x48, 0x85, 0xD2)                            \
+  X(TEST_RDI_RDI, PATCH_NONE, 0, 0x48, 0x85, 0xFF)                            \
+  X(IMUL_RAX_RCX, PATCH_NONE, 0, 0x48, 0x0F, 0xAF, 0xC1)                      \
+  X(NEG_RAX, PATCH_NONE, 0, 0x48, 0xF7, 0xD8)                                 \
+  X(NOT_RAX, PATCH_NONE, 0, 0x48, 0xF7, 0xD0)                                 \
+  X(NEG_RDI, PATCH_NONE, 0, 0x48, 0xF7, 0xDF)                                 \
+  X(IDIV_RCX, PATCH_NONE, 0, 0x48, 0xF7, 0xF9)                                \
+  X(DIV_RCX, PATCH_NONE, 0, 0x48, 0xF7, 0xF1)                                 \
+  X(SHL_RAX_CL, PATCH_NONE, 0, 0x48, 0xD3, 0xE0)                              \
+  X(SHR_RAX_CL, PATCH_NONE, 0, 0x48, 0xD3, 0xE8)                              \
+  X(SAR_RAX_CL, PATCH_NONE, 0, 0x48, 0xD3, 0xF8)                              \
+  /* --- ALU reg,reg (32-bit) --- */                                          \
+  X(ADD_EAX_ECX, PATCH_NONE, 0, 0x01, 0xC8)                                   \
+  X(SUB_EAX_ECX, PATCH_NONE, 0, 0x29, 0xC8)                                   \
+  X(CMP_EAX_ECX, PATCH_NONE, 0, 0x39, 0xC8)                                   \
+  X(AND_EAX_ECX, PATCH_NONE, 0, 0x21, 0xC8)                                   \
+  X(OR_EAX_ECX, PATCH_NONE, 0, 0x09, 0xC8)                                    \
+  X(XOR_EAX_ECX, PATCH_NONE, 0, 0x31, 0xC8)                                   \
+  X(TEST_EAX_EAX, PATCH_NONE, 0, 0x85, 0xC0)                                  \
+  X(IMUL_EAX_ECX, PATCH_NONE, 0, 0x0F, 0xAF, 0xC1)                            \
+  X(NEG_EAX, PATCH_NONE, 0, 0xF7, 0xD8)                                       \
+  X(NOT_EAX, PATCH_NONE, 0, 0xF7, 0xD0)                                       \
+  X(IDIV_ECX, PATCH_NONE, 0, 0xF7, 0xF9)                                      \
+  X(DIV_ECX, PATCH_NONE, 0, 0xF7, 0xF1)                                       \
+  X(SHL_EAX_CL, PATCH_NONE, 0, 0xD3, 0xE0)                                    \
+  X(SHR_EAX_CL, PATCH_NONE, 0, 0xD3, 0xE8)                                    \
+  X(SAR_EAX_CL, PATCH_NONE, 0, 0xD3, 0xF8)                                    \
+  /* --- cross-register ALU / compares --- */                                 \
+  X(ADD_RSI_RAX, PATCH_NONE, 0, 0x48, 0x01, 0xC6)                             \
+  X(ADD_RSI_RDX, PATCH_NONE, 0, 0x48, 0x01, 0xD6)                             \
+  X(ADD_RSI_RCX, PATCH_NONE, 0, 0x48, 0x01, 0xCE)                             \
+  X(ADD_RAX_R8, PATCH_NONE, 0, 0x4C, 0x01, 0xC0)                              \
+  X(ADD_RDX_RCX, PATCH_NONE, 0, 0x48, 0x01, 0xCA)                             \
+  X(SUB_RDX_RSI, PATCH_NONE, 0, 0x48, 0x29, 0xF2)                             \
+  X(CMP_RCX_RAX, PATCH_NONE, 0, 0x48, 0x39, 0xC1)                             \
+  X(CMP_RSI_R9, PATCH_NONE, 0, 0x4C, 0x39, 0xCE)                              \
+  X(CMP_R10_R11, PATCH_NONE, 0, 0x4D, 0x39, 0xDA)                             \
+  X(CMP_RCX_R11, PATCH_NONE, 0, 0x4C, 0x39, 0xD9)                             \
+  X(CMP_EAX_EDX, PATCH_NONE, 0, 0x39, 0xD0)                                   \
+  /* --- memory dereferences --- */                                           \
+  X(MOV_RAX_PTR_TO_RAX, PATCH_NONE, 0, 0x48, 0x8B, 0x00)                      \
+  X(MOV_RAX_MEM_TO_RSI, PATCH_NONE, 0, 0x48, 0x8B, 0x30)                      \
+  X(MOV_RCX_PTR_TO_RAX, PATCH_NONE, 0, 0x48, 0x8B, 0x01)                      \
+  X(MOV_RCX_PTR_TO_RCX, PATCH_NONE, 0, 0x48, 0x8B, 0x09)                      \
+  X(MOV_RCX_PTR_TO_RDX, PATCH_NONE, 0, 0x48, 0x8B, 0x11)                      \
+  X(MOV_RAX_DISP_TO_RAX, PATCH_DISP32, 3, 0x48, 0x8B, 0x80, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RCX_DISP_TO_RAX, PATCH_DISP32, 3, 0x48, 0x8B, 0x81, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RAX_DISP8_8_TO_RAX, PATCH_NONE, 0, 0x48, 0x8B, 0x40, 0x08)             \
+  X(MOV_RAX_DISP8_8_TO_RDX, PATCH_NONE, 0, 0x48, 0x8B, 0x50, 0x08)             \
+  X(MOV_RCX_DISP8_8_TO_RDX, PATCH_NONE, 0, 0x48, 0x8B, 0x51, 0x08)             \
+  X(MOV_RDX_TO_RAX_MEM, PATCH_NONE, 0, 0x48, 0x89, 0x10)                      \
+  X(MOV_RCX_TO_RAX_MEM, PATCH_NONE, 0, 0x48, 0x89, 0x08)                      \
+  X(MOV_RAX_TO_RCX_MEM, PATCH_NONE, 0, 0x48, 0x89, 0x01)                      \
+  X(MOV_RSI_TO_RCX_MEM, PATCH_NONE, 0, 0x48, 0x89, 0x31)                      \
+  X(MOV_RSI_TO_RDX_MEM, PATCH_NONE, 0, 0x48, 0x89, 0x32)                      \
+  X(MOV_RDX_TO_RAX_DISP8, PATCH_NONE, 0, 0x48, 0x89, 0x50, 0x08)               \
+  X(MOV_RAX_TO_R8_MEM, PATCH_NONE, 0, 0x49, 0x89, 0x00)                       \
+  X(MOV_RAX_TO_R8_DISP32, PATCH_DISP32, 3, 0x49, 0x89, 0x80, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RDX_TO_R8_DISP32, PATCH_DISP32, 3, 0x49, 0x89, 0x90, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RDI_DISP8_8_TO_RAX, PATCH_NONE, 0, 0x48, 0x8B, 0x47, 0x08)             \
+  X(MOV_RDI_DISP8_8_TO_RCX, PATCH_NONE, 0, 0x48, 0x8B, 0x4F, 0x08)             \
+  X(MOV_RSI_DISP8_8_TO_RAX, PATCH_NONE, 0, 0x48, 0x8B, 0x46, 0x08)             \
+  X(MOV_RSI_DISP8_8_TO_RCX, PATCH_NONE, 0, 0x48, 0x8B, 0x4E, 0x08)             \
+  X(MOV_RDI_DISP8_8_TO_R10, PATCH_NONE, 0, 0x4C, 0x8B, 0x57, 0x08)             \
+  X(MOV_RSI_DISP8_8_TO_R11, PATCH_NONE, 0, 0x4C, 0x8B, 0x5E, 0x08)             \
+  X(MOV_RDI_MEM_TO_R8, PATCH_NONE, 0, 0x4C, 0x8B, 0x07)                       \
+  X(MOV_RSI_MEM_TO_R9, PATCH_NONE, 0, 0x4C, 0x8B, 0x0E)                       \
+  X(MOV_R8_MEM_TO_R9, PATCH_NONE, 0, 0x4D, 0x8B, 0x08)                        \
+  X(MOV_R8_MEM_TO_RSI, PATCH_NONE, 0, 0x49, 0x8B, 0x30)                       \
+  X(MOV_R8_DISP8_8_TO_RCX, PATCH_NONE, 0, 0x49, 0x8B, 0x48, 0x08)              \
+  X(MOVZX_EAX_RAX_PTR, PATCH_NONE, 0, 0x0F, 0xB6, 0x00)                       \
+  X(MOVZX_EAX_R8_PTR, PATCH_NONE, 0, 0x41, 0x0F, 0xB6, 0x00)                  \
+  X(MOVZX_EDX_R9_PTR, PATCH_NONE, 0, 0x41, 0x0F, 0xB6, 0x11)                  \
+  X(MOVZX_EAX_AL, PATCH_NONE, 0, 0x0F, 0xB6, 0xC0)                            \
+  X(MOVZX_ECX_CL, PATCH_NONE, 0, 0x0F, 0xB6, 0xC9)                            \
+  X(MOV_DL_TO_RSI_MEM, PATCH_NONE, 0, 0x88, 0x16)                             \
+  X(LEA_RSP40_RSI, PATCH_NONE, 0, 0x48, 0x8D, 0x74, 0x24, 0x28)               \
+  X(LEA_RSP40_RDX, PATCH_NONE, 0, 0x48, 0x8D, 0x54, 0x24, 0x28)               \
+  /* --- setcc --- */                                                         \
+  X(SETE_AL, PATCH_NONE, 0, 0x0F, 0x94, 0xC0)                                 \
+  X(SETNE_AL, PATCH_NONE, 0, 0x0F, 0x95, 0xC0)                                \
+  X(SETL_AL, PATCH_NONE, 0, 0x0F, 0x9C, 0xC0)                                 \
+  X(SETLE_AL, PATCH_NONE, 0, 0x0F, 0x9E, 0xC0)                                \
+  X(SETG_AL, PATCH_NONE, 0, 0x0F, 0x9F, 0xC0)                                 \
+  X(SETGE_AL, PATCH_NONE, 0, 0x0F, 0x9D, 0xC0)                                \
+  X(SETB_AL, PATCH_NONE, 0, 0x0F, 0x92, 0xC0)                                 \
+  X(SETBE_AL, PATCH_NONE, 0, 0x0F, 0x96, 0xC0)                                \
+  X(SETA_AL, PATCH_NONE, 0, 0x0F, 0x97, 0xC0)                                 \
+  X(SETAE_AL, PATCH_NONE, 0, 0x0F, 0x93, 0xC0)                                \
+  X(SETP_AL, PATCH_NONE, 0, 0x0F, 0x9A, 0xC0)                                 \
+  X(SETNP_AL, PATCH_NONE, 0, 0x0F, 0x9B, 0xC0)                                \
+  X(SETP_CL, PATCH_NONE, 0, 0x0F, 0x9A, 0xC1)                                 \
+  X(SETNP_CL, PATCH_NONE, 0, 0x0F, 0x9B, 0xC1)                                \
+  /* --- branches and calls --- */                                            \
+  X(JMP_REL32, PATCH_REL32, 1, 0xE9, 0x00, 0x00, 0x00, 0x00) \
+  X(CALL_REL32, PATCH_REL32, 1, 0xE8, 0x00, 0x00, 0x00, 0x00) \
+  X(JE_REL32, PATCH_REL32, 2, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00) \
+  X(JNE_REL32, PATCH_REL32, 2, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00) \
+  X(JL_REL32, PATCH_REL32, 2, 0x0F, 0x8C, 0x00, 0x00, 0x00, 0x00) \
+  X(JLE_REL32, PATCH_REL32, 2, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00) \
+  X(JG_REL32, PATCH_REL32, 2, 0x0F, 0x8F, 0x00, 0x00, 0x00, 0x00) \
+  X(JGE_REL32, PATCH_REL32, 2, 0x0F, 0x8D, 0x00, 0x00, 0x00, 0x00) \
+  X(JB_REL32, PATCH_REL32, 2, 0x0F, 0x82, 0x00, 0x00, 0x00, 0x00) \
+  X(JBE_REL32, PATCH_REL32, 2, 0x0F, 0x86, 0x00, 0x00, 0x00, 0x00) \
+  X(JA_REL32, PATCH_REL32, 2, 0x0F, 0x87, 0x00, 0x00, 0x00, 0x00) \
+  X(JAE_REL32, PATCH_REL32, 2, 0x0F, 0x83, 0x00, 0x00, 0x00, 0x00) \
+  X(JO_REL32, PATCH_REL32, 2, 0x0F, 0x80, 0x00, 0x00, 0x00, 0x00) \
+  X(JNO_REL32, PATCH_REL32, 2, 0x0F, 0x81, 0x00, 0x00, 0x00, 0x00) \
+  X(JS_REL32, PATCH_REL32, 2, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00) \
+  X(JNS_REL32, PATCH_REL32, 2, 0x0F, 0x89, 0x00, 0x00, 0x00, 0x00) \
+  /* --- SSE2 scalar double / moves --- */                                    \
+  X(MOVQ_XMM0_RAX, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x6E, 0xC0)               \
+  X(MOVQ_XMM1_RAX, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x6E, 0xC8)               \
+  X(MOVQ_XMM2_RAX, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x6E, 0xD0)               \
+  X(MOVQ_XMM3_RAX, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x6E, 0xD8)               \
+  X(MOVQ_XMM4_RAX, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x6E, 0xE0)               \
+  X(MOVQ_XMM5_RAX, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x6E, 0xE8)               \
+  X(MOVQ_XMM6_RAX, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x6E, 0xF0)               \
+  X(MOVQ_XMM7_RAX, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x6E, 0xF8)               \
+  X(MOVQ_XMM1_RCX, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x6E, 0xC9)               \
+  X(MOVQ_RAX_XMM0, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x7E, 0xC0)               \
+  X(MOVQ_RAX_XMM1, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x7E, 0xC8)               \
+  X(MOVQ_RAX_XMM2, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x7E, 0xD0)               \
+  X(MOVQ_RAX_XMM3, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x7E, 0xD8)               \
+  X(MOVQ_RAX_XMM4, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x7E, 0xE0)               \
+  X(MOVQ_RAX_XMM5, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x7E, 0xE8)               \
+  X(MOVQ_RAX_XMM6, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x7E, 0xF0)               \
+  X(MOVQ_RAX_XMM7, PATCH_NONE, 0, 0x66, 0x48, 0x0F, 0x7E, 0xF8)               \
+  X(ADDSD_XMM0_XMM1, PATCH_NONE, 0, 0xF2, 0x0F, 0x58, 0xC1)                   \
+  X(SUBSD_XMM0_XMM1, PATCH_NONE, 0, 0xF2, 0x0F, 0x5C, 0xC1)                   \
+  X(MULSD_XMM0_XMM1, PATCH_NONE, 0, 0xF2, 0x0F, 0x59, 0xC1)                   \
+  X(DIVSD_XMM0_XMM1, PATCH_NONE, 0, 0xF2, 0x0F, 0x5E, 0xC1)                   \
+  X(UCOMISD_XMM0_XMM1, PATCH_NONE, 0, 0x66, 0x0F, 0x2E, 0xC1)                 \
+  X(CVTSI2SD_XMM0_EAX, PATCH_NONE, 0, 0xF2, 0x0F, 0x2A, 0xC0)                 \
+  X(CVTSI2SD_XMM0_RAX, PATCH_NONE, 0, 0xF2, 0x48, 0x0F, 0x2A, 0xC0)           \
+  X(CVTTSD2SI_RAX_XMM0, PATCH_NONE, 0, 0xF2, 0x48, 0x0F, 0x2C, 0xC0)
+
+typedef enum FastTpl {
+#define X(name, kind, off, ...) TPL_##name,
+  FAST_DEV_TEMPLATE_LIST(X)
+#undef X
+  TPL_COUNT
+} FastTpl;
+
+#define X(name, kind, off, ...)                                               \
+  static const uint8_t k_##name[] = {__VA_ARGS__};
+FAST_DEV_TEMPLATE_LIST(X)
+#undef X
+
+typedef struct FastTemplate {
+  const char *name;
+  const uint8_t *bytes;
+  size_t len;
+  uint8_t patch;
+  uint8_t patch_off;
+} FastTemplate;
+
+#define X(name, kind, off, ...)                                               \
+  {#name, k_##name, sizeof(k_##name), (uint8_t)(kind), (uint8_t)(off)},
+static const FastTemplate k_templates[] = {FAST_DEV_TEMPLATE_LIST(X)};
+#undef X
+
+#define FAST_DEV_TPL_COUNT ((size_t)TPL_COUNT)
+
+/* ---------------------------------------------------------------------- */
+/* Growable buffers and low-level patch helpers                           */
+/* ---------------------------------------------------------------------- */
+
+typedef struct Buf {
+  uint8_t *data;
+  size_t len;
+  size_t cap;
+} Buf;
+
+static void buf_free(Buf *b) {
+  free(b->data);
+  b->data = NULL;
+  b->len = 0;
+  b->cap = 0;
+}
+
+static int buf_reserve(Buf *b, size_t extra) {
+  if (extra > SIZE_MAX - b->len) {
+    return -1;
+  }
+  size_t need = b->len + extra;
+  if (need <= b->cap) {
+    return 0;
+  }
+  size_t cap = b->cap == 0 ? 256u : b->cap;
+  while (cap < need) {
+    if (cap > SIZE_MAX / 2u) {
+      cap = need;
+      break;
+    }
+    cap *= 2u;
+  }
+  uint8_t *grown = (uint8_t *)realloc(b->data, cap);
+  if (grown == NULL) {
+    return -1;
+  }
+  b->data = grown;
+  b->cap = cap;
+  return 0;
+}
+
+static int buf_append(Buf *b, const void *src, size_t n) {
+  if (n == 0) {
+    return 0;
+  }
+  if (buf_reserve(b, n) != 0) {
+    return -1;
+  }
+  memcpy(b->data + b->len, src, n);
+  b->len += n;
+  return 0;
+}
+
+static int buf_zeros(Buf *b, size_t n) {
+  if (n == 0) {
+    return 0;
+  }
+  if (buf_reserve(b, n) != 0) {
+    return -1;
+  }
+  memset(b->data + b->len, 0, n);
+  b->len += n;
+  return 0;
+}
+
+static void buf_patch16(Buf *b, size_t off, uint16_t v) {
+  if (off > b->len || b->len - off < 2u) {
+    return;
+  }
+  b->data[off] = (uint8_t)(v & 0xffu);
+  b->data[off + 1u] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static void buf_patch32(Buf *b, size_t off, uint32_t v) {
+  if (off > b->len || b->len - off < 4u) {
+    return;
+  }
+  b->data[off] = (uint8_t)(v & 0xffu);
+  b->data[off + 1u] = (uint8_t)((v >> 8) & 0xffu);
+  b->data[off + 2u] = (uint8_t)((v >> 16) & 0xffu);
+  b->data[off + 3u] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void buf_patch64(Buf *b, size_t off, uint64_t v) {
+  if (off > b->len || b->len - off < 8u) {
+    return;
+  }
+  for (size_t i = 0; i < 8u; i++) {
+    b->data[off + i] = (uint8_t)((v >> (8u * i)) & 0xffu);
+  }
+}
+
+static size_t align_up(size_t v, size_t align) {
+  if (align == 0u) {
+    return v;
+  }
+  size_t rem = v % align;
+  return rem == 0u ? v : v + (align - rem);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Backend state, symbols, fixups                                         */
+/* ---------------------------------------------------------------------- */
+
+typedef enum FixKind {
+  FIX_LABEL = 0,
+  FIX_CSYM,
+  FIX_DATA_RIP
+} FixKind;
+
+typedef struct FdFixup {
+  FixKind kind;
+  size_t off;  /* offset of rel32 field in code buffer */
+  size_t id;   /* label id, code-symbol id, or data blob offset */
+  int64_t addend;
+} FdFixup;
+
+typedef struct FdDataReloc {
+  size_t at;     /* offset of 8-byte field in data blob */
+  size_t target; /* data blob offset of target */
+} FdDataReloc;
+
+typedef struct FdCodeSym {
+  char *name;
+  size_t off;
+  int defined;
+} FdCodeSym;
+
+typedef struct Fd {
+  Buf code;
+  Buf data;
+  FdFixup *fixups;
+  size_t n_fixups;
+  size_t cap_fixups;
+  FdDataReloc *drelocs;
+  size_t n_drelocs;
+  size_t cap_drelocs;
+  size_t *label_off;
+  size_t n_labels;
+  size_t cap_labels;
+  FdCodeSym *csyms;
+  size_t n_csyms;
+  size_t cap_csyms;
+  LangIrIssueList *issues;
+  const char *cur_fn;
+  int failed;
+  FastDevStats stats;
+  /* Deterministic data-blob offsets. */
+  size_t *str_data;
+  size_t *str_desc;
+  size_t *global_off;
+  size_t n_strings;
+  size_t n_globals;
+  size_t off_heap_cur;
+  size_t off_heap_end;
+  size_t off_nl;
+  size_t len_nl;
+  size_t off_minus;
+  size_t off_true;
+  size_t len_true;
+  size_t off_false;
+  size_t len_false;
+  size_t off_msg_r0001;
+  size_t len_r0001;
+  size_t off_msg_r0002;
+  size_t len_r0002;
+  size_t off_msg_r0003;
+  size_t len_r0003;
+  size_t off_msg_assert;
+  size_t len_assert;
+  size_t lbl_trap_r0001;
+  size_t lbl_trap_r0002;
+  size_t lbl_trap_r0003;
+  size_t lbl_trap_assert;
+} Fd;
+
+static void fd_fail(Fd *fd, const char *msg) {
+  if (fd->failed) {
+    return;
+  }
+  fd->failed = 1;
+  if (fd->issues != NULL) {
+    (void)lang_ir_issue_add(fd->issues, "E0000",
+                            fd->cur_fn != NULL ? fd->cur_fn : NULL, SIZE_MAX,
+                            "fast dev x64 backend: %s", msg);
+  }
+}
+
+static size_t fd_emit_raw(Fd *fd, FastTpl tpl, uint64_t imm) {
+  if (fd->failed) {
+    return 0;
+  }
+  const FastTemplate *t = &k_templates[(size_t)tpl];
+  size_t start = fd->code.len;
+  if (buf_append(&fd->code, t->bytes, t->len) != 0) {
+    fd_fail(fd, "out of memory");
+    return 0;
+  }
+  fd->stats.template_copies++;
+  if (t->patch != PATCH_NONE) {
+    size_t at = start + (size_t)t->patch_off;
+    size_t width = 4u;
+    if ((FastPatchKind)t->patch == PATCH_IMM64) {
+      width = 8u;
+    } else if ((FastPatchKind)t->patch == PATCH_IMM8) {
+      width = 1u;
+    }
+    if (at > fd->code.len || fd->code.len - at < width) {
+      fd_fail(fd, "internal template patch out of range");
+      return 0;
+    }
+    fd->stats.patched_sites++;
+    switch ((FastPatchKind)t->patch) {
+      case PATCH_DISP32:
+      case PATCH_IMM32:
+      case PATCH_REL32:
+        buf_patch32(&fd->code, at, (uint32_t)imm);
+        break;
+      case PATCH_IMM64:
+        buf_patch64(&fd->code, at, imm);
+        break;
+      case PATCH_IMM8:
+        fd->code.data[at] = (uint8_t)(imm & 0xffu);
+        break;
+      default:
+        break;
+    }
+  }
+  return start;
+}
+
+static void fd_plain(Fd *fd, FastTpl tpl) { (void)fd_emit_raw(fd, tpl, 0); }
+
+static void fd_disp(Fd *fd, FastTpl tpl, int32_t disp) {
+  (void)fd_emit_raw(fd, tpl, (uint64_t)(uint32_t)disp);
+}
+
+static void fd_imm32(Fd *fd, FastTpl tpl, uint32_t v) {
+  (void)fd_emit_raw(fd, tpl, (uint64_t)v);
+}
+
+static void fd_imm64(Fd *fd, FastTpl tpl, uint64_t v) {
+  (void)fd_emit_raw(fd, tpl, v);
+}
+
+static void fd_imm8(Fd *fd, FastTpl tpl, uint8_t v) {
+  (void)fd_emit_raw(fd, tpl, (uint64_t)v);
+}
+
+static void fd_add_fixup(Fd *fd, FixKind kind, size_t off, size_t id,
+                         int64_t addend) {
+  if (fd->failed) {
+    return;
+  }
+  if (fd->n_fixups == fd->cap_fixups) {
+    size_t ncap = fd->cap_fixups == 0 ? 64u : fd->cap_fixups * 2u;
+    FdFixup *grown = (FdFixup *)realloc(fd->fixups, ncap * sizeof(FdFixup));
+    if (grown == NULL) {
+      fd_fail(fd, "out of memory");
+      return;
+    }
+    fd->fixups = grown;
+    fd->cap_fixups = ncap;
+  }
+  fd->fixups[fd->n_fixups].kind = kind;
+  fd->fixups[fd->n_fixups].off = off;
+  fd->fixups[fd->n_fixups].id = id;
+  fd->fixups[fd->n_fixups].addend = addend;
+  fd->n_fixups++;
+}
+
+static void fd_emit_label(Fd *fd, FastTpl tpl, size_t label) {
+  size_t start = fd_emit_raw(fd, tpl, 0);
+  fd_add_fixup(fd, FIX_LABEL,
+               start + (size_t)k_templates[(size_t)tpl].patch_off, label, 0);
+}
+
+static size_t fd_codesym_get(Fd *fd, const char *name) {
+  if (fd->failed) {
+    return 0;
+  }
+  for (size_t i = 0; i < fd->n_csyms; i++) {
+    if (strcmp(fd->csyms[i].name, name) == 0) {
+      return i;
+    }
+  }
+  if (fd->n_csyms == fd->cap_csyms) {
+    size_t ncap = fd->cap_csyms == 0 ? 32u : fd->cap_csyms * 2u;
+    FdCodeSym *grown =
+        (FdCodeSym *)realloc(fd->csyms, ncap * sizeof(FdCodeSym));
+    if (grown == NULL) {
+      fd_fail(fd, "out of memory");
+      return 0;
+    }
+    fd->csyms = grown;
+    fd->cap_csyms = ncap;
+  }
+  size_t n = strlen(name);
+  char *copy = (char *)malloc(n + 1u);
+  if (copy == NULL) {
+    fd_fail(fd, "out of memory");
+    return 0;
+  }
+  memcpy(copy, name, n + 1u);
+  size_t id = fd->n_csyms++;
+  fd->csyms[id].name = copy;
+  fd->csyms[id].off = 0;
+  fd->csyms[id].defined = 0;
+  return id;
+}
+
+static size_t fd_begin_code(Fd *fd, const char *name) {
+  size_t id = fd_codesym_get(fd, name);
+  if (fd->failed) {
+    return 0;
+  }
+  if (fd->csyms[id].defined) {
+    fd_fail(fd, "duplicate code symbol");
+    return 0;
+  }
+  fd->csyms[id].off = fd->code.len;
+  fd->csyms[id].defined = 1;
+  return id;
+}
+
+static void fd_emit_call(Fd *fd, const char *name) {
+  size_t id = fd_codesym_get(fd, name);
+  if (fd->failed) {
+    return;
+  }
+  size_t start = fd_emit_raw(fd, TPL_CALL_REL32, 0);
+  fd_add_fixup(fd, FIX_CSYM,
+               start + (size_t)k_templates[(size_t)TPL_CALL_REL32].patch_off,
+               id, 0);
+  fd->stats.call_sites++;
+}
+
+static void fd_emit_rip(Fd *fd, FastTpl tpl, size_t data_off) {
+  size_t start = fd_emit_raw(fd, tpl, 0);
+  fd_add_fixup(fd, FIX_DATA_RIP,
+               start + (size_t)k_templates[(size_t)tpl].patch_off, data_off,
+               0);
+}
+
+static size_t fd_label_new(Fd *fd) {
+  if (fd->failed) {
+    return 0;
+  }
+  if (fd->n_labels == fd->cap_labels) {
+    size_t ncap = fd->cap_labels == 0 ? 64u : fd->cap_labels * 2u;
+    size_t *grown = (size_t *)realloc(fd->label_off, ncap * sizeof(size_t));
+    if (grown == NULL) {
+      fd_fail(fd, "out of memory");
+      return 0;
+    }
+    fd->label_off = grown;
+    fd->cap_labels = ncap;
+  }
+  size_t id = fd->n_labels++;
+  fd->label_off[id] = SIZE_MAX;
+  fd->stats.labels++;
+  return id;
+}
+
+static void fd_label_def(Fd *fd, size_t id) {
+  if (fd->failed || id >= fd->n_labels) {
+    return;
+  }
+  if (fd->label_off[id] != SIZE_MAX) {
+    fd_fail(fd, "duplicate internal label definition");
+    return;
+  }
+  fd->label_off[id] = fd->code.len;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Data blob construction                                                 */
+/* ---------------------------------------------------------------------- */
+
+static const char k_msg_r0001[] =
+    "lang: runtime error [R0001]: index out of bounds\n";
+static const char k_msg_r0002[] =
+    "lang: runtime error [R0002]: integer overflow\n";
+static const char k_msg_r0003[] =
+    "lang: runtime error [R0003]: divide by zero\n";
+static const char k_msg_assert[] =
+    "lang: runtime error: assertion failed\n";
+
+static size_t fd_data_append(Fd *fd, const void *bytes, size_t len) {
+  if (fd->failed) {
+    return 0;
+  }
+  size_t off = fd->data.len;
+  if (buf_append(&fd->data, bytes, len) != 0) {
+    fd_fail(fd, "out of memory");
+    return 0;
+  }
+  return off;
+}
+
+static size_t fd_data_zeros(Fd *fd, size_t len) {
+  if (fd->failed) {
+    return 0;
+  }
+  size_t off = fd->data.len;
+  if (buf_zeros(&fd->data, len) != 0) {
+    fd_fail(fd, "out of memory");
+    return 0;
+  }
+  return off;
+}
+
+static void fd_data_align(Fd *fd, size_t align) {
+  if (fd->failed) {
+    return;
+  }
+  size_t rem = fd->data.len % align;
+  if (rem != 0u) {
+    (void)fd_data_zeros(fd, align - rem);
+  }
+}
+
+static size_t fd_data_literal(Fd *fd, const char *name, const void *bytes,
+                              size_t len, size_t *out_len) {
+  (void)name;
+  size_t off = fd->data.len;
+  if (len == 0u) {
+    (void)fd_data_zeros(fd, 1u);
+  } else {
+    (void)fd_data_append(fd, bytes, len);
+  }
+  if (out_len != NULL) {
+    *out_len = len;
+  }
+  return off;
+}
+
+static void fd_add_dreloc(Fd *fd, size_t at, size_t target) {
+  if (fd->failed) {
+    return;
+  }
+  if (fd->n_drelocs == fd->cap_drelocs) {
+    size_t ncap = fd->cap_drelocs == 0 ? 16u : fd->cap_drelocs * 2u;
+    FdDataReloc *grown =
+        (FdDataReloc *)realloc(fd->drelocs, ncap * sizeof(FdDataReloc));
+    if (grown == NULL) {
+      fd_fail(fd, "out of memory");
+      return;
+    }
+    fd->drelocs = grown;
+    fd->cap_drelocs = ncap;
+  }
+  fd->drelocs[fd->n_drelocs].at = at;
+  fd->drelocs[fd->n_drelocs].target = target;
+  fd->n_drelocs++;
+}
+
+static int fd_init_data(Fd *fd, const LangIrModule *mod) {
+  fd->n_strings = mod->n_strings;
+  fd->n_globals = mod->n_globals;
+  size_t ns = mod->n_strings == 0 ? 1u : mod->n_strings;
+  size_t ng = mod->n_globals == 0 ? 1u : mod->n_globals;
+  fd->str_data = (size_t *)malloc(ns * sizeof(size_t));
+  fd->str_desc = (size_t *)malloc(ns * sizeof(size_t));
+  fd->global_off = (size_t *)malloc(ng * sizeof(size_t));
+  if (fd->str_data == NULL || fd->str_desc == NULL ||
+      fd->global_off == NULL) {
+    fd_fail(fd, "out of memory");
+    return 1;
+  }
+  for (size_t i = 0; i < mod->n_strings; i++) {
+    const LangIrString *s = &mod->strings[i];
+    char nm[64];
+    (void)snprintf(nm, sizeof(nm), "lang_str_data_%zu", i);
+    fd->str_data[i] = fd_data_literal(fd, nm, s->data, s->len, NULL);
+  }
+  fd->off_nl =
+      fd_data_literal(fd, "lang_lit_nl", "\n", 1u, &fd->len_nl);
+  fd->off_minus =
+      fd_data_literal(fd, "lang_lit_minus", "-", 1u, NULL);
+  fd->off_true =
+      fd_data_literal(fd, "lang_lit_true", "true", 4u, &fd->len_true);
+  fd->off_false =
+      fd_data_literal(fd, "lang_lit_false", "false", 5u, &fd->len_false);
+  fd->off_msg_r0001 = fd_data_literal(fd, "lang_msg_R0001", k_msg_r0001,
+                                      sizeof(k_msg_r0001) - 1u,
+                                      &fd->len_r0001);
+  fd->off_msg_r0002 = fd_data_literal(fd, "lang_msg_R0002", k_msg_r0002,
+                                      sizeof(k_msg_r0002) - 1u,
+                                      &fd->len_r0002);
+  fd->off_msg_r0003 = fd_data_literal(fd, "lang_msg_R0003", k_msg_r0003,
+                                      sizeof(k_msg_r0003) - 1u,
+                                      &fd->len_r0003);
+  fd->off_msg_assert = fd_data_literal(fd, "lang_msg_assert", k_msg_assert,
+                                       sizeof(k_msg_assert) - 1u,
+                                       &fd->len_assert);
+  if (fd->failed) {
+    return 1;
+  }
+  fd_data_align(fd, 8u);
+  for (size_t i = 0; i < mod->n_strings; i++) {
+    size_t off = fd_data_zeros(fd, 16u);
+    fd->str_desc[i] = off;
+    fd_add_dreloc(fd, off, fd->str_data[i]);
+    buf_patch64(&fd->data, off + 8u, (uint64_t)mod->strings[i].len);
+  }
+  fd_data_align(fd, 8u);
+  for (size_t i = 0; i < mod->n_globals; i++) {
+    fd->global_off[i] = fd_data_zeros(fd, 8u);
+  }
+  fd->off_heap_cur = fd_data_zeros(fd, 8u);
+  fd->off_heap_end = fd_data_zeros(fd, 8u);
+  if (fd->failed) {
+    return 1;
+  }
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Per-function stack depth / type analysis                               */
+/* ---------------------------------------------------------------------- */
+
+typedef struct FnAnalysis {
+  size_t *depth; /* SIZE_MAX when instruction is unreachable */
+  uint32_t *top; /* type of stack top before instruction, or NO_INDEX */
+  size_t max_depth;
+  size_t max_spill;
+} FnAnalysis;
+
+typedef struct TState {
+  int seen;
+  uint32_t *types;
+  size_t depth;
+  size_t cap;
+} TState;
+
+static void tstate_free(TState *s) {
+  free(s->types);
+  s->types = NULL;
+  s->depth = 0;
+  s->cap = 0;
+  s->seen = 0;
+}
+
+static int tstate_push(TState *s, uint32_t type) {
+  if (s->depth == s->cap) {
+    size_t ncap = s->cap == 0 ? 8u : s->cap * 2u;
+    uint32_t *grown = (uint32_t *)realloc(s->types, ncap * sizeof(uint32_t));
+    if (grown == NULL) {
+      return -1;
+    }
+    s->types = grown;
+    s->cap = ncap;
+  }
+  s->types[s->depth++] = type;
+  return 0;
+}
+
+static int tstate_pop(TState *s, size_t n) {
+  if (n > s->depth) {
+    return -1;
+  }
+  s->depth -= n;
+  return 0;
+}
+
+static int state_assign(TState *dst, const TState *src, size_t **queue,
+                        size_t *qlen, size_t *qcap, size_t pos) {
+  if (dst->seen) {
+    return 0;
+  }
+  dst->seen = 1;
+  dst->depth = src->depth;
+  if (src->depth > 0) {
+    dst->types = (uint32_t *)malloc(src->depth * sizeof(uint32_t));
+    if (dst->types == NULL) {
+      return -1;
+    }
+    memcpy(dst->types, src->types, src->depth * sizeof(uint32_t));
+    dst->cap = src->depth;
+  }
+  if (*qlen == *qcap) {
+    size_t ncap = *qcap == 0 ? 32u : *qcap * 2u;
+    size_t *grown = (size_t *)realloc(*queue, ncap * sizeof(size_t));
+    if (grown == NULL) {
+      return -1;
+    }
+    *queue = grown;
+    *qcap = ncap;
+  }
+  (*queue)[(*qlen)++] = pos;
+  return 0;
+}
+
+static void analysis_free(FnAnalysis *a) {
+  free(a->depth);
+  free(a->top);
+  memset(a, 0, sizeof(*a));
+}
+
+static int analyze_function(Fd *fd, const LangIrModule *mod,
+                            const LangIrFunction *fn, FnAnalysis *out) {
+  memset(out, 0, sizeof(*out));
+  size_t n = fn->n_instrs;
+  size_t nmax = n == 0 ? 1u : n;
+  out->depth = (size_t *)malloc(nmax * sizeof(size_t));
+  out->top = (uint32_t *)malloc(nmax * sizeof(uint32_t));
+  if (out->depth == NULL || out->top == NULL) {
+    analysis_free(out);
+    fd_fail(fd, "out of memory in function analysis");
+    return 1;
+  }
+  for (size_t i = 0; i < nmax; i++) {
+    out->depth[i] = SIZE_MAX;
+    out->top[i] = LANG_IR_NO_INDEX;
+  }
+  size_t *label_pos = NULL;
+  if (fn->n_labels > 0) {
+    label_pos = (size_t *)malloc((size_t)fn->n_labels * sizeof(size_t));
+    if (label_pos == NULL) {
+      analysis_free(out);
+      fd_fail(fd, "out of memory in function analysis");
+      return 1;
+    }
+    for (uint32_t l = 0; l < fn->n_labels; l++) {
+      label_pos[l] = SIZE_MAX;
+    }
+    for (size_t i = 0; i < n; i++) {
+      if (fn->instrs[i].op == LIR_LABEL && fn->instrs[i].a < fn->n_labels) {
+        label_pos[fn->instrs[i].a] = i;
+      }
+    }
+  }
+  TState *states = (TState *)calloc(nmax, sizeof(TState));
+  if (states == NULL) {
+    free(label_pos);
+    analysis_free(out);
+    fd_fail(fd, "out of memory in function analysis");
+    return 1;
+  }
+  size_t *queue = NULL;
+  size_t qlen = 0;
+  size_t qcap = 0;
+  int rc = 0;
+  if (n > 0) {
+    TState empty;
+    memset(&empty, 0, sizeof(empty));
+    if (state_assign(&states[0], &empty, &queue, &qlen, &qcap, 0) != 0) {
+      rc = 1;
+    }
+  }
+  while (qlen > 0 && rc == 0) {
+    size_t pos = queue[0];
+    if (qlen > 1u) {
+      memmove(&queue[0], &queue[1], (qlen - 1u) * sizeof(size_t));
+    }
+    qlen--;
+    TState cur = states[pos];
+    states[pos].types = NULL;
+    states[pos].depth = 0;
+    states[pos].cap = 0;
+    states[pos].seen = 1;
+    out->depth[pos] = cur.depth;
+    out->top[pos] =
+        cur.depth > 0 ? cur.types[cur.depth - 1u] : LANG_IR_NO_INDEX;
+    if (cur.depth > out->max_depth) {
+      out->max_depth = cur.depth;
+    }
+    const LangIrInstr *in = &fn->instrs[pos];
+    int fallthrough = 1;
+    int jump_label = -1;
+    int conditional = 0;
+    switch (in->op) {
+      case LIR_NOP:
+      case LIR_LABEL:
+        break;
+      case LIR_PUSH_I32:
+      case LIR_PUSH_I64:
+      case LIR_PUSH_U32:
+      case LIR_PUSH_U64:
+      case LIR_PUSH_BOOL:
+      case LIR_PUSH_F64:
+      case LIR_PUSH_STR:
+      case LIR_LOAD_LOCAL:
+      case LIR_LOAD_GLOBAL:
+        if (tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_STORE_LOCAL:
+      case LIR_STORE_GLOBAL:
+        if (tstate_pop(&cur, 1u) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_ARRAY_NEW:
+        if (tstate_pop(&cur, (size_t)in->a) != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_ARRAY_GET: {
+        uint32_t elem = mod->types[in->type].elem;
+        if (tstate_pop(&cur, 2u) != 0 || tstate_push(&cur, elem) != 0) {
+          rc = 1;
+        }
+        break;
+      }
+      case LIR_ARRAY_SET:
+        if (tstate_pop(&cur, 3u) != 0 || tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_STRUCT_NEW:
+        if (tstate_pop(&cur, (size_t)in->a) != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_STRUCT_GET: {
+        uint32_t ft = mod->types[in->type].fields[in->a].type;
+        if (tstate_pop(&cur, 1u) != 0 || tstate_push(&cur, ft) != 0) {
+          rc = 1;
+        }
+        break;
+      }
+      case LIR_STRUCT_SET:
+        if (tstate_pop(&cur, 2u) != 0 || tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_ENUM_NEW:
+        if (tstate_pop(&cur, (size_t)in->b) != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_ENUM_TAG:
+        if (tstate_pop(&cur, 1u) != 0 ||
+            tstate_push(&cur, LIR_T_I32) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_ENUM_PAYLOAD: {
+        uint32_t pt = mod->types[in->type].variants[in->a].payload_types[in->b];
+        if (tstate_pop(&cur, 1u) != 0 || tstate_push(&cur, pt) != 0) {
+          rc = 1;
+        }
+        break;
+      }
+      case LIR_STR_LEN:
+        if (tstate_pop(&cur, 1u) != 0 || tstate_push(&cur, LIR_T_U32) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_STR_GET:
+        if (tstate_pop(&cur, 2u) != 0 || tstate_push(&cur, LIR_T_U32) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_CAST:
+      case LIR_NEG:
+      case LIR_NOT:
+      case LIR_BITNOT:
+        if (tstate_pop(&cur, 1u) != 0 || tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_ADD:
+      case LIR_SUB:
+      case LIR_MUL:
+      case LIR_DIV:
+      case LIR_MOD:
+      case LIR_BITAND:
+      case LIR_BITOR:
+      case LIR_BITXOR:
+      case LIR_SHL:
+      case LIR_SHR:
+        if (tstate_pop(&cur, 2u) != 0 || tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_EQ:
+      case LIR_NE:
+      case LIR_LT:
+      case LIR_LE:
+      case LIR_GT:
+      case LIR_GE:
+        if (tstate_pop(&cur, 2u) != 0 || tstate_push(&cur, LIR_T_BOOL) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_DUP: {
+        uint32_t top = 0;
+        if (cur.depth > 0) {
+          top = cur.types[cur.depth - 1u];
+        }
+        if (tstate_push(&cur, top) != 0) {
+          rc = 1;
+        }
+        break;
+      }
+      case LIR_POP:
+        if (tstate_pop(&cur, 1u) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_JMP:
+        fallthrough = 0;
+        jump_label = (int)in->a;
+        break;
+      case LIR_JZ:
+      case LIR_JNZ:
+        if (tstate_pop(&cur, 1u) != 0) {
+          rc = 1;
+        }
+        conditional = 1;
+        jump_label = (int)in->a;
+        break;
+      case LIR_CALL: {
+        if (in->a >= mod->n_funcs) {
+          rc = 1;
+          break;
+        }
+        const LangIrFunction *callee = &mod->funcs[in->a];
+        if (tstate_pop(&cur, callee->n_params) != 0) {
+          rc = 1;
+        } else if (callee->ret_type != LIR_T_VOID &&
+                   tstate_push(&cur, callee->ret_type) != 0) {
+          rc = 1;
+        }
+        break;
+      }
+      case LIR_CALL_BUILTIN: {
+        if (in->a >= (uint32_t)LIR_B_COUNT) {
+          rc = 1;
+          break;
+        }
+        if (tstate_pop(&cur, (size_t)in->b) != 0) {
+          rc = 1;
+        } else {
+          uint32_t rt = lang_ir_builtin_ret_type(in->a);
+          if (rt != LIR_T_VOID && tstate_push(&cur, rt) != 0) {
+            rc = 1;
+          }
+        }
+        break;
+      }
+      case LIR_RET:
+        fallthrough = 0;
+        if (in->type != LIR_T_VOID && tstate_pop(&cur, 1u) != 0) {
+          rc = 1;
+        }
+        break;
+      default:
+        rc = 1;
+        break;
+    }
+    if (rc == 0 && cur.depth > out->max_depth) {
+      out->max_depth = cur.depth;
+    }
+    if (rc == 0 && fallthrough && pos + 1u < n) {
+      if (state_assign(&states[pos + 1u], &cur, &queue, &qlen, &qcap,
+                       pos + 1u) != 0) {
+        rc = 1;
+      }
+    }
+    if (rc == 0 && jump_label >= 0 && label_pos != NULL &&
+        (uint32_t)jump_label < fn->n_labels) {
+      size_t target = label_pos[(uint32_t)jump_label];
+      if (target != SIZE_MAX && target < n) {
+        if (state_assign(&states[target], &cur, &queue, &qlen, &qcap,
+                         target) != 0) {
+          rc = 1;
+        }
+      }
+    }
+    (void)conditional;
+    tstate_free(&cur);
+  }
+  for (size_t i = 0; i < nmax; i++) {
+    tstate_free(&states[i]);
+  }
+  free(states);
+  free(label_pos);
+  free(queue);
+  if (rc != 0) {
+    analysis_free(out);
+    fd_fail(fd, "unsupported instruction in function analysis");
+    return 1;
+  }
+  /* Upper bound on outgoing stack arguments across all calls. */
+  for (size_t i = 0; i < n; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if (in->op != LIR_CALL || in->a >= mod->n_funcs) {
+      continue;
+    }
+    const LangIrFunction *callee = &mod->funcs[in->a];
+    size_t gi = 0;
+    size_t fi = 0;
+    size_t spill = 0;
+    for (size_t k = 0; k < callee->n_params; k++) {
+      if (callee->param_types[k] == LIR_T_F64) {
+        if (fi < 8u) {
+          fi++;
+        } else {
+          spill++;
+        }
+      } else if (gi < 6u) {
+        gi++;
+      } else {
+        spill++;
+      }
+    }
+    if (spill > out->max_spill) {
+      out->max_spill = spill;
+    }
+  }
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Per-function emission                                                  */
+/* ---------------------------------------------------------------------- */
+
+static const FastTpl k_arg_load[6] = {
+    TPL_MOV_RBP_TO_RDI, TPL_MOV_RBP_TO_RSI, TPL_MOV_RBP_TO_RDX,
+    TPL_MOV_RBP_TO_RCX, TPL_MOV_RBP_TO_R8,  TPL_MOV_RBP_TO_R9};
+
+static const FastTpl k_arg_store[6] = {
+    TPL_MOV_RDI_TO_RBP, TPL_MOV_RSI_TO_RBP, TPL_MOV_RDX_TO_RBP,
+    TPL_MOV_RCX_TO_RBP, TPL_MOV_R8_TO_RBP,  TPL_MOV_R9_TO_RBP};
+
+static const FastTpl k_fp_param_load[8] = {
+    TPL_MOVQ_RAX_XMM0, TPL_MOVQ_RAX_XMM1, TPL_MOVQ_RAX_XMM2,
+    TPL_MOVQ_RAX_XMM3, TPL_MOVQ_RAX_XMM4, TPL_MOVQ_RAX_XMM5,
+    TPL_MOVQ_RAX_XMM6, TPL_MOVQ_RAX_XMM7};
+
+static const FastTpl k_fp_arg_set[8] = {
+    TPL_MOVQ_XMM0_RAX, TPL_MOVQ_XMM1_RAX, TPL_MOVQ_XMM2_RAX,
+    TPL_MOVQ_XMM3_RAX, TPL_MOVQ_XMM4_RAX, TPL_MOVQ_XMM5_RAX,
+    TPL_MOVQ_XMM6_RAX, TPL_MOVQ_XMM7_RAX};
+
+typedef struct EmitCtx {
+  Fd *fd;
+  const LangIrModule *mod;
+  const LangIrFunction *fn;
+  FnAnalysis an;
+  size_t n_locals;
+  int32_t framesize;
+  size_t epi_label;
+  size_t *ulabels;
+  unsigned char *ulabel_def;
+} EmitCtx;
+
+static int32_t fn_local_off(const EmitCtx *g, uint32_t idx) {
+  (void)g;
+  return -(int32_t)(8u * (size_t)(idx + 1u));
+}
+
+static int32_t fn_slot_off(const EmitCtx *g, size_t slot) {
+  return -(int32_t)(8u * (g->n_locals + 1u + slot));
+}
+
+static int32_t fn_out_off(const EmitCtx *g, size_t spill) {
+  return (int32_t)(-(int64_t)g->framesize + (int64_t)(8u * spill));
+}
+
+static void emit_load_slot(EmitCtx *g, size_t slot, FastTpl reg_tpl) {
+  fd_disp(g->fd, reg_tpl, fn_slot_off(g, slot));
+}
+
+static void emit_store_slot_rax(EmitCtx *g, size_t slot) {
+  fd_disp(g->fd, TPL_MOV_RAX_TO_RBP, fn_slot_off(g, slot));
+}
+
+static void sanitize_ident(const char *s, char *out, size_t cap) {
+  if (cap == 0) {
+    return;
+  }
+  size_t n = 0;
+  if (s != NULL) {
+    for (size_t i = 0; s[i] != '\0' && n + 1u < cap; i++) {
+      unsigned char c = (unsigned char)s[i];
+      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '_') {
+        out[n++] = (char)c;
+      } else {
+        out[n++] = '_';
+      }
+    }
+  }
+  if (n == 0 && cap > 1u) {
+    out[n++] = 'f';
+  }
+  out[n] = '\0';
+}
+
+static void fn_symbol_name(const LangIrModule *mod, size_t fi, char *buf,
+                           size_t cap) {
+  const LangIrFunction *fn = &mod->funcs[fi];
+  if (fn->is_extern) {
+    (void)snprintf(buf, cap, "%s", fn->name != NULL ? fn->name : "extern");
+    return;
+  }
+  if (fn->name != NULL && strcmp(fn->name, "main") == 0) {
+    (void)snprintf(buf, cap, "main");
+    return;
+  }
+  char san[65];
+  sanitize_ident(fn->name, san, sizeof(san));
+  (void)snprintf(buf, cap, "lang_fn_%zu_%s", fi, san);
+}
+
+static uint32_t enum_variant_prefix(const LangIrModule *mod, uint32_t etype,
+                                    uint32_t variant) {
+  uint32_t prefix = 0;
+  const LangIrType *t = &mod->types[etype];
+  for (uint32_t v = 0; v < variant && v < t->n_variants; v++) {
+    prefix += t->variants[v].n_payload;
+  }
+  return prefix;
+}
+
+static uint32_t enum_total_payloads(const LangIrModule *mod,
+                                    uint32_t etype) {
+  uint32_t total = 0;
+  const LangIrType *t = &mod->types[etype];
+  for (uint32_t v = 0; v < t->n_variants; v++) {
+    total += t->variants[v].n_payload;
+  }
+  return total;
+}
+
+static void emit_bounds_check_imm(EmitCtx *g, uint64_t len) {
+  fd_imm64(g->fd, TPL_MOV_IMM64_RDX, len);
+  fd_plain(g->fd, TPL_CMP_RAX_RDX);
+  fd_emit_label(g->fd, TPL_JAE_REL32, g->fd->lbl_trap_r0001);
+}
+
+static void emit_cast_value(EmitCtx *g, const LangIrInstr *in,
+                            uint32_t src_type) {
+  Fd *fd = g->fd;
+  uint32_t dst_type = in->type;
+  uint32_t target_kind = in->a;
+  int src_is_f64 = src_type == LIR_T_F64;
+  int dst_is_f64 = dst_type == LIR_T_F64;
+  if (target_kind == (uint32_t)LANG_TYPE_U8 ||
+      target_kind == (uint32_t)LANG_TYPE_U16 ||
+      target_kind == (uint32_t)LANG_TYPE_I8 ||
+      target_kind == (uint32_t)LANG_TYPE_I16) {
+    if (src_is_f64) {
+      fd_plain(fd, TPL_MOVQ_XMM0_RAX);
+      fd_plain(fd, TPL_CVTTSD2SI_RAX_XMM0);
+    }
+    if (target_kind == (uint32_t)LANG_TYPE_U8) {
+      fd_imm32(fd, TPL_AND_RAX_IMM32, 0xffu);
+    } else if (target_kind == (uint32_t)LANG_TYPE_U16) {
+      fd_imm32(fd, TPL_AND_RAX_IMM32, 0xffffu);
+    } else if (target_kind == (uint32_t)LANG_TYPE_I8) {
+      fd_imm8(fd, TPL_SHL_RAX_IMM8, 56u);
+      fd_imm8(fd, TPL_SAR_RAX_IMM8, 56u);
+    } else {
+      fd_imm8(fd, TPL_SHL_RAX_IMM8, 48u);
+      fd_imm8(fd, TPL_SAR_RAX_IMM8, 48u);
+    }
+    return;
+  }
+  if (src_type == dst_type) {
+    return;
+  }
+  if (dst_is_f64) {
+    if (src_is_f64) {
+      return;
+    }
+    if (src_type == LIR_T_U64) {
+      size_t lbl_pos = fd_label_new(fd);
+      size_t lbl_done = fd_label_new(fd);
+      fd_plain(fd, TPL_TEST_RAX_RAX);
+      fd_emit_label(fd, TPL_JNS_REL32, lbl_pos);
+      fd_plain(fd, TPL_MOV_RCX_RAX);
+      fd_imm32(fd, TPL_AND_RCX_IMM32, 1u);
+      fd_imm8(fd, TPL_SHR_RAX_IMM8, 1u);
+      fd_plain(fd, TPL_OR_RAX_RCX);
+      fd_plain(fd, TPL_CVTSI2SD_XMM0_RAX);
+      fd_plain(fd, TPL_ADDSD_XMM0_XMM1);
+      fd_emit_label(fd, TPL_JMP_REL32, lbl_done);
+      fd_label_def(fd, lbl_pos);
+      fd_plain(fd, TPL_CVTSI2SD_XMM0_RAX);
+      fd_label_def(fd, lbl_done);
+    } else if (src_type == LIR_T_I32) {
+      fd_plain(fd, TPL_CVTSI2SD_XMM0_EAX);
+    } else {
+      fd_plain(fd, TPL_CVTSI2SD_XMM0_RAX);
+    }
+    fd_plain(fd, TPL_MOVQ_RAX_XMM0);
+    return;
+  }
+  if (src_is_f64) {
+    fd_plain(fd, TPL_MOVQ_XMM0_RAX);
+    if (dst_type == LIR_T_BOOL) {
+      fd_imm64(fd, TPL_MOV_IMM64_RCX, 0);
+      fd_plain(fd, TPL_MOVQ_XMM1_RCX);
+      fd_plain(fd, TPL_UCOMISD_XMM0_XMM1);
+      fd_plain(fd, TPL_SETNE_AL);
+      fd_plain(fd, TPL_MOVZX_EAX_AL);
+      return;
+    }
+    fd_plain(fd, TPL_CVTTSD2SI_RAX_XMM0);
+    if (dst_type == LIR_T_I32) {
+      fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+    } else if (dst_type == LIR_T_U32) {
+      fd_plain(fd, TPL_MOV_EAX_EAX);
+    }
+    return;
+  }
+  if (dst_type == LIR_T_BOOL) {
+    fd_plain(fd, TPL_TEST_RAX_RAX);
+    fd_plain(fd, TPL_SETNE_AL);
+    fd_plain(fd, TPL_MOVZX_EAX_AL);
+  } else if (dst_type == LIR_T_I32) {
+    fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+  } else if (dst_type == LIR_T_U32) {
+    fd_plain(fd, TPL_MOV_EAX_EAX);
+  }
+}
+
+static FastTpl signed_cc_set(int which, int is_signed) {
+  switch (which) {
+    case 0:
+      return is_signed ? TPL_SETL_AL : TPL_SETB_AL;
+    case 1:
+      return is_signed ? TPL_SETLE_AL : TPL_SETBE_AL;
+    case 2:
+      return is_signed ? TPL_SETG_AL : TPL_SETA_AL;
+    default:
+      return is_signed ? TPL_SETGE_AL : TPL_SETAE_AL;
+  }
+}
+
+static void emit_int_binop(EmitCtx *g, const LangIrInstr *in, size_t lhs_slot,
+                           size_t rhs_slot, size_t res_slot) {
+  Fd *fd = g->fd;
+  uint32_t type = in->type;
+  int is64 = type == LIR_T_I64 || type == LIR_T_U64;
+  int is_signed = lang_ir_type_is_signed(g->mod, type);
+  emit_load_slot(g, lhs_slot, TPL_MOV_RBP_TO_RAX);
+  emit_load_slot(g, rhs_slot, TPL_MOV_RBP_TO_RCX);
+  switch (in->op) {
+    case LIR_ADD:
+    case LIR_SUB:
+      fd_plain(fd, in->op == LIR_ADD
+                       ? (is64 ? TPL_ADD_RAX_RCX : TPL_ADD_EAX_ECX)
+                       : (is64 ? TPL_SUB_RAX_RCX : TPL_SUB_EAX_ECX));
+      if (is_signed) {
+        fd_emit_label(fd, TPL_JO_REL32, fd->lbl_trap_r0002);
+      }
+      if (!is64 && is_signed) {
+        fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+      }
+      break;
+    case LIR_MUL:
+      fd_plain(fd, is64 ? TPL_IMUL_RAX_RCX : TPL_IMUL_EAX_ECX);
+      if (is_signed) {
+        fd_emit_label(fd, TPL_JO_REL32, fd->lbl_trap_r0002);
+      }
+      if (!is64 && is_signed) {
+        fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+      }
+      break;
+    case LIR_DIV:
+    case LIR_MOD:
+      fd_plain(fd, TPL_TEST_RCX_RCX);
+      fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_r0003);
+      if (is_signed) {
+        size_t lbl_ok = fd_label_new(fd);
+        uint64_t minv = is64 ? (uint64_t)INT64_MIN
+                             : (uint64_t)(int64_t)INT32_MIN;
+        fd_imm64(fd, TPL_MOV_IMM64_RDX, minv);
+        fd_plain(fd, TPL_CMP_RAX_RDX);
+        fd_emit_label(fd, TPL_JNE_REL32, lbl_ok);
+        fd_imm32(fd, TPL_CMP_RCX_IMM32, (uint32_t)(int32_t)-1);
+        fd_emit_label(fd, TPL_JNE_REL32, lbl_ok);
+        fd_emit_label(fd, TPL_JMP_REL32, fd->lbl_trap_r0002);
+        fd_label_def(fd, lbl_ok);
+        fd_plain(fd, is64 ? TPL_CQO : TPL_CDQ);
+        fd_plain(fd, is64 ? TPL_IDIV_RCX : TPL_IDIV_ECX);
+      } else {
+        fd_plain(fd, TPL_XOR_EDX_EDX);
+        fd_plain(fd, is64 ? TPL_DIV_RCX : TPL_DIV_ECX);
+      }
+      if (in->op == LIR_MOD) {
+        fd_plain(fd, is64 ? TPL_MOV_RAX_RDX : TPL_MOV_EAX_EDX);
+      }
+      if (!is64 && is_signed) {
+        fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+      }
+      break;
+    case LIR_BITAND:
+    case LIR_BITOR:
+    case LIR_BITXOR: {
+      FastTpl t;
+      if (is64) {
+        t = in->op == LIR_BITAND
+                ? TPL_AND_RAX_RCX
+                : (in->op == LIR_BITOR ? TPL_OR_RAX_RCX : TPL_XOR_RAX_RCX);
+      } else {
+        t = in->op == LIR_BITAND
+                ? TPL_AND_EAX_ECX
+                : (in->op == LIR_BITOR ? TPL_OR_EAX_ECX : TPL_XOR_EAX_ECX);
+      }
+      fd_plain(fd, t);
+      if (!is64 && is_signed) {
+        fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+      }
+      break;
+    }
+    case LIR_SHL:
+      fd_plain(fd, is64 ? TPL_SHL_RAX_CL : TPL_SHL_EAX_CL);
+      if (!is64 && is_signed) {
+        fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+      }
+      break;
+    case LIR_SHR:
+      if (is64) {
+        fd_plain(fd, is_signed ? TPL_SAR_RAX_CL : TPL_SHR_RAX_CL);
+      } else {
+        fd_plain(fd, is_signed ? TPL_SAR_EAX_CL : TPL_SHR_EAX_CL);
+      }
+      if (!is64 && is_signed) {
+        fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+      }
+      break;
+    default:
+      fd_fail(fd, "unsupported integer binary operation");
+      break;
+  }
+  emit_store_slot_rax(g, res_slot);
+}
+
+static void emit_f64_binop(EmitCtx *g, LangIrOp op, size_t lhs_slot,
+                           size_t rhs_slot, size_t res_slot) {
+  Fd *fd = g->fd;
+  emit_load_slot(g, lhs_slot, TPL_MOV_RBP_TO_RAX);
+  fd_plain(fd, TPL_MOVQ_XMM0_RAX);
+  emit_load_slot(g, rhs_slot, TPL_MOV_RBP_TO_RCX);
+  fd_plain(fd, TPL_MOVQ_XMM1_RCX);
+  FastTpl t = TPL_ADDSD_XMM0_XMM1;
+  if (op == LIR_SUB) {
+    t = TPL_SUBSD_XMM0_XMM1;
+  } else if (op == LIR_MUL) {
+    t = TPL_MULSD_XMM0_XMM1;
+  } else if (op == LIR_DIV) {
+    t = TPL_DIVSD_XMM0_XMM1;
+  }
+  fd_plain(fd, t);
+  fd_plain(fd, TPL_MOVQ_RAX_XMM0);
+  emit_store_slot_rax(g, res_slot);
+}
+
+static void emit_compare(EmitCtx *g, const LangIrInstr *in, size_t lhs_slot,
+                         size_t rhs_slot, size_t res_slot) {
+  Fd *fd = g->fd;
+  uint32_t type = in->type;
+  if (type == LIR_T_STR) {
+    emit_load_slot(g, lhs_slot, TPL_MOV_RBP_TO_RDI);
+    emit_load_slot(g, rhs_slot, TPL_MOV_RBP_TO_RSI);
+    if (in->op == LIR_EQ || in->op == LIR_NE) {
+      fd_emit_call(fd, "__lang_rt_str_eq");
+      if (in->op == LIR_NE) {
+        fd_imm32(fd, TPL_XOR_EAX_IMM32, 1u);
+      }
+    } else {
+      fd_emit_call(fd, "__lang_rt_str_cmp");
+      fd_imm32(fd, TPL_CMP_RAX_IMM32, 0u);
+      int is_signed = 1;
+      FastTpl t;
+      if (in->op == LIR_LT) {
+        t = signed_cc_set(0, is_signed);
+      } else if (in->op == LIR_LE) {
+        t = signed_cc_set(1, is_signed);
+      } else if (in->op == LIR_GT) {
+        t = signed_cc_set(2, is_signed);
+      } else {
+        t = signed_cc_set(3, is_signed);
+      }
+      fd_plain(fd, t);
+      fd_plain(fd, TPL_MOVZX_EAX_AL);
+    }
+    emit_store_slot_rax(g, res_slot);
+    return;
+  }
+  if (type == LIR_T_F64) {
+    emit_load_slot(g, lhs_slot, TPL_MOV_RBP_TO_RAX);
+    fd_plain(fd, TPL_MOVQ_XMM0_RAX);
+    emit_load_slot(g, rhs_slot, TPL_MOV_RBP_TO_RCX);
+    fd_plain(fd, TPL_MOVQ_XMM1_RCX);
+    fd_plain(fd, TPL_UCOMISD_XMM0_XMM1);
+    switch (in->op) {
+      case LIR_EQ:
+        fd_plain(fd, TPL_SETE_AL);
+        fd_plain(fd, TPL_SETNP_CL);
+        fd_plain(fd, TPL_MOVZX_EAX_AL);
+        fd_plain(fd, TPL_MOVZX_ECX_CL);
+        fd_plain(fd, TPL_AND_EAX_ECX);
+        break;
+      case LIR_NE:
+        fd_plain(fd, TPL_SETNE_AL);
+        fd_plain(fd, TPL_SETP_CL);
+        fd_plain(fd, TPL_MOVZX_EAX_AL);
+        fd_plain(fd, TPL_MOVZX_ECX_CL);
+        fd_plain(fd, TPL_OR_EAX_ECX);
+        break;
+      case LIR_LT:
+        fd_plain(fd, TPL_SETB_AL);
+        fd_plain(fd, TPL_SETNP_CL);
+        fd_plain(fd, TPL_MOVZX_EAX_AL);
+        fd_plain(fd, TPL_MOVZX_ECX_CL);
+        fd_plain(fd, TPL_AND_EAX_ECX);
+        break;
+      case LIR_LE:
+        fd_plain(fd, TPL_SETBE_AL);
+        fd_plain(fd, TPL_SETNP_CL);
+        fd_plain(fd, TPL_MOVZX_EAX_AL);
+        fd_plain(fd, TPL_MOVZX_ECX_CL);
+        fd_plain(fd, TPL_AND_EAX_ECX);
+        break;
+      case LIR_GT:
+        fd_plain(fd, TPL_SETA_AL);
+        fd_plain(fd, TPL_MOVZX_EAX_AL);
+        break;
+      default:
+        fd_plain(fd, TPL_SETAE_AL);
+        fd_plain(fd, TPL_MOVZX_EAX_AL);
+        break;
+    }
+    emit_store_slot_rax(g, res_slot);
+    return;
+  }
+  int is64 = type == LIR_T_I64 || type == LIR_T_U64;
+  int is_signed = lang_ir_type_is_signed(g->mod, type);
+  emit_load_slot(g, lhs_slot, TPL_MOV_RBP_TO_RAX);
+  emit_load_slot(g, rhs_slot, TPL_MOV_RBP_TO_RCX);
+  fd_plain(fd, is64 ? TPL_CMP_RAX_RCX : TPL_CMP_EAX_ECX);
+  FastTpl set = TPL_SETE_AL;
+  switch (in->op) {
+    case LIR_EQ:
+      set = TPL_SETE_AL;
+      break;
+    case LIR_NE:
+      set = TPL_SETNE_AL;
+      break;
+    case LIR_LT:
+      set = signed_cc_set(0, is_signed);
+      break;
+    case LIR_LE:
+      set = signed_cc_set(1, is_signed);
+      break;
+    case LIR_GT:
+      set = signed_cc_set(2, is_signed);
+      break;
+    default:
+      set = signed_cc_set(3, is_signed);
+      break;
+  }
+  fd_plain(fd, set);
+  fd_plain(fd, TPL_MOVZX_EAX_AL);
+  emit_store_slot_rax(g, res_slot);
+}
+
+static void emit_user_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
+  Fd *fd = g->fd;
+  const LangIrFunction *callee = &g->mod->funcs[in->a];
+  size_t n = callee->n_params;
+  size_t base = d - n;
+  size_t gi = 0;
+  size_t xi = 0;
+  size_t spill = 0;
+  for (size_t k = 0; k < n; k++) {
+    uint32_t pt = callee->param_types[k];
+    if (pt == LIR_T_F64) {
+      if (xi < 8u) {
+        emit_load_slot(g, base + k, TPL_MOV_RBP_TO_RAX);
+        fd_plain(fd, k_fp_arg_set[xi]);
+        xi++;
+      } else {
+        emit_load_slot(g, base + k, TPL_MOV_RBP_TO_RAX);
+        fd_disp(fd, TPL_MOV_RAX_TO_RBP, fn_out_off(g, spill));
+        spill++;
+      }
+    } else {
+      if (gi < 6u) {
+        emit_load_slot(g, base + k, k_arg_load[gi]);
+        gi++;
+      } else {
+        emit_load_slot(g, base + k, TPL_MOV_RBP_TO_RAX);
+        fd_disp(fd, TPL_MOV_RAX_TO_RBP, fn_out_off(g, spill));
+        spill++;
+      }
+    }
+  }
+  char name[160];
+  fn_symbol_name(g->mod, in->a, name, sizeof(name));
+  fd_emit_call(fd, name);
+  if (callee->ret_type != LIR_T_VOID) {
+    if (callee->ret_type == LIR_T_F64) {
+      fd_plain(fd, TPL_MOVQ_RAX_XMM0);
+    }
+    emit_store_slot_rax(g, base);
+  }
+}
+
+static void emit_write_fd_literal(EmitCtx *g, size_t lit_off, size_t len,
+                                  int fdno) {
+  Fd *fd = g->fd;
+  fd_emit_rip(fd, TPL_LEA_RIP_RSI, lit_off);
+  fd_imm64(fd, TPL_MOV_IMM64_RDX, (uint64_t)len);
+  fd_imm64(fd, TPL_MOV_IMM64_RDI, (uint64_t)(uint32_t)fdno);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 1u);
+  fd_plain(fd, TPL_SYSCALL);
+}
+
+static void emit_write_fd_str(EmitCtx *g, size_t slot, int fdno) {
+  Fd *fd = g->fd;
+  emit_load_slot(g, slot, TPL_MOV_RBP_TO_RAX);
+  fd_plain(fd, TPL_MOV_RAX_DISP8_8_TO_RDX);
+  fd_plain(fd, TPL_MOV_RAX_MEM_TO_RSI);
+  fd_imm64(fd, TPL_MOV_IMM64_RDI, (uint64_t)(uint32_t)fdno);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 1u);
+  fd_plain(fd, TPL_SYSCALL);
+}
+
+static void emit_builtin_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
+  Fd *fd = g->fd;
+  unsigned b = in->a;
+  size_t argc = (size_t)in->b;
+  size_t base = d - argc;
+  switch (b) {
+    case LIR_B_PRINT_STR:
+      emit_write_fd_str(g, base, 1);
+      break;
+    case LIR_B_PRINT_I32:
+      emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
+      fd_emit_call(fd, "__lang_rt_print_i32");
+      break;
+    case LIR_B_PRINT_I64:
+      emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
+      fd_emit_call(fd, "__lang_rt_print_i64");
+      break;
+    case LIR_B_PRINT_U32:
+      emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
+      fd_emit_call(fd, "__lang_rt_print_u32");
+      break;
+    case LIR_B_PRINT_U64:
+      emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
+      fd_emit_call(fd, "__lang_rt_print_u64");
+      break;
+    case LIR_B_PRINT_BOOL:
+      emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
+      fd_emit_call(fd, "__lang_rt_print_bool");
+      break;
+    case LIR_B_PRINT_NL:
+      emit_write_fd_literal(g, fd->off_nl, fd->len_nl, 1);
+      break;
+    case LIR_B_EPRINT_STR:
+      emit_write_fd_str(g, base, 2);
+      break;
+    case LIR_B_EPRINT_NL:
+      emit_write_fd_literal(g, fd->off_nl, fd->len_nl, 2);
+      break;
+    case LIR_B_ASSERT:
+      emit_load_slot(g, base, TPL_MOV_RBP_TO_RAX);
+      fd_plain(fd, TPL_TEST_RAX_RAX);
+      fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_assert);
+      break;
+    case LIR_B_STR_LEN:
+      emit_load_slot(g, base, TPL_MOV_RBP_TO_RAX);
+      fd_plain(fd, TPL_MOV_RAX_DISP8_8_TO_RAX);
+      fd_plain(fd, TPL_MOV_EAX_EAX);
+      break;
+    case LIR_B_STR_CONCAT:
+      emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
+      emit_load_slot(g, base + 1u, TPL_MOV_RBP_TO_RSI);
+      fd_emit_call(fd, "__lang_rt_str_concat");
+      break;
+    default:
+      fd_fail(fd, "unsupported builtin in fast dev x64 backend");
+      break;
+  }
+  if (lang_ir_builtin_ret_type(b) != LIR_T_VOID) {
+    emit_store_slot_rax(g, base);
+  }
+}
+
+static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
+  const LangIrFunction *fn = &mod->funcs[fi];
+  EmitCtx g;
+  memset(&g, 0, sizeof(g));
+  g.fd = fd;
+  g.mod = mod;
+  g.fn = fn;
+  g.n_locals = fn->n_locals;
+  const char *saved_fn = fd->cur_fn;
+  fd->cur_fn = fn->name;
+  if (analyze_function(fd, mod, fn, &g.an) != 0) {
+    goto cleanup;
+  }
+  size_t region = 8u * (fn->n_locals + g.an.max_depth);
+  size_t outsz = 8u * g.an.max_spill;
+  size_t total = align_up(region + outsz, 16u);
+  g.framesize = (int32_t)total;
+  g.epi_label = fd_label_new(fd);
+  size_t nl = fn->n_labels == 0 ? 1u : (size_t)fn->n_labels;
+  g.ulabels = (size_t *)calloc(nl, sizeof(size_t));
+  g.ulabel_def = (unsigned char *)calloc(nl, 1u);
+  if (g.ulabels == NULL || g.ulabel_def == NULL) {
+    fd_fail(fd, "out of memory");
+    goto cleanup;
+  }
+  for (uint32_t l = 0; l < fn->n_labels; l++) {
+    g.ulabels[l] = fd_label_new(fd);
+  }
+  char sym[160];
+  fn_symbol_name(mod, fi, sym, sizeof(sym));
+  (void)fd_begin_code(fd, sym);
+  fd_plain(fd, TPL_PUSH_RBP);
+  fd_plain(fd, TPL_MOV_RBP_RSP);
+  if (g.framesize > 0) {
+    fd_imm32(fd, TPL_SUB_RSP_IMM32, (uint32_t)g.framesize);
+  }
+  /* Spill incoming arguments into local slots. */
+  size_t gi = 0;
+  size_t xi = 0;
+  size_t spill = 0;
+  for (size_t k = 0; k < fn->n_params; k++) {
+    int32_t ldisp = fn_local_off(&g, (uint32_t)k);
+    if (fn->param_types[k] == LIR_T_F64) {
+      if (xi < 8u) {
+        fd_plain(fd, k_fp_param_load[xi]);
+        fd_disp(fd, TPL_MOV_RAX_TO_RBP, ldisp);
+        xi++;
+      } else {
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, (int32_t)(16u + 8u * spill));
+        fd_disp(fd, TPL_MOV_RAX_TO_RBP, ldisp);
+        spill++;
+      }
+    } else {
+      if (gi < 6u) {
+        fd_disp(fd, k_arg_store[gi], ldisp);
+        gi++;
+      } else {
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, (int32_t)(16u + 8u * spill));
+        fd_disp(fd, TPL_MOV_RAX_TO_RBP, ldisp);
+        spill++;
+      }
+    }
+  }
+  for (size_t pos = 0; pos < fn->n_instrs && !fd->failed; pos++) {
+    size_t d = g.an.depth[pos];
+    if (d == SIZE_MAX) {
+      continue;
+    }
+    const LangIrInstr *in = &fn->instrs[pos];
+    switch (in->op) {
+      case LIR_NOP:
+        break;
+      case LIR_LABEL:
+        if (in->a < fn->n_labels && g.ulabel_def[in->a] == 0u) {
+          g.ulabel_def[in->a] = 1u;
+          fd_label_def(fd, g.ulabels[in->a]);
+        }
+        break;
+      case LIR_PUSH_I32: {
+        int64_t v = (int64_t)(int32_t)in->i64;
+        fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)v);
+        emit_store_slot_rax(&g, d);
+        break;
+      }
+      case LIR_PUSH_I64:
+        fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)in->i64);
+        emit_store_slot_rax(&g, d);
+        break;
+      case LIR_PUSH_U32:
+        fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)(uint32_t)in->u64);
+        emit_store_slot_rax(&g, d);
+        break;
+      case LIR_PUSH_U64:
+        fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)in->u64);
+        emit_store_slot_rax(&g, d);
+        break;
+      case LIR_PUSH_BOOL:
+        fd_imm64(fd, TPL_MOV_IMM64_RAX, in->u64 != 0u ? 1u : 0u);
+        emit_store_slot_rax(&g, d);
+        break;
+      case LIR_PUSH_F64: {
+        uint64_t bits = 0;
+        memcpy(&bits, &in->f64, sizeof(bits));
+        fd_imm64(fd, TPL_MOV_IMM64_RAX, bits);
+        emit_store_slot_rax(&g, d);
+        break;
+      }
+      case LIR_PUSH_STR:
+        if (in->a >= mod->n_strings) {
+          fd_fail(fd, "string index out of range");
+          break;
+        }
+        fd_emit_rip(fd, TPL_LEA_RIP_RAX, fd->str_desc[in->a]);
+        emit_store_slot_rax(&g, d);
+        break;
+      case LIR_LOAD_LOCAL:
+        if (in->a >= fn->n_locals) {
+          fd_fail(fd, "local index out of range");
+          break;
+        }
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_local_off(&g, in->a));
+        emit_store_slot_rax(&g, d);
+        break;
+      case LIR_STORE_LOCAL:
+        if (in->a >= fn->n_locals) {
+          fd_fail(fd, "local index out of range");
+          break;
+        }
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_disp(fd, TPL_MOV_RAX_TO_RBP, fn_local_off(&g, in->a));
+        break;
+      case LIR_LOAD_GLOBAL:
+        if (in->a >= mod->n_globals) {
+          fd_fail(fd, "global index out of range");
+          break;
+        }
+        fd_emit_rip(fd, TPL_LEA_RIP_RCX, fd->global_off[in->a]);
+        fd_plain(fd, TPL_MOV_RCX_PTR_TO_RAX);
+        emit_store_slot_rax(&g, d);
+        break;
+      case LIR_STORE_GLOBAL:
+        if (in->a >= mod->n_globals) {
+          fd_fail(fd, "global index out of range");
+          break;
+        }
+        fd_emit_rip(fd, TPL_LEA_RIP_RCX, fd->global_off[in->a]);
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_plain(fd, TPL_MOV_RAX_TO_RCX_MEM);
+        break;
+      case LIR_ARRAY_NEW: {
+        uint32_t count = in->a;
+        uint64_t bytes = 8u * (uint64_t)(count == 0u ? 1u : count);
+        fd_imm64(fd, TPL_MOV_IMM64_RDI, bytes);
+        fd_emit_call(fd, "__lang_rt_alloc");
+        fd_plain(fd, TPL_MOV_R8_RAX);
+        for (uint32_t k = 0; k < count; k++) {
+          emit_load_slot(&g, d - (size_t)count + (size_t)k,
+                         TPL_MOV_RBP_TO_RAX);
+          fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, (int32_t)(8u * (size_t)k));
+        }
+        fd_disp(fd, TPL_MOV_R8_TO_RBP, fn_slot_off(&g, d - (size_t)count));
+        break;
+      }
+      case LIR_ARRAY_GET: {
+        const LangIrType *t = &mod->types[in->type];
+        uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+        emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RCX);
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_bounds_check_imm(&g, len);
+        fd_imm8(fd, TPL_SHL_RAX_IMM8, 3u);
+        fd_plain(fd, TPL_ADD_RAX_RCX);
+        fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+        emit_store_slot_rax(&g, d - 2u);
+        break;
+      }
+      case LIR_ARRAY_SET: {
+        const LangIrType *t = &mod->types[in->type];
+        uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+        emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RAX);
+        emit_bounds_check_imm(&g, len);
+        uint64_t bytes = 8u * (len == 0u ? 1u : len);
+        fd_imm64(fd, TPL_MOV_IMM64_RDI, bytes);
+        fd_emit_call(fd, "__lang_rt_alloc");
+        fd_plain(fd, TPL_MOV_R8_RAX);
+        emit_load_slot(&g, d - 3u, TPL_MOV_RBP_TO_RCX);
+        for (uint64_t k = 0; k < len; k++) {
+          fd_disp(fd, TPL_MOV_RCX_DISP_TO_RAX, (int32_t)(8u * (size_t)k));
+          fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, (int32_t)(8u * (size_t)k));
+        }
+        emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RAX);
+        fd_imm8(fd, TPL_SHL_RAX_IMM8, 3u);
+        fd_plain(fd, TPL_ADD_RAX_R8);
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RDX);
+        fd_plain(fd, TPL_MOV_RDX_TO_RAX_MEM);
+        fd_disp(fd, TPL_MOV_R8_TO_RBP, fn_slot_off(&g, d - 3u));
+        break;
+      }
+      case LIR_STRUCT_NEW: {
+        uint32_t count = in->a;
+        uint64_t bytes = 8u * (uint64_t)(count == 0u ? 1u : count);
+        fd_imm64(fd, TPL_MOV_IMM64_RDI, bytes);
+        fd_emit_call(fd, "__lang_rt_alloc");
+        fd_plain(fd, TPL_MOV_R8_RAX);
+        for (uint32_t k = 0; k < count; k++) {
+          emit_load_slot(&g, d - (size_t)count + (size_t)k,
+                         TPL_MOV_RBP_TO_RAX);
+          fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, (int32_t)(8u * (size_t)k));
+        }
+        fd_disp(fd, TPL_MOV_R8_TO_RBP, fn_slot_off(&g, d - (size_t)count));
+        break;
+      }
+      case LIR_STRUCT_GET:
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_disp(fd, TPL_MOV_RAX_DISP_TO_RAX, (int32_t)(8u * (size_t)in->a));
+        emit_store_slot_rax(&g, d - 1u);
+        break;
+      case LIR_STRUCT_SET: {
+        const LangIrType *t = &mod->types[in->type];
+        uint64_t bytes = 8u * (uint64_t)(t->n_fields == 0u ? 1u : t->n_fields);
+        fd_imm64(fd, TPL_MOV_IMM64_RDI, bytes);
+        fd_emit_call(fd, "__lang_rt_alloc");
+        fd_plain(fd, TPL_MOV_R8_RAX);
+        emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RCX);
+        for (uint32_t k = 0; k < t->n_fields; k++) {
+          fd_disp(fd, TPL_MOV_RCX_DISP_TO_RAX, (int32_t)(8u * (size_t)k));
+          fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, (int32_t)(8u * (size_t)k));
+        }
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RDX);
+        fd_disp(fd, TPL_MOV_RDX_TO_R8_DISP32,
+                (int32_t)(8u * (size_t)in->a));
+        fd_disp(fd, TPL_MOV_R8_TO_RBP, fn_slot_off(&g, d - 2u));
+        break;
+      }
+      case LIR_ENUM_NEW: {
+        uint32_t variant = in->a;
+        uint32_t payload = in->b;
+        uint32_t total_p = enum_total_payloads(mod, in->type);
+        uint32_t prefix = enum_variant_prefix(mod, in->type, variant);
+        uint64_t bytes = 8u * (uint64_t)(1u + total_p);
+        fd_imm64(fd, TPL_MOV_IMM64_RDI, bytes);
+        fd_emit_call(fd, "__lang_rt_alloc");
+        fd_plain(fd, TPL_MOV_R8_RAX);
+        fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)variant);
+        fd_plain(fd, TPL_MOV_RAX_TO_R8_MEM);
+        for (uint32_t k = 0; k < payload; k++) {
+          emit_load_slot(&g, d - (size_t)payload + (size_t)k,
+                         TPL_MOV_RBP_TO_RAX);
+          fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32,
+                  (int32_t)(8u * (size_t)(1u + prefix + k)));
+        }
+        fd_disp(fd, TPL_MOV_R8_TO_RBP, fn_slot_off(&g, d - (size_t)payload));
+        break;
+      }
+      case LIR_ENUM_TAG:
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+        fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+        emit_store_slot_rax(&g, d - 1u);
+        break;
+      case LIR_ENUM_PAYLOAD: {
+        uint32_t prefix = enum_variant_prefix(mod, in->type, in->a);
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_disp(fd, TPL_MOV_RAX_DISP_TO_RAX,
+                (int32_t)(8u * (size_t)(1u + prefix + in->b)));
+        emit_store_slot_rax(&g, d - 1u);
+        break;
+      }
+      case LIR_STR_LEN:
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_plain(fd, TPL_MOV_RAX_DISP8_8_TO_RAX);
+        fd_plain(fd, TPL_MOV_EAX_EAX);
+        emit_store_slot_rax(&g, d - 1u);
+        break;
+      case LIR_STR_GET:
+        emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RCX);
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_plain(fd, TPL_MOV_RCX_DISP8_8_TO_RDX);
+        fd_plain(fd, TPL_CMP_RAX_RDX);
+        fd_emit_label(fd, TPL_JAE_REL32, fd->lbl_trap_r0001);
+        fd_plain(fd, TPL_MOV_RCX_PTR_TO_RCX);
+        fd_plain(fd, TPL_ADD_RAX_RCX);
+        fd_plain(fd, TPL_MOVZX_EAX_RAX_PTR);
+        emit_store_slot_rax(&g, d - 2u);
+        break;
+      case LIR_CAST: {
+        uint32_t src_type = g.an.top[pos];
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_cast_value(&g, in, src_type);
+        emit_store_slot_rax(&g, d - 1u);
+        break;
+      }
+      case LIR_NEG:
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        if (in->type == LIR_T_F64) {
+          fd_imm64(fd, TPL_MOV_IMM64_RCX, 0x8000000000000000ULL);
+          fd_plain(fd, TPL_XOR_RAX_RCX);
+        } else {
+          uint32_t ty = in->type;
+          int is64 = ty == LIR_T_I64 || ty == LIR_T_U64;
+          int is_signed = lang_ir_type_is_signed(mod, ty);
+          fd_plain(fd, is64 ? TPL_NEG_RAX : TPL_NEG_EAX);
+          if (is_signed) {
+            fd_emit_label(fd, TPL_JO_REL32, fd->lbl_trap_r0002);
+          }
+          if (!is64 && is_signed) {
+            fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+          }
+        }
+        emit_store_slot_rax(&g, d - 1u);
+        break;
+      case LIR_NOT:
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_imm32(fd, TPL_XOR_EAX_IMM32, 1u);
+        emit_store_slot_rax(&g, d - 1u);
+        break;
+      case LIR_BITNOT: {
+        uint32_t ty = in->type;
+        int is64 = ty == LIR_T_I64 || ty == LIR_T_U64;
+        int is_signed = lang_ir_type_is_signed(mod, ty);
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_plain(fd, is64 ? TPL_NOT_RAX : TPL_NOT_EAX);
+        if (!is64 && is_signed) {
+          fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+        }
+        emit_store_slot_rax(&g, d - 1u);
+        break;
+      }
+      case LIR_ADD:
+        if (in->type == LIR_T_STR) {
+          emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RDI);
+          emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RSI);
+          fd_emit_call(fd, "__lang_rt_str_concat");
+          emit_store_slot_rax(&g, d - 2u);
+        } else if (in->type == LIR_T_F64) {
+          emit_f64_binop(&g, LIR_ADD, d - 2u, d - 1u, d - 2u);
+        } else {
+          emit_int_binop(&g, in, d - 2u, d - 1u, d - 2u);
+        }
+        break;
+      case LIR_SUB:
+      case LIR_MUL:
+      case LIR_DIV:
+        if (in->type == LIR_T_F64) {
+          emit_f64_binop(&g, in->op, d - 2u, d - 1u, d - 2u);
+        } else {
+          emit_int_binop(&g, in, d - 2u, d - 1u, d - 2u);
+        }
+        break;
+      case LIR_MOD:
+      case LIR_BITAND:
+      case LIR_BITOR:
+      case LIR_BITXOR:
+      case LIR_SHL:
+      case LIR_SHR:
+        emit_int_binop(&g, in, d - 2u, d - 1u, d - 2u);
+        break;
+      case LIR_EQ:
+      case LIR_NE:
+      case LIR_LT:
+      case LIR_LE:
+      case LIR_GT:
+      case LIR_GE:
+        emit_compare(&g, in, d - 2u, d - 1u, d - 2u);
+        break;
+      case LIR_DUP:
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        emit_store_slot_rax(&g, d);
+        break;
+      case LIR_POP:
+        break;
+      case LIR_JMP:
+        if (in->a >= fn->n_labels) {
+          fd_fail(fd, "jump label out of range");
+          break;
+        }
+        fd_emit_label(fd, TPL_JMP_REL32, g.ulabels[in->a]);
+        break;
+      case LIR_JZ:
+      case LIR_JNZ:
+        if (in->a >= fn->n_labels) {
+          fd_fail(fd, "branch label out of range");
+          break;
+        }
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_plain(fd, TPL_TEST_RAX_RAX);
+        fd_emit_label(fd, in->op == LIR_JZ ? TPL_JE_REL32 : TPL_JNE_REL32,
+                      g.ulabels[in->a]);
+        break;
+      case LIR_CALL:
+        if (in->a >= mod->n_funcs) {
+          fd_fail(fd, "call target out of range");
+          break;
+        }
+        emit_user_call(&g, in, d);
+        break;
+      case LIR_CALL_BUILTIN:
+        if (in->a >= (uint32_t)LIR_B_COUNT) {
+          fd_fail(fd, "builtin id out of range");
+          break;
+        }
+        emit_builtin_call(&g, in, d);
+        break;
+      case LIR_RET:
+        if (in->type != LIR_T_VOID) {
+          emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+          if (in->type == LIR_T_F64) {
+            fd_plain(fd, TPL_MOVQ_XMM0_RAX);
+          }
+        }
+        fd_emit_label(fd, TPL_JMP_REL32, g.epi_label);
+        break;
+      default:
+        fd_fail(fd, "unsupported instruction in fast dev x64 backend");
+        break;
+    }
+  }
+  if (!fd->failed) {
+    if (fn->ret_type == LIR_T_F64) {
+      fd_plain(fd, TPL_XOR_EAX_EAX);
+      fd_plain(fd, TPL_MOVQ_XMM0_RAX);
+    } else if (fn->ret_type != LIR_T_VOID) {
+      fd_plain(fd, TPL_XOR_EAX_EAX);
+    }
+    fd_label_def(fd, g.epi_label);
+    fd_plain(fd, TPL_MOV_RSP_RBP);
+    fd_plain(fd, TPL_POP_RBP);
+    fd_plain(fd, TPL_RET);
+  }
+cleanup:
+  free(g.ulabels);
+  free(g.ulabel_def);
+  analysis_free(&g.an);
+  fd->cur_fn = saved_fn;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Runtime helpers emitted from templates                                */
+/* ---------------------------------------------------------------------- */
+
+static void emit_rt_alloc(Fd *fd) {
+  (void)fd_begin_code(fd, "__lang_rt_alloc");
+  size_t lbl_slow = fd_label_new(fd);
+  size_t lbl_mmap = fd_label_new(fd);
+  fd_plain(fd, TPL_MOV_RAX_RDI);
+  fd_imm32(fd, TPL_ADD_RAX_IMM32, 7u);
+  fd_imm32(fd, TPL_AND_RAX_IMM32, (uint32_t)(int32_t)-8);
+  fd_emit_rip(fd, TPL_LEA_RIP_RCX, fd->off_heap_cur);
+  fd_plain(fd, TPL_MOV_RCX_PTR_TO_RDX);
+  fd_plain(fd, TPL_TEST_RDX_RDX);
+  fd_emit_label(fd, TPL_JE_REL32, lbl_slow);
+  fd_plain(fd, TPL_MOV_RSI_RDX);
+  fd_plain(fd, TPL_ADD_RSI_RAX);
+  fd_emit_rip(fd, TPL_LEA_RIP_R8, fd->off_heap_end);
+  fd_plain(fd, TPL_MOV_R8_MEM_TO_R9);
+  fd_plain(fd, TPL_CMP_RSI_R9);
+  fd_emit_label(fd, TPL_JA_REL32, lbl_slow);
+  fd_plain(fd, TPL_MOV_RSI_TO_RCX_MEM);
+  fd_plain(fd, TPL_MOV_RAX_RDX);
+  fd_plain(fd, TPL_RET);
+  fd_label_def(fd, lbl_slow);
+  fd_plain(fd, TPL_MOV_RSI_RAX);
+  fd_imm32(fd, TPL_CMP_RSI_IMM32, 0x100000u);
+  fd_emit_label(fd, TPL_JAE_REL32, lbl_mmap);
+  fd_imm64(fd, TPL_MOV_IMM64_RSI, 0x100000u);
+  fd_label_def(fd, lbl_mmap);
+  fd_plain(fd, TPL_PUSH_RAX);
+  fd_plain(fd, TPL_PUSH_RSI);
+  fd_plain(fd, TPL_XOR_EDI_EDI);
+  fd_imm64(fd, TPL_MOV_IMM64_RDX, 3u);
+  fd_imm64(fd, TPL_MOV_IMM64_R10, 0x22u);
+  fd_imm64(fd, TPL_MOV_IMM64_R8, 0xffffffffffffffffULL);
+  fd_imm64(fd, TPL_MOV_IMM64_R9, 0u);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 9u);
+  fd_plain(fd, TPL_SYSCALL);
+  fd_plain(fd, TPL_POP_RCX);
+  fd_plain(fd, TPL_POP_RDX);
+  fd_plain(fd, TPL_MOV_RSI_RAX);
+  fd_plain(fd, TPL_ADD_RSI_RDX);
+  fd_emit_rip(fd, TPL_LEA_RIP_RDX, fd->off_heap_cur);
+  fd_plain(fd, TPL_MOV_RSI_TO_RDX_MEM);
+  fd_plain(fd, TPL_MOV_RSI_RAX);
+  fd_plain(fd, TPL_ADD_RSI_RCX);
+  fd_emit_rip(fd, TPL_LEA_RIP_RDX, fd->off_heap_end);
+  fd_plain(fd, TPL_MOV_RSI_TO_RDX_MEM);
+  fd_plain(fd, TPL_RET);
+}
+
+static void emit_rt_print_u64(Fd *fd) {
+  (void)fd_begin_code(fd, "__lang_rt_print_u64");
+  size_t loop = fd_label_new(fd);
+  fd_imm32(fd, TPL_SUB_RSP_IMM32, 40u);
+  fd_plain(fd, TPL_MOV_RAX_RDI);
+  fd_plain(fd, TPL_LEA_RSP40_RSI);
+  fd_imm64(fd, TPL_MOV_IMM64_RCX, 10u);
+  fd_label_def(fd, loop);
+  fd_plain(fd, TPL_XOR_EDX_EDX);
+  fd_plain(fd, TPL_DIV_RCX);
+  fd_imm32(fd, TPL_ADD_RDX_IMM32, 48u);
+  fd_imm32(fd, TPL_SUB_RSI_IMM32, 1u);
+  fd_plain(fd, TPL_MOV_DL_TO_RSI_MEM);
+  fd_plain(fd, TPL_TEST_RAX_RAX);
+  fd_emit_label(fd, TPL_JNE_REL32, loop);
+  fd_plain(fd, TPL_LEA_RSP40_RDX);
+  fd_plain(fd, TPL_SUB_RDX_RSI);
+  fd_imm64(fd, TPL_MOV_IMM64_RDI, 1u);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 1u);
+  fd_plain(fd, TPL_SYSCALL);
+  fd_imm32(fd, TPL_ADD_RSP_IMM32, 40u);
+  fd_plain(fd, TPL_RET);
+}
+
+static void emit_rt_print_i64(Fd *fd) {
+  (void)fd_begin_code(fd, "__lang_rt_print_i64");
+  size_t pos = fd_label_new(fd);
+  fd_plain(fd, TPL_TEST_RDI_RDI);
+  fd_emit_label(fd, TPL_JNS_REL32, pos);
+  fd_plain(fd, TPL_PUSH_RDI);
+  fd_emit_rip(fd, TPL_LEA_RIP_RSI, fd->off_minus);
+  fd_imm64(fd, TPL_MOV_IMM64_RDX, 1u);
+  fd_imm64(fd, TPL_MOV_IMM64_RDI, 1u);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 1u);
+  fd_plain(fd, TPL_SYSCALL);
+  fd_plain(fd, TPL_POP_RDI);
+  fd_plain(fd, TPL_NEG_RDI);
+  fd_label_def(fd, pos);
+  fd_emit_call(fd, "__lang_rt_print_u64");
+  fd_plain(fd, TPL_RET);
+}
+
+static void emit_rt_print_u32(Fd *fd) {
+  (void)fd_begin_code(fd, "__lang_rt_print_u32");
+  fd_plain(fd, TPL_MOV_EDI_EDI);
+  fd_emit_call(fd, "__lang_rt_print_u64");
+  fd_plain(fd, TPL_RET);
+}
+
+static void emit_rt_print_i32(Fd *fd) {
+  (void)fd_begin_code(fd, "__lang_rt_print_i32");
+  fd_plain(fd, TPL_MOVSXD_RDI_EDI);
+  fd_emit_call(fd, "__lang_rt_print_i64");
+  fd_plain(fd, TPL_RET);
+}
+
+static void emit_rt_print_bool(Fd *fd) {
+  (void)fd_begin_code(fd, "__lang_rt_print_bool");
+  size_t is_false = fd_label_new(fd);
+  size_t do_write = fd_label_new(fd);
+  fd_plain(fd, TPL_TEST_RDI_RDI);
+  fd_emit_label(fd, TPL_JE_REL32, is_false);
+  fd_emit_rip(fd, TPL_LEA_RIP_RSI, fd->off_true);
+  fd_imm64(fd, TPL_MOV_IMM64_RDX, (uint64_t)fd->len_true);
+  fd_emit_label(fd, TPL_JMP_REL32, do_write);
+  fd_label_def(fd, is_false);
+  fd_emit_rip(fd, TPL_LEA_RIP_RSI, fd->off_false);
+  fd_imm64(fd, TPL_MOV_IMM64_RDX, (uint64_t)fd->len_false);
+  fd_label_def(fd, do_write);
+  fd_imm64(fd, TPL_MOV_IMM64_RDI, 1u);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 1u);
+  fd_plain(fd, TPL_SYSCALL);
+  fd_plain(fd, TPL_RET);
+}
+
+static void emit_rt_str_eq(Fd *fd) {
+  (void)fd_begin_code(fd, "__lang_rt_str_eq");
+  size_t ret0 = fd_label_new(fd);
+  size_t ret1 = fd_label_new(fd);
+  size_t loop = fd_label_new(fd);
+  fd_plain(fd, TPL_MOV_RDI_DISP8_8_TO_RCX);
+  fd_plain(fd, TPL_MOV_RSI_DISP8_8_TO_RAX);
+  fd_plain(fd, TPL_CMP_RCX_RAX);
+  fd_emit_label(fd, TPL_JNE_REL32, ret0);
+  fd_plain(fd, TPL_MOV_RDI_MEM_TO_R8);
+  fd_plain(fd, TPL_MOV_RSI_MEM_TO_R9);
+  fd_plain(fd, TPL_TEST_RCX_RCX);
+  fd_emit_label(fd, TPL_JE_REL32, ret1);
+  fd_label_def(fd, loop);
+  fd_plain(fd, TPL_MOVZX_EAX_R8_PTR);
+  fd_plain(fd, TPL_MOVZX_EDX_R9_PTR);
+  fd_plain(fd, TPL_CMP_EAX_EDX);
+  fd_emit_label(fd, TPL_JNE_REL32, ret0);
+  fd_imm32(fd, TPL_ADD_R8_IMM32, 1u);
+  fd_imm32(fd, TPL_ADD_R9_IMM32, 1u);
+  fd_imm32(fd, TPL_SUB_RCX_IMM32, 1u);
+  fd_emit_label(fd, TPL_JNE_REL32, loop);
+  fd_label_def(fd, ret1);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 1u);
+  fd_plain(fd, TPL_RET);
+  fd_label_def(fd, ret0);
+  fd_plain(fd, TPL_XOR_EAX_EAX);
+  fd_plain(fd, TPL_RET);
+}
+
+static void emit_rt_str_cmp(Fd *fd) {
+  (void)fd_begin_code(fd, "__lang_rt_str_cmp");
+  size_t min_ok = fd_label_new(fd);
+  size_t loop = fd_label_new(fd);
+  size_t tail = fd_label_new(fd);
+  size_t less = fd_label_new(fd);
+  size_t greater = fd_label_new(fd);
+  size_t done = fd_label_new(fd);
+  fd_plain(fd, TPL_MOV_RDI_DISP8_8_TO_R10);
+  fd_plain(fd, TPL_MOV_RSI_DISP8_8_TO_R11);
+  fd_plain(fd, TPL_MOV_RCX_R10);
+  fd_plain(fd, TPL_CMP_RCX_R11);
+  fd_emit_label(fd, TPL_JBE_REL32, min_ok);
+  fd_plain(fd, TPL_MOV_RCX_R11);
+  fd_label_def(fd, min_ok);
+  fd_plain(fd, TPL_MOV_RDI_MEM_TO_R8);
+  fd_plain(fd, TPL_MOV_RSI_MEM_TO_R9);
+  fd_plain(fd, TPL_TEST_RCX_RCX);
+  fd_emit_label(fd, TPL_JE_REL32, tail);
+  fd_label_def(fd, loop);
+  fd_plain(fd, TPL_MOVZX_EAX_R8_PTR);
+  fd_plain(fd, TPL_MOVZX_EDX_R9_PTR);
+  fd_plain(fd, TPL_CMP_EAX_EDX);
+  fd_emit_label(fd, TPL_JB_REL32, less);
+  fd_emit_label(fd, TPL_JA_REL32, greater);
+  fd_imm32(fd, TPL_ADD_R8_IMM32, 1u);
+  fd_imm32(fd, TPL_ADD_R9_IMM32, 1u);
+  fd_imm32(fd, TPL_SUB_RCX_IMM32, 1u);
+  fd_emit_label(fd, TPL_JNE_REL32, loop);
+  fd_label_def(fd, tail);
+  fd_plain(fd, TPL_CMP_R10_R11);
+  fd_emit_label(fd, TPL_JB_REL32, less);
+  fd_emit_label(fd, TPL_JA_REL32, greater);
+  fd_plain(fd, TPL_XOR_EAX_EAX);
+  fd_emit_label(fd, TPL_JMP_REL32, done);
+  fd_label_def(fd, less);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 0xffffffffffffffffULL);
+  fd_emit_label(fd, TPL_JMP_REL32, done);
+  fd_label_def(fd, greater);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 1u);
+  fd_label_def(fd, done);
+  fd_plain(fd, TPL_RET);
+}
+
+static void emit_rt_str_concat(Fd *fd) {
+  (void)fd_begin_code(fd, "__lang_rt_str_concat");
+  fd_plain(fd, TPL_PUSH_RBP);
+  fd_plain(fd, TPL_MOV_RBP_RSP);
+  fd_imm32(fd, TPL_SUB_RSP_IMM32, 32u);
+  fd_disp(fd, TPL_MOV_RDI_TO_RBP, -8);
+  fd_disp(fd, TPL_MOV_RSI_TO_RBP, -16);
+  fd_plain(fd, TPL_MOV_RDI_DISP8_8_TO_RAX);
+  fd_plain(fd, TPL_MOV_RSI_DISP8_8_TO_RCX);
+  fd_plain(fd, TPL_MOV_RDX_RAX);
+  fd_plain(fd, TPL_ADD_RDX_RCX);
+  fd_disp(fd, TPL_MOV_RDX_TO_RBP, -24);
+  fd_disp(fd, TPL_MOV_RBP_TO_RDI, -24);
+  fd_imm32(fd, TPL_ADD_RDI_IMM32, 7u);
+  fd_imm32(fd, TPL_AND_RDI_IMM32, (uint32_t)(int32_t)-8);
+  fd_imm32(fd, TPL_ADD_RDI_IMM32, 16u);
+  fd_emit_call(fd, "__lang_rt_alloc");
+  fd_disp(fd, TPL_MOV_RAX_TO_RBP, -32);
+  fd_plain(fd, TPL_MOV_RCX_RAX);
+  fd_imm32(fd, TPL_ADD_RCX_IMM32, 16u);
+  fd_plain(fd, TPL_MOV_RCX_TO_RAX_MEM);
+  fd_disp(fd, TPL_MOV_RBP_TO_RDX, -24);
+  fd_plain(fd, TPL_MOV_RDX_TO_RAX_DISP8);
+  fd_disp(fd, TPL_MOV_RBP_TO_RDI, -32);
+  fd_imm32(fd, TPL_ADD_RDI_IMM32, 16u);
+  fd_disp(fd, TPL_MOV_RBP_TO_R8, -8);
+  fd_plain(fd, TPL_MOV_R8_MEM_TO_RSI);
+  fd_plain(fd, TPL_MOV_R8_DISP8_8_TO_RCX);
+  fd_plain(fd, TPL_REP_MOVSB);
+  fd_disp(fd, TPL_MOV_RBP_TO_R8, -16);
+  fd_plain(fd, TPL_MOV_R8_MEM_TO_RSI);
+  fd_plain(fd, TPL_MOV_R8_DISP8_8_TO_RCX);
+  fd_plain(fd, TPL_REP_MOVSB);
+  fd_disp(fd, TPL_MOV_RBP_TO_RAX, -32);
+  fd_plain(fd, TPL_MOV_RSP_RBP);
+  fd_plain(fd, TPL_POP_RBP);
+  fd_plain(fd, TPL_RET);
+}
+
+static void emit_runtime_helpers(Fd *fd) {
+  emit_rt_alloc(fd);
+  emit_rt_print_u64(fd);
+  emit_rt_print_i64(fd);
+  emit_rt_print_u32(fd);
+  emit_rt_print_i32(fd);
+  emit_rt_print_bool(fd);
+  emit_rt_str_eq(fd);
+  emit_rt_str_cmp(fd);
+  emit_rt_str_concat(fd);
+}
+
+static void emit_trap_block(Fd *fd, size_t label, size_t msg_off, size_t len,
+                            int exit_code) {
+  fd_label_def(fd, label);
+  fd_emit_rip(fd, TPL_LEA_RIP_RSI, msg_off);
+  fd_imm64(fd, TPL_MOV_IMM64_RDX, (uint64_t)len);
+  fd_imm64(fd, TPL_MOV_IMM64_RDI, 2u);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 1u);
+  fd_plain(fd, TPL_SYSCALL);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 60u);
+  fd_imm64(fd, TPL_MOV_IMM64_RDI, (uint64_t)(uint32_t)exit_code);
+  fd_plain(fd, TPL_SYSCALL);
+  fd->stats.trap_sites++;
+}
+
+static void emit_traps(Fd *fd) {
+  emit_trap_block(fd, fd->lbl_trap_r0001, fd->off_msg_r0001, fd->len_r0001,
+                  101);
+  emit_trap_block(fd, fd->lbl_trap_r0002, fd->off_msg_r0002, fd->len_r0002,
+                  101);
+  emit_trap_block(fd, fd->lbl_trap_r0003, fd->off_msg_r0003, fd->len_r0003,
+                  101);
+  emit_trap_block(fd, fd->lbl_trap_assert, fd->off_msg_assert,
+                  fd->len_assert, 1);
+}
+
+static void emit_start(Fd *fd, const LangIrModule *mod, size_t main_idx) {
+  (void)fd_begin_code(fd, "_start");
+  fd_plain(fd, TPL_XOR_EBP_EBP);
+  fd_imm32(fd, TPL_AND_RSP_IMM32, (uint32_t)(int32_t)-16);
+  if (mod->has_init) {
+    if (mod->init_func >= mod->n_funcs) {
+      fd_fail(fd, "init function index out of range");
+      return;
+    }
+    char init_name[160];
+    fn_symbol_name(mod, mod->init_func, init_name, sizeof(init_name));
+    fd_emit_call(fd, init_name);
+  }
+  char main_name[160];
+  fn_symbol_name(mod, main_idx, main_name, sizeof(main_name));
+  fd_emit_call(fd, main_name);
+  if (mod->funcs[main_idx].ret_type == LIR_T_VOID) {
+    fd_plain(fd, TPL_XOR_EDI_EDI);
+  } else {
+    fd_plain(fd, TPL_MOV_EDI_EAX);
+  }
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 60u);
+  fd_plain(fd, TPL_SYSCALL);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Build and ELF64 writer                                                 */
+/* ---------------------------------------------------------------------- */
+
+static int fd_find_main(const LangIrModule *mod) {
+  for (size_t i = 0; i < mod->n_funcs; i++) {
+    if (!mod->funcs[i].is_extern && mod->funcs[i].name != NULL &&
+        strcmp(mod->funcs[i].name, "main") == 0) {
+      return (int)i;
+    }
+  }
+  return -1;
+}
+
+static void fd_free(Fd *fd) {
+  buf_free(&fd->code);
+  buf_free(&fd->data);
+  free(fd->fixups);
+  free(fd->drelocs);
+  free(fd->label_off);
+  for (size_t i = 0; i < fd->n_csyms; i++) {
+    free(fd->csyms[i].name);
+  }
+  free(fd->csyms);
+  free(fd->str_data);
+  free(fd->str_desc);
+  free(fd->global_off);
+  memset(fd, 0, sizeof(*fd));
+}
+
+static int fd_build(const LangIrModule *mod, LangIrIssueList *issues,
+                    Fd *fd) {
+  memset(fd, 0, sizeof(*fd));
+  fd->issues = issues;
+  int main_idx = fd_find_main(mod);
+  if (main_idx < 0) {
+    fd_fail(fd, "missing main function");
+    return 1;
+  }
+  if (fd_init_data(fd, mod) != 0) {
+    return 1;
+  }
+  fd->lbl_trap_r0001 = fd_label_new(fd);
+  fd->lbl_trap_r0002 = fd_label_new(fd);
+  fd->lbl_trap_r0003 = fd_label_new(fd);
+  fd->lbl_trap_assert = fd_label_new(fd);
+  for (size_t i = 0; i < mod->n_funcs; i++) {
+    if (mod->funcs[i].is_extern) {
+      continue;
+    }
+    emit_function(fd, mod, i);
+    if (!fd->failed) {
+      fd->stats.functions++;
+    }
+    if (fd->failed) {
+      return 1;
+    }
+  }
+  emit_runtime_helpers(fd);
+  if (fd->failed) {
+    return 1;
+  }
+  emit_traps(fd);
+  emit_start(fd, mod, (size_t)main_idx);
+  if (fd->failed) {
+    return 1;
+  }
+  return 0;
+}
+
+static int fd_resolve(Fd *fd, size_t code_off, size_t data_off) {
+  for (size_t i = 0; i < fd->n_fixups; i++) {
+    const FdFixup *f = &fd->fixups[i];
+    int64_t target = 0;
+    if (f->kind == FIX_LABEL) {
+      if (f->id >= fd->n_labels || fd->label_off[f->id] == SIZE_MAX) {
+        fd_fail(fd, "unresolved internal label");
+        return 1;
+      }
+      target = (int64_t)fd->label_off[f->id];
+    } else if (f->kind == FIX_CSYM) {
+      if (f->id >= fd->n_csyms || !fd->csyms[f->id].defined) {
+        fd_fail(fd, "unresolved external function in executable");
+        return 1;
+      }
+      target = (int64_t)fd->csyms[f->id].off;
+    } else {
+      if (f->id > fd->data.len) {
+        fd_fail(fd, "invalid data fixup");
+        return 1;
+      }
+      target = (int64_t)data_off + (int64_t)f->id;
+    }
+    int64_t base = f->kind == FIX_DATA_RIP ? (int64_t)code_off : 0;
+    int64_t disp = target + f->addend - (base + (int64_t)f->off + 4);
+    if (disp < INT32_MIN || disp > INT32_MAX) {
+      fd_fail(fd, "relative displacement out of range");
+      return 1;
+    }
+    buf_patch32(&fd->code, f->off, (uint32_t)(int32_t)disp);
+  }
+  for (size_t i = 0; i < fd->n_drelocs; i++) {
+    const FdDataReloc *dr = &fd->drelocs[i];
+    if (dr->at > fd->data.len || fd->data.len - dr->at < 8u ||
+        dr->target > fd->data.len) {
+      fd_fail(fd, "data relocation out of range");
+      return 1;
+    }
+    uint64_t addr = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)data_off +
+                    (uint64_t)dr->target;
+    buf_patch64(&fd->data, dr->at, addr);
+  }
+  return 0;
+}
+
+static int fd_write_elf(Fd *fd, FastDevResult *res) {
+  size_t code_off = 64u + 2u * 56u;
+  size_t code_len = fd->code.len;
+  size_t data_off = align_up(code_off + code_len, 0x1000u);
+  size_t total_data = align_up(fd->data.len, 8u);
+  if (fd_resolve(fd, code_off, data_off) != 0) {
+    return 1;
+  }
+  size_t start_id = fd_codesym_get(fd, "_start");
+  if (fd->failed || !fd->csyms[start_id].defined) {
+    fd_fail(fd, "missing _start entry symbol");
+    return 1;
+  }
+  uint64_t entry_vaddr = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)code_off +
+                         (uint64_t)fd->csyms[start_id].off;
+  uint64_t data_vaddr = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)data_off;
+  Buf out;
+  memset(&out, 0, sizeof(out));
+  int rc = 0;
+  if (buf_zeros(&out, code_off) != 0 ||
+      buf_append(&out, fd->code.data, code_len) != 0 ||
+      (out.len < data_off && buf_zeros(&out, data_off - out.len) != 0) ||
+      buf_append(&out, fd->data.data, fd->data.len) != 0 ||
+      (out.len < data_off + total_data &&
+       buf_zeros(&out, data_off + total_data - out.len) != 0)) {
+    rc = 1;
+  }
+  if (rc != 0) {
+    buf_free(&out);
+    fd_fail(fd, "out of memory");
+    return 1;
+  }
+  static const uint8_t ehdr[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0,
+                                  0,    0,   0,   0,   0, 0, 0, 0};
+  memcpy(out.data, ehdr, sizeof(ehdr));
+  buf_patch16(&out, 16u, 2u);  /* ET_EXEC */
+  buf_patch16(&out, 18u, 62u); /* EM_X86_64 */
+  buf_patch32(&out, 20u, 1u);
+  buf_patch64(&out, 24u, entry_vaddr);
+  buf_patch64(&out, 32u, 64u); /* e_phoff */
+  buf_patch64(&out, 40u, 0u);  /* e_shoff */
+  buf_patch32(&out, 48u, 0u);
+  buf_patch16(&out, 52u, 64u);
+  buf_patch16(&out, 54u, 56u);
+  buf_patch16(&out, 56u, 2u);
+  buf_patch16(&out, 58u, 0u);
+  buf_patch16(&out, 60u, 0u);
+  buf_patch16(&out, 62u, 0u);
+  size_t ph0 = 64u;
+  buf_patch32(&out, ph0 + 0u, 1u); /* PT_LOAD */
+  buf_patch32(&out, ph0 + 4u, 5u); /* PF_R | PF_X */
+  buf_patch64(&out, ph0 + 8u, 0u);
+  buf_patch64(&out, ph0 + 16u, (uint64_t)FAST_DEV_BASE_VADDR);
+  buf_patch64(&out, ph0 + 24u, (uint64_t)FAST_DEV_BASE_VADDR);
+  buf_patch64(&out, ph0 + 32u, (uint64_t)(code_off + code_len));
+  buf_patch64(&out, ph0 + 40u, (uint64_t)(code_off + code_len));
+  buf_patch64(&out, ph0 + 48u, 0x1000u);
+  size_t ph1 = 64u + 56u;
+  buf_patch32(&out, ph1 + 0u, 1u);
+  buf_patch32(&out, ph1 + 4u, 6u); /* PF_R | PF_W */
+  buf_patch64(&out, ph1 + 8u, (uint64_t)data_off);
+  buf_patch64(&out, ph1 + 16u, data_vaddr);
+  buf_patch64(&out, ph1 + 24u, data_vaddr);
+  buf_patch64(&out, ph1 + 32u, (uint64_t)total_data);
+  buf_patch64(&out, ph1 + 40u, (uint64_t)total_data);
+  buf_patch64(&out, ph1 + 48u, 0x1000u);
+  fd->stats.code_bytes = code_len;
+  fd->stats.data_bytes = fd->data.len;
+  fd->stats.image_bytes = out.len;
+  res->image = out.data;
+  res->len = out.len;
+  res->entry_vaddr = (size_t)entry_vaddr;
+  res->code_offset = code_off;
+  res->data_offset = data_off;
+  res->stats = fd->stats;
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Public API                                                             */
+/* ---------------------------------------------------------------------- */
+
+int fast_dev_emit_result(const LangIrModule *mod, FastDevResult *out,
+                         LangIrIssueList *issues) {
+  if (out == NULL) {
+    return 1;
+  }
+  memset(out, 0, sizeof(*out));
+  if (mod == NULL) {
+    if (issues != NULL) {
+      (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                              "fast dev x64 backend: null module");
+    }
+    return 1;
+  }
+  Fd fd;
+  if (fd_build(mod, issues, &fd) != 0) {
+    fd_free(&fd);
+    return 1;
+  }
+  int rc = fd_write_elf(&fd, out);
+  fd_free(&fd);
+  if (rc != 0) {
+    memset(out, 0, sizeof(*out));
+    return 1;
+  }
+  return 0;
+}
+
+int fast_dev_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
+                             size_t *out_len, LangIrIssueList *issues) {
+  if (out_buf == NULL || out_len == NULL) {
+    return 1;
+  }
+  *out_buf = NULL;
+  *out_len = 0;
+  FastDevResult res;
+  if (fast_dev_emit_result(mod, &res, issues) != 0) {
+    return 1;
+  }
+  *out_buf = res.image;
+  *out_len = res.len;
+  return 0;
+}
+
+void fast_dev_free(uint8_t *buf) { free(buf); }
+
+size_t fast_dev_template_count(void) { return FAST_DEV_TPL_COUNT; }
+
+const char *fast_dev_template_name(size_t index) {
+  if (index >= FAST_DEV_TPL_COUNT) {
+    return NULL;
+  }
+  return k_templates[index].name;
+}
+
+int fast_dev_template_info(size_t index, const char **name,
+                           const uint8_t **bytes, size_t *len) {
+  if (index >= FAST_DEV_TPL_COUNT) {
+    return 1;
+  }
+  if (name != NULL) {
+    *name = k_templates[index].name;
+  }
+  if (bytes != NULL) {
+    *bytes = k_templates[index].bytes;
+  }
+  if (len != NULL) {
+    *len = k_templates[index].len;
+  }
+  return 0;
+}
