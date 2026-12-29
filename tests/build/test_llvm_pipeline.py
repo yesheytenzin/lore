@@ -5,7 +5,10 @@ The suite builds a small C harness with the repository's strict
 warnings-as-errors flags, then exercises:
 
   * source, module and IR path inputs;
-  * deterministic native builds (byte-identical across time/temp paths);
+  * deterministic native builds (byte-identical across time/temp paths),
+    linking emitted IR with the shared runtime `src/runtime/librt_x64.S`;
+  * runtime source lookup (explicit option, `LANG_LLVM_RUNTIME`, repo/executable
+    discovery) and clear errors when the runtime source is missing;
   * LTO;
   * PGO generate (instrument, train, llvm-profdata merge) and PGO use;
   * AutoFDO sample profiles (-fprofile-sample-use);
@@ -34,6 +37,7 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+RUNTIME_S = REPO / "src/runtime/librt_x64.S"
 
 STRICT_CFLAGS = [
     "-std=c11",
@@ -145,11 +149,11 @@ def expect(cond: bool, message: str) -> None:
         fail(message)
 
 
-def run(cmd: list[str], timeout: int = 120, env: dict[str, str] | None = None
-        ) -> subprocess.CompletedProcess[str]:
+def run(cmd: list[str], timeout: int = 120, env: dict[str, str] | None = None,
+        cwd: Path = REPO) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
-        cwd=str(REPO),
+        cwd=str(cwd),
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -255,10 +259,19 @@ def test_real_build(harness_exe: Path, tmp: Path, clang: str | None) -> None:
         "autofdo": "skipped",
         "bolt": "skipped",
         "clang_available": True,
-        "clang_invocations": 1,
+        "clang_invocations": 2,  # shared runtime assembly + IR link
         "retained_work_dir": "",
     }, "basic build")
     run_program(out1)
+    # The shared runtime helpers must actually be linked into the executable.
+    nm = shutil.which("nm") or shutil.which("llvm-nm")
+    if nm is not None:
+        nm_res = run([nm, "-g", "--defined-only", str(out1)])
+        expect(nm_res.returncode == 0, f"nm failed: {nm_res.stderr}")
+        for sym in ("lang_rt_print_i32", "lang_rt_print_nl",
+                    "lang_rt_add_i32"):
+            expect(sym in nm_res.stdout,
+                   f"linked executable missing runtime symbol {sym}")
 
     # Reproducible across wall-clock time and distinct temp work directories.
     time.sleep(1.05)
@@ -360,7 +373,8 @@ def test_pgo(harness_exe: Path, tmp: Path, clang: str | None,
          f"--pgo-profile={test_prof}", "--json"],
     )
     check_report(rep, {"pgo": "fallback"}, "PGO use invalid profile fallback")
-    expect(int(rep["clang_invocations"]) >= 1, "expected a clang fallback retry")
+    expect(int(rep["clang_invocations"]) >= 3,
+           "expected runtime assembly plus a clang fallback retry")
     run_program(out_bad_use)
 
     if llvm_profdata is None:
@@ -591,6 +605,15 @@ def read_invocations(log_path: Path) -> list[list[str]]:
     return invocations
 
 
+def ir_invocations(invocations: list[list[str]]) -> list[list[str]]:
+    return [args for args in invocations if "-x" in args and "ir" in args]
+
+
+def runtime_asm_invocations(invocations: list[list[str]]) -> list[list[str]]:
+    return [args for args in invocations
+            if "-x" in args and "assembler-with-cpp" in args]
+
+
 def test_fake_clang(harness_exe: Path, tmp: Path) -> None:
     src = tmp / "fake.lore"
     src.write_text(PROGRAM)
@@ -617,20 +640,31 @@ def test_fake_clang(harness_exe: Path, tmp: Path) -> None:
         "pgo": "used",
         "autofdo": "used",
         "clang_available": True,
-        "clang_invocations": 1,
+        "clang_invocations": 2,
     }, "fake clang all flags")
     res = run([str(out)])
     expect(res.returncode == 0 and res.stdout == "fake clang output\n",
            f"fake clang output failed: rc={res.returncode} out={res.stdout!r}")
 
     invocations = read_invocations(log_path)
-    expect(len(invocations) == 1, f"expected 1 clang invocation, got {invocations}")
-    args = invocations[0]
+    expect(len(invocations) == 2,
+           f"expected runtime assembly + 1 link invocation, got {invocations}")
+    asm_calls = runtime_asm_invocations(invocations)
+    expect(len(asm_calls) == 1,
+           f"expected one runtime assembly invocation, got {invocations}")
+    expect(any(a.endswith("src/runtime/librt_x64.S") for a in asm_calls[0]),
+           f"runtime assembly did not use librt_x64.S: {asm_calls[0]}")
+    ir_calls = ir_invocations(invocations)
+    expect(len(ir_calls) == 1,
+           f"expected one IR clang invocation, got {invocations}")
+    args = ir_calls[0]
     for needle in ("-x", "ir", "-O3", "-Wno-override-module",
                    "-frandom-seed=test-seed", "-fno-ident", "-flto",
                    f"-fprofile-instr-use={profile}",
-                   f"-fprofile-sample-use={sample}", "-o"):
+                   f"-fprofile-sample-use={sample}", "-o", "-x", "none"):
         expect(needle in args, f"clang args missing {needle!r}: {args}")
+    expect(any(a.endswith("librt.o") for a in args),
+           f"link invocation did not include the runtime object: {args}")
     log_lines = log_path.read_text().splitlines()
     for line in ("LC_ALL=C", "LANG=C", "TZ=UTC", "SOURCE_DATE_EPOCH=0"):
         expect(line in log_lines,
@@ -651,9 +685,11 @@ def test_fake_clang(harness_exe: Path, tmp: Path) -> None:
         "pgo_instrumented": True,
         "pgo_trained": False,
         "pgo_profile_written": False,
-        "clang_invocations": 1,
+        "clang_invocations": 2,
     }, "fake clang PGO generate")
-    args = read_invocations(log_path)[0]
+    ir_calls = ir_invocations(read_invocations(log_path))
+    expect(len(ir_calls) == 1, "expected one IR link invocation in PGO mode")
+    args = ir_calls[0]
     for needle in ("-fprofile-instr-generate",
                    "-frandom-seed=lang-llvm-pipeline"):
         expect(needle in args, f"clang args missing {needle!r}: {args}")
@@ -671,12 +707,16 @@ def test_fake_clang(harness_exe: Path, tmp: Path) -> None:
          f"--clang={fake_clang}", "--json"],
         env=env_lto,
     )
-    check_report(rep, {"lto": "fallback", "clang_invocations": 2},
+    check_report(rep, {"lto": "fallback", "clang_invocations": 3},
                  "fake clang LTO fallback")
     invocations = read_invocations(log_path)
-    expect(len(invocations) == 2, f"expected 2 LTO attempts, got {invocations}")
-    expect("-flto" in invocations[0], "first attempt did not request LTO")
-    expect("-flto" not in invocations[1], "fallback attempt kept -flto")
+    expect(len(invocations) == 3,
+           f"expected runtime assembly + 2 LTO attempts, got {invocations}")
+    link_calls = ir_invocations(invocations)
+    expect(len(link_calls) == 2,
+           f"expected 2 LTO link attempts, got {invocations}")
+    expect("-flto" in link_calls[0], "first attempt did not request LTO")
+    expect("-flto" not in link_calls[1], "fallback attempt kept -flto")
     res = run([str(lto_fb_out)])
     expect(res.returncode == 0 and res.stdout == "fake clang output\n",
            "LTO fallback output failed")
@@ -692,12 +732,15 @@ def test_fake_clang(harness_exe: Path, tmp: Path) -> None:
          f"--pgo-profile={profile}", f"--clang={fake_clang}", "--json"],
         env=env_pgo,
     )
-    check_report(rep, {"pgo": "fallback", "clang_invocations": 2},
+    check_report(rep, {"pgo": "fallback", "clang_invocations": 3},
                  "fake clang PGO fallback")
     invocations = read_invocations(log_path)
-    expect(any("-fprofile-instr-use" in a for a in invocations[0]),
+    link_calls = ir_invocations(invocations)
+    expect(len(link_calls) == 2,
+           f"expected 2 PGO link attempts, got {invocations}")
+    expect(any("-fprofile-instr-use" in a for a in link_calls[0]),
            "first attempt did not use PGO profile")
-    expect(not any("-fprofile-instr-use" in a for a in invocations[1]),
+    expect(not any("-fprofile-instr-use" in a for a in link_calls[1]),
            "fallback attempt kept -fprofile-instr-use")
     run([str(pgo_fb_out)])
 
@@ -712,8 +755,11 @@ def test_fake_clang(harness_exe: Path, tmp: Path) -> None:
          f"--autofdo={sample}", f"--clang={fake_clang}", "--json"],
         env=env_afdo,
     )
-    check_report(rep, {"autofdo": "fallback", "clang_invocations": 2},
+    check_report(rep, {"autofdo": "fallback", "clang_invocations": 3},
                  "fake clang AutoFDO fallback")
+    link_calls = ir_invocations(read_invocations(log_path))
+    expect(len(link_calls) == 2,
+           f"expected 2 AutoFDO link attempts, got {link_calls}")
     run([str(afdo_fb_out)])
 
     # Missing clang is a clean build failure, with a report.
@@ -727,6 +773,100 @@ def test_fake_clang(harness_exe: Path, tmp: Path) -> None:
     check_report(rep, {"clang_available": False}, "missing clang")
     expect(not missing_clang_out.exists(),
            "output created despite missing clang")
+
+
+def test_runtime_lookup(harness_exe: Path, tmp: Path,
+                        clang: str | None) -> None:
+    src = tmp / "runtime_lookup.lore"
+    src.write_text(PROGRAM)
+    fake_clang = write_script(tmp / "fake-clang-rt", FAKE_CLANG)
+
+    # Environment override is honoured and passed to the runtime assembly step.
+    log_path = tmp / "rt_env.log"
+    env = os.environ.copy()
+    env["FAKE_CLANG_LOG"] = str(log_path)
+    env["LANG_LLVM_RUNTIME"] = str(RUNTIME_S)
+    env_out = tmp / "rt_env_out"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(env_out), "--opt=2", f"--clang={fake_clang}",
+         "--json"],
+        env=env,
+    )
+    check_report(rep, {"clang_invocations": 2}, "runtime env override")
+    asm_calls = runtime_asm_invocations(read_invocations(log_path))
+    expect(len(asm_calls) == 1, "expected one runtime assembly invocation")
+    expect(str(RUNTIME_S) in asm_calls[0],
+           f"env runtime override not used: {asm_calls[0]}")
+    log_path.unlink()
+
+    # Explicit options->runtime_path wins over LANG_LLVM_RUNTIME.
+    alt_runtime = tmp / "alt_runtime.S"
+    shutil.copyfile(RUNTIME_S, alt_runtime)
+    opt_out = tmp / "rt_opt_out"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(opt_out), "--opt=2", f"--clang={fake_clang}",
+         f"--runtime={alt_runtime}", "--json"],
+        env=env,
+    )
+    check_report(rep, {"clang_invocations": 2}, "runtime option override")
+    asm_calls = runtime_asm_invocations(read_invocations(log_path))
+    expect(len(asm_calls) == 1, "expected one runtime assembly invocation")
+    expect(str(alt_runtime) in asm_calls[0],
+           f"explicit runtime option not used: {asm_calls[0]}")
+    expect(str(RUNTIME_S) not in asm_calls[0],
+           "options->runtime_path did not override LANG_LLVM_RUNTIME")
+    log_path.unlink()
+
+    # Missing runtime source reports a clear error and never runs clang.
+    env_missing = os.environ.copy()
+    env_missing["FAKE_CLANG_LOG"] = str(log_path)
+    env_missing["LANG_LLVM_RUNTIME"] = str(tmp / "missing_librt.S")
+    missing_out = tmp / "rt_missing_out"
+    res, rep = harness(
+        harness_exe,
+        ["build", str(src), str(missing_out), "--opt=2",
+         f"--clang={fake_clang}", "--json"],
+        expect_rc=1,
+        env=env_missing,
+    )
+    expect("LANG_LLVM_RUNTIME" in res.stderr and "missing_librt.S" in res.stderr,
+           f"missing runtime error unclear: {res.stderr!r}")
+    expect(not missing_out.exists(), "output created despite missing runtime")
+    check_report(rep, {"clang_available": True, "clang_invocations": 0},
+                 "missing runtime report")
+    expect(not log_path.exists(), "clang ran despite missing runtime source")
+
+    # Missing explicit --runtime=PATH also fails clearly.
+    opt_missing_out = tmp / "rt_opt_missing_out"
+    res, _ = harness(
+        harness_exe,
+        ["build", str(src), str(opt_missing_out), "--opt=2",
+         f"--clang={fake_clang}", "--runtime=/nonexistent/librt_x64.S",
+         "--json"],
+        expect_rc=1,
+        env={k: v for k, v in env.items() if k != "LANG_LLVM_RUNTIME"},
+    )
+    expect("/nonexistent/librt_x64.S" in res.stderr,
+           f"missing --runtime error unclear: {res.stderr!r}")
+    expect(not opt_missing_out.exists(),
+           "output created despite missing --runtime")
+
+    if clang is not None:
+        # Repository/runtime discovery must work from any working directory
+        # (no LANG_LLVM_RUNTIME set).
+        cwd_env = {k: v for k, v in os.environ.items()
+                   if k != "LANG_LLVM_RUNTIME"}
+        cwd_out = tmp / "rt_cwd_out"
+        res = run([str(harness_exe), "build", str(src), str(cwd_out),
+                   "--opt=2", "--json"], env=cwd_env, cwd=tmp)
+        expect(res.returncode == 0,
+               f"repo runtime discovery from another cwd failed: "
+               f"{res.stderr}")
+        run_program(cwd_out)
+    else:
+        print("skip: real clang runtime discovery test (clang not found)")
 
 
 def test_cleanup_and_keep_temps(harness_exe: Path, tmp: Path) -> None:
@@ -765,6 +905,8 @@ def test_cleanup_and_keep_temps(harness_exe: Path, tmp: Path) -> None:
     expect(kept_dir.is_dir(), f"retained work dir missing: {kept_dir}")
     expect((kept_dir / "input.ll").exists(),
            "retained work dir lacks emitted IR")
+    expect((kept_dir / "librt.o").exists(),
+           "retained work dir lacks assembled shared runtime object")
     shutil.rmtree(kept_dir, ignore_errors=True)
 
 
@@ -844,6 +986,8 @@ def main() -> int:
         test_bolt(harness_exe, tmp, clang)
         checks += 1
         test_fake_clang(harness_exe, tmp)
+        checks += 1
+        test_runtime_lookup(harness_exe, tmp, clang)
         checks += 1
         test_cleanup_and_keep_temps(harness_exe, tmp)
         checks += 1

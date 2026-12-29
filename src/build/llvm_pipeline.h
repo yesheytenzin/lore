@@ -9,9 +9,11 @@
 /* LLVM release pipeline                                                   */
 /* ---------------------------------------------------------------------- */
 /*
- * This pipeline sits on top of `lang_emit_llvm` and `clang`. It builds a
- * deterministic native executable from either a verified `LangIrModule`, a
- * Lang source file, or a textual LLVM IR (`.ll`) file, and optionally applies:
+ * This pipeline sits on top of `lang_emit_llvm`, `clang`, and the shared
+ * Lang runtime ABI v2 (`src/runtime/librt_x64.S`). It builds a deterministic
+ * native executable from either a verified `LangIrModule`, a Lang source
+ * file, or a textual LLVM IR (`.ll`) file by assembling the shared runtime
+ * and linking it with the generated IR, and optionally applies:
  *
  *   - LTO                  (`-flto`);
  *   - PGO generation       (`-fprofile-instr-generate`, training run, and
@@ -100,6 +102,12 @@ typedef struct LangLlvmPipelineOptions {
   const char *llvm_profdata_path;
   const char *llvm_bolt_path;
 
+  /* Shared Lang runtime assembly source (ABI v2, `src/runtime/librt_x64.S`).
+   * NULL/empty falls back to the LANG_LLVM_RUNTIME environment variable, then
+   * repository-root discovery relative to the compiler source, current
+   * working directory, and executable path. */
+  const char *runtime_path;
+
   /* `-frandom-seed=<seed>`. NULL/empty uses LANG_LLVM_PIPELINE_DEFAULT_SEED. */
   const char *random_seed;
 
@@ -125,7 +133,8 @@ typedef struct LangLlvmPipelineReport {
   int clang_available;
   int llvm_profdata_available;
   int llvm_bolt_available;
-  /* Number of clang invocations (including fallback retries). */
+  /* Number of clang invocations (runtime assembly plus IR compile/link,
+   * including fallback retries). */
   int clang_invocations;
   /* Path of the retained temporary work directory when keep_temps is set. */
   char retained_work_dir[LANG_LLVM_PIPELINE_WORK_DIR_MAX];

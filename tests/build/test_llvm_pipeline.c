@@ -29,7 +29,7 @@ static void usage(void) {
           "  --opt=N --input=auto|source|ir --lto --pgo=none|generate|use\n"
           "  --pgo-profile=P --pgo-raw=P --pgo-train --train-arg=A\n"
           "  --autofdo=P --bolt --bolt-profile=P --clang=P --profdata=P\n"
-          "  --bolt-tool=P --seed=S --keep-temps --verbose --json\n");
+          "  --bolt-tool=P --runtime=P --seed=S --keep-temps --verbose --json\n");
 }
 
 static const char *match_prefix(const char *arg, const char *prefix) {
@@ -124,6 +124,8 @@ static int parse_harness_options(int argc, char **argv, int start,
       h->opts.llvm_profdata_path = val;
     } else if ((val = match_prefix(arg, "--bolt-tool=")) != NULL) {
       h->opts.llvm_bolt_path = val;
+    } else if ((val = match_prefix(arg, "--runtime=")) != NULL) {
+      h->opts.runtime_path = val;
     } else if ((val = match_prefix(arg, "--seed=")) != NULL) {
       h->opts.random_seed = val;
     } else {

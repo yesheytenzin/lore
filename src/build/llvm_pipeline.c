@@ -26,6 +26,8 @@
 
 #define LANG_LLVM_TOOL_PATH_MAX 4096
 #define LANG_LLVM_ARG_MAX 128
+#define LANG_LLVM_RUNTIME_ENV "LANG_LLVM_RUNTIME"
+#define LANG_LLVM_RUNTIME_REL "src/runtime/librt_x64.S"
 
 /* ---------------------------------------------------------------------- */
 /* Options / report helpers                                               */
@@ -172,6 +174,164 @@ static char *join_path(const char *dir, const char *name) {
   }
   memcpy(out + pos, name, nl + 1u);
   return out;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Shared runtime source discovery                                        */
+/* ---------------------------------------------------------------------- */
+
+static int try_runtime_candidate(const char *candidate, char *out,
+                                 size_t out_size) {
+  if (!is_regular_readable(candidate)) {
+    return 0;
+  }
+  size_t len = strlen(candidate);
+  if (len == 0 || len >= out_size) {
+    return 0;
+  }
+  memcpy(out, candidate, len + 1u);
+  return 1;
+}
+
+static int try_runtime_under(const char *dir, char *out, size_t out_size) {
+  if (dir == NULL || dir[0] == '\0') {
+    return 0;
+  }
+  char *candidate = join_path(dir, LANG_LLVM_RUNTIME_REL);
+  if (candidate == NULL) {
+    return 0;
+  }
+  int ok = try_runtime_candidate(candidate, out, out_size);
+  free(candidate);
+  return ok;
+}
+
+static int strip_last_component(char *path) {
+  char *slash = strrchr(path, '/');
+  if (slash == NULL) {
+    return 0;
+  }
+  if (slash == path) {
+    slash[1] = '\0';
+  } else {
+    *slash = '\0';
+  }
+  return 1;
+}
+
+static int try_runtime_ancestors(const char *start, char *out,
+                                 size_t out_size) {
+  if (start == NULL || start[0] == '\0') {
+    return 0;
+  }
+  size_t len = strlen(start);
+  char *dir = (char *)malloc(len + 1u);
+  if (dir == NULL) {
+    return 0;
+  }
+  memcpy(dir, start, len + 1u);
+  int found = 0;
+  for (;;) {
+    if (try_runtime_under(dir, out, out_size)) {
+      found = 1;
+      break;
+    }
+    char *slash = strrchr(dir, '/');
+    if (slash == NULL) {
+      break;
+    }
+    if (slash == dir) {
+      slash[1] = '\0';
+      if (try_runtime_under(dir, out, out_size)) {
+        found = 1;
+      }
+      break;
+    }
+    *slash = '\0';
+  }
+  free(dir);
+  return found;
+}
+
+static int try_runtime_compile_source(char *out, size_t out_size) {
+  char resolved[LANG_LLVM_TOOL_PATH_MAX];
+  const char *src = __FILE__;
+  if (realpath(__FILE__, resolved) != NULL) {
+    src = resolved;
+  }
+  if (strlen(src) >= LANG_LLVM_TOOL_PATH_MAX) {
+    return 0;
+  }
+  char dir[LANG_LLVM_TOOL_PATH_MAX];
+  strcpy(dir, src);
+  if (!strip_last_component(dir)) {
+    return 0;
+  }
+  return try_runtime_ancestors(dir, out, out_size);
+}
+
+static int try_runtime_cwd(char *out, size_t out_size) {
+  char cwd[LANG_LLVM_TOOL_PATH_MAX];
+  if (getcwd(cwd, sizeof(cwd)) == NULL) {
+    return 0;
+  }
+  return try_runtime_ancestors(cwd, out, out_size);
+}
+
+static int try_runtime_executable(char *out, size_t out_size) {
+  char exe[LANG_LLVM_TOOL_PATH_MAX];
+  ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1u);
+  if (n <= 0) {
+    return 0;
+  }
+  exe[(size_t)n] = '\0';
+  char dir[LANG_LLVM_TOOL_PATH_MAX];
+  size_t len = strlen(exe);
+  if (len >= sizeof(dir)) {
+    return 0;
+  }
+  memcpy(dir, exe, len + 1u);
+  if (!strip_last_component(dir)) {
+    return 0;
+  }
+  return try_runtime_ancestors(dir, out, out_size);
+}
+
+/* Locate src/runtime/librt_x64.S from an explicit option, the
+ * LANG_LLVM_RUNTIME environment variable, or repository-root discovery
+ * relative to the compiled source path, cwd, and executable path. */
+static int resolve_runtime_source(const LangLlvmPipelineOptions *options,
+                                  char *out, size_t out_size) {
+  if (options->runtime_path != NULL && options->runtime_path[0] != '\0') {
+    if (try_runtime_candidate(options->runtime_path, out, out_size)) {
+      return 1;
+    }
+    fprintf(stderr,
+            "lang: error: Lang runtime source '%s' is not a readable file\n",
+            options->runtime_path);
+    return 0;
+  }
+  const char *env = getenv(LANG_LLVM_RUNTIME_ENV);
+  if (env != NULL && env[0] != '\0') {
+    if (try_runtime_candidate(env, out, out_size)) {
+      return 1;
+    }
+    fprintf(stderr,
+            "lang: error: %s='%s' does not name a readable Lang runtime "
+            "source\n",
+            LANG_LLVM_RUNTIME_ENV, env);
+    return 0;
+  }
+  if (try_runtime_compile_source(out, out_size) ||
+      try_runtime_cwd(out, out_size) ||
+      try_runtime_executable(out, out_size)) {
+    return 1;
+  }
+  fprintf(stderr,
+          "lang: error: cannot locate Lang runtime source '%s' "
+          "(set %s or options->runtime_path)\n",
+          LANG_LLVM_RUNTIME_REL, LANG_LLVM_RUNTIME_ENV);
+  return 0;
 }
 
 static char *concat_strings(const char *a, const char *b) {
@@ -658,10 +818,43 @@ static int run_process(const LangArgv *a, const char *env_key,
 /* Clang invocation                                                       */
 /* ---------------------------------------------------------------------- */
 
+/* Assemble the shared runtime once into a deterministic object path.
+ * Passing the .S source straight to a clang link would let clang name its
+ * temporary object nondeterministically (e.g. librt_x64-<rand>.o), leaking
+ * into the STT_FILE symbol of the linked executable. */
+static int assemble_runtime(const char *clang_path, const char *runtime_src,
+                            const char *obj_path, int verbose,
+                            LangLlvmPipelineReport *report) {
+  LangArgv a;
+  argv_init(&a);
+  argv_add(&a, clang_path);
+  argv_add(&a, "-c");
+  argv_add(&a, "-x");
+  argv_add(&a, "assembler-with-cpp");
+  argv_add(&a, "-fno-ident");
+  argv_add(&a, "-o");
+  argv_add(&a, obj_path);
+  argv_add(&a, runtime_src);
+  if (report != NULL) {
+    report->clang_invocations++;
+  }
+  int rc = run_process(&a, NULL, NULL, verbose, 0);
+  argv_free(&a);
+  if (rc != 0) {
+    return rc;
+  }
+  if (!is_nonempty_file(obj_path)) {
+    fprintf(stderr,
+            "lang: error: clang produced no runtime object '%s'\n", obj_path);
+    return 1;
+  }
+  return 0;
+}
+
 static int invoke_clang(const char *clang_path, const char *ll_path,
-                        const char *out_path, int opt_level, const char *seed,
-                        int use_lto, int pgo_generate,
-                        const char *pgo_use_profile,
+                        const char *runtime_obj, const char *out_path,
+                        int opt_level, const char *seed, int use_lto,
+                        int pgo_generate, const char *pgo_use_profile,
                         const char *autofdo_profile, int verbose,
                         LangLlvmPipelineReport *report) {
   LangArgv a;
@@ -687,6 +880,9 @@ static int invoke_clang(const char *clang_path, const char *ll_path,
   argv_add(&a, "-o");
   argv_add(&a, out_path);
   argv_add(&a, ll_path);
+  argv_add(&a, "-x");
+  argv_add(&a, "none");
+  argv_add(&a, runtime_obj);
   if (report != NULL) {
     report->clang_invocations++;
   }
@@ -703,6 +899,7 @@ typedef struct PipelineCtx {
   char *out_dir;
   char *workdir;
   char *ll_path;
+  char *librt_obj;
   char *link_out;
   char *bolt_out;
   char *auto_raw_path;
@@ -726,6 +923,9 @@ static void ctx_dispose(PipelineCtx *ctx, int keep_temps,
       if (ctx->ll_path != NULL) {
         (void)unlink(ctx->ll_path);
       }
+      if (ctx->librt_obj != NULL) {
+        (void)unlink(ctx->librt_obj);
+      }
       if (ctx->link_out != NULL) {
         (void)unlink(ctx->link_out);
       }
@@ -738,6 +938,7 @@ static void ctx_dispose(PipelineCtx *ctx, int keep_temps,
   free(ctx->out_dir);
   free(ctx->workdir);
   free(ctx->ll_path);
+  free(ctx->librt_obj);
   free(ctx->link_out);
   free(ctx->bolt_out);
   free(ctx->auto_raw_path);
@@ -846,9 +1047,11 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
   }
   ctx.workdir = work_template;
   ctx.ll_path = join_path(ctx.workdir, "input.ll");
+  ctx.librt_obj = join_path(ctx.workdir, "librt.o");
   ctx.link_out = join_path(ctx.workdir, "linked.bin");
   ctx.bolt_out = join_path(ctx.workdir, "bolted.bin");
-  if (ctx.ll_path == NULL || ctx.link_out == NULL || ctx.bolt_out == NULL) {
+  if (ctx.ll_path == NULL || ctx.librt_obj == NULL ||
+      ctx.link_out == NULL || ctx.bolt_out == NULL) {
     fprintf(stderr, "lang: error: out of memory\n");
     free(out_base);
     ctx_dispose(&ctx, 0, rep);
@@ -919,6 +1122,22 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
       resolve_tool(options->llvm_bolt_path, "LLVM_BOLT", "llvm-bolt",
                    bolt_path, sizeof(bolt_path));
 
+  /* The LLVM backend declares the shared runtime ABI v2 helpers; assemble
+   * src/runtime/librt_x64.S once and link it into every executable build. */
+  char runtime_src[LANG_LLVM_TOOL_PATH_MAX];
+  if (!resolve_runtime_source(options, runtime_src, sizeof(runtime_src))) {
+    result = 1;
+    goto cleanup;
+  }
+  int arc = assemble_runtime(clang_path, runtime_src, ctx.librt_obj,
+                             options->verbose, rep);
+  if (arc != 0) {
+    fprintf(stderr, "lang: error: failed to assemble Lang runtime '%s'\n",
+            runtime_src);
+    result = arc;
+    goto cleanup;
+  }
+
   /* Profile availability checks and explicit fallback statuses. */
   int want_autofdo = 0;
   const char *autofdo_path = options->autofdo_profile_path;
@@ -954,8 +1173,9 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
   int build_rc = 1;
   for (;;) {
     (void)unlink(ctx.link_out);
-    build_rc = invoke_clang(clang_path, ctx.ll_path, ctx.link_out,
-                            options->opt_level, seed, use_lto, pgo_generate,
+    build_rc = invoke_clang(clang_path, ctx.ll_path, ctx.librt_obj,
+                            ctx.link_out, options->opt_level, seed, use_lto,
+                            pgo_generate,
                             use_pgo_use ? options->pgo_profile_path : NULL,
                             use_autofdo ? autofdo_path : NULL,
                             options->verbose, rep);

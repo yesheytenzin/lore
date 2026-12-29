@@ -2,8 +2,12 @@
 """End-to-end tests for the deterministic LLVM IR backend (src/codegen/emit_llvm).
 
 The test builds a small driver from the compiler library sources, emits textual
-LLVM IR for representative Lang programs, then compiles and runs that IR with
-clang (and checks assembly emission with llc when available).
+LLVM IR for representative Lang programs, then links that IR with the shared
+ABI v2 runtime (`src/runtime/librt_x64.S`) and runs it (and checks assembly
+emission with llc when available). It also verifies with nm/readelf that the
+emitted IR defines no strong `lang_rt_*` symbols, that runtime helpers are
+actually referenced and provided by the shared runtime, and that linking the
+IR with librt_x64.S has no duplicate strong `lang_rt_*` definitions.
 
 Run from the repository root:
 
@@ -20,6 +24,7 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+RUNTIME_S = REPO / "src/runtime/librt_x64.S"
 
 DRIVER_C = r"""
 #include "frontend/parser.h"
@@ -387,12 +392,161 @@ def compile_and_run(ll: Path, name: str, tmp: Path) -> subprocess.CompletedProce
     clang = shutil.which("clang")
     if clang is None:
         raise AssertionError("clang not found in PATH")
+    if not RUNTIME_S.is_file():
+        raise AssertionError(f"shared runtime source missing: {RUNTIME_S}")
     exe = tmp / f"{name}.bin"
-    res = run([clang, str(ll), "-o", str(exe)])
+    # The emitted IR declares the shared ABI v2 helpers and defines none of
+    # them, so every executable build links the shared runtime assembly.
+    res = run([clang, str(ll), str(RUNTIME_S), "-o", str(exe)])
     if res.returncode != 0:
         print(res.stderr, file=sys.stderr)
         raise AssertionError(f"{name}: clang failed to compile emitted IR")
     return run([str(exe)])
+
+
+def symbol_tool() -> tuple[str, str] | None:
+    nm = shutil.which("nm") or shutil.which("llvm-nm")
+    if nm is not None:
+        return (nm, "nm")
+    readelf = shutil.which("readelf")
+    if readelf is not None:
+        return (readelf, "readelf")
+    return None
+
+
+def parse_nm_symbols(text: str) -> list[tuple[str, str]]:
+    symbols: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and len(parts[-2]) == 1:
+            symbols.append((parts[-1], parts[-2]))
+        elif len(parts) == 2:
+            symbols.append((parts[1], parts[0]))
+    return symbols
+
+
+def parse_readelf_symbols(text: str) -> list[tuple[str, str]]:
+    symbols: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 8 or not parts[0].rstrip(":").isdigit():
+            continue
+        # Num: Value Size Type Bind Vis Ndx Name
+        name = parts[7]
+        bind = parts[4]
+        typ = parts[3]
+        symbols.append((name.split("@")[0], f"{typ}:{bind}"))
+    return symbols
+
+
+def defined_symbols(obj: Path) -> dict[str, list[str]]:
+    tool = symbol_tool()
+    if tool is None:
+        raise AssertionError("neither nm nor readelf is available")
+    path, kind = tool
+    if kind == "nm":
+        res = run([path, "-g", "--defined-only", str(obj)])
+        pairs = parse_nm_symbols(res.stdout)
+    else:
+        res = run([path, "-sW", str(obj)])
+        pairs = parse_readelf_symbols(res.stdout)
+    if res.returncode != 0:
+        raise AssertionError(f"{kind} failed on {obj}: {res.stderr}")
+    out: dict[str, list[str]] = {}
+    for name, info in pairs:
+        out.setdefault(name, []).append(info)
+    return out
+
+
+def undefined_symbols(obj: Path) -> set[str]:
+    tool = symbol_tool()
+    if tool is None:
+        raise AssertionError("neither nm nor readelf is available")
+    path, kind = tool
+    if kind == "nm":
+        res = run([path, "-u", str(obj)])
+        if res.returncode != 0:
+            raise AssertionError(f"nm failed on {obj}: {res.stderr}")
+        return {line.split()[-1] for line in res.stdout.splitlines()
+                if line.split()}
+    res = run([path, "-sW", str(obj)])
+    if res.returncode != 0:
+        raise AssertionError(f"readelf failed on {obj}: {res.stderr}")
+    undef: set[str] = set()
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 8 or not parts[0].rstrip(":").isdigit():
+            continue
+        if parts[6] == "UND":
+            undef.add(parts[7].split("@")[0])
+    return undef
+
+
+def check_shared_runtime_link(ll: Path, tmp: Path, name: str) -> None:
+    clang = shutil.which("clang")
+    if clang is None:
+        raise AssertionError("clang not found in PATH")
+    if not RUNTIME_S.is_file():
+        raise AssertionError(f"shared runtime source missing: {RUNTIME_S}")
+    ir_obj = tmp / f"{name}.ir.o"
+    rt_obj = tmp / f"{name}.librt.o"
+    exe = tmp / f"{name}.symbols.bin"
+    res = run([clang, "-c", "-x", "ir", str(ll), "-o", str(ir_obj)])
+    if res.returncode != 0:
+        raise AssertionError(f"failed compiling {ll.name} to object: {res.stderr}")
+    res = run([clang, "-c", "-x", "assembler-with-cpp", str(RUNTIME_S),
+               "-o", str(rt_obj)])
+    if res.returncode != 0:
+        raise AssertionError(f"failed assembling {RUNTIME_S}: {res.stderr}")
+    # Linking must succeed without duplicate strong lang_rt_* definitions.
+    res = run([clang, str(ll), str(RUNTIME_S), "-o", str(exe)])
+    if res.returncode != 0:
+        raise AssertionError(
+            f"{name}: linking IR + librt_x64.S failed (duplicate/missing "
+            f"lang_rt_* symbols?):\n{res.stderr}"
+        )
+
+    ir_defined = defined_symbols(ir_obj)
+    ir_lang_rt = {sym for sym in ir_defined if sym.startswith("lang_rt_")}
+    if ir_lang_rt:
+        raise AssertionError(
+            f"{name}: emitted IR defines strong lang_rt_* symbols: "
+            f"{sorted(ir_lang_rt)}"
+        )
+    rt_defined = defined_symbols(rt_obj)
+    rt_lang_rt = {sym for sym in rt_defined if sym.startswith("lang_rt_")}
+    overlap = ir_lang_rt & rt_lang_rt
+    if overlap:
+        raise AssertionError(
+            f"{name}: duplicate strong lang_rt_* definitions: {sorted(overlap)}"
+        )
+    used = {sym for sym in undefined_symbols(ir_obj)
+            if sym.startswith("lang_rt_")}
+    if not used:
+        raise AssertionError(f"{name}: IR does not reference the shared runtime")
+    missing = used - rt_lang_rt
+    if missing:
+        raise AssertionError(
+            f"{name}: referenced lang_rt_* symbols missing from "
+            f"librt_x64.S: {sorted(missing)}"
+        )
+    # Runtime functions must be actually used: the linked executable contains
+    # their definitions and the IR object references them.
+    linked_defined = defined_symbols(exe)
+    for sym in used:
+        if sym not in linked_defined:
+            raise AssertionError(
+                f"{name}: linked executable lacks runtime symbol {sym}"
+            )
+        if len(linked_defined[sym]) != 1:
+            raise AssertionError(
+                f"{name}: runtime symbol {sym} defined multiple times"
+            )
+    text = ll.read_text()
+    for needle in ("@lang_rt_print_str", "@lang_rt_assert", "@lang_rt_bounds",
+                   "@__lang_llvm_str_eq", "@__lang_llvm_str_cmp"):
+        if needle not in text:
+            raise AssertionError(f"{name}: missing {needle!r} in emitted IR")
 
 
 def check_program(driver: Path, tmp: Path, name: str, source: str,
@@ -442,13 +596,16 @@ def main() -> int:
                     f"trap_{name}: exit {res.returncode} != {code}, "
                     f"stderr={res.stderr!r}"
                 )
-            if message not in res.stderr:
-                raise AssertionError(
-                    f"trap_{name}: missing {message!r} in {res.stderr!r}"
+            if trap_code:
+                expected_stderr = (
+                    f"lang: runtime error [{trap_code}]: {message}\n"
                 )
-            if trap_code and trap_code not in res.stderr:
+            else:
+                expected_stderr = f"lang: runtime error: {message}\n"
+            if res.stderr != expected_stderr:
                 raise AssertionError(
-                    f"trap_{name}: missing {trap_code!r} in {res.stderr!r}"
+                    f"trap_{name}: stderr {res.stderr!r} != "
+                    f"{expected_stderr!r}"
                 )
             checks += 1
 
@@ -479,11 +636,31 @@ def main() -> int:
             checks += 1
 
         # Every emitted IR file should declare the C ABI main wrapper and
-        # the runtime trap helper.
+        # the shared runtime ABI helpers without defining any of them. Private
+        # LLVM-only helpers must stay under __lang_llvm_*.
         text = agg_ll.read_text()
         for needle in ("define i32 @main()", "@lang_rt_trap", "%lang.str"):
             if needle not in text:
                 raise AssertionError(f"missing {needle!r} in emitted IR")
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("define ") and "@lang_rt_" in stripped:
+                raise AssertionError(
+                    f"emitted IR defines shared runtime symbol: {stripped}"
+                )
+        if "define internal i1 @__lang_llvm_str_eq" not in text:
+            raise AssertionError("private __lang_llvm_str_eq helper missing")
+        if "define internal i32 @__lang_llvm_str_cmp" not in text:
+            raise AssertionError("private __lang_llvm_str_cmp helper missing")
+        checks += 1
+
+        # Symbol-level checks: no duplicate strong lang_rt_* definitions when
+        # linking emitted IR with librt_x64.S; runtime helpers are used and
+        # defined exactly once in the linked executable.
+        check_shared_runtime_link(agg_ll, tmp, "aggregates")
+        checks += 1
+        trap_ll = tmp / "trap_overflow.ll"
+        check_shared_runtime_link(trap_ll, tmp, "trap_overflow")
         checks += 1
 
     print(f"test_llvm_emit: {checks} checks passed")

@@ -2,10 +2,15 @@
 
 This document describes the deterministic LLVM release pipeline implemented by
 `src/build/llvm_pipeline.h` and `src/build/llvm_pipeline.c`. It sits on top of
-the existing deterministic LLVM IR emitter (`lang_emit_llvm` in
-`src/codegen/emit_llvm.*`) and `clang`, and adds the release stages requested
-by the backend checklist:
+the deterministic LLVM IR emitter (`lang_emit_llvm` in
+`src/codegen/emit_llvm.*`), `clang`, and the single shared Lang runtime ABI v2
+(`src/runtime/librt_x64.S`), and adds the release stages requested by the
+backend checklist:
 
+- **Shared runtime linking**: emitted IR declares the shared `lang_rt_*` ABI
+  helpers and defines none of them; the pipeline assembles
+  `src/runtime/librt_x64.S` to a deterministic object and links it into every
+  executable;
 - **LTO** (`-flto`);
 - **PGO generate / use** (`-fprofile-instr-generate`, an optional training run,
   `llvm-profdata merge` when available, and `-fprofile-instr-use=<profile>`);
@@ -15,10 +20,56 @@ by the backend checklist:
   timestamps), atomic output installation, and graceful fallback/skip when
   optional tools or profiles are unavailable.
 
-The existing `lang build --backend=llvm` CLI path continues to use the simpler
-`lang_build_llvm_file` baseline in `src/build/build.c`; this module is the new
-release-oriented C API and is compiled into the compiler library automatically
-by the `src/build/*.c` wildcard in the `Makefile`.
+The `lang build --backend=llvm` CLI path uses this pipeline (including the
+shared runtime link). The older `lang_build_llvm_file` API in
+`src/build/build.c` has no CLI caller; it only emits/compiles IR and does not
+assemble or link the shared runtime, so new callers should use
+`lang_llvm_pipeline_*`. This module is compiled into the compiler library
+automatically by the `src/build/*.c` wildcard in the `Makefile`.
+
+## Shared runtime and emitted IR
+
+There is exactly one runtime implementation for LLVM output:
+`src/runtime/librt_x64.S` (ABI v2, declared in `src/runtime/librt.h` and
+`src/runtime/librt_llvm.ll`). `src/codegen/emit_llvm.c` never defines a strong
+`lang_rt_*` symbol:
+
+- shared ABI helpers (`lang_rt_trap`, `lang_rt_fatal`, `lang_rt_assert`,
+  `lang_rt_bounds`, checked arithmetic, `lang_rt_str_len`,
+  `lang_rt_str_concat`, and all `lang_rt_print_*`/`lang_rt_eprint_*` helpers)
+  are emitted as LLVM `declare` directives only;
+- LLVM-only helpers (currently string equality/ordering byte loops) are
+  emitted with private `internal` linkage under the `__lang_llvm_*` prefix
+  (`__lang_llvm_str_eq`, `__lang_llvm_str_cmp`), so they cannot collide with the
+  shared runtime symbol namespace;
+- the emitted IR has no libc helper definitions of its own; traps, printing,
+  string allocation, and checked arithmetic have the same messages, exit codes
+  (`R0001`/`R0002`/`R0003` exit `101`, fatal/assert exit `1`), and ABI semantics
+  as the shared runtime used by the direct backend.
+
+The runtime assembly source is resolved in this order:
+
+1. `options->runtime_path` when non-empty (a missing explicit path is an
+   error);
+2. the `LANG_LLVM_RUNTIME` environment variable when non-empty (a missing
+   path is an error);
+3. repository-root discovery: `<root>/src/runtime/librt_x64.S` checked from
+   the compiled source path (`__FILE__`), ancestors of the current working
+   directory, and ancestors of the running executable (`/proc/self/exe`).
+
+If no readable runtime source can be found, the pipeline prints a clear error
+naming `src/runtime/librt_x64.S` and `LANG_LLVM_RUNTIME`/`options->runtime_path`
+and fails with return `1` before installing an output. The pipeline assembles
+the runtime once with:
+
+```
+clang -c -x assembler-with-cpp -fno-ident -o <work>/librt.o <runtime.src>
+```
+
+Assembling to the fixed work-directory name `librt.o` keeps the linked
+executable deterministic: passing a `.S` input directly to a clang link lets
+clang name its temporary object nondeterministically
+(`librt_x64-<random>.o`), which leaks into the executable's `STT_FILE` symbol.
 
 ## API
 
@@ -88,6 +139,7 @@ into the final executable.
 | `bolt` | Run `llvm-bolt` on the linked executable when available. |
 | `bolt_profile_path` | Optional BOLT data profile passed as `-data=<path>` when readable. |
 | `clang_path`, `llvm_profdata_path`, `llvm_bolt_path` | Explicit tool overrides. |
+| `runtime_path` | Explicit shared runtime assembly source (default search described above). |
 | `random_seed` | Value for `-frandom-seed=<seed>`; `NULL`/empty uses `LANG_LLVM_PIPELINE_DEFAULT_SEED` (`lang-llvm-pipeline`). |
 | `keep_temps` | Keep the per-build temporary directory next to the output and report its path in `report->retained_work_dir`. |
 | `verbose` | Print each external command to stderr before running it. |
@@ -106,13 +158,14 @@ variable (`CLANG`, `LLVM_PROFDATA`, `LLVM_BOLT`) → PATH search for `clang`,
 - PGO details `pgo_instrumented`, `pgo_trained`, `pgo_profile_written`;
 - tool discovery `clang_available`, `llvm_profdata_available`,
   `llvm_bolt_available`;
-- `clang_invocations` (includes fallback retries);
+- `clang_invocations` (runtime assembly plus IR compile/link, including
+  fallback retries; a normal build is `2`);
 - `retained_work_dir` when `keep_temps` is set.
 
 `lang_llvm_pipeline_report_print(..., json=1)` emits stable JSON, for example:
 
 ```json
-{"schema_version":1,"input":"source","lto":"used","pgo":"used","autofdo":"skipped","bolt":"skipped","pgo_instrumented":false,"pgo_trained":false,"pgo_profile_written":false,"clang_available":true,"llvm_profdata_available":true,"llvm_bolt_available":false,"clang_invocations":1,"retained_work_dir":""}
+{"schema_version":1,"input":"source","lto":"used","pgo":"used","autofdo":"skipped","bolt":"skipped","pgo_instrumented":false,"pgo_trained":false,"pgo_profile_written":false,"clang_available":true,"llvm_profdata_available":true,"llvm_bolt_available":false,"clang_invocations":2,"retained_work_dir":""}
 ```
 
 ## Pipeline stages
@@ -121,11 +174,14 @@ variable (`CLANG`, `LLVM_PROFDATA`, `LLVM_BOLT`) → PATH search for `clang`,
 LangIrModule OR source.lore OR input.ll
   -> compile source (frontend/loader/sema/lower/verify/optimize) if needed
   -> emit/copy deterministic textual LLVM IR (input.ll in temp work dir)
+  -> locate shared runtime src/runtime/librt_x64.S
+  -> clang -c -x assembler-with-cpp -fno-ident
+           -o <work>/librt.o <runtime source>
   -> clang -x ir -O<n> -Wno-override-module -frandom-seed=<seed> -fno-ident
            [-flto]
            [-fprofile-instr-generate | -fprofile-instr-use=<p>]
            [-fprofile-sample-use=<sample>]
-           -o <work>/linked.bin input.ll
+           -o <work>/linked.bin input.ll -x none <work>/librt.o
   -> [PGO generate only] run linked.bin with LLVM_PROFILE_FILE=<raw>
            and merge raw -> .profdata with llvm-profdata merge -sparse
   -> [BOLT if enabled and available] llvm-bolt linked.bin -o bolted.bin
@@ -215,7 +271,10 @@ llvm-bolt) is launched with a fixed environment:
 
 Clang always receives:
 
-- `-x ir` and `-O<n>`;
+- for runtime assembly: `-c -x assembler-with-cpp -fno-ident` with the resolved
+  runtime source and fixed `-o <work>/librt.o`;
+- for the IR compile/link: `-x ir` and `-O<n>`, plus `-x none <work>/librt.o`
+  so the runtime object is linked;
 - `-Wno-override-module` (the emitted IR fixes the target triple);
 - `-frandom-seed=<seed>` (default `lang-llvm-pipeline`, overridable for
   reproducible builds);
@@ -223,9 +282,11 @@ Clang always receives:
 
 The pipeline never embeds timestamps, host names, PIDs, or build directories:
 
-- emitted IR uses `source_filename = "lang"`;
-- IR is staged under a fixed `input.ll` name inside a temporary directory that
-  is removed after the build (unless `keep_temps` is set);
+- emitted IR uses `source_filename = "lang"` and defines no `lang_rt_*`
+  runtime symbols of its own;
+- IR and the assembled runtime are staged under fixed `input.ll` and `librt.o`
+  names inside a temporary directory that is removed after the build (unless
+  `keep_temps` is set);
 - the output is installed by `rename(2)` with mode `0755`;
 - `llvm-profdata merge` output is deterministic for deterministic training runs
   (raw profile bytes may differ in metadata, but merged `.profdata` and PGO-use
@@ -239,6 +300,7 @@ The pipeline never embeds timestamps, host names, PIDs, or build directories:
 | Stage | Condition | Behavior | Report status |
 |---|---|---|---|
 | Clang | not found | error, return `1`, no output installed | `clang_available = 0` |
+| Shared runtime | source missing/unreadable | error naming `librt_x64.S` and `LANG_LLVM_RUNTIME`, return `1`, no output installed, clang not run | `clang_invocations = 0` |
 | LTO | clang link fails with `-flto` | retry without `-flto` | `fallback` |
 | PGO use | profile path unreadable | build without PGO, warning | `fallback` |
 | PGO use | clang rejects profile | retry without PGO, warning | `fallback` |
@@ -265,8 +327,13 @@ python3 tests/build/test_llvm_pipeline.py
 `tests/build/test_llvm_pipeline.c` with the project's strict warnings-as-errors
 flags, then runs:
 
-- real clang source/module/IR builds, program execution, and byte-identical
-  reproducibility checks (when `clang` is available);
+- real clang source/module/IR builds linked with `librt_x64.S`, program
+  execution, runtime symbol presence, and byte-identical reproducibility checks
+  (when `clang` is available);
+- runtime source lookup via `options->runtime_path`/`--runtime`, the
+  `LANG_LLVM_RUNTIME` environment variable, repository/executable discovery
+  from another working directory, and clear failure when the runtime is
+  missing;
 - real LTO builds;
 - PGO generate (training + `llvm-profdata merge`), deterministic merged
   profiles, PGO use, deterministic PGO-use executables, and missing-tool/profile
@@ -274,10 +341,16 @@ flags, then runs:
 - AutoFDO sample-profile builds and missing-profile skip;
 - BOLT missing-tool skip with a recording fake `llvm-bolt`, successful BOLT
   invocation with fixed flags/environment, and BOLT failure fallback;
-- a recording fake clang that verifies exact flags (`-x ir`, `-On`,
-  `-frandom-seed`, `-fno-ident`, `-flto`, `-fprofile-instr-generate`,
-  `-fprofile-instr-use`, `-fprofile-sample-use`) and deterministic environment
-  variables, plus LTO/PGO/AutoFDO clang fallback retries;
+- a recording fake clang that verifies exact flags (`-c -x assembler-with-cpp`
+  for `librt_x64.S`, `-x ir`, `-On`, `-frandom-seed`, `-fno-ident`, `-flto`,
+  `-fprofile-instr-generate`, `-fprofile-instr-use`, `-fprofile-sample-use`,
+  `-x none <work>/librt.o`) and deterministic environment variables, plus
+  LTO/PGO/AutoFDO clang fallback retries;
+- `tests/unit/test_llvm_emit.py` links emitted IR with `librt_x64.S`, checks
+  exact trap/assert stderr and exit codes, verifies with nm/readelf that the
+  IR defines no strong `lang_rt_*` symbols, that `librt_x64.S` supplies every
+  referenced helper, and that the linked executable contains each used
+  runtime helper once;
 - temp-directory cleanup and `keep_temps` reporting;
 - compile/usage error handling.
 
@@ -286,12 +359,19 @@ flags, then runs:
 - `clang` is required to produce a native executable. If it is missing, the
   pipeline fails cleanly; there is no implicit fallback to the direct x86-64
   backend.
+- The shared runtime source is currently x86-64 Linux assembly
+  (`src/runtime/librt_x64.S`). LLVM builds therefore require that file (or a
+  compatible runtime source via `LANG_LLVM_RUNTIME`/`runtime_path`) and an
+  x86-64 Linux target; cross-architecture LLVM builds are not supported yet.
+- The legacy `lang_build_llvm_file` entry point in `src/build/build.c` is not
+  wired to this pipeline and does not link the shared runtime; it has no CLI
+  caller and new code should use `lang_llvm_pipeline_build_*`.
+- The emitted textual IR (`--emit=llvm` API) contains runtime declarations
+  only; callers linking it manually must include `src/runtime/librt_x64.S`
+  (assembled as a fixed-name object to keep output deterministic).
 - Only executable output is supported. Object-only/static-library builds and
   multi-module LTO link steps are not part of this API; use `clang` directly
   for those.
-- The baseline `lang build --backend=llvm` CLI path has not been switched to
-  this pipeline yet (this change is additive and does not modify existing
-  files); the API is ready for CLI wiring in a follow-up.
 - PGO generation merges one raw profile per build and does not aggregate
   profiles from multiple training runs or multiple binaries.
 - AutoFDO profile generation/collection is external (`perf` / `llvm-profgen`

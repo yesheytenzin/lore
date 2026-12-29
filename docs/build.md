@@ -60,8 +60,12 @@ diagnostics use the schema_version 1 JSON document on stdout.
 `lang_build_file` is an alias for `lang_build_direct_file`. The direct
 backend emits an executable in memory, writes it to a temp file in the
 destination directory, marks it `0755`, and installs it with `rename`.
-The `llvm` backend writes temporary IR with `mkstemp`, invokes `clang -x ir`
-from `PATH` (`CLANG` overrides), and installs the output atomically.
+The `--backend=llvm` CLI path goes through `lang_llvm_pipeline_build_path`: it
+emits deterministic textual LLVM IR, assembles the shared runtime
+`src/runtime/librt_x64.S` to a fixed-name object, links both with `clang -x ir`
+(`CLANG` overrides) in a deterministic environment, and installs the output
+atomically. `lang_build_llvm_file` is a legacy IR-only wrapper with no CLI
+caller; it does not link the shared runtime.
 
 ## Pipeline
 
@@ -74,7 +78,8 @@ source file
   -> lang_ir_verify_module        (fails closed with E0000 issues)
   -> lang_ir_optimize_module      (only when opt_level >= 1; -O0 is a no-op)
   -> direct x86-64 backend        (default: asm/obj/freestanding ELF64)
-     or LLVM IR emitter           (--backend=llvm: clang -O<n>)
+     or LLVM pipeline             (--backend=llvm: emit IR, assemble
+                                   src/runtime/librt_x64.S, clang -O<n>)
 ```
 
 ## Typed IR
@@ -162,12 +167,27 @@ strings, compound assignments, casts, bit operations, calls, `print_*`/
 
 `src/codegen/emit_llvm.{h,c}` lowers the same verified IR to deterministic
 LLVM IR text (functions, globals, string literals, structs/enums,
-SSE2-compatible scalar arithmetic, traps/asserts). The release pipeline in
-`src/build/llvm_pipeline.{h,c}` drives `clang` with deterministic environment
-and `-frandom-seed`, and supports LTO, PGO generate/use
+SSE2-compatible scalar arithmetic, traps/asserts). It does not define runtime
+helpers: the single shared runtime ABI v2 (`src/runtime/librt_x64.S`, with
+headers `src/runtime/librt.h` and `src/runtime/librt_llvm.ll`) owns every strong
+`lang_rt_*` symbol. Emitted IR declares the shared `lang_rt_*` helpers, and
+LLVM-only helpers use private `internal` linkage under `__lang_llvm_*`
+(`__lang_llvm_str_eq`, `__lang_llvm_str_cmp`), so linking generated IR with
+`librt_x64.S` cannot create duplicate definitions or contradictory trap/print
+semantics.
+
+The release pipeline in `src/build/llvm_pipeline.{h,c}` drives `clang` with a
+deterministic environment and `-frandom-seed`: it locates
+`src/runtime/librt_x64.S` (explicit `runtime_path`, `LANG_LLVM_RUNTIME`, or
+repository/executable discovery), assembles it once to `<work>/librt.o`, and
+links it with the generated IR. It supports LTO, PGO generate/use
 (`llvm-profdata`), AutoFDO sample profiles, and BOLT (`llvm-bolt`) with
-deterministic fallback/skip behavior documented in `docs/llvm-pipeline.md`.
-`--emit=llvm` is available through the API (`lang_emit_llvm_file_opt`).
+deterministic fallback/skip behavior documented in `docs/llvm-pipeline.md`. A
+missing runtime source fails cleanly with an error naming `librt_x64.S` and
+`LANG_LLVM_RUNTIME`. `--emit=llvm` is available through the API
+(`lang_emit_llvm_file_opt`) and emits declarations only; manual linkers must
+supply `src/runtime/librt_x64.S` (assembled to a fixed-name object for
+deterministic output).
 
 ## Fast development backend, min-size, linker, and librt
 
@@ -182,7 +202,9 @@ deterministic fallback/skip behavior documented in `docs/llvm-pipeline.md`.
   CLI-ready static linker pipeline used by `lang link`.
 - `src/runtime/librt.h` ABI v2 provides atomics, futex, threads, mutexes,
   bounded channels, tasks, and per-thread frames in `librt_x64.S` and
-  `librt_llvm.ll` with tests under `tests/runtime/`.
+  `librt_llvm.ll` with tests under `tests/runtime/`. The LLVM backend links
+  this same shared runtime (`librt_x64.S`) into every executable; the direct
+  backend still emits inline syscall helpers.
 - `src/backend/arm64_direct.{h,c}` is the direct AArch64 backend
   (`direct_arm64_emit_asm/object/executable`) used by `--backend=arm64`,
   with Linux syscalls, traps, aggregate/string lowering, and QEMU parity
@@ -254,9 +276,12 @@ functions reachable from `main`.
   objects/executables carry `.debug_line` using the attached source path
   (relative paths are normalized; absolute host directories are stripped to
   the source filename). Modules without an attached path fall back to
-  `input.lore`.
-- `src/runtime/librt` ABI v2 is standalone (linked/tested directly by its
-  harness); the direct backend still emits inline syscall helpers.
+  `input.lore`. LLVM builds assemble the shared runtime to a fixed-name object
+  inside the build work directory so temp object names do not leak into
+  symbol tables.
+- `src/runtime/librt` ABI v2 is shared by the LLVM backend executables (and
+  tested standalone by `tests/runtime/`); it is currently x86-64 Linux
+  assembly. The direct backend still emits inline syscall helpers.
 - Signed shift/overflow corner cases follow checked semantics where
   implemented; floating-point fast-math is never enabled.
 
