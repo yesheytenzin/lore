@@ -1,0 +1,210 @@
+/*
+ * elf_exec.h — deterministic ELF64 x86-64 executable emitter and built-in
+ * static linker for the direct backend.
+ *
+ * The emitter builds Linux x86-64 ET_EXEC images directly from code,
+ * read-only data, writable data and bss sections, optionally prepending a
+ * generated `_start` that aligns the stack, calls `main` and exits with
+ * main's return value.  Writable data/bss are placed in a separate
+ * page-aligned R+W PT_LOAD segment; text (and read-only data) live in an
+ * R+X segment, so no loadable segment is writable and executable at the
+ * same time.
+ *
+ * Output is a pure function of the caller's description: no timestamps,
+ * build IDs, host paths or other non-deterministic data are emitted.
+ *
+ * The built-in static linker accepts ELF64 x86-64 relocatable objects
+ * (ET_REL) with `.text`/`.rodata`/`.data`/`.bss` (plus `.xxx.*`
+ * subsections), merges sections and symbols, resolves global/weak/common
+ * symbols, applies RELA relocations (R_X86_64_64, 32, 32S, PC32, PLT32,
+ * PC64, GOTPCREL and the GOTPCRELX forms), creates read-only GOT slots
+ * for GOTPCREL references and optional PLT stubs for forced PLT32 calls,
+ * and emits either an executable (via the emitter above) or a merged
+ * relocatable object.
+ *
+ * All emitters return 0 (ELF_EXEC_OK) on success and a negative
+ * ElfExecError on failure.  On success *out_buf is a malloc'd buffer
+ * owned by the caller and released with elf_exec_free(); *out_len is its
+ * size.
+ */
+#ifndef LANG_BACKEND_ELF_EXEC_H
+#define LANG_BACKEND_ELF_EXEC_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ELF_EXEC_DEFAULT_BASE 0x400000u
+#define ELF_EXEC_PAGE_SIZE 0x1000u
+
+typedef enum {
+    ELF_EXEC_OK = 0,
+    ELF_EXEC_ERR_INVALID = -1,     /* malformed arguments/description */
+    ELF_EXEC_ERR_NOMEM = -2,       /* allocation failure */
+    ELF_EXEC_ERR_TOO_LARGE = -3,   /* image exceeds fixed layout limits */
+    ELF_EXEC_ERR_BAD_ELF = -4,     /* malformed input ELF object */
+    ELF_EXEC_ERR_UNSUPPORTED = -5, /* unsupported ELF/reloc construct */
+    ELF_EXEC_ERR_UNDEFINED = -6,   /* unresolved strong symbol */
+    ELF_EXEC_ERR_DUPLICATE = -7,   /* duplicate strong definition */
+    ELF_EXEC_ERR_RELOC = -8,       /* relocation overflow/invalid target */
+    ELF_EXEC_ERR_RANGE = -9        /* symbol/section/line out of range */
+} ElfExecError;
+
+/* Options for elf_exec_emit() and executable linker output. */
+enum {
+    ELF_EXEC_OPT_SECTION_TABLE = 1u << 0,
+    ELF_EXEC_OPT_SYMBOL_TABLE = 1u << 1,
+    ELF_EXEC_OPT_DEBUG_LINE = 1u << 2
+};
+
+/* Entry style for elf_exec_emit(). */
+enum {
+    /* Entry is at text + entry_offset; caller supplied the startup code. */
+    ELF_EXEC_ENTRY_EXPLICIT = 0,
+    /* Emit `_start` that aligns the stack, calls main and exits. */
+    ELF_EXEC_ENTRY_STARTUP_MAIN = 1
+};
+
+/* Section kinds used by symbol descriptions. */
+enum {
+    ELF_EXEC_SECTION_TEXT = 0,
+    ELF_EXEC_SECTION_RODATA = 1,
+    ELF_EXEC_SECTION_DATA = 2,
+    ELF_EXEC_SECTION_BSS = 3,
+    ELF_EXEC_SECTION_ABS = 4
+};
+
+/* Symbol bindings (ELF STB_* values). */
+enum {
+    ELF_EXEC_SYM_LOCAL = 0,
+    ELF_EXEC_SYM_GLOBAL = 1,
+    ELF_EXEC_SYM_WEAK = 2
+};
+
+/* Symbol types (ELF STT_* values). */
+enum {
+    ELF_EXEC_TYPE_NOTYPE = 0,
+    ELF_EXEC_TYPE_OBJECT = 1,
+    ELF_EXEC_TYPE_FUNC = 2,
+    ELF_EXEC_TYPE_SECTION = 3
+};
+
+/* Optional debug-line row.  `offset` is a byte offset into the user text
+ * (excluding any generated startup bytes); `line` is 1-based. */
+typedef struct {
+    uint32_t offset;
+    uint32_t line;
+    uint32_t column;
+} ElfExecLineEntry;
+
+/* Extra symbol for the emitter's optional symbol table.  For section
+ * kinds, `value` is an offset relative to the start of that user section
+ * (for TEXT, relative to the start of the caller's text, before any
+ * generated startup bytes).  For ABS, `value` is the absolute address. */
+typedef struct {
+    const char *name;
+    int section; /* ELF_EXEC_SECTION_* */
+    uint64_t value;
+    uint64_t size;
+    int bind; /* ELF_EXEC_SYM_* */
+    int type; /* ELF_EXEC_TYPE_* */
+} ElfExecSymbol;
+
+/* Description of an executable image. */
+typedef struct {
+    const uint8_t *text; /* user machine code (may be NULL if text_size==0) */
+    size_t text_size;
+    const uint8_t *rodata;
+    size_t rodata_size;
+    const uint8_t *data;
+    size_t data_size;
+    size_t bss_size;
+    size_t bss_align; /* 0 means 16; must be a power of two */
+    uint64_t base_vaddr; /* 0 means ELF_EXEC_DEFAULT_BASE; page aligned */
+    int entry_mode; /* ELF_EXEC_ENTRY_* */
+    size_t entry_offset; /* EXPLICIT: offset into user text */
+    size_t main_offset; /* STARTUP_MAIN: offset into user text */
+    const ElfExecSymbol *symbols;
+    size_t symbol_count;
+    const char *debug_file; /* source name for .debug_line */
+    const ElfExecLineEntry *lines;
+    size_t line_count;
+    unsigned options; /* ELF_EXEC_OPT_* */
+} ElfExecImage;
+
+/* Emit an ET_EXEC Linux x86-64 executable for `image`. */
+int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
+                  size_t *out_len);
+
+/* Free a buffer returned by any emitter/linker in this module. */
+void elf_exec_free(uint8_t *buf);
+
+/* --------------------------------------------------------------------- */
+/* Built-in static linker                                                 */
+/* --------------------------------------------------------------------- */
+
+/* One input ELF64 x86-64 ET_REL object.  `data` is borrowed and must
+ * remain valid for the duration of the link call.  `name` is optional and
+ * used only as a diagnostic label. */
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+    const char *name;
+} ElfLinkObject;
+
+enum {
+    ELF_LINK_OUTPUT_EXECUTABLE = 0,
+    ELF_LINK_OUTPUT_RELOCATABLE = 1
+};
+
+/* How the executable entry point is chosen. */
+enum {
+    /* `_start` if defined, otherwise synthesize startup calling `main`. */
+    ELF_LINK_ENTRY_AUTO = 0,
+    /* Use `entry_symbol` (default "_start") directly, no startup code. */
+    ELF_LINK_ENTRY_SYMBOL = 1,
+    /* Synthesize startup calling `entry_symbol` (default "main"). */
+    ELF_LINK_ENTRY_STARTUP_MAIN = 2
+};
+
+/* Link options.  For relocatable output only the fields relevant to
+ * symbol resolution and section merging are used. */
+enum {
+    /* Route eligible R_X86_64_PLT32 calls through generated PLT stubs
+     * (each stub jumps indirectly through a read-only GOT slot). */
+    ELF_LINK_FLAG_FORCE_PLT = 1u << 0
+};
+
+typedef struct {
+    uint64_t base_vaddr; /* 0 means ELF_EXEC_DEFAULT_BASE */
+    int output_kind; /* ELF_LINK_OUTPUT_*; used by elf_link() */
+    int entry_mode; /* ELF_LINK_ENTRY_* */
+    const char *entry_symbol; /* NULL picks the mode's default */
+    unsigned options; /* ELF_EXEC_OPT_* for executable output */
+    unsigned link_flags; /* ELF_LINK_FLAG_* */
+    const ElfExecLineEntry *lines;
+    size_t line_count;
+    const char *debug_file;
+} ElfLinkOptions;
+
+/* Link objects according to options (options may be NULL for defaults). */
+int elf_link(const ElfLinkObject *objects, size_t object_count,
+             const ElfLinkOptions *options, uint8_t **out_buf,
+             size_t *out_len);
+
+/* Convenience wrappers that force executable / relocatable output. */
+int elf_link_executable(const ElfLinkObject *objects, size_t object_count,
+                        const ElfLinkOptions *options, uint8_t **out_buf,
+                        size_t *out_len);
+int elf_link_relocatable(const ElfLinkObject *objects, size_t object_count,
+                         const ElfLinkOptions *options, uint8_t **out_buf,
+                         size_t *out_len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LANG_BACKEND_ELF_EXEC_H */
