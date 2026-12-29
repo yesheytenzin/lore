@@ -191,8 +191,21 @@ pointers, timestamps, or absolute paths.
 ## Optimizer and verifier
 
 `src/ir/optimize.c` runs only for `opt_level >= 1`: constant folding and
-propagation, dead-code elimination, jump cleanup, and unchecked fast paths
-where proven. `-O0` is a strict no-op. Every optimized module is re-verified.
+propagation, basic-block local copy propagation, redundant/dead local-store
+cleanup, dead-code elimination, jump cleanup, and unchecked fast paths where
+proven. `-O0` is a strict no-op. Every optimized module is re-verified.
+
+At `-O2`/`-O3` a deterministic small-function inlining pass runs between
+cleanup fixpoints. It only inlines non-extern callees and preserves argument
+evaluation order, source line metadata and all tracing/trapping instruction
+order; callee `ret` points become jumps to a fresh continuation label and
+callee locals/labels are remapped into freshly appended slots. Budgets are
+fixed (`LANG_IR_INLINE_MAX_CALLEE_INSTRS=24`, `LANG_IR_INLINE_MAX_SITES=64`,
+`LANG_IR_INLINE_MAX_ADDED=512`, `LANG_IR_INLINE_MAX_DEPTH=2` in
+`src/ir/optimize.h`); call-graph cycles are rejected by a cycle guard.
+`lang_ir_optimize_module_stats()` publishes deterministic counters for
+folded constants, copy propagations, store cleanup, inlined sites/added
+instructions and recursive/budget/depth rejections.
 
 `src/ir/verify.c` fails closed with `E0000` issues: structural checks over
 types, strings, globals, functions, parameters/locals, labels, jump targets,

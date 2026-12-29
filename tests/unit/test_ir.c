@@ -10,6 +10,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__linux__) && defined(__x86_64__)
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 static int g_checks = 0;
 static int g_failures = 0;
 
@@ -684,6 +691,321 @@ static void test_optimizer_copy_propagation_stats(void) {
   lang_ir_module_free(irm);
 }
 
+static int count_calls_in_function(const LangIrModule *m, const char *name) {
+  for (size_t f = 0; f < m->n_funcs; f++) {
+    if (m->funcs[f].name != NULL && strcmp(m->funcs[f].name, name) == 0) {
+      int calls = 0;
+      for (size_t i = 0; i < m->funcs[f].n_instrs; i++) {
+        if (m->funcs[f].instrs[i].op == LIR_CALL) {
+          calls++;
+        }
+      }
+      return calls;
+    }
+  }
+  return -1;
+}
+
+static void test_optimizer_inlining_stats(void) {
+  const char *src =
+      "fn add(a: i32, b: i32) -> i32 { return a + b; }\n"
+      "fn pick(x: i32) -> i32 {\n"
+      "  if x > 0 { return x; }\n"
+      "  return -x;\n"
+      "}\n"
+      "fn twice(x: i32) -> i32 { return add(x, x); }\n"
+      "fn fact(n: i32) -> i32 {\n"
+      "  if n <= 1 { return 1; }\n"
+      "  return n * fact(n - 1);\n"
+      "}\n"
+      "fn big(x: i32) -> i32 {\n";
+  /* Build a callee body comfortably above the 24-instruction inline budget
+   * after -O1 cleanup. */
+  char big_src[4096];
+  size_t used = 0;
+  used += (size_t)snprintf(big_src + used, sizeof(big_src) - used, "%s", src);
+  for (int i = 0; i < 32; i++) {
+    used += (size_t)snprintf(big_src + used, sizeof(big_src) - used,
+                             "  x = x + %d;\n", i + 1);
+  }
+  used += (size_t)snprintf(big_src + used, sizeof(big_src) - used,
+                           "  return x;\n}\n");
+  used += (size_t)snprintf(
+      big_src + used, sizeof(big_src) - used,
+      "fn main() -> i32 {\n"
+      "  return twice(pick(2)) + fact(4) + big(1);\n"
+      "}\n");
+
+  LangIrIssueList issues;
+  LangIrModule *a = NULL;
+  LangIrModule *b = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(big_src, &a, &issues) == 0 && a != NULL,
+        "inlining fixture a lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(big_src, &b, &issues) == 0 && b != NULL,
+        "inlining fixture b lowers");
+  lang_ir_issues_free(&issues);
+  if (a == NULL || b == NULL) {
+    lang_ir_module_free(a);
+    lang_ir_module_free(b);
+    return;
+  }
+
+  LangIrOptimizeStats st1;
+  LangIrOptimizeStats st2;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(a, 1, &issues, &st1) == 0 &&
+            issues.count == 0,
+        "inlining fixture optimizes at -O1");
+  lang_ir_issues_free(&issues);
+  check(st1.inline_sites == 0 && st1.inline_instrs_added == 0,
+        "-O1 does not inline");
+
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(b, 2, &issues, &st2) == 0 &&
+            issues.count == 0,
+        "inlining fixture optimizes at -O2");
+  lang_ir_issues_free(&issues);
+  check(st2.inline_sites >= 2, "-O2 inlines small call sites");
+  check(st2.inline_instrs_added > 0,
+        "-O2 reports net instructions added by inlining");
+  check(st2.inline_rejected_recursive >= 1,
+        "recursive callees are rejected by the cycle guard");
+  check(st2.inline_rejected_budget >= 1,
+        "over-size callees are rejected by the instruction budget");
+  check(count_calls_in_function(b, "twice") == 0,
+        "add is inlined into twice");
+  check(count_calls_in_function(b, "main") >= 1,
+        "recursive fact call remains in main");
+
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(b, &issues) == 0 && issues.count == 0,
+        "inlined -O2 IR verifies");
+  lang_ir_issues_free(&issues);
+
+  /* Determinism: fresh modules produce byte-identical optimized IR/stdout. */
+  LangIrModule *c = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(big_src, &c, &issues) == 0 && c != NULL,
+        "inlining determinism fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (c != NULL) {
+    LangIrOptimizeStats st3;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(c, 2, &issues, &st3) == 0 &&
+              issues.count == 0,
+          "inlining determinism fixture optimizes");
+    lang_ir_issues_free(&issues);
+    check(st3.inline_sites == st2.inline_sites &&
+              st3.inline_instrs_added == st2.inline_instrs_added &&
+              st3.inline_rejected_recursive ==
+                  st2.inline_rejected_recursive &&
+              st3.inline_rejected_budget == st2.inline_rejected_budget,
+          "inlining stats are deterministic across runs");
+    size_t blen = 0;
+    size_t clen = 0;
+    char *bir = emit_ir_to_string(b, &blen);
+    char *cir = emit_ir_to_string(c, &clen);
+    check(bir != NULL && cir != NULL && blen == clen &&
+              memcmp(bir, cir, blen) == 0,
+          "inlined IR is deterministic across runs");
+    free(bir);
+    free(cir);
+  }
+  lang_ir_module_free(c);
+  lang_ir_module_free(a);
+  lang_ir_module_free(b);
+}
+
+static void test_optimizer_inlining_depth_guard(void) {
+  const char *src =
+      "fn top(x: i32) -> i32 { return a(x); }\n"
+      "fn a(x: i32) -> i32 { return b(x + 1); }\n"
+      "fn b(x: i32) -> i32 { return c(x + 2); }\n"
+      "fn c(x: i32) -> i32 { return x + 3; }\n"
+      "fn main() -> i32 { return top(1); }\n";
+  LangIrIssueList issues;
+  LangIrModule *irm = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "inline depth fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  LangIrOptimizeStats st;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(irm, 2, &issues, &st) == 0 &&
+            issues.count == 0,
+        "inline depth fixture optimizes");
+  lang_ir_issues_free(&issues);
+  check(st.inline_sites >= 1, "inline depth fixture inlines within budget");
+  check(st.inline_rejected_depth >= 1,
+        "nesting depth guard rejects deeper inlining");
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+        "inline depth fixture IR verifies");
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+static int emit_and_run_module(const LangIrModule *mod, char **out_text,
+                               size_t *out_len, int *out_exit) {
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  if (direct_x64_emit_executable(mod, &buf, &len, &issues) != 0) {
+    lang_ir_issues_free(&issues);
+    direct_x64_free(buf);
+    return 1;
+  }
+  lang_ir_issues_free(&issues);
+  char path[] = "/tmp/lang-inline-parity-XXXXXX";
+  int fd = mkstemp(path);
+  if (fd < 0) {
+    direct_x64_free(buf);
+    return 1;
+  }
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, buf + off, len - off);
+    if (n <= 0) {
+      close(fd);
+      unlink(path);
+      direct_x64_free(buf);
+      return 1;
+    }
+    off += (size_t)n;
+  }
+  if (fchmod(fd, 0755) != 0) {
+    close(fd);
+    unlink(path);
+    direct_x64_free(buf);
+    return 1;
+  }
+  close(fd);
+  direct_x64_free(buf);
+  char cmd[256];
+  (void)snprintf(cmd, sizeof(cmd), "%s 2>&1", path);
+  FILE *pipe = popen(cmd, "r");
+  if (pipe == NULL) {
+    unlink(path);
+    return 1;
+  }
+  char result[4096];
+  size_t got = fread(result, 1, sizeof(result) - 1u, pipe);
+  result[got] = '\0';
+  int status = pclose(pipe);
+  unlink(path);
+  if (status == -1 || !WIFEXITED(status)) {
+    return 1;
+  }
+  *out_exit = WEXITSTATUS(status);
+  char *copy = (char *)malloc(got + 1u);
+  if (copy == NULL) {
+    return 1;
+  }
+  memcpy(copy, result, got + 1u);
+  *out_text = copy;
+  *out_len = got;
+  return 0;
+}
+
+static void check_inline_execution_parity(const char *src, int expect_exit,
+                                          const char *expect_prefix) {
+  LangIrIssueList issues;
+  LangIrModule *o0 = NULL;
+  LangIrModule *o2 = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o0, &issues) == 0 && o0 != NULL,
+        "parity fixture O0 lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o2, &issues) == 0 && o2 != NULL,
+        "parity fixture O2 lowers");
+  lang_ir_issues_free(&issues);
+  if (o0 == NULL || o2 == NULL) {
+    lang_ir_module_free(o0);
+    lang_ir_module_free(o2);
+    return;
+  }
+  LangIrOptimizeStats st;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o2, 2, &issues, &st) == 0 &&
+            issues.count == 0,
+        "parity fixture optimizes at -O2");
+  lang_ir_issues_free(&issues);
+  check(st.inline_sites >= 1, "parity fixture exercises inlining");
+  char *t0 = NULL;
+  char *t2 = NULL;
+  size_t l0 = 0;
+  size_t l2 = 0;
+  int e0 = -1;
+  int e2 = -1;
+  int r0 = emit_and_run_module(o0, &t0, &l0, &e0);
+  int r2 = emit_and_run_module(o2, &t2, &l2, &e2);
+  check(r0 == 0 && r2 == 0, "parity executables emit and run");
+  if (r0 == 0 && r2 == 0) {
+    check(e0 == expect_exit && e2 == expect_exit,
+          "O0/-O2 exit status matches expected");
+    check(l0 == l2 && memcmp(t0, t2, l0) == 0,
+          "O0 and -O2 outputs match byte-for-byte");
+    check(expect_prefix == NULL ||
+              (l2 >= strlen(expect_prefix) &&
+               memcmp(t2, expect_prefix, strlen(expect_prefix)) == 0),
+          "parity output matches expected prefix");
+  }
+  free(t0);
+  free(t2);
+  lang_ir_module_free(o0);
+  lang_ir_module_free(o2);
+}
+#endif
+
+static void test_optimizer_inlining_execution_parity(void) {
+#if defined(__linux__) && defined(__x86_64__)
+  const char *src =
+      "fn add(a: i32, b: i32) -> i32 { return a + b; }\n"
+      "fn twice(x: i32) -> i32 { return add(x, x); }\n"
+      "fn fact(n: i32) -> i32 {\n"
+      "  if n <= 1 { return 1; }\n"
+      "  return n * fact(n - 1);\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(add(2, 3)); print_nl();\n"
+      "  print_i32(twice(7)); print_nl();\n"
+      "  print_i32(fact(5)); print_nl();\n"
+      "  i32 x = 0;\n"
+      "  if twice(2) > 3 { x = 10; } else { x = 20; }\n"
+      "  print_i32(x); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_inline_execution_parity(src, 0, "5\n14\n120\n10\n");
+
+  /* Trapping callee: print/flush order and trap exit status survive inlining. */
+  const char *trap_src =
+      "fn inner(x: i32) -> i32 {\n"
+      "  print_i32(7); print_nl();\n"
+      "  return 100 / x;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(1); print_nl();\n"
+      "  i32 y = inner(0);\n"
+      "  print_i32(y); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_inline_execution_parity(trap_src, 101, "1\n7\n");
+#else
+  /* Execution parity is exercised on Linux/x86-64 by the gate; other hosts
+   * still cover IR-level parity via the stats/determinism tests above. */
+  check(1, "inline execution parity skipped on non-x86-64 host");
+#endif
+}
+
 static void test_try_coalesce_drop_lower(void) {
   const char *src =
       "enum A { Bad }\n"
@@ -862,6 +1184,9 @@ int main(void) {
   test_payload_string_patterns_lower();
   test_optimizer_passes();
   test_optimizer_copy_propagation_stats();
+  test_optimizer_inlining_stats();
+  test_optimizer_inlining_depth_guard();
+  test_optimizer_inlining_execution_parity();
   test_lower_test_module();
   printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

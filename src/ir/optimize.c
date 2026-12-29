@@ -1322,6 +1322,348 @@ static int jump_cleanup_pass(LangIrFunction *fn, int *out_changed) {
 }
 
 /* ---------------------------------------------------------------------- */
+/* Pass 4: deterministic small-function inlining (-O2/-O3)                */
+/* ---------------------------------------------------------------------- */
+
+typedef struct InlineState {
+  LangIrModule *mod;
+  LangIrOptimizeStats *st;
+  size_t sites;
+  size_t added;
+} InlineState;
+
+typedef struct InlineBuf {
+  InlineState *state;
+  LangIrFunction *dst;
+  LangIrLocal *locals;
+  size_t n_locals;
+  LangIrInstr *out;
+  size_t n_out;
+  size_t cap_out;
+  uint32_t next_label;
+} InlineBuf;
+
+static char *inline_strdup(const char *s) {
+  if (s == NULL) {
+    s = "";
+  }
+  size_t n = strlen(s);
+  char *out = (char *)malloc(n + 1u);
+  if (out == NULL) {
+    return NULL;
+  }
+  memcpy(out, s, n + 1u);
+  return out;
+}
+
+static void inline_buf_discard(InlineBuf *b) {
+  for (size_t i = 0; i < b->n_locals; i++) {
+    free(b->locals[i].name);
+  }
+  free(b->locals);
+  free(b->out);
+  b->locals = NULL;
+  b->out = NULL;
+  b->n_locals = 0;
+  b->n_out = 0;
+  b->cap_out = 0;
+}
+
+static int inline_buf_init_locals(InlineBuf *b, const LangIrFunction *dst) {
+  b->n_locals = dst->n_locals;
+  if (b->n_locals == 0) {
+    b->locals = NULL;
+    return 0;
+  }
+  b->locals = (LangIrLocal *)malloc(b->n_locals * sizeof(LangIrLocal));
+  if (b->locals == NULL) {
+    b->n_locals = 0;
+    return -1;
+  }
+  for (size_t i = 0; i < b->n_locals; i++) {
+    b->locals[i].type = dst->locals[i].type;
+    b->locals[i].name = inline_strdup(dst->locals[i].name);
+    if (b->locals[i].name == NULL) {
+      for (size_t j = 0; j < i; j++) {
+        free(b->locals[j].name);
+      }
+      free(b->locals);
+      b->locals = NULL;
+      b->n_locals = 0;
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int inline_emit(InlineBuf *b, LangIrInstr in) {
+  if (b->n_out == b->cap_out) {
+    size_t nc = b->cap_out == 0 ? 32u : b->cap_out * 2u;
+    if (nc < b->cap_out) {
+      return -1;
+    }
+    LangIrInstr *grown =
+        (LangIrInstr *)realloc(b->out, nc * sizeof(LangIrInstr));
+    if (grown == NULL) {
+      return -1;
+    }
+    b->out = grown;
+    b->cap_out = nc;
+  }
+  b->out[b->n_out++] = in;
+  return 0;
+}
+
+static int inline_append_locals(InlineBuf *b, const LangIrFunction *src,
+                                size_t *out_base) {
+  if (src->n_locals == 0) {
+    *out_base = b->n_locals;
+    return 0;
+  }
+  if (b->n_locals > SIZE_MAX - src->n_locals) {
+    return -1;
+  }
+  size_t total = b->n_locals + src->n_locals;
+  LangIrLocal *grown = (LangIrLocal *)realloc(
+      b->locals, total * sizeof(LangIrLocal));
+  if (grown == NULL) {
+    return -1;
+  }
+  b->locals = grown;
+  size_t base = b->n_locals;
+  size_t copied = 0;
+  for (size_t i = 0; i < src->n_locals; i++) {
+    char *nm = inline_strdup(src->locals[i].name);
+    if (nm == NULL) {
+      for (size_t j = 0; j < copied; j++) {
+        free(b->locals[base + j].name);
+      }
+      return -1;
+    }
+    b->locals[base + i].name = nm;
+    b->locals[base + i].type = src->locals[i].type;
+    copied++;
+  }
+  b->n_locals = total;
+  *out_base = base;
+  return 0;
+}
+
+/* Return 1 when `start` can reach itself through one or more LIR_CALL edges
+ * (i.e. it is directly or mutually recursive). Returns -1 on allocation
+ * failure. */
+static int fn_in_call_cycle(const LangIrModule *m, size_t start) {
+  size_t nf = m->n_funcs;
+  if (nf == 0 || start >= nf) {
+    return 0;
+  }
+  unsigned char *seen = (unsigned char *)calloc(nf, 1u);
+  size_t *queue = (size_t *)malloc(nf * sizeof(size_t));
+  if (seen == NULL || queue == NULL) {
+    free(seen);
+    free(queue);
+    return -1;
+  }
+  size_t qh = 0;
+  size_t qt = 0;
+  seen[start] = 1;
+  queue[qt++] = start;
+  int cyclic = 0;
+  while (qh < qt && !cyclic) {
+    size_t u = queue[qh++];
+    const LangIrFunction *f = &m->funcs[u];
+    if (f->is_extern) {
+      continue;
+    }
+    for (size_t i = 0; i < f->n_instrs; i++) {
+      if (f->instrs[i].op != LIR_CALL) {
+        continue;
+      }
+      size_t v = (size_t)f->instrs[i].a;
+      if (v >= nf) {
+        continue;
+      }
+      if (v == start) {
+        cyclic = 1;
+        break;
+      }
+      if (!seen[v]) {
+        seen[v] = 1;
+        queue[qt++] = v;
+      }
+    }
+  }
+  free(seen);
+  free(queue);
+  return cyclic;
+}
+
+static int inline_emit_body(InlineBuf *b, const LangIrFunction *src,
+                            size_t local_base, uint32_t label_base,
+                            uint32_t end_label, int depth) {
+  InlineState *st = b->state;
+  for (size_t i = 0; i < src->n_instrs; i++) {
+    LangIrInstr c = src->instrs[i];
+    switch (c.op) {
+      case LIR_LOAD_LOCAL:
+      case LIR_STORE_LOCAL:
+        if ((size_t)c.a > UINT32_MAX - local_base) {
+          return -1;
+        }
+        c.a = (uint32_t)(local_base + (size_t)c.a);
+        break;
+      case LIR_LABEL:
+      case LIR_JMP:
+      case LIR_JZ:
+      case LIR_JNZ:
+        if ((size_t)c.a > UINT32_MAX - (size_t)label_base) {
+          return -1;
+        }
+        c.a = (uint32_t)((size_t)label_base + (size_t)c.a);
+        break;
+      default:
+        break;
+    }
+    if (c.op == LIR_RET && end_label != LANG_IR_NO_INDEX) {
+      LangIrInstr j;
+      memset(&j, 0, sizeof(j));
+      j.op = LIR_JMP;
+      j.type = LANG_IR_NO_INDEX;
+      j.a = end_label;
+      j.line = c.line;
+      j.col = c.col;
+      c = j;
+    }
+    if (c.op == LIR_CALL) {
+      const LangIrFunction *callee = &st->mod->funcs[c.a];
+      int inline_it = 0;
+      if (!callee->is_extern) {
+        int cyclic = fn_in_call_cycle(st->mod, (size_t)c.a);
+        if (cyclic < 0) {
+          return -1;
+        }
+        if (cyclic) {
+          st->st->inline_rejected_recursive++;
+        } else if (depth >= LANG_IR_INLINE_MAX_DEPTH) {
+          st->st->inline_rejected_depth++;
+        } else if (callee->n_instrs > LANG_IR_INLINE_MAX_CALLEE_INSTRS ||
+                   callee->n_params >
+                       SIZE_MAX - callee->n_instrs ||
+                   callee->n_params + callee->n_instrs >
+                       LANG_IR_INLINE_MAX_ADDED ||
+                   st->sites >= LANG_IR_INLINE_MAX_SITES ||
+                   st->added >
+                       LANG_IR_INLINE_MAX_ADDED -
+                           (callee->n_params + callee->n_instrs) ||
+                   (size_t)callee->n_labels >
+                       (size_t)UINT32_MAX - (size_t)b->next_label - 1u) {
+          st->st->inline_rejected_budget++;
+        } else {
+          inline_it = 1;
+        }
+      }
+      if (inline_it) {
+        size_t base = 0;
+        if (inline_append_locals(b, callee, &base) != 0) {
+          return -1;
+        }
+        uint32_t label_base_c = b->next_label;
+        b->next_label += callee->n_labels;
+        uint32_t end = b->next_label++;
+        for (size_t k = callee->n_params; k > 0; k--) {
+          LangIrInstr store;
+          memset(&store, 0, sizeof(store));
+          store.op = LIR_STORE_LOCAL;
+          store.type = callee->param_types[k - 1u];
+          store.a = (uint32_t)(base + (k - 1u));
+          store.line = c.line;
+          store.col = c.col;
+          if (inline_emit(b, store) != 0) {
+            return -1;
+          }
+        }
+        st->sites++;
+        st->added += callee->n_params + callee->n_instrs;
+        if (inline_emit_body(b, callee, base, label_base_c, end,
+                             depth + 1) != 0) {
+          return -1;
+        }
+        LangIrInstr label;
+        memset(&label, 0, sizeof(label));
+        label.op = LIR_LABEL;
+        label.type = LANG_IR_NO_INDEX;
+        label.a = end;
+        label.line = c.line;
+        label.col = c.col;
+        if (inline_emit(b, label) != 0) {
+          return -1;
+        }
+        continue;
+      }
+    }
+    if (inline_emit(b, c) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int inline_rewrite_function(InlineState *st, LangIrFunction *fn) {
+  InlineBuf b;
+  memset(&b, 0, sizeof(b));
+  b.state = st;
+  b.dst = fn;
+  b.next_label = fn->n_labels;
+  if (inline_buf_init_locals(&b, fn) != 0) {
+    return -1;
+  }
+  size_t sites_before = st->sites;
+  if (inline_emit_body(&b, fn, 0, 0, LANG_IR_NO_INDEX, 0) != 0) {
+    inline_buf_discard(&b);
+    return -1;
+  }
+  if (st->sites == sites_before) {
+    inline_buf_discard(&b);
+    return 0;
+  }
+  for (size_t i = 0; i < fn->n_locals; i++) {
+    free(fn->locals[i].name);
+  }
+  free(fn->locals);
+  free(fn->instrs);
+  fn->locals = b.locals;
+  fn->n_locals = b.n_locals;
+  fn->instrs = b.out;
+  fn->n_instrs = b.n_out;
+  fn->n_labels = b.next_label;
+  b.locals = NULL;
+  b.out = NULL;
+  b.n_locals = 0;
+  b.n_out = 0;
+  inline_buf_discard(&b);
+  return 0;
+}
+
+static int inline_pass(LangIrModule *mod, LangIrOptimizeStats *st) {
+  InlineState state;
+  memset(&state, 0, sizeof(state));
+  state.mod = mod;
+  state.st = st;
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    LangIrFunction *fn = &mod->funcs[fi];
+    if (fn->is_extern) {
+      continue;
+    }
+    if (inline_rewrite_function(&state, fn) != 0) {
+      return -1;
+    }
+  }
+  st->inline_sites += state.sites;
+  st->inline_instrs_added += state.added;
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
 /* Driver                                                                 */
 /* ---------------------------------------------------------------------- */
 
@@ -1349,31 +1691,9 @@ static size_t count_module_instrs(const LangIrModule *mod) {
   return total;
 }
 
-int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
-                                  LangIrIssueList *issues,
-                                  LangIrOptimizeStats *stats) {
-  if (stats != NULL) {
-    memset(stats, 0, sizeof(*stats));
-  }
-  if (issues == NULL) {
-    return 1;
-  }
-  if (opt_level <= 0) {
-    if (stats != NULL) {
-      size_t n = count_module_instrs(mod);
-      stats->instrs_before = n;
-      stats->instrs_after = n;
-    }
-    return 0;
-  }
-  LangIrOptimizeStats local;
-  memset(&local, 0, sizeof(local));
-  local.instrs_before = count_module_instrs(mod);
-  if (verify_pass_boundary(mod, issues) != 0) {
-    return 1;
-  }
-  int any_change = 0;
-  for (int round = 0; round < 4; round++) {
+static int run_cleanup_rounds(LangIrModule *mod, LangIrIssueList *issues,
+                              LangIrOptimizeStats *local, int max_rounds) {
+  for (int round = 0; round < max_rounds; round++) {
     int round_change = 0;
     for (size_t fi = 0; fi < mod->n_funcs; fi++) {
       LangIrFunction *fn = &mod->funcs[fi];
@@ -1384,7 +1704,7 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
         return 1;
       }
       int changed = 0;
-      int rc = const_fold_pass(mod, fn, &changed, &local);
+      int rc = const_fold_pass(mod, fn, &changed, local);
       if (rc != 0) {
         (void)lang_ir_issue_add(issues, "E0000",
                                 fn->name != NULL ? fn->name : "?", SIZE_MAX,
@@ -1426,14 +1746,58 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
       }
       round_change |= changed;
     }
-    if (round_change) {
-      any_change = 1;
-    }
     if (!round_change) {
       break;
     }
   }
-  (void)any_change;
+  return 0;
+}
+
+int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
+                                  LangIrIssueList *issues,
+                                  LangIrOptimizeStats *stats) {
+  if (stats != NULL) {
+    memset(stats, 0, sizeof(*stats));
+  }
+  if (issues == NULL) {
+    return 1;
+  }
+  if (opt_level <= 0) {
+    if (stats != NULL) {
+      size_t n = count_module_instrs(mod);
+      stats->instrs_before = n;
+      stats->instrs_after = n;
+    }
+    return 0;
+  }
+  LangIrOptimizeStats local;
+  memset(&local, 0, sizeof(local));
+  local.instrs_before = count_module_instrs(mod);
+  if (verify_pass_boundary(mod, issues) != 0) {
+    return 1;
+  }
+  if (run_cleanup_rounds(mod, issues, &local, 4) != 0) {
+    return 1;
+  }
+  if (opt_level >= 2) {
+    if (verify_pass_boundary(mod, issues) != 0) {
+      return 1;
+    }
+    size_t sites_before = local.inline_sites;
+    if (inline_pass(mod, &local) != 0) {
+      (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                              "out of memory in optimizer inlining");
+      return 1;
+    }
+    if (verify_pass_boundary(mod, issues) != 0) {
+      return 1;
+    }
+    if (local.inline_sites != sites_before) {
+      if (run_cleanup_rounds(mod, issues, &local, 4) != 0) {
+        return 1;
+      }
+    }
+  }
   local.instrs_after = count_module_instrs(mod);
   if (local.instrs_after < local.instrs_before) {
     local.instrs_removed = local.instrs_before - local.instrs_after;
