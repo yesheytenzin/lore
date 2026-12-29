@@ -3,6 +3,10 @@
 Status key: `[x]` completed in this tree, `[~]` partial/started, `[ ]` not yet
 implemented. Updated 2026-12-29 during the parallel implementation batch.
 
+> Architecture note: the VM is not part of the production architecture. Direct
+> x86-64/ARM64 and LLVM backends are the only code-generation engines; the task
+> list below is scoped to direct + LLVM only.
+
 ## Backend / codegen
 
 - [ ] 1. Extract SSA/register IR from stack IR (liveness, CFG, register allocation)
@@ -19,7 +23,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 12. Linker integration (wild/mold or built-in static linker; relocs/PLT/GOT)
 - [ ] 13. Shared ABI-versioned `librt`: alloc, strings, traps/frames, atomics, threads, channels, tasks
 - [ ] 14. Freestanding `--min-size` profile (no libc/CRT, section GC/ICF, compact layout)
-- [ ] 15. Cross-engine parity: VM oracle vs direct vs LLVM (stdout/exit/traps)
+- [ ] 15. Cross-engine parity: direct vs LLVM (stdout/exit/traps)
 - [ ] 16. Deterministic/reproducible native binaries + debug line info
 - [ ] 17. Delete C backend: remove `src/codegen/emit_c.*`, `lang_emit_c*` APIs, cc fork/exec, C golden tests/build assumptions
 - [ ] 18. Rewrite build docs/README/Makefile/scripts/gate for direct+LLVM only
@@ -27,7 +31,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 ## Language frontend & semantics
 
 - [ ] 19. Generic function calls in native backend
-- [ ] 20. Generic structs/enums + monomorphization in VM/IR/native
+- [ ] 20. Generic structs/enums + monomorphization in IR/direct/LLVM
 - [ ] 21. Generic enum payload construction/matching + destructuring (`Option::Some(x)`)
 - [ ] 22. Payload-binding patterns (`Shape::Circle(r)`); string literal patterns
 - [ ] 23. Recursive aggregate types by value
@@ -39,18 +43,18 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 29. `?` / `??` propagation and `From` conversion semantics
 - [ ] 30. Usable generic `Option`/`Result`; remove `OptionI32`/`ResultI32` shims
 - [ ] 31. `errdefer` semantics; deterministic drop
-- [ ] 32. `defer` in VM + direct/LLVM backends
+- [ ] 32. `defer` in IR + direct/LLVM backends
 - [x] 33. Compound assignment `+= -= *= /= %=`
-- [ ] 34. `goto`, labeled loops, labeled `break`/`continue` in VM/direct/LLVM
+- [ ] 34. `goto`, labeled loops, labeled `break`/`continue` in IR/direct/LLVM
 - [ ] 35. Execute in-language `test "..." { }` declarations
 - [ ] 36. Tuples, function values/closures, variadics
 - [ ] 37. Macros/derive system
 - [ ] 38. Operator overloading (if accepted)
 - [ ] 39. String interpolation `$"..."`; character literals; byte strings completeness
-- [x] 40. `const`/global loading in VM
+- [ ] 40. `const`/global loading in IR/direct/LLVM (previously implemented only for the removed VM scaffold)
 - [x] 41. `lang check` accepting struct constructors (`Point(3,4)`) and builtin prelude
 - [~] 42. Remove `extern "lang"` boilerplate; builtin prelude surface added, full print/println/assert_eq unification pending
-- [ ] 43. Checked narrowing casts; float→int trap parity VM/direct/LLVM
+- [ ] 43. Checked narrowing casts; float→int trap parity direct/LLVM
 - [ ] 44. `unchecked` requires cond precondition, `unchecked impl`, unsafe-op gating enforcement
 - [ ] 45. Module privacy E0371 / `pub` enforcement
 - [ ] 46. `self::`/`super::`, import aliases, wildcards, re-exports
@@ -79,13 +83,13 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 
 ## Safety / ownership / contracts / verification
 
-- [ ] 66. Runtime contract checks (`requires`/`ensures`) in VM/direct/LLVM
+- [ ] 66. Runtime contract checks (`requires`/`ensures`) in IR/direct/LLVM
 - [ ] 67. Runtime refinement enforcement
 - [ ] 68. `lang verify` SMT/Z3 backend
 - [ ] 69. Obligation cache, `--verify-explain`, richer predicate support
 - [ ] 70. Ownership: partial moves, view escape in aggregates, error-path `errdefer` interactions
 - [ ] 71. Waiver registry/policy (`allow_unproved_unchecked`), obligation-site binding across verify/audit
-- [ ] 72. Trap registry expansion beyond R0001–R0003 + VM/direct/LLVM frame/backtrace parity
+- [ ] 72. Trap registry expansion beyond R0001–R0003 + direct/LLVM frame/backtrace parity
 - [ ] 73. Lean/Coq proofs of type/ownership/verifier soundness
 - [ ] 74. TCB audit document
 - [~] 75. Model-checking library, property tests with shrinking, mutation/fuzz harness (deterministic fuzz smoke added)
@@ -140,7 +144,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [~] 112. Nightly full suite + sanitizer matrix; nightly workflow + ASan/UBSan build tests added, TSan suite pending
 - [~] 113. Fuzz targets/corpora (mutation fuzz smoke harness added)
 - [~] 114. Property/mutation testing in gate (fuzz + differential harnesses added)
-- [~] 115. Differential harness VM vs direct vs LLVM over full corpus (VM vs native C backend harness added)
+- [ ] 115. Differential harness direct vs LLVM over full corpus
 - [ ] 116. Golden diagnostics/IR/asm/obj/ELF snapshots
 - [x] 117. Expand conformance suite; run `tests/conformance/codes/*`
 - [x] 118. Remove/make testable skipped E0000 fixture
