@@ -167,6 +167,34 @@ scaffold version and date.
   and stats; retained deterministic `.debug_line`/section metadata, W^X and
   OOM fault-injection coverage.
 
+### M:N runtime, module privacy, contracts, and linker surface pass
+
+- Runtime ABI v5 (`e8eaf72`): bounded M:N task scheduler with configurable
+  worker pool (1–64 workers, default 4), futex FIFO queue, pooled guarded task
+  stacks/TCBs, delayed tasks, one-shot timers, graceful drain/shutdown, stats,
+  and pthread/TSan protocol harness wired into gate (skips if TSan absent);
+  143 exported `lang_rt_*` symbols; v4 symbols and compatibility tests retained.
+- Modules (`ea5ec21`): `pub` privacy enforcement with `E0371`, public-interface
+  leak checks, `self::`/`super::`, import aliases, wildcard imports, and
+  `pub import`/`pub use` re-exports with collision/cycle/missing diagnostics.
+- Contracts/effects (`9b3c7c4`): runtime `requires`/`ensures`/`invariant`/
+  `decreases` checks lowered to `R0004` trap diagnostics across VM and all
+  native backends; contextual `needs`/`provide` clauses with call-site effect
+  checking (`E0370`) and documented structural subset.
+- Linker (`96c9d38`): deterministic `lang link --shared` ELF64 shared objects
+  with `.dynsym/.dynstr/.hash/.rela.dyn/.rela.plt/.plt/.got/.dynamic`,
+  eager `BIND_NOW`, PIC validation, `.so` inputs, and dlopen/ctypes tests.
+- Direct backend (`753667a`): per-function/per-constant ELF sections enabling
+  per-function `--gc-sections`/`--icf` via `lang link`; section-level
+  `size_pass` compact executable layout for direct `--min-size` and PIE.
+- Fast backend (`c314749`): relocatable ELF64 `ET_REL` objects and
+  deterministic GAS assembly emitters wired to `--emit=obj|asm`, including
+  symbols, relocations, debug metadata, and OOM fault-injection tests.
+- ARM64 (`1b89221`): scalar hardware FP/SIMD lowering for f64 arithmetic,
+  comparisons, conversions, and casts with VM/x86-compatible trap semantics.
+- Docs/README/tests updated for ABI v5, shared objects, privacy, contracts,
+  fast object/asm emission, direct sections/size-pass, and hardware FP.
+
 ### Linus-style backend/codegen review fixes
 
 - Source paths now attach to `LangIrModule` and flow into deterministic

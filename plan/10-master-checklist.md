@@ -21,7 +21,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [x] 10. TPDE-style/copy-and-patch fast dev backend (`--backend=fast`, 234 templates, deterministic ELF)
 - [x] 11. LLVM release backend: LLVM IR, LTO, PGO/AutoFDO, BOLT (deterministic pipeline + CLI flags; BOLT gracefully skipped if tool absent)
 - [x] 12. Linker integration (wild/mold or built-in static linker; relocs/PLT/GOT) (`lang link` CLI around built-in static linker)
-- [x] 13. Shared ABI-versioned `librt`: alloc, strings, traps/frames, atomics, threads, channels, tasks (ABI v4 x64/LLVM; LLVM links shared `librt_x64.S`; direct/ARM64/fast use equivalent self-contained helpers; refcounted handles + guarded thread stacks)
+- [x] 13. Shared ABI-versioned `librt`: alloc, strings, traps/frames, atomics, threads, channels, tasks (ABI v5 x64/LLVM; LLVM links shared `librt_x64.S`; direct/ARM64/fast use equivalent self-contained helpers; refcounted handles + guarded thread stacks)
 - [x] 14. Freestanding `--min-size` profile (no libc/CRT, section GC/ICF, compact layout) (`--min-size` IR pass wired to CLI; freestanding direct ELF; standalone section size pass)
 - [x] 15. Cross-engine parity: direct vs LLVM (stdout/exit/traps) (full corpus differential harness direct-vs-LLVM)
 - [x] 16. Deterministic/reproducible native binaries + debug line info (byte-identical direct/LLVM rebuild tests; `.debug_line` in direct objects/executables)
@@ -98,9 +98,9 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 
 - [ ] 76. `chan[T]`, `mutex[T]`, `atomic[T]` types/runtime
 - [ ] 77. `spawn`, `scope`, structured tasks, timers, cancellation
-- [ ] 78. Lock-free bounded channels, futex waits, work-stealing M:N runtime
+- [~] 78. Lock-free bounded channels, futex waits, work-stealing M:N runtime (bounded futex M:N worker-pool tasks, channels, timers delivered in ABI v5; work-stealing scheduling remains)
 - [ ] 79. `Send`/`Share` checks and race-freedom enforcement
-- [ ] 80. TSan concurrency suite in CI/gate
+- [~] 80. TSan concurrency suite in CI/gate (pthread/TSan ABI v5 protocol harness wired into gate with skip-when-unavailable; raw assembly not instrumented)
 - [ ] 81. `sync/tasks` stdlib
 
 ## Standard library

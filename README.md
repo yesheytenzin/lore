@@ -165,9 +165,12 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [ ] Full runtime/memory benchmark corpus vs Rust/C (TPDE fast backend and LLVM LTO/PGO/AutoFDO/BOLT foundations implemented)
 - [ ] 100M-LOC scale run on 64+ cores (script supports `--full`; not run in CI); concurrency/async runtime + TSan suite
 - [x] `lang check` single-file import resolution/linking (`E0340`/`E0341`, imported modules checked)
-- [x] `defer`/`errdefer` cleanup, labeled loops/labeled `break`/`continue`, `?`/`??` propagation, `From` conversions, and deterministic `drop` in IR, VM, and native backends
-- [x] Deterministic DWARF v4 `.debug_line`/`.debug_info`/`.debug_abbrev`/`.debug_str` and `.eh_frame` across native backends; static PIE output
-- [x] Built-in ELF linker CLI (`lang link`; archives, `--gc-sections`, `--icf`/`--min-size`, static PIE, detailed relocation diagnostics), ABI v5 `librt` concurrency runtime (linked by LLVM backend; refcounted handles, guarded stacks, extended atomics/channels/rwlock/condvar/once, timed waits, cancellation wakeups, bounded M:N task worker pool with pooled task stacks/TCBs, delayed tasks, timers, graceful shutdown, pthread/TSan protocol harness), direct-vs-LLVM differential + reproducibility suites
+- [x] `defer`/`errdefer` cleanup, labeled loops/labeled `break`/`continue`, `?`/`??` propagation, `From` conversions, deterministic `drop`, runtime contracts (`R0004`), and `needs`/`provide` effect checks in IR, VM, and native backends
+- [x] Deterministic DWARF v4 `.debug_line`/`.debug_info`/`.debug_abbrev`/`.debug_str` and `.eh_frame` across native backends; static PIE and `--shared` shared-object output
+- [x] Module privacy (`E0371`), `pub` interfaces, `self::`/`super::`, aliases, wildcards, and re-exports
+- [x] Fast backend relocatable objects/GAS assembly (`--emit=obj|asm`), R-only/RW segment separation, and accumulator lowering; ARM64 hardware scalar FP/SIMD f64 lowering
+- [x] Direct per-function/constant ELF sections and `size_pass` compact `--min-size` executable layout
+- [x] Built-in ELF linker CLI (`lang link`; archives, `--gc-sections`, `--icf`/`--min-size`, static PIE, `--shared` shared objects and `.so` inputs, detailed relocation diagnostics), ABI v5 `librt` concurrency runtime (linked by LLVM backend; refcounted handles, guarded stacks, extended atomics/channels/rwlock/condvar/once, timed waits, cancellation wakeups, bounded M:N task worker pool with pooled task stacks/TCBs, delayed tasks, timers, graceful shutdown, pthread/TSan protocol harness), direct-vs-LLVM differential + reproducibility suites
 - [x] runtime contract checks (`requires`/`ensures`/`invariant`/`decreases`) with `R0004` across VM/IR/direct/ARM64/fast/LLVM; effects `needs`/`provide` checking (`E0370`)
 - [ ] generics payloads in IR/VM, traits/impls, FFI execution, package git/registry deps, LSP rename/semantic tokens, self-hosting subset (Phase 6)
 
