@@ -83,6 +83,14 @@ scaffold version and date.
 - Concurrency follow-up (`c05dea7`): task return values/multi-arg spawn support in VM/native shared lowering and `stdlib/sync.lore` + `stdlib/tasks.lore` wrappers.
 - Fast callee-saved liveness allocator (`a2662b6`), AArch64 static/PIE linker (`0723e86`), optimizer 2x unroll/range proofs/Oz peepholes (`304781c`), dedicated timer thread/targeted cancel/worker growth (`9097697`) and concurrency core syntax (`1d6b673`, `2c14dfa`) documented above; gate green with new suites.
 
+- Runtime ABI v6 (`e6bc4d5`): heap/string reclamation API and stats, chunk registry/live counters, validated `lang_rt_str_free`, double-free safety, blocked-worker growth for nested waits, 50 µs cancellation polling with targeted re-wake; GC/stress x64/ARM64 tests (145 exports).
+- AArch64 linker completion (`4b1d7a1`): shared ET_DYN output with dynamic tables/PLT/GOT, dynamic ET_EXEC with PT_INTERP/DT_NEEDED, relocation-aware `--icf`; QEMU/readelf tests.
+- SSE2 vectorization (`038ea74`): safe packed loop fast path for copies, f64 add/sub/mul/div, u64/i64 add/sub with overflow traps, scalar tails and deterministic vectorization stats.
+- Fast cross-block allocator (`7ad4e7d`): CFG-local liveness and function-wide pin homes (callee/caller-saved with spill/reload around clobbers), joins handled via stable homes; aggregate copy benchmark -26% copies/-17% slot traffic.
+- Box[T] indirection (`f6be064`): owned non-null heap boxes, deref load/store/nested lvalues, recursive structs/enums via Box, ownership use-after-move/free checks, VM/IR/direct/ARM64/fast/LLVM lowering, `box_free`.
+- Generic traits/associated types (`3958779`): generic trait bounds/type args, associated type declarations/bindings, generic impls and methods, generic `From` specialization in mono, conformance/error/differential/VM tests.
+- Concurrency/LLVM parity fixes (`b81f31f`, `79ea2b7`, `94f0e52`): auto-select shared runtime for modules with concurrency/Box externs on direct/fast/ARM64, LLVM `fn.addr` and runtime wrapper linking, `%gs` Lang TCB so glibc `%fs` survives hosted LLVM executables, strict-warning build fixes; differential now passes 52/51 skipped/0 failed.
+
 ## [0.0.1-scaffold] — 2026-12-29
 
 ### Added

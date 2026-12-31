@@ -177,6 +177,7 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] Generic/trait monomorphization and concurrency source syntax (`chan[T]`, spawn/scope, mutex/atomic/rwlock, Task[T]) across VM and native useful paths
 - [x] AArch64 built-in linker (ET_REL, static EXEC/PIE, GOT/PLT, QEMU tests), built-in AArch64 shared-runtime linking (no external ld), and fast PIE/shared objects with callee-saved liveness allocator
 - [x] Fixed-size array return types and nested array/field lvalue assignment across VM/IR/native backends; task return values + `stdlib/sync` + `stdlib/tasks`
+- [x] `Box[T]` heap indirection for recursive aggregates, generic traits/associated types/generic impls/From, runtime ABI v6 reclamation API, AArch64 shared/dynamic/ICF linking, SSE2 vectorization, fast cross-block register pins
 - [x] Dynamic executable/CRT/libc linking (`lang link --dynamic`, PT_INTERP/DT_NEEDED/PLT/GOT, system libc and CRT tests), cold `--min-size` layout, and proof-based check elision
 - [x] LLVM ARM64 target builds (`--target=aarch64`, shared `librt_arm64.S`, freestanding clang/lld startup, QEMU tests)
 - [x] Full aggregate DWARF type DIEs, lexical block ranges, richer CFI and `.eh_frame_hdr`
