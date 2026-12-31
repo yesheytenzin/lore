@@ -358,7 +358,8 @@ section = "§10.7"
 grammar = "grammar/grammar.ebnf"
 tests = [
   "tests/conformance/concurrency_core.lore",
-  "tests/conformance/err_concurrency_chan_str.lore",
+  "tests/conformance/concurrency_chan_str_ok.lore",
+  "tests/conformance/err_concurrency_non_send.lore",
   "tests/runtime/test_concurrency.py",
 ]
 

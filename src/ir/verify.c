@@ -481,8 +481,12 @@ static int check_function_structure(const LangIrModule *m, size_t fi,
       case LIR_CAST:
         if (in->type == LANG_IR_NO_INDEX || in->type >= m->n_types ||
             !(lang_ir_type_is_numeric(m, in->type) ||
-              in->type == LIR_T_BOOL)) {
-          v_issue(&c, i, "cast target must be numeric or bool");
+              in->type == LIR_T_BOOL ||
+              m->types[in->type].kind == LIR_T_STR ||
+              m->types[in->type].kind == LIR_T_ARRAY ||
+              m->types[in->type].kind == LIR_T_STRUCT ||
+              m->types[in->type].kind == LIR_T_ENUM)) {
+          v_issue(&c, i, "cast target must be numeric, bool, or pointer-like");
         }
         break;
       case LIR_NOT:
@@ -917,8 +921,14 @@ static int check_function_dataflow(VerifyCtx *c) {
           ok = -1;
           break;
         }
-        if (!(lang_ir_type_is_numeric(m, src_t) || src_t == LIR_T_BOOL)) {
-          v_issue(c, pos, "cast operand must be numeric or bool");
+        int src_ptr = src_t < m->n_types &&
+                      (m->types[src_t].kind == LIR_T_STR ||
+                       m->types[src_t].kind == LIR_T_ARRAY ||
+                       m->types[src_t].kind == LIR_T_STRUCT ||
+                       m->types[src_t].kind == LIR_T_ENUM);
+        if (!(lang_ir_type_is_numeric(m, src_t) || src_t == LIR_T_BOOL ||
+              src_ptr)) {
+          v_issue(c, pos, "cast operand must be numeric, bool, or pointer-like");
           ok = -1;
           break;
         }

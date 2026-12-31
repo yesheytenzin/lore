@@ -1,4 +1,4 @@
-// expect-error: E0200
+// expect-exit: 0
 fn main() -> i32 {
   chan[str] c = chan_new[str](1);
   return 0;

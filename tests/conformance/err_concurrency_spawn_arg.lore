@@ -1,6 +1,7 @@
 // expect-error: E0200
-fn f(x: str) -> i32 { return 0; }
+fn f(x: view i32) -> i32 { return *x; }
 fn main() -> i32 {
-  Task[i32] t = spawn f("x");
+  i32 a = 1;
+  Task[i32] t = spawn f(&a);
   return 0;
 }

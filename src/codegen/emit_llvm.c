@@ -1193,6 +1193,57 @@ static void emit_cast_at(EmitFn *E, size_t d, size_t rdepth,
   int src_signed = (sk == LIR_T_I32 || sk == LIR_T_I64);
   const char *src_ty = src_i64 ? "i64" : "i32";
 
+  /* Aggregate values (strings, arrays, structs, enums) are by-value LLVM
+   * types while the runtime channel/task ABI moves them through an i64
+   * pointer slot.  Materialize the aggregate in heap memory on the way out
+   * (so its lifetime outlives the sender's stack) and load it back through
+   * the pointer on the way in. */
+  {
+    LangIrTypeKind dk = LIR_T_VOID;
+    if (dst_type < m->n_types) {
+      dk = m->types[dst_type].kind;
+    }
+    int src_agg = sk == LIR_T_STR || sk == LIR_T_ARRAY ||
+                  sk == LIR_T_STRUCT || sk == LIR_T_ENUM;
+    int dst_agg = dk == LIR_T_STR || dk == LIR_T_ARRAY ||
+                  dk == LIR_T_STRUCT || dk == LIR_T_ENUM;
+    int dst_i64 = dst_type == LIR_T_I64 || dst_type == LIR_T_U64;
+    if (src_agg && dst_i64) {
+      char sty[128];
+      type_text(m, src_type, sty, sizeof(sty));
+      char gp[32], szp[32], sz0[32], sz1[32], mem[32], res[32];
+      new_temp(E, gp, sizeof(gp));
+      fprintf(E->out, "  %s = getelementptr %s, ptr null, i64 1\n", gp,
+              sty);
+      new_temp(E, szp, sizeof(szp));
+      fprintf(E->out, "  %s = ptrtoint ptr %s to i64\n", szp, gp);
+      new_temp(E, sz0, sizeof(sz0));
+      fprintf(E->out, "  %s = add i64 %s, 8\n", sz0, szp);
+      new_temp(E, sz1, sizeof(sz1));
+      fprintf(E->out, "  %s = call ptr @lang_rt_alloc(i64 %s)\n", sz1,
+              sz0);
+      snprintf(mem, sizeof(mem), "%s", sz1);
+      fprintf(E->out, "  store %s %s, ptr %s\n", sty, x, mem);
+      new_temp(E, res, sizeof(res));
+      fprintf(E->out, "  %s = ptrtoint ptr %s to i64\n", res, mem);
+      char dd[128];
+      type_text(m, dst_type, dd, sizeof(dd));
+      fprintf(E->out, "  store %s %s, ptr %s\n", dd, res, resslot);
+      return;
+    }
+    if (src_i64 && dst_agg) {
+      char dty[128];
+      type_text(m, dst_type, dty, sizeof(dty));
+      char pp[32], res[32];
+      new_temp(E, pp, sizeof(pp));
+      fprintf(E->out, "  %s = inttoptr i64 %s to ptr\n", pp, x);
+      new_temp(E, res, sizeof(res));
+      fprintf(E->out, "  %s = load %s, ptr %s\n", res, dty, pp);
+      fprintf(E->out, "  store %s %s, ptr %s\n", dty, res, resslot);
+      return;
+    }
+  }
+
   /* Checked integer narrowing/signedness casts (R0002 on range violation).
    * Casts inside unchecked blocks keep the legacy truncating conversion. */
   if (!unchecked && lang_type_kind_is_integer(src_kind) &&

@@ -9,6 +9,28 @@ scaffold version and date.
 
 ### Added
 
+- Borrowed/slice views (`3ff8da5`, checklist #23): `view T` / `view mut T`
+  non-null borrowed references and `view [T]` / `view mut [T]` unsized slice
+  views execute in the VM with `&place` / `&mut place`, deref reads/writes,
+  field/index lvalue paths through views, view parameters/returns, reborrows,
+  bounds-checked slice indexing, and dangling/mutation runtime guards
+  (`E0305`/`E0302`); ownership checking rejects temporary borrows and local
+  escapes. Adds `docs/views.md`, conformance/error/VM tests. Native backends
+  still reject view types pending pointer-based lowering.
+- Concurrency aggregate payloads and task values: `chan[T]` and `spawn`
+  payloads/arguments/results now accept any non-void `Send` type (scalars,
+  `str`, arrays, structs, enums) across the VM, direct x86-64 shared runtime,
+  and LLVM. Native channels transfer values through an 8-byte pointer slot to
+  a heap snapshot (sender mutation is not observed); the VM deep-copies on
+  send/recv and task completion. IR/SSA/verify/direct/ARM64 analysis allow
+  pointer-like cast bridges for boxed spawn arguments and `join_value`
+  results; the LLVM backend materializes by-value aggregates on the heap for
+  `aggregate -> i64` casts and reloads them for `i64 -> aggregate`. Spawn
+  supports up to six Send arguments, and `join_value`/`join_timeout_value`
+  return strings/aggregates. Driver check-cache records bumped to `LDR3` so
+  stale diagnostics from older compiler semantics are invalidated. Extends
+  `tests/runtime/test_concurrency.py` (VM/direct/LLVM aggregate parity),
+  conformance fixtures, `spec/concurrency.md` §10.0, and checklist #76/#77.
 - Generic traits/impls and associated types (checklist #26/#29): traits may
   declare type parameters, associated types (`type Item;`) and bounds with
   type arguments; impls may be generic (`impl[T] Convert[T] for Boxed[T]`),

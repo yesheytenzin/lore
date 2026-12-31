@@ -96,8 +96,8 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 
 ## Concurrency / async
 
-- [~] 76. `chan[T]`, `mutex[T]`, `atomic[T]` types/runtime (core built-in generic handle types + ABI v5 lowering in VM and direct x86-64 shared runtime; scalar channel payloads only; aggregate payloads/guards pending)
-- [~] 77. `spawn`, `scope`, structured tasks, timers, cancellation (spawn/join/cancel, scope auto-join, sleep/monotonic/timed ops implemented in VM + direct x86-64 shared runtime; task return transfer, delayed spawn and timer-handle callbacks pending)
+- [~] 76. `chan[T]`, `mutex[T]`, `atomic[T]` types/runtime (core built-in generic handle types + ABI v6 lowering in VM, direct x86-64 shared runtime and LLVM; channel payloads accept any non-void Send type including strings, arrays, structs and enums with heap-snapshot/pointer-slot transfer; mutex/rwlock embedded payload guards remain pending)
+- [~] 77. `spawn`, `scope`, structured tasks, timers, cancellation (spawn with up to six Send arguments, join/join_value/cancel, scope auto-join, sleep/monotonic/timed ops implemented in VM + direct x86-64 shared runtime + LLVM; task return values transfer any non-void Send type via join_value/join_timeout_value; delayed spawn, closures and timer-handle callbacks pending)
 - [~] 78. Lock-free bounded channels, futex waits, work-stealing M:N runtime (futex M:N per-worker-queue work-stealing scheduler, bounded/try/timed channels, timers, pooled stacks, 65536-slot handle hinting in ABI v5; channel internals still use the runtime spinlock rather than a strictly lock-free queue)
 - [~] 79. `Send`/`Share` checks and race-freedom enforcement (recursive Send checks for chan/mutex/atomic/rwlock/Task and send-bound diagnostics; generic trait-impl Share checking pending)
 - [~] 80. TSan concurrency suite in CI/gate (pthread/TSan ABI v5 protocol harness wired into gate with skip-when-unavailable; raw assembly not instrumented)

@@ -3798,6 +3798,10 @@ static int ir_task_result_transferable(const LangIrModule *m, uint32_t t) {
     case LIR_T_I64:
     case LIR_T_U32:
     case LIR_T_U64:
+    case LIR_T_STR:
+    case LIR_T_ARRAY:
+    case LIR_T_STRUCT:
+    case LIR_T_ENUM:
       return 1;
     default:
       return 0;

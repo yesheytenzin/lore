@@ -11,6 +11,7 @@ Linux; other hosts still run the VM/check assertions and skip native.
 """
 from __future__ import annotations
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -139,13 +140,60 @@ true
 true
 """
 
+AGG_PROGRAM = r'''
+struct Pair { a: i32, b: i32 }
+fn push_str(ch: chan[str]) -> i32 {
+  chan_send(ch, "hello");
+  return 0;
+}
+fn push_pair(ch: chan[Pair]) -> i32 {
+  chan_send(ch, Pair(3, 4));
+  return 0;
+}
+fn echo_str(s: str) -> str { return s; }
+fn add_pair(p: Pair) -> i32 { return p.a + p.b; }
+
+fn main() -> i32 {
+  chan[str] cs = chan_new[str](1);
+  scope { spawn push_str(cs); }
+  str s = chan_recv(cs);
+  print_str(s); print_nl();
+
+  chan[Pair] cp = chan_new[Pair](1);
+  scope { spawn push_pair(cp); }
+  Pair q = chan_recv(cp);
+  print_i32(q.a); print_nl();
+  print_i32(q.b); print_nl();
+
+  Task[str] t = spawn echo_str("task");
+  str out = "";
+  print_bool(join_value(t, out)); print_nl();
+  print_str(out); print_nl();
+
+  Task[i32] t2 = spawn add_pair(Pair(5, 6));
+  i32 sum = 0;
+  print_bool(join_value(t2, sum)); print_nl();
+  print_i32(sum); print_nl();
+  return 0;
+}
+'''
+
+AGG_EXPECTED = """hello
+3
+4
+true
+task
+true
+11
+"""
+
 ERROR_CASES = [
-    ("""fn main() -> i32 { chan[str] c = chan_new[str](1); return 0; }""",
-     "E0200"),
     ("""fn main() -> i32 { chan[fn()] c = chan_new[fn()](1); return 0; }""",
      "E0200"),
-    ("""fn f(x: str) -> i32 { return 0; }
-fn main() -> i32 { Task[i32] t = spawn f("x"); return 0; }""",
+    ("""fn main() -> i32 { chan[void] c = chan_new[void](1); return 0; }""",
+     "E0200"),
+    ("""fn f(x: view i32) -> i32 { return *x; }
+fn main() -> i32 { i32 a = 1; Task[i32] t = spawn f(&a); return 0; }""",
      "E0200"),
     ("""fn main() -> i32 { chan_new[i32](); return 0; }""",
      "E0201"),
@@ -190,6 +238,33 @@ def main() -> int:
                 raise AssertionError(
                     f"native output mismatch:\n--- expected ---\n{EXPECTED}"
                     f"--- got ---\n{nat.stdout}")
+        agg = tdp / "conc_agg.lore"
+        agg.write_text(AGG_PROGRAM, encoding="utf-8")
+        must_ok([LANG, "check", str(agg)])
+        vm = must_ok([LANG, "run", str(agg)])
+        if vm.stdout != AGG_EXPECTED:
+            raise AssertionError(
+                f"VM aggregate output mismatch:\n--- expected ---\n"
+                f"{AGG_EXPECTED}--- got ---\n{vm.stdout}")
+        if platform.system() == "Linux" and platform.machine() in (
+                "x86_64", "AMD64"):
+            out = tdp / "conc_agg.bin"
+            must_ok([LANG, "build", "--runtime=shared", str(agg), "-o",
+                     str(out)])
+            nat = must_ok([out])
+            if nat.stdout != AGG_EXPECTED:
+                raise AssertionError(
+                    f"native aggregate output mismatch:\n--- expected ---\n"
+                    f"{AGG_EXPECTED}--- got ---\n{nat.stdout}")
+            if shutil.which("clang"):
+                out = tdp / "conc_agg_llvm.bin"
+                must_ok([LANG, "build", "--backend=llvm", str(agg), "-o",
+                         str(out)])
+                llvm = must_ok([out])
+                if llvm.stdout != AGG_EXPECTED:
+                    raise AssertionError(
+                        f"LLVM aggregate output mismatch:\n--- expected ---\n"
+                        f"{AGG_EXPECTED}--- got ---\n{llvm.stdout}")
         for i, (code, want) in enumerate(ERROR_CASES):
             bad = tdp / f"bad{i}.lore"
             bad.write_text(code, encoding="utf-8")

@@ -614,8 +614,8 @@ static LangType *sema_resolve_type(Sema *s, LangType *t) {
             char ab[128];
             lang_type_format(arg, ab, sizeof(ab));
             sema_error(s, t->span, "E0200",
-                       "channel element type '%s' must be an integer, bool, "
-                       "or handle", ab);
+                       "channel element type '%s' must satisfy Send and be "
+                       "non-void", ab);
             return NULL;
           }
           return t;
@@ -1272,23 +1272,21 @@ static int sema_check_expected(Sema *s, LangType *expected, LangType *actual,
 }
 
 
-/* Channel payload layout is a single 64-bit scalar slot in the core ABI:
- * integers, bool, and built-in handle types are supported. */
+/* Channel payloads use one 8-byte slot in the native ABI (direct x64/ARM64
+ * represent strings, arrays, structs, and enums as pointers to heap blocks,
+ * and the LLVM backend bridges by-value aggregates through a heap cell) and
+ * full value copies in the VM. Any non-void Send type is transferable. */
 static int sema_type_is_chan_elem(Sema *s, const LangType *t) {
-  if (t == NULL || t->is_view) {
+  if (t == NULL || t->kind == LANG_TYPE_VOID || t->is_view) {
+    return 0;
+  }
+  if (t->kind == LANG_TYPE_FN) {
     return 0;
   }
   if (sema_type_is_generic_param((Sema *)s, t)) {
     return 1;
   }
-  if (t->kind == LANG_TYPE_NAMED) {
-    LangBuiltinGeneric bg = LANG_BG_NONE;
-    return lang_type_is_builtin_generic(t, &bg);
-  }
-  if (t->kind == LANG_TYPE_BOOL) {
-    return 1;
-  }
-  return lang_type_kind_is_integer(t->kind);
+  return sema_type_is_send(s, t, 0);
 }
 
 /* True when a type may cross a concurrency boundary (Send). Primitives and
@@ -1581,8 +1579,8 @@ static LangType *sema_check_concurrency_call(Sema *s, LangExpr *e,
       char eb[128];
       lang_type_format(elem, eb, sizeof(eb));
       sema_error(s, e->span, "E0200",
-                 "channel element type '%s' must be an integer, bool, or "
-                 "handle", eb);
+                 "channel element type '%s' must satisfy Send and be "
+                 "non-void", eb);
       return NULL;
     }
     return sema_special_named(s, "chan", elem, e->span);
@@ -1999,7 +1997,7 @@ static LangType *sema_check_concurrency_call(Sema *s, LangExpr *e,
       lang_type_format(payload, pb, sizeof(pb));
       sema_error(s, e->span, "E0200",
                  "task result type '%s' cannot be transferred; join_value "
-                 "requires an integer, bool, or handle result", pb);
+                 "requires a non-void Send result", pb);
       return NULL;
     }
     return b;
@@ -3437,16 +3435,13 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       }
       for (size_t ai = 0; ai < inner->as.call.n_args; ai++) {
         LangType *at = inner->as.call.args[ai]->type;
-        LangBuiltinGeneric bg = LANG_BG_NONE;
-        int ok = at != NULL &&
-                 (lang_type_is_integer(at) ||
-                  at->kind == LANG_TYPE_BOOL ||
-                  lang_type_is_builtin_generic(at, &bg));
+        int ok = at != NULL && at->kind != LANG_TYPE_VOID &&
+                 sema_type_is_chan_elem(s, at);
         if (!ok) {
           char ab[128];
           lang_type_format(at, ab, sizeof(ab));
           sema_error(s, inner->as.call.args[ai]->span, "E0200",
-                     "'spawn' argument must be an integer, bool, or handle, "
+                     "'spawn' argument must satisfy Send and be non-void, "
                      "found '%s'", ab);
           return NULL;
         }

@@ -29,7 +29,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#define DRIVER_REC_VERSION 2u
+#define DRIVER_REC_VERSION 3u
 #define DRIVER_IDX_VERSION 1u
 #define DRIVER_CACHE_KIND 2u
 #define DRIVER_STORE_SUBDIR ".lang/store"
@@ -463,7 +463,7 @@ static int serialize_record(const CachedRec *rec, unsigned char **out,
                             size_t *out_len) {
   ByteBuf b;
   memset(&b, 0, sizeof(b));
-  bb_bytes(&b, "LDR2", 4);
+  bb_bytes(&b, "LDR3", 4);
   bb_u32(&b, DRIVER_REC_VERSION);
   bb_bytes(&b, rec->content_hash, 32);
   bb_bytes(&b, rec->iface_hash, 32);
@@ -498,7 +498,7 @@ static CachedRec *deserialize_record(const unsigned char *data, size_t len) {
   r.pos = 0;
   r.bad = 0;
   char magic[4];
-  if (!rd_bytes(&r, magic, 4) || memcmp(magic, "LDR2", 4) != 0) {
+  if (!rd_bytes(&r, magic, 4) || memcmp(magic, "LDR3", 4) != 0) {
     return NULL;
   }
   if (rd_u32(&r) != DRIVER_REC_VERSION) {

@@ -2002,9 +2002,14 @@ static int analyze_function(const LangIrModule *mod,
       }
       case LIR_CAST: {
         uint32_t src_t = LANG_IR_NO_INDEX;
+        int dst_ptr = in->type < mod->n_types &&
+                      (mod->types[in->type].kind == LIR_T_STR ||
+                       mod->types[in->type].kind == LIR_T_ARRAY ||
+                       mod->types[in->type].kind == LIR_T_STRUCT ||
+                       mod->types[in->type].kind == LIR_T_ENUM);
         if (in->type >= mod->n_types ||
             !(lang_ir_type_is_numeric(mod, in->type) ||
-              in->type == LIR_T_BOOL)) {
+              in->type == LIR_T_BOOL || dst_ptr)) {
           analysis_issue(issues, fn, pos, "cast target must be numeric or bool");
           rc = 1;
           type_ok = 0;
@@ -2015,7 +2020,13 @@ static int analyze_function(const LangIrModule *mod,
           type_ok = 0;
           break;
         }
-        if (!(lang_ir_type_is_numeric(mod, src_t) || src_t == LIR_T_BOOL)) {
+        int src_ptr = src_t < mod->n_types &&
+                      (mod->types[src_t].kind == LIR_T_STR ||
+                       mod->types[src_t].kind == LIR_T_ARRAY ||
+                       mod->types[src_t].kind == LIR_T_STRUCT ||
+                       mod->types[src_t].kind == LIR_T_ENUM);
+        if (!(lang_ir_type_is_numeric(mod, src_t) || src_t == LIR_T_BOOL ||
+              src_ptr)) {
           analysis_issue(issues, fn, pos,
                          "cast operand must be numeric or bool");
           rc = 1;

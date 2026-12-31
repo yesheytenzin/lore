@@ -14,13 +14,14 @@ normative surface, checked by `lang check` and executed by the VM, direct
 x86-64 native builds with `--runtime=shared`, and the shared ABI v5 runtime:
 
 - **Types**: `chan[T]`, `mutex[T]`, `atomic[T]`, `rwlock[T]`, and `Task[T]`
-  are built-in generic opaque-handle types. `chan[T]` currently requires a
-  scalar payload `T` (integer, `bool`, or handle) because the core ABI channel
-  slot is one 64-bit scalar; `str`/aggregate/view/function payloads are
-  rejected with `E0200`. Send bounds are enforced recursively for wrappers
-  (`chan`, `mutex`, `atomic`, `rwlock`, `Task`): raw views and function types
-  fail `Send`, while scalar/str/array/user aggregate types are checked
-  recursively.
+  are built-in generic opaque-handle types. Channel and spawn payload/result
+  types must be non-`void` and satisfy `Send`: scalars, strings, arrays, and
+  user structs/enums whose fields are `Send` are accepted; raw views,
+  function types, and `void` are rejected with `E0200`. On native backends
+  scalar/string/aggregate values cross the ABI channel slot as an 8-byte
+  pointer to a heap snapshot (so sender mutation after send is not observed);
+  the VM deep-copies values on send/recv. Send bounds are enforced
+  recursively for wrappers (`chan`, `mutex`, `atomic`, `rwlock`, `Task`).
 - **Channels**: `chan_new[T](capacity)`, `chan_send(ch, v)`,
   `chan_try_send(ch, v)`, `chan_send_timeout(ch, v, ns)`,
   `chan_recv(ch)`, `chan_try_recv(ch, out_var)`,
@@ -29,11 +30,13 @@ x86-64 native builds with `--runtime=shared`, and the shared ABI v5 runtime:
   local variable and return `bool` (true on success). Channels are bounded in
   the native runtime; the VM emulates the same capacity/try semantics
   deterministically without threads.
-- **Spawn and tasks**: expression `spawn f()` or `spawn f(arg)` where `f` is a
-  declared non-extern function and the optional single argument is a scalar
-  integer, `bool`, or handle (passed through the runtime's one `void *arg`
-  slot); the result is `Task[R]`. Builtins `join(t)`, `join_timeout(t, ns)`,
-  `cancel(t)`, `task_cancelled()`, `task_yield()` return `bool`.
+- **Spawn and tasks**: expression `spawn f(args...)` where `f` is a declared
+  non-extern function and each argument is a non-void `Send` value (up to six
+  arguments packed into a runtime box); the result is `Task[R]`. Task results
+  of any non-void `Send` type (including `str`, arrays, structs, and enums) are
+  returned via `join_value(t, out)` / `join_timeout_value(t, ns, out)`;
+  `join(t)`, `join_timeout(t, ns)`, `cancel(t)`, `task_cancelled()`, and
+  `task_yield()` return `bool`.
 - **Structured scope**: `scope { ... }` joins all tasks spawned directly
   inside the block on normal fallthrough, `return`, `break`, and `continue`.
   A spawn site whose block is re-entered joins its previous pending handle
@@ -55,17 +58,15 @@ x86-64 native builds with `--runtime=shared`, and the shared ABI v5 runtime:
   operations lower to the ABI v5 timing/cancellation surface.
 
 Known gaps retained for follow-up work (documented rather than silent):
-aggregate/string channel payloads and channel-end linear types; task return
-value transfer (runtime task entries return `void` in ABI v5, so `join`
-currently yields completion status only); multi-argument spawn closures;
-`mutex[T]`/`rwlock[T]` embedded payload guards; async `race`/`parallel`
-combinators; runtime timer-handle callbacks (`lang_rt_timer_*`) and delayed
-spawn syntax; `sync`/`tasks` stdlib modules; full typer-level `Send`/`Share`
-trait-impl validation beyond the recursive built-in check; and native lowering
-for `fast`, AArch64, LLVM, and inline-runtime builds (concurrency uses the
-direct x86-64 backend with `--runtime=shared`; its adapter shim supplies the
-scalar channel/atomic wrappers). The VM runs the same core subset with
-deterministic cooperative task draining.
+channel-end linear types; spawn closures/captures (`spawn f(...)` takes a
+direct call with up to six arguments); `mutex[T]`/`rwlock[T]` embedded payload
+guards; async `race`/`parallel` combinators; runtime timer-handle callbacks
+(`lang_rt_timer_*`) and delayed spawn syntax; `sync`/`tasks` stdlib modules;
+full typer-level `Send`/`Share` trait-impl validation beyond the recursive
+built-in check; and native lowering for `fast`, AArch64, and inline-runtime
+builds (concurrency uses the shared runtime on direct x86-64 and LLVM; the
+direct adapter shim supplies the channel/atomic wrappers). The VM runs the
+same core subset with deterministic cooperative task draining.
 
 ## §10.1 Structured concurrency model
 

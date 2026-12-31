@@ -89,7 +89,7 @@ typedef struct Binding {
 } Binding;
 
 typedef struct VmMsg {
-  uint64_t bits;
+  Value value;
   struct VmMsg *next;
 } VmMsg;
 
@@ -193,6 +193,7 @@ static Flow exec_block(LangVm *vm, const LangBlock *blk);
 static Flow exec_stmt(LangVm *vm, const LangStmt *st);
 static int vm_coerce(LangVm *vm, Value *v, const LangType *t, LangSpan span);
 static int value_copy(LangVm *vm, const Value *src, Value *dst);
+static Value zero_value(LangVm *vm, const LangType *raw_t);
 
 static Flow take_pending(LangVm *vm) {
   Flow f = (Flow)vm->pending_flow;
@@ -1992,7 +1993,11 @@ static int vm_run_task(LangVm *vm, VmTask *t) {
   Value ret = unit_value();
   int rc = invoke_function(vm, t->fn, NULL, t->args, t->nargs, &ret);
   vm->current_task = saved;
-  t->result = ret;
+  if (rc == 0) {
+    if (value_copy(vm, &ret, &t->result) != 0) {
+      return -1;
+    }
+  }
   t->state = 2;
   return rc;
 }
@@ -2209,7 +2214,10 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
     if (m == NULL) {
       return EVAL_ABORT;
     }
-    m->bits = valv.as.u;
+    memset(m, 0, sizeof(*m));
+    if (value_copy(vm, &valv, &m->value) != 0) {
+      return EVAL_ABORT;
+    }
     m->next = NULL;
     if (c->tail != NULL) {
       c->tail->next = m;
@@ -2229,6 +2237,8 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
       return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
     }
     VmChan *c = (VmChan *)(uintptr_t)chv.as.u;
+    const LangType *et = c != NULL && c->elem_type != NULL ? c->elem_type
+                                                           : expect;
     if (c == NULL) {
       *out = vm_default_scalar(vm, expect);
       return EVAL_OK;
@@ -2239,8 +2249,10 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
       }
     }
     if (c->head == NULL) {
-      *out = vm_default_scalar(vm, c->elem_type != NULL ? c->elem_type
-                                                        : expect);
+      *out = zero_value(vm, et);
+      if (vm_coerce(vm, out, et, e->span) != 0) {
+        return EVAL_ABORT;
+      }
       return EVAL_OK;
     }
     VmMsg *m = c->head;
@@ -2251,9 +2263,9 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
     if (c->count > 0) {
       c->count--;
     }
-    *out = vm_scalar_from_bits(vm, c->elem_type != NULL ? c->elem_type
-                                                        : expect,
-                               m->bits);
+    if (value_copy(vm, &m->value, out) != 0) {
+      return EVAL_ABORT;
+    }
     return EVAL_OK;
   }
   if (strcmp(name, "chan_try_recv") == 0 ||
@@ -2308,7 +2320,10 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
                                               : (b->decl_type != NULL
                                                      ? b->decl_type
                                                      : oute->type);
-    b->val = vm_scalar_from_bits(vm, ot, m->bits);
+    (void)ot;
+    if (value_copy(vm, &m->value, &b->val) != 0) {
+      return EVAL_ABORT;
+    }
     out->kind = VK_BOOL;
     out->as.b = 1;
     return EVAL_OK;

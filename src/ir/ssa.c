@@ -374,8 +374,12 @@ static int ssa_validate_structure(const LangIrModule *mod, size_t fi,
       case LIR_CAST:
         if (in->type == LANG_IR_NO_INDEX || in->type >= mod->n_types ||
             !(lang_ir_type_is_numeric(mod, in->type) ||
-              in->type == LIR_T_BOOL)) {
-          ssa_issue(issues, fname, i, "cast target must be numeric or bool");
+              in->type == LIR_T_BOOL ||
+              mod->types[in->type].kind == LIR_T_STR ||
+              mod->types[in->type].kind == LIR_T_ARRAY ||
+              mod->types[in->type].kind == LIR_T_STRUCT ||
+              mod->types[in->type].kind == LIR_T_ENUM)) {
+          ssa_issue(issues, fname, i, "cast target must be numeric, bool, or pointer-like");
         }
         break;
       case LIR_NOT:
@@ -1332,12 +1336,32 @@ int lang_ssa_validate_cfg(const LangIrModule *mod, LangSsaCfg *cfg,
           if (val_pop_any(&vc, &src_t, i) != 0) {
             goto block_bad;
           }
-          if (!(lang_ir_type_is_numeric(mod, src_t) ||
-                src_t == LIR_T_BOOL)) {
+          int src_ptr = src_t < mod->n_types &&
+                        (mod->types[src_t].kind == LIR_T_STR ||
+                         mod->types[src_t].kind == LIR_T_ARRAY ||
+                         mod->types[src_t].kind == LIR_T_STRUCT ||
+                         mod->types[src_t].kind == LIR_T_ENUM);
+          int dst_ptr = in->type < mod->n_types &&
+                        (mod->types[in->type].kind == LIR_T_STR ||
+                         mod->types[in->type].kind == LIR_T_ARRAY ||
+                         mod->types[in->type].kind == LIR_T_STRUCT ||
+                         mod->types[in->type].kind == LIR_T_ENUM);
+          int src_ok = lang_ir_type_is_numeric(mod, src_t) ||
+                       src_t == LIR_T_BOOL || src_ptr ||
+                       src_t == LIR_T_I64 || src_t == LIR_T_U64;
+          int dst_ok = lang_ir_type_is_numeric(mod, in->type) ||
+                       in->type == LIR_T_BOOL || dst_ptr;
+          if (!src_ok || !dst_ok || (src_ptr && !dst_ptr &&
+                                     in->type != LIR_T_I64 &&
+                                     in->type != LIR_T_U64) ||
+              (dst_ptr && !src_ptr && src_t != LIR_T_I64 &&
+               src_t != LIR_T_U64)) {
             char sb[64];
+            char db[64];
             lang_ir_type_format(mod, src_t, sb, sizeof(sb));
+            lang_ir_type_format(mod, in->type, db, sizeof(db));
             ssa_issue(issues, fname, i,
-                      "cast operand must be numeric or bool, found %s", sb);
+                      "invalid cast from %s to %s", sb, db);
             vc.bad = 1;
             goto block_bad;
           }
