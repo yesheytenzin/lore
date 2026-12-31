@@ -182,7 +182,8 @@
 /* Mutex layout (allocated with lang_rt_alloc). */
 .equ MUTEX_REF, 0
 .equ MUTEX_WORD, 8
-.equ MUTEX_STRUCT_BYTES, 16
+.equ MUTEX_OWNER, 16        /* u32: tid of the owning thread (0 = none) */
+.equ MUTEX_STRUCT_BYTES, 32
 .equ MUTEX_WAITER, 2
 .equ MUTEX_DESTROYED, 0x80000000
 
@@ -2929,6 +2930,7 @@ DEFUN lang_rt_mutex_create
     mov x1, #1
     str x1, [x19, #OBJ_REF]
     str wzr, [x19, #MUTEX_WORD]
+    str wzr, [x19, #MUTEX_OWNER]
     LOAD_ADDR x0, lang_rt_mutex_handles
     mov x1, x19
     bl .Lhandle_insert
@@ -2971,25 +2973,53 @@ ENDF lang_rt_mutex_lock_timeout
     stp x19, x20, [sp, #-16]!
     stp x21, x22, [sp, #-16]!
     stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
     mov w21, w2
     mov x22, x1
     LOAD_ADDR x1, lang_rt_mutex_handles
     bl .Lhandle_acquire
     cbz x0, .Lml_invalid
     mov x19, x0
+    mov w26, #0
+    tbz x22, #63, .Lml_finite
+    mov w26, #1             /* infinite wait requested */
+.Lml_finite:
     mov x0, x22
     bl .Ltimeout_deadline
     tbnz x0, #63, .Lml_badtime
     mov x20, x0             /* deadline */
     mov x22, #0             /* result */
+    /* Self-deadlock diagnostics: remember this thread's tid (advisory
+     * owner word) so re-locking a mutex the current thread owns reports
+     * -EDEADLK instead of blocking forever.  Only deadline-free waits
+     * (timeout_ns < 0) do so; timed waits keep their -ETIMEDOUT contract.
+     * Only the owner ever stores its own tid, so a stale value can suppress
+     * the diagnostic but never cause a false one. */
+    mov x8, #SYS_GETTID
+    svc #0
+    mov w25, w0
+    ldr w23, [x19, #MUTEX_WORD]
+    tbnz w23, #31, .Lml_destroyed
+    tst w23, #1
+    b.eq .Lml_try_acquire
+    ldr w24, [x19, #MUTEX_OWNER]
+    cmp w24, w25
+    b.ne .Lml_try_acquire
+    cbnz w26, .Lml_selfdead
+.Lml_try_acquire:
     add x0, x19, #MUTEX_WORD
     mov w1, #0
     mov w2, #1
     bl .Lcas32
-    cbz w0, .Lml_release
+    cbz w0, .Lml_owned
 .Lml_contend:
     tbnz w0, #31, .Lml_destroyed
     cbz w0, .Lml_try_wait_acquire
+    ldr w24, [x19, #MUTEX_OWNER]
+    cmp w24, w25
+    b.ne .Lml_not_owner
+    cbnz w26, .Lml_selfdead
+.Lml_not_owner:
     mov w23, w0             /* expected */
     orr w24, w23, #MUTEX_WAITER
     add x0, x19, #MUTEX_WORD
@@ -3011,8 +3041,14 @@ ENDF lang_rt_mutex_lock_timeout
     mov w1, #0
     mov w2, #3
     bl .Lcas32
-    cbz w0, .Lml_release
+    cbz w0, .Lml_owned
     b .Lml_contend
+.Lml_owned:
+    str w25, [x19, #MUTEX_OWNER]
+    b .Lml_release
+.Lml_selfdead:
+    mov x22, #-ERR_EDEADLK
+    b .Lml_release
 .Lml_wait_err:
     mov x22, x0
     b .Lml_release
@@ -3034,6 +3070,7 @@ ENDF lang_rt_mutex_lock_timeout
 .Lml_invalid:
     mov x0, #-ERR_EINVAL
 .Lml_done:
+    ldp x25, x26, [sp], #16
     ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x19, x20, [sp], #16
@@ -3055,9 +3092,14 @@ DEFUN lang_rt_mutex_trylock
     bl .Lcas32
     cbz w0, .Lmt_ok
     tbnz w0, #31, .Lmt_destroyed
+    /* A non-recursive mutex reports -EBUSY even for its owner;
+     * lock()/lock_timeout() report -EDEADLK instead. */
     mov x20, #-ERR_EBUSY
     b .Lmt_release
 .Lmt_ok:
+    mov x8, #SYS_GETTID
+    svc #0
+    str w0, [x19, #MUTEX_OWNER]
     mov x20, #0
     b .Lmt_release
 .Lmt_destroyed:
@@ -3089,6 +3131,8 @@ DEFUN lang_rt_mutex_unlock
 .Lmu_retry:
     ldr w20, [x19, #MUTEX_WORD]
     tbnz w20, #31, .Lmu_destroyed
+    /* Clear ownership before publishing the unlocked word. */
+    str wzr, [x19, #MUTEX_OWNER]
     add x0, x19, #MUTEX_WORD
     mov w1, w20
     mov w2, #0

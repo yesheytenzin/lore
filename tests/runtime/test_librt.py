@@ -261,6 +261,7 @@ def main():
             ("N", 0, b"chan2-ok\n", b""),
             ("W", 0, b"rwlock-ok\n", b""),
             ("V", 0, b"sync-ok\n", b""),
+            ("E", 0, b"selfdead-ok\n", b""),
             ("R", 0, b"race-ok\n", b""),
             ("t", 101, b"", b"lang: runtime error [R0001]: boom\n"),
             ("f", 101, b"",

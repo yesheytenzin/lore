@@ -38,6 +38,8 @@
     .ascii "rwlock-ok\n"
 .Lstr_sync_ok:
     .ascii "sync-ok\n"
+.Lstr_selfdl_ok:
+    .ascii "selfdead-ok\n"
 
 .Lstr_hi:
     .ascii "hi"
@@ -149,6 +151,8 @@ _start:
     je .Lmode_rwlock
     cmpl $0x56, %eax           /* 'V' condvar/once */
     je .Lmode_sync
+    cmpl $0x45, %eax           /* 'E' mutex self-deadlock diagnostics */
+    je .Lmode_selfdead
     jmp .Lusage
 
 .Lsuccess:
@@ -815,6 +819,59 @@ _start:
     jne .Lfail
     leaq .Lstr_mutex_ok(%rip), %rdi
     movl $9, %esi
+    call lang_rt_print_str
+    jmp .Lsuccess
+
+/* ---- 'E': mutex ownership / self-deadlock diagnostics ---------------- */
+/* A thread that re-locks a mutex it already owns must get -EDEADLK from
+ * lock()/lock_timeout() instead of blocking forever, while trylock() keeps
+ * reporting -EBUSY and an unlocked mutex remains fully usable. */
+.Lmode_selfdead:
+    call lang_rt_mutex_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    call lang_rt_mutex_lock
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_lock
+    cmpq $-35, %rax           /* -EDEADLK */
+    jne .Lfail
+    movq %r12, %rdi
+    movq $-1, %rsi
+    call lang_rt_mutex_lock_timeout
+    cmpq $-35, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    movq $0, %rsi
+    call lang_rt_mutex_lock_timeout
+    cmpq $-110, %rax          /* timed waits keep -ETIMEDOUT */
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_trylock
+    cmpq $-16, %rax           /* -EBUSY */
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    /* Ownership was cleared: locking again succeeds and unlocks cleanly. */
+    movq %r12, %rdi
+    call lang_rt_mutex_lock
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    leaq .Lstr_selfdl_ok(%rip), %rdi
+    movl $12, %esi
     call lang_rt_print_str
     jmp .Lsuccess
 

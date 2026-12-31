@@ -192,7 +192,9 @@
 .equ MUTEX_REF, 0           /* u64 atomic reference count (OBJ_REF) */
 .equ MUTEX_WORD, 8          /* u32: 0 unlocked, 1 locked, 3 locked+waiters,
                              * 0x80000000 destroyed sentinel */
-.equ MUTEX_STRUCT_BYTES, 16
+.equ MUTEX_OWNER, 16        /* u32: tid of the owning thread (0 = none);
+                             * self-deadlock diagnostics only */
+.equ MUTEX_STRUCT_BYTES, 32
 .equ MUTEX_WAITER, 2
 .equ MUTEX_DESTROYED, 0x80000000
 
@@ -3029,6 +3031,7 @@ lang_rt_mutex_create:
     movq %rax, %rbx
     movq $1, OBJ_REF(%rbx)
     movl $0, MUTEX_WORD(%rbx)
+    movl $0, MUTEX_OWNER(%rbx)
     leaq lang_rt_mutex_handles(%rip), %rdi
     movq %rbx, %rsi
     call .Lhandle_insert
@@ -3072,7 +3075,7 @@ lang_rt_mutex_lock_timeout:
     pushq %r12
     pushq %r13
     pushq %r14
-    subq $8, %rsp
+    pushq %r15
     movl %edx, %r14d
     movq %rsi, %r13
     leaq lang_rt_mutex_handles(%rip), %rsi
@@ -3080,27 +3083,60 @@ lang_rt_mutex_lock_timeout:
     testq %rax, %rax
     jz .Lml_invalid
     movq %rax, %rbx
+    xorl %r15d, %r15d
+    testq %r13, %r13
+    jns .Lml_finite
+    movl $1, %r15d            /* infinite wait requested */
+.Lml_finite:
     movq %r13, %rdi
     call .Ltimeout_deadline
     testq %rax, %rax
     js .Lml_badtime
     movq %rax, %r13           /* absolute deadline */
     xorl %r12d, %r12d
+    /* Self-deadlock diagnostics: remember this thread's tid and use it to
+     * report -EDEADLK instead of blocking forever when the mutex is already
+     * owned by the calling thread and the wait has no deadline.  Timed waits
+     * keep their documented timing contract (-ETIMEDOUT).  r15 = infinite
+     * flag in bit 32 | tid in the low 32 bits.  The owner word is advisory:
+     * it is written after a successful acquisition and cleared before
+     * release, so a stale value can only suppress the diagnostic, never
+     * create a false -EDEADLK (only the owner stores its own tid). */
+    shlq $32, %r15
+    movl $SYS_GETTID, %eax
+    syscall
+    orq %rax, %r15
+    movl MUTEX_WORD(%rbx), %eax
+    testl $MUTEX_DESTROYED, %eax
+    jnz .Lml_destroyed
+    testl $1, %eax
+    jz .Lml_try_acquire
+    cmpl %r15d, MUTEX_OWNER(%rbx)
+    jne .Lml_try_acquire
+    btq $32, %r15
+    jc .Lml_selfdead
+.Lml_try_acquire:
     xorl %eax, %eax
     movl $1, %edx
     lock cmpxchgl %edx, MUTEX_WORD(%rbx)
-    jz .Lml_release
+    jz .Lml_owned
 .Lml_contend:
     testl $MUTEX_DESTROYED, %eax
     jnz .Lml_destroyed
     testl %eax, %eax
-    jnz .Lml_mark_wait
+    jnz .Lml_check_owner
     /* Word became unlocked: acquire via the waiter path, preserving
      * the waiter bit (state 3) so the next unlock wakes other waiters. */
     movl $3, %edx
     lock cmpxchgl %edx, MUTEX_WORD(%rbx)
-    jz .Lml_release
+    jz .Lml_owned
     jmp .Lml_contend
+.Lml_check_owner:
+    cmpl %r15d, MUTEX_OWNER(%rbx)
+    jne .Lml_mark_wait
+    btq $32, %r15
+    jc .Lml_selfdead
+    jmp .Lml_mark_wait
 .Lml_mark_wait:
     movl %eax, %edx
     orl $MUTEX_WAITER, %edx
@@ -3117,6 +3153,12 @@ lang_rt_mutex_lock_timeout:
     jmp .Lml_contend
 .Lml_wait_err:
     movq %rax, %r12
+    jmp .Lml_release
+.Lml_owned:
+    movl %r15d, MUTEX_OWNER(%rbx)
+    jmp .Lml_release
+.Lml_selfdead:
+    movq $-ERR_EDEADLK, %r12
     jmp .Lml_release
 .Lml_destroyed:
     movq $-ERR_EINVAL, %r12
@@ -3136,7 +3178,7 @@ lang_rt_mutex_lock_timeout:
 .Lml_invalid:
     movq $-ERR_EINVAL, %rax
 .Lml_done:
-    addq $8, %rsp
+    popq %r15
     popq %r14
     popq %r13
     popq %r12
@@ -3155,15 +3197,21 @@ lang_rt_mutex_trylock:
     testq %rax, %rax
     jz .Lmt_invalid
     movq %rax, %rbx
+    movl $SYS_GETTID, %eax
+    syscall
+    movl %eax, %r8d           /* syscall clobbers only rcx/r11 */
     xorl %eax, %eax
     movl $1, %edx
     lock cmpxchgl %edx, MUTEX_WORD(%rbx)
     jz .Lmt_ok
     testl $MUTEX_DESTROYED, %eax
     jnz .Lmt_destroyed
+    /* A non-recursive mutex reports -EBUSY even for the owning thread;
+     * lock()/lock_timeout() report -EDEADLK instead. */
     movq $-ERR_EBUSY, %r12
     jmp .Lmt_release
 .Lmt_ok:
+    movl %r8d, MUTEX_OWNER(%rbx)
     xorl %r12d, %r12d
     jmp .Lmt_release
 .Lmt_destroyed:
@@ -3201,6 +3249,8 @@ lang_rt_mutex_unlock:
     movl MUTEX_WORD(%rbx), %eax
     testl $MUTEX_DESTROYED, %eax
     jnz .Lmu_destroyed
+    /* Clear ownership before publishing the unlocked word. */
+    movl $0, MUTEX_OWNER(%rbx)
     xorl %edx, %edx
     lock cmpxchgl %edx, MUTEX_WORD(%rbx)
     jne .Lmu_retry
