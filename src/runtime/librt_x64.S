@@ -80,14 +80,15 @@
 .equ CLONE_FLAGS, (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_CHILD_CLEARTID)
 
 .equ ARCH_SET_FS, 0x1002
+.equ ARCH_SET_GS, 0x1001
 
 /* All handle-backed objects begin with a 64-bit atomic reference count. */
 .equ OBJ_REF, 0
 
 /* Thread/task control block layout (one zero-filled 4 KiB mmap page).
- * TCB_SELF is at %fs:8; %fs:0 is the object reference count. */
+ * TCB_SELF is at %gs:8; %fs:0 is the object reference count. */
 .equ TCB_REF, 0
-.equ TCB_SELF, 8            /* self pointer, read via %fs:8 */
+.equ TCB_SELF, 8            /* self pointer, read via %gs:8 */
 .equ TCB_ENTRY, 16
 .equ TCB_ARG, 24
 .equ TCB_STACK_BASE, 32     /* usable stack base (above guard page) */
@@ -665,7 +666,7 @@ lang_rt_trap:
     movl $1, %edx
     call lang_rt_write
     call .Lensure_tls
-    movq %fs:8, %rax
+    movq %gs:8, %rax
     cmpq $0, TCB_FRAME_COUNT(%rax)
     je .Ltrap_exit
     movl $2, %edi
@@ -1985,7 +1986,7 @@ lang_rt_frame_push:
     subq $8, %rsp
     call .Lensure_tls
     addq $8, %rsp
-    movq %fs:8, %rdx
+    movq %gs:8, %rdx
     movq TCB_FRAME_COUNT(%rdx), %rax
     cmpq $LANG_RT_MAX_FRAMES, %rax
     jae .Lframe_push_ret
@@ -2003,7 +2004,7 @@ lang_rt_frame_pop:
     subq $8, %rsp
     call .Lensure_tls
     addq $8, %rsp
-    movq %fs:8, %rdx
+    movq %gs:8, %rdx
     movq TCB_FRAME_COUNT(%rdx), %rax
     testq %rax, %rax
     jz .Lframe_pop_ret
@@ -2020,7 +2021,7 @@ lang_rt_frame_reset:
     subq $8, %rsp
     call .Lensure_tls
     addq $8, %rsp
-    movq %fs:8, %rdx
+    movq %gs:8, %rdx
     movq $0, TCB_FRAME_COUNT(%rdx)
     ret
 .size lang_rt_frame_reset, .-lang_rt_frame_reset
@@ -2036,7 +2037,7 @@ lang_rt_backtrace_print:
     pushq %r15
     movl %edi, %r12d          /* fd */
     call .Lensure_tls
-    movq %fs:8, %r14
+    movq %gs:8, %r14
     movq TCB_FRAME_COUNT(%r14), %r13
     testq %r13, %r13
     jz .Lbt_done
@@ -2107,8 +2108,9 @@ lang_rt_backtrace_print:
 /* Thread-local storage bootstrap (per-thread frames and task state)     */
 /* ===================================================================== */
 
-/* Lazily point %fs at the static main-thread TCB.  Preserves rdi/rsi;
- * clobbers rax, rcx, r11 (syscall). */
+/* Lazily point %gs at the static main-thread TCB.  %gs is reserved for the
+ * Lang TCB so hosted executables (LLVM/glibc) keep glibc's %fs TLS intact.
+ * Preserves rdi/rsi; clobbers rax, rcx, r11 (syscall). */
 .Lensure_tls:
     cmpl $0, lang_rt_tls_ready(%rip)
     jne .Lensure_tls_done
@@ -2118,7 +2120,7 @@ lang_rt_backtrace_print:
     movq %rax, TCB_SELF(%rax)
     movq $0, TCB_FRAME_COUNT(%rax)
     movq %rax, %rsi
-    movl $ARCH_SET_FS, %edi
+    movl $ARCH_SET_GS, %edi
     movl $SYS_ARCH_PRCTL, %eax
     syscall
     movl $1, lang_rt_tls_ready(%rip)
@@ -2244,7 +2246,7 @@ lang_rt_sleep_ns:
 .Lcancel_tcb:
     subq $8, %rsp
     call .Lensure_tls
-    movq %fs:8, %rax
+    movq %gs:8, %rax
     testq %rax, %rax
     jz .Lct_none
     movq TCB_TASK_CUR(%rax), %rcx
@@ -2283,7 +2285,7 @@ lang_rt_sleep_ns:
     pushq %r12
     subq $8, %rsp
     call .Lensure_tls
-    movq %fs:8, %rbx
+    movq %gs:8, %rbx
     testq %rbx, %rbx
     jz .Lbwe_none
     cmpl $0, TCB_IS_WORKER(%rbx)
@@ -4849,6 +4851,10 @@ lang_rt_task_spawn:
 
 .Lspawn_child:
     popq %rbx
+    movq %rbx, %rsi
+    movl $ARCH_SET_GS, %edi
+    movl $SYS_ARCH_PRCTL, %eax
+    syscall
     /* Publish our kernel tid before running user code so join can wait on
      * CLONE_CHILD_CLEARTID without ever confusing "not started" with
      * "already exited". */
@@ -4894,7 +4900,7 @@ lang_rt_task_spawn:
     jz .Lj_invalid
     movq %rax, %rbx
     call .Lensure_tls
-    movq %fs:8, %rcx
+    movq %gs:8, %rcx
     movq TCB_TASK_CUR(%rcx), %rax
     testq %rax, %rax
     jz .Lj_self_check
@@ -5440,6 +5446,10 @@ lang_rt_task_cancelled:
 /* Worker kernel entry (clone child): tcb pointer is at 0(%rsp). */
 .Lworker_child:
     popq %rbx
+    movq %rbx, %rsi
+    movl $ARCH_SET_GS, %edi
+    movl $SYS_ARCH_PRCTL, %eax
+    syscall
     movl $SYS_GETTID, %eax
     syscall
     movl %eax, TCB_TID(%rbx)
@@ -5746,6 +5756,10 @@ lang_rt_task_cancelled:
 /* Timer thread kernel entry (clone child): tcb pointer at 0(%rsp). */
 .Ltimer_child:
     popq %rbx
+    movq %rbx, %rsi
+    movl $ARCH_SET_GS, %edi
+    movl $SYS_ARCH_PRCTL, %eax
+    syscall
     movl $SYS_GETTID, %eax
     syscall
     movl %eax, TCB_TID(%rbx)
@@ -6461,7 +6475,7 @@ lang_rt_task_scheduler_shutdown:
     pushq %r15
     /* Refuse shutdown from a scheduler worker/task (would self-join). */
     call .Lensure_tls
-    movq %fs:8, %rax
+    movq %gs:8, %rax
     testq %rax, %rax
     jz .Lsh_not_worker
     cmpl $0, TCB_IS_WORKER(%rax)
