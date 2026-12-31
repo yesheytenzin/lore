@@ -5898,6 +5898,47 @@ static int emit_fused_local_copy(EmitCtx *g, const LangIrInstr *ld,
   return 1;
 }
 
+/* Match `LOAD_LOCAL x; STORE_LOCAL y` (or its expression-statement form
+ * `LOAD_LOCAL x; DUP; STORE_LOCAL y; POP`) at `pos` when x and y share one
+ * pinned register (normally because the allocator coalesced them).  Every
+ * instruction of the sequence is then a register self-move, so nothing has to
+ * be emitted.  Returns 1 and the last covered instruction index on a match. */
+static int match_pinned_self_copy(const EmitCtx *g, size_t pos, size_t n_in,
+                                  const unsigned char *is_target,
+                                  const unsigned char *skip, size_t d,
+                                  size_t *last_out) {
+  const LangIrInstr *ins = g->fn->instrs;
+  if (ins[pos].op != LIR_LOAD_LOCAL || !fn_local_is_pinned(g, ins[pos].a)) {
+    return 0;
+  }
+  size_t st = 0;
+  size_t last = 0;
+  if (pos + 1u < n_in && ins[pos + 1u].op == LIR_STORE_LOCAL) {
+    st = pos + 1u;
+    last = pos + 1u;
+  } else if (pos + 3u < n_in && ins[pos + 1u].op == LIR_DUP &&
+             ins[pos + 2u].op == LIR_STORE_LOCAL &&
+             ins[pos + 3u].op == LIR_POP &&
+             g->an.depth[pos + 2u] == d + 2u &&
+             g->an.depth[pos + 3u] == d + 1u) {
+    st = pos + 2u;
+    last = pos + 3u;
+  } else {
+    return 0;
+  }
+  if (g->an.depth[pos + 1u] != d + 1u ||
+      fn_local_pin_code(g, ins[st].a) != fn_local_pin_code(g, ins[pos].a)) {
+    return 0;
+  }
+  for (size_t k = pos + 1u; k <= last; k++) {
+    if (is_target[k] != 0u || skip[k] != 0u) {
+      return 0;
+    }
+  }
+  *last_out = last;
+  return 1;
+}
+
 /* Attempt the fused load-local / load-local / integer add-sub-mul /
  * store-local pattern, emitted as one template copy. */
 static int emit_fused_llos(EmitCtx *g, const LangIrInstr *ld1,
@@ -7051,6 +7092,21 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
     g.live_row = live_row_for(&g.an, g.an.live_out, pos);
     size_t line_off = fd->code.len;
     int clobber_spills = spill_caller_pins_before(&g, pos, in);
+
+    /* Coalesced move elimination: a copy between two locals that share one
+     * pinned register emits no code.  Cached operands below `d` stay valid;
+     * stale entries for the slots the sequence would have written do not. */
+    size_t copy_last = 0;
+    if (match_pinned_self_copy(&g, pos, n_in, is_target, skip, d,
+                               &copy_last)) {
+      cache_discard_slot(&g, d);
+      cache_discard_slot(&g, d + 1u);
+      for (size_t k = pos + 1u; k <= copy_last; k++) {
+        skip[k] = 1u;
+      }
+      fd->stats.local_register_moves_elided++;
+      continue;
+    }
 
     /* Pattern 0: plain local-to-local copy (or assignment expression
      * statement), emitted as a single copy-local template. */

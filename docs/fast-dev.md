@@ -73,6 +73,7 @@ typedef struct FastDevStats {
   size_t local_register_graph_edges; /* interference edges built */
   size_t local_register_coalesces; /* copy-related locals coalesced */
   size_t local_register_spill_candidates; /* groups left unpinned by coloring */
+  size_t local_register_moves_elided; /* same-register local copies removed */
   size_t compact_image; /* 1 when the compact layout was used */
 } FastDevStats;
 
@@ -247,12 +248,14 @@ until needed.  Four independent deferred representations are tracked in
   need no phi moves; callee-saved pins reuse the existing prologue
   save/epilogue restore splice (covering early returns), and caller-saved
   pins are dead at return.  `local_register_{pins,loads,stores,spills,
-  reloads,graph_nodes,graph_edges,coalesces,spill_candidates}` report this
-  activity and `slot_stores`/`slot_loads` drop accordingly for loop-heavy
-  fixtures.  This is local-value graph coloring over the stack-machine IR,
-  not a full Chaitin-Briggs SSA allocator: there is no live-range splitting,
-  SSA phi/join operand coloring, rematerialisation or move elimination for
-  coalesced copies (coalesced copies still lower through the cache).
+  reloads,graph_nodes,graph_edges,coalesces,spill_candidates,moves_elided}`
+  report this activity and `slot_stores`/`slot_loads` drop accordingly for
+  loop-heavy fixtures.  A copy whose source and destination share one pinned
+  register (`LOAD_LOCAL x; STORE_LOCAL y`, or the `DUP; STORE_LOCAL; POP`
+  statement form) emits no code and no debug row.  This is local-value graph
+  coloring over the stack-machine IR, not a full Chaitin-Briggs SSA
+  allocator: there is no live-range splitting, SSA phi/join operand coloring
+  or rematerialisation.
 
 Per-instruction **operand-slot liveness** (`live_in`/`live_out` bitsets over
 the reachable CFG, computed backward from exact read/write sets for every
@@ -607,7 +610,8 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
   caller-saved pins spill/reload across calls in the generated `localreg`
   program), interference-graph coloring receipts (`graphcol` builds nonzero
   graph nodes/edges, reuses colors to pin more than four locals, coalesces
-  copy-related locals deterministically and preserves fast/direct parity)
+  copy-related locals deterministically, elides at least one same-register
+  copy and preserves fast/direct parity)
   and reduced template-copy counts (`fib`
   below the pre-accumulator 312, pre-peephole 307, pre-fusion 304 and
   previous-release 285 baselines); benchmark receipts over 11 corpus fixtures
@@ -735,9 +739,8 @@ indirection.
   callee-saved + two caller-saved colors, deterministic Chaitin-Briggs
   simplify/select, spill priority by loop-weighted hotness, copy coalescing
   for non-interfering candidates, clobber spill/reload fallback).  Local
-  coloring has no live-range splitting, SSA phi/join operand coloring,
-  rematerialisation or coalesced-move elimination; each colored local keeps a
-  single stable home across all blocks, so joins/phi edges and early returns
+  coloring has no live-range splitting, SSA phi/join operand coloring or
+  rematerialisation; each colored local keeps a single stable home across all blocks, so joins/phi edges and early returns
   need no parallel-copy resolution.  Operand-stack values live across
   control-flow joins are still canonicalised into frame slots at
   labels/branches, and globals remain canonical memory words, so extending

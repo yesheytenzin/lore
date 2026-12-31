@@ -289,6 +289,8 @@ static int print_stats(LangIrModule *irm, const char *path, int compact) {
   printf("local_register_coalesces=%zu\n", res.stats.local_register_coalesces);
   printf("local_register_spill_candidates=%zu\n",
          res.stats.local_register_spill_candidates);
+  printf("local_register_moves_elided=%zu\n",
+         res.stats.local_register_moves_elided);
   printf("compact_image=%zu\n", res.stats.compact_image);
   printf("entry_vaddr=%zu\n", res.entry_vaddr);
   printf("code_offset=%zu\n", res.code_offset);

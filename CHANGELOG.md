@@ -9,6 +9,11 @@ scaffold version and date.
 
 ### Added
 
+- Fast x86-64 coalesced-move elimination: a local-to-local copy whose source
+  and destination were assigned the same pinned register no longer emits the
+  register round trip through the operand cache. Reported by the new
+  `local_register_moves_elided` counter.
+
 - Standard library slice 2 (no compiler/backend changes): extended
   `stdlib/encoding.lore` with raw `byte_to_str`, `hex_decode`,
   `base64_{encode,decode,is_valid}` and URL percent

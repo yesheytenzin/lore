@@ -93,6 +93,7 @@ typedef struct FastDevStats {
   size_t local_register_graph_edges; /* interference edges built */
   size_t local_register_coalesces; /* copy-related locals coalesced */
   size_t local_register_spill_candidates; /* groups left unpinned by coloring */
+  size_t local_register_moves_elided; /* same-register local copies removed */
   size_t compact_image; /* 1 when the compact size-optimised layout was used */
 } FastDevStats;
 

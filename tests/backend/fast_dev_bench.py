@@ -53,7 +53,7 @@ STAT_FIELDS = (
     "local_register_stores", "local_register_spills",
     "local_register_reloads", "local_register_graph_nodes",
     "local_register_graph_edges", "local_register_coalesces",
-    "local_register_spill_candidates",
+    "local_register_spill_candidates", "local_register_moves_elided",
 )
 
 # Pre-callee-saved-pool slot traffic (slot_stores + slot_loads) baselines

@@ -964,6 +964,8 @@ fn main() -> i32 {
             fail(f"interference graph not built: {gckv}")
         if int(gckv["local_register_coalesces"]) <= 0:
             fail(f"copy coalescing did not trigger: {gckv}")
+        if int(gckv["local_register_moves_elided"]) <= 0:
+            fail(f"coalesced copy was not elided: {gckv}")
         print("parity: local_graph_coloring: OK")
 
         # Compact (no-section-table) fast executables: the section header
