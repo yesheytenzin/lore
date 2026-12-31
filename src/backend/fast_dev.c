@@ -5467,6 +5467,9 @@ static void emit_builtin_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
       emit_write_fd_literal(g, d, fd->off_nl, fd->len_nl, 2);
       break;
     case LIR_B_ASSERT:
+      if (fd_proof_elide(g, in, LANG_IR_PROOF_ASSERT_TRUE)) {
+        break;
+      }
       if (fd->shared_runtime) {
         emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
         cache_prepare_call(g, base);
@@ -5478,6 +5481,9 @@ static void emit_builtin_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
       }
       break;
     case LIR_B_CONTRACT:
+      if (fd_proof_elide(g, in, LANG_IR_PROOF_CONTRACT_TRUE)) {
+        break;
+      }
       emit_load_slot(g, base, TPL_MOV_RBP_TO_RAX);
       cache_prepare_call(g, base);
       emit_test_branch(g, 0, 1, fd->lbl_trap_contract);

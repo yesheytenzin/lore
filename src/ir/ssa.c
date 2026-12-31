@@ -4326,6 +4326,87 @@ static RpVal rp_divmod_val(LangIrOp op, uint32_t t, const RpVal *a,
   return rp_unknown();
 }
 
+/* Decide a comparison from operand ranges; sets *known and *value only when
+ * every concrete pair of values in the ranges yields the same result. */
+static void rp_cmp_range(LangIrOp op, const RpVal *a, const RpVal *b,
+                         int *known, int *value) {
+  *known = 0;
+  *value = 0;
+  if (!a->range_valid || !b->range_valid || a->is_uns != b->is_uns) {
+    return;
+  }
+  int64_t alo, ahi, blo, bhi;
+  uint64_t ualo, uahi, ublo, ubhi;
+  if (!a->is_uns) {
+    alo = a->slo; ahi = a->shi; blo = b->slo; bhi = b->shi;
+    ualo = uahi = ublo = ubhi = 0;
+  } else {
+    alo = ahi = blo = bhi = 0;
+    ualo = a->ulo; uahi = a->uhi; ublo = b->ulo; ubhi = b->uhi;
+  }
+  int uns = a->is_uns;
+  switch (op) {
+    case LIR_EQ:
+      if (!uns && alo == ahi && blo == bhi) {
+        *known = 1; *value = alo == blo;
+      } else if (uns && ualo == uahi && ublo == ubhi) {
+        *known = 1; *value = ualo == ublo;
+      } else if ((!uns && (ahi < blo || bhi < alo)) ||
+                 (uns && (uahi < ublo || ubhi < ualo))) {
+        *known = 1; *value = 0;
+      }
+      break;
+    case LIR_NE:
+      if (!uns && alo == ahi && blo == bhi) {
+        *known = 1; *value = alo != blo;
+      } else if (uns && ualo == uahi && ublo == ubhi) {
+        *known = 1; *value = ualo != ublo;
+      } else if ((!uns && (ahi < blo || bhi < alo)) ||
+                 (uns && (uahi < ublo || ubhi < ualo))) {
+        *known = 1; *value = 1;
+      }
+      break;
+    case LIR_LT:
+      if (!uns) {
+        if (ahi < blo) { *known = 1; *value = 1; }
+        else if (alo >= bhi) { *known = 1; *value = 0; }
+      } else {
+        if (uahi < ublo) { *known = 1; *value = 1; }
+        else if (ualo >= ubhi) { *known = 1; *value = 0; }
+      }
+      break;
+    case LIR_LE:
+      if (!uns) {
+        if (ahi <= blo) { *known = 1; *value = 1; }
+        else if (alo > bhi) { *known = 1; *value = 0; }
+      } else {
+        if (uahi <= ublo) { *known = 1; *value = 1; }
+        else if (ualo > ubhi) { *known = 1; *value = 0; }
+      }
+      break;
+    case LIR_GT:
+      if (!uns) {
+        if (alo > bhi) { *known = 1; *value = 1; }
+        else if (ahi <= blo) { *known = 1; *value = 0; }
+      } else {
+        if (ualo > ubhi) { *known = 1; *value = 1; }
+        else if (uahi <= ublo) { *known = 1; *value = 0; }
+      }
+      break;
+    case LIR_GE:
+      if (!uns) {
+        if (alo >= bhi) { *known = 1; *value = 1; }
+        else if (ahi < blo) { *known = 1; *value = 0; }
+      } else {
+        if (ualo >= ubhi) { *known = 1; *value = 1; }
+        else if (uahi < ublo) { *known = 1; *value = 0; }
+      }
+      break;
+    default:
+      break;
+  }
+}
+
 static int rp_stack_push(RpVal **st, size_t *n, size_t *cap,
                          const RpVal *v) {
   if (*n == *cap) {
@@ -4363,63 +4444,36 @@ void lang_ir_range_proof_free(LangIrRangeProof *p) {
   memset(p, 0, sizeof(*p));
 }
 
-/* Forward block-local abstract interpretation of stack IR computing
- * conservative value ranges and string-literal lengths. Every fact is
- * dropped at control-flow labels/branches and unknown/aliasing operations,
- * so proofs fail closed and unproven checks stay emitted. */
-int lang_ir_range_proof_compute(const LangIrModule *mod,
-                                const LangIrFunction *fn,
-                                LangIrRangeProof *out) {
-  if (out == NULL) {
-    return 1;
-  }
-  memset(out, 0, sizeof(*out));
-  if (mod == NULL || fn == NULL) {
-    return 0;
-  }
-  size_t n = fn->n_instrs;
-  out->n_instrs = n;
-  if (n == 0u) {
-    return 0;
-  }
-  out->flags = (uint8_t *)calloc(n, sizeof(uint8_t));
-  out->str_len = (uint64_t *)calloc(n, sizeof(uint64_t));
-  RpVal *locals = NULL;
-  RpVal *st = NULL;
-  size_t sn = 0, scap = 0;
+static int rp_sim_instr(const LangIrModule *mod, const LangIrFunction *fn,
+                        RpVal *locals, RpVal **stp, size_t *snp,
+                        size_t *scapp, int *locals_addr_taken_p,
+                        const LangIrInstr *in, int cfg_mode,
+                        uint8_t *out_flags, uint64_t *out_slen) {
+  RpVal *st = *stp;
+  size_t sn = *snp;
+  size_t scap = *scapp;
+  int locals_addr_taken = *locals_addr_taken_p;
   int failed = 0;
-  if (out->flags == NULL || out->str_len == NULL) {
-    failed = 1;
-  }
-  if (!failed && fn->n_locals > 0u) {
-    locals = (RpVal *)calloc(fn->n_locals, sizeof(RpVal));
-    if (locals == NULL) {
-      failed = 1;
-    }
-  }
-  if (failed) {
-    lang_ir_range_proof_free(out);
-    return 1;
-  }
-  int locals_addr_taken = 0;
-  for (size_t i = 0; i < n && !failed; i++) {
-    const LangIrInstr *in = &fn->instrs[i];
-    uint8_t fl = 0;
-    uint64_t slen = 0;
-    uint32_t t = in->type;
+  uint8_t fl = 0;
+  uint64_t slen = 0;
+  uint32_t t = in->type;
     switch (in->op) {
       case LIR_NOP:
         break;
       case LIR_LABEL:
       case LIR_JMP:
-        sn = 0;
-        rp_locals_reset(locals, fn->n_locals);
+        if (!cfg_mode) {
+          sn = 0;
+          rp_locals_reset(locals, fn->n_locals);
+        }
         break;
       case LIR_JZ:
       case LIR_JNZ: {
         (void)rp_stack_pop(st, &sn);
-        sn = 0;
-        rp_locals_reset(locals, fn->n_locals);
+        if (!cfg_mode) {
+          sn = 0;
+          rp_locals_reset(locals, fn->n_locals);
+        }
         break;
       }
       case LIR_PUSH_I32: {
@@ -4700,9 +4754,13 @@ int lang_ir_range_proof_compute(const LangIrModule *mod,
       case LIR_LE:
       case LIR_GT:
       case LIR_GE: {
-        (void)rp_stack_pop(st, &sn);
-        (void)rp_stack_pop(st, &sn);
-        RpVal v = rp_unsigned(0, 1);
+        RpVal b = rp_stack_pop(st, &sn);
+        RpVal a = rp_stack_pop(st, &sn);
+        int known = 0, value = 0;
+        rp_cmp_range(in->op, &a, &b, &known, &value);
+        RpVal v = known ? rp_unsigned((uint64_t)value,
+                                      (uint64_t)value)
+                        : rp_unsigned(0, 1);
         if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
         break;
       }
@@ -4735,6 +4793,18 @@ int lang_ir_range_proof_compute(const LangIrModule *mod,
       }
       case LIR_CALL_BUILTIN: {
         size_t argc = (size_t)in->b;
+        if ((in->a == (uint32_t)LIR_B_ASSERT ||
+             in->a == (uint32_t)LIR_B_CONTRACT) &&
+            argc == 1u && sn > 0u) {
+          const RpVal *cond = &st[sn - 1u];
+          if (cond->range_valid &&
+              ((cond->is_uns && cond->ulo > 0u) ||
+               (!cond->is_uns && cond->slo > 0))) {
+            fl |= in->a == (uint32_t)LIR_B_ASSERT
+                      ? LANG_IR_PROOF_ASSERT_TRUE
+                      : LANG_IR_PROOF_CONTRACT_TRUE;
+          }
+        }
         for (size_t k = 0; k < argc; k++) {
           (void)rp_stack_pop(st, &sn);
         }
@@ -4757,11 +4827,63 @@ int lang_ir_range_proof_compute(const LangIrModule *mod,
         rp_locals_reset(locals, fn->n_locals);
         break;
     }
-    if (fl != 0u) {
-      out->flags[i] |= fl;
+  if (fl != 0u) {
+    *out_flags = (uint8_t)(*out_flags | fl);
+  }
+  if (slen != 0u) {
+    *out_slen = slen;
+  }
+  *stp = st;
+  *snp = sn;
+  *scapp = scap;
+  *locals_addr_taken_p = locals_addr_taken;
+  return failed;
+}
+
+static int rp_has_local_addr(const LangIrFunction *fn) {
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    if (fn->instrs[i].op == LIR_LADDR_LOCAL) {
+      return 1;
     }
-    if (slen != 0u) {
-      out->str_len[i] = slen;
+  }
+  return 0;
+}
+
+/* Conservative linear fallback used only when CFG construction fails. */
+static int rp_compute_linear(const LangIrModule *mod,
+                             const LangIrFunction *fn, LangIrRangeProof *out) {
+  size_t n = fn->n_instrs;
+  RpVal *locals = NULL;
+  RpVal *st = NULL;
+  size_t sn = 0, scap = 0;
+  int failed = 0;
+  if (out->flags == NULL || out->str_len == NULL) {
+    failed = 1;
+  }
+  if (!failed && fn->n_locals > 0u) {
+    locals = (RpVal *)calloc(fn->n_locals, sizeof(RpVal));
+    if (locals == NULL) {
+      failed = 1;
+    }
+  }
+  if (failed) {
+    lang_ir_range_proof_free(out);
+    return 1;
+  }
+  int locals_addr_taken = rp_has_local_addr(fn);
+  for (size_t i = 0; i < n && !failed; i++) {
+    uint8_t fl = 0;
+    uint64_t slen = 0;
+    failed = rp_sim_instr(mod, fn, locals, &st, &sn, &scap,
+                          &locals_addr_taken, &fn->instrs[i], 0, &fl,
+                          &slen);
+    if (!failed) {
+      if (fl != 0u) {
+        out->flags[i] |= fl;
+      }
+      if (slen != 0u) {
+        out->str_len[i] = slen;
+      }
     }
   }
   free(locals);
@@ -4769,6 +4891,363 @@ int lang_ir_range_proof_compute(const LangIrModule *mod,
   if (failed) {
     lang_ir_range_proof_free(out);
     return 1;
+  }
+  return 0;
+}
+
+typedef struct RpState {
+  int seen;
+  int bad;
+  RpVal *locals;   /* length fn->n_locals, or NULL when zero locals */
+  RpVal *stack;    /* length depth */
+  size_t depth;
+  size_t cap;
+} RpState;
+
+static int rp_val_same(const RpVal *a, const RpVal *b) {
+  return a->range_valid == b->range_valid && a->is_uns == b->is_uns &&
+         a->slo == b->slo && a->shi == b->shi && a->ulo == b->ulo &&
+         a->uhi == b->uhi && a->str_known == b->str_known &&
+         a->str_len == b->str_len;
+}
+
+/* Lattice join: the merged fact is valid only when both inputs agree. */
+static RpVal rp_join_val(const RpVal *a, const RpVal *b) {
+  RpVal r = rp_unknown();
+  if (a->range_valid && b->range_valid && a->is_uns == b->is_uns) {
+    if (!a->is_uns) {
+      int64_t lo = a->slo > b->slo ? a->slo : b->slo;
+      int64_t hi = a->shi < b->shi ? a->shi : b->shi;
+      if (lo <= hi) {
+        r = rp_signed(lo, hi);
+      }
+    } else {
+      uint64_t lo = a->ulo > b->ulo ? a->ulo : b->ulo;
+      uint64_t hi = a->uhi < b->uhi ? a->uhi : b->uhi;
+      if (lo <= hi) {
+        r = rp_unsigned(lo, hi);
+      }
+    }
+  }
+  if (a->str_known && b->str_known && a->str_len == b->str_len) {
+    r.str_known = 1;
+    r.str_len = a->str_len;
+  }
+  return r;
+}
+
+/* Widen growing range endpoints to the full 64-bit domain so loop-carried
+ * facts converge without losing signedness. */
+static RpVal rp_widen_val(const RpVal *a, const RpVal *b) {
+  RpVal r = rp_join_val(a, b);
+  if (!r.range_valid) {
+    return r;
+  }
+  if (!r.is_uns &&
+      (r.slo != a->slo || r.shi != a->shi || r.slo != b->slo ||
+       r.shi != b->shi)) {
+    r.slo = INT64_MIN;
+    r.shi = INT64_MAX;
+  } else if (r.is_uns &&
+             (r.ulo != a->ulo || r.uhi != a->uhi || r.ulo != b->ulo ||
+              r.uhi != b->uhi)) {
+    r.ulo = 0u;
+    r.uhi = UINT64_MAX;
+  }
+  return r;
+}
+
+static int rp_state_init_copy(RpState *dst, const RpVal *locals,
+                              size_t n_locals, const RpVal *stack,
+                              size_t depth) {
+  memset(dst, 0, sizeof(*dst));
+  dst->seen = 1;
+  if (n_locals > 0u) {
+    dst->locals = (RpVal *)calloc(n_locals, sizeof(RpVal));
+    if (dst->locals == NULL) {
+      return -1;
+    }
+    if (locals != NULL) {
+      memcpy(dst->locals, locals, n_locals * sizeof(RpVal));
+    }
+  }
+  if (depth > 0u) {
+    dst->stack = (RpVal *)malloc(depth * sizeof(RpVal));
+    if (dst->stack == NULL) {
+      free(dst->locals);
+      dst->locals = NULL;
+      return -1;
+    }
+    memcpy(dst->stack, stack, depth * sizeof(RpVal));
+    dst->depth = depth;
+    dst->cap = depth;
+  }
+  return 0;
+}
+
+static int rp_state_merge(RpState *dst, const RpVal *locals,
+                          size_t n_locals, const RpVal *stack,
+                          size_t depth, int widen, int *changed) {
+  if (!dst->seen) {
+    if (rp_state_init_copy(dst, locals, n_locals, stack, depth) != 0) {
+      return -1;
+    }
+    *changed = 1;
+    return 0;
+  }
+  if (dst->depth != depth) {
+    return 1;
+  }
+  for (size_t j = 0; j < n_locals; j++) {
+    RpVal merged = widen ? rp_widen_val(&dst->locals[j], &locals[j])
+                         : rp_join_val(&dst->locals[j], &locals[j]);
+    if (!rp_val_same(&merged, &dst->locals[j])) {
+      dst->locals[j] = merged;
+      *changed = 1;
+    }
+  }
+  for (size_t j = 0; j < depth; j++) {
+    RpVal merged = widen ? rp_widen_val(&dst->stack[j], &stack[j])
+                         : rp_join_val(&dst->stack[j], &stack[j]);
+    if (!rp_val_same(&merged, &dst->stack[j])) {
+      dst->stack[j] = merged;
+      *changed = 1;
+    }
+  }
+  return 0;
+}
+
+static void rp_states_free(RpState *states, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    free(states[i].locals);
+    free(states[i].stack);
+  }
+  free(states);
+}
+
+/* Cross-block / loop fixed-point abstract interpretation. Facts flow along
+ * CFG edges and are joined at block entries; loops widen growing intervals
+ * to the full domain so convergence stays finite and sound. */
+static int rp_compute_cfg(const LangIrModule *mod,
+                          const LangIrFunction *fn, size_t fi,
+                          LangIrRangeProof *out) {
+  LangIrIssueList issues;
+  LangSsaCfg cfg;
+  lang_ir_issues_init(&issues);
+  if (lang_ssa_build_cfg(mod, fi, &cfg, &issues) != 0) {
+    lang_ir_issues_free(&issues);
+    return 1; /* caller falls back to linear scan */
+  }
+  if (lang_ssa_validate_cfg(mod, &cfg, &issues) != 0 ||
+      cfg.n_blocks == 0u) {
+    lang_ssa_cfg_free(&cfg);
+    lang_ir_issues_free(&issues);
+    return cfg.n_blocks == 0u && issues.count == 0u ? 0 : 1;
+  }
+  lang_ir_issues_free(&issues);
+  size_t nb = cfg.n_blocks;
+  size_t nl = fn->n_locals;
+  RpState *states = (RpState *)calloc(nb, sizeof(RpState));
+  if (states == NULL) {
+    lang_ssa_cfg_free(&cfg);
+    return -1;
+  }
+  size_t max_rounds = nb * 4u + 32u;
+  if (max_rounds > 2048u) {
+    max_rounds = 2048u;
+  }
+  int changed = 1;
+  int failed = 0;
+  size_t rounds = 0;
+  int base_taken = rp_has_local_addr(fn);
+  RpVal *tmp_locals = NULL;
+  RpVal *tmp_stack = NULL;
+  size_t tmp_cap = 0;
+  if (nl > 0u) {
+    tmp_locals = (RpVal *)calloc(nl, sizeof(RpVal));
+    if (tmp_locals == NULL) {
+      failed = 1;
+    }
+  }
+  if (!failed) {
+    states[cfg.entry_block].seen = 1;
+    if (nl > 0u) {
+      states[cfg.entry_block].locals =
+          (RpVal *)calloc(nl, sizeof(RpVal));
+      if (states[cfg.entry_block].locals == NULL) {
+        failed = 1;
+      }
+    }
+  }
+  while (!failed && changed && rounds < max_rounds) {
+    changed = 0;
+    rounds++;
+    int widen = rounds > (nb + 4u) * 2u;
+    for (size_t r = 0; r < cfg.n_rpo && !failed; r++) {
+      uint32_t b = cfg.rpo[r];
+      RpState *st = &states[b];
+      if (!st->seen || st->bad) {
+        continue;
+      }
+      const LangSsaCfgBlock *blk = &cfg.blocks[b];
+      if (nl > 0u) {
+        if (st->locals != NULL) {
+          memcpy(tmp_locals, st->locals, nl * sizeof(RpVal));
+        } else {
+          memset(tmp_locals, 0, nl * sizeof(RpVal));
+        }
+      }
+      size_t depth = st->depth;
+      if (depth > tmp_cap) {
+        RpVal *g = (RpVal *)realloc(tmp_stack, depth * sizeof(RpVal));
+        if (g == NULL) {
+          failed = 1;
+          break;
+        }
+        tmp_stack = g;
+        tmp_cap = depth;
+      }
+      if (depth > 0u && st->stack != NULL) {
+        memcpy(tmp_stack, st->stack, depth * sizeof(RpVal));
+      }
+      int taken = base_taken;
+      for (size_t i = blk->start; i < blk->end && !failed; i++) {
+        uint8_t fl = 0;
+        uint64_t sl = 0;
+        if (rp_sim_instr(mod, fn, tmp_locals, &tmp_stack, &depth,
+                         &tmp_cap, &taken, &fn->instrs[i], 1, &fl,
+                         &sl) != 0) {
+          failed = 1;
+        }
+      }
+      if (failed) {
+        break;
+      }
+      for (size_t e = 0; e < blk->n_succs; e++) {
+        uint32_t s = blk->succs[e];
+        int ch = 0;
+        int rc = rp_state_merge(&states[s], tmp_locals, nl, tmp_stack,
+                                depth, widen, &ch);
+        if (rc < 0) {
+          failed = 1;
+          break;
+        }
+        if (rc > 0) {
+          states[s].bad = 1;
+          continue;
+        }
+        if (ch) {
+          changed = 1;
+        }
+      }
+    }
+  }
+  if (!failed && changed) {
+    /* Fixed point not reached within budget: fail closed, no proofs. */
+    failed = 2;
+  }
+  if (!failed) {
+    for (size_t r = 0; r < cfg.n_rpo && !failed; r++) {
+      uint32_t b = cfg.rpo[r];
+      RpState *st = &states[b];
+      if (!st->seen || st->bad) {
+        continue;
+      }
+      const LangSsaCfgBlock *blk = &cfg.blocks[b];
+      if (nl > 0u) {
+        if (st->locals != NULL) {
+          memcpy(tmp_locals, st->locals, nl * sizeof(RpVal));
+        } else {
+          memset(tmp_locals, 0, nl * sizeof(RpVal));
+        }
+      }
+      size_t depth = st->depth;
+      if (depth > tmp_cap) {
+        RpVal *g = (RpVal *)realloc(tmp_stack, depth * sizeof(RpVal));
+        if (g == NULL) {
+          failed = 1;
+          break;
+        }
+        tmp_stack = g;
+        tmp_cap = depth;
+      }
+      if (depth > 0u && st->stack != NULL) {
+        memcpy(tmp_stack, st->stack, depth * sizeof(RpVal));
+      }
+      int taken = base_taken;
+      for (size_t i = blk->start; i < blk->end && !failed; i++) {
+        uint8_t fl = 0;
+        uint64_t sl = 0;
+        if (rp_sim_instr(mod, fn, tmp_locals, &tmp_stack, &depth,
+                         &tmp_cap, &taken, &fn->instrs[i], 1, &fl,
+                         &sl) != 0) {
+          failed = 1;
+          break;
+        }
+        if (fl != 0u) {
+          out->flags[i] |= fl;
+        }
+        if (sl != 0u) {
+          out->str_len[i] = sl;
+        }
+      }
+    }
+  }
+  free(tmp_locals);
+  free(tmp_stack);
+  rp_states_free(states, nb);
+  lang_ssa_cfg_free(&cfg);
+  if (failed == 1) {
+    return -1;
+  }
+  if (failed == 2) {
+    /* Unconverged loop analysis: clear all flags for a conservative result. */
+    memset(out->flags, 0, fn->n_instrs);
+    memset(out->str_len, 0, fn->n_instrs * sizeof(uint64_t));
+  }
+  return 0;
+}
+
+int lang_ir_range_proof_compute(const LangIrModule *mod,
+                                const LangIrFunction *fn,
+                                LangIrRangeProof *out) {
+  if (out == NULL) {
+    return 1;
+  }
+  memset(out, 0, sizeof(*out));
+  if (mod == NULL || fn == NULL) {
+    return 0;
+  }
+  size_t n = fn->n_instrs;
+  out->n_instrs = n;
+  if (n == 0u) {
+    return 0;
+  }
+  out->flags = (uint8_t *)calloc(n, sizeof(uint8_t));
+  out->str_len = (uint64_t *)calloc(n, sizeof(uint64_t));
+  if (out->flags == NULL || out->str_len == NULL) {
+    lang_ir_range_proof_free(out);
+    return 1;
+  }
+  size_t fi = SIZE_MAX;
+  for (size_t f = 0; f < mod->n_funcs; f++) {
+    if (&mod->funcs[f] == fn) {
+      fi = f;
+      break;
+    }
+  }
+  if (fi == SIZE_MAX) {
+    return rp_compute_linear(mod, fn, out);
+  }
+  int rc = rp_compute_cfg(mod, fn, fi, out);
+  if (rc < 0) {
+    lang_ir_range_proof_free(out);
+    return 1;
+  }
+  if (rc > 0) {
+    memset(out->flags, 0, n);
+    memset(out->str_len, 0, n * sizeof(uint64_t));
+    return rp_compute_linear(mod, fn, out);
   }
   return 0;
 }

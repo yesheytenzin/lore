@@ -3703,6 +3703,9 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
       emit_write_literal(cg, "lang_lit_nl", 1u, 2u);
       break;
     case LIR_B_ASSERT:
+      if (arm_proof_elide(cg, in, LANG_IR_PROOF_ASSERT_TRUE)) {
+        break;
+      }
       if (cg->shared_runtime) {
         emit_load_stack(g, base, A64_X0);
         e_bl_symbol(cg, "lang_rt_assert");
@@ -3713,6 +3716,9 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
       }
       break;
     case LIR_B_CONTRACT:
+      if (arm_proof_elide(cg, in, LANG_IR_PROOF_CONTRACT_TRUE)) {
+        break;
+      }
       emit_load_stack(g, base, A64_X9);
       e_cmp_imm(cg, A64_X9, 0u, 0u);
       emit_trap_if(cg, A64_COND_EQ, cg->trap_contract);

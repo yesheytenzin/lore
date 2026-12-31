@@ -1707,6 +1707,82 @@ static void test_manual_misc_ops(void) {
   }
 }
 
+
+static void test_range_proof_cfg_facts(void) {
+  const char *src =
+      "fn f(cond: bool) -> i32 {\n"
+      "  i32[4] a = [1, 2, 3, 4];\n"
+      "  i32 i = 2;\n"
+      "  if cond {\n"
+      "    assert(i == 2);\n"
+      "    assert(i < 4);\n"
+      "    return a[i];\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"
+      "fn loop_invariant(n: i32) -> i32 {\n"
+      "  i32[4] a = [1, 2, 3, 4];\n"
+      "  i32 i = 1;\n"
+      "  i32 k = 0;\n"
+      "  while k < n {\n"
+      "    assert(i == 1);\n"
+      "    k = k + 1;\n"
+      "  }\n"
+      "  assert(i == 1);\n"
+      "  return a[i];\n"
+      "}\n"
+      "fn dyn(v: i32) -> i32 {\n"
+      "  i32[3] a = [1, 2, 3];\n"
+      "  assert(v == 2);\n"
+      "  return a[v & 7];\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  return f(true) + loop_invariant(3) + dyn(2);\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "range-proof CFG fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  int f_assert = 0, f_bounds = 0, l_assert = 0, l_bounds = 0;
+  int d_assert = 0, d_bounds = 0;
+  for (size_t fi = 0; fi < irm->n_funcs; fi++) {
+    const LangIrFunction *fn = &irm->funcs[fi];
+    LangIrRangeProof proof;
+    check(lang_ir_range_proof_compute(irm, fn, &proof) == 0,
+          "range-proof CFG computation succeeds");
+    for (size_t i = 0; i < proof.n_instrs; i++) {
+      uint8_t fl = proof.flags[i];
+      int is_assert = fn->instrs[i].op == LIR_CALL_BUILTIN &&
+                      fn->instrs[i].a == (uint32_t)LIR_B_ASSERT;
+      int is_index = fn->instrs[i].op == LIR_ARRAY_GET;
+      if (fn->name != NULL && strcmp(fn->name, "f") == 0) {
+        if (is_assert && (fl & LANG_IR_PROOF_ASSERT_TRUE) != 0u) f_assert++;
+        if (is_index && (fl & LANG_IR_PROOF_INDEX_BOUNDS) != 0u) f_bounds++;
+      } else if (fn->name != NULL &&
+                 strcmp(fn->name, "loop_invariant") == 0) {
+        if (is_assert && (fl & LANG_IR_PROOF_ASSERT_TRUE) != 0u) l_assert++;
+        if (is_index && (fl & LANG_IR_PROOF_INDEX_BOUNDS) != 0u) l_bounds++;
+      } else if (fn->name != NULL && strcmp(fn->name, "dyn") == 0) {
+        if (is_assert && (fl & LANG_IR_PROOF_ASSERT_TRUE) != 0u) d_assert++;
+        if (is_index && (fl & LANG_IR_PROOF_INDEX_BOUNDS) != 0u) d_bounds++;
+      }
+    }
+    lang_ir_range_proof_free(&proof);
+  }
+  check(f_assert >= 2, "cross-block asserts proven from constant local");
+  check(f_bounds >= 1, "cross-block array bounds proven from constant local");
+  check(l_assert >= 2, "loop-invariant cross-block/loop assert proven");
+  check(l_bounds >= 1, "post-loop array bounds proven from invariant local");
+  check(d_assert == 0 && d_bounds == 0,
+        "unknown dynamic assert/index stay unproven");
+  lang_ir_module_free(irm);
+}
+
 int main(void) {
   test_register_metadata();
   test_manual_loop();
@@ -1714,6 +1790,7 @@ int main(void) {
   test_cfg_revalidation();
   test_lowered_programs();
   test_manual_misc_ops();
+  test_range_proof_cfg_facts();
   test_malformed_and_unreachable();
   printf("test_ssa: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

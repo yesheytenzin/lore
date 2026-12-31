@@ -2641,6 +2641,16 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         break;
       }
       case LIR_CALL_BUILTIN: {
+        if ((in->a == (uint32_t)LIR_B_ASSERT ||
+             in->a == (uint32_t)LIR_B_CONTRACT) &&
+            pflags != NULL && pos < rp.n_instrs) {
+          unsigned needed = in->a == (uint32_t)LIR_B_ASSERT
+                                ? LANG_IR_PROOF_ASSERT_TRUE
+                                : LANG_IR_PROOF_CONTRACT_TRUE;
+          if ((pflags[pos] & needed) != 0u) {
+            break;
+          }
+        }
         const char *helper = "lang_rt_print_nl";
         switch (in->a) {
           case LIR_B_PRINT_STR:

@@ -343,6 +343,8 @@ void lang_ssa_regalloc_free(LangSsaRegAlloc *ra);
 #define LANG_IR_PROOF_DIV_NO_OVERFLOW 0x08u /* signed div min/-1 excluded */
 #define LANG_IR_PROOF_NO_SIGNED_OVERFLOW 0x10u /* add/sub/mul/neg safe */
 #define LANG_IR_PROOF_STR_LEN 0x20u      /* str_len[i] populated */
+#define LANG_IR_PROOF_ASSERT_TRUE 0x40u   /* assert() condition proven true */
+#define LANG_IR_PROOF_CONTRACT_TRUE 0x80u /* contract check proven true */
 
 typedef struct LangIrRangeProof {
   size_t n_instrs;
