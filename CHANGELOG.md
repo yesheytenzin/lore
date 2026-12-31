@@ -33,6 +33,24 @@
   builtins and all compact enum layouts (`PACK_BOOL`/`PACK_WORD32`/
   `PACK_FIELDS`), with qemu parity vs direct AArch64 under decl/compact/
   min-size and expanded conformance fixtures; docs updated.
+- Direct x86-64 packed signed right-shift vectorization: `i32` arithmetic
+  `shr` uses packed `psrad` over canonical sign-extended slots and `i64`
+  arithmetic `shr` emulates the 64-bit sign fill with `psrlq` + `pshufd
+  $0xB5` + `psllq` + `por`, with matching scalar tail (`sar`) semantics;
+  `tests/backend/test_vectorize.py` covers negative lanes and odd tails.
+
+- Direct x86-64 `-Oz` peepholes with receipts: SSA identity folds (`+0`,
+  `-0`, `|0`, `^0`, `&0`, `*1`, shift by 0) are elided before instruction
+  emission in size mode, and the encoder elides self-moves and shift-by-zero,
+  all accounted for in `isel_peepholes` / `isel_peephole_saved_bytes`.
+  `tests/backend/test_direct_ssa_dwarf.py` verifies receipts, code size and
+  executable parity.
+
+- Direct x86-64 DWARF lexical scopes now coalesce equal-range locals into a
+  shared `DW_TAG_lexical_block` DIE (matching direct AArch64), covered in
+  `tests/backend/test_direct.py`; `.eh_frame`/`.eh_frame_hdr` allocation and
+  object debug `.rela.*` sections remain documented gaps.
+
 - `ir/layout`: enable `LANG_IR_ENUM_PACK_FIELDS` bit-field encoding for
   multi-payload `bool`/`i32`/`u32` enums when payload bits plus tag bits fit in
   64 bits; expose payload width/shift/tag-shift metadata and lower FIELDS in

@@ -698,6 +698,60 @@ def main() -> int:
               f"proof min run mismatch: rc={ppr.returncode} "
               f"out={ppr.stdout!r} err={ppr.stderr!r}")
 
+        # 7d2. -Oz identity IR peepholes: +0/-0/|0/^0/*1/shift-0 fold to the
+        # kept operand with receipts and exact O0 min-size execution parity.
+        ident_on = tmpd / "ident_on.lore"
+        ident_off = tmpd / "ident_off.lore"
+        ident_on.write_text(
+            "fn f(n: i32) -> i32 {\n"
+            "  i32 a = n + 0;\n"
+            "  i32 b = n * 1;\n"
+            "  i32 c = n << 0;\n"
+            "  i32 d = n | 0;\n"
+            "  i32 e = n ^ 0;\n"
+            "  i32 g = n - 0;\n"
+            "  return a + b + c + d + e + g;\n"
+            "}\n"
+            "fn main() -> i32 { print_i32(f(7)); print_nl(); return 0; }\n",
+            encoding="utf-8")
+        ident_off.write_text(
+            "fn f(n: i32) -> i32 {\n"
+            "  i32 a = n;\n"
+            "  i32 b = n;\n"
+            "  i32 c = n;\n"
+            "  i32 d = n;\n"
+            "  i32 e = n;\n"
+            "  i32 g = n;\n"
+            "  return a + b + c + d + e + g;\n"
+            "}\n"
+            "fn main() -> i32 { print_i32(f(7)); print_nl(); return 0; }\n",
+            encoding="utf-8")
+        env_i = dict(os.environ)
+        env_i["DIRECT_MINSIZE_STATS"] = "1"
+        ion = tmpd / "ident_on"
+        ioff = tmpd / "ident_off"
+        ron = run([str(harness), "emit-exe-min", str(ident_on), str(ion),
+                   "0"], env=env_i)
+        roff = run([str(harness), "emit-exe-min", str(ident_off), str(ioff),
+                    "0"], env=env_i)
+        check(ron.returncode == 0 and roff.returncode == 0,
+              f"identity min emit failed: {ron.stderr!r} {roff.stderr!r}")
+        onst = parse_kv(ron.stdout)
+        offst = parse_kv(roff.stdout)
+        check(onst.get("isel_peepholes", 0) >=
+              offst.get("isel_peepholes", 0) + 6,
+              f"identity peepholes not counted: on={onst} off={offst}")
+        check(onst.get("isel_peephole_saved_bytes", 0) >
+              offst.get("isel_peephole_saved_bytes", 0),
+              f"identity peephole bytes not counted: on={onst} off={offst}")
+        for pth in (ion, ioff):
+            os.chmod(pth, 0o755)
+        r1 = run([str(ion)])
+        r2 = run([str(ioff)])
+        check((r1.returncode, r1.stdout) == (0, "42\n") and
+              (r2.returncode, r2.stdout) == (r1.returncode, r1.stdout),
+              f"identity min parity mismatch: {r1!r} vs {r2!r}")
+
         # 7e. Range-fact proofs: masked/narrowed indices and bounded
         #     divisors elide bounds/overflow/div checks, -Oz ISel peepholes
         #     report a byte receipt, and execution matches the VM/plain path.

@@ -1392,6 +1392,11 @@ static void fmt_mem(char *out, size_t cap, Reg base, int32_t disp) {
 
 /* movq reg, reg */
 static void x_mov_rr(Cg *cg, Reg dst, Reg src) {
+  if (cg->size_mode && dst == src) {
+    cg->isel_peepholes++;
+    cg->isel_peephole_saved_bytes += 3u;
+    return; /* self-move is a no-op (flags unaffected) */
+  }
   emit_rex(cg, 1, (int)src, 0, (int)dst, 0);
   emit8(cg, 0x89u);
   emit_modrm_reg(cg, (int)src, (int)dst);
@@ -1697,9 +1702,15 @@ static void x_shift_cl(Cg *cg, ShiftOp op, int is64, Reg dst) {
   }
 }
 
-/* shift by imm8 (implicit count 1 form in -Oz size mode) */
+/* shift by imm8 (implicit count 1 form in -Oz size mode; count 0 is a
+ * no-op that leaves flags unchanged on x86, so it is elided entirely). */
 static void x_shift_imm(Cg *cg, ShiftOp op, int is64, Reg dst,
                         uint8_t imm) {
+  if (cg->size_mode && imm == 0u) {
+    cg->isel_peepholes++;
+    cg->isel_peephole_saved_bytes += 4u;
+    return;
+  }
   emit_rex(cg, is64 ? 1 : 0, 0, 0, (int)dst, 0);
   if (cg->size_mode && imm == 1u) {
     emit8(cg, 0xD1u);
@@ -2069,6 +2080,21 @@ static void x_movmskpd(Cg *cg, Reg gpr, int xmm) {
   emit8(cg, 0x50u);
   emit_modrm_reg(cg, (int)gpr & 15, xmm & 15);
   cg_textf(cg, "\tmovmskpd %s, %s\n", k_xmm[xmm], k_reg64[gpr]);
+}
+
+/* pshufd imm8, src, dst: 66 [REX] 0F 70 /r ib */
+static void x_pshufd(Cg *cg, int dst, int src, uint8_t imm) {
+  if (!xmm_valid(cg, dst) || !xmm_valid(cg, src)) {
+    return;
+  }
+  emit8(cg, 0x66u);
+  emit_rex(cg, 0, dst, 0, src, 0);
+  emit8(cg, 0x0Fu);
+  emit8(cg, 0x70u);
+  emit_modrm_reg(cg, dst & 15, src & 15);
+  emit8(cg, imm);
+  cg_textf(cg, "\tpshufd $%u, %s, %s\n", (unsigned)imm, k_xmm[src],
+           k_xmm[dst]);
 }
 
 /* End of encoder core. */
@@ -5218,19 +5244,21 @@ static int vec_int_op_supported(uint32_t t, LangIrOp op) {
              op == LIR_BITOR || op == LIR_BITXOR || op == LIR_SHL ||
              op == LIR_SHR;
     case LIR_T_I64:
-      /* Signed right shift needs SSE2 emulation; left shift matches the
-       * scalar 64-bit shift exactly. */
+      /* Arithmetic right shift is emulated with psrlq + pshufd sign mask;
+       * left shift matches the scalar 64-bit shift exactly. */
       return op == LIR_ADD || op == LIR_SUB || op == LIR_BITAND ||
-             op == LIR_BITOR || op == LIR_BITXOR || op == LIR_SHL;
+             op == LIR_BITOR || op == LIR_BITXOR || op == LIR_SHL ||
+             op == LIR_SHR;
     case LIR_T_U32:
       return op == LIR_ADD || op == LIR_SUB || op == LIR_MUL ||
              op == LIR_BITAND || op == LIR_BITOR || op == LIR_BITXOR ||
              op == LIR_SHL || op == LIR_SHR;
     case LIR_T_I32:
       /* Signed i32 multiply would need a 64-bit signed product emulation;
-       * add/sub are checked exactly, bitwise ops are lane-exact. */
+       * add/sub are checked exactly, bitwise ops and arithmetic right shift
+       * (psrad over canonical sign-extended 64-bit slots) are lane-exact. */
       return op == LIR_ADD || op == LIR_SUB || op == LIR_BITAND ||
-             op == LIR_BITOR || op == LIR_BITXOR;
+             op == LIR_BITOR || op == LIR_BITXOR || op == LIR_SHR;
     default:
       return 0;
   }
@@ -5700,8 +5728,9 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
       return 0;
     }
     if (is_shift) {
-      x_shift_imm(cg, rn->op == LIR_SHL ? SH_SHL : SH_SHR, is64, R8,
-                  (uint8_t)sh);
+      ShiftOp sop = rn->op == LIR_SHL ? SH_SHL
+                                       : (is_signed ? SH_SAR : SH_SHR);
+      x_shift_imm(cg, sop, is64, R8, (uint8_t)sh);
       x_mov_mr(cg, R11, 0, R8);
       return 1;
     }
@@ -5760,8 +5789,9 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
   }
   x_movapd(cg, 0, 2);
   int checked = is_signed && (rn->op == LIR_ADD || rn->op == LIR_SUB);
-  int mask_result = need_mask && (rn->op == LIR_ADD || rn->op == LIR_SUB ||
-                                  rn->op == LIR_MUL || is_shift);
+  int mask_result = need_mask &&
+                    (rn->op == LIR_ADD || rn->op == LIR_SUB ||
+                     rn->op == LIR_MUL || (is_shift && !is_signed));
   switch (rn->op) {
     case LIR_ADD:
     case LIR_SUB:
@@ -5814,10 +5844,28 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
       x_sse_shift_imm(cg, 6, "psllq", 0, (uint8_t)sh);
       break;
     case LIR_SHR:
-      if (is_signed) {
-        return 0;
+      if (is_signed && !is64) {
+        /* psrad on canonical sign-extended 32-bit slots: the low dword
+         * becomes sar32(x) and the high dword stays the sign mask, so the
+         * 64-bit lane already holds the canonical sign-extended result. */
+        if (sh != 0u) {
+          x_sse_shift_imm_op(cg, 0x72u, 4, "psrad", 0, (uint8_t)sh);
+        }
+      } else if (is_signed) {
+        /* Arithmetic 64-bit shift: logical shift plus a per-lane sign mask.
+         * pshufd $0xB5 duplicates each lane's high dword (bit 63 sign) into
+         * both dwords of that lane (1,1,3,3), then psllq places it in the top
+         * sh bits and por fills the shifted-in sign bits. */
+        if (sh != 0u) {
+          x_movapd(cg, 3, 0);
+          x_sse_shift_imm(cg, 2, "psrlq", 0, (uint8_t)sh);
+          x_pshufd(cg, 3, 3, 0xB5u);
+          x_sse_shift_imm(cg, 6, "psllq", 3, (uint8_t)(64u - sh));
+          x_sse_packed_int(cg, 0xEBu, "por", 0, 3);
+        }
+      } else {
+        x_sse_shift_imm(cg, 2, "psrlq", 0, (uint8_t)sh);
       }
-      x_sse_shift_imm(cg, 2, "psrlq", 0, (uint8_t)sh);
       break;
     default:
       return 0;
@@ -8303,6 +8351,76 @@ static int ssa_try_mul_pow2(Cg *cg, const LangIrModule *mod,
   return 1;
 }
 
+/* -Oz identity binary-op peephole: +0, -0, |0, ^0, &0 (when the zero is the
+ * left operand for &/|/^, or either operand for +), *1 and shifts by 0 are
+ * value-preserving and cannot trap for canonical integer types.  The kept
+ * operand is loaded into RAX; the caller stores it to the destination. */
+static int ssa_try_identity_binop(Cg *cg, const SsaFnPlan *p,
+                                  const LangSsaInstr *in, uint32_t u0,
+                                  uint32_t u1) {
+  if (!cg->size_mode) {
+    return 0;
+  }
+  int64_t lv = 0;
+  int64_t rv = 0;
+  int hl = ssa_vreg_int_const(&p->sf, u0, &lv, NULL, NULL);
+  int hr = ssa_vreg_int_const(&p->sf, u1, &rv, NULL, NULL);
+  uint32_t keep = LANG_SSA_NONE;
+  size_t saved = 4u;
+  switch (in->op) {
+    case LIR_ADD:
+      if (hr && rv == 0) {
+        keep = u0;
+      } else if (hl && lv == 0) {
+        keep = u1;
+      }
+      break;
+    case LIR_SUB:
+      if (hr && rv == 0) {
+        keep = u0;
+      }
+      break;
+    case LIR_BITAND:
+      if (hr && rv == 0) {
+        keep = u0;
+      } else if (hl && lv == 0) {
+        keep = u1;
+      }
+      break;
+    case LIR_BITOR:
+    case LIR_BITXOR:
+      if (hr && rv == 0) {
+        keep = u0;
+      } else if (hl && lv == 0) {
+        keep = u1;
+      }
+      break;
+    case LIR_MUL:
+      if (hr && rv == 1) {
+        keep = u0;
+      } else if (hl && lv == 1) {
+        keep = u1;
+      }
+      break;
+    case LIR_SHL:
+    case LIR_SHR:
+      if (hr && rv == 0) {
+        keep = u0;
+      }
+      saved = 3u;
+      break;
+    default:
+      return 0;
+  }
+  if (keep == LANG_SSA_NONE) {
+    return 0;
+  }
+  ssa_load_vreg(p, cg, keep, RAX);
+  cg->isel_peepholes++;
+  cg->isel_peephole_saved_bytes += saved;
+  return 1;
+}
+
 static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
                                  const SsaFnPlan *p,
                                  const LangSsaInstr *in) {
@@ -8629,6 +8747,8 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
         ssa_load_vreg(p, cg, u0, RAX);
         ssa_load_vreg(p, cg, u1, RCX);
         emit_f64_binop_core(cg, LIR_ADD);
+      } else if (ssa_try_identity_binop(cg, p, in, u0, u1)) {
+        /* -Oz identity add folded */
       } else {
         ssa_load_vreg(p, cg, u0, RAX);
         ssa_load_vreg(p, cg, u1, RCX);
@@ -8650,6 +8770,9 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
         ssa_load_vreg(p, cg, u0, RAX);
         ssa_load_vreg(p, cg, u1, RCX);
         emit_f64_binop_core(cg, in->op);
+      } else if (in->op != LIR_DIV &&
+                 ssa_try_identity_binop(cg, p, in, u0, u1)) {
+        /* -Oz identity sub/mul folded */
       } else if (in->op == LIR_MUL &&
                  ssa_try_mul_pow2(cg, mod, p, in, u0, u1)) {
         /* strength-reduced to a shift */
@@ -8719,6 +8842,11 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
     case LIR_BITXOR:
     case LIR_SHL:
     case LIR_SHR:
+      if (in->op != LIR_MOD &&
+          ssa_try_identity_binop(cg, p, in, u0, u1)) {
+        ssa_store_vreg(p, cg, in->dest, RAX);
+        break;
+      }
       ssa_load_vreg(p, cg, u0, RAX);
       ssa_load_vreg(p, cg, u1, RCX);
       if (in->op == LIR_MOD) {
@@ -9132,13 +9260,23 @@ static int build_lex_blocks(const LangIrFunction *fn,
     suf_lo[k] = lo[k] < suf_lo[j] ? lo[k] : suf_lo[j];
     suf_hi[k] = hi[k] > suf_hi[j] ? hi[k] : suf_hi[j];
   }
+  /* Locals whose suffix-union live ranges are identical share one lexical
+   * block instead of each producing a singleton block, keeping the nesting
+   * tree compact while preserving parent/child range containment and
+   * matching the direct AArch64 scope layout. */
   DwarfLexBlock *child = NULL;
-  for (size_t j = n_locals; j > 0u; j--) {
-    size_t k = j - 1u;
+  size_t j = n_locals;
+  while (j > 0u) {
+    size_t first = j - 1u;
+    while (first > 0u && suf_lo[first - 1u] == suf_lo[first] &&
+           suf_hi[first - 1u] == suf_hi[first]) {
+      first--;
+    }
+    size_t nv = j - first;
     DwarfLexBlock *node =
         (DwarfLexBlock *)calloc(1u, sizeof(DwarfLexBlock));
     DwarfVarInfo *vars =
-        (DwarfVarInfo *)calloc(1u, sizeof(DwarfVarInfo));
+        (DwarfVarInfo *)calloc(nv, sizeof(DwarfVarInfo));
     if (node == NULL || vars == NULL) {
       free(node);
       free(vars);
@@ -9149,16 +9287,19 @@ static int build_lex_blocks(const LangIrFunction *fn,
       free(suf_hi);
       return -1;
     }
-    vars[0] = locals[k];
+    for (size_t v = 0u; v < nv; v++) {
+      vars[v] = locals[first + v];
+    }
     node->vars = vars;
-    node->n_vars = 1u;
-    node->low_pc = suf_lo[k];
-    node->high_pc = suf_hi[k];
+    node->n_vars = nv;
+    node->low_pc = suf_lo[first];
+    node->high_pc = suf_hi[first];
     if (child != NULL) {
       node->children = child;
       node->n_children = 1u;
     }
     child = node;
+    j = first;
   }
   free(lo);
   free(hi);

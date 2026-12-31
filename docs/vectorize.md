@@ -36,18 +36,21 @@ A loop header `LABEL L0` is vectorized only when all of the following hold:
     wrapping semantics);
   - `i64`: `add`, `sub` (SSE2 `paddq`/`psubq` plus a packed signed-overflow
     check using `pxor`/`pand`/`movmskpd`, trapping `R0002`), bitwise
-    `and`/`or`/`xor`, and constant-count `shl`;
+    `and`/`or`/`xor`, constant-count `shl`, and constant-count arithmetic
+    `shr` (`psrlq` plus a per-lane sign mask built with `pshufd $0xB5`,
+    `psllq` and `por`, preserving wrapping signed semantics);
   - `i32`: `add`, `sub` (packed 64-bit lanes over sign-extended slots plus a
-    bit-31 packed signed-overflow check, trapping `R0002`) and bitwise
-    `and`/`or`/`xor`;
+    bit-31 packed signed-overflow check, trapping `R0002`), bitwise
+    `and`/`or`/`xor`, and constant-count arithmetic `shr` (`psrad` over the
+    canonical sign-extended 64-bit slots);
   - `u32`: `add`, `sub`, `mul` (`pmuludq`), bitwise `and`/`or`/`xor` and
     constant-count `shl`/`shr`, all masked to 32 bits per lane.
   The integer grammar is deliberately restricted to a single binary op whose
   operands are leaves (array element at `i` or a literal), and shift counts
   must be literals strictly narrower than the element type (`< 32` for 32-bit
   types, `< 64` for 64-bit types) because the scalar lowering masks the count
-  by 31/63. Signed right shift (`i32`/`i64` `shr`) and 64-bit/i32 multiply
-  need SSE2 emulation and stay scalar.
+  by 31/63. 64-bit/i32 multiply still needs wider SSE2
+  emulation and stays scalar.
 - Sub-word packed integer lanes are normalized once per loaded leaf (u32
   masks with `pand`, i32 sign-extends with `psrad`/`pand`/`por`) so the packed
   result is independent of unused upper bits left by a 32-bit producer; the

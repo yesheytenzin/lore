@@ -457,6 +457,34 @@ fn main() -> i32 { f64 x = 1.0 / 0.0; print_i64(x as i64); return 0; }
             check(rg.returncode == 0 and rg.stdout == "-5\n",
                   f"imm32 movq constant mismatch {flags}: {rg!r}")
 
+        # Direct x86-64 DWARF scope DIEs coalesce equal-range locals into a
+        # shared lexical block (matching the direct AArch64 layout).
+        lex_src = os.path.join(tmp, "lex_scope.lore")
+        with open(lex_src, "w", encoding="utf-8") as fh:
+            fh.write(
+                "fn f(x: i32) -> i32 {\n"
+                "  i32 a = x + 1;\n"
+                "  i32 b = x + 2;\n"
+                "  i32 i = 0;\n"
+                "  while i < 3 { i = i + 1; }\n"
+                "  return x + i;\n"
+                "}\n"
+                "fn main() -> i32 { print_i32(f(2)); print_nl(); return 0; }\n")
+        lex_obj = os.path.join(tmp, "lex_scope.o")
+        p = run([LANG, "build", "-O1", "--emit=obj", lex_src, "-o", lex_obj])
+        check(p.returncode == 0, f"lexical scope obj build failed: {p.stderr}")
+        if run(["which", "readelf"]).returncode == 0:
+            info = run(["readelf", "--debug-dump=info", lex_obj]).stdout
+            check("DW_TAG_lexical_block" in info and
+                  "DW_TAG_variable" in info,
+                  "coalesced scope DIEs missing")
+            check(info.count("DW_TAG_lexical_block") <
+                  info.count("DW_TAG_variable"),
+                  f"equal-range locals did not share a lexical block:\n"
+                  f"{info[:2000]}")
+            check(": a\n" in info and ": b\n" in info,
+                  "coalesced block lost variable names")
+
     print("direct backend tests: OK")
     return 0
 

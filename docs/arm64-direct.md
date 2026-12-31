@@ -336,7 +336,9 @@ additionally emits deterministic DWARF v4 `.debug_info`, `.debug_abbrev`,
   `DW_AT_frame_base` = `DW_OP_call_frame_cfa`, and `DW_AT_type` for non-void
   returns resolved through the type pool. Parameters are
   `DW_TAG_formal_parameter` children and locals are `DW_TAG_variable`
-  children inside a nested chain of `DW_TAG_lexical_block` scopes whose PC
+  children inside a nested chain of `DW_TAG_lexical_block` scopes (locals
+  with identical suffix-union live ranges share one block DIE, matching the
+  direct x86-64 scope layout) whose PC
   ranges are conservative suffix unions of each local's observed live range
   (nested, non-overlapping siblings, range-aware without a `.debug_loc`
   section); every parameter/local has a `DW_OP_fbreg` location relative to
@@ -450,6 +452,10 @@ The Python test:
   to the 32-bit ARM EHABI, and AArch64 unwinds through `.eh_frame`.
 - DWARF locals use CFA-relative frame-slot locations; there are no location
   lists. Lexical blocks follow observed live ranges, not source scopes.
+- `.eh_frame`/`.eh_frame_hdr` remain non-alloc metadata; `.ARM.exidx` is
+  not emitted because it belongs to the 32-bit ARM EHABI/AArch64 uses
+  `.eh_frame`. Allocated unwind metadata and object debug `.rela.*` sections
+  remain out of scope for the freestanding emitter.
 - Object DWARF and `.eh_frame` carry no relocations: their addresses are
   offsets into the unsplit code image, while code is emitted in `.text.*`
   sections. They do not describe final addresses after a link that moves or

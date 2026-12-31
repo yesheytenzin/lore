@@ -375,6 +375,24 @@ def main() -> int:
         packed_int_case("u64_sub_odd", "u64", [100 - v for v in range(17)],
                         [v + 1 for v in range(17)], "a[i] - b[i]",
                         ["psubq"], tail=True)
+        # Signed arithmetic right shifts: i32 uses packed psrad on canonical
+        # sign-extended slots; i64 emulates 64-bit arithmetic shift with
+        # psrlq + pshufd sign mask + psllq + por.  Negative lanes and an odd
+        # scalar tail must match the scalar/O0 reference and the VM.
+        packed_int_case("i32_sar", "i32",
+                        [-100000 + v * 3000 for v in range(16)], [0] * 16,
+                        "a[i] >> 5", ["psrad"])
+        packed_int_case("i32_sar_odd", "i32",
+                        [-99999 + v * 12345 for v in range(17)], [0] * 17,
+                        "a[i] >> 7", ["psrad"], tail=True)
+        packed_int_case("i64_sar", "i64",
+                        [-1000000000 + v * 70000000 for v in range(16)],
+                        [0] * 16, "a[i] >> 13",
+                        ["psrlq", "pshufd", "psllq", "por"])
+        packed_int_case("i64_sar_odd", "i64",
+                        [-777777777 + v * 99999999 for v in range(17)],
+                        [0] * 17, "a[i] >> 9",
+                        ["psrlq", "pshufd", "psllq", "por"], tail=True)
 
         # 5c. Packed i32 overflow trap parity (R0002 on any lane overflow).
         src = tmp / "i32_trap.lore"
