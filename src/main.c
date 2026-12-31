@@ -574,6 +574,9 @@ static int emit_pie_to(const char *path, int opt_level, int json,
   } else if (backend == 2) {
     erc = lang_emit_arm64_obj_file_opts_path(path, opt_level, json, min_size,
                                              tmpl);
+  } else if (backend == 3) {
+    erc = lang_emit_fast_arm64_obj_file_opts_path(path, opt_level, json,
+                                                  min_size, tmpl);
   } else {
     erc = lang_emit_obj_file_opts_path(path, opt_level, json, min_size,
                                        tmpl);
@@ -1041,10 +1044,7 @@ static int cmd_build(int argc, char **argv) {
             erc = lang_emit_fast_arm64_obj_file_opts_path(path, opt, json,
                                                           min_size, out);
           } else if (strcmp(emit, "pie") == 0) {
-            fprintf(stderr,
-                    "lang: error: --emit=pie is not supported with "
-                    "--backend=fast --target=aarch64 yet\n");
-            return 2;
+            erc = emit_pie_to(path, opt, json, min_size, out, 3);
           } else {
             erc = lang_emit_fast_arm64_elf_file_opts_path(path, opt, json,
                                                           min_size, out);

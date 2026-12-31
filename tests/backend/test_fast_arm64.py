@@ -158,21 +158,24 @@ def main():
                          f"fast={fr.returncode} {fr.stdout!r} "
                          f"direct={dr.returncode} {dr.stdout!r}")
 
-        # Still unsupported: shared runtime mode fails closed with E0000.
-        res = run([LANG, "build", "--backend=fast", "--target=aarch64",
-                   "--runtime=shared", CORE, "-o", tmp / "core.shared"])
-        if res.returncode == 0:
-            fail("shared runtime module unexpectedly built")
-        if "E0000" not in res.stderr or "fast arm64 backend" not in res.stderr:
-            fail(f"missing structured diagnostic: {res.stderr!r}")
-        if (tmp / "core.shared").exists():
-            fail("failed build left an output file")
-
-        # PIE remains unsupported for the fast arm64 slice (x86-64 fast intact).
-        res = run([LANG, "build", "--backend=fast", "--target=aarch64",
-                   "--emit=pie", CORE, "-o", tmp / "core.pie"])
-        if res.returncode == 0 or "not supported" not in res.stderr:
-            fail("expected clear --emit=pie rejection")
+        # Shared runtime and static PIE emission are supported.
+        shared = tmp / "core.shared"
+        build(CORE, shared, ["--backend=fast", "--target=aarch64",
+                             "--runtime=shared"])
+        if check_elf(shared) != 2:
+            fail("shared-runtime fast arm64 image is not ET_EXEC")
+        pie = tmp / "core.pie"
+        build(CORE, pie, ["--backend=fast", "--target=aarch64",
+                          "--emit=pie"])
+        if check_elf(pie) != 3:
+            fail("fast arm64 --emit=pie is not ET_DYN")
+        if QEMU:
+            for label, exe in (("shared", shared), ("pie", pie)):
+                fr = run([QEMU, exe])
+                if fr.returncode != 0 or \
+                        "10\n36\n55\n2099\n18\ntrue\n" not in fr.stdout:
+                    fail(f"fast arm64 {label} parity mismatch: "
+                         f"{fr.returncode} {fr.stdout!r} {fr.stderr!r}")
 
     print("test_fast_arm64: OK")
     return 0

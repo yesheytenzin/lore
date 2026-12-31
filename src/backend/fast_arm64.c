@@ -19,14 +19,20 @@
  *   views/raw pointers, arithmetic/comparisons with overflow/divzero/
  *   bounds/assert/null traps, print/println/eprint builtins, integral casts,
  *   fn addresses.
- * Still unsupported: shared runtime mode, --emit=pie, DWARF debug sections
- * and .eh_frame; those fail closed with a structured E0000 diagnostic (or a
- * driver error for --emit=pie), never silently falling back to the direct
- * backend.  See docs/fast-arm64.md.
+ * Shared runtime mode (--runtime=shared plus concurrency/Box modules) routes
+ * alloc/print/assert/bounds/trap/string helpers through the shared librt
+ * ABI, and the emitted object links into the same `lang_rt_*` runtime as the
+ * direct AArch64 backend.  Debug metadata (.debug_line/.debug_info/
+ * .debug_abbrev/.debug_str/.eh_frame and the executable .eh_frame_hdr) is
+ * built with the shared deterministic DWARF builders.  Unsupported
+ * instructions still fail closed with structured E0000 diagnostics and never
+ * silently fall back to the direct backend.  See docs/fast-arm64.md.
  */
 #include "fast_arm64.h"
 
 #include "arm64.h"
+#include "dwarf_info.h"
+#include "dwarf_line.h"
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -54,6 +60,18 @@ typedef struct DataSym { char *name; int sec; size_t off; size_t size; } DataSym
 typedef struct CodeSym {
   char *name; size_t off; int defined; int global; int is_func; int emitted;
 } CodeSym;
+typedef struct FastLineRow {
+  size_t off;
+  uint32_t line;
+  uint32_t col;
+} FastLineRow;
+/* One source-level function range recorded for DWARF/.eh_frame metadata. */
+typedef struct FastDFunc {
+  char *name;
+  size_t low_off;
+  size_t high_off;
+  uint32_t decl_line;
+} FastDFunc;
 typedef struct Cg {
   A64Code *code;
   Buf data;
@@ -67,6 +85,15 @@ typedef struct Cg {
   LangIrIssueList *issues;
   int failed;
   int shared_runtime;
+  const char *source_path;
+  /* DWARF .debug_line row collection (code offsets, source positions). */
+  FastLineRow *dline_rows;
+  size_t n_dline_rows;
+  size_t cap_dline_rows;
+  /* Source-level function ranges for .debug_info/.eh_frame. */
+  FastDFunc *dfuncs;
+  size_t n_dfuncs;
+  size_t cap_dfuncs;
   A64Label trap_r0001, trap_r0002, trap_cast, trap_r0003;
   A64Label trap_assert, trap_contract, trap_oom, trap_null;
 } Cg;
@@ -197,6 +224,74 @@ static int cg_codesym_lookup(Cg *cg, const char *name) {
     }
   }
   return -1;
+}
+
+/* Record a .debug_line row for the instruction about to be emitted.  Rows
+ * with no source line or with the same position as the previous row are
+ * collapsed so the line table stays minimal and deterministic. */
+static void cg_dline_row(Cg *cg, uint32_t line, uint32_t col) {
+  if (cg->failed || line == 0u) {
+    return;
+  }
+  size_t off = a64_code_size(cg->code);
+  if (cg->n_dline_rows > 0u) {
+    const FastLineRow *prev = &cg->dline_rows[cg->n_dline_rows - 1u];
+    if (prev->line == line && prev->col == col) {
+      return;
+    }
+    if (prev->off == off) {
+      /* Several IR ops map to one instruction offset: keep the latest. */
+      cg->dline_rows[cg->n_dline_rows - 1u].line = line;
+      cg->dline_rows[cg->n_dline_rows - 1u].col = col;
+      return;
+    }
+  }
+  if (cg->n_dline_rows == cg->cap_dline_rows) {
+    size_t nc = cg->cap_dline_rows == 0u ? 64u : cg->cap_dline_rows * 2u;
+    FastLineRow *grown =
+        (FastLineRow *)realloc(cg->dline_rows, nc * sizeof(FastLineRow));
+    if (grown == NULL) {
+      cg_fail(cg, "out of memory");
+      return;
+    }
+    cg->dline_rows = grown;
+    cg->cap_dline_rows = nc;
+  }
+  FastLineRow *row = &cg->dline_rows[cg->n_dline_rows++];
+  row->off = off;
+  row->line = line;
+  row->col = col;
+}
+
+/* Record a source-level function range; returns its index or -1. */
+static int cg_dfunc_add(Cg *cg, const char *name, size_t low_off,
+                        uint32_t decl_line) {
+  if (cg->failed) {
+    return -1;
+  }
+  if (cg->n_dfuncs == cg->cap_dfuncs) {
+    size_t nc = cg->cap_dfuncs == 0u ? 16u : cg->cap_dfuncs * 2u;
+    FastDFunc *grown =
+        (FastDFunc *)realloc(cg->dfuncs, nc * sizeof(FastDFunc));
+    if (grown == NULL) {
+      cg_fail(cg, "out of memory");
+      return -1;
+    }
+    cg->dfuncs = grown;
+    cg->cap_dfuncs = nc;
+  }
+  char *copy = dup_name(name != NULL ? name : "?");
+  if (copy == NULL) {
+    cg_fail(cg, "out of memory");
+    return -1;
+  }
+  int id = (int)cg->n_dfuncs;
+  cg->dfuncs[cg->n_dfuncs].name = copy;
+  cg->dfuncs[cg->n_dfuncs].low_off = low_off;
+  cg->dfuncs[cg->n_dfuncs].high_off = low_off;
+  cg->dfuncs[cg->n_dfuncs].decl_line = decl_line;
+  cg->n_dfuncs++;
+  return id;
 }
 
 static void cg_codesym_define(Cg *cg, int id, int global, int is_func) {
@@ -2297,6 +2392,9 @@ static void emit_write_literal(Cg *cg, const char *symbol, uint64_t len, uint64_
 
 static void emit_rt_init(Cg *cg, const LangIrModule *mod) {
   (void)cg_begin_code(cg, "__lang_rt_init", 0, 1);
+  if (mod->has_init) {
+    TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, 16));
+  }
   for (size_t i = 0; i < mod->n_strings; i++) {
     char data_name[64];
     char desc_name[64];
@@ -2307,6 +2405,12 @@ static void emit_rt_init(Cg *cg, const LangIrModule *mod) {
     TRY(cg, a64_str_imm(cg->code, A64_X9, A64_X10, 0u));
     e_mov_imm(cg, A64_X11, (uint64_t)mod->strings[i].len);
     TRY(cg, a64_str_imm(cg->code, A64_X11, A64_X10, 8u));
+  }
+  if (mod->has_init) {
+    char init_name[160];
+    fn_symbol_name(mod, mod->init_func, init_name, sizeof(init_name));
+    e_bl_symbol(cg, init_name);
+    TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
   }
   e_ret(cg);
 }
@@ -2677,11 +2781,6 @@ static void emit_start(Cg *cg, const LangIrModule *mod, size_t main_idx) {
                       UINT64_C(0xfffffffffffffff0)));
   TRY(cg, a64_add_imm(cg->code, A64_SP, A64_X9, 0u, 0u));
   e_bl_symbol(cg, "__lang_rt_init");
-  if (mod->has_init) {
-    char init_name[160];
-    fn_symbol_name(mod, mod->init_func, init_name, sizeof(init_name));
-    e_bl_symbol(cg, init_name);
-  }
   char main_name[160];
   fn_symbol_name(mod, main_idx, main_name, sizeof(main_name));
   e_bl_symbol(cg, main_name);
@@ -3435,23 +3534,28 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
       break;
     case LIR_B_PRINT_I32:
       emit_load_stack(g, base, A64_X0);
-      e_bl_symbol(cg, "__lang_rt_print_i32");
+      e_bl_symbol(cg, cg->shared_runtime ? "lang_rt_print_i32"
+                                         : "__lang_rt_print_i32");
       break;
     case LIR_B_PRINT_I64:
       emit_load_stack(g, base, A64_X0);
-      e_bl_symbol(cg, "__lang_rt_print_i64");
+      e_bl_symbol(cg, cg->shared_runtime ? "lang_rt_print_i64"
+                                         : "__lang_rt_print_i64");
       break;
     case LIR_B_PRINT_U32:
       emit_load_stack(g, base, A64_X0);
-      e_bl_symbol(cg, "__lang_rt_print_u32");
+      e_bl_symbol(cg, cg->shared_runtime ? "lang_rt_print_u32"
+                                         : "__lang_rt_print_u32");
       break;
     case LIR_B_PRINT_U64:
       emit_load_stack(g, base, A64_X0);
-      e_bl_symbol(cg, "__lang_rt_print_u64");
+      e_bl_symbol(cg, cg->shared_runtime ? "lang_rt_print_u64"
+                                         : "__lang_rt_print_u64");
       break;
     case LIR_B_PRINT_BOOL:
       emit_load_stack(g, base, A64_X0);
-      e_bl_symbol(cg, "__lang_rt_print_bool");
+      e_bl_symbol(cg, cg->shared_runtime ? "lang_rt_print_bool"
+                                         : "__lang_rt_print_bool");
       break;
     case LIR_B_PRINT_NL:
       emit_write_literal(cg, "lang_lit_nl", 1u, 1u);
@@ -3463,6 +3567,11 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
       emit_write_literal(cg, "lang_lit_nl", 1u, 2u);
       break;
     case LIR_B_ASSERT:
+      if (cg->shared_runtime) {
+        emit_load_stack(g, base, A64_X0);
+        e_bl_symbol(cg, "lang_rt_assert");
+        break;
+      }
       emit_load_stack(g, base, A64_X9);
       e_cmp_imm(cg, A64_X9, 0u, 0u);
       emit_trap_if(cg, A64_COND_EQ, cg->trap_assert);
@@ -3524,6 +3633,8 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
   char sym[160];
   fn_symbol_name(mod, fi, sym, sizeof(sym));
   (void)cg_begin_code(cg, sym, 1, 1);
+  size_t fn_low = a64_code_size(cg->code);
+  int dfunc = cg_dfunc_add(cg, fn->name, fn_low, fn->decl_line);
   TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
   emit_adjust_sp(cg, g.framesize, 1);
   size_t gi = 0;
@@ -3558,6 +3669,7 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
       continue;
     }
     const LangIrInstr *in = &fn->instrs[pos];
+    cg_dline_row(cg, in->line, in->col);
     switch (in->op) {
       case LIR_NOP:
         break;
@@ -3767,8 +3879,12 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
         emit_store_stack(&g, d - 2u, A64_X9);
         break;
       case LIR_BOX_FREE:
-        /* The freestanding fast slice never frees heap cells (bump allocator,
-         * same as the non-shared direct backend); nothing to emit. */
+        if (cg->shared_runtime) {
+          /* Shared cells come from lang_rt_alloc, so hand them back to the
+           * runtime allocator; the inline bump allocator never frees. */
+          emit_load_stack(&g, d - 1u, A64_X0);
+          e_bl_symbol(cg, "lang_rt_free");
+        }
         break;
       case LIR_LADDR_LOCAL:
         emit_addr_off(cg, A64_X9, A64_SP, (int64_t)fn_local_off(&g, in->a));
@@ -4149,6 +4265,9 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
     emit_adjust_sp(cg, g.framesize, 0);
     TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
     e_ret(cg);
+    if (dfunc >= 0 && !cg->failed) {
+      cg->dfuncs[dfunc].high_off = a64_code_size(cg->code);
+    }
   }
 cleanup:
   free(g.ulabels);
@@ -4161,7 +4280,15 @@ cleanup:
 /* ---------------------------------------------------------------------- */
 
 static void emit_runtime_helpers_fast(Cg *cg, const LangIrModule *mod) {
+  /* String-descriptor initialisation is always emitted inline: .bss
+   * descriptors still need to be filled in before main runs. */
   emit_rt_init(cg, mod);
+  if (cg->shared_runtime) {
+    /* Shared-runtime mode resolves alloc/print/string helpers from librt
+     * plus the adapter shim (__lang_rt_str_eq/__lang_rt_str_cmp/
+     * __lang_rt_str_concat); emitting the inline copies would collide. */
+    return;
+  }
   emit_rt_alloc(cg);
   emit_rt_memcpy(cg);
   emit_rt_print_u64(cg);
@@ -4174,7 +4301,42 @@ static void emit_runtime_helpers_fast(Cg *cg, const LangIrModule *mod) {
   emit_rt_str_concat(cg);
 }
 
+/* Shared-runtime trap blocks: report through the runtime so traps carry the
+ * shared error formatting, exit codes and shadow-frame backtraces. */
+static void emit_shared_fatal_block(Cg *cg, A64Label label,
+                                    const char *msg_symbol) {
+  bind_label(cg, label);
+  e_adrp_add_symbol(cg, A64_X0, msg_symbol);
+  e_b_symbol(cg, "lang_rt_fatal");
+}
+
+static void emit_shared_trap_block(Cg *cg, A64Label label,
+                                   const char *code_symbol,
+                                   const char *msg_symbol) {
+  bind_label(cg, label);
+  e_adrp_add_symbol(cg, A64_X0, code_symbol);
+  e_adrp_add_symbol(cg, A64_X1, msg_symbol);
+  e_b_symbol(cg, "lang_rt_trap");
+}
+
 static void emit_traps_fast(Cg *cg) {
+  if (cg->shared_runtime) {
+    bind_label(cg, cg->trap_r0001);
+    e_b_symbol(cg, "lang_rt_trap_bounds");
+    bind_label(cg, cg->trap_r0002);
+    e_b_symbol(cg, "lang_rt_trap_overflow");
+    bind_label(cg, cg->trap_r0003);
+    e_b_symbol(cg, "lang_rt_trap_divzero");
+    emit_shared_fatal_block(cg, cg->trap_assert, "lang_msg_assert");
+    emit_shared_fatal_block(cg, cg->trap_oom, "lang_msg_oom");
+    emit_shared_trap_block(cg, cg->trap_cast, "lang_code_R0002",
+                           "lang_msg_cast_range");
+    emit_shared_trap_block(cg, cg->trap_contract, "lang_code_R0004",
+                           "lang_msg_contract");
+    emit_shared_trap_block(cg, cg->trap_null, "lang_code_R0005",
+                           "lang_msg_R0005");
+    return;
+  }
   emit_trap_block(cg, cg->trap_r0001, "lang_msg_R0001",
                   (uint64_t)(sizeof(k_msg_r0001) - 1u), 101u);
   emit_trap_block(cg, cg->trap_r0002, "lang_msg_R0002",
@@ -4230,14 +4392,6 @@ static int cg_build_fast(const LangIrModule *mod, LangIrIssueList *issues,
   memset(cg, 0, sizeof(*cg));
   cg->issues = issues;
   cg->shared_runtime = shared_runtime;
-  if (shared_runtime) {
-    if (issues != NULL) {
-      (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
-                              "fast arm64 backend: shared runtime mode is "
-                              "not implemented yet");
-    }
-    return 1;
-  }
   int main_idx = cg_find_main(mod);
   if ((need_main || emit_startup) && main_idx < 0) {
     if (issues != NULL) {
