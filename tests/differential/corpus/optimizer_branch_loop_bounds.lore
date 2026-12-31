@@ -1,0 +1,43 @@
+// Differential corpus: branch-refined loop/join range proofs must preserve
+// R0001 array-bounds traps when the loop runs past the array or one join path
+// is out of bounds.
+fn loop_overrun() -> i32 {
+  i32[4] a = [1, 2, 3, 4];
+  i32 s = 0;
+  i32 i = 0;
+  while i < 10 {
+    s = s + a[i];
+    i = i + 1;
+  }
+  return s;
+}
+
+fn join_bad(c: bool) -> i32 {
+  i32[4] a = [1, 2, 3, 4];
+  i32 i = 1;
+  if c {
+    i = 9;
+  }
+  return a[i];
+}
+
+fn main() -> i32 {
+  i32 s = 0;
+  i32 i = 0;
+  i32 n = 4;
+  while i < n {
+    s = s + 1;
+    i = i + 1;
+  }
+  print_i32(s);
+  print_nl();
+  if s == 99 {
+    s = loop_overrun();
+  }
+  if s == 98 {
+    s = join_bad(true);
+  }
+  print_i32(s);
+  print_nl();
+  return 0;
+}
