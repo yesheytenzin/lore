@@ -1348,7 +1348,15 @@ def main() -> int:
             (ROOT / "tests/stdlib/driver_math.lore",
              b"6\n42\n1024\n24\n1000\ntrue\n", 0, b""),
             (ROOT / "tests/stdlib/driver_io.lore",
-             b"ab\nline\n42\n-7\n9\n10\ntrue\n", 0, b""),
+             b"ab\nline\n42\n-7\n9\n10\ntrue\n8\n3\nfalse\nx=7\n"
+             b"true\nx=7\ntrue8\ntrue\none\n5\n-42 99\ntrue\nlast\n"
+             b"true\ntrue\n-1\ntrue\n-42\n5\nfalse\n", 0, b""),
+            (ROOT / "tests/conformance/string_format_specs.lore",
+             b"|   42|42   | 42  |00042|-0042|\n"
+             b"ff FF 101 100 042\n"
+             b"18446744073709551615 -9223372036854775808 -8000000000000000\n"
+             b"3.141590 3.14 3.141590 3.141589999 -2.50 -02.50\n"
+             b"  true    hi nan inf -inf\n", 0, b""),
             (ROOT / "tests/stdlib/driver_text.lore", b"5\ntrue\ntrue\n", 0, b""),
             (ROOT / "tests/stdlib/driver_testing.lore", b"testing-ok\n", 0, b""),
             (ROOT / "tests/stdlib/driver_testing_fail.lore", b"", 1,
