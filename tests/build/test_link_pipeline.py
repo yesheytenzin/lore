@@ -1221,7 +1221,7 @@ def main():
                                in d["message"] for d in diags):
             fail(f"wrong-type diagnostics wrong: {rc} {diags}")
         wrongmach_data = bytearray(build_main_ret_object().build())
-        wrongmach_data[18:20] = struct.pack("<H", 183)
+        wrongmach_data[18:20] = struct.pack("<H", 40)  # EM_ARM (unsupported)
         wrongmach = write_obj(tmp, "wrongmach.o", bytes(wrongmach_data))
         rc, diags = run_diag(harness, ["exe", "0", "0", "auto", "-",
                                        wrongmach])

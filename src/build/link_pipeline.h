@@ -43,7 +43,7 @@ typedef enum {
     LANG_LINK_ERR_UNAVAILABLE = -11 /* built-in linker not linked in */
 } LangLinkError;
 
-/* One in-memory input ELF64 x86-64 relocatable object.  `data` is borrowed
+/* One in-memory input ELF64 x86-64 or AArch64 relocatable object.  `data` is borrowed
  * for the duration of the link call; `name` is an optional diagnostic
  * label (paths are recommended when linking files). */
 typedef struct {

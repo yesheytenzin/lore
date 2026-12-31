@@ -1,8 +1,8 @@
 /*
- * elf_exec.h — deterministic ELF64 x86-64 executable emitter and built-in
- * static linker for the direct backend.
+ * elf_exec.h — deterministic ELF64 x86-64/AArch64 executable emitter and
+ * built-in static linker for the direct backends.
  *
- * The emitter builds Linux x86-64 ET_EXEC images directly from code,
+ * The emitter builds Linux ET_EXEC/ET_DYN images directly from code,
  * read-only data, writable data and bss sections, optionally prepending a
  * generated `_start` that aligns the stack, calls `main` and exits with
  * main's return value.  Writable data/bss are placed in a separate
@@ -13,15 +13,18 @@
  * Output is a pure function of the caller's description: no timestamps,
  * build IDs, host paths or other non-deterministic data are emitted.
  *
- * The built-in static linker accepts ELF64 x86-64 relocatable objects
- * (ET_REL) with `.text`/`.rodata`/`.data`/`.bss` (plus `.xxx.*`
- * subsections), merges sections and symbols, resolves global/weak/common
- * symbols, applies RELA relocations (R_X86_64_64, 32, 32S, PC32, PLT32,
- * PC64, GOTPCREL and the GOTPCRELX forms), creates read-only GOT slots
- * for GOTPCREL references and optional PLT stubs for forced PLT32 calls,
- * and emits either an executable (via the emitter above), a static PIE, a
- * shared object (`ET_DYN` with dynamic tables/relocations), or a merged
- * relocatable object.
+ * The built-in linker accepts ELF64 x86-64 and AArch64 (EM_AARCH64)
+ * relocatable objects (ET_REL, homogeneous per link) with
+ * `.text`/`.rodata`/`.data`/`.bss` (plus `.xxx.*` subsections), merges
+ * sections and symbols, resolves global/weak/common symbols, applies RELA
+ * relocations (x86-64: 64, 32, 32S, PC32, PLT32, PC64, GOTPCREL and the
+ * GOTPCRELX forms; AArch64: ABS64/32/16, PREL64/32/16, ADRP/ADR page and
+ * low-12 forms, MOVW absolute/page-relative groups, CONDBR19/LD_PREL_LO19,
+ * JUMP26/CALL26 and ADR_GOT_PAGE/LD64_GOT_LO12_NC/GOT_LD_PREL19),
+ * creates GOT slots, optional PLT stubs and self-relocating static PIE
+ * startup code, and emits an executable, a static PIE or a merged
+ * relocatable object.  x86-64 additionally supports shared/dynamic
+ * output; AArch64 shared/dynamic output is not yet implemented.
  *
  * All emitters return 0 (ELF_EXEC_OK) on success and a negative
  * ElfExecError on failure.  On success *out_buf is a malloc'd buffer
@@ -40,6 +43,12 @@ extern "C" {
 
 #define ELF_EXEC_DEFAULT_BASE 0x400000u
 #define ELF_EXEC_PAGE_SIZE 0x1000u
+
+/* Target machine for elf_exec_emit() and linker input selection. */
+enum {
+    ELF_EXEC_MACHINE_X86_64 = 0,
+    ELF_EXEC_MACHINE_AARCH64 = 1
+};
 
 typedef enum {
     ELF_EXEC_OK = 0,
@@ -126,6 +135,7 @@ typedef struct {
 
 /* Description of an executable image. */
 typedef struct {
+    int machine; /* ELF_EXEC_MACHINE_*; 0 (x86-64) when zero-initialized */
     const uint8_t *text; /* user machine code (may be NULL if text_size==0) */
     size_t text_size;
     const uint8_t *rodata;
@@ -277,6 +287,9 @@ typedef struct {
 /* Stable human-readable name for a supported EM_X86_64 relocation type
  * (for example "R_X86_64_PC32"); unknown types return "R_X86_64_UNKNOWN". */
 const char *elf_reloc_type_name(uint32_t type);
+
+/* Machine-aware relocation name (ELF_EXEC_MACHINE_*). */
+const char *elf_reloc_type_name_for_machine(int machine, uint32_t type);
 
 /* Link objects according to options (options may be NULL for defaults). */
 int elf_link(const ElfLinkObject *objects, size_t object_count,

@@ -87,6 +87,18 @@ static int parse_kind(const char *s, int *out) {
         *out = LANG_LINK_OUTPUT_RELOCATABLE;
         return 0;
     }
+    if (strcmp(s, "pie") == 0) {
+        *out = LANG_LINK_OUTPUT_PIE;
+        return 0;
+    }
+    if (strcmp(s, "shared") == 0) {
+        *out = LANG_LINK_OUTPUT_SHARED;
+        return 0;
+    }
+    if (strcmp(s, "dynamic") == 0) {
+        *out = LANG_LINK_OUTPUT_DYNAMIC;
+        return 0;
+    }
     return 1;
 }
 
@@ -379,6 +391,18 @@ int main(int argc, char **argv) {
         return cmd_link(argv[2], LANG_LINK_OUTPUT_EXECUTABLE, options, flags,
                         entry_mode, entry_symbol, &argv[7], argc - 7);
     }
+    if (argc >= 8 && strcmp(argv[1], "link-pie") == 0) {
+        int entry_mode = 0;
+        if (parse_entry_mode(argv[5], &entry_mode) != 0) {
+            return 2;
+        }
+        const char *entry_symbol =
+            strcmp(argv[6], "-") == 0 ? NULL : argv[6];
+        unsigned options = (unsigned)strtoul(argv[3], NULL, 0);
+        unsigned flags = (unsigned)strtoul(argv[4], NULL, 0);
+        return cmd_link(argv[2], LANG_LINK_OUTPUT_PIE, options, flags,
+                        entry_mode, entry_symbol, &argv[7], argc - 7);
+    }
     if (argc >= 4 && strcmp(argv[1], "link-rel") == 0) {
         return cmd_link(argv[2], LANG_LINK_OUTPUT_RELOCATABLE, 0u, 0u,
                         LANG_LINK_ENTRY_AUTO, NULL, &argv[3], argc - 3);
@@ -409,8 +433,10 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr,
             "usage: %s selftest <tmpdir> | link-exe <out> <opts> <flags> "
+            "<mode> <sym|-> <obj>... | link-pie <out> <opts> <flags> "
             "<mode> <sym|-> <obj>... | link-rel <out> <obj>... | "
-            "link-files-exe|rel <out> <obj>... | diag <exe|rel> <opts> "
+            "link-files-exe|rel <out> <obj>... | diag "
+            "<exe|rel|pie|shared|dynamic> <opts> "
             "<flags> <mode> <sym|-> <obj>...\n",
             argv[0]);
     return 2;

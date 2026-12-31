@@ -26,6 +26,7 @@
 #define ET_EXEC 2u
 #define ET_DYN 3u
 #define EM_X86_64 62u
+#define EM_AARCH64 183u
 
 #define PT_LOAD 1u
 #define PT_DYNAMIC 2u
@@ -103,6 +104,58 @@
 #define R_X86_64_PC64 24u
 #define R_X86_64_GOTPCRELX 41u
 #define R_X86_64_REX_GOTPCRELX 42u
+
+/* AArch64 relocation types understood by the static linker. */
+#define R_AARCH64_NONE 0u
+#define R_AARCH64_ABS64 257u
+#define R_AARCH64_ABS32 258u
+#define R_AARCH64_ABS16 259u
+#define R_AARCH64_PREL64 260u
+#define R_AARCH64_PREL32 261u
+#define R_AARCH64_PREL16 262u
+#define R_AARCH64_MOVW_UABS_G0 263u
+#define R_AARCH64_MOVW_UABS_G0_NC 264u
+#define R_AARCH64_MOVW_UABS_G1 265u
+#define R_AARCH64_MOVW_UABS_G1_NC 266u
+#define R_AARCH64_MOVW_UABS_G2 267u
+#define R_AARCH64_MOVW_UABS_G2_NC 268u
+#define R_AARCH64_MOVW_UABS_G3 269u
+#define R_AARCH64_MOVW_SABS_G0 270u
+#define R_AARCH64_MOVW_SABS_G1 271u
+#define R_AARCH64_MOVW_SABS_G2 272u
+#define R_AARCH64_LD_PREL_LO19 273u
+#define R_AARCH64_ADR_PREL_LO21 274u
+#define R_AARCH64_ADR_PREL_PG_HI21 275u
+#define R_AARCH64_ADR_PREL_PG_HI21_NC 276u
+#define R_AARCH64_ADD_ABS_LO12_NC 277u
+#define R_AARCH64_LDST8_ABS_LO12_NC 278u
+#define R_AARCH64_TSTBR14 279u
+#define R_AARCH64_CONDBR19 280u
+#define R_AARCH64_JUMP26 282u
+#define R_AARCH64_CALL26 283u
+#define R_AARCH64_LDST16_ABS_LO12_NC 284u
+#define R_AARCH64_LDST32_ABS_LO12_NC 285u
+#define R_AARCH64_LDST64_ABS_LO12_NC 286u
+#define R_AARCH64_LDST128_ABS_LO12_NC 299u
+#define R_AARCH64_MOVW_PREL_G0 287u
+#define R_AARCH64_MOVW_PREL_G0_NC 288u
+#define R_AARCH64_MOVW_PREL_G1 289u
+#define R_AARCH64_MOVW_PREL_G1_NC 290u
+#define R_AARCH64_MOVW_PREL_G2 291u
+#define R_AARCH64_MOVW_PREL_G2_NC 292u
+#define R_AARCH64_MOVW_PREL_G3 293u
+#define R_AARCH64_GOTREL64 307u
+#define R_AARCH64_GOTREL32 308u
+#define R_AARCH64_GOT_LD_PREL19 309u
+#define R_AARCH64_ADR_GOT_PAGE 311u
+#define R_AARCH64_LD64_GOT_LO12_NC 312u
+#define R_AARCH64_LD64_GOTPAGE_LO15 313u
+#define R_AARCH64_GLOB_DAT 1025u
+#define R_AARCH64_JUMP_SLOT 1026u
+#define R_AARCH64_RELATIVE 1027u
+
+#define ELF_AARCH64_STARTUP_LEN 28u
+#define ELF_AARCH64_PIE_STARTUP_LEN 140u
 
 /* Section group indices used by the linker. */
 enum {
@@ -282,6 +335,12 @@ static int64_t rd_i64(const uint8_t *p)
     int64_t v;
     memcpy(&v, &u, sizeof v);
     return v;
+}
+
+static void wr_u16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
 }
 
 static void wr_u32(uint8_t *p, uint32_t v)
@@ -1089,9 +1148,160 @@ static int pie_startup_build(uint8_t *out, const ExecLayout *lay,
     return ELF_EXEC_OK;
 }
 
+/* ---- AArch64 startup builders ---------------------------------------- */
+
+static uint32_t a64_insn_movz(unsigned rd, uint16_t imm16)
+{
+    return 0xd2800000u | ((uint32_t)imm16 << 5) | (rd & 0x1fu);
+}
+
+static uint32_t a64_insn_movk(unsigned rd, uint16_t imm16, unsigned hw)
+{
+    return 0xf2800000u | ((hw & 3u) << 21) | ((uint32_t)imm16 << 5) |
+           (rd & 0x1fu);
+}
+
+static uint32_t a64_insn_add_reg(unsigned rd, unsigned rn, unsigned rm)
+{
+    return 0x8b000000u | ((rm & 0x1fu) << 16) | ((rn & 0x1fu) << 5) |
+           (rd & 0x1fu);
+}
+
+static uint32_t a64_insn_sub_reg(unsigned rd, unsigned rn, unsigned rm)
+{
+    return 0xcb000000u | ((rm & 0x1fu) << 16) | ((rn & 0x1fu) << 5) |
+           (rd & 0x1fu);
+}
+
+static uint32_t a64_insn_add_imm(unsigned rd, unsigned rn, uint32_t imm12)
+{
+    return 0x91000000u | ((imm12 & 0xfffu) << 10) | ((rn & 0x1fu) << 5) |
+           (rd & 0x1fu);
+}
+
+static uint32_t a64_insn_ldr_imm(unsigned rt, unsigned rn, uint32_t off)
+{
+    return 0xf9400000u | (((off >> 3) & 0xfffu) << 10) |
+           ((rn & 0x1fu) << 5) | (rt & 0x1fu);
+}
+
+static uint32_t a64_insn_str_imm(unsigned rt, unsigned rn, uint32_t off)
+{
+    return 0xf9000000u | (((off >> 3) & 0xfffu) << 10) |
+           ((rn & 0x1fu) << 5) | (rt & 0x1fu);
+}
+
+static uint32_t a64_insn_cmp_reg(unsigned rn, unsigned rm)
+{
+    return 0xeb000000u | ((rm & 0x1fu) << 16) | ((rn & 0x1fu) << 5) | 31u;
+}
+
+static uint32_t a64_insn_bcond(unsigned cond, int32_t imm_insns)
+{
+    return 0x54000000u | (((uint32_t)imm_insns & 0x7ffffu) << 5) |
+           (cond & 0xfu);
+}
+
+static uint32_t a64_insn_bl(int32_t imm_insns)
+{
+    return 0x94000000u | ((uint32_t)imm_insns & 0x03ffffffu);
+}
+
+static void a64_put_movabs(uint8_t *out, size_t *idx, unsigned rd,
+                           uint64_t value)
+{
+    uint16_t g0 = (uint16_t)(value & 0xffffu);
+    uint16_t g1 = (uint16_t)((value >> 16) & 0xffffu);
+    uint16_t g2 = (uint16_t)((value >> 32) & 0xffffu);
+    uint16_t g3 = (uint16_t)((value >> 48) & 0xffffu);
+    wr_u32(out + (*idx) * 4u, a64_insn_movz(rd, g0));
+    (*idx)++;
+    wr_u32(out + (*idx) * 4u, a64_insn_movk(rd, g1, 1u));
+    (*idx)++;
+    wr_u32(out + (*idx) * 4u, a64_insn_movk(rd, g2, 2u));
+    (*idx)++;
+    wr_u32(out + (*idx) * 4u, a64_insn_movk(rd, g3, 3u));
+    (*idx)++;
+}
+
+/* ET_EXEC `_start`: align sp, bl main, exit(x0) via Linux syscall 93. */
+static int aarch64_startup_build(uint8_t *out, const ExecLayout *lay,
+                                 uint64_t main_addr)
+{
+    uint64_t pc = lay->text_sec_vaddr + 12u;
+    int64_t delta = (int64_t)main_addr - (int64_t)pc;
+    if ((delta % 4) != 0) {
+        return ELF_EXEC_ERR_RANGE;
+    }
+    int64_t words = delta / 4;
+    if (words < -33554432 || words > 33554431) {
+        return ELF_EXEC_ERR_TOO_LARGE;
+    }
+    wr_u32(out + 0u, 0x910003e9u); /* add x9, sp, #0 */
+    wr_u32(out + 4u, 0x927ced29u); /* and x9, x9, #~0xf */
+    wr_u32(out + 8u, 0x9100013fu); /* add sp, x9, #0 */
+    wr_u32(out + 12u, a64_insn_bl((int32_t)words));
+    wr_u32(out + 16u, a64_insn_movz(8u, 93u));
+    wr_u32(out + 20u, 0xd4000001u); /* svc #0 */
+    wr_u32(out + 24u, 0x14000000u); /* b . */
+    return ELF_EXEC_OK;
+}
+
+/* Static-PIE `_start` for AArch64: compute the page-aligned load bias from
+ * PC, apply every R_AARCH64_RELATIVE entry in `.rela.dyn`, then `blr` the
+ * entry function and exit with its return value.  All 35 instructions are
+ * emitted unconditionally so the startup length is a fixed constant. */
+static int aarch64_pie_startup_build(uint8_t *out, const ExecLayout *lay,
+                                     uint64_t main_addr)
+{
+    size_t k = 0u;
+    uint64_t rela_end = lay->rela_vaddr + lay->rela_size;
+    wr_u32(out + (k++) * 4u, 0x10000013u); /* adr x19, . */
+    a64_put_movabs(out, &k, 20u, lay->text_sec_vaddr);
+    wr_u32(out + (k++) * 4u, a64_insn_sub_reg(19u, 19u, 20u));
+    a64_put_movabs(out, &k, 20u, lay->rela_vaddr);
+    wr_u32(out + (k++) * 4u, a64_insn_add_reg(20u, 20u, 19u));
+    a64_put_movabs(out, &k, 21u, rela_end);
+    wr_u32(out + (k++) * 4u, a64_insn_add_reg(21u, 21u, 19u));
+    wr_u32(out + (k++) * 4u, a64_insn_cmp_reg(20u, 21u));
+    wr_u32(out + (k++) * 4u, a64_insn_bcond(2u, 9)); /* b.hs done */
+    /* loop (index 18): */
+    wr_u32(out + (k++) * 4u, a64_insn_ldr_imm(22u, 20u, 0u));
+    wr_u32(out + (k++) * 4u, a64_insn_ldr_imm(23u, 20u, 16u));
+    wr_u32(out + (k++) * 4u, a64_insn_add_reg(22u, 19u, 22u));
+    wr_u32(out + (k++) * 4u, a64_insn_add_reg(23u, 19u, 23u));
+    wr_u32(out + (k++) * 4u, a64_insn_str_imm(23u, 22u, 0u));
+    wr_u32(out + (k++) * 4u, a64_insn_add_imm(20u, 20u, 24u));
+    wr_u32(out + (k++) * 4u, a64_insn_cmp_reg(20u, 21u));
+    wr_u32(out + (k++) * 4u, a64_insn_bcond(3u, -7)); /* b.lo loop */
+    /* done (index 26): */
+    a64_put_movabs(out, &k, 9u, main_addr);
+    wr_u32(out + (k++) * 4u, a64_insn_add_reg(9u, 9u, 19u));
+    wr_u32(out + (k++) * 4u, 0xd63f0120u); /* blr x9 */
+    wr_u32(out + (k++) * 4u, a64_insn_movz(8u, 93u));
+    wr_u32(out + (k++) * 4u, 0xd4000001u); /* svc #0 */
+    wr_u32(out + (k++) * 4u, 0x14000000u); /* b . */
+    return k * 4u == (size_t)ELF_AARCH64_PIE_STARTUP_LEN
+               ? ELF_EXEC_OK
+               : ELF_EXEC_ERR_INVALID;
+}
+
+static size_t exec_startup_length(int pie, int machine)
+{
+    if (machine == ELF_EXEC_MACHINE_AARCH64) {
+        return pie ? (size_t)ELF_AARCH64_PIE_STARTUP_LEN
+                   : (size_t)ELF_AARCH64_STARTUP_LEN;
+    }
+    return pie ? (size_t)ELF_PIE_STARTUP_LEN : 26u;
+}
+
 static int validate_image(const ElfExecImage *image)
 {
     if (image == NULL) {
+        return ELF_EXEC_ERR_INVALID;
+    }
+    if (image->machine != ELF_EXEC_MACHINE_X86_64 &&
+        image->machine != ELF_EXEC_MACHINE_AARCH64) {
         return ELF_EXEC_ERR_INVALID;
     }
     if ((image->text_size > 0u && image->text == NULL) ||
@@ -1284,7 +1494,7 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
     }
     size_t startup_len = 0u;
     if (image->entry_mode == ELF_EXEC_ENTRY_STARTUP_MAIN) {
-        startup_len = image->pie ? (size_t)ELF_PIE_STARTUP_LEN : 26u;
+        startup_len = exec_startup_length(image->pie, image->machine);
     }
     size_t rela_size = image->rela_count * (size_t)ELF_RELA_SIZE;
     ExecLayout lay;
@@ -1334,7 +1544,10 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
         for (size_t i = 0; i < image->rela_count && rc == ELF_EXEC_OK; i++) {
             rc = buf_u64(&rela, image->relas[i].offset);
             if (rc == ELF_EXEC_OK) {
-                rc = buf_u64(&rela, (uint64_t)R_X86_64_RELATIVE);
+                rc = buf_u64(&rela,
+                             image->machine == ELF_EXEC_MACHINE_AARCH64
+                                 ? (uint64_t)R_AARCH64_RELATIVE
+                                 : (uint64_t)R_X86_64_RELATIVE);
             }
             if (rc == ELF_EXEC_OK) {
                 rc = buf_u64(&rela, image->relas[i].addend);
@@ -1599,7 +1812,9 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
         rc = buf_u16(&out, (uint16_t)(image->pie ? ET_DYN : ET_EXEC));
     }
     if (rc == ELF_EXEC_OK) {
-        rc = buf_u16(&out, (uint16_t)EM_X86_64);
+        rc = buf_u16(&out, image->machine == ELF_EXEC_MACHINE_AARCH64
+                              ? (uint16_t)EM_AARCH64
+                              : (uint16_t)EM_X86_64);
     }
     if (rc == ELF_EXEC_OK) {
         rc = buf_u32(&out, 1u);
@@ -1712,7 +1927,21 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
     }
     if (rc == ELF_EXEC_OK &&
         image->entry_mode == ELF_EXEC_ENTRY_STARTUP_MAIN) {
-        if (image->pie) {
+        if (image->machine == ELF_EXEC_MACHINE_AARCH64) {
+            uint8_t st[ELF_AARCH64_PIE_STARTUP_LEN];
+            uint64_t main_addr =
+                lay.text_vaddr + (uint64_t)image->main_offset;
+            if (image->pie) {
+                rc = aarch64_pie_startup_build(st, &lay, main_addr);
+            } else {
+                rc = aarch64_startup_build(st, &lay, main_addr);
+            }
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_put(&out, st, image->pie
+                                        ? (size_t)ELF_AARCH64_PIE_STARTUP_LEN
+                                        : (size_t)ELF_AARCH64_STARTUP_LEN);
+            }
+        } else if (image->pie) {
             uint8_t st[ELF_PIE_STARTUP_LEN];
             uint64_t main_addr =
                 lay.text_vaddr + (uint64_t)image->main_offset;
@@ -1820,6 +2049,111 @@ cleanup:
 void elf_exec_free(uint8_t *buf)
 {
     free(buf);
+}
+
+const char *elf_reloc_type_name_for_machine(int machine, uint32_t type)
+{
+    if (machine != ELF_EXEC_MACHINE_AARCH64) {
+        return elf_reloc_type_name(type);
+    }
+    switch (type) {
+    case R_AARCH64_NONE:
+        return "R_AARCH64_NONE";
+    case R_AARCH64_ABS64:
+        return "R_AARCH64_ABS64";
+    case R_AARCH64_ABS32:
+        return "R_AARCH64_ABS32";
+    case R_AARCH64_ABS16:
+        return "R_AARCH64_ABS16";
+    case R_AARCH64_PREL64:
+        return "R_AARCH64_PREL64";
+    case R_AARCH64_PREL32:
+        return "R_AARCH64_PREL32";
+    case R_AARCH64_PREL16:
+        return "R_AARCH64_PREL16";
+    case R_AARCH64_MOVW_UABS_G0:
+        return "R_AARCH64_MOVW_UABS_G0";
+    case R_AARCH64_MOVW_UABS_G0_NC:
+        return "R_AARCH64_MOVW_UABS_G0_NC";
+    case R_AARCH64_MOVW_UABS_G1:
+        return "R_AARCH64_MOVW_UABS_G1";
+    case R_AARCH64_MOVW_UABS_G1_NC:
+        return "R_AARCH64_MOVW_UABS_G1_NC";
+    case R_AARCH64_MOVW_UABS_G2:
+        return "R_AARCH64_MOVW_UABS_G2";
+    case R_AARCH64_MOVW_UABS_G2_NC:
+        return "R_AARCH64_MOVW_UABS_G2_NC";
+    case R_AARCH64_MOVW_UABS_G3:
+        return "R_AARCH64_MOVW_UABS_G3";
+    case R_AARCH64_MOVW_SABS_G0:
+        return "R_AARCH64_MOVW_SABS_G0";
+    case R_AARCH64_MOVW_SABS_G1:
+        return "R_AARCH64_MOVW_SABS_G1";
+    case R_AARCH64_MOVW_SABS_G2:
+        return "R_AARCH64_MOVW_SABS_G2";
+    case R_AARCH64_LD_PREL_LO19:
+        return "R_AARCH64_LD_PREL_LO19";
+    case R_AARCH64_ADR_PREL_LO21:
+        return "R_AARCH64_ADR_PREL_LO21";
+    case R_AARCH64_ADR_PREL_PG_HI21:
+        return "R_AARCH64_ADR_PREL_PG_HI21";
+    case R_AARCH64_ADR_PREL_PG_HI21_NC:
+        return "R_AARCH64_ADR_PREL_PG_HI21_NC";
+    case R_AARCH64_ADD_ABS_LO12_NC:
+        return "R_AARCH64_ADD_ABS_LO12_NC";
+    case R_AARCH64_LDST8_ABS_LO12_NC:
+        return "R_AARCH64_LDST8_ABS_LO12_NC";
+    case R_AARCH64_LDST16_ABS_LO12_NC:
+        return "R_AARCH64_LDST16_ABS_LO12_NC";
+    case R_AARCH64_LDST32_ABS_LO12_NC:
+        return "R_AARCH64_LDST32_ABS_LO12_NC";
+    case R_AARCH64_LDST64_ABS_LO12_NC:
+        return "R_AARCH64_LDST64_ABS_LO12_NC";
+    case R_AARCH64_LDST128_ABS_LO12_NC:
+        return "R_AARCH64_LDST128_ABS_LO12_NC";
+    case R_AARCH64_TSTBR14:
+        return "R_AARCH64_TSTBR14";
+    case R_AARCH64_CONDBR19:
+        return "R_AARCH64_CONDBR19";
+    case R_AARCH64_JUMP26:
+        return "R_AARCH64_JUMP26";
+    case R_AARCH64_CALL26:
+        return "R_AARCH64_CALL26";
+    case R_AARCH64_MOVW_PREL_G0:
+        return "R_AARCH64_MOVW_PREL_G0";
+    case R_AARCH64_MOVW_PREL_G0_NC:
+        return "R_AARCH64_MOVW_PREL_G0_NC";
+    case R_AARCH64_MOVW_PREL_G1:
+        return "R_AARCH64_MOVW_PREL_G1";
+    case R_AARCH64_MOVW_PREL_G1_NC:
+        return "R_AARCH64_MOVW_PREL_G1_NC";
+    case R_AARCH64_MOVW_PREL_G2:
+        return "R_AARCH64_MOVW_PREL_G2";
+    case R_AARCH64_MOVW_PREL_G2_NC:
+        return "R_AARCH64_MOVW_PREL_G2_NC";
+    case R_AARCH64_MOVW_PREL_G3:
+        return "R_AARCH64_MOVW_PREL_G3";
+    case R_AARCH64_GOTREL64:
+        return "R_AARCH64_GOTREL64";
+    case R_AARCH64_GOTREL32:
+        return "R_AARCH64_GOTREL32";
+    case R_AARCH64_GOT_LD_PREL19:
+        return "R_AARCH64_GOT_LD_PREL19";
+    case R_AARCH64_ADR_GOT_PAGE:
+        return "R_AARCH64_ADR_GOT_PAGE";
+    case R_AARCH64_LD64_GOT_LO12_NC:
+        return "R_AARCH64_LD64_GOT_LO12_NC";
+    case R_AARCH64_LD64_GOTPAGE_LO15:
+        return "R_AARCH64_LD64_GOTPAGE_LO15";
+    case R_AARCH64_RELATIVE:
+        return "R_AARCH64_RELATIVE";
+    case R_AARCH64_GLOB_DAT:
+        return "R_AARCH64_GLOB_DAT";
+    case R_AARCH64_JUMP_SLOT:
+        return "R_AARCH64_JUMP_SLOT";
+    default:
+        return "R_AARCH64_UNKNOWN";
+    }
 }
 
 const char *elf_reloc_type_name(uint32_t type)
@@ -1959,6 +2293,7 @@ typedef struct {
     size_t obj_count;
     GlobalVec globals;
     RelocVec relocs[GRP_COUNT];
+    int arch; /* 0 = unset, otherwise EM_X86_64 or EM_AARCH64 */
 } LinkCtx;
 
 static void ctx_free(LinkCtx *ctx)
@@ -2167,9 +2502,16 @@ static int parse_object(LinkCtx *ctx, const ElfLinkObject *in, LinkObj *obj)
         data[5] != 1u || data[6] != 1u) {
         return ELF_EXEC_ERR_BAD_ELF;
     }
+    uint16_t machine = rd_u16(data + 18u);
     if (rd_u16(data + 16u) != (uint16_t)ET_REL ||
-        rd_u16(data + 18u) != (uint16_t)EM_X86_64 ||
+        (machine != (uint16_t)EM_X86_64 &&
+         machine != (uint16_t)EM_AARCH64) ||
         rd_u32(data + 20u) != 1u) {
+        return ELF_EXEC_ERR_UNSUPPORTED;
+    }
+    if (ctx->arch == 0) {
+        ctx->arch = (int)machine;
+    } else if (ctx->arch != (int)machine) {
         return ELF_EXEC_ERR_UNSUPPORTED;
     }
     if (rd_u16(data + 52u) != (uint16_t)ELF_HDR_SIZE) {
@@ -2531,6 +2873,70 @@ static uint64_t reloc_width(uint32_t type)
     }
 }
 
+static uint64_t arm64_reloc_width(uint32_t type)
+{
+    switch (type) {
+    case R_AARCH64_NONE:
+        return 0u;
+    case R_AARCH64_ABS64:
+    case R_AARCH64_PREL64:
+    case R_AARCH64_GOTREL64:
+        return 8u;
+    case R_AARCH64_ABS16:
+    case R_AARCH64_PREL16:
+        return 2u;
+    case R_AARCH64_ABS32:
+    case R_AARCH64_PREL32:
+    case R_AARCH64_GOTREL32:
+    case R_AARCH64_MOVW_UABS_G0:
+    case R_AARCH64_MOVW_UABS_G0_NC:
+    case R_AARCH64_MOVW_UABS_G1:
+    case R_AARCH64_MOVW_UABS_G1_NC:
+    case R_AARCH64_MOVW_UABS_G2:
+    case R_AARCH64_MOVW_UABS_G2_NC:
+    case R_AARCH64_MOVW_UABS_G3:
+    case R_AARCH64_MOVW_SABS_G0:
+    case R_AARCH64_MOVW_SABS_G1:
+    case R_AARCH64_MOVW_SABS_G2:
+    case R_AARCH64_LD_PREL_LO19:
+    case R_AARCH64_ADR_PREL_LO21:
+    case R_AARCH64_ADR_PREL_PG_HI21:
+    case R_AARCH64_ADR_PREL_PG_HI21_NC:
+    case R_AARCH64_ADD_ABS_LO12_NC:
+    case R_AARCH64_LDST8_ABS_LO12_NC:
+    case R_AARCH64_LDST16_ABS_LO12_NC:
+    case R_AARCH64_LDST32_ABS_LO12_NC:
+    case R_AARCH64_LDST64_ABS_LO12_NC:
+    case R_AARCH64_LDST128_ABS_LO12_NC:
+    case R_AARCH64_TSTBR14:
+    case R_AARCH64_CONDBR19:
+    case R_AARCH64_JUMP26:
+    case R_AARCH64_CALL26:
+    case R_AARCH64_MOVW_PREL_G0:
+    case R_AARCH64_MOVW_PREL_G0_NC:
+    case R_AARCH64_MOVW_PREL_G1:
+    case R_AARCH64_MOVW_PREL_G1_NC:
+    case R_AARCH64_MOVW_PREL_G2:
+    case R_AARCH64_MOVW_PREL_G2_NC:
+    case R_AARCH64_MOVW_PREL_G3:
+    case R_AARCH64_GOT_LD_PREL19:
+    case R_AARCH64_ADR_GOT_PAGE:
+    case R_AARCH64_LD64_GOT_LO12_NC:
+    case R_AARCH64_LD64_GOTPAGE_LO15:
+        return 4u;
+    default:
+        return 0u;
+    }
+}
+
+static uint64_t reloc_width_for_arch(int arch, uint32_t type)
+{
+    if (arch == (int)EM_AARCH64) {
+        return arm64_reloc_width(type);
+    }
+    return reloc_width(type);
+}
+
 static void record_link_error_site(const LinkCtx *ctx,
                                    const ElfLinkOptions *opts, int code,
                                    size_t obj_index,
@@ -2655,7 +3061,7 @@ static int parse_relocations(LinkCtx *ctx, const ElfLinkOptions *opts)
                 if ((size_t)sym_idx >= obj->sym_count) {
                     return ELF_EXEC_ERR_BAD_ELF;
                 }
-                uint64_t width = reloc_width(type);
+                uint64_t width = reloc_width_for_arch(ctx->arch, type);
                 if (r_offset > target->size ||
                     width > target->size - r_offset) {
                     return ELF_EXEC_ERR_BAD_ELF;
@@ -2813,7 +3219,8 @@ static int elf_scan_symbol_names(const uint8_t *data, size_t size,
         return ELF_EXEC_OK;
     }
     if (rd_u16(data + 16u) != (uint16_t)ET_REL ||
-        rd_u16(data + 18u) != (uint16_t)EM_X86_64 ||
+        (rd_u16(data + 18u) != (uint16_t)EM_X86_64 &&
+         rd_u16(data + 18u) != (uint16_t)EM_AARCH64) ||
         rd_u32(data + 20u) != 1u ||
         rd_u16(data + 52u) != (uint16_t)ELF_HDR_SIZE) {
         return ELF_EXEC_OK;
@@ -3668,6 +4075,430 @@ static int apply_reloc(uint8_t *buf, uint64_t buf_size, uint64_t off,
     default:
         return ELF_EXEC_ERR_UNSUPPORTED;
     }
+}
+
+static int calc_delta64(uint64_t pos, int64_t add, uint64_t neg, int64_t *out)
+{
+    int64_t ps;
+    int64_t ns;
+    memcpy(&ps, &pos, sizeof ps);
+    memcpy(&ns, &neg, sizeof ns);
+    if ((ns > 0 && ps < INT64_MIN + ns) ||
+        (ns < 0 && ps > INT64_MAX + ns)) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    int64_t base = ps - ns;
+    if (add > 0 && base > INT64_MAX - add) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    if (add < 0 && base < INT64_MIN - add) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    *out = base + add;
+    return ELF_EXEC_OK;
+}
+
+static int calc_abs_u64(uint64_t pos, int64_t add, uint64_t *out)
+{
+    if (add < 0) {
+        uint64_t mag = (uint64_t)(-(add + 1)) + 1u;
+        if (pos < mag) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        *out = pos - mag;
+    } else {
+        if (pos > UINT64_MAX - (uint64_t)add) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        *out = pos + (uint64_t)add;
+    }
+    return ELF_EXEC_OK;
+}
+
+static int arm64_patch_adrp(uint8_t *p, uint64_t value, uint64_t pc,
+                            int nocheck)
+{
+    uint64_t target_page = value & ~UINT64_C(0xfff);
+    uint64_t pc_page = pc & ~UINT64_C(0xfff);
+    int64_t delta = (int64_t)target_page - (int64_t)pc_page;
+    if ((delta % INT64_C(4096)) != 0) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    int64_t pages = delta / INT64_C(4096);
+    if (!nocheck &&
+        (pages < -INT64_C(1048576) || pages > INT64_C(1048575))) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    uint32_t u = (uint32_t)((uint64_t)pages & UINT64_C(0x1fffff));
+    uint32_t word = rd_u32(p);
+    uint32_t bits = ((u & 3u) << 29) | (((u >> 2) & 0x7ffffu) << 5);
+    wr_u32(p, (word & ~0x60ffffe0u) | bits);
+    return ELF_EXEC_OK;
+}
+
+static int arm64_patch_adr(uint8_t *p, int64_t delta)
+{
+    if (delta < -INT64_C(1048576) || delta > INT64_C(1048575)) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    uint32_t u = (uint32_t)((uint64_t)delta & UINT64_C(0x1fffff));
+    uint32_t word = rd_u32(p);
+    uint32_t bits = ((u & 3u) << 29) | (((u >> 2) & 0x7ffffu) << 5);
+    wr_u32(p, (word & ~0x60ffffe0u) | bits);
+    return ELF_EXEC_OK;
+}
+
+static int arm64_patch_lo12(uint8_t *p, uint64_t value, unsigned shift)
+{
+    uint32_t imm = (uint32_t)(((value & UINT64_C(0xfff)) >> shift) & 0xfffu);
+    uint32_t word = rd_u32(p);
+    wr_u32(p, (word & ~0x003ffc00u) | (imm << 10));
+    return ELF_EXEC_OK;
+}
+
+static int arm64_patch_movw(uint8_t *p, uint64_t raw_value, int64_t svalue,
+                            unsigned group, int is_signed, int check)
+{
+    if (group > 3u) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    if (check && group < 3u) {
+        unsigned bits = 16u * (group + 1u);
+        if (is_signed) {
+            int64_t lim = INT64_C(1) << (bits - 1u);
+            if (svalue < -lim || svalue > lim - 1) {
+                return ELF_EXEC_ERR_RELOC;
+            }
+        } else if ((raw_value >> bits) != 0u) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+    }
+    uint64_t value = is_signed ? (uint64_t)svalue : raw_value;
+    uint32_t imm16 = (uint32_t)((value >> (16u * group)) & UINT64_C(0xffff));
+    uint32_t word = rd_u32(p);
+    wr_u32(p, (word & ~0x001fffe0u) | (imm16 << 5));
+    return ELF_EXEC_OK;
+}
+
+static int arm64_branch_words(uint64_t target, int64_t add, uint64_t pc,
+                              unsigned bits, int64_t *out_words)
+{
+    int64_t delta = 0;
+    int rc = calc_delta64(target, add, pc, &delta);
+    if (rc != ELF_EXEC_OK) {
+        return rc;
+    }
+    if ((delta % 4) != 0) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    int64_t words = delta / 4;
+    int64_t lo = -(INT64_C(1) << (bits - 1u));
+    int64_t hi = (INT64_C(1) << (bits - 1u)) - 1;
+    if (words < lo || words > hi) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    *out_words = words;
+    return ELF_EXEC_OK;
+}
+
+static int apply_reloc_arm64(uint8_t *buf, uint64_t buf_size, uint64_t off,
+                             uint32_t type, uint64_t S, int64_t A, uint64_t P,
+                             int use_plt, uint64_t L, int use_got,
+                             uint64_t G)
+{
+    uint64_t width = arm64_reloc_width(type);
+    if (off > buf_size || width > buf_size - off) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    uint8_t *p = buf + (size_t)off;
+    switch (type) {
+    case R_AARCH64_NONE:
+        return ELF_EXEC_OK;
+    case R_AARCH64_ABS64: {
+        uint64_t val = S + (uint64_t)A;
+        wr_u64(p, val);
+        return ELF_EXEC_OK;
+    }
+    case R_AARCH64_PREL64: {
+        uint64_t val = S + (uint64_t)A - P;
+        wr_u64(p, val);
+        return ELF_EXEC_OK;
+    }
+    case R_AARCH64_ABS32: {
+        uint64_t v = 0;
+        int rc = calc_abs_u64(S, A, &v);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        if (v > UINT64_C(0xffffffff)) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        wr_u32(p, (uint32_t)v);
+        return ELF_EXEC_OK;
+    }
+    case R_AARCH64_ABS16: {
+        uint64_t v = 0;
+        int rc = calc_abs_u64(S, A, &v);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        if (v > UINT64_C(0xffff)) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        wr_u16(p, (uint16_t)v);
+        return ELF_EXEC_OK;
+    }
+    case R_AARCH64_PREL32: {
+        int64_t delta = 0;
+        int rc = calc_delta64(S, A, P, &delta);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        if (delta < INT32_MIN || delta > INT32_MAX) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        wr_u32(p, (uint32_t)(int32_t)delta);
+        return ELF_EXEC_OK;
+    }
+    case R_AARCH64_PREL16: {
+        int64_t delta = 0;
+        int rc = calc_delta64(S, A, P, &delta);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        if (delta < INT16_MIN || delta > INT16_MAX) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        wr_u16(p, (uint16_t)(int16_t)delta);
+        return ELF_EXEC_OK;
+    }
+    case R_AARCH64_ADR_PREL_PG_HI21:
+    case R_AARCH64_ADR_PREL_PG_HI21_NC: {
+        uint64_t value = 0;
+        int rc = calc_abs_u64(S, A, &value);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        return arm64_patch_adrp(p, value, P,
+                                type == R_AARCH64_ADR_PREL_PG_HI21_NC);
+    }
+    case R_AARCH64_ADR_PREL_LO21: {
+        int64_t delta = 0;
+        int rc = calc_delta64(S, A, P, &delta);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        return arm64_patch_adr(p, delta);
+    }
+    case R_AARCH64_ADD_ABS_LO12_NC: {
+        uint64_t value = 0;
+        int rc = calc_abs_u64(S, A, &value);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        return arm64_patch_lo12(p, value, 0u);
+    }
+    case R_AARCH64_LDST8_ABS_LO12_NC:
+    case R_AARCH64_LDST16_ABS_LO12_NC:
+    case R_AARCH64_LDST32_ABS_LO12_NC:
+    case R_AARCH64_LDST64_ABS_LO12_NC:
+    case R_AARCH64_LDST128_ABS_LO12_NC: {
+        uint64_t value = 0;
+        int rc = calc_abs_u64(S, A, &value);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        unsigned shift = 0u;
+        if (type == R_AARCH64_LDST16_ABS_LO12_NC) {
+            shift = 1u;
+        } else if (type == R_AARCH64_LDST32_ABS_LO12_NC) {
+            shift = 2u;
+        } else if (type == R_AARCH64_LDST64_ABS_LO12_NC) {
+            shift = 3u;
+        } else if (type == R_AARCH64_LDST128_ABS_LO12_NC) {
+            shift = 4u;
+        }
+        return arm64_patch_lo12(p, value, shift);
+    }
+    case R_AARCH64_MOVW_UABS_G0:
+    case R_AARCH64_MOVW_UABS_G0_NC:
+    case R_AARCH64_MOVW_UABS_G1:
+    case R_AARCH64_MOVW_UABS_G1_NC:
+    case R_AARCH64_MOVW_UABS_G2:
+    case R_AARCH64_MOVW_UABS_G2_NC:
+    case R_AARCH64_MOVW_UABS_G3: {
+        uint64_t value = 0;
+        int rc = calc_abs_u64(S, A, &value);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        unsigned group = 0u;
+        if (type == R_AARCH64_MOVW_UABS_G1 ||
+            type == R_AARCH64_MOVW_UABS_G1_NC) {
+            group = 1u;
+        } else if (type == R_AARCH64_MOVW_UABS_G2 ||
+                   type == R_AARCH64_MOVW_UABS_G2_NC) {
+            group = 2u;
+        } else if (type == R_AARCH64_MOVW_UABS_G3) {
+            group = 3u;
+        }
+        int check = (type == R_AARCH64_MOVW_UABS_G0 ||
+                     type == R_AARCH64_MOVW_UABS_G1 ||
+                     type == R_AARCH64_MOVW_UABS_G2);
+        return arm64_patch_movw(p, value, (int64_t)value, group, 0, check);
+    }
+    case R_AARCH64_MOVW_SABS_G0:
+    case R_AARCH64_MOVW_SABS_G1:
+    case R_AARCH64_MOVW_SABS_G2: {
+        int64_t sval = 0;
+        int rc = calc_delta64(S, A, 0u, &sval);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        unsigned group = type == R_AARCH64_MOVW_SABS_G0
+                             ? 0u
+                             : (type == R_AARCH64_MOVW_SABS_G1 ? 1u : 2u);
+        return arm64_patch_movw(p, (uint64_t)sval, sval, group, 1, 1);
+    }
+    case R_AARCH64_MOVW_PREL_G0:
+    case R_AARCH64_MOVW_PREL_G0_NC:
+    case R_AARCH64_MOVW_PREL_G1:
+    case R_AARCH64_MOVW_PREL_G1_NC:
+    case R_AARCH64_MOVW_PREL_G2:
+    case R_AARCH64_MOVW_PREL_G2_NC:
+    case R_AARCH64_MOVW_PREL_G3: {
+        int64_t delta = 0;
+        int rc = calc_delta64(S, A, P, &delta);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        unsigned group = 0u;
+        if (type == R_AARCH64_MOVW_PREL_G1 ||
+            type == R_AARCH64_MOVW_PREL_G1_NC) {
+            group = 1u;
+        } else if (type == R_AARCH64_MOVW_PREL_G2 ||
+                   type == R_AARCH64_MOVW_PREL_G2_NC) {
+            group = 2u;
+        } else if (type == R_AARCH64_MOVW_PREL_G3) {
+            group = 3u;
+        }
+        int check = (group < 3u && type != R_AARCH64_MOVW_PREL_G0_NC &&
+                     type != R_AARCH64_MOVW_PREL_G1_NC &&
+                     type != R_AARCH64_MOVW_PREL_G2_NC);
+        return arm64_patch_movw(p, (uint64_t)delta, delta, group, 1,
+                                 check);
+    }
+    case R_AARCH64_LD_PREL_LO19:
+    case R_AARCH64_CONDBR19: {
+        int64_t words = 0;
+        int rc = arm64_branch_words(S, A, P, 19u, &words);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        uint32_t mask = type == R_AARCH64_LD_PREL_LO19 ? 0x00ffffe0u
+                                                       : 0x00ffffe0u;
+        wr_u32(p, (rd_u32(p) & ~mask) |
+                       (((uint32_t)words & 0x7ffffu) << 5));
+        return ELF_EXEC_OK;
+    }
+    case R_AARCH64_TSTBR14: {
+        int64_t words = 0;
+        int rc = arm64_branch_words(S, A, P, 14u, &words);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        wr_u32(p, (rd_u32(p) & ~0x0007ffe0u) |
+                       (((uint32_t)words & 0x3fffu) << 5));
+        return ELF_EXEC_OK;
+    }
+    case R_AARCH64_JUMP26:
+    case R_AARCH64_CALL26: {
+        uint64_t target = use_plt ? L : S;
+        int64_t words = 0;
+        int rc = arm64_branch_words(target, A, P, 26u, &words);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        wr_u32(p, (rd_u32(p) & ~0x03ffffffu) |
+                       ((uint32_t)words & 0x03ffffffu));
+        return ELF_EXEC_OK;
+    }
+    case R_AARCH64_ADR_GOT_PAGE: {
+        if (!use_got) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        return arm64_patch_adrp(p, G, P, 0);
+    }
+    case R_AARCH64_LD64_GOT_LO12_NC: {
+        if (!use_got) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        return arm64_patch_lo12(p, G, 3u);
+    }
+    case R_AARCH64_GOT_LD_PREL19: {
+        if (!use_got) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        int64_t words = 0;
+        int rc = arm64_branch_words(G, A, P, 19u, &words);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        wr_u32(p, (rd_u32(p) & ~0x00ffffe0u) |
+                       (((uint32_t)words & 0x7ffffu) << 5));
+        return ELF_EXEC_OK;
+    }
+    case R_AARCH64_GOTREL64: {
+        if (!use_got) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        uint64_t val = G + (uint64_t)A;
+        wr_u64(p, val);
+        return ELF_EXEC_OK;
+    }
+    case R_AARCH64_GOTREL32: {
+        if (!use_got) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        uint64_t v = 0;
+        int rc = calc_abs_u64(G, A, &v);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        if (v > UINT64_C(0xffffffff)) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        wr_u32(p, (uint32_t)v);
+        return ELF_EXEC_OK;
+    }
+    default:
+        return ELF_EXEC_ERR_UNSUPPORTED;
+    }
+}
+
+static int arm64_build_plt_stub(uint8_t *out, uint64_t stub_addr,
+                                uint64_t slot_addr)
+{
+    uint64_t target_page = slot_addr & ~UINT64_C(0xfff);
+    uint64_t stub_page = stub_addr & ~UINT64_C(0xfff);
+    int64_t delta = (int64_t)target_page - (int64_t)stub_page;
+    if ((delta % INT64_C(4096)) != 0) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    int64_t pages = delta / INT64_C(4096);
+    if (pages < -INT64_C(1048576) || pages > INT64_C(1048575)) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    uint32_t u = (uint32_t)((uint64_t)pages & UINT64_C(0x1fffff));
+    uint32_t adrp = 0x90000000u | ((u & 3u) << 29) |
+                    (((u >> 2) & 0x7ffffu) << 5) | 16u;
+    uint32_t lo12 = ((uint32_t)(slot_addr & UINT64_C(0xfff)) >> 3) & 0xfffu;
+    uint32_t ldr = 0xf9400000u | (lo12 << 10) | (16u << 5) | 17u;
+    wr_u32(out + 0u, adrp);
+    wr_u32(out + 4u, ldr);
+    wr_u32(out + 8u, 0xd61f0220u); /* br x17 */
+    wr_u32(out + 12u, 0xd503201fu); /* nop */
+    return ELF_EXEC_OK;
 }
 
 static int build_exec_symbols(const LinkCtx *ctx,
@@ -4602,6 +5433,9 @@ static int icf_build_input(IcfPlan *p, SpInput *input, SpSection sections[3])
  * make ICF a no-op; allocation failures propagate. */
 static int icf_apply(LinkCtx *ctx, const ElfLinkOptions *opts)
 {
+    if (ctx->arch == (int)EM_AARCH64) {
+        return ELF_EXEC_ERR_UNSUPPORTED;
+    }
     IcfPlan p;
     memset(&p, 0, sizeof p);
     p.ctx = ctx;
@@ -5203,11 +6037,32 @@ static int pie_rela_push(PieRelaVec *v, uint64_t offset, uint64_t addend)
     return ELF_EXEC_OK;
 }
 
+static int is_x86_got_reloc(uint32_t type)
+{
+    return type == R_X86_64_GOTPCREL || type == R_X86_64_GOTPCRELX ||
+           type == R_X86_64_REX_GOTPCRELX;
+}
+
+static int is_arm_got_reloc(uint32_t type)
+{
+    switch (type) {
+    case R_AARCH64_ADR_GOT_PAGE:
+    case R_AARCH64_LD64_GOT_LO12_NC:
+    case R_AARCH64_GOT_LD_PREL19:
+    case R_AARCH64_GOTREL64:
+    case R_AARCH64_GOTREL32:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                            uint8_t **out_buf, size_t *out_len)
 {
     int rc = ELF_EXEC_OK;
     int pie = opts->output_kind == ELF_LINK_OUTPUT_PIE;
+    int arm = ctx->arch == (int)EM_AARCH64;
 
     /* Determine entry symbol / startup generation. */
     int use_startup = 0;
@@ -5308,9 +6163,18 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         const RelocVec *rv = &ctx->relocs[g];
         for (size_t ri = 0; ri < rv->count; ri++) {
             const LinkReloc *rel = &rv->items[ri];
-            if (rel->type == R_X86_64_GOTPCREL ||
-                rel->type == R_X86_64_GOTPCRELX ||
-                rel->type == R_X86_64_REX_GOTPCRELX) {
+            int want_got = arm ? is_arm_got_reloc(rel->type)
+                               : is_x86_got_reloc(rel->type);
+            int want_plt = 0;
+            if (arm) {
+                want_plt = (rel->type == R_AARCH64_CALL26 ||
+                            rel->type == R_AARCH64_JUMP26) &&
+                           (opts->link_flags & ELF_LINK_FLAG_FORCE_PLT) != 0u;
+            } else {
+                want_plt = rel->type == R_X86_64_PLT32 &&
+                           (opts->link_flags & ELF_LINK_FLAG_FORCE_PLT) != 0u;
+            }
+            if (want_got) {
                 ResolvedSym res;
                 rc = resolve_reloc_sym(ctx, rel->obj_index,
                                        rel->sym_index, 1, &res);
@@ -5326,8 +6190,7 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                 if (rc != ELF_EXEC_OK) {
                     break;
                 }
-            } else if (rel->type == R_X86_64_PLT32 &&
-                       (opts->link_flags & ELF_LINK_FLAG_FORCE_PLT) != 0u) {
+            } else if (want_plt) {
                 ResolvedSym res;
                 rc = resolve_reloc_sym(ctx, rel->obj_index,
                                        rel->sym_index, 1, &res);
@@ -5388,7 +6251,7 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
      * relocations so the layout (and .rela.dyn size) is fixed before we
      * compute any link-time addresses. */
     size_t pie_rela_count = 0u;
-    if (pie) {
+    if (pie && !arm) {
         for (int g = 0; g < GRP_COUNT && rc == ELF_EXEC_OK; g++) {
             const RelocVec *rv = &ctx->relocs[g];
             for (size_t ri = 0; ri < rv->count; ri++) {
@@ -5442,6 +6305,87 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                 }
             }
         }
+    } else if (pie && arm) {
+        for (int g = 0; g < GRP_COUNT && rc == ELF_EXEC_OK; g++) {
+            const RelocVec *rv = &ctx->relocs[g];
+            for (size_t ri = 0; ri < rv->count; ri++) {
+                const LinkReloc *rel = &rv->items[ri];
+                if (rel->type == R_AARCH64_NONE) {
+                    continue;
+                }
+                if (arm64_reloc_width(rel->type) == 0u) {
+                    rc = ELF_EXEC_ERR_UNSUPPORTED;
+                    record_reloc_error(ctx, opts, rc, rel,
+                                       "unsupported relocation type");
+                    break;
+                }
+                ResolvedSym res;
+                rc = resolve_reloc_sym(ctx, rel->obj_index,
+                                       rel->sym_index, 1, &res);
+                if (rc != ELF_EXEC_OK) {
+                    record_reloc_error(ctx, opts, rc, rel,
+                                       "cannot resolve relocation symbol");
+                    break;
+                }
+                int is_section = res.defined && res.kind == 1;
+                uint32_t t = rel->type;
+                if (t == R_AARCH64_ABS64) {
+                    if (is_section) {
+                        if (g != GRP_DATA) {
+                            rc = ELF_EXEC_ERR_UNSUPPORTED;
+                            record_reloc_error(
+                                ctx, opts, rc, rel,
+                                "PIE absolute relocation must target "
+                                "writable data");
+                            break;
+                        }
+                        pie_rela_count++;
+                    }
+                } else if (t == R_AARCH64_ABS32 ||
+                           t == R_AARCH64_ABS16) {
+                    if (is_section) {
+                        rc = ELF_EXEC_ERR_UNSUPPORTED;
+                        record_reloc_error(
+                            ctx, opts, rc, rel,
+                            "absolute relocation is not PIE-compatible");
+                        break;
+                    }
+                } else if (t == R_AARCH64_MOVW_UABS_G0 ||
+                           t == R_AARCH64_MOVW_UABS_G0_NC ||
+                           t == R_AARCH64_MOVW_UABS_G1 ||
+                           t == R_AARCH64_MOVW_UABS_G1_NC ||
+                           t == R_AARCH64_MOVW_UABS_G2 ||
+                           t == R_AARCH64_MOVW_UABS_G2_NC ||
+                           t == R_AARCH64_MOVW_UABS_G3 ||
+                           t == R_AARCH64_MOVW_SABS_G0 ||
+                           t == R_AARCH64_MOVW_SABS_G1 ||
+                           t == R_AARCH64_MOVW_SABS_G2) {
+                    if (is_section) {
+                        rc = ELF_EXEC_ERR_UNSUPPORTED;
+                        record_reloc_error(
+                            ctx, opts, rc, rel,
+                            "absolute MOVW relocation is not "
+                            "PIE-compatible");
+                        break;
+                    }
+                } else if (t != R_AARCH64_ADR_GOT_PAGE &&
+                           t != R_AARCH64_LD64_GOT_LO12_NC &&
+                           t != R_AARCH64_GOT_LD_PREL19 &&
+                           t != R_AARCH64_GOTREL64 &&
+                           t != R_AARCH64_GOTREL32) {
+                    if (!is_section) {
+                        rc = ELF_EXEC_ERR_UNSUPPORTED;
+                        record_reloc_error(
+                            ctx, opts, rc, rel,
+                            "PC-relative relocation against absolute or "
+                            "undefined symbol is not PIE-compatible");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (pie) {
         for (size_t i = 0; rc == ELF_EXEC_OK && i < gots.count; i++) {
             const ResolvedSym *gr = &gots.items[i].res;
             if (gr->defined && gr->kind == 1) {
@@ -5467,7 +6411,7 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         bss_align = 16u;
     }
     size_t startup_len = use_startup
-                             ? (pie ? (size_t)ELF_PIE_STARTUP_LEN : 26u)
+                             ? exec_startup_length(pie, arm ? 1 : 0)
                              : 0u;
     ExecLayout lay;
     rc = compute_layout(pie ? 0u : opts->base_vaddr, pie, startup_len,
@@ -5579,7 +6523,7 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
             wr_u64(ro_buf + (size_t)off, S);
         }
     }
-    /* Fill PLT stubs: ff 25 <disp32> ; nops. */
+    /* Fill PLT stubs. */
     for (size_t i = 0; rc == ELF_EXEC_OK && i < plts.count; i++) {
         size_t gi = plts.items[i].got_index;
         uint64_t slot_addr = 0;
@@ -5595,13 +6539,17 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         if (rc != ELF_EXEC_OK) {
             break;
         }
-        uint32_t disp = 0;
-        rc = calc_s32(slot_addr, 0, stub_addr + 6u, &disp);
-        if (rc == ELF_EXEC_OK) {
-            if (plts.items[i].off > (uint64_t)tsz - 16u) {
-                rc = ELF_EXEC_ERR_RELOC;
-            } else {
-                uint8_t *p = text_buf + (size_t)plts.items[i].off;
+        if (plts.items[i].off > (uint64_t)tsz - 16u) {
+            rc = ELF_EXEC_ERR_RELOC;
+            break;
+        }
+        uint8_t *p = text_buf + (size_t)plts.items[i].off;
+        if (arm) {
+            rc = arm64_build_plt_stub(p, stub_addr, slot_addr);
+        } else {
+            uint32_t disp = 0;
+            rc = calc_s32(slot_addr, 0, stub_addr + 6u, &disp);
+            if (rc == ELF_EXEC_OK) {
                 p[0] = 0xffu;
                 p[1] = 0x25u;
                 wr_u32(p + 2u, disp);
@@ -5632,10 +6580,11 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         const RelocVec *rv = &ctx->relocs[g];
         for (size_t ri = 0; ri < rv->count; ri++) {
             const LinkReloc *rel = &rv->items[ri];
-            if (rel->type == R_X86_64_NONE) {
+            if (rel->type == R_X86_64_NONE ||
+                rel->type == R_AARCH64_NONE) {
                 continue;
             }
-            if (reloc_width(rel->type) == 0u) {
+            if (reloc_width_for_arch(ctx->arch, rel->type) == 0u) {
                 rc = ELF_EXEC_ERR_UNSUPPORTED;
                 record_reloc_error(ctx, opts, rc, rel,
                                    "unsupported relocation type");
@@ -5665,9 +6614,9 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
             }
             int use_got = 0;
             uint64_t G = 0;
-            if (rel->type == R_X86_64_GOTPCREL ||
-                rel->type == R_X86_64_GOTPCRELX ||
-                rel->type == R_X86_64_REX_GOTPCRELX) {
+            int got_rel = arm ? is_arm_got_reloc(rel->type)
+                              : is_x86_got_reloc(rel->type);
+            if (got_rel) {
                 SymKey key = resolved_key(&res);
                 size_t gi = 0;
                 if (!got_find(&gots, &key, &gi)) {
@@ -5690,7 +6639,10 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
             }
             int use_plt = 0;
             uint64_t L = 0;
-            if (rel->type == R_X86_64_PLT32) {
+            int plt_rel = arm ? (rel->type == R_AARCH64_CALL26 ||
+                                 rel->type == R_AARCH64_JUMP26)
+                              : (rel->type == R_X86_64_PLT32);
+            if (plt_rel) {
                 SymKey key = resolved_key(&res);
                 size_t pi = 0;
                 if (plt_find(&plts, &key, &pi)) {
@@ -5704,12 +6656,30 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                     }
                 }
             }
-            rc = apply_reloc(buf, bufsz, rel->offset, rel->type, S,
-                             rel->addend, P, use_plt, L, use_got, G);
+            if (arm) {
+                rc = apply_reloc_arm64(buf, bufsz, rel->offset, rel->type,
+                                       S, rel->addend, P, use_plt, L,
+                                       use_got, G);
+            } else {
+                rc = apply_reloc(buf, bufsz, rel->offset, rel->type, S,
+                                 rel->addend, P, use_plt, L, use_got, G);
+            }
             if (rc != ELF_EXEC_OK) {
                 const char *detail = "relocation value out of range";
                 if (rc == ELF_EXEC_ERR_UNSUPPORTED) {
                     detail = "unsupported relocation type";
+                } else if (arm) {
+                    if (rel->type == R_AARCH64_JUMP26 ||
+                        rel->type == R_AARCH64_CALL26) {
+                        detail = "26-bit branch displacement overflow";
+                    } else if (rel->type == R_AARCH64_ADR_PREL_PG_HI21 ||
+                               rel->type == R_AARCH64_ADR_PREL_PG_HI21_NC ||
+                               rel->type == R_AARCH64_ADR_GOT_PAGE) {
+                        detail = "AArch64 page-relative displacement "
+                                 "overflow";
+                    } else if (rel->type == R_AARCH64_ABS32) {
+                        detail = "32-bit unsigned absolute value overflow";
+                    }
                 } else if (rel->type == R_X86_64_PC32 ||
                            rel->type == R_X86_64_PLT32) {
                     detail = "32-bit PC-relative displacement overflow";
@@ -5725,8 +6695,9 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                 record_reloc_error(ctx, opts, rc, rel, detail);
                 break;
             }
-            if (pie && rel->type == R_X86_64_64 && res.defined &&
-                res.kind == 1) {
+            if (pie && res.defined && res.kind == 1 &&
+                ((arm && rel->type == R_AARCH64_ABS64) ||
+                 (!arm && rel->type == R_X86_64_64))) {
                 uint64_t val = S + (uint64_t)rel->addend;
                 rc = pie_rela_push(&pie_relas, P, val);
                 if (rc != ELF_EXEC_OK) {
@@ -5778,6 +6749,8 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         img.line_count = opts->line_count;
         img.options = opts->options;
         img.pie = pie;
+        img.machine = arm ? ELF_EXEC_MACHINE_AARCH64
+                          : ELF_EXEC_MACHINE_X86_64;
         img.relas = pie_relas.items;
         img.rela_count = pie_relas.count;
         rc = elf_exec_emit(&img, out_buf, out_len);
@@ -8405,7 +9378,9 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
         rc = buf_u16(&out, (uint16_t)ET_REL);
     }
     if (rc == ELF_EXEC_OK) {
-        rc = buf_u16(&out, (uint16_t)EM_X86_64);
+        rc = buf_u16(&out, ctx->arch == (int)EM_AARCH64
+                              ? (uint16_t)EM_AARCH64
+                              : (uint16_t)EM_X86_64);
     }
     if (rc == ELF_EXEC_OK) {
         rc = buf_u32(&out, 1u);
@@ -8573,10 +9548,15 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
     if (rc == ELF_EXEC_OK) {
         if (opts->output_kind == ELF_LINK_OUTPUT_RELOCATABLE) {
             rc = link_relocatable(&ctx, out_buf, out_len);
-        } else if (opts->output_kind == ELF_LINK_OUTPUT_SHARED) {
-            rc = link_shared(&ctx, opts, out_buf, out_len);
-        } else if (opts->output_kind == ELF_LINK_OUTPUT_DYNAMIC) {
-            rc = link_dynamic(&ctx, opts, out_buf, out_len);
+        } else if (opts->output_kind == ELF_LINK_OUTPUT_SHARED ||
+                   opts->output_kind == ELF_LINK_OUTPUT_DYNAMIC) {
+            if (ctx.arch == (int)EM_AARCH64) {
+                rc = ELF_EXEC_ERR_UNSUPPORTED;
+            } else if (opts->output_kind == ELF_LINK_OUTPUT_SHARED) {
+                rc = link_shared(&ctx, opts, out_buf, out_len);
+            } else {
+                rc = link_dynamic(&ctx, opts, out_buf, out_len);
+            }
         } else {
             rc = link_executable(&ctx, opts, out_buf, out_len);
         }

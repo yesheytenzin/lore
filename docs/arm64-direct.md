@@ -258,6 +258,13 @@ relocation ordering. It links and runs as a freestanding executable with a
 linker that honours `_start` as entry (for example `zig cc
 --target=aarch64-linux-musl -nostdlib -Wl,-e,_start`).
 
+The built-in linker (`src/build/link_pipeline.c`, `lang link`) accepts these
+`EM_AARCH64` objects and links them into static `ET_EXEC` and static PIE
+`ET_DYN` images (self-relocating `_start`, AArch64 relocations, GOT slots and
+forced PLT stubs), or merges them with `--relocatable`.  AArch64 shared and
+dynamic (`--shared`/`--dynamic`) output is not implemented yet.  See
+`docs/link-pipeline.md`.
+
 ### Freestanding executable (`ET_EXEC`, `EM_AARCH64`)
 
 `direct_arm64_emit_executable()` calls `a64_emit_executable()` with

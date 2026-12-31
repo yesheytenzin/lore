@@ -1,7 +1,8 @@
 # CLI-Ready Static Linker Pipeline
 
-`src/build/link_pipeline.{h,c}` wraps the built-in static ELF64 x86-64 linker
-in `src/backend/elf_exec.{h,c}` with the pieces a CLI linker command needs:
+`src/build/link_pipeline.{h,c}` wraps the built-in static ELF64 x86-64 /
+AArch64 linker in `src/backend/elf_exec.{h,c}` with the pieces a CLI linker
+command needs:
 
 - a small public header API (`lang_link_objects`, `lang_link_files`, ...);
 - input preflight and structured, object-attributed diagnostics;
@@ -11,8 +12,9 @@ in `src/backend/elf_exec.{h,c}` with the pieces a CLI linker command needs:
   destination directory, written through the open fd, `fchmod`, file `fsync`,
   `rename`, and parent-directory `fsync`).
 
-It handles the checklist #12 foundation: ELF64 x86-64 ET_REL inputs
-(including objects emitted by `direct_x64_emit_object`), Unix `ar` archives
+It handles the checklist #12 foundation: ELF64 x86-64 and AArch64
+(EM_AARCH64) ET_REL inputs (including objects emitted by
+`direct_x64_emit_object` and `direct_arm64_emit_object`), Unix `ar` archives
 (`.a`) with on-demand member extraction, section merging, global/weak/common
 symbol resolution, supported RELA relocations, GOT slots for GOTPCREL-family
 relocations, optional PLT stubs, optional `--gc-sections` section garbage
@@ -116,7 +118,7 @@ With `on_diagnostic` set, the callback receives each record and may call
 
 Preflight mirrors the linker's structural checks so malformed inputs are tied
 to a specific object: truncated headers, bad magic/class/endianness, non-ET_REL
-or non-x86-64 inputs, bad section/symbol/relocation bounds, unsupported
+or unsupported-machine inputs, bad section/symbol/relocation bounds, unsupported
 symbol bindings or alignments, `SHT_REL` relocations, and relocations that
 target `.bss`.  Linker failures are enriched where possible:
 
@@ -146,7 +148,7 @@ The pipeline preserves the behavior of the built-in linker:
 - **Archives**: inputs whose first 8 bytes are `!<arch>\n` are parsed as
   Unix `ar` archives (including GNU `//` long names, `/offset` references,
   BSD `#1/<len>` extended names, and skipped symbol-table members `/` and
-  `/SYM64/`).  Ordinary ELF64 x86-64 ET_REL members are extracted on demand
+  `/SYM64/`).  Ordinary ELF64 x86-64/AArch64 ET_REL members are extracted on demand
   in archive order: the initial unresolved symbol set comes from the regular
   input objects (plus the entry symbol candidate for executables), and
   members defining a currently undefined symbol are selected iteratively
@@ -476,6 +478,30 @@ with the system compiler when available, a `--crt` object supplying
 `DT_NEEDED` dependency without libc, `readelf -h/-l/-S/-d/-r/-s` diagnostics
 when `readelf` is present, and CLI validation/diagnostic errors.
 
+## AArch64 support
+
+When all inputs are `EM_AARCH64` ET_REL objects (for example objects from
+`direct_arm64_emit_object`), the built-in linker merges `.text`/`.rodata`/
+`.data`/`.bss`, resolves symbols and emits `EM_AARCH64` executables/PIE or
+merged relocatables.  Relocations implemented for executable/PIE output:
+
+- `R_AARCH64_ABS64/32/16`, `PREL64/32/16`, `GOTREL64/32`;
+- `R_AARCH64_ADR_PREL_PG_HI21(_NC)`, `ADR_PREL_LO21`, `ADD_ABS_LO12_NC`,
+  `LDST8/16/32/64/128_ABS_LO12_NC`;
+- `R_AARCH64_MOVW_UABS_G0..G3` (and NC forms), `MOVW_SABS_G0..G2`,
+  `MOVW_PREL_G0..G3` (and NC forms);
+- `R_AARCH64_LD_PREL_LO19`, `TSTBR14`, `CONDBR19`, `JUMP26`, `CALL26`;
+- `R_AARCH64_ADR_GOT_PAGE`, `LD64_GOT_LO12_NC`, `GOT_LD_PREL19` (GOT slots
+  in read-only `.rodata` for ET_EXEC and writable `.data` with
+  `R_AARCH64_RELATIVE` entries for static PIE);
+- `--force-plt` builds 16-byte AArch64 PLT stubs for defined `CALL26`/
+  `JUMP26` targets.
+
+`R_AARCH64_LD64_GOTPAGE_LO15` and TLS/GOTOFF relocation forms are not
+implemented; unsupported types fail with a structured diagnostic.  `--icf`
+is rejected for AArch64 inputs (x86-64 ICF is unchanged); `--gc-sections`
+works.  AArch64 shared objects and dynamic executables are not implemented.
+
 ## Static PIE
 
 `lang link --pie` (and `lang build --emit=pie` for direct x86-64 sources)
@@ -488,15 +514,22 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   rejected with a structured diagnostic; PC-relative calls and GOT slots are
   rewritten for position independence;
 - output remains freestanding (no `PT_INTERP`, CRT/libc or dynamic symbol
-  lookup), deterministic and atomic-installed; ARM64 PIE is unsupported and
-  rejected by the CLI.
+  lookup), deterministic and atomic-installed.
+- AArch64 static PIE is supported with the same layout rules: `_start`
+  computes the page-aligned load bias from its PC, applies every
+  `R_AARCH64_RELATIVE` entry in `.rela.dyn` (ABS64 data pointers and
+  GOT/PLT slots patched at runtime) and calls the entry function; ADRP/ADD
+  and LDST low-12 relocations are load-bias invariant, while absolute MOVW
+  and 32-bit section-relative absolutes are rejected as non-PIC.  AArch64
+  forced PLT stubs are 16-byte `adrp x16; ldr x17,[x16,#lo]; br x17; nop`
+  sequences through a GOT slot.
 
 ## Limitations
 
 - **Freestanding vs dynamic**: default executables and `--pie`/`--emit=pie`
   remain freestanding (no `PT_INTERP`, CRT or libc); `--emit=pie` emits a
   self-relocating static PIE (`ET_DYN` with `PT_DYNAMIC` and
-  `R_X86_64_RELATIVE` entries) at base 0.  `--dynamic` / `--dynamic-linker`
+  `R_X86_64_RELATIVE`/`R_AARCH64_RELATIVE` entries) at base 0.  `--dynamic` / `--dynamic-linker`
   / `--crt` emit a dynamic `ET_EXEC` executable with `PT_INTERP`,
   `DT_NEEDED`, `PT_DYNAMIC`, PLT/GOT and CRT object inputs.  Dynamic
   executables are fixed-base `ET_EXEC` (no dynamic `ET_DYN`/PIE executable
@@ -530,8 +563,13 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   build --min-size` / `--emit=elf` writer consumes the packed layout and
   `DirectX64SizeStats`), `R_X86_64_PC64`/unknown relocation sections are
   excluded from folding, and relocatable output ignores both flags.
-- **x86-64 little-endian ET_REL only**: ARM64 objects, 32-bit objects,
-  big-endian files, and non-ET_REL inputs are rejected.
+- **x86-64/AArch64 little-endian ET_REL inputs only**: the machine type must
+  be EM_X86_64 or EM_AARCH64 and homogeneous across a link (mixing the two
+  is rejected with a diagnostic).  32-bit objects, big-endian files, and
+  non-ET_REL inputs are rejected.  AArch64 supports static ET_EXEC, static
+  PIE ET_DYN and merged relocatable output; AArch64 shared/dynamic output is
+  rejected as unsupported (x86-64 retains shared/dynamic/CRT/archive/GC/ICF
+  behavior).
 - **RELA only**: `SHT_REL` relocation sections targeting allocated sections are
   rejected as unsupported.
 - **Fixed relocation set**: only the relocation types listed above are

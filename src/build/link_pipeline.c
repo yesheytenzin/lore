@@ -62,6 +62,7 @@
 #define LP_ET_REL 1u
 #define LP_ET_DYN 3u
 #define LP_EM_X86_64 62u
+#define LP_EM_AARCH64 183u
 #define LP_PT_LOAD 1u
 #define LP_PT_DYNAMIC 2u
 #define LP_DT_NULL 0u
@@ -96,6 +97,50 @@
 #define LP_R_X86_64_PC64 24u
 #define LP_R_X86_64_GOTPCRELX 41u
 #define LP_R_X86_64_REX_GOTPCRELX 42u
+#define LP_R_AARCH64_NONE 0u
+#define LP_R_AARCH64_ABS64 257u
+#define LP_R_AARCH64_ABS32 258u
+#define LP_R_AARCH64_ABS16 259u
+#define LP_R_AARCH64_PREL64 260u
+#define LP_R_AARCH64_PREL32 261u
+#define LP_R_AARCH64_PREL16 262u
+#define LP_R_AARCH64_MOVW_UABS_G0 263u
+#define LP_R_AARCH64_MOVW_UABS_G0_NC 264u
+#define LP_R_AARCH64_MOVW_UABS_G1 265u
+#define LP_R_AARCH64_MOVW_UABS_G1_NC 266u
+#define LP_R_AARCH64_MOVW_UABS_G2 267u
+#define LP_R_AARCH64_MOVW_UABS_G2_NC 268u
+#define LP_R_AARCH64_MOVW_UABS_G3 269u
+#define LP_R_AARCH64_MOVW_SABS_G0 270u
+#define LP_R_AARCH64_MOVW_SABS_G1 271u
+#define LP_R_AARCH64_MOVW_SABS_G2 272u
+#define LP_R_AARCH64_LD_PREL_LO19 273u
+#define LP_R_AARCH64_ADR_PREL_LO21 274u
+#define LP_R_AARCH64_ADR_PREL_PG_HI21 275u
+#define LP_R_AARCH64_ADR_PREL_PG_HI21_NC 276u
+#define LP_R_AARCH64_ADD_ABS_LO12_NC 277u
+#define LP_R_AARCH64_LDST8_ABS_LO12_NC 278u
+#define LP_R_AARCH64_TSTBR14 279u
+#define LP_R_AARCH64_CONDBR19 280u
+#define LP_R_AARCH64_JUMP26 282u
+#define LP_R_AARCH64_CALL26 283u
+#define LP_R_AARCH64_LDST16_ABS_LO12_NC 284u
+#define LP_R_AARCH64_LDST32_ABS_LO12_NC 285u
+#define LP_R_AARCH64_LDST64_ABS_LO12_NC 286u
+#define LP_R_AARCH64_LDST128_ABS_LO12_NC 299u
+#define LP_R_AARCH64_MOVW_PREL_G0 287u
+#define LP_R_AARCH64_MOVW_PREL_G0_NC 288u
+#define LP_R_AARCH64_MOVW_PREL_G1 289u
+#define LP_R_AARCH64_MOVW_PREL_G1_NC 290u
+#define LP_R_AARCH64_MOVW_PREL_G2 291u
+#define LP_R_AARCH64_MOVW_PREL_G2_NC 292u
+#define LP_R_AARCH64_MOVW_PREL_G3 293u
+#define LP_R_AARCH64_GOTREL64 307u
+#define LP_R_AARCH64_GOTREL32 308u
+#define LP_R_AARCH64_GOT_LD_PREL19 309u
+#define LP_R_AARCH64_ADR_GOT_PAGE 311u
+#define LP_R_AARCH64_LD64_GOT_LO12_NC 312u
+#define LP_R_AARCH64_LD64_GOTPAGE_LO15 313u
 #define LP_KNOWN_OPTIONS \
     ((unsigned)(LANG_LINK_OPT_SECTION_TABLE | \
                 LANG_LINK_OPT_SYMBOL_TABLE | LANG_LINK_OPT_DEBUG_LINE))
@@ -478,6 +523,7 @@ typedef struct {
     uint32_t shstrndx;
     const uint8_t *shstr;
     size_t shstr_len;
+    uint16_t machine;
 } LpObject;
 
 static uint16_t lp_rd16(const uint8_t *p) {
@@ -524,7 +570,7 @@ static int lp_section_group(const char *name, uint32_t type) {
     return LP_GRP_NONE;
 }
 
-static uint64_t lp_reloc_width(uint32_t type) {
+static uint64_t lp_reloc_width_x86(uint32_t type) {
     switch (type) {
     case LP_R_X86_64_64:
     case LP_R_X86_64_PC64:
@@ -540,6 +586,68 @@ static uint64_t lp_reloc_width(uint32_t type) {
     default:
         return 0u;
     }
+}
+
+static uint64_t lp_reloc_width_arm64(uint32_t type) {
+    switch (type) {
+    case LP_R_AARCH64_NONE:
+        return 0u;
+    case LP_R_AARCH64_ABS64:
+    case LP_R_AARCH64_PREL64:
+    case LP_R_AARCH64_GOTREL64:
+        return 8u;
+    case LP_R_AARCH64_ABS16:
+    case LP_R_AARCH64_PREL16:
+        return 2u;
+    case LP_R_AARCH64_ABS32:
+    case LP_R_AARCH64_PREL32:
+    case LP_R_AARCH64_GOTREL32:
+    case LP_R_AARCH64_MOVW_UABS_G0:
+    case LP_R_AARCH64_MOVW_UABS_G0_NC:
+    case LP_R_AARCH64_MOVW_UABS_G1:
+    case LP_R_AARCH64_MOVW_UABS_G1_NC:
+    case LP_R_AARCH64_MOVW_UABS_G2:
+    case LP_R_AARCH64_MOVW_UABS_G2_NC:
+    case LP_R_AARCH64_MOVW_UABS_G3:
+    case LP_R_AARCH64_MOVW_SABS_G0:
+    case LP_R_AARCH64_MOVW_SABS_G1:
+    case LP_R_AARCH64_MOVW_SABS_G2:
+    case LP_R_AARCH64_LD_PREL_LO19:
+    case LP_R_AARCH64_ADR_PREL_LO21:
+    case LP_R_AARCH64_ADR_PREL_PG_HI21:
+    case LP_R_AARCH64_ADR_PREL_PG_HI21_NC:
+    case LP_R_AARCH64_ADD_ABS_LO12_NC:
+    case LP_R_AARCH64_LDST8_ABS_LO12_NC:
+    case LP_R_AARCH64_LDST16_ABS_LO12_NC:
+    case LP_R_AARCH64_LDST32_ABS_LO12_NC:
+    case LP_R_AARCH64_LDST64_ABS_LO12_NC:
+    case LP_R_AARCH64_LDST128_ABS_LO12_NC:
+    case LP_R_AARCH64_TSTBR14:
+    case LP_R_AARCH64_CONDBR19:
+    case LP_R_AARCH64_JUMP26:
+    case LP_R_AARCH64_CALL26:
+    case LP_R_AARCH64_MOVW_PREL_G0:
+    case LP_R_AARCH64_MOVW_PREL_G0_NC:
+    case LP_R_AARCH64_MOVW_PREL_G1:
+    case LP_R_AARCH64_MOVW_PREL_G1_NC:
+    case LP_R_AARCH64_MOVW_PREL_G2:
+    case LP_R_AARCH64_MOVW_PREL_G2_NC:
+    case LP_R_AARCH64_MOVW_PREL_G3:
+    case LP_R_AARCH64_GOT_LD_PREL19:
+    case LP_R_AARCH64_ADR_GOT_PAGE:
+    case LP_R_AARCH64_LD64_GOT_LO12_NC:
+    case LP_R_AARCH64_LD64_GOTPAGE_LO15:
+        return 4u;
+    default:
+        return 0u;
+    }
+}
+
+static uint64_t lp_reloc_width(uint16_t machine, uint32_t type) {
+    if (machine == (uint16_t)LP_EM_AARCH64) {
+        return lp_reloc_width_arm64(type);
+    }
+    return lp_reloc_width_x86(type);
 }
 
 static int lp_get_cstr(const uint8_t *tab, size_t len, uint32_t off,
@@ -679,13 +787,16 @@ static int lp_preflight_parse(const LangLinkInput *in, size_t index,
         return LANG_LINK_ERR_UNSUPPORTED;
     }
     uint16_t e_machine = lp_rd16(data + 18);
-    if (e_machine != (uint16_t)LP_EM_X86_64) {
+    if (e_machine != (uint16_t)LP_EM_X86_64 &&
+        e_machine != (uint16_t)LP_EM_AARCH64) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNSUPPORTED,
                      index, name,
-                     "expected an x86-64 object (e_machine %u, want %u)",
-                     (unsigned)e_machine, LP_EM_X86_64);
+                     "expected an x86-64 object or AArch64 object "
+                     "(e_machine %u)",
+                     (unsigned)e_machine);
         return LANG_LINK_ERR_UNSUPPORTED;
     }
+    out->machine = e_machine;
     uint32_t e_version = lp_rd32(data + 20);
     if (e_version != 1u) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNSUPPORTED,
@@ -753,6 +864,7 @@ static int lp_preflight_parse(const LangLinkInput *in, size_t index,
     out->size = size;
     out->name = name;
     out->index = index;
+    out->machine = e_machine;
     out->shoff = shoff;
     out->shnum = shnum;
     out->shstrndx = shstrndx;
@@ -1043,7 +1155,7 @@ static int lp_preflight_relocations(const LpObject *obj,
                              r, sec_name, sym_idx);
                 return LANG_LINK_ERR_BAD_ELF;
             }
-            uint64_t width = lp_reloc_width(type);
+            uint64_t width = lp_reloc_width(obj->machine, type);
             if (r_offset > target_sh.size ||
                 width > target_sh.size - r_offset) {
                 lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
@@ -1469,7 +1581,7 @@ static void lp_diag_unsupported_relocs(const LangLinkOptions *opts,
                 uint64_t r_info = lp_rd64(p + 8);
                 uint32_t type = (uint32_t)(r_info & 0xffffffffu);
                 if (type == (uint32_t)LP_R_X86_64_NONE ||
-                    lp_reloc_width(type) != 0u) {
+                    lp_reloc_width(obj->machine, type) != 0u) {
                     continue;
                 }
                 total++;
@@ -1659,8 +1771,10 @@ static int lp_view_init_quiet(const uint8_t *data, size_t size,
         data[5] != 1u || data[6] != 1u) {
         return -1;
     }
+    uint16_t machine = lp_rd16(data + 18);
     if (lp_rd16(data + 16) != (uint16_t)LP_ET_REL ||
-        lp_rd16(data + 18) != (uint16_t)LP_EM_X86_64 ||
+        (machine != (uint16_t)LP_EM_X86_64 &&
+         machine != (uint16_t)LP_EM_AARCH64) ||
         lp_rd32(data + 20) != 1u ||
         lp_rd16(data + 52) != (uint16_t)LP_ELF_HDR_SIZE) {
         return -1;
@@ -1697,6 +1811,7 @@ static int lp_view_init_quiet(const uint8_t *data, size_t size,
     out->data = data;
     out->size = size;
     out->name = name;
+    out->machine = machine;
     out->shoff = shoff;
     out->shnum = shnum;
     out->shstrndx = shstrndx;
@@ -2211,9 +2326,19 @@ fail:
     return rc;
 }
 
+static const char *lp_reloc_name(const LpObject *views, size_t count,
+                                  size_t oi, uint32_t type) {
+    int machine = ELF_EXEC_MACHINE_X86_64;
+    if (oi < count && views != NULL && views[oi].machine ==
+                                         (uint16_t)LP_EM_AARCH64) {
+        machine = ELF_EXEC_MACHINE_AARCH64;
+    }
+    return elf_reloc_type_name_for_machine(machine, type);
+}
+
 static void lp_diag_relocation_failure(const LangLinkOptions *opts,
                                        const LangLinkInput *inputs,
-                                       size_t count,
+                                       const LpObject *views, size_t count,
                                        const ElfLinkErrorInfo *info,
                                        int *emitted) {
     if (info == NULL || info->code != LANG_LINK_ERR_RELOC) {
@@ -2238,7 +2363,8 @@ static void lp_diag_relocation_failure(const LangLinkOptions *opts,
     lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_RELOC, oi, oname,
                  "relocation %s (type %u) failed in section '%s' at offset "
                  "0x%llx for symbol '%s' (addend %lld): %s",
-                 elf_reloc_type_name(info->reloc_type), info->reloc_type, sec,
+                 lp_reloc_name(views, count, oi, info->reloc_type),
+                 info->reloc_type, sec,
                  (unsigned long long)info->section_offset, sym,
                  (long long)info->addend, detail);
     *emitted = 1;
@@ -2246,7 +2372,7 @@ static void lp_diag_relocation_failure(const LangLinkOptions *opts,
 
 static void lp_diag_unsupported_info(const LangLinkOptions *opts,
                                      const LangLinkInput *inputs,
-                                     size_t count,
+                                     const LpObject *views, size_t count,
                                      const ElfLinkErrorInfo *info,
                                      int *emitted) {
     if (info == NULL || info->code != LANG_LINK_ERR_UNSUPPORTED ||
@@ -2271,7 +2397,8 @@ static void lp_diag_unsupported_info(const LangLinkOptions *opts,
                  oname,
                  "unsupported relocation %s (type %u) in section '%s' at "
                  "offset 0x%llx for symbol '%s': %s",
-                 elf_reloc_type_name(info->reloc_type), info->reloc_type, sec,
+                 lp_reloc_name(views, count, oi, info->reloc_type),
+                 info->reloc_type, sec,
                  (unsigned long long)info->section_offset, sym, info->detail);
     *emitted = 1;
 }
@@ -2282,7 +2409,8 @@ static void lp_diagnose_failure(int code, const LangLinkOptions *opts,
                                 const ElfLinkErrorInfo *einfo) {
     int emitted = 0;
     if (code == LANG_LINK_ERR_RELOC) {
-        lp_diag_relocation_failure(opts, inputs, count, einfo, &emitted);
+        lp_diag_relocation_failure(opts, inputs, views, count, einfo,
+                                   &emitted);
     }
     if (code == LANG_LINK_ERR_DUPLICATE || code == LANG_LINK_ERR_UNDEFINED) {
         LpSymTable tab;
@@ -2297,7 +2425,8 @@ static void lp_diagnose_failure(int code, const LangLinkOptions *opts,
         }
         lp_symtab_free(&tab);
     } else if (code == LANG_LINK_ERR_UNSUPPORTED) {
-        lp_diag_unsupported_info(opts, inputs, count, einfo, &emitted);
+        lp_diag_unsupported_info(opts, inputs, views, count, einfo,
+                                 &emitted);
         if (!emitted) {
             lp_diag_unsupported_relocs(opts, views, count, &emitted);
         }
@@ -2678,6 +2807,20 @@ static int lp_link_objects_core(const LangLinkInput *objects,
             free(views);
             lp_resolved_free(&resolved);
             return rc;
+        }
+    }
+    if (input_count > 1u) {
+        uint16_t first_machine = views[0].machine;
+        for (size_t i = 1u; i < input_count; i++) {
+            if (views[i].machine != first_machine) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_UNSUPPORTED, i, inputs[i].name,
+                             "cannot mix x86-64 and AArch64 input objects in "
+                             "one link");
+                free(views);
+                lp_resolved_free(&resolved);
+                return LANG_LINK_ERR_UNSUPPORTED;
+            }
         }
     }
     for (size_t i = 0u; i < input_count; i++) {
