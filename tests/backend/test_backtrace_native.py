@@ -127,6 +127,8 @@ def main() -> int:
             ("direct", ["--backend=direct"], []),
             ("fast", ["--backend=fast"], []),
             ("arm64", ["--backend=arm64"], [QEMU] if QEMU else None),
+            ("fast-arm64", ["--backend=fast", "--target=aarch64"],
+             [QEMU] if QEMU else None),
             ("llvm", ["--backend=llvm"], []),
         ]
         tested = 0

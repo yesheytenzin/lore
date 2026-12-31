@@ -51,6 +51,18 @@
   timeout/cancel/close, and close waking rendezvous senders before draining
   active claims). Added `rendezvous` coverage to `tests/runtime/v5_x64.S`
   (run by `test_librt.py`) and updated the ABI docs; 147 exports unchanged.
+- fast ARM64 backend backtrace and cast fixes: trapping functions now emit
+  shadow-frame descriptors and push/pop frames (inline helpers standalone,
+  `lang_rt_frame_push`/`pop` shared), print symbolized innermost-first
+  `  at fn (file:line:col)` frames from `R0001`-`R0005` trap blocks, and emit a
+  relocated global `__lang_bt_meta` (`LBT1`) table for raw backtrace
+  symbolization in standalone/shared links. Fixed missing zero compare
+  in signed-to-unsigned checked narrowing casts (spurious `R0002` on valid
+  casts), verified with expanded conformance parity (`cast_checked_ok`,
+  `string_format_specs`, byte strings/chars/compound assignment/slices/
+  generics/traits and trap fixtures) under qemu-aarch64-static, plus
+  `tests/backend/fast_arm64_bt.lore` and backtrace coverage in
+  `test_fast_arm64.py`/`test_backtrace_native.py`.
 - fast ARM64 backend gap closure: standalone objects/executables now emit
   deterministic DWARF v4 `.debug_line`/`.debug_info`/`.debug_abbrev`/
   `.debug_str` and `.eh_frame` (plus `.eh_frame_hdr` for executables) with

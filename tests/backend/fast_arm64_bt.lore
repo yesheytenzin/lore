@@ -1,0 +1,8 @@
+// Nested trap fixture for fast AArch64 shadow-frame backtraces.  Traps R0003
+// (exit 101) and must symbolize inner/middle/main via emitted frame metadata.
+fn inner(x: i32) -> i32 { return 100 / x; }
+fn middle(x: i32) -> i32 { return inner(x) + 1; }
+fn main() -> i32 {
+  print_i32(middle(0));
+  return 0;
+}

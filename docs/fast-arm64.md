@@ -63,15 +63,24 @@ Supported today:
   `.debug_info`/`.debug_abbrev`/`.debug_str` (compile unit and subprogram DIEs
   with function ranges, declaration lines, return types and CFA/frame data)
   and `.eh_frame` (AArch64 CIE/FDE records with prologue frame-size CFI), plus
-  `.eh_frame_hdr` in executable images.
+  `.eh_frame_hdr` in executable images;
+* automatic runtime trap backtraces and shadow frames matching the direct
+  AArch64 backend: trapping modules emit per-function frame descriptors and
+  push/pop active frames across calls (inline helpers in standalone builds,
+  `lang_rt_frame_push`/`pop` in shared mode).  Traps print the structured
+  `Rxxxx` message followed by innermost-first symbolized
+  `  at function (file:line:col)` frames from the emitted metadata; a
+  global `__lang_bt_meta` (`LBT1`) table with relocated function ranges and
+  CFI is emitted for runtime raw-backtrace symbolization (standalone/shared
+  links).  Automatic trap backtraces use the same frame path in standalone,
+  shared-runtime and `--emit=pie` images.
 
 ## Remaining gaps (fail closed with structured `E0000` diagnostics)
 
-* runtime error backtraces/shadow frames (traps print the structured `Rxxxx`
-  message without a symbolized frame list);
 * shared-runtime link outputs and sectionless `--emit=pie` images do not carry
   the standalone debug/unwind sections (the linker/PIE writer emits stripped
-  load images);
+  load images), though runtime trap/raw backtraces still symbolize through the
+  linked `__lang_bt_meta` table;
 * any IR instruction outside the lowered opcode set reports
   `fast arm64 backend: unsupported <op> (...)[E0000]` with the function and
   instruction index; it never silently falls back to the direct AArch64
@@ -84,13 +93,15 @@ Supported today:
 compares stdout/stderr/exit status under `qemu-aarch64-static` when available;
 it also checks ELF headers, deterministic output, object/asm emission,
 hardware-FP-only `f64` lowering, debug/unwind section presence, compact-layout
-parity (`--layout=compact`, `--min-size`) and shared-runtime/PIE execution.
+parity (`--layout=compact`, `--min-size`), trap backtrace parity
+(standalone/shared/PIE) and shared-runtime/PIE execution.
 
 Fixtures: `tests/backend/fast_arm64_core.lore` (core integer/bool/str/array/
 struct subset), `tests/backend/fast_arm64_ext.lore` (`f64`, enums, `Box`,
 views and raw pointers) and `tests/backend/fast_arm64_more.lore` (nested
 fixed-size aggregates, control flow, pattern matching, strings/casts/builtins
-and all compact enum encodings), plus the shared VM/conformance programs
+and all compact enum encodings), `tests/backend/fast_arm64_bt.lore` (nested
+trap shadow-frame backtrace), plus the shared VM/conformance programs
 (`tests/vm/box_recursive.lore`, `tests/vm/generic_traits.lore`,
 `tests/vm/ptr_null.lore`, `tests/conformance/views.lore`,
 `tests/conformance/ptr_pointer.lore`,
@@ -98,4 +109,17 @@ and all compact enum encodings), plus the shared VM/conformance programs
 `tests/conformance/payload_patterns.lore`,
 `tests/conformance/string_patterns.lore`,
 `tests/conformance/string_interpolation.lore`,
-`tests/conformance/defer_labeled.lore`).
+`tests/conformance/defer_labeled.lore`,
+`tests/conformance/cast_checked_ok.lore`,
+`tests/conformance/string_format_specs.lore`,
+`tests/conformance/byte_strings.lore`,
+`tests/conformance/char_literals.lore`,
+`tests/conformance/compound_assignment.lore`,
+`tests/conformance/slice_coercion.lore`,
+`tests/conformance/views_nested_slice.lore`,
+`tests/conformance/generics.lore`,
+`tests/conformance/impl_trait.lore`,
+`tests/conformance/traits_impls.lore`,
+`tests/conformance/trap_cast_narrow.lore`,
+`tests/conformance/trap_ptr_null.lore`,
+`tests/conformance/trap_contract_requires.lore`).

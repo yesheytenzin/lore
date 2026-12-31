@@ -19,6 +19,7 @@ LANG = ROOT / "build" / "lang"
 CORE = ROOT / "tests" / "backend" / "fast_arm64_core.lore"
 EXT = ROOT / "tests" / "backend" / "fast_arm64_ext.lore"
 MORE = ROOT / "tests" / "backend" / "fast_arm64_more.lore"
+BT = ROOT / "tests" / "backend" / "fast_arm64_bt.lore"
 QEMU = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
 
 
@@ -224,6 +225,19 @@ def main():
                          ROOT / "tests" / "conformance" / "string_patterns.lore",
                          ROOT / "tests" / "conformance" / "string_interpolation.lore",
                          ROOT / "tests" / "conformance" / "defer_labeled.lore",
+                         ROOT / "tests" / "conformance" / "cast_checked_ok.lore",
+                         ROOT / "tests" / "conformance" / "string_format_specs.lore",
+                         ROOT / "tests" / "conformance" / "byte_strings.lore",
+                         ROOT / "tests" / "conformance" / "char_literals.lore",
+                         ROOT / "tests" / "conformance" / "compound_assignment.lore",
+                         ROOT / "tests" / "conformance" / "slice_coercion.lore",
+                         ROOT / "tests" / "conformance" / "views_nested_slice.lore",
+                         ROOT / "tests" / "conformance" / "generics.lore",
+                         ROOT / "tests" / "conformance" / "impl_trait.lore",
+                         ROOT / "tests" / "conformance" / "traits_impls.lore",
+                         ROOT / "tests" / "conformance" / "trap_cast_narrow.lore",
+                         ROOT / "tests" / "conformance" / "trap_ptr_null.lore",
+                         ROOT / "tests" / "conformance" / "trap_contract_requires.lore",
                          ROOT / "tests" / "vm" / "ptr_null.lore",
                          ROOT / "tests" / "vm" / "box_recursive.lore",
                          ROOT / "tests" / "vm" / "generic_traits.lore"):
@@ -238,6 +252,38 @@ def main():
                     fail(f"{src_path.name}: fast/direct mismatch "
                          f"fast={fr.returncode} {fr.stdout!r} "
                          f"direct={dr.returncode} {dr.stdout!r}")
+
+        # Runtime trap backtraces: automatic shadow frames and source
+        # symbolization match direct AArch64 (standalone, shared and PIE).
+        bt_fast = tmp / "bt_nested.fast"
+        bt_direct = tmp / "bt_nested.direct"
+        build(BT, bt_fast, ["--backend=fast", "--target=aarch64"])
+        build(BT, bt_direct, ["--backend=arm64"])
+        if QEMU:
+            fr = run([QEMU, bt_fast])
+            dr = run([QEMU, bt_direct])
+            if (fr.returncode, fr.stderr) != (dr.returncode, dr.stderr):
+                fail(f"trap backtrace mismatch:\nfast={fr.returncode} "
+                     f"{fr.stderr!r}\ndirect={dr.returncode} {dr.stderr!r}")
+            for need in ("inner (fast_arm64_bt.lore:",
+                         "middle (fast_arm64_bt.lore:",
+                         "main (fast_arm64_bt.lore:"):
+                if need not in fr.stderr:
+                    fail(f"trap backtrace missing {need!r}: {fr.stderr!r}")
+            # Backtraces must also survive shared-runtime linking and PIE.
+            bt_shared = tmp / "bt_nested.shared"
+            bt_pie = tmp / "bt_nested.pie"
+            build(BT, bt_shared, ["--backend=fast", "--target=aarch64",
+                                  "--runtime=shared"])
+            build(BT, bt_pie, ["--backend=fast", "--target=aarch64",
+                               "--emit=pie"])
+            for label, exe in (("shared", bt_shared), ("pie", bt_pie)):
+                br = run([QEMU, exe])
+                if br.returncode != 101 or \
+                        ("inner (fast_arm64_bt.lore:" not in br.stderr or
+                         "main (fast_arm64_bt.lore:" not in br.stderr):
+                    fail(f"fast arm64 {label} trap backtrace mismatch: "
+                         f"{br.returncode} {br.stderr!r}")
 
         # Shared runtime and static PIE emission are supported.
         shared = tmp / "core.shared"
