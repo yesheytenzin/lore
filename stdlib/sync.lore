@@ -1,0 +1,252 @@
+// Lang standard library: thin sync wrappers over concurrency builtins.
+//
+// The compiler builtins (`chan_*`, `mutex_*`, `rwlock_*`, `atomic_*`) are
+// generic and validated by the frontend. These helpers give concrete
+// monomorphic i32/i64/bool entry points with named atomic orderings and a
+// two-field receive result so callers do not repeat ordering literals.
+// Ordering values match the runtime/compiler contract: 0=Relaxed, 1=Acquire,
+// 2=Release, 3=AcqRel, 4=SeqCst.
+
+/// Relaxed atomic memory ordering (0).
+pub fn ordering_relaxed() -> i32 { return 0; }
+
+/// Acquire atomic memory ordering (1).
+pub fn ordering_acquire() -> i32 { return 1; }
+
+/// Release atomic memory ordering (2).
+pub fn ordering_release() -> i32 { return 2; }
+
+/// Acquire-release atomic memory ordering (3).
+pub fn ordering_acqrel() -> i32 { return 3; }
+
+/// Sequentially consistent atomic memory ordering (4).
+pub fn ordering_seqcst() -> i32 { return 4; }
+
+// ---- bounded channels (i32) --------------------------------------------
+
+/// Result of a non-blocking or timed `i32` channel receive.
+pub struct RecvI32 {
+  ok: bool,
+  value: i32,
+}
+
+/// Create a bounded `chan[i32]` with capacity `capacity`.
+pub fn chan_i32(capacity: i32) -> chan[i32] {
+  return chan_new[i32](capacity);
+}
+
+/// Blocking send of an `i32`.
+pub fn send_i32(ch: chan[i32], value: i32) -> bool {
+  return chan_send(ch, value);
+}
+
+/// Non-blocking send of an `i32`.
+pub fn try_send_i32(ch: chan[i32], value: i32) -> bool {
+  return chan_try_send(ch, value);
+}
+
+/// Timed send of an `i32`, waiting up to `timeout_ns`.
+pub fn send_timeout_i32(ch: chan[i32], value: i32, timeout_ns: i64) -> bool {
+  return chan_send_timeout(ch, value, timeout_ns);
+}
+
+/// Blocking receive of an `i32`.
+pub fn recv_i32(ch: chan[i32]) -> i32 {
+  return chan_recv(ch);
+}
+
+/// Non-blocking receive of an `i32`.
+pub fn try_recv_i32(ch: chan[i32]) -> RecvI32 {
+  i32 v = 0;
+  bool ok = chan_try_recv(ch, v);
+  return RecvI32(ok, v);
+}
+
+/// Timed receive of an `i32`, waiting up to `timeout_ns`.
+pub fn recv_timeout_i32(ch: chan[i32], timeout_ns: i64) -> RecvI32 {
+  i32 v = 0;
+  bool ok = chan_recv_timeout(ch, timeout_ns, v);
+  return RecvI32(ok, v);
+}
+
+/// Close an `i32` channel.
+pub fn close_i32(ch: chan[i32]) -> bool {
+  return chan_close(ch);
+}
+
+/// Destroy an `i32` channel handle.
+pub fn destroy_chan_i32(ch: chan[i32]) -> bool {
+  return chan_destroy(ch);
+}
+
+// ---- mutexes (i32/i64) --------------------------------------------------
+
+/// Create an `i32` mutex.
+pub fn mutex_i32_new() -> mutex[i32] {
+  return mutex_new[i32]();
+}
+
+/// Create an `i64` mutex.
+pub fn mutex_i64_new() -> mutex[i64] {
+  return mutex_new[i64]();
+}
+
+/// Acquire an `i32` mutex.
+pub fn mutex_i32_lock(m: mutex[i32]) -> bool {
+  return mutex_lock(m);
+}
+
+/// Non-blocking acquisition of an `i32` mutex.
+pub fn mutex_i32_trylock(m: mutex[i32]) -> bool {
+  return mutex_trylock(m);
+}
+
+/// Timed acquisition of an `i32` mutex.
+pub fn mutex_i32_lock_timeout(m: mutex[i32], timeout_ns: i64) -> bool {
+  return mutex_lock_timeout(m, timeout_ns);
+}
+
+/// Release an `i32` mutex.
+pub fn mutex_i32_unlock(m: mutex[i32]) -> bool {
+  return mutex_unlock(m);
+}
+
+/// Destroy an unlocked `i32` mutex.
+pub fn mutex_i32_destroy(m: mutex[i32]) -> bool {
+  return mutex_destroy(m);
+}
+
+/// Acquire an `i64` mutex.
+pub fn mutex_i64_lock(m: mutex[i64]) -> bool {
+  return mutex_lock(m);
+}
+
+/// Release an `i64` mutex.
+pub fn mutex_i64_unlock(m: mutex[i64]) -> bool {
+  return mutex_unlock(m);
+}
+
+/// Destroy an unlocked `i64` mutex.
+pub fn mutex_i64_destroy(m: mutex[i64]) -> bool {
+  return mutex_destroy(m);
+}
+
+// ---- reader/writer locks (i32) -----------------------------------------
+
+/// Create an `i32` RwLock.
+pub fn rwlock_i32_new() -> rwlock[i32] {
+  return rwlock_new[i32]();
+}
+
+/// Acquire a shared read lock.
+pub fn rwlock_i32_read_lock(rw: rwlock[i32]) -> bool {
+  return rwlock_read_lock(rw);
+}
+
+/// Try to acquire a shared read lock.
+pub fn rwlock_i32_read_trylock(rw: rwlock[i32]) -> bool {
+  return rwlock_read_trylock(rw);
+}
+
+/// Timed shared read lock acquisition.
+pub fn rwlock_i32_read_lock_timeout(rw: rwlock[i32], timeout_ns: i64) -> bool {
+  return rwlock_read_lock_timeout(rw, timeout_ns);
+}
+
+/// Release a shared read lock.
+pub fn rwlock_i32_read_unlock(rw: rwlock[i32]) -> bool {
+  return rwlock_read_unlock(rw);
+}
+
+/// Acquire an exclusive write lock.
+pub fn rwlock_i32_write_lock(rw: rwlock[i32]) -> bool {
+  return rwlock_write_lock(rw);
+}
+
+/// Try to acquire an exclusive write lock.
+pub fn rwlock_i32_write_trylock(rw: rwlock[i32]) -> bool {
+  return rwlock_write_trylock(rw);
+}
+
+/// Timed exclusive write lock acquisition.
+pub fn rwlock_i32_write_lock_timeout(rw: rwlock[i32],
+                                     timeout_ns: i64) -> bool {
+  return rwlock_write_lock_timeout(rw, timeout_ns);
+}
+
+/// Release an exclusive write lock.
+pub fn rwlock_i32_write_unlock(rw: rwlock[i32]) -> bool {
+  return rwlock_write_unlock(rw);
+}
+
+/// Destroy an unlocked RwLock.
+pub fn rwlock_i32_destroy(rw: rwlock[i32]) -> bool {
+  return rwlock_destroy(rw);
+}
+
+// ---- atomics (i32/i64) --------------------------------------------------
+
+/// Create an `i32` atomic with initial value `init`.
+pub fn atomic_i32(init: i32) -> atomic[i32] {
+  return atomic_new[i32](init);
+}
+
+/// Load an `i32` atomic with explicit `ordering`.
+pub fn atomic_i32_load(a: atomic[i32], ordering: i32) -> i32 {
+  return atomic_load(a, ordering);
+}
+
+/// Store to an `i32` atomic with explicit `ordering`.
+pub fn atomic_i32_store(a: atomic[i32], value: i32, ordering: i32) -> bool {
+  return atomic_store(a, value, ordering);
+}
+
+/// Swap an `i32` atomic with explicit `ordering`.
+pub fn atomic_i32_swap(a: atomic[i32], value: i32, ordering: i32) -> i32 {
+  return atomic_swap(a, value, ordering);
+}
+
+/// Atomic fetch-add on `i32`.
+pub fn atomic_i32_fetch_add(a: atomic[i32], delta: i32,
+                            ordering: i32) -> i32 {
+  return atomic_fetch_add(a, delta, ordering);
+}
+
+/// Atomic fetch-sub on `i32`.
+pub fn atomic_i32_fetch_sub(a: atomic[i32], delta: i32,
+                            ordering: i32) -> i32 {
+  return atomic_fetch_sub(a, delta, ordering);
+}
+
+/// Atomic compare-and-swap on `i32`.
+pub fn atomic_i32_cas(a: atomic[i32], expected: i32, desired: i32,
+                      ordering: i32) -> i32 {
+  return atomic_cas(a, expected, desired, ordering);
+}
+
+/// Create an `i64` atomic with initial value `init`.
+pub fn atomic_i64(init: i64) -> atomic[i64] {
+  return atomic_new[i64](init);
+}
+
+/// Load an `i64` atomic with explicit `ordering`.
+pub fn atomic_i64_load(a: atomic[i64], ordering: i32) -> i64 {
+  return atomic_load(a, ordering);
+}
+
+/// Store to an `i64` atomic with explicit `ordering`.
+pub fn atomic_i64_store(a: atomic[i64], value: i64, ordering: i32) -> bool {
+  return atomic_store(a, value, ordering);
+}
+
+/// Atomic fetch-add on `i64`.
+pub fn atomic_i64_fetch_add(a: atomic[i64], delta: i64,
+                            ordering: i32) -> i64 {
+  return atomic_fetch_add(a, delta, ordering);
+}
+
+/// Atomic compare-and-swap on `i64`.
+pub fn atomic_i64_cas(a: atomic[i64], expected: i64, desired: i64,
+                      ordering: i32) -> i64 {
+  return atomic_cas(a, expected, desired, ordering);
+}

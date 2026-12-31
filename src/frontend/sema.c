@@ -1298,7 +1298,9 @@ static LangType *sema_check_concurrency_call(Sema *s, LangExpr *e,
   if (strncmp(name, "chan_", 5) != 0 && strncmp(name, "mutex_", 6) != 0 &&
       strncmp(name, "rwlock_", 7) != 0 && strncmp(name, "atomic_", 7) != 0 &&
       strcmp(name, "join") != 0 && strcmp(name, "cancel") != 0 &&
-      strcmp(name, "join_timeout") != 0 && strcmp(name, "task_cancelled") != 0 &&
+      strcmp(name, "join_timeout") != 0 && strcmp(name, "join_value") != 0 &&
+      strcmp(name, "join_timeout_value") != 0 &&
+      strcmp(name, "task_cancelled") != 0 &&
       strcmp(name, "task_yield") != 0 && strcmp(name, "sleep_ns") != 0 &&
       strcmp(name, "monotonic_ns") != 0) {
     return NULL;
@@ -1718,6 +1720,66 @@ static LangType *sema_check_concurrency_call(Sema *s, LangExpr *e,
     if (!sema_type_is_integer_kind(nt85)) {
       sema_error(s, e->as.call.args[1]->span, "E0200",
                  "timeout must be an integer nanosecond value");
+      return NULL;
+    }
+    return b;
+  }
+  if (strcmp(name, "join_value") == 0 ||
+      strcmp(name, "join_timeout_value") == 0) {
+    int timed = strcmp(name, "join_timeout_value") == 0;
+    size_t wantn = timed ? 3u : 2u;
+    if (n != wantn) {
+      sema_error(s, e->span, "E0201", "'%s' expects %zu arguments", name,
+                 wantn);
+      return NULL;
+    }
+    LangType *tt = check_expr(s, e->as.call.args[0], NULL);
+    if (tt == NULL) {
+      return NULL;
+    }
+    LangType *payload = sema_special_arg(s, tt, LANG_BG_TASK, name,
+                                         e->as.call.args[0]->span);
+    if (payload == NULL) {
+      return NULL;
+    }
+    if (timed) {
+      LangType *ntv = check_expr(s, e->as.call.args[1], i64);
+      if (ntv == NULL) {
+        return NULL;
+      }
+      if (!sema_type_is_integer_kind(ntv)) {
+        sema_error(s, e->as.call.args[1]->span, "E0200",
+                   "timeout must be an integer nanosecond value");
+        return NULL;
+      }
+    }
+    size_t out_idx = timed ? 2u : 1u;
+    LangExpr *out = e->as.call.args[out_idx];
+    if (out->kind != LANG_EXPR_IDENT) {
+      sema_error(s, out->span, "E0200",
+                 "'%s' output argument must be a variable name", name);
+      return NULL;
+    }
+    SemaSymbol *osym = find_value_symbol(s, out->as.ident.name);
+    if (osym == NULL || osym->kind != SYM_VAR) {
+      sema_error(s, out->span, "E0200",
+                 "'%s' output argument '%s' must be a local variable", name,
+                 out->as.ident.name);
+      return NULL;
+    }
+    LangType *ot = out->type != NULL ? out->type : osym->type;
+    out->type = ot;
+    if (ot == NULL ||
+        !sema_check_expected(s, payload, ot, out->span,
+                             "task result destination type mismatch")) {
+      return NULL;
+    }
+    if (!sema_type_is_chan_elem(s, payload)) {
+      char pb[128];
+      lang_type_format(payload, pb, sizeof(pb));
+      sema_error(s, e->span, "E0200",
+                 "task result type '%s' cannot be transferred; join_value "
+                 "requires an integer, bool, or handle result", pb);
       return NULL;
     }
     return b;
@@ -2954,17 +3016,17 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
                    "body", fname != NULL ? fname : "?");
         return NULL;
       }
-      if (inner->as.call.n_args > 1) {
+      if (inner->as.call.n_args > 6) {
         sema_error(s, e->span, "E0201",
-                   "'spawn' supports at most 1 argument (scalar move)");
+                   "'spawn' supports at most 6 arguments (scalar moves)");
         return NULL;
       }
       LangType *rt = check_expr(s, inner, NULL);
       if (rt == NULL) {
         return NULL;
       }
-      if (inner->as.call.n_args == 1) {
-        LangType *at = inner->as.call.args[0]->type;
+      for (size_t ai = 0; ai < inner->as.call.n_args; ai++) {
+        LangType *at = inner->as.call.args[ai]->type;
         LangBuiltinGeneric bg = LANG_BG_NONE;
         int ok = at != NULL &&
                  (lang_type_is_integer(at) ||
@@ -2973,7 +3035,7 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         if (!ok) {
           char ab[128];
           lang_type_format(at, ab, sizeof(ab));
-          sema_error(s, inner->as.call.args[0]->span, "E0200",
+          sema_error(s, inner->as.call.args[ai]->span, "E0200",
                      "'spawn' argument must be an integer, bool, or handle, "
                      "found '%s'", ab);
           return NULL;

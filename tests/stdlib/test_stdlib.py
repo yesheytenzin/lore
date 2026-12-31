@@ -57,6 +57,8 @@ class StdlibFilesTest(unittest.TestCase):
                 "io.lore",
                 "math.lore",
                 "prelude.lore",
+                "sync.lore",
+                "tasks.lore",
                 "testing.lore",
                 "text.lore",
             ],

@@ -1,0 +1,111 @@
+// Lang standard library: thin task wrappers over concurrency builtins.
+//
+// `spawn`, `scope`, and the `Task[T]` type are language constructs; this
+// module wraps the join/cancel/timing builtins with named helpers and
+// concrete Option results so callers can observe transferred task values
+// without manually declaring out variables.
+
+import std::prelude;
+
+/// Optional `i64` task result.
+pub enum OptionI64 {
+  None,
+  Some(i64),
+}
+
+/// Optional `bool` task result.
+pub enum OptionBool {
+  None,
+  Some(bool),
+}
+
+/// Cooperatively yield the current task.
+pub fn yield_now() -> bool {
+  return task_yield();
+}
+
+/// True when cancellation has been requested for the current task.
+pub fn cancelled() -> bool {
+  return task_cancelled();
+}
+
+/// Sleep for `ms` milliseconds (bounded by the runtime's cancellation-aware
+/// sleep). Returns false if interrupted/cancelled.
+pub fn sleep_millis(ms: i64) -> bool {
+  return sleep_ns(ms * 1000000i64);
+}
+
+/// Sleep for `us` microseconds.
+pub fn sleep_micros(us: i64) -> bool {
+  return sleep_ns(us * 1000i64);
+}
+
+/// Current monotonic clock reading in nanoseconds.
+pub fn now_ns() -> i64 {
+  return monotonic_ns();
+}
+
+/// Join an `i32` task and return its transferred result, if it completed
+/// successfully.
+pub fn join_i32(t: Task[i32]) -> prelude::OptionI32 {
+  i32 value = 0;
+  bool ok = join_value(t, value);
+  if ok { return prelude::OptionI32::Some(value); }
+  return prelude::OptionI32::None;
+}
+
+/// Timed join of an `i32` task, returning its result when completed.
+pub fn join_timeout_i32(t: Task[i32], timeout_ns: i64) ->
+    prelude::OptionI32 {
+  i32 value = 0;
+  bool ok = join_timeout_value(t, timeout_ns, value);
+  if ok { return prelude::OptionI32::Some(value); }
+  return prelude::OptionI32::None;
+}
+
+/// Join an `i64` task and return its transferred result when successful.
+pub fn join_i64(t: Task[i64]) -> OptionI64 {
+  i64 value = 0i64;
+  bool ok = join_value(t, value);
+  if ok { return OptionI64::Some(value); }
+  return OptionI64::None;
+}
+
+/// Timed join of an `i64` task.
+pub fn join_timeout_i64(t: Task[i64], timeout_ns: i64) -> OptionI64 {
+  i64 value = 0i64;
+  bool ok = join_timeout_value(t, timeout_ns, value);
+  if ok { return OptionI64::Some(value); }
+  return OptionI64::None;
+}
+
+/// Join a `bool` task and return its transferred result when successful.
+pub fn join_bool(t: Task[bool]) -> OptionBool {
+  bool value = false;
+  bool ok = join_value(t, value);
+  if ok { return OptionBool::Some(value); }
+  return OptionBool::None;
+}
+
+/// Timed join of a `bool` task.
+pub fn join_timeout_bool(t: Task[bool], timeout_ns: i64) -> OptionBool {
+  bool value = false;
+  bool ok = join_timeout_value(t, timeout_ns, value);
+  if ok { return OptionBool::Some(value); }
+  return OptionBool::None;
+}
+
+/// Join an `i32` task for status only.
+pub fn join_complete_i32(t: Task[i32]) -> bool {
+  return join(t);
+}
+
+/// Timed status-only join of an `i32` task.
+pub fn join_complete_timeout_i32(t: Task[i32], timeout_ns: i64) -> bool {
+  return join_timeout(t, timeout_ns);
+}
+
+/// Cancel an `i32` task.
+pub fn cancel_i32(t: Task[i32]) -> bool {
+  return cancel(t);
+}

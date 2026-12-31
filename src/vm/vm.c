@@ -102,8 +102,9 @@ typedef struct VmAtomic {
 
 typedef struct VmTask {
   const LangItem *fn;
-  Value arg;
-  int has_arg;
+  Value *args;
+  size_t nargs;
+  Value result;
   int state; /* 0 new, 1 running, 2 done */
   int canceled;
   int joined;
@@ -1914,15 +1915,10 @@ static int vm_run_task(LangVm *vm, VmTask *t) {
   t->state = 1;
   VmTask *saved = vm->current_task;
   vm->current_task = t;
-  Value args[1];
   Value ret = unit_value();
-  size_t nargs = 0;
-  if (t->has_arg) {
-    args[0] = t->arg;
-    nargs = 1;
-  }
-  int rc = invoke_function(vm, t->fn, NULL, args, nargs, &ret);
+  int rc = invoke_function(vm, t->fn, NULL, t->args, t->nargs, &ret);
   vm->current_task = saved;
+  t->result = ret;
   t->state = 2;
   return rc;
 }
@@ -1992,18 +1988,28 @@ static int vm_scope_exit(LangVm *vm, VmScopeFrame *frame) {
   return rc;
 }
 
-static int vm_spawn_task(LangVm *vm, const LangItem *fn, int has_arg,
-                         const Value *arg, uint64_t *out_handle) {
+static int vm_spawn_task(LangVm *vm, const LangItem *fn, Value *args,
+                         size_t nargs, uint64_t *out_handle) {
   VmTask *t = (VmTask *)vm_alloc(vm, sizeof(VmTask));
   if (t == NULL) {
     return -1;
   }
   memset(t, 0, sizeof(*t));
   t->fn = fn;
-  t->has_arg = has_arg;
-  if (has_arg && arg != NULL) {
-    t->arg = *arg;
+  if (nargs > 0) {
+    Value *copy = (Value *)vm_alloc(vm, nargs * sizeof(Value));
+    if (copy == NULL) {
+      return -1;
+    }
+    for (size_t i = 0; i < nargs; i++) {
+      if (value_copy(vm, &args[i], &copy[i]) != 0) {
+        return -1;
+      }
+    }
+    t->args = copy;
+    t->nargs = nargs;
   }
+  t->result = unit_value();
   t->state = 0;
   VmTask *tail = vm->tasks;
   if (tail == NULL) {
@@ -2493,6 +2499,52 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
     t->joined = 1;
     out->kind = VK_BOOL;
     out->as.b = t->canceled ? 0 : 1;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "join_value") == 0 ||
+      strcmp(name, "join_timeout_value") == 0) {
+    int timed = strcmp(name, "join_timeout_value") == 0;
+    Value hv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &hv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    if (timed) {
+      Value tv;
+      rc = vm_eval_arg(vm, e->as.call.args[1], &tv);
+      if (rc != 0) {
+        return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+      }
+    }
+    const LangExpr *oute = e->as.call.args[timed ? 2u : 1u];
+    VmTask *t = hv.kind == VK_U64 ? vm_task_find(vm, hv.as.u) : NULL;
+    if (t == NULL || t->joined) {
+      out->kind = VK_BOOL;
+      out->as.b = 0;
+      return EVAL_OK;
+    }
+    if (vm_run_task(vm, t) != 0) {
+      return EVAL_ABORT;
+    }
+    t->joined = 1;
+    if (t->canceled) {
+      out->kind = VK_BOOL;
+      out->as.b = 0;
+      return EVAL_OK;
+    }
+    Binding *b = oute->kind == LANG_EXPR_IDENT
+                     ? lookup_binding(vm, oute->as.ident.name)
+                     : NULL;
+    if (b == NULL) {
+      vm_error(vm, "E0200", oute->span,
+               "join output variable is not bound");
+      return EVAL_ABORT;
+    }
+    if (value_copy(vm, &t->result, &b->val) != 0) {
+      return EVAL_ABORT;
+    }
+    out->kind = VK_BOOL;
+    out->as.b = 1;
     return EVAL_OK;
   }
   if (strcmp(name, "task_cancelled") == 0) {
@@ -4214,18 +4266,30 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
                  "spawn target '%s' is not a function with a body", fname);
         return EVAL_ABORT;
       }
-      int has_arg = call->as.call.n_args == 1;
-      Value arg;
-      memset(&arg, 0, sizeof(arg));
-      if (has_arg) {
-        int rc = eval_expr(vm, call->as.call.args[0], NULL, &arg);
-        if (rc != EVAL_OK) {
-          return rc;
+      size_t nargs = call->as.call.n_args;
+      Value *args = NULL;
+      if (nargs > 0) {
+        args = (Value *)vm_alloc(vm, nargs * sizeof(Value));
+        if (args == NULL) {
+          return EVAL_ABORT;
+        }
+        for (size_t ai = 0; ai < nargs; ai++) {
+          const LangType *pt = ai < fn->as.fn.n_params
+                                   ? fn->as.fn.params[ai].type
+                                   : NULL;
+          int rc = eval_expr(vm, call->as.call.args[ai], pt, &args[ai]);
+          if (rc != EVAL_OK) {
+            return rc;
+          }
+          if (pt != NULL &&
+              vm_coerce(vm, &args[ai], pt,
+                        call->as.call.args[ai]->span) != 0) {
+            return EVAL_ABORT;
+          }
         }
       }
       uint64_t handle = 0;
-      if (vm_spawn_task(vm, fn, has_arg, has_arg ? &arg : NULL, &handle) !=
-          0) {
+      if (vm_spawn_task(vm, fn, args, nargs, &handle) != 0) {
         return EVAL_ABORT;
       }
       memset(out, 0, sizeof(*out));

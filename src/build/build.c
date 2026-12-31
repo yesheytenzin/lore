@@ -1320,7 +1320,44 @@ static const char kRtWrapConcX64[] =
     "  popq %rbx\n"
     "  popq %rbp\n"
     "  ret\n"
-    ".size __lang_atomic_new_i64, .-__lang_atomic_new_i64\n"
+    ".size __lang_atomic_new_i64, .-__lang_atomic_new_i64\n";
+
+static const char kRtWrapBoxX64[] =
+    ".text\n"
+    "  /* Task spawn argument/result boxes (8-byte slots). */\n"
+    ".globl __lang_box_new\n"
+    ".type __lang_box_new,@function\n"
+    "__lang_box_new:\n"
+    "  pushq %rbx\n"
+    "  movq %rdi, %rbx\n"
+    "  leaq (,%rbx,8), %rdi\n"
+    "  call lang_rt_alloc\n"
+    "  testq %rax, %rax\n"
+    "  jz .L__box_new_done\n"
+    "  xorl %ecx, %ecx\n"
+    ".L__box_new_zero:\n"
+    "  cmpq %rbx, %rcx\n"
+    "  jae .L__box_new_done\n"
+    "  movq $0, (%rax,%rcx,8)\n"
+    "  incq %rcx\n"
+    "  jmp .L__box_new_zero\n"
+    ".L__box_new_done:\n"
+    "  popq %rbx\n"
+    "  ret\n"
+    ".size __lang_box_new, .-__lang_box_new\n"
+    ".globl __lang_box_get\n"
+    ".type __lang_box_get,@function\n"
+    "__lang_box_get:\n"
+    "  movq (%rdi,%rsi,8), %rax\n"
+    "  ret\n"
+    ".size __lang_box_get, .-__lang_box_get\n"
+    ".globl __lang_box_set\n"
+    ".type __lang_box_set,@function\n"
+    "__lang_box_set:\n"
+    "  movq %rdx, (%rdi,%rsi,8)\n"
+    "  movq %rdi, %rax\n"
+    "  ret\n"
+    ".size __lang_box_set, .-__lang_box_set\n"
     ".section .note.GNU-stack,\"\",@progbits\n";
 
 static const char kRtWrapArm64[] =
@@ -1490,6 +1527,9 @@ static int rt_emit_and_link_shared(const LangIrModule *mod,
   int wrc = rt_write_text_file(wrap_src, arm64 ? kRtWrapArm64 : kRtWrapX64);
   if (wrc == 0 && !arm64) {
     wrc = rt_append_text_file(wrap_src, kRtWrapConcX64);
+  }
+  if (wrc == 0 && !arm64) {
+    wrc = rt_append_text_file(wrap_src, kRtWrapBoxX64);
   }
   if (wrc != 0) {
     result = wrc;
