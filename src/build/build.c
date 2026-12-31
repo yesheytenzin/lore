@@ -1396,6 +1396,31 @@ static const char kRtWrapArm64[] =
     "  .asciz \"out of memory\"\n"
     ".section .note.GNU-stack,\"\",@progbits\n";
 
+
+int lang_runtime_write_wrapper_source(int arm64, const char *path) {
+  if (path == NULL) {
+    return 2;
+  }
+  FILE *f = fopen(path, "wb");
+  if (f == NULL) {
+    return 2;
+  }
+  const char *a = arm64 ? kRtWrapArm64 : kRtWrapX64;
+  size_t alen = strlen(a);
+  int ok = fwrite(a, 1, alen, f) == alen;
+  if (ok && !arm64) {
+    const char *parts[2] = {kRtWrapConcX64, kRtWrapBoxX64};
+    for (int i = 0; i < 2 && ok; i++) {
+      size_t plen = strlen(parts[i]);
+      ok = fwrite(parts[i], 1, plen, f) == plen;
+    }
+  }
+  if (fclose(f) != 0) {
+    ok = 0;
+  }
+  return ok ? 0 : 2;
+}
+
 static int rt_assemble_file(int arm64, const char *src, const char *obj,
                             const char *label) {
   RtToolList tools;
@@ -1873,6 +1898,27 @@ int lang_emit_elf_file_opt(const char *path, int opt_level, int json) {
   return lang_emit_elf_file_opts(path, opt_level, json, 0);
 }
 
+/* Concurrency and Box runtime entry points are provided by the shared
+ * runtime (librt_x64.S/librt_arm64.S) plus its adapter wrappers; modules that
+ * reference them cannot use the self-contained single-threaded inline
+ * runtime. Select shared linkage automatically for executable builds. */
+static int ir_requires_shared_runtime(const LangIrModule *irm) {
+  if (irm == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < irm->n_funcs; i++) {
+    const LangIrFunction *fn = &irm->funcs[i];
+    if (!fn->is_extern || fn->name == NULL) {
+      continue;
+    }
+    if (strncmp(fn->name, "__lang_", 7u) == 0 ||
+        strncmp(fn->name, "lang_rt_", 8u) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int lang_build_direct_file_runtime(const char *path, const char *out_path,
                                    int opt_level, int json, int min_size,
                                    int runtime_mode) {
@@ -1897,6 +1943,10 @@ int lang_build_direct_file_runtime(const char *path, const char *out_path,
   int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
   if (rc != 0) {
     return rc;
+  }
+  if (runtime_mode == LANG_RUNTIME_INLINE &&
+      ir_requires_shared_runtime(irm)) {
+    runtime_mode = LANG_RUNTIME_SHARED;
   }
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
@@ -2075,6 +2125,10 @@ int lang_build_arm64_file_runtime(const char *path, const char *out_path,
   if (rc != 0) {
     return rc;
   }
+  if (runtime_mode == LANG_RUNTIME_INLINE &&
+      ir_requires_shared_runtime(irm)) {
+    runtime_mode = LANG_RUNTIME_SHARED;
+  }
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
   int result = 0;
@@ -2135,6 +2189,10 @@ int lang_build_fast_file_runtime(const char *path, const char *out_path,
   int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
   if (rc != 0) {
     return rc;
+  }
+  if (runtime_mode == LANG_RUNTIME_INLINE &&
+      ir_requires_shared_runtime(irm)) {
+    runtime_mode = LANG_RUNTIME_SHARED;
   }
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);

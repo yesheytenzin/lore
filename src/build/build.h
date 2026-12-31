@@ -5,6 +5,10 @@
 
 /* Public build/emit/run API. All functions return 0 on success, 1 on a
  * compile/verify/build failure, and 2 on usage or I/O errors. */
+/* Write the shared-runtime adapter wrapper assembly (direct/fast ABI shims
+ * plus concurrency/Box helpers) to `path`. Returns 0 on success. */
+int lang_runtime_write_wrapper_source(int arm64, const char *path);
+
 int lang_build_file(const char *path, const char *out_path, int opt_level,
                     int json);
 /* Returns 1 when `a` and `b` name the same file (identical path strings,

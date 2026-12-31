@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "llvm_pipeline.h"
+#include "build.h"
+#pragma weak lang_runtime_write_wrapper_source
 
 #include "../codegen/emit_llvm.h"
 #include "../frontend/diag.h"
@@ -1172,7 +1174,8 @@ static int run_process(const LangArgv *a, const char *env_key,
  * cross-assembles with `--target=aarch64-linux-gnu -nostdlib -ffreestanding`. */
 static int assemble_asm(const char *clang_path, const char *asm_src,
                         const char *obj_path, LangLlvmTarget target,
-                        int verbose, LangLlvmPipelineReport *report) {
+                        int verbose, LangLlvmPipelineReport *report,
+                        const char *wrapper_path) {
   LangArgv a;
   argv_init(&a);
   argv_add(&a, clang_path);
@@ -1185,6 +1188,10 @@ static int assemble_asm(const char *clang_path, const char *asm_src,
   argv_add(&a, "-x");
   argv_add(&a, "assembler-with-cpp");
   argv_add(&a, "-fno-ident");
+  if (wrapper_path != NULL) {
+    argv_add(&a, "-include");
+    argv_add(&a, wrapper_path);
+  }
   argv_add(&a, "-o");
   argv_add(&a, obj_path);
   argv_add(&a, asm_src);
@@ -1201,6 +1208,32 @@ static int assemble_asm(const char *clang_path, const char *asm_src,
     return 1;
   }
   return 0;
+}
+
+static int write_runtime_wrapper_file(const char *workdir,
+                                      char *out_path, size_t out_cap) {
+  char *wrap_path = join_path(workdir, "runtime_wrap.S");
+  if (wrap_path == NULL) {
+    return 1;
+  }
+  int rc = 0;
+  if (lang_runtime_write_wrapper_source != NULL) {
+    rc = lang_runtime_write_wrapper_source(0, wrap_path);
+  } else {
+    /* Harness builds that omit build.c have no wrapper writer; create an
+     * empty include so the runtime assembly still has deterministic args. */
+    FILE *f = fopen(wrap_path, "wb");
+    if (f == NULL) {
+      rc = 2;
+    } else if (fclose(f) != 0) {
+      rc = 2;
+    }
+  }
+  if (rc == 0) {
+    snprintf(out_path, out_cap, "%s", wrap_path);
+  }
+  free(wrap_path);
+  return rc;
 }
 
 static int invoke_clang(const char *clang_path, const char *ll_path,
@@ -1337,6 +1370,19 @@ static void ctx_dispose(PipelineCtx *ctx, int keep_temps,
       }
       if (ctx->bolt_out != NULL) {
         (void)unlink(ctx->bolt_out);
+      }
+      {
+        char tmp_path[1024];
+        int n = snprintf(tmp_path, sizeof(tmp_path), "%s/runtime_wrap.S",
+                         ctx->workdir);
+        if (n > 0 && (size_t)n < sizeof(tmp_path)) {
+          (void)unlink(tmp_path);
+        }
+        n = snprintf(tmp_path, sizeof(tmp_path), "%s/runtime_wrap.S",
+                     ctx->workdir);
+        if (n > 0 && (size_t)n < sizeof(tmp_path)) {
+          (void)unlink(tmp_path);
+        }
       }
       (void)rmdir(ctx->workdir);
     }
@@ -1584,8 +1630,21 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
     result = 1;
     goto cleanup;
   }
+  char wrapper_src[LANG_LLVM_TOOL_PATH_MAX];
+  wrapper_src[0] = '\0';
+  if (options->target == LANG_LLVM_TARGET_X86_64) {
+    int crc = write_runtime_wrapper_file(ctx.workdir, wrapper_src,
+                                         sizeof(wrapper_src));
+    if (crc != 0) {
+      fprintf(stderr,
+              "lang: error: failed to prepare Lang runtime wrapper source\n");
+      result = crc;
+      goto cleanup;
+    }
+  }
   int arc = assemble_asm(clang_path, runtime_src, ctx.librt_obj,
-                         options->target, options->verbose, rep);
+                         options->target, options->verbose, rep,
+                         wrapper_src[0] != '\0' ? wrapper_src : NULL);
   if (arc != 0) {
     fprintf(stderr, "lang: error: failed to assemble Lang runtime '%s'\n",
             runtime_src);
@@ -1600,7 +1659,7 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
     }
     int sarc = assemble_asm(clang_path, ctx.arm64_start_src,
                             ctx.arm64_start_obj, options->target,
-                            options->verbose, rep);
+                            options->verbose, rep, NULL);
     if (sarc != 0) {
       fprintf(stderr,
               "lang: error: failed to assemble AArch64 startup '%s'\n",

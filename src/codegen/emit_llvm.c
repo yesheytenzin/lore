@@ -322,6 +322,7 @@ static int analyze_function(const LangIrModule *m, const LangIrFunction *fn,
       case LIR_PUSH_BOOL:
       case LIR_PUSH_F64:
       case LIR_PUSH_STR:
+      case LIR_FN_ADDR:
       case LIR_LOAD_LOCAL:
       case LIR_LOAD_GLOBAL:
         if (estate_push(&cur, in->type) != 0 ||
@@ -1019,6 +1020,7 @@ static int op_has_result(const LangIrInstr *in) {
     case LIR_PUSH_BOOL:
     case LIR_PUSH_F64:
     case LIR_PUSH_STR:
+    case LIR_FN_ADDR:
     case LIR_LOAD_LOCAL:
     case LIR_LOAD_GLOBAL:
     case LIR_ARRAY_NEW:
@@ -1521,6 +1523,21 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         fprintf(out, "  %s = insertvalue %%lang.str %s, i64 %zu, 1\n",
                 p2, p1, slen);
         fprintf(out, "  store %%lang.str %s, ptr %s\n", p2, resslot);
+        break;
+      }
+      case LIR_FN_ADDR: {
+        if (in->a >= m->n_funcs) {
+          E.failed = 1;
+          (void)lang_ir_issue_add(issues, "E0000", fn->name, pos,
+                                  "function index out of range");
+          break;
+        }
+        char fsym[160];
+        char p[32];
+        fn_symbol_name(&m->funcs[in->a], in->a, fsym, sizeof(fsym));
+        new_temp(&E, p, sizeof(p));
+        fprintf(out, "  %s = ptrtoint ptr @%s to i64\n", p, fsym);
+        emit_store_slot(&E, rdepth, rtype, p);
         break;
       }
       case LIR_LOAD_LOCAL: {
