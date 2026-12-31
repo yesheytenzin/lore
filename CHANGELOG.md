@@ -9,6 +9,23 @@ scaffold version and date.
 
 ### Added
 
+- Standard library expansion (no compiler/backend changes): new
+  `stdlib/format.lore` (`u64_to_str`, `u32_to_str`, `i64_to_str`,
+  `i32_to_str`, `bool_to_str`, zero-padded `hex_u32`/`hex_u64`/`hex_byte`,
+  `pad_zero_left`/`pad_space_left`, `concat3`), `stdlib/hash.lore` (FNV-1a
+  32/64, DJB2, CRC-32, Adler-32, `mix_u64`, and overflow-free wrapping
+  `add/sub/mul_wrap_u64`, `add_wrap_u32_wide`, `low32_i64` because unsigned
+  arithmetic traps `R0002`), `stdlib/encoding.lore` (hex encode/validate and
+  digit/pair decoding), and fixed-capacity (16) monomorphic
+  `VecI32`/`MapI32`/`SetI32` containers in `stdlib/collections.lore` with
+  functional update APIs (`vec_i32_*`, `map_i32_*`, `set_i32_*`).
+  `tests/stdlib/driver_{format,hash,encoding,containers}.lore` verify
+  deterministic outputs (VM and native build) against published hash/CRC
+  vectors; `tests/stdlib/test_stdlib.py` now expects twelve stdlib modules and
+  build-tests every driver. `docs/stdlib.md` documents the APIs and the
+  remaining gaps (growable generic containers, fs/os/process because libc is
+  not linked and the VM has no extern-C dispatch, JSON/TOML/CSV, regex,
+  compression, SHA-256/BLAKE3, base64, property testing, f64 formatting).
 - Raw backtrace unwinding and symbolization: `lang_rt_backtrace_print` now
   unwinds raw machine frames through a freestanding DWARF CFI interpreter in
   `src/runtime/backtrace_impl.c` (emitted into `librt_x64.S` and

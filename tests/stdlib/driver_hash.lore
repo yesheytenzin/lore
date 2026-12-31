@@ -1,0 +1,32 @@
+import std::format;
+import std::hash;
+
+fn main() -> i32 {
+  print_str(format::hex_u32(hash::fnv1a_32("")));
+  print_nl();
+  print_str(format::hex_u32(hash::fnv1a_32("a")));
+  print_nl();
+  print_str(format::hex_u32(hash::fnv1a_32("foobar")));
+  print_nl();
+  print_str(format::hex_u32(hash::fnv1a_32("abc")));
+  print_nl();
+  print_str(format::hex_u64(hash::fnv1a_64("a")));
+  print_nl();
+  print_str(format::hex_u64(hash::fnv1a_64("foobar")));
+  print_nl();
+  print_str(format::hex_u32(hash::djb2_32("")));
+  print_nl();
+  print_str(format::hex_u32(hash::djb2_32("foobar")));
+  print_nl();
+  print_str(format::hex_u32(hash::crc32("123456789")));
+  print_nl();
+  print_str(format::hex_u32(hash::adler32("Wikipedia")));
+  print_nl();
+  bool wrap_ok = hash::add_wrap_u64(18446744073709551615u64, 1u64) == 0u64;
+  bool sub_ok = hash::sub_wrap_u64(0u64, 1u64) == 18446744073709551615u64;
+  bool mul_ok = hash::mul_wrap_u64(18446744073709551615u64, 3u64) == 18446744073709551613u64;
+  bool mul_big = hash::mul_wrap_u64(10000000000000000000u64, 10000000000000000000u64) == 687399551400673280u64;
+  print_bool(wrap_ok && sub_ok && mul_ok && mul_big);
+  print_nl();
+  return 0;
+}

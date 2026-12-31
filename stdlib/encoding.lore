@@ -1,0 +1,56 @@
+// Lang standard library: byte-oriented encodings (hex).
+//
+// Lang strings are immutable byte strings without a `u8` -> `str` primitive,
+// so encoders build output by concatenating one-character string literals
+// produced by `format` helpers. Decoders expose validated byte values as
+// integers (`hex_value`) because constructing arbitrary byte strings is not
+// yet possible; `base64` and binary decoders are tracked in docs/stdlib.md.
+
+import std::format;
+
+extern "lang" fn str_len(s: str) -> usize;
+
+/// Numeric value of one hex digit (`0-9`, `a-f`, `A-F`), or `-1` when invalid.
+pub fn hex_value(c: u8) -> i32 {
+  if c >= 48u8 && c <= 57u8 { return (c as i32) - 48; }
+  if c >= 97u8 && c <= 102u8 { return (c as i32) - 97 + 10; }
+  if c >= 65u8 && c <= 70u8 { return (c as i32) - 65 + 10; }
+  return -1;
+}
+
+/// True when `c` is an ASCII hex digit.
+pub fn is_hex_digit(c: u8) -> bool {
+  return hex_value(c) >= 0;
+}
+
+/// Lowercase hex encoding of the bytes of `s` (two digits per byte).
+pub fn hex_encode(s: str) -> str {
+  str out = "";
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    out = format::concat3(out, format::hex_byte(s[i]), "");
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Byte value of two ASCII hex digits, or `-1` when either digit is invalid.
+pub fn hex_pair_value(hi: u8, lo: u8) -> i32 {
+  i32 h = hex_value(hi);
+  i32 l = hex_value(lo);
+  if h < 0 || l < 0 { return -1; }
+  return h * 16 + l;
+}
+
+/// True when `s` has even length and contains only ASCII hex digits.
+pub fn is_hex_string(s: str) -> bool {
+  usize n = str_len(s);
+  if n % 2usize != 0usize { return false; }
+  usize i = 0;
+  while i < n {
+    if !is_hex_digit(s[i]) { return false; }
+    i = i + 1;
+  }
+  return true;
+}

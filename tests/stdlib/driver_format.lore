@@ -1,0 +1,28 @@
+import std::format;
+
+fn main() -> i32 {
+  print_str(format::i32_to_str(0));
+  print_nl();
+  print_str(format::i32_to_str(-2147483647 - 1));
+  print_nl();
+  print_str(format::i64_to_str(-9223372036854775807i64 - 1i64));
+  print_nl();
+  print_str(format::u64_to_str(18446744073709551615u64));
+  print_nl();
+  print_str(format::u32_to_str(4294967295u32));
+  print_nl();
+  print_str(format::hex_u32(48879u32));
+  print_nl();
+  print_str(format::hex_u64(0u64));
+  print_nl();
+  print_str(format::hex_byte(171u8));
+  print_nl();
+  print_str(format::bool_to_str(true));
+  print_str(format::bool_to_str(false));
+  print_nl();
+  print_str(format::pad_zero_left("42", 5usize));
+  print_nl();
+  print_str(format::concat3("a", "-", "b"));
+  print_nl();
+  return 0;
+}

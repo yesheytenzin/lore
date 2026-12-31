@@ -1,0 +1,23 @@
+import std::encoding;
+
+fn main() -> i32 {
+  print_str(encoding::hex_encode("Hi!"));
+  print_nl();
+  print_str(encoding::hex_encode(""));
+  print_nl();
+  print_i32(encoding::hex_value(70u8));
+  print_nl();
+  print_i32(encoding::hex_value(122u8));
+  print_nl();
+  print_i32(encoding::hex_value(103u8));
+  print_nl();
+  print_i32(encoding::hex_pair_value(52u8, 50u8));
+  print_nl();
+  print_bool(encoding::is_hex_string("deadBEEF"));
+  print_nl();
+  print_bool(encoding::is_hex_string("deadbee"));
+  print_nl();
+  print_bool(encoding::is_hex_string("zz"));
+  print_nl();
+  return 0;
+}

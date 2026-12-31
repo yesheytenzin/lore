@@ -36,9 +36,14 @@ and `lang build` load and link the full program.
 | core | `stdlib/core.lore` | min/max/abs/clamp/sign, copy/swap-pair helpers, integer limits |
 | math | `stdlib/math.lore` | gcd/lcm, integer powers, overflow-safe modular arithmetic, integer sqrt, f64 helpers |
 | text | `stdlib/text.lore` | length/concat, byte access, prefix/suffix/contains/search/count, repeat, ASCII predicates |
-| collections | `stdlib/collections.lore` | fixed-capacity `i32[4]`, `i32[8]`, `i64[4]` aggregate/search/reverse helpers |
+| collections | `stdlib/collections.lore` | fixed-capacity `i32[4]`, `i32[8]`, `i64[4]` helpers plus monomorphic `VecI32`/`MapI32`/`SetI32` (capacity 16) and their functional update APIs |
+| format | `stdlib/format.lore` | integer/unsigned/bool decimal formatting, zero-padded hex, `hex_byte`, left padding, 3-way concat |
+| hash | `stdlib/hash.lore` | FNV-1a 32/64, DJB2, CRC-32, Adler-32, `mix_u64`, explicit wrapping (`add/sub/mul_wrap_u64`) |
+| encoding | `stdlib/encoding.lore` | lowercase hex encoding, hex digit/pair decoding, hex string validation |
 | io | `stdlib/io.lore` | stdout/stderr wrappers over the VM/native print builtins |
 | testing | `stdlib/testing.lore` | assertion helpers over the `assert` builtin |
+| sync | `stdlib/sync.lore` | ordering constants, `chan`/`mutex`/`rwlock`/`atomic` monomorphic wrappers |
+| tasks | `stdlib/tasks.lore` | `yield_now`, cancellation, sleeps, `now_ns`, typed join/cancel wrappers |
 
 Public names are short inside each module; callers qualify them with the module
 name (`core::min_i32`, `math::gcd_i32`, `text::contains`,
@@ -147,6 +152,83 @@ The `reverse_*` helpers (and `core::swap_pair_*`) return fixed-size arrays;
 array return types are supported across the VM, IR and all native backends, so
 these helpers are native-buildable (`tests/stdlib/test_stdlib.py`).
 
+### Fixed-capacity containers (`VecI32`, `MapI32`, `SetI32`)
+
+Generic structs require explicit type arguments and generic struct constructors
+are rejected (`E0201`), and the runtime has no growable heap vector, so the
+containers are monomorphic structs of capacity 16 (`container_capacity()`) with
+functional update APIs: every mutating operation takes the container by value
+and returns the updated container, which the caller assigns back
+(`v = collections::vec_i32_push(v, x)`). Passing a container to a read-only
+helper copies it; assigning one local container to another is a move checked by
+`lang own`, so use the returned value instead of aliasing.
+
+- `VecI32 { data: i32[16], len: i32 }`: `vec_i32_new`, `vec_i32_len`,
+  `vec_i32_is_empty`, `vec_i32_is_full`, `vec_i32_get`, `vec_i32_set`,
+  `vec_i32_push` (no-op when full), `vec_i32_pop`, `vec_i32_clear`,
+  `vec_i32_index_of` (-1 when absent), `vec_i32_contains`, `vec_i32_sum`,
+  `vec_i32_reverse`
+- `MapI32 { keys: i32[16], vals: i32[16], states: i32[16], len: i32 }`
+  (open addressing with linear probing; `states` 0 = empty, 1 = occupied,
+  2 = tombstone): `map_i32_new`, `map_i32_len`, `map_i32_contains`,
+  `map_i32_get` (returns 0 when absent), `map_i32_put` (insert or overwrite;
+  no-op when full), `map_i32_remove`
+- `SetI32 { keys: i32[16], states: i32[16], len: i32 }`: `set_i32_new`,
+  `set_i32_len`, `set_i32_contains`, `set_i32_insert`, `set_i32_remove`
+
+Tombstones are reused by later inserts and are skipped during probing, so
+remove-then-insert sequences keep working until the table fills with live
+entries. Overflow of the live count beyond capacity is prevented by the
+capacity check; `map_i32_get` on a missing key returns `0`, so callers that
+need to distinguish absent from stored zero use `map_i32_contains` first.
+
+## `stdlib/format.lore`
+
+The frontend has no `Display` trait, interpolated literals, or
+integer-to-string builtin, so formatting is built from `str_concat` and byte
+inspection only (no extra runtime support; VM and native outputs match):
+
+- `u64_to_str`, `u32_to_str`, `i64_to_str`, `i32_to_str` (decimal, sign
+  preserved; `i32::MIN` and `i64::MIN` are handled without overflow traps)
+- `bool_to_str(b)` -> `"true"`/`"false"`
+- `hex_u32(x)` -> fixed 8 lowercase digits, `hex_u64(x)` -> fixed 16 lowercase
+  digits (zero padded, no `0x` prefix), `hex_byte(b)` -> 2 digits
+- `decimal_digit(d)`, `hex_digit(n)` -> single-character strings
+- `pad_zero_left(s, width)`, `pad_space_left(s, width)`
+- `concat3(a, b, c)`
+
+String building is linear concatenation (quadratic in output length); widths
+are intended for bounded numeric/status output. Float formatting (`f64`),
+width/precision specifiers and locale-aware formatting are not implemented yet.
+
+## `stdlib/hash.lore`
+
+Integer arithmetic is checked (`R0002` traps on overflow, including unsigned
+types), so wrapping arithmetic is implemented explicitly using 32-bit limb
+intermediates that always fit in `u64`:
+
+- `add_wrap_u64(a, b)`, `sub_wrap_u64(a, b)`, `mul_wrap_u64(a, b)` -> result
+  modulo `2^64`, no traps
+- `add_wrap_u32_wide(a, b)` -> `(a + b) mod 2^32` widened to `u64`
+- `low32_i64(x)` -> low 32 bits of a signed value as `u64` (negative-safe)
+- `fnv1a_32(s)`, `fnv1a_64(s)`, `djb2_32(s)`, `crc32(s)`, `adler32(s)`
+  (standard IEEE/adler parameters; vectors checked in `driver_hash.lore`)
+- `mix_u64(x)` -> splitmix64 finalizer mix for hash-table bucketing
+
+These are non-cryptographic hashes for tables, checksums and fingerprinting.
+Cryptographic digests (SHA-256, BLAKE3) are not implemented yet.
+
+## `stdlib/encoding.lore`
+
+- `hex_encode(s) -> str` (lowercase, two digits per byte)
+- `hex_value(c) -> i32` (0..15 for `0-9`/`a-f`/`A-F`, `-1` otherwise)
+- `is_hex_digit(c)`, `hex_pair_value(hi, lo)` (0..255 or `-1`),
+  `is_hex_string(s)` (even length, all hex digits)
+
+Hex decoding returns validated numeric byte values because the language has
+no primitive to construct arbitrary byte strings from integers. Base64, URL
+encoding and binary decoders are still planned.
+
 ## `stdlib/io.lore`
 
 Thin wrappers over the builtin print functions:
@@ -161,8 +243,12 @@ Thin wrappers over the builtin print functions:
 - `write_err_str`, `write_err_line`
 
 The VM and native build provide structured file/reader/writer I/O only through
-these print wrappers so far; typed formatting, buffered writers, and
-`Read`/`Write` traits are planned per `spec/stdlib.md` §18.4.
+these print wrappers so far. `extern "C"` declarations check and own clean, but
+the native link pipeline is freestanding (libc symbols fail with
+`unresolved external function in executable [E0000]`) and the VM has no extern
+C dispatch (`E0100` on call), so file/`fs`/`os`/`process` APIs cannot be built
+on libc yet. Buffered writers and `Read`/`Write` traits remain planned per
+`spec/stdlib.md` §18.4.
 
 ## `stdlib/testing.lore`
 
@@ -189,15 +275,15 @@ python3 tests/stdlib/test_stdlib.py
 The harness (`tests/stdlib/test_stdlib.py`, Python stdlib `unittest`) checks:
 
 1. Every `stdlib/*.lore` file passes `build/lang check` and `build/lang own`
-   with exit 0 (and the expected seven modules exist).
+   with exit 0 (and the expected twelve modules exist).
 2. Each driver (`tests/stdlib/driver_*.lore`) is a standalone program that
    imports its stdlib module (`import std::math;`, `math::gcd_i32(...)`) and is
    executed with `build/lang run`; stdout is compared exactly.
-3. The supported drivers (`math`, `text`, `io`, `prelude`, `testing`) are also
-   built with `build/lang build` and the resulting native binaries checked for
-   identical output. `core`/`collections` are VM-tested because they expose
-   array-returning helpers the native backend does not support yet; importing `core`
-   and using a simple helper is build-tested separately.
+3. Every driver (including `format`, `hash`, `encoding` and `containers`) is
+   also built with `build/lang build` and the resulting native binaries are
+   checked for byte-identical stdout and exit status. The `containers` driver
+   exercises `VecI32`/`MapI32`/`SetI32`; `sync`/`tasks` are not part of this
+   deterministic driver table because they depend on threads/timing.
 4. Module-linking tests cover local relative imports (`import util;`), nested
    imports, aliases/wildcards/`pub` re-exports, `self::`/`super::` prefixes,
    missing-import `E0341`, cycle `E0340`, privacy `E0371`, and alias collision
@@ -256,6 +342,22 @@ the project does not have yet:
 - **Mutation**: VM parameters are passed by value, so `mut` parameter helpers
   such as in-place swap are deferred until reference/place semantics reach the
   VM.
-- **Planned stdlib areas** still unimplemented: collections (`Vec`, `Map`,
-  `Set`), fs/os/time, JSON/TOML/CSV/regex/compress, hash, sync/tasks,
-  formatting, property testing, `verify`, and generics-based combinators.
+- **Containers**: `VecI32`/`MapI32`/`SetI32` are fixed-capacity (16)
+  monomorphic structs with functional copy-and-return updates. Growable
+  heap-backed generic `Vec[T]`/`Map[K, V]`/`Set[T]` need generic struct
+  constructors (`E0201`) and dynamic allocation/slices. `f64`/`str`/`u64`
+  container variants and iteration helpers are not implemented.
+- **Formatting**: integer/bool/hex formatting exists (`stdlib/format.lore`);
+  `f64` formatting (fixed/precision/scientific), width/alignment specifiers
+  other than left zero/space padding, and `Display` trait integration are not
+  implemented.
+- **Hashes**: non-cryptographic FNV-1a/DJB2/CRC-32/Adler-32 and wrapping
+  arithmetic exist (`stdlib/hash.lore`); SHA-256/BLAKE3 and HMAC are not
+  implemented.
+- **Planned stdlib areas** still unimplemented: growable/generic collections,
+  `fs`/`os`/`process` (no libc linkage or VM extern-C dispatch), file and
+  buffered I/O, wall-clock/calendar `time` helpers (only monotonic `now_ns`
+  via `tasks`), JSON/TOML/CSV parsers, regex, compression, cryptographic
+  hashes, base64/binary encodings, property-testing generators/shrinking
+  (function values `fn(T) -> R` are not callable yet), `verify` helpers, and
+  generics-based combinators.

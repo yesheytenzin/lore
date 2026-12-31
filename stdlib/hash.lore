@@ -1,0 +1,138 @@
+// Lang standard library: non-cryptographic hashes and wrapping arithmetic.
+//
+// Integer arithmetic in Lang is checked (`R0002` on overflow, including
+// unsigned types), so wrapping arithmetic is implemented explicitly with
+// 32-bit limb intermediates that always fit in `u64`. All hashes operate on
+// the raw UTF-8 bytes of a `str` and are deterministic across the VM and all
+// native backends.
+//
+// Cryptographic hashes (SHA-256/BLAKE3) are documented as planned in
+// docs/stdlib.md; the mixing helpers here are for hash tables, checksums and
+// fingerprinting, not for security.
+
+extern "lang" fn str_len(s: str) -> usize;
+
+/// Low 32 bits of a signed 64-bit value reinterpreted as unsigned bits.
+pub fn low32_i64(x: i64) -> u64 {
+  return (x & 4294967295i64) as u64;
+}
+
+/// `(a + b) mod 2^64` without triggering checked overflow.
+pub fn add_wrap_u64(a: u64, b: u64) -> u64 {
+  u64 a0 = a & 4294967295u64;
+  u64 a1 = a >> 32u64;
+  u64 b0 = b & 4294967295u64;
+  u64 b1 = b >> 32u64;
+  u64 lo = a0 + b0;
+  u64 carry = lo >> 32u64;
+  u64 hi = (a1 + b1 + carry) & 4294967295u64;
+  return (hi << 32u64) | (lo & 4294967295u64);
+}
+
+/// `(a - b) mod 2^64` without triggering checked overflow.
+pub fn sub_wrap_u64(a: u64, b: u64) -> u64 {
+  return add_wrap_u64(a, add_wrap_u64(b ^ 18446744073709551615u64, 1u64));
+}
+
+/// `(a * b) mod 2^64` without triggering checked overflow.
+pub fn mul_wrap_u64(a: u64, b: u64) -> u64 {
+  u64 a0 = a & 4294967295u64;
+  u64 a1 = a >> 32u64;
+  u64 b0 = b & 4294967295u64;
+  u64 b1 = b >> 32u64;
+  u64 p0 = a0 * b0;
+  u64 lo = p0 & 4294967295u64;
+  u64 hi = p0 >> 32u64;
+  hi = hi + ((a1 * b0) & 4294967295u64);
+  hi = hi + ((a0 * b1) & 4294967295u64);
+  return ((hi & 4294967295u64) << 32u64) | lo;
+}
+
+/// `(a + b) mod 2^32`, returning the wrapped value widened to `u64`.
+pub fn add_wrap_u32_wide(a: u32, b: u32) -> u64 {
+  return ((a as u64) + (b as u64)) & 4294967295u64;
+}
+
+/// FNV-1a 32-bit hash of the bytes of `s`.
+pub fn fnv1a_32(s: str) -> u32 {
+  u64 h = 2166136261u64;
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    u64 b = s[i] as u64;
+    h = ((h ^ b) * 16777619u64) & 4294967295u64;
+    i = i + 1;
+  }
+  return h as u32;
+}
+
+/// FNV-1a 64-bit hash of the bytes of `s`.
+pub fn fnv1a_64(s: str) -> u64 {
+  u64 h = 14695981039346656037u64;
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    u64 b = s[i] as u64;
+    h = h ^ b;
+    h = mul_wrap_u64(h, 1099511628211u64);
+    i = i + 1;
+  }
+  return h;
+}
+
+/// DJB2 hash of the bytes of `s`, reduced modulo 2^32.
+pub fn djb2_32(s: str) -> u32 {
+  u64 h = 5381u64;
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    u64 b = s[i] as u64;
+    h = (((h << 5u64) & 4294967295u64) + h + b) & 4294967295u64;
+    i = i + 1;
+  }
+  return h as u32;
+}
+
+/// CRC-32 (IEEE 802.3, reflected polynomial `0xEDB88320`) of the bytes of `s`.
+pub fn crc32(s: str) -> u32 {
+  u32 crc = 4294967295u32;
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    u32 b = s[i] as u32;
+    crc = crc ^ b;
+    i32 bit = 0;
+    while bit < 8 {
+      u32 low = crc & 1u32;
+      crc = crc >> 1u32;
+      if low == 1u32 {
+        crc = crc ^ 3988292384u32;
+      }
+      bit = bit + 1;
+    }
+    i = i + 1;
+  }
+  return crc ^ 4294967295u32;
+}
+
+/// Adler-32 checksum of the bytes of `s` (mod 65521 base).
+pub fn adler32(s: str) -> u32 {
+  u64 a = 1u64;
+  u64 b = 0u64;
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    a = (a + (s[i] as u64)) % 65521u64;
+    b = (b + a) % 65521u64;
+    i = i + 1;
+  }
+  return ((b << 16u64) | a) as u32;
+}
+
+/// Combine two `u64` values into a well-mixed 64-bit hash (splitmix64 finalizer).
+pub fn mix_u64(x: u64) -> u64 {
+  u64 z = x;
+  z = mul_wrap_u64(z ^ (z >> 30u64), 13787848793156543929u64);
+  z = mul_wrap_u64(z ^ (z >> 27u64), 10723151780598845931u64);
+  return z ^ (z >> 31u64);
+}

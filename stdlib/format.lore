@@ -1,0 +1,144 @@
+// Lang standard library: deterministic value-to-string formatting helpers.
+//
+// The frontend currently has no `Display`/trait-based formatting, no
+// interpolated string literals, and no integer-to-string builtin. This module
+// builds strings from `str_concat` and byte inspection only, so it works on
+// the VM and every native backend without extra runtime support.
+//
+// All conversions are total and deterministic: no overflow traps, no locale,
+// lowercase hex digits only. String building is quadratic in the digit count
+// (linear concatenation), which is irrelevant for the bounded widths here.
+
+extern "lang" fn str_len(s: str) -> usize;
+extern "lang" fn str_concat(a: str, b: str) -> str;
+
+/// Single decimal digit (`0`-`9`) for `d` in `0..=9`; other values clamp to `0`.
+pub fn decimal_digit(d: i32) -> str {
+  if d == 1 { return "1"; }
+  if d == 2 { return "2"; }
+  if d == 3 { return "3"; }
+  if d == 4 { return "4"; }
+  if d == 5 { return "5"; }
+  if d == 6 { return "6"; }
+  if d == 7 { return "7"; }
+  if d == 8 { return "8"; }
+  if d == 9 { return "9"; }
+  return "0";
+}
+
+/// Single lowercase hex digit for `n` in `0..=15`; other values clamp to `0`.
+pub fn hex_digit(n: i32) -> str {
+  if n == 10 { return "a"; }
+  if n == 11 { return "b"; }
+  if n == 12 { return "c"; }
+  if n == 13 { return "d"; }
+  if n == 14 { return "e"; }
+  if n == 15 { return "f"; }
+  return decimal_digit(n);
+}
+
+/// Decimal string for an unsigned 64-bit value (`0` for zero).
+pub fn u64_to_str(x: u64) -> str {
+  if x == 0u64 { return "0"; }
+  str out = "";
+  u64 n = x;
+  while n > 0u64 {
+    i32 d = (n % 10u64) as i32;
+    out = str_concat(decimal_digit(d), out);
+    n = n / 10u64;
+  }
+  return out;
+}
+
+/// Decimal string for an unsigned 32-bit value.
+pub fn u32_to_str(x: u32) -> str {
+  return u64_to_str(x as u64);
+}
+
+/// Decimal string for a signed 64-bit value, including `i64::MIN`.
+pub fn i64_to_str(x: i64) -> str {
+  if x == -9223372036854775807i64 - 1i64 {
+    return "-9223372036854775808";
+  }
+  if x < 0i64 {
+    u64 mag = (0i64 - x) as u64;
+    return str_concat("-", u64_to_str(mag));
+  }
+  return u64_to_str(x as u64);
+}
+
+/// Decimal string for a signed 32-bit value, including `i32::MIN`.
+pub fn i32_to_str(x: i32) -> str {
+  i64 wide = x as i64;
+  if wide < 0i64 {
+    u64 mag = (0i64 - wide) as u64;
+    return str_concat("-", u64_to_str(mag));
+  }
+  return u64_to_str(wide as u64);
+}
+
+/// `"true"` or `"false"`.
+pub fn bool_to_str(b: bool) -> str {
+  if b { return "true"; }
+  return "false";
+}
+
+/// Fixed eight-digit lowercase hex string for a `u32` (zero padded, no `0x`).
+pub fn hex_u32(x: u32) -> str {
+  str out = "";
+  u64 n = x as u64;
+  i32 i = 0;
+  while i < 8 {
+    i32 d = (n % 16u64) as i32;
+    out = str_concat(hex_digit(d), out);
+    n = n / 16u64;
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Fixed sixteen-digit lowercase hex string for a `u64` (zero padded, no `0x`).
+pub fn hex_u64(x: u64) -> str {
+  str out = "";
+  u64 n = x;
+  i32 i = 0;
+  while i < 16 {
+    i32 d = (n % 16u64) as i32;
+    out = str_concat(hex_digit(d), out);
+    n = n / 16u64;
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Two lowercase hex digits for one byte (zero padded).
+pub fn hex_byte(b: u8) -> str {
+  u32 wide = b as u32;
+  u32 hi = wide / 16u32;
+  u32 lo = wide % 16u32;
+  return str_concat(hex_digit(hi as i32), hex_digit(lo as i32));
+}
+
+/// Left-pad `s` with `"0"` until it is at least `width` bytes long.
+/// Strings already at or above `width` are returned unchanged.
+pub fn pad_zero_left(s: str, width: usize) -> str {
+  str out = s;
+  while str_len(out) < width {
+    out = str_concat("0", out);
+  }
+  return out;
+}
+
+/// Left-pad `s` with ASCII spaces until it is at least `width` bytes long.
+pub fn pad_space_left(s: str, width: usize) -> str {
+  str out = s;
+  while str_len(out) < width {
+    out = str_concat(" ", out);
+  }
+  return out;
+}
+
+/// Concatenate `a`, `b`, and `c` in order.
+pub fn concat3(a: str, b: str, c: str) -> str {
+  return str_concat(str_concat(a, b), c);
+}

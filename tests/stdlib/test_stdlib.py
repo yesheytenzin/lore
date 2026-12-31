@@ -54,6 +54,9 @@ class StdlibFilesTest(unittest.TestCase):
             [
                 "collections.lore",
                 "core.lore",
+                "encoding.lore",
+                "format.lore",
+                "hash.lore",
                 "io.lore",
                 "math.lore",
                 "prelude.lore",
@@ -99,6 +102,31 @@ class StdlibExecutionTest(unittest.TestCase):
             0,
         ),
         "testing": ("driver_testing.lore", "testing-ok\n", 0),
+        "format": (
+            "driver_format.lore",
+            "0\n-2147483648\n-9223372036854775808\n18446744073709551615\n"
+            "4294967295\n0000beef\n0000000000000000\nab\ntruefalse\n"
+            "00042\na-b\n",
+            0,
+        ),
+        "hash": (
+            "driver_hash.lore",
+            "811c9dc5\ne40c292c\nbf9cf968\n1a47e90b\n"
+            "af63dc4c8601ec8c\n85944171f73967e8\n00001505\nfde460be\n"
+            "cbf43926\n11e60398\ntrue\n",
+            0,
+        ),
+        "encoding": (
+            "driver_encoding.lore",
+            "486921\n\n15\n-1\n-1\n66\ntrue\nfalse\nfalse\n",
+            0,
+        ),
+        "containers": (
+            "driver_containers.lore",
+            "3\n60\n1\n-1\n30,10\n2\nfalse\ntrue\n3\n71\n300\n"
+            "true\nfalse\n2\n44\n3\ntrue\nfalse\n2\n",
+            0,
+        ),
     }
 
     def test_namespaced_drivers_vm(self):
@@ -117,7 +145,8 @@ class StdlibExecutionTest(unittest.TestCase):
         # Every stdlib module is native-buildable, including core/collections
         # array-returning helpers (fixed-size array returns landed).
         buildable = ["math", "text", "io", "prelude", "testing",
-                     "core", "collections"]
+                     "core", "collections", "format", "hash", "encoding",
+                     "containers"]
         with make_temp_dir() as tmp:
             for module in buildable:
                 driver_name, expected_out, expected_rc = self.DRIVERS[module]

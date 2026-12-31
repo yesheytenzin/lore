@@ -1,10 +1,12 @@
-// Lang standard library: fixed-array helpers.
+// Lang standard library: fixed-array and fixed-capacity container helpers.
 //
 // Arrays are value types with compile-time lengths. The current type checker
 // does not yet accept unsized array parameters at call sites (`i32[]` does not
 // unify with `i32[4]`) and has no length-generic functions, so this module
 // exposes helpers for the common fixed capacities 4 and 8. Unsized/slice and
 // length-generic helpers are documented as planned in docs/stdlib.md.
+
+import std::hash;
 
 // ---- i32[4] -------------------------------------------------------------
 
@@ -145,4 +147,318 @@ pub fn max_i64_4(xs: i64[4]) -> i64 {
   if xs[2] > best { best = xs[2]; }
   if xs[3] > best { best = xs[3]; }
   return best;
+}
+
+// ---- fixed-capacity VecI32 / MapI32 / SetI32 ----------------------------
+//
+// Generic structs require explicit type arguments and generic struct
+// constructors are rejected (`E0201`), and there is no heap-allocating
+// growable vector in the current runtime surface, so these containers are
+// monomorphic fixed-capacity structs (capacity 16) with functional update
+// APIs: `v = collections::vec_i32_push(v, x)`. Value-passing means the
+// returned struct must be assigned back to the caller's variable.
+
+/// Fixed-capacity (16) `i32` vector. `len` entries of `data` are live.
+pub struct VecI32 {
+  data: i32[16],
+  len: i32,
+}
+
+/// Fixed-capacity (16) `i32` -> `i32` hash map with linear probing.
+/// `states[i]`: 0 = empty, 1 = occupied, 2 = tombstone.
+pub struct MapI32 {
+  keys: i32[16],
+  vals: i32[16],
+  states: i32[16],
+  len: i32,
+}
+
+/// Fixed-capacity (16) `i32` set with linear probing.
+/// `states[i]`: 0 = empty, 1 = occupied, 2 = tombstone.
+pub struct SetI32 {
+  keys: i32[16],
+  states: i32[16],
+  len: i32,
+}
+
+fn zero_i32_16() -> i32[16] {
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+/// Capacity shared by `VecI32`, `MapI32` and `SetI32`.
+pub fn container_capacity() -> i32 {
+  return 16;
+}
+
+// -- VecI32 ---------------------------------------------------------------
+
+/// Empty vector.
+pub fn vec_i32_new() -> VecI32 {
+  return VecI32(zero_i32_16(), 0);
+}
+
+/// Number of live elements.
+pub fn vec_i32_len(v: VecI32) -> i32 {
+  return v.len;
+}
+
+/// True when the vector has no live elements.
+pub fn vec_i32_is_empty(v: VecI32) -> bool {
+  return v.len == 0;
+}
+
+/// True when the vector is at capacity.
+pub fn vec_i32_is_full(v: VecI32) -> bool {
+  return v.len == 16;
+}
+
+/// Element at `idx`; out-of-range indices trap `R0001`.
+pub fn vec_i32_get(v: VecI32, idx: i32) -> i32 {
+  return v.data[idx];
+}
+
+/// Return a copy with `idx` set to `value` (traps `R0001` when out of range
+/// or `idx` >= `len`).
+pub fn vec_i32_set(v: VecI32, idx: i32, value: i32) -> VecI32 {
+  if idx < 0 || idx >= v.len {
+    i32[16] keep = v.data;
+    return VecI32(keep, v.len);
+  }
+  VecI32 out = v;
+  out.data[idx] = value;
+  return out;
+}
+
+/// Append `value`; when the vector is full the input is returned unchanged.
+pub fn vec_i32_push(v: VecI32, value: i32) -> VecI32 {
+  if v.len >= 16 {
+    i32[16] keep = v.data;
+    return VecI32(keep, v.len);
+  }
+  VecI32 out = v;
+  out.data[out.len] = value;
+  out.len = out.len + 1;
+  return out;
+}
+
+/// Remove the last element (no-op on an empty vector).
+pub fn vec_i32_pop(v: VecI32) -> VecI32 {
+  if v.len <= 0 {
+    i32[16] keep = v.data;
+    return VecI32(keep, 0);
+  }
+  VecI32 out = v;
+  out.len = out.len - 1;
+  return out;
+}
+
+/// Remove all elements (capacity is retained).
+pub fn vec_i32_clear(v: VecI32) -> VecI32 {
+  i32[16] keep = v.data;
+  return VecI32(keep, 0);
+}
+
+/// Index of the first occurrence of `value`, or `-1`.
+pub fn vec_i32_index_of(v: VecI32, value: i32) -> i32 {
+  i32 i = 0;
+  while i < v.len {
+    if v.data[i] == value { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// True when `value` occurs in the vector.
+pub fn vec_i32_contains(v: VecI32, value: i32) -> bool {
+  return vec_i32_index_of(v, value) >= 0;
+}
+
+/// Sum of all live elements (checked `i32` addition).
+pub fn vec_i32_sum(v: VecI32) -> i32 {
+  i32 total = 0;
+  i32 i = 0;
+  while i < v.len {
+    total = total + v.data[i];
+    i = i + 1;
+  }
+  return total;
+}
+
+/// Return a copy with the live elements in reverse order.
+pub fn vec_i32_reverse(v: VecI32) -> VecI32 {
+  VecI32 out = VecI32(zero_i32_16(), v.len);
+  i32 i = 0;
+  while i < v.len {
+    out.data[i] = v.data[v.len - 1 - i];
+    i = i + 1;
+  }
+  return out;
+}
+
+// -- MapI32 ---------------------------------------------------------------
+
+fn map_slot(k: i32) -> i32 {
+  u64 lo = hash::low32_i64(k as i64);
+  u64 h = lo * 2654435761u64;
+  return (h % 16u64) as i32;
+}
+
+fn map_find(m: MapI32, k: i32) -> i32 {
+  i32 start = map_slot(k);
+  i32 step = 0;
+  while step < 16 {
+    i32 idx = (start + step) % 16;
+    i32 st = m.states[idx];
+    if st == 0 { return -1; }
+    if st == 1 && m.keys[idx] == k { return idx; }
+    step = step + 1;
+  }
+  return -1;
+}
+
+/// Empty map.
+pub fn map_i32_new() -> MapI32 {
+  return MapI32(zero_i32_16(), zero_i32_16(), zero_i32_16(), 0);
+}
+
+/// Number of live key/value pairs.
+pub fn map_i32_len(m: MapI32) -> i32 {
+  return m.len;
+}
+
+/// True when `key` is present.
+pub fn map_i32_contains(m: MapI32, key: i32) -> bool {
+  return map_find(m, key) >= 0;
+}
+
+/// Value for `key`, or `0` when absent (test with `map_i32_contains` first).
+pub fn map_i32_get(m: MapI32, key: i32) -> i32 {
+  i32 idx = map_find(m, key);
+  if idx < 0 { return 0; }
+  return m.vals[idx];
+}
+
+/// Insert or overwrite `key`; a full map returns the input unchanged.
+pub fn map_i32_put(m: MapI32, key: i32, value: i32) -> MapI32 {
+  i32 found = map_find(m, key);
+  if found >= 0 {
+    MapI32 out = m;
+    out.vals[found] = value;
+    return out;
+  }
+  i32 start = map_slot(key);
+  i32 step = 0;
+  i32 target = -1;
+  while step < 16 {
+    i32 idx = (start + step) % 16;
+    if m.states[idx] != 1 {
+      target = idx;
+      if m.states[idx] == 0 || target >= 0 {
+        // first reusable slot (empty or tombstone)
+        break;
+      }
+    }
+    step = step + 1;
+  }
+  if target < 0 {
+    i32[16] k = m.keys;
+    i32[16] v = m.vals;
+    i32[16] st = m.states;
+    return MapI32(k, v, st, m.len);
+  }
+  MapI32 out = m;
+  out.keys[target] = key;
+  out.vals[target] = value;
+  out.states[target] = 1;
+  out.len = out.len + 1;
+  return out;
+}
+
+/// Remove `key` if present (marks a tombstone).
+pub fn map_i32_remove(m: MapI32, key: i32) -> MapI32 {
+  i32 idx = map_find(m, key);
+  if idx < 0 {
+    i32[16] k = m.keys;
+    i32[16] v = m.vals;
+    i32[16] st = m.states;
+    return MapI32(k, v, st, m.len);
+  }
+  MapI32 out = m;
+  out.states[idx] = 2;
+  out.len = out.len - 1;
+  return out;
+}
+
+// -- SetI32 ---------------------------------------------------------------
+
+fn set_find(s: SetI32, k: i32) -> i32 {
+  i32 start = map_slot(k);
+  i32 step = 0;
+  while step < 16 {
+    i32 idx = (start + step) % 16;
+    i32 st = s.states[idx];
+    if st == 0 { return -1; }
+    if st == 1 && s.keys[idx] == k { return idx; }
+    step = step + 1;
+  }
+  return -1;
+}
+
+/// Empty set.
+pub fn set_i32_new() -> SetI32 {
+  return SetI32(zero_i32_16(), zero_i32_16(), 0);
+}
+
+/// Number of members.
+pub fn set_i32_len(s: SetI32) -> i32 {
+  return s.len;
+}
+
+/// True when `key` is a member.
+pub fn set_i32_contains(s: SetI32, key: i32) -> bool {
+  return set_find(s, key) >= 0;
+}
+
+/// Add `key`; a full set returns the input unchanged.
+pub fn set_i32_insert(s: SetI32, key: i32) -> SetI32 {
+  if set_find(s, key) >= 0 {
+    i32[16] k = s.keys;
+    i32[16] st = s.states;
+    return SetI32(k, st, s.len);
+  }
+  i32 start = map_slot(key);
+  i32 step = 0;
+  i32 target = -1;
+  while step < 16 {
+    i32 idx = (start + step) % 16;
+    if s.states[idx] != 1 {
+      target = idx;
+      break;
+    }
+    step = step + 1;
+  }
+  if target < 0 {
+    i32[16] k = s.keys;
+    i32[16] st = s.states;
+    return SetI32(k, st, s.len);
+  }
+  SetI32 out = s;
+  out.keys[target] = key;
+  out.states[target] = 1;
+  out.len = out.len + 1;
+  return out;
+}
+
+/// Remove `key` if present (marks a tombstone).
+pub fn set_i32_remove(s: SetI32, key: i32) -> SetI32 {
+  i32 idx = set_find(s, key);
+  if idx < 0 {
+    i32[16] k = s.keys;
+    i32[16] st = s.states;
+    return SetI32(k, st, s.len);
+  }
+  SetI32 out = s;
+  out.states[idx] = 2;
+  out.len = out.len - 1;
+  return out;
 }
