@@ -53,6 +53,17 @@ scaffold version and date.
   coverage (`tests/backend/fast_arm64_ext.lore` plus shared VM/conformance
   fixtures); shared runtime mode, `--emit=pie` and DWARF/`.eh_frame` remain
   fail-closed/unsupported and are documented in `docs/fast-arm64.md`.
+- Direct AArch64 `--emit=elf`/`--emit=obj` now auto-select the shared
+  runtime for concurrency/Box modules, matching `lang build`:
+  `lang build --backend=arm64 --emit=elf` on a concurrency module links
+  `librt_arm64.S` plus the adapter object instead of failing in the
+  freestanding executable emitter (stdout emission goes through a temp file
+  and is byte-identical to `-o`), and `--emit=obj` emits the shared-runtime
+  ABI object so only `lang_rt_*`/`__lang_*` entry points stay undefined.
+  Standalone hello/min-size inline emission is unchanged.
+  `tests/backend/test_arm64_direct.py` covers determinism, symbol shape and
+  qemu execution parity with the direct x86-64 backend.
+
 - Raw backtrace unwinding and symbolization: `lang_rt_backtrace_print` now
   unwinds raw machine frames through a freestanding DWARF CFI interpreter in
   `src/runtime/backtrace_impl.c` (emitted into `librt_x64.S` and

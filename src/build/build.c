@@ -2330,10 +2330,56 @@ static int emit_arm64_binary_to(const char *path, int opt_level, int json,
   lang_ir_issues_init(&issues);
   uint8_t *buf = NULL;
   size_t len = 0;
-  int erc = want_obj
-                ? direct_arm64_emit_object(irm, &buf, &len, &issues)
-                : direct_arm64_emit_executable(irm, &buf, &len, &issues);
   int wrc = 0;
+  /* Concurrency/Box modules need the shared runtime: `--emit=elf` routes
+   * through the same automatic shared-runtime link as `lang build`, and
+   * `--emit=obj` emits the shared-runtime ABI object so the only unresolved
+   * references are the `lang_rt_*`/`__lang_*` runtime entry points. */
+  int shared = ir_requires_shared_runtime(irm);
+  if (!want_obj && shared) {
+    char *tmp_path = NULL;
+    const char *target = out_path;
+    if (target == NULL) {
+      if (make_temp_path(temp_dir(), "lang-arm64-elf-", &tmp_path) != 0) {
+        fprintf(stderr,
+                "lang: error: cannot create temp output for shared runtime: "
+                "%s\n",
+                strerror(errno));
+        lang_ir_issues_free(&issues);
+        lang_ir_module_free(irm);
+        return 2;
+      }
+      target = tmp_path;
+    }
+    int erc = rt_emit_and_link_shared(irm, target, 1, 0, min_size, &issues);
+    if (erc != 0) {
+      int drc = print_issues(&issues, path, json);
+      wrc = drc != 0 ? drc : erc;
+    } else if (out_path == NULL) {
+      char *file_buf = NULL;
+      if (read_whole_file(target, &file_buf, &len) != 0) {
+        fprintf(stderr, "lang: error: failed to read temp executable: %s\n",
+                strerror(errno));
+        wrc = 2;
+      } else {
+        wrc = write_stdout_bytes((const uint8_t *)file_buf, len,
+                                 "executable");
+      }
+      free(file_buf);
+    }
+    if (tmp_path != NULL) {
+      (void)unlink(tmp_path);
+      free(tmp_path);
+    }
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+    return wrc;
+  }
+  int erc = want_obj
+                ? (shared ? direct_arm64_emit_object_runtime(
+                                irm, 0, 1, &buf, &len, &issues)
+                          : direct_arm64_emit_object(irm, &buf, &len, &issues))
+                : direct_arm64_emit_executable(irm, &buf, &len, &issues);
   if (erc != 0) {
     int drc = print_issues(&issues, path, json);
     wrc = drc != 0 ? drc : 1;

@@ -473,6 +473,21 @@ The Python test:
   is deterministic byte-for-byte. The default remains the self-contained
   inline runtime and `tests/runtime/test_shared_runtime.py` skips AArch64
   execution cleanly when no AArch64 assembler/QEMU is available.
+- Automatic shared-runtime selection for `--backend=arm64`: modules that
+  reference `__lang_*`/`lang_rt_*` externals (channels, `Box`, tasks/threads,
+  atomics) cannot run on the single-threaded inline runtime, so every
+  executable-producing entry point selects the shared runtime on its own —
+  `lang build --backend=arm64`, `--emit=elf` (including stdout emission,
+  which writes through a temp file and is byte-identical to `-o`) and
+  `--emit=obj`, which emits the shared-runtime ABI object so the only
+  unresolved symbols are the `lang_rt_*`/`__lang_*` runtime entry points.
+  `tests/backend/test_arm64_direct.py` covers determinism, the object symbol
+  shape and qemu execution parity with the direct x86-64 backend for
+  `tests/conformance/concurrency_core.lore`. Programs without such externals
+  (hello, min-size, stdlib drivers) keep the standalone inline runtime, so
+  the 4 KiB hello executable budget is unchanged. The inline runtime itself
+  still has no atomics/threads/channels; concurrency always routes through
+  the shared runtime.
 - Fixed-size array returns, array locals/params/copies/index/assignment with
   nested array/field lvalues, generics and defer are shared frontend/IR
   features and work identically on ARM64 (QEMU parity is covered by

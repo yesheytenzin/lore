@@ -793,6 +793,60 @@ def check_cli_paths(tmp: Path):
                  f"x64=({xr.returncode}, {xr.stdout!r}, {xr.stderr!r})")
         if rr.stdout != "14\nfalse\n-9\n":
             fail(f"CLI arm64 f64 unexpected stdout {rr.stdout!r}")
+    # CLI arm64 concurrency: `--emit=elf`/`--emit=obj` automatically select
+    # the shared runtime like `lang build` does, so concurrency/Box modules
+    # never fall into the single-threaded inline runtime.
+    conc = ROOT / "tests" / "conformance" / "concurrency_core.lore"
+    have_rt_asm = bool(
+        os.environ.get("LANG_RUNTIME_AS") or os.environ.get("CLANG") or
+        shutil.which("aarch64-linux-gnu-as") or shutil.which("clang"))
+    if conc.is_file() and have_rt_asm:
+        celf = tmp / "cli-conc.elf"
+        res = run([lang, "build", "--backend=arm64", "--emit=elf",
+                   str(conc), "-o", str(celf)])
+        if res.returncode != 0:
+            fail(f"CLI arm64 --emit=elf concurrency failed (auto shared "
+                 f"runtime): {res.stderr}")
+        celf2 = tmp / "cli-conc2.elf"
+        res = run([lang, "build", "--backend=arm64", "--emit=elf",
+                   str(conc), "-o", str(celf2)])
+        if res.returncode != 0 or celf2.read_bytes() != celf.read_bytes():
+            fail("CLI arm64 --emit=elf concurrency output not deterministic")
+        sout = subprocess.run(
+            [str(lang), "build", "--backend=arm64", "--emit=elf",
+             str(conc)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if sout.returncode != 0 or sout.stdout != celf.read_bytes():
+            fail("CLI arm64 --emit=elf concurrency stdout emit mismatch: "
+                 f"rc={sout.returncode} err={sout.stderr!r}")
+        cobj = tmp / "cli-conc.o"
+        res = run([lang, "build", "--backend=arm64", "--emit=obj",
+                   str(conc), "-o", str(cobj)])
+        if res.returncode != 0:
+            fail(f"CLI arm64 --emit=obj concurrency failed: {res.stderr}")
+        if shutil.which("readelf"):
+            syms = run(["readelf", "-sW", str(cobj)]).stdout
+            if "UND lang_rt_task_spawn" not in syms:
+                fail("CLI arm64 --emit=obj concurrency did not select the "
+                     "shared runtime ABI (lang_rt_task_spawn missing)")
+            if "__lang_rt_print_u64" in syms:
+                fail("CLI arm64 --emit=obj concurrency still emitted inline "
+                     "runtime helpers")
+        if qemu:
+            os.chmod(celf, 0o755)
+            rr = run([qemu, str(celf)], timeout=30)
+            xexe = tmp / "cli-conc.x64"
+            xr = run([lang, "build", str(conc), "-o", str(xexe)])
+            if xr.returncode != 0:
+                fail(f"CLI x86-64 concurrency build failed: {xr.stderr}")
+            xrun = run([xexe], timeout=30)
+            if (rr.returncode, rr.stdout, rr.stderr) != (xrun.returncode,
+                                                         xrun.stdout,
+                                                         xrun.stderr):
+                fail("CLI arm64/x86 concurrency parity mismatch: "
+                     f"arm64=({rr.returncode}, {rr.stdout!r}, "
+                     f"{rr.stderr!r}) x64=({xrun.returncode}, "
+                     f"{xrun.stdout!r}, {xrun.stderr!r})")
+        print("ARM64 CLI concurrency auto shared-runtime selection: OK")
     # CLI compile diagnostics still fail closed with no output artifact.
     bad = tmp / "cli-bad.lore"
     bad.write_text("fn main() -> i32 { return missing_name; }\n",
