@@ -56,6 +56,25 @@
   `DT_VERSYM`/`DT_VERDEF`/`DT_VERDEFNUM` and per-dependency weak
   `DT_VERNEED`/`DT_VERNEEDNUM`) while keeping generated libraries loadable
   by the dynamic loader; docs refreshed for remaining limitations.
+- `llvm` debug metadata: real DWARF variable/type DIEs in emitted IR
+  (`DIBasicType`, `DIDerivedType` pointer/member, `DICompositeType` struct/
+  array/enum, `DIEnumerator`/`DISubrange`), `DILocalVariable` +
+  `llvm.dbg.declare` for named parameters/locals, and full
+  `DIFile(filename, directory)` source path handling that stays deterministic
+  for identical inputs; verified with `llvm-dwarfdump --debug-info`.
+- `llvm` multi-module links: `lang_llvm_pipeline_link`/`lang build
+  --backend=llvm` now accept multiple Lang source inputs directly (library
+  modules without `main` lower via `lang_ir_lower_library_module` and emit
+  with `LANG_LLVM_EMIT_LIBRARY`; `__lang_bt_meta` is `weak global`; duplicate
+  `main` is rejected before clang), and AArch64 `--emit=obj|asm` works with no
+  AArch64 linker.
+- `llvm` structured fallback: report gains `pgo_detail` and
+  `autofdo_detail` tokens (`disabled`, `not_run`, `instrumented`, `trained`,
+  `trained_no_profdata`, `profile_written`, `profile_used`,
+  `profile_unavailable`, `profile_rejected`, `failed`); missing/unreadable/
+  empty PGO-use, AutoFDO and BOLT profiles are treated uniformly and
+  `.o`/`.dylib` suffix classification was fixed.
+
 - `ir/layout`: enable `LANG_IR_ENUM_PACK_FIELDS` bit-field encoding for
   multi-payload `bool`/`i32`/`u32` enums when payload bits plus tag bits fit in
   64 bits; expose payload width/shift/tag-shift metadata and lower FIELDS in

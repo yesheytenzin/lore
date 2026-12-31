@@ -286,6 +286,12 @@ int lang_ir_inject_builtins(LangModule *mod);
 int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
                          LangIrModule **out, LangIrIssueList *issues);
 
+/* Lower a checked library module (no `main` required, no "main must ..."
+ * validation); used by multi-module Lang source link inputs. */
+int lang_ir_lower_library_module(const LangModule *mod, const char *src,
+                                 size_t src_len, LangIrModule **out,
+                                 LangIrIssueList *issues);
+
 /* Lower a single `test "..." { ... }` declaration as a native executable
  * program: the selected test body becomes a hidden wrapper function and a
  * synthetic `main() -> i32` calls it with default arguments, returning 0 for

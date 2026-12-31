@@ -617,6 +617,38 @@ def test_llvm_target_build() -> None:
                                 errors="replace").startswith("ir v1"),
               "Lang IR emission regressed")
 
+        # Multiple Lang source inputs link through the LLVM pipeline: one
+        # module has main, the other is a library module. Output is runnable
+        # and deterministic across runs.
+        lib_src = write(tmp / "hello_lib.lore",
+                        "fn helper(x: i32) -> i32 {\n"
+                        "  if x > 0 { return x; }\n"
+                        "  return 0;\n"
+                        "}\n")
+        multi1 = tmp / "multi_hello"
+        multi2 = tmp / "multi_hello2"
+        for out in (multi1, multi2):
+            res = run([LANG, "build", "--backend=llvm", "-O2", src,
+                       lib_src, "-o", out], tmp)
+            check(res.returncode == 0,
+                  f"multi-source LLVM build failed: {res.stderr}")
+        exe = run([multi1], tmp)
+        check(exe.returncode == 0 and exe.stdout == "ok\n",
+              f"multi-source executable failed: rc={exe.returncode} "
+              f"out={exe.stdout!r} err={exe.stderr!r}")
+        check(multi1.read_bytes() == multi2.read_bytes(),
+              "multi-source LLVM executable is not deterministic")
+
+        # AArch64 object output needs no AArch64 linker and targets AArch64.
+        arm_obj = tmp / "hello_arm64.o"
+        res = run([LANG, "build", "--backend=llvm", "--target=aarch64",
+                   "--emit=obj", src, "-o", arm_obj], tmp)
+        check(res.returncode == 0,
+              f"aarch64 --emit=obj failed: {res.stderr}")
+        hdr = run(["readelf", "-h", arm_obj], tmp)
+        check("AArch64" in hdr.stdout,
+              f"aarch64 object not AArch64: {hdr.stdout}")
+
         lld = find_aarch64_lld()
         if lld is None:
             print("skip: real AArch64 CLI target build (no AArch64 linker/lld; "

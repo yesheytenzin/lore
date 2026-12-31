@@ -29,10 +29,14 @@ checklist:
   LANG_LLVM_OUTPUT_IR` (`lang build --backend=llvm --emit=ir`) installs the
   emitted LLVM IR module directly, without invoking any external tool;
 - **DWARF debug metadata**: every emitted module carries a deterministic
-  `DICompileUnit`, `DIFile` (leaf source file name only), one `DISubprogram`
-  per function, and per-instruction `DILocation`s, so objects/assembly and
-  executables expose a real `.debug_line` table for AutoFDO sample profiles
-  and post-link symbolization;
+  `DICompileUnit`, a `DIFile` with the full source directory + leaf file name,
+  one `DISubprogram` per function, type DIEs
+  (`DIBasicType`/`DIDerivedType`/`DICompositeType`/`DIEnumerator`/`DISubrange`)
+  for primitive, string/pointer, struct, array and enum types, one
+  `DILocalVariable` plus `llvm.dbg.declare` intrinsic per named parameter and
+  local, and per-instruction `DILocation`s, so objects/assembly and
+  executables expose real `.debug_line` *and* `.debug_info` tables for
+  debuggers, AutoFDO sample profiles and post-link symbolization;
 - deterministic flags and environment (`-frandom-seed`, `LC_ALL=C`, no
   timestamps), atomic output installation, and graceful fallback/skip when
   optional tools or profiles are unavailable.
@@ -138,7 +142,7 @@ The main entry points:
 | `const char *lang_llvm_pipeline_output_name(LangLlvmOutputKind output)` | Stable output names: `executable`, `object`, `assembly`, `ir`, `unknown`. |
 | `int lang_llvm_pipeline_build_module(const LangIrModule *mod, const char *out_path, const LangLlvmPipelineOptions *options, LangLlvmPipelineReport *report)` | Emit IR with `lang_emit_llvm` and build an executable. The module is not modified. |
 | `int lang_llvm_pipeline_build_path(const char *input_path, const char *out_path, const LangLlvmPipelineOptions *options, LangLlvmPipelineReport *report)` | Build from a Lang source file or textual LLVM IR (`input_kind`). |
-| `int lang_llvm_pipeline_link(const char *const *input_paths, size_t input_count, const char *out_path, const LangLlvmPipelineOptions *options, LangLlvmPipelineReport *report)` | Multi-module/static-library link: link object/archive/shared-library/LLVM-IR inputs in caller order with the shared runtime, optional LTO and explicit AArch64 lld. `lang_llvm_pipeline_build_multi` is an alias. |
+| `int lang_llvm_pipeline_link(const char *const *input_paths, size_t input_count, const char *out_path, const LangLlvmPipelineOptions *options, LangLlvmPipelineReport *report)` | Multi-module/static-library link: link Lang source, object, archive, shared-library and LLVM-IR inputs in caller order with the shared runtime, optional LTO and explicit AArch64 lld. `lang_llvm_pipeline_build_multi` is an alias. |
 | `void lang_llvm_pipeline_report_print(FILE *out, const LangLlvmPipelineReport *report, int json)` | Print a one-line human summary or a deterministic `schema_version` 1 JSON object. |
 
 ### Input selection
@@ -215,9 +219,17 @@ BOLT discovery additionally tries:
 - tool discovery `clang_available`, `llvm_profdata_available`,
   `llvm_bolt_available`;
 - BOLT details: `bolt_tool` (discovered/configured executable path, or empty),
-  `bolt_profile_used` (`1` when a readable BOLT data profile was passed via
-  `-data=`), and `bolt_detail` with one of the stable tokens `disabled`,
-  `not_run`, `not_found`, `used`, `used_without_profile`, or `failed`;
+  `bolt_profile_used` (`1` when a readable, non-empty BOLT data profile was
+  passed via `-data=`), and `bolt_detail` with one of the stable tokens
+  `disabled`, `not_run`, `not_found`, `used`, `used_without_profile`, or
+  `failed`;
+- structured PGO/AutoFDO details: `pgo_detail` (`disabled`, `not_run`,
+  `instrumented`, `trained`, `trained_no_profdata`, `profile_written`,
+  `profile_used`, `profile_unavailable`, `profile_rejected`, `failed`) and
+  `autofdo_detail` (`disabled`, `not_run`, `profile_used`,
+  `profile_unavailable`, `profile_rejected`, `failed`), so callers can
+  distinguish "disabled" from "skipped because the profile file was missing,
+  unreadable or empty" and "fell back because clang rejected the profile";
 - `clang_invocations` (runtime assembly, AArch64 startup assembly, and IR
   compile/link, including fallback retries; a normal x86-64 build is `2` and
   a normal AArch64 build is `3`);
@@ -226,7 +238,7 @@ BOLT discovery additionally tries:
 `lang_llvm_pipeline_report_print(..., json=1)` emits stable JSON, for example:
 
 ```json
-{"schema_version":1,"target":"x86_64","output":"executable","input":"source","lto":"used","pgo":"used","autofdo":"skipped","bolt":"skipped","pgo_instrumented":true,"pgo_trained":true,"pgo_profile_written":true,"pgo_runs":3,"pgo_trained_raws":3,"clang_available":true,"llvm_profdata_available":true,"llvm_bolt_available":false,"bolt_tool":"","bolt_profile_used":false,"bolt_detail":"disabled","clang_invocations":2,"retained_work_dir":""}
+{"schema_version":1,"target":"x86_64","output":"executable","input":"source","lto":"used","pgo":"used","autofdo":"skipped","bolt":"skipped","pgo_instrumented":true,"pgo_trained":true,"pgo_profile_written":true,"pgo_runs":3,"pgo_trained_raws":3,"clang_available":true,"llvm_profdata_available":true,"llvm_bolt_available":false,"bolt_tool":"","bolt_profile_used":false,"bolt_detail":"disabled","pgo_detail":"profile_written","autofdo_detail":"disabled","clang_invocations":2,"retained_work_dir":""}
 ```
 
 The human one-line summary starts with
@@ -263,7 +275,8 @@ unchanged by IR output support.
 LangIrModule OR source.lore OR input.ll
   -> compile source (frontend/loader/sema/lower/verify/optimize) if needed
   -> emit/copy deterministic textual LLVM IR (input.ll in temp work dir)
-     (+ DWARF DICompileUnit/DIFile/DISubprogram/DILocation metadata)
+     (+ DWARF DICompileUnit/DIFile with source dir/leaf, DISubprogram,
+        type DIEs, DILocalVariable + llvm.dbg.declare, DILocation metadata)
   -> [output_kind == IR] chmod 0644; atomic rename input.ll into out_path; done
   -> locate target shared runtime
            x86_64:  src/runtime/librt_x64.S
@@ -432,6 +445,14 @@ The pipeline never embeds timestamps, host names, PIDs, or build directories:
 
 - emitted IR uses `source_filename = "lang"` and defines no `lang_rt_*`
   runtime symbols of its own;
+- `DIFile` splits the source path into `filename` (leaf) and `directory`
+  (full normalised parent path). Relative source paths keep their full
+  relative directory (`src/app/main.lore` -> directory `src/app`); absolute
+  paths are relativised against the current working directory when the
+  source lives under it, and absolute out-of-tree paths collapse to an empty
+  directory (leaf only), so emitted IR and binaries never depend on the host
+  checkout/temporary directory and stay byte-identical across build
+  directories;
 - IR and the assembled runtime are staged under fixed `input.ll`, `librt.o`,
   and (for AArch64) `start.S`/`start.o` names inside a temporary directory
   that is removed after the build (unless `keep_temps` is set);
@@ -529,6 +550,17 @@ flags, then runs:
   a deterministic object before linking, AArch64 target/lld handling, missing
   input error, and non-executable output rejection (fake clang);
 - `--emit=obj` missing-profile and LTO fallback statuses;
+- DWARF `.debug_info` verification with `llvm-dwarfdump` when available:
+  subprogram/formal-parameter/variable/base-type DIEs, named parameter `n`,
+  and aggregate/string type DIEs (structure, member, array, enumeration,
+  pointer) plus full `DIFile(filename, directory)` for absolute and relative
+  source paths;
+- multi-source Lang input links (one `main` module plus a library module
+  without `main`, byte-identical output, duplicate-`main` rejection) and
+  structured `pgo_detail`/`autofdo_detail` tokens for missing/empty/rejected
+  profiles, PGO generate without training, and empty BOLT profiles;
+- AArch64 `--emit=obj`/`--emit=asm` without any AArch64 linker (AArch64
+  machine in `readelf -h`);
 - AArch64 emitted IR target triple and no-lld warning guidance;
 - temp-directory cleanup and `keep_temps` reporting;
 - compile/usage error handling.
@@ -536,13 +568,26 @@ flags, then runs:
 ## Static-library / multi-object flow
 
 `lang_llvm_pipeline_link` wraps multi-module LTO and static-library linking.
-It accepts a caller-ordered list of `.o`, `.a`, `.so` and textual LLVM IR
-(`.ll`/`.llvm`) inputs, compiles IR inputs to deterministic fixed-name objects
-in the build work directory, appends the target shared runtime (and AArch64
-`start.o`), and links them with clang. `options->lto` passes `-flto` to both IR
-compilation and the final link, with the same no-LTO fallback as single-input
-builds; `options->lld_path`/`LANG_LLVM_LLD` applies to AArch64. PGO use,
-AutoFDO, PGO training and BOLT stages are shared with the executable pipeline.
+It accepts a caller-ordered list of Lang source files, `.o`, `.a`, `.so` and
+textual LLVM IR (`.ll`/`.llvm`) inputs, compiles IR and Lang source inputs to
+deterministic fixed-name objects (`input_<i>.ll`/`input_<i>.o`) in the build
+work directory, appends the target shared runtime (and AArch64 `start.o`), and
+links them with clang.
+
+A Lang source input without a `main` function is lowered as a library module
+(`lang_ir_lower_library_module`; `LANG_LLVM_EMIT_LIBRARY` omits the C ABI
+`@main` wrapper and the missing-main diagnostic). Exactly one source input may
+define `main`; two or more fail before clang runs with
+`multiple Lang source inputs define main`. Every emitted module marks
+`@__lang_bt_meta` as `weak global`, so multiple Lang objects coexist in one
+link (the runtime's weak reference resolves to one table). Cross-module calls
+use C ABI `extern "C"` declarations; Lang-private function symbols remain
+per-module `lang_fn_<index>_<name>` (colliding names at the same index across
+two modules are an ordinary duplicate-symbol link error, as with any objects).
+`options->lto` passes `-flto` to both IR/source-object compilation and the
+final link, with the same no-LTO fallback as single-input builds;
+`options->lld_path`/`LANG_LLVM_LLD` applies to AArch64. PGO use, AutoFDO, PGO
+training and BOLT stages are shared with the executable pipeline.
 
 The CLI exposes the same entry point:
 
@@ -553,6 +598,10 @@ lang build --backend=llvm --emit=obj -O2 -o mod_b.o mod_b.lore
 
 # Create a static archive (deterministic ZERO_AR_DATE/ar order).
 ar rcs libmods.a mod_a.o mod_b.o
+
+# Or link multiple Lang source inputs directly (one defines main; the others
+# are compiled as library modules without main in a single invocation).
+lang build --backend=llvm -O2 -o app main.lore lib_a.lore lib_b.lore
 
 # Link objects/archives with LTO and the shared runtime via the LLVM pipeline.
 lang build --backend=llvm -O2 --lto -o app main.o libmods.a
@@ -609,19 +658,28 @@ from the emitted IR, so the final link preserves source line information.
   `declare`d, so manual linking still needs `src/runtime/librt_x64.S`); it
   never invokes clang, so `--lto`/`--pgo`/`--autofdo`/`--bolt` are rejected
   for `--emit=ir`. Multi-module/static-library link steps use
-  `lang_llvm_pipeline_link` (or `lang build --backend=llvm <inputs...>`);
-  Lang source files are still compiled one module per invocation to objects
-  before that link step, and archive creation remains external (`ar`).
+  `lang_llvm_pipeline_link` (or `lang build --backend=llvm <inputs...>`),
+  which also accepts multiple Lang source files directly (compiled per module
+  to objects in one invocation; one module may define `main`, the rest are
+  library modules). Archive creation remains external (`ar`).
+  `--target=aarch64 --emit=obj|asm` works without an AArch64 linker (no link
+  step) and produces AArch64 objects/assembly with DWARF metadata; there is no
+  shared-library output kind in this pipeline (`LANG_LLVM_OUTPUT_*` covers
+  executable/object/assembly/IR, and linking `.so` inputs into an executable
+  is supported).
 - PGO generation aggregates `pgo_runs` training runs of the same
   instrumented binary in one build (up to 1000); it does not aggregate
   profiles from multiple binaries or across separate builds.
 - AutoFDO profile generation/collection is external (`perf` / `llvm-profgen`
   or equivalent). This module only passes `-fprofile-sample-use` and verifies
-  the profile file is readable. Emitted modules now carry DWARF
-  `DILocation` line metadata (fine-grained per statement, column-level
-  accuracy is approximate for expressions) so symbolizers/profilers resolve
-  addresses to Lang source lines; there are still no DWARF variable/type
-  descriptions, and the source file name is the leaf file name only.
+  the profile file is readable and non-empty (missing/unreadable/empty sample
+  profiles are skipped with `autofdo = skipped`,
+  `autofdo_detail = profile_unavailable`). Emitted modules carry DWARF
+  `DILocation` line metadata, type DIEs and `DILocalVariable`/
+  `llvm.dbg.declare` entries for named parameters and locals (column-level
+  accuracy is approximate for expressions; struct member byte offsets are
+  emitted only when the compact layout pass supplies them; enum payload
+  storage is described through the enum/base type, not per-variant unions).
 - BOLT requires a standalone `llvm-bolt` binary (discovered from an explicit
   path/env, PATH including versioned names, or standard LLVM install
   directories). BOLT profile collection (`-instrument`/`perf2bolt`) is not

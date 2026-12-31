@@ -1658,6 +1658,8 @@ def test_ir_output(harness_exe: Path, tmp: Path, clang: str | None) -> None:
         "bolt": "skipped",
         "clang_invocations": 0,
         "clang_available": False,
+        "pgo_detail": "disabled",
+        "autofdo_detail": "disabled",
         "retained_work_dir": "",
     }, "--output=ir report")
     text = out1.read_text()
@@ -1666,7 +1668,13 @@ def test_ir_output(harness_exe: Path, tmp: Path, clang: str | None) -> None:
     expect("source_filename = \"lang\"" in text,
            "IR output missing source_filename")
     for needle in ("!llvm.dbg.cu = !{!0}", "!DIFile(filename:",
-                   "!DISubprogram(name:", "!DILocation(line:", "!dbg !"):
+                   "directory: \"", "!DISubprogram(name:",
+                   "!DIBasicType(name: \"i32\"",
+                   "!DILocalVariable(name: \"n\", arg: 1",
+                   "declare void @llvm.dbg.declare(metadata, metadata, "
+                   "metadata)",
+                   "call void @llvm.dbg.declare(metadata ptr %l0",
+                   "!DILocation(line:", "!dbg !"):
         expect(needle in text, f"IR output missing debug metadata {needle!r}")
     expect("@lang_rt_print_i32" in text,
            "IR output missing shared runtime declaration")
@@ -1753,6 +1761,15 @@ def test_ir_output(harness_exe: Path, tmp: Path, clang: str | None) -> None:
             lines = sorted({int(n) for n in rows if int(n) > 0})
             expect(len(lines) >= 3,
                    f"line table lacks source lines: {lines!r}")
+            di = run([dwarfdump, "--debug-info", str(obj1)])
+            if di.returncode == 0:
+                for needle in ("DW_TAG_subprogram", "DW_TAG_formal_parameter",
+                               "DW_TAG_base_type", "DW_AT_name"):
+                    expect(needle in di.stdout,
+                           f"object debug_info missing {needle!r}: "
+                           f"{di.stdout[:400]}")
+                expect('DW_AT_name\t("n")' in di.stdout,
+                       f"debug_info lacks named parameter: {di.stdout[:400]}")
 
 
 def test_multi_link(harness_exe: Path, tmp: Path) -> None:
@@ -2028,6 +2045,175 @@ def test_errors(harness_exe: Path, tmp: Path) -> None:
         )
 
 
+def test_multi_source_lang_inputs(harness_exe: Path, tmp: Path,
+                                  clang: str | None) -> None:
+    """Multi-module Lang source link inputs and AArch64 object emission."""
+    root = tmp / "multi-source"
+    root.mkdir()
+    main_src = root / "app_main.lore"
+    main_src.write_text(PROGRAM)
+    lib_src = root / "app_lib.lore"
+    lib_src.write_text(
+        "fn helper(x: i32) -> i32 {\n"
+        "  if x > 0 { return x * 2; }\n"
+        "  return 0;\n"
+        "}\n"
+    )
+    if clang is None:
+        print("skip: real multi-source link (clang not found)")
+    else:
+        out1 = root / "app_multi"
+        out2 = root / "app_multi2"
+        for out in (out1, out2):
+            _, rep = harness(
+                harness_exe,
+                ["link", str(out), str(main_src), str(lib_src),
+                 "--opt=2", "--json"],
+            )
+            check_report(rep, {
+                "input": "source",
+                "output": "executable",
+                "pgo_detail": "disabled",
+                "autofdo_detail": "disabled",
+            }, "multi-source Lang link")
+        run_program(out1)
+        expect(out1.read_bytes() == out2.read_bytes(),
+               "multi-source Lang link is not byte-identical across runs")
+
+        # Two source inputs that both define main are rejected cleanly.
+        other_main = root / "other_main.lore"
+        other_main.write_text(
+            "fn main() -> i32 { return 0; }\n"
+        )
+        bad_out = root / "bad_multi"
+        res = run([str(harness_exe), "link", str(bad_out), str(main_src),
+                   str(other_main), "--opt=2", "--json"])
+        expect(res.returncode == 1,
+               f"duplicate main multi-source expected rc 1, got "
+               f"{res.returncode}: {res.stderr!r}")
+        expect("define main" in res.stderr or "define main" in res.stdout or
+               "main" in res.stderr,
+               f"duplicate main diagnostic unclear: {res.stderr!r}")
+        expect(not bad_out.exists(),
+               "duplicate main multi-source installed an output")
+
+    # AArch64 object/assembly output works without any AArch64 linker (no
+    # linking step) and carries the AArch64 target triple/machine.
+    obj = root / "arm_obj.o"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(main_src), str(obj), "--opt=2", "--target=aarch64",
+         "--output=obj", "--json"],
+    )
+    check_report(rep, {"target": "aarch64", "output": "object"},
+                 "aarch64 object report")
+    if clang is not None:
+        rl = shutil.which("readelf") or shutil.which("llvm-readelf")
+        if rl is not None:
+            rh = run([rl, "-h", str(obj)])
+            expect(rh.returncode == 0, f"readelf -h failed: {rh.stderr}")
+            expect("AArch64" in rh.stdout,
+                   f"aarch64 object lacks AArch64 machine: {rh.stdout}")
+        asm = root / "arm_obj.s"
+        harness(
+            harness_exe,
+            ["build", str(main_src), str(asm), "--opt=2",
+             "--target=aarch64", "--output=asm", "--json"],
+        )
+        atext = asm.read_text()
+        expect("lang_fn_" in atext and ".text" in atext,
+               f"aarch64 assembly unexpected: {atext[:200]!r}")
+
+
+def test_structured_fallback_details(harness_exe: Path, tmp: Path) -> None:
+    """PGO/AutoFDO/BOLT detail tokens and empty-profile edge cases."""
+    root = tmp / "structured-details"
+    root.mkdir()
+    fake_clang = write_script(root / "fake-clang-detail", FAKE_CLANG)
+    src = root / "prog.lore"
+    src.write_text(PROGRAM)
+    log = root / "detail.log"
+    env = os.environ.copy()
+    env["FAKE_CLANG_LOG"] = str(log)
+
+    empty_profile = root / "empty.prof"
+    empty_profile.write_text("")
+
+    # Missing/empty PGO-use profile: fallback with structured detail.
+    out = root / "pgo_missing"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(out), "--opt=2", "--pgo=use",
+         f"--pgo-profile={root / 'missing.profdata'}",
+         f"--clang={fake_clang}", "--json"],
+        env=env,
+    )
+    check_report(rep, {"pgo": "fallback", "pgo_detail": "profile_unavailable"},
+                 "missing PGO profile detail")
+
+    out = root / "pgo_empty"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(out), "--opt=2", "--pgo=use",
+         f"--pgo-profile={empty_profile}", f"--clang={fake_clang}", "--json"],
+        env=env,
+    )
+    check_report(rep, {"pgo": "fallback", "pgo_detail": "profile_unavailable"},
+                 "empty PGO profile detail")
+
+    # Missing/empty AutoFDO profile: skipped with structured detail.
+    out = root / "afdo_missing"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(out), "--opt=2",
+         f"--autofdo={root / 'missing.sample'}", f"--clang={fake_clang}",
+         "--json"],
+        env=env,
+    )
+    check_report(rep, {"autofdo": "skipped",
+                       "autofdo_detail": "profile_unavailable"},
+                 "missing AutoFDO detail")
+
+    out = root / "afdo_empty"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(out), "--opt=2",
+         f"--autofdo={empty_profile}", f"--clang={fake_clang}", "--json"],
+        env=env,
+    )
+    check_report(rep, {"autofdo": "skipped",
+                       "autofdo_detail": "profile_unavailable"},
+                 "empty AutoFDO detail")
+
+    # PGO generate without training: instrumented detail, no merge.
+    out = root / "gen_notrain"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(out), "--opt=2", "--pgo=generate",
+         f"--pgo-profile={root / 'gen.profdata'}",
+         f"--clang={fake_clang}", "--json"],
+        env=env,
+    )
+    check_report(rep, {"pgo": "used", "pgo_instrumented": True,
+                       "pgo_trained": False, "pgo_profile_written": False,
+                       "pgo_detail": "instrumented"},
+                 "PGO generate without training detail")
+
+    # BOLT with an empty data profile: profile ignored (used_without_profile).
+    fake_bolt = write_script(root / "fake-bolt-detail", FAKE_BOLT)
+    bolt_out = root / "bolt_empty_profile"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(bolt_out), "--opt=2", "--bolt",
+         f"--bolt-tool={fake_bolt}", f"--bolt-profile={empty_profile}",
+         f"--clang={fake_clang}", "--json"],
+        env=env,
+    )
+    check_report(rep, {"bolt": "used", "bolt_profile_used": False,
+                       "bolt_detail": "used_without_profile"},
+                 "BOLT empty profile detail")
+
+
 def main() -> int:
     checks = 0
     clang = shutil.which("clang")
@@ -2073,6 +2259,10 @@ def main() -> int:
         test_multi_link(harness_exe, tmp)
         checks += 1
         test_codegen_fallbacks(harness_exe, tmp)
+        checks += 1
+        test_multi_source_lang_inputs(harness_exe, tmp, clang)
+        checks += 1
+        test_structured_fallback_details(harness_exe, tmp)
         checks += 1
         test_aarch64_no_lld_diagnostic(harness_exe, tmp)
         checks += 1

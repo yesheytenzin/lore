@@ -97,6 +97,7 @@ int main(int argc, char **argv) {
   }
   lang_module_free(mod);
   lang_ir_issues_free(&issues);
+  lang_ir_module_set_source_path(irm, argv[1]);
   lang_ir_issues_init(&issues);
   if (lang_ir_verify_module(irm, &issues) != 0) {
     lang_ir_issues_print(stderr, &issues, argv[1], 0);
@@ -710,9 +711,17 @@ def main() -> int:
                     )
             checks += 1
 
-        # Determinism: two independent emissions must be byte-identical.
-        ll_a = emit_ir(driver, tmp, "det_a", AGGREGATES, opt=0)
-        ll_b = emit_ir(driver, tmp, "det_b", AGGREGATES, opt=0)
+        # Determinism: two independent emissions from the same source path
+        # (even to different output names) must be byte-identical.
+        det_src = tmp / "det.lore"
+        det_src.write_text(AGGREGATES)
+        ll_a = tmp / "det_a.ll"
+        ll_b = tmp / "det_b.ll"
+        for out_path in (ll_a, ll_b):
+            dr = run([str(driver), str(det_src), str(out_path), "0"])
+            if dr.returncode != 0:
+                print(dr.stderr, file=sys.stderr)
+                raise AssertionError("det emit_driver failed")
         if ll_a.read_bytes() != ll_b.read_bytes():
             raise AssertionError("emitted LLVM IR is not deterministic")
         checks += 1
@@ -724,10 +733,15 @@ def main() -> int:
         dbg_text = dbg_ll.read_text()
         for needle in ("!llvm.dbg.cu = !{!0}", "!llvm.module.flags =",
                        "!DICompileUnit(language: DW_LANG_C99",
-                       "!DIFile(filename: \"",
+                       "!DIFile(filename: \"", "directory:",
                        "!DISubprogram(name: \"fib\"",
-                       "!DISubroutineType(types: !4)", "!DILocation(line:",
-                       "spFlags: DISPFlagDefinition"):
+                       "!DISubroutineType(types: !",
+                       "!DIBasicType(name: \"i32\"",
+                       "!DILocalVariable(name: \"n\", arg: 1",
+                       "declare void @llvm.dbg.declare(metadata, metadata, "
+                       "metadata)",
+                       "call void @llvm.dbg.declare(metadata ptr %l0",
+                       "!DILocation(line:", "spFlags: DISPFlagDefinition"):
             if needle not in dbg_text:
                 raise AssertionError(f"debug metadata missing {needle!r}")
         if re.search(r'!DIFile\(filename: "/', dbg_text) is not None:
@@ -742,9 +756,64 @@ def main() -> int:
         # Locations must reference the subprogram scope of their function.
         if "!DILocation(line:" in dbg_text and "scope: !" not in dbg_text:
             raise AssertionError("DILocation missing scope")
-        # Metadata must never embed absolute build paths (reproducibility).
-        if str(dbg_ll.parent) in dbg_text:
-            raise AssertionError("debug metadata leaks absolute source path")
+        # Absolute out-of-tree source paths keep the leaf file name and use
+        # an empty directory so builds stay independent of the host checkout
+        # directory (determinism across working directories).
+        if '!DIFile(filename: "dbg_meta.lore", directory: "")' not in dbg_text:
+            raise AssertionError(
+                "DIFile absolute path not normalised: "
+                f"{[l for l in dbg_text.splitlines() if 'DIFile' in l]}"
+            )
+        checks += 1
+
+        # Real variable/type debug metadata on a program with aggregates,
+        # strings, arrays, structs and enums: DIBasicType, DIDerivedType
+        # (members + pointer-typed strings), DICompositeType (structs,
+        # arrays, enums), DILocalVariable and llvm.dbg.declare declarations.
+        agg_dbg_ll = emit_ir(driver, tmp, "agg_dbg_meta", AGGREGATES, opt=0)
+        agg_text = agg_dbg_ll.read_text()
+        for needle in ("!DIBasicType(name: \"f64\"",
+                       "!DIBasicType(name: \"i32\"",
+                       "!DIDerivedType(tag: DW_TAG_pointer_type, "
+                       "name: \"str\"",
+                       "!DIDerivedType(tag: DW_TAG_member, name:",
+                       "!DICompositeType(tag: DW_TAG_structure_type",
+                       "!DICompositeType(tag: DW_TAG_array_type",
+                       "!DICompositeType(tag: DW_TAG_enumeration_type",
+                       "!DISubrange(count:", "!DIEnumerator(name:",
+                       "!DILocalVariable(name:", ", type: !"):
+            if needle not in agg_text:
+                raise AssertionError(
+                    f"aggregate debug metadata missing {needle!r}"
+                )
+        checks += 1
+
+        # Full source path handling: a relative source path with directory
+        # components must land in DIFile.directory (leaf in filename), and
+        # the emitted IR must stay deterministic across runs.
+        rel_dir = tmp / "nested" / "dir"
+        rel_dir.mkdir(parents=True, exist_ok=True)
+        rel_src = rel_dir / "paths.lore"
+        rel_src.write_text(RECURSION)
+        path_ll = tmp / "paths.ll"
+        rel_path = os.path.relpath(rel_src, os.getcwd())
+        pr = run([str(driver), rel_path, str(path_ll), "0"])
+        if pr.returncode != 0:
+            print(pr.stderr, file=sys.stderr)
+            raise AssertionError("emit_driver failed for relative path")
+        ptext = path_ll.read_text()
+        expect_dir = os.path.dirname(rel_path).replace("\\", "/")
+        if f'!DIFile(filename: "paths.lore", directory: "{expect_dir}")' \
+                not in ptext:
+            raise AssertionError(
+                f"DIFile missing full relative directory: "
+                f"{[l for l in ptext.splitlines() if 'DIFile' in l]}"
+            )
+        path_ll2 = tmp / "paths2.ll"
+        run([str(driver), rel_path, str(path_ll2), "0"])
+        if path_ll.read_bytes() != path_ll2.read_bytes():
+            raise AssertionError("debug metadata with directory is not "
+                                 "deterministic")
         checks += 1
 
         # Debug metadata must survive into a real object's line table.
@@ -771,6 +840,49 @@ def main() -> int:
                         raise AssertionError(
                             f"line table lacks source file: {dl.stdout[:400]}"
                         )
+                    checks += 1
+                # Real DWARF variable/type info: DIEs for the subprogram,
+                # named formal parameters/locals, and basic/composite types.
+                di = run([dwarfdump, "--debug-info", str(obj)])
+                if di.returncode == 0:
+                    for needle in ("DW_TAG_subprogram",
+                                   "DW_TAG_formal_parameter",
+                                   "DW_TAG_base_type",
+                                   "DW_AT_name"):
+                        if needle not in di.stdout:
+                            raise AssertionError(
+                                f"debug_info missing {needle!r}: "
+                                f"{di.stdout[:400]}"
+                            )
+                    # The parameter n must be described as a named formal
+                    # parameter of fib with its i32 type.
+                    if 'DW_AT_name\t("n")' not in di.stdout:
+                        raise AssertionError(
+                            f"debug_info lacks named parameter: "
+                            f"{di.stdout[:400]}"
+                        )
+                    checks += 1
+                # Aggregate/string program: real variable + composite type
+                # DIEs (structure, array, enum, pointer, member).
+                agg_obj = tmp / "agg_dbg_meta.o"
+                ar = run([clang_bin, "-c", str(agg_dbg_ll), "-o",
+                          str(agg_obj)])
+                if ar.returncode != 0:
+                    print(ar.stderr, file=sys.stderr)
+                    raise AssertionError("clang failed on aggregate debug IR")
+                adi = run([dwarfdump, "--debug-info", str(agg_obj)])
+                if adi.returncode == 0:
+                    for needle in ("DW_TAG_variable",
+                                   "DW_TAG_structure_type",
+                                   "DW_TAG_member",
+                                   "DW_TAG_array_type",
+                                   "DW_TAG_enumeration_type",
+                                   "DW_TAG_pointer_type"):
+                        if needle not in adi.stdout:
+                            raise AssertionError(
+                                f"aggregate debug_info missing {needle!r}: "
+                                f"{adi.stdout[:400]}"
+                            )
                     checks += 1
         else:
             print("skip: clang debug_line verification (clang not found)")

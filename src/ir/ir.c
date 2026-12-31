@@ -8374,8 +8374,8 @@ static int lower_test_main(Lower *L, uint32_t main_fidx, uint32_t test_fidx,
 
 static int lower_module_impl(const LangModule *mod, const char *src,
                              size_t src_len, int test_mode,
-                             size_t test_seed_index, LangIrModule **out,
-                             LangIrIssueList *issues) {
+                             size_t test_seed_index, int library,
+                             LangIrModule **out, LangIrIssueList *issues) {
   if (out != NULL) {
     *out = NULL;
   }
@@ -8563,8 +8563,8 @@ static int lower_module_impl(const LangModule *mod, const char *src,
     }
   }
   /* Require main (if we got this far). In test mode a synthetic main is
-   * generated below. */
-  if (!failed && !test_mode) {
+   * generated below; library modules (multi-module link inputs) omit main. */
+  if (!failed && !test_mode && !library) {
     uint32_t main_idx = 0;
     int has_main = 0;
     for (size_t i = 0; i < m->n_funcs; i++) {
@@ -8709,12 +8709,18 @@ static int lower_module_impl(const LangModule *mod, const char *src,
 
 int lang_ir_lower_module(const LangModule *mod, const char *src, size_t src_len,
                          LangIrModule **out, LangIrIssueList *issues) {
-  return lower_module_impl(mod, src, src_len, 0, 0, out, issues);
+  return lower_module_impl(mod, src, src_len, 0, 0, 0, out, issues);
+}
+
+int lang_ir_lower_library_module(const LangModule *mod, const char *src,
+                                 size_t src_len, LangIrModule **out,
+                                 LangIrIssueList *issues) {
+  return lower_module_impl(mod, src, src_len, 0, 0, 1, out, issues);
 }
 
 int lang_ir_lower_test_module(const LangModule *mod, const char *src,
                               size_t src_len, size_t test_item_index,
                               LangIrModule **out, LangIrIssueList *issues) {
-  return lower_module_impl(mod, src, src_len, 1, test_item_index, out,
+  return lower_module_impl(mod, src, src_len, 1, test_item_index, 0, out,
                            issues);
 }

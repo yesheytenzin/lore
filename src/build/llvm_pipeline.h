@@ -191,6 +191,13 @@ typedef struct LangLlvmPipelineReport {
   /* Stable detail token: "disabled", "not_run", "not_found", "used",
    * "used_without_profile", or "failed". */
   char bolt_detail[LANG_LLVM_PIPELINE_BOLT_DETAIL_MAX];
+  /* Structured PGO detail token: "disabled", "not_run", "instrumented",
+   * "trained", "trained_no_profdata", "profile_written", "profile_used",
+   * "profile_unavailable", "profile_rejected", or "failed". */
+  char pgo_detail[LANG_LLVM_PIPELINE_BOLT_DETAIL_MAX];
+  /* Structured AutoFDO detail token: "disabled", "not_run", "profile_used",
+   * "profile_unavailable", "profile_rejected", or "failed". */
+  char autofdo_detail[LANG_LLVM_PIPELINE_BOLT_DETAIL_MAX];
   /* Number of clang invocations (runtime assembly, AArch64 startup
    * assembly, and IR compile/link, including fallback retries). */
   int clang_invocations;

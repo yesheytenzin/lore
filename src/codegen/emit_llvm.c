@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ---------------------------------------------------------------------- */
 /* Naming and types                                                       */
@@ -1449,25 +1450,29 @@ static void emit_cast_at(EmitFn *E, size_t d, size_t rdepth,
 /* DWARF debug metadata                                                   */
 /* ---------------------------------------------------------------------- */
 /*
- * Every emitted module carries a minimal, deterministic DWARF description:
- * a DICompileUnit, a DIFile naming the leaf source file, one DISubprogram
- * per emitted function, and one DILocation per distinct (line, column) pair
- * used by that function. Instructions are annotated with `!dbg` attachments
- * so that `clang` materialises a real `.debug_line` table; this is what
- * AutoFDO sample profiles and post-link symbolizers need to resolve machine
- * code back to Lang source locations.
+ * Every emitted module carries a deterministic DWARF description:
+ * a DICompileUnit, a DIFile (full directory + leaf source file), one
+ * DISubprogram per emitted function, DIBasicType/DIDerivedType/
+ * DICompositeType entries for the types of parameters and locals, one
+ * DILocalVariable per parameter/local with a matching `llvm.dbg.declare`
+ * intrinsic, and one DILocation per distinct (scope, line, column) pair.
+ * Instructions are annotated with `!dbg` attachments so that `clang`
+ * materialises real `.debug_line` and `.debug_info` sections; this is what
+ * AutoFDO sample profiles, post-link symbolizers and debuggers need.
  *
  * Metadata ids are assigned in a fixed order derived from the module shape
- * (never from pointer values, timestamps, or absolute paths), so emitted IR
- * and the objects/assembly compiled from it stay byte-for-byte reproducible.
+ * (never from pointer values, timestamps, or the process environment), so
+ * emitted IR and the objects/assembly compiled from it stay byte-for-byte
+ * reproducible for the same inputs.
  */
 
 #define LANG_LLVM_DBG_ID_CU 0u
 #define LANG_LLVM_DBG_ID_FILE 1u
 #define LANG_LLVM_DBG_ID_FLAG_DWARF 2u
 #define LANG_LLVM_DBG_ID_FLAG_DEBUGINFO 3u
-#define LANG_LLVM_DBG_ID_NULL_TYPES 4u
-#define LANG_LLVM_DBG_ID_FIRST_FN 5u
+#define LANG_LLVM_DBG_ID_FIRST 4u
+
+static uint32_t fn_decl_line_of(const LangIrFunction *fn);
 
 typedef struct DbgLoc {
   uint32_t line;
@@ -1478,26 +1483,787 @@ typedef struct DbgLoc {
 
 typedef struct DbgInfo {
   int enabled;
+  uint32_t next_id;
   uint32_t loc_base;
   size_t n_locs;
   size_t cap_locs;
   size_t last_index;
   DbgLoc *locs;
+  /* Pre-formatted metadata node lines, printed after the fixed header and
+   * before the DILocation nodes. */
+  char *meta;
+  size_t meta_len;
+  size_t meta_cap;
+  /* Per module type index -> metadata id (0 when not allocated yet). */
+  uint32_t *type_root;
+  size_t n_type_root;
+  /* Per module function index (0 for extern functions). */
+  uint32_t *fn_subprog;
+  uint32_t *fn_typelist;
+  size_t *fn_var_base;
+  size_t *fn_var_count;
+  /* Flattened per-function local variable metadata ids (0 = skipped). */
+  uint32_t *var_ids;
+  size_t n_vars;
+  size_t cap_vars;
 } DbgInfo;
 
-static uint32_t dbg_subroutine_id(size_t fi) {
-  return (uint32_t)(LANG_LLVM_DBG_ID_FIRST_FN + 2u * fi);
+/* Growable string builder used for metadata lines and literal lists. */
+static int sb_addf(char **buf, size_t *len, size_t *cap, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  va_list ap2;
+  va_copy(ap2, ap);
+  int need = vsnprintf(NULL, 0, fmt, ap);
+  va_end(ap);
+  if (need < 0) {
+    va_end(ap2);
+    return -1;
+  }
+  size_t want = *len + (size_t)need + 1u;
+  if (want > *cap) {
+    size_t ncap = *cap == 0u ? 64u : *cap;
+    while (ncap < want) {
+      ncap *= 2u;
+    }
+    char *grown = (char *)realloc(*buf, ncap);
+    if (grown == NULL) {
+      va_end(ap2);
+      return -1;
+    }
+    *buf = grown;
+    *cap = ncap;
+  }
+  vsnprintf(*buf + *len, (size_t)need + 1u, fmt, ap2);
+  va_end(ap2);
+  *len += (size_t)need;
+  return 0;
 }
 
-static uint32_t dbg_subprogram_id(size_t fi) {
-  return (uint32_t)(LANG_LLVM_DBG_ID_FIRST_FN + 2u * fi + 1u);
+static int sb_put_md_string(char **buf, size_t *len, size_t *cap,
+                            const char *text) {
+  if (sb_addf(buf, len, cap, "\"") != 0) {
+    return -1;
+  }
+  for (const char *p = text != NULL ? text : ""; *p != '\0'; p++) {
+    unsigned char c = (unsigned char)*p;
+    if (c == '"' || c == '\\') {
+      if (sb_addf(buf, len, cap, "\\%c", (char)c) != 0) {
+        return -1;
+      }
+    } else if (c < 0x20u || c >= 0x7fu) {
+      if (sb_addf(buf, len, cap, "\\%02X", (unsigned int)c) != 0) {
+        return -1;
+      }
+    } else if (sb_addf(buf, len, cap, "%c", (char)c) != 0) {
+      return -1;
+    }
+  }
+  return sb_addf(buf, len, cap, "\"");
 }
 
-static void dbg_info_init(DbgInfo *dbg, int enabled, size_t n_funcs) {
+static uint32_t dbg_next_id(DbgInfo *dbg) {
+  if (dbg == NULL || !dbg->enabled) {
+    return 0u;
+  }
+  return dbg->next_id++;
+}
+
+static int dbg_putf(DbgInfo *dbg, const char *fmt, ...) {
+  if (dbg == NULL || !dbg->enabled) {
+    return 0;
+  }
+  va_list ap;
+  va_start(ap, fmt);
+  va_list ap2;
+  va_copy(ap2, ap);
+  int need = vsnprintf(NULL, 0, fmt, ap);
+  va_end(ap);
+  if (need < 0) {
+    va_end(ap2);
+    return -1;
+  }
+  size_t want = dbg->meta_len + (size_t)need + 1u;
+  if (want > dbg->meta_cap) {
+    size_t ncap = dbg->meta_cap == 0u ? 512u : dbg->meta_cap;
+    while (ncap < want) {
+      ncap *= 2u;
+    }
+    char *grown = (char *)realloc(dbg->meta, ncap);
+    if (grown == NULL) {
+      va_end(ap2);
+      return -1;
+    }
+    dbg->meta = grown;
+    dbg->meta_cap = ncap;
+  }
+  vsnprintf(dbg->meta + dbg->meta_len, (size_t)need + 1u, fmt, ap2);
+  va_end(ap2);
+  dbg->meta_len += (size_t)need;
+  return 0;
+}
+
+static const char *llvm_frame_leaf(const LangIrModule *m, char *buf,
+                                   size_t cap) {
+  const char *fallback = "input.lore";
+  if (m == NULL || m->source_path == NULL || m->source_path[0] == '\0' ||
+      cap == 0u) {
+    return fallback;
+  }
+  const char *leaf = m->source_path;
+  for (const char *q = m->source_path; *q != '\0'; q++) {
+    if (*q == '/' || *q == '\\') {
+      leaf = q + 1;
+    }
+  }
+  if (*leaf == '\0' || strlen(leaf) >= cap) {
+    return fallback;
+  }
+  (void)snprintf(buf, cap, "%s", leaf);
+  return buf;
+}
+
+/* Directory component of the source path for DIFile.directory.
+ *
+ * Determinism policy: relative source paths keep their full normalised
+ * relative directory (e.g. `src/app/main.lore` -> `src/app`), so directory
+ * structure is preserved in DWARF without embedding host paths. Absolute
+ * source paths are first relativised against the current working directory
+ * when the source lives under it; absolute paths outside the working
+ * directory collapse to `""` (leaf-only) so outputs never depend on the
+ * host/checkout directory (byte-identical builds across directories). */
+#define LANG_LLVM_PATH_MAX_COMPONENTS 256
+
+static int llvm_path_split(const char *path, int absolute_hint,
+                           char *store, size_t store_cap,
+                           char *comps[LANG_LLVM_PATH_MAX_COMPONENTS]) {
+  int n = 0;
+  size_t used = 0;
+  const char *p = path != NULL ? path : "";
+  while (*p != '\0') {
+    while (*p == '/' || *p == '\\') {
+      p++;
+    }
+    const char *start = p;
+    while (*p != '\0' && *p != '/' && *p != '\\') {
+      p++;
+    }
+    size_t len = (size_t)(p - start);
+    if (len == 0u || (len == 1u && start[0] == '.')) {
+      continue;
+    }
+    if (len == 2u && start[0] == '.' && start[1] == '.') {
+      if (n > 0 && strcmp(comps[n - 1], "..") != 0) {
+        n--;
+      } else if (!absolute_hint &&
+                 n < LANG_LLVM_PATH_MAX_COMPONENTS) {
+        if (used + 3u > store_cap) {
+          break;
+        }
+        memcpy(store + used, "..", 2u);
+        store[used + 2u] = '\0';
+        comps[n++] = store + used;
+        used += 3u;
+      }
+      continue;
+    }
+    if (n >= LANG_LLVM_PATH_MAX_COMPONENTS || used + len + 1u > store_cap) {
+      break;
+    }
+    memcpy(store + used, start, len);
+    store[used + len] = '\0';
+    comps[n++] = store + used;
+    used += len + 1u;
+  }
+  return n;
+}
+
+static const char *llvm_frame_dir(const LangIrModule *m, char *buf,
+                                  size_t cap) {
+  if (buf == NULL || cap == 0u) {
+    return "";
+  }
+  buf[0] = '\0';
+  if (m == NULL || m->source_path == NULL || m->source_path[0] == '\0') {
+    return buf;
+  }
+  const char *path = m->source_path;
+  int absolute = path[0] == '/' || path[0] == '\\';
+  char store[2048];
+  char *comps[LANG_LLVM_PATH_MAX_COMPONENTS];
+  int n = llvm_path_split(path, absolute, store, sizeof(store), comps);
+  if (n <= 1) {
+    return buf;
+  }
+  int dir_n = n - 1; /* drop the leaf file name */
+  if (!absolute) {
+    size_t used = 0;
+    for (int i = 0; i < dir_n; i++) {
+      size_t len = strlen(comps[i]);
+      if (used + len + 2u > cap) {
+        return "";
+      }
+      if (i > 0) {
+        buf[used++] = '/';
+      }
+      memcpy(buf + used, comps[i], len);
+      used += len;
+    }
+    buf[used] = '\0';
+    return buf;
+  }
+  /* Absolute path: relativise against the working directory when the source
+   * directory is inside it; otherwise emit leaf-only (directory ""). */
+  char cwd[1024];
+  if (getcwd(cwd, sizeof(cwd)) == NULL) {
+    return buf;
+  }
+  char cwd_store[2048];
+  char *cwd_comps[LANG_LLVM_PATH_MAX_COMPONENTS];
+  int cwd_n = llvm_path_split(cwd, 1, cwd_store, sizeof(cwd_store),
+                              cwd_comps);
+  if (cwd_n <= 0 || dir_n < cwd_n) {
+    return buf;
+  }
+  for (int i = 0; i < cwd_n; i++) {
+    if (strcmp(comps[i], cwd_comps[i]) != 0) {
+      return buf;
+    }
+  }
+  size_t used = 0;
+  for (int i = cwd_n; i < dir_n; i++) {
+    size_t len = strlen(comps[i]);
+    if (used + len + 2u > cap) {
+      return "";
+    }
+    if (i > cwd_n) {
+      buf[used++] = '/';
+    }
+    memcpy(buf + used, comps[i], len);
+    used += len;
+  }
+  buf[used] = '\0';
+  return buf;
+}
+
+static uint32_t dbg_alloc_basic(DbgInfo *dbg, const char *name, unsigned size,
+                                const char *encoding) {
+  uint32_t id = dbg_next_id(dbg);
+  if (id == 0u) {
+    return 0u;
+  }
+  char *line = NULL;
+  size_t llen = 0, lcap = 0;
+  int rc = sb_addf(&line, &llen, &lcap, "!%u = !DIBasicType(name: ", id);
+  if (rc == 0) {
+    rc = sb_put_md_string(&line, &llen, &lcap, name);
+  }
+  if (rc == 0) {
+    rc = sb_addf(&line, &llen, &lcap, ", size: %u, encoding: %s)\n", size,
+                 encoding);
+  }
+  if (rc == 0) {
+    rc = dbg_putf(dbg, "%s", line);
+  }
+  free(line);
+  if (rc != 0) {
+    return 0u;
+  }
+  return id;
+}
+
+static uint32_t dbg_type_id(DbgInfo *dbg, const LangIrModule *m, uint32_t t);
+
+static uint32_t dbg_alloc_type_uncached(DbgInfo *dbg, const LangIrModule *m,
+                                        uint32_t t) {
+  const LangIrType *ty = &m->types[t];
+  switch (ty->kind) {
+    case LIR_T_BOOL:
+      return dbg_alloc_basic(dbg, "bool", 8u, "DW_ATE_boolean");
+    case LIR_T_I32:
+      return dbg_alloc_basic(dbg, "i32", 32u, "DW_ATE_signed");
+    case LIR_T_I64:
+      return dbg_alloc_basic(dbg, "i64", 64u, "DW_ATE_signed");
+    case LIR_T_U32:
+      return dbg_alloc_basic(dbg, "u32", 32u, "DW_ATE_unsigned");
+    case LIR_T_U64:
+      return dbg_alloc_basic(dbg, "u64", 64u, "DW_ATE_unsigned");
+    case LIR_T_F64:
+      return dbg_alloc_basic(dbg, "f64", 64u, "DW_ATE_float");
+    case LIR_T_STR: {
+      uint32_t ch = dbg_alloc_basic(dbg, "char", 8u, "DW_ATE_signed_char");
+      if (ch == 0u) {
+        return 0u;
+      }
+      uint32_t id = dbg_next_id(dbg);
+      if (id == 0u) {
+        return 0u;
+      }
+      if (dbg_putf(dbg,
+                   "!%u = !DIDerivedType(tag: DW_TAG_pointer_type, "
+                   "name: \"str\", file: !1, line: 0, baseType: !%u, "
+                   "size: 64)\n",
+                   id, ch) != 0) {
+        return 0u;
+      }
+      return id;
+    }
+    case LIR_T_ARRAY: {
+      uint32_t root = dbg_next_id(dbg);
+      if (root == 0u) {
+        return 0u;
+      }
+      uint32_t elem = dbg_type_id(dbg, m, ty->elem);
+      if (elem == 0u) {
+        return 0u;
+      }
+      uint32_t sub = dbg_next_id(dbg);
+      if (sub == 0u) {
+        return 0u;
+      }
+      long long len = (long long)ty->len;
+      if (len < 0) {
+        len = 0;
+      }
+      if (dbg_putf(dbg, "!%u = !DISubrange(count: %lld)\n", sub, len) != 0) {
+        return 0u;
+      }
+      if (dbg_putf(dbg,
+                   "!%u = !DICompositeType(tag: DW_TAG_array_type, "
+                   "name: \"array\", file: !1, line: 0, baseType: !%u, "
+                   "elements: !{!%u})\n",
+                   root, elem, sub) != 0) {
+        return 0u;
+      }
+      return root;
+    }
+    case LIR_T_STRUCT: {
+      uint32_t root = dbg_next_id(dbg);
+      if (root == 0u) {
+        return 0u;
+      }
+      uint32_t *members = NULL;
+      size_t nm = 0;
+      int failed = 0;
+      if (ty->n_fields > 0u) {
+        members = (uint32_t *)calloc(ty->n_fields, sizeof(uint32_t));
+        if (members == NULL) {
+          return 0u;
+        }
+      }
+      for (uint32_t f = 0; f < ty->n_fields && !failed; f++) {
+        uint32_t fty = dbg_type_id(dbg, m, ty->fields[f].type);
+        if (fty == 0u) {
+          failed = 1;
+          break;
+        }
+        uint32_t mid = dbg_next_id(dbg);
+        if (mid == 0u) {
+          failed = 1;
+          break;
+        }
+        char *line = NULL;
+        size_t llen = 0, lcap = 0;
+        int rc = sb_addf(&line, &llen, &lcap,
+                         "!%u = !DIDerivedType(tag: DW_TAG_member, name: ",
+                         mid);
+        if (rc == 0) {
+          rc = sb_put_md_string(&line, &llen, &lcap,
+                                ty->fields[f].name != NULL
+                                    ? ty->fields[f].name
+                                    : "field");
+        }
+        if (rc == 0) {
+          rc = sb_addf(&line, &llen, &lcap,
+                       ", file: !1, line: 0, baseType: !%u", fty);
+        }
+        if (rc == 0 && ty->layout_valid && ty->field_offsets != NULL) {
+          rc = sb_addf(&line, &llen, &lcap, ", dataOffset: %llu",
+                       (unsigned long long)(ty->field_offsets[f] * 8u));
+        }
+        if (rc == 0) {
+          rc = sb_addf(&line, &llen, &lcap, ")\n");
+        }
+        if (rc == 0) {
+          rc = dbg_putf(dbg, "%s", line);
+        }
+        free(line);
+        if (rc != 0) {
+          failed = 1;
+          break;
+        }
+        members[nm++] = mid;
+      }
+      char *elems = NULL;
+      size_t elen = 0, ecap = 0;
+      if (!failed && nm > 0u) {
+        if (sb_addf(&elems, &elen, &ecap, "!{") != 0) {
+          failed = 1;
+        }
+        for (size_t k = 0; k < nm && !failed; k++) {
+          if (sb_addf(&elems, &elen, &ecap, "%s!%u", k == 0u ? "" : ", ",
+                      members[k]) != 0) {
+            failed = 1;
+          }
+        }
+        if (!failed && sb_addf(&elems, &elen, &ecap, "}") != 0) {
+          failed = 1;
+        }
+      }
+      free(members);
+      if (failed) {
+        free(elems);
+        return 0u;
+      }
+      char *line = NULL;
+      size_t llen = 0, lcap = 0;
+      int rc = sb_addf(&line, &llen, &lcap,
+                       "!%u = !DICompositeType(tag: DW_TAG_structure_type, "
+                       "name: ",
+                       root);
+      if (rc == 0) {
+        rc = sb_put_md_string(&line, &llen, &lcap,
+                              ty->name != NULL ? ty->name : "struct");
+      }
+      if (rc == 0) {
+        rc = sb_addf(&line, &llen, &lcap, ", file: !1, line: 0");
+      }
+      if (rc == 0 && ty->layout_valid) {
+        rc = sb_addf(&line, &llen, &lcap, ", size: %llu",
+                     (unsigned long long)(ty->layout_size * 8u));
+      }
+      if (rc == 0 && elems != NULL) {
+        rc = sb_addf(&line, &llen, &lcap, ", elements: %s", elems);
+      }
+      if (rc == 0) {
+        rc = sb_addf(&line, &llen, &lcap, ")\n");
+      }
+      if (rc == 0) {
+        rc = dbg_putf(dbg, "%s", line);
+      }
+      free(line);
+      free(elems);
+      return rc == 0 ? root : 0u;
+    }
+    case LIR_T_ENUM: {
+      uint32_t root = dbg_next_id(dbg);
+      if (root == 0u) {
+        return 0u;
+      }
+      int packed = ty->enum_packing != 0u;
+      uint32_t base;
+      if (packed) {
+        base = dbg_alloc_basic(dbg, "u64", 64u, "DW_ATE_unsigned");
+      } else {
+        base = dbg_alloc_basic(dbg, "i32", 32u, "DW_ATE_signed");
+      }
+      if (base == 0u) {
+        return 0u;
+      }
+      uint32_t *enums = NULL;
+      size_t ne = 0;
+      int failed = 0;
+      if (ty->n_variants > 0u) {
+        enums = (uint32_t *)calloc(ty->n_variants, sizeof(uint32_t));
+        if (enums == NULL) {
+          return 0u;
+        }
+      }
+      for (uint32_t v = 0; v < ty->n_variants && !failed; v++) {
+        uint32_t eid = dbg_next_id(dbg);
+        if (eid == 0u) {
+          failed = 1;
+          break;
+        }
+        char *line = NULL;
+        size_t llen = 0, lcap = 0;
+        int rc = sb_addf(&line, &llen, &lcap,
+                         "!%u = !DIEnumerator(name: ", eid);
+        if (rc == 0) {
+          rc = sb_put_md_string(&line, &llen, &lcap,
+                                ty->variants[v].name != NULL
+                                    ? ty->variants[v].name
+                                    : "variant");
+        }
+        if (rc == 0) {
+          rc = sb_addf(&line, &llen, &lcap, ", value: %u)\n", v);
+        }
+        if (rc == 0) {
+          rc = dbg_putf(dbg, "%s", line);
+        }
+        free(line);
+        if (rc != 0) {
+          failed = 1;
+          break;
+        }
+        enums[ne++] = eid;
+      }
+      char *elems = NULL;
+      size_t elen = 0, ecap = 0;
+      if (!failed && ne > 0u) {
+        if (sb_addf(&elems, &elen, &ecap, "!{") != 0) {
+          failed = 1;
+        }
+        for (size_t k = 0; k < ne && !failed; k++) {
+          if (sb_addf(&elems, &elen, &ecap, "%s!%u", k == 0u ? "" : ", ",
+                      enums[k]) != 0) {
+            failed = 1;
+          }
+        }
+        if (!failed && sb_addf(&elems, &elen, &ecap, "}") != 0) {
+          failed = 1;
+        }
+      }
+      free(enums);
+      if (failed) {
+        free(elems);
+        return 0u;
+      }
+      char *line = NULL;
+      size_t llen = 0, lcap = 0;
+      int rc = sb_addf(&line, &llen, &lcap,
+                       "!%u = !DICompositeType(tag: DW_TAG_enumeration_type, "
+                       "name: ",
+                       root);
+      if (rc == 0) {
+        rc = sb_put_md_string(&line, &llen, &lcap,
+                              ty->name != NULL ? ty->name : "enum");
+      }
+      if (rc == 0) {
+        rc = sb_addf(&line, &llen, &lcap, ", file: !1, line: 0");
+      }
+      if (rc == 0 && packed) {
+        rc = sb_addf(&line, &llen, &lcap, ", size: 64");
+      }
+      if (rc == 0) {
+        rc = sb_addf(&line, &llen, &lcap, ", baseType: !%u", base);
+      }
+      if (rc == 0 && elems != NULL) {
+        rc = sb_addf(&line, &llen, &lcap, ", elements: %s", elems);
+      }
+      if (rc == 0) {
+        rc = sb_addf(&line, &llen, &lcap, ")\n");
+      }
+      if (rc == 0) {
+        rc = dbg_putf(dbg, "%s", line);
+      }
+      free(line);
+      free(elems);
+      return rc == 0 ? root : 0u;
+    }
+    default:
+      return dbg_alloc_basic(dbg, "u8", 8u, "DW_ATE_unsigned");
+  }
+}
+
+static uint32_t dbg_type_id(DbgInfo *dbg, const LangIrModule *m, uint32_t t) {
+  if (dbg == NULL || !dbg->enabled || m == NULL || t >= m->n_types ||
+      t >= dbg->n_type_root) {
+    return 0u;
+  }
+  if (m->types[t].kind == LIR_T_VOID) {
+    return 0u;
+  }
+  if (dbg->type_root[t] != 0u) {
+    return dbg->type_root[t];
+  }
+  uint32_t id = dbg_alloc_type_uncached(dbg, m, t);
+  if (id != 0u) {
+    dbg->type_root[t] = id;
+  }
+  return id;
+}
+
+static uint32_t dbg_subprogram_id(const DbgInfo *dbg, size_t fi) {
+  return dbg != NULL && dbg->fn_subprog != NULL ? dbg->fn_subprog[fi] : 0u;
+}
+
+static uint32_t fn_local_line(const LangIrFunction *fn, size_t li) {
+  for (size_t k = 0; k < fn->n_instrs; k++) {
+    const LangIrInstr *in = &fn->instrs[k];
+    if ((in->op == LIR_LOAD_LOCAL || in->op == LIR_STORE_LOCAL ||
+         in->op == LIR_LADDR_LOCAL) &&
+        (size_t)in->a == li && in->line != 0u) {
+      return in->line;
+    }
+  }
+  return fn_decl_line_of(fn);
+}
+
+static void dbg_info_init(DbgInfo *dbg, int enabled,
+                          const LangIrModule *m) {
   memset(dbg, 0, sizeof(*dbg));
   dbg->enabled = enabled;
-  dbg->loc_base = (uint32_t)(LANG_LLVM_DBG_ID_FIRST_FN + 2u * n_funcs);
+  dbg->next_id = LANG_LLVM_DBG_ID_FIRST;
   dbg->last_index = SIZE_MAX;
+  if (!enabled || m == NULL) {
+    dbg->enabled = 0;
+    return;
+  }
+  size_t nf = m->n_funcs;
+  size_t nt = m->n_types;
+  if (nt > 0u) {
+    dbg->type_root = (uint32_t *)calloc(nt, sizeof(uint32_t));
+    dbg->n_type_root = nt;
+    if (dbg->type_root == NULL) {
+      dbg->enabled = 0;
+      return;
+    }
+  }
+  if (nf > 0u) {
+    dbg->fn_subprog = (uint32_t *)calloc(nf, sizeof(uint32_t));
+    dbg->fn_typelist = (uint32_t *)calloc(nf, sizeof(uint32_t));
+    dbg->fn_var_base = (size_t *)calloc(nf, sizeof(size_t));
+    dbg->fn_var_count = (size_t *)calloc(nf, sizeof(size_t));
+    if (dbg->fn_subprog == NULL ||
+        dbg->fn_typelist == NULL || dbg->fn_var_base == NULL ||
+        dbg->fn_var_count == NULL) {
+      dbg->enabled = 0;
+      return;
+    }
+  }
+  for (size_t i = 0; i < nf; i++) {
+    const LangIrFunction *fn = &m->funcs[i];
+    if (fn->is_extern) {
+      continue;
+    }
+    uint32_t sp = dbg_next_id(dbg);
+    uint32_t subr = dbg_next_id(dbg);
+    uint32_t tlist = dbg_next_id(dbg);
+    if (sp == 0u || subr == 0u || tlist == 0u) {
+      dbg->enabled = 0;
+      return;
+    }
+    dbg->fn_subprog[i] = sp;
+    dbg->fn_typelist[i] = tlist;
+
+    char *list = NULL;
+    size_t llen = 0, lcap = 0;
+    int failed = 0;
+    if (sb_addf(&list, &llen, &lcap, "!{") != 0) {
+      failed = 1;
+    }
+    uint32_t ret_id =
+        fn->ret_type != LIR_T_VOID
+            ? dbg_type_id(dbg, m, fn->ret_type)
+            : 0u;
+    if (!failed) {
+      if (ret_id != 0u) {
+        if (sb_addf(&list, &llen, &lcap, "!%u", ret_id) != 0) {
+          failed = 1;
+        }
+      } else if (sb_addf(&list, &llen, &lcap, "null") != 0) {
+        failed = 1;
+      }
+    }
+    for (size_t p = 0; p < fn->n_params && !failed; p++) {
+      uint32_t pid = dbg_type_id(dbg, m, fn->param_types[p]);
+      if (pid == 0u) {
+        if (sb_addf(&list, &llen, &lcap, ", null") != 0) {
+          failed = 1;
+        }
+      } else if (sb_addf(&list, &llen, &lcap, ", !%u", pid) != 0) {
+        failed = 1;
+      }
+    }
+    if (!failed && sb_addf(&list, &llen, &lcap, "}") != 0) {
+      failed = 1;
+    }
+    if (!failed) {
+      if (dbg_putf(dbg, "!%u = %s\n", tlist, list) != 0) {
+        failed = 1;
+      }
+    }
+    free(list);
+    if (failed) {
+      dbg->enabled = 0;
+      return;
+    }
+    uint32_t decl_line = fn_decl_line_of(fn);
+    if (dbg_putf(dbg, "!%u = !DISubroutineType(types: !%u)\n", subr,
+                 tlist) != 0) {
+      dbg->enabled = 0;
+      return;
+    }
+    char *line = NULL;
+    size_t ln = 0, lc = 0;
+    int rc = sb_addf(&line, &ln, &lc,
+                     "!%u = distinct !DISubprogram(name: ", sp);
+    if (rc == 0) {
+      char namebuf[256];
+      sanitize_ident(fn->name != NULL ? fn->name : "?", namebuf,
+                     sizeof(namebuf));
+      rc = sb_put_md_string(&line, &ln, &lc, namebuf);
+    }
+    if (rc == 0) {
+      rc = sb_addf(&line, &ln, &lc,
+                   ", scope: !1, file: !1, line: %u, type: !%u, scopeLine: "
+                   "%u, spFlags: DISPFlagDefinition, unit: !0)\n",
+                   (unsigned)decl_line, subr, (unsigned)decl_line);
+    }
+    if (rc == 0) {
+      rc = dbg_putf(dbg, "%s", line);
+    }
+    free(line);
+    if (rc != 0) {
+      dbg->enabled = 0;
+      return;
+    }
+
+    /* Parameters and locals: DILocalVariable + llvm.dbg.declare. */
+    dbg->fn_var_base[i] = dbg->n_vars;
+    for (size_t li = 0; li < fn->n_locals; li++) {
+      uint32_t vid = 0u;
+      const LangIrLocal *loc = &fn->locals[li];
+      uint32_t ty_id = loc->type < m->n_types
+                           ? dbg_type_id(dbg, m, loc->type)
+                           : 0u;
+      if (ty_id != 0u && loc->name != NULL && loc->name[0] != '\0') {
+        vid = dbg_next_id(dbg);
+        if (vid == 0u) {
+          dbg->enabled = 0;
+          return;
+        }
+        char *vline = NULL;
+        size_t vn = 0, vc = 0;
+        int vrc = sb_addf(&vline, &vn, &vc,
+                          "!%u = !DILocalVariable(name: ", vid);
+        if (vrc == 0) {
+          vrc = sb_put_md_string(&vline, &vn, &vc, loc->name);
+        }
+        if (vrc == 0 && li < fn->n_params) {
+          vrc = sb_addf(&vline, &vn, &vc, ", arg: %zu", li + 1u);
+        }
+        if (vrc == 0) {
+          vrc = sb_addf(&vline, &vn, &vc,
+                        ", scope: !%u, file: !1, line: %u, type: !%u)\n", sp,
+                        (unsigned)fn_local_line(fn, li), ty_id);
+        }
+        if (vrc == 0) {
+          vrc = dbg_putf(dbg, "%s", vline);
+        }
+        free(vline);
+        if (vrc != 0) {
+          dbg->enabled = 0;
+          return;
+        }
+      }
+      if (dbg->n_vars == dbg->cap_vars) {
+        size_t ncap = dbg->cap_vars == 0u ? 16u : dbg->cap_vars * 2u;
+        uint32_t *grown =
+            (uint32_t *)realloc(dbg->var_ids, ncap * sizeof(uint32_t));
+        if (grown == NULL) {
+          dbg->enabled = 0;
+          return;
+        }
+        dbg->var_ids = grown;
+        dbg->cap_vars = ncap;
+      }
+      dbg->var_ids[dbg->n_vars++] = vid;
+      dbg->fn_var_count[i]++;
+    }
+  }
+  dbg->loc_base = dbg->next_id;
 }
 
 static void dbg_info_free(DbgInfo *dbg) {
@@ -1505,6 +2271,13 @@ static void dbg_info_free(DbgInfo *dbg) {
     return;
   }
   free(dbg->locs);
+  free(dbg->meta);
+  free(dbg->type_root);
+  free(dbg->fn_subprog);
+  free(dbg->fn_typelist);
+  free(dbg->fn_var_base);
+  free(dbg->fn_var_count);
+  free(dbg->var_ids);
   memset(dbg, 0, sizeof(*dbg));
   dbg->last_index = SIZE_MAX;
 }
@@ -1589,16 +2362,15 @@ static uint32_t fn_decl_line_of(const LangIrFunction *fn) {
   return line;
 }
 
-static const char *llvm_frame_file(const LangIrModule *m, char *buf,
-                                   size_t cap);
-
 static void emit_debug_metadata(const LangIrModule *m, FILE *out,
                                 const DbgInfo *dbg) {
   if (dbg == NULL || !dbg->enabled) {
     return;
   }
   char filebuf[512];
-  const char *file = llvm_frame_file(m, filebuf, sizeof(filebuf));
+  char dirbuf[2048];
+  const char *file = llvm_frame_leaf(m, filebuf, sizeof(filebuf));
+  const char *dir = llvm_frame_dir(m, dirbuf, sizeof(dirbuf));
   fputs("!llvm.dbg.cu = !{!0}\n", out);
   fputs("!llvm.module.flags = !{!2, !3}\n\n", out);
   fputs("!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, "
@@ -1607,30 +2379,13 @@ static void emit_debug_metadata(const LangIrModule *m, FILE *out,
         out);
   fputs("!1 = !DIFile(filename: ", out);
   emit_llvm_md_string(out, file);
-  fputs(", directory: \"\")\n", out);
+  fputs(", directory: ", out);
+  emit_llvm_md_string(out, dir);
+  fputs(")\n", out);
   fputs("!2 = !{i32 7, !\"Dwarf Version\", i32 4}\n", out);
   fputs("!3 = !{i32 2, !\"Debug Info Version\", i32 3}\n", out);
-  fputs("!4 = !{null}\n", out);
-  for (size_t i = 0; i < m->n_funcs; i++) {
-    const LangIrFunction *fn = &m->funcs[i];
-    if (fn->is_extern) {
-      continue;
-    }
-    uint32_t line = fn_decl_line_of(fn);
-    uint32_t sub_ty = dbg_subroutine_id(i);
-    uint32_t sp_id = dbg_subprogram_id(i);
-    char namebuf[256];
-    sanitize_ident(fn->name != NULL ? fn->name : "?", namebuf,
-                   sizeof(namebuf));
-    fprintf(out, "!%u = !DISubroutineType(types: !%u)\n", sub_ty,
-            LANG_LLVM_DBG_ID_NULL_TYPES);
-    fprintf(out, "!%u = distinct !DISubprogram(name: ", sp_id);
-    emit_llvm_md_string(out, namebuf);
-    fprintf(out,
-            ", scope: !%u, file: !%u, line: %u, type: !%u, scopeLine: %u, "
-            "spFlags: DISPFlagDefinition, unit: !%u)\n",
-            LANG_LLVM_DBG_ID_FILE, LANG_LLVM_DBG_ID_FILE, (unsigned)line,
-            sub_ty, (unsigned)line, LANG_LLVM_DBG_ID_CU);
+  if (dbg->meta != NULL && dbg->meta_len > 0u) {
+    (void)fwrite(dbg->meta, 1u, dbg->meta_len, out);
   }
   for (size_t i = 0; i < dbg->n_locs; i++) {
     const DbgLoc *l = &dbg->locs[i];
@@ -1642,23 +2397,8 @@ static void emit_debug_metadata(const LangIrModule *m, FILE *out,
 }
 
 static const char *llvm_frame_file(const LangIrModule *m, char *buf,
-                                    size_t cap) {
-  const char *fallback = "input.lore";
-  if (m == NULL || m->source_path == NULL || m->source_path[0] == '\0' ||
-      cap == 0u) {
-    return fallback;
-  }
-  const char *leaf = m->source_path;
-  for (const char *q = m->source_path; *q != '\0'; q++) {
-    if (*q == '/' || *q == '\\') {
-      leaf = q + 1;
-    }
-  }
-  if (*leaf == '\0' || strlen(leaf) >= cap) {
-    return fallback;
-  }
-  (void)snprintf(buf, cap, "%s", leaf);
-  return buf;
+                                   size_t cap) {
+  return llvm_frame_leaf(m, buf, cap);
 }
 
 static void emit_frame_data(const LangIrModule *m, FILE *out) {
@@ -1788,7 +2528,7 @@ static void emit_bt_meta(const LangIrModule *m, FILE *out) {
   llvm_put64(hdr + 24, (uint64_t)(32u + 48u * n + blob_len));
   fprintf(out, "%%__lang_bt_entry = type { ptr, [40 x i8] }\n");
   fprintf(out,
-          "@__lang_bt_meta = global { [32 x i8], [%zu x %%__lang_bt_entry], "
+          "@__lang_bt_meta = weak global { [32 x i8], [%zu x %%__lang_bt_entry], "
           "[%zu x i8] } { [32 x i8] ",
           n, blob_len);
   emit_cbytes(out, hdr, sizeof(hdr));
@@ -1906,7 +2646,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
     fputs(")", out);
   }
   int use_dbg = dbg != NULL && dbg->enabled;
-  uint32_t fn_scope = use_dbg ? dbg_subprogram_id(fi) : 0u;
+  uint32_t fn_scope = use_dbg ? dbg_subprogram_id(dbg, fi) : 0u;
   if (use_dbg) {
     fprintf(out, " !dbg !%u", (unsigned)fn_scope);
   }
@@ -1940,6 +2680,25 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
     char tb[128];
     type_text(m, fn->param_types[p], tb, sizeof(tb));
     fprintf(out, "  store %s %%a%zu, ptr %%l%zu\n", tb, p, p);
+  }
+  if (use_dbg && dbg->var_ids != NULL && fn->n_locals > 0u) {
+    size_t vbase = dbg->fn_var_base[fi];
+    uint32_t decl_loc =
+        dbg_location_id(dbg, fn_scope, fn_decl_line_of(fn), 1u);
+    for (size_t li = 0; li < fn->n_locals; li++) {
+      uint32_t vid = dbg->var_ids[vbase + li];
+      if (vid == 0u) {
+        continue;
+      }
+      fprintf(out,
+              "  call void @llvm.dbg.declare(metadata ptr %%l%zu, "
+              "metadata !%u, metadata !DIExpression())",
+              li, vid);
+      if (decl_loc != 0u) {
+        fprintf(out, ", !dbg !%u", decl_loc);
+      }
+      fputc('\n', out);
+    }
   }
   fprintf(out, "  call void @lang_rt_frame_push(ptr @__lang_frame_%zu)\n",
           fi);
@@ -3358,6 +4117,7 @@ int lang_emit_llvm_ex(const LangIrModule *mod, FILE *out, int opt_level,
   if (lang_ir_verify_module(mod, issues) != 0) {
     return 1;
   }
+  int library = (flags & LANG_LLVM_EMIT_LIBRARY) != 0u;
   size_t main_idx = SIZE_MAX;
   for (size_t i = 0; i < mod->n_funcs; i++) {
     if (!mod->funcs[i].is_extern && mod->funcs[i].name != NULL &&
@@ -3366,7 +4126,7 @@ int lang_emit_llvm_ex(const LangIrModule *mod, FILE *out, int opt_level,
       break;
     }
   }
-  if (main_idx == SIZE_MAX) {
+  if (main_idx == SIZE_MAX && !library) {
     (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
                             "cannot emit LLVM IR: missing main function");
     return 1;
@@ -3394,8 +4154,11 @@ int lang_emit_llvm_ex(const LangIrModule *mod, FILE *out, int opt_level,
   emit_globals(mod, out);
   emit_extern_decls(mod, out);
   DbgInfo dbg;
-  dbg_info_init(&dbg, (flags & LANG_LLVM_EMIT_DEBUG_INFO) != 0u,
-                mod->n_funcs);
+  dbg_info_init(&dbg, (flags & LANG_LLVM_EMIT_DEBUG_INFO) != 0u, mod);
+  if (dbg.enabled) {
+    fputs("declare void @llvm.dbg.declare(metadata, metadata, metadata)\n\n",
+          out);
+  }
   for (size_t i = 0; i < mod->n_funcs; i++) {
     const LangIrFunction *fn = &mod->funcs[i];
     if (fn->is_extern) {
@@ -3410,7 +4173,14 @@ int lang_emit_llvm_ex(const LangIrModule *mod, FILE *out, int opt_level,
       return 1;
     }
   }
-  /* C ABI entry wrapper: run globals initializer, then language main. */
+  /* C ABI entry wrapper: run globals initializer, then language main.
+   * Library modules (LANG_LLVM_EMIT_LIBRARY, no main function) omit it so
+   * several emitted modules can be linked into one program. */
+  if (main_idx == SIZE_MAX) {
+    emit_debug_metadata(mod, out, &dbg);
+    dbg_info_free(&dbg);
+    return issues->count > before ? 1 : 0;
+  }
   fputs("define i32 @main() {\nentry:\n", out);
   if (mod->has_init) {
     char init_sym[160];
