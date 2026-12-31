@@ -310,17 +310,25 @@ additionally emits deterministic DWARF v4 `.debug_info`, `.debug_abbrev`,
 `.debug_str`, `.eh_frame` and (executables only) `.eh_frame_hdr` metadata:
 
 - `.debug_info` carries one compile unit with `DW_AT_name`,
-  `DW_AT_low_pc`/`DW_AT_high_pc`, deterministic base-type DIEs for scalar
-  types (aggregate/string values use opaque 8-byte address-encoded base
-  types), and one `DW_TAG_subprogram` per source function with
-  `DW_AT_name`, `DW_AT_low_pc`/`DW_AT_high_pc`, `DW_AT_decl_file` (file 1 of
-  `.debug_line`), exact `DW_AT_decl_line` from the IR declaration line,
+  `DW_AT_low_pc`/`DW_AT_high_pc`, deterministic type DIEs built from the IR
+  type table (`DW_TAG_base_type` scalars; `DW_TAG_structure_type` with
+  `DW_TAG_member` children for structs; `DW_TAG_array_type` +
+  `DW_TAG_subrange_type`/`DW_AT_count` + `DW_AT_byte_stride` for arrays;
+  `DW_TAG_enumeration_type` with underlying type and `DW_TAG_enumerator`
+  children for enums; `DW_TAG_structure_type` `str {data: char*, len: u64}`
+  for strings; `DW_TAG_pointer_type` value types for aggregates/strings),
+  and one `DW_TAG_subprogram` per source function with `DW_AT_name`,
+  `DW_AT_low_pc`/`DW_AT_high_pc`, `DW_AT_decl_file` (file 1 of `.debug_line`),
+  exact `DW_AT_decl_line` from the IR declaration line,
   `DW_AT_frame_base` = `DW_OP_call_frame_cfa`, and `DW_AT_type` for non-void
-  returns. Parameters are `DW_TAG_formal_parameter` children and locals are
-  `DW_TAG_variable` children inside a function-body `DW_TAG_lexical_block`;
-  every parameter/local has a `DW_OP_fbreg` location relative to the CFA
-  pointing at its ARM64 frame slot (`sp + outbytes + 8*idx`), plus its type
-  and declaration line;
+  returns resolved through the type pool. Parameters are
+  `DW_TAG_formal_parameter` children and locals are `DW_TAG_variable`
+  children inside a nested chain of `DW_TAG_lexical_block` scopes whose PC
+  ranges are conservative suffix unions of each local's observed live range
+  (nested, non-overlapping siblings, range-aware without a `.debug_loc`
+  section); every parameter/local has a `DW_OP_fbreg` location relative to
+  the CFA pointing at its ARM64 frame slot (`sp + outbytes + 8*idx`), plus
+  its type and declaration line;
 - `.debug_str` is deduplicated and sorted (no timestamps, PIDs, host paths,
   or build IDs); `.debug_abbrev` is a fixed table;
 - `.eh_frame` has one CIE (`sp+0` entry CFA, return address column `x30`) and
@@ -345,7 +353,10 @@ Tests validate `readelf --debug-dump=info,decodedline`, `readelf
 `dwarfdump -i -l -F`, plus a structural `.eh_frame_hdr` binary-search table
 validation against `.eh_frame`, on real compiled objects and executables,
 including the relative/leaf/`input.lore` filename policy and byte-for-byte
-determinism.
+determinism. `tests/backend/test_dwarf_info.py` additionally checks full
+aggregate DIE trees, parameter/return type references, nested lexical-block
+range containment, callee-saved CFI rules, and malformed `.eh_frame_hdr`
+rejection for both the direct x86-64 and ARM64 backends.
 
 ## Tests
 

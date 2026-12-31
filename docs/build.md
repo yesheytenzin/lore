@@ -315,28 +315,54 @@ parallel binary encoder and AT&T GAS textual emitter:
 - `direct_x64_free` releases emitter buffers.
 
 `src/backend/dwarf_info.{h,c}` builds deterministic DWARF v4 compile-unit
-metadata: one `DW_TAG_compile_unit` followed by deterministic `DW_TAG_base_type`
-DIEs (built-in scalar types plus opaque 8-byte address-encoded base types for
-`str` and aggregate values, which the backends represent as words) and one
-`DW_TAG_subprogram` per source function. Subprograms carry `DW_AT_name`,
-`DW_AT_low_pc`/`DW_AT_high_pc`, `DW_AT_decl_file` (file 1 of `.debug_line`),
-`DW_AT_decl_line` (exact declaration line from `LangIrFunction.decl_line`,
-falling back to the first real IR instruction line or 1 for synthetic/empty
-bodies), `DW_AT_frame_base` = `DW_OP_call_frame_cfa`, and `DW_AT_type` for
-non-void return types. Formal parameters and local variables are emitted as
-`DW_TAG_formal_parameter`/`DW_TAG_variable` DIEs with names, source lines,
-type references and location expressions; locals are grouped in a function
-body `DW_TAG_lexical_block` with the function PC range. Locations are
-`DW_OP_fbreg` offsets relative to the CFA for both ARM64 stack slots and the
-direct x86-64 frame/SSA debug home slots (which are maintained on
-prologue parameter initialization and local stores); the builder API also
-supports register location expressions. The builder emits `.debug_abbrev`, a
-deduplicated sorted `.debug_str`, and `.eh_frame` CIE/FDE records. The
-x86-64 CFI uses `rsp+8` at entry with `rip` at CFA-8 and the standard
-`push rbp; mov rsp,rbp` prologue (`rbp+16` body rule); the AArch64 CFI uses
-`sp+0` at entry and the `stp x29,x30,[sp,#-16]!` + stack-adjustment
-prologue (`sp+16`..`sp+16+framesize`, `x29` at CFA-16, `x30` at CFA-8).
-Both emit one FDE with a PC range per source function.
+metadata: one `DW_TAG_compile_unit`, deterministic type DIEs, and one
+`DW_TAG_subprogram` per source function. The direct x86-64 and ARM64 backends
+build a `DwarfTypePool` from `LangIrModule.types` so aggregate kinds are full
+DIE trees instead of opaque base types:
+
+- scalar types are `DW_TAG_base_type` (`bool`, `i32`, `i64`, `u32`, `u64`,
+  `f64`, `char`);
+- aggregate and string values use the backend's 8-byte word representation:
+  the value type is a `DW_TAG_pointer_type` (byte size 8) to the aggregate
+  DIE. Structs are `DW_TAG_structure_type` with `DW_AT_byte_size = 8*fields`
+  and `DW_TAG_member` children carrying names, type references and
+  `DW_AT_data_member_location = 8*k`; fixed arrays are `DW_TAG_array_type`
+  with element type, byte size, `DW_AT_byte_stride = 8` and a
+  `DW_TAG_subrange_type` with `DW_AT_count`; enums are
+  `DW_TAG_enumeration_type` with an underlying signed integer type and
+  `DW_TAG_enumerator` children (`DW_AT_const_value` = variant index); `str`
+  is a `DW_TAG_structure_type` named `str` with `data` (pointer to `char`)
+  and `len` (`u64`) members. Struct member/array element/enum underlying and
+  pointer target references are patched after DIE emission, so the pool may
+  reference forward types deterministically. Callers that supply no pool
+  (for example fast-dev) keep the legacy opaque 8-byte base-type encoding;
+- subprograms carry `DW_AT_name`, `DW_AT_low_pc`/`DW_AT_high_pc`,
+  `DW_AT_decl_file` (file 1 of `.debug_line`), `DW_AT_decl_line` (exact
+  declaration line from `LangIrFunction.decl_line`, falling back to the
+  first real IR instruction line or 1 for synthetic/empty bodies),
+  `DW_AT_frame_base` = `DW_OP_call_frame_cfa`, and `DW_AT_type` resolving to
+  the aggregate/scalar return type. Formal parameters are
+  `DW_TAG_formal_parameter` children with names, declaration lines, resolved
+  types and location expressions. Locals live in nested
+  `DW_TAG_lexical_block` scopes: the direct backends emit a conservative
+  nested chain whose PC ranges are suffix unions of the locals' observed
+  live-range PCs (first/last local reference in the emitted code), so every
+  variable's block contains its live range while sibling blocks never overlap
+  and child ranges stay inside their parent. This is range-aware scoping
+  without requiring a `.debug_loc` section; the builder also accepts an
+  arbitrary nested block tree and a legacy function-body block when no
+  blocks are supplied. Locations are `DW_OP_fbreg` offsets relative to the
+  CFA for both ARM64 stack slots and the direct x86-64 frame/SSA debug home
+  slots (maintained on prologue parameter initialization and local stores);
+  the builder API also supports register location expressions. The builder
+  emits `.debug_abbrev`, a deduplicated sorted `.debug_str`, and `.eh_frame`
+  CIE/FDE records. The x86-64 CFI uses `rsp+8` at entry with `rip` at CFA-8,
+  the `push rbp; mov rsp,rbp` prologue (`rbp+16` body rule), and at the
+  post-prologue PC emits `DW_CFA_offset` rules for each callee-saved register
+  the SSA allocator stored in the frame (at CFA-16-8*k). The AArch64 CFI uses
+  `sp+0` at entry and the `stp x29,x30,[sp,#-16]!` + stack-adjustment
+  prologue (`sp+16`..`sp+16+framesize`, `x29` at CFA-16, `x30` at CFA-8).
+  Both emit one FDE with a PC range per source function.
 
 Addresses follow the `.debug_line` convention (`.text`-relative for objects,
 final virtual addresses for executables) and no relocations are emitted;
@@ -348,7 +374,10 @@ equivalent ARM64 writer helper): version 1 with
 `fde_count_enc = DW_EH_PE_udata4 (0x03)`,
 `table_enc = DW_EH_PE_datarel|sdata4 (0x3b)`, and a binary-search table
 sorted by FDE initial location whose entries point at the matching FDE
-records in `.eh_frame`. `.eh_frame`/`.eh_frame_hdr` executable section
+records in `.eh_frame`. Both header builders validate the CIE shape (version
+1, empty augmentation), reject malformed/truncated records and reject FDEs
+whose CIE pointer does not reference an earlier valid CIE, and reject counts
+or PC/data-relative displacements that do not fit the encoded width. `.eh_frame`/`.eh_frame_hdr` executable section
 headers carry their final virtual addresses so the PC/data-relative encoding
 is self-consistent; the sections remain non-alloc and are not mapped by a
 PT_LOAD, matching the freestanding no-dynamic-unwinder design. Relocatable

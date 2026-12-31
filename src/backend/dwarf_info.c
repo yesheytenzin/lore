@@ -150,6 +150,288 @@ static void buf_patch32(Buf *b, size_t off, uint32_t v)
 }
 
 /* ---------------------------------------------------------------------- */
+/* Type descriptor pool                                                    */
+/* ---------------------------------------------------------------------- */
+
+typedef struct PoolField {
+    char *name;
+    uint32_t type;
+    uint64_t byte_offset;
+} PoolField;
+
+typedef struct PoolValue {
+    char *name;
+    int64_t value;
+} PoolValue;
+
+typedef struct PoolEntry {
+    DwarfTypeKind kind;
+    char *name;
+    uint32_t target; /* POINTER */
+    uint32_t elem;   /* ARRAY */
+    int64_t len;     /* ARRAY */
+    uint32_t underlying; /* ENUM */
+    PoolField *fields;
+    size_t n_fields;
+    PoolValue *values;
+    size_t n_values;
+} PoolEntry;
+
+struct DwarfTypePool {
+    PoolEntry *v;
+    size_t n;
+    size_t cap;
+};
+
+static char *pool_strdup(const char *s)
+{
+    if (s == NULL) {
+        return NULL;
+    }
+    size_t n = strlen(s) + 1u;
+    char *p = (char *)malloc(n);
+    if (p != NULL) {
+        memcpy(p, s, n);
+    }
+    return p;
+}
+
+static void pool_entry_clear(PoolEntry *e)
+{
+    free(e->name);
+    for (size_t i = 0u; i < e->n_fields; i++) {
+        free(e->fields[i].name);
+    }
+    free(e->fields);
+    for (size_t i = 0u; i < e->n_values; i++) {
+        free(e->values[i].name);
+    }
+    free(e->values);
+    memset(e, 0, sizeof(*e));
+}
+
+DwarfTypePool *dwarf_type_pool_new(void)
+{
+    return (DwarfTypePool *)calloc(1u, sizeof(DwarfTypePool));
+}
+
+void dwarf_type_pool_free(DwarfTypePool *pool)
+{
+    if (pool == NULL) {
+        return;
+    }
+    for (size_t i = 0u; i < pool->n; i++) {
+        pool_entry_clear(&pool->v[i]);
+    }
+    free(pool->v);
+    free(pool);
+}
+
+size_t dwarf_type_pool_count(const DwarfTypePool *pool)
+{
+    return pool == NULL ? 0u : pool->n;
+}
+
+uint32_t dwarf_type_pool_alloc(DwarfTypePool *pool, DwarfTypeKind kind,
+                               const char *name)
+{
+    if (pool == NULL || pool->n >= UINT32_MAX - 1u) {
+        return 0u;
+    }
+    if (pool->n == pool->cap) {
+        size_t nc = pool->cap == 0u ? 16u : pool->cap * 2u;
+        PoolEntry *grown =
+            (PoolEntry *)realloc(pool->v, nc * sizeof(PoolEntry));
+        if (grown == NULL) {
+            return 0u;
+        }
+        pool->v = grown;
+        pool->cap = nc;
+    }
+    PoolEntry *e = &pool->v[pool->n];
+    memset(e, 0, sizeof(*e));
+    e->kind = kind;
+    if (name != NULL && name[0] != '\0') {
+        e->name = pool_strdup(name);
+        if (e->name == NULL) {
+            return 0u;
+        }
+    }
+    pool->n++;
+    return (uint32_t)pool->n;
+}
+
+static int pool_valid_index(const DwarfTypePool *pool, uint32_t index)
+{
+    return pool != NULL && index >= 1u && (size_t)index <= pool->n;
+}
+
+int dwarf_type_pool_set_pointer(DwarfTypePool *pool, uint32_t index,
+                                uint32_t target)
+{
+    if (!pool_valid_index(pool, index)) {
+        return -1;
+    }
+    if (target != 0u && !pool_valid_index(pool, target)) {
+        return -1;
+    }
+    PoolEntry *e = &pool->v[index - 1u];
+    e->kind = DWARF_TYPE_POINTER;
+    e->target = target;
+    return 0;
+}
+
+int dwarf_type_pool_set_array(DwarfTypePool *pool, uint32_t index,
+                              uint32_t elem, int64_t len)
+{
+    if (!pool_valid_index(pool, index) || !pool_valid_index(pool, elem)) {
+        return -1;
+    }
+    PoolEntry *e = &pool->v[index - 1u];
+    e->kind = DWARF_TYPE_ARRAY;
+    e->elem = elem;
+    e->len = len;
+    return 0;
+}
+
+int dwarf_type_pool_set_fields(DwarfTypePool *pool, uint32_t index,
+                               const DwarfFieldInfo *fields,
+                               size_t n_fields)
+{
+    if (!pool_valid_index(pool, index)) {
+        return -1;
+    }
+    if (n_fields > 0u && fields == NULL) {
+        return -1;
+    }
+    for (size_t i = 0u; i < n_fields; i++) {
+        if (fields[i].type != 0u && !pool_valid_index(pool, fields[i].type)) {
+            return -1;
+        }
+    }
+    PoolEntry *e = &pool->v[index - 1u];
+    PoolField *copy = NULL;
+    if (n_fields > 0u) {
+        copy = (PoolField *)calloc(n_fields, sizeof(PoolField));
+        if (copy == NULL) {
+            return -1;
+        }
+        for (size_t i = 0u; i < n_fields; i++) {
+            copy[i].type = fields[i].type;
+            copy[i].byte_offset = fields[i].byte_offset;
+            copy[i].name = fields[i].name != NULL
+                               ? pool_strdup(fields[i].name)
+                               : NULL;
+            if (fields[i].name != NULL && copy[i].name == NULL) {
+                for (size_t j = 0u; j < i; j++) {
+                    free(copy[j].name);
+                }
+                free(copy);
+                return -1;
+            }
+        }
+    }
+    for (size_t i = 0u; i < e->n_fields; i++) {
+        free(e->fields[i].name);
+    }
+    free(e->fields);
+    e->fields = copy;
+    e->n_fields = n_fields;
+    e->kind = DWARF_TYPE_STRUCT;
+    return 0;
+}
+
+int dwarf_type_pool_set_enum(DwarfTypePool *pool, uint32_t index,
+                             uint32_t underlying,
+                             const DwarfEnumValueInfo *values,
+                             size_t n_values)
+{
+    if (!pool_valid_index(pool, index)) {
+        return -1;
+    }
+    if (underlying != 0u && !pool_valid_index(pool, underlying)) {
+        return -1;
+    }
+    if (n_values > 0u && values == NULL) {
+        return -1;
+    }
+    PoolEntry *e = &pool->v[index - 1u];
+    PoolValue *copy = NULL;
+    if (n_values > 0u) {
+        copy = (PoolValue *)calloc(n_values, sizeof(PoolValue));
+        if (copy == NULL) {
+            return -1;
+        }
+        for (size_t i = 0u; i < n_values; i++) {
+            copy[i].value = values[i].value;
+            copy[i].name = values[i].name != NULL
+                               ? pool_strdup(values[i].name)
+                               : NULL;
+            if (values[i].name != NULL && copy[i].name == NULL) {
+                for (size_t j = 0u; j < i; j++) {
+                    free(copy[j].name);
+                }
+                free(copy);
+                return -1;
+            }
+        }
+    }
+    for (size_t i = 0u; i < e->n_values; i++) {
+        free(e->values[i].name);
+    }
+    free(e->values);
+    e->values = copy;
+    e->n_values = n_values;
+    e->underlying = underlying;
+    e->kind = DWARF_TYPE_ENUM;
+    return 0;
+}
+
+uint32_t dwarf_type_pool_add_pointer(DwarfTypePool *pool, uint32_t target)
+{
+    uint32_t idx = dwarf_type_pool_alloc(pool, DWARF_TYPE_POINTER, NULL);
+    if (idx != 0u && dwarf_type_pool_set_pointer(pool, idx, target) != 0) {
+        return 0u;
+    }
+    return idx;
+}
+
+uint32_t dwarf_type_pool_add_array(DwarfTypePool *pool, uint32_t elem,
+                                   int64_t len)
+{
+    uint32_t idx = dwarf_type_pool_alloc(pool, DWARF_TYPE_ARRAY, NULL);
+    if (idx != 0u && dwarf_type_pool_set_array(pool, idx, elem, len) != 0) {
+        return 0u;
+    }
+    return idx;
+}
+
+uint32_t dwarf_type_pool_add_struct(DwarfTypePool *pool, const char *name,
+                                    const DwarfFieldInfo *fields,
+                                    size_t n_fields)
+{
+    uint32_t idx = dwarf_type_pool_alloc(pool, DWARF_TYPE_STRUCT, name);
+    if (idx != 0u &&
+        dwarf_type_pool_set_fields(pool, idx, fields, n_fields) != 0) {
+        return 0u;
+    }
+    return idx;
+}
+
+uint32_t dwarf_type_pool_add_enum(DwarfTypePool *pool, const char *name,
+                                  uint32_t underlying,
+                                  const DwarfEnumValueInfo *values,
+                                  size_t n_values)
+{
+    uint32_t idx = dwarf_type_pool_alloc(pool, DWARF_TYPE_ENUM, name);
+    if (idx != 0u &&
+        dwarf_type_pool_set_enum(pool, idx, underlying, values, n_values) != 0) {
+        return 0u;
+    }
+    return idx;
+}
+
+/* ---------------------------------------------------------------------- */
 /* Deterministic sorted/deduplicated .debug_str table                     */
 /* ---------------------------------------------------------------------- */
 
@@ -272,6 +554,13 @@ static int strtable_offset(const StrTable *st, const char *s, uint32_t *out)
 #define DW_TAG_FORMAL_PARAMETER 0x05u
 #define DW_TAG_VARIABLE 0x34u
 #define DW_TAG_LEXICAL_BLOCK 0x0bu
+#define DW_TAG_STRUCTURE_TYPE 0x13u
+#define DW_TAG_MEMBER 0x0du
+#define DW_TAG_ARRAY_TYPE 0x01u
+#define DW_TAG_SUBRANGE_TYPE 0x21u
+#define DW_TAG_ENUMERATION_TYPE 0x04u
+#define DW_TAG_ENUMERATOR 0x28u
+#define DW_TAG_POINTER_TYPE 0x0fu
 #define DW_AT_NAME 0x03u
 #define DW_AT_STMT_LIST 0x10u
 #define DW_AT_LOW_PC 0x11u
@@ -286,12 +575,17 @@ static int strtable_offset(const StrTable *st, const char *s, uint32_t *out)
 #define DW_AT_LOCATION 0x02u
 #define DW_AT_TYPE 0x49u
 #define DW_AT_FRAME_BASE 0x40u
+#define DW_AT_DATA_MEMBER_LOCATION 0x38u
+#define DW_AT_COUNT 0x37u
+#define DW_AT_CONST_VALUE 0x1cu
+#define DW_AT_BYTE_STRIDE 0x51u
 
 #define DW_FORM_ADDR 0x01u
 #define DW_FORM_DATA8 0x07u
 #define DW_FORM_DATA1 0x0bu
 #define DW_FORM_STRP 0x0eu
 #define DW_FORM_UDATA 0x0fu
+#define DW_FORM_SDATA 0x0du
 #define DW_FORM_REF4 0x13u
 #define DW_FORM_SEC_OFFSET 0x17u
 #define DW_FORM_EXPRLOC 0x18u
@@ -300,7 +594,9 @@ static int strtable_offset(const StrTable *st, const char *s, uint32_t *out)
 #define DW_ATE_BOOLEAN 0x02u
 #define DW_ATE_FLOAT 0x04u
 #define DW_ATE_SIGNED 0x05u
+#define DW_ATE_SIGNED_CHAR 0x06u
 #define DW_ATE_UNSIGNED 0x07u
+#define DW_ATE_UNSIGNED_CHAR 0x08u
 
 #define DW_OP_FBREG 0x91u
 #define DW_OP_REG0 0x50u
@@ -315,6 +611,16 @@ static int strtable_offset(const StrTable *st, const char *s, uint32_t *out)
 #define DWARF_ABBREV_VAR_LOC 7u
 #define DWARF_ABBREV_VAR_NO_LOC 8u
 #define DWARF_ABBREV_LEXICAL_BLOCK 9u
+#define DWARF_ABBREV_STRUCT_TYPE 10u
+#define DWARF_ABBREV_MEMBER 11u
+#define DWARF_ABBREV_ARRAY_TYPE 12u
+#define DWARF_ABBREV_SUBRANGE 13u
+#define DWARF_ABBREV_SUBRANGE_EMPTY 17u
+#define DWARF_ABBREV_ENUM_TYPE 14u
+#define DWARF_ABBREV_ENUM_TYPE_NO_UNDER 19u
+#define DWARF_ABBREV_ENUMERATOR 15u
+#define DWARF_ABBREV_POINTER_TYPE 16u
+#define DWARF_ABBREV_POINTER_TYPE_NO_TARGET 18u
 
 static const char *dwarf_type_name(const DwarfType *t)
 {
@@ -345,6 +651,10 @@ static const char *dwarf_type_name(const DwarfType *t)
         return (t->name != NULL && t->name[0] != '\0') ? t->name : "struct";
     case DWARF_TYPE_ENUM:
         return (t->name != NULL && t->name[0] != '\0') ? t->name : "enum";
+    case DWARF_TYPE_CHAR:
+        return "char";
+    case DWARF_TYPE_POINTER:
+        return (t->name != NULL && t->name[0] != '\0') ? t->name : "ptr";
     case DWARF_TYPE_OPAQUE:
     default:
         return (t->name != NULL && t->name[0] != '\0') ? t->name : "opaque";
@@ -353,7 +663,13 @@ static const char *dwarf_type_name(const DwarfType *t)
 
 static int dwarf_type_is_emitted(const DwarfType *t)
 {
-    return t != NULL && t->kind != DWARF_TYPE_NONE &&
+    if (t == NULL) {
+        return 0;
+    }
+    if (t->type_index != 0u) {
+        return t->kind != DWARF_TYPE_NONE && t->kind != DWARF_TYPE_VOID;
+    }
+    return t->kind != DWARF_TYPE_NONE &&
            t->kind != DWARF_TYPE_VOID && dwarf_type_name(t) != NULL;
 }
 
@@ -370,6 +686,10 @@ static uint8_t dwarf_type_encoding(DwarfTypeKind kind)
         return DW_ATE_UNSIGNED;
     case DWARF_TYPE_F64:
         return DW_ATE_FLOAT;
+    case DWARF_TYPE_CHAR:
+        return DW_ATE_SIGNED_CHAR;
+    case DWARF_TYPE_POINTER:
+        return DW_ATE_ADDRESS;
     case DWARF_TYPE_STR:
     case DWARF_TYPE_ARRAY:
     case DWARF_TYPE_STRUCT:
@@ -384,6 +704,7 @@ static uint8_t dwarf_type_size(DwarfTypeKind kind)
 {
     switch (kind) {
     case DWARF_TYPE_BOOL:
+    case DWARF_TYPE_CHAR:
         return 1u;
     case DWARF_TYPE_I32:
     case DWARF_TYPE_U32:
@@ -391,6 +712,7 @@ static uint8_t dwarf_type_size(DwarfTypeKind kind)
     case DWARF_TYPE_I64:
     case DWARF_TYPE_U64:
     case DWARF_TYPE_F64:
+    case DWARF_TYPE_POINTER:
         return 8u;
     case DWARF_TYPE_STR:
     case DWARF_TYPE_ARRAY:
@@ -607,6 +929,86 @@ static int build_abbrev(Buf *out)
     if (add_abbrev_attr(out, DW_AT_HIGH_PC, DW_FORM_DATA8) != 0) return -1;
     if (abbrev_end(out) != 0) return -1;
 
+    /* Abbrev 10: DW_TAG_structure_type with member children. */
+    if (abbrev_begin(out, DWARF_ABBREV_STRUCT_TYPE, DW_TAG_STRUCTURE_TYPE,
+                     1u) != 0) {
+        return -1;
+    }
+    if (add_abbrev_attr(out, DW_AT_NAME, DW_FORM_STRP) != 0) return -1;
+    if (add_abbrev_attr(out, DW_AT_BYTE_SIZE, DW_FORM_UDATA) != 0) return -1;
+    if (abbrev_end(out) != 0) return -1;
+
+    /* Abbrev 11: DW_TAG_member (name, type, byte offset). */
+    if (abbrev_begin(out, DWARF_ABBREV_MEMBER, DW_TAG_MEMBER, 0u) != 0)
+        return -1;
+    if (add_abbrev_attr(out, DW_AT_NAME, DW_FORM_STRP) != 0) return -1;
+    if (add_abbrev_attr(out, DW_AT_TYPE, DW_FORM_REF4) != 0) return -1;
+    if (add_abbrev_attr(out, DW_AT_DATA_MEMBER_LOCATION, DW_FORM_UDATA) != 0)
+        return -1;
+    if (abbrev_end(out) != 0) return -1;
+
+    /* Abbrev 12/17: DW_TAG_array_type with children and optional subrange. */
+    if (abbrev_begin(out, DWARF_ABBREV_ARRAY_TYPE, DW_TAG_ARRAY_TYPE, 1u) != 0)
+        return -1;
+    if (add_abbrev_attr(out, DW_AT_TYPE, DW_FORM_REF4) != 0) return -1;
+    if (add_abbrev_attr(out, DW_AT_BYTE_SIZE, DW_FORM_UDATA) != 0) return -1;
+    if (add_abbrev_attr(out, DW_AT_BYTE_STRIDE, DW_FORM_UDATA) != 0) return -1;
+    if (abbrev_end(out) != 0) return -1;
+
+    if (abbrev_begin(out, DWARF_ABBREV_SUBRANGE, DW_TAG_SUBRANGE_TYPE, 0u) !=
+        0) {
+        return -1;
+    }
+    if (add_abbrev_attr(out, DW_AT_COUNT, DW_FORM_UDATA) != 0) return -1;
+    if (abbrev_end(out) != 0) return -1;
+
+    if (abbrev_begin(out, DWARF_ABBREV_SUBRANGE_EMPTY, DW_TAG_SUBRANGE_TYPE,
+                     0u) != 0) {
+        return -1;
+    }
+    if (abbrev_end(out) != 0) return -1;
+
+    /* Abbrevs 14/19: DW_TAG_enumeration_type with enumerator children. */
+    if (abbrev_begin(out, DWARF_ABBREV_ENUM_TYPE, DW_TAG_ENUMERATION_TYPE,
+                     1u) != 0) {
+        return -1;
+    }
+    if (add_abbrev_attr(out, DW_AT_NAME, DW_FORM_STRP) != 0) return -1;
+    if (add_abbrev_attr(out, DW_AT_BYTE_SIZE, DW_FORM_UDATA) != 0) return -1;
+    if (add_abbrev_attr(out, DW_AT_TYPE, DW_FORM_REF4) != 0) return -1;
+    if (abbrev_end(out) != 0) return -1;
+
+    if (abbrev_begin(out, DWARF_ABBREV_ENUM_TYPE_NO_UNDER,
+                     DW_TAG_ENUMERATION_TYPE, 1u) != 0) {
+        return -1;
+    }
+    if (add_abbrev_attr(out, DW_AT_NAME, DW_FORM_STRP) != 0) return -1;
+    if (add_abbrev_attr(out, DW_AT_BYTE_SIZE, DW_FORM_UDATA) != 0) return -1;
+    if (abbrev_end(out) != 0) return -1;
+
+    /* Abbrev 15: DW_TAG_enumerator (name, signed const value). */
+    if (abbrev_begin(out, DWARF_ABBREV_ENUMERATOR, DW_TAG_ENUMERATOR, 0u) != 0)
+        return -1;
+    if (add_abbrev_attr(out, DW_AT_NAME, DW_FORM_STRP) != 0) return -1;
+    if (add_abbrev_attr(out, DW_AT_CONST_VALUE, DW_FORM_SDATA) != 0) return -1;
+    if (abbrev_end(out) != 0) return -1;
+
+    /* Abbrevs 16/18: DW_TAG_pointer_type with optional target type. */
+    if (abbrev_begin(out, DWARF_ABBREV_POINTER_TYPE, DW_TAG_POINTER_TYPE,
+                     0u) != 0) {
+        return -1;
+    }
+    if (add_abbrev_attr(out, DW_AT_BYTE_SIZE, DW_FORM_UDATA) != 0) return -1;
+    if (add_abbrev_attr(out, DW_AT_TYPE, DW_FORM_REF4) != 0) return -1;
+    if (abbrev_end(out) != 0) return -1;
+
+    if (abbrev_begin(out, DWARF_ABBREV_POINTER_TYPE_NO_TARGET,
+                     DW_TAG_POINTER_TYPE, 0u) != 0) {
+        return -1;
+    }
+    if (add_abbrev_attr(out, DW_AT_BYTE_SIZE, DW_FORM_UDATA) != 0) return -1;
+    if (abbrev_end(out) != 0) return -1;
+
     /* End of abbreviation table. */
     if (buf_u8(out, 0u) != 0) return -1;
     return out->oom ? -1 : 0;
@@ -685,9 +1087,86 @@ static void collect_var_type(DwarfTypeList *types, const DwarfType *t)
     }
 }
 
+typedef struct {
+    size_t off;
+    uint32_t target;
+} TypePatch;
+
+typedef struct {
+    TypePatch *v;
+    size_t n;
+    size_t cap;
+    int oom;
+} PatchList;
+
+static void patch_list_free(PatchList *pl)
+{
+    free(pl->v);
+    memset(pl, 0, sizeof(*pl));
+}
+
+static int patch_list_add(PatchList *pl, size_t off, uint32_t target)
+{
+    if (pl->n == pl->cap) {
+        size_t nc = pl->cap == 0u ? 16u : pl->cap * 2u;
+        TypePatch *grown =
+            (TypePatch *)realloc(pl->v, nc * sizeof(TypePatch));
+        if (grown == NULL) {
+            pl->oom = 1;
+            return -1;
+        }
+        pl->v = grown;
+        pl->cap = nc;
+    }
+    pl->v[pl->n].off = off;
+    pl->v[pl->n].target = target;
+    pl->n++;
+    return 0;
+}
+
+typedef struct {
+    const DwarfTypePool *pool;
+    const uint32_t *pool_offsets; /* 1-based, size pool count + 1 */
+    const DwarfTypeList *legacy;
+    const uint32_t *legacy_offsets;
+} TypeEmitCtx;
+
+static int type_pool_has(const TypeEmitCtx *ctx, const DwarfType *t)
+{
+    if (ctx->pool == NULL || t == NULL || t->type_index == 0u) {
+        return 0;
+    }
+    return (size_t)t->type_index <= dwarf_type_pool_count(ctx->pool);
+}
+
+static int type_ctx_lookup(const TypeEmitCtx *ctx, const DwarfType *t,
+                           uint32_t *out_off)
+{
+    if (type_pool_has(ctx, t)) {
+        uint32_t off = ctx->pool_offsets[t->type_index];
+        if (off == UINT32_MAX) {
+            return -1;
+        }
+        *out_off = off;
+        return 0;
+    }
+    if (ctx->legacy != NULL && ctx->legacy_offsets != NULL) {
+        size_t tidx = 0u;
+        if (type_list_find(ctx->legacy, t, &tidx) != 0) {
+            return -1;
+        }
+        uint32_t off = ctx->legacy_offsets[tidx];
+        if (off == UINT32_MAX) {
+            return -1;
+        }
+        *out_off = off;
+        return 0;
+    }
+    return -1;
+}
+
 static int emit_info_var(Buf *out, const StrTable *st,
-                         const DwarfTypeList *types,
-                         const uint32_t *type_offsets,
+                         const TypeEmitCtx *ctx,
                          const DwarfVarInfo *v, uint32_t decl_file,
                          uint32_t fallback_line, int is_param)
 {
@@ -700,12 +1179,12 @@ static int emit_info_var(Buf *out, const StrTable *st,
     }
     DwarfType t = v->type;
     if (!dwarf_type_is_emitted(&t)) {
+        memset(&t, 0, sizeof(t));
         t.kind = DWARF_TYPE_OPAQUE;
         t.name = "void";
     }
-    size_t tidx = 0u;
-    if (type_list_find(types, &t, &tidx) != 0 ||
-        type_offsets[tidx] == UINT32_MAX) {
+    uint32_t type_off = 0u;
+    if (type_ctx_lookup(ctx, &t, &type_off) != 0) {
         return -1;
     }
     uint32_t line = v->decl_line == 0u ? fallback_line : v->decl_line;
@@ -725,8 +1204,296 @@ static int emit_info_var(Buf *out, const StrTable *st,
     if (buf_u32(out, off_name) != 0) return -1;
     if (buf_uleb(out, decl_file) != 0) return -1;
     if (buf_uleb(out, line) != 0) return -1;
-    if (buf_u32(out, type_offsets[tidx]) != 0) return -1;
+    if (buf_u32(out, type_off) != 0) return -1;
     if (with_loc && write_location_expr(out, &v->loc) != 0) return -1;
+    return 0;
+}
+
+static const char *pool_entry_name(const PoolEntry *e)
+{
+    if (e->name != NULL && e->name[0] != '\0') {
+        return e->name;
+    }
+    switch (e->kind) {
+    case DWARF_TYPE_BOOL:
+        return "bool";
+    case DWARF_TYPE_I32:
+        return "i32";
+    case DWARF_TYPE_I64:
+        return "i64";
+    case DWARF_TYPE_U32:
+        return "u32";
+    case DWARF_TYPE_U64:
+        return "u64";
+    case DWARF_TYPE_F64:
+        return "f64";
+    case DWARF_TYPE_CHAR:
+        return "char";
+    case DWARF_TYPE_STR:
+        return "str";
+    case DWARF_TYPE_STRUCT:
+        return "struct";
+    case DWARF_TYPE_ARRAY:
+        return "array";
+    case DWARF_TYPE_ENUM:
+        return "enum";
+    case DWARF_TYPE_POINTER:
+        return "ptr";
+    case DWARF_TYPE_OPAQUE:
+    default:
+        return "opaque";
+    }
+}
+
+static uint32_t pool_entry_str(const StrTable *st, const PoolEntry *e)
+{
+    uint32_t off = 0u;
+    if (strtable_offset(st, pool_entry_name(e), &off) != 0) {
+        return UINT32_MAX;
+    }
+    return off;
+}
+
+static uint32_t member_name_str(const StrTable *st, const char *name)
+{
+    uint32_t off = 0u;
+    if (name == NULL || name[0] == '\0') {
+        return 0u;
+    }
+    if (strtable_offset(st, name, &off) != 0) {
+        return UINT32_MAX;
+    }
+    return off;
+}
+
+/* Emit a DW_TAG_member child referencing a pool type, patched later. */
+static int emit_member_ref(Buf *out, PatchList *patches, uint32_t type_idx)
+{
+    if (type_idx == 0u) {
+        return -1;
+    }
+    size_t off = out->len;
+    if (buf_u32(out, 0u) != 0) {
+        return -1;
+    }
+    return patch_list_add(patches, off, type_idx);
+}
+
+static int emit_pool_types(const DwarfInfoModule *mod, const StrTable *st,
+                           Buf *out, size_t unit_start,
+                           uint32_t *pool_offsets)
+{
+    const DwarfTypePool *pool = mod->type_pool;
+    size_t n = dwarf_type_pool_count(pool);
+    PatchList patches;
+    memset(&patches, 0, sizeof(patches));
+    int rc = 0;
+    for (size_t i = 0u; i < n && rc == 0; i++) {
+        const PoolEntry *e = &pool->v[i];
+        uint32_t idx = (uint32_t)(i + 1u);
+        size_t die_off = out->len;
+        if (die_off - unit_start > UINT32_MAX) {
+            rc = -1;
+            break;
+        }
+        pool_offsets[idx] = (uint32_t)(die_off - unit_start);
+        switch (e->kind) {
+        case DWARF_TYPE_STRUCT: {
+            uint32_t off_name = pool_entry_str(st, e);
+            if (off_name == UINT32_MAX) {
+                rc = -1;
+                break;
+            }
+            uint64_t bytes = e->n_fields == 0u
+                                 ? 8u
+                                 : 8u * (uint64_t)e->n_fields;
+            if (buf_uleb(out, DWARF_ABBREV_STRUCT_TYPE) != 0 ||
+                buf_u32(out, off_name) != 0 || buf_uleb(out, bytes) != 0) {
+                rc = -1;
+                break;
+            }
+            for (size_t k = 0u; k < e->n_fields && rc == 0; k++) {
+                const PoolField *f = &e->fields[k];
+                uint32_t foff = member_name_str(st, f->name);
+                if (foff == UINT32_MAX ||
+                    buf_uleb(out, DWARF_ABBREV_MEMBER) != 0 ||
+                    buf_u32(out, foff) != 0 ||
+                    emit_member_ref(out, &patches, f->type) != 0 ||
+                    buf_uleb(out, f->byte_offset) != 0) {
+                    rc = -1;
+                    break;
+                }
+            }
+            if (rc == 0 && buf_u8(out, 0u) != 0) {
+                rc = -1;
+            }
+            break;
+        }
+        case DWARF_TYPE_ARRAY: {
+            uint64_t bytes =
+                e->len > 0 ? 8u * (uint64_t)e->len : 8u;
+            if (buf_uleb(out, DWARF_ABBREV_ARRAY_TYPE) != 0 ||
+                emit_member_ref(out, &patches, e->elem) != 0 ||
+                buf_uleb(out, bytes) != 0 || buf_uleb(out, 8u) != 0) {
+                rc = -1;
+                break;
+            }
+            if (e->len >= 0) {
+                if (buf_uleb(out, DWARF_ABBREV_SUBRANGE) != 0 ||
+                    buf_uleb(out, (uint64_t)e->len) != 0) {
+                    rc = -1;
+                    break;
+                }
+            } else if (buf_uleb(out, DWARF_ABBREV_SUBRANGE_EMPTY) != 0) {
+                rc = -1;
+                break;
+            }
+            if (rc == 0 && buf_u8(out, 0u) != 0) {
+                rc = -1;
+            }
+            break;
+        }
+        case DWARF_TYPE_ENUM: {
+            uint32_t off_name = pool_entry_str(st, e);
+            if (off_name == UINT32_MAX) {
+                rc = -1;
+                break;
+            }
+            uint32_t abbrev = e->underlying != 0u
+                                  ? DWARF_ABBREV_ENUM_TYPE
+                                  : DWARF_ABBREV_ENUM_TYPE_NO_UNDER;
+            if (buf_uleb(out, abbrev) != 0 || buf_u32(out, off_name) != 0 ||
+                buf_uleb(out, 8u) != 0) {
+                rc = -1;
+                break;
+            }
+            if (e->underlying != 0u &&
+                emit_member_ref(out, &patches, e->underlying) != 0) {
+                rc = -1;
+                break;
+            }
+            for (size_t k = 0u; k < e->n_values && rc == 0; k++) {
+                const PoolValue *ev = &e->values[k];
+                uint32_t evoff = member_name_str(st, ev->name);
+                if (evoff == UINT32_MAX ||
+                    buf_uleb(out, DWARF_ABBREV_ENUMERATOR) != 0 ||
+                    buf_u32(out, evoff) != 0 ||
+                    buf_sleb(out, ev->value) != 0) {
+                    rc = -1;
+                    break;
+                }
+            }
+            if (rc == 0 && buf_u8(out, 0u) != 0) {
+                rc = -1;
+            }
+            break;
+        }
+        case DWARF_TYPE_POINTER: {
+            if (e->target != 0u) {
+                if (buf_uleb(out, DWARF_ABBREV_POINTER_TYPE) != 0 ||
+                    buf_uleb(out, 8u) != 0 ||
+                    emit_member_ref(out, &patches, e->target) != 0) {
+                    rc = -1;
+                    break;
+                }
+            } else if (buf_uleb(out, DWARF_ABBREV_POINTER_TYPE_NO_TARGET) !=
+                           0 ||
+                       buf_uleb(out, 8u) != 0) {
+                rc = -1;
+                break;
+            }
+            break;
+        }
+        default: {
+            uint32_t off_name = pool_entry_str(st, e);
+            if (off_name == UINT32_MAX) {
+                rc = -1;
+                break;
+            }
+            if (buf_uleb(out, DWARF_ABBREV_BASE_TYPE) != 0 ||
+                buf_u32(out, off_name) != 0 ||
+                buf_u8(out, dwarf_type_encoding(e->kind)) != 0 ||
+                buf_u8(out, dwarf_type_size(e->kind)) != 0) {
+                rc = -1;
+                break;
+            }
+            break;
+        }
+        }
+    }
+    for (size_t i = 0u; rc == 0 && i < patches.n; i++) {
+        uint32_t target = patches.v[i].target;
+        if (target == 0u || (size_t)target > n ||
+            pool_offsets[target] == UINT32_MAX) {
+            rc = -1;
+            break;
+        }
+        buf_patch32(out, patches.v[i].off, pool_offsets[target]);
+        if (out->oom) {
+            rc = -1;
+        }
+    }
+    if (patches.oom) {
+        rc = -1;
+    }
+    patch_list_free(&patches);
+    return rc;
+}
+
+static int emit_legacy_types(const StrTable *st, const DwarfTypeList *types,
+                             Buf *out, size_t unit_start,
+                             uint32_t *type_offsets)
+{
+    for (size_t i = 0u; i < types->n; i++) {
+        const DwarfTypeEntry *te = &types->v[i];
+        uint32_t off_name = 0u;
+        if (strtable_offset(st, te->name, &off_name) != 0) {
+            return -1;
+        }
+        size_t die_off = out->len;
+        if (die_off - unit_start > UINT32_MAX) {
+            return -1;
+        }
+        type_offsets[i] = (uint32_t)(die_off - unit_start);
+        if (buf_uleb(out, DWARF_ABBREV_BASE_TYPE) != 0 ||
+            buf_u32(out, off_name) != 0 ||
+            buf_u8(out, dwarf_type_encoding(te->kind)) != 0 ||
+            buf_u8(out, dwarf_type_size(te->kind)) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int emit_lex_blocks(Buf *out, const StrTable *st,
+                           const TypeEmitCtx *ctx,
+                           const DwarfLexBlock *blocks, size_t n_blocks,
+                           uint32_t decl_file, uint32_t decl_line)
+{
+    for (size_t i = 0u; i < n_blocks; i++) {
+        const DwarfLexBlock *b = &blocks[i];
+        if (b == NULL || b->high_pc <= b->low_pc) {
+            continue;
+        }
+        if (buf_uleb(out, DWARF_ABBREV_LEXICAL_BLOCK) != 0 ||
+            buf_u64(out, b->low_pc) != 0 ||
+            buf_u64(out, b->high_pc - b->low_pc) != 0) {
+            return -1;
+        }
+        for (size_t k = 0u; k < b->n_vars; k++) {
+            if (emit_info_var(out, st, ctx, &b->vars[k], decl_file,
+                              decl_line, 0) != 0) {
+                return -1;
+            }
+        }
+        if (emit_lex_blocks(out, st, ctx, b->children, b->n_children,
+                            decl_file, decl_line) != 0) {
+            return -1;
+        }
+        if (buf_u8(out, 0u) != 0) {
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -770,36 +1537,39 @@ static int build_info(const DwarfInfoModule *mod, const StrTable *st,
     if (buf_u32(out, 0u) != 0) return -1; /* stmt_list = .debug_line+0 */
 
     /* Emit deterministic type DIEs and record their CU-relative offsets. */
+    size_t n_pool = dwarf_type_pool_count(mod->type_pool);
+    uint32_t *pool_offsets = NULL;
+    int rc = 0;
+    if (n_pool > 0u) {
+        pool_offsets = (uint32_t *)malloc((n_pool + 1u) * sizeof(uint32_t));
+        if (pool_offsets == NULL) {
+            return -1;
+        }
+        for (size_t i = 0u; i <= n_pool; i++) {
+            pool_offsets[i] = UINT32_MAX;
+        }
+        if (emit_pool_types(mod, st, out, unit_start, pool_offsets) != 0) {
+            rc = -1;
+        }
+    }
     uint32_t *type_offsets = NULL;
-    if (types->n > 0u) {
+    if (rc == 0 && types->n > 0u) {
         type_offsets = (uint32_t *)malloc(types->n * sizeof(uint32_t));
         if (type_offsets == NULL) {
-            return -1;
+            rc = -1;
+        } else if (emit_legacy_types(st, types, out, unit_start,
+                                     type_offsets) != 0) {
+            rc = -1;
         }
     }
-    for (size_t i = 0u; i < types->n; i++) {
-        const DwarfTypeEntry *te = &types->v[i];
-        uint32_t off_name = 0u;
-        if (strtable_offset(st, te->name, &off_name) != 0) {
-            free(type_offsets);
-            return -1;
-        }
-        size_t die_off = out->len;
-        if (die_off - unit_start > UINT32_MAX) {
-            free(type_offsets);
-            return -1;
-        }
-        type_offsets[i] = (uint32_t)(die_off - unit_start);
-        if (buf_uleb(out, DWARF_ABBREV_BASE_TYPE) != 0 ||
-            buf_u32(out, off_name) != 0 ||
-            buf_u8(out, dwarf_type_encoding(te->kind)) != 0 ||
-            buf_u8(out, dwarf_type_size(te->kind)) != 0) {
-            free(type_offsets);
-            return -1;
-        }
-    }
+    TypeEmitCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.pool = mod->type_pool;
+    ctx.pool_offsets = pool_offsets;
+    ctx.legacy = types;
+    ctx.legacy_offsets = type_offsets;
 
-    for (size_t i = 0u; i < mod->n_funcs; i++) {
+    for (size_t i = 0u; rc == 0 && i < mod->n_funcs; i++) {
         const DwarfFuncInfo *f = &mod->funcs[i];
         if (f == NULL || f->high_pc <= f->low_pc) {
             continue;
@@ -809,21 +1579,16 @@ static int build_info(const DwarfInfoModule *mod, const StrTable *st,
                                : "?";
         uint32_t off_name = 0u;
         if (strtable_offset(st, name, &off_name) != 0) {
-            free(type_offsets);
-            return -1;
+            rc = -1;
+            break;
         }
         uint32_t decl_file = f->decl_file == 0u ? 1u : f->decl_file;
         uint32_t decl_line = f->decl_line == 0u ? 1u : f->decl_line;
         int has_ret = dwarf_type_is_emitted(&f->ret_type);
         uint32_t ret_off = 0u;
-        if (has_ret) {
-            size_t tidx = 0u;
-            if (type_list_find(types, &f->ret_type, &tidx) != 0 ||
-                type_offsets == NULL || type_offsets[tidx] == UINT32_MAX) {
-                free(type_offsets);
-                return -1;
-            }
-            ret_off = type_offsets[tidx];
+        if (has_ret && type_ctx_lookup(&ctx, &f->ret_type, &ret_off) != 0) {
+            rc = -1;
+            break;
         }
         if (buf_uleb(out, has_ret ? DWARF_ABBREV_SUBPROGRAM_TYPE
                                   : DWARF_ABBREV_SUBPROGRAM_NO_TYPE) != 0 ||
@@ -832,51 +1597,65 @@ static int build_info(const DwarfInfoModule *mod, const StrTable *st,
             buf_u64(out, f->high_pc - f->low_pc) != 0 ||
             buf_uleb(out, decl_file) != 0 ||
             buf_uleb(out, decl_line) != 0) {
-            free(type_offsets);
-            return -1;
+            rc = -1;
+            break;
         }
         /* DW_AT_frame_base: DW_OP_call_frame_cfa (1-byte exprloc). */
         if (buf_uleb(out, 1u) != 0 || buf_u8(out, 0x9cu) != 0) {
-            free(type_offsets);
-            return -1;
+            rc = -1;
+            break;
         }
         if (has_ret && buf_u32(out, ret_off) != 0) {
-            free(type_offsets);
-            return -1;
+            rc = -1;
+            break;
         }
         for (size_t k = 0u; k < f->n_params; k++) {
-            if (emit_info_var(out, st, types, type_offsets,
-                              &f->params[k], decl_file, decl_line, 1) != 0) {
-                free(type_offsets);
-                return -1;
+            if (emit_info_var(out, st, &ctx, &f->params[k], decl_file,
+                              decl_line, 1) != 0) {
+                rc = -1;
+                break;
             }
         }
-        if (f->n_locals > 0u) {
+        if (rc != 0) {
+            break;
+        }
+        if (f->n_locals > 0u &&
+            (f->blocks == NULL || f->n_blocks == 0u)) {
             if (buf_uleb(out, DWARF_ABBREV_LEXICAL_BLOCK) != 0 ||
                 buf_u64(out, f->low_pc) != 0 ||
                 buf_u64(out, f->high_pc - f->low_pc) != 0) {
-                free(type_offsets);
-                return -1;
+                rc = -1;
+                break;
             }
             for (size_t k = 0u; k < f->n_locals; k++) {
-                if (emit_info_var(out, st, types, type_offsets,
-                                  &f->locals[k], decl_file, decl_line,
-                                  0) != 0) {
-                    free(type_offsets);
-                    return -1;
+                if (emit_info_var(out, st, &ctx, &f->locals[k], decl_file,
+                                  decl_line, 0) != 0) {
+                    rc = -1;
+                    break;
                 }
             }
-            if (buf_u8(out, 0u) != 0) { /* end lexical block children */
-                free(type_offsets);
-                return -1;
+            if (rc != 0 || buf_u8(out, 0u) != 0) {
+                rc = -1;
+                break;
+            }
+        }
+        if (f->blocks != NULL && f->n_blocks > 0u) {
+            if (emit_lex_blocks(out, st, &ctx, f->blocks, f->n_blocks,
+                                decl_file, decl_line) != 0) {
+                rc = -1;
+                break;
             }
         }
         if (buf_u8(out, 0u) != 0) { /* end subprogram children */
-            free(type_offsets);
-            return -1;
+            rc = -1;
+            break;
         }
     }
     free(type_offsets);
+    free(pool_offsets);
+    if (rc != 0) {
+        return -1;
+    }
 
     /* End of compile-unit children. */
     if (buf_u8(out, 0u) != 0) return -1;
@@ -1021,6 +1800,24 @@ static int build_eh_frame(const DwarfInfoModule *mod, Buf *out)
             if (cfi_offset(out, 6u, 2u) != 0) return -1; /* rbp at CFA-16 */
             if (cfi_advance(out, 3u) != 0) return -1;
             if (cfi_def_cfa_register(out, 6u) != 0) return -1;
+            uint64_t range = f->high_pc - f->low_pc;
+            uint64_t body_delta = 0u;
+            if (f->body_pc > f->low_pc + 4u) {
+                body_delta = f->body_pc - (f->low_pc + 4u);
+                if (body_delta > range - 4u) {
+                    body_delta = range > 4u ? range - 4u : 0u;
+                }
+            }
+            if (body_delta != 0u && cfi_advance(out, body_delta) != 0)
+                return -1;
+            /* Callee-saved registers are stored at CFA - 16 - 8*k. */
+            for (size_t r = 0u; r < f->n_saved; r++) {
+                if (f->saved_regs == NULL) break;
+                if (cfi_offset(out, f->saved_regs[r],
+                               (uint64_t)r + 3u) != 0) {
+                    return -1;
+                }
+            }
         } else {
             /* stp x29,x30,[sp,#-16]!; then optional stack adjustment. */
             if (cfi_advance(out, 4u) != 0) return -1;
@@ -1055,6 +1852,60 @@ static int build_eh_frame(const DwarfInfoModule *mod, Buf *out)
 void dwarf_info_free_buffer(uint8_t *buf)
 {
     free(buf);
+}
+
+static int type_is_pool_backed(const DwarfInfoModule *mod,
+                               const DwarfType *t)
+{
+    if (mod->type_pool == NULL || t == NULL || t->type_index == 0u) {
+        return 0;
+    }
+    return (size_t)t->type_index <= dwarf_type_pool_count(mod->type_pool);
+}
+
+static void collect_module_type(const DwarfInfoModule *mod,
+                                DwarfTypeList *types, const DwarfType *t)
+{
+    if (type_is_pool_backed(mod, t) && dwarf_type_is_emitted(t)) {
+        return; /* emitted from the type pool */
+    }
+    collect_var_type(types, t);
+}
+
+static void collect_block_types(const DwarfInfoModule *mod,
+                                DwarfTypeList *types,
+                                const DwarfLexBlock *blocks, size_t n)
+{
+    for (size_t i = 0u; i < n; i++) {
+        const DwarfLexBlock *b = &blocks[i];
+        if (b == NULL) {
+            continue;
+        }
+        for (size_t k = 0u; k < b->n_vars; k++) {
+            collect_module_type(mod, types, &b->vars[k].type);
+        }
+        collect_block_types(mod, types, b->children, b->n_children);
+    }
+}
+
+static int strtable_add_blocks(StrTable *st, const DwarfLexBlock *blocks,
+                               size_t n)
+{
+    for (size_t i = 0u; i < n; i++) {
+        const DwarfLexBlock *b = &blocks[i];
+        if (b == NULL) {
+            continue;
+        }
+        for (size_t k = 0u; k < b->n_vars; k++) {
+            if (strtable_add(st, b->vars[k].name) != 0) {
+                return -1;
+            }
+        }
+        if (strtable_add_blocks(st, b->children, b->n_children) != 0) {
+            return -1;
+        }
+    }
+    return 0;
 }
 
 int dwarf_info_build(const DwarfInfoModule *mod,
@@ -1099,14 +1950,18 @@ int dwarf_info_build(const DwarfInfoModule *mod,
         if (f == NULL || f->high_pc <= f->low_pc) {
             continue;
         }
-        if (dwarf_type_is_emitted(&f->ret_type)) {
+        if (dwarf_type_is_emitted(&f->ret_type) &&
+            !type_is_pool_backed(mod, &f->ret_type)) {
             if (type_list_add(&types, f->ret_type) != 0) rc = -1;
         }
         for (size_t k = 0u; rc == 0 && k < f->n_params; k++) {
-            collect_var_type(&types, &f->params[k].type);
+            collect_module_type(mod, &types, &f->params[k].type);
         }
         for (size_t k = 0u; rc == 0 && k < f->n_locals; k++) {
-            collect_var_type(&types, &f->locals[k].type);
+            collect_module_type(mod, &types, &f->locals[k].type);
+        }
+        if (rc == 0) {
+            collect_block_types(mod, &types, f->blocks, f->n_blocks);
         }
     }
     if (rc == 0 && types.oom) rc = -1;
@@ -1117,6 +1972,17 @@ int dwarf_info_build(const DwarfInfoModule *mod,
     if (strtable_add(&st, producer_for(mod->arch)) != 0) rc = -1;
     if (rc == 0 && strtable_add(&st, mod->source_name) != 0) rc = -1;
     if (rc == 0 && strtable_add(&st, mod->comp_dir) != 0) rc = -1;
+    size_t pool_n = dwarf_type_pool_count(mod->type_pool);
+    for (size_t i = 0u; rc == 0 && i < pool_n; i++) {
+        const PoolEntry *e = &mod->type_pool->v[i];
+        if (strtable_add(&st, pool_entry_name(e)) != 0) rc = -1;
+        for (size_t k = 0u; rc == 0 && k < e->n_fields; k++) {
+            if (strtable_add(&st, e->fields[k].name) != 0) rc = -1;
+        }
+        for (size_t k = 0u; rc == 0 && k < e->n_values; k++) {
+            if (strtable_add(&st, e->values[k].name) != 0) rc = -1;
+        }
+    }
     for (size_t i = 0u; rc == 0 && i < types.n; i++) {
         if (strtable_add(&st, types.v[i].name) != 0) rc = -1;
     }
@@ -1134,6 +2000,9 @@ int dwarf_info_build(const DwarfInfoModule *mod,
         }
         for (size_t k = 0u; rc == 0 && k < f->n_locals; k++) {
             if (strtable_add(&st, f->locals[k].name) != 0) rc = -1;
+        }
+        if (rc == 0 && strtable_add_blocks(&st, f->blocks, f->n_blocks) != 0) {
+            rc = -1;
         }
     }
     if (rc == 0 && strtable_finalize(&st, &str) != 0) rc = -1;
@@ -1233,23 +2102,63 @@ int dwarf_eh_frame_hdr_build(const uint8_t *eh_frame, size_t eh_frame_len,
     EhHdrEntry *entries = NULL;
     size_t n_entries = 0u;
     size_t cap_entries = 0u;
+    uint64_t *cies = NULL;
+    size_t n_cies = 0u;
+    size_t cap_cies = 0u;
+    int malformed = 0;
     size_t off = 0u;
-    while (off + 4u <= eh_frame_len) {
+    while (off + 4u <= eh_frame_len && !malformed) {
         uint32_t length = read_u32_le(eh_frame + off);
         if (length == 0u) {
             break; /* terminator record */
         }
         if ((size_t)length > eh_frame_len - off - 4u || length < 4u) {
-            free(entries);
-            return -1;
+            malformed = 1;
+            break;
         }
         uint32_t cie_id = read_u32_le(eh_frame + off + 4u);
-        if (cie_id != 0u) {
+        if (cie_id == 0u) {
+            /* CIE: verify the fixed version-1, empty-augmentation shape the
+             * FDE layout assumption depends on, then remember its offset. */
+            if (length < 9u || eh_frame[off + 8u] != 1u ||
+                eh_frame[off + 9u] != 0u) {
+                malformed = 1;
+                break;
+            }
+            if (n_cies == cap_cies) {
+                size_t nc = cap_cies == 0u ? 4u : cap_cies * 2u;
+                uint64_t *grown =
+                    (uint64_t *)realloc(cies, nc * sizeof(uint64_t));
+                if (grown == NULL) {
+                    malformed = 1;
+                    break;
+                }
+                cies = grown;
+                cap_cies = nc;
+            }
+            cies[n_cies++] = (uint64_t)off;
+        } else {
             /* FDE: 4-byte CIE pointer + 8-byte initial_location + 8-byte
              * address_range (target address size 8, augmentation none). */
             if (length < 20u) {
-                free(entries);
-                return -1;
+                malformed = 1;
+                break;
+            }
+            if (cie_id > off + 4u) {
+                malformed = 1;
+                break;
+            }
+            uint64_t cie_off = (uint64_t)(off + 4u) - (uint64_t)cie_id;
+            int found = 0;
+            for (size_t c = 0u; c < n_cies; c++) {
+                if (cies[c] == cie_off) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                malformed = 1;
+                break;
             }
             uint64_t low = read_u64_le(eh_frame + off + 8u);
             uint64_t range = read_u64_le(eh_frame + off + 16u);
@@ -1259,8 +2168,8 @@ int dwarf_eh_frame_hdr_build(const uint8_t *eh_frame, size_t eh_frame_len,
                     EhHdrEntry *grown = (EhHdrEntry *)realloc(
                         entries, nc * sizeof(EhHdrEntry));
                     if (grown == NULL) {
-                        free(entries);
-                        return -1;
+                        malformed = 1;
+                        break;
                     }
                     entries = grown;
                     cap_entries = nc;
@@ -1271,6 +2180,11 @@ int dwarf_eh_frame_hdr_build(const uint8_t *eh_frame, size_t eh_frame_len,
             }
         }
         off += 4u + (size_t)length;
+    }
+    free(cies);
+    if (malformed || n_entries > UINT32_MAX) {
+        free(entries);
+        return -1;
     }
     if (n_entries > 1u) {
         qsort(entries, n_entries, sizeof(EhHdrEntry), eh_hdr_entry_cmp);

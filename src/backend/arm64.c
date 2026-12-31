@@ -3269,21 +3269,54 @@ static int arm_eh_collect(const uint8_t *eh, size_t eh_len,
     ArmEhHdrEnt *entries = NULL;
     size_t count = 0u;
     size_t cap = 0u;
+    uint64_t *cies = NULL;
+    size_t n_cies = 0u;
+    size_t cap_cies = 0u;
+    int malformed = 0;
     size_t off = 0u;
-    while (off + 4u <= eh_len) {
+    while (off + 4u <= eh_len && !malformed) {
         uint32_t length = arm_eh_read_u32(eh + off);
         if (length == 0u) {
             break;
         }
         if ((size_t)length > eh_len - off - 4u || length < 4u) {
-            free(entries);
-            return A64_ERR_INVALID;
+            malformed = 1;
+            break;
         }
         uint32_t cie_id = arm_eh_read_u32(eh + off + 4u);
-        if (cie_id != 0u) {
-            if (length < 20u) {
-                free(entries);
-                return A64_ERR_INVALID;
+        if (cie_id == 0u) {
+            if (length < 9u || eh[off + 8u] != 1u || eh[off + 9u] != 0u) {
+                malformed = 1;
+                break;
+            }
+            if (n_cies == cap_cies) {
+                size_t nc = cap_cies == 0u ? 4u : cap_cies * 2u;
+                uint64_t *grown =
+                    (uint64_t *)realloc(cies, nc * sizeof(uint64_t));
+                if (grown == NULL) {
+                    malformed = 1;
+                    break;
+                }
+                cies = grown;
+                cap_cies = nc;
+            }
+            cies[n_cies++] = (uint64_t)off;
+        } else {
+            if (length < 20u || cie_id > off + 4u) {
+                malformed = 1;
+                break;
+            }
+            uint64_t cie_off = (uint64_t)(off + 4u) - (uint64_t)cie_id;
+            int found = 0;
+            for (size_t c = 0u; c < n_cies; c++) {
+                if (cies[c] == cie_off) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                malformed = 1;
+                break;
             }
             uint64_t low = arm_eh_read_u64(eh + off + 8u);
             uint64_t range = arm_eh_read_u64(eh + off + 16u);
@@ -3293,8 +3326,8 @@ static int arm_eh_collect(const uint8_t *eh, size_t eh_len,
                     ArmEhHdrEnt *grown = (ArmEhHdrEnt *)realloc(
                         entries, nc * sizeof(ArmEhHdrEnt));
                     if (grown == NULL) {
-                        free(entries);
-                        return A64_ERR_NOMEM;
+                        malformed = 1;
+                        break;
                     }
                     entries = grown;
                     cap = nc;
@@ -3305,6 +3338,11 @@ static int arm_eh_collect(const uint8_t *eh, size_t eh_len,
             }
         }
         off += 4u + (size_t)length;
+    }
+    free(cies);
+    if (malformed || count > UINT32_MAX) {
+        free(entries);
+        return A64_ERR_INVALID;
     }
     if (count > 1u) {
         qsort(entries, count, sizeof(ArmEhHdrEnt), arm_eh_ent_cmp);

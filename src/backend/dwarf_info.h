@@ -3,12 +3,14 @@
  * .eh_frame CIE/FDE call-frame records for the direct backends.
  *
  * The builder emits four self-contained section images:
- *   - `.debug_info`    : one DW_TAG_compile_unit, deterministic base-type
- *                        DIEs, and DW_TAG_subprogram children carrying
- *                        low_pc/high_pc, name, decl_file/decl_line, return
- *                        type, frame_base via DW_OP_call_frame_cfa, formal
- *                        parameters, and a function-body lexical block with
- *                        local variables and location expressions,
+ *   - `.debug_info`    : one DW_TAG_compile_unit, deterministic type DIEs
+ *                        (including full aggregate/array/enum/pointer type
+ *                        trees when a DwarfTypePool is supplied), and
+ *                        DW_TAG_subprogram children carrying low_pc/high_pc,
+ *                        name, decl_file/decl_line, return type, frame_base
+ *                        via DW_OP_call_frame_cfa, formal parameters, and
+ *                        nested lexical blocks with local variables and
+ *                        range-aware location expressions,
  *   - `.debug_abbrev`  : fixed deterministic abbreviation table,
  *   - `.debug_str`     : deduplicated, sorted string table,
  *   - `.eh_frame`      : one CIE plus one FDE per function with PC ranges
@@ -55,9 +57,12 @@ typedef enum {
  * frame_size : AArch64 post-prologue stack adjustment in bytes; ignored
  *              for x86-64
  */
-/* Source-level type classification for DWARF type DIEs.  Primitive kinds
- * map to fixed base types; aggregate/string kinds are represented as opaque
- * 8-byte address-encoded base types using `name` when supplied. */
+/* Source-level type classification for DWARF type DIEs.
+ *
+ * A DwarfType either references a node in the optional DwarfTypePool carried
+ * by DwarfInfoModule (`type_index` >= 1, enabling full aggregate DIE trees),
+ * or falls back to the legacy closed set of base types when `type_index` is
+ * 0 (used by callers that do not build a type pool). */
 typedef enum {
     DWARF_TYPE_NONE = 0, /* no DW_AT_type (e.g. void return) */
     DWARF_TYPE_VOID,
@@ -71,13 +76,63 @@ typedef enum {
     DWARF_TYPE_ARRAY,
     DWARF_TYPE_STRUCT,
     DWARF_TYPE_ENUM,
-    DWARF_TYPE_OPAQUE
+    DWARF_TYPE_OPAQUE,
+    DWARF_TYPE_POINTER,
+    DWARF_TYPE_CHAR
 } DwarfTypeKind;
 
 typedef struct {
     DwarfTypeKind kind;
-    const char *name; /* STRUCT/ENUM/OPAQUE name; NULL uses a fallback */
+    const char *name;  /* fallback/display name when type_index == 0 */
+    uint32_t type_index; /* 1-based DwarfTypePool index, 0 = legacy */
 } DwarfType;
+
+/* Opaque, caller-owned pool of type descriptors.  Indices are 1-based so a
+ * zero-initialized DwarfType naturally selects the legacy behaviour. */
+typedef struct DwarfTypePool DwarfTypePool;
+
+typedef struct {
+    const char *name;       /* field name (copied by the pool) */
+    uint32_t type;          /* 1-based pool index of the field type */
+    uint64_t byte_offset;   /* byte offset inside the enclosing struct */
+} DwarfFieldInfo;
+
+typedef struct {
+    const char *name;       /* enumerator name (copied by the pool) */
+    int64_t value;          /* enumerator const value */
+} DwarfEnumValueInfo;
+
+DwarfTypePool *dwarf_type_pool_new(void);
+void dwarf_type_pool_free(DwarfTypePool *pool);
+size_t dwarf_type_pool_count(const DwarfTypePool *pool);
+
+/* Allocate an empty type entry.  Returns its 1-based index, or 0 on error.
+ * `name` is copied (NULL is allowed and means anonymous). */
+uint32_t dwarf_type_pool_alloc(DwarfTypePool *pool, DwarfTypeKind kind,
+                               const char *name);
+int dwarf_type_pool_set_pointer(DwarfTypePool *pool, uint32_t index,
+                                uint32_t target);
+int dwarf_type_pool_set_array(DwarfTypePool *pool, uint32_t index,
+                              uint32_t elem, int64_t len);
+int dwarf_type_pool_set_fields(DwarfTypePool *pool, uint32_t index,
+                               const DwarfFieldInfo *fields,
+                               size_t n_fields);
+int dwarf_type_pool_set_enum(DwarfTypePool *pool, uint32_t index,
+                             uint32_t underlying,
+                             const DwarfEnumValueInfo *values,
+                             size_t n_values);
+
+/* Convenience wrappers for leaf types used by IR/type-lowering callers. */
+uint32_t dwarf_type_pool_add_pointer(DwarfTypePool *pool, uint32_t target);
+uint32_t dwarf_type_pool_add_array(DwarfTypePool *pool, uint32_t elem,
+                                   int64_t len);
+uint32_t dwarf_type_pool_add_struct(DwarfTypePool *pool, const char *name,
+                                    const DwarfFieldInfo *fields,
+                                    size_t n_fields);
+uint32_t dwarf_type_pool_add_enum(DwarfTypePool *pool, const char *name,
+                                  uint32_t underlying,
+                                  const DwarfEnumValueInfo *values,
+                                  size_t n_values);
 
 /* Variable location expression description. */
 typedef enum {
@@ -99,6 +154,16 @@ typedef struct {
     DwarfLoc loc;
 } DwarfVarInfo;
 
+/* Nested lexical block with a PC range and optional local variables. */
+typedef struct DwarfLexBlock {
+    uint64_t low_pc;
+    uint64_t high_pc;
+    DwarfVarInfo *vars;
+    size_t n_vars;
+    struct DwarfLexBlock *children;
+    size_t n_children;
+} DwarfLexBlock;
+
 typedef struct {
     const char *name;
     uint64_t low_pc;
@@ -115,6 +180,15 @@ typedef struct {
     size_t n_params;
     const DwarfVarInfo *locals; /* non-parameter local variables */
     size_t n_locals;
+    /* Optional nested lexical blocks (emitted as children of the subprogram
+     * after the implicit locals block).  Their PC ranges are inclusive-exclusive
+     * and should lie inside [low_pc, high_pc]. */
+    const DwarfLexBlock *blocks;
+    size_t n_blocks;
+    /* Optional callee-saved registers saved in the frame as 8-byte words at
+     * CFA - 16 - 8*k (x86-64 SSA lowering).  DWARF register numbers. */
+    const uint32_t *saved_regs;
+    size_t n_saved;
 } DwarfFuncInfo;
 
 typedef struct {
@@ -125,6 +199,10 @@ typedef struct {
     uint64_t text_high;      /* exclusive compile-unit high_pc */
     const DwarfFuncInfo *funcs;
     size_t n_funcs;
+    /* Optional type descriptor pool for full aggregate type DIEs.  When NULL
+     * (or for DwarfType entries with type_index == 0) only base types are
+     * emitted using the legacy opaque layout. */
+    const DwarfTypePool *type_pool;
 } DwarfInfoModule;
 
 /*

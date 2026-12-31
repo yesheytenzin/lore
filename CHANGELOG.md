@@ -9,6 +9,17 @@ scaffold version and date.
 
 ### Added
 
+- Full aggregate DWARF v4 type DIEs across direct x86-64 and ARM64:
+  `DW_TAG_structure_type`/`DW_TAG_member` (byte offsets), `DW_TAG_array_type`/
+  `DW_TAG_subrange_type` (`DW_AT_count`, `DW_AT_byte_stride`),
+  `DW_TAG_enumeration_type` with underlying type and enumerator constants,
+  `str {data, len}` structure, and `DW_TAG_pointer_type` value types via a
+  deterministic `DwarfTypePool`; parameter/return type references resolve to
+  those DIEs. Nested `DW_TAG_lexical_block` chains now carry conservative
+  live-range PC scopes for locals (no sibling overlap, validates under
+  `llvm-dwarfdump --verify`), x86-64 SSA callee-saved register unwinding rules
+  are emitted in `.eh_frame`, and `.eh_frame_hdr` builders validate CIE/FDE
+  structure (version/augmentation, CIE pointer bounds, malformed rejection).
 - IR optimizer (`src/ir/optimize.c`): CFG liveness-based dead local-store
   lowering to `POP`, safe algebraic identity strength cleanup (`x+0`, `x*1`,
   `x&~0`, ...), label-chain jump threading, constant branch folding/dead-block

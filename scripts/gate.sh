@@ -226,6 +226,7 @@ step "backend foundation suites"
 "$PYTHON" tests/backend/test_x86_64.py
 "$PYTHON" tests/backend/test_elf_exec.py
 "$PYTHON" tests/backend/test_dwarf_line.py
+"$PYTHON" tests/backend/test_dwarf_info.py
 "$PYTHON" tests/backend/test_size_pass.py
 "$PYTHON" tests/backend/test_arm64.py
 "$PYTHON" tests/backend/test_arm64_direct.py
