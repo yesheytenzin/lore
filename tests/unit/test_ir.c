@@ -1983,6 +1983,64 @@ static void test_optimizer_proof_check_elision(void) {
       "  return 0;\n"
       "}\n";
   check_optimizer_execution_parity(trap_src, 101, "200\n");
+  /* The loop leaves the array: the bounds trap must survive every level. */
+  const char *overrun_src =
+      "fn main() -> i32 {\n"
+      "  i32[4] a = [1, 2, 3, 4];\n"
+      "  i32 i = 0;\n"
+      "  while i < 10 {\n"
+      "    print_i32(a[i]);\n"
+      "    print_nl();\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(overrun_src, 101, "1\n2\n3\n4\n");
+#endif
+}
+
+/* Range-proven asserts are removed by the optimizer; unproven ones stay. */
+static void test_optimizer_range_assert_elision(void) {
+  const char *src =
+      "fn f(v: i32) -> i32 {\n"
+      "  i32 x = v & 7;\n"
+      "  assert(x < 8);\n"
+      "  assert(x < 7);\n"
+      "  return x;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(f(3)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *irm = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "range assert fixture lowers");
+  if (irm != NULL) {
+    LangIrOptimizeStats st;
+    check(lang_ir_optimize_module_stats(irm, 1, &issues, &st) == 0 &&
+              issues.count == 0,
+          "range assert fixture optimizes at -O1");
+    check(st.checks_elided == 1u, "exactly the proven assert is elided");
+    size_t asserts = 0;
+    for (size_t fi = 0; fi < irm->n_funcs; fi++) {
+      const LangIrFunction *fn = &irm->funcs[fi];
+      for (size_t i = 0; i < fn->n_instrs; i++) {
+        if (fn->instrs[i].op == LIR_CALL_BUILTIN &&
+            fn->instrs[i].a == (uint32_t)LIR_B_ASSERT) {
+          asserts++;
+        }
+      }
+    }
+    check(asserts == 1u, "the unproven assert is preserved");
+    check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+          "range assert elision keeps IR verifier-valid");
+    lang_ir_module_free(irm);
+  }
+  lang_ir_issues_free(&issues);
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "3\n");
 #endif
 }
 
@@ -2535,6 +2593,7 @@ int main(void) {
   test_optimizer_partial_unroll_stats();
   test_optimizer_all_levels_execution_parity();
   test_optimizer_proof_check_elision();
+  test_optimizer_range_assert_elision();
   test_lower_test_module();
   test_generics_lower();
   test_box_indirection_lower();

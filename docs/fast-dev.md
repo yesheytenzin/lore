@@ -796,10 +796,24 @@ refutes it narrows the complement:
   induction variables independently (nested outer/inner guards);
 - consecutive guards accumulate (`if v >= 0 { if v < 8 { a[v] } }` proves the
   index in `[0, len)`), while a single-sided guard stays fail-closed;
+- `LOAD_LOCAL A; LOAD_LOCAL B; CMP` guards narrow both locals. With an unknown
+  bound, `i < n` still proves that `i + 1` cannot overflow, but not that `i`
+  is a valid array index;
+- `L != k` trims `k` only when it is an endpoint of `L`'s interval;
+- an edge that contradicts the current intervals is not propagated;
 - facts are derived in the local's own signed/unsigned domain, clamped to the
-  declared width; disequalities, mixed-domain comparisons, non-constant or
-  non-local operands, float comparisons and comparisons whose taken target is
-  the fallthrough block yield no fact.
+  declared width; mixed-type comparisons, other operand shapes, float
+  comparisons and comparisons whose taken target is the fallthrough block
+  yield no fact.
+
+Joins take the interval hull of all predecessors. After 12 exact rounds, loop
+endpoints that still grow are widened to the nearest integer literal (or its
+neighbour) in the function, and after 64 rounds to the declared type's limits.
+Ranges also flow through value-preserving casts between 32/64-bit integers,
+signed `/` and `%` by positive divisors, and the length of literal strings.
+
+At `-O1` and above the IR optimizer uses the same proofs to remove
+assert/contract checks that are always true (counted in `checks_elided`).
 
 Because the facts are produced by `lang_ir_range_proof_compute`, the direct
 x86-64/AArch64, fast and LLVM consumers pick them up without emitter changes.

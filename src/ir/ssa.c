@@ -4309,21 +4309,88 @@ static RpVal rp_shl_val(uint32_t t, const RpVal *a, const RpVal *b) {
 static RpVal rp_divmod_val(LangIrOp op, uint32_t t, const RpVal *a,
                            const RpVal *b) {
   int is_uns = 0;
-  if (!rp_type_domain(t, &is_uns) || !is_uns || !a->range_valid ||
-      !a->is_uns || !b->range_valid || !b->is_uns) {
+  if (!rp_type_domain(t, &is_uns) || !b->range_valid ||
+      b->is_uns != is_uns) {
     return rp_unknown();
   }
-  uint64_t dv = 0;
-  if (!rp_const_val(b, t, 1, &dv, NULL) || dv == 0u) {
+  int a_ok = a->range_valid && a->is_uns == is_uns;
+  if (is_uns) {
+    if (b->ulo == 0u) {
+      return rp_unknown();
+    }
+    if (op == LIR_MOD) {
+      uint64_t hi = b->uhi - 1u;
+      if (a_ok && a->uhi < hi) hi = a->uhi;
+      return rp_unsigned(0, hi);
+    }
+    if (op == LIR_DIV && a_ok) {
+      return rp_unsigned(a->ulo / b->uhi, a->uhi / b->ulo);
+    }
+    return rp_unknown();
+  }
+  /* Signed: only strictly positive divisors; the remainder follows the sign
+   * of the dividend. */
+  if (b->slo <= 0) {
     return rp_unknown();
   }
   if (op == LIR_MOD) {
-    return rp_unsigned(0, dv - 1u);
+    int64_t hi = b->shi - 1;
+    if (a_ok && a->slo >= 0) {
+      return rp_signed(0, a->shi < hi ? a->shi : hi);
+    }
+    return rp_signed(-hi, hi);
   }
-  if (op == LIR_DIV) {
-    return rp_unsigned(a->ulo / dv, a->uhi / dv);
+  if (op == LIR_DIV && a_ok && a->slo >= 0) {
+    return rp_signed(a->slo / b->shi, a->shi / b->slo);
   }
   return rp_unknown();
+}
+
+/* Full-width integer kinds whose IR representation covers every value; the
+ * narrower source kinds are left unknown. */
+static int rp_cast_kind_type(uint32_t kind, uint32_t *out) {
+  if (kind == (uint32_t)LANG_TYPE_I32) {
+    *out = LIR_T_I32;
+  } else if (kind == (uint32_t)LANG_TYPE_I64) {
+    *out = LIR_T_I64;
+  } else if (kind == (uint32_t)LANG_TYPE_U32) {
+    *out = LIR_T_U32;
+  } else if (kind == (uint32_t)LANG_TYPE_U64) {
+    *out = LIR_T_U64;
+  } else {
+    return 0;
+  }
+  return 1;
+}
+
+/* An integer cast keeps the numeric value when the whole source range is
+ * representable in the target; anything else may trap or wrap -> unknown. */
+static RpVal rp_cast_val(const LangIrInstr *in, const RpVal *a) {
+  uint32_t src = 0u;
+  uint32_t dst = 0u;
+  int dst_uns = 0;
+  if (!a->range_valid ||
+      !rp_cast_kind_type(in->b & LANG_IR_CAST_SRC_MASK, &src) ||
+      !rp_cast_kind_type(in->a & LANG_IR_CAST_SRC_MASK, &dst) ||
+      dst != in->type || !rp_type_domain(dst, &dst_uns) ||
+      !rp_fits(src, a)) {
+    return rp_unknown();
+  }
+  RpVal r;
+  if (a->is_uns == dst_uns) {
+    r = a->is_uns ? rp_unsigned(a->ulo, a->uhi) : rp_signed(a->slo, a->shi);
+  } else if (dst_uns) {
+    if (a->slo < 0) {
+      return rp_unknown();
+    }
+    r = rp_unsigned((uint64_t)a->slo, (uint64_t)a->shi);
+  } else {
+    if (a->uhi > (uint64_t)INT64_MAX) {
+      return rp_unknown();
+    }
+    r = rp_signed((int64_t)a->ulo, (int64_t)a->uhi);
+  }
+  return rp_fits(dst, &r) ? r : rp_unknown();
 }
 
 /* Decide a comparison from operand ranges; sets *known and *value only when
@@ -4643,10 +4710,15 @@ static int rp_sim_instr(const LangIrModule *mod, const LangIrFunction *fn,
       case LIR_BITNOT:
       case LIR_BOX_NEW:
       case LIR_BOX_GET: {
-        (void)rp_stack_pop(st, &sn);
+        RpVal a = rp_stack_pop(st, &sn);
         RpVal v = rp_unknown();
         if (in->op == LIR_NOT) {
           v = rp_unsigned(0, 1);
+        } else if (in->op == LIR_CAST) {
+          v = rp_cast_val(in, &a);
+        } else if (in->op == LIR_STR_LEN && a.str_known &&
+                   a.str_len <= (uint64_t)UINT32_MAX) {
+          v = rp_unsigned(a.str_len, a.str_len);
         }
         if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
         break;
@@ -4740,9 +4812,7 @@ static int rp_sim_instr(const LangIrModule *mod, const LangIrFunction *fn,
                 rp_value_excludes_min(&a, t)) {
               fl |= LANG_IR_PROOF_DIV_NO_OVERFLOW;
             }
-            if (is_uns) {
-              v = rp_divmod_val(in->op, t, &a, &b);
-            }
+            v = rp_divmod_val(in->op, t, &a, &b);
           }
         }
         if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
@@ -4911,22 +4981,18 @@ static int rp_val_same(const RpVal *a, const RpVal *b) {
          a->str_len == b->str_len;
 }
 
-/* Lattice join: the merged fact is valid only when both inputs agree. */
+/* Lattice join: the interval hull of both inputs. A value reaching the join
+ * may come from either predecessor, so the result must contain both ranges
+ * (intersecting them would "prove" facts that hold on only one path). */
 static RpVal rp_join_val(const RpVal *a, const RpVal *b) {
   RpVal r = rp_unknown();
   if (a->range_valid && b->range_valid && a->is_uns == b->is_uns) {
     if (!a->is_uns) {
-      int64_t lo = a->slo > b->slo ? a->slo : b->slo;
-      int64_t hi = a->shi < b->shi ? a->shi : b->shi;
-      if (lo <= hi) {
-        r = rp_signed(lo, hi);
-      }
+      r = rp_signed(a->slo < b->slo ? a->slo : b->slo,
+                    a->shi > b->shi ? a->shi : b->shi);
     } else {
-      uint64_t lo = a->ulo > b->ulo ? a->ulo : b->ulo;
-      uint64_t hi = a->uhi < b->uhi ? a->uhi : b->uhi;
-      if (lo <= hi) {
-        r = rp_unsigned(lo, hi);
-      }
+      r = rp_unsigned(a->ulo < b->ulo ? a->ulo : b->ulo,
+                      a->uhi > b->uhi ? a->uhi : b->uhi);
     }
   }
   if (a->str_known && b->str_known && a->str_len == b->str_len) {
@@ -4936,23 +5002,113 @@ static RpVal rp_join_val(const RpVal *a, const RpVal *b) {
   return r;
 }
 
-/* Widen growing range endpoints to the full 64-bit domain so loop-carried
- * facts converge without losing signedness. */
-static RpVal rp_widen_val(const RpVal *a, const RpVal *b) {
+/* Fixpoint rounds joined exactly before widening to literal thresholds, and
+ * the round after which endpoints jump straight to their type limits. */
+#define RP_WIDEN_THRESHOLD_ROUND 12u
+#define RP_WIDEN_LIMIT_ROUND 64u
+
+/* Candidate widening endpoints: each integer literal k in the function plus
+ * its neighbours k-1 and k+1 (where `<`, `<=`, `>` and `>=` guards settle).
+ * Literals beyond the cap are ignored, which only costs precision. */
+#define RP_MAX_THRESHOLDS 96u
+
+typedef struct RpThresholds {
+  int64_t s[RP_MAX_THRESHOLDS];
+  uint64_t u[RP_MAX_THRESHOLDS];
+  size_t n_s;
+  size_t n_u;
+} RpThresholds;
+
+static void rp_add_threshold_s(RpThresholds *t, int64_t v) {
+  for (size_t i = 0; i < t->n_s; i++) {
+    if (t->s[i] == v) {
+      return;
+    }
+  }
+  if (t->n_s < RP_MAX_THRESHOLDS) {
+    t->s[t->n_s++] = v;
+  }
+}
+
+static void rp_add_threshold_u(RpThresholds *t, uint64_t v) {
+  for (size_t i = 0; i < t->n_u; i++) {
+    if (t->u[i] == v) {
+      return;
+    }
+  }
+  if (t->n_u < RP_MAX_THRESHOLDS) {
+    t->u[t->n_u++] = v;
+  }
+}
+
+static void rp_collect_thresholds(const LangIrFunction *fn,
+                                  RpThresholds *out) {
+  memset(out, 0, sizeof(*out));
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if (in->op == LIR_PUSH_I32 || in->op == LIR_PUSH_I64) {
+      int64_t k = in->op == LIR_PUSH_I32 ? (int64_t)(int32_t)in->i64
+                                         : in->i64;
+      rp_add_threshold_s(out, k);
+      if (k > INT64_MIN) rp_add_threshold_s(out, k - 1);
+      if (k < INT64_MAX) rp_add_threshold_s(out, k + 1);
+    } else if (in->op == LIR_PUSH_U32 || in->op == LIR_PUSH_U64) {
+      uint64_t k = in->op == LIR_PUSH_U32 ? (uint64_t)(uint32_t)in->u64
+                                          : in->u64;
+      rp_add_threshold_u(out, k);
+      if (k > 0u) rp_add_threshold_u(out, k - 1u);
+      if (k < UINT64_MAX) rp_add_threshold_u(out, k + 1u);
+    }
+  }
+}
+
+static void rp_type_limits(uint32_t t, int is_uns, int64_t *lo_s,
+                           int64_t *hi_s, uint64_t *lo_u, uint64_t *hi_u) {
+  if (is_uns) {
+    *lo_u = 0u;
+    switch (t) {
+      case LIR_T_BOOL: *hi_u = 1u; break;
+      case LIR_T_U32: *hi_u = (uint64_t)UINT32_MAX; break;
+      default: *hi_u = UINT64_MAX; break;
+    }
+    return;
+  }
+  *hi_s = t == LIR_T_I32 ? (int64_t)INT32_MAX : INT64_MAX;
+  *lo_s = t == LIR_T_I32 ? (int64_t)INT32_MIN : INT64_MIN;
+}
+
+/* Join `b` into the accumulated `a`, pushing every endpoint that still grows
+ * outwards: to the nearest enclosing threshold (level 1) or to the limit of
+ * `type` (level 2, or no threshold left). Stable endpoints are kept, so a
+ * loop counter starting at 0 never loses its lower bound. */
+static RpVal rp_widen_val(const RpVal *a, const RpVal *b, uint32_t type,
+                          const RpThresholds *thr, int level) {
   RpVal r = rp_join_val(a, b);
   if (!r.range_valid) {
     return r;
   }
-  if (!r.is_uns &&
-      (r.slo != a->slo || r.shi != a->shi || r.slo != b->slo ||
-       r.shi != b->shi)) {
-    r.slo = INT64_MIN;
-    r.shi = INT64_MAX;
-  } else if (r.is_uns &&
-             (r.ulo != a->ulo || r.uhi != a->uhi || r.ulo != b->ulo ||
-              r.uhi != b->uhi)) {
-    r.ulo = 0u;
-    r.uhi = UINT64_MAX;
+  /* Values outside the declared type fall back to the 64-bit limits. */
+  uint32_t lim = rp_fits(type, &r) ? type : LANG_IR_NO_INDEX;
+  if (!r.is_uns) {
+    int64_t lo = 0, hi = 0;
+    rp_type_limits(lim, 0, &lo, &hi, NULL, NULL);
+    for (size_t i = 0; level < 2 && i < thr->n_s; i++) {
+      int64_t k = thr->s[i];
+      if (k <= r.slo && k > lo) lo = k;
+      if (k >= r.shi && k < hi) hi = k;
+    }
+    if (r.slo < a->slo) r.slo = lo;
+    if (r.shi > a->shi) r.shi = hi;
+  } else {
+    uint64_t lo = 0, hi = 0;
+    rp_type_limits(lim, 1, NULL, NULL, &lo, &hi);
+    for (size_t i = 0; level < 2 && i < thr->n_u; i++) {
+      uint64_t k = thr->u[i];
+      if (k <= r.ulo && k > lo) lo = k;
+      if (k >= r.uhi && k < hi) hi = k;
+    }
+    if (r.ulo < a->ulo) r.ulo = lo;
+    if (r.uhi > a->uhi) r.uhi = hi;
   }
   return r;
 }
@@ -4985,9 +5141,11 @@ static int rp_state_init_copy(RpState *dst, const RpVal *locals,
   return 0;
 }
 
-static int rp_state_merge(RpState *dst, const RpVal *locals,
-                          size_t n_locals, const RpVal *stack,
-                          size_t depth, int widen, int *changed) {
+static int rp_state_merge(RpState *dst, const LangIrFunction *fn,
+                          const RpVal *locals, size_t n_locals,
+                          const RpVal *stack,
+                          size_t depth, int widen, const RpThresholds *thr,
+                          int *changed) {
   if (!dst->seen) {
     if (rp_state_init_copy(dst, locals, n_locals, stack, depth) != 0) {
       return -1;
@@ -4999,16 +5157,20 @@ static int rp_state_merge(RpState *dst, const RpVal *locals,
     return 1;
   }
   for (size_t j = 0; j < n_locals; j++) {
-    RpVal merged = widen ? rp_widen_val(&dst->locals[j], &locals[j])
-                         : rp_join_val(&dst->locals[j], &locals[j]);
+    RpVal merged = widen != 0
+                       ? rp_widen_val(&dst->locals[j], &locals[j],
+                                      fn->locals[j].type, thr, widen)
+                       : rp_join_val(&dst->locals[j], &locals[j]);
     if (!rp_val_same(&merged, &dst->locals[j])) {
       dst->locals[j] = merged;
       *changed = 1;
     }
   }
   for (size_t j = 0; j < depth; j++) {
-    RpVal merged = widen ? rp_widen_val(&dst->stack[j], &stack[j])
-                         : rp_join_val(&dst->stack[j], &stack[j]);
+    RpVal merged = widen != 0
+                       ? rp_widen_val(&dst->stack[j], &stack[j],
+                                      LANG_IR_NO_INDEX, thr, widen)
+                       : rp_join_val(&dst->stack[j], &stack[j]);
     if (!rp_val_same(&merged, &dst->stack[j])) {
       dst->stack[j] = merged;
       *changed = 1;
@@ -5021,12 +5183,15 @@ static int rp_state_merge(RpState *dst, const RpVal *locals,
 /* Branch-refined induction/interval facts                                */
 /* ---------------------------------------------------------------------- */
 
-/* A normalized relation `local cmp k` derived from the comparison feeding a
- * conditional terminator. `local cmp k` is true exactly when the branch
- * condition value is true (any NOT in front of the branch is folded into
- * `cmp`). Intervals are derived in the local's own domain. */
+/* A normalized relation `local cmp rhs` derived from the comparison feeding a
+ * conditional terminator, where rhs is another local (`rhs_local`) or, when
+ * `rhs_local` is LANG_SSA_NONE, the constant ks/ku. The relation is true
+ * exactly when the branch condition value is true (any NOT in front of the
+ * branch is folded into `cmp`). Intervals are derived in the local's own
+ * domain. */
 typedef struct RpBranchRef {
   uint32_t local;
+  uint32_t rhs_local;
   LangIrOp cmp;
   uint32_t type;
   int is_uns;
@@ -5099,8 +5264,9 @@ static int rp_push_const(const LangIrInstr *in, int is_uns, int64_t *ks,
  * `[start, end)`. The stack-machine operand order is left = first pushed, so
  * `PUSH k; LOAD_LOCAL L; CMP` yields the mirrored relation. A single adjacent
  * NOT in front of the branch (the optimizer's branch-inversion pattern) is
- * folded in. Any intervening instruction, non-constant operand, aggregate or
- * float comparison, or NaN-ordered float case fails the match (fail-closed). */
+ * folded in. `LOAD_LOCAL A; LOAD_LOCAL B; CMP` over two distinct same-typed
+ * locals is matched as well. Any intervening instruction, other operand,
+ * aggregate or float comparison fails the match (fail-closed). */
 static RpBranchFact rp_branch_fact(const LangIrModule *mod,
                                    const LangIrFunction *fn, size_t start,
                                    size_t end) {
@@ -5134,10 +5300,19 @@ static RpBranchFact rp_branch_fact(const LangIrModule *mod,
   const LangIrInstr *ld = NULL;
   const LangIrInstr *cs = NULL;
   int swap = 0;
-  if (deep->op == LIR_LOAD_LOCAL && top->op != LIR_LOAD_LOCAL) {
+  int both = 0;
+  if (deep->op == LIR_LOAD_LOCAL && top->op == LIR_LOAD_LOCAL) {
+    /* A self-comparison carries no interval information. */
+    if (deep->a == top->a) {
+      return fact;
+    }
     ld = deep;
     cs = top;
-  } else if (top->op == LIR_LOAD_LOCAL && deep->op != LIR_LOAD_LOCAL) {
+    both = 1;
+  } else if (deep->op == LIR_LOAD_LOCAL) {
+    ld = deep;
+    cs = top;
+  } else if (top->op == LIR_LOAD_LOCAL) {
     ld = top;
     cs = deep;
     swap = 1;
@@ -5160,7 +5335,11 @@ static RpBranchFact rp_branch_fact(const LangIrModule *mod,
   }
   int64_t ks = 0;
   uint64_t ku = 0;
-  if (!rp_push_const(cs, is_uns, &ks, &ku)) {
+  if (both) {
+    if ((size_t)cs->a >= fn->n_locals || fn->locals[cs->a].type != lt) {
+      return fact;
+    }
+  } else if (!rp_push_const(cs, is_uns, &ks, &ku)) {
     return fact;
   }
   LangIrOp op = swap ? rp_swap_cmp(cmp->op) : cmp->op;
@@ -5172,6 +5351,7 @@ static RpBranchFact rp_branch_fact(const LangIrModule *mod,
   }
   fact.valid = 1;
   fact.ref.local = ld->a;
+  fact.ref.rhs_local = both ? cs->a : LANG_SSA_NONE;
   fact.ref.cmp = op;
   fact.ref.type = lt;
   fact.ref.is_uns = is_uns;
@@ -5180,113 +5360,144 @@ static RpBranchFact rp_branch_fact(const LangIrModule *mod,
   return fact;
 }
 
-static void rp_type_limits(uint32_t t, int is_uns, int64_t *lo_s,
-                           int64_t *hi_s, uint64_t *lo_u, uint64_t *hi_u) {
-  if (is_uns) {
-    *lo_u = 0u;
-    switch (t) {
-      case LIR_T_BOOL: *hi_u = 1u; break;
-      case LIR_T_U32: *hi_u = (uint64_t)UINT32_MAX; break;
-      default: *hi_u = UINT64_MAX; break;
-    }
-    return;
+/* Interval of a compared local: its tracked range clamped to the declared
+ * type, or the whole type when nothing (or another domain) is tracked. */
+static RpVal rp_operand_range(const RpVal *cur, uint32_t type, int is_uns) {
+  int use = cur->range_valid && cur->is_uns == is_uns;
+  if (!is_uns) {
+    int64_t lo = 0, hi = 0;
+    rp_type_limits(type, 0, &lo, &hi, NULL, NULL);
+    if (use && cur->slo > lo) lo = cur->slo;
+    if (use && cur->shi < hi) hi = cur->shi;
+    return rp_signed(lo, hi);
   }
-  *hi_s = t == LIR_T_I32 ? (int64_t)INT32_MAX : INT64_MAX;
-  *lo_s = t == LIR_T_I32 ? (int64_t)INT32_MIN : INT64_MIN;
+  uint64_t lo = 0, hi = 0;
+  rp_type_limits(type, 1, NULL, NULL, &lo, &hi);
+  if (use && cur->ulo > lo) lo = cur->ulo;
+  if (use && cur->uhi < hi) hi = cur->uhi;
+  return rp_unsigned(lo, hi);
 }
 
-/* Refine `locals[local]` with the interval implied by `local cmp k` holding
- * (`cond_true`) or not holding. Facts that cannot be expressed as an interval
- * (disequality, an unknown/other-domain range, or an empty intersection) are
- * dropped conservatively: the previous range is kept unchanged. */
-static void rp_apply_branch_fact(const LangIrFunction *fn, RpVal *locals,
-                                 size_t n_locals, const RpBranchFact *fact,
-                                 int cond_true, int *applied) {
+/* Narrow `*a` to the values for which `a op b` can hold for some value of
+ * `b`. Both ranges are valid and share a domain. Returns 0 when no value
+ * qualifies (the relation is infeasible). */
+static int rp_refine_range(LangIrOp op, RpVal *a, const RpVal *b) {
+  if (!a->is_uns) {
+    int64_t lo = a->slo, hi = a->shi;
+    switch (op) {
+      case LIR_EQ:
+        if (b->slo > lo) lo = b->slo;
+        if (b->shi < hi) hi = b->shi;
+        break;
+      case LIR_NE:
+        if (b->slo == b->shi) {
+          if (lo == hi && lo == b->slo) return 0;
+          if (lo == b->slo) {
+            lo++;
+          } else if (hi == b->slo) {
+            hi--;
+          }
+        }
+        break;
+      case LIR_LT:
+        if (b->shi == INT64_MIN) return 0;
+        if (b->shi - 1 < hi) hi = b->shi - 1;
+        break;
+      case LIR_LE:
+        if (b->shi < hi) hi = b->shi;
+        break;
+      case LIR_GT:
+        if (b->slo == INT64_MAX) return 0;
+        if (b->slo + 1 > lo) lo = b->slo + 1;
+        break;
+      case LIR_GE:
+        if (b->slo > lo) lo = b->slo;
+        break;
+      default:
+        break;
+    }
+    if (lo > hi) return 0;
+    a->slo = lo;
+    a->shi = hi;
+    return 1;
+  }
+  uint64_t lo = a->ulo, hi = a->uhi;
+  switch (op) {
+    case LIR_EQ:
+      if (b->ulo > lo) lo = b->ulo;
+      if (b->uhi < hi) hi = b->uhi;
+      break;
+    case LIR_NE:
+      if (b->ulo == b->uhi) {
+        if (lo == hi && lo == b->ulo) return 0;
+        if (lo == b->ulo) {
+          lo++;
+        } else if (hi == b->ulo) {
+          hi--;
+        }
+      }
+      break;
+    case LIR_LT:
+      if (b->uhi == 0u) return 0;
+      if (b->uhi - 1u < hi) hi = b->uhi - 1u;
+      break;
+    case LIR_LE:
+      if (b->uhi < hi) hi = b->uhi;
+      break;
+    case LIR_GT:
+      if (b->ulo == UINT64_MAX) return 0;
+      if (b->ulo + 1u > lo) lo = b->ulo + 1u;
+      break;
+    case LIR_GE:
+      if (b->ulo > lo) lo = b->ulo;
+      break;
+    default:
+      break;
+  }
+  if (lo > hi) return 0;
+  a->ulo = lo;
+  a->uhi = hi;
+  return 1;
+}
+
+/* Refine the compared local(s) with the interval implied by the relation
+ * holding (`cond_true`) or not holding. For local-vs-local guards both sides
+ * are narrowed, so `i < n` bounds `i` strictly below the type maximum even
+ * when `n` is unknown. Returns 0 when the edge is infeasible. */
+static int rp_apply_branch_fact(const LangIrFunction *fn, RpVal *locals,
+                                size_t n_locals, const RpBranchFact *fact,
+                                int cond_true) {
   if (!fact->valid) {
-    return;
+    return 1;
   }
   const RpBranchRef *ref = &fact->ref;
-  if ((size_t)ref->local >= n_locals ||
-      (size_t)ref->local >= fn->n_locals) {
-    return;
+  int rhs_is_local = ref->rhs_local != LANG_SSA_NONE;
+  if ((size_t)ref->local >= n_locals || (size_t)ref->local >= fn->n_locals ||
+      (rhs_is_local && ((size_t)ref->rhs_local >= n_locals ||
+                        (size_t)ref->rhs_local >= fn->n_locals))) {
+    return 1;
   }
   LangIrOp op = cond_true ? ref->cmp : rp_negate_cmp(ref->cmp);
-  if (op == LIR_NE || op == LIR_NOP) {
-    return;
-  }
-  RpVal cur = locals[ref->local];
-  if (cur.range_valid && cur.is_uns != ref->is_uns) {
-    return;
-  }
-  RpVal next;
-  if (!ref->is_uns) {
-    int64_t lo = 0, hi = 0, lo_t = 0, hi_t = 0, k = ref->ks;
-    rp_type_limits(ref->type, 0, &lo_t, &hi_t, NULL, NULL);
-    lo = cur.range_valid ? cur.slo : lo_t;
-    hi = cur.range_valid ? cur.shi : hi_t;
-    switch (op) {
-      case LIR_EQ:
-        if (k > lo) lo = k;
-        if (k < hi) hi = k;
-        break;
-      case LIR_LT:
-        if (k <= lo_t) return;
-        if (k - 1 < hi) hi = k - 1;
-        break;
-      case LIR_LE:
-        if (k < hi) hi = k;
-        break;
-      case LIR_GT:
-        if (k >= hi_t) return;
-        if (k + 1 > lo) lo = k + 1;
-        break;
-      case LIR_GE:
-        if (k > lo) lo = k;
-        break;
-      default:
-        return;
-    }
-    if (lo <= lo_t) lo = lo_t;
-    if (hi >= hi_t) hi = hi_t;
-    if (lo > hi) return;
-    next = rp_signed(lo, hi);
+  RpVal lhs = rp_operand_range(&locals[ref->local], ref->type, ref->is_uns);
+  RpVal rhs;
+  if (rhs_is_local) {
+    rhs = rp_operand_range(&locals[ref->rhs_local], ref->type, ref->is_uns);
   } else {
-    uint64_t lo = 0, hi = 0, lo_t = 0, hi_t = 0, k = ref->ku;
-    rp_type_limits(ref->type, 1, NULL, NULL, &lo_t, &hi_t);
-    lo = cur.range_valid ? cur.ulo : lo_t;
-    hi = cur.range_valid ? cur.uhi : hi_t;
-    switch (op) {
-      case LIR_EQ:
-        if (k > lo) lo = k;
-        if (k < hi) hi = k;
-        break;
-      case LIR_LT:
-        if (k <= 1u) return;
-        if (k - 1u < hi) hi = k - 1u;
-        break;
-      case LIR_LE:
-        if (k < hi) hi = k;
-        break;
-      case LIR_GT:
-        if (k >= hi_t) return;
-        if (k + 1u > lo) lo = k + 1u;
-        break;
-      case LIR_GE:
-        if (k > lo) lo = k;
-        break;
-      default:
-        return;
-    }
-    if (hi >= hi_t) hi = hi_t;
-    if (lo > hi) return;
-    next = rp_unsigned(lo, hi);
+    rhs = ref->is_uns ? rp_unsigned(ref->ku, ref->ku)
+                      : rp_signed(ref->ks, ref->ks);
   }
-  if (!rp_val_same(&next, &cur)) {
-    if (applied != NULL) {
-      (*applied)++;
-    }
+  RpVal old_lhs = lhs;
+  if (!rp_refine_range(op, &lhs, &rhs)) {
+    return 0;
   }
-  locals[ref->local] = next;
+  if (rhs_is_local) {
+    if (!rp_refine_range(rp_swap_cmp(op), &rhs, &old_lhs)) {
+      return 0;
+    }
+    locals[ref->rhs_local] = rhs;
+  }
+  locals[ref->local] = lhs;
+  return 1;
 }
 
 static void rp_states_free(RpState *states, size_t n) {
@@ -5298,8 +5509,9 @@ static void rp_states_free(RpState *states, size_t n) {
 }
 
 /* Cross-block / loop fixed-point abstract interpretation. Facts flow along
- * CFG edges and are joined at block entries; loops widen growing intervals
- * to the full domain so convergence stays finite and sound. */
+ * CFG edges and are joined (interval hull) at block entries; loops widen
+ * growing endpoints first to literal thresholds and then to the type limits
+ * so convergence stays finite and sound. */
 static int rp_compute_cfg(const LangIrModule *mod,
                           const LangIrFunction *fn, size_t fi,
                           LangIrRangeProof *out) {
@@ -5324,10 +5536,12 @@ static int rp_compute_cfg(const LangIrModule *mod,
     lang_ssa_cfg_free(&cfg);
     return -1;
   }
-  size_t max_rounds = nb * 4u + 32u;
+  size_t max_rounds = nb * 4u + RP_WIDEN_LIMIT_ROUND + 32u;
   if (max_rounds > 2048u) {
     max_rounds = 2048u;
   }
+  RpThresholds thresholds;
+  rp_collect_thresholds(fn, &thresholds);
   int changed = 1;
   int failed = 0;
   size_t rounds = 0;
@@ -5388,7 +5602,9 @@ static int rp_compute_cfg(const LangIrModule *mod,
   while (!failed && changed && rounds < max_rounds) {
     changed = 0;
     rounds++;
-    int widen = rounds > (nb + 4u) * 2u;
+    int widen = rounds > RP_WIDEN_LIMIT_ROUND
+                    ? 2
+                    : (rounds > RP_WIDEN_THRESHOLD_ROUND ? 1 : 0);
     for (size_t r = 0; r < cfg.n_rpo && !failed; r++) {
       uint32_t b = cfg.rpo[r];
       RpState *st = &states[b];
@@ -5437,20 +5653,26 @@ static int rp_compute_cfg(const LangIrModule *mod,
                               ? blk->terminator == LIR_JNZ
                               : blk->terminator == LIR_JZ;
           memcpy(ref_locals, tmp_locals, nl * sizeof(RpVal));
-          rp_apply_branch_fact(fn, ref_locals, nl, &bfact[b], cond_true,
-                               NULL);
+          if (!rp_apply_branch_fact(fn, ref_locals, nl, &bfact[b],
+                                    cond_true)) {
+            /* The edge contradicts the current over-approximation. Input
+             * states only grow, so it is revisited if it becomes feasible. */
+            continue;
+          }
           edge_locals = ref_locals;
         }
         int ch = 0;
-        int rc = rp_state_merge(&states[s], edge_locals, nl, tmp_stack,
-                                depth, widen, &ch);
+        int rc = rp_state_merge(&states[s], fn, edge_locals, nl, tmp_stack,
+                                depth, widen, &thresholds, &ch);
         if (rc < 0) {
           failed = 1;
           break;
         }
         if (rc > 0) {
-          states[s].bad = 1;
-          continue;
+          /* Stack-shape disagreement: dropping just this block would leave
+           * its successors under-approximated, so discard every proof. */
+          failed = 2;
+          break;
         }
         if (ch) {
           changed = 1;

@@ -40,7 +40,8 @@ typedef struct LangIrOptimizeStats {
   size_t cross_block_constants;    /* LOAD_LOCAL folded via cross-block facts */
   size_t cross_block_copies;       /* LOAD_LOCAL rewritten via cross-block copy */
   size_t strength_reductions;      /* provably safe arithmetic/check rewrites */
-  size_t checks_elided;            /* trapping checks removed by proof (R0002/R0003) */
+  size_t checks_elided;            /* trapping checks removed by proof (R0002/R0003,
+                                      plus range-proven assert/contract checks) */
   size_t loops_unrolled;           /* small counted loops unrolled (-O2+) */
   size_t loop_unrolled_iterations; /* total cloned loop-body iterations */
   size_t loop_unroll_instrs_added; /* net instructions added at unroll time */

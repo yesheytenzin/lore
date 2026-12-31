@@ -1877,8 +1877,140 @@ static void test_range_proof_branch_refinement(void) {
   lang_ir_module_free(irm);
 }
 
+/* Counts instructions of `op` in function `name` (all of them, or only those
+ * carrying `flag` when it is nonzero). For LIR_CALL_BUILTIN only assert()
+ * calls are counted. */
+static int count_proofs(const LangIrModule *irm, const char *name, LangIrOp op,
+                        unsigned flag) {
+  int n = 0;
+  for (size_t fi = 0; fi < irm->n_funcs; fi++) {
+    const LangIrFunction *fn = &irm->funcs[fi];
+    if (fn->name == NULL || strcmp(fn->name, name) != 0) {
+      continue;
+    }
+    LangIrRangeProof proof;
+    if (lang_ir_range_proof_compute(irm, fn, &proof) != 0) {
+      check(0, "range proof computation succeeds");
+      return -1;
+    }
+    for (size_t i = 0; i < proof.n_instrs; i++) {
+      const LangIrInstr *in = &fn->instrs[i];
+      if (in->op != op ||
+          (op == LIR_CALL_BUILTIN && in->a != (uint32_t)LIR_B_ASSERT)) {
+        continue;
+      }
+      if (flag == 0u || ((unsigned)proof.flags[i] & flag) != 0u) {
+        n++;
+      }
+    }
+    lang_ir_range_proof_free(&proof);
+  }
+  return n;
+}
+
+static void test_range_proof_joins_and_local_guards(void) {
+  const char *src =
+      /* Regression: the loop runs past the array, so the check must stay. */
+      "fn overrun() -> i32 {\n"
+      "  i32[4] a = [1, 2, 3, 4];\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < 10 {\n"
+      "    s = s + a[i];\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      /* Regression: only one path into the join is in bounds. */
+      "fn diamond(c: bool) -> i32 {\n"
+      "  i32[4] a = [1, 2, 3, 4];\n"
+      "  i32 i = 1;\n"
+      "  if c { i = 9; }\n"
+      "  return a[i];\n"
+      "}\n"
+      "fn diamond_ok(c: bool) -> i32 {\n"
+      "  i32[4] a = [1, 2, 3, 4];\n"
+      "  i32 i = 1;\n"
+      "  if c { i = 3; }\n"
+      "  return a[i];\n"
+      "}\n"
+      /* Local-vs-local guard whose bound equals the array length. */
+      "fn local_guard() -> i32 {\n"
+      "  i32[4] a = [1, 2, 3, 4];\n"
+      "  i32 n = 4;\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < n {\n"
+      "    s = s + a[i];\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      /* An unknown bound proves the increment, never the index. */
+      "fn dyn_bound(n: i32) -> i32 {\n"
+      "  i32[4] a = [1, 2, 3, 4];\n"
+      "  i32 i = 0;\n"
+      "  i32 last = 0;\n"
+      "  while i < n {\n"
+      "    last = a[i];\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return last;\n"
+      "}\n"
+      /* More trips than exact rounds: relies on threshold widening. */
+      "fn widened() -> i32 {\n"
+      "  i32[4] a = [1, 2, 3, 4];\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < 1000 {\n"
+      "    s = a[i % 4];\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  assert(i == 1000);\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  return diamond_ok(true) + local_guard() + dyn_bound(3) + widened();\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "join/local-guard fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  const unsigned bounds = LANG_IR_PROOF_INDEX_BOUNDS;
+  const unsigned no_ovf = LANG_IR_PROOF_NO_SIGNED_OVERFLOW;
+  check(count_proofs(irm, "overrun", LIR_ARRAY_GET, 0u) == 1 &&
+            count_proofs(irm, "overrun", LIR_ARRAY_GET, bounds) == 0,
+        "loop running past the array keeps its bounds check");
+  check(count_proofs(irm, "diamond", LIR_ARRAY_GET, 0u) == 1 &&
+            count_proofs(irm, "diamond", LIR_ARRAY_GET, bounds) == 0,
+        "join with one out-of-bounds path keeps its bounds check");
+  check(count_proofs(irm, "diamond_ok", LIR_ARRAY_GET, bounds) == 1,
+        "join of two in-bounds constants proves the index");
+  check(count_proofs(irm, "local_guard", LIR_ARRAY_GET, bounds) == 1,
+        "local-vs-local guard proves the index");
+  check(count_proofs(irm, "dyn_bound", LIR_ARRAY_GET, 0u) == 1 &&
+            count_proofs(irm, "dyn_bound", LIR_ARRAY_GET, bounds) == 0,
+        "unknown loop bound keeps the bounds check");
+  check(count_proofs(irm, "dyn_bound", LIR_ADD, no_ovf) == 1,
+        "i < n proves i + 1 cannot overflow");
+  check(count_proofs(irm, "widened", LIR_ARRAY_GET, bounds) == 1,
+        "signed remainder of a nonnegative counter proves the index");
+  check(count_proofs(irm, "widened", LIR_ADD, no_ovf) == 1,
+        "threshold-widened counter increment cannot overflow");
+  check(count_proofs(irm, "widened", LIR_CALL_BUILTIN,
+                     LANG_IR_PROOF_ASSERT_TRUE) == 1,
+        "threshold widening keeps the exact loop exit value");
+  lang_ir_module_free(irm);
+}
+
 int main(void) {
   test_register_metadata();
+  test_range_proof_joins_and_local_guards();
   test_manual_loop();
   test_spill_slot_size_and_forbid_spills();
   test_cfg_revalidation();

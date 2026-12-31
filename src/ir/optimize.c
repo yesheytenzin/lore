@@ -3508,9 +3508,15 @@ static int sra_pass(const LangIrModule *mod, size_t fi, LangIrFunction *fn,
     }
   }
   fn->n_locals = orig_locals + added;
-  /* Count instructions after expansion (each eligible struct store expands to
-   * n_fields local stores and each struct get pair shrinks by one). */
-  size_t cap = fn->n_instrs + added * 16u + 8u;
+  /* Upper bound after expansion: each eligible struct store expands to
+   * n_fields local stores, and every other instruction maps to at most one. */
+  size_t cap = fn->n_instrs + 8u;
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if (in->op == LIR_STORE_LOCAL && in->a < orig_locals && eligible[in->a]) {
+      cap += nfields[in->a];
+    }
+  }
   LangIrInstr *ni = (LangIrInstr *)malloc(cap * sizeof(LangIrInstr));
   if (ni == NULL) {
     free(base); free(nfields); free(eligible);
@@ -4047,6 +4053,54 @@ static int run_cleanup_rounds(LangIrModule *mod, LangIrIssueList *issues,
   return 0;
 }
 
+/* Lower assert/contract checks whose condition the shared range proof shows
+ * to be always true to a POP of that condition. The condition itself is still
+ * evaluated, so traps and side effects inside it are preserved. Returns the
+ * number of removed checks through `removed`; nonzero on allocation failure. */
+static int range_check_elision_pass(LangIrModule *mod, LangIrOptimizeStats *st,
+                                    size_t *removed) {
+  *removed = 0;
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    LangIrFunction *fn = &mod->funcs[fi];
+    if (fn->is_extern) {
+      continue;
+    }
+    int has_check = 0;
+    for (size_t i = 0; i < fn->n_instrs && !has_check; i++) {
+      const LangIrInstr *in = &fn->instrs[i];
+      has_check = in->op == LIR_CALL_BUILTIN && in->b == 1u &&
+                  (in->a == (uint32_t)LIR_B_ASSERT ||
+                   in->a == (uint32_t)LIR_B_CONTRACT);
+    }
+    if (!has_check) {
+      continue;
+    }
+    LangIrRangeProof proof;
+    if (lang_ir_range_proof_compute(mod, fn, &proof) != 0) {
+      return 1;
+    }
+    for (size_t i = 0; i < proof.n_instrs; i++) {
+      LangIrInstr *in = &fn->instrs[i];
+      if (in->op != LIR_CALL_BUILTIN || in->b != 1u) {
+        continue;
+      }
+      unsigned want = 0u;
+      if (in->a == (uint32_t)LIR_B_ASSERT) {
+        want = LANG_IR_PROOF_ASSERT_TRUE;
+      } else if (in->a == (uint32_t)LIR_B_CONTRACT) {
+        want = LANG_IR_PROOF_CONTRACT_TRUE;
+      }
+      if (((unsigned)proof.flags[i] & want) != 0u) {
+        set_pop(in);
+        st->checks_elided++;
+        (*removed)++;
+      }
+    }
+    lang_ir_range_proof_free(&proof);
+  }
+  return 0;
+}
+
 static int module_has_view_ops(const LangIrModule *mod) {
   for (size_t f = 0; mod != NULL && f < mod->n_funcs; f++) {
     const LangIrFunction *fn = &mod->funcs[f];
@@ -4164,6 +4218,19 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
       if (run_cleanup_rounds(mod, issues, &local, 6) != 0) {
         return 1;
       }
+    }
+  }
+  size_t range_removed = 0;
+  if (range_check_elision_pass(mod, &local, &range_removed) != 0) {
+    (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                            "out of memory in optimizer range check elision");
+    return 1;
+  }
+  if (range_removed != 0u) {
+    if (verify_pass_boundary(mod, issues) != 0 ||
+        run_cleanup_rounds(mod, issues, &local, 6) != 0 ||
+        verify_pass_boundary(mod, issues) != 0) {
+      return 1;
     }
   }
   local.instrs_after = count_module_instrs(mod);

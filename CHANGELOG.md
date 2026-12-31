@@ -9,7 +9,6 @@ scaffold version and date.
 
 ### Added
 
-<<<<<<< ours
 - Standard library slice 2 (no compiler/backend changes): extended
   `stdlib/encoding.lore` with raw `byte_to_str`, `hex_decode`,
   `base64_{encode,decode,is_valid}` and URL percent
@@ -111,7 +110,6 @@ scaffold version and date.
   a real `.debug_line` table (verified with `llvm-dwarfdump`) so AutoFDO
   sample profiles and post-link symbolizers resolve addresses to Lang source
   lines; emitted IR, objects and assembly remain byte-identical across runs.
-=======
 - Character literals: `'a'`, `'\n'`, `'\''`, `'\x41'`, `'\u{1F600}'` (one
   UTF-8 scalar value, optional integer suffix such as `'a'u8`) lex as integer
   literals whose value is the code point, so they default/coerce like any
@@ -131,7 +129,6 @@ scaffold version and date.
   all execute the coercions. Tests: `tests/conformance/slice_coercion.lore`,
   `tests/conformance/err_view_widen_mut.lore`,
   `tests/ownership/valid_view_slice_coercion.lore`, `tests/unit/test_frontend.c`.
->>>>>>> theirs
 
 - Raw backtrace unwinding and symbolization: `lang_rt_backtrace_print` now
   unwinds raw machine frames through a freestanding DWARF CFI interpreter in
