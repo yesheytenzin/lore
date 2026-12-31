@@ -377,6 +377,15 @@ static void test_lexer(void) {
   expect_error("fn f() { i32 x = 'ab'; }", "E0001");
   expect_error("fn f() { i32 x = '\\q'; }", "E0001");
 
+  /* Byte strings desugar to u8[N] array literals with byte escapes. */
+  CHECK(expect_ok("fn f() -> u8 { u8[4] b = b\"A\\n\\x00\\xff\";"
+                  " return b[0]; }"));
+  CHECK(expect_ok("fn f() -> u8 { u8[3] b = b\"\\u{20AC}\"; return b[2]; }"));
+  CHECK(expect_ok("fn f() { u8[0] b = b\"\"; }"));
+  expect_error("fn f() { u8[2] b = b\"abc\"; }", "E0200");
+  expect_error("fn f() { str s = b\"abc\"; }", "E0200");
+  expect_error("fn f(s: str) { match s { b\"a\" => {} _ => {} } }", "E0001");
+
   /* Interpolated strings: one STRING token, desugared by the parser. */
   const char *interp = "$\"a{\"}\"}{'}'}{{\" x";
   lang_diag_init(&d);
@@ -397,15 +406,28 @@ static void test_lexer(void) {
   CHECK(expect_ok("fn g[T](x: T) -> str { return $\"{x}\"; }"
                   "fn f() -> str { return g(1u8); }"));
   expect_error("fn g[T](x: T) -> str { return $\"{x}\"; }"
-               "fn f() -> str { return g(1.5); }", "E0200");
+               "fn f() -> str { return g(1.5f32); }", "E0200");
   expect_error("fn f() -> str { return $\"{}\"; }", "E0001");
   expect_error("fn f() -> str { return $\"{1\"; }", "E0001");
   expect_error("fn f() -> str { return $\"1}\"; }", "E0001");
   expect_error("fn f() -> str { return $\"{1 2}\"; }", "E0001");
-  expect_error("fn f() -> str { return $\"{1:x}\"; }", "E0001");
   expect_error("fn f() -> str { return $\"{1 /* c */}\"; }", "E0001");
-  expect_error("fn f() -> str { return $\"{1.5}\"; }", "E0200");
+  expect_error("fn f() -> str { return $\"{1.5f32}\"; }", "E0200");
   expect_error("fn f() -> str { return $\"{[1, 2]}\"; }", "E0200");
+  /* Format specifiers: alignment, zero, width, precision, bases, f64. */
+  CHECK(expect_ok("fn f(a: i32, x: f64, s: str, b: bool) -> str {"
+                  " return $\"{a:05}|{a:<6}|{a:^6}|{a:.4d}|{a:x}|{a:X}|"
+                  "{a:b}|{a:o}|{x}|{x:.3f}|{x:.2}|{x:f}|{s:>8}|{b:<6}\"; }"));
+  expect_error("fn f(a: i32) -> str { return $\"{a:04zz}\"; }", "E0001");
+  expect_error("fn f(a: i32) -> str { return $\"{a:}\"; }", "E0001");
+  expect_error("fn f(a: i32) -> str { return $\"{a:<05}\"; }", "E0001");
+  expect_error("fn f(a: i32) -> str { return $\"{a:.f}\"; }", "E0001");
+  expect_error("fn f(a: i32) -> str { return $\"{a:.2f}\"; }", "E0200");
+  expect_error("fn f(x: f64) -> str { return $\"{x:d}\"; }", "E0200");
+  expect_error("fn f(x: f64) -> str { return $\"{x:.10f}\"; }", "E0001");
+  expect_error("fn f(s: str) -> str { return $\"{s:d}\"; }", "E0200");
+  expect_error("fn f(s: str) -> str { return $\"{s:.2}\"; }", "E0001");
+  expect_error("fn f(b: bool) -> str { return $\"{b:05}\"; }", "E0200");
   expect_error("fn f() -> str { return $\"{nope}\"; }", "E0100");
   expect_error("fn f(s: str) { match s { $\"a\" => {} _ => {} } }", "E0001");
   expect_error("extern $\"lang\" fn f() -> i32;", "E0001");

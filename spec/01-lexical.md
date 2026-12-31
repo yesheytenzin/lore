@@ -63,15 +63,37 @@ compiler.
 - Interpolated strings `$"...{expr}..."` are expressions of type `str`. Text
   uses the string-literal escapes, and `{{`/`}}` denote literal braces. Holes
   are evaluated once, left to right, and must have type `str`, `bool`
-  (`true`/`false`) or an integer type (decimal); any other type is `E0200`.
-  The literal desugars to `str_concat` calls. A hole may contain any
-  expression, including string literals and nested interpolated strings (at
-  most 16 levels), but no comments or line breaks. Empty holes, unmatched
+  (`true`/`false`), an integer type, or `f64`; any other type (including `f32`)
+  is `E0200`. The literal desugars to `str_concat` calls. A hole may contain
+  any expression, including string literals and nested interpolated strings
+  (at most 16 levels), but no comments or line breaks. Empty holes, unmatched
   braces, more than 256 holes, and use where a constant string is required
   (patterns, `extern` ABI, `unchecked` reasons, test names) are `E0001`.
-  Format specifiers `{expr:spec}` are **deferred** and rejected with `E0001`.
   Identifiers starting with `__lang_` are reserved for the compiler.
-- Byte string literals `b"..."` for raw bytes (`view u8` / `buf[u8]`).
+- Format specifiers `{expr:spec}` have the grammar
+  `[<|>|^][0][width][.precision][d|x|X|b|o|f]`. Width is `0..=256` code units
+  and precision is `0..=64`. Alignment is left (`<`), right (`>`), or centered
+  (`^`); the default is right for numbers and left for strings/bools. A `0`
+  flag zero-pads numbers to the width (sign-aware) and cannot be combined with
+  an explicit alignment. Types `d`, `x`, `X`, `b`, `o` select decimal,
+  lower/uppercase hex, binary, and octal for integers; precision is the
+  minimum digit count. Type `f` is valid only on `f64` and selects fixed
+  notation (default precision 6); `.precision` on `f64` also selects fixed
+  notation (0..=9 fractional digits, rounded half away from zero). Without a
+  precision, `f64` uses the deterministic plain formatter (same as
+  `f64_to_str`/`f64_fixed`, with `nan`/`inf`/`-inf`). `str` holes support only
+  alignment and width; `bool` supports alignment and width. Malformed specs
+  and unsupported combinations are `E0001`; incompatible type/spec pairs are
+  `E0200`. All formatting is implemented by linked Lang helper functions, so
+  VM and every native backend agree.
+- Byte string literals `b"..."` are expressions of type `u8[N]`, where `N` is
+  the decoded byte length. They use the same escapes as string literals;
+  `\u{...}` contributes its UTF-8 encoding bytes and `\xNN` one raw byte.
+  The literal desugars to a fixed `u8[N]` array literal (`[b0u8, ...]`), so it
+  is a byte slice/array value compatible with existing array operations and
+  does not require runtime support; an empty `b""` is accepted where a
+  `u8[0]` array is expected. Byte strings in patterns are not part of the
+  accepted surface yet.
 - Character literals `'a'`, `'\n'`, `'\''`, `'\x41'`, `'\u{1F600}'` denote one
   Unicode scalar value and are lexed as integer literals whose value is that
   code point (so `'A' == 65`). Escapes are the string-literal set plus `\'`.

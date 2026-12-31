@@ -1,0 +1,16 @@
+// test: byte string literals b"..." desugar to u8[N] arrays with escapes
+// expect: 65
+// expect: 10
+// expect: 255
+// expect: 226
+fn main() -> i32 {
+  u8[4] raw = b"A\n\x00\xff";
+  print_i32(raw[0] as i32); print_nl();
+  print_i32(raw[1] as i32); print_nl();
+  print_i32(raw[3] as i32); print_nl();
+  /* `\u{...}` emits its UTF-8 bytes; the array length is byte length. */
+  u8[3] euro = b"\u{20AC}";
+  print_i32(euro[0] as i32); print_nl();
+  u8[0] empty = b"";
+  return 0;
+}

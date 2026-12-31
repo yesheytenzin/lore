@@ -1504,6 +1504,437 @@ static int checked_binary_int(LangVm *vm, LangBinaryOp op, VKind k,
 /* ------------------------------------------------------------------ */
 /* Builtins                                                            */
 /* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* Interpolation format specifiers (mirrors sema helper functions)     */
+/* ------------------------------------------------------------------ */
+
+typedef struct VmFmtSpec {
+  int align; /* 0 default, 1 '<', 2 '>', 3 '^' */
+  int zero;
+  int width;
+  int prec;
+  char conv;
+} VmFmtSpec;
+
+static int vm_parse_fmt_spec(const char *sp, size_t n, VmFmtSpec *out) {
+  memset(out, 0, sizeof(*out));
+  out->prec = -1;
+  size_t i = 0;
+  if (n == 0) {
+    return 0;
+  }
+  if (sp[i] == '<' || sp[i] == '>' || sp[i] == '^') {
+    out->align = sp[i] == '<' ? 1 : (sp[i] == '>' ? 2 : 3);
+    i++;
+  }
+  if (i < n && sp[i] == '0') {
+    out->zero = 1;
+    i++;
+  }
+  while (i < n && sp[i] >= '0' && sp[i] <= '9') {
+    out->width = out->width * 10 + (sp[i] - '0');
+    if (out->width > 256) {
+      return 0;
+    }
+    i++;
+  }
+  if (i < n && sp[i] == '.') {
+    i++;
+    int digits = 0, p = 0;
+    while (i < n && sp[i] >= '0' && sp[i] <= '9') {
+      p = p * 10 + (sp[i] - '0');
+      if (p > 64) {
+        return 0;
+      }
+      digits++;
+      i++;
+    }
+    if (digits == 0) {
+      return 0;
+    }
+    out->prec = p;
+  }
+  if (i < n) {
+    char c = sp[i++];
+    if (c != 'd' && c != 'x' && c != 'X' && c != 'b' && c != 'o' &&
+        c != 'f') {
+      return 0;
+    }
+    out->conv = c;
+  }
+  if (i != n) {
+    return 0;
+  }
+  if (out->zero && out->align != 0) {
+    return 0;
+  }
+  return 1;
+}
+
+typedef struct VmBuf {
+  char *data;
+  size_t len;
+  size_t cap;
+} VmBuf;
+
+static void vb_putn(VmBuf *b, const char *s, size_t n) {
+  if (b->len + n + 1u > b->cap) {
+    size_t want = b->cap == 0 ? 64u : b->cap * 2u;
+    while (want < b->len + n + 1u) {
+      want *= 2u;
+    }
+    char *grown = (char *)realloc(b->data, want);
+    if (grown == NULL) {
+      return;
+    }
+    b->data = grown;
+    b->cap = want;
+  }
+  memcpy(b->data + b->len, s, n);
+  b->len += n;
+  b->data[b->len] = '\0';
+}
+static void vb_puts(VmBuf *b, const char *s) {
+  vb_putn(b, s, strlen(s));
+}
+static void vb_putc(VmBuf *b, char c) { vb_putn(b, &c, 1u); }
+static void vb_repeat(VmBuf *b, char c, int n) {
+  for (int i = 0; i < n; i++) {
+    vb_putc(b, c);
+  }
+}
+
+static const char *vm_radix_digit(unsigned d, int upper) {
+  static const char *lower = "0123456789abcdef";
+  static const char *upperd = "0123456789ABCDEF";
+  return (upper ? upperd : lower) + (d % 16u);
+}
+
+static void vb_u64_radix(VmBuf *b, uint64_t x, uint64_t base, int upper,
+                         int prec) {
+  char rev[65];
+  int n = 0;
+  if (x == 0u) {
+    rev[n++] = '0';
+  } else {
+    while (x > 0u && n < 64) {
+      unsigned d = (unsigned)(x % base);
+      rev[n++] = *vm_radix_digit(d, upper);
+      x /= base;
+    }
+  }
+  int total = n < prec ? prec : n;
+  for (int i = n; i < total; i++) {
+    vb_putc(b, '0');
+  }
+  for (int i = n - 1; i >= 0; i--) {
+    vb_putc(b, rev[i]);
+  }
+}
+
+static void vb_pad(VmBuf *b, VmBuf *body, int width, char fill, int align) {
+  if ((int)body->len >= width) {
+    vb_putn(b, body->data != NULL ? body->data : "", body->len);
+    return;
+  }
+  int gap = width - (int)body->len;
+  if (align == 1) {
+    vb_putn(b, body->data != NULL ? body->data : "", body->len);
+    vb_repeat(b, fill, gap);
+  } else if (align == 3) {
+    int left = gap / 2;
+    vb_repeat(b, fill, left);
+    vb_putn(b, body->data != NULL ? body->data : "", body->len);
+    vb_repeat(b, fill, gap - left);
+  } else {
+    vb_repeat(b, fill, gap);
+    vb_putn(b, body->data != NULL ? body->data : "", body->len);
+  }
+}
+
+static int vm_fmt_is_finite(double x) {
+  return x == x && x <= 1.7976931348623157e308 &&
+         x >= -1.7976931348623157e308;
+}
+
+static void vm_fmt_frac_digits(VmBuf *b, double frac, int max_digits) {
+  char digits[32];
+  int nd = 0, keep = 0;
+  double f = frac;
+  for (int i = 0; i < max_digits && f > 0.0; i++) {
+    f = f * 10.0;
+    int d = (int)f;
+    if (d < 0) {
+      d = 0;
+    }
+    if (d > 9) {
+      d = 9;
+    }
+    digits[nd++] = (char)('0' + d);
+    if (d != 0) {
+      keep = i + 1;
+    }
+    f = f - (double)d;
+  }
+  if (keep > nd) {
+    keep = nd;
+  }
+  vb_putn(b, digits, (size_t)keep);
+}
+
+static void vm_fmt_sci_mag(VmBuf *b, double ax) {
+  double m = ax;
+  int exp = 0;
+  while (m >= 10.0) {
+    m = m / 10.0;
+    exp++;
+  }
+  while (m < 1.0 && m > 0.0) {
+    m = m * 10.0;
+    exp--;
+  }
+  int64_t ip = (int64_t)m;
+  vb_u64_radix(b, (uint64_t)ip, 10u, 0, 0);
+  VmBuf frac = {0};
+  vm_fmt_frac_digits(&frac, m - (double)ip, 9);
+  if (frac.len > 0) {
+    vb_putc(b, '.');
+    vb_putn(b, frac.data, frac.len);
+  }
+  free(frac.data);
+  vb_putc(b, 'e');
+  if (exp < 0) {
+    vb_putc(b, '-');
+    vb_u64_radix(b, (uint64_t)(0 - exp), 10u, 0, 0);
+  } else {
+    vb_u64_radix(b, (uint64_t)exp, 10u, 0, 0);
+  }
+}
+
+static void vm_fmt_f64_plain_mag(VmBuf *b, double ax) {
+  if (ax >= 9000000000000000000.0 || (ax > 0.0 && ax < 0.000000001)) {
+    vm_fmt_sci_mag(b, ax);
+    return;
+  }
+  int64_t ip = (int64_t)ax;
+  vb_u64_radix(b, (uint64_t)ip, 10u, 0, 0);
+  VmBuf frac = {0};
+  vm_fmt_frac_digits(&frac, ax - (double)ip, 9);
+  if (frac.len == 0) {
+    vb_puts(b, ".0");
+  } else {
+    vb_putc(b, '.');
+    vb_putn(b, frac.data, frac.len);
+  }
+  free(frac.data);
+}
+
+static void vm_fmt_f64_fixed_mag(VmBuf *b, double ax, int d) {
+  uint64_t scale = 1u;
+  for (int i = 0; i < d; i++) {
+    scale *= 10u;
+  }
+  double scaled = ax * (double)scale;
+  if (scaled >= 9000000000000000000.0) {
+    vm_fmt_f64_plain_mag(b, ax);
+    return;
+  }
+  int64_t rounded = (int64_t)(scaled + 0.5);
+  uint64_t total = (uint64_t)rounded;
+  uint64_t ip = total / scale;
+  uint64_t fp = total % scale;
+  vb_u64_radix(b, ip, 10u, 0, 0);
+  if (d > 0) {
+    VmBuf frac = {0};
+    vb_u64_radix(&frac, fp, 10u, 0, 0);
+    int need = d - (int)frac.len;
+    if (need < 0) {
+      need = 0;
+    }
+    vb_putc(b, '.');
+    vb_repeat(b, '0', need);
+    vb_putn(b, frac.data, frac.len);
+    free(frac.data);
+  }
+}
+
+static int vm_format_spec_value(LangVm *vm, const Value *v,
+                                const VmFmtSpec *spec, const char *spec_src,
+                                size_t spec_len, LangSpan span, Value *out) {
+  (void)spec_src;
+  (void)spec_len;
+  VmBuf result = {0};
+  if (v->kind == VK_STR) {
+    if (spec->conv != 0) {
+      vm_error(vm, "E0200", span,
+               "format type '%c' cannot be applied to str", spec->conv);
+      free(result.data);
+      return -1;
+    }
+    if (spec->prec >= 0) {
+      vm_error(vm, "E0001", span,
+               "precision is not supported for str interpolation");
+      free(result.data);
+      return -1;
+    }
+    if (spec->zero) {
+      vm_error(vm, "E0001", span, "zero padding requires a number");
+      free(result.data);
+      return -1;
+    }
+    VmBuf body = {0};
+    vb_putn(&body, v->as.str.data, v->as.str.len);
+    vb_pad(&result, &body, spec->width, ' ', spec->align);
+    free(body.data);
+  } else if (v->kind == VK_BOOL) {
+    if (spec->conv != 0 || spec->prec >= 0 || spec->zero) {
+      vm_error(vm, "E0200", span,
+               "bool interpolation only supports alignment and width");
+      free(result.data);
+      return -1;
+    }
+    VmBuf body = {0};
+    vb_puts(&body, v->as.b ? "true" : "false");
+    vb_pad(&result, &body, spec->width, ' ', spec->align);
+    free(body.data);
+  } else if (vk_is_int(v->kind)) {
+    if (spec->conv == 'f') {
+      vm_error(vm, "E0200", span,
+               "format type 'f' requires f64, found %s", vkind_name(v->kind));
+      free(result.data);
+      return -1;
+    }
+    int is_signed = vk_is_signed_int(v->kind);
+    uint64_t base = 10u;
+    int upper = 0;
+    if (spec->conv == 'x') {
+      base = 16u;
+    } else if (spec->conv == 'X') {
+      base = 16u;
+      upper = 1;
+    } else if (spec->conv == 'b') {
+      base = 2u;
+    } else if (spec->conv == 'o') {
+      base = 8u;
+    }
+    int prec = spec->prec < 0 ? 0 : spec->prec;
+    VmBuf body = {0};
+    if (is_signed) {
+      int64_t x = (int64_t)v->as.u;
+      int neg = x < 0;
+      uint64_t mag;
+      if (neg) {
+        if (x == INT64_MIN) {
+          mag = 9223372036854775808ULL;
+        } else {
+          mag = (uint64_t)(-x);
+        }
+      } else {
+        mag = (uint64_t)x;
+      }
+      VmBuf digits = {0};
+      vb_u64_radix(&digits, mag, base, upper, prec);
+      if (spec->zero && spec->align == 0) {
+        int total = (int)digits.len + neg;
+        if (neg) {
+          vb_putc(&body, '-');
+        }
+        if (spec->width > total) {
+          vb_repeat(&body, '0', spec->width - total);
+        }
+        vb_putn(&body, digits.data, digits.len);
+      } else {
+        if (neg) {
+          vb_putc(&body, '-');
+        }
+        vb_putn(&body, digits.data, digits.len);
+        VmBuf padded = {0};
+        vb_pad(&padded, &body, spec->width, ' ', spec->align);
+        free(body.data);
+        body = padded;
+      }
+      free(digits.data);
+    } else {
+      VmBuf digits = {0};
+      vb_u64_radix(&digits, v->as.u, base, upper, prec);
+      if (spec->zero && spec->align == 0) {
+        vb_pad(&body, &digits, spec->width, '0', 2);
+      } else {
+        vb_pad(&body, &digits, spec->width, ' ', spec->align);
+      }
+      free(digits.data);
+    }
+    vb_putn(&result, body.data != NULL ? body.data : "", body.len);
+    free(body.data);
+  } else if (v->kind == VK_F64) {
+    if (spec->conv != 0 && spec->conv != 'f') {
+      vm_error(vm, "E0200", span,
+               "format type '%c' cannot be applied to f64", spec->conv);
+      free(result.data);
+      return -1;
+    }
+    int prec = spec->prec;
+    if (spec->conv == 'f' && prec < 0) {
+      prec = 6;
+    }
+    if (prec > 9) {
+      vm_error(vm, "E0001", span,
+               "f64 precision exceeds the supported maximum of 9");
+      free(result.data);
+      return -1;
+    }
+    double x = v->as.f;
+    const char *sign = "";
+    VmBuf mag = {0};
+    if (x != x) {
+      vb_puts(&mag, "nan");
+    } else if (!vm_fmt_is_finite(x)) {
+      if (x < 0.0) {
+        sign = "-";
+      }
+      vb_puts(&mag, "inf");
+    } else {
+      double ax = x;
+      if (x < 0.0) {
+        sign = "-";
+        ax = 0.0 - x;
+      }
+      if (prec >= 0) {
+        vm_fmt_f64_fixed_mag(&mag, ax, prec);
+      } else {
+        vm_fmt_f64_plain_mag(&mag, ax);
+      }
+    }
+    VmBuf body = {0};
+    if (spec->zero && spec->align == 0) {
+      vb_puts(&body, sign);
+      int total = (int)mag.len + (int)strlen(sign);
+      if (spec->width > total) {
+        vb_repeat(&body, '0', spec->width - total);
+      }
+      vb_putn(&body, mag.data != NULL ? mag.data : "", mag.len);
+      vb_putn(&result, body.data, body.len);
+    } else {
+      vb_puts(&body, sign);
+      vb_putn(&body, mag.data != NULL ? mag.data : "", mag.len);
+      vb_pad(&result, &body, spec->width, ' ', spec->align);
+    }
+    free(body.data);
+    free(mag.data);
+  } else {
+    vm_error(vm, "E0200", span,
+             "cannot interpolate a value of type '%s'; expected str, bool, "
+             "an integer or f64",
+             vkind_name(v->kind));
+    free(result.data);
+    return -1;
+  }
+  int rc = concat_strings(vm, result.data != NULL ? result.data : "",
+                          result.len, "", 0, out);
+  free(result.data);
+  return rc;
+}
+
 
 typedef enum Builtin {
   BI_NONE = -1,
@@ -1720,14 +2151,65 @@ static int eval_builtin(LangVm *vm, Builtin bi, const LangExpr *call,
       return 0;
     }
     case BI_INTERP_TO_STR: {
-      if (nargs != 1) {
+      if (nargs != 1 && nargs != 2) {
         vm_error(vm, "E0201", span, "expected 1 argument, got %zu", nargs);
         return -1;
       }
       const Value *v = &args[0];
+      VmFmtSpec spec;
+      memset(&spec, 0, sizeof(spec));
+      spec.prec = -1;
+      const char *spec_src = NULL;
+      size_t spec_len = 0;
+      if (nargs == 2) {
+        if (args[1].kind != VK_STR) {
+          vm_error(vm, "E0001", span,
+                   "invalid interpolation format specifier");
+          return -1;
+        }
+        spec_src = args[1].as.str.data;
+        spec_len = args[1].as.str.len;
+        if (!vm_parse_fmt_spec(spec_src, spec_len, &spec)) {
+          vm_error(vm, "E0001", span,
+                   "invalid format specifier '%.*s'; expected "
+                   "[<|>|^][0][width][.precision][d|x|X|b|o|f]",
+                   (int)spec_len, spec_src);
+          return -1;
+        }
+        return vm_format_spec_value(vm, v, &spec, spec_src, spec_len, span,
+                                    out);
+      }
       if (v->kind == VK_STR) {
         *out = *v;
         return 0;
+      }
+      if (v->kind == VK_F64) {
+        VmBuf mag = {0};
+        const char *sign = "";
+        double x = v->as.f;
+        if (x != x) {
+          vb_puts(&mag, "nan");
+        } else if (!vm_fmt_is_finite(x)) {
+          if (x < 0.0) {
+            sign = "-";
+          }
+          vb_puts(&mag, "inf");
+        } else {
+          double ax = x;
+          if (x < 0.0) {
+            sign = "-";
+            ax = 0.0 - x;
+          }
+          vm_fmt_f64_plain_mag(&mag, ax);
+        }
+        VmBuf body = {0};
+        vb_puts(&body, sign);
+        vb_putn(&body, mag.data != NULL ? mag.data : "", mag.len);
+        int rc = concat_strings(vm, body.data != NULL ? body.data : "",
+                                body.len, "", 0, out);
+        free(body.data);
+        free(mag.data);
+        return rc;
       }
       char buf[32];
       int n = 0;
@@ -1740,7 +2222,7 @@ static int eval_builtin(LangVm *vm, Builtin bi, const LangExpr *call,
       } else {
         vm_error(vm, "E0200", span,
                  "cannot interpolate a value of type '%s'; expected str, "
-                 "bool or an integer",
+                 "bool, an integer or f64",
                  vkind_name(v->kind));
         return -1;
       }

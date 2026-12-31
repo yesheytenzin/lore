@@ -1,7 +1,7 @@
-// test: format specifiers inside interpolation holes are rejected
+// test: malformed format specifiers inside interpolation holes are rejected
 // expect-error: E0001
 fn main() -> i32 {
   i32 x = 1;
-  print_str($"x = {x:04}");
+  print_str($"x = {x:04zz}");
   return 0;
 }

@@ -2515,6 +2515,186 @@ static const char k_interp_helpers[] =
     "  return \"false\";\n"
     "}\n";
 
+static const char k_interp_spec_helpers[] =
+    "fn __lang_fmt_radix_digit(d: u64, upper: bool) -> str {\n"
+    "  if d < 10u64 { return __lang_fmt_digit(d); }\n"
+    "  if upper {\n"
+    "    if d == 10u64 { return \"A\"; }\n"
+    "    if d == 11u64 { return \"B\"; }\n"
+    "    if d == 12u64 { return \"C\"; }\n"
+    "    if d == 13u64 { return \"D\"; }\n"
+    "    if d == 14u64 { return \"E\"; }\n"
+    "    return \"F\";\n"
+    "  }\n"
+    "  if d == 10u64 { return \"a\"; }\n"
+    "  if d == 11u64 { return \"b\"; }\n"
+    "  if d == 12u64 { return \"c\"; }\n"
+    "  if d == 13u64 { return \"d\"; }\n"
+    "  if d == 14u64 { return \"e\"; }\n"
+    "  return \"f\";\n"
+    "}\n"
+    "fn __lang_fmt_radix(x: u64, base: u64, upper: bool) -> str {\n"
+    "  if x == 0u64 { return \"0\"; }\n"
+    "  str out = \"\";\n"
+    "  u64 n = x;\n"
+    "  while n > 0u64 {\n"
+    "    out = str_concat(__lang_fmt_radix_digit(n % base, upper), out);\n"
+    "    n = n / base;\n"
+    "  }\n"
+    "  return out;\n"
+    "}\n"
+    "fn __lang_fmt_repeat(s: str, n: i32) -> str {\n"
+    "  str out = \"\";\n"
+    "  i32 i = 0;\n"
+    "  while i < n { out = str_concat(out, s); i = i + 1; }\n"
+    "  return out;\n"
+    "}\n"
+    "fn __lang_fmt_pad(s: str, width: i32, fill: str, align: i32) -> str {\n"
+    "  i32 len = str_len(s) as i32;\n"
+    "  if len >= width { return s; }\n"
+    "  i32 gap = width - len;\n"
+    "  if align == 1 { return str_concat(s, __lang_fmt_repeat(fill, gap)); }\n"
+    "  if align == 3 {\n"
+    "    i32 left = gap / 2;\n"
+    "    return str_concat(str_concat(__lang_fmt_repeat(fill, left), s),\n"
+    "                      __lang_fmt_repeat(fill, gap - left));\n"
+    "  }\n"
+    "  return str_concat(__lang_fmt_repeat(fill, gap), s);\n"
+    "}\n"
+    "fn __lang_fmt_u64_spec(x: u64, base: u64, upper: bool, width: i32,\n"
+    "                      zero: bool, align: i32, prec: i32) -> str {\n"
+    "  str digits = __lang_fmt_radix(x, base, upper);\n"
+    "  i32 dl = str_len(digits) as i32;\n"
+    "  while dl < prec { digits = str_concat(\"0\", digits); dl = dl + 1; }\n"
+    "  str fill = \" \";\n"
+    "  if zero && align == 0 { fill = \"0\"; }\n"
+    "  return __lang_fmt_pad(digits, width, fill, align);\n"
+    "}\n"
+    "fn __lang_fmt_i64_spec(x: i64, base: u64, upper: bool, width: i32,\n"
+    "                      zero: bool, align: i32, prec: i32) -> str {\n"
+    "  bool neg = x < 0i64;\n"
+    "  u64 mag = 0u64;\n"
+    "  if neg {\n"
+    "    if x == -9223372036854775807i64 - 1i64 { mag = 9223372036854775808u64; }\n"
+    "    else { mag = (0i64 - x) as u64; }\n"
+    "  } else { mag = x as u64; }\n"
+    "  str digits = __lang_fmt_radix(mag, base, upper);\n"
+    "  i32 dl = str_len(digits) as i32;\n"
+    "  while dl < prec { digits = str_concat(\"0\", digits); dl = dl + 1; }\n"
+    "  str sign = \"\";\n"
+    "  if neg { sign = \"-\"; }\n"
+    "  if zero && align == 0 {\n"
+    "    i32 total = dl + str_len(sign) as i32;\n"
+    "    i32 k = 0;\n"
+    "    while total < width { digits = str_concat(\"0\", digits); total = total + 1; k = k + 1; }\n"
+    "    return str_concat(sign, digits);\n"
+    "  }\n"
+    "  return __lang_fmt_pad(str_concat(sign, digits), width, \" \", align);\n"
+    "}\n"
+    "fn __lang_fmt_str_spec(s: str, width: i32, align: i32) -> str {\n"
+    "  return __lang_fmt_pad(s, width, \" \", align);\n"
+    "}\n";
+
+static const char k_interp_float_helpers[] =
+    "fn __lang_fmt_f64_is_finite(x: f64) -> bool {\n"
+    "  if x != x { return false; }\n"
+    "  return x <= 1.7976931348623157e308 && x >= -1.7976931348623157e308;\n"
+    "}\n"
+    "fn __lang_fmt_trim_frac(s: str, keep: i32) -> str {\n"
+    "  str out = \"\";\n"
+    "  i32 i = 0;\n"
+    "  while i < keep {\n"
+    "    i32 d = s[i as usize] as i32 - 48;\n"
+    "    out = str_concat(out, __lang_fmt_digit(d as u64));\n"
+    "    i = i + 1;\n"
+    "  }\n"
+    "  return out;\n"
+    "}\n"
+    "fn __lang_fmt_frac_digits(frac: f64, max_digits: i32) -> str {\n"
+    "  str digits = \"\";\n"
+    "  i32 keep = 0;\n"
+    "  f64 f = frac;\n"
+    "  i32 i = 0;\n"
+    "  while i < max_digits && f > 0.0 {\n"
+    "    f = f * 10.0;\n"
+    "    i32 d = f as i32;\n"
+    "    if d < 0 { d = 0; }\n"
+    "    if d > 9 { d = 9; }\n"
+    "    digits = str_concat(digits, __lang_fmt_digit(d as u64));\n"
+    "    if d != 0 { keep = i + 1; }\n"
+    "    f = f - (d as f64);\n"
+    "    i = i + 1;\n"
+    "  }\n"
+    "  return __lang_fmt_trim_frac(digits, keep);\n"
+    "}\n"
+    "fn __lang_fmt_sci_mag(ax: f64) -> str {\n"
+    "  f64 m = ax;\n"
+    "  i32 exp = 0;\n"
+    "  while m >= 10.0 { m = m / 10.0; exp = exp + 1; }\n"
+    "  while m < 1.0 && m > 0.0 { m = m * 10.0; exp = exp - 1; }\n"
+    "  i64 ip = m as i64;\n"
+    "  str body = __lang_fmt_u64(ip as u64);\n"
+    "  str frac = __lang_fmt_frac_digits(m - (ip as f64), 9);\n"
+    "  if frac != \"\" { body = str_concat(body, \".\"); body = str_concat(body, frac); }\n"
+    "  body = str_concat(body, \"e\");\n"
+    "  if exp < 0 { body = str_concat(body, \"-\"); body = str_concat(body, __lang_fmt_u64((0 - exp) as u64)); }\n"
+    "  else { body = str_concat(body, __lang_fmt_u64(exp as u64)); }\n"
+    "  return body;\n"
+    "}\n"
+    "fn __lang_fmt_f64_plain_mag(ax: f64) -> str {\n"
+    "  if ax >= 9000000000000000000.0 || (ax > 0.0 && ax < 0.000000001) {\n"
+    "    return __lang_fmt_sci_mag(ax);\n"
+    "  }\n"
+    "  i64 ip = ax as i64;\n"
+    "  str body = __lang_fmt_u64(ip as u64);\n"
+    "  str frac = __lang_fmt_frac_digits(ax - (ip as f64), 9);\n"
+    "  if frac == \"\" { body = str_concat(body, \".0\"); }\n"
+    "  else { body = str_concat(body, \".\"); body = str_concat(body, frac); }\n"
+    "  return body;\n"
+    "}\n"
+    "fn __lang_fmt_f64_fixed_mag(ax: f64, d: i32) -> str {\n"
+    "  u64 scale = 1u64;\n"
+    "  i32 i = 0;\n"
+    "  while i < d { scale = scale * 10u64; i = i + 1; }\n"
+    "  f64 scaled = ax * (scale as f64);\n"
+    "  if scaled >= 9000000000000000000.0 { return __lang_fmt_f64_plain_mag(ax); }\n"
+    "  i64 rounded = (scaled + 0.5) as i64;\n"
+    "  u64 total = rounded as u64;\n"
+    "  u64 ip = total / scale;\n"
+    "  u64 fp = total % scale;\n"
+    "  str body = __lang_fmt_u64(ip);\n"
+    "  if d > 0 {\n"
+    "    str frac = __lang_fmt_u64(fp);\n"
+    "    while (str_len(frac) as i32) < d { frac = str_concat(\"0\", frac); }\n"
+    "    body = str_concat(body, \".\");\n"
+    "    body = str_concat(body, frac);\n"
+    "  }\n"
+    "  return body;\n"
+    "}\n"
+    "fn __lang_fmt_f64_spec(x: f64, width: i32, zero: bool, align: i32,\n"
+    "                      prec: i32) -> str {\n"
+    "  str sign = \"\";\n"
+    "  str mag = \"\";\n"
+    "  if x != x { mag = \"nan\"; }\n"
+    "  else if !__lang_fmt_f64_is_finite(x) {\n"
+    "    if x < 0.0 { sign = \"-\"; }\n"
+    "    mag = \"inf\";\n"
+    "  } else {\n"
+    "    f64 ax = x;\n"
+    "    if x < 0.0 { sign = \"-\"; ax = 0.0 - x; }\n"
+    "    if prec > 0 { mag = __lang_fmt_f64_fixed_mag(ax, prec - 1); }\n"
+    "    else { mag = __lang_fmt_f64_plain_mag(ax); }\n"
+    "  }\n"
+    "  i32 total = (str_len(mag) as i32) + (str_len(sign) as i32);\n"
+    "  if zero && align == 0 && width > total {\n"
+    "    i32 k = 0;\n"
+    "    while total < width { mag = str_concat(\"0\", mag); total = total + 1; k = k + 1; }\n"
+    "  }\n"
+    "  str body = str_concat(sign, mag);\n"
+    "  if zero && align == 0 { return body; }\n"
+    "  return __lang_fmt_pad(body, width, \" \", align);\n"
+    "}\n";
+
 /* Append the interpolation formatters to a module that needs them. Returns 0
  * on success. */
 static int sema_link_interp_helpers(LangModule *module, LangDiag *diag) {
@@ -2522,8 +2702,21 @@ static int sema_link_interp_helpers(LangModule *module, LangDiag *diag) {
     return 0;
   }
   LangModule *helpers = NULL;
-  if (lang_parse_source("<interpolation>", k_interp_helpers,
-                        sizeof(k_interp_helpers) - 1u, &helpers, diag) != 0) {
+  size_t len1 = sizeof(k_interp_helpers) - 1u;
+  size_t len2 = sizeof(k_interp_spec_helpers) - 1u;
+  size_t len3 = sizeof(k_interp_float_helpers) - 1u;
+  char *src = (char *)malloc(len1 + len2 + len3 + 1u);
+  if (src == NULL) {
+    return 1;
+  }
+  memcpy(src, k_interp_helpers, len1);
+  memcpy(src + len1, k_interp_spec_helpers, len2);
+  memcpy(src + len1 + len2, k_interp_float_helpers, len3);
+  src[len1 + len2 + len3] = '\0';
+  int prc = lang_parse_source("<interpolation>", src, len1 + len2 + len3,
+                              &helpers, diag);
+  free(src);
+  if (prc != 0) {
     return 1;
   }
   size_t total = module->n_items + helpers->n_items;
@@ -2553,12 +2746,112 @@ static int sema_link_interp_helpers(LangModule *module, LangDiag *diag) {
   return 0;
 }
 
+/* Parsed `{expr:spec}` grammar: [<|>|^][0][width][.precision][d|x|X|b|o|f]. */
+typedef struct InterpSpec {
+  int align; /* 0 default, 1 '<', 2 '>', 3 '^' */
+  int zero;
+  int width;
+  int prec; /* -1 = absent */
+  char conv; /* 0 = default */
+} InterpSpec;
+
+static int sema_parse_interp_spec(const char *sp, InterpSpec *out) {
+  memset(out, 0, sizeof(*out));
+  out->prec = -1;
+  size_t i = 0;
+  size_t n = strlen(sp);
+  if (n == 0) {
+    return 0;
+  }
+  if (sp[i] == '<' || sp[i] == '>' || sp[i] == '^') {
+    out->align = sp[i] == '<' ? 1 : (sp[i] == '>' ? 2 : 3);
+    i++;
+  }
+  if (i < n && sp[i] == '0') {
+    out->zero = 1;
+    i++;
+  }
+  while (i < n && sp[i] >= '0' && sp[i] <= '9') {
+    out->width = out->width * 10 + (sp[i] - '0');
+    if (out->width > 256) {
+      return 0;
+    }
+    i++;
+  }
+  if (i < n && sp[i] == '.') {
+    i++;
+    int digits = 0;
+    int p = 0;
+    while (i < n && sp[i] >= '0' && sp[i] <= '9') {
+      p = p * 10 + (sp[i] - '0');
+      if (p > 64) {
+        return 0;
+      }
+      digits++;
+      i++;
+    }
+    if (digits == 0) {
+      return 0;
+    }
+    out->prec = p;
+  }
+  if (i < n) {
+    char c = sp[i++];
+    if (c != 'd' && c != 'x' && c != 'X' && c != 'b' && c != 'o' &&
+        c != 'f') {
+      return 0;
+    }
+    out->conv = c;
+  }
+  if (i != n) {
+    return 0;
+  }
+  if (out->zero && out->align != 0) {
+    return 0;
+  }
+  return 1;
+}
+
+static LangExpr *sema_int_const(Sema *s, uint64_t v, LangIntSuffix sf,
+                                LangSpan sp) {
+  LangExpr *e = (LangExpr *)sema_alloc(s, sizeof(LangExpr));
+  if (e == NULL) {
+    return NULL;
+  }
+  memset(e, 0, sizeof(*e));
+  e->kind = LANG_EXPR_INT;
+  e->span = sp;
+  e->as.int_lit.value = v;
+  e->as.int_lit.suffix = sf;
+  LangTypeKind k = LANG_TYPE_I32;
+  if (sf == LANG_INT_SUFFIX_U64) {
+    k = LANG_TYPE_U64;
+  } else if (sf == LANG_INT_SUFFIX_I64) {
+    k = LANG_TYPE_I64;
+  }
+  e->type = sema_prim(s, k);
+  return e;
+}
+
+static LangExpr *sema_bool_const(Sema *s, int v, LangSpan sp) {
+  LangExpr *e = (LangExpr *)sema_alloc(s, sizeof(LangExpr));
+  if (e == NULL) {
+    return NULL;
+  }
+  memset(e, 0, sizeof(*e));
+  e->kind = LANG_EXPR_BOOL;
+  e->span = sp;
+  e->as.bool_lit.value = v != 0;
+  e->type = sema_prim(s, LANG_TYPE_BOOL);
+  return e;
+}
+
 /* Resolve the conversion around an interpolation hole from its operand type:
- * `str` is used as is, integers and `bool` call a formatter. Operands whose
+ * `str` is used as is, integers, bool and f64 call a formatter. Operands whose
  * type still mentions a generic parameter stay unresolved until the
  * monomorphized instance is checked. */
 static LangType *sema_check_interp_hole(Sema *s, LangExpr *e) {
-  if (e->as.call.n_args != 1) {
+  if (e->as.call.n_args != 1 && e->as.call.n_args != 2) {
     sema_error(s, e->span, "E0201", "'%s' expects 1 argument, got %zu",
                LANG_INTERP_TO_STR, e->as.call.n_args);
     return NULL;
@@ -2569,47 +2862,284 @@ static LangType *sema_check_interp_hole(Sema *s, LangExpr *e) {
     return NULL;
   }
   LangType *str_type = sema_prim(s, LANG_TYPE_STR);
+  InterpSpec spec;
+  memset(&spec, 0, sizeof(spec));
+  spec.prec = -1;
+  int has_spec = 0;
+  LangSpan spec_span = e->span;
+  if (e->as.call.n_args == 2) {
+    LangExpr *spec_expr = e->as.call.args[1];
+    if (spec_expr == NULL || spec_expr->kind != LANG_EXPR_STRING) {
+      sema_error(s, e->span, "E0001", "invalid interpolation format specifier");
+      return NULL;
+    }
+    spec_span = spec_expr->span;
+    if (!sema_parse_interp_spec(spec_expr->as.string_lit.data, &spec)) {
+      char sb[192];
+      size_t sn = spec_expr->as.string_lit.length;
+      if (sn >= sizeof(sb)) {
+        sn = sizeof(sb) - 1u;
+      }
+      memcpy(sb, spec_expr->as.string_lit.data, sn);
+      sb[sn] = '\0';
+      sema_error(s, spec_span, "E0001",
+                 "invalid format specifier '%s'; expected "
+                 "[<|>|^][0][width][.precision][d|x|X|b|o|f]",
+                 sb);
+      return NULL;
+    }
+    has_spec = 1;
+  }
   if (sema_type_contains_generic(s, at)) {
+    if (has_spec) {
+      sema_error(s, arg->span, "E0200",
+                 "format specifier requires a concrete operand type");
+      return NULL;
+    }
     return str_type;
   }
-  const char *formatter = NULL;
-  LangTypeKind wide = at->kind;
-  if (!at->is_view) {
-    if (at->kind == LANG_TYPE_STR) {
-      *e = *arg;
-      return str_type;
-    }
-    if (at->kind == LANG_TYPE_BOOL) {
-      formatter = "__lang_fmt_bool";
-    } else if (lang_type_is_integer(at)) {
-      int is_signed = lang_type_kind_is_signed_integer(at->kind);
-      formatter = is_signed ? "__lang_fmt_i64" : "__lang_fmt_u64";
-      wide = is_signed ? LANG_TYPE_I64 : LANG_TYPE_U64;
-    }
-  }
-  if (formatter == NULL) {
+  if (at->is_view) {
     char tb[128];
     lang_type_format(at, tb, sizeof(tb));
     sema_error(s, arg->span, "E0200",
-               "cannot interpolate a value of type '%s'; expected str, bool "
-               "or an integer",
+               "cannot interpolate a value of type '%s'; expected str, bool, "
+               "an integer or f64",
                tb);
     return NULL;
   }
-  if (wide != at->kind) {
-    LangExpr *cast = (LangExpr *)sema_alloc(s, sizeof(LangExpr));
-    if (cast == NULL) {
+  if (at->kind == LANG_TYPE_STR) {
+    if (!has_spec) {
+      *e = *arg;
+      return str_type;
+    }
+    if (spec.conv != 0) {
+      sema_error(s, spec_span, "E0200",
+                 "format type '%c' cannot be applied to str", spec.conv);
       return NULL;
     }
-    cast->kind = LANG_EXPR_CAST;
-    cast->span = arg->span;
-    cast->type = sema_prim(s, wide);
-    cast->as.cast.operand = arg;
-    cast->as.cast.type = cast->type;
-    e->as.call.args[0] = cast;
+    if (spec.prec >= 0) {
+      sema_error(s, spec_span, "E0001",
+                 "precision is not supported for str interpolation");
+      return NULL;
+    }
+    if (spec.zero) {
+      sema_error(s, spec_span, "E0001", "zero padding requires a number");
+      return NULL;
+    }
+    LangExpr **args = (LangExpr **)sema_alloc(s, 3 * sizeof(LangExpr *));
+    if (args == NULL) {
+      return NULL;
+    }
+    args[0] = arg;
+    args[1] = sema_int_const(s, (uint64_t)spec.width, LANG_INT_SUFFIX_I32,
+                             e->span);
+    args[2] = sema_int_const(s, (uint64_t)spec.align, LANG_INT_SUFFIX_I32,
+                             e->span);
+    if (args[1] == NULL || args[2] == NULL) {
+      return NULL;
+    }
+    e->as.call.args = args;
+    e->as.call.n_args = 3;
+    e->as.call.callee->as.ident.name = "__lang_fmt_str_spec";
+    return str_type;
   }
-  e->as.call.callee->as.ident.name = formatter;
-  return str_type;
+  if (at->kind == LANG_TYPE_BOOL) {
+    if (has_spec) {
+      if (spec.conv != 0 || spec.prec >= 0 || spec.zero) {
+        sema_error(s, spec_span, "E0200",
+                   "bool interpolation only supports alignment and width");
+        return NULL;
+      }
+      LangExpr **args = (LangExpr **)sema_alloc(s, 3 * sizeof(LangExpr *));
+      if (args == NULL) {
+        return NULL;
+      }
+      LangExpr *bstr = (LangExpr *)sema_alloc(s, sizeof(LangExpr));
+      if (bstr == NULL) {
+        return NULL;
+      }
+      memset(bstr, 0, sizeof(*bstr));
+      bstr->kind = LANG_EXPR_CALL;
+      bstr->span = arg->span;
+      bstr->as.call.callee =
+          (LangExpr *)sema_alloc(s, sizeof(LangExpr));
+      if (bstr->as.call.callee == NULL) {
+        return NULL;
+      }
+      memset(bstr->as.call.callee, 0, sizeof(LangExpr));
+      bstr->as.call.callee->kind = LANG_EXPR_IDENT;
+      bstr->as.call.callee->span = arg->span;
+      bstr->as.call.callee->as.ident.name = "__lang_fmt_bool";
+      LangExpr **bargs = (LangExpr **)sema_alloc(s, sizeof(LangExpr *));
+      if (bargs == NULL) {
+        return NULL;
+      }
+      bargs[0] = arg;
+      bstr->as.call.args = bargs;
+      bstr->as.call.n_args = 1;
+      bstr->type = str_type;
+      args[0] = bstr;
+      args[1] = sema_int_const(s, (uint64_t)spec.width, LANG_INT_SUFFIX_I32,
+                               e->span);
+      args[2] = sema_int_const(s, (uint64_t)spec.align, LANG_INT_SUFFIX_I32,
+                               e->span);
+      if (args[1] == NULL || args[2] == NULL) {
+        return NULL;
+      }
+      e->as.call.args = args;
+      e->as.call.n_args = 3;
+      e->as.call.callee->as.ident.name = "__lang_fmt_str_spec";
+      return str_type;
+    }
+    LangExpr **args = (LangExpr **)sema_alloc(s, sizeof(LangExpr *));
+    if (args == NULL) {
+      return NULL;
+    }
+    args[0] = arg;
+    e->as.call.args = args;
+    e->as.call.n_args = 1;
+    e->as.call.callee->as.ident.name = "__lang_fmt_bool";
+    return str_type;
+  }
+  if (lang_type_is_integer(at)) {
+    if (spec.conv == 'f') {
+      char tb[128];
+      lang_type_format(at, tb, sizeof(tb));
+      sema_error(s, spec_span, "E0200",
+                 "format type 'f' requires f64, found '%s'", tb);
+      return NULL;
+    }
+    int is_signed = lang_type_kind_is_signed_integer(at->kind);
+    LangExpr *value = arg;
+    if (!has_spec) {
+      LangTypeKind wide = is_signed ? LANG_TYPE_I64 : LANG_TYPE_U64;
+      if (wide != at->kind) {
+        LangExpr *cast = (LangExpr *)sema_alloc(s, sizeof(LangExpr));
+        if (cast == NULL) {
+          return NULL;
+        }
+        memset(cast, 0, sizeof(*cast));
+        cast->kind = LANG_EXPR_CAST;
+        cast->span = arg->span;
+        cast->type = sema_prim(s, wide);
+        cast->as.cast.operand = arg;
+        cast->as.cast.type = cast->type;
+        value = cast;
+      }
+      LangExpr **args = (LangExpr **)sema_alloc(s, sizeof(LangExpr *));
+      if (args == NULL) {
+        return NULL;
+      }
+      args[0] = value;
+      e->as.call.args = args;
+      e->as.call.n_args = 1;
+      e->as.call.callee->as.ident.name =
+          is_signed ? "__lang_fmt_i64" : "__lang_fmt_u64";
+      return str_type;
+    }
+    uint64_t base = 10;
+    int upper = 0;
+    if (spec.conv == 'x') {
+      base = 16;
+    } else if (spec.conv == 'X') {
+      base = 16;
+      upper = 1;
+    } else if (spec.conv == 'b') {
+      base = 2;
+    } else if (spec.conv == 'o') {
+      base = 8;
+    }
+    LangTypeKind wide = is_signed ? LANG_TYPE_I64 : LANG_TYPE_U64;
+    if (wide != at->kind) {
+      LangExpr *cast = (LangExpr *)sema_alloc(s, sizeof(LangExpr));
+      if (cast == NULL) {
+        return NULL;
+      }
+      memset(cast, 0, sizeof(*cast));
+      cast->kind = LANG_EXPR_CAST;
+      cast->span = arg->span;
+      cast->type = sema_prim(s, wide);
+      cast->as.cast.operand = arg;
+      cast->as.cast.type = cast->type;
+      value = cast;
+    }
+    LangExpr **args = (LangExpr **)sema_alloc(s, 7 * sizeof(LangExpr *));
+    if (args == NULL) {
+      return NULL;
+    }
+    args[0] = value;
+    args[1] = sema_int_const(s, base, LANG_INT_SUFFIX_U64, e->span);
+    args[2] = sema_bool_const(s, upper, e->span);
+    args[3] = sema_int_const(s, (uint64_t)spec.width, LANG_INT_SUFFIX_I32,
+                             e->span);
+    args[4] = sema_bool_const(s, spec.zero, e->span);
+    args[5] = sema_int_const(s, (uint64_t)spec.align, LANG_INT_SUFFIX_I32,
+                             e->span);
+    args[6] = sema_int_const(s, (uint64_t)(spec.prec < 0 ? 0 : spec.prec),
+                             LANG_INT_SUFFIX_I32, e->span);
+    for (size_t i = 1; i < 7; i++) {
+      if (args[i] == NULL) {
+        return NULL;
+      }
+    }
+    e->as.call.args = args;
+    e->as.call.n_args = 7;
+    e->as.call.callee->as.ident.name =
+        is_signed ? "__lang_fmt_i64_spec" : "__lang_fmt_u64_spec";
+    return str_type;
+  }
+  if (at->kind == LANG_TYPE_F64) {
+    if (spec.conv != 0 && spec.conv != 'f') {
+      sema_error(s, spec_span, "E0200",
+                 "format type '%c' cannot be applied to f64", spec.conv);
+      return NULL;
+    }
+    int prec = spec.prec;
+    if (spec.conv == 'f' && prec < 0) {
+      prec = 6;
+    }
+    if (prec > 9) {
+      sema_error(s, spec_span, "E0001",
+                 "f64 precision exceeds the supported maximum of 9");
+      return NULL;
+    }
+    LangType *wide = sema_prim(s, LANG_TYPE_F64);
+    LangExpr *value = arg;
+    if (at->kind != LANG_TYPE_F64 || at->is_view) {
+      value = arg;
+    }
+    (void)wide;
+    LangExpr **args = (LangExpr **)sema_alloc(s, 5 * sizeof(LangExpr *));
+    if (args == NULL) {
+      return NULL;
+    }
+    args[0] = value;
+    args[1] = sema_int_const(s, (uint64_t)spec.width, LANG_INT_SUFFIX_I32,
+                             e->span);
+    args[2] = sema_bool_const(s, spec.zero, e->span);
+    args[3] = sema_int_const(s, (uint64_t)spec.align, LANG_INT_SUFFIX_I32,
+                             e->span);
+    args[4] = sema_int_const(s, (uint64_t)(prec < 0 ? 0 : prec + 1),
+                             LANG_INT_SUFFIX_I32, e->span);
+    for (size_t i = 1; i < 5; i++) {
+      if (args[i] == NULL) {
+        return NULL;
+      }
+    }
+    e->as.call.args = args;
+    e->as.call.n_args = 5;
+    e->as.call.callee->as.ident.name = "__lang_fmt_f64_spec";
+    return str_type;
+  }
+  {
+    char tb[128];
+    lang_type_format(at, tb, sizeof(tb));
+    sema_error(s, arg->span, "E0200",
+               "cannot interpolate a value of type '%s'; expected str, bool, "
+               "an integer or f64",
+               tb);
+  }
+  return NULL;
 }
 
 /* Check a value expression used as a function argument / initializer. */

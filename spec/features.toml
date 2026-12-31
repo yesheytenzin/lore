@@ -13,6 +13,8 @@ grammar = "grammar/grammar.ebnf"
 tests = [
   "tests/conformance/char_literals.lore",
   "tests/conformance/string_interpolation.lore",
+  "tests/conformance/string_format_specs.lore",
+  "tests/conformance/byte_strings.lore",
   "tests/conformance/err_interpolation_type.lore",
   "tests/conformance/err_interpolation_spec.lore",
 ]

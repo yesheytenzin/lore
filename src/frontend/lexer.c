@@ -1300,6 +1300,70 @@ static int scan_all_tokens(Lexer *lx) {
   return 1;
 }
 
+/* Find a top-level single ':' in src[from, to), skipping strings, chars and
+ * nested delimiters. Returns its index or 0 when absent. */
+static size_t find_interp_spec_colon(const char *src, size_t from, size_t to) {
+  int parens = 0, brackets = 0, braces = 0;
+  size_t i = from;
+  while (i < to) {
+    char c = src[i];
+    if (c == '"' || (c == '$' && i + 1u < to && src[i + 1u] == '"')) {
+      if (c == '$') {
+        i++;
+      }
+      i++;
+      while (i < to) {
+        if (src[i] == '\\' && i + 1u < to) {
+          i += 2u;
+          continue;
+        }
+        if (src[i] == '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (c == '\'') {
+      i++;
+      while (i < to) {
+        if (src[i] == '\\' && i + 1u < to) {
+          i += 2u;
+          continue;
+        }
+        if (src[i] == '\'') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (c == '(') {
+      parens++;
+    } else if (c == ')') {
+      parens--;
+    } else if (c == '[') {
+      brackets++;
+    } else if (c == ']') {
+      brackets--;
+    } else if (c == '{') {
+      braces++;
+    } else if (c == '}') {
+      braces--;
+    } else if (c == ':' && parens == 0 && brackets == 0 && braces == 0) {
+      int prev_colon = i > from && src[i - 1u] == ':';
+      int next_colon = i + 1u < to && src[i + 1u] == ':';
+      if (!prev_colon && !next_colon) {
+        return i;
+      }
+    }
+    i++;
+  }
+  return 0;
+}
+
 int lang_lex_interp_hole(const char *src, size_t start, size_t limit,
                          uint32_t line, uint32_t column, const char *path,
                          size_t *out_end, LangToken **out_tokens,
@@ -1320,13 +1384,43 @@ int lang_lex_interp_hole(const char *src, size_t start, size_t limit,
     return 1;
   }
   size_t end = lx.pos;
-  /* Rewind to just inside the braces and lex the hole's contents. */
+  /* Rewind to just inside the braces and lex the hole's contents. Format
+   * specs after a top-level ':' are not normal token syntax (e.g. "3d"), so
+   * stop tokenizing at that colon and emit a single COLON token. */
+  size_t colon = find_interp_spec_colon(src, start + 1u, end - 1u);
   lx.pos = start + 1u;
   lx.line = line;
   lx.column = column + 1u;
-  lx.len = end - 1u;
+  lx.len = colon != 0 ? colon : end - 1u;
   if (!scan_all_tokens(&lx)) {
     return 1;
+  }
+  if (colon != 0 && lx.count > 0) {
+    LangToken *eof = &lx.tokens[lx.count - 1u];
+    uint32_t cl = eof->line;
+    uint32_t cc = eof->column;
+    memset(eof, 0, sizeof(*eof));
+    eof->kind = LANG_TOK_COLON;
+    eof->line = cl;
+    eof->column = cc;
+    eof->end_line = cl;
+    eof->end_column = cc + 1u;
+    eof->offset = (uint32_t)colon;
+    eof->length = 1u;
+    LangToken tail_eof;
+    memset(&tail_eof, 0, sizeof(tail_eof));
+    tail_eof.kind = LANG_TOK_EOF;
+    tail_eof.line = cl;
+    tail_eof.column = cc + 1u;
+    tail_eof.end_line = cl;
+    tail_eof.end_column = cc + 1u;
+    tail_eof.offset = (uint32_t)(colon + 1u);
+    tail_eof.length = 0;
+    if (!push_token(&lx, tail_eof)) {
+      free(lx.tokens);
+      lx.tokens = NULL;
+      return 1;
+    }
   }
   *out_end = end;
   *out_tokens = lx.tokens;

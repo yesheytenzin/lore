@@ -1142,14 +1142,40 @@ static LangExpr *parse_interp_hole(Parser *p, const LangToken *tok,
   p->n_tokens = n_tokens;
   p->pos = 0;
   LangExpr *e = NULL;
+  const char *spec_data = NULL;
+  size_t spec_len = 0;
   if (check(p, LANG_TOK_EOF)) {
     parse_error_at(p, tok, "E0001", "empty '{}' in interpolated string");
   } else {
     e = parse_expr(p);
     if (!p->failed && check(p, LANG_TOK_COLON)) {
-      parse_error_at(p, peek(p), "E0001",
-                     "format specifiers are not supported in interpolated "
-                     "strings");
+      const LangToken *colon = peek(p);
+      advance(p);
+      /* The spec is the raw source between ':' and the hole's '}', with
+       * optional surrounding ASCII blanks removed. Sema validates it. */
+      size_t from = (size_t)colon->offset + 1u;
+      size_t to = *out_end > 0 ? *out_end - 1u : from;
+      while (from < to &&
+             (p->src[from] == ' ' || p->src[from] == '\t')) {
+        from++;
+      }
+      while (to > from &&
+             (p->src[to - 1u] == ' ' || p->src[to - 1u] == '\t')) {
+        to--;
+      }
+      if (to <= from) {
+        parse_error_at(p, colon, "E0001", "empty format specifier");
+      } else {
+        char *sp = (char *)p_alloc(p, to - from + 1u);
+        if (sp == NULL) {
+          p->failed = 1;
+        } else {
+          memcpy(sp, p->src + from, to - from);
+          sp[to - from] = '\0';
+          spec_data = sp;
+          spec_len = to - from;
+        }
+      }
     } else if (!p->failed && !check(p, LANG_TOK_EOF)) {
       parse_error_at(p, peek(p), "E0001",
                      "expected '}' after interpolated expression, found %s",
@@ -1164,6 +1190,17 @@ static LangExpr *parse_interp_hole(Parser *p, const LangToken *tok,
     return NULL;
   }
   p->module->uses_interpolation = 1;
+  if (spec_data != NULL) {
+    LangExpr *sp = new_expr(p, LANG_EXPR_STRING, e->span);
+    if (sp == NULL) {
+      return NULL;
+    }
+    sp->as.string_lit.data = spec_data;
+    sp->as.string_lit.length = spec_len;
+    sp->as.string_lit.is_byte = 0;
+    LangExpr *args[2] = {e, sp};
+    return new_builtin_call(p, LANG_INTERP_TO_STR, args, 2, e->span);
+  }
   LangExpr *args[1] = {e};
   return new_builtin_call(p, LANG_INTERP_TO_STR, args, 1, e->span);
 }
@@ -1286,13 +1323,40 @@ static LangExpr *parse_primary(Parser *p) {
     if (decoded == NULL) {
       return NULL;
     }
+    if (tok->is_byte_string) {
+      /* Byte strings desugar to a fixed `u8[N]` array literal so every
+       * backend lowers them through existing aggregate constants. */
+      LangExpr *e = new_expr(p, LANG_EXPR_ARRAY, tok_span(tok));
+      if (e == NULL) {
+        return NULL;
+      }
+      LangExpr **elems = NULL;
+      if (slen > 0) {
+        elems = (LangExpr **)p_alloc(p, slen * sizeof(LangExpr *));
+        if (elems == NULL) {
+          return NULL;
+        }
+        for (size_t i = 0; i < slen; i++) {
+          LangExpr *el = new_expr(p, LANG_EXPR_INT, tok_span(tok));
+          if (el == NULL) {
+            return NULL;
+          }
+          el->as.int_lit.value = (uint64_t)(unsigned char)decoded[i];
+          el->as.int_lit.suffix = LANG_INT_SUFFIX_U8;
+          elems[i] = el;
+        }
+      }
+      e->as.array.elems = elems;
+      e->as.array.count = slen;
+      return e;
+    }
     LangExpr *e = new_expr(p, LANG_EXPR_STRING, tok_span(tok));
     if (e == NULL) {
       return NULL;
     }
     e->as.string_lit.data = decoded;
     e->as.string_lit.length = slen;
-    e->as.string_lit.is_byte = tok->is_byte_string ? 1 : 0;
+    e->as.string_lit.is_byte = 0;
     return e;
   }
   if (tok->kind == LANG_TOK_IDENT) {
@@ -2574,12 +2638,17 @@ static LangPattern parse_pattern(Parser *p) {
     if (decoded == NULL) {
       return pat;
     }
+    if (tok->is_byte_string) {
+      parse_error_at(p, tok, "E0001",
+                     "byte strings are not supported in patterns");
+      return pat;
+    }
     advance(p);
     pat.kind = LANG_PAT_STRING;
     pat.span = tok_span(tok);
     pat.string_data = decoded;
     pat.string_length = slen;
-    pat.string_is_byte = tok->is_byte_string ? 1 : 0;
+    pat.string_is_byte = 0;
     return pat;
   }
   if (tok->kind == LANG_TOK_IDENT) {

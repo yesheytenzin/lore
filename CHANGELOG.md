@@ -1,5 +1,22 @@
 ## Unreleased
 
+- String interpolation format specifiers and f64 holes: `{expr:spec}` with
+  `[<|>|^][0][width][.precision][d|x|X|b|o|f]` (alignment, sign-aware zero
+  padding, width, digit/fraction precision, decimal/hex/binary/octal
+  integers, fixed/decimal f64, deterministic `nan`/`inf`/`-inf`). `f64` holes
+  without a spec use the deterministic plain formatter. Sema resolves specs
+  to linked Lang helpers; the un-sema'd VM handles the same grammar in C, so
+  VM/direct/fast/LLVM agree without IR/backend emitter changes. `f32` remains
+  `E0200`; malformed/unsupported specs are `E0001`. Spec §01.5, docs,
+  `tests/conformance/string_format_specs.lore`, updated interpolation
+  fixtures, and frontend/VM unit tests.
+
+- Byte string literals `b"..."`: parser desugars decoded bytes (string escapes,
+  raw `\xNN`, UTF-8 `\u{...}` encoding) into fixed `u8[N]` array literals,
+  giving them documented byte-array type semantics across VM/IR/native with
+  no backend changes. Spec §01.5, `tests/conformance/byte_strings.lore`, and
+  frontend/VM unit tests added.
+
 - `ir/layout`: enable `LANG_IR_ENUM_PACK_FIELDS` bit-field encoding for
   multi-payload `bool`/`i32`/`u32` enums when payload bits plus tag bits fit in
   64 bits; expose payload width/shift/tag-shift metadata and lower FIELDS in
@@ -72,7 +89,7 @@ scaffold version and date.
   literals. The parser desugars it to `str_concat`; sema selects a formatter
   for `str`, `bool` and integer holes (other types are `E0200`) and links the
   formatters as ordinary Lang functions, so no backend or IR change is needed.
-  Format specifiers remain deferred (`E0001`). Spec §01.5 updated;
+  Format specifiers and `f64` holes are documented separately below. Spec §01.5 updated;
   `tests/conformance/string_interpolation.lore`,
   `tests/conformance/err_interpolation_{type,spec}.lore`, and unit tests.
 

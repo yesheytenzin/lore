@@ -1,0 +1,21 @@
+// test: $"...{expr:spec}..." supports alignment, zero pad, width, precision, bases and f64
+// expect: |   42|42   | 42  |00042|-0042|
+// expect: ff FF 101 100 042
+// expect: 18446744073709551615 -9223372036854775808 -8000000000000000
+// expect: 3.141590 3.14 3.141590 3.141589999 -2.50 -02.50
+// expect:   true    hi nan inf -inf
+fn main() -> i32 {
+  i32 a = 42;
+  i32 neg = -42;
+  i64 low = -9223372036854775807i64 - 1i64;
+  u64 high = 18446744073709551615u64;
+  f64 x = 3.14159;
+  f64 y = -2.5;
+  f64 zero = 0.0;
+  print_str($"|{a:5}|{a:<5}|{a:^5}|{a:05}|{neg:05}|"); print_nl();
+  print_str($"{255:x} {255:X} {5:b} {64:o} {42:.3d}"); print_nl();
+  print_str($"{high} {low} {low:x}"); print_nl();
+  print_str($"{x:.6f} {x:.2} {x:f} {x} {y:.2f} {y:06.2f}"); print_nl();
+  print_str($"{true:>6} {"hi":>5} {zero / zero} {1.0 / zero} {-1.0 / zero}"); print_nl();
+  return 0;
+}

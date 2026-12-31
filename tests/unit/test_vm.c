@@ -371,6 +371,34 @@ int main(void) {
          "}\n",
          "lore:-7{x} -6 true 18446744073709551615\n");
 
+  /* Format specifiers and f64 interpolation in the un-sema'd VM path. */
+  run_ok("string_format_specs",
+         "fn main() -> i32 {\n"
+         "  i32 a = 42;\n"
+         "  i32 neg = -42;\n"
+         "  f64 x = 3.14159;\n"
+         "  print_str($\"|{a:5}|{a:<5}|{a:^5}|{a:05}|{neg:05}|\"); print_nl();\n"
+         "  print_str($\"{255:x} {255:X} {5:b} {64:o} {42:.3d}\"); print_nl();\n"
+         "  print_str($\"{x:.2f} {x:.2} {x:f} {-2.5:06.2f}\"); print_nl();\n"
+         "  print_str($\"{true:>6} {\"hi\":>5}\"); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "|   42|42   | 42  |00042|-0042|\n"
+         "ff FF 101 100 042\n"
+         "3.14 3.14 3.141590 -02.50\n"
+         "  true    hi\n");
+
+  /* Byte strings are u8[N] array literals at runtime. */
+  run_ok("byte_strings",
+         "fn main() -> i32 {\n"
+         "  u8[4] b = b\"A\\n\\x00\\xff\";\n"
+         "  print_i32(b[0] as i32); print_nl();\n"
+         "  print_i32(b[1] as i32); print_nl();\n"
+         "  print_i32(b[3] as i32); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "65\n10\n255\n");
+
   /* Shadowing and nested scopes. */
   run_ok("shadowing",
          "fn main() -> i32 {\n"

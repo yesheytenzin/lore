@@ -198,10 +198,11 @@ need to distinguish absent from stored zero use `map_i32_contains` first.
 
 ## `stdlib/format.lore`
 
-Interpolated strings `$"...{expr}..."` (spec §01.5) cover plain `str`, `bool`
-and decimal integer output without an import. There is no `Display` trait or
-format specifier, so this module provides the explicit conversions, built from
-`str_concat` and byte inspection only (no extra runtime support):
+Interpolated strings `$"...{expr}..."` (spec §01.5) cover `str`, `bool`,
+integer and `f64` output plus `[<|>|^][0][width][.precision][d|x|X|b|o|f]`
+format specifiers without an import. There is no `Display` trait, so this
+module provides the explicit conversions built from `str_concat` and byte
+inspection only (no extra runtime support):
 
 - `u64_to_str`, `u32_to_str`, `i64_to_str`, `i32_to_str` (decimal, sign
   preserved; `i32::MIN` and `i64::MIN` are handled without overflow traps)
@@ -227,8 +228,8 @@ Float helpers:
 String building is linear concatenation (quadratic in output length); widths
 are intended for bounded numeric/status output. These float routines are
 deterministic and locale-free but are not shortest-roundtrip (Ryu/Grisu)
-formatters; width/alignment specifiers beyond zero/space left padding and
-`Display` trait integration are still not implemented.
+formatters. Interpolation handles width/alignment/radix/fixed formatting;
+arbitrary-precision and `Display` trait integration are still not implemented.
 
 ## `stdlib/hash.lore`
 
