@@ -10,10 +10,11 @@
 /* ---------------------------------------------------------------------- */
 /*
  * This pipeline sits on top of `lang_emit_llvm`, `clang`, and the shared
- * Lang runtime ABI v2 (`src/runtime/librt_x64.S`). It builds a deterministic
- * native executable from either a verified `LangIrModule`, a Lang source
- * file, or a textual LLVM IR (`.ll`) file by assembling the shared runtime
- * and linking it with the generated IR, and optionally applies:
+ * Lang runtime ABI v5 (`src/runtime/librt_x64.S` for x86-64,
+ * `src/runtime/librt_arm64.S` for AArch64). It builds a deterministic native
+ * executable from either a verified `LangIrModule`, a Lang source file, or a
+ * textual LLVM IR (`.ll`) file by assembling the shared runtime and linking
+ * it with the generated IR, and optionally applies:
  *
  *   - LTO                  (`-flto`);
  *   - PGO generation       (`-fprofile-instr-generate`, one or more training
@@ -44,6 +45,11 @@ extern "C" {
 #define LANG_LLVM_PIPELINE_TOOL_PATH_MAX 4096
 #define LANG_LLVM_PIPELINE_BOLT_DETAIL_MAX 64
 
+typedef enum LangLlvmTarget {
+  LANG_LLVM_TARGET_X86_64 = 0,
+  LANG_LLVM_TARGET_AARCH64 = 1
+} LangLlvmTarget;
+
 typedef enum LangLlvmInputKind {
   LANG_LLVM_INPUT_AUTO = 0,
   LANG_LLVM_INPUT_SOURCE = 1,
@@ -66,6 +72,10 @@ typedef enum LangLlvmStageStatus {
 typedef struct LangLlvmPipelineOptions {
   /* LLVM optimization level 0..3. `lang_llvm_pipeline_options_init` sets 2. */
   int opt_level;
+  /* Native target: x86-64 (default, links against the host libc/CRT) or
+   * AArch64 Linux (freestanding `--target=aarch64-linux-gnu -nostdlib`).
+   * `lang_llvm_pipeline_options_init` sets X86_64. */
+  LangLlvmTarget target;
   /* Run the deterministic IR min-size pass before LLVM emission. */
   int min_size;
   /* Input classification for the `..._build_path` entry point. AUTO treats
@@ -114,9 +124,14 @@ typedef struct LangLlvmPipelineOptions {
   const char *clang_path;
   const char *llvm_profdata_path;
   const char *llvm_bolt_path;
+  /* Optional linker override for AArch64 cross-links (passed to clang as
+   * `--ld-path=<path>`). NULL/empty falls back to the LANG_LLVM_LLD
+   * environment variable, then `ld.lld`/`lld` discovery. */
+  const char *lld_path;
 
-  /* Shared Lang runtime assembly source (ABI v2, `src/runtime/librt_x64.S`).
-   * NULL/empty falls back to the LANG_LLVM_RUNTIME environment variable, then
+  /* Shared Lang runtime assembly source. NULL/empty uses the target default
+   * (`src/runtime/librt_x64.S` for x86-64, `src/runtime/librt_arm64.S` for
+   * AArch64), then the LANG_LLVM_RUNTIME environment variable, then
    * repository-root discovery relative to the compiler source, current
    * working directory, and executable path. */
   const char *runtime_path;
@@ -136,6 +151,8 @@ typedef struct LangLlvmPipelineReport {
   LangLlvmStageStatus pgo;
   LangLlvmStageStatus autofdo;
   LangLlvmStageStatus bolt;
+  /* Target selected for this build. */
+  LangLlvmTarget target;
   /* 1 when the input was textual LLVM IR, 0 for source/module input. */
   int input_was_ir;
   /* PGO generation details. */
@@ -155,8 +172,8 @@ typedef struct LangLlvmPipelineReport {
   /* Stable detail token: "disabled", "not_run", "not_found", "used",
    * "used_without_profile", or "failed". */
   char bolt_detail[LANG_LLVM_PIPELINE_BOLT_DETAIL_MAX];
-  /* Number of clang invocations (runtime assembly plus IR compile/link,
-   * including fallback retries). */
+  /* Number of clang invocations (runtime assembly, AArch64 startup
+   * assembly, and IR compile/link, including fallback retries). */
   int clang_invocations;
   /* Path of the retained temporary work directory when keep_temps is set. */
   char retained_work_dir[LANG_LLVM_PIPELINE_WORK_DIR_MAX];
@@ -171,6 +188,9 @@ void lang_llvm_pipeline_report_init(LangLlvmPipelineReport *report);
 
 /* Human/stable names: "skipped", "used", "fallback", "failed". */
 const char *lang_llvm_pipeline_stage_status_name(LangLlvmStageStatus status);
+
+/* Human/stable target names: "x86_64", "aarch64", or "unknown". */
+const char *lang_llvm_pipeline_target_name(LangLlvmTarget target);
 
 /* Build a native executable from a verified `LangIrModule`. The module is not
  * modified. `out_path` is installed atomically on success. */

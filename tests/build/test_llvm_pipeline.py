@@ -7,6 +7,10 @@ warnings-as-errors flags, then exercises:
   * source, module and IR path inputs;
   * deterministic native builds (byte-identical across time/temp paths),
     linking emitted IR with the shared runtime `src/runtime/librt_x64.S`;
+  * target selection (`--target=x86_64|aarch64`): target validation, runtime
+    selection (`librt_x64.S` vs `librt_arm64.S`), AArch64 freestanding clang
+    flags/lld startup, readelf machine/type, deterministic bytes, and
+    qemu-aarch64 execution when an AArch64 linker/emulator is available;
   * runtime source lookup (explicit option, `LANG_LLVM_RUNTIME`, repo/executable
     discovery) and clear errors when the runtime source is missing;
   * LTO;
@@ -31,6 +35,8 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -40,6 +46,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 RUNTIME_S = REPO / "src/runtime/librt_x64.S"
+RUNTIME_ARM64_S = REPO / "src/runtime/librt_arm64.S"
 
 STRICT_CFLAGS = [
     "-std=c11",
@@ -295,6 +302,35 @@ def write_script(path: Path, text: str) -> Path:
     path.write_text(text)
     path.chmod(0o755)
     return path
+
+
+def find_aarch64_lld() -> str | None:
+    env = os.environ.get("LANG_LLVM_LLD")
+    if env:
+        return env if os.access(env, os.X_OK) else None
+    for name in ("ld.lld", "lld"):
+        found = shutil.which(name)
+        if found is not None:
+            return found
+    for pattern in ("/usr/lib/llvm-*/bin/ld.lld",
+                    "/usr/local/opt/llvm/bin/ld.lld",
+                    "/opt/homebrew/opt/llvm/bin/ld.lld",
+                    "/usr/lib/llvm/bin/ld.lld"):
+        for candidate in sorted(glob.glob(pattern)):
+            if os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
+def find_aarch64_qemu() -> list[str] | None:
+    env = os.environ.get("QEMU_AARCH64")
+    if env:
+        return shlex.split(env)
+    for name in ("qemu-aarch64-static", "qemu-aarch64"):
+        found = shutil.which(name)
+        if found is not None:
+            return [found]
+    return None
 
 
 def find_llvm_bolt() -> str | None:
@@ -1068,6 +1104,7 @@ def test_fake_clang(harness_exe: Path, tmp: Path) -> None:
         env=env,
     )
     check_report(rep, {
+        "target": "x86_64",
         "lto": "used",
         "pgo": "used",
         "autofdo": "used",
@@ -1097,6 +1134,12 @@ def test_fake_clang(harness_exe: Path, tmp: Path) -> None:
         expect(needle in args, f"clang args missing {needle!r}: {args}")
     expect(any(a.endswith("librt.o") for a in args),
            f"link invocation did not include the runtime object: {args}")
+    expect(not any(a.startswith("--target=") for a in args),
+           f"x86-64 link invocation must not pass --target: {args}")
+    expect(not any(a.startswith("--target=") for a in asm_calls[0]),
+           f"x86-64 runtime assembly must not pass --target: {asm_calls[0]}")
+    expect("-nostdlib" not in args and "-nostdlib" not in asm_calls[0],
+           f"x86-64 invocation must not pass freestanding flags: {args}")
     log_lines = log_path.read_text().splitlines()
     for line in ("LC_ALL=C", "LANG=C", "TZ=UTC", "SOURCE_DATE_EPOCH=0"):
         expect(line in log_lines,
@@ -1205,6 +1248,220 @@ def test_fake_clang(harness_exe: Path, tmp: Path) -> None:
     check_report(rep, {"clang_available": False}, "missing clang")
     expect(not missing_clang_out.exists(),
            "output created despite missing clang")
+
+
+def test_target_fake(harness_exe: Path, tmp: Path) -> None:
+    src = tmp / "target_fake.lore"
+    src.write_text(PROGRAM)
+    fake_clang = write_script(tmp / "fake-clang-target", FAKE_CLANG)
+    fake_lld = write_script(tmp / "fake-ld.lld", "#!/bin/sh\nexit 0\n")
+
+    # Invalid target values are rejected before any tool runs.
+    bad_log = tmp / "target_bad.log"
+    bad_env = os.environ.copy()
+    bad_env["FAKE_CLANG_LOG"] = str(bad_log)
+    bad_out = tmp / "target_bad_out"
+    res, _ = harness(
+        harness_exe,
+        ["build", str(src), str(bad_out), "--opt=2", "--target=riscv",
+         f"--clang={fake_clang}"],
+        expect_rc=2,
+        env=bad_env,
+    )
+    expect("invalid --target=riscv" in res.stderr,
+           f"invalid target diagnostic unclear: {res.stderr!r}")
+    expect(not bad_out.exists(), "output created for invalid target")
+    expect(not bad_log.exists(), "fake clang ran for invalid target")
+
+    # AArch64 selection: librt_arm64.S, deterministic target/freestanding
+    # flags, generated startup stub, and discovered/explicit lld.
+    log_path = tmp / "target_arm64.log"
+    env = os.environ.copy()
+    env.pop("LANG_LLVM_RUNTIME", None)
+    env["FAKE_CLANG_LOG"] = str(log_path)
+    env["LANG_LLVM_LLD"] = str(fake_lld)
+    out = tmp / "target_arm64_out"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(out), "--opt=2", "--target=aarch64",
+         f"--clang={fake_clang}", "--json"],
+        env=env,
+    )
+    check_report(rep, {
+        "target": "aarch64",
+        "clang_available": True,
+        "clang_invocations": 3,  # runtime asm + startup asm + IR link
+    }, "fake arm64 target build")
+    invocations = read_invocations(log_path)
+    expect(len(invocations) == 3,
+           f"expected 3 arm64 clang invocations, got {invocations}")
+    asm_calls = runtime_asm_invocations(invocations)
+    expect(len(asm_calls) == 2,
+           f"expected runtime + startup assembly, got {asm_calls}")
+    runtime_call = next((a for a in asm_calls
+                         if any(x.endswith("librt_arm64.S") for x in a)), None)
+    startup_call = next((a for a in asm_calls
+                         if any(x.endswith("start.S") for x in a)), None)
+    expect(runtime_call is not None,
+           f"arm64 runtime did not select librt_arm64.S: {asm_calls}")
+    expect(startup_call is not None,
+           f"arm64 build did not assemble startup stub: {asm_calls}")
+    expect(not any("librt_x64.S" in x for x in runtime_call),
+           f"arm64 runtime selected x86-64 runtime: {runtime_call}")
+    for flag in ("--target=aarch64-linux-gnu", "-nostdlib", "-ffreestanding",
+                 "-c", "-x", "assembler-with-cpp", "-fno-ident"):
+        expect(flag in runtime_call,
+               f"arm64 runtime assembly missing {flag!r}: {runtime_call}")
+        expect(flag in startup_call,
+               f"arm64 startup assembly missing {flag!r}: {startup_call}")
+
+    link_calls = ir_invocations(invocations)
+    expect(len(link_calls) == 1,
+           f"expected one arm64 IR link invocation, got {link_calls}")
+    args = link_calls[0]
+    for flag in ("--target=aarch64-linux-gnu", "-nostdlib", "-ffreestanding",
+                 "-static", f"--ld-path={fake_lld}", "-Wl,--build-id=none",
+                 "-Wl,-e,_start", "-x", "ir", "-fno-ident"):
+        expect(flag in args, f"arm64 link missing {flag!r}: {args}")
+    expect(any(a.endswith("librt.o") for a in args),
+           f"arm64 link missing runtime object: {args}")
+    expect(any(a.endswith("start.o") for a in args),
+           f"arm64 link missing startup object: {args}")
+    expect(not any("librt_x64.S" in a for a in args),
+           f"arm64 link referenced x86-64 runtime: {args}")
+
+    # Explicit --runtime overrides the target default for AArch64 too.
+    log_path.unlink()
+    alt_runtime = tmp / "alt_arm64.S"
+    shutil.copyfile(RUNTIME_ARM64_S, alt_runtime)
+    alt_out = tmp / "target_arm64_alt_out"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(alt_out), "--opt=2", "--target=aarch64",
+         f"--clang={fake_clang}", f"--runtime={alt_runtime}",
+         f"--lld={fake_lld}", "--json"],
+        env=env,
+    )
+    check_report(rep, {"target": "aarch64", "clang_invocations": 3},
+                 "arm64 explicit runtime")
+    asm_calls = runtime_asm_invocations(read_invocations(log_path))
+    expect(any(str(alt_runtime) in a for a in asm_calls),
+           f"arm64 explicit runtime override ignored: {asm_calls}")
+
+    # Missing runtime environment override fails before clang for AArch64.
+    log_path.unlink()
+    missing_env = env.copy()
+    missing_env["LANG_LLVM_RUNTIME"] = str(tmp / "missing_arm64.S")
+    missing_out = tmp / "target_arm64_missing"
+    res, rep = harness(
+        harness_exe,
+        ["build", str(src), str(missing_out), "--opt=2", "--target=aarch64",
+         f"--clang={fake_clang}", "--json"],
+        expect_rc=1,
+        env=missing_env,
+    )
+    expect("LANG_LLVM_RUNTIME" in res.stderr and "missing_arm64.S" in res.stderr,
+           f"arm64 missing runtime error unclear: {res.stderr!r}")
+    check_report(rep, {"target": "aarch64", "clang_invocations": 0},
+                 "arm64 missing runtime report")
+    expect(not missing_out.exists(), "arm64 output created with missing runtime")
+    expect(not log_path.exists(), "clang ran despite missing arm64 runtime")
+
+    # Explicit --lld naming a non-executable path fails clearly.
+    bad_lld_out = tmp / "target_bad_lld"
+    res, _ = harness(
+        harness_exe,
+        ["build", str(src), str(bad_lld_out), "--opt=2", "--target=aarch64",
+         f"--clang={fake_clang}", "--lld=/nonexistent/ld.lld", "--json"],
+        expect_rc=1,
+        env={k: v for k, v in env.items() if k != "LANG_LLVM_LLD"},
+    )
+    expect("/nonexistent/ld.lld" in res.stderr,
+           f"invalid --lld error unclear: {res.stderr!r}")
+    expect(not bad_lld_out.exists(), "output created with invalid --lld")
+
+
+def test_target_real(harness_exe: Path, tmp: Path, clang: str | None) -> None:
+    if clang is None:
+        print("skip: real AArch64 LLVM target tests (clang not found)")
+        return
+    lld = find_aarch64_lld()
+    if lld is None:
+        print("skip: real AArch64 LLVM target tests (no AArch64 linker/lld; "
+              "install lld or set LANG_LLVM_LLD)")
+        return
+    src = tmp / "target_arm64.lore"
+    src.write_text(PROGRAM)
+    env = os.environ.copy()
+    env.pop("LANG_LLVM_RUNTIME", None)
+    env["LANG_LLVM_LLD"] = lld
+
+    out1 = tmp / "target_arm64_real1"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(out1), "--opt=2", "--target=aarch64", "--json"],
+        env=env,
+    )
+    check_report(rep, {
+        "target": "aarch64",
+        "input": "source",
+        "clang_available": True,
+        "clang_invocations": 3,
+        "retained_work_dir": "",
+    }, "real arm64 build")
+
+    readelf = shutil.which("readelf") or shutil.which("llvm-readelf")
+    expect(readelf is not None, "readelf not found; cannot verify AArch64 ELF")
+    h = run([readelf, "-h", str(out1)])
+    expect(h.returncode == 0, f"readelf -h failed: {h.stderr}")
+    expect(re.search(r"Machine:\s+AArch64", h.stdout) is not None,
+           f"readelf -h missing AArch64 machine: {h.stdout}")
+    expect(re.search(r"Type:\s+EXEC", h.stdout) is not None,
+           f"readelf -h expected EXEC type: {h.stdout}")
+    l = run([readelf, "-l", str(out1)])
+    expect(l.returncode == 0, f"readelf -l failed: {l.stderr}")
+    expect("INTERP" not in l.stdout,
+           f"AArch64 executable unexpectedly has PT_INTERP: {l.stdout}")
+    expect("DYNAMIC" not in l.stdout,
+           f"AArch64 executable unexpectedly has PT_DYNAMIC: {l.stdout}")
+
+    nm = shutil.which("nm") or shutil.which("llvm-nm")
+    if nm is not None:
+        nm_res = run([nm, "-g", "--defined-only", str(out1)])
+        expect(nm_res.returncode == 0, f"nm failed: {nm_res.stderr}")
+        for sym in ("lang_rt_print_i32", "lang_rt_add_i32"):
+            expect(sym in nm_res.stdout,
+                   f"AArch64 executable missing runtime symbol {sym}")
+
+    time.sleep(1.05)
+    out2 = tmp / "target_arm64_real2"
+    harness(
+        harness_exe,
+        ["build", str(src), str(out2), "--opt=2", "--target=aarch64", "--json"],
+        env=env,
+    )
+    expect(out1.read_bytes() == out2.read_bytes(),
+           "AArch64 LLVM builds are not byte-identical across runs")
+    expect(list(tmp.glob(".lang-llvm-*")) == [],
+           "AArch64 temp work directories were not cleaned up")
+
+    qemu = find_aarch64_qemu()
+    if qemu is None:
+        print("skip: AArch64 qemu execution (qemu-aarch64(-static) not found; "
+              "ELF/readelf/determinism checks passed)")
+        return
+    res = subprocess.run(
+        qemu + [str(out1)],
+        cwd=str(tmp),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=60,
+    )
+    expect(res.returncode == 0,
+           f"AArch64 program under qemu exited {res.returncode}: {res.stderr!r}")
+    expect(res.stdout == EXPECTED_OUT,
+           f"AArch64 program stdout {res.stdout!r} != {EXPECTED_OUT!r}")
 
 
 def test_runtime_lookup(harness_exe: Path, tmp: Path,
@@ -1408,9 +1665,13 @@ def main() -> int:
     clang = shutil.which("clang")
     llvm_profdata = shutil.which("llvm-profdata")
     llvm_bolt = find_llvm_bolt()
+    arm64_lld = find_aarch64_lld()
+    arm64_qemu = find_aarch64_qemu()
     print(f"clang: {clang or 'not found'}")
     print(f"llvm-profdata: {llvm_profdata or 'not found'}")
     print(f"llvm-bolt: {llvm_bolt or 'not found'}")
+    print(f"aarch64 lld: {arm64_lld or 'not found'}")
+    print(f"aarch64 qemu: {' '.join(arm64_qemu) if arm64_qemu else 'not found'}")
 
     with tempfile.TemporaryDirectory(prefix="lang-llvm-pipeline-test-") as td:
         tmp = Path(td)
@@ -1430,6 +1691,10 @@ def main() -> int:
         test_bolt(harness_exe, tmp, clang, llvm_bolt)
         checks += 1
         test_fake_clang(harness_exe, tmp)
+        checks += 1
+        test_target_fake(harness_exe, tmp)
+        checks += 1
+        test_target_real(harness_exe, tmp, clang)
         checks += 1
         test_runtime_lookup(harness_exe, tmp, clang)
         checks += 1

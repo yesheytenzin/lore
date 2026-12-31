@@ -105,9 +105,10 @@ static void print_help(FILE *out) {
           "  own [--json] <file>              ownership/origin/linearity check\n"
           "  run [--json] <file>              execute on the VM (traps exit 101)\n"
           "  build [-O0..-O3] [--backend=direct|arm64|fast|llvm] [--emit=ir|asm|obj|elf|pie]\n"
-          "        [--min-size] [--lto] [--pgo=generate|use] [--pgo-profile=PATH]\n"
-          "        [--pgo-train] [--pgo-runs=N] [--autofdo=PATH] [--bolt]\n"
-          "        [--bolt-profile=PATH] [--llvm-report] [-o PATH] <file>\n"
+          "        [--min-size] [--target=x86_64|aarch64] [--lto]\n"
+          "        [--pgo=generate|use] [--pgo-profile=PATH] [--pgo-train]\n"
+          "        [--pgo-runs=N] [--autofdo=PATH] [--bolt] [--bolt-profile=PATH]\n"
+          "        [--llvm-report] [-o PATH] <file>\n"
           "                                   lower, verify, emit/compile\n"
           "  link [-o PATH] [--relocatable|--pie|--shared] [--entry SYM]\n"
           "       [--force-plt] [--gc-sections] [--icf] [--min-size] [--json]\n"
@@ -550,6 +551,20 @@ static int emit_direct_pie_to(const char *path, int opt_level, int json,
   return 1;
 }
 
+static int parse_build_llvm_target(const char *flag, const char *value,
+                                   const char **out_target, int *seen) {
+  if (strcmp(value, "x86_64") != 0 && strcmp(value, "aarch64") != 0) {
+    fprintf(stderr,
+            "lang: error: unknown target '%s' for %s "
+            "(expected x86_64|aarch64)\n",
+            value, flag);
+    return 2;
+  }
+  *out_target = value;
+  *seen = 1;
+  return 0;
+}
+
 static int cmd_build(int argc, char **argv) {
   const char *path = NULL;
   const char *out = NULL;
@@ -573,6 +588,9 @@ static int cmd_build(int argc, char **argv) {
   const char *bolt_profile = NULL;
   int bolt_profile_seen = 0;
   int llvm_report_seen = 0;
+  const char *llvm_target = NULL;
+  const char *llvm_target_flag = "--target";
+  int llvm_target_seen = 0;
   int keep_temps_seen = 0;
   for (int i = 0; i < argc; i++) {
     const char *a = argv[i];
@@ -664,6 +682,42 @@ static int cmd_build(int argc, char **argv) {
       bolt_profile_seen = 1;
     } else if (strcmp(a, "--llvm-report") == 0) {
       llvm_report_seen = 1;
+    } else if (strncmp(a, "--target=", 9) == 0) {
+      if (parse_build_llvm_target("--target", a + 9, &llvm_target,
+                                  &llvm_target_seen) != 0) {
+        return 2;
+      }
+      llvm_target_flag = "--target";
+    } else if (strcmp(a, "--target") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --target requires a target "
+                "(x86_64|aarch64) for build\n");
+        return 2;
+      }
+      if (parse_build_llvm_target("--target", argv[++i], &llvm_target,
+                                  &llvm_target_seen) != 0) {
+        return 2;
+      }
+      llvm_target_flag = "--target";
+    } else if (strncmp(a, "--llvm-target=", 14) == 0) {
+      if (parse_build_llvm_target("--llvm-target", a + 14, &llvm_target,
+                                  &llvm_target_seen) != 0) {
+        return 2;
+      }
+      llvm_target_flag = "--llvm-target";
+    } else if (strcmp(a, "--llvm-target") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --llvm-target requires a target "
+                "(x86_64|aarch64) for build\n");
+        return 2;
+      }
+      if (parse_build_llvm_target("--llvm-target", argv[++i], &llvm_target,
+                                  &llvm_target_seen) != 0) {
+        return 2;
+      }
+      llvm_target_flag = "--llvm-target";
     } else if (strcmp(a, "--keep-temps") == 0) {
       keep_temps_seen = 1;
     } else if (strncmp(a, "--backend=", 10) == 0) {
@@ -770,6 +824,8 @@ static int cmd_build(int argc, char **argv) {
       bad = "--bolt-profile";
     } else if (llvm_report_seen) {
       bad = "--llvm-report";
+    } else if (llvm_target_seen) {
+      bad = llvm_target_flag;
     } else if (keep_temps_seen) {
       bad = "--keep-temps";
     }
@@ -872,6 +928,11 @@ static int cmd_build(int argc, char **argv) {
     lang_llvm_pipeline_report_init(&lreport);
     lopts.opt_level = opt;
     lopts.min_size = min_size;
+    if (llvm_target != NULL) {
+      lopts.target = strcmp(llvm_target, "aarch64") == 0
+                         ? LANG_LLVM_TARGET_AARCH64
+                         : LANG_LLVM_TARGET_X86_64;
+    }
     lopts.lto = lto_seen;
     lopts.bolt = bolt_seen;
     lopts.autofdo_profile_path = autofdo;

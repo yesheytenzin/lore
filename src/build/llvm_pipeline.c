@@ -30,7 +30,10 @@
 #define LANG_LLVM_ARG_MAX 1024
 #define LANG_LLVM_MAX_PGO_RUNS 1000
 #define LANG_LLVM_RUNTIME_ENV "LANG_LLVM_RUNTIME"
-#define LANG_LLVM_RUNTIME_REL "src/runtime/librt_x64.S"
+#define LANG_LLVM_LLD_ENV "LANG_LLVM_LLD"
+#define LANG_LLVM_RUNTIME_REL_X86_64 "src/runtime/librt_x64.S"
+#define LANG_LLVM_RUNTIME_REL_AARCH64 "src/runtime/librt_arm64.S"
+#define LANG_LLVM_TARGET_TRIPLE_AARCH64 "aarch64-linux-gnu"
 
 /* ---------------------------------------------------------------------- */
 /* Options / report helpers                                               */
@@ -42,6 +45,7 @@ void lang_llvm_pipeline_options_init(LangLlvmPipelineOptions *options) {
   }
   memset(options, 0, sizeof(*options));
   options->opt_level = 2;
+  options->target = LANG_LLVM_TARGET_X86_64;
   options->input_kind = LANG_LLVM_INPUT_AUTO;
   options->pgo_mode = LANG_LLVM_PGO_NONE;
   options->pgo_runs = 1;
@@ -53,6 +57,7 @@ void lang_llvm_pipeline_report_init(LangLlvmPipelineReport *report) {
     return;
   }
   memset(report, 0, sizeof(*report));
+  report->target = LANG_LLVM_TARGET_X86_64;
   report->lto = LANG_LLVM_STAGE_SKIPPED;
   report->pgo = LANG_LLVM_STAGE_SKIPPED;
   report->autofdo = LANG_LLVM_STAGE_SKIPPED;
@@ -70,6 +75,16 @@ const char *lang_llvm_pipeline_stage_status_name(LangLlvmStageStatus status) {
     return "fallback";
   case LANG_LLVM_STAGE_FAILED:
     return "failed";
+  }
+  return "unknown";
+}
+
+const char *lang_llvm_pipeline_target_name(LangLlvmTarget target) {
+  switch (target) {
+  case LANG_LLVM_TARGET_X86_64:
+    return "x86_64";
+  case LANG_LLVM_TARGET_AARCH64:
+    return "aarch64";
   }
   return "unknown";
 }
@@ -198,11 +213,17 @@ static int try_runtime_candidate(const char *candidate, char *out,
   return 1;
 }
 
-static int try_runtime_under(const char *dir, char *out, size_t out_size) {
+static const char *runtime_rel_for_target(LangLlvmTarget target) {
+  return target == LANG_LLVM_TARGET_AARCH64 ? LANG_LLVM_RUNTIME_REL_AARCH64
+                                             : LANG_LLVM_RUNTIME_REL_X86_64;
+}
+
+static int try_runtime_under(const char *dir, const char *rel, char *out,
+                             size_t out_size) {
   if (dir == NULL || dir[0] == '\0') {
     return 0;
   }
-  char *candidate = join_path(dir, LANG_LLVM_RUNTIME_REL);
+  char *candidate = join_path(dir, rel);
   if (candidate == NULL) {
     return 0;
   }
@@ -224,8 +245,8 @@ static int strip_last_component(char *path) {
   return 1;
 }
 
-static int try_runtime_ancestors(const char *start, char *out,
-                                 size_t out_size) {
+static int try_runtime_ancestors(const char *start, const char *rel,
+                                 char *out, size_t out_size) {
   if (start == NULL || start[0] == '\0') {
     return 0;
   }
@@ -237,7 +258,7 @@ static int try_runtime_ancestors(const char *start, char *out,
   memcpy(dir, start, len + 1u);
   int found = 0;
   for (;;) {
-    if (try_runtime_under(dir, out, out_size)) {
+    if (try_runtime_under(dir, rel, out, out_size)) {
       found = 1;
       break;
     }
@@ -247,7 +268,7 @@ static int try_runtime_ancestors(const char *start, char *out,
     }
     if (slash == dir) {
       slash[1] = '\0';
-      if (try_runtime_under(dir, out, out_size)) {
+      if (try_runtime_under(dir, rel, out, out_size)) {
         found = 1;
       }
       break;
@@ -258,7 +279,8 @@ static int try_runtime_ancestors(const char *start, char *out,
   return found;
 }
 
-static int try_runtime_compile_source(char *out, size_t out_size) {
+static int try_runtime_compile_source(const char *rel, char *out,
+                                      size_t out_size) {
   char resolved[LANG_LLVM_TOOL_PATH_MAX];
   const char *src = __FILE__;
   if (realpath(__FILE__, resolved) != NULL) {
@@ -272,18 +294,19 @@ static int try_runtime_compile_source(char *out, size_t out_size) {
   if (!strip_last_component(dir)) {
     return 0;
   }
-  return try_runtime_ancestors(dir, out, out_size);
+  return try_runtime_ancestors(dir, rel, out, out_size);
 }
 
-static int try_runtime_cwd(char *out, size_t out_size) {
+static int try_runtime_cwd(const char *rel, char *out, size_t out_size) {
   char cwd[LANG_LLVM_TOOL_PATH_MAX];
   if (getcwd(cwd, sizeof(cwd)) == NULL) {
     return 0;
   }
-  return try_runtime_ancestors(cwd, out, out_size);
+  return try_runtime_ancestors(cwd, rel, out, out_size);
 }
 
-static int try_runtime_executable(char *out, size_t out_size) {
+static int try_runtime_executable(const char *rel, char *out,
+                                  size_t out_size) {
   char exe[LANG_LLVM_TOOL_PATH_MAX];
   ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1u);
   if (n <= 0) {
@@ -299,14 +322,16 @@ static int try_runtime_executable(char *out, size_t out_size) {
   if (!strip_last_component(dir)) {
     return 0;
   }
-  return try_runtime_ancestors(dir, out, out_size);
+  return try_runtime_ancestors(dir, rel, out, out_size);
 }
 
-/* Locate src/runtime/librt_x64.S from an explicit option, the
+/* Locate the target-shared runtime (`src/runtime/librt_x64.S` or
+ * `src/runtime/librt_arm64.S`) from an explicit option, the
  * LANG_LLVM_RUNTIME environment variable, or repository-root discovery
  * relative to the compiled source path, cwd, and executable path. */
 static int resolve_runtime_source(const LangLlvmPipelineOptions *options,
                                   char *out, size_t out_size) {
+  const char *rel = runtime_rel_for_target(options->target);
   if (options->runtime_path != NULL && options->runtime_path[0] != '\0') {
     if (try_runtime_candidate(options->runtime_path, out, out_size)) {
       return 1;
@@ -327,15 +352,15 @@ static int resolve_runtime_source(const LangLlvmPipelineOptions *options,
             LANG_LLVM_RUNTIME_ENV, env);
     return 0;
   }
-  if (try_runtime_compile_source(out, out_size) ||
-      try_runtime_cwd(out, out_size) ||
-      try_runtime_executable(out, out_size)) {
+  if (try_runtime_compile_source(rel, out, out_size) ||
+      try_runtime_cwd(rel, out, out_size) ||
+      try_runtime_executable(rel, out, out_size)) {
     return 1;
   }
   fprintf(stderr,
           "lang: error: cannot locate Lang runtime source '%s' "
           "(set %s or options->runtime_path)\n",
-          LANG_LLVM_RUNTIME_REL, LANG_LLVM_RUNTIME_ENV);
+          rel, LANG_LLVM_RUNTIME_ENV);
   return 0;
 }
 
@@ -437,6 +462,55 @@ static int copy_file_bytes(const char *src, const char *dst) {
     (void)unlink(dst);
   }
   return rc;
+}
+
+/* Write the freestanding AArch64 entry stub. The LLVM pipeline links the
+ * emitted IR with `--target=aarch64-linux-gnu -nostdlib`, so unlike the x86-64
+ * build (which uses the host CRT) it must supply `_start`: call the emitted
+ * C-ABI `main` (which initializes globals) and exit_group with its i32
+ * result. The fixed text keeps the assembled object deterministic. */
+static int write_arm64_startup_file(const char *path) {
+  static const char text[] =
+      ".text\n"
+      ".globl _start\n"
+      ".type _start,%function\n"
+      "_start:\n"
+      "  mov x29, #0\n"
+      "  mov x30, #0\n"
+      "  bl main\n"
+      "  mov x8, #94\n"
+      "  svc #0\n"
+      ".size _start, .-_start\n"
+      ".section .note.GNU-stack,\"\",@progbits\n";
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) {
+    fprintf(stderr, "lang: error: cannot create temp AArch64 startup '%s': "
+                    "%s\n", path, strerror(errno));
+    return 2;
+  }
+  size_t len = sizeof(text) - 1u;
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, text + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      fprintf(stderr, "lang: error: failed writing '%s': %s\n", path,
+              strerror(errno));
+      close(fd);
+      (void)unlink(path);
+      return 2;
+    }
+    off += (size_t)n;
+  }
+  if (close(fd) != 0) {
+    fprintf(stderr, "lang: error: failed closing '%s': %s\n", path,
+            strerror(errno));
+    (void)unlink(path);
+    return 2;
+  }
+  return 0;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -900,6 +974,47 @@ static int resolve_bolt_tool(const char *override_path, char *out,
   return resolve_tool_ex(NULL, NULL, "llvm-bolt", 1, out, out_size);
 }
 
+/* Resolve an AArch64 linker for clang's `--ld-path=`. Returns 1 when found,
+ * 0 when no linker is available (clang then uses its default cross linker),
+ * and -1 when an explicit override names a non-executable path. */
+static int resolve_lld(const LangLlvmPipelineOptions *options, char *out,
+                       size_t out_size) {
+  const char *explicit_path = NULL;
+  const char *env_name = NULL;
+  if (options->lld_path != NULL && options->lld_path[0] != '\0') {
+    explicit_path = options->lld_path;
+  } else {
+    const char *env = getenv(LANG_LLVM_LLD_ENV);
+    if (env != NULL && env[0] != '\0') {
+      explicit_path = env;
+      env_name = LANG_LLVM_LLD_ENV;
+    }
+  }
+  if (explicit_path != NULL) {
+    if (!is_executable_file(explicit_path) ||
+        strlen(explicit_path) >= out_size) {
+      if (env_name != NULL) {
+        fprintf(stderr,
+                "lang: error: %s='%s' does not name an executable linker\n",
+                env_name, explicit_path);
+      } else {
+        fprintf(stderr,
+                "lang: error: AArch64 linker '%s' is not executable\n",
+                explicit_path);
+      }
+      return -1;
+    }
+    strcpy(out, explicit_path);
+    return 1;
+  }
+  if (search_path_for_exact("ld.lld", out, out_size) ||
+      search_path_for_exact("lld", out, out_size) ||
+      search_standard_llvm_dirs("ld.lld", out, out_size)) {
+    return 1;
+  }
+  return 0;
+}
+
 typedef struct LangArgv {
   char *items[LANG_LLVM_ARG_MAX];
   size_t count;
@@ -1050,23 +1165,29 @@ static int run_process(const LangArgv *a, const char *env_key,
 /* Clang invocation                                                       */
 /* ---------------------------------------------------------------------- */
 
-/* Assemble the shared runtime once into a deterministic object path.
- * Passing the .S source straight to a clang link would let clang name its
- * temporary object nondeterministically (e.g. librt_x64-<rand>.o), leaking
- * into the STT_FILE symbol of the linked executable. */
-static int assemble_runtime(const char *clang_path, const char *runtime_src,
-                            const char *obj_path, int verbose,
-                            LangLlvmPipelineReport *report) {
+/* Assemble an assembly source into a deterministic object path. Passing the
+ * .S source straight to a clang link would let clang name its temporary object
+ * nondeterministically (e.g. librt_x64-<rand>.o), leaking into the STT_FILE
+ * symbol of the linked executable. x86-64 keeps the exact host flags; AArch64
+ * cross-assembles with `--target=aarch64-linux-gnu -nostdlib -ffreestanding`. */
+static int assemble_asm(const char *clang_path, const char *asm_src,
+                        const char *obj_path, LangLlvmTarget target,
+                        int verbose, LangLlvmPipelineReport *report) {
   LangArgv a;
   argv_init(&a);
   argv_add(&a, clang_path);
+  if (target == LANG_LLVM_TARGET_AARCH64) {
+    argv_addf(&a, "--target=%s", LANG_LLVM_TARGET_TRIPLE_AARCH64);
+    argv_add(&a, "-nostdlib");
+    argv_add(&a, "-ffreestanding");
+  }
   argv_add(&a, "-c");
   argv_add(&a, "-x");
   argv_add(&a, "assembler-with-cpp");
   argv_add(&a, "-fno-ident");
   argv_add(&a, "-o");
   argv_add(&a, obj_path);
-  argv_add(&a, runtime_src);
+  argv_add(&a, asm_src);
   if (report != NULL) {
     report->clang_invocations++;
   }
@@ -1076,22 +1197,34 @@ static int assemble_runtime(const char *clang_path, const char *runtime_src,
     return rc;
   }
   if (!is_nonempty_file(obj_path)) {
-    fprintf(stderr,
-            "lang: error: clang produced no runtime object '%s'\n", obj_path);
+    fprintf(stderr, "lang: error: clang produced no object '%s'\n", obj_path);
     return 1;
   }
   return 0;
 }
 
 static int invoke_clang(const char *clang_path, const char *ll_path,
-                        const char *runtime_obj, const char *out_path,
-                        int opt_level, const char *seed, int use_lto,
-                        int pgo_generate, const char *pgo_use_profile,
+                        const char *runtime_obj, const char *arm64_start_obj,
+                        const char *out_path, LangLlvmTarget target,
+                        const char *lld_path, int opt_level, const char *seed,
+                        int use_lto, int pgo_generate,
+                        const char *pgo_use_profile,
                         const char *autofdo_profile, int verbose,
                         LangLlvmPipelineReport *report) {
   LangArgv a;
   argv_init(&a);
   argv_add(&a, clang_path);
+  if (target == LANG_LLVM_TARGET_AARCH64) {
+    argv_addf(&a, "--target=%s", LANG_LLVM_TARGET_TRIPLE_AARCH64);
+    argv_add(&a, "-nostdlib");
+    argv_add(&a, "-ffreestanding");
+    argv_add(&a, "-static");
+    if (lld_path != NULL && lld_path[0] != '\0') {
+      argv_addf(&a, "--ld-path=%s", lld_path);
+    }
+    argv_add(&a, "-Wl,--build-id=none");
+    argv_add(&a, "-Wl,-e,_start");
+  }
   argv_add(&a, "-x");
   argv_add(&a, "ir");
   argv_addf(&a, "-O%d", opt_level);
@@ -1115,6 +1248,9 @@ static int invoke_clang(const char *clang_path, const char *ll_path,
   argv_add(&a, "-x");
   argv_add(&a, "none");
   argv_add(&a, runtime_obj);
+  if (target == LANG_LLVM_TARGET_AARCH64 && arm64_start_obj != NULL) {
+    argv_add(&a, arm64_start_obj);
+  }
   if (report != NULL) {
     report->clang_invocations++;
   }
@@ -1132,6 +1268,8 @@ typedef struct PipelineCtx {
   char *workdir;
   char *ll_path;
   char *librt_obj;
+  char *arm64_start_src;
+  char *arm64_start_obj;
   char *link_out;
   char *bolt_out;
   char **pgo_raw_paths;
@@ -1188,6 +1326,12 @@ static void ctx_dispose(PipelineCtx *ctx, int keep_temps,
       if (ctx->librt_obj != NULL) {
         (void)unlink(ctx->librt_obj);
       }
+      if (ctx->arm64_start_src != NULL) {
+        (void)unlink(ctx->arm64_start_src);
+      }
+      if (ctx->arm64_start_obj != NULL) {
+        (void)unlink(ctx->arm64_start_obj);
+      }
       if (ctx->link_out != NULL) {
         (void)unlink(ctx->link_out);
       }
@@ -1201,6 +1345,8 @@ static void ctx_dispose(PipelineCtx *ctx, int keep_temps,
   free(ctx->workdir);
   free(ctx->ll_path);
   free(ctx->librt_obj);
+  free(ctx->arm64_start_src);
+  free(ctx->arm64_start_obj);
   free(ctx->link_out);
   free(ctx->bolt_out);
   ctx_free_raw_paths(ctx);
@@ -1214,6 +1360,11 @@ static void ctx_dispose(PipelineCtx *ctx, int keep_temps,
 static int validate_options(const LangLlvmPipelineOptions *opts) {
   if (opts->opt_level < 0 || opts->opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  if (opts->target != LANG_LLVM_TARGET_X86_64 &&
+      opts->target != LANG_LLVM_TARGET_AARCH64) {
+    fprintf(stderr, "lang: error: invalid LLVM pipeline target\n");
     return 2;
   }
   if (opts->input_kind != LANG_LLVM_INPUT_AUTO &&
@@ -1285,6 +1436,7 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
   if (vrc != 0) {
     return vrc;
   }
+  rep->target = options->target;
   snprintf(rep->bolt_detail, sizeof(rep->bolt_detail), "%s",
            options->bolt ? "not_run" : "disabled");
 
@@ -1321,10 +1473,16 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
   ctx.workdir = work_template;
   ctx.ll_path = join_path(ctx.workdir, "input.ll");
   ctx.librt_obj = join_path(ctx.workdir, "librt.o");
+  if (options->target == LANG_LLVM_TARGET_AARCH64) {
+    ctx.arm64_start_src = join_path(ctx.workdir, "start.S");
+    ctx.arm64_start_obj = join_path(ctx.workdir, "start.o");
+  }
   ctx.link_out = join_path(ctx.workdir, "linked.bin");
   ctx.bolt_out = join_path(ctx.workdir, "bolted.bin");
   if (ctx.ll_path == NULL || ctx.librt_obj == NULL ||
-      ctx.link_out == NULL || ctx.bolt_out == NULL) {
+      ctx.link_out == NULL || ctx.bolt_out == NULL ||
+      (options->target == LANG_LLVM_TARGET_AARCH64 &&
+       (ctx.arm64_start_src == NULL || ctx.arm64_start_obj == NULL))) {
     fprintf(stderr, "lang: error: out of memory\n");
     free(out_base);
     ctx_dispose(&ctx, 0, rep);
@@ -1402,20 +1560,54 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
     }
   }
 
-  /* The LLVM backend declares the shared runtime ABI v2 helpers; assemble
-   * src/runtime/librt_x64.S once and link it into every executable build. */
+  /* AArch64 cross-links use lld when available (clang's `--ld-path=`). The
+   * x86-64 path never resolves or passes a linker, preserving its exact argv
+   * and deterministic output. */
+  char lld_path[LANG_LLVM_TOOL_PATH_MAX];
+  const char *aarch64_lld = NULL;
+  if (options->target == LANG_LLVM_TARGET_AARCH64) {
+    int lrc = resolve_lld(options, lld_path, sizeof(lld_path));
+    if (lrc < 0) {
+      result = 1;
+      goto cleanup;
+    }
+    if (lrc > 0) {
+      aarch64_lld = lld_path;
+    }
+  }
+
+  /* The LLVM backend declares the shared runtime ABI v5 helpers; assemble
+   * src/runtime/librt_x64.S (or librt_arm64.S for AArch64) once and link it
+   * into every executable build. */
   char runtime_src[LANG_LLVM_TOOL_PATH_MAX];
   if (!resolve_runtime_source(options, runtime_src, sizeof(runtime_src))) {
     result = 1;
     goto cleanup;
   }
-  int arc = assemble_runtime(clang_path, runtime_src, ctx.librt_obj,
-                             options->verbose, rep);
+  int arc = assemble_asm(clang_path, runtime_src, ctx.librt_obj,
+                         options->target, options->verbose, rep);
   if (arc != 0) {
     fprintf(stderr, "lang: error: failed to assemble Lang runtime '%s'\n",
             runtime_src);
     result = arc;
     goto cleanup;
+  }
+  if (options->target == LANG_LLVM_TARGET_AARCH64) {
+    int src = write_arm64_startup_file(ctx.arm64_start_src);
+    if (src != 0) {
+      result = src;
+      goto cleanup;
+    }
+    int sarc = assemble_asm(clang_path, ctx.arm64_start_src,
+                            ctx.arm64_start_obj, options->target,
+                            options->verbose, rep);
+    if (sarc != 0) {
+      fprintf(stderr,
+              "lang: error: failed to assemble AArch64 startup '%s'\n",
+              ctx.arm64_start_src);
+      result = sarc;
+      goto cleanup;
+    }
   }
 
   /* Profile availability checks and explicit fallback statuses. */
@@ -1454,8 +1646,9 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
   for (;;) {
     (void)unlink(ctx.link_out);
     build_rc = invoke_clang(clang_path, ctx.ll_path, ctx.librt_obj,
-                            ctx.link_out, options->opt_level, seed, use_lto,
-                            pgo_generate,
+                            ctx.arm64_start_obj, ctx.link_out,
+                            options->target, aarch64_lld, options->opt_level,
+                            seed, use_lto, pgo_generate,
                             use_pgo_use ? options->pgo_profile_path : NULL,
                             use_autofdo ? autofdo_path : NULL,
                             options->verbose, rep);
@@ -1795,7 +1988,9 @@ void lang_llvm_pipeline_report_print(FILE *out,
     return;
   }
   if (json) {
-    fputs("{\"schema_version\":1,\"input\":", out);
+    fputs("{\"schema_version\":1,\"target\":", out);
+    print_json_string(out, lang_llvm_pipeline_target_name(report->target));
+    fputs(",\"input\":", out);
     print_json_string(out, report->input_was_ir ? "ir" : "source");
     fputs(",\"lto\":", out);
     print_json_string(out,
@@ -1833,11 +2028,13 @@ void lang_llvm_pipeline_report_print(FILE *out,
     return;
   }
   fprintf(out,
-          "llvm-pipeline: input=%s lto=%s pgo=%s autofdo=%s bolt=%s "
+          "llvm-pipeline: target=%s input=%s lto=%s pgo=%s autofdo=%s "
+          "bolt=%s "
           "pgo_instrumented=%d pgo_trained=%d pgo_profile_written=%d "
           "pgo_runs=%d pgo_trained_raws=%d "
           "clang=%s llvm-profdata=%s llvm-bolt=%s bolt_tool=%s "
           "bolt_profile_used=%d bolt_detail=%s clang_invocations=%d",
+          lang_llvm_pipeline_target_name(report->target),
           report->input_was_ir ? "ir" : "source",
           lang_llvm_pipeline_stage_status_name(report->lto),
           lang_llvm_pipeline_stage_status_name(report->pgo),

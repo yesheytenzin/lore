@@ -10,6 +10,9 @@ src/build/link_pipeline.c:
   * `--backend=fast --emit=asm|obj` emits deterministic asm/ET_REL objects
     (and the object round-trips through `lang link`);
   * flag/backend/emit combinations are validated with exit code 2;
+  * `--target`/`--llvm-target` LLVM target selection: validation, x86-64
+    default build, and AArch64 cross-build (readelf machine/type, QEMU
+    execution, deterministic bytes) when clang/lld/qemu are available;
   * `--min-size` reaches IR emit;
   * delegate/exec failures report a clear errno-based diagnostic;
   * stdout write failures (for example /dev/full) return nonzero.
@@ -20,8 +23,12 @@ Standard library only. Run from the repository root after `make -s all`:
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
+import re
+import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -102,6 +109,35 @@ def run_to_dev_full(args, cwd: Path) -> subprocess.CompletedProcess[bytes]:
 def write(path: Path, text: str) -> Path:
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def find_aarch64_lld() -> str | None:
+    env = os.environ.get("LANG_LLVM_LLD")
+    if env:
+        return env if os.access(env, os.X_OK) else None
+    for name in ("ld.lld", "lld"):
+        found = shutil.which(name)
+        if found is not None:
+            return found
+    for pattern in ("/usr/lib/llvm-*/bin/ld.lld",
+                    "/usr/local/opt/llvm/bin/ld.lld",
+                    "/opt/homebrew/opt/llvm/bin/ld.lld",
+                    "/usr/lib/llvm/bin/ld.lld"):
+        for candidate in sorted(glob.glob(pattern)):
+            if os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
+def find_aarch64_qemu() -> list[str] | None:
+    env = os.environ.get("QEMU_AARCH64")
+    if env:
+        return shlex.split(env)
+    for name in ("qemu-aarch64-static", "qemu-aarch64"):
+        found = shutil.which(name)
+        if found is not None:
+            return [found]
+    return None
 
 
 def check_no_temp_files(tmp: Path) -> None:
@@ -337,6 +373,8 @@ def test_flag_combinations() -> None:
             "--bolt",
             "--llvm-report",
             "--keep-temps",
+            "--target=aarch64",
+            "--llvm-target=x86_64",
         ]
         for flag in llvm_only:
             res = run([LANG, "build", flag, src, "-o", tmp / "x"], tmp)
@@ -382,6 +420,8 @@ def test_flag_combinations() -> None:
              "only supported with --backend=llvm"),
             (["--backend=direct", "--pgo=use", "--pgo-profile=p"],
              "only supported with --backend=llvm"),
+            (["--backend=llvm", "--target=riscv"], "unknown target"),
+            (["--backend=llvm", "--llvm-target=bogus"], "unknown target"),
             (["--backend=llvm", "--emit=ir"], "not supported with --backend=llvm"),
             (["--backend=fast", "--emit=ir"], "not supported with --backend=fast"),
             (["--backend=fast", "--emit=elf"], "not supported with --backend=fast"),
@@ -412,6 +452,8 @@ def test_flag_combinations() -> None:
             [LANG, "build", "--pgo-runs"],
             [LANG, "build", "--autofdo"],
             [LANG, "build", "--bolt-profile"],
+            [LANG, "build", "--target"],
+            [LANG, "build", "--llvm-target"],
         ]
         for args in missing_value_cases:
             res = run(args, tmp)
@@ -434,6 +476,102 @@ def test_flag_combinations() -> None:
         res = run([LANG, "help"], tmp)
         check(res.returncode == 0 and "--pgo-runs=N" in res.stdout,
               "build help does not document --pgo-runs=N")
+        check("--target=x86_64|aarch64" in res.stdout,
+              "build help does not document --target=x86_64|aarch64")
+
+
+def test_llvm_target_build() -> None:
+    with tempfile.TemporaryDirectory(prefix="lang-cli-llvm-target-") as td:
+        tmp = Path(td)
+        src = write(tmp / "hello.lore", HELLO)
+        clang = shutil.which("clang")
+
+        # Invalid target forms are rejected before compilation.
+        for flag in ("--target=aarch64e", "--llvm-target=arm64"):
+            res = run([LANG, "build", "--backend=llvm", flag, src,
+                       "-o", tmp / "bad"], tmp)
+            check(res.returncode == 2,
+                  f"{flag}: expected rc 2, got {res.returncode}: {res.stderr}")
+            check("unknown target" in res.stderr,
+                  f"{flag}: diagnostic unclear: {res.stderr!r}")
+            check(not (tmp / "bad").exists(),
+                  f"{flag}: created an output despite rejection")
+
+        if clang is None:
+            print("skip: real LLVM x86_64/aarch64 target builds (clang missing)")
+            return
+
+        # Explicit x86_64 preserves the default native build behavior.
+        out_x86 = tmp / "hello_x86_target"
+        res = run([LANG, "build", "--backend=llvm", "--target=x86_64", src,
+                   "-o", out_x86], tmp)
+        check(res.returncode == 0,
+              f"explicit --target=x86_64 build failed: {res.stderr}")
+        exe = run([out_x86], tmp)
+        check(exe.returncode == 0 and exe.stdout == "ok\n",
+              f"x86_64 target executable failed: "
+              f"rc={exe.returncode} out={exe.stdout!r} err={exe.stderr!r}")
+
+        out_alias = tmp / "hello_x86_alias"
+        res = run([LANG, "build", "--backend=llvm", "--llvm-target", "x86_64",
+                   src, "-o", out_alias], tmp)
+        check(res.returncode == 0,
+              f"--llvm-target x86_64 build failed: {res.stderr}")
+        check(out_alias.read_bytes() == out_x86.read_bytes(),
+              "--llvm-target x86_64 output differs from --target=x86_64")
+
+        lld = find_aarch64_lld()
+        if lld is None:
+            print("skip: real AArch64 CLI target build (no AArch64 linker/lld; "
+                  "install lld or set LANG_LLVM_LLD)")
+            return
+        env = os.environ.copy()
+        env.pop("LANG_LLVM_RUNTIME", None)
+        env["LANG_LLVM_LLD"] = lld
+        out_arm1 = tmp / "hello_arm64_1"
+        res = run([LANG, "build", "--backend=llvm", "--target=aarch64", src,
+                   "-o", out_arm1], tmp, env=env)
+        check(res.returncode == 0,
+              f"--target=aarch64 build failed: {res.stderr}")
+        readelf = shutil.which("readelf") or shutil.which("llvm-readelf")
+        check(readelf is not None, "readelf not found")
+        hdr = run([readelf, "-h", out_arm1], tmp)
+        check(hdr.returncode == 0, f"readelf -h failed: {hdr.stderr}")
+        check(re.search(r"Machine:\s+AArch64", hdr.stdout) is not None,
+              f"readelf -h missing AArch64 machine: {hdr.stdout}")
+        check(re.search(r"Type:\s+EXEC", hdr.stdout) is not None,
+              f"readelf -h expected EXEC type: {hdr.stdout}")
+        segs = run([readelf, "-l", out_arm1], tmp)
+        check(segs.returncode == 0, f"readelf -l failed: {segs.stderr}")
+        check("INTERP" not in segs.stdout and "DYNAMIC" not in segs.stdout,
+              f"AArch64 build is not freestanding static: {segs.stdout}")
+
+        out_arm2 = tmp / "hello_arm64_2"
+        res = run([LANG, "build", "--backend=llvm", "--target", "aarch64",
+                   src, "-o", out_arm2], tmp, env=env)
+        check(res.returncode == 0,
+              f"second --target aarch64 build failed: {res.stderr}")
+        check(out_arm1.read_bytes() == out_arm2.read_bytes(),
+              "AArch64 CLI builds are not byte-identical across runs")
+
+        qemu = find_aarch64_qemu()
+        if qemu is None:
+            print("skip: AArch64 CLI execution (qemu-aarch64(-static) missing; "
+                  "readelf/determinism checks passed)")
+            return
+        exe = subprocess.run(
+            qemu + [str(out_arm1)],
+            cwd=str(tmp),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+        check(exe.returncode == 0,
+              f"AArch64 CLI executable under qemu exited {exe.returncode}: "
+              f"{exe.stderr!r}")
+        check(exe.stdout == "ok\n",
+              f"AArch64 CLI executable stdout {exe.stdout!r} != 'ok\\n'")
 
 
 def test_exec_failure_reporting() -> None:
@@ -822,6 +960,7 @@ def main() -> int:
         test_emit_output_paths,
         test_fast_emit_targets,
         test_flag_combinations,
+        test_llvm_target_build,
         test_exec_failure_reporting,
         test_stdout_failure,
         test_contract_runtime_cli,

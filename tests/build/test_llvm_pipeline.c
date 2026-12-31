@@ -30,7 +30,8 @@ static void usage(void) {
           "  --pgo-profile=P --pgo-raw=P --pgo-train --pgo-runs=N\n"
           "  --train-arg=A\n"
           "  --autofdo=P --bolt --bolt-profile=P --clang=P --profdata=P\n"
-          "  --bolt-tool=P --runtime=P --seed=S --keep-temps --verbose --json\n");
+          "  --bolt-tool=P --runtime=P --lld=P --target=x86_64|aarch64\n"
+          "  --seed=S --keep-temps --verbose --json\n");
 }
 
 static const char *match_prefix(const char *arg, const char *prefix) {
@@ -52,6 +53,18 @@ static int parse_input_kind(const char *text, LangLlvmInputKind *out) {
   }
   if (strcmp(text, "ir") == 0) {
     *out = LANG_LLVM_INPUT_IR;
+    return 0;
+  }
+  return -1;
+}
+
+static int parse_target(const char *text, LangLlvmTarget *out) {
+  if (strcmp(text, "x86_64") == 0) {
+    *out = LANG_LLVM_TARGET_X86_64;
+    return 0;
+  }
+  if (strcmp(text, "aarch64") == 0) {
+    *out = LANG_LLVM_TARGET_AARCH64;
     return 0;
   }
   return -1;
@@ -95,6 +108,12 @@ static int parse_harness_options(int argc, char **argv, int start,
       h->json = 1;
     } else if ((val = match_prefix(arg, "--opt=")) != NULL) {
       h->opts.opt_level = atoi(val);
+    } else if ((val = match_prefix(arg, "--target=")) != NULL) {
+      if (parse_target(val, &h->opts.target) != 0) {
+        fprintf(stderr, "invalid --target=%s (expected x86_64|aarch64)\n",
+                val);
+        return 2;
+      }
     } else if ((val = match_prefix(arg, "--input=")) != NULL) {
       if (parse_input_kind(val, &h->opts.input_kind) != 0) {
         fprintf(stderr, "invalid --input=%s\n", val);
@@ -129,6 +148,8 @@ static int parse_harness_options(int argc, char **argv, int start,
       h->opts.llvm_bolt_path = val;
     } else if ((val = match_prefix(arg, "--runtime=")) != NULL) {
       h->opts.runtime_path = val;
+    } else if ((val = match_prefix(arg, "--lld=")) != NULL) {
+      h->opts.lld_path = val;
     } else if ((val = match_prefix(arg, "--seed=")) != NULL) {
       h->opts.random_seed = val;
     } else {

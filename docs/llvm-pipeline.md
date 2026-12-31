@@ -3,14 +3,19 @@
 This document describes the deterministic LLVM release pipeline implemented by
 `src/build/llvm_pipeline.h` and `src/build/llvm_pipeline.c`. It sits on top of
 the deterministic LLVM IR emitter (`lang_emit_llvm` in
-`src/codegen/emit_llvm.*`), `clang`, and the single shared Lang runtime ABI v5
-(`src/runtime/librt_x64.S`), and adds the release stages requested by the
-backend checklist:
+`src/codegen/emit_llvm.*`), `clang`, and the shared Lang runtime ABI v5
+(`src/runtime/librt_x64.S` for x86-64 and `src/runtime/librt_arm64.S` for
+AArch64 Linux), and adds the release stages requested by the backend
+checklist:
 
+- **Target selection**: `options->target` / `--target=x86_64|aarch64` (CLI
+  alias `--llvm-target`) chooses the x86-64 native target (default) or a
+  freestanding AArch64 Linux cross-build (`--target=aarch64-linux-gnu
+  -nostdlib -ffreestanding`, `ld.lld` via `--ld-path=` when available);
 - **Shared runtime linking**: emitted IR declares the shared `lang_rt_*` ABI
-  helpers and defines none of them; the pipeline assembles
-  `src/runtime/librt_x64.S` to a deterministic object and links it into every
-  executable;
+  helpers and defines none of them; the pipeline assembles the target runtime
+  (`librt_x64.S` or `librt_arm64.S`) to a deterministic object and links it
+  into every executable;
 - **LTO** (`-flto`);
 - **PGO generate / use** (`-fprofile-instr-generate`, one or more optional
   training runs with distinct raw profiles, a single deterministic
@@ -33,10 +38,10 @@ automatically by the `src/build/*.c` wildcard in the `Makefile`.
 
 ## Shared runtime and emitted IR
 
-There is exactly one runtime implementation for LLVM output:
-`src/runtime/librt_x64.S` (ABI v5, declared in `src/runtime/librt.h` and
-`src/runtime/librt_llvm.ll`). `src/codegen/emit_llvm.c` never defines a strong
-`lang_rt_*` symbol:
+There is one shared runtime implementation per LLVM target: x86-64 links
+`src/runtime/librt_x64.S` and AArch64 links `src/runtime/librt_arm64.S` (both
+ABI v5, declared in `src/runtime/librt.h` and `src/runtime/librt_llvm.ll`).
+`src/codegen/emit_llvm.c` never defines a strong `lang_rt_*` symbol:
 
 - shared ABI helpers (`lang_rt_trap`, `lang_rt_fatal`, `lang_rt_assert`,
   `lang_rt_bounds`, checked arithmetic, `lang_rt_str_len`,
@@ -58,18 +63,33 @@ The runtime assembly source is resolved in this order:
    error);
 2. the `LANG_LLVM_RUNTIME` environment variable when non-empty (a missing
    path is an error);
-3. repository-root discovery: `<root>/src/runtime/librt_x64.S` checked from
-   the compiled source path (`__FILE__`), ancestors of the current working
-   directory, and ancestors of the running executable (`/proc/self/exe`).
+3. repository-root discovery of the target default
+   (`src/runtime/librt_x64.S` for x86-64, `src/runtime/librt_arm64.S` for
+   AArch64) checked from the compiled source path (`__FILE__`), ancestors of
+   the current working directory, and ancestors of the running executable
+   (`/proc/self/exe`).
 
 If no readable runtime source can be found, the pipeline prints a clear error
-naming `src/runtime/librt_x64.S` and `LANG_LLVM_RUNTIME`/`options->runtime_path`
-and fails with return `1` before installing an output. The pipeline assembles
-the runtime once with:
+naming the target's runtime path and
+`LANG_LLVM_RUNTIME`/`options->runtime_path` and fails with return `1` before
+installing an output. The pipeline assembles the runtime once with:
 
 ```
+# x86-64 (default, unchanged argv)
 clang -c -x assembler-with-cpp -fno-ident -o <work>/librt.o <runtime.src>
+
+# AArch64
+clang --target=aarch64-linux-gnu -nostdlib -ffreestanding \
+      -c -x assembler-with-cpp -fno-ident -o <work>/librt.o <runtime.src>
 ```
+
+For AArch64 the pipeline also writes a fixed `start.S` into the work directory
+(assembled as `start.o`) defining `_start`: it clears the frame pointer/link
+register, calls the emitted C-ABI `main` (which runs any global initializer),
+and performs `exit_group(main())` via raw syscall. This replaces the host CRT
+that x86-64 builds get from clang, so the AArch64 output is a freestanding
+static executable. The startup text and fixed object names keep output
+deterministic and never embed the work directory.
 
 Assembling to the fixed work-directory name `librt.o` keeps the linked
 executable deterministic: passing a `.S` input directly to a clang link lets
@@ -133,6 +153,7 @@ into the final executable.
 | Field | Meaning |
 |---|---|
 | `opt_level` | LLVM optimization level `0..3`; `-O<n>` is passed to clang. For source input it also drives `lang_ir_optimize_module` (`>= 1`). |
+| `target` | `LANG_LLVM_TARGET_X86_64` (default) or `LANG_LLVM_TARGET_AARCH64`. Invalid enum values return `2`. AArch64 selects `librt_arm64.S`, `--target=aarch64-linux-gnu -nostdlib -ffreestanding -static`, the generated `_start` stub, and `--ld-path=<lld>` when lld is found. |
 | `input_kind` | Input classification as above. |
 | `lto` | Pass `-flto` to clang/clang link. |
 | `pgo_mode` | `NONE`, `GENERATE` (`-fprofile-instr-generate`), or `USE` (`-fprofile-instr-use=<profile>`). |
@@ -145,7 +166,8 @@ into the final executable.
 | `bolt` | Run `llvm-bolt` on the linked executable when available. |
 | `bolt_profile_path` | Optional BOLT data profile passed as `-data=<path>` when readable. |
 | `clang_path`, `llvm_profdata_path`, `llvm_bolt_path` | Explicit tool overrides. |
-| `runtime_path` | Explicit shared runtime assembly source (default search described above). |
+| `lld_path` | Optional AArch64 linker override passed to clang as `--ld-path=<path>`; `NULL`/empty falls back to `LANG_LLVM_LLD`, then `ld.lld`/`lld` on `PATH`, then standard LLVM install directories. An explicit/env path that is not executable fails the build with return `1`. Ignored for x86-64. |
+| `runtime_path` | Explicit shared runtime assembly source (default search described above; target-specific default). |
 | `random_seed` | Value for `-frandom-seed=<seed>`; `NULL`/empty uses `LANG_LLVM_PIPELINE_DEFAULT_SEED` (`lang-llvm-pipeline`). |
 | `keep_temps` | Keep the per-build temporary directory next to the output and report its path in `report->retained_work_dir`. |
 | `verbose` | Print each external command to stderr before running it. |
@@ -170,6 +192,7 @@ BOLT discovery additionally tries:
 
 `LangLlvmPipelineReport` records:
 
+- `target` (`X86_64` or `AARCH64`; stable names `x86_64` / `aarch64`);
 - stage statuses `lto`, `pgo`, `autofdo`, `bolt` (`SKIPPED`, `USED`, `FALLBACK`,
   `FAILED`);
 - `input_was_ir` (`0` source/module, `1` textual IR);
@@ -182,14 +205,15 @@ BOLT discovery additionally tries:
   `bolt_profile_used` (`1` when a readable BOLT data profile was passed via
   `-data=`), and `bolt_detail` with one of the stable tokens `disabled`,
   `not_run`, `not_found`, `used`, `used_without_profile`, or `failed`;
-- `clang_invocations` (runtime assembly plus IR compile/link, including
-  fallback retries; a normal build is `2`);
+- `clang_invocations` (runtime assembly, AArch64 startup assembly, and IR
+  compile/link, including fallback retries; a normal x86-64 build is `2` and
+  a normal AArch64 build is `3`);
 - `retained_work_dir` when `keep_temps` is set.
 
 `lang_llvm_pipeline_report_print(..., json=1)` emits stable JSON, for example:
 
 ```json
-{"schema_version":1,"input":"source","lto":"used","pgo":"used","autofdo":"skipped","bolt":"skipped","pgo_instrumented":true,"pgo_trained":true,"pgo_profile_written":true,"pgo_runs":3,"pgo_trained_raws":3,"clang_available":true,"llvm_profdata_available":true,"llvm_bolt_available":false,"bolt_tool":"","bolt_profile_used":false,"bolt_detail":"disabled","clang_invocations":2,"retained_work_dir":""}
+{"schema_version":1,"target":"x86_64","input":"source","lto":"used","pgo":"used","autofdo":"skipped","bolt":"skipped","pgo_instrumented":true,"pgo_trained":true,"pgo_profile_written":true,"pgo_runs":3,"pgo_trained_raws":3,"clang_available":true,"llvm_profdata_available":true,"llvm_bolt_available":false,"bolt_tool":"","bolt_profile_used":false,"bolt_detail":"disabled","clang_invocations":2,"retained_work_dir":""}
 ```
 
 ## Pipeline stages
@@ -198,14 +222,22 @@ BOLT discovery additionally tries:
 LangIrModule OR source.lore OR input.ll
   -> compile source (frontend/loader/sema/lower/verify/optimize) if needed
   -> emit/copy deterministic textual LLVM IR (input.ll in temp work dir)
-  -> locate shared runtime src/runtime/librt_x64.S
-  -> clang -c -x assembler-with-cpp -fno-ident
+  -> locate target shared runtime
+           x86_64:  src/runtime/librt_x64.S
+           aarch64: src/runtime/librt_arm64.S
+  -> clang [--target=aarch64-linux-gnu -nostdlib -ffreestanding]
+           -c -x assembler-with-cpp -fno-ident
            -o <work>/librt.o <runtime source>
-  -> clang -x ir -O<n> -Wno-override-module -frandom-seed=<seed> -fno-ident
+  -> [aarch64 only] write deterministic <work>/start.S and assemble
+           <work>/start.o (same target/freestanding flags)
+  -> clang [--target=aarch64-linux-gnu -nostdlib -ffreestanding -static
+            [--ld-path=<lld>] -Wl,--build-id=none -Wl,-e,_start]
+           -x ir -O<n> -Wno-override-module -frandom-seed=<seed> -fno-ident
            [-flto]
            [-fprofile-instr-generate | -fprofile-instr-use=<p>]
            [-fprofile-sample-use=<sample>]
            -o <work>/linked.bin input.ll -x none <work>/librt.o
+           [<work>/start.o for aarch64]
   -> [PGO generate + train only] run linked.bin N times with
            LLVM_PROFILE_FILE=<distinct raw per run> and merge all raws in
            run order: llvm-profdata merge -sparse raw0 ... rawN-1 -o <profile>
@@ -344,6 +376,10 @@ Clang always receives:
   runtime source and fixed `-o <work>/librt.o`;
 - for the IR compile/link: `-x ir` and `-O<n>`, plus `-x none <work>/librt.o`
   so the runtime object is linked;
+- for AArch64 only: `--target=aarch64-linux-gnu -nostdlib -ffreestanding` on
+  both assembly and link steps, plus `-static`, `--ld-path=<lld>` (when lld is
+  found), `-Wl,--build-id=none`, `-Wl,-e,_start`, and the generated `start.o`
+  on the link step; x86-64 argv is unchanged and passes none of these;
 - `-Wno-override-module` (the emitted IR fixes the target triple);
 - `-frandom-seed=<seed>` (default `lang-llvm-pipeline`, overridable for
   reproducible builds);
@@ -353,9 +389,9 @@ The pipeline never embeds timestamps, host names, PIDs, or build directories:
 
 - emitted IR uses `source_filename = "lang"` and defines no `lang_rt_*`
   runtime symbols of its own;
-- IR and the assembled runtime are staged under fixed `input.ll` and `librt.o`
-  names inside a temporary directory that is removed after the build (unless
-  `keep_temps` is set);
+- IR and the assembled runtime are staged under fixed `input.ll`, `librt.o`,
+  and (for AArch64) `start.S`/`start.o` names inside a temporary directory
+  that is removed after the build (unless `keep_temps` is set);
 - the output is installed by `rename(2)` with mode `0755`;
 - `llvm-profdata merge` output is deterministic for deterministic training runs
   (raw profile bytes may differ in metadata, but merged `.profdata` and PGO-use
@@ -369,7 +405,10 @@ The pipeline never embeds timestamps, host names, PIDs, or build directories:
 | Stage | Condition | Behavior | Report status |
 |---|---|---|---|
 | Clang | not found | error, return `1`, no output installed | `clang_available = 0` |
-| Shared runtime | source missing/unreadable | error naming `librt_x64.S` and `LANG_LLVM_RUNTIME`, return `1`, no output installed, clang not run | `clang_invocations = 0` |
+| Target | invalid `options->target` | usage error, return `2` | n/a |
+| Shared runtime | source missing/unreadable | error naming the target runtime (`librt_x64.S`/`librt_arm64.S`) and `LANG_LLVM_RUNTIME`, return `1`, no output installed, clang not run | `clang_invocations = 0` |
+| AArch64 lld | explicit `lld_path`/`LANG_LLVM_LLD` not executable | error, return `1`, no output installed | n/a |
+| AArch64 lld | not found | clang uses its default cross linker; build fails cleanly (return `1`) if that linker cannot link AArch64 | n/a |
 | LTO | clang link fails with `-flto` | retry without `-flto` | `fallback` |
 | PGO use | profile path unreadable | build without PGO, warning | `fallback` |
 | PGO use | clang rejects profile | retry without PGO, warning | `fallback` |
@@ -423,7 +462,20 @@ flags, then runs:
   for `librt_x64.S`, `-x ir`, `-On`, `-frandom-seed`, `-fno-ident`, `-flto`,
   `-fprofile-instr-generate`, `-fprofile-instr-use`, `-fprofile-sample-use`,
   `-x none <work>/librt.o`) and deterministic environment variables, plus
-  LTO/PGO/AutoFDO clang fallback retries;
+  LTO/PGO/AutoFDO clang fallback retries, and verifies x86-64 receives none of
+  the cross-target flags;
+- target validation and AArch64 selection: invalid targets return `2` before
+  clang runs; fake-clang checks prove `--target=aarch64` selects
+  `librt_arm64.S` (not `librt_x64.S`), assembles the deterministic `start.S`
+  stub, passes `--target=aarch64-linux-gnu -nostdlib -ffreestanding -static
+  --ld-path=<lld> -Wl,--build-id=none -Wl,-e,_start`, honours explicit
+  `runtime_path`/`--runtime` and `LANG_LLVM_LLD`, and rejects invalid
+  `--lld`/missing runtime before linking; real AArch64 builds (when clang and
+  an AArch64 linker/`ld.lld` are available) verify `readelf -h` reports
+  `Machine: AArch64` / `Type: EXEC`, `readelf -l` has no `PT_INTERP`/
+  `PT_DYNAMIC`, runtime symbols are linked, output bytes are identical across
+  runs, and the program runs under `qemu-aarch64-static`/`qemu-aarch64` when
+  available (otherwise the execution check skips cleanly);
 - `tests/unit/test_llvm_emit.py` links emitted IR with `librt_x64.S`, checks
   exact trap/assert stderr and exit codes, verifies with nm/readelf that the
   IR defines no strong `lang_rt_*` symbols, that `librt_x64.S` supplies every
@@ -437,10 +489,20 @@ flags, then runs:
 - `clang` is required to produce a native executable. If it is missing, the
   pipeline fails cleanly; there is no implicit fallback to the direct x86-64
   backend.
-- The shared runtime source is currently x86-64 Linux assembly
-  (`src/runtime/librt_x64.S`). LLVM builds therefore require that file (or a
-  compatible runtime source via `LANG_LLVM_RUNTIME`/`runtime_path`) and an
-  x86-64 Linux target; cross-architecture LLVM builds are not supported yet.
+- `--target=x86_64` (default) links against the host libc/CRT via clang and
+  requires an x86-64 Linux host/toolchain. `--target=aarch64` cross-builds a
+  freestanding static AArch64 Linux executable with
+  `--target=aarch64-linux-gnu -nostdlib`; it needs clang with the AArch64
+  backend and an AArch64-capable linker (normally `ld.lld`, discovered via
+  `lld_path`/`LANG_LLVM_LLD`/`PATH`/standard LLVM directories and passed as
+  `--ld-path=`). If no AArch64 linker is installed the build fails cleanly
+  with clang's linker error. Running the AArch64 executable requires
+  `qemu-aarch64-static`/`qemu-aarch64` on an x86-64 host; tests skip execution
+  cleanly when no emulator is present. PGO training execution of an AArch64
+  binary on an x86-64 host is not wrapped in QEMU by the pipeline (use
+  `--pgo=generate` without `--pgo-train`, or run training externally under
+  QEMU). BOLT behavior is unchanged and only exercised on hosts where
+  `llvm-bolt` supports the target binary.
 - The legacy `lang_build_llvm_file` entry point in `src/build/build.c` is not
   wired to this pipeline and does not link the shared runtime; it has no CLI
   caller and new code should use `lang_llvm_pipeline_build_*`.

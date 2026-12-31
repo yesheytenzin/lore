@@ -21,7 +21,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential binutils clang llvm
+          sudo apt-get install -y build-essential binutils clang llvm lld qemu-user
           # BOLT is packaged differently across Ubuntu/Debian releases.
           # Install a provider when apt knows one; never fail the job for it.
           if ! command -v llvm-bolt >/dev/null 2>&1 && \
@@ -50,6 +50,22 @@ jobs:
           else
             echo "llvm-bolt: not available on this runner; real-tool BOLT test will skip (fake-tool coverage still runs)"
           fi
+      - name: Check AArch64 LLVM target tools
+        run: |
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "ld.lld: $(command -v ld.lld)"
+          elif ls /usr/lib/llvm-*/bin/ld.lld >/dev/null 2>&1; then
+            echo "ld.lld: found under /usr/lib/llvm-*/bin"
+          else
+            echo "ld.lld: not available; AArch64 LLVM target tests will skip"
+          fi
+          if command -v qemu-aarch64-static >/dev/null 2>&1; then
+            echo "qemu-aarch64: $(command -v qemu-aarch64-static)"
+          elif command -v qemu-aarch64 >/dev/null 2>&1; then
+            echo "qemu-aarch64: $(command -v qemu-aarch64)"
+          else
+            echo "qemu-aarch64: not available; AArch64 execution tests will skip"
+          fi
       - name: Build
         run: make -s all
       - name: Gate
@@ -65,7 +81,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential binutils clang llvm
+        run: sudo apt-get update && sudo apt-get install -y build-essential binutils clang llvm lld qemu-user
       - name: Build
         run: make -s all
       - name: Run Python test suites
