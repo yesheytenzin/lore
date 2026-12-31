@@ -42,6 +42,17 @@ scaffold version and date.
   a correction that handle tables already grow dynamically past 65536 slots
   up to 1048576 rather than being fixed.
 
+- Fast AArch64 backend coverage extended (`src/backend/fast_arm64.c`):
+  `f64` literals, scalar FP arithmetic/comparisons, `f64`<->integer/`bool`
+  casts (including `f32` rounding and range traps), `f64` parameters/returns
+  through the AAPCS64 `d0..d7` bank, enums (`enum_new/tag/payload`) in both
+  declaration and compact word-packed layouts, `Box` cells, and borrowed
+  views/raw pointers (`laddr_*`, `ptr_load/store`, `view_*`) now lower
+  directly with hardware FP and match the direct AArch64 backend under
+  `qemu-aarch64-static`.  `tests/backend/test_fast_arm64.py` gains parity
+  coverage (`tests/backend/fast_arm64_ext.lore` plus shared VM/conformance
+  fixtures); shared runtime mode, `--emit=pie` and DWARF/`.eh_frame` remain
+  fail-closed/unsupported and are documented in `docs/fast-arm64.md`.
 - Raw backtrace unwinding and symbolization: `lang_rt_backtrace_print` now
   unwinds raw machine frames through a freestanding DWARF CFI interpreter in
   `src/runtime/backtrace_impl.c` (emitted into `librt_x64.S` and

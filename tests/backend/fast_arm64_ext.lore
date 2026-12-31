@@ -1,0 +1,139 @@
+// Extended coverage for the fast AArch64 slice: f64 (literals, arithmetic,
+// comparisons, casts, params/returns, aggregate fields), enums (packed and
+// unpacked), Box cells, borrowed views and raw pointers.
+extern "lang" fn assert(cond: bool);
+extern "lang" fn str_len(s: str) -> usize;
+
+global gsum: f64 = 0.0;
+struct Vec { x: f64, y: f64 }
+enum Shape { Empty, Circle(i32), Rect(i32, i32) }
+enum Small { Ok(i32), Err(i32) }
+struct Node { value: i32, next: Small }
+
+fn poly(a: f64, b: f64, c: f64) -> f64 { return a * b + c; }
+fn mix(i: i64, u: u64, d: f64) -> f64 { return (i as f64) * d + (u as f64); }
+fn many(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64,
+        i: f64, j: f64) -> f64 {
+  return a + b * 2.0 + c + d + e + f + g + h + i + j;
+}
+fn scale(v: Vec, k: f64) -> Vec { return Vec(v.x * k, v.y * k); }
+fn accum(v: f64) -> f64 {
+  gsum = gsum + v;
+  return gsum;
+}
+fn rec(n: i32, acc: f64) -> f64 {
+  if n <= 0 { return acc; }
+  return rec(n - 1, acc + (n as f64) * 0.5);
+}
+fn shape_score(s: Shape) -> i32 {
+  match s {
+    Shape::Empty => { return 0; },
+    Shape::Circle => { return 10; },
+    Shape::Rect => { return 20; },
+  }
+  return -1;
+}
+fn small_val(s: Small) -> i32 {
+  match s {
+    Small::Ok => { return 11; },
+    Small::Err => { return 22; },
+  }
+  return -1;
+}
+fn node_sum(n: Box[Node]) -> i32 {
+  i32 v = (*n).value;
+  match (*n).next {
+    Small::Ok => { return v + 1; },
+    Small::Err => { return v + 2; },
+  }
+  return v;
+}
+fn bump(v: view mut i32) { *v = *v + 1; }
+fn first(xs: view [i32]) -> i32 { return xs[0]; }
+fn ref_first(xs: view [i32]) -> view i32 { return &xs[0]; }
+
+fn main() -> i32 {
+  // f64 arithmetic, comparisons and negation.
+  f64 inf = 1.0 / 0.0;
+  f64 nan = 0.0 / 0.0;
+  assert(1.0 + 2.0 == 3.0);
+  assert(7.0 / 2.0 == 3.5);
+  assert(-(3.0 * -2.0) == 6.0);
+  assert(poly(1.5, 4.0, -2.25) == 3.75);
+  assert(1.5 < 2.5 && -0.0 == 0.0 && !(nan == nan) && nan != nan);
+  assert(!(nan < 1.0) && !(nan <= 1.0) && !(nan > 1.0) && !(nan >= 1.0));
+  assert(inf > 1.0e308 && -inf < -1.0e308);
+  assert(many(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0) == 57.0);
+  assert(rec(4, 0.0) == 5.0);
+  assert(mix(-7i64, 42u64, 2.0) == 28.0);
+  // f64 casts: int<->f64, f32 rounding, trap-free in-range conversions.
+  assert((42) as f64 == 42.0);
+  assert((42.9) as i64 == 42i64);
+  assert((-42.9) as i64 == -42i64);
+  assert((-1.5) as u64 == 0u64);
+  assert((255.9) as u8 == 255u8);
+  assert((123.99) as i64 == 123i64);
+  assert(((16777217.0 as f32) as f64) == 16777216.0);
+  assert(((0.1 as f32) as f64) != 0.1);
+  assert(5.0e-324 > 0.0);
+  // f64 in aggregates, globals and arrays.
+  Vec v = Vec(1.5, -2.5);
+  Vec w = scale(v, 2.0);
+  assert(w.x == 3.0 && w.y == -5.0);
+  assert(accum(1.25) == 1.25);
+  assert(accum(2.75) == 4.0 && gsum == 4.0);
+  f64[3] arr = [1.5, 2.5, 3.5];
+  arr[1] = arr[1] * 2.0;
+  assert(arr[0] + arr[1] + arr[2] == 10.0);
+  print_i64((gsum * 1.5) as i64); print_nl();
+  print_i64(poly(1.5, 4.0, -2.25) as i64); print_nl();
+  print_bool(nan != nan); print_nl();
+
+  // Enums: unpacked payloads and packed single-payload variants.
+  assert(shape_score(Shape::Empty) == 0);
+  assert(shape_score(Shape::Circle(3)) == 10);
+  assert(shape_score(Shape::Rect(3, 4)) == 20);
+  assert(small_val(Small::Ok(5)) == 11);
+  assert(small_val(Small::Err(-1)) == 22);
+  print_i32(shape_score(Shape::Rect(7, 8))); print_nl();
+  print_i32(small_val(Small::Ok(9))); print_nl();
+
+  // Box cells.
+  Box[Node] tail = box(Node(3, Small::Ok(0)));
+  Box[Node] head = box(Node(2, Small::Err(0)));
+  assert(node_sum(head) == 4 && node_sum(tail) == 4);
+  *head = Node(10, Small::Ok(0));
+  assert(node_sum(head) == 11);
+  (*head).value = 20;
+  assert((*head).value == 20);
+  print_i32(node_sum(head)); print_nl();
+  box_free(head);
+  box_free(tail);
+
+  // Borrowed views and raw pointers.
+  i32 x = 10;
+  view mut i32 m = &mut x;
+  bump(m);
+  bump(m);
+  assert(x == 12);
+  i32[3] xs = [5, 6, 7];
+  view [i32] sl = &xs;
+  assert(first(sl) == 5);
+  view i32 e = ref_first(sl);
+  assert(*e == 5);
+  view [i32] sl2 = sl;
+  sl2[1] = 60;
+  assert(xs[1] == 60);
+  i32 acc = 0;
+  unchecked "raw pointers" {
+    ptr[i32] p = &x;
+    *p = *p + 1;
+    acc = *p;
+  }
+  assert(acc == 13);
+  print_i32(x); print_nl();
+  print_i32(xs[1]); print_nl();
+  print_bool(acc == 13); print_nl();
+  assert(str_len("ok") == 2usize);
+  return 0;
+}

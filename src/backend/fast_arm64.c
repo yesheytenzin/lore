@@ -9,15 +9,20 @@
  * instruction selection and diagnostics rather than routing to the direct
  * emitter.
  *
- * Supported core subset (64-bit word value model, AAPCS64 integer args):
- *   integers (i32/i64/u32/u64), bool, string literals/len/get, control flow,
- *   functions/calls (up to 8 register args + stack spill), globals, arrays,
- *   structs, arithmetic/comparisons with overflow/divzero/bounds/assert
- *   traps, print/println/eprint builtins, integral casts, fn addresses.
- * Unsupported operations (f64 arithmetic, enums, boxes, borrowed views/raw
- * pointers, shared runtime mode, DWARF) fail closed with a structured E0000
- * diagnostic naming the instruction; they never silently fall back to the
- * direct backend.  See docs/fast-arm64.md.
+ * Supported core subset (64-bit word value model, AAPCS64 integer + FP arg
+ * banks):
+ *   integers (i32/i64/u32/u64), bool, f64 (literals, scalar FP arithmetic
+ *   and comparisons, casts incl. f32 rounding, params/returns/aggregates),
+ *   string literals/len/get, control flow, functions/calls (up to 8 integer
+ *   and 8 FP register args + stack spill), globals, arrays, structs, enums
+ *   (declaration and compact word-packed layouts), Box cells, borrowed
+ *   views/raw pointers, arithmetic/comparisons with overflow/divzero/
+ *   bounds/assert/null traps, print/println/eprint builtins, integral casts,
+ *   fn addresses.
+ * Still unsupported: shared runtime mode, --emit=pie, DWARF debug sections
+ * and .eh_frame; those fail closed with a structured E0000 diagnostic (or a
+ * driver error for --emit=pie), never silently falling back to the direct
+ * backend.  See docs/fast-arm64.md.
  */
 #include "fast_arm64.h"
 
@@ -37,6 +42,11 @@
       return;                                                               \
     }                                                                       \
   } while (0)
+
+/* IEEE-754 bit patterns for f64<->integer cast range checks. */
+#define F64_2P63 UINT64_C(0x43e0000000000000)     /* +2^63 */
+#define F64_NEG_2P63 UINT64_C(0xc3e0000000000000) /* -2^63 */
+#define F64_2P64 UINT64_C(0x43f0000000000000)     /* +2^64 */
 
 typedef struct Buf { uint8_t *data; size_t len; size_t cap; } Buf;
 typedef enum DsSec { DS_DATA = 0, DS_BSS = 1 } DsSec;
@@ -402,6 +412,119 @@ static void e_asr_reg(Cg *cg, A64Reg rd, A64Reg rn, A64Reg rm) {
   TRY(cg, a64_asr_reg(cg->code, rd, rn, rm));
 }
 
+static void e_fmov_d_from_x(Cg *cg, A64DReg dd, A64Reg xn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fmov_d_from_x(cg->code, dd, xn));
+}
+
+static void e_fmov_x_from_d(Cg *cg, A64Reg xd, A64DReg dn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fmov_x_from_d(cg->code, xd, dn));
+}
+
+static void e_fadd(Cg *cg, A64DReg dd, A64DReg dn, A64DReg dm) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fadd(cg->code, dd, dn, dm));
+}
+
+static void e_fsub(Cg *cg, A64DReg dd, A64DReg dn, A64DReg dm) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fsub(cg->code, dd, dn, dm));
+}
+
+static void e_fmul(Cg *cg, A64DReg dd, A64DReg dn, A64DReg dm) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fmul(cg->code, dd, dn, dm));
+}
+
+static void e_fdiv(Cg *cg, A64DReg dd, A64DReg dn, A64DReg dm) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fdiv(cg->code, dd, dn, dm));
+}
+
+static void e_fneg(Cg *cg, A64DReg dd, A64DReg dn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fneg(cg->code, dd, dn));
+}
+
+static void e_fcmp(Cg *cg, A64DReg dn, A64DReg dm) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcmp(cg->code, dn, dm));
+}
+
+static void e_fcmp_zero(Cg *cg, A64DReg dn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcmp_zero(cg->code, dn));
+}
+
+static void e_fcsel(Cg *cg, A64DReg dd, A64DReg dn, A64DReg dm,
+                    A64Cond cond) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcsel(cg->code, dd, dn, dm, cond));
+}
+
+static void e_scvtf_d(Cg *cg, A64DReg dd, A64Reg xn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_scvtf_d(cg->code, dd, xn));
+}
+
+static void e_ucvtf_d(Cg *cg, A64DReg dd, A64Reg xn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_ucvtf_d(cg->code, dd, xn));
+}
+
+static void e_fcvtzs_x(Cg *cg, A64Reg xd, A64DReg dn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcvtzs_x(cg->code, xd, dn));
+}
+
+static void e_fcvtzu_x(Cg *cg, A64Reg xd, A64DReg dn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcvtzu_x(cg->code, xd, dn));
+}
+
+static void e_fcvt_d_from_s(Cg *cg, A64DReg dd, A64SReg sn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcvt_d_from_s(cg->code, dd, sn));
+}
+
+static void e_fcvt_s_from_d(Cg *cg, A64SReg sd, A64DReg dn) {
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_fcvt_s_from_d(cg->code, sd, dn));
+}
+
 static void e_cmp_reg(Cg *cg, A64Reg rn, A64Reg rm) {
   if (cg->failed) {
     return;
@@ -555,6 +678,32 @@ static void emit_st_off(Cg *cg, A64Reg rt, A64Reg rn, int64_t off) {
   }
   emit_addr_off(cg, A64_X16, rn, off);
   TRY(cg, a64_str_imm(cg->code, rt, A64_X16, 0u));
+}
+
+/* Load/store a 64-bit scalar FP value at [rn + off]; uses x16 as scratch if
+ * the offset does not fit the scaled 12-bit immediate. */
+static void emit_ld_d_off(Cg *cg, A64DReg dt, A64Reg rn, int64_t off) {
+  if (cg->failed) {
+    return;
+  }
+  if (off >= 0 && off <= 32760 && (off & 7) == 0) {
+    TRY(cg, a64_ldr_d_imm(cg->code, dt, rn, (uint32_t)off));
+    return;
+  }
+  emit_addr_off(cg, A64_X16, rn, off);
+  TRY(cg, a64_ldr_d_imm(cg->code, dt, A64_X16, 0u));
+}
+
+static void emit_st_d_off(Cg *cg, A64DReg dt, A64Reg rn, int64_t off) {
+  if (cg->failed) {
+    return;
+  }
+  if (off >= 0 && off <= 32760 && (off & 7) == 0) {
+    TRY(cg, a64_str_d_imm(cg->code, dt, rn, (uint32_t)off));
+    return;
+  }
+  emit_addr_off(cg, A64_X16, rn, off);
+  TRY(cg, a64_str_d_imm(cg->code, dt, A64_X16, 0u));
 }
 
 static void emit_sext32(Cg *cg, A64Reg rd, A64Reg rn) {
@@ -2746,6 +2895,35 @@ static void emit_store_stack(FnGen *g, size_t idx, A64Reg r) {
   emit_st_off(g->cg, r, A64_SP, (int64_t)fn_stack_off(g, idx));
 }
 
+/* f64 stack slots hold raw IEEE-754 bits, so they can be loaded/stored either
+ * through an integer register or directly into/from a D register. */
+static void emit_load_d_stack(FnGen *g, size_t idx, A64DReg r) {
+  emit_ld_d_off(g->cg, r, A64_SP, (int64_t)fn_stack_off(g, idx));
+}
+static void emit_store_d_stack(FnGen *g, size_t idx, A64DReg r) {
+  emit_st_d_off(g->cg, r, A64_SP, (int64_t)fn_stack_off(g, idx));
+}
+
+static uint32_t enum_variant_prefix(const LangIrModule *mod, uint32_t etype,
+                                    uint32_t variant) {
+  uint32_t prefix = 0;
+  const LangIrType *t = &mod->types[etype];
+  for (uint32_t v = 0; v < variant && v < t->n_variants; v++) {
+    prefix += t->variants[v].n_payload;
+  }
+  return prefix;
+}
+
+static uint32_t enum_total_payloads(const LangIrModule *mod,
+                                    uint32_t etype) {
+  uint32_t total = 0;
+  const LangIrType *t = &mod->types[etype];
+  for (uint32_t v = 0; v < t->n_variants; v++) {
+    total += t->variants[v].n_payload;
+  }
+  return total;
+}
+
 typedef struct FastIntTypes {
   int is64;
   int is_signed;
@@ -2767,6 +2945,88 @@ static void fast_canon(FnGen *g, FastIntTypes it, A64Reg rd) {
   } else {
     emit_zext32(g->cg, rd, rd);
   }
+}
+
+static int fast_cast_target_unsigned(uint32_t target_kind, uint32_t dst_type) {
+  switch (target_kind) {
+    case (uint32_t)LANG_TYPE_U8:
+    case (uint32_t)LANG_TYPE_U16:
+    case (uint32_t)LANG_TYPE_U32:
+    case (uint32_t)LANG_TYPE_U64:
+    case (uint32_t)LANG_TYPE_USIZE:
+      return 1;
+    case (uint32_t)LANG_TYPE_I8:
+    case (uint32_t)LANG_TYPE_I16:
+    case (uint32_t)LANG_TYPE_I32:
+    case (uint32_t)LANG_TYPE_I64:
+    case (uint32_t)LANG_TYPE_ISIZE:
+      return 0;
+    default:
+      return dst_type == LIR_T_U32 || dst_type == LIR_T_U64;
+  }
+}
+
+/* Convert the f64 bits in x9 to a 64-bit integer in x9 with hardware scalar
+ * FP instructions, matching Lang VM cast semantics: NaN, infinity and values
+ * outside [-2^63, 2^64) trap; signed targets map [2^63, 2^64) to INT64_MIN
+ * like x86 cvttsd2si; unsigned targets cover the full [0, 2^64) range. */
+static void emit_f64_to_int_fp(Cg *cg, int target_unsigned) {
+  if (cg->failed) {
+    return;
+  }
+  e_fmov_d_from_x(cg, A64_D0, A64_X9);
+  e_fcmp(cg, A64_D0, A64_D0);
+  emit_trap_if(cg, A64_COND_VS, cg->trap_cast); /* unordered (NaN) */
+  e_mov_imm(cg, A64_X10, F64_NEG_2P63);
+  e_fmov_d_from_x(cg, A64_D1, A64_X10);
+  e_fcmp(cg, A64_D0, A64_D1);
+  emit_trap_if(cg, A64_COND_MI, cg->trap_cast); /* < -2^63 */
+  e_mov_imm(cg, A64_X10, F64_2P64);
+  e_fmov_d_from_x(cg, A64_D2, A64_X10);
+  e_fcmp(cg, A64_D0, A64_D2);
+  emit_trap_if(cg, A64_COND_CS, cg->trap_cast); /* >= 2^64 */
+  if (target_unsigned) {
+    e_fcvtzu_x(cg, A64_X9, A64_D0);
+    return;
+  }
+  e_mov_imm(cg, A64_X10, F64_2P63);
+  e_fmov_d_from_x(cg, A64_D2, A64_X10);
+  e_fcmp(cg, A64_D0, A64_D2);
+  e_fcsel(cg, A64_D0, A64_D1, A64_D0, A64_COND_GE);
+  e_fcvtzs_x(cg, A64_X9, A64_D0);
+}
+
+/* Round the f64 bits in x9 to binary32 precision via the FP registers. */
+static void emit_f64_round_f32_fp(Cg *cg) {
+  e_fmov_d_from_x(cg, A64_D0, A64_X9);
+  e_fcvt_s_from_d(cg, A64_S0, A64_D0);
+  e_fcvt_d_from_s(cg, A64_D0, A64_S0);
+  e_fmov_x_from_d(cg, A64_X9, A64_D0);
+}
+
+/* Emit an f64 binary operation with hardware scalar FP instructions: the
+ * operands are loaded from their stack slots into d0/d1 and the result is
+ * stored back into the lhs slot. */
+static void emit_f64_binop(FnGen *g, LangIrOp op, size_t lhs_slot,
+                           size_t rhs_slot) {
+  Cg *cg = g->cg;
+  emit_load_d_stack(g, lhs_slot, A64_D0);
+  emit_load_d_stack(g, rhs_slot, A64_D1);
+  switch (op) {
+    case LIR_ADD:
+      e_fadd(cg, A64_D0, A64_D0, A64_D1);
+      break;
+    case LIR_SUB:
+      e_fsub(cg, A64_D0, A64_D0, A64_D1);
+      break;
+    case LIR_MUL:
+      e_fmul(cg, A64_D0, A64_D0, A64_D1);
+      break;
+    default:
+      e_fdiv(cg, A64_D0, A64_D0, A64_D1);
+      break;
+  }
+  emit_store_d_stack(g, lhs_slot, A64_D0);
 }
 
 static void emit_bounds_imm(Cg *cg, A64Reg idx, uint64_t len, A64Label trap) {
@@ -2945,7 +3205,23 @@ static void emit_compare(FnGen *g, const LangIrInstr *in, size_t lhs_slot,
   Cg *cg = g->cg;
   uint32_t type = in->type;
   if (type == LIR_T_F64) {
-    cg_unsupported(g, in, "f64 comparison");
+    /* fcmp sets NZCV to equal (Z=C=1), less (N=1), greater (C=1) or
+     * unordered (N=0,Z=0,C=1,V=1).  MI/LS/GT/GE are false for unordered,
+     * EQ is false and NE is true, matching the VM/x86 backends. */
+    emit_load_d_stack(g, lhs_slot, A64_D0);
+    emit_load_d_stack(g, rhs_slot, A64_D1);
+    e_fcmp(cg, A64_D0, A64_D1);
+    A64Cond cond = A64_COND_EQ;
+    switch (in->op) {
+      case LIR_EQ: cond = A64_COND_EQ; break;
+      case LIR_NE: cond = A64_COND_NE; break;
+      case LIR_LT: cond = A64_COND_MI; break;
+      case LIR_LE: cond = A64_COND_LS; break;
+      case LIR_GT: cond = A64_COND_GT; break;
+      default: cond = A64_COND_GE; break;
+    }
+    e_cset(cg, A64_X0, cond);
+    emit_store_stack(g, res_slot, A64_X0);
     return;
   }
   if (type == LIR_T_STR) {
@@ -3023,10 +3299,6 @@ static void emit_cast_value(FnGen *g, const LangIrInstr *in,
   uint32_t dst_type = in->type;
   uint32_t target_kind = in->a;
   int unchecked = (in->b & LANG_IR_CAST_UNCHECKED) != 0u;
-  if (src_type == LIR_T_F64 || dst_type == LIR_T_F64) {
-    cg_unsupported(g, in, "f64 cast");
-    return;
-  }
   LangTypeKind src_kind = lang_ir_cast_kind(g->mod, src_type, in->b);
   LangTypeKind dst_kind = lang_ir_cast_kind(g->mod, dst_type, target_kind);
   if (lang_type_kind_is_integer(src_kind) &&
@@ -3034,10 +3306,17 @@ static void emit_cast_value(FnGen *g, const LangIrInstr *in,
       !lang_integer_cast_lossless(src_kind, dst_kind)) {
     emit_int_cast_range_check(cg, src_kind, dst_kind);
   }
+  int src_is_f64 = src_type == LIR_T_F64;
+  int dst_is_f64 = dst_type == LIR_T_F64;
+  int target_unsigned = fast_cast_target_unsigned(target_kind, dst_type);
+
   if (target_kind == (uint32_t)LANG_TYPE_U8 ||
       target_kind == (uint32_t)LANG_TYPE_U16 ||
       target_kind == (uint32_t)LANG_TYPE_I8 ||
       target_kind == (uint32_t)LANG_TYPE_I16) {
+    if (src_is_f64) {
+      emit_f64_to_int_fp(cg, target_unsigned);
+    }
     if (target_kind == (uint32_t)LANG_TYPE_U8) {
       e_and_imm(cg, A64_X9, A64_X9, UINT64_C(0xff));
     } else if (target_kind == (uint32_t)LANG_TYPE_U16) {
@@ -3051,8 +3330,44 @@ static void emit_cast_value(FnGen *g, const LangIrInstr *in,
     }
     return;
   }
-  if (src_type == dst_type) {
+  if (src_type == dst_type &&
+      !(dst_is_f64 && target_kind == (uint32_t)LANG_TYPE_F32)) {
     return;
+  }
+  if (dst_is_f64) {
+    int f32_round = target_kind == (uint32_t)LANG_TYPE_F32;
+    if (src_is_f64) {
+      if (f32_round) {
+        emit_f64_round_f32_fp(cg);
+      }
+      return;
+    }
+    int src_signed = lang_ir_type_is_signed(g->mod, src_type);
+    /* scvtf/ucvtf convert the full 64-bit register; integer values are
+     * already canonical in x9 (i32 sign-extended, u32/bool zero-extended). */
+    if (src_type != LIR_T_BOOL && src_signed) {
+      e_scvtf_d(cg, A64_D0, A64_X9);
+    } else {
+      e_ucvtf_d(cg, A64_D0, A64_X9);
+    }
+    if (f32_round) {
+      e_fcvt_s_from_d(cg, A64_S0, A64_D0);
+      e_fcvt_d_from_s(cg, A64_D0, A64_S0);
+    }
+    e_fmov_x_from_d(cg, A64_X9, A64_D0);
+    return;
+  }
+  if (src_is_f64) {
+    if (dst_type == LIR_T_BOOL) {
+      /* Non-zero and ordered (NaN is false), like the VM conversion. */
+      e_fmov_d_from_x(cg, A64_D0, A64_X9);
+      e_fcmp_zero(cg, A64_D0);
+      e_cset(cg, A64_X9, A64_COND_NE);
+      e_cset(cg, A64_X10, A64_COND_VC);
+      e_and_reg(cg, A64_X9, A64_X9, A64_X10);
+      return;
+    }
+    emit_f64_to_int_fp(cg, target_unsigned);
   }
   if (dst_type == LIR_T_BOOL) {
     e_cmp_imm(cg, A64_X9, 0u, 0u);
@@ -3071,30 +3386,29 @@ static void emit_user_call(FnGen *g, const LangIrInstr *in, size_t d) {
     return;
   }
   const LangIrFunction *callee = &g->mod->funcs[in->a];
-  if (callee->ret_type == LIR_T_F64) {
-    cg_unsupported(g, in, "f64-returning call");
-    return;
-  }
-  for (size_t k = 0; k < callee->n_params; k++) {
-    uint32_t pt = callee->param_types != NULL ? callee->param_types[k]
-                                               : LIR_T_I64;
-    if (pt == LIR_T_F64) {
-      cg_unsupported(g, in, "f64 argument call");
-      return;
-    }
-  }
   size_t n = callee->n_params;
   size_t base = d - n;
   size_t gi = 0;
+  size_t fpi = 0;
   size_t spill = 0;
   int spilled = 0;
   for (size_t k = 0; k < n; k++) {
-    if (!spilled && gi < 8u) {
+    uint32_t pt = callee->param_types != NULL ? callee->param_types[k]
+                                               : LIR_T_I64;
+    if (!spilled && pt == LIR_T_F64) {
+      if (fpi < 8u) {
+        emit_load_d_stack(g, base + k, (A64DReg)fpi);
+        fpi++;
+        continue;
+      }
+      spilled = 1;
+    } else if (!spilled && gi < 8u) {
       emit_load_stack(g, base + k, k_arg_reg[gi]);
       gi++;
       continue;
+    } else {
+      spilled = 1;
     }
-    spilled = 1;
     emit_load_stack(g, base + k, A64_X9);
     emit_st_off(cg, A64_X9, A64_SP, (int64_t)(8u * spill));
     spill++;
@@ -3103,6 +3417,9 @@ static void emit_user_call(FnGen *g, const LangIrInstr *in, size_t d) {
   fn_symbol_name(g->mod, in->a, name, sizeof(name));
   e_bl_symbol(cg, name);
   if (callee->ret_type != LIR_T_VOID) {
+    if (callee->ret_type == LIR_T_F64) {
+      e_fmov_x_from_d(cg, A64_X0, A64_D0);
+    }
     emit_store_stack(g, base, A64_X0);
   }
 }
@@ -3173,7 +3490,6 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
   }
 }
 
-static void cg_issue_fn(Cg *cg, const LangIrFunction *fn, const char *msg);
 
 static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
   const LangIrFunction *fn = &mod->funcs[fi];
@@ -3211,18 +3527,25 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
   TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
   emit_adjust_sp(cg, g.framesize, 1);
   size_t gi = 0;
+  size_t fpi = 0;
   size_t spill = 0;
+  int spilled = 0;
   for (size_t k = 0; k < fn->n_params; k++) {
     uint32_t pt = fn->param_types != NULL ? fn->param_types[k] : LIR_T_I64;
-    if (pt == LIR_T_F64) {
-      g.pos = SIZE_MAX;
-      cg_unsupported(&g, &(LangIrInstr){0}, "f64 parameter");
-      goto cleanup;
-    }
-    if (gi < 8u) {
+    if (!spilled && pt == LIR_T_F64) {
+      if (fpi < 8u) {
+        e_fmov_x_from_d(cg, A64_X9, (A64DReg)fpi);
+        emit_store_local(&g, (uint32_t)k, A64_X9);
+        fpi++;
+        continue;
+      }
+      spilled = 1;
+    } else if (!spilled && gi < 8u) {
       emit_store_local(&g, (uint32_t)k, k_arg_reg[gi]);
       gi++;
       continue;
+    } else {
+      spilled = 1;
     }
     emit_ld_off(cg, A64_X9, A64_SP, (int64_t)fn_incoming_off(&g, spill));
     emit_store_local(&g, (uint32_t)k, A64_X9);
@@ -3266,6 +3589,13 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
         e_mov_imm(cg, A64_X9, in->u64 != 0u ? 1u : 0u);
         emit_store_stack(&g, d, A64_X9);
         break;
+      case LIR_PUSH_F64: {
+        uint64_t bits = 0;
+        memcpy(&bits, &in->f64, sizeof(bits));
+        e_mov_imm(cg, A64_X9, bits);
+        emit_store_stack(&g, d, A64_X9);
+        break;
+      }
       case LIR_PUSH_STR: {
         if (in->a >= mod->n_strings) {
           cg_fail(cg, "string index out of range");
@@ -3416,6 +3746,229 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
         emit_store_stack(&g, d - 2u, A64_X8);
         break;
       }
+      case LIR_BOX_NEW: {
+        e_mov_imm(cg, A64_X0, 8u);
+        emit_rt_alloc_call(cg);
+        e_mov_reg(cg, A64_X9, A64_X0);
+        emit_load_stack(&g, d - 1u, A64_X10);
+        TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      }
+      case LIR_BOX_GET:
+        emit_load_stack(&g, d - 1u, A64_X9);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      case LIR_BOX_SET:
+        emit_load_stack(&g, d - 2u, A64_X9);
+        emit_load_stack(&g, d - 1u, A64_X10);
+        TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+        emit_store_stack(&g, d - 2u, A64_X9);
+        break;
+      case LIR_BOX_FREE:
+        /* The freestanding fast slice never frees heap cells (bump allocator,
+         * same as the non-shared direct backend); nothing to emit. */
+        break;
+      case LIR_LADDR_LOCAL:
+        emit_addr_off(cg, A64_X9, A64_SP, (int64_t)fn_local_off(&g, in->a));
+        emit_store_stack(&g, d, A64_X9);
+        break;
+      case LIR_LADDR_GLOBAL: {
+        if (in->a >= mod->n_globals) {
+          cg_fail(cg, "global index out of range");
+          break;
+        }
+        char nm[64];
+        (void)snprintf(nm, sizeof(nm), "lang_global_%u", (unsigned)in->a);
+        e_adrp_add_symbol(cg, A64_X9, nm);
+        emit_store_stack(&g, d, A64_X9);
+        break;
+      }
+      case LIR_LFIELD_ADDR:
+        emit_load_stack(&g, d - 1u, A64_X9);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_addr_off(cg, A64_X9, A64_X9, (int64_t)(8u * (size_t)in->a));
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      case LIR_LARRAY_ADDR: {
+        if (in->type >= mod->n_types) {
+          cg_fail(cg, "invalid array type");
+          break;
+        }
+        const LangIrType *t = &mod->types[in->type];
+        uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+        emit_load_stack(&g, d - 2u, A64_X9);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_load_stack(&g, d - 1u, A64_X10);
+        emit_bounds_imm(cg, A64_X10, len, cg->trap_r0001);
+        e_lsl_imm(cg, A64_X10, A64_X10, 3u);
+        e_add_reg(cg, A64_X9, A64_X9, A64_X10);
+        emit_store_stack(&g, d - 2u, A64_X9);
+        break;
+      }
+      case LIR_PTR_LOAD:
+        emit_load_stack(&g, d - 1u, A64_X9);
+        e_cbz(cg, A64_X9, cg->trap_null);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      case LIR_PTR_STORE:
+        emit_load_stack(&g, d - 2u, A64_X9);
+        e_cbz(cg, A64_X9, cg->trap_null);
+        emit_load_stack(&g, d - 1u, A64_X10);
+        TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+        emit_store_stack(&g, d - 2u, A64_X10);
+        break;
+      case LIR_VIEW_NEW:
+        e_mov_imm(cg, A64_X0, 24u);
+        emit_rt_alloc_call(cg);
+        e_mov_reg(cg, A64_X9, A64_X0);
+        emit_load_stack(&g, d - 1u, A64_X10);
+        TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+        e_mov_imm(cg, A64_X11, (uint64_t)in->a);
+        emit_st_off(cg, A64_X11, A64_X9, 8);
+        e_mov_imm(cg, A64_X11, (uint64_t)in->b);
+        emit_st_off(cg, A64_X11, A64_X9, 16);
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      case LIR_VIEW_GET:
+        emit_load_stack(&g, d - 1u, A64_X9);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      case LIR_VIEW_SET:
+        emit_load_stack(&g, d - 2u, A64_X9);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_load_stack(&g, d - 1u, A64_X10);
+        TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+        emit_store_stack(&g, d - 2u, A64_X10);
+        break;
+      case LIR_VIEW_TARGET:
+        emit_load_stack(&g, d - 1u, A64_X9);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      case LIR_VIEW_INDEX_ADDR:
+      case LIR_VIEW_INDEX_GET:
+      case LIR_VIEW_INDEX_SET: {
+        size_t hslot = d - 3u;
+        size_t islot = d - 2u;
+        if (in->op != LIR_VIEW_INDEX_SET) {
+          hslot = d - 2u;
+          islot = d - 1u;
+        }
+        emit_load_stack(&g, hslot, A64_X9);
+        emit_load_stack(&g, islot, A64_X10);
+        emit_ld_off(cg, A64_X11, A64_X9, 8);
+        e_cmp_reg(cg, A64_X10, A64_X11);
+        emit_trap_if(cg, A64_COND_CS, cg->trap_r0001);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        e_lsl_imm(cg, A64_X10, A64_X10, 3u);
+        e_add_reg(cg, A64_X9, A64_X9, A64_X10);
+        if (in->op == LIR_VIEW_INDEX_ADDR) {
+          emit_store_stack(&g, hslot, A64_X9);
+        } else if (in->op == LIR_VIEW_INDEX_GET) {
+          TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+          emit_store_stack(&g, hslot, A64_X9);
+        } else {
+          emit_load_stack(&g, d - 1u, A64_X11);
+          TRY(cg, a64_str_imm(cg->code, A64_X11, A64_X9, 0u));
+          emit_store_stack(&g, hslot, A64_X11);
+        }
+        break;
+      }
+      case LIR_ENUM_NEW: {
+        uint32_t variant = in->a;
+        uint32_t payload = in->b;
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ENUM) {
+          cg_fail(cg, "invalid enum type");
+          break;
+        }
+        int packing = lang_ir_enum_packing(mod, in->type);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          uint64_t base = packing == LANG_IR_ENUM_PACK_BOOL
+                              ? ((uint64_t)variant << 1)
+                              : ((uint64_t)variant << 32);
+          e_mov_imm(cg, A64_X9, base);
+          if (payload == 1u) {
+            emit_load_stack(&g, d - 1u, A64_X11);
+            if (packing == LANG_IR_ENUM_PACK_BOOL ||
+                mod->types[in->type].variants[variant].payload_types[0] ==
+                    LIR_T_BOOL) {
+              e_and_imm(cg, A64_X11, A64_X11, 1u);
+            } else {
+              e_lsl_imm(cg, A64_X11, A64_X11, 32u);
+              e_lsr_imm(cg, A64_X11, A64_X11, 32u);
+            }
+            e_orr_reg(cg, A64_X9, A64_X9, A64_X11);
+          }
+          emit_store_stack(&g, d - (size_t)payload, A64_X9);
+          break;
+        }
+        uint32_t total_p = enum_total_payloads(mod, in->type);
+        uint32_t prefix = enum_variant_prefix(mod, in->type, variant);
+        uint64_t bytes = 8u * (uint64_t)(1u + total_p);
+        e_mov_imm(cg, A64_X0, bytes);
+        emit_rt_alloc_call(cg);
+        e_mov_reg(cg, A64_X9, A64_X0);
+        e_mov_imm(cg, A64_X10, (uint64_t)variant);
+        TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+        for (uint32_t k = 0; k < payload; k++) {
+          emit_load_stack(&g, d - (size_t)payload + (size_t)k, A64_X11);
+          emit_st_off(cg, A64_X11, A64_X9,
+                      (int64_t)(8u * (size_t)(1u + prefix + k)));
+        }
+        emit_store_stack(&g, d - (size_t)payload, A64_X9);
+        break;
+      }
+      case LIR_ENUM_TAG: {
+        int packing = lang_ir_enum_packing(mod, in->type);
+        emit_load_stack(&g, d - 1u, A64_X9);
+        if (packing == LANG_IR_ENUM_PACK_BOOL) {
+          e_lsr_imm(cg, A64_X9, A64_X9, 1u);
+        } else if (packing == LANG_IR_ENUM_PACK_WORD32) {
+          e_lsr_imm(cg, A64_X9, A64_X9, 32u);
+        } else {
+          TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+          emit_sext32(cg, A64_X9, A64_X9);
+        }
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      }
+      case LIR_ENUM_PAYLOAD: {
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ENUM) {
+          cg_fail(cg, "invalid enum type");
+          break;
+        }
+        int packing = lang_ir_enum_packing(mod, in->type);
+        emit_load_stack(&g, d - 1u, A64_X9);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          uint32_t pt = mod->types[in->type]
+                            .variants[in->a]
+                            .payload_types[in->b];
+          if (packing == LANG_IR_ENUM_PACK_BOOL || pt == LIR_T_BOOL) {
+            e_and_imm(cg, A64_X9, A64_X9, 1u);
+          } else if (pt == LIR_T_I32) {
+            e_lsl_imm(cg, A64_X9, A64_X9, 32u);
+            e_asr_imm(cg, A64_X9, A64_X9, 32u);
+          } else {
+            e_lsl_imm(cg, A64_X9, A64_X9, 32u);
+            e_lsr_imm(cg, A64_X9, A64_X9, 32u);
+          }
+          emit_store_stack(&g, d - 1u, A64_X9);
+          break;
+        }
+        uint32_t prefix = enum_variant_prefix(mod, in->type, in->a);
+        emit_ld_off(cg, A64_X9, A64_X9,
+                    (int64_t)(8u * (size_t)(1u + prefix + in->b)));
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      }
       case LIR_STR_LEN:
         emit_load_stack(&g, d - 1u, A64_X9);
         emit_str_len_call(cg, A64_X9, A64_X9);
@@ -3448,7 +4001,9 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
       }
       case LIR_NEG: {
         if (in->type == LIR_T_F64) {
-          cg_unsupported(&g, in, "f64 negation");
+          emit_load_d_stack(&g, d - 1u, A64_D0);
+          e_fneg(cg, A64_D0, A64_D0);
+          emit_store_d_stack(&g, d - 1u, A64_D0);
           break;
         }
         FastIntTypes it = fast_int_types(mod, in->type);
@@ -3496,6 +4051,8 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
           emit_load_stack(&g, d - 1u, A64_X1);
           e_bl_symbol(cg, "__lang_rt_str_concat");
           emit_store_stack(&g, d - 2u, A64_X0);
+        } else if (in->type == LIR_T_F64) {
+          emit_f64_binop(&g, in->op, d - 2u, d - 1u);
         } else {
           emit_load_stack(&g, d - 2u, A64_X9);
           emit_load_stack(&g, d - 1u, A64_X10);
@@ -3506,6 +4063,15 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
       case LIR_SUB:
       case LIR_MUL:
       case LIR_DIV:
+        if (in->type == LIR_T_F64) {
+          emit_f64_binop(&g, in->op, d - 2u, d - 1u);
+        } else {
+          emit_load_stack(&g, d - 2u, A64_X9);
+          emit_load_stack(&g, d - 1u, A64_X10);
+          emit_int_binop(&g, in);
+          emit_store_stack(&g, d - 2u, A64_X11);
+        }
+        break;
       case LIR_MOD:
       case LIR_BITAND:
       case LIR_BITOR:
@@ -3557,10 +4123,9 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
         break;
       case LIR_RET:
         if (in->type == LIR_T_F64) {
-          cg_unsupported(&g, in, "f64 return");
-          break;
-        }
-        if (in->type != LIR_T_VOID) {
+          emit_load_stack(&g, d - 1u, A64_X9);
+          e_fmov_d_from_x(cg, A64_D0, A64_X9);
+        } else if (in->type != LIR_T_VOID) {
           emit_load_stack(&g, d - 1u, A64_X0);
         }
         e_b(cg, g.epi_label);
@@ -3568,25 +4133,15 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
       default: {
         char what[96];
         (void)snprintf(what, sizeof(what), "opcode %d", (int)in->op);
-        if (in->op == LIR_PUSH_F64) {
-          cg_unsupported(&g, in, "f64 literals");
-        } else if (in->op >= LIR_BOX_NEW && in->op <= LIR_BOX_FREE) {
-          cg_unsupported(&g, in, "Box operations");
-        } else if (in->op >= LIR_LADDR_LOCAL &&
-                   in->op <= LIR_VIEW_INDEX_SET) {
-          cg_unsupported(&g, in, "borrowed views / raw pointers");
-        } else if (in->op >= LIR_ENUM_NEW && in->op <= LIR_ENUM_PAYLOAD) {
-          cg_unsupported(&g, in, "enum operations");
-        } else {
-          cg_unsupported(&g, in, what);
-        }
+        cg_unsupported(&g, in, what);
         break;
       }
     }
   }
   if (!cg->failed) {
     if (fn->ret_type == LIR_T_F64) {
-      cg_issue_fn(cg, fn, "fast arm64 backend: f64 return type unsupported");
+      e_mov_imm(cg, A64_X9, 0u);
+      e_fmov_d_from_x(cg, A64_D0, A64_X9);
     } else if (fn->ret_type != LIR_T_VOID) {
       e_mov_imm(cg, A64_X0, 0u);
     }
@@ -3604,17 +4159,6 @@ cleanup:
 /* ---------------------------------------------------------------------- */
 /* Runtime helper set (inline raw-syscall helpers, no libc)               */
 /* ---------------------------------------------------------------------- */
-
-static void cg_issue_fn(Cg *cg, const LangIrFunction *fn, const char *msg) {
-  if (!cg->failed) {
-    cg->failed = 1;
-    if (cg->issues != NULL) {
-      (void)lang_ir_issue_add(cg->issues, "E0000",
-                              fn != NULL ? fn->name : "?", SIZE_MAX, "%s",
-                              msg);
-    }
-  }
-}
 
 static void emit_runtime_helpers_fast(Cg *cg, const LangIrModule *mod) {
   emit_rt_init(cg, mod);

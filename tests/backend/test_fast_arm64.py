@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 LANG = ROOT / "build" / "lang"
 CORE = ROOT / "tests" / "backend" / "fast_arm64_core.lore"
+EXT = ROOT / "tests" / "backend" / "fast_arm64_ext.lore"
 QEMU = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
 
 
@@ -113,16 +114,58 @@ def main():
                     fail(f"{name}: fast/direct mismatch fast={fr.returncode} "
                          f"{fr.stdout!r} direct={dr.returncode} {dr.stdout!r}")
 
-        # Unsupported ops: structured E0000 diagnostic, no fallback.
-        unsupported = tmp / "unsupported.lore"
-        unsupported.write_text("fn main() -> i32 { f64 x = 1.5; return 0; }\n")
+        # Extended coverage (f64, enums, Box, views/raw pointers): parity with
+        # the direct AArch64 backend, no software-float helpers in the asm.
+        ext = tmp / "ext.fast"
+        build(EXT, ext, ["--backend=fast", "--target=aarch64"])
+        dext = tmp / "ext.direct"
+        build(EXT, dext, ["--backend=arm64"])
+        ext_expect = "6\n3\ntrue\n20\n11\n21\n13\n60\ntrue\n"
+        if QEMU:
+            fr = run([QEMU, ext])
+            dr = run([QEMU, dext])
+            if (fr.returncode, fr.stdout, fr.stderr) != \
+               (dr.returncode, dr.stdout, dr.stderr):
+                fail(f"qemu ext parity mismatch:\nfast={fr.returncode} "
+                     f"{fr.stdout!r} {fr.stderr!r}\ndirect={dr.returncode} "
+                     f"{dr.stdout!r} {dr.stderr!r}")
+            if fr.returncode != 0 or fr.stdout != ext_expect:
+                fail(f"unexpected ext output: {fr.returncode} {fr.stdout!r}")
+        extasm = tmp / "ext.s"
+        build(EXT, extasm, ["--backend=fast", "--target=aarch64",
+                            "--emit=asm"])
+        exttext = extasm.read_text()
+        if "__lang_rt_f64" in exttext:
+            fail("f64 lowering still uses software float helpers")
+        if "fadd" not in exttext or "fcmp" not in exttext:
+            fail("f64 lowering missing hardware FP instructions")
+
+        # VM fixtures that exercise the extended subset.
+        for src_path in (ROOT / "tests" / "conformance" / "views.lore",
+                         ROOT / "tests" / "conformance" / "ptr_pointer.lore",
+                         ROOT / "tests" / "vm" / "ptr_null.lore",
+                         ROOT / "tests" / "vm" / "box_recursive.lore",
+                         ROOT / "tests" / "vm" / "generic_traits.lore"):
+            fo = tmp / f"{src_path.stem}.fast"
+            do = tmp / f"{src_path.stem}.direct"
+            build(src_path, fo, ["--backend=fast", "--target=aarch64"])
+            build(src_path, do, ["--backend=arm64"])
+            if QEMU:
+                fr = run([QEMU, fo])
+                dr = run([QEMU, do])
+                if (fr.returncode, fr.stdout) != (dr.returncode, dr.stdout):
+                    fail(f"{src_path.name}: fast/direct mismatch "
+                         f"fast={fr.returncode} {fr.stdout!r} "
+                         f"direct={dr.returncode} {dr.stdout!r}")
+
+        # Still unsupported: shared runtime mode fails closed with E0000.
         res = run([LANG, "build", "--backend=fast", "--target=aarch64",
-                   unsupported, "-o", tmp / "unsupported"])
+                   "--runtime=shared", CORE, "-o", tmp / "core.shared"])
         if res.returncode == 0:
-            fail("f64 module unexpectedly built")
+            fail("shared runtime module unexpectedly built")
         if "E0000" not in res.stderr or "fast arm64 backend" not in res.stderr:
             fail(f"missing structured diagnostic: {res.stderr!r}")
-        if (tmp / "unsupported").exists():
+        if (tmp / "core.shared").exists():
             fail("failed build left an output file")
 
         # PIE remains unsupported for the fast arm64 slice (x86-64 fast intact).
