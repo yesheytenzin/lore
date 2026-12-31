@@ -1247,6 +1247,9 @@ static int cg_bss_alloc(Cg *cg, const char *name, size_t size,
   return cg_add_dsym(cg, name, DS_BSS, off, size);
 }
 
+static uint32_t fn_decl_line(const LangIrFunction *fn);
+static const char *cg_debug_source_name(Cg *cg, char *buf, size_t cap);
+
 static void cg_init_data(Cg *cg, const LangIrModule *mod) {
   for (size_t i = 0; i < mod->n_strings; i++) {
     char nm[64];
@@ -1271,6 +1274,38 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
     if (cg_bss_alloc(cg, nm, 16u, 8u) < 0) {
       return;
     }
+  }
+  for (size_t i = 0; i < mod->n_funcs; i++) {
+    const LangIrFunction *fn = &mod->funcs[i];
+    if (fn->is_extern) {
+      continue;
+    }
+    const char *fname = fn->name != NULL ? fn->name : "?";
+    char nm[64];
+    (void)snprintf(nm, sizeof(nm), "__lang_fname_%zu", i);
+    (void)cg_literal(cg, nm, fname, strlen(fname) + 1u);
+    char fbuf[512];
+    const char *file = cg_debug_source_name(cg, fbuf, sizeof(fbuf));
+    (void)snprintf(nm, sizeof(nm), "__lang_ffile_%zu", i);
+    (void)cg_literal(cg, nm, file, strlen(file) + 1u);
+    (void)snprintf(nm, sizeof(nm), "__lang_frame_%zu", i);
+    if (cg_bss_alloc(cg, nm, 32u, 8u) < 0) {
+      return;
+    }
+  }
+  if (!cg->shared_runtime) {
+    if (cg_bss_alloc(cg, "__lang_shadow_count", 8u, 8u) < 0) {
+      return;
+    }
+    if (cg_bss_alloc(cg, "__lang_shadow_frames", 2048u, 8u) < 0) {
+      return;
+    }
+    (void)cg_literal(cg, "__lang_bt_prefix", "  at ", 6u);
+    (void)cg_literal(cg, "__lang_bt_modsep", "::", 3u);
+    (void)cg_literal(cg, "__lang_bt_open", " (", 3u);
+    (void)cg_literal(cg, "__lang_bt_colon", ":", 2u);
+    (void)cg_literal(cg, "__lang_bt_close", ")\n", 3u);
+    (void)cg_literal(cg, "__lang_bt_null", "?", 2u);
   }
   for (size_t i = 0; i < mod->n_globals; i++) {
     char nm[64];
@@ -3836,6 +3871,25 @@ static int build_lex_blocks(const LangIrFunction *fn,
   *out_n = 1u;
   return 0;
 }
+static void emit_frame_push(Cg *cg, size_t fi) {
+  if (cg->failed) {
+    return;
+  }
+  char nm[64];
+  (void)snprintf(nm, sizeof(nm), "__lang_frame_%zu", fi);
+  e_adrp_add_symbol(cg, A64_X0, nm);
+  e_bl_symbol(cg, cg->shared_runtime ? "lang_rt_frame_push"
+                                     : "__lang_frame_push");
+}
+
+static void emit_frame_pop(Cg *cg) {
+  if (cg->failed) {
+    return;
+  }
+  e_bl_symbol(cg, cg->shared_runtime ? "lang_rt_frame_pop"
+                                     : "__lang_frame_pop");
+}
+
 static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
   const LangIrFunction *fn = &mod->funcs[fi];
   FnGen g;
@@ -3921,6 +3975,7 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
     emit_store_local(&g, (uint32_t)k, A64_X9);
     spill++;
   }
+  emit_frame_push(cg, fi);
   for (size_t pos = 0; pos < fn->n_instrs && !cg->failed; pos++) {
     size_t d = g.an.depth[pos];
     if (d == SIZE_MAX) {
@@ -4477,6 +4532,7 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         emit_builtin_call(&g, in, d);
         break;
       case LIR_RET:
+        emit_frame_pop(cg);
         if (in->type == LIR_T_F64) {
           emit_load_stack(&g, d - 1u, A64_X9);
           e_fmov_d_from_x(cg, A64_D0, A64_X9);
@@ -4504,6 +4560,7 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
     }
   }
   if (!cg->failed) {
+    emit_frame_pop(cg);
     if (fn->ret_type == LIR_T_VOID) {
       /* leave x0 unspecified like the direct x86-64 backend */
     } else if (fn->ret_type == LIR_T_F64) {
@@ -4572,6 +4629,33 @@ static void emit_rt_init(Cg *cg, const LangIrModule *mod) {
     TRY(cg, a64_str_imm(cg->code, A64_X9, A64_X10, 0u));
     e_mov_imm(cg, A64_X11, (uint64_t)mod->strings[i].len);
     TRY(cg, a64_str_imm(cg->code, A64_X11, A64_X10, 8u));
+  }
+  for (size_t i = 0; i < mod->n_funcs; i++) {
+    const LangIrFunction *fn = &mod->funcs[i];
+    if (fn->is_extern) {
+      continue;
+    }
+    char fname[64];
+    char ffile[64];
+    char fdesc[64];
+    (void)snprintf(fname, sizeof(fname), "__lang_fname_%zu", i);
+    (void)snprintf(ffile, sizeof(ffile), "__lang_ffile_%zu", i);
+    (void)snprintf(fdesc, sizeof(fdesc), "__lang_frame_%zu", i);
+    e_adrp_add_symbol(cg, A64_X9, fname);
+    e_adrp_add_symbol(cg, A64_X10, fdesc);
+    TRY(cg, a64_str_imm(cg->code, A64_X9, A64_X10, 0u));
+    e_adrp_add_symbol(cg, A64_X9, ffile);
+    TRY(cg, a64_str_imm(cg->code, A64_X9, A64_X10, 8u));
+    uint32_t line = fn_decl_line(fn);
+    uint32_t col = 1u;
+    for (size_t k = 0; k < fn->n_instrs; k++) {
+      if (fn->instrs[k].line == line && fn->instrs[k].col != 0u) {
+        col = fn->instrs[k].col;
+        break;
+      }
+    }
+    e_mov_imm(cg, A64_X11, ((uint64_t)col << 32) | (uint64_t)line);
+    TRY(cg, a64_str_imm(cg->code, A64_X11, A64_X10, 24u));
   }
   e_ret(cg);
 }
@@ -4926,9 +5010,210 @@ static void emit_rt_str_concat(Cg *cg) {
 
 /* f64 operations are lowered inline to scalar FP/SIMD instructions, so no
  * floating-point runtime helpers are emitted. */
+static void emit_byte_load(Cg *cg, A64Reg dst, A64Reg addr, A64Reg t1,
+                           A64Reg t2) {
+  e_and_imm(cg, t1, addr, UINT64_C(7));
+  e_lsl_imm(cg, t1, t1, 3u);
+  e_lsr_imm(cg, t2, addr, 3u);
+  e_lsl_imm(cg, t2, t2, 3u);
+  TRY(cg, a64_ldr_imm(cg->code, dst, t2, 0u));
+  e_lsr_reg(cg, dst, dst, t1);
+  e_and_imm(cg, dst, dst, UINT64_C(0xff));
+}
+
+static void emit_byte_store(Cg *cg, A64Reg addr, A64Reg val, A64Reg t1,
+                            A64Reg t2, A64Reg oldw, A64Reg mask) {
+  e_and_imm(cg, t1, addr, UINT64_C(7));
+  e_lsl_imm(cg, t1, t1, 3u);
+  e_lsr_imm(cg, t2, addr, 3u);
+  e_lsl_imm(cg, t2, t2, 3u);
+  TRY(cg, a64_ldr_imm(cg->code, oldw, t2, 0u));
+  e_mov_imm(cg, mask, UINT64_C(0xff));
+  e_lsl_reg(cg, mask, mask, t1);
+  e_not(cg, mask, mask);
+  e_and_reg(cg, oldw, oldw, mask);
+  e_lsl_reg(cg, val, val, t1);
+  e_orr_reg(cg, oldw, oldw, val);
+  TRY(cg, a64_str_imm(cg->code, oldw, t2, 0u));
+}
+
+static void emit_rt_bt_cstr(Cg *cg) {
+  (void)cg_begin_code(cg, "__lang_bt_cstr", 0, 1);
+  A64Label ret = cg_new_label(cg);
+  A64Label loop = cg_new_label(cg);
+  A64Label have = cg_new_label(cg);
+  if (cg->failed) {
+    return;
+  }
+  e_cbz(cg, A64_X1, ret);
+  e_mov_reg(cg, A64_X2, A64_X1);
+  bind_label(cg, loop);
+  emit_byte_load(cg, A64_X9, A64_X2, A64_X10, A64_X11);
+  e_cbz(cg, A64_X9, have);
+  e_add_imm(cg, A64_X2, A64_X2, 1u, 0u);
+  e_b(cg, loop);
+  bind_label(cg, have);
+  e_sub_reg(cg, A64_X2, A64_X2, A64_X1);
+  e_mov_imm(cg, A64_X8, 64u);
+  e_svc(cg, 0u);
+  bind_label(cg, ret);
+  e_ret(cg);
+}
+
+static void emit_rt_bt_dec(Cg *cg) {
+  (void)cg_begin_code(cg, "__lang_bt_dec", 0, 1);
+  A64Label loop = cg_new_label(cg);
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
+  e_add_imm(cg, A64_X29, A64_SP, 0u, 0u);
+  TRY(cg, a64_stp_pre(cg->code, A64_X19, A64_X20, A64_SP, -16));
+  e_sub_imm(cg, A64_SP, A64_SP, 32u, 0u);
+  e_mov_reg(cg, A64_X19, A64_X0);
+  e_add_imm(cg, A64_X9, A64_SP, 32u, 0u);
+  e_mov_reg(cg, A64_X10, A64_X9);
+  e_mov_imm(cg, A64_X11, 10u);
+  bind_label(cg, loop);
+  e_udiv(cg, A64_X12, A64_X1, A64_X11);
+  e_mul(cg, A64_X13, A64_X12, A64_X11);
+  e_sub_reg(cg, A64_X14, A64_X1, A64_X13);
+  e_add_imm(cg, A64_X14, A64_X14, 48u, 0u);
+  e_sub_imm(cg, A64_X10, A64_X10, 1u, 0u);
+  emit_byte_store(cg, A64_X10, A64_X14, A64_X15, A64_X16, A64_X17, A64_X20);
+  e_mov_reg(cg, A64_X1, A64_X12);
+  e_cbnz(cg, A64_X1, loop);
+  e_mov_reg(cg, A64_X0, A64_X19);
+  e_mov_reg(cg, A64_X1, A64_X10);
+  e_sub_reg(cg, A64_X2, A64_X9, A64_X10);
+  e_mov_imm(cg, A64_X8, 64u);
+  e_svc(cg, 0u);
+  e_add_imm(cg, A64_SP, A64_SP, 32u, 0u);
+  TRY(cg, a64_ldp_post(cg->code, A64_X19, A64_X20, A64_SP, 16));
+  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
+  e_ret(cg);
+}
+
+static void emit_inline_frame_helpers(Cg *cg) {
+  /* __lang_frame_push(x0) */
+  (void)cg_begin_code(cg, "__lang_frame_push", 0, 1);
+  A64Label push_ret = cg_new_label(cg);
+  if (cg->failed) {
+    return;
+  }
+  e_cbz(cg, A64_X0, push_ret);
+  e_adrp_add_symbol(cg, A64_X9, "__lang_shadow_count");
+  TRY(cg, a64_ldr_imm(cg->code, A64_X10, A64_X9, 0u));
+  e_mov_imm(cg, A64_X11, 2048u);
+  e_cmp_reg(cg, A64_X10, A64_X11);
+  e_b_cond(cg, A64_COND_CS, push_ret);
+  e_adrp_add_symbol(cg, A64_X11, "__lang_shadow_frames");
+  e_add_reg(cg, A64_X11, A64_X11, A64_X10);
+  TRY(cg, a64_str_imm(cg->code, A64_X0, A64_X11, 0u));
+  e_add_imm(cg, A64_X10, A64_X10, 8u, 0u);
+  TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+  bind_label(cg, push_ret);
+  e_ret(cg);
+
+  /* __lang_frame_pop() */
+  (void)cg_begin_code(cg, "__lang_frame_pop", 0, 1);
+  A64Label pop_ret = cg_new_label(cg);
+  if (cg->failed) {
+    return;
+  }
+  e_adrp_add_symbol(cg, A64_X9, "__lang_shadow_count");
+  TRY(cg, a64_ldr_imm(cg->code, A64_X10, A64_X9, 0u));
+  e_cbz(cg, A64_X10, pop_ret);
+  e_sub_imm(cg, A64_X10, A64_X10, 8u, 0u);
+  TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+  bind_label(cg, pop_ret);
+  e_ret(cg);
+
+  emit_rt_bt_cstr(cg);
+  emit_rt_bt_dec(cg);
+
+  /* __lang_bt_print(x0=fd) */
+  (void)cg_begin_code(cg, "__lang_bt_print", 0, 1);
+  A64Label loop = cg_new_label(cg);
+  A64Label done = cg_new_label(cg);
+  A64Label no_mod = cg_new_label(cg);
+  A64Label have_func = cg_new_label(cg);
+  A64Label have_file = cg_new_label(cg);
+  if (cg->failed) {
+    return;
+  }
+  TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
+  e_add_imm(cg, A64_X29, A64_SP, 0u, 0u);
+  TRY(cg, a64_stp_pre(cg->code, A64_X19, A64_X20, A64_SP, -16));
+  TRY(cg, a64_stp_pre(cg->code, A64_X21, A64_X22, A64_SP, -16));
+  e_mov_reg(cg, A64_X19, A64_X0);
+  e_adrp_add_symbol(cg, A64_X9, "__lang_shadow_count");
+  TRY(cg, a64_ldr_imm(cg->code, A64_X20, A64_X9, 0u));
+  e_cbz(cg, A64_X20, done);
+  e_adrp_add_symbol(cg, A64_X21, "__lang_shadow_frames");
+  bind_label(cg, loop);
+  e_sub_imm(cg, A64_X20, A64_X20, 8u, 0u);
+  e_add_reg(cg, A64_X9, A64_X21, A64_X20);
+  TRY(cg, a64_ldr_imm(cg->code, A64_X22, A64_X9, 0u));
+  e_mov_reg(cg, A64_X0, A64_X19);
+  e_adrp_add_symbol(cg, A64_X1, "__lang_bt_prefix");
+  e_bl_symbol(cg, "__lang_bt_cstr");
+  TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X22, 16u));
+  e_cbz(cg, A64_X9, no_mod);
+  emit_byte_load(cg, A64_X10, A64_X9, A64_X11, A64_X12);
+  e_cbz(cg, A64_X10, no_mod);
+  e_mov_reg(cg, A64_X0, A64_X19);
+  TRY(cg, a64_ldr_imm(cg->code, A64_X1, A64_X22, 16u));
+  e_bl_symbol(cg, "__lang_bt_cstr");
+  e_mov_reg(cg, A64_X0, A64_X19);
+  e_adrp_add_symbol(cg, A64_X1, "__lang_bt_modsep");
+  e_bl_symbol(cg, "__lang_bt_cstr");
+  bind_label(cg, no_mod);
+  TRY(cg, a64_ldr_imm(cg->code, A64_X1, A64_X22, 0u));
+  e_cbnz(cg, A64_X1, have_func);
+  e_adrp_add_symbol(cg, A64_X1, "__lang_bt_null");
+  bind_label(cg, have_func);
+  e_mov_reg(cg, A64_X0, A64_X19);
+  e_bl_symbol(cg, "__lang_bt_cstr");
+  e_mov_reg(cg, A64_X0, A64_X19);
+  e_adrp_add_symbol(cg, A64_X1, "__lang_bt_open");
+  e_bl_symbol(cg, "__lang_bt_cstr");
+  TRY(cg, a64_ldr_imm(cg->code, A64_X1, A64_X22, 8u));
+  e_cbnz(cg, A64_X1, have_file);
+  e_adrp_add_symbol(cg, A64_X1, "__lang_bt_null");
+  bind_label(cg, have_file);
+  e_mov_reg(cg, A64_X0, A64_X19);
+  e_bl_symbol(cg, "__lang_bt_cstr");
+  e_mov_reg(cg, A64_X0, A64_X19);
+  e_adrp_add_symbol(cg, A64_X1, "__lang_bt_colon");
+  e_bl_symbol(cg, "__lang_bt_cstr");
+  e_mov_reg(cg, A64_X0, A64_X19);
+  TRY(cg, a64_ldr_imm(cg->code, A64_X1, A64_X22, 24u));
+  e_lsl_imm(cg, A64_X1, A64_X1, 32u);
+  e_lsr_imm(cg, A64_X1, A64_X1, 32u);
+  e_bl_symbol(cg, "__lang_bt_dec");
+  e_mov_reg(cg, A64_X0, A64_X19);
+  e_adrp_add_symbol(cg, A64_X1, "__lang_bt_colon");
+  e_bl_symbol(cg, "__lang_bt_cstr");
+  e_mov_reg(cg, A64_X0, A64_X19);
+  TRY(cg, a64_ldr_imm(cg->code, A64_X1, A64_X22, 24u));
+  e_lsr_imm(cg, A64_X1, A64_X1, 32u);
+  e_bl_symbol(cg, "__lang_bt_dec");
+  e_mov_reg(cg, A64_X0, A64_X19);
+  e_adrp_add_symbol(cg, A64_X1, "__lang_bt_close");
+  e_bl_symbol(cg, "__lang_bt_cstr");
+  e_cbnz(cg, A64_X20, loop);
+  bind_label(cg, done);
+  TRY(cg, a64_ldp_post(cg->code, A64_X21, A64_X22, A64_SP, 16));
+  TRY(cg, a64_ldp_post(cg->code, A64_X19, A64_X20, A64_SP, 16));
+  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
+  e_ret(cg);
+}
+
 static void emit_runtime_helpers(Cg *cg, const LangIrModule *mod) {
   emit_rt_init(cg, mod);
   if (!cg->shared_runtime) {
+    emit_inline_frame_helpers(cg);
     emit_rt_alloc(cg);
     emit_rt_memcpy(cg);
     emit_rt_print_u64(cg);
@@ -4950,6 +5235,8 @@ static void emit_trap_block(Cg *cg, A64Label label, const char *msg_symbol,
                             uint64_t msg_len, uint64_t exit_code) {
   bind_label(cg, label);
   emit_write_literal(cg, msg_symbol, msg_len, 2u);
+  e_mov_imm(cg, A64_X0, 2u);
+  e_bl_symbol(cg, "__lang_bt_print");
   e_mov_imm(cg, A64_X0, exit_code);
   e_mov_imm(cg, A64_X8, 94u);
   e_svc(cg, 0u);
