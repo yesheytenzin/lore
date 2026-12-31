@@ -616,10 +616,11 @@ indirection.
 ## Limitations / next steps
 
 - **CLI emit targets:** `lang build --backend=fast` supports executables and
-  `--emit=asm` / `--emit=obj` (with `-o PATH` or stdout, deterministic,
-  0644 for asm/object). `--emit=ir`, `--emit=elf` (use plain executable build)
-  and `--emit=pie` remain rejected with exit status 2 for the fast backend;
-  `--backend=direct` covers those targets.
+  `--emit=ir` / `--emit=asm` / `--emit=obj` / `--emit=elf` / `--emit=pie`
+  (with `-o PATH` or stdout; deterministic; 0644 for IR/asm/object, 0755 for
+  executable/ELF/PIE). `--emit=pie` emits the fast relocatable object and
+  links it through the built-in linker as a self-relocating static PIE;
+  `--emit=elf` writes the freestanding fast executable image.
 - **Object startup / init:** `--emit=obj` and `fast_dev_emit_object()` omit
   `_start` (matching direct objects) and rely on `lang link` synthesising a
   startup that calls `main`; a module with an `init` hook should use

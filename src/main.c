@@ -510,8 +510,8 @@ static int cmd_run(int argc, char **argv) {
 /* `lang build --emit=pie`: emit a direct x86-64 relocatable object to a
  * temporary file, then link it into a deterministic static PIE executable
  * with the built-in linker. */
-static int emit_direct_pie_to(const char *path, int opt_level, int json,
-                              int min_size, const char *out_path) {
+static int emit_pie_to(const char *path, int opt_level, int json,
+                       int min_size, const char *out_path, int fast) {
   char tmpl[] = "/tmp/lang-pie-XXXXXX";
   int fd = mkstemp(tmpl);
   if (fd < 0) {
@@ -526,8 +526,11 @@ static int emit_direct_pie_to(const char *path, int opt_level, int json,
             strerror(saved));
     return 1;
   }
-  int erc = lang_emit_obj_file_opts_path(path, opt_level, json, min_size,
-                                         tmpl);
+  int erc = fast
+                ? lang_emit_fast_obj_file_opts_path(path, opt_level, json,
+                                                    min_size, tmpl)
+                : lang_emit_obj_file_opts_path(path, opt_level, json,
+                                                min_size, tmpl);
   if (erc != 0) {
     (void)unlink(tmpl);
     return erc;
@@ -912,20 +915,6 @@ static int cmd_build(int argc, char **argv) {
               emit);
       return 2;
     }
-    if (strcmp(be, "fast") == 0 && strcmp(emit, "asm") != 0 &&
-        strcmp(emit, "obj") != 0) {
-      fprintf(stderr,
-              "lang: error: --emit=%s is not supported with --backend=fast "
-              "(fast backend supports --emit=asm|obj and executables only)\n",
-              emit);
-      return 2;
-    }
-    if (strcmp(be, "arm64") == 0 && strcmp(emit, "ir") == 0) {
-      fprintf(stderr,
-              "lang: error: --emit=ir is not supported with --backend=arm64 "
-              "(use --emit=asm|obj|elf)\n");
-      return 2;
-    }
     if (strcmp(be, "arm64") == 0 && strcmp(emit, "pie") == 0) {
       fprintf(stderr,
               "lang: error: --emit=pie is not supported with --backend=arm64 "
@@ -958,8 +947,13 @@ static int cmd_build(int argc, char **argv) {
       if (strcmp(emit, "asm") == 0) {
         erc = lang_emit_fast_asm_file_opts_path(path, opt, json, min_size,
                                                 out);
-      } else {
+      } else if (strcmp(emit, "obj") == 0) {
         erc = lang_emit_fast_obj_file_opts_path(path, opt, json, min_size,
+                                                out);
+      } else if (strcmp(emit, "pie") == 0) {
+        erc = emit_pie_to(path, opt, json, min_size, out, 1);
+      } else {
+        erc = lang_emit_fast_elf_file_opts_path(path, opt, json, min_size,
                                                 out);
       }
     } else if (strcmp(emit, "asm") == 0) {
@@ -967,7 +961,7 @@ static int cmd_build(int argc, char **argv) {
     } else if (strcmp(emit, "obj") == 0) {
       erc = lang_emit_obj_file_opts_path(path, opt, json, min_size, out);
     } else if (strcmp(emit, "pie") == 0) {
-      erc = emit_direct_pie_to(path, opt, json, min_size, out);
+      erc = emit_pie_to(path, opt, json, min_size, out, 0);
     } else {
       erc = lang_emit_elf_file_opts_path(path, opt, json, min_size, out);
     }

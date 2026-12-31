@@ -2502,6 +2502,42 @@ int lang_emit_fast_obj_file_opts_path(const char *path, int opt_level,
   return wrc;
 }
 
+int lang_emit_fast_elf_file_opts_path(const char *path, int opt_level,
+                                      int json, int min_size,
+                                      const char *out_path) {
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  int same = reject_same_path(path, out_path);
+  if (same != 0) {
+    return same;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int erc = fast_dev_emit_executable(irm, &buf, &len, &issues);
+  int wrc = 0;
+  if (erc != 0) {
+    int drc = print_issues(&issues, path, json);
+    wrc = drc != 0 ? drc : 1;
+  } else if (out_path == NULL) {
+    wrc = write_stdout_bytes(buf, len, "executable");
+  } else {
+    wrc = atomic_write_buffer(out_path, buf, len, 0755u, "executable");
+  }
+  fast_dev_free(buf);
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  return wrc;
+}
+
 /* ---------------------------------------------------------------------- */
 /* Native execution helpers                                               */
 /* ---------------------------------------------------------------------- */

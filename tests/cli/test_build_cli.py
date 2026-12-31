@@ -358,6 +358,33 @@ def test_fast_emit_targets() -> None:
         check(exe.returncode == 0 and exe.stdout == "ok\n",
               f"linked fast obj failed: rc={exe.returncode} "
               f"out={exe.stdout!r} err={exe.stderr!r}")
+
+        # Fast --emit=ir / --emit=elf / --emit=pie are supported too.
+        ir_out = tmp / "fast.ir"
+        res = run([LANG, "build", "--backend=fast", "--emit=ir", src,
+                   "-o", ir_out], tmp)
+        check(res.returncode == 0 and ir_out.read_text().startswith("ir v1"),
+              f"fast emit=ir failed: rc={res.returncode} err={res.stderr!r}")
+        arm_ir = tmp / "arm.ir"
+        res = run([LANG, "build", "--backend=arm64", "--emit=ir", src,
+                   "-o", arm_ir], tmp)
+        check(res.returncode == 0 and arm_ir.read_text().startswith("ir v1"),
+              f"arm64 emit=ir failed: rc={res.returncode} err={res.stderr!r}")
+        for emit, want_type in (("elf", "EXEC"), ("pie", "DYN")):
+            out = tmp / f"fast.{emit}"
+            res = run([LANG, "build", "--backend=fast", f"--emit={emit}",
+                       src, "-o", out], tmp)
+            check(res.returncode == 0,
+                  f"fast emit={emit} failed: rc={res.returncode} "
+                  f"err={res.stderr!r}")
+            hdr = run(["readelf", "-h", out], tmp)
+            check(want_type in hdr.stdout, hdr.stdout)
+            ran = run([out], tmp)
+            check(ran.returncode == 0 and ran.stdout == "ok\n",
+                  f"fast emit={emit} output failed: rc={ran.returncode} "
+                  f"out={ran.stdout!r} err={ran.stderr!r}")
+            check(stat.S_IMODE(out.stat().st_mode) == 0o755,
+                  f"fast emit={emit} output mode is not 0755")
         check_no_temp_files(tmp)
 
 
@@ -423,10 +450,6 @@ def test_flag_combinations() -> None:
             (["--backend=llvm", "--target=riscv"], "unknown target"),
             (["--backend=llvm", "--llvm-target=bogus"], "unknown target"),
             (["--backend=llvm", "--emit=ir"], "not supported with --backend=llvm"),
-            (["--backend=fast", "--emit=ir"], "not supported with --backend=fast"),
-            (["--backend=fast", "--emit=elf"], "not supported with --backend=fast"),
-            (["--backend=fast", "--emit=pie"], "not supported with --backend=fast"),
-            (["--backend=arm64", "--emit=ir"], "not supported with --backend=arm64"),
             (["--backend=bogus"], "unknown backend"),
             (["--emit=bogus"], "unknown --emit target"),
         ]
