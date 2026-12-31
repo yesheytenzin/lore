@@ -138,6 +138,7 @@ The main entry points:
 | `const char *lang_llvm_pipeline_output_name(LangLlvmOutputKind output)` | Stable output names: `executable`, `object`, `assembly`, `ir`, `unknown`. |
 | `int lang_llvm_pipeline_build_module(const LangIrModule *mod, const char *out_path, const LangLlvmPipelineOptions *options, LangLlvmPipelineReport *report)` | Emit IR with `lang_emit_llvm` and build an executable. The module is not modified. |
 | `int lang_llvm_pipeline_build_path(const char *input_path, const char *out_path, const LangLlvmPipelineOptions *options, LangLlvmPipelineReport *report)` | Build from a Lang source file or textual LLVM IR (`input_kind`). |
+| `int lang_llvm_pipeline_link(const char *const *input_paths, size_t input_count, const char *out_path, const LangLlvmPipelineOptions *options, LangLlvmPipelineReport *report)` | Multi-module/static-library link: link object/archive/shared-library/LLVM-IR inputs in caller order with the shared runtime, optional LTO and explicit AArch64 lld. `lang_llvm_pipeline_build_multi` is an alias. |
 | `void lang_llvm_pipeline_report_print(FILE *out, const LangLlvmPipelineReport *report, int json)` | Print a one-line human summary or a deterministic `schema_version` 1 JSON object. |
 
 ### Input selection
@@ -163,7 +164,7 @@ into the final executable.
 |---|---|
 | `opt_level` | LLVM optimization level `0..3`; `-O<n>` is passed to clang. For source input it also drives `lang_ir_optimize_module` (`>= 1`). |
 | `output_kind` | `LANG_LLVM_OUTPUT_EXECUTABLE` (default), `LANG_LLVM_OUTPUT_OBJECT`, `LANG_LLVM_OUTPUT_ASSEMBLY`, or `LANG_LLVM_OUTPUT_IR`. Invalid values return `2`. Object/assembly outputs run `clang -c`/`clang -S` on the emitted IR without linking the runtime or running BOLT/PGO training; IR output installs the emitted textual LLVM IR verbatim (see "Output kinds"). |
-| `target` | `LANG_LLVM_TARGET_X86_64` (default) or `LANG_LLVM_TARGET_AARCH64`. Invalid enum values return `2`. AArch64 selects `librt_arm64.S`, `--target=aarch64-linux-gnu -nostdlib -ffreestanding -static`, the generated `_start` stub, and `--ld-path=<lld>` when lld is found. |
+| `target` | `LANG_LLVM_TARGET_X86_64` (default) or `LANG_LLVM_TARGET_AARCH64`. Invalid enum values return `2`. AArch64 selects `librt_arm64.S`, `--target=aarch64-linux-gnu -nostdlib -ffreestanding -static`, the generated `_start` stub, and `--ld-path=<lld>` when lld is found. Emitted IR uses an explicit host-independent target triple (`x86_64-pc-linux-gnu` / `aarch64-unknown-linux-gnu`) via `LANG_LLVM_EMIT_TARGET_*` flags, so `--target=aarch64 --emit=ir` works on an x86-64 host. When no AArch64 linker is found, the pipeline prints a warning naming `ld.lld`/`LANG_LLVM_LLD` and relies on clang's default cross linker. |
 | `input_kind` | Input classification as above. |
 | `lto` | Pass `-flto` to clang/clang link. |
 | `pgo_mode` | `NONE`, `GENERATE` (`-fprofile-instr-generate`), or `USE` (`-fprofile-instr-use=<profile>`). |
@@ -239,7 +240,10 @@ The human one-line summary starts with
   (`--emit=asm`): the emitted IR (still containing debug metadata) is
   compiled with `clang -c` / `clang -S`. The runtime is not assembled or
   linked, BOLT is not run and PGO training is rejected (`bolt`/`pgo_train`
-  return `2`). Output files are installed with mode `0644`.
+  return `2`). Missing/unreadable PGO-use profiles report `fallback`, missing
+  AutoFDO samples report `skipped`, and clang failures with LTO/PGO/AutoFDO
+  retry without that optional stage with `fallback` status. Output files are
+  installed with mode `0644`.
 - `LANG_LLVM_OUTPUT_IR` (`--emit=ir` with `--backend=llvm`): the emitted
   textual LLVM IR module is installed verbatim with mode `0644`; **no**
   external tool runs (`clang_invocations = 0`, `clang_available = false`) and
@@ -447,7 +451,7 @@ The pipeline never embeds timestamps, host names, PIDs, or build directories:
 | Target | invalid `options->target` | usage error, return `2` | n/a |
 | Shared runtime | source missing/unreadable | error naming the target runtime (`librt_x64.S`/`librt_arm64.S`) and `LANG_LLVM_RUNTIME`, return `1`, no output installed, clang not run | `clang_invocations = 0` |
 | AArch64 lld | explicit `lld_path`/`LANG_LLVM_LLD` not executable | error, return `1`, no output installed | n/a |
-| AArch64 lld | not found | clang uses its default cross linker; build fails cleanly (return `1`) if that linker cannot link AArch64 | n/a |
+| AArch64 lld | not found | warning names `ld.lld`/`LANG_LLVM_LLD`; clang uses its default cross linker, build fails cleanly (return `1`) if that linker cannot link AArch64 | n/a |
 | LTO | clang link fails with `-flto` | retry without `-flto` | `fallback` |
 | PGO use | profile path unreadable | build without PGO, warning | `fallback` |
 | PGO use | clang rejects profile | retry without PGO, warning | `fallback` |
@@ -520,31 +524,47 @@ flags, then runs:
   IR defines no strong `lang_rt_*` symbols, that `librt_x64.S` supplies every
   referenced helper, and that the linked executable contains each used
   runtime helper once;
+- multi-module/static-library link API (`lang_llvm_pipeline_link`): object and
+  archive inputs in caller order, LTO with fallback, LLVM IR input compiled to
+  a deterministic object before linking, AArch64 target/lld handling, missing
+  input error, and non-executable output rejection (fake clang);
+- `--emit=obj` missing-profile and LTO fallback statuses;
+- AArch64 emitted IR target triple and no-lld warning guidance;
 - temp-directory cleanup and `keep_temps` reporting;
 - compile/usage error handling.
 
-## Static-library / multi-object flow (manual)
+## Static-library / multi-object flow
 
-Multi-module LTO and static-library archiving are **not** wrapped by this API
-(see the limitations below), but the pieces compose with `clang`/`ar`:
+`lang_llvm_pipeline_link` wraps multi-module LTO and static-library linking.
+It accepts a caller-ordered list of `.o`, `.a`, `.so` and textual LLVM IR
+(`.ll`/`.llvm`) inputs, compiles IR inputs to deterministic fixed-name objects
+in the build work directory, appends the target shared runtime (and AArch64
+`start.o`), and links them with clang. `options->lto` passes `-flto` to both IR
+compilation and the final link, with the same no-LTO fallback as single-input
+builds; `options->lld_path`/`LANG_LLVM_LLD` applies to AArch64. PGO use,
+AutoFDO, PGO training and BOLT stages are shared with the executable pipeline.
+
+The CLI exposes the same entry point:
 
 ```sh
-# 1. Compile each Lang module to a deterministic relocatable object.
+# Compile each Lang module to a deterministic relocatable object.
 lang build --backend=llvm --emit=obj -O2 -o mod_a.o mod_a.lore
 lang build --backend=llvm --emit=obj -O2 -o mod_b.o mod_b.lore
 
-# 2. Assemble the shared runtime once under a fixed object name.
-clang -c -x assembler-with-cpp -fno-ident -o librt.o src/runtime/librt_x64.S
+# Create a static archive (deterministic ZERO_AR_DATE/ar order).
+ar rcs libmods.a mod_a.o mod_b.o
 
-# 3. Archive the objects and link an executable against them.
-ar rcs libmods.a mod_a.o mod_b.o librt.o
-clang -o app main.o -L. -lmods
+# Link objects/archives with LTO and the shared runtime via the LLVM pipeline.
+lang build --backend=llvm -O2 --lto -o app main.o libmods.a
+# AArch64 cross link with an explicit linker:
+lang build --backend=llvm --target=aarch64 --lld=/path/to/ld.lld \
+    -O2 --lto -o app-arm64 main.o libmods.a
 ```
 
-Each object carries `.debug_line` metadata from the emitted IR, so the final
-link step preserves source line information. `lang build --backend=llvm
---keep-temps` reports the temporary directory containing the pipeline's own
-`librt.o`, which can be reused instead of assembling the runtime by hand.
+`lang build --backend=llvm --emit=ir` accepts `--min-size` (IR min-size pass
+for source input) and installs the textual LLVM IR; multiple inputs are only
+accepted for executable output. Each object carries `.debug_line` metadata
+from the emitted IR, so the final link preserves source line information.
 
 ## Limitations
 
@@ -588,8 +608,10 @@ link step preserves source line information. `lang build --backend=llvm
   IR output is self-contained LLVM IR text (runtime helpers remain
   `declare`d, so manual linking still needs `src/runtime/librt_x64.S`); it
   never invokes clang, so `--lto`/`--pgo`/`--autofdo`/`--bolt` are rejected
-  for `--emit=ir`. Static-library builds and multi-module LTO link steps are
-  still not part of this API; use `clang` directly for those.
+  for `--emit=ir`. Multi-module/static-library link steps use
+  `lang_llvm_pipeline_link` (or `lang build --backend=llvm <inputs...>`);
+  Lang source files are still compiled one module per invocation to objects
+  before that link step, and archive creation remains external (`ar`).
 - PGO generation aggregates `pgo_runs` training runs of the same
   instrumented binary in one build (up to 1000); it does not aggregate
   profiles from multiple binaries or across separate builds.

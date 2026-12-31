@@ -8,7 +8,12 @@ typedef enum LangLlvmEmitFlags {
   LANG_LLVM_EMIT_NONE = 0u,
   /* Attach DWARF debug metadata (DICompileUnit/DIFile/DISubprogram and per
    * instruction DILocations) so backends emit a `.debug_line` table. */
-  LANG_LLVM_EMIT_DEBUG_INFO = 1u << 0
+  LANG_LLVM_EMIT_DEBUG_INFO = 1u << 0,
+  /* Emit an explicit target triple independent of the host compiler:
+   * x86_64-pc-linux-gnu or aarch64-unknown-linux-gnu respectively. When
+   * neither target bit is set, the legacy host-detected triple is used. */
+  LANG_LLVM_EMIT_TARGET_X86_64 = 1u << 1,
+  LANG_LLVM_EMIT_TARGET_AARCH64 = 1u << 2
 } LangLlvmEmitFlags;
 
 /* Emit deterministic textual LLVM IR for a verified stack IR module.

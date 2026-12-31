@@ -25,6 +25,7 @@ static void usage(void) {
           "usage: test_llvm_pipeline build <in> <out> [options]\n"
           "       test_llvm_pipeline module <src.lore> <out> [options]\n"
           "       test_llvm_pipeline emit-ir <src.lore> <out.ll> [opt]\n"
+          "       test_llvm_pipeline link <out> <input>... [options]\n"
           "options:\n"
           "  --opt=N --input=auto|source|ir --output=exe|obj|asm|ir\n"
           "  --lto --pgo=none|generate|use\n"
@@ -326,6 +327,44 @@ int main(int argc, char **argv) {
     }
     int opt = argc >= 5 ? atoi(argv[4]) : 2;
     return emit_ir_mode(argv[2], argv[3], opt);
+  }
+  if (strcmp(mode, "link") == 0) {
+    if (argc < 4) {
+      usage();
+      return 2;
+    }
+    int opt_start = 3;
+    while (opt_start < argc && strncmp(argv[opt_start], "--", 2) != 0) {
+      opt_start++;
+    }
+    int n_inputs = opt_start - 3;
+    if (n_inputs < 1) {
+      fprintf(stderr, "link mode requires at least one input\n");
+      return 2;
+    }
+    Harness lh;
+    int prc = parse_harness_options(argc, argv, opt_start, &lh);
+    if (prc != 0) {
+      return prc;
+    }
+    const char **inputs = (const char **)calloc((size_t)n_inputs,
+                                                sizeof(const char *));
+    if (inputs == NULL) {
+      fprintf(stderr, "out of memory\n");
+      return 2;
+    }
+    for (int i = 0; i < n_inputs; i++) {
+      inputs[i] = argv[3 + i];
+    }
+    LangLlvmPipelineReport report;
+    lang_llvm_pipeline_report_init(&report);
+    int rc = lang_llvm_pipeline_link(inputs, (size_t)n_inputs, argv[2],
+                                     &lh.opts, &report);
+    free(inputs);
+    if (rc == 0 || lh.json) {
+      lang_llvm_pipeline_report_print(stdout, &report, lh.json);
+    }
+    return rc;
   }
   if (strcmp(mode, "build") != 0 && strcmp(mode, "module") != 0) {
     usage();

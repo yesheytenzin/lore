@@ -1682,6 +1682,23 @@ def test_ir_output(harness_exe: Path, tmp: Path, clang: str | None) -> None:
     expect(list(tmp.glob(".lang-llvm-*")) == [],
            "IR output left temporary work directories behind")
 
+    # Target selection must be reflected in the emitted module triple even on
+    # an x86-64 host (cross-target IR output remains deterministic).
+    arm_ir = tmp / "emit_ir_aarch64.ll"
+    _, rep_arm = harness(
+        harness_exe,
+        ["build", str(src), str(arm_ir), "--opt=2", "--target=aarch64",
+         "--output=ir", "--json"],
+        env=env,
+    )
+    check_report(rep_arm, {"output": "ir", "target": "aarch64",
+                           "clang_invocations": 0}, "aarch64 IR output")
+    arm_text = arm_ir.read_text()
+    expect('target triple = "aarch64-unknown-linux-gnu"' in arm_text,
+           "aarch64 IR output missing aarch64 target triple")
+    expect("x86_64-pc-linux-gnu" not in arm_text,
+           "aarch64 IR output leaked x86-64 host triple")
+
     # PGO generation and BOLT need a linked executable.
     for extra in (["--output=ir", "--bolt"],
                   ["--output=ir", "--pgo=generate",
@@ -1736,6 +1753,218 @@ def test_ir_output(harness_exe: Path, tmp: Path, clang: str | None) -> None:
             lines = sorted({int(n) for n in rows if int(n) > 0})
             expect(len(lines) >= 3,
                    f"line table lacks source lines: {lines!r}")
+
+
+def test_multi_link(harness_exe: Path, tmp: Path) -> None:
+    """Multi-object / static-archive LTO entry point and target linking."""
+    root = tmp / "multi-link"
+    root.mkdir()
+    fake_clang = write_script(root / "fake-clang-link", FAKE_CLANG)
+    fake_lld = write_script(root / "fake-ld.lld", "#!/bin/sh\nexit 0\n")
+
+    # Dummy relocatable objects and a static archive: the fake clang accepts
+    # them in link order and records the exact argv.
+    obj_a = root / "mod_a.o"
+    obj_b = root / "mod_b.o"
+    lib = root / "libmods.a"
+    obj_a.write_bytes(b"OBJA")
+    obj_b.write_bytes(b"OBJB")
+    lib.write_bytes(b"!<arch>\n")
+    ir = root / "extra.ll"
+    ir.write_text("; ModuleID = 'extra'\ntarget triple = \"x86_64-pc-linux-gnu\"\n")
+
+    log_path = root / "link.log"
+    env = os.environ.copy()
+    env["FAKE_CLANG_LOG"] = str(log_path)
+    out = root / "app"
+    _, rep = harness(
+        harness_exe,
+        ["link", str(out), str(obj_a), str(lib), str(obj_b),
+         "--opt=2", "--lto", f"--clang={fake_clang}", "--json"],
+        env=env,
+    )
+    check_report(rep, {
+        "target": "x86_64",
+        "output": "executable",
+        "lto": "used",
+        "clang_invocations": 2,
+    }, "multi-object LTO link")
+    invocations = read_invocations(log_path)
+    asm_calls = runtime_asm_invocations(invocations)
+    expect(len(asm_calls) == 1,
+           f"multi-link expected one runtime assembly, got {invocations}")
+    link_calls = [a for a in invocations if "-x" not in a and "-o" in a]
+    expect(len(link_calls) == 1,
+           f"multi-link expected one link invocation, got {invocations}")
+    args = link_calls[0]
+    expect("-flto" in args, f"multi-link missing -flto: {args}")
+    expect("-x" not in args,
+           f"multi-link should not force -x ir for object/archive inputs: {args}")
+    pos = [i for i, a in enumerate(args)
+           if a in (str(obj_a), str(obj_b), str(lib))]
+    expect(len(pos) == 3 and pos == sorted(pos) and
+           args[pos[0]] == str(obj_a)
+           and args[pos[1]] == str(lib)
+           and args[pos[2]] == str(obj_b),
+           f"multi-link did not preserve input order: {args}")
+    rt_idx = next(i for i, a in enumerate(args) if a.endswith("librt.o"))
+    expect(rt_idx > max(pos),
+           f"runtime object must follow user inputs: {args}")
+
+    # LTO link failure retries without -flto and reports fallback.
+    log_path.unlink()
+    env_lto = env.copy()
+    env_lto["FAKE_CLANG_FAIL_ON"] = "-flto"
+    out_fb = root / "app_fallback"
+    _, rep = harness(
+        harness_exe,
+        ["link", str(out_fb), str(obj_a), str(lib),
+         "--opt=2", "--lto", f"--clang={fake_clang}", "--json"],
+        env=env_lto,
+    )
+    check_report(rep, {"lto": "fallback", "clang_invocations": 3},
+                 "multi-object LTO fallback")
+    invocations = read_invocations(log_path)
+    link_calls = [a for a in invocations
+                  if any(x == str(obj_a) for x in a)]
+    expect(len(link_calls) == 2,
+           f"expected LTO link retry, got {link_calls}")
+    expect("-flto" in link_calls[0] and "-flto" not in link_calls[1],
+           f"LTO fallback argv wrong: {link_calls}")
+    expect(os.access(out_fb, os.X_OK),
+           "LTO fallback output is not executable")
+
+    # AArch64 target passes the explicit lld and cross flags; an LLVM IR input
+    # is compiled to an object first, then linked with the other inputs.
+    log_path.unlink()
+    env_arm = env.copy()
+    env_arm.pop("LANG_LLVM_LLD", None)
+    out_arm = root / "app_arm64"
+    _, rep = harness(
+        harness_exe,
+        ["link", str(out_arm), str(obj_a), str(ir),
+         "--opt=2", "--target=aarch64", f"--lld={fake_lld}",
+         f"--clang={fake_clang}", "--json"],
+        env=env_arm,
+    )
+    check_report(rep, {"target": "aarch64", "clang_invocations": 4},
+                 "multi-input AArch64 link with IR")
+    invocations = read_invocations(log_path)
+    ir_calls = ir_invocations(invocations)
+    expect(len(ir_calls) == 1 and any(a == str(ir) for a in ir_calls[0])
+           and "-c" in ir_calls[0],
+           f"IR link input was not compiled to an object: {invocations}")
+    asm_calls = runtime_asm_invocations(invocations)
+    expect(len(asm_calls) == 2,
+           f"expected arm64 runtime+startup assembly, got {asm_calls}")
+    link_calls = [a for a in invocations
+                  if any(x == str(obj_a) for x in a)]
+    expect(len(link_calls) == 1,
+           f"expected one multi arm64 link, got {invocations}")
+    args = link_calls[0]
+    for flag in ("--target=aarch64-linux-gnu", "-nostdlib", "-static",
+                 f"--ld-path={fake_lld}"):
+        expect(flag in args, f"multi arm64 link missing {flag!r}: {args}")
+    expect(any(a.endswith("input_1.o") for a in args),
+           f"compiled IR object not passed to link: {args}")
+    expect(any(a.endswith("start.o") for a in args),
+           f"arm64 startup object not passed to link: {args}")
+    expect(not any(a == str(ir) for a in args),
+           f"raw .ll input passed to link instead of object: {args}")
+
+    # Missing input is a usage/I/O error and produces no output.
+    missing_out = root / "missing"
+    res, _ = harness(
+        harness_exe,
+        ["link", str(missing_out), str(root / "nope.o"),
+         f"--clang={fake_clang}", "--json"],
+        expect_rc=2,
+        env=env,
+    )
+    expect("nope.o" in res.stderr,
+           f"missing multi-link input diagnostic unclear: {res.stderr!r}")
+    expect(not missing_out.exists(), "output created for missing input")
+
+    # Non-executable output kind is rejected for multi-input links.
+    res, _ = harness(
+        harness_exe,
+        ["link", str(root / "bad_emit"), str(obj_a),
+         "--output=obj", f"--clang={fake_clang}", "--json"],
+        expect_rc=2,
+        env=env,
+    )
+    expect("executable" in res.stderr,
+           f"multi-link --output=obj diagnostic unclear: {res.stderr!r}")
+
+
+def test_codegen_fallbacks(harness_exe: Path, tmp: Path) -> None:
+    """--output=obj/asm degrade optional stages with structured statuses."""
+    root = tmp / "obj-fallbacks"
+    root.mkdir()
+    src = root / "fb.lore"
+    src.write_text(PROGRAM)
+    fake_clang = write_script(root / "fake-clang-fb", FAKE_CLANG)
+    env = os.environ.copy()
+    env.pop("LANG_LLVM_LLD", None)
+
+    # Missing profiles are skipped/fallback rather than failing the build.
+    out = root / "fb.o"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(out), "--opt=2", "--output=obj",
+         f"--autofdo={root / 'missing.prof'}",
+         f"--pgo=use", f"--pgo-profile={root / 'missing.profdata'}",
+         f"--clang={fake_clang}", "--json"],
+        env=env,
+    )
+    check_report(rep, {
+        "output": "object",
+        "autofdo": "skipped",
+        "pgo": "fallback",
+        "lto": "skipped",
+    }, "object output missing profiles")
+
+    # Failure with AutoFDO/LTO retries without the optional stage.
+    env_fail = env.copy()
+    env_fail["FAKE_CLANG_FAIL_ON"] = "-flto"
+    out_fb = root / "fb_lto.o"
+    _, rep = harness(
+        harness_exe,
+        ["build", str(src), str(out_fb), "--opt=2", "--output=obj", "--lto",
+         f"--clang={fake_clang}", "--json"],
+        env=env_fail,
+    )
+    check_report(rep, {"output": "object", "lto": "fallback",
+                       "clang_invocations": 2}, "object LTO fallback")
+
+
+def test_aarch64_no_lld_diagnostic(harness_exe: Path, tmp: Path) -> None:
+    """When no lld is discoverable, AArch64 build warns and still invokes
+    clang with its default cross linker (no --ld-path)."""
+    if find_aarch64_lld() is not None:
+        print("skip: no-lld diagnostic test (an AArch64 lld is installed)")
+        return
+    src = tmp / "nolld.lore"
+    src.write_text(PROGRAM)
+    fake_clang = write_script(tmp / "fake-clang-nolld", FAKE_CLANG)
+    log_path = tmp / "nolld.log"
+    env = os.environ.copy()
+    env.pop("LANG_LLVM_LLD", None)
+    env["FAKE_CLANG_LOG"] = str(log_path)
+    out = tmp / "nolld_out"
+    res, rep = harness(
+        harness_exe,
+        ["build", str(src), str(out), "--opt=2", "--target=aarch64",
+         f"--clang={fake_clang}", "--json"],
+        env=env,
+    )
+    expect("ld.lld" in res.stderr and "LANG_LLVM_LLD" in res.stderr,
+           f"no-lld warning missing guidance: {res.stderr!r}")
+    check_report(rep, {"target": "aarch64"}, "no-lld AArch64 build")
+    link_calls = ir_invocations(read_invocations(log_path))
+    expect(len(link_calls) == 1 and
+           not any(a.startswith("--ld-path=") for a in link_calls[0]),
+           f"no-lld build unexpectedly passed --ld-path: {link_calls}")
 
 
 def test_errors(harness_exe: Path, tmp: Path) -> None:
@@ -1840,6 +2069,12 @@ def main() -> int:
         test_cleanup_and_keep_temps(harness_exe, tmp)
         checks += 1
         test_ir_output(harness_exe, tmp, clang)
+        checks += 1
+        test_multi_link(harness_exe, tmp)
+        checks += 1
+        test_codegen_fallbacks(harness_exe, tmp)
+        checks += 1
+        test_aarch64_no_lld_diagnostic(harness_exe, tmp)
         checks += 1
         test_errors(harness_exe, tmp)
         checks += 1

@@ -112,7 +112,10 @@ static void print_help(FILE *out) {
           "        [--target=x86_64|aarch64] [--lto]\n"
           "        [--pgo=generate|use] [--pgo-profile=PATH] [--pgo-train]\n"
           "        [--pgo-runs=N] [--autofdo=PATH] [--bolt] [--bolt-profile=PATH]\n"
-          "        [--llvm-report] [-o PATH] <file>\n"
+          "        [--lld=PATH] [--llvm-report] [-o PATH] <file> [objects...]\n"
+          "                                   --backend=llvm executables accept\n"
+          "                                   multiple .o/.a/.so/.ll inputs and\n"
+          "                                   --lld for AArch64 linking\n"
           "                                   --runtime=shared links src/runtime/\n"
           "                                   librt_x64.S / librt_arm64.S (ABI v6)\n"
           "                                   instead of inline helpers for direct/\n"
@@ -662,7 +665,11 @@ static int cmd_build(int argc, char **argv) {
   const char *llvm_target = NULL;
   const char *llvm_target_flag = "--target";
   int llvm_target_seen = 0;
+  const char *llvm_lld = NULL;
+  int llvm_lld_seen = 0;
   int keep_temps_seen = 0;
+  const char *extra_paths[256];
+  int extra_path_count = 0;
   int runtime_mode = LANG_RUNTIME_INLINE;
   int runtime_seen = 0;
   int runtime_inline_explicit = 0;
@@ -831,6 +838,29 @@ static int cmd_build(int argc, char **argv) {
         return 2;
       }
       llvm_target_flag = "--llvm-target";
+    } else if (strncmp(a, "--lld=", 6) == 0) {
+      llvm_lld = a + 6;
+      llvm_lld_seen = 1;
+      if (llvm_lld[0] == '\0') {
+        fprintf(stderr, "lang: error: --lld requires a non-empty path\n");
+        return 2;
+      }
+    } else if (strcmp(a, "--lld") == 0 || strcmp(a, "--llvm-lld") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr,
+                "lang: error: %s requires a linker path for build\n", a);
+        return 2;
+      }
+      llvm_lld = argv[++i];
+      llvm_lld_seen = 1;
+    } else if (strncmp(a, "--llvm-lld=", 11) == 0) {
+      llvm_lld = a + 11;
+      llvm_lld_seen = 1;
+      if (llvm_lld[0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --llvm-lld requires a non-empty path\n");
+        return 2;
+      }
     } else if (strcmp(a, "--keep-temps") == 0) {
       keep_temps_seen = 1;
     } else if (strncmp(a, "--layout=", 9) == 0) {
@@ -892,8 +922,11 @@ static int cmd_build(int argc, char **argv) {
       return 2;
     } else if (!path) {
       path = a;
+    } else if (extra_path_count < (int)(sizeof(extra_paths) /
+                                         sizeof(extra_paths[0]))) {
+      extra_paths[extra_path_count++] = a;
     } else {
-      fprintf(stderr, "lang: error: build accepts one file\n");
+      fprintf(stderr, "lang: error: too many build inputs\n");
       return 2;
     }
   }
@@ -911,6 +944,16 @@ static int cmd_build(int argc, char **argv) {
     return 2;
   }
   int is_llvm = strcmp(be, "llvm") == 0;
+  if (!is_llvm && extra_path_count > 0) {
+    fprintf(stderr, "lang: error: build accepts one file\n");
+    return 2;
+  }
+  if (is_llvm && extra_path_count > 0 && emit != NULL) {
+    fprintf(stderr,
+            "lang: error: multiple build inputs are only supported for "
+            "--backend=llvm executable output (not --emit)\n");
+    return 2;
+  }
   int fast_arm64 = strcmp(be, "fast") == 0 && llvm_target_seen &&
                    llvm_target != NULL &&
                    strcmp(llvm_target, "aarch64") == 0;
@@ -952,6 +995,8 @@ static int cmd_build(int argc, char **argv) {
       bad = "--bolt";
     } else if (bolt_profile_seen) {
       bad = "--bolt-profile";
+    } else if (llvm_lld_seen) {
+      bad = "--lld";
     } else if (llvm_report_seen) {
       bad = "--llvm-report";
     } else if (llvm_target_seen && strcmp(be, "fast") != 0) {
@@ -1119,6 +1164,7 @@ static int cmd_build(int argc, char **argv) {
                          : LANG_LLVM_TARGET_X86_64;
     }
     lopts.lto = lto_seen;
+    lopts.lld_path = llvm_lld;
     lopts.bolt = bolt_seen;
     lopts.autofdo_profile_path = autofdo;
     lopts.bolt_profile_path = bolt_profile;
@@ -1144,7 +1190,23 @@ static int cmd_build(int argc, char **argv) {
       lopts.pgo_mode = LANG_LLVM_PGO_USE;
       lopts.pgo_profile_path = pgo_profile;
     }
-    rc = lang_llvm_pipeline_build_path(path, out, &lopts, &lreport);
+    size_t path_len = strlen(path);
+    int path_is_link_input =
+        (path_len >= 2u && strcmp(path + path_len - 2u, ".o") == 0) ||
+        (path_len >= 2u && strcmp(path + path_len - 2u, ".a") == 0) ||
+        (path_len >= 3u && strcmp(path + path_len - 3u, ".so") == 0);
+    if (extra_path_count > 0 || path_is_link_input) {
+      const char *multi_inputs[257];
+      multi_inputs[0] = path;
+      for (int mi = 0; mi < extra_path_count; mi++) {
+        multi_inputs[mi + 1] = extra_paths[mi];
+      }
+      rc = lang_llvm_pipeline_link(multi_inputs,
+                                   (size_t)extra_path_count + 1u, out, &lopts,
+                                   &lreport);
+    } else {
+      rc = lang_llvm_pipeline_build_path(path, out, &lopts, &lreport);
+    }
     if (llvm_report_seen) {
       lang_llvm_pipeline_report_print(json ? stdout : stderr, &lreport, json);
       if (json && (fflush(stdout) != 0 || ferror(stdout))) {

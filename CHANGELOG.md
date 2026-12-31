@@ -9,6 +9,19 @@ scaffold version and date.
 
 ### Added
 
+- LLVM pipeline gap closure: new `lang_llvm_pipeline_link` (alias
+  `lang_llvm_pipeline_build_multi`) entry point links caller-ordered `.o`,
+  static `.a`, `.so` and textual LLVM IR inputs with optional `-flto`
+  fallback, shared runtime, target/lld handling, PGO/AutoFDO/BOLT stages, and
+  `lang build --backend=llvm` accepts multiple inputs and `--lld`/`--llvm-lld`.
+  `lang_emit_llvm_ex` gained explicit host-independent
+  `LANG_LLVM_EMIT_TARGET_X86_64|AARCH64` flags so cross-target `--emit=ir`
+  emits the right target triple. AArch64 builds warn with `ld.lld`/
+  `LANG_LLVM_LLD` guidance when no linker is discoverable, and `--emit=obj/asm`
+  now retries without failing LTO/PGO/AutoFDO stages with structured
+  `fallback`/`skipped` statuses; docs and `test_llvm_pipeline.py` updated
+  (multi-link, codegen fallback, cross target IR, no-lld diagnostic).
+
 - Range-proof soundness and optimizer elision: shared `lang_ir_range_proof_compute`
   now joins incoming intervals on CFG edges (hull) instead of intersecting them,
   widens growing loop variables at join-point thresholds before type limits,

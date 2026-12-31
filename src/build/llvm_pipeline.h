@@ -228,6 +228,34 @@ int lang_llvm_pipeline_build_path(const char *input_path, const char *out_path,
                                   const LangLlvmPipelineOptions *options,
                                   LangLlvmPipelineReport *report);
 
+/* Multi-module / static-library LTO entry point.
+ *
+ * Link one or more relocatable objects (`.o`), static archives (`.a`),
+ * shared libraries (`.so`) and textual LLVM IR files (`.ll`/`.llvm`) into a
+ * native executable using the same deterministic environment, target/lld
+ * handling, shared-runtime link, LTO fallback, PGO use/AutoFDO and BOLT
+ * stages as `lang_llvm_pipeline_build_path`.
+ *
+ * Inputs are linked in caller order (important for static archives). LLVM IR
+ * inputs are compiled to deterministic fixed-name objects in the build work
+ * directory first; `.o`/`.a`/`.so` inputs are passed through unchanged.
+ * `options->lto` enables `-flto` on both IR compilation and the final link;
+ * if the link fails with LTO it retries without `-flto` and reports `fallback`.
+ * `options->lld_path` (or `LANG_LLVM_LLD`/discovery) selects the AArch64
+ * linker. `output_kind` other than EXECUTABLE and input-kind options are not
+ * applicable and rejected with return 2. `input_count` must be >= 1 and every
+ * input must be readable. */
+int lang_llvm_pipeline_link(const char *const *input_paths,
+                            size_t input_count, const char *out_path,
+                            const LangLlvmPipelineOptions *options,
+                            LangLlvmPipelineReport *report);
+
+/* Alias for `lang_llvm_pipeline_link` used by CLI/multi-module callers. */
+int lang_llvm_pipeline_build_multi(const char *const *input_paths,
+                                   size_t input_count, const char *out_path,
+                                   const LangLlvmPipelineOptions *options,
+                                   LangLlvmPipelineReport *report);
+
 /* Print a deterministic one-line human summary (`json == 0`) or a
  * schema_version 1 JSON object (`json != 0`) describing stage statuses and
  * tool availability. Safe with NULL output/report (no-op). */
