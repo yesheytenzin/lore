@@ -1286,6 +1286,14 @@ static LangType *sema_check_concurrency_call(Sema *s, LangExpr *e,
                                              const char *name,
                                              LangType *expected) {
   (void)expected;
+  if (strncmp(name, "chan_", 5) != 0 && strncmp(name, "mutex_", 6) != 0 &&
+      strncmp(name, "rwlock_", 7) != 0 && strncmp(name, "atomic_", 7) != 0 &&
+      strcmp(name, "join") != 0 && strcmp(name, "cancel") != 0 &&
+      strcmp(name, "join_timeout") != 0 && strcmp(name, "task_cancelled") != 0 &&
+      strcmp(name, "task_yield") != 0 && strcmp(name, "sleep_ns") != 0 &&
+      strcmp(name, "monotonic_ns") != 0) {
+    return NULL;
+  }
   size_t n = e->as.call.n_args;
   size_t nt = e->as.call.n_type_args;
   LangType *targs[2] = {NULL, NULL};
