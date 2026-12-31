@@ -1507,6 +1507,127 @@ static void emit_frame_data(const LangIrModule *m, FILE *out) {
   fputc('\n', out);
 }
 
+static void emit_cbytes(FILE *out, const uint8_t *b, size_t n) {
+  fputs("c\"", out);
+  for (size_t i = 0u; i < n; i++) {
+    fprintf(out, "\\%02X", (unsigned)b[i]);
+  }
+  fputc('"', out);
+}
+
+static void llvm_put32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xffu);
+  p[1] = (uint8_t)((v >> 8) & 0xffu);
+  p[2] = (uint8_t)((v >> 16) & 0xffu);
+  p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void llvm_put64(uint8_t *p, uint64_t v) {
+  for (size_t i = 0u; i < 8u; i++) {
+    p[i] = (uint8_t)((v >> (8u * i)) & 0xffu);
+  }
+}
+
+/* Runtime backtrace metadata table (`__lang_bt_meta`, flag 2 = symbol-only):
+ * entries carry function start pointers + name/file/line/column; `size` is 0
+ * so the runtime uses nearest-preceding-start symbolization while the
+ * frame-pointer chain supplies unwinding (LLVM emits -fno-omit-frame-pointer). */
+static void emit_bt_meta(const LangIrModule *m, FILE *out) {
+  size_t n = 0u;
+  for (size_t i = 0u; i < m->n_funcs; i++) {
+    if (!m->funcs[i].is_extern) n++;
+  }
+  if (n == 0u) return;
+  char filebuf[512];
+  const char *file = llvm_frame_file(m, filebuf, sizeof(filebuf));
+  size_t blob_cap = strlen(file) + 1u;
+  for (size_t i = 0u; i < m->n_funcs; i++) {
+    const LangIrFunction *fn = &m->funcs[i];
+    if (fn->is_extern) continue;
+    const char *name = fn->name != NULL ? fn->name : "?";
+    blob_cap += strlen(name) + 1u;
+  }
+  uint8_t *blob = (uint8_t *)malloc(blob_cap);
+  uint32_t *name_offs = (uint32_t *)calloc(n, sizeof(uint32_t));
+  uint32_t *lines = (uint32_t *)calloc(n, sizeof(uint32_t));
+  uint32_t *cols = (uint32_t *)calloc(n, sizeof(uint32_t));
+  char *names_buf = (char *)malloc(n * 160u);
+  if (blob == NULL || name_offs == NULL || lines == NULL ||
+      cols == NULL || names_buf == NULL) {
+    free(blob); free(name_offs); free(lines); free(cols); free(names_buf);
+    return;
+  }
+  size_t blob_len = 0u;
+  uint32_t file_off = (uint32_t)(32u + 48u * n + blob_len);
+  memcpy(blob + blob_len, file, strlen(file) + 1u);
+  blob_len += strlen(file) + 1u;
+  size_t k = 0u;
+  for (size_t i = 0u; i < m->n_funcs; i++) {
+    const LangIrFunction *fn = &m->funcs[i];
+    if (fn->is_extern) continue;
+    const char *name = fn->name != NULL ? fn->name : "?";
+    char *nm = names_buf + k * 160u;
+    fn_symbol_name(fn, i, nm, 160u);
+    name_offs[k] = (uint32_t)(32u + 48u * n + blob_len);
+    memcpy(blob + blob_len, name, strlen(name) + 1u);
+    blob_len += strlen(name) + 1u;
+    uint32_t line = fn->decl_line;
+    if (line == 0u) {
+      line = 1u;
+      for (size_t q = 0u; q < fn->n_instrs; q++) {
+        if (fn->instrs[q].line != 0u) { line = fn->instrs[q].line; break; }
+      }
+    }
+    uint32_t col = 1u;
+    for (size_t q = 0u; q < fn->n_instrs; q++) {
+      if (fn->instrs[q].line == line && fn->instrs[q].col != 0u) {
+        col = fn->instrs[q].col;
+        break;
+      }
+    }
+    lines[k] = line;
+    cols[k] = col;
+    k++;
+  }
+  uint8_t hdr[32];
+  memset(hdr, 0, sizeof(hdr));
+  hdr[0] = 'L'; hdr[1] = 'B'; hdr[2] = 'T'; hdr[3] = '1';
+  hdr[4] = 1u; hdr[5] = 0u; hdr[6] = 2u; hdr[7] = 0u; /* version 1, flags 2 */
+  llvm_put32(hdr + 8, (uint32_t)n);
+  llvm_put32(hdr + 12, 0u);
+  llvm_put32(hdr + 16, 0u);
+  llvm_put32(hdr + 20, 0u);
+  llvm_put64(hdr + 24, (uint64_t)(32u + 48u * n + blob_len));
+  fprintf(out, "%%__lang_bt_entry = type { ptr, [40 x i8] }\n");
+  fprintf(out,
+          "@__lang_bt_meta = global { [32 x i8], [%zu x %%__lang_bt_entry], "
+          "[%zu x i8] } { [32 x i8] ",
+          n, blob_len);
+  emit_cbytes(out, hdr, sizeof(hdr));
+  fprintf(out, ", [%zu x %%__lang_bt_entry] [\n", n);
+  k = 0u;
+  for (size_t i = 0u; i < m->n_funcs; i++) {
+    const LangIrFunction *fn = &m->funcs[i];
+    if (fn->is_extern) continue;
+    char *nm = names_buf + k * 160u;
+    uint8_t rest[40];
+    memset(rest, 0, sizeof(rest));
+    llvm_put64(rest + 0, 0u); /* size 0: nearest-start symbolization */
+    llvm_put32(rest + 8, name_offs[k]);
+    llvm_put32(rest + 12, file_off);
+    llvm_put32(rest + 16, lines[k]);
+    llvm_put32(rest + 20, cols[k]);
+    fprintf(out, "  %%__lang_bt_entry { ptr @%s, [40 x i8] ", nm);
+    emit_cbytes(out, rest, sizeof(rest));
+    fprintf(out, " }%s\n", k + 1u < n ? "," : "");
+    k++;
+  }
+  fprintf(out, "], [%zu x i8] ", blob_len);
+  emit_cbytes(out, blob, blob_len);
+  fprintf(out, " }, align 8\n\n");
+  free(blob); free(name_offs); free(lines); free(cols); free(names_buf);
+}
+
 static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
                          size_t fi, FILE *out, LangIrIssueList *issues) {
   FnInfo info;
@@ -2950,6 +3071,7 @@ int lang_emit_llvm(const LangIrModule *mod, FILE *out, int opt_level,
   emit_type_defs(mod, out);
   emit_string_data(mod, out);
   emit_frame_data(mod, out);
+  emit_bt_meta(mod, out);
   emit_runtime(out);
   emit_globals(mod, out);
   emit_extern_decls(mod, out);

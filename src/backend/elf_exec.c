@@ -155,7 +155,7 @@
 #define R_AARCH64_JUMP_SLOT 1026u
 #define R_AARCH64_RELATIVE 1027u
 
-#define ELF_AARCH64_STARTUP_LEN 28u
+#define ELF_AARCH64_STARTUP_LEN 52u
 #define ELF_AARCH64_PIE_STARTUP_LEN 168u
 #define ELF_AARCH64_DYN_STARTUP_LEN 32u
 
@@ -1263,11 +1263,14 @@ static void a64_put_movabs(uint8_t *out, size_t *idx, unsigned rd,
     (*idx)++;
 }
 
-/* ET_EXEC `_start`: align sp, bl main, exit(x0) via Linux syscall 93. */
+/* ET_EXEC `_start`: align sp, optionally run `__lang_rt_init` (string and
+ * frame descriptors live in BSS and need runtime initialization), bl main,
+ * exit(x0) via Linux syscall 93.  Fixed 52-byte sequence so layout stays
+ * independent of which objects are linked. */
 static int aarch64_startup_build(uint8_t *out, const ExecLayout *lay,
-                                 uint64_t main_addr)
+                                 uint64_t main_addr, uint64_t init_addr)
 {
-    uint64_t pc = lay->text_sec_vaddr + 12u;
+    uint64_t pc = lay->text_sec_vaddr + 36u;
     int64_t delta = (int64_t)main_addr - (int64_t)pc;
     if ((delta % 4) != 0) {
         return ELF_EXEC_ERR_RANGE;
@@ -1279,10 +1282,15 @@ static int aarch64_startup_build(uint8_t *out, const ExecLayout *lay,
     wr_u32(out + 0u, 0x910003e9u); /* add x9, sp, #0 */
     wr_u32(out + 4u, 0x927ced29u); /* and x9, x9, #~0xf */
     wr_u32(out + 8u, 0x9100013fu); /* add sp, x9, #0 */
-    wr_u32(out + 12u, a64_insn_bl((int32_t)words));
-    wr_u32(out + 16u, a64_insn_movz(8u, 93u));
-    wr_u32(out + 20u, 0xd4000001u); /* svc #0 */
-    wr_u32(out + 24u, 0x14000000u); /* b . */
+    size_t midx = 3u; /* instruction index 12/4 */
+    a64_put_movabs(out, &midx, 9u, init_addr);
+    /* cbz x9, +2 instructions (skip blr x9) */
+    wr_u32(out + 28u, 0xB4000049u);
+    wr_u32(out + 32u, 0xD63F0120u); /* blr x9 */
+    wr_u32(out + 36u, a64_insn_bl((int32_t)words));
+    wr_u32(out + 40u, a64_insn_movz(8u, 93u));
+    wr_u32(out + 44u, 0xD4000001u); /* svc #0 */
+    wr_u32(out + 48u, 0x14000000u); /* b . */
     return ELF_EXEC_OK;
 }
 
@@ -1987,7 +1995,11 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
                 rc = aarch64_pie_startup_build(st, &lay, main_addr,
                                                init_addr);
             } else {
-                rc = aarch64_startup_build(st, &lay, main_addr);
+                uint64_t init_addr =
+                    image->init_defined
+                        ? lay.text_vaddr + (uint64_t)image->init_offset
+                        : 0u;
+                rc = aarch64_startup_build(st, &lay, main_addr, init_addr);
             }
             if (rc == ELF_EXEC_OK) {
                 rc = buf_put(&out, st, image->pie

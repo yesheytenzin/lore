@@ -1294,6 +1294,7 @@ static int invoke_clang(const char *clang_path, const char *ll_path,
   argv_add(&a, "-Wno-override-module");
   argv_addf(&a, "-frandom-seed=%s", seed);
   argv_add(&a, "-fno-ident");
+  argv_add(&a, "-fno-omit-frame-pointer");
   if (use_lto) {
     argv_add(&a, "-flto");
   }
@@ -1521,6 +1522,7 @@ static int invoke_clang_codegen(const char *clang_path, const char *ll_path,
   argv_add(&a, "-Wno-override-module");
   argv_addf(&a, "-frandom-seed=%s", seed);
   argv_add(&a, "-fno-ident");
+  argv_add(&a, "-fno-omit-frame-pointer");
   if (use_lto) {
     argv_add(&a, "-flto");
   }

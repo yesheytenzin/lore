@@ -149,6 +149,17 @@ static void buf_patch32(Buf *b, size_t off, uint32_t v)
     b->data[off + 3u] = (uint8_t)((v >> 24) & 0xffu);
 }
 
+static void buf_patch64(Buf *b, size_t off, uint64_t v)
+{
+    if (b->oom || off > b->len || b->len - off < 8u) {
+        b->oom = 1;
+        return;
+    }
+    for (size_t i = 0u; i < 8u; i++) {
+        b->data[off + i] = (uint8_t)((v >> (8u * i)) & 0xffu);
+    }
+}
+
 /* ---------------------------------------------------------------------- */
 /* Type descriptor pool                                                    */
 /* ---------------------------------------------------------------------- */
@@ -1756,6 +1767,58 @@ static int eh_finish_record(Buf *out, size_t start)
     return out->oom ? -1 : 0;
 }
 
+static int cfi_emit_fde_ops(const DwarfFuncInfo *f, int x64, Buf *out)
+{
+    if (x64) {
+        /* push %rbp; mov %rsp,%rbp; sub $imm,%rsp (optional). */
+        if (cfi_advance(out, 1u) != 0) return -1;
+        if (cfi_def_cfa_offset(out, 16u) != 0) return -1;
+        if (cfi_offset(out, 6u, 2u) != 0) return -1; /* rbp at CFA-16 */
+        if (cfi_advance(out, 3u) != 0) return -1;
+        if (cfi_def_cfa_register(out, 6u) != 0) return -1;
+        uint64_t range = f->high_pc - f->low_pc;
+        uint64_t body_delta = 0u;
+        if (f->body_pc > f->low_pc + 4u) {
+            body_delta = f->body_pc - (f->low_pc + 4u);
+            if (body_delta > range - 4u) {
+                body_delta = range > 4u ? range - 4u : 0u;
+            }
+        }
+        if (body_delta != 0u && cfi_advance(out, body_delta) != 0)
+            return -1;
+        /* Callee-saved registers are stored at CFA - 16 - 8*k. */
+        for (size_t r = 0u; r < f->n_saved; r++) {
+            if (f->saved_regs == NULL) break;
+            if (cfi_offset(out, f->saved_regs[r],
+                           (uint64_t)r + 3u) != 0) {
+                return -1;
+            }
+        }
+    } else {
+        /* stp x29,x30,[sp,#-16]!; then optional stack adjustment. */
+        if (cfi_advance(out, 4u) != 0) return -1;
+        if (cfi_def_cfa_offset(out, 16u) != 0) return -1;
+        if (cfi_offset(out, 29u, 2u) != 0) return -1; /* x29 at CFA-16 */
+        if (cfi_offset(out, 30u, 1u) != 0) return -1; /* x30 at CFA-8 */
+        uint64_t body_delta = 0u;
+        if (f->body_pc > f->low_pc + 4u) {
+            body_delta = f->body_pc - (f->low_pc + 4u);
+            if (body_delta > f->high_pc - f->low_pc) {
+                body_delta = 0u;
+            }
+        }
+        if (body_delta != 0u) {
+            if (cfi_advance(out, body_delta) != 0) return -1;
+        }
+        if (f->frame_size != 0u || body_delta != 0u) {
+            if (cfi_def_cfa_offset(out,
+                                   16u + (uint64_t)f->frame_size) != 0)
+                return -1;
+        }
+    }
+    return out->oom ? -1 : 0;
+}
+
 static int build_eh_frame(const DwarfInfoModule *mod, Buf *out)
 {
     int x64 = mod->arch != DWARF_ARCH_AARCH64;
@@ -1793,56 +1856,187 @@ static int build_eh_frame(const DwarfInfoModule *mod, Buf *out)
         if (buf_u64(out, f->low_pc) != 0) return -1;
         if (buf_u64(out, f->high_pc - f->low_pc) != 0) return -1;
 
-        if (x64) {
-            /* push %rbp; mov %rsp,%rbp; sub $imm,%rsp (optional). */
-            if (cfi_advance(out, 1u) != 0) return -1;
-            if (cfi_def_cfa_offset(out, 16u) != 0) return -1;
-            if (cfi_offset(out, 6u, 2u) != 0) return -1; /* rbp at CFA-16 */
-            if (cfi_advance(out, 3u) != 0) return -1;
-            if (cfi_def_cfa_register(out, 6u) != 0) return -1;
-            uint64_t range = f->high_pc - f->low_pc;
-            uint64_t body_delta = 0u;
-            if (f->body_pc > f->low_pc + 4u) {
-                body_delta = f->body_pc - (f->low_pc + 4u);
-                if (body_delta > range - 4u) {
-                    body_delta = range > 4u ? range - 4u : 0u;
-                }
-            }
-            if (body_delta != 0u && cfi_advance(out, body_delta) != 0)
-                return -1;
-            /* Callee-saved registers are stored at CFA - 16 - 8*k. */
-            for (size_t r = 0u; r < f->n_saved; r++) {
-                if (f->saved_regs == NULL) break;
-                if (cfi_offset(out, f->saved_regs[r],
-                               (uint64_t)r + 3u) != 0) {
-                    return -1;
-                }
-            }
-        } else {
-            /* stp x29,x30,[sp,#-16]!; then optional stack adjustment. */
-            if (cfi_advance(out, 4u) != 0) return -1;
-            if (cfi_def_cfa_offset(out, 16u) != 0) return -1;
-            if (cfi_offset(out, 29u, 2u) != 0) return -1; /* x29 at CFA-16 */
-            if (cfi_offset(out, 30u, 1u) != 0) return -1; /* x30 at CFA-8 */
-            uint64_t body_delta = 0u;
-            if (f->body_pc > f->low_pc + 4u) {
-                body_delta = f->body_pc - (f->low_pc + 4u);
-                if (body_delta > f->high_pc - f->low_pc) {
-                    body_delta = 0u;
-                }
-            }
-            if (body_delta != 0u) {
-                if (cfi_advance(out, body_delta) != 0) return -1;
-            }
-            if (f->frame_size != 0u || body_delta != 0u) {
-                if (cfi_def_cfa_offset(out,
-                                       16u + (uint64_t)f->frame_size) != 0)
-                    return -1;
-            }
-        }
+        if (cfi_emit_fde_ops(f, x64, out) != 0) return -1;
         if (eh_finish_record(out, fde_start) != 0) return -1;
     }
     return out->oom ? -1 : 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Runtime backtrace metadata (`LBT1`)                                    */
+/* ---------------------------------------------------------------------- */
+
+#define BT_META_MAGIC 0x3154424cu /* "LBT1" little-endian */
+#define BT_META_VERSION 1u
+#define BT_META_HEADER_SIZE 32u
+#define BT_META_ENTRY_SIZE 48u
+
+int dwarf_bt_meta_build(const DwarfInfoModule *mod, DwarfBtMeta *out)
+{
+    if (out == NULL) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    if (mod == NULL || mod->funcs == NULL || mod->n_funcs == 0u) {
+        /* Still emit an empty, self-describing header so the runtime can
+         * distinguish "compiler metadata, zero functions" from no table. */
+        Buf empty;
+        memset(&empty, 0, sizeof empty);
+        if (buf_u32(&empty, BT_META_MAGIC) != 0 ||
+            buf_u16(&empty, BT_META_VERSION) != 0 ||
+            buf_u16(&empty, 0u) != 0 ||
+            buf_u32(&empty, 0u) != 0 ||
+            buf_u32(&empty, 0u) != 0 ||
+            buf_u32(&empty, 0u) != 0 ||
+            buf_u32(&empty, 0u) != 0 ||
+            buf_u64(&empty, 0u) != 0 || empty.oom) {
+            buf_free(&empty);
+            return -1;
+        }
+        buf_patch64(&empty, 24u, (uint64_t)empty.len);
+        if (empty.oom) {
+            buf_free(&empty);
+            return -1;
+        }
+        out->data = empty.data;
+        out->len = empty.len;
+        return 0;
+    }
+    size_t n = 0u;
+    for (size_t i = 0u; i < mod->n_funcs; i++) {
+        if (mod->funcs[i].high_pc > mod->funcs[i].low_pc) {
+            n++;
+        }
+    }
+    Buf b;
+    memset(&b, 0, sizeof b);
+    if (buf_u32(&b, BT_META_MAGIC) != 0 ||
+        buf_u16(&b, BT_META_VERSION) != 0 ||
+        buf_u16(&b, 0u) != 0 ||
+        buf_u32(&b, (uint32_t)n) != 0 ||
+        buf_u32(&b, 0u) != 0 ||
+        buf_u32(&b, 0u) != 0 || /* cie_off patched below */
+        buf_u32(&b, 0u) != 0 || /* cie_len patched below */
+        buf_u64(&b, 0u) != 0) {
+        buf_free(&b);
+        return -1;
+    }
+    uint32_t *reloc_offsets = NULL;
+    size_t *func_indices = NULL;
+    if (n > 0u) {
+        reloc_offsets = (uint32_t *)calloc(n, sizeof(uint32_t));
+        func_indices = (size_t *)calloc(n, sizeof(size_t));
+        if (reloc_offsets == NULL || func_indices == NULL) {
+            free(reloc_offsets);
+            free(func_indices);
+            buf_free(&b);
+            return -1;
+        }
+    }
+    for (size_t i = 0u; i < n; i++) {
+        if (buf_u64(&b, 0u) != 0 ||      /* start (placeholder) */
+            buf_u64(&b, 0u) != 0 ||      /* size */
+            buf_u32(&b, 0u) != 0 ||      /* name_off */
+            buf_u32(&b, 0u) != 0 ||      /* file_off */
+            buf_u32(&b, 0u) != 0 ||      /* line */
+            buf_u32(&b, 0u) != 0 ||      /* col */
+            buf_u32(&b, 0u) != 0 ||      /* cfi_off */
+            buf_u32(&b, 0u) != 0 ||      /* cfi_len */
+            buf_u32(&b, 0u) != 0 ||
+            buf_u32(&b, 0u) != 0) {
+            goto fail;
+        }
+    }
+    int x64 = mod->arch != DWARF_ARCH_AARCH64;
+    size_t cie_off = b.len;
+    if (x64) {
+        if (cfi_def_cfa(&b, 7u, 8u) != 0 ||
+            cfi_offset(&b, 16u, 1u) != 0) {
+            goto fail;
+        }
+    } else {
+        if (cfi_def_cfa(&b, 31u, 0u) != 0) {
+            goto fail;
+        }
+    }
+    size_t cie_len = b.len - cie_off;
+    uint32_t file_off = 0u;
+    int have_file = 0;
+    size_t k = 0u;
+    for (size_t i = 0u; i < mod->n_funcs; i++) {
+        const DwarfFuncInfo *f = &mod->funcs[i];
+        if (f->high_pc <= f->low_pc) {
+            continue;
+        }
+        size_t ent = BT_META_HEADER_SIZE + k * BT_META_ENTRY_SIZE;
+        func_indices[k] = i;
+        reloc_offsets[k] = (uint32_t)ent;
+        uint64_t size = f->high_pc - f->low_pc;
+        buf_patch64(&b, ent + 8u, size);
+        size_t cfi_off = b.len;
+        if (cfi_emit_fde_ops(f, x64, &b) != 0) {
+            goto fail;
+        }
+        size_t cfi_len = b.len - cfi_off;
+        if (cfi_off > UINT32_MAX || cfi_len > UINT32_MAX) {
+            goto fail;
+        }
+        buf_patch32(&b, ent + 32u, (uint32_t)cfi_off);
+        buf_patch32(&b, ent + 36u, (uint32_t)cfi_len);
+        uint32_t line = f->decl_line == 0u ? 1u : f->decl_line;
+        buf_patch32(&b, ent + 24u, line);
+        buf_patch32(&b, ent + 28u, 1u);
+        if (!have_file) {
+            const char *src = mod->source_name == NULL ||
+                              mod->source_name[0] == '\0'
+                                  ? "input.lore"
+                                  : mod->source_name;
+            file_off = (uint32_t)b.len;
+            if (buf_put(&b, src, strlen(src) + 1u) != 0) {
+                goto fail;
+            }
+            have_file = 1;
+        }
+        buf_patch32(&b, ent + 20u, file_off);
+        const char *nm = f->name == NULL || f->name[0] == '\0'
+                             ? "?"
+                             : f->name;
+        uint32_t name_off = (uint32_t)b.len;
+        if (buf_put(&b, nm, strlen(nm) + 1u) != 0) {
+            goto fail;
+        }
+        buf_patch32(&b, ent + 16u, name_off);
+        k++;
+    }
+    if (cie_off > UINT32_MAX || cie_len > UINT32_MAX) {
+        goto fail;
+    }
+    buf_patch32(&b, 16u, (uint32_t)cie_off);
+    buf_patch32(&b, 20u, (uint32_t)cie_len);
+    buf_patch64(&b, 24u, (uint64_t)b.len);
+    if (b.oom) {
+        goto fail;
+    }
+    out->data = b.data;
+    out->len = b.len;
+    out->count = n;
+    out->reloc_offsets = reloc_offsets;
+    out->func_indices = func_indices;
+    return 0;
+fail:
+    free(reloc_offsets);
+    free(func_indices);
+    buf_free(&b);
+    return -1;
+}
+
+void dwarf_bt_meta_free(DwarfBtMeta *m)
+{
+    if (m == NULL) return;
+    free(m->data);
+    free(m->reloc_offsets);
+    free(m->func_indices);
+    memset(m, 0, sizeof(*m));
 }
 
 /* ---------------------------------------------------------------------- */

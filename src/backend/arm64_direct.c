@@ -71,6 +71,9 @@ extern int dwarf_info_build(const DwarfInfoModule *mod,
                             uint8_t **out_str, size_t *out_str_len,
                             uint8_t **out_eh_frame,
                             size_t *out_eh_frame_len) __attribute__((weak));
+extern int dwarf_bt_meta_build(const DwarfInfoModule *mod,
+                               DwarfBtMeta *out) __attribute__((weak));
+extern void dwarf_bt_meta_free(DwarfBtMeta *m) __attribute__((weak));
 #endif
 
 /* IEEE-754 double bit patterns used by the scalar FP lowering. */
@@ -150,7 +153,15 @@ typedef struct DataSym {
   int sec;
   size_t off;
   size_t size;
+  int global;
 } DataSym;
+
+typedef struct DataLinkReloc {
+  size_t off;       /* absolute offset in .data */
+  int target_code;  /* 1 = CodeSym id, 0 = DataSym id */
+  int target;
+  int64_t addend;
+} DataLinkReloc;
 
 typedef struct CodeSym {
   char *name;
@@ -193,6 +204,9 @@ typedef struct Cg {
   DataSym *dsyms;
   size_t n_dsyms;
   size_t cap_dsyms;
+  DataLinkReloc *drelocs;
+  size_t n_drelocs;
+  size_t cap_drelocs;
   CodeSym *csyms;
   size_t n_csyms;
   size_t cap_csyms;
@@ -489,8 +503,32 @@ static int cg_add_dsym(Cg *cg, const char *name, int sec, size_t off,
   cg->dsyms[cg->n_dsyms].sec = sec;
   cg->dsyms[cg->n_dsyms].off = off;
   cg->dsyms[cg->n_dsyms].size = size;
+  cg->dsyms[cg->n_dsyms].global = 0;
   cg->n_dsyms++;
   return id;
+}
+
+static void cg_add_dreloc(Cg *cg, size_t off, int target_code, int target,
+                          int64_t addend) {
+  if (cg->failed) {
+    return;
+  }
+  if (cg->n_drelocs == cg->cap_drelocs) {
+    size_t nc = cg->cap_drelocs == 0u ? 16u : cg->cap_drelocs * 2u;
+    DataLinkReloc *grown = (DataLinkReloc *)realloc(
+        cg->drelocs, nc * sizeof(DataLinkReloc));
+    if (grown == NULL) {
+      cg_fail(cg, "out of memory");
+      return;
+    }
+    cg->drelocs = grown;
+    cg->cap_drelocs = nc;
+  }
+  cg->drelocs[cg->n_drelocs].off = off;
+  cg->drelocs[cg->n_drelocs].target_code = target_code;
+  cg->drelocs[cg->n_drelocs].target = target;
+  cg->drelocs[cg->n_drelocs].addend = addend;
+  cg->n_drelocs++;
 }
 
 static int cg_codesym_get(Cg *cg, const char *name) {
@@ -5410,6 +5448,7 @@ static void cg_free(Cg *cg) {
     free(cg->dsyms[i].name);
   }
   free(cg->dsyms);
+  free(cg->drelocs);
   for (size_t i = 0; i < cg->n_csyms; i++) {
     free(cg->csyms[i].name);
   }
@@ -5438,6 +5477,93 @@ static int cg_find_main(const LangIrModule *mod) {
     }
   }
   return -1;
+}
+
+static int cg_build_bt_meta(Cg *cg) {
+  if (dwarf_bt_meta_build == NULL || cg->n_dfuncs == 0u) {
+    return 0;
+  }
+  size_t nf = cg->n_dfuncs;
+  DwarfFuncInfo *fi = (DwarfFuncInfo *)calloc(nf, sizeof(DwarfFuncInfo));
+  if (fi == NULL) {
+    cg_fail(cg, "out of memory building backtrace metadata");
+    return 1;
+  }
+  for (size_t i = 0u; i < nf; i++) {
+    const DFunc *df = &cg->dfuncs[i];
+    fi[i].name = df->name;
+    fi[i].low_pc = (uint64_t)df->low_off;
+    fi[i].high_pc = (uint64_t)df->high_off;
+    fi[i].decl_file = 1u;
+    fi[i].decl_line = df->decl_line == 0u ? 1u : df->decl_line;
+    fi[i].body_pc = (uint64_t)df->body_off;
+    fi[i].frame_size = df->frame_size;
+  }
+  char rel_buf[512];
+  const char *src = cg_debug_source_name(cg, rel_buf, sizeof(rel_buf));
+  DwarfInfoModule dm;
+  memset(&dm, 0, sizeof(dm));
+  dm.arch = DWARF_ARCH_AARCH64;
+  dm.source_name = src;
+  dm.comp_dir = ".";
+  dm.text_low = 0u;
+  dm.text_high = (uint64_t)a64_code_size(cg->code);
+  dm.funcs = fi;
+  dm.n_funcs = nf;
+  DwarfBtMeta bt;
+  memset(&bt, 0, sizeof(bt));
+  int rc = dwarf_bt_meta_build(&dm, &bt);
+  free(fi);
+  if (rc != 0 || bt.len > UINT32_MAX) {
+    if (dwarf_bt_meta_free != NULL) dwarf_bt_meta_free(&bt);
+    cg_fail(cg, "failed to build backtrace metadata");
+    return 1;
+  }
+  while ((cg->data.len % 8u) != 0u) {
+    if (buf_zeros(&cg->data, 1u) != 0) {
+      if (dwarf_bt_meta_free != NULL) dwarf_bt_meta_free(&bt);
+      cg_fail(cg, "out of memory");
+      return 1;
+    }
+  }
+  size_t off = cg->data.len;
+  if (buf_append(&cg->data, bt.data, bt.len) != 0) {
+    if (dwarf_bt_meta_free != NULL) dwarf_bt_meta_free(&bt);
+    cg_fail(cg, "out of memory");
+    return 1;
+  }
+  int ds = cg_add_dsym(cg, "__lang_bt_meta", DS_DATA, off, bt.len);
+  if (ds < 0) {
+    if (dwarf_bt_meta_free != NULL) dwarf_bt_meta_free(&bt);
+    return 1;
+  }
+  cg->dsyms[ds].global = 1;
+  for (size_t i = 0u; i < bt.count; i++) {
+    size_t dfi = bt.func_indices[i];
+    if (dfi >= cg->n_dfuncs) {
+      cg_fail(cg, "backtrace metadata function index out of range");
+      goto meta_fail;
+    }
+    size_t low = cg->dfuncs[dfi].low_off;
+    int csym = -1;
+    for (size_t k = 0u; k < cg->n_csyms; k++) {
+      if (cg->csyms[k].defined && cg->csyms[k].is_func &&
+          cg->csyms[k].off == low) {
+        csym = (int)k;
+        break;
+      }
+    }
+    if (csym < 0) {
+      cg_fail(cg, "backtrace metadata function symbol not found");
+      goto meta_fail;
+    }
+    cg_add_dreloc(cg, off + bt.reloc_offsets[i], 1, csym, 0);
+  }
+  if (dwarf_bt_meta_free != NULL) dwarf_bt_meta_free(&bt);
+  return 0;
+meta_fail:
+  if (dwarf_bt_meta_free != NULL) dwarf_bt_meta_free(&bt);
+  return 1;
 }
 
 static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
@@ -5486,6 +5612,9 @@ static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
   emit_traps(cg);
   if (emit_startup) {
     emit_start(cg, mod, (size_t)main_idx);
+  }
+  if (!cg->failed && cg_build_bt_meta(cg) != 0) {
+    cg->failed = 1;
   }
   if (cg->failed) {
     goto fail;
@@ -5895,7 +6024,7 @@ static size_t cg_collect_symbols(Cg *cg, A64Symbol **out_syms) {
     syms[k].section = ds->sec == DS_DATA ? A64_SEC_DATA : A64_SEC_BSS;
     syms[k].value = (uint64_t)ds->off;
     syms[k].size = (uint64_t)ds->size;
-    syms[k].binding = A64_BIND_LOCAL;
+    syms[k].binding = ds->global ? A64_BIND_GLOBAL : A64_BIND_LOCAL;
     syms[k].type = A64_TYPE_OBJECT;
     k++;
   }
@@ -5947,6 +6076,32 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     dwarf_sections_free(&dw);
     return 1;
   }
+  A64DataReloc *drel = NULL;
+  if (cg->n_drelocs > 0u) {
+    drel = (A64DataReloc *)calloc(cg->n_drelocs, sizeof(A64DataReloc));
+    if (drel == NULL) {
+      free(syms);
+      if (debug_data != NULL) dwarf_line_free_buffer(debug_data);
+      dwarf_sections_free(&dw);
+      cg_fail(cg, "out of memory");
+      return 1;
+    }
+    for (size_t i = 0u; i < cg->n_drelocs; i++) {
+      const DataLinkReloc *r = &cg->drelocs[i];
+      drel[i].offset = (uint64_t)r->off;
+      drel[i].symbol_index = (size_t)r->target +
+                             (r->target_code ? cg->n_dsyms : 0u);
+      if (drel[i].symbol_index >= nsyms) {
+        free(drel);
+        free(syms);
+        if (debug_data != NULL) dwarf_line_free_buffer(debug_data);
+        dwarf_sections_free(&dw);
+        cg_fail(cg, "data relocation symbol out of range");
+        return 1;
+      }
+      drel[i].addend = r->addend;
+    }
+  }
   A64ObjectSpec spec;
   memset(&spec, 0, sizeof(spec));
   spec.code = cg->code;
@@ -5955,6 +6110,8 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   spec.bss_size = cg->bss_len;
   spec.symbols = syms;
   spec.symbol_count = nsyms;
+  spec.data_relocs = drel;
+  spec.data_reloc_count = cg->n_drelocs;
   spec.debug_line = debug_data;
   spec.debug_line_len = debug_len;
   spec.debug_info = dw.info;
@@ -5966,6 +6123,7 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   spec.eh_frame = dw.eh_frame;
   spec.eh_frame_len = dw.eh_frame_len;
   int rc = a64_emit_object(&spec, out_buf, out_len);
+  free(drel);
   free(syms);
   if (debug_data != NULL) {
     dwarf_line_free_buffer(debug_data);
@@ -6011,6 +6169,32 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     dwarf_sections_free(&dw);
     return 1;
   }
+  A64DataReloc *drel = NULL;
+  if (cg->n_drelocs > 0u) {
+    drel = (A64DataReloc *)calloc(cg->n_drelocs, sizeof(A64DataReloc));
+    if (drel == NULL) {
+      free(syms);
+      if (debug_data != NULL) dwarf_line_free_buffer(debug_data);
+      dwarf_sections_free(&dw);
+      cg_fail(cg, "out of memory");
+      return 1;
+    }
+    for (size_t i = 0u; i < cg->n_drelocs; i++) {
+      const DataLinkReloc *r = &cg->drelocs[i];
+      drel[i].offset = (uint64_t)r->off;
+      drel[i].symbol_index = (size_t)r->target +
+                             (r->target_code ? cg->n_dsyms : 0u);
+      if (drel[i].symbol_index >= nsyms) {
+        free(drel);
+        free(syms);
+        if (debug_data != NULL) dwarf_line_free_buffer(debug_data);
+        dwarf_sections_free(&dw);
+        cg_fail(cg, "data relocation symbol out of range");
+        return 1;
+      }
+      drel[i].addend = r->addend;
+    }
+  }
   A64ExecSpec spec;
   memset(&spec, 0, sizeof(spec));
   spec.code = cg->code;
@@ -6019,6 +6203,8 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   spec.bss_size = cg->bss_len;
   spec.symbols = syms;
   spec.symbol_count = nsyms;
+  spec.data_relocs = drel;
+  spec.data_reloc_count = cg->n_drelocs;
   spec.entry = (uint64_t)cg->csyms[start].off;
   spec.data_writable = 0;
   spec.debug_line = debug_data;
@@ -6032,6 +6218,7 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   spec.eh_frame = dw.eh_frame;
   spec.eh_frame_len = dw.eh_frame_len;
   int rc = a64_emit_executable(&spec, out_buf, out_len);
+  free(drel);
   free(syms);
   if (debug_data != NULL) {
     dwarf_line_free_buffer(debug_data);

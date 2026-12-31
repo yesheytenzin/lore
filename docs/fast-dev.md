@@ -462,7 +462,9 @@ Sections and metadata:
 - `.rela.text`, `.rela.rodata`, `.rela.data` (`SHT_RELA`, `SHF_INFO_LINK`,
   linked to `.symtab` and their target section);
 - `.symtab` with null, section symbols, local data/runtime symbols and global
-  user functions; `sh_info` points at the first global symbol;
+  user functions plus the global `__lang_bt_meta` backtrace metadata blob
+  (symbol-only `LBT1` table appended to `.data` with `R_X86_64_64` relocations
+  to function symbols); `sh_info` points at the first global symbol;
 - `.strtab`, `.shstrtab`, `.note.GNU-stack`;
 - section-relative `.debug_line`, `.debug_info`, `.debug_abbrev`,
   `.debug_str` and `.eh_frame` (same `dwarf_line.h` / `dwarf_info.h` builders
@@ -494,7 +496,8 @@ Executable images keep literals, messages and string descriptors together in
 the read-only `.rodata` PT_LOAD.  Relocatable objects instead place string
 descriptors (`lang_str_desc_*`) in writable `.data` while string bytes stay
 in `.rodata`.  Their pointer relocations therefore become `R_X86_64_64`
-entries in `.rela.data` targeting `lang_str_data_*`; `.rela.rodata` is empty.
+entries in `.rela.data` targeting `lang_str_data_*` or (for `__lang_bt_meta`)
+function symbols; `.rela.rodata` is empty.
 This satisfies the built-in linker's PIE/shared PIC check (absolute
 relocations must target writable data), so `lang link --pie` turns them into
 self-relocating `R_X86_64_RELATIVE` entries and `lang link --shared` emits
@@ -598,7 +601,8 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
   links for `.text`/`.rodata`/`.data`/`.bss`/`.rela.*`/`.symtab`/`.strtab`/
   debug/unwind sections, local-before-global symbol ordering, undefined
   external symbols + `PLT32`, `PC32` data references, `R_X86_64_64` string
-  descriptor relocations in writable `.rela.data` (empty `.rela.rodata`),
+  descriptor/metadata relocations in writable `.rela.data` (empty
+  `.rela.rodata`),
   deterministic bytes, `lang link` round-trips (including
   `emit-fast-obj-startup` and `lang link --pie` execution + `lang link
   --shared` ET_DYN with `R_X86_64_RELATIVE` relocations), object debug

@@ -396,9 +396,12 @@ def main():
             fail(f"runtime export mismatch: missing={missing} extra={extra} "
                  f"({len(exported)} exported)")
 
-        undef = require([nm_bin, "-u", str(rt_obj)]).stdout.strip()
-        if undef:
-            fail(f"runtime object has undefined symbols:\n{undef}")
+        undef_lines = require([nm_bin, "-u", str(rt_obj)]).stdout.splitlines()
+        bad_undef = [ln for ln in undef_lines
+                     if ln.strip() and ln.split()[-1] != "__lang_bt_meta"]
+        if bad_undef:
+            fail("runtime object has undefined symbols:\n" +
+                 "\n".join(bad_undef))
 
         # Link a freestanding static executable.
         linkers = detect_linkers()

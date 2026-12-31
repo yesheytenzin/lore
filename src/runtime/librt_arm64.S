@@ -2083,6 +2083,8 @@ DEFUN lang_rt_frame_reset
     ret
 ENDF lang_rt_frame_reset
 
+.weak __lang_bt_meta
+
 /* void lang_rt_backtrace_print(int fd)
  *
  * Prints the thread-local shadow frame stack innermost-first when frames
@@ -2153,48 +2155,16 @@ DEFUN lang_rt_backtrace_print
     cbnz x23, .Lbt_loop
     b .Lbt_done
 .Lbt_raw:
-    ldr x22, [x29, #8]      /* return address into our caller */
-    cbz x22, .Lbt_done
-    ldr x23, [x29]          /* caller frame pointer */
-    mov x24, #64            /* bounded depth */
-.Lbt_raw_loop:
+    /* Raw-frame fallback: PC/SP/FP of our caller plus optional weak metadata
+     * (`__lang_bt_meta`) for source symbolization and DWARF CFI unwinding. */
+    ldr x1, [x29, #8]
+    add x2, x29, #16
+    ldr x3, [x29]
+    adrp x4, :got:__lang_bt_meta
+    ldr x4, [x4, :got_lo12:__lang_bt_meta]
     mov x0, x19
-    LOAD_ADDR x1, .Lbt_raw_prefix
-    bl .Lwrite_cstr
-    mov x0, x19
-    mov x1, x22
-    bl .Lwrite_hex64_fd
-    mov x0, x19
-    LOAD_ADDR x1, .Lnewline
-    mov x2, #1
-    bl lang_rt_write
-    subs x24, x24, #1
-    b.eq .Lbt_done
-    cbz x23, .Lbt_done
-    tst x23, #7
-    b.ne .Lbt_done
-    mov x0, sp
-    cmp x23, x0
-    b.ls .Lbt_done
-    sub x0, x23, x0
-    ldr x1, =1048576
-    cmp x0, x1
-    b.hi .Lbt_done
-    ldr x22, [x23, #8]      /* caller's return address */
-    cbz x22, .Lbt_done
-    ldr x0, [x23]           /* next frame pointer */
-    cbz x0, .Lbt_raw_last
-    cmp x0, x23
-    b.ls .Lbt_done
-    sub x1, x0, x23
-    ldr x2, =1048576
-    cmp x1, x2
-    b.hi .Lbt_done
-    mov x23, x0
-    b .Lbt_raw_loop
-.Lbt_raw_last:
-    mov x23, #0
-    b .Lbt_raw_loop
+    bl __lang_bt_raw_impl
+    b .Lbt_done
 .Lbt_done:
     ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16
@@ -6999,4 +6969,1754 @@ ENDF lang_rt_timer_destroy
 
 
 
+
+
+
+
+
+/* --- Generated raw-backtrace helper (src/runtime/backtrace_impl.c) --- */
+	.text
+	.local	__lang_bt_raw_impl
+	.p2align	2
+	.type	__lang_bt_raw_impl,@function
+__lang_bt_raw_impl:                     // @__lang_bt_raw_impl
+// %bb.0:
+	stp	x29, x30, [sp, #-96]!           // 16-byte Folded Spill
+	stp	x28, x27, [sp, #16]             // 16-byte Folded Spill
+	mov	x29, sp
+	stp	x26, x25, [sp, #32]             // 16-byte Folded Spill
+	stp	x24, x23, [sp, #48]             // 16-byte Folded Spill
+	stp	x22, x21, [sp, #64]             // 16-byte Folded Spill
+	stp	x20, x19, [sp, #80]             // 16-byte Folded Spill
+	sub	sp, sp, #912
+	mov	x21, x3
+	mov	x19, x2
+	mov	x20, x0
+	cbz	x4, .LbtBB0_49
+// %bb.1:
+	ldr	w8, [x4]
+	mov	w9, #16972                      // =0x424c
+	movk	w9, #12628, lsl #16
+	cmp	w8, w9
+	b.ne	.LbtBB0_49
+// %bb.2:
+	ldr	w8, [x4, #4]
+	and	w9, w8, #0xffff
+	cmp	w9, #1
+	b.ne	.LbtBB0_49
+// %bb.3:
+	tbnz	w8, #17, .LbtBB0_66
+// %bb.4:
+	ldp	w14, w15, [x4, #16]
+	movi	v0.2d, #0000000000000000
+	mov	w8, #67108864                   // =0x4000000
+	ldr	x10, [x4, #24]
+	adds	x8, x19, x8
+	str	xzr, [sp, #880]
+	add	x9, x15, x14
+	csinv	x24, x8, xzr, lo
+	str	x19, [sp, #888]
+	cmp	x9, x10
+	str	x10, [sp, #40]                  // 8-byte Spill
+	stp	q0, q0, [sp, #640]
+	stp	q0, q0, [sp, #672]
+	stp	q0, q0, [sp, #704]
+	stp	q0, q0, [sp, #736]
+	stp	q0, q0, [sp, #768]
+	stp	q0, q0, [sp, #800]
+	stp	q0, q0, [sp, #832]
+	str	xzr, [sp, #864]
+	str	x21, [sp, #872]
+	b.hi	.LbtBB0_65
+// %bb.5:
+	mov	w16, wzr
+	add	x17, sp, #48
+	sub	x26, x24, #8
+	mov	w18, #31                        // =0x1f
+	mov	x0, x19
+.LbtBB0_6:                                // =>This Loop Header: Depth=1
+                                        //     Child Loop BB0_9 Depth 2
+                                        //     Child Loop BB0_14 Depth 2
+	ldr	w8, [x4, #8]
+	cbz	w8, .LbtBB0_65
+// %bb.7:                               //   in Loop: Header=BB0_6 Depth=1
+	add	x8, x8, x8, lsl #1
+	ldr	x3, [x4, #24]
+	mov	x23, xzr
+	lsl	x8, x8, #4
+	b	.LbtBB0_9
+.LbtBB0_8:                                //   in Loop: Header=BB0_9 Depth=2
+	add	x23, x23, #48
+	cmp	x8, x23
+	b.eq	.LbtBB0_65
+.LbtBB0_9:                                //   Parent Loop BB0_6 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	add	x9, x23, #80
+	cmp	x9, x3
+	b.hi	.LbtBB0_65
+// %bb.10:                              //   in Loop: Header=BB0_9 Depth=2
+	add	x9, x4, x23
+	ldr	x27, [x9, #32]
+	subs	x10, x1, x27
+	b.lo	.LbtBB0_8
+// %bb.11:                              //   in Loop: Header=BB0_9 Depth=2
+	ldr	x9, [x9, #40]
+	cmp	x10, x9
+	b.hs	.LbtBB0_8
+// %bb.12:                              //   in Loop: Header=BB0_6 Depth=1
+	mov	x9, xzr
+	mov	x10, xzr
+	add	x25, x4, x23
+	mov	x2, #-1                         // =0xffffffffffffffff
+	str	w16, [sp, #28]                  // 4-byte Spill
+	b	.LbtBB0_14
+.LbtBB0_13:                               //   in Loop: Header=BB0_14 Depth=2
+	add	x9, x9, #48
+	cmp	x8, x9
+	b.eq	.LbtBB0_20
+.LbtBB0_14:                               //   Parent Loop BB0_6 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	add	x11, x9, #80
+	cmp	x11, x3
+	b.hi	.LbtBB0_20
+// %bb.15:                              //   in Loop: Header=BB0_14 Depth=2
+	add	x11, x4, x9
+	ldp	x11, x12, [x11, #32]
+	cbz	x12, .LbtBB0_18
+// %bb.16:                              //   in Loop: Header=BB0_14 Depth=2
+	subs	x11, x1, x11
+	b.lo	.LbtBB0_13
+// %bb.17:                              //   in Loop: Header=BB0_14 Depth=2
+	cmp	x11, x12
+	b.hs	.LbtBB0_13
+	b	.LbtBB0_22
+.LbtBB0_18:                               //   in Loop: Header=BB0_14 Depth=2
+	sub	x12, x11, #1
+	cmp	x12, x1
+	b.hs	.LbtBB0_13
+// %bb.19:                              //   in Loop: Header=BB0_14 Depth=2
+	cmn	x2, #1
+	add	x13, x9, #32
+	ccmp	x11, x10, #2, ne
+	cset	w12, hi
+	cmp	w12, #0
+	csel	x10, x11, x10, ne
+	csel	x2, x13, x2, ne
+	b	.LbtBB0_13
+.LbtBB0_20:                               //   in Loop: Header=BB0_6 Depth=1
+	cmn	x2, #1
+	b.ne	.LbtBB0_23
+// %bb.21:                              //   in Loop: Header=BB0_6 Depth=1
+	mov	w10, wzr
+	b	.LbtBB0_24
+.LbtBB0_22:                               //   in Loop: Header=BB0_6 Depth=1
+	add	x2, x9, #32
+.LbtBB0_23:                               //   in Loop: Header=BB0_6 Depth=1
+	str	x0, [sp, #16]                   // 8-byte Spill
+	mov	x0, x20
+	mov	x27, x4
+	str	x24, [sp, #32]                  // 8-byte Spill
+	mov	x24, x1
+	mov	x1, x4
+	mov	x28, x14
+	mov	x22, x15
+	bl	bt_print_entry
+	mov	x4, x27
+	ldp	x27, x8, [x25, #32]
+	ldr	x0, [sp, #16]                   // 8-byte Reload
+	mov	x1, x24
+	ldr	x24, [sp, #32]                  // 8-byte Reload
+	mov	w18, #31                        // =0x1f
+	add	x17, sp, #48
+	mov	x15, x22
+	cmp	x8, #0
+	mov	x14, x28
+	movi	v0.2d, #0000000000000000
+	cset	w10, eq
+.LbtBB0_24:                               //   in Loop: Header=BB0_6 Depth=1
+	add	x8, x4, x23
+	ldr	x9, [sp, #40]                   // 8-byte Reload
+	ldp	w28, w23, [x8, #64]
+	add	x8, x23, x28
+	cmp	x8, x9
+	b.hi	.LbtBB0_65
+// %bb.25:                              //   in Loop: Header=BB0_6 Depth=1
+	mov	x25, x0
+	add	x0, sp, #48
+	str	x4, [sp, #32]                   // 8-byte Spill
+	mov	x22, x24
+	mov	x24, x1
+	add	x1, x4, x14
+	mov	x2, x15
+	mov	x3, xzr
+	mov	w4, wzr
+	str	w10, [sp, #4]                   // 4-byte Spill
+	str	w18, [sp, #48]
+	str	xzr, [sp, #56]
+	stp	q0, q0, [sp, #64]
+	stp	q0, q0, [sp, #96]
+	stp	q0, q0, [sp, #128]
+	stp	q0, q0, [sp, #160]
+	stp	q0, q0, [sp, #192]
+	stp	q0, q0, [sp, #224]
+	stp	q0, q0, [sp, #256]
+	stp	q0, q0, [sp, #288]
+	stp	q0, q0, [sp, #320]
+	stp	q0, q0, [sp, #352]
+	stp	q0, q0, [x17, #336]
+	stp	q0, q0, [x17, #368]
+	stp	q0, q0, [x17, #400]
+	stp	q0, q0, [x17, #432]
+	stp	q0, q0, [x17, #464]
+	stp	q0, q0, [x17, #496]
+	stp	q0, q0, [x17, #528]
+	stp	q0, q0, [x17, #560]
+	stp	x15, x14, [sp, #8]              // 16-byte Folded Spill
+	bl	__lang_btimpl_cfi_run
+	cbz	w0, .LbtBB0_65
+// %bb.26:                              //   in Loop: Header=BB0_6 Depth=1
+	mov	x8, x24
+	add	x0, sp, #48
+	mov	x2, x23
+	sub	x3, x8, x27
+	ldr	x8, [sp, #32]                   // 8-byte Reload
+	mov	w4, #1                          // =0x1
+	mov	x24, x22
+	add	x1, x8, x28
+	bl	__lang_btimpl_cfi_run
+	cbz	w0, .LbtBB0_65
+// %bb.27:                              //   in Loop: Header=BB0_6 Depth=1
+	ldr	w9, [sp, #48]
+	cmp	w9, #31
+	b.hi	.LbtBB0_65
+// %bb.28:                              //   in Loop: Header=BB0_6 Depth=1
+	add	x10, sp, #640
+	ldr	x8, [sp, #56]
+	ldr	x9, [x10, x9, lsl #3]
+	tbnz	x8, #63, .LbtBB0_30
+// %bb.29:                              //   in Loop: Header=BB0_6 Depth=1
+	cmn	x9, x8
+	b.lo	.LbtBB0_31
+	b	.LbtBB0_65
+.LbtBB0_30:                               //   in Loop: Header=BB0_6 Depth=1
+	neg	x10, x8
+	cmp	x9, x10
+	b.lo	.LbtBB0_65
+.LbtBB0_31:                               //   in Loop: Header=BB0_6 Depth=1
+	add	x8, x8, x9
+	tst	x8, #0x7
+	b.ne	.LbtBB0_65
+// %bb.32:                              //   in Loop: Header=BB0_6 Depth=1
+	subs	x9, x8, x25
+	b.ls	.LbtBB0_65
+// %bb.33:                              //   in Loop: Header=BB0_6 Depth=1
+	cmp	x9, #256, lsl #12               // =1048576
+	b.hi	.LbtBB0_65
+// %bb.34:                              //   in Loop: Header=BB0_6 Depth=1
+	cmp	x8, x19
+	b.lo	.LbtBB0_65
+// %bb.35:                              //   in Loop: Header=BB0_6 Depth=1
+	cmp	x8, x24
+	b.hs	.LbtBB0_65
+// %bb.36:                              //   in Loop: Header=BB0_6 Depth=1
+	ldrb	w9, [sp, #94]
+	cmp	w9, #1
+	b.ne	.LbtBB0_65
+// %bb.37:                              //   in Loop: Header=BB0_6 Depth=1
+	ldr	x9, [sp, #368]
+	lsr	x10, x9, #29
+	cbnz	x10, .LbtBB0_65
+// %bb.38:                              //   in Loop: Header=BB0_6 Depth=1
+	lsl	x9, x9, #3
+	subs	x9, x8, x9
+	b.lo	.LbtBB0_65
+// %bb.39:                              //   in Loop: Header=BB0_6 Depth=1
+	cmp	x9, x19
+	b.lo	.LbtBB0_65
+// %bb.40:                              //   in Loop: Header=BB0_6 Depth=1
+	cmp	x9, x26
+	b.hi	.LbtBB0_65
+// %bb.41:                              //   in Loop: Header=BB0_6 Depth=1
+	ldr	x1, [x9]
+	cbz	x1, .LbtBB0_65
+// %bb.42:                              //   in Loop: Header=BB0_6 Depth=1
+	ldrb	w9, [sp, #93]
+	cmp	w9, #1
+	b.ne	.LbtBB0_48
+// %bb.43:                              //   in Loop: Header=BB0_6 Depth=1
+	ldr	x9, [sp, #360]
+	lsr	x10, x9, #29
+	cbnz	x10, .LbtBB0_65
+// %bb.44:                              //   in Loop: Header=BB0_6 Depth=1
+	lsl	x9, x9, #3
+	subs	x9, x8, x9
+	b.lo	.LbtBB0_65
+// %bb.45:                              //   in Loop: Header=BB0_6 Depth=1
+	cmp	x9, x19
+	b.lo	.LbtBB0_65
+// %bb.46:                              //   in Loop: Header=BB0_6 Depth=1
+	cmp	x9, x26
+	b.hi	.LbtBB0_65
+// %bb.47:                              //   in Loop: Header=BB0_6 Depth=1
+	ldr	x21, [x9]
+.LbtBB0_48:                               //   in Loop: Header=BB0_6 Depth=1
+	ldr	w16, [sp, #28]                  // 4-byte Reload
+	movi	v0.2d, #0000000000000000
+	ldr	w9, [sp, #4]                    // 4-byte Reload
+	ldp	x15, x14, [sp, #8]              // 16-byte Folded Reload
+	mov	x0, x8
+	add	w16, w16, #1
+	ldr	x4, [sp, #32]                   // 8-byte Reload
+	add	x17, sp, #48
+	cmp	w16, #64
+	mov	w18, #31                        // =0x1f
+	str	x8, [sp, #888]
+	csinc	w9, w9, wzr, ne
+	str	x21, [sp, #872]
+	tbz	w9, #0, .LbtBB0_6
+	b	.LbtBB0_65
+.LbtBB0_49:
+	mov	w8, #67108864                   // =0x4000000
+	adds	x8, x19, x8
+	csinv	x22, x8, xzr, lo
+	cbz	x1, .LbtBB0_65
+// %bb.50:
+	mov	x0, x20
+	bl	__lang_btimpl_print_raw
+	cbz	x21, .LbtBB0_65
+// %bb.51:
+	and	x8, x21, #0x7
+	cbnz	x8, .LbtBB0_65
+// %bb.52:
+	mov	w23, wzr
+	sub	x24, x22, #8
+	mov	w25, #63                        // =0x3f
+.LbtBB0_53:                               // =>This Inner Loop Header: Depth=1
+	cmp	x21, x24
+	b.hi	.LbtBB0_65
+// %bb.54:                              //   in Loop: Header=BB0_53 Depth=1
+	cmp	x21, x19
+	b.lo	.LbtBB0_65
+// %bb.55:                              //   in Loop: Header=BB0_53 Depth=1
+	cmp	x21, x22
+	b.hs	.LbtBB0_65
+// %bb.56:                              //   in Loop: Header=BB0_53 Depth=1
+	mov	x8, x21
+	ldr	x26, [x8], #8
+	cmp	x8, x24
+	b.hi	.LbtBB0_65
+// %bb.57:                              //   in Loop: Header=BB0_53 Depth=1
+	cmp	x8, x22
+	b.hs	.LbtBB0_65
+// %bb.58:                              //   in Loop: Header=BB0_53 Depth=1
+	ldr	x1, [x8]
+	cbz	x1, .LbtBB0_65
+// %bb.59:                              //   in Loop: Header=BB0_53 Depth=1
+	cbz	x26, .LbtBB0_62
+// %bb.60:                              //   in Loop: Header=BB0_53 Depth=1
+	subs	x8, x26, x21
+	b.ls	.LbtBB0_65
+// %bb.61:                              //   in Loop: Header=BB0_53 Depth=1
+	cmp	x8, #256, lsl #12               // =1048576
+	b.hi	.LbtBB0_65
+.LbtBB0_62:                               //   in Loop: Header=BB0_53 Depth=1
+	cbz	w25, .LbtBB0_65
+// %bb.63:                              //   in Loop: Header=BB0_53 Depth=1
+	mov	x0, x20
+	add	w23, w23, #1
+	bl	__lang_btimpl_print_raw
+	cbz	x26, .LbtBB0_65
+// %bb.64:                              //   in Loop: Header=BB0_53 Depth=1
+	and	x8, x26, #0x7
+	sub	w25, w25, #1
+	mov	x21, x26
+	cbz	x8, .LbtBB0_53
+.LbtBB0_65:
+	add	sp, sp, #912
+	ldp	x20, x19, [sp, #80]             // 16-byte Folded Reload
+	ldp	x22, x21, [sp, #64]             // 16-byte Folded Reload
+	ldp	x24, x23, [sp, #48]             // 16-byte Folded Reload
+	ldp	x26, x25, [sp, #32]             // 16-byte Folded Reload
+	ldp	x28, x27, [sp, #16]             // 16-byte Folded Reload
+	ldp	x29, x30, [sp], #96             // 16-byte Folded Reload
+	ret
+.LbtBB0_66:
+	mov	x0, x20
+	mov	x2, x19
+	mov	x3, x21
+	add	sp, sp, #912
+	ldp	x20, x19, [sp, #80]             // 16-byte Folded Reload
+	ldp	x22, x21, [sp, #64]             // 16-byte Folded Reload
+	ldp	x24, x23, [sp, #48]             // 16-byte Folded Reload
+	ldp	x26, x25, [sp, #32]             // 16-byte Folded Reload
+	ldp	x28, x27, [sp, #16]             // 16-byte Folded Reload
+	ldp	x29, x30, [sp], #96             // 16-byte Folded Reload
+	b	__lang_btimpl_fp_walk
+.Lfunc_end0:
+	.size	__lang_bt_raw_impl, .Lfunc_end0-__lang_bt_raw_impl
+                                        // -- End function
+	.p2align	2                               // -- Begin function __lang_btimpl_fp_walk
+	.type	__lang_btimpl_fp_walk,@function
+__lang_btimpl_fp_walk:                             // @__lang_btimpl_fp_walk
+// %bb.0:
+	stp	x29, x30, [sp, #-80]!           // 16-byte Folded Spill
+	mov	w8, #67108864                   // =0x4000000
+	stp	x24, x23, [sp, #32]             // 16-byte Folded Spill
+	mov	x29, sp
+	adds	x8, x2, x8
+	stp	x26, x25, [sp, #16]             // 16-byte Folded Spill
+	csinv	x23, x8, xzr, lo
+	stp	x22, x21, [sp, #48]             // 16-byte Folded Spill
+	stp	x20, x19, [sp, #64]             // 16-byte Folded Spill
+	cbz	x1, .LbtBB1_30
+// %bb.1:
+	mov	w26, #16972                     // =0x424c
+	mov	x19, x4
+	mov	x22, x3
+	mov	x20, x2
+	mov	x21, x0
+	mov	w24, wzr
+	sub	x25, x23, #8
+	movk	w26, #12628, lsl #16
+	b	.LbtBB1_3
+.LbtBB1_2:                                //   in Loop: Header=BB1_3 Depth=1
+	add	w24, w24, #1
+	mov	x22, x8
+	cmp	w24, #64
+	b.eq	.LbtBB1_30
+.LbtBB1_3:                                // =>This Loop Header: Depth=1
+                                        //     Child Loop BB1_9 Depth 2
+	cbz	x19, .LbtBB1_16
+// %bb.4:                               //   in Loop: Header=BB1_3 Depth=1
+	ldr	w8, [x19]
+	cmp	w8, w26
+	b.ne	.LbtBB1_16
+// %bb.5:                               //   in Loop: Header=BB1_3 Depth=1
+	ldrh	w8, [x19, #4]
+	cmp	w8, #1
+	b.ne	.LbtBB1_16
+// %bb.6:                               //   in Loop: Header=BB1_3 Depth=1
+	ldr	w10, [x19, #8]
+	cbz	w10, .LbtBB1_16
+// %bb.7:                               //   in Loop: Header=BB1_3 Depth=1
+	add	x10, x10, x10, lsl #1
+	ldr	x3, [x19, #24]
+	mov	x8, xzr
+	mov	x9, xzr
+	mov	x2, #-1                         // =0xffffffffffffffff
+	lsl	x10, x10, #4
+	b	.LbtBB1_9
+.LbtBB1_8:                                //   in Loop: Header=BB1_9 Depth=2
+	add	x8, x8, #48
+	cmp	x10, x8
+	b.eq	.LbtBB1_15
+.LbtBB1_9:                                //   Parent Loop BB1_3 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	add	x11, x8, #80
+	cmp	x11, x3
+	b.hi	.LbtBB1_15
+// %bb.10:                              //   in Loop: Header=BB1_9 Depth=2
+	add	x11, x19, x8
+	ldp	x11, x12, [x11, #32]
+	cbz	x12, .LbtBB1_13
+// %bb.11:                              //   in Loop: Header=BB1_9 Depth=2
+	subs	x11, x1, x11
+	b.lo	.LbtBB1_8
+// %bb.12:                              //   in Loop: Header=BB1_9 Depth=2
+	cmp	x11, x12
+	b.hs	.LbtBB1_8
+	b	.LbtBB1_28
+.LbtBB1_13:                               //   in Loop: Header=BB1_9 Depth=2
+	sub	x12, x11, #1
+	cmp	x12, x1
+	b.hs	.LbtBB1_8
+// %bb.14:                              //   in Loop: Header=BB1_9 Depth=2
+	cmn	x2, #1
+	add	x13, x8, #32
+	ccmp	x11, x9, #2, ne
+	cset	w12, hi
+	cmp	w12, #0
+	csel	x9, x11, x9, ne
+	csel	x2, x13, x2, ne
+	b	.LbtBB1_8
+.LbtBB1_15:                               //   in Loop: Header=BB1_3 Depth=1
+	cmn	x2, #1
+	b.ne	.LbtBB1_29
+.LbtBB1_16:                               //   in Loop: Header=BB1_3 Depth=1
+	mov	x0, x21
+	bl	__lang_btimpl_print_raw
+	cbz	x22, .LbtBB1_30
+.LbtBB1_17:                               //   in Loop: Header=BB1_3 Depth=1
+	and	x8, x22, #0x7
+	cbnz	x8, .LbtBB1_30
+// %bb.18:                              //   in Loop: Header=BB1_3 Depth=1
+	cmp	x22, x20
+	b.lo	.LbtBB1_30
+// %bb.19:                              //   in Loop: Header=BB1_3 Depth=1
+	cmp	x22, x23
+	b.hs	.LbtBB1_30
+// %bb.20:                              //   in Loop: Header=BB1_3 Depth=1
+	cmp	x22, x25
+	b.hi	.LbtBB1_30
+// %bb.21:                              //   in Loop: Header=BB1_3 Depth=1
+	mov	x9, x22
+	ldr	x8, [x9], #8
+	cmp	x9, x20
+	b.lo	.LbtBB1_30
+// %bb.22:                              //   in Loop: Header=BB1_3 Depth=1
+	cmp	x9, x23
+	b.hs	.LbtBB1_30
+// %bb.23:                              //   in Loop: Header=BB1_3 Depth=1
+	cmp	x9, x25
+	b.hi	.LbtBB1_30
+// %bb.24:                              //   in Loop: Header=BB1_3 Depth=1
+	ldr	x1, [x9]
+	cbz	x1, .LbtBB1_30
+// %bb.25:                              //   in Loop: Header=BB1_3 Depth=1
+	cbz	x8, .LbtBB1_2
+// %bb.26:                              //   in Loop: Header=BB1_3 Depth=1
+	subs	x9, x8, x22
+	b.ls	.LbtBB1_30
+// %bb.27:                              //   in Loop: Header=BB1_3 Depth=1
+	cmp	x9, #256, lsl #12               // =1048576
+	b.ls	.LbtBB1_2
+	b	.LbtBB1_30
+.LbtBB1_28:                               //   in Loop: Header=BB1_3 Depth=1
+	add	x2, x8, #32
+.LbtBB1_29:                               //   in Loop: Header=BB1_3 Depth=1
+	mov	x0, x21
+	mov	x1, x19
+	bl	bt_print_entry
+	cbnz	x22, .LbtBB1_17
+.LbtBB1_30:
+	ldp	x20, x19, [sp, #64]             // 16-byte Folded Reload
+	ldp	x22, x21, [sp, #48]             // 16-byte Folded Reload
+	ldp	x24, x23, [sp, #32]             // 16-byte Folded Reload
+	ldp	x26, x25, [sp, #16]             // 16-byte Folded Reload
+	ldp	x29, x30, [sp], #80             // 16-byte Folded Reload
+	ret
+.Lfunc_end1:
+	.size	__lang_btimpl_fp_walk, .Lfunc_end1-__lang_btimpl_fp_walk
+                                        // -- End function
+	.p2align	2                               // -- Begin function __lang_btimpl_print_raw
+	.type	__lang_btimpl_print_raw,@function
+__lang_btimpl_print_raw:                           // @__lang_btimpl_print_raw
+// %bb.0:
+	sub	sp, sp, #16
+	mov	x10, x1
+	mov	w8, #64                         // =0x40
+	mov	x9, x0
+	mov	w2, #7                          // =0x7
+	adrp	x1, .L.str.6
+	add	x1, x1, :lo12:.L.str.6
+	//APP
+	svc	#0
+	//NO_APP
+	and	x11, x10, #0xf
+	adrp	x8, __lang_btimpl_hex64.hex
+	add	x8, x8, :lo12:__lang_btimpl_hex64.hex
+	ubfx	x12, x10, #4, #4
+	ubfx	x13, x10, #8, #4
+	ldrb	w11, [x8, x11]
+	ubfx	x14, x10, #12, #4
+	mov	x0, x9
+	ldrb	w12, [x8, x12]
+	mov	x1, sp
+	mov	w2, #16                         // =0x10
+	strb	w11, [sp, #15]
+	ldrb	w11, [x8, x13]
+	ubfx	x13, x10, #16, #4
+	strb	w12, [sp, #14]
+	ldrb	w12, [x8, x14]
+	ubfx	x14, x10, #20, #4
+	strb	w11, [sp, #13]
+	ldrb	w11, [x8, x13]
+	ubfx	x13, x10, #24, #4
+	strb	w12, [sp, #12]
+	ldrb	w12, [x8, x14]
+	lsr	w14, w10, #28
+	strb	w11, [sp, #11]
+	ldrb	w11, [x8, x13]
+	ubfx	x13, x10, #32, #4
+	strb	w12, [sp, #10]
+	ldrb	w12, [x8, x14]
+	ubfx	x14, x10, #36, #4
+	strb	w11, [sp, #9]
+	ldrb	w11, [x8, x13]
+	ubfx	x13, x10, #40, #4
+	strb	w12, [sp, #8]
+	ldrb	w12, [x8, x14]
+	ubfx	x14, x10, #44, #4
+	strb	w11, [sp, #7]
+	ldrb	w11, [x8, x13]
+	ubfx	x13, x10, #48, #4
+	strb	w12, [sp, #6]
+	ldrb	w12, [x8, x14]
+	ubfx	x14, x10, #52, #4
+	strb	w11, [sp, #5]
+	ldrb	w11, [x8, x13]
+	ubfx	x13, x10, #56, #4
+	lsr	x10, x10, #60
+	strb	w12, [sp, #4]
+	ldrb	w12, [x8, x14]
+	strb	w11, [sp, #3]
+	ldrb	w11, [x8, x13]
+	ldrb	w8, [x8, x10]
+	strb	w12, [sp, #2]
+	strb	w11, [sp, #1]
+	strb	w8, [sp]
+	mov	w8, #64                         // =0x40
+	//APP
+	svc	#0
+	//NO_APP
+	adrp	x1, .L.str.7
+	add	x1, x1, :lo12:.L.str.7
+	mov	x0, x9
+	mov	w2, #1                          // =0x1
+	mov	w8, #64                         // =0x40
+	//APP
+	svc	#0
+	//NO_APP
+	add	sp, sp, #16
+	ret
+.Lfunc_end2:
+	.size	__lang_btimpl_print_raw, .Lfunc_end2-__lang_btimpl_print_raw
+                                        // -- End function
+	.p2align	2                               // -- Begin function bt_print_entry
+	.type	bt_print_entry,@function
+bt_print_entry:                         // @bt_print_entry
+// %bb.0:
+	sub	sp, sp, #16
+	add	x8, x1, x2
+	mov	x10, x1
+	mov	x9, x0
+	ldp	w14, w15, [x8, #16]
+	ldp	w12, w11, [x8, #24]
+	mov	w8, #64                         // =0x40
+	adrp	x1, .L.str.1
+	add	x1, x1, :lo12:.L.str.1
+	add	x16, x10, x14
+	cmp	x3, x14
+	adrp	x14, .L.str
+	add	x14, x14, :lo12:.L.str
+	mov	w2, #5                          // =0x5
+	//APP
+	svc	#0
+	//NO_APP
+	csel	x8, x16, x14, hi
+	mov	x13, xzr
+	ldrb	w16, [x8]
+	cmp	w16, #0
+	csel	x1, x14, x8, eq
+.LbtBB3_1:                                // =>This Inner Loop Header: Depth=1
+	ldrb	w8, [x1, x13]
+	add	x13, x13, #1
+	cbnz	w8, .LbtBB3_1
+// %bb.2:
+	add	x8, x10, x15
+	cmp	x3, x15
+	csel	x10, x8, x14, hi
+	subs	x2, x13, #1
+	b.eq	.LbtBB3_4
+// %bb.3:
+	mov	x0, x9
+	mov	w8, #64                         // =0x40
+	//APP
+	svc	#0
+	//NO_APP
+.LbtBB3_4:
+	mov	x0, x9
+	mov	w2, #2                          // =0x2
+	adrp	x1, .L.str.2
+	add	x1, x1, :lo12:.L.str.2
+	mov	w8, #64                         // =0x40
+	//APP
+	svc	#0
+	//NO_APP
+	ldrb	w8, [x10]
+	mov	x13, xzr
+	cmp	w8, #0
+	csel	x1, x14, x10, eq
+.LbtBB3_5:                                // =>This Inner Loop Header: Depth=1
+	ldrb	w8, [x1, x13]
+	add	x13, x13, #1
+	cbnz	w8, .LbtBB3_5
+// %bb.6:
+	subs	x2, x13, #1
+	b.eq	.LbtBB3_8
+// %bb.7:
+	mov	x0, x9
+	mov	w8, #64                         // =0x40
+	//APP
+	svc	#0
+	//NO_APP
+.LbtBB3_8:
+	mov	x0, x9
+	adrp	x1, .L.str.3
+	add	x1, x1, :lo12:.L.str.3
+	mov	w2, #1                          // =0x1
+	mov	w8, #64                         // =0x40
+	//APP
+	svc	#0
+	//NO_APP
+	cbz	w12, .LbtBB3_13
+// %bb.9:
+	cmp	w12, #10
+	b.lo	.LbtBB3_14
+// %bb.10:
+	mov	w10, #52429                     // =0xcccd
+	mov	x8, xzr
+	mov	w13, #246                       // =0xf6
+	movk	w10, #52428, lsl #16
+	add	x14, sp, #6
+.LbtBB3_11:                               // =>This Inner Loop Header: Depth=1
+	sub	w15, w12, #10
+	umull	x12, w15, w10
+	cmp	w15, #89
+	lsr	x12, x12, #35
+	madd	w16, w12, w13, w15
+	add	w12, w12, #1
+	orr	w15, w16, #0x30
+	strb	w15, [x14, x8]
+	add	x8, x8, #1
+	b.hi	.LbtBB3_11
+// %bb.12:
+	add	x10, x8, #1
+	b	.LbtBB3_15
+.LbtBB3_13:
+	mov	x0, x9
+	adrp	x1, .L.str.5
+	add	x1, x1, :lo12:.L.str.5
+	mov	w2, #1                          // =0x1
+	mov	w8, #64                         // =0x40
+	//APP
+	svc	#0
+	//NO_APP
+	b	.LbtBB3_17
+.LbtBB3_14:
+	mov	x8, xzr
+	mov	w10, #1                         // =0x1
+.LbtBB3_15:
+	add	x13, sp, #6
+	orr	w12, w12, #0x30
+	add	x14, x10, x13
+	add	w10, w10, #1
+	strb	w12, [x13, x8]
+	sub	x1, x14, #1
+.LbtBB3_16:                               // =>This Inner Loop Header: Depth=1
+	mov	x0, x9
+	mov	w2, #1                          // =0x1
+	mov	w8, #64                         // =0x40
+	//APP
+	svc	#0
+	//NO_APP
+	sub	w10, w10, #1
+	sub	x1, x1, #1
+	cmp	w10, #1
+	b.gt	.LbtBB3_16
+.LbtBB3_17:
+	mov	x0, x9
+	adrp	x1, .L.str.3
+	add	x1, x1, :lo12:.L.str.3
+	mov	w2, #1                          // =0x1
+	mov	w8, #64                         // =0x40
+	//APP
+	svc	#0
+	//NO_APP
+	cbz	w11, .LbtBB3_22
+// %bb.18:
+	cmp	w11, #10
+	b.lo	.LbtBB3_23
+// %bb.19:
+	mov	w10, #52429                     // =0xcccd
+	mov	x8, xzr
+	mov	w12, #246                       // =0xf6
+	movk	w10, #52428, lsl #16
+	add	x13, sp, #6
+.LbtBB3_20:                               // =>This Inner Loop Header: Depth=1
+	sub	w14, w11, #10
+	umull	x11, w14, w10
+	cmp	w14, #89
+	lsr	x11, x11, #35
+	madd	w15, w11, w12, w14
+	add	w11, w11, #1
+	orr	w14, w15, #0x30
+	strb	w14, [x13, x8]
+	add	x8, x8, #1
+	b.hi	.LbtBB3_20
+// %bb.21:
+	add	x10, x8, #1
+	b	.LbtBB3_24
+.LbtBB3_22:
+	mov	x0, x9
+	adrp	x1, .L.str.5
+	add	x1, x1, :lo12:.L.str.5
+	mov	w2, #1                          // =0x1
+	mov	w8, #64                         // =0x40
+	//APP
+	svc	#0
+	//NO_APP
+	b	.LbtBB3_26
+.LbtBB3_23:
+	mov	x8, xzr
+	mov	w10, #1                         // =0x1
+.LbtBB3_24:
+	add	x12, sp, #6
+	orr	w11, w11, #0x30
+	add	x13, x10, x12
+	add	w10, w10, #1
+	strb	w11, [x12, x8]
+	sub	x1, x13, #1
+.LbtBB3_25:                               // =>This Inner Loop Header: Depth=1
+	mov	x0, x9
+	mov	w2, #1                          // =0x1
+	mov	w8, #64                         // =0x40
+	//APP
+	svc	#0
+	//NO_APP
+	sub	w10, w10, #1
+	sub	x1, x1, #1
+	cmp	w10, #1
+	b.gt	.LbtBB3_25
+.LbtBB3_26:
+	mov	x0, x9
+	adrp	x1, .L.str.4
+	add	x1, x1, :lo12:.L.str.4
+	mov	w2, #2                          // =0x2
+	mov	w8, #64                         // =0x40
+	//APP
+	svc	#0
+	//NO_APP
+	add	sp, sp, #16
+	ret
+.Lfunc_end3:
+	.size	bt_print_entry, .Lfunc_end3-bt_print_entry
+                                        // -- End function
+	.section	.rodata.cst16,"aM",@progbits,16
+	.p2align	4, 0x0                          // -- Begin function __lang_btimpl_cfi_run
+.LCPI4_0:
+	.xword	16                              // 0x10
+	.xword	24                              // 0x18
+.LCPI4_1:
+	.xword	0                               // 0x0
+	.xword	8                               // 0x8
+	.text
+	.p2align	2
+	.type	__lang_btimpl_cfi_run,@function
+__lang_btimpl_cfi_run:                             // @__lang_btimpl_cfi_run
+// %bb.0:
+	mov	w9, #1                          // =0x1
+	cbz	x2, .LbtBB4_168
+// %bb.1:
+	sub	sp, sp, #256
+                                        // implicit-def: $q1
+                                        // kill: killed $q1
+	movi	v0.2d, #0x000000000000ff
+	stp	x20, x19, [sp, #240]            // 16-byte Folded Spill
+	mov	x10, xzr
+                                        // implicit-def: $q1
+                                        // kill: killed $q1
+	mov	w7, wzr
+	add	x11, x1, x2
+	add	x12, x0, #16
+                                        // implicit-def: $q1
+                                        // kill: killed $q1
+	add	x13, x0, #80
+	adrp	x14, .LCPI4_0
+	adrp	x15, .LCPI4_1
+                                        // implicit-def: $q1
+                                        // kill: killed $q1
+	mov	w16, #4                         // =0x4
+	mov	w17, #2                         // =0x2
+	mov	w18, #56                        // =0x38
+                                        // implicit-def: $q1
+                                        // kill: killed $q1
+	mov	x2, #-128                       // =0xffffffffffffff80
+	mov	x19, x1
+	stp	d15, d14, [sp, #144]            // 16-byte Folded Spill
+                                        // implicit-def: $q1
+                                        // kill: killed $q1
+	stp	d13, d12, [sp, #160]            // 16-byte Folded Spill
+                                        // implicit-def: $q27
+                                        // implicit-def: $q28
+                                        // implicit-def: $q18
+                                        // implicit-def: $q19
+                                        // implicit-def: $q20
+                                        // implicit-def: $q21
+                                        // implicit-def: $q22
+                                        // implicit-def: $q23
+                                        // implicit-def: $q24
+                                        // implicit-def: $q25
+                                        // implicit-def: $q26
+                                        // implicit-def: $q29
+                                        // implicit-def: $q30
+                                        // implicit-def: $q31
+                                        // implicit-def: $q12
+                                        // implicit-def: $q13
+                                        // implicit-def: $q14
+                                        // implicit-def: $q15
+                                        // implicit-def: $x5
+                                        // implicit-def: $w6
+                                        // implicit-def: $q2
+                                        // implicit-def: $q3
+                                        // implicit-def: $q4
+                                        // implicit-def: $q5
+                                        // implicit-def: $q1
+                                        // kill: killed $q1
+	stp	d11, d10, [sp, #176]            // 16-byte Folded Spill
+                                        // implicit-def: $q10
+                                        // implicit-def: $q11
+                                        // implicit-def: $q1
+                                        // kill: killed $q1
+	stp	d9, d8, [sp, #192]              // 16-byte Folded Spill
+                                        // implicit-def: $q8
+                                        // implicit-def: $q9
+                                        // implicit-def: $q1
+	str	x23, [sp, #208]                 // 8-byte Spill
+                                        // kill: killed $q1
+	stp	x22, x21, [sp, #224]            // 16-byte Folded Spill
+                                        // implicit-def: $q1
+	b	.LbtBB4_4
+.LbtBB4_2:                                //   in Loop: Header=BB4_4 Depth=1
+	and	x8, x20, #0x3f
+	strb	wzr, [x12, x8]
+	str	xzr, [x13, x8, lsl #3]
+.LbtBB4_3:                                //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	mov	x1, x19
+	b.hs	.LbtBB4_169
+.LbtBB4_4:                                // =>This Loop Header: Depth=1
+                                        //     Child Loop BB4_16 Depth 2
+                                        //     Child Loop BB4_42 Depth 2
+                                        //     Child Loop BB4_104 Depth 2
+                                        //     Child Loop BB4_144 Depth 2
+                                        //     Child Loop BB4_94 Depth 2
+                                        //     Child Loop BB4_132 Depth 2
+                                        //     Child Loop BB4_66 Depth 2
+                                        //     Child Loop BB4_111 Depth 2
+                                        //     Child Loop BB4_151 Depth 2
+                                        //     Child Loop BB4_99 Depth 2
+                                        //     Child Loop BB4_89 Depth 2
+                                        //     Child Loop BB4_59 Depth 2
+                                        //     Child Loop BB4_137 Depth 2
+                                        //     Child Loop BB4_118 Depth 2
+                                        //     Child Loop BB4_33 Depth 2
+                                        //     Child Loop BB4_73 Depth 2
+                                        //     Child Loop BB4_84 Depth 2
+                                        //     Child Loop BB4_156 Depth 2
+                                        //     Child Loop BB4_125 Depth 2
+                                        //     Child Loop BB4_50 Depth 2
+	ldrb	w20, [x19], #1
+	lsr	w8, w20, #6
+	cmp	w8, #1
+	b.gt	.LbtBB4_13
+// %bb.5:                               //   in Loop: Header=BB4_4 Depth=1
+	cbnz	w8, .LbtBB4_19
+// %bb.6:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #10
+	b.gt	.LbtBB4_25
+// %bb.7:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #5
+	b.gt	.LbtBB4_30
+// %bb.8:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #2
+	b.gt	.LbtBB4_45
+// %bb.9:                               //   in Loop: Header=BB4_4 Depth=1
+	cbz	w20, .LbtBB4_3
+// %bb.10:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #1
+	b.eq	.LbtBB4_114
+// %bb.11:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #2
+	b.ne	.LbtBB4_171
+// %bb.12:                              //   in Loop: Header=BB4_4 Depth=1
+	mov	w8, #1                          // =0x1
+	b	.LbtBB4_47
+.LbtBB4_13:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	w8, #2
+	b.ne	.LbtBB4_2
+// %bb.14:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	b.hs	.LbtBB4_170
+// %bb.15:                              //   in Loop: Header=BB4_4 Depth=1
+	mov	x22, xzr
+	mov	x21, xzr
+	add	x19, x1, #2
+.LbtBB4_16:                               //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x19, #-1]
+	and	x1, x8, #0x7f
+	lsl	x1, x1, x22
+	orr	x21, x1, x21
+	tbz	w8, #7, .LbtBB4_24
+// %bb.17:                              //   in Loop: Header=BB4_16 Depth=2
+	cmp	x19, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.18:                              //   in Loop: Header=BB4_16 Depth=2
+	cmp	x22, #56
+	add	x22, x22, #7
+	add	x19, x19, #1
+	b.ls	.LbtBB4_16
+	b	.LbtBB4_171
+.LbtBB4_19:                               //   in Loop: Header=BB4_4 Depth=1
+	and	x1, x20, #0x3f
+	cbz	w4, .LbtBB4_23
+// %bb.20:                              //   in Loop: Header=BB4_4 Depth=1
+	cbz	w1, .LbtBB4_23
+// %bb.21:                              //   in Loop: Header=BB4_4 Depth=1
+	subs	x20, x3, x10
+	mov	w8, #1                          // =0x1
+	b.lo	.LbtBB4_171
+// %bb.22:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x20, x1
+	b.lo	.LbtBB4_171
+.LbtBB4_23:                               //   in Loop: Header=BB4_4 Depth=1
+	add	x10, x10, x1
+	b	.LbtBB4_3
+.LbtBB4_24:                               //   in Loop: Header=BB4_4 Depth=1
+	and	x8, x20, #0x3f
+	strb	w9, [x12, x8]
+	str	x21, [x13, x8, lsl #3]
+	b	.LbtBB4_3
+.LbtBB4_25:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #17
+	b.gt	.LbtBB4_36
+// %bb.26:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #12
+	b.le	.LbtBB4_55
+// %bb.27:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #13
+	b.eq	.LbtBB4_87
+// %bb.28:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #14
+	b.eq	.LbtBB4_97
+// %bb.29:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #17
+	b.eq	.LbtBB4_82
+	b	.LbtBB4_171
+.LbtBB4_30:                               //   in Loop: Header=BB4_4 Depth=1
+	sub	w21, w20, #7
+	cmp	w21, #3
+	b.hs	.LbtBB4_52
+// %bb.31:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	b.hs	.LbtBB4_170
+// %bb.32:                              //   in Loop: Header=BB4_4 Depth=1
+	mov	x22, xzr
+	mov	x21, xzr
+	add	x19, x1, #2
+	add	x1, x1, #3
+.LbtBB4_33:                               //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x19, #-1]
+	and	x23, x8, #0x7f
+	lsl	x23, x23, x22
+	orr	x21, x23, x21
+	tbz	w8, #7, .LbtBB4_69
+// %bb.34:                              //   in Loop: Header=BB4_33 Depth=2
+	cmp	x19, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.35:                              //   in Loop: Header=BB4_33 Depth=2
+	cmp	x22, #56
+	add	x22, x22, #7
+	add	x19, x19, #1
+	add	x1, x1, #1
+	b.ls	.LbtBB4_33
+	b	.LbtBB4_171
+.LbtBB4_36:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #19
+	b.le	.LbtBB4_62
+// %bb.37:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #20
+	b.eq	.LbtBB4_92
+// %bb.38:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #21
+	b.eq	.LbtBB4_102
+// %bb.39:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #46
+	b.ne	.LbtBB4_171
+// %bb.40:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	b.hs	.LbtBB4_170
+// %bb.41:                              //   in Loop: Header=BB4_4 Depth=1
+	mov	x20, xzr
+	add	x19, x1, #2
+.LbtBB4_42:                               //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldursb	w8, [x19, #-1]
+	tbz	w8, #31, .LbtBB4_3
+// %bb.43:                              //   in Loop: Header=BB4_42 Depth=2
+	cmp	x19, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.44:                              //   in Loop: Header=BB4_42 Depth=2
+	cmp	x20, #56
+	add	x20, x20, #7
+	add	x19, x19, #1
+	b.ls	.LbtBB4_42
+	b	.LbtBB4_171
+.LbtBB4_45:                               //   in Loop: Header=BB4_4 Depth=1
+	sub	w21, w20, #3
+	cmp	w21, #2
+	b.hs	.LbtBB4_81
+// %bb.46:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #3
+	csel	x8, x17, x16, eq
+.LbtBB4_47:                               //   in Loop: Header=BB4_4 Depth=1
+	sub	x1, x11, x19
+	cmp	x1, x8
+	b.lo	.LbtBB4_170
+// %bb.48:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x8, #3
+	b.hi	.LbtBB4_76
+// %bb.49:                              //   in Loop: Header=BB4_4 Depth=1
+	mov	x20, xzr
+	mov	x1, xzr
+.LbtBB4_50:                               //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldrb	w21, [x19], #1
+	subs	x8, x8, #1
+	lsl	x21, x21, x20
+	add	x20, x20, #8
+	orr	x1, x21, x1
+	b.ne	.LbtBB4_50
+// %bb.51:                              //   in Loop: Header=BB4_4 Depth=1
+	cbnz	w4, .LbtBB4_77
+	b	.LbtBB4_80
+.LbtBB4_52:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #6
+	b.eq	.LbtBB4_116
+// %bb.53:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #10
+	b.ne	.LbtBB4_171
+// %bb.54:                              //   in Loop: Header=BB4_4 Depth=1
+	ldp	q1, q2, [x0, #176]
+	mov	w7, #1                          // =0x1
+	ldp	q25, q26, [x0, #304]
+	ldr	x5, [x0, #8]
+	ldp	q23, q24, [x0, #272]
+	ldr	w6, [x0]
+	stp	q2, q1, [sp, #16]               // 32-byte Folded Spill
+	ldp	q1, q2, [x0, #144]
+	ldp	q21, q22, [x0, #240]
+	ldp	q19, q20, [x0, #208]
+	stp	q2, q1, [sp, #48]               // 32-byte Folded Spill
+	ldp	q1, q2, [x0, #112]
+	ldp	q11, q12, [x0, #432]
+	ldp	q9, q10, [x0, #400]
+	stp	q2, q1, [sp, #80]               // 32-byte Folded Spill
+	ldp	q1, q2, [x0, #80]
+	ldp	q31, q8, [x0, #368]
+	ldp	q29, q30, [x0, #336]
+	stp	q2, q1, [sp, #112]              // 32-byte Folded Spill
+	ldp	q18, q1, [x0, #16]
+	ldp	q28, q27, [x0, #48]
+	ldp	q4, q5, [x0, #560]
+	str	q1, [sp]                        // 16-byte Spill
+	ldp	q2, q3, [x0, #528]
+	ldp	q15, q1, [x0, #496]
+	ldp	q13, q14, [x0, #464]
+	b	.LbtBB4_3
+.LbtBB4_55:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #11
+	b.eq	.LbtBB4_107
+// %bb.56:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #12
+	b.ne	.LbtBB4_171
+// %bb.57:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	b.hs	.LbtBB4_170
+// %bb.58:                              //   in Loop: Header=BB4_4 Depth=1
+	mov	x22, xzr
+	mov	x20, xzr
+	add	x21, x1, #2
+	add	x19, x1, #3
+.LbtBB4_59:                               //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x21, #-1]
+	and	x1, x8, #0x7f
+	lsl	x1, x1, x22
+	orr	x20, x1, x20
+	tbz	w8, #7, .LbtBB4_135
+// %bb.60:                              //   in Loop: Header=BB4_59 Depth=2
+	cmp	x21, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.61:                              //   in Loop: Header=BB4_59 Depth=2
+	cmp	x22, #56
+	add	x22, x22, #7
+	add	x21, x21, #1
+	add	x19, x19, #1
+	b.ls	.LbtBB4_59
+	b	.LbtBB4_171
+.LbtBB4_62:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #18
+	b.eq	.LbtBB4_109
+// %bb.63:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #19
+	b.ne	.LbtBB4_171
+// %bb.64:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	b.hs	.LbtBB4_170
+// %bb.65:                              //   in Loop: Header=BB4_4 Depth=1
+	mov	x20, xzr
+	mov	x21, xzr
+	add	x19, x1, #2
+.LbtBB4_66:                               //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x19, #-1]
+	and	x1, x8, #0x7f
+	lsl	x1, x1, x21
+	orr	x20, x1, x20
+	tbz	w8, #7, .LbtBB4_140
+// %bb.67:                              //   in Loop: Header=BB4_66 Depth=2
+	cmp	x19, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.68:                              //   in Loop: Header=BB4_66 Depth=2
+	cmp	x21, #56
+	add	x21, x21, #7
+	add	x19, x19, #1
+	b.ls	.LbtBB4_66
+	b	.LbtBB4_171
+.LbtBB4_69:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	x21, #63
+	b.hi	.LbtBB4_170
+// %bb.70:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #9
+	b.ne	.LbtBB4_160
+// %bb.71:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	b.hs	.LbtBB4_170
+// %bb.72:                              //   in Loop: Header=BB4_4 Depth=1
+	mov	x19, xzr
+.LbtBB4_73:                               //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldursb	w8, [x1, #-1]
+	tbz	w8, #31, .LbtBB4_159
+// %bb.74:                              //   in Loop: Header=BB4_73 Depth=2
+	cmp	x1, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.75:                              //   in Loop: Header=BB4_73 Depth=2
+	cmp	x19, #56
+	add	x19, x19, #7
+	add	x1, x1, #1
+	b.ls	.LbtBB4_73
+	b	.LbtBB4_171
+.LbtBB4_76:                               //   in Loop: Header=BB4_4 Depth=1
+	ldr	s6, [x19]
+	ldr	q16, [x14, :lo12:.LCPI4_0]
+	and	x8, x8, #0x4
+	ldr	q17, [x15, :lo12:.LCPI4_1]
+	add	x19, x19, x8
+	ushll	v6.8h, v6.8b, #0
+	ushll	v6.4s, v6.4h, #0
+	ushll	v7.2d, v6.2s, #0
+	ushll2	v6.2d, v6.4s, #0
+	and	v7.16b, v7.16b, v0.16b
+	and	v6.16b, v6.16b, v0.16b
+	ushl	v6.2d, v6.2d, v16.2d
+	ushl	v7.2d, v7.2d, v17.2d
+	orr	v6.16b, v7.16b, v6.16b
+	mov	d7, v6.d[1]
+	orr	v6.8b, v6.8b, v7.8b
+	fmov	x1, d6
+	cbz	w4, .LbtBB4_80
+.LbtBB4_77:                               //   in Loop: Header=BB4_4 Depth=1
+	cbz	x1, .LbtBB4_80
+// %bb.78:                              //   in Loop: Header=BB4_4 Depth=1
+	subs	x20, x3, x10
+	mov	w8, #1                          // =0x1
+	b.lo	.LbtBB4_171
+// %bb.79:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x1, x20
+	b.hi	.LbtBB4_171
+.LbtBB4_80:                               //   in Loop: Header=BB4_4 Depth=1
+	add	x10, x1, x10
+	b	.LbtBB4_3
+.LbtBB4_81:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #5
+	b.ne	.LbtBB4_171
+.LbtBB4_82:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	b.hs	.LbtBB4_170
+// %bb.83:                              //   in Loop: Header=BB4_4 Depth=1
+	mov	x23, xzr
+	mov	x21, xzr
+	add	x22, x1, #2
+	add	x19, x1, #3
+.LbtBB4_84:                               //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x22, #-1]
+	and	x1, x8, #0x7f
+	lsl	x1, x1, x23
+	orr	x21, x1, x21
+	tbz	w8, #7, .LbtBB4_121
+// %bb.85:                              //   in Loop: Header=BB4_84 Depth=2
+	cmp	x22, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.86:                              //   in Loop: Header=BB4_84 Depth=2
+	cmp	x23, #56
+	add	x23, x23, #7
+	add	x22, x22, #1
+	add	x19, x19, #1
+	b.ls	.LbtBB4_84
+	b	.LbtBB4_171
+.LbtBB4_87:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	b.hs	.LbtBB4_170
+// %bb.88:                              //   in Loop: Header=BB4_4 Depth=1
+	mov	x21, xzr
+	mov	x20, xzr
+	add	x19, x1, #2
+.LbtBB4_89:                               //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x19, #-1]
+	and	x1, x8, #0x7f
+	lsl	x1, x1, x21
+	orr	x20, x1, x20
+	tbz	w8, #7, .LbtBB4_128
+// %bb.90:                              //   in Loop: Header=BB4_89 Depth=2
+	cmp	x19, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.91:                              //   in Loop: Header=BB4_89 Depth=2
+	cmp	x21, #56
+	add	x21, x21, #7
+	add	x19, x19, #1
+	b.ls	.LbtBB4_89
+	b	.LbtBB4_171
+.LbtBB4_92:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	b.hs	.LbtBB4_170
+// %bb.93:                              //   in Loop: Header=BB4_4 Depth=1
+	mov	x22, xzr
+	mov	x20, xzr
+	add	x21, x1, #2
+	add	x19, x1, #3
+.LbtBB4_94:                               //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x21, #-1]
+	and	x1, x8, #0x7f
+	lsl	x1, x1, x22
+	orr	x20, x1, x20
+	tbz	w8, #7, .LbtBB4_130
+// %bb.95:                              //   in Loop: Header=BB4_94 Depth=2
+	cmp	x21, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.96:                              //   in Loop: Header=BB4_94 Depth=2
+	cmp	x22, #56
+	add	x22, x22, #7
+	add	x21, x21, #1
+	add	x19, x19, #1
+	b.ls	.LbtBB4_94
+	b	.LbtBB4_171
+.LbtBB4_97:                               //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	b.hs	.LbtBB4_170
+// %bb.98:                              //   in Loop: Header=BB4_4 Depth=1
+	mov	x21, xzr
+	mov	x20, xzr
+	add	x19, x1, #2
+.LbtBB4_99:                               //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x19, #-1]
+	and	x1, x8, #0x7f
+	lsl	x1, x1, x21
+	orr	x20, x1, x20
+	tbz	w8, #7, .LbtBB4_141
+// %bb.100:                             //   in Loop: Header=BB4_99 Depth=2
+	cmp	x19, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.101:                             //   in Loop: Header=BB4_99 Depth=2
+	cmp	x21, #56
+	add	x21, x21, #7
+	add	x19, x19, #1
+	b.ls	.LbtBB4_99
+	b	.LbtBB4_171
+.LbtBB4_102:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	b.hs	.LbtBB4_170
+// %bb.103:                             //   in Loop: Header=BB4_4 Depth=1
+	mov	x22, xzr
+	mov	x20, xzr
+	add	x21, x1, #2
+	add	x19, x1, #3
+.LbtBB4_104:                              //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x21, #-1]
+	and	x1, x8, #0x7f
+	lsl	x1, x1, x22
+	orr	x20, x1, x20
+	tbz	w8, #7, .LbtBB4_142
+// %bb.105:                             //   in Loop: Header=BB4_104 Depth=2
+	cmp	x21, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.106:                             //   in Loop: Header=BB4_104 Depth=2
+	cmp	x22, #56
+	add	x22, x22, #7
+	add	x21, x21, #1
+	add	x19, x19, #1
+	b.ls	.LbtBB4_104
+	b	.LbtBB4_171
+.LbtBB4_107:                              //   in Loop: Header=BB4_4 Depth=1
+	cbz	w7, .LbtBB4_170
+// %bb.108:                             //   in Loop: Header=BB4_4 Depth=1
+	ldp	q6, q7, [sp, #112]              // 32-byte Folded Reload
+	mov	w7, #1                          // =0x1
+	str	w6, [x0]
+	str	x5, [x0, #8]
+	stp	q28, q27, [x0, #48]
+	stp	q7, q6, [x0, #80]
+	ldp	q6, q7, [sp, #80]               // 32-byte Folded Reload
+	stp	q19, q20, [x0, #208]
+	stp	q21, q22, [x0, #240]
+	stp	q7, q6, [x0, #112]
+	ldp	q6, q7, [sp, #48]               // 32-byte Folded Reload
+	stp	q23, q24, [x0, #272]
+	stp	q25, q26, [x0, #304]
+	stp	q7, q6, [x0, #144]
+	ldp	q6, q7, [sp, #16]               // 32-byte Folded Reload
+	stp	q29, q30, [x0, #336]
+	stp	q31, q8, [x0, #368]
+	stp	q7, q6, [x0, #176]
+	ldr	q6, [sp]                        // 16-byte Reload
+	stp	q9, q10, [x0, #400]
+	stp	q18, q6, [x0, #16]
+	stp	q11, q12, [x0, #432]
+	stp	q13, q14, [x0, #464]
+	stp	q15, q1, [x0, #496]
+	stp	q2, q3, [x0, #528]
+	stp	q4, q5, [x0, #560]
+	b	.LbtBB4_3
+.LbtBB4_109:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	b.hs	.LbtBB4_170
+// %bb.110:                             //   in Loop: Header=BB4_4 Depth=1
+	mov	x22, xzr
+	mov	x20, xzr
+	add	x21, x1, #2
+	add	x19, x1, #3
+.LbtBB4_111:                              //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x21, #-1]
+	and	x1, x8, #0x7f
+	lsl	x1, x1, x22
+	orr	x20, x1, x20
+	tbz	w8, #7, .LbtBB4_149
+// %bb.112:                             //   in Loop: Header=BB4_111 Depth=2
+	cmp	x21, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.113:                             //   in Loop: Header=BB4_111 Depth=2
+	cmp	x22, #56
+	add	x22, x22, #7
+	add	x21, x21, #1
+	add	x19, x19, #1
+	b.ls	.LbtBB4_111
+	b	.LbtBB4_171
+.LbtBB4_114:                              //   in Loop: Header=BB4_4 Depth=1
+	sub	x8, x11, x19
+	cmp	x8, #8
+	b.lo	.LbtBB4_170
+// %bb.115:                             //   in Loop: Header=BB4_4 Depth=1
+	add	x19, x1, #9
+	b	.LbtBB4_3
+.LbtBB4_116:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x19, x11
+	b.hs	.LbtBB4_170
+// %bb.117:                             //   in Loop: Header=BB4_4 Depth=1
+	mov	x21, xzr
+	mov	x20, xzr
+	add	x19, x1, #2
+.LbtBB4_118:                              //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x19, #-1]
+	and	x1, x8, #0x7f
+	lsl	x1, x1, x21
+	orr	x20, x1, x20
+	tbz	w8, #7, .LbtBB4_147
+// %bb.119:                             //   in Loop: Header=BB4_118 Depth=2
+	cmp	x19, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.120:                             //   in Loop: Header=BB4_118 Depth=2
+	cmp	x21, #56
+	add	x21, x21, #7
+	add	x19, x19, #1
+	b.ls	.LbtBB4_118
+	b	.LbtBB4_171
+.LbtBB4_121:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x21, #63
+	b.hi	.LbtBB4_170
+// %bb.122:                             //   in Loop: Header=BB4_4 Depth=1
+	cmp	w20, #5
+	b.ne	.LbtBB4_154
+// %bb.123:                             //   in Loop: Header=BB4_4 Depth=1
+	cmp	x22, x11
+	b.hs	.LbtBB4_170
+// %bb.124:                             //   in Loop: Header=BB4_4 Depth=1
+	mov	x20, xzr
+	mov	x1, xzr
+.LbtBB4_125:                              //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x19, #-1]
+	and	x22, x8, #0x7f
+	lsl	x22, x22, x20
+	orr	x1, x22, x1
+	tbz	w8, #7, .LbtBB4_166
+// %bb.126:                             //   in Loop: Header=BB4_125 Depth=2
+	cmp	x19, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.127:                             //   in Loop: Header=BB4_125 Depth=2
+	cmp	x20, #56
+	add	x20, x20, #7
+	add	x19, x19, #1
+	b.ls	.LbtBB4_125
+	b	.LbtBB4_171
+.LbtBB4_128:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x20, #63
+	b.hi	.LbtBB4_170
+// %bb.129:                             //   in Loop: Header=BB4_4 Depth=1
+	str	w20, [x0]
+	b	.LbtBB4_3
+.LbtBB4_130:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x21, x11
+	b.hs	.LbtBB4_170
+// %bb.131:                             //   in Loop: Header=BB4_4 Depth=1
+	mov	x1, xzr
+.LbtBB4_132:                              //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldursb	w8, [x19, #-1]
+	tbz	w8, #31, .LbtBB4_147
+// %bb.133:                             //   in Loop: Header=BB4_132 Depth=2
+	cmp	x19, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.134:                             //   in Loop: Header=BB4_132 Depth=2
+	cmp	x1, #56
+	add	x1, x1, #7
+	add	x19, x19, #1
+	b.ls	.LbtBB4_132
+	b	.LbtBB4_171
+.LbtBB4_135:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x21, x11
+	b.hs	.LbtBB4_170
+// %bb.136:                             //   in Loop: Header=BB4_4 Depth=1
+	mov	x21, xzr
+	mov	x1, xzr
+.LbtBB4_137:                              //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x19, #-1]
+	and	x22, x8, #0x7f
+	lsl	x22, x22, x21
+	orr	x1, x22, x1
+	tbz	w8, #7, .LbtBB4_161
+// %bb.138:                             //   in Loop: Header=BB4_137 Depth=2
+	cmp	x19, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.139:                             //   in Loop: Header=BB4_137 Depth=2
+	cmp	x21, #56
+	add	x21, x21, #7
+	add	x19, x19, #1
+	b.ls	.LbtBB4_137
+	b	.LbtBB4_171
+.LbtBB4_140:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w8, #64
+	lsl	x8, x2, x21
+	ccmp	x21, x18, #2, hs
+	csel	x8, xzr, x8, hi
+	orr	x8, x20, x8
+	b	.LbtBB4_165
+.LbtBB4_141:                              //   in Loop: Header=BB4_4 Depth=1
+	str	x20, [x0, #8]
+	b	.LbtBB4_3
+.LbtBB4_142:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x21, x11
+	b.hs	.LbtBB4_170
+// %bb.143:                             //   in Loop: Header=BB4_4 Depth=1
+	mov	x1, xzr
+.LbtBB4_144:                              //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldursb	w8, [x19, #-1]
+	tbz	w8, #31, .LbtBB4_147
+// %bb.145:                             //   in Loop: Header=BB4_144 Depth=2
+	cmp	x19, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.146:                             //   in Loop: Header=BB4_144 Depth=2
+	cmp	x1, #56
+	add	x1, x1, #7
+	add	x19, x19, #1
+	b.ls	.LbtBB4_144
+	b	.LbtBB4_171
+.LbtBB4_147:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x20, #63
+	b.hi	.LbtBB4_170
+// %bb.148:                             //   in Loop: Header=BB4_4 Depth=1
+	strb	wzr, [x12, x20]
+	str	xzr, [x13, x20, lsl #3]
+	b	.LbtBB4_3
+.LbtBB4_149:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x21, x11
+	b.hs	.LbtBB4_170
+// %bb.150:                             //   in Loop: Header=BB4_4 Depth=1
+	mov	x1, xzr
+	mov	x21, xzr
+.LbtBB4_151:                              //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x19, #-1]
+	and	x22, x8, #0x7f
+	lsl	x22, x22, x21
+	orr	x1, x22, x1
+	tbz	w8, #7, .LbtBB4_163
+// %bb.152:                             //   in Loop: Header=BB4_151 Depth=2
+	cmp	x19, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.153:                             //   in Loop: Header=BB4_151 Depth=2
+	cmp	x21, #56
+	add	x21, x21, #7
+	add	x19, x19, #1
+	b.ls	.LbtBB4_151
+	b	.LbtBB4_171
+.LbtBB4_154:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x22, x11
+	b.hs	.LbtBB4_170
+// %bb.155:                             //   in Loop: Header=BB4_4 Depth=1
+	mov	x1, xzr
+	mov	x20, xzr
+.LbtBB4_156:                              //   Parent Loop BB4_4 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	ldurb	w8, [x19, #-1]
+	and	x22, x8, #0x7f
+	lsl	x22, x22, x20
+	orr	x1, x22, x1
+	tbz	w8, #7, .LbtBB4_167
+// %bb.157:                             //   in Loop: Header=BB4_156 Depth=2
+	cmp	x19, x11
+	mov	w8, wzr
+	b.hs	.LbtBB4_171
+// %bb.158:                             //   in Loop: Header=BB4_156 Depth=2
+	cmp	x20, #56
+	add	x20, x20, #7
+	add	x19, x19, #1
+	b.ls	.LbtBB4_156
+	b	.LbtBB4_171
+.LbtBB4_159:                              //   in Loop: Header=BB4_4 Depth=1
+	mov	x19, x1
+.LbtBB4_160:                              //   in Loop: Header=BB4_4 Depth=1
+	strb	wzr, [x12, x21]
+	str	xzr, [x13, x21, lsl #3]
+	b	.LbtBB4_3
+.LbtBB4_161:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x20, #63
+	b.hi	.LbtBB4_170
+// %bb.162:                             //   in Loop: Header=BB4_4 Depth=1
+	str	w20, [x0]
+	str	x1, [x0, #8]
+	b	.LbtBB4_3
+.LbtBB4_163:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	x20, #63
+	b.hi	.LbtBB4_170
+// %bb.164:                             //   in Loop: Header=BB4_4 Depth=1
+	cmp	w8, #64
+	lsl	x8, x2, x21
+	str	w20, [x0]
+	ccmp	x21, x18, #2, hs
+	csel	x8, xzr, x8, hi
+	orr	x8, x1, x8
+.LbtBB4_165:                              //   in Loop: Header=BB4_4 Depth=1
+	neg	x8, x8, lsl #3
+	str	x8, [x0, #8]
+	b	.LbtBB4_3
+.LbtBB4_166:                              //   in Loop: Header=BB4_4 Depth=1
+	strb	w9, [x12, x21]
+	str	x1, [x13, x21, lsl #3]
+	b	.LbtBB4_3
+.LbtBB4_167:                              //   in Loop: Header=BB4_4 Depth=1
+	cmp	w8, #64
+	lsl	x8, x2, x20
+	strb	w9, [x12, x21]
+	ccmp	x20, x18, #2, hs
+	csel	x8, xzr, x8, hi
+	orr	x8, x1, x8
+	str	x8, [x13, x21, lsl #3]
+	b	.LbtBB4_3
+.LbtBB4_168:
+	mov	w0, #1                          // =0x1
+	ret
+.LbtBB4_169:
+	mov	w8, #1                          // =0x1
+	b	.LbtBB4_171
+.LbtBB4_170:
+	mov	w8, wzr
+.LbtBB4_171:
+	ldp	x20, x19, [sp, #240]            // 16-byte Folded Reload
+	ldr	x23, [sp, #208]                 // 8-byte Reload
+	ldp	x22, x21, [sp, #224]            // 16-byte Folded Reload
+	ldp	d9, d8, [sp, #192]              // 16-byte Folded Reload
+	ldp	d11, d10, [sp, #176]            // 16-byte Folded Reload
+	ldp	d13, d12, [sp, #160]            // 16-byte Folded Reload
+	ldp	d15, d14, [sp, #144]            // 16-byte Folded Reload
+	add	sp, sp, #256
+	mov	w0, w8
+	ret
+.Lfunc_end4:
+	.size	__lang_btimpl_cfi_run, .Lfunc_end4-__lang_btimpl_cfi_run
+                                        // -- End function
+	.type	.L.str,@object                  // @.str
+	.section	.rodata.str1.1,"aMS",@progbits,1
+.L.str:
+	.asciz	"?"
+	.size	.L.str, 2
+
+	.type	.L.str.1,@object                // @.str.1
+.L.str.1:
+	.asciz	"  at "
+	.size	.L.str.1, 6
+
+	.type	.L.str.2,@object                // @.str.2
+.L.str.2:
+	.asciz	" ("
+	.size	.L.str.2, 3
+
+	.type	.L.str.3,@object                // @.str.3
+.L.str.3:
+	.asciz	":"
+	.size	.L.str.3, 2
+
+	.type	.L.str.4,@object                // @.str.4
+.L.str.4:
+	.asciz	")\n"
+	.size	.L.str.4, 3
+
+	.type	.L.str.5,@object                // @.str.5
+.L.str.5:
+	.asciz	"0"
+	.size	.L.str.5, 2
+
+	.type	.L.str.6,@object                // @.str.6
+.L.str.6:
+	.asciz	"  at 0x"
+	.size	.L.str.6, 8
+
+	.type	.L.str.7,@object                // @.str.7
+.L.str.7:
+	.asciz	"\n"
+	.size	.L.str.7, 2
+
+	.type	__lang_btimpl_hex64.hex,@object            // @__lang_btimpl_hex64.hex
+__lang_btimpl_hex64.hex:
+	.asciz	"0123456789abcdef"
+	.size	__lang_btimpl_hex64.hex, 17
 

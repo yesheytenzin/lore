@@ -568,6 +568,15 @@ typedef struct {
     A64SymbolType type;
 } A64Symbol;
 
+/* One absolute 64-bit relocation applied to the `.data` section image
+ * (e.g. runtime backtrace metadata function pointers).  `offset` is a byte
+ * offset inside data/data_len; `symbol_index` indexes spec->symbols. */
+typedef struct {
+    uint64_t offset;
+    size_t symbol_index;
+    int64_t addend;
+} A64DataReloc;
+
 /* Input for a relocatable ET_REL object.
  *
  * .text comes from code, .data from data/data_len, .bss is bss_size zero
@@ -582,6 +591,9 @@ typedef struct {
     size_t bss_size;
     const A64Symbol *symbols;
     size_t symbol_count;
+    /* Optional `.rela.data` entries (4-byte aligned/8-byte fields). */
+    const A64DataReloc *data_relocs;
+    size_t data_reloc_count;
     /* Optional prebuilt deterministic DWARF v4 `.debug_line` section image
      * (built by the caller from source line/column metadata).  When
      * debug_line_len > 0 it is emitted as a non-alloc SHT_PROGBITS
@@ -624,6 +636,9 @@ typedef struct {
     size_t bss_size;
     const A64Symbol *symbols;
     size_t symbol_count;
+    /* Optional absolute 64-bit data relocations resolved in-place. */
+    const A64DataReloc *data_relocs;
+    size_t data_reloc_count;
     uint64_t entry;
     int data_writable;
     /* Optional prebuilt deterministic DWARF v4 `.debug_line` section image

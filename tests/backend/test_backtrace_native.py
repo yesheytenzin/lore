@@ -32,6 +32,25 @@ fn main() -> i32 {
 }
 """
 
+RAW_SRC = """extern "C" fn lang_rt_frame_reset();
+extern "C" fn lang_rt_backtrace_print(fd: i32);
+fn raw_inner() -> void {
+    unchecked "runtime hook" {
+        lang_rt_frame_reset();
+        lang_rt_backtrace_print(2);
+    }
+}
+fn raw_middle() -> void {
+    raw_inner();
+}
+fn main() -> i32 {
+    raw_middle();
+    return 0;
+}
+"""
+
+RAW_ORDER = ("raw_inner", "raw_middle", "main")
+
 # Expected source locations: declaration line and first column = 1.
 ORDER = ("inner", "middle", "main")
 
@@ -69,6 +88,33 @@ def check_backtrace(backend: str, res: subprocess.CompletedProcess[str]):
             fail(f"{backend}: frame missing logical source file: {ln!r}")
 
 
+def check_raw_backtrace(backend: str, res: subprocess.CompletedProcess[str]):
+    if res.returncode != 0:
+        fail(f"{backend} raw: expected exit 0, got {res.returncode}\n"
+             f"stderr={res.stderr!r}")
+    frames = [ln for ln in res.stderr.splitlines() if ln.startswith("  at ")]
+    names = []
+    for ln in frames:
+        m = re.fullmatch(r"  at ([A-Za-z0-9_]+) \(([^:()]+):(\d+):(\d+)\)", ln)
+        if m:
+            names.append(m.group(1))
+        elif re.fullmatch(r"  at 0x[0-9a-fA-F]+", ln):
+            pass  # runtime/startup frames outside source module
+        else:
+            fail(f"{backend} raw: malformed frame line {ln!r}")
+    # Optimizing backends may inline trivial wrappers; require the remaining
+    # source frames to be an ordered subsequence of the call chain.
+    if not names or names[0] != RAW_ORDER[0] or "main" not in names:
+        fail(f"{backend} raw: expected ordered frames from {RAW_ORDER!r}, "
+             f"got {names!r}\nstderr={res.stderr!r}")
+    it = iter(RAW_ORDER)
+    if not all(n in it for n in names):
+        fail(f"{backend} raw: frames out of order {names!r}")
+    for ln in frames:
+        if " (bt_raw.lore:" in ln and "bt_raw.lore" not in ln:
+            fail(f"{backend} raw: bad source frame {ln!r}")
+
+
 def main() -> int:
     if not LANG.is_file():
         print("test_backtrace_native: build/lang missing; run make first")
@@ -98,6 +144,22 @@ def main() -> int:
             print(f"{name}: nested trap backtrace OK")
         if tested == 0:
             fail("no backend tested")
+        raw_src = tmp / "bt_raw.lore"
+        raw_src.write_text(RAW_SRC, encoding="utf-8")
+        raw_tested = 0
+        for name, flags, runner in cases:
+            if runner is None:
+                continue
+            exe = tmp / f"bt_raw_{name}"
+            b = run([LANG, "build", *flags, raw_src, "-o", exe])
+            if b.returncode != 0:
+                fail(f"{name} raw: build failed:\n{b.stderr}")
+            res = run([*runner, exe])
+            check_raw_backtrace(name, res)
+            raw_tested += 1
+            print(f"{name}: raw backtrace symbolization OK")
+        if raw_tested == 0:
+            fail("no backend tested for raw backtrace")
         print("ALL NATIVE BACKTRACE TESTS PASSED")
     return 0
 

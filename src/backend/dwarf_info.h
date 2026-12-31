@@ -189,6 +189,9 @@ typedef struct {
      * CFA - 16 - 8*k (x86-64 SSA lowering).  DWARF register numbers. */
     const uint32_t *saved_regs;
     size_t n_saved;
+    /* Optional linker/code symbol name for runtime backtrace metadata
+     * (`__lang_bt_meta`).  Ignored by .debug_info/.eh_frame emission. */
+    const char *link_name;
 } DwarfFuncInfo;
 
 typedef struct {
@@ -217,6 +220,24 @@ int dwarf_info_build(const DwarfInfoModule *mod,
                      uint8_t **out_abbrev, size_t *out_abbrev_len,
                      uint8_t **out_str, size_t *out_str_len,
                      uint8_t **out_eh_frame, size_t *out_eh_frame_len);
+
+/* Runtime backtrace metadata blob (`LBT1`): function address ranges,
+ * source names/locations and DWARF CFI instruction streams (the same
+ * DW_CFA opcodes used in .eh_frame) for raw-frame unwinding and
+ * symbolization by `lang_rt_backtrace_print`.  Each entry's start field is
+ * a zero placeholder that the backend relocates to the function symbol.
+ * `reloc_offsets[i]` is the byte offset of that field in `data` and
+ * `func_indices[i]` indexes `mod->funcs`. */
+typedef struct DwarfBtMeta {
+    uint8_t *data;
+    size_t len;
+    size_t count;
+    uint32_t *reloc_offsets;
+    size_t *func_indices;
+} DwarfBtMeta;
+
+int dwarf_bt_meta_build(const DwarfInfoModule *mod, DwarfBtMeta *out);
+void dwarf_bt_meta_free(DwarfBtMeta *m);
 
 /* Release a buffer returned by dwarf_info_build(). Accepts NULL. */
 void dwarf_info_free_buffer(uint8_t *buf);

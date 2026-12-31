@@ -194,30 +194,31 @@ and exit with status `101` (traps) or `1` (assertion).
 
 ## Data layout and relocations
 
-Literals and trap messages live in `.data`. Globals, string descriptors and
-the heap cursor pair live in `.bss`. No absolute addresses are stored in
-`.data`: string descriptors are populated by `__lang_rt_init` at startup, so
-the relocatable object needs no `.rela.data` section and every data reference
-in code is an `ADRP`/`ADD :lo12:` fixup resolved by the linker (or directly in
-the executable). Startup code addresses data with `adrp`/`add :lo12:` symbol
-references.
+Literals, trap messages and (in objects) the backtrace metadata blob
+`__lang_bt_meta` live in `.data`. Globals, string descriptors, shadow-frame
+state and the heap cursor pair live in `.bss`. String descriptors are
+populated by `__lang_rt_init` at startup, so user data needs no absolute
+addresses; every data reference in code is an `ADRP`/`ADD :lo12:` fixup
+resolved by the linker (or directly in the executable). Startup code
+addresses data with `adrp`/`add :lo12:` symbol references.
 
-`.rela.data` is therefore intentionally not emitted for ARM64 objects. `.data`
-contains only raw operand bytes (string literal bytes and trap message text);
-there are no 64-bit data words holding symbol addresses, and no relocation
-type is required for any of them. All symbol-bearing relocations are code
+The only `.rela.data` entries emitted for ARM64 objects are
+`R_AARCH64_ABS64` (`257`) relocations inside `__lang_bt_meta` pointing at
+function symbols so the runtime raw backtrace unwinder can resolve source
+functions from code addresses. Ordinary `.data` literal/message bytes hold
+no absolute addresses, and all other symbol-bearing relocations are code
 relocations in `.rela.text` (`ADR_PREL_PG_HI21`, `ADD_ABS_LO12_NC`,
-`LDST64_ABS_LO12_NC`, `MOVW_UABS_G*`, and direct branch relocations when not
-resolved locally). Keeping `.data` relocation-free also means `__lang_rt_init`
-can fill the `.bss` string descriptors at runtime without link-time pointer
-patching. The shared `arm64.h` object writer currently supports only
-`.rela.text`; if a future lowering ever stores a pointer in `.data`, a
-`.rela.data` section must be added there as well. The ARM64 test asserts that
-direct objects contain no `.rela.data` section.
+`LDST64_ABS_LO12_NC`, `MOVW_UABS_G*`, and direct branch relocations when
+not resolved locally). `__lang_rt_init` fills `.bss` string/frame
+descriptors at runtime without link-time pointer patching; executables
+resolve metadata pointers at link time (no `.rela.data` in final images).
+The ARM64 test allows `.rela.data` only for these ABS64 metadata entries.
 
 `_start` aligns `sp` to 16 bytes, calls `__lang_rt_init`, optionally calls
 the module init function, calls `main`, and exits with `main`'s return value
-(0 for `void main`).
+(0 for `void main`). The built-in linker's AArch64 executable startup stub
+also calls `__lang_rt_init` when the linked image defines it, covering
+direct-object links that omit `_start`.
 
 ## Output forms
 
@@ -247,14 +248,17 @@ and BSS symbols and calls `a64_emit_object()`:
   `lang_fn_*`) and undefined externals if referenced;
 - relocations: `R_AARCH64_JUMP26`/`CALL26`/`CONDBR19`,
   `ADR_PREL_PG_HI21`, `ADD_ABS_LO12_NC`, `LDST64_ABS_LO12_NC` and movw
-  absolute relocations for external/defined symbol references, plus no
-  `.rela.data` (see "Data layout and relocations").
+  absolute relocations for external/defined symbol references; a
+  `.rela.data` section is emitted only when `__lang_bt_meta` needs
+  `R_AARCH64_ABS64` code-pointer relocations (see "Data layout and
+  relocations").
 
 The default object does not require `main` and omits `_start` so it can be
 linked under an external entry; `direct_arm64_emit_object_ex()` with
 `include_startup != 0` opts into emitting `_start` (and requiring `main`).
-The object has no `PT_LOAD`, no `.rela.data`, and deterministic symbol and
-relocation ordering. It links and runs as a freestanding executable with a
+The object has no `PT_LOAD`; `.rela.data` is absent unless optional
+`__lang_bt_meta` metadata needs ABS64 code relocations. Symbol and
+relocation ordering are deterministic. It links and runs as a freestanding executable with a
 linker that honours `_start` as entry (for example `zig cc
 --target=aarch64-linux-musl -nostdlib -Wl,-e,_start`).
 
@@ -435,10 +439,9 @@ The Python test:
   relocations, but standalone executables cannot resolve external symbols.
   Linking an object into a non-Lang caller must enter through `_start` (or
   otherwise run `__lang_rt_init`) so string descriptors are initialised.
-- `.rela.data` is intentionally not emitted (`.data` has no symbol-bearing
-  words; see "Data layout and relocations"); the shared `arm64.h` object
-  writer supports `.rela.text` only and would need a `.rela.data` path if a
-  future lowering stored pointers in `.data`.
+- `.rela.data` is emitted only for optional `__lang_bt_meta` ABS64
+  code-pointer entries; ordinary `.data` remains relocation-free. If a
+  future lowering stores other pointers in `.data`, extend the same path.
 - ARM64 objects carry `.note.GNU-stack` and DWARF v4
   `.debug_line/.debug_info/.debug_abbrev/.debug_str` plus `.eh_frame`;
   executables carry the same debug/eht sections plus `.eh_frame_hdr` in

@@ -2803,6 +2803,17 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     if (rc != A64_OK) {
         return rc;
     }
+    if (spec->data_reloc_count > 0u && spec->data_relocs == NULL) {
+        return A64_ERR_INVALID;
+    }
+    for (size_t i = 0u; i < spec->data_reloc_count; i++) {
+        const A64DataReloc *dr = &spec->data_relocs[i];
+        if (dr->offset > (uint64_t)spec->data_len ||
+            (uint64_t)spec->data_len - dr->offset < 8u ||
+            dr->symbol_index >= spec->symbol_count) {
+            return A64_ERR_BAD_FIXUP;
+        }
+    }
 
     uint8_t *text_copy = NULL;
     if (text_len > 0u) {
@@ -2845,6 +2856,7 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     }
 
     RelocEntry *relocs = NULL;
+    RelocEntry *drelocs = NULL;
     size_t reloc_count = 0u;
     if (code->fixup_count > 0u) {
         if (code->fixup_count > SIZE_MAX / sizeof(RelocEntry)) {
@@ -2921,16 +2933,41 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     if (reloc_count > 1u) {
         qsort(relocs, reloc_count, sizeof(RelocEntry), reloc_cmp);
     }
+    size_t dreloc_count = spec->data_reloc_count;
+    if (dreloc_count > 0u) {
+        if (dreloc_count > SIZE_MAX / sizeof(RelocEntry)) {
+            rc = A64_ERR_TOO_LARGE;
+            goto obj_fail;
+        }
+        drelocs = (RelocEntry *)calloc(dreloc_count, sizeof(RelocEntry));
+        if (drelocs == NULL) {
+            rc = A64_ERR_NOMEM;
+            goto obj_fail;
+        }
+        for (size_t i = 0u; i < dreloc_count; i++) {
+            const A64DataReloc *dr = &spec->data_relocs[i];
+            drelocs[i].offset = dr->offset;
+            drelocs[i].type = 257u; /* R_AARCH64_ABS64 */
+            drelocs[i].sym = (uint32_t)elf_index[dr->symbol_index];
+            drelocs[i].addend = dr->addend;
+            drelocs[i].seq = i;
+        }
+        if (dreloc_count > 1u) {
+            qsort(drelocs, dreloc_count, sizeof(RelocEntry), reloc_cmp);
+        }
+    }
 
     OutBuf strtab;
     OutBuf shstrtab;
     OutBuf symtab;
     OutBuf rela;
+    OutBuf rela_data;
     OutBuf file;
     memset(&strtab, 0, sizeof strtab);
     memset(&shstrtab, 0, sizeof shstrtab);
     memset(&symtab, 0, sizeof symtab);
     memset(&rela, 0, sizeof rela);
+    memset(&rela_data, 0, sizeof rela_data);
     memset(&file, 0, sizeof file);
     SymRec *syms = (SymRec *)calloc(total_syms, sizeof(SymRec));
     if (syms == NULL) {
@@ -2995,6 +3032,17 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         }
     }
 
+    for (size_t i = 0u; i < dreloc_count; i++) {
+        uint64_t info = ((uint64_t)drelocs[i].sym << 32) |
+                        (uint64_t)drelocs[i].type;
+        rc = out_put_u64(&rela_data, drelocs[i].offset);
+        if (rc == A64_OK) rc = out_put_u64(&rela_data, info);
+        if (rc == A64_OK) rc = out_put_u64(&rela_data, (uint64_t)drelocs[i].addend);
+        if (rc != A64_OK) {
+            goto obj_cleanup;
+        }
+    }
+
     /* Optional metadata sections in deterministic order. */
     const char *meta_src_name[5] = {".debug_line", ".debug_info",
                                     ".debug_abbrev", ".debug_str",
@@ -3030,6 +3078,7 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     uint32_t sh_name_text = 0u, sh_name_data = 0u, sh_name_bss = 0u;
     uint32_t sh_name_symtab = 0u, sh_name_strtab = 0u;
     uint32_t sh_name_shstrtab = 0u, sh_name_rela = 0u;
+    uint32_t sh_name_rela_data = 0u;
     uint32_t sh_name_note = 0u;
     rc = out_put_u8(&shstrtab, 0u);
     if (rc == A64_OK) rc = add_strtab(&shstrtab, ".text", &sh_name_text);
@@ -3040,6 +3089,8 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     if (rc == A64_OK)
         rc = add_strtab(&shstrtab, ".shstrtab", &sh_name_shstrtab);
     if (rc == A64_OK) rc = add_strtab(&shstrtab, ".rela.text", &sh_name_rela);
+    if (rc == A64_OK && dreloc_count > 0u)
+        rc = add_strtab(&shstrtab, ".rela.data", &sh_name_rela_data);
     if (rc == A64_OK)
         rc = add_strtab(&shstrtab, ".note.GNU-stack", &sh_name_note);
     for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
@@ -3052,9 +3103,9 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     /* Lay out the file. */
     size_t text_off = 64u;
     size_t data_off = 0u, bss_off = 0u, symtab_off = 0u, strtab_off = 0u;
-    size_t shstrtab_off = 0u, rela_off = 0u;
+    size_t shstrtab_off = 0u, rela_off = 0u, rela_data_off = 0u;
     size_t note_off = 0u, shoff = 0u;
-    size_t nshdr = 9u + meta_count;
+    size_t nshdr = 9u + meta_count + (dreloc_count > 0u ? 1u : 0u);
     rc = align_up_size(text_off + text_len, 8u, &data_off);
     if (rc == A64_OK) rc = align_up_size(data_off + spec->data_len, 8u,
                                          &bss_off);
@@ -3087,6 +3138,17 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
             rc = A64_ERR_TOO_LARGE;
         } else {
             size_t sec_end = rela_off + rela_size;
+            if (rc == A64_OK && dreloc_count > 0u) {
+                rc = align_up_size(sec_end, 8u, &rela_data_off);
+                if (rc == A64_OK) {
+                    size_t dsz = dreloc_count * 24u;
+                    if (dsz > SIZE_MAX - rela_data_off) {
+                        rc = A64_ERR_TOO_LARGE;
+                    } else {
+                        sec_end = rela_data_off + dsz;
+                    }
+                }
+            }
             for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
                 size_t al = meta_align[i];
                 if (al > 1u) {
@@ -3134,6 +3196,11 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     if (rc == A64_OK) rc = out_put(&file, shstrtab.data, shstrtab.len);
     if (rc == A64_OK) rc = out_pad_to(&file, rela_off);
     if (rc == A64_OK) rc = out_put(&file, rela.data, rela.len);
+    if (rc == A64_OK && dreloc_count > 0u) {
+        rc = out_pad_to(&file, rela_data_off);
+        if (rc == A64_OK)
+            rc = out_put(&file, rela_data.data, rela_data.len);
+    }
     for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
         rc = out_pad_to(&file, meta_off[i]);
         if (rc == A64_OK)
@@ -3173,6 +3240,11 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         rc = put_shdr(&file, meta_shname[i], 1u, 0u, meta_off[i],
                       meta_len[i], 0u, 0u, meta_align[i], 0u);
     }
+    if (rc == A64_OK && dreloc_count > 0u) {
+        rc = put_shdr(&file, sh_name_rela_data, 4u, UINT64_C(0x40),
+                      rela_data_off, (uint64_t)dreloc_count * 24u, 4u, 2u,
+                      8u, 24u);
+    }
     if (rc != A64_OK) {
         goto obj_cleanup;
     }
@@ -3195,11 +3267,13 @@ obj_cleanup:
     free(shstrtab.data);
     free(symtab.data);
     free(rela.data);
+    free(rela_data.data);
     free(syms);
 obj_fail:
     free(text_copy);
     free(elf_index);
     free(relocs);
+    free(drelocs);
     return rc;
 }
 
@@ -3459,6 +3533,17 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
     if (rc != A64_OK) {
         return rc;
     }
+    if (spec->data_reloc_count > 0u && spec->data_relocs == NULL) {
+        return A64_ERR_INVALID;
+    }
+    for (size_t i = 0u; i < spec->data_reloc_count; i++) {
+        const A64DataReloc *dr = &spec->data_relocs[i];
+        if (dr->offset > (uint64_t)spec->data_len ||
+            (uint64_t)spec->data_len - dr->offset < 8u ||
+            dr->symbol_index >= spec->symbol_count) {
+            return A64_ERR_BAD_FIXUP;
+        }
+    }
 
     uint8_t *text_copy = (uint8_t *)malloc(code_len);
     if (text_copy == NULL) {
@@ -3531,6 +3616,59 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
     if (spec->bss_size > 0u) {
         bss_vaddr = rw_vaddr +
                     (data_in_rw ? (uint64_t)spec->data_len : 0u);
+    }
+
+    uint8_t *data_copy = NULL;
+    const uint8_t *data_ptr = spec->data;
+    if (spec->data_reloc_count > 0u) {
+        data_copy = (uint8_t *)malloc(spec->data_len == 0u ? 1u
+                                                           : spec->data_len);
+        if (data_copy == NULL) {
+            free(text_copy);
+            return A64_ERR_NOMEM;
+        }
+        if (spec->data_len > 0u) {
+            memcpy(data_copy, spec->data, spec->data_len);
+        }
+        for (size_t i = 0u; i < spec->data_reloc_count; i++) {
+            const A64DataReloc *dr = &spec->data_relocs[i];
+            const A64Symbol *s = &spec->symbols[dr->symbol_index];
+            uint64_t target = 0u;
+            switch (s->section) {
+            case A64_SEC_TEXT:
+                target = text_vaddr + s->value;
+                break;
+            case A64_SEC_DATA:
+                if (spec->data_len == 0u) {
+                    rc = A64_ERR_BAD_SYMBOL;
+                    break;
+                }
+                target = data_vaddr + s->value;
+                break;
+            case A64_SEC_BSS:
+                if (spec->bss_size == 0u) {
+                    rc = A64_ERR_BAD_SYMBOL;
+                    break;
+                }
+                target = bss_vaddr + s->value;
+                break;
+            case A64_SEC_ABS:
+                target = s->value;
+                break;
+            default:
+                rc = A64_ERR_BAD_SYMBOL;
+                break;
+            }
+            if (rc != A64_OK) {
+                goto exec_fail;
+            }
+            uint64_t val = target + (uint64_t)dr->addend;
+            uint8_t *dp = data_copy + (size_t)dr->offset;
+            for (size_t k = 0u; k < 8u; k++) {
+                dp[k] = (uint8_t)((val >> (8u * k)) & 0xffu);
+            }
+        }
+        data_ptr = data_copy;
     }
 
     for (size_t i = 0u; i < code->fixup_count; i++) {
@@ -3836,7 +3974,7 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
     }
     if (rc == A64_OK) rc = out_put(&file, text_copy, code_len);
     if (rc == A64_OK && data_in_rx)
-        rc = out_put(&file, spec->data, spec->data_len);
+        rc = out_put(&file, data_ptr, spec->data_len);
     if (rc == A64_OK && have_meta && place_in_gap) {
         for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
             rc = out_pad_to(&file, meta_off[i]);
@@ -3851,7 +3989,7 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
     }
     if (rc == A64_OK && has_rw) rc = out_pad_to(&file, rw_off);
     if (rc == A64_OK && data_in_rw)
-        rc = out_put(&file, spec->data, spec->data_len);
+        rc = out_put(&file, data_ptr, spec->data_len);
     if (rc == A64_OK && have_meta && !place_in_gap) {
         for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
             rc = out_pad_to(&file, meta_off[i]);
@@ -3875,12 +4013,14 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
         free(text_copy);
         return rc;
     }
+    free(data_copy);
     free(text_copy);
     *out_buf = file.data;
     *out_len = file.len;
     return A64_OK;
 
 exec_fail:
+    free(data_copy);
     free(text_copy);
     return rc;
 }

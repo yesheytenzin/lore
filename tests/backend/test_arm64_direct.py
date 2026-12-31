@@ -253,7 +253,18 @@ def check_object(data: bytes):
     if by_name[".bss"]["type"] != 8:
         fail(".bss must be NOBITS")
     if ".rela.data" in names:
-        fail("unexpected .rela.data: ARM64 data has no absolute relocations")
+        # Backtrace metadata (`__lang_bt_meta`) carries absolute 64-bit
+        # relocations to function symbols; ordinary data must stay
+        # relocation-free.
+        rd = by_name[".rela.data"]
+        if rd["type"] != 4 or rd["entsize"] != 24:
+            fail(f"bad .rela.data metadata: {rd}")
+        for i in range(rd["size"] // 24):
+            off = rd["offset"] + i * 24
+            _, r_info, _ = struct.unpack_from("<QQq", data, off)
+            if (r_info & 0xffffffff) != 257:
+                fail(f"unexpected .rela.data relocation type "
+                     f"{r_info & 0xffffffff}")
     for secname in (".debug_line", ".debug_info", ".debug_abbrev",
                     ".debug_str"):
         dbg = by_name[secname]

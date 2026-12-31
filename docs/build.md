@@ -594,9 +594,10 @@ to a fixed-name object.
   malformed-IR analyzer matching `direct_x64` (fail-closed `E0000`
   diagnostics for stack underflow/type mismatch/invalid indices or targets/
   duplicate labels/bad builtins/calls). ARM64 objects intentionally emit no
-  `.rela.data`: `.data` contains only raw literal/message bytes (no
-  symbol-bearing words), string descriptors live in `.bss` and are filled at
-  startup, and all symbol references are `.rela.text` entries.
+  `.rela.data`: ordinary `.data` contains only raw literal/message bytes;
+  string descriptors live in `.bss` and are filled at startup, and symbol
+  references are `.rela.text` entries except optional ABS64
+  `__lang_bt_meta` code-pointer metadata relocations.
 
 ## Supported language subset
 
@@ -754,8 +755,9 @@ lowers functions reachable from `main`.
   to the source filename), and executables also carry `.eh_frame_hdr`.
   Modules without an attached path fall back to `input.lore`. ARM64 objects
   also carry `.note.GNU-stack`; ARM64 executables carry section metadata only
-  when debug/meta sections are present, and ARM64 objects have no `.rela.data`
-  (`.data` stores no absolute addresses).
+  when debug/meta sections are present, and ARM64 objects only use
+  `.rela.data` for ABS64 `__lang_bt_meta` code-pointer entries (ordinary
+  `.data` stores no absolute addresses).
   LLVM builds assemble the shared runtime to a fixed-name object inside the
   build work directory so temp object names do not leak into symbol tables.
 - `src/runtime/librt` ABI v6 is linked into every LLVM backend executable

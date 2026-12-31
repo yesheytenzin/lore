@@ -843,6 +843,31 @@ def main() -> int:
                              f"{qres.returncode} out={qres.stdout!r} "
                              f"err={qres.stderr!r}")
             print("direct_arm64 object static/PIE link + qemu: OK")
+            # Direct-object trap backtrace: the built-in linker startup must
+            # call __lang_rt_init so BSS-held frame descriptors are ready.
+            trap_src = tmp / "trap_prog.lore"
+            trap_src.write_text(
+                'fn inner(x: i32) -> i32 { return 100 / x; }\n'
+                'fn middle(x: i32) -> i32 { return inner(x) + 1; }\n'
+                'fn main() -> i32 { return middle(0); }\n')
+            trap_obj = tmp / "trap_prog.o"
+            res = run([lang, "build", "--backend=arm64", "--emit=obj",
+                       trap_src, "-o", trap_obj], timeout=30)
+            if res.returncode != 0:
+                fail(f"direct_arm64 trap object build failed: {res.stderr}")
+            trap_out = tmp / "trap_prog.exe"
+            link_bin(trap_out, "exe", 0, [trap_obj])
+            if qemu:
+                qres = subprocess.run([str(qemu), str(trap_out)],
+                                      capture_output=True, timeout=5)
+                err = qres.stderr.decode("utf-8", "replace")
+                if qres.returncode != 101 or \
+                        "at inner (trap_prog.lore:" not in err or \
+                        "at middle (trap_prog.lore:" not in err or \
+                        "at main (trap_prog.lore:" not in err:
+                    fail(f"direct_arm64 object trap backtrace failed: "
+                         f"rc={qres.returncode} stderr={err!r}")
+            print("direct_arm64 object trap backtrace + qemu: OK")
         else:
             print("build/lang not built: skipping direct_arm64 link test")
 

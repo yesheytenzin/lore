@@ -55,6 +55,9 @@ extern int dwarf_eh_frame_hdr_build(const uint8_t *eh_frame,
                                     uint64_t hdr_vaddr,
                                     uint8_t **out_buf,
                                     size_t *out_len) __attribute__((weak));
+extern int dwarf_bt_meta_build(const DwarfInfoModule *mod,
+                               DwarfBtMeta *out) __attribute__((weak));
+extern void dwarf_bt_meta_free(DwarfBtMeta *m) __attribute__((weak));
 extern DwarfTypePool *dwarf_type_pool_new(void) __attribute__((weak));
 extern void dwarf_type_pool_free(DwarfTypePool *pool) __attribute__((weak));
 extern uint32_t dwarf_type_pool_alloc(DwarfTypePool *pool, DwarfTypeKind kind,
@@ -228,12 +231,14 @@ typedef struct DataSym {
   int sec;
   size_t off;
   size_t size;
+  int global;
 } DataSym;
 
 typedef struct DataReloc {
   int sec;
   size_t off;
   int target;
+  int target_code; /* 1: target is a CodeSym id, 0: DataSym id */
   int64_t addend;
 } DataReloc;
 
@@ -473,6 +478,7 @@ static int cg_add_dsym(Cg *cg, const char *name, int sec, size_t off,
   cg->dsyms[cg->n_dsyms].sec = sec;
   cg->dsyms[cg->n_dsyms].off = off;
   cg->dsyms[cg->n_dsyms].size = size;
+  cg->dsyms[cg->n_dsyms].global = 0;
   cg->n_dsyms++;
   return id;
 }
@@ -540,8 +546,20 @@ static void cg_add_dreloc(Cg *cg, int sec, size_t off, int target,
   cg->drelocs[cg->n_drelocs].sec = sec;
   cg->drelocs[cg->n_drelocs].off = off;
   cg->drelocs[cg->n_drelocs].target = target;
+  cg->drelocs[cg->n_drelocs].target_code = 0;
   cg->drelocs[cg->n_drelocs].addend = addend;
   cg->n_drelocs++;
+}
+
+static void cg_add_dreloc_code(Cg *cg, int sec, size_t off, int target,
+                               int64_t addend) {
+  if (cg->failed) {
+    return;
+  }
+  cg_add_dreloc(cg, sec, off, target, addend);
+  if (!cg->failed && cg->n_drelocs > 0u) {
+    cg->drelocs[cg->n_drelocs - 1u].target_code = 1;
+  }
 }
 
 static int cg_codesym_get(Cg *cg, const char *name) {
@@ -9530,6 +9548,95 @@ static int cg_find_main(const LangIrModule *mod) {
  * accepted and no startup symbol is injected by default.  `shared_runtime`
  * suppresses the inline alloc/print/string helpers whose ABI is provided by
  * the linked shared librt adapter object. */
+/* Build the runtime backtrace metadata table (`__lang_bt_meta`) from the
+ * recorded source functions: symbol ranges, names/locations and the same
+ * DWARF CFI instruction streams as .eh_frame.  Entry starts are code-symbol
+ * relocations so object/PIE/shared links resolve them correctly. */
+static int cg_build_bt_meta(Cg *cg) {
+  if (dwarf_bt_meta_build == NULL || cg->n_dfuncs == 0u) {
+    return 0;
+  }
+  size_t nf = cg->n_dfuncs;
+  DwarfFuncInfo *fi = (DwarfFuncInfo *)calloc(nf, sizeof(DwarfFuncInfo));
+  if (fi == NULL) {
+    cg_fail(cg, "out of memory building backtrace metadata");
+    return 1;
+  }
+  for (size_t i = 0u; i < nf; i++) {
+    const DFunc *df = &cg->dfuncs[i];
+    fi[i].name = df->name;
+    fi[i].low_pc = (uint64_t)df->low_off;
+    fi[i].high_pc = (uint64_t)df->high_off;
+    fi[i].decl_file = 1u;
+    fi[i].decl_line = df->decl_line == 0u ? 1u : df->decl_line;
+    fi[i].body_pc = (uint64_t)df->body_off;
+    fi[i].frame_size = 0u;
+    fi[i].saved_regs = df->saved_regs;
+    fi[i].n_saved = df->n_saved;
+  }
+  char rel_buf[512];
+  const char *src = cg_debug_source_name(cg, rel_buf, sizeof(rel_buf));
+  DwarfInfoModule dm;
+  memset(&dm, 0, sizeof(dm));
+  dm.arch = DWARF_ARCH_X86_64;
+  dm.source_name = src;
+  dm.comp_dir = ".";
+  dm.text_low = 0u;
+  dm.text_high = (uint64_t)cg->code.len;
+  dm.funcs = fi;
+  dm.n_funcs = nf;
+  DwarfBtMeta bt;
+  memset(&bt, 0, sizeof(bt));
+  int rc = dwarf_bt_meta_build(&dm, &bt);
+  free(fi);
+  if (rc != 0 || bt.len > UINT32_MAX) {
+    if (dwarf_bt_meta_free != NULL) {
+      dwarf_bt_meta_free(&bt);
+    }
+    cg_fail(cg, "failed to build backtrace metadata");
+    return 1;
+  }
+  int ds = cg_data_alloc(cg, SEC_DATA, bt.len, 8u, "__lang_bt_meta");
+  if (ds < 0 || cg->failed) {
+    if (dwarf_bt_meta_free != NULL) dwarf_bt_meta_free(&bt);
+    return 1;
+  }
+  cg->dsyms[ds].global = 1;
+  size_t base_off = cg->dsyms[ds].off;
+  cg_data_put(cg, SEC_DATA, base_off, bt.data, bt.len);
+  for (size_t i = 0u; i < bt.count; i++) {
+    size_t dfi = bt.func_indices[i];
+    if (dfi >= cg->n_dfuncs) {
+      cg_fail(cg, "backtrace metadata function index out of range");
+      goto meta_fail;
+    }
+    size_t low = cg->dfuncs[dfi].low_off;
+    int csym = -1;
+    for (size_t k = 0u; k < cg->n_csyms; k++) {
+      if (cg->csyms[k].defined && cg->csyms[k].is_func &&
+          cg->csyms[k].off == low) {
+        csym = (int)k;
+        break;
+      }
+    }
+    if (csym < 0) {
+      cg_fail(cg, "backtrace metadata function symbol not found");
+      goto meta_fail;
+    }
+    cg_add_dreloc_code(cg, SEC_DATA, base_off + bt.reloc_offsets[i], csym,
+                       0);
+  }
+  if (dwarf_bt_meta_free != NULL) {
+    dwarf_bt_meta_free(&bt);
+  }
+  return 0;
+meta_fail:
+  if (dwarf_bt_meta_free != NULL) {
+    dwarf_bt_meta_free(&bt);
+  }
+  return 1;
+}
+
 static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
                     Cg *cg, int need_main, int emit_startup,
                     int shared_runtime, int size_mode) {
@@ -9562,6 +9669,9 @@ static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
   emit_traps(cg);
   if (emit_startup) {
     emit_start(cg, mod, (size_t)main_idx);
+  }
+  if (!cg->failed && cg_build_bt_meta(cg) != 0) {
+    cg->failed = 1;
   }
   if (cg->failed) {
     goto fail;
@@ -9704,16 +9814,25 @@ static void asm_emit_data_range(Cg *cg, FILE *out, int sec, size_t from,
         return;
       }
       const DataReloc *dr = &cg->drelocs[reloc_idx];
-      if (dr->target < 0 || (size_t)dr->target >= cg->n_dsyms) {
-        cg_fail(cg, "data relocation target out of range");
-        return;
+      const char *tname = NULL;
+      if (dr->target_code) {
+        if (dr->target < 0 || (size_t)dr->target >= cg->n_csyms) {
+          cg_fail(cg, "data relocation target out of range");
+          return;
+        }
+        tname = cg->csyms[dr->target].name;
+      } else {
+        if (dr->target < 0 || (size_t)dr->target >= cg->n_dsyms) {
+          cg_fail(cg, "data relocation target out of range");
+          return;
+        }
+        tname = cg->dsyms[dr->target].name;
       }
-      const DataSym *ts = &cg->dsyms[dr->target];
       if (dr->addend != 0) {
-        fprintf(out, "\t.quad %s%+lld\n", ts->name,
+        fprintf(out, "\t.quad %s%+lld\n", tname,
                 (long long)dr->addend);
       } else {
-        fprintf(out, "\t.quad %s\n", ts->name);
+        fprintf(out, "\t.quad %s\n", tname);
       }
       at += 8u;
       continue;
@@ -10151,7 +10270,13 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   /* Map data relocations to the owning per-constant data section. */
   for (size_t i = 0; i < cg->n_drelocs && rc == 0; i++) {
     const DataReloc *dr = &cg->drelocs[i];
-    if (dr->target < 0 || (size_t)dr->target >= nd) {
+    if (dr->target_code) {
+      if (dr->target < 0 || (size_t)dr->target >= ncs) {
+        cg_fail(cg, "data relocation target out of range");
+        rc = 1;
+        break;
+      }
+    } else if (dr->target < 0 || (size_t)dr->target >= nd) {
       cg_fail(cg, "data relocation target out of range");
       rc = 1;
       break;
@@ -10174,7 +10299,8 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
       break;
     }
     size_t local = dr->off - cg->dsyms[owner].off;
-    if (obj_reloc_add(&dsym_rel[owner], local, 1, dr->target,
+    if (obj_reloc_add(&dsym_rel[owner], local,
+                      dr->target_code ? 2 : 1, dr->target,
                       OBJ_R_X86_64_64, dr->addend) != 0) {
       cg_fail(cg, "out of memory emitting ELF object");
       rc = 1;
@@ -10392,6 +10518,9 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   }
   for (size_t i = 0; i < nd && rc == 0; i++) {
     const DataSym *ds = &cg->dsyms[i];
+    if (ds->global) {
+      continue;
+    }
     uint32_t name = strtab_add(&st.str, ds->name);
     uint64_t value = ds->sec == SEC_BSS ? (uint64_t)ds->off : 0u;
     dsym_sym[i] = objsyms_add(&st, name, 0, 1, (uint16_t)dsym_sec[i],
@@ -10424,6 +10553,20 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   }
   uint32_t first_global = (uint32_t)st.n;
   sec[symtab_idx].info = first_global;
+  for (size_t i = 0; i < nd && rc == 0; i++) {
+    const DataSym *ds = &cg->dsyms[i];
+    if (!ds->global) {
+      continue;
+    }
+    uint32_t name = strtab_add(&st.str, ds->name);
+    uint64_t value = ds->sec == SEC_BSS ? (uint64_t)ds->off : 0u;
+    dsym_sym[i] = objsyms_add(&st, name, 1, 1, (uint16_t)dsym_sec[i],
+                              value, (uint64_t)ds->size);
+    if (dsym_sym[i] < 0 || st.str.oom) {
+      cg_fail(cg, "out of memory emitting ELF object");
+      rc = 1;
+    }
+  }
   for (size_t i = 0; i < ncs && rc == 0; i++) {
     const CodeSym *cs = &cg->csyms[i];
     if (cs->defined) {
@@ -10523,6 +10666,8 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
       int sym = -1;
       if (r->sym_kind == 1 && (size_t)r->sym_id < nd) {
         sym = dsym_sym[r->sym_id];
+      } else if (r->sym_kind == 2 && (size_t)r->sym_id < ncs) {
+        sym = csym_sym[r->sym_id];
       }
       if (sym < 0) {
         cg_fail(cg, "unresolved object data relocation symbol");
@@ -10770,9 +10915,20 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   uint64_t data_vaddr = (uint64_t)DIRECT_X64_BASE_VADDR + (uint64_t)data_off;
   for (size_t i = 0; i < cg->n_drelocs; i++) {
     const DataReloc *dr = &cg->drelocs[i];
-    const DataSym *ts = &cg->dsyms[dr->target];
-    uint64_t addr = data_vaddr + (uint64_t)cg->sec_base[ts->sec] +
-                    (uint64_t)ts->off + (uint64_t)dr->addend;
+    uint64_t addr = 0;
+    if (dr->target_code) {
+      if (dr->target < 0 || (size_t)dr->target >= cg->n_csyms) {
+        cg_fail(cg, "data relocation target out of range");
+        return 1;
+      }
+      addr = (uint64_t)DIRECT_X64_BASE_VADDR + (uint64_t)code_off +
+             (uint64_t)cg->csyms[dr->target].off +
+             (uint64_t)dr->addend;
+    } else {
+      const DataSym *ts = &cg->dsyms[dr->target];
+      addr = data_vaddr + (uint64_t)cg->sec_base[ts->sec] +
+             (uint64_t)ts->off + (uint64_t)dr->addend;
+    }
     if (dr->off + 8u > cg->secs[dr->sec].len) {
       cg_fail(cg, "data relocation out of range");
       return 1;
@@ -11432,7 +11588,12 @@ int direct_x64_emit_executable_min_size_ex(const LangIrModule *mod,
   /* Validate and count data relocations. */
   for (size_t i = 0; i < cg.n_drelocs; i++) {
     const DataReloc *dr = &cg.drelocs[i];
-    if (dr->target < 0 || (size_t)dr->target >= nd) {
+    if (dr->target_code) {
+      if (dr->target < 0 || (size_t)dr->target >= cg.n_csyms) {
+        cg_fail(&cg, "data relocation target out of range");
+        goto min_done;
+      }
+    } else if (dr->target < 0 || (size_t)dr->target >= nd) {
       cg_fail(&cg, "data relocation target out of range");
       goto min_done;
     }
@@ -11494,9 +11655,22 @@ int direct_x64_emit_executable_min_size_ex(const LangIrModule *mod,
     memset(r, 0, sizeof(*r));
     r->offset = dr->off - cg.dsyms[owner].off;
     r->kind = SP_RELOC_ABS64;
-    r->target_kind = SP_TARGET_CONSTANT;
-    r->target_index = (uint32_t)dr->target;
-    r->addend = dr->addend;
+    if (dr->target_code) {
+      const CodeSym *cs = &cg.csyms[dr->target];
+      size_t tlocal = 0;
+      int tseg = cg_code_seg_for_off(&cg, cs->off, &tlocal);
+      if (tseg < 0) {
+        cg_fail(&cg, "data relocation code target outside segments");
+        goto min_done;
+      }
+      r->target_kind = SP_TARGET_FUNCTION;
+      r->target_index = (uint32_t)tseg;
+      r->addend = (int64_t)tlocal + dr->addend;
+    } else {
+      r->target_kind = SP_TARGET_CONSTANT;
+      r->target_index = (uint32_t)dr->target;
+      r->addend = dr->addend;
+    }
   }
 
   /* Populate the size_pass function model. */

@@ -421,17 +421,31 @@ plus `lang_rt_memcpy`, `lang_rt_memset`.
   `flags, stack, parent_tidptr, tls, child_tidptr` with `tls` in `x3` and
   `child_tidptr` in `x4`).
 - `lang_rt_backtrace_print(fd)` writes the calling thread's active shadow
-  frames innermost-first. When no shadow frames are active it falls back to
-  a bounded frame-pointer + unwinding-chain walk over the standard x86-64
-  `rbp` or AArch64 `x29`/`x30` frames emitted by the direct/fast/LLVM
-  backends, printing raw return addresses as
-  `  at 0x<16 lowercase hex digits>\n`. The walk skips the runtime's own
-  frame, stops at a null/unaligned/looping frame link or after 64 frames,
-  rejects steps larger than 1 MiB, and screens non-canonical/null return
-  addresses so a corrupt chain terminates instead of faulting or spinning.
-  `lang_rt_trap` calls `lang_rt_backtrace_print` on fd 2 only when shadow
-  frames are active, so a trap with no frames produces exactly the single
-  error line.
+  frames innermost-first. When no shadow frames are active it unwinds raw
+  machine frames and symbolizes them when the executable carries the
+  compiler-emitted `__lang_bt_meta` table (`LBT1`): entries hold each
+  function's address range, link symbol, source file and declaration
+  line/column plus DWARF CFI streams for the prologue/epilogue. The direct
+  x86-64, direct AArch64 and fast objects emit the full CFI table; LLVM
+  emits a symbol-only table (flag bit 2) and uses the frame-pointer chain
+  for unwinding with `-fno-omit-frame-pointer`. Raw frames are printed as
+  `  at <func> (<file>:<line>:<col>)\n`; addresses with no metadata entry
+  still fall back to `  at 0x<16 lowercase hex digits>\n`. The walk skips
+  the runtime's own frame, stops at a null/unaligned/looping frame link or
+  after 64 frames, rejects steps larger than 1 MiB, and screens
+  non-canonical/null return addresses so a corrupt chain terminates instead
+  of faulting or spinning. `lang_rt_trap` calls `lang_rt_backtrace_print`
+  on fd 2 only when shadow frames are active, so a trap with no frames
+  produces exactly the single error line.
+- Raw unwinding is freestanding assembly emitted from
+  `src/runtime/backtrace_impl.c` for x86-64 and AArch64: it interprets the
+  standard DWARF CFI opcodes (`DW_CFA_advance_loc*`, `offset*`,
+  `def_cfa*`, `remember_state`/`restore_state`, `val_offset`,
+  `GNU_args_size`, etc.) against the CIE/FDE streams embedded in the
+  metadata, with safe stack-bounds-checked reads for both descriptor and CFI
+  data. AArch64 object-link executables call `__lang_rt_init` from the
+  built-in linker's startup stub before `main`, so BSS-held string and frame
+  descriptors are initialized on that path as well.
 - Automatic shadow-frame integration: the direct x86-64, direct AArch64,
   fast x86-64 and LLVM emitters now emit a static `LangRtFrame` descriptor
   (source function name, logical source file, declaration line/column) per
@@ -445,12 +459,13 @@ plus `lang_rt_memcpy`, `lang_rt_memset`.
   native backends, including nested calls. Inline standalone executables
   carry a small private `__lang_frame_push`/`__lang_frame_pop`/
   `__lang_bt_print` shadow stack and print the same `  at ...` format.
-- The fallback still relies on frame-pointer-preserving code and does not
-  perform full `.eh_frame`/DWARF CFI interpretation or symbolization for
-  raw addresses. Tests cover the shadow-frame and raw FP-walk paths on
-  x86-64 (`selftest_x64.S` modes `g`/`j`), AArch64/QEMU
-  (`selftest_arm64.S` mode `w`), and automatic nested trap backtraces on
-  direct/fast/AArch64/LLVM (`tests/backend/test_backtrace_native.py`).
+- The runtime still relies on frame-pointer-preserving code for its walk
+  chain (all four native backends emit frame pointers), and inlining may
+  coalesce source frames. Tests cover the shadow-frame and raw/symbolized
+  paths on x86-64 (`selftest_x64.S` modes `g`/`j`), AArch64/QEMU
+  (`selftest_arm64.S` mode `w`), automatic nested trap backtraces on
+  direct/fast/AArch64/LLVM, and raw `lang_rt_backtrace_print` symbolization
+  on all four backends (`tests/backend/test_backtrace_native.py`).
 
 ### Atomics (8/16/32/64-bit)
 For each width `W` in `i8, i16, i32, i64`:
@@ -1238,13 +1253,13 @@ supply the TSan runtime.
   coalescing, realloc, canaries, multithreaded churn and string-free
   reclamation on x64 and ARM64/QEMU (`gc_x64.S`, `stress_arm64.S`).
 - Frame stacks are thread-local via `%gs` (x86-64) or `tpidr_el0` (AArch64),
-  max 256 frames each (worker TCB frame stacks are reset per task). The
-  runtime `lang_rt_backtrace_print` now has a bounded frame-pointer chain
-  fallback (raw addresses) when no shadow frames are active, but compiled
-  code does not yet automatically call `lang_rt_frame_push`, there is no
-  full `.eh_frame`-driven unwinder or symbol/source resolution from raw
-  addresses, and there is no per-thread trap exit isolation (traps abort the
-  process via `exit_group`).
+  max 256 frames each (worker TCB frame stacks are reset per task). Compiled
+  code emits `LangRtFrame` descriptors and automatic push/pop scopes on all
+  native backends; `lang_rt_backtrace_print` unwinds raw frames with
+  embedded DWARF CFI (or frame pointers for LLVM's symbol-only table) and
+  resolves source symbols via `__lang_bt_meta`, with raw-address fallback
+  for frames outside metadata. There is still no per-thread trap exit
+  isolation (traps abort the process via `exit_group`).
 - The ARM64 runtime is covered by the assembly selftest plus the new
   `stress_arm64.S` allocator/GC/multithread/cancellation stress under QEMU
   and is selectable by the direct ARM64 backend via
@@ -1285,10 +1300,12 @@ supply the TSan runtime.
   memory-model litmus tests, and either TSan-instrumented C implementations
   of the concurrency primitives or a validated sanitizer integration path
   for the assembly runtimes.
-- Full `.eh_frame`/DWARF unwinding and symbol/source resolution for raw
-  backtrace addresses, plus automatic compiler emission of
-  `lang_rt_frame_push`/`pop` scopes so compiled traps carry source frames
-  without relying on the frame-pointer fallback.
+- Automatic compiler emission of `lang_rt_frame_push`/`pop` scopes is in
+  place on all four native backends; raw unwinding now interprets embedded
+  DWARF CFI streams and resolves function/source symbols via `__lang_bt_meta`
+  (LLVM uses a symbol-only table with frame-pointer unwinding). Remaining
+  limits are frame-pointer dependence, no inlined-frame reconstruction, and
+  no symbolization for external/system frames without metadata.
 - RwLock strict fairness/deadlock diagnostics, poisoning and owner tracking;
   sparse/dynamic handle tables if workloads need more than 65536 live handles
   per subsystem (the fixed 65536-slot tables are already extended from 4096

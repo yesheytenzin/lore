@@ -9,6 +9,20 @@ scaffold version and date.
 
 ### Added
 
+- Raw backtrace unwinding and symbolization: `lang_rt_backtrace_print` now
+  unwinds raw machine frames through a freestanding DWARF CFI interpreter in
+  `src/runtime/backtrace_impl.c` (emitted into `librt_x64.S` and
+  `librt_arm64.S`) and resolves source functions via the compiler-emitted
+  `__lang_bt_meta` (`LBT1`) table instead of printing raw addresses only.
+  Direct x86-64, direct AArch64 and fast emit full CFI metadata with
+  `R_X86_64_64`/`R_AARCH64_ABS64` function-symbol relocations; LLVM emits a
+  symbol-only table and compiles with `-fno-omit-frame-pointer`. AArch64
+  objects now carry a `.rela.data` section for these metadata relocations
+  (ordinary data remains relocation-free), and the built-in AArch64 linker
+  startup stub calls `__lang_rt_init` so direct-object links initialize
+  BSS-held descriptors. `tests/backend/test_backtrace_native.py` covers raw
+  symbolized frames on all four native backends.
+
 - Nullable raw pointers `ptr[T]`: `ptr_null[T]()`, `&place` coerced to
   `ptr[T]`, `*p` load/store and field/index paths, and scaled `p +/- n`
   arithmetic; raw pointer operations require `unchecked` (`E0207`), null

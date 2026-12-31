@@ -1541,11 +1541,13 @@ fn main() -> i32 {
             for r in obj["relocs"].get(".data", []):
                 if r["type"] != R_X86_64_64 or r["addend"] != 0:
                     fail(f"{name}: unexpected .rela.data {r}")
-                tgt = syms[r["sym"]]["name"]
+                tgt_sym = syms[r["sym"]]
+                tgt = tgt_sym["name"]
                 if not (tgt.startswith("lang_str_data_") or
                         tgt.startswith("__lang_fname_") or
-                        tgt.startswith("__lang_ffile_")):
-                    fail(f"{name}: .rela.data bad target {syms[r['sym']]}")
+                        tgt.startswith("__lang_ffile_") or
+                        tgt_sym["type"] == 2):  # __lang_bt_meta code ptrs
+                    fail(f"{name}: .rela.data bad target {tgt_sym}")
             text_rel_names = [syms[r["sym"]]["name"]
                               for r in obj["relocs"].get(".text", [])]
             if name == "globals":

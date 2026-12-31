@@ -2159,6 +2159,8 @@ lang_rt_frame_reset:
     ret
 .size lang_rt_frame_reset, .-lang_rt_frame_reset
 
+.weak __lang_bt_meta
+
 /* void lang_rt_backtrace_print(int fd)
  *
  * Prints the thread-local shadow frame stack innermost-first when frames
@@ -2241,53 +2243,17 @@ lang_rt_backtrace_print:
     jnz .Lbt_loop
     jmp .Lbt_done
 .Lbt_raw:
-    /* First return address is our own caller. */
-    movq 8(%rbp), %rbx
-    testq %rbx, %rbx
-    jz .Lbt_done
-    movq 0(%rbp), %r13        /* caller frame pointer */
-    movl $64, %r14d           /* bounded depth */
-.Lbt_raw_loop:
+    /* Raw-frame fallback: symbolization + DWARF CFI unwinding (with a
+     * frame-pointer walk when no compiler metadata is present).  The helper
+     * receives the caller frame's PC/SP/FP captured before the runtime's own
+     * prologue frame and the optional weak `__lang_bt_meta` table. */
+    movq __lang_bt_meta@GOTPCREL(%rip), %r8
     movl %r12d, %edi
-    leaq .Lbt_raw_prefix(%rip), %rsi
-    call .Lwrite_cstr
-    movl %r12d, %edi
-    movq %rbx, %rsi
-    call .Lwrite_hex64_fd
-    movl %r12d, %edi
-    leaq .Lnewline(%rip), %rsi
-    movl $1, %edx
-    call lang_rt_write
-    decq %r14
-    jz .Lbt_done
-    testq %r13, %r13
-    jz .Lbt_done
-    testq $7, %r13
-    jnz .Lbt_done
-    /* A valid caller frame must lie above our own frame. */
-    cmpq %rsp, %r13
-    jbe .Lbt_done
-    movq %r13, %rax
-    subq %rsp, %rax
-    cmpq $1048576, %rax
-    ja .Lbt_done
-    movq 8(%r13), %rbx        /* caller's return address */
-    testq %rbx, %rbx
-    jz .Lbt_done
-    movq 0(%r13), %rax        /* next frame pointer */
-    testq %rax, %rax
-    jz .Lbt_raw_last          /* print this frame, then stop */
-    cmpq %r13, %rax
-    jbe .Lbt_done
-    movq %rax, %rcx
-    subq %r13, %rcx
-    cmpq $1048576, %rcx
-    ja .Lbt_done
-    movq %rax, %r13
-    jmp .Lbt_raw_loop
-.Lbt_raw_last:
-    xorl %r13d, %r13d
-    jmp .Lbt_raw_loop
+    movq 8(%rbp), %rsi
+    leaq 16(%rbp), %rdx
+    movq 0(%rbp), %rcx
+    call __lang_bt_raw_impl
+    jmp .Lbt_done
 .Lbt_done:
     addq $8, %rsp
     popq %r15
@@ -7148,3 +7114,1836 @@ lang_rt_timer_destroy:
 
 /* Non-executable stack note for GNU ld. */
 .section .note.GNU-stack,"",@progbits
+
+
+
+
+/* --- Generated raw-backtrace helper (src/runtime/backtrace_impl.c) --- */
+	.text
+	.local	__lang_bt_raw_impl
+	.type	__lang_bt_raw_impl,@function
+__lang_bt_raw_impl:                     # @__lang_bt_raw_impl
+# %bb.0:
+	pushq	%rbp
+	pushq	%r15
+	pushq	%r14
+	pushq	%r13
+	pushq	%r12
+	pushq	%rbx
+	subq	$936, %rsp                      # imm = 0x3A8
+	movq	%rcx, %rbx
+	movq	%rdx, 8(%rsp)                   # 8-byte Spill
+	movq	%rsi, %rbp
+	movq	%rdi, 16(%rsp)                  # 8-byte Spill
+	testq	%r8, %r8
+	je	.LbtBB0_52
+# %bb.1:
+	cmpl	$827605580, (%r8)               # imm = 0x3154424C
+	jne	.LbtBB0_52
+# %bb.2:
+	movl	4(%r8), %eax
+	cmpw	$1, %ax
+	jne	.LbtBB0_52
+# %bb.3:
+	testl	$131072, %eax                   # imm = 0x20000
+	jne	.LbtBB0_68
+# %bb.4:
+	xorps	%xmm0, %xmm0
+	movaps	%xmm0, 112(%rsp)
+	movaps	%xmm0, 96(%rsp)
+	movaps	%xmm0, 80(%rsp)
+	movaps	%xmm0, 160(%rsp)
+	movaps	%xmm0, 144(%rsp)
+	movaps	%xmm0, 192(%rsp)
+	movaps	%xmm0, 176(%rsp)
+	movaps	%xmm0, 224(%rsp)
+	movaps	%xmm0, 208(%rsp)
+	movaps	%xmm0, 256(%rsp)
+	movaps	%xmm0, 240(%rsp)
+	movaps	%xmm0, 288(%rsp)
+	movaps	%xmm0, 272(%rsp)
+	movaps	%xmm0, 320(%rsp)
+	movaps	%xmm0, 304(%rsp)
+	movq	8(%rsp), %rax                   # 8-byte Reload
+	movq	%rax, 136(%rsp)
+	movq	%rbx, 128(%rsp)
+	addq	$67108864, %rax                 # imm = 0x4000000
+	movq	$-1, %r15
+	cmovaeq	%rax, %r15
+	movl	16(%r8), %esi
+	movl	20(%r8), %r14d
+	movq	24(%r8), %rdi
+	leaq	(%r14,%rsi), %rax
+	cmpq	%rdi, %rax
+	ja	.LbtBB0_67
+# %bb.5:
+	addq	%r8, %rsi
+	movq	$0, 56(%rsp)                    # 8-byte Folded Spill
+	movq	8(%rsp), %rax                   # 8-byte Reload
+	movq	%rax, 64(%rsp)                  # 8-byte Spill
+.LbtBB0_6:                                # =>This Loop Header: Depth=1
+                                        #     Child Loop BB0_9 Depth 2
+                                        #     Child Loop BB0_13 Depth 2
+                                        #     Child Loop BB0_27 Depth 2
+	movl	8(%r8), %eax
+	testq	%rax, %rax
+	je	.LbtBB0_67
+# %bb.7:                                #   in Loop: Header=BB0_6 Depth=1
+	movq	24(%r8), %rcx
+	shlq	$4, %rax
+	leaq	(%rax,%rax,2), %rax
+	xorl	%r12d, %r12d
+	jmp	.LbtBB0_9
+	.p2align	4
+.LbtBB0_8:                                #   in Loop: Header=BB0_9 Depth=2
+	addq	$48, %r12
+	cmpq	%r12, %rax
+	je	.LbtBB0_67
+.LbtBB0_9:                                #   Parent Loop BB0_6 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	leaq	80(%r12), %rdx
+	cmpq	%rcx, %rdx
+	ja	.LbtBB0_67
+# %bb.10:                               #   in Loop: Header=BB0_9 Depth=2
+	movq	32(%r8,%r12), %r13
+	movq	%rbp, %rdx
+	subq	%r13, %rdx
+	jb	.LbtBB0_8
+# %bb.11:                               #   in Loop: Header=BB0_9 Depth=2
+	cmpq	40(%r8,%r12), %rdx
+	jae	.LbtBB0_8
+# %bb.12:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	%rdi, 48(%rsp)                  # 8-byte Spill
+	movq	%rsi, 24(%rsp)                  # 8-byte Spill
+	movq	$-1, %rdx
+	xorl	%esi, %esi
+	xorl	%edi, %edi
+	jmp	.LbtBB0_13
+.LbtBB0_22:                               #   in Loop: Header=BB0_13 Depth=2
+	addq	$48, %rsi
+	cmpq	%rsi, %rax
+	je	.LbtBB0_23
+.LbtBB0_13:                               #   Parent Loop BB0_6 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	leaq	80(%rsi), %r9
+	cmpq	%rcx, %r9
+	ja	.LbtBB0_23
+# %bb.14:                               #   in Loop: Header=BB0_13 Depth=2
+	movq	32(%r8,%rsi), %r9
+	movq	40(%r8,%rsi), %r10
+	testq	%r10, %r10
+	je	.LbtBB0_19
+# %bb.15:                               #   in Loop: Header=BB0_13 Depth=2
+	movq	%rbp, %r11
+	subq	%r9, %r11
+	jb	.LbtBB0_22
+# %bb.16:                               #   in Loop: Header=BB0_13 Depth=2
+	cmpq	%r10, %r11
+	jae	.LbtBB0_22
+	jmp	.LbtBB0_17
+.LbtBB0_19:                               #   in Loop: Header=BB0_13 Depth=2
+	leaq	-1(%r9), %r10
+	cmpq	%rbp, %r10
+	jae	.LbtBB0_22
+# %bb.20:                               #   in Loop: Header=BB0_13 Depth=2
+	cmpq	$-1, %rdx
+	sete	%r10b
+	cmpq	%rdi, %r9
+	seta	%r11b
+	orb	%r10b, %r11b
+	je	.LbtBB0_22
+# %bb.21:                               #   in Loop: Header=BB0_13 Depth=2
+	leaq	32(%rsi), %rdx
+	movq	%r9, %rdi
+	jmp	.LbtBB0_22
+.LbtBB0_23:                               #   in Loop: Header=BB0_6 Depth=1
+	cmpq	$-1, %rdx
+	jne	.LbtBB0_18
+# %bb.24:                               #   in Loop: Header=BB0_6 Depth=1
+	xorl	%ecx, %ecx
+	jmp	.LbtBB0_25
+.LbtBB0_17:                               #   in Loop: Header=BB0_6 Depth=1
+	addq	$32, %rsi
+	movq	%rsi, %rdx
+.LbtBB0_18:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	16(%rsp), %rdi                  # 8-byte Reload
+	movq	%r8, %rsi
+	movq	%r14, %r13
+	movq	%r8, %r14
+	callq	bt_print_entry
+	movq	%r14, %r8
+	movq	%r13, %r14
+	movq	32(%r8,%r12), %r13
+	cmpq	$0, 40(%r8,%r12)
+	sete	%cl
+.LbtBB0_25:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	24(%rsp), %rsi                  # 8-byte Reload
+	movl	64(%r8,%r12), %edx
+	movl	68(%r8,%r12), %r12d
+	leaq	(%r12,%rdx), %rax
+	cmpq	48(%rsp), %rax                  # 8-byte Folded Reload
+	ja	.LbtBB0_67
+# %bb.26:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	%rdx, 72(%rsp)                  # 8-byte Spill
+	movl	%ecx, 36(%rsp)                  # 4-byte Spill
+	movq	%r14, 40(%rsp)                  # 8-byte Spill
+	movq	%r8, %r14
+	movl	$31, 344(%rsp)
+	movq	$0, 352(%rsp)
+	movl	$19, %eax
+	.p2align	4
+.LbtBB0_27:                               #   Parent Loop BB0_6 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movb	$0, 341(%rsp,%rax)
+	movq	$0, 272(%rsp,%rax,8)
+	movb	$0, 342(%rsp,%rax)
+	movq	$0, 280(%rsp,%rax,8)
+	movb	$0, 343(%rsp,%rax)
+	movq	$0, 288(%rsp,%rax,8)
+	movb	$0, 344(%rsp,%rax)
+	movq	$0, 296(%rsp,%rax,8)
+	addq	$4, %rax
+	cmpq	$83, %rax
+	jne	.LbtBB0_27
+# %bb.28:                               #   in Loop: Header=BB0_6 Depth=1
+	leaq	344(%rsp), %rdi
+	movq	40(%rsp), %rdx                  # 8-byte Reload
+	xorl	%ecx, %ecx
+	xorl	%r8d, %r8d
+	callq	__lang_btimpl_cfi_run
+	testl	%eax, %eax
+	je	.LbtBB0_67
+# %bb.29:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	72(%rsp), %rsi                  # 8-byte Reload
+	addq	%r14, %rsi
+	subq	%r13, %rbp
+	leaq	344(%rsp), %rdi
+	movq	%r12, %rdx
+	movq	%rbp, %rcx
+	movl	$1, %r8d
+	callq	__lang_btimpl_cfi_run
+	movq	48(%rsp), %rdi                  # 8-byte Reload
+	testl	%eax, %eax
+	je	.LbtBB0_67
+# %bb.30:                               #   in Loop: Header=BB0_6 Depth=1
+	movl	344(%rsp), %eax
+	cmpq	$31, %rax
+	ja	.LbtBB0_67
+# %bb.31:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	%r14, %r8
+	movq	80(%rsp,%rax,8), %rcx
+	movq	352(%rsp), %rax
+	testq	%rax, %rax
+	js	.LbtBB0_33
+# %bb.32:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	%rcx, %rdx
+	addq	%rax, %rdx
+	jae	.LbtBB0_34
+	jmp	.LbtBB0_67
+.LbtBB0_33:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	%rax, %rdx
+	negq	%rdx
+	cmpq	%rdx, %rcx
+	jb	.LbtBB0_67
+.LbtBB0_34:                               #   in Loop: Header=BB0_6 Depth=1
+	addq	%rcx, %rax
+	testb	$7, %al
+	jne	.LbtBB0_67
+# %bb.35:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	%rax, %rcx
+	subq	64(%rsp), %rcx                  # 8-byte Folded Reload
+	jbe	.LbtBB0_67
+# %bb.36:                               #   in Loop: Header=BB0_6 Depth=1
+	cmpq	$1048576, %rcx                  # imm = 0x100000
+	ja	.LbtBB0_67
+# %bb.37:                               #   in Loop: Header=BB0_6 Depth=1
+	cmpq	8(%rsp), %rax                   # 8-byte Folded Reload
+	jb	.LbtBB0_67
+# %bb.38:                               #   in Loop: Header=BB0_6 Depth=1
+	cmpq	%r15, %rax
+	jae	.LbtBB0_67
+# %bb.39:                               #   in Loop: Header=BB0_6 Depth=1
+	cmpb	$1, 376(%rsp)
+	jne	.LbtBB0_67
+# %bb.40:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	552(%rsp), %rdx
+	cmpq	$536870911, %rdx                # imm = 0x1FFFFFFF
+	ja	.LbtBB0_67
+# %bb.41:                               #   in Loop: Header=BB0_6 Depth=1
+	shlq	$3, %rdx
+	movq	%rax, %rcx
+	subq	%rdx, %rcx
+	jb	.LbtBB0_67
+# %bb.42:                               #   in Loop: Header=BB0_6 Depth=1
+	cmpq	8(%rsp), %rcx                   # 8-byte Folded Reload
+	jb	.LbtBB0_67
+# %bb.43:                               #   in Loop: Header=BB0_6 Depth=1
+	leaq	-8(%r15), %rdx
+	cmpq	%rdx, %rcx
+	ja	.LbtBB0_67
+# %bb.44:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	(%rcx), %rbp
+	testq	%rbp, %rbp
+	je	.LbtBB0_67
+# %bb.45:                               #   in Loop: Header=BB0_6 Depth=1
+	cmpb	$1, 366(%rsp)
+	jne	.LbtBB0_51
+# %bb.46:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	472(%rsp), %rdx
+	cmpq	$536870911, %rdx                # imm = 0x1FFFFFFF
+	ja	.LbtBB0_67
+# %bb.47:                               #   in Loop: Header=BB0_6 Depth=1
+	shlq	$3, %rdx
+	movq	%rax, %rcx
+	subq	%rdx, %rcx
+	jb	.LbtBB0_67
+# %bb.48:                               #   in Loop: Header=BB0_6 Depth=1
+	cmpq	8(%rsp), %rcx                   # 8-byte Folded Reload
+	jb	.LbtBB0_67
+# %bb.49:                               #   in Loop: Header=BB0_6 Depth=1
+	leaq	-8(%r15), %rdx
+	cmpq	%rdx, %rcx
+	ja	.LbtBB0_67
+# %bb.50:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	(%rcx), %rbx
+.LbtBB0_51:                               #   in Loop: Header=BB0_6 Depth=1
+	movq	%rax, 136(%rsp)
+	movq	%rbx, 128(%rsp)
+	movq	56(%rsp), %rcx                  # 8-byte Reload
+	incl	%ecx
+	movq	%rcx, 56(%rsp)                  # 8-byte Spill
+	cmpl	$64, %ecx
+	sete	%cl
+	movl	36(%rsp), %edx                  # 4-byte Reload
+	orb	%cl, %dl
+	movq	%rax, 64(%rsp)                  # 8-byte Spill
+	movq	24(%rsp), %rsi                  # 8-byte Reload
+	movq	40(%rsp), %r14                  # 8-byte Reload
+	je	.LbtBB0_6
+	jmp	.LbtBB0_67
+.LbtBB0_52:
+	movq	8(%rsp), %rax                   # 8-byte Reload
+	addq	$67108864, %rax                 # imm = 0x4000000
+	movq	$-1, %r12
+	cmovaeq	%rax, %r12
+	testq	%rbp, %rbp
+	je	.LbtBB0_67
+# %bb.53:
+	movq	16(%rsp), %rdi                  # 8-byte Reload
+	movq	%rbp, %rsi
+	callq	__lang_btimpl_print_raw
+	testq	%rbx, %rbx
+	sete	%al
+	testb	$7, %bl
+	setne	%cl
+	orb	%al, %cl
+	jne	.LbtBB0_67
+# %bb.54:
+	leaq	-8(%r12), %r13
+	xorl	%ebp, %ebp
+	movl	$63, %r14d
+	.p2align	4
+.LbtBB0_55:                               # =>This Inner Loop Header: Depth=1
+	cmpq	%r13, %rbx
+	ja	.LbtBB0_67
+# %bb.56:                               #   in Loop: Header=BB0_55 Depth=1
+	cmpq	8(%rsp), %rbx                   # 8-byte Folded Reload
+	jb	.LbtBB0_67
+# %bb.57:                               #   in Loop: Header=BB0_55 Depth=1
+	cmpq	%r12, %rbx
+	jae	.LbtBB0_67
+# %bb.58:                               #   in Loop: Header=BB0_55 Depth=1
+	leaq	8(%rbx), %rax
+	cmpq	%r13, %rax
+	ja	.LbtBB0_67
+# %bb.59:                               #   in Loop: Header=BB0_55 Depth=1
+	cmpq	%r12, %rax
+	jae	.LbtBB0_67
+# %bb.60:                               #   in Loop: Header=BB0_55 Depth=1
+	movq	(%rax), %rsi
+	testq	%rsi, %rsi
+	je	.LbtBB0_67
+# %bb.61:                               #   in Loop: Header=BB0_55 Depth=1
+	movq	(%rbx), %r15
+	testq	%r15, %r15
+	je	.LbtBB0_64
+# %bb.62:                               #   in Loop: Header=BB0_55 Depth=1
+	movq	%r15, %rax
+	subq	%rbx, %rax
+	jbe	.LbtBB0_67
+# %bb.63:                               #   in Loop: Header=BB0_55 Depth=1
+	cmpq	$1048576, %rax                  # imm = 0x100000
+	ja	.LbtBB0_67
+.LbtBB0_64:                               #   in Loop: Header=BB0_55 Depth=1
+	testl	%r14d, %r14d
+	je	.LbtBB0_67
+# %bb.65:                               #   in Loop: Header=BB0_55 Depth=1
+	incl	%ebp
+	movq	16(%rsp), %rdi                  # 8-byte Reload
+	callq	__lang_btimpl_print_raw
+	testq	%r15, %r15
+	je	.LbtBB0_67
+# %bb.66:                               #   in Loop: Header=BB0_55 Depth=1
+	movl	%r15d, %eax
+	andl	$7, %eax
+	decl	%r14d
+	movq	%r15, %rbx
+	testq	%rax, %rax
+	je	.LbtBB0_55
+.LbtBB0_67:
+	addq	$936, %rsp                      # imm = 0x3A8
+	popq	%rbx
+	popq	%r12
+	popq	%r13
+	popq	%r14
+	popq	%r15
+	popq	%rbp
+	retq
+.LbtBB0_68:
+	movq	16(%rsp), %rdi                  # 8-byte Reload
+	movq	%rbp, %rsi
+	movq	8(%rsp), %rdx                   # 8-byte Reload
+	movq	%rbx, %rcx
+	addq	$936, %rsp                      # imm = 0x3A8
+	popq	%rbx
+	popq	%r12
+	popq	%r13
+	popq	%r14
+	popq	%r15
+	popq	%rbp
+	jmp	__lang_btimpl_fp_walk                      # TAILCALL
+.Lfunc_end0:
+	.size	__lang_bt_raw_impl, .Lfunc_end0-__lang_bt_raw_impl
+                                        # -- End function
+	.type	__lang_btimpl_fp_walk,@function
+__lang_btimpl_fp_walk:                             # @__lang_btimpl_fp_walk
+# %bb.0:
+	pushq	%rbp
+	pushq	%r15
+	pushq	%r14
+	pushq	%r13
+	pushq	%r12
+	pushq	%rbx
+	pushq	%rax
+	movq	%rdx, %rax
+	addq	$67108864, %rax                 # imm = 0x4000000
+	movq	$-1, %r13
+	cmovaeq	%rax, %r13
+	testq	%rsi, %rsi
+	je	.LbtBB1_32
+# %bb.1:
+	movq	%r8, %rbx
+	movq	%rcx, %r12
+	movq	%rdx, %r14
+	movq	%rdi, %r15
+	xorl	%ebp, %ebp
+	jmp	.LbtBB1_2
+	.p2align	4
+.LbtBB1_31:                               #   in Loop: Header=BB1_2 Depth=1
+	incl	%ebp
+	movq	%rax, %r12
+	cmpl	$64, %ebp
+	je	.LbtBB1_32
+.LbtBB1_2:                                # =>This Loop Header: Depth=1
+                                        #     Child Loop BB1_7 Depth 2
+	testq	%rbx, %rbx
+	je	.LbtBB1_18
+# %bb.3:                                #   in Loop: Header=BB1_2 Depth=1
+	cmpl	$827605580, (%rbx)              # imm = 0x3154424C
+	jne	.LbtBB1_18
+# %bb.4:                                #   in Loop: Header=BB1_2 Depth=1
+	cmpw	$1, 4(%rbx)
+	jne	.LbtBB1_18
+# %bb.5:                                #   in Loop: Header=BB1_2 Depth=1
+	movl	8(%rbx), %eax
+	testq	%rax, %rax
+	je	.LbtBB1_18
+# %bb.6:                                #   in Loop: Header=BB1_2 Depth=1
+	movq	24(%rbx), %rcx
+	shlq	$4, %rax
+	leaq	(%rax,%rax,2), %rdi
+	movq	$-1, %rdx
+	xorl	%eax, %eax
+	xorl	%r8d, %r8d
+	jmp	.LbtBB1_7
+	.p2align	4
+.LbtBB1_15:                               #   in Loop: Header=BB1_7 Depth=2
+	addq	$48, %rax
+	cmpq	%rax, %rdi
+	je	.LbtBB1_16
+.LbtBB1_7:                                #   Parent Loop BB1_2 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	leaq	80(%rax), %r9
+	cmpq	%rcx, %r9
+	ja	.LbtBB1_16
+# %bb.8:                                #   in Loop: Header=BB1_7 Depth=2
+	movq	32(%rbx,%rax), %r9
+	movq	40(%rbx,%rax), %r10
+	testq	%r10, %r10
+	je	.LbtBB1_12
+# %bb.9:                                #   in Loop: Header=BB1_7 Depth=2
+	movq	%rsi, %r11
+	subq	%r9, %r11
+	jb	.LbtBB1_15
+# %bb.10:                               #   in Loop: Header=BB1_7 Depth=2
+	cmpq	%r10, %r11
+	jae	.LbtBB1_15
+	jmp	.LbtBB1_11
+	.p2align	4
+.LbtBB1_12:                               #   in Loop: Header=BB1_7 Depth=2
+	leaq	-1(%r9), %r10
+	cmpq	%rsi, %r10
+	jae	.LbtBB1_15
+# %bb.13:                               #   in Loop: Header=BB1_7 Depth=2
+	cmpq	$-1, %rdx
+	sete	%r10b
+	cmpq	%r8, %r9
+	seta	%r11b
+	orb	%r10b, %r11b
+	je	.LbtBB1_15
+# %bb.14:                               #   in Loop: Header=BB1_7 Depth=2
+	leaq	32(%rax), %rdx
+	movq	%r9, %r8
+	jmp	.LbtBB1_15
+.LbtBB1_16:                               #   in Loop: Header=BB1_2 Depth=1
+	cmpq	$-1, %rdx
+	jne	.LbtBB1_17
+	.p2align	4
+.LbtBB1_18:                               #   in Loop: Header=BB1_2 Depth=1
+	movq	%r15, %rdi
+	callq	__lang_btimpl_print_raw
+.LbtBB1_19:                               #   in Loop: Header=BB1_2 Depth=1
+	testq	%r12, %r12
+	leaq	-8(%r13), %rcx
+	je	.LbtBB1_32
+# %bb.20:                               #   in Loop: Header=BB1_2 Depth=1
+	movl	%r12d, %eax
+	andl	$7, %eax
+	jne	.LbtBB1_32
+# %bb.21:                               #   in Loop: Header=BB1_2 Depth=1
+	cmpq	%r14, %r12
+	jb	.LbtBB1_32
+# %bb.22:                               #   in Loop: Header=BB1_2 Depth=1
+	cmpq	%r13, %r12
+	jae	.LbtBB1_32
+# %bb.23:                               #   in Loop: Header=BB1_2 Depth=1
+	cmpq	%rcx, %r12
+	ja	.LbtBB1_32
+# %bb.24:                               #   in Loop: Header=BB1_2 Depth=1
+	leaq	8(%r12), %rax
+	cmpq	%r14, %rax
+	jb	.LbtBB1_32
+# %bb.25:                               #   in Loop: Header=BB1_2 Depth=1
+	cmpq	%r13, %rax
+	jae	.LbtBB1_32
+# %bb.26:                               #   in Loop: Header=BB1_2 Depth=1
+	cmpq	%rcx, %rax
+	ja	.LbtBB1_32
+# %bb.27:                               #   in Loop: Header=BB1_2 Depth=1
+	movq	(%rax), %rsi
+	testq	%rsi, %rsi
+	je	.LbtBB1_32
+# %bb.28:                               #   in Loop: Header=BB1_2 Depth=1
+	movq	(%r12), %rax
+	testq	%rax, %rax
+	je	.LbtBB1_31
+# %bb.29:                               #   in Loop: Header=BB1_2 Depth=1
+	movq	%rax, %rcx
+	subq	%r12, %rcx
+	jbe	.LbtBB1_32
+# %bb.30:                               #   in Loop: Header=BB1_2 Depth=1
+	cmpq	$1048576, %rcx                  # imm = 0x100000
+	jbe	.LbtBB1_31
+	jmp	.LbtBB1_32
+.LbtBB1_11:                               #   in Loop: Header=BB1_2 Depth=1
+	addq	$32, %rax
+	movq	%rax, %rdx
+.LbtBB1_17:                               #   in Loop: Header=BB1_2 Depth=1
+	movq	%r15, %rdi
+	movq	%rbx, %rsi
+	callq	bt_print_entry
+	jmp	.LbtBB1_19
+.LbtBB1_32:
+	addq	$8, %rsp
+	popq	%rbx
+	popq	%r12
+	popq	%r13
+	popq	%r14
+	popq	%r15
+	popq	%rbp
+	retq
+.Lfunc_end1:
+	.size	__lang_btimpl_fp_walk, .Lfunc_end1-__lang_btimpl_fp_walk
+                                        # -- End function
+	.type	__lang_btimpl_print_raw,@function
+__lang_btimpl_print_raw:                           # @__lang_btimpl_print_raw
+# %bb.0:
+	movq	%rsi, %r8
+	leaq	.L.str.6(%rip), %rsi
+	movl	$7, %edx
+	movl	$1, %eax
+	#APP
+	syscall
+	#NO_APP
+	movl	%r8d, %ecx
+	andl	$15, %ecx
+	leaq	__lang_btimpl_hex64.hex(%rip), %rax
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -9(%rsp)
+	movl	%r8d, %ecx
+	shrl	$4, %ecx
+	andl	$15, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -10(%rsp)
+	movl	%r8d, %ecx
+	shrl	$8, %ecx
+	andl	$15, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -11(%rsp)
+	movl	%r8d, %ecx
+	shrl	$12, %ecx
+	andl	$15, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -12(%rsp)
+	movl	%r8d, %ecx
+	shrl	$16, %ecx
+	andl	$15, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -13(%rsp)
+	movl	%r8d, %ecx
+	shrl	$20, %ecx
+	andl	$15, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -14(%rsp)
+	movl	%r8d, %ecx
+	shrl	$24, %ecx
+	andl	$15, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -15(%rsp)
+	movl	%r8d, %ecx
+	shrl	$28, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -16(%rsp)
+	movq	%r8, %rcx
+	shrq	$32, %rcx
+	andl	$15, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -17(%rsp)
+	movq	%r8, %rcx
+	shrq	$36, %rcx
+	andl	$15, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -18(%rsp)
+	movq	%r8, %rcx
+	shrq	$40, %rcx
+	andl	$15, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -19(%rsp)
+	movq	%r8, %rcx
+	shrq	$44, %rcx
+	andl	$15, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -20(%rsp)
+	movq	%r8, %rcx
+	shrq	$48, %rcx
+	andl	$15, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -21(%rsp)
+	movq	%r8, %rcx
+	shrq	$52, %rcx
+	andl	$15, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -22(%rsp)
+	movq	%r8, %rcx
+	shrq	$56, %rcx
+	andl	$15, %ecx
+	movzbl	(%rcx,%rax), %ecx
+	movb	%cl, -23(%rsp)
+	shrq	$60, %r8
+	movzbl	(%r8,%rax), %eax
+	movb	%al, -24(%rsp)
+	leaq	-24(%rsp), %rsi
+	movl	$16, %edx
+	movl	$1, %eax
+	#APP
+	syscall
+	#NO_APP
+	leaq	.L.str.7(%rip), %rsi
+	movl	$1, %edx
+	movl	$1, %eax
+	#APP
+	syscall
+	#NO_APP
+	retq
+.Lfunc_end2:
+	.size	__lang_btimpl_print_raw, .Lfunc_end2-__lang_btimpl_print_raw
+                                        # -- End function
+	.type	bt_print_entry,@function
+bt_print_entry:                         # @bt_print_entry
+# %bb.0:
+	pushq	%r15
+	pushq	%r14
+	pushq	%r12
+	pushq	%rbx
+	movq	%rcx, %rbx
+	movq	%rsi, %r9
+	movl	16(%rsi,%rdx), %eax
+	movl	20(%rsi,%rdx), %r12d
+	movl	24(%rsi,%rdx), %r15d
+	movl	28(%rsi,%rdx), %r14d
+	leaq	(%rsi,%rax), %r10
+	cmpq	%rax, %rcx
+	leaq	.L.str(%rip), %r8
+	cmovbeq	%r8, %r10
+	leaq	.L.str.1(%rip), %rsi
+	movl	$5, %edx
+	movl	$1, %eax
+	#APP
+	syscall
+	#NO_APP
+	cmpb	$0, (%r10)
+	cmoveq	%r8, %r10
+	movq	$-1, %rdx
+	.p2align	4
+.LbtBB3_1:                                # =>This Inner Loop Header: Depth=1
+	cmpb	$0, 1(%r10,%rdx)
+	leaq	1(%rdx), %rdx
+	jne	.LbtBB3_1
+# %bb.2:
+	addq	%r12, %r9
+	cmpq	%r12, %rbx
+	cmovbeq	%r8, %r9
+	testq	%rdx, %rdx
+	je	.LbtBB3_4
+# %bb.3:
+	movl	$1, %eax
+	movq	%r10, %rsi
+	#APP
+	syscall
+	#NO_APP
+.LbtBB3_4:
+	leaq	.L.str.2(%rip), %rsi
+	movl	$2, %edx
+	movl	$1, %eax
+	#APP
+	syscall
+	#NO_APP
+	cmpb	$0, (%r9)
+	cmovneq	%r9, %r8
+	movq	$-1, %rdx
+	.p2align	4
+.LbtBB3_5:                                # =>This Inner Loop Header: Depth=1
+	cmpb	$0, 1(%r8,%rdx)
+	leaq	1(%rdx), %rdx
+	jne	.LbtBB3_5
+# %bb.6:
+	testq	%rdx, %rdx
+	je	.LbtBB3_8
+# %bb.7:
+	movl	$1, %eax
+	movq	%r8, %rsi
+	#APP
+	syscall
+	#NO_APP
+.LbtBB3_8:
+	leaq	.L.str.3(%rip), %rsi
+	movl	$1, %r8d
+	movl	$1, %edx
+	movl	$1, %eax
+	#APP
+	syscall
+	#NO_APP
+	testl	%r15d, %r15d
+	je	.LbtBB3_23
+# %bb.9:
+	xorl	%eax, %eax
+	cmpl	$10, %r15d
+	jb	.LbtBB3_13
+# %bb.10:
+	movl	$3435973837, %ecx               # imm = 0xCCCCCCCD
+	.p2align	4
+.LbtBB3_11:                               # =>This Inner Loop Header: Depth=1
+	leal	-10(%r15), %edx
+	movq	%rdx, %rsi
+	imulq	%rcx, %rsi
+	shrq	$35, %rsi
+	imull	$246, %esi, %r8d
+	addl	%r15d, %r8d
+	addl	$-10, %r8d
+	movl	%esi, %r15d
+	incl	%r15d
+	orb	$48, %r8b
+	movb	%r8b, -10(%rsp,%rax)
+	incq	%rax
+	cmpl	$89, %edx
+	ja	.LbtBB3_11
+# %bb.12:
+	leaq	1(%rax), %r8
+.LbtBB3_13:
+	orb	$48, %r15b
+	movb	%r15b, -10(%rsp,%rax)
+	leal	1(%r8), %r9d
+	leaq	-10(%rsp), %rax
+	leaq	(%r8,%rax), %rsi
+	decq	%rsi
+	movl	$1, %edx
+	.p2align	4
+.LbtBB3_14:                               # =>This Inner Loop Header: Depth=1
+	movl	$1, %eax
+	#APP
+	syscall
+	#NO_APP
+	decl	%r9d
+	decq	%rsi
+	cmpl	$1, %r9d
+	jg	.LbtBB3_14
+	jmp	.LbtBB3_15
+.LbtBB3_23:
+	leaq	.L.str.5(%rip), %rsi
+	movl	$1, %eax
+	#APP
+	syscall
+	#NO_APP
+.LbtBB3_15:
+	leaq	.L.str.3(%rip), %rsi
+	movl	$1, %r8d
+	movl	$1, %edx
+	movl	$1, %eax
+	#APP
+	syscall
+	#NO_APP
+	testl	%r14d, %r14d
+	je	.LbtBB3_24
+# %bb.16:
+	xorl	%eax, %eax
+	cmpl	$10, %r14d
+	jb	.LbtBB3_20
+# %bb.17:
+	movl	$3435973837, %ecx               # imm = 0xCCCCCCCD
+	.p2align	4
+.LbtBB3_18:                               # =>This Inner Loop Header: Depth=1
+	leal	-10(%r14), %edx
+	movq	%rdx, %rsi
+	imulq	%rcx, %rsi
+	shrq	$35, %rsi
+	imull	$246, %esi, %r8d
+	addl	%r14d, %r8d
+	addl	$-10, %r8d
+	movl	%esi, %r14d
+	incl	%r14d
+	orb	$48, %r8b
+	movb	%r8b, -10(%rsp,%rax)
+	incq	%rax
+	cmpl	$89, %edx
+	ja	.LbtBB3_18
+# %bb.19:
+	leaq	1(%rax), %r8
+.LbtBB3_20:
+	orb	$48, %r14b
+	movb	%r14b, -10(%rsp,%rax)
+	leal	1(%r8), %r9d
+	leaq	-10(%rsp), %rax
+	leaq	(%r8,%rax), %rsi
+	decq	%rsi
+	movl	$1, %edx
+	.p2align	4
+.LbtBB3_21:                               # =>This Inner Loop Header: Depth=1
+	movl	$1, %eax
+	#APP
+	syscall
+	#NO_APP
+	decl	%r9d
+	decq	%rsi
+	cmpl	$1, %r9d
+	jg	.LbtBB3_21
+	jmp	.LbtBB3_22
+.LbtBB3_24:
+	leaq	.L.str.5(%rip), %rsi
+	movl	$1, %eax
+	#APP
+	syscall
+	#NO_APP
+.LbtBB3_22:
+	leaq	.L.str.4(%rip), %rsi
+	movl	$2, %edx
+	movl	$1, %eax
+	#APP
+	syscall
+	#NO_APP
+	popq	%rbx
+	popq	%r12
+	popq	%r14
+	popq	%r15
+	retq
+.Lfunc_end3:
+	.size	bt_print_entry, .Lfunc_end3-bt_print_entry
+                                        # -- End function
+	.type	__lang_btimpl_cfi_run,@function
+__lang_btimpl_cfi_run:                             # @__lang_btimpl_cfi_run
+# %bb.0:
+	testq	%rdx, %rdx
+	je	.LbtBB4_171
+# %bb.1:
+	pushq	%rbp
+	pushq	%r15
+	pushq	%r14
+	pushq	%r13
+	pushq	%r12
+	pushq	%rbx
+	subq	$488, %rsp                      # imm = 0x1E8
+	movq	%rcx, %rbp
+	addq	%rsi, %rdx
+                                        # implicit-def: $rax
+                                        # kill: killed $rax
+	xorl	%r11d, %r11d
+	xorl	%r14d, %r14d
+                                        # implicit-def: $eax
+                                        # kill: killed $eax
+	jmp	.LbtBB4_4
+	.p2align	4
+.LbtBB4_2:                                #   in Loop: Header=BB4_4 Depth=1
+	andl	$63, %r12d
+	movb	$0, 16(%rdi,%r12)
+	movl	%r12d, %eax
+	movq	$0, 80(%rdi,%rax,8)
+.LbtBB4_3:                                #   in Loop: Header=BB4_4 Depth=1
+	movq	%r15, %rsi
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_172
+.LbtBB4_4:                                # =>This Loop Header: Depth=1
+                                        #     Child Loop BB4_15 Depth 2
+                                        #     Child Loop BB4_41 Depth 2
+                                        #     Child Loop BB4_107 Depth 2
+                                        #     Child Loop BB4_148 Depth 2
+                                        #     Child Loop BB4_97 Depth 2
+                                        #     Child Loop BB4_136 Depth 2
+                                        #     Child Loop BB4_64 Depth 2
+                                        #     Child Loop BB4_115 Depth 2
+                                        #     Child Loop BB4_155 Depth 2
+                                        #     Child Loop BB4_102 Depth 2
+                                        #     Child Loop BB4_92 Depth 2
+                                        #     Child Loop BB4_57 Depth 2
+                                        #     Child Loop BB4_141 Depth 2
+                                        #     Child Loop BB4_112 Depth 2
+                                        #     Child Loop BB4_52 Depth 2
+                                        #     Child Loop BB4_122 Depth 2
+                                        #     Child Loop BB4_32 Depth 2
+                                        #     Child Loop BB4_71 Depth 2
+                                        #     Child Loop BB4_87 Depth 2
+                                        #     Child Loop BB4_160 Depth 2
+                                        #     Child Loop BB4_129 Depth 2
+                                        #     Child Loop BB4_75 Depth 2
+                                        #     Child Loop BB4_78 Depth 2
+	leaq	1(%rsi), %r15
+	movzbl	(%rsi), %r12d
+	movl	%r12d, %eax
+	shrl	$6, %eax
+	cmpl	$1, %eax
+	jg	.LbtBB4_12
+# %bb.5:                                #   in Loop: Header=BB4_4 Depth=1
+	testl	%eax, %eax
+	jne	.LbtBB4_18
+# %bb.6:                                #   in Loop: Header=BB4_4 Depth=1
+	xorl	%eax, %eax
+	cmpl	$10, %r12d
+	jg	.LbtBB4_24
+# %bb.7:                                #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$5, %r12d
+	jg	.LbtBB4_29
+# %bb.8:                                #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$2, %r12d
+	jg	.LbtBB4_44
+# %bb.9:                                #   in Loop: Header=BB4_4 Depth=1
+	testl	%r12d, %r12d
+	je	.LbtBB4_3
+# %bb.10:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$1, %r12d
+	je	.LbtBB4_118
+# %bb.11:                               #   in Loop: Header=BB4_4 Depth=1
+	movl	$1, %ebx
+	cmpl	$2, %r12d
+	je	.LbtBB4_46
+	jmp	.LbtBB4_173
+	.p2align	4
+.LbtBB4_12:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$2, %eax
+	jne	.LbtBB4_2
+# %bb.13:                               #   in Loop: Header=BB4_4 Depth=1
+	xorl	%eax, %eax
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.14:                               #   in Loop: Header=BB4_4 Depth=1
+	addq	$2, %rsi
+	movq	%rsi, %r15
+	xorl	%ecx, %ecx
+	xorl	%esi, %esi
+	.p2align	4
+.LbtBB4_15:                               #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rsi, %rbx
+	movzbl	-1(%r15), %esi
+	movl	%esi, %r13d
+	andl	$127, %esi
+	shlq	%cl, %rsi
+	orq	%rbx, %rsi
+	testb	%r13b, %r13b
+	jns	.LbtBB4_23
+# %bb.16:                               #   in Loop: Header=BB4_15 Depth=2
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.17:                               #   in Loop: Header=BB4_15 Depth=2
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_15
+	jmp	.LbtBB4_173
+	.p2align	4
+.LbtBB4_18:                               #   in Loop: Header=BB4_4 Depth=1
+	andl	$63, %r12d
+	testl	%r8d, %r8d
+	je	.LbtBB4_22
+# %bb.19:                               #   in Loop: Header=BB4_4 Depth=1
+	testl	%r12d, %r12d
+	je	.LbtBB4_22
+# %bb.20:                               #   in Loop: Header=BB4_4 Depth=1
+	movq	%rbp, %rax
+	subq	%r11, %rax
+	jb	.LbtBB4_172
+# %bb.21:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%r12, %rax
+	jb	.LbtBB4_172
+.LbtBB4_22:                               #   in Loop: Header=BB4_4 Depth=1
+	addq	%r12, %r11
+	jmp	.LbtBB4_3
+.LbtBB4_23:                               #   in Loop: Header=BB4_4 Depth=1
+	andl	$63, %r12d
+	movb	$1, 16(%rdi,%r12)
+	movl	%r12d, %eax
+	movq	%rsi, 80(%rdi,%rax,8)
+	jmp	.LbtBB4_3
+.LbtBB4_24:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$17, %r12d
+	jg	.LbtBB4_35
+# %bb.25:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$12, %r12d
+	jle	.LbtBB4_53
+# %bb.26:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$13, %r12d
+	je	.LbtBB4_90
+# %bb.27:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$14, %r12d
+	je	.LbtBB4_100
+# %bb.28:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$17, %r12d
+	je	.LbtBB4_85
+	jmp	.LbtBB4_173
+.LbtBB4_29:                               #   in Loop: Header=BB4_4 Depth=1
+	leal	-7(%r12), %ecx
+	cmpl	$3, %ecx
+	jae	.LbtBB4_49
+# %bb.30:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.31:                               #   in Loop: Header=BB4_4 Depth=1
+	leaq	2(%rsi), %r15
+	addq	$3, %rsi
+	xorl	%ecx, %ecx
+	xorl	%ebx, %ebx
+	.p2align	4
+.LbtBB4_32:                               #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rbx, %r9
+	movzbl	-1(%r15), %ebx
+	movl	%ebx, %r10d
+	andl	$127, %ebx
+	shlq	%cl, %rbx
+	orq	%r9, %rbx
+	testb	%r10b, %r10b
+	jns	.LbtBB4_67
+# %bb.33:                               #   in Loop: Header=BB4_32 Depth=2
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.34:                               #   in Loop: Header=BB4_32 Depth=2
+	incq	%r15
+	incq	%rsi
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_32
+	jmp	.LbtBB4_173
+.LbtBB4_35:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$19, %r12d
+	jle	.LbtBB4_60
+# %bb.36:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$20, %r12d
+	je	.LbtBB4_95
+# %bb.37:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$21, %r12d
+	je	.LbtBB4_105
+# %bb.38:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$46, %r12d
+	jne	.LbtBB4_173
+# %bb.39:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.40:                               #   in Loop: Header=BB4_4 Depth=1
+	addq	$2, %rsi
+	movq	%rsi, %r15
+	xorl	%ecx, %ecx
+	.p2align	4
+.LbtBB4_41:                               #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	cmpb	$0, -1(%r15)
+	jns	.LbtBB4_3
+# %bb.42:                               #   in Loop: Header=BB4_41 Depth=2
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.43:                               #   in Loop: Header=BB4_41 Depth=2
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_41
+	jmp	.LbtBB4_173
+.LbtBB4_44:                               #   in Loop: Header=BB4_4 Depth=1
+	leal	-3(%r12), %ecx
+	cmpl	$2, %ecx
+	jae	.LbtBB4_84
+# %bb.45:                               #   in Loop: Header=BB4_4 Depth=1
+	xorl	%ecx, %ecx
+	cmpl	$3, %r12d
+	setne	%cl
+	leaq	2(,%rcx,2), %rbx
+.LbtBB4_46:                               #   in Loop: Header=BB4_4 Depth=1
+	movq	%rdx, %rcx
+	subq	%r15, %rcx
+	cmpq	%rbx, %rcx
+	jb	.LbtBB4_173
+# %bb.47:                               #   in Loop: Header=BB4_4 Depth=1
+	movl	%ebx, %r13d
+	andl	$3, %r13d
+	cmpq	$4, %rbx
+	jae	.LbtBB4_74
+# %bb.48:                               #   in Loop: Header=BB4_4 Depth=1
+	xorl	%eax, %eax
+	xorl	%r12d, %r12d
+	jmp	.LbtBB4_77
+.LbtBB4_49:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$6, %r12d
+	je	.LbtBB4_120
+# %bb.50:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$10, %r12d
+	jne	.LbtBB4_173
+# %bb.51:                               #   in Loop: Header=BB4_4 Depth=1
+	movl	(%rdi), %eax
+	movl	%eax, -124(%rsp)                # 4-byte Spill
+	movl	%eax, -104(%rsp)
+	movq	8(%rdi), %rax
+	movq	%rax, -120(%rsp)                # 8-byte Spill
+	movq	%rax, -96(%rsp)
+	movl	$22, %eax
+	.p2align	4
+.LbtBB4_52:                               #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movl	-6(%rdi,%rax), %ecx
+	movl	%ecx, -110(%rsp,%rax)
+	movups	-96(%rdi,%rax,8), %xmm0
+	movups	-80(%rdi,%rax,8), %xmm1
+	movups	%xmm0, -200(%rsp,%rax,8)
+	movups	%xmm1, -184(%rsp,%rax,8)
+	movl	-2(%rdi,%rax), %ecx
+	movl	%ecx, -106(%rsp,%rax)
+	movups	-64(%rdi,%rax,8), %xmm0
+	movups	-48(%rdi,%rax,8), %xmm1
+	movups	%xmm0, -168(%rsp,%rax,8)
+	movups	%xmm1, -152(%rsp,%rax,8)
+	addq	$8, %rax
+	movl	$1, %r14d
+	cmpq	$86, %rax
+	jne	.LbtBB4_52
+	jmp	.LbtBB4_3
+.LbtBB4_53:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$11, %r12d
+	je	.LbtBB4_110
+# %bb.54:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$12, %r12d
+	jne	.LbtBB4_173
+# %bb.55:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.56:                               #   in Loop: Header=BB4_4 Depth=1
+	leaq	2(%rsi), %rbx
+	addq	$3, %rsi
+	movq	%rsi, %r15
+	xorl	%ecx, %ecx
+	xorl	%esi, %esi
+	.p2align	4
+.LbtBB4_57:                               #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rsi, %r9
+	movzbl	-1(%rbx), %esi
+	movl	%esi, %r10d
+	andl	$127, %esi
+	shlq	%cl, %rsi
+	orq	%r9, %rsi
+	testb	%r10b, %r10b
+	jns	.LbtBB4_139
+# %bb.58:                               #   in Loop: Header=BB4_57 Depth=2
+	cmpq	%rdx, %rbx
+	jae	.LbtBB4_173
+# %bb.59:                               #   in Loop: Header=BB4_57 Depth=2
+	incq	%rbx
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_57
+	jmp	.LbtBB4_173
+.LbtBB4_60:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$18, %r12d
+	je	.LbtBB4_113
+# %bb.61:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$19, %r12d
+	jne	.LbtBB4_173
+# %bb.62:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.63:                               #   in Loop: Header=BB4_4 Depth=1
+	addq	$2, %rsi
+	movq	%rsi, %r15
+	xorl	%esi, %esi
+	xorl	%ecx, %ecx
+	.p2align	4
+.LbtBB4_64:                               #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rsi, %r9
+	movzbl	-1(%r15), %esi
+	movl	%esi, %ebx
+	andl	$127, %esi
+	shlq	%cl, %rsi
+	orq	%r9, %rsi
+	testb	%bl, %bl
+	jns	.LbtBB4_144
+# %bb.65:                               #   in Loop: Header=BB4_64 Depth=2
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.66:                               #   in Loop: Header=BB4_64 Depth=2
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_64
+	jmp	.LbtBB4_173
+.LbtBB4_67:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpq	$63, %rbx
+	ja	.LbtBB4_173
+# %bb.68:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$9, %r12d
+	jne	.LbtBB4_164
+# %bb.69:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.70:                               #   in Loop: Header=BB4_4 Depth=1
+	xorl	%ecx, %ecx
+	.p2align	4
+.LbtBB4_71:                               #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	cmpb	$0, -1(%rsi)
+	jns	.LbtBB4_163
+# %bb.72:                               #   in Loop: Header=BB4_71 Depth=2
+	cmpq	%rdx, %rsi
+	jae	.LbtBB4_173
+# %bb.73:                               #   in Loop: Header=BB4_71 Depth=2
+	incq	%rsi
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_71
+	jmp	.LbtBB4_173
+.LbtBB4_74:                               #   in Loop: Header=BB4_4 Depth=1
+	movq	%rbp, -112(%rsp)                # 8-byte Spill
+	andl	$-4, %ebx
+	movl	$24, %esi
+	xorl	%eax, %eax
+	xorl	%r12d, %r12d
+	.p2align	4
+.LbtBB4_75:                               #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movzbl	(%r15,%rax), %ebp
+	leal	-24(%rsi), %ecx
+                                        # kill: def $cl killed $cl killed $ecx
+	shlq	%cl, %rbp
+	movzbl	1(%r15,%rax), %r10d
+	leal	-16(%rsi), %ecx
+                                        # kill: def $cl killed $cl killed $ecx
+	shlq	%cl, %r10
+	movzbl	2(%r15,%rax), %r9d
+	leal	-8(%rsi), %ecx
+                                        # kill: def $cl killed $cl killed $ecx
+	shlq	%cl, %r9
+	orq	%rbp, %r12
+	orq	%r10, %r9
+	orq	%r12, %r9
+	movzbl	3(%r15,%rax), %r12d
+	movl	%esi, %ecx
+	shlq	%cl, %r12
+	orq	%r9, %r12
+	addq	$4, %rax
+	addq	$32, %rsi
+	cmpq	%rax, %rbx
+	jne	.LbtBB4_75
+# %bb.76:                               #   in Loop: Header=BB4_4 Depth=1
+	addq	%rax, %r15
+	testq	%r13, %r13
+	movq	-112(%rsp), %rbp                # 8-byte Reload
+	je	.LbtBB4_79
+.LbtBB4_77:                               #   in Loop: Header=BB4_4 Depth=1
+	shlq	$3, %rax
+	.p2align	4
+.LbtBB4_78:                               #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movzbl	(%r15), %esi
+	movl	%eax, %ecx
+	shlq	%cl, %rsi
+	incq	%r15
+	orq	%rsi, %r12
+	addq	$8, %rax
+	decq	%r13
+	jne	.LbtBB4_78
+.LbtBB4_79:                               #   in Loop: Header=BB4_4 Depth=1
+	testl	%r8d, %r8d
+	je	.LbtBB4_22
+# %bb.80:                               #   in Loop: Header=BB4_4 Depth=1
+	testq	%r12, %r12
+	je	.LbtBB4_22
+# %bb.81:                               #   in Loop: Header=BB4_4 Depth=1
+	movq	%rbp, %rax
+	subq	%r11, %rax
+	jb	.LbtBB4_172
+# %bb.82:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rax, %r12
+	jbe	.LbtBB4_22
+	jmp	.LbtBB4_172
+.LbtBB4_84:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$5, %r12d
+	jne	.LbtBB4_173
+.LbtBB4_85:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.86:                               #   in Loop: Header=BB4_4 Depth=1
+	leaq	2(%rsi), %rbx
+	addq	$3, %rsi
+	movq	%rsi, %r15
+	xorl	%ecx, %ecx
+	xorl	%esi, %esi
+	.p2align	4
+.LbtBB4_87:                               #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rsi, %r9
+	movzbl	-1(%rbx), %esi
+	movl	%esi, %r10d
+	andl	$127, %esi
+	shlq	%cl, %rsi
+	orq	%r9, %rsi
+	testb	%r10b, %r10b
+	jns	.LbtBB4_125
+# %bb.88:                               #   in Loop: Header=BB4_87 Depth=2
+	cmpq	%rdx, %rbx
+	jae	.LbtBB4_173
+# %bb.89:                               #   in Loop: Header=BB4_87 Depth=2
+	incq	%rbx
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_87
+	jmp	.LbtBB4_173
+.LbtBB4_90:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.91:                               #   in Loop: Header=BB4_4 Depth=1
+	addq	$2, %rsi
+	movq	%rsi, %r15
+	xorl	%ecx, %ecx
+	xorl	%esi, %esi
+	.p2align	4
+.LbtBB4_92:                               #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rsi, %r9
+	movzbl	-1(%r15), %esi
+	movl	%esi, %r10d
+	andl	$127, %esi
+	shlq	%cl, %rsi
+	orq	%r9, %rsi
+	testb	%r10b, %r10b
+	jns	.LbtBB4_132
+# %bb.93:                               #   in Loop: Header=BB4_92 Depth=2
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.94:                               #   in Loop: Header=BB4_92 Depth=2
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_92
+	jmp	.LbtBB4_173
+.LbtBB4_95:                               #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.96:                               #   in Loop: Header=BB4_4 Depth=1
+	leaq	2(%rsi), %rbx
+	addq	$3, %rsi
+	movq	%rsi, %r15
+	xorl	%ecx, %ecx
+	xorl	%esi, %esi
+	.p2align	4
+.LbtBB4_97:                               #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rsi, %r9
+	movzbl	-1(%rbx), %esi
+	movl	%esi, %r10d
+	andl	$127, %esi
+	shlq	%cl, %rsi
+	orq	%r9, %rsi
+	testb	%r10b, %r10b
+	jns	.LbtBB4_134
+# %bb.98:                               #   in Loop: Header=BB4_97 Depth=2
+	cmpq	%rdx, %rbx
+	jae	.LbtBB4_173
+# %bb.99:                               #   in Loop: Header=BB4_97 Depth=2
+	incq	%rbx
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_97
+	jmp	.LbtBB4_173
+.LbtBB4_100:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.101:                              #   in Loop: Header=BB4_4 Depth=1
+	addq	$2, %rsi
+	movq	%rsi, %r15
+	xorl	%ecx, %ecx
+	xorl	%esi, %esi
+	.p2align	4
+.LbtBB4_102:                              #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rsi, %r9
+	movzbl	-1(%r15), %esi
+	movl	%esi, %r10d
+	andl	$127, %esi
+	shlq	%cl, %rsi
+	orq	%r9, %rsi
+	testb	%r10b, %r10b
+	jns	.LbtBB4_145
+# %bb.103:                              #   in Loop: Header=BB4_102 Depth=2
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.104:                              #   in Loop: Header=BB4_102 Depth=2
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_102
+	jmp	.LbtBB4_173
+.LbtBB4_105:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.106:                              #   in Loop: Header=BB4_4 Depth=1
+	leaq	2(%rsi), %rbx
+	addq	$3, %rsi
+	movq	%rsi, %r15
+	xorl	%ecx, %ecx
+	xorl	%esi, %esi
+	.p2align	4
+.LbtBB4_107:                              #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rsi, %r9
+	movzbl	-1(%rbx), %esi
+	movl	%esi, %r10d
+	andl	$127, %esi
+	shlq	%cl, %rsi
+	orq	%r9, %rsi
+	testb	%r10b, %r10b
+	jns	.LbtBB4_146
+# %bb.108:                              #   in Loop: Header=BB4_107 Depth=2
+	cmpq	%rdx, %rbx
+	jae	.LbtBB4_173
+# %bb.109:                              #   in Loop: Header=BB4_107 Depth=2
+	incq	%rbx
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_107
+	jmp	.LbtBB4_173
+.LbtBB4_110:                              #   in Loop: Header=BB4_4 Depth=1
+	testl	%r14d, %r14d
+	je	.LbtBB4_173
+# %bb.111:                              #   in Loop: Header=BB4_4 Depth=1
+	movl	-124(%rsp), %eax                # 4-byte Reload
+	movl	%eax, (%rdi)
+	movq	-120(%rsp), %rax                # 8-byte Reload
+	movq	%rax, 8(%rdi)
+	movl	$22, %eax
+	.p2align	4
+.LbtBB4_112:                              #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movl	-110(%rsp,%rax), %ecx
+	movl	%ecx, -6(%rdi,%rax)
+	movups	-200(%rsp,%rax,8), %xmm0
+	movups	-184(%rsp,%rax,8), %xmm1
+	movups	%xmm0, -96(%rdi,%rax,8)
+	movups	%xmm1, -80(%rdi,%rax,8)
+	movl	-106(%rsp,%rax), %ecx
+	movl	%ecx, -2(%rdi,%rax)
+	movups	-168(%rsp,%rax,8), %xmm0
+	movups	-152(%rsp,%rax,8), %xmm1
+	movups	%xmm0, -64(%rdi,%rax,8)
+	movups	%xmm1, -48(%rdi,%rax,8)
+	addq	$8, %rax
+	movl	$1, %r14d
+	cmpq	$86, %rax
+	jne	.LbtBB4_112
+	jmp	.LbtBB4_3
+.LbtBB4_113:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.114:                              #   in Loop: Header=BB4_4 Depth=1
+	leaq	2(%rsi), %rbx
+	addq	$3, %rsi
+	movq	%rsi, %r15
+	xorl	%ecx, %ecx
+	xorl	%esi, %esi
+	.p2align	4
+.LbtBB4_115:                              #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rsi, %r9
+	movzbl	-1(%rbx), %esi
+	movl	%esi, %r10d
+	andl	$127, %esi
+	shlq	%cl, %rsi
+	orq	%r9, %rsi
+	testb	%r10b, %r10b
+	jns	.LbtBB4_153
+# %bb.116:                              #   in Loop: Header=BB4_115 Depth=2
+	cmpq	%rdx, %rbx
+	jae	.LbtBB4_173
+# %bb.117:                              #   in Loop: Header=BB4_115 Depth=2
+	incq	%rbx
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_115
+	jmp	.LbtBB4_173
+.LbtBB4_118:                              #   in Loop: Header=BB4_4 Depth=1
+	movq	%rdx, %rcx
+	subq	%r15, %rcx
+	cmpq	$8, %rcx
+	jb	.LbtBB4_173
+# %bb.119:                              #   in Loop: Header=BB4_4 Depth=1
+	addq	$9, %rsi
+	movq	%rsi, %r15
+	jmp	.LbtBB4_3
+.LbtBB4_120:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.121:                              #   in Loop: Header=BB4_4 Depth=1
+	addq	$2, %rsi
+	movq	%rsi, %r15
+	xorl	%ecx, %ecx
+	xorl	%esi, %esi
+	.p2align	4
+.LbtBB4_122:                              #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rsi, %r9
+	movzbl	-1(%r15), %esi
+	movl	%esi, %r10d
+	andl	$127, %esi
+	shlq	%cl, %rsi
+	orq	%r9, %rsi
+	testb	%r10b, %r10b
+	jns	.LbtBB4_151
+# %bb.123:                              #   in Loop: Header=BB4_122 Depth=2
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.124:                              #   in Loop: Header=BB4_122 Depth=2
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_122
+	jmp	.LbtBB4_173
+.LbtBB4_125:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	$63, %rsi
+	ja	.LbtBB4_173
+# %bb.126:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpl	$5, %r12d
+	jne	.LbtBB4_158
+# %bb.127:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %rbx
+	jae	.LbtBB4_173
+# %bb.128:                              #   in Loop: Header=BB4_4 Depth=1
+	xorl	%ecx, %ecx
+	xorl	%ebx, %ebx
+	.p2align	4
+.LbtBB4_129:                              #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rbx, %r9
+	movzbl	-1(%r15), %ebx
+	movl	%ebx, %r10d
+	andl	$127, %ebx
+	shlq	%cl, %rbx
+	orq	%r9, %rbx
+	testb	%r10b, %r10b
+	jns	.LbtBB4_170
+# %bb.130:                              #   in Loop: Header=BB4_129 Depth=2
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.131:                              #   in Loop: Header=BB4_129 Depth=2
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_129
+	jmp	.LbtBB4_173
+.LbtBB4_132:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	$63, %rsi
+	ja	.LbtBB4_173
+# %bb.133:                              #   in Loop: Header=BB4_4 Depth=1
+	movl	%esi, (%rdi)
+	jmp	.LbtBB4_3
+.LbtBB4_134:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %rbx
+	jae	.LbtBB4_173
+# %bb.135:                              #   in Loop: Header=BB4_4 Depth=1
+	xorl	%ecx, %ecx
+	.p2align	4
+.LbtBB4_136:                              #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	cmpb	$0, -1(%r15)
+	jns	.LbtBB4_151
+# %bb.137:                              #   in Loop: Header=BB4_136 Depth=2
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.138:                              #   in Loop: Header=BB4_136 Depth=2
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_136
+	jmp	.LbtBB4_173
+.LbtBB4_139:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %rbx
+	jae	.LbtBB4_173
+# %bb.140:                              #   in Loop: Header=BB4_4 Depth=1
+	xorl	%ecx, %ecx
+	xorl	%ebx, %ebx
+	.p2align	4
+.LbtBB4_141:                              #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rbx, %r9
+	movzbl	-1(%r15), %ebx
+	movl	%ebx, %r10d
+	andl	$127, %ebx
+	shlq	%cl, %rbx
+	orq	%r9, %rbx
+	testb	%r10b, %r10b
+	jns	.LbtBB4_165
+# %bb.142:                              #   in Loop: Header=BB4_141 Depth=2
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.143:                              #   in Loop: Header=BB4_141 Depth=2
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_141
+	jmp	.LbtBB4_173
+.LbtBB4_144:                              #   in Loop: Header=BB4_4 Depth=1
+	movq	$-128, %rax
+	shlq	%cl, %rax
+	cmpb	$64, %bl
+	movl	$0, %r9d
+	cmovbq	%r9, %rax
+	cmpq	$57, %rcx
+	cmovaeq	%r9, %rax
+	orq	%rax, %rsi
+	shlq	$3, %rsi
+	negq	%rsi
+.LbtBB4_145:                              #   in Loop: Header=BB4_4 Depth=1
+	movq	%rsi, 8(%rdi)
+	jmp	.LbtBB4_3
+.LbtBB4_146:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %rbx
+	jae	.LbtBB4_173
+# %bb.147:                              #   in Loop: Header=BB4_4 Depth=1
+	xorl	%ecx, %ecx
+	.p2align	4
+.LbtBB4_148:                              #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	cmpb	$0, -1(%r15)
+	jns	.LbtBB4_151
+# %bb.149:                              #   in Loop: Header=BB4_148 Depth=2
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.150:                              #   in Loop: Header=BB4_148 Depth=2
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_148
+	jmp	.LbtBB4_173
+.LbtBB4_151:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	$63, %rsi
+	ja	.LbtBB4_173
+# %bb.152:                              #   in Loop: Header=BB4_4 Depth=1
+	movb	$0, 16(%rdi,%rsi)
+	movq	$0, 80(%rdi,%rsi,8)
+	jmp	.LbtBB4_3
+.LbtBB4_153:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %rbx
+	jae	.LbtBB4_173
+# %bb.154:                              #   in Loop: Header=BB4_4 Depth=1
+	xorl	%ebx, %ebx
+	xorl	%ecx, %ecx
+	.p2align	4
+.LbtBB4_155:                              #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rbx, %r9
+	movzbl	-1(%r15), %ebx
+	movl	%ebx, %r12d
+	andl	$127, %ebx
+	shlq	%cl, %rbx
+	orq	%r9, %rbx
+	testb	%r12b, %r12b
+	jns	.LbtBB4_167
+# %bb.156:                              #   in Loop: Header=BB4_155 Depth=2
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.157:                              #   in Loop: Header=BB4_155 Depth=2
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_155
+	jmp	.LbtBB4_173
+.LbtBB4_158:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	%rdx, %rbx
+	jae	.LbtBB4_173
+# %bb.159:                              #   in Loop: Header=BB4_4 Depth=1
+	xorl	%ebx, %ebx
+	xorl	%ecx, %ecx
+	.p2align	4
+.LbtBB4_160:                              #   Parent Loop BB4_4 Depth=1
+                                        # =>  This Inner Loop Header: Depth=2
+	movq	%rbx, %r9
+	movzbl	-1(%r15), %ebx
+	movl	%ebx, %r12d
+	andl	$127, %ebx
+	shlq	%cl, %rbx
+	orq	%r9, %rbx
+	testb	%r12b, %r12b
+	jns	.LbtBB4_169
+# %bb.161:                              #   in Loop: Header=BB4_160 Depth=2
+	cmpq	%rdx, %r15
+	jae	.LbtBB4_173
+# %bb.162:                              #   in Loop: Header=BB4_160 Depth=2
+	incq	%r15
+	cmpq	$56, %rcx
+	leaq	7(%rcx), %rcx
+	jbe	.LbtBB4_160
+	jmp	.LbtBB4_173
+.LbtBB4_163:                              #   in Loop: Header=BB4_4 Depth=1
+	movq	%rsi, %r15
+.LbtBB4_164:                              #   in Loop: Header=BB4_4 Depth=1
+	movb	$0, 16(%rdi,%rbx)
+	movq	$0, 80(%rdi,%rbx,8)
+	jmp	.LbtBB4_3
+.LbtBB4_165:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	$63, %rsi
+	ja	.LbtBB4_173
+# %bb.166:                              #   in Loop: Header=BB4_4 Depth=1
+	movl	%esi, (%rdi)
+	movq	%rbx, 8(%rdi)
+	jmp	.LbtBB4_3
+.LbtBB4_167:                              #   in Loop: Header=BB4_4 Depth=1
+	cmpq	$63, %rsi
+	ja	.LbtBB4_173
+# %bb.168:                              #   in Loop: Header=BB4_4 Depth=1
+	movq	$-128, %rax
+	shlq	%cl, %rax
+	cmpb	$64, %r12b
+	movl	$0, %r9d
+	cmovbq	%r9, %rax
+	cmpq	$57, %rcx
+	cmovaeq	%r9, %rax
+	orq	%rax, %rbx
+	movl	%esi, (%rdi)
+	shlq	$3, %rbx
+	negq	%rbx
+	movq	%rbx, 8(%rdi)
+	jmp	.LbtBB4_3
+.LbtBB4_169:                              #   in Loop: Header=BB4_4 Depth=1
+	movq	$-128, %rax
+	shlq	%cl, %rax
+	cmpb	$64, %r12b
+	movl	$0, %r9d
+	cmovbq	%r9, %rax
+	cmpq	$57, %rcx
+	cmovaeq	%r9, %rax
+	orq	%rax, %rbx
+.LbtBB4_170:                              #   in Loop: Header=BB4_4 Depth=1
+	movb	$1, 16(%rdi,%rsi)
+	movq	%rbx, 80(%rdi,%rsi,8)
+	jmp	.LbtBB4_3
+.LbtBB4_171:
+	movl	$1, %eax
+	retq
+.LbtBB4_172:
+	movl	$1, %eax
+.LbtBB4_173:
+	addq	$488, %rsp                      # imm = 0x1E8
+	popq	%rbx
+	popq	%r12
+	popq	%r13
+	popq	%r14
+	popq	%r15
+	popq	%rbp
+	retq
+.Lfunc_end4:
+	.size	__lang_btimpl_cfi_run, .Lfunc_end4-__lang_btimpl_cfi_run
+                                        # -- End function
+	.type	.L.str,@object                  # @.str
+	.section	.rodata.str1.1,"aMS",@progbits,1
+.L.str:
+	.asciz	"?"
+	.size	.L.str, 2
+
+	.type	.L.str.1,@object                # @.str.1
+.L.str.1:
+	.asciz	"  at "
+	.size	.L.str.1, 6
+
+	.type	.L.str.2,@object                # @.str.2
+.L.str.2:
+	.asciz	" ("
+	.size	.L.str.2, 3
+
+	.type	.L.str.3,@object                # @.str.3
+.L.str.3:
+	.asciz	":"
+	.size	.L.str.3, 2
+
+	.type	.L.str.4,@object                # @.str.4
+.L.str.4:
+	.asciz	")\n"
+	.size	.L.str.4, 3
+
+	.type	.L.str.5,@object                # @.str.5
+.L.str.5:
+	.asciz	"0"
+	.size	.L.str.5, 2
+
+	.type	.L.str.6,@object                # @.str.6
+.L.str.6:
+	.asciz	"  at 0x"
+	.size	.L.str.6, 8
+
+	.type	.L.str.7,@object                # @.str.7
+.L.str.7:
+	.asciz	"\n"
+	.size	.L.str.7, 2
+
+	.type	__lang_btimpl_hex64.hex,@object            # @__lang_btimpl_hex64.hex
+	.section	.rodata.str1.16,"aMS",@progbits,1
+	.p2align	4, 0x0
+__lang_btimpl_hex64.hex:
+	.asciz	"0123456789abcdef"
+	.size	__lang_btimpl_hex64.hex, 17
+

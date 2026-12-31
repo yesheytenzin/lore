@@ -207,9 +207,20 @@ def main():
         if extra:
             fail(f"asm exports symbols missing from librt.h: {sorted(extra)}")
         nm_undef = run_cmd([nm_bin, "-u", str(rt_obj)])
-        if nm_undef.stdout.strip():
+        # The raw-backtrace helper references the standard linker-provided
+        # GOT pseudo-symbol and optional weak `__lang_bt_meta` compiler
+        # metadata; everything else must be self-contained/freestanding.
+        bad_undef = []
+        for line in nm_undef.stdout.splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            if parts[-1] in ("_GLOBAL_OFFSET_TABLE_", "__lang_bt_meta"):
+                continue
+            bad_undef.append(line)
+        if bad_undef:
             fail(f"librt.o has undefined symbols (must be freestanding):\n"
-                 f"{nm_undef.stdout}")
+                 + "\n".join(bad_undef) + "\n")
 
         if LLVM_SRC.exists():
             llvm_text = LLVM_SRC.read_text()

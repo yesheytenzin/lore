@@ -1069,7 +1069,8 @@ typedef struct FdFixup {
 
 typedef struct FdDataReloc {
   size_t at;     /* offset of 8-byte field in data blob */
-  size_t target; /* data blob offset of target */
+  size_t target; /* data blob offset or code symbol id */
+  int target_code; /* 1 = target is an FdCodeSym id */
 } FdDataReloc;
 
 typedef struct FdCodeSym {
@@ -1084,6 +1085,7 @@ typedef struct FdDataSym {
   char *name;
   size_t off; /* offset in combined data buffer */
   size_t size;
+  int global;
 } FdDataSym;
 
 typedef struct FdFunc {
@@ -1153,6 +1155,8 @@ typedef struct Fd {
    * zero-initialised writable .bss (globals). */
   size_t rodata_len;
   size_t bss_start;
+  size_t bt_off; /* trailing metadata appended after .bss in data buffer */
+  size_t bt_len;
   size_t off_heap_cur;
   size_t off_heap_end;
   size_t off_nl;
@@ -1609,6 +1613,7 @@ static void fd_data_sym_add(Fd *fd, const char *name, size_t off,
   fd->dsyms[id].name = copy;
   fd->dsyms[id].off = off;
   fd->dsyms[id].size = size;
+  fd->dsyms[id].global = 0;
 }
 
 static size_t fd_data_literal(Fd *fd, const char *name, const void *bytes,
@@ -1647,7 +1652,18 @@ static void fd_add_dreloc(Fd *fd, size_t at, size_t target) {
   }
   fd->drelocs[fd->n_drelocs].at = at;
   fd->drelocs[fd->n_drelocs].target = target;
+  fd->drelocs[fd->n_drelocs].target_code = 0;
   fd->n_drelocs++;
+}
+
+static void fd_add_dreloc_code(Fd *fd, size_t at, size_t target) {
+  if (fd->failed) {
+    return;
+  }
+  fd_add_dreloc(fd, at, target);
+  if (!fd->failed && fd->n_drelocs > 0u) {
+    fd->drelocs[fd->n_drelocs - 1u].target_code = 1;
+  }
 }
 
 static uint32_t fn_decl_line(const LangIrFunction *fn);
@@ -8881,6 +8897,106 @@ static int fd_apply_inserts(Fd *fd) {
   return 0;
 }
 
+/* Append the runtime backtrace metadata table (`__lang_bt_meta`, symbol-only
+ * flag 2) to the end of the data buffer.  Object/shared builds only: inline
+ * cheap executables use shadow frames and keep read-only/writable .data
+ * layout untouched. */
+static void fd_build_bt_meta(Fd *fd) {
+  if (fd->failed || !fd->object_mode) {
+    return;
+  }
+  size_t nf = fd->n_dfuncs;
+  if (nf == 0u) {
+    return;
+  }
+  DwarfFuncInfo *fi =
+      (DwarfFuncInfo *)FD_CALLOC(nf, sizeof(DwarfFuncInfo));
+  if (fi == NULL) {
+    fd_fail(fd, "out of memory building backtrace metadata");
+    return;
+  }
+  for (size_t i = 0; i < nf; i++) {
+    const FdFunc *df = &fd->dfuncs[i];
+    const char *link_name = NULL;
+    for (size_t c = 0; c < fd->n_csyms; c++) {
+      const FdCodeSym *cs = &fd->csyms[c];
+      if (cs->defined && cs->is_func && cs->off == df->low_off) {
+        link_name = cs->name;
+        break;
+      }
+    }
+    fi[i].name = df->name;
+    fi[i].link_name = link_name != NULL ? link_name : df->name;
+    fi[i].low_pc = (uint64_t)df->low_off;
+    fi[i].high_pc = (uint64_t)df->high_off;
+    fi[i].decl_file = 1u;
+    fi[i].decl_line = df->decl_line;
+    fi[i].body_pc = (uint64_t)df->low_off;
+    fi[i].frame_size = 0u;
+  }
+  char rel_buf[512];
+  const char *debug_file =
+      fd_debug_file_name(fd->source_path, rel_buf, sizeof(rel_buf));
+  DwarfInfoModule mod;
+  memset(&mod, 0, sizeof(mod));
+  mod.arch = DWARF_ARCH_X86_64;
+  mod.source_name = debug_file;
+  mod.comp_dir = ".";
+  mod.text_low = 0u;
+  mod.text_high = (uint64_t)fd->code.len;
+  mod.funcs = fi;
+  mod.n_funcs = nf;
+  DwarfBtMeta meta;
+  int rc = dwarf_bt_meta_build(&mod, &meta);
+  free(fi);
+  if (rc != 0 || meta.data == NULL) {
+    if (rc == 0) {
+      dwarf_bt_meta_free(&meta);
+    }
+    fd_fail(fd, "failed to build backtrace metadata");
+    return;
+  }
+  /* Symbol-only table: runtime uses the frame-pointer chain and prints
+   * source names/locations; no CFI interpretation. */
+  if (meta.len >= 8u) {
+    meta.data[6] = 2u;
+    meta.data[7] = 0u;
+  }
+  fd_data_align(fd, 8u);
+  if (!fd->failed) {
+    size_t off = fd->data.len;
+    (void)fd_data_append(fd, meta.data, meta.len);
+    if (!fd->failed) {
+      fd->bt_off = off;
+      fd->bt_len = meta.len;
+      fd_data_sym_add(fd, "__lang_bt_meta", off, meta.len);
+      if (!fd->failed && fd->n_dsyms > 0u) {
+        fd->dsyms[fd->n_dsyms - 1u].global = 1;
+      }
+      for (size_t i = 0; i < meta.count; i++) {
+        size_t idx = meta.func_indices[i];
+        if (idx >= nf) {
+          continue;
+        }
+        const FdFunc *df = &fd->dfuncs[idx];
+        size_t code_id = SIZE_MAX;
+        for (size_t c = 0; c < fd->n_csyms; c++) {
+          const FdCodeSym *cs = &fd->csyms[c];
+          if (cs->defined && cs->is_func && cs->off == df->low_off) {
+            code_id = c;
+            break;
+          }
+        }
+        if (code_id == SIZE_MAX) {
+          continue;
+        }
+        fd_add_dreloc_code(fd, off + meta.reloc_offsets[i], code_id);
+      }
+    }
+  }
+  dwarf_bt_meta_free(&meta);
+}
+
 static int fd_build_ex(const LangIrModule *mod, LangIrIssueList *issues,
                        Fd *fd, int include_startup, int shared_runtime,
                        int object_mode) {
@@ -8929,6 +9045,10 @@ static int fd_build_ex(const LangIrModule *mod, LangIrIssueList *issues,
     return 1;
   }
   if (fd_apply_inserts(fd) != 0) {
+    return 1;
+  }
+  fd_build_bt_meta(fd);
+  if (fd->failed) {
     return 1;
   }
   return 0;
@@ -9441,7 +9561,8 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
     return 1;
   }
   size_t data_file_len = fd->bss_start - fd->rodata_len;
-  size_t bss_len = fd->data.len - fd->bss_start;
+  size_t bss_len =
+      (fd->bt_len > 0u ? fd->bt_off : fd->data.len) - fd->bss_start;
   size_t rw_filesz = 0;
   if (align_up_checked(data_file_len, 8u, &rw_filesz) != 0 ||
       bss_len > SIZE_MAX - rw_filesz) {
@@ -9796,6 +9917,13 @@ static size_t fd_find_dsym(const Fd *fd, size_t off) {
 
 static int fd_data_off_section(const Fd *fd, size_t off, uint16_t *shndx,
                                uint64_t *value) {
+  if (fd->bt_len > 0u && off >= fd->bt_off &&
+      off - fd->bt_off < fd->bt_len) {
+    *shndx = (uint16_t)FDO_DATA;
+    *value = (uint64_t)(fd->bss_start - fd->rodata_len) +
+             (uint64_t)(off - fd->bt_off);
+    return 0;
+  }
   if (off < fd->rodata_len) {
     *shndx = (uint16_t)FDO_RODATA;
     *value = (uint64_t)off;
@@ -9935,6 +10063,10 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
   }
   for (size_t i = 0; i < fd->n_dsyms; i++) {
     const FdDataSym *ds = &fd->dsyms[i];
+    data_idx[i] = SIZE_MAX;
+    if (ds->global) {
+      continue;
+    }
     uint16_t shndx = 0u;
     uint64_t value = 0u;
     if (fd_data_off_section(fd, ds->off, &shndx, &value) != 0) {
@@ -9966,6 +10098,25 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
     }
   }
   uint32_t first_global = (uint32_t)st.n;
+  for (size_t i = 0; i < fd->n_dsyms; i++) {
+    const FdDataSym *ds = &fd->dsyms[i];
+    if (!ds->global) {
+      continue;
+    }
+    uint16_t shndx = 0u;
+    uint64_t value = 0u;
+    if (fd_data_off_section(fd, ds->off, &shndx, &value) != 0) {
+      err = "data symbol out of range";
+      goto cleanup;
+    }
+    uint32_t name = fd_strtab_add(&st.str, ds->name);
+    if (st.str.oom ||
+        fdo_sym_add(fd, &st, name, 1u, 1u, shndx, value, ds->size,
+                    &data_idx[i]) != 0) {
+      err = "out of memory building ELF symbol table";
+      goto cleanup;
+    }
+  }
   for (size_t i = 0; i < fd->n_csyms; i++) {
     const FdCodeSym *cs = &fd->csyms[i];
     if (cs->defined && cs->global) {
@@ -10026,9 +10177,30 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
       }
     }
   }
-  /* Data pointer relocations (string descriptors, etc.). */
+  /* Data pointer relocations (string descriptors, metadata, etc.). */
   for (size_t i = 0; i < fd->n_drelocs; i++) {
     const FdDataReloc *dr = &fd->drelocs[i];
+    if (dr->target_code) {
+      if (fd->bt_len == 0u || dr->at < fd->bt_off ||
+          dr->at - fd->bt_off > fd->bt_len ||
+          fd->bt_len - (dr->at - fd->bt_off) < 8u) {
+        err = "code data relocation out of range";
+        goto cleanup;
+      }
+      if (dr->target >= fd->n_csyms ||
+          code_idx[dr->target] == SIZE_MAX) {
+        err = "missing code relocation target symbol";
+        goto cleanup;
+      }
+      uint64_t roff = (uint64_t)(fd->bss_start - fd->rodata_len) +
+                      (uint64_t)(dr->at - fd->bt_off);
+      if (fdo_rela_add(&rela_data, roff,
+                       (uint32_t)code_idx[dr->target], 1u, 0) != 0) {
+        err = "out of memory building ELF relocations";
+        goto cleanup;
+      }
+      continue;
+    }
     if (dr->at > fd->data.len || fd->data.len - dr->at < 8u) {
       err = "data relocation out of range";
       goto cleanup;
@@ -10117,8 +10289,10 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
   fd->stats.debug_rows = debug_rows;
   fd->stats.code_bytes = fd->code.len;
   fd->stats.rodata_bytes = fd->rodata_len;
-  fd->stats.data_bytes = fd->bss_start - fd->rodata_len;
-  fd->stats.bss_bytes = fd->data.len - fd->bss_start;
+  fd->stats.data_bytes =
+      (fd->bss_start - fd->rodata_len) + fd->bt_len;
+  fd->stats.bss_bytes =
+      (fd->bt_len > 0u ? fd->bt_off : fd->data.len) - fd->bss_start;
 
   /* Lay out file contents. */
   if (buf_zeros(&out, 64u) != 0) {
@@ -10128,10 +10302,26 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
   size_t text_off = fdo_place_section(&out, fd->code.data, fd->code.len, 16u);
   size_t rodata_off = fdo_place_section(&out, fd->data.data, fd->rodata_len,
                                         8u);
-  size_t data_len = fd->bss_start - fd->rodata_len;
-  const uint8_t *data_ptr =
-      data_len > 0u ? fd->data.data + fd->rodata_len : NULL;
+  size_t data_base_len = fd->bss_start - fd->rodata_len;
+  size_t data_len = data_base_len + fd->bt_len;
+  Buf data_full;
+  memset(&data_full, 0, sizeof(data_full));
+  if (data_base_len > 0u &&
+      buf_append(&data_full, fd->data.data + fd->rodata_len,
+                 data_base_len) != 0) {
+    buf_free(&data_full);
+    err = "out of memory writing ELF object";
+    goto cleanup;
+  }
+  if (fd->bt_len > 0u &&
+      buf_append(&data_full, fd->data.data + fd->bt_off, fd->bt_len) != 0) {
+    buf_free(&data_full);
+    err = "out of memory writing ELF object";
+    goto cleanup;
+  }
+  const uint8_t *data_ptr = data_len > 0u ? data_full.data : NULL;
   size_t data_off = fdo_place_section(&out, data_ptr, data_len, 8u);
+  buf_free(&data_full);
   size_t bss_off = 0u;
   if (align_up_checked(out.len, 8u, &bss_off) != 0) {
     err = "ELF object layout overflow";
