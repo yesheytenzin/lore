@@ -173,7 +173,9 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] Module privacy (`E0371`), `pub` interfaces, `self::`/`super::`, aliases, wildcards, and re-exports
 - [x] Fast backend relocatable objects/GAS assembly (`--emit=obj|asm`), R-only/RW segment separation, liveness DSE, RAX/RDX cache, fused templates and benchmark receipts; ARM64 hardware scalar FP/SIMD f64 lowering
 - [x] Direct per-function/constant ELF sections and `size_pass` compact `--min-size` executable layout
-- [x] Optional shared `librt` linking for direct/ARM64/fast (`--runtime=shared`) with direct `lang_rt_*` calls, lock-free bounded channels, coalescing allocator, growable handle tables, and generic/trait monomorphization
+- [x] Optional shared `librt` linking for direct/ARM64/fast (`--runtime=shared`) with direct `lang_rt_*` calls, lock-free bounded channels, coalescing allocator, growable handle tables, dedicated timer thread, targeted cancellation wakeups, and worker growth
+- [x] Generic/trait monomorphization and concurrency source syntax (`chan[T]`, spawn/scope, mutex/atomic/rwlock, Task[T]) across VM and native useful paths
+- [x] AArch64 built-in linker (ET_REL, static EXEC/PIE, GOT/PLT, QEMU tests) and fast PIE/shared objects with callee-saved liveness allocator
 - [x] Dynamic executable/CRT/libc linking (`lang link --dynamic`, PT_INTERP/DT_NEEDED/PLT/GOT, system libc and CRT tests), cold `--min-size` layout, and proof-based check elision
 - [x] LLVM ARM64 target builds (`--target=aarch64`, shared `librt_arm64.S`, freestanding clang/lld startup, QEMU tests)
 - [x] Full aggregate DWARF type DIEs, lexical block ranges, richer CFI and `.eh_frame_hdr`

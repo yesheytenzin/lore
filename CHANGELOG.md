@@ -32,6 +32,13 @@ scaffold version and date.
   VM/IR/frontend/backend parity fixtures and spec/checklist updates; prelude
   `OptionI32`/`ResultI32` shims remain for source compatibility.
 
+- AArch64 linker (`0723e86`): built-in linker accepts homogeneous EM_AARCH64 ET_REL inputs and supports common AArch64 relocations, GOT/PLT, static ET_EXEC and self-relocating static PIE, merged relocatable output, QEMU tests and `test_arm64_link.py` wired into gate.
+- Fast allocator/PIE (`a2662b6`): liveness-driven callee-saved RBX/R12/R13 register homes with prologue/epilogue preservation and early-return handling; fast objects now emit writable string descriptors with `.rela.data` so `lang link --pie`/`--shared` work (600 templates; slot traffic and copy receipts updated).
+- Optimizer/`-Oz` (`304781c`): bounded 2x partial loop unrolling, conservative SSA range analysis and broader proof elision (bounds/divisor/overflow), min-size local peepholes, direct `-Oz` short-encoding peepholes and byte receipts.
+- Runtime timers/cancel (`9097697`, `06db89a`): dedicated timer thread on x64/ARM64, targeted cancellation futex wakes, bounded worker growth up to 64 when parked workers block pending work, new timer/cancel/growth tests.
+- Concurrency syntax (`1d6b673`, `2c14dfa`): `chan[T]`, `mutex[T]`, `atomic[T]`, `rwlock[T]`, `Task[T]`; spawn/join/cancel/scope, blocking/try/timed channel ops, sync/atomic built-ins, timing built-ins, VM + x64 shared-runtime lowering, diagnostics/tests/docs.
+- Sema fix (`2c14dfa`): concurrency call arity guard no longer rejects unrelated generic constructors with multiple type arguments.
+
 ## [0.0.1-scaffold] — 2026-12-29
 
 ### Added
