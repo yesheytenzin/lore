@@ -1590,8 +1590,23 @@ static void x_alu_rr(Cg *cg, Alu op, int is64, Reg dst, Reg src) {
   }
 }
 
-/* ALU imm32, reg (sign-extended imm8 form in -Oz size mode when it fits). */
+static void x_test_rr(Cg *cg, int is64, Reg dst, Reg src);
+
+/* ALU imm32, reg (sign-extended imm8 form in -Oz size mode when it fits;
+ * `cmp reg, 0` becomes the shorter `test reg, reg`, whose flags are
+ * identical for all consumers: ZF/SF/PF from the value, CF=OF=0). */
 static void x_alu_imm(Cg *cg, Alu op, int is64, Reg dst, int32_t imm) {
+  if (cg->size_mode && op == ALU_CMP && imm == 0) {
+    size_t before = cg->code.len;
+    x_test_rr(cg, is64, dst, dst);
+    size_t after = cg->code.len;
+    size_t baseline = 3u + (is64 ? 1u : 0u);
+    if (after >= before && after - before < baseline) {
+      cg->isel_peepholes++;
+      cg->isel_peephole_saved_bytes += baseline - (after - before);
+    }
+    return;
+  }
   int use_imm8 = cg->size_mode && imm >= -128 && imm <= 127;
   emit_rex(cg, is64 ? 1 : 0, 0, 0, (int)dst, 0);
   if (use_imm8) {
