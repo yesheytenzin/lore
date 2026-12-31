@@ -23,8 +23,14 @@
  * JUMP26/CALL26 and ADR_GOT_PAGE/LD64_GOT_LO12_NC/GOT_LD_PREL19),
  * creates GOT slots, optional PLT stubs and self-relocating static PIE
  * startup code, and emits an executable, a static PIE or a merged
- * relocatable object.  x86-64 additionally supports shared/dynamic
- * output; AArch64 shared/dynamic output is not yet implemented.
+ * relocatable object.  Both machines also support shared/dynamic output:
+ * deterministic ET_DYN shared libraries and ET_EXEC dynamic executables
+ * with PT_DYNAMIC, .dynsym/.dynstr/.hash, .rela.dyn/.rela.plt, PLT/GOT
+ * (x86-64 `ff 25` stubs, AArch64 16-byte `adrp/ldr/br/nop` stubs), PLT/GOT
+ * dynamic relocations, and (for dynamic executables) PT_INTERP and
+ * DT_NEEDED libc resolution.  AArch64 defaults to
+ * `/lib/ld-linux-aarch64.so.1`.  Link-time `--icf` folding via size_pass
+ * handles both x86-64 and the AArch64 relocation subset.
  *
  * All emitters return 0 (ELF_EXEC_OK) on success and a negative
  * ElfExecError on failure.  On success *out_buf is a malloc'd buffer

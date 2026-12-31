@@ -259,11 +259,13 @@ linker that honours `_start` as entry (for example `zig cc
 --target=aarch64-linux-musl -nostdlib -Wl,-e,_start`).
 
 The built-in linker (`src/build/link_pipeline.c`, `lang link`) accepts these
-`EM_AARCH64` objects and links them into static `ET_EXEC` and static PIE
-`ET_DYN` images (self-relocating `_start`, AArch64 relocations, GOT slots and
-forced PLT stubs), or merges them with `--relocatable`.  AArch64 shared and
-dynamic (`--shared`/`--dynamic`) output is not implemented yet.  See
-`docs/link-pipeline.md`.
+`EM_AARCH64` objects and links them into static `ET_EXEC`, static PIE `ET_DYN`,
+`--shared` ET_DYN shared objects and `--dynamic` ET_EXEC executables (AArch64
+relocations, GOT slots, PLT stubs including 16-byte `adrp/ldr/br/nop` dynamic
+stubs, `dynsym`/`dynstr`/`hash`/`rela.dyn`/`rela.plt`, default
+`/lib/ld-linux-aarch64.so.1` interpreter), or merges them with
+`--relocatable`; `--gc-sections` and relocation-aware `--icf` work on AArch64
+inputs too.  See `docs/link-pipeline.md`.
 
 ### Freestanding executable (`ET_EXEC`, `EM_AARCH64`)
 

@@ -191,6 +191,74 @@ static int cmd_link_files(const char *out_path, int kind, char **paths,
     return 0;
 }
 
+/* Link shared/dynamic output with optional DT_NEEDED libraries, custom
+ * dynamic linker and explicit entry symbol. */
+static int cmd_link_opts(const char *out_path, int kind, int argc,
+                         char **argv) {
+    const char **needed = (const char **)calloc((size_t)(argc + 1),
+                                                sizeof *needed);
+    char **paths = (char **)calloc((size_t)(argc + 1), sizeof *paths);
+    if (needed == NULL || paths == NULL) {
+        free(needed);
+        free(paths);
+        return 2;
+    }
+    int nneeded = 0;
+    int npaths = 0;
+    const char *dynamic_linker = NULL;
+    int entry_mode = LANG_LINK_ENTRY_AUTO;
+    const char *entry_symbol = NULL;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--needed") == 0 && i + 1 < argc) {
+            needed[nneeded++] = argv[++i];
+        } else if (strcmp(a, "--dynamic-linker") == 0 && i + 1 < argc) {
+            dynamic_linker = argv[++i];
+        } else if (strcmp(a, "--entry") == 0 && i + 1 < argc) {
+            entry_mode = LANG_LINK_ENTRY_SYMBOL;
+            entry_symbol = argv[++i];
+        } else {
+            paths[npaths++] = argv[i];
+        }
+    }
+    LangLinkInput *inputs = NULL;
+    uint8_t **bufs = NULL;
+    if (load_objects(paths, npaths, &inputs, &bufs) != 0) {
+        free(needed);
+        free(paths);
+        return 1;
+    }
+    LangLinkOptions opts;
+    lang_link_options_init(&opts);
+    opts.output_kind = kind;
+    opts.entry_mode = entry_mode;
+    opts.entry_symbol = entry_symbol;
+    opts.needed_libraries = nneeded > 0 ? needed : NULL;
+    opts.needed_library_count = (size_t)nneeded;
+    opts.dynamic_linker = dynamic_linker;
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    int rc = lang_link_objects(inputs, (size_t)npaths, &opts, &buf, &len);
+    int fail = 0;
+    if (rc != LANG_LINK_OK) {
+        fprintf(stderr, "harness: lang_link_objects failed: %d (%s)\n", rc,
+                lang_link_error_name(rc));
+        fail = 1;
+    } else {
+        unsigned mode = lang_link_default_file_mode(kind);
+        if (lang_link_write_file_atomic(out_path, buf, len, mode) != 0) {
+            fprintf(stderr, "harness: atomic write failed: %s\n",
+                    strerror(errno));
+            fail = 1;
+        }
+        lang_link_free(buf);
+    }
+    free_objects(inputs, bufs, npaths);
+    free(needed);
+    free(paths);
+    return fail;
+}
+
 static void json_diag_sink(void *user_data, const LangLinkDiagnostic *diag) {
     FILE *out = (FILE *)user_data;
     lang_link_render_diagnostic(out, diag, 1);
@@ -403,6 +471,14 @@ int main(int argc, char **argv) {
         return cmd_link(argv[2], LANG_LINK_OUTPUT_PIE, options, flags,
                         entry_mode, entry_symbol, &argv[7], argc - 7);
     }
+    if (argc >= 3 && strcmp(argv[1], "link-shared") == 0) {
+        return cmd_link_opts(argv[2], LANG_LINK_OUTPUT_SHARED, argc - 3,
+                             &argv[3]);
+    }
+    if (argc >= 3 && strcmp(argv[1], "link-dynamic") == 0) {
+        return cmd_link_opts(argv[2], LANG_LINK_OUTPUT_DYNAMIC, argc - 3,
+                             &argv[3]);
+    }
     if (argc >= 4 && strcmp(argv[1], "link-rel") == 0) {
         return cmd_link(argv[2], LANG_LINK_OUTPUT_RELOCATABLE, 0u, 0u,
                         LANG_LINK_ENTRY_AUTO, NULL, &argv[3], argc - 3);
@@ -434,7 +510,10 @@ int main(int argc, char **argv) {
     fprintf(stderr,
             "usage: %s selftest <tmpdir> | link-exe <out> <opts> <flags> "
             "<mode> <sym|-> <obj>... | link-pie <out> <opts> <flags> "
-            "<mode> <sym|-> <obj>... | link-rel <out> <obj>... | "
+            "<mode> <sym|-> <obj>... | "
+            "link-shared <out> [--needed LIB]... <obj>... | "
+            "link-dynamic <out> [--dynamic-linker PATH] [--needed LIB]... "
+            "[--entry SYM] <obj>... | link-rel <out> <obj>... | "
             "link-files-exe|rel <out> <obj>... | diag "
             "<exe|rel|pie|shared|dynamic> <opts> "
             "<flags> <mode> <sym|-> <obj>...\n",

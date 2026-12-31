@@ -57,6 +57,27 @@ R_AARCH64_JUMP26 = 282
 R_AARCH64_CALL26 = 283
 R_AARCH64_ADR_GOT_PAGE = 311
 R_AARCH64_LD64_GOT_LO12_NC = 312
+R_AARCH64_MOVW_UABS_G0 = 263
+R_AARCH64_GLOB_DAT = 1025
+R_AARCH64_JUMP_SLOT = 1026
+R_AARCH64_RELATIVE = 1027
+SHT_HASH = 5
+SHT_DYNAMIC = 6
+SHT_DYNSYM = 11
+DT_NULL = 0
+DT_NEEDED = 1
+DT_HASH = 4
+DT_STRTAB = 5
+DT_SYMTAB = 6
+DT_RELA = 7
+DT_RELASZ = 8
+DT_RELAENT = 9
+DT_STRSZ = 10
+DT_SYMENT = 11
+DT_PLTREL = 20
+DT_JMPREL = 23
+DT_RELACOUNT = 0x6ffffff9
+PT_INTERP = 3
 
 
 def fail(msg):
@@ -225,8 +246,8 @@ def parse_elf(data: bytes):
     if data[4] != 2 or data[5] != 1 or data[6] != 1:
         fail("expected ELF64 little-endian v1")
     fields = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
-    (e_type, e_machine, _ver, e_entry, e_phoff, _shoff, _flags, _ehsize,
-     phentsize, phnum, _shentsize, _shnum, _shstrndx) = fields
+    (e_type, e_machine, _ver, e_entry, e_phoff, e_shoff, _flags, _ehsize,
+     phentsize, phnum, shentsize, shnum, shstrndx) = fields
     phdrs = []
     for i in range(phnum):
         vals = struct.unpack_from("<IIQQQQQQ", data,
@@ -234,7 +255,162 @@ def parse_elf(data: bytes):
         phdrs.append(dict(type=vals[0], flags=vals[1], offset=vals[2],
                           vaddr=vals[3], filesz=vals[5], memsz=vals[6],
                           align=vals[7]))
-    return dict(type=e_type, machine=e_machine, entry=e_entry, phdrs=phdrs)
+    raw_sh = []
+    for i in range(shnum):
+        vals = struct.unpack_from("<IIQQQQIIQQ", data,
+                                  e_shoff + i * shentsize)
+        raw_sh.append(dict(name_off=vals[0], type=vals[1], flags=vals[2],
+                           addr=vals[3], offset=vals[4], size=vals[5],
+                           link=vals[6], info=vals[7], align=vals[8],
+                           entsize=vals[9]))
+    shstr = raw_sh[shstrndx] if shstrndx < len(raw_sh) else None
+    shstr_data = (data[shstr["offset"]:shstr["offset"] + shstr["size"]]
+                  if shstr else b"")
+    sections = []
+    for sh in raw_sh:
+        end = shstr_data.find(b"\0", sh["name_off"])
+        nm = shstr_data[sh["name_off"]:end].decode("latin1") if end >= 0 \
+            else ""
+        sh = dict(sh)
+        sh["name"] = nm
+        sections.append(sh)
+    return dict(type=e_type, machine=e_machine, entry=e_entry, phdrs=phdrs,
+                sections=sections, data=data)
+
+
+def parse_dynamic_arm64(data: bytes):
+    info = parse_elf(data)
+    secs = info["sections"]
+    by_name = {sh["name"]: sh for sh in secs}
+    dynsym = []
+    for sh in secs:
+        if sh["type"] != SHT_DYNSYM:
+            continue
+        strsh = secs[sh["link"]]
+        strtab = data[strsh["offset"]:strsh["offset"] + strsh["size"]]
+        for i in range(sh["size"] // 24):
+            off = sh["offset"] + i * 24
+            name_off, sinfo, _other, shndx, value, size = \
+                struct.unpack_from("<IBBHQQ", data, off)
+            end = strtab.find(b"\0", name_off)
+            nm = strtab[name_off:end].decode("latin1") if end >= 0 else ""
+            dynsym.append(dict(name=nm, bind=sinfo >> 4, type=sinfo & 0xf,
+                               shndx=shndx, value=value, size=size))
+    tags = {}
+    needed = []
+    dynsh = by_name.get(".dynamic")
+    dynstr = by_name.get(".dynstr")
+    if dynsh is not None:
+        dstr = data[dynstr["offset"]:dynstr["offset"] + dynstr["size"]] \
+            if dynstr is not None else b""
+        for i in range(dynsh["size"] // 16):
+            tag, val = struct.unpack_from("<QQ", data,
+                                          dynsh["offset"] + i * 16)
+            if tag not in tags:
+                tags[tag] = val
+            if tag == DT_NEEDED and val < len(dstr):
+                end = dstr.find(b"\0", val)
+                needed.append(dstr[val:end].decode("latin1"))
+            if tag == DT_NULL:
+                break
+    relas = {}
+    for nm in (".rela.dyn", ".rela.plt"):
+        sh = by_name.get(nm)
+        entries = []
+        if sh is not None:
+            for i in range(sh["size"] // 24):
+                off, rinfo, addend = struct.unpack_from(
+                    "<QQq", data, sh["offset"] + i * 24)
+                entries.append(dict(offset=off, type=rinfo & 0xffffffff,
+                                    sym=rinfo >> 32, addend=addend))
+        relas[nm] = entries
+    return dict(info=info, sections=secs, by_name=by_name, dynsym=dynsym,
+                dynsym_by_name={e["name"]: e for e in dynsym if e["name"]},
+                tags=tags, needed=needed, relas=relas)
+
+
+def check_arm64_dyn_common(parsed, etype):
+    info = parsed["info"]
+    if info["machine"] != EM_AARCH64 or info["type"] != etype:
+        fail(f"bad AArch64 dynamic header: {info}")
+    loads = [p for p in info["phdrs"] if p["type"] == PT_LOAD]
+    if len(loads) < 2:
+        fail("dynamic output needs RX/RW PT_LOAD segments")
+    for p in loads:
+        if (p["flags"] & 2) and (p["flags"] & 1):
+            fail("dynamic output has RWX PT_LOAD")
+    if not any(p["type"] == PT_DYNAMIC for p in info["phdrs"]):
+        fail("dynamic output missing PT_DYNAMIC")
+    if not any(p["type"] == 0x6474e551 and not (p["flags"] & 1)
+               for p in info["phdrs"]):
+        fail("dynamic output missing non-exec PT_GNU_STACK")
+    for sec in (".text", ".plt", ".rodata", ".dynsym", ".dynstr", ".hash",
+                ".rela.dyn", ".rela.plt", ".data", ".got", ".got.plt",
+                ".dynamic", ".bss"):
+        if sec not in parsed["by_name"]:
+            fail(f"missing section {sec}")
+    tags = parsed["tags"]
+    for tag in (DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT):
+        if tag not in tags:
+            fail(f"missing dynamic tag {tag}")
+    for tag, secname in ((DT_HASH, ".hash"), (DT_STRTAB, ".dynstr"),
+                         (DT_SYMTAB, ".dynsym")):
+        if tags[tag] != parsed["by_name"][secname]["addr"]:
+            fail(f"dynamic tag {tag} mismatch for {secname}")
+    if tags.get(DT_STRTAB) is None:
+        fail("missing strtab")
+    if parsed["dynsym"] and parsed["dynsym"][0]["name"] != "":
+        fail("bad null dynsym entry")
+    hsh = parsed["by_name"][".hash"]
+    raw = parsed["info"]["data"]
+    vals = struct.unpack_from(f"<{hsh['size'] // 4}I", raw, hsh["offset"])
+    nbucket, nchain = vals[0], vals[1]
+    if 2 + nbucket + nchain != len(vals):
+        fail("AArch64 .hash size mismatch")
+    if nchain != len(parsed["dynsym"]):
+        fail("AArch64 .hash nchain mismatch")
+    buckets = vals[2:2 + nbucket]
+    chains = vals[2 + nbucket:]
+
+    def arm_elf_hash(name):
+        h = 0
+        for b in name.encode("latin1"):
+            h = ((h << 4) + b) & 0xFFFFFFFF
+            g = h & 0xF0000000
+            if g:
+                h ^= g >> 24
+            h &= ~g & 0xFFFFFFFF
+        return h
+    for i in range(1, len(parsed["dynsym"])):
+        nm = parsed["dynsym"][i]["name"]
+        if not nm:
+            continue
+        cur = buckets[arm_elf_hash(nm) % nbucket]
+        found = False
+        steps = 0
+        while cur != 0:
+            if cur == i:
+                found = True
+                break
+            cur = chains[cur]
+            steps += 1
+            if steps > nchain:
+                break
+        if not found:
+            fail(f"AArch64 dynsym {nm} not reachable via .hash")
+
+
+
+
+def check_readelf(path: Path, needles):
+    if not shutil.which("readelf"):
+        return
+    res = run(["readelf", "-h", "-l", "-S", "-d", "-r", "-s", path])
+    if res.returncode != 0:
+        fail(f"readelf failed for {path.name}: {res.stderr}")
+    for needle in needles:
+        if needle not in res.stdout:
+            fail(f"readelf output missing {needle!r} for {path.name}")
 
 
 def run_qemu(qemu, path, expected_rc):
@@ -399,6 +575,229 @@ def main() -> int:
             fail(f"mixed-machine link did not report diagnostic: "
                  f"{res.stdout}\n{res.stderr}")
         print("ARM64 mixed-machine diagnostic: OK")
+
+        # 7b. AArch64 shared library (--shared): dynsym/dynstr/hash,
+        # GOT/PLT, RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64, DT_NEEDED.
+        so = Arm64Obj()
+        so.text = (struct.pack("<II", 0x52800540, 0xD65F03C0) +
+                   struct.pack("<II", 0x94000000, 0xD65F03C0) +
+                   struct.pack("<IIII", 0x90000009, 0xF9400129,
+                               0xB9400120, 0xD65F03C0))
+        so.data = struct.pack("<QQ", 0, 0)
+        so.sym("foo", "text", 0, 8, "global", "func")
+        so.sym("call_ext", "text", 8, 8, "global", "func")
+        so.sym("get_value", "text", 16, 16, "global", "func")
+        so.sym("handler", "data", 0, 8, "global", "object")
+        so.sym("extptr", "data", 8, 8, "global", "object")
+        so.sym("ext", "undef", 0, 0, "global", "func")
+        so.sym("value", "undef", 0, 0, "global", "object")
+        so.reloc("text", 8, "ext", R_AARCH64_CALL26)
+        so.reloc("text", 16, "value", R_AARCH64_ADR_GOT_PAGE)
+        so.reloc("text", 20, "value", R_AARCH64_LD64_GOT_LO12_NC)
+        so.reloc("data", 0, "foo", R_AARCH64_ABS64)
+        so.reloc("data", 8, "ext", R_AARCH64_ABS64)
+        so_o = write_obj("arm_lib.o", so)
+        so_so = tmp / "libarm.so"
+        res = run([harness, "link-shared", so_so, "--needed", "libm.so.6",
+                   so_o], timeout=10)
+        if res.returncode != 0:
+            fail(f"AArch64 shared link failed: {res.stderr}")
+        sp = parse_dynamic_arm64(so_so.read_bytes())
+        check_arm64_dyn_common(sp, ET_DYN)
+        if sp["info"]["entry"] != 0:
+            fail("AArch64 shared object entry must be 0")
+        if any(p["type"] == PT_INTERP for p in sp["info"]["phdrs"]):
+            fail("AArch64 shared object must not have PT_INTERP")
+        if sp["needed"] != ["libm.so.6"]:
+            fail(f"bad AArch64 shared DT_NEEDED: {sp['needed']}")
+        if sp["dynsym_by_name"].get("foo", {}).get("shndx", 0) == 0:
+            fail("foo not exported defined in AArch64 dynsym")
+        for name in ("ext", "value"):
+            e = sp["dynsym_by_name"].get(name)
+            if e is None or e["shndx"] != 0:
+                fail(f"missing undefined AArch64 dynsym {name}")
+        rdyn = sp["relas"][".rela.dyn"]
+        rplt = sp["relas"][".rela.plt"]
+        counts = {}
+        for r in rdyn:
+            counts[r["type"]] = counts.get(r["type"], 0) + 1
+        if counts.get(R_AARCH64_RELATIVE) != 1 or \
+                counts.get(R_AARCH64_GLOB_DAT) != 1 or \
+                counts.get(R_AARCH64_ABS64) != 1:
+            fail(f"unexpected AArch64 .rela.dyn: {rdyn}")
+        if len(rplt) != 1 or rplt[0]["type"] != R_AARCH64_JUMP_SLOT:
+            fail(f"unexpected AArch64 .rela.plt: {rplt}")
+        if sp["dynsym"][rplt[0]["sym"]]["name"] != "ext":
+            fail("AArch64 JUMP_SLOT symbol is not ext")
+        for r in rdyn:
+            nm = sp["dynsym"][r["sym"]]["name"] if r["sym"] else ""
+            if r["type"] == R_AARCH64_GLOB_DAT and nm != "value":
+                fail("AArch64 GLOB_DAT symbol is not value")
+            if r["type"] == R_AARCH64_ABS64 and nm != "ext":
+                fail("AArch64 ABS64 symbol is not ext")
+        if sp["tags"].get(DT_RELACOUNT) != 1:
+            fail("AArch64 DT_RELACOUNT mismatch")
+        if sp["tags"].get(DT_PLTREL) != 7:
+            fail("AArch64 DT_PLTREL is not DT_RELA")
+        if sp["tags"].get(DT_JMPREL) != \
+                sp["by_name"][".rela.plt"]["addr"]:
+            fail("AArch64 DT_JMPREL mismatch")
+        check_readelf(so_so, [
+            "DYN (Shared object file)", "AArch64", "R_AARCH64_RELATIV",
+            "R_AARCH64_GLOB_DA", "R_AARCH64_JUMP_SL",
+            "R_AARCH64_ABS64", "libm.so.6", ".dynsym", ".rela.plt"])
+        so_so2 = tmp / "libarm2.so"
+        res = run([harness, "link-shared", so_so2, "--needed", "libm.so.6",
+                   so_o], timeout=10)
+        if res.returncode != 0 or so_so2.read_bytes() != so_so.read_bytes():
+            fail("AArch64 shared output is not deterministic")
+        print("ARM64 --shared ET_DYN output/dyn tables/PLT/GOT: OK")
+
+        # 7c. AArch64 dynamic executable (--dynamic): PT_INTERP, DT_NEEDED,
+        # generated startup calling main/exit, PLT/GOT relocations.
+        de = Arm64Obj()
+        de.text = struct.pack("<IIIIIII",
+                              0xA9BF7BFD, 0x94000000, 0xA8C17BFD,
+                              0x90000009, 0xF9400129, 0xB9400120,
+                              0xD65F03C0)
+        de.sym("main", "text", 0, 28, "global", "func")
+        de.sym("ext", "undef", 0, 0, "global", "func")
+        de.sym("gvar", "undef", 0, 0, "global", "object")
+        de.reloc("text", 4, "ext", R_AARCH64_CALL26)
+        de.reloc("text", 12, "gvar", R_AARCH64_ADR_GOT_PAGE)
+        de.reloc("text", 16, "gvar", R_AARCH64_LD64_GOT_LO12_NC)
+        de_o = write_obj("arm_dyn_main.o", de)
+        de_exe = tmp / "arm_dyn.exe"
+        res = run([harness, "link-dynamic", de_exe, "--needed", "libc.so.6",
+                   de_o], timeout=10)
+        if res.returncode != 0:
+            fail(f"AArch64 dynamic link failed: {res.stderr}")
+        dp = parse_dynamic_arm64(de_exe.read_bytes())
+        check_arm64_dyn_common(dp, ET_EXEC)
+        interp = [p for p in dp["info"]["phdrs"] if p["type"] == PT_INTERP]
+        if len(interp) != 1:
+            fail("AArch64 dynamic executable missing PT_INTERP")
+        raw = de_exe.read_bytes()
+        interp_bytes = raw[interp[0]["offset"]:
+                           interp[0]["offset"] + interp[0]["filesz"]]
+        if interp_bytes != b"/lib/ld-linux-aarch64.so.1\0":
+            fail(f"bad AArch64 PT_INTERP: {interp_bytes!r}")
+        if dp["needed"] != ["libc.so.6"]:
+            fail(f"bad AArch64 dynamic DT_NEEDED: {dp['needed']}")
+        for name in ("ext", "gvar", "exit"):
+            e = dp["dynsym_by_name"].get(name)
+            if e is None or e["shndx"] != 0:
+                fail(f"missing undefined dynamic dynsym {name}")
+        if dp["dynsym_by_name"].get("main", {}).get("shndx", 0) == 0:
+            fail("main not defined in AArch64 dynamic dynsym")
+        rdyn = dp["relas"][".rela.dyn"]
+        rplt = dp["relas"][".rela.plt"]
+        if len(rdyn) != 1 or rdyn[0]["type"] != R_AARCH64_GLOB_DAT:
+            fail(f"unexpected AArch64 dynamic .rela.dyn: {rdyn}")
+        if dp["dynsym"][rdyn[0]["sym"]]["name"] != "gvar":
+            fail("AArch64 dynamic GLOB_DAT symbol is not gvar")
+        plt_names = [dp["dynsym"][r["sym"]]["name"] for r in rplt
+                     if r["type"] == R_AARCH64_JUMP_SLOT]
+        if sorted(plt_names) != ["exit", "ext"]:
+            fail(f"unexpected AArch64 dynamic JUMP_SLOTs: {plt_names}")
+        text_sec = dp["by_name"][".text"]
+        plt_sec = dp["by_name"][".plt"]
+        if dp["info"]["entry"] != text_sec["addr"] + 32:
+            fail("AArch64 dynamic startup entry offset mismatch")
+        if plt_sec["size"] < 32:
+            fail("AArch64 dynamic .plt too small")
+        first_stub = struct.unpack_from("<I", raw, plt_sec["offset"])[0]
+        if (first_stub & 0x9F000000) != 0x90000000 or \
+                (first_stub & 0x1F) != 16:
+            fail(f"bad AArch64 PLT stub opcode: {first_stub:#x}")
+        check_readelf(de_exe, [
+            "EXEC (Executable file)", "AArch64",
+            "/lib/ld-linux-aarch64.so.1", "libc.so.6",
+            "R_AARCH64_GLOB_DA", "R_AARCH64_JUMP_SL",
+            "ext", "gvar", "exit"])
+        de_custom = tmp / "arm_dyn_custom.exe"
+        res = run([harness, "link-dynamic", de_custom,
+                   "--dynamic-linker", "/custom/ld-aarch64.so.1",
+                   "--needed", "libc.so.6", de_o], timeout=10)
+        if res.returncode != 0:
+            fail(f"AArch64 custom-linker link failed: {res.stderr}")
+        dp2 = parse_dynamic_arm64(de_custom.read_bytes())
+        ci = [p for p in dp2["info"]["phdrs"] if p["type"] == PT_INTERP][0]
+        craw = de_custom.read_bytes()
+        if craw[ci["offset"]:ci["offset"] + ci["filesz"]] != \
+                b"/custom/ld-aarch64.so.1\0":
+            fail("AArch64 custom --dynamic-linker not applied")
+        res = run([harness, "link-dynamic", tmp / "arm_dyn2.exe",
+                   "--needed", "libc.so.6", de_o], timeout=10)
+        if res.returncode != 0 or \
+                (tmp / "arm_dyn2.exe").read_bytes() != raw:
+            fail("AArch64 dynamic output is not deterministic")
+        print("ARM64 --dynamic executable PT_INTERP/DT_NEEDED/PLT/GOT: OK")
+
+        # 7d. AArch64 --icf: identical function folding via size_pass with
+        # relocation-aware ELF verification; executes correctly under qemu.
+        dup_a = Arm64Obj()
+        dup_a.text = struct.pack("<II", 0x528000E0, 0xD65F03C0)
+        dup_a.sym("dup_a", "text", 0, 8, "global", "func")
+        dup_b = Arm64Obj()
+        dup_b.text = struct.pack("<II", 0x528000E0, 0xD65F03C0)
+        dup_b.sym("dup_b", "text", 0, 8, "global", "func")
+        imain = Arm64Obj()
+        imain.text = struct.pack("<IIIIIII",
+                                 0xA9BF7BFD, 0x94000000, 0x2A0003F3,
+                                 0x94000000, 0x0B130000, 0xA8C17BFD,
+                                 0xD65F03C0)
+        imain.sym("main", "text", 0, 28, "global", "func")
+        imain.sym("dup_a", "undef", 0, 0, "global", "func")
+        imain.sym("dup_b", "undef", 0, 0, "global", "func")
+        imain.reloc("text", 4, "dup_a", R_AARCH64_CALL26)
+        imain.reloc("text", 12, "dup_b", R_AARCH64_CALL26)
+        pa = write_obj("arm_dup_a.o", dup_a)
+        pb = write_obj("arm_dup_b.o", dup_b)
+        pm = write_obj("arm_icf_main.o", imain)
+        plain = tmp / "arm_icf_plain.bin"
+        folded = tmp / "arm_icf_folded.bin"
+        folded_gc = tmp / "arm_icf_gc.bin"
+        def link_icf(path, flags):
+            res = run([harness, "link-exe", path, "3", str(flags),
+                       "auto", "-", pm, pa, pb], timeout=10)
+            if res.returncode != 0:
+                fail(f"AArch64 ICF link failed: {res.stderr}")
+        link_icf(plain, 0)
+        link_icf(folded, 4)
+        link_icf(folded_gc, 6)
+
+        def text_size(path):
+            return next(sh["size"] for sh in parse_elf(path.read_bytes())
+                        ["sections"] if sh["name"] == ".text")
+        if text_size(folded) >= text_size(plain):
+            fail("AArch64 --icf did not fold identical functions")
+        if text_size(folded_gc) > text_size(folded):
+            fail("AArch64 --gc-sections --icf grew text")
+        folded2 = tmp / "arm_icf_folded2.bin"
+        link_icf(folded2, 4)
+        if folded2.read_bytes() != folded.read_bytes():
+            fail("AArch64 --icf output is not deterministic")
+        if qemu:
+            for path in (plain, folded, folded_gc):
+                run_qemu(qemu, path, 14)
+        print("ARM64 --icf identical function folding + qemu: OK")
+
+        # 7e. AArch64 shared diagnostic: non-PIC MOVW absolute relocation.
+        bad = Arm64Obj()
+        bad.text = struct.pack("<II", 0xD2800000, 0xD65F03C0)
+        bad.data = struct.pack("<Q", 0)
+        bad.sym("main", "text", 0, 8, "global", "func")
+        bad.sym("value", "data", 0, 8, "global", "object")
+        bad.reloc("text", 0, "value", R_AARCH64_MOVW_UABS_G0)
+        bad_o = write_obj("arm_bad_shared.o", bad)
+        res = run([harness, "diag", "shared", "0", "0", "auto", "-",
+                   bad_o], timeout=10)
+        if "result -5" not in res.stdout or \
+                "shared-compatible" not in res.stdout:
+            fail(f"AArch64 shared MOVW diagnostic missing: "
+                 f"{res.stdout}\n{res.stderr}")
+        print("ARM64 shared non-PIC relocation diagnostic: OK")
 
         # 8. Link objects produced by the direct_arm64 backend when
         # build/lang is available (built by the gate before tests).

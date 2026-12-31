@@ -191,7 +191,12 @@ The pipeline preserves the behavior of the built-in linker:
   Relocatable output ignores the ICF flag (like GC).  Sections containing
   `R_X86_64_PC64` or unknown relocation types are excluded from folding;
   size_pass validation failures other than allocation failure make ICF a
-  no-op for that link.
+  no-op for that link.  AArch64 folds the supported AArch64 relocation set
+  (ABS/PREL, ADRP/ADD/LDST low-12, MOVW groups, branches and
+  `ADR_GOT_PAGE`/`LD64_GOT_LO12_NC`/`GOT_LD_PREL19`) with exact relocation
+  type/target/addend verification; because AArch64 relocations patch only
+  selected instruction bits, verification conservatively requires the full
+  relocation bytes to match, so only byte-identical sections fold.
 - **Symbols**: local symbols are object-private; global/weak/common symbols
   are resolved across inputs.  Strong definitions beat weak definitions,
   commons are allocated in `.bss`, weak undefined references resolve to zero,
@@ -220,8 +225,9 @@ The pipeline preserves the behavior of the built-in linker:
 ## Shared objects (`lang link --shared`)
 
 `LANG_LINK_OUTPUT_SHARED` / `lang link --shared` (and `elf_link_shared()`)
-emits a deterministic Linux x86-64 ELF64 `ET_DYN` shared library from the
-same ET_REL/archive inputs as executable linking:
+emits a deterministic Linux ELF64 `ET_DYN` shared library (`EM_X86_64`, or
+`EM_AARCH64` for AArch64 input objects) from the same ET_REL/archive inputs
+as executable linking:
 
 - **Layout**: base virtual address 0 (`base_vaddr` must be 0), `e_entry` 0,
   no entry symbol required, and four program headers: an R+X `PT_LOAD`
@@ -276,8 +282,23 @@ same ET_REL/archive inputs as executable linking:
   `R_X86_64_GLOB_DAT`, `R_X86_64_64` and `JUMP_SLOT` entries follow in
   deterministic input/GOT/PLT order.  Failures report the same structured
   relocation diagnostic as executables.
+  - AArch64 objects use the equivalent PIC subset: `ADR_GOT_PAGE`,
+    `LD64_GOT_LO12_NC` and `GOT_LD_PREL19` allocate `.got` slots
+    (`R_AARCH64_RELATIVE` for defined section targets, `R_AARCH64_GLOB_DAT`
+    for undefined targets); `CALL26`/`JUMP26` against undefined symbols
+    allocate 16-byte PLT stubs (`adrp x16; ldr x17,[x16,#lo12]; br x17;
+    nop`) and `.rela.plt` `R_AARCH64_JUMP_SLOT` entries; `ABS64` in writable
+    data targeting a section records `R_AARCH64_RELATIVE` with `S + A`,
+    targeting an undefined symbol records `R_AARCH64_ABS64`; ADRP/ADD/LDST
+    low-12, `ADR_PREL_LO21`, `PREL*`, `MOVW_PREL*`, `CONDBR19`/`LD_PREL_LO19`/
+    `TSTBR14` and branches against defined section symbols are resolved at
+    link time.  Absolute MOVW forms and absolute `ADR` forms against
+    non-section symbols are rejected for shared output, as are 32/16-bit
+    absolute relocations against sections; `GOTREL64/32` are limited to
+    fixed-base dynamic executables.
 - **Shared object inputs (`.so`)**: with `--shared`, the pipeline
   (`lang link --shared`, `lang_link_objects`) recognizes ET_DYN x86-64 inputs
+  (AArch64 `.so` positional inputs are not yet parsed by the pipeline)
   and parses them from their program headers/`PT_DYNAMIC` segment (no section
   headers required); the lower-level `ElfLinkOptions.needed_libraries` field
   lets `elf_link()`/`elf_link_shared()` callers supply `DT_NEEDED` names
@@ -300,23 +321,27 @@ same ET_REL/archive inputs as executable linking:
 ## Dynamic executables (`lang link --dynamic`)
 
 `LANG_LINK_OUTPUT_DYNAMIC` / `lang link --dynamic` / `--dynamic-linker PATH`
-(and `elf_link_dynamic()`) emits a deterministic Linux x86-64 dynamic
-executable (`ET_EXEC`) from the same ET_REL/archive inputs:
+(and `elf_link_dynamic()`) emits a deterministic Linux dynamic executable
+(`ET_EXEC`, `EM_X86_64` or `EM_AARCH64`) from the same ET_REL/archive
+inputs:
 
 - **Layout**: base virtual address defaults to `0x400000` (page-aligned
   override allowed) with two `PT_LOAD` segments (R+X headers/text/`rodata`/
   dynamic read-only tables and a separate R+W data/GOT/`dynamic`/`bss`
   segment), `PT_DYNAMIC`, a non-executable `PT_GNU_STACK`, and a `PT_INTERP`
   program header selecting the dynamic linker.  The interpreter defaults to
-  `/lib64/ld-linux-x86-64.so.2` and is overridden by `--dynamic-linker PATH`
-  or `LinkOptions.dynamic_linker`; an `.interp` section is emitted for the
+  `/lib64/ld-linux-x86-64.so.2` on x86-64 and `/lib/ld-linux-aarch64.so.1`
+  on AArch64, and is overridden by `--dynamic-linker PATH` or
+  `LinkOptions.dynamic_linker`; an `.interp` section is emitted for the
   interpreter string.  There is no RWX segment.
 - **Entry and startup**: entry selection follows the executable rules.
   `--entry SYM` uses that symbol directly.  With AUTO, an input-defined
   `_start` (for example from `--crt /usr/lib/crt1.o` or `crti.o`) is the entry
   point; otherwise a generated `_start` aligns the stack, passes `argc`,
   `argv`, and `envp` to `main`, calls `main`, and then calls libc `exit`
-  through a generated PLT slot.  `--crt PATH` (repeatable, `--crt=PATH`)
+  through a generated PLT slot.  The AArch64 generated startup loads
+  `argc`/`argv`/`envp` from the stack, calls `main`, then calls `exit`
+  through a PLT stub (32 bytes).  `--crt PATH` (repeatable, `--crt=PATH`)
   adds a CRT object file to the link before positional inputs; CRT objects
   are ordinary ET_REL inputs (their `.text`/`.rodata`/`.data`/`.bss`
   sections participate in the normal merge, and system `crt1.o` works with
@@ -353,7 +378,13 @@ executable (`ET_EXEC`) from the same ET_REL/archive inputs:
   `R_X86_64_32`/`32S` are accepted for absolute symbols and, in dynamic
   ET_EXEC mode, for defined section symbols too.  `--force-plt` routes
   defined global function calls through PLT stubs as in shared output.
-  Failures use the same structured relocation diagnostics as other modes.
+  AArch64 dynamic executables use the same AArch64 PIC subset as AArch64
+  shared objects, with dynamic `R_AARCH64_GLOB_DAT`/`R_AARCH64_ABS64`/
+  `R_AARCH64_RELATIVE` in `.rela.dyn` and `R_AARCH64_JUMP_SLOT` in
+  `.rela.plt`; the fixed base allows defined section `ABS32/ABS16` and
+  absolute MOVW forms while undefined external references still go through
+  dynamic symbols/PLT/GOT.  Failures use the same structured relocation
+  diagnostics as other modes.
 - **GC/ICF**: dynamic output currently ignores `--gc-sections`/`--icf`
   (all allocated input sections are preserved), like shared output.
 - **Determinism**: output is a pure function of input bytes, options,
@@ -498,9 +529,13 @@ merged relocatables.  Relocations implemented for executable/PIE output:
   `JUMP26` targets.
 
 `R_AARCH64_LD64_GOTPAGE_LO15` and TLS/GOTOFF relocation forms are not
-implemented; unsupported types fail with a structured diagnostic.  `--icf`
-is rejected for AArch64 inputs (x86-64 ICF is unchanged); `--gc-sections`
-works.  AArch64 shared objects and dynamic executables are not implemented.
+implemented; unsupported types fail with a structured diagnostic.  AArch64
+supports static ET_EXEC, static PIE ET_DYN, `--shared` ET_DYN shared objects,
+`--dynamic` ET_EXEC dynamic executables (with `/lib/ld-linux-aarch64.so.1`
+default `PT_INTERP` and libc symbol resolution), merged relocatable output,
+`--gc-sections` and `--icf` (relocation-aware folding via size_pass, see
+above).  AArch64 `.so` positional inputs, lazy binding, TLS and symbol
+versioning remain unimplemented.
 
 ## Static PIE
 
@@ -537,7 +572,8 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   `DT_JMPREL` without `BIND_NOW` is not generated), and do not emit
   `DT_SONAME`, `DT_RPATH`/`DT_RUNPATH`, symbol versioning (`DT_VERSYM`/
   `DT_VERNEED`), GNU hash, `DT_INIT_ARRAY`/CTORS or TLS relocations.
-  `.so` inputs are accepted only for `--shared`/`--dynamic` output, and
+  `.so` positional inputs are x86-64 only and accepted only for
+  `--shared`/`--dynamic` output, and
   `.init`/`.fini` CRT sections are ignored (CRT objects work through their
   `.text` code and normal relocations).  `--shared` emits loadable shared
   libraries without symbol interposition (defined symbols are bound
@@ -567,9 +603,9 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   be EM_X86_64 or EM_AARCH64 and homogeneous across a link (mixing the two
   is rejected with a diagnostic).  32-bit objects, big-endian files, and
   non-ET_REL inputs are rejected.  AArch64 supports static ET_EXEC, static
-  PIE ET_DYN and merged relocatable output; AArch64 shared/dynamic output is
-  rejected as unsupported (x86-64 retains shared/dynamic/CRT/archive/GC/ICF
-  behavior).
+  PIE ET_DYN, `--shared`, `--dynamic`, merged relocatable output, archives,
+  GC and ICF; AArch64 `.so` positional inputs are not yet parsed (x86-64
+  retains full shared/dynamic/CRT/.so/archive/GC/ICF behavior).
 - **RELA only**: `SHT_REL` relocation sections targeting allocated sections are
   rejected as unsupported.
 - **Fixed relocation set**: only the relocation types listed above are
