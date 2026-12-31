@@ -1089,13 +1089,20 @@ supply the TSan runtime.
   max 256 frames each (worker TCB frame stacks are reset per task), but there
   is no unwinding/DWARF integration and no per-thread trap exit isolation
   (traps abort the process via `exit_group`).
-- The ARM64 runtime is only covered by the assembly selftest under QEMU;
-  there is no ARM64 stress/race harness (x86-64 has `stress_x64.S`/`v4_x64.S`/
-  `v5_x64.S` and the TSan protocol harness), no ARM64 litmus/formal memory
-  model validation, and it is not yet selected by the direct ARM64 backend or
-  LLVM pipeline (which currently target x86-64 or emit self-contained inline
-  helpers). AArch64 toolchain/QEMU availability controls whether the gate
-  runs or skips `test_librt_arm64.py`.
+- The ARM64 runtime is covered by the assembly selftest under QEMU and is
+  now selectable by the direct ARM64 backend via
+  `lang build --backend=arm64 --runtime=shared` (and by the LLVM AArch64
+  pipeline); there is still no ARM64 stress/race harness (x86-64 has
+  `stress_x64.S`/`v4_x64.S`/`v5_x64.S` and the TSan protocol harness) and no
+  ARM64 litmus/formal memory model validation. The direct x86-64, fast and
+  ARM64 backends keep their self-contained inline helpers by default and opt
+  into the shared runtime with `--runtime=shared`/`--link-runtime`, which
+  exposes the full 143-symbol ABI v5 surface (concurrency, allocator, trap,
+  print, string and checked-arithmetic entry points) through a fixed-name
+  adapter object plus `librt_x64.S`/`librt_arm64.S`.
+  `tests/runtime/test_shared_runtime.py` covers both x86-64 backends and
+  AArch64 under QEMU; AArch64 toolchain/QEMU availability controls whether it
+  executes or skips cleanly.
 
 ## Remaining runtime work (follow-up checklist items)
 
@@ -1125,5 +1132,8 @@ supply the TSan runtime.
   stdlib formatting primitives.
 - Codegen integration: emit `LangRtFrame` descriptors, push/pop calls, trap
   call sites and runtime header hash in cache keys/object metadata; verify
-  direct-vs-LLVM parity; select `librt_arm64.S` for AArch64 program linking
-  and add `librt` build/self-test to the gate once the backend calls it.
+  direct-vs-LLVM parity; route remaining inline trap/checked-arithmetic guard
+  sites and memory-only string comparison helpers through shared runtime
+  entry points once the ABI grows matching symbols (the optional
+  `--runtime=shared` linkage already resolves and exposes the full 143-symbol
+  ABI v5 surface for x86-64 direct/fast and AArch64 direct builds).

@@ -105,10 +105,16 @@ static void print_help(FILE *out) {
           "  own [--json] <file>              ownership/origin/linearity check\n"
           "  run [--json] <file>              execute on the VM (traps exit 101)\n"
           "  build [-O0..-O3] [--backend=direct|arm64|fast|llvm] [--emit=ir|asm|obj|elf|pie]\n"
-          "        [--min-size] [--target=x86_64|aarch64] [--lto]\n"
+          "        [--min-size] [--runtime=inline|shared] [--link-runtime]\n"
+          "        [--target=x86_64|aarch64] [--lto]\n"
           "        [--pgo=generate|use] [--pgo-profile=PATH] [--pgo-train]\n"
           "        [--pgo-runs=N] [--autofdo=PATH] [--bolt] [--bolt-profile=PATH]\n"
           "        [--llvm-report] [-o PATH] <file>\n"
+          "                                   --runtime=shared links src/runtime/\n"
+          "                                   librt_x64.S / librt_arm64.S (ABI v5)\n"
+          "                                   instead of inline helpers for direct/\n"
+          "                                   arm64/fast executables; --link-runtime\n"
+          "                                   is a synonym (default --runtime=inline)\n"
           "                                   lower, verify, emit/compile\n"
           "  link [-o PATH] [--relocatable|--pie|--shared] [--entry SYM]\n"
           "       [--force-plt] [--gc-sections] [--icf] [--min-size] [--json]\n"
@@ -592,12 +598,54 @@ static int cmd_build(int argc, char **argv) {
   const char *llvm_target_flag = "--target";
   int llvm_target_seen = 0;
   int keep_temps_seen = 0;
+  int runtime_mode = LANG_RUNTIME_INLINE;
+  int runtime_seen = 0;
+  int runtime_inline_explicit = 0;
   for (int i = 0; i < argc; i++) {
     const char *a = argv[i];
     if (is_flag(a, "--json")) {
       json = 1;
     } else if (strcmp(a, "--min-size") == 0) {
       min_size = 1;
+    } else if (strcmp(a, "--link-runtime") == 0) {
+      runtime_mode = LANG_RUNTIME_SHARED;
+      runtime_seen = 1;
+    } else if (strncmp(a, "--runtime=", 10) == 0) {
+      const char *val = a + 10;
+      if (strcmp(val, "shared") == 0) {
+        runtime_mode = LANG_RUNTIME_SHARED;
+        runtime_inline_explicit = 0;
+      } else if (strcmp(val, "inline") == 0) {
+        runtime_mode = LANG_RUNTIME_INLINE;
+        runtime_inline_explicit = 1;
+      } else {
+        fprintf(stderr,
+                "lang: error: unknown --runtime mode '%s' "
+                "(expected inline|shared)\n",
+                val);
+        return 2;
+      }
+      runtime_seen = 1;
+    } else if (strcmp(a, "--runtime") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: --runtime requires a value for build\n");
+        return 2;
+      }
+      const char *val = argv[++i];
+      if (strcmp(val, "shared") == 0) {
+        runtime_mode = LANG_RUNTIME_SHARED;
+        runtime_inline_explicit = 0;
+      } else if (strcmp(val, "inline") == 0) {
+        runtime_mode = LANG_RUNTIME_INLINE;
+        runtime_inline_explicit = 1;
+      } else {
+        fprintf(stderr,
+                "lang: error: unknown --runtime mode '%s' "
+                "(expected inline|shared)\n",
+                val);
+        return 2;
+      }
+      runtime_seen = 1;
     } else if (strcmp(a, "--lto") == 0) {
       lto_seen = 1;
     } else if (strncmp(a, "--pgo=", 6) == 0) {
@@ -836,6 +884,18 @@ static int cmd_build(int argc, char **argv) {
       return 2;
     }
   }
+  if (is_llvm && runtime_seen && runtime_inline_explicit) {
+    fprintf(stderr,
+            "lang: error: --runtime=inline is not supported with "
+            "--backend=llvm (LLVM always links the shared runtime)\n");
+    return 2;
+  }
+  if (emit != NULL && runtime_mode == LANG_RUNTIME_SHARED) {
+    fprintf(stderr,
+            "lang: error: --runtime=shared is only supported for executable "
+            "builds (not --emit)\n");
+    return 2;
+  }
   if (emit != NULL) {
     if (strcmp(be, "llvm") == 0) {
       fprintf(stderr,
@@ -972,11 +1032,14 @@ static int cmd_build(int argc, char **argv) {
     }
     free(owned_pgo_profile);
   } else if (strcmp(be, "fast") == 0) {
-    rc = lang_build_fast_file(path, out, opt, json, min_size);
+    rc = lang_build_fast_file_runtime(path, out, opt, json, min_size,
+                                      runtime_mode);
   } else if (strcmp(be, "arm64") == 0) {
-    rc = lang_build_arm64_file(path, out, opt, json, min_size);
+    rc = lang_build_arm64_file_runtime(path, out, opt, json, min_size,
+                                       runtime_mode);
   } else {
-    rc = lang_build_direct_file_ex(path, out, opt, json, min_size);
+    rc = lang_build_direct_file_runtime(path, out, opt, json, min_size,
+                                        runtime_mode);
   }
   free(tmp);
   return rc;

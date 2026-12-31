@@ -438,11 +438,18 @@ The Python test:
   CFA-relative frame-slot locations; there are no location lists, no nested
   source scopes beyond the function-body lexical block, and aggregate types
   are opaque 8-byte base types rather than full struct/array/enum DIEs.
-- The direct ARM64 backend's inline runtime is single-threaded with a simple
-  bump allocator and does not free; no atomics/threads/channels are
-  implemented. The full ABI v5 runtime for AArch64 (atomics, futex, threads,
-  mutexes, channels, rwlock/cond/once, bounded M:N tasks, timers) is
+- The direct ARM64 backend's default inline runtime is single-threaded with a
+  simple bump allocator and does not free; no atomics/threads/channels are
+  implemented inline. The full ABI v5 runtime for AArch64 (atomics, futex,
+  threads, mutexes, channels, rwlock/cond/once, bounded M:N tasks, timers) is
   `src/runtime/librt_arm64.S`, documented in `docs/librt-abi.md` and tested
-  standalone under QEMU; this backend does not yet link it.
+  standalone under QEMU. `lang build --backend=arm64 --runtime=shared` (or
+  `--link-runtime`) opts into linking that shared runtime plus a fixed-name
+  adapter object (`src/runtime/librt_arm64.S` assembled with
+  `aarch64-linux-gnu-as`/`clang`, linked with `aarch64-linux-gnu-ld`/`ld.lld`
+  or `LANG_RUNTIME_LD`) and exposes all 143 `lang_rt_*` symbols; the default
+  remains the self-contained inline runtime and `tests/runtime/
+  test_shared_runtime.py` skips AArch64 execution cleanly without cross-tools
+  and QEMU.
 - Features not lowered by the shared frontend/IR (generics, defer, array
   returns, etc.) have the same limitations as the direct x86-64 backend.

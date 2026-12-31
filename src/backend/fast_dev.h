@@ -113,6 +113,15 @@ int fast_dev_emit_object_ex(const LangIrModule *mod, int include_startup,
                             uint8_t **out_buf, size_t *out_len,
                             LangIrIssueList *issues);
 
+/* Object emission with an explicit runtime linkage choice.  With
+ * `shared_runtime != 0` the inline alloc/print/string-concat helpers are
+ * omitted and resolved through the shared librt adapter object linked by the
+ * build pipeline; `shared_runtime == 0` is the inline default. */
+int fast_dev_emit_object_runtime(const LangIrModule *mod,
+                                 int include_startup, int shared_runtime,
+                                 uint8_t **out_buf, size_t *out_len,
+                                 LangIrIssueList *issues);
+
 /* Emit deterministic GAS (AT&T) assembly text for `mod` into `out`.  The
  * output includes `.text` with all symbols, `.rodata`/`.data`/`.bss` with
  * symbolic relocations (`call sym`, `.long sym - . - 4`, `.quad sym`) and a

@@ -70,6 +70,16 @@ int direct_x64_emit_object_ex(const LangIrModule *mod, int include_startup,
                               uint8_t **out_buf, size_t *out_len,
                               LangIrIssueList *issues);
 
+/* Object emission with an explicit runtime linkage choice.  With
+ * `shared_runtime != 0` the inline alloc/print/string-concat helpers are not
+ * emitted; callers resolve `__lang_rt_*` through the shared librt adapter
+ * object linked by the build pipeline (the default 0 emits self-contained
+ * inline helpers exactly like direct_x64_emit_object_ex). */
+int direct_x64_emit_object_runtime(const LangIrModule *mod,
+                                   int include_startup, int shared_runtime,
+                                   uint8_t **out_buf, size_t *out_len,
+                                   LangIrIssueList *issues);
+
 /* Emit a runnable freestanding ELF64 executable (ET_EXEC) for `mod`. */
 int direct_x64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                                size_t *out_len, LangIrIssueList *issues);

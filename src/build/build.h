@@ -34,6 +34,24 @@ int lang_emit_llvm_file_opts_path(const char *path, int opt_level, int json,
                                   int min_size, const char *out_path);
 int lang_build_llvm_file(const char *path, const char *out_path, int opt_level,
                          int json);
+/* Runtime linkage mode for executable builds of the direct x86-64, AArch64
+ * and fast backends.  LANG_RUNTIME_INLINE (0) keeps the default self-contained
+ * inline syscall helpers and emits the standalone output unchanged.
+ * LANG_RUNTIME_SHARED (1) suppresses those helpers, assembles the target
+ * shared librt (src/runtime/librt_x64.S or librt_arm64.S) to a fixed-name
+ * object, links the shared ABI v5 lang_rt_* surface plus a fixed-name adapter
+ * object into the executable and exposes all 143 runtime symbols. */
+#define LANG_RUNTIME_INLINE 0
+#define LANG_RUNTIME_SHARED 1
+int lang_build_direct_file_runtime(const char *path, const char *out_path,
+                                   int opt_level, int json, int min_size,
+                                   int runtime_mode);
+int lang_build_arm64_file_runtime(const char *path, const char *out_path,
+                                  int opt_level, int json, int min_size,
+                                  int runtime_mode);
+int lang_build_fast_file_runtime(const char *path, const char *out_path,
+                                 int opt_level, int json, int min_size,
+                                 int runtime_mode);
 int lang_build_fast_file(const char *path, const char *out_path, int opt_level,
                          int json, int min_size);
 int lang_emit_fast_asm_file_opts_path(const char *path, int opt_level,

@@ -26,6 +26,20 @@ FFI ABI target and benchmark competitor.
   function/constant sections and reports deterministic `DirectX64SizeStats`;
   `--emit=obj` emits per-function/per-constant sections so `lang link
   --gc-sections` / `--icf` / `--min-size` can collect/fold them;
+- `--runtime=inline|shared` (executable builds with `--backend=direct`,
+  `arm64`, or `fast`; default `inline`). `--runtime=shared` (synonym
+  `--link-runtime`) suppresses the inline allocator/print/string-concat
+  helpers and links the shared ABI v5 runtime (`src/runtime/librt_x64.S` or
+  `src/runtime/librt_arm64.S`) plus a fixed-name adapter object into the
+  executable, exposing all 143 `lang_rt_*` symbols including concurrency,
+  allocation, trap, print, string and checked-arithmetic entry points. The
+  runtime and adapter are assembled/installed with deterministic fixed names
+  through `as`/`clang` (`LANG_RUNTIME_AS` overrides) and, for x86-64, the
+  built-in ELF linker; AArch64 shared linking uses `aarch64-linux-gnu-ld` or
+  `ld.lld` (`LANG_RUNTIME_LD` overrides). The flag is rejected for `--emit`
+  builds and invalid with `--runtime=inline` for `--backend=llvm`; missing
+  tools/sources fail cleanly with a diagnostic naming the missing tool or
+  `LANG_RUNTIME_SRC`;
 - `-O0..-O3` (IR optimizer for `-O1+`; LLVM optimization level for the
   `llvm` backend). `--emit=ir` defaults to `-O1` when no `-O` flag is given;
   other emit/build modes default to `-O0`;
@@ -107,6 +121,15 @@ int lang_emit_llvm_file_opts(const char *path, int opt_level, int json,
 int lang_emit_llvm_file_opts_path(const char *path, int opt_level, int json,
                                   int min_size, const char *out_path);
 /* Direct/arm64 emit `_opts` and `_opts_path` variants follow the same shape. */
+int lang_build_direct_file_runtime(const char *path, const char *out_path,
+                                   int opt_level, int json, int min_size,
+                                   int runtime_mode); /* LANG_RUNTIME_* */
+int lang_build_arm64_file_runtime(const char *path, const char *out_path,
+                                  int opt_level, int json, int min_size,
+                                  int runtime_mode);
+int lang_build_fast_file_runtime(const char *path, const char *out_path,
+                                 int opt_level, int json, int min_size,
+                                 int runtime_mode);
 /* Legacy wrappers kept for the CLI: default optimization level 1. */
 int lang_emit_ir_file(const char *path, int json);
 int lang_run_native_file(const char *path, int json);
@@ -148,6 +171,8 @@ source file
   -> direct x86-64 backend        (default: asm/obj/freestanding ELF64)
      or LLVM pipeline             (--backend=llvm: emit IR, assemble
                                    src/runtime/librt_x64.S, clang -O<n>)
+     or --runtime=shared          (direct/arm64/fast: emit object, assemble
+                                   librt_x64.S/librt_arm64.S, link adapter)
 ```
 
 ## Typed IR
@@ -466,7 +491,8 @@ to a fixed-name object.
   `librt_llvm.ll` with work-stealing per-worker task queues and extended 65536-slot handle tables and tests under
   `tests/runtime/` (including a best-effort pthread/TSan protocol harness).
   The LLVM backend links this shared runtime (`librt_x64.S`) into every
-  executable; the direct backend still emits inline syscall helpers.
+  executable; the direct/fast/ARM64 backends default to inline syscall
+  helpers and can opt into the shared runtime with `--runtime=shared`.
 - `src/runtime/librt_arm64.S` is the AArch64 Linux implementation of the
   same ABI v5 surface (all 143 symbols, no undefined symbols): freestanding
   GNU-as-compatible AArch64 assembly using raw Linux syscalls, `tpidr_el0`
@@ -478,9 +504,13 @@ to a fixed-name object.
   `tests/runtime/selftest_arm64.S` verify symbol parity, ELF type/machine,
   and runtime behavior under `qemu-aarch64-static`/`qemu-aarch64`; the test
   skips cleanly when an AArch64 assembler/linker or QEMU is unavailable and
-  is wired into `scripts/gate.sh`. The direct ARM64 backend and LLVM
-  pipeline do not yet select this runtime (the direct backend emits its own
-  inline syscall helpers).
+  is wired into `scripts/gate.sh`. The direct ARM64 backend defaults to its
+  inline syscall helpers and selects this runtime with
+  `lang build --backend=arm64 --runtime=shared` when an AArch64 assembler
+  and linker are available; the LLVM pipeline selects its target runtime
+  automatically. `tests/runtime/test_shared_runtime.py` covers the x86-64
+  and AArch64 shared-runtime build modes and skips AArch64 cleanly without
+  cross-tools/QEMU.
 - `src/backend/arm64_direct.{h,c}` is the direct AArch64 backend
   (`direct_arm64_emit_asm/object/executable` and
   `direct_arm64_analyze_module`) used by `--backend=arm64`, with Linux
@@ -629,14 +659,24 @@ lowers functions reachable from `main`.
   LLVM builds assemble the shared runtime to a fixed-name object inside the
   build work directory so temp object names do not leak into symbol tables.
 - `src/runtime/librt` ABI v5 is linked into every LLVM backend executable
-  (and tested standalone by `tests/runtime/`); `librt_x64.S` targets x86-64
+  and tested standalone by `tests/runtime/`. `librt_x64.S` targets x86-64
   Linux and `librt_arm64.S` implements the same 143-symbol surface for
-  AArch64 Linux (currently validated standalone under QEMU and not yet
-  selected by the build pipelines). The direct, ARM64 and fast backends emit
-  self-contained equivalent freestanding syscall helpers so their standalone
-  ELF output needs no external runtime object. The concurrency ABI is
-  available to programs linked with `librt`; Lang source syntax for
-  concurrency remains a frontend item (`#76`-`#81`).
+  AArch64 Linux. The direct, ARM64 and fast backends keep self-contained
+  inline syscall helpers as the default so standalone ELF output needs no
+  external runtime object; `lang build --runtime=shared` (or
+  `--link-runtime`) opts into linking the shared runtime instead. In shared
+  mode allocator/print/string-concat helpers are served by `librt` through a
+  deterministic fixed-name adapter object and all 143 ABI v5 symbols
+  (including concurrency/tasks/threads, trap, string and checked-arithmetic
+  entry points) are resolved in the final executable. Inline memory-only
+  string equality/ordering loops and trap/checked-arithmetic guard sites
+  remain in the emitted code for exact standalone semantics, while the
+  equivalent `lang_rt_*` symbols are linked and callable. x86-64 shared
+  builds use GNU `as` or `clang` plus the built-in linker; AArch64 shared
+  builds additionally need an AArch64 linker (`aarch64-linux-gnu-ld` or
+  `ld.lld`), and `tests/runtime/test_shared_runtime.py` skips AArch64
+  execution cleanly when those tools or QEMU are unavailable. Lang source
+  syntax for concurrency remains a frontend item (`#76`-`#81`).
 - Signed shift/overflow corner cases follow checked semantics where
   implemented; floating-point fast-math is never enabled.
 
@@ -659,7 +699,8 @@ concat/`+`/len/index/comparison/`for`, string bounds trap `R0001`, assert
 failure runtime error, compound assignments, and `lang_run_native_file`.
 Backend foundations have dedicated Python test suites under `tests/backend/`
 and `tests/runtime/` (including `test_librt_arm64.py` for the AArch64 shared
-runtime, which skips cleanly without an AArch64 toolchain/QEMU); in
+runtime and `test_shared_runtime.py` for direct/fast/ARM64 shared-runtime
+linking, both of which skip cleanly without an AArch64 toolchain/QEMU); in
 particular `test_direct_ssa_dwarf.py` covers SSA
 allocation, `.debug_line` zero-code/end clamping, richer `.debug_info`
 (types, parameters, locals, declarations, lexical blocks), `.eh_frame`/

@@ -211,8 +211,10 @@ the direct-vs-ARM64 QEMU parity suite. See
 `docs/arm64-direct.md` and `docs/build.md` for the current feature set and
 limitations.
 
-Remaining ARM64 limitations are tracked in `docs/arm64-direct.md`: no ARM64
-`librt` (atomics/threads/channels), no dynamic linking/PIE, and an internal
-call convention that still passes `f64` values as raw bits in `x` registers
-rather than AAPCS64 `v` registers (the arithmetic itself is hardware scalar
-FP/SIMD).
+Remaining ARM64 limitations are tracked in `docs/arm64-direct.md`: inline
+codegen does not implement atomics/threads/channels (the optional
+`lang build --backend=arm64 --runtime=shared` mode links
+`src/runtime/librt_arm64.S` and exposes the ABI v5 concurrency surface), no
+dynamic linking/PIE, and an internal call convention that still passes `f64`
+values as raw bits in `x` registers rather than AAPCS64 `v` registers (the
+arithmetic itself is hardware scalar FP/SIMD).

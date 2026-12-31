@@ -55,6 +55,16 @@ int direct_arm64_emit_object_ex(const LangIrModule *mod, int include_startup,
                                 uint8_t **out_buf, size_t *out_len,
                                 LangIrIssueList *issues);
 
+/* Object emission with an explicit runtime linkage choice.  With
+ * `shared_runtime != 0` the inline alloc/memcpy/print/string-concat helpers
+ * are omitted and resolved through the shared librt adapter object linked by
+ * the build pipeline; `shared_runtime == 0` is the inline default. */
+int direct_arm64_emit_object_runtime(const LangIrModule *mod,
+                                     int include_startup,
+                                     int shared_runtime, uint8_t **out_buf,
+                                     size_t *out_len,
+                                     LangIrIssueList *issues);
+
 /* Emit a runnable freestanding ELF64 AArch64 executable (ET_EXEC). */
 int direct_arm64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                                  size_t *out_len, LangIrIssueList *issues);

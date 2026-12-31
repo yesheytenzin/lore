@@ -290,6 +290,7 @@ typedef struct CodeSeg {
 } CodeSeg;
 
 typedef struct Cg {
+  int shared_runtime; /* call shared librt ABI helpers instead of inline ones */
   Buf code;
   Buf text;
   Buf secs[SEC_COUNT];
@@ -6488,15 +6489,19 @@ static void emit_rt_str_concat(Cg *cg) {
 }
 
 static void emit_runtime_helpers(Cg *cg) {
-  emit_rt_alloc(cg);
-  emit_rt_print_u64(cg);
-  emit_rt_print_i64(cg);
-  emit_rt_print_u32(cg);
-  emit_rt_print_i32(cg);
-  emit_rt_print_bool(cg);
+  if (!cg->shared_runtime) {
+    emit_rt_alloc(cg);
+    emit_rt_print_u64(cg);
+    emit_rt_print_i64(cg);
+    emit_rt_print_u32(cg);
+    emit_rt_print_i32(cg);
+    emit_rt_print_bool(cg);
+    emit_rt_str_concat(cg);
+  }
+  /* Memory-only string comparison helpers have no shared ABI counterpart
+   * and stay inline in both modes. */
   emit_rt_str_eq(cg);
   emit_rt_str_cmp(cg);
-  emit_rt_str_concat(cg);
 }
 
 static void emit_trap_block(Cg *cg, size_t label, int dsym, size_t len,
@@ -6629,11 +6634,15 @@ static int cg_find_main(const LangIrModule *mod) {
 /* Build code/data for `mod`.  `need_main` requires a non-extern main and
  * `emit_startup` emits the strong `_start` entry sequence (which also
  * requires main).  Objects pass 0/0 so library modules without main are
- * accepted and no startup symbol is injected by default. */
+ * accepted and no startup symbol is injected by default.  `shared_runtime`
+ * suppresses the inline alloc/print/string helpers whose ABI is provided by
+ * the linked shared librt adapter object. */
 static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
-                    Cg *cg, int need_main, int emit_startup) {
+                    Cg *cg, int need_main, int emit_startup,
+                    int shared_runtime) {
   memset(cg, 0, sizeof(*cg));
   cg->issues = issues;
+  cg->shared_runtime = shared_runtime;
   int main_idx = cg_find_main(mod);
   if ((need_main || emit_startup) && main_idx < 0) {
     (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
@@ -8413,7 +8422,7 @@ int direct_x64_emit_executable_min_size_ex(const LangIrModule *mod,
   }
 #endif
   Cg cg;
-  if (cg_build(mod, issues, &cg, 1, 1) != 0) {
+  if (cg_build(mod, issues, &cg, 1, 1, 0) != 0) {
     return 1;
   }
   int rc = 1;
@@ -8940,7 +8949,7 @@ int direct_x64_emit_asm(const LangIrModule *mod, FILE *out,
     return 1;
   }
   Cg cg;
-  if (cg_build(mod, issues, &cg, 1, 1) != 0) {
+  if (cg_build(mod, issues, &cg, 1, 1, 0) != 0) {
     return 1;
   }
   int rc = cg_write_asm(&cg, out);
@@ -8962,7 +8971,7 @@ int direct_x64_emit_object_ex(const LangIrModule *mod, int include_startup,
   *out_len = 0;
   Cg cg;
   if (cg_build(mod, issues, &cg, include_startup ? 1 : 0,
-               include_startup ? 1 : 0) != 0) {
+               include_startup ? 1 : 0, 0) != 0) {
     return 1;
   }
   int rc = cg_write_object(&cg, out_buf, out_len);
@@ -8975,6 +8984,25 @@ int direct_x64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
   return direct_x64_emit_object_ex(mod, 0, out_buf, out_len, issues);
 }
 
+int direct_x64_emit_object_runtime(const LangIrModule *mod,
+                                   int include_startup, int shared_runtime,
+                                   uint8_t **out_buf, size_t *out_len,
+                                   LangIrIssueList *issues) {
+  if (mod == NULL || out_buf == NULL || out_len == NULL) {
+    return 1;
+  }
+  *out_buf = NULL;
+  *out_len = 0;
+  Cg cg;
+  if (cg_build(mod, issues, &cg, include_startup ? 1 : 0,
+               include_startup ? 1 : 0, shared_runtime ? 1 : 0) != 0) {
+    return 1;
+  }
+  int rc = cg_write_object(&cg, out_buf, out_len);
+  cg_free(&cg);
+  return rc;
+}
+
 int direct_x64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                                size_t *out_len, LangIrIssueList *issues) {
   if (mod == NULL || out_buf == NULL || out_len == NULL) {
@@ -8983,7 +9011,7 @@ int direct_x64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
   *out_buf = NULL;
   *out_len = 0;
   Cg cg;
-  if (cg_build(mod, issues, &cg, 1, 1) != 0) {
+  if (cg_build(mod, issues, &cg, 1, 1, 0) != 0) {
     return 1;
   }
   int rc = cg_write_executable(&cg, out_buf, out_len);

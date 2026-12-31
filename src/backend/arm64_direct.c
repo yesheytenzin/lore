@@ -183,6 +183,7 @@ typedef struct DFunc {
 } DFunc;
 
 typedef struct Cg {
+  int shared_runtime; /* resolve alloc/print/string helpers from shared librt */
   A64Code *code;
   Buf data;
   size_t bss_len;
@@ -4271,16 +4272,20 @@ static void emit_rt_str_concat(Cg *cg) {
  * floating-point runtime helpers are emitted. */
 static void emit_runtime_helpers(Cg *cg, const LangIrModule *mod) {
   emit_rt_init(cg, mod);
-  emit_rt_alloc(cg);
-  emit_rt_memcpy(cg);
-  emit_rt_print_u64(cg);
-  emit_rt_print_i64(cg);
-  emit_rt_print_u32(cg);
-  emit_rt_print_i32(cg);
-  emit_rt_print_bool(cg);
+  if (!cg->shared_runtime) {
+    emit_rt_alloc(cg);
+    emit_rt_memcpy(cg);
+    emit_rt_print_u64(cg);
+    emit_rt_print_i64(cg);
+    emit_rt_print_u32(cg);
+    emit_rt_print_i32(cg);
+    emit_rt_print_bool(cg);
+    emit_rt_str_concat(cg);
+  }
+  /* Memory-only string comparison helpers have no shared ABI counterpart
+   * and stay inline in both modes. */
   emit_rt_str_eq(cg);
   emit_rt_str_cmp(cg);
-  emit_rt_str_concat(cg);
 }
 
 static void emit_trap_block(Cg *cg, A64Label label, const char *msg_symbol,
@@ -4382,9 +4387,11 @@ static int cg_find_main(const LangIrModule *mod) {
 }
 
 static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
-                    Cg *cg, int need_main, int emit_startup) {
+                    Cg *cg, int need_main, int emit_startup,
+                    int shared_runtime) {
   memset(cg, 0, sizeof(*cg));
   cg->issues = issues;
+  cg->shared_runtime = shared_runtime;
   cg->source_path = mod != NULL ? mod->source_path : NULL;
   int main_idx = cg_find_main(mod);
   if ((need_main || emit_startup) && main_idx < 0) {
@@ -5011,7 +5018,7 @@ int direct_arm64_emit_asm(const LangIrModule *mod, FILE *out,
     return 1;
   }
   Cg cg;
-  if (cg_build(mod, issues, &cg, 1, 1) != 0) {
+  if (cg_build(mod, issues, &cg, 1, 1, 0) != 0) {
     return 1;
   }
   int rc = cg_write_asm(&cg, out);
@@ -5033,7 +5040,7 @@ int direct_arm64_emit_object_ex(const LangIrModule *mod, int include_startup,
   *out_len = 0;
   Cg cg;
   if (cg_build(mod, issues, &cg, include_startup ? 1 : 0,
-               include_startup ? 1 : 0) != 0) {
+               include_startup ? 1 : 0, 0) != 0) {
     return 1;
   }
   int rc = cg_write_object(&cg, out_buf, out_len);
@@ -5046,6 +5053,26 @@ int direct_arm64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
   return direct_arm64_emit_object_ex(mod, 0, out_buf, out_len, issues);
 }
 
+int direct_arm64_emit_object_runtime(const LangIrModule *mod,
+                                     int include_startup,
+                                     int shared_runtime, uint8_t **out_buf,
+                                     size_t *out_len,
+                                     LangIrIssueList *issues) {
+  if (mod == NULL || out_buf == NULL || out_len == NULL) {
+    return 1;
+  }
+  *out_buf = NULL;
+  *out_len = 0;
+  Cg cg;
+  if (cg_build(mod, issues, &cg, include_startup ? 1 : 0,
+               include_startup ? 1 : 0, shared_runtime ? 1 : 0) != 0) {
+    return 1;
+  }
+  int rc = cg_write_object(&cg, out_buf, out_len);
+  cg_free(&cg);
+  return rc;
+}
+
 int direct_arm64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                                  size_t *out_len, LangIrIssueList *issues) {
   if (mod == NULL || out_buf == NULL || out_len == NULL) {
@@ -5054,7 +5081,7 @@ int direct_arm64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
   *out_buf = NULL;
   *out_len = 0;
   Cg cg;
-  if (cg_build(mod, issues, &cg, 1, 1) != 0) {
+  if (cg_build(mod, issues, &cg, 1, 1, 0) != 0) {
     return 1;
   }
   int rc = cg_write_executable(&cg, out_buf, out_len);

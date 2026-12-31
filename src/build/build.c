@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "build.h"
+#include "link_pipeline.h"
 #include "llvm_pipeline.h"
 
 #include "../codegen/emit_llvm.h"
@@ -16,6 +17,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -648,6 +650,878 @@ static int make_temp_path(const char *dir, const char *prefix, char **out) {
   return 0;
 }
 
+
+/* ---------------------------------------------------------------------- */
+/* Shared-runtime optional linkage (librt_x64.S / librt_arm64.S)          */
+/* ---------------------------------------------------------------------- */
+
+#define LANG_RT_PATH_MAX 4096
+
+static int wait_child_retry(pid_t pid, int *status);
+
+static int rt_path_readable(const char *path) {
+  if (path == NULL || path[0] == '\0') {
+    return 0;
+  }
+  struct stat st;
+  return stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+         access(path, R_OK) == 0;
+}
+
+static int rt_path_executable(const char *path) {
+  if (path == NULL || path[0] == '\0') {
+    return 0;
+  }
+  struct stat st;
+  return stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+         access(path, X_OK) == 0;
+}
+
+static int rt_join_path(const char *dir, const char *name, char *out,
+                        size_t cap) {
+  size_t dl = strlen(dir);
+  size_t nl = strlen(name);
+  int slash = !(dl > 0u && dir[dl - 1u] == '/');
+  if (dl + (size_t)slash + nl + 1u > cap) {
+    return -1;
+  }
+  memcpy(out, dir, dl);
+  size_t pos = dl;
+  if (slash) {
+    out[pos++] = '/';
+  }
+  memcpy(out + pos, name, nl + 1u);
+  return 0;
+}
+
+static int rt_try_runtime_under(const char *dir, const char *rel, char *out,
+                                size_t cap) {
+  return rt_join_path(dir, rel, out, cap) == 0 && rt_path_readable(out);
+}
+
+static int rt_try_runtime_ancestors(const char *start, const char *rel,
+                                    char *out, size_t cap) {
+  if (start == NULL || start[0] == '\0') {
+    return 0;
+  }
+  char dir[LANG_RT_PATH_MAX];
+  size_t len = strlen(start);
+  if (len == 0u || len >= sizeof(dir)) {
+    return 0;
+  }
+  memcpy(dir, start, len + 1u);
+  for (;;) {
+    if (rt_try_runtime_under(dir, rel, out, cap)) {
+      return 1;
+    }
+    char *slash = strrchr(dir, '/');
+    if (slash == NULL) {
+      break;
+    }
+    if (slash == dir) {
+      slash[1] = '\0';
+      if (rt_try_runtime_under(dir, rel, out, cap)) {
+        return 1;
+      }
+      break;
+    }
+    *slash = '\0';
+  }
+  return 0;
+}
+
+static int resolve_shared_runtime_source(int arm64, char *out, size_t cap) {
+  const char *env = getenv("LANG_RUNTIME_SRC");
+  if (env != NULL && env[0] != '\0') {
+    if (rt_path_readable(env) && strlen(env) < cap) {
+      memcpy(out, env, strlen(env) + 1u);
+      return 1;
+    }
+    fprintf(stderr,
+            "lang: error: LANG_RUNTIME_SRC='%s' is not a readable runtime "
+            "source\n",
+            env);
+    return 0;
+  }
+  const char *rel = arm64 ? "src/runtime/librt_arm64.S"
+                          : "src/runtime/librt_x64.S";
+  char resolved[LANG_RT_PATH_MAX];
+  const char *src = __FILE__;
+  if (realpath(__FILE__, resolved) != NULL) {
+    src = resolved;
+  }
+  char exe[LANG_RT_PATH_MAX];
+  char cwd[LANG_RT_PATH_MAX];
+  int found = 0;
+  /* compiled source path ancestors */
+  if (!found && strlen(src) < sizeof(resolved)) {
+    char dir[LANG_RT_PATH_MAX];
+    memcpy(dir, src, strlen(src) + 1u);
+    char *slash = strrchr(dir, '/');
+    if (slash != NULL) {
+      *slash = '\0';
+      found = rt_try_runtime_ancestors(dir, rel, out, cap);
+    }
+  }
+  if (!found && getcwd(cwd, sizeof(cwd)) != NULL) {
+    found = rt_try_runtime_ancestors(cwd, rel, out, cap);
+  }
+  if (!found) {
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1u);
+    if (n > 0) {
+      exe[(size_t)n] = '\0';
+      char *slash = strrchr(exe, '/');
+      if (slash != NULL) {
+        *slash = '\0';
+        found = rt_try_runtime_ancestors(exe, rel, out, cap);
+      }
+    }
+  }
+  if (!found) {
+    fprintf(stderr,
+            "lang: error: cannot locate shared runtime source '%s' "
+            "(set LANG_RUNTIME_SRC)\n",
+            rel);
+    return 0;
+  }
+  return 1;
+}
+
+static char *rt_find_executable(const char *name) {
+  if (name == NULL || name[0] == '\0') {
+    return NULL;
+  }
+  if (strchr(name, '/') != NULL) {
+    if (rt_path_executable(name)) {
+      return strdup(name);
+    }
+    return NULL;
+  }
+  const char *path = getenv("PATH");
+  if (path == NULL) {
+    path = "/usr/local/bin:/usr/bin:/bin";
+  }
+  const char *p = path;
+  while (*p != '\0') {
+    const char *colon = strchr(p, ':');
+    size_t len = colon != NULL ? (size_t)(colon - p) : strlen(p);
+    const char *seg = p;
+    size_t seglen = len;
+    if (seglen == 0u) {
+      seg = ".";
+      seglen = 1u;
+    }
+    size_t nl = strlen(name);
+    char *cand = (char *)malloc(seglen + 1u + nl + 1u);
+    if (cand == NULL) {
+      return NULL;
+    }
+    memcpy(cand, seg, seglen);
+    cand[seglen] = '/';
+    memcpy(cand + seglen + 1u, name, nl + 1u);
+    if (rt_path_executable(cand)) {
+      return cand;
+    }
+    free(cand);
+    if (colon == NULL) {
+      break;
+    }
+    p = colon + 1;
+  }
+  return NULL;
+}
+
+static int rt_is_clang(const char *path) {
+  const char *base = strrchr(path, '/');
+  base = base != NULL ? base + 1 : path;
+  return strstr(base, "clang") != NULL;
+}
+
+/* Resolve an assembler: kind 1 = GNU as, kind 2 = clang integrated. */
+static char *rt_resolve_assembler(int arm64, int *kind) {
+  const char *explicit_env = getenv("LANG_RUNTIME_AS");
+  if (explicit_env != NULL && explicit_env[0] != '\0') {
+    char *p = rt_find_executable(explicit_env);
+    if (p == NULL) {
+      fprintf(stderr,
+              "lang: error: LANG_RUNTIME_AS='%s' is not executable\n",
+              explicit_env);
+      return NULL;
+    }
+    *kind = rt_is_clang(p) ? 2 : 1;
+    return p;
+  }
+  if (!arm64) {
+    const char *as_env = getenv("AS");
+    if (as_env != NULL && as_env[0] != '\0') {
+      char *p = rt_find_executable(as_env);
+      if (p != NULL) {
+        *kind = rt_is_clang(p) ? 2 : 1;
+        return p;
+      }
+    }
+    char *p = rt_find_executable("as");
+    if (p != NULL && !rt_is_clang(p)) {
+      *kind = 1;
+      return p;
+    }
+    free(p);
+  } else {
+    char *p = rt_find_executable("aarch64-linux-gnu-as");
+    if (p != NULL) {
+      *kind = 1;
+      return p;
+    }
+  }
+  const char *clang_env = getenv("CLANG");
+  char *clang = NULL;
+  if (clang_env != NULL && clang_env[0] != '\0') {
+    clang = rt_find_executable(clang_env);
+  }
+  if (clang == NULL) {
+    clang = rt_find_executable("clang");
+  }
+  if (clang != NULL) {
+    *kind = 2;
+    return clang;
+  }
+  return NULL;
+}
+
+typedef struct RtArgs {
+  char *v[20];
+  size_t n;
+  int oom;
+} RtArgs;
+
+static void rt_args_add(RtArgs *a, const char *s) {
+  if (a->oom || a->n + 1u >= sizeof(a->v) / sizeof(a->v[0])) {
+    a->oom = 1;
+    return;
+  }
+  char *dup = strdup(s);
+  if (dup == NULL) {
+    a->oom = 1;
+    return;
+  }
+  a->v[a->n++] = dup;
+  a->v[a->n] = NULL;
+}
+
+static void rt_args_free(RtArgs *a) {
+  for (size_t i = 0; i < a->n; i++) {
+    free(a->v[i]);
+  }
+  memset(a, 0, sizeof(*a));
+}
+
+/* Returns 0 on exit 0, 1 on failed child, 2 on exec/fork failure. */
+static int rt_run_tool(char *const *argv) {
+  if (argv == NULL || argv[0] == NULL) {
+    return 2;
+  }
+  pid_t pid = fork();
+  if (pid < 0) {
+    fprintf(stderr, "lang: error: fork failed: %s\n", strerror(errno));
+    return 2;
+  }
+  if (pid == 0) {
+    (void)setenv("LC_ALL", "C", 1);
+    (void)setenv("LANG", "C", 1);
+    (void)setenv("TZ", "UTC", 1);
+    (void)setenv("SOURCE_DATE_EPOCH", "0", 1);
+    execv(argv[0], argv);
+    _exit(127);
+  }
+  int status = 0;
+  if (wait_child_retry(pid, &status) != 0) {
+    fprintf(stderr, "lang: error: waitpid failed: %s\n", strerror(errno));
+    return 2;
+  }
+  if (WIFEXITED(status)) {
+    int code = WEXITSTATUS(status);
+    if (code == 0) {
+      return 0;
+    }
+    if (code == 127) {
+      fprintf(stderr, "lang: error: cannot execute '%s'\n", argv[0]);
+      return 2;
+    }
+    return 1;
+  }
+  if (WIFSIGNALED(status)) {
+    fprintf(stderr, "lang: error: '%s' terminated by signal %d\n", argv[0],
+            WTERMSIG(status));
+    return 1;
+  }
+  return 1;
+}
+
+static int rt_write_text_file(const char *path, const char *text) {
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) {
+    fprintf(stderr, "lang: error: cannot create '%s': %s\n", path,
+            strerror(errno));
+    return 2;
+  }
+  size_t len = strlen(text);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, text + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      fprintf(stderr, "lang: error: failed writing '%s': %s\n", path,
+              strerror(errno));
+      (void)close(fd);
+      (void)unlink(path);
+      return 2;
+    }
+    off += (size_t)n;
+  }
+  if (close(fd) != 0) {
+    fprintf(stderr, "lang: error: failed closing '%s': %s\n", path,
+            strerror(errno));
+    (void)unlink(path);
+    return 2;
+  }
+  return 0;
+}
+
+static int rt_write_binary_file(const char *path, const uint8_t *data,
+                                size_t len) {
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) {
+    fprintf(stderr, "lang: error: cannot create '%s': %s\n", path,
+            strerror(errno));
+    return 2;
+  }
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, data + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      fprintf(stderr, "lang: error: failed writing '%s': %s\n", path,
+              strerror(errno));
+      (void)close(fd);
+      (void)unlink(path);
+      return 2;
+    }
+    off += (size_t)n;
+  }
+  if (close(fd) != 0) {
+    fprintf(stderr, "lang: error: failed closing '%s': %s\n", path,
+            strerror(errno));
+    (void)unlink(path);
+    return 2;
+  }
+  return 0;
+}
+
+static int rt_make_workdir(char **out) {
+  const char *base = temp_dir();
+  static const char suffix[] = "lang-rt-XXXXXX";
+  size_t need = strlen(base) + 1u + sizeof(suffix) + 1u;
+  char *tmpl = (char *)malloc(need);
+  if (tmpl == NULL) {
+    return -1;
+  }
+  (void)snprintf(tmpl, need, "%s%s%s", base,
+                 (base[0] != '\0' && base[strlen(base) - 1u] == '/') ? ""
+                                                                    : "/",
+                 suffix);
+  if (mkdtemp(tmpl) == NULL) {
+    int saved = errno;
+    free(tmpl);
+    errno = saved;
+    return -1;
+  }
+  *out = tmpl;
+  return 0;
+}
+
+static void rt_remove_workfile(const char *dir, const char *name) {
+  char path[LANG_RT_PATH_MAX];
+  if (rt_join_path(dir, name, path, sizeof(path)) == 0) {
+    (void)unlink(path);
+  }
+}
+
+/* Fixed-name adapter object sources: the backends keep inline memory-only
+ * helpers but forward alloc/print/string helpers through these shims into
+ * the shared ABI v5 runtime (lang_rt_*). */
+static const char kRtWrapX64[] =
+    ".text\n"
+    ".globl __lang_rt_alloc\n"
+    ".type __lang_rt_alloc,@function\n"
+    "__lang_rt_alloc:\n"
+    "  subq $8, %rsp\n"
+    "  call lang_rt_alloc\n"
+    "  addq $8, %rsp\n"
+    "  testq %rax, %rax\n"
+    "  jnz .L__rt_alloc_ok\n"
+    "  leaq .L__rt_msg_oom(%rip), %rdi\n"
+    "  jmp lang_rt_fatal\n"
+    ".L__rt_alloc_ok:\n"
+    "  ret\n"
+    ".size __lang_rt_alloc, .-__lang_rt_alloc\n"
+    ".globl __lang_rt_print_u64\n"
+    ".type __lang_rt_print_u64,@function\n"
+    "__lang_rt_print_u64:\n"
+    "  jmp lang_rt_print_u64\n"
+    ".size __lang_rt_print_u64, .-__lang_rt_print_u64\n"
+    ".globl __lang_rt_print_i64\n"
+    ".type __lang_rt_print_i64,@function\n"
+    "__lang_rt_print_i64:\n"
+    "  jmp lang_rt_print_i64\n"
+    ".size __lang_rt_print_i64, .-__lang_rt_print_i64\n"
+    ".globl __lang_rt_print_u32\n"
+    ".type __lang_rt_print_u32,@function\n"
+    "__lang_rt_print_u32:\n"
+    "  jmp lang_rt_print_u32\n"
+    ".size __lang_rt_print_u32, .-__lang_rt_print_u32\n"
+    ".globl __lang_rt_print_i32\n"
+    ".type __lang_rt_print_i32,@function\n"
+    "__lang_rt_print_i32:\n"
+    "  jmp lang_rt_print_i32\n"
+    ".size __lang_rt_print_i32, .-__lang_rt_print_i32\n"
+    ".globl __lang_rt_print_bool\n"
+    ".type __lang_rt_print_bool,@function\n"
+    "__lang_rt_print_bool:\n"
+    "  jmp lang_rt_print_bool\n"
+    ".size __lang_rt_print_bool, .-__lang_rt_print_bool\n"
+    ".globl __lang_rt_str_concat\n"
+    ".type __lang_rt_str_concat,@function\n"
+    "__lang_rt_str_concat:\n"
+    "  pushq %rbx\n"
+    "  pushq %r12\n"
+    "  pushq %r13\n"
+    "  movq %rdi, %rbx\n"
+    "  movq %rsi, %r12\n"
+    "  movq 0(%rbx), %rdi\n"
+    "  movq 8(%rbx), %rsi\n"
+    "  movq 0(%r12), %rdx\n"
+    "  movq 8(%r12), %rcx\n"
+    "  call lang_rt_str_concat\n"
+    "  movq %rax, %r13\n"
+    "  movq %rdx, %r12\n"
+    "  movq $16, %rdi\n"
+    "  call lang_rt_alloc\n"
+    "  testq %rax, %rax\n"
+    "  jz .L__rt_concat_oom\n"
+    "  movq %r13, 0(%rax)\n"
+    "  movq %r12, 8(%rax)\n"
+    "  popq %r13\n"
+    "  popq %r12\n"
+    "  popq %rbx\n"
+    "  ret\n"
+    ".L__rt_concat_oom:\n"
+    "  leaq .L__rt_msg_oom(%rip), %rdi\n"
+    "  call lang_rt_fatal\n"
+    "  ud2\n"
+    ".size __lang_rt_str_concat, .-__lang_rt_str_concat\n"
+    ".section .rodata\n"
+    ".L__rt_msg_oom:\n"
+    "  .asciz \"out of memory\"\n"
+    ".section .note.GNU-stack,\"\",@progbits\n";
+
+static const char kRtWrapArm64[] =
+    ".text\n"
+    ".globl __lang_rt_alloc\n"
+    ".type __lang_rt_alloc,%function\n"
+    "__lang_rt_alloc:\n"
+    "  stp x29, x30, [sp, #-16]!\n"
+    "  mov x29, sp\n"
+    "  bl lang_rt_alloc\n"
+    "  cbz x0, .L__rt_alloc_oom\n"
+    "  ldp x29, x30, [sp], #16\n"
+    "  ret\n"
+    ".L__rt_alloc_oom:\n"
+    "  adrp x0, .L__rt_msg_oom\n"
+    "  add x0, x0, :lo12:.L__rt_msg_oom\n"
+    "  bl lang_rt_fatal\n"
+    "  brk #0\n"
+    ".size __lang_rt_alloc, .-__lang_rt_alloc\n"
+    ".globl __lang_rt_memcpy\n"
+    ".type __lang_rt_memcpy,%function\n"
+    "__lang_rt_memcpy:\n"
+    "  b lang_rt_memcpy\n"
+    ".size __lang_rt_memcpy, .-__lang_rt_memcpy\n"
+    ".globl __lang_rt_print_u64\n"
+    ".type __lang_rt_print_u64,%function\n"
+    "__lang_rt_print_u64:\n"
+    "  b lang_rt_print_u64\n"
+    ".size __lang_rt_print_u64, .-__lang_rt_print_u64\n"
+    ".globl __lang_rt_print_i64\n"
+    ".type __lang_rt_print_i64,%function\n"
+    "__lang_rt_print_i64:\n"
+    "  b lang_rt_print_i64\n"
+    ".size __lang_rt_print_i64, .-__lang_rt_print_i64\n"
+    ".globl __lang_rt_print_u32\n"
+    ".type __lang_rt_print_u32,%function\n"
+    "__lang_rt_print_u32:\n"
+    "  b lang_rt_print_u32\n"
+    ".size __lang_rt_print_u32, .-__lang_rt_print_u32\n"
+    ".globl __lang_rt_print_i32\n"
+    ".type __lang_rt_print_i32,%function\n"
+    "__lang_rt_print_i32:\n"
+    "  b lang_rt_print_i32\n"
+    ".size __lang_rt_print_i32, .-__lang_rt_print_i32\n"
+    ".globl __lang_rt_print_bool\n"
+    ".type __lang_rt_print_bool,%function\n"
+    "__lang_rt_print_bool:\n"
+    "  b lang_rt_print_bool\n"
+    ".size __lang_rt_print_bool, .-__lang_rt_print_bool\n"
+    ".globl __lang_rt_str_concat\n"
+    ".type __lang_rt_str_concat,%function\n"
+    "__lang_rt_str_concat:\n"
+    "  stp x29, x30, [sp, #-32]!\n"
+    "  mov x29, sp\n"
+    "  str x0, [sp, #16]\n"
+    "  str x1, [sp, #24]\n"
+    "  ldr x2, [x1]\n"
+    "  ldr x3, [x1, #8]\n"
+    "  ldr x1, [x0, #8]\n"
+    "  ldr x0, [x0]\n"
+    "  bl lang_rt_str_concat\n"
+    "  str x0, [sp, #16]\n"
+    "  str x1, [sp, #24]\n"
+    "  mov x0, #16\n"
+    "  bl lang_rt_alloc\n"
+    "  cbz x0, .L__rt_concat_oom\n"
+    "  ldr x2, [sp, #16]\n"
+    "  ldr x3, [sp, #24]\n"
+    "  str x2, [x0]\n"
+    "  str x3, [x0, #8]\n"
+    "  ldp x29, x30, [sp], #32\n"
+    "  ret\n"
+    ".L__rt_concat_oom:\n"
+    "  adrp x0, .L__rt_msg_oom\n"
+    "  add x0, x0, :lo12:.L__rt_msg_oom\n"
+    "  bl lang_rt_fatal\n"
+    "  brk #0\n"
+    ".size __lang_rt_str_concat, .-__lang_rt_str_concat\n"
+    ".section .rodata\n"
+    ".L__rt_msg_oom:\n"
+    "  .asciz \"out of memory\"\n"
+    ".section .note.GNU-stack,\"\",@progbits\n";
+
+static int rt_assemble_file(int arm64, const char *src, const char *obj,
+                            const char *label) {
+  int kind = 0;
+  char *tool = rt_resolve_assembler(arm64, &kind);
+  if (tool == NULL) {
+    fprintf(stderr,
+            "lang: error: no assembler available for shared runtime '%s' "
+            "(need %s or clang)\n",
+            label, arm64 ? "aarch64-linux-gnu-as" : "as");
+    return 1;
+  }
+  RtArgs a;
+  memset(&a, 0, sizeof(a));
+  rt_args_add(&a, tool);
+  if (kind == 1) {
+    if (!arm64) {
+      rt_args_add(&a, "--64");
+    }
+    rt_args_add(&a, "--fatal-warnings");
+    rt_args_add(&a, "-o");
+    rt_args_add(&a, obj);
+    rt_args_add(&a, src);
+  } else {
+    if (arm64) {
+      rt_args_add(&a, "--target=aarch64-linux-gnu");
+      rt_args_add(&a, "-nostdlib");
+      rt_args_add(&a, "-ffreestanding");
+    }
+    rt_args_add(&a, "-c");
+    rt_args_add(&a, "-x");
+    rt_args_add(&a, "assembler-with-cpp");
+    rt_args_add(&a, "-fno-ident");
+    rt_args_add(&a, "-o");
+    rt_args_add(&a, obj);
+    rt_args_add(&a, src);
+  }
+  int rc = a.oom ? 2 : rt_run_tool(a.v);
+  rt_args_free(&a);
+  if (rc != 0) {
+    fprintf(stderr, "lang: error: failed to assemble %s with '%s'\n", label,
+            tool);
+    free(tool);
+    return rc == 2 ? 2 : 1;
+  }
+  free(tool);
+  if (!rt_path_readable(obj)) {
+    fprintf(stderr, "lang: error: assembler produced no object for %s\n",
+            label);
+    return 1;
+  }
+  return 0;
+}
+
+static int rt_link_arm64_external(const char *dir, const char *prog_obj,
+                                  const char *rt_obj, const char *wrap_obj,
+                                  const char *out_path) {
+  char out_tmp[LANG_RT_PATH_MAX];
+  char prog_path[LANG_RT_PATH_MAX];
+  char rt_path[LANG_RT_PATH_MAX];
+  char wrap_path[LANG_RT_PATH_MAX];
+  if (rt_join_path(dir, "linked.bin", out_tmp, sizeof(out_tmp)) != 0 ||
+      rt_join_path(dir, prog_obj, prog_path, sizeof(prog_path)) != 0 ||
+      rt_join_path(dir, rt_obj, rt_path, sizeof(rt_path)) != 0 ||
+      rt_join_path(dir, wrap_obj, wrap_path, sizeof(wrap_path)) != 0) {
+    fprintf(stderr, "lang: error: temporary path too long\n");
+    return 2;
+  }
+  const char *ld_env = getenv("LANG_RUNTIME_LD");
+  char *ld = NULL;
+  int lld_kind = 0;
+  if (ld_env != NULL && ld_env[0] != '\0') {
+    ld = rt_find_executable(ld_env);
+    if (ld == NULL) {
+      fprintf(stderr, "lang: error: LANG_RUNTIME_LD='%s' is not executable\n",
+              ld_env);
+      return 1;
+    }
+    lld_kind = strstr(ld_env, "lld") != NULL ? 1 : 0;
+  }
+  if (ld == NULL) {
+    ld = rt_find_executable("aarch64-linux-gnu-ld");
+    if (ld != NULL) {
+      lld_kind = 0;
+    }
+  }
+  if (ld == NULL) {
+    ld = rt_find_executable("ld.lld");
+    if (ld != NULL) {
+      lld_kind = 1;
+    }
+  }
+  if (ld == NULL) {
+    ld = rt_find_executable("lld");
+    if (ld != NULL) {
+      lld_kind = 1;
+    }
+  }
+  if (ld == NULL) {
+    fprintf(stderr,
+            "lang: error: no AArch64 linker available for shared-runtime "
+            "link (need aarch64-linux-gnu-ld or ld.lld; set LANG_RUNTIME_LD)\n");
+    return 1;
+  }
+  RtArgs a;
+  memset(&a, 0, sizeof(a));
+  rt_args_add(&a, ld);
+  if (lld_kind) {
+    if (rt_is_clang(ld)) {
+      rt_args_add(&a, "--target=aarch64-linux-gnu");
+      rt_args_add(&a, "-nostdlib");
+      rt_args_add(&a, "-ffreestanding");
+      rt_args_add(&a, "-static");
+    } else {
+      rt_args_add(&a, "-m");
+      rt_args_add(&a, "aarch64linux");
+    }
+  }
+  rt_args_add(&a, "--build-id=none");
+  rt_args_add(&a, "-z");
+  rt_args_add(&a, "noexecstack");
+  rt_args_add(&a, "-e");
+  rt_args_add(&a, "_start");
+  rt_args_add(&a, "-o");
+  rt_args_add(&a, out_tmp);
+  rt_args_add(&a, prog_path);
+  rt_args_add(&a, rt_path);
+  rt_args_add(&a, wrap_path);
+  int rc = a.oom ? 2 : rt_run_tool(a.v);
+  rt_args_free(&a);
+  free(ld);
+  if (rc != 0) {
+    fprintf(stderr, "lang: error: AArch64 shared-runtime link failed\n");
+    return rc == 2 ? 2 : 1;
+  }
+  if (!rt_path_readable(out_tmp)) {
+    fprintf(stderr, "lang: error: AArch64 linker produced no output\n");
+    return 1;
+  }
+  char *data = NULL;
+  size_t len = 0;
+  if (read_whole_file(out_tmp, &data, &len) != 0) {
+    fprintf(stderr, "lang: error: cannot read AArch64 linker output: %s\n",
+            strerror(errno));
+    return 2;
+  }
+  int wrc = atomic_write_buffer(out_path, (const uint8_t *)data, len, 0755u,
+                                "executable");
+  free(data);
+  return wrc;
+}
+
+/* Emit a selected backend object with shared-runtime helper suppression and
+ * link it with the target librt assembly object plus the fixed-name adapter
+ * shim.  Returns 0/1/2 matching the build API convention. */
+static int rt_emit_and_link_shared(const LangIrModule *mod,
+                                   const char *out_path, int arm64,
+                                   int backend_kind, int min_size,
+                                   LangIrIssueList *issues) {
+  uint8_t *prog = NULL;
+  size_t prog_len = 0;
+  int erc;
+  if (backend_kind == 1) { /* fast */
+    erc = fast_dev_emit_object_runtime(mod, 1, 1, &prog, &prog_len, issues);
+  } else if (arm64) {
+    erc = direct_arm64_emit_object_runtime(mod, 1, 1, &prog, &prog_len,
+                                           issues);
+  } else {
+    erc = direct_x64_emit_object_runtime(mod, 1, 1, &prog, &prog_len, issues);
+  }
+  if (erc != 0) {
+    return 1;
+  }
+  char rt_src[LANG_RT_PATH_MAX];
+  if (!resolve_shared_runtime_source(arm64, rt_src, sizeof(rt_src))) {
+    if (backend_kind == 1) {
+      fast_dev_free(prog);
+    } else if (arm64) {
+      direct_arm64_free(prog);
+    } else {
+      direct_x64_free(prog);
+    }
+    return 1;
+  }
+  char *workdir = NULL;
+  if (rt_make_workdir(&workdir) != 0) {
+    fprintf(stderr, "lang: error: cannot create shared-runtime work dir: %s\n",
+            strerror(errno));
+    if (backend_kind == 1) {
+      fast_dev_free(prog);
+    } else if (arm64) {
+      direct_arm64_free(prog);
+    } else {
+      direct_x64_free(prog);
+    }
+    return 2;
+  }
+  const char *rt_obj_name = arm64 ? "librt_arm64.o" : "librt_x64.o";
+  const char *wrap_src_name = "librt_wrap.S";
+  const char *wrap_obj_name = "librt_wrap.o";
+  const char *prog_obj_name = "prog.o";
+  char rt_obj[LANG_RT_PATH_MAX];
+  char wrap_src[LANG_RT_PATH_MAX];
+  char wrap_obj[LANG_RT_PATH_MAX];
+  char prog_obj[LANG_RT_PATH_MAX];
+  if (rt_join_path(workdir, rt_obj_name, rt_obj, sizeof(rt_obj)) != 0 ||
+      rt_join_path(workdir, wrap_src_name, wrap_src, sizeof(wrap_src)) != 0 ||
+      rt_join_path(workdir, wrap_obj_name, wrap_obj, sizeof(wrap_obj)) != 0 ||
+      rt_join_path(workdir, prog_obj_name, prog_obj, sizeof(prog_obj)) != 0) {
+    fprintf(stderr, "lang: error: temporary path too long\n");
+    (void)rmdir(workdir);
+    free(workdir);
+    if (backend_kind == 1) {
+      fast_dev_free(prog);
+    } else if (arm64) {
+      direct_arm64_free(prog);
+    } else {
+      direct_x64_free(prog);
+    }
+    return 2;
+  }
+  int result = 1;
+  int wrc = rt_write_text_file(wrap_src, arm64 ? kRtWrapArm64 : kRtWrapX64);
+  if (wrc != 0) {
+    result = wrc;
+    goto cleanup;
+  }
+  int arc = rt_assemble_file(arm64, rt_src, rt_obj, rt_obj_name);
+  if (arc != 0) {
+    result = arc;
+    goto cleanup;
+  }
+  arc = rt_assemble_file(arm64, wrap_src, wrap_obj, wrap_obj_name);
+  if (arc != 0) {
+    result = arc;
+    goto cleanup;
+  }
+  if (arm64) {
+    int pwc = rt_write_binary_file(prog_obj, prog, prog_len);
+    if (pwc != 0) {
+      result = pwc;
+      goto cleanup;
+    }
+    result = rt_link_arm64_external(workdir, prog_obj_name, rt_obj_name,
+                                    wrap_obj_name, out_path);
+    goto cleanup;
+  }
+  char *rt_data = NULL;
+  size_t rt_len = 0;
+  char *wrap_data = NULL;
+  size_t wrap_len = 0;
+  if (read_whole_file(rt_obj, &rt_data, &rt_len) != 0) {
+    fprintf(stderr, "lang: error: cannot read assembled runtime object: %s\n",
+            strerror(errno));
+    result = 2;
+    goto cleanup;
+  }
+  if (read_whole_file(wrap_obj, &wrap_data, &wrap_len) != 0) {
+    fprintf(stderr, "lang: error: cannot read runtime wrapper object: %s\n",
+            strerror(errno));
+    free(rt_data);
+    result = 2;
+    goto cleanup;
+  }
+  LangLinkInput inputs[3];
+  inputs[0].data = prog;
+  inputs[0].size = prog_len;
+  inputs[0].name = "prog.o";
+  inputs[1].data = (const uint8_t *)rt_data;
+  inputs[1].size = rt_len;
+  inputs[1].name = rt_obj_name;
+  inputs[2].data = (const uint8_t *)wrap_data;
+  inputs[2].size = wrap_len;
+  inputs[2].name = wrap_obj_name;
+  LangLinkOptions opts;
+  lang_link_options_init(&opts);
+  opts.output_kind = LANG_LINK_OUTPUT_EXECUTABLE;
+  opts.entry_mode = LANG_LINK_ENTRY_AUTO;
+  opts.options = LANG_LINK_OPT_SECTION_TABLE | LANG_LINK_OPT_SYMBOL_TABLE;
+  if (min_size != 0) {
+    opts.link_flags |= LANG_LINK_FLAG_GC_SECTIONS | LANG_LINK_FLAG_ICF;
+  }
+  uint8_t *img = NULL;
+  size_t img_len = 0;
+  int lrc = lang_link_objects(inputs, 3u, &opts, &img, &img_len);
+  if (lrc != LANG_LINK_OK) {
+    fprintf(stderr, "lang: error: shared-runtime link failed (%s)\n",
+            lang_link_error_name(lrc));
+    result = (lrc == LANG_LINK_ERR_IO || lrc == LANG_LINK_ERR_INVALID) ? 2
+                                                                       : 1;
+  } else {
+    result = atomic_write_buffer(out_path, img, img_len, 0755u, "executable");
+    lang_link_free(img);
+  }
+  free(rt_data);
+  free(wrap_data);
+cleanup:
+  (void)unlink(rt_obj);
+  (void)unlink(wrap_src);
+  (void)unlink(wrap_obj);
+  (void)unlink(prog_obj);
+  rt_remove_workfile(workdir, "linked.bin");
+  (void)rmdir(workdir);
+  free(workdir);
+  if (backend_kind == 1) {
+    fast_dev_free(prog);
+  } else if (arm64) {
+    direct_arm64_free(prog);
+  } else {
+    direct_x64_free(prog);
+  }
+  return result;
+}
+
 /* ---------------------------------------------------------------------- */
 /* Emit callbacks                                                         */
 /* ---------------------------------------------------------------------- */
@@ -911,14 +1785,20 @@ int lang_emit_elf_file_opt(const char *path, int opt_level, int json) {
   return lang_emit_elf_file_opts(path, opt_level, json, 0);
 }
 
-int lang_build_direct_file_ex(const char *path, const char *out_path,
-                              int opt_level, int json, int min_size) {
+int lang_build_direct_file_runtime(const char *path, const char *out_path,
+                                   int opt_level, int json, int min_size,
+                                   int runtime_mode) {
   if (path == NULL || out_path == NULL) {
     fprintf(stderr, "lang: error: missing input or output path\n");
     return 2;
   }
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  if (runtime_mode != LANG_RUNTIME_INLINE &&
+      runtime_mode != LANG_RUNTIME_SHARED) {
+    fprintf(stderr, "lang: error: unknown runtime mode %d\n", runtime_mode);
     return 2;
   }
   int same = reject_same_path(path, out_path);
@@ -932,23 +1812,39 @@ int lang_build_direct_file_ex(const char *path, const char *out_path,
   }
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
-  uint8_t *buf = NULL;
-  size_t len = 0;
-  int erc = min_size != 0
-                ? direct_x64_emit_executable_min_size(irm, &buf, &len,
-                                                      &issues)
-                : direct_x64_emit_executable(irm, &buf, &len, &issues);
   int result = 0;
-  if (erc != 0) {
-    int drc = print_issues(&issues, path, json);
-    result = drc != 0 ? drc : 1;
+  if (runtime_mode == LANG_RUNTIME_SHARED) {
+    int erc = rt_emit_and_link_shared(irm, out_path, 0, 0, min_size, &issues);
+    if (erc != 0) {
+      int drc = print_issues(&issues, path, json);
+      result = drc != 0 ? drc : erc;
+    } else {
+      result = 0;
+    }
   } else {
-    result = atomic_write_buffer(out_path, buf, len, 0755u, "executable");
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    int erc = min_size != 0
+                  ? direct_x64_emit_executable_min_size(irm, &buf, &len,
+                                                        &issues)
+                  : direct_x64_emit_executable(irm, &buf, &len, &issues);
+    if (erc != 0) {
+      int drc = print_issues(&issues, path, json);
+      result = drc != 0 ? drc : 1;
+    } else {
+      result = atomic_write_buffer(out_path, buf, len, 0755u, "executable");
+    }
+    direct_x64_free(buf);
   }
   lang_ir_issues_free(&issues);
   lang_ir_module_free(irm);
-  direct_x64_free(buf);
   return result;
+}
+
+int lang_build_direct_file_ex(const char *path, const char *out_path,
+                              int opt_level, int json, int min_size) {
+  return lang_build_direct_file_runtime(path, out_path, opt_level, json,
+                                        min_size, LANG_RUNTIME_INLINE);
 }
 
 int lang_build_direct_file(const char *path, const char *out_path, int opt_level,
@@ -1066,14 +1962,20 @@ int lang_emit_arm64_elf_file_opts(const char *path, int opt_level, int json,
                                             NULL);
 }
 
-int lang_build_arm64_file(const char *path, const char *out_path, int opt_level,
-                          int json, int min_size) {
+int lang_build_arm64_file_runtime(const char *path, const char *out_path,
+                                  int opt_level, int json, int min_size,
+                                  int runtime_mode) {
   if (path == NULL || out_path == NULL) {
     fprintf(stderr, "lang: error: missing input or output path\n");
     return 2;
   }
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  if (runtime_mode != LANG_RUNTIME_INLINE &&
+      runtime_mode != LANG_RUNTIME_SHARED) {
+    fprintf(stderr, "lang: error: unknown runtime mode %d\n", runtime_mode);
     return 2;
   }
   int same = reject_same_path(path, out_path);
@@ -1087,34 +1989,54 @@ int lang_build_arm64_file(const char *path, const char *out_path, int opt_level,
   }
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
-  uint8_t *buf = NULL;
-  size_t len = 0;
-  int erc = direct_arm64_emit_executable(irm, &buf, &len, &issues);
   int result = 0;
-  if (erc != 0) {
-    int drc = print_issues(&issues, path, json);
-    result = drc != 0 ? drc : 1;
+  if (runtime_mode == LANG_RUNTIME_SHARED) {
+    int erc = rt_emit_and_link_shared(irm, out_path, 1, 0, min_size, &issues);
+    if (erc != 0) {
+      int drc = print_issues(&issues, path, json);
+      result = drc != 0 ? drc : erc;
+    }
   } else {
-    result = atomic_write_buffer(out_path, buf, len, 0755u, "executable");
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    int erc = direct_arm64_emit_executable(irm, &buf, &len, &issues);
+    if (erc != 0) {
+      int drc = print_issues(&issues, path, json);
+      result = drc != 0 ? drc : 1;
+    } else {
+      result = atomic_write_buffer(out_path, buf, len, 0755u, "executable");
+    }
+    direct_arm64_free(buf);
   }
   lang_ir_issues_free(&issues);
   lang_ir_module_free(irm);
-  direct_arm64_free(buf);
   return result;
+}
+
+int lang_build_arm64_file(const char *path, const char *out_path, int opt_level,
+                          int json, int min_size) {
+  return lang_build_arm64_file_runtime(path, out_path, opt_level, json,
+                                       min_size, LANG_RUNTIME_INLINE);
 }
 
 /* ---------------------------------------------------------------------- */
 /* Public API: fast development backend                                   */
 /* ---------------------------------------------------------------------- */
 
-int lang_build_fast_file(const char *path, const char *out_path, int opt_level,
-                         int json, int min_size) {
+int lang_build_fast_file_runtime(const char *path, const char *out_path,
+                                 int opt_level, int json, int min_size,
+                                 int runtime_mode) {
   if (path == NULL || out_path == NULL) {
     fprintf(stderr, "lang: error: missing input or output path\n");
     return 2;
   }
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  if (runtime_mode != LANG_RUNTIME_INLINE &&
+      runtime_mode != LANG_RUNTIME_SHARED) {
+    fprintf(stderr, "lang: error: unknown runtime mode %d\n", runtime_mode);
     return 2;
   }
   int same = reject_same_path(path, out_path);
@@ -1128,20 +2050,34 @@ int lang_build_fast_file(const char *path, const char *out_path, int opt_level,
   }
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
-  uint8_t *buf = NULL;
-  size_t len = 0;
-  int erc = fast_dev_emit_executable(irm, &buf, &len, &issues);
   int result = 0;
-  if (erc != 0) {
-    int drc = print_issues(&issues, path, json);
-    result = drc != 0 ? drc : 1;
+  if (runtime_mode == LANG_RUNTIME_SHARED) {
+    int erc = rt_emit_and_link_shared(irm, out_path, 0, 1, min_size, &issues);
+    if (erc != 0) {
+      int drc = print_issues(&issues, path, json);
+      result = drc != 0 ? drc : erc;
+    }
   } else {
-    result = atomic_write_buffer(out_path, buf, len, 0755u, "executable");
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    int erc = fast_dev_emit_executable(irm, &buf, &len, &issues);
+    if (erc != 0) {
+      int drc = print_issues(&issues, path, json);
+      result = drc != 0 ? drc : 1;
+    } else {
+      result = atomic_write_buffer(out_path, buf, len, 0755u, "executable");
+    }
+    fast_dev_free(buf);
   }
   lang_ir_issues_free(&issues);
   lang_ir_module_free(irm);
-  fast_dev_free(buf);
   return result;
+}
+
+int lang_build_fast_file(const char *path, const char *out_path, int opt_level,
+                         int json, int min_size) {
+  return lang_build_fast_file_runtime(path, out_path, opt_level, json,
+                                      min_size, LANG_RUNTIME_INLINE);
 }
 
 int lang_emit_fast_asm_file_opts_path(const char *path, int opt_level,

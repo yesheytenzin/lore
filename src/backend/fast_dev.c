@@ -992,6 +992,7 @@ typedef struct FdLineRow {
 } FdLineRow;
 
 typedef struct Fd {
+  int shared_runtime; /* resolve alloc/print/string helpers from shared librt */
   Buf code;
   Buf data;
   FdFixup *fixups;
@@ -6047,15 +6048,19 @@ static void emit_rt_str_concat(Fd *fd) {
 }
 
 static void emit_runtime_helpers(Fd *fd) {
-  emit_rt_alloc(fd);
-  emit_rt_print_u64(fd);
-  emit_rt_print_i64(fd);
-  emit_rt_print_u32(fd);
-  emit_rt_print_i32(fd);
-  emit_rt_print_bool(fd);
+  if (!fd->shared_runtime) {
+    emit_rt_alloc(fd);
+    emit_rt_print_u64(fd);
+    emit_rt_print_i64(fd);
+    emit_rt_print_u32(fd);
+    emit_rt_print_i32(fd);
+    emit_rt_print_bool(fd);
+    emit_rt_str_concat(fd);
+  }
+  /* Memory-only string comparison helpers have no shared ABI counterpart
+   * and stay inline in both modes. */
   emit_rt_str_eq(fd);
   emit_rt_str_cmp(fd);
-  emit_rt_str_concat(fd);
 }
 
 static void emit_trap_block(Fd *fd, size_t label, size_t msg_off, size_t len,
@@ -6167,9 +6172,10 @@ static void fd_free(Fd *fd) {
 }
 
 static int fd_build_ex(const LangIrModule *mod, LangIrIssueList *issues,
-                       Fd *fd, int include_startup) {
+                       Fd *fd, int include_startup, int shared_runtime) {
   memset(fd, 0, sizeof(*fd));
   fd->issues = issues;
+  fd->shared_runtime = shared_runtime;
   fd->source_path = mod->source_path;
   int main_idx = fd_find_main(mod);
   if (main_idx < 0) {
@@ -6214,7 +6220,7 @@ static int fd_build_ex(const LangIrModule *mod, LangIrIssueList *issues,
 
 static int fd_build(const LangIrModule *mod, LangIrIssueList *issues,
                     Fd *fd) {
-  return fd_build_ex(mod, issues, fd, 1);
+  return fd_build_ex(mod, issues, fd, 1, 0);
 }
 
 static int fd_resolve(Fd *fd, size_t code_off, size_t ro_off,
@@ -7991,7 +7997,7 @@ int fast_dev_emit_object_ex(const LangIrModule *mod, int include_startup,
     return 1;
   }
   Fd fd;
-  if (fd_build_ex(mod, issues, &fd, include_startup ? 1 : 0) != 0) {
+  if (fd_build_ex(mod, issues, &fd, include_startup ? 1 : 0, 0) != 0) {
     fd_free(&fd);
     return 1;
   }
@@ -8010,6 +8016,38 @@ int fast_dev_emit_object(const LangIrModule *mod, uint8_t **out_buf,
   return fast_dev_emit_object_ex(mod, 0, out_buf, out_len, issues);
 }
 
+int fast_dev_emit_object_runtime(const LangIrModule *mod,
+                                 int include_startup, int shared_runtime,
+                                 uint8_t **out_buf, size_t *out_len,
+                                 LangIrIssueList *issues) {
+  if (out_buf == NULL || out_len == NULL) {
+    return 1;
+  }
+  *out_buf = NULL;
+  *out_len = 0u;
+  if (mod == NULL) {
+    if (issues != NULL) {
+      (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                              "fast dev x64 backend: null module");
+    }
+    return 1;
+  }
+  Fd fd;
+  if (fd_build_ex(mod, issues, &fd, include_startup ? 1 : 0,
+                  shared_runtime ? 1 : 0) != 0) {
+    fd_free(&fd);
+    return 1;
+  }
+  int rc = fd_write_object(&fd, out_buf, out_len);
+  fd_free(&fd);
+  if (rc != 0) {
+    *out_buf = NULL;
+    *out_len = 0u;
+    return 1;
+  }
+  return 0;
+}
+
 int fast_dev_emit_asm(const LangIrModule *mod, FILE *out,
                       LangIrIssueList *issues) {
   if (mod == NULL || out == NULL) {
@@ -8020,7 +8058,7 @@ int fast_dev_emit_asm(const LangIrModule *mod, FILE *out,
     return 1;
   }
   Fd fd;
-  if (fd_build_ex(mod, issues, &fd, 1) != 0) {
+  if (fd_build_ex(mod, issues, &fd, 1, 0) != 0) {
     fd_free(&fd);
     return 1;
   }

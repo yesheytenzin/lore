@@ -10,7 +10,9 @@ linker, libc, CRT or C code generation is involved in executable/object
 emission.
 
 The implementation exposes an in-process C API and is selectable from the CLI
-with `lang build --backend=fast` (executables) and
+with `lang build --backend=fast` (executables),
+`lang build --backend=fast --runtime=shared` (executables linked with the
+shared ABI v5 `librt_x64.S` runtime via the fixed-name adapter object), and
 `lang build --backend=fast --emit=obj|asm` (objects/assembly). It is covered
 by `make gate`.
 
