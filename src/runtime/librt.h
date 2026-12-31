@@ -1,11 +1,14 @@
-/* librt.h — Lang shared runtime ABI (ABI version 5, x86-64 and AArch64 Linux).
+/* librt.h — Lang shared runtime ABI (ABI version 6, x86-64 and AArch64 Linux).
  *
  * This header is the single source of truth for the versioned runtime ABI
  * shared by the direct x86-64 backend, the LLVM backend, and the AArch64
  * port.  Freestanding implementations: src/runtime/librt_x64.S (x86-64,
  * System V AMD64) and src/runtime/librt_arm64.S (AArch64 Linux, AAPCS64).
  * Both use only raw Linux syscalls and have no libc/CRT or C++ runtime
- * dependency, and both export the same 143 lang_rt_* symbols.
+ * dependency, and both export the same 145 lang_rt_* symbols.  ABI v6 is
+ * a backward-compatible extension of v5: it adds explicit heap/string
+ * reclamation support (lang_rt_str_free) and allocator statistics
+ * (lang_rt_heap_stats) without changing any v1-v5 signature or layout.
  * src/runtime/librt_llvm.ll mirrors these declarations for LLVM IR callers.
  *
  * Conventions:
@@ -29,7 +32,11 @@
  *   - A trap writes one line "lang: runtime error [R####]: msg\n" to stderr
  *     (plus active frame lines, if any), then exits with status 101.
  *   - lang_rt_fatal writes "lang: runtime error: msg\n" and exits 1.
- *   - ABI v5 makes tasks run on a bounded M:N worker pool (N worker OS
+ *   - ABI v5 introduced the bounded M:N task worker pool, timers, and
+ *     scheduler stats (still present in v6); ABI v6 adds the heap/string
+ *     reclamation surface (lang_rt_str_free, lang_rt_heap_stats) and
+ *     worker-growth/cancellation-latency hardening.
+ *     v5 makes tasks run on a bounded M:N worker pool (N worker OS
  *     threads, configurable via task_scheduler_init, default 4, max 64)
  *     with per-worker FIFO local run queues and work stealing, delayed
  *     tasks, per-task pooled guarded stacks, pooled task TCBs, explicit
@@ -77,8 +84,8 @@
 extern "C" {
 #endif
 
-#define LANG_RT_ABI_VERSION 5u
-#define LANG_RT_ABI_VERSION_MAJOR 5u
+#define LANG_RT_ABI_VERSION 6u
+#define LANG_RT_ABI_VERSION_MAJOR 6u
 #define LANG_RT_ABI_VERSION_MINOR 0u
 
 /* Initial handle-table capacity per concurrency subsystem; tables grow
@@ -97,6 +104,9 @@ extern "C" {
 #define LANG_RT_TASK_STACK_BYTES 524288u
 #define LANG_RT_TASK_STACK_GUARD_BYTES 4096u
 #define LANG_RT_TASK_STATS_BYTES 96u
+
+/* ABI v6 heap reclamation statistics snapshot size (bytes). */
+#define LANG_RT_HEAP_STATS_BYTES 80u
 
 #define LANG_RT_TRAP_EXIT_CODE 101
 #define LANG_RT_FATAL_EXIT_CODE 1
@@ -188,6 +198,32 @@ typedef struct LangRtTaskStats {
   uint64_t reserved;
 } LangRtTaskStats;
 
+/* Heap reclamation statistics snapshot (ABI v6, 80 bytes, all u64 fields).
+ * Fields are updated under the allocator lock.
+ *   chunk_bytes          +0   total bytes mapped in heap chunks
+ *   live_bytes           +8   sum of capacities of live (allocated) blocks
+ *   peak_live_bytes      +16  high-water mark of live_bytes
+ *   alloc_count          +24  successful lang_rt_alloc/realloc allocations
+ *   free_count           +32  successful block frees
+ *   realloc_count        +40  realloc calls with non-NULL ptr and size > 0
+ *   coalesce_count       +48  adjacent free-block coalesces performed
+ *   double_free_count    +56  frees skipped because the block was already free
+ *   chunk_count          +64  heap chunks mmap'd since process start
+ *   reserved             +72  must be zero
+ */
+typedef struct LangRtHeapStats {
+  uint64_t chunk_bytes;
+  uint64_t live_bytes;
+  uint64_t peak_live_bytes;
+  uint64_t alloc_count;
+  uint64_t free_count;
+  uint64_t realloc_count;
+  uint64_t coalesce_count;
+  uint64_t double_free_count;
+  uint64_t chunk_count;
+  uint64_t reserved;
+} LangRtHeapStats;
+
 /* ---------------------------------------------------------------------- */
 /* ABI identity and process control                                       */
 /* ---------------------------------------------------------------------- */
@@ -238,6 +274,10 @@ void *lang_rt_realloc(void *ptr, uint64_t size);
 /* Freestanding memory helpers used by generated code and librt itself. */
 void *lang_rt_memcpy(void *dst, const void *src, uint64_t n);
 void *lang_rt_memset(void *dst, int byte, uint64_t n);
+
+/* Fill a LangRtHeapStats snapshot (ABI v6).  Requires out != NULL and
+ * size >= LANG_RT_HEAP_STATS_BYTES; returns 0 or -EINVAL. */
+int64_t lang_rt_heap_stats(LangRtHeapStats *out, uint64_t size);
 
 /* ---------------------------------------------------------------------- */
 /* Output (raw fd writes, no buffering)                                   */
@@ -309,8 +349,16 @@ uint64_t lang_rt_mod_u64(uint64_t a, uint64_t b);
 uint64_t lang_rt_str_len(LangStr s);
 
 /* Allocate and return a + b. On length overflow or OOM calls lang_rt_fatal
- * (exit 1). The returned data pointer is caller-owned (lang_rt_free). */
+ * (exit 1). The returned data pointer is caller-owned (lang_rt_free or
+ * lang_rt_str_free). */
 LangStr lang_rt_str_concat(LangStr a, LangStr b);
+
+/* Explicitly reclaim a heap-owned string buffer (ABI v6).  Validates that
+ * s.data is the exact start of a live heap allocation (e.g. returned by
+ * lang_rt_str_concat) before freeing it; static/rodata strings, interior
+ * pointers, and double frees return -EINVAL without modifying the heap.
+ * Returns 0 on success. */
+int64_t lang_rt_str_free(LangStr s);
 
 /* ---------------------------------------------------------------------- */
 /* Frame / backtrace hook (fixed shadow stack, process-global)            */
@@ -433,7 +481,7 @@ int64_t lang_rt_thread_join_timeout(int64_t handle, int64_t timeout_ns);
  * flag (observed by blocking waits and thread_cancelled()) and returns 0,
  * or -EINVAL for an invalid/stale handle.  Blocking waits already in
  * progress are woken via a targeted futex wake and return -ECANCELED
- * (with a bounded 250 us poll safety slice for entry races). */
+ * (with a bounded 50 us fallback slice + targeted re-wake handshake). */
 int64_t lang_rt_thread_cancel(int64_t handle);
 /* Polls the current thread's cancellation flag: 1 if requested else 0. */
 int64_t lang_rt_thread_cancelled(void);

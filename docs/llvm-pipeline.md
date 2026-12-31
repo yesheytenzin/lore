@@ -3,7 +3,7 @@
 This document describes the deterministic LLVM release pipeline implemented by
 `src/build/llvm_pipeline.h` and `src/build/llvm_pipeline.c`. It sits on top of
 the deterministic LLVM IR emitter (`lang_emit_llvm` in
-`src/codegen/emit_llvm.*`), `clang`, and the shared Lang runtime ABI v5
+`src/codegen/emit_llvm.*`), `clang`, and the shared Lang runtime ABI v6
 (`src/runtime/librt_x64.S` for x86-64 and `src/runtime/librt_arm64.S` for
 AArch64 Linux), and adds the release stages requested by the backend
 checklist:
@@ -40,7 +40,7 @@ automatically by the `src/build/*.c` wildcard in the `Makefile`.
 
 There is one shared runtime implementation per LLVM target: x86-64 links
 `src/runtime/librt_x64.S` and AArch64 links `src/runtime/librt_arm64.S` (both
-ABI v5, declared in `src/runtime/librt.h` and `src/runtime/librt_llvm.ll`).
+ABI v6, declared in `src/runtime/librt.h` and `src/runtime/librt_llvm.ll`).
 `src/codegen/emit_llvm.c` never defines a strong `lang_rt_*` symbol:
 
 - shared ABI helpers (`lang_rt_trap`, `lang_rt_fatal`, `lang_rt_assert`,

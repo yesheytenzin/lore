@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-test for the shared ABI-versioned librt (task #13, ABI v5).
+"""Self-test for the shared ABI-versioned librt (task #13, ABI v6).
 
 Assembles src/runtime/librt_x64.S plus tests/runtime/selftest_x64.S,
 tests/runtime/stress_x64.S, and tests/runtime/v4_x64.S with GNU `as` and
@@ -37,6 +37,7 @@ SELFTEST = ROOT / "tests" / "runtime" / "selftest_x64.S"
 STRESS = ROOT / "tests" / "runtime" / "stress_x64.S"
 V4TEST = ROOT / "tests" / "runtime" / "v4_x64.S"
 V5TEST = ROOT / "tests" / "runtime" / "v5_x64.S"
+GCTEST = ROOT / "tests" / "runtime" / "gc_x64.S"
 
 ET_EXEC = 2
 EM_X86_64 = 62
@@ -113,12 +114,13 @@ def main():
         fail("LANG_RT_ABI_VERSION .equ not found in librt_x64.S")
     if int(m_asm.group(1)) != hdr_version:
         fail(f"ABI version drift: header={hdr_version}, asm={m_asm.group(1)}")
-    if hdr_version != 5:
-        fail(f"expected ABI version 5, got {hdr_version}")
+    if hdr_version != 6:
+        fail(f"expected ABI version 6, got {hdr_version}")
     # Deterministic ABI v5 header/assembly constants and new declarations.
     abi_consts = [
-        r"#define\s+LANG_RT_ABI_VERSION_MAJOR\s+5u\b",
+        r"#define\s+LANG_RT_ABI_VERSION_MAJOR\s+6u\b",
         r"#define\s+LANG_RT_ABI_VERSION_MINOR\s+0u\b",
+        r"#define\s+LANG_RT_HEAP_STATS_BYTES\s+80u\b",
         r"#define\s+LANG_RT_TASK_DEFAULT_WORKERS\s+4u\b",
         r"#define\s+LANG_RT_TASK_MAX_WORKERS\s+64u\b",
         r"#define\s+LANG_RT_TASK_STATS_BYTES\s+96u\b",
@@ -137,6 +139,8 @@ def main():
         if not re.search(pat, asm_text):
             fail(f"missing deterministic ABI v5 asm constant: {pat}")
     v5_decls = [
+        "int64_t lang_rt_str_free(LangStr s);",
+        "int64_t lang_rt_heap_stats(LangRtHeapStats *out, uint64_t size);",
         "int64_t lang_rt_task_spawn_delayed(void (*entry)(void *), void *arg, int64_t delay_ns);",
         "int64_t lang_rt_task_scheduler_init(int64_t worker_count);",
         "int64_t lang_rt_task_scheduler_shutdown(int64_t timeout_ns);",
@@ -161,14 +165,16 @@ def main():
         stress_obj = tmp / "stress.o"
         v4_obj = tmp / "v4.o"
         v5_obj = tmp / "v5.o"
+        gc_obj = tmp / "gc.o"
         exe = tmp / "selftest"
         stress_exe = tmp / "stress"
         v4_exe = tmp / "v4"
         v5_exe = tmp / "v5"
+        gc_exe = tmp / "gc"
 
         for src, obj in ((ASM_SRC, rt_obj), (SELFTEST, test_obj),
                          (STRESS, stress_obj), (V4TEST, v4_obj),
-                         (V5TEST, v5_obj)):
+                         (V5TEST, v5_obj), (GCTEST, gc_obj)):
             res = subprocess.run(
                 [as_bin, "--64", "--fatal-warnings", "-o", str(obj), str(src)],
                 capture_output=True, text=True)
@@ -178,7 +184,8 @@ def main():
         for obj, out_exe, label in ((test_obj, exe, "selftest"),
                                     (stress_obj, stress_exe, "stress"),
                                     (v4_obj, v4_exe, "v4"),
-                                    (v5_obj, v5_exe, "v5")):
+                                    (v5_obj, v5_exe, "v5"),
+                                    (gc_obj, gc_exe, "gc")):
             res = subprocess.run(
                 [ld_bin, "--build-id=none", "-z", "noexecstack",
                  "-o", str(out_exe), str(obj), str(rt_obj)],
@@ -372,7 +379,26 @@ def main():
                 if res.stderr:
                     fail(f"v5 mode {mode!r}: unexpected stderr={res.stderr!r}")
 
-        total_modes = len(cases) + 1 + len(v4_cases) + len(v5_cases)
+        # ABI v6 heap reclamation/coalescing/string-free + scheduler stress.
+        gc_cases = [
+            ("A", b"gc-ok\n"),
+            ("T", b"heapmt-ok\n"),
+            ("C", b"cancel-ok\n"),
+        ]
+        for mode, want_out in gc_cases:
+            res = subprocess.run([str(gc_exe), mode], capture_output=True,
+                                 timeout=60)
+            if res.returncode != 0:
+                fail(f"gc mode {mode!r}: exit {res.returncode}\n"
+                     f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+            if res.stdout != want_out:
+                fail(f"gc mode {mode!r}: stdout={res.stdout!r}, "
+                     f"want {want_out!r}")
+            if res.stderr:
+                fail(f"gc mode {mode!r}: unexpected stderr={res.stderr!r}")
+
+        total_modes = (len(cases) + 1 + len(v4_cases) + len(v5_cases) +
+                       len(gc_cases))
 
         print(f"test_librt: OK — {total_modes} modes, ABI v{hdr_version}, "
               f"{len(exported)} exported symbols")

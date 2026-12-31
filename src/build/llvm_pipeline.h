@@ -10,7 +10,7 @@
 /* ---------------------------------------------------------------------- */
 /*
  * This pipeline sits on top of `lang_emit_llvm`, `clang`, and the shared
- * Lang runtime ABI v5 (`src/runtime/librt_x64.S` for x86-64,
+ * Lang runtime ABI v6 (`src/runtime/librt_x64.S` for x86-64,
  * `src/runtime/librt_arm64.S` for AArch64). It builds a deterministic native
  * executable from either a verified `LangIrModule`, a Lang source file, or a
  * textual LLVM IR (`.ll`) file by assembling the shared runtime and linking

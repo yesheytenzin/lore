@@ -447,7 +447,7 @@ The Python test:
   are opaque 8-byte base types rather than full struct/array/enum DIEs.
 - The direct ARM64 backend's default inline runtime is single-threaded with a
   simple bump allocator and does not free; no atomics/threads/channels are
-  implemented inline. The full ABI v5 runtime for AArch64 (atomics, futex,
+  implemented inline. The full ABI v6 runtime for AArch64 (atomics, futex,
   threads, mutexes, channels, rwlock/cond/once, bounded M:N tasks, timers) is
   `src/runtime/librt_arm64.S`, documented in `docs/librt-abi.md` and tested
   standalone under QEMU. `lang build --backend=arm64 --runtime=shared` (or
@@ -455,7 +455,7 @@ The Python test:
   adapter object (`src/runtime/librt_arm64.S` and the string-concat shim
   assembled with `aarch64-linux-gnu-as`/`clang`) and links them with the
   object through the built-in AArch64 static ELF linker, so no external
-  `aarch64-linux-gnu-ld`/`ld.lld` is needed; it exposes all 143 `lang_rt_*`
+  `aarch64-linux-gnu-ld`/`ld.lld` is needed; it exposes all 145 `lang_rt_*`
   symbols and prints, alloc, assert, bounds, trap, checked-arithmetic and
   `str_len` call sites target `lang_rt_*` directly, while `__lang_rt_init`
   and the memory-only `__lang_rt_str_eq/cmp` helpers stay inline. The output

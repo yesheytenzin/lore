@@ -1,4 +1,4 @@
-# librt_arm64.S — Lang freestanding runtime ABI v5 for AArch64 Linux.
+# librt_arm64.S — Lang freestanding runtime ABI v6 for AArch64 Linux.
 #
 # GNU as / clang integrated assembler (AArch64), no libc, no CRT, no C
 # compiler path.  All OS access is via raw Linux AArch64 syscalls.  ABI
@@ -9,7 +9,7 @@
 #                -o librt_arm64.o
 # Link:      ld.lld/zig cc -target aarch64-linux-musl -nostdlib -static ...
 
-.equ LANG_RT_ABI_VERSION, 5
+.equ LANG_RT_ABI_VERSION, 6
 .equ LANG_RT_ENOSYS, 38
 .equ LANG_RT_MAX_FRAMES, 256
 .equ LANG_RT_TRAP_EXIT_CODE, 101
@@ -40,6 +40,8 @@
 .equ HEAP_SMALL_CLASSES, 256
 .equ HEAP_FLAG_FREE, 1
 .equ HEAP_PREV_MASK, -16
+.equ HEAP_CHUNK_RECORDS, 4096
+.equ HEAP_STATS_BYTES, 80
 
 /* Linux errno values returned as negative int64 status codes. */
 .equ ERR_EINTR, 4
@@ -61,7 +63,7 @@
 /* Monotonic clock + cancellable wait polling constants. */
 .equ CLOCK_MONOTONIC, 1
 .equ TIMER_ABSTIME, 1
-.equ WAIT_POLL_NS, 250000 /* 250 us cancellation poll slice */
+.equ WAIT_POLL_NS, 50000 /* 50 us fallback cancellation poll slice */
 
 /* Raw Linux clone(2) flags for a shared-VM OS thread with a private TLS. */
 .equ CLONE_VM, 0x00000100
@@ -301,6 +303,29 @@ lang_rt_free_head:
 .balign 8
 lang_rt_free_small:
     .zero (HEAP_SMALL_CLASSES * 8)
+/* Heap reclamation stats + chunk range registry (all under heap_lock). */
+lang_rt_heap_chunk_bytes:
+    .zero 8
+lang_rt_heap_live_bytes:
+    .zero 8
+lang_rt_heap_peak_live_bytes:
+    .zero 8
+lang_rt_heap_alloc_count:
+    .zero 8
+lang_rt_heap_free_count:
+    .zero 8
+lang_rt_heap_realloc_count:
+    .zero 8
+lang_rt_heap_coalesce_count:
+    .zero 8
+lang_rt_heap_double_free_count:
+    .zero 8
+lang_rt_heap_chunk_count:
+    .zero 8
+lang_rt_heap_chunks_base:
+    .zero (HEAP_CHUNK_RECORDS * 8)
+lang_rt_heap_chunks_len:
+    .zero (HEAP_CHUNK_RECORDS * 8)
 .balign 16
 lang_rt_main_tcb:
     .zero 4096
@@ -1439,11 +1464,44 @@ ENDF lang_rt_alloc
     add x1, x22, x20
     str xzr, [x1]           /* boundary sentinel at new bump frontier */
     str x20, [x1, #8]
+    LOAD_ADDR x21, lang_rt_heap_chunk_bytes
+    ldr x1, [x21]
+    add x1, x1, x25
+    str x1, [x21]
+    LOAD_ADDR x21, lang_rt_heap_chunk_count
+    ldr x1, [x21]
+    mov x2, #HEAP_CHUNK_RECORDS
+    cmp x1, x2
+    b.hs .Lalloc_chunk_unrecorded
+    LOAD_ADDR x3, lang_rt_heap_chunks_base
+    str x22, [x3, x1, lsl #3]
+    LOAD_ADDR x3, lang_rt_heap_chunks_len
+    str x25, [x3, x1, lsl #3]
+.Lalloc_chunk_unrecorded:
+    add x1, x1, #1
+    str x1, [x21]
     add x0, x22, #16
     b .Lalloc_ret
 .Lalloc_fail:
     mov x0, #0
 .Lalloc_ret:
+    cbz x0, .Lalloc_ret_done
+    ldur x1, [x0, #-16]
+    LOAD_ADDR x2, lang_rt_heap_live_bytes
+    ldr x3, [x2]
+    add x3, x3, x1
+    str x3, [x2]
+    LOAD_ADDR x2, lang_rt_heap_peak_live_bytes
+    ldr x1, [x2]
+    cmp x3, x1
+    b.ls .Lalloc_ret_cnt
+    str x3, [x2]
+.Lalloc_ret_cnt:
+    LOAD_ADDR x2, lang_rt_heap_alloc_count
+    ldr x1, [x2]
+    add x1, x1, #1
+    str x1, [x2]
+.Lalloc_ret_done:
     ldp x27, x28, [sp], #16
     ldp x25, x26, [sp], #16
     ldp x23, x24, [sp], #16
@@ -1470,6 +1528,129 @@ DEFUN lang_rt_free
 .Lfree_pub_ret:
     ret
 ENDF lang_rt_free
+
+/* int64_t lang_rt_heap_stats(LangRtHeapStats *out, uint64_t size) */
+DEFUN lang_rt_heap_stats
+    cbz x0, .Lhs_einval
+    cmp x1, #HEAP_STATS_BYTES
+    b.lo .Lhs_einval
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    LOAD_ADDR x0, lang_rt_heap_lock
+    bl .Lspin_lock
+    LOAD_ADDR x0, lang_rt_heap_chunk_bytes
+    ldr x1, [x0]
+    str x1, [x19, #0]
+    LOAD_ADDR x0, lang_rt_heap_live_bytes
+    ldr x1, [x0]
+    str x1, [x19, #8]
+    LOAD_ADDR x0, lang_rt_heap_peak_live_bytes
+    ldr x1, [x0]
+    str x1, [x19, #16]
+    LOAD_ADDR x0, lang_rt_heap_alloc_count
+    ldr x1, [x0]
+    str x1, [x19, #24]
+    LOAD_ADDR x0, lang_rt_heap_free_count
+    ldr x1, [x0]
+    str x1, [x19, #32]
+    LOAD_ADDR x0, lang_rt_heap_realloc_count
+    ldr x1, [x0]
+    str x1, [x19, #40]
+    LOAD_ADDR x0, lang_rt_heap_coalesce_count
+    ldr x1, [x0]
+    str x1, [x19, #48]
+    LOAD_ADDR x0, lang_rt_heap_double_free_count
+    ldr x1, [x0]
+    str x1, [x19, #56]
+    LOAD_ADDR x0, lang_rt_heap_chunk_count
+    ldr x1, [x0]
+    str x1, [x19, #64]
+    str xzr, [x19, #72]
+    LOAD_ADDR x0, lang_rt_heap_lock
+    bl .Lspin_unlock
+    mov x0, #0
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lhs_einval:
+    mov x0, #-ERR_EINVAL
+    ret
+ENDF lang_rt_heap_stats
+
+/* int64_t lang_rt_str_free(LangStr s) — explicit heap-owned string free. */
+DEFUN lang_rt_str_free
+    cbz x0, .Lsf_invalid
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x19, x0             /* target data pointer */
+    LOAD_ADDR x0, lang_rt_heap_lock
+    bl .Lspin_lock
+    LOAD_ADDR x0, lang_rt_heap_chunk_count
+    ldr x20, [x0]
+    mov x1, #HEAP_CHUNK_RECORDS
+    cmp x20, x1
+    b.ls .Lsf_count_ok
+    mov x20, #HEAP_CHUNK_RECORDS
+.Lsf_count_ok:
+    mov x21, #0             /* chunk index */
+.Lsf_chunk_loop:
+    cmp x21, x20
+    b.hs .Lsf_not_found_unlock
+    LOAD_ADDR x0, lang_rt_heap_chunks_base
+    ldr x22, [x0, x21, lsl #3]   /* chunk base */
+    LOAD_ADDR x0, lang_rt_heap_chunks_len
+    ldr x23, [x0, x21, lsl #3]   /* chunk len */
+    cmp x19, x22
+    b.lo .Lsf_chunk_next
+    add x24, x22, x23            /* chunk end */
+    cmp x19, x24
+    b.hs .Lsf_chunk_next
+    mov x22, x22                 /* cur header */
+.Lsf_walk:
+    add x1, x22, #16
+    cmp x1, x24
+    b.hi .Lsf_not_found_unlock
+    ldr x2, [x22]                /* capacity */
+    cbz x2, .Lsf_not_found_unlock
+    add x3, x22, #16             /* payload */
+    cmp x19, x3
+    b.eq .Lsf_found
+    b.lo .Lsf_not_found_unlock
+    add x22, x22, x2
+    add x22, x22, #16
+    b .Lsf_walk
+.Lsf_found:
+    ldur x1, [x22, #8]
+    tst x1, #HEAP_FLAG_FREE
+    b.ne .Lsf_not_found_unlock
+    mov x0, x3
+    bl .Lfree_core
+    LOAD_ADDR x0, lang_rt_heap_lock
+    bl .Lspin_unlock
+    mov x0, #0
+    b .Lsf_ret
+.Lsf_chunk_next:
+    add x21, x21, #1
+    b .Lsf_chunk_loop
+.Lsf_not_found_unlock:
+    LOAD_ADDR x0, lang_rt_heap_lock
+    bl .Lspin_unlock
+    mov x0, #-ERR_EINVAL
+.Lsf_ret:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lsf_invalid:
+    mov x0, #-ERR_EINVAL
+    ret
+ENDF lang_rt_str_free
 
 /* .Lfree_unlink_core: remove free payload x0 from its list.  Clobbers x1-x3. */
 .Lfree_unlink_core:
@@ -1536,6 +1717,25 @@ ENDF lang_rt_free
     mov x19, x0             /* current payload */
     ldur x20, [x19, #-16]   /* capacity */
     ldur x21, [x19, #-8]    /* flags | prev_total */
+    tst x21, #HEAP_FLAG_FREE
+    b.eq .Lfc_live
+    LOAD_ADDR x1, lang_rt_heap_double_free_count
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    b .Lfc_pop
+.Lfc_live:
+    LOAD_ADDR x1, lang_rt_heap_live_bytes
+    ldr x2, [x1]
+    sub x2, x2, x20
+    str x2, [x1]
+    LOAD_ADDR x1, lang_rt_heap_free_count
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    ldur x1, [x19, #-8]
+    orr x1, x1, #HEAP_FLAG_FREE
+    stur x1, [x19, #-8]
     and x22, x21, #HEAP_PREV_MASK
     cbz x22, .Lfc_check_next
     sub x23, x19, x22       /* prev payload */
@@ -1544,6 +1744,10 @@ ENDF lang_rt_free
     b.eq .Lfc_check_next
     mov x0, x23
     bl .Lfree_unlink_core
+    LOAD_ADDR x1, lang_rt_heap_coalesce_count
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
     mov x19, x23
     ldur x24, [x19, #-16]
     add x20, x24, x20
@@ -1558,6 +1762,10 @@ ENDF lang_rt_free
     b.eq .Lfc_finish
     add x0, x23, #16
     bl .Lfree_unlink_core
+    LOAD_ADDR x1, lang_rt_heap_coalesce_count
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
     add x20, x20, x24
     add x20, x20, #16
     b .Lfc_check_next
@@ -1573,6 +1781,7 @@ ENDF lang_rt_free
     str x24, [x23, #8]
     mov x0, x19
     bl .Lfree_insert_core
+.Lfc_pop:
     ldp x25, x26, [sp], #16
     ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16
@@ -1610,6 +1819,10 @@ ENDF lang_rt_realloc
     mov x20, x1             /* requested size */
     cbz x19, .Lrealloc_alloc
     cbz x20, .Lrealloc_free
+    LOAD_ADDR x1, lang_rt_heap_realloc_count
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
     ldur x21, [x19, #-16]   /* old capacity */
     cmp x21, x20
     b.hs .Lrealloc_same
@@ -1875,6 +2088,7 @@ DEFUN lang_rt_sleep_ns
     stp x19, x20, [sp, #-16]!
     sub sp, sp, #16
     mov x19, x0
+    mov x20, #0              /* blocked-worker token */
     cbz x19, .Lsleep_zero
     ldr x1, =0x7fffffffffffffff
     cmp x19, x1
@@ -1887,6 +2101,8 @@ DEFUN lang_rt_sleep_ns
     ldr x1, =0x7fffffffffffffff
 .Lsleep_have_deadline:
     mov x19, x1
+    bl .Lblocked_worker_enter
+    mov x20, x0
 .Lsleep_loop:
     ldr x1, =1000000000
     udiv x2, x19, x1
@@ -1906,6 +2122,10 @@ DEFUN lang_rt_sleep_ns
 .Lsleep_zero:
     mov x0, #0
 .Lsleep_ret:
+    mov x19, x0
+    mov x0, x20
+    bl .Lblocked_worker_leave
+    mov x0, x19
     add sp, sp, #16
     ldp x19, x20, [sp], #16
     ldp x29, x30, [sp], #16
@@ -4647,10 +4867,21 @@ ENDF lang_rt_task_yield
     add x0, x19, #TCB_CANCEL
     mov w1, #1
     bl .Lxchg32
+    mov x20, #0
+.Lcancel_wake_loop:
     add x0, x19, #TCB_WAIT_ADDR
     ldar x0, [x0]
     cbz x0, .Lcancel_no_wake
     bl .Lfutex_wake_all
+    add x20, x20, #1
+    cmp x20, #64
+    b.hs .Lcancel_no_wake
+    add x0, x19, #TCB_WAIT_ADDR
+    ldar x0, [x0]
+    cbz x0, .Lcancel_no_wake
+    mov x8, #SYS_SCHED_YIELD
+    svc #0
+    b .Lcancel_wake_loop
 .Lcancel_no_wake:
     mov x0, x19
     LOAD_ADDR x1, .Lfree_tcb_obj

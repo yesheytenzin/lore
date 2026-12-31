@@ -1,4 +1,4 @@
-/* Deterministic librt ABI v5 hot-path benchmark/stress driver (x86-64).
+/* Deterministic librt ABI v6 hot-path benchmark/stress driver (x86-64).
  *
  * Linked directly against src/runtime/librt_x64.o by
  * tests/runtime/test_librt_receipt.py.  Every iteration count is fixed and
@@ -143,12 +143,63 @@ static int channel_stress(void) {
   return 0;
 }
 
+static int gc_stress(void) {
+  LangRtHeapStats st0, st1;
+  if (lang_rt_heap_stats(NULL, 0) != -LANG_RT_EINVAL ||
+      lang_rt_heap_stats(&st0, sizeof(st0) - 1u) != -LANG_RT_EINVAL) {
+    return -20;
+  }
+  if (lang_rt_heap_stats(&st0, sizeof(st0)) != 0 || st0.reserved != 0) {
+    return -21;
+  }
+  for (int r = 0; r < 500; r++) {
+    LangStr a = { (const uint8_t *)"abc", 3 };
+    LangStr b = { (const uint8_t *)"defg", 4 };
+    LangStr c = lang_rt_str_concat(a, b);
+    if (c.data == NULL || c.len != 7 || c.data[0] != 'a' ||
+        c.data[6] != 'g') {
+      return -23;
+    }
+    mix(c.len ^ ((uint64_t)c.data[0] << 8));
+    if (lang_rt_str_free(c) != 0) {
+      return -24;
+    }
+    if (lang_rt_str_free(c) != -LANG_RT_EINVAL) {
+      return -25;
+    }
+  }
+  /* Static string must not be accepted for ownership reclamation. */
+  LangStr ro = { (const uint8_t *)"static", 6 };
+  if (lang_rt_str_free(ro) != -LANG_RT_EINVAL) {
+    return -26;
+  }
+  /* Double free is a safe no-op for lang_rt_free (counted). */
+  void *p = lang_rt_alloc(64);
+  if (p == NULL) {
+    return -27;
+  }
+  lang_rt_free(p);
+  lang_rt_free(p);
+  if (lang_rt_heap_stats(&st1, sizeof(st1)) != 0) {
+    return -28;
+  }
+  if (st1.live_bytes != st0.live_bytes ||
+      st1.double_free_count != st0.double_free_count + 1u ||
+      st1.free_count < st0.free_count + 501u ||
+      st1.coalesce_count < st0.coalesce_count) {
+    return -29;
+  }
+  return 0;
+}
+
 int main(void) {
   uint64_t abi = lang_rt_abi_version();
   int a = alloc_stress();
   int c = channel_stress();
-  printf("librt-bench abi=%llu alloc=%s chan=%s checksum=%016llx\n",
+  int g = gc_stress();
+  printf("librt-bench abi=%llu alloc=%s chan=%s gc=%s checksum=%016llx\n",
          (unsigned long long)abi, a == 0 ? "ok" : "fail",
-         c == 0 ? "ok" : "fail", (unsigned long long)g_checksum);
-  return (a == 0 && c == 0 && abi == LANG_RT_ABI_VERSION) ? 0 : 1;
+         c == 0 ? "ok" : "fail", g == 0 ? "ok" : "fail",
+         (unsigned long long)g_checksum);
+  return (a == 0 && c == 0 && g == 0 && abi == LANG_RT_ABI_VERSION) ? 0 : 1;
 }

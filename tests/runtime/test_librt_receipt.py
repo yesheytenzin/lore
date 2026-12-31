@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic ABI v5 runtime benchmark/stress receipt.
+"""Deterministic ABI v6 runtime benchmark/stress receipt.
 
 Assembles src/runtime/librt_x64.S, compiles tests/runtime/bench_librt.c
 against it (x86-64 Linux, System V ABI), runs the deterministic allocator +
@@ -106,7 +106,7 @@ def main(argv):
             fail(f"deterministic bench output drift:\n{outputs[0]!r}\n"
                  f"{outputs[1]!r}")
         m = re.match(
-            r"librt-bench abi=5 alloc=ok chan=ok checksum=([0-9a-f]{16})\n$",
+            r"librt-bench abi=6 alloc=ok chan=ok gc=ok checksum=([0-9a-f]{16})\n$",
             outputs[0])
         if not m:
             fail(f"unexpected bench output: {outputs[0]!r}")
@@ -128,7 +128,7 @@ def main(argv):
 
         receipt = {
             "receipt_version": 1,
-            "abi_version": 5,
+            "abi_version": 6,
             "arch": "x86-64",
             "sources_sha256": {
                 "src/runtime/librt_x64.S": sha256(ASM_X64),

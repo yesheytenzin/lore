@@ -2,8 +2,8 @@
 """Self-test for the AArch64 Linux shared runtime (src/runtime/librt_arm64.S).
 
 Assembles src/runtime/librt_arm64.S and tests/runtime/selftest_arm64.S with
-aarch64-linux-gnu-as or clang (AArch64 target), verifies the ABI v5 header /
-assembly constants, checks that the runtime exports exactly the 143-symbol
+aarch64-linux-gnu-as or clang (AArch64 target), verifies the ABI v6 header /
+assembly constants, checks that the runtime exports exactly the 145-symbol
 librt ABI surface with no undefined symbols, links a freestanding static
 AArch64 executable, and runs the assembly selftest under qemu-aarch64-static
 (or qemu-aarch64) when available.  If no AArch64 assembler or linker is
@@ -29,6 +29,7 @@ RUNTIME = ROOT / "src" / "runtime"
 HEADER = RUNTIME / "librt.h"
 ASM_SRC = RUNTIME / "librt_arm64.S"
 SELFTEST = ROOT / "tests" / "runtime" / "selftest_arm64.S"
+STRESS = ROOT / "tests" / "runtime" / "stress_arm64.S"
 
 ET_REL = 1
 ET_EXEC = 2
@@ -112,6 +113,7 @@ EXPECTED_EXPORTS = {
     "lang_rt_free",
     "lang_rt_futex_wait",
     "lang_rt_futex_wake",
+    "lang_rt_heap_stats",
     "lang_rt_memcpy",
     "lang_rt_memset",
     "lang_rt_mod_i32",
@@ -152,6 +154,7 @@ EXPECTED_EXPORTS = {
     "lang_rt_rwlock_write_unlock",
     "lang_rt_sleep_ns",
     "lang_rt_str_concat",
+    "lang_rt_str_free",
     "lang_rt_str_len",
     "lang_rt_sub_i32",
     "lang_rt_sub_i64",
@@ -298,9 +301,9 @@ def main():
     if not m_asm:
         fail("LANG_RT_ABI_VERSION not found in librt_arm64.S")
     asm_version = int(m_asm.group(1))
-    if hdr_version != asm_version or hdr_version != 5:
+    if hdr_version != asm_version or hdr_version != 6:
         fail(f"ABI version mismatch: header={hdr_version} "
-             f"asm={asm_version} expected 5")
+             f"asm={asm_version} expected 6")
 
     header_no_comments = re.sub(r"/\*.*?\*/", "", header_text, flags=re.S)
     header_syms = set(re.findall(r"\b(lang_rt_[a-z0-9_]+)\s*\(",
@@ -321,6 +324,8 @@ def main():
         rt_obj = tmp / "librt_arm64.o"
         test_obj = tmp / "selftest_arm64.o"
         exe = tmp / "selftest_arm64"
+        stress_obj = tmp / "stress_arm64.o"
+        stress_exe = tmp / "stress_arm64"
 
         # Assemble runtime + selftest.
         as_cmd = None
@@ -350,6 +355,15 @@ def main():
         if res.returncode != 0:
             fail("AArch64 assembler rejected selftest_arm64.S:\n"
                  f"{res.stdout}{res.stderr}")
+        if os.path.basename(as_cmd[0]).startswith("clang"):
+            stress_cmd = as_cmd[:as_cmd.index("-c") + 1] + [
+                str(STRESS), "-o", str(stress_obj)]
+        else:
+            stress_cmd = [as_cmd[0], "-o", str(stress_obj), str(STRESS)]
+        res = run_cmd(stress_cmd, text=True)
+        if res.returncode != 0:
+            fail("AArch64 assembler rejected stress_arm64.S:\n"
+                 f"{res.stdout}{res.stderr}")
 
         # Find nm/readelf for symbol and ELF header checks.
         nm_bin = which_tool(("llvm-nm", "aarch64-linux-gnu-nm", "nm"))
@@ -367,7 +381,7 @@ def main():
                 not re.search(r"Type:\s+REL", re_head):
             fail("readelf -h on runtime object did not report AArch64 REL")
 
-        # Exported symbol parity: exactly the 143-symbol ABI v5 surface.
+        # Exported symbol parity: exactly the 145-symbol ABI v6 surface.
         nm_out = require([nm_bin, "-g", "--defined-only", str(rt_obj)]).stdout
         exported = set()
         for line in nm_out.splitlines():
@@ -413,6 +427,27 @@ def main():
         if not re.search(r"Machine:\s+AArch64", re_exe) or \
                 not re.search(r"Type:\s+EXEC", re_exe):
             fail("readelf -h on linked executable did not report AArch64 EXEC")
+
+        stress_linked = False
+        stress_errors = []
+        for label, prefix in linkers:
+            if label in ("aarch64-linux-gnu-ld", "ld.lld", "env") or \
+                    (label.endswith("gcc")) or (label.endswith("clang")):
+                cmd = prefix + [str(stress_exe), str(rt_obj),
+                                str(stress_obj)]
+            else:
+                cmd = prefix + [str(rt_obj), str(stress_obj),
+                                "-o", str(stress_exe)]
+            res = run_cmd(cmd, text=True)
+            if res.returncode == 0 and stress_exe.is_file():
+                stress_linked = True
+                break
+            stress_errors.append(
+                f"{' '.join(cmd)}:\n{res.stdout}{res.stderr}")
+        if not stress_linked:
+            fail("all AArch64 linker candidates failed for stress:\n" +
+                 "\n".join(stress_errors))
+        check_elf(stress_exe, ET_EXEC, EM_AARCH64)
 
         # Optional execution under qemu user-mode.
         qemu = os.environ.get("QEMU_AARCH64") or which_tool(
@@ -485,7 +520,25 @@ def main():
         if res.stderr:
             fail(f"mode 'q': unexpected stderr={res.stderr!r}")
 
-        total_modes = 1 + len(trap_cases) + 2
+        # ABI v6 heap reclamation / multithread / scheduler stress modes.
+        stress_cases = [
+            ("a", b"gc-ok\n"),
+            ("t", b"heapmt-ok\n"),
+            ("c", b"cancel-ok\n"),
+        ]
+        for mode, want_out in stress_cases:
+            res = subprocess.run(qemu_cmd + [str(stress_exe), mode],
+                                 capture_output=True, timeout=90)
+            if res.returncode != 0:
+                fail(f"stress mode {mode!r}: exit {res.returncode}\n"
+                     f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+            if res.stdout != want_out:
+                fail(f"stress mode {mode!r}: stdout={res.stdout!r}, "
+                     f"want {want_out!r}")
+            if res.stderr:
+                fail(f"stress mode {mode!r}: unexpected stderr={res.stderr!r}")
+
+        total_modes = 1 + len(trap_cases) + 2 + len(stress_cases)
         print(f"test_librt_arm64: OK — {total_modes} modes, ABI "
               f"v{hdr_version}, {len(exported)} exported symbols "
               f"(assembler={os.path.basename(as_cmd[0])}, "

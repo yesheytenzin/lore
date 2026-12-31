@@ -4,7 +4,7 @@
  * assembly using raw clone/futex syscalls: it cannot be instrumented by
  * ThreadSanitizer and must not clobber %fs inside a glibc process.  This
  * harness therefore provides a documented pthread/condvar model of the same
- * ABI v5 task-scheduler protocol (bounded N-worker pool, per-worker local
+ * ABI v6 task-scheduler protocol (bounded N-worker pool, per-worker local
  * FIFO queues with work stealing, delayed tasks, timers, extended 65536-slot
  * handle tables, join/cancel/timeout/duplicate-join, pooled
  * task stacks, graceful shutdown) and validates C-visible ABI header
@@ -30,8 +30,8 @@
 #include "runtime/librt.h"
 
 /* ---- deterministic ABI/header layout checks -------------------------- */
-_Static_assert(LANG_RT_ABI_VERSION == 5u, "ABI version");
-_Static_assert(LANG_RT_ABI_VERSION_MAJOR == 5u, "ABI major");
+_Static_assert(LANG_RT_ABI_VERSION == 6u, "ABI version");
+_Static_assert(LANG_RT_ABI_VERSION_MAJOR == 6u, "ABI major");
 _Static_assert(LANG_RT_ABI_VERSION_MINOR == 0u, "ABI minor");
 _Static_assert(LANG_RT_HANDLE_SLOTS == 65536u, "handle slots");
 _Static_assert(LANG_RT_TASK_DEFAULT_WORKERS == 4u, "default workers");
@@ -70,6 +70,18 @@ _Static_assert(offsetof(LangRtTaskStats, task_tcbs_cached) == 72u,
                "stat9");
 _Static_assert(offsetof(LangRtTaskStats, timers_armed) == 80u, "stat10");
 _Static_assert(offsetof(LangRtTaskStats, reserved) == 88u, "stat11");
+_Static_assert(sizeof(LangRtHeapStats) == 80u, "heap stats size");
+_Static_assert(LANG_RT_HEAP_STATS_BYTES == 80u, "heap stats bytes");
+_Static_assert(offsetof(LangRtHeapStats, chunk_bytes) == 0u, "hstat0");
+_Static_assert(offsetof(LangRtHeapStats, live_bytes) == 8u, "hstat1");
+_Static_assert(offsetof(LangRtHeapStats, peak_live_bytes) == 16u, "hstat2");
+_Static_assert(offsetof(LangRtHeapStats, alloc_count) == 24u, "hstat3");
+_Static_assert(offsetof(LangRtHeapStats, free_count) == 32u, "hstat4");
+_Static_assert(offsetof(LangRtHeapStats, realloc_count) == 40u, "hstat5");
+_Static_assert(offsetof(LangRtHeapStats, coalesce_count) == 48u, "hstat6");
+_Static_assert(offsetof(LangRtHeapStats, double_free_count) == 56u, "hstat7");
+_Static_assert(offsetof(LangRtHeapStats, chunk_count) == 64u, "hstat8");
+_Static_assert(offsetof(LangRtHeapStats, reserved) == 72u, "hstat9");
 
 /* ---- model scheduler -------------------------------------------------- */
 #define MODEL_MAX_WORKERS 64
@@ -1102,6 +1114,6 @@ int main(void) {
     test_work_stealing();
     test_shutdown_and_delayed();
   }
-  printf("tsan-ok reps=2 tests=6 abi=5\n");
+  printf("tsan-ok reps=2 tests=6 abi=6\n");
   return 0;
 }

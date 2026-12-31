@@ -4,8 +4,8 @@
 Covers the direct x86-64, fast x86-64 and direct AArch64 backends:
 
   * default inline output is unchanged (`--runtime=inline` byte-identical);
-  * shared mode links the ABI v5 `librt_x64.S` / `librt_arm64.S` runtime
-    surface (all 143 `lang_rt_*` symbols) plus the fixed-name adapter object
+  * shared mode links the ABI v6 `librt_x64.S` / `librt_arm64.S` runtime
+    surface (all 145 `lang_rt_*` symbols) plus the fixed-name adapter object
     and runs programs using print/alloc/string helpers identically to inline;
   * object emission (`*_emit_object_runtime(..., shared=1)`) references
     `lang_rt_*` directly for print/alloc/assert/bounds/traps/checked
@@ -345,7 +345,7 @@ def test_x64_backends(tmp: Path):
             fail(f"{backend}: --link-runtime build failed: {res.stderr}")
         check_shared_executable(abi_out, EM_X86_64)
         rr = must_run([abi_out])
-        if rr.stdout != "5\n42\n4\n":
+        if rr.stdout != "6\n42\n4\n":
             fail(f"{backend}: ABI probe stdout {rr.stdout!r}")
 
         # Symbol resolution of concurrency primitives is verified via the
@@ -608,7 +608,7 @@ def test_arm64(tmp: Path):
               "-o", abi_out])
     check_shared_executable(abi_out, EM_AARCH64)
     rr = must_run([qemu, abi_out])
-    if rr.stdout != "5\n42\n4\n":
+    if rr.stdout != "6\n42\n4\n":
         fail(f"arm64 ABI probe stdout {rr.stdout!r}")
 
     shared2 = tmp / "arm64_shared_again"

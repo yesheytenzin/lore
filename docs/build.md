@@ -31,13 +31,13 @@ FFI ABI target and benchmark competitor.
   not auto-enabled). `--runtime=shared` (synonym `--link-runtime`) suppresses
   the inline allocator/print helpers and routes print, alloc, assert, bounds
   checks, trap blocks, `str_len` and checked arithmetic/div/mod calls directly
-  to the shared ABI v5 `lang_rt_*` symbols (the fast backend keeps its inline
+  to the shared ABI v6 `lang_rt_*` symbols (the fast backend keeps its inline
   arithmetic/bounds instruction templates where caching is involved but
   routes traps/assert/print/alloc/str_len through the shared ABI). It links
   `src/runtime/librt_x64.S` or `src/runtime/librt_arm64.S` plus a fixed-name
   adapter object whose only shim is `__lang_rt_str_concat` (the inline
   descriptor-pointer string convention differs from the shared by-value
-  `LangStr` ABI); all 143 `lang_rt_*` symbols are exposed, including
+  `LangStr` ABI); all 145 `lang_rt_*` symbols are exposed, including
   concurrency, allocation, trap, print, string and checked-arithmetic entry
   points. Local memory-only `__lang_rt_str_eq`/`__lang_rt_str_cmp` loops stay
   inline because the shared ABI has no equivalent symbols (and ARM64 keeps
@@ -510,7 +510,7 @@ build` defaults to this backend.
 `src/codegen/emit_llvm.{h,c}` lowers the same verified IR to deterministic
 LLVM IR text (functions, globals, string literals, structs/enums,
 SSE2-compatible scalar arithmetic, traps/asserts). It does not define runtime
-helpers: the single shared runtime ABI v5 (`src/runtime/librt_x64.S`, with
+helpers: the single shared runtime ABI v6 (`src/runtime/librt_x64.S`, with
 headers `src/runtime/librt.h` and `src/runtime/librt_llvm.ll`) owns every strong
 `lang_rt_*` symbol. Emitted IR declares the shared `lang_rt_*` helpers, and
 LLVM-only helpers use private `internal` linkage under `__lang_llvm_*`
@@ -552,7 +552,7 @@ to a fixed-name object.
   `DT_NEEDED` shared-object inputs) and dynamic-executable (`ET_EXEC` with
   `PT_INTERP`, `DT_NEEDED`, libc-symbol PLT/GOT resolution and optional CRT
   object inputs) output.
-- `src/runtime/librt.h` ABI v5 provides 8/16/32/64-bit atomics (including
+- `src/runtime/librt.h` ABI v6 provides 8/16/32/64-bit atomics (including
   fetch-and/or/xor), futex, threads, mutexes, rwlock/condvar/once, bounded
   channels with try/timeout-send/recv, bounded M:N worker-pool tasks with
   pooled guarded task stacks/TCBs, delayed tasks, timer handles, scheduler
@@ -564,7 +564,7 @@ to a fixed-name object.
   executable; the direct/fast/ARM64 backends default to inline syscall
   helpers and can opt into the shared runtime with `--runtime=shared`.
 - `src/runtime/librt_arm64.S` is the AArch64 Linux implementation of the
-  same ABI v5 surface (all 143 symbols, no undefined symbols): freestanding
+  same ABI v6 surface (all 145 symbols, no undefined symbols): freestanding
   GNU-as-compatible AArch64 assembly using raw Linux syscalls, `tpidr_el0`
   thread-local TCBs, LL/SC spinlocks/atomics, the AArch64 raw `clone`
   argument order, and AAPCS64 calling convention. It mirrors the x86-64
@@ -753,15 +753,15 @@ lowers functions reachable from `main`.
   (`.data` stores no absolute addresses).
   LLVM builds assemble the shared runtime to a fixed-name object inside the
   build work directory so temp object names do not leak into symbol tables.
-- `src/runtime/librt` ABI v5 is linked into every LLVM backend executable
+- `src/runtime/librt` ABI v6 is linked into every LLVM backend executable
   and tested standalone by `tests/runtime/`. `librt_x64.S` targets x86-64
-  Linux and `librt_arm64.S` implements the same 143-symbol surface for
+  Linux and `librt_arm64.S` implements the same 145-symbol surface for
   AArch64 Linux. The direct, ARM64 and fast backends keep self-contained
   inline syscall helpers as the default so standalone ELF output needs no
   external runtime object; `lang build --runtime=shared` (or
   `--link-runtime`) opts into linking the shared runtime instead. In shared
   mode print/alloc/assert/bounds/trap/checked-arithmetic/`str_len` calls are
-  rewritten to the shared `lang_rt_*` ABI directly, and all 143 ABI v5
+  rewritten to the shared `lang_rt_*` ABI directly, and all 145 ABI v6
   symbols (including concurrency/tasks/threads, trap, string and
   checked-arithmetic entry points) are resolved in the final executable. The
   fixed-name adapter object only provides the ABI-specific

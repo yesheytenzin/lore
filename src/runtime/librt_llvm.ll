@@ -1,4 +1,4 @@
-; librt_llvm.ll — LLVM IR declaration module for the Lang runtime ABI v5
+; librt_llvm.ll — LLVM IR declaration module for the Lang runtime ABI v6
 ; (x86-64 Linux, System V AMD64).  Declarations only: link generated IR with
 ; the freestanding object built from src/runtime/librt_x64.S.  Keep in sync
 ; with src/runtime/librt.h (tests/runtime/test_librt.py checks the symbol
@@ -41,6 +41,7 @@ declare i64 @lang_rt_sleep_ns(i64)
 declare ptr @lang_rt_alloc(i64)
 declare void @lang_rt_free(ptr)
 declare ptr @lang_rt_realloc(ptr, i64)
+declare i64 @lang_rt_heap_stats(ptr, i64)
 declare ptr @lang_rt_memcpy(ptr, ptr, i64)
 declare ptr @lang_rt_memset(ptr, i32, i64)
 
@@ -84,6 +85,7 @@ declare i64 @lang_rt_mod_u64(i64, i64)
 ; Strings
 declare i64 @lang_rt_str_len(%LangStr)
 declare %LangStr @lang_rt_str_concat(%LangStr, %LangStr)
+declare i64 @lang_rt_str_free(%LangStr)
 
 ; Frame / backtrace hook
 declare void @lang_rt_frame_push(ptr)

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Best-effort TSan/pthread concurrency validation for librt ABI v5.
+"""Best-effort TSan/pthread concurrency validation for librt ABI v6.
 
 The freestanding assembly runtime cannot be instrumented with
 ThreadSanitizer, so this test compiles tests/runtime/tsan_protocol_harness.c
 with -fsanitize=thread -pthread and runs a TSan-instrumented pthread model
-of the ABI v5 task-scheduler protocol plus C-visible header/ABI layout
+of the ABI v6 task-scheduler protocol plus C-visible header/ABI layout
 assertions.  It skips cleanly with a note when the compiler/TSan runtime is
 unavailable (or fails to start for known sandbox/ASLR reasons), and fails
 on any harness/TSan error once compilation succeeds.
@@ -92,7 +92,7 @@ def main():
                   file=sys.stderr)
             return 1
         print("test_tsan: OK ("
-              f"{platform.machine()}, ABI v5 pthread/TSan protocol harness)")
+              f"{platform.machine()}, ABI v6 pthread/TSan protocol harness)")
         return 0
 
 

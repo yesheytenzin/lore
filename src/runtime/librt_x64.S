@@ -1,4 +1,4 @@
-# librt_x64.S — Lang freestanding runtime ABI v5 for x86-64 Linux.
+# librt_x64.S — Lang freestanding runtime ABI v6 for x86-64 Linux.
 #
 # GNU as (AT&T syntax), no libc, no CRT, no C compiler path.  All OS access
 # is via raw Linux x86-64 syscalls.  ABI contract and struct layouts are
@@ -7,7 +7,7 @@
 # Assemble:  as --64 --fatal-warnings -o librt.o src/runtime/librt_x64.S
 # Link:      ld --build-id=none -o prog prog.o librt.o
 
-.equ LANG_RT_ABI_VERSION, 5
+.equ LANG_RT_ABI_VERSION, 6
 .equ LANG_RT_ENOSYS, 38
 .equ LANG_RT_MAX_FRAMES, 256
 .equ LANG_RT_TRAP_EXIT_CODE, 101
@@ -39,6 +39,11 @@
 .equ HEAP_SMALL_CLASSES, 256
 .equ HEAP_FLAG_FREE, 1
 .equ HEAP_PREV_MASK, -16
+/* Heap chunk registry + reclamation statistics (ABI v6).  Up to
+ * HEAP_CHUNK_RECORDS chunk ranges are recorded for safe lang_rt_str_free
+ * ownership validation; stats are always accurate. */
+.equ HEAP_CHUNK_RECORDS, 4096
+.equ HEAP_STATS_BYTES, 80
 
 /* Linux errno values returned as negative int64 status codes. */
 .equ ERR_EINTR, 4
@@ -60,7 +65,7 @@
 /* Monotonic clock + cancellable wait polling constants. */
 .equ CLOCK_MONOTONIC, 1
 .equ TIMER_ABSTIME, 1
-.equ WAIT_POLL_NS, 250000 /* 250 us cancellation poll slice */
+.equ WAIT_POLL_NS, 50000 /* 50 us fallback cancellation poll slice */
 .equ WAIT_DEADLINE_INFINITE, 0x7fffffffffffffff
 
 /* Raw Linux clone(2) flags for a shared-VM OS thread with a private TLS. */
@@ -284,6 +289,29 @@ lang_rt_free_head:
 .align 8
 lang_rt_free_small:
     .zero (HEAP_SMALL_CLASSES * 8)
+/* Heap reclamation stats + chunk range registry (all under heap_lock). */
+lang_rt_heap_chunk_bytes:
+    .zero 8
+lang_rt_heap_live_bytes:
+    .zero 8
+lang_rt_heap_peak_live_bytes:
+    .zero 8
+lang_rt_heap_alloc_count:
+    .zero 8
+lang_rt_heap_free_count:
+    .zero 8
+lang_rt_heap_realloc_count:
+    .zero 8
+lang_rt_heap_coalesce_count:
+    .zero 8
+lang_rt_heap_double_free_count:
+    .zero 8
+lang_rt_heap_chunk_count:
+    .zero 8
+lang_rt_heap_chunks_base:
+    .zero (HEAP_CHUNK_RECORDS * 8)
+lang_rt_heap_chunks_len:
+    .zero (HEAP_CHUNK_RECORDS * 8)
 .align 16
 lang_rt_main_tcb:
     .zero 4096
@@ -1506,12 +1534,33 @@ lang_rt_alloc:
     leaq (%r14,%r13), %r9     /* boundary sentinel at bump frontier */
     movq $0, (%r9)
     movq %r13, 8(%r9)
+    addq %rbx, lang_rt_heap_chunk_bytes(%rip)
+    movq lang_rt_heap_chunk_count(%rip), %rdx
+    cmpq $HEAP_CHUNK_RECORDS, %rdx
+    jae .Lalloc_chunk_unrecorded
+    leaq lang_rt_heap_chunks_base(%rip), %rax
+    movq %r14, (%rax,%rdx,8)
+    leaq lang_rt_heap_chunks_len(%rip), %rax
+    movq %rbx, (%rax,%rdx,8)
+.Lalloc_chunk_unrecorded:
+    incq lang_rt_heap_chunk_count(%rip)
     leaq 16(%r14), %rax
     jmp .Lalloc_ret
 
 .Lalloc_fail:
     xorl %eax, %eax
 .Lalloc_ret:
+    testq %rax, %rax
+    jz .Lalloc_ret_done
+    movq -16(%rax), %rdx
+    addq %rdx, lang_rt_heap_live_bytes(%rip)
+    movq lang_rt_heap_live_bytes(%rip), %rcx
+    cmpq lang_rt_heap_peak_live_bytes(%rip), %rcx
+    jbe .Lalloc_ret_cnt
+    movq %rcx, lang_rt_heap_peak_live_bytes(%rip)
+.Lalloc_ret_cnt:
+    incq lang_rt_heap_alloc_count(%rip)
+.Lalloc_ret_done:
     popq %r15
     popq %r14
     popq %r13
@@ -1537,6 +1586,125 @@ lang_rt_free:
 .Lfree_pub_ret:
     ret
 .size lang_rt_free, .-lang_rt_free
+
+/* int64_t lang_rt_heap_stats(LangRtHeapStats *out, uint64_t size)
+ * ABI v6 reclamation statistics snapshot (80 bytes). */
+.globl lang_rt_heap_stats
+.type lang_rt_heap_stats, @function
+lang_rt_heap_stats:
+    testq %rdi, %rdi
+    jz .Lhs_einval
+    cmpq $HEAP_STATS_BYTES, %rsi
+    jb .Lhs_einval
+    pushq %rbx
+    movq %rdi, %rbx
+    leaq lang_rt_heap_lock(%rip), %rdi
+    call .Lspin_lock
+    movq lang_rt_heap_chunk_bytes(%rip), %rax
+    movq %rax, 0(%rbx)
+    movq lang_rt_heap_live_bytes(%rip), %rax
+    movq %rax, 8(%rbx)
+    movq lang_rt_heap_peak_live_bytes(%rip), %rax
+    movq %rax, 16(%rbx)
+    movq lang_rt_heap_alloc_count(%rip), %rax
+    movq %rax, 24(%rbx)
+    movq lang_rt_heap_free_count(%rip), %rax
+    movq %rax, 32(%rbx)
+    movq lang_rt_heap_realloc_count(%rip), %rax
+    movq %rax, 40(%rbx)
+    movq lang_rt_heap_coalesce_count(%rip), %rax
+    movq %rax, 48(%rbx)
+    movq lang_rt_heap_double_free_count(%rip), %rax
+    movq %rax, 56(%rbx)
+    movq lang_rt_heap_chunk_count(%rip), %rax
+    movq %rax, 64(%rbx)
+    movq $0, 72(%rbx)
+    leaq lang_rt_heap_lock(%rip), %rdi
+    call .Lspin_unlock
+    xorl %eax, %eax
+    popq %rbx
+    ret
+.Lhs_einval:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size lang_rt_heap_stats, .-lang_rt_heap_stats
+
+/* int64_t lang_rt_str_free(LangStr s)
+ * ABI v6 explicit reclamation for heap-owned string buffers (e.g. results
+ * of lang_rt_str_concat).  Validates that s.data is the exact start of a
+ * live heap block by walking recorded chunk block headers under the heap
+ * lock; static/rodata strings and double frees return -EINVAL without
+ * touching the allocator.  Returns 0 when freed. */
+.globl lang_rt_str_free
+.type lang_rt_str_free, @function
+lang_rt_str_free:
+    testq %rdi, %rdi
+    jz .Lsf_invalid
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    subq $16, %rsp
+    movq %rdi, %rbx
+    leaq lang_rt_heap_lock(%rip), %rdi
+    call .Lspin_lock
+    movq lang_rt_heap_chunk_count(%rip), %r12
+    cmpq $HEAP_CHUNK_RECORDS, %r12
+    jbe .Lsf_count_ok
+    movq $HEAP_CHUNK_RECORDS, %r12
+.Lsf_count_ok:
+    xorl %r13d, %r13d
+.Lsf_chunk_loop:
+    cmpq %r12, %r13
+    jae .Lsf_not_found_unlock
+    leaq lang_rt_heap_chunks_base(%rip), %rax
+    movq (%rax,%r13,8), %rdi
+    leaq lang_rt_heap_chunks_len(%rip), %rax
+    movq (%rax,%r13,8), %rsi
+    cmpq %rdi, %rbx
+    jb .Lsf_chunk_next
+    leaq (%rdi,%rsi), %rax
+    cmpq %rax, %rbx
+    jae .Lsf_chunk_next
+    movq %rdi, %rcx           /* cur header */
+.Lsf_walk:
+    leaq 16(%rcx), %rdx
+    cmpq %rax, %rdx
+    ja .Lsf_not_found_unlock
+    movq (%rcx), %rdx         /* capacity */
+    testq %rdx, %rdx
+    jz .Lsf_not_found_unlock
+    leaq 16(%rcx), %r8        /* payload */
+    cmpq %rbx, %r8
+    je .Lsf_found
+    ja .Lsf_not_found_unlock
+    leaq 16(%rcx,%rdx), %rcx
+    jmp .Lsf_walk
+.Lsf_found:
+    testb $HEAP_FLAG_FREE, 8(%rcx)
+    jnz .Lsf_not_found_unlock
+    movq %r8, %rdi
+    call .Lfree_core
+    leaq lang_rt_heap_lock(%rip), %rdi
+    call .Lspin_unlock
+    xorl %eax, %eax
+    jmp .Lsf_ret
+.Lsf_chunk_next:
+    incq %r13
+    jmp .Lsf_chunk_loop
+.Lsf_not_found_unlock:
+    leaq lang_rt_heap_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, %rax
+.Lsf_ret:
+    addq $16, %rsp
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Lsf_invalid:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size lang_rt_str_free, .-lang_rt_str_free
 
 /* .Lfree_unlink_core: remove free payload rdi from its class/overflow list.
  * Caller holds lang_rt_heap_lock.  Clobbers rax, rcx, rdx. */
@@ -1612,6 +1780,14 @@ lang_rt_free:
     movq %rdi, %rbx           /* current payload */
     movq -16(%rbx), %r12      /* current capacity */
     movq -8(%rbx), %r13       /* flags | prev_total */
+    testb $HEAP_FLAG_FREE, %r13b
+    jz .Lfc_live
+    incq lang_rt_heap_double_free_count(%rip)
+    jmp .Lfc_pop
+.Lfc_live:
+    subq %r12, lang_rt_heap_live_bytes(%rip)
+    incq lang_rt_heap_free_count(%rip)
+    orq $HEAP_FLAG_FREE, -8(%rbx) /* mark even if merged into prev block */
     movq %r13, %rax
     andq $HEAP_PREV_MASK, %rax
     jz .Lfc_check_next
@@ -1621,6 +1797,7 @@ lang_rt_free:
     jz .Lfc_check_next
     movq %r14, %rdi
     call .Lfree_unlink_core
+    incq lang_rt_heap_coalesce_count(%rip)
     movq %r14, %rbx           /* merged header is previous block */
     movq -16(%rbx), %rax
     leaq 16(%rax,%r12), %r12  /* newcap = prevcap + 16 + curcap */
@@ -1635,6 +1812,7 @@ lang_rt_free:
     movq %rax, %r15           /* save next capacity */
     leaq 16(%r14), %rdi
     call .Lfree_unlink_core
+    incq lang_rt_heap_coalesce_count(%rip)
     leaq 16(%r12,%r15), %r12  /* newcap = curcap + 16 + nextcap */
     jmp .Lfc_check_next
 .Lfc_finish:
@@ -1649,6 +1827,7 @@ lang_rt_free:
     movq %rax, 8(%r14)        /* following prev_total = merged total */
     movq %rbx, %rdi
     call .Lfree_insert_core
+.Lfc_pop:
     popq %r15
     popq %r14
     popq %r13
@@ -1687,6 +1866,7 @@ lang_rt_realloc:
     jz .Lrealloc_alloc
     testq %rsi, %rsi
     jz .Lrealloc_free
+    incq lang_rt_heap_realloc_count(%rip)
     pushq %rbx
     pushq %r12
     pushq %r13
@@ -1985,6 +2165,7 @@ lang_rt_sleep_ns:
     pushq %rbx
     pushq %r12
     subq $24, %rsp
+    movq $0, 16(%rsp)         /* blocked-worker token */
     movq %rdi, %rbx
     testq %rbx, %rbx
     jz .Lsleep_zero
@@ -2001,6 +2182,10 @@ lang_rt_sleep_ns:
     movabsq $WAIT_DEADLINE_INFINITE, %rax
 .Lsleep_have_deadline:
     movq %rax, %r12
+    /* A task sleeping on a pool worker counts as blocked so the scheduler
+     * can grow a helper worker when runnable work is pending. */
+    call .Lblocked_worker_enter
+    movq %rax, 16(%rsp)
 .Lsleep_loop:
     movq %r12, %rax
     xorq %rdx, %rdx
@@ -2022,6 +2207,10 @@ lang_rt_sleep_ns:
 .Lsleep_zero:
     xorl %eax, %eax
 .Lsleep_ret:
+    movq %rax, %rbx
+    movq 16(%rsp), %rdi
+    call .Lblocked_worker_leave
+    movq %rbx, %rax
     addq $24, %rsp
     popq %r12
     popq %rbx
@@ -2093,6 +2282,7 @@ lang_rt_sleep_ns:
     pushq %rbx
     pushq %r12
     subq $8, %rsp
+    call .Lensure_tls
     movq %fs:8, %rbx
     testq %rbx, %rbx
     jz .Lbwe_none
@@ -4877,6 +5067,8 @@ lang_rt_task_yield:
 /* Common cancel helper: rdi=handle, rsi=handle table. */
 .Lcancel_common:
     pushq %rbx
+    pushq %r12
+    subq $8, %rsp
     call .Lhandle_acquire
     testq %rax, %rax
     jz .Lcancel_invalid
@@ -4885,22 +5077,37 @@ lang_rt_task_yield:
     xchgl %eax, TCB_CANCEL(%rbx)
     /* Wake the target immediately if it has published a wait address.
      * The cancel flag is set first (full barrier from xchg), so even if
-     * the target is between waits it observes the flag on re-entry; if a
-     * wake races with futex_wait entry the bounded poll slice bounds it. */
+     * the target is between waits it observes the flag on re-entry.  A
+     * small bounded re-wake handshake closes the publish/check vs
+     * futex_wait-entry race without waiting for the fallback poll slice:
+     * yield and re-wake while the target still publishes the address. */
+    xorl %r12d, %r12d
+.Lcancel_wake_loop:
     movq TCB_WAIT_ADDR(%rbx), %rdi
     testq %rdi, %rdi
     jz .Lcancel_no_wake
     movl $0x7fffffff, %esi
     call lang_rt_futex_wake
+    incq %r12
+    cmpq $64, %r12
+    jae .Lcancel_no_wake
+    movq TCB_WAIT_ADDR(%rbx), %rax
+    testq %rax, %rax
+    jz .Lcancel_no_wake
+    movl $SYS_SCHED_YIELD, %eax
+    syscall
+    jmp .Lcancel_wake_loop
 .Lcancel_no_wake:
     movq %rbx, %rdi
     leaq .Lfree_tcb_obj(%rip), %rsi
     call .Lobj_release
     xorl %eax, %eax
-    popq %rbx
-    ret
+    jmp .Lcancel_ret
 .Lcancel_invalid:
     movq $-ERR_EINVAL, %rax
+.Lcancel_ret:
+    addq $8, %rsp
+    popq %r12
     popq %rbx
     ret
 

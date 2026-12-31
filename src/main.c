@@ -111,7 +111,7 @@ static void print_help(FILE *out) {
           "        [--pgo-runs=N] [--autofdo=PATH] [--bolt] [--bolt-profile=PATH]\n"
           "        [--llvm-report] [-o PATH] <file>\n"
           "                                   --runtime=shared links src/runtime/\n"
-          "                                   librt_x64.S / librt_arm64.S (ABI v5)\n"
+          "                                   librt_x64.S / librt_arm64.S (ABI v6)\n"
           "                                   instead of inline helpers for direct/\n"
           "                                   arm64/fast executables; --link-runtime\n"
           "                                   is a synonym (default --runtime=inline)\n"

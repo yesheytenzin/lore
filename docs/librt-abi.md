@@ -1,12 +1,23 @@
-# librt — Shared ABI-versioned runtime (ABI v5)
+# librt — Shared ABI-versioned runtime (ABI v6)
 
-`src/runtime/librt.h` defines the shared ABI v5 runtime surface and
+`src/runtime/librt.h` defines the shared ABI v6 runtime surface and
 `src/runtime/librt_llvm.ll` mirrors it as an LLVM IR declaration module.
 There are two freestanding, raw-syscall assembly implementations of that
 surface: `src/runtime/librt_x64.S` (x86-64, used by the direct x86-64 and
 LLVM backends) and `src/runtime/librt_arm64.S` (AArch64 Linux). Both are
 GNU-as-compatible assembly with no libc, no CRT, no C compiler or C codegen
-path, and both export the same 143 symbols with no undefined symbols.
+path, and both export the same 145 symbols with no undefined symbols.
+
+ABI v6 is a backward-compatible extension of v5: all 143 v5 symbols keep
+their signatures and behavior, and two reclamation entry points are added:
+`lang_rt_str_free` (validated explicit free of heap-owned string buffers
+such as `lang_rt_str_concat` results) and `lang_rt_heap_stats` (fixed
+80-byte allocator/reclamation snapshot). The allocator now keeps a chunk
+range registry, records coalescing/alloc/free/double-free statistics, makes
+double `lang_rt_free` a safe counted no-op, and string/task cancellation
+hardening lowers the cancellable-wait fallback slice to 50 us with a bounded
+targeted re-wake handshake. ABI v6 adds reclamation inspection/ownership
+APIs only; existing programs linked against v5 semantics continue to work.
 
 ABI v5 adds a bounded M:N task scheduler and concurrency support surface:
 tasks no longer map one dedicated OS thread each. The runtime lazily starts
@@ -45,14 +56,14 @@ thread-aware.
 
 ## ARM64 implementation status
 
-`src/runtime/librt_arm64.S` implements the complete ABI v5 surface for
-AArch64 Linux with full symbol parity (143/143 exported symbols, verified by
+`src/runtime/librt_arm64.S` implements the complete ABI v6 surface for
+AArch64 Linux with full symbol parity (145/145 exported symbols, verified by
 `tests/runtime/test_librt_arm64.py` against `librt.h`):
 
 | Group | Symbols | Status |
 |---|---|---|
-| ABI identity/control, raw write/print/eprint, traps/fatal/assert, checked bounds/integer ops, strings, frames/backtrace | 41 | Implemented |
-| Heap allocator/realloc/free and memcpy/memset | 5 | Implemented |
+| ABI identity/control, raw write/print/eprint, traps/fatal/assert, checked bounds/integer ops, strings (incl. `str_free`), frames/backtrace | 42 | Implemented |
+| Heap allocator/realloc/free/stats and memcpy/memset | 6 | Implemented |
 | Monotonic timing and sleep (`monotonic_ns`, `sleep_ns`) | 2 | Implemented |
 | 8/16/32/64-bit atomics (load/store/CAS/swap/fetch_add/sub/and/or/xor, ordering validation) | 36 | Implemented |
 | Raw futex wait/wake | 2 | Implemented |
@@ -83,13 +94,18 @@ assembler/linker and QEMU are available).
 ## Versioning and ABI identity
 
 - `LANG_RT_ABI_VERSION` is `5` (`MAJOR` 5, `MINOR` 0) in `librt.h` and
-  `.equ LANG_RT_ABI_VERSION, 5` in `librt_x64.S` and `librt_arm64.S`; all
+  `.equ LANG_RT_ABI_VERSION, 6` in `librt_x64.S` and `librt_arm64.S`; all
   three must stay in sync.
   ABI v5 constants include `LANG_RT_TASK_DEFAULT_WORKERS = 4`,
   `LANG_RT_TASK_MAX_WORKERS = 64`, `LANG_RT_TASK_STACK_BYTES = 524288`,
   `LANG_RT_TASK_STACK_GUARD_BYTES = 4096`, and
   `LANG_RT_TASK_STATS_BYTES = 96`; the `LangRtTaskStats` layout is a
-  fixed-offset ABI checked by the runtime and TSan harness tests.
+  fixed-offset ABI checked by the runtime and TSan harness tests.  ABI v6
+  adds `LANG_RT_HEAP_STATS_BYTES = 80` and the fixed-offset
+  `LangRtHeapStats` layout (`+0 chunk_bytes`, `+8 live_bytes`,
+  `+16 peak_live_bytes`, `+24 alloc_count`, `+32 free_count`,
+  `+40 realloc_count`, `+48 coalesce_count`, `+56 double_free_count`,
+  `+64 chunk_count`, `+72 reserved=0`).
 - `uint64_t lang_rt_abi_version(void)` returns the ABI version (in `rax` on
   x86-64, `x0` on AArch64). Linked programs should compare it at startup;
   the self-tests assert the header macro, assembly constants, and runtime
@@ -97,7 +113,8 @@ assembler/linker and QEMU are available).
 - The runtime header/hash and ABI version are intended to be part of build
   cache keys and object metadata (`spec/runtime.md` §12.4/§12.7).
 - Breaking changes to a symbol signature, struct layout, or observable
-  behavior require bumping `LANG_RT_ABI_VERSION`. v5 is a breaking bump
+  behavior require bumping `LANG_RT_ABI_VERSION`. v6 is a compatible
+  extension of v5 (two added symbols, no changed signature/layout). v5 is a breaking bump
   relative to v4 because the task implementation moved from one dedicated
   OS thread per task to a bounded M:N worker pool (observable through
   concurrency/worker count, stack mapping/PID/TID behavior, and the new
@@ -113,7 +130,7 @@ assembler/linker and QEMU are available).
   as SeqCst. v2 was a breaking bump relative to v1 because the former
   `-ENOSYS` concurrency stubs performed real work and the frame stack became
   per-thread. `LANG_RT_STUB_RESULT` remains defined for source compatibility
-  only; no symbol returns it in v2/v3/v4/v5.
+  only; no symbol returns it in v2..v6.
 
 ## Calling convention
 
@@ -219,7 +236,22 @@ zero-extended `i1` from LLVM); only bit 0 is inspected.
 | `+80` | `timers_armed` | timer handles currently armed |
 | `+88` | `reserved` | always zero |
 
-## Exported symbols (143)
+`LangRtHeapStats` (ABI v6, 80 bytes, all `uint64_t`):
+
+| Offset | Field | Meaning |
+|---|---|---|
+| `+0` | `chunk_bytes` | total bytes mapped in heap chunks |
+| `+8` | `live_bytes` | sum of capacities of live allocated blocks |
+| `+16` | `peak_live_bytes` | high-water mark of `live_bytes` |
+| `+24` | `alloc_count` | successful block allocations (incl. realloc growth) |
+| `+32` | `free_count` | successful block frees |
+| `+40` | `realloc_count` | realloc calls with non-NULL ptr and size > 0 |
+| `+48` | `coalesce_count` | adjacent free-block coalescing merges |
+| `+56` | `double_free_count` | double frees detected and skipped safely |
+| `+64` | `chunk_count` | heap chunks mmap'd since process start |
+| `+72` | `reserved` | always zero |
+
+## Exported symbols (145)
 
 ### Identity / process control
 `lang_rt_abi_version`, `lang_rt_exit` (raw `exit_group(2)` syscall,
@@ -242,15 +274,20 @@ noreturn; terminates all threads in the process).
   consuming/acquiring the resource.
 - Cancellation convention: every blocking mutex/RwLock/condvar/channel/once
   wait and thread/task join polls the current thread/task cancellation flag
-  at least every `WAIT_POLL_NS` (250 us) by bounding each `futex_wait` slice.
-  When the flag is observed while blocked, the wait returns `-ECANCELED`.
+  at least every `WAIT_POLL_NS` (50 us fallback slice in ABI v6) by bounding
+  each `futex_wait` slice. Cancellable waits also publish their futex address
+  in the cancellation TCB; `thread_cancel`/`task_cancel` sets the flag and
+  performs a bounded targeted re-wake handshake (up to 64 wake/yield rounds)
+  to close the publish/check vs futex-entry race without waiting for the
+  fallback slice. When the flag is observed while blocked, the wait returns
+  `-ECANCELED`.
   Cancellation is cooperative: no signals are sent and a non-blocking
   operation that completes without waiting can still succeed after a
   cancellation request.
 
-### Heap (thread-safe)
-`lang_rt_alloc`, `lang_rt_free`, `lang_rt_realloc`, plus
-`lang_rt_memcpy`, `lang_rt_memset`.
+### Heap (thread-safe, ABI v6 reclamation stats)
+`lang_rt_alloc`, `lang_rt_free`, `lang_rt_realloc`, `lang_rt_heap_stats`,
+plus `lang_rt_memcpy`, `lang_rt_memset`.
 
 - Allocator is a deterministic mmap-backed bump pointer (64 KiB chunks,
   page-rounded dedicated chunks for large requests) plus segregated
@@ -283,8 +320,24 @@ noreturn; terminates all threads in the process).
 - `alloc(0)` returns a unique non-NULL 16-byte block; allocation failure
   returns `NULL`.
 - `free(NULL)` is a no-op. Freed blocks go on the appropriate free list
-  and may be reused by later allocations. Invalid/double frees are outside
-  the ABI contract.
+  and may be reused by later allocations. In ABI v6 immediate double-free
+  detection uses the free flag (including a block that was coalesced into a
+  previous free neighbour): the second free is skipped and counted in
+  `LangRtHeapStats.double_free_count`. Fully arbitrary stale/interior
+  pointers still remain outside the `lang_rt_free` contract; use
+  `lang_rt_str_free` for validated pointer ownership checks.
+- ABI v6 records up to 4096 chunk ranges `[base, base+len)` under the heap
+  lock (the chunk and stats counters remain accurate beyond that registry
+  cap). `lang_rt_heap_stats(out, size)` fills the 80-byte snapshot under the
+  lock and returns 0, or `-EINVAL` for NULL/`size < LANG_RT_HEAP_STATS_BYTES`.
+  `live_bytes` returns to its baseline once callers release their blocks,
+  which is used by the GC/reclamation stress tests to detect leaks.
+- Reclamation strategy: the runtime is explicit-ownership (manual free/
+  realloc plus coalescing free lists), not tracing GC; there is no implicit
+  root scanning. Generated strings returned by `lang_rt_str_concat` are
+  caller-owned and can be released with `lang_rt_free` or the validated
+  `lang_rt_str_free` hook. Codegen temporaries are not yet automatically
+  freed; language-level reclamation integration remains a follow-up.
 - `realloc(NULL, n)` = `alloc(n)`; `realloc(p, 0)` frees `p` and returns
   `NULL`; growing allocates, copies `min(old_capacity, new_size)` bytes,
   frees the old block; shrinking keeps the same pointer/capacity. On failure
@@ -327,7 +380,7 @@ noreturn; terminates all threads in the process).
 - `lang_rt_assert(false)` calls `lang_rt_fatal("assertion failed")`.
 
 ### Strings
-`lang_rt_str_len`, `lang_rt_str_concat`.
+`lang_rt_str_len`, `lang_rt_str_concat`, `lang_rt_str_free`.
 
 - `lang_rt_str_len(s)` returns `s.len` (no scanning).
 - `lang_rt_str_concat(a, b)` allocates `a.len + b.len` bytes, copies both
@@ -335,6 +388,11 @@ noreturn; terminates all threads in the process).
   data via `lang_rt_free`). Length overflow calls
   `lang_rt_fatal("string too large")`; allocation failure calls
   `lang_rt_fatal("out of memory")`.
+- `lang_rt_str_free(s)` is the ABI v6 explicit reclamation hook for
+  heap-owned strings. Under the heap lock it walks the recorded chunk block
+  headers to verify `s.data` is the exact payload of a live allocation; it
+  then frees the block and returns 0. Static/rodata strings, interior
+  pointers, and double frees return `-EINVAL` without modifying the heap.
 
 ### Frame / backtrace hook (thread-local)
 `lang_rt_frame_push`, `lang_rt_frame_pop`, `lang_rt_frame_reset`,
@@ -444,7 +502,7 @@ Semantics:
 - `thread_cancel(handle)` atomically sets the target thread's cancellation
   flag (`xchg`) and returns 0, or `-EINVAL` for an invalid/stale handle. It
   is cooperative (no signal/forced termination): blocked waits are woken
-  by a targeted futex wake (with a 250 us safety slice) and return
+  by a targeted futex wake handshake (with a 50 us fallback slice) and return
   `-ECANCELED`, and the thread observes
   its own flag via `thread_cancelled()` (1 if set, 0 otherwise; the main
   thread starts and remains uncancelled). If the cancelled thread's entry
@@ -715,7 +773,7 @@ Semantics:
   cancellation by polling `task_cancelled()`, and any task blocked in a
   mutex/RwLock/condvar/channel/once wait or join is woken immediately by a
   targeted `futex_wake` on its published wait address (and returns
-  `-ECANCELED`), with a bounded 250 us poll slice retained as a wake/cancel
+  `-ECANCELED`), with a bounded 50 us fallback poll slice plus a re-wake handshake retained as a wake/cancel
   race safety net. While a worker runs a
   task, cancellation polls and blocking waits observe that task's flag;
   `thread_cancelled()` has the same task-aware behavior inside a task and
@@ -870,7 +928,7 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    object statically with `librt.o` via `ld`;
 2. checks the linked binaries are `ET_EXEC` x86-64 with no `PT_INTERP` /
    `PT_DYNAMIC`;
-3. checks `librt.o` exports exactly the 143 functions declared in `librt.h`
+3. checks `librt.o` exports exactly the 145 functions declared in `librt.h`
    and has zero undefined symbols;
 4. checks header/assembly/runtime ABI version agreement (v5), deterministic
    ABI v5 constants/declarations (`LANG_RT_TASK_*`, `LangRtTaskStats`
@@ -942,8 +1000,11 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    - `h`: 5000 simultaneous mutex handles (exercising the extended slots
      4096..4999 beyond the base 4096-slot encoding), lock/unlock spot checks
      at indices 0/4096/4999, and stale-handle rejection after destruction.
-8. runs five ABI v5 modes of the freestanding `v5_x64.S` binary (38 total
-   modes):
+8. runs five ABI v5 modes of the freestanding `v5_x64.S` binary, plus three
+   ABI v6 reclamation/scheduler modes of the freestanding `gc_x64.S` binary
+   (`A` allocator/coalescing/realloc/double-free/string-free/multi-chunk GC
+   stress, `T` 4-thread allocator + str_free stress, `C` sleep-growth and
+   repeated cancellation-latency stress), 42 total modes:
    - `m`: deterministic ABI v5 stats layout/offsets, init argument
      validation (`-1`/`65` -> `-EINVAL`, double init -> `-EBUSY`), two
      concurrent gate tasks proving both configured workers run, 100 tasks ×
@@ -977,7 +1038,7 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    `librt_x64.S`, compiles `tests/runtime/bench_librt.c` against it, executes
    the fixed-iteration allocator/channel benchmark twice, asserts
    byte-identical stdout/checksum, and emits an optional JSON receipt with
-   source digests, the 143-symbol export list, deterministic bench output,
+   source digests, the 145-symbol export list, deterministic bench output,
    non-gating elapsed timings, and the x64/ARM64-QEMU/TSan suite summaries.
 
 The concurrency/stress/timed modes compile and run as freestanding static ELF
@@ -994,14 +1055,18 @@ QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
    as available; reports the tools used;
 2. checks the `librt.h` ABI version and the `.equ LANG_RT_ABI_VERSION` in
    `librt_arm64.S` agree (v5), and that the header declares exactly the
-   expected 143-symbol ABI surface;
+   expected 145-symbol ABI surface;
 3. assembles `librt_arm64.S` and `tests/runtime/selftest_arm64.S` and uses
    `nm` plus `readelf` (llvm-nm/llvm-readelf or GNU cross tools) to verify
-   the object is `EM_AARCH64` `ET_REL`, exports exactly the 143 expected
+   the object is `EM_AARCH64` `ET_REL`, exports exactly the 145 expected
    `lang_rt_*` functions with no undefined symbols, and that the linked
    static executable is `EM_AARCH64` `ET_EXEC` with no `PT_INTERP` /
    `PT_DYNAMIC`;
-4. runs the freestanding assembly selftest under QEMU in seven modes:
+4. assembles `tests/runtime/stress_arm64.S` and runs three ABI v6 stress
+   modes under QEMU (`a` allocator/coalescing/realloc/string-free stats,
+   `t` 4-thread allocator + str_free stress, `c` sleep-growth and repeated
+   cancellation-latency stress), in addition to the freestanding assembly
+   selftest under QEMU in seven modes:
    - `b`: ABI version, output/print/write/eprint formatting, bounds and
      checked 32/64-bit signed/unsigned arithmetic, memcpy/memset, heap
      alloc/realloc/free, `alloc(0)` uniqueness, deterministic allocator
@@ -1049,7 +1114,7 @@ first and skips cleanly with a note if the compiler lacks libtsan or the
 sandbox/ASLR prevents TSan startup; CI Ubuntu runners with `build-essential`
 supply the TSan runtime.
 
-## Known limitations (ABI v5)
+## Known limitations (ABI v6)
 
 - Supported targets are x86-64 Linux (`librt_x64.S`) and AArch64 Linux
   (`librt_arm64.S`, validated standalone under QEMU and wired into the
@@ -1087,7 +1152,7 @@ supply the TSan runtime.
   termination, or cancellation masks): blocked mutex/RwLock/condvar/channel/
   once waits and joins publish their futex address and are woken by a
   targeted `futex_wake` from cancel, so the common wakeup is immediate
-  while preserving cooperative semantics; a bounded 250 us `futex_wait`
+  while preserving cooperative semantics; a bounded 50 us `futex_wait`
   safety slice remains for the wake/cancel entry race (e.g. no signal is
   delivered to force early EINTR), and operations that complete without
   blocking can still succeed after a cancellation request. `sleep_ns`, raw futex
@@ -1121,24 +1186,27 @@ supply the TSan runtime.
   (language-level element typing integration remains). Untyped channels
   still validate recv size against the queued message size.
 - Allocator remains a bump + segregated-size-class/overflow free-list design
-  with a global spinlock (no per-thread arenas or caches; adjacent free
-  blocks are never coalesced, so fragmentation can still grow under
-  adversarial mixed-size workloads) and is not TSan-instrumented
-  (freestanding asm build). The deterministic allocator stress covers
-  classes, splitting, realloc growth and canaries on x64 and ARM64.
+  with boundary-tag adjacent-block coalescing and a global spinlock (no
+  per-thread arenas/caches or tracing GC, so single-spinlock contention and
+  some fragmentation remain possible) and is not TSan-instrumented
+  (freestanding asm build). ABI v6 adds safe double-free handling, a chunk
+  registry, `lang_rt_heap_stats`, and validated `lang_rt_str_free`
+  reclamation. The deterministic allocator stress covers classes, splitting,
+  coalescing, realloc, canaries, multithreaded churn and string-free
+  reclamation on x64 and ARM64/QEMU (`gc_x64.S`, `stress_arm64.S`).
 - Frame stacks are thread-local via `%fs` (x86-64) or `tpidr_el0` (AArch64),
   max 256 frames each (worker TCB frame stacks are reset per task), but there
   is no unwinding/DWARF integration and no per-thread trap exit isolation
   (traps abort the process via `exit_group`).
-- The ARM64 runtime is covered by the assembly selftest under QEMU and is
-  now selectable by the direct ARM64 backend via
+- The ARM64 runtime is covered by the assembly selftest plus the new
+  `stress_arm64.S` allocator/GC/multithread/cancellation stress under QEMU
+  and is selectable by the direct ARM64 backend via
   `lang build --backend=arm64 --runtime=shared` (and by the LLVM AArch64
-  pipeline); there is still no ARM64 stress/race harness (x86-64 has
-  `stress_x64.S`/`v4_x64.S`/`v5_x64.S` and the TSan protocol harness) and no
-  ARM64 litmus/formal memory model validation. The direct x86-64, fast and
+  pipeline); there is still no ARM64 litmus/formal memory model validation
+  and the full x86-64 race/guard harness is not duplicated on ARM64. The direct x86-64, fast and
   ARM64 backends keep their self-contained inline helpers by default and opt
   into the shared runtime with `--runtime=shared`/`--link-runtime`, which
-  exposes the full 143-symbol ABI v5 surface (concurrency, allocator, trap,
+  exposes the full 145-symbol ABI v6 surface (concurrency, allocator, trap,
   print, string and checked-arithmetic entry points) via
   `librt_x64.S`/`librt_arm64.S` plus a fixed-name adapter object whose only
   shim is `__lang_rt_str_concat` (print/alloc/assert/bounds/trap/checked
@@ -1158,10 +1226,14 @@ supply the TSan runtime.
   relaxed per-worker deques for work stealing (current stealing shares the
   scheduler spinlock), stackful task suspension so tasks can suspend on
   channels/timers/mutexes without blocking workers, structured scopes, and
-  signal-based cancellation wakeups to eliminate the 250 us safety slice
-  entirely. Timer callbacks run on the dedicated timer thread, so a
-  blocking callback serializes later timers (dispatching callbacks to
-  workers or per-timer threads is future work).
+  signal-based cancellation wakeups to eliminate the 50 us fallback safety
+  slice entirely. Worker growth covers cancellable waits and `sleep_ns`
+  when runnable work is pending (bounded by `TASK_MAX_WORKERS`), but a
+  cyclic multi-task wait graph can still deadlock when no runnable work is
+  queued; dedicated wait-cycle detection remains future work. Timer
+  callbacks run on the dedicated timer thread, so a blocking callback
+  serializes later timers (dispatching callbacks to workers or per-timer
+  threads is future work).
 - Weak CAS, non-lock-free fallbacks, ARM64 stress/race parity and
   memory-model litmus tests, and either TSan-instrumented C implementations
   of the concurrency primitives or a validated sanitizer integration path
@@ -1174,9 +1246,12 @@ supply the TSan runtime.
   integration.
 - Startup/entry glue (`_start` stack/args/env, global init/fini ordering,
   cleanup/flush, `main` call) and dynamic-profile (libc-linked) librt variant.
-- Allocator refinement: free-block coalescing/boundary tags, per-thread
-  arenas/caches and lock sharding, debug poison/sentinel/double-free
-  tracking, leak tracking.
+- Allocator refinement: per-thread arenas/caches and lock sharding, chunk
+  munmap/trim on idle, debug poison/sentinel tracking, tracing/arena
+  reclamation strategies with documented roots, and automatic compiler
+  emission of `lang_rt_str_free`/`lang_rt_free` for temporary strings and
+  boxes (the v6 API/hook and stress tests are in place, but codegen does
+  not yet auto-release temporaries).
 - Broader string/buffer helpers (eq/cmp/index/slices/formatted output) and
   stdlib formatting primitives.
 - Codegen integration: emit `LangRtFrame` descriptors, push/pop calls and

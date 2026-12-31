@@ -1,4 +1,4 @@
-# selftest_arm64.S — Freestanding AArch64 selftest for librt_arm64.S (ABI v5).
+# selftest_arm64.S — Freestanding AArch64 selftest for librt_arm64.S (ABI v6).
 #
 # Linked with src/runtime/librt_arm64.S; no libc/CRT.  Run under
 # qemu-aarch64-static with an optional mode argument:
@@ -219,7 +219,7 @@ _start:
 
     /* ABI version. */
     bl lang_rt_abi_version
-    mov x1, #5
+    mov x1, #6
     ASSERT_EQ 1
 
     /* Output helpers. */
