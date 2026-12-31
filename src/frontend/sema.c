@@ -11,6 +11,7 @@ typedef enum SemaSymKind {
   SYM_FN,
   SYM_STRUCT,
   SYM_ENUM,
+  SYM_TRAIT,
   SYM_TYPE_ALIAS,
   SYM_CONST,
   SYM_GLOBAL,
@@ -58,6 +59,11 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected);
 static int check_block(Sema *s, LangBlock *blk, int enter_new_scope);
 static LangType *sema_resolve_type(Sema *s, LangType *t);
 static int sema_contract_expr_pure(const LangExpr *e);
+static int sema_method_has_self(const LangItem *m);
+static LangItem *sema_find_method_named(LangItem *owner, const char *name);
+static LangItem *sema_trait_find_method_deep(Sema *s, LangItem *trait,
+                                             const char *mname,
+                                             unsigned depth);
 
 static void sema_fix_span(LangSpan *span) {
   if (span->line == 0) {
@@ -342,6 +348,44 @@ static int sema_path_equal(const LangNamePath *a, const LangNamePath *b) {
     }
   }
   return 1;
+}
+
+/* Built-in marker/std traits whose names are always valid in bounds even
+ * when no explicit trait declaration is present in the module. */
+static int sema_builtin_trait_name(const char *name) {
+  if (name == NULL) {
+    return 0;
+  }
+  static const char *const names[] = {
+      "Copy", "Send", "Share", "Eq", "Ord", "From", "Display", "Debug",
+      "Read", "Write"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    if (strcmp(name, names[i]) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static LangItem *sema_find_trait_item(Sema *s, const char *name) {
+  if (s == NULL || s->mod == NULL || name == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < s->mod->n_items; i++) {
+    LangItem *it = s->mod->items[i];
+    if (it != NULL && it->kind == LANG_ITEM_TRAIT && it->name != NULL &&
+        strcmp(it->name, name) == 0) {
+      return it;
+    }
+  }
+  return NULL;
+}
+
+static const char *sema_bound_trait_name(const LangBound *b) {
+  if (b == NULL || b->path.count == 0 || b->path.parts == NULL) {
+    return NULL;
+  }
+  return b->path.parts[b->path.count - 1u];
 }
 
 /* Type equality. Views are accepted as their underlying type in this minimal
@@ -1019,6 +1063,143 @@ static int sema_check_expected(Sema *s, LangType *expected, LangType *actual,
   return 0;
 }
 
+static const LangItem *sema_find_impl_method(Sema *s, const LangType *recv,
+                                             const char *name,
+                                             int *out_ambiguous) {
+  const LangItem *found = NULL;
+  if (out_ambiguous != NULL) {
+    *out_ambiguous = 0;
+  }
+  for (size_t i = 0; i < s->mod->n_items; i++) {
+    LangItem *it = s->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, "From") == 0) {
+      continue;
+    }
+    if (it->as.methods.for_type == NULL ||
+        !sema_type_equal(it->as.methods.for_type, recv)) {
+      continue;
+    }
+    for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+      LangItem *mi = it->as.methods.methods[m];
+      if (mi == NULL || mi->kind != LANG_ITEM_FN || mi->name == NULL ||
+          strcmp(mi->name, name) != 0 || !sema_method_has_self(mi)) {
+        continue;
+      }
+      if (found != NULL) {
+        if (out_ambiguous != NULL) {
+          *out_ambiguous = 1;
+        }
+        return NULL;
+      }
+      found = mi;
+    }
+  }
+  return found;
+}
+
+static LangType *sema_check_method_args(Sema *s, LangExpr *e,
+                                        const LangItem *mi) {
+  size_t start = sema_method_has_self(mi) ? 1u : 0u;
+  size_t expected_n = mi->as.fn.n_params - start;
+  if (e->as.call.n_args != expected_n) {
+    sema_error(s, e->span, "E0201",
+               "method '%s' expects %zu argument(s), got %zu",
+               mi->name != NULL ? mi->name : "?", expected_n,
+               e->as.call.n_args);
+    return NULL;
+  }
+  for (size_t i = 0; i < e->as.call.n_args; i++) {
+    LangType *pt = mi->as.fn.params[start + i].type;
+    LangType *at = check_expr(s, e->as.call.args[i], pt);
+    if (at == NULL) {
+      return NULL;
+    }
+    if (pt != NULL && !sema_type_contains_generic(s, pt) &&
+        !sema_check_expected(s, pt, at, e->as.call.args[i]->span,
+                             "argument type mismatch")) {
+      return NULL;
+    }
+  }
+  if (mi->as.fn.return_type == NULL) {
+    return sema_prim(s, LANG_TYPE_VOID);
+  }
+  return mi->as.fn.return_type;
+}
+
+static LangType *sema_check_method_call(Sema *s, LangExpr *e) {
+  LangExpr *callee = e->as.call.callee;
+  LangExpr *base = callee->as.field.base;
+  const char *mname = callee->as.field.field;
+  if (e->as.call.n_type_args > 0) {
+    sema_error(s, e->span, "E0201",
+               "method calls do not take explicit type arguments");
+    return NULL;
+  }
+  LangType *rt = check_expr(s, base, NULL);
+  if (rt == NULL) {
+    return NULL;
+  }
+  if (rt->kind == LANG_TYPE_NAMED && rt->path.count == 1 &&
+      rt->path.parts != NULL && rt->n_generic_args == 0) {
+    SemaSymbol *gs = find_type_symbol(s, rt->path.parts[0]);
+    if (gs != NULL && gs->kind == SYM_GENERIC_PARAM && gs->item != NULL) {
+      LangItem *owner = gs->item;
+      LangItem *found = NULL;
+      for (size_t g = 0; g < owner->n_generics; g++) {
+        if (owner->generics[g].name == NULL ||
+            strcmp(owner->generics[g].name, rt->path.parts[0]) != 0) {
+          continue;
+        }
+        for (size_t b = 0; b < owner->generics[g].n_bounds; b++) {
+          const char *tn = sema_bound_trait_name(&owner->generics[g].bounds[b]);
+          LangItem *trait = sema_find_trait_item(s, tn);
+          if (trait == NULL) {
+            continue;
+          }
+          LangItem *bm = sema_trait_find_method_deep(s, trait, mname, 0);
+          if (bm == NULL) {
+            continue;
+          }
+          if (found != NULL && found != bm) {
+            sema_error(s, e->span, "E0200",
+                       "ambiguous method '%s' on generic parameter '%s'",
+                       mname, rt->path.parts[0]);
+            return NULL;
+          }
+          found = bm;
+        }
+      }
+      if (found == NULL) {
+        sema_error(s, e->span, "E0200",
+                   "generic parameter '%s' has no trait bound providing "
+                   "method '%s'",
+                   rt->path.parts[0], mname);
+        return NULL;
+      }
+      return sema_check_method_args(s, e, found);
+    }
+  }
+  int ambiguous = 0;
+  const LangItem *mi = sema_find_impl_method(s, rt, mname, &ambiguous);
+  if (ambiguous) {
+    char tb[128];
+    lang_type_format(rt, tb, sizeof(tb));
+    sema_error(s, e->span, "E0200",
+               "ambiguous method '%s' for type '%s' (multiple trait impls)",
+               mname, tb);
+    return NULL;
+  }
+  if (mi == NULL) {
+    char tb[128];
+    lang_type_format(rt, tb, sizeof(tb));
+    sema_error(s, e->span, "E0100", "no method '%s' for type '%s'", mname,
+               tb);
+    return NULL;
+  }
+  return sema_check_method_args(s, e, mi);
+}
+
 static const char *binop_symbol(LangBinaryOp op) {
   switch (op) {
     case LANG_BIN_ADD:
@@ -1478,6 +1659,14 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       break;
     }
     case LANG_EXPR_CALL: {
+      if (e->as.call.callee != NULL &&
+          e->as.call.callee->kind == LANG_EXPR_FIELD) {
+        result = sema_check_method_call(s, e);
+        if (result == NULL) {
+          return NULL;
+        }
+        break;
+      }
       LangType **targs = e->as.call.type_args;
       size_t n_targs = e->as.call.n_type_args;
       for (size_t i = 0; i < n_targs; i++) {
@@ -2596,8 +2785,22 @@ static int check_block(Sema *s, LangBlock *blk, int enter_new_scope) {
 static int resolve_generic_scope(Sema *s, LangItem *it) {
   for (size_t i = 0; i < it->n_generics; i++) {
     if (!sema_push_symbol(s, it->generics[i].name, SYM_GENERIC_PARAM,
-                          it->generics[i].span, NULL, NULL)) {
+                          it->generics[i].span, it, NULL)) {
       return 0;
+    }
+    for (size_t b = 0; b < it->generics[i].n_bounds; b++) {
+      const char *tn = sema_bound_trait_name(&it->generics[i].bounds[b]);
+      if (tn == NULL) {
+        sema_error(s, it->generics[i].bounds[b].span, "E0100",
+                   "invalid trait bound");
+        return 0;
+      }
+      if (sema_find_trait_item(s, tn) == NULL &&
+          !sema_builtin_trait_name(tn)) {
+        sema_error(s, it->generics[i].bounds[b].span, "E0100",
+                   "undefined trait '%s' in bound", tn);
+        return 0;
+      }
     }
   }
   return 1;
@@ -2688,6 +2891,416 @@ static int resolve_enum_signature(Sema *s, LangItem *it) {
     }
   }
   sema_leave_scope(s);
+  return 1;
+}
+
+static int sema_method_has_self(const LangItem *m) {
+  return m != NULL && m->kind == LANG_ITEM_FN && m->as.fn.n_params > 0 &&
+         m->as.fn.params != NULL && m->as.fn.params[0].name != NULL &&
+         strcmp(m->as.fn.params[0].name, "self") == 0;
+}
+
+static int sema_trait_supertrait_cycle(Sema *s, LangItem *trait,
+                                       const char *want, unsigned depth) {
+  if (trait == NULL || want == NULL || depth > 32u) {
+    return depth > 32u;
+  }
+  for (size_t i = 0; i < trait->n_supertraits; i++) {
+    const char *sn = sema_bound_trait_name(&trait->supertraits[i]);
+    if (sn == NULL) {
+      continue;
+    }
+    if (strcmp(sn, want) == 0) {
+      return 1;
+    }
+    LangItem *sup = sema_find_trait_item(s, sn);
+    if (sup != NULL && sema_trait_supertrait_cycle(s, sup, want, depth + 1u)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static LangItem *sema_trait_find_method_deep(Sema *s, LangItem *trait,
+                                             const char *mname,
+                                             unsigned depth) {
+  if (trait == NULL || mname == NULL || depth > 32u) {
+    return NULL;
+  }
+  LangItem *m = sema_find_method_named(trait, mname);
+  if (m != NULL) {
+    return m;
+  }
+  for (size_t i = 0; i < trait->n_supertraits; i++) {
+    const char *sn = sema_bound_trait_name(&trait->supertraits[i]);
+    LangItem *sup = sema_find_trait_item(s, sn);
+    if (sup != NULL) {
+      LangItem *sm = sema_trait_find_method_deep(s, sup, mname, depth + 1u);
+      if (sm != NULL) {
+        return sm;
+      }
+    }
+  }
+  return NULL;
+}
+
+static int sema_resolve_trait_signature(Sema *s, LangItem *it) {
+  sema_enter_scope(s);
+  if (!resolve_generic_scope(s, it)) {
+    sema_leave_scope(s);
+    return 0;
+  }
+  for (size_t sb = 0; sb < it->n_supertraits; sb++) {
+    const char *sn = sema_bound_trait_name(&it->supertraits[sb]);
+    LangItem *sup = sema_find_trait_item(s, sn);
+    if (sup == NULL) {
+      if (sema_builtin_trait_name(sn)) {
+        continue;
+      }
+      sema_error(s, it->supertraits[sb].span, "E0100",
+                 "undefined supertrait '%s'", sn != NULL ? sn : "?");
+      sema_leave_scope(s);
+      return 0;
+    }
+    if (sup == it || sema_trait_supertrait_cycle(s, sup, it->name, 0)) {
+      sema_error(s, it->supertraits[sb].span, "E0200",
+                 "cyclic supertrait relation involving '%s'", it->name);
+      sema_leave_scope(s);
+      return 0;
+    }
+  }
+  for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+    LangItem *mi = it->as.methods.methods[m];
+    if (mi == NULL || mi->kind != LANG_ITEM_FN) {
+      continue;
+    }
+    for (size_t prev = 0; prev < m; prev++) {
+      LangItem *pi = it->as.methods.methods[prev];
+      if (pi != NULL && pi->kind == LANG_ITEM_FN && pi->name != NULL &&
+          mi->name != NULL && strcmp(pi->name, mi->name) == 0) {
+        sema_error(s, mi->name_span, "E0100",
+                   "duplicate method '%s' in trait '%s'", mi->name,
+                   it->name != NULL ? it->name : "?");
+        sema_leave_scope(s);
+        return 0;
+      }
+    }
+    if (!resolve_fn_signature(s, mi)) {
+      sema_leave_scope(s);
+      return 0;
+    }
+  }
+  sema_leave_scope(s);
+  return 1;
+}
+
+static int sema_resolve_impl_signature(Sema *s, LangItem *it) {
+  sema_enter_scope(s);
+  if (!resolve_generic_scope(s, it)) {
+    sema_leave_scope(s);
+    return 0;
+  }
+  if (it->as.methods.for_type != NULL) {
+    LangType *ft = sema_resolve_type(s, it->as.methods.for_type);
+    if (ft == NULL) {
+      sema_leave_scope(s);
+      return 0;
+    }
+    it->as.methods.for_type = ft;
+  }
+  for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+    LangItem *mi = it->as.methods.methods[m];
+    if (mi == NULL || mi->kind != LANG_ITEM_FN) {
+      continue;
+    }
+    if (!resolve_fn_signature(s, mi)) {
+      sema_leave_scope(s);
+      return 0;
+    }
+  }
+  sema_leave_scope(s);
+  return 1;
+}
+
+static int sema_attach_default_methods(Sema *s, LangItem *it) {
+  if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+      strcmp(it->name, "From") == 0) {
+    return 1;
+  }
+  LangItem *trait = sema_find_trait_item(s, it->name);
+  if (trait == NULL || trait->n_generics > 0) {
+    return 1;
+  }
+  for (size_t m = 0; m < trait->as.methods.n_methods; m++) {
+    LangItem *tm = trait->as.methods.methods[m];
+    if (tm == NULL || tm->kind != LANG_ITEM_FN || tm->name == NULL ||
+        tm->as.fn.body == NULL) {
+      continue;
+    }
+    if (sema_find_method_named(it, tm->name) != NULL) {
+      continue;
+    }
+    LangItem *derived =
+        (LangItem *)sema_alloc(s, sizeof(LangItem));
+    if (derived == NULL) {
+      return 0;
+    }
+    *derived = *tm;
+    if (tm->as.fn.body != NULL) {
+      LangBlock *cloned =
+          lang_mono_clone_block(s->mod, tm->as.fn.body);
+      if (cloned == NULL) {
+        return 0;
+      }
+      derived->as.fn.body = cloned;
+    }
+    if (!sema_method_has_self(tm)) {
+      size_t n = tm->as.fn.n_params;
+      LangParam *params =
+          (LangParam *)sema_alloc(s, sizeof(LangParam) * (n + 1u));
+      if (params == NULL) {
+        return 0;
+      }
+      memset(params, 0, sizeof(LangParam) * (n + 1u));
+      params[0].name = "self";
+      params[0].span = tm->name_span;
+      params[0].type = it->as.methods.for_type;
+      for (size_t i = 0; i < n; i++) {
+        params[i + 1u] = tm->as.fn.params[i];
+      }
+      derived->as.fn.params = params;
+      derived->as.fn.n_params = n + 1u;
+    }
+    size_t n_methods = it->as.methods.n_methods;
+    LangItem **methods = (LangItem **)sema_alloc(
+        s, sizeof(LangItem *) * (n_methods + 1u));
+    if (methods == NULL) {
+      return 0;
+    }
+    for (size_t i = 0; i < n_methods; i++) {
+      methods[i] = it->as.methods.methods[i];
+    }
+    methods[n_methods] = derived;
+    it->as.methods.methods = methods;
+    it->as.methods.n_methods = n_methods + 1u;
+  }
+  return 1;
+}
+
+static int sema_normalize_impl_methods(Sema *s, LangItem *it) {
+  if (it == NULL || it->kind != LANG_ITEM_IMPL) {
+    return 1;
+  }
+  if (it->n_generics > 0) {
+    sema_error(s, it->span, "E0200",
+               "generic impl declarations are not supported yet");
+    return 0;
+  }
+  int is_from = it->name != NULL && strcmp(it->name, "From") == 0;
+  for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+    LangItem *mi = it->as.methods.methods[m];
+    if (mi == NULL || mi->kind != LANG_ITEM_FN) {
+      continue;
+    }
+    if (mi->n_generics > 0) {
+      sema_error(s, mi->span, "E0200",
+                 "generic impl methods are not supported yet");
+      return 0;
+    }
+    if (is_from) {
+      continue;
+    }
+    if (sema_method_has_self(mi)) {
+      if (!sema_type_equal(mi->as.fn.params[0].type,
+                           it->as.methods.for_type)) {
+        char eb[128];
+        char ab[128];
+        lang_type_format(it->as.methods.for_type, eb, sizeof(eb));
+        lang_type_format(mi->as.fn.params[0].type, ab, sizeof(ab));
+        sema_error(s, mi->as.fn.params[0].span, "E0200",
+                   "receiver 'self' must have impl target type '%s', found "
+                   "'%s'", eb, ab);
+        return 0;
+      }
+      continue;
+    }
+    size_t n = mi->as.fn.n_params;
+    LangParam *params =
+        (LangParam *)sema_alloc(s, sizeof(LangParam) * (n + 1u));
+    if (params == NULL) {
+      return 0;
+    }
+    memset(params, 0, sizeof(LangParam) * (n + 1u));
+    params[0].name = "self";
+    params[0].span = mi->name_span;
+    params[0].type = it->as.methods.for_type;
+    for (size_t i = 0; i < n; i++) {
+      params[i + 1u] = mi->as.fn.params[i];
+    }
+    mi->as.fn.params = params;
+    mi->as.fn.n_params = n + 1u;
+  }
+  return 1;
+}
+
+static LangItem *sema_find_method_named(LangItem *owner, const char *name) {
+  if (owner == NULL || name == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < owner->as.methods.n_methods; i++) {
+    LangItem *m = owner->as.methods.methods[i];
+    if (m != NULL && m->kind == LANG_ITEM_FN && m->name != NULL &&
+        strcmp(m->name, name) == 0) {
+      return m;
+    }
+  }
+  return NULL;
+}
+
+static int sema_trait_signatures_match(Sema *s, const LangItem *trait_m,
+                                       const LangItem *impl_m) {
+  (void)s;
+  size_t ts = sema_method_has_self(trait_m) ? 1u : 0u;
+  size_t is = sema_method_has_self(impl_m) ? 1u : 0u;
+  if (ts == 1u && is == 1u &&
+      !sema_type_equal(trait_m->as.fn.params[0].type,
+                       impl_m->as.fn.params[0].type)) {
+    return 0;
+  }
+  size_t tn = trait_m->as.fn.n_params - ts;
+  size_t in = impl_m->as.fn.n_params - is;
+  if (tn != in) {
+    return 0;
+  }
+  for (size_t i = 0; i < tn; i++) {
+    if (!sema_type_equal(trait_m->as.fn.params[ts + i].type,
+                         impl_m->as.fn.params[is + i].type)) {
+      return 0;
+    }
+  }
+  const LangType *tr = trait_m->as.fn.return_type;
+  const LangType *ir = impl_m->as.fn.return_type;
+  if (tr == NULL || tr->kind == LANG_TYPE_VOID) {
+    return ir == NULL || ir->kind == LANG_TYPE_VOID;
+  }
+  if (ir == NULL || ir->kind == LANG_TYPE_VOID) {
+    return 0;
+  }
+  return sema_type_equal(tr, ir);
+}
+
+static int sema_validate_impls(Sema *s) {
+  for (size_t i = 0; i < s->mod->n_items; i++) {
+    LangItem *it = s->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL) {
+      continue;
+    }
+    for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+      LangItem *mi = it->as.methods.methods[m];
+      if (mi == NULL || mi->kind != LANG_ITEM_FN) {
+        continue;
+      }
+      for (size_t prev = 0; prev < m; prev++) {
+        LangItem *pi = it->as.methods.methods[prev];
+        if (pi != NULL && pi->kind == LANG_ITEM_FN && pi->name != NULL &&
+            mi->name != NULL && strcmp(pi->name, mi->name) == 0) {
+          sema_error(s, mi->name_span, "E0100",
+                     "duplicate method '%s' in impl of trait '%s'",
+                     mi->name, it->name != NULL ? it->name : "?");
+          return 0;
+        }
+      }
+    }
+    for (size_t j = 0; j < i; j++) {
+      LangItem *prev = s->mod->items[j];
+      if (prev == NULL || prev->kind != LANG_ITEM_IMPL ||
+          prev->name == NULL || it->name == NULL ||
+          strcmp(prev->name, it->name) != 0) {
+        continue;
+      }
+      if (sema_type_equal(prev->as.methods.for_type,
+                          it->as.methods.for_type)) {
+        char tb[128];
+        lang_type_format(it->as.methods.for_type, tb, sizeof(tb));
+        sema_error(s, it->span, "E0100",
+                   "conflicting implementation of trait '%s' for type '%s'",
+                   it->name, tb);
+        return 0;
+      }
+    }
+    LangItem *trait = sema_find_trait_item(s, it->name);
+    if (trait == NULL) {
+      if (it->name != NULL && strcmp(it->name, "From") == 0) {
+        continue;
+      }
+      sema_error(s, it->span, "E0100", "undefined trait '%s'",
+                 it->name != NULL ? it->name : "?");
+      return 0;
+    }
+    if (trait->n_generics > 0) {
+      sema_error(s, it->span, "E0201",
+                 "impls of generic trait '%s' are not supported yet",
+                 trait->name);
+      return 0;
+    }
+    for (size_t sb = 0; sb < trait->n_supertraits; sb++) {
+      const char *sn = sema_bound_trait_name(&trait->supertraits[sb]);
+      if (sn == NULL || sema_builtin_trait_name(sn)) {
+        continue;
+      }
+      int have = 0;
+      for (size_t j = 0; j < s->mod->n_items; j++) {
+        LangItem *other = s->mod->items[j];
+        if (other == NULL || other->kind != LANG_ITEM_IMPL ||
+            other->name == NULL || strcmp(other->name, sn) != 0) {
+          continue;
+        }
+        if (sema_type_equal(other->as.methods.for_type,
+                            it->as.methods.for_type)) {
+          have = 1;
+          break;
+        }
+      }
+      if (!have) {
+        sema_error(s, it->span, "E0200",
+                   "impl of trait '%s' requires an impl of supertrait '%s' "
+                   "for the same type",
+                   trait->name, sn);
+        return 0;
+      }
+    }
+    for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+      LangItem *mi = it->as.methods.methods[m];
+      if (mi == NULL || mi->kind != LANG_ITEM_FN || mi->name == NULL) {
+        continue;
+      }
+      LangItem *tm = sema_find_method_named(trait, mi->name);
+      if (tm == NULL) {
+        sema_error(s, mi->name_span, "E0200",
+                   "impl of trait '%s' for type has extra method '%s'",
+                   trait->name, mi->name);
+        return 0;
+      }
+      if (!sema_trait_signatures_match(s, tm, mi)) {
+        sema_error(s, mi->name_span, "E0200",
+                   "method '%s' does not match trait '%s' signature",
+                   mi->name, trait->name);
+        return 0;
+      }
+    }
+    for (size_t m = 0; m < trait->as.methods.n_methods; m++) {
+      LangItem *tm = trait->as.methods.methods[m];
+      if (tm == NULL || tm->kind != LANG_ITEM_FN || tm->name == NULL) {
+        continue;
+      }
+      if (sema_find_method_named(it, tm->name) == NULL) {
+        sema_error(s, it->span, "E0200",
+                   "impl of trait '%s' is missing required method '%s'",
+                   trait->name, tm->name);
+        return 0;
+      }
+    }
+  }
   return 1;
 }
 
@@ -3051,6 +3664,9 @@ static int sema_check_once(LangModule *module, LangDiag *diag) {
       case LANG_ITEM_ENUM:
         kind = SYM_ENUM;
         break;
+      case LANG_ITEM_TRAIT:
+        kind = SYM_TRAIT;
+        break;
       case LANG_ITEM_TYPE:
         kind = SYM_TYPE_ALIAS;
         break;
@@ -3163,22 +3779,12 @@ static int sema_check_once(LangModule *module, LangDiag *diag) {
         }
         break;
       }
-      case LANG_ITEM_IMPL: {
-        LangType *ft =
-            sema_resolve_type(&s, it->as.methods.for_type);
-        if (ft == NULL) {
-          break;
-        }
-        it->as.methods.for_type = ft;
-        for (size_t m = 0; m < it->as.methods.n_methods; m++) {
-          LangItem *mi = it->as.methods.methods[m];
-          if (mi != NULL && mi->kind == LANG_ITEM_FN &&
-              mi->as.fn.body != NULL) {
-            (void)resolve_fn_signature(&s, mi);
-          }
-        }
+      case LANG_ITEM_TRAIT:
+        (void)sema_resolve_trait_signature(&s, it);
         break;
-      }
+      case LANG_ITEM_IMPL:
+        (void)sema_resolve_impl_signature(&s, it);
+        break;
       case LANG_ITEM_DROP: {
         LangType *dt = sema_resolve_type(&s, it->as.drop_decl.type);
         if (dt == NULL) {
@@ -3233,6 +3839,19 @@ static int sema_check_once(LangModule *module, LangDiag *diag) {
       default:
         break;
     }
+  }
+
+  /* Pass 2b: normalize impl receivers, validate trait impls and coherence. */
+  for (size_t i = 0; i < module->n_items && !s.failed; i++) {
+    LangItem *it = module->items[i];
+    if (it != NULL && it->kind == LANG_ITEM_IMPL) {
+      s.cur_path = it->src_path;
+      (void)sema_attach_default_methods(&s, it);
+      (void)sema_normalize_impl_methods(&s, it);
+    }
+  }
+  if (!s.failed) {
+    (void)sema_validate_impls(&s);
   }
 
   /* Pass 3: check initializers and bodies. */

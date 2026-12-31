@@ -26,7 +26,7 @@ fn_decl         = "fn" , IDENT , [ generics ] , "(" , [ params ] , ")"
 
 generics        = "[" , generic_param , { "," , generic_param } , "]" ;
 generic_param   = IDENT , [ ":" , bound_list ] ;
-bound_list      = IDENT , { "+" , IDENT } ;
+bound_list      = path , { "+" , path } ;
 
 params          = param , { "," , param } ;
 param           = [ "mut" | "move" ] , IDENT , ":" , type ;
@@ -45,9 +45,10 @@ field           = IDENT , ":" , type ;
 enum_decl       = "enum" , IDENT , [ generics ] , "{" , variants , "}" ;
 variants        = { IDENT , [ "(" , type_list , ")" ] , [ "," ] } ;
 
-trait_decl      = "trait" , IDENT , [ generics ] , "{" , { trait_item } , "}" ;
+trait_decl      = "trait" , IDENT , [ generics ] , [ ":" , bound_list ]
+                , "{" , { trait_item } , "}" ;
 trait_item      = "fn" , IDENT , [ generics ] , "(" , [ params ] , ")"
-                , [ "->" , type ] , ";" ;
+                , [ "->" , type ] , ( ";" | block ) ;
 
 impl_decl       = "impl" , [ generics ] , IDENT , "for" , type , "{" , { fn_decl } , "}" ;
 % note: "for" trait impl form is provisional; may use bracket syntax.

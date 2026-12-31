@@ -1,0 +1,6 @@
+// test: generic instantiation with a concrete type lacking a bound is E0200
+// expect-error: E0200
+trait Named { fn name() -> i32; }
+struct Other { y: i32 }
+fn ask[T: Named](v: T) -> i32 { return v.name(); }
+fn main() -> i32 { Other o = Other(1); return ask(o); }

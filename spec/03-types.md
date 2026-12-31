@@ -28,7 +28,10 @@ dispatch. Monomorphization is cached by `(template, type args)`; code-size
 mode may share instantiations via dictionaries where semantics allow. The
 current implementation monomorphizes eagerly per reachable use in the
 frontend/IR pipeline into concrete IR/VM/native items shared by identical
-canonical type arguments.
+canonical type arguments. Generic bounds are checked at template checking
+(operations require a bound) and again when each concrete instantiation is
+created (the type argument must have an impl for every bound; unsatisfied
+bounds report `E0200`).
 
 ## §03.3 Ownership, views, origins (summary)
 

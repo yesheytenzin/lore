@@ -63,10 +63,12 @@ rules. Syntax productions are in `grammar/grammar.ebnf`; type structure is in
   according to its type.
 - Return values transfer ownership to the caller (or borrow from an explicit
   permitted origin under the return-origin rules of `§07.3`).
-- Trait methods and impl methods take a receiver as the first parameter or
-  explicit `self` syntax per the trait grammar; methods on values borrow the
-  receiver read-only by default, and `mut` methods take an exclusive borrow.
-  Receiver syntax is frozen with the grammar Phase 1 decision.
+- Trait method signatures omit the receiver; an impl method receives an
+  implicit first `self` parameter of the impl target type, or may declare an
+  explicit first parameter named `self` whose type must equal the impl target.
+  Dispatch uses `value.method(args...)`, which binds `value` to `self` and
+  passes the remaining arguments. `self` is read-only in the current slice;
+  exclusive-borrow receiver checking follows the ownership phase.
 - A function MUST NOT return a view of its own local or of a temporary it
   created; returning views is allowed only from parameter origins or globals
   per `§07.3`, or from an arena whose lifetime outlives the return.
@@ -100,9 +102,14 @@ rules. Syntax productions are in `grammar/grammar.ebnf`; type structure is in
   fast-dev and LLVM. Generic enum payload construction/matching/patterns
   and concrete instantiation validation (the instantiated body is checked
   again after substitution; invalid instances report `E0200`) are included.
-  Trait bounds remain syntactically accepted and checked only as names
-  (trait/impl checking is tracked by checklist item #26); recursive
-  by-value aggregate expansion is rejected by the native backend (#23).
+  Trait bounds on functions, structs and enums are validated as names
+  (`E0100` for unknown traits; built-in marker names `Copy`, `Send`,
+  `Share`, `Eq`, `Ord`, `From`, `Display`, `Debug`, `Read`, `Write` are
+  accepted). Generic operations on a type parameter require a declared bound
+  providing the operation (`E0200` otherwise), and each monomorphized
+  instantiation checks that the concrete type argument has an impl for every
+  declared bound (`E0200` if unsatisfied). Recursive by-value aggregate
+  expansion is rejected by the native backend (#23).
 
 ## §06.5 Structs
 
@@ -162,22 +169,36 @@ rules. Syntax productions are in `grammar/grammar.ebnf`; type structure is in
 
 ## §06.8 Traits and impls (static dispatch)
 
-- `trait Name[T...] { fn method(...) -> R; ... }` declares a set of required
-  method signatures; default method bodies are deferred unless later
-  accepted (requires grammar expansion).
+- `trait Name[T...] [: Super + ...] { fn method(...) -> R; ... }` declares a
+  set of required method signatures and optional supertraits. A trait method
+  may carry a default body `{ ... }`; impls that omit it inherit a per-impl
+  copy checked against that impl's `self` type. Duplicate trait method names,
+  unknown supertraits, and cyclic supertrait graphs are rejected
+  (`E0100`/`E0200`).
 - `impl [generics] Trait for Type { fn method(...) { ... } ... }` provides
-  one implementation for a concrete type (possibly with generic parameters
-  on the impl). Every required method MUST be present; extra methods in an
-  impl are rejected; signature mismatch is `E0200`/`E0201`.
-- Coherence: at most one impl per `(trait, concrete type)`; checked by
-  direct lookup, not by generic overlap search. Blanket impls (an impl
-  applying to all `T` via a type parameter) are rejected by the grammar/rule
-  (`plan/03-language.md` §7). Orphan/foreign impl rules for stdlib traits
-  are fixed with the modules phase.
-- Dispatch is always static and monomorphized; there are NO trait objects,
-  no `dyn`, no vtables, and no runtime method resolution.
-- Associated types are planned (`trait I { type Out; ... }`) and use explicit
-  projections in signatures; they are resolved statically at instantiation.
+  one implementation for a concrete type. Every required method MUST be
+  present; extra methods in an impl are rejected; signature mismatch is
+  `E0200`/`E0201`. An impl of a subtrait requires impls of its supertraits
+  for the same type (`E0200`). Impl methods may omit the receiver (an
+  implicit `self` parameter of the impl target is bound) or declare an
+  explicit first parameter named `self` with the target type. Generic impl
+  declarations are rejected for now (`E0200`).
+- Coherence: at most one impl per `(trait, concrete type)`; conflicts are
+  rejected (`E0100`). Blanket impls (an impl applying to all `T` via a type
+  parameter) are not accepted by the grammar/rule (`plan/03-language.md`
+  §7). Orphan/foreign impl rules for stdlib traits are fixed with the
+  modules phase.
+- Dispatch is always static and compile-time resolved; method calls
+  `value.method(args...)` resolve the unique impl method for the receiver's
+  concrete type and lower to hidden per-impl functions in IR/VM/all native
+  backends. A generic receiver requires a declared bound (including through
+  supertraits) providing the method (`E0200` otherwise); ambiguous methods
+  across multiple traits are `E0200`, and missing methods are `E0100`. There
+  are NO trait objects, no `dyn`, no vtables, and no runtime method
+  resolution.
+- Associated types remain planned (`trait I { type Out; ... }`) and use
+  explicit projections in signatures resolved statically at instantiation;
+  generic traits/impls and foreign/orphan rules also remain planned.
 - `Eq`, `Ord`, `Copy`, `Send`, `Share`, and formatting traits are marker or
   stdlib traits whose semantics are defined in `07-memory.md` and
   `stdlib.md`. Deriving implementations is via bounded `@derive` only

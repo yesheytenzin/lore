@@ -1,0 +1,7 @@
+// test: impl missing required trait method is E0200
+// expect-error: E0200
+trait Named { fn name() -> i32; }
+struct Point { x: i32 }
+impl Named for Point {
+}
+fn main() -> i32 { return 0; }

@@ -116,6 +116,20 @@ def main() -> int:
         check((pd.returncode, pd.stdout) == (pl.returncode, pl.stdout),
               f"generics direct/llvm mismatch: {pd!r} vs {pl!r}")
 
+        # Static trait dispatch/default methods/supertraits/coherence parity.
+        tr_src = os.path.join(ROOT, "tests/conformance/traits_impls.lore")
+        tr_direct = os.path.join(tmp, "traits_direct")
+        tr_llvm = os.path.join(tmp, "traits_llvm")
+        build(tr_src, tr_direct)
+        build(tr_src, tr_llvm, "--backend=llvm")
+        pd = run_exe(tr_direct)
+        pl = run_exe(tr_llvm)
+        want_tr = "6:60:6:9:20\n"
+        check(pd.returncode == 0 and pd.stdout == want_tr,
+              f"traits direct output: {pd}")
+        check((pd.returncode, pd.stdout) == (pl.returncode, pl.stdout),
+              f"traits direct/llvm mismatch: {pd!r} vs {pl!r}")
+
         # Trap parity.
         trap = os.path.join(ROOT, "tests/conformance/trap_bounds.lore")
         trap_bin = os.path.join(tmp, "trap")

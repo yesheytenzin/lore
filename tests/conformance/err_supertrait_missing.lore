@@ -1,0 +1,7 @@
+// test: impl of a subtrait requires an impl of its supertrait for same type
+// expect-error: E0200
+trait Base { fn base() -> i32; }
+trait Sub: Base { fn extra() -> i32; }
+struct Point { x: i32 }
+impl Sub for Point { fn extra() -> i32 { return self.x; } }
+fn main() -> i32 { return 0; }

@@ -1790,6 +1790,55 @@ static void test_generics_lower(void) {
   lang_ir_module_free(irm);
 }
 
+static void test_traits_dispatch_lower(void) {
+  const char *src =
+      "trait Named {\n"
+      "  fn name() -> i32;\n"
+      "  fn loud() -> i32 { return self.name() * 10; }\n"
+      "}\n"
+      "struct Point { x: i32 }\n"
+      "impl Named for Point {\n"
+      "  fn name() -> i32 { return self.x + 1; }\n"
+      "}\n"
+      "fn ask[T: Named](v: T) -> i32 { return v.name(); }\n"
+      "fn main() -> i32 {\n"
+      "  Point p = Point(5);\n"
+      "  return ask(p) + p.loud();\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  int rc = parse_check_lower(src, &irm, &issues);
+  check(rc == 0, "trait dispatch fixture lowers");
+  check(irm != NULL, "trait dispatch IR module exists");
+  if (irm != NULL) {
+    int impl_fns = 0;
+    int impl_calls = 0;
+    for (size_t f = 0; f < irm->n_funcs; f++) {
+      const char *fn = irm->funcs[f].name;
+      if (fn != NULL && strncmp(fn, "__lang_impl_", 12) == 0) {
+        impl_fns++;
+      }
+      for (size_t i = 0; i < irm->funcs[f].n_instrs; i++) {
+        const LangIrInstr *in = &irm->funcs[f].instrs[i];
+        if (in->op == LIR_CALL && in->a < irm->n_funcs &&
+            irm->funcs[in->a].name != NULL &&
+            strncmp(irm->funcs[in->a].name, "__lang_impl_", 12) == 0) {
+          impl_calls++;
+        }
+      }
+    }
+    check(impl_fns >= 2, "impl methods and default methods lowered hidden");
+    check(impl_calls >= 2, "static method dispatch lowers to hidden calls");
+    check(irm->n_funcs >= 4, "monomorphized generic + impl + main functions");
+    check(lang_ir_verify_module(irm, &issues) == 0,
+          "trait dispatch IR verifies");
+    check(issues.count == 0, "trait dispatch IR has no verifier issues");
+    lang_ir_module_free(irm);
+  }
+  lang_ir_issues_free(&issues);
+}
+
 static void test_lower_test_module(void) {
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
@@ -1880,6 +1929,7 @@ int main(void) {
   test_compound_assignment_lowers();
   test_contracts_lower();
   test_try_coalesce_drop_lower();
+  test_traits_dispatch_lower();
   test_payload_string_patterns_lower();
   test_optimizer_passes();
   test_optimizer_copy_propagation_stats();

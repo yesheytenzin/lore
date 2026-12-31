@@ -326,6 +326,106 @@ static char *type_key(const LangType *t) {
   return sb.data != NULL ? sb.data : (char *)calloc(1, 1);
 }
 
+static int mono_builtin_bound_name(const char *name) {
+  if (name == NULL) {
+    return 0;
+  }
+  static const char *const names[] = {
+      "Copy", "Send", "Share", "Eq", "Ord", "From", "Display", "Debug",
+      "Read", "Write"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    if (strcmp(name, names[i]) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static const LangItem *mono_find_trait_decl(const Mono *m, const char *name) {
+  if (m == NULL || m->mod == NULL || name == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < m->n_orig; i++) {
+    LangItem *it = m->mod->items[i];
+    if (it != NULL && it->kind == LANG_ITEM_TRAIT && it->name != NULL &&
+        strcmp(it->name, name) == 0) {
+      return it;
+    }
+  }
+  return NULL;
+}
+
+static int mono_type_implements(const Mono *m, const char *trait_name,
+                                const LangType *arg) {
+  if (m == NULL || m->mod == NULL || trait_name == NULL || arg == NULL) {
+    return 0;
+  }
+  char *want = type_key(arg);
+  if (want == NULL) {
+    return 0;
+  }
+  int found = 0;
+  for (size_t i = 0; i < m->n_orig && !found; i++) {
+    const LangItem *it = m->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, trait_name) != 0) {
+      continue;
+    }
+    char *have = type_key(it->as.methods.for_type);
+    if (have != NULL && strcmp(have, want) == 0) {
+      found = 1;
+    }
+    free(have);
+  }
+  free(want);
+  return found;
+}
+
+static int check_generic_bounds(Mono *m, const LangItem *tmpl,
+                                LangType **args, size_t n_args,
+                                LangSpan span) {
+  if (m == NULL || tmpl == NULL) {
+    return 1;
+  }
+  for (size_t g = 0; g < tmpl->n_generics && g < n_args; g++) {
+    if (args[g] == NULL) {
+      continue;
+    }
+    for (size_t b = 0; b < tmpl->generics[g].n_bounds; b++) {
+      const LangNamePath *bp = &tmpl->generics[g].bounds[b].path;
+      const char *tn = bp->count > 0 && bp->parts != NULL
+                           ? bp->parts[bp->count - 1u]
+                           : NULL;
+      if (tn == NULL) {
+        m_error(m, span, "E0100", "invalid trait bound");
+        return 0;
+      }
+      const LangItem *trait = mono_find_trait_decl(m, tn);
+      if (trait == NULL) {
+        if (mono_builtin_bound_name(tn)) {
+          continue;
+        }
+        m_error(m, span, "E0100",
+                "undefined trait '%s' in generic bound", tn);
+        return 0;
+      }
+      if (!mono_type_implements(m, tn, args[g])) {
+        char *tk = type_key(args[g]);
+        m_error(m, span, "E0200",
+                "type '%s' does not satisfy trait bound '%s' for generic "
+                "parameter '%s'",
+                tk != NULL ? tk : "?",
+                tn, tmpl->generics[g].name != NULL
+                        ? tmpl->generics[g].name
+                        : "?");
+        free(tk);
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
 /* ---- module item lookup ------------------------------------------------ */
 
 static const LangItem *find_orig_item(const Mono *m, LangItemKind kind,
@@ -932,12 +1032,25 @@ static LangBlock *clone_block(Mono *m, const LangBlock *b,
   return nb;
 }
 
+LangBlock *lang_mono_clone_block(LangModule *module, const LangBlock *b) {
+  if (module == NULL || b == NULL) {
+    return NULL;
+  }
+  Mono m;
+  memset(&m, 0, sizeof(m));
+  m.mod = module;
+  return clone_block(&m, b, NULL, NULL, 0);
+}
+
 /* ---- instantiation ----------------------------------------------------- */
 
 static LangItem *instantiate(Mono *m, LangItem *tmpl, LangType **args,
                              size_t n_args, LangSpan span) {
   if (m->failed || tmpl == NULL || tmpl->name == NULL ||
       tmpl->n_generics != n_args) {
+    return NULL;
+  }
+  if (!check_generic_bounds(m, tmpl, args, n_args, span)) {
     return NULL;
   }
   StrBuf key;

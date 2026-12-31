@@ -379,6 +379,8 @@ struct LangItem {
   const char *src_path; /* originating module path after loader merge */
   LangGenericParam *generics;
   size_t n_generics;
+  LangBound *supertraits; /* trait declarations: `trait B: A + C` */
+  size_t n_supertraits;
   union {
     struct {
       LangParam *params;

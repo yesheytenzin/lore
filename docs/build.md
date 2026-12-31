@@ -652,18 +652,17 @@ lowers functions reachable from `main`.
   cache/stats. Package-directory checking keeps per-file checking without
   cross-module name rewriting; use single-file `lang check`/`run`/`build` or
   the loader for cross-module linking and privacy enforcement.
-- No generics/monomorphization, traits, impls, views/references/pointers, or
-  `for` over non-array/str iterables (in-language `test` declarations and
-  `lang test` are implemented). `goto`/arbitrary
-  statement labels remain deferred (`spec/05-statements.md` §05.11).
-- True generic enum instantiation/monomorphization (`Option[T]`,
-  `Result[T, E]` constructor and payload-type instantiation across IR/native
-  backends) remains checklist item #20. Concrete enums, including
-  Option/Result-shaped declarations and the prelude `OptionI32`/`ResultI32`
-  shims, support payload construction and payload-binding pattern matching;
-  generic payload patterns typecheck in the frontend using the scrutinee's
-  concrete type arguments. Float literal patterns and struct patterns are
-  rejected with `E0001`.
+- Static traits/impls (methods, default method bodies, supertraits, coherence
+  and generic bounds checked during template checking and monomorphization)
+  compile to hidden per-impl functions shared by VM/IR/direct/ARM64/fast/LLVM;
+  associated types, generic trait/impl declarations, orphan rules, and
+  trait objects remain planned. `view`/references/pointers and
+  `for` over non-array/str iterables remain deferred (in-language `test`
+  declarations and `lang test` are implemented). `goto`/arbitrary statement
+  labels remain deferred (`spec/05-statements.md` §05.11).
+- Generic functions/structs/enums (`Option[T]`, `Result[T, E]`, user generics)
+  are monomorphized on demand across IR/native backends; float literal
+  patterns and struct patterns are rejected with `E0001`.
 - Recursive aggregate types (by value) are rejected with `E0200`.
 - No array return types or struct/enum generic instances; zero-length arrays
   have IR length 0 for bounds checks; empty structs have a placeholder field.

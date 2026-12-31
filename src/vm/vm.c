@@ -2533,9 +2533,257 @@ static int eval_array_literal(LangVm *vm, const LangExpr *e,
   return 0;
 }
 
+static int vm_value_matches_type(LangVm *vm, const LangType *raw_t,
+                                 const Value *v) {
+  const LangType *t = resolve_type(vm, raw_t);
+  if (t == NULL || v == NULL) {
+    return 0;
+  }
+  if (v->kind == VK_STRUCT) {
+    return t->kind == LANG_TYPE_NAMED && t->path.count > 0 &&
+           t->path.parts != NULL && v->as.st.decl != NULL &&
+           v->as.st.decl->name != NULL &&
+           strcmp(path_last(&t->path), v->as.st.decl->name) == 0;
+  }
+  if (v->kind == VK_ENUM) {
+    return t->kind == LANG_TYPE_NAMED && t->path.count > 0 &&
+           t->path.parts != NULL && v->as.en.decl != NULL &&
+           v->as.en.decl->name != NULL &&
+           strcmp(path_last(&t->path), v->as.en.decl->name) == 0;
+  }
+  LangTypeKind tk = LANG_TYPE_ERROR;
+  if (t->kind == LANG_TYPE_NAMED && t->path.count > 0 &&
+      t->path.parts != NULL) {
+    LangTypeKind bk;
+    if (lang_builtin_type_kind(path_last(&t->path), &bk)) {
+      tk = bk;
+    }
+  } else {
+    tk = t->kind;
+  }
+  switch (v->kind) {
+    case VK_UNIT:
+      return tk == LANG_TYPE_VOID;
+    case VK_BOOL:
+      return tk == LANG_TYPE_BOOL;
+    case VK_I8:
+      return tk == LANG_TYPE_I8;
+    case VK_I16:
+      return tk == LANG_TYPE_I16;
+    case VK_I32:
+    case VK_INT_ANY:
+      return tk == LANG_TYPE_I32;
+    case VK_I64:
+      return tk == LANG_TYPE_I64;
+    case VK_ISIZE:
+      return tk == LANG_TYPE_ISIZE;
+    case VK_U8:
+      return tk == LANG_TYPE_U8;
+    case VK_U16:
+      return tk == LANG_TYPE_U16;
+    case VK_U32:
+      return tk == LANG_TYPE_U32;
+    case VK_U64:
+      return tk == LANG_TYPE_U64;
+    case VK_USIZE:
+      return tk == LANG_TYPE_USIZE;
+    case VK_F32:
+      return tk == LANG_TYPE_F32;
+    case VK_F64:
+      return tk == LANG_TYPE_F64;
+    case VK_STR:
+      return tk == LANG_TYPE_STR;
+    default:
+      return 0;
+  }
+}
+
+static const LangItem *vm_find_impl_method(LangVm *vm, const Value *recv,
+                                           const char *name,
+                                           const LangItem **out_impl,
+                                           int *out_ambiguous) {
+  const LangItem *found = NULL;
+  const LangItem *found_impl = NULL;
+  int count = 0;
+  if (out_ambiguous != NULL) {
+    *out_ambiguous = 0;
+  }
+  if (out_impl != NULL) {
+    *out_impl = NULL;
+  }
+  if (vm == NULL || vm->mod == NULL || name == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < vm->mod->n_items; i++) {
+    const LangItem *it = vm->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, "From") == 0) {
+      continue;
+    }
+    if (!vm_value_matches_type(vm, it->as.methods.for_type, recv)) {
+      continue;
+    }
+    const LangItem *impl_method = NULL;
+    for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+      const LangItem *mi = it->as.methods.methods[m];
+      if (mi == NULL || mi->kind != LANG_ITEM_FN || mi->name == NULL ||
+          strcmp(mi->name, name) != 0) {
+        continue;
+      }
+      impl_method = mi;
+      count++;
+    }
+    if (impl_method == NULL) {
+      /* Fall back to a default method body from the trait declaration. */
+      const LangItem *trait = find_item(vm, it->name, LANG_ITEM_TRAIT);
+      if (trait != NULL) {
+        for (size_t m = 0; m < trait->as.methods.n_methods; m++) {
+          const LangItem *tm = trait->as.methods.methods[m];
+          if (tm == NULL || tm->kind != LANG_ITEM_FN ||
+              tm->name == NULL || strcmp(tm->name, name) != 0 ||
+              tm->as.fn.body == NULL) {
+            continue;
+          }
+          impl_method = tm;
+          break;
+        }
+      }
+    }
+    if (impl_method != NULL) {
+      found = impl_method;
+      found_impl = it;
+      int impl_counted = 0;
+      for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+        const LangItem *mi = it->as.methods.methods[m];
+        if (mi == impl_method) {
+          impl_counted = 1;
+          break;
+        }
+      }
+      if (!impl_counted) {
+        count++;
+      }
+    }
+  }
+  if (count > 1) {
+    if (out_ambiguous != NULL) {
+      *out_ambiguous = 1;
+    }
+    return NULL;
+  }
+  if (count == 1 && out_impl != NULL) {
+    *out_impl = found_impl;
+  }
+  return found;
+}
+
 static int eval_call(LangVm *vm, const LangExpr *e, Value *out) {
   const LangExpr *callee = e->as.call.callee;
   size_t nargs = e->as.call.n_args;
+
+  if (callee != NULL && callee->kind == LANG_EXPR_FIELD) {
+    Value recv;
+    int rrc = eval_expr(vm, callee->as.field.base, NULL, &recv);
+    if (rrc == EVAL_FLOW) {
+      return EVAL_FLOW;
+    }
+    if (rrc != EVAL_OK) {
+      return -1;
+    }
+    const LangItem *impl_item = NULL;
+    int ambiguous = 0;
+    const LangItem *method = vm_find_impl_method(
+        vm, &recv, callee->as.field.field, &impl_item, &ambiguous);
+    if (ambiguous) {
+      vm_error(vm, "E0200", e->span,
+               "ambiguous method '%s' (multiple trait impls)",
+               callee->as.field.field);
+      return -1;
+    }
+    if (method == NULL || impl_item == NULL) {
+      vm_error(vm, "E0100", e->span, "no method '%s' for receiver value",
+               callee->as.field.field);
+      return -1;
+    }
+    int has_self = method->as.fn.n_params > 0 &&
+                   method->as.fn.params != NULL &&
+                   method->as.fn.params[0].name != NULL &&
+                   strcmp(method->as.fn.params[0].name, "self") == 0;
+    size_t explicit_n = method->as.fn.n_params - (has_self ? 1u : 0u);
+    if (nargs != explicit_n) {
+      vm_error(vm, "E0201", e->span,
+               "method '%s' expects %zu argument(s), got %zu",
+               callee->as.field.field, explicit_n, nargs);
+      return -1;
+    }
+    size_t total = explicit_n + 1u;
+    Value *args = NULL;
+    LangParam *synthetic = NULL;
+    if (total > 0) {
+      if (total > SIZE_MAX / sizeof(Value) ||
+          total > SIZE_MAX / sizeof(LangParam)) {
+        vm_oom(vm);
+        return -1;
+      }
+      args = (Value *)malloc(total * sizeof(Value));
+      if (args == NULL) {
+        vm_oom(vm);
+        return -1;
+      }
+      memset(args, 0, total * sizeof(Value));
+    }
+    args[0] = recv;
+    const LangType *self_t = has_self ? method->as.fn.params[0].type
+                                      : impl_item->as.methods.for_type;
+    if (self_t != NULL &&
+        vm_coerce(vm, &args[0], self_t, e->span) != 0) {
+      free(args);
+      return -1;
+    }
+    for (size_t i = 0; i < nargs; i++) {
+      const LangType *pt =
+          method->as.fn.params[(has_self ? 1u : 0u) + i].type;
+      int arc = eval_expr(vm, e->as.call.args[i], pt, &args[i + 1u]);
+      if (arc == EVAL_FLOW) {
+        free(args);
+        return EVAL_FLOW;
+      }
+      if (arc != EVAL_OK) {
+        free(args);
+        return -1;
+      }
+      if (pt != NULL &&
+          vm_coerce(vm, &args[i + 1u], pt, e->as.call.args[i]->span) != 0) {
+        free(args);
+        return -1;
+      }
+    }
+    int rc = 0;
+    if (has_self) {
+      rc = invoke_function(vm, method, e, args, total, out);
+    } else {
+      synthetic = (LangParam *)malloc(total * sizeof(LangParam));
+      if (synthetic == NULL) {
+        vm_oom(vm);
+        free(args);
+        return -1;
+      }
+      memset(synthetic, 0, total * sizeof(LangParam));
+      synthetic[0].name = "self";
+      synthetic[0].span = method->name_span;
+      synthetic[0].type = impl_item->as.methods.for_type;
+      for (size_t i = 0; i < method->as.fn.n_params; i++) {
+        synthetic[i + 1u] = method->as.fn.params[i];
+      }
+      LangItem tfn = *method;
+      tfn.as.fn.params = synthetic;
+      tfn.as.fn.n_params = total;
+      rc = invoke_function(vm, &tfn, e, args, total, out);
+      free(synthetic);
+    }
+    free(args);
+    return rc;
+  }
 
   if (callee->kind == LANG_EXPR_PATH) {
     const LangNamePath *p = &callee->as.path.path;

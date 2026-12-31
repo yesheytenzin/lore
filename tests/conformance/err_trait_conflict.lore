@@ -1,0 +1,7 @@
+// test: duplicate trait impl for the same concrete type is E0100
+// expect-error: E0100
+trait Named { fn name() -> i32; }
+struct Point { x: i32 }
+impl Named for Point { fn name() -> i32 { return 1; } }
+impl Named for Point { fn name() -> i32 { return 2; } }
+fn main() -> i32 { return 0; }

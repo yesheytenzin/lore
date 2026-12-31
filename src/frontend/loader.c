@@ -1629,6 +1629,9 @@ static void rewrite_item(ModuleRec *rec, LangItem *it) {
     case LANG_ITEM_IMPL:
     case LANG_ITEM_TRAIT:
       rewrite_type(rec, it->as.methods.for_type);
+      for (size_t sb = 0; sb < it->n_supertraits; sb++) {
+        rewrite_named_path(rec, &it->supertraits[sb].path, RW_TYPE);
+      }
       for (size_t m = 0; m < it->as.methods.n_methods; m++) {
         rewrite_item(rec, it->as.methods.methods[m]);
       }

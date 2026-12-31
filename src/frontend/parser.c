@@ -2504,14 +2504,25 @@ static LangItem *parse_fn_item(Parser *p, int is_pub, LangToken start_tok,
   }
   LangBlock *body = NULL;
   if (signature_only) {
-    const LangToken *semi = expect_tok(p, LANG_TOK_SEMI, "';'");
-    if (semi == NULL) {
-      free(needs);
-      free(provides);
-      free(contracts);
-      return NULL;
+    if (check(p, LANG_TOK_LBRACE)) {
+      body = parse_block(p);
+      if (body == NULL) {
+        free(needs);
+        free(provides);
+        free(contracts);
+        return NULL;
+      }
+      end_span = body->span;
+    } else {
+      const LangToken *semi = expect_tok(p, LANG_TOK_SEMI, "';'");
+      if (semi == NULL) {
+        free(needs);
+        free(provides);
+        free(contracts);
+        return NULL;
+      }
+      end_span = tok_span(semi);
     }
-    end_span = tok_span(semi);
   } else {
     body = parse_block(p);
     if (body == NULL) {
@@ -3082,7 +3093,34 @@ static LangItem *parse_trait_item(Parser *p, int is_pub,
   if (p->failed) {
     return NULL;
   }
+  LangBound *supertraits = NULL;
+  size_t n_supertraits = 0;
+  size_t cap_super = 0;
+  if (match(p, LANG_TOK_COLON)) {
+    for (;;) {
+      LangNamePath sp = parse_path(p);
+      if (p->failed) {
+        free(supertraits);
+        return NULL;
+      }
+      LangBound *grown = (LangBound *)p_grow(
+          p, supertraits, &cap_super, sizeof(*supertraits),
+          n_supertraits + 1u);
+      if (grown == NULL) {
+        free(supertraits);
+        return NULL;
+      }
+      supertraits = grown;
+      supertraits[n_supertraits].path = sp;
+      supertraits[n_supertraits].span = sp.span;
+      n_supertraits++;
+      if (!match(p, LANG_TOK_PLUS)) {
+        break;
+      }
+    }
+  }
   if (expect_tok(p, LANG_TOK_LBRACE, "'{'") == NULL) {
+    free(supertraits);
     return NULL;
   }
   LangItem **methods = NULL;
@@ -3095,18 +3133,21 @@ static LangItem *parse_trait_item(Parser *p, int is_pub,
       parse_error_at(p, peek(p), "E0001",
                      "expected 'fn' in trait body, found %s",
                      lang_token_kind_name(peek(p)->kind));
+      free(supertraits);
       free(methods);
       return NULL;
     }
     LangToken fn_tok = *peek(p);
     LangItem *m = parse_fn_item(p, m_pub, fn_tok, 1);
     if (m == NULL) {
+      free(supertraits);
       free(methods);
       return NULL;
     }
     LangItem **grown = (LangItem **)p_grow(p, methods, &cap,
                                            sizeof(*methods), n_methods + 1u);
     if (grown == NULL) {
+      free(supertraits);
       free(methods);
       return NULL;
     }
@@ -3115,17 +3156,20 @@ static LangItem *parse_trait_item(Parser *p, int is_pub,
   }
   if (check(p, LANG_TOK_EOF)) {
     parse_error_at(p, peek(p), "E0001", "unterminated trait, expected '}'");
+    free(supertraits);
     free(methods);
     return NULL;
   }
   const LangToken *rb = expect_tok(p, LANG_TOK_RBRACE, "'}'");
   if (rb == NULL) {
+    free(supertraits);
     free(methods);
     return NULL;
   }
   LangItem *it = new_item(p, LANG_ITEM_TRAIT,
                           span_join(tok_span(&start_tok), tok_span(rb)));
   if (it == NULL) {
+    free(supertraits);
     free(methods);
     return NULL;
   }
@@ -3134,6 +3178,17 @@ static LangItem *parse_trait_item(Parser *p, int is_pub,
   it->name_span = tok_span(name_tok);
   it->generics = generics;
   it->n_generics = n_generics;
+  if (n_supertraits > 0) {
+    it->supertraits = (LangBound *)p_copy_array(
+        p, supertraits, n_supertraits, sizeof(*supertraits));
+    if (it->supertraits == NULL) {
+      free(supertraits);
+      free(methods);
+      return NULL;
+    }
+  }
+  free(supertraits);
+  it->n_supertraits = n_supertraits;
   if (n_methods > 0) {
     it->as.methods.methods =
         (LangItem **)p_copy_array(p, methods, n_methods, sizeof(*methods));

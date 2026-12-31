@@ -2065,6 +2065,56 @@ static int find_from_conversion(Lower *L, const LangType *src,
   return 0;
 }
 
+/* Resolve a statically dispatched method call on receiver type `recv` to the
+ * hidden implementation function. Returns 1 when found, 0 when absent, -1
+ * when multiple traits provide an ambiguous method. */
+static int find_impl_method_ir(Lower *L, const LangType *recv,
+                               const char *mname, uint32_t *out_fidx) {
+  if (L == NULL || L->mod == NULL || recv == NULL || mname == NULL) {
+    return 0;
+  }
+  const LangItem *found = NULL;
+  size_t found_i = 0;
+  size_t found_j = 0;
+  int count = 0;
+  for (size_t i = 0; i < L->mod->n_items; i++) {
+    const LangItem *it = L->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, "From") == 0) {
+      continue;
+    }
+    if (!ir_lang_type_equal(it->as.methods.for_type, recv)) {
+      continue;
+    }
+    for (size_t j = 0; j < it->as.methods.n_methods; j++) {
+      const LangItem *m = it->as.methods.methods[j];
+      if (m == NULL || m->kind != LANG_ITEM_FN || m->name == NULL ||
+          strcmp(m->name, mname) != 0 || m->as.fn.n_params == 0 ||
+          m->as.fn.params == NULL || m->as.fn.params[0].name == NULL ||
+          strcmp(m->as.fn.params[0].name, "self") != 0) {
+        continue;
+      }
+      found = m;
+      found_i = i;
+      found_j = j;
+      count++;
+    }
+  }
+  if (count == 0 || found == NULL) {
+    return 0;
+  }
+  if (count > 1) {
+    return -1;
+  }
+  char nm[64];
+  impl_method_ir_name(found_i, found_j, nm, sizeof(nm));
+  if (!find_func_index(L, nm, out_fidx)) {
+    return 0;
+  }
+  (void)found;
+  return 1;
+}
+
 static const LangType *enum_error_payload_type(const LangModule *mod,
                                                const LangType *t) {
   if (mod == NULL || t == NULL || t->kind != LANG_TYPE_NAMED ||
@@ -3048,6 +3098,52 @@ static int lower_call(FnLower *F, const LangExpr *e) {
   if (callee == NULL) {
     fn_issue(F, SIZE_MAX, "E0000", "malformed call expression");
     return 1;
+  }
+  if (callee->kind == LANG_EXPR_FIELD) {
+    const LangExpr *recv = callee->as.field.base;
+    const char *mname = callee->as.field.field;
+    if (recv == NULL || mname == NULL || recv->type == NULL) {
+      fn_issue(F, SIZE_MAX, "E0200", "malformed method call expression");
+      return 1;
+    }
+    uint32_t midx = 0;
+    int mres = find_impl_method_ir(F->L, recv->type, mname, &midx);
+    if (mres < 0) {
+      char tb[128];
+      lang_type_format(recv->type, tb, sizeof(tb));
+      fn_issue(F, SIZE_MAX, "E0200",
+               "ambiguous method '%s' for type '%s'", mname, tb);
+      return 1;
+    }
+    if (mres == 0) {
+      char tb[128];
+      lang_type_format(recv->type, tb, sizeof(tb));
+      fn_issue(F, SIZE_MAX, "E0100", "no method '%s' for type '%s'", mname,
+               tb);
+      return 1;
+    }
+    const LangIrFunction *mfn = &F->L->irm->funcs[midx];
+    if (mfn->n_params == 0 || e->as.call.n_args != mfn->n_params - 1u) {
+      fn_issue(F, SIZE_MAX, "E0201",
+               "method '%s' expects %zu argument(s), got %zu", mname,
+               mfn->n_params > 0 ? mfn->n_params - 1u : (size_t)0,
+               e->as.call.n_args);
+      return 1;
+    }
+    if (lower_expr(F, recv) != 0) {
+      return 1;
+    }
+    for (size_t i = 0; i < e->as.call.n_args; i++) {
+      if (lower_expr(F, e->as.call.args[i]) != 0) {
+        return 1;
+      }
+    }
+    size_t idx = fn_emit(F, LIR_CALL, mfn->ret_type, e->span);
+    if (idx != SIZE_MAX) {
+      F->fn->instrs[idx].a = midx;
+      F->fn->instrs[idx].b = (uint32_t)(e->as.call.n_args + 1u);
+    }
+    return idx == SIZE_MAX ? 1 : 0;
   }
   if (callee->kind == LANG_EXPR_PATH) {
     const LangNamePath *p = &callee->as.path.path;
@@ -5599,7 +5695,8 @@ static unsigned char *compute_reachable_fns(const LangModule *mod,
         it->as.fn.body != NULL) {
       reach_enqueue(&rc, i);
     }
-    if (it != NULL && it->kind == LANG_ITEM_DROP) {
+    if (it != NULL &&
+        (it->kind == LANG_ITEM_DROP || it->kind == LANG_ITEM_IMPL)) {
       reach_enqueue(&rc, i);
     }
   }
@@ -5873,13 +5970,12 @@ static int lower_module_impl(const LangModule *mod, const char *src,
         break;
       }
       item_func[i] = fidx;
-    } else if (it->kind == LANG_ITEM_IMPL && it->name != NULL &&
-               strcmp(it->name, "From") == 0) {
+    } else if (it->kind == LANG_ITEM_IMPL) {
       for (size_t j = 0; j < it->as.methods.n_methods; j++) {
         const LangItem *mi = it->as.methods.methods[j];
         if (mi == NULL || mi->kind != LANG_ITEM_FN ||
             mi->as.fn.body == NULL || mi->name == NULL ||
-            strcmp(mi->name, "from") != 0) {
+            mi->n_generics > 0) {
           continue;
         }
         char nm[64];
@@ -6014,18 +6110,18 @@ static int lower_module_impl(const LangModule *mod, const char *src,
       break;
     }
   }
-  /* Pass 2b: From-conversion impl methods lowered as hidden functions. */
+  /* Pass 2b: impl methods lowered as hidden functions (From conversions and
+   * statically dispatched trait/impl methods). */
   for (size_t i = 0; i < mod->n_items && !failed; i++) {
     const LangItem *it = mod->items[i];
-    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
-        strcmp(it->name, "From") != 0) {
+    if (it == NULL || it->kind != LANG_ITEM_IMPL) {
       continue;
     }
     for (size_t j = 0; j < it->as.methods.n_methods; j++) {
       const LangItem *mi = it->as.methods.methods[j];
       if (mi == NULL || mi->kind != LANG_ITEM_FN ||
           mi->as.fn.body == NULL || mi->name == NULL ||
-          strcmp(mi->name, "from") != 0) {
+          mi->n_generics > 0) {
         continue;
       }
       char nm[64];

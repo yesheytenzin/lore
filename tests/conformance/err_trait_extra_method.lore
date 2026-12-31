@@ -1,0 +1,9 @@
+// test: impl with an extra method not in the trait is E0200
+// expect-error: E0200
+trait Named { fn name() -> i32; }
+struct Point { x: i32 }
+impl Named for Point {
+  fn name() -> i32 { return self.x; }
+  fn extra() -> i32 { return 1; }
+}
+fn main() -> i32 { return 0; }

@@ -179,7 +179,8 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] Built-in ELF linker CLI (`lang link`; archives, `--gc-sections`, `--icf`/`--min-size`, static PIE, `--shared` shared objects and `.so` inputs, detailed relocation diagnostics), ABI v5 `librt` concurrency runtime (x86-64 implementation linked by LLVM backend plus AArch64 Linux implementation with 143-symbol parity validated under QEMU; refcounted handles, guarded stacks, extended atomics/channels/rwlock/condvar/once, timed waits, cancellation wakeups, per-worker-queue work-stealing M:N task pool with pooled task stacks/TCBs, delayed tasks, timers, graceful shutdown, 65536-slot handles, pthread/TSan protocol harness), direct-vs-LLVM differential + reproducibility suites
 - [x] runtime contract checks (`requires`/`ensures`/`invariant`/`decreases`) with `R0004` across VM/IR/direct/ARM64/fast/LLVM; effects `needs`/`provide` checking (`E0370`)
 - [x] Payload-binding patterns (`Shape::Circle(r)`, `Option::Some(x)`, nested sub-patterns) and string literal patterns (escapes, deterministic byte equality) in grammar/parser/sema/ownership/IR/VM and direct/ARM64/fast/LLVM backends; immutable arm-scoped bindings with linearity checks; concrete Option/Result-shaped enums and prelude shims supported
-- [ ] true generic struct/enum instantiation + monomorphization in IR/native backends (#20), traits/impls, FFI execution, package git/registry deps, LSP rename/semantic tokens, self-hosting subset (Phase 6)
+- [x] Generic struct/enum/function monomorphization plus static traits/impls (methods, default methods, supertraits, coherence, generic bounds) across VM/IR/direct/ARM64/fast/LLVM
+- [ ] Associated types/generic impls/orphan rules, FFI execution, package git/registry deps, LSP rename/semantic tokens, self-hosting subset (Phase 6)
 
 ## Non-negotiables (from `../plan/`)
 

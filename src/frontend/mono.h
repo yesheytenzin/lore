@@ -12,4 +12,9 @@
 int lang_monomorphize_module(LangModule *module, int rewrite_str_ops,
                              size_t *out_created, LangDiag *diag);
 
+/* Deep-clone a block's AST into `module`'s arena. Used by sema to give each
+ * impl its own copy of a trait default method body so per-impl type checking
+ * does not alias expression type annotations. */
+LangBlock *lang_mono_clone_block(LangModule *module, const LangBlock *b);
+
 #endif /* LANG_FRONTEND_MONO_H */

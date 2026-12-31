@@ -214,6 +214,30 @@ grammar = "grammar/grammar.ebnf"
 tests = ["tests/conformance/impl_trait.lore"]
 
 [[feature]]
+id = "traits-impl-static-dispatch"
+status = "accepted"
+spec = "spec/06-declarations.md"
+section = "§06.8"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/impl_trait.lore",
+  "tests/conformance/traits_impls.lore",
+  "tests/conformance/err_trait_missing_method.lore",
+  "tests/conformance/err_trait_extra_method.lore",
+  "tests/conformance/err_trait_signature.lore",
+  "tests/conformance/err_trait_conflict.lore",
+  "tests/conformance/err_trait_bound_missing.lore",
+  "tests/conformance/err_method_no_bound.lore",
+  "tests/conformance/err_supertrait_missing.lore",
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+  "tests/backend/test_direct.py",
+  "tests/backend/test_arm64_direct.py",
+  "tests/backend/test_fast_dev.py",
+]
+
+[[feature]]
 id = "module-const-global-vm"
 status = "accepted"
 spec = "spec/06-declarations.md"

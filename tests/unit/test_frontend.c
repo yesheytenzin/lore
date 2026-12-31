@@ -1489,6 +1489,104 @@ static void test_import_forms(void) {
   CHECK(expect_ok("fn f() -> i32 { i32 use = 3; return use; }\n"));
 }
 
+static void test_traits_and_impls(void) {
+  CHECK(expect_ok(
+      "trait Named { fn name() -> i32; }\n"
+      "struct Point { x: i32 }\n"
+      "impl Named for Point { fn name() -> i32 { return self.x + 1; } }\n"
+      "fn use_it(p: Point) -> i32 { return p.name(); }\n"
+      "fn main() -> i32 { Point p = Point(2); return use_it(p); }\n"));
+  CHECK(expect_ok(
+      "trait Base { fn base() -> i32; }\n"
+      "trait Sub: Base {\n"
+      "  fn extra() -> i32;\n"
+      "  fn total() -> i32 { return self.base() + self.extra(); }\n"
+      "}\n"
+      "struct P { x: i32 }\n"
+      "impl Base for P { fn base() -> i32 { return self.x; } }\n"
+      "impl Sub for P { fn extra() -> i32 { return self.base() * 2; } }\n"
+      "fn main() -> i32 { P p = P(3); return p.total(); }\n"));
+  CHECK(expect_ok(
+      "trait Named { fn name() -> i32; }\n"
+      "struct Point { x: i32 }\n"
+      "impl Named for Point {\n"
+      "  fn name(self: Point) -> i32 { return self.x; }\n"
+      "}\n"
+      "fn ask[T: Named](v: T) -> i32 { return v.name(); }\n"
+      "struct Box[T: Named] { v: T }\n"
+      "fn unbox[T: Named](b: Box[T]) -> i32 { return b.v.name(); }\n"
+      "fn main() -> i32 {\n"
+      "  Point p = Point(4);\n"
+      "  Box[Point] b = Box[Point](p);\n"
+      "  return ask(p) + unbox(b);\n"
+      "}\n"));
+  CHECK(expect_ok(
+      "trait Named { fn name() -> i32; fn loud() -> i32 { return self.name() * 10; } }\n"
+      "struct A { x: i32 }\n"
+      "struct B { y: i32 }\n"
+      "impl Named for A { fn name() -> i32 { return self.x; } }\n"
+      "impl Named for B { fn name() -> i32 { return self.y; } }\n"
+      "fn main() -> i32 { A a = A(1); B b = B(2); return a.loud() + b.loud(); }\n"));
+  /* Errors: trait/impl contract and coherence. */
+  expect_error("trait T { fn f() -> i32; }\n"
+               "struct S { x: i32 }\n"
+               "impl T for S {}\n",
+               "E0200");
+  expect_error("trait T { fn f() -> i32; }\n"
+               "struct S { x: i32 }\n"
+               "impl T for S { fn f() -> i32 { return 1; } "
+               "fn g() -> i32 { return 2; } }\n",
+               "E0200");
+  expect_error("trait T { fn f() -> i32; }\n"
+               "struct S { x: i32 }\n"
+               "impl T for S { fn f() -> bool { return true; } }\n",
+               "E0200");
+  expect_error("trait T { fn f() -> i32; }\n"
+               "struct S { x: i32 }\n"
+               "impl T for S { fn f() -> i32 { return 1; } }\n"
+               "impl T for S { fn f() -> i32 { return 2; } }\n",
+               "E0100");
+  expect_error("trait T { fn f() -> i32; }\n"
+               "struct S { x: i32 }\n"
+               "impl Unknown for S { fn f() -> i32 { return 1; } }\n",
+               "E0100");
+  expect_error("trait Base { fn f() -> i32; }\n"
+               "trait Sub: Base { fn g() -> i32; }\n"
+               "struct S { x: i32 }\n"
+               "impl Sub for S { fn g() -> i32 { return 1; } }\n",
+               "E0200");
+  expect_error("trait A: B { fn f() -> i32; }\n"
+               "trait B: A { fn g() -> i32; }\n",
+               "E0200");
+  expect_error("trait T { fn f() -> i32; }\n"
+               "struct S { x: i32 }\n"
+               "impl T for S { fn f() -> i32 { return 1; } }\n"
+               "struct O { y: i32 }\n"
+               "impl T for O { fn f(self: S) -> i32 { return self.x; } }\n",
+               "E0200");
+  expect_error("struct S { x: i32 }\n"
+               "fn main() -> i32 { S s = S(1); return s.missing(); }\n",
+               "E0100");
+  /* Bounds on generic functions/structs/enums and method operations. */
+  expect_error("fn ask[T](v: T) -> i32 { return v.name(); }\n"
+               "fn main() -> i32 { return 0; }\n",
+               "E0200");
+  expect_error("trait Named { fn name() -> i32; }\n"
+               "struct Other { y: i32 }\n"
+               "fn ask[T: Named](v: T) -> i32 { return v.name(); }\n"
+               "fn main() -> i32 { Other o = Other(1); return ask(o); }\n",
+               "E0200");
+  expect_error("trait Named { fn name() -> i32; }\n"
+               "struct Other { y: i32 }\n"
+               "struct Box[T: Named] { v: T }\n"
+               "fn main() -> i32 { Box[Other] b = Box[Other](Other(1)); "
+               "return 0; }\n",
+               "E0200");
+  expect_error("fn f[T: Nope](x: T) -> T { return x; }\n"
+               "fn main() -> i32 { return 0; }\n",
+               "E0100");
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     g_fixture_dir = argv[1];
@@ -1505,6 +1603,7 @@ int main(int argc, char **argv) {
   test_sema_errors();
   test_json_and_cli();
   test_import_forms();
+  test_traits_and_impls();
   if (g_failures != 0) {
     fprintf(stderr, "%d/%d checks failed\n", g_failures, g_checks);
     return 1;

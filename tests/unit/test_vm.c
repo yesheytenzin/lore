@@ -993,6 +993,41 @@ int main(void) {
          "}\n",
          "7\n24\n");
 
+  /* Static trait dispatch, default methods, supertraits and generic bounds. */
+  run_ok("traits_static_dispatch",
+         "trait Named {\n"
+         "  fn name() -> i32;\n"
+         "  fn loud() -> i32 { return self.name() * 10; }\n"
+         "}\n"
+         "trait Base { fn base() -> i32; }\n"
+         "trait Sub: Base { fn extra() -> i32; }\n"
+         "struct Point { x: i32 }\n"
+         "struct Other { y: i32 }\n"
+         "impl Named for Point { fn name() -> i32 { return self.x + 1; } }\n"
+         "impl Named for Other {\n"
+         "  fn name(self: Other) -> i32 { return self.y + 2; }\n"
+         "}\n"
+         "impl Base for Point { fn base() -> i32 { return self.x; } }\n"
+         "impl Sub for Point {\n"
+         "  fn extra() -> i32 { return self.base() + 10; }\n"
+         "}\n"
+         "fn ask[T: Named](v: T) -> i32 { return v.name(); }\n"
+         "fn sub_use[T: Sub](v: T) -> i32 {\n"
+         "  return v.extra() + v.base();\n"
+         "}\n"
+         "fn main() -> i32 {\n"
+         "  Point p = Point(5);\n"
+         "  Other o = Other(7);\n"
+         "  print_i32(p.name()); print_str(\":\");\n"
+         "  print_i32(p.loud()); print_str(\":\");\n"
+         "  print_i32(ask(p)); print_str(\":\");\n"
+         "  print_i32(ask(o)); print_str(\":\");\n"
+         "  print_i32(sub_use(p));\n"
+         "  print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "6:60:6:9:20\n");
+
   test_test_items();
 
   if (g_failures != 0) {

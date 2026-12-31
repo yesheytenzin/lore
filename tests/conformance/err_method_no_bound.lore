@@ -1,0 +1,4 @@
+// test: method call on a generic parameter without a bound is E0200
+// expect-error: E0200
+fn ask[T](v: T) -> i32 { return v.name(); }
+fn main() -> i32 { return 0; }
