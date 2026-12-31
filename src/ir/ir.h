@@ -73,12 +73,15 @@ typedef struct LangIrVariant {
 /* Compact enum value encodings selected by the layout pass. NONE keeps the
  * declaration/heap representation; BOOL packs a single-bit bool payload and
  * the variant tag into one 64-bit scalar ((tag << 1) | payload); WORD32 packs
- * a bool/i32/u32 payload with the tag in the upper 32 bits
- * ((tag << 32) | payload). */
+ * a single bool/i32/u32 payload with the tag in the upper 32 bits
+ * ((tag << 32) | payload); FIELDS packs multi-payload variants by bit fields
+ * (bool=1 bit, i32/u32=32 bits) with the tag above all payload bits
+ * ((tag << enum_payload_bits) | packed_payload). */
 typedef enum LangIrEnumPacking {
   LANG_IR_ENUM_PACK_NONE = 0,
   LANG_IR_ENUM_PACK_BOOL = 1,
-  LANG_IR_ENUM_PACK_WORD32 = 2
+  LANG_IR_ENUM_PACK_WORD32 = 2,
+  LANG_IR_ENUM_PACK_FIELDS = 3
 } LangIrEnumPacking;
 
 typedef struct LangIrType {
@@ -90,7 +93,16 @@ typedef struct LangIrType {
   uint32_t n_fields;
   LangIrVariant *variants;  /* LIR_T_ENUM */
   uint32_t n_variants;
-  uint8_t enum_packing;     /* LangIrEnumPacking; layout pass metadata */
+  uint8_t enum_packing;      /* LangIrEnumPacking; layout pass metadata */
+  uint8_t enum_payload_bits; /* FIELDS: total payload bit width */
+  /* Compact layout metadata (natural byte offsets/sizes). Populated by the
+   * compact layout pass; backends that use the byte-slot model may ignore it
+   * while IR dumps/tools/tests and byte-addressable lowerings consume it. */
+  uint8_t layout_valid;
+  uint64_t layout_size;
+  uint64_t layout_align;
+  uint64_t layout_stride; /* LIR_T_ARRAY element stride in bytes */
+  uint64_t *field_offsets; /* LIR_T_STRUCT: n_fields byte offsets */
 } LangIrType;
 
 typedef enum LangIrBuiltin {
@@ -289,6 +301,20 @@ int lang_ir_emit_text(const LangIrModule *mod, FILE *out);
 /* Enum value packing selected by the compact layout pass (NONE when the
  * declaration representation is in use or `type` is not an enum). */
 int lang_ir_enum_packing(const LangIrModule *mod, uint32_t type);
+/* Bit-level enum scalar layout helpers (packing == NONE returns 64/0). */
+unsigned lang_ir_enum_tag_shift(const LangIrModule *mod, uint32_t type);
+unsigned lang_ir_enum_payload_bits(const LangIrModule *mod, uint32_t type);
+unsigned lang_ir_enum_payload_width(const LangIrModule *mod, uint32_t type,
+                                    uint32_t variant, uint32_t payload);
+unsigned lang_ir_enum_payload_shift(const LangIrModule *mod, uint32_t type,
+                                    uint32_t variant, uint32_t payload);
+/* Compact layout metadata lookup. Returns 0 when planned, -1 when absent or
+ * out of range. */
+int lang_ir_layout_field_offset(const LangIrModule *mod, uint32_t struct_type,
+                                uint32_t field, uint64_t *out_offset);
+int lang_ir_layout_type_meta(const LangIrModule *mod, uint32_t type,
+                             uint64_t *out_size, uint64_t *out_align,
+                             uint64_t *out_stride);
 int lang_ir_type_is_integer(const LangIrModule *mod, uint32_t type);
 int lang_ir_type_is_signed(const LangIrModule *mod, uint32_t type);
 int lang_ir_type_is_float(const LangIrModule *mod, uint32_t type);

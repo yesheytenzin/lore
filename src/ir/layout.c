@@ -4,6 +4,7 @@
 #include <string.h>
 
 static LangIrLayoutMode g_layout_mode = LANG_IR_LAYOUT_DECL;
+static unsigned g_small_string_max = 0u;
 
 int lang_ir_layout_mode_parse(const char *name, LangIrLayoutMode *out) {
   if (name == NULL || out == NULL) {
@@ -37,6 +38,11 @@ void lang_ir_set_layout_mode(LangIrLayoutMode mode) {
 
 LangIrLayoutMode lang_ir_get_layout_mode(void) {
   return g_layout_mode;
+}
+
+unsigned lang_ir_layout_small_string_max(void) { return g_small_string_max; }
+void lang_ir_layout_set_small_string_max(unsigned max_inline) {
+  g_small_string_max = max_inline;
 }
 
 void lang_ir_layout_stats_init(LangIrLayoutStats *stats) {
@@ -258,10 +264,23 @@ static int fn_add_locals(LangIrFunction *fn, size_t count, uint32_t *out_base) {
 
 /* Decide whether an enum can be packed into one 64-bit scalar. Returns
  * LANG_IR_ENUM_PACK_NONE to fall back to the declaration/heap layout. Safe
- * fallback is the default: any multi-payload variant, aggregate or 64-bit
- * payload, or malformed variant table declines packing. */
-static uint8_t plan_enum_packing(const LangIrType *t, int *malformed) {
+ * fallback is the default: any i64/u64/f64/str/aggregate payload or malformed
+ * variant table declines packing. Multi-payload variants are bit-packed by
+ * FIELDS when all payload bits plus the tag fit in 64 bits. */
+static uint32_t layout_bits_for_variants(uint32_t n) {
+  uint32_t bits = 0u;
+  uint32_t cap = 1u;
+  while (cap < n && bits < 32u) {
+    cap <<= 1u;
+    bits++;
+  }
+  return bits;
+}
+
+static uint8_t plan_enum_packing(const LangIrType *t, int *malformed,
+                                 uint8_t *out_payload_bits) {
   *malformed = 0;
+  *out_payload_bits = 0u;
   if (t->n_variants == 0u) {
     return LANG_IR_ENUM_PACK_NONE;
   }
@@ -270,34 +289,80 @@ static uint8_t plan_enum_packing(const LangIrType *t, int *malformed) {
     return LANG_IR_ENUM_PACK_NONE;
   }
   int all_bool = 1;
+  int multi_payload = 0;
+  uint32_t max_bits = 0u;
   for (uint32_t v = 0; v < t->n_variants; v++) {
     const LangIrVariant *var = &t->variants[v];
     if (var->n_payload > 1u) {
+      multi_payload = 1;
+      all_bool = 0;
+    }
+    if (var->n_payload == 0u) {
+      continue;
+    }
+    if (var->payload_types == NULL) {
+      *malformed = 1;
       return LANG_IR_ENUM_PACK_NONE;
     }
-    if (var->n_payload == 1u) {
-      if (var->payload_types == NULL) {
-        *malformed = 1;
-        return LANG_IR_ENUM_PACK_NONE;
-      }
-      uint32_t pt = var->payload_types[0];
+    uint32_t bits = 0u;
+    for (uint32_t p = 0; p < var->n_payload; p++) {
+      uint32_t pt = var->payload_types[p];
       if (pt != LIR_T_BOOL && pt != LIR_T_I32 && pt != LIR_T_U32) {
         return LANG_IR_ENUM_PACK_NONE;
       }
       if (pt != LIR_T_BOOL) {
         all_bool = 0;
+        bits += 32u;
+      } else {
+        bits += 1u;
       }
     }
+    if (bits > max_bits) {
+      max_bits = bits;
+    }
   }
-  if (all_bool) {
+  if (all_bool && !multi_payload) {
     /* ((tag << 1) | bool): uint32 tag fits comfortably in 63 bits. */
+    if (t->n_variants > 0x7fffffffu) {
+      return LANG_IR_ENUM_PACK_NONE;
+    }
+    *out_payload_bits = 1u;
     return LANG_IR_ENUM_PACK_BOOL;
   }
-  /* ((tag << 32) | low32): tag must stay a non-negative i32. */
+  if (!multi_payload) {
+    /* ((tag << 32) | low32): tag must stay a non-negative i32. */
+    if (max_bits > 32u || t->n_variants > 0x7fffffffu) {
+      return LANG_IR_ENUM_PACK_NONE;
+    }
+    *out_payload_bits = 32u;
+    return LANG_IR_ENUM_PACK_WORD32;
+  }
+  /* Multi-payload bit packing: payload fields occupy the low bits (each bool
+   * 1 bit, i32/u32 32 bits) and the variant tag sits above them. A single
+   * variant needs no tag bits, so two 32-bit payloads fill all 64 bits. */
+  uint32_t tag_bits = layout_bits_for_variants(t->n_variants);
   if (t->n_variants > 0x7fffffffu) {
     return LANG_IR_ENUM_PACK_NONE;
   }
-  return LANG_IR_ENUM_PACK_WORD32;
+  if (max_bits >= 64u) {
+    if (t->n_variants != 1u || max_bits > 64u) {
+      return LANG_IR_ENUM_PACK_NONE;
+    }
+  } else if ((uint64_t)t->n_variants >
+             ((uint64_t)1u << (64u - max_bits - tag_bits)) * 1u) {
+    /* Reject when the tag does not fit; the exact check below is tighter. */
+    if (tag_bits > 64u - max_bits) {
+      return LANG_IR_ENUM_PACK_NONE;
+    }
+  }
+  if (max_bits < 64u && tag_bits > 64u - max_bits) {
+    return LANG_IR_ENUM_PACK_NONE;
+  }
+  if (max_bits == 0u) {
+    return LANG_IR_ENUM_PACK_NONE;
+  }
+  *out_payload_bits = (uint8_t)max_bits;
+  return LANG_IR_ENUM_PACK_FIELDS;
 }
 
 static int rewrite_function(LangIrFunction *fn, const LangIrModule *mod,
@@ -448,6 +513,155 @@ static int rewrite_function(LangIrFunction *fn, const LangIrModule *mod,
   return 0;
 }
 
+static int plan_type_metadata(LangIrModule *mod, LangIrLayoutStats *st) {
+  size_t n_types = mod->n_types;
+  for (size_t ti = 0; ti < n_types; ti++) {
+    LangIrType *t = &mod->types[ti];
+    uint64_t sz = 0u, al = 0u;
+    if (measure_rec(mod, (uint32_t)ti, 0u, &sz, &al) != 0) {
+      return 1;
+    }
+    if (t->kind == LIR_T_STRUCT) {
+      free(t->field_offsets);
+      t->field_offsets = NULL;
+      if (t->n_fields > 0u) {
+        t->field_offsets =
+            (uint64_t *)calloc((size_t)t->n_fields, sizeof(uint64_t));
+        if (t->field_offsets == NULL) {
+          return 1;
+        }
+        uint64_t off = 0u;
+        uint64_t max_align = 1u;
+        for (uint32_t f = 0; f < t->n_fields; f++) {
+          uint64_t fs = 0u, fa = 1u;
+          (void)measure_rec(mod, t->fields[f].type, 0u, &fs, &fa);
+          if (fa > max_align) {
+            max_align = fa;
+          }
+          off = layout_align_up(off, fa);
+          t->field_offsets[f] = off;
+          off += fs;
+        }
+        al = max_align;
+        sz = layout_align_up(off, max_align);
+      }
+      t->layout_stride = 0u;
+      if (st != NULL) {
+        st->struct_types_measured++;
+        st->struct_compact_bytes += (size_t)sz;
+        st->struct_slot_bytes += (size_t)(8u * (uint64_t)t->n_fields);
+      }
+    } else if (t->kind == LIR_T_ARRAY) {
+      uint64_t es = 0u, ea = 1u;
+      (void)measure_rec(mod, t->elem, 0u, &es, &ea);
+      t->layout_stride = es;
+      if (st != NULL) {
+        st->array_types_measured++;
+      }
+    } else if (t->kind == LIR_T_ENUM && t->enum_packing != LANG_IR_ENUM_PACK_NONE) {
+      t->layout_stride = 0u;
+    } else {
+      t->layout_stride = 0u;
+    }
+    t->layout_size = sz;
+    t->layout_align = al;
+    t->layout_valid = 1u;
+  }
+  return 0;
+}
+
+static int scalar_field_kind(const LangIrModule *mod, uint32_t type) {
+  if (type == LIR_T_BOOL || type == LIR_T_I32 || type == LIR_T_U32 ||
+      type == LIR_T_I64 || type == LIR_T_U64 || type == LIR_T_F64) {
+    return 1;
+  }
+  if (type < mod->n_types && mod->types[type].kind == LIR_T_ENUM &&
+      mod->types[type].enum_packing != LANG_IR_ENUM_PACK_NONE) {
+    return 1;
+  }
+  return 0;
+}
+
+int lang_ir_layout_soa_candidate(const LangIrModule *mod, uint32_t array_type) {
+  if (mod == NULL || array_type >= mod->n_types) {
+    return 0;
+  }
+  const LangIrType *at = &mod->types[array_type];
+  if (at->kind != LIR_T_ARRAY || at->len <= 0) {
+    return 0;
+  }
+  uint32_t elem = at->elem;
+  if (elem >= mod->n_types || mod->types[elem].kind != LIR_T_STRUCT) {
+    return 0;
+  }
+  const LangIrType *st = &mod->types[elem];
+  if (st->n_fields == 0u || st->fields == NULL) {
+    return 0;
+  }
+  for (uint32_t f = 0; f < st->n_fields; f++) {
+    if (!scalar_field_kind(mod, st->fields[f].type)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static void analyze_soa(const LangIrModule *mod, LangIrLayoutStats *st) {
+  if (mod == NULL || st == NULL) {
+    return;
+  }
+  for (size_t ti = LANG_IR_PRIM_COUNT; ti < mod->n_types; ti++) {
+    if (lang_ir_layout_soa_candidate(mod, (uint32_t)ti)) {
+      st->soa_candidate_arrays++;
+    }
+  }
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    const LangIrFunction *fn = &mod->funcs[fi];
+    if (fn->is_extern || fn->n_instrs == 0u || fn->n_labels == 0u) {
+      continue;
+    }
+    size_t *label_pos =
+        (size_t *)malloc((size_t)fn->n_labels * sizeof(size_t));
+    if (label_pos == NULL) {
+      continue;
+    }
+    for (uint32_t l = 0; l < fn->n_labels; l++) {
+      label_pos[l] = SIZE_MAX;
+    }
+    for (size_t i = 0; i < fn->n_instrs; i++) {
+      const LangIrInstr *in = &fn->instrs[i];
+      if (in->op == LIR_LABEL && in->a < fn->n_labels &&
+          label_pos[in->a] == SIZE_MAX) {
+        label_pos[in->a] = i;
+      }
+    }
+    for (size_t i = 0; i < fn->n_instrs; i++) {
+      const LangIrInstr *in = &fn->instrs[i];
+      if (in->op != LIR_ARRAY_GET && in->op != LIR_ARRAY_SET) {
+        continue;
+      }
+      if (!lang_ir_layout_soa_candidate(mod, in->type)) {
+        continue;
+      }
+      int in_loop = 0;
+      for (size_t j = i; j < fn->n_instrs && !in_loop; j++) {
+        const LangIrInstr *br = &fn->instrs[j];
+        if (br->op != LIR_JMP && br->op != LIR_JZ && br->op != LIR_JNZ) {
+          continue;
+        }
+        if (br->a < fn->n_labels && label_pos[br->a] != SIZE_MAX &&
+            label_pos[br->a] <= i && i <= j) {
+          in_loop = 1;
+        }
+      }
+      if (in_loop) {
+        st->soa_loop_sites++;
+      }
+    }
+    free(label_pos);
+  }
+}
+
 int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
                           LangIrIssueList *issues, LangIrLayoutStats *stats) {
   lang_ir_layout_stats_init(stats);
@@ -480,7 +694,11 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
    * packed 8-byte scalar model. Original flags are restored if planning or
    * rewriting fails so a failed pass leaves the IR untouched. */
   uint8_t *enum_old = (uint8_t *)calloc(n_types == 0u ? 1u : n_types, 1u);
-  if (enum_old == NULL) {
+  uint8_t *enum_bits_old =
+      (uint8_t *)calloc(n_types == 0u ? 1u : n_types, 1u);
+  if (enum_old == NULL || enum_bits_old == NULL) {
+    free(enum_old);
+    free(enum_bits_old);
     free(maps);
     (void)lang_ir_issue_add(issues, "E0000", "?", SIZE_MAX,
                             "out of memory planning enum layouts");
@@ -493,6 +711,7 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
       continue;
     }
     enum_old[ti] = t->enum_packing;
+    enum_bits_old[ti] = t->enum_payload_bits;
     if (stats != NULL) {
       stats->enum_types_total++;
     }
@@ -500,7 +719,8 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
       continue;
     }
     int malformed = 0;
-    uint8_t pack = plan_enum_packing(t, &malformed);
+    uint8_t pbits = 0u;
+    uint8_t pack = plan_enum_packing(t, &malformed, &pbits);
     if (malformed) {
       (void)lang_ir_issue_add(issues, "E0000", "?", SIZE_MAX,
                               "enum type has malformed variant table");
@@ -511,12 +731,15 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
       continue;
     }
     t->enum_packing = pack;
+    t->enum_payload_bits = pbits;
     if (stats != NULL) {
       stats->enum_types_packed++;
       if (pack == LANG_IR_ENUM_PACK_BOOL) {
         stats->enum_bool_niche_packed++;
-      } else {
+      } else if (pack == LANG_IR_ENUM_PACK_WORD32) {
         stats->enum_word32_packed++;
+      } else if (pack == LANG_IR_ENUM_PACK_FIELDS) {
+        stats->enum_fields_packed++;
       }
     }
   }
@@ -608,6 +831,15 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
       }
     }
   }
+  if (!failed) {
+    if (plan_type_metadata(mod, stats) != 0) {
+      (void)lang_ir_issue_add(issues, "E0000", "?", SIZE_MAX,
+                              "out of memory planning layout metadata");
+      failed = 1;
+    } else {
+      analyze_soa(mod, stats);
+    }
+  }
 
   for (size_t ti = 0; ti < n_types; ti++) {
     free(maps[ti].map);
@@ -618,12 +850,15 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
     for (size_t ti = LANG_IR_PRIM_COUNT; ti < n_types; ti++) {
       if (mod->types[ti].kind == LIR_T_ENUM) {
         mod->types[ti].enum_packing = enum_old[ti];
+        mod->types[ti].enum_payload_bits = enum_bits_old[ti];
       }
     }
     free(enum_old);
+    free(enum_bits_old);
     lang_ir_layout_stats_init(stats);
     return 1;
   }
   free(enum_old);
+  free(enum_bits_old);
   return 0;
 }

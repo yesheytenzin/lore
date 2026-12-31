@@ -186,6 +186,128 @@ int lang_ir_enum_packing(const LangIrModule *mod, uint32_t type) {
   return (int)mod->types[type].enum_packing;
 }
 
+unsigned lang_ir_enum_payload_bits(const LangIrModule *mod, uint32_t type) {
+  if (mod == NULL || type >= mod->n_types ||
+      mod->types[type].kind != LIR_T_ENUM) {
+    return 64u;
+  }
+  const LangIrType *t = &mod->types[type];
+  switch (t->enum_packing) {
+    case LANG_IR_ENUM_PACK_BOOL:
+      return 1u;
+    case LANG_IR_ENUM_PACK_WORD32:
+      return 32u;
+    case LANG_IR_ENUM_PACK_FIELDS:
+      return t->enum_payload_bits > 64u ? 64u : t->enum_payload_bits;
+    default:
+      return 64u;
+  }
+}
+
+unsigned lang_ir_enum_tag_shift(const LangIrModule *mod, uint32_t type) {
+  if (mod == NULL || type >= mod->n_types ||
+      mod->types[type].kind != LIR_T_ENUM) {
+    return 64u;
+  }
+  const LangIrType *t = &mod->types[type];
+  switch (t->enum_packing) {
+    case LANG_IR_ENUM_PACK_BOOL:
+      return 1u;
+    case LANG_IR_ENUM_PACK_WORD32:
+      return 32u;
+    case LANG_IR_ENUM_PACK_FIELDS:
+      return t->enum_payload_bits > 64u ? 64u : t->enum_payload_bits;
+    default:
+      return 64u;
+  }
+}
+
+static unsigned enum_payload_width_kind(uint32_t kind) {
+  return kind == LIR_T_BOOL ? 1u : 32u;
+}
+
+unsigned lang_ir_enum_payload_width(const LangIrModule *mod, uint32_t type,
+                                    uint32_t variant, uint32_t payload) {
+  if (mod == NULL || type >= mod->n_types ||
+      mod->types[type].kind != LIR_T_ENUM) {
+    return 0u;
+  }
+  const LangIrType *t = &mod->types[type];
+  if (t->enum_packing == LANG_IR_ENUM_PACK_NONE ||
+      t->variants == NULL || variant >= t->n_variants) {
+    return 0u;
+  }
+  const LangIrVariant *var = &t->variants[variant];
+  if (var->payload_types == NULL || payload >= var->n_payload) {
+    return 0u;
+  }
+  uint32_t pt = var->payload_types[payload];
+  if (pt != LIR_T_BOOL && pt != LIR_T_I32 && pt != LIR_T_U32) {
+    return 0u;
+  }
+  return enum_payload_width_kind(pt);
+}
+
+unsigned lang_ir_enum_payload_shift(const LangIrModule *mod, uint32_t type,
+                                    uint32_t variant, uint32_t payload) {
+  if (mod == NULL || type >= mod->n_types ||
+      mod->types[type].kind != LIR_T_ENUM) {
+    return 0u;
+  }
+  const LangIrType *t = &mod->types[type];
+  if (t->enum_packing != LANG_IR_ENUM_PACK_FIELDS) {
+    return 0u;
+  }
+  if (t->variants == NULL || variant >= t->n_variants) {
+    return 0u;
+  }
+  const LangIrVariant *var = &t->variants[variant];
+  if (var->payload_types == NULL || payload >= var->n_payload) {
+    return 0u;
+  }
+  unsigned shift = 0u;
+  for (uint32_t p = 0; p < payload; p++) {
+    shift += enum_payload_width_kind(var->payload_types[p]);
+  }
+  return shift;
+}
+
+int lang_ir_layout_field_offset(const LangIrModule *mod, uint32_t struct_type,
+                                uint32_t field, uint64_t *out_offset) {
+  if (mod == NULL || out_offset == NULL || struct_type >= mod->n_types) {
+    return -1;
+  }
+  const LangIrType *t = &mod->types[struct_type];
+  if (t->kind != LIR_T_STRUCT || !t->layout_valid ||
+      t->field_offsets == NULL || field >= t->n_fields) {
+    return -1;
+  }
+  *out_offset = t->field_offsets[field];
+  return 0;
+}
+
+int lang_ir_layout_type_meta(const LangIrModule *mod, uint32_t type,
+                             uint64_t *out_size, uint64_t *out_align,
+                             uint64_t *out_stride) {
+  if (mod == NULL || type >= mod->n_types) {
+    return -1;
+  }
+  const LangIrType *t = &mod->types[type];
+  if (!t->layout_valid) {
+    return -1;
+  }
+  if (out_size != NULL) {
+    *out_size = t->layout_size;
+  }
+  if (out_align != NULL) {
+    *out_align = t->layout_align;
+  }
+  if (out_stride != NULL) {
+    *out_stride = t->layout_stride;
+  }
+  return 0;
+}
+
 int lang_ir_type_is_integer(const LangIrModule *mod, uint32_t type) {
   if (mod == NULL || type >= mod->n_types) {
     return 0;
@@ -1408,6 +1530,7 @@ void lang_ir_module_free(LangIrModule *mod) {
       free(t->fields[f].name);
     }
     free(t->fields);
+    free(t->field_offsets);
     for (uint32_t v = 0; v < t->n_variants; v++) {
       free(t->variants[v].name);
       free(t->variants[v].payload_types);

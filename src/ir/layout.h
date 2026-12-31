@@ -52,6 +52,15 @@ typedef struct LangIrLayoutStats {
   size_t enum_types_packed;
   size_t enum_bool_niche_packed;
   size_t enum_word32_packed;
+  size_t enum_fields_packed;
+  /* Compact byte-offset metadata (IR-visible; byte-slot backends keep their
+   * 8-byte ABI unless they consume the metadata). */
+  size_t struct_types_measured;
+  size_t struct_compact_bytes;
+  size_t struct_slot_bytes;
+  size_t array_types_measured;
+  size_t soa_candidate_arrays;
+  size_t soa_loop_sites;
 } LangIrLayoutStats;
 
 /* Parse "decl" / "declaration" / "compact" (case-sensitive). Returns 0 and
@@ -71,6 +80,21 @@ LangIrLayoutMode lang_ir_get_layout_mode(void);
  * back to 8/8. Returns 0 on success. */
 int lang_ir_layout_type_measure(const LangIrModule *mod, uint32_t type,
                                 uint64_t *out_size, uint64_t *out_align);
+
+/* Conservative SoA eligibility hook for an array type: true when the element
+ * type is a struct whose fields are all scalar primitives (or packed enums),
+ * so splitting the array into per-field arrays preserves value semantics.
+ * IR-visible analysis only; the actual SoA codegen transform is backend
+ * dependent and not applied by the layout pass. */
+int lang_ir_layout_soa_candidate(const LangIrModule *mod, uint32_t array_type);
+
+/* Inline small-string hook: returns the maximum inline byte budget a backend
+ * may use for the compact layout, or 0 when inline small strings are not part
+ * of the IR-visible layout (default). The layout pass never rewrites string
+ * operations; this hook exists so callers can query/configure the budget
+ * deterministically. */
+unsigned lang_ir_layout_small_string_max(void);
+void lang_ir_layout_set_small_string_max(unsigned max_inline);
 
 /* Apply the selected layout to a verified LangIrModule. DECL is a no-op.
  * COMPACT runs the deterministic field-reordering pass; `issues` must be
