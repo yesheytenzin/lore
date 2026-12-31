@@ -543,6 +543,32 @@ def test_llvm_target_build() -> None:
         check(out_alias.read_bytes() == out_x86.read_bytes(),
               "--llvm-target x86_64 output differs from --target=x86_64")
 
+        # LLVM object and assembly outputs (no link step).
+        for emit in ("obj", "asm"):
+            out = tmp / f"hello_llvm.{emit}"
+            res = run([LANG, "build", "--backend=llvm", f"--emit={emit}",
+                       src, "-o", out], tmp)
+            check(res.returncode == 0,
+                  f"llvm --emit={emit} failed: {res.stderr}")
+            check(out.exists() and
+                  stat.S_IMODE(out.stat().st_mode) == 0o644,
+                  f"llvm --emit={emit} output missing or wrong mode")
+            if emit == "obj":
+                check(out.read_bytes()[:4] == b"\x7fELF",
+                      "llvm --emit=obj is not ELF")
+                hdr = run(["readelf", "-h", out], tmp)
+                check("REL (Relocatable file)" in hdr.stdout, hdr.stdout)
+            else:
+                text = out.read_text(encoding="utf-8", errors="replace")
+                check(".text" in text and "main:" in text,
+                      "llvm --emit=asm missing text/main")
+        res = run([LANG, "build", "--backend=llvm", "--emit=ir", src,
+                   "-o", tmp / "llvm.ir"], tmp)
+        check(res.returncode == 2 and "not supported with --backend=llvm"
+              in res.stderr,
+              f"llvm --emit=ir should be rejected: rc={res.returncode} "
+              f"err={res.stderr!r}")
+
         lld = find_aarch64_lld()
         if lld is None:
             print("skip: real AArch64 CLI target build (no AArch64 linker/lld; "

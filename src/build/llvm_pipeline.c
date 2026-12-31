@@ -1404,6 +1404,20 @@ static void ctx_dispose(PipelineCtx *ctx, int keep_temps,
 /* ---------------------------------------------------------------------- */
 
 static int validate_options(const LangLlvmPipelineOptions *opts) {
+  if (opts->output_kind != LANG_LLVM_OUTPUT_EXECUTABLE) {
+    if (opts->bolt) {
+      fprintf(stderr,
+              "lang: error: BOLT requires executable output (not "
+              "--emit=obj/asm)\n");
+      return 2;
+    }
+    if (opts->pgo_train) {
+      fprintf(stderr,
+              "lang: error: PGO training requires executable output (not "
+              "--emit=obj/asm)\n");
+      return 2;
+    }
+  }
   if (opts->opt_level < 0 || opts->opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
     return 2;
@@ -1455,6 +1469,49 @@ static int validate_options(const LangLlvmPipelineOptions *opts) {
     return 2;
   }
   return 0;
+}
+
+/* Compile emitted LLVM IR to an object or assembly file without linking. */
+static int invoke_clang_codegen(const char *clang_path, const char *ll_path,
+                                const char *out_path, LangLlvmTarget target,
+                                int opt_level, const char *seed, int use_lto,
+                                int pgo_generate, const char *pgo_use_profile,
+                                const char *autofdo_profile, int asm_out,
+                                int verbose, LangLlvmPipelineReport *report) {
+  LangArgv a;
+  argv_init(&a);
+  argv_add(&a, clang_path);
+  if (target == LANG_LLVM_TARGET_AARCH64) {
+    argv_addf(&a, "--target=%s", LANG_LLVM_TARGET_TRIPLE_AARCH64);
+    argv_add(&a, "-ffreestanding");
+  }
+  argv_add(&a, "-x");
+  argv_add(&a, "ir");
+  argv_addf(&a, "-O%d", opt_level);
+  argv_add(&a, "-Wno-override-module");
+  argv_addf(&a, "-frandom-seed=%s", seed);
+  argv_add(&a, "-fno-ident");
+  if (use_lto) {
+    argv_add(&a, "-flto");
+  }
+  if (pgo_generate) {
+    argv_add(&a, "-fprofile-instr-generate");
+  } else if (pgo_use_profile != NULL && pgo_use_profile[0] != '\0') {
+    argv_addf(&a, "-fprofile-instr-use=%s", pgo_use_profile);
+  }
+  if (autofdo_profile != NULL && autofdo_profile[0] != '\0') {
+    argv_addf(&a, "-fprofile-sample-use=%s", autofdo_profile);
+  }
+  argv_add(&a, asm_out ? "-S" : "-c");
+  argv_add(&a, "-o");
+  argv_add(&a, out_path);
+  argv_add(&a, ll_path);
+  if (report != NULL) {
+    report->clang_invocations++;
+  }
+  int rc = run_process(&a, NULL, NULL, verbose, 0);
+  argv_free(&a);
+  return rc;
 }
 
 static int run_pipeline(const LangIrModule *mod, const char *input_path,
@@ -1592,6 +1649,55 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
     goto cleanup;
   }
   rep->clang_available = 1;
+  if (options->output_kind != LANG_LLVM_OUTPUT_EXECUTABLE) {
+    int asm_out = options->output_kind == LANG_LLVM_OUTPUT_ASSEMBLY;
+    int want_autofdo = options->autofdo_profile_path != NULL &&
+                       options->autofdo_profile_path[0] != '\0' &&
+                       is_regular_readable(options->autofdo_profile_path);
+    int want_pgo_use = options->pgo_mode == LANG_LLVM_PGO_USE &&
+                       is_regular_readable(options->pgo_profile_path);
+    int crc = invoke_clang_codegen(
+        clang_path, ctx.ll_path, ctx.link_out, options->target,
+        options->opt_level, seed, options->lto,
+        options->pgo_mode == LANG_LLVM_PGO_GENERATE,
+        want_pgo_use ? options->pgo_profile_path : NULL,
+        want_autofdo ? options->autofdo_profile_path : NULL, asm_out,
+        options->verbose, rep);
+    if (crc != 0) {
+      fprintf(stderr, "lang: error: clang failed to compile '%s'\n",
+              out_path);
+      result = 1;
+      goto cleanup;
+    }
+    rep->lto = options->lto ? LANG_LLVM_STAGE_USED : LANG_LLVM_STAGE_SKIPPED;
+    if (options->autofdo_profile_path != NULL &&
+        options->autofdo_profile_path[0] != '\0') {
+      rep->autofdo = want_autofdo ? LANG_LLVM_STAGE_USED
+                                  : LANG_LLVM_STAGE_FALLBACK;
+    }
+    if (options->pgo_mode != LANG_LLVM_PGO_NONE) {
+      if (options->pgo_mode == LANG_LLVM_PGO_GENERATE) {
+        rep->pgo = LANG_LLVM_STAGE_USED;
+      } else {
+        rep->pgo = want_pgo_use ? LANG_LLVM_STAGE_USED
+                                : LANG_LLVM_STAGE_FALLBACK;
+      }
+    }
+    if (chmod(ctx.link_out, 0644) != 0) {
+      fprintf(stderr, "lang: error: cannot chmod '%s': %s\n", ctx.link_out,
+              strerror(errno));
+      result = 2;
+      goto cleanup;
+    }
+    if (rename(ctx.link_out, out_path) != 0) {
+      fprintf(stderr, "lang: error: cannot install '%s': %s\n", out_path,
+              strerror(errno));
+      result = 2;
+      goto cleanup;
+    }
+    result = 0;
+    goto cleanup;
+  }
   rep->llvm_profdata_available =
       resolve_tool(options->llvm_profdata_path, "LLVM_PROFDATA",
                    "llvm-profdata", profdata_path, sizeof(profdata_path));

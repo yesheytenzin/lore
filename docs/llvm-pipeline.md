@@ -517,7 +517,12 @@ flags, then runs:
 - The emitted textual IR (`--emit=llvm` API) contains runtime declarations
   only; callers linking it manually must include `src/runtime/librt_x64.S`
   (assembled as a fixed-name object to keep output deterministic).
-- Only executable output is supported. Object-only/static-library builds and
+- Outputs are executables, relocatable objects (`--emit=obj`), and textual
+  assembly (`--emit=asm`). Object/assembly output compiles the emitted LLVM IR
+  with `clang -c`/`-S` and does not link the runtime or run BOLT/PGO training
+  (`--bolt` and `--pgo-train` are rejected with exit 2 for those emit modes);
+  `--emit=ir` for `--backend=llvm` remains rejected because direct
+  backends use that target for Lang IR. Static-library builds and
   multi-module LTO link steps are not part of this API; use `clang` directly
   for those.
 - PGO generation aggregates `pgo_runs` training runs of the same

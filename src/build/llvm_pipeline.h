@@ -56,6 +56,12 @@ typedef enum LangLlvmInputKind {
   LANG_LLVM_INPUT_IR = 2
 } LangLlvmInputKind;
 
+typedef enum LangLlvmOutputKind {
+  LANG_LLVM_OUTPUT_EXECUTABLE = 0,
+  LANG_LLVM_OUTPUT_OBJECT = 1,
+  LANG_LLVM_OUTPUT_ASSEMBLY = 2
+} LangLlvmOutputKind;
+
 typedef enum LangLlvmPgoMode {
   LANG_LLVM_PGO_NONE = 0,
   LANG_LLVM_PGO_GENERATE = 1,
@@ -78,6 +84,10 @@ typedef struct LangLlvmPipelineOptions {
   LangLlvmTarget target;
   /* Run the deterministic IR min-size pass before LLVM emission. */
   int min_size;
+  /* Output product: linked executable (default), relocatable object, or
+   * textual assembly.  Object/assembly outputs compile the emitted LLVM IR
+   * with `clang -c` / `clang -S` and do not link the runtime or run BOLT. */
+  LangLlvmOutputKind output_kind;
   /* Input classification for the `..._build_path` entry point. AUTO treats
    * `.ll`/`.llvm` files (and files whose header looks like LLVM IR) as IR and
    * everything else as Lang source. Ignored by `..._build_module`. */

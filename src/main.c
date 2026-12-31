@@ -908,10 +908,11 @@ static int cmd_build(int argc, char **argv) {
     return 2;
   }
   if (emit != NULL) {
-    if (strcmp(be, "llvm") == 0) {
+    if (strcmp(be, "llvm") == 0 && strcmp(emit, "obj") != 0 &&
+        strcmp(emit, "asm") != 0) {
       fprintf(stderr,
               "lang: error: --emit=%s is not supported with --backend=llvm "
-              "(LLVM backend builds executables only)\n",
+              "(LLVM backend supports executables plus --emit=obj|asm)\n",
               emit);
       return 2;
     }
@@ -927,48 +928,54 @@ static int cmd_build(int argc, char **argv) {
         return same;
       }
     }
-    if (strcmp(emit, "ir") == 0) {
-      return lang_emit_ir_file_opts_path(path, opt_seen ? opt : 1, json,
-                                         min_size, out);
-    }
-    int erc;
-    if (strcmp(be, "arm64") == 0) {
-      if (strcmp(emit, "asm") == 0) {
-        erc = lang_emit_arm64_asm_file_opts_path(path, opt, json, min_size,
-                                                 out);
-      } else if (strcmp(emit, "obj") == 0) {
-        erc = lang_emit_arm64_obj_file_opts_path(path, opt, json, min_size,
-                                                 out);
-      } else {
-        erc = lang_emit_arm64_elf_file_opts_path(path, opt, json, min_size,
-                                                 out);
+    if (!is_llvm) {
+      if (strcmp(emit, "ir") == 0) {
+        return lang_emit_ir_file_opts_path(path, opt_seen ? opt : 1, json,
+                                           min_size, out);
       }
-    } else if (strcmp(be, "fast") == 0) {
-      if (strcmp(emit, "asm") == 0) {
-        erc = lang_emit_fast_asm_file_opts_path(path, opt, json, min_size,
-                                                out);
+      int erc;
+      if (strcmp(be, "arm64") == 0) {
+        if (strcmp(emit, "asm") == 0) {
+          erc = lang_emit_arm64_asm_file_opts_path(path, opt, json, min_size,
+                                                   out);
+        } else if (strcmp(emit, "obj") == 0) {
+          erc = lang_emit_arm64_obj_file_opts_path(path, opt, json, min_size,
+                                                   out);
+        } else {
+          erc = lang_emit_arm64_elf_file_opts_path(path, opt, json, min_size,
+                                                   out);
+        }
+      } else if (strcmp(be, "fast") == 0) {
+        if (strcmp(emit, "asm") == 0) {
+          erc = lang_emit_fast_asm_file_opts_path(path, opt, json, min_size,
+                                                  out);
+        } else if (strcmp(emit, "obj") == 0) {
+          erc = lang_emit_fast_obj_file_opts_path(path, opt, json, min_size,
+                                                  out);
+        } else if (strcmp(emit, "pie") == 0) {
+          erc = emit_pie_to(path, opt, json, min_size, out, 1);
+        } else {
+          erc = lang_emit_fast_elf_file_opts_path(path, opt, json, min_size,
+                                                  out);
+        }
+      } else if (strcmp(emit, "asm") == 0) {
+        erc = lang_emit_asm_file_opts_path(path, opt, json, min_size, out);
       } else if (strcmp(emit, "obj") == 0) {
-        erc = lang_emit_fast_obj_file_opts_path(path, opt, json, min_size,
-                                                out);
+        erc = lang_emit_obj_file_opts_path(path, opt, json, min_size, out);
       } else if (strcmp(emit, "pie") == 0) {
-        erc = emit_pie_to(path, opt, json, min_size, out, 1);
+        erc = emit_pie_to(path, opt, json, min_size, out, 0);
       } else {
-        erc = lang_emit_fast_elf_file_opts_path(path, opt, json, min_size,
-                                                out);
+        erc = lang_emit_elf_file_opts_path(path, opt, json, min_size, out);
       }
-    } else if (strcmp(emit, "asm") == 0) {
-      erc = lang_emit_asm_file_opts_path(path, opt, json, min_size, out);
-    } else if (strcmp(emit, "obj") == 0) {
-      erc = lang_emit_obj_file_opts_path(path, opt, json, min_size, out);
-    } else if (strcmp(emit, "pie") == 0) {
-      erc = emit_pie_to(path, opt, json, min_size, out, 0);
-    } else {
-      erc = lang_emit_elf_file_opts_path(path, opt, json, min_size, out);
+      return erc;
     }
-    return erc;
   }
   char *tmp = NULL;
+  int llvm_emit_stdout = 0;
   if (out == NULL) {
+    if (is_llvm && emit != NULL) {
+      llvm_emit_stdout = 1;
+    }
     tmp = default_out_path(path);
     if (tmp == NULL) {
       fprintf(stderr, "lang: error: out of memory\n");
@@ -990,6 +997,11 @@ static int cmd_build(int argc, char **argv) {
     lang_llvm_pipeline_report_init(&lreport);
     lopts.opt_level = opt;
     lopts.min_size = min_size;
+    if (emit != NULL) {
+      lopts.output_kind = strcmp(emit, "asm") == 0
+                              ? LANG_LLVM_OUTPUT_ASSEMBLY
+                              : LANG_LLVM_OUTPUT_OBJECT;
+    }
     if (llvm_target != NULL) {
       lopts.target = strcmp(llvm_target, "aarch64") == 0
                          ? LANG_LLVM_TARGET_AARCH64
@@ -1033,6 +1045,38 @@ static int cmd_build(int argc, char **argv) {
       }
     }
     free(owned_pgo_profile);
+    if (rc == 0 && llvm_emit_stdout) {
+      FILE *f = fopen(out, "rb");
+      int wrc = 0;
+      if (f == NULL) {
+        fprintf(stderr, "lang: error: cannot read emitted output '%s': %s\n",
+                out, strerror(errno));
+        wrc = 2;
+      } else {
+        unsigned char buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+          if (fwrite(buf, 1, n, stdout) != n) {
+            wrc = 2;
+            break;
+          }
+        }
+        if (ferror(f)) {
+          wrc = 2;
+        }
+        (void)fclose(f);
+        if (wrc == 0 && (fflush(stdout) != 0 || ferror(stdout))) {
+          fprintf(stderr,
+                  "lang: error: failed to write emitted output to stdout: %s\n",
+                  strerror(errno != 0 ? errno : EIO));
+          wrc = 2;
+        }
+      }
+      (void)unlink(out);
+      if (wrc != 0) {
+        rc = wrc;
+      }
+    }
   } else if (strcmp(be, "fast") == 0) {
     rc = lang_build_fast_file_runtime(path, out, opt, json, min_size,
                                       runtime_mode);
