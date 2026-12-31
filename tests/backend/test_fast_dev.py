@@ -850,7 +850,9 @@ fn main() -> i32 {
                          "debug_abbrev_bytes", "debug_str_bytes",
                          "eh_frame_bytes", "debug_rows",
                          "accumulator_writes", "accumulator_reads",
-                         "peephole_immediates",
+                         "peephole_immediates", "fused_compare_branches",
+                         "fused_load_op_stores", "fused_local_copies",
+                         "slot_stores", "slot_loads", "slot_stores_elided",
                          "entry_vaddr", "code_offset", "rodata_offset",
                          "data_offset"):
             if required not in kv:
@@ -875,6 +877,13 @@ fn main() -> i32 {
         if kv["template_copies"] >= 307:
             fail(f"peephole lowering did not reduce template copies: "
                  f"{kv['template_copies']} >= 307")
+        # Fused compare/branch + liveness/RDX slot traffic must lower fib
+        # further, below the pre-fusion 304 copies.
+        if kv["fused_compare_branches"] <= 0:
+            fail(f"fused compare-branch did not trigger on fib: {kv}")
+        if kv["template_copies"] >= 304:
+            fail(f"fused/liveness lowering did not reduce template copies: "
+                 f"{kv['template_copies']} >= 304")
         if kv["functions"] < 2:
             fail(f"expected at least fib and main, got {kv['functions']}")
         if kv["call_sites"] < 1:
@@ -1526,6 +1535,93 @@ fn main() -> i32 {
             if success_at < 10 or failures != success_at:
                 fail(f"unexpected oom-sweep-obj stats: {sw.stdout!r}")
         print("object oom fault injection: OK")
+
+        # Compile-time / template-copy benchmark receipts.  For every
+        # corpus fixture the deterministic structural counters must stay
+        # below the pre-optimization baseline while fast/direct execution
+        # remains identical, and repeated stats invocations are timed to
+        # report a compile-time receipt.
+        bench_corpus = [
+            ("hello", ROOT / "tests/vm/hello.lore", 258),
+            ("fib", ROOT / "tests/vm/fib.lore", 304),
+            ("exit7", ROOT / "tests/vm/exit7.lore", 247),
+            ("loops_rec",
+             ROOT / "tests/stdlib/idioms_loops_recursion.lore", 547),
+            ("struct", ROOT / "tests/stdlib/idioms_struct.lore", 407),
+            ("arrays_str",
+             ROOT / "tests/stdlib/idioms_arrays_strings.lore", 601),
+            ("enum_match",
+             ROOT / "tests/stdlib/idioms_enum_match.lore", 577),
+            ("payload", ROOT / "tests/conformance/payload_patterns.lore",
+             1284),
+            ("strings", ROOT / "tests/conformance/string_patterns.lore",
+             927),
+            ("prelude", ROOT / "tests/stdlib/driver_prelude.lore", 874),
+            ("math", ROOT / "tests/stdlib/driver_math.lore", 2314),
+        ]
+        import time as _time
+        total_old = 0
+        total_new = 0
+        compile_times = []
+        receipt = []
+        for name, path, old_copies in bench_corpus:
+            t0 = _time.perf_counter()
+            bs = run([harness, "stats", path], env=env)
+            compile_times.append((_time.perf_counter() - t0) * 1000.0)
+            if bs.returncode != 0:
+                fail(f"benchmark stats failed for {name}: {bs.stderr}")
+            bkv = parse_kv(bs.stdout)
+            bs2 = run([harness, "stats", path], env=env)
+            if bs2.stdout != bs.stdout:
+                fail(f"benchmark stats not deterministic for {name}")
+            copies = bkv["template_copies"]
+            if copies >= old_copies:
+                fail(f"benchmark {name}: template_copies {copies} did not "
+                     f"beat baseline {old_copies}")
+            if bkv["code_bytes"] <= 0 or bkv["image_bytes"] <= 0:
+                fail(f"benchmark {name}: empty code/image")
+            total_old += old_copies
+            total_new += copies
+            receipt.append((name, old_copies, copies,
+                            bkv["code_bytes"],
+                            bkv["fused_compare_branches"],
+                            bkv["fused_load_op_stores"],
+                            bkv["fused_local_copies"],
+                            bkv["slot_stores"], bkv["slot_loads"],
+                            bkv["slot_stores_elided"]))
+            # Preserved execution parity for the benchmark fixture.
+            fast_bin = tmp / f"bench_{name}.fast"
+            direct_bin = tmp / f"bench_{name}.direct"
+            rf = run([harness, "emit-fast", path, fast_bin], env=env)
+            rd = run([harness, "emit-direct", path, direct_bin], env=env)
+            if rf.returncode != 0 or rd.returncode != 0:
+                fail(f"benchmark emit failed for {name}: "
+                     f"{rf.stderr} {rd.stderr}")
+            fast_bin.chmod(0o755)
+            direct_bin.chmod(0o755)
+            xf = run([fast_bin], env=env, timeout=10)
+            xd = run([direct_bin], env=env, timeout=10)
+            if (xf.returncode, xf.stdout, xf.stderr) != (
+                    xd.returncode, xd.stdout, xd.stderr):
+                fail(f"benchmark execution mismatch for {name}")
+        if total_new >= total_old:
+            fail(f"benchmark aggregate copies did not improve: "
+                 f"{total_new} >= {total_old}")
+        pct = 100.0 * (total_old - total_new) / total_old
+        print(f"benchmark receipt: aggregate template_copies "
+              f"{total_old} -> {total_new} (-{pct:.1f}%)")
+        for row in receipt:
+            print("benchmark receipt: %-8s copies %4d -> %4d  bytes=%d "
+                  "fused_cmp=%d flos=%d copy=%d stores=%d loads=%d elided=%d"
+                  % row)
+        compile_times.sort()
+        median_ms = compile_times[len(compile_times) // 2]
+        print(f"benchmark receipt: median stats compile+emit "
+              f"{median_ms:.2f} ms over {len(compile_times)} fixtures")
+        if median_ms > 5000.0:
+            fail(f"benchmark compile+emit unexpectedly slow: "
+                 f"{median_ms:.1f} ms")
+        print("benchmark receipts + preserved execution: OK")
 
         # Programs without main are rejected cleanly (frontend/IR check).
         nomain = tmp / "nomain.lore"

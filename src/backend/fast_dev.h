@@ -64,6 +64,12 @@ typedef struct FastDevStats {
   size_t accumulator_writes; /* values produced directly in RAX (slot store deferred) */
   size_t accumulator_reads;  /* consumers using cached RAX value without slot load */
   size_t peephole_immediates; /* binary operands patched as immediate templates */
+  size_t fused_compare_branches; /* comparison+branch fused into one template copy */
+  size_t fused_load_op_stores; /* load-local/op-imm/store-local fused templates */
+  size_t fused_local_copies; /* load-local/store-local copy fused templates */
+  size_t slot_stores;        /* canonical frame-slot stores emitted */
+  size_t slot_loads;         /* canonical operand-slot loads emitted */
+  size_t slot_stores_elided; /* deferred stores dropped by liveness DSE */
 } FastDevStats;
 
 /* A fully linked executable plus layout metadata. */

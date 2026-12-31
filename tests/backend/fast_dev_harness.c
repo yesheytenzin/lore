@@ -238,6 +238,12 @@ static int print_stats(LangIrModule *irm, const char *path) {
   printf("accumulator_writes=%zu\n", res.stats.accumulator_writes);
   printf("accumulator_reads=%zu\n", res.stats.accumulator_reads);
   printf("peephole_immediates=%zu\n", res.stats.peephole_immediates);
+  printf("fused_compare_branches=%zu\n", res.stats.fused_compare_branches);
+  printf("fused_load_op_stores=%zu\n", res.stats.fused_load_op_stores);
+  printf("fused_local_copies=%zu\n", res.stats.fused_local_copies);
+  printf("slot_stores=%zu\n", res.stats.slot_stores);
+  printf("slot_loads=%zu\n", res.stats.slot_loads);
+  printf("slot_stores_elided=%zu\n", res.stats.slot_stores_elided);
   printf("entry_vaddr=%zu\n", res.entry_vaddr);
   printf("code_offset=%zu\n", res.code_offset);
   printf("rodata_offset=%zu\n", res.rodata_offset);
@@ -417,6 +423,19 @@ static LangIrModule *build_debug_edge_module(void) {
     m->types[i].len = 0;
   }
   m->n_types = LANG_IR_PRIM_COUNT;
+  m->cap_globals = 1u;
+  m->globals = (LangIrGlobal *)calloc(1u, sizeof(LangIrGlobal));
+  if (m->globals == NULL) {
+    lang_ir_module_free(m);
+    return NULL;
+  }
+  m->globals[0].name = fdharness_strdup("dbg_global");
+  m->globals[0].type = LIR_T_I32;
+  if (m->globals[0].name == NULL) {
+    lang_ir_module_free(m);
+    return NULL;
+  }
+  m->n_globals = 1u;
   m->n_funcs = 1u;
   LangIrFunction *fn = &m->funcs[0];
   fn->name = fdharness_strdup("main");
@@ -435,9 +454,11 @@ static LangIrModule *build_debug_edge_module(void) {
     fn->instrs[i].col = 1u;
   }
   LangIrInstr *in = fn->instrs;
-  in[0].op = LIR_PUSH_I32;
+  /* A code-emitting load on line 10 followed by a zero-code POP on line 11;
+   * constant-only pushes may stay virtual and emit no code at all. */
+  in[0].op = LIR_LOAD_GLOBAL;
   in[0].type = LIR_T_I32;
-  in[0].i64 = 7;
+  in[0].a = 0u;
   in[0].line = 10u;
   in[1].op = LIR_POP;
   in[1].line = 11u;

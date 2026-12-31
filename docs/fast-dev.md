@@ -42,6 +42,12 @@ typedef struct FastDevStats {
   size_t accumulator_writes; /* values produced directly in RAX */
   size_t accumulator_reads;  /* consumers reusing cached RAX without a load */
   size_t peephole_immediates; /* binary ops using immediate templates */
+  size_t fused_compare_branches; /* comparison+branch fused templates */
+  size_t fused_load_op_stores; /* load-local/op-immediate/store-local fusions */
+  size_t fused_local_copies; /* load-local/store-local copy fusions */
+  size_t slot_stores;        /* canonical frame-slot stores emitted */
+  size_t slot_loads;         /* canonical operand-slot loads emitted */
+  size_t slot_stores_elided; /* deferred stores dropped by liveness DSE */
 } FastDevStats;
 
 typedef struct FastDevResult {
@@ -83,13 +89,15 @@ and must be released with `fast_dev_free()`.
 
 ### 1. Template table
 
-`FAST_DEV_TEMPLATE_LIST(X)` defines **249 pre-encoded x86-64 stubs** as static
-byte arrays. Each entry records:
+`FAST_DEV_TEMPLATE_LIST(X)` (single-patch stubs) and
+`FAST_DEV_FUSED_TEMPLATE_LIST(X)` (multi-hole fused stubs) define **350
+pre-encoded x86-64 stubs** as static byte arrays. Each entry records:
 
 - a stable name (`MOV_IMM64_RAX`, `MOV_RBP_TO_RAX`, `CALL_REL32`, `JE_REL32`,
   `ADDSD_XMM0_XMM1`, ...),
 - raw stub bytes, with explicit placeholder bytes for patch holes,
-- one patch kind and byte offset inside the stub:
+- one to four patch holes, each with a patch kind and byte offset inside the
+  stub, plus aggregate `template_copies` / `patched_sites` counters:
 
 | Patch kind | Width | Used by |
 |---|---:|---|
@@ -135,58 +143,78 @@ Lowering then selects template sequences per IR instruction. Because every IR
 operation is lowered through the same template emitter, the compiler itself
 contains no per-encoding byte emission.
 
-### 2.1 Lightweight accumulator reuse
+### 2.1 Deferred accumulator cache, liveness and register reuse
 
-The emitter keeps one cached top-of-stack value in `RAX` (a deterministic
-`EmitCtx` cache keyed by operand slot; there is no cross-function or global
-register allocator). Values produced by constants, locals, globals, unary and
-binary operations, comparisons, calls, builtins and aggregate/string reads are
-left in `RAX` and their canonical frame-slot store is deferred. Immediately
-consuming operations (stores, branches, returns, unary/binary ops, print
-arguments, dup/pop) use the cached register directly instead of reloading the
-slot. The cache is flushed to the canonical frame slot before any control-flow
-label, jump, call/builtin that needs canonical slots, or operation that
-requires all operands in memory (aggregate updates, string indexing, string
-concat/compare, pushes/loads that keep the old top live).
+The emitter keeps operand-stack values out of their canonical frame slots
+until needed.  Three independent deferred representations are tracked in
+`EmitCtx`:
 
-This is deliberately local and conservative: the cache is correctness-first,
-deals only with the top of stack, and every branch/call boundary materialises
-slots so arbitrary CFG merges remain valid. The deterministic
-`accumulator_writes` / `accumulator_reads` counters report how often values
-were produced in `RAX` and consumed without a frame-slot load; on the checked-in
-fixtures this reduces template-copy counts (e.g. `fib.lore` from 312 to 307,
-`idioms_struct.lore` from 460 to 412) while preserving identical runtime
-output; the immediate peephole below lowers them further.
+- **RAX cache:** RAX holds the value of one operand slot whose frame store is
+  deferred;
+- **virtual constants:** a pushed constant can be tracked symbolically
+  without emitting a `MOV_IMM` at all (a second virtual constant is first
+  materialised into RAX), enabling immediate-operand folding;
+- **RDX cache:** a second straight-line value is held in RDX when a new
+  top-of-stack producer arrives while RAX already holds a live lower slot.
+  This turns two-local expressions such as `a + b`, `i <= n` and
+  `acc = acc * i` into `load a; load b; op` with no spills, using the
+  `RAX,RDX` ALU/compare templates (and a heuristic skips RDX placement when
+  the next instruction would immediately force the value back to RAX, e.g.
+  a constant push followed by an immediate op).
 
-#### Immediate-operand peephole
+Per-instruction **operand-slot liveness** (`live_in`/`live_out` bitsets over
+the reachable CFG, computed backward from exact read/write sets for every
+`LangIrOp`) drives dead-store elimination: evicting a cached value or
+canonicalising at a boundary emits a store only when the slot is live at the
+relevant program point, otherwise `slot_stores_elided` is incremented.  The
+analysis is conservative at joins and calls; every control-flow boundary
+canonicalises live cached values before labels/branches so arbitrary CFG
+merges and the stack-slot ABI remain valid.  Calls and builtins use
+`cache_prepare_call()` to flush only live slots below the argument base and
+consume cached arguments directly from RAX/RDX or folded constants.  The
+stack-slot model is unchanged: every spillable value still has a canonical
+frame slot and the lowering can fall back to it at any time.
 
-When the cached top-of-stack value is a known integer constant
-(`cache_const_valid`, set by `push.i32/i64/u32/u64/bool` and cleared by every
-cache flush/drop/other value producer), integer binary operations consume it
-directly instead of materialising it in `RCX` and issuing a second register
-load. The peephole uses the pre-encoded immediate templates
-(`ADD/SUB/AND/OR/XOR` `RAX|EAX, imm32`, `IMUL` `RAX|EAX, imm32`,
-`CMP RAX|EAX, imm32`, and `SHL/SHR/SAR RAX, imm8`) with exact canonicalisation
-and overflow checks:
+### 2.2 Fused and immediate templates
 
-- 32-bit operand types always patch the low 32 bits into the 32-bit immediate
-  encodings (which zero-extend the result); signed results get `MOVSXD` exactly
-  as the register path did. Signed `add/sub/imul` still branch to `R0002` on
-  `OF`.
-- 64-bit operand types use `imm32` only when the canonical 64-bit constant
-  equals its sign-extended 32-bit form (`fd_const_fits_simm32`); larger
-  constants fall back to the register path.
-- Shift counts are masked by 63/31 for 64/32-bit types to match the hardware
-  `CL` semantics; 32-bit shifts canonicalise via `MOVSXD`/`MOV EAX,EAX`.
-- Comparisons compare the canonical 64-bit values (32-bit types use
-  `CMP EAX, imm32`), so signed/unsigned ordering and equality are unchanged.
+Pre-encoded fused stubs combine hot multi-instruction sequences into a
+single template copy (with up to four patch holes and fixups resolved after
+emit):
 
-The deterministic `peephole_immediates` counter reports how many binary
-operations used an immediate template (one template copy saved per hit). On
-the checked-in fixtures this takes `fib.lore` from 307 to 304 copies,
-`idioms_struct.lore` from 412 to 407, `idioms_arrays_strings.lore` from 610
-to 601 and `driver_math.lore` from 2379 to 2314, with identical runtime
-behaviour.
+- **compare-branch:** integer `CMP + SETcc + MOVZX + TEST + Jcc` (standalone
+  compare/branch) lowers to one fused compare/branch template with the
+  operand-immediate or register form (`CMP_EAX_IMM32_Jcc_REL32`,
+  `CMP_RAX_RCX_Jcc_REL32`, `CMP_RAX_RDX_Jcc_REL32`, 32/64-bit and all ten
+  signed/unsigned conditions), choosing the JZ/JNZ inversion directly;
+- **load-op-store:** `LOAD_LOCAL x; PUSH const; ADD/SUB; STORE_LOCAL y`
+  (optionally wrapped in the expression-statement `DUP; STORE; POP` tail)
+  becomes one `FLOS_*` template; `LOAD_LOCAL x; LOAD_LOCAL y; ADD/SUB/MUL;
+  STORE_LOCAL z` becomes one `FLLOS_*` template; both cover i32/u32/i64/u64
+  with exact overflow traps/canonicalisation and signed imm32 range checks;
+- **local copy:** `LOAD_LOCAL x; STORE_LOCAL y` (with or without the
+  `DUP/STORE/POP` statement tail) becomes one `COPY_LOCAL_LOCAL` stub;
+- **immediate stores:** `PUSH const; STORE_LOCAL/GLOBAL` uses
+  `MOV_IMM32_TO_RBP` / `MOV_IMM32_TO_RCX_MEM` when the canonical value fits
+  a signed imm32 (no RAX clobber);
+- **constant division/modulo:** a known nonzero divisor that is not -1
+  removes the zero-divisor and overflow checks (plus the `-1` divisor check
+  when the divisor is a known other value), emitting only the immediate
+  load + `CDQ/CQO + DIV/IDIV` (+ remainder move); a known -1 divisor keeps
+  only the `MIN / -1` overflow check;
+- **immediate ALU:** `ADD/SUB/AND/OR/XOR/CMP/IMUL` with signed imm32
+  (`RAX|EAX, imm32` immediate ALU forms), shift-by-imm8 templates,
+  and 32-bit canonicalisation are used when the cached RHS is a
+  virtual constant (64-bit constants fall back to the register path unless
+  they fit a sign-extended imm32).
+
+`fused_compare_branches`, `fused_load_op_stores` and `fused_local_copies`
+count template-copy fusions; `peephole_immediates` counts folded immediate
+binary/compare operands.  All fused paths preserve canonicalisation, overflow
+and divide-by-zero traps, debug rows and determinism; the checked-in corpus
+reduces aggregate `template_copies` by 21.1% (e.g. `driver_math.lore`
+2314 -> 1542, `payload_patterns.lore` 1284 -> 982, `idioms_loops_recursion`
+547 -> 411, `idioms_arrays_strings.lore` 601 -> 496, `fib.lore` 304 -> 285)
+with identical fast/direct runtime output.
 
 ### 3. Supported IR coverage
 
@@ -402,8 +430,13 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
   runner parity (in addition to harness-level determinism);
 - deterministic byte-identical output and stats across fresh-process
   rebuilds and repeated runner executions, including nonzero deterministic
-  accumulator/peephole statistics and reduced template-copy counts (`fib`
-  below the pre-accumulator 312 and pre-peephole 307 copies);
+  accumulator/peephole/fused-template statistics and reduced template-copy
+  counts (`fib` below the pre-accumulator 312, pre-peephole 307 and
+  pre-fusion 304 baselines); benchmark receipts over 11 corpus fixtures
+  assert per-fixture and aggregate copy reductions against pre-optimization
+  baselines, deterministic stats, preserved fast/direct execution and a
+  median compile+emit timing bound, and `tests/backend/fast_dev_bench.py`
+  emits the same receipt as JSON (`--json PATH`);
 - ELF64 ET_EXEC layout: three `PT_LOAD`s in text / R-only `.rodata` /
   R+W `.data`+`.bss` order, no `PT_INTERP`, no W+X flags, page-aligned load
   segments, entry inside the R+X segment; section flags/types for
@@ -491,14 +524,17 @@ indirection.
   No PIE, dynamic linking or ARM64 counterpart. External `C` functions are
   supported as relocations in objects/asm, but remain unresolved errors in
   executables (the freestanding executable path has no dynamic loader).
-- **Accumulator + immediate peephole, not a register allocator:** lowering
-  keeps only the top operand stack value cached in `RAX` and folds known
-  constant RHS operands into immediate templates; it still materialises every
-  other IR value in a frame slot at control-flow joins/calls and does not
-  eliminate dead slot stores or fuse multi-instruction macros. A real
-  dev-profile fast path should add an SSA/register allocator (items #1/#2),
-  fused load-op-store templates and slot-liveness reuse to cut copy and patch
-  counts further.
+- **Straight-line two-register cache, not a global register allocator:**
+  lowering caches up to two deferred values in RAX/RDX plus one virtual
+  constant, performs CFG liveness dead-store elimination and fused
+  load-op-store/compare-branch/local-copy templates. It is still a
+  stack-slot-model backend: values live across control-flow joins are
+  canonicalised into their frame slots, there is no full SSA/linear-scan
+  allocator or callee-saved register allocation, and only the top
+  straight-line window is register-resident. Locals and globals remain
+  canonical memory words (only operand-stack slots are cached), so a
+  cross-block SSA allocator with callee-saved registers is the next step
+  for reducing spills across calls (e.g. the `fib(n-1)` result spill).
 - **Heap model:** bump allocator via `mmap`; no free/GC/RC, and aggregate
   updates copy entire arrays/structs (matches direct backend value
   semantics but is `O(n)` per update). Large copy loops are emitted inline.
@@ -515,6 +551,10 @@ indirection.
   traits/monomorphization, closures, variadics, or stdlib full corpus parity
   beyond the fixtures above (frontend-lowered `defer`/labeled loops are
   covered by the parity fixtures).
-- **Fast-compile claim not benchmarked:** this work validates architecture,
-  parity and determinism. Measuring compile-time speedups vs LLVM/direct and
-  wiring compile-time budgets is a separate benchmark task.
+- **Compile-time receipts are harness-level:** `tests/backend/fast_dev_bench.py`
+  (and the benchmark-receipt section of `test_fast_dev.py`) records
+  deterministic template-copy reductions, fused-template hit counts, slot
+  traffic and a host wall-clock median for harness compile+emit, and checks
+  preserved fast/direct execution. It does not yet compare against
+  LLVM/direct compile times or run a large generated-corpus compile-time
+  budget; those remain benchmark/CI tasks.
