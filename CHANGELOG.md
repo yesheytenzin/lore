@@ -1,5 +1,24 @@
 ## Unreleased
 
+- stdlib breadth increments (pure Lang, VM + native): `stdlib/compress.lore`
+  adds RFC 1951 fixed-Huffman DEFLATE encode, stored/fixed-Huffman decode and
+  RFC 1950 zlib framing with Adler-32 checksum validation (`zlib_compress`,
+  `zlib_decompress`, `zlib_is_valid`, `deflate_fixed_*`), cross-checked with
+  Python `zlib`; `stdlib/blake3.lore` now implements full multi-chunk BLAKE3
+  hashing (up to the fixed 256-chunk/256 KiB tree stack) and a streaming
+  `Blake3State` init/update/final API plus `blake3_chunk_raw`;
+  `stdlib/collections.lore` adds `VecU32`, `MapString`, slot/element iteration
+  helpers for existing containers; `stdlib/unicode.lore` adds
+  `utf8_replace_invalid`, `utf8_chunk_prefix_len`, `utf8_byte_len`,
+  codepoint predicates, `capitalize`, `swap_ascii_case` and `grapheme_at`;
+  `stdlib/time.lore` adds `epoch_seconds_from_datetime`, `elapsed_since_ms`
+  and `sleep_seconds` (no os/process module is provided because no such
+  builtins exist; documented honestly). Drivers (`compress`, `blake3`,
+  `containers`, `unicode`, `time`), harness expectations, Python zlib
+  interop test, `docs/stdlib.md` and Limitations are updated.
+
+## Unreleased
+
 - Match patterns: float literal patterns (`1.5`, `2.25f32`) and nested
   positional struct patterns (`Point(x, 0)`, including inside enum payloads)
   across parser/sema/mono/IR/VM; lowered through existing IR F64 equality and

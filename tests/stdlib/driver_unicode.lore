@@ -75,5 +75,27 @@ fn main() -> i32 {
   print_nl();
   print_str(unicode::grapheme_slice("e\xcc\x81x", 1usize, 1usize));
   print_nl();
+  print_bool(unicode::utf8_is_valid(unicode::utf8_replace_invalid("a\xffb\xc3\x28", unicode::utf8_encode(65533u32))));
+  print_nl();
+  print_i32(unicode::codepoint_count(unicode::utf8_replace_invalid("a\xffb\xc3\x28", unicode::utf8_encode(65533u32))));
+  print_nl();
+  print_i32(unicode::utf8_chunk_prefix_len(hello, 2usize) as i32);
+  print_nl();
+  print_i32(unicode::utf8_chunk_prefix_len(hello, 3usize) as i32);
+  print_nl();
+  print_i32(unicode::utf8_byte_len(128512u32));
+  print_nl();
+  print_i32(unicode::utf8_byte_len(55296u32));
+  print_nl();
+  print_bool(unicode::is_whitespace_codepoint(160u32));
+  print_nl();
+  print_bool(unicode::is_whitespace_codepoint(65u32));
+  print_nl();
+  print_str(unicode::capitalize("\xc3\xa9lan"));
+  print_nl();
+  print_str(unicode::swap_ascii_case("AbC1"));
+  print_nl();
+  print_str(unicode::grapheme_at("e\xcc\x81x", 0usize));
+  print_nl();
   return 0;
 }

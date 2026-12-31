@@ -164,12 +164,12 @@ class StdlibExecutionTest(unittest.TestCase):
         ),
         "containers": (
             "driver_containers.lore",
-            '3\n60\n1\n-1\n30,10\n2\nfalse\ntrue\n3\n71\n300\ntrue\nfalse\n2\n44\n3\ntrue\nfalse\n2\n3\n10000000004\n1\nfalse\n9999999997\ntrue\n',
+            "3\n60\n1\n-1\n30,10\n2\nfalse\ntrue\n3\n71\n300\ntrue\nfalse\n2\n44\n3\ntrue\nfalse\n2\n3\n10000000004\n1\nfalse\n9999999997\ntrue\n3\n15\n9\n77\n1\nfalse\n2\n2\n3\ntrue\nfalse\n2\n33\n-1\n-1\n",
             0,
         ),
         "unicode": (
             "driver_unicode.lore",
-            'true\n5\n233\nf09f9880\nfalse\nfalse\néllo\nABCé\nabc\n-1\nhi\nbcd\n2\n4\n\nU+00E9\n-1\n0\n1\n1\nàé\nÉ\ntrue\ntrue\ntrue\n1\n2\n3\n1\n1\n-1\n3\né\nx\n',
+            "true\n5\n233\nf09f9880\nfalse\nfalse\n\u00e9llo\nABC\u00e9\nabc\n-1\nhi\nbcd\n2\n4\n\nU+00E9\n-1\n0\n1\n1\n\u00e0\u00e9\n\u00c9\ntrue\ntrue\ntrue\n1\n2\n3\n1\n1\n-1\n3\ne\u0301\nx\ntrue\n5\n1\n3\n4\n0\ntrue\nfalse\n\u00c9lan\naBc1\ne\u0301\n",
             0,
         ),
         "float": (
@@ -180,14 +180,12 @@ class StdlibExecutionTest(unittest.TestCase):
         ),
         "compress": (
             "driver_compress.lore",
-            'fa61fe62fe630064\naaaaaaabbbcccd\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\nfalse\n-30\n0\ntrue\ntrue\ntrue\nfalse\nabracadabra abracadabra abracadabra\n0200000002610200\n-17\n',
+            "fa61fe62fe630064\naaaaaaabbbcccd\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\nfalse\n-30\n0\ntrue\ntrue\ntrue\nfalse\nabracadabra abracadabra abracadabra\n0200000002610200\n-17\ncb48cdc9c957c024cbf38b7252904900\ntrue\ntrue\ntrue\ntrue\ntrue\nhello hello hello hello world world world\ntrue\ntrue\nhello hello hello hello world world world\nfalse\nfalse\n",
             0,
         ),
         "blake3": (
             "driver_blake3.lore",
-            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262\n"
-            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85\n"
-            "true\ntrue\ntrue\ntrue\n",
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262\n6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85\ntrue\ntrue\ntrue\ntrue\n3d1403ef9b0c80dfc220a5998b99af37862a2b9d941a9805af801f5bef52cea7\ntrue\n6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85\ntrue\n",
             0,
         ),
         "toml": (
@@ -206,7 +204,7 @@ class StdlibExecutionTest(unittest.TestCase):
         ),
         "time": (
             "driver_time.lore",
-            'true\nfalse\n29\n61\n1970-01-01\n2024-02-29\n4\n4\n1970-01-01T00:00:00Z\n1969-12-31T23:59:59Z\n2024-02-29T00:00:00Z\n1969-12-31\n2000/3\n23\ntrue\ntrue\n',
+            "true\nfalse\n29\n61\n1970-01-01\n2024-02-29\n4\n4\n1970-01-01T00:00:00Z\n1969-12-31T23:59:59Z\n2024-02-29T00:00:00Z\n1969-12-31\n2000/3\n23\ntrue\ntrue\n0\n1709210096\ntrue\ntrue\n",
             0,
         ),
     }
@@ -222,6 +220,46 @@ class StdlibExecutionTest(unittest.TestCase):
                     f"run failed for {module}:\n{proc.stdout}{proc.stderr}",
                 )
                 self.assertEqual(proc.stdout, expected_out)
+
+    def test_zlib_interop_with_python(self):
+        import zlib
+
+        text = "hello hello hello hello world world world"
+        src = (
+            "import std::compress;\n"
+            "import std::encoding;\n"
+            "fn main() -> i32 {\n"
+            '  print_str(encoding::hex_encode(compress::zlib_compress("' + text + '")));\n'
+            "  print_nl();\n"
+            "  return 0;\n"
+            "}\n"
+        )
+        with make_temp_dir() as tmp:
+            path = Path(tmp) / "zlib_emit.lore"
+            path.write_text(src, encoding="utf-8")
+            proc = run_lang("run", path)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(zlib.decompress(bytes.fromhex(proc.stdout.strip())),
+                             text.encode())
+
+            pyz = zlib.compress(text.encode(), 0)
+            esc = "".join(f"\\x{b:02x}" for b in pyz)
+            dec = (
+                "import std::compress;\n"
+                "fn main() -> i32 {\n"
+                f'  str pyz = "{esc}";\n'
+                "  print_bool(compress::zlib_is_valid(pyz));\n"
+                "  print_nl();\n"
+                "  print_str(compress::zlib_decompress(pyz));\n"
+                "  print_nl();\n"
+                "  return 0;\n"
+                "}\n"
+            )
+            dpath = Path(tmp) / "zlib_dec.lore"
+            dpath.write_text(dec, encoding="utf-8")
+            dproc = run_lang("run", dpath)
+            self.assertEqual(dproc.returncode, 0, dproc.stderr)
+            self.assertEqual(dproc.stdout, "true\n" + text + "\n")
 
     def test_namespaced_drivers_build(self):
         # Every stdlib module is native-buildable, including core/collections

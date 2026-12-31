@@ -424,3 +424,123 @@ pub fn grapheme_slice(s: str, start: usize, count: usize) -> str {
   usize b1 = grapheme_offset(s, start + count);
   return text::substr(s, b0, b1);
 }
+
+/// UTF-8 byte length of a scalar value (1..4), or 0 for invalid scalars.
+pub fn utf8_byte_len(cp: u32) -> i32 {
+  if cp < 128u32 { return 1; }
+  if cp >= 128u32 && cp <= 2047u32 { return 2; }
+  if cp >= 2048u32 && cp <= 65535u32 {
+    if cp >= 55296u32 && cp <= 57343u32 { return 0; }
+    return 3;
+  }
+  if cp >= 65536u32 && cp <= 1114111u32 { return 4; }
+  return 0;
+}
+
+/// True when `cp` is an ASCII scalar (U+0000..U+007F).
+pub fn is_ascii_codepoint(cp: u32) -> bool { return cp <= 127u32; }
+
+/// True for Unicode whitespace code points commonly used by tokenizers
+/// (ASCII whitespace, NEL, NBSP, OGHAM SPACE MARK, EN/EM QUADS, line/
+/// paragraph separators, ideographic space).
+pub fn is_whitespace_codepoint(cp: u32) -> bool {
+  if cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 12u32 || cp == 11u32 { return true; }
+  if cp == 133u32 || cp == 160u32 || cp == 5760u32 { return true; }
+  if cp >= 8192u32 && cp <= 8202u32 { return true; }
+  if cp == 8232u32 || cp == 8233u32 || cp == 8239u32 || cp == 8287u32 || cp == 12288u32 { return true; }
+  return false;
+}
+
+/// Replace malformed UTF-8 sequences with `replacement` (typically U+FFFD
+/// encoded via `utf8_encode(65533u32)`). Valid input is returned unchanged.
+pub fn utf8_replace_invalid(s: str, replacement: str) -> str {
+  usize n = str_len(s);
+  usize i = 0usize;
+  str out = "";
+  while i < n {
+    u8 b0 = s[i];
+    usize need = 0usize;
+    if b0 < 128u8 { need = 1usize; }
+    else if b0 >= 194u8 && b0 <= 223u8 { need = 2usize; }
+    else if b0 >= 224u8 && b0 <= 239u8 { need = 3usize; }
+    else if b0 >= 240u8 && b0 <= 244u8 { need = 4usize; }
+    bool ok = need > 0usize && i + need <= n;
+    if ok {
+      usize j = 1usize;
+      while j < need {
+        u8 c = s[i + j];
+        if c < 128u8 || c > 191u8 { ok = false; }
+        j = j + 1usize;
+      }
+      if ok && need >= 2usize {
+        u8 b1 = s[i + 1usize];
+        if need == 3usize && b0 == 224u8 && b1 < 160u8 { ok = false; }
+        if need == 3usize && b0 == 237u8 && b1 > 159u8 { ok = false; }
+        if need == 4usize && b0 == 240u8 && b1 < 144u8 { ok = false; }
+        if need == 4usize && b0 == 244u8 && b1 > 143u8 { ok = false; }
+      }
+    }
+    if !ok {
+      out = str_concat(out, replacement);
+      i = i + 1usize;
+    } else {
+      out = str_concat(out, text::slice(s, i, need));
+      i = i + need;
+    }
+  }
+  return out;
+}
+
+/// Longest prefix of `s` whose byte length is <= `max_bytes` and does not
+/// split a valid UTF-8 code point (returns 0 for empty/non-positive limits).
+pub fn utf8_chunk_prefix_len(s: str, max_bytes: usize) -> usize {
+  usize n = str_len(s);
+  if max_bytes >= n { return n; }
+  usize i = 0usize;
+  while i < n {
+    usize step = codepoint_byte_len(s, i);
+    if step == 0usize { return i; }
+    if i + step > max_bytes { return i; }
+    i = i + step;
+  }
+  return i;
+}
+
+/// Return the `index`-th grapheme cluster ("" when out of range/invalid).
+pub fn grapheme_at(s: str, index: usize) -> str {
+  if !utf8_is_valid(s) { return ""; }
+  usize n = str_len(s);
+  usize i = 0usize;
+  usize at = 0usize;
+  while i < n {
+    usize len = grapheme_byte_len_at(s, i);
+    if at == index { return text::slice(s, i, len); }
+    i = i + len;
+    at = at + 1usize;
+  }
+  return "";
+}
+
+/// Uppercase the first code point and leave the rest unchanged.
+pub fn capitalize(s: str) -> str {
+  if !utf8_is_valid(s) || str_len(s) == 0usize { return s; }
+  usize n = str_len(s);
+  u32 cp = utf8_decode_at(s, 0usize);
+  usize first_len = char_len(s[0]) as usize;
+  return str_concat(utf8_encode(simple_upper_cp(cp)), text::substr(s, first_len, n));
+}
+
+/// Swap ASCII letter case; non-ASCII code points are copied unchanged.
+pub fn swap_ascii_case(s: str) -> str {
+  usize n = str_len(s);
+  str out = "";
+  usize i = 0usize;
+  while i < n {
+    u8 b = s[i];
+    if b >= 65u8 && b <= 90u8 { b = b + 32u8; }
+    else if b >= 97u8 && b <= 122u8 { b = b - 32u8; }
+    out = str_concat(out, encoding::byte_to_str(b));
+    i = i + 1usize;
+  }
+  return out;
+}

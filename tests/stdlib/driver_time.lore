@@ -38,5 +38,13 @@ fn main() -> i32 {
   print_nl();
   print_bool(time::elapsed_since_ns(t0) >= 0i64);
   print_nl();
+  print_i64(time::epoch_seconds_from_datetime(1970i64, 1, 1, 0, 0, 0));
+  print_nl();
+  print_i64(time::epoch_seconds_from_datetime(2024i64, 2, 29, 12, 34, 56));
+  print_nl();
+  print_bool(time::sleep_seconds(0i64));
+  print_nl();
+  print_bool(time::elapsed_since_ms(t0) >= 0i64);
+  print_nl();
   return 0;
 }

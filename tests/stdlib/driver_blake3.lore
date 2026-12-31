@@ -1,4 +1,6 @@
 import std::blake3;
+import std::encoding;
+import std::text;
 
 fn main() -> i32 {
   print_str(blake3::blake3_hex(""));
@@ -12,6 +14,26 @@ fn main() -> i32 {
   print_bool(blake3::blake3_hex("Aa") == blake3::blake3_hex("Aa"));
   print_nl();
   print_bool(blake3::blake3_hex("a") != blake3::blake3_hex("b"));
+  print_nl();
+  str big = "";
+  i32 n = 0;
+  while n < 1026 {
+    big = str_concat(big, encoding::byte_to_str(((n * 7 + 3) % 251) as u8));
+    n = n + 1;
+  }
+  print_str(blake3::blake3_hex(big));
+  print_nl();
+  blake3::Blake3State st = blake3::blake3_init();
+  st = blake3::blake3_update(st, text::slice(big, 0usize, 400usize));
+  st = blake3::blake3_update(st, text::slice(big, 400usize, 626usize));
+  print_bool(blake3::blake3_final_hex(st) == blake3::blake3_hex(big));
+  print_nl();
+  blake3::Blake3State st2 = blake3::blake3_init();
+  st2 = blake3::blake3_update(st2, "a");
+  st2 = blake3::blake3_update(st2, "bc");
+  print_str(blake3::blake3_final_hex(st2));
+  print_nl();
+  print_bool(blake3::blake3_supported_len(big));
   print_nl();
   return 0;
 }

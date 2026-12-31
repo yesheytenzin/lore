@@ -88,5 +88,60 @@ fn main() -> i32 {
   v64 = collections::vec_i64_clear(v64);
   print_bool(collections::vec_i64_is_empty(v64));
   print_nl();
+  // VecU32
+  collections::VecU32 u = collections::vec_u32_new();
+  u = collections::vec_u32_push(u, 4294967295u32);
+  u = collections::vec_u32_push(u, 7u32);
+  u = collections::vec_u32_push(u, 9u32);
+  print_i32(collections::vec_u32_len(u));
+  print_nl();
+  print_u32(collections::vec_u32_sum(u));
+  print_nl();
+  u = collections::vec_u32_set(u, 1, 10u32);
+  u = collections::vec_u32_reverse(u);
+  print_u32(collections::vec_u32_get(u, 0));
+  print_nl();
+  print_u32(collections::vec_u32_get_or(u, 9, 77u32));
+  print_nl();
+  print_i32(collections::vec_u32_index_of(u, 10u32));
+  print_nl();
+  print_bool(collections::vec_u32_contains(u, 8u32));
+  print_nl();
+  u = collections::vec_u32_pop(u);
+  print_i32(collections::vec_u32_len(u));
+  print_nl();
+  // MapString
+  collections::MapString ms = collections::map_string_new();
+  ms = collections::map_string_put(ms, "alpha", 1);
+  ms = collections::map_string_put(ms, "beta", 2);
+  ms = collections::map_string_put(ms, "alpha", 3);
+  print_i32(collections::map_string_len(ms));
+  print_nl();
+  print_i32(collections::map_string_get(ms, "alpha"));
+  print_nl();
+  print_bool(collections::map_string_contains(ms, "beta"));
+  print_nl();
+  ms = collections::map_string_remove(ms, "beta");
+  print_bool(collections::map_string_contains(ms, "beta"));
+  print_nl();
+  ms = collections::map_string_put(ms, "gamma", 30);
+  i32 live = 0;
+  i32 total = 0;
+  i32 slot = 0;
+  while slot < 16 {
+    if collections::map_string_slot_live(ms, slot) {
+      live = live + 1;
+      total = total + collections::map_string_slot_val(ms, slot);
+    }
+    slot = slot + 1;
+  }
+  print_i32(live);
+  print_nl();
+  print_i32(total);
+  print_nl();
+  print_i32(collections::vec_i32_first(v, -1));
+  print_nl();
+  print_i32(collections::vec_i32_last(v, -1));
+  print_nl();
   return 0;
 }

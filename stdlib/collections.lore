@@ -558,3 +558,254 @@ pub fn vec_i64_clear(v: VecI64) -> VecI64 {
   i64[16] keep = v.data;
   return VecI64(keep, 0);
 }
+
+// ---- fixed-capacity VecU32 ----------------------------------------------
+//
+// `u32` counterpart of `VecI32`/`VecI64` (capacity 16, functional update API).
+
+/// Fixed-capacity (16) `u32` vector. `len` entries of `data` are live.
+pub struct VecU32 {
+  data: u32[16],
+  len: i32,
+}
+
+fn zero_u32_16() -> u32[16] {
+  return [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+          0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+}
+
+/// Empty `u32` vector.
+pub fn vec_u32_new() -> VecU32 { return VecU32(zero_u32_16(), 0); }
+
+/// Number of live elements.
+pub fn vec_u32_len(v: VecU32) -> i32 { return v.len; }
+
+/// True when the vector has no live elements.
+pub fn vec_u32_is_empty(v: VecU32) -> bool { return v.len == 0; }
+
+/// True when the vector is at capacity.
+pub fn vec_u32_is_full(v: VecU32) -> bool { return v.len == 16; }
+
+/// Element at `idx`; out-of-range indices trap `R0001`.
+pub fn vec_u32_get(v: VecU32, idx: i32) -> u32 { return v.data[idx]; }
+
+/// Element at `idx`, or `fallback` when out of range.
+pub fn vec_u32_get_or(v: VecU32, idx: i32, fallback: u32) -> u32 {
+  if idx < 0 || idx >= v.len { return fallback; }
+  return v.data[idx];
+}
+
+/// Return a copy with `idx` set to `value`; out-of-range leaves a copy.
+pub fn vec_u32_set(v: VecU32, idx: i32, value: u32) -> VecU32 {
+  if idx < 0 || idx >= v.len {
+    u32[16] keep = v.data;
+    return VecU32(keep, v.len);
+  }
+  VecU32 out = v;
+  out.data[idx] = value;
+  return out;
+}
+
+/// Append `value`; when full the input is returned unchanged.
+pub fn vec_u32_push(v: VecU32, value: u32) -> VecU32 {
+  if v.len >= 16 {
+    u32[16] keep = v.data;
+    return VecU32(keep, v.len);
+  }
+  VecU32 out = v;
+  out.data[out.len] = value;
+  out.len = out.len + 1;
+  return out;
+}
+
+/// Remove the last element; empty input is returned unchanged.
+pub fn vec_u32_pop(v: VecU32) -> VecU32 {
+  if v.len == 0 { return v; }
+  VecU32 out = v;
+  out.len = out.len - 1;
+  return out;
+}
+
+/// Drop every element (capacity retained).
+pub fn vec_u32_clear(v: VecU32) -> VecU32 {
+  u32[16] keep = v.data;
+  return VecU32(keep, 0);
+}
+
+/// Index of the first `target`, or -1.
+pub fn vec_u32_index_of(v: VecU32, target: u32) -> i32 {
+  i32 i = 0;
+  while i < v.len {
+    if v.data[i] == target { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// True when `target` is present.
+pub fn vec_u32_contains(v: VecU32, target: u32) -> bool {
+  return vec_u32_index_of(v, target) >= 0;
+}
+
+/// Sum of live elements using wrapping 32-bit arithmetic.
+pub fn vec_u32_sum(v: VecU32) -> u32 {
+  u32 total = 0u32;
+  i32 i = 0;
+  while i < v.len {
+    total = hash::add_wrap_u32_wide(total, v.data[i]) as u32;
+    i = i + 1;
+  }
+  return total;
+}
+
+/// Return a copy with live elements reversed.
+pub fn vec_u32_reverse(v: VecU32) -> VecU32 {
+  VecU32 out = VecU32(zero_u32_16(), v.len);
+  i32 i = 0;
+  while i < v.len {
+    out.data[i] = v.data[v.len - 1 - i];
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Iteration helpers for vectors: first/last element or fallback.
+pub fn vec_i32_first(v: VecI32, fallback: i32) -> i32 {
+  if v.len == 0 { return fallback; }
+  return v.data[0];
+}
+
+pub fn vec_i32_last(v: VecI32, fallback: i32) -> i32 {
+  if v.len == 0 { return fallback; }
+  return v.data[v.len - 1];
+}
+
+pub fn vec_i64_first(v: VecI64, fallback: i64) -> i64 {
+  if v.len == 0 { return fallback; }
+  return v.data[0];
+}
+
+pub fn vec_i64_last(v: VecI64, fallback: i64) -> i64 {
+  if v.len == 0 { return fallback; }
+  return v.data[v.len - 1];
+}
+
+/// Slot-wise iteration helpers for `MapI32`/`SetI32`: scan slots `0..15`
+/// checking `*_slot_live` then reading `*_slot_key`/`*_slot_val`.
+pub fn map_i32_slot_live(m: MapI32, slot: i32) -> bool {
+  if slot < 0 || slot >= 16 { return false; }
+  return m.states[slot] == 1;
+}
+
+pub fn map_i32_slot_key(m: MapI32, slot: i32) -> i32 { return m.keys[slot]; }
+pub fn map_i32_slot_val(m: MapI32, slot: i32) -> i32 { return m.vals[slot]; }
+
+pub fn set_i32_slot_live(s: SetI32, slot: i32) -> bool {
+  if slot < 0 || slot >= 16 { return false; }
+  return s.states[slot] == 1;
+}
+
+pub fn set_i32_slot_key(s: SetI32, slot: i32) -> i32 { return s.keys[slot]; }
+
+// ---- fixed-capacity MapString -------------------------------------------
+//
+// `str` keys and `i32` values, capacity 16, open addressing with linear
+// probing and tombstones (same discipline as MapI32).
+
+/// Fixed-capacity (16) string-to-i32 map.
+pub struct MapString {
+  keys: str[16],
+  vals: i32[16],
+  states: i32[16],
+  len: i32,
+}
+
+fn zero_str_16() -> str[16] {
+  return ["", "", "", "", "", "", "", "",
+          "", "", "", "", "", "", "", ""];
+}
+
+fn map_string_slot(k: str) -> i32 {
+  u64 h = hash::fnv1a_32(k) as u64;
+  return (h % 16u64) as i32;
+}
+
+fn map_string_find(m: MapString, k: str) -> i32 {
+  i32 start = map_string_slot(k);
+  i32 step = 0;
+  while step < 16 {
+    i32 idx = (start + step) % 16;
+    i32 st = m.states[idx];
+    if st == 0 { return -1; }
+    if st == 1 && m.keys[idx] == k { return idx; }
+    step = step + 1;
+  }
+  return -1;
+}
+
+/// Empty string map.
+pub fn map_string_new() -> MapString {
+  return MapString(zero_str_16(), zero_i32_16(), zero_i32_16(), 0);
+}
+
+/// Number of live key/value pairs.
+pub fn map_string_len(m: MapString) -> i32 { return m.len; }
+
+/// True when `key` is present.
+pub fn map_string_contains(m: MapString, key: str) -> bool {
+  return map_string_find(m, key) >= 0;
+}
+
+/// Value for `key`, or `0` when absent (use `map_string_contains` to check).
+pub fn map_string_get(m: MapString, key: str) -> i32 {
+  i32 idx = map_string_find(m, key);
+  if idx < 0 { return 0; }
+  return m.vals[idx];
+}
+
+/// Insert or overwrite `key`; full map returns input unchanged.
+pub fn map_string_put(m: MapString, key: str, value: i32) -> MapString {
+  i32 found = map_string_find(m, key);
+  if found >= 0 {
+    MapString out = m;
+    out.vals[found] = value;
+    return out;
+  }
+  i32 start = map_string_slot(key);
+  i32 step = 0;
+  i32 target = -1;
+  while step < 16 {
+    i32 idx = (start + step) % 16;
+    if m.states[idx] != 1 {
+      target = idx;
+      break;
+    }
+    step = step + 1;
+  }
+  if target < 0 { return m; }
+  MapString out = m;
+  out.keys[target] = key;
+  out.vals[target] = value;
+  out.states[target] = 1;
+  out.len = out.len + 1;
+  return out;
+}
+
+/// Remove `key` if present (marks a tombstone).
+pub fn map_string_remove(m: MapString, key: str) -> MapString {
+  i32 idx = map_string_find(m, key);
+  if idx < 0 { return m; }
+  MapString out = m;
+  out.states[idx] = 2;
+  out.len = out.len - 1;
+  return out;
+}
+
+/// Slot-wise iteration helpers for `MapString` (scan slots `0..15`).
+pub fn map_string_slot_live(m: MapString, slot: i32) -> bool {
+  if slot < 0 || slot >= 16 { return false; }
+  return m.states[slot] == 1;
+}
+
+pub fn map_string_slot_key(m: MapString, slot: i32) -> str { return m.keys[slot]; }
+pub fn map_string_slot_val(m: MapString, slot: i32) -> i32 { return m.vals[slot]; }

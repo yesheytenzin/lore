@@ -214,3 +214,21 @@ pub fn elapsed_since_ns(start_ns: i64) -> i64 {
   if d < 0i64 { return 0i64; }
   return d;
 }
+
+/// Convert a UTC civil date-time to Unix epoch seconds (proleptic Gregorian).
+pub fn epoch_seconds_from_datetime(year: i64, month: i32, day: i32,
+                                    hour: i32, minute: i32, second: i32) -> i64 {
+  i64 days = days_from_civil(year, month, day);
+  return days * 86400i64 + (hour as i64) * 3600i64 +
+         (minute as i64) * 60i64 + (second as i64);
+}
+
+/// Non-negative elapsed microseconds since `start_ns` (clamped at 0).
+pub fn elapsed_since_ms(start_ns: i64) -> i64 {
+  return elapsed_since_ns(start_ns) / 1000000i64;
+}
+
+/// Sleep for `seconds` seconds (wraps `sleep_ns`).
+pub fn sleep_seconds(seconds: i64) -> bool {
+  return sleep_ns(seconds * 1000000000i64);
+}

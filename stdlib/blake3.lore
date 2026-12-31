@@ -78,72 +78,207 @@ fn compress(cv: u32[8], block: u32[16], counter: u64, block_len: u32, flags: u32
   return st;
 }
 
-/// True when `s` is within the implemented single-chunk limit (<= 1024 bytes).
-pub fn blake3_supported_len(s: str) -> bool {
-  return str_len(s) <= 1024usize;
+fn compress_block_bytes(cv: u32[8], buf: str, counter: u64, flags: u32) -> u32[16] {
+  usize blen = str_len(buf);
+  u32[16] blk = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+  usize w = 0usize;
+  while w < 16usize {
+    usize p = w * 4usize;
+    u32 word = 0u32;
+    if p < blen { word = word | ((buf[p] as u32) << 0u32); }
+    if p + 1usize < blen { word = word | ((buf[p + 1usize] as u32) << 8u32); }
+    if p + 2usize < blen { word = word | ((buf[p + 2usize] as u32) << 16u32); }
+    if p + 3usize < blen { word = word | ((buf[p + 3usize] as u32) << 24u32); }
+    blk[w] = word;
+    w = w + 1usize;
+  }
+  return compress(cv, blk, counter, blen as u32, flags);
 }
 
-/// Raw 32-byte BLAKE3 digest for messages up to 1024 bytes ("" otherwise).
-pub fn blake3_raw(s: str) -> str {
-  usize n = str_len(s);
-  if n > 1024usize { return ""; }
-  usize blocks = 1usize;
-  if n > 0usize { blocks = (n + 63usize) / 64usize; }
-  u32[8] cv = [1779033703u32, 3144134277u32, 1013904242u32, 2773480762u32,
+fn cv_of(out: u32[16]) -> u32[8] {
+  return [out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]];
+}
+
+fn parent_cv(left: u32[8], right: u32[8], root: bool) -> u32[8] {
+  u32[8] iv = [1779033703u32, 3144134277u32, 1013904242u32, 2773480762u32,
                1359893119u32, 2600822924u32, 528734635u32, 1541459225u32];
-  u32[16] out = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-                 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
-  usize bi = 0usize;
-  while bi < blocks {
-    usize base = bi * 64usize;
-    usize remain = n - base;
-    usize blen = remain;
-    if blen > 64usize { blen = 64usize; }
-    u32[16] blk = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-                   0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
-    usize w = 0usize;
-    while w < 16usize {
-      usize p = w * 4usize;
-      u32 word = 0u32;
-      if p < blen { word = word | ((s[base + p] as u32) << 0u32); }
-      if p + 1usize < blen { word = word | ((s[base + p + 1usize] as u32) << 8u32); }
-      if p + 2usize < blen { word = word | ((s[base + p + 2usize] as u32) << 16u32); }
-      if p + 3usize < blen { word = word | ((s[base + p + 3usize] as u32) << 24u32); }
-      blk[w] = word;
-      w = w + 1usize;
-    }
-    u32 flags = 0u32;
-    if bi == 0usize { flags = flags | 1u32; } // CHUNK_START
-    if bi + 1usize == blocks {
-      flags = flags | 2u32; // CHUNK_END
-      flags = flags | 8u32; // ROOT (single chunk)
-    }
-    out = compress(cv, blk, 0u64, blen as u32, flags);
-    if bi + 1usize == blocks {
-      break;
-    }
-    cv = [out[0], out[1], out[2], out[3],
-          out[4], out[5], out[6], out[7]];
-    bi = bi + 1usize;
+  u32[16] blk = [left[0], left[1], left[2], left[3],
+                 left[4], left[5], left[6], left[7],
+                 right[0], right[1], right[2], right[3],
+                 right[4], right[5], right[6], right[7]];
+  u32 flags = 4u32; // PARENT
+  if root { flags = flags | 8u32; }
+  return cv_of(compress(iv, blk, 0u64, 64u32, flags));
+}
+
+/// Incremental BLAKE3 hash state (streaming bytes, block, chunk and Merkle
+/// tree stack). Fixed stack depth supports up to 256 chunks (256 KiB) before
+/// saturating the stack; larger inputs should be hashed in independent chunks.
+pub struct Blake3State {
+  chunk_cv: u32[8],
+  block_buf: str,
+  block_len: i32,
+  chunk_blocks: i32,
+  chunk_len: i32,
+  chunks: u64,
+  stack: u32[64],
+  stack_len: i32,
+}
+
+fn zero_u32_64() -> u32[64] {
+  u32[64] z = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+  return z;
+}
+
+/// Initialize an incremental BLAKE3 hash state.
+fn IV_CV() -> u32[8] {
+  return [1779033703u32, 3144134277u32, 1013904242u32, 2773480762u32,
+          1359893119u32, 2600822924u32, 528734635u32, 1541459225u32];
+}
+
+/// Initialize an incremental BLAKE3 hash state.
+pub fn blake3_init() -> Blake3State {
+  return Blake3State(IV_CV(), "", 0, 0, 0, 0u64, zero_u32_64(), 0);
+}
+
+fn blake3_merge_chunk(st: Blake3State, cv: u32[8]) -> Blake3State {
+  u32[64] stack = st.stack;
+  i32 slen = st.stack_len;
+  u64 chunks = st.chunks;
+  u32[8] cur = cv;
+  u64 total = chunks + 1u64;
+  while (total & 1u64) == 0u64 {
+    if slen <= 0 { break; }
+    slen = slen - 1;
+    i32 base = slen * 8;
+    u32[8] left = [stack[base], stack[base + 1], stack[base + 2], stack[base + 3],
+                   stack[base + 4], stack[base + 5], stack[base + 6], stack[base + 7]];
+    cur = parent_cv(left, cur, false);
+    total = total >> 1u64;
   }
-  str hex = "";
+  if slen < 8 {
+    i32 base = slen * 8;
+    stack[base] = cur[0];
+    stack[base + 1] = cur[1];
+    stack[base + 2] = cur[2];
+    stack[base + 3] = cur[3];
+    stack[base + 4] = cur[4];
+    stack[base + 5] = cur[5];
+    stack[base + 6] = cur[6];
+    stack[base + 7] = cur[7];
+    slen = slen + 1;
+  }
+  return Blake3State(IV_CV(), "", 0, 0, 0, chunks + 1u64, stack, slen);
+}
+
+fn blake3_flush_chunk(st: Blake3State) -> Blake3State {
+  u32 flags = 2u32; // CHUNK_END
+  if st.chunk_blocks == 0 { flags = flags | 1u32; } // CHUNK_START
+  u32[16] out = compress_block_bytes(st.chunk_cv, st.block_buf, st.chunks, flags);
+  return blake3_merge_chunk(st, cv_of(out));
+}
+
+/// Fold `s` into an incremental BLAKE3 state. Chunk and block layout is
+/// processed incrementally; full chunks feed the Merkle tree stack.
+pub fn blake3_update(st: Blake3State, s: str) -> Blake3State {
+  Blake3State out = st;
+  usize n = str_len(s);
+  usize i = 0usize;
+  while i < n {
+    if out.chunk_len == 1024 {
+      out = blake3_flush_chunk(out);
+    }
+    if out.block_len == 64 {
+      u32 flags = 0u32;
+      if out.chunk_blocks == 0 { flags = flags | 1u32; } // CHUNK_START
+      u32[16] blkout = compress_block_bytes(out.chunk_cv, out.block_buf, out.chunks, flags);
+      out.chunk_cv = cv_of(blkout);
+      out.block_buf = "";
+      out.block_len = 0;
+      out.chunk_blocks = out.chunk_blocks + 1;
+    }
+    out.block_buf = str_concat(out.block_buf, encoding::byte_to_str(s[i]));
+    out.block_len = out.block_len + 1;
+    out.chunk_len = out.chunk_len + 1;
+    i = i + 1usize;
+  }
+  return out;
+}
+
+fn words_to_raw(w8: u32[8]) -> str {
+  str raw = "";
   i32 wi = 0;
   while wi < 8 {
-    u32 word = out[wi];
+    u32 word = w8[wi];
     u32 k = 0u32;
     while k < 4u32 {
       u8 b = ((word >> (k * 8u32)) & 255u32) as u8;
-      hex = str_concat(hex, encoding::byte_to_str(b));
+      raw = str_concat(raw, encoding::byte_to_str(b));
       k = k + 1u32;
     }
     wi = wi + 1;
   }
-  return hex;
+  return raw;
 }
 
-/// Lowercase 64-character hex BLAKE3 digest (single chunk, <= 1024 bytes).
+/// Finalize an incremental BLAKE3 state to 32 raw digest bytes.
+pub fn blake3_final(st: Blake3State) -> str {
+  if st.chunks == 0u64 {
+    u32 flags = 2u32 | 8u32; // CHUNK_END | ROOT
+    if st.chunk_blocks == 0 { flags = flags | 1u32; }
+    u32[16] out = compress_block_bytes(st.chunk_cv, st.block_buf, 0u64, flags);
+    return words_to_raw(cv_of(out));
+  }
+  u32 flags = 2u32; // CHUNK_END
+  if st.chunk_blocks == 0 { flags = flags | 1u32; }
+  u32[16] blkout = compress_block_bytes(st.chunk_cv, st.block_buf, st.chunks, flags);
+  u32[8] cur = cv_of(blkout);
+  i32 slen = st.stack_len;
+  while slen > 0 {
+    slen = slen - 1;
+    i32 base = slen * 8;
+    u32[8] left = [st.stack[base], st.stack[base + 1], st.stack[base + 2], st.stack[base + 3],
+                   st.stack[base + 4], st.stack[base + 5], st.stack[base + 6], st.stack[base + 7]];
+    cur = parent_cv(left, cur, slen == 0);
+  }
+  return words_to_raw(cur);
+}
+
+/// Finalize an incremental BLAKE3 state to a 64-character lowercase hex digest.
+pub fn blake3_final_hex(st: Blake3State) -> str {
+  return encoding::hex_encode(blake3_final(st));
+}
+
+/// True for every input length (kept for compatibility; full multi-chunk
+/// hashing up to the fixed tree-stack capacity of 256 chunks / 256 KiB is
+/// implemented).
+pub fn blake3_supported_len(s: str) -> bool {
+  return str_len(s) <= 262144usize;
+}
+
+/// Raw 32-byte BLAKE3 digest (full hash mode, multi-chunk Merkle tree).
+/// Returns "" when the input exceeds the fixed 256-chunk tree stack.
+pub fn blake3_raw(s: str) -> str {
+  if !blake3_supported_len(s) { return ""; }
+  Blake3State st = blake3_init();
+  st = blake3_update(st, s);
+  return blake3_final(st);
+}
+
+/// Lowercase 64-character hex BLAKE3 digest ("" beyond stack capacity).
 pub fn blake3_hex(s: str) -> str {
-  str raw = blake3_raw(s);
-  if str_len(raw) == 0usize { return ""; }
-  return encoding::hex_encode(raw);
+  if !blake3_supported_len(s) { return ""; }
+  Blake3State st = blake3_init();
+  st = blake3_update(st, s);
+  return blake3_final_hex(st);
+}
+
+/// One-shot chunk helper: raw 32-byte BLAKE3 digest of a full chunk-sized
+/// input (<= 1024 bytes) treated as a single root chunk ("" if over limit).
+pub fn blake3_chunk_raw(s: str) -> str {
+  if str_len(s) > 1024usize { return ""; }
+  Blake3State st = blake3_init();
+  st = blake3_update(st, s);
+  return blake3_final(st);
 }
