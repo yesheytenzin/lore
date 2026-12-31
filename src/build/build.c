@@ -1055,6 +1055,27 @@ static int rt_write_text_file(const char *path, const char *text) {
   return 0;
 }
 
+static int rt_append_text_file(const char *path, const char *text) {
+  int fd = open(path, O_WRONLY | O_APPEND, 0600);
+  if (fd < 0) {
+    return 2;
+  }
+  size_t len = strlen(text);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, text + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      (void)close(fd);
+      return 2;
+    }
+    off += (size_t)n;
+  }
+  return close(fd) == 0 ? 0 : 2;
+}
+
 static int rt_write_binary_file(const char *path, const uint8_t *data,
                                 size_t len) {
   int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -1156,6 +1177,189 @@ static const char kRtWrapX64[] =
     ".section .rodata\n"
     ".L__rt_msg_oom:\n"
     "  .asciz \"out of memory\"\n"
+;
+
+static const char kRtWrapConcX64[] =
+    ".text\n"
+    "  /* concurrency scalar wrappers (x86-64) */\n"
+    ".globl __lang_chan_send_i64\n"
+    ".type __lang_chan_send_i64,@function\n"
+    "__lang_chan_send_i64:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  subq $16, %rsp\n"
+    "  movq %rsi, -8(%rbp)\n"
+    "  leaq -8(%rbp), %rsi\n"
+    "  movq $8, %rdx\n"
+    "  call lang_rt_chan_send\n"
+    "  leave\n"
+    "  ret\n"
+    ".size __lang_chan_send_i64, .-__lang_chan_send_i64\n"
+    ".globl __lang_chan_try_send_i64\n"
+    ".type __lang_chan_try_send_i64,@function\n"
+    "__lang_chan_try_send_i64:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  subq $16, %rsp\n"
+    "  movq %rsi, -8(%rbp)\n"
+    "  leaq -8(%rbp), %rsi\n"
+    "  movq $8, %rdx\n"
+    "  call lang_rt_chan_try_send\n"
+    "  leave\n"
+    "  ret\n"
+    ".size __lang_chan_try_send_i64, .-__lang_chan_try_send_i64\n"
+    ".globl __lang_chan_send_timeout_i64\n"
+    ".type __lang_chan_send_timeout_i64,@function\n"
+    "__lang_chan_send_timeout_i64:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  subq $16, %rsp\n"
+    "  movq %rdx, %rcx\n"
+    "  movq %rsi, -8(%rbp)\n"
+    "  leaq -8(%rbp), %rsi\n"
+    "  movq $8, %rdx\n"
+    "  call lang_rt_chan_send_timeout\n"
+    "  leave\n"
+    "  ret\n"
+    ".size __lang_chan_send_timeout_i64, .-__lang_chan_send_timeout_i64\n"
+    ".globl __lang_chan_recv_i64\n"
+    ".type __lang_chan_recv_i64,@function\n"
+    "__lang_chan_recv_i64:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  subq $16, %rsp\n"
+    "  movq $0, -8(%rbp)\n"
+    "  leaq -8(%rbp), %rsi\n"
+    "  movq $8, %rdx\n"
+    "  call lang_rt_chan_recv\n"
+    "  testq %rax, %rax\n"
+    "  jne .L__chan_recv_zero\n"
+    "  movq -8(%rbp), %rax\n"
+    "  leave\n"
+    "  ret\n"
+    ".L__chan_recv_zero:\n"
+    "  xorq %rax, %rax\n"
+    "  leave\n"
+    "  ret\n"
+    ".size __lang_chan_recv_i64, .-__lang_chan_recv_i64\n"
+    ".globl __lang_chan_try_recv_box\n"
+    ".type __lang_chan_try_recv_box,@function\n"
+    "__lang_chan_try_recv_box:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  pushq %rbx\n"
+    "  pushq %r12\n"
+    "  subq $16, %rsp\n"
+    "  movq %rdi, %rbx\n"
+    "  movq $16, %rdi\n"
+    "  call lang_rt_alloc\n"
+    "  testq %rax, %rax\n"
+    "  je .L__try_recv_box_null\n"
+    "  movq %rax, %r12\n"
+    "  movq $0, (%r12)\n"
+    "  movq $0, 8(%r12)\n"
+    "  movq %rbx, %rdi\n"
+    "  leaq 8(%r12), %rsi\n"
+    "  movq $8, %rdx\n"
+    "  call lang_rt_chan_try_recv\n"
+    "  movq %rax, (%r12)\n"
+    "  movq %r12, %rax\n"
+    "  jmp .L__try_recv_box_done\n"
+    ".L__try_recv_box_null:\n"
+    "  xorq %rax, %rax\n"
+    ".L__try_recv_box_done:\n"
+    "  addq $16, %rsp\n"
+    "  popq %r12\n"
+    "  popq %rbx\n"
+    "  popq %rbp\n"
+    "  ret\n"
+    ".size __lang_chan_try_recv_box, .-__lang_chan_try_recv_box\n"
+    ".globl __lang_chan_recv_timeout_box\n"
+    ".type __lang_chan_recv_timeout_box,@function\n"
+    "__lang_chan_recv_timeout_box:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  pushq %rbx\n"
+    "  pushq %r12\n"
+    "  subq $16, %rsp\n"
+    "  movq %rdi, %rbx\n"
+    "  movq %rsi, -24(%rbp)\n"
+    "  movq $16, %rdi\n"
+    "  call lang_rt_alloc\n"
+    "  testq %rax, %rax\n"
+    "  je .L__recv_to_box_null\n"
+    "  movq %rax, %r12\n"
+    "  movq $0, (%r12)\n"
+    "  movq $0, 8(%r12)\n"
+    "  movq %rbx, %rdi\n"
+    "  leaq 8(%r12), %rsi\n"
+    "  movq $8, %rdx\n"
+    "  movq -24(%rbp), %rcx\n"
+    "  call lang_rt_chan_recv_timeout\n"
+    "  movq %rax, (%r12)\n"
+    "  movq %r12, %rax\n"
+    "  jmp .L__recv_to_box_done\n"
+    ".L__recv_to_box_null:\n"
+    "  xorq %rax, %rax\n"
+    ".L__recv_to_box_done:\n"
+    "  addq $16, %rsp\n"
+    "  popq %r12\n"
+    "  popq %rbx\n"
+    "  popq %rbp\n"
+    "  ret\n"
+    ".size __lang_chan_recv_timeout_box, .-__lang_chan_recv_timeout_box\n"
+    ".globl __lang_chan_box_ok\n"
+    ".type __lang_chan_box_ok,@function\n"
+    "__lang_chan_box_ok:\n"
+    "  testq %rdi, %rdi\n"
+    "  je .L__box_ok_false\n"
+    "  cmpq $0, (%rdi)\n"
+    "  sete %al\n"
+    "  movzbl %al, %eax\n"
+    "  ret\n"
+    ".L__box_ok_false:\n"
+    "  xorl %eax, %eax\n"
+    "  ret\n"
+    ".size __lang_chan_box_ok, .-__lang_chan_box_ok\n"
+    ".globl __lang_chan_box_value\n"
+    ".type __lang_chan_box_value,@function\n"
+    "__lang_chan_box_value:\n"
+    "  testq %rdi, %rdi\n"
+    "  je .L__box_val_zero\n"
+    "  movq 8(%rdi), %rax\n"
+    "  ret\n"
+    ".L__box_val_zero:\n"
+    "  xorl %eax, %eax\n"
+    "  ret\n"
+    ".size __lang_chan_box_value, .-__lang_chan_box_value\n"
+    ".globl __lang_chan_box_free\n"
+    ".type __lang_chan_box_free,@function\n"
+    "__lang_chan_box_free:\n"
+    "  testq %rdi, %rdi\n"
+    "  je .L__box_free_done\n"
+    "  jmp lang_rt_free\n"
+    ".L__box_free_done:\n"
+    "  ret\n"
+    ".size __lang_chan_box_free, .-__lang_chan_box_free\n"
+    ".globl __lang_atomic_new_i64\n"
+    ".type __lang_atomic_new_i64,@function\n"
+    "__lang_atomic_new_i64:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  pushq %rbx\n"
+    "  subq $8, %rsp\n"
+    "  movq %rdi, %rbx\n"
+    "  movq $8, %rdi\n"
+    "  call lang_rt_alloc\n"
+    "  testq %rax, %rax\n"
+    "  je .L__atomic_new_done\n"
+    "  movq %rbx, (%rax)\n"
+    ".L__atomic_new_done:\n"
+    "  addq $8, %rsp\n"
+    "  popq %rbx\n"
+    "  popq %rbp\n"
+    "  ret\n"
+    ".size __lang_atomic_new_i64, .-__lang_atomic_new_i64\n"
     ".section .note.GNU-stack,\"\",@progbits\n";
 
 static const char kRtWrapArm64[] =
@@ -1451,6 +1655,9 @@ static int rt_emit_and_link_shared(const LangIrModule *mod,
   }
   int result = 1;
   int wrc = rt_write_text_file(wrap_src, arm64 ? kRtWrapArm64 : kRtWrapX64);
+  if (wrc == 0 && !arm64) {
+    wrc = rt_append_text_file(wrap_src, kRtWrapConcX64);
+  }
   if (wrc != 0) {
     result = wrc;
     goto cleanup;

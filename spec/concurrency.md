@@ -6,6 +6,67 @@ in `07-memory.md` §07.7. All concurrency constructs are library/runtime
 primitives with compiler-checked `Send`/`Share` and structured lifetime
 rules; safe code cannot spawn unstructured detached tasks or data races.
 
+
+## §10.0 Implemented core subset (checklist #76–#81)
+
+This revision implements a coherent core slice of the syntax above. The
+normative surface, checked by `lang check` and executed by the VM, direct
+x86-64 native builds with `--runtime=shared`, and the shared ABI v5 runtime:
+
+- **Types**: `chan[T]`, `mutex[T]`, `atomic[T]`, `rwlock[T]`, and `Task[T]`
+  are built-in generic opaque-handle types. `chan[T]` currently requires a
+  scalar payload `T` (integer, `bool`, or handle) because the core ABI channel
+  slot is one 64-bit scalar; `str`/aggregate/view/function payloads are
+  rejected with `E0200`. Send bounds are enforced recursively for wrappers
+  (`chan`, `mutex`, `atomic`, `rwlock`, `Task`): raw views and function types
+  fail `Send`, while scalar/str/array/user aggregate types are checked
+  recursively.
+- **Channels**: `chan_new[T](capacity)`, `chan_send(ch, v)`,
+  `chan_try_send(ch, v)`, `chan_send_timeout(ch, v, ns)`,
+  `chan_recv(ch)`, `chan_try_recv(ch, out_var)`,
+  `chan_recv_timeout(ch, ns, out_var)`, `chan_close(ch)`,
+  `chan_destroy(ch)`. The `out_var` forms write the received value into a
+  local variable and return `bool` (true on success). Channels are bounded in
+  the native runtime; the VM emulates the same capacity/try semantics
+  deterministically without threads.
+- **Spawn and tasks**: expression `spawn f()` or `spawn f(arg)` where `f` is a
+  declared non-extern function and the optional single argument is a scalar
+  integer, `bool`, or handle (passed through the runtime's one `void *arg`
+  slot); the result is `Task[R]`. Builtins `join(t)`, `join_timeout(t, ns)`,
+  `cancel(t)`, `task_cancelled()`, `task_yield()` return `bool`.
+- **Structured scope**: `scope { ... }` joins all tasks spawned directly
+  inside the block on normal fallthrough, `return`, `break`, and `continue`.
+  A spawn site whose block is re-entered joins its previous pending handle
+  before replacing it, keeping bounded deterministic ownership. Explicit
+  `join(t)` is idempotent for scope cleanup (double runtime join is ignored).
+- **Locks and atomics**: `mutex_new[T]()`, `mutex_lock`, `mutex_trylock`,
+  `mutex_unlock`, `mutex_lock_timeout`, `mutex_destroy`;
+  `rwlock_new[T]()`, `rwlock_read_lock`, `rwlock_write_lock`,
+  `rwlock_read_trylock`, `rwlock_write_trylock`, `rwlock_read_unlock`,
+  `rwlock_write_unlock`, `rwlock_read_lock_timeout`,
+  `rwlock_write_lock_timeout`, `rwlock_destroy`;
+  `atomic_new[T](init)`, `atomic_load`, `atomic_store`, `atomic_swap`,
+  `atomic_fetch_add/sub/and/or/xor`, `atomic_cas` with explicit numeric
+  ordering `0=Relaxed, 1=Acquire, 2=Release, 3=AcqRel, 4=SeqCst` (validated by
+  the runtime; out-of-range orderings are rejected). `atomic[T]` supports
+  integers and `bool`.
+- **Cancellation/timing**: `task_cancel`/`cancel`, `task_cancelled`,
+  `task_yield`, `sleep_ns(ns)`, `monotonic_ns()`, and timed channel/lock/join
+  operations lower to the ABI v5 timing/cancellation surface.
+
+Known gaps retained for follow-up work (documented rather than silent):
+aggregate/string channel payloads and channel-end linear types; task return
+value transfer (runtime task entries return `void` in ABI v5, so `join`
+currently yields completion status only); multi-argument spawn closures;
+`mutex[T]`/`rwlock[T]` embedded payload guards; async `race`/`parallel`
+combinators; runtime timer-handle callbacks (`lang_rt_timer_*`) and delayed
+spawn syntax; `sync`/`tasks` stdlib modules; full typer-level `Send`/`Share`
+trait-impl validation beyond the recursive built-in check; and native lowering
+for `fast`, AArch64, LLVM, and inline-runtime builds (concurrency uses the
+direct x86-64 backend with `--runtime=shared`; its adapter shim supplies the
+scalar channel/atomic wrappers). The VM runs the same core subset with
+deterministic cooperative task draining.
+
 ## §10.1 Structured concurrency model
 
 - Every task runs within a structured scope. A scope MUST join or cancel all

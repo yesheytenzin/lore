@@ -1,0 +1,6 @@
+// expect-error: E0200
+fn f(x: str) -> i32 { return 0; }
+fn main() -> i32 {
+  Task[i32] t = spawn f("x");
+  return 0;
+}

@@ -952,6 +952,9 @@ static void pre_expr(UsePass *u, const LangExpr *e) {
       pre_expr(u, e->as.coalesce.lhs);
       pre_expr(u, e->as.coalesce.rhs);
       return;
+    case LANG_EXPR_SPAWN:
+      pre_expr(u, e->as.spawn.call);
+      return;
   }
 }
 
@@ -1037,6 +1040,9 @@ static void pre_stmt(UsePass *u, const LangStmt *st) {
     case LANG_STMT_UNCHECKED:
       pre_expr(u, st->as.unchecked_stmt.requires);
       pre_block(u, st->as.unchecked_stmt.body);
+      return;
+    case LANG_STMT_SCOPE:
+      pre_block(u, st->as.scope_stmt.body);
       return;
     case LANG_STMT_MATCH: {
       pre_expr(u, st->as.match_stmt.scrutinee);
@@ -2272,6 +2278,9 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
       (void)analyze_expr_flags(a, st, e->as.coalesce.lhs, 0);
       (void)analyze_expr_flags(a, st, e->as.coalesce.rhs, 0);
       return info;
+    case LANG_EXPR_SPAWN:
+      (void)analyze_expr_flags(a, st, e->as.spawn.call, 0);
+      return info;
   }
   return info;
 }
@@ -2936,6 +2945,9 @@ static void analyze_stmt_into(Analysis *a, State *st, const LangStmt *stm,
       reach = 1;
       break;
     }
+    case LANG_STMT_SCOPE:
+      analyze_block_forward(a, st, stm->as.scope_stmt.body, 1, &reach);
+      break;
     case LANG_STMT_MATCH:
       reach = analyze_match(a, st, stm);
       break;

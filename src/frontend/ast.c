@@ -158,6 +158,43 @@ int lang_builtin_type_kind(const char *name, LangTypeKind *out) {
   return 1;
 }
 
+LangBuiltinGeneric lang_builtin_generic_kind(const char *name) {
+  if (name == NULL) {
+    return LANG_BG_NONE;
+  }
+  if (strcmp(name, "chan") == 0) {
+    return LANG_BG_CHAN;
+  }
+  if (strcmp(name, "mutex") == 0) {
+    return LANG_BG_MUTEX;
+  }
+  if (strcmp(name, "atomic") == 0) {
+    return LANG_BG_ATOMIC;
+  }
+  if (strcmp(name, "rwlock") == 0) {
+    return LANG_BG_RWLOCK;
+  }
+  if (strcmp(name, "Task") == 0 || strcmp(name, "task") == 0) {
+    return LANG_BG_TASK;
+  }
+  return LANG_BG_NONE;
+}
+
+int lang_type_is_builtin_generic(const LangType *t, LangBuiltinGeneric *out) {
+  if (t == NULL || t->kind != LANG_TYPE_NAMED || t->path.count != 1 ||
+      t->path.parts == NULL || t->path.parts[0] == NULL) {
+    return 0;
+  }
+  LangBuiltinGeneric k = lang_builtin_generic_kind(t->path.parts[0]);
+  if (k == LANG_BG_NONE) {
+    return 0;
+  }
+  if (out != NULL) {
+    *out = k;
+  }
+  return 1;
+}
+
 void lang_type_format(const LangType *type, char *buf, size_t cap) {
   if (cap == 0) {
     return;
@@ -243,6 +280,24 @@ void lang_type_format(const LangType *type, char *buf, size_t cap) {
       }
       if (used >= cap - 1u) {
         break;
+      }
+    }
+    if (type->n_generic_args > 0 && used < cap - 1u) {
+      int n = snprintf(buf + used, cap - used, "[");
+      if (n > 0) {
+        used = used + (size_t)n < cap ? used + (size_t)n : cap - 1u;
+      }
+      for (size_t i = 0; i < type->n_generic_args && used < cap - 1u; i++) {
+        char arg[128];
+        lang_type_format(type->generic_args[i], arg, sizeof(arg));
+        n = snprintf(buf + used, cap - used, "%s%s", i == 0 ? "" : ", ", arg);
+        if (n > 0) {
+          size_t add = (size_t)n;
+          used = used + add < cap ? used + add : cap - 1u;
+        }
+      }
+      if (used < cap - 1u) {
+        (void)snprintf(buf + used, cap - used, "]");
       }
     }
     return;

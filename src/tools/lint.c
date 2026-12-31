@@ -244,6 +244,7 @@ static int is_pure_expr(const LangExpr *e) {
     case LANG_EXPR_CALL:
     case LANG_EXPR_INDEX:
     case LANG_EXPR_BLOCK:
+    case LANG_EXPR_SPAWN:
       return 0;
   }
   return 0;
@@ -363,6 +364,9 @@ static void walk_stmt(LintCtx *ctx, const LangStmt *st) {
       walk_expr(ctx, st->as.unchecked_stmt.requires);
       walk_block(ctx, st->as.unchecked_stmt.body);
       break;
+    case LANG_STMT_SCOPE:
+      walk_block(ctx, st->as.scope_stmt.body);
+      break;
     case LANG_STMT_MATCH:
       walk_expr(ctx, st->as.match_stmt.scrutinee);
       for (size_t i = 0; i < st->as.match_stmt.n_arms; i++) {
@@ -425,6 +429,9 @@ static void walk_expr(LintCtx *ctx, const LangExpr *e) {
     case LANG_EXPR_COALESCE:
       walk_expr(ctx, e->as.coalesce.lhs);
       walk_expr(ctx, e->as.coalesce.rhs);
+      break;
+    case LANG_EXPR_SPAWN:
+      walk_expr(ctx, e->as.spawn.call);
       break;
   }
 }

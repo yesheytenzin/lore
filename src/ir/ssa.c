@@ -321,6 +321,15 @@ static int ssa_validate_structure(const LangIrModule *mod, size_t fi,
                     (unsigned)in->a);
         }
         break;
+      case LIR_FN_ADDR:
+        if (in->type != LIR_T_U64) {
+          ssa_issue(issues, fname, i, "fn.addr requires type u64");
+        }
+        if (in->a >= mod->n_funcs) {
+          ssa_issue(issues, fname, i, "function index %u out of range",
+                    (unsigned)in->a);
+        }
+        break;
       case LIR_LOAD_LOCAL:
       case LIR_STORE_LOCAL:
         if (in->a >= fn->n_locals) {
@@ -1087,6 +1096,7 @@ int lang_ssa_validate_cfg(const LangIrModule *mod, LangSsaCfg *cfg,
         case LIR_PUSH_BOOL:
         case LIR_PUSH_F64:
         case LIR_PUSH_STR:
+        case LIR_FN_ADDR:
           if (val_push(&vc, in->type, i) != 0) {
             goto block_bad;
           }
@@ -2112,7 +2122,8 @@ static int translate_block(SsaBuilder *b, uint32_t sb) {
       case LIR_PUSH_U64:
       case LIR_PUSH_BOOL:
       case LIR_PUSH_F64:
-      case LIR_PUSH_STR: {
+      case LIR_PUSH_STR:
+      case LIR_FN_ADDR: {
         int ridx = builder_append_instr(b, sb, i, in, in->type, 1, NULL, 0u);
         if (ridx < 0) {
           return -1;

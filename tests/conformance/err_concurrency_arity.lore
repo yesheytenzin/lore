@@ -1,0 +1,5 @@
+// expect-error: E0201
+fn main() -> i32 {
+  chan_new[i32]();
+  return 0;
+}

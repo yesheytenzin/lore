@@ -165,7 +165,8 @@ python-tests: ## run Python self-tests (spec, stdlib, LSP, benchmarks, release)
 		benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
 		tests/stdlib/test_stdlib.py tests/lsp/test_lsp.py \
 		tests/release/test_release.py tests/editors/test_tree_sitter.py \
-		tests/cli/test_build_cli.py tests/runtime/test_librt_arm64.py
+		tests/cli/test_build_cli.py tests/runtime/test_librt_arm64.py \
+		tests/runtime/test_concurrency.py
 	"$(PYTHON)" scripts/check-tree-sitter.py --root .
 	"$(PYTHON)" tests/editors/test_tree_sitter.py
 	"$(PYTHON)" benchmarks/harness/bbench.py self-test
@@ -174,6 +175,7 @@ python-tests: ## run Python self-tests (spec, stdlib, LSP, benchmarks, release)
 	"$(PYTHON)" tests/stdlib/test_stdlib.py
 	"$(PYTHON)" tests/lsp/test_lsp.py
 	"$(PYTHON)" tests/release/test_release.py
+	"$(PYTHON)" tests/runtime/test_concurrency.py
 
 release-test: ## release tooling self-test + Python release tests
 	"$(PYTHON)" -m py_compile scripts/release.py tests/release/test_release.py

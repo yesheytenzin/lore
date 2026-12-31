@@ -172,6 +172,12 @@ not add grammar productions.
   `Ordering`, `chan[T]` bounded channels, `Once`/wait-group primitives for
   one-time init and structured joins (linear/structured per
   `concurrency.md` §10.7–10.9). All generic over `Send`/`Share` bounds.
+- Implemented core surface (compiler built-ins, not yet packaged as stdlib
+  modules): `chan[T]`/`mutex[T]`/`rwlock[T]`/`atomic[T]`/`Task[T]` types and
+  the `chan_*`, `mutex_*`, `rwlock_*`, `atomic_*`, `spawn`, `join`,
+  `join_timeout`, `cancel`, `task_*`, `sleep_ns`, `monotonic_ns` built-ins
+  documented in `concurrency.md` §10.0. `sync`/`tasks` wrappers remain
+  follow-up work.
 - `tasks`: `scope`, `async`/spawn handles `Task[T]`, combinators `race`,
   `parallel`, `timeout`, timers/sleep with `needs { Clock }`, cancellation
   tokens/checks, task-local-free structured APIs. All tasks join/cancel at

@@ -153,7 +153,8 @@ typedef enum LangExprKind {
   LANG_EXPR_BLOCK,
   LANG_EXPR_CAST,
   LANG_EXPR_TRY,
-  LANG_EXPR_COALESCE
+  LANG_EXPR_COALESCE,
+  LANG_EXPR_SPAWN
 } LangExprKind;
 
 struct LangExpr {
@@ -230,6 +231,9 @@ struct LangExpr {
       LangExpr *lhs;
       LangExpr *rhs;
     } coalesce;
+    struct {
+      LangExpr *call; /* LANG_EXPR_CALL for `f(args)` */
+    } spawn;
   } as;
 };
 
@@ -245,7 +249,8 @@ typedef enum LangStmtKind {
   LANG_STMT_CONTINUE,
   LANG_STMT_DEFER,
   LANG_STMT_MATCH,
-  LANG_STMT_UNCHECKED
+  LANG_STMT_UNCHECKED,
+  LANG_STMT_SCOPE
 } LangStmtKind;
 
 typedef enum LangPatternKind {
@@ -338,6 +343,9 @@ struct LangStmt {
       LangExpr *requires; /* optional precondition expression (NULL if none) */
       LangBlock *body;
     } unchecked_stmt;
+    struct {
+      LangBlock *body;
+    } scope_stmt;
   } as;
 };
 
@@ -470,6 +478,21 @@ struct LangModule {
 /* Resolve a built-in primitive type name ("i32", "str", ...). Returns 1 and
  * sets *out on success, 0 when the name is not a built-in primitive type. */
 int lang_builtin_type_kind(const char *name, LangTypeKind *out);
+
+/* Built-in concurrency wrapper type names (`chan[T]`, `mutex[T]`,
+ * `atomic[T]`, `rwlock[T]`, `Task[T]`). They are source-level generic names
+ * whose representation is an opaque handle. */
+typedef enum LangBuiltinGeneric {
+  LANG_BG_NONE = 0,
+  LANG_BG_CHAN,
+  LANG_BG_MUTEX,
+  LANG_BG_ATOMIC,
+  LANG_BG_RWLOCK,
+  LANG_BG_TASK
+} LangBuiltinGeneric;
+
+LangBuiltinGeneric lang_builtin_generic_kind(const char *name);
+int lang_type_is_builtin_generic(const LangType *t, LangBuiltinGeneric *out);
 
 /* Builtin (prelude) function surface shared by the frontend type checker and
  * IR lowering. The declaration order matches LangIrBuiltin in ir.h. */

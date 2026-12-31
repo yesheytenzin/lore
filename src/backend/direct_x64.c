@@ -1674,6 +1674,21 @@ static void x_jcc_label(Cg *cg, Cc cc, size_t label) {
   cg_textf(cg, "\tj%s .L%zu\n", k_cc_name[cc], label);
 }
 
+/* leaq sym(%rip), dst */
+static void x_lea_csym(Cg *cg, Reg dst, const char *name) {
+  int id = cg_codesym_get(cg, name);
+  if (cg->failed) {
+    return;
+  }
+  emit_rex(cg, 1, (int)dst, 0, 0, 0);
+  emit8(cg, 0x8Du);
+  emit8(cg, (uint8_t)(((unsigned)dst & 7u) << 3) | 0x05u);
+  size_t off = cg->code.len;
+  emit32(cg, 0);
+  cg_add_fixup(cg, FIX_CSYM, off, id, 0);
+  cg_textf(cg, "\tleaq %s(%%rip), %s\n", name, k_reg64[dst]);
+}
+
 /* call symbol */
 static void x_call_name(Cg *cg, const char *name) {
   int id = cg_codesym_get(cg, name);
@@ -2276,6 +2291,23 @@ static int analyze_function(const LangIrModule *mod,
         }
         break;
       }
+      case LIR_FN_ADDR:
+        if (in->type != LIR_T_U64) {
+          analysis_issue(issues, fn, pos, "fn.addr requires type u64");
+          rc = 1;
+          type_ok = 0;
+        } else if (in->a >= mod->n_funcs) {
+          analysis_issue(issues, fn, pos, "function index %u out of range",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
       case LIR_LOAD_LOCAL:
         if (in->a >= fn->n_locals) {
           analysis_issue(issues, fn, pos, "local index %u out of range",
@@ -4324,6 +4356,17 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
         x_lea_rip(cg, RAX, cg->str_desc[in->a], 0);
         emit_store_slot(&g, d, RAX);
         break;
+      case LIR_FN_ADDR: {
+        char fname[160];
+        if (in->a >= mod->n_funcs) {
+          cg_fail(cg, "function index out of range");
+          break;
+        }
+        fn_symbol_name(mod, in->a, fname, sizeof(fname));
+        x_lea_csym(cg, RAX, fname);
+        emit_store_slot(&g, d, RAX);
+        break;
+      }
       case LIR_LOAD_LOCAL:
         x_mov_rm(cg, RAX, RBP, fn_local_off(&g, in->a));
         emit_store_slot(&g, d, RAX);
@@ -4918,6 +4961,7 @@ static int ssa_opcode_supported(LangIrOp op) {
     case LIR_PUSH_BOOL:
     case LIR_PUSH_F64:
     case LIR_PUSH_STR:
+    case LIR_FN_ADDR:
     case LIR_LOAD_GLOBAL:
     case LIR_STORE_GLOBAL:
     case LIR_ARRAY_NEW:
@@ -4988,6 +5032,7 @@ static int ssa_instr_shape_ok(const LangIrModule *mod,
     case LIR_PUSH_BOOL:
     case LIR_PUSH_F64:
     case LIR_PUSH_STR:
+    case LIR_FN_ADDR:
     case LIR_LOAD_GLOBAL:
       return in->n_uses == 0u && in->dest != LANG_SSA_NONE;
     case LIR_STORE_GLOBAL:
@@ -6254,6 +6299,17 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
       x_lea_rip(cg, RAX, cg->str_desc[in->a], 0);
       ssa_store_vreg(p, cg, in->dest, RAX);
       break;
+    case LIR_FN_ADDR: {
+      char fname[160];
+      if (in->a >= mod->n_funcs) {
+        cg_fail(cg, "function index out of range");
+        return;
+      }
+      fn_symbol_name(mod, in->a, fname, sizeof(fname));
+      x_lea_csym(cg, RAX, fname);
+      ssa_store_vreg(p, cg, in->dest, RAX);
+      break;
+    }
     case LIR_LOAD_GLOBAL:
       if (in->a >= mod->n_globals) {
         cg_fail(cg, "global index out of range");
@@ -7382,7 +7438,7 @@ static void emit_trap_block(Cg *cg, size_t label, int dsym, size_t len,
   x_mov_imm32(cg, RDI, 2u);
   x_mov_imm32(cg, RAX, 1u);
   x_syscall(cg);
-  x_mov_imm32(cg, RAX, 60u);
+  x_mov_imm32(cg, RAX, 231u);
   x_mov_imm32(cg, RDI, (uint32_t)exit_code);
   x_syscall(cg);
 }
@@ -7473,7 +7529,7 @@ static void emit_start(Cg *cg, const LangIrModule *mod, size_t main_idx) {
   } else {
     x_mov_rr32(cg, RDI, RAX);
   }
-  x_mov_imm32(cg, RAX, 60u);
+  x_mov_imm32(cg, RAX, 231u);
   x_syscall(cg);
 }
 

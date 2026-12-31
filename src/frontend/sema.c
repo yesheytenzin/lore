@@ -58,6 +58,13 @@ typedef struct Sema {
 static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected);
 static int check_block(Sema *s, LangBlock *blk, int enter_new_scope);
 static LangType *sema_resolve_type(Sema *s, LangType *t);
+static int sema_type_is_send(Sema *s, const LangType *t, unsigned depth);
+static int sema_type_is_chan_elem(Sema *s, const LangType *t);
+static LangType *sema_check_concurrency_call(Sema *s, LangExpr *e,
+                                             const char *name,
+                                             LangType *expected);
+static LangType *sema_special_named(Sema *s, const char *name, LangType *arg,
+                                    LangSpan span);
 static int sema_contract_expr_pure(const LangExpr *e);
 static int sema_method_has_self(const LangItem *m);
 static LangItem *sema_find_method_named(LangItem *owner, const char *name);
@@ -531,6 +538,37 @@ static LangType *sema_resolve_type(Sema *s, LangType *t) {
           t->kind = bk;
           t->path.count = 0;
           t->path.parts = NULL;
+          return t;
+        }
+        LangBuiltinGeneric bg = lang_builtin_generic_kind(t->path.parts[0]);
+        if (bg != LANG_BG_NONE) {
+          if (t->n_generic_args != 1) {
+            sema_error(s, t->span, "E0201",
+                       "type '%s' expects exactly 1 type argument",
+                       t->path.parts[0]);
+            return NULL;
+          }
+          LangType *arg = sema_resolve_type(s, t->generic_args[0]);
+          if (arg == NULL) {
+            return NULL;
+          }
+          t->generic_args[0] = arg;
+          if (!sema_type_is_send(s, arg, 0)) {
+            char ab[128];
+            lang_type_format(arg, ab, sizeof(ab));
+            sema_error(s, t->span, "E0200",
+                       "type '%s' does not satisfy Send required by '%s[T]'",
+                       ab, t->path.parts[0]);
+            return NULL;
+          }
+          if (bg == LANG_BG_CHAN && !sema_type_is_chan_elem(s, arg)) {
+            char ab[128];
+            lang_type_format(arg, ab, sizeof(ab));
+            sema_error(s, t->span, "E0200",
+                       "channel element type '%s' must be an integer, bool, "
+                       "or handle", ab);
+            return NULL;
+          }
           return t;
         }
       }
@@ -1061,6 +1099,644 @@ static int sema_check_expected(Sema *s, LangType *expected, LangType *actual,
   sema_error(s, span, "E0200", "%s: expected '%s', found '%s'", what, eb,
              ab);
   return 0;
+}
+
+
+/* Channel payload layout is a single 64-bit scalar slot in the core ABI:
+ * integers, bool, and built-in handle types are supported. */
+static int sema_type_is_chan_elem(Sema *s, const LangType *t) {
+  if (t == NULL || t->is_view) {
+    return 0;
+  }
+  if (sema_type_is_generic_param((Sema *)s, t)) {
+    return 1;
+  }
+  if (t->kind == LANG_TYPE_NAMED) {
+    LangBuiltinGeneric bg = LANG_BG_NONE;
+    return lang_type_is_builtin_generic(t, &bg);
+  }
+  if (t->kind == LANG_TYPE_BOOL) {
+    return 1;
+  }
+  return lang_type_kind_is_integer(t->kind);
+}
+
+/* True when a type may cross a concurrency boundary (Send). Primitives and
+ * strings are Send; arrays and aggregates are Send when all contained types
+ * are Send; built-in synchronization wrappers are Send when their payload is;
+ * raw views and function types are rejected. */
+static int sema_type_is_send(Sema *s, const LangType *t, unsigned depth) {
+  if (t == NULL) {
+    return 0;
+  }
+  if (depth > 32u) {
+    return 0;
+  }
+  if (t->is_view) {
+    return 0;
+  }
+  if (sema_type_is_generic_param(s, t)) {
+    return 1;
+  }
+  switch (t->kind) {
+    case LANG_TYPE_VOID:
+    case LANG_TYPE_BOOL:
+    case LANG_TYPE_I8:
+    case LANG_TYPE_I16:
+    case LANG_TYPE_I32:
+    case LANG_TYPE_I64:
+    case LANG_TYPE_U8:
+    case LANG_TYPE_U16:
+    case LANG_TYPE_U32:
+    case LANG_TYPE_U64:
+    case LANG_TYPE_ISIZE:
+    case LANG_TYPE_USIZE:
+    case LANG_TYPE_F32:
+    case LANG_TYPE_F64:
+    case LANG_TYPE_STR:
+      return 1;
+    case LANG_TYPE_FN:
+      return 0;
+    case LANG_TYPE_ARRAY:
+      return sema_type_is_send(s, t->elem, depth + 1u);
+    case LANG_TYPE_NAMED: {
+      LangBuiltinGeneric bg = LANG_BG_NONE;
+      if (lang_type_is_builtin_generic(t, &bg)) {
+        if (t->n_generic_args != 1) {
+          return 0;
+        }
+        return sema_type_is_send(s, t->generic_args[0], depth + 1u);
+      }
+      if (s->mod == NULL || t->path.count == 0 || t->path.parts == NULL) {
+        return 1;
+      }
+      const char *name = t->path.parts[t->path.count - 1u];
+      if (name == NULL) {
+        return 1;
+      }
+      for (size_t i = 0; i < s->mod->n_items; i++) {
+        const LangItem *it = s->mod->items[i];
+        if (it == NULL || it->name == NULL || strcmp(it->name, name) != 0) {
+          continue;
+        }
+        if (it->kind == LANG_ITEM_STRUCT) {
+          for (size_t f = 0; f < it->as.struct_decl.n_fields; f++) {
+            if (!sema_type_is_send(s, it->as.struct_decl.fields[f].type,
+                                   depth + 1u)) {
+              return 0;
+            }
+          }
+          return 1;
+        }
+        if (it->kind == LANG_ITEM_ENUM) {
+          for (size_t v = 0; v < it->as.enum_decl.n_variants; v++) {
+            const LangVariant *var = &it->as.enum_decl.variants[v];
+            for (size_t p = 0; p < var->n_payload; p++) {
+              if (!sema_type_is_send(s, var->payload[p], depth + 1u)) {
+                return 0;
+              }
+            }
+          }
+          return 1;
+        }
+        if (it->kind == LANG_ITEM_TYPE) {
+          return sema_type_is_send(s, it->as.type_decl.type, depth + 1u);
+        }
+      }
+      return 1;
+    }
+    default:
+      return 0;
+  }
+}
+
+static LangType *sema_special_named(Sema *s, const char *name,
+                                    LangType *arg, LangSpan span) {
+  LangType *t = (LangType *)sema_alloc(s, sizeof(LangType));
+  if (t == NULL) {
+    return NULL;
+  }
+  memset(t, 0, sizeof(*t));
+  t->kind = LANG_TYPE_NAMED;
+  t->span = span;
+  t->array_len = -1;
+  const char **parts = (const char **)sema_alloc(s, sizeof(const char *));
+  if (parts == NULL) {
+    return NULL;
+  }
+  parts[0] = name;
+  t->path.parts = parts;
+  t->path.count = 1;
+  t->path.span = span;
+  if (arg != NULL) {
+    LangType **args = (LangType **)sema_alloc(s, sizeof(LangType *));
+    if (args == NULL) {
+      return NULL;
+    }
+    args[0] = arg;
+    t->generic_args = args;
+    t->n_generic_args = 1;
+  }
+  return t;
+}
+
+static LangType *sema_special_arg(Sema *s, LangType *t, LangBuiltinGeneric want,
+                                  const char *builtin, LangSpan span) {
+  LangBuiltinGeneric bg = LANG_BG_NONE;
+  if (t != NULL && lang_type_is_builtin_generic(t, &bg) && bg == want &&
+      t->n_generic_args == 1) {
+    return t->generic_args[0];
+  }
+  if (t != NULL) {
+    char tb[128];
+    lang_type_format(t, tb, sizeof(tb));
+    sema_error(s, span, "E0200",
+               "builtin '%s' expects '%s[T]', found '%s'", builtin,
+               want == LANG_BG_CHAN   ? "chan"
+               : want == LANG_BG_MUTEX ? "mutex"
+               : want == LANG_BG_ATOMIC ? "atomic"
+               : want == LANG_BG_RWLOCK ? "rwlock"
+                                        : "Task",
+               tb);
+  } else {
+    sema_error(s, span, "E0200", "builtin '%s' expects a %s handle", builtin,
+               want == LANG_BG_CHAN   ? "chan"
+               : want == LANG_BG_MUTEX ? "mutex"
+               : want == LANG_BG_ATOMIC ? "atomic"
+               : want == LANG_BG_RWLOCK ? "rwlock"
+                                        : "Task");
+  }
+  return NULL;
+}
+
+static int sema_type_is_integer_kind(const LangType *t) {
+  if (t == NULL) {
+    return 0;
+  }
+  if (t->kind == LANG_TYPE_NAMED) {
+    return 0;
+  }
+  return lang_type_kind_is_integer(t->kind);
+}
+
+/* Builtin concurrency call surface. Returns a non-NULL result type when the
+ * name is a concurrency builtin (possibly after reporting an error and setting
+ * s->failed); returns NULL when the name is not handled here. */
+static LangType *sema_check_concurrency_call(Sema *s, LangExpr *e,
+                                             const char *name,
+                                             LangType *expected) {
+  (void)expected;
+  size_t n = e->as.call.n_args;
+  size_t nt = e->as.call.n_type_args;
+  LangType *targs[2] = {NULL, NULL};
+  if (nt > 1) {
+    sema_error(s, e->span, "E0201",
+               "builtin '%s' takes at most 1 type argument", name);
+    return NULL;
+  }
+  for (size_t i = 0; i < nt; i++) {
+    targs[i] = sema_resolve_type(s, e->as.call.type_args[i]);
+    if (targs[i] == NULL) {
+      return NULL;
+    }
+  }
+  LangType *b = sema_prim(s, LANG_TYPE_BOOL);
+  LangType *i64 = sema_prim(s, LANG_TYPE_I64);
+  LangType *u64 = sema_prim(s, LANG_TYPE_U64);
+  if (strcmp(name, "chan_new") == 0) {
+    if (n != 1) {
+      sema_error(s, e->span, "E0201", "'chan_new' expects 1 argument");
+      return NULL;
+    }
+    LangType *cap = check_expr(s, e->as.call.args[0], NULL);
+    if (cap == NULL) {
+      return NULL;
+    }
+    if (!sema_type_is_integer_kind(cap)) {
+      sema_error(s, e->as.call.args[0]->span, "E0200",
+                 "channel capacity must be an integer");
+      return NULL;
+    }
+    LangType *elem = nt == 1 ? targs[0] : NULL;
+    if (elem == NULL) {
+      LangBuiltinGeneric bg = LANG_BG_NONE;
+      if (lang_type_is_builtin_generic(expected, &bg) &&
+          bg == LANG_BG_CHAN && expected->n_generic_args == 1) {
+        elem = expected->generic_args[0];
+      }
+    }
+    if (elem == NULL) {
+      sema_error(s, e->span, "E0201",
+                 "cannot infer channel element type; write chan_new[T](cap) "
+                 "or annotate the destination type");
+      return NULL;
+    }
+    if (!sema_type_is_send(s, elem, 0)) {
+      char eb[128];
+      lang_type_format(elem, eb, sizeof(eb));
+      sema_error(s, e->span, "E0200",
+                 "channel element type '%s' does not satisfy Send", eb);
+      return NULL;
+    }
+    if (!sema_type_is_chan_elem(s, elem)) {
+      char eb[128];
+      lang_type_format(elem, eb, sizeof(eb));
+      sema_error(s, e->span, "E0200",
+                 "channel element type '%s' must be an integer, bool, or "
+                 "handle", eb);
+      return NULL;
+    }
+    return sema_special_named(s, "chan", elem, e->span);
+  }
+  if (strcmp(name, "chan_send") == 0 || strcmp(name, "chan_try_send") == 0) {
+    if (n != 2) {
+      sema_error(s, e->span, "E0201", "'%s' expects 2 arguments", name);
+      return NULL;
+    }
+    LangType *ct = check_expr(s, e->as.call.args[0], NULL);
+    if (ct == NULL) {
+      return NULL;
+    }
+    LangType *elem = sema_special_arg(s, ct, LANG_BG_CHAN, name,
+                                      e->as.call.args[0]->span);
+    if (elem == NULL) {
+      return NULL;
+    }
+    LangType *vt = check_expr(s, e->as.call.args[1], elem);
+    if (vt == NULL) {
+      return NULL;
+    }
+    if (!sema_check_expected(s, elem, vt, e->as.call.args[1]->span,
+                             "channel value type mismatch")) {
+      return NULL;
+    }
+    return b;
+  }
+  if (strcmp(name, "chan_send_timeout") == 0) {
+    if (n != 3) {
+      sema_error(s, e->span, "E0201", "'chan_send_timeout' expects 3 arguments");
+      return NULL;
+    }
+    LangType *ct = check_expr(s, e->as.call.args[0], NULL);
+    if (ct == NULL) {
+      return NULL;
+    }
+    LangType *elem = sema_special_arg(s, ct, LANG_BG_CHAN, name,
+                                      e->as.call.args[0]->span);
+    if (elem == NULL) {
+      return NULL;
+    }
+    LangType *vt = check_expr(s, e->as.call.args[1], elem);
+    if (vt == NULL || !sema_check_expected(s, elem, vt,
+                                           e->as.call.args[1]->span,
+                                           "channel value type mismatch")) {
+      return NULL;
+    }
+    LangType *nt85 = check_expr(s, e->as.call.args[2], i64);
+    if (nt85 == NULL) {
+      return NULL;
+    }
+    if (!sema_type_is_integer_kind(nt85)) {
+      sema_error(s, e->as.call.args[2]->span, "E0200",
+                 "timeout must be an integer nanosecond value");
+      return NULL;
+    }
+    return b;
+  }
+  if (strcmp(name, "chan_recv") == 0) {
+    if (n != 1) {
+      sema_error(s, e->span, "E0201", "'chan_recv' expects 1 argument");
+      return NULL;
+    }
+    LangType *ct = check_expr(s, e->as.call.args[0], NULL);
+    if (ct == NULL) {
+      return NULL;
+    }
+    return sema_special_arg(s, ct, LANG_BG_CHAN, name,
+                            e->as.call.args[0]->span);
+  }
+  if (strcmp(name, "chan_try_recv") == 0 ||
+      strcmp(name, "chan_recv_timeout") == 0) {
+    int timed = strcmp(name, "chan_recv_timeout") == 0;
+    size_t wantn = timed ? 3u : 2u;
+    if (n != wantn) {
+      sema_error(s, e->span, "E0201", "'%s' expects %zu arguments", name,
+                 wantn);
+      return NULL;
+    }
+    LangType *ct = check_expr(s, e->as.call.args[0], NULL);
+    if (ct == NULL) {
+      return NULL;
+    }
+    LangType *elem = sema_special_arg(s, ct, LANG_BG_CHAN, name,
+                                      e->as.call.args[0]->span);
+    if (elem == NULL) {
+      return NULL;
+    }
+    size_t out_idx = timed ? 2u : 1u;
+    if (timed) {
+      LangType *tt = check_expr(s, e->as.call.args[1], i64);
+      if (tt == NULL) {
+        return NULL;
+      }
+      if (!sema_type_is_integer_kind(tt)) {
+        sema_error(s, e->as.call.args[1]->span, "E0200",
+                   "timeout must be an integer nanosecond value");
+        return NULL;
+      }
+    }
+    LangExpr *out = e->as.call.args[out_idx];
+    if (out->kind != LANG_EXPR_IDENT) {
+      sema_error(s, out->span, "E0200",
+                 "'%s' output argument must be a variable name", name);
+      return NULL;
+    }
+    SemaSymbol *osym = find_value_symbol(s, out->as.ident.name);
+    if (osym == NULL || osym->kind != SYM_VAR) {
+      sema_error(s, out->span, "E0200",
+                 "'%s' output argument '%s' must be a local variable", name,
+                 out->as.ident.name);
+      return NULL;
+    }
+    LangType *ot = out->type != NULL ? out->type : osym->type;
+    out->type = ot;
+    if (ot == NULL ||
+        !sema_check_expected(s, elem, ot, out->span,
+                             "receive destination type mismatch")) {
+      return NULL;
+    }
+    return b;
+  }
+  if (strcmp(name, "chan_close") == 0 || strcmp(name, "chan_destroy") == 0) {
+    if (n != 1) {
+      sema_error(s, e->span, "E0201", "'%s' expects 1 argument", name);
+      return NULL;
+    }
+    LangType *ct = check_expr(s, e->as.call.args[0], NULL);
+    if (ct == NULL) {
+      return NULL;
+    }
+    if (sema_special_arg(s, ct, LANG_BG_CHAN, name,
+                         e->as.call.args[0]->span) == NULL) {
+      return NULL;
+    }
+    return b;
+  }
+  if (strcmp(name, "mutex_new") == 0 || strcmp(name, "rwlock_new") == 0) {
+    if (n != 0) {
+      sema_error(s, e->span, "E0201", "'%s' expects no arguments", name);
+      return NULL;
+    }
+    int is_mutex = strcmp(name, "mutex_new") == 0;
+    LangType *payload = nt == 1 ? targs[0] : NULL;
+    if (payload == NULL) {
+      LangBuiltinGeneric bg = LANG_BG_NONE;
+      if (lang_type_is_builtin_generic(expected, &bg) &&
+          bg == (is_mutex ? LANG_BG_MUTEX : LANG_BG_RWLOCK) &&
+          expected->n_generic_args == 1) {
+        payload = expected->generic_args[0];
+      }
+    }
+    if (payload == NULL) {
+      sema_error(s, e->span, "E0201",
+                 "cannot infer payload type for '%s'; write %s[T]() or "
+                 "annotate the destination type",
+                 name, is_mutex ? "mutex_new" : "rwlock_new");
+      return NULL;
+    }
+    if (!sema_type_is_send(s, payload, 0)) {
+      char pb[128];
+      lang_type_format(payload, pb, sizeof(pb));
+      sema_error(s, e->span, "E0200",
+                 "payload type '%s' does not satisfy Send", pb);
+      return NULL;
+    }
+    return sema_special_named(s, is_mutex ? "mutex" : "rwlock", payload,
+                              e->span);
+  }
+  if (strcmp(name, "mutex_lock") == 0 || strcmp(name, "mutex_trylock") == 0 ||
+      strcmp(name, "mutex_unlock") == 0 ||
+      strcmp(name, "mutex_destroy") == 0) {
+    if (n != 1) {
+      sema_error(s, e->span, "E0201", "'%s' expects 1 argument", name);
+      return NULL;
+    }
+    LangType *mt = check_expr(s, e->as.call.args[0], NULL);
+    if (mt == NULL) {
+      return NULL;
+    }
+    if (sema_special_arg(s, mt, LANG_BG_MUTEX, name,
+                         e->as.call.args[0]->span) == NULL) {
+      return NULL;
+    }
+    return b;
+  }
+  if (strcmp(name, "mutex_lock_timeout") == 0) {
+    if (n != 2) {
+      sema_error(s, e->span, "E0201", "'mutex_lock_timeout' expects 2 arguments");
+      return NULL;
+    }
+    LangType *mt = check_expr(s, e->as.call.args[0], NULL);
+    if (mt == NULL || sema_special_arg(s, mt, LANG_BG_MUTEX, name,
+                                       e->as.call.args[0]->span) == NULL) {
+      return NULL;
+    }
+    LangType *tt = check_expr(s, e->as.call.args[1], i64);
+    if (tt == NULL) {
+      return NULL;
+    }
+    if (!sema_type_is_integer_kind(tt)) {
+      sema_error(s, e->as.call.args[1]->span, "E0200",
+                 "timeout must be an integer nanosecond value");
+      return NULL;
+    }
+    return b;
+  }
+  if (strncmp(name, "rwlock_", 7) == 0) {
+    int timed = strstr(name, "_timeout") != NULL;
+    size_t wantn = timed ? 2u : 1u;
+    if (n != wantn) {
+      sema_error(s, e->span, "E0201", "'%s' expects %zu argument(s)", name,
+                 wantn);
+      return NULL;
+    }
+    LangType *rt = check_expr(s, e->as.call.args[0], NULL);
+    if (rt == NULL || sema_special_arg(s, rt, LANG_BG_RWLOCK, name,
+                                       e->as.call.args[0]->span) == NULL) {
+      return NULL;
+    }
+    if (timed) {
+      LangType *tt = check_expr(s, e->as.call.args[1], i64);
+      if (tt == NULL) {
+        return NULL;
+      }
+      if (!sema_type_is_integer_kind(tt)) {
+        sema_error(s, e->as.call.args[1]->span, "E0200",
+                   "timeout must be an integer nanosecond value");
+        return NULL;
+      }
+    }
+    return b;
+  }
+  if (strcmp(name, "atomic_new") == 0) {
+    if (n != 1) {
+      sema_error(s, e->span, "E0201", "'atomic_new' expects 1 argument");
+      return NULL;
+    }
+    LangType *payload = nt == 1 ? targs[0] : NULL;
+    if (payload == NULL) {
+      LangBuiltinGeneric bg = LANG_BG_NONE;
+      if (lang_type_is_builtin_generic(expected, &bg) &&
+          bg == LANG_BG_ATOMIC && expected->n_generic_args == 1) {
+        payload = expected->generic_args[0];
+      }
+    }
+    LangType *init = check_expr(s, e->as.call.args[0], payload);
+    if (init == NULL) {
+      return NULL;
+    }
+    if (payload == NULL) {
+      payload = init;
+    } else if (!sema_check_expected(s, payload, init,
+                                    e->as.call.args[0]->span,
+                                    "atomic initializer type mismatch")) {
+      return NULL;
+    }
+    if (!sema_type_is_integer_kind(payload) &&
+        payload->kind != LANG_TYPE_BOOL) {
+      char pb[128];
+      lang_type_format(payload, pb, sizeof(pb));
+      sema_error(s, e->span, "E0200",
+                 "atomic[T] requires an integer or bool payload, found '%s'",
+                 pb);
+      return NULL;
+    }
+    return sema_special_named(s, "atomic", payload, e->span);
+  }
+  if (strcmp(name, "atomic_load") == 0 ||
+      strcmp(name, "atomic_store") == 0 ||
+      strcmp(name, "atomic_swap") == 0 ||
+      strcmp(name, "atomic_fetch_add") == 0 ||
+      strcmp(name, "atomic_fetch_sub") == 0 ||
+      strcmp(name, "atomic_fetch_and") == 0 ||
+      strcmp(name, "atomic_fetch_or") == 0 ||
+      strcmp(name, "atomic_fetch_xor") == 0 ||
+      strcmp(name, "atomic_cas") == 0) {
+    int is_load = strcmp(name, "atomic_load") == 0;
+    int is_cas = strcmp(name, "atomic_cas") == 0;
+    size_t wantn = is_load ? 2u : (is_cas ? 4u : 3u);
+    if (n != wantn) {
+      sema_error(s, e->span, "E0201", "'%s' expects %zu arguments", name,
+                 wantn);
+      return NULL;
+    }
+    LangType *at = check_expr(s, e->as.call.args[0], NULL);
+    if (at == NULL) {
+      return NULL;
+    }
+    LangType *payload = sema_special_arg(s, at, LANG_BG_ATOMIC, name,
+                                         e->as.call.args[0]->span);
+    if (payload == NULL) {
+      return NULL;
+    }
+    if (!is_load) {
+      size_t vstart = 1;
+      size_t vend = is_cas ? 3u : 2u;
+      for (size_t i = vstart; i < vend; i++) {
+        LangType *vt = check_expr(s, e->as.call.args[i], payload);
+        if (vt == NULL ||
+            !sema_check_expected(s, payload, vt, e->as.call.args[i]->span,
+                                 "atomic value type mismatch")) {
+          return NULL;
+        }
+      }
+    }
+    LangType *ord = check_expr(s, e->as.call.args[wantn - 1u], i64);
+    if (ord == NULL) {
+      return NULL;
+    }
+    if (!sema_type_is_integer_kind(ord)) {
+      sema_error(s, e->as.call.args[wantn - 1u]->span, "E0200",
+                 "atomic ordering must be an integer (0=Relaxed, 1=Acquire, "
+                 "2=Release, 3=AcqRel, 4=SeqCst)");
+      return NULL;
+    }
+    if (is_load) {
+      return payload;
+    }
+    if (strcmp(name, "atomic_store") == 0) {
+      return b;
+    }
+    return payload;
+  }
+  if (strcmp(name, "join") == 0 || strcmp(name, "cancel") == 0) {
+    if (n != 1) {
+      sema_error(s, e->span, "E0201", "'%s' expects 1 argument", name);
+      return NULL;
+    }
+    LangType *tt = check_expr(s, e->as.call.args[0], NULL);
+    if (tt == NULL) {
+      return NULL;
+    }
+    if (sema_special_arg(s, tt, LANG_BG_TASK, name,
+                         e->as.call.args[0]->span) == NULL) {
+      return NULL;
+    }
+    return b;
+  }
+  if (strcmp(name, "join_timeout") == 0) {
+    if (n != 2) {
+      sema_error(s, e->span, "E0201", "'join_timeout' expects 2 arguments");
+      return NULL;
+    }
+    LangType *tt = check_expr(s, e->as.call.args[0], NULL);
+    if (tt == NULL || sema_special_arg(s, tt, LANG_BG_TASK, name,
+                                       e->as.call.args[0]->span) == NULL) {
+      return NULL;
+    }
+    LangType *nt85 = check_expr(s, e->as.call.args[1], i64);
+    if (nt85 == NULL) {
+      return NULL;
+    }
+    if (!sema_type_is_integer_kind(nt85)) {
+      sema_error(s, e->as.call.args[1]->span, "E0200",
+                 "timeout must be an integer nanosecond value");
+      return NULL;
+    }
+    return b;
+  }
+  if (strcmp(name, "task_cancelled") == 0 || strcmp(name, "task_yield") == 0) {
+    if (n != 0) {
+      sema_error(s, e->span, "E0201", "'%s' expects no arguments", name);
+      return NULL;
+    }
+    return b;
+  }
+  if (strcmp(name, "sleep_ns") == 0) {
+    if (n != 1) {
+      sema_error(s, e->span, "E0201", "'sleep_ns' expects 1 argument");
+      return NULL;
+    }
+    LangType *tt = check_expr(s, e->as.call.args[0], i64);
+    if (tt == NULL) {
+      return NULL;
+    }
+    if (!sema_type_is_integer_kind(tt)) {
+      sema_error(s, e->as.call.args[0]->span, "E0200",
+                 "sleep duration must be an integer nanosecond value");
+      return NULL;
+    }
+    return b;
+  }
+  if (strcmp(name, "monotonic_ns") == 0) {
+    if (n != 0) {
+      sema_error(s, e->span, "E0201", "'monotonic_ns' expects no arguments");
+      return NULL;
+    }
+    (void)u64;
+    return i64;
+  }
+  return NULL;
 }
 
 static const LangItem *sema_find_impl_method(Sema *s, const LangType *recv,
@@ -1667,6 +2343,20 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         }
         break;
       }
+      if (e->as.call.callee != NULL &&
+          e->as.call.callee->kind == LANG_EXPR_IDENT) {
+        const char *cname = e->as.call.callee->as.ident.name;
+        if (find_value_symbol(s, cname) == NULL) {
+          LangType *cb = sema_check_concurrency_call(s, e, cname, expected);
+          if (cb != NULL) {
+            result = cb;
+            break;
+          }
+          if (s->failed) {
+            return NULL;
+          }
+        }
+      }
       LangType **targs = e->as.call.type_args;
       size_t n_targs = e->as.call.n_type_args;
       for (size_t i = 0; i < n_targs; i++) {
@@ -2228,6 +2918,60 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       result = tt;
       break;
     }
+    case LANG_EXPR_SPAWN: {
+      LangExpr *inner = e->as.spawn.call;
+      if (inner == NULL || inner->kind != LANG_EXPR_CALL ||
+          inner->as.call.callee == NULL ||
+          inner->as.call.callee->kind != LANG_EXPR_IDENT) {
+        sema_error(s, e->span, "E0001",
+                   "'spawn' expects a direct function call, e.g. spawn f(x)");
+        return NULL;
+      }
+      const char *fname = inner->as.call.callee->as.ident.name;
+      SemaSymbol *fsym = find_value_symbol(s, fname);
+      if (fsym == NULL || fsym->kind != SYM_FN || fsym->item == NULL ||
+          fsym->item->kind != LANG_ITEM_FN ||
+          fsym->item->as.fn.body == NULL) {
+        sema_error(s, inner->as.call.callee->span, "E0200",
+                   "'spawn' target '%s' must be a non-extern function with a "
+                   "body", fname != NULL ? fname : "?");
+        return NULL;
+      }
+      if (inner->as.call.n_args > 1) {
+        sema_error(s, e->span, "E0201",
+                   "'spawn' supports at most 1 argument (scalar move)");
+        return NULL;
+      }
+      LangType *rt = check_expr(s, inner, NULL);
+      if (rt == NULL) {
+        return NULL;
+      }
+      if (inner->as.call.n_args == 1) {
+        LangType *at = inner->as.call.args[0]->type;
+        LangBuiltinGeneric bg = LANG_BG_NONE;
+        int ok = at != NULL &&
+                 (lang_type_is_integer(at) ||
+                  at->kind == LANG_TYPE_BOOL ||
+                  lang_type_is_builtin_generic(at, &bg));
+        if (!ok) {
+          char ab[128];
+          lang_type_format(at, ab, sizeof(ab));
+          sema_error(s, inner->as.call.args[0]->span, "E0200",
+                     "'spawn' argument must be an integer, bool, or handle, "
+                     "found '%s'", ab);
+          return NULL;
+        }
+      }
+      if (!sema_type_is_send(s, rt, 0)) {
+        char rb[128];
+        lang_type_format(rt, rb, sizeof(rb));
+        sema_error(s, e->span, "E0200",
+                   "task return type '%s' does not satisfy Send", rb);
+        return NULL;
+      }
+      result = sema_special_named(s, "Task", rt, e->span);
+      break;
+    }
     case LANG_EXPR_TRY: {
       if (s->defer_depth > 0 || s->drop_depth > 0) {
         sema_error(s, e->span, "E0200",
@@ -2723,6 +3467,8 @@ static int check_stmt(Sema *s, LangStmt *st) {
       s->unchecked_depth--;
       return ok;
     }
+    case LANG_STMT_SCOPE:
+      return check_block(s, st->as.scope_stmt.body, 1);
     case LANG_STMT_MATCH: {
       LangType *scrut = check_expr(s, st->as.match_stmt.scrutinee, NULL);
       if (scrut == NULL) {

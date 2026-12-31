@@ -348,3 +348,41 @@ tests = [
   "tests/unit/test_vm.c",
   "tests/unit/test_ir.c",
 ]
+
+
+[[feature]]
+id = "concurrency-channels"
+status = "accepted"
+spec = "spec/concurrency.md"
+section = "§10.7"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/concurrency_core.lore",
+  "tests/conformance/err_concurrency_chan_str.lore",
+  "tests/runtime/test_concurrency.py",
+]
+
+[[feature]]
+id = "concurrency-tasks-scope"
+status = "accepted"
+spec = "spec/concurrency.md"
+section = "§10.1"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/concurrency_core.lore",
+  "tests/conformance/err_concurrency_spawn_arg.lore",
+  "tests/conformance/err_concurrency_arity.lore",
+  "tests/runtime/test_concurrency.py",
+]
+
+[[feature]]
+id = "concurrency-sync-types"
+status = "accepted"
+spec = "spec/concurrency.md"
+section = "§10.8"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/concurrency_core.lore",
+  "tests/conformance/err_concurrency_non_send.lore",
+  "tests/runtime/test_concurrency.py",
+]

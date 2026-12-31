@@ -75,7 +75,8 @@ block           = "{" , { statement } , "}" ;
 
 statement       = decl_stmt | expr_stmt | if_stmt | match_stmt
                 | while_stmt | for_stmt | loop_stmt | return_stmt
-                | break_stmt | continue_stmt | defer_stmt | unchecked_stmt ;
+                | break_stmt | continue_stmt | defer_stmt | unchecked_stmt
+                | "scope" , block ;
 
 decl_stmt       = type , IDENT , [ "=" , expr ] , ";" ;
 expr_stmt       = expr , ";" ;
@@ -102,7 +103,8 @@ cast            = unary , { "as" , type } ;
 call_args       = "(" , [ expr , { "," , expr } ] , ")" ;
 index           = "[" , expr , "]" ;
 primary         = literal | IDENT | path | "(" , expr , ")"
-                | "{" , expr , "}" | block ;
+                | "{" , expr , "}" | block
+                | "spawn" , IDENT , call_args ;
 
 binary_op       = "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^"
                 | "<<" | ">>" | "==" | "!=" | "<" | "<=" | ">" | ">="

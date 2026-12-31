@@ -75,6 +75,49 @@ typedef struct Binding {
   struct Binding *next;
 } Binding;
 
+typedef struct VmMsg {
+  uint64_t bits;
+  struct VmMsg *next;
+} VmMsg;
+
+typedef struct VmChan {
+  VmMsg *head;
+  VmMsg *tail;
+  int closed;
+  uint64_t cap;
+  size_t count;
+  const LangType *elem_type;
+} VmChan;
+
+typedef struct VmLock {
+  int kind; /* 0 mutex, 1 rwlock */
+  int readers;
+  int writer;
+} VmLock;
+
+typedef struct VmAtomic {
+  const LangType *elem_type;
+  uint64_t value;
+} VmAtomic;
+
+typedef struct VmTask {
+  const LangItem *fn;
+  Value arg;
+  int has_arg;
+  int state; /* 0 new, 1 running, 2 done */
+  int canceled;
+  int joined;
+  const LangStmt *scope_owner;
+  struct VmTask *next;
+} VmTask;
+
+typedef struct VmScopeFrame {
+  struct VmScopeFrame *prev;
+  VmTask **tasks;
+  size_t n_tasks;
+  size_t cap_tasks;
+} VmScopeFrame;
+
 typedef struct LangVm {
   const LangModule *mod;
   const char *path;
@@ -110,6 +153,10 @@ typedef struct LangVm {
   void **allocs;
   size_t n_allocs;
   size_t cap_allocs;
+  VmTask *tasks;
+  VmTask *current_task;
+  VmScopeFrame *scope_top;
+  uint64_t clock_ns;
 } LangVm;
 
 typedef enum Flow {
@@ -717,6 +764,14 @@ static int langtype_to_vkind(const LangType *t, VKind *out) {
     case LANG_TYPE_ARRAY:
       *out = VK_ARRAY;
       return 1;
+    case LANG_TYPE_NAMED: {
+      LangBuiltinGeneric bg = LANG_BG_NONE;
+      if (lang_type_is_builtin_generic(t, &bg)) {
+        *out = VK_U64;
+        return 1;
+      }
+      return 0;
+    }
     default:
       return 0;
   }
@@ -863,6 +918,13 @@ static int vm_coerce(LangVm *vm, Value *v, const LangType *raw_t,
       return 0;
     }
     case LANG_TYPE_NAMED: {
+      LangBuiltinGeneric bg = LANG_BG_NONE;
+      if (lang_type_is_builtin_generic(t, &bg)) {
+        if (v->kind == VK_U64) {
+          return 0;
+        }
+        break;
+      }
       const char *name = path_last(&t->path);
       const LangItem *it = find_item_any(vm, name);
       if (it == NULL) {
@@ -1775,6 +1837,699 @@ fail:
   return -1;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Concurrency runtime (deterministic VM emulation)                    */
+/* ------------------------------------------------------------------ */
+
+static Value vm_scalar_from_bits(LangVm *vm, const LangType *raw_t,
+                                 uint64_t bits) {
+  const LangType *t = resolve_type(vm, raw_t);
+  Value v;
+  memset(&v, 0, sizeof(v));
+  if (t == NULL) {
+    v.kind = VK_U64;
+    v.as.u = bits;
+    return v;
+  }
+  if (t->kind == LANG_TYPE_BOOL) {
+    v.kind = VK_BOOL;
+    v.as.b = bits != 0u ? 1 : 0;
+    return v;
+  }
+  VKind k = VK_U64;
+  if (langtype_to_vkind(t, &k)) {
+    if (k == VK_BOOL) {
+      v.kind = VK_BOOL;
+      v.as.b = bits != 0u ? 1 : 0;
+      return v;
+    }
+    return int_from_bits(k, bits);
+  }
+  v.kind = VK_U64;
+  v.as.u = bits;
+  return v;
+}
+
+static Value vm_default_scalar(LangVm *vm, const LangType *raw_t) {
+  return vm_scalar_from_bits(vm, raw_t, 0u);
+}
+
+static int vm_validate_ordering(LangVm *vm, uint64_t ord, int is_load,
+                                int is_store) {
+  if (ord == 0u || ord == 4u) {
+    return 1;
+  }
+  if (is_load && ord == 1u) {
+    return 1;
+  }
+  if (is_store && ord == 2u) {
+    return 1;
+  }
+  if (!is_load && !is_store && (ord == 1u || ord == 2u || ord == 3u)) {
+    return 1;
+  }
+  vm_error(vm, "E0200", (LangSpan){0}, "invalid atomic ordering %llu",
+           (unsigned long long)ord);
+  return 0;
+}
+
+static VmTask *vm_task_find(LangVm *vm, uint64_t handle) {
+  if (handle == 0u) {
+    return NULL;
+  }
+  VmTask *want = (VmTask *)(uintptr_t)handle;
+  for (VmTask *t = vm->tasks; t != NULL; t = t->next) {
+    if (t == want) {
+      return t;
+    }
+  }
+  return NULL;
+}
+
+static int vm_run_task(LangVm *vm, VmTask *t) {
+  if (t == NULL || t->state == 2 || t->state == 1) {
+    return 0;
+  }
+  t->state = 1;
+  VmTask *saved = vm->current_task;
+  vm->current_task = t;
+  Value args[1];
+  Value ret = unit_value();
+  size_t nargs = 0;
+  if (t->has_arg) {
+    args[0] = t->arg;
+    nargs = 1;
+  }
+  int rc = invoke_function(vm, t->fn, NULL, args, nargs, &ret);
+  vm->current_task = saved;
+  t->state = 2;
+  return rc;
+}
+
+static int vm_drain_pending(LangVm *vm) {
+  for (;;) {
+    if (vm->aborted) {
+      return -1;
+    }
+    VmTask *pick = NULL;
+    for (VmTask *t = vm->tasks; t != NULL; t = t->next) {
+      if (t->state == 0) {
+        pick = t;
+        break;
+      }
+    }
+    if (pick == NULL) {
+      return 0;
+    }
+    if (vm_run_task(vm, pick) != 0) {
+      return -1;
+    }
+  }
+}
+
+static int vm_scope_push(LangVm *vm, VmScopeFrame *frame) {
+  frame->prev = vm->scope_top;
+  frame->tasks = NULL;
+  frame->n_tasks = 0;
+  frame->cap_tasks = 0;
+  vm->scope_top = frame;
+  return 0;
+}
+
+static int vm_scope_track(LangVm *vm, VmTask *t) {
+  VmScopeFrame *f = vm->scope_top;
+  if (f == NULL) {
+    return 0;
+  }
+  if (f->n_tasks == f->cap_tasks) {
+    size_t nc = f->cap_tasks == 0 ? 8u : f->cap_tasks * 2u;
+    VmTask **grown =
+        (VmTask **)realloc(f->tasks, nc * sizeof(VmTask *));
+    if (grown == NULL) {
+      vm_oom(vm);
+      return -1;
+    }
+    f->tasks = grown;
+    f->cap_tasks = nc;
+  }
+  f->tasks[f->n_tasks++] = t;
+  return 0;
+}
+
+static int vm_scope_exit(LangVm *vm, VmScopeFrame *frame) {
+  vm->scope_top = frame->prev;
+  int rc = vm_drain_pending(vm);
+  for (size_t i = 0; i < frame->n_tasks; i++) {
+    if (frame->tasks[i] != NULL) {
+      frame->tasks[i]->joined = 1;
+    }
+  }
+  free(frame->tasks);
+  frame->tasks = NULL;
+  frame->n_tasks = 0;
+  frame->cap_tasks = 0;
+  return rc;
+}
+
+static int vm_spawn_task(LangVm *vm, const LangItem *fn, int has_arg,
+                         const Value *arg, uint64_t *out_handle) {
+  VmTask *t = (VmTask *)vm_alloc(vm, sizeof(VmTask));
+  if (t == NULL) {
+    return -1;
+  }
+  memset(t, 0, sizeof(*t));
+  t->fn = fn;
+  t->has_arg = has_arg;
+  if (has_arg && arg != NULL) {
+    t->arg = *arg;
+  }
+  t->state = 0;
+  VmTask *tail = vm->tasks;
+  if (tail == NULL) {
+    vm->tasks = t;
+  } else {
+    while (tail->next != NULL) {
+      tail = tail->next;
+    }
+    tail->next = t;
+  }
+  if (vm_scope_track(vm, t) != 0) {
+    return -1;
+  }
+  *out_handle = (uint64_t)(uintptr_t)t;
+  return 0;
+}
+
+static int vm_eval_arg(LangVm *vm, const LangExpr *e, Value *out) {
+  int rc = eval_expr(vm, e, NULL, out);
+  if (rc == EVAL_OK) {
+    return 0;
+  }
+  if (rc == EVAL_FLOW) {
+    return 1;
+  }
+  return -1;
+}
+
+static const LangType *vm_generic_arg_of(const LangType *t) {
+  if (t == NULL) {
+    return NULL;
+  }
+  LangBuiltinGeneric bg = LANG_BG_NONE;
+  if (lang_type_is_builtin_generic(t, &bg) && t->n_generic_args == 1) {
+    return t->generic_args[0];
+  }
+  return NULL;
+}
+
+static const LangType *vm_call_type_arg(const LangExpr *e, size_t idx,
+                                        const LangType *expect,
+                                        const char *expect_name) {
+  if (e != NULL && idx < e->as.call.n_type_args &&
+      e->as.call.type_args != NULL) {
+    return e->as.call.type_args[idx];
+  }
+  if (expect != NULL && expect->kind == LANG_TYPE_NAMED &&
+      expect->path.count == 1 && expect->path.parts != NULL &&
+      expect_name != NULL && expect->path.parts[0] != NULL &&
+      strcmp(expect->path.parts[0], expect_name) == 0 &&
+      expect->n_generic_args == 1) {
+    return expect->generic_args[0];
+  }
+  return NULL;
+}
+
+static int vm_eval_concurrency(LangVm *vm, const char *name,
+                               const LangExpr *e, const LangType *expect,
+                               Value *out, int *handled) {
+  *handled = 0;
+  size_t n = e->as.call.n_args;
+  *handled = 1;
+  if (strcmp(name, "chan_new") == 0) {
+    Value capv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &capv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    (void)capv;
+    VmChan *c = (VmChan *)vm_alloc(vm, sizeof(VmChan));
+    if (c == NULL) {
+      return EVAL_ABORT;
+    }
+    memset(c, 0, sizeof(*c));
+    const LangType *elem = vm_call_type_arg(e, 0, expect, "chan");
+    if (elem == NULL) {
+      elem = vm_generic_arg_of(expect);
+    }
+    c->elem_type = elem;
+    c->cap = vk_is_int(capv.kind) ? capv.as.u : 0u;
+    out->kind = VK_U64;
+    out->as.u = (uint64_t)(uintptr_t)c;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "chan_send") == 0 || strcmp(name, "chan_try_send") == 0 ||
+      strcmp(name, "chan_send_timeout") == 0) {
+    Value chv, valv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &chv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    rc = vm_eval_arg(vm, e->as.call.args[1], &valv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    if (strcmp(name, "chan_send_timeout") == 0) {
+      Value tv;
+      rc = vm_eval_arg(vm, e->as.call.args[2], &tv);
+      if (rc != 0) {
+        return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+      }
+    }
+    VmChan *c = (VmChan *)(uintptr_t)chv.as.u;
+    if (c == NULL || c->closed) {
+      out->kind = VK_BOOL;
+      out->as.b = 0;
+      return EVAL_OK;
+    }
+    int is_try = strcmp(name, "chan_try_send") == 0;
+    if (c->cap > 0 && (uint64_t)c->count >= c->cap) {
+      if (!is_try) {
+        if (vm_drain_pending(vm) != 0) {
+          return EVAL_ABORT;
+        }
+      }
+      if (c->cap > 0 && (uint64_t)c->count >= c->cap) {
+        out->kind = VK_BOOL;
+        out->as.b = 0;
+        return EVAL_OK;
+      }
+    }
+    VmMsg *m = (VmMsg *)vm_alloc(vm, sizeof(VmMsg));
+    if (m == NULL) {
+      return EVAL_ABORT;
+    }
+    m->bits = valv.as.u;
+    m->next = NULL;
+    if (c->tail != NULL) {
+      c->tail->next = m;
+    } else {
+      c->head = m;
+    }
+    c->tail = m;
+    c->count++;
+    out->kind = VK_BOOL;
+    out->as.b = 1;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "chan_recv") == 0) {
+    Value chv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &chv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    VmChan *c = (VmChan *)(uintptr_t)chv.as.u;
+    if (c == NULL) {
+      *out = vm_default_scalar(vm, expect);
+      return EVAL_OK;
+    }
+    if (c->head == NULL) {
+      if (vm_drain_pending(vm) != 0) {
+        return EVAL_ABORT;
+      }
+    }
+    if (c->head == NULL) {
+      *out = vm_default_scalar(vm, c->elem_type != NULL ? c->elem_type
+                                                        : expect);
+      return EVAL_OK;
+    }
+    VmMsg *m = c->head;
+    c->head = m->next;
+    if (c->head == NULL) {
+      c->tail = NULL;
+    }
+    if (c->count > 0) {
+      c->count--;
+    }
+    *out = vm_scalar_from_bits(vm, c->elem_type != NULL ? c->elem_type
+                                                        : expect,
+                               m->bits);
+    return EVAL_OK;
+  }
+  if (strcmp(name, "chan_try_recv") == 0 ||
+      strcmp(name, "chan_recv_timeout") == 0) {
+    int timed = strcmp(name, "chan_recv_timeout") == 0;
+    Value chv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &chv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    if (timed) {
+      Value tv;
+      rc = vm_eval_arg(vm, e->as.call.args[1], &tv);
+      if (rc != 0) {
+        return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+      }
+    }
+    const LangExpr *oute = e->as.call.args[timed ? 2u : 1u];
+    VmChan *c = (VmChan *)(uintptr_t)chv.as.u;
+    if (c == NULL) {
+      out->kind = VK_BOOL;
+      out->as.b = 0;
+      return EVAL_OK;
+    }
+    if (c->head == NULL && (timed || strcmp(name, "chan_recv_timeout") == 0)) {
+      if (vm_drain_pending(vm) != 0) {
+        return EVAL_ABORT;
+      }
+    }
+    if (c->head == NULL) {
+      out->kind = VK_BOOL;
+      out->as.b = 0;
+      return EVAL_OK;
+    }
+    VmMsg *m = c->head;
+    c->head = m->next;
+    if (c->head == NULL) {
+      c->tail = NULL;
+    }
+    if (c->count > 0) {
+      c->count--;
+    }
+    Binding *b = oute->kind == LANG_EXPR_IDENT
+                     ? lookup_binding(vm, oute->as.ident.name)
+                     : NULL;
+    if (b == NULL) {
+      vm_error(vm, "E0200", oute->span,
+               "receive output variable is not bound");
+      return EVAL_ABORT;
+    }
+    const LangType *ot = c->elem_type != NULL ? c->elem_type
+                                              : (b->decl_type != NULL
+                                                     ? b->decl_type
+                                                     : oute->type);
+    b->val = vm_scalar_from_bits(vm, ot, m->bits);
+    out->kind = VK_BOOL;
+    out->as.b = 1;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "chan_close") == 0 || strcmp(name, "chan_destroy") == 0) {
+    Value chv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &chv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    VmChan *c = (VmChan *)(uintptr_t)chv.as.u;
+    if (c != NULL) {
+      c->closed = 1;
+    }
+    out->kind = VK_BOOL;
+    out->as.b = c != NULL ? 1 : 0;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "mutex_new") == 0 || strcmp(name, "rwlock_new") == 0) {
+    VmLock *l = (VmLock *)vm_alloc(vm, sizeof(VmLock));
+    if (l == NULL) {
+      return EVAL_ABORT;
+    }
+    memset(l, 0, sizeof(*l));
+    l->kind = strcmp(name, "mutex_new") == 0 ? 0 : 1;
+    out->kind = VK_U64;
+    out->as.u = (uint64_t)(uintptr_t)l;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "mutex_lock") == 0 || strcmp(name, "mutex_trylock") == 0 ||
+      strcmp(name, "mutex_unlock") == 0 ||
+      strcmp(name, "mutex_destroy") == 0) {
+    Value hv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &hv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    VmLock *l = hv.kind == VK_U64 ? (VmLock *)(uintptr_t)hv.as.u : NULL;
+    int ok = 0;
+    if (l != NULL) {
+      if (strcmp(name, "mutex_unlock") == 0) {
+        ok = l->writer != 0;
+        l->writer = 0;
+      } else if (strcmp(name, "mutex_destroy") == 0) {
+        ok = l->writer == 0;
+      } else if (l->writer == 0) {
+        l->writer = 1;
+        ok = 1;
+      }
+    }
+    out->kind = VK_BOOL;
+    out->as.b = ok;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "mutex_lock_timeout") == 0) {
+    Value hv, tv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &hv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    rc = vm_eval_arg(vm, e->as.call.args[1], &tv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    VmLock *l = hv.kind == VK_U64 ? (VmLock *)(uintptr_t)hv.as.u : NULL;
+    int ok = 0;
+    if (l != NULL && l->writer == 0) {
+      l->writer = 1;
+      ok = 1;
+    }
+    out->kind = VK_BOOL;
+    out->as.b = ok;
+    return EVAL_OK;
+  }
+  if (strncmp(name, "rwlock_", 7) == 0) {
+    Value hv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &hv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    if (strstr(name, "_timeout") != NULL && n > 1) {
+      Value tv;
+      rc = vm_eval_arg(vm, e->as.call.args[1], &tv);
+      if (rc != 0) {
+        return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+      }
+    }
+    VmLock *l = hv.kind == VK_U64 ? (VmLock *)(uintptr_t)hv.as.u : NULL;
+    int ok = 0;
+    if (l != NULL) {
+      int is_read = strstr(name, "read") != NULL;
+      int is_unlock = strstr(name, "unlock") != NULL;
+      if (is_unlock) {
+        if (is_read) {
+          if (l->readers > 0) {
+            l->readers--;
+            ok = 1;
+          }
+        } else if (l->writer != 0) {
+          l->writer = 0;
+          ok = 1;
+        }
+      } else if (strstr(name, "destroy") != NULL) {
+        ok = l->readers == 0 && l->writer == 0;
+      } else if (is_read) {
+        if (l->writer == 0) {
+          l->readers++;
+          ok = 1;
+        }
+      } else if (l->writer == 0 && l->readers == 0) {
+        l->writer = 1;
+        ok = 1;
+      }
+    }
+    out->kind = VK_BOOL;
+    out->as.b = ok;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "atomic_new") == 0) {
+    Value initv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &initv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    VmAtomic *a = (VmAtomic *)vm_alloc(vm, sizeof(VmAtomic));
+    if (a == NULL) {
+      return EVAL_ABORT;
+    }
+    const LangType *at = vm_call_type_arg(e, 0, expect, "atomic");
+    if (at == NULL) {
+      at = vm_generic_arg_of(expect);
+    }
+    a->elem_type = at;
+    a->value = initv.as.u;
+    out->kind = VK_U64;
+    out->as.u = (uint64_t)(uintptr_t)a;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "atomic_load") == 0 ||
+      strcmp(name, "atomic_store") == 0 ||
+      strcmp(name, "atomic_swap") == 0 ||
+      strcmp(name, "atomic_fetch_add") == 0 ||
+      strcmp(name, "atomic_fetch_sub") == 0 ||
+      strcmp(name, "atomic_fetch_and") == 0 ||
+      strcmp(name, "atomic_fetch_or") == 0 ||
+      strcmp(name, "atomic_fetch_xor") == 0 ||
+      strcmp(name, "atomic_cas") == 0) {
+    Value av;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &av);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    int is_load = strcmp(name, "atomic_load") == 0;
+    int is_store = strcmp(name, "atomic_store") == 0;
+    int is_cas = strcmp(name, "atomic_cas") == 0;
+    Value vals[2];
+    size_t nv = is_load ? 0u : (is_cas ? 2u : 1u);
+    for (size_t i = 0; i < nv; i++) {
+      rc = vm_eval_arg(vm, e->as.call.args[1u + i], &vals[i]);
+      if (rc != 0) {
+        return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+      }
+    }
+    Value ordv;
+    rc = vm_eval_arg(vm, e->as.call.args[n - 1u], &ordv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    if (!vm_validate_ordering(vm, ordv.as.u, is_load, is_store)) {
+      return EVAL_ABORT;
+    }
+    VmAtomic *a = (VmAtomic *)(uintptr_t)av.as.u;
+    if (a == NULL) {
+      vm_error(vm, "E0200", e->span, "invalid atomic handle");
+      return EVAL_ABORT;
+    }
+    uint64_t old = a->value;
+    if (is_load) {
+      *out = vm_scalar_from_bits(vm, a->elem_type != NULL ? a->elem_type
+                                                          : expect,
+                                 old);
+      return EVAL_OK;
+    }
+    if (is_store) {
+      a->value = vals[0].as.u;
+      out->kind = VK_BOOL;
+      out->as.b = 1;
+      return EVAL_OK;
+    }
+    if (strcmp(name, "atomic_swap") == 0) {
+      a->value = vals[0].as.u;
+    } else if (strcmp(name, "atomic_fetch_add") == 0) {
+      a->value = old + vals[0].as.u;
+    } else if (strcmp(name, "atomic_fetch_sub") == 0) {
+      a->value = old - vals[0].as.u;
+    } else if (strcmp(name, "atomic_fetch_and") == 0) {
+      a->value = old & vals[0].as.u;
+    } else if (strcmp(name, "atomic_fetch_or") == 0) {
+      a->value = old | vals[0].as.u;
+    } else if (strcmp(name, "atomic_fetch_xor") == 0) {
+      a->value = old ^ vals[0].as.u;
+    } else if (is_cas) {
+      if (old == vals[0].as.u) {
+        a->value = vals[1].as.u;
+      }
+    }
+    *out = vm_scalar_from_bits(vm, a->elem_type != NULL ? a->elem_type
+                                                        : expect,
+                               old);
+    return EVAL_OK;
+  }
+  if (strcmp(name, "join") == 0 || strcmp(name, "cancel") == 0) {
+    Value hv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &hv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    VmTask *t = hv.kind == VK_U64 ? vm_task_find(vm, hv.as.u) : NULL;
+    if (t == NULL) {
+      out->kind = VK_BOOL;
+      out->as.b = 0;
+      return EVAL_OK;
+    }
+    if (strcmp(name, "cancel") == 0) {
+      t->canceled = 1;
+      out->kind = VK_BOOL;
+      out->as.b = 1;
+      return EVAL_OK;
+    }
+    if (t->joined) {
+      out->kind = VK_BOOL;
+      out->as.b = 0;
+      return EVAL_OK;
+    }
+    if (vm_run_task(vm, t) != 0) {
+      return EVAL_ABORT;
+    }
+    t->joined = 1;
+    out->kind = VK_BOOL;
+    out->as.b = t->canceled ? 0 : 1;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "join_timeout") == 0) {
+    Value hv, tv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &hv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    rc = vm_eval_arg(vm, e->as.call.args[1], &tv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    VmTask *t = hv.kind == VK_U64 ? vm_task_find(vm, hv.as.u) : NULL;
+    if (t == NULL || t->joined) {
+      out->kind = VK_BOOL;
+      out->as.b = 0;
+      return EVAL_OK;
+    }
+    if (vm_run_task(vm, t) != 0) {
+      return EVAL_ABORT;
+    }
+    t->joined = 1;
+    out->kind = VK_BOOL;
+    out->as.b = t->canceled ? 0 : 1;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "task_cancelled") == 0) {
+    out->kind = VK_BOOL;
+    out->as.b = vm->current_task != NULL && vm->current_task->canceled;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "task_yield") == 0) {
+    if (vm_drain_pending(vm) != 0) {
+      return EVAL_ABORT;
+    }
+    out->kind = VK_BOOL;
+    out->as.b = 1;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "sleep_ns") == 0) {
+    Value tv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &tv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    if (vk_is_int(tv.kind)) {
+      vm->clock_ns += tv.as.u;
+    }
+    out->kind = VK_BOOL;
+    out->as.b = 1;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "monotonic_ns") == 0) {
+    out->kind = VK_I64;
+    out->as.u = vm->clock_ns;
+    return EVAL_OK;
+  }
+  *handled = 0;
+  return EVAL_OK;
+}
+
 /* ------------------------------------------------------------------ */
 /* Indexing / places                                                   */
 /* ------------------------------------------------------------------ */
@@ -2539,6 +3294,12 @@ static int vm_value_matches_type(LangVm *vm, const LangType *raw_t,
   if (t == NULL || v == NULL) {
     return 0;
   }
+  {
+    LangBuiltinGeneric bg = LANG_BG_NONE;
+    if (lang_type_is_builtin_generic(t, &bg)) {
+      return v->kind == VK_U64;
+    }
+  }
   if (v->kind == VK_STRUCT) {
     return t->kind == LANG_TYPE_NAMED && t->path.count > 0 &&
            t->path.parts != NULL && v->as.st.decl != NULL &&
@@ -2677,7 +3438,8 @@ static const LangItem *vm_find_impl_method(LangVm *vm, const Value *recv,
   return found;
 }
 
-static int eval_call(LangVm *vm, const LangExpr *e, Value *out) {
+static int eval_call(LangVm *vm, const LangExpr *e, const LangType *expect,
+                     Value *out) {
   const LangExpr *callee = e->as.call.callee;
   size_t nargs = e->as.call.n_args;
 
@@ -2884,6 +3646,14 @@ static int eval_call(LangVm *vm, const LangExpr *e, Value *out) {
       }
     }
     return invoke_function(vm, fn, e, args, nargs, out);
+  }
+
+  {
+    int handled = 0;
+    int crc = vm_eval_concurrency(vm, name, e, expect, out, &handled);
+    if (handled) {
+      return crc;
+    }
   }
 
   Builtin bi = builtin_id(name);
@@ -3269,7 +4039,7 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
       return EVAL_OK;
     }
     case LANG_EXPR_CALL: {
-      int rc = eval_call(vm, e, out);
+      int rc = eval_call(vm, e, expect, out);
       return rc == EVAL_FLOW ? EVAL_FLOW : (rc == 0 ? EVAL_OK : EVAL_ABORT);
     }
     case LANG_EXPR_INDEX: {
@@ -3428,6 +4198,40 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
       vm->error_exit = 1;
       vm->pending_flow = FLOW_RETURN;
       return EVAL_FLOW;
+    }
+    case LANG_EXPR_SPAWN: {
+      const LangExpr *call = e->as.spawn.call;
+      if (call == NULL || call->kind != LANG_EXPR_CALL ||
+          call->as.call.callee == NULL ||
+          call->as.call.callee->kind != LANG_EXPR_IDENT) {
+        vm_error(vm, "E0200", e->span, "malformed spawn expression");
+        return EVAL_ABORT;
+      }
+      const char *fname = call->as.call.callee->as.ident.name;
+      const LangItem *fn = find_item(vm, fname, LANG_ITEM_FN);
+      if (fn == NULL || fn->as.fn.body == NULL) {
+        vm_error(vm, "E0100", e->span,
+                 "spawn target '%s' is not a function with a body", fname);
+        return EVAL_ABORT;
+      }
+      int has_arg = call->as.call.n_args == 1;
+      Value arg;
+      memset(&arg, 0, sizeof(arg));
+      if (has_arg) {
+        int rc = eval_expr(vm, call->as.call.args[0], NULL, &arg);
+        if (rc != EVAL_OK) {
+          return rc;
+        }
+      }
+      uint64_t handle = 0;
+      if (vm_spawn_task(vm, fn, has_arg, has_arg ? &arg : NULL, &handle) !=
+          0) {
+        return EVAL_ABORT;
+      }
+      memset(out, 0, sizeof(*out));
+      out->kind = VK_U64;
+      out->as.u = handle;
+      return EVAL_OK;
     }
     case LANG_EXPR_COALESCE: {
       Value v;
@@ -4063,6 +4867,16 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
     }
     case LANG_STMT_DEFER:
       return FLOW_NORMAL;
+    case LANG_STMT_SCOPE: {
+      VmScopeFrame frame;
+      vm_scope_push(vm, &frame);
+      Flow f = exec_block(vm, st->as.scope_stmt.body);
+      int src = vm_scope_exit(vm, &frame);
+      if (src != 0 || vm->aborted) {
+        return FLOW_ABORT;
+      }
+      return f;
+    }
     case LANG_STMT_MATCH: {
       Value scrut;
       int rc = eval_expr(vm, st->as.match_stmt.scrutinee, NULL, &scrut);

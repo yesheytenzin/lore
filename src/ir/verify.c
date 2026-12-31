@@ -433,6 +433,14 @@ static int check_function_structure(const LangIrModule *m, size_t fi,
           v_issue(&c, i, "string index %u out of range", (unsigned)in->a);
         }
         break;
+      case LIR_FN_ADDR:
+        if (in->type != LIR_T_U64) {
+          v_issue(&c, i, "fn.addr requires type u64");
+        }
+        if (in->a >= m->n_funcs) {
+          v_issue(&c, i, "function index %u out of range", (unsigned)in->a);
+        }
+        break;
       case LIR_LOAD_LOCAL:
       case LIR_STORE_LOCAL:
         if (in->a >= fn->n_locals) {
@@ -686,6 +694,7 @@ static int check_function_dataflow(VerifyCtx *c) {
       case LIR_PUSH_BOOL:
       case LIR_PUSH_F64:
       case LIR_PUSH_STR:
+      case LIR_FN_ADDR:
         if (!v_push(c, &cur, in->type, pos)) {
           ok = -1;
         }

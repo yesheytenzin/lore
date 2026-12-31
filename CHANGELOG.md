@@ -9,6 +9,13 @@ scaffold version and date.
 
 ### Added
 
+- Concurrency core slice (checklist #76/#77/#79/#81): built-in `chan[T]`,
+  `mutex[T]`, `atomic[T]`, `rwlock[T]`, and `Task[T]` source types;
+  `spawn`/`join`/`cancel`/`scope` structured tasks; blocking/try/timed channel
+  operations; mutex/rwlock/atomic built-ins; deterministic VM emulation plus
+  direct x86-64 `--runtime=shared` lowering over the ABI v5 runtime, with
+  Send/scalar diagnostics, conformance fixtures, and `test_concurrency.py`
+  VM/native parity coverage (remaining gaps listed in spec/concurrency.md §10.0).
 - Generic monomorphization (checklist #19/#20/#21/#30): generic function,
   struct and enum declarations are instantiated lazily by a new frontend pass
   (`src/frontend/mono.c`) into concrete, deterministic mangled items keyed by

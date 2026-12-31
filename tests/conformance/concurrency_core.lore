@@ -1,0 +1,46 @@
+// test: concurrency core syntax checks (chan/Task/mutex/rwlock/atomic, scope/spawn)
+// expect-exit: 0
+fn worker(ch: chan[i32]) -> i32 {
+  chan_send(ch, 1);
+  return 0;
+}
+fn main() -> i32 {
+  chan[i32] ch = chan_new[i32](1);
+  scope {
+    spawn worker(ch);
+  }
+  i32 v = 0;
+  bool ok = chan_try_recv(ch, v);
+  ok = chan_send(ch, v);
+  i32 r = chan_recv(ch);
+  ok = chan_recv_timeout(ch, 0, v);
+  ok = chan_send_timeout(ch, r, 0);
+  ok = chan_close(ch);
+  Task[i32] t = spawn worker(ch);
+  ok = join(t);
+  ok = join_timeout(t, 0);
+  ok = cancel(t);
+  mutex[i32] m = mutex_new[i32]();
+  ok = mutex_lock(m);
+  ok = mutex_trylock(m);
+  ok = mutex_unlock(m);
+  ok = mutex_lock_timeout(m, 0);
+  ok = mutex_destroy(m);
+  rwlock[i32] rw = rwlock_new[i32]();
+  ok = rwlock_read_trylock(rw);
+  ok = rwlock_write_trylock(rw);
+  ok = rwlock_read_unlock(rw);
+  ok = rwlock_write_lock(rw);
+  ok = rwlock_write_unlock(rw);
+  atomic[i32] a = atomic_new[i32](0);
+  i32 x = atomic_load(a, 0);
+  ok = atomic_store(a, x, 2);
+  x = atomic_fetch_add(a, 1, 4);
+  x = atomic_swap(a, x, 4);
+  x = atomic_cas(a, 0, 1, 4);
+  ok = task_yield();
+  ok = task_cancelled();
+  ok = sleep_ns(0);
+  i64 now = monotonic_ns();
+  return 0;
+}

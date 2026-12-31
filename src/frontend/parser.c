@@ -1186,6 +1186,29 @@ static LangExpr *parse_unary(Parser *p) {
   if (!depth_push(p, tok)) {
     return NULL;
   }
+  if (tok_is_ident(p, tok, "spawn") &&
+      peek_at(p, 1)->kind == LANG_TOK_IDENT) {
+    advance(p); /* contextual `spawn` */
+    LangExpr *inner = parse_postfix(p);
+    if (inner == NULL) {
+      depth_pop(p);
+      return NULL;
+    }
+    if (inner->kind != LANG_EXPR_CALL) {
+      parse_error_at(p, peek(p), "E0001",
+                     "'spawn' expects a function call, e.g. spawn f(x)");
+      depth_pop(p);
+      return NULL;
+    }
+    LangExpr *e = new_expr(p, LANG_EXPR_SPAWN,
+                           span_join(tok_span(tok), inner->span));
+    depth_pop(p);
+    if (e == NULL) {
+      return NULL;
+    }
+    e->as.spawn.call = inner;
+    return parse_cast_suffix(p, e);
+  }
   LangUnaryOp op;
   int is_unary = 1;
   int consume_mut_after_amp = 0;
@@ -1747,7 +1770,15 @@ static int looks_like_local_decl(Parser *p) {
   if (i >= p->n_tokens) {
     return 0;
   }
-  return p->tokens[i].kind == LANG_TOK_IDENT;
+  if (p->tokens[i].kind != LANG_TOK_IDENT) {
+    return 0;
+  }
+  i++;
+  if (i >= p->n_tokens) {
+    return 0;
+  }
+  return p->tokens[i].kind == LANG_TOK_SEMI ||
+         p->tokens[i].kind == LANG_TOK_EQ;
 }
 
 static LangStmt *parse_if_stmt(Parser *p, const LangToken *if_tok) {
@@ -2127,6 +2158,22 @@ static LangStmt *parse_stmt(Parser *p) {
       parse_error_at(p, tok, "E0002", "unexpected token ';'");
       break;
     default: {
+      if (tok_is_ident(p, tok, "scope") &&
+          peek_at(p, 1)->kind == LANG_TOK_LBRACE) {
+        advance(p); /* contextual `scope` */
+        LangBlock *body = parse_block(p);
+        if (body == NULL) {
+          break;
+        }
+        LangStmt *st = new_stmt(
+            p, LANG_STMT_SCOPE, span_join(tok_span(tok), body->span));
+        if (st == NULL) {
+          break;
+        }
+        st->as.scope_stmt.body = body;
+        result = st;
+        break;
+      }
       if (looks_like_local_decl(p)) {
         LangType *type = parse_type(p);
         if (type == NULL) {

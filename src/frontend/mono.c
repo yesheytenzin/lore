@@ -910,6 +910,10 @@ static LangExpr *clone_expr(Mono *m, const LangExpr *e, const LangItem *owner,
       ne->as.coalesce.rhs =
           clone_expr(m, e->as.coalesce.rhs, owner, args, n_args);
       break;
+    case LANG_EXPR_SPAWN:
+      ne->as.spawn.call =
+          clone_expr(m, e->as.spawn.call, owner, args, n_args);
+      break;
   }
   return ne;
 }
@@ -997,6 +1001,10 @@ static LangStmt *clone_stmt(Mono *m, const LangStmt *st, const LangItem *owner,
           clone_expr(m, st->as.unchecked_stmt.requires, owner, args, n_args);
       ns->as.unchecked_stmt.body =
           clone_block(m, st->as.unchecked_stmt.body, owner, args, n_args);
+      break;
+    case LANG_STMT_SCOPE:
+      ns->as.scope_stmt.body =
+          clone_block(m, st->as.scope_stmt.body, owner, args, n_args);
       break;
     case LANG_STMT_BREAK:
     case LANG_STMT_CONTINUE:
@@ -1679,6 +1687,7 @@ static LangType *infer_expr_type(Mono *m, Env *env, LangExpr *e) {
     case LANG_EXPR_BLOCK:
     case LANG_EXPR_TRY:
     case LANG_EXPR_COALESCE:
+    case LANG_EXPR_SPAWN:
       return e->type;
     case LANG_EXPR_ASSIGN:
       return infer_expr_type(m, env, e->as.assign.target);
@@ -1874,6 +1883,9 @@ static void rewrite_stmt(Mono *m, Env *env, LangStmt *st) {
     case LANG_STMT_UNCHECKED:
       rewrite_expr(m, env, st->as.unchecked_stmt.requires, NULL);
       rewrite_block(m, env, st->as.unchecked_stmt.body);
+      break;
+    case LANG_STMT_SCOPE:
+      rewrite_block(m, env, st->as.scope_stmt.body);
       break;
     case LANG_STMT_BREAK:
     case LANG_STMT_CONTINUE:
@@ -2305,6 +2317,9 @@ static void rewrite_expr(Mono *m, Env *env, LangExpr *e,
     case LANG_EXPR_COALESCE:
       rewrite_expr(m, env, e->as.coalesce.lhs, NULL);
       rewrite_expr(m, env, e->as.coalesce.rhs, NULL);
+      break;
+    case LANG_EXPR_SPAWN:
+      rewrite_expr(m, env, e->as.spawn.call, NULL);
       break;
   }
   if (e->type == NULL) {

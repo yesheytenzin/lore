@@ -110,6 +110,7 @@ typedef enum LangIrOp {
   LIR_PUSH_BOOL, /* u64 0/1, type = BOOL */
   LIR_PUSH_F64,  /* f64 value, type = F64 */
   LIR_PUSH_STR,  /* a = string index, type = STR */
+  LIR_FN_ADDR,   /* a = function index, type = U64; pushes function address */
   LIR_LOAD_LOCAL,  /* a = local index, type = local type */
   LIR_STORE_LOCAL, /* a = local index, type = local type; pops value */
   LIR_LOAD_GLOBAL, /* a = global index, type = global type */
