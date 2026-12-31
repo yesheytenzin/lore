@@ -1970,7 +1970,8 @@ static void test_range_proof_joins_and_local_guards(void) {
       "  return s;\n"
       "}\n"
       "fn main() -> i32 {\n"
-      "  return diamond_ok(true) + local_guard() + dyn_bound(3) + widened();\n"
+      "  return overrun() + diamond(true) + diamond_ok(true) +\n"
+      "         local_guard() + dyn_bound(3) + widened();\n"
       "}\n";
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);

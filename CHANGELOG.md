@@ -9,6 +9,18 @@ scaffold version and date.
 
 ### Added
 
+- Range-proof soundness and optimizer elision: shared `lang_ir_range_proof_compute`
+  now joins incoming intervals on CFG edges (hull) instead of intersecting them,
+  widens growing loop variables at join-point thresholds before type limits,
+  drops all proofs if block stack shapes disagree, and adds local-vs-local
+  guards (`i < n`), disequality guards, value-preserving casts, signed positive
+  division/remainder ranges, and literal string lengths. The optimizer removes
+  assertions/contracts proven always-true (counted in `checks_elided`) and fixes
+  an SRA output-buffer bound. Widening is restricted to join points/self-loop
+  headers so single-predecessor loop bodies keep branch-refined bounds. Adds
+  unit regression/fixture coverage in `tests/unit/test_ssa.c` and
+  `tests/unit/test_ir.c`; `docs/fast-dev.md` documents the lattice.
+
 - String interpolation: `$"...{expr}..."` with `{{`/`}}` escapes and nested
   literals. The parser desugars it to `str_concat`; sema selects a formatter
   for `str`, `bool` and integer holes (other types are `E0200`) and links the

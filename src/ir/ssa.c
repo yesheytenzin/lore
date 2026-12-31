@@ -5662,8 +5662,17 @@ static int rp_compute_cfg(const LangIrModule *mod,
           edge_locals = ref_locals;
         }
         int ch = 0;
+        /* Widen only at join points (or self-loop headers). A block with a
+         * single non-self predecessor receives an already-refined state on
+         * every pass; widening it would push a growing induction variable
+         * straight to the type limit and discard the branch-refined bound. */
+        int target_widen = widen;
+        if (target_widen != 0 && cfg.blocks[s].n_preds == 1u &&
+            cfg.blocks[s].preds[0] != s) {
+          target_widen = 0;
+        }
         int rc = rp_state_merge(&states[s], fn, edge_locals, nl, tmp_stack,
-                                depth, widen, &thresholds, &ch);
+                                depth, target_widen, &thresholds, &ch);
         if (rc < 0) {
           failed = 1;
           break;
