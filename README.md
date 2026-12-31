@@ -147,7 +147,7 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] incremental multi-file driver: package/module graph, store cache, interface invalidation
 - [x] ownership/origin/linearity checker: E0301–E0306, `lang own`
 - [x] VM interpreter (`lang run`): traps R0001–R0004, exit 101
-- [x] IR + verifier + direct x86-64/ARM64 backends, copy-and-patch fast backend, and LLVM release pipeline (`lang build`, `--backend=direct|arm64|fast|llvm`, `--emit=ir|asm|obj|elf|pie`, `--min-size`, `--lto`, PGO/AutoFDO/BOLT, `lang link`)
+- [x] IR + verifier + direct x86-64/ARM64 backends, copy-and-patch fast backend (549 templates, 4-reg cache), and LLVM release pipeline (`lang build`, `--backend=direct|arm64|fast|llvm`, `--target=x86_64|aarch64`, `--emit=ir|asm|obj|elf|pie`, `--min-size`, `--lto`, PGO/AutoFDO/BOLT, `lang link`)
 - [x] contract/refinement verifier (`lang verify`): obligations + interval/linear analysis + waivers
 - [x] tools: fmt, lint (W0101 + suppression), fix (`unused-value`, `format`, `all`)
 - [x] package manager: manifest, lock, vendor, fetch, audit (`E0345`)
@@ -173,6 +173,8 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] Module privacy (`E0371`), `pub` interfaces, `self::`/`super::`, aliases, wildcards, and re-exports
 - [x] Fast backend relocatable objects/GAS assembly (`--emit=obj|asm`), R-only/RW segment separation, liveness DSE, RAX/RDX cache, fused templates and benchmark receipts; ARM64 hardware scalar FP/SIMD f64 lowering
 - [x] Direct per-function/constant ELF sections and `size_pass` compact `--min-size` executable layout
+- [x] LLVM ARM64 target builds (`--target=aarch64`, shared `librt_arm64.S`, freestanding clang/lld startup, QEMU tests)
+- [x] Full aggregate DWARF type DIEs, lexical block ranges, richer CFI and `.eh_frame_hdr`
 - [x] Built-in ELF linker CLI (`lang link`; archives, `--gc-sections`, `--icf`/`--min-size`, static PIE, `--shared` shared objects and `.so` inputs, detailed relocation diagnostics), ABI v5 `librt` concurrency runtime (x86-64 implementation linked by LLVM backend plus AArch64 Linux implementation with 143-symbol parity validated under QEMU; refcounted handles, guarded stacks, extended atomics/channels/rwlock/condvar/once, timed waits, cancellation wakeups, per-worker-queue work-stealing M:N task pool with pooled task stacks/TCBs, delayed tasks, timers, graceful shutdown, 65536-slot handles, pthread/TSan protocol harness), direct-vs-LLVM differential + reproducibility suites
 - [x] runtime contract checks (`requires`/`ensures`/`invariant`/`decreases`) with `R0004` across VM/IR/direct/ARM64/fast/LLVM; effects `needs`/`provide` checking (`E0370`)
 - [x] Payload-binding patterns (`Shape::Circle(r)`, `Option::Some(x)`, nested sub-patterns) and string literal patterns (escapes, deterministic byte equality) in grammar/parser/sema/ownership/IR/VM and direct/ARM64/fast/LLVM backends; immutable arm-scoped bindings with linearity checks; concrete Option/Result-shaped enums and prelude shims supported

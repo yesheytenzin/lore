@@ -298,6 +298,29 @@ scaffold version and date.
   65536-slot handle tables with slot-hint search; x64 + ARM64 parity and
   repeat stress verified.
 
+### Backend optimization/completeness pass (second)
+
+- Fast dev (`d6bc49a`): four-register operand cache (RAX/RDX/R8/R9 with
+  spill/reload + liveness DSE), memory-operand fused compare/branch, enum-tag
+  and local-load/op fusions, compare+setcc, test+branch; 350→549 templates and
+  benchmark receipts (`9899→7125` copies across 13 fixtures, -28.0%).
+- IR optimizer (`99a5ae1`): deterministic cross-block must-analysis constant
+  and copy propagation with budgets, `NOT`-branch inversion, expanded cleanup;
+  verifier/trap-parity/differential tests.
+- DWARF/unwind (`a32dd4e`): aggregate struct/array/enum/str/pointer type DIEs,
+  typed params/returns/locals, nested lexical block PC ranges, x86-64
+  callee-saved CFI offsets, validated `.eh_frame_hdr`; new `test_dwarf_info.py`
+  in gate.
+- Runtime (`ddf4139`): segregated exact size-class allocator bins with
+  splitting, channel payload allocation outside lock + waiter-gated futex
+  wakes, scheduler join/timer wake gating, 1 ms cancellation polls, allocator
+  stress/receipt tests.
+- LLVM ARM64 target (`9d0d791`): `--target x86_64|aarch64` / `--llvm-target`,
+  `librt_arm64.S` selection, freestanding aarch64 clang/lld startup stub,
+  deterministic bytes and QEMU execution when lld/qemu available; x86-64
+  pipeline unchanged.
+- Gate fixes (`9c05826`, `8dd3993`) and fast template count docs updated.
+
 ### Linus-style backend/codegen review fixes
 
 - Source paths now attach to `LangIrModule` and flow into deterministic
