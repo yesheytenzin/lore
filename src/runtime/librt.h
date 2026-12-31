@@ -31,11 +31,12 @@
  *   - lang_rt_fatal writes "lang: runtime error: msg\n" and exits 1.
  *   - ABI v5 makes tasks run on a bounded M:N worker pool (N worker OS
  *     threads, configurable via task_scheduler_init, default 4, max 64)
- *     with a futex-woken FIFO run queue, delayed tasks, per-task pooled
- *     guarded stacks, pooled task TCBs, explicit graceful scheduler
- *     shutdown, timer handles, and scheduler statistics.  Task handles,
- *     join/cancel semantics, and all v4 symbols are preserved; the
- *     task_spawn implementation change is why v5 is a breaking bump.
+ *     with per-worker FIFO local run queues and work stealing, delayed
+ *     tasks, per-task pooled guarded stacks, pooled task TCBs, explicit
+ *     graceful scheduler shutdown, timer handles, and scheduler
+ *     statistics.  Task handles, join/cancel semantics, and all v4
+ *     symbols are preserved; the task_spawn implementation change is why
+ *     v5 is a breaking bump.
  *     v4 implements the concurrency and timing surface: 8/16/32/64-bit
  *     atomics with explicit ordering validation, raw futex wait/wake,
  *     clone(2)-backed OS threads, futex mutexes, RwLocks, condvars, once,
@@ -45,12 +46,15 @@
  *     variants returning -ETIMEDOUT, thread cancellation
  *     (`lang_rt_thread_cancel`/`lang_rt_thread_cancelled`), cancellation-aware
  *     mutex/RwLock/condvar/channel/once/join waits returning -ECANCELED,
- *     and 4096-slot handle tables.  The allocator and frame/backtrace stack
- *     are thread-safe / thread-local.  Handles are non-negative opaque 64-bit
- *     tokens encoding a 4096-entry slot index (12 bits) plus a per-slot
- *     generation counter (so stale handles do not alias reused slots);
- *     negative results are Linux errno values (e.g. -22 = -EINVAL, -110 =
- *     -ETIMEDOUT, -125 = -ECANCELED).
+ *     and enlarged handle tables (4096 slots in v4/v5 base encoding, with
+ *     a compatible v5 extension to 65536 slots).  The allocator and
+ *     frame/backtrace stack are thread-safe / thread-local.  Handles are
+ *     non-negative opaque 64-bit tokens: low 12 bits hold slot[11:0],
+ *     bits 12..42 a 31-bit per-slot generation counter, and bits 43..46
+ *     hold slot[15:12] for the extended slots 4096..65535 (base slots
+ *     0..4095 encode exactly as in v4).  Stale handles never alias reused
+ *     slots; negative results are Linux errno values (e.g. -22 = -EINVAL,
+ *     -110 = -ETIMEDOUT, -125 = -ECANCELED).
  *   - Handle-table lookups take an internal table lock and acquire a
  *     temporary reference on the object; destroy/join unlink the slot and
  *     drop the table reference, and memory is freed only when the last
@@ -76,8 +80,11 @@ extern "C" {
 #define LANG_RT_ABI_VERSION_MAJOR 5u
 #define LANG_RT_ABI_VERSION_MINOR 0u
 
-/* Maximum live handles per concurrency subsystem (slot index bits = 12). */
-#define LANG_RT_HANDLE_SLOTS 4096u
+/* Maximum live handles per concurrency subsystem.  The base 4096 slots keep
+ * the v4 12-bit slot encoding; slots 4096..65535 extend it compatibly using
+ * tag bits 43..46 above the 31-bit generation (handles are opaque). */
+#define LANG_RT_HANDLE_SLOTS 65536u
+#define LANG_RT_HANDLE_BASE_SLOTS 4096u
 
 /* ABI v5 bounded task scheduler defaults/limits and stats layout size. */
 #define LANG_RT_TASK_DEFAULT_WORKERS 4u
@@ -150,7 +157,7 @@ typedef struct LangRtFrame {
  * offsets are part of the ABI and checked by the runtime/TSan tests).
  *   workers_configured  +0   configured worker count (default 4 if unset)
  *   worker_threads      +8   live scheduler worker OS threads
- *   queue_depth         +16  runnable tasks waiting in the FIFO queue
+ *   queue_depth         +16  runnable tasks waiting in local/stealable queues
  *   active_tasks        +24  tasks currently executing on workers
  *   delayed_tasks       +32  delayed tasks waiting for their deadline
  *   tasks_submitted     +40  tasks accepted since the last scheduler start
@@ -546,13 +553,15 @@ int64_t lang_rt_once_destroy(int64_t once);
 
 /* ABI v5 scheduler model: tasks are submitted to an N-worker OS-thread
  * pool (N = 4 by default, 1..64 via task_scheduler_init) and multiplexed
- * over those workers (M tasks on N workers).  Runnable tasks enter a
- * futex-woken FIFO queue; workers park on the queue futex when idle.
- * Each executing task runs on a guarded stack acquired from a bounded
- * reuse pool (512 KiB usable + 4 KiB PROT_NONE guard) and restores the
- * worker stack on return; task TCBs are also pooled/reused.  Tasks are
- * whole-run entry functions (no stackful suspension), so blocking inside
- * more tasks than there are workers can deadlock, just as with a bounded
+ * over those workers (M tasks on N workers).  Immediate submissions are
+ * appended round-robin to per-worker FIFO local queues; a worker pops its
+ * own FIFO first and then steals from peers' queues before scanning
+ * delayed/timer work, and workers park on a futex when idle.  Each
+ * executing task runs on a guarded stack acquired from a bounded reuse
+ * pool (512 KiB usable + 4 KiB PROT_NONE guard) and restores the worker
+ * stack on return; task TCBs are also pooled/reused.  Tasks are whole-run
+ * entry functions (no stackful suspension), so blocking inside more tasks
+ * than there are workers can still deadlock, just as with a bounded
  * blocking thread pool; size the pool for the number of concurrently
  * blocked tasks.  Delayed tasks and timer callbacks are driven by the
  * same worker pool. */

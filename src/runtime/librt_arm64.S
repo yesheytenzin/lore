@@ -55,7 +55,7 @@
 /* Monotonic clock + cancellable wait polling constants. */
 .equ CLOCK_MONOTONIC, 1
 .equ TIMER_ABSTIME, 1
-.equ WAIT_POLL_NS, 10000000 /* 10 ms cancellation poll interval */
+.equ WAIT_POLL_NS, 2000000 /* 2 ms cancellation poll slice */
 
 /* Raw Linux clone(2) flags for a shared-VM OS thread with a private TLS. */
 .equ CLONE_VM, 0x00000100
@@ -104,6 +104,7 @@
 .equ TASK_STACK_POOL_MAX, 64
 .equ TASK_TCB_POOL_MAX, 256
 .equ TASK_STATS_BYTES, 96
+.equ TASK_LQ_QWORDS, (3 * TASK_MAX_WORKERS)
 
 /* Timer object layout (allocated with lang_rt_alloc). */
 .equ TIMER_REF, 0
@@ -118,12 +119,17 @@
 .equ TIMER_RUNNING, 2
 .equ TIMER_DESTROYED, 3
 
-/* Fixed-size handle tables: 4096 entries x {ptr, generation}. */
-.equ MAX_HANDLES, 4096
+/* Handle tables: 65536 entries x {ptr, generation}.  Low 12 slot bits
+ * keep the ABI v4/v5 encoding; upper 4 slot bits live in bits 43..46
+ * above the 31-bit generation so base slots 0..4095 encode identically. */
+.equ MAX_HANDLES, 65536
 .equ HANDLE_ENTRY_BYTES, 16
 .equ HANDLE_TABLE_BYTES, (MAX_HANDLES * HANDLE_ENTRY_BYTES)
 .equ HANDLE_SLOT_BITS, 12
-.equ HANDLE_SLOT_MASK, (MAX_HANDLES - 1)
+.equ HANDLE_BASE_SLOTS, (1 << HANDLE_SLOT_BITS)
+.equ HANDLE_SLOT_MASK, (HANDLE_BASE_SLOTS - 1)
+.equ HANDLE_EXT_SHIFT, 43
+.equ HANDLE_EXT_MASK, 15
 
 /* Bounded channel layout (allocated with lang_rt_alloc). */
 .equ CHAN_REF, 0
@@ -271,6 +277,8 @@ lang_rt_heap_end:
     .zero 8
 lang_rt_free_head:
     .zero 8
+lang_rt_handle_hint:
+    .zero 8
 .balign 16
 lang_rt_main_tcb:
     .zero 4096
@@ -347,6 +355,15 @@ lang_rt_sched_tcb_cached:
     .zero 8
 .balign 8
 lang_rt_sched_worker_tcbs:
+    .zero 512
+lang_rt_sched_rr_next:
+    .zero 8
+/* Per-worker FIFO local run queues (work stealing) + global depth sum. */
+lang_rt_sched_lq_head:
+    .zero 512
+lang_rt_sched_lq_tail:
+    .zero 512
+lang_rt_sched_lq_depth:
     .zero 512
 
 /* --------------------------------------------------------------------- */
@@ -831,8 +848,13 @@ ENDF lang_rt_memset
     ret
 .Lspin_lock_busy:
     clrex
-    yield
+.Lspin_lock_poll:
+    ldr w2, [x0]
+    cbnz w2, .Lspin_lock_pause
     b .Lspin_lock_try
+.Lspin_lock_pause:
+    yield
+    b .Lspin_lock_poll
 
 .Lspin_unlock:
     stlr wzr, [x0]
@@ -962,22 +984,34 @@ ENDF lang_rt_memset
     mov x20, x1             /* object */
     LOAD_ADDR x0, lang_rt_handle_lock
     bl .Lspin_lock
-    mov x21, #0             /* slot index */
-    mov x22, x19            /* entry pointer */
+    LOAD_ADDR x1, lang_rt_handle_hint
+    ldr x21, [x1]
+    and x21, x21, #0xffff
+    mov x2, #0              /* scanned slots */
 .Lhi_loop:
-    cmp x21, #MAX_HANDLES
+    cmp x2, #MAX_HANDLES
     b.hs .Lhi_full
+    add x22, x19, x21, lsl #4
     ldr x23, [x22]
     cbz x23, .Lhi_found
-    add x22, x22, #HANDLE_ENTRY_BYTES
     add x21, x21, #1
+    and x21, x21, #0xffff
+    add x2, x2, #1
     b .Lhi_loop
 .Lhi_found:
+    add x23, x21, #1
+    and x23, x23, #0xffff
+    LOAD_ADDR x1, lang_rt_handle_hint
+    str x23, [x1]
     ldr x24, [x22, #8]      /* generation */
     str x20, [x22]
     mov x23, x24
     lsl x23, x23, #HANDLE_SLOT_BITS
-    orr x23, x23, x21       /* handle = (gen << 12) | slot */
+    ubfx x24, x21, #0, #HANDLE_SLOT_BITS
+    orr x23, x23, x24       /* low 12 bits: slot[11:0] */
+    lsr x24, x21, #HANDLE_SLOT_BITS
+    lsl x24, x24, #HANDLE_EXT_SHIFT
+    orr x23, x23, x24       /* bits 43..46: slot[15:12] */
     LOAD_ADDR x0, lang_rt_handle_lock
     bl .Lspin_unlock
     mov x0, x23
@@ -1004,13 +1038,18 @@ ENDF lang_rt_memset
     mov x19, x0             /* handle */
     mov x20, x1             /* table */
     tbnz x19, #63, .Lha_invalid
+    lsr x24, x19, #47       /* reject tag bits above slot/gen fields */
+    cbnz x24, .Lha_invalid
     LOAD_ADDR x0, lang_rt_handle_lock
     bl .Lspin_lock
     ubfx x21, x19, #0, #HANDLE_SLOT_BITS
+    ubfx x24, x19, #HANDLE_EXT_SHIFT, #4
+    orr x21, x21, x24, lsl #HANDLE_SLOT_BITS
     add x22, x20, x21, lsl #4
     ldr x23, [x22]          /* object */
     cbz x23, .Lha_unlock_invalid
     lsr x24, x19, #HANDLE_SLOT_BITS
+    ubfx x24, x24, #0, #31  /* requested generation */
     ldr x25, [x22, #8]
     ubfx x25, x25, #0, #31
     cmp x24, x25
@@ -1045,14 +1084,19 @@ ENDF lang_rt_memset
     mov x20, x1
     mov x21, x2
     tbnz x19, #63, .Lhu_invalid
+    lsr x24, x19, #47
+    cbnz x24, .Lhu_invalid
     LOAD_ADDR x0, lang_rt_handle_lock
     bl .Lspin_lock
     ubfx x22, x19, #0, #HANDLE_SLOT_BITS
+    ubfx x24, x19, #HANDLE_EXT_SHIFT, #4
+    orr x22, x22, x24, lsl #HANDLE_SLOT_BITS
     add x22, x20, x22, lsl #4
     ldr x23, [x22]
     cmp x23, x21
     b.ne .Lhu_unlock_invalid
     lsr x24, x19, #HANDLE_SLOT_BITS
+    ubfx x24, x24, #0, #31
     ldr x25, [x22, #8]
     ubfx x25, x25, #0, #31
     cmp x24, x25
@@ -4399,7 +4443,7 @@ ENDF lang_rt_task_cancelled
     str w1, [x20, #TCB_IS_WORKER]
     str xzr, [x20, #TCB_FRAME_COUNT]
     str xzr, [x20, #TCB_TASK_CUR]
-    str xzr, [x20, #TCB_NEXT]
+    str x19, [x20, #TCB_NEXT]  /* worker index (never run-queued) */
     str xzr, [x20, #TCB_DEADLINE]
     str xzr, [x20, #TCB_DELAY_NEXT]
     add x23, x21, #THREAD_STACK_TOTAL
@@ -4476,29 +4520,57 @@ ENDF lang_rt_task_cancelled
     stp x23, x24, [sp, #-16]!
     stp x25, x26, [sp, #-16]!
     mov x19, x0
+    ldr x26, [x19, #TCB_NEXT]  /* worker index (stable in worker TCB) */
 .Lwl_retry:
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_lock
     LOAD_ADDR x1, lang_rt_sched_shutdown
     ldr w2, [x1]
     cbnz w2, .Lwl_exit_locked
-    LOAD_ADDR x1, lang_rt_sched_queue_head
-    ldr x20, [x1]
-    cbz x20, .Lwl_check_delay
-    ldr x2, [x20, #TCB_NEXT]
-    str x2, [x1]
-    cbnz x2, .Lwl_qpoped
-    LOAD_ADDR x3, lang_rt_sched_queue_tail
-    str xzr, [x3]
+    /* Run-queue pop: own per-worker FIFO first, then steal from peers. */
+    LOAD_ADDR x1, lang_rt_sched_lq_head
+    ldr x20, [x1, x26, lsl #3]
+    cbnz x20, .Lwl_own_pop
+    LOAD_ADDR x1, lang_rt_sched_live_workers
+    ldr x2, [x1]
+    cmp x2, #1
+    b.ls .Lwl_check_delay
+    mov x3, #1
+.Lwl_steal_loop:
+    cmp x3, x2
+    b.hs .Lwl_check_delay
+    add x4, x26, x3
+    cmp x4, x2
+    b.lo .Lwl_steal_idx_ok
+    sub x4, x4, x2
+.Lwl_steal_idx_ok:
+    LOAD_ADDR x1, lang_rt_sched_lq_head
+    ldr x20, [x1, x4, lsl #3]
+    cbnz x20, .Lwl_lq_pop
+    add x3, x3, #1
+    b .Lwl_steal_loop
+.Lwl_own_pop:
+    mov x4, x26
+.Lwl_lq_pop:
+    ldr x5, [x20, #TCB_NEXT]
+    LOAD_ADDR x1, lang_rt_sched_lq_head
+    str x5, [x1, x4, lsl #3]
+    cbnz x5, .Lwl_qpoped
+    LOAD_ADDR x1, lang_rt_sched_lq_tail
+    str xzr, [x1, x4, lsl #3]
 .Lwl_qpoped:
+    LOAD_ADDR x1, lang_rt_sched_lq_depth
+    ldr x5, [x1, x4, lsl #3]
+    sub x5, x5, #1
+    str x5, [x1, x4, lsl #3]
     LOAD_ADDR x1, lang_rt_sched_queue_depth
-    ldr x2, [x1]
-    sub x2, x2, #1
-    str x2, [x1]
+    ldr x5, [x1]
+    sub x5, x5, #1
+    str x5, [x1]
     LOAD_ADDR x1, lang_rt_sched_active
-    ldr x2, [x1]
-    add x2, x2, #1
-    str x2, [x1]
+    ldr x5, [x1]
+    add x5, x5, #1
+    str x5, [x1]
     str xzr, [x20, #TCB_NEXT]
     b .Lwl_run_task
 .Lwl_check_delay:
@@ -4824,6 +4896,17 @@ ENDF lang_rt_task_cancelled
     str w2, [x1]
     LOAD_ADDR x1, lang_rt_sched_live_workers
     str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_rr_next
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_lq_head
+    mov x2, #0
+.Lsel_clr_lq:
+    cmp x2, #TASK_LQ_QWORDS
+    b.hs .Lsel_clr_lq_done
+    str xzr, [x1, x2, lsl #3]
+    add x2, x2, #1
+    b .Lsel_clr_lq
+.Lsel_clr_lq_done:
     mov x20, #0
 .Lsel_loop:
     cmp x20, x19
@@ -4962,19 +5045,38 @@ ENDF lang_rt_task_spawn_delayed
     mov x0, x22
     bl .Lref_inc
     cbnz x21, .Ltsc_delay_insert
-    str xzr, [x22, #TCB_NEXT]
-    LOAD_ADDR x1, lang_rt_sched_queue_tail
+    /* Select target local FIFO round-robin across live workers. */
+    LOAD_ADDR x1, lang_rt_sched_rr_next
+    ldr x24, [x1]
+    add x2, x24, #1
+    str x2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_live_workers
     ldr x2, [x1]
+    cbz x2, .Ltsc_lq_idx0
+    udiv x3, x24, x2
+    msub x24, x3, x2, x24
+    b .Ltsc_lq_have_idx
+.Ltsc_lq_idx0:
+    mov x24, #0
+.Ltsc_lq_have_idx:
+    lsl x24, x24, #3
+    str xzr, [x22, #TCB_NEXT]
+    LOAD_ADDR x1, lang_rt_sched_lq_tail
+    ldr x2, [x1, x24]
     cbz x2, .Ltsc_queue_empty
     str x22, [x2, #TCB_NEXT]
-    str x22, [x1]
+    str x22, [x1, x24]
     b .Ltsc_queue_done
 .Ltsc_queue_empty:
-    LOAD_ADDR x1, lang_rt_sched_queue_head
-    str x22, [x1]
-    LOAD_ADDR x1, lang_rt_sched_queue_tail
-    str x22, [x1]
+    LOAD_ADDR x1, lang_rt_sched_lq_head
+    str x22, [x1, x24]
+    LOAD_ADDR x1, lang_rt_sched_lq_tail
+    str x22, [x1, x24]
 .Ltsc_queue_done:
+    LOAD_ADDR x1, lang_rt_sched_lq_depth
+    ldr x2, [x1, x24]
+    add x2, x2, #1
+    str x2, [x1, x24]
     LOAD_ADDR x1, lang_rt_sched_queue_depth
     ldr x2, [x1]
     add x2, x2, #1
@@ -5329,6 +5431,17 @@ DEFUN lang_rt_task_scheduler_shutdown
     str xzr, [x1]
     LOAD_ADDR x1, lang_rt_sched_active
     str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_rr_next
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_lq_head
+    mov x2, #0
+.Lsh_clr_lq:
+    cmp x2, #TASK_LQ_QWORDS
+    b.hs .Lsh_clr_lq_done
+    str xzr, [x1, x2, lsl #3]
+    add x2, x2, #1
+    b .Lsh_clr_lq
+.Lsh_clr_lq_done:
     LOAD_ADDR x1, lang_rt_sched_shutdown
     str wzr, [x1]
     LOAD_ADDR x1, lang_rt_sched_stopping

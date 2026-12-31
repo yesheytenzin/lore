@@ -9,6 +9,7 @@
 #   o  ordering / join / timeout / cancel / self-join / delayed tasks
 #   t  timer create/arm/rearm/cancel/destroy semantics
 #   s  lazy default pool, shutdown timeout/drain, restart, cleanup
+#   w  deterministic work stealing, stress cycles, scheduler counters
 #
 # Build/run is driven by tests/runtime/test_librt.py.
 
@@ -28,6 +29,8 @@
     .ascii "timers-ok\n"
 .Lstr_shutdown_ok:
     .ascii "shutdown-ok\n"
+.Lstr_worksteal_ok:
+    .ascii "worksteal-ok\n"
 
 .section .text
 .globl _start
@@ -46,6 +49,8 @@ _start:
     je .Lmode_timers
     cmpl $0x73, %eax           /* 's' shutdown/restart */
     je .Lmode_shutdown
+    cmpl $0x77, %eax           /* 'w' work stealing/stress */
+    je .Lmode_worksteal
     jmp .Lusage
 
 .Lsuccess:
@@ -169,6 +174,10 @@ recv_worker:
 
 delayed_inc_worker:
     lock addq $1, delayed_counter(%rip)
+    ret
+
+tiny_inc_worker:
+    lock addq $1, steal_counter(%rip)
     ret
 
 shutdown_worker:
@@ -984,8 +993,226 @@ timer_cb:
     popq %rbx
     jmp .Lsuccess
 
+.Lmode_worksteal:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    movq $2, %rdi
+    call lang_rt_task_scheduler_init
+    testq %rax, %rax
+    jnz .Lfail
+
+    /* Deterministic stealing: gate task pins worker 0; round-robin
+     * submission puts half of the 16 tiny tasks in worker 0's local FIFO.
+     * Worker 1 must drain its own FIFO and then steal worker 0's queue while
+     * the gate remains blocked.  Without stealing this times out at 8. */
+    movq $0, gate_ready(%rip)
+    movq $0, gate_flag(%rip)
+    movq $0, steal_counter(%rip)
+    leaq gate_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12            /* gate handle */
+    leaq gate_ready(%rip), %rdi
+    movl $1, %esi
+    call wait_ge
+    testq %rax, %rax
+    jz .Lfail
+    xorl %r13d, %r13d
+.Lws_spawn:
+    cmpq $16, %r13
+    jae .Lws_spawned
+    leaq tiny_inc_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    leaq steal_handles(%rip), %rcx
+    movq %rax, (%rcx,%r13,8)
+    incq %r13
+    jmp .Lws_spawn
+.Lws_spawned:
+    leaq steal_counter(%rip), %rdi
+    movl $16, %esi
+    call wait_ge
+    testq %rax, %rax
+    jz .Lfail
+    cmpq $0, gate_flag(%rip)   /* gate must still be blocked */
+    jne .Lfail
+    movq $1, gate_flag(%rip)
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    xorl %r13d, %r13d
+.Lws_join:
+    cmpq $16, %r13
+    jae .Lws_joined
+    leaq steal_handles(%rip), %rcx
+    movq (%rcx,%r13,8), %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    incq %r13
+    jmp .Lws_join
+.Lws_joined:
+    cmpq $16, steal_counter(%rip)
+    jne .Lfail
+
+    /* Performance/counter snapshot: 17 submitted/completed, drained queues,
+     * exactly two stacks created (gate + tiny task concurrent) and reused. */
+    leaq stats_buf(%rip), %rdi
+    movl $96, %esi
+    call lang_rt_task_scheduler_stats
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rax
+    cmpq $2, 0(%rax)           /* workers_configured */
+    jne .Lfail
+    cmpq $2, 8(%rax)           /* worker_threads */
+    jne .Lfail
+    cmpq $0, 16(%rax)          /* queue_depth */
+    jne .Lfail
+    cmpq $0, 24(%rax)          /* active_tasks */
+    jne .Lfail
+    cmpq $0, 32(%rax)          /* delayed_tasks */
+    jne .Lfail
+    cmpq $17, 40(%rax)         /* tasks_submitted */
+    jne .Lfail
+    cmpq $17, 48(%rax)         /* tasks_completed */
+    jne .Lfail
+    cmpq $2, 56(%rax)          /* task_stacks_cached */
+    jne .Lfail
+    cmpq $2, 64(%rax)          /* task_stacks_created */
+    jne .Lfail
+    cmpq $0, 72(%rax)          /* task_tcbs_cached > 0 */
+    je .Lfail
+
+    xorl %edi, %edi
+    call lang_rt_task_scheduler_shutdown
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rdi
+    movl $96, %esi
+    call lang_rt_task_scheduler_stats
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rax
+    cmpq $0, 8(%rax)           /* worker_threads gone */
+    jne .Lfail
+    cmpq $0, 56(%rax)          /* stack pool drained */
+    jne .Lfail
+    cmpq $0, 72(%rax)          /* TCB pool drained */
+    jne .Lfail
+    cmpq $17, 40(%rax)
+    jne .Lfail
+    cmpq $17, 48(%rax)
+    jne .Lfail
+
+    /* Repeat stress: 5 shutdown/restart cycles x 40 tasks, checking run
+     * counters reset per start, exact completion, bounded stack reuse, and
+     * clean pool drain after each shutdown. */
+    movl $5, %r14d
+.Lws_cycle:
+    movq $0, steal_counter(%rip)
+    movq $2, %rdi
+    call lang_rt_task_scheduler_init
+    testq %rax, %rax
+    jnz .Lfail
+    xorl %r13d, %r13d
+.Lws_cycle_spawn:
+    cmpq $40, %r13
+    jae .Lws_cycle_spawned
+    leaq tiny_inc_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    leaq steal_handles(%rip), %rcx
+    movq %rax, (%rcx,%r13,8)
+    incq %r13
+    jmp .Lws_cycle_spawn
+.Lws_cycle_spawned:
+    xorl %r13d, %r13d
+.Lws_cycle_join:
+    cmpq $40, %r13
+    jae .Lws_cycle_joined
+    leaq steal_handles(%rip), %rcx
+    movq (%rcx,%r13,8), %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    incq %r13
+    jmp .Lws_cycle_join
+.Lws_cycle_joined:
+    cmpq $40, steal_counter(%rip)
+    jne .Lfail
+    leaq stats_buf(%rip), %rdi
+    movl $96, %esi
+    call lang_rt_task_scheduler_stats
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rax
+    cmpq $2, 8(%rax)
+    jne .Lfail
+    cmpq $0, 16(%rax)
+    jne .Lfail
+    cmpq $0, 24(%rax)
+    jne .Lfail
+    cmpq $40, 40(%rax)
+    jne .Lfail
+    cmpq $40, 48(%rax)
+    jne .Lfail
+    cmpq $0, 56(%rax)
+    je .Lfail
+    cmpq $2, 56(%rax)          /* cached stacks bounded by workers */
+    ja .Lfail
+    cmpq $2, 64(%rax)          /* created bounded by workers */
+    ja .Lfail
+    cmpq $0, 64(%rax)
+    je .Lfail
+    xorl %edi, %edi
+    call lang_rt_task_scheduler_shutdown
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rdi
+    movl $96, %esi
+    call lang_rt_task_scheduler_stats
+    testq %rax, %rax
+    jnz .Lfail
+    leaq stats_buf(%rip), %rax
+    cmpq $0, 8(%rax)
+    jne .Lfail
+    cmpq $0, 56(%rax)
+    jne .Lfail
+    cmpq $0, 72(%rax)
+    jne .Lfail
+    cmpq $40, 40(%rax)
+    jne .Lfail
+    cmpq $40, 48(%rax)
+    jne .Lfail
+    decl %r14d
+    jnz .Lws_cycle
+
+    leaq .Lstr_worksteal_ok(%rip), %rdi
+    movl $13, %esi
+    call lang_rt_print_str
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    jmp .Lsuccess
+
 .section .bss
 .align 8
+steal_counter:     .zero 8
+steal_handles:     .zero 64 * 8
 gate_ready:        .zero 8
 gate_flag:         .zero 8
 many_counter:      .zero 8

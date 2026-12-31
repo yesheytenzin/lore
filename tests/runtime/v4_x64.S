@@ -1,12 +1,12 @@
 # v4_x64.S — freestanding x86-64 ABI v4 librt tests: monotonic timing,
 # timed *_timeout waits, thread/task cancellation waking blocked waits,
-# and the expanded 4096-slot handle tables.
+# and the extended 65536-slot handle tables.
 #
 # Linked with src/runtime/librt_x64.S via raw `ld` (no libc/CRT/C).
 # Modes (argv[1]):
 #   t  timed primitives / *_timeout / join_timeout
 #   c  cancellation of blocked mutex/cond/chan/rwlock/once/join waits
-#   h  handle-table capacity > 1024 (1500 simultaneous mutexes)
+#   h  handle-table capacity > 4096 (5000 simultaneous mutexes)
 #
 # Build/run is driven by tests/runtime/test_librt.py.
 
@@ -1070,7 +1070,7 @@ c_once_wait_worker:
     jmp .Lsuccess
 
 /* ===================================================================== */
-/* Mode h: 4096-slot handle tables (> 1024 live handles)                 */
+/* Mode h: extended 65536-slot handle tables (> 4096 live handles)       */
 /* ===================================================================== */
 .Lmode_handles:
     pushq %rbx
@@ -1079,7 +1079,7 @@ c_once_wait_worker:
     pushq %r14
     xorl %r12d, %r12d
 .Lh_create_loop:
-    cmpq $1500, %r12
+    cmpq $5000, %r12
     jae .Lh_created
     call lang_rt_mutex_create
     testq %rax, %rax
@@ -1101,18 +1101,28 @@ c_once_wait_worker:
     testq %rax, %rax
     jnz .Lfail
     leaq h_handles(%rip), %rcx
-    movq 11992(%rcx), %rdi     /* index 1499 */
+    movq 32768(%rcx), %rdi     /* index 4096 (extended slot bits) */
     call lang_rt_mutex_lock
     testq %rax, %rax
     jnz .Lfail
     leaq h_handles(%rip), %rcx
-    movq 11992(%rcx), %rdi
+    movq 32768(%rcx), %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    leaq h_handles(%rip), %rcx
+    movq 39992(%rcx), %rdi     /* index 4999 */
+    call lang_rt_mutex_lock
+    testq %rax, %rax
+    jnz .Lfail
+    leaq h_handles(%rip), %rcx
+    movq 39992(%rcx), %rdi
     call lang_rt_mutex_unlock
     testq %rax, %rax
     jnz .Lfail
     xorl %r12d, %r12d
 .Lh_destroy_loop:
-    cmpq $1500, %r12
+    cmpq $5000, %r12
     jae .Lh_destroyed
     leaq h_handles(%rip), %rcx
     movq (%rcx,%r12,8), %rdi
@@ -1124,6 +1134,11 @@ c_once_wait_worker:
 .Lh_destroyed:
     leaq h_handles(%rip), %rcx
     movq (%rcx), %rdi
+    call lang_rt_mutex_lock
+    cmpq $-22, %rax
+    jne .Lfail
+    leaq h_handles(%rip), %rcx
+    movq 39992(%rcx), %rdi     /* stale extended-slot handle */
     call lang_rt_mutex_lock
     cmpq $-22, %rax
     jne .Lfail
@@ -1162,6 +1177,6 @@ c_once_count:     .zero 8
 c_once_gate:      .zero 8
 c_init_ready:     .zero 8
 .align 8
-h_handles:        .zero 1500 * 8
+h_handles:        .zero 5000 * 8
 
 .section .note.GNU-stack,"",@progbits

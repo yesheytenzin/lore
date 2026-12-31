@@ -89,6 +89,12 @@
 .Lg_task_sleep_done:.zero 8
 .Lg_chan2:      .zero 8
 .Lg_rw_counter: .zero 8
+.Lg_ws_ready:   .zero 8
+.Lg_ws_flag:    .zero 8
+.Lg_ws_counter: .zero 8
+.Lg_ws_gate_h:  .zero 8
+.Lg_ws_handles: .zero 64
+.Lg_cap_handles: .zero 4200 * 8
 
 .section .text
 
@@ -870,6 +876,35 @@ _start:
     LOAD_ADDR x1, .Lg_delayed_flag
     mov x2, #1
     str x2, [x1]
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Task: gate for deterministic work-stealing test. */
+.Ltask_ws_gate:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    LOAD_ADDR x0, .Lg_ws_ready
+    mov x1, #1
+    mov w2, #0
+    bl lang_rt_atomic_fetch_add_i64
+.Lws_gate_loop:
+    LOAD_ADDR x1, .Lg_ws_flag
+    ldr x2, [x1]
+    cbnz x2, .Lws_gate_done
+    bl lang_rt_task_yield
+    b .Lws_gate_loop
+.Lws_gate_done:
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Task: atomically increment .Lg_ws_counter. */
+.Ltask_ws_inc:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    LOAD_ADDR x0, .Lg_ws_counter
+    mov x1, #1
+    mov w2, #0
+    bl lang_rt_atomic_fetch_add_i64
     ldp x29, x30, [sp], #16
     ret
 
@@ -2094,6 +2129,215 @@ _start:
     bl lang_rt_task_scheduler_shutdown
     mov x1, #0
     ASSERT_EQ 301
+
+    /* ---- Deterministic work stealing ------------------------------- */
+    mov x0, #2
+    bl lang_rt_task_scheduler_init
+    mov x1, #0
+    ASSERT_EQ 302
+    LOAD_ADDR x1, .Lg_ws_ready
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lg_ws_flag
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lg_ws_counter
+    str xzr, [x1]
+    LOAD_ADDR x0, .Ltask_ws_gate
+    mov x1, #0
+    bl lang_rt_task_spawn
+    LOAD_ADDR x1, .Lg_ws_gate_h
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 303
+    mov x19, #2000
+.Lws_wait_ready:
+    LOAD_ADDR x1, .Lg_ws_ready
+    ldr x2, [x1]
+    cbnz x2, .Lws_ready_ok
+    ldr x0, =1000000
+    bl lang_rt_sleep_ns
+    subs x19, x19, #1
+    b.ne .Lws_wait_ready
+    mov x0, #0
+    b .Lws_ready_check
+.Lws_ready_ok:
+    mov x0, #1
+.Lws_ready_check:
+    mov x1, #1
+    ASSERT_EQ 304
+    mov x19, #0
+.Lws_spawn_loop:
+    cmp x19, #8
+    b.hs .Lws_spawned
+    LOAD_ADDR x0, .Ltask_ws_inc
+    mov x1, #0
+    bl lang_rt_task_spawn
+    LOAD_ADDR x20, .Lg_ws_handles
+    str x0, [x20, x19, lsl #3]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 305
+    add x19, x19, #1
+    b .Lws_spawn_loop
+.Lws_spawned:
+    mov x19, #2000
+.Lws_wait_done:
+    LOAD_ADDR x1, .Lg_ws_counter
+    ldr x2, [x1]
+    cmp x2, #8
+    b.hs .Lws_done_ok
+    ldr x0, =1000000
+    bl lang_rt_sleep_ns
+    subs x19, x19, #1
+    b.ne .Lws_wait_done
+    mov x0, #0
+    b .Lws_done_check
+.Lws_done_ok:
+    mov x0, #1
+.Lws_done_check:
+    mov x1, #1
+    ASSERT_EQ 306
+    LOAD_ADDR x1, .Lg_ws_flag
+    ldr x0, [x1]
+    mov x1, #0
+    ASSERT_EQ 307
+    LOAD_ADDR x1, .Lg_ws_flag
+    mov x2, #1
+    str x2, [x1]
+    LOAD_ADDR x1, .Lg_ws_gate_h
+    ldr x0, [x1]
+    bl lang_rt_task_join
+    mov x1, #0
+    ASSERT_EQ 308
+    mov x19, #0
+.Lws_join_loop:
+    cmp x19, #8
+    b.hs .Lws_joined
+    LOAD_ADDR x20, .Lg_ws_handles
+    ldr x0, [x20, x19, lsl #3]
+    bl lang_rt_task_join
+    mov x1, #0
+    ASSERT_EQ 309
+    add x19, x19, #1
+    b .Lws_join_loop
+.Lws_joined:
+    LOAD_ADDR x1, .Lg_ws_counter
+    ldr x0, [x1]
+    mov x1, #8
+    ASSERT_EQ 310
+    LOAD_ADDR x0, .Lstats
+    mov x1, #96
+    bl lang_rt_task_scheduler_stats
+    mov x1, #0
+    ASSERT_EQ 311
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #8]
+    mov x1, #2
+    ASSERT_EQ 312
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #16]
+    mov x1, #0
+    ASSERT_EQ 313
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #24]
+    mov x1, #0
+    ASSERT_EQ 314
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #40]
+    mov x1, #9
+    ASSERT_EQ 315
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #48]
+    mov x1, #9
+    ASSERT_EQ 316
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #56]
+    mov x1, #2
+    ASSERT_EQ 317
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #64]
+    mov x1, #2
+    ASSERT_EQ 318
+    mov x0, #0
+    bl lang_rt_task_scheduler_shutdown
+    mov x1, #0
+    ASSERT_EQ 319
+    LOAD_ADDR x0, .Lstats
+    mov x1, #96
+    bl lang_rt_task_scheduler_stats
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #8]
+    mov x1, #0
+    ASSERT_EQ 320
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #56]
+    mov x1, #0
+    ASSERT_EQ 321
+    LOAD_ADDR x1, .Lstats
+    ldr x0, [x1, #72]
+    mov x1, #0
+    ASSERT_EQ 322
+
+    /* ---- Extended handle table capacity (> 4096 live handles) ------ */
+    mov x21, #4200
+    mov x19, #0
+.Lcap_create:
+    cmp x19, x21
+    b.hs .Lcap_created
+    bl lang_rt_mutex_create
+    LOAD_ADDR x20, .Lg_cap_handles
+    str x0, [x20, x19, lsl #3]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 323
+    add x19, x19, #1
+    b .Lcap_create
+.Lcap_created:
+    LOAD_ADDR x20, .Lg_cap_handles
+    mov x2, #4096
+    ldr x0, [x20, x2, lsl #3]
+    bl lang_rt_mutex_lock
+    mov x1, #0
+    ASSERT_EQ 324
+    LOAD_ADDR x20, .Lg_cap_handles
+    mov x2, #4096
+    ldr x0, [x20, x2, lsl #3]
+    bl lang_rt_mutex_unlock
+    mov x1, #0
+    ASSERT_EQ 325
+    LOAD_ADDR x20, .Lg_cap_handles
+    mov x2, #4199
+    ldr x0, [x20, x2, lsl #3]
+    bl lang_rt_mutex_lock
+    mov x1, #0
+    ASSERT_EQ 326
+    LOAD_ADDR x20, .Lg_cap_handles
+    mov x2, #4199
+    ldr x0, [x20, x2, lsl #3]
+    bl lang_rt_mutex_unlock
+    mov x1, #0
+    ASSERT_EQ 327
+    mov x19, #0
+.Lcap_destroy:
+    cmp x19, x21
+    b.hs .Lcap_destroyed
+    LOAD_ADDR x20, .Lg_cap_handles
+    ldr x0, [x20, x19, lsl #3]
+    bl lang_rt_mutex_destroy
+    mov x1, #0
+    ASSERT_EQ 328
+    add x19, x19, #1
+    b .Lcap_destroy
+.Lcap_destroyed:
+    LOAD_ADDR x20, .Lg_cap_handles
+    mov x2, #4096
+    ldr x0, [x20, x2, lsl #3]   /* stale extended-slot handle */
+    bl lang_rt_mutex_lock
+    mov x1, #-22
+    ASSERT_EQ 329
 
     LOAD_ADDR x0, .Ls_conc_ok
     mov x1, #15

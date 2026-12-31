@@ -16,10 +16,12 @@
 ;   typed channels with nonblocking try ops, and tasks, plus CLOCK_MONOTONIC
 ;   sleep/clock, timed *_timeout waits (returning -ETIMEDOUT), thread
 ;   cancellation, and cancellation-aware futex waits (returning -ECANCELED).
-;   Concurrency handles are opaque non-negative i64 tokens (12-bit slot index
-;   for 4096 slots + generation); negative results are negated Linux errno
+;   Concurrency handles are opaque non-negative i64 tokens (12-bit base slot
+;   index + 31-bit generation + 4 high slot tag bits extending capacity to
+;   65536 slots compatibly); negative results are negated Linux errno
 ;   values.  Handle lookups/destroys are internally locked and
-;   reference-counted for concurrent safety.
+;   reference-counted for concurrent safety.  ABI v5 tasks use per-worker
+;   local FIFO queues with work stealing over the bounded worker pool.
 
 target triple = "x86_64-unknown-linux-gnu"
 

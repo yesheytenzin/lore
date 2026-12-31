@@ -362,7 +362,7 @@ to a fixed-name object.
   pooled guarded task stacks/TCBs, delayed tasks, timer handles, scheduler
   stats/graceful shutdown, per-thread frames, monotonic timing/timed waits,
   and cancellation-aware futex waits in `librt_x64.S` (x86-64 Linux) and
-  `librt_llvm.ll` with 4096-slot handle tables and tests under
+  `librt_llvm.ll` with work-stealing per-worker task queues and extended 65536-slot handle tables and tests under
   `tests/runtime/` (including a best-effort pthread/TSan protocol harness).
   The LLVM backend links this shared runtime (`librt_x64.S`) into every
   executable; the direct backend still emits inline syscall helpers.

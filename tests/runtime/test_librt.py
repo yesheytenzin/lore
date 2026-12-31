@@ -9,10 +9,11 @@ ABI version, the exported symbol table, 8/16/32/64-bit atomics and ordering
 validation, futex wait/wake, concurrent thread/mutex/channel/task behavior,
 nonblocking and typed channels, RwLock/condvar/once primitives, handle-table
 race stress, thread stack guard-page layout/unmapping, ABI v4 compatibility monotonic
-timing/sleep, timed *_timeout waits, cancellation waking blocked waits, 4096-slot
-handle-table capacity, and ABI v5 bounded M:N task scheduling, pooled
-task stacks/TCBs, delayed tasks, timer handles, scheduler stats/ABI
-layout, graceful shutdown, and restart.
+timing/sleep, timed *_timeout waits, cancellation waking blocked waits,
+extended 65536-slot handle-table capacity, and ABI v5 bounded M:N task
+scheduling with per-worker FIFO local queues and work stealing, pooled task
+stacks/TCBs, delayed tasks, timer handles, scheduler stats/ABI layout,
+graceful shutdown, restart, and repeated stress cycles.
 
 Usage:
     python3 tests/runtime/test_librt.py
@@ -352,18 +353,23 @@ def main():
             ("o", b"order-ok\n"),
             ("t", b"timers-ok\n"),
             ("s", b"shutdown-ok\n"),
+            ("w", b"worksteal-ok\n"),
         ]
         for mode, want_out in v5_cases:
-            res = subprocess.run([str(v5_exe), mode], capture_output=True,
-                                 timeout=30)
-            if res.returncode != 0:
-                fail(f"v5 mode {mode!r}: exit {res.returncode}\n"
-                     f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
-            if res.stdout != want_out:
-                fail(f"v5 mode {mode!r}: stdout={res.stdout!r}, "
-                     f"want {want_out!r}")
-            if res.stderr:
-                fail(f"v5 mode {mode!r}: unexpected stderr={res.stderr!r}")
+            # Repeat the work-stealing/stress mode to catch scheduling races
+            # and lost-wakeup/leak regressions across short scheduler cycles.
+            repeats = 3 if mode == "w" else 1
+            for _ in range(repeats):
+                res = subprocess.run([str(v5_exe), mode], capture_output=True,
+                                     timeout=30)
+                if res.returncode != 0:
+                    fail(f"v5 mode {mode!r}: exit {res.returncode}\n"
+                         f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+                if res.stdout != want_out:
+                    fail(f"v5 mode {mode!r}: stdout={res.stdout!r}, "
+                         f"want {want_out!r}")
+                if res.stderr:
+                    fail(f"v5 mode {mode!r}: unexpected stderr={res.stderr!r}")
 
         total_modes = len(cases) + 1 + len(v4_cases) + len(v5_cases)
 

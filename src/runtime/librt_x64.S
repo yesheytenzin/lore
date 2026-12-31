@@ -54,7 +54,7 @@
 /* Monotonic clock + cancellable wait polling constants. */
 .equ CLOCK_MONOTONIC, 1
 .equ TIMER_ABSTIME, 1
-.equ WAIT_POLL_NS, 10000000 /* 10 ms cancellation poll interval */
+.equ WAIT_POLL_NS, 2000000 /* 2 ms cancellation poll slice */
 .equ WAIT_DEADLINE_INFINITE, 0x7fffffffffffffff
 
 /* Raw Linux clone(2) flags for a shared-VM OS thread with a private TLS. */
@@ -120,13 +120,17 @@
 .equ TIMER_RUNNING, 2
 .equ TIMER_DESTROYED, 3
 
-/* Fixed-size handle tables: ABI v4 has 4096 entries x {ptr, generation}.
- * Handle = (generation << 12) | slot. */
-.equ MAX_HANDLES, 4096
+/* Handle tables: 65536 entries x {ptr, generation}; base 4096 slots use
+ * the ABI v4 (generation << 12) | slot encoding, extended slots store
+ * slot[15:12] in bits 43..46 above the 31-bit generation. */
+.equ MAX_HANDLES, 65536
 .equ HANDLE_ENTRY_BYTES, 16
 .equ HANDLE_TABLE_BYTES, (MAX_HANDLES * HANDLE_ENTRY_BYTES)
-.equ HANDLE_SLOT_BITS, 12
-.equ HANDLE_SLOT_MASK, (MAX_HANDLES - 1)
+.equ HANDLE_SLOT_BITS, 12       /* base low slot bits (v4 compatible) */
+.equ HANDLE_BASE_SLOTS, (1 << HANDLE_SLOT_BITS)
+.equ HANDLE_SLOT_MASK, (HANDLE_BASE_SLOTS - 1)
+.equ HANDLE_EXT_SHIFT, 43       /* upper 4 slot bits above 31-bit gen */
+.equ HANDLE_EXT_MASK, 15
 .equ HANDLE_GEN_MASK, 0x7fffffff
 
 /* Bounded channel layout (allocated with lang_rt_alloc). */
@@ -253,6 +257,8 @@ lang_rt_heap_end:
     .zero 8
 lang_rt_free_head:
     .zero 8
+lang_rt_handle_hint:
+    .zero 8
 .align 16
 lang_rt_main_tcb:
     .zero 4096
@@ -329,6 +335,15 @@ lang_rt_sched_tcb_cached:
     .zero 8
 .align 8
 lang_rt_sched_worker_tcbs:
+    .zero 512
+lang_rt_sched_rr_next:
+    .zero 8
+/* Per-worker FIFO local run queues (work stealing) + global depth sum. */
+lang_rt_sched_lq_head:
+    .zero 512
+lang_rt_sched_lq_tail:
+    .zero 512
+lang_rt_sched_lq_depth:
     .zero 512
 
 /* --------------------------------------------------------------------- */
@@ -900,7 +915,10 @@ lang_rt_memset:
 /*   freed payload: next free-list pointer (offset 0)                    */
 /* ===================================================================== */
 
-/* Internal spinlock helpers.  rdi = pointer to u32 word; clobbers rax only. */
+/* Internal spinlock helpers.  rdi = pointer to u32 word; clobbers rax only.
+ * Test-and-test-and-set: spin with pause on a plain load and only issue the
+ * atomic xchg when the word is observed free, avoiding cache-line ping-pong
+ * under contention. */
 .Lspin_lock:
     movl $1, %eax
     xchgl %eax, (%rdi)
@@ -908,6 +926,8 @@ lang_rt_memset:
     jz .Lspin_lock_done
 .Lspin_lock_wait:
     pause
+    cmpl $0, (%rdi)
+    jne .Lspin_lock_wait
     movl $1, %eax
     xchgl %eax, (%rdi)
     testl %eax, %eax
@@ -1020,22 +1040,35 @@ lang_rt_memset:
     movq %rsi, %r13           /* object */
     leaq lang_rt_handle_lock(%rip), %rdi
     call .Lspin_lock
-    xorl %eax, %eax           /* slot index */
-    movq %r12, %rcx           /* entry pointer */
+    movq lang_rt_handle_hint(%rip), %rax
+    andq $(MAX_HANDLES - 1), %rax
+    xorl %r9d, %r9d           /* scanned slots */
 .Lhi_loop:
-    cmpq $MAX_HANDLES, %rax
+    cmpq $MAX_HANDLES, %r9
     jae .Lhi_full
+    movq %rax, %rcx
+    shlq $4, %rcx
+    addq %r12, %rcx
     cmpq $0, (%rcx)
     je .Lhi_found
-    addq $HANDLE_ENTRY_BYTES, %rcx
     incq %rax
+    andq $(MAX_HANDLES - 1), %rax
+    incq %r9
     jmp .Lhi_loop
 .Lhi_found:
+    leaq 1(%rax), %r8
+    andq $(MAX_HANDLES - 1), %r8
+    movq %r8, lang_rt_handle_hint(%rip)
     movq 8(%rcx), %rdx        /* generation for this reuse count */
     movq %r13, (%rcx)
     movq %rdx, %rbx
     shlq $HANDLE_SLOT_BITS, %rbx
-    orq %rax, %rbx            /* handle = (gen << 10) | slot */
+    movq %rax, %rdx
+    andq $HANDLE_SLOT_MASK, %rdx
+    orq %rdx, %rbx            /* low 12 bits: slot[11:0] */
+    shrq $HANDLE_SLOT_BITS, %rax
+    shlq $HANDLE_EXT_SHIFT, %rax
+    orq %rax, %rbx            /* bits 43..46: slot[15:12] */
     leaq lang_rt_handle_lock(%rip), %rdi
     call .Lspin_unlock
     movq %rbx, %rax
@@ -1060,10 +1093,18 @@ lang_rt_memset:
     movq %rsi, %r12           /* table base */
     testq %rbx, %rbx
     js .Lha_invalid
+    movq %rbx, %rax
+    shrq $47, %rax             /* reject tag bits above slot/gen fields */
+    jnz .Lha_invalid
     leaq lang_rt_handle_lock(%rip), %rdi
     call .Lspin_lock
     movq %rbx, %rax
     andq $HANDLE_SLOT_MASK, %rax
+    movq %rbx, %rdx
+    shrq $HANDLE_EXT_SHIFT, %rdx
+    andq $HANDLE_EXT_MASK, %rdx
+    shlq $HANDLE_SLOT_BITS, %rdx
+    orq %rdx, %rax
     shlq $4, %rax
     leaq (%r12,%rax), %rcx
     movq (%rcx), %r13         /* object pointer */
@@ -1071,6 +1112,7 @@ lang_rt_memset:
     jz .Lha_unlock_invalid
     movq %rbx, %rax
     shrq $HANDLE_SLOT_BITS, %rax /* requested generation */
+    andq $HANDLE_GEN_MASK, %rax
     movq 8(%rcx), %rdx
     andq $HANDLE_GEN_MASK, %rdx
     cmpq %rax, %rdx
@@ -1103,10 +1145,18 @@ lang_rt_memset:
     movq %rdx, %r13
     testq %rbx, %rbx
     js .Lhu_invalid
+    movq %rbx, %rax
+    shrq $47, %rax
+    jnz .Lhu_invalid
     leaq lang_rt_handle_lock(%rip), %rdi
     call .Lspin_lock
     movq %rbx, %rax
     andq $HANDLE_SLOT_MASK, %rax
+    movq %rbx, %rdx
+    shrq $HANDLE_EXT_SHIFT, %rdx
+    andq $HANDLE_EXT_MASK, %rdx
+    shlq $HANDLE_SLOT_BITS, %rdx
+    orq %rdx, %rax
     shlq $4, %rax
     leaq (%r12,%rax), %rcx
     movq (%rcx), %rdx
@@ -1114,6 +1164,7 @@ lang_rt_memset:
     jne .Lhu_unlock_invalid
     movq %rbx, %rax
     shrq $HANDLE_SLOT_BITS, %rax
+    andq $HANDLE_GEN_MASK, %rax
     movq 8(%rcx), %rdx
     andq $HANDLE_GEN_MASK, %rdx
     cmpq %rax, %rdx
@@ -4632,7 +4683,7 @@ lang_rt_task_cancelled:
     movl $1, TCB_IS_WORKER(%r13)
     movq $0, TCB_FRAME_COUNT(%r13)
     movq $0, TCB_TASK_CUR(%r13)
-    movq $0, TCB_NEXT(%r13)
+    movq %r12, TCB_NEXT(%r13)  /* worker index (never run-queued) */
     movq $0, TCB_DEADLINE(%r13)
     movq $0, TCB_DELAY_NEXT(%r13)
     leaq THREAD_STACK_TOTAL(%r14), %r15
@@ -4722,16 +4773,52 @@ lang_rt_task_cancelled:
     call .Lspin_lock
     cmpl $0, lang_rt_sched_shutdown(%rip)
     jne .Lwl_exit_locked
-    /* Run-queue pop (FIFO). */
-    movq lang_rt_sched_queue_head(%rip), %rbx
+    /* Run-queue pop: own per-worker FIFO first, then steal from peers. */
+    movq TCB_NEXT(%r12), %r15  /* worker index (stable in worker TCB) */
+    leaq lang_rt_sched_lq_head(%rip), %rdi
+    movq %r15, %rcx
+    shlq $3, %rcx
+    movq (%rdi,%rcx), %rbx
     testq %rbx, %rbx
-    jz .Lwl_check_delay
+    jnz .Lwl_own_pop
+    /* Work stealing: scan peers round-robin starting at (idx+1) % live. */
+    movq lang_rt_sched_live_workers(%rip), %rcx
+    cmpq $1, %rcx
+    jbe .Lwl_check_delay
+    movl $1, %esi
+.Lwl_steal_loop:
+    cmpq %rcx, %rsi
+    jae .Lwl_check_delay
+    movq %r15, %rdx
+    addq %rsi, %rdx
+    cmpq %rcx, %rdx
+    jb .Lwl_steal_idx_ok
+    subq %rcx, %rdx
+.Lwl_steal_idx_ok:
+    movq %rdx, %r8
+    shlq $3, %r8
+    leaq lang_rt_sched_lq_head(%rip), %rdi
+    movq (%rdi,%r8), %rbx
+    testq %rbx, %rbx
+    jnz .Lwl_steal_pop
+    incq %rsi
+    jmp .Lwl_steal_loop
+.Lwl_own_pop:
+    movq %r15, %r8
+    shlq $3, %r8
+.Lwl_steal_pop:
+    /* rbx = stolen/local task, r8 = victim queue index*8 */
     movq TCB_NEXT(%rbx), %rax
-    movq %rax, lang_rt_sched_queue_head(%rip)
+    movq %rax, (%rdi,%r8)
     testq %rax, %rax
     jnz .Lwl_qpoped
-    movq $0, lang_rt_sched_queue_tail(%rip)
+    leaq lang_rt_sched_lq_tail(%rip), %rdi
+    movq $0, (%rdi,%r8)
 .Lwl_qpoped:
+    leaq lang_rt_sched_lq_depth(%rip), %rdi
+    movq %r8, %rcx
+    shrq $3, %rcx
+    decq (%rdi,%rcx,8)
     decq lang_rt_sched_queue_depth(%rip)
     incq lang_rt_sched_active(%rip)
     movq $0, TCB_NEXT(%rbx)
@@ -5026,6 +5113,11 @@ lang_rt_task_cancelled:
     movq $0, lang_rt_sched_tcb_cached(%rip)
     movl $1, lang_rt_sched_started(%rip)
     movq $0, lang_rt_sched_live_workers(%rip)
+    movq $0, lang_rt_sched_rr_next(%rip)
+    leaq lang_rt_sched_lq_head(%rip), %rdi
+    xorl %eax, %eax
+    movl $(3 * TASK_MAX_WORKERS), %ecx
+    rep stosq
     xorl %r13d, %r13d
 .Lsel_loop:
     cmpq %r12, %r13
@@ -5157,17 +5249,37 @@ lang_rt_task_cancelled:
     lock incq OBJ_REF(%r15)
     testq %r14, %r14
     jnz .Ltsc_delay_insert
+    /* Select target local FIFO round-robin across live workers. */
+    movq lang_rt_sched_rr_next(%rip), %rax
+    movq lang_rt_sched_live_workers(%rip), %rsi
+    testq %rsi, %rsi
+    jz .Ltsc_lq_idx0
+    xorl %edx, %edx
+    divq %rsi                  /* rdx = rr_next % live_workers */
+    movq %rdx, %rcx
+    jmp .Ltsc_lq_have_idx
+.Ltsc_lq_idx0:
+    xorl %ecx, %ecx
+.Ltsc_lq_have_idx:
+    incq lang_rt_sched_rr_next(%rip)
+    movq %rcx, %rcx
+    shlq $3, %rcx              /* byte offset in queue array */
     movq $0, TCB_NEXT(%r15)
-    movq lang_rt_sched_queue_tail(%rip), %rax
+    leaq lang_rt_sched_lq_tail(%rip), %rdi
+    movq (%rdi,%rcx), %rax
     testq %rax, %rax
     jz .Ltsc_queue_empty
     movq %r15, TCB_NEXT(%rax)
-    movq %r15, lang_rt_sched_queue_tail(%rip)
+    movq %r15, (%rdi,%rcx)
     jmp .Ltsc_queue_done
 .Ltsc_queue_empty:
-    movq %r15, lang_rt_sched_queue_head(%rip)
-    movq %r15, lang_rt_sched_queue_tail(%rip)
+    leaq lang_rt_sched_lq_head(%rip), %rdi
+    movq %r15, (%rdi,%rcx)
+    leaq lang_rt_sched_lq_tail(%rip), %rdi
+    movq %r15, (%rdi,%rcx)
 .Ltsc_queue_done:
+    leaq lang_rt_sched_lq_depth(%rip), %rdi
+    incq (%rdi,%rcx)
     incq lang_rt_sched_queue_depth(%rip)
     jmp .Ltsc_committed
 .Ltsc_delay_insert:
@@ -5494,6 +5606,11 @@ lang_rt_task_scheduler_shutdown:
     movq $0, lang_rt_sched_delay_tail(%rip)
     movq $0, lang_rt_sched_delay_depth(%rip)
     movq $0, lang_rt_sched_active(%rip)
+    movq $0, lang_rt_sched_rr_next(%rip)
+    leaq lang_rt_sched_lq_head(%rip), %rdi
+    xorl %eax, %eax
+    movl $(3 * TASK_MAX_WORKERS), %ecx
+    rep stosq
     movl $0, lang_rt_sched_shutdown(%rip)
     movl $0, lang_rt_sched_stopping(%rip)
     leaq lang_rt_sched_lock(%rip), %rdi

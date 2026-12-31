@@ -12,7 +12,8 @@ ABI v5 adds a bounded M:N task scheduler and concurrency support surface:
 tasks no longer map one dedicated OS thread each. The runtime lazily starts
 a bounded pool of `N` worker OS threads (default 4, max 64, configurable
 with `lang_rt_task_scheduler_init`) and multiplexes `M` task submissions
-over them through a futex-woken FIFO run queue with delayed tasks. Running
+over them through per-worker FIFO local run queues with work stealing and
+delayed tasks. Running
 tasks switch onto guarded task stacks acquired from a bounded reuse pool
 (512 KiB usable + 4 KiB `PROT_NONE` guard) and switch back on return; task
 TCBs are pooled/reused too. v5 also adds explicit graceful
@@ -32,7 +33,8 @@ ABI v4 extends the v3 concurrency surface with monotonic timing
 `task_join_timeout`) that return `-ETIMEDOUT`, thread cancellation
 (`lang_rt_thread_cancel`/`lang_rt_thread_cancelled`), cancellation-aware
 futex waits that wake blocked threads/tasks and return `-ECANCELED`, and
-4096-slot handle tables per subsystem. ABI v3 added 8/16/32-bit atomics,
+4096-slot base handle tables per subsystem (compatibly extended in v5 to
+65536 slots). ABI v3 added 8/16/32-bit atomics,
 fetch_and/or/xor, atomic ordering validation, nonblocking and typed channel
 operations, RwLock/condvar/once primitives, and enlarged the handle table
 from 256 to 1024 slots. ABI v2 superseded the v1 foundation slice by
@@ -131,17 +133,19 @@ macros accepted by both GNU `as` (AArch64) and clang's integrated AArch64
 assembler.
 
 In both implementations all lengths/sizes are unsigned 64-bit. Concurrency
-handles are opaque non-negative 64-bit tokens encoding `(generation << 12) |
-slot` (low 12 bits are the 0..4095 slot index, upper bits are a per-slot
-generation counter masked to 31 bits); callers must treat them as opaque.
-Negative `int64_t` results are negated Linux errno values (e.g. `-22` =
-`-EINVAL`, `-110` = `-ETIMEDOUT`, `-125` = `-ECANCELED`).
+handles are opaque non-negative 64-bit tokens: low 12 bits hold `slot[11:0]`,
+bits 12..42 hold a per-slot generation counter masked to 31 bits, and bits
+43..46 hold `slot[15:12]` for extended slots 4096..65535 (base slots 0..4095
+therefore keep the exact v4/v5 `(generation << 12) | slot` encoding).
+Callers must treat handles as opaque. Negative `int64_t` results are negated
+Linux errno values (e.g. `-22` = `-EINVAL`, `-110` = `-ETIMEDOUT`, `-125` =
+`-ECANCELED`).
 
 ## Handle tables, generations, and object lifetime
 
 Each concurrency subsystem (threads, tasks, mutexes, channels, RwLocks,
-condvars, once, timers) has a fixed 4096-entry handle table
-(`LANG_RT_HANDLE_SLOTS`).
+condvars, once, timers) has a fixed 65536-entry handle table
+(`LANG_RT_HANDLE_SLOTS`; `LANG_RT_HANDLE_BASE_SLOTS` is 4096).
 Each entry is `{object pointer, generation}`. All handle-backed objects
 start with a 64-bit atomic reference count at offset 0; a live table entry
 owns one reference.
@@ -152,12 +156,14 @@ owns one reference.
   reference count, and releases the table lock **before** performing the
   operation. Invalid or stale handles return `-EINVAL` without touching
   freed memory.
-- Object creation finds an empty slot under the table lock, inserts the
-  pointer, and returns `(slot_generation << 12) | slot`. Each slot's
-  generation starts at 0 (so fresh initial allocations return plain slot
-  indices 0..4095) and is advanced when the slot is unlinked, so a stale
-  handle cannot alias a later object created in the same slot (until the
-  31-bit generation wraps after 2^31 reuses).
+- Object creation finds an empty slot under the table lock (using a shared
+  next-slot hint to avoid O(n) rescans for sequential creation), inserts the
+  pointer, and returns the encoded handle. Slots 0..4095 return
+  `(generation << 12) | slot` exactly as in v4; slots 4096..65535 add the
+  slot high nibble in bits 43..46. Each slot's generation starts at 0 (fresh
+  base-slot allocations therefore return plain indices) and advances when the
+  slot is unlinked, so a stale handle cannot alias a later object created in
+  the same slot (until the 31-bit generation wraps after 2^31 reuses).
 - Destroy/join unlinks the slot (clearing the pointer and advancing the
   slot generation) under the table lock, and drops the table reference.
   Every in-flight operation holds a temporary reference across its work
@@ -194,7 +200,7 @@ zero-extended `i1` from LLVM); only bit 0 is inspected.
 |---|---|---|
 | `+0` | `workers_configured` | configured worker count (default 4) |
 | `+8` | `worker_threads` | live scheduler worker OS threads |
-| `+16` | `queue_depth` | runnable tasks in the FIFO queue |
+| `+16` | `queue_depth` | runnable tasks waiting in local/stealable queues |
 | `+24` | `active_tasks` | tasks currently executing on workers |
 | `+32` | `delayed_tasks` | delayed tasks waiting for deadline |
 | `+40` | `tasks_submitted` | tasks accepted since last scheduler start |
@@ -228,7 +234,7 @@ noreturn; terminates all threads in the process).
   consuming/acquiring the resource.
 - Cancellation convention: every blocking mutex/RwLock/condvar/channel/once
   wait and thread/task join polls the current thread/task cancellation flag
-  at least every `WAIT_POLL_NS` (10 ms) by bounding each `futex_wait` slice.
+  at least every `WAIT_POLL_NS` (2 ms) by bounding each `futex_wait` slice.
   When the flag is observed while blocked, the wait returns `-ECANCELED`.
   Cancellation is cooperative: no signals are sent and a non-blocking
   operation that completes without waiting can still succeed after a
@@ -383,7 +389,7 @@ Semantics:
   calls `entry(arg)`, records cancellation state, marks completion, wakes
   joiners, and exits with `SYS_exit` (thread-only exit).
 - Returns an opaque thread handle `>= 0`, or negative errno (`-EINVAL` for a
-  NULL entry, `-EAGAIN` when the 4096-slot handle table is full, or raw
+  NULL entry, `-EAGAIN` when the 65536-slot handle table is full, or raw
   mmap/mprotect/clone errors such as `-ENOMEM`). Failure paths unmap any
   partially allocated stack/TCB mappings.
 - `join(handle)` acquires a temporary object reference, sleeps on the TCB
@@ -407,7 +413,7 @@ Semantics:
 - `thread_cancel(handle)` atomically sets the target thread's cancellation
   flag (`xchg`) and returns 0, or `-EINVAL` for an invalid/stale handle. It
   is cooperative (no signal/forced termination): blocked waits wake within
-  the 10 ms poll interval and return `-ECANCELED`, and the thread observes
+  the 2 ms poll interval and return `-ECANCELED`, and the thread observes
   its own flag via `thread_cancelled()` (1 if set, 0 otherwise; the main
   thread starts and remains uncancelled). If the cancelled thread's entry
   returns, thread join still returns 0 (task join reports `-ECANCELED`).
@@ -528,7 +534,7 @@ Semantics:
   (0 -> 1)`. The winning caller invokes `init(arg)` **without holding any
   lock**, then release-stores done (2) with `xchg` and wakes all waiters.
   Callers that observe running (1) sleep with `futex_wait` until the state
-  changes (or in 10 ms poll slices to observe cancellation) and retry;
+  changes (or in 2 ms poll slices to observe cancellation) and retry;
   callers that observe done (2) return 0 immediately. A waiting caller
   whose thread/task is cancelled returns `-ECANCELED` while `init` continues
   to completion exactly once. Destroyed or invalid handles return
@@ -610,16 +616,23 @@ Semantics:
 
 - ABI v5 replaces the v4 1:1 task-per-OS-thread model with a bounded M:N
   scheduler: a lazy-started pool of `N` worker OS threads (default 4,
-  1..64) executes `M` submitted tasks. Workers park on a futex wake word;
-  runnable tasks enter a FIFO queue under a scheduler spinlock. `N` can be
-  configured before first use with `task_scheduler_init(worker_count)` (0
-  selects the default; out-of-range values return `-EINVAL`; calling while
-  running or shutting down returns `-EBUSY`); without init the first
+  1..64) executes `M` submitted tasks. Immediate submissions are appended
+  round-robin to per-worker FIFO local queues protected by the scheduler
+  spinlock; each worker pops its own local FIFO first, then steals from peer
+  queues round-robin (oldest-first), then services due delayed tasks/timers,
+  and parks on a futex wake word when fully idle. A single-worker pool keeps
+  strict submission FIFO; multi-worker completion order is naturally
+  concurrent, while round-robin + work stealing prevents a busy/blocked
+  worker's queued tasks from stranding behind it. `N` can be configured
+  before first use with `task_scheduler_init(worker_count)` (0 selects the
+  default; out-of-range values return `-EINVAL`; calling while running or
+  shutting down returns `-EBUSY`); without init the first
   `task_spawn`/`task_spawn_delayed`/`timer_arm` starts the default pool.
-- `task_spawn(entry, arg)` allocates/reuses a 128-byte task TCB (handle
-  table is the same 4096-slot, generation-tagged task table as v4), inserts
-  the handle, ensures the worker pool is running, and appends the TCB to the
-  FIFO run queue before waking a worker. It returns an opaque handle `>= 0`,
+- `task_spawn(entry, arg)` allocates/reuses a 128-byte task TCB (the
+  generation-tagged handle table now extends to 65536 slots compatibly with
+  the v4 4096-slot base encoding), inserts the handle, ensures the worker
+  pool is running, and enqueues the TCB on its round-robin target worker's
+  local FIFO before waking a worker. It returns an opaque handle `>= 0`,
   or `-EINVAL` for a NULL entry, `-ENOMEM`, `-EAGAIN` (table full), or
   `-EBUSY` during shutdown drain. The execution reference and handle-table
   reference are separate, so a task that runs/completes before spawn returns
@@ -643,7 +656,7 @@ Semantics:
   after releasing the reference. Returns 0, or `-EINVAL` for a bad/stale
   handle. It does not forcibly terminate the task; a task observes
   cancellation by polling `task_cancelled()`, and any task blocked in a
-  mutex/RwLock/condvar/channel/once wait or join wakes within the 10 ms
+  mutex/RwLock/condvar/channel/once wait or join wakes within the 2 ms
   cancellation poll interval and returns `-ECANCELED`. While a worker runs a
   task, cancellation polls and blocking waits observe that task's flag;
   `thread_cancelled()` has the same task-aware behavior inside a task and
@@ -689,18 +702,20 @@ Semantics:
   in handle tables, and armed timer handles are not destroyed by shutdown;
   armed timers remain armed and fire after the next start.
 - Because tasks are whole-run entry functions without stackful suspension,
-  a bounded pool requires enough workers for the maximum number of tasks
-  that block simultaneously (e.g. a task that blocks joining another task
-  that is queued/running behind it can deadlock when `N` is too small). The
-  queue is FIFO, not work-stealing; there are no per-worker deques or
-  user-space task stacks for suspension.
+  a bounded pool still requires enough workers for the maximum number of
+  tasks that block simultaneously (e.g. a task that blocks joining another
+  task that is itself blocked can deadlock when `N` is too small). Work
+  stealing removes head-of-line starvation from a blocked worker's local
+  queue, but cannot preempt a task that is already blocked on an OS futex or
+  grow the pool beyond the configured `N`; there are no user-space task
+  stacks for suspension/migration.
 
 ### Timers (ABI v5, worker-pool dispatched)
 `lang_rt_timer_create`, `lang_rt_timer_arm`, `lang_rt_timer_cancel`,
 `lang_rt_timer_destroy`.
 
 - `timer_create(callback, arg)` allocates a 48-byte reference-counted timer
-  object and inserts it into the timer handle table (4096 slots with
+  object and inserts it into the timer handle table (65536 slots with
   generations). A NULL callback returns `-EINVAL`; allocation/table failure
   returns `-ENOMEM`/`-EAGAIN`.
 - `timer_arm(handle, delay_ns)` arms (or re-arms) a relative one-shot
@@ -844,10 +859,10 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
      `thread_join`/`task_join` (target handle stays joinable), and
      `once_call` wait (init still runs exactly once) all return
      `-ECANCELED` and report `thread_cancelled() == 1`;
-   - `h`: 1500 simultaneous mutex handles (proving the 4096-slot handle
-     table exceeds the old 1024 capacity), lock/unlock spot checks, and
-     stale-handle rejection after destruction.
-8. runs four ABI v5 modes of the freestanding `v5_x64.S` binary (37 total
+   - `h`: 5000 simultaneous mutex handles (exercising the extended slots
+     4096..4999 beyond the base 4096-slot encoding), lock/unlock spot checks
+     at indices 0/4096/4999, and stale-handle rejection after destruction.
+8. runs five ABI v5 modes of the freestanding `v5_x64.S` binary (38 total
    modes):
    - `m`: deterministic ABI v5 stats layout/offsets, init argument
      validation (`-1`/`65` -> `-EINVAL`, double init -> `-EBUSY`), two
@@ -869,7 +884,14 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
      (`-ETIMEDOUT`, pool still alive/joinable), shutdown from a task
      (`-EDEADLK`), graceful infinite shutdown waiting for a delayed task,
      stack/TCB pool drain, stats cleanup, and restart with configured worker
-     count persisted.
+     count persisted;
+   - `w`: deterministic work stealing (a gate task pins worker 0 while
+     round-robin-assigned tiny tasks half-resident in worker 0's local FIFO
+     complete on worker 1 before the gate is released), scheduler
+     counter/stats assertions (submitted/completed/queue/active/stack-pool
+     bounds), plus five shutdown/restart stress cycles of 40 tasks each
+     verifying counters, bounded stack reuse, and clean pool drain; the
+     Python harness repeats this mode three times.
 
 The concurrency/stress/timed modes compile and run as freestanding static ELF
 binaries on this Linux x86-64 host.
@@ -913,7 +935,10 @@ QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
      (`task_yield`, `task_cancelled`, `scheduler_shutdown` from a task ->
      `-EDEADLK`), timer create/arm/rearm/cancel/destroy and callback
      ordering/suppression, scheduler stats layout, graceful shutdown and
-     restart with persisted worker count.
+     restart with persisted worker count, deterministic work stealing across
+     two workers (gate task + round-robin tiny tasks + stats/stack-pool
+     assertions), and extended 4200-live-handle table capacity (slots >=4096,
+     lock/unlock and stale-handle checks).
 
 ### TSan/pthread concurrency validation (best-effort)
 
@@ -924,8 +949,10 @@ pthreads in one process). `tests/runtime/test_tsan.py` therefore builds
 and runs a pthread/condvar model of the same ABI v5 scheduler protocol plus
 `_Static_assert` checks of the C-visible header invariants (ABI version,
 constants, `LangStr`/`LangRtFrame`/`LangRtTaskStats` sizes and offsets). It
-stresses bounded M:N task execution, FIFO ordering, gate concurrency,
-join/timeout/cancel/self-join/shutdown rules, duplicate concurrent joins
+stresses bounded M:N task execution, per-worker FIFO queues and
+deterministic work stealing, gate concurrency, join/timeout/cancel/
+self-join/shutdown rules, extended 65536-slot handle encoding, duplicate
+concurrent joins
 (one winner), cancel-vs-join races, timer arm/re-arm/cancel/destroy, delayed
 tasks, stack-pool reuse bounds, and clean shutdown across repeated
 iterations under TSan. `scripts/gate.sh` wires it into the gate after
@@ -940,17 +967,20 @@ supply the TSan runtime.
   (`librt_arm64.S`, validated standalone under QEMU; not yet wired into the
   direct ARM64/LLVM build pipelines). Freestanding only (no libc-linked
   dynamic profile or CRT/entry glue).
-- Tasks use a bounded FIFO worker pool (1..64 workers), not a work-stealing
-  scheduler: there are no per-worker deques, no stackful task suspension or
-  migration of a blocked task, and tasks block OS workers while waiting.
-  A bounded pool can deadlock if more tasks block simultaneously (e.g.
-  nested task joins/channel waits) than the configured worker count.
+- Tasks use a bounded worker pool (1..64 workers) with per-worker FIFO
+  local queues and round-robin work stealing, but queue operations and
+  stealing are protected by one scheduler spinlock (not lock-free per-worker
+  deques), and there is no stackful task suspension or migration of an
+  already-blocked task; tasks block OS workers while waiting. A bounded pool
+  can still deadlock if more tasks block simultaneously (e.g. nested task
+  joins/channel waits) than the configured worker count; work stealing only
+  prevents runnable work from being stranded in a blocked worker's queue.
   Threads (`lang_rt_thread_spawn`) remain 1:1 clone-backed OS threads with
   no detached/daemon mode or thread-local destructors; timer/delayed
   deadlines are serviced by worker polling/timed futex waits, not kernel
   hrtimers or a dedicated timer thread, and can be delayed by busy/blocked
-  workers. Handle tables are fixed 4096 slots per subsystem (no dynamic
-  growth).
+  workers. Handle tables are fixed 65536 slots per subsystem (4096-slot base
+  encoding compatibly extended in v5; no dynamic growth beyond 65536).
 - Task and worker stacks have a 4 KiB `PROT_NONE` guard plus 512 KiB usable;
   task stacks are pooled up to 64 (and TCBs up to 256) before excess is
   unmapped/freed. There is no alternate signal stack or graceful
@@ -965,7 +995,7 @@ supply the TSan runtime.
   the next scheduler start.
 - Cancellation is cooperative and flag-based (no signals, forced thread
   termination, or cancellation masks): blocked mutex/RwLock/condvar/channel/
-  once waits and joins observe a request by polling in 10 ms `futex_wait`
+  once waits and joins observe a request by polling in 2 ms `futex_wait`
   slices, so wakeup latency is bounded by that poll interval (not an
   immediate cross-futex wake) and operations that complete without blocking
   can still succeed after a cancellation request. `sleep_ns`, raw futex
@@ -1013,18 +1043,20 @@ supply the TSan runtime.
 
 ## Remaining runtime work (follow-up checklist items)
 
-- Work-stealing scheduler (per-worker deques), stackful task suspension so
-  tasks can suspend on channels/timers/mutexes without blocking workers,
-  structured scopes, and signal-based immediate cancellation wakeups
-  (instead of poll slices). Timer/deadline handling is currently worker
-  poll-driven, not hrtimer/dedicated-timer-thread based.
+- Lock-free/relaxed per-worker deques for work stealing (current stealing
+  shares the scheduler spinlock), stackful task suspension so tasks can
+  suspend on channels/timers/mutexes without blocking workers, structured
+  scopes, and signal-based immediate cancellation wakeups (instead of 2 ms
+  poll slices). Timer/deadline handling is currently worker poll-driven, not
+  hrtimer/dedicated-timer-thread based.
 - Weak CAS, non-lock-free fallbacks, ARM64 stress/race parity and
   memory-model litmus tests, and either TSan-instrumented C implementations
   of the concurrency primitives or a validated sanitizer integration path
   for the assembly runtimes.
 - RwLock strict fairness/deadlock diagnostics, poisoning and owner tracking;
-  dynamic handle-table growth if workloads need more than 4096 live handles
-  per subsystem.
+  sparse/dynamic handle tables if workloads need more than 65536 live handles
+  per subsystem (the fixed 65536-slot tables are already extended from 4096
+  compatibly in v5).
 - Unbuffered rendezvous channels and language-level channel element typing
   integration.
 - Startup/entry glue (`_start` stack/args/env, global init/fini ordering,

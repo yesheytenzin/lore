@@ -4,8 +4,9 @@
  * assembly using raw clone/futex syscalls: it cannot be instrumented by
  * ThreadSanitizer and must not clobber %fs inside a glibc process.  This
  * harness therefore provides a documented pthread/condvar model of the same
- * ABI v5 task-scheduler protocol (bounded N-worker pool, FIFO queue,
- * delayed tasks, timers, handle join/cancel/timeout/duplicate-join, pooled
+ * ABI v5 task-scheduler protocol (bounded N-worker pool, per-worker local
+ * FIFO queues with work stealing, delayed tasks, timers, extended 65536-slot
+ * handle tables, join/cancel/timeout/duplicate-join, pooled
  * task stacks, graceful shutdown) and validates C-visible ABI header
  * invariants plus concurrency-safety of those protocol rules under TSan.
  * The freestanding assembly implementation is tested separately by
@@ -32,7 +33,7 @@
 _Static_assert(LANG_RT_ABI_VERSION == 5u, "ABI version");
 _Static_assert(LANG_RT_ABI_VERSION_MAJOR == 5u, "ABI major");
 _Static_assert(LANG_RT_ABI_VERSION_MINOR == 0u, "ABI minor");
-_Static_assert(LANG_RT_HANDLE_SLOTS == 4096u, "handle slots");
+_Static_assert(LANG_RT_HANDLE_SLOTS == 65536u, "handle slots");
 _Static_assert(LANG_RT_TASK_DEFAULT_WORKERS == 4u, "default workers");
 _Static_assert(LANG_RT_TASK_MAX_WORKERS == 64u, "max workers");
 _Static_assert(LANG_RT_TASK_STACK_BYTES == 524288u, "stack bytes");
@@ -72,7 +73,11 @@ _Static_assert(offsetof(LangRtTaskStats, reserved) == 88u, "stat11");
 
 /* ---- model scheduler -------------------------------------------------- */
 #define MODEL_MAX_WORKERS 64
-#define MODEL_SLOTS 4096
+#define MODEL_SLOTS 65536
+#define MODEL_BASE_SLOTS 4096u
+#define MODEL_HANDLE_SLOT_MASK (MODEL_BASE_SLOTS - 1u)
+#define MODEL_HANDLE_EXT_SHIFT 43u
+#define MODEL_HANDLE_GEN_MASK 0x7fffffffu
 #define MODEL_STACK_POOL_MAX 64
 
 typedef struct ModelTask {
@@ -120,9 +125,11 @@ static int started;
 static int stopping;
 static int shutdown_flag;
 
-static ModelTask *q_head;
-static ModelTask *q_tail;
-static int q_depth;
+static ModelTask *lq_head[MODEL_MAX_WORKERS];
+static ModelTask *lq_tail[MODEL_MAX_WORKERS];
+static int lq_depth[MODEL_MAX_WORKERS];
+static int rr_next;
+static int q_depth; /* global sum of runnable tasks across local queues */
 static ModelTask *delay_head;
 static ModelTask *delay_tail;
 static int delay_depth;
@@ -169,12 +176,35 @@ static void sleep_ms(int ms) {
   }
 }
 
-/* generic handle table helpers (caller holds handle_mu) */
+/* generic handle table helpers (caller holds handle_mu).  Handle encoding
+ * matches librt_x64.S/librt_arm64.S: low 12 bits slot[11:0], bits 12..42
+ * generation, bits 43..46 slot[15:12] (base slots encode unchanged). */
+static uint32_t slot_hint;
+
+static int64_t slot_encode(uint32_t idx, uint32_t gen) {
+  uint64_t low = idx & MODEL_HANDLE_SLOT_MASK;
+  uint64_t ext = (uint64_t)(idx >> 12) << MODEL_HANDLE_EXT_SHIFT;
+  return (int64_t)(((uint64_t)gen << 12) | low | ext);
+}
+
+static uint32_t slot_decode_index(int64_t handle) {
+  uint64_t h = (uint64_t)handle;
+  uint64_t low = h & MODEL_HANDLE_SLOT_MASK;
+  uint64_t ext = (h >> MODEL_HANDLE_EXT_SHIFT) & 15u;
+  return (uint32_t)(low | (ext << 12));
+}
+
+static uint32_t slot_decode_gen(int64_t handle) {
+  return (uint32_t)(((uint64_t)handle >> 12) & MODEL_HANDLE_GEN_MASK);
+}
+
 static int64_t slot_insert_locked(Slot *slots, void *obj) {
-  for (uint32_t i = 0; i < MODEL_SLOTS; i++) {
+  for (uint32_t n = 0; n < MODEL_SLOTS; n++) {
+    uint32_t i = (slot_hint + n) & (MODEL_SLOTS - 1u);
     if (slots[i].obj == NULL) {
       slots[i].obj = obj;
-      return ((int64_t)slots[i].gen << 12) | (int64_t)i;
+      slot_hint = (i + 1u) & (MODEL_SLOTS - 1u);
+      return slot_encode(i, slots[i].gen);
     }
   }
   return -LANG_RT_EAGAIN;
@@ -182,8 +212,8 @@ static int64_t slot_insert_locked(Slot *slots, void *obj) {
 
 static void *slot_lookup_locked(Slot *slots, int64_t handle) {
   if (handle < 0) return NULL;
-  uint64_t idx = (uint64_t)handle & (MODEL_SLOTS - 1u);
-  uint64_t gen = (uint64_t)handle >> 12;
+  uint32_t idx = slot_decode_index(handle);
+  uint32_t gen = slot_decode_gen(handle);
   if (idx >= MODEL_SLOTS) return NULL;
   if (slots[idx].obj == NULL || slots[idx].gen != gen) return NULL;
   return slots[idx].obj;
@@ -191,13 +221,13 @@ static void *slot_lookup_locked(Slot *slots, int64_t handle) {
 
 static int slot_unlink_locked(Slot *slots, int64_t handle, void *obj) {
   if (handle < 0) return -LANG_RT_EINVAL;
-  uint64_t idx = (uint64_t)handle & (MODEL_SLOTS - 1u);
-  uint64_t gen = (uint64_t)handle >> 12;
+  uint32_t idx = slot_decode_index(handle);
+  uint32_t gen = slot_decode_gen(handle);
   if (idx >= MODEL_SLOTS) return -LANG_RT_EINVAL;
   if (slots[idx].obj != obj || slots[idx].gen != gen)
     return -LANG_RT_EINVAL;
   slots[idx].obj = NULL;
-  slots[idx].gen = (slots[idx].gen + 1u) & 0x7fffu;
+  slots[idx].gen = (slots[idx].gen + 1u) & MODEL_HANDLE_GEN_MASK;
   return 0;
 }
 
@@ -285,8 +315,8 @@ static ModelTimer *timer_due_locked(uint64_t now, uint64_t *min_deadline) {
 }
 
 /* ---- model worker loop ----------------------------------------------- */
-static void *model_worker_main(void *unused) {
-  (void)unused;
+static void *model_worker_main(void *arg) {
+  int widx = (int)(intptr_t)arg;
   tls_is_worker = 1;
   for (;;) {
     ModelTask *task = NULL;
@@ -298,11 +328,24 @@ static void *model_worker_main(void *unused) {
         tls_is_worker = 0;
         return NULL;
       }
-      if (q_head != NULL) {
-        task = q_head;
-        q_head = task->next;
-        if (q_head == NULL) q_tail = NULL;
+      int victim = -1;
+      if (lq_head[widx] != NULL) {
+        victim = widx;
+      } else {
+        for (int k = 1; k < worker_count; k++) {
+          int v = (widx + k) % worker_count;
+          if (lq_head[v] != NULL) {
+            victim = v;
+            break;
+          }
+        }
+      }
+      if (victim >= 0) {
+        task = lq_head[victim];
+        lq_head[victim] = task->next;
+        if (lq_head[victim] == NULL) lq_tail[victim] = NULL;
         task->next = NULL;
+        lq_depth[victim]--;
         q_depth--;
         active_tasks++;
         break;
@@ -368,7 +411,11 @@ static void *model_worker_main(void *unused) {
 static int model_ensure_locked(void) {
   if (stopping) return -LANG_RT_EBUSY;
   if (started) return 0;
-  q_head = q_tail = NULL;
+  for (int i = 0; i < MODEL_MAX_WORKERS; i++) {
+    lq_head[i] = lq_tail[i] = NULL;
+    lq_depth[i] = 0;
+  }
+  rr_next = 0;
   q_depth = 0;
   delay_head = delay_tail = NULL;
   delay_depth = 0;
@@ -378,7 +425,8 @@ static int model_ensure_locked(void) {
   stack_created = 0;
   started = 1;
   for (int i = 0; i < worker_count; i++) {
-    if (pthread_create(&workers[i], NULL, model_worker_main, NULL) != 0) {
+    if (pthread_create(&workers[i], NULL, model_worker_main,
+                       (void *)(intptr_t)i) != 0) {
       shutdown_flag = 1;
       return -LANG_RT_ENOMEM;
     }
@@ -444,13 +492,15 @@ static int64_t model_spawn_delayed(void (*entry)(void *), void *arg,
     if (cur == NULL) delay_tail = t;
     delay_depth++;
   } else {
+    int target = worker_count > 0 ? (rr_next++ % worker_count) : 0;
     t->next = NULL;
-    if (q_tail == NULL) {
-      q_head = q_tail = t;
+    if (lq_tail[target] == NULL) {
+      lq_head[target] = lq_tail[target] = t;
     } else {
-      q_tail->next = t;
-      q_tail = t;
+      lq_tail[target]->next = t;
+      lq_tail[target] = t;
     }
+    lq_depth[target]++;
     q_depth++;
   }
   pthread_cond_broadcast(&sched_cv);
@@ -563,7 +613,11 @@ static int64_t model_shutdown(int64_t timeout_ns) {
   started = 0;
   stopping = 0;
   shutdown_flag = 0;
-  q_head = q_tail = NULL;
+  for (int i = 0; i < MODEL_MAX_WORKERS; i++) {
+    lq_head[i] = lq_tail[i] = NULL;
+    lq_depth[i] = 0;
+  }
+  rr_next = 0;
   q_depth = 0;
   delay_head = delay_tail = NULL;
   delay_depth = 0;
@@ -975,6 +1029,38 @@ static void delayed_task(void *arg) {
   atomic_fetch_add(&delayed_hits, 1);
 }
 
+static atomic_int ws_counter;
+
+static void ws_inc_task(void *arg) {
+  (void)arg;
+  atomic_fetch_add_explicit(&ws_counter, 1, memory_order_relaxed);
+}
+
+static void test_work_stealing(void) {
+  CHECK(model_init(2) == 0);
+  atomic_store(&ws_counter, 0);
+  atomic_store(&gate_ready, 0);
+  atomic_store(&gate_flag, 0);
+  int64_t gate = model_spawn(gate_task, NULL);
+  CHECK(gate >= 0);
+  wait_gate_ready(1);
+  int64_t hs[16];
+  for (int i = 0; i < 16; i++) {
+    hs[i] = model_spawn(ws_inc_task, NULL);
+    CHECK(hs[i] >= 0);
+  }
+  for (int waited = 0; waited < 2000; waited++) {
+    if (atomic_load_explicit(&ws_counter, memory_order_acquire) >= 16) break;
+    sleep_ms(1);
+  }
+  CHECK(atomic_load_explicit(&ws_counter, memory_order_acquire) == 16);
+  CHECK(atomic_load_explicit(&gate_flag, memory_order_acquire) == 0);
+  atomic_store_explicit(&gate_flag, 1, memory_order_release);
+  CHECK(model_join(gate) == 0);
+  for (int i = 0; i < 16; i++) CHECK(model_join(hs[i]) == 0);
+  CHECK(model_shutdown(0) == 0);
+}
+
 static void test_shutdown_and_delayed(void) {
   CHECK(model_init(1) == 0);
   atomic_store(&gate_ready, 0);
@@ -1013,8 +1099,9 @@ int main(void) {
     test_ordering_and_join_edges();
     test_timeout_cancel_self_shutdown();
     test_timers();
+    test_work_stealing();
     test_shutdown_and_delayed();
   }
-  printf("tsan-ok reps=2 tests=5 abi=5\n");
+  printf("tsan-ok reps=2 tests=6 abi=5\n");
   return 0;
 }
