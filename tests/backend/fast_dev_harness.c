@@ -241,6 +241,14 @@ static int print_stats(LangIrModule *irm, const char *path) {
   printf("fused_compare_branches=%zu\n", res.stats.fused_compare_branches);
   printf("fused_load_op_stores=%zu\n", res.stats.fused_load_op_stores);
   printf("fused_local_copies=%zu\n", res.stats.fused_local_copies);
+  printf("fused_mem_compare_branches=%zu\n",
+         res.stats.fused_mem_compare_branches);
+  printf("fused_local_ops=%zu\n", res.stats.fused_local_ops);
+  printf("fused_local_loads=%zu\n", res.stats.fused_local_loads);
+  printf("fused_compare_sets=%zu\n", res.stats.fused_compare_sets);
+  printf("extra_register_writes=%zu\n", res.stats.extra_register_writes);
+  printf("extra_register_reads=%zu\n", res.stats.extra_register_reads);
+  printf("extra_register_spills=%zu\n", res.stats.extra_register_spills);
   printf("slot_stores=%zu\n", res.stats.slot_stores);
   printf("slot_loads=%zu\n", res.stats.slot_loads);
   printf("slot_stores_elided=%zu\n", res.stats.slot_stores_elided);

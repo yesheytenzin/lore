@@ -45,6 +45,13 @@ typedef struct FastDevStats {
   size_t fused_compare_branches; /* comparison+branch fused templates */
   size_t fused_load_op_stores; /* load-local/op-immediate/store-local fusions */
   size_t fused_local_copies; /* load-local/store-local copy fusions */
+  size_t fused_mem_compare_branches; /* compare-branch with local mem operands */
+  size_t fused_local_ops;    /* load-local + immediate op fused templates */
+  size_t fused_local_loads;  /* load-local + tag/field deref fused templates */
+  size_t fused_compare_sets; /* fused compare + setcc producing bool in RAX */
+  size_t extra_register_writes; /* values cached directly in R8/R9 */
+  size_t extra_register_reads;  /* consumers reusing R8/R9 cache without load */
+  size_t extra_register_spills; /* R8/R9 cache values stored to frame slots */
   size_t slot_stores;        /* canonical frame-slot stores emitted */
   size_t slot_loads;         /* canonical operand-slot loads emitted */
   size_t slot_stores_elided; /* deferred stores dropped by liveness DSE */
@@ -90,7 +97,7 @@ and must be released with `fast_dev_free()`.
 ### 1. Template table
 
 `FAST_DEV_TEMPLATE_LIST(X)` (single-patch stubs) and
-`FAST_DEV_FUSED_TEMPLATE_LIST(X)` (multi-hole fused stubs) define **350
+`FAST_DEV_FUSED_TEMPLATE_LIST(X)` (multi-hole fused stubs) define **549
 pre-encoded x86-64 stubs** as static byte arrays. Each entry records:
 
 - a stable name (`MOV_IMM64_RAX`, `MOV_RBP_TO_RAX`, `CALL_REL32`, `JE_REL32`,
@@ -146,7 +153,7 @@ contains no per-encoding byte emission.
 ### 2.1 Deferred accumulator cache, liveness and register reuse
 
 The emitter keeps operand-stack values out of their canonical frame slots
-until needed.  Three independent deferred representations are tracked in
+until needed.  Four independent deferred representations are tracked in
 `EmitCtx`:
 
 - **RAX cache:** RAX holds the value of one operand slot whose frame store is
@@ -160,7 +167,16 @@ until needed.  Three independent deferred representations are tracked in
   `acc = acc * i` into `load a; load b; op` with no spills, using the
   `RAX,RDX` ALU/compare templates (and a heuristic skips RDX placement when
   the next instruction would immediately force the value back to RAX, e.g.
-  a constant push followed by an immediate op).
+  a constant push followed by an immediate op);
+- **R8/R9 cache:** third and fourth straight-line values are held in R8 and
+  R9 when RAX/RDX already hold live lower slots (for example six-argument
+  call setup such as `sum6(a,b,c,d,e,f)` or nested expressions).  Consumers
+  move cached values directly with pre-encoded register-move templates;
+  R8/R9 values are stored back to canonical frame slots (or elided by
+  liveness DSE) when live across calls, aggregate helpers, control-flow
+  joins or register pressure, and `extra_register_{writes,reads,spills}`
+  count this four-register cache activity.  The virtual-constant
+  representation remains available alongside the four physical registers.
 
 Per-instruction **operand-slot liveness** (`live_in`/`live_out` bitsets over
 the reachable CFG, computed backward from exact read/write sets for every
@@ -171,9 +187,10 @@ analysis is conservative at joins and calls; every control-flow boundary
 canonicalises live cached values before labels/branches so arbitrary CFG
 merges and the stack-slot ABI remain valid.  Calls and builtins use
 `cache_prepare_call()` to flush only live slots below the argument base and
-consume cached arguments directly from RAX/RDX or folded constants.  The
-stack-slot model is unchanged: every spillable value still has a canonical
-frame slot and the lowering can fall back to it at any time.
+consume cached arguments directly from RAX/RDX/R8/R9 or folded constants,
+using direct register-move templates so multi-argument setup avoids frame
+traffic.  The stack-slot model is unchanged: every spillable value still
+has a canonical frame slot and the lowering can fall back to it at any time.
 
 ### 2.2 Fused and immediate templates
 
@@ -186,6 +203,23 @@ emit):
   operand-immediate or register form (`CMP_EAX_IMM32_Jcc_REL32`,
   `CMP_RAX_RCX_Jcc_REL32`, `CMP_RAX_RDX_Jcc_REL32`, 32/64-bit and all ten
   signed/unsigned conditions), choosing the JZ/JNZ inversion directly;
+- **memory compare/branch:** `LOAD_LOCAL x; PUSH const; CMP; JZ/JNZ` and
+  `LOAD_LOCAL x; LOAD_LOCAL y; CMP; JZ/JNZ` become one memory-operand
+  compare-branch template (`CMP_M32|M64_IMM32_Jcc_REL32`,
+  `CMP_M32|M64_M32|M64_Jcc_REL32`) with local disp32 and branch rel32 holes;
+  enum tag tests `LOAD_LOCAL x; ENUM_TAG; PUSH const; CMP; JZ/JNZ` fuse into
+  one `ENUM_TAG_LOCAL_IMM32_Jcc_REL32` stub; simple `TEST + JZ/JNZ` and
+  assertion/contract checks use fused `TEST_RAX|RDX_RDX_Jcc_REL32` stubs;
+- **local immediate ops:** `LOAD_LOCAL x; PUSH const; ADD/SUB/MUL/AND/OR/XOR/
+  SHL/SHR` lowers to a single `FLI_*` template (32/64-bit signed/unsigned,
+  preserving overflow traps and `movsxd` canonicalisation); `LOAD_LOCAL x;
+  ENUM_TAG` and `LOAD_LOCAL x; STRUCT_GET/ENUM_PAYLOAD` fuse into single
+  local-tag / local-deref stubs (`LOAD_LOCAL_ENUM_TAG`,
+  `LOAD_LOCAL_LOAD_DISP`);
+- **local compare-set:** standalone `LOAD_LOCAL x; (PUSH const|LOAD_LOCAL y);
+  CMP` becomes one load/cmp/setcc/movzx stub (`CMP_M32|M64_*_SETcc_RAX`,
+  `CMP_EAX|RAX_*_SETcc_RAX`) returning a canonical bool in RAX, and generic
+  standalone compares use fused immediate/RCX/RDX compare-set templates;
 - **load-op-store:** `LOAD_LOCAL x; PUSH const; ADD/SUB; STORE_LOCAL y`
   (optionally wrapped in the expression-statement `DUP; STORE; POP` tail)
   becomes one `FLOS_*` template; `LOAD_LOCAL x; LOAD_LOCAL y; ADD/SUB/MUL;
@@ -207,14 +241,19 @@ emit):
   virtual constant (64-bit constants fall back to the register path unless
   they fit a sign-extended imm32).
 
-`fused_compare_branches`, `fused_load_op_stores` and `fused_local_copies`
-count template-copy fusions; `peephole_immediates` counts folded immediate
-binary/compare operands.  All fused paths preserve canonicalisation, overflow
-and divide-by-zero traps, debug rows and determinism; the checked-in corpus
-reduces aggregate `template_copies` by 21.1% (e.g. `driver_math.lore`
-2314 -> 1542, `payload_patterns.lore` 1284 -> 982, `idioms_loops_recursion`
-547 -> 411, `idioms_arrays_strings.lore` 601 -> 496, `fib.lore` 304 -> 285)
-with identical fast/direct runtime output.
+`fused_compare_branches`, `fused_mem_compare_branches`, `fused_local_ops`,
+`fused_local_loads`, `fused_compare_sets`, `fused_load_op_stores` and
+`fused_local_copies` count template-copy fusions; `peephole_immediates`
+counts folded immediate binary/compare operands.  All fused paths preserve
+canonicalisation, overflow and divide-by-zero traps, debug rows and
+determinism; the checked-in corpus reduces aggregate `template_copies` by
+28.0% against the pre-optimization baselines (e.g. `driver_math.lore`
+2314 -> 1407, `payload_patterns.lore` 1284 -> 833,
+`idioms_loops_recursion.lore` 547 -> 385, `idioms_arrays_strings.lore`
+601 -> 468, `string_patterns.lore` 927 -> 668, `driver_prelude.lore`
+874 -> 600, `fib.lore` 304 -> 278) with identical fast/direct runtime
+output.  Relative to the previous 350-template release the corpus drops
+from 7808 to 7125 copies (-683 copies / 8.7% fewer copies).
 
 ### 3. Supported IR coverage
 
@@ -430,9 +469,11 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
   runner parity (in addition to harness-level determinism);
 - deterministic byte-identical output and stats across fresh-process
   rebuilds and repeated runner executions, including nonzero deterministic
-  accumulator/peephole/fused-template statistics and reduced template-copy
-  counts (`fib` below the pre-accumulator 312, pre-peephole 307 and
-  pre-fusion 304 baselines); benchmark receipts over 11 corpus fixtures
+  accumulator/peephole/fused-template statistics, four-register R8/R9
+  cache exercise (`extra_register_writes`/`reads` > 0, no spills on the
+  six-argument `regcache` fixture) and reduced template-copy counts (`fib`
+  below the pre-accumulator 312, pre-peephole 307, pre-fusion 304 and
+  previous-release 285 baselines); benchmark receipts over 11 corpus fixtures
   assert per-fixture and aggregate copy reductions against pre-optimization
   baselines, deterministic stats, preserved fast/direct execution and a
   median compile+emit timing bound, and `tests/backend/fast_dev_bench.py`
@@ -524,17 +565,18 @@ indirection.
   No PIE, dynamic linking or ARM64 counterpart. External `C` functions are
   supported as relocations in objects/asm, but remain unresolved errors in
   executables (the freestanding executable path has no dynamic loader).
-- **Straight-line two-register cache, not a global register allocator:**
-  lowering caches up to two deferred values in RAX/RDX plus one virtual
-  constant, performs CFG liveness dead-store elimination and fused
-  load-op-store/compare-branch/local-copy templates. It is still a
-  stack-slot-model backend: values live across control-flow joins are
-  canonicalised into their frame slots, there is no full SSA/linear-scan
-  allocator or callee-saved register allocation, and only the top
-  straight-line window is register-resident. Locals and globals remain
-  canonical memory words (only operand-stack slots are cached), so a
-  cross-block SSA allocator with callee-saved registers is the next step
-  for reducing spills across calls (e.g. the `fib(n-1)` result spill).
+- **Straight-line four-register cache, not a global register allocator:**
+  lowering caches up to four deferred operand-stack values in RAX/RDX/R8/R9
+  plus one virtual constant, performs CFG liveness dead-store elimination
+  and fused memory-compare-branch/local-op/local-deref/compare-set/
+  load-op-store/local-copy templates. It is still a stack-slot-model
+  backend: values live across control-flow joins are canonicalised into
+  their frame slots, there is no full SSA/linear-scan allocator or
+  callee-saved register allocation, and only the top straight-line window is
+  register-resident. Locals and globals remain canonical memory words (only
+  operand-stack slots are cached), so a cross-block SSA allocator with
+  callee-saved registers is the next step for reducing spills across calls
+  and loop-carried values (e.g. the `fib(n-1)` result spill).
 - **Heap model:** bump allocator via `mmap`; no free/GC/RC, and aggregate
   updates copy entire arrays/structs (matches direct backend value
   semantics but is `O(n)` per update). Large copy loops are emitted inline.

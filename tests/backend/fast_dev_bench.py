@@ -43,6 +43,9 @@ STAT_FIELDS = (
     "template_copies", "patched_sites", "code_bytes", "image_bytes",
     "accumulator_writes", "accumulator_reads", "peephole_immediates",
     "fused_compare_branches", "fused_load_op_stores", "fused_local_copies",
+    "fused_mem_compare_branches", "fused_local_ops", "fused_local_loads",
+    "fused_compare_sets", "extra_register_writes", "extra_register_reads",
+    "extra_register_spills",
     "slot_stores", "slot_loads", "slot_stores_elided", "debug_rows",
 )
 

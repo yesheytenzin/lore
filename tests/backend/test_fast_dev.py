@@ -764,6 +764,9 @@ fn main() -> i32 {
   u32 w = u >> 4u32;
   print_u32(v); print_nl();
   print_u32(w); print_nl();
+  u32 t = 3u32;
+  u32 t2 = t << 31u32;
+  print_u64(t2 as u64); print_nl();
   u64 q = 18446744073709551615u64;
   u64 r = q - 1u64;
   print_u64(r); print_nl();
@@ -773,7 +776,7 @@ fn main() -> i32 {
         compare_case(harness, imm_src, tmp, "imm_ops",
                      "-4\n-10\n-21\n9\n-7\n-2\n-28\n-2\n"
                      "true\ntrue\nfalse\n-2000000024690\n"
-                     "4\n268435455\n18446744073709551614\n",
+                     "4\n268435455\n2147483648\n18446744073709551614\n",
                      0, None, env=env)
         imstats = run([harness, "stats", imm_src], env=env)
         if imstats.returncode != 0:
@@ -782,6 +785,34 @@ fn main() -> i32 {
         if imkv["peephole_immediates"] <= 0:
             fail(f"imm_ops did not trigger immediate peephole: {imkv}")
         print("parity: immediate_peephole: OK")
+
+        # Four-register straight-line operand cache: six-local call argument
+        # setup exercises RAX/RDX/R8/R9 caching with direct moves and no
+        # spills, preserving fast/direct execution and deterministic stats.
+        regcache_src = tmp / "regcache.lore"
+        write_lore(regcache_src, """fn sum6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
+  return a + b + c + d + e + f;
+}
+fn main() -> i32 {
+  i32 a = 1; i32 b = 2; i32 c = 3; i32 d = 4; i32 e = 5; i32 f = 6;
+  i32 r = sum6(a, b, c, d, e, f);
+  print_i32(r);
+  print_nl();
+  return 0;
+}
+""")
+        compare_case(harness, regcache_src, tmp, "regcache", "21\n", 0, None,
+                     env=env)
+        rgstats = run([harness, "stats", regcache_src], env=env)
+        if rgstats.returncode != 0:
+            fail(f"regcache stats failed: {rgstats.stderr}")
+        rgkv = parse_kv(rgstats.stdout)
+        if rgkv["extra_register_writes"] <= 0 or \
+           rgkv["extra_register_reads"] <= 0:
+            fail(f"regcache did not exercise R8/R9 cache: {rgkv}")
+        if rgkv["extra_register_spills"] != 0:
+            fail(f"regcache unexpectedly spilled extras: {rgkv}")
+        print("parity: register_cache_r8_r9: OK")
 
         # Writable globals live in .bss (NOBITS) inside the R+W segment and
         # remain readable/writable at runtime; allocator state uses .data.
@@ -1580,6 +1611,13 @@ fn main() -> i32 {
                      f"beat baseline {old_copies}")
             if bkv["code_bytes"] <= 0 or bkv["image_bytes"] <= 0:
                 fail(f"benchmark {name}: empty code/image")
+            for extra_key in ("fused_mem_compare_branches",
+                              "fused_local_ops", "fused_local_loads",
+                              "fused_compare_sets", "extra_register_writes",
+                              "extra_register_reads",
+                              "extra_register_spills"):
+                if extra_key not in bkv:
+                    fail(f"benchmark {name}: missing stats field {extra_key}")
             total_old += old_copies
             total_new += copies
             receipt.append((name, old_copies, copies,

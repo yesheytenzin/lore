@@ -67,6 +67,13 @@ typedef struct FastDevStats {
   size_t fused_compare_branches; /* comparison+branch fused into one template copy */
   size_t fused_load_op_stores; /* load-local/op-imm/store-local fused templates */
   size_t fused_local_copies; /* load-local/store-local copy fused templates */
+  size_t fused_mem_compare_branches; /* compare-branch with local mem operands */
+  size_t fused_local_ops;    /* load-local + immediate op fused templates */
+  size_t fused_local_loads;  /* load-local + tag/field deref fused templates */
+  size_t fused_compare_sets; /* fused compare + setcc producing bool in RAX */
+  size_t extra_register_writes; /* values cached directly in R8/R9 */
+  size_t extra_register_reads;  /* consumers reusing R8/R9 cache without load */
+  size_t extra_register_spills; /* R8/R9 cache values stored to frame slots */
   size_t slot_stores;        /* canonical frame-slot stores emitted */
   size_t slot_loads;         /* canonical operand-slot loads emitted */
   size_t slot_stores_elided; /* deferred stores dropped by liveness DSE */
