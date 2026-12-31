@@ -267,15 +267,6 @@ static int fn_add_locals(LangIrFunction *fn, size_t count, uint32_t *out_base) {
  * fallback is the default: any i64/u64/f64/str/aggregate payload or malformed
  * variant table declines packing. Multi-payload variants are bit-packed by
  * FIELDS when all payload bits plus the tag fit in 64 bits. */
-static uint32_t layout_bits_for_variants(uint32_t n) {
-  uint32_t bits = 0u;
-  uint32_t cap = 1u;
-  while (cap < n && bits < 32u) {
-    cap <<= 1u;
-    bits++;
-  }
-  return bits;
-}
 
 static uint8_t plan_enum_packing(const LangIrType *t, int *malformed,
                                  uint8_t *out_payload_bits) {
@@ -337,32 +328,9 @@ static uint8_t plan_enum_packing(const LangIrType *t, int *malformed,
     *out_payload_bits = 32u;
     return LANG_IR_ENUM_PACK_WORD32;
   }
-  /* Multi-payload bit packing: payload fields occupy the low bits (each bool
-   * 1 bit, i32/u32 32 bits) and the variant tag sits above them. A single
-   * variant needs no tag bits, so two 32-bit payloads fill all 64 bits. */
-  uint32_t tag_bits = layout_bits_for_variants(t->n_variants);
-  if (t->n_variants > 0x7fffffffu) {
-    return LANG_IR_ENUM_PACK_NONE;
-  }
-  if (max_bits >= 64u) {
-    if (t->n_variants != 1u || max_bits > 64u) {
-      return LANG_IR_ENUM_PACK_NONE;
-    }
-  } else if ((uint64_t)t->n_variants >
-             ((uint64_t)1u << (64u - max_bits - tag_bits)) * 1u) {
-    /* Reject when the tag does not fit; the exact check below is tighter. */
-    if (tag_bits > 64u - max_bits) {
-      return LANG_IR_ENUM_PACK_NONE;
-    }
-  }
-  if (max_bits < 64u && tag_bits > 64u - max_bits) {
-    return LANG_IR_ENUM_PACK_NONE;
-  }
-  if (max_bits == 0u) {
-    return LANG_IR_ENUM_PACK_NONE;
-  }
-  *out_payload_bits = (uint8_t)max_bits;
-  return LANG_IR_ENUM_PACK_FIELDS;
+  /* Multi-payload variants require backend support; retain the safe
+   * fallback until emitters consume FIELDS packing. */
+  return LANG_IR_ENUM_PACK_NONE;
 }
 
 static int rewrite_function(LangIrFunction *fn, const LangIrModule *mod,
