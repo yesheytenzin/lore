@@ -2167,6 +2167,60 @@ static int strength_pass(LangIrFunction *fn, int *out_changed,
       continue;
     }
     uint32_t t = op->type;
+    /* DUP-fed self operations evaluate the operand once (the DUP peeks a
+     * copy without popping) and are provably trap-free:
+     *   DUP; AND/OR  -> identity (drop both)
+     *   DUP; SUB/XOR -> zero (DUP lowered to POP, op to typed zero)
+     *   DUP; EQ/NE (integers/bool) / LT/LE/GT/GE (integers) -> const bool
+     * ADD/MUL/DIV/MOD are intentionally excluded (signed overflow or
+     * divide-by-zero checks would otherwise be elided). */
+    if (rhs->op == LIR_DUP &&
+        (rhs->type == t || rhs->type == LANG_IR_NO_INDEX) &&
+        (is_integer_type(t) || t == LIR_T_BOOL)) {
+      int handled = 0;
+      if ((op->op == LIR_BITAND || op->op == LIR_BITOR) &&
+          is_integer_type(t)) {
+        (void)set_nop(rhs);
+        (void)set_nop(op);
+        handled = 1;
+      } else if ((op->op == LIR_SUB || op->op == LIR_BITXOR) &&
+                 is_integer_type(t)) {
+        LangIrInstr orig = *op;
+        set_pop(rhs);
+        CVal z = cval_unknown(t);
+        z.known = 1;
+        z.i64 = 0;
+        z.u64 = 0;
+        set_const_instr(op, &z, &orig);
+        handled = 1;
+      } else if ((op->op == LIR_EQ || op->op == LIR_NE ||
+                  op->op == LIR_LT || op->op == LIR_LE ||
+                  op->op == LIR_GT || op->op == LIR_GE) &&
+                 (is_integer_type(t) ||
+                  (t == LIR_T_BOOL &&
+                   (op->op == LIR_EQ || op->op == LIR_NE)))) {
+        LangIrInstr orig = *op;
+        int truth = 0;
+        if (op->op == LIR_EQ || op->op == LIR_LE || op->op == LIR_GE) {
+          truth = 1;
+        }
+        set_pop(rhs);
+        CVal b = cval_unknown(LIR_T_BOOL);
+        b.known = 1;
+        b.u64 = truth ? 1u : 0u;
+        set_const_instr(op, &b, &orig);
+        handled = 1;
+      }
+      if (handled) {
+        changed = 1;
+        if (st != NULL) {
+          st->strength_reductions++;
+          st->algebraic_simplifications++;
+        }
+        i++;
+        continue;
+      }
+    }
     if (!is_integer_type(t) || rhs->type != t) {
       continue;
     }

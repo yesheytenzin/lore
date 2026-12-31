@@ -148,10 +148,13 @@ or the field is out of range.
 ## Tests
 
 - `tests/unit/test_ir.c`: `test_compact_layout_reorder` (measurement, default
-  preservation, field order/remap, verifier validity, idempotence) and
+  preservation, field order/remap, `lang_ir_layout_field_span` compact
+  metadata, verifier validity, idempotence) and
   `test_compact_layout_enum_packing` (bool niche + word32 selection, safe
   fallback for i64/multi-payload enums, stats, measurement, idempotence,
-  verifier validity, and direct-backend execution parity).
+  verifier validity, and direct-backend execution parity). Additional
+  optimizer coverage checks SRA fail-closed behavior for dynamic array indices
+  and escaping aggregate arguments.
 - `tests/cli/test_build_cli.py`: `test_compact_layout_flag` (CLI validation,
   VM independence, deterministic IR, declaration default equivalence, and
   output parity on direct/fast/AArch64-via-QEMU/LLVM backends when available;

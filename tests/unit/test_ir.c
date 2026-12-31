@@ -1909,6 +1909,156 @@ static void test_optimizer_all_levels_execution_parity(void) {
 }
 #endif
 
+static int test_insert_instrs(LangIrModule *m, size_t fi, size_t pos,
+                              const LangIrInstr *seq, size_t count) {
+  if (fi >= m->n_funcs || count == 0u) {
+    return 1;
+  }
+  LangIrFunction *fn = &m->funcs[fi];
+  if (pos > fn->n_instrs) {
+    return 1;
+  }
+  size_t old_n = fn->n_instrs;
+  LangIrInstr *grown = (LangIrInstr *)realloc(
+      fn->instrs, (old_n + count) * sizeof(LangIrInstr));
+  if (grown == NULL) {
+    return 1;
+  }
+  fn->instrs = grown;
+  if (pos < old_n) {
+    memmove(&fn->instrs[pos + count], &fn->instrs[pos],
+            (old_n - pos) * sizeof(LangIrInstr));
+  }
+  memcpy(&fn->instrs[pos], seq, count * sizeof(LangIrInstr));
+  fn->n_instrs = old_n + count;
+  return 0;
+}
+
+/* DUP-fed algebraic peepholes: safe self-ops fold, trapping ADD stays. */
+static void test_optimizer_dup_self_peepholes(void) {
+  const char *src =
+      "fn dupcases(x: i32) -> i32 { return x; }\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(dupcases(5)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "dup-self fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  int fi = -1;
+  for (size_t i = 0; i < irm->n_funcs; i++) {
+    if (irm->funcs[i].name != NULL &&
+        strcmp(irm->funcs[i].name, "dupcases") == 0) {
+      fi = (int)i;
+    }
+  }
+  check(fi >= 0, "dupcases function found");
+  if (fi < 0) {
+    lang_ir_module_free(irm);
+    return;
+  }
+  LangIrFunction *fn = &irm->funcs[(size_t)fi];
+  size_t ret_pos = SIZE_MAX;
+  for (size_t i = fn->n_instrs; i > 0; i--) {
+    if (fn->instrs[i - 1u].op == LIR_RET) {
+      ret_pos = i - 1u;
+      break;
+    }
+  }
+  check(ret_pos != SIZE_MAX, "dupcases return located");
+  if (ret_pos == SIZE_MAX || fn->n_locals == 0u) {
+    lang_ir_module_free(irm);
+    return;
+  }
+  LangIrInstr seq[40];
+  memset(seq, 0, sizeof(seq));
+  size_t n = 0u;
+  const LangIrOp safe_ops[6] = {LIR_BITAND, LIR_BITOR, LIR_SUB,
+                                LIR_BITXOR, LIR_EQ, LIR_NE};
+  for (size_t k = 0; k < 6u; k++) {
+    seq[n].op = LIR_LOAD_LOCAL;
+    seq[n].type = LIR_T_I32;
+    seq[n].a = 0u;
+    n++;
+    seq[n].op = LIR_DUP;
+    seq[n].type = LIR_T_I32;
+    seq[n].a = LANG_IR_NO_INDEX;
+    n++;
+    seq[n].op = safe_ops[k];
+    seq[n].type = LIR_T_I32;
+    seq[n].a = LANG_IR_NO_INDEX;
+    n++;
+    seq[n].op = LIR_POP;
+    seq[n].type = LANG_IR_NO_INDEX;
+    seq[n].a = LANG_IR_NO_INDEX;
+    n++;
+  }
+  /* Unsafe: DUP; ADD can overflow and must remain. */
+  seq[n].op = LIR_LOAD_LOCAL;
+  seq[n].type = LIR_T_I32;
+  seq[n].a = 0u;
+  n++;
+  seq[n].op = LIR_DUP;
+  seq[n].type = LIR_T_I32;
+  seq[n].a = LANG_IR_NO_INDEX;
+  n++;
+  seq[n].op = LIR_ADD;
+  seq[n].type = LIR_T_I32;
+  seq[n].a = LANG_IR_NO_INDEX;
+  n++;
+  seq[n].op = LIR_POP;
+  seq[n].type = LANG_IR_NO_INDEX;
+  seq[n].a = LANG_IR_NO_INDEX;
+  n++;
+  check(test_insert_instrs(irm, (size_t)fi, ret_pos, seq, n) == 0,
+        "dup-self sequences inserted");
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+        "dup-self fixture verifies");
+  lang_ir_issues_free(&issues);
+  if (issues.count != 0u) {
+    lang_ir_module_free(irm);
+    return;
+  }
+  LangIrOptimizeStats st;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(irm, 1, &issues, &st) == 0 &&
+            issues.count == 0,
+        "dup-self fixture optimizes");
+  lang_ir_issues_free(&issues);
+  check(st.strength_reductions >= 6u,
+        "six safe DUP self-ops strength reduced");
+  check(st.algebraic_simplifications >= 6u,
+        "six safe DUP self-ops algebraically simplified");
+  int add_left = 0;
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    if (fn->instrs[i].op == LIR_ADD) add_left++;
+  }
+  check(add_left >= 1, "trapping DUP;ADD is preserved");
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+        "dup-self optimized IR verifies");
+  lang_ir_issues_free(&issues);
+  LangIrOptimizeStats st2;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(irm, 1, &issues, &st2) == 0 &&
+            issues.count == 0,
+        "dup-self second optimize succeeds");
+  lang_ir_issues_free(&issues);
+  check(st2.strength_reductions == 0u,
+        "dup-self peepholes are idempotent");
+  lang_ir_module_free(irm);
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "5\n");
+#endif
+}
+
 static void test_optimizer_proof_check_elision(void) {
   const char *src =
       "fn ops(x: i32, y: i32) -> i32 {\n"
@@ -2590,6 +2740,52 @@ static void test_compact_layout_enum_packing(void) {
   lang_ir_module_free(irm);
 }
 
+/* SRA must fail closed on dynamic indexing and aggregate escapes. */
+static void test_optimizer_sra_dynamic_escape_fail_closed(void) {
+  const char *src =
+      "struct Pair { a: i32, b: i64 }\n"
+      "fn take(p: Pair) -> i32 { return p.a + (p.b as i32); }\n"
+      "fn dyn(i: i32, v: i32) -> i32 {\n"
+      "  i32[3] a = [1, 2, 3];\n"
+      "  a[i] = v;\n"
+      "  return a[0] + a[i];\n"
+      "}\n"
+      "fn escaped(v: i32) -> i32 {\n"
+      "  Pair p = Pair(v + 1, 9 as i64);\n"
+      "  return take(p);\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(dyn(1, 7)); print_nl();\n"
+      "  print_i32(escaped(4)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "SRA fail-closed fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm != NULL) {
+    LangIrOptimizeStats st1, st2;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(irm, 1, &issues, &st1) == 0 &&
+              issues.count == 0,
+          "SRA fail-closed fixture optimizes");
+    check(st1.scalar_replacements == 0u && st1.scalar_locals_added == 0u,
+          "dynamic index and escaping aggregates are not scalar-replaced");
+    check(lang_ir_verify_module(irm, &issues) == 0,
+          "SRA fail-closed optimized IR verifies");
+    check(lang_ir_optimize_module_stats(irm, 1, &issues, &st2) == 0 &&
+              st2.scalar_replacements == 0u,
+          "SRA fail-closed optimization is idempotent");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "8\n14\n");
+#endif
+}
+
 static void test_optimizer_scalar_replacement_nested_and_writes(void) {
   const char *src =
       "struct Pair { a: i32, b: i64 }\n"
@@ -2709,6 +2905,7 @@ int main(void) {
   test_optimizer_passes();
   test_optimizer_scalar_replacement_stats();
   test_optimizer_scalar_replacement_nested_and_writes();
+  test_optimizer_sra_dynamic_escape_fail_closed();
   test_optimizer_scalar_array_replacement();
   test_compact_layout_enum_packing();
   test_optimizer_copy_propagation_stats();
@@ -2721,6 +2918,7 @@ int main(void) {
   test_optimizer_unroll_and_strength_stats();
   test_optimizer_partial_unroll_stats();
   test_optimizer_all_levels_execution_parity();
+  test_optimizer_dup_self_peepholes();
   test_optimizer_proof_check_elision();
   test_optimizer_range_assert_elision();
   test_lower_test_module();

@@ -193,6 +193,17 @@ scaffold version and date.
 ## [0.0.1-scaffold] — 2026-12-31
 
 ### Added
+- `ir/min_size`: prove additional dead pure expressions with unknown operands
+  removable when the literal RHS makes the op trap-free (`x+0`, `x-0`, `x*0`,
+  `x*1`, `x/1`, `x%1`, and in-range literal shifts), preserving evaluation and
+  all R0002/R0003 trap cases; add idempotence and trap-preservation unit tests.
+- `ir/optimize`: add DUP-fed self-operation peepholes (`DUP; AND/OR` identity,
+  `DUP; SUB/XOR` typed zero, `DUP; EQ/NE/LT/LE/GT/GE` constant bool) that keep
+  operand evaluation and leave trapping `DUP; ADD/MUL/DIV/MOD` untouched, with
+  stats, verifier, idempotence and O0..O1 execution parity tests.
+- `ir/optimize` tests: add SRA fail-closed coverage proving dynamic array
+  indexing and escaping aggregate arguments are not scalar-replaced; document
+  remaining layout/native-packing and SRA gaps in `docs/layout.md`.
 
 - Direct AArch64 signed-to-unsigned integer casts now compare the source before
   trapping negatives, fixing spurious `R0002` traps (e.g. `i64 -> u64` and

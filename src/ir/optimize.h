@@ -66,7 +66,8 @@ void lang_ir_optimize_stats_init(LangIrOptimizeStats *stats);
  * push or source local when every reachable predecessor agrees; skipped when
  * the analysis budget or fixpoint iteration cap is reached), redundant
  * local-store lowering to POP, CFG liveness-based dead local-store lowering to
- * POP, safe algebraic identity cleanup (x+0, x*1, x&~0, ...), dead
+ * POP, safe algebraic identity cleanup (x+0, x*1, x&~0, DUP-fed self-ops
+ * such as x&x/x-x/x==x, ...), dead
  * pure-instruction elimination, NOT-feed conditional-branch inversion,
  * constant conditional-branch folding, proof-backed strength reduction /
  * check elision (unsigned div/mod by literal power-of-two to shift/mask,
