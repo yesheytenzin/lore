@@ -41,6 +41,7 @@ FRONTEND_C = sorted((SRC / "frontend").glob("*.c"))
 IR_C = [
     SRC / "ir" / "ir.c",
     SRC / "ir" / "optimize.c",
+    SRC / "ir" / "ssa.c",
     SRC / "ir" / "verify.c",
 ]
 
