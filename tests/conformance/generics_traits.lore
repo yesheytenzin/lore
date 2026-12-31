@@ -1,0 +1,42 @@
+// test: generic trait declarations, associated types, generic impls/methods and bounds
+// expect-exit: 0
+pub struct Boxed[T] { v: T }
+
+pub trait Convert[T] {
+  type Out;
+  fn value() -> T;
+  fn out() -> Out;
+}
+
+impl[T] Convert[T] for Boxed[T] {
+  type Out = bool;
+  fn value() -> T { return self.v; }
+  fn out() -> bool { return true; }
+}
+
+pub trait Maker {
+  fn wrap[U](x: U) -> Boxed[U];
+}
+
+impl Maker for Boxed[i32] {
+  fn wrap[U](x: U) -> Boxed[U] { return Boxed[U](x); }
+}
+
+fn ask[U: Convert[i32]](b: U) -> i32 { return b.value() + 1; }
+
+fn main() -> i32 {
+  Boxed[i32] a = Boxed[i32](7);
+  Boxed[bool] c = a.wrap(true);
+  print_i32(ask(a));
+  print_str(":");
+  print_i32(a.value());
+  print_str(":");
+  if a.out() {
+    print_str("out");
+  }
+  Boxed[i32] d = a.wrap(42);
+  print_str(":");
+  print_i32(d.v);
+  print_nl();
+  return 0;
+}

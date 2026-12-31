@@ -686,8 +686,10 @@ lowers functions reachable from `main`.
 - Static traits/impls (methods, default method bodies, supertraits, coherence
   and generic bounds checked during template checking and monomorphization)
   compile to hidden per-impl functions shared by VM/IR/direct/ARM64/fast/LLVM;
-  associated types, generic trait/impl declarations, orphan rules, and
-  trait objects remain planned. `view`/references/pointers and
+  generic trait/impl declarations, associated-type declarations/bindings and
+  generic `From` impls are specialized by mono before lowering (see
+  `docs/generic-traits.md`); generic-bound associated-type projections, orphan
+  rules, and trait objects remain planned. `view`/references/pointers and
   `for` over non-array/str iterables remain deferred (in-language `test`
   declarations and `lang test` are implemented). `goto`/arbitrary statement
   labels remain deferred (`spec/05-statements.md` §05.11).

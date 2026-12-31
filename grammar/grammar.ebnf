@@ -26,7 +26,8 @@ fn_decl         = "fn" , IDENT , [ generics ] , "(" , [ params ] , ")"
 
 generics        = "[" , generic_param , { "," , generic_param } , "]" ;
 generic_param   = IDENT , [ ":" , bound_list ] ;
-bound_list      = path , { "+" , path } ;
+bound           = path , [ "[" , type_list , "]" ] ;
+bound_list      = bound , { "+" , bound } ;
 
 params          = param , { "," , param } ;
 param           = [ "mut" | "move" ] , IDENT , ":" , type ;
@@ -48,10 +49,15 @@ variants        = { IDENT , [ "(" , type_list , ")" ] , [ "," ] } ;
 trait_decl      = "trait" , IDENT , [ generics ] , [ ":" , bound_list ]
                 , "{" , { trait_item } , "}" ;
 trait_item      = "fn" , IDENT , [ generics ] , "(" , [ params ] , ")"
-                , [ "->" , type ] , ( ";" | block ) ;
+                , [ "->" , type ] , ( ";" | block )
+                | assoc_type_decl ;
+assoc_type_decl = "type" , IDENT , ";" ;
 
-impl_decl       = "impl" , [ generics ] , IDENT , "for" , type , "{" , { fn_decl } , "}" ;
-% note: "for" trait impl form is provisional; may use bracket syntax.
+impl_decl       = "impl" , [ generics ] , IDENT , [ "[" , type_list , "]" ]
+                , "for" , type , "{" , { impl_item } , "}" ;
+impl_item       = fn_decl | assoc_type_binding ;
+assoc_type_binding = "type" , IDENT , "=" , type , ";" ;
+% Generic traits/impls: `impl[T] Convert[T] for Boxed[T] { type Out = bool; ... }`.
 
 type_decl       = "type" , IDENT , "=" , type , [ "where" , expr ] , ";" ;
 const_decl      = "const" , IDENT , ":" , type , "=" , expr , ";" ;

@@ -1,0 +1,38 @@
+// test: generic From impl converts error payloads during `?` propagation
+// expect-exit: 0
+pub struct WrapErr[T] { code: T }
+
+pub enum Small { Ok(i32), Err(i32) }
+pub enum Big { Ok(i32), Err(WrapErr[i32]) }
+
+impl[T] From for WrapErr[T] {
+  fn from(x: T) -> WrapErr[T] { return WrapErr[T](x); }
+}
+
+fn go(s: Small) -> Big {
+  i32 v = s?;
+  return Big::Ok(v + 1);
+}
+
+fn tag(b: Big) -> i32 {
+  match b {
+    Big::Ok => { return 1; },
+    Big::Err => { return 2; },
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  Big a = go(Small::Ok(4));
+  Big b = go(Small::Err(9));
+  print_i32(tag(a));
+  print_str(":");
+  print_i32(tag(b));
+  print_str(":");
+  match b {
+    Big::Err(e) => { print_i32(e.code); },
+    Big::Ok => { print_str("none"); },
+  }
+  print_nl();
+  return 0;
+}

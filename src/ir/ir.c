@@ -2074,7 +2074,7 @@ static int find_from_conversion(Lower *L, const LangType *src,
   for (size_t i = 0; i < L->mod->n_items; i++) {
     const LangItem *it = L->mod->items[i];
     if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
-        strcmp(it->name, "From") != 0) {
+        strcmp(it->name, "From") != 0 || it->n_generics > 0) {
       continue;
     }
     if (!ir_lang_type_equal(it->as.methods.for_type, dst)) {
@@ -2120,7 +2120,7 @@ static int find_impl_method_ir(Lower *L, const LangType *recv,
   for (size_t i = 0; i < L->mod->n_items; i++) {
     const LangItem *it = L->mod->items[i];
     if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
-        strcmp(it->name, "From") == 0) {
+        strcmp(it->name, "From") == 0 || it->n_generics > 0) {
       continue;
     }
     if (!ir_lang_type_equal(it->as.methods.for_type, recv)) {
@@ -7956,6 +7956,9 @@ static int lower_module_impl(const LangModule *mod, const char *src,
       }
       item_func[i] = fidx;
     } else if (it->kind == LANG_ITEM_IMPL) {
+      if (it->n_generics > 0) {
+        continue; /* generic impl templates are specialized by mono */
+      }
       for (size_t j = 0; j < it->as.methods.n_methods; j++) {
         const LangItem *mi = it->as.methods.methods[j];
         if (mi == NULL || mi->kind != LANG_ITEM_FN ||
@@ -8115,7 +8118,7 @@ static int lower_module_impl(const LangModule *mod, const char *src,
    * statically dispatched trait/impl methods). */
   for (size_t i = 0; i < mod->n_items && !failed; i++) {
     const LangItem *it = mod->items[i];
-    if (it == NULL || it->kind != LANG_ITEM_IMPL) {
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->n_generics > 0) {
       continue;
     }
     for (size_t j = 0; j < it->as.methods.n_methods; j++) {

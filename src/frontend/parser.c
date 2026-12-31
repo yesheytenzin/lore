@@ -783,6 +783,59 @@ static const char *decode_string_token(Parser *p, const LangToken *tok,
 
 /* ---- generics --------------------------------------------------------- */
 
+/* Parse an optional `[Type, ...]` argument list (trait bounds, impl trait
+ * names). Leaves the parser untouched when no '[' follows. */
+static LangType **parse_type_arg_list(Parser *p, size_t *out_n) {
+  *out_n = 0;
+  if (p->failed || !check(p, LANG_TOK_LBRACKET)) {
+    return NULL;
+  }
+  advance(p);
+  LangType **args = NULL;
+  size_t n = 0;
+  size_t cap = 0;
+  if (!check(p, LANG_TOK_RBRACKET)) {
+    for (;;) {
+      LangType *t = parse_type(p);
+      if (t == NULL) {
+        free(args);
+        return NULL;
+      }
+      LangType **grown = (LangType **)p_grow(p, args, &cap, sizeof(*args),
+                                             n + 1u);
+      if (grown == NULL) {
+        free(args);
+        return NULL;
+      }
+      args = grown;
+      args[n++] = t;
+      if (match(p, LANG_TOK_COMMA)) {
+        if (check(p, LANG_TOK_RBRACKET)) {
+          break;
+        }
+        continue;
+      }
+      break;
+    }
+  }
+  if (expect_tok(p, LANG_TOK_RBRACKET, "']'") == NULL) {
+    free(args);
+    return NULL;
+  }
+  if (n == 0) {
+    free(args);
+    *out_n = 0;
+    return NULL;
+  }
+  LangType **stored = (LangType **)p_copy_array(p, args, n, sizeof(*args));
+  free(args);
+  if (stored == NULL) {
+    return NULL;
+  }
+  *out_n = n;
+  return stored;
+}
+
 static LangGenericParam *parse_generics(Parser *p, size_t *out_count) {
   *out_count = 0;
   if (p->failed || !check(p, LANG_TOK_LBRACKET)) {
@@ -818,6 +871,13 @@ static LangGenericParam *parse_generics(Parser *p, size_t *out_count) {
           free(params);
           return NULL;
         }
+        size_t b_arg_n = 0;
+        LangType **b_args = parse_type_arg_list(p, &b_arg_n);
+        if (p->failed) {
+          free(bounds);
+          free(params);
+          return NULL;
+        }
         LangBound *grown = (LangBound *)p_grow(p, bounds, &capb,
                                                sizeof(*bounds), nb + 1u);
         if (grown == NULL) {
@@ -826,8 +886,11 @@ static LangGenericParam *parse_generics(Parser *p, size_t *out_count) {
           return NULL;
         }
         bounds = grown;
+        memset(&bounds[nb], 0, sizeof(bounds[nb]));
         bounds[nb].path = bp;
         bounds[nb].span = bp.span;
+        bounds[nb].type_args = b_args;
+        bounds[nb].n_type_args = b_arg_n;
         nb++;
         if (!match(p, LANG_TOK_PLUS)) {
           break;
@@ -3150,6 +3213,12 @@ static LangItem *parse_trait_item(Parser *p, int is_pub,
         free(supertraits);
         return NULL;
       }
+      size_t sp_arg_n = 0;
+      LangType **sp_args = parse_type_arg_list(p, &sp_arg_n);
+      if (p->failed) {
+        free(supertraits);
+        return NULL;
+      }
       LangBound *grown = (LangBound *)p_grow(
           p, supertraits, &cap_super, sizeof(*supertraits),
           n_supertraits + 1u);
@@ -3158,8 +3227,11 @@ static LangItem *parse_trait_item(Parser *p, int is_pub,
         return NULL;
       }
       supertraits = grown;
+      memset(&supertraits[n_supertraits], 0, sizeof(supertraits[n_supertraits]));
       supertraits[n_supertraits].path = sp;
       supertraits[n_supertraits].span = sp.span;
+      supertraits[n_supertraits].type_args = sp_args;
+      supertraits[n_supertraits].n_type_args = sp_arg_n;
       n_supertraits++;
       if (!match(p, LANG_TOK_PLUS)) {
         break;
@@ -3173,15 +3245,45 @@ static LangItem *parse_trait_item(Parser *p, int is_pub,
   LangItem **methods = NULL;
   size_t n_methods = 0;
   size_t cap = 0;
+  LangAssocType *assoc = NULL;
+  size_t n_assoc = 0;
+  size_t cap_assoc = 0;
   while (!check(p, LANG_TOK_RBRACE) && !check(p, LANG_TOK_EOF) &&
          !p->failed) {
+    if (check(p, LANG_TOK_KW_TYPE)) {
+      advance(p); /* type */
+      const LangToken *at = peek(p);
+      const char *an = expect_ident(p, "associated type name");
+      if (an == NULL ||
+          expect_tok(p, LANG_TOK_SEMI, "';'") == NULL) {
+        free(supertraits);
+        free(methods);
+        free(assoc);
+        return NULL;
+      }
+      LangAssocType *grown = (LangAssocType *)p_grow(
+          p, assoc, &cap_assoc, sizeof(*assoc), n_assoc + 1u);
+      if (grown == NULL) {
+        free(supertraits);
+        free(methods);
+        free(assoc);
+        return NULL;
+      }
+      assoc = grown;
+      assoc[n_assoc].name = an;
+      assoc[n_assoc].span = tok_span(at);
+      assoc[n_assoc].type = NULL;
+      n_assoc++;
+      continue;
+    }
     int m_pub = match(p, LANG_TOK_KW_PUB);
     if (!check(p, LANG_TOK_KW_FN)) {
       parse_error_at(p, peek(p), "E0001",
-                     "expected 'fn' in trait body, found %s",
+                     "expected 'fn' or 'type' in trait body, found %s",
                      lang_token_kind_name(peek(p)->kind));
       free(supertraits);
       free(methods);
+      free(assoc);
       return NULL;
     }
     LangToken fn_tok = *peek(p);
@@ -3189,6 +3291,7 @@ static LangItem *parse_trait_item(Parser *p, int is_pub,
     if (m == NULL) {
       free(supertraits);
       free(methods);
+      free(assoc);
       return NULL;
     }
     LangItem **grown = (LangItem **)p_grow(p, methods, &cap,
@@ -3196,6 +3299,7 @@ static LangItem *parse_trait_item(Parser *p, int is_pub,
     if (grown == NULL) {
       free(supertraits);
       free(methods);
+      free(assoc);
       return NULL;
     }
     methods = grown;
@@ -3205,12 +3309,14 @@ static LangItem *parse_trait_item(Parser *p, int is_pub,
     parse_error_at(p, peek(p), "E0001", "unterminated trait, expected '}'");
     free(supertraits);
     free(methods);
+    free(assoc);
     return NULL;
   }
   const LangToken *rb = expect_tok(p, LANG_TOK_RBRACE, "'}'");
   if (rb == NULL) {
     free(supertraits);
     free(methods);
+    free(assoc);
     return NULL;
   }
   LangItem *it = new_item(p, LANG_ITEM_TRAIT,
@@ -3218,6 +3324,7 @@ static LangItem *parse_trait_item(Parser *p, int is_pub,
   if (it == NULL) {
     free(supertraits);
     free(methods);
+    free(assoc);
     return NULL;
   }
   it->is_pub = is_pub;
@@ -3231,6 +3338,7 @@ static LangItem *parse_trait_item(Parser *p, int is_pub,
     if (it->supertraits == NULL) {
       free(supertraits);
       free(methods);
+      free(assoc);
       return NULL;
     }
   }
@@ -3241,11 +3349,22 @@ static LangItem *parse_trait_item(Parser *p, int is_pub,
         (LangItem **)p_copy_array(p, methods, n_methods, sizeof(*methods));
     if (it->as.methods.methods == NULL) {
       free(methods);
+      free(assoc);
       return NULL;
     }
   }
   free(methods);
   it->as.methods.n_methods = n_methods;
+  if (n_assoc > 0) {
+    it->as.methods.assoc =
+        (LangAssocType *)p_copy_array(p, assoc, n_assoc, sizeof(*assoc));
+    if (it->as.methods.assoc == NULL) {
+      free(assoc);
+      return NULL;
+    }
+  }
+  free(assoc);
+  it->as.methods.n_assoc = n_assoc;
   return it;
 }
 
@@ -3260,6 +3379,11 @@ static LangItem *parse_impl_item(Parser *p, int is_pub,
   const LangToken *name_tok = peek(p);
   const char *name = expect_ident(p, "impl target name");
   if (name == NULL) {
+    return NULL;
+  }
+  size_t n_trait_args = 0;
+  LangType **trait_args = parse_type_arg_list(p, &n_trait_args);
+  if (p->failed) {
     return NULL;
   }
   if (!match(p, LANG_TOK_KW_FOR)) {
@@ -3277,26 +3401,62 @@ static LangItem *parse_impl_item(Parser *p, int is_pub,
   LangItem **methods = NULL;
   size_t n_methods = 0;
   size_t cap = 0;
+  LangAssocType *assoc = NULL;
+  size_t n_assoc = 0;
+  size_t cap_assoc = 0;
   while (!check(p, LANG_TOK_RBRACE) && !check(p, LANG_TOK_EOF) &&
          !p->failed) {
+    if (check(p, LANG_TOK_KW_TYPE)) {
+      advance(p); /* type */
+      const LangToken *at = peek(p);
+      const char *an = expect_ident(p, "associated type name");
+      if (an == NULL || expect_tok(p, LANG_TOK_EQ, "'='") == NULL) {
+            free(methods);
+        free(assoc);
+        return NULL;
+      }
+      LangType *binding = parse_type(p);
+      if (binding == NULL ||
+          expect_tok(p, LANG_TOK_SEMI, "';'") == NULL) {
+            free(methods);
+        free(assoc);
+        return NULL;
+      }
+      LangAssocType *grown = (LangAssocType *)p_grow(
+          p, assoc, &cap_assoc, sizeof(*assoc), n_assoc + 1u);
+      if (grown == NULL) {
+            free(methods);
+        free(assoc);
+        return NULL;
+      }
+      assoc = grown;
+      assoc[n_assoc].name = an;
+      assoc[n_assoc].span = tok_span(at);
+      assoc[n_assoc].type = binding;
+      n_assoc++;
+      continue;
+    }
     int m_pub = match(p, LANG_TOK_KW_PUB);
     if (!check(p, LANG_TOK_KW_FN)) {
       parse_error_at(p, peek(p), "E0001",
-                     "expected 'fn' in impl body, found %s",
+                     "expected 'fn' or 'type' in impl body, found %s",
                      lang_token_kind_name(peek(p)->kind));
-      free(methods);
+        free(methods);
+      free(assoc);
       return NULL;
     }
     LangToken fn_tok = *peek(p);
     LangItem *m = parse_fn_item(p, m_pub, fn_tok, 0);
     if (m == NULL) {
-      free(methods);
+        free(methods);
+      free(assoc);
       return NULL;
     }
     LangItem **grown = (LangItem **)p_grow(p, methods, &cap,
                                            sizeof(*methods), n_methods + 1u);
     if (grown == NULL) {
-      free(methods);
+        free(methods);
+      free(assoc);
       return NULL;
     }
     methods = grown;
@@ -3305,17 +3465,20 @@ static LangItem *parse_impl_item(Parser *p, int is_pub,
   if (check(p, LANG_TOK_EOF)) {
     parse_error_at(p, peek(p), "E0001", "unterminated impl, expected '}'");
     free(methods);
+    free(assoc);
     return NULL;
   }
   const LangToken *rb = expect_tok(p, LANG_TOK_RBRACE, "'}'");
   if (rb == NULL) {
     free(methods);
+    free(assoc);
     return NULL;
   }
   LangItem *it = new_item(p, LANG_ITEM_IMPL,
                           span_join(tok_span(&start_tok), tok_span(rb)));
   if (it == NULL) {
     free(methods);
+    free(assoc);
     return NULL;
   }
   it->is_pub = is_pub;
@@ -3327,13 +3490,26 @@ static LangItem *parse_impl_item(Parser *p, int is_pub,
     it->as.methods.methods =
         (LangItem **)p_copy_array(p, methods, n_methods, sizeof(*methods));
     if (it->as.methods.methods == NULL) {
-      free(methods);
+        free(methods);
+      free(assoc);
       return NULL;
     }
   }
   free(methods);
   it->as.methods.n_methods = n_methods;
   it->as.methods.for_type = for_type;
+  it->as.methods.trait_args = trait_args;
+  it->as.methods.n_trait_args = n_trait_args;
+  if (n_assoc > 0) {
+    it->as.methods.assoc =
+        (LangAssocType *)p_copy_array(p, assoc, n_assoc, sizeof(*assoc));
+    if (it->as.methods.assoc == NULL) {
+      free(assoc);
+      return NULL;
+    }
+  }
+  free(assoc);
+  it->as.methods.n_assoc = n_assoc;
   return it;
 }
 

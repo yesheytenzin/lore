@@ -1,0 +1,7 @@
+// test: generic trait bound with wrong type argument count is E0201
+// expect-error: E0201
+trait Convert[T] { fn convert() -> T; }
+struct Boxed[T] { v: T }
+impl Convert[i32] for Boxed[i32] { fn convert() -> i32 { return self.v; } }
+fn ask[U: Convert[i32, bool]](b: U) -> i32 { return 1; }
+fn main() -> i32 { return 0; }

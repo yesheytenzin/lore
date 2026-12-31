@@ -1,0 +1,11 @@
+// test: impl of generic trait missing associated type binding is E0200
+// expect-error: E0200
+trait Iter[T] {
+  type Item;
+  fn get() -> T;
+}
+struct Pair[T] { a: T }
+impl Iter[i32] for Pair[i32] {
+  fn get() -> i32 { return self.a; }
+}
+fn main() -> i32 { return 0; }

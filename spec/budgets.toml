@@ -14,7 +14,7 @@ prelude_items = 30
 
 [current]
 keywords = 35
-grammar_productions = 60
+grammar_productions = 64
 builtins = 12
 compile_diagnostics = 17
 runtime_traps = 4

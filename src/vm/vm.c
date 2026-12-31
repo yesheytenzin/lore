@@ -1288,7 +1288,7 @@ static const LangItem *vm_find_from_method(LangVm *vm, const LangType *src,
   for (size_t i = 0; i < vm->mod->n_items; i++) {
     const LangItem *it = vm->mod->items[i];
     if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
-        strcmp(it->name, "From") != 0) {
+        strcmp(it->name, "From") != 0 || it->n_generics > 0) {
       continue;
     }
     if (!vm_types_equal(vm, it->as.methods.for_type, dst)) {
@@ -3524,7 +3524,7 @@ static const LangItem *vm_find_impl_method(LangVm *vm, const Value *recv,
   for (size_t i = 0; i < vm->mod->n_items; i++) {
     const LangItem *it = vm->mod->items[i];
     if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
-        strcmp(it->name, "From") == 0) {
+        strcmp(it->name, "From") == 0 || it->n_generics > 0) {
       continue;
     }
     if (!vm_value_matches_type(vm, it->as.methods.for_type, recv)) {

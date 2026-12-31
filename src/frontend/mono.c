@@ -63,6 +63,12 @@ static LangType *subst_type(Mono *m, LangType *t,
                             const LangItem *owner, LangType **args,
                             size_t n_args, unsigned depth);
 static LangType *map_type(Mono *m, LangType *t);
+static int mono_type_keys_equal(const LangType *a, const LangType *b);
+static int unify_template_type(Mono *m, const LangType *pat,
+                               LangType *actual, const LangItem *owner,
+                               LangType **targs, size_t n_targs);
+static LangItem *instantiate(Mono *m, LangItem *tmpl, LangType **args,
+                             size_t n_args, LangSpan span);
 static void rewrite_expr(Mono *m, Env *env, LangExpr *e,
                          LangType *expected);
 static void rewrite_block(Mono *m, Env *env, LangBlock *b);
@@ -355,8 +361,9 @@ static const LangItem *mono_find_trait_decl(const Mono *m, const char *name) {
   return NULL;
 }
 
-static int mono_type_implements(const Mono *m, const char *trait_name,
-                                const LangType *arg) {
+static int mono_type_implements(Mono *m, const char *trait_name,
+                                LangType *arg,
+                                LangType **bound_args, size_t n_bound_args) {
   if (m == NULL || m->mod == NULL || trait_name == NULL || arg == NULL) {
     return 0;
   }
@@ -366,14 +373,60 @@ static int mono_type_implements(const Mono *m, const char *trait_name,
   }
   int found = 0;
   for (size_t i = 0; i < m->n_orig && !found; i++) {
-    const LangItem *it = m->mod->items[i];
+    LangItem *it = m->mod->items[i];
     if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
         strcmp(it->name, trait_name) != 0) {
       continue;
     }
+    if (it->n_generics > 0) {
+      size_t ni = it->n_generics;
+      LangType **iargs = (LangType **)calloc(ni, sizeof(LangType *));
+      if (iargs == NULL) {
+        continue;
+      }
+      int match = unify_template_type(m, it->as.methods.for_type, arg, it,
+                                      iargs, ni);
+      if (match) {
+        for (size_t k = 0; k < ni; k++) {
+          if (iargs[k] == NULL) {
+            match = 0;
+            break;
+          }
+        }
+      }
+      if (match && it->as.methods.n_trait_args == n_bound_args) {
+        for (size_t b = 0; b < n_bound_args && match; b++) {
+          LangType *ta = it->as.methods.trait_args[b];
+          if (ta != NULL) {
+            ta = subst_type(m, ta, it, iargs, ni, 0);
+            if (ta == NULL || !mono_type_keys_equal(ta, bound_args[b])) {
+              match = 0;
+            }
+          }
+        }
+      }
+      free(iargs);
+      if (match) {
+        found = 1;
+      }
+      continue;
+    }
+    if (it->as.methods.n_trait_args != n_bound_args) {
+      continue;
+    }
     char *have = type_key(it->as.methods.for_type);
     if (have != NULL && strcmp(have, want) == 0) {
-      found = 1;
+      int ok = 1;
+      for (size_t b = 0; b < n_bound_args && ok; b++) {
+        if (it->as.methods.trait_args[b] != NULL &&
+            !mono_type_keys_equal(it->as.methods.trait_args[b],
+                                  bound_args[b])) {
+          ok = 0;
+        }
+      }
+      if (ok) {
+        found = 1;
+      }
     }
     free(have);
   }
@@ -392,7 +445,8 @@ static int check_generic_bounds(Mono *m, const LangItem *tmpl,
       continue;
     }
     for (size_t b = 0; b < tmpl->generics[g].n_bounds; b++) {
-      const LangNamePath *bp = &tmpl->generics[g].bounds[b].path;
+      const LangBound *bound = &tmpl->generics[g].bounds[b];
+      const LangNamePath *bp = &bound->path;
       const char *tn = bp->count > 0 && bp->parts != NULL
                            ? bp->parts[bp->count - 1u]
                            : NULL;
@@ -409,7 +463,9 @@ static int check_generic_bounds(Mono *m, const LangItem *tmpl,
                 "undefined trait '%s' in generic bound", tn);
         return 0;
       }
-      if (!mono_type_implements(m, tn, args[g])) {
+      if (!mono_type_implements(m, tn, args[g],
+                                (LangType **)bound->type_args,
+                                bound->n_type_args)) {
         char *tk = type_key(args[g]);
         m_error(m, span, "E0200",
                 "type '%s' does not satisfy trait bound '%s' for generic "
@@ -1137,7 +1193,7 @@ static LangItem *instantiate(Mono *m, LangItem *tmpl, LangType **args,
   inst->name_span = tmpl->name_span;
   inst->name = name;
   inst->src_path = tmpl->src_path;
-  inst->is_pub = 0;
+  inst->is_pub = tmpl->is_pub;
   inst->is_linear = tmpl->is_linear;
   inst->is_copy = tmpl->is_copy;
   inst->n_generics = 0;
@@ -1277,6 +1333,88 @@ static LangItem *instantiate(Mono *m, LangItem *tmpl, LangType **args,
           clone_block(m, tmpl->as.fn.body, tmpl, argcopy, n_args);
       break;
     }
+    case LANG_ITEM_IMPL: {
+      /* Preserve the trait name so dispatch/coherence/From lookups work. */
+      inst->name = tmpl->name;
+      inst->as.methods.for_type =
+          subst_type(m, tmpl->as.methods.for_type, tmpl, argcopy, n_args, 0);
+      inst->is_linear = tmpl->is_linear;
+      inst->is_copy = tmpl->is_copy;
+      if (tmpl->as.methods.n_trait_args > 0) {
+        LangType **tas = (LangType **)m_alloc(
+            m, sizeof(LangType *) * tmpl->as.methods.n_trait_args);
+        if (tas == NULL) {
+          m->item_depth--;
+          return NULL;
+        }
+        for (size_t i = 0; i < tmpl->as.methods.n_trait_args; i++) {
+          tas[i] = subst_type(m, tmpl->as.methods.trait_args[i], tmpl,
+                              argcopy, n_args, 0);
+        }
+        inst->as.methods.trait_args = tas;
+        inst->as.methods.n_trait_args = tmpl->as.methods.n_trait_args;
+      }
+      if (tmpl->as.methods.n_assoc > 0) {
+        LangAssocType *as = (LangAssocType *)m_alloc(
+            m, sizeof(LangAssocType) * tmpl->as.methods.n_assoc);
+        if (as == NULL) {
+          m->item_depth--;
+          return NULL;
+        }
+        for (size_t i = 0; i < tmpl->as.methods.n_assoc; i++) {
+          as[i] = tmpl->as.methods.assoc[i];
+          if (as[i].type != NULL) {
+            as[i].type = subst_type(m, as[i].type, tmpl, argcopy, n_args, 0);
+          }
+        }
+        inst->as.methods.assoc = as;
+        inst->as.methods.n_assoc = tmpl->as.methods.n_assoc;
+      }
+      size_t nmeth = tmpl->as.methods.n_methods;
+      LangItem **methods = NULL;
+      size_t n_kept = 0;
+      if (nmeth > 0) {
+        methods = (LangItem **)m_alloc(m, sizeof(LangItem *) * nmeth);
+        if (methods == NULL) {
+          m->item_depth--;
+          return NULL;
+        }
+        for (size_t i = 0; i < nmeth; i++) {
+          LangItem *src = tmpl->as.methods.methods[i];
+          if (src == NULL || src->kind != LANG_ITEM_FN ||
+              src->n_generics > 0) {
+            continue; /* generic methods are specialized per call site */
+          }
+          LangItem *cm = (LangItem *)m_alloc(m, sizeof(LangItem));
+          if (cm == NULL) {
+            m->item_depth--;
+            return NULL;
+          }
+          *cm = *src;
+          if (src->as.fn.n_params > 0) {
+            LangParam *ps = (LangParam *)m_alloc(
+                m, sizeof(LangParam) * src->as.fn.n_params);
+            if (ps == NULL) {
+              m->item_depth--;
+              return NULL;
+            }
+            for (size_t p = 0; p < src->as.fn.n_params; p++) {
+              ps[p] = src->as.fn.params[p];
+              ps[p].type = subst_type(m, ps[p].type, tmpl, argcopy, n_args, 0);
+            }
+            cm->as.fn.params = ps;
+          }
+          cm->as.fn.return_type = subst_type(m, src->as.fn.return_type, tmpl,
+                                             argcopy, n_args, 0);
+          cm->as.fn.body =
+              clone_block(m, src->as.fn.body, tmpl, argcopy, n_args);
+          methods[n_kept++] = cm;
+        }
+      }
+      inst->as.methods.methods = methods;
+      inst->as.methods.n_methods = n_kept;
+      break;
+    }
     default:
       m_error(m, span, "E0201", "generic item '%s' cannot be instantiated",
               tmpl->name);
@@ -1284,6 +1422,321 @@ static LangItem *instantiate(Mono *m, LangItem *tmpl, LangType **args,
   }
   m->item_depth--;
   return inst;
+}
+
+/* ---- generic impl instantiation helpers ------------------------------- */
+
+static int mono_type_keys_equal(const LangType *a, const LangType *b) {
+  char *ka = type_key(a);
+  char *kb = type_key(b);
+  int eq = ka != NULL && kb != NULL && strcmp(ka, kb) == 0;
+  free(ka);
+  free(kb);
+  return eq;
+}
+
+/* Instantiate a generic impl/method pair as a standalone concrete function
+ * with an explicit leading `self` parameter. The call site is rewritten into
+ * a direct call so multiple specializations of a generic method on the same
+ * receiver never collide at hidden-impl dispatch. */
+static LangItem *mono_instantiate_impl_method(Mono *m, LangItem *impl,
+                                              size_t impl_idx,
+                                              LangItem *mi, size_t mi_idx,
+                                              LangType **iargs, size_t ni,
+                                              LangType **margs, size_t nm) {
+  if (m->failed || impl == NULL || mi == NULL) {
+    return NULL;
+  }
+  LangSpan span = mi->span;
+  if (!check_generic_bounds(m, impl, iargs, ni, span) ||
+      !check_generic_bounds(m, mi, margs, nm, span)) {
+    return NULL;
+  }
+  size_t total = ni + nm;
+  StrBuf key;
+  memset(&key, 0, sizeof(key));
+  sb_puts(&key, "implfn;");
+  char idxbuf[64];
+  (void)snprintf(idxbuf, sizeof(idxbuf), "%zu;%zu;", impl_idx, mi_idx);
+  sb_puts(&key, idxbuf);
+  for (size_t i = 0; i < ni; i++) {
+    type_key_into(&key, iargs[i]);
+    sb_putc(&key, ',');
+  }
+  sb_putc(&key, '|');
+  for (size_t i = 0; i < nm; i++) {
+    type_key_into(&key, margs[i]);
+    sb_putc(&key, ',');
+  }
+  if (key.oom || key.data == NULL) {
+    sb_free(&key);
+    m->failed = 1;
+    return NULL;
+  }
+  for (size_t i = 0; i < m->n_insts; i++) {
+    if (m->insts[i].key != NULL && strcmp(m->insts[i].key, key.data) == 0) {
+      LangItem *hit = m->insts[i].inst;
+      sb_free(&key);
+      return hit;
+    }
+  }
+  if (m->n_insts > 2048u || m->item_depth > 256u) {
+    sb_free(&key);
+    m_error(m, span, "E0201", "generic instantiation limit exceeded");
+    return NULL;
+  }
+  const char *kdup = m_strdup(m, key.data);
+  StrBuf mangled;
+  memset(&mangled, 0, sizeof(mangled));
+  sb_puts(&mangled, "__lang_implfn_");
+  char pre[48];
+  (void)snprintf(pre, sizeof(pre), "%zu_%zu__mono_", impl_idx, mi_idx);
+  sb_puts(&mangled, pre);
+  for (const unsigned char *p = (const unsigned char *)key.data; *p != 0;
+       p++) {
+    char hex[3];
+    (void)snprintf(hex, sizeof(hex), "%02x", (unsigned)*p);
+    sb_puts(&mangled, hex);
+  }
+  sb_free(&key);
+  if (kdup == NULL || mangled.oom || mangled.data == NULL) {
+    sb_free(&mangled);
+    m->failed = 1;
+    return NULL;
+  }
+  const char *name = m_strdup(m, mangled.data);
+  sb_free(&mangled);
+  if (name == NULL) {
+    return NULL;
+  }
+  LangItem *synth = (LangItem *)m_alloc(m, sizeof(LangItem));
+  LangItem *inst = (LangItem *)m_alloc(m, sizeof(LangItem));
+  LangGenericParam *gens = NULL;
+  LangType **combined = NULL;
+  if (synth == NULL || inst == NULL) {
+    return NULL;
+  }
+  memset(synth, 0, sizeof(*synth));
+  synth->kind = LANG_ITEM_FN;
+  if (total > 0) {
+    gens = (LangGenericParam *)m_alloc(
+        m, sizeof(LangGenericParam) * total);
+    combined = (LangType **)m_alloc(m, sizeof(LangType *) * total);
+    if (gens == NULL || combined == NULL) {
+      return NULL;
+    }
+    for (size_t i = 0; i < ni; i++) {
+      gens[i] = impl->generics[i];
+      combined[i] = iargs[i];
+    }
+    for (size_t i = 0; i < nm; i++) {
+      gens[ni + i] = mi->generics[i];
+      combined[ni + i] = margs[i];
+    }
+  }
+  synth->generics = gens;
+  synth->n_generics = total;
+
+  memset(inst, 0, sizeof(*inst));
+  inst->kind = LANG_ITEM_FN;
+  inst->span = span;
+  inst->name_span = mi->name_span;
+  inst->name = name;
+  inst->src_path = mi->src_path;
+  inst->n_generics = 0;
+  int has_self = mi->as.fn.n_params > 0 && mi->as.fn.params != NULL &&
+                 mi->as.fn.params[0].name != NULL &&
+                 strcmp(mi->as.fn.params[0].name, "self") == 0;
+  size_t np = mi->as.fn.n_params + (has_self ? 0u : 1u);
+  if (np > 0) {
+    LangParam *ps = (LangParam *)m_alloc(m, sizeof(LangParam) * np);
+    if (ps == NULL) {
+      return NULL;
+    }
+    size_t out = 0;
+    if (!has_self) {
+      memset(&ps[0], 0, sizeof(ps[0]));
+      ps[0].name = "self";
+      ps[0].span = span;
+      ps[0].type = subst_type(m, impl->as.methods.for_type, synth, combined,
+                              total, 0);
+      out = 1;
+    }
+    for (size_t p = 0; p < mi->as.fn.n_params; p++) {
+      ps[out] = mi->as.fn.params[p];
+      ps[out].type = subst_type(m, ps[out].type, synth, combined, total, 0);
+      out++;
+    }
+    inst->as.fn.params = ps;
+    inst->as.fn.n_params = out;
+  }
+  inst->as.fn.return_type = subst_type(m, mi->as.fn.return_type, synth,
+                                       combined, total, 0);
+  inst->as.fn.body = clone_block(m, mi->as.fn.body, synth, combined, total);
+
+  if (m->n_insts == m->cap_insts) {
+    size_t nc = m->cap_insts == 0 ? 16u : m->cap_insts * 2u;
+    MonoInst *grown =
+        (MonoInst *)realloc(m->insts, nc * sizeof(MonoInst));
+    if (grown == NULL) {
+      m->failed = 1;
+      return NULL;
+    }
+    m->insts = grown;
+    m->cap_insts = nc;
+  }
+  MonoInst *rec = &m->insts[m->n_insts++];
+  rec->tmpl = synth;
+  rec->inst = inst;
+  rec->args = combined;
+  rec->n_args = total;
+  rec->key = kdup;
+  rec->name = name;
+  if (m->n_new == m->cap_new) {
+    size_t nc = m->cap_new == 0 ? 16u : m->cap_new * 2u;
+    LangItem **grown =
+        (LangItem **)realloc(m->new_items, nc * sizeof(LangItem *));
+    if (grown == NULL) {
+      m->failed = 1;
+      return NULL;
+    }
+    m->new_items = grown;
+    m->cap_new = nc;
+  }
+  m->new_items[m->n_new++] = inst;
+  return inst;
+}
+
+/* Resolve an enum type (possibly a monomorphized instance) to its template
+ * and type arguments. */
+static const LangItem *mono_enum_info(Mono *m, LangType *t,
+                                      LangType ***out_args,
+                                      size_t *out_n) {
+  if (out_args != NULL) {
+    *out_args = NULL;
+  }
+  if (out_n != NULL) {
+    *out_n = 0;
+  }
+  if (t == NULL || t->kind != LANG_TYPE_NAMED || t->path.count == 0 ||
+      t->path.parts == NULL) {
+    return NULL;
+  }
+  const char *nm = t->path.parts[t->path.count - 1u];
+  if (nm == NULL) {
+    return NULL;
+  }
+  MonoInst *mi = find_inst_by_name(m, nm);
+  if (mi != NULL && mi->tmpl != NULL && mi->tmpl->kind == LANG_ITEM_ENUM) {
+    if (out_args != NULL) {
+      *out_args = mi->args;
+    }
+    if (out_n != NULL) {
+      *out_n = mi->n_args;
+    }
+    return mi->tmpl;
+  }
+  const LangItem *tmpl = find_enum_named(m, nm);
+  if (tmpl == NULL || tmpl->kind != LANG_ITEM_ENUM) {
+    return NULL;
+  }
+  if (tmpl->n_generics == 0) {
+    return tmpl;
+  }
+  if (t->n_generic_args == tmpl->n_generics) {
+    if (out_args != NULL) {
+      *out_args = t->generic_args;
+    }
+    if (out_n != NULL) {
+      *out_n = t->n_generic_args;
+    }
+    return tmpl;
+  }
+  return NULL;
+}
+
+static int mono_enum_err_type(Mono *m, LangType *t, LangType **out_err) {
+  if (out_err != NULL) {
+    *out_err = NULL;
+  }
+  LangType **eargs = NULL;
+  size_t neargs = 0;
+  const LangItem *etmpl = mono_enum_info(m, t, &eargs, &neargs);
+  if (etmpl == NULL) {
+    return 0;
+  }
+  LangTryShape sh;
+  if (lang_enum_try_shape(etmpl, &sh) != LANG_TRY_ENUM_RESULT) {
+    return 0;
+  }
+  if ((size_t)sh.err_variant >= etmpl->as.enum_decl.n_variants) {
+    return 0;
+  }
+  const LangVariant *ev =
+      &etmpl->as.enum_decl.variants[(size_t)sh.err_variant];
+  if (ev->n_payload != 1 || ev->payload[0] == NULL) {
+    return 0;
+  }
+  LangType *pt = ev->payload[0];
+  if (eargs != NULL && neargs > 0) {
+    pt = subst_type(m, pt, etmpl, eargs, neargs, 0);
+  }
+  if (out_err != NULL) {
+    *out_err = pt;
+  }
+  return 1;
+}
+
+/* Ensure a concrete From impl exists for a generic `impl[T] From for Dst[T]`
+ * conversion site before IR/VM/backend lowering. */
+static void mono_ensure_generic_from(Mono *m, LangType *src, LangType *dst,
+                                     LangSpan span) {
+  if (m == NULL || m->failed || src == NULL || dst == NULL) {
+    return;
+  }
+  if (mono_type_keys_equal(src, dst)) {
+    return;
+  }
+  for (size_t i = 0; i < m->n_orig; i++) {
+    LangItem *it = m->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, "From") != 0 || it->n_generics == 0) {
+      continue;
+    }
+    size_t ni = it->n_generics;
+    LangType **iargs = (LangType **)calloc(ni, sizeof(LangType *));
+    if (iargs == NULL) {
+      m->failed = 1;
+      return;
+    }
+    int match = unify_template_type(m, it->as.methods.for_type, dst, it,
+                                    iargs, ni);
+    if (match) {
+      for (size_t k = 0; k < ni; k++) {
+        if (iargs[k] == NULL) {
+          match = 0;
+          break;
+        }
+      }
+    }
+    if (match) {
+      for (size_t j = 0; j < it->as.methods.n_methods && match; j++) {
+        LangItem *mm = it->as.methods.methods[j];
+        if (mm == NULL || mm->kind != LANG_ITEM_FN || mm->name == NULL ||
+            strcmp(mm->name, "from") != 0 || mm->as.fn.n_params != 1 ||
+            mm->as.fn.body == NULL || mm->n_generics > 0) {
+          continue;
+        }
+        LangType *pt = subst_type(m, mm->as.fn.params[0].type, it, iargs, ni,
+                                  0);
+        if (pt != NULL && mono_type_keys_equal(pt, src)) {
+          (void)instantiate(m, it, iargs, ni, span);
+          break;
+        }
+      }
+    }
+    free(iargs);
+  }
 }
 
 /* ---- inference helpers ------------------------------------------------- */
@@ -1974,6 +2427,152 @@ static LangExpr *rewrite_call(Mono *m, Env *env, LangExpr *e,
   for (size_t i = 0; i < e->as.call.n_args; i++) {
     rewrite_expr(m, env, e->as.call.args[i], NULL);
   }
+  if (!m->failed && callee != NULL && callee->kind == LANG_EXPR_FIELD) {
+    LangExpr *base = callee->as.field.base;
+    const char *mname = callee->as.field.field;
+    LangType *recv = base != NULL ? base->type : NULL;
+    if (recv == NULL && base != NULL) {
+      recv = infer_expr_type(m, env, base);
+    }
+    if (recv != NULL) {
+      recv = map_type(m, recv);
+      if (base != NULL) {
+        base->type = recv;
+      }
+    }
+    if (recv != NULL && mname != NULL) {
+      int rewritten = 0;
+      for (size_t i = 0; i < m->n_orig && !rewritten && !m->failed; i++) {
+        LangItem *it = m->mod->items[i];
+        if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+            strcmp(it->name, "From") == 0) {
+          continue;
+        }
+        size_t ni = it->n_generics;
+        LangType **iargs = NULL;
+        int match = 1;
+        if (ni > 0) {
+          iargs = (LangType **)calloc(ni, sizeof(LangType *));
+          if (iargs == NULL) {
+            m->failed = 1;
+            break;
+          }
+          match = unify_template_type(m, it->as.methods.for_type, recv, it,
+                                      iargs, ni);
+          if (match) {
+            for (size_t k = 0; k < ni; k++) {
+              if (iargs[k] == NULL) {
+                match = 0;
+                break;
+              }
+            }
+          }
+        } else if (!mono_type_keys_equal(it->as.methods.for_type, recv)) {
+          match = 0;
+        }
+        if (!match) {
+          free(iargs);
+          continue;
+        }
+        for (size_t j = 0; j < it->as.methods.n_methods && !rewritten; j++) {
+          LangItem *mm = it->as.methods.methods[j];
+          if (mm == NULL || mm->kind != LANG_ITEM_FN || mm->name == NULL ||
+              strcmp(mm->name, mname) != 0) {
+            continue;
+          }
+          size_t pstart = 0;
+          if (mm->as.fn.n_params > 0 && mm->as.fn.params != NULL &&
+              mm->as.fn.params[0].name != NULL &&
+              strcmp(mm->as.fn.params[0].name, "self") == 0) {
+            pstart = 1;
+          }
+          size_t nm = mm->n_generics;
+          if (nm > 0) {
+            LangType **margs = (LangType **)calloc(nm, sizeof(LangType *));
+            if (margs == NULL) {
+              m->failed = 1;
+              break;
+            }
+            int full = 1;
+            for (size_t a = 0; a < e->as.call.n_args; a++) {
+              if (pstart + a >= mm->as.fn.n_params) {
+                break;
+              }
+              LangType *pt = mm->as.fn.params[pstart + a].type;
+              if (ni > 0) {
+                pt = subst_type(m, pt, it, iargs, ni, 0);
+              }
+              LangType *at = e->as.call.args[a]->type;
+              if (at == NULL) {
+                at = infer_expr_type(m, env, e->as.call.args[a]);
+              }
+              if (at != NULL && pt != NULL) {
+                (void)unify_template_type(m, pt, at, mm, margs, nm);
+              }
+            }
+            LangType *rt = mm->as.fn.return_type;
+            if (ni > 0) {
+              rt = subst_type(m, rt, it, iargs, ni, 0);
+            }
+            if (rt != NULL && expected != NULL) {
+              (void)unify_template_type(m, rt, expected, mm, margs, nm);
+            }
+            for (size_t k = 0; k < nm; k++) {
+              if (margs[k] == NULL) {
+                full = 0;
+                break;
+              }
+            }
+            if (full) {
+              LangItem *inst = mono_instantiate_impl_method(
+                  m, it, i, mm, j, iargs, ni, margs, nm);
+              if (inst != NULL) {
+                LangExpr **newargs = (LangExpr **)m_alloc(
+                    m, sizeof(LangExpr *) * (e->as.call.n_args + 1u));
+                LangExpr *newcallee =
+                    (LangExpr *)m_alloc(m, sizeof(LangExpr));
+                if (newargs == NULL || newcallee == NULL) {
+                  m->failed = 1;
+                } else {
+                  newargs[0] = base;
+                  for (size_t a = 0; a < e->as.call.n_args; a++) {
+                    newargs[1 + a] = e->as.call.args[a];
+                  }
+                  LangSpan cspan = callee->span;
+                  memset(newcallee, 0, sizeof(*newcallee));
+                  newcallee->kind = LANG_EXPR_IDENT;
+                  newcallee->span = cspan;
+                  newcallee->as.ident.name = inst->name;
+                  e->as.call.callee = newcallee;
+                  e->as.call.args = newargs;
+                  e->as.call.n_args++;
+                  e->as.call.type_args = NULL;
+                  e->as.call.n_type_args = 0;
+                  e->type = map_type(m, inst->as.fn.return_type);
+                  rewritten = 1;
+                }
+              }
+            }
+            free(margs);
+            break;
+          }
+          if (ni > 0) {
+            (void)instantiate(m, it, iargs, ni, e->span);
+            rewritten = 0; /* dispatch still resolved by IR/VM */
+            break;
+          }
+          break;
+        }
+        free(iargs);
+      }
+      if (rewritten) {
+        if (e->type != NULL) {
+          e->type = map_type(m, e->type);
+        }
+        return e;
+      }
+    }
+  }
   if (callee != NULL && callee->kind == LANG_EXPR_IDENT &&
       callee->as.ident.name != NULL) {
     const char *name = callee->as.ident.name;
@@ -2329,9 +2928,22 @@ static void rewrite_expr(Mono *m, Env *env, LangExpr *e,
       rewrite_expr(m, env, e->as.cast.operand, NULL);
       rewrite_type_ptr(m, &e->as.cast.type);
       break;
-    case LANG_EXPR_TRY:
+    case LANG_EXPR_TRY: {
       rewrite_expr(m, env, e->as.try_expr.operand, NULL);
+      LangExpr *op = e->as.try_expr.operand;
+      if (!m->failed && op != NULL && op->type != NULL &&
+          m->cur_ret != NULL) {
+        LangType *src_err = NULL;
+        LangType *dst_err = NULL;
+        if (mono_enum_err_type(m, op->type, &src_err) &&
+            mono_enum_err_type(m, m->cur_ret, &dst_err) &&
+            src_err != NULL && dst_err != NULL &&
+            !mono_type_keys_equal(src_err, dst_err)) {
+          mono_ensure_generic_from(m, src_err, dst_err, e->span);
+        }
+      }
       break;
+    }
     case LANG_EXPR_COALESCE:
       rewrite_expr(m, env, e->as.coalesce.lhs, NULL);
       rewrite_expr(m, env, e->as.coalesce.rhs, NULL);
@@ -2354,6 +2966,43 @@ static void rewrite_contracts(Mono *m, Env *env, LangItem *it) {
       rewrite_expr(m, env, it->as.fn.contracts[i].expr, NULL);
     }
   }
+}
+
+static int type_has_generic_names(Mono *m, LangType *t, LangItem *owner,
+                                 unsigned depth) {
+  (void)m;
+  if (t == NULL || depth > 32u) {
+    return 0;
+  }
+  if (t->kind == LANG_TYPE_NAMED && t->path.count == 1 &&
+      t->path.parts != NULL && t->path.parts[0] != NULL) {
+    for (size_t i = 0; i < owner->n_generics; i++) {
+      if (owner->generics[i].name != NULL &&
+          strcmp(owner->generics[i].name, t->path.parts[0]) == 0) {
+        return 1;
+      }
+    }
+    for (size_t i = 0; i < owner->as.methods.n_assoc; i++) {
+      if (owner->as.methods.assoc[i].name != NULL &&
+          strcmp(owner->as.methods.assoc[i].name, t->path.parts[0]) == 0) {
+        return 1;
+      }
+    }
+  }
+  if (type_has_generic_names(m, t->elem, owner, depth + 1u)) {
+    return 1;
+  }
+  for (size_t i = 0; i < t->n_generic_args; i++) {
+    if (type_has_generic_names(m, t->generic_args[i], owner, depth + 1u)) {
+      return 1;
+    }
+  }
+  for (size_t i = 0; i < t->n_param_types; i++) {
+    if (type_has_generic_names(m, t->param_types[i], owner, depth + 1u)) {
+      return 1;
+    }
+  }
+  return type_has_generic_names(m, t->return_type, owner, depth + 1u);
 }
 
 static void rewrite_item(Mono *m, LangItem *it) {
@@ -2434,9 +3083,26 @@ static void rewrite_item(Mono *m, LangItem *it) {
     }
     case LANG_ITEM_IMPL: {
       rewrite_type_ptr(m, &it->as.methods.for_type);
+      for (size_t a = 0; a < it->as.methods.n_trait_args; a++) {
+        rewrite_type_ptr(m, &it->as.methods.trait_args[a]);
+      }
+      for (size_t a = 0; a < it->as.methods.n_assoc; a++) {
+        rewrite_type_ptr(m, &it->as.methods.assoc[a].type);
+      }
       for (size_t i = 0; i < it->as.methods.n_methods; i++) {
         LangItem *mi = it->as.methods.methods[i];
-        if (mi == NULL || mi->kind != LANG_ITEM_FN || mi->n_generics > 0) {
+        if (mi == NULL || mi->kind != LANG_ITEM_FN) {
+          continue;
+        }
+        if (mi->n_generics > 0) {
+          /* Generic methods are specialized per call site; only map an
+           * explicit concrete `self` receiver so second-pass sema agrees with
+           * the monomorphized impl target. */
+          if (mi->as.fn.n_params > 0 && mi->as.fn.params != NULL &&
+              mi->as.fn.params[0].name != NULL &&
+              strcmp(mi->as.fn.params[0].name, "self") == 0) {
+            rewrite_type_ptr(m, &mi->as.fn.params[0].type);
+          }
           continue;
         }
         Env env;
@@ -2462,6 +3128,28 @@ static void rewrite_item(Mono *m, LangItem *it) {
       rewrite_type_ptr(m, &it->as.extern_decl.return_type);
       break;
     case LANG_ITEM_TRAIT:
+      for (size_t i = 0; i < it->as.methods.n_methods; i++) {
+        LangItem *mi = it->as.methods.methods[i];
+        if (mi == NULL || mi->kind != LANG_ITEM_FN) {
+          continue;
+        }
+        /* Map concrete generic-type references in trait signatures so the
+         * second check pass agrees with monomorphized impl signatures;
+         * declarations that still mention trait/method parameters stay raw. */
+        for (size_t p = 0; p < mi->as.fn.n_params; p++) {
+          LangType *pt = mi->as.fn.params[p].type;
+          if (pt != NULL &&
+              !type_has_generic_names(m, pt, it, 0) &&
+              !type_has_generic_names(m, pt, mi, 0)) {
+            rewrite_type_ptr(m, &mi->as.fn.params[p].type);
+          }
+        }
+        LangType *rt = mi->as.fn.return_type;
+        if (rt != NULL && !type_has_generic_names(m, rt, it, 0) &&
+            !type_has_generic_names(m, rt, mi, 0)) {
+          rewrite_type_ptr(m, &mi->as.fn.return_type);
+        }
+      }
       break;
   }
 }

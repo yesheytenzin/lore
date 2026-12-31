@@ -9,6 +9,18 @@ scaffold version and date.
 
 ### Added
 
+- Generic traits/impls and associated types (checklist #26/#29): traits may
+  declare type parameters, associated types (`type Item;`) and bounds with
+  type arguments; impls may be generic (`impl[T] Convert[T] for Boxed[T]`),
+  bind associated types (`type Item = T;`) and declare generic methods
+  (`fn wrap[U](x: U) -> Boxed[U]`). Sema substitutes trait type arguments and
+  associated bindings for signature conformance, validates missing/extra
+  associated bindings (`E0200`), bound/arity errors (`E0201`) and
+  generic/concrete coherence overlap (`E0100`); monomorphization specializes
+  generic impls and generic impl methods (receiver/argument/expected-result
+  inference, direct-call rewrite) and generic `impl[T] From for Wrap[T]`
+  conversions at `?` sites; VM/IR/direct/ARM64/fast/LLVM share the lowering.
+  Adds conformance/error/VM/differential tests and `docs/generic-traits.md`.
 - Direct x86-64 safe SSE2 packed loop vectorization: canonical counted
   fixed-array loops (`i = 0; while i < N { A[i] = expr; i = i + 1; }`, plus the
   optimizer's even-count 2x partial unroll) with element copies and pure

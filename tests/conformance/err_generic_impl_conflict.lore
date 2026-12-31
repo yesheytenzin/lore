@@ -1,0 +1,7 @@
+// test: generic and concrete impls overlapping for the same type is E0100
+// expect-error: E0100
+trait Convert[T] { fn convert() -> T; }
+struct Boxed[T] { v: T }
+impl[T] Convert[T] for Boxed[T] { fn convert() -> T { return self.v; } }
+impl Convert[i32] for Boxed[i32] { fn convert() -> i32 { return self.v; } }
+fn main() -> i32 { return 0; }

@@ -75,7 +75,15 @@ struct LangType {
 typedef struct LangBound {
   LangNamePath path;
   LangSpan span;
+  LangType **type_args; /* `Trait[A, B]` bound/impl trait arguments */
+  size_t n_type_args;
 } LangBound;
+
+typedef struct LangAssocType {
+  const char *name;
+  LangSpan span;
+  LangType *type; /* NULL in traits; bound type in impls */
+} LangAssocType;
 
 typedef struct LangGenericParam {
   const char *name;
@@ -443,6 +451,10 @@ struct LangItem {
       LangItem **methods;
       size_t n_methods;
       LangType *for_type;
+      LangType **trait_args; /* impl Trait[A, B] for Type */
+      size_t n_trait_args;
+      LangAssocType *assoc;  /* associated types on traits/impls */
+      size_t n_assoc;
     } methods;
   } as;
 };
