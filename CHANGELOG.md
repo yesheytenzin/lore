@@ -148,6 +148,12 @@ scaffold version and date.
 - Generic traits/associated types (`3958779`): generic trait bounds/type args, associated type declarations/bindings, generic impls and methods, generic `From` specialization in mono, conformance/error/differential/VM tests.
 - Concurrency/LLVM parity fixes (`b81f31f`, `79ea2b7`, `94f0e52`): auto-select shared runtime for modules with concurrency/Box externs on direct/fast/ARM64, LLVM `fn.addr` and runtime wrapper linking, `%gs` Lang TCB so glibc `%fs` survives hosted LLVM executables, strict-warning build fixes; differential now passes 52/51 skipped/0 failed.
 
+- Native views/slices (`e2c4fea`): `view T`/`view mut T`/`view [T]` with `&place`/`&mut`/`*` and nested lvalues lowered on direct, fast, ARM64, and LLVM, exact R0001 trap parity and views differential fixtures.
+- Linker gaps (`3f2eace`, `ae6ffd3`): x86-64 `--lazy` PLT/GOT binding, GNU thin archive parsing, `-T`/`--script` SECTIONS/ENTRY/ALIGN/PROVIDE subset, structured symbol-versioning diagnostics; `test_linker_gaps.py`.
+- Runtime hardening (`46a4cbf`): bounded frame-pointer backtrace fallback on x64/ARM64, MPMC lock-free channel contention stress, docs/checklist parity (ABI v6, 147 symbols).
+- Optimizer range-proof ports (`8098653`): shared conservative stack-IR range analysis and proof elision for bounds/div-zero/overflow in fast, ARM64, and LLVM with stats/trap parity.
+- Layout engine slice (`8cc00c4`): `--layout=compact` deterministic struct field reordering with IR field-index remapping and VM/direct/fast/ARM64/LLVM parity; layout docs/checklist.
+
 ## [0.0.1-scaffold] — 2026-12-29
 
 ### Added
