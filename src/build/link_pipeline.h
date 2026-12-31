@@ -70,7 +70,15 @@ typedef enum {
      * PLT/GOT, DT_NEEDED and undefined symbols resolved by the dynamic
      * loader (for example libc `puts`/`exit`).  Selected by
      * `lang link --dynamic` or `--dynamic-linker PATH`. */
-    LANG_LINK_OUTPUT_DYNAMIC = 4
+    LANG_LINK_OUTPUT_DYNAMIC = 4,
+    /* Dynamic PIE executable: deterministic ET_DYN executable linked at
+     * virtual address 0 with PT_INTERP, PT_DYNAMIC, `.dynsym`/`.dynstr`/
+     * `.hash`, `.rela.dyn`/`.rela.plt`, PLT/GOT, DT_NEEDED and
+     * DT_FLAGS_1/DF_1_PIE, relocated by the dynamic loader.  Absolute
+     * 64-bit data relocations become R_*_RELATIVE dynamic relocations;
+     * non-PIC 32-bit absolute/instruction relocations are rejected.
+     * Selected by `lang link --dynamic-pie`. */
+    LANG_LINK_OUTPUT_DYNAMIC_PIE = 5
 } LangLinkOutputKind;
 
 typedef enum {

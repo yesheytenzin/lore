@@ -32,6 +32,7 @@
 #define PT_DYNAMIC 2u
 #define PT_INTERP 3u
 #define PT_GNU_STACK 0x6474e551u
+#define PT_PHDR 6u
 #define ELF_DEFAULT_DYNAMIC_LINKER "/lib64/ld-linux-x86-64.so.2"
 #define ELF_DEFAULT_DYNAMIC_LINKER_AARCH64 "/lib/ld-linux-aarch64.so.1"
 #define PF_X 1u
@@ -73,6 +74,7 @@
 #define DT_FLAGS_1 0x6ffffffbu
 #define DF_BIND_NOW 0x8u
 #define DF_1_NOW 0x1u
+#define DF_1_PIE 0x08000000u
 
 #define SHF_WRITE 0x1u
 #define SHF_ALLOC 0x2u
@@ -7410,7 +7412,7 @@ static void wr_arm64_dyn_startup(uint8_t *p, uint64_t start_va,
 }
 
 static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
-                             int is_dyn, uint8_t **out_buf,
+                             int is_dyn, int pie, uint8_t **out_buf,
                              size_t *out_len)
 {
     int rc = ELF_EXEC_OK;
@@ -7450,7 +7452,18 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         return ELF_EXEC_ERR_UNSUPPORTED;
     }
     uint64_t base = 0u;
-    if (is_dyn) {
+    if (is_dyn && pie) {
+        /* Dynamic PIE: ET_DYN image linked at 0 and relocated by the
+         * dynamic loader. */
+        if (opts->base_vaddr != 0u) {
+            if (opts->error_info != NULL) {
+                opts->error_info->detail =
+                    "dynamic PIE output requires base virtual address 0";
+            }
+            return ELF_EXEC_ERR_INVALID;
+        }
+        base = 0u;
+    } else if (is_dyn) {
         if (opts->base_vaddr != 0u &&
             (opts->base_vaddr % (uint64_t)ELF_PAGE_SIZE) != 0u) {
             return ELF_EXEC_ERR_INVALID;
@@ -7570,11 +7583,15 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             if (dyn_is_got_reloc(arm, rel->type)) {
                 if (arm &&
                     (rel->type == R_AARCH64_GOTREL64 ||
-                     rel->type == R_AARCH64_GOTREL32) && !is_dyn) {
+                     rel->type == R_AARCH64_GOTREL32) &&
+                    (!is_dyn || pie)) {
                     rc = ELF_EXEC_ERR_UNSUPPORTED;
                     record_reloc_error(
                         ctx, opts, rc, rel,
-                        "absolute GOT relocation is not shared-compatible");
+                        pie ? "absolute GOT relocation is not "
+                              "PIE-compatible"
+                            : "absolute GOT relocation is not "
+                              "shared-compatible");
                     break;
                 }
                 size_t gi = 0u;
@@ -7622,13 +7639,16 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             } else if (arm) {
                 if (rel->type == R_AARCH64_ABS64) {
                     if (is_sec) {
-                        if (!is_dyn) {
+                        if (!is_dyn || pie) {
                             if (g != GRP_DATA) {
                                 rc = ELF_EXEC_ERR_UNSUPPORTED;
                                 record_reloc_error(
                                     ctx, opts, rc, rel,
-                                    "shared absolute relocation must target "
-                                    "writable data");
+                                    pie
+                                        ? "PIE absolute relocation must "
+                                          "target writable data"
+                                        : "shared absolute relocation must "
+                                          "target writable data");
                                 break;
                             }
                             rel_dyn_rel++;
@@ -7646,12 +7666,14 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
                     }
                 } else if (rel->type == R_AARCH64_ABS32 ||
                            rel->type == R_AARCH64_ABS16) {
-                    if (!is_abs && !(is_dyn && is_sec)) {
+                    if (!is_abs && !(is_dyn && !pie && is_sec)) {
                         rc = ELF_EXEC_ERR_UNSUPPORTED;
                         record_reloc_error(
                             ctx, opts, rc, rel,
-                            "AArch64 absolute relocation is not "
-                            "shared-compatible");
+                            pie ? "AArch64 32/16-bit absolute relocation "
+                                  "is not PIE-compatible"
+                                : "AArch64 absolute relocation is not "
+                                  "shared-compatible");
                         break;
                     }
                 } else if (arm64_is_pc_reloc(rel->type)) {
@@ -7666,31 +7688,39 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
                     }
                 } else if (rel->type == R_AARCH64_ADR_PREL_PG_HI21 ||
                            rel->type == R_AARCH64_ADR_PREL_PG_HI21_NC) {
-                    if (!is_sec && !(is_dyn && is_abs)) {
+                    if (!is_sec && !(is_dyn && !pie && is_abs)) {
                         rc = ELF_EXEC_ERR_UNSUPPORTED;
                         record_reloc_error(
                             ctx, opts, rc, rel,
-                            "AArch64 page-relative relocation against "
-                            "non-section symbol is not shared-compatible");
+                            pie ? "AArch64 page-relative relocation "
+                                  "against non-section symbol is not "
+                                  "PIE-compatible"
+                                : "AArch64 page-relative relocation "
+                                  "against non-section symbol is not "
+                                  "shared-compatible");
                         break;
                     }
                 } else if (arm64_is_abs_insn_reloc(rel->type)) {
-                    if (!is_sec && !(is_dyn && is_abs)) {
+                    if (!is_sec && !(is_dyn && !pie && is_abs)) {
                         rc = ELF_EXEC_ERR_UNSUPPORTED;
                         record_reloc_error(
                             ctx, opts, rc, rel,
-                            "AArch64 absolute instruction relocation "
-                            "against non-section symbol is not "
-                            "shared-compatible");
+                            pie ? "AArch64 absolute instruction relocation "
+                                  "is not PIE-compatible"
+                                : "AArch64 absolute instruction relocation "
+                                  "against non-section symbol is not "
+                                  "shared-compatible");
                         break;
                     }
                 } else if (arm64_is_movw_abs_reloc(rel->type)) {
-                    if (!is_abs && !(is_dyn && is_sec)) {
+                    if (!is_abs && !(is_dyn && !pie && is_sec)) {
                         rc = ELF_EXEC_ERR_UNSUPPORTED;
                         record_reloc_error(
                             ctx, opts, rc, rel,
-                            "AArch64 MOVW absolute relocation is not "
-                            "shared-compatible");
+                            pie ? "AArch64 MOVW absolute relocation is "
+                                  "not PIE-compatible"
+                                : "AArch64 MOVW absolute relocation is "
+                                  "not shared-compatible");
                         break;
                     }
                 } else {
@@ -7701,13 +7731,16 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
                 }
             } else if (rel->type == R_X86_64_64) {
                 if (is_sec) {
-                    if (!is_dyn) {
+                    if (!is_dyn || pie) {
                         if (g != GRP_DATA) {
                             rc = ELF_EXEC_ERR_UNSUPPORTED;
                             record_reloc_error(
                                 ctx, opts, rc, rel,
-                                "shared absolute relocation must target "
-                                "writable data");
+                                pie
+                                    ? "PIE absolute relocation must "
+                                      "target writable data"
+                                    : "shared absolute relocation must "
+                                      "target writable data");
                             break;
                         }
                         rel_dyn_rel++;
@@ -7725,12 +7758,14 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
                 }
             } else if (rel->type == R_X86_64_32 ||
                        rel->type == R_X86_64_32S) {
-                if (!is_abs && !(is_dyn && is_sec)) {
+                if (!is_abs && !(is_dyn && !pie && is_sec)) {
                     rc = ELF_EXEC_ERR_UNSUPPORTED;
                     record_reloc_error(
                         ctx, opts, rc, rel,
-                        "32-bit absolute relocation is not "
-                        "shared-compatible");
+                        pie ? "32-bit absolute relocation is not "
+                              "PIE-compatible"
+                            : "32-bit absolute relocation is not "
+                              "shared-compatible");
                     break;
                 }
             } else if (rel->type == R_X86_64_PC32 ||
@@ -8061,9 +8096,9 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     size_t got_size = rc == ELF_EXEC_OK ? (size_t)got_area_size : 0u;
     size_t got_plt_size = rc == ELF_EXEC_OK ? (size_t)plt_got_area : 0u;
     size_t dynamic_entries =
-        (lazy ? 6u : 9u) + opts->needed_library_count +
-        (have_soname ? 1u : 0u) + (have_rpath ? 1u : 0u) +
-        (have_runpath ? 1u : 0u);
+        (lazy ? (6u + (pie ? 1u : 0u)) : 9u) +
+        opts->needed_library_count + (have_soname ? 1u : 0u) +
+        (have_rpath ? 1u : 0u) + (have_runpath ? 1u : 0u);
     if (dynamic_entries < 6u ||
         dynamic_entries > SIZE_MAX - 8u) {
         rc = ELF_EXEC_ERR_TOO_LARGE;
@@ -8114,7 +8149,8 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     SharedLayout lay;
     memset(&lay, 0, sizeof lay);
     if (rc == ELF_EXEC_OK) {
-        rc = shared_layout_compute(&lay, is_dyn ? 5u : 4u, text_size,
+        rc = shared_layout_compute(&lay, is_dyn ? (pie ? 6u : 5u) : 4u,
+                                   text_size,
                                    plt_size, rodata_size, dynsym_size,
                                    dynstr.len, hash_size, rela_dyn_size,
                                    rela_plt_size, data_size, got_size,
@@ -8584,7 +8620,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             if ((arm && rel->type == R_AARCH64_ABS64) ||
                 (!arm && rel->type == R_X86_64_64)) {
                 if (res.defined && res.kind == 1) {
-                    if (!is_dyn) {
+                    if (!is_dyn || pie) {
                         uint64_t addend = S + (uint64_t)rel->addend;
                         rc = shared_rela_push(&rel_relas, P,
                                               (uint64_t)dyn_rel_relative(arm),
@@ -8917,7 +8953,14 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             rc = buf_u64(&dynbuf, DT_FLAGS_1);
         }
         if (rc == ELF_EXEC_OK && !lazy) {
-            rc = buf_u64(&dynbuf, DF_1_NOW);
+            rc = buf_u64(&dynbuf, pie ? (DF_1_NOW | DF_1_PIE) : DF_1_NOW);
+        }
+        if (rc == ELF_EXEC_OK && lazy && pie) {
+            /* Lazy dynamic PIE: still mark the image as a PIE. */
+            rc = buf_u64(&dynbuf, DT_FLAGS_1);
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_u64(&dynbuf, DF_1_PIE);
+            }
         }
         if (rc == ELF_EXEC_OK) {
             rc = buf_u64(&dynbuf, DT_NULL);
@@ -9195,7 +9238,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     };
     rc = buf_put(&out, ident, sizeof ident);
     if (rc == ELF_EXEC_OK) {
-        rc = buf_u16(&out, (uint16_t)(is_dyn ? ET_EXEC : ET_DYN));
+        rc = buf_u16(&out, (uint16_t)((is_dyn && !pie) ? ET_EXEC : ET_DYN));
     }
     if (rc == ELF_EXEC_OK) {
         rc = buf_u16(&out, (uint16_t)(arm ? EM_AARCH64 : EM_X86_64));
@@ -9222,7 +9265,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         rc = buf_u16(&out, (uint16_t)ELF_PHDR_SIZE);
     }
     if (rc == ELF_EXEC_OK) {
-        rc = buf_u16(&out, (uint16_t)(is_dyn ? 5u : 4u));
+        rc = buf_u16(&out, (uint16_t)(is_dyn ? (pie ? 6u : 5u) : 4u));
     }
     if (rc == ELF_EXEC_OK) {
         rc = buf_u16(&out, (uint16_t)ELF_SHDR_SIZE);
@@ -9233,7 +9276,33 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     if (rc == ELF_EXEC_OK) {
         rc = buf_u16(&out, (uint16_t)sh_shstr);
     }
-    /* Program header 0: R+X load (offset 0, vaddr base). */
+    if (pie) {
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u32(&out, PT_PHDR);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u32(&out, PF_R);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&out, (uint64_t)ELF_HDR_SIZE);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&out, base + (uint64_t)ELF_HDR_SIZE);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&out, base + (uint64_t)ELF_HDR_SIZE);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&out, (uint64_t)6u * (uint64_t)ELF_PHDR_SIZE);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&out, (uint64_t)6u * (uint64_t)ELF_PHDR_SIZE);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&out, 8u);
+        }
+    }
+    /* Program header: R+X load (offset 0, vaddr base). */
     if (rc == ELF_EXEC_OK) {
         rc = buf_u32(&out, PT_LOAD);
     }
@@ -9511,13 +9580,19 @@ done:
 static int link_shared(LinkCtx *ctx, const ElfLinkOptions *opts,
                        uint8_t **out_buf, size_t *out_len)
 {
-    return link_dynamic_impl(ctx, opts, 0, out_buf, out_len);
+    return link_dynamic_impl(ctx, opts, 0, 0, out_buf, out_len);
 }
 
 static int link_dynamic(LinkCtx *ctx, const ElfLinkOptions *opts,
                         uint8_t **out_buf, size_t *out_len)
 {
-    return link_dynamic_impl(ctx, opts, 1, out_buf, out_len);
+    return link_dynamic_impl(ctx, opts, 1, 0, out_buf, out_len);
+}
+
+static int link_dynamic_pie(LinkCtx *ctx, const ElfLinkOptions *opts,
+                            uint8_t **out_buf, size_t *out_len)
+{
+    return link_dynamic_impl(ctx, opts, 1, 1, out_buf, out_len);
 }
 
 /* --------------------------------------------------------------------- */
@@ -10086,11 +10161,13 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
         opts->output_kind != ELF_LINK_OUTPUT_RELOCATABLE &&
         opts->output_kind != ELF_LINK_OUTPUT_PIE &&
         opts->output_kind != ELF_LINK_OUTPUT_SHARED &&
-        opts->output_kind != ELF_LINK_OUTPUT_DYNAMIC) {
+        opts->output_kind != ELF_LINK_OUTPUT_DYNAMIC &&
+        opts->output_kind != ELF_LINK_OUTPUT_DYNAMIC_PIE) {
         return ELF_EXEC_ERR_INVALID;
     }
     if ((opts->output_kind == ELF_LINK_OUTPUT_PIE ||
-         opts->output_kind == ELF_LINK_OUTPUT_SHARED) &&
+         opts->output_kind == ELF_LINK_OUTPUT_SHARED ||
+         opts->output_kind == ELF_LINK_OUTPUT_DYNAMIC_PIE) &&
         opts->base_vaddr != 0u) {
         return ELF_EXEC_ERR_INVALID;
     }
@@ -10100,7 +10177,8 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
     if ((opts->soname != NULL || opts->rpath != NULL ||
          opts->runpath != NULL) &&
         opts->output_kind != ELF_LINK_OUTPUT_SHARED &&
-        opts->output_kind != ELF_LINK_OUTPUT_DYNAMIC) {
+        opts->output_kind != ELF_LINK_OUTPUT_DYNAMIC &&
+        opts->output_kind != ELF_LINK_OUTPUT_DYNAMIC_PIE) {
         if (opts->error_info != NULL) {
             opts->error_info->detail =
                 "DT_SONAME/DT_RPATH/DT_RUNPATH require shared or dynamic "
@@ -10176,6 +10254,8 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
             rc = link_shared(&ctx, opts, out_buf, out_len);
         } else if (opts->output_kind == ELF_LINK_OUTPUT_DYNAMIC) {
             rc = link_dynamic(&ctx, opts, out_buf, out_len);
+        } else if (opts->output_kind == ELF_LINK_OUTPUT_DYNAMIC_PIE) {
+            rc = link_dynamic_pie(&ctx, opts, out_buf, out_len);
         } else {
             rc = link_executable(&ctx, opts, out_buf, out_len);
         }
@@ -10253,5 +10333,20 @@ int elf_link_dynamic(const ElfLinkObject *objects, size_t object_count,
         memset(&opts, 0, sizeof opts);
     }
     opts.output_kind = ELF_LINK_OUTPUT_DYNAMIC;
+    return elf_link(objects, object_count, &opts, out_buf, out_len);
+}
+
+int elf_link_dynamic_pie(const ElfLinkObject *objects, size_t object_count,
+                         const ElfLinkOptions *options, uint8_t **out_buf,
+                         size_t *out_len)
+{
+    ElfLinkOptions opts;
+    if (options != NULL) {
+        opts = *options;
+    } else {
+        memset(&opts, 0, sizeof opts);
+    }
+    opts.output_kind = ELF_LINK_OUTPUT_DYNAMIC_PIE;
+    opts.base_vaddr = 0u;
     return elf_link(objects, object_count, &opts, out_buf, out_len);
 }

@@ -222,7 +222,15 @@ enum {
      * `puts`/`exit`).  A generated `_start` calls `main` and then libc
      * `exit` when no input defines `_start`; CRT objects passed as ordinary
      * ET_REL inputs (for example `crt1.o`) are linked normally. */
-    ELF_LINK_OUTPUT_DYNAMIC = 4
+    ELF_LINK_OUTPUT_DYNAMIC = 4,
+    /* Dynamic PIE executable: deterministic ET_DYN image (base_vaddr must
+     * be 0) with PT_INTERP, PT_DYNAMIC, `.dynsym`/`.dynstr`/`.hash`,
+     * `.rela.dyn`/`.rela.plt`, `.plt`/`.got`/`.got.plt`, DT_NEEDED and
+     * DT_FLAGS_1/DF_1_PIE.  Absolute 64-bit data relocations become
+     * R_*_RELATIVE dynamic relocations (as for shared output) so the image
+     * is load-address independent; non-PIC 32-bit absolute and absolute
+     * instruction relocations are rejected as not PIE-compatible. */
+    ELF_LINK_OUTPUT_DYNAMIC_PIE = 5
 };
 
 /* How the executable entry point is chosen. */
@@ -352,6 +360,9 @@ int elf_link_shared(const ElfLinkObject *objects, size_t object_count,
 int elf_link_dynamic(const ElfLinkObject *objects, size_t object_count,
                      const ElfLinkOptions *options, uint8_t **out_buf,
                      size_t *out_len);
+int elf_link_dynamic_pie(const ElfLinkObject *objects, size_t object_count,
+                         const ElfLinkOptions *options, uint8_t **out_buf,
+                         size_t *out_len);
 
 #ifdef __cplusplus
 }

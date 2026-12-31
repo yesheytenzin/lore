@@ -119,7 +119,8 @@ static void print_help(FILE *out) {
           "                                   arm64/fast executables; --link-runtime\n"
           "                                   is a synonym (default --runtime=inline)\n"
           "                                   lower, verify, emit/compile\n"
-          "  link [-o PATH] [--relocatable|--pie|--shared|--dynamic]\n"
+          "  link [-o PATH] [--relocatable|--pie|--shared|--dynamic|\n"
+          "       --dynamic-pie]\n"
           "       [--dynamic-linker PATH] [--needed LIB]... [--crt PATH]...\n"
           "       [--soname NAME] [--rpath DIRS|--runpath DIRS]\n"
           "       [--enable-new-dtags|--disable-new-dtags]\n"
@@ -138,6 +139,9 @@ static void print_help(FILE *out) {
           "                                   executable with PT_INTERP (default\n"
           "                                   /lib/ld-linux-aarch64.so.1 on AArch64),\n"
           "                                   DT_NEEDED (default libc.so.6), PLT/GOT;\n"
+          "                                   --dynamic-pie emits an ET_DYN dynamic\n"
+          "                                   executable (PT_INTERP + dynamic tables,\n"
+          "                                   DF_1_PIE) linked at address 0;\n"
           "                                   --soname sets DT_SONAME, --rpath emits\n"
           "                                   DT_RUNPATH (DT_RPATH with\n"
           "                                   --disable-new-dtags);\n"
@@ -2751,6 +2755,8 @@ static int cmd_link(int argc, char **argv) {
   int min_size = 0;
   int json = 0;
   int dynamic = 0;
+  int dynamic_pie = 0;
+  int want_dyn_linker = 0;
   int lazy = 0;
   const char *linker_script = NULL;
   const char *dynamic_linker = NULL;
@@ -2788,6 +2794,8 @@ static int cmd_link(int argc, char **argv) {
       shared = 1;
     } else if (strcmp(a, "--dynamic") == 0) {
       dynamic = 1;
+    } else if (strcmp(a, "--dynamic-pie") == 0) {
+      dynamic_pie = 1;
     } else if (strcmp(a, "--lazy") == 0) {
       lazy = 1;
     } else if (strcmp(a, "-T") == 0 && i + 1 < argc) {
@@ -2799,10 +2807,10 @@ static int cmd_link(int argc, char **argv) {
     } else if (strncmp(a, "--script=", 9) == 0) {
       linker_script = a + 9;
     } else if (strcmp(a, "--dynamic-linker") == 0 && i + 1 < argc) {
-      dynamic = 1;
+      want_dyn_linker = 1;
       dynamic_linker = argv[++i];
     } else if (strncmp(a, "--dynamic-linker=", 17) == 0) {
-      dynamic = 1;
+      want_dyn_linker = 1;
       dynamic_linker = a + 17;
     } else if (strcmp(a, "--needed") == 0 && i + 1 < argc) {
       explicit_needed = 1;
@@ -2884,7 +2892,10 @@ static int cmd_link(int argc, char **argv) {
     free(needed);
     return 2;
   }
-  if (lazy && !shared && !dynamic) {
+  if (want_dyn_linker && !pie && !relocatable && !shared && !dynamic_pie) {
+    dynamic = 1;
+  }
+  if (lazy && !shared && !dynamic && !dynamic_pie) {
     fprintf(stderr,
             "lang: error: --lazy requires --shared or --dynamic output\n");
     free(objs);
@@ -2900,7 +2911,7 @@ static int cmd_link(int argc, char **argv) {
     return 2;
   }
   if ((soname != NULL || rpath != NULL || runpath != NULL) &&
-      !shared && !dynamic) {
+      !shared && !dynamic && !dynamic_pie) {
     fprintf(stderr,
             "lang: error: --soname/--rpath/--runpath require --shared or "
             "--dynamic output\n");
@@ -2962,10 +2973,10 @@ static int cmd_link(int argc, char **argv) {
     return 2;
   }
   if ((pie ? 1 : 0) + (relocatable ? 1 : 0) + (shared ? 1 : 0) +
-          (dynamic ? 1 : 0) > 1) {
+          (dynamic ? 1 : 0) + (dynamic_pie ? 1 : 0) > 1) {
     fprintf(stderr,
-            "lang: error: --pie, --relocatable, --shared and --dynamic "
-            "cannot be combined\n");
+            "lang: error: --pie, --relocatable, --shared, --dynamic and "
+            "--dynamic-pie cannot be combined\n");
     free(objs);
     free(crts);
     free(needed);
@@ -2999,7 +3010,7 @@ static int cmd_link(int argc, char **argv) {
       return same;
     }
   }
-  if (dynamic && !explicit_needed) {
+  if ((dynamic || dynamic_pie) && !explicit_needed) {
     int has_so_input = 0;
     for (int i = 0; i < nobjs; i++) {
       size_t len = strlen(objs[i]);
@@ -3022,6 +3033,8 @@ static int cmd_link(int argc, char **argv) {
     opts.output_kind = LANG_LINK_OUTPUT_SHARED;
   } else if (dynamic) {
     opts.output_kind = LANG_LINK_OUTPUT_DYNAMIC;
+  } else if (dynamic_pie) {
+    opts.output_kind = LANG_LINK_OUTPUT_DYNAMIC_PIE;
   } else {
     opts.output_kind = LANG_LINK_OUTPUT_EXECUTABLE;
   }

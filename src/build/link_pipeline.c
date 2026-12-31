@@ -380,22 +380,27 @@ static int lp_validate_options(const LangLinkOptions *opts) {
         opts->output_kind != LANG_LINK_OUTPUT_RELOCATABLE &&
         opts->output_kind != LANG_LINK_OUTPUT_PIE &&
         opts->output_kind != LANG_LINK_OUTPUT_SHARED &&
-        opts->output_kind != LANG_LINK_OUTPUT_DYNAMIC) {
+        opts->output_kind != LANG_LINK_OUTPUT_DYNAMIC &&
+        opts->output_kind != LANG_LINK_OUTPUT_DYNAMIC_PIE) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
                      SIZE_MAX, NULL,
                      "invalid output kind %d (expected executable, "
-                     "relocatable, pie, shared or dynamic)",
+                     "relocatable, pie, shared, dynamic or dynamic-pie)",
                      opts->output_kind);
         return LANG_LINK_ERR_INVALID;
     }
     if ((opts->output_kind == LANG_LINK_OUTPUT_PIE ||
-         opts->output_kind == LANG_LINK_OUTPUT_SHARED) &&
+         opts->output_kind == LANG_LINK_OUTPUT_SHARED ||
+         opts->output_kind == LANG_LINK_OUTPUT_DYNAMIC_PIE) &&
         opts->base_vaddr != 0u) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
                      SIZE_MAX, NULL,
                      "%s output requires base virtual address 0 (got 0x%llx)",
-                     opts->output_kind == LANG_LINK_OUTPUT_PIE ? "PIE"
-                                                               : "shared",
+                     opts->output_kind == LANG_LINK_OUTPUT_PIE
+                         ? "PIE"
+                         : (opts->output_kind == LANG_LINK_OUTPUT_SHARED
+                                ? "shared"
+                                : "dynamic PIE"),
                      (unsigned long long)opts->base_vaddr);
         return LANG_LINK_ERR_INVALID;
     }
@@ -459,7 +464,8 @@ static int lp_validate_options(const LangLinkOptions *opts) {
     if (opts->soname != NULL || opts->rpath != NULL ||
         opts->runpath != NULL) {
         if (opts->output_kind != LANG_LINK_OUTPUT_SHARED &&
-            opts->output_kind != LANG_LINK_OUTPUT_DYNAMIC) {
+            opts->output_kind != LANG_LINK_OUTPUT_DYNAMIC &&
+            opts->output_kind != LANG_LINK_OUTPUT_DYNAMIC_PIE) {
             lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
                          LANG_LINK_ERR_INVALID, SIZE_MAX, NULL,
                          "--soname/--rpath/--runpath require shared or "
@@ -3076,7 +3082,8 @@ static int lp_collect_shared_inputs(const LangLinkInput *objects, size_t count,
         return LANG_LINK_OK;
     }
     int allow_shared = opts->output_kind == LANG_LINK_OUTPUT_SHARED ||
-                       opts->output_kind == LANG_LINK_OUTPUT_DYNAMIC;
+                       opts->output_kind == LANG_LINK_OUTPUT_DYNAMIC ||
+                       opts->output_kind == LANG_LINK_OUTPUT_DYNAMIC_PIE;
     if (shared_count > 0u && !allow_shared) {
         for (size_t i = 0u; i < count; i++) {
             if (lp_input_is_shared_elf(objects[i].data, objects[i].size)) {
@@ -4213,6 +4220,8 @@ static int lp_link_objects_core(const LangLinkInput *objects,
         eopts.output_kind = ELF_LINK_OUTPUT_SHARED;
     } else if (opts->output_kind == LANG_LINK_OUTPUT_DYNAMIC) {
         eopts.output_kind = ELF_LINK_OUTPUT_DYNAMIC;
+    } else if (opts->output_kind == LANG_LINK_OUTPUT_DYNAMIC_PIE) {
+        eopts.output_kind = ELF_LINK_OUTPUT_DYNAMIC_PIE;
     } else {
         eopts.output_kind = ELF_LINK_OUTPUT_EXECUTABLE;
     }
