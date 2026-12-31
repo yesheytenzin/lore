@@ -1489,7 +1489,7 @@ static LangItem *mono_instantiate_impl_method(Mono *m, LangItem *impl,
   StrBuf mangled;
   memset(&mangled, 0, sizeof(mangled));
   sb_puts(&mangled, "__lang_implfn_");
-  char pre[48];
+  char pre[80];
   (void)snprintf(pre, sizeof(pre), "%zu_%zu__mono_", impl_idx, mi_idx);
   sb_puts(&mangled, pre);
   for (const unsigned char *p = (const unsigned char *)key.data; *p != 0;

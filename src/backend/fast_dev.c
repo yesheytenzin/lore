@@ -5941,7 +5941,7 @@ static int local_live_bit(const unsigned char *base, const FnAnalysis *an,
     return 0;
   }
   const unsigned char *row = base + pos * an->local_words;
-  return (int)((row[local >> 3] >> (unsigned)(local & 7u)) & 1u);
+  return (int)(((unsigned)row[local >> 3] >> (unsigned)(local & 7u)) & 1u);
 }
 
 typedef struct LocalCand {
