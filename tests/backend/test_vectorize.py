@@ -298,7 +298,114 @@ def main() -> int:
         check(vr.returncode == 101 and "R0002" in vr.stderr,
               f"VM i64 overflow trap mismatch: {vr!r}")
 
-        # 6. Conservative scalar fallback: dynamic bound and i32 arithmetic.
+        # 5b. Broader packed integer ops: i32 add/sub/bitwise with checked
+        # overflow, u32 add/sub/mul/bitwise/shift, i64 shl, u64 shl/shr.
+        def packed_int_case(name, ty, av, bv, body, expect_ops,
+                            tail=False):
+            print_fn = {"i32": "print_i32", "u32": "print_u32",
+                        "i64": "print_i64", "u64": "print_u64"}[ty]
+            n = len(av)
+            csrc = tmp / f"{name}.lore"
+            csrc.write_text(
+                "fn main() -> i32 {\n"
+                f"  {ty}[{n}] a = [" + ", ".join(str(x) for x in av) + "];\n"
+                f"  {ty}[{n}] b = [" + ", ".join(str(x) for x in bv) + "];\n"
+                "  i32 i = 0;\n"
+                f"  while i < {n} {{\n"
+                f"    a[i] = {body};\n"
+                "    i = i + 1;\n"
+                "  }\n"
+                "  i32 k = 0;\n"
+                f"  while k < {n} {{\n"
+                f"    {print_fn}(a[k]); print_nl();\n"
+                "    k = k + 1;\n"
+                "  }\n"
+                "  return 0;\n"
+                "}\n")
+            # Direct scalar (-O0) is the reference for exact trap/wrap
+            # behaviour; -O1/-O2 must be byte-identical to it.
+            base = tmp / f"{name}_o0"
+            build_direct(csrc, base, 0)
+            ref = run([str(base)])
+            check(ref.returncode == 0, f"{name} scalar ref failed: {ref!r}")
+            for opt in (1, 2):
+                cexe = tmp / f"{name}_o{opt}"
+                build_direct(csrc, cexe, opt)
+                got = run([str(cexe)])
+                check((got.returncode, got.stdout) ==
+                      (ref.returncode, ref.stdout),
+                      f"{name} O{opt} packed/scalar mismatch: {got!r} vs "
+                      f"{ref!r}")
+            casm = emit_asm(csrc, 1)
+            for op in expect_ops:
+                check(op in casm, f"{name}: expected {op} lowering")
+            vres = run([str(LANG), "run", str(csrc)])
+            if vres.returncode == 0:
+                check(vres.stdout == ref.stdout,
+                      f"{name}: VM parity mismatch")
+            return csrc
+
+        n16 = list(range(16))
+        packed_int_case("i32_add", "i32", [v + 1 for v in n16],
+                        [3 * (v + 1) for v in n16], "a[i] + b[i]",
+                        ["paddq", "movmskpd"])
+        packed_int_case("i32_sub_const", "i32", [100 - v for v in n16],
+                        [1] * 16, "a[i] - 7", ["psubq", "movmskpd"])
+        packed_int_case("i32_bitwise", "i32", [0x1234 + v for v in n16],
+                        [0xF0F0 + v for v in n16], "a[i] & b[i]", ["pand"])
+        packed_int_case("u32_mul", "u32", [1000 + v for v in n16],
+                        [700 + v for v in n16], "a[i] * b[i]",
+                        ["pmuludq", "pand"])
+        packed_int_case("u32_shr", "u32", [0xFFFF0000 + v for v in n16],
+                        [0] * 16, "a[i] >> 5", ["psrlq"])
+        packed_int_case("u32_shl_wrap", "u32", [4000000000 + v for v in n16],
+                        [0] * 16, "a[i] << 3", ["psllq", "pand"])
+        packed_int_case("i64_shl", "i64", [-(1 << 40) + v for v in n16],
+                        [0] * 16, "a[i] << 7", ["psllq"])
+        packed_int_case("u64_shr", "u64", [(1 << 60) + v for v in n16],
+                        [0] * 16, "a[i] >> 9", ["psrlq"])
+        packed_int_case("u64_xor", "u64", [(1 << 50) + v for v in n16],
+                        [(1 << 52) + v for v in n16], "a[i] ^ b[i]",
+                        ["pxor"])
+        # Odd count (N=17) exercises the packed body plus scalar tail for
+        # integer element types.
+        packed_int_case("i32_add_odd", "i32", [v + 1 for v in range(17)],
+                        [3 * (v + 1) for v in range(17)], "a[i] + b[i]",
+                        ["paddq"], tail=True)
+        packed_int_case("u64_sub_odd", "u64", [100 - v for v in range(17)],
+                        [v + 1 for v in range(17)], "a[i] - b[i]",
+                        ["psubq"], tail=True)
+
+        # 5c. Packed i32 overflow trap parity (R0002 on any lane overflow).
+        src = tmp / "i32_trap.lore"
+        i32av = [str(v + 1) for v in range(16)]
+        i32av[3] = "2147483647"
+        src.write_text(
+            "fn main() -> i32 {\n"
+            "  i32[16] a = [" + ", ".join(i32av) + "];\n"
+            "  i32[16] b = [" + ", ".join(["1"] * 16) + "];\n"
+            "  i32 i = 0;\n"
+            "  while i < 16 {\n"
+            "    a[i] = a[i] + b[i];\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  print_i32(a[0]); print_nl();\n"
+            "  return 0;\n"
+            "}\n")
+        exe = tmp / "i32_trap"
+        build_direct(src, exe, 1)
+        r = run([str(exe)])
+        check(r.returncode == 101 and "R0002" in r.stderr,
+              f"packed i32 overflow trap mismatch: {r!r}")
+        check("paddq" in emit_asm(src, 1) and
+              "movmskpd" in emit_asm(src, 1),
+              "expected packed i32 overflow check lowering")
+        vr = run([str(LANG), "run", str(src)])
+        check(vr.returncode == 101 and "R0002" in vr.stderr,
+              f"VM i32 overflow trap mismatch: {vr!r}")
+
+        # 6. Conservative scalar fallback: dynamic bound and non-canonical
+        # i32 expression trees (the root must be a single binary op).
         src = tmp / "fallback.lore"
         src.write_text(
             "fn work(n: i32) -> i32 {\n"
@@ -316,7 +423,7 @@ def main() -> int:
             "  i32[16] y = [2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2];\n"
             "  i32 i = 0;\n"
             "  while i < 16 {\n"
-            "    x[i] = x[i] + y[i];\n"
+            "    x[i] = x[i] + y[i] * y[i];\n"
             "    i = i + 1;\n"
             "  }\n"
             "  print_i32(work(16)); print_nl();\n"

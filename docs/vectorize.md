@@ -28,18 +28,39 @@ A loop header `LABEL L0` is vectorized only when all of the following hold:
   loop is dead after the loop (no `LOAD_LOCAL` outside the loop region).
 - The body is one `ARRAY_SET` into a target array local `A`, storing either
   `B[i]` (element copy) or a straight-line expression tree over
-  `PUSH_F64`/`PUSH_I64`/`PUSH_U64` leaves, array elements at `i`, and:
+  `PUSH_F64`/`PUSH_I32`/`PUSH_U32`/`PUSH_I64`/`PUSH_U64` leaves, array
+  elements at `i`, and:
   - `f64`: `add`, `sub`, `mul`, `div` (SSE2 `addpd`/`subpd`/`mulpd`/`divpd`);
-  - `u64`: `add`, `sub` (SSE2 `paddq`/`psubq`, exact wrapping semantics);
+  - `u64`: `add`, `sub`, bitwise `and`/`or`/`xor`, and constant-count `shl`/
+    `shr` (SSE2 `paddq`/`psubq`/`pand`/`por`/`pxor`/`psllq`/`psrlq`, exact
+    wrapping semantics);
   - `i64`: `add`, `sub` (SSE2 `paddq`/`psubq` plus a packed signed-overflow
-    check using `pxor`/`pand`/`movmskpd`, trapping `R0002`).
+    check using `pxor`/`pand`/`movmskpd`, trapping `R0002`), bitwise
+    `and`/`or`/`xor`, and constant-count `shl`;
+  - `i32`: `add`, `sub` (packed 64-bit lanes over sign-extended slots plus a
+    bit-31 packed signed-overflow check, trapping `R0002`) and bitwise
+    `and`/`or`/`xor`;
+  - `u32`: `add`, `sub`, `mul` (`pmuludq`), bitwise `and`/`or`/`xor` and
+    constant-count `shl`/`shr`, all masked to 32 bits per lane.
+  The integer grammar is deliberately restricted to a single binary op whose
+  operands are leaves (array element at `i` or a literal), and shift counts
+  must be literals strictly narrower than the element type (`< 32` for 32-bit
+  types, `< 64` for 64-bit types) because the scalar lowering masks the count
+  by 31/63. Signed right shift (`i32`/`i64` `shr`) and 64-bit/i32 multiply
+  need SSE2 emulation and stay scalar.
+- Sub-word packed integer lanes are normalized once per loaded leaf (u32
+  masks with `pand`, i32 sign-extends with `psrad`/`pand`/`por`) so the packed
+  result is independent of unused upper bits left by a 32-bit producer; the
+  broadcast lane masks live in `xmm6`/`xmm7` and are materialized once before
+  the packed loop. Results are stored back as canonical sign/zero-extended
+  64-bit slots, exactly matching the scalar lowering.
 - Element copies work for any primitive array element type (`movdqu` copies
   the 64-bit IR element words).
 
-Anything else — dynamic bounds, i32/i64/u64 min/max or other operations,
-calls, globals, strings, nested branches, unknown temporaries, or an
-unproven array length — is rejected before emission and runs the exact
-scalar code.
+Anything else — dynamic bounds, chained integer expressions, i32/i64
+multiply, signed right shifts, min/max or other operations, calls, globals,
+strings, nested branches, unknown temporaries, or an unproven array length —
+is rejected before emission and runs the exact scalar code.
 
 ## Semantics preservation
 
@@ -49,7 +70,12 @@ scalar code.
   `f64` operations do not trap. `u64` arithmetic wraps without traps. `i64`
   add/sub checks both lanes for signed overflow with SSE2 bit tricks and
   jumps to the ordinary `R0002` trap stub if either lane overflows; both
-  lanes trap with the same diagnostic and exit code as the scalar loop.
+  lanes trap with the same diagnostic and exit code as the scalar loop. The
+  same check applies to `i32` add/sub, with the sign bit taken from bit 31 of
+  each 64-bit lane (`psllq $32` before `movmskpd`). `u32`/`u64` unsigned
+  arithmetic wraps exactly like the scalar lowering; note that the VM traps
+  on unsigned add/sub/mul overflow, so `u32` wrapping loops are verified for
+  `-O0`/`-O1`/`-O2` direct parity rather than against the VM.
 - **Aliasing / value semantics**: the output array local is a fresh heap
   allocation. All source array pointers are loaded from the original locals
   before the output local is rewritten, and all reads come from those
@@ -97,6 +123,10 @@ and covers:
   and `-O2` paired-lane unrolled loops);
 - `f64` add/sub/mul/div and constant broadcast, `u64` sub, i64 overflow trap
   parity, element copies and alias snapshots;
+- broader packed integer ops: `i32` add/sub/bitwise with checked overflow,
+  `u32` add/sub/mul/bitwise/shift, `i64` `shl`, `u64` bitwise/`shl`/`shr`,
+  odd-count scalar tails for integer element types, and packed `i32` `R0002`
+  trap parity;
 - conservative scalar fallback for dynamic bounds, i32 arithmetic and traps
   after observable output;
 - deterministic ELF/asm/stats and `vector_*` size receipts through both

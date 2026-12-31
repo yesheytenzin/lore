@@ -194,6 +194,17 @@ scaffold version and date.
   receipts in `DirectX64SizeStats` and a new
   `direct_x64_emit_executable_stats()` API, and adds
   `tests/backend/test_vectorize.py` plus `docs/vectorize.md`.
+- Direct x86-64 packed integer vectorization (broadened): the safe SSE2 loop
+  fast path now also admits `i32` add/sub (packed bit-31 overflow check ->
+  `R0002`) and bitwise ops, `u32` add/sub/`mul` (`pmuludq`) /bitwise/constant
+  `shl`/`shr`, `i64` bitwise and `shl`, `u64` bitwise and constant `shl`/`shr`,
+  and `PUSH_I32`/`PUSH_U32` literal leaves. Sub-word lanes are normalized with
+  broadcast `pand`/`psrad`/`por` masks so results are independent of unused
+  upper bits; odd-count integer tails are emitted with the exact scalar
+  sequence (also fixes a null-pointer crash on packed integer scalar tails
+  with array sources). Adds packed/scalar differential cases and `i32`
+  overflow-trap parity to `tests/backend/test_vectorize.py` and documents the
+  widened grammar in `docs/vectorize.md`.
 - Array return types (checklist #24): fixed-size arrays can now be returned
   from functions across VM, IR, direct x86-64, ARM64, fast-dev and LLVM;
   array locals/params/copies/indexing/assignment and nested array/field

@@ -2002,6 +2002,27 @@ static void x_movapd(Cg *cg, int dst, int src) {
   x_sse_packed_fp(cg, 0x28u, "movapd", dst, src);
 }
 
+/* Packed 128-bit immediate shift: 66 [REX] 0F opcode /ext ib (opcode 0x73
+ * for psllq/psrlq, 0x72 for psrad). */
+static void x_sse_shift_imm_op(Cg *cg, uint8_t opcode, int ext, const char *mn,
+                               int xmm, uint8_t imm) {
+  if (!xmm_valid(cg, xmm)) {
+    return;
+  }
+  emit8(cg, 0x66u);
+  emit_rex(cg, 0, 0, 0, xmm, 0);
+  emit8(cg, 0x0Fu);
+  emit8(cg, opcode);
+  emit_modrm_reg(cg, ext, xmm & 15);
+  emit8(cg, imm);
+  cg_textf(cg, "\t%s $%u, %s\n", mn, (unsigned)imm, k_xmm[xmm]);
+}
+
+static void x_sse_shift_imm(Cg *cg, int ext, const char *mn, int xmm,
+                            uint8_t imm) {
+  x_sse_shift_imm_op(cg, 0x73u, ext, mn, xmm, imm);
+}
+
 static void x_unpcklpd(Cg *cg, int dst, int src) {
   x_sse_packed_fp(cg, 0x14u, "unpcklpd", dst, src);
 }
@@ -4874,10 +4895,14 @@ static int vec_parse_block(const LangIrModule *mod, const LangIrFunction *fn,
         }
         break;
       }
+      case LIR_PUSH_I32:
+      case LIR_PUSH_U32:
       case LIR_PUSH_F64:
       case LIR_PUSH_I64:
       case LIR_PUSH_U64: {
         uint32_t want = in->op == LIR_PUSH_F64   ? LIR_T_F64
+                        : in->op == LIR_PUSH_I32 ? LIR_T_I32
+                        : in->op == LIR_PUSH_U32 ? LIR_T_U32
                         : in->op == LIR_PUSH_I64 ? LIR_T_I64
                                                  : LIR_T_U64;
         if (in->type != want || nn >= VEC_MAX_NODES || sp >= 32u) {
@@ -4894,6 +4919,11 @@ static int vec_parse_block(const LangIrModule *mod, const LangIrFunction *fn,
           memcpy(&nodes[idx].bits, &in->f64, sizeof(uint64_t));
         } else if (in->op == LIR_PUSH_I64) {
           nodes[idx].bits = (uint64_t)in->i64;
+        } else if (in->op == LIR_PUSH_I32) {
+          /* i32 literals are sign-extended in their 8-byte slot. */
+          nodes[idx].bits = (uint64_t)(int64_t)(int32_t)in->i64;
+        } else if (in->op == LIR_PUSH_U32) {
+          nodes[idx].bits = (uint64_t)(uint32_t)in->u64;
         } else {
           nodes[idx].bits = in->u64;
         }
@@ -4938,7 +4968,12 @@ static int vec_parse_block(const LangIrModule *mod, const LangIrFunction *fn,
       case LIR_ADD:
       case LIR_SUB:
       case LIR_MUL:
-      case LIR_DIV: {
+      case LIR_DIV:
+      case LIR_BITAND:
+      case LIR_BITOR:
+      case LIR_BITXOR:
+      case LIR_SHL:
+      case LIR_SHR: {
         if (sp < 2u || nn >= VEC_MAX_NODES) {
           goto done;
         }
@@ -4948,12 +4983,39 @@ static int vec_parse_block(const LangIrModule *mod, const LangIrFunction *fn,
           goto done;
         }
         uint32_t t = in->type;
+        int is_int = t == LIR_T_I32 || t == LIR_T_U32 || t == LIR_T_I64 ||
+                     t == LIR_T_U64;
         int allowed = 0;
+        uint64_t shift = 0u;
         if (t == LIR_T_F64) {
           allowed = 1;
-        } else if ((t == LIR_T_I64 || t == LIR_T_U64) &&
-                   (in->op == LIR_ADD || in->op == LIR_SUB)) {
-          allowed = 1;
+        } else if (is_int) {
+          switch (in->op) {
+            case LIR_ADD:
+            case LIR_SUB:
+            case LIR_MUL:
+            case LIR_BITAND:
+            case LIR_BITOR:
+            case LIR_BITXOR:
+              allowed = 1;
+              break;
+            case LIR_SHL:
+            case LIR_SHR: {
+              /* Only constant shift counts strictly inside the type width:
+               * the scalar lowering masks the count by 31/63, so narrower
+               * counts have unambiguous semantics. */
+              const VecExprNode *rc = &nodes[rhs.expr];
+              uint64_t raw = rc->bits;
+              uint64_t width = (t == LIR_T_I64 || t == LIR_T_U64) ? 64u : 32u;
+              if (rc->is_const && rc->left < 0 && raw < width) {
+                shift = raw;
+                allowed = 1;
+              }
+              break;
+            }
+            default:
+              break;
+          }
         }
         if (!allowed || nodes[lhs.expr].type != t ||
             nodes[rhs.expr].type != t) {
@@ -4965,6 +5027,7 @@ static int vec_parse_block(const LangIrModule *mod, const LangIrFunction *fn,
         nodes[idx].type = t;
         nodes[idx].arr_local = LANG_IR_NO_INDEX;
         nodes[idx].op = in->op;
+        nodes[idx].bits = shift;
         nodes[idx].left = lhs.expr;
         nodes[idx].right = rhs.expr;
         if (sp >= 32u) {
@@ -5112,6 +5175,33 @@ static int vec_expr_collect_sources(const VecExprNode *nodes, int idx,
   }
   return vec_expr_collect_sources(nodes, n->left, src, n_src) &&
          vec_expr_collect_sources(nodes, n->right, src, n_src);
+}
+
+/* Is `op` supported as the single packed integer root op for element type
+ * `t`?  Only exact/trappable-safe combinations are admitted. */
+static int vec_int_op_supported(uint32_t t, LangIrOp op) {
+  switch (t) {
+    case LIR_T_U64:
+      return op == LIR_ADD || op == LIR_SUB || op == LIR_BITAND ||
+             op == LIR_BITOR || op == LIR_BITXOR || op == LIR_SHL ||
+             op == LIR_SHR;
+    case LIR_T_I64:
+      /* Signed right shift needs SSE2 emulation; left shift matches the
+       * scalar 64-bit shift exactly. */
+      return op == LIR_ADD || op == LIR_SUB || op == LIR_BITAND ||
+             op == LIR_BITOR || op == LIR_BITXOR || op == LIR_SHL;
+    case LIR_T_U32:
+      return op == LIR_ADD || op == LIR_SUB || op == LIR_MUL ||
+             op == LIR_BITAND || op == LIR_BITOR || op == LIR_BITXOR ||
+             op == LIR_SHL || op == LIR_SHR;
+    case LIR_T_I32:
+      /* Signed i32 multiply would need a 64-bit signed product emulation;
+       * add/sub are checked exactly, bitwise ops are lane-exact. */
+      return op == LIR_ADD || op == LIR_SUB || op == LIR_BITAND ||
+             op == LIR_BITOR || op == LIR_BITXOR;
+    default:
+      return 0;
+  }
 }
 
 static int vec_match_inc(const LangIrFunction *fn, size_t pos, uint32_t iv) {
@@ -5305,10 +5395,18 @@ static int vec_match_loop(const LangIrModule *mod, const LangIrFunction *fn,
       if (vec_expr_regs(m->nodes, root) > VEC_MAX_XMM) {
         return 0;
       }
-    } else if (rn->type == LIR_T_I64 || rn->type == LIR_T_U64) {
+    } else if (rn->type == LIR_T_I64 || rn->type == LIR_T_U64 ||
+               rn->type == LIR_T_I32 || rn->type == LIR_T_U32) {
       /* Integer arithmetic uses dedicated packed overflow registers;
        * restrict to a single binary op over leaves. */
       if (m->nodes[rn->left].left >= 0 || m->nodes[rn->right].left >= 0) {
+        return 0;
+      }
+      if (!vec_int_op_supported(rn->type, rn->op)) {
+        return 0;
+      }
+      if ((rn->op == LIR_SHL || rn->op == LIR_SHR) &&
+          !m->nodes[rn->right].is_const) {
         return 0;
       }
     } else {
@@ -5510,66 +5608,190 @@ static int vec_emit_int_leaf(Cg *cg, const VecLoopMatch *m,
   return 1;
 }
 
-/* Emit a packed integer binary root op (u64/i64 add/sub with exact overflow
- * trap) into xmm0.  Also emits the scalar tail variant when `scalar` is set
- * (result in R8, store address in R11). */
+/* Broadcast a 64-bit lane mask into both lanes of `xmm`. */
+static void vec_load_lane_mask(Cg *cg, int xmm, uint64_t bits) {
+  x_mov_imm64(cg, R8, bits);
+  x_movq_gpr_xmm(cg, R8, xmm);
+  x_unpcklpd(cg, xmm, xmm);
+}
+
+/* Normalize the two 64-bit lanes of `xmm` to hold canonical sub-word
+ * element values: i32 sign-extended (xmm6 = low-32 mask, xmm7 = high-32
+ * mask), u32 zero-extended (xmm6 = low-32 mask).  This keeps the packed
+ * arithmetic independent of unused upper bits left by a 32-bit producer. */
+static void vec_norm_subword(Cg *cg, int xmm, int is_signed) {
+  if (!is_signed) {
+    x_sse_packed_int(cg, 0xDBu, "pand", xmm, 6);
+    return;
+  }
+  x_movapd(cg, 5, xmm);
+  x_sse_shift_imm_op(cg, 0x72u, 4, "psrad", 5, 31u);
+  x_sse_packed_int(cg, 0xDBu, "pand", xmm, 6);
+  x_sse_packed_int(cg, 0xDBu, "pand", 5, 7);
+  x_sse_packed_int(cg, 0xEBu, "por", xmm, 5);
+}
+
+/* Emit a packed integer binary root op into xmm0, or the scalar tail variant
+ * when `scalar` is set (result in R8, store address in R11).  Supported:
+ * i64/u64 add/sub/bitwise, i64 shl, u64 shl/shr (constant counts);
+ * i32 add/sub/bitwise; u32 add/sub/mul/bitwise and constant shifts.
+ * Signed add/sub trap R0002 on any lane overflow; unsigned ops wrap exactly.
+ * The matcher already restricted the tree to a single binary op over leaves. */
 static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
   const VecExprNode *rn = &m->nodes[m->root];
-  const VecExprNode *ln = &m->nodes[rn->left];
-  const VecExprNode *rr = &m->nodes[rn->right];
-  if (m->is_copy || (m->elem_type != LIR_T_I64 &&
-                     m->elem_type != LIR_T_U64) ||
-      (rn->op != LIR_ADD && rn->op != LIR_SUB)) {
+  uint32_t t = m->elem_type;
+  int is64 = t == LIR_T_I64 || t == LIR_T_U64;
+  int is_signed = t == LIR_T_I32 || t == LIR_T_I64;
+  if (m->is_copy || (t != LIR_T_I64 && t != LIR_T_U64 && t != LIR_T_I32 &&
+                     t != LIR_T_U32)) {
     return 0;
   }
-  if (scalar) {
-    if (!vec_emit_int_leaf(cg, m, ln, NULL, 0, 1, R8) ||
-        !vec_emit_int_leaf(cg, m, rr, NULL, 0, 1, R9)) {
-      return 0;
-    }
-    x_alu_rr(cg, rn->op == LIR_ADD ? ALU_ADD : ALU_SUB, 1, R8, R9);
-    if (m->elem_type == LIR_T_I64) {
-      x_jcc_label(cg, CC_O, cg->lbl_trap_r0002);
-    }
-    x_mov_mr(cg, R11, 0, R8);
-    return 1;
+  if (!vec_int_op_supported(t, rn->op) || rn->left < 0 || rn->right < 0) {
+    return 0;
   }
+  const VecExprNode *ln = &m->nodes[rn->left];
+  const VecExprNode *rr = &m->nodes[rn->right];
+  int is_shift = rn->op == LIR_SHL || rn->op == LIR_SHR;
+  uint32_t sh = (uint32_t)(rn->bits & 63u);
+  if (is_shift && !rr->is_const) {
+    return 0;
+  }
+  /* Source array pointers live in RCX/RDX/RSI/RDI for both the packed loop
+   * and the scalar tail (which runs after them, at the advanced cursors). */
   Reg src_regs[VEC_MAX_SOURCES];
   static const Reg k_src[VEC_MAX_SOURCES] = {RCX, RDX, RSI, RDI};
   for (size_t k = 0u; k < VEC_MAX_SOURCES; k++) {
     src_regs[k] = k_src[k];
   }
-  if (!vec_emit_int_leaf(cg, m, ln, src_regs, 2, 0, RAX) ||
-      !vec_emit_int_leaf(cg, m, rr, src_regs, 1, 0, RAX)) {
+  if (scalar) {
+    if (!vec_emit_int_leaf(cg, m, ln, src_regs, 0, 1, R8)) {
+      return 0;
+    }
+    if (is_shift) {
+      x_shift_imm(cg, rn->op == LIR_SHL ? SH_SHL : SH_SHR, is64, R8,
+                  (uint8_t)sh);
+      x_mov_mr(cg, R11, 0, R8);
+      return 1;
+    }
+    if (!vec_emit_int_leaf(cg, m, rr, src_regs, 0, 1, R9)) {
+      return 0;
+    }
+    switch (rn->op) {
+      case LIR_ADD:
+      case LIR_SUB:
+        x_alu_rr(cg, rn->op == LIR_ADD ? ALU_ADD : ALU_SUB, is64, R8, R9);
+        if (is_signed) {
+          x_jcc_label(cg, CC_O, cg->lbl_trap_r0002);
+        }
+        if (!is64 && is_signed) {
+          x_movsxd(cg, R8, R8);
+        }
+        break;
+      case LIR_MUL:
+        if (t != LIR_T_U32) {
+          return 0;
+        }
+        x_imul_rr(cg, 0, R8, R9);
+        break;
+      case LIR_BITAND:
+      case LIR_BITOR:
+      case LIR_BITXOR:
+        x_alu_rr(cg, rn->op == LIR_BITAND  ? ALU_AND
+                     : rn->op == LIR_BITOR ? ALU_OR
+                                           : ALU_XOR,
+                 is64, R8, R9);
+        if (!is64 && is_signed) {
+          x_movsxd(cg, R8, R8);
+        }
+        break;
+      default:
+        return 0;
+    }
+    x_mov_mr(cg, R11, 0, R8);
+    return 1;
+  }
+  int subword = t == LIR_T_I32 || t == LIR_T_U32;
+  int need_mask = t == LIR_T_U32 || t == LIR_T_I32;
+  if (!vec_emit_int_leaf(cg, m, ln, src_regs, 2, 0, RAX)) {
     return 0;
   }
+  if (subword && !ln->is_const) {
+    vec_norm_subword(cg, 2, is_signed);
+  }
+  if (!is_shift) {
+    if (!vec_emit_int_leaf(cg, m, rr, src_regs, 1, 0, RAX)) {
+      return 0;
+    }
+    if (subword && !rr->is_const) {
+      vec_norm_subword(cg, 1, is_signed);
+    }
+  }
   x_movapd(cg, 0, 2);
-  if (rn->op == LIR_ADD) {
-    x_sse_packed_int(cg, 0xD4u, "paddq", 0, 1);
-    if (m->elem_type == LIR_T_I64) {
-      /* Overflow iff sign bit of ((lhs ^ res) & (rhs ^ res)) in any lane. */
-      x_movapd(cg, 3, 2);
-      x_sse_packed_int(cg, 0xEFu, "pxor", 3, 0);
-      x_movapd(cg, 4, 1);
-      x_sse_packed_int(cg, 0xEFu, "pxor", 4, 0);
-      x_sse_packed_int(cg, 0xDBu, "pand", 3, 4);
-      x_movmskpd(cg, R8, 3);
-      x_test_rr(cg, 0, R8, R8);
-      x_jcc_label(cg, CC_NE, cg->lbl_trap_r0002);
-    }
-  } else {
-    x_sse_packed_int(cg, 0xFBu, "psubq", 0, 1);
-    if (m->elem_type == LIR_T_I64) {
-      /* Overflow iff sign bit of ((lhs ^ rhs) & (lhs ^ res)) in any lane. */
-      x_movapd(cg, 3, 2);
-      x_sse_packed_int(cg, 0xEFu, "pxor", 3, 1);
-      x_movapd(cg, 4, 2);
-      x_sse_packed_int(cg, 0xEFu, "pxor", 4, 0);
-      x_sse_packed_int(cg, 0xDBu, "pand", 3, 4);
-      x_movmskpd(cg, R8, 3);
-      x_test_rr(cg, 0, R8, R8);
-      x_jcc_label(cg, CC_NE, cg->lbl_trap_r0002);
-    }
+  int checked = is_signed && (rn->op == LIR_ADD || rn->op == LIR_SUB);
+  int mask_result = need_mask && (rn->op == LIR_ADD || rn->op == LIR_SUB ||
+                                  rn->op == LIR_MUL || is_shift);
+  switch (rn->op) {
+    case LIR_ADD:
+    case LIR_SUB:
+      if (rn->op == LIR_ADD) {
+        x_sse_packed_int(cg, 0xD4u, "paddq", 0, 1);
+      } else {
+        x_sse_packed_int(cg, 0xFBu, "psubq", 0, 1);
+      }
+      if (checked) {
+        /* Overflow iff the sign bit of the 32/64-bit result differs from the
+         * common operand sign: ((lhs ^ res) & (rhs ^ res)) [add] or
+         * ((lhs ^ rhs) & (lhs ^ res)) [sub]. */
+        x_movapd(cg, 3, 2);
+        if (rn->op == LIR_ADD) {
+          x_sse_packed_int(cg, 0xEFu, "pxor", 3, 0);
+          x_movapd(cg, 4, 1);
+          x_sse_packed_int(cg, 0xEFu, "pxor", 4, 0);
+        } else {
+          x_sse_packed_int(cg, 0xEFu, "pxor", 3, 1);
+          x_movapd(cg, 4, 2);
+          x_sse_packed_int(cg, 0xEFu, "pxor", 4, 0);
+        }
+        x_sse_packed_int(cg, 0xDBu, "pand", 3, 4);
+        if (!is64) {
+          /* Move bit 31 of each lane to bit 63 for movmskpd. */
+          x_sse_shift_imm(cg, 6, "psllq", 3, 32u);
+        }
+        x_movmskpd(cg, R8, 3);
+        x_test_rr(cg, 0, R8, R8);
+        x_jcc_label(cg, CC_NE, cg->lbl_trap_r0002);
+      }
+      break;
+    case LIR_MUL:
+      /* u32 only: low 32 bits of the unsigned 32x32 product per lane. */
+      if (t != LIR_T_U32) {
+        return 0;
+      }
+      x_sse_packed_int(cg, 0xF4u, "pmuludq", 0, 1);
+      break;
+    case LIR_BITAND:
+      x_sse_packed_int(cg, 0xDBu, "pand", 0, 1);
+      break;
+    case LIR_BITOR:
+      x_sse_packed_int(cg, 0xEBu, "por", 0, 1);
+      break;
+    case LIR_BITXOR:
+      x_sse_packed_int(cg, 0xEFu, "pxor", 0, 1);
+      break;
+    case LIR_SHL:
+      x_sse_shift_imm(cg, 6, "psllq", 0, (uint8_t)sh);
+      break;
+    case LIR_SHR:
+      if (is_signed) {
+        return 0;
+      }
+      x_sse_shift_imm(cg, 2, "psrlq", 0, (uint8_t)sh);
+      break;
+    default:
+      return 0;
+  }
+  if (mask_result) {
+    x_sse_packed_int(cg, 0xDBu, "pand", 0, 6);
   }
   x_movdqu_store(cg, RAX, 0, 0);
   return 1;
@@ -5602,6 +5824,16 @@ static void vec_emit_loop(FnGen *g, const VecLoopMatch *m) {
     return;
   }
   x_mov_imm64(cg, R11, (uint64_t)pairs);
+  /* Sub-word element types operate in 64-bit lanes over canonical sign/zero
+   * extended slots; broadcast the lane normalization masks once, outside the
+   * packed loop (the integer path only uses xmm0..xmm4 inside the loop). */
+  if (!m->is_copy && m->elem_type != LIR_T_F64 &&
+      (m->elem_type == LIR_T_I32 || m->elem_type == LIR_T_U32)) {
+    vec_load_lane_mask(cg, 6, 0x00000000FFFFFFFFULL);
+    if (m->elem_type == LIR_T_I32) {
+      vec_load_lane_mask(cg, 7, 0xFFFFFFFF00000000ULL);
+    }
+  }
   size_t loop_lbl = cg_label_new(cg);
   cg_label_def(cg, loop_lbl);
   if (m->is_copy) {
