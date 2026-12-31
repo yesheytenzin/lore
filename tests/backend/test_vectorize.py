@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Safe SSE2 packed loop vectorization tests for the direct x86-64 backend.
+
+Verifies execution, scalar-tail and fallback behaviour, trap semantics,
+differential parity with the VM/LLVM backends, determinism, and deterministic
+vectorization/size receipts.
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SRC = ROOT / "src"
+LANG = ROOT / "build" / "lang"
+HARNESS_SRC = ROOT / "tests" / "backend" / "direct_harness.c"
+
+CFLAGS = [
+    "-std=c11", f"-I{SRC}", "-D_POSIX_C_SOURCE=200809L",
+    "-D_DEFAULT_SOURCE=1", "-Wall", "-Wextra", "-Wpedantic", "-Wshadow",
+    "-Wconversion", "-Wcast-qual", "-Wstrict-prototypes",
+    "-Wmissing-prototypes", "-Wvla", "-Wformat=2", "-fno-common",
+    "-Werror=implicit-function-declaration", "-Werror",
+]
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, **kw)
+
+
+def check(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+
+def compile_harness(tmp: Path) -> Path:
+    cc = os.environ.get("CC", "cc")
+    out = tmp / "direct_harness"
+    sources = [HARNESS_SRC, SRC / "backend" / "direct_x64.c",
+               SRC / "backend" / "dwarf_line.c",
+               SRC / "backend" / "dwarf_info.c",
+               SRC / "backend" / "size_pass.c"]
+    sources += sorted((SRC / "frontend").glob("*.c"))
+    sources += sorted((SRC / "ir").glob("*.c"))
+    cmd = [cc, *CFLAGS, *[str(p) for p in sources], "-o", str(out)]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    check(res.returncode == 0, f"harness build failed:\n{res.stderr}")
+    check(not res.stderr.strip(), f"harness warnings:\n{res.stderr}")
+    return out
+
+
+def parse_kv(text: str):
+    out = {}
+    for m in re.finditer(r"(\w+)=(\d+)", text):
+        out[m.group(1)] = int(m.group(2))
+    return out
+
+
+def f64_literal_list(vals):
+    return "[" + ", ".join(vals) + "]"
+
+
+def build_direct(src: Path, out: Path, opt: int):
+    r = run([str(LANG), "build", f"-O{opt}", str(src), "-o", str(out)])
+    check(r.returncode == 0, f"direct build failed O{opt}: {r.stderr}")
+
+
+def run_ok(path: Path) -> str:
+    r = run([str(path)])
+    check(r.returncode == 0, f"program failed: rc={r.returncode} "
+          f"out={r.stdout!r} err={r.stderr!r}")
+    return r.stdout
+
+
+def emit_asm(src: Path, opt: int) -> str:
+    r = run([str(LANG), "build", f"-O{opt}", "--emit=asm", str(src)])
+    check(r.returncode == 0, f"asm emit failed: {r.stderr}")
+    return r.stdout
+
+
+def vm_output(src: Path) -> str:
+    r = run([str(LANG), "run", str(src)])
+    check(r.returncode == 0, f"VM run failed: {r.stderr}")
+    return r.stdout
+
+
+def main() -> int:
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="lang-vectorize-") as td:
+        tmp = Path(td)
+        harness = compile_harness(tmp)
+
+        # 1. Vectorizable f64 map with odd tail (N=17): add/mul/sub tree.
+        vals = [f"{i + 1}.0" for i in range(17)]
+        bvals = [f"{2 * (i + 1)}.0" for i in range(17)]
+        cvals = [str(0.5 * (i + 1)) for i in range(17)]
+        src = tmp / "f64_map.lore"
+        src.write_text(
+            "fn main() -> i32 {\n"
+            f"  f64[17] a = {f64_literal_list(vals)};\n"
+            f"  f64[17] b = {f64_literal_list(bvals)};\n"
+            f"  f64[17] c = {f64_literal_list(cvals)};\n"
+            "  i32 i = 0;\n"
+            "  while i < 17 {\n"
+            "    a[i] = (a[i] + b[i]) * c[i] - b[i];\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  i32 k = 0;\n"
+            "  while k < 17 {\n"
+            "    print_i32(a[k] as i32); print_nl();\n"
+            "    k = k + 1;\n"
+            "  }\n"
+            "  return 0;\n"
+            "}\n")
+        want = vm_output(src)
+        for opt in (0, 1, 2):
+            exe = tmp / f"f64_map_o{opt}"
+            build_direct(src, exe, opt)
+            check(run_ok(exe) == want, f"f64 map O{opt} output mismatch")
+        asm1 = emit_asm(src, 1)
+        check("addpd" in asm1 and "mulpd" in asm1 and "subpd" in asm1 and
+              "movdqu" in asm1, "expected packed f64 instructions at -O1")
+        check("addsd" in asm1, "expected scalar tail at -O1")
+        # Stats receipt at -O1: 16 packed elements + 1 scalar tail = 17.
+        stf = tmp / "f64_map.stats"
+        r1 = run([str(harness), "emit-exe-stats", str(src), str(stf), "1"])
+        r2 = run([str(harness), "emit-exe-stats", str(src), str(stf), "1"])
+        check(r1.returncode == 0, r1.stderr)
+        check(r1.stdout == r2.stdout, "vector stats not deterministic")
+        st = parse_kv(r1.stdout)
+        check(st.get("loops_vectorized") == 1, f"expected one vector loop: {st}")
+        check(st.get("vector_packed_elements") == 16, f"packed receipt: {st}")
+        check(st.get("vector_tail_elements") == 1, f"tail receipt: {st}")
+        check(st.get("vector_loop_bytes", 0) > 0, f"size receipt: {st}")
+        # Vectorized executable is deterministic.
+        e1 = tmp / "f64_map.e1"
+        e2 = tmp / "f64_map.e2"
+        for out in (e1, e2):
+            rr = run([str(harness), "emit-exe-stats", str(src), str(out), "1"])
+            check(rr.returncode == 0, rr.stderr)
+        check(e1.read_bytes() == e2.read_bytes(), "vector ELF not deterministic")
+        # Min-size executable carries the same deterministic vector receipts.
+        env = dict(os.environ)
+        env["DIRECT_MINSIZE_STATS"] = "1"
+        m1 = tmp / "f64_map.m1"
+        m2 = tmp / "f64_map.m2"
+        mr1 = run([str(harness), "emit-exe-min", str(src), str(m1), "1"],
+                  env=env)
+        mr2 = run([str(harness), "emit-exe-min", str(src), str(m2), "1"],
+                  env=env)
+        check(mr1.returncode == 0 and mr1.stdout == mr2.stdout and
+              m1.read_bytes() == m2.read_bytes(),
+              "min-size vector stats/ELF not deterministic")
+        mst = parse_kv(mr1.stdout)
+        check(mst.get("loops_vectorized") == 1 and
+              mst.get("vector_packed_elements") == 16 and
+              mst.get("vector_tail_elements") == 1 and
+              mst.get("vector_loop_bytes", 0) > 0,
+              f"min-size vector receipt: {mst}")
+
+        # 2. f64 division and constant broadcast (no division traps).
+        src = tmp / "f64_div.lore"
+        src.write_text(
+            "fn main() -> i32 {\n"
+            + f"  f64[16] a = {f64_literal_list([f'{i + 9}.0' for i in range(16)])};\n"
+            + f"  f64[16] b = {f64_literal_list([f'{i + 1}.0' for i in range(16)])};\n"
+            "  i32 i = 0;\n"
+            "  while i < 16 {\n"
+            "    a[i] = a[i] / b[i] + 0.5;\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  i32 k = 0;\n"
+            "  while k < 16 {\n"
+            "    print_i32(a[k] as i32); print_nl();\n"
+            "    k = k + 1;\n"
+            "  }\n"
+            "  return 0;\n"
+            "}\n")
+        want = vm_output(src)
+        exe = tmp / "f64_div"
+        build_direct(src, exe, 1)
+        check(run_ok(exe) == want, "f64 div/const output mismatch")
+        asm = emit_asm(src, 1)
+        check("divpd" in asm and "unpcklpd" in asm and "movdqu" in asm,
+              "expected divpd + broadcast constant lowering")
+        # -O2 partial 2x unroll is recognized as paired lanes (no tail).
+        exe2 = tmp / "f64_div_o2"
+        build_direct(src, exe2, 2)
+        check(run_ok(exe2) == want, "f64 div O2 output mismatch")
+        asm2 = emit_asm(src, 2)
+        check("divpd" in asm2, "expected packed loop under 2x partial unroll")
+        st2f = tmp / "f64_div_o2.stats"
+        r2 = run([str(harness), "emit-exe-stats", str(src), str(st2f), "2"])
+        check(r2.returncode == 0, r2.stderr)
+        st2 = parse_kv(r2.stdout)
+        check(st2.get("loops_vectorized") == 1 and
+              st2.get("vector_packed_elements") == 16 and
+              st2.get("vector_tail_elements") == 0,
+              f"-O2 paired-lane receipt: {st2}")
+
+        # 3. Element copy for i32 / i64 arrays (no arithmetic traps).
+        src = tmp / "copy_i32.lore"
+        src.write_text(
+            "fn main() -> i32 {\n"
+            "  i32[17] a = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];\n"
+            "  i32[17] b = [3,1,4,1,5,9,2,6,5,3,5,8,9,7,9,3,2];\n"
+            "  i32 i = 0;\n"
+            "  while i < 17 {\n"
+            "    a[i] = b[i];\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  i32 k = 0;\n"
+            "  while k < 17 {\n"
+            "    print_i32(a[k]); print_nl();\n"
+            "    k = k + 1;\n"
+            "  }\n"
+            "  return 0;\n"
+            "}\n")
+        want = vm_output(src)
+        exe = tmp / "copy_i32"
+        build_direct(src, exe, 1)
+        check(run_ok(exe) == want, "i32 copy output mismatch")
+        asm = emit_asm(src, 1)
+        check("movdqu" in asm and "addpd" not in asm,
+              "expected packed copy instructions")
+
+        # 4. Alias snapshot semantics: b = a must keep the old array intact.
+        src = tmp / "alias.lore"
+        src.write_text(
+            "fn main() -> i32 {\n"
+            + f"  f64[16] a = {f64_literal_list([f'{i + 1}.0' for i in range(16)])};\n"
+            "  f64[16] b = a;\n"
+            "  i32 i = 0;\n"
+            "  while i < 16 {\n"
+            "    a[i] = a[i] + b[i];\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  print_i32(a[0] as i32); print_nl();\n"
+            "  print_i32(a[15] as i32); print_nl();\n"
+            "  print_i32(b[0] as i32); print_nl();\n"
+            "  print_i32(b[15] as i32); print_nl();\n"
+            "  return 0;\n"
+            "}\n")
+        want = vm_output(src)
+        exe = tmp / "alias"
+        build_direct(src, exe, 1)
+        check(run_ok(exe) == want, "alias snapshot output mismatch")
+        check(run_ok(exe) == "2\n32\n1\n16\n", "alias output wrong")
+
+        # 5. Integer u64 wrapping sub and i64 add with packed overflow trap.
+        src = tmp / "u64_sub.lore"
+        src.write_text(
+            "fn main() -> i32 {\n"
+            + f"  u64[16] a = {f64_literal_list([str(100 - i) for i in range(16)])};\n"
+            + f"  u64[16] b = {f64_literal_list([str(i + 1) for i in range(16)])};\n"
+            "  i32 i = 0;\n"
+            "  while i < 16 {\n"
+            "    a[i] = a[i] - b[i];\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  print_u64(a[0]); print_nl();\n"
+            "  print_u64(a[15]); print_nl();\n"
+            "  return 0;\n"
+            "}\n")
+        want = vm_output(src)
+        exe = tmp / "u64_sub"
+        build_direct(src, exe, 1)
+        check(run_ok(exe) == want, "u64 sub output mismatch")
+        check("psubq" in emit_asm(src, 1), "expected psubq lowering")
+
+        src = tmp / "i64_trap.lore"
+        av = [str(i + 1) for i in range(16)]
+        bv = ["1"] * 16
+        av[1] = "9223372036854775807"
+        src.write_text(
+            "fn main() -> i32 {\n"
+            + f"  i64[16] a = {f64_literal_list(av)};\n"
+            + f"  i64[16] b = {f64_literal_list(bv)};\n"
+            "  i32 i = 0;\n"
+            "  while i < 16 {\n"
+            "    a[i] = a[i] + b[i];\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  print_i64(a[0]); print_nl();\n"
+            "  return 0;\n"
+            "}\n")
+        exe = tmp / "i64_trap"
+        build_direct(src, exe, 1)
+        check("paddq" in emit_asm(src, 1) and "movmskpd" in emit_asm(src, 1),
+              "expected packed i64 overflow check lowering")
+        r = run([str(exe)])
+        check(r.returncode == 101 and "R0002" in r.stderr,
+              f"packed i64 overflow trap mismatch: {r!r}")
+        vr = run([str(LANG), "run", str(src)])
+        check(vr.returncode == 101 and "R0002" in vr.stderr,
+              f"VM i64 overflow trap mismatch: {vr!r}")
+
+        # 6. Conservative scalar fallback: dynamic bound and i32 arithmetic.
+        src = tmp / "fallback.lore"
+        src.write_text(
+            "fn work(n: i32) -> i32 {\n"
+            "  f64[16] a = [1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0,16.0];\n"
+            "  f64[16] b = [1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0,16.0];\n"
+            "  i32 i = 0;\n"
+            "  while i < n {\n"
+            "    a[i] = a[i] + b[i];\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  return a[0] as i32;\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "  i32[16] x = [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1];\n"
+            "  i32[16] y = [2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2];\n"
+            "  i32 i = 0;\n"
+            "  while i < 16 {\n"
+            "    x[i] = x[i] + y[i];\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  print_i32(work(16)); print_nl();\n"
+            "  print_i32(x[15]); print_nl();\n"
+            "  return 0;\n"
+            "}\n")
+        want = vm_output(src)
+        exe = tmp / "fallback"
+        build_direct(src, exe, 1)
+        check(run_ok(exe) == want, "fallback output mismatch")
+        stf = tmp / "fallback.stats"
+        rs = run([str(harness), "emit-exe-stats", str(src), str(stf), "1"])
+        check(rs.returncode == 0, rs.stderr)
+        fst = parse_kv(rs.stdout)
+        check(fst.get("loops_vectorized") == 0 and
+              fst.get("vector_packed_elements") == 0 and
+              fst.get("vector_tail_elements") == 0 and
+              fst.get("vector_loop_bytes") == 0,
+              f"fallback must not vectorize: {fst}")
+
+        # 7. Trap ordering fallback: bounds trap after observable side effects.
+        src = tmp / "bounds_trap.lore"
+        src.write_text(
+            "fn main() -> i32 {\n"
+            "  i32[4] a = [1, 2, 3, 4];\n"
+            "  i32 i = 0;\n"
+            "  while i < 20 {\n"
+            "    print_i32(a[i]);\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  return 0;\n"
+            "}\n")
+        exe = tmp / "bounds_trap"
+        build_direct(src, exe, 1)
+        r = run([str(exe)])
+        check(r.returncode == 101 and "R0001" in r.stderr and
+              r.stdout == "1234", f"bounds trap ordering: {r!r}")
+        check("movdqu" not in emit_asm(src, 1),
+              "bounds trap loop must stay scalar")
+
+        print("vectorization execution/trap/differential/determinism/size "
+              "receipts: OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

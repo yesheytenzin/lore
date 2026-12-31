@@ -125,6 +125,14 @@ typedef struct DirectX64SizeStats {
    * shift encodings) and their deterministic saved-byte receipt. */
   size_t isel_peepholes;
   size_t isel_peephole_saved_bytes;
+  /* Safe SSE2 packed loop vectorization receipts: number of canonical
+   * counted loops lowered to packed code, statically proven packed element
+   * count (2 lanes per pair), scalar tail elements, and deterministic byte
+   * size of the emitted vectorized loop regions. */
+  size_t loops_vectorized;
+  size_t vector_packed_elements;
+  size_t vector_tail_elements;
+  size_t vector_loop_bytes;
 } DirectX64SizeStats;
 
 /* Emit a compact freestanding ELF64 executable via the section-level
@@ -145,6 +153,14 @@ int direct_x64_emit_executable_min_size_ex(const LangIrModule *mod,
 int direct_x64_emit_executable_min_size(const LangIrModule *mod,
                                         uint8_t **out_buf, size_t *out_len,
                                         LangIrIssueList *issues);
+
+/* Emit the ordinary freestanding executable and fill the deterministic
+ * vectorization/optimizer receipts in `stats` (size-pass-only fields stay
+ * zero).  `stats` may be NULL. */
+int direct_x64_emit_executable_stats(const LangIrModule *mod,
+                                     uint8_t **out_buf, size_t *out_len,
+                                     LangIrIssueList *issues,
+                                     DirectX64SizeStats *stats);
 
 /* Release a buffer returned by direct_x64_emit_object/executable. */
 void direct_x64_free(uint8_t *buf);

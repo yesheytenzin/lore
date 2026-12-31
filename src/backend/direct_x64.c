@@ -347,6 +347,11 @@ typedef struct Cg {
   size_t len_oom;
   /* Count of provably redundant checks elided using IR constant facts. */
   size_t proof_checks_elided;
+  /* Deterministic safe vectorization receipts. */
+  size_t loops_vectorized;
+  size_t vector_packed_elements;
+  size_t vector_tail_elements;
+  size_t vector_loop_bytes;
   /* Reserved code labels for traps. */
   size_t lbl_trap_r0001;
   size_t lbl_trap_r0002;
@@ -1878,6 +1883,103 @@ static void x_cvtsd2ss(Cg *cg, int dst, int src) {
 
 static void x_cvtss2sd(Cg *cg, int dst, int src) {
   x_sse_cvt(cg, 0xF3u, 0x5Au, "cvtss2sd", dst, src);
+}
+
+/* SSE2 packed / 128-bit helpers used by the safe vector loop fast path. */
+static void x_movdqu_load(Cg *cg, int xmm, Reg base, int32_t disp) {
+  if (!xmm_valid(cg, xmm)) {
+    return;
+  }
+  emit8(cg, 0xF3u);
+  emit_rex(cg, 0, xmm, 0, (int)base, 0);
+  emit8(cg, 0x0Fu);
+  emit8(cg, 0x6Fu);
+  emit_modrm_mem(cg, xmm & 15, base, disp);
+  char m[48];
+  fmt_mem(m, sizeof(m), base, disp);
+  cg_textf(cg, "\tmovdqu %s, %s\n", m, k_xmm[xmm]);
+}
+
+static void x_movdqu_store(Cg *cg, Reg base, int32_t disp, int xmm) {
+  if (!xmm_valid(cg, xmm)) {
+    return;
+  }
+  emit8(cg, 0xF3u);
+  emit_rex(cg, 0, xmm, 0, (int)base, 0);
+  emit8(cg, 0x0Fu);
+  emit8(cg, 0x7Fu);
+  emit_modrm_mem(cg, xmm & 15, base, disp);
+  char m[48];
+  fmt_mem(m, sizeof(m), base, disp);
+  cg_textf(cg, "\tmovdqu %s, %s\n", k_xmm[xmm], m);
+}
+
+static void x_movq_load_mem(Cg *cg, int xmm, Reg base, int32_t disp) {
+  if (!xmm_valid(cg, xmm)) {
+    return;
+  }
+  emit8(cg, 0xF3u);
+  emit_rex(cg, 0, xmm, 0, (int)base, 0);
+  emit8(cg, 0x0Fu);
+  emit8(cg, 0x7Eu);
+  emit_modrm_mem(cg, xmm & 15, base, disp);
+  char m[48];
+  fmt_mem(m, sizeof(m), base, disp);
+  cg_textf(cg, "\tmovq %s, %s\n", m, k_xmm[xmm]);
+}
+
+static void x_movq_store_mem(Cg *cg, Reg base, int32_t disp, int xmm) {
+  if (!xmm_valid(cg, xmm)) {
+    return;
+  }
+  emit8(cg, 0x66u);
+  emit_rex(cg, 0, xmm, 0, (int)base, 0);
+  emit8(cg, 0x0Fu);
+  emit8(cg, 0xD6u);
+  emit_modrm_mem(cg, xmm & 15, base, disp);
+  char m[48];
+  fmt_mem(m, sizeof(m), base, disp);
+  cg_textf(cg, "\tmovq %s, %s\n", k_xmm[xmm], m);
+}
+
+/* Packed double arithmetic: 66 [REX] 0F opcode /r (dst = dst op src). */
+static void x_sse_packed_fp(Cg *cg, uint8_t opcode, const char *mn, int dst,
+                            int src) {
+  if (!xmm_valid(cg, dst) || !xmm_valid(cg, src)) {
+    return;
+  }
+  emit8(cg, 0x66u);
+  emit_rex(cg, 0, dst, 0, src, 0);
+  emit8(cg, 0x0Fu);
+  emit8(cg, opcode);
+  emit_modrm_reg(cg, dst & 15, src & 15);
+  cg_textf(cg, "\t%s %s, %s\n", mn, k_xmm[src], k_xmm[dst]);
+}
+
+/* Packed 128-bit integer/bitwise op: 66 [REX] 0F opcode /r. */
+static void x_sse_packed_int(Cg *cg, uint8_t opcode, const char *mn, int dst,
+                             int src) {
+  x_sse_packed_fp(cg, opcode, mn, dst, src);
+}
+
+static void x_movapd(Cg *cg, int dst, int src) {
+  x_sse_packed_fp(cg, 0x28u, "movapd", dst, src);
+}
+
+static void x_unpcklpd(Cg *cg, int dst, int src) {
+  x_sse_packed_fp(cg, 0x14u, "unpcklpd", dst, src);
+}
+
+static void x_movmskpd(Cg *cg, Reg gpr, int xmm) {
+  if (!xmm_valid(cg, xmm)) {
+    return;
+  }
+  emit8(cg, 0x66u);
+  emit_rex(cg, 1, (int)gpr, 0, xmm, 0);
+  emit8(cg, 0x0Fu);
+  emit8(cg, 0x50u);
+  emit_modrm_reg(cg, (int)gpr & 15, xmm & 15);
+  cg_textf(cg, "\tmovmskpd %s, %s\n", k_xmm[xmm], k_reg64[gpr]);
 }
 
 /* End of encoder core. */
@@ -4207,6 +4309,964 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
   }
 }
 
+/* ---------------------------------------------------------------------- */
+/* Safe SSE2 packed loop vectorization (direct x86-64 backend)            */
+/* ---------------------------------------------------------------------- */
+
+/* Recognized loops are canonical counted loops over fixed-size array locals:
+ *
+ *   i = 0; while i < N { A[i] = expr; i = i + 1; }   (K = 1)
+ *
+ * where N is a literal i32 matching every referenced array length and every
+ * array access is indexed by the induction variable itself.  The IR
+ * optimizer's 2x partial unroll (K = 2) is also recognized when N is even:
+ * its two identical bodies correspond to the two packed lanes.
+ *
+ * `expr` is either a pure element copy or a straight-line tree of
+ * f64 add/sub/mul/div (SSE2 packed double), u64 add/sub (paddq/psubq), or
+ * i64 add/sub with packed signed-overflow detection (movmskpd -> R0002).
+ * Everything else falls back to the ordinary scalar lowering.  Each
+ * vectorized loop allocates one fresh result array, reads all sources from
+ * the original snapshot, writes packed pairs with movdqu, and handles the
+ * remaining odd element with a scalar tail.  Because each iteration reads
+ * its own index before writing a fresh result array, original snapshots are
+ * semantically identical to sequential updates even when array locals alias;
+ * no source array is mutated in place.  Loops with trapping arithmetic that
+ * cannot be proven in bounds are rejected before emission. */
+
+#define VEC_MAX_SOURCES 4u
+#define VEC_MAX_NODES 32u
+#define VEC_MAX_XMM 8
+
+typedef struct VecExprNode {
+  int is_const;
+  uint32_t type;
+  uint32_t arr_local;
+  uint64_t bits;
+  LangIrOp op;
+  int left;
+  int right;
+} VecExprNode;
+
+typedef struct VecLoopMatch {
+  size_t header_pos;
+  size_t jmp_pos;
+  size_t block_count;
+  uint32_t iv;
+  uint32_t loop_label;
+  uint32_t exit_label;
+  int64_t count;
+  uint32_t out_local;
+  uint32_t arr_type;
+  uint32_t elem_type;
+  LangIrOp scalar_op;
+  int is_copy;
+  VecExprNode nodes[VEC_MAX_NODES];
+  size_t n_nodes;
+  int root;
+  uint32_t src_locals[VEC_MAX_SOURCES];
+  size_t n_src;
+  int64_t pairs;
+  int64_t tail;
+} VecLoopMatch;
+
+typedef struct VecSItem {
+  int kind;
+  uint32_t local;
+  int expr;
+} VecSItem;
+
+enum {
+  VSI_ARRAY = 1,
+  VSI_IV = 2,
+  VSI_VALUE = 3,
+  VSI_SET = 4
+};
+
+static size_t vec_next_non_nop(const LangIrFunction *fn, size_t pos) {
+  while (pos < fn->n_instrs && fn->instrs[pos].op == LIR_NOP) {
+    pos++;
+  }
+  return pos;
+}
+
+static int vec_local_is_array(const LangIrModule *mod,
+                              const LangIrFunction *fn, uint32_t local) {
+  if (local >= fn->n_locals) {
+    return 0;
+  }
+  uint32_t t = fn->locals[local].type;
+  return t < mod->n_types && mod->types[t].kind == LIR_T_ARRAY;
+}
+
+/* Parse one straight-line iteration body into a pure expression tree that
+ * ends in `STORE_LOCAL A` of an `ARRAY_SET` result.  Returns 1 on match. */
+static int vec_parse_block(const LangIrModule *mod, const LangIrFunction *fn,
+                           size_t start, size_t end, uint32_t iv,
+                           VecExprNode *nodes, size_t *n_nodes, int *out_root,
+                           uint32_t *out_local, uint32_t *out_arr_type,
+                           uint32_t *out_elem_type) {
+  int *local_expr = NULL;
+  VecSItem stack[32];
+  size_t sp = 0u;
+  int set_seen = 0;
+  uint32_t set_local = 0u;
+  uint32_t set_arr_type = 0u;
+  uint32_t set_elem_type = 0u;
+  int set_expr = -1;
+  int ok = 0;
+  if (fn->n_locals > 0u) {
+    local_expr = (int *)malloc(fn->n_locals * sizeof(int));
+    if (local_expr == NULL) {
+      return 0;
+    }
+    for (size_t k = 0u; k < fn->n_locals; k++) {
+      local_expr[k] = -1;
+    }
+  }
+  size_t nn = 0u;
+  for (size_t pos = start; pos < end; pos++) {
+    const LangIrInstr *in = &fn->instrs[pos];
+    if (in->op == LIR_NOP) {
+      continue;
+    }
+    if (sp > 32u) {
+      goto done;
+    }
+    switch (in->op) {
+      case LIR_LOAD_LOCAL: {
+        if (in->a >= fn->n_locals) {
+          goto done;
+        }
+        if (in->a == iv) {
+          if (sp >= 32u) {
+            goto done;
+          }
+          stack[sp].kind = VSI_IV;
+          stack[sp].local = iv;
+          stack[sp].expr = -1;
+          sp++;
+        } else if (vec_local_is_array(mod, fn, in->a)) {
+          if (sp >= 32u) {
+            goto done;
+          }
+          stack[sp].kind = VSI_ARRAY;
+          stack[sp].local = in->a;
+          stack[sp].expr = -1;
+          sp++;
+        } else if (local_expr[in->a] == -2) {
+          if (sp >= 32u) {
+            goto done;
+          }
+          stack[sp].kind = VSI_IV;
+          stack[sp].local = iv;
+          stack[sp].expr = -1;
+          sp++;
+        } else if (local_expr[in->a] >= 0) {
+          if (sp >= 32u) {
+            goto done;
+          }
+          stack[sp].kind = VSI_VALUE;
+          stack[sp].local = 0u;
+          stack[sp].expr = local_expr[in->a];
+          sp++;
+        } else {
+          goto done;
+        }
+        break;
+      }
+      case LIR_PUSH_F64:
+      case LIR_PUSH_I64:
+      case LIR_PUSH_U64: {
+        uint32_t want = in->op == LIR_PUSH_F64   ? LIR_T_F64
+                        : in->op == LIR_PUSH_I64 ? LIR_T_I64
+                                                 : LIR_T_U64;
+        if (in->type != want || nn >= VEC_MAX_NODES || sp >= 32u) {
+          goto done;
+        }
+        int idx = (int)nn++;
+        memset(&nodes[idx], 0, sizeof(nodes[idx]));
+        nodes[idx].is_const = 1;
+        nodes[idx].type = want;
+        nodes[idx].arr_local = LANG_IR_NO_INDEX;
+        nodes[idx].left = -1;
+        nodes[idx].right = -1;
+        if (in->op == LIR_PUSH_F64) {
+          memcpy(&nodes[idx].bits, &in->f64, sizeof(uint64_t));
+        } else if (in->op == LIR_PUSH_I64) {
+          nodes[idx].bits = (uint64_t)in->i64;
+        } else {
+          nodes[idx].bits = in->u64;
+        }
+        stack[sp].kind = VSI_VALUE;
+        stack[sp].local = 0u;
+        stack[sp].expr = idx;
+        sp++;
+        break;
+      }
+      case LIR_ARRAY_GET: {
+        if (sp < 2u || in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ARRAY) {
+          goto done;
+        }
+        VecSItem ix = stack[--sp];
+        VecSItem ar = stack[--sp];
+        if (ix.kind != VSI_IV || ar.kind != VSI_ARRAY ||
+            fn->locals[ar.local].type != in->type) {
+          goto done;
+        }
+        uint32_t elem = mod->types[in->type].elem;
+        if (elem >= mod->n_types || elem == LIR_T_VOID ||
+            elem >= LANG_IR_PRIM_COUNT || nn >= VEC_MAX_NODES) {
+          goto done;
+        }
+        int idx = (int)nn++;
+        memset(&nodes[idx], 0, sizeof(nodes[idx]));
+        nodes[idx].is_const = 0;
+        nodes[idx].type = elem;
+        nodes[idx].arr_local = ar.local;
+        nodes[idx].left = -1;
+        nodes[idx].right = -1;
+        if (sp >= 32u) {
+          goto done;
+        }
+        stack[sp].kind = VSI_VALUE;
+        stack[sp].local = 0u;
+        stack[sp].expr = idx;
+        sp++;
+        break;
+      }
+      case LIR_ADD:
+      case LIR_SUB:
+      case LIR_MUL:
+      case LIR_DIV: {
+        if (sp < 2u || nn >= VEC_MAX_NODES) {
+          goto done;
+        }
+        VecSItem rhs = stack[--sp];
+        VecSItem lhs = stack[--sp];
+        if (lhs.kind != VSI_VALUE || rhs.kind != VSI_VALUE) {
+          goto done;
+        }
+        uint32_t t = in->type;
+        int allowed = 0;
+        if (t == LIR_T_F64) {
+          allowed = 1;
+        } else if ((t == LIR_T_I64 || t == LIR_T_U64) &&
+                   (in->op == LIR_ADD || in->op == LIR_SUB)) {
+          allowed = 1;
+        }
+        if (!allowed || nodes[lhs.expr].type != t ||
+            nodes[rhs.expr].type != t) {
+          goto done;
+        }
+        int idx = (int)nn++;
+        memset(&nodes[idx], 0, sizeof(nodes[idx]));
+        nodes[idx].is_const = 0;
+        nodes[idx].type = t;
+        nodes[idx].arr_local = LANG_IR_NO_INDEX;
+        nodes[idx].op = in->op;
+        nodes[idx].left = lhs.expr;
+        nodes[idx].right = rhs.expr;
+        if (sp >= 32u) {
+          goto done;
+        }
+        stack[sp].kind = VSI_VALUE;
+        stack[sp].local = 0u;
+        stack[sp].expr = idx;
+        sp++;
+        break;
+      }
+      case LIR_STORE_LOCAL: {
+        if (in->a >= fn->n_locals || sp < 1u) {
+          goto done;
+        }
+        VecSItem v = stack[--sp];
+        if (in->a == iv) {
+          goto done; /* iv is written only by the canonical latch */
+        }
+        if (vec_local_is_array(mod, fn, in->a)) {
+          if (v.kind != VSI_SET || v.local != in->a || set_seen ||
+              fn->locals[in->a].type != in->type) {
+            goto done;
+          }
+          set_seen = 1;
+          set_local = in->a;
+          set_arr_type = in->type;
+          set_elem_type = mod->types[in->type].elem;
+          set_expr = v.expr;
+        } else if (v.kind == VSI_IV) {
+          local_expr[in->a] = -2;
+        } else {
+          if (v.kind != VSI_VALUE) {
+            goto done;
+          }
+          local_expr[in->a] = v.expr;
+        }
+        break;
+      }
+      case LIR_POP: {
+        if (sp < 1u || stack[sp - 1u].kind != VSI_VALUE) {
+          goto done;
+        }
+        sp--;
+        break;
+      }
+      case LIR_ARRAY_SET: {
+        if (sp < 3u || in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ARRAY) {
+          goto done;
+        }
+        VecSItem val = stack[--sp];
+        VecSItem ix = stack[--sp];
+        VecSItem ar = stack[--sp];
+        if (val.kind != VSI_VALUE || ix.kind != VSI_IV ||
+            ar.kind != VSI_ARRAY ||
+            fn->locals[ar.local].type != in->type) {
+          goto done;
+        }
+        uint32_t elem = mod->types[in->type].elem;
+        if (elem >= mod->n_types || elem == LIR_T_VOID ||
+            elem >= LANG_IR_PRIM_COUNT || nodes[val.expr].type != elem) {
+          goto done;
+        }
+        if (sp >= 32u) {
+          goto done;
+        }
+        stack[sp].kind = VSI_SET;
+        stack[sp].local = ar.local;
+        stack[sp].expr = val.expr;
+        sp++;
+        break;
+      }
+      default:
+        goto done;
+    }
+  }
+  if (sp != 0u || !set_seen || set_expr < 0) {
+    goto done;
+  }
+  *n_nodes = nn;
+  *out_root = set_expr;
+  *out_local = set_local;
+  *out_arr_type = set_arr_type;
+  *out_elem_type = set_elem_type;
+  ok = 1;
+done:
+  free(local_expr);
+  return ok;
+}
+
+static int vec_expr_equal(const VecExprNode *a, const VecExprNode *b,
+                          int ia, int ib) {
+  if (ia < 0 || ib < 0) {
+    return ia == ib;
+  }
+  const VecExprNode *x = &a[ia];
+  const VecExprNode *y = &b[ib];
+  if (x->is_const != y->is_const || x->type != y->type ||
+      x->op != y->op || x->arr_local != y->arr_local ||
+      x->bits != y->bits) {
+    return 0;
+  }
+  if (x->left < 0 && y->left < 0) {
+    return 1;
+  }
+  return vec_expr_equal(a, b, x->left, y->left) &&
+         vec_expr_equal(a, b, x->right, y->right);
+}
+
+static int vec_expr_regs(const VecExprNode *nodes, int idx) {
+  if (idx < 0) {
+    return 0;
+  }
+  const VecExprNode *n = &nodes[idx];
+  if (n->left < 0) {
+    return 1;
+  }
+  int rl = vec_expr_regs(nodes, n->left);
+  int rr = vec_expr_regs(nodes, n->right);
+  int need = rl > rr + 1 ? rl : rr + 1;
+  return need;
+}
+
+static int vec_expr_collect_sources(const VecExprNode *nodes, int idx,
+                                    uint32_t *src, size_t *n_src) {
+  if (idx < 0) {
+    return 1;
+  }
+  const VecExprNode *n = &nodes[idx];
+  if (n->left < 0) {
+    if (n->is_const) {
+      return 1;
+    }
+    for (size_t k = 0u; k < *n_src; k++) {
+      if (src[k] == n->arr_local) {
+        return 1;
+      }
+    }
+    if (*n_src >= VEC_MAX_SOURCES) {
+      return 0;
+    }
+    src[(*n_src)++] = n->arr_local;
+    return 1;
+  }
+  return vec_expr_collect_sources(nodes, n->left, src, n_src) &&
+         vec_expr_collect_sources(nodes, n->right, src, n_src);
+}
+
+static int vec_match_inc(const LangIrFunction *fn, size_t pos, uint32_t iv) {
+  if (pos + 6u > fn->n_instrs) {
+    return 0;
+  }
+  const LangIrInstr *p = &fn->instrs[pos];
+  return p[0].op == LIR_LOAD_LOCAL && p[0].a == iv &&
+         p[0].type == LIR_T_I32 && p[1].op == LIR_PUSH_I32 &&
+         p[1].type == LIR_T_I32 && (int32_t)p[1].i64 == 1 &&
+         p[2].op == LIR_ADD && p[2].type == LIR_T_I32 &&
+         p[3].op == LIR_DUP && p[4].op == LIR_STORE_LOCAL &&
+         p[4].a == iv && p[4].type == LIR_T_I32 && p[5].op == LIR_POP;
+}
+
+/* Match a vectorizable loop whose header label starts at `header_pos`. */
+static int vec_match_loop(const LangIrModule *mod, const LangIrFunction *fn,
+                          size_t header_pos, VecLoopMatch *m) {
+  memset(m, 0, sizeof(*m));
+  if (header_pos >= fn->n_instrs ||
+      fn->instrs[header_pos].op != LIR_LABEL ||
+      fn->instrs[header_pos].a >= fn->n_labels) {
+    return 0;
+  }
+  uint32_t loop_label = fn->instrs[header_pos].a;
+  size_t p = vec_next_non_nop(fn, header_pos + 1u);
+  if (p >= fn->n_instrs || fn->instrs[p].op != LIR_LOAD_LOCAL ||
+      fn->instrs[p].type != LIR_T_I32) {
+    return 0;
+  }
+  uint32_t iv = fn->instrs[p].a;
+  if (iv >= fn->n_locals || fn->locals[iv].type != LIR_T_I32) {
+    return 0;
+  }
+  p = vec_next_non_nop(fn, p + 1u);
+  if (p >= fn->n_instrs || fn->instrs[p].op != LIR_PUSH_I32 ||
+      fn->instrs[p].type != LIR_T_I32) {
+    return 0;
+  }
+  int64_t count = (int64_t)(int32_t)fn->instrs[p].i64;
+  if (count < 2 || count > INT32_MAX) {
+    return 0;
+  }
+  p = vec_next_non_nop(fn, p + 1u);
+  if (p >= fn->n_instrs || fn->instrs[p].op != LIR_LT ||
+      fn->instrs[p].type != LIR_T_I32) {
+    return 0;
+  }
+  p = vec_next_non_nop(fn, p + 1u);
+  if (p >= fn->n_instrs || fn->instrs[p].op != LIR_JZ ||
+      fn->instrs[p].a >= fn->n_labels) {
+    return 0;
+  }
+  uint32_t exit_label = fn->instrs[p].a;
+  size_t body_start = vec_next_non_nop(fn, p + 1u);
+  if (body_start >= fn->n_instrs) {
+    return 0;
+  }
+  /* Locate the unique backedge and reject any label/branch inside the body. */
+  size_t jmp_pos = SIZE_MAX;
+  for (size_t i = body_start; i < fn->n_instrs; i++) {
+    LangIrOp op = fn->instrs[i].op;
+    if (op == LIR_LABEL || op == LIR_RET) {
+      return 0;
+    }
+    if (op == LIR_JZ || op == LIR_JNZ) {
+      return 0;
+    }
+    if (op == LIR_JMP) {
+      if (fn->instrs[i].a != loop_label) {
+        return 0;
+      }
+      jmp_pos = i;
+      break;
+    }
+  }
+  if (jmp_pos == SIZE_MAX || jmp_pos + 1u >= fn->n_instrs ||
+      fn->instrs[jmp_pos + 1u].op != LIR_LABEL ||
+      fn->instrs[jmp_pos + 1u].a != exit_label) {
+    return 0;
+  }
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    LangIrOp op = fn->instrs[i].op;
+    if ((op == LIR_JMP || op == LIR_JZ || op == LIR_JNZ) &&
+        fn->instrs[i].a == loop_label && i != jmp_pos) {
+      return 0;
+    }
+  }
+  /* Find K = 1 or 2 canonical latch increments ending at the backedge. */
+  size_t inc_start[2];
+  size_t inc_end[2];
+  size_t n_inc = 0u;
+  size_t q = body_start;
+  while (q + 6u <= jmp_pos) {
+    if (vec_match_inc(fn, q, iv)) {
+      if (n_inc >= 2u) {
+        return 0;
+      }
+      inc_start[n_inc] = q;
+      inc_end[n_inc] = q + 6u;
+      n_inc++;
+      q += 6u;
+    } else {
+      q++;
+    }
+  }
+  if (n_inc == 0u) {
+    return 0;
+  }
+  size_t tail_pos = inc_end[n_inc - 1u];
+  while (tail_pos < jmp_pos && fn->instrs[tail_pos].op == LIR_NOP) {
+    tail_pos++;
+  }
+  if (tail_pos != jmp_pos) {
+    return 0;
+  }
+  /* Prove loop entry from a literal zero initializer immediately before the
+   * header; this also makes the first iteration index statically known. */
+  size_t pp = header_pos;
+  while (pp > 0u && fn->instrs[pp - 1u].op == LIR_NOP) {
+    pp--;
+  }
+  if (pp == 0u || fn->instrs[pp - 1u].op != LIR_STORE_LOCAL ||
+      fn->instrs[pp - 1u].a != iv ||
+      fn->instrs[pp - 1u].type != LIR_T_I32) {
+    return 0;
+  }
+  pp--;
+  while (pp > 0u && fn->instrs[pp - 1u].op == LIR_NOP) {
+    pp--;
+  }
+  if (pp == 0u || fn->instrs[pp - 1u].op != LIR_PUSH_I32 ||
+      fn->instrs[pp - 1u].type != LIR_T_I32 ||
+      (int32_t)fn->instrs[pp - 1u].i64 != 0) {
+    return 0;
+  }
+  /* Parse body blocks. */
+  uint32_t block_out[2];
+  uint32_t block_arrty[2];
+  uint32_t block_elem[2];
+  int block_root[2];
+  VecExprNode block1_nodes[VEC_MAX_NODES];
+  size_t block1_n = 0u;
+  size_t b0_start = body_start;
+  size_t b0_end = inc_start[0];
+  if (!vec_parse_block(mod, fn, b0_start, b0_end, iv, m->nodes,
+                       &m->n_nodes, &block_root[0], &block_out[0],
+                       &block_arrty[0], &block_elem[0])) {
+    return 0;
+  }
+  if (n_inc == 2u) {
+    size_t b1_start = vec_next_non_nop(fn, inc_end[0]);
+    if (b1_start >= inc_start[1]) {
+      return 0;
+    }
+    if (!vec_parse_block(mod, fn, b1_start, inc_start[1], iv, block1_nodes,
+                         &block1_n, &block_root[1], &block_out[1],
+                         &block_arrty[1], &block_elem[1])) {
+      return 0;
+    }
+    if (block_out[1] != block_out[0] || block_arrty[1] != block_arrty[0] ||
+        block_elem[1] != block_elem[0] ||
+        !vec_expr_equal(m->nodes, block1_nodes, block_root[0],
+                        block_root[1])) {
+      return 0;
+    }
+    if ((count % 2) != 0) {
+      return 0; /* 2x-unrolled header must cover complete pairs */
+    }
+  }
+  uint32_t out_local = block_out[0];
+  uint32_t arr_type = block_arrty[0];
+  uint32_t elem_type = block_elem[0];
+  if (out_local >= fn->n_locals || fn->locals[out_local].type != arr_type ||
+      arr_type >= mod->n_types || mod->types[arr_type].kind != LIR_T_ARRAY ||
+      mod->types[arr_type].len != count ||
+      mod->types[arr_type].elem != elem_type) {
+    return 0;
+  }
+  int root = block_root[0];
+  const VecExprNode *rn = &m->nodes[root];
+  if (rn->left < 0 && rn->is_const) {
+    return 0; /* bare constant store: keep scalar */
+  }
+  if (rn->is_const || rn->type != elem_type) {
+    return 0;
+  }
+  int is_copy = rn->left < 0 ? 1 : 0;
+  if (!is_copy) {
+    if (rn->type == LIR_T_F64) {
+      if (vec_expr_regs(m->nodes, root) > VEC_MAX_XMM) {
+        return 0;
+      }
+    } else if (rn->type == LIR_T_I64 || rn->type == LIR_T_U64) {
+      /* Integer arithmetic uses dedicated packed overflow registers;
+       * restrict to a single binary op over leaves. */
+      if (m->nodes[rn->left].left >= 0 || m->nodes[rn->right].left >= 0) {
+        return 0;
+      }
+    } else {
+      return 0;
+    }
+  }
+  m->src_locals[0] = 0u;
+  m->n_src = 0u;
+  if (!vec_expr_collect_sources(m->nodes, root, m->src_locals, &m->n_src)) {
+    return 0;
+  }
+  for (size_t k = 0u; k < m->n_src; k++) {
+    uint32_t src = m->src_locals[k];
+    if (src >= fn->n_locals || !vec_local_is_array(mod, fn, src)) {
+      return 0;
+    }
+    uint32_t st = fn->locals[src].type;
+    if (st >= mod->n_types || mod->types[st].kind != LIR_T_ARRAY ||
+        mod->types[st].len != count || mod->types[st].elem != elem_type) {
+      return 0;
+    }
+  }
+  /* Scalar temporaries written in the loop must not be observed afterwards. */
+  for (uint32_t k = 0u; k < fn->n_locals; k++) {
+    if (k == iv || k == out_local || vec_local_is_array(mod, fn, k)) {
+      continue;
+    }
+    int written = 0;
+    for (size_t i = header_pos; i <= jmp_pos; i++) {
+      if (fn->instrs[i].op == LIR_STORE_LOCAL && fn->instrs[i].a == k) {
+        written = 1;
+        break;
+      }
+    }
+    if (!written) {
+      continue;
+    }
+    for (size_t i = 0; i < fn->n_instrs; i++) {
+      if (i >= header_pos && i <= jmp_pos) {
+        continue;
+      }
+      if (fn->instrs[i].op == LIR_LOAD_LOCAL && fn->instrs[i].a == k) {
+        return 0;
+      }
+    }
+  }
+  m->header_pos = header_pos;
+  m->jmp_pos = jmp_pos;
+  m->block_count = n_inc;
+  m->iv = iv;
+  m->loop_label = loop_label;
+  m->exit_label = exit_label;
+  m->count = count;
+  m->out_local = out_local;
+  m->arr_type = arr_type;
+  m->elem_type = elem_type;
+  m->scalar_op = is_copy ? LIR_NOP : rn->op;
+  m->is_copy = is_copy;
+  m->root = root;
+  m->pairs = count / 2;
+  m->tail = count % 2;
+  return 1;
+}
+
+static int vec_function_has_loop(const LangIrModule *mod,
+                                 const LangIrFunction *fn) {
+  VecLoopMatch m;
+  for (size_t h = 0u; h < fn->n_instrs; h++) {
+    if (fn->instrs[h].op != LIR_LABEL) {
+      continue;
+    }
+    if (vec_match_loop(mod, fn, h, &m)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int vec_src_reg_index(const VecLoopMatch *m, uint32_t local) {
+  for (size_t k = 0u; k < m->n_src; k++) {
+    if (m->src_locals[k] == local) {
+      return (int)k;
+    }
+  }
+  return -1;
+}
+
+/* Emit a packed OR scalar f64 expression.  In vector mode leaf loads use
+ * movdqu and constants are broadcast with unpcklpd.  Returns the XMM register
+ * holding the result, or -1 on failure. */
+static int vec_emit_fp_expr(Cg *cg, const VecLoopMatch *m,
+                            const VecExprNode *nodes, int idx,
+                            const Reg *src_regs, int *next_xmm, int scalar,
+                            int disp) {
+  if (idx < 0) {
+    return -1;
+  }
+  const VecExprNode *n = &nodes[idx];
+  if (n->left < 0) {
+    if (*next_xmm >= VEC_MAX_XMM) {
+      cg_fail(cg, "vector expression exceeded XMM budget");
+      return -1;
+    }
+    int r = (*next_xmm)++;
+    if (n->is_const) {
+      x_mov_imm64(cg, R8, n->bits);
+      x_movq_gpr_xmm(cg, R8, r);
+      if (!scalar) {
+        x_unpcklpd(cg, r, r);
+      }
+      return r;
+    }
+    int si = vec_src_reg_index(m, n->arr_local);
+    if (si < 0) {
+      cg_fail(cg, "vector expression source missing");
+      return -1;
+    }
+    if (scalar) {
+      x_movq_load_mem(cg, r, src_regs[si], disp);
+    } else {
+      x_movdqu_load(cg, r, src_regs[si], disp);
+    }
+    return r;
+  }
+  int l = vec_emit_fp_expr(cg, m, nodes, n->left, src_regs, next_xmm, scalar,
+                           disp);
+  if (l < 0) {
+    return -1;
+  }
+  int r = vec_emit_fp_expr(cg, m, nodes, n->right, src_regs, next_xmm, scalar,
+                           disp);
+  if (r < 0) {
+    return -1;
+  }
+  uint8_t opcode = 0x58u;
+  const char *mn = "add";
+  switch (n->op) {
+    case LIR_ADD:
+      opcode = 0x58u;
+      mn = "add";
+      break;
+    case LIR_SUB:
+      opcode = 0x5Cu;
+      mn = "sub";
+      break;
+    case LIR_MUL:
+      opcode = 0x59u;
+      mn = "mul";
+      break;
+    default:
+      opcode = 0x5Eu;
+      mn = "div";
+      break;
+  }
+  if (scalar) {
+    const char *smn = n->op == LIR_ADD   ? "addsd"
+                      : n->op == LIR_SUB ? "subsd"
+                      : n->op == LIR_MUL ? "mulsd"
+                                         : "divsd";
+    x_sse_arith(cg, opcode, smn, l, r);
+  } else {
+    const char *pmn = n->op == LIR_ADD   ? "addpd"
+                      : n->op == LIR_SUB ? "subpd"
+                      : n->op == LIR_MUL ? "mulpd"
+                                         : "divpd";
+    x_sse_packed_fp(cg, opcode, pmn, l, r);
+  }
+  (void)mn;
+  *next_xmm = l + 1;
+  return l;
+}
+
+static int vec_emit_int_leaf(Cg *cg, const VecLoopMatch *m,
+                             const VecExprNode *n, const Reg *src_regs,
+                             int xmm, int scalar_gpr, Reg gpr) {
+  if (scalar_gpr) {
+    if (n->is_const) {
+      x_mov_imm64(cg, gpr, n->bits);
+      return 1;
+    }
+    int si = vec_src_reg_index(m, n->arr_local);
+    if (si < 0) {
+      return 0;
+    }
+    x_mov_rm(cg, gpr, src_regs[si], 0);
+    return 1;
+  }
+  if (n->is_const) {
+    x_mov_imm64(cg, R8, n->bits);
+    x_movq_gpr_xmm(cg, R8, xmm);
+    x_unpcklpd(cg, xmm, xmm);
+    return 1;
+  }
+  int si = vec_src_reg_index(m, n->arr_local);
+  if (si < 0) {
+    return 0;
+  }
+  x_movdqu_load(cg, xmm, src_regs[si], 0);
+  return 1;
+}
+
+/* Emit a packed integer binary root op (u64/i64 add/sub with exact overflow
+ * trap) into xmm0.  Also emits the scalar tail variant when `scalar` is set
+ * (result in R8, store address in R11). */
+static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
+  const VecExprNode *rn = &m->nodes[m->root];
+  const VecExprNode *ln = &m->nodes[rn->left];
+  const VecExprNode *rr = &m->nodes[rn->right];
+  if (m->is_copy || (m->elem_type != LIR_T_I64 &&
+                     m->elem_type != LIR_T_U64) ||
+      (rn->op != LIR_ADD && rn->op != LIR_SUB)) {
+    return 0;
+  }
+  if (scalar) {
+    if (!vec_emit_int_leaf(cg, m, ln, NULL, 0, 1, R8) ||
+        !vec_emit_int_leaf(cg, m, rr, NULL, 0, 1, R9)) {
+      return 0;
+    }
+    x_alu_rr(cg, rn->op == LIR_ADD ? ALU_ADD : ALU_SUB, 1, R8, R9);
+    if (m->elem_type == LIR_T_I64) {
+      x_jcc_label(cg, CC_O, cg->lbl_trap_r0002);
+    }
+    x_mov_mr(cg, R11, 0, R8);
+    return 1;
+  }
+  Reg src_regs[VEC_MAX_SOURCES];
+  static const Reg k_src[VEC_MAX_SOURCES] = {RCX, RDX, RSI, RDI};
+  for (size_t k = 0u; k < VEC_MAX_SOURCES; k++) {
+    src_regs[k] = k_src[k];
+  }
+  if (!vec_emit_int_leaf(cg, m, ln, src_regs, 2, 0, RAX) ||
+      !vec_emit_int_leaf(cg, m, rr, src_regs, 1, 0, RAX)) {
+    return 0;
+  }
+  x_movapd(cg, 0, 2);
+  if (rn->op == LIR_ADD) {
+    x_sse_packed_int(cg, 0xD4u, "paddq", 0, 1);
+    if (m->elem_type == LIR_T_I64) {
+      /* Overflow iff sign bit of ((lhs ^ res) & (rhs ^ res)) in any lane. */
+      x_movapd(cg, 3, 2);
+      x_sse_packed_int(cg, 0xEFu, "pxor", 3, 0);
+      x_movapd(cg, 4, 1);
+      x_sse_packed_int(cg, 0xEFu, "pxor", 4, 0);
+      x_sse_packed_int(cg, 0xDBu, "pand", 3, 4);
+      x_movmskpd(cg, R8, 3);
+      x_test_rr(cg, 0, R8, R8);
+      x_jcc_label(cg, CC_NE, cg->lbl_trap_r0002);
+    }
+  } else {
+    x_sse_packed_int(cg, 0xFBu, "psubq", 0, 1);
+    if (m->elem_type == LIR_T_I64) {
+      /* Overflow iff sign bit of ((lhs ^ rhs) & (lhs ^ res)) in any lane. */
+      x_movapd(cg, 3, 2);
+      x_sse_packed_int(cg, 0xEFu, "pxor", 3, 1);
+      x_movapd(cg, 4, 2);
+      x_sse_packed_int(cg, 0xEFu, "pxor", 4, 0);
+      x_sse_packed_int(cg, 0xDBu, "pand", 3, 4);
+      x_movmskpd(cg, R8, 3);
+      x_test_rr(cg, 0, R8, R8);
+      x_jcc_label(cg, CC_NE, cg->lbl_trap_r0002);
+    }
+  }
+  x_movdqu_store(cg, RAX, 0, 0);
+  return 1;
+}
+
+/* Emit one matched loop as SSE2 packed code with a scalar tail. */
+static void vec_emit_loop(FnGen *g, const VecLoopMatch *m) {
+  Cg *cg = g->cg;
+  static const Reg k_src_regs[VEC_MAX_SOURCES] = {RCX, RDX, RSI, RDI};
+  Reg src_regs[VEC_MAX_SOURCES];
+  for (size_t k = 0u; k < VEC_MAX_SOURCES; k++) {
+    src_regs[k] = k_src_regs[k];
+  }
+  /* Allocate one fresh result array. */
+  uint64_t bytes = 8u * (uint64_t)m->count;
+  x_mov_imm64(cg, RDI, bytes);
+  x_emit_alloc_call(cg);
+  /* Load original source array pointers from locals (before the output
+   * local is rewritten to the fresh result array). */
+  for (size_t k = 0u; k < m->n_src; k++) {
+    x_mov_rm(cg, src_regs[k], RBP, fn_local_off(g, m->src_locals[k]));
+  }
+  /* Publish the fresh output array pointer immediately; the vector loop
+   * advances RAX as a cursor while the local keeps the base pointer. */
+  x_mov_mr(cg, RBP, fn_local_off(g, m->out_local), RAX);
+
+  int64_t pairs = m->pairs;
+  if (pairs <= 0) {
+    cg_fail(cg, "vector loop with zero pairs");
+    return;
+  }
+  x_mov_imm64(cg, R11, (uint64_t)pairs);
+  size_t loop_lbl = cg_label_new(cg);
+  cg_label_def(cg, loop_lbl);
+  if (m->is_copy) {
+    const VecExprNode *leaf = &m->nodes[m->root];
+    int si = vec_src_reg_index(m, leaf->arr_local);
+    if (si < 0) {
+      cg_fail(cg, "vector copy source missing");
+      return;
+    }
+    x_movdqu_load(cg, 0, src_regs[si], 0);
+    x_movdqu_store(cg, RAX, 0, 0);
+  } else if (m->elem_type == LIR_T_F64) {
+    int next_xmm = 0;
+    int r = vec_emit_fp_expr(cg, m, m->nodes, m->root, src_regs, &next_xmm,
+                             0, 0);
+    if (r != 0) {
+      cg_fail(cg, "vector f64 root did not land in xmm0");
+      return;
+    }
+    x_movdqu_store(cg, RAX, 0, 0);
+  } else {
+    if (!vec_emit_int_root(cg, m, 0)) {
+      cg_fail(cg, "vector integer expression emission failed");
+      return;
+    }
+  }
+  x_alu_imm(cg, ALU_ADD, 1, RAX, 16);
+  for (size_t k = 0u; k < m->n_src; k++) {
+    x_alu_imm(cg, ALU_ADD, 1, src_regs[k], 16);
+  }
+  x_alu_imm(cg, ALU_SUB, 1, R11, 1);
+  x_jcc_label(cg, CC_NE, loop_lbl);
+
+  if (m->tail > 0) {
+    /* Advanced pointers now address the single scalar tail element. */
+    x_mov_rr(cg, R11, RAX);
+    if (m->is_copy) {
+      const VecExprNode *leaf = &m->nodes[m->root];
+      int si = vec_src_reg_index(m, leaf->arr_local);
+      if (si < 0) {
+        cg_fail(cg, "vector tail source missing");
+        return;
+      }
+      x_mov_rm(cg, R8, src_regs[si], 0);
+      x_mov_mr(cg, R11, 0, R8);
+    } else if (m->elem_type == LIR_T_F64) {
+      int next_xmm = 0;
+      int r = vec_emit_fp_expr(cg, m, m->nodes, m->root, src_regs,
+                               &next_xmm, 1, 0);
+      if (r != 0) {
+        cg_fail(cg, "vector f64 tail did not land in xmm0");
+        return;
+      }
+      x_movq_store_mem(cg, R11, 0, 0);
+    } else if (!vec_emit_int_root(cg, m, 1)) {
+      cg_fail(cg, "vector integer tail emission failed");
+      return;
+    }
+  }
+  /* Materialize the canonical post-loop induction value i == N. */
+  x_mov_imm64(cg, RAX, (uint64_t)m->count);
+  x_mov_mr(cg, RBP, fn_local_off(g, m->iv), RAX);
+}
+
 static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
                                 size_t **out_low, size_t **out_high) {
   const LangIrFunction *fn = &mod->funcs[fi];
@@ -4310,6 +5370,39 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
     }
     const LangIrInstr *in = &fn->instrs[pos];
     size_t line_off = cg->code.len;
+    VecLoopMatch vm;
+    if (vec_match_loop(mod, fn, pos, &vm)) {
+      vec_emit_loop(&g, &vm);
+      if (!cg->failed) {
+        cg->loops_vectorized++;
+        cg->vector_packed_elements +=
+            (size_t)(2 * vm.pairs);
+        cg->vector_tail_elements += (size_t)vm.tail;
+        cg->vector_loop_bytes += cg->code.len - line_off;
+        if (cg->code.len > line_off) {
+          cg_record_line(cg, line_off, in->line, in->col);
+        }
+        if (local_low != NULL) {
+          for (size_t ri = pos; ri <= vm.jmp_pos; ri++) {
+            const LangIrInstr *rin = &fn->instrs[ri];
+            if ((rin->op == LIR_LOAD_LOCAL || rin->op == LIR_STORE_LOCAL) &&
+                rin->a < fn->n_locals) {
+              if (line_off < local_low[rin->a]) {
+                local_low[rin->a] = line_off;
+              }
+              if (cg->code.len > local_high[rin->a]) {
+                local_high[rin->a] = cg->code.len;
+              }
+            }
+          }
+        }
+      }
+      pos = vm.jmp_pos;
+      if (cg->failed) {
+        break;
+      }
+      continue;
+    }
     switch (in->op) {
       case LIR_NOP:
         break;
@@ -7077,7 +8170,14 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
   uint32_t decl_line = fn_decl_line(fn);
   size_t start_off = cg->code.len;
   SsaFnPlan plan;
-  SsaPlanResult sr = ssa_plan_prepare(mod, fi, &plan, cg->issues);
+  memset(&plan, 0, sizeof(plan));
+  SsaPlanResult sr;
+  if (vec_function_has_loop(mod, fn)) {
+    /* The safe vector loop fast path lives in the linear stack lowering. */
+    sr = SSA_PLAN_UNSUPPORTED;
+  } else {
+    sr = ssa_plan_prepare(mod, fi, &plan, cg->issues);
+  }
   if (sr == SSA_PLAN_OK) {
     emit_function_ssa(cg, mod, fi, &plan);
     cg_end_debug_sequence(cg);
@@ -9209,6 +10309,10 @@ static void min_size_stats_fill(const SpResult *res,
                                 size_t proof_checks_elided,
                                 size_t isel_peepholes,
                                 size_t isel_peephole_saved_bytes,
+                                size_t loops_vectorized,
+                                size_t vector_packed_elements,
+                                size_t vector_tail_elements,
+                                size_t vector_loop_bytes,
                                 DirectX64SizeStats *st) {
   if (st == NULL || res == NULL) {
     return;
@@ -9239,6 +10343,10 @@ static void min_size_stats_fill(const SpResult *res,
   st->proof_checks_elided = proof_checks_elided;
   st->isel_peepholes = isel_peepholes;
   st->isel_peephole_saved_bytes = isel_peephole_saved_bytes;
+  st->loops_vectorized = loops_vectorized;
+  st->vector_packed_elements = vector_packed_elements;
+  st->vector_tail_elements = vector_tail_elements;
+  st->vector_loop_bytes = vector_loop_bytes;
   for (size_t i = 0; i < res->function_count; i++) {
     const SpOutputFunction *of = &res->functions[i];
     if (of->name != NULL && strncmp(of->name, "lang_trap_", 10u) == 0) {
@@ -9876,7 +10984,9 @@ int direct_x64_emit_executable_min_size_ex(const LangIrModule *mod,
   }
   if (stats != NULL) {
     min_size_stats_fill(&res, cg.proof_checks_elided, cg.isel_peepholes,
-                        cg.isel_peephole_saved_bytes, stats);
+                        cg.isel_peephole_saved_bytes, cg.loops_vectorized,
+                        cg.vector_packed_elements, cg.vector_tail_elements,
+                        cg.vector_loop_bytes, stats);
   }
   *out_buf = out.data;
   *out_len = out.len;
@@ -9987,8 +11097,13 @@ int direct_x64_emit_object_runtime(const LangIrModule *mod,
   return rc;
 }
 
-int direct_x64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
-                               size_t *out_len, LangIrIssueList *issues) {
+int direct_x64_emit_executable_stats(const LangIrModule *mod,
+                                     uint8_t **out_buf, size_t *out_len,
+                                     LangIrIssueList *issues,
+                                     DirectX64SizeStats *stats) {
+  if (stats != NULL) {
+    memset(stats, 0, sizeof(*stats));
+  }
   if (mod == NULL || out_buf == NULL || out_len == NULL) {
     return 1;
   }
@@ -9999,8 +11114,23 @@ int direct_x64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
     return 1;
   }
   int rc = cg_write_executable(&cg, out_buf, out_len);
+  if (rc == 0 && stats != NULL) {
+    stats->proof_checks_elided = cg.proof_checks_elided;
+    stats->isel_peepholes = cg.isel_peepholes;
+    stats->isel_peephole_saved_bytes = cg.isel_peephole_saved_bytes;
+    stats->loops_vectorized = cg.loops_vectorized;
+    stats->vector_packed_elements = cg.vector_packed_elements;
+    stats->vector_tail_elements = cg.vector_tail_elements;
+    stats->vector_loop_bytes = cg.vector_loop_bytes;
+  }
   cg_free(&cg);
   return rc;
+}
+
+int direct_x64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
+                               size_t *out_len, LangIrIssueList *issues) {
+  return direct_x64_emit_executable_stats(mod, out_buf, out_len, issues,
+                                          NULL);
 }
 
 void direct_x64_free(uint8_t *buf) {

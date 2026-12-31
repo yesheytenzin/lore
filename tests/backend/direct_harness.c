@@ -588,7 +588,9 @@ static void print_size_stats(const DirectX64SizeStats *st) {
          "output_payload_bytes=%zu output_image_bytes=%zu "
          "outlined_trap_functions=%zu outlined_trap_bytes=%zu "
          "proof_checks_elided=%zu isel_peepholes=%zu "
-         "isel_peephole_saved_bytes=%zu\n",
+         "isel_peephole_saved_bytes=%zu loops_vectorized=%zu "
+         "vector_packed_elements=%zu vector_tail_elements=%zu "
+         "vector_loop_bytes=%zu\n",
          st->input_functions, st->output_functions, st->dead_functions,
          st->folded_functions, st->input_constants, st->output_constants,
          st->dead_constants, st->merged_constants, st->input_code_bytes,
@@ -599,7 +601,9 @@ static void print_size_stats(const DirectX64SizeStats *st) {
          st->output_payload_bytes, st->output_image_bytes,
          st->outlined_trap_functions, st->outlined_trap_bytes,
          st->proof_checks_elided, st->isel_peepholes,
-         st->isel_peephole_saved_bytes);
+         st->isel_peephole_saved_bytes, st->loops_vectorized,
+         st->vector_packed_elements, st->vector_tail_elements,
+         st->vector_loop_bytes);
 }
 
 static int run_section_synth(const char *out_path, int as_exe, int as_min,
@@ -696,6 +700,19 @@ static int run_concrete(const char *cmd, const char *in, int opt,
       }
     }
     direct_x64_free(buf);
+  } else if (strcmp(cmd, "emit-exe-stats") == 0) {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    DirectX64SizeStats st;
+    memset(&st, 0, sizeof(st));
+    erc = direct_x64_emit_executable_stats(irm, &buf, &len, &issues, &st);
+    if (erc == 0) {
+      erc = write_file(out_path, buf, len);
+      if (erc == 0) {
+        print_size_stats(&st);
+      }
+    }
+    direct_x64_free(buf);
   } else {
     uint8_t *buf = NULL;
     size_t len = 0;
@@ -717,7 +734,7 @@ int main(int argc, char **argv) {
   if (argc < 2) {
     fprintf(stderr,
             "usage: direct_harness emit-ir|emit-asm <in> [opt] | "
-            "emit-obj|emit-exe|emit-exe-min <in> <out> [opt] | "
+            "emit-obj|emit-exe|emit-exe-min|emit-exe-stats <in> <out> [opt] | "
             "emit-sections-obj|emit-sections-exe|emit-sections-exe-min <out> | "
             "xmm-high-probe | analyze|malformed <case> | "
             "debug-edge-obj|debug-edge-exe <out> | "
@@ -781,7 +798,8 @@ int main(int argc, char **argv) {
     return run_concrete(cmd, in, opt, NULL);
   }
   if (strcmp(cmd, "emit-obj") == 0 || strcmp(cmd, "emit-exe") == 0 ||
-      strcmp(cmd, "emit-exe-min") == 0) {
+      strcmp(cmd, "emit-exe-min") == 0 ||
+      strcmp(cmd, "emit-exe-stats") == 0) {
     if (argc < 4) {
       return 2;
     }

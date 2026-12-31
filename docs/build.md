@@ -725,7 +725,10 @@ lowers functions reachable from `main`.
   dynamic check and trap path intact; the count is reported as
   `DirectX64SizeStats.proof_checks_elided`, and shared outlined `lang_trap_*`
   cold stubs are reported by `outlined_trap_functions` /
-  `outlined_trap_bytes`. In the `--min-size` (`-Oz`) executable path the
+  `outlined_trap_bytes`. Safe SSE2 packed loop vectorization for canonical
+  f64/u64/i64/copy array loops (with scalar fallback/tail and deterministic
+  `loops_vectorized` / `vector_packed_elements` / `vector_tail_elements` /
+  `vector_loop_bytes` receipts) is documented in `docs/vectorize.md`. In the `--min-size` (`-Oz`) executable path the
   encoder also applies size-only ISel peepholes (zero-extended 32-bit values
   use `movl` encoding, ALU immediates fitting int8 use the `0x83` form, and
   count-1 shifts use the implicit `0xD1` form), reported deterministically as

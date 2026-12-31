@@ -9,6 +9,17 @@ scaffold version and date.
 
 ### Added
 
+- Direct x86-64 safe SSE2 packed loop vectorization: canonical counted
+  fixed-array loops (`i = 0; while i < N { A[i] = expr; i = i + 1; }`, plus the
+  optimizer's even-count 2x partial unroll) with element copies and pure
+  `f64` add/sub/mul/div, `u64` add/sub, and `i64` add/sub (packed overflow
+  check -> `R0002`) are lowered to `movdqu`/packed SSE2 with a scalar tail;
+  all other loops use the unchanged scalar fallback. Preserves bounds/alias
+  snapshot/value semantics, reports deterministic `loops_vectorized`,
+  `vector_packed_elements`, `vector_tail_elements`, `vector_loop_bytes`
+  receipts in `DirectX64SizeStats` and a new
+  `direct_x64_emit_executable_stats()` API, and adds
+  `tests/backend/test_vectorize.py` plus `docs/vectorize.md`.
 - Array return types (checklist #24): fixed-size arrays can now be returned
   from functions across VM, IR, direct x86-64, ARM64, fast-dev and LLVM;
   array locals/params/copies/indexing/assignment and nested array/field
