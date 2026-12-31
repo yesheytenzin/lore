@@ -51,6 +51,11 @@
   `tests/backend/test_direct.py`; `.eh_frame`/`.eh_frame_hdr` allocation and
   object debug `.rela.*` sections remain documented gaps.
 
+- Built-in ELF linker: shared/dynamic output now emits default/weak symbol
+  version metadata (`.gnu.version`, `.gnu.version_d`, `.gnu.version_r`,
+  `DT_VERSYM`/`DT_VERDEF`/`DT_VERDEFNUM` and per-dependency weak
+  `DT_VERNEED`/`DT_VERNEEDNUM`) while keeping generated libraries loadable
+  by the dynamic loader; docs refreshed for remaining limitations.
 - `ir/layout`: enable `LANG_IR_ENUM_PACK_FIELDS` bit-field encoding for
   multi-payload `bool`/`i32`/`u32` enums when payload bits plus tag bits fit in
   64 bits; expose payload width/shift/tag-shift metadata and lower FIELDS in

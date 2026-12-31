@@ -50,6 +50,9 @@
 #define SHT_REL 9u
 #define SHT_DYNSYM 11u
 #define SHT_GNU_HASH 0x6ffffff6u
+#define SHT_GNU_VERDEF 0x6ffffffdu
+#define SHT_GNU_VERNEED 0x6ffffffeu
+#define SHT_GNU_VERSYM 0x6fffffffu
 
 /* Dynamic section tags used by shared-object output. */
 #define DT_NULL 0u
@@ -58,6 +61,11 @@
 #define DT_PLTGOT 3u
 #define DT_HASH 4u
 #define DT_GNU_HASH 0x6ffffef5u
+#define DT_VERSYM 0x6ffffff0u
+#define DT_VERDEF 0x6ffffffcu
+#define DT_VERDEFNUM 0x6ffffffdu
+#define DT_VERNEED 0x6ffffffeu
+#define DT_VERNEEDNUM 0x6fffffffu
 #define DT_STRTAB 5u
 #define DT_SYMTAB 6u
 #define DT_RELA 7u
@@ -7178,6 +7186,12 @@ typedef struct {
     uint64_t hash_vaddr;
     uint64_t gnu_hash_off;
     uint64_t gnu_hash_vaddr;
+    uint64_t versym_off;
+    uint64_t versym_vaddr;
+    uint64_t verdef_off;
+    uint64_t verdef_vaddr;
+    uint64_t verneed_off;
+    uint64_t verneed_vaddr;
     uint64_t rela_dyn_off;
     uint64_t rela_dyn_vaddr;
     uint64_t rela_plt_off;
@@ -7206,6 +7220,8 @@ static int shared_layout_compute(SharedLayout *lay, unsigned phnum,
                                  size_t rodata_size, size_t dynsym_size,
                                  size_t dynstr_size, size_t hash_size,
                                  size_t gnu_hash_size,
+                                 size_t versym_size, size_t verdef_size,
+                                 size_t verneed_size,
                                  size_t rela_dyn_size, size_t rela_plt_size,
                                  size_t data_size, size_t got_size,
                                  size_t got_plt_size, size_t dynamic_size,
@@ -7265,6 +7281,27 @@ static int shared_layout_compute(SharedLayout *lay, unsigned phnum,
     }
     lay->gnu_hash_vaddr = lay->gnu_hash_off;
     cur = lay->gnu_hash_off + (uint64_t)gnu_hash_size;
+
+    rc = align_up_u64(cur, 2u, &lay->versym_off);
+    if (rc != ELF_EXEC_OK) {
+        return rc;
+    }
+    lay->versym_vaddr = lay->versym_off;
+    cur = lay->versym_off + (uint64_t)versym_size;
+
+    rc = align_up_u64(cur, 4u, &lay->verdef_off);
+    if (rc != ELF_EXEC_OK) {
+        return rc;
+    }
+    lay->verdef_vaddr = lay->verdef_off;
+    cur = lay->verdef_off + (uint64_t)verdef_size;
+
+    rc = align_up_u64(cur, 4u, &lay->verneed_off);
+    if (rc != ELF_EXEC_OK) {
+        return rc;
+    }
+    lay->verneed_vaddr = lay->verneed_off;
+    cur = lay->verneed_off + (uint64_t)verneed_size;
 
     rc = align_up_u64(cur, 8u, &lay->rela_dyn_off);
     if (rc != ELF_EXEC_OK) {
@@ -7959,12 +7996,16 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     uint32_t soname_off = 0u;
     uint32_t rpath_off = 0u;
     uint32_t runpath_off = 0u;
+    uint32_t verdef_name_off = 0u;
     int have_soname = opts->soname != NULL ? 1 : 0;
     int have_rpath = opts->rpath != NULL ? 1 : 0;
     int have_runpath = opts->runpath != NULL ? 1 : 0;
     Buf dynsym = { NULL, 0u, 0u };
     Buf hash = { NULL, 0u, 0u };
     Buf gnu_hash = { NULL, 0u, 0u };
+    Buf versym = { NULL, 0u, 0u };
+    Buf verdef = { NULL, 0u, 0u };
+    Buf verneed = { NULL, 0u, 0u };
     Buf rela_dyn = { NULL, 0u, 0u };
     Buf rela_plt = { NULL, 0u, 0u };
     Buf dynbuf = { NULL, 0u, 0u };
@@ -8113,6 +8154,15 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
                          strlen(opts->runpath) + 1u);
         }
     }
+    const char *verdef_base = have_soname ? opts->soname : "lang.base";
+    if (rc == ELF_EXEC_OK) {
+        if (dynstr.len > (size_t)UINT32_MAX) {
+            rc = ELF_EXEC_ERR_TOO_LARGE;
+        } else {
+            verdef_name_off = (uint32_t)dynstr.len;
+            rc = buf_put(&dynstr, verdef_base, strlen(verdef_base) + 1u);
+        }
+    }
 
     size_t user_text_size =
         rc == ELF_EXEC_OK ? (size_t)ctx->group_size[GRP_TEXT] : 0u;
@@ -8159,7 +8209,8 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     size_t dynamic_entries =
         (lazy ? (7u + (pie ? 1u : 0u)) : 10u) +
         opts->needed_library_count + (have_soname ? 1u : 0u) +
-        (have_rpath ? 1u : 0u) + (have_runpath ? 1u : 0u);
+        (have_rpath ? 1u : 0u) + (have_runpath ? 1u : 0u) + 3u +
+        (opts->needed_library_count > 0u ? 2u : 0u);
     if (dynamic_entries < 6u ||
         dynamic_entries > SIZE_MAX - 8u) {
         rc = ELF_EXEC_ERR_TOO_LARGE;
@@ -8180,6 +8231,9 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     size_t dynamic_size = 0u;
     size_t hash_size = 0u;
     size_t gnu_hash_size = 0u;
+    size_t versym_size = 0u;
+    size_t verdef_size = 0u;
+    size_t verneed_size = 0u;
     size_t nbucket = 0u;
     if (rc == ELF_EXEC_OK) {
         if (dynsym_count > SIZE_MAX / (size_t)ELF_SYM_SIZE ||
@@ -8187,6 +8241,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             (rel_dyn_rel + rel_dyn_sym) >
                 SIZE_MAX / (size_t)ELF_RELA_SIZE ||
             rel_plt_jump > SIZE_MAX / (size_t)ELF_RELA_SIZE ||
+            dynsym_count > SIZE_MAX / 2u ||
             dynamic_entries > SIZE_MAX / 16u) {
             rc = ELF_EXEC_ERR_TOO_LARGE;
         } else {
@@ -8194,6 +8249,9 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             rela_dyn_size =
                 (rel_dyn_rel + rel_dyn_sym) * (size_t)ELF_RELA_SIZE;
             rela_plt_size = rel_plt_jump * (size_t)ELF_RELA_SIZE;
+            versym_size = dynsym_count * 2u;
+            verdef_size = 28u;
+            verneed_size = opts->needed_library_count * 32u;
             dynamic_size = dynamic_entries * 16u;
             nbucket = 1u;
             while (nbucket < dynsym_count && nbucket < (1u << 30)) {
@@ -8219,8 +8277,9 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         rc = shared_layout_compute(&lay, is_dyn ? (pie ? 6u : 5u) : 4u,
                                    text_size,
                                    plt_size, rodata_size, dynsym_size,
-                                   dynstr.len, hash_size, gnu_hash_size, rela_dyn_size,
-                                   rela_plt_size, data_size, got_size,
+                                   dynstr.len, hash_size, gnu_hash_size,
+                                   versym_size, verdef_size, verneed_size,
+                                   rela_dyn_size, rela_plt_size, data_size, got_size,
                                    got_plt_size, dynamic_size, bss_size,
                                    bss_align);
     }
@@ -8235,6 +8294,9 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         lay.dynstr_vaddr += base;
         lay.hash_vaddr += base;
         lay.gnu_hash_vaddr += base;
+        lay.versym_vaddr += base;
+        lay.verdef_vaddr += base;
+        lay.verneed_vaddr += base;
         lay.rela_dyn_vaddr += base;
         lay.rela_plt_vaddr += base;
         lay.data_vaddr += base;
@@ -8824,9 +8886,12 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     uint32_t sh_got_plt = 12u;
     uint32_t sh_dynamic = 13u;
     uint32_t sh_bss = 14u;
+    uint32_t sh_versym = 15u;
+    uint32_t sh_verdef = 16u;
+    uint32_t sh_verneed = 17u;
     uint32_t sh_interp = 0u;
     uint32_t sh_symtab = 0u, sh_strtab = 0u, sh_debug = 0u;
-    uint32_t nsh = 15u;
+    uint32_t nsh = 18u;
     if (is_dyn) {
         sh_interp = nsh++;
     }
@@ -8996,6 +9061,57 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         rc = ELF_EXEC_ERR_INVALID;
     }
 
+    /* Build symbol-version tables: every dynamic symbol uses the global
+     * version index (1), backed by one base verdef and one verneed entry per
+     * DT_NEEDED dependency.  This emits valid .gnu.version metadata without
+     * binding symbols to unimplemented non-default versions. */
+    if (rc == ELF_EXEC_OK) {
+        for (size_t i = 0u; i < dynsym_count && rc == ELF_EXEC_OK; i++) {
+            rc = buf_u16(&versym, (uint16_t)(i == 0u ? 0u : 1u));
+        }
+        if (rc == ELF_EXEC_OK && versym.len != versym_size) {
+            rc = ELF_EXEC_ERR_INVALID;
+        }
+    }
+    if (rc == ELF_EXEC_OK) {
+        rc = buf_u16(&verdef, 1u); /* vd_version */
+        if (rc == ELF_EXEC_OK) rc = buf_u16(&verdef, 1u); /* VER_FLG_BASE */
+        if (rc == ELF_EXEC_OK) rc = buf_u16(&verdef, 1u); /* vd_ndx */
+        if (rc == ELF_EXEC_OK) rc = buf_u16(&verdef, 1u); /* vd_cnt */
+        if (rc == ELF_EXEC_OK)
+            rc = buf_u32(&verdef, shared_elf_hash(verdef_base));
+        if (rc == ELF_EXEC_OK) rc = buf_u32(&verdef, 20u); /* vd_aux */
+        if (rc == ELF_EXEC_OK) rc = buf_u32(&verdef, 0u); /* vd_next */
+        if (rc == ELF_EXEC_OK) rc = buf_u32(&verdef, verdef_name_off);
+        if (rc == ELF_EXEC_OK) rc = buf_u32(&verdef, 0u); /* vda_next */
+        if (rc == ELF_EXEC_OK && verdef.len != verdef_size) {
+            rc = ELF_EXEC_ERR_INVALID;
+        }
+    }
+    if (rc == ELF_EXEC_OK && opts->needed_library_count > 0u) {
+        for (size_t i = 0; i < opts->needed_library_count && rc == ELF_EXEC_OK;
+             i++) {
+            rc = buf_u16(&verneed, 1u); /* vn_version */
+            if (rc == ELF_EXEC_OK) rc = buf_u16(&verneed, 1u); /* vn_cnt */
+            if (rc == ELF_EXEC_OK) rc = buf_u32(&verneed, needed_off[i]);
+            if (rc == ELF_EXEC_OK) rc = buf_u32(&verneed, 16u); /* vn_aux */
+            if (rc == ELF_EXEC_OK)
+                rc = buf_u32(&verneed, i + 1u < opts->needed_library_count
+                                           ? 32u : 0u);
+            if (rc == ELF_EXEC_OK)
+                rc = buf_u32(&verneed,
+                             shared_elf_hash(opts->needed_libraries[i]));
+            if (rc == ELF_EXEC_OK) rc = buf_u16(&verneed, 2u); /* WEAK */
+            if (rc == ELF_EXEC_OK)
+                rc = buf_u16(&verneed, (uint16_t)(2u + i));
+            if (rc == ELF_EXEC_OK) rc = buf_u32(&verneed, needed_off[i]);
+            if (rc == ELF_EXEC_OK) rc = buf_u32(&verneed, 0u);
+        }
+        if (rc == ELF_EXEC_OK && verneed.len != verneed_size) {
+            rc = ELF_EXEC_ERR_INVALID;
+        }
+    }
+
     /* Build .dynamic. */
     if (rc == ELF_EXEC_OK) {
         rc = buf_u64(&dynbuf, DT_HASH);
@@ -9056,6 +9172,31 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             if (rc == ELF_EXEC_OK) {
                 rc = buf_u64(&dynbuf, (uint64_t)runpath_off);
             }
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynbuf, DT_VERSYM);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynbuf, lay.versym_vaddr);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynbuf, DT_VERDEF);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynbuf, lay.verdef_vaddr);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynbuf, DT_VERDEFNUM);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynbuf, 1u);
+        }
+        if (rc == ELF_EXEC_OK && opts->needed_library_count > 0u) {
+            rc = buf_u64(&dynbuf, DT_VERNEED);
+            if (rc == ELF_EXEC_OK) rc = buf_u64(&dynbuf, lay.verneed_vaddr);
+            if (rc == ELF_EXEC_OK) rc = buf_u64(&dynbuf, DT_VERNEEDNUM);
+            if (rc == ELF_EXEC_OK)
+                rc = buf_u64(&dynbuf, (uint64_t)opts->needed_library_count);
         }
         if (rc == ELF_EXEC_OK && (rel_dyn_rel > 0u || rel_dyn_sym > 0u)) {
             rc = buf_u64(&dynbuf, DT_RELA);
@@ -9200,6 +9341,12 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             nm = ".dynamic";
         } else if (idx == sh_bss) {
             nm = ".bss";
+        } else if (idx == sh_versym) {
+            nm = ".gnu.version";
+        } else if (idx == sh_verdef) {
+            nm = ".gnu.version_d";
+        } else if (sh_verneed != 0u && idx == sh_verneed) {
+            nm = ".gnu.version_r";
         } else if (idx == sh_interp) {
             nm = ".interp";
         } else if (idx == sh_symtab) {
@@ -9332,6 +9479,33 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     sh[sh_bss].offset = lay.bss_off;
     sh[sh_bss].size = (uint64_t)bss_size;
     sh[sh_bss].addralign = lay.bss_align;
+
+    sh[sh_versym].type = SHT_GNU_VERSYM;
+    sh[sh_versym].flags = SHF_ALLOC;
+    sh[sh_versym].addr = lay.versym_vaddr;
+    sh[sh_versym].offset = lay.versym_off;
+    sh[sh_versym].size = (uint64_t)versym_size;
+    sh[sh_versym].link = sh_dynsym;
+    sh[sh_versym].addralign = 2u;
+    sh[sh_versym].entsize = 2u;
+
+    sh[sh_verdef].type = SHT_GNU_VERDEF;
+    sh[sh_verdef].flags = SHF_ALLOC;
+    sh[sh_verdef].addr = lay.verdef_vaddr;
+    sh[sh_verdef].offset = lay.verdef_off;
+    sh[sh_verdef].size = (uint64_t)verdef_size;
+    sh[sh_verdef].link = sh_dynstr;
+    sh[sh_verdef].info = 1u; /* one version definition */
+    sh[sh_verdef].addralign = 4u;
+
+    sh[sh_verneed].type = SHT_GNU_VERNEED;
+    sh[sh_verneed].flags = SHF_ALLOC;
+    sh[sh_verneed].addr = lay.verneed_vaddr;
+    sh[sh_verneed].offset = lay.verneed_off;
+    sh[sh_verneed].size = (uint64_t)verneed_size;
+    sh[sh_verneed].link = sh_dynstr;
+    sh[sh_verneed].info = (uint32_t)opts->needed_library_count;
+    sh[sh_verneed].addralign = 4u;
 
     if (is_dyn) {
         sh[sh_interp].type = SHT_PROGBITS;
@@ -9655,6 +9829,24 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         rc = buf_put(&out, gnu_hash.data, gnu_hash_size);
     }
     if (rc == ELF_EXEC_OK) {
+        rc = buf_pad_to(&out, lay.versym_off);
+    }
+    if (rc == ELF_EXEC_OK && versym_size > 0u) {
+        rc = buf_put(&out, versym.data, versym_size);
+    }
+    if (rc == ELF_EXEC_OK) {
+        rc = buf_pad_to(&out, lay.verdef_off);
+    }
+    if (rc == ELF_EXEC_OK && verdef_size > 0u) {
+        rc = buf_put(&out, verdef.data, verdef_size);
+    }
+    if (rc == ELF_EXEC_OK) {
+        rc = buf_pad_to(&out, lay.verneed_off);
+    }
+    if (rc == ELF_EXEC_OK && verneed_size > 0u) {
+        rc = buf_put(&out, verneed.data, verneed_size);
+    }
+    if (rc == ELF_EXEC_OK) {
         rc = buf_pad_to(&out, lay.rela_dyn_off);
     }
     if (rc == ELF_EXEC_OK && rela_dyn_size > 0u) {
@@ -9742,6 +9934,9 @@ done:
     buf_free(&dynsym);
     buf_free(&hash);
     buf_free(&gnu_hash);
+    buf_free(&versym);
+    buf_free(&verdef);
+    buf_free(&verneed);
     buf_free(&rela_dyn);
     buf_free(&rela_plt);
     buf_free(&dynbuf);

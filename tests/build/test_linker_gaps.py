@@ -286,6 +286,66 @@ def main():
                  f"{res.stderr}")
         print("PASS: symbol versioning structured diagnostics")
 
+        # ---- 4b. Symbol versioning output metadata ----
+        vso_o = T.Obj()
+        vso_o.text = b"\xb8\x09\x00\x00\x00\xc3"
+        vso_o.sym("vfn", "text", 0, 6, "global", "func")
+        vso_obj = tmp / "vso.o"
+        vso_obj.write_bytes(vso_o.build())
+        vso = tmp / "libver.so"
+        run_cmd([LANG, "link", "--shared", "--soname", "libver.so",
+                 "-o", vso, vso_obj])
+        vinfo, vtags = parse_dynamic_tags(vso.read_bytes())
+        vdata = vso.read_bytes()
+        for tag in (0x6ffffff0, 0x6ffffffc, 0x6ffffffd):  # VERSYM/VERDEF/NUM
+            if tag not in vtags:
+                fail(f"shared output missing version tag {hex(tag)}: {vtags}")
+        if vtags[0x6ffffffd] < 1:
+            fail(f"DT_VERDEFNUM should be >=1: {vtags}")
+        vsecs = {s["name"]: s for s in vinfo["sections"]}
+        for nm, typ in ((".gnu.version", 0x6fffffff),
+                        (".gnu.version_d", 0x6ffffffd),
+                        (".gnu.version_r", 0x6ffffffe)):
+            if nm not in vsecs:
+                fail(f"shared output missing {nm}")
+            if vsecs[nm]["type"] != typ:
+                fail(f"{nm} has wrong type {vsecs[nm]['type']}")
+        vs = vsecs[".gnu.version"]
+        dynsym_idx = next(i for i, sec in enumerate(vinfo["sections"])
+                          if sec["name"] == ".dynsym")
+        if vs["size"] < 4 or vs["link"] != dynsym_idx:
+            fail(f".gnu.version header wrong: {vs}")
+        if struct.unpack_from("<H", vdata, vs["offset"])[0] != 0 or \
+                struct.unpack_from("<H", vdata, vs["offset"] + 2)[0] != 1:
+            fail(".gnu.version entries should be local, global")
+        vd = vsecs[".gnu.version_d"]
+        vdver, vdflags, vdndx, vdcnt = struct.unpack_from(
+            "<HHHH", vdata, vd["offset"])
+        if (vdver, vdndx, vdcnt) != (1, 1, 1) or (vdflags & 1) == 0:
+            fail(f".gnu.version_d header wrong: {vdver},{vdflags},{vdndx},"
+                 f"{vdcnt}")
+        # A dependent library records a weak Verneed entry per DT_NEEDED.
+        vuse = tmp / "libveruse.so"
+        run_cmd([LANG, "link", "--shared", "--needed", "libver.so",
+                 "-o", vuse, vso_obj])
+        uinfo, utags = parse_dynamic_tags(vuse.read_bytes())
+        udata = vuse.read_bytes()
+        for tag in (0x6ffffffe, 0x6fffffff):  # DT_VERNEED/VERNEEDNUM
+            if tag not in utags:
+                fail(f"needed output missing version tag {hex(tag)}: {utags}")
+        if utags[0x6fffffff] != 1:
+            fail(f"DT_VERNEEDNUM expected 1: {utags}")
+        ur = [s for s in uinfo["sections"]
+              if s["name"] == ".gnu.version_r"][0]
+        if ur["size"] != 32:
+            fail(f".gnu.version_r size expected 32: {ur['size']}")
+        vnver, vncnt = struct.unpack_from("<HH", udata, ur["offset"])
+        vnaflags = struct.unpack_from("<H", udata, ur["offset"] + 20)[0]
+        if vnver != 1 or vncnt != 1 or vnaflags != 2:
+            fail(f"verneed/vernaux header wrong: {vnver},{vncnt},{vnaflags}")
+        print("PASS: symbol versioning output (.gnu.version*/DT_VERSYM/"
+              "VERDEF/VERNEED)")
+
         # ---- 5. DT_SONAME / DT_RPATH / DT_RUNPATH metadata ----
         (tmp / "answ.c").write_text("int answer(void) { return 42; }\n")
         (tmp / "use.c").write_text(

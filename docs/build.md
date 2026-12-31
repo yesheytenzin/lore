@@ -107,8 +107,10 @@ A generated `_start` calls `main` and libc `exit` when no input defines
 Dynamic executables are `ET_EXEC` only (no dynamic ET_DYN PIE), ignore
 GC/ICF.  GNU hash (`.gnu.hash`/`DT_GNU_HASH`), AArch64 lazy PLT binding,
 shared-library interposition (`--interpose`), thin-archive BSD long names,
-and linker-script `MEMORY`/`INCLUDE`/wildcards are supported; symbol-version
-metadata emission (`versym`/`verdef`), TLS relocations and `DT_INIT_ARRAY`
+linker-script `MEMORY`/`INCLUDE`/wildcards, and default/weak symbol-version
+metadata (`.gnu.version`/`.gnu.version_d`/`.gnu.version_r` with
+`DT_VERSYM`/`DT_VERDEF`/`DT_VERNEED`) are supported.  Named symbol-version
+binding, versioned relocatable inputs, TLS relocations and `DT_INIT_ARRAY`
 remain unimplemented (structured diagnostics where applicable); see
 `docs/link-pipeline.md` for details.
 `--shared`/`--dynamic` cannot be combined with `--pie` or `--relocatable`;

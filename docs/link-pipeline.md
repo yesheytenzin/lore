@@ -202,22 +202,29 @@ The pipeline preserves the behavior of the built-in linker:
   `adrp x16; ldr x17; add x16; br x17` stubs with slots initialized to PLT0
   so the resolver receives the slot address in x16.  Default output remains
   eager `BIND_NOW`.
-- **Symbol versioning**: shared-object `.so` inputs are passed through as
-  `DT_NEEDED` dependencies with their `.gnu.version*` sections intact for
-  the runtime loader; the linker does not rewrite version metadata or emit
-  `.gnu.version*` itself.  Relocatable inputs containing `.gnu.version*`
-  sections or `name@VERSION` symbol names are rejected with structured
+- **Symbol versioning**: shared/dynamic output emits `.gnu.version`
+  (`SHT_GNU_VERSYM`, `DT_VERSYM`), a single base `.gnu.version_d`
+  (`SHT_GNU_VERDEF` with `VER_FLG_BASE`, `DT_VERDEF`, `DT_VERDEFNUM=1`)
+  and, when `DT_NEEDED` libraries are present, `.gnu.version_r`
+  (`SHT_GNU_VERNEED`, `DT_VERNEED`, `DT_VERNEEDNUM`) with one weak
+  (`VER_FLG_WEAK`) version record per dependency.  All dynamic symbols use
+  the global version index 1, so named/non-default version binding and
+  per-symbol version selection are not implemented.  Shared-object `.so`
+  inputs are passed through as `DT_NEEDED` dependencies with their existing
+  version metadata intact.  Relocatable inputs containing `.gnu.version*`
+  sections or `name@VERSION` symbol names are still rejected with structured
   `LANG_LINK_ERR_UNSUPPORTED` diagnostics instead of being silently
-  mislinked.  GNU `versym`/`verdef` output emission remains unimplemented.
+  mislinked.
 - **GNU hash**: dynamic/shared output emits a valid `.gnu.hash` section
   (`SHT_GNU_HASH`, 64-bit bloom filter, one bucket preserving the existing
   `.dynsym` order, chain end-of-bucket LSB markers) and `DT_GNU_HASH` in
   addition to the SysV `.hash`/`DT_HASH` tables.
 - **TLS**: thread-local relocations (x86-64 `DTPMOD/DTPOFF/TPOFF/TLSGD/
   TLSLD/GOTTPOFF/TLSDESC`, AArch64 `TLSDESC`/`TLSGD`/`TLSLD`/`DTPMOD`/
-  `DTPREL`/`TPREL` ranges) are not implemented; they produce a structured
-  `LANG_LINK_ERR_UNSUPPORTED` diagnostic naming the TLS relocation type,
-  section, offset and symbol.
+  `DTPREL`/`TPREL` ranges, including local-exec `TPOFF`/`TLSLE` forms) are
+  not executed by the linker: no `PT_TLS`/`.tdata`/`.tbss` segment is laid
+  out.  They produce a structured `LANG_LINK_ERR_UNSUPPORTED` diagnostic
+  naming the TLS relocation type, section, offset and symbol.
 - **Interposition** (`--interpose` / `LANG_LINK_FLAG_INTERPOSE`): shared
   output routes calls to defined default-visibility functions through PLT
   stubs backed by `JUMP_SLOT` relocations (instead of direct/`RELATIVE`
@@ -648,9 +655,10 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   executables are fixed-base `ET_EXEC` (no dynamic `ET_DYN`/PIE executable
   mode), default to eager `BIND_NOW` binding (x86-64 `--lazy` selects lazy
   PLT resolution; AArch64 lazy binding is not implemented), emit optional
-  `DT_SONAME`/`DT_RPATH`/`DT_RUNPATH` (see "Emitted metadata" above), and do
-  not emit symbol versioning (`DT_VERSYM`/
-  `DT_VERNEED`), GNU hash, `DT_INIT_ARRAY`/CTORS or TLS relocations.
+  `DT_SONAME`/`DT_RPATH`/`DT_RUNPATH` (see "Emitted metadata" above),
+  GNU hash and default/weak symbol-version metadata (see "Symbol
+  versioning"), but do not bind named symbol versions and do not emit
+  `DT_INIT_ARRAY`/CTORS or execute TLS relocations.
   `.so` positional inputs are x86-64 only and accepted only for
   `--shared`/`--dynamic` output, and
   `.init`/`.fini` CRT sections are ignored (CRT objects work through their
@@ -706,17 +714,21 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
 - **PLT policy**: for executable output PLT stubs are only generated with
   `LANG_LINK_FLAG_FORCE_PLT`; for shared output undefined `PLT32` calls
   always use PLT stubs with `JUMP_SLOT` entries and `FORCE_PLT` also routes
-  defined calls through stubs.  There is no lazy binding; shared output uses
-  eager `BIND_NOW` binding.  Executable GOT slots are read-only and local to
+  defined calls through stubs.  Shared/dynamic output defaults to eager
+  `BIND_NOW`; `LANG_LINK_FLAG_LAZY_BIND` (`--lazy`) selects lazy PLT
+  resolution on both x86-64 and AArch64.  Executable GOT slots are read-only and local to
   the linked image; shared output uses writable `.got`/`.got.plt` with
   `RELATIVE`/`GLOB_DAT`/`JUMP_SLOT` relocations and non-interposable
-  (`-Bsymbolic`-style) bindings for defined symbols.  Symbol versioning is
-  not rewritten/emitted: versioned inputs are diagnosed (see above).
+  (`-Bsymbolic`-style) bindings for defined symbols unless `--interpose`
+  routes them through `JUMP_SLOT` stubs.  Version metadata is emitted in
+  default/weak form (see "Symbol versioning"); named version bindings and
+  versioned relocatable inputs are not supported.
 - **Output layout**: default base `0x400000` (configurable page-aligned or
   via linker script `. = ADDR` / `.text ADDR`) and simple input-order section
   concatenation; no linker relaxation beyond
-  the built-in emitter, no symbol versioning output, no debug info beyond optional
-  `.debug_line`, and no relocation/addend diagnostics beyond the reported
+  the built-in emitter, no named symbol-version bindings, no debug info
+  beyond optional `.debug_line`, and no relocation/addend diagnostics beyond
+  the reported
   section/offset/type and width overflow errors.
 - **Error detail**: relocation overflow diagnostics report the first failing
   relocation site (type/name, input section, section offset, symbol, addend
