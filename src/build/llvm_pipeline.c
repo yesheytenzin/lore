@@ -10,6 +10,7 @@
 #include "../frontend/loader.h"
 #include "../frontend/sema.h"
 #include "../ir/ir.h"
+#include "../ir/layout.h"
 #include "../ir/min_size.h"
 #include "../ir/optimize.h"
 #include "../ir/verify.h"
@@ -581,6 +582,15 @@ static int compile_source_to_module(const char *path, int opt_level,
   free(src);
   lang_ir_module_set_source_path(irm, path);
   lang_ir_issues_init(&issues);
+  if (lang_ir_get_layout_mode() != LANG_IR_LAYOUT_DECL) {
+    if (lang_ir_layout_module(irm, lang_ir_get_layout_mode(), &issues,
+                              NULL) != 0) {
+      lang_ir_issues_print(stderr, &issues, path, 0);
+      lang_ir_issues_free(&issues);
+      lang_ir_module_free(irm);
+      return 1;
+    }
+  }
   if (lang_ir_verify_module(irm, &issues) != 0) {
     lang_ir_issues_print(stderr, &issues, path, 0);
     lang_ir_issues_free(&issues);

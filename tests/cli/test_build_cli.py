@@ -1017,6 +1017,126 @@ test "second" {
               f"--changed --all expected rc 2, got {conflict.returncode}")
 
 
+LAYOUT_PROGRAM = """\
+struct Inner { flag: bool, big: i64 }
+struct Mixed { a: i32, b: i64, c: bool, d: str, inner: Inner }
+enum Shape { Empty, Point(Mixed), Pair(i32, i64) }
+fn make(n: i32) -> Mixed {
+  Inner q = Inner(true, 99i64);
+  return Mixed(n, 123456789i64, false, "hi", q);
+}
+fn sum(m: Mixed) -> i64 {
+  i64 r = m.b;
+  if m.c { r = r + 1; }
+  if m.inner.flag { r = r + m.inner.big; }
+  return r;
+}
+fn main() -> i32 {
+  Mixed m = make(7);
+  print_i32(m.a); print_nl();
+  print_i64(sum(m)); print_nl();
+  m.a = m.a + 5;
+  m.b = m.b - 89i64;
+  m.c = true;
+  print_i32(m.a); print_nl();
+  print_i64(sum(m)); print_nl();
+  view mut i32 pa = &mut m.a;
+  *pa = 42;
+  Inner iv = m.inner;
+  iv.big = 5i64;
+  m.inner = iv;
+  print_i32(m.a); print_nl();
+  print_i64(sum(m)); print_nl();
+  Mixed[2] arr = [make(1), make(2)];
+  for i in [0, 1] {
+    Mixed tmp = arr[i];
+    tmp.a = tmp.a + 10;
+    arr[i] = tmp;
+    print_i32(arr[i].a); print_nl();
+  }
+  Shape s = Shape::Point(m);
+  match s {
+    Shape::Empty => { print_i32(-1); print_nl(); }
+    Shape::Point => { print_str("point"); print_nl(); }
+    Shape::Pair => { print_i32(-2); print_nl(); }
+  }
+  return 0;
+}
+"""
+
+
+def test_compact_layout_flag() -> None:
+    with tempfile.TemporaryDirectory(prefix="lang-cli-layout-") as td:
+        tmp = Path(td)
+        src = write(tmp / "layout.lore", LAYOUT_PROGRAM)
+
+        # CLI validation and VM reference semantics.
+        bad = run([LANG, "build", "--layout=bogus", src], tmp)
+        check(bad.returncode == 2, "invalid --layout should exit 2")
+        bad_run = run([LANG, "run", "--layout=bogus", src], tmp)
+        check(bad_run.returncode == 2, "invalid --layout for run should exit 2")
+        vm = run([LANG, "run", "--layout=compact", src], tmp)
+        check(vm.returncode == 0 and "-2" not in vm.stdout,
+              f"VM layout reference failed: {vm.stdout}{vm.stderr}")
+        vm_default = run([LANG, "run", src], tmp)
+        check(vm.stdout == vm_default.stdout,
+              "VM semantics must be independent of --layout")
+
+        # Declaration mode is the default and compact mode changes IR layout
+        # deterministically (struct field indices remapped, no dependence on
+        # prior runs).
+        decl_ir = run([LANG, "build", "-O0", "--emit=ir", src], tmp)
+        check(decl_ir.returncode == 0, f"decl IR failed: {decl_ir.stderr}")
+        decl_explicit = run([LANG, "build", "-O0", "--layout=decl",
+                             "--emit=ir", src], tmp)
+        check(decl_explicit.returncode == 0 and
+              decl_explicit.stdout == decl_ir.stdout,
+              "explicit --layout=decl must match default layout")
+        compact_ir = run([LANG, "build", "-O0", "--layout=compact",
+                          "--emit=ir", src], tmp)
+        compact_ir2 = run([LANG, "build", "-O0", "--layout=compact",
+                           "--emit=ir", src], tmp)
+        check(compact_ir.returncode == 0,
+              f"compact IR failed: {compact_ir.stderr}")
+        check(compact_ir.stdout == compact_ir2.stdout,
+              "compact layout IR must be deterministic")
+        check(compact_ir.stdout != decl_ir.stdout,
+              "compact layout must reorder/remap aggregate fields")
+
+        # End-to-end byte-identical output across available native backends.
+        backends = [
+            ("direct", [LANG, "build", "-O0", "--layout=compact",
+                        "--backend=direct", "-o", tmp / "d", src], [tmp / "d"]),
+            ("fast", [LANG, "build", "-O0", "--layout=compact",
+                      "--backend=fast", "-o", tmp / "f", src], [tmp / "f"]),
+        ]
+        qemu = find_aarch64_qemu()
+        if qemu is not None:
+            pie = tmp / "a.pie"
+            backends.append((
+                "arm64",
+                [LANG, "build", "-O0", "--layout=compact",
+                 "--backend=arm64", "--emit=pie", "-o", pie, src],
+                qemu + [str(pie)],
+            ))
+        if shutil.which("clang") is not None:
+            ll = tmp / "l"
+            backends.append((
+                "llvm",
+                [LANG, "build", "-O0", "--layout=compact",
+                 "--backend=llvm", "-o", ll, src],
+                [ll],
+            ))
+        for name, build_cmd, exec_cmd in backends:
+            b = run(build_cmd, tmp)
+            check(b.returncode == 0 and not b.stderr,
+                  f"{name} compact build failed: {b.stdout}{b.stderr}")
+            r = run(exec_cmd, tmp)
+            check(r.returncode == vm.returncode and r.stdout == vm.stdout,
+                  f"{name} compact parity mismatch: "
+                  f"vm={vm.stdout!r} got={r.stdout!r} err={r.stderr!r}")
+
+
 def main() -> int:
     if not LANG.exists():
         fail(f"{LANG} not built; run `make -s all` first")
@@ -1033,6 +1153,7 @@ def main() -> int:
         test_module_import_cli,
         test_in_language_test_cli,
         test_test_selection_and_engine_cli,
+        test_compact_layout_flag,
     ]
     for test in tests:
         test()

@@ -1,0 +1,527 @@
+#include "layout.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+static LangIrLayoutMode g_layout_mode = LANG_IR_LAYOUT_DECL;
+
+int lang_ir_layout_mode_parse(const char *name, LangIrLayoutMode *out) {
+  if (name == NULL || out == NULL) {
+    return -1;
+  }
+  if (strcmp(name, "decl") == 0 || strcmp(name, "declaration") == 0) {
+    *out = LANG_IR_LAYOUT_DECL;
+    return 0;
+  }
+  if (strcmp(name, "compact") == 0) {
+    *out = LANG_IR_LAYOUT_COMPACT;
+    return 0;
+  }
+  return -1;
+}
+
+const char *lang_ir_layout_mode_name(LangIrLayoutMode mode) {
+  switch (mode) {
+    case LANG_IR_LAYOUT_DECL:
+      return "decl";
+    case LANG_IR_LAYOUT_COMPACT:
+      return "compact";
+    default:
+      return "?";
+  }
+}
+
+void lang_ir_set_layout_mode(LangIrLayoutMode mode) {
+  g_layout_mode = mode;
+}
+
+LangIrLayoutMode lang_ir_get_layout_mode(void) {
+  return g_layout_mode;
+}
+
+void lang_ir_layout_stats_init(LangIrLayoutStats *stats) {
+  if (stats != NULL) {
+    memset(stats, 0, sizeof(*stats));
+  }
+}
+
+static uint64_t layout_align_up(uint64_t v, uint64_t align) {
+  if (align <= 1u) {
+    return v;
+  }
+  uint64_t rem = v % align;
+  return rem == 0u ? v : v + (align - rem);
+}
+
+#define LAYOUT_MAX_DEPTH 64u
+
+static int measure_rec(const LangIrModule *mod, uint32_t type,
+                       unsigned depth, uint64_t *out_size,
+                       uint64_t *out_align) {
+  if (mod == NULL || out_size == NULL || out_align == NULL ||
+      type >= mod->n_types || depth > LAYOUT_MAX_DEPTH) {
+    *out_size = 8u;
+    *out_align = 8u;
+    return 0;
+  }
+  const LangIrType *t = &mod->types[type];
+  switch (t->kind) {
+    case LIR_T_VOID:
+      *out_size = 0u;
+      *out_align = 1u;
+      return 0;
+    case LIR_T_BOOL:
+      *out_size = 1u;
+      *out_align = 1u;
+      return 0;
+    case LIR_T_I32:
+    case LIR_T_U32:
+      *out_size = 4u;
+      *out_align = 4u;
+      return 0;
+    case LIR_T_I64:
+    case LIR_T_U64:
+    case LIR_T_F64:
+      *out_size = 8u;
+      *out_align = 8u;
+      return 0;
+    case LIR_T_STR:
+      /* %lang.str = type { ptr, i64 } */
+      *out_size = 16u;
+      *out_align = 8u;
+      return 0;
+    case LIR_T_ARRAY: {
+      uint64_t es = 0u;
+      uint64_t ea = 1u;
+      (void)measure_rec(mod, t->elem, depth + 1u, &es, &ea);
+      uint64_t len = t->len > 0 ? (uint64_t)t->len : 0u;
+      *out_align = ea;
+      *out_size = len * es;
+      return 0;
+    }
+    case LIR_T_STRUCT: {
+      uint64_t size = 0u;
+      uint64_t align = 1u;
+      if (t->fields == NULL || t->n_fields == 0u) {
+        *out_size = 1u;
+        *out_align = 1u;
+        return 0;
+      }
+      for (uint32_t f = 0; f < t->n_fields; f++) {
+        uint64_t fs = 0u;
+        uint64_t fa = 1u;
+        (void)measure_rec(mod, t->fields[f].type, depth + 1u, &fs, &fa);
+        if (fa > align) {
+          align = fa;
+        }
+        size = layout_align_up(size, fa);
+        size += fs;
+      }
+      *out_align = align;
+      *out_size = layout_align_up(size, align);
+      return 0;
+    }
+    case LIR_T_ENUM: {
+      /* Mirrors the LLVM representation: { i32 tag, payload-union }. */
+      uint64_t align = 4u;
+      uint64_t payload_size = 0u;
+      if (t->variants != NULL) {
+        for (uint32_t v = 0; v < t->n_variants; v++) {
+          const LangIrVariant *var = &t->variants[v];
+          uint64_t vsize = 0u;
+          uint64_t valign = 1u;
+          for (uint32_t p = 0; p < var->n_payload; p++) {
+            uint64_t ps = 0u;
+            uint64_t pa = 1u;
+            (void)measure_rec(mod, var->payload_types[p], depth + 1u, &ps,
+                              &pa);
+            if (pa > valign) {
+              valign = pa;
+            }
+            vsize = layout_align_up(vsize, pa);
+            vsize += ps;
+          }
+          if (valign > align) {
+            align = valign;
+          }
+          vsize = layout_align_up(vsize, valign);
+          if (vsize > payload_size) {
+            payload_size = vsize;
+          }
+        }
+      }
+      uint64_t off = layout_align_up(4u, align);
+      *out_align = align;
+      *out_size = layout_align_up(off + payload_size, align);
+      return 0;
+    }
+    default:
+      *out_size = 8u;
+      *out_align = 8u;
+      return 0;
+  }
+}
+
+int lang_ir_layout_type_measure(const LangIrModule *mod, uint32_t type,
+                                uint64_t *out_size, uint64_t *out_align) {
+  if (mod == NULL || out_size == NULL || out_align == NULL) {
+    return -1;
+  }
+  return measure_rec(mod, type, 0u, out_size, out_align);
+}
+
+typedef struct LayoutFieldKey {
+  uint64_t align;
+  uint64_t size;
+  uint32_t old_index;
+  uint32_t new_index;
+} LayoutFieldKey;
+
+typedef struct LayoutTypeMap {
+  uint32_t n;
+  uint32_t *map;  /* old -> new */
+  uint32_t *perm; /* new -> old */
+  int changed;
+} LayoutTypeMap;
+
+static int cmp_field_key(const void *pa, const void *pb) {
+  const LayoutFieldKey *a = (const LayoutFieldKey *)pa;
+  const LayoutFieldKey *b = (const LayoutFieldKey *)pb;
+  if (a->align != b->align) {
+    return a->align > b->align ? -1 : 1;
+  }
+  if (a->size != b->size) {
+    return a->size > b->size ? -1 : 1;
+  }
+  if (a->old_index != b->old_index) {
+    return a->old_index < b->old_index ? -1 : 1;
+  }
+  return 0;
+}
+
+static char *layout_strdup(const char *s) {
+  if (s == NULL) {
+    return NULL;
+  }
+  size_t n = strlen(s);
+  char *p = (char *)malloc(n + 1u);
+  if (p != NULL) {
+    memcpy(p, s, n + 1u);
+  }
+  return p;
+}
+
+static int type_map_alloc(LayoutTypeMap *tm, uint32_t n) {
+  memset(tm, 0, sizeof(*tm));
+  tm->n = n;
+  if (n == 0u) {
+    return 0;
+  }
+  tm->map = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+  tm->perm = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+  if (tm->map == NULL || tm->perm == NULL) {
+    free(tm->map);
+    free(tm->perm);
+    memset(tm, 0, sizeof(*tm));
+    return -1;
+  }
+  return 0;
+}
+
+static int fn_add_locals(LangIrFunction *fn, size_t count, uint32_t *out_base) {
+  if (count == 0u) {
+    return 0;
+  }
+  if (fn->n_locals > SIZE_MAX - count ||
+      fn->n_locals + count > UINT32_MAX) {
+    return -1;
+  }
+  LangIrLocal *grown = (LangIrLocal *)realloc(
+      fn->locals, (fn->n_locals + count) * sizeof(LangIrLocal));
+  if (grown == NULL) {
+    return -1;
+  }
+  fn->locals = grown;
+  size_t base = fn->n_locals;
+  memset(fn->locals + base, 0, count * sizeof(LangIrLocal));
+  fn->n_locals += count;
+  *out_base = (uint32_t)base;
+  return 0;
+}
+
+static int rewrite_function(LangIrFunction *fn, const LangIrModule *mod,
+                            const LayoutTypeMap *maps,
+                            LangIrLayoutStats *st,
+                            LangIrIssueList *issues) {
+  if (fn->is_extern) {
+    return 0;
+  }
+  size_t new_count = fn->n_instrs;
+  size_t add_locals = 0;
+  int need_rewrite = 0;
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if (in->op == LIR_STRUCT_NEW) {
+      if (in->type >= mod->n_types ||
+          mod->types[in->type].kind != LIR_T_STRUCT ||
+          in->a != mod->types[in->type].n_fields) {
+        (void)lang_ir_issue_add(issues, "E0000",
+                                fn->name != NULL ? fn->name : "?", i,
+                                "layout pass requires a well-formed struct.new");
+        return 1;
+      }
+      const LayoutTypeMap *tm = &maps[in->type];
+      if (!tm->changed || in->a <= 1u) {
+        continue;
+      }
+      uint32_t n = in->a;
+      new_count += (size_t)(2u * n);
+      add_locals += n;
+      need_rewrite = 1;
+    } else if ((in->op == LIR_STRUCT_GET || in->op == LIR_STRUCT_SET ||
+                in->op == LIR_LFIELD_ADDR) &&
+               in->type < mod->n_types &&
+               mod->types[in->type].kind == LIR_T_STRUCT &&
+               maps[in->type].changed) {
+      need_rewrite = 1;
+    }
+  }
+  if (!need_rewrite) {
+    return 0;
+  }
+  uint32_t local_base = 0;
+  if (add_locals > 0u) {
+    if (fn_add_locals(fn, add_locals, &local_base) != 0) {
+      (void)lang_ir_issue_add(issues, "E0000",
+                              fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                              "out of memory adding layout temporaries");
+      return 1;
+    }
+    if (st != NULL) {
+      st->locals_added += add_locals;
+    }
+  }
+  LangIrInstr *out =
+      (LangIrInstr *)malloc(new_count * sizeof(LangIrInstr));
+  if (out == NULL) {
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "out of memory rewriting layout");
+    return 1;
+  }
+  size_t w = 0;
+  uint32_t next_local = local_base;
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    LangIrInstr in = fn->instrs[i];
+    if (in.op == LIR_STRUCT_NEW && in.type < mod->n_types &&
+        mod->types[in.type].kind == LIR_T_STRUCT) {
+      const LayoutTypeMap *tm = &maps[in.type];
+      if (tm->changed && in.a > 1u) {
+        uint32_t n = in.a;
+        uint32_t base = next_local;
+        next_local += n;
+        const LangIrType *ty = &mod->types[in.type];
+        /* New index k holds field whose old declaration index is
+         * tm->perm[k]; local slot base+old receives that value. */
+        for (uint32_t old = 0; old < n; old++) {
+          uint32_t new_idx = tm->map[old];
+          uint32_t ftype = ty->fields[new_idx].type;
+          char nm[48];
+          snprintf(nm, sizeof(nm), "__layout_tmp_%u", (unsigned)(base + old));
+          fn->locals[(size_t)(base + old)].type = ftype;
+          fn->locals[(size_t)(base + old)].name = layout_strdup(nm);
+          if (fn->locals[(size_t)(base + old)].name == NULL) {
+            free(out);
+            (void)lang_ir_issue_add(
+                issues, "E0000", fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                "out of memory naming layout temporary");
+            return 1;
+          }
+        }
+        /* Stack currently holds v_old[0] .. v_old[n-1] (top is n-1). */
+        for (uint32_t k = n; k > 0u; k--) {
+          uint32_t old = k - 1u;
+          LangIrInstr s;
+          memset(&s, 0, sizeof(s));
+          s.op = LIR_STORE_LOCAL;
+          s.type = fn->locals[(size_t)(base + old)].type;
+          s.a = base + old;
+          s.b = LANG_IR_NO_INDEX;
+          s.line = in.line;
+          s.col = in.col;
+          out[w++] = s;
+        }
+        for (uint32_t new_idx = 0; new_idx < n; new_idx++) {
+          uint32_t old = tm->perm[new_idx];
+          LangIrInstr l;
+          memset(&l, 0, sizeof(l));
+          l.op = LIR_LOAD_LOCAL;
+          l.type = fn->locals[(size_t)(base + old)].type;
+          l.a = base + old;
+          l.b = LANG_IR_NO_INDEX;
+          l.line = in.line;
+          l.col = in.col;
+          out[w++] = l;
+        }
+        out[w++] = in;
+        if (st != NULL) {
+          st->struct_new_rewritten++;
+        }
+        continue;
+      }
+    }
+    if ((in.op == LIR_STRUCT_GET || in.op == LIR_STRUCT_SET ||
+         in.op == LIR_LFIELD_ADDR) &&
+        in.type < mod->n_types &&
+        mod->types[in.type].kind == LIR_T_STRUCT) {
+      const LayoutTypeMap *tm = &maps[in.type];
+      if (tm->changed) {
+        if (in.a >= tm->n) {
+          free(out);
+          (void)lang_ir_issue_add(
+              issues, "E0000", fn->name != NULL ? fn->name : "?", i,
+              "struct field index out of range in layout pass");
+          return 1;
+        }
+        in.a = tm->map[in.a];
+        if (st != NULL) {
+          st->field_refs_remapped++;
+        }
+      }
+    }
+    out[w++] = in;
+  }
+  free(fn->instrs);
+  fn->instrs = out;
+  fn->n_instrs = w;
+  return 0;
+}
+
+int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
+                          LangIrIssueList *issues, LangIrLayoutStats *stats) {
+  lang_ir_layout_stats_init(stats);
+  if (mod == NULL) {
+    return 1;
+  }
+  if (issues == NULL) {
+    return 1;
+  }
+  if (mode == LANG_IR_LAYOUT_DECL) {
+    return 0;
+  }
+  if (mode != LANG_IR_LAYOUT_COMPACT) {
+    (void)lang_ir_issue_add(issues, "E0000", "?", SIZE_MAX,
+                            "unknown layout mode");
+    return 1;
+  }
+
+  size_t n_types = mod->n_types;
+  LayoutTypeMap *maps =
+      (LayoutTypeMap *)calloc(n_types == 0u ? 1u : n_types,
+                              sizeof(LayoutTypeMap));
+  if (maps == NULL) {
+    (void)lang_ir_issue_add(issues, "E0000", "?", SIZE_MAX,
+                            "out of memory planning layouts");
+    return 1;
+  }
+
+  /* Build all plans before mutating types so type measurements see the
+   * original declaration layouts and are mutually independent. */
+  int failed = 0;
+  for (size_t ti = LANG_IR_PRIM_COUNT; ti < n_types && !failed; ti++) {
+    LangIrType *t = &mod->types[ti];
+    if (t->kind != LIR_T_STRUCT) {
+      continue;
+    }
+    if (stats != NULL) {
+      stats->struct_types_total++;
+    }
+    uint32_t n = t->n_fields;
+    if (n <= 1u) {
+      continue;
+    }
+    if (t->fields == NULL) {
+      (void)lang_ir_issue_add(issues, "E0000", "?", SIZE_MAX,
+                              "struct type has field count without fields");
+      failed = 1;
+      break;
+    }
+    if (type_map_alloc(&maps[ti], n) != 0) {
+      (void)lang_ir_issue_add(issues, "E0000", "?", SIZE_MAX,
+                              "out of memory planning struct layout");
+      failed = 1;
+      break;
+    }
+    LayoutFieldKey *keys =
+        (LayoutFieldKey *)malloc((size_t)n * sizeof(LayoutFieldKey));
+    if (keys == NULL) {
+      (void)lang_ir_issue_add(issues, "E0000", "?", SIZE_MAX,
+                              "out of memory planning struct layout");
+      failed = 1;
+      break;
+    }
+    for (uint32_t f = 0; f < n; f++) {
+      uint64_t fs = 0u;
+      uint64_t fa = 1u;
+      (void)lang_ir_layout_type_measure(mod, t->fields[f].type, &fs, &fa);
+      keys[f].align = fa;
+      keys[f].size = fs;
+      keys[f].old_index = f;
+      keys[f].new_index = f;
+    }
+    qsort(keys, n, sizeof(LayoutFieldKey), cmp_field_key);
+    int changed = 0;
+    for (uint32_t k = 0; k < n; k++) {
+      uint32_t old = keys[k].old_index;
+      maps[ti].perm[k] = old;
+      maps[ti].map[old] = k;
+      if (old != k) {
+        changed = 1;
+      }
+    }
+    maps[ti].changed = changed;
+    free(keys);
+    if (!changed) {
+      continue;
+    }
+    LangIrField *reordered =
+        (LangIrField *)malloc((size_t)n * sizeof(LangIrField));
+    if (reordered == NULL) {
+      (void)lang_ir_issue_add(issues, "E0000", "?", SIZE_MAX,
+                              "out of memory reordering struct fields");
+      failed = 1;
+      break;
+    }
+    for (uint32_t k = 0; k < n; k++) {
+      reordered[k] = t->fields[maps[ti].perm[k]];
+    }
+    memcpy(t->fields, reordered, (size_t)n * sizeof(LangIrField));
+    free(reordered);
+    if (stats != NULL) {
+      stats->struct_types_reordered++;
+      for (uint32_t k = 0; k < n; k++) {
+        if (maps[ti].perm[k] != k) {
+          stats->fields_reordered++;
+        }
+      }
+    }
+  }
+  if (!failed) {
+    for (size_t fi = 0; fi < mod->n_funcs && !failed; fi++) {
+      if (rewrite_function(&mod->funcs[fi], mod, maps, stats, issues) != 0) {
+        failed = 1;
+      }
+    }
+  }
+
+  for (size_t ti = 0; ti < n_types; ti++) {
+    free(maps[ti].map);
+    free(maps[ti].perm);
+  }
+  free(maps);
+  if (failed) {
+    lang_ir_layout_stats_init(stats);
+    return 1;
+  }
+  return 0;
+}

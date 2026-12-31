@@ -79,7 +79,8 @@ documented honestly in the Status section.
     check-tree-sitter.py   tree-sitter grammar/keyword validation
     gate.sh                definition-of-done gate (13 steps)
   docs/                    query-engine.md, store.md, backend-elf.md, build.md,
-                           lsp.md, releases.md, scale.md, stdlib.md
+                           lsp.md, releases.md, scale.md, stdlib.md,
+                           layout.md
   editors/tree-sitter-lang/ Tree-sitter grammar, queries, Neovim/VSCode
                            highlighting files, and validation metadata
   build/, .lang/           generated (git-ignored)

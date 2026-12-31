@@ -3,6 +3,7 @@
 #include "../../src/backend/direct_x64.h"
 #include "../../src/frontend/frontend.h"
 #include "../../src/ir/ir.h"
+#include "../../src/ir/layout.h"
 #include "../../src/ir/min_size.h"
 #include "../../src/ir/optimize.h"
 #include "../../src/ir/verify.h"
@@ -2232,11 +2233,81 @@ static void test_lower_test_module(void) {
   lang_ir_issues_free(&issues);
 }
 
+static void test_compact_layout_reorder(void) {
+  const char *src =
+      "struct P { x: i32, y: i64, z: bool }\n"
+      "fn main() -> i32 {\n"
+      "  P p = P(7, 123456789i64, true);\n"
+      "  p.x = p.x + p.z as i32;\n"
+      "  print_i32(p.x);\n"
+      "  print_i64(p.y);\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "compact layout fixture lowers");
+  if (irm == NULL) {
+    lang_ir_issues_free(&issues);
+    return;
+  }
+  uint64_t sz = 0u, al = 0u;
+  check(lang_ir_layout_type_measure(irm, LIR_T_I32, &sz, &al) == 0 &&
+            sz == 4u && al == 4u,
+        "layout measure i32");
+  check(lang_ir_layout_type_measure(irm, LIR_T_STR, &sz, &al) == 0 &&
+            sz == 16u && al == 8u,
+        "layout measure str");
+  uint32_t ptype = LANG_IR_NO_INDEX;
+  for (size_t i = LANG_IR_PRIM_COUNT; i < irm->n_types; i++) {
+    if (irm->types[i].kind == LIR_T_STRUCT && irm->types[i].name != NULL &&
+        strcmp(irm->types[i].name, "P") == 0) {
+      ptype = (uint32_t)i;
+    }
+  }
+  check(ptype != LANG_IR_NO_INDEX, "fixture has struct P type");
+  if (ptype != LANG_IR_NO_INDEX) {
+    check(irm->types[ptype].fields[0].type == LIR_T_I32 &&
+              irm->types[ptype].fields[1].type == LIR_T_I64 &&
+              irm->types[ptype].fields[2].type == LIR_T_BOOL,
+          "declaration layout kept by default");
+  }
+  LangIrLayoutStats st;
+  check(lang_ir_layout_module(irm, LANG_IR_LAYOUT_DECL, &issues, &st) == 0,
+        "decl layout is a no-op");
+  check(lang_ir_layout_module(irm, LANG_IR_LAYOUT_COMPACT, &issues, &st) == 0,
+        "compact layout pass succeeds");
+  check(st.struct_types_reordered >= 1u && st.struct_new_rewritten >= 1u &&
+            st.field_refs_remapped >= 1u && st.locals_added >= 3u,
+        "compact layout emits deterministic stats");
+  check(lang_ir_verify_module(irm, &issues) == 0,
+        "compact layout preserves verifier validity");
+  if (ptype != LANG_IR_NO_INDEX) {
+    check(irm->types[ptype].fields[0].type == LIR_T_I64 &&
+              irm->types[ptype].fields[1].type == LIR_T_I32 &&
+              irm->types[ptype].fields[2].type == LIR_T_BOOL,
+          "compact layout orders struct fields by align/size");
+  }
+  LangIrLayoutStats st2;
+  check(lang_ir_layout_module(irm, LANG_IR_LAYOUT_COMPACT, &issues, &st2) == 0,
+        "compact layout is idempotent");
+  check(st2.struct_types_reordered == 0u &&
+            st2.struct_new_rewritten == 0u &&
+            st2.field_refs_remapped == 0u,
+        "second compact layout run is a no-op");
+  check(lang_ir_verify_module(irm, &issues) == 0,
+        "idempotent compact layout verifies");
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+}
+
 int main(void) {
   test_lower_and_verify();
   test_verifier_rejects_corruption();
   test_deterministic_dumps();
   test_struct_enum_strings_lower();
+  test_compact_layout_reorder();
   test_compound_assignment_lowers();
   test_array_returns_lower();
   test_contracts_lower();

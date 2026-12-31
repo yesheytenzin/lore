@@ -14,6 +14,7 @@
 #include "frontend/frontend.h"
 #include "frontend/loader.h"
 #include "ir/ir.h"
+#include "ir/layout.h"
 #include "lsp/lsp.h"
 #include "pkg/pkg.h"
 #include "query/qe.h"
@@ -105,7 +106,8 @@ static void print_help(FILE *out) {
           "  own [--json] <file>              ownership/origin/linearity check\n"
           "  run [--json] <file>              execute on the VM (traps exit 101)\n"
           "  build [-O0..-O3] [--backend=direct|arm64|fast|llvm] [--emit=ir|asm|obj|elf|pie]\n"
-          "        [--min-size] [--runtime=inline|shared] [--link-runtime]\n"
+          "        [--min-size] [--layout=decl|compact]\n"
+          "        [--runtime=inline|shared] [--link-runtime]\n"
           "        [--target=x86_64|aarch64] [--lto]\n"
           "        [--pgo=generate|use] [--pgo-profile=PATH] [--pgo-train]\n"
           "        [--pgo-runs=N] [--autofdo=PATH] [--bolt] [--bolt-profile=PATH]\n"
@@ -157,6 +159,7 @@ static void print_help(FILE *out) {
           "                                   scan unchecked/extern/raw-ptr sites\n"
           "  bench [options]                  compile-scale gate (delegates)\n"
           "  test [--json] [--vm|--native|--engine=vm|native] [--filter SUBSTR]\n"
+          "       [--layout=decl|compact]\n"
           "       [--list] [--changed|--all] [--cache-dir DIR] <file.lore>...\n"
           "                                   run in-language tests (VM or direct\n"
           "                                   native executable); --list prints\n"
@@ -488,12 +491,39 @@ static int cmd_own(int argc, char **argv) {
   return lang_own_check_file(path, json);
 }
 
+static int set_layout_flag(const char *value, const char *cmd) {
+  LangIrLayoutMode mode;
+  if (lang_ir_layout_mode_parse(value, &mode) != 0) {
+    fprintf(stderr,
+            "lang: error: unknown --layout mode '%s' for %s "
+            "(expected decl|compact)\n",
+            value, cmd);
+    return 2;
+  }
+  lang_ir_set_layout_mode(mode);
+  return 0;
+}
+
 static int cmd_run(int argc, char **argv) {
   int json = 0;
   const char *path = NULL;
   for (int i = 0; i < argc; i++) {
     if (is_flag(argv[i], "--json")) {
       json = 1;
+    } else if (strncmp(argv[i], "--layout=", 9) == 0) {
+      int lrc = set_layout_flag(argv[i] + 9, "run");
+      if (lrc != 0) {
+        return lrc;
+      }
+    } else if (strcmp(argv[i], "--layout") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: --layout requires a value for run\n");
+        return 2;
+      }
+      int lrc = set_layout_flag(argv[++i], "run");
+      if (lrc != 0) {
+        return lrc;
+      }
     } else if (argv[i][0] == '-') {
       fprintf(stderr, "lang: error: unknown option '%s' for run\n", argv[i]);
       return 2;
@@ -789,6 +819,20 @@ static int cmd_build(int argc, char **argv) {
       llvm_target_flag = "--llvm-target";
     } else if (strcmp(a, "--keep-temps") == 0) {
       keep_temps_seen = 1;
+    } else if (strncmp(a, "--layout=", 9) == 0) {
+      int lrc = set_layout_flag(a + 9, "build");
+      if (lrc != 0) {
+        return lrc;
+      }
+    } else if (strcmp(a, "--layout") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: --layout requires a value for build\n");
+        return 2;
+      }
+      int lrc = set_layout_flag(argv[++i], "build");
+      if (lrc != 0) {
+        return lrc;
+      }
     } else if (strncmp(a, "--backend=", 10) == 0) {
       backend = a + 10;
     } else if (strcmp(a, "--backend") == 0) {
@@ -2279,6 +2323,20 @@ static int cmd_test(int argc, char **argv) {
         return 2;
       }
       force_direct = 1;
+    } else if (strncmp(a, "--layout=", 9) == 0) {
+      int lrc = set_layout_flag(a + 9, "test");
+      if (lrc != 0) {
+        return lrc;
+      }
+    } else if (strcmp(a, "--layout") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: --layout requires a value for test\n");
+        return 2;
+      }
+      int lrc = set_layout_flag(argv[++i], "test");
+      if (lrc != 0) {
+        return lrc;
+      }
     } else if (strcmp(a, "--filter") == 0) {
       if (i + 1 >= argc || argv[i + 1][0] == '\0') {
         fprintf(stderr, "lang: error: --filter requires a value for test\n");

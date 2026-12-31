@@ -11,6 +11,7 @@
 #include "../frontend/frontend.h"
 #include "../frontend/loader.h"
 #include "../ir/ir.h"
+#include "../ir/layout.h"
 #include "../ir/min_size.h"
 #include "../ir/optimize.h"
 #include "../ir/verify.h"
@@ -223,6 +224,15 @@ static int compile_to_ir_opts(const char *path, int opt_level, int json,
   lang_ir_issues_free(&issues);
   lang_ir_module_set_source_path(irm, path);
   lang_ir_issues_init(&issues);
+  if (lang_ir_get_layout_mode() != LANG_IR_LAYOUT_DECL) {
+    if (lang_ir_layout_module(irm, lang_ir_get_layout_mode(), &issues,
+                              NULL) != 0) {
+      int drc = print_issues(&issues, path, json);
+      lang_ir_issues_free(&issues);
+      lang_ir_module_free(irm);
+      return drc != 0 ? drc : 1;
+    }
+  }
   if (lang_ir_verify_module(irm, &issues) != 0) {
     int drc = print_issues(&issues, path, json);
     lang_ir_issues_free(&issues);
@@ -2749,6 +2759,15 @@ int lang_run_native_test_item(const LangModule *mod, const char *path,
   lang_ir_issues_free(&issues);
   lang_ir_module_set_source_path(irm, path);
   lang_ir_issues_init(&issues);
+  if (lang_ir_get_layout_mode() != LANG_IR_LAYOUT_DECL) {
+    if (lang_ir_layout_module(irm, lang_ir_get_layout_mode(), &issues,
+                              NULL) != 0) {
+      int drc = print_issues(&issues, path, json);
+      lang_ir_issues_free(&issues);
+      lang_ir_module_free(irm);
+      return drc != 0 ? drc : 1;
+    }
+  }
   if (lang_ir_verify_module(irm, &issues) != 0) {
     int drc = print_issues(&issues, path, json);
     lang_ir_issues_free(&issues);
