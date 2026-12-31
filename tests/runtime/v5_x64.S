@@ -31,6 +31,8 @@
     .ascii "shutdown-ok\n"
 .Lstr_worksteal_ok:
     .ascii "worksteal-ok\n"
+.Lstr_bounded_ok:
+    .ascii "bounded-ok\n"
 
 .section .text
 .globl _start
@@ -51,6 +53,8 @@ _start:
     je .Lmode_shutdown
     cmpl $0x77, %eax           /* 'w' work stealing/stress */
     je .Lmode_worksteal
+    cmpl $0x62, %eax           /* 'b' bounded/blocked/timer/cancel */
+    je .Lmode_bounded
     jmp .Lusage
 
 .Lsuccess:
@@ -184,6 +188,22 @@ shutdown_worker:
     xorl %edi, %edi
     call lang_rt_task_scheduler_shutdown
     movq %rax, shutdown_result(%rip)
+    ret
+
+block_mutex_worker:
+    movq $1, block_ready(%rip)
+    movq block_mutex(%rip), %rdi
+    call lang_rt_mutex_lock
+    movq %rax, block_result(%rip)
+    testq %rax, %rax
+    jnz .Lbmw_done
+    movq block_mutex(%rip), %rdi
+    call lang_rt_mutex_unlock
+.Lbmw_done:
+    ret
+
+grow_inc_worker:
+    lock addq $1, grow_counter(%rip)
     ret
 
 timer_cb:
@@ -1209,6 +1229,213 @@ timer_cb:
     popq %rbx
     jmp .Lsuccess
 
+
+/* ===================================================================== */
+/* Mode b: blocked-pool timer/cancel/growth behavior                     */
+/* ===================================================================== */
+.Lmode_bounded:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    /* Phase 1: dedicated timer thread fires while the only worker is
+     * blocked in chan_recv (no worker polling/timed futex needed). */
+    movq $1, %rdi
+    call lang_rt_task_scheduler_init
+    testq %rax, %rax
+    jnz .Lfail
+    movl $1, %edi
+    call lang_rt_chan_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, recv_chan(%rip)
+    movq $0, recv_ready(%rip)
+    movq $0, recv_result(%rip)
+    leaq recv_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    leaq recv_ready(%rip), %rdi
+    movl $1, %esi
+    call wait_ge
+    testq %rax, %rax
+    jz .Lfail
+    movl $15000000, %edi
+    call lang_rt_sleep_ns       /* give worker time to park in futex */
+    movq $0, timer_counter(%rip)
+    leaq timer_cb(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_timer_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r13
+    movq %r13, %rdi
+    movl $15000000, %esi
+    call lang_rt_timer_arm
+    testq %rax, %rax
+    jnz .Lfail
+    leaq timer_counter(%rip), %rdi
+    movl $1, %esi
+    call wait_ge
+    testq %rax, %rax
+    jz .Lfail
+    cmpq $1, timer_counter(%rip)
+    jne .Lfail
+    cmpq $1, recv_ready(%rip)
+    jne .Lfail
+    movq recv_chan(%rip), %rdi
+    call lang_rt_chan_close
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    movq recv_chan(%rip), %rdi
+    call lang_rt_chan_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r13, %rdi
+    call lang_rt_timer_destroy
+    testq %rax, %rax
+    jnz .Lfail
+
+    /* Phase 2: cooperative cancel of a task blocked on a mutex wakes
+     * promptly (targeted futex wake) and returns -ECANCELED. */
+    call lang_rt_mutex_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, block_mutex(%rip)
+    movq $0, block_ready(%rip)
+    movq $0, block_result(%rip)
+    movq block_mutex(%rip), %rdi
+    call lang_rt_mutex_lock
+    testq %rax, %rax
+    jnz .Lfail
+    leaq block_mutex_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    leaq block_ready(%rip), %rdi
+    movl $1, %esi
+    call wait_ge
+    testq %rax, %rax
+    jz .Lfail
+    movl $5000000, %edi
+    call lang_rt_sleep_ns
+    call lang_rt_monotonic_ns
+    movq %rax, %r14
+    movq %r12, %rdi
+    call lang_rt_task_cancel
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_task_join
+    cmpq $-125, %rax
+    jne .Lfail
+    call lang_rt_monotonic_ns
+    subq %r14, %rax
+    cmpq $50000000, %rax       /* < 50 ms bound (direct wake) */
+    jae .Lfail
+    cmpq $-125, block_result(%rip)
+    jne .Lfail
+    movq block_mutex(%rip), %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    movq block_mutex(%rip), %rdi
+    call lang_rt_mutex_destroy
+    testq %rax, %rax
+    jnz .Lfail
+
+    /* Phase 3: bounded-pool blocking caveat. With 1 configured worker,
+     * spawn a task that blocks on a mutex, then another runnable task;
+     * the runtime grows one helper worker so the runnable task completes
+     * while the first worker stays blocked. */
+    call lang_rt_mutex_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, block_mutex(%rip)
+    movq $0, block_ready(%rip)
+    movq $0, block_result(%rip)
+    movq $0, grow_counter(%rip)
+    movq block_mutex(%rip), %rdi
+    call lang_rt_mutex_lock
+    testq %rax, %rax
+    jnz .Lfail
+    leaq block_mutex_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    leaq block_ready(%rip), %rdi
+    movl $1, %esi
+    call wait_ge
+    testq %rax, %rax
+    jz .Lfail
+    movl $5000000, %edi
+    call lang_rt_sleep_ns
+    leaq grow_inc_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r13
+    leaq grow_counter(%rip), %rdi
+    movl $1, %esi
+    call wait_ge
+    testq %rax, %rax
+    jz .Lfail
+    cmpq $1, grow_counter(%rip)
+    jne .Lfail
+    leaq stats_buf(%rip), %rdi
+    movl $96, %esi
+    call lang_rt_task_scheduler_stats
+    testq %rax, %rax
+    jnz .Lfail
+    movq stats_buf+8(%rip), %rax
+    cmpq $2, %rax
+    jb .Lfail
+    cmpq $64, %rax
+    ja .Lfail
+    movq block_mutex(%rip), %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r13, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    movq block_mutex(%rip), %rdi
+    call lang_rt_mutex_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    xorl %edi, %edi
+    call lang_rt_task_scheduler_shutdown
+    testq %rax, %rax
+    jnz .Lfail
+
+    leaq .Lstr_bounded_ok(%rip), %rdi
+    movl $11, %esi
+    call lang_rt_print_str
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    jmp .Lsuccess
+
 .section .bss
 .align 8
 steal_counter:     .zero 8
@@ -1231,5 +1458,9 @@ delayed_counter:   .zero 8
 shutdown_result:   .zero 8
 timer_counter:     .zero 8
 stats_buf:         .zero 96
+block_mutex:       .zero 8
+block_ready:       .zero 8
+block_result:      .zero 8
+grow_counter:      .zero 8
 
 .section .note.GNU-stack,"",@progbits

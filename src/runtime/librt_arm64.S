@@ -99,6 +99,8 @@
 .equ TCB_DEADLINE, 112
 .equ TCB_DELAY_NEXT, 120
 .equ TCB_JOIN_WAITERS, 128
+.equ TCB_BLOCKED, 132       /* u32: worker TCB currently blocked in a wait */
+.equ TCB_WAIT_ADDR, 136     /* u64: futex address currently parked on */
 .equ TCB_TASK_STRUCT_BYTES, 144
 .equ TCB_FRAMES, 128
 .equ TCB_PAGE_BYTES, 4096
@@ -326,6 +328,10 @@ lang_rt_sched_wake:
     .zero 4
 lang_rt_sched_sleepers:
     .zero 4
+lang_rt_sched_timer_wake:
+    .zero 4
+lang_rt_sched_blocked_workers:
+    .zero 4
 lang_rt_sched_idle:
     .zero 4
 lang_rt_sched_stack_lock:
@@ -378,6 +384,9 @@ lang_rt_sched_tcb_cached:
 .balign 8
 lang_rt_sched_worker_tcbs:
     .zero 512
+.balign 8
+lang_rt_sched_timer_tcb:
+    .zero 8
 lang_rt_sched_rr_next:
     .zero 8
 /* Per-worker FIFO local run queues (work stealing) + global depth sum. */
@@ -1924,42 +1933,124 @@ ENDF lang_rt_sleep_ns
     ldr x0, =0x7fffffffffffffff
     ret
 
-/* .Lcancelled_now: x0 = current thread/task cancellation flag (0/1). */
-.Lcancelled_now:
+/* .Lcancel_tcb: x0 = TCB that owns cancellation for the current
+ * thread/task (active task TCB on a worker, else OS-thread TCB), or 0. */
+.Lcancel_tcb:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     bl .Lensure_tls
     mrs x1, tpidr_el0
-    cbz x1, .Lcn_zero
+    cbz x1, .Lct_none
     ldr x2, [x1, #TCB_TASK_CUR]
-    cbz x2, .Lcn_self
-    ldr w0, [x2, #TCB_CANCEL]
-    b .Lcn_done
-.Lcn_self:
-    ldr w0, [x1, #TCB_CANCEL]
-    b .Lcn_done
+    cbz x2, .Lct_self
+    mov x0, x2
+    b .Lct_done
+.Lct_self:
+    mov x0, x1
+    b .Lct_done
+.Lct_none:
+    mov x0, #0
+.Lct_done:
+    ldp x29, x30, [sp], #16
+    ret
+
+/* .Lcancelled_now: x0 = current thread/task cancellation flag (0/1). */
+.Lcancelled_now:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Lcancel_tcb
+    cbz x0, .Lcn_zero
+    ldr w0, [x0, #TCB_CANCEL]
+    ldp x29, x30, [sp], #16
+    ret
 .Lcn_zero:
     mov w0, #0
-.Lcn_done:
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Mark current scheduler worker as blocked and opportunistically grow the
+ * worker pool when all live workers are blocked with pending work.
+ * Returns x0 = worker TCB to unmark, or 0. */
+.Lblocked_worker_enter:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    bl .Lensure_tls
+    mrs x1, tpidr_el0
+    cbz x1, .Lbwe_none
+    ldr w2, [x1, #TCB_IS_WORKER]
+    cbz w2, .Lbwe_none
+    ldr x2, [x1, #TCB_TASK_CUR]
+    cbz x2, .Lbwe_none
+    mov x19, x1
+    add x0, x19, #TCB_BLOCKED
+    mov w1, #1
+    bl .Lxchg32
+    cbnz w0, .Lbwe_none
+    LOAD_ADDR x0, lang_rt_sched_blocked_workers
+    bl .Latomic_inc32
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    bl .Lmaybe_grow_workers_locked
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    mov x0, x19
+    b .Lbwe_done
+.Lbwe_none:
+    mov x0, #0
+.Lbwe_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* x0 = worker TCB previously marked blocked (or 0). */
+.Lblocked_worker_leave:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    cbz x0, .Lbwl_done
+    mov x19, x0
+    add x0, x19, #TCB_BLOCKED
+    stlr wzr, [x0]
+    LOAD_ADDR x0, lang_rt_sched_blocked_workers
+    bl .Latomic_dec32
+.Lbwl_done:
+    ldp x19, x20, [sp], #16
     ldp x29, x30, [sp], #16
     ret
 
 /* .Lwait_deadline: one bounded futex wait cycle.
  * x0 = futex address, w1 = expected u32, x2 = absolute monotonic deadline
  * (0x7fff... infinite), w3 = cancellable.  Returns 0 to retry predicate,
- * -ECANCELED, -ETIMEDOUT, or another negative errno. */
+ * -ECANCELED, -ETIMEDOUT, or another negative errno.  Cancellable waits
+ * publish their futex address in the cancellation TCB for a targeted wake
+ * by lang_rt_*_cancel, retaining a bounded poll slice as a safety net. */
 .Lwait_deadline:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     stp x19, x20, [sp, #-16]!
     stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
     mov x19, x0
     mov w20, w1
     mov x21, x2
     mov w22, w3
+    mov x23, #0
+    mov x24, #0
     cbz w22, .Lwd_no_cancel
-    bl .Lcancelled_now
-    cbnz w0, .Lwd_cancel
+    bl .Lcancel_tcb
+    cbz x0, .Lwd_no_cancel
+    mov x23, x0
+    add x0, x23, #TCB_WAIT_ADDR
+    stlr x19, [x0]
+    add x0, x23, #TCB_CANCEL
+    ldar w1, [x0]
+    cbnz w1, .Lwd_cancel_clear
+    b .Lwd_no_cancel
+.Lwd_cancel_clear:
+    str xzr, [x23, #TCB_WAIT_ADDR]
+    mov x0, #-ERR_ECANCELED
+    b .Lwd_done
 .Lwd_no_cancel:
     ldr x0, =0x7fffffffffffffff
     cmp x21, x0
@@ -1983,9 +2074,20 @@ ENDF lang_rt_sleep_ns
 .Lwd_inf_block:
     mov x2, #-1
 .Lwd_wait:
+    cbz w22, .Lwd_do_wait
+    bl .Lblocked_worker_enter
+    mov x24, x0
+.Lwd_do_wait:
     mov x0, x19
     mov w1, w20
     bl lang_rt_futex_wait
+    mov x20, x0
+    cbz x23, .Lwd_clear_done
+    str xzr, [x23, #TCB_WAIT_ADDR]
+.Lwd_clear_done:
+    mov x0, x24
+    bl .Lblocked_worker_leave
+    mov x0, x20
     cmp x0, #0
     b.ge .Lwd_retry
     cmn x0, #ERR_EAGAIN
@@ -2000,10 +2102,11 @@ ENDF lang_rt_sleep_ns
     b .Lwd_done
 .Lwd_timedout:
     mov x0, #-ERR_ETIMEDOUT
-    b .Lwd_done
-.Lwd_cancel:
-    mov x0, #-ERR_ECANCELED
 .Lwd_done:
+    cbz x23, .Lwd_done_ret
+    str xzr, [x23, #TCB_WAIT_ADDR]
+.Lwd_done_ret:
+    ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x19, x20, [sp], #16
     ldp x29, x30, [sp], #16
@@ -4544,6 +4647,11 @@ ENDF lang_rt_task_yield
     add x0, x19, #TCB_CANCEL
     mov w1, #1
     bl .Lxchg32
+    add x0, x19, #TCB_WAIT_ADDR
+    ldar x0, [x0]
+    cbz x0, .Lcancel_no_wake
+    bl .Lfutex_wake_all
+.Lcancel_no_wake:
     mov x0, x19
     LOAD_ADDR x1, .Lfree_tcb_obj
     bl .Lobj_release
@@ -4972,34 +5080,26 @@ ENDF lang_rt_task_cancelled
     str x5, [x1]
     str xzr, [x20, #TCB_NEXT]
     b .Lwl_run_task
+/* No runnable task: sleep on the scheduler wake futex. Delayed tasks and
+     * timers are serviced by the dedicated timer thread. */
 .Lwl_check_delay:
-    LOAD_ADDR x1, lang_rt_sched_delay_head
-    ldr x2, [x1]
-    cbz x2, .Lwl_check_timers
-    bl .Lmonotonic_ns
-    mov x21, x0
-    LOAD_ADDR x1, lang_rt_sched_delay_head
-    ldr x20, [x1]
-    cbz x20, .Lwl_check_timers
-    ldr x2, [x20, #TCB_DEADLINE]
-    cmp x21, x2
-    b.lo .Lwl_check_timers
-    ldr x2, [x20, #TCB_DELAY_NEXT]
-    str x2, [x1]
-    cbnz x2, .Lwl_dpoped
-    LOAD_ADDR x3, lang_rt_sched_delay_tail
-    str xzr, [x3]
-.Lwl_dpoped:
-    LOAD_ADDR x1, lang_rt_sched_delay_depth
-    ldr x2, [x1]
-    sub x2, x2, #1
-    str x2, [x1]
-    str xzr, [x20, #TCB_DELAY_NEXT]
-    LOAD_ADDR x1, lang_rt_sched_active
-    ldr x2, [x1]
-    add x2, x2, #1
-    str x2, [x1]
-    b .Lwl_run_task
+    LOAD_ADDR x1, lang_rt_sched_wake
+    ldr w24, [x1]
+    LOAD_ADDR x1, lang_rt_sched_sleepers
+    ldr w2, [x1]
+    add w2, w2, #1
+    str w2, [x1]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    LOAD_ADDR x0, lang_rt_sched_wake
+    mov w1, w24
+    mov x2, #-1
+    bl lang_rt_futex_wait
+    LOAD_ADDR x1, lang_rt_sched_sleepers
+    mov x0, x1
+    bl .Latomic_dec32
+    b .Lwl_retry
+
 .Lwl_run_task:
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_unlock
@@ -5051,116 +5151,298 @@ ENDF lang_rt_task_cancelled
     LOAD_ADDR x1, .Lfree_tcb_obj
     bl .Lobj_release
     b .Lwl_retry
-.Lwl_check_timers:
-    LOAD_ADDR x1, lang_rt_sched_timer_head
+.Lwl_exit_locked:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* ---- Dedicated timer thread ----------------------------------------- */
+/* r0 = task TCB; scheduler lock held. Enqueue on round-robin local FIFO. */
+.Lqueue_task_locked:
+    LOAD_ADDR x1, lang_rt_sched_rr_next
     ldr x2, [x1]
-    cbnz x2, .Lwl_timers_exist
-    LOAD_ADDR x1, lang_rt_sched_delay_head
-    ldr x2, [x1]
-    cbz x2, .Lwl_wait_none
-    bl .Lmonotonic_ns
-    mov x21, x0
-    LOAD_ADDR x1, lang_rt_sched_delay_head
-    ldr x2, [x1]
-    ldr x23, [x2, #TCB_DEADLINE]
-    cmp x23, x21
-    b.ls .Lwl_wait_retry_now
-    sub x23, x23, x21
-    b .Lwl_wait_common
-.Lwl_timers_exist:
-    bl .Lmonotonic_ns
-    mov x21, x0
-    LOAD_ADDR x1, lang_rt_sched_timer_head
-    ldr x20, [x1]
-    mov x22, #0
-    ldr x23, =0x7fffffffffffffff
-.Lwl_timer_scan:
-    cbz x20, .Lwl_timer_scan_done
-    ldr x24, [x20, #TIMER_DEADLINE]
-    cmp x24, x23
-    b.hs .Lwl_timer_next
-    mov x23, x24
-    cmp x21, x24
-    b.lo .Lwl_timer_next
-    mov x22, x20
-.Lwl_timer_next:
-    ldr x20, [x20, #TIMER_NEXT]
-    b .Lwl_timer_scan
-.Lwl_timer_scan_done:
-    cbz x22, .Lwl_have_deadline
-    mov x20, x22
+    add x3, x2, #1
+    str x3, [x1]
+    LOAD_ADDR x1, lang_rt_sched_live_workers
+    ldr x3, [x1]
+    cbz x3, .Lqtl_idx0
+    udiv x4, x2, x3
+    msub x2, x4, x3, x2
+    b .Lqtl_have
+.Lqtl_idx0:
+    mov x2, #0
+.Lqtl_have:
+    lsl x2, x2, #3
+    str xzr, [x0, #TCB_NEXT]
+    LOAD_ADDR x1, lang_rt_sched_lq_tail
+    ldr x3, [x1, x2]
+    cbz x3, .Lqtl_empty
+    str x0, [x3, #TCB_NEXT]
+    str x0, [x1, x2]
+    b .Lqtl_queued
+.Lqtl_empty:
+    LOAD_ADDR x1, lang_rt_sched_lq_head
+    str x0, [x1, x2]
+    LOAD_ADDR x1, lang_rt_sched_lq_tail
+    str x0, [x1, x2]
+.Lqtl_queued:
+    LOAD_ADDR x1, lang_rt_sched_lq_depth
+    ldr x3, [x1, x2]
+    add x3, x3, #1
+    str x3, [x1, x2]
+    LOAD_ADDR x1, lang_rt_sched_queue_depth
+    ldr x3, [x1]
+    add x3, x3, #1
+    str x3, [x1]
+    ret
+
+/* Create dedicated timer thread. Scheduler lock held.
+ * Returns x0 = 0 or negative errno. */
+.Ltimer_thread_create:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x0, #TCB_PAGE_BYTES
+    bl .Lmmap_zero
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Lttc_fail
+    mov x19, x0
+    ldr x0, =THREAD_STACK_TOTAL
+    bl .Lmmap_zero
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Lttc_stack_fail
+    mov x20, x0
     mov x0, x20
+    mov x1, #PAGE_BYTES
+    mov w2, #PROT_NONE
+    mov x8, #SYS_MPROTECT
+    svc #0
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Lttc_mprot_fail
+    mov x1, #1
+    str x1, [x19, #OBJ_REF]
+    str x19, [x19, #TCB_SELF]
+    str xzr, [x19, #TCB_ENTRY]
+    str xzr, [x19, #TCB_ARG]
+    str x20, [x19, #TCB_STACK_MAP]
+    ldr x1, =THREAD_STACK_TOTAL
+    str x1, [x19, #TCB_STACK_MAP_SIZE]
+    add x1, x20, #PAGE_BYTES
+    str x1, [x19, #TCB_STACK_BASE]
+    mov x1, #THREAD_STACK_BYTES
+    str x1, [x19, #TCB_STACK_SIZE]
+    str wzr, [x19, #TCB_STATE]
+    str wzr, [x19, #TCB_CANCEL]
+    str wzr, [x19, #TCB_TID]
+    str wzr, [x19, #TCB_EXIT_CANCEL]
+    str wzr, [x19, #TCB_IS_TASK]
+    mov w1, #1
+    str w1, [x19, #TCB_IS_WORKER]
+    str xzr, [x19, #TCB_FRAME_COUNT]
+    str xzr, [x19, #TCB_TASK_CUR]
+    str xzr, [x19, #TCB_NEXT]
+    str xzr, [x19, #TCB_DEADLINE]
+    str xzr, [x19, #TCB_DELAY_NEXT]
+    str wzr, [x19, #TCB_JOIN_WAITERS]
+    str wzr, [x19, #TCB_BLOCKED]
+    str xzr, [x19, #TCB_WAIT_ADDR]
+    add x23, x20, #THREAD_STACK_TOTAL
+    mov x1, #-16
+    and x23, x23, x1
+    sub x23, x23, #16
+    str x19, [x23]
+    bl .Lensure_tls
+    mov x0, x23
+    mov x1, x19
+    bl .Lclone_thread
+    cbz x0, .Ltimer_child
+    tbnz x0, #63, .Lttc_clone_fail
+    LOAD_ADDR x1, lang_rt_sched_timer_tcb
+    str x19, [x1]
+    mov x0, #0
+    b .Lttc_done
+.Lttc_clone_fail:
+    mov x22, x0
+    mov x0, x20
+    ldr x1, =THREAD_STACK_TOTAL
+    bl .Lmunmap
+    b .Lttc_free_tcb
+.Lttc_mprot_fail:
+    mov x22, x0
+    mov x0, x20
+    ldr x1, =THREAD_STACK_TOTAL
+    bl .Lmunmap
+    b .Lttc_free_tcb
+.Lttc_stack_fail:
+    mov x22, x0
+.Lttc_free_tcb:
+    mov x0, x19
+    mov x1, #TCB_PAGE_BYTES
+    bl .Lmunmap
+    mov x0, x22
+    b .Lttc_done
+.Lttc_fail:
+    /* x0 already negative errno */
+.Lttc_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Timer thread child entry: tcb pointer stored at [sp]. */
+.Ltimer_child:
+    ldr x19, [sp]
+    add sp, sp, #16
+    mov x29, xzr
+    mov x8, #SYS_GETTID
+    svc #0
+    str w0, [x19, #TCB_TID]
+    mov x0, x19
+    bl .Ltimer_loop
+    add x0, x19, #TCB_STATE
+    mov w1, #1
+    bl .Lxchg32
+    add x0, x19, #TCB_STATE
+    bl .Lfutex_wake_all
+    mov x0, #0
+    mov x8, #SYS_EXIT
+    svc #0
+    b .
+
+/* Timer thread body. x0 = timer thread TCB. */
+.Ltimer_loop:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+.Ltl_retry:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_shutdown
+    ldr w2, [x1]
+    cbnz w2, .Ltl_exit_locked
+    bl .Lmonotonic_ns
+    tbnz x0, #63, .Ltl_time_err
+    mov x19, x0
+.Ltl_promote:
+    LOAD_ADDR x1, lang_rt_sched_delay_head
+    ldr x25, [x1]
+    cbz x25, .Ltl_promote_done
+    ldr x2, [x25, #TCB_DEADLINE]
+    cmp x19, x2
+    b.lo .Ltl_promote_done
+    ldr x2, [x25, #TCB_DELAY_NEXT]
+    str x2, [x1]
+    cbnz x2, .Ltl_dpoped
+    LOAD_ADDR x3, lang_rt_sched_delay_tail
+    str xzr, [x3]
+.Ltl_dpoped:
+    LOAD_ADDR x1, lang_rt_sched_delay_depth
+    ldr x2, [x1]
+    sub x2, x2, #1
+    str x2, [x1]
+    str xzr, [x25, #TCB_DELAY_NEXT]
+    mov x0, x25
+    bl .Lqueue_task_locked
+    LOAD_ADDR x1, lang_rt_sched_wake
+    ldr w2, [x1]
+    add w2, w2, #1
+    str w2, [x1]
+    b .Ltl_promote
+.Ltl_promote_done:
+    bl .Lmaybe_grow_workers_locked
+    ldr x20, =0x7fffffffffffffff
+    mov x21, #0
+    LOAD_ADDR x1, lang_rt_sched_timer_head
+    ldr x25, [x1]
+.Ltl_tscan:
+    cbz x25, .Ltl_tscan_done
+    ldr x2, [x25, #TIMER_DEADLINE]
+    cmp x2, x20
+    b.hs .Ltl_tnext
+    mov x20, x2
+    cmp x19, x2
+    b.lo .Ltl_tnext
+    mov x21, x25
+.Ltl_tnext:
+    ldr x25, [x25, #TIMER_NEXT]
+    b .Ltl_tscan
+.Ltl_tscan_done:
+    cbz x21, .Ltl_no_due
+    mov x25, x21
+    mov x0, x25
     bl .Ltimers_unlink_locked
     LOAD_ADDR x1, lang_rt_sched_timer_armed
     ldr x2, [x1]
     sub x2, x2, #1
     str x2, [x1]
     mov w2, #TIMER_RUNNING
-    str w2, [x20, #TIMER_STATE]
-    mov x0, x20
+    str w2, [x25, #TIMER_STATE]
+    mov x0, x25
     bl .Lref_inc
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_unlock
-    mov x0, x20
+    mov x0, x25
     bl .Lworker_run_timer
-    b .Lwl_retry
-.Lwl_have_deadline:
+    b .Ltl_retry
+.Ltl_no_due:
     LOAD_ADDR x1, lang_rt_sched_delay_head
     ldr x2, [x1]
-    cbz x2, .Lwl_min_delay_done
-    ldr x24, [x2, #TCB_DEADLINE]
-    cmp x24, x23
-    b.hs .Lwl_min_delay_done
-    mov x23, x24
-.Lwl_min_delay_done:
-    ldr x24, =0x7fffffffffffffff
-    cmp x23, x24
-    b.eq .Lwl_wait_timeout_inf
-    cmp x23, x21
-    b.ls .Lwl_wait_retry_now
-    sub x23, x23, x21
-    b .Lwl_wait_common
-.Lwl_wait_retry_now:
-    LOAD_ADDR x0, lang_rt_sched_lock
-    bl .Lspin_unlock
-    b .Lwl_retry
-.Lwl_wait_timeout_inf:
-    mov x23, #-1
-.Lwl_wait_common:
-    LOAD_ADDR x1, lang_rt_sched_wake
+    cbz x2, .Ltl_min_done
+    ldr x3, [x2, #TCB_DEADLINE]
+    cmp x3, x20
+    b.hs .Ltl_min_done
+    mov x20, x3
+.Ltl_min_done:
+    ldr x3, =0x7fffffffffffffff
+    cmp x20, x3
+    b.eq .Ltl_wait_inf
+    cmp x20, x19
+    b.ls .Ltl_retry_now
+    sub x22, x20, x19
+    b .Ltl_do_wait
+.Ltl_wait_inf:
+    mov x22, #-1
+.Ltl_do_wait:
+    LOAD_ADDR x1, lang_rt_sched_timer_wake
+    ldr w23, [x1]
+    LOAD_ADDR x1, lang_rt_sched_sleepers
     ldr w24, [x1]
-    LOAD_ADDR x1, lang_rt_sched_sleepers
-    ldr w2, [x1]
-    add w2, w2, #1
-    str w2, [x1]
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_unlock
+    cbz w24, .Ltl_no_sched_wake
     LOAD_ADDR x0, lang_rt_sched_wake
-    mov w1, w24
-    mov x2, x23
+    bl .Lfutex_wake_all
+.Ltl_no_sched_wake:
+    LOAD_ADDR x0, lang_rt_sched_timer_wake
+    mov w1, w23
+    mov x2, x22
     bl lang_rt_futex_wait
-    LOAD_ADDR x1, lang_rt_sched_sleepers
-    mov x0, x1
-    bl .Latomic_dec32
-    b .Lwl_retry
-.Lwl_wait_none:
-    LOAD_ADDR x1, lang_rt_sched_wake
-    ldr w24, [x1]
-    LOAD_ADDR x1, lang_rt_sched_sleepers
-    ldr w2, [x1]
-    add w2, w2, #1
-    str w2, [x1]
+    b .Ltl_retry
+.Ltl_retry_now:
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_unlock
-    LOAD_ADDR x0, lang_rt_sched_wake
-    mov w1, w24
-    mov x2, #-1
-    bl lang_rt_futex_wait
-    LOAD_ADDR x1, lang_rt_sched_sleepers
-    mov x0, x1
-    bl .Latomic_dec32
-    b .Lwl_retry
-.Lwl_exit_locked:
+    b .Ltl_retry
+.Ltl_time_err:
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    ldr x0, =1000000
+    bl lang_rt_sleep_ns
+    b .Ltl_retry
+.Ltl_exit_locked:
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_unlock
     ldp x25, x26, [sp], #16
@@ -5265,6 +5547,39 @@ ENDF lang_rt_task_cancelled
 .Ltul_done:
     ret
 
+/* Worker-pool growth for blocking tasks. Scheduler lock held. */
+.Lmaybe_grow_workers_locked:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, lang_rt_sched_started
+    ldr w2, [x1]
+    cbz w2, .Lmgwl_done
+    LOAD_ADDR x1, lang_rt_sched_stopping
+    ldr w2, [x1]
+    cbnz w2, .Lmgwl_done
+    LOAD_ADDR x1, lang_rt_sched_shutdown
+    ldr w2, [x1]
+    cbnz w2, .Lmgwl_done
+    LOAD_ADDR x1, lang_rt_sched_live_workers
+    ldr x19, [x1]
+    cbz x19, .Lmgwl_done
+    cmp x19, #TASK_MAX_WORKERS
+    b.hs .Lmgwl_done
+    LOAD_ADDR x1, lang_rt_sched_blocked_workers
+    ldr w2, [x1]
+    cmp x2, x19
+    b.lo .Lmgwl_done
+    LOAD_ADDR x1, lang_rt_sched_queue_depth
+    ldr x2, [x1]
+    cbz x2, .Lmgwl_done
+    mov x0, x19
+    bl .Lworker_create
+.Lmgwl_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
 /* Ensure the worker pool is running. Scheduler lock must be held.
  * Returns x0 = 0 or negative errno. */
 .Lsched_ensure_locked:
@@ -5313,9 +5628,13 @@ ENDF lang_rt_task_cancelled
     str w2, [x1]
     LOAD_ADDR x1, lang_rt_sched_sleepers
     str wzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_blocked_workers
+    str wzr, [x1]
     LOAD_ADDR x1, lang_rt_sched_live_workers
     str xzr, [x1]
     LOAD_ADDR x1, lang_rt_sched_rr_next
+    str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_timer_tcb
     str xzr, [x1]
     LOAD_ADDR x1, lang_rt_sched_lq_head
     mov x2, #0
@@ -5326,6 +5645,8 @@ ENDF lang_rt_task_cancelled
     add x2, x2, #1
     b .Lsel_clr_lq
 .Lsel_clr_lq_done:
+    bl .Ltimer_thread_create
+    tbnz x0, #63, .Lsel_create_fail
     mov x20, #0
 .Lsel_loop:
     cmp x20, x19
@@ -5535,10 +5856,14 @@ ENDF lang_rt_task_spawn_delayed
     add x2, x2, #1
     str x2, [x1]
 .Ltsc_committed:
+    cbnz x21, .Ltsc_no_grow
+    bl .Lmaybe_grow_workers_locked
+.Ltsc_no_grow:
     LOAD_ADDR x1, lang_rt_sched_tasks_submitted
     ldr x2, [x1]
     add x2, x2, #1
     str x2, [x1]
+    cbnz x21, .Ltsc_delayed_notify
     LOAD_ADDR x1, lang_rt_sched_wake
     ldr w2, [x1]
     add w2, w2, #1
@@ -5549,13 +5874,18 @@ ENDF lang_rt_task_spawn_delayed
     bl .Lspin_unlock
     cbz w24, .Ltsc_no_wake
     LOAD_ADDR x0, lang_rt_sched_wake
-    cbnz x21, .Ltsc_wake_all
     mov w1, #1
-    b .Ltsc_wake_call
-.Ltsc_wake_all:
-    MOV_MAX_W x1
-.Ltsc_wake_call:
     bl lang_rt_futex_wake
+    b .Ltsc_no_wake
+.Ltsc_delayed_notify:
+    LOAD_ADDR x1, lang_rt_sched_timer_wake
+    ldr w2, [x1]
+    add w2, w2, #1
+    str w2, [x1]
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    LOAD_ADDR x0, lang_rt_sched_timer_wake
+    bl .Lfutex_wake_all
 .Ltsc_no_wake:
     mov x0, x23
     b .Ltsc_done
@@ -5810,10 +6140,24 @@ DEFUN lang_rt_task_scheduler_shutdown
     ldr w2, [x1]
     add w2, w2, #1
     str w2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_timer_wake
+    ldr w2, [x1]
+    add w2, w2, #1
+    str w2, [x1]
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_unlock
     LOAD_ADDR x0, lang_rt_sched_wake
     bl .Lfutex_wake_all
+    LOAD_ADDR x0, lang_rt_sched_timer_wake
+    bl .Lfutex_wake_all
+    LOAD_ADDR x1, lang_rt_sched_timer_tcb
+    ldr x24, [x1]
+    cbz x24, .Lsh_join_start
+    mov x0, x24
+    bl .Lworker_stop_join
+    LOAD_ADDR x1, lang_rt_sched_timer_tcb
+    str xzr, [x1]
+.Lsh_join_start:
     mov x23, #0
 .Lsh_join_loop:
     cmp x23, #TASK_MAX_WORKERS
@@ -5842,6 +6186,8 @@ DEFUN lang_rt_task_scheduler_shutdown
     LOAD_ADDR x1, lang_rt_sched_live_workers
     str xzr, [x1]
     LOAD_ADDR x1, lang_rt_sched_sleepers
+    str wzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_blocked_workers
     str wzr, [x1]
     LOAD_ADDR x1, lang_rt_sched_queue_head
     str xzr, [x1]
@@ -5993,16 +6339,13 @@ DEFUN lang_rt_timer_arm
     str x2, [x20, #TIMER_NEXT]
     str x20, [x1]
 .Lta_armed_ok:
-    LOAD_ADDR x1, lang_rt_sched_wake
+    LOAD_ADDR x1, lang_rt_sched_timer_wake
     ldr w2, [x1]
     add w2, w2, #1
     str w2, [x1]
-    LOAD_ADDR x1, lang_rt_sched_sleepers
-    ldr w19, [x1]
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_unlock
-    cbz w19, .Lta_no_wake
-    LOAD_ADDR x0, lang_rt_sched_wake
+    LOAD_ADDR x0, lang_rt_sched_timer_wake
     bl .Lfutex_wake_all
 .Lta_no_wake:
     mov x22, #0

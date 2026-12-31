@@ -101,6 +101,8 @@
 .equ TCB_DEADLINE, 112      /* u64: delayed-task deadline (monotonic ns) */
 .equ TCB_DELAY_NEXT, 120    /* u64: delayed-task list link */
 .equ TCB_JOIN_WAITERS, 128  /* u32 atomic waiter count for task join */
+.equ TCB_BLOCKED, 132       /* u32: worker TCB currently blocked in a wait */
+.equ TCB_WAIT_ADDR, 136     /* u64: futex address currently parked on */
 .equ TCB_TASK_STRUCT_BYTES, 144
 .equ TCB_FRAMES, 128        /* 256 * 8 pointer entries (thread/worker TCB) */
 .equ TCB_PAGE_BYTES, 4096
@@ -309,6 +311,10 @@ lang_rt_sched_wake:
     .zero 4
 lang_rt_sched_sleepers:
     .zero 4
+lang_rt_sched_timer_wake:
+    .zero 4
+lang_rt_sched_blocked_workers:
+    .zero 4
 lang_rt_sched_idle:
     .zero 4
 lang_rt_sched_stack_lock:
@@ -361,6 +367,8 @@ lang_rt_sched_tcb_cached:
 .align 8
 lang_rt_sched_worker_tcbs:
     .zero 512
+lang_rt_sched_timer_tcb:
+    .zero 8
 lang_rt_sched_rr_next:
     .zero 8
 /* Per-worker FIFO local run queues (work stealing) + global depth sum. */
@@ -2041,22 +2049,34 @@ lang_rt_sleep_ns:
     movabsq $WAIT_DEADLINE_INFINITE, %rax
     ret
 
-/* .Lcancelled_now: returns eax = current thread/task cancellation flag.
- * Preserves rdi/rsi; clobbers rax, rcx, r11. */
-.Lcancelled_now:
+/* .Lcancel_tcb: returns rax = TCB that owns cancellation for current
+ * thread/task (the active task TCB on a worker, else the OS-thread TCB),
+ * or 0 when TLS is not initialized.  Preserves rdi/rsi; clobbers rax/rcx/r11. */
+.Lcancel_tcb:
     subq $8, %rsp
     call .Lensure_tls
     movq %fs:8, %rax
     testq %rax, %rax
-    jz .Lcn_zero
-    /* A worker executing a task observes that task's cancellation flag. */
+    jz .Lct_none
     movq TCB_TASK_CUR(%rax), %rcx
     testq %rcx, %rcx
-    jz .Lcn_self
-    movl TCB_CANCEL(%rcx), %eax
+    jz .Lct_done
+    movq %rcx, %rax
+.Lct_done:
     addq $8, %rsp
     ret
-.Lcn_self:
+.Lct_none:
+    xorl %eax, %eax
+    addq $8, %rsp
+    ret
+
+/* .Lcancelled_now: returns eax = current thread/task cancellation flag.
+ * Preserves rdi/rsi; clobbers rax/rcx/r11. */
+.Lcancelled_now:
+    subq $8, %rsp
+    call .Lcancel_tcb
+    testq %rax, %rax
+    jz .Lcn_zero
     movl TCB_CANCEL(%rax), %eax
     addq $8, %rsp
     ret
@@ -2065,29 +2085,90 @@ lang_rt_sleep_ns:
     addq $8, %rsp
     ret
 
+/* Mark the current scheduler worker as blocked and opportunistically grow
+ * the worker pool if all live workers are blocked with runnable work
+ * pending.  Returns rax = worker TCB to unmark, or 0.  Preserves all
+ * callee-saved registers; clobbers caller-saved. */
+.Lblocked_worker_enter:
+    pushq %rbx
+    pushq %r12
+    subq $8, %rsp
+    movq %fs:8, %rbx
+    testq %rbx, %rbx
+    jz .Lbwe_none
+    cmpl $0, TCB_IS_WORKER(%rbx)
+    je .Lbwe_none
+    cmpq $0, TCB_TASK_CUR(%rbx)
+    je .Lbwe_none
+    movl $1, %eax
+    xchgl %eax, TCB_BLOCKED(%rbx)
+    testl %eax, %eax
+    jnz .Lbwe_none
+    lock incl lang_rt_sched_blocked_workers(%rip)
+    movq %rbx, %r12
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    call .Lmaybe_grow_workers_locked
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %r12, %rax
+    jmp .Lbwe_done
+.Lbwe_none:
+    xorl %eax, %eax
+.Lbwe_done:
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+
+/* rdi = worker TCB previously marked blocked (or 0). */
+.Lblocked_worker_leave:
+    testq %rdi, %rdi
+    jz .Lbwl_done
+    xorl %eax, %eax
+    xchgl %eax, TCB_BLOCKED(%rdi)
+    lock decl lang_rt_sched_blocked_workers(%rip)
+.Lbwl_done:
+    ret
+
 /* .Lwait_deadline: one bounded futex wait cycle.
  *   rdi = futex address, esi = expected u32, rdx = absolute monotonic
  *   deadline (WAIT_DEADLINE_INFINITE for no timeout), ecx = cancellable.
  * Returns 0 to retry the caller's predicate loop, -ECANCELED if the
  * current thread/task cancellation flag was observed, -ETIMEDOUT when
  * the deadline passed, or another negative errno (clock/futex failure).
- * Infinite cancellable waits sleep in WAIT_POLL_NS slices so cancellation
- * is observed promptly. */
+ * Cancellable waits register their futex address in the cancellation TCB
+ * so lang_rt_*_cancel can issue an immediate targeted futex wake; a
+ * bounded WAIT_POLL_NS safety slice is still used so a wake/cancel race
+ * cannot strand a waiter. */
 .Lwait_deadline:
     pushq %rbx
     pushq %r12
     pushq %r13
     pushq %r14
+    pushq %r15
+    pushq %rbp
     subq $8, %rsp
     movq %rdi, %rbx
     movl %esi, %r12d
     movq %rdx, %r13
     movl %ecx, %r14d
+    xorl %r15d, %r15d
+    xorl %ebp, %ebp
     testl %r14d, %r14d
     jz .Lwd_no_cancel
-    call .Lcancelled_now
+    call .Lcancel_tcb
+    testq %rax, %rax
+    jz .Lwd_no_cancel
+    movq %rax, %r15
+    /* Publish the wait address before observing the cancel flag. */
+    movq %rbx, %rax
+    xchgq %rax, TCB_WAIT_ADDR(%r15)
+    movl TCB_CANCEL(%r15), %eax
     testl %eax, %eax
     jz .Lwd_no_cancel
+    xorl %eax, %eax
+    xchgq %rax, TCB_WAIT_ADDR(%r15)
     movq $-ERR_ECANCELED, %rax
     jmp .Lwd_done
 .Lwd_no_cancel:
@@ -2096,9 +2177,9 @@ lang_rt_sleep_ns:
     je .Lwd_infinite
     call .Lmonotonic_ns
     testq %rax, %rax
-    js .Lwd_done
+    js .Lwd_before_wait_err
     cmpq %r13, %rax
-    jae .Lwd_timedout
+    jae .Lwd_timedout_pre
     movq %r13, %rdx
     subq %rax, %rdx
     testl %r14d, %r14d
@@ -2116,9 +2197,23 @@ lang_rt_sleep_ns:
 .Lwd_inf_block:
     movq $-1, %rdx
 .Lwd_wait:
+    testl %r14d, %r14d
+    jz .Lwd_do_wait
+    call .Lblocked_worker_enter
+    movq %rax, %rbp
+.Lwd_do_wait:
     movq %rbx, %rdi
     movl %r12d, %esi
     call lang_rt_futex_wait
+    movq %rax, %r12
+    testq %r15, %r15
+    jz .Lwd_clear_done
+    xorl %eax, %eax
+    xchgq %rax, TCB_WAIT_ADDR(%r15)
+.Lwd_clear_done:
+    movq %rbp, %rdi
+    call .Lblocked_worker_leave
+    movq %r12, %rax
     testq %rax, %rax
     jns .Lwd_retry
     cmpq $-ERR_EAGAIN, %rax
@@ -2131,15 +2226,27 @@ lang_rt_sleep_ns:
 .Lwd_retry:
     xorl %eax, %eax
     jmp .Lwd_done
-.Lwd_timedout:
+.Lwd_timedout_pre:
     movq $-ERR_ETIMEDOUT, %rax
+    jmp .Lwd_before_wait_err
 .Lwd_done:
+    /* Defensive clear if an error path jumped here with a registration. */
+    testq %r15, %r15
+    jz .Lwd_done_ret
+    xorl %ecx, %ecx
+    xchgq %rcx, TCB_WAIT_ADDR(%r15)
+.Lwd_done_ret:
     addq $8, %rsp
+    popq %rbp
+    popq %r15
     popq %r14
     popq %r13
     popq %r12
     popq %rbx
     ret
+.Lwd_before_wait_err:
+    /* rax already holds negative errno / -ETIMEDOUT */
+    jmp .Lwd_done
 
 /* ===================================================================== */
 /* Atomics (8/16/32/64-bit, x86-64 TSO; explicit ordering validation)     */
@@ -4776,6 +4883,16 @@ lang_rt_task_yield:
     movq %rax, %rbx
     movl $1, %eax
     xchgl %eax, TCB_CANCEL(%rbx)
+    /* Wake the target immediately if it has published a wait address.
+     * The cancel flag is set first (full barrier from xchg), so even if
+     * the target is between waits it observes the flag on re-entry; if a
+     * wake races with futex_wait entry the bounded poll slice bounds it. */
+    movq TCB_WAIT_ADDR(%rbx), %rdi
+    testq %rdi, %rdi
+    jz .Lcancel_no_wake
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+.Lcancel_no_wake:
     movq %rbx, %rdi
     leaq .Lfree_tcb_obj(%rip), %rsi
     call .Lobj_release
@@ -5199,28 +5316,21 @@ lang_rt_task_cancelled:
     incq lang_rt_sched_active(%rip)
     movq $0, TCB_NEXT(%rbx)
     jmp .Lwl_run_task
+/* No runnable task: sleep on the scheduler wake futex.  Delayed tasks and
+     * timers are promoted/fired by the dedicated timer thread, so workers no
+     * longer poll deadlines. */
 .Lwl_check_delay:
-    movq lang_rt_sched_delay_head(%rip), %rax
-    testq %rax, %rax
-    jz .Lwl_check_timers
-    call .Lmonotonic_ns
-    movq %rax, %r13
-    movq lang_rt_sched_delay_head(%rip), %rbx
-    testq %rbx, %rbx
-    jz .Lwl_check_timers
-    movq TCB_DEADLINE(%rbx), %rax
-    cmpq %rax, %r13
-    jb .Lwl_check_timers
-    movq TCB_DELAY_NEXT(%rbx), %rax
-    movq %rax, lang_rt_sched_delay_head(%rip)
-    testq %rax, %rax
-    jnz .Lwl_dpoped
-    movq $0, lang_rt_sched_delay_tail(%rip)
-.Lwl_dpoped:
-    decq lang_rt_sched_delay_depth(%rip)
-    movq $0, TCB_DELAY_NEXT(%rbx)
-    incq lang_rt_sched_active(%rip)
-    jmp .Lwl_run_task
+    movl lang_rt_sched_wake(%rip), %r14d
+    incl lang_rt_sched_sleepers(%rip)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    leaq lang_rt_sched_wake(%rip), %rdi
+    movl %r14d, %esi
+    movq $-1, %rdx
+    call lang_rt_futex_wait
+    lock decl lang_rt_sched_sleepers(%rip)
+    jmp .Lwl_retry
+
 .Lwl_run_task:
     leaq lang_rt_sched_lock(%rip), %rdi
     call .Lspin_unlock
@@ -5263,100 +5373,6 @@ lang_rt_task_cancelled:
     leaq .Lfree_tcb_obj(%rip), %rsi
     call .Lobj_release
     jmp .Lwl_retry
-.Lwl_check_timers:
-    movq lang_rt_sched_timer_head(%rip), %rax
-    testq %rax, %rax
-    jnz .Lwl_timers_exist
-    movq lang_rt_sched_delay_head(%rip), %rax
-    testq %rax, %rax
-    jz .Lwl_wait_none
-    call .Lmonotonic_ns
-    movq %rax, %r13
-    movq lang_rt_sched_delay_head(%rip), %rax
-    movq TCB_DEADLINE(%rax), %r15
-    cmpq %r13, %r15
-    jbe .Lwl_wait_retry_now
-    subq %r13, %r15
-    jmp .Lwl_wait_common
-.Lwl_timers_exist:
-    call .Lmonotonic_ns
-    movq %rax, %r13
-    movq lang_rt_sched_timer_head(%rip), %rbx
-    xorl %r14d, %r14d          /* best due timer */
-    movabsq $WAIT_DEADLINE_INFINITE, %r15
-.Lwl_timer_scan:
-    testq %rbx, %rbx
-    jz .Lwl_timer_scan_done
-    movq TIMER_DEADLINE(%rbx), %rax
-    cmpq %r15, %rax
-    jae .Lwl_timer_next
-    movq %rax, %r15
-    cmpq %rax, %r13
-    jb .Lwl_timer_next
-    movq %rbx, %r14
-.Lwl_timer_next:
-    movq TIMER_NEXT(%rbx), %rbx
-    jmp .Lwl_timer_scan
-.Lwl_timer_scan_done:
-    testq %r14, %r14
-    jz .Lwl_have_deadline
-    movq %r14, %rbx
-    movq %rbx, %rdi
-    call .Ltimers_unlink_locked
-    decq lang_rt_sched_timer_armed(%rip)
-    movl $TIMER_RUNNING, TIMER_STATE(%rbx)
-    lock incq TIMER_REF(%rbx)
-    leaq lang_rt_sched_lock(%rip), %rdi
-    call .Lspin_unlock
-    movq %rbx, %rdi
-    call .Lworker_run_timer
-    jmp .Lwl_retry
-.Lwl_have_deadline:
-    /* r15 = min timer deadline; include delay head deadline. */
-    movq lang_rt_sched_delay_head(%rip), %rax
-    testq %rax, %rax
-    jz .Lwl_min_delay_done
-    movq TCB_DEADLINE(%rax), %rcx
-    cmpq %r15, %rcx
-    jae .Lwl_min_delay_done
-    movq %rcx, %r15
-.Lwl_min_delay_done:
-    movabsq $WAIT_DEADLINE_INFINITE, %rax
-    cmpq %rax, %r15
-    je .Lwl_wait_timeout_inf
-    cmpq %r13, %r15
-    jbe .Lwl_wait_retry_now
-    movq %r15, %r15
-    subq %r13, %r15
-    jmp .Lwl_wait_common
-.Lwl_wait_retry_now:
-    leaq lang_rt_sched_lock(%rip), %rdi
-    call .Lspin_unlock
-    jmp .Lwl_retry
-.Lwl_wait_timeout_inf:
-    movq $-1, %r15
-.Lwl_wait_common:
-    movl lang_rt_sched_wake(%rip), %r14d
-    incl lang_rt_sched_sleepers(%rip)
-    leaq lang_rt_sched_lock(%rip), %rdi
-    call .Lspin_unlock
-    leaq lang_rt_sched_wake(%rip), %rdi
-    movl %r14d, %esi
-    movq %r15, %rdx
-    call lang_rt_futex_wait
-    lock decl lang_rt_sched_sleepers(%rip)
-    jmp .Lwl_retry
-.Lwl_wait_none:
-    movl lang_rt_sched_wake(%rip), %r14d
-    incl lang_rt_sched_sleepers(%rip)
-    leaq lang_rt_sched_lock(%rip), %rdi
-    call .Lspin_unlock
-    leaq lang_rt_sched_wake(%rip), %rdi
-    movl %r14d, %esi
-    movq $-1, %rdx
-    call lang_rt_futex_wait
-    lock decl lang_rt_sched_sleepers(%rip)
-    jmp .Lwl_retry
 .Lwl_exit_locked:
     leaq lang_rt_sched_lock(%rip), %rdi
     call .Lspin_unlock
@@ -5381,6 +5397,290 @@ lang_rt_task_cancelled:
     movq %rbx, %rdi
     leaq .Lfree_timer_obj(%rip), %rsi
     call .Lobj_release
+    popq %rbx
+    ret
+
+/* ---- Dedicated timer thread ----------------------------------------- */
+/* The timer thread services all armed timer handles and promotes due
+ * delayed tasks into the run queues, independent of worker availability.
+ * Workers no longer poll deadlines; they sleep until the timer thread or a
+ * task submission wakes them. */
+
+/* rsi = task TCB; scheduler lock held. Enqueue on a round-robin local FIFO. */
+.Lqueue_task_locked:
+    movq lang_rt_sched_rr_next(%rip), %rax
+    movq lang_rt_sched_live_workers(%rip), %r8
+    testq %r8, %r8
+    jz .Lqtl_idx0
+    xorl %edx, %edx
+    divq %r8
+    movq %rdx, %rcx
+    jmp .Lqtl_have_idx
+.Lqtl_idx0:
+    xorl %ecx, %ecx
+.Lqtl_have_idx:
+    incq lang_rt_sched_rr_next(%rip)
+    shlq $3, %rcx
+    movq $0, TCB_NEXT(%rsi)
+    leaq lang_rt_sched_lq_tail(%rip), %rdi
+    movq (%rdi,%rcx), %rax
+    testq %rax, %rax
+    jz .Lqtl_empty
+    movq %rsi, TCB_NEXT(%rax)
+    movq %rsi, (%rdi,%rcx)
+    jmp .Lqtl_queued
+.Lqtl_empty:
+    leaq lang_rt_sched_lq_head(%rip), %rdi
+    movq %rsi, (%rdi,%rcx)
+    leaq lang_rt_sched_lq_tail(%rip), %rdi
+    movq %rsi, (%rdi,%rcx)
+.Lqtl_queued:
+    leaq lang_rt_sched_lq_depth(%rip), %rdi
+    incq (%rdi,%rcx)
+    incq lang_rt_sched_queue_depth(%rip)
+    ret
+
+/* Create the dedicated timer thread. Scheduler lock held.
+ * Returns rax = 0 or negative errno; stores TCB in lang_rt_sched_timer_tcb. */
+.Ltimer_thread_create:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movl $TCB_PAGE_BYTES, %edi
+    call .Lmmap_zero
+    cmpq $-4095, %rax
+    jae .Lttc_fail
+    movq %rax, %r13           /* tcb */
+    movl $THREAD_STACK_TOTAL, %edi
+    call .Lmmap_zero
+    cmpq $-4095, %rax
+    jae .Lttc_stack_fail
+    movq %rax, %r14           /* stack map */
+    movq %rax, %rdi
+    movl $PAGE_BYTES, %esi
+    movl $PROT_NONE, %edx
+    movl $SYS_MPROTECT, %eax
+    syscall
+    cmpq $-4095, %rax
+    jae .Lttc_mprot_fail
+    movq $1, OBJ_REF(%r13)
+    movq %r13, TCB_SELF(%r13)
+    movq $0, TCB_ENTRY(%r13)
+    movq $0, TCB_ARG(%r13)
+    movq %r14, TCB_STACK_MAP(%r13)
+    movq $THREAD_STACK_TOTAL, TCB_STACK_MAP_SIZE(%r13)
+    leaq PAGE_BYTES(%r14), %rax
+    movq %rax, TCB_STACK_BASE(%r13)
+    movq $THREAD_STACK_BYTES, TCB_STACK_SIZE(%r13)
+    movl $0, TCB_STATE(%r13)
+    movl $0, TCB_CANCEL(%r13)
+    movl $0, TCB_TID(%r13)
+    movl $0, TCB_EXIT_CANCEL(%r13)
+    movl $0, TCB_IS_TASK(%r13)
+    movl $1, TCB_IS_WORKER(%r13)
+    movq $0, TCB_FRAME_COUNT(%r13)
+    movq $0, TCB_TASK_CUR(%r13)
+    movq $0, TCB_NEXT(%r13)
+    movq $0, TCB_DEADLINE(%r13)
+    movq $0, TCB_DELAY_NEXT(%r13)
+    movl $0, TCB_JOIN_WAITERS(%r13)
+    movl $0, TCB_BLOCKED(%r13)
+    movq $0, TCB_WAIT_ADDR(%r13)
+    leaq THREAD_STACK_TOTAL(%r14), %r15
+    andq $-16, %r15
+    subq $8, %r15
+    movq %r13, (%r15)
+    call .Lensure_tls
+    movl $CLONE_FLAGS, %edi
+    movq %r15, %rsi
+    xorl %edx, %edx
+    leaq TCB_TID(%r13), %r10
+    movq %r13, %r8
+    movl $SYS_CLONE, %eax
+    syscall
+    testq %rax, %rax
+    js .Lttc_clone_fail
+    jz .Ltimer_child
+    movq %r13, lang_rt_sched_timer_tcb(%rip)
+    xorl %eax, %eax
+    jmp .Lttc_done
+.Lttc_clone_fail:
+    movq %rax, %r15
+    movq %r14, %rdi
+    movl $THREAD_STACK_TOTAL, %esi
+    call .Lmunmap
+    jmp .Lttc_free_tcb
+.Lttc_mprot_fail:
+    movq %rax, %r15
+    movq %r14, %rdi
+    movl $THREAD_STACK_TOTAL, %esi
+    call .Lmunmap
+    jmp .Lttc_free_tcb
+.Lttc_stack_fail:
+    movq %rax, %r15
+.Lttc_free_tcb:
+    movq %r13, %rdi
+    movl $TCB_PAGE_BYTES, %esi
+    call .Lmunmap
+    movq %r15, %rax
+    jmp .Lttc_done
+.Lttc_fail:
+    jmp .Lttc_done
+.Lttc_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* Timer thread kernel entry (clone child): tcb pointer at 0(%rsp). */
+.Ltimer_child:
+    popq %rbx
+    movl $SYS_GETTID, %eax
+    syscall
+    movl %eax, TCB_TID(%rbx)
+    movq %rbx, %rdi
+    call .Ltimer_loop
+    movl $1, %eax
+    xchgl %eax, TCB_STATE(%rbx)
+    leaq TCB_STATE(%rbx), %rdi
+    movl $FUTEX_WAKE, %esi
+    movl $0x7fffffff, %edx
+    xorl %r10d, %r10d
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    movl $SYS_FUTEX, %eax
+    syscall
+    xorl %edi, %edi
+    movl $SYS_EXIT, %eax
+    syscall
+    ud2
+
+/* Timer thread body. rdi = timer thread TCB. */
+.Ltimer_loop:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+.Ltl_retry:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    cmpl $0, lang_rt_sched_shutdown(%rip)
+    jne .Ltl_exit_locked
+    call .Lmonotonic_ns
+    testq %rax, %rax
+    js .Ltl_time_err
+    movq %rax, %r12            /* now */
+    /* Promote every due delayed task to the worker run queues. */
+.Ltl_promote:
+    movq lang_rt_sched_delay_head(%rip), %rbx
+    testq %rbx, %rbx
+    jz .Ltl_promote_done
+    movq TCB_DEADLINE(%rbx), %rax
+    cmpq %r12, %rax
+    ja .Ltl_promote_done
+    movq TCB_DELAY_NEXT(%rbx), %rax
+    movq %rax, lang_rt_sched_delay_head(%rip)
+    testq %rax, %rax
+    jnz .Ltl_dpoped
+    movq $0, lang_rt_sched_delay_tail(%rip)
+.Ltl_dpoped:
+    decq lang_rt_sched_delay_depth(%rip)
+    movq $0, TCB_DELAY_NEXT(%rbx)
+    movq %rbx, %rsi
+    call .Lqueue_task_locked
+    incl lang_rt_sched_wake(%rip)
+    jmp .Ltl_promote
+.Ltl_promote_done:
+    /* Grow the pool if promoted work is queued and all workers are blocked. */
+    call .Lmaybe_grow_workers_locked
+    /* Scan timers for a due callback and the nearest future deadline. */
+    movabsq $WAIT_DEADLINE_INFINITE, %r13
+    xorl %r15d, %r15d          /* due timer candidate */
+    movq lang_rt_sched_timer_head(%rip), %rbx
+.Ltl_tscan:
+    testq %rbx, %rbx
+    jz .Ltl_tscan_done
+    movq TIMER_DEADLINE(%rbx), %rax
+    cmpq %r13, %rax
+    jae .Ltl_tnext
+    movq %rax, %r13
+    cmpq %r12, %rax
+    ja .Ltl_tnext
+    movq %rbx, %r15
+.Ltl_tnext:
+    movq TIMER_NEXT(%rbx), %rbx
+    jmp .Ltl_tscan
+.Ltl_tscan_done:
+    testq %r15, %r15
+    jz .Ltl_no_due
+    movq %r15, %rbx
+    movq %rbx, %rdi
+    call .Ltimers_unlink_locked
+    decq lang_rt_sched_timer_armed(%rip)
+    movl $TIMER_RUNNING, TIMER_STATE(%rbx)
+    lock incq TIMER_REF(%rbx)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq %rbx, %rdi
+    call .Lworker_run_timer
+    jmp .Ltl_retry
+.Ltl_no_due:
+    movq lang_rt_sched_delay_head(%rip), %rax
+    testq %rax, %rax
+    jz .Ltl_min_done
+    movq TCB_DEADLINE(%rax), %rcx
+    cmpq %r13, %rcx
+    jae .Ltl_min_done
+    movq %rcx, %r13
+.Ltl_min_done:
+    movabsq $WAIT_DEADLINE_INFINITE, %rax
+    cmpq %rax, %r13
+    je .Ltl_wait_inf
+    cmpq %r12, %r13
+    jbe .Ltl_retry_now
+    movq %r13, %r14
+    subq %r12, %r14
+    jmp .Ltl_do_wait
+.Ltl_wait_inf:
+    movq $-1, %r14
+.Ltl_do_wait:
+    movl lang_rt_sched_timer_wake(%rip), %r15d
+    movl lang_rt_sched_sleepers(%rip), %ebx
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    testl %ebx, %ebx
+    jz .Ltl_no_sched_wake
+    leaq lang_rt_sched_wake(%rip), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+.Ltl_no_sched_wake:
+    leaq lang_rt_sched_timer_wake(%rip), %rdi
+    movl %r15d, %esi
+    movq %r14, %rdx
+    call lang_rt_futex_wait
+    jmp .Ltl_retry
+.Ltl_retry_now:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    jmp .Ltl_retry
+.Ltl_time_err:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movl $1000000, %edi
+    call lang_rt_sleep_ns
+    jmp .Ltl_retry
+.Ltl_exit_locked:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
     popq %rbx
     ret
 
@@ -5463,6 +5763,37 @@ lang_rt_task_cancelled:
 .Ltul_done:
     ret
 
+/* Worker-pool growth for blocking tasks. Scheduler lock held.
+ * If every live worker is parked in a cancellable wait with runnable work
+ * pending, create one more worker up to TASK_MAX_WORKERS.  Failures are
+ * ignored (the task remains queued for normal wakeups). */
+.Lmaybe_grow_workers_locked:
+    pushq %rbx
+    cmpl $0, lang_rt_sched_started(%rip)
+    je .Lmgwl_done
+    cmpl $0, lang_rt_sched_stopping(%rip)
+    jne .Lmgwl_done
+    cmpl $0, lang_rt_sched_shutdown(%rip)
+    jne .Lmgwl_done
+    movq lang_rt_sched_live_workers(%rip), %rcx
+    testq %rcx, %rcx
+    jz .Lmgwl_done
+    cmpq $TASK_MAX_WORKERS, %rcx
+    jae .Lmgwl_done
+    movl lang_rt_sched_blocked_workers(%rip), %eax
+    cmpq %rcx, %rax
+    jb .Lmgwl_done
+    cmpq $0, lang_rt_sched_queue_depth(%rip)
+    je .Lmgwl_done
+    movq %rcx, %rbx
+    movq %rbx, %rdi
+    call .Lworker_create
+    testq %rax, %rax
+    js .Lmgwl_done
+.Lmgwl_done:
+    popq %rbx
+    ret
+
 /* Ensure the worker pool is running. Scheduler lock must be held.
  * Returns rax = 0 or negative errno. */
 .Lsched_ensure_locked:
@@ -5496,12 +5827,17 @@ lang_rt_task_cancelled:
     movq $0, lang_rt_sched_tcb_cached(%rip)
     movl $1, lang_rt_sched_started(%rip)
     movl $0, lang_rt_sched_sleepers(%rip)
+    movl $0, lang_rt_sched_blocked_workers(%rip)
     movq $0, lang_rt_sched_live_workers(%rip)
     movq $0, lang_rt_sched_rr_next(%rip)
     leaq lang_rt_sched_lq_head(%rip), %rdi
     xorl %eax, %eax
     movl $(3 * TASK_MAX_WORKERS), %ecx
     rep stosq
+    movq $0, lang_rt_sched_timer_tcb(%rip)
+    call .Ltimer_thread_create
+    testq %rax, %rax
+    js .Lsel_create_fail
     xorl %r13d, %r13d
 .Lsel_loop:
     cmpq %r12, %r13
@@ -5697,7 +6033,13 @@ lang_rt_task_cancelled:
 .Ltsc_delay_count:
     incq lang_rt_sched_delay_depth(%rip)
 .Ltsc_committed:
+    testq %r14, %r14
+    jnz .Ltsc_no_grow
+    call .Lmaybe_grow_workers_locked
+.Ltsc_no_grow:
     incq lang_rt_sched_tasks_submitted(%rip)
+    testq %r14, %r14
+    jnz .Ltsc_delayed_notify
     incl lang_rt_sched_wake(%rip)
     movl lang_rt_sched_sleepers(%rip), %r12d
     leaq lang_rt_sched_lock(%rip), %rdi
@@ -5706,10 +6048,14 @@ lang_rt_task_cancelled:
     jz .Ltsc_no_wake
     leaq lang_rt_sched_wake(%rip), %rdi
     movl $1, %esi
-    testq %r14, %r14
-    jz .Ltsc_wake_call
+    call lang_rt_futex_wake
+    jmp .Ltsc_no_wake
+.Ltsc_delayed_notify:
+    incl lang_rt_sched_timer_wake(%rip)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    leaq lang_rt_sched_timer_wake(%rip), %rdi
     movl $0x7fffffff, %esi
-.Ltsc_wake_call:
     call lang_rt_futex_wake
 .Ltsc_no_wake:
     movq %rbx, %rax
@@ -5956,11 +6302,22 @@ lang_rt_task_scheduler_shutdown:
 .Lsh_idle:
     movl $1, lang_rt_sched_shutdown(%rip)
     incl lang_rt_sched_wake(%rip)
+    incl lang_rt_sched_timer_wake(%rip)
     leaq lang_rt_sched_lock(%rip), %rdi
     call .Lspin_unlock
     leaq lang_rt_sched_wake(%rip), %rdi
     movl $0x7fffffff, %esi
     call lang_rt_futex_wake
+    leaq lang_rt_sched_timer_wake(%rip), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+    /* Reap and unmap the dedicated timer thread, then all workers. */
+    movq lang_rt_sched_timer_tcb(%rip), %rdi
+    testq %rdi, %rdi
+    jz .Lsh_join_start
+    call .Lworker_stop_join
+    movq $0, lang_rt_sched_timer_tcb(%rip)
+.Lsh_join_start:
     /* Reap and unmap all workers. */
     leaq lang_rt_sched_worker_tcbs(%rip), %r15
     xorl %r14d, %r14d
@@ -5989,6 +6346,7 @@ lang_rt_task_scheduler_shutdown:
     call .Lspin_lock
     movq $0, lang_rt_sched_live_workers(%rip)
     movl $0, lang_rt_sched_sleepers(%rip)
+    movl $0, lang_rt_sched_blocked_workers(%rip)
     movq $0, lang_rt_sched_queue_head(%rip)
     movq $0, lang_rt_sched_queue_tail(%rip)
     movq $0, lang_rt_sched_queue_depth(%rip)
@@ -6133,13 +6491,10 @@ lang_rt_timer_arm:
     movq %rax, TIMER_NEXT(%rbx)
     movq %rbx, lang_rt_sched_timer_head(%rip)
 .Lta_armed_ok:
-    incl lang_rt_sched_wake(%rip)
-    movl lang_rt_sched_sleepers(%rip), %r15d
+    incl lang_rt_sched_timer_wake(%rip)
     leaq lang_rt_sched_lock(%rip), %rdi
     call .Lspin_unlock
-    testl %r15d, %r15d
-    jz .Lta_no_wake
-    leaq lang_rt_sched_wake(%rip), %rdi
+    leaq lang_rt_sched_timer_wake(%rip), %rdi
     movl $0x7fffffff, %esi
     call lang_rt_futex_wake
 .Lta_no_wake:
