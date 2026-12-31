@@ -259,6 +259,7 @@ static int print_stats(LangIrModule *irm, const char *path) {
   printf("slot_stores=%zu\n", res.stats.slot_stores);
   printf("slot_loads=%zu\n", res.stats.slot_loads);
   printf("slot_stores_elided=%zu\n", res.stats.slot_stores_elided);
+  printf("proof_checks_elided=%zu\n", res.stats.proof_checks_elided);
   printf("local_register_pins=%zu\n", res.stats.local_register_pins);
   printf("local_register_loads=%zu\n", res.stats.local_register_loads);
   printf("local_register_stores=%zu\n", res.stats.local_register_stores);

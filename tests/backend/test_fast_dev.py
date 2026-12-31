@@ -1817,6 +1817,74 @@ fn main() -> i32 {
                  f"stderr={res.stderr!r}")
         print("diagnostics: OK")
 
+        # Range-proof check elision: masked indices, bounded divisors and a
+        # literal string index elide bounds/div/overflow checks with a stats
+        # receipt while dynamic traps stay live and preserve VM parity.
+        proof_src = tmp / "proof_range.lore"
+        write_lore(proof_src, """\
+fn masked_index(v: i32) -> i32 {
+  i32[5] a = [10, 20, 30, 40, 50];
+  i32 idx = v & 3;
+  i32 idx2 = idx + 1;
+  return a[idx2];
+}
+fn safe_arith(v: i32) -> i32 {
+  i32 d = (v & 7) + 1;
+  i32 q = v / d;
+  i32 r = v % d;
+  return q + r + d;
+}
+fn str_idx() -> u32 {
+  str s = "abc";
+  return s[1] as u32;
+}
+fn main() -> i32 {
+  print_i32(masked_index(7)); print_nl();
+  print_i32(masked_index(-1)); print_nl();
+  print_i32(safe_arith(100)); print_nl();
+  print_i32(safe_arith(-100)); print_nl();
+  print_i32(str_idx() as i32); print_nl();
+  return 0;
+}
+""")
+        pstats = run([harness, "stats", proof_src], env=env)
+        if pstats.returncode != 0:
+            fail(f"proof stats failed: {pstats.stderr}")
+        pkv = parse_kv(pstats.stdout)
+        if pkv.get("proof_checks_elided", 0) < 6:
+            fail(f"expected range proof elisions: {pkv}")
+        pexe = tmp / "proof_range.fast"
+        pemit = run([harness, "emit-fast", proof_src, pexe], env=env)
+        if pemit.returncode != 0:
+            fail(f"proof emit failed: {pemit.stderr}")
+        pexe.chmod(0o755)
+        prun = run([pexe])
+        if (prun.returncode, prun.stdout) != (0, "50\n50\n25\n-15\n98\n"):
+            fail(f"proof executable mismatch: rc={prun.returncode} "
+                 f"out={prun.stdout!r}")
+        dyn_src = tmp / "range_dynamic_trap.lore"
+        write_lore(dyn_src, """\
+fn idx(v: i32) -> i32 {
+  i32[3] a = [1, 2, 3];
+  return a[v & 7];
+}
+fn main() -> i32 {
+  i32[3] a = [1, 2, 3];
+  print_i32(a[1]); print_nl();
+  print_i32(idx(7)); print_nl();
+  return 0;
+}
+""")
+        dex = tmp / "range_dynamic_trap.fast"
+        if run([harness, "emit-fast", dyn_src, dex], env=env).returncode != 0:
+            fail("dynamic trap emit failed")
+        dex.chmod(0o755)
+        drun = run([dex])
+        if drun.returncode != 101 or drun.stdout != "2\n":
+            fail(f"dynamic bounds trap lost: rc={drun.returncode} "
+                 f"out={drun.stdout!r}")
+        print("range proof elision + trap preservation: OK")
+
     print("fast dev backend tests: OK")
     return 0
 

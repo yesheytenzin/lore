@@ -234,7 +234,7 @@ the reachable CFG, computed backward from exact read/write sets for every
 that are live across a call/fused region are assigned callee-saved homes or
 relocated to a free register before RAX is reused, and evicting a cached
 value or canonicalising at a boundary emits a store only when the slot is
-live at the relevant program point, otherwise `slot_stores_elided` is
+live at the relevant program point, otherwise `slot_stores_elided` / `proof_checks_elided` is
 incremented.  The
 analysis is conservative at joins and calls; every control-flow boundary
 canonicalises live cached values before labels/branches so arbitrary CFG
@@ -688,3 +688,14 @@ indirection.
   preserved fast/direct execution. It does not yet compare against
   LLVM/direct compile times or run a large generated-corpus compile-time
   budget; those remain benchmark/CI tasks.
+
+## Range-proof check elision
+
+Fast dev consults the shared conservative range-proof analysis
+(`lang_ir_range_proof_compute` in `src/ir/ssa.c`) per function and elides
+provably redundant array/string bounds checks, divide-by-zero checks, and
+signed overflow checks (including immediate/RAX-RDX operand paths). The
+`proof_checks_elided` stats counter reports removed checks; unknown values,
+control-flow joins, aliasing pointer writes, and allocation failures leave
+checks emitted (fail-closed). Dynamic out-of-bounds and divide-by-zero traps
+retain their exact runtime diagnostics and parity with direct/VM.

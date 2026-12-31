@@ -1,5 +1,6 @@
 #include "emit_llvm.h"
 
+#include "../ir/ssa.h"
 #include "../ir/verify.h"
 
 #include <stdarg.h>
@@ -1453,6 +1454,9 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
   E.fi = fi;
   E.out = out;
   E.issues = issues;
+  LangIrRangeProof rp;
+  (void)lang_ir_range_proof_compute(m, fn, &rp);
+  const uint8_t *pflags = rp.flags;
 
   char rb[128];
   char sym[160];
@@ -1694,8 +1698,11 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         char idx[32];
         emit_index_i64(&E, d, top1, idx, sizeof(idx));
         long long alen = (long long)(t->len < 0 ? 0 : t->len);
-        fprintf(out, "  call void @lang_rt_bounds(i64 %s, i64 %lld)\n",
-                idx, alen);
+        if (pflags == NULL ||
+            (pflags[pos] & LANG_IR_PROOF_INDEX_BOUNDS) == 0u) {
+          fprintf(out, "  call void @lang_rt_bounds(i64 %s, i64 %lld)\n",
+                  idx, alen);
+        }
         char gep[32];
         new_temp(&E, gep, sizeof(gep));
         fprintf(out,
@@ -1716,8 +1723,11 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         char idx[32];
         emit_index_i64(&E, d - 1u, top2, idx, sizeof(idx));
         long long alen = (long long)(t->len < 0 ? 0 : t->len);
-        fprintf(out, "  call void @lang_rt_bounds(i64 %s, i64 %lld)\n",
-                idx, alen);
+        if (pflags == NULL ||
+            (pflags[pos] & LANG_IR_PROOF_INDEX_BOUNDS) == 0u) {
+          fprintf(out, "  call void @lang_rt_bounds(i64 %s, i64 %lld)\n",
+                  idx, alen);
+        }
         char val[32];
         emit_load_slot(&E, d, top1, val, sizeof(val));
         char gep[32];
@@ -2176,8 +2186,11 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         new_temp(&E, len64, sizeof(len64));
         fprintf(out, "  %s = extractvalue %%lang.str %s, 1\n", len64, s);
         emit_index_i64(&E, d, top1, idx, sizeof(idx));
-        fprintf(out, "  call void @lang_rt_bounds(i64 %s, i64 %s)\n", idx,
-                len64);
+        if (pflags == NULL ||
+            (pflags[pos] & LANG_IR_PROOF_STR_BOUNDS) == 0u) {
+          fprintf(out, "  call void @lang_rt_bounds(i64 %s, i64 %s)\n", idx,
+                  len64);
+        }
         char gep[32];
         char ch[32];
         char ch32[32];
@@ -2202,12 +2215,22 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         LangIrTypeKind k = m->types[in->type].kind;
         if (k == LIR_T_I32) {
           new_temp(&E, r, sizeof(r));
-          fprintf(out, "  %s = call i32 @lang_rt_neg_i32(i32 %s)\n", r,
-                  x);
+          if (pflags != NULL &&
+              (pflags[pos] & LANG_IR_PROOF_NO_SIGNED_OVERFLOW) != 0u) {
+            fprintf(out, "  %s = sub i32 0, %s\n", r, x);
+          } else {
+            fprintf(out, "  %s = call i32 @lang_rt_neg_i32(i32 %s)\n", r,
+                    x);
+          }
         } else if (k == LIR_T_I64) {
           new_temp(&E, r, sizeof(r));
-          fprintf(out, "  %s = call i64 @lang_rt_neg_i64(i64 %s)\n", r,
-                  x);
+          if (pflags != NULL &&
+              (pflags[pos] & LANG_IR_PROOF_NO_SIGNED_OVERFLOW) != 0u) {
+            fprintf(out, "  %s = sub i64 0, %s\n", r, x);
+          } else {
+            fprintf(out, "  %s = call i64 @lang_rt_neg_i64(i64 %s)\n", r,
+                    x);
+          }
         } else if (k == LIR_T_U32) {
           new_temp(&E, r, sizeof(r));
           fprintf(out, "  %s = sub i32 0, %s\n", r, x);
@@ -2261,21 +2284,31 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
                                 ? "add"
                                 : (in->op == LIR_SUB ? "sub" : "mul");
           if (k == LIR_T_I32) {
-            const char *fnc = in->op == LIR_ADD
-                                  ? "lang_rt_add_i32"
-                                  : (in->op == LIR_SUB
-                                         ? "lang_rt_sub_i32"
-                                         : "lang_rt_mul_i32");
-            fprintf(out, "  %s = call i32 @%s(i32 %s, i32 %s)\n", r,
-                    fnc, lhs, rhs);
+            if (pflags != NULL &&
+                (pflags[pos] & LANG_IR_PROOF_NO_SIGNED_OVERFLOW) != 0u) {
+              fprintf(out, "  %s = %s i32 %s, %s\n", r, bop, lhs, rhs);
+            } else {
+              const char *fnc = in->op == LIR_ADD
+                                    ? "lang_rt_add_i32"
+                                    : (in->op == LIR_SUB
+                                           ? "lang_rt_sub_i32"
+                                           : "lang_rt_mul_i32");
+              fprintf(out, "  %s = call i32 @%s(i32 %s, i32 %s)\n", r,
+                      fnc, lhs, rhs);
+            }
           } else if (k == LIR_T_I64) {
-            const char *fnc = in->op == LIR_ADD
-                                  ? "lang_rt_add_i64"
-                                  : (in->op == LIR_SUB
-                                         ? "lang_rt_sub_i64"
-                                         : "lang_rt_mul_i64");
-            fprintf(out, "  %s = call i64 @%s(i64 %s, i64 %s)\n", r,
-                    fnc, lhs, rhs);
+            if (pflags != NULL &&
+                (pflags[pos] & LANG_IR_PROOF_NO_SIGNED_OVERFLOW) != 0u) {
+              fprintf(out, "  %s = %s i64 %s, %s\n", r, bop, lhs, rhs);
+            } else {
+              const char *fnc = in->op == LIR_ADD
+                                    ? "lang_rt_add_i64"
+                                    : (in->op == LIR_SUB
+                                           ? "lang_rt_sub_i64"
+                                           : "lang_rt_mul_i64");
+              fprintf(out, "  %s = call i64 @%s(i64 %s, i64 %s)\n", r,
+                      fnc, lhs, rhs);
+            }
           } else if (k == LIR_T_U32) {
             fprintf(out, "  %s = %s i32 %s, %s\n", r, bop, lhs, rhs);
           } else if (k == LIR_T_U64) {
@@ -2301,6 +2334,16 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         LangIrTypeKind k = m->types[in->type].kind;
         if (k == LIR_T_F64) {
           fprintf(out, "  %s = fdiv double %s, %s\n", r, lhs, rhs);
+        } else if (pflags != NULL &&
+                   (pflags[pos] & LANG_IR_PROOF_DIV_NONZERO) != 0u &&
+                   ((k == LIR_T_U32 || k == LIR_T_U64) ||
+                    (pflags[pos] & LANG_IR_PROOF_DIV_NO_OVERFLOW) != 0u)) {
+          int is_uns = (k == LIR_T_U32 || k == LIR_T_U64);
+          const char *op = is_uns ? (in->op == LIR_DIV ? "udiv" : "urem")
+                                  : (in->op == LIR_DIV ? "sdiv" : "srem");
+          char ty[128];
+          type_text(m, in->type, ty, sizeof(ty));
+          fprintf(out, "  %s = %s %s %s, %s\n", r, op, ty, lhs, rhs);
         } else {
           const char *fnc = NULL;
           if (k == LIR_T_I32) {
@@ -2669,6 +2712,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
   if (E.failed != 0) {
     free(label_pos);
     info_free(&info);
+    lang_ir_range_proof_free(&rp);
     return 1;
   }
   /* Fallback return block (normally unreachable after verified IR). */
@@ -2683,6 +2727,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
   fputs("}\n\n", out);
   free(label_pos);
   info_free(&info);
+  lang_ir_range_proof_free(&rp);
   return 0;
 }
 

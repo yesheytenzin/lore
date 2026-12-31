@@ -475,3 +475,11 @@ The Python test:
   features and work identically on ARM64 (QEMU parity is covered by
   `tests/backend/test_array_returns.py` and the differential corpus). Other
   frontend/backend limitations match the direct x86-64 backend.
+
+## Range-proof check elision
+
+Direct ARM64 consumes the shared conservative stack-IR range analysis and
+elides provably redundant array/string bounds checks, divide-by-zero checks,
+and signed overflow checks (inline and shared-runtime lowering both fall
+through to proof-elided inline code). Unproven or dynamic operations keep
+their trap sequences unchanged, preserving R0001/R0002/R0003 diagnostics.

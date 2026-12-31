@@ -9,6 +9,8 @@
 #include "arm64_direct.h"
 
 #include "arm64.h"
+
+#include "../ir/ssa.h"
 #include "dwarf_line.h"
 #include "dwarf_info.h"
 
@@ -219,7 +221,31 @@ typedef struct Cg {
   DwarfTypePool *type_pool;
   uint32_t *type_map;
   size_t n_type_map;
+  /* Conservative range-proof facts for the function being emitted. */
+  const LangIrRangeProof *proof;
+  const LangIrFunction *proof_fn;
+  size_t proof_checks_elided;
 } Cg;
+
+static unsigned arm_proof_bits(const Cg *cg, const LangIrInstr *in) {
+  if (cg == NULL || cg->proof == NULL || cg->proof->flags == NULL ||
+      cg->proof_fn == NULL || in == NULL) {
+    return 0u;
+  }
+  size_t pos = (size_t)(in - cg->proof_fn->instrs);
+  if (pos >= cg->proof_fn->n_instrs) {
+    return 0u;
+  }
+  return (unsigned)cg->proof->flags[pos];
+}
+
+static int arm_proof_elide(Cg *cg, const LangIrInstr *in, unsigned bit) {
+  if ((arm_proof_bits(cg, in) & bit) == 0u) {
+    return 0;
+  }
+  cg->proof_checks_elided++;
+  return 1;
+}
 
 static void cg_fail(Cg *cg, const char *msg) {
   if (!cg->failed) {
@@ -3261,9 +3287,20 @@ static void emit_int_binop_regs(Cg *cg, const LangIrModule *mod,
   IntTypes it = int_types(mod, type);
   int is64 = it.is64;
   int is_signed = it.is_signed;
+  unsigned pbits = arm_proof_bits(cg, in);
   if (cg->shared_runtime) {
     const char *sym = NULL;
-    if (is_signed && in->op == LIR_ADD) {
+    int need_trap =
+        ((in->op == LIR_ADD || in->op == LIR_SUB || in->op == LIR_MUL) &&
+         is_signed &&
+         (pbits & LANG_IR_PROOF_NO_SIGNED_OVERFLOW) == 0u) ||
+        ((in->op == LIR_DIV || in->op == LIR_MOD) &&
+         ((pbits & LANG_IR_PROOF_DIV_NONZERO) == 0u ||
+          (is_signed &&
+           (pbits & LANG_IR_PROOF_DIV_NO_OVERFLOW) == 0u)));
+    if (!need_trap) {
+      /* Fall through to inline proof-elided lowering. */
+    } else if (is_signed && in->op == LIR_ADD) {
       sym = is64 ? "lang_rt_add_i64" : "lang_rt_add_i32";
     } else if (is_signed && in->op == LIR_SUB) {
       sym = is64 ? "lang_rt_sub_i64" : "lang_rt_sub_i32";
@@ -3289,15 +3326,19 @@ static void emit_int_binop_regs(Cg *cg, const LangIrModule *mod,
       e_add_reg(cg, A64_X11, A64_X9, A64_X10);
       if (is_signed) {
         if (is64) {
-          e_eor_reg(cg, A64_X12, A64_X9, A64_X11);
-          e_eor_reg(cg, A64_X13, A64_X10, A64_X11);
-          e_and_reg(cg, A64_X12, A64_X12, A64_X13);
-          e_cmp_imm(cg, A64_X12, 0u, 0u);
-          emit_trap_if(cg, A64_COND_MI, cg->trap_r0002);
+          if (!arm_proof_elide(cg, in, LANG_IR_PROOF_NO_SIGNED_OVERFLOW)) {
+            e_eor_reg(cg, A64_X12, A64_X9, A64_X11);
+            e_eor_reg(cg, A64_X13, A64_X10, A64_X11);
+            e_and_reg(cg, A64_X12, A64_X12, A64_X13);
+            e_cmp_imm(cg, A64_X12, 0u, 0u);
+            emit_trap_if(cg, A64_COND_MI, cg->trap_r0002);
+          }
         } else {
           emit_sext32(cg, A64_X12, A64_X11);
-          e_cmp_reg(cg, A64_X12, A64_X11);
-          emit_trap_if(cg, A64_COND_NE, cg->trap_r0002);
+          if (!arm_proof_elide(cg, in, LANG_IR_PROOF_NO_SIGNED_OVERFLOW)) {
+            e_cmp_reg(cg, A64_X12, A64_X11);
+            emit_trap_if(cg, A64_COND_NE, cg->trap_r0002);
+          }
           e_mov_reg(cg, A64_X11, A64_X12);
         }
       } else {
@@ -3308,15 +3349,19 @@ static void emit_int_binop_regs(Cg *cg, const LangIrModule *mod,
       e_sub_reg(cg, A64_X11, A64_X9, A64_X10);
       if (is_signed) {
         if (is64) {
-          e_eor_reg(cg, A64_X12, A64_X9, A64_X10);
-          e_eor_reg(cg, A64_X13, A64_X9, A64_X11);
-          e_and_reg(cg, A64_X12, A64_X12, A64_X13);
-          e_cmp_imm(cg, A64_X12, 0u, 0u);
-          emit_trap_if(cg, A64_COND_MI, cg->trap_r0002);
+          if (!arm_proof_elide(cg, in, LANG_IR_PROOF_NO_SIGNED_OVERFLOW)) {
+            e_eor_reg(cg, A64_X12, A64_X9, A64_X10);
+            e_eor_reg(cg, A64_X13, A64_X9, A64_X11);
+            e_and_reg(cg, A64_X12, A64_X12, A64_X13);
+            e_cmp_imm(cg, A64_X12, 0u, 0u);
+            emit_trap_if(cg, A64_COND_MI, cg->trap_r0002);
+          }
         } else {
           emit_sext32(cg, A64_X12, A64_X11);
-          e_cmp_reg(cg, A64_X12, A64_X11);
-          emit_trap_if(cg, A64_COND_NE, cg->trap_r0002);
+          if (!arm_proof_elide(cg, in, LANG_IR_PROOF_NO_SIGNED_OVERFLOW)) {
+            e_cmp_reg(cg, A64_X12, A64_X11);
+            emit_trap_if(cg, A64_COND_NE, cg->trap_r0002);
+          }
           e_mov_reg(cg, A64_X11, A64_X12);
         }
       } else {
@@ -3327,50 +3372,58 @@ static void emit_int_binop_regs(Cg *cg, const LangIrModule *mod,
       e_mul(cg, A64_X11, A64_X9, A64_X10);
       if (is_signed && !is64) {
         emit_sext32(cg, A64_X12, A64_X11);
-        e_cmp_reg(cg, A64_X12, A64_X11);
-        emit_trap_if(cg, A64_COND_NE, cg->trap_r0002);
+        if (!arm_proof_elide(cg, in, LANG_IR_PROOF_NO_SIGNED_OVERFLOW)) {
+          e_cmp_reg(cg, A64_X12, A64_X11);
+          emit_trap_if(cg, A64_COND_NE, cg->trap_r0002);
+        }
         e_mov_reg(cg, A64_X11, A64_X12);
       } else if (is_signed && is64) {
-        A64Label skip = cg_new_label(cg);
-        A64Label do_div = cg_new_label(cg);
-        if (cg->failed) {
-          return;
+        if (!arm_proof_elide(cg, in, LANG_IR_PROOF_NO_SIGNED_OVERFLOW)) {
+          A64Label skip = cg_new_label(cg);
+          A64Label do_div = cg_new_label(cg);
+          if (cg->failed) {
+            return;
+          }
+          e_cmp_imm(cg, A64_X9, 0u, 0u);
+          e_b_cond(cg, A64_COND_EQ, skip);
+          e_mov_imm(cg, A64_X14, UINT64_C(0xffffffffffffffff));
+          e_cmp_reg(cg, A64_X9, A64_X14);
+          e_b_cond(cg, A64_COND_NE, do_div);
+          e_mov_imm(cg, A64_X15, UINT64_C(0x8000000000000000));
+          e_cmp_reg(cg, A64_X10, A64_X15);
+          emit_trap_if(cg, A64_COND_EQ, cg->trap_r0002);
+          bind_label(cg, do_div);
+          e_sdiv(cg, A64_X12, A64_X11, A64_X9);
+          e_cmp_reg(cg, A64_X12, A64_X10);
+          emit_trap_if(cg, A64_COND_NE, cg->trap_r0002);
+          bind_label(cg, skip);
         }
-        e_cmp_imm(cg, A64_X9, 0u, 0u);
-        e_b_cond(cg, A64_COND_EQ, skip);
-        e_mov_imm(cg, A64_X14, UINT64_C(0xffffffffffffffff));
-        e_cmp_reg(cg, A64_X9, A64_X14);
-        e_b_cond(cg, A64_COND_NE, do_div);
-        e_mov_imm(cg, A64_X15, UINT64_C(0x8000000000000000));
-        e_cmp_reg(cg, A64_X10, A64_X15);
-        emit_trap_if(cg, A64_COND_EQ, cg->trap_r0002);
-        bind_label(cg, do_div);
-        e_sdiv(cg, A64_X12, A64_X11, A64_X9);
-        e_cmp_reg(cg, A64_X12, A64_X10);
-        emit_trap_if(cg, A64_COND_NE, cg->trap_r0002);
-        bind_label(cg, skip);
       } else {
         canon_result(cg, it, A64_X11);
       }
       break;
     case LIR_DIV:
     case LIR_MOD: {
-      e_cmp_imm(cg, A64_X10, 0u, 0u);
-      emit_trap_if(cg, A64_COND_EQ, cg->trap_r0003);
+      if (!arm_proof_elide(cg, in, LANG_IR_PROOF_DIV_NONZERO)) {
+        e_cmp_imm(cg, A64_X10, 0u, 0u);
+        emit_trap_if(cg, A64_COND_EQ, cg->trap_r0003);
+      }
       if (is_signed) {
-        A64Label not_min = cg_new_label(cg);
-        if (cg->failed) {
-          return;
+        if (!arm_proof_elide(cg, in, LANG_IR_PROOF_DIV_NO_OVERFLOW)) {
+          A64Label not_min = cg_new_label(cg);
+          if (cg->failed) {
+            return;
+          }
+          e_mov_imm(cg, A64_X12,
+                    is64 ? UINT64_C(0x8000000000000000)
+                         : UINT64_C(0xffffffff80000000));
+          e_cmp_reg(cg, A64_X9, A64_X12);
+          e_b_cond(cg, A64_COND_NE, not_min);
+          e_mov_imm(cg, A64_X13, UINT64_C(0xffffffffffffffff));
+          e_cmp_reg(cg, A64_X10, A64_X13);
+          emit_trap_if(cg, A64_COND_EQ, cg->trap_r0002);
+          bind_label(cg, not_min);
         }
-        e_mov_imm(cg, A64_X12,
-                  is64 ? UINT64_C(0x8000000000000000)
-                       : UINT64_C(0xffffffff80000000));
-        e_cmp_reg(cg, A64_X9, A64_X12);
-        e_b_cond(cg, A64_COND_NE, not_min);
-        e_mov_imm(cg, A64_X13, UINT64_C(0xffffffffffffffff));
-        e_cmp_reg(cg, A64_X10, A64_X13);
-        emit_trap_if(cg, A64_COND_EQ, cg->trap_r0002);
-        bind_label(cg, not_min);
         e_sdiv(cg, A64_X11, A64_X9, A64_X10);
       } else {
         e_udiv(cg, A64_X11, A64_X9, A64_X10);
@@ -3768,6 +3821,15 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
   g.mod = mod;
   g.fn = fn;
   g.n_locals = fn->n_locals;
+  LangIrRangeProof proof;
+  memset(&proof, 0, sizeof(proof));
+  if (lang_ir_range_proof_compute(mod, fn, &proof) != 0) {
+    lang_ir_range_proof_free(&proof);
+    cg_fail(cg, "out of memory computing range proofs");
+    return;
+  }
+  cg->proof = &proof;
+  cg->proof_fn = fn;
   if (analyze_function(mod, fn, &g.an, cg->issues) != 0) {
     cg_fail(cg, "function analysis failed");
     return;
@@ -3956,7 +4018,9 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
         emit_load_stack(&g, d - 2u, A64_X9);
         emit_load_stack(&g, d - 1u, A64_X10);
-        emit_bounds_imm(cg, A64_X10, len, cg->trap_r0001);
+        if (!arm_proof_elide(cg, in, LANG_IR_PROOF_INDEX_BOUNDS)) {
+          emit_bounds_imm(cg, A64_X10, len, cg->trap_r0001);
+        }
         e_lsl_imm(cg, A64_X10, A64_X10, 3u);
         e_add_reg(cg, A64_X9, A64_X9, A64_X10);
         TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
@@ -3967,7 +4031,9 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         const LangIrType *t = &mod->types[in->type];
         uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
         emit_load_stack(&g, d - 2u, A64_X10);
-        emit_bounds_imm(cg, A64_X10, len, cg->trap_r0001);
+        if (!arm_proof_elide(cg, in, LANG_IR_PROOF_INDEX_BOUNDS)) {
+          emit_bounds_imm(cg, A64_X10, len, cg->trap_r0001);
+        }
         uint64_t bytes = 8u * (len == 0u ? 1u : len);
         e_mov_imm(cg, A64_X0, bytes);
         emit_rt_alloc_call(cg);
@@ -4190,9 +4256,11 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
       case LIR_STR_GET: {
         emit_load_stack(&g, d - 2u, A64_X9);
         emit_load_stack(&g, d - 1u, A64_X10);
-        emit_ld_off(cg, A64_X11, A64_X9, 8);
-        e_cmp_reg(cg, A64_X10, A64_X11);
-        emit_trap_if(cg, A64_COND_CS, cg->trap_r0001);
+        if (!arm_proof_elide(cg, in, LANG_IR_PROOF_STR_BOUNDS)) {
+          emit_ld_off(cg, A64_X11, A64_X9, 8);
+          e_cmp_reg(cg, A64_X10, A64_X11);
+          emit_trap_if(cg, A64_COND_CS, cg->trap_r0001);
+        }
         TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
         e_add_reg(cg, A64_X9, A64_X9, A64_X10);
         e_and_imm(cg, A64_X12, A64_X9, UINT64_C(7));
@@ -4409,6 +4477,9 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
   free(local_low);
   free(local_high);
 cleanup:
+  cg->proof = NULL;
+  cg->proof_fn = NULL;
+  lang_ir_range_proof_free(&proof);
   free(g.ulabels);
   free(g.ulabel_def);
   analysis_free(&g.an);

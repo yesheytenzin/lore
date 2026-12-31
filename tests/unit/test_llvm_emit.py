@@ -704,10 +704,43 @@ def main() -> int:
         )
         checks += 1
 
+        # Range-proof elision in the LLVM emitter: masked index and bounded
+        # divisor checks disappear, while dynamically unsafe programs keep
+        # the shared runtime trap calls and execute parity.
+        PROOF_RANGE = """
+fn masked_index(v: i32) -> i32 {
+  i32[5] a = [10, 20, 30, 40, 50];
+  i32 idx = v & 3;
+  i32 idx2 = idx + 1;
+  return a[idx2];
+}
+fn safe_arith(v: i32) -> i32 {
+  i32 d = (v & 7) + 1;
+  i32 q = v / d;
+  i32 r = v % d;
+  return q + r + d;
+}
+fn main() -> i32 {
+  print_i32(masked_index(7)); print_nl();
+  print_i32(masked_index(-1)); print_nl();
+  print_i32(safe_arith(100)); print_nl();
+  print_i32(safe_arith(-100)); print_nl();
+  return 0;
+}
+"""
+        proof_ll = check_program(driver, tmp, "proof_range", PROOF_RANGE,
+                                 "50\n50\n25\n-15\n", opt=0)
+        proof_text = proof_ll.read_text()
+        if "call void @lang_rt_bounds" in proof_text:
+            raise AssertionError("LLVM emitter kept provably redundant bounds call")
+        if "call i32 @lang_rt_div_i32" in proof_text:
+            raise AssertionError("LLVM emitter kept provably safe div call")
+        checks += 1
+
         # llc must accept the emitted IR (textual assembly verification).
         llc = shutil.which("llc")
         if llc is not None:
-            for ll in (agg_ll, pat_ll, opt_ll):
+            for ll in (agg_ll, pat_ll, opt_ll, proof_ll):
                 asm = tmp / (ll.stem + ".s")
                 res = run([llc, str(ll), "-o", str(asm)])
                 if res.returncode != 0:

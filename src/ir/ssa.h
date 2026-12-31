@@ -329,4 +329,33 @@ int lang_ssa_allocate_registers(const LangSsaFunction *fn,
                                 LangIrIssueList *issues);
 void lang_ssa_regalloc_free(LangSsaRegAlloc *ra);
 
+
+/* ---------------------------------------------------------------------- */
+/* Shared range-proof check elision analysis (all backends)                */
+/* ---------------------------------------------------------------------- */
+
+/* Per-instruction proof flags computed from conservative stack-IR ranges.
+ * A bit is set only when the corresponding trapping runtime check is proven
+ * redundant; unproven/unknown values leave flags clear (fail-closed). */
+#define LANG_IR_PROOF_INDEX_BOUNDS 0x01u /* array index in [0,len) */
+#define LANG_IR_PROOF_STR_BOUNDS 0x02u   /* string index in [0,len) */
+#define LANG_IR_PROOF_DIV_NONZERO 0x04u  /* divisor provably nonzero */
+#define LANG_IR_PROOF_DIV_NO_OVERFLOW 0x08u /* signed div min/-1 excluded */
+#define LANG_IR_PROOF_NO_SIGNED_OVERFLOW 0x10u /* add/sub/mul/neg safe */
+#define LANG_IR_PROOF_STR_LEN 0x20u      /* str_len[i] populated */
+
+typedef struct LangIrRangeProof {
+  size_t n_instrs;
+  uint8_t *flags;    /* one entry per LangIrFunction instruction */
+  uint64_t *str_len; /* known literal byte length for STR_GET proofs */
+} LangIrRangeProof;
+
+/* Compute proof flags for one function. Returns 0 on success (including
+ * empty functions) and nonzero on allocation failure, leaving out empty. */
+int lang_ir_range_proof_compute(const LangIrModule *mod,
+                                const LangIrFunction *fn,
+                                LangIrRangeProof *out);
+void lang_ir_range_proof_free(LangIrRangeProof *proof);
+
 #endif /* LANG_IR_SSA_H */
+

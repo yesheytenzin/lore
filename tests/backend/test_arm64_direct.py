@@ -1243,6 +1243,69 @@ def main() -> int:
         for trap_src in ctraps:
             cases.append((trap_src, b"", 101, b"R0002"))
 
+        # Range-proof check elision in direct ARM64: masked array index and
+        # bounded divisor checks are removed from the emitted assembly, while
+        # a dynamically out-of-bounds index still traps with R0001 parity.
+        proof_src = tmp / "proof_range_arm64.lore"
+        proof_src.write_text("""\
+fn masked_index(v: i32) -> i32 {
+  i32[5] a = [10, 20, 30, 40, 50];
+  i32 idx = v & 3;
+  i32 idx2 = idx + 1;
+  return a[idx2];
+}
+fn safe_arith(v: i32) -> i32 {
+  i32 d = (v & 7) + 1;
+  i32 q = v / d;
+  i32 r = v % d;
+  return q + r + d;
+}
+fn main() -> i32 {
+  print_i32(masked_index(7)); print_nl();
+  print_i32(masked_index(-1)); print_nl();
+  print_i32(safe_arith(100)); print_nl();
+  print_i32(safe_arith(-100)); print_nl();
+  return 0;
+}
+""", encoding="utf-8")
+        pr = run([harness, "emit-asm", proof_src, "0"])
+        if pr.returncode != 0:
+            fail(f"arm64 proof asm emit failed: {pr.stderr!r}")
+        asm_text = pr.stdout
+        start = asm_text.find("lang_fn_0_masked_index:")
+        end = asm_text.find(".globl", start + 1)
+        if start < 0 or end < 0:
+            fail("arm64 proof asm missing masked_index block")
+        block = asm_text[start:end]
+        if "b.ls" in block or "b.hs" in block or "b.lo" in block:
+            fail("arm64 masked_index kept provably redundant bounds check")
+        dyn_src = tmp / "range_dynamic_arm64.lore"
+        dyn_src.write_text("""\
+fn idx(v: i32) -> i32 {
+  i32[3] a = [1, 2, 3];
+  return a[v & 7];
+}
+fn main() -> i32 {
+  i32[3] a = [1, 2, 3];
+  print_i32(a[1]); print_nl();
+  print_i32(idx(7)); print_nl();
+  return 0;
+}
+""", encoding="utf-8")
+        dr = run([harness, "emit-asm", dyn_src, "0"])
+        if dr.returncode != 0:
+            fail(f"arm64 dynamic trap asm emit failed: {dr.stderr!r}")
+        if "b.ls" not in dr.stdout and "b.lo" not in dr.stdout and \
+           "b.hs" not in dr.stdout:
+            fail("arm64 dynamic bounds check disappeared")
+        if qemu:
+            pex = emit_exe(harness, proof_src, tmp / "proof_range_arm64.exe")
+            pbres = run_binary(qemu, pex)
+            if pbres.returncode != 0 or pbres.stdout != b"50\n50\n25\n-15\n":
+                fail(f"arm64 proof executable mismatch: rc={pbres.returncode} "
+                     f"out={pbres.stdout!r}")
+        print("range proof elision asm + dynamic trap preservation: OK")
+
         if not qemu:
             print("qemu-aarch64-static not found: skipping execution tests")
         else:

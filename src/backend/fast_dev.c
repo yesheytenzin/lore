@@ -14,6 +14,8 @@
  * assembler, linker, libc, CRT or C codegen is involved.
  */
 #include "fast_dev.h"
+
+#include "../ir/ssa.h"
 #include "dwarf_info.h"
 #include "dwarf_line.h"
 
@@ -2666,11 +2668,33 @@ typedef struct EmitCtx {
   unsigned char *local_pin;
   int cs_reserved[FD_CS_REGS];
   int in_call_args; /* ABI arg registers may already hold values */
+  /* Conservative range-proof flags for trapping-check elision. */
+  LangIrRangeProof proof;
   /* Liveness row used by store-elision decisions (NULL = store always). */
   const unsigned char *live_row;
   size_t live_words;
   size_t live_max_depth;
 } EmitCtx;
+
+static unsigned fd_proof_bits(const EmitCtx *g, const LangIrInstr *in) {
+  if (g == NULL || g->proof.flags == NULL || g->fn == NULL ||
+      in == NULL) {
+    return 0u;
+  }
+  size_t pos = (size_t)(in - g->fn->instrs);
+  if (pos >= g->fn->n_instrs) {
+    return 0u;
+  }
+  return (unsigned)g->proof.flags[pos];
+}
+
+static int fd_proof_elide(EmitCtx *g, const LangIrInstr *in, unsigned bit) {
+  if ((fd_proof_bits(g, in) & bit) == 0u) {
+    return 0;
+  }
+  g->fd->stats.proof_checks_elided++;
+  return 1;
+}
 
 static int32_t fn_local_off(const EmitCtx *g, uint32_t idx) {
   (void)g;
@@ -4312,7 +4336,8 @@ static void emit_int_binop(EmitCtx *g, const LangIrInstr *in) {
       fd_plain(fd, in->op == LIR_ADD
                        ? (is64 ? TPL_ADD_RAX_RCX : TPL_ADD_EAX_ECX)
                        : (is64 ? TPL_SUB_RAX_RCX : TPL_SUB_EAX_ECX));
-      if (is_signed) {
+      if (is_signed && !fd_proof_elide(g, in,
+                                       LANG_IR_PROOF_NO_SIGNED_OVERFLOW)) {
         fd_emit_label(fd, TPL_JO_REL32, fd->lbl_trap_r0002);
       }
       if (!is64 && is_signed) {
@@ -4321,7 +4346,8 @@ static void emit_int_binop(EmitCtx *g, const LangIrInstr *in) {
       break;
     case LIR_MUL:
       fd_plain(fd, is64 ? TPL_IMUL_RAX_RCX : TPL_IMUL_EAX_ECX);
-      if (is_signed) {
+      if (is_signed && !fd_proof_elide(g, in,
+                                       LANG_IR_PROOF_NO_SIGNED_OVERFLOW)) {
         fd_emit_label(fd, TPL_JO_REL32, fd->lbl_trap_r0002);
       }
       if (!is64 && is_signed) {
@@ -4330,19 +4356,23 @@ static void emit_int_binop(EmitCtx *g, const LangIrInstr *in) {
       break;
     case LIR_DIV:
     case LIR_MOD:
-      fd_plain(fd, TPL_TEST_RCX_RCX);
-      fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_r0003);
+      if (!fd_proof_elide(g, in, LANG_IR_PROOF_DIV_NONZERO)) {
+        fd_plain(fd, TPL_TEST_RCX_RCX);
+        fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_r0003);
+      }
       if (is_signed) {
-        size_t lbl_ok = fd_label_new(fd);
-        uint64_t minv = is64 ? (uint64_t)INT64_MIN
-                             : (uint64_t)(int64_t)INT32_MIN;
-        fd_imm64(fd, TPL_MOV_IMM64_RDX, minv);
-        fd_plain(fd, TPL_CMP_RAX_RDX);
-        fd_emit_label(fd, TPL_JNE_REL32, lbl_ok);
-        fd_imm32(fd, TPL_CMP_RCX_IMM32, (uint32_t)(int32_t)-1);
-        fd_emit_label(fd, TPL_JNE_REL32, lbl_ok);
-        fd_emit_label(fd, TPL_JMP_REL32, fd->lbl_trap_r0002);
-        fd_label_def(fd, lbl_ok);
+        if (!fd_proof_elide(g, in, LANG_IR_PROOF_DIV_NO_OVERFLOW)) {
+          size_t lbl_ok = fd_label_new(fd);
+          uint64_t minv = is64 ? (uint64_t)INT64_MIN
+                               : (uint64_t)(int64_t)INT32_MIN;
+          fd_imm64(fd, TPL_MOV_IMM64_RDX, minv);
+          fd_plain(fd, TPL_CMP_RAX_RDX);
+          fd_emit_label(fd, TPL_JNE_REL32, lbl_ok);
+          fd_imm32(fd, TPL_CMP_RCX_IMM32, (uint32_t)(int32_t)-1);
+          fd_emit_label(fd, TPL_JNE_REL32, lbl_ok);
+          fd_emit_label(fd, TPL_JMP_REL32, fd->lbl_trap_r0002);
+          fd_label_def(fd, lbl_ok);
+        }
         fd_plain(fd, is64 ? TPL_CQO : TPL_CDQ);
         fd_plain(fd, is64 ? TPL_IDIV_RCX : TPL_IDIV_ECX);
       } else {
@@ -4453,7 +4483,8 @@ static int emit_int_binop_imm(EmitCtx *g, const LangIrInstr *in, uint64_t v) {
       return 0;
   }
   fd_imm32(fd, t, (uint32_t)(v & 0xffffffffu));
-  if (check_ovf) {
+  if (check_ovf &&
+      !fd_proof_elide(g, in, LANG_IR_PROOF_NO_SIGNED_OVERFLOW)) {
     fd_emit_label(fd, TPL_JO_REL32, fd->lbl_trap_r0002);
   }
   if (!is64 && is_signed) {
@@ -4496,7 +4527,8 @@ static int emit_int_binop_rax_rdx(EmitCtx *g, const LangIrInstr *in) {
   }
   fd_plain(fd, t);
   if ((in->op == LIR_ADD || in->op == LIR_SUB || in->op == LIR_MUL) &&
-      is_signed) {
+      is_signed &&
+      !fd_proof_elide(g, in, LANG_IR_PROOF_NO_SIGNED_OVERFLOW)) {
     fd_emit_label(fd, TPL_JO_REL32, fd->lbl_trap_r0002);
   }
   if (!is64 && is_signed) {
@@ -4581,7 +4613,8 @@ static void emit_int_binop_operands(EmitCtx *g, const LangIrInstr *in,
         evict_rdx(g);
         fd_imm64(fd, TPL_MOV_IMM64_RCX, v);
         if (is_signed) {
-          if (is_neg1) {
+          if (is_neg1 &&
+              !fd_proof_elide(g, in, LANG_IR_PROOF_DIV_NO_OVERFLOW)) {
             size_t lbl_ok = fd_label_new(fd);
             uint64_t minv = is64d ? (uint64_t)INT64_MIN
                                   : (uint64_t)(int64_t)INT32_MIN;
@@ -6292,6 +6325,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
   g.fd = fd;
   g.mod = mod;
   g.fn = fn;
+  (void)lang_ir_range_proof_compute(mod, fn, &g.proof);
   g.n_locals = fn->n_locals;
   const char *saved_fn = fd->cur_fn;
   fd->cur_fn = fn->name;
@@ -6917,7 +6951,9 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
         emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RCX);
         emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
-        emit_bounds_check_imm(&g, len);
+        if (!fd_proof_elide(&g, in, LANG_IR_PROOF_INDEX_BOUNDS)) {
+          emit_bounds_check_imm(&g, len);
+        }
         fd_imm8(fd, TPL_SHL_RAX_IMM8, 3u);
         fd_plain(fd, TPL_ADD_RAX_RCX);
         fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
@@ -6929,7 +6965,9 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         const LangIrType *t = &mod->types[in->type];
         uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
         emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RAX);
-        emit_bounds_check_imm(&g, len);
+        if (!fd_proof_elide(&g, in, LANG_IR_PROOF_INDEX_BOUNDS)) {
+          emit_bounds_check_imm(&g, len);
+        }
         uint64_t bytes = 8u * (len == 0u ? 1u : len);
         fd_imm64(fd, TPL_MOV_IMM64_RDI, bytes);
         fd_emit_alloc_call(fd);
@@ -7201,10 +7239,12 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_STR_GET:
         emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RCX);
         emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
-        evict_rdx(&g);
-        fd_plain(fd, TPL_MOV_RCX_DISP8_8_TO_RDX);
-        fd_plain(fd, TPL_CMP_RAX_RDX);
-        fd_emit_label(fd, TPL_JAE_REL32, fd->lbl_trap_r0001);
+        if (!fd_proof_elide(&g, in, LANG_IR_PROOF_STR_BOUNDS)) {
+          evict_rdx(&g);
+          fd_plain(fd, TPL_MOV_RCX_DISP8_8_TO_RDX);
+          fd_plain(fd, TPL_CMP_RAX_RDX);
+          fd_emit_label(fd, TPL_JAE_REL32, fd->lbl_trap_r0001);
+        }
         fd_plain(fd, TPL_MOV_RCX_PTR_TO_RCX);
         fd_plain(fd, TPL_ADD_RAX_RCX);
         fd_plain(fd, TPL_MOVZX_EAX_RAX_PTR);
@@ -7577,6 +7617,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
     fd_end_debug_sequence(fd);
   }
 cleanup:
+  lang_ir_range_proof_free(&g.proof);
   free(label_pos);
   free(is_target);
   free(skip);

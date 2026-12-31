@@ -3964,3 +3964,811 @@ cleanup:
   }
   return 0;
 }
+
+/* ---------------------------------------------------------------------- */
+/* Shared range-proof analysis for trapping checks (all backends)          */
+/* ---------------------------------------------------------------------- */
+
+typedef struct RpVal {
+  int range_valid;
+  int is_uns;
+  int64_t slo;
+  int64_t shi;
+  uint64_t ulo;
+  uint64_t uhi;
+  int str_known;
+  uint64_t str_len;
+} RpVal;
+
+static RpVal rp_unknown(void) {
+  RpVal v;
+  memset(&v, 0, sizeof(v));
+  return v;
+}
+
+static RpVal rp_signed(int64_t lo, int64_t hi) {
+  RpVal v = rp_unknown();
+  v.range_valid = 1;
+  v.slo = lo;
+  v.shi = hi;
+  return v;
+}
+
+static RpVal rp_unsigned(uint64_t lo, uint64_t hi) {
+  RpVal v = rp_unknown();
+  v.range_valid = 1;
+  v.is_uns = 1;
+  v.ulo = lo;
+  v.uhi = hi;
+  return v;
+}
+
+static int rp_type_domain(uint32_t t, int *is_uns) {
+  switch (t) {
+    case LIR_T_I32:
+    case LIR_T_I64:
+      *is_uns = 0;
+      return 1;
+    case LIR_T_U32:
+    case LIR_T_U64:
+    case LIR_T_BOOL:
+      *is_uns = 1;
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+static int rp_fits(uint32_t t, const RpVal *v) {
+  if (!v->range_valid) {
+    return 0;
+  }
+  if (!v->is_uns) {
+    if (t == LIR_T_I32) {
+      return v->slo >= INT32_MIN && v->shi <= INT32_MAX;
+    }
+    return t == LIR_T_I64 || t == LIR_T_I32;
+  }
+  if (t == LIR_T_U32) {
+    return v->uhi <= UINT32_MAX;
+  }
+  if (t == LIR_T_BOOL) {
+    return v->uhi <= 1u;
+  }
+  return t == LIR_T_U64 || t == LIR_T_U32 || t == LIR_T_BOOL;
+}
+
+static int rp_sadd_ovf(int64_t a, int64_t b, int64_t *r) {
+#if defined(__GNUC__)
+  return __builtin_add_overflow(a, b, r);
+#else
+  if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+    return 1;
+  }
+  *r = a + b;
+  return 0;
+#endif
+}
+
+static int rp_ssub_ovf(int64_t a, int64_t b, int64_t *r) {
+#if defined(__GNUC__)
+  return __builtin_sub_overflow(a, b, r);
+#else
+  if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) {
+    return 1;
+  }
+  *r = a - b;
+  return 0;
+#endif
+}
+
+static int rp_smul_ovf(int64_t a, int64_t b, int64_t *r) {
+#if defined(__GNUC__)
+  return __builtin_mul_overflow(a, b, r);
+#else
+  (void)a;
+  (void)b;
+  (void)r;
+  return 1;
+#endif
+}
+
+static int rp_uadd_ovf(uint64_t a, uint64_t b, uint64_t *r) {
+#if defined(__GNUC__)
+  return __builtin_add_overflow(a, b, r);
+#else
+  if (a > UINT64_MAX - b) {
+    return 1;
+  }
+  *r = a + b;
+  return 0;
+#endif
+}
+
+static int rp_umul_ovf(uint64_t a, uint64_t b, uint64_t *r) {
+#if defined(__GNUC__)
+  return __builtin_mul_overflow(a, b, r);
+#else
+  (void)a;
+  (void)b;
+  (void)r;
+  return 1;
+#endif
+}
+
+static int rp_binop(LangIrOp op, uint32_t t, const RpVal *a, const RpVal *b,
+                    RpVal *out) {
+  int is_uns = 0;
+  if (!rp_type_domain(t, &is_uns) || !a->range_valid || !b->range_valid ||
+      a->is_uns != is_uns || b->is_uns != is_uns) {
+    return 0;
+  }
+  RpVal r = rp_unknown();
+  if (!is_uns) {
+    if (op == LIR_ADD) {
+      int64_t lo = 0, hi = 0;
+      if (rp_sadd_ovf(a->slo, b->slo, &lo) ||
+          rp_sadd_ovf(a->shi, b->shi, &hi)) {
+        return 0;
+      }
+      r = rp_signed(lo, hi);
+    } else if (op == LIR_SUB) {
+      int64_t lo = 0, hi = 0;
+      if (rp_ssub_ovf(a->slo, b->shi, &lo) ||
+          rp_ssub_ovf(a->shi, b->slo, &hi)) {
+        return 0;
+      }
+      r = rp_signed(lo, hi);
+    } else if (op == LIR_MUL) {
+      int64_t c[4];
+      if (rp_smul_ovf(a->slo, b->slo, &c[0]) ||
+          rp_smul_ovf(a->slo, b->shi, &c[1]) ||
+          rp_smul_ovf(a->shi, b->slo, &c[2]) ||
+          rp_smul_ovf(a->shi, b->shi, &c[3])) {
+        return 0;
+      }
+      int64_t lo = c[0], hi = c[0];
+      for (int k = 1; k < 4; k++) {
+        if (c[k] < lo) lo = c[k];
+        if (c[k] > hi) hi = c[k];
+      }
+      r = rp_signed(lo, hi);
+    } else {
+      return 0;
+    }
+  } else {
+    if (op == LIR_ADD) {
+      uint64_t lo = 0, hi = 0;
+      if (rp_uadd_ovf(a->ulo, b->ulo, &lo) ||
+          rp_uadd_ovf(a->uhi, b->uhi, &hi)) {
+        return 0;
+      }
+      r = rp_unsigned(lo, hi);
+    } else if (op == LIR_SUB) {
+      if (a->ulo < b->uhi) {
+        return 0;
+      }
+      r = rp_unsigned(a->ulo - b->uhi, a->uhi - b->ulo);
+    } else if (op == LIR_MUL) {
+      uint64_t lo = 0, hi = 0;
+      if (rp_umul_ovf(a->ulo, b->ulo, &lo) ||
+          rp_umul_ovf(a->uhi, b->uhi, &hi)) {
+        return 0;
+      }
+      r = rp_unsigned(lo, hi);
+    } else {
+      return 0;
+    }
+  }
+  if (!rp_fits(t, &r)) {
+    return 0;
+  }
+  *out = r;
+  return 1;
+}
+
+static int rp_const_val(const RpVal *v, uint32_t t, int want_uns,
+                        uint64_t *out_u, int64_t *out_s) {
+  if (!v->range_valid || v->is_uns != want_uns) {
+    return 0;
+  }
+  if (want_uns) {
+    if (v->ulo != v->uhi) {
+      return 0;
+    }
+    uint64_t x = v->ulo;
+    if (t == LIR_T_U32) {
+      x = (uint64_t)(uint32_t)x;
+    } else if (t == LIR_T_BOOL) {
+      x = x != 0u ? 1u : 0u;
+    }
+    if (out_u != NULL) *out_u = x;
+    return 1;
+  }
+  if (v->slo != v->shi) {
+    return 0;
+  }
+  int64_t x = v->slo;
+  if (t == LIR_T_I32) {
+    x = (int64_t)(int32_t)x;
+  }
+  if (out_s != NULL) *out_s = x;
+  return 1;
+}
+
+static int rp_value_in_bounds(const RpVal *idx, uint64_t len) {
+  if (!idx->range_valid) {
+    return 0;
+  }
+  if (idx->is_uns) {
+    return idx->uhi < len;
+  }
+  if (idx->slo < 0) {
+    return 0;
+  }
+  return (uint64_t)idx->shi < len;
+}
+
+static int rp_value_nonzero(const RpVal *v) {
+  if (!v->range_valid) {
+    return 0;
+  }
+  if (v->is_uns) {
+    return v->ulo > 0u;
+  }
+  return v->slo > 0 || v->shi < 0;
+}
+
+static int rp_value_excludes_min(const RpVal *v, uint32_t t) {
+  if (!v->range_valid || v->is_uns) {
+    return 0;
+  }
+  int64_t minv = t == LIR_T_I64 ? INT64_MIN : (int64_t)INT32_MIN;
+  return v->slo > minv;
+}
+
+static int rp_value_excludes_minus_one(const RpVal *v) {
+  if (!v->range_valid || v->is_uns) {
+    return 0;
+  }
+  return v->shi < -1 || v->slo > -1;
+}
+
+static RpVal rp_shift_mask(uint32_t t, const RpVal *a, const RpVal *b,
+                           int mask_mode, int op_and) {
+  int is_uns = 0;
+  if (!rp_type_domain(t, &is_uns)) {
+    return rp_unknown();
+  }
+  if (op_and) {
+    if (!is_uns) {
+      for (int k = 0; k < 2; k++) {
+        const RpVal *c = k == 0 ? a : b;
+        const RpVal *o = k == 0 ? b : a;
+        int64_t mask = 0;
+        if (rp_const_val(c, t, 0, NULL, &mask) && mask >= 0) {
+          int64_t hi = mask;
+          if (o->range_valid && !o->is_uns && o->slo >= 0 &&
+              o->shi < hi) {
+            hi = o->shi;
+          }
+          return rp_signed(0, hi);
+        }
+      }
+    } else {
+      for (int k = 0; k < 2; k++) {
+        const RpVal *c = k == 0 ? a : b;
+        const RpVal *o = k == 0 ? b : a;
+        uint64_t mask = 0;
+        if (a->is_uns && b->is_uns &&
+            rp_const_val(c, t, 1, &mask, NULL)) {
+          uint64_t hi = mask;
+          if (o->range_valid && o->is_uns && o->uhi < hi) {
+            hi = o->uhi;
+          }
+          return rp_unsigned(0, hi);
+        }
+      }
+    }
+  }
+  if (mask_mode != 0 && a->range_valid && b->range_valid && b->is_uns) {
+    uint64_t sh = 0;
+    if (rp_const_val(b, t, 1, &sh, NULL)) {
+      uint64_t width = t == LIR_T_U64 || t == LIR_T_I64 ? 64u : 32u;
+      if (sh < width) {
+        if (is_uns && a->is_uns) {
+          return rp_unsigned(a->ulo >> sh, a->uhi >> sh);
+        }
+        if (!is_uns && !a->is_uns && a->slo >= 0) {
+          return rp_signed(a->slo >> sh, a->shi >> sh);
+        }
+      }
+    }
+  }
+  return rp_unknown();
+}
+
+static RpVal rp_shl_val(uint32_t t, const RpVal *a, const RpVal *b) {
+  int is_uns = 0;
+  if (!rp_type_domain(t, &is_uns) || !is_uns || !a->range_valid ||
+      !a->is_uns || !b->range_valid || !b->is_uns) {
+    return rp_unknown();
+  }
+  uint64_t sh = 0;
+  if (!rp_const_val(b, t, 1, &sh, NULL)) {
+    return rp_unknown();
+  }
+  uint64_t width = t == LIR_T_U64 ? 64u : 32u;
+  uint64_t max = t == LIR_T_U64 ? UINT64_MAX : (uint64_t)UINT32_MAX;
+  if (sh >= width || sh >= 64u || a->uhi > (max >> sh)) {
+    return rp_unknown();
+  }
+  return rp_unsigned(a->ulo << sh, a->uhi << sh);
+}
+
+static RpVal rp_divmod_val(LangIrOp op, uint32_t t, const RpVal *a,
+                           const RpVal *b) {
+  int is_uns = 0;
+  if (!rp_type_domain(t, &is_uns) || !is_uns || !a->range_valid ||
+      !a->is_uns || !b->range_valid || !b->is_uns) {
+    return rp_unknown();
+  }
+  uint64_t dv = 0;
+  if (!rp_const_val(b, t, 1, &dv, NULL) || dv == 0u) {
+    return rp_unknown();
+  }
+  if (op == LIR_MOD) {
+    return rp_unsigned(0, dv - 1u);
+  }
+  if (op == LIR_DIV) {
+    return rp_unsigned(a->ulo / dv, a->uhi / dv);
+  }
+  return rp_unknown();
+}
+
+static int rp_stack_push(RpVal **st, size_t *n, size_t *cap,
+                         const RpVal *v) {
+  if (*n == *cap) {
+    size_t nc = *cap == 0 ? 16u : *cap * 2u;
+    RpVal *g = (RpVal *)realloc(*st, nc * sizeof(RpVal));
+    if (g == NULL) {
+      return -1;
+    }
+    *st = g;
+    *cap = nc;
+  }
+  (*st)[(*n)++] = *v;
+  return 0;
+}
+
+static RpVal rp_stack_pop(RpVal *st, size_t *n) {
+  if (*n == 0u) {
+    return rp_unknown();
+  }
+  return st[--(*n)];
+}
+
+static void rp_locals_reset(RpVal *locals, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    locals[i] = rp_unknown();
+  }
+}
+
+void lang_ir_range_proof_free(LangIrRangeProof *p) {
+  if (p == NULL) {
+    return;
+  }
+  free(p->flags);
+  free(p->str_len);
+  memset(p, 0, sizeof(*p));
+}
+
+/* Forward block-local abstract interpretation of stack IR computing
+ * conservative value ranges and string-literal lengths. Every fact is
+ * dropped at control-flow labels/branches and unknown/aliasing operations,
+ * so proofs fail closed and unproven checks stay emitted. */
+int lang_ir_range_proof_compute(const LangIrModule *mod,
+                                const LangIrFunction *fn,
+                                LangIrRangeProof *out) {
+  if (out == NULL) {
+    return 1;
+  }
+  memset(out, 0, sizeof(*out));
+  if (mod == NULL || fn == NULL) {
+    return 0;
+  }
+  size_t n = fn->n_instrs;
+  out->n_instrs = n;
+  if (n == 0u) {
+    return 0;
+  }
+  out->flags = (uint8_t *)calloc(n, sizeof(uint8_t));
+  out->str_len = (uint64_t *)calloc(n, sizeof(uint64_t));
+  RpVal *locals = NULL;
+  RpVal *st = NULL;
+  size_t sn = 0, scap = 0;
+  int failed = 0;
+  if (out->flags == NULL || out->str_len == NULL) {
+    failed = 1;
+  }
+  if (!failed && fn->n_locals > 0u) {
+    locals = (RpVal *)calloc(fn->n_locals, sizeof(RpVal));
+    if (locals == NULL) {
+      failed = 1;
+    }
+  }
+  if (failed) {
+    lang_ir_range_proof_free(out);
+    return 1;
+  }
+  int locals_addr_taken = 0;
+  for (size_t i = 0; i < n && !failed; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    uint8_t fl = 0;
+    uint64_t slen = 0;
+    uint32_t t = in->type;
+    switch (in->op) {
+      case LIR_NOP:
+        break;
+      case LIR_LABEL:
+      case LIR_JMP:
+        sn = 0;
+        rp_locals_reset(locals, fn->n_locals);
+        break;
+      case LIR_JZ:
+      case LIR_JNZ: {
+        (void)rp_stack_pop(st, &sn);
+        sn = 0;
+        rp_locals_reset(locals, fn->n_locals);
+        break;
+      }
+      case LIR_PUSH_I32: {
+        RpVal v = rp_signed((int64_t)(int32_t)in->i64,
+                            (int64_t)(int32_t)in->i64);
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_PUSH_I64: {
+        RpVal v = rp_signed(in->i64, in->i64);
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_PUSH_U32: {
+        RpVal v = rp_unsigned((uint64_t)(uint32_t)in->u64,
+                              (uint64_t)(uint32_t)in->u64);
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_PUSH_U64: {
+        RpVal v = rp_unsigned(in->u64, in->u64);
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_PUSH_BOOL: {
+        uint64_t b = in->u64 != 0u ? 1u : 0u;
+        RpVal v = rp_unsigned(b, b);
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_PUSH_STR: {
+        RpVal v = rp_unknown();
+        if ((size_t)in->a < mod->n_strings) {
+          v.str_known = 1;
+          v.str_len = (uint64_t)mod->strings[in->a].len;
+        }
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_PUSH_F64:
+      case LIR_FN_ADDR:
+      case LIR_LOAD_GLOBAL:
+      case LIR_LADDR_GLOBAL: {
+        RpVal v = rp_unknown();
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_LOAD_LOCAL: {
+        RpVal v = rp_unknown();
+        if ((size_t)in->a < fn->n_locals) {
+          v = locals[in->a];
+        }
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_STORE_LOCAL: {
+        RpVal v = rp_stack_pop(st, &sn);
+        if ((size_t)in->a < fn->n_locals) {
+          locals[in->a] = v;
+        }
+        break;
+      }
+      case LIR_STORE_GLOBAL:
+        (void)rp_stack_pop(st, &sn);
+        break;
+      case LIR_ARRAY_NEW: {
+        for (uint32_t k = 0; k < in->a; k++) {
+          (void)rp_stack_pop(st, &sn);
+        }
+        RpVal v = rp_unknown();
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_ARRAY_GET: {
+        RpVal idx = rp_stack_pop(st, &sn);
+        (void)rp_stack_pop(st, &sn);
+        if ((size_t)t < mod->n_types) {
+          const LangIrType *ty = &mod->types[t];
+          uint64_t len = ty->len < 0 ? 0u : (uint64_t)ty->len;
+          if (rp_value_in_bounds(&idx, len)) {
+            fl |= LANG_IR_PROOF_INDEX_BOUNDS;
+          }
+        }
+        RpVal v = rp_unknown();
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_ARRAY_SET: {
+        (void)rp_stack_pop(st, &sn); /* value */
+        RpVal idx = rp_stack_pop(st, &sn);
+        (void)rp_stack_pop(st, &sn); /* array */
+        if ((size_t)t < mod->n_types) {
+          const LangIrType *ty = &mod->types[t];
+          uint64_t len = ty->len < 0 ? 0u : (uint64_t)ty->len;
+          if (rp_value_in_bounds(&idx, len)) {
+            fl |= LANG_IR_PROOF_INDEX_BOUNDS;
+          }
+        }
+        RpVal v = rp_unknown();
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_STR_GET: {
+        RpVal idx = rp_stack_pop(st, &sn);
+        RpVal s = rp_stack_pop(st, &sn);
+        if (s.str_known && rp_value_in_bounds(&idx, s.str_len)) {
+          fl |= LANG_IR_PROOF_STR_BOUNDS;
+          slen = s.str_len;
+        }
+        RpVal v = rp_unsigned(0, 255);
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_STRUCT_NEW: {
+        for (uint32_t k = 0; k < in->a; k++) {
+          (void)rp_stack_pop(st, &sn);
+        }
+        RpVal v = rp_unknown();
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_STRUCT_GET:
+        (void)rp_stack_pop(st, &sn);
+        {
+          RpVal v = rp_unknown();
+          if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        }
+        break;
+      case LIR_STRUCT_SET: {
+        (void)rp_stack_pop(st, &sn);
+        (void)rp_stack_pop(st, &sn);
+        RpVal v = rp_unknown();
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_ENUM_NEW: {
+        for (uint32_t k = 0; k < in->b; k++) {
+          (void)rp_stack_pop(st, &sn);
+        }
+        RpVal v = rp_unknown();
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_ENUM_TAG:
+      case LIR_ENUM_PAYLOAD: {
+        (void)rp_stack_pop(st, &sn);
+        RpVal v = rp_unknown();
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_LADDR_LOCAL:
+        locals_addr_taken = 1;
+        rp_locals_reset(locals, fn->n_locals);
+        {
+          RpVal v = rp_unknown();
+          if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        }
+        break;
+      case LIR_LFIELD_ADDR:
+      case LIR_PTR_LOAD:
+      case LIR_VIEW_NEW:
+      case LIR_VIEW_GET:
+      case LIR_VIEW_TARGET:
+      case LIR_STR_LEN:
+      case LIR_CAST:
+      case LIR_NOT:
+      case LIR_BITNOT:
+      case LIR_BOX_NEW:
+      case LIR_BOX_GET: {
+        (void)rp_stack_pop(st, &sn);
+        RpVal v = rp_unknown();
+        if (in->op == LIR_NOT) {
+          v = rp_unsigned(0, 1);
+        }
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_LARRAY_ADDR:
+      case LIR_PTR_STORE:
+      case LIR_VIEW_SET:
+      case LIR_VIEW_INDEX_ADDR:
+      case LIR_VIEW_INDEX_GET:
+      case LIR_BOX_SET: {
+        if (locals_addr_taken) {
+          rp_locals_reset(locals, fn->n_locals);
+        }
+        (void)rp_stack_pop(st, &sn);
+        (void)rp_stack_pop(st, &sn);
+        RpVal v = rp_unknown();
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_VIEW_INDEX_SET: {
+        if (locals_addr_taken) {
+          rp_locals_reset(locals, fn->n_locals);
+        }
+        (void)rp_stack_pop(st, &sn);
+        (void)rp_stack_pop(st, &sn);
+        (void)rp_stack_pop(st, &sn);
+        RpVal v = rp_unknown();
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_BOX_FREE:
+        (void)rp_stack_pop(st, &sn);
+        break;
+      case LIR_NEG: {
+        RpVal a = rp_stack_pop(st, &sn);
+        RpVal v = rp_unknown();
+        int is_uns = 0;
+        if (rp_type_domain(t, &is_uns) && !is_uns && a.range_valid &&
+            !a.is_uns && a.slo != INT64_MIN) {
+          int64_t lo = 0, hi = 0;
+          if (!rp_ssub_ovf(0, a.shi, &lo) &&
+              !rp_ssub_ovf(0, a.slo, &hi)) {
+            RpVal r = rp_signed(lo, hi);
+            if (rp_fits(t, &r)) {
+              v = r;
+              fl |= LANG_IR_PROOF_NO_SIGNED_OVERFLOW;
+            }
+          }
+        }
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_ADD:
+      case LIR_SUB:
+      case LIR_MUL:
+      case LIR_DIV:
+      case LIR_MOD:
+      case LIR_BITAND:
+      case LIR_BITOR:
+      case LIR_BITXOR:
+      case LIR_SHL:
+      case LIR_SHR: {
+        RpVal b = rp_stack_pop(st, &sn);
+        RpVal a = rp_stack_pop(st, &sn);
+        RpVal v = rp_unknown();
+        int is_uns = 0;
+        if (rp_type_domain(t, &is_uns) &&
+            (in->op == LIR_ADD || in->op == LIR_SUB ||
+             in->op == LIR_MUL)) {
+          RpVal r;
+          if (rp_binop(in->op, t, &a, &b, &r)) {
+            v = r;
+            if (!is_uns) {
+              fl |= LANG_IR_PROOF_NO_SIGNED_OVERFLOW;
+            }
+          }
+        } else if (in->op == LIR_BITAND) {
+          if (rp_type_domain(t, &is_uns)) {
+            v = rp_shift_mask(t, &a, &b, 0, 1);
+          }
+        } else if (in->op == LIR_SHR) {
+          if (rp_type_domain(t, &is_uns)) {
+            v = rp_shift_mask(t, &a, &b, 1, 0);
+          }
+        } else if (in->op == LIR_SHL) {
+          v = rp_shl_val(t, &a, &b);
+        } else if (in->op == LIR_DIV || in->op == LIR_MOD) {
+          if (rp_type_domain(t, &is_uns) && rp_value_nonzero(&b)) {
+            fl |= LANG_IR_PROOF_DIV_NONZERO;
+            if (is_uns || rp_value_excludes_minus_one(&b) ||
+                rp_value_excludes_min(&a, t)) {
+              fl |= LANG_IR_PROOF_DIV_NO_OVERFLOW;
+            }
+            if (is_uns) {
+              v = rp_divmod_val(in->op, t, &a, &b);
+            }
+          }
+        }
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_EQ:
+      case LIR_NE:
+      case LIR_LT:
+      case LIR_LE:
+      case LIR_GT:
+      case LIR_GE: {
+        (void)rp_stack_pop(st, &sn);
+        (void)rp_stack_pop(st, &sn);
+        RpVal v = rp_unsigned(0, 1);
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_DUP: {
+        RpVal top = sn > 0u ? st[sn - 1u] : rp_unknown();
+        if (rp_stack_push(&st, &sn, &scap, &top) != 0) failed = 1;
+        break;
+      }
+      case LIR_POP:
+        (void)rp_stack_pop(st, &sn);
+        break;
+      case LIR_CALL: {
+        const LangIrFunction *callee = NULL;
+        size_t argc = (size_t)in->b;
+        if ((size_t)in->a < mod->n_funcs) {
+          callee = &mod->funcs[in->a];
+          argc = callee->n_params;
+        }
+        for (size_t k = 0; k < argc; k++) {
+          (void)rp_stack_pop(st, &sn);
+        }
+        if (locals_addr_taken) {
+          rp_locals_reset(locals, fn->n_locals);
+        }
+        if (callee != NULL && callee->ret_type != LIR_T_VOID) {
+          RpVal v = rp_unknown();
+          if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        }
+        break;
+      }
+      case LIR_CALL_BUILTIN: {
+        size_t argc = (size_t)in->b;
+        for (size_t k = 0; k < argc; k++) {
+          (void)rp_stack_pop(st, &sn);
+        }
+        if (locals_addr_taken) {
+          rp_locals_reset(locals, fn->n_locals);
+        }
+        if (lang_ir_builtin_ret_type(in->a) != LIR_T_VOID) {
+          RpVal v = rp_unknown();
+          if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        }
+        break;
+      }
+      case LIR_RET:
+        if (in->type != LIR_T_VOID) {
+          (void)rp_stack_pop(st, &sn);
+        }
+        break;
+      default:
+        sn = 0;
+        rp_locals_reset(locals, fn->n_locals);
+        break;
+    }
+    if (fl != 0u) {
+      out->flags[i] |= fl;
+    }
+    if (slen != 0u) {
+      out->str_len[i] = slen;
+    }
+  }
+  free(locals);
+  free(st);
+  if (failed) {
+    lang_ir_range_proof_free(out);
+    return 1;
+  }
+  return 0;
+}
