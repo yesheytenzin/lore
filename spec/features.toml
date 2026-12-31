@@ -10,7 +10,9 @@ status = "planned"
 spec = "spec/01-lexical.md"
 section = "§01.1"
 grammar = "grammar/grammar.ebnf"
-tests = []
+tests = [
+  "tests/conformance/char_literals.lore",
+]
 
 [[feature]]
 id = "core-grammar"
@@ -429,11 +431,14 @@ section = "§07.3"
 grammar = "grammar/grammar.ebnf"
 tests = [
   "tests/conformance/views.lore",
+  "tests/conformance/slice_coercion.lore",
+  "tests/conformance/err_view_widen_mut.lore",
   "tests/conformance/err_view_read_mutate.lore",
   "tests/conformance/err_view_slice_local_escape.lore",
   "tests/conformance/err_view_temporary.lore",
   "tests/ownership/err_view_escape.lore",
   "tests/ownership/err_borrow_mutation.lore",
+  "tests/ownership/valid_view_slice_coercion.lore",
   "tests/unit/test_check.c",
   "tests/unit/test_frontend.c",
   "tests/unit/test_vm.c",

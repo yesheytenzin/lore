@@ -280,15 +280,16 @@ void lang_type_format(const LangType *type, char *buf, size_t cap) {
   }
   const char *lin = type->is_linear ? "linear " : "";
   const char *cp = type->is_copy ? "copy " : "";
+  const char *vw = type->is_view ? (type->view_mut ? "view mut " : "view ") : "";
   if (prim != NULL) {
     snprintf(buf, cap, "%s%s%s%s", lin, cp,
-             type->is_view ? "view " : "", prim);
+             vw, prim);
     return;
   }
   if (type->kind == LANG_TYPE_NAMED) {
     size_t used = 0;
     int pn = snprintf(buf, cap, "%s%s%s", lin, cp,
-                      type->is_view ? "view " : "");
+                      vw);
     if (pn > 0) {
       used = (size_t)pn < cap ? (size_t)pn : cap - 1u;
     }
@@ -329,10 +330,10 @@ void lang_type_format(const LangType *type, char *buf, size_t cap) {
     lang_type_format(type->elem, elem, sizeof(elem));
     if (type->array_len < 0) {
       snprintf(buf, cap, "%s%s%s[%s]", lin, cp,
-               type->is_view ? "view " : "", elem);
+               vw, elem);
     } else {
       snprintf(buf, cap, "%s%s%s%s[%lld]", lin, cp,
-               type->is_view ? "view " : "", elem,
+               vw, elem,
                (long long)type->array_len);
     }
     return;

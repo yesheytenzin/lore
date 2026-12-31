@@ -1,0 +1,36 @@
+// test: character literals are integer literals whose value is the code point
+// expect: 65
+// expect: 10
+// expect: 65
+// expect: 128512
+// expect: 39
+// expect: 122
+// expect: 4
+// expect: 233
+fn main() -> i32 {
+  i32 a = 'A';
+  u8 nl = '\n';
+  i32 hex = '\x41';
+  i32 emoji = '\u{1F600}';
+  i32 quote = '\'';
+  print_i32(a); print_nl();
+  print_i32(nl as i32); print_nl();
+  print_i32(hex); print_nl();
+  print_i32(emoji); print_nl();
+  print_i32(quote); print_nl();
+  print_i32('z'u8 as i32); print_nl();
+
+  /* `'label` stays a loop label sigil (spec §05.12). */
+  i32 sum = 0;
+  outer: for x in [1, 2, 3] {
+    if x == 2 { continue outer; }
+    sum = sum + x;
+  }
+  print_i32(sum); print_nl();
+
+  /* Character values are plain integers: they compare, add and cast. */
+  if 'A' < 'B' { print_i32('B' - 'A' + 62); print_nl(); }
+  u8 c = 'é' as u8;
+  print_i32(c as i32); print_nl();
+  return 0;
+}

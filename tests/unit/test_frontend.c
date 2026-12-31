@@ -365,6 +365,17 @@ static void test_lexer(void) {
   const char *escape_src =
       "fn f() { str s = \"a\\n\\t\\\\\\\"\\x41\\u{42}\"; }";
   CHECK(expect_ok(escape_src));
+
+  /* Character literals are integer literals of the code point; `'label`
+   * stays a loop-label sigil. */
+  CHECK(expect_ok("fn f() -> i32 { i32 a = 'A'; u8 b = '\\n';"
+                  " i32 c = '\\x41' + '\\u{1F600}'; i32 q = '\\'';"
+                  " u8 z = 'z'u8; return a + c + q + (b as i32) + (z as i32); }"));
+  CHECK(expect_ok("fn f() { i32 s = 0; outer: for x in [1, 2] {"
+                  " if x == 1 { continue outer; } s = s + x; } }"));
+  expect_error("fn f() { i32 x = ''; }", "E0001");
+  expect_error("fn f() { i32 x = 'ab'; }", "E0001");
+  expect_error("fn f() { i32 x = '\\q'; }", "E0001");
 }
 
 /* ---- parser / AST tests ----------------------------------------------- */
@@ -1011,6 +1022,18 @@ static void test_sema_valid(void) {
                   "fn f(b: Box[i64]) -> i64 { return b.value; }"));
   CHECK(expect_ok("fn f(v: view i32, m: view mut i32) -> i32 { "
                   "return *v + *m; }"));
+  /* Implicit view coercion: `view mut` weakens to `view`, sized slices widen
+   * to `view [T]` / `T[]`, and the reverse is rejected. */
+  CHECK(expect_ok("fn sink(xs: i32[]) -> i32 { return xs[0]; }\n"
+                  "fn f(a: view mut [i32]) -> i32 { return sink(a); }"));
+  CHECK(expect_ok("fn rd(x: view i32) -> i32 { return *x; }\n"
+                  "fn f(m: view mut i32) -> i32 { view i32 r = m; "
+                  "return rd(r); }"));
+  CHECK(expect_ok("fn first(xs: view [i32]) -> i32 { return xs[0]; }\n"
+                  "fn f(a: i32[2]) -> i32 { return first(&a); }"));
+  expect_error("fn mw(x: view mut i32) { *x = 1; }\n"
+               "fn f(r: view i32) { mw(r); }", "E0200");
+  expect_error("fn want3(xs: view [i32; 3]) -> i32 { return 0; }", "E0001");
   CHECK(expect_ok("enum E { A, B(i32) }\n"
                   "fn f() -> E { return E::B(7); }\n"
                   "fn g(e: E) -> i32 { match e { E::A => { return 0; }, "

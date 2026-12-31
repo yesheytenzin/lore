@@ -141,6 +141,16 @@ Precedence is C-like, highest first:
 - `view T` and `view mut T` are non-owning references with an origin and a
   length for slice forms (`view [T]`); creating a view borrows the origin
   according to `§07.3`. No lifetime annotations appear in expressions.
+- `T[]` (unsized, no `view`) is accepted as the read-only slice spelling of
+  `view [T]`; there is no owning unsized array value, so `T[]` is always an
+  implicit shared borrow when used as a type.
+- Implicit view coercion at initializer, assignment, argument and return
+  sites: `view mut T` weakens to `view T` and `view mut [T]` weakens to
+  `view [T]`; a sized view (`&arr`, type `view [T; N]`) widens to the unsized
+  slice `view [T]`/`T[]`. Widening is one-way and a no-op at runtime because
+  every view is one opaque handle; the reverse (`view T` to `view mut T`, or
+  unsized slice to sized view) is `E0200`. Rebinding a view-typed local
+  (`s = &other`) replaces the handle.
 - Indexing `a[i]` on a fixed array or view performs a bounds check in safe
   code and traps with `R0001` when `i >= len(a)` or `i < 0` is impossible by
   type (unsigned index). Index type is `usize` or an integer; conversion is

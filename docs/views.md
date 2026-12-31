@@ -33,9 +33,21 @@ view i32 e = &arr[1];        // element reference
   ownership checker tracks last-use liveness and rejects conflicting
   mutation/borrows (`E0302`) and escapes of a local or temporary origin
   (`E0305`).
-- `view [T]` / `view mut [T]` are unsized slice views. A sized view of an
-  array (`&arr`, type `view [T; N]`) coerces to `view [T]`. Indexing checks
-  bounds at runtime (`R0001`).
+- `view [T]` / `view mut [T]` are unsized slice views; `T[]` (unsized, no
+  `view`) is accepted as a synonym for the read-only slice `view [T]`. A
+  sized view of an array (`&arr`, type `view [T; N]`) coerces to `view [T]` /
+  `T[]`. Indexing checks bounds at runtime (`R0001`).
+- Implicit view coercion at initializer, assignment, argument and return
+  sites (sema `sema_type_coercible`): `view mut T` -> `view T`,
+  `view mut [T]` -> `view [T]`, and sized view -> unsized slice. The reverse
+  directions are rejected with `E0200` and the diagnostic now prints the
+  mutability (`view mut [i32]` vs `view [i32]`). All coercions are no-ops in
+  IR/VM/native code because every view lowers to one opaque `i64` handle.
+- Rebinding a view-typed local (`s = &other`) replaces the handle without
+  going through the viewed value; the ownership checker still enforces the
+  loan rules (the previous origin stays borrowed until the handle is
+  overwritten, and moving a `view mut` handle into a `view` binding
+  transfers it).
 - Views may be passed as parameters and returned when their origin is a
   parameter/global that outlives the return; returning a view of a local is
   rejected (`E0305`).
@@ -63,6 +75,10 @@ view i32 e = &arr[1];        // element reference
 
 - `tests/conformance/views.lore` (VM execution across scalar, field, slice,
   parameter and return views)
+- `tests/conformance/slice_coercion.lore` (mut->read weakening, sized->unsized
+  slice widening, `T[]` parameters, handle rebinding)
+- `tests/conformance/err_view_widen_mut.lore` (`E0200` for read view -> mut)
+- `tests/ownership/valid_view_slice_coercion.lore`
 - `tests/conformance/err_view_read_mutate.lore` (`E0302`)
 - `tests/conformance/err_view_slice_local_escape.lore` (`E0305`)
 - `tests/conformance/err_view_temporary.lore` (`E0305`)

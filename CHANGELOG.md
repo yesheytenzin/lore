@@ -9,6 +9,7 @@ scaffold version and date.
 
 ### Added
 
+<<<<<<< ours
 - Standard library slice 2 (no compiler/backend changes): extended
   `stdlib/encoding.lore` with raw `byte_to_str`, `hex_decode`,
   `base64_{encode,decode,is_valid}` and URL percent
@@ -110,6 +111,27 @@ scaffold version and date.
   a real `.debug_line` table (verified with `llvm-dwarfdump`) so AutoFDO
   sample profiles and post-link symbolizers resolve addresses to Lang source
   lines; emitted IR, objects and assembly remain byte-identical across runs.
+=======
+- Character literals: `'a'`, `'\n'`, `'\''`, `'\x41'`, `'\u{1F600}'` (one
+  UTF-8 scalar value, optional integer suffix such as `'a'u8`) lex as integer
+  literals whose value is the code point, so they default/coerce like any
+  other integer literal. The `'label` loop-label sigil is preserved by
+  disambiguating on a closing quote. Invalid/empty/multi-character literals
+  are `E0001`. Spec §01.5 updated; `tests/conformance/char_literals.lore`.
+
+- Slice/view unification: `T[]` is accepted as the read-only slice spelling
+  of `view [T]`, and implicit view coercion now applies at initializer,
+  assignment, argument and return sites: `view mut T`/`view mut [T]` weaken
+  to `view T`/`view [T]`, and a sized view (`&arr`, `view [T; N]`) widens to
+  the unsized slice. The reverse directions are rejected with `E0200`;
+  type diagnostics now print `view mut` vs `view`. The VM no longer treats
+  assignment to a view-typed local as an assignment through the view, and
+  accepts `T[]` parameters in un-sema'd ASTs. Lowering is unchanged (all
+  views are one opaque handle), so VM, direct x86-64/AArch64, fast and LLVM
+  all execute the coercions. Tests: `tests/conformance/slice_coercion.lore`,
+  `tests/conformance/err_view_widen_mut.lore`,
+  `tests/ownership/valid_view_slice_coercion.lore`, `tests/unit/test_frontend.c`.
+>>>>>>> theirs
 
 - Raw backtrace unwinding and symbolization: `lang_rt_backtrace_print` now
   unwinds raw machine frames through a freestanding DWARF CFI interpreter in

@@ -736,6 +736,200 @@ static int scan_string(Lexer *lx) {
   return push_token(lx, tok);
 }
 
+/* Parse one escape sequence body starting at the backslash (lx->pos points
+ * at '\\'). On success the cursor sits past the sequence and *out receives
+ * the code point; on failure a diagnostic is stored and 0 is returned. */
+static int scan_char_escape(Lexer *lx, uint32_t *out) {
+  size_t esc_pos = lx->pos;
+  uint32_t esc_line = lx->line;
+  uint32_t esc_col = lx->column;
+  LangSpan sp = span_from(lx, esc_pos, esc_line, esc_col);
+  lex_advance(lx);
+  if (lx->pos >= lx->len) {
+    lex_diag_set(lx, "E0001", sp, "invalid escape sequence in character literal");
+    return 0;
+  }
+  unsigned char e = (unsigned char)lx->src[lx->pos];
+  switch (e) {
+    case '\\':
+      *out = '\\';
+      lex_advance(lx);
+      return 1;
+    case '"':
+      *out = '"';
+      lex_advance(lx);
+      return 1;
+    case '\'':
+      *out = '\'';
+      lex_advance(lx);
+      return 1;
+    case 'n':
+      *out = '\n';
+      lex_advance(lx);
+      return 1;
+    case 'r':
+      *out = '\r';
+      lex_advance(lx);
+      return 1;
+    case 't':
+      *out = '\t';
+      lex_advance(lx);
+      return 1;
+    case '0':
+      *out = 0;
+      lex_advance(lx);
+      return 1;
+    case 'x': {
+      lex_advance(lx);
+      uint32_t v = 0;
+      for (int k = 0; k < 2; k++) {
+        if (lx->pos >= lx->len ||
+            !is_hex_digit((unsigned char)lx->src[lx->pos])) {
+          lex_diag_set(lx, "E0001", sp,
+                       "invalid escape sequence in character literal");
+          return 0;
+        }
+        v = v * 16u + (uint32_t)hex_value((unsigned char)lx->src[lx->pos]);
+        lex_advance(lx);
+      }
+      *out = v;
+      return 1;
+    }
+    case 'u': {
+      lex_advance(lx);
+      if (lx->pos >= lx->len || lx->src[lx->pos] != '{') {
+        lex_diag_set(lx, "E0001", sp,
+                                    "invalid unicode escape in character literal");
+        return 0;
+      }
+      lex_advance(lx);
+      uint32_t cp = 0;
+      int ndig = 0;
+      while (lx->pos < lx->len && lx->src[lx->pos] != '}') {
+        unsigned char d = (unsigned char)lx->src[lx->pos];
+        if (!is_hex_digit(d) || ndig >= 6) {
+          lex_diag_set(lx, "E0001", sp,
+                                    "invalid unicode escape in character literal");
+          return 0;
+        }
+        cp = cp * 16u + (uint32_t)hex_value(d);
+        ndig++;
+        lex_advance(lx);
+      }
+      if (ndig == 0 || lx->pos >= lx->len || lx->src[lx->pos] != '}' ||
+          cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+        lex_diag_set(lx, "E0001", sp,
+                                    "invalid unicode escape in character literal");
+        return 0;
+      }
+      lex_advance(lx);
+      *out = cp;
+      return 1;
+    }
+    default:
+      lex_diag_set(lx, "E0001", sp,
+                            "invalid escape sequence in character literal");
+      return 0;
+  }
+}
+
+/* Character literal `'a'`, `'\n'`, `'\u{1F600}'` with an optional integer
+ * suffix (`'a'u8`). Produces an INT token whose value is the code point. */
+static int scan_char_literal(Lexer *lx) {
+  size_t start = lx->pos;
+  uint32_t sl = lx->line;
+  uint32_t sc = lx->column;
+  lex_advance(lx); /* opening quote */
+  uint32_t cp = 0;
+  if (lx->pos >= lx->len || lx->src[lx->pos] == '\n' ||
+      lx->src[lx->pos] == '\r') {
+    LangSpan sp = span_from(lx, start, sl, sc);
+    return lex_diag_set(lx, "E0001", sp, "unterminated character literal");
+  }
+  if (lx->src[lx->pos] == '\\') {
+    if (!scan_char_escape(lx, &cp)) {
+      return 0;
+    }
+  } else {
+    /* Decode one UTF-8 scalar value. */
+    const unsigned char *bytes = (const unsigned char *)lx->src + lx->pos;
+    size_t avail = lx->len - lx->pos;
+    unsigned char b0 = bytes[0];
+    size_t need;
+    uint32_t v;
+    if (b0 < 0x80u) {
+      need = 1;
+      v = b0;
+    } else if ((b0 & 0xE0u) == 0xC0u) {
+      need = 2;
+      v = (uint32_t)(b0 & 0x1Fu);
+    } else if ((b0 & 0xF0u) == 0xE0u) {
+      need = 3;
+      v = (uint32_t)(b0 & 0x0Fu);
+    } else if ((b0 & 0xF8u) == 0xF0u) {
+      need = 4;
+      v = (uint32_t)(b0 & 0x07u);
+    } else {
+      need = 0;
+      v = 0;
+    }
+    LangSpan sp = span_from(lx, start, sl, sc);
+    if (need == 0 || avail < need) {
+      return lex_diag_set(lx, "E0001", sp, "invalid character literal");
+    }
+    for (size_t i = 1; i < need; i++) {
+      if ((bytes[i] & 0xC0u) != 0x80u) {
+        return lex_diag_set(lx, "E0001", sp, "invalid character literal");
+      }
+      v = (v << 6) | (uint32_t)(bytes[i] & 0x3Fu);
+    }
+    if ((need == 2 && v < 0x80u) || (need == 3 && v < 0x800u) ||
+        (need == 4 && v < 0x10000u) || v > 0x10FFFFu ||
+        (v >= 0xD800u && v <= 0xDFFFu)) {
+      return lex_diag_set(lx, "E0001", sp, "invalid character literal");
+    }
+    /* lex_advance steps one whole UTF-8 scalar value. */
+    lex_advance(lx);
+    cp = v;
+  }
+  if (lx->pos >= lx->len || lx->src[lx->pos] != '\'') {
+    LangSpan sp = span_from(lx, start, sl, sc);
+    return lex_diag_set(lx, "E0001", sp,
+                        "unterminated character literal");
+  }
+  lex_advance(lx); /* closing quote */
+  LangIntSuffix isuf = LANG_INT_SUFFIX_NONE;
+  if (lx->pos < lx->len) {
+    unsigned char c = (unsigned char)lx->src[lx->pos];
+    if (is_ident_start(c)) {
+      size_t sstart = lx->pos;
+      while (lx->pos < lx->len &&
+             is_ident_cont((unsigned char)lx->src[lx->pos])) {
+        lex_advance(lx);
+      }
+      size_t sn = lx->pos - sstart;
+      if (!match_int_suffix(lx->src + sstart, sn, &isuf)) {
+        LangSpan sp = span_from(lx, start, sl, sc);
+        return lex_diag_set(lx, "E0001", sp,
+                            "invalid character literal suffix");
+      }
+    }
+  }
+  LangSpan sp = span_from(lx, start, sl, sc);
+  LangToken tok;
+  memset(&tok, 0, sizeof(tok));
+  tok.kind = LANG_TOK_INT;
+  tok.line = sl;
+  tok.column = sc;
+  tok.end_line = lx->line;
+  tok.end_column = lx->column;
+  tok.offset = (uint32_t)start;
+  tok.length = sp.length;
+  tok.int_value = (uint64_t)cp;
+  tok.int_suffix = isuf;
+  return push_token(lx, tok);
+}
+
 static LangTokenKind two_char_kind(unsigned char a, unsigned char b,
                                    int *matched) {
   *matched = 1;
@@ -865,10 +1059,17 @@ static int scan_token(Lexer *lx) {
   unsigned char c = (unsigned char)lx->src[lx->pos];
   /* Loop labels may be written `'label` (spec §05.12) or `label`; the quote
    * is a label sigil and the identifier itself is returned as IDENT. */
-  if (c == '\'' && lx->pos + 1u < lx->len &&
-      is_ident_start((unsigned char)lx->src[lx->pos + 1u])) {
-    lex_advance(lx);
-    return scan_identifier(lx);
+  if (c == '\'') {
+    /* `'a'` is a character literal; `'label` is a label sigil followed by an
+     * identifier (spec §05.12). Disambiguate on the closing quote. */
+    if (lx->pos + 1u < lx->len &&
+        is_ident_start((unsigned char)lx->src[lx->pos + 1u])) {
+      if (!(lx->pos + 2u < lx->len && lx->src[lx->pos + 2u] == '\'')) {
+        lex_advance(lx);
+        return scan_identifier(lx);
+      }
+    }
+    return scan_char_literal(lx);
   }
   if (is_ident_start(c) && !(c == 'b' && lx->pos + 1 < lx->len &&
                              lx->src[lx->pos + 1] == '"')) {

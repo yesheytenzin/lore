@@ -710,9 +710,10 @@ static LangType *sema_resolve_type(Sema *s, LangType *t) {
         return NULL;
       }
       if (t->array_len < 0 && !t->is_view) {
-        sema_error(s, t->span, "E0200",
-                   "unsized array types are not supported");
-        return NULL;
+        /* `T[]` is accepted as a synonym for the read-only slice view
+         * `view [T]` (spec §04.7); there is no owning unsized array value. */
+        t->is_view = 1;
+        t->view_mut = 0;
       }
       if (elem->kind == LANG_TYPE_VOID) {
         sema_error(s, t->span, "E0200", "array of void is not valid");
@@ -1278,12 +1279,50 @@ static int item_get_fn_sig(LangItem *it, FnSig *out) {
   return 0;
 }
 
+/* Implicit value coercion, applied at assignment/initializer/argument/return
+ * sites (spec §04.7, §07.3). A value of type `actual` is accepted where
+ * `expected` is required when:
+ *   - the types are equal (`sema_type_equal`);
+ *   - a mutable view weakens to a read-only view (`view mut T` -> `view T`,
+ *     `view mut [T]` -> `view [T]`);
+ *   - a sized view of an array widens to an unsized slice view
+ *     (`view [T; N]` -> `view [T]`), including across the mut->read step.
+ * No other implicit conversion is allowed; widening is a no-op in every
+ * backend because all views lower to one opaque handle representation. */
+static int sema_type_coercible(const LangType *expected,
+                               const LangType *actual) {
+  if (expected == NULL || actual == NULL) {
+    return expected == actual;
+  }
+  if (sema_type_equal(expected, actual)) {
+    return 1;
+  }
+  if (!expected->is_view || !actual->is_view || expected->kind != actual->kind) {
+    return 0;
+  }
+  /* Mutable views weaken to read-only views; the reverse is rejected. */
+  if (expected->view_mut && !actual->view_mut) {
+    return 0;
+  }
+  if (expected->kind == LANG_TYPE_ARRAY) {
+    if (expected->array_len >= 0 && actual->array_len < 0) {
+      return 0; /* unsized slice must not silently become a sized view */
+    }
+    return sema_type_coercible(expected->elem, actual->elem);
+  }
+  /* Non-array views only differ by mutability (handled above). */
+  return 1;
+}
+
 static int sema_check_expected(Sema *s, LangType *expected, LangType *actual,
                                LangSpan span, const char *what) {
   if (expected == NULL || actual == NULL) {
     return 1;
   }
   if (sema_type_equal(expected, actual)) {
+    return 1;
+  }
+  if (sema_type_coercible(expected, actual)) {
     return 1;
   }
   char eb[128];

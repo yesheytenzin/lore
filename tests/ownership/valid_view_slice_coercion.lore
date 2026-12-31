@@ -1,0 +1,35 @@
+// expect-exit: 0
+// Valid view weakening (`view mut` -> `view`) and sized-slice widening
+// (`&arr`/`view [T; N]` -> `view [T]` / `T[]`).
+fn bump(xs: view mut [i32]) { xs[0] = xs[0] + 1; }
+fn first(xs: i32[]) -> i32 { return xs[0]; }
+fn read(x: view i32) -> i32 { return *x; }
+
+fn slices() -> i32 {
+    i32[3] a = [1, 2, 3];
+    view mut [i32] m = &mut a;
+    bump(m);
+    bump(m);
+    view [i32] s = m;
+    return first(s) + s[1];
+}
+
+fn rebind() -> i32 {
+    i32[3] a = [1, 2, 3];
+    i32[2] b = [4, 5];
+    view [i32] s = &a;
+    s = &b;
+    return first(s) + s[1];
+}
+
+fn scalar() -> i32 {
+    i32 x = 1;
+    view mut i32 mx = &mut x;
+    *mx = 2;
+    view i32 rx = mx;
+    return read(rx);
+}
+
+fn main() -> i32 {
+    return slices() + rebind() + scalar();
+}

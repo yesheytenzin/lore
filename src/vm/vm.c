@@ -902,7 +902,9 @@ static int vm_coerce(LangVm *vm, Value *v, const LangType *raw_t,
   if (t == NULL) {
     return 0;
   }
-  if (t->is_view) {
+  /* `T[]` (unsized, non-view in the AST) is the read-only slice spelling of
+   * `view [T]`; the VM may execute an un-sema'd AST, so normalize here. */
+  if (t->is_view || (t->kind == LANG_TYPE_ARRAY && t->array_len < 0)) {
     if (v->kind == VK_REF && v->as.ref.place != NULL) {
       return 0;
     }
@@ -4418,9 +4420,13 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
     case LANG_EXPR_ASSIGN: {
       LangType ttbuf;
       const LangType *tt = static_target_type(vm, e->as.assign.target);
-      if (tt != NULL && tt->is_view) {
+      const LangExpr *target = e->as.assign.target;
+      int target_is_view_var =
+          target != NULL && target->kind == LANG_EXPR_IDENT;
+      if (tt != NULL && tt->is_view && !target_is_view_var) {
         /* Assignment through `*view` targets the viewed value, not the view
-         * handle itself. */
+         * handle itself. Rebinding an identifier of view type (`s = &other`)
+         * assigns the handle and keeps the declared view type. */
         ttbuf = *tt;
         ttbuf.is_view = 0;
         ttbuf.view_mut = 0;

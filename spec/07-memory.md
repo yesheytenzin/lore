@@ -122,8 +122,10 @@ direct or mutual recursive aggregates without indirection remain errors
   suggestion when practical (`.clone()` for owned data, `mut`, restructure).
   Suggested fixes are tested for round-trip (`plan/04-compiler.md` §3.5).
 - Implementation status: non-null borrowed views `view T` / `view mut T`
-  and slice views `view [T]` / `view mut [T]` are accepted by the frontend,
-  type-checked with sized-to-unsized slice coercion, and enforced by the
+  and slice views `view [T]` / `view mut [T]` (also spelled `T[]` for the
+  read-only slice) are accepted by the frontend, type-checked with
+  sized-to-unsized slice coercion plus `view mut` -> `view` weakening at
+  initializer/assignment/argument/return sites, and enforced by the
   ownership/origin checker (`E0302` borrow conflicts and mutation through a
   read view, `E0305` escape of a local/temporary origin). The VM executes
   `&place` / `&mut place` (including field and index lvalues), `*view`

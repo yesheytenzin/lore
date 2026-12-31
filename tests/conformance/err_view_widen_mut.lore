@@ -1,0 +1,9 @@
+// test: a read-only view cannot be passed where a mut view is required
+// expect-error: E0200
+fn bump(xs: view mut [i32]) { xs[0] = 1; }
+fn main() -> i32 {
+  i32[2] a = [1, 2];
+  view [i32] r = &a;
+  bump(r);
+  return 0;
+}

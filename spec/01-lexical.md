@@ -59,12 +59,18 @@ compiler.
   `i32`.
 - Float literals: decimal with `.` or exponent, suffixes `f32`/`f64`.
 - Bool: `true`, `false`.
-- String literals: `"..."` with escapes `\\ \" \n \r \t \0 \xNN \u{...}`;
-  interpolated strings `$"..."` with `{expr[:spec]}` are planned for a later
-  phase.
+- String literals: `"..."` with escapes `\\ \" \n \r \t \0 \xNN \u{...}`.
+  Interpolated strings `$"..."` with `{expr[:spec]}` are **deferred**: the
+  lexer/parser do not accept them yet and they are rejected with `E0001`.
 - Byte string literals `b"..."` for raw bytes (`view u8` / `buf[u8]`).
-- Character literals are deferred (`\`-escaped one-byte/int literal syntax to
-  be decided with `u8`/`i8` integer literals).
+- Character literals `'a'`, `'\n'`, `'\''`, `'\x41'`, `'\u{1F600}'` denote one
+  Unicode scalar value and are lexed as integer literals whose value is that
+  code point (so `'A' == 65`). Escapes are the string-literal set plus `\'`.
+  An optional integer suffix selects the width (`'a'u8`, `'a'i64`); without a
+  suffix, normal integer-literal defaulting applies (`i32` by default, or the
+  context type). A `'` followed by an identifier and no closing quote remains
+  the loop-label sigil (`'outer`, `§05.12`); a character literal must contain
+  exactly one scalar value and is rejected with `E0001` otherwise.
 
 ## §01.6 Operators and punctuation (draft)
 

@@ -1,0 +1,47 @@
+// test: view mut -> view weakening and sized-view -> unsized-slice widening at
+// test: assignment, initializer, argument and return sites, plus `T[]` as the
+// test: read-only slice spelling of `view [T]`.
+// expect: 1
+// expect: 7
+// expect: 1
+// expect: 13
+// expect: 13
+// expect: 9
+// expect: 6
+// expect: 6
+// expect: 4
+struct P { a: i32, b: i32 }
+fn first(xs: view [i32]) -> i32 { return xs[0]; }
+fn pair_sum(xs: i32[]) -> i32 { return xs[0] + xs[1]; }
+fn bump(xs: view mut [i32]) { xs[1] = xs[1] + 5; }
+fn head(xs: view [i32]) -> view [i32] { return xs; }
+fn read(x: view i32) -> i32 { return *x; }
+fn main() -> i32 {
+  i32[3] a = [1, 2, 3];
+  view mut [i32] m = &mut a;
+  bump(m);
+  print_i32(first(m)); print_nl();          /* mut slice -> read slice */
+  view [i32] s = m;                         /* mut slice -> read slice init */
+  print_i32(s[1]); print_nl();
+  s = &a;                                   /* rebind the view handle */
+  print_i32(first(s)); print_nl();
+
+  i32[2] b = [4, 9];
+  print_i32(pair_sum(&b)); print_nl();      /* sized view -> `T[]` param */
+  view [i32] w = &mut b;                    /* &mut -> read slice */
+  print_i32(w[0] + w[1]); print_nl();
+  view [i32] h = head(&b);                  /* returned slice view */
+  print_i32(h[1]); print_nl();
+
+  i32 x = 6;
+  view mut i32 mx = &mut x;
+  print_i32(read(mx)); print_nl();          /* mut view -> read view */
+  view i32 rx = mx;                         /* mut view -> read view init */
+  print_i32(*rx); print_nl();
+
+  P p = P(3, 4);
+  view mut i32 pf = &mut p.b;
+  view i32 rf = pf;
+  print_i32(*rf); print_nl();
+  return 0;
+}
