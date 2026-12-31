@@ -1713,6 +1713,11 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
     fd->off_code_r0005 = fd_data_literal(fd, "lang_code_R0005", k_code_r0005,
                                          sizeof(k_code_r0005) - 1u, NULL);
   }
+  if (fd->object_mode) {
+    /* Seal read-only literals before frame descriptors: descriptor pointer
+     * fields need PIE/shared-safe relocations and therefore live in .data. */
+    fd->rodata_len = fd->data.len;
+  }
   for (size_t i = 0; i < mod->n_funcs; i++) {
     const LangIrFunction *fn = &mod->funcs[i];
     if (fn->is_extern) {
@@ -1779,12 +1784,6 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
    * R-only PT_LOAD).  Objects instead place descriptors in writable .data
    * so their R_X86_64_64 string-pointer relocations are PIE/shared-safe and
    * the linker can turn them into R_X86_64_RELATIVE dynamic relocations. */
-  if (fd->object_mode) {
-    if (fd->failed) {
-      return 1;
-    }
-    fd->rodata_len = fd->data.len;
-  }
   for (size_t i = 0; i < mod->n_strings; i++) {
     size_t off = fd_data_zeros(fd, 16u);
     fd->str_desc[i] = off;
@@ -6633,7 +6632,8 @@ static int allocate_local_registers(EmitCtx *g, const size_t *label_pos) {
   uint64_t *gadj = (uint64_t *)FD_CALLOC(ngrp * cwords, sizeof(uint64_t));
   uint64_t *gcost = (uint64_t *)FD_CALLOC(ngrp, sizeof(uint64_t));
   unsigned char *gcross = (unsigned char *)FD_CALLOC(ngrp, 1u);
-  if (gadj == NULL || gcost == NULL || gcross == NULL) {
+  unsigned char *gparam = (unsigned char *)FD_CALLOC(ngrp, 1u);
+  if (gadj == NULL || gcost == NULL || gcross == NULL || gparam == NULL) {
     free(diff);
     free(stat);
     free(cand);
@@ -6651,6 +6651,7 @@ static int allocate_local_registers(EmitCtx *g, const size_t *label_pos) {
     free(gadj);
     free(gcost);
     free(gcross);
+    free(gparam);
     fd_fail(g->fd, "out of memory allocating local interference graph");
     return 1;
   }
@@ -6659,6 +6660,9 @@ static int allocate_local_registers(EmitCtx *g, const size_t *label_pos) {
     gcost[gi] += cand[i].score;
     if (cross[i]) {
       gcross[gi] = 1u;
+    }
+    if (cand[i].idx < fn->n_params) {
+      gparam[gi] = 1u;
     }
     for (size_t wd = 0; wd < cwords; wd++) {
       uint64_t bits = adj[i * cwords + wd];
@@ -6738,6 +6742,11 @@ static int allocate_local_registers(EmitCtx *g, const size_t *label_pos) {
         gcross[gi] ? k_pref_cross : k_pref_plain;
     for (size_t k = 0; k < K; k++) {
       unsigned col = pref[k];
+      /* Incoming parameters are homed before the automatic frame-push call;
+       * caller-saved homes (R10/R11) would be clobbered by that call. */
+      if (gparam[gi] && col >= 2u) {
+        continue;
+      }
       if ((used & (1u << col)) == 0u) {
         gcolor[gi] = (unsigned char)col;
         break;
@@ -6784,6 +6793,7 @@ static int allocate_local_registers(EmitCtx *g, const size_t *label_pos) {
   free(gadj);
   free(gcost);
   free(gcross);
+  free(gparam);
   return 0;
 #undef FD_LOCAL_ADD_EDGE
 }
@@ -8523,6 +8533,10 @@ static void emit_inline_frame_helpers(Fd *fd) {
 
   (void)fd_begin_code(fd, "__lang_frame_pop");
   size_t pop_ret = fd_label_new(fd);
+  /* Preserve caller-saved registers: fast lowering may keep the return value
+   * cached in RAX/RCX across the pop call. */
+  fd_plain(fd, TPL_PUSH_RAX);
+  fd_plain(fd, TPL_PUSH_RCX);
   fd_emit_rip(fd, TPL_LEA_RIP_RCX, fd->off_shadow_count);
   fd_plain(fd, TPL_MOV_RCX_PTR_TO_RAX);
   fd_plain(fd, TPL_TEST_RAX_RAX);
@@ -8530,6 +8544,8 @@ static void emit_inline_frame_helpers(Fd *fd) {
   fd_imm32(fd, TPL_SUB_RAX_IMM32, 8u);
   fd_plain(fd, TPL_MOV_RAX_TO_RCX_MEM);
   fd_label_def(fd, pop_ret);
+  fd_plain(fd, TPL_POP_RCX);
+  fd_plain(fd, TPL_POP_RAX);
   fd_plain(fd, TPL_RET);
 
   emit_inline_bt_cstr(fd);
@@ -8679,6 +8695,8 @@ static void emit_fatal_block(Fd *fd, size_t label, size_t msg_off,
   fd_imm64(fd, TPL_MOV_IMM64_RDI, 2u);
   fd_imm64(fd, TPL_MOV_IMM64_RAX, 1u);
   fd_plain(fd, TPL_SYSCALL);
+  fd_imm64(fd, TPL_MOV_IMM64_RDI, 2u);
+  fd_emit_call(fd, "__lang_bt_print");
   fd_imm64(fd, TPL_MOV_IMM64_RAX, 231u);
   fd_imm64(fd, TPL_MOV_IMM64_RDI, (uint64_t)(uint32_t)exit_code);
   fd_plain(fd, TPL_SYSCALL);

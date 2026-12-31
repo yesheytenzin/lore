@@ -751,6 +751,13 @@ lang_rt_fatal:
     leaq .Lnewline(%rip), %rsi
     movl $1, %edx
     call lang_rt_write
+    call .Lensure_tls
+    movq %gs:8, %rax
+    cmpq $0, TCB_FRAME_COUNT(%rax)
+    je .Lfatal_exit
+    movl $2, %edi
+    call lang_rt_backtrace_print
+.Lfatal_exit:
     movl $LANG_RT_FATAL_EXIT_CODE, %edi
     call lang_rt_exit
     ud2
@@ -2117,6 +2124,12 @@ lang_rt_frame_push:
 .globl lang_rt_frame_pop
 .type lang_rt_frame_pop, @function
 lang_rt_frame_pop:
+    /* Preserve caller-saved registers: lowering may keep a return value
+     * cached in RAX/RDX across this void call. */
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %r11
     subq $8, %rsp
     call .Lensure_tls
     addq $8, %rsp
@@ -2127,6 +2140,10 @@ lang_rt_frame_pop:
     decq %rax
     movq %rax, TCB_FRAME_COUNT(%rdx)
 .Lframe_pop_ret:
+    popq %r11
+    popq %rdx
+    popq %rcx
+    popq %rax
     ret
 .size lang_rt_frame_pop, .-lang_rt_frame_pop
 

@@ -379,8 +379,12 @@ def main() -> int:
         check(len(used) >= 3,
               f"expected SSA allocation to use callee-saved regs, got {used}")
         for reg in used:
-            check(re.search(rf"movq\s+{reg},\s*-?\d+\(%rbp\)", text) and
-                  re.search(rf"movq\s+-?\d+\(%rbp\),\s*{reg}", text),
+            saved_rbp = (re.search(rf"movq\s+{reg},\s*-?\d+\(%rbp\)", text)
+                         and re.search(rf"movq\s+-?\d+\(%rbp\),\s*{reg}",
+                                       text))
+            saved_stack = (re.search(rf"pushq\s+{reg}\b", text) and
+                           re.search(rf"popq\s+{reg}\b", text))
+            check(saved_rbp or saved_stack,
                   f"{reg} not saved/restored in prologue/epilogue")
         check("movq %rdi, %rax" in text or "movq %rax, %rbx" in text,
               "parameter initialization missing")

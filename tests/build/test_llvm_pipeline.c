@@ -249,6 +249,7 @@ static int load_module(const char *path, int opt_level, LangIrModule **out) {
   }
   lang_program_free(prog);
   free(src);
+  lang_ir_module_set_source_path(irm, path);
   lang_ir_issues_init(&issues);
   if (lang_ir_verify_module(irm, &issues) != 0) {
     lang_ir_issues_print(stderr, &issues, path, 0);

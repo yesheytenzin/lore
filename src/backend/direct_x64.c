@@ -365,6 +365,9 @@ typedef struct Cg {
   size_t lbl_trap_oom;
   size_t lbl_trap_null;
   /* Automatic shadow-frame descriptors and inline frame-stack state. */
+  int shadow_enabled;
+  int cur_shadow;
+  unsigned char *shadow_fn;
   int *frame_desc;
   size_t n_frame_desc;
   int ds_shadow_count;
@@ -2036,6 +2039,69 @@ static int cg_literal(Cg *cg, const char *name, const char *bytes,
 static uint32_t fn_decl_line(const LangIrFunction *fn);
 static const char *cg_debug_source_name(Cg *cg, char *buf, size_t cap);
 
+static int function_may_trap(const LangIrFunction *fn) {
+  if (fn == NULL || fn->is_extern) {
+    return 0;
+  }
+  {
+    for (size_t i = 0; i < fn->n_instrs; i++) {
+      const LangIrInstr *in = &fn->instrs[i];
+      switch (in->op) {
+        case LIR_CALL_BUILTIN:
+          if (in->a == (uint32_t)LIR_B_PRINT_STR ||
+              in->a == (uint32_t)LIR_B_PRINT_I32 ||
+              in->a == (uint32_t)LIR_B_PRINT_I64 ||
+              in->a == (uint32_t)LIR_B_PRINT_U32 ||
+              in->a == (uint32_t)LIR_B_PRINT_U64 ||
+              in->a == (uint32_t)LIR_B_PRINT_BOOL ||
+              in->a == (uint32_t)LIR_B_PRINT_NL ||
+              in->a == (uint32_t)LIR_B_EPRINT_STR ||
+              in->a == (uint32_t)LIR_B_EPRINT_NL ||
+              in->a == (uint32_t)LIR_B_STR_LEN) {
+            break;
+          }
+          return 1;
+        case LIR_NOP:
+        case LIR_LABEL:
+        case LIR_PUSH_I32:
+        case LIR_PUSH_I64:
+        case LIR_PUSH_U32:
+        case LIR_PUSH_U64:
+        case LIR_PUSH_BOOL:
+        case LIR_PUSH_F64:
+        case LIR_PUSH_STR:
+        case LIR_FN_ADDR:
+        case LIR_LOAD_LOCAL:
+        case LIR_STORE_LOCAL:
+        case LIR_LOAD_GLOBAL:
+        case LIR_STORE_GLOBAL:
+        case LIR_STR_LEN:
+        case LIR_DUP:
+        case LIR_POP:
+        case LIR_JMP:
+        case LIR_JZ:
+        case LIR_JNZ:
+        case LIR_RET:
+        case LIR_BITAND:
+        case LIR_BITOR:
+        case LIR_BITXOR:
+        case LIR_BITNOT:
+        case LIR_EQ:
+        case LIR_NE:
+        case LIR_LT:
+        case LIR_LE:
+        case LIR_GT:
+        case LIR_GE:
+        case LIR_NOT:
+          break;
+        default:
+          return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 static void cg_init_data(Cg *cg, const LangIrModule *mod) {
   cg->source_path = mod != NULL ? mod->source_path : NULL;
   cg->n_strings = mod->n_strings;
@@ -2124,12 +2190,25 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
   cg->n_frame_desc = mod->n_funcs;
   cg->frame_desc = (int *)calloc(mod->n_funcs == 0u ? 1u : mod->n_funcs,
                                  sizeof(int));
-  if (cg->frame_desc == NULL) {
+  cg->shadow_fn = (unsigned char *)calloc(mod->n_funcs == 0u ? 1u : mod->n_funcs,
+                                          1u);
+  if (cg->frame_desc == NULL || cg->shadow_fn == NULL) {
     cg_fail(cg, "out of memory");
     return;
   }
+  cg->shadow_enabled = 0;
   for (size_t i = 0; i < mod->n_funcs; i++) {
     cg->frame_desc[i] = -1;
+    cg->shadow_fn[i] = (unsigned char)(cg->shared_runtime ||
+                         function_may_trap(&mod->funcs[i]));
+    if (cg->shadow_fn[i]) {
+      cg->shadow_enabled = 1;
+    }
+  }
+  for (size_t i = 0; i < mod->n_funcs; i++) {
+    if (!cg->shadow_fn[i]) {
+      continue;
+    }
     const LangIrFunction *fn = &mod->funcs[i];
     if (fn->is_extern) {
       continue;
@@ -2162,7 +2241,7 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
     cg_data_patch64(cg, SEC_DATA, off + 24u,
                     ((uint64_t)col << 32) | (uint64_t)line);
   }
-  if (!cg->shared_runtime) {
+  if (!cg->shared_runtime && cg->shadow_enabled) {
     cg->ds_shadow_count =
         cg_data_alloc(cg, SEC_BSS, 8u, 8u, "__lang_shadow_count");
     cg->ds_shadow_frames =
@@ -5570,16 +5649,19 @@ static void vec_emit_loop(FnGen *g, const VecLoopMatch *m) {
 }
 
 static void emit_frame_push(Cg *cg, size_t fi) {
-  if (cg->failed || fi >= cg->n_frame_desc || cg->frame_desc[fi] < 0) {
+  cg->cur_shadow = 0;
+  if (cg->failed || !cg->shadow_enabled || fi >= cg->n_frame_desc ||
+      cg->frame_desc[fi] < 0) {
     return;
   }
+  cg->cur_shadow = 1;
   x_lea_rip(cg, RDI, cg->frame_desc[fi], 0);
   x_call_name(cg, cg->shared_runtime ? "lang_rt_frame_push"
                                      : "__lang_frame_push");
 }
 
 static void emit_frame_pop(Cg *cg) {
-  if (cg->failed) {
+  if (cg->failed || !cg->cur_shadow) {
     return;
   }
   x_call_name(cg, cg->shared_runtime ? "lang_rt_frame_pop"
@@ -9246,7 +9328,9 @@ static void emit_inline_frame_helpers(Cg *cg) {
 
 static void emit_runtime_helpers(Cg *cg) {
   if (!cg->shared_runtime) {
-    emit_inline_frame_helpers(cg);
+    if (cg->shadow_enabled) {
+      emit_inline_frame_helpers(cg);
+    }
     emit_rt_alloc(cg);
     emit_rt_print_u64(cg);
     emit_rt_print_i64(cg);
@@ -9271,8 +9355,10 @@ static void emit_trap_block(Cg *cg, size_t label, int dsym, size_t len,
   x_mov_imm32(cg, RDI, 2u);
   x_mov_imm32(cg, RAX, 1u);
   x_syscall(cg);
-  x_mov_imm32(cg, RDI, 2u);
-  x_call_name(cg, "__lang_bt_print");
+  if (cg->shadow_enabled) {
+    x_mov_imm32(cg, RDI, 2u);
+    x_call_name(cg, "__lang_bt_print");
+  }
   x_mov_imm32(cg, RAX, 231u);
   x_mov_imm32(cg, RDI, (uint32_t)exit_code);
   x_syscall(cg);
@@ -9412,6 +9498,7 @@ static void cg_free(Cg *cg) {
   free(cg->dline_rows);
   free(cg->dline_ends);
   free(cg->frame_desc);
+  free(cg->shadow_fn);
   if (cg->type_pool != NULL && dwarf_type_pool_free != NULL) {
     dwarf_type_pool_free(cg->type_pool);
   }

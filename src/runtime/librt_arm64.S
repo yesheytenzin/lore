@@ -728,6 +728,13 @@ DEFUN lang_rt_fatal
     LOAD_ADDR x1, .Lnewline
     mov x2, #1
     bl lang_rt_write
+    bl .Lensure_tls
+    mrs x1, tpidr_el0
+    ldr x2, [x1, #TCB_FRAME_COUNT]
+    cbz x2, .Lfatal_exit
+    mov x0, #2
+    bl lang_rt_backtrace_print
+.Lfatal_exit:
     mov x0, #LANG_RT_FATAL_EXIT_CODE
     bl lang_rt_exit
     b .

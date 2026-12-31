@@ -695,10 +695,17 @@ def main() -> int:
                     )
             else:
                 expected_stderr = f"lang: runtime error: {message}\n"
-                if res.stderr != expected_stderr:
+                # Fatal paths (e.g. assertion failure) may append source
+                # backtrace lines from automatic shadow frames.
+                lines = res.stderr.splitlines(keepends=True)
+                ok = bool(lines) and lines[0] == expected_stderr and all(
+                    ln.startswith("  at ") and ln.endswith("\n")
+                    for ln in lines[1:]
+                )
+                if not ok:
                     raise AssertionError(
                         f"trap_{name}: stderr {res.stderr!r} != "
-                        f"{expected_stderr!r}"
+                        f"{expected_stderr!r} plus optional backtrace lines"
                     )
             checks += 1
 

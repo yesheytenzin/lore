@@ -971,6 +971,62 @@ static int emit_and_run_module(const LangIrModule *mod, char **out_text,
   return 0;
 }
 
+/* Compare captured program output. Trap execution includes a call-stack
+ * backtrace whose frame list legitimately differs when optimization inlines
+ * functions; compare the trap message/stdout while ignoring `  at ...` frame
+ * lines for trap exits. Non-trap outputs remain byte-for-byte exact. */
+static int trap_outputs_match(const char *a, size_t la, const char *b,
+                              size_t lb) {
+  char *fa = (char *)malloc(la + 1u);
+  char *fb = (char *)malloc(lb + 1u);
+  if (fa == NULL || fb == NULL) {
+    free(fa);
+    free(fb);
+    return 0;
+  }
+  size_t na = 0;
+  size_t nb = 0;
+  const char *pa = a;
+  const char *ea = a + la;
+  while (pa < ea) {
+    const char *nl = memchr(pa, '\n', (size_t)(ea - pa));
+    const char *end = nl == NULL ? ea : nl + 1;
+    size_t len = (size_t)(end - pa);
+    if (!(len >= 5u && memcmp(pa, "  at ", 5u) == 0)) {
+      memcpy(fa + na, pa, len);
+      na += len;
+    }
+    pa = end;
+  }
+  const char *pb = b;
+  const char *eb = b + lb;
+  while (pb < eb) {
+    const char *nl = memchr(pb, '\n', (size_t)(eb - pb));
+    const char *end = nl == NULL ? eb : nl + 1;
+    size_t len = (size_t)(end - pb);
+    if (!(len >= 5u && memcmp(pb, "  at ", 5u) == 0)) {
+      memcpy(fb + nb, pb, len);
+      nb += len;
+    }
+    pb = end;
+  }
+  int match = na == nb && na > 0u ? memcmp(fa, fb, na) == 0 : na == nb;
+  free(fa);
+  free(fb);
+  return match;
+}
+
+static int parity_outputs_match(const char *a, size_t la, const char *b,
+                                size_t lb, int ea, int eb) {
+  if (la == lb && memcmp(a, b, la) == 0) {
+    return 1;
+  }
+  if (ea == 101 && eb == 101) {
+    return trap_outputs_match(a, la, b, lb);
+  }
+  return 0;
+}
+
 static void check_inline_execution_parity(const char *src, int expect_exit,
                                           const char *expect_prefix) {
   LangIrIssueList issues;
@@ -1008,7 +1064,7 @@ static void check_inline_execution_parity(const char *src, int expect_exit,
   if (r0 == 0 && r2 == 0) {
     check(e0 == expect_exit && e2 == expect_exit,
           "O0/-O2 exit status matches expected");
-    check(l0 == l2 && memcmp(t0, t2, l0) == 0,
+    check(parity_outputs_match(t0, l0, t2, l2, e0, e2),
           "O0 and -O2 outputs match byte-for-byte");
     check(expect_prefix == NULL ||
               (l2 >= strlen(expect_prefix) &&
@@ -1619,8 +1675,9 @@ static void check_optimizer_execution_parity(const char *src,
           have_ref = 1;
           text = NULL;
         } else {
-          check(exit_code == ref_exit && len == ref_len &&
-                    memcmp(text, ref_text, len) == 0,
+          check(exit_code == ref_exit &&
+                    parity_outputs_match(text, len, ref_text, ref_len,
+                                         exit_code, ref_exit),
                 "optimization levels and min-size preserve output/trap");
         }
         check(exit_code == expect_exit,
