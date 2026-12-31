@@ -766,7 +766,8 @@ lowers functions reachable from `main`.
   with symbol/relocation rewriting and ELF-accurate fixed-point verification,
   while the linker's section GC handles `--gc-sections` / `--min-size` dead
   removal.  Limits: `.bss` stays a single retained section, writable data is
-  never folded, relocatable output ignores GC/ICF, the linker uses the size
+  never folded, relocatable output supports GC (all defined globals rooted)
+and ICF, shared/dynamic output ignores GC/ICF, the linker uses the size
   pass alias/class result rather than its packed layout, and direct-object
   DWARF sections keep deterministic flat-code-relative addresses (no debug
   relocations).  Object `--min-size` still relies on the IR pass plus

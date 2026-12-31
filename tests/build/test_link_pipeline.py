@@ -1091,12 +1091,77 @@ def main():
             if "--icf" not in cli_help.stdout or \
                     "--min-size" not in cli_help.stdout:
                 fail("lang help does not document --icf/--min-size")
-            # Relocatable output keeps all sections (ICF ignored, like GC).
+            # Relocatable output supports ICF and GC: globals are GC roots,
+            # duplicate live sections fold onto one representative, and
+            # unreferenced local sections are collected.
             cli_rel = tmp / "cli_icf_rel.o"
             run_cmd([lang_bin, "link", "--relocatable", "--icf", "-o",
                      cli_rel, icf_dup_a_o, icf_dup_b_o])
             if parse_elf(cli_rel.read_bytes())["type"] != ET_REL:
                 fail("lang link --relocatable --icf is not ET_REL")
+            rel_plain = tmp / "rel_plain.o"
+            rel_icf = tmp / "rel_icf.o"
+            rel_gc = tmp / "rel_gc.o"
+            rel_gc_icf = tmp / "rel_gc_icf.o"
+            run_cmd([lang_bin, "link", "--relocatable", "-o", rel_plain,
+                     *icf_objs])
+            run_cmd([lang_bin, "link", "--relocatable", "--icf", "-o",
+                     rel_icf, *icf_objs])
+            run_cmd([lang_bin, "link", "--relocatable", "--gc-sections",
+                     "-o", rel_gc, *icf_objs])
+            run_cmd([lang_bin, "link", "--relocatable", "--gc-sections",
+                     "--icf", "-o", rel_gc_icf, *icf_objs])
+            rp = parse_elf(rel_plain.read_bytes())
+            ri = parse_elf(rel_icf.read_bytes())
+            rg = parse_elf(rel_gc.read_bytes())
+            rgi = parse_elf(rel_gc_icf.read_bytes())
+            for info in (rp, ri, rg, rgi):
+                if info["type"] != ET_REL:
+                    fail("relocatable GC/ICF output is not ET_REL")
+            plain_sz = section_by_name(rp, ".text")["size"]
+            icf_sz = section_by_name(ri, ".text")["size"]
+            gc_icf_sz = section_by_name(rgi, ".text")["size"]
+            if not icf_sz < plain_sz:
+                fail(f"relocatable --icf did not fold text: {icf_sz} >= "
+                     f"{plain_sz}")
+            if gc_icf_sz != icf_sz:
+                fail(f"relocatable --gc-sections --icf changed live text: "
+                     f"{gc_icf_sz} != {icf_sz}")
+            # GC roots every defined global symbol in relocatable output, but
+            # still collects unreferenced local-only sections.
+            dead_local = Obj()
+            dead_local.text = bytes([0xb8, 99, 0, 0, 0, 0xc3])
+            dead_local.sym("dead_local", "text", 0, 6, "local", "func")
+            dead_local_o = write_obj(tmp, "rel_dead_local.o",
+                                     dead_local.build())
+            rel_local_plain = tmp / "rel_local_plain.o"
+            rel_local_gc = tmp / "rel_local_gc.o"
+            run_cmd([lang_bin, "link", "--relocatable", "-o",
+                     rel_local_plain, dead_local_o])
+            run_cmd([lang_bin, "link", "--relocatable", "--gc-sections",
+                     "-o", rel_local_gc, dead_local_o])
+            lp = parse_elf(rel_local_plain.read_bytes())
+            lg = parse_elf(rel_local_gc.read_bytes())
+            if section_by_name(lg, ".text")["size"] >= \
+                    section_by_name(lp, ".text")["size"]:
+                fail("relocatable --gc-sections kept unreferenced local "
+                     "section")
+            if "dead_local" in lg["syms"]:
+                fail("relocatable --gc-sections kept dead local symbol")
+            if "dup_b" not in ri["syms"] or \
+                    ri["syms"]["dup_b"]["value"] != \
+                    ri["syms"]["dup_a"]["value"]:
+                fail("relocatable --icf did not fold duplicate symbol")
+            rel_rt = tmp / "rel_gc_icf_rt.bin"
+            run_cmd([harness, "link-exe", rel_rt, "3", "0", "auto", "-",
+                     rel_gc_icf])
+            check_exec(rel_rt.read_bytes())
+            run_binary(rel_rt, b"", 14)
+            rel_rt2 = tmp / "rel_gc_icf_rt2.o"
+            run_cmd([lang_bin, "link", "--relocatable", "--gc-sections",
+                     "--icf", "-o", rel_rt2, *icf_objs])
+            if rel_rt2.read_bytes() != rel_gc_icf.read_bytes():
+                fail("relocatable GC/ICF output is not deterministic")
             print("PASS: lang link --icf / --min-size CLI flags and help")
 
             # Static PIE via lang build --emit=pie and lang link --pie.

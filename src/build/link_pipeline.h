@@ -110,7 +110,7 @@ enum {
      * and verified against the linker's full relocation semantics; symbols
      * and relocations are rewritten to the surviving representative.  The
      * `lang link --min-size` CLI flag enables GC + ICF and
-     * `lang link --icf` enables ICF alone.  Ignored for relocatable output. */
+     * `lang link --icf` enables ICF alone.  Applies to relocatable output too. */
     LANG_LINK_FLAG_ICF = 1u << 2,
     /* Lazy PLT binding for x86-64 dynamic/shared output: omit DT_BIND_NOW /
      * DF_BIND_NOW / DF_1_NOW and emit resolver-style PLT stubs.  The default

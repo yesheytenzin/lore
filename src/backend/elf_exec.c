@@ -6053,6 +6053,25 @@ static int sections_pass(LinkCtx *ctx, const ElfLinkOptions *opts,
             gc_mark_section_by_value(ctx, entry_g->group, entry_g->value,
                                      queue, &tail);
         }
+        if (entry_g == NULL) {
+            /* Relocatable output has no entry symbol: every defined global
+             * symbol is a GC root (references from live sections then keep
+             * their target sections alive recursively). */
+            for (size_t gi = 0; gi < ctx->globals.count; gi++) {
+                const GlobalSym *g = &ctx->globals.items[gi];
+                if (!g->defined || g->kind != 1 || g->group < 0 ||
+                    g->group == GRP_BSS) {
+                    continue;
+                }
+                if (g->def_obj < ctx->obj_count &&
+                    g->def_section != UINT32_MAX) {
+                    gc_mark_section(ctx, g->def_obj, g->def_section,
+                                    queue, &tail);
+                }
+                gc_mark_section_by_value(ctx, g->group, g->value, queue,
+                                         &tail);
+            }
+        }
         if (root_rt_init) {
             /* The generated AArch64 startup calls `__lang_rt_init` without a
              * relocation, so GC must treat its defining section as a root.
@@ -10031,7 +10050,8 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
         const LinkObj *obj = &ctx->objs[oi];
         for (size_t si = 0; si < obj->section_count; si++) {
             const LinkSection *ls = &obj->sections[si];
-            if (ls->group < 0 || ls->data == NULL || ls->size == 0u) {
+            if (ls->group < 0 || ls->data == NULL || ls->size == 0u ||
+                !ls->alive || ls->icf_folded != 0u) {
                 continue;
             }
             if (ls->group == GRP_BSS) {
@@ -10094,6 +10114,9 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
                 }
                 continue;
             }
+            if (!s->alive) {
+                continue;
+            }
             OutSym o;
             memset(&o, 0, sizeof o);
             o.name = s->name;
@@ -10130,6 +10153,9 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
         o.other = g->other;
         o.size = g->size;
         if (g->defined) {
+            if (!g->alive) {
+                continue;
+            }
             o.bind = g->def_bind == STB_WEAK ? STB_WEAK : STB_GLOBAL;
             if (g->kind == 2) {
                 o.shndx = (uint16_t)SHN_ABS;
@@ -10631,7 +10657,14 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
     }
     if (rc == ELF_EXEC_OK) {
         if (opts->output_kind == ELF_LINK_OUTPUT_RELOCATABLE) {
-            rc = link_relocatable(&ctx, out_buf, out_len);
+            int do_gc = (opts->link_flags & ELF_LINK_FLAG_GC_SECTIONS) != 0u;
+            int do_icf = (opts->link_flags & ELF_LINK_FLAG_ICF_SECTIONS) != 0u;
+            if (do_gc || do_icf) {
+                rc = sections_pass(&ctx, opts, NULL, 0, do_gc, do_icf);
+            }
+            if (rc == ELF_EXEC_OK) {
+                rc = link_relocatable(&ctx, out_buf, out_len);
+            }
         } else if (opts->output_kind == ELF_LINK_OUTPUT_SHARED) {
             rc = link_shared(&ctx, opts, out_buf, out_len);
         } else if (opts->output_kind == ELF_LINK_OUTPUT_DYNAMIC) {

@@ -3185,6 +3185,16 @@ static int lp_collect_shared_inputs(const LangLinkInput *objects, size_t count,
     int rc = LANG_LINK_OK;
     for (size_t i = 0u; i < explicit_needed; i++) {
         const char *nm = opts->needed_libraries[i];
+        int dup = 0;
+        for (size_t k = 0u; k < ncount; k++) {
+            if (strcmp(needed[k], nm) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
         size_t len = strlen(nm);
         char *copy = (char *)malloc(len + 1u);
         if (copy == NULL) {
@@ -3212,6 +3222,17 @@ static int lp_collect_shared_inputs(const LangLinkInput *objects, size_t count,
         rc = lp_shared_need_name(&objects[i], i, opts, &name);
         if (rc != LANG_LINK_OK) {
             break;
+        }
+        int dup = 0;
+        for (size_t k = 0u; k < ncount; k++) {
+            if (strcmp(needed[k], name) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) {
+            free(name);
+            continue;
         }
         needed[ncount++] = name;
     }

@@ -239,8 +239,9 @@ The pipeline preserves the behavior of the built-in linker:
   symbols are omitted from the output symbol table.  GC operates at input
   section granularity, so functions must live in separate `.text.*` sections
   to be collected individually.  `.bss` sections are always retained so
-  common/local-common allocation stays stable.  Relocatable output currently
-  ignores the GC flag (all sections are preserved).
+  common/local-common allocation stays stable.  Relocatable output GC roots
+  every defined global symbol and collects unreferenced local-only sections
+  (`.bss` stays retained).
 - **Section ICF** (`--icf` / `LANG_LINK_FLAG_ICF`, combined by `--min-size`):
   for executable output, live allocated `.text*` sections (functions) and
   `.rodata*` sections (constants) are compared by `size_pass_run()` over an
@@ -257,7 +258,9 @@ The pipeline preserves the behavior of the built-in linker:
   members.  `.bss`, absolute, undefined, GOT-slot and FORCE_PLT PLT-stub
   targets are pinned by deterministic keys, so sections that reference
   different ones never fold.  Writable `.data` sections are never folded.
-  Relocatable output ignores the ICF flag (like GC).  Sections containing
+  Relocatable output supports `--gc-sections` and `--icf` too: all defined
+global symbols are GC roots (so unreferenced local sections are collected),
+and duplicate live sections fold onto one representative.  Sections containing
   `R_X86_64_PC64` or unknown relocation types are excluded from folding;
   size_pass validation failures other than allocation failure make ICF a
   no-op for that link.  AArch64 folds the supported AArch64 relocation set
@@ -381,8 +384,8 @@ as executable linking:
   Shared inputs with executable/PIE/relocatable output are rejected with a
   clear `unsupported` diagnostic (no dynamic executable startup/PT_INTERP is
   generated).
-- **GC/ICF**: like relocatable output, shared output currently ignores
-  `--gc-sections`/`--icf` (all allocated input sections are preserved).
+- **GC/ICF**: shared output currently ignores `--gc-sections`/`--icf` (all
+  allocated input sections are preserved).
 - **Determinism**: shared output is a pure function of input bytes/options
   and needed library names: no timestamps, paths, build IDs, or randomized
   ordering; repeated links are byte-identical.
@@ -448,7 +451,9 @@ inputs:
   `DT_NEEDED` entries while being removed from the ET_REL merge.  With the
   CLI, `--dynamic` defaults to `DT_NEEDED libc.so.6` unless `--needed` is
   given or a `.so` positional input is present; `--needed` values precede
-  `.so`-derived names.  A custom `.so` stub can therefore satisfy all
+  `.so`-derived names, and duplicate dependency names (repeated `--needed`
+  entries or a `.so` whose SONAME matches an explicit name) collapse to one
+  `DT_NEEDED` entry in first-seen order.  A custom `.so` stub can therefore satisfy all
   undefined symbols without pulling in system libc (for example with
   `LD_LIBRARY_PATH` at runtime).
 - **Relocations/PLT/GOT**: `GOTPCREL`-family relocations allocate writable
@@ -683,7 +688,8 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
 - **GC/ICF limits**: `--gc-sections` and `--icf` are section-granular
   (functions in one shared `.text` section stay together; use `.text.*`
   input sections to collect or fold functions individually), retain `.bss`,
-  never fold writable data, and only affect executable output.  Direct
+  never fold writable data, and affect executable, PIE and relocatable output
+(shared/dynamic output still ignores them).  Direct
   x86-64 objects emit one `.text.<sanitized-name>` section per
   function/helper/trap/startup and per-constant `.rodata.<name>` /
   `.data.<name>` sections with `.rela.<section>` relocations and local/global
@@ -696,7 +702,9 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   report are not used as the linker's final ELF layout (the direct `lang
   build --min-size` / `--emit=elf` writer consumes the packed layout and
   `DirectX64SizeStats`), `R_X86_64_PC64`/unknown relocation sections are
-  excluded from folding, and relocatable output ignores both flags.
+  excluded from folding.  Relocatable GC roots every defined global symbol and
+collects unreferenced local-only sections; relocatable ICF folds duplicate
+live sections onto one representative and is deterministic.
 - **x86-64/AArch64 little-endian ET_REL inputs only**: the machine type must
   be EM_X86_64 or EM_AARCH64 and homogeneous across a link (mixing the two
   is rejected with a diagnostic).  32-bit objects, big-endian files, and
@@ -710,7 +718,13 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   resolved for executables; any other type fails with a precise diagnostic.
   Relocatable output passes unknown relocation types through unchanged.
 - **No `.bss` relocations**: relocations targeting `.bss` are rejected (the
-  section has no file-backed bytes to patch).
+  section has no file-backed bytes to patch).  Direct per-symbol `.bss.*`
+  sections are still merged into the single output `.bss` section/group.
+- **TLS not implemented**: `.tdata`/`.tbss`/`PT_TLS` emission and x86-64
+  local-exec (`R_X86_64_TPOFF64`/`TPOFF32`) or AArch64 local-exec
+  (`R_AARCH64_TLSLE_ADD_TPREL_HI12`/`LO12_NC`) relocations are not yet
+  supported; TLS relocation types produce the structured unsupported
+  diagnostic above.
 - **PLT policy**: for executable output PLT stubs are only generated with
   `LANG_LINK_FLAG_FORCE_PLT`; for shared output undefined `PLT32` calls
   always use PLT stubs with `JUMP_SLOT` entries and `FORCE_PLT` also routes

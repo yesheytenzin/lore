@@ -444,6 +444,16 @@ def main():
                 fail(f"unexpected --needed list: {sp2['needed']}")
             exe2.chmod(0o755)
             run_prog(exe2, 9, b"", env={"LD_LIBRARY_PATH": str(tmp)})
+            # Duplicate explicit and positional dependency names collapse to
+            # one DT_NEEDED entry, preserving first-seen order.
+            exe3 = tmp / "stub_exe3"
+            run_cmd([LANG, "link", "--dynamic", "--needed", "libstub.so",
+                     "--needed", "libstub.so", "-o", exe3, stub_main_o,
+                     stub_so])
+            sp3 = parse_dynamic(exe3.read_bytes())
+            if sp3["needed"] != ["libstub.so"]:
+                fail(f"duplicate DT_NEEDED not deduplicated: "
+                     f"{sp3['needed']}")
         print("PASS: .so input and --needed custom shared-object stub")
 
         # ---- Diagnostics and CLI validation ----

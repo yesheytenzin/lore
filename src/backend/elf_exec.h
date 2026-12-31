@@ -263,8 +263,9 @@ enum {
      * sections and then verified against full ELF relocation semantics;
      * symbols defined in folded sections are remapped to the representative
      * address and relocations in folded duplicates are dropped.  Writable
-     * data sections are never folded.  Relocatable output ignores this
-     * flag, like GC. */
+     * data sections are never folded.  Relocatable output applies this
+     * flag after GC, folding duplicate live sections onto a representative
+     * and remapping symbols/relocations like executable output. */
     ELF_LINK_FLAG_ICF_SECTIONS = 1u << 2,
     /* Lazy PLT binding for x86-64 dynamic/shared output: omit BIND_NOW and
      * emit resolver-style PLT0/PLT entries with initialized GOT.PLT slots. */

@@ -190,8 +190,8 @@ footprint, symbols defined in folded sections (including globals) are
 rewritten to the representative address, and duplicate relocations in folded
 sections are dropped. Writable `.data` sections are never folded even though
 `size_pass` can merge identical DATA constants; only `.rodata` constant
-classes without phantom members are used. Relocatable output ignores the ICF
-flag, matching the GC flag.
+classes without phantom members are used. Relocatable output applies the
+same ICF flag (and GC, with every defined global symbol as a root).
 
 ## Tests
 
