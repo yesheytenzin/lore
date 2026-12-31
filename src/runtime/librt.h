@@ -214,7 +214,7 @@ int64_t lang_rt_sleep_ns(uint64_t ns);
  * thread/task wakes without requiring another object event). */
 
 /* ---------------------------------------------------------------------- */
-/* Heap allocator (mmap-backed bump + first-fit free list, 16B aligned)   */
+/* Heap allocator (mmap bump + segregated size-class free lists, 16B)     */
 /* ---------------------------------------------------------------------- */
 
 /* Allocate at least size bytes, 16-byte aligned. Returns NULL on failure.

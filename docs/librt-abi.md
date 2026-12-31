@@ -234,7 +234,7 @@ noreturn; terminates all threads in the process).
   consuming/acquiring the resource.
 - Cancellation convention: every blocking mutex/RwLock/condvar/channel/once
   wait and thread/task join polls the current thread/task cancellation flag
-  at least every `WAIT_POLL_NS` (2 ms) by bounding each `futex_wait` slice.
+  at least every `WAIT_POLL_NS` (1 ms) by bounding each `futex_wait` slice.
   When the flag is observed while blocked, the wait returns `-ECANCELED`.
   Cancellation is cooperative: no signals are sent and a non-blocking
   operation that completes without waiting can still succeed after a
@@ -245,15 +245,28 @@ noreturn; terminates all threads in the process).
 `lang_rt_memcpy`, `lang_rt_memset`.
 
 - Allocator is a deterministic mmap-backed bump pointer (64 KiB chunks,
-  page-rounded dedicated chunks for large requests) plus a first-fit
-  free list, protected by an internal spinlock in ABI v2+. Blocks have a
-  16-byte header (capacity at `ptr-16`); returned pointers are 16-byte
-  aligned.
+  page-rounded dedicated chunks for large requests) plus segregated
+  free lists, protected by an internal spinlock in ABI v2+. Blocks still
+  have the same 16-byte header (capacity at `ptr-16`, reserved at
+  `ptr-8`) and returned pointers are 16-byte aligned.
+- Freed blocks with capacity `<= 4096` bytes are kept on exact 16-byte
+  size-class lists (256 classes: `capacity/16 - 1`); larger blocks go on
+  a single overflow list. `alloc` pops the exact/smallest non-empty class
+  at or above the requested capacity (bounded scan up to 256 buckets), or
+  first-fit searches the overflow list for large requests / class miss.
+  When a reused block has at least 32 bytes of excess capacity, the block
+  is split: the taken block is trimmed to the requested capacity and the
+  remainder (after its own 16-byte header) is returned to the appropriate
+  class/overflow list. This bounds small-object alloc/free work and lets
+  large free blocks satisfy smaller requests. There is **no coalescing**
+  of adjacent free blocks and no per-thread arena/cache yet; the single
+  global heap spinlock is still held for the whole alloc/free/realloc
+  bookkeeping step.
 - `alloc(0)` returns a unique non-NULL 16-byte block; allocation failure
   returns `NULL`.
-- `free(NULL)` is a no-op. Freed blocks go on the free list and may be
-  reused by later allocations. Invalid/double frees are outside the ABI
-  contract.
+- `free(NULL)` is a no-op. Freed blocks go on the appropriate free list
+  and may be reused by later allocations. Invalid/double frees are outside
+  the ABI contract.
 - `realloc(NULL, n)` = `alloc(n)`; `realloc(p, 0)` frees `p` and returns
   `NULL`; growing allocates, copies `min(old_capacity, new_size)` bytes,
   frees the old block; shrinking keeps the same pointer/capacity. On failure
@@ -413,7 +426,7 @@ Semantics:
 - `thread_cancel(handle)` atomically sets the target thread's cancellation
   flag (`xchg`) and returns 0, or `-EINVAL` for an invalid/stale handle. It
   is cooperative (no signal/forced termination): blocked waits wake within
-  the 2 ms poll interval and return `-ECANCELED`, and the thread observes
+  the 1 ms poll interval and return `-ECANCELED`, and the thread observes
   its own flag via `thread_cancelled()` (1 if set, 0 otherwise; the main
   thread starts and remains uncancelled). If the cancelled thread's entry
   returns, thread join still returns 0 (task join reports `-ECANCELED`).
@@ -534,7 +547,7 @@ Semantics:
   (0 -> 1)`. The winning caller invokes `init(arg)` **without holding any
   lock**, then release-stores done (2) with `xchg` and wakes all waiters.
   Callers that observe running (1) sleep with `futex_wait` until the state
-  changes (or in 2 ms poll slices to observe cancellation) and retry;
+  changes (or in 1 ms poll slices to observe cancellation) and retry;
   callers that observe done (2) return 0 immediately. A waiting caller
   whose thread/task is cancelled returns `-ECANCELED` while `init` continues
   to completion exactly once. Destroyed or invalid handles return
@@ -585,10 +598,22 @@ Semantics:
 - For untyped channels, recv size mismatch against the queued message
   returns `-EINVAL` and leaves the message queued. Null value/out with
   nonzero size returns `-EFAULT` (after typed size validation).
+- Ring metadata and counts are still protected by a per-channel spinlock
+  (the bounded ring is **not** yet lock-free). To reduce contention, a
+  blocking `send` prepares/allocates and copies its message buffer
+  **outside** `CHAN_LOCK` (the heap lock is never nested inside the
+  channel lock), then re-locks, re-validates closed/full state, and only
+  publishes the `{ptr,len}` slot under the lock; if the channel filled or
+  closed meanwhile, the prepared buffer is freed outside the lock and the
+  operation waits/retries or returns the appropriate error. `recv` pops
+  the slot under the lock and copies/frees outside it.
 - Cross-thread wakeups use a 32-bit epoch word bumped under the channel
   spinlock on every enqueue/dequeue/close, with `futex_wait(epoch)` /
   `futex_wake(epoch, INT_MAX)`; this avoids lost-wakeup races between the
-  predicate check and the futex wait.
+  predicate check and the futex wait. A `CHAN_WAITERS` counter (incremented
+  under the lock before parking, decremented atomically after wake/timeout)
+  gates the `futex_wake` syscall: uncontended send/recv/close paths with no
+  parked waiters skip the wake syscall entirely.
 - `close` is idempotent, wakes all waiters, and allows buffered messages to
   drain: subsequent `send`/`try_send` returns `-EPIPE`, and
   `recv`/`try_recv` on closed+empty returns `-ENODATA` (try variants return
@@ -623,16 +648,20 @@ Semantics:
   and parks on a futex wake word when fully idle. A single-worker pool keeps
   strict submission FIFO; multi-worker completion order is naturally
   concurrent, while round-robin + work stealing prevents a busy/blocked
-  worker's queued tasks from stranding behind it. `N` can be configured
+  worker's queued tasks from stranding behind it. Workers publish a sleeper
+  count before parking on the scheduler wake futex; task submission and
+  timer arm only issue `futex_wake` when that count is non-zero, so spawning
+  work onto an already-busy pool skips the wake syscall. `N` can be configured
   before first use with `task_scheduler_init(worker_count)` (0 selects the
   default; out-of-range values return `-EINVAL`; calling while running or
   shutting down returns `-EBUSY`); without init the first
   `task_spawn`/`task_spawn_delayed`/`timer_arm` starts the default pool.
-- `task_spawn(entry, arg)` allocates/reuses a 128-byte task TCB (the
-  generation-tagged handle table now extends to 65536 slots compatibly with
-  the v4 4096-slot base encoding), inserts the handle, ensures the worker
-  pool is running, and enqueues the TCB on its round-robin target worker's
-  local FIFO before waking a worker. It returns an opaque handle `>= 0`,
+- `task_spawn(entry, arg)` allocates/reuses a 144-byte task TCB (128-byte
+  common TCB fields plus an atomic `TCB_JOIN_WAITERS` count used to gate
+  completion wakeups; the generation-tagged handle table now extends to
+  65536 slots compatibly with the v4 4096-slot base encoding), inserts the
+  handle, ensures the worker pool is running, and enqueues the TCB on its
+  round-robin target worker's local FIFO before waking a worker. It returns an opaque handle `>= 0`,
   or `-EINVAL` for a NULL entry, `-ENOMEM`, `-EAGAIN` (table full), or
   `-EBUSY` during shutdown drain. The execution reference and handle-table
   reference are separate, so a task that runs/completes before spawn returns
@@ -656,15 +685,18 @@ Semantics:
   after releasing the reference. Returns 0, or `-EINVAL` for a bad/stale
   handle. It does not forcibly terminate the task; a task observes
   cancellation by polling `task_cancelled()`, and any task blocked in a
-  mutex/RwLock/condvar/channel/once wait or join wakes within the 2 ms
+  mutex/RwLock/condvar/channel/once wait or join wakes within the 1 ms
   cancellation poll interval and returns `-ECANCELED`. While a worker runs a
   task, cancellation polls and blocking waits observe that task's flag;
   `thread_cancelled()` has the same task-aware behavior inside a task and
   the worker/main TLS cancel flag otherwise.
 - `task_cancelled()` returns 1 if the current task/thread has a cancellation
   request, else 0 (main thread returns 0).
-- `task_join(handle)` waits for task completion through `TCB_STATE` futex,
-  unlinks the handle, drops the table/join references, and returns 0, or
+- `task_join(handle)` waits for task completion through the `TCB_STATE`
+  futex, registering in `TCB_JOIN_WAITERS` around the wait; the worker only
+  issues the completion `futex_wake` when a joiner is registered (busy tasks
+  with no joiner skip the syscall). Join unlinks the handle, drops the
+  table/join references, and returns 0, or
   `-ECANCELED` (`-125`) if cancellation was requested and observed when the
   entry function returned, or `-EINVAL` for an invalid/stale/already-joined
   handle, or `-EDEADLK` for a task joining itself. There is no TID wait for
@@ -784,6 +816,14 @@ cleanly when no AArch64 assembler/linker or emulator is installed):
 python3 tests/runtime/test_librt_arm64.py
 ```
 
+Deterministic x86-64 benchmark/stress receipt (fixed iteration counts,
+deterministic checksum, JSON with source digests + suite results; timings
+are informational and never gate):
+
+```sh
+python3 tests/runtime/test_librt_receipt.py --json receipt.json
+```
+
 The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
 
 1. assembles `librt_x64.S`, `tests/runtime/selftest_x64.S`,
@@ -801,7 +841,9 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    available);
 5. runs 28 modes of the freestanding `selftest` binary, checking exact
    stdout/stderr/exit codes for printing edge values, heap alloc/realloc/
-   free/large chunks, string length/concat, checked arithmetic success and
+   free/large chunks (including deterministic allocator stress: 64 live
+   blocks across small size classes, free/refill split cycles, canary
+   verification, and 512 alloc/free churn rounds), string length/concat, checked arithmetic success and
    trap paths (`R0001`/`R0002`/`R0003`, exit 101), direct trap formatting,
    fatal/assert exit 1, frame push/pop/backtrace output, custom exit code,
    ABI version, and the concurrency surface:
@@ -893,6 +935,13 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
      verifying counters, bounded stack reuse, and clean pool drain; the
      Python harness repeats this mode three times.
 
+9. runs `tests/runtime/test_librt_receipt.py`, which assembles
+   `librt_x64.S`, compiles `tests/runtime/bench_librt.c` against it, executes
+   the fixed-iteration allocator/channel benchmark twice, asserts
+   byte-identical stdout/checksum, and emits an optional JSON receipt with
+   source digests, the 143-symbol export list, deterministic bench output,
+   non-gating elapsed timings, and the x64/ARM64-QEMU/TSan suite summaries.
+
 The concurrency/stress/timed modes compile and run as freestanding static ELF
 binaries on this Linux x86-64 host.
 
@@ -917,7 +966,8 @@ QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
 4. runs the freestanding assembly selftest under QEMU in seven modes:
    - `b`: ABI version, output/print/write/eprint formatting, bounds and
      checked 32/64-bit signed/unsigned arithmetic, memcpy/memset, heap
-     alloc/realloc/free and `alloc(0)` uniqueness, string length/concat,
+     alloc/realloc/free, `alloc(0)` uniqueness, deterministic allocator
+     size-class/split/canary/churn stress, string length/concat,
      frame push/backtrace/pop/reset, all 36 atomics width/RMW/ordering
      validation checks, raw futex mismatch/timeout/wake, monotonic time and
      sleep bounds, yield/cancellation polls;
@@ -970,7 +1020,8 @@ supply the TSan runtime.
 - Tasks use a bounded worker pool (1..64 workers) with per-worker FIFO
   local queues and round-robin work stealing, but queue operations and
   stealing are protected by one scheduler spinlock (not lock-free per-worker
-  deques), and there is no stackful task suspension or migration of an
+  deques; spawn/timer wake syscalls and task-completion join wakeups are
+  gated on sleeper/joiner counters), and there is no stackful task suspension or migration of an
   already-blocked task; tasks block OS workers while waiting. A bounded pool
   can still deadlock if more tasks block simultaneously (e.g. nested task
   joins/channel waits) than the configured worker count; work stealing only
@@ -995,7 +1046,7 @@ supply the TSan runtime.
   the next scheduler start.
 - Cancellation is cooperative and flag-based (no signals, forced thread
   termination, or cancellation masks): blocked mutex/RwLock/condvar/channel/
-  once waits and joins observe a request by polling in 2 ms `futex_wait`
+  once waits and joins observe a request by polling in 1 ms `futex_wait`
   slices, so wakeup latency is bounded by that poll interval (not an
   immediate cross-futex wake) and operations that complete without blocking
   can still succeed after a cancellation request. `sleep_ns`, raw futex
@@ -1022,13 +1073,18 @@ supply the TSan runtime.
   A mutex waiter that times out/cancels can leave the waiter bit set until
   the next unlock (a harmless extra wakeup).
 - Channels allocate one heap message per send, require capacity >= 1, and
-  have no unbuffered rendezvous. Typed channels enforce only an exact
+  have no unbuffered rendezvous. The bounded ring is still spinlock-based
+  (message preparation is outside the lock and uncontended wakes are gated,
+  but there is no lock-free multi-producer/multi-consumer ring yet). Typed channels enforce only an exact
   byte-size element check; there is no runtime type-tag identity check
   (language-level element typing integration remains). Untyped channels
   still validate recv size against the queued message size.
-- Allocator remains a bump/first-fit design with a global spinlock (no
-  per-thread arenas; free list is never coalesced) and is not TSan-instrumented
-  (freestanding asm build).
+- Allocator remains a bump + segregated-size-class/overflow free-list design
+  with a global spinlock (no per-thread arenas or caches; adjacent free
+  blocks are never coalesced, so fragmentation can still grow under
+  adversarial mixed-size workloads) and is not TSan-instrumented
+  (freestanding asm build). The deterministic allocator stress covers
+  classes, splitting, realloc growth and canaries on x64 and ARM64.
 - Frame stacks are thread-local via `%fs` (x86-64) or `tpidr_el0` (AArch64),
   max 256 frames each (worker TCB frame stacks are reset per task), but there
   is no unwinding/DWARF integration and no per-thread trap exit isolation
@@ -1043,10 +1099,11 @@ supply the TSan runtime.
 
 ## Remaining runtime work (follow-up checklist items)
 
-- Lock-free/relaxed per-worker deques for work stealing (current stealing
-  shares the scheduler spinlock), stackful task suspension so tasks can
+- Lock-free (or per-worker sharded) channel ring operations, lock-free/
+  relaxed per-worker deques for work stealing (current stealing shares the
+  scheduler spinlock), stackful task suspension so tasks can
   suspend on channels/timers/mutexes without blocking workers, structured
-  scopes, and signal-based immediate cancellation wakeups (instead of 2 ms
+  scopes, and signal-based immediate cancellation wakeups (instead of 1 ms
   poll slices). Timer/deadline handling is currently worker poll-driven, not
   hrtimer/dedicated-timer-thread based.
 - Weak CAS, non-lock-free fallbacks, ARM64 stress/race parity and
@@ -1061,8 +1118,9 @@ supply the TSan runtime.
   integration.
 - Startup/entry glue (`_start` stack/args/env, global init/fini ordering,
   cleanup/flush, `main` call) and dynamic-profile (libc-linked) librt variant.
-- Allocator refinement: arenas/regions, coalescing, debug poison/sentinel/
-  double-free tracking, leak tracking.
+- Allocator refinement: free-block coalescing/boundary tags, per-thread
+  arenas/caches and lock sharding, debug poison/sentinel/double-free
+  tracking, leak tracking.
 - Broader string/buffer helpers (eq/cmp/index/slices/formatted output) and
   stdlib formatting primitives.
 - Codegen integration: emit `LangRtFrame` descriptors, push/pop calls, trap

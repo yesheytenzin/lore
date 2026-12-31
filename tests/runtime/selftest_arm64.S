@@ -95,6 +95,7 @@
 .Lg_ws_gate_h:  .zero 8
 .Lg_ws_handles: .zero 64
 .Lg_cap_handles: .zero 4200 * 8
+.Lg_alloc_ptrs: .zero 64 * 8
 
 .section .text
 
@@ -430,6 +431,125 @@ _start:
     bl lang_rt_free
     mov x0, x20
     bl lang_rt_free
+
+    /* Deterministic allocator stress: 64 live blocks across small size
+     * classes plus split/refill cycles and canary checks. */
+    LOAD_ADDR x22, .Lg_alloc_ptrs
+    mov x19, #0
+.Lalloc_fill:
+    cmp x19, #64
+    b.hs .Lalloc_fill_done
+    mov x20, #53
+    mul x20, x19, x20
+    add x20, x20, #17
+    mov x0, x20
+    bl lang_rt_alloc
+    cbz x0, .Lbasic_fail
+    tst x0, #15
+    b.ne .Lbasic_fail
+    str x0, [x22, x19, lsl #3]
+    and w23, w19, #0xff
+    strb w23, [x0]
+    sub x1, x20, #1
+    add x1, x0, x1
+    strb w23, [x1]
+    add x19, x19, #1
+    b .Lalloc_fill
+.Lalloc_fill_done:
+    mov x19, #0
+.Lalloc_free_even:
+    cmp x19, #64
+    b.hs .Lalloc_refill_start
+    tst x19, #1
+    b.ne .Lalloc_free_even_next
+    ldr x0, [x22, x19, lsl #3]
+    bl lang_rt_free
+.Lalloc_free_even_next:
+    add x19, x19, #1
+    b .Lalloc_free_even
+.Lalloc_refill_start:
+    mov x19, #0
+.Lalloc_refill:
+    cmp x19, #64
+    b.hs .Lalloc_verify_start
+    tst x19, #1
+    b.ne .Lalloc_refill_next
+    mov x20, #97
+    mul x20, x19, x20
+    add x20, x20, #31
+    mov x0, x20
+    bl lang_rt_alloc
+    cbz x0, .Lbasic_fail
+    tst x0, #15
+    b.ne .Lbasic_fail
+    str x0, [x22, x19, lsl #3]
+    mov w24, #0x5a
+    eor w23, w19, w24
+    and w23, w23, #0xff
+    strb w23, [x0]
+    sub x1, x20, #1
+    add x1, x0, x1
+    strb w23, [x1]
+.Lalloc_refill_next:
+    add x19, x19, #1
+    b .Lalloc_refill
+.Lalloc_verify_start:
+    mov x19, #0
+.Lalloc_verify:
+    cmp x19, #64
+    b.hs .Lalloc_free_all_start
+    ldr x0, [x22, x19, lsl #3]
+    tst x19, #1
+    b.ne .Lalloc_ver_odd
+    mov x20, #97
+    mul x20, x19, x20
+    add x20, x20, #31
+    mov w24, #0x5a
+    eor w23, w19, w24
+    b .Lalloc_ver_cmp
+.Lalloc_ver_odd:
+    mov x20, #53
+    mul x20, x19, x20
+    add x20, x20, #17
+    mov w23, w19
+.Lalloc_ver_cmp:
+    and w23, w23, #0xff
+    ldrb w24, [x0]
+    cmp w24, w23
+    b.ne .Lbasic_fail
+    sub x1, x20, #1
+    add x1, x0, x1
+    ldrb w24, [x1]
+    cmp w24, w23
+    b.ne .Lbasic_fail
+    add x19, x19, #1
+    b .Lalloc_verify
+.Lalloc_free_all_start:
+    mov x19, #0
+.Lalloc_free_all:
+    cmp x19, #64
+    b.hs .Lalloc_churn_start
+    ldr x0, [x22, x19, lsl #3]
+    bl lang_rt_free
+    add x19, x19, #1
+    b .Lalloc_free_all
+.Lalloc_churn_start:
+    mov x19, #512
+.Lalloc_churn:
+    and x20, x19, #15
+    mov x1, #97
+    mul x20, x20, x1
+    add x20, x20, #16
+    mov x0, x20
+    bl lang_rt_alloc
+    cbz x0, .Lbasic_fail
+    tst x0, #15
+    b.ne .Lbasic_fail
+    mov w1, #0x5a
+    strb w1, [x0]
+    bl lang_rt_free
+    sub x19, x19, #1
+    cbnz x19, .Lalloc_churn
 
     /* Strings. */
     LOAD_ADDR x0, .Ls_hello

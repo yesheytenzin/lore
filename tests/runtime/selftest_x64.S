@@ -298,6 +298,119 @@ _start:
     movq %rax, %rdi
     call lang_rt_free
 
+    /* Deterministic allocator stress: 64 live blocks across all small size
+     * classes plus split/refill cycles and canary checks. */
+    leaq test_alloc_ptrs(%rip), %r14
+    xorl %r15d, %r15d
+.Lheap_fill:
+    cmpq $64, %r15
+    jae .Lheap_fill_done
+    movq %r15, %rax
+    imulq $53, %rax, %rax
+    addq $17, %rax
+    movq %rax, %r12           /* size */
+    movq %r12, %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lfail
+    testq $15, %rax
+    jnz .Lfail
+    movq %rax, (%r14,%r15,8)
+    movb %r15b, (%rax)
+    leaq -1(%rax,%r12), %rdx
+    movb %r15b, (%rdx)
+    incq %r15
+    jmp .Lheap_fill
+.Lheap_fill_done:
+    xorl %r15d, %r15d
+.Lheap_free_even:
+    cmpq $64, %r15
+    jae .Lheap_refill_start
+    testq $1, %r15
+    jnz .Lheap_free_even_next
+    movq (%r14,%r15,8), %rdi
+    call lang_rt_free
+.Lheap_free_even_next:
+    incq %r15
+    jmp .Lheap_free_even
+.Lheap_refill_start:
+    xorl %r15d, %r15d
+.Lheap_refill:
+    cmpq $64, %r15
+    jae .Lheap_verify_start
+    testq $1, %r15
+    jnz .Lheap_refill_next
+    movq %r15, %rax
+    imulq $97, %rax, %rax
+    addq $31, %rax
+    movq %rax, %r12
+    movq %r12, %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lfail
+    movq %rax, (%r14,%r15,8)
+    movq %r15, %r13
+    xorb $0x5a, %r13b
+    movb %r13b, (%rax)
+    leaq -1(%rax,%r12), %rdx
+    movb %r13b, (%rdx)
+.Lheap_refill_next:
+    incq %r15
+    jmp .Lheap_refill
+.Lheap_verify_start:
+    xorl %r15d, %r15d
+.Lheap_verify:
+    cmpq $64, %r15
+    jae .Lheap_free_all_start
+    movq (%r14,%r15,8), %rax
+    movq %r15, %r13
+    testq $1, %r15
+    jnz .Lheap_ver_odd
+    movq %r15, %r12
+    imulq $97, %r12, %r12
+    addq $31, %r12
+    xorb $0x5a, %r13b
+    jmp .Lheap_ver_cmp
+.Lheap_ver_odd:
+    movq %r15, %r12
+    imulq $53, %r12, %r12
+    addq $17, %r12
+.Lheap_ver_cmp:
+    cmpb %r13b, (%rax)
+    jne .Lfail
+    leaq -1(%rax,%r12), %rdx
+    cmpb %r13b, (%rdx)
+    jne .Lfail
+    incq %r15
+    jmp .Lheap_verify
+.Lheap_free_all_start:
+    xorl %r15d, %r15d
+.Lheap_free_all:
+    cmpq $64, %r15
+    jae .Lheap_churn_start
+    movq (%r14,%r15,8), %rdi
+    call lang_rt_free
+    incq %r15
+    jmp .Lheap_free_all
+.Lheap_churn_start:
+    movl $512, %r15d
+.Lheap_churn:
+    movq %r15, %rax
+    andq $15, %rax
+    imulq $97, %rax, %rax
+    addq $16, %rax
+    movq %rax, %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lfail
+    testq $15, %rax
+    jnz .Lfail
+    movb $0x5a, (%rax)
+    movq %rax, %rdi
+    call lang_rt_free
+    decq %r15
+    jnz .Lheap_churn
+
     leaq .Lstr_heap_ok(%rip), %rdi
     movl $8, %esi
     call lang_rt_print_str
@@ -2447,6 +2560,9 @@ once_threads:
     .zero 8 * 8
 once_self_arg:
     .zero 16
+.align 8
+test_alloc_ptrs:
+    .zero 64 * 8
 
 /* Non-executable stack note for GNU ld. */
 .section .note.GNU-stack,"",@progbits

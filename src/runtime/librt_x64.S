@@ -33,6 +33,10 @@
 .equ MAP_PRIVATE_ANON, 0x22
 .equ HEAP_CHUNK_BYTES, 65536
 .equ PAGE_BYTES, 4096
+/* Segregated exact-size free lists for blocks <= 4096 bytes (256 classes
+ * of 16 bytes); larger blocks use the first-fit overflow free list. */
+.equ HEAP_MAX_SMALL, 4096
+.equ HEAP_SMALL_CLASSES, 256
 
 /* Linux errno values returned as negative int64 status codes. */
 .equ ERR_EINTR, 4
@@ -54,7 +58,7 @@
 /* Monotonic clock + cancellable wait polling constants. */
 .equ CLOCK_MONOTONIC, 1
 .equ TIMER_ABSTIME, 1
-.equ WAIT_POLL_NS, 2000000 /* 2 ms cancellation poll slice */
+.equ WAIT_POLL_NS, 1000000 /* 1 ms cancellation poll slice */
 .equ WAIT_DEADLINE_INFINITE, 0x7fffffffffffffff
 
 /* Raw Linux clone(2) flags for a shared-VM OS thread with a private TLS. */
@@ -94,7 +98,8 @@
 .equ TCB_NEXT, 104          /* u64: task run-queue link / TCB pool link */
 .equ TCB_DEADLINE, 112      /* u64: delayed-task deadline (monotonic ns) */
 .equ TCB_DELAY_NEXT, 120    /* u64: delayed-task list link */
-.equ TCB_TASK_STRUCT_BYTES, 128
+.equ TCB_JOIN_WAITERS, 128  /* u32 atomic waiter count for task join */
+.equ TCB_TASK_STRUCT_BYTES, 144
 .equ TCB_FRAMES, 128        /* 256 * 8 pointer entries (thread/worker TCB) */
 .equ TCB_PAGE_BYTES, 4096
 .equ THREAD_STACK_BYTES, 524288
@@ -144,7 +149,8 @@
 .equ CHAN_CAP, 48           /* u64 capacity (messages) */
 .equ CHAN_SLOTS, 56         /* pointer to ring of {ptr,len} pairs */
 .equ CHAN_ELEM_SIZE, 64     /* u64 fixed element size, 0 = untyped */
-.equ CHAN_STRUCT_BYTES, 72
+.equ CHAN_WAITERS, 72       /* u32 parked waiters on CHAN_EPOCH */
+.equ CHAN_STRUCT_BYTES, 80
 .equ CHAN_SLOT_BYTES, 16
 
 /* Mutex layout (allocated with lang_rt_alloc). */
@@ -257,6 +263,9 @@ lang_rt_heap_end:
     .zero 8
 lang_rt_free_head:
     .zero 8
+.align 8
+lang_rt_free_small:
+    .zero (HEAP_SMALL_CLASSES * 8)
 lang_rt_handle_hint:
     .zero 8
 .align 16
@@ -283,6 +292,8 @@ lang_rt_timer_handles:
 lang_rt_sched_lock:
     .zero 4
 lang_rt_sched_wake:
+    .zero 4
+lang_rt_sched_sleepers:
     .zero 4
 lang_rt_sched_idle:
     .zero 4
@@ -1213,6 +1224,7 @@ lang_rt_alloc:
     pushq %r12
     pushq %r13
     pushq %r14
+    pushq %r15
     movq %rdi, %rax
     testq %rax, %rax
     jnz .Lalloc_nonzero
@@ -1227,7 +1239,43 @@ lang_rt_alloc:
     jc .Lalloc_fail
     movq %rax, %r13           /* total block bytes */
 
-    /* First-fit search of the free list. */
+    /* Small requests: exact size-class bucket, then scan upward for the
+     * nearest non-empty class and split any excess off the block. */
+    cmpq $HEAP_MAX_SMALL, %r12
+    ja .Lalloc_large_search
+    movq %r12, %r15
+    shrq $4, %r15
+    decq %r15                 /* class = capacity/16 - 1 */
+    leaq lang_rt_free_small(%rip), %rbx
+.Lalloc_small_scan:
+    cmpq $HEAP_SMALL_CLASSES, %r15
+    jae .Lalloc_large_search
+    movq (%rbx,%r15,8), %rcx
+    testq %rcx, %rcx
+    jnz .Lalloc_small_take
+    incq %r15
+    jmp .Lalloc_small_scan
+.Lalloc_small_take:
+    movq (%rcx), %rax
+    movq %rax, (%rbx,%r15,8)
+    movq -16(%rcx), %rdx
+    movq %rdx, %rax
+    subq %r12, %rax           /* excess capacity */
+    cmpq $32, %rax            /* need 16B header + >=16B remainder */
+    jb .Lalloc_return_block
+    subq $16, %rax            /* remainder payload capacity */
+    movq %r12, -16(%rcx)      /* shrink taken block to requested capacity */
+    movq %rcx, %r14
+    leaq 16(%rcx,%r12), %rdi  /* split remainder payload */
+    movq %rax, -16(%rdi)
+    movq $0, -8(%rdi)
+    call .Lfree_insert_core
+    movq %r14, %rax
+    jmp .Lalloc_ret
+
+    /* Large requests: first-fit search of the overflow free list, split
+     * excess into the appropriate small/overflow list. */
+.Lalloc_large_search:
     leaq lang_rt_free_head(%rip), %rbx
     movq (%rbx), %rcx
 .Lalloc_search:
@@ -1242,6 +1290,21 @@ lang_rt_alloc:
 .Lalloc_take:
     movq (%rcx), %rax
     movq %rax, (%rbx)
+    movq -16(%rcx), %rdx
+    movq %rdx, %rax
+    subq %r12, %rax
+    cmpq $32, %rax
+    jb .Lalloc_return_block
+    subq $16, %rax
+    movq %r12, -16(%rcx)
+    movq %rcx, %r14
+    leaq 16(%rcx,%r12), %rdi
+    movq %rax, -16(%rdi)
+    movq $0, -8(%rdi)
+    call .Lfree_insert_core
+    movq %r14, %rax
+    jmp .Lalloc_ret
+.Lalloc_return_block:
     movq %rcx, %rax
     jmp .Lalloc_ret
 
@@ -1293,6 +1356,7 @@ lang_rt_alloc:
 .Lalloc_fail:
     xorl %eax, %eax
 .Lalloc_ret:
+    popq %r15
     popq %r14
     popq %r13
     popq %r12
@@ -1321,9 +1385,24 @@ lang_rt_free:
 .Lfree_core:
     testq %rdi, %rdi
     jz .Lfree_ret
-    movq lang_rt_free_head(%rip), %rax
-    movq %rax, (%rdi)
-    movq %rdi, lang_rt_free_head(%rip)
+/* .Lfree_insert_core: insert payload (rdi) into the segregated free lists.
+ * Caller holds lang_rt_heap_lock.  Clobbers rax, rcx, rdx. */
+.Lfree_insert_core:
+    movq -16(%rdi), %rax
+    cmpq $HEAP_MAX_SMALL, %rax
+    ja .Lfree_insert_large
+    shrq $4, %rax
+    decq %rax
+    leaq lang_rt_free_small(%rip), %rcx
+    movq (%rcx,%rax,8), %rdx
+    movq %rdx, (%rdi)
+    movq %rdi, (%rcx,%rax,8)
+    ret
+.Lfree_insert_large:
+    leaq lang_rt_free_head(%rip), %rcx
+    movq (%rcx), %rdx
+    movq %rdx, (%rdi)
+    movq %rdi, (%rcx)
 .Lfree_ret:
     ret
 
@@ -2491,6 +2570,7 @@ lang_rt_chan_create_typed:
     movq %r12, CHAN_CAP(%rbx)
     movq $0, CHAN_SLOTS(%rbx)
     movq %r13, CHAN_ELEM_SIZE(%rbx)
+    movl $0, CHAN_WAITERS(%rbx)
     movq %r12, %rdi
     shlq $4, %rdi
     call lang_rt_alloc
@@ -2626,8 +2706,13 @@ lang_rt_chan_try_send:
     movq CHAN_COUNT(%r12), %rax
     cmpq CHAN_CAP(%r12), %rax
     jae .Lcs_full
+    /* Space available: prepare/allocate the payload outside CHAN_LOCK so
+     * the heap lock is never nested inside the channel lock and the
+     * critical section only publishes the ring slot. */
     testq %r14, %r14
     jz .Lcs_zero_msg
+    leaq CHAN_LOCK(%r12), %rdi
+    call .Lspin_unlock
     movq %r14, %rdi
     call lang_rt_alloc
     testq %rax, %rax
@@ -2638,6 +2723,13 @@ lang_rt_chan_try_send:
     movq %r14, %rcx
     cld
     rep movsb
+    leaq CHAN_LOCK(%r12), %rdi
+    call .Lspin_lock
+    cmpl $0, CHAN_STATE(%r12)
+    jne .Lcs_closed_msg
+    movq CHAN_COUNT(%r12), %rax
+    cmpq CHAN_CAP(%r12), %rax
+    jae .Lcs_full_msg
     jmp .Lcs_enqueue
 .Lcs_zero_msg:
     xorl %r15d, %r15d
@@ -2659,17 +2751,23 @@ lang_rt_chan_try_send:
     movl CHAN_EPOCH(%r12), %eax
     incl %eax
     movl %eax, CHAN_EPOCH(%r12)
+    movl CHAN_WAITERS(%r12), %eax
+    movl %eax, 16(%rsp)
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
+    cmpl $0, 16(%rsp)
+    je .Lcs_no_wake
     leaq CHAN_EPOCH(%r12), %rdi
     movl $0x7fffffff, %esi
     call lang_rt_futex_wake
+.Lcs_no_wake:
     xorl %ebx, %ebx
     jmp .Lcs_release
 .Lcs_full:
     testl %ebp, %ebp
     jnz .Lcs_full_nonblock
     movl CHAN_EPOCH(%r12), %ebx
+    incl CHAN_WAITERS(%r12)
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
     leaq CHAN_EPOCH(%r12), %rdi
@@ -2677,6 +2775,7 @@ lang_rt_chan_try_send:
     movq 0(%rsp), %rdx
     movl $1, %ecx
     call .Lwait_deadline
+    lock decl CHAN_WAITERS(%r12)
     testq %rax, %rax
     jz .Lcs_loop
     movq %rax, %rbx
@@ -2686,14 +2785,34 @@ lang_rt_chan_try_send:
     call .Lspin_unlock
     movq $-ERR_EAGAIN, %rbx
     jmp .Lcs_release
+.Lcs_full_msg:
+    testl %ebp, %ebp
+    jnz .Lcs_full_msg_nonblock
+    leaq CHAN_LOCK(%r12), %rdi
+    call .Lspin_unlock
+    movq %r15, %rdi
+    call lang_rt_free
+    jmp .Lcs_loop
+.Lcs_full_msg_nonblock:
+    leaq CHAN_LOCK(%r12), %rdi
+    call .Lspin_unlock
+    movq %r15, %rdi
+    call lang_rt_free
+    movq $-ERR_EAGAIN, %rbx
+    jmp .Lcs_release
 .Lcs_closed:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
     movq $-ERR_EPIPE, %rbx
     jmp .Lcs_release
-.Lcs_nomem:
+.Lcs_closed_msg:
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
+    movq %r15, %rdi
+    call lang_rt_free
+    movq $-ERR_EPIPE, %rbx
+    jmp .Lcs_release
+.Lcs_nomem:
     movq $-ERR_ENOMEM, %rbx
     jmp .Lcs_release
 .Lcs_badsize:
@@ -2809,11 +2928,16 @@ lang_rt_chan_try_recv:
     movl CHAN_EPOCH(%r12), %eax
     incl %eax
     movl %eax, CHAN_EPOCH(%r12)
+    movl CHAN_WAITERS(%r12), %eax
+    movl %eax, 16(%rsp)
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
+    cmpl $0, 16(%rsp)
+    je .Lcr_no_wake
     leaq CHAN_EPOCH(%r12), %rdi
     movl $0x7fffffff, %esi
     call lang_rt_futex_wake
+.Lcr_no_wake:
     testq %r14, %r14
     jz .Lcr_after_copy
     movq %r13, %rdi
@@ -2835,6 +2959,7 @@ lang_rt_chan_try_recv:
     testl %ebp, %ebp
     jnz .Lcr_empty_nonblock
     movl CHAN_EPOCH(%r12), %ebx
+    incl CHAN_WAITERS(%r12)
     leaq CHAN_LOCK(%r12), %rdi
     call .Lspin_unlock
     leaq CHAN_EPOCH(%r12), %rdi
@@ -2842,6 +2967,7 @@ lang_rt_chan_try_recv:
     movq 0(%rsp), %rdx
     movl $1, %ecx
     call .Lwait_deadline
+    lock decl CHAN_WAITERS(%r12)
     testq %rax, %rax
     jz .Lcr_loop
     movq %rax, %rbx
@@ -2892,6 +3018,8 @@ lang_rt_chan_try_recv:
 .type lang_rt_chan_close, @function
 lang_rt_chan_close:
     pushq %rbx
+    pushq %r12
+    subq $8, %rsp
     leaq lang_rt_chan_handles(%rip), %rsi
     call .Lhandle_acquire
     testq %rax, %rax
@@ -2903,19 +3031,27 @@ lang_rt_chan_close:
     movl CHAN_EPOCH(%rbx), %eax
     incl %eax
     movl %eax, CHAN_EPOCH(%rbx)
+    movl CHAN_WAITERS(%rbx), %r12d
     leaq CHAN_LOCK(%rbx), %rdi
     call .Lspin_unlock
+    testl %r12d, %r12d
+    jz .Lch_no_wake
     leaq CHAN_EPOCH(%rbx), %rdi
     movl $0x7fffffff, %esi
     call lang_rt_futex_wake
+.Lch_no_wake:
     movq %rbx, %rdi
     leaq .Lfree_chan_obj(%rip), %rsi
     call .Lobj_release
     xorl %eax, %eax
+    addq $8, %rsp
+    popq %r12
     popq %rbx
     ret
 .Lch_invalid:
     movq $-ERR_EINVAL, %rax
+    addq $8, %rsp
+    popq %r12
     popq %rbx
     ret
 .size lang_rt_chan_close, .-lang_rt_chan_close
@@ -4251,6 +4387,19 @@ lang_rt_task_spawn:
     movl TCB_STATE(%rbx), %eax
     testl %eax, %eax
     jnz .Lj_wait_exit
+    testl %r14d, %r14d
+    jz .Lj_wait_state_thread
+    lock incl TCB_JOIN_WAITERS(%rbx)
+    leaq TCB_STATE(%rbx), %rdi
+    xorl %esi, %esi
+    movq 8(%rsp), %rdx
+    movl $1, %ecx
+    call .Lwait_deadline
+    lock decl TCB_JOIN_WAITERS(%rbx)
+    testq %rax, %rax
+    js .Lj_wait_error
+    jmp .Lj_wait_state
+.Lj_wait_state_thread:
     leaq TCB_STATE(%rbx), %rdi
     xorl %esi, %esi
     movq 8(%rsp), %rdx
@@ -4860,9 +5009,12 @@ lang_rt_task_cancelled:
     incq lang_rt_sched_tasks_completed(%rip)
     movl $1, %eax
     xchgl %eax, TCB_STATE(%rbx)
+    cmpl $0, TCB_JOIN_WAITERS(%rbx)
+    je .Lwl_no_task_wake
     leaq TCB_STATE(%rbx), %rdi
     movl $0x7fffffff, %esi
     call lang_rt_futex_wake
+.Lwl_no_task_wake:
     xorl %r14d, %r14d
     movq lang_rt_sched_queue_depth(%rip), %rax
     orq lang_rt_sched_delay_depth(%rip), %rax
@@ -4958,21 +5110,25 @@ lang_rt_task_cancelled:
     movq $-1, %r15
 .Lwl_wait_common:
     movl lang_rt_sched_wake(%rip), %r14d
+    incl lang_rt_sched_sleepers(%rip)
     leaq lang_rt_sched_lock(%rip), %rdi
     call .Lspin_unlock
     leaq lang_rt_sched_wake(%rip), %rdi
     movl %r14d, %esi
     movq %r15, %rdx
     call lang_rt_futex_wait
+    lock decl lang_rt_sched_sleepers(%rip)
     jmp .Lwl_retry
 .Lwl_wait_none:
     movl lang_rt_sched_wake(%rip), %r14d
+    incl lang_rt_sched_sleepers(%rip)
     leaq lang_rt_sched_lock(%rip), %rdi
     call .Lspin_unlock
     leaq lang_rt_sched_wake(%rip), %rdi
     movl %r14d, %esi
     movq $-1, %rdx
     call lang_rt_futex_wait
+    lock decl lang_rt_sched_sleepers(%rip)
     jmp .Lwl_retry
 .Lwl_exit_locked:
     leaq lang_rt_sched_lock(%rip), %rdi
@@ -5112,6 +5268,7 @@ lang_rt_task_cancelled:
     movq $0, lang_rt_sched_stack_cached(%rip)
     movq $0, lang_rt_sched_tcb_cached(%rip)
     movl $1, lang_rt_sched_started(%rip)
+    movl $0, lang_rt_sched_sleepers(%rip)
     movq $0, lang_rt_sched_live_workers(%rip)
     movq $0, lang_rt_sched_rr_next(%rip)
     leaq lang_rt_sched_lq_head(%rip), %rdi
@@ -5224,6 +5381,7 @@ lang_rt_task_cancelled:
     movq $0, TCB_NEXT(%r15)
     movq $0, TCB_DEADLINE(%r15)
     movq $0, TCB_DELAY_NEXT(%r15)
+    movl $0, TCB_JOIN_WAITERS(%r15)
     testq %r14, %r14
     jz .Ltsc_no_deadline
     call .Lmonotonic_ns
@@ -5314,8 +5472,11 @@ lang_rt_task_cancelled:
 .Ltsc_committed:
     incq lang_rt_sched_tasks_submitted(%rip)
     incl lang_rt_sched_wake(%rip)
+    movl lang_rt_sched_sleepers(%rip), %r12d
     leaq lang_rt_sched_lock(%rip), %rdi
     call .Lspin_unlock
+    testl %r12d, %r12d
+    jz .Ltsc_no_wake
     leaq lang_rt_sched_wake(%rip), %rdi
     movl $1, %esi
     testq %r14, %r14
@@ -5323,6 +5484,7 @@ lang_rt_task_cancelled:
     movl $0x7fffffff, %esi
 .Ltsc_wake_call:
     call lang_rt_futex_wake
+.Ltsc_no_wake:
     movq %rbx, %rax
     jmp .Ltsc_done
 .Ltsc_sched_fail:
@@ -5599,6 +5761,7 @@ lang_rt_task_scheduler_shutdown:
     leaq lang_rt_sched_lock(%rip), %rdi
     call .Lspin_lock
     movq $0, lang_rt_sched_live_workers(%rip)
+    movl $0, lang_rt_sched_sleepers(%rip)
     movq $0, lang_rt_sched_queue_head(%rip)
     movq $0, lang_rt_sched_queue_tail(%rip)
     movq $0, lang_rt_sched_queue_depth(%rip)
@@ -5744,11 +5907,15 @@ lang_rt_timer_arm:
     movq %rbx, lang_rt_sched_timer_head(%rip)
 .Lta_armed_ok:
     incl lang_rt_sched_wake(%rip)
+    movl lang_rt_sched_sleepers(%rip), %r15d
     leaq lang_rt_sched_lock(%rip), %rdi
     call .Lspin_unlock
+    testl %r15d, %r15d
+    jz .Lta_no_wake
     leaq lang_rt_sched_wake(%rip), %rdi
     movl $0x7fffffff, %esi
     call lang_rt_futex_wake
+.Lta_no_wake:
     movq %rbx, %rdi
     leaq .Lfree_timer_obj(%rip), %rsi
     call .Lobj_release

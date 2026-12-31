@@ -34,6 +34,10 @@
 .equ MAP_PRIVATE_ANON, 0x22
 .equ HEAP_CHUNK_BYTES, 65536
 .equ PAGE_BYTES, 4096
+/* Segregated exact-size free lists for blocks <= 4096 bytes (256 classes
+ * of 16 bytes); larger blocks use the first-fit overflow free list. */
+.equ HEAP_MAX_SMALL, 4096
+.equ HEAP_SMALL_CLASSES, 256
 
 /* Linux errno values returned as negative int64 status codes. */
 .equ ERR_EINTR, 4
@@ -55,7 +59,7 @@
 /* Monotonic clock + cancellable wait polling constants. */
 .equ CLOCK_MONOTONIC, 1
 .equ TIMER_ABSTIME, 1
-.equ WAIT_POLL_NS, 2000000 /* 2 ms cancellation poll slice */
+.equ WAIT_POLL_NS, 1000000 /* 1 ms cancellation poll slice */
 
 /* Raw Linux clone(2) flags for a shared-VM OS thread with a private TLS. */
 .equ CLONE_VM, 0x00000100
@@ -92,7 +96,8 @@
 .equ TCB_NEXT, 104
 .equ TCB_DEADLINE, 112
 .equ TCB_DELAY_NEXT, 120
-.equ TCB_TASK_STRUCT_BYTES, 128
+.equ TCB_JOIN_WAITERS, 128
+.equ TCB_TASK_STRUCT_BYTES, 144
 .equ TCB_FRAMES, 128
 .equ TCB_PAGE_BYTES, 4096
 .equ THREAD_STACK_BYTES, 524288
@@ -142,7 +147,8 @@
 .equ CHAN_CAP, 48
 .equ CHAN_SLOTS, 56
 .equ CHAN_ELEM_SIZE, 64
-.equ CHAN_STRUCT_BYTES, 72
+.equ CHAN_WAITERS, 72
+.equ CHAN_STRUCT_BYTES, 80
 .equ CHAN_SLOT_BYTES, 16
 
 /* Mutex layout (allocated with lang_rt_alloc). */
@@ -277,6 +283,9 @@ lang_rt_heap_end:
     .zero 8
 lang_rt_free_head:
     .zero 8
+.balign 8
+lang_rt_free_small:
+    .zero (HEAP_SMALL_CLASSES * 8)
 lang_rt_handle_hint:
     .zero 8
 .balign 16
@@ -303,6 +312,8 @@ lang_rt_timer_handles:
 lang_rt_sched_lock:
     .zero 4
 lang_rt_sched_wake:
+    .zero 4
+lang_rt_sched_sleepers:
     .zero 4
 lang_rt_sched_idle:
     .zero 4
@@ -897,6 +908,20 @@ ENDF lang_rt_memset
     svc #0
     ret
 
+/* Atomic 32-bit increment/decrement at x0; clobber w1, w2 only. */
+.Latomic_inc32:
+    ldaxr w1, [x0]
+    add w1, w1, #1
+    stlxr w2, w1, [x0]
+    cbnz w2, .Latomic_inc32
+    ret
+.Latomic_dec32:
+    ldaxr w1, [x0]
+    sub w1, w1, #1
+    stlxr w2, w1, [x0]
+    cbnz w2, .Latomic_dec32
+    ret
+
 /* --------------------------------------------------------------------- */
 /* Handle-table and object reference-count helpers                       */
 /* --------------------------------------------------------------------- */
@@ -1166,6 +1191,38 @@ ENDF lang_rt_alloc
     adds x2, x1, #16
     b.cs .Lalloc_fail
     mov x20, x2             /* total block bytes */
+    /* Small requests: exact size-class bucket, then scan upward for the
+     * nearest non-empty class and split any excess off the block. */
+    cmp x19, #HEAP_MAX_SMALL
+    b.hi .Lalloc_large_search
+    lsr x21, x19, #4
+    sub x21, x21, #1        /* class = capacity/16 - 1 */
+    LOAD_ADDR x22, lang_rt_free_small
+.Lalloc_small_scan:
+    cmp x21, #HEAP_SMALL_CLASSES
+    b.hs .Lalloc_large_search
+    ldr x23, [x22, x21, lsl #3]
+    cbnz x23, .Lalloc_small_take
+    add x21, x21, #1
+    b .Lalloc_small_scan
+.Lalloc_small_take:
+    ldr x24, [x23]
+    str x24, [x22, x21, lsl #3]
+    ldur x25, [x23, #-16]
+    sub x26, x25, x19       /* excess capacity */
+    cmp x26, #32
+    b.lo .Lalloc_return_block
+    sub x26, x26, #16
+    str x19, [x23, #-16]
+    add x0, x23, x19        /* split remainder payload */
+    add x0, x0, #16
+    stur x26, [x0, #-16]
+    str xzr, [x0, #8]
+    bl .Lfree_insert_core
+    mov x0, x23
+    b .Lalloc_ret
+    /* Large requests: first-fit search of the overflow free list. */
+.Lalloc_large_search:
     LOAD_ADDR x21, lang_rt_free_head
     ldr x22, [x21]
 .Lalloc_search:
@@ -1177,9 +1234,24 @@ ENDF lang_rt_alloc
     ldr x22, [x22]
     b .Lalloc_search
 .Lalloc_take:
-    ldr x23, [x22]
-    str x23, [x21]
-    mov x0, x22
+    mov x23, x22
+    ldr x24, [x22]
+    str x24, [x21]
+    ldur x25, [x23, #-16]
+    sub x26, x25, x19
+    cmp x26, #32
+    b.lo .Lalloc_return_block
+    sub x26, x26, #16
+    str x19, [x23, #-16]
+    add x0, x23, x19
+    add x0, x0, #16
+    stur x26, [x0, #-16]
+    str xzr, [x0, #8]
+    bl .Lfree_insert_core
+    mov x0, x23
+    b .Lalloc_ret
+.Lalloc_return_block:
+    mov x0, x23
     b .Lalloc_ret
 .Lalloc_bump:
     LOAD_ADDR x21, lang_rt_heap_cur
@@ -1256,10 +1328,24 @@ ENDF lang_rt_free
 
 .Lfree_core:
     cbz x0, .Lfree_ret
-    LOAD_ADDR x1, lang_rt_free_head
-    ldr x2, [x1]
-    str x2, [x0]
-    str x0, [x1]
+/* .Lfree_insert_core: insert payload (x0) into the segregated free lists.
+ * Caller holds lang_rt_heap_lock.  Clobbers x1, x2, x3 only. */
+.Lfree_insert_core:
+    ldur x1, [x0, #-16]
+    cmp x1, #HEAP_MAX_SMALL
+    b.hi .Lfree_insert_large
+    lsr x1, x1, #4
+    sub x1, x1, #1
+    LOAD_ADDR x2, lang_rt_free_small
+    ldr x3, [x2, x1, lsl #3]
+    str x3, [x0]
+    str x0, [x2, x1, lsl #3]
+    ret
+.Lfree_insert_large:
+    LOAD_ADDR x2, lang_rt_free_head
+    ldr x3, [x2]
+    str x3, [x0]
+    str x0, [x2]
 .Lfree_ret:
     ret
 
@@ -2358,6 +2444,7 @@ ENDF lang_rt_chan_create_typed
     str x19, [x21, #CHAN_CAP]
     str xzr, [x21, #CHAN_SLOTS]
     str x20, [x21, #CHAN_ELEM_SIZE]
+    str wzr, [x21, #CHAN_WAITERS]
     mov x0, x19
     lsl x0, x0, #4
     bl lang_rt_alloc
@@ -2475,7 +2562,11 @@ ENDF lang_rt_chan_try_send
     ldr x2, [x19, #CHAN_CAP]
     cmp x1, x2
     b.hs .Lcs_full
+    /* Space available: prepare/allocate the payload outside CHAN_LOCK so
+     * the heap lock is never nested inside the channel lock. */
     cbz x21, .Lcs_zero_msg
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
     mov x0, x21
     bl lang_rt_alloc
     cbz x0, .Lcs_nomem
@@ -2484,6 +2575,14 @@ ENDF lang_rt_chan_try_send
     mov x1, x20
     mov x2, x21
     bl lang_rt_memcpy
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #CHAN_STATE]
+    cbnz w0, .Lcs_closed_msg
+    ldr x1, [x19, #CHAN_COUNT]
+    ldr x2, [x19, #CHAN_CAP]
+    cmp x1, x2
+    b.hs .Lcs_full_msg
     b .Lcs_enqueue
 .Lcs_zero_msg:
     mov x25, #0
@@ -2506,10 +2605,13 @@ ENDF lang_rt_chan_try_send
     ldr w0, [x19, #CHAN_EPOCH]
     add w0, w0, #1
     str w0, [x19, #CHAN_EPOCH]
+    ldr w28, [x19, #CHAN_WAITERS]
     add x0, x19, #CHAN_LOCK
     bl .Lspin_unlock
+    cbz w28, .Lcs_no_wake
     add x0, x19, #CHAN_EPOCH
     bl .Lfutex_wake_all
+.Lcs_no_wake:
     mov x24, #0
     b .Lcs_release
 .Lcs_full:
@@ -2520,6 +2622,9 @@ ENDF lang_rt_chan_try_send
     b .Lcs_release
 .Lcs_full_block:
     ldr w25, [x19, #CHAN_EPOCH]
+    ldr w1, [x19, #CHAN_WAITERS]
+    add w1, w1, #1
+    str w1, [x19, #CHAN_WAITERS]
     add x0, x19, #CHAN_LOCK
     bl .Lspin_unlock
     add x0, x19, #CHAN_EPOCH
@@ -2527,17 +2632,38 @@ ENDF lang_rt_chan_try_send
     mov x2, x23
     mov w3, #1
     bl .Lwait_deadline
-    cbz x0, .Lcs_loop
     mov x24, x0
+    add x0, x19, #CHAN_WAITERS
+    bl .Latomic_dec32
+    cbz x24, .Lcs_loop
     b .Lcs_release
 .Lcs_closed:
     add x0, x19, #CHAN_LOCK
     bl .Lspin_unlock
     mov x24, #-ERR_EPIPE
     b .Lcs_release
-.Lcs_nomem:
+.Lcs_full_msg:
+    cbz w22, .Lcs_full_msg_block
     add x0, x19, #CHAN_LOCK
     bl .Lspin_unlock
+    mov x0, x25
+    bl lang_rt_free
+    mov x24, #-ERR_EAGAIN
+    b .Lcs_release
+.Lcs_full_msg_block:
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
+    mov x0, x25
+    bl lang_rt_free
+    b .Lcs_loop
+.Lcs_closed_msg:
+    add x0, x19, #CHAN_LOCK
+    bl .Lspin_unlock
+    mov x0, x25
+    bl lang_rt_free
+    mov x24, #-ERR_EPIPE
+    b .Lcs_release
+.Lcs_nomem:
     mov x24, #-ERR_ENOMEM
     b .Lcs_release
 .Lcs_badsize:
@@ -2641,10 +2767,13 @@ ENDF lang_rt_chan_try_recv
     ldr w0, [x19, #CHAN_EPOCH]
     add w0, w0, #1
     str w0, [x19, #CHAN_EPOCH]
+    ldr w28, [x19, #CHAN_WAITERS]
     add x0, x19, #CHAN_LOCK
     bl .Lspin_unlock
+    cbz w28, .Lcr_no_wake
     add x0, x19, #CHAN_EPOCH
     bl .Lfutex_wake_all
+.Lcr_no_wake:
     cbz x21, .Lcr_after_copy
     mov x0, x20
     mov x1, x25
@@ -2662,6 +2791,9 @@ ENDF lang_rt_chan_try_recv
     cbnz w0, .Lcr_closed_empty
     cbnz w22, .Lcr_empty_nonblock
     ldr w25, [x19, #CHAN_EPOCH]
+    ldr w1, [x19, #CHAN_WAITERS]
+    add w1, w1, #1
+    str w1, [x19, #CHAN_WAITERS]
     add x0, x19, #CHAN_LOCK
     bl .Lspin_unlock
     add x0, x19, #CHAN_EPOCH
@@ -2669,8 +2801,10 @@ ENDF lang_rt_chan_try_recv
     mov x2, x23
     mov w3, #1
     bl .Lwait_deadline
-    cbz x0, .Lcr_loop
     mov x24, x0
+    add x0, x19, #CHAN_WAITERS
+    bl .Latomic_dec32
+    cbz x24, .Lcr_loop
     b .Lcr_release
 .Lcr_empty_nonblock:
     add x0, x19, #CHAN_LOCK
@@ -2728,10 +2862,13 @@ DEFUN lang_rt_chan_close
     ldr w1, [x19, #CHAN_EPOCH]
     add w1, w1, #1
     str w1, [x19, #CHAN_EPOCH]
+    ldr w20, [x19, #CHAN_WAITERS]
     add x0, x19, #CHAN_LOCK
     bl .Lspin_unlock
+    cbz w20, .Lch_no_wake
     add x0, x19, #CHAN_EPOCH
     bl .Lfutex_wake_all
+.Lch_no_wake:
     mov x0, x19
     LOAD_ADDR x1, .Lfree_chan_obj
     bl .Lobj_release
@@ -4020,6 +4157,21 @@ ENDF lang_rt_thread_spawn
     add x0, x23, #TCB_STATE
     ldar w0, [x0]
     cbnz w0, .Lj_wait_exit
+    cbz w21, .Lj_wait_state_thread
+    add x0, x23, #TCB_JOIN_WAITERS
+    bl .Latomic_inc32
+    add x0, x23, #TCB_STATE
+    mov w1, #0
+    mov x2, x22
+    mov w3, #1
+    bl .Lwait_deadline
+    mov x24, x0
+    add x0, x23, #TCB_JOIN_WAITERS
+    bl .Latomic_dec32
+    cbz x24, .Lj_wait_state
+    mov x0, x24
+    b .Lj_wait_error
+.Lj_wait_state_thread:
     add x0, x23, #TCB_STATE
     mov w1, #0
     mov x2, x22
@@ -4620,8 +4772,12 @@ ENDF lang_rt_task_cancelled
     add x0, x20, #TCB_STATE
     mov w1, #1
     bl .Lxchg32
+    add x1, x20, #TCB_JOIN_WAITERS
+    ldar w1, [x1]
+    cbz w1, .Lwl_no_task_wake
     add x0, x20, #TCB_STATE
     bl .Lfutex_wake_all
+.Lwl_no_task_wake:
     mov x25, #0
     LOAD_ADDR x1, lang_rt_sched_queue_depth
     ldr x2, [x1]
@@ -4726,22 +4882,36 @@ ENDF lang_rt_task_cancelled
 .Lwl_wait_common:
     LOAD_ADDR x1, lang_rt_sched_wake
     ldr w24, [x1]
+    LOAD_ADDR x1, lang_rt_sched_sleepers
+    ldr w2, [x1]
+    add w2, w2, #1
+    str w2, [x1]
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_unlock
     LOAD_ADDR x0, lang_rt_sched_wake
     mov w1, w24
     mov x2, x23
     bl lang_rt_futex_wait
+    LOAD_ADDR x1, lang_rt_sched_sleepers
+    mov x0, x1
+    bl .Latomic_dec32
     b .Lwl_retry
 .Lwl_wait_none:
     LOAD_ADDR x1, lang_rt_sched_wake
     ldr w24, [x1]
+    LOAD_ADDR x1, lang_rt_sched_sleepers
+    ldr w2, [x1]
+    add w2, w2, #1
+    str w2, [x1]
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_unlock
     LOAD_ADDR x0, lang_rt_sched_wake
     mov w1, w24
     mov x2, #-1
     bl lang_rt_futex_wait
+    LOAD_ADDR x1, lang_rt_sched_sleepers
+    mov x0, x1
+    bl .Latomic_dec32
     b .Lwl_retry
 .Lwl_exit_locked:
     LOAD_ADDR x0, lang_rt_sched_lock
@@ -4894,6 +5064,8 @@ ENDF lang_rt_task_cancelled
     LOAD_ADDR x1, lang_rt_sched_started
     mov w2, #1
     str w2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_sleepers
+    str wzr, [x1]
     LOAD_ADDR x1, lang_rt_sched_live_workers
     str xzr, [x1]
     LOAD_ADDR x1, lang_rt_sched_rr_next
@@ -5023,6 +5195,7 @@ ENDF lang_rt_task_spawn_delayed
     str xzr, [x22, #TCB_NEXT]
     str xzr, [x22, #TCB_DEADLINE]
     str xzr, [x22, #TCB_DELAY_NEXT]
+    str wzr, [x22, #TCB_JOIN_WAITERS]
     cbz x21, .Ltsc_no_deadline
     bl .Lmonotonic_ns
     tbnz x0, #63, .Ltsc_time_err
@@ -5123,8 +5296,11 @@ ENDF lang_rt_task_spawn_delayed
     ldr w2, [x1]
     add w2, w2, #1
     str w2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_sleepers
+    ldr w24, [x1]
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_unlock
+    cbz w24, .Ltsc_no_wake
     LOAD_ADDR x0, lang_rt_sched_wake
     cbnz x21, .Ltsc_wake_all
     mov w1, #1
@@ -5133,6 +5309,7 @@ ENDF lang_rt_task_spawn_delayed
     MOV_MAX_W x1
 .Ltsc_wake_call:
     bl lang_rt_futex_wake
+.Ltsc_no_wake:
     mov x0, x23
     b .Ltsc_done
 .Ltsc_sched_fail:
@@ -5417,6 +5594,8 @@ DEFUN lang_rt_task_scheduler_shutdown
     bl .Lspin_lock
     LOAD_ADDR x1, lang_rt_sched_live_workers
     str xzr, [x1]
+    LOAD_ADDR x1, lang_rt_sched_sleepers
+    str wzr, [x1]
     LOAD_ADDR x1, lang_rt_sched_queue_head
     str xzr, [x1]
     LOAD_ADDR x1, lang_rt_sched_queue_tail
@@ -5571,10 +5750,14 @@ DEFUN lang_rt_timer_arm
     ldr w2, [x1]
     add w2, w2, #1
     str w2, [x1]
+    LOAD_ADDR x1, lang_rt_sched_sleepers
+    ldr w19, [x1]
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_unlock
+    cbz w19, .Lta_no_wake
     LOAD_ADDR x0, lang_rt_sched_wake
     bl .Lfutex_wake_all
+.Lta_no_wake:
     mov x22, #0
     b .Lta_release
 .Lta_bad_state:
