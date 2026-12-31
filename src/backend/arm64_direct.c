@@ -3993,13 +3993,22 @@ static int build_lex_blocks(const LangIrFunction *fn,
     suf_lo[k] = lo[k] < suf_lo[j] ? lo[k] : suf_lo[j];
     suf_hi[k] = hi[k] > suf_hi[j] ? hi[k] : suf_hi[j];
   }
+  /* Locals whose suffix-union live ranges are identical share one lexical
+   * block instead of each producing a singleton block, keeping the nesting
+   * tree compact while preserving parent/child range containment. */
   DwarfLexBlock *child = NULL;
-  for (size_t j = n_locals; j > 0u; j--) {
-    size_t k = j - 1u;
+  size_t j = n_locals;
+  while (j > 0u) {
+    size_t first = j - 1u;
+    while (first > 0u && suf_lo[first - 1u] == suf_lo[first] &&
+           suf_hi[first - 1u] == suf_hi[first]) {
+      first--;
+    }
+    size_t nv = j - first;
     DwarfLexBlock *node =
         (DwarfLexBlock *)calloc(1u, sizeof(DwarfLexBlock));
     DwarfVarInfo *vars =
-        (DwarfVarInfo *)calloc(1u, sizeof(DwarfVarInfo));
+        (DwarfVarInfo *)calloc(nv, sizeof(DwarfVarInfo));
     if (node == NULL || vars == NULL) {
       free(node);
       free(vars);
@@ -4010,16 +4019,19 @@ static int build_lex_blocks(const LangIrFunction *fn,
       free(suf_hi);
       return -1;
     }
-    vars[0] = locals[k];
+    for (size_t v = 0u; v < nv; v++) {
+      vars[v] = locals[first + v];
+    }
     node->vars = vars;
-    node->n_vars = 1u;
-    node->low_pc = suf_lo[k];
-    node->high_pc = suf_hi[k];
+    node->n_vars = nv;
+    node->low_pc = suf_lo[first];
+    node->high_pc = suf_hi[first];
     if (child != NULL) {
       node->children = child;
       node->n_children = 1u;
     }
     child = node;
+    j = first;
   }
   free(lo);
   free(hi);
