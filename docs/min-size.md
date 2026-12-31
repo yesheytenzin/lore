@@ -367,7 +367,9 @@ counts, and `DirectX64SizeStats` provides the native section-level report.
 ## Tests
 
 - `tests/unit/test_min_size.c` – strict C unit harness covering unreachable
-  block/label removal, dead-stack cleanup including preserved trapping
+  block/label removal, dead-stack cleanup covering known constants,
+  unknown-operand safe identities (`x+0`, `x*0`, `x/1`, in-range shifts) and
+  preserved trapping
   expressions (division by zero, overflowing/unknown signed arithmetic),
   dead-global store rewriting and init-expression cleanup, fixed-point
   string/global interaction, side-effect preservation, unused-local pruning
@@ -401,12 +403,14 @@ python3 tests/backend/test_min_size.py
 - Dead-stack cleanup removes only self-contained pure segments ending in
   `POP`. Known-constant integer comparisons, boolean `NOT`, integer bitwise
   not/and/or/xor, and safe constant arithmetic extend the removable proof;
-  overflow/div-by-zero/zero-divisor cases still fail closed. It deliberately
-  keeps arithmetic whose operands are unknown (it could trap on overflow),
-  division/remainder with unknown/unsafe divisors, casts, array/string bounds
-  checks, calls and all memory writes. It is not a general `-Oz` optimizer or
-  constant-folding pass; non-trapping proofs beyond literal constants are left
-  to earlier optimization passes.
+  overflow/div-by-zero/zero-divisor cases still fail closed. Unknown-operand
+  identities with a literal safe RHS are also removable: `x+0`, `x-0`, `x*0`,
+  `x*1`, `x/1`, `x%1`, and shifts by an in-range literal count (so the R0002
+  count trap cannot fire). Arithmetic whose operands are both unknown
+  (`x+1` can overflow), division/remainder with unknown/unsafe divisors, casts,
+  array/string bounds checks, calls and all memory writes are still kept. It
+  is not a general `-Oz` optimizer or constant-folding pass; non-trapping
+  proofs beyond these identities are left to earlier optimization passes.
 - Unreachable-block removal is per-function CFG reachability; it does not
   propagate constants through branches or reorder/split blocks for profile
   layout. Branch cleanup does remove fallthrough jumps, fold

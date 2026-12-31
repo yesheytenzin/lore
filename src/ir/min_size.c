@@ -1433,6 +1433,49 @@ static int ms_segment_removable(const LangIrModule *m,
       vals[depth++] = res;
       continue;
     }
+    /* Unknown-operand algebraic identities that are provably trap-free:
+     * x+0, x-0, x*0, x*1, x/1, x%1 and shifts by an in-range literal count
+     * (the signed R0002 count check cannot fire, and no overflow/div-by-zero
+     * is possible). Evaluation of x is preserved on the value stack. */
+    uint32_t t = in->type;
+    if (!(lhs.known && rhs.known) && lhs.type == t && rhs.type == t &&
+        lang_ir_type_is_integer(m, t) && rhs.known) {
+      uint64_t rv = ms_val_u64(&rhs);
+      int is_signed = lang_ir_type_is_signed(m, t);
+      int is_zero = is_signed ? ms_val_i64(&rhs) == 0 : rv == 0u;
+      int is_one = is_signed ? ms_val_i64(&rhs) == 1 : rv == 1u;
+      int proven = 0;
+      int known_zero = 0;
+      if ((in->op == LIR_ADD || in->op == LIR_SUB) && is_zero) {
+        proven = 1;
+      } else if (in->op == LIR_MUL && is_zero) {
+        proven = 1;
+        known_zero = 1;
+      } else if ((in->op == LIR_MUL || in->op == LIR_DIV) && is_one) {
+        proven = 1;
+      } else if (in->op == LIR_MOD && is_one) {
+        proven = 1;
+        known_zero = 1;
+      } else if (in->op == LIR_SHL || in->op == LIR_SHR) {
+        uint64_t bits =
+            (t == LIR_T_I32 || t == LIR_T_U32) ? 32u : 64u;
+        int valid = is_signed
+                        ? (ms_val_i64(&rhs) >= 0 &&
+                           (uint64_t)ms_val_i64(&rhs) < bits)
+                        : rv < bits;
+        if (valid) {
+          proven = 1;
+        }
+      }
+      if (proven) {
+        MsVal res = ms_val_unknown(t);
+        if (known_zero) {
+          res.known = 1;
+        }
+        vals[depth++] = res;
+        continue;
+      }
+    }
     MsVal res;
     if (!ms_eval_binary_pure(in, &lhs, &rhs, &res)) {
       return 0;

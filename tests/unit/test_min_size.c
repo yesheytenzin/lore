@@ -1645,6 +1645,121 @@ static void test_peephole_cleanup_and_stats(void) {
   lang_ir_module_free(m);
 }
 
+static void test_dead_stack_unknown_safe_folds(void) {
+  const char *src =
+      "fn helper(x: i32) -> i32 { return x; }\n"
+      "fn main() -> i32 { return helper(4); }\n";
+  LangIrModule *m = NULL;
+  CHECK(lower_source(src, &m) == 0 && m != NULL);
+  if (m == NULL) {
+    return;
+  }
+  int helper_idx = find_function_named(m, "helper");
+  CHECK(helper_idx >= 0);
+  if (helper_idx < 0) {
+    lang_ir_module_free(m);
+    return;
+  }
+  LangIrFunction *fn = &m->funcs[(size_t)helper_idx];
+  size_t old_instrs = fn->n_instrs;
+  size_t ret_pos = find_ret_pos(m, (size_t)helper_idx);
+  CHECK(ret_pos != SIZE_MAX);
+  if (ret_pos == SIZE_MAX) {
+    lang_ir_module_free(m);
+    return;
+  }
+  LangIrInstr seq[80];
+  memset(seq, 0, sizeof(seq));
+  size_t n = 0u;
+#define P32(v)                                                                 \
+  do {                                                                         \
+    seq[n].op = LIR_PUSH_I32;                                                  \
+    seq[n].type = LIR_T_I32;                                                   \
+    seq[n].a = LANG_IR_NO_INDEX;                                               \
+    seq[n].i64 = (v);                                                          \
+    n++;                                                                       \
+  } while (0)
+#define LOADX()                                                                \
+  do {                                                                         \
+    seq[n].op = LIR_LOAD_LOCAL;                                                \
+    seq[n].type = LIR_T_I32;                                                   \
+    seq[n].a = 0u;                                                             \
+    n++;                                                                       \
+  } while (0)
+#define OP(op_)                                                                \
+  do {                                                                         \
+    seq[n].op = (op_);                                                         \
+    seq[n].type = LIR_T_I32;                                                   \
+    seq[n].a = LANG_IR_NO_INDEX;                                               \
+    n++;                                                                       \
+  } while (0)
+#define POP()                                                                  \
+  do {                                                                         \
+    seq[n].op = LIR_POP;                                                       \
+    seq[n].type = LANG_IR_NO_INDEX;                                            \
+    seq[n].a = LANG_IR_NO_INDEX;                                               \
+    n++;                                                                       \
+  } while (0)
+  /* Safe unknown-operand identities (x is parameter local 0):
+   * x+0, x-0, x*0, x*1, x/1, x%1, x<<2, x>>3. */
+  LOADX(); P32(0); OP(LIR_ADD); POP();
+  LOADX(); P32(0); OP(LIR_SUB); POP();
+  LOADX(); P32(0); OP(LIR_MUL); POP();
+  LOADX(); P32(1); OP(LIR_MUL); POP();
+  LOADX(); P32(1); OP(LIR_DIV); POP();
+  LOADX(); P32(1); OP(LIR_MOD); POP();
+  LOADX(); P32(2); OP(LIR_SHL); POP();
+  LOADX(); P32(3); OP(LIR_SHR); POP();
+  /* Unsafe: unknown x+1 may overflow R0002; x/0 and x<<32 trap. */
+  LOADX(); P32(1); OP(LIR_ADD); POP();
+  LOADX(); P32(0); OP(LIR_DIV); POP();
+  LOADX(); P32(32); OP(LIR_SHL); POP();
+#undef P32
+#undef LOADX
+#undef OP
+#undef POP
+  size_t safe_instrs = 8u * 4u;
+  size_t unsafe_instrs = 3u * 4u;
+  CHECK(n == safe_instrs + unsafe_instrs);
+  CHECK(insert_instrs(m, (size_t)helper_idx, ret_pos, seq, n) == 0);
+
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  CHECK(lang_ir_verify_module(m, &issues) == 0 && issues.count == 0);
+  lang_ir_issues_free(&issues);
+
+  LangIrMinSizeStats st;
+  lang_ir_issues_init(&issues);
+  int rc = lang_ir_min_size_module(m, &st, &issues);
+  CHECK(rc == 0 && issues.count == 0);
+  lang_ir_issues_free(&issues);
+  if (rc != 0) {
+    lang_ir_module_free(m);
+    return;
+  }
+  check_stats_invariants(&st);
+  int after_idx = find_function_named(m, "helper");
+  CHECK(after_idx >= 0);
+  if (after_idx >= 0) {
+    const LangIrFunction *fn2 = &m->funcs[(size_t)after_idx];
+    CHECK(fn2->n_instrs == old_instrs + unsafe_instrs);
+    size_t nadd = 0u, ndiv = 0u, nshl = 0u;
+    for (size_t i = 0; i < fn2->n_instrs; i++) {
+      if (fn2->instrs[i].op == LIR_ADD) nadd++;
+      if (fn2->instrs[i].op == LIR_DIV) ndiv++;
+      if (fn2->instrs[i].op == LIR_SHL) nshl++;
+    }
+    CHECK(nadd == 1u && ndiv == 1u && nshl == 1u);
+  }
+  LangIrMinSizeStats st2;
+  lang_ir_issues_init(&issues);
+  rc = lang_ir_min_size_module(m, &st2, &issues);
+  CHECK(rc == 0 && issues.count == 0);
+  lang_ir_issues_free(&issues);
+  CHECK(st2.instrs_removed == 0u);
+  lang_ir_module_free(m);
+}
+
 int main(void) {
   test_reachability_and_gc();
   test_folding_and_remapping();
@@ -1653,6 +1768,7 @@ int main(void) {
   test_string_dedup_and_dead_strings();
   test_unreachable_block_removal();
   test_dead_stack_cleanup_and_traps();
+  test_dead_stack_unknown_safe_folds();
   test_dead_store_fixed_point_and_side_effects();
   test_local_compaction_and_renumbering();
   test_type_compaction_and_renumbering();
