@@ -1,0 +1,24 @@
+enum Opt { None, Some(Box[Node]) }
+struct Node { value: i32, next: Opt }
+
+fn node_sum(n: Box[Node]) -> i32 {
+  i32 v = (*n).value;
+  match (*n).next {
+    Opt::None => { return v; },
+    Opt::Some(rest) => { return v + node_sum(rest); },
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  Box[Node] tail = box(Node(3, Opt::None));
+  Box[Node] head = box(Node(2, Opt::Some(tail)));
+  print_i32(node_sum(head)); print_nl();
+  *head = Node(10, Opt::None);
+  print_i32(node_sum(head)); print_nl();
+  (*head).value = 20;
+  print_i32((*head).value); print_nl();
+  box_free(head);
+  box_free(tail);
+  return 0;
+}

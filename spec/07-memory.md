@@ -52,6 +52,19 @@ in ordinary source).
   MAY poison moved slots, but release behavior MUST match parity tests
   (`plan/06-safety.md` §6).
 
+## §07.2a Indirection with `Box[T]`
+
+`Box[T]` is an owned, non-null heap cell holding a `T`. It is not `Copy`:
+moving a `Box[T]` transfers ownership and the source binding becomes moved
+(`§07.2`). `box(v)` creates a box initialized with `v`; `*b` reads the cell
+and `*b = v` (including nested field/index paths rooted at a dereference)
+writes it; `box_free(b)` consumes the box and releases its storage. A box MUST
+NOT be used after `box_free` or after being moved (`E0301`). `Box[void]` and
+boxes of view types are invalid (`E0200`). Because the box handle is
+pointer-sized, a `Box[T]` field or payload breaks by-value aggregate recursion;
+direct or mutual recursive aggregates without indirection remain errors
+(`E0200`).
+
 ## §07.3 Origins and views (no lifetime syntax)
 
 - A view (`view T`, `view mut T`, `view [T]`, `view mut [T]`, `str`) carries

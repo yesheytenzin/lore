@@ -417,6 +417,30 @@ static int analyze_function(const LangIrModule *m, const LangIrFunction *fn,
           rc = 1;
         }
         break;
+      case LIR_BOX_NEW:
+        estate_pop(&cur, 1);
+        if (estate_push(&cur, LIR_T_I64) != 0 ||
+            info_add_slot(info, cur.depth, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_BOX_GET:
+        estate_pop(&cur, 1);
+        if (estate_push(&cur, in->type) != 0 ||
+            info_add_slot(info, cur.depth, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_BOX_SET:
+        estate_pop(&cur, 2);
+        if (estate_push(&cur, LIR_T_I64) != 0 ||
+            info_add_slot(info, cur.depth, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_BOX_FREE:
+        estate_pop(&cur, 1);
+        break;
       case LIR_CAST:
       case LIR_NEG:
       case LIR_NOT:
@@ -590,6 +614,8 @@ static void emit_runtime(FILE *out) {
       "declare void @lang_rt_fatal(ptr) noreturn\n"
       "declare void @lang_rt_assert(i1 zeroext)\n"
       "declare void @lang_rt_bounds(i64, i64)\n"
+      "declare ptr @lang_rt_alloc(i64)\n"
+      "declare void @lang_rt_free(ptr)\n"
       "\n"
       "declare i32 @lang_rt_add_i32(i32, i32)\n"
       "declare i32 @lang_rt_sub_i32(i32, i32)\n"
@@ -965,6 +991,12 @@ static int op_pops(const LangIrModule *m, const LangIrInstr *in) {
       return 1;
     case LIR_STRUCT_SET:
       return 2;
+    case LIR_BOX_NEW:
+    case LIR_BOX_GET:
+    case LIR_BOX_FREE:
+      return 1;
+    case LIR_BOX_SET:
+      return 2;
     case LIR_ENUM_NEW:
       return (int)in->b;
     case LIR_CALL:
@@ -995,6 +1027,9 @@ static int op_has_result(const LangIrInstr *in) {
     case LIR_STRUCT_NEW:
     case LIR_STRUCT_GET:
     case LIR_STRUCT_SET:
+    case LIR_BOX_NEW:
+    case LIR_BOX_GET:
+    case LIR_BOX_SET:
     case LIR_ENUM_NEW:
     case LIR_ENUM_TAG:
     case LIR_ENUM_PAYLOAD:
@@ -1055,6 +1090,9 @@ static uint32_t result_type(const LangIrModule *m, const LangIrInstr *in,
     case LIR_STR_LEN:
     case LIR_STR_GET:
       return LIR_T_U32;
+    case LIR_BOX_NEW:
+    case LIR_BOX_SET:
+      return LIR_T_I64;
     case LIR_CALL_BUILTIN:
       return lang_ir_builtin_ret_type(in->a);
     default:
@@ -1677,6 +1715,65 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         fprintf(out, "  %s = insertvalue %s %s, %s %s, %u\n", updated,
                 sty, agg, fty, val, (unsigned)in->a);
         fprintf(out, "  store %s %s, ptr %s\n", sty, updated, sty_slot);
+        break;
+      }
+      case LIR_BOX_NEW: {
+        char ty[128];
+        type_text(m, in->type, ty, sizeof(ty));
+        char val[32];
+        emit_load_slot(&E, d, in->type, val, sizeof(val));
+        char szp[32];
+        new_temp(&E, szp, sizeof(szp));
+        fprintf(out, "  %s = getelementptr %s, ptr null, i32 1\n", szp,
+                ty);
+        char sz[32];
+        new_temp(&E, sz, sizeof(sz));
+        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", sz, szp);
+        char raw[32];
+        new_temp(&E, raw, sizeof(raw));
+        fprintf(out, "  %s = call ptr @lang_rt_alloc(i64 %s)\n", raw, sz);
+        char handle[32];
+        new_temp(&E, handle, sizeof(handle));
+        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", handle, raw);
+        fprintf(out, "  store %s %s, ptr %s\n", ty, val, raw);
+        emit_store_slot(&E, rdepth, LIR_T_I64, handle);
+        break;
+      }
+      case LIR_BOX_GET: {
+        char handle[32];
+        emit_load_slot(&E, d, LIR_T_I64, handle, sizeof(handle));
+        char raw[32];
+        new_temp(&E, raw, sizeof(raw));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", raw, handle);
+        char ty[128];
+        type_text(m, in->type, ty, sizeof(ty));
+        char val[32];
+        new_temp(&E, val, sizeof(val));
+        fprintf(out, "  %s = load %s, ptr %s\n", val, ty, raw);
+        emit_store_slot(&E, rdepth, in->type, val);
+        break;
+      }
+      case LIR_BOX_SET: {
+        char handle[32];
+        emit_load_slot(&E, d - 1u, LIR_T_I64, handle, sizeof(handle));
+        char val[32];
+        emit_load_slot(&E, d, in->type, val, sizeof(val));
+        char raw[32];
+        new_temp(&E, raw, sizeof(raw));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", raw, handle);
+        char ty[128];
+        type_text(m, in->type, ty, sizeof(ty));
+        fprintf(out, "  store %s %s, ptr %s\n", ty, val, raw);
+        emit_store_slot(&E, rdepth, LIR_T_I64, handle);
+        break;
+      }
+      case LIR_BOX_FREE: {
+        char handle[32];
+        emit_load_slot(&E, d, LIR_T_I64, handle, sizeof(handle));
+        char raw[32];
+        new_temp(&E, raw, sizeof(raw));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", raw, handle);
+        fprintf(out, "  call void @lang_rt_free(ptr %s)\n", raw);
         break;
       }
       case LIR_ENUM_NEW: {

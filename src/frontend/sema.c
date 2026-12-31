@@ -63,6 +63,8 @@ static int sema_type_is_chan_elem(Sema *s, const LangType *t);
 static LangType *sema_check_concurrency_call(Sema *s, LangExpr *e,
                                              const char *name,
                                              LangType *expected);
+static LangType *sema_check_box_call(Sema *s, LangExpr *e, const char *name,
+                                     LangType *expected);
 static LangType *sema_special_named(Sema *s, const char *name, LangType *arg,
                                     LangSpan span);
 static int sema_contract_expr_pure(const LangExpr *e);
@@ -499,6 +501,21 @@ static LangType *sema_resolve_alias_symbol(Sema *s, SemaSymbol *sym) {
   return res;
 }
 
+static int sema_user_declares_box(Sema *s) {
+  if (s == NULL || s->mod == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < s->mod->n_items; i++) {
+    LangItem *it = s->mod->items[i];
+    if (it != NULL && it->name != NULL && strcmp(it->name, "Box") == 0 &&
+        (it->kind == LANG_ITEM_STRUCT || it->kind == LANG_ITEM_ENUM ||
+         it->kind == LANG_ITEM_TYPE)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static LangType *sema_resolve_type(Sema *s, LangType *t) {
   if (s->failed || t == NULL) {
     return NULL;
@@ -538,6 +555,31 @@ static LangType *sema_resolve_type(Sema *s, LangType *t) {
           t->kind = bk;
           t->path.count = 0;
           t->path.parts = NULL;
+          return t;
+        }
+        if (strcmp(t->path.parts[0], "Box") == 0 &&
+            !sema_user_declares_box(s)) {
+          if (t->n_generic_args != 1) {
+            sema_error(s, t->span, "E0201",
+                       "type 'Box' expects exactly 1 type argument");
+            return NULL;
+          }
+          LangType *arg = sema_resolve_type(s, t->generic_args[0]);
+          if (arg == NULL) {
+            return NULL;
+          }
+          if (arg->kind == LANG_TYPE_VOID) {
+            sema_error(s, t->span, "E0200",
+                       "Box[void] is not a valid boxed type");
+            return NULL;
+          }
+          if (arg->is_view) {
+            sema_error(s, t->span, "E0200",
+                       "Box of a view type is not allowed");
+            return NULL;
+          }
+          t->generic_args[0] = arg;
+          t->is_box = 1;
           return t;
         }
         LangBuiltinGeneric bg = lang_builtin_generic_kind(t->path.parts[0]);
@@ -1286,6 +1328,65 @@ static int sema_type_is_integer_kind(const LangType *t) {
     return 0;
   }
   return lang_type_kind_is_integer(t->kind);
+}
+
+static int sema_type_is_box(const LangType *t, const LangType **elem) {
+  return lang_type_is_box(t, elem);
+}
+
+/* Box[T] builtins: `box(value)` allocates a non-null heap cell initialized
+ * with value and yields Box[T]; `box_free(b)` frees/consumes it. Loads and
+ * stores use `*b` and `*b = value`. */
+static LangType *sema_check_box_call(Sema *s, LangExpr *e, const char *name,
+                                     LangType *expected) {
+  size_t n = e->as.call.n_args;
+  if (strcmp(name, "box") == 0) {
+    if (n != 1) {
+      sema_error(s, e->span, "E0201", "'box' expects 1 argument");
+      return NULL;
+    }
+    LangType *want = NULL;
+    if (expected != NULL && lang_type_is_box(expected, NULL)) {
+      want = expected->generic_args[0];
+    }
+    LangType *arg = check_expr(s, e->as.call.args[0], want);
+    if (arg == NULL) {
+      return NULL;
+    }
+    if (want != NULL &&
+        !sema_check_expected(s, want, arg, e->as.call.args[0]->span,
+                             "box initializer type mismatch")) {
+      return NULL;
+    }
+    if (arg->kind == LANG_TYPE_VOID) {
+      sema_error(s, e->span, "E0200", "cannot box a void value");
+      return NULL;
+    }
+    LangType *bt = sema_special_named(s, "Box", arg, e->span);
+    if (bt != NULL) {
+      bt->is_box = 1;
+    }
+    return bt;
+  }
+  if (strcmp(name, "box_free") == 0) {
+    if (n != 1) {
+      sema_error(s, e->span, "E0201", "'box_free' expects 1 argument");
+      return NULL;
+    }
+    LangType *bt = check_expr(s, e->as.call.args[0], NULL);
+    if (bt == NULL) {
+      return NULL;
+    }
+    if (!sema_type_is_box(bt, NULL)) {
+      char bb[128];
+      lang_type_format(bt, bb, sizeof(bb));
+      sema_error(s, e->span, "E0200",
+                 "'box_free' expects Box[T], found '%s'", bb);
+      return NULL;
+    }
+    return sema_prim(s, LANG_TYPE_VOID);
+  }
+  return NULL;
 }
 
 /* Builtin concurrency call surface. Returns a non-NULL result type when the
@@ -2192,11 +2293,15 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         if (ot == NULL) {
           return NULL;
         }
+        if (!ot->is_view && lang_type_is_box(ot, NULL)) {
+          result = ot->generic_args[0];
+          break;
+        }
         if (!ot->is_view) {
           char ob[128];
           lang_type_format(ot, ob, sizeof(ob));
           sema_error(s, e->span, "E0200",
-                     "cannot dereference non-view type '%s'", ob);
+                     "cannot dereference non-view/non-Box type '%s'", ob);
           return NULL;
         }
         LangType *copy = sema_copy_type(s, ot);
@@ -2381,13 +2486,22 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
           return NULL;
         }
         target_type = sym->type;
+      } else if (target->kind == LANG_EXPR_UNARY &&
+                 target->as.unary.op == LANG_UN_DEREF) {
+        LangType *bt = check_expr(s, target, NULL);
+        if (bt == NULL) {
+          return NULL;
+        }
+        target_type = bt;
       } else if (target->kind == LANG_EXPR_FIELD ||
                  target->kind == LANG_EXPR_INDEX) {
         LangExpr *base = target->kind == LANG_EXPR_FIELD
                              ? target->as.field.base
                              : target->as.index.base;
         if (base->kind != LANG_EXPR_IDENT && base->kind != LANG_EXPR_FIELD &&
-            base->kind != LANG_EXPR_INDEX) {
+            base->kind != LANG_EXPR_INDEX &&
+            !(base->kind == LANG_EXPR_UNARY &&
+              base->as.unary.op == LANG_UN_DEREF)) {
           sema_error(s, target->span, "E0200",
                      "assignment target is not assignable");
           return NULL;
@@ -2426,6 +2540,14 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
           e->as.call.callee->kind == LANG_EXPR_IDENT) {
         const char *cname = e->as.call.callee->as.ident.name;
         if (find_value_symbol(s, cname) == NULL) {
+          LangType *bb = sema_check_box_call(s, e, cname, expected);
+          if (bb != NULL) {
+            result = bb;
+            break;
+          }
+          if (s->failed) {
+            return NULL;
+          }
           LangType *cb = sema_check_concurrency_call(s, e, cname, expected);
           if (cb != NULL) {
             result = cb;
@@ -4562,6 +4684,10 @@ static int sema_cycle_type(SemaCycleCtx *ctx, const LangType *t,
   if (t == NULL || depth > SEMA_RECURSION_MAX_DEPTH) {
     return 0;
   }
+  if (lang_type_is_box(t, NULL)) {
+    /* Heap indirection breaks by-value aggregate recursion. */
+    return 0;
+  }
   switch (t->kind) {
     case LANG_TYPE_ARRAY:
       return sema_cycle_type(ctx, t->elem, depth + 1u, in_generic_bind);
@@ -4622,7 +4748,7 @@ static void sema_check_recursive_aggregates(Sema *s) {
       sema_error(s, it->name_span, "E0200",
                  "recursive aggregate type '%s' has infinite size; "
                  "by-value recursion requires explicit indirection "
-                 "(Box/pointer), which is not yet implemented",
+                 "such as Box[T]",
                  it->name);
       return;
     }

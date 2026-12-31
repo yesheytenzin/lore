@@ -1824,6 +1824,63 @@ static int analyze_function(const LangIrModule *mod,
         }
         break;
       }
+      case LIR_BOX_NEW:
+        if (in->type >= mod->n_types || in->type == LIR_T_VOID) {
+          analysis_issue(issues, fn, pos, "invalid box.new element type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "box.new") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_I64) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_BOX_GET:
+        if (in->type >= mod->n_types || in->type == LIR_T_VOID) {
+          analysis_issue(issues, fn, pos, "invalid box.get element type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                       "box.get") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_BOX_SET:
+        if (in->type >= mod->n_types || in->type == LIR_T_VOID) {
+          analysis_issue(issues, fn, pos, "invalid box.set element type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "box.set") != 0 ||
+                   analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                       "box.set") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_I64) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_BOX_FREE:
+        if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "box.free") != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
       case LIR_ENUM_NEW: {
         if (in->type >= mod->n_types ||
             mod->types[in->type].kind != LIR_T_ENUM ||
@@ -3716,6 +3773,32 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         emit_store_stack(&g, d - 2u, A64_X8);
         break;
       }
+      case LIR_BOX_NEW: {
+        e_mov_imm(cg, A64_X0, 8u);
+        emit_rt_alloc_call(cg);
+        e_mov_reg(cg, A64_X9, A64_X0);
+        emit_load_stack(&g, d - 1u, A64_X10);
+        TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      }
+      case LIR_BOX_GET:
+        emit_load_stack(&g, d - 1u, A64_X9);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      case LIR_BOX_SET:
+        emit_load_stack(&g, d - 2u, A64_X9);
+        emit_load_stack(&g, d - 1u, A64_X10);
+        TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+        emit_store_stack(&g, d - 2u, A64_X9);
+        break;
+      case LIR_BOX_FREE:
+        if (cg->shared_runtime) {
+          emit_load_stack(&g, d - 1u, A64_X0);
+          e_bl_symbol(cg, "lang_rt_free");
+        }
+        break;
       case LIR_ENUM_NEW: {
         uint32_t variant = in->a;
         uint32_t payload = in->b;

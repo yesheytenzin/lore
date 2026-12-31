@@ -590,6 +590,19 @@ static int check_function_structure(const LangIrModule *m, size_t fi,
           }
         }
         break;
+      case LIR_BOX_NEW:
+      case LIR_BOX_GET:
+      case LIR_BOX_SET:
+        if (in->type == LANG_IR_NO_INDEX || in->type >= m->n_types ||
+            m->types[in->type].kind == LIR_T_VOID) {
+          v_issue(&c, i, "box operation requires a non-void element type");
+        }
+        break;
+      case LIR_BOX_FREE:
+        if (in->type != LIR_T_I64) {
+          v_issue(&c, i, "box.free must have i64 handle type");
+        }
+        break;
       case LIR_RET:
         if (in->type == LANG_IR_NO_INDEX || in->type >= m->n_types) {
           v_issue(&c, i, "ret missing type");
@@ -851,6 +864,30 @@ static int check_function_dataflow(VerifyCtx *c) {
         }
         break;
       }
+      case LIR_BOX_NEW:
+        if (!v_pop(c, &cur, in->type, pos) ||
+            !v_push(c, &cur, LIR_T_I64, pos)) {
+          ok = -1;
+        }
+        break;
+      case LIR_BOX_GET:
+        if (!v_pop(c, &cur, LIR_T_I64, pos) ||
+            !v_push(c, &cur, in->type, pos)) {
+          ok = -1;
+        }
+        break;
+      case LIR_BOX_SET:
+        if (!v_pop(c, &cur, in->type, pos) ||
+            !v_pop(c, &cur, LIR_T_I64, pos) ||
+            !v_push(c, &cur, LIR_T_I64, pos)) {
+          ok = -1;
+        }
+        break;
+      case LIR_BOX_FREE:
+        if (!v_pop(c, &cur, LIR_T_I64, pos)) {
+          ok = -1;
+        }
+        break;
       case LIR_STR_LEN:
         if (!v_pop(c, &cur, LIR_T_STR, pos) ||
             !v_push(c, &cur, LIR_T_U32, pos)) {

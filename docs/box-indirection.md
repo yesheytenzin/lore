@@ -1,0 +1,59 @@
+# Box[T] Heap Indirection
+
+`Box[T]` is the first implemented indirection primitive for recursive
+aggregates and owned heap cells. It is an opaque, non-null, 64-bit heap handle
+whose ownership follows the normal move rules (non-`Copy`).
+
+## Syntax and operations
+
+```lore
+Box[i32] b = box(41);   // allocate and initialize a cell
+print_i32(*b);          // load through the box (deref expression)
+*b = *b + 1;            // store through the box
+box_free(b);            // consume and free the cell
+```
+
+- `box(value)` allocates `sizeof(T)` bytes via the runtime allocator
+  (`lang_rt_alloc`), initializes the cell with `value`, and returns `Box[T]`.
+- `*b` loads the boxed value; `*b = v` stores a value. Nested assignment paths
+  such as `(*b).field = v`, `(*b)[i] = v`, and `(*head).next = ...` are
+  lowered as load/store through the box handle.
+- `box_free(b)` consumes the box and releases the cell (`lang_rt_free`).
+- User-defined `struct Box[T]`/`enum Box[T]`/`type Box[T]` declarations shadow
+  the built-in `Box` spelling, preserving existing generic code.
+- `Box[void]` and boxes of view types are rejected (`E0200`); using a box after
+  `box_free` or moving it twice is an ownership error (`E0301`).
+
+## Recursive aggregates
+
+Because `Box[T]` has a fixed pointer-sized representation, it breaks by-value
+recursion cycles in `sema`'s infinite-size check. Direct or mutually recursive
+structs/enums without indirection are still rejected with `E0200`.
+
+```lore
+enum Opt { None, Some(Box[Node]) }
+struct Node { value: i32, next: Opt }
+```
+
+## Backend lowering
+
+- IR adds `LIR_BOX_NEW`, `LIR_BOX_GET`, `LIR_BOX_SET`, and `LIR_BOX_FREE`;
+  verify, SSA, optimize, and min-size passes understand all four. The IR value
+  representation is an `i64` handle.
+- VM represents boxes as `VK_BOX` cells; a freed box is rejected at runtime
+  as well as by ownership checking.
+- Direct x86-64, fast-dev, ARM64 direct, and LLVM backends lower alloc/free to
+  the existing runtime allocation helpers (`lang_rt_alloc`/`lang_rt_free`) and
+  lower loads/stores through the box pointer.
+- Ownership checking treats `box(x)`/`box_free(x)` as consuming operations and
+  permits mutation through `*box` places.
+
+## Scope
+
+This slice covers `Box[T]` plus recursive aggregates. Raw pointers
+(`ptr[T]`), borrowed references/views (`&x`, `view T`), nullable pointers, and
+structured deallocation/lifetimes remain future work; `Box[T]` is deliberately
+non-null and uniquely owned. See `tests/conformance/box_indirection.lore`,
+`tests/conformance/err_box_*.lore`, `tests/vm/box_recursive.lore`,
+`tests/differential/corpus/box_indirection.lore`, and the ownership fixtures
+`tests/ownership/valid_box.lore` / `err_box_use_after_free.lore`.

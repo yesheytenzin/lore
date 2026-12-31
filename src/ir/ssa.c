@@ -507,6 +507,20 @@ static int ssa_validate_structure(const LangIrModule *mod, size_t fi,
           }
         }
         break;
+      case LIR_BOX_NEW:
+      case LIR_BOX_GET:
+      case LIR_BOX_SET:
+        if (in->type == LANG_IR_NO_INDEX || in->type >= mod->n_types ||
+            in->type == LIR_T_VOID) {
+          ssa_issue(issues, fname, i,
+                    "box operation requires a non-void element type");
+        }
+        break;
+      case LIR_BOX_FREE:
+        if (in->type != LIR_T_I64) {
+          ssa_issue(issues, fname, i, "box.free requires i64 handle type");
+        }
+        break;
       case LIR_RET:
         if (in->type == LANG_IR_NO_INDEX || in->type >= mod->n_types) {
           ssa_issue(issues, fname, i, "ret missing type");
@@ -1248,6 +1262,42 @@ int lang_ssa_validate_cfg(const LangIrModule *mod, LangSsaCfg *cfg,
             goto block_bad;
           }
           if (val_push(&vc, pt, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
+        case LIR_BOX_NEW: {
+          if (val_pop_type(&vc, in->type, i) != 0) {
+            goto block_bad;
+          }
+          if (val_push(&vc, LIR_T_I64, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
+        case LIR_BOX_GET: {
+          if (val_pop_type(&vc, LIR_T_I64, i) != 0) {
+            goto block_bad;
+          }
+          if (val_push(&vc, in->type, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
+        case LIR_BOX_SET: {
+          if (val_pop_type(&vc, in->type, i) != 0) {
+            goto block_bad;
+          }
+          if (val_pop_type(&vc, LIR_T_I64, i) != 0) {
+            goto block_bad;
+          }
+          if (val_push(&vc, LIR_T_I64, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
+        case LIR_BOX_FREE: {
+          if (val_pop_type(&vc, LIR_T_I64, i) != 0) {
             goto block_bad;
           }
           break;
@@ -2324,6 +2374,72 @@ static int translate_block(SsaBuilder *b, uint32_t sb) {
         }
         if (builder_stack_push(b, sb, out->instrs[(size_t)ridx].dest,
                                &depth) != 0) {
+          return -1;
+        }
+        break;
+      }
+      case LIR_BOX_NEW: {
+        if (depth < 1u) {
+          builder_fail(b, "SSA box.new operand stack underflow");
+          return -1;
+        }
+        uint32_t use = b->stack[depth - 1u];
+        depth--;
+        int ridx = builder_append_instr(b, sb, i, in, LIR_T_I64, 1, &use, 1u);
+        if (ridx < 0) {
+          return -1;
+        }
+        if (builder_stack_push(b, sb, out->instrs[(size_t)ridx].dest,
+                               &depth) != 0) {
+          return -1;
+        }
+        break;
+      }
+      case LIR_BOX_GET: {
+        if (depth < 1u) {
+          builder_fail(b, "SSA box.get operand stack underflow");
+          return -1;
+        }
+        uint32_t use = b->stack[depth - 1u];
+        depth--;
+        int ridx =
+            builder_append_instr(b, sb, i, in, in->type, 1, &use, 1u);
+        if (ridx < 0) {
+          return -1;
+        }
+        if (builder_stack_push(b, sb, out->instrs[(size_t)ridx].dest,
+                               &depth) != 0) {
+          return -1;
+        }
+        break;
+      }
+      case LIR_BOX_SET: {
+        if (depth < 2u) {
+          builder_fail(b, "SSA box.set operand stack underflow");
+          return -1;
+        }
+        uint32_t uses[2];
+        uses[0] = b->stack[depth - 2u];
+        uses[1] = b->stack[depth - 1u];
+        depth -= 2u;
+        int ridx = builder_append_instr(b, sb, i, in, LIR_T_I64, 1, uses, 2u);
+        if (ridx < 0) {
+          return -1;
+        }
+        if (builder_stack_push(b, sb, out->instrs[(size_t)ridx].dest,
+                               &depth) != 0) {
+          return -1;
+        }
+        break;
+      }
+      case LIR_BOX_FREE: {
+        if (depth < 1u) {
+          builder_fail(b, "SSA box.free operand stack underflow");
+          return -1;
+        }
+        uint32_t use = b->stack[depth - 1u];
+        depth--;
+        if (builder_append_instr(b, sb, i, in, LIR_T_I64, 0, &use, 1u) < 0) {
           return -1;
         }
         break;

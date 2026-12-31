@@ -180,6 +180,17 @@ LangBuiltinGeneric lang_builtin_generic_kind(const char *name) {
   return LANG_BG_NONE;
 }
 
+int lang_type_is_box(const LangType *t, const LangType **elem) {
+  if (t == NULL || !t->is_box || t->n_generic_args != 1 ||
+      t->generic_args == NULL) {
+    return 0;
+  }
+  if (elem != NULL) {
+    *elem = t->generic_args[0];
+  }
+  return 1;
+}
+
 int lang_type_is_builtin_generic(const LangType *t, LangBuiltinGeneric *out) {
   if (t == NULL || t->kind != LANG_TYPE_NAMED || t->path.count != 1 ||
       t->path.parts == NULL || t->path.parts[0] == NULL) {

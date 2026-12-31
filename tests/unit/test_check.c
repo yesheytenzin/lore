@@ -403,6 +403,10 @@ static void test_valid_programs(void) {
 }
 
 static void test_move_and_linear_errors(void) {
+  expect_code_src("fn f() { Box[i32] b = box(1); box_free(b); i32 x = *b; }\n",
+                  "E0301");
+  expect_code_src("fn f() { Box[i32] b = box(1); Box[i32] c = b; i32 x = *b; }\n",
+                  "E0301");
   expect_code_src("struct P { x: i32 }\n"
                   "fn take(move p: P) {}\n"
                   "fn f(p: P) { take(move p); P q = p; }\n",
@@ -677,10 +681,12 @@ static void test_fixtures(const char *dir) {
       {"valid_loops.lore", NULL},
       {"valid_params_modes.lore", NULL},
       {"valid_linear.lore", NULL},
+      {"valid_box.lore", NULL},
       {"valid_native_flags.lore", NULL},
       {"err_native_linear_unconsumed.lore", "E0303"},
       {"err_native_linear_double.lore", "E0304"},
       {"err_use_after_move.lore", "E0301"},
+      {"err_box_use_after_free.lore", "E0301"},
       {"err_borrow_mutation.lore", "E0302"},
       {"err_linear_unconsumed.lore", "E0303"},
       {"err_linear_double.lore", "E0304"},

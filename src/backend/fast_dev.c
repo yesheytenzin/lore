@@ -1785,6 +1785,7 @@ static void instr_slot_rw(const LangIrModule *mod, const LangIrFunction *fn,
       break;
     case LIR_ARRAY_GET:
     case LIR_STRUCT_SET:
+    case LIR_BOX_SET:
     case LIR_STR_GET:
       live_set_range(reads, words, d - 2u, 2u);
       live_set_range(writes, words, d - 2u, 1u);
@@ -1792,6 +1793,14 @@ static void instr_slot_rw(const LangIrModule *mod, const LangIrFunction *fn,
     case LIR_ARRAY_SET:
       live_set_range(reads, words, d - 3u, 3u);
       live_set_range(writes, words, d - 3u, 1u);
+      break;
+    case LIR_BOX_NEW:
+    case LIR_BOX_GET:
+    case LIR_BOX_FREE:
+      live_set_range(reads, words, d - 1u, 1u);
+      if (in->op != LIR_BOX_FREE) {
+        live_set_range(writes, words, d - 1u, 1u);
+      }
       break;
     case LIR_STRUCT_GET:
     case LIR_ENUM_TAG:
@@ -2220,6 +2229,29 @@ static int analyze_function(Fd *fd, const LangIrModule *mod,
       }
       case LIR_STRUCT_SET:
         if (tstate_pop(&cur, 2u) != 0 || tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_BOX_NEW:
+        if (tstate_pop(&cur, 1u) != 0 ||
+            tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_BOX_GET:
+        if (tstate_pop(&cur, 1u) != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_BOX_SET:
+        if (tstate_pop(&cur, 2u) != 0 ||
+            tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_BOX_FREE:
+        if (tstate_pop(&cur, 1u) != 0) {
           rc = 1;
         }
         break;
@@ -2942,6 +2974,9 @@ static int instr_clobbers_pins(const LangIrInstr *in) {
     case LIR_STRUCT_NEW:
     case LIR_ARRAY_SET:
     case LIR_STRUCT_SET:
+    case LIR_BOX_NEW:
+    case LIR_BOX_SET:
+    case LIR_BOX_FREE:
     case LIR_ENUM_NEW:
     case LIR_CAST:
     case LIR_NEG:
@@ -6806,6 +6841,36 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         fd_disp(fd, TPL_MOV_R8_TO_RBP, fn_slot_off(&g, d - 2u));
         break;
       }
+      case LIR_BOX_NEW: {
+        preflush_canonical(&g, pos);
+        fd_imm64(fd, TPL_MOV_IMM64_RDI, 8u);
+        fd_emit_alloc_call(fd);
+        fd_plain(fd, TPL_MOV_R8_RAX);
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, 0);
+        fd_disp(fd, TPL_MOV_R8_TO_RBP, fn_slot_off(&g, d - 1u));
+        break;
+      }
+      case LIR_BOX_GET:
+        emit_load_slot_rax(&g, d - 1u);
+        fd_disp(fd, TPL_MOV_RAX_DISP_TO_RAX, 0);
+        cache_set_result(&g, d - 1u);
+        break;
+      case LIR_BOX_SET:
+        preflush_canonical(&g, pos);
+        emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RCX);
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_plain(fd, TPL_MOV_RAX_TO_RCX_MEM);
+        emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RAX);
+        cache_set_result(&g, d - 2u);
+        break;
+      case LIR_BOX_FREE:
+        if (fd->shared_runtime) {
+          preflush_canonical(&g, pos);
+          emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RDI);
+          fd_emit_call(fd, "lang_rt_free");
+        }
+        break;
       case LIR_ENUM_NEW: {
         preflush_canonical(&g, pos);
         uint32_t variant = in->a;

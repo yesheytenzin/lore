@@ -625,6 +625,24 @@ static LangType *map_type_depth(Mono *m, LangType *t, unsigned depth) {
     return t;
   }
   if (t->kind == LANG_TYPE_NAMED) {
+    if (lang_type_is_box(t, NULL)) {
+      LangType *ne = map_type_depth(m, t->generic_args[0], depth + 1u);
+      if (ne == t->generic_args[0]) {
+        return t;
+      }
+      LangType *nt = (LangType *)m_alloc(m, sizeof(LangType));
+      if (nt == NULL) {
+        return t;
+      }
+      *nt = *t;
+      LangType **ga = (LangType **)m_alloc(m, sizeof(LangType *));
+      if (ga == NULL) {
+        return t;
+      }
+      ga[0] = ne;
+      nt->generic_args = ga;
+      return nt;
+    }
     if (t->n_generic_args == 0 || t->path.count == 0 ||
         t->path.parts == NULL) {
       return t;

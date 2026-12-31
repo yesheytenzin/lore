@@ -1,0 +1,31 @@
+// test: Box[T] heap indirection, recursive aggregates, and deref assignment
+// expect-exit: 0
+enum Opt { None, Some(Box[Node]) }
+struct Node { value: i32, next: Opt }
+struct Pair { a: i32, b: i32 }
+struct Wrap[T] { inner: Box[T] }
+
+fn bump(p: Box[Pair]) {
+  (*p).a = (*p).a + 1;
+  (*p).b = (*p).b + 2;
+}
+
+fn main() -> i32 {
+  Box[i32] b = box(7);
+  *b = *b + 1;
+  Box[Pair] p = box(Pair(1, 2));
+  bump(p);
+  Wrap[i32] w = Wrap[i32](box(5));
+  *w.inner = *w.inner + 2;
+  Box[Node] tail = box(Node(2, Opt::None));
+  Box[Node] head = box(Node(1, Opt::Some(tail)));
+  (*head).value = 3;
+  if (*head).value == 3 {
+    print_i32((*head).value);
+  }
+  box_free(w.inner);
+  box_free(head);
+  box_free(p);
+  box_free(b);
+  return 0;
+}

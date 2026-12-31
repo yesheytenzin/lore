@@ -1,0 +1,25 @@
+struct Pair { a: i32, b: i32 }
+struct Wrap[T] { inner: Box[T] }
+
+fn bump(p: Box[Pair]) {
+  (*p).a = (*p).a + 1;
+  (*p).b = (*p).b + 2;
+}
+
+fn main() -> i32 {
+  Box[Pair] p = box(Pair(1, 2));
+  bump(p);
+  print_i32((*p).a); print_nl();
+  print_i32((*p).b); print_nl();
+  Box[i32[2]] arr = box([3, 4]);
+  (*arr)[1] = 9;
+  print_i32((*arr)[0]); print_nl();
+  print_i32((*arr)[1]); print_nl();
+  Wrap[i32] w = Wrap[i32](box(5));
+  *w.inner = 8;
+  print_i32(*w.inner); print_nl();
+  box_free(w.inner);
+  box_free(arr);
+  box_free(p);
+  return 0;
+}

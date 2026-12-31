@@ -1183,6 +1183,25 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
         }
         break;
       }
+      case LIR_BOX_NEW: {
+        (void)sim_pop(&sim);
+        sim_push(&sim, cval_unknown(LIR_T_I64));
+        break;
+      }
+      case LIR_BOX_GET: {
+        (void)sim_pop(&sim);
+        sim_push(&sim, cval_unknown(in->type));
+        break;
+      }
+      case LIR_BOX_SET: {
+        (void)sim_pop(&sim);
+        (void)sim_pop(&sim);
+        sim_push(&sim, cval_unknown(LIR_T_I64));
+        break;
+      }
+      case LIR_BOX_FREE:
+        (void)sim_pop(&sim);
+        break;
       default:
         break;
     }
@@ -1355,6 +1374,25 @@ static void cb_transfer_block(const LangIrFunction *fn,
       case LIR_POP:
         (void)sim_pop(&sim);
         break;
+      case LIR_BOX_NEW: {
+        (void)sim_pop(&sim);
+        sim_push(&sim, cval_unknown(LIR_T_I64));
+        break;
+      }
+      case LIR_BOX_GET: {
+        (void)sim_pop(&sim);
+        sim_push(&sim, cval_unknown(in_i->type));
+        break;
+      }
+      case LIR_BOX_SET: {
+        (void)sim_pop(&sim);
+        (void)sim_pop(&sim);
+        sim_push(&sim, cval_unknown(LIR_T_I64));
+        break;
+      }
+      case LIR_BOX_FREE:
+        (void)sim_pop(&sim);
+        break;
       default:
         /* Unknown stack shape or side effects: keep local facts but drop
          * abstract stack values that this instruction may consume. */
@@ -1451,6 +1489,25 @@ static void cb_rewrite_block(LangIrFunction *fn, const LangSsaCfgBlock *blk,
         break;
       }
       case LIR_POP:
+        (void)sim_pop(&sim);
+        break;
+      case LIR_BOX_NEW: {
+        (void)sim_pop(&sim);
+        sim_push(&sim, cval_unknown(LIR_T_I64));
+        break;
+      }
+      case LIR_BOX_GET: {
+        (void)sim_pop(&sim);
+        sim_push(&sim, cval_unknown(in_i->type));
+        break;
+      }
+      case LIR_BOX_SET: {
+        (void)sim_pop(&sim);
+        (void)sim_pop(&sim);
+        sim_push(&sim, cval_unknown(LIR_T_I64));
+        break;
+      }
+      case LIR_BOX_FREE:
         (void)sim_pop(&sim);
         break;
       default:

@@ -2662,6 +2662,63 @@ static int analyze_function(const LangIrModule *mod,
         }
         break;
       }
+      case LIR_BOX_NEW:
+        if (in->type >= mod->n_types || in->type == LIR_T_VOID) {
+          analysis_issue(issues, fn, pos, "invalid box.new element type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "box.new") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_I64) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_BOX_GET:
+        if (in->type >= mod->n_types || in->type == LIR_T_VOID) {
+          analysis_issue(issues, fn, pos, "invalid box.get element type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                       "box.get") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_BOX_SET:
+        if (in->type >= mod->n_types || in->type == LIR_T_VOID) {
+          analysis_issue(issues, fn, pos, "invalid box.set element type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                       "box.set") != 0 ||
+                   analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                       "box.set") != 0) {
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_I64) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_BOX_FREE:
+        if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "box.free") != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
       case LIR_ENUM_NEW: {
         if (in->type >= mod->n_types ||
             mod->types[in->type].kind != LIR_T_ENUM ||
@@ -5567,6 +5624,32 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
         emit_store_slot(&g, d - 2u, R8);
         break;
       }
+      case LIR_BOX_NEW: {
+        x_mov_imm64(cg, RDI, 8u);
+        x_emit_alloc_call(cg);
+        x_mov_rr(cg, R8, RAX);
+        emit_load_slot(&g, d - 1u, RAX);
+        x_mov_mr(cg, R8, 0, RAX);
+        emit_store_slot(&g, d - 1u, R8);
+        break;
+      }
+      case LIR_BOX_GET:
+        emit_load_slot(&g, d - 1u, RAX);
+        x_mov_rm(cg, RAX, RAX, 0);
+        emit_store_slot(&g, d - 1u, RAX);
+        break;
+      case LIR_BOX_SET:
+        emit_load_slot(&g, d - 2u, RAX);
+        emit_load_slot(&g, d - 1u, RDX);
+        x_mov_mr(cg, RAX, 0, RDX);
+        emit_store_slot(&g, d - 2u, RAX);
+        break;
+      case LIR_BOX_FREE:
+        if (cg->shared_runtime) {
+          emit_load_slot(&g, d - 1u, RDI);
+          x_call_name(cg, "lang_rt_free");
+        }
+        break;
       case LIR_ENUM_NEW: {
         uint32_t variant = in->a;
         uint32_t payload = in->b;
@@ -6245,6 +6328,13 @@ static SsaPlanResult ssa_plan_prepare(const LangIrModule *mod, size_t fi,
                                       LangIrIssueList *issues) {
   memset(plan, 0, sizeof(*plan));
   const LangIrFunction *fn = &mod->funcs[fi];
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    LangIrOp op = fn->instrs[i].op;
+    if (op == LIR_BOX_NEW || op == LIR_BOX_GET || op == LIR_BOX_SET ||
+        op == LIR_BOX_FREE) {
+      return SSA_PLAN_UNSUPPORTED;
+    }
+  }
   LangIrIssueList tmp_issues;
   lang_ir_issues_init(&tmp_issues);
   if (lang_ssa_convert_function(mod, fi, &plan->sf, &tmp_issues) != 0) {

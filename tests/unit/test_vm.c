@@ -1057,6 +1057,33 @@ int main(void) {
          "}\n",
          "6:60:6:9:20\n");
 
+  run_ok("box_recursive_indirection",
+         "enum Opt { None, Some(Box[Node]) }\n"
+         "struct Node { value: i32, next: Opt }\n"
+         "fn node_sum(n: Box[Node]) -> i32 {\n"
+         "  i32 v = (*n).value;\n"
+         "  match (*n).next {\n"
+         "    Opt::None => { return v; },\n"
+         "    Opt::Some(rest) => { return v + node_sum(rest); },\n"
+         "  }\n"
+         "  return 0;\n"
+         "}\n"
+         "fn main() -> i32 {\n"
+         "  Box[i32] b = box(41);\n"
+         "  *b = *b + 1;\n"
+         "  print_i32(*b); print_nl();\n"
+         "  Box[Node] tail = box(Node(3, Opt::None));\n"
+         "  Box[Node] head = box(Node(2, Opt::Some(tail)));\n"
+         "  print_i32(node_sum(head)); print_nl();\n"
+         "  (*head).value = 20;\n"
+         "  print_i32((*head).value); print_nl();\n"
+         "  box_free(head);\n"
+         "  box_free(tail);\n"
+         "  box_free(b);\n"
+         "  return 0;\n"
+         "}\n",
+         "42\n5\n20\n");
+
   test_test_items();
 
   if (g_failures != 0) {

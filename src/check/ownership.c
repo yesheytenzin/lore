@@ -1793,8 +1793,15 @@ static void mutate_place(Analysis *a, State *st, const LangExpr *e,
         } else {
           ExprInfo oi = analyze_expr(a, st, op);
           if (!oi.is_view) {
-            diag_at(a, "E0302", e->span,
-                    "cannot mutate through non-view expression");
+            /* Box[T] deref through a field/index/expression is mutable under
+             * unique ownership; sema has already verified the Box type. */
+            if (op == NULL ||
+                (op->kind != LANG_EXPR_FIELD &&
+                 op->kind != LANG_EXPR_INDEX &&
+                 op->kind != LANG_EXPR_CALL)) {
+              diag_at(a, "E0302", e->span,
+                      "cannot mutate through non-view expression");
+            }
           } else if (!oi.view_mut) {
             diag_at(a, "E0302", e->span,
                     "cannot mutate through read-only view");
@@ -2195,6 +2202,40 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
       const LangExpr *callee = e->as.call.callee;
       const FnInfo *fi = NULL;
       if (callee != NULL && callee->kind == LANG_EXPR_IDENT) {
+        const char *cname = callee->as.ident.name;
+        if (find_fn_info(a, cname) != NULL) {
+          /* User function shadows the built-in box/box_free names. */
+        } else if (cname != NULL && strcmp(cname, "box") == 0 &&
+                   e->as.call.n_args == 1) {
+          const LangExpr *arg = e->as.call.args[0];
+          if (arg != NULL && arg->kind == LANG_EXPR_IDENT) {
+            VarInfo *av = lookup_var(a, arg->as.ident.name);
+            if (av != NULL && !av->is_copy) {
+              (void)consume_operand(a, st, arg);
+            } else {
+              (void)analyze_expr_flags(a, st, arg, 0);
+            }
+          } else if (arg != NULL) {
+            (void)analyze_expr_flags(a, st, arg, 0);
+          }
+          return info;
+        }
+        if (find_fn_info(a, cname) == NULL && cname != NULL &&
+            strcmp(cname, "box_free") == 0 &&
+            e->as.call.n_args == 1) {
+          const LangExpr *arg = e->as.call.args[0];
+          if (arg != NULL &&
+              (arg->kind == LANG_EXPR_IDENT ||
+               arg->kind == LANG_EXPR_FIELD ||
+               arg->kind == LANG_EXPR_INDEX ||
+               (arg->kind == LANG_EXPR_UNARY &&
+                arg->as.unary.op == LANG_UN_DEREF))) {
+            (void)consume_operand(a, st, arg);
+          } else if (arg != NULL) {
+            (void)analyze_expr_flags(a, st, arg, 0);
+          }
+          return info;
+        }
         fi = find_fn_info(a, callee->as.ident.name);
       }
       if (fi == NULL && callee != NULL) {

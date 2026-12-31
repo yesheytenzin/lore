@@ -156,6 +156,10 @@ typedef enum LangIrOp {
   LIR_ENUM_NEW,    /* type = enum type, a = variant, b = payload count */
   LIR_ENUM_TAG,    /* type = enum type; pops enum, pushes i32 tag */
   LIR_ENUM_PAYLOAD,/* type = enum type, a = variant, b = payload index */
+  LIR_BOX_NEW,     /* type = element type; pop element, push Box handle (i64) */
+  LIR_BOX_GET,     /* type = element type; pop Box handle, push element */
+  LIR_BOX_SET,     /* type = element type; pop Box handle + element, push Box */
+  LIR_BOX_FREE,    /* pop Box handle; frees the cell, pushes nothing */
   LIR_OP_COUNT
 } LangIrOp;
 

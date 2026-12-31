@@ -1,0 +1,6 @@
+fn main() -> i32 {
+  Box[i32] b = box(1);
+  *b = *b + 1;
+  box_free(b);
+  return 0;
+}

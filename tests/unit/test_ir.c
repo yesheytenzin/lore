@@ -2014,6 +2014,58 @@ static int parse_check_lower_test(const char *src, size_t item_index,
 }
 
 
+static void test_box_indirection_lower(void) {
+  const char *src =
+      "enum Opt { None, Some(Box[Node]) }\n"
+      "struct Node { value: i32, next: Opt }\n"
+      "fn main() -> i32 {\n"
+      "  Box[Node] tail = box(Node(2, Opt::None));\n"
+      "  Box[Node] head = box(Node(1, Opt::Some(tail)));\n"
+      "  (*head).value = (*head).value + 1;\n"
+      "  i32 v = (*head).value;\n"
+      "  box_free(head);\n"
+      "  box_free(tail);\n"
+      "  return v;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  int rc = parse_check_lower(src, &irm, &issues);
+  check(rc == 0 && irm != NULL, "Box recursive program lowers");
+  check(issues.count == 0, "Box lowering has no issues");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  int saw_new = 0, saw_get = 0, saw_set = 0, saw_free = 0;
+  for (size_t f = 0; f < irm->n_funcs; f++) {
+    for (size_t i = 0; i < irm->funcs[f].n_instrs; i++) {
+      switch (irm->funcs[f].instrs[i].op) {
+        case LIR_BOX_NEW: saw_new++; break;
+        case LIR_BOX_GET: saw_get++; break;
+        case LIR_BOX_SET: saw_set++; break;
+        case LIR_BOX_FREE: saw_free++; break;
+        default: break;
+      }
+    }
+  }
+  check(saw_new >= 2 && saw_get >= 1 && saw_set >= 1 && saw_free >= 2,
+        "Box IR contains alloc/get/set/free ops");
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+        "Box IR verifies");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module(irm, 2, &issues) == 0 && issues.count == 0,
+        "Box IR optimizes");
+  lang_ir_issues_free(&issues);
+  size_t alen = 0;
+  char *asm_text = emit_asm_to_string(irm, &alen);
+  check(asm_text != NULL && alen > 0, "Box direct asm emits");
+  free(asm_text);
+  lang_ir_module_free(irm);
+}
+
 static void test_generics_lower(void) {
   const char *src =
       "struct Box[T] { value: T }\n"
@@ -2205,6 +2257,7 @@ int main(void) {
   test_optimizer_proof_check_elision();
   test_lower_test_module();
   test_generics_lower();
+  test_box_indirection_lower();
   printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

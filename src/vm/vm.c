@@ -35,9 +35,11 @@ typedef enum VKind {
   VK_STR,
   VK_ARRAY,
   VK_STRUCT,
-  VK_ENUM
+  VK_ENUM,
+  VK_BOX
 } VKind;
 
+typedef struct VmBox VmBox;
 typedef struct Value Value;
 struct Value {
   VKind kind;
@@ -65,7 +67,13 @@ struct Value {
       Value *payload;
       size_t npayload;
     } en;
+    VmBox *box;
   } as;
+};
+
+struct VmBox {
+  Value value;
+  int freed;
 };
 
 typedef struct Binding {
@@ -276,6 +284,8 @@ static const char *vkind_name(VKind k) {
       return "struct";
     case VK_ENUM:
       return "enum";
+    case VK_BOX:
+      return "Box";
   }
   return "value";
 }
@@ -715,6 +725,34 @@ static const LangType *resolve_type(LangVm *vm, const LangType *t) {
   return t;
 }
 
+/* True when `t` denotes the built-in Box[T] indirection. The VM may execute
+ * an un-sema'd AST, so also recognize the source spelling when no user type
+ * named Box is present in the module. */
+static int vm_is_box_type(const LangVm *vm, const LangType *t) {
+  if (t == NULL) {
+    return 0;
+  }
+  if (lang_type_is_box(t, NULL)) {
+    return 1;
+  }
+  if (t->kind != LANG_TYPE_NAMED || t->path.count != 1 ||
+      t->path.parts == NULL || t->path.parts[0] == NULL ||
+      strcmp(t->path.parts[0], "Box") != 0 || t->n_generic_args != 1) {
+    return 0;
+  }
+  if (vm != NULL && vm->mod != NULL) {
+    for (size_t i = 0; i < vm->mod->n_items; i++) {
+      const LangItem *it = vm->mod->items[i];
+      if (it != NULL && it->name != NULL && strcmp(it->name, "Box") == 0 &&
+          (it->kind == LANG_ITEM_STRUCT || it->kind == LANG_ITEM_ENUM ||
+           it->kind == LANG_ITEM_TYPE)) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
 static int langtype_to_vkind(const LangType *t, VKind *out) {
   switch (t->kind) {
     case LANG_TYPE_VOID:
@@ -766,6 +804,10 @@ static int langtype_to_vkind(const LangType *t, VKind *out) {
       *out = VK_ARRAY;
       return 1;
     case LANG_TYPE_NAMED: {
+      if (t->is_box) {
+        *out = VK_BOX;
+        return 1;
+      }
       LangBuiltinGeneric bg = LANG_BG_NONE;
       if (lang_type_is_builtin_generic(t, &bg)) {
         *out = VK_U64;
@@ -919,6 +961,12 @@ static int vm_coerce(LangVm *vm, Value *v, const LangType *raw_t,
       return 0;
     }
     case LANG_TYPE_NAMED: {
+      if (vm_is_box_type(vm, t)) {
+        if (v->kind == VK_BOX) {
+          return 0;
+        }
+        break;
+      }
       LangBuiltinGeneric bg = LANG_BG_NONE;
       if (lang_type_is_builtin_generic(t, &bg)) {
         if (v->kind == VK_U64) {
@@ -1119,6 +1167,15 @@ static int find_enum_variant(const LangItem *decl, const char *name,
 static const LangType *static_target_type(LangVm *vm, const LangExpr *e) {
   if (e == NULL) {
     return NULL;
+  }
+  if (e->kind == LANG_EXPR_UNARY &&
+      e->as.unary.op == LANG_UN_DEREF) {
+    const LangType *ot = static_target_type(vm, e->as.unary.operand);
+    ot = resolve_type(vm, ot);
+    if (vm_is_box_type(vm, ot)) {
+      return ot->generic_args[0];
+    }
+    return e->type;
   }
   if (e->kind == LANG_EXPR_IDENT) {
     Binding *b = lookup_binding(vm, e->as.ident.name);
@@ -2676,6 +2733,27 @@ static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
     *out = &base->as.arr.elems[pos];
     return 0;
   }
+  if (e->kind == LANG_EXPR_UNARY && e->as.unary.op == LANG_UN_DEREF) {
+    Value boxv;
+    int rc = eval_expr(vm, e->as.unary.operand, NULL, &boxv);
+    if (rc == EVAL_FLOW) {
+      return EVAL_FLOW;
+    }
+    if (rc != EVAL_OK) {
+      return -1;
+    }
+    if (boxv.kind != VK_BOX || boxv.as.box == NULL) {
+      vm_error(vm, "E0200", e->span,
+               "cannot assign through %s value", vkind_name(boxv.kind));
+      return -1;
+    }
+    if (boxv.as.box->freed) {
+      vm_error(vm, "E0301", e->span, "use of freed Box value");
+      return -1;
+    }
+    *out = &boxv.as.box->value;
+    return 0;
+  }
   vm_error(vm, "E0001", e->span, "invalid assignment target");
   return -1;
 }
@@ -2891,12 +2969,28 @@ static int eval_unary(LangVm *vm, const LangExpr *e, const LangType *expect,
     case LANG_UN_MUT: {
       return eval_expr(vm, operand, expect, out);
     }
+    case LANG_UN_DEREF: {
+      Value bv;
+      int rc = eval_expr(vm, operand, NULL, &bv);
+      if (rc != EVAL_OK) {
+        return rc == EVAL_FLOW ? EVAL_FLOW : -1;
+      }
+      if (bv.kind != VK_BOX || bv.as.box == NULL) {
+        vm_error(vm, "E0200", e->span,
+                 "cannot dereference %s value", vkind_name(bv.kind));
+        return -1;
+      }
+      if (bv.as.box->freed) {
+        vm_error(vm, "E0301", e->span, "use of freed Box value");
+        return -1;
+      }
+      return value_copy(vm, &bv.as.box->value, out);
+    }
     case LANG_UN_ADDR:
     case LANG_UN_ADDR_MUT:
-    case LANG_UN_DEREF:
     default:
       vm_error(vm, "E0001", e->span,
-               "unary operator is not supported by the VM");
+               "references/views are not executable in the VM");
       return -1;
   }
 }
@@ -3698,6 +3792,60 @@ static int eval_call(LangVm *vm, const LangExpr *e, const LangType *expect,
       }
     }
     return invoke_function(vm, fn, e, args, nargs, out);
+  }
+
+  if (strcmp(name, "box") == 0) {
+    if (nargs != 1) {
+      vm_error(vm, "E0201", e->span, "'box' expects 1 argument");
+      return -1;
+    }
+    Value v;
+    int rc = eval_expr(vm, e->as.call.args[0], NULL, &v);
+    if (rc == EVAL_FLOW) {
+      return EVAL_FLOW;
+    }
+    if (rc != EVAL_OK) {
+      return -1;
+    }
+    VmBox *cell = (VmBox *)vm_alloc(vm, sizeof(VmBox));
+    if (cell == NULL) {
+      return -1;
+    }
+    memset(cell, 0, sizeof(*cell));
+    if (value_copy(vm, &v, &cell->value) != 0) {
+      return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    out->kind = VK_BOX;
+    out->as.box = cell;
+    return 0;
+  }
+  if (strcmp(name, "box_free") == 0) {
+    if (nargs != 1) {
+      vm_error(vm, "E0201", e->span, "'box_free' expects 1 argument");
+      return -1;
+    }
+    Value v;
+    int rc = eval_expr(vm, e->as.call.args[0], NULL, &v);
+    if (rc == EVAL_FLOW) {
+      return EVAL_FLOW;
+    }
+    if (rc != EVAL_OK) {
+      return -1;
+    }
+    if (v.kind != VK_BOX || v.as.box == NULL) {
+      vm_error(vm, "E0200", e->span, "'box_free' expects Box[T], found %s",
+               vkind_name(v.kind));
+      return -1;
+    }
+    if (v.as.box->freed) {
+      vm_error(vm, "E0301", e->span, "double free of Box value");
+      return -1;
+    }
+    v.as.box->freed = 1;
+    v.as.box->value = unit_value();
+    *out = unit_value();
+    return 0;
   }
 
   {

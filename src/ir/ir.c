@@ -1541,6 +1541,14 @@ static const char *op_name(LangIrOp op) {
       return "enum.tag";
     case LIR_ENUM_PAYLOAD:
       return "enum.payload";
+    case LIR_BOX_NEW:
+      return "box.new";
+    case LIR_BOX_GET:
+      return "box.get";
+    case LIR_BOX_SET:
+      return "box.set";
+    case LIR_BOX_FREE:
+      return "box.free";
     default:
       return "?";
   }
@@ -2219,6 +2227,11 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
       *out = LIR_T_F64;
       return 0;
     case LANG_TYPE_NAMED: {
+      if (lang_type_is_box(t, NULL)) {
+        /* Box[T] handles are opaque 64-bit non-null heap pointers. */
+        *out = LIR_T_I64;
+        return 0;
+      }
       LangBuiltinGeneric bg = LANG_BG_NONE;
       if (lang_type_is_builtin_generic(t, &bg)) {
         /* Built-in concurrency handles are opaque 64-bit tokens. */
@@ -4761,6 +4774,31 @@ static int lower_call(FnLower *F, const LangExpr *e) {
     return 1;
   }
   const char *name = callee->as.ident.name;
+  int box_user_fn = mod_find_item(F->L->mod, LANG_ITEM_FN, name) != NULL;
+  if (!box_user_fn && strcmp(name, "box") == 0) {
+    if (e->as.call.n_args != 1 || e->as.call.args[0] == NULL) {
+      fn_issue(F, SIZE_MAX, "E0201", "'box' expects 1 argument");
+      return 1;
+    }
+    uint32_t et = 0;
+    if (lower_type(F->L, e->as.call.args[0]->type, &et) != 0) {
+      return 1;
+    }
+    if (lower_expr(F, e->as.call.args[0]) != 0) {
+      return 1;
+    }
+    return fn_emit(F, LIR_BOX_NEW, et, e->span) == SIZE_MAX ? 1 : 0;
+  }
+  if (!box_user_fn && strcmp(name, "box_free") == 0) {
+    if (e->as.call.n_args != 1 || e->as.call.args[0] == NULL) {
+      fn_issue(F, SIZE_MAX, "E0201", "'box_free' expects 1 argument");
+      return 1;
+    }
+    if (lower_expr(F, e->as.call.args[0]) != 0) {
+      return 1;
+    }
+    return fn_emit(F, LIR_BOX_FREE, LIR_T_I64, e->span) == SIZE_MAX ? 1 : 0;
+  }
   if (is_concurrency_builtin_name(name)) {
     if (e->as.call.n_args > 4) {
       fn_issue(F, SIZE_MAX, "E0201", "too many arguments to '%s'", name);
@@ -5138,6 +5176,212 @@ static int lower_path_store(FnLower *F, const char *root, uint32_t root_type,
   return lower_path_store(F, root, root_type, segs, k - 1u);
 }
 
+/* Collect an assignment path of the form `(*box).field[i]...` rooted at a
+ * Box[T] dereference. Returns 1 when the target is rooted at `*box`, 0 when
+ * it is not (so the ordinary local/field/index path handles it), -1 on error.
+ * Segments are returned root-to-leaf in `segs`. */
+static int collect_box_assign_path(FnLower *F, const LangExpr *target,
+                                   const LangExpr **out_box, uint32_t *out_elem_ir,
+                                   AssignSeg *segs, size_t *out_nsegs) {
+  const LangExpr *cur = target;
+  AssignSeg tmp[LIR_MAX_ASSIGN_PATH];
+  size_t ntmp = 0;
+  while (cur != NULL && (cur->kind == LANG_EXPR_FIELD ||
+                         cur->kind == LANG_EXPR_INDEX)) {
+    const LangExpr *base = cur->kind == LANG_EXPR_FIELD
+                               ? cur->as.field.base
+                               : cur->as.index.base;
+    AssignSeg sg;
+    memset(&sg, 0, sizeof(sg));
+    if (cur->kind == LANG_EXPR_FIELD) {
+      uint32_t stype = 0;
+      if (lower_expr_type(F, base, &stype) != 0) {
+        return -1;
+      }
+      if (stype >= F->L->irm->n_types ||
+          F->L->irm->types[stype].kind != LIR_T_STRUCT) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "field assignment on non-struct value");
+        return -1;
+      }
+      int fi = ir_field_index(F->L->irm, stype, cur->as.field.field);
+      if (fi < 0) {
+        fn_issue(F, SIZE_MAX, "E0100", "struct has no field '%s'",
+                 cur->as.field.field);
+        return -1;
+      }
+      uint32_t ftype = 0;
+      if (lower_expr_type(F, cur, &ftype) != 0) {
+        return -1;
+      }
+      sg.is_index = 0;
+      sg.span = cur->span;
+      sg.container_type = stype;
+      sg.value_type = ftype;
+      sg.field_index = (uint32_t)fi;
+    } else {
+      uint32_t atype = 0;
+      if (lower_expr_type(F, base, &atype) != 0) {
+        return -1;
+      }
+      if (atype >= F->L->irm->n_types ||
+          F->L->irm->types[atype].kind != LIR_T_ARRAY) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "indexed assignment requires an array");
+        return -1;
+      }
+      uint32_t etype = 0;
+      if (lower_expr_type(F, cur, &etype) != 0) {
+        return -1;
+      }
+      sg.is_index = 1;
+      sg.index_expr = cur->as.index.index;
+      sg.span = cur->span;
+      sg.container_type = atype;
+      sg.value_type = etype;
+    }
+    if (ntmp >= LIR_MAX_ASSIGN_PATH) {
+      fn_issue(F, SIZE_MAX, "E0200", "assignment target path too deep");
+      return -1;
+    }
+    tmp[ntmp++] = sg;
+    cur = base;
+  }
+  if (cur == NULL || cur->kind != LANG_EXPR_UNARY ||
+      cur->as.unary.op != LANG_UN_DEREF) {
+    return 0;
+  }
+  const LangExpr *box = cur->as.unary.operand;
+  const LangType *bt = box != NULL ? box->type : NULL;
+  if (bt == NULL || !lang_type_is_box(bt, NULL)) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "nested assignment through a view is not supported by the "
+             "native backend");
+    return -1;
+  }
+  uint32_t elem_ir = 0;
+  if (lower_type(F->L, bt->generic_args[0], &elem_ir) != 0) {
+    return -1;
+  }
+  for (size_t i = 0; i < ntmp; i++) {
+    segs[i] = tmp[ntmp - 1u - i];
+  }
+  *out_nsegs = ntmp;
+  *out_box = box;
+  *out_elem_ir = elem_ir;
+  return 1;
+}
+
+/* Load the box element through `count` root-to-leaf segments. */
+static int lower_box_load_prefix(FnLower *F, uint32_t box_slot,
+                                 uint32_t elem_type, const AssignSeg *segs,
+                                 size_t count) {
+  size_t ld = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, (LangSpan){0});
+  if (ld == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[ld].a = box_slot;
+  if (fn_emit(F, LIR_BOX_GET, elem_type, (LangSpan){0}) == SIZE_MAX) {
+    return 1;
+  }
+  for (size_t i = 0; i < count; i++) {
+    const AssignSeg *sg = &segs[i];
+    if (sg->is_index) {
+      size_t li = fn_emit(F, LIR_LOAD_LOCAL, sg->idx_type, sg->span);
+      if (li == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[li].a = sg->idx_slot;
+      if (fn_emit(F, LIR_ARRAY_GET, sg->container_type, sg->span) ==
+          SIZE_MAX) {
+        return 1;
+      }
+    } else {
+      size_t gi = fn_emit(F, LIR_STRUCT_GET, sg->container_type, sg->span);
+      if (gi == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[gi].a = sg->field_index;
+    }
+  }
+  return 0;
+}
+
+/* Consume a value for segment `k` from the stack and write it back through
+ * the box root. Produces no stack result. */
+static int lower_box_path_store(FnLower *F, uint32_t box_slot,
+                                uint32_t elem_type, const AssignSeg *segs,
+                                size_t k) {
+  const AssignSeg *sg = &segs[k];
+  uint32_t tmp = 0;
+  char nm[32];
+  (void)snprintf(nm, sizeof(nm), "$bwv%zu", k);
+  if (fn_add_local(F, nm, sg->value_type, &tmp) != 0) {
+    return 1;
+  }
+  size_t st = fn_emit(F, LIR_STORE_LOCAL, sg->value_type, sg->span);
+  if (st == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[st].a = tmp;
+  if (lower_box_load_prefix(F, box_slot, elem_type, segs, k) != 0) {
+    return 1;
+  }
+  if (sg->is_index) {
+    size_t li = fn_emit(F, LIR_LOAD_LOCAL, sg->idx_type, sg->span);
+    if (li == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[li].a = sg->idx_slot;
+  }
+  size_t ld = fn_emit(F, LIR_LOAD_LOCAL, sg->value_type, sg->span);
+  if (ld == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[ld].a = tmp;
+  if (sg->is_index) {
+    if (fn_emit(F, LIR_ARRAY_SET, sg->container_type, sg->span) ==
+        SIZE_MAX) {
+      return 1;
+    }
+  } else {
+    size_t si = fn_emit(F, LIR_STRUCT_SET, sg->container_type, sg->span);
+    if (si == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[si].a = sg->field_index;
+  }
+  if (k == 0) {
+    uint32_t new_slot = 0;
+    if (fn_add_local(F, "$bnew", elem_type, &new_slot) != 0) {
+      return 1;
+    }
+    size_t sn = fn_emit(F, LIR_STORE_LOCAL, elem_type, sg->span);
+    if (sn == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[sn].a = new_slot;
+    size_t lb = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, sg->span);
+    if (lb == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[lb].a = box_slot;
+    size_t lv = fn_emit(F, LIR_LOAD_LOCAL, elem_type, sg->span);
+    if (lv == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[lv].a = new_slot;
+    if (fn_emit(F, LIR_BOX_SET, elem_type, sg->span) == SIZE_MAX) {
+      return 1;
+    }
+    if (fn_emit(F, LIR_POP, LANG_IR_NO_INDEX, sg->span) == SIZE_MAX) {
+      return 1;
+    }
+    return 0;
+  }
+  return lower_box_path_store(F, box_slot, elem_type, segs, k - 1u);
+}
+
 static int lower_assign(FnLower *F, const LangExpr *e) {
   const LangExpr *target = e->as.assign.target;
   const LangExpr *value = e->as.assign.value;
@@ -5172,6 +5416,111 @@ static int lower_assign(FnLower *F, const LangExpr *e) {
       return 1;
     }
     F->fn->instrs[sidx].a = is_local ? slot : gidx;
+    return 0;
+  }
+  const LangExpr *box_expr = NULL;
+  uint32_t box_elem_type = 0;
+  AssignSeg box_segs[LIR_MAX_ASSIGN_PATH];
+  size_t nboxsegs = 0;
+  int box_path = collect_box_assign_path(F, target, &box_expr,
+                                         &box_elem_type, box_segs,
+                                         &nboxsegs);
+  if (box_path < 0) {
+    return 1;
+  }
+  if (box_path == 1) {
+    uint32_t target_type = 0;
+    if (lower_expr_type(F, target, &target_type) != 0) {
+      return 1;
+    }
+    uint32_t tmp_result = 0;
+    uint32_t tmp_box = 0;
+    if (fn_add_local(F, "$boxres", target_type, &tmp_result) != 0 ||
+        fn_add_local(F, "$box", LIR_T_I64, &tmp_box) != 0) {
+      return 1;
+    }
+    /* Evaluate the RHS first, matching the VM's assignment order. */
+    if (lower_expr(F, value) != 0) {
+      return 1;
+    }
+    size_t str = fn_emit(F, LIR_STORE_LOCAL, target_type, value->span);
+    if (str == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[str].a = tmp_result;
+    if (lower_expr(F, box_expr) != 0) {
+      return 1;
+    }
+    size_t stb = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, box_expr->span);
+    if (stb == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[stb].a = tmp_box;
+    for (size_t i = 0; i < nboxsegs; i++) {
+      AssignSeg *sg = &box_segs[i];
+      if (!sg->is_index) {
+        continue;
+      }
+      if (sg->index_expr == NULL ||
+          lower_expr_type(F, sg->index_expr, &sg->idx_type) != 0) {
+        return 1;
+      }
+      if (!lang_ir_type_is_integer(F->L->irm, sg->idx_type)) {
+        fn_issue(F, SIZE_MAX, "E0200", "array index must be an integer");
+        return 1;
+      }
+      char nm[32];
+      (void)snprintf(nm, sizeof(nm), "$bidx%zu", i);
+      if (fn_add_local(F, nm, sg->idx_type, &sg->idx_slot) != 0) {
+        return 1;
+      }
+      if (lower_expr(F, sg->index_expr) != 0) {
+        return 1;
+      }
+      size_t sti = fn_emit(F, LIR_STORE_LOCAL, sg->idx_type,
+                           sg->index_expr->span);
+      if (sti == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[sti].a = sg->idx_slot;
+    }
+    if (nboxsegs == 0) {
+      size_t lb = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, target->span);
+      if (lb == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[lb].a = tmp_box;
+      size_t lv = fn_emit(F, LIR_LOAD_LOCAL, target_type, target->span);
+      if (lv == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[lv].a = tmp_result;
+      if (fn_emit(F, LIR_BOX_SET, box_elem_type, target->span) == SIZE_MAX) {
+        return 1;
+      }
+      if (fn_emit(F, LIR_POP, LANG_IR_NO_INDEX, target->span) == SIZE_MAX) {
+        return 1;
+      }
+    } else {
+      if (box_segs[nboxsegs - 1u].value_type != target_type) {
+        fn_issue(F, SIZE_MAX, "E0000", "assignment path type mismatch");
+        return 1;
+      }
+      size_t lv = fn_emit(F, LIR_LOAD_LOCAL, target_type, target->span);
+      if (lv == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[lv].a = tmp_result;
+      if (lower_box_path_store(F, tmp_box, box_elem_type, box_segs,
+                               nboxsegs - 1u) != 0) {
+        return 1;
+      }
+    }
+    size_t lres = fn_emit(F, LIR_LOAD_LOCAL, target_type, e->span);
+    if (lres == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[lres].a = tmp_result;
     return 0;
   }
   const char *root = NULL;
@@ -5929,8 +6278,25 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
     }
     case LANG_EXPR_UNARY: {
       LangUnaryOp op = e->as.unary.op;
-      if (op == LANG_UN_ADDR || op == LANG_UN_ADDR_MUT ||
-          op == LANG_UN_DEREF) {
+      if (op == LANG_UN_DEREF) {
+        const LangType *ot = e->as.unary.operand != NULL
+                                 ? e->as.unary.operand->type
+                                 : NULL;
+        if (ot != NULL && lang_type_is_box(ot, NULL)) {
+          uint32_t et = 0;
+          if (lower_type(F->L, ot->generic_args[0], &et) != 0) {
+            return 1;
+          }
+          if (lower_expr(F, e->as.unary.operand) != 0) {
+            return 1;
+          }
+          return fn_emit(F, LIR_BOX_GET, et, e->span) == SIZE_MAX ? 1 : 0;
+        }
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "only Box[T] dereference is supported by the native backend");
+        return 1;
+      }
+      if (op == LANG_UN_ADDR || op == LANG_UN_ADDR_MUT) {
         fn_issue(F, SIZE_MAX, "E0200",
                  "references/views are not supported by the native backend");
         return 1;
