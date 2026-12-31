@@ -6372,18 +6372,23 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
         uint32_t payload = in->b;
         int packing = lang_ir_enum_packing(mod, in->type);
         if (packing != LANG_IR_ENUM_PACK_NONE) {
-          uint64_t base = packing == LANG_IR_ENUM_PACK_BOOL
-                              ? ((uint64_t)variant << 1)
-                              : ((uint64_t)variant << 32);
+          unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
+          uint64_t base = tshift >= 64u ? 0u
+                          : ((uint64_t)variant << tshift);
           x_mov_imm64(cg, RAX, base);
-          if (payload == 1u) {
-            emit_load_slot(&g, d - 1u, RCX);
-            if (packing == LANG_IR_ENUM_PACK_BOOL ||
-                mod->types[in->type].variants[variant].payload_types[0] ==
-                    LIR_T_BOOL) {
+          for (uint32_t k = 0; k < payload; k++) {
+            uint32_t pt = mod->types[in->type]
+                              .variants[variant].payload_types[k];
+            unsigned pshift = lang_ir_enum_payload_shift(mod, in->type,
+                                                         variant, k);
+            emit_load_slot(&g, d - (size_t)payload + (size_t)k, RCX);
+            if (pt == LIR_T_BOOL) {
               x_alu_imm(cg, ALU_AND, 1, RCX, 1);
             } else {
               x_mov_rr32(cg, RCX, RCX);
+            }
+            if (pshift > 0u && pshift < 64u) {
+              x_shift_imm(cg, SH_SHL, 1, RCX, (uint8_t)pshift);
             }
             x_alu_rr(cg, ALU_OR, 1, RAX, RCX);
           }
@@ -6408,10 +6413,13 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
       case LIR_ENUM_TAG: {
         int packing = lang_ir_enum_packing(mod, in->type);
         emit_load_slot(&g, d - 1u, RAX);
-        if (packing == LANG_IR_ENUM_PACK_BOOL) {
-          x_shift_imm(cg, SH_SHR, 1, RAX, 1u);
-        } else if (packing == LANG_IR_ENUM_PACK_WORD32) {
-          x_shift_imm(cg, SH_SHR, 1, RAX, 32u);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
+          if (tshift >= 64u) {
+            x_mov_imm64(cg, RAX, 0u);
+          } else if (tshift > 0u) {
+            x_shift_imm(cg, SH_SHR, 1, RAX, (uint8_t)tshift);
+          }
         } else {
           x_mov_rm(cg, RAX, RAX, 0);
           x_movsxd(cg, RAX, RAX);
@@ -6426,7 +6434,14 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
           uint32_t pt = mod->types[in->type]
                             .variants[in->a]
                             .payload_types[in->b];
-          if (packing == LANG_IR_ENUM_PACK_BOOL || pt == LIR_T_BOOL) {
+          unsigned pshift = lang_ir_enum_payload_shift(mod, in->type,
+                                                       in->a, in->b);
+          if (pshift > 0u && pshift < 64u) {
+            x_shift_imm(cg, SH_SHR, 1, RAX, (uint8_t)pshift);
+          } else if (pshift >= 64u) {
+            x_mov_imm64(cg, RAX, 0u);
+          }
+          if (pt == LIR_T_BOOL) {
             x_alu_imm(cg, ALU_AND, 1, RAX, 1);
           } else if (pt == LIR_T_I32) {
             x_movsxd(cg, RAX, RAX);
@@ -8440,18 +8455,23 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
       uint32_t payload = in->b;
       int packing = lang_ir_enum_packing(mod, in->type);
       if (packing != LANG_IR_ENUM_PACK_NONE) {
-        uint64_t base = packing == LANG_IR_ENUM_PACK_BOOL
-                            ? ((uint64_t)variant << 1)
-                            : ((uint64_t)variant << 32);
+        unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
+        uint64_t base = tshift >= 64u ? 0u
+                        : ((uint64_t)variant << tshift);
         x_mov_imm64(cg, RAX, base);
-        if (payload == 1u) {
-          ssa_load_vreg(p, cg, in->uses[0], RCX);
-          if (packing == LANG_IR_ENUM_PACK_BOOL ||
-              mod->types[in->type].variants[variant].payload_types[0] ==
-                  LIR_T_BOOL) {
+        for (uint32_t k = 0; k < payload; k++) {
+          uint32_t pt = mod->types[in->type]
+                            .variants[variant].payload_types[k];
+          unsigned pshift = lang_ir_enum_payload_shift(mod, in->type,
+                                                       variant, k);
+          ssa_load_vreg(p, cg, in->uses[k], RCX);
+          if (pt == LIR_T_BOOL) {
             x_alu_imm(cg, ALU_AND, 1, RCX, 1);
           } else {
             x_mov_rr32(cg, RCX, RCX);
+          }
+          if (pshift > 0u && pshift < 64u) {
+            x_shift_imm(cg, SH_SHL, 1, RCX, (uint8_t)pshift);
           }
           x_alu_rr(cg, ALU_OR, 1, RAX, RCX);
         }
@@ -8476,10 +8496,13 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
     case LIR_ENUM_TAG: {
       int packing = lang_ir_enum_packing(mod, in->type);
       ssa_load_vreg(p, cg, u0, RAX);
-      if (packing == LANG_IR_ENUM_PACK_BOOL) {
-        x_shift_imm(cg, SH_SHR, 1, RAX, 1u);
-      } else if (packing == LANG_IR_ENUM_PACK_WORD32) {
-        x_shift_imm(cg, SH_SHR, 1, RAX, 32u);
+      if (packing != LANG_IR_ENUM_PACK_NONE) {
+        unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
+        if (tshift >= 64u) {
+          x_mov_imm64(cg, RAX, 0u);
+        } else if (tshift > 0u) {
+          x_shift_imm(cg, SH_SHR, 1, RAX, (uint8_t)tshift);
+        }
       } else {
         x_mov_rm(cg, RAX, RAX, 0);
         x_movsxd(cg, RAX, RAX);
@@ -8494,7 +8517,14 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
         uint32_t pt = mod->types[in->type]
                           .variants[in->a]
                           .payload_types[in->b];
-        if (packing == LANG_IR_ENUM_PACK_BOOL || pt == LIR_T_BOOL) {
+        unsigned pshift = lang_ir_enum_payload_shift(mod, in->type,
+                                                     in->a, in->b);
+        if (pshift > 0u && pshift < 64u) {
+          x_shift_imm(cg, SH_SHR, 1, RAX, (uint8_t)pshift);
+        } else if (pshift >= 64u) {
+          x_mov_imm64(cg, RAX, 0u);
+        }
+        if (pt == LIR_T_BOOL) {
           x_alu_imm(cg, ALU_AND, 1, RAX, 1);
         } else if (pt == LIR_T_I32) {
           x_movsxd(cg, RAX, RAX);

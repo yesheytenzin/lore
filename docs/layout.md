@@ -73,23 +73,36 @@ and queried through `lang_ir_enum_packing`):
   are bool. The value is `(variant << 32) | low32(payload)`; tag extraction
   shifts right 32 and payload extraction sign/zero-extends the low 32 bits.
   Tag capacity is 2^31 for the i32 tag result.
+- **Bit-field multi-payload** (`LANG_IR_ENUM_PACK_FIELDS`): chosen when at
+  least one variant carries multiple `bool`/`i32`/`u32` payloads. Payloads are
+  packed little-endian by declaration index (bool = 1 bit, i32/u32 = 32
+  bits) below the tag: `(variant << enum_payload_bits) | packed_payload`.
+  `enum_payload_bits` is the maximum payload bit width over variants; the
+  layout planner reserves `ceil(log2(n_variants))` tag bits and only selects
+  FIELDS when `payload_bits + tag_bits <= 64` (a single-variant enum needs no
+  tag bits and may use all 64 bits). Metadata helpers
+  `lang_ir_enum_payload_bits`, `lang_ir_enum_tag_shift`,
+  `lang_ir_enum_payload_width` and `lang_ir_enum_payload_shift` expose the
+  layout to emitters.
 
 All other shapes safely fall back to the declaration/heap representation
-(`LANG_IR_ENUM_PACK_NONE`): any variant with more than one payload, payloads
-of `i64`/`u64`/`f64`/`str`/array/struct/enum type, zero-variant enums, or
+(`LANG_IR_ENUM_PACK_NONE`): any variant with payloads of
+`i64`/`u64`/`f64`/`str`/array/struct/enum type, a multi-payload packing that
+cannot fit payload bits plus tag bits in 64 bits, zero-variant enums, or
 malformed variant tables. Fallback is per enum type, so a module can mix
 packed and heap enums freely. The pass is idempotent and restores prior
 packing flags if planning fails.
 
-The encodings are applied consistently in the direct x86-64 stack and SSA
-emitters, direct AArch64, fast x86-64 (including disabling the heap-specific
-fused `enum.tag`/`enum.payload` local templates for packed enums), and the
-LLVM emitter (packed enums are emitted as `type i64` with shift/mask/trunc
+The encodings (including multi-payload FIELDS shifts/masks) are applied
+consistently in the direct x86-64 stack and SSA emitters, direct AArch64, fast
+x86-64 and fast AArch64 (including disabling heap-specific fused
+`enum.tag`/`enum.payload` local templates for packed enums), and the LLVM
+emitter (packed enums are emitted as `type i64` with shift/mask/trunc
 operations). `fast --target=aarch64` still reports enums as unsupported.
 The VM executes source semantics directly and is unaffected.
 
 `LangIrLayoutStats` gains `enum_types_total`, `enum_types_packed`,
-`enum_bool_niche_packed`, and `enum_word32_packed`. Packed enums measure as
+`enum_bool_niche_packed`, `enum_word32_packed`, and `enum_fields_packed`. Packed enums measure as
 8/8 via `lang_ir_layout_type_measure`, and struct field reordering sees the
 packed measurement.
 
@@ -145,6 +158,7 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
 SoA splitting for hot array-of-struct loops, inline small-string
 representation in runtime/IR, true compact slot/byte-offset packing for
 native structs/arrays (backends still use 8-byte-per-field/value slots),
-tag-width packing for enums with wider payloads (e.g. two 32-bit payloads in
-one 64-bit word, or `i64` payloads with tag folded into a pointer niche), and
-ABI/debug metadata tests for those additional representations.
+compact native slot/byte-offset consumption in the 8-byte-slot backends
+(the pass publishes `layout_size`/`layout_align`/`field_offsets`/`layout_stride`
+but native emitters still allocate 8-byte slots), `i64`/pointer-niche payload
+enums, and ABI/debug metadata tests for those additional representations.

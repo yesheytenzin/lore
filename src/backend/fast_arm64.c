@@ -4006,19 +4006,24 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
         }
         int packing = lang_ir_enum_packing(mod, in->type);
         if (packing != LANG_IR_ENUM_PACK_NONE) {
-          uint64_t base = packing == LANG_IR_ENUM_PACK_BOOL
-                              ? ((uint64_t)variant << 1)
-                              : ((uint64_t)variant << 32);
+          unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
+          uint64_t base = tshift >= 64u ? 0u
+                          : ((uint64_t)variant << tshift);
           e_mov_imm(cg, A64_X9, base);
-          if (payload == 1u) {
-            emit_load_stack(&g, d - 1u, A64_X11);
-            if (packing == LANG_IR_ENUM_PACK_BOOL ||
-                mod->types[in->type].variants[variant].payload_types[0] ==
-                    LIR_T_BOOL) {
+          for (uint32_t k = 0; k < payload; k++) {
+            uint32_t pt = mod->types[in->type]
+                              .variants[variant].payload_types[k];
+            unsigned pshift = lang_ir_enum_payload_shift(mod, in->type,
+                                                         variant, k);
+            emit_load_stack(&g, d - (size_t)payload + (size_t)k, A64_X11);
+            if (pt == LIR_T_BOOL) {
               e_and_imm(cg, A64_X11, A64_X11, 1u);
             } else {
               e_lsl_imm(cg, A64_X11, A64_X11, 32u);
               e_lsr_imm(cg, A64_X11, A64_X11, 32u);
+            }
+            if (pshift > 0u && pshift < 64u) {
+              e_lsl_imm(cg, A64_X11, A64_X11, pshift);
             }
             e_orr_reg(cg, A64_X9, A64_X9, A64_X11);
           }
@@ -4044,10 +4049,13 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
       case LIR_ENUM_TAG: {
         int packing = lang_ir_enum_packing(mod, in->type);
         emit_load_stack(&g, d - 1u, A64_X9);
-        if (packing == LANG_IR_ENUM_PACK_BOOL) {
-          e_lsr_imm(cg, A64_X9, A64_X9, 1u);
-        } else if (packing == LANG_IR_ENUM_PACK_WORD32) {
-          e_lsr_imm(cg, A64_X9, A64_X9, 32u);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
+          if (tshift >= 64u) {
+            e_mov_imm(cg, A64_X9, 0u);
+          } else if (tshift > 0u) {
+            e_lsr_imm(cg, A64_X9, A64_X9, tshift);
+          }
         } else {
           TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
           emit_sext32(cg, A64_X9, A64_X9);
@@ -4067,7 +4075,14 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
           uint32_t pt = mod->types[in->type]
                             .variants[in->a]
                             .payload_types[in->b];
-          if (packing == LANG_IR_ENUM_PACK_BOOL || pt == LIR_T_BOOL) {
+          unsigned pshift = lang_ir_enum_payload_shift(mod, in->type,
+                                                       in->a, in->b);
+          if (pshift >= 64u) {
+            e_mov_imm(cg, A64_X9, 0u);
+          } else if (pshift > 0u) {
+            e_lsr_imm(cg, A64_X9, A64_X9, pshift);
+          }
+          if (pt == LIR_T_BOOL) {
             e_and_imm(cg, A64_X9, A64_X9, 1u);
           } else if (pt == LIR_T_I32) {
             e_lsl_imm(cg, A64_X9, A64_X9, 32u);

@@ -2427,12 +2427,50 @@ static uint32_t find_enum_type(const LangIrModule *m, const char *name) {
   return LANG_IR_NO_INDEX;
 }
 
+static void test_optimizer_scalar_array_replacement(void) {
+  const char *src =
+      "fn work(x: i32) -> i32 {\n"
+      "  i32[3] a = [x + 1, 7, 9];\n"
+      "  return a[0] + a[2];\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(work(4)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "scalar array replacement fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm != NULL) {
+    LangIrOptimizeStats st1, st2;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(irm, 1, &issues, &st1) == 0 &&
+              issues.count == 0,
+          "scalar array replacement fixture optimizes");
+    check(st1.scalar_replacements >= 1u && st1.scalar_locals_added >= 3u,
+          "local fixed array split into scalar element locals");
+    check(lang_ir_verify_module(irm, &issues) == 0,
+          "scalar array replacement keeps IR verifier-valid");
+    check(lang_ir_optimize_module_stats(irm, 1, &issues, &st2) == 0 &&
+              st2.scalar_replacements == 0u,
+          "scalar array replacement is idempotent");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "14\n");
+#endif
+}
+
 static void test_compact_layout_enum_packing(void) {
   const char *src =
       "enum OptBool { None, Some(bool) }\n"
       "enum OptI32 { N, S(i32) }\n"
       "enum Big { One(i64), Two(i64) }\n"
       "enum Pair { P(i32, i32) }\n"
+      "enum Mixed { M(i32, bool), N(bool, i32) }\n"
       "fn main() -> i32 {\n"
       "  OptBool a = OptBool::Some(true);\n"
       "  OptBool b = OptBool::None;\n"
@@ -2449,6 +2487,9 @@ static void test_compact_layout_enum_packing(void) {
       " Big::Two(_) => { r = r + 1000; } }\n"
       "  Pair p = Pair::P(20, 30);\n"
       "  match p { Pair::P(u, v) => { r = r + u + v; } }\n"
+      "  Mixed m = Mixed::N(true, 5);\n"
+      "  match m { Mixed::M(u, f) => { r = r + u; },"
+      " Mixed::N(f, v) => { if f { r = r + v + 1; } else { r = r + v; } } }\n"
       "  print_i32(r); print_nl();\n"
       "  return 0;\n"
       "}\n";
@@ -2465,8 +2506,10 @@ static void test_compact_layout_enum_packing(void) {
   uint32_t oi = find_enum_type(irm, "OptI32");
   uint32_t big = find_enum_type(irm, "Big");
   uint32_t pair = find_enum_type(irm, "Pair");
+  uint32_t mixed = find_enum_type(irm, "Mixed");
   check(ob != LANG_IR_NO_INDEX && oi != LANG_IR_NO_INDEX &&
-            big != LANG_IR_NO_INDEX && pair != LANG_IR_NO_INDEX,
+            big != LANG_IR_NO_INDEX && pair != LANG_IR_NO_INDEX &&
+            mixed != LANG_IR_NO_INDEX,
         "enum packing fixture has expected enum types");
   check(lang_ir_enum_packing(irm, ob) == LANG_IR_ENUM_PACK_NONE &&
             lang_ir_enum_packing(irm, oi) == LANG_IR_ENUM_PACK_NONE,
@@ -2488,11 +2531,21 @@ static void test_compact_layout_enum_packing(void) {
   check(lang_ir_enum_packing(irm, oi) == LANG_IR_ENUM_PACK_WORD32,
         "i32-payload enum uses word-packed encoding");
   check(lang_ir_enum_packing(irm, big) == LANG_IR_ENUM_PACK_NONE &&
-            lang_ir_enum_packing(irm, pair) == LANG_IR_ENUM_PACK_NONE,
-        "i64/multi-payload enums safely fall back to heap layout");
-  check(st.enum_types_packed == 2u && st.enum_bool_niche_packed == 1u &&
-            st.enum_word32_packed == 1u,
-        "enum packing stats count niche/word32 and fallbacks");
+            lang_ir_enum_packing(irm, pair) == LANG_IR_ENUM_PACK_FIELDS,
+        "i64 enum falls back; multi-payload pair packs into bit fields");
+  check(lang_ir_enum_packing(irm, mixed) == LANG_IR_ENUM_PACK_FIELDS &&
+            lang_ir_enum_payload_bits(irm, mixed) == 33u &&
+            lang_ir_enum_tag_shift(irm, mixed) == 33u,
+        "multi-variant multi-payload enum packs fields with tag shift 33");
+  check(st.enum_types_packed == 4u && st.enum_bool_niche_packed == 1u &&
+            st.enum_word32_packed == 1u && st.enum_fields_packed == 2u,
+        "enum packing stats count niche/word32/fields and fallbacks");
+  check(lang_ir_enum_payload_bits(irm, pair) == 64u &&
+            lang_ir_enum_payload_shift(irm, pair, 0, 0) == 0u &&
+            lang_ir_enum_payload_shift(irm, pair, 0, 1) == 32u &&
+            lang_ir_enum_payload_width(irm, mixed, 1, 0) == 1u &&
+            lang_ir_enum_payload_shift(irm, mixed, 1, 1) == 1u,
+        "FIELDS metadata exposes payload bit widths/shifts");
   uint64_t sz = 0u, al = 0u;
   check(lang_ir_layout_type_measure(irm, ob, &sz, &al) == 0 && sz == 8u &&
             al == 8u,
@@ -2505,7 +2558,8 @@ static void test_compact_layout_enum_packing(void) {
             st2.enum_types_packed == 0u,
         "enum packing is idempotent");
   check(lang_ir_enum_packing(irm, ob) == LANG_IR_ENUM_PACK_BOOL &&
-            lang_ir_enum_packing(irm, oi) == LANG_IR_ENUM_PACK_WORD32,
+            lang_ir_enum_packing(irm, oi) == LANG_IR_ENUM_PACK_WORD32 &&
+            lang_ir_enum_packing(irm, pair) == LANG_IR_ENUM_PACK_FIELDS,
         "idempotent layout preserves packing choices");
   check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
         "idempotent packed enum IR verifies");
@@ -2515,7 +2569,7 @@ static void test_compact_layout_enum_packing(void) {
   size_t out_len = 0;
   int exit_code = -1;
   check(emit_and_run_module(irm, &out, &out_len, &exit_code) == 0 &&
-            exit_code == 0 && out != NULL && strcmp(out, "70\n") == 0,
+            exit_code == 0 && out != NULL && strcmp(out, "76\n") == 0,
         "packed enum direct backend execution matches reference semantics");
   free(out);
 #endif
@@ -2581,6 +2635,7 @@ int main(void) {
   test_payload_string_patterns_lower();
   test_optimizer_passes();
   test_optimizer_scalar_replacement_stats();
+  test_optimizer_scalar_array_replacement();
   test_compact_layout_enum_packing();
   test_optimizer_copy_propagation_stats();
   test_optimizer_inlining_stats();

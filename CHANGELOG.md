@@ -1,3 +1,16 @@
+## Unreleased
+
+- `ir/layout`: enable `LANG_IR_ENUM_PACK_FIELDS` bit-field encoding for
+  multi-payload `bool`/`i32`/`u32` enums when payload bits plus tag bits fit in
+  64 bits; expose payload width/shift/tag-shift metadata and lower FIELDS in
+  direct x86-64 stack+SSA, direct AArch64, fast x86-64/AArch64, and LLVM with
+  matching tests.
+- `ir/optimize`: extend scalar replacement of aggregates to non-escaping local
+  fixed-size scalar arrays with constant indices, in addition to local structs.
+- `ir/min_size`: broaden the dead pure-expression trap proof with known
+  constant comparisons and integer bitwise/NOT evaluation; keep fail-closed
+  behavior for possibly trapping ops.
+
 # Changelog
 
 All notable changes to the Lang compiler and standard library are recorded in

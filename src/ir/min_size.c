@@ -1302,14 +1302,31 @@ static int ms_segment_removable(const LangIrModule *m,
         if (in->type != LIR_T_BOOL) {
           return 0;
         }
-        vals[depth++] = ms_val_unknown(LIR_T_BOOL);
+        MsVal res = a;
+        if (a.known) {
+          memset(&res, 0, sizeof(res));
+          res.known = 1;
+          res.type = LIR_T_BOOL;
+          res.u64 = a.u64 == 0u ? 1u : 0u;
+        }
+        vals[depth++] = res;
         continue;
       }
       if (in->op == LIR_BITNOT) {
         if (!lang_ir_type_is_integer(m, in->type)) {
           return 0;
         }
-        vals[depth++] = ms_val_unknown(in->type);
+        MsVal res = a;
+        if (a.known) {
+          res.type = in->type;
+          if (in->type == LIR_T_I32 || in->type == LIR_T_U32) {
+            res.u64 = (uint64_t)(~(uint32_t)ms_val_u64(&a));
+          } else {
+            res.u64 = ~ms_val_u64(&a);
+            res.i64 = (int64_t)res.u64;
+          }
+        }
+        vals[depth++] = res;
         continue;
       }
       if (in->op == LIR_NEG) {
@@ -1332,7 +1349,21 @@ static int ms_segment_removable(const LangIrModule *m,
       if (!lang_ir_type_is_integer(m, in->type)) {
         return 0;
       }
-      vals[depth++] = ms_val_unknown(in->type);
+      MsVal res = ms_val_unknown(in->type);
+      if (lhs.known && rhs.known) {
+        uint64_t a = ms_val_u64(&lhs);
+        uint64_t b = ms_val_u64(&rhs);
+        uint64_t r = in->op == LIR_BITAND
+                         ? (a & b)
+                         : (in->op == LIR_BITOR ? (a | b) : (a ^ b));
+        if (in->type == LIR_T_I32 || in->type == LIR_T_U32) {
+          r = (uint64_t)(uint32_t)r;
+        }
+        res.known = 1;
+        res.u64 = r;
+        res.i64 = (int64_t)r;
+      }
+      vals[depth++] = res;
       continue;
     }
     if (in->op == LIR_EQ || in->op == LIR_NE || in->op == LIR_LT ||
@@ -1345,7 +1376,42 @@ static int ms_segment_removable(const LangIrModule *m,
       if (in->type == LIR_T_STR) {
         return 0;
       }
-      vals[depth++] = ms_val_unknown(LIR_T_BOOL);
+      MsVal res = ms_val_unknown(LIR_T_BOOL);
+      if (lhs.known && rhs.known) {
+        /* Comparisons never trap; evaluate exactly for known operands. */
+        int cmp = 0;
+        if (in->type == LIR_T_F64) {
+          double a = lhs.f64, b = rhs.f64;
+          cmp = a < b ? -1 : (a > b ? 1 : (a == b ? 0 : 2));
+        } else {
+          int is_signed = lang_ir_type_is_signed(m, in->type);
+          if (in->type == LIR_T_BOOL) {
+            uint64_t a = lhs.u64 ? 1u : 0u, b = rhs.u64 ? 1u : 0u;
+            cmp = a < b ? -1 : (a > b ? 1 : 0);
+          } else if (is_signed) {
+            int64_t a = ms_val_i64(&lhs), b = ms_val_i64(&rhs);
+            cmp = a < b ? -1 : (a > b ? 1 : 0);
+          } else {
+            uint64_t a = ms_val_u64(&lhs), b = ms_val_u64(&rhs);
+            cmp = a < b ? -1 : (a > b ? 1 : 0);
+          }
+        }
+        int r = 0;
+        if (cmp != 2) {
+          switch (in->op) {
+            case LIR_EQ: r = cmp == 0; break;
+            case LIR_NE: r = cmp != 0; break;
+            case LIR_LT: r = cmp < 0; break;
+            case LIR_LE: r = cmp <= 0; break;
+            case LIR_GT: r = cmp > 0; break;
+            case LIR_GE: r = cmp >= 0; break;
+            default: break;
+          }
+          res.known = 1;
+          res.u64 = (uint64_t)r;
+        }
+      }
+      vals[depth++] = res;
       continue;
     }
     MsVal res;

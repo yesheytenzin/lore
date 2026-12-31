@@ -328,9 +328,27 @@ static uint8_t plan_enum_packing(const LangIrType *t, int *malformed,
     *out_payload_bits = 32u;
     return LANG_IR_ENUM_PACK_WORD32;
   }
-  /* Multi-payload variants require backend support; retain the safe
-   * fallback until emitters consume FIELDS packing. */
-  return LANG_IR_ENUM_PACK_NONE;
+  /* Multi-payload variants: pack each payload into a bit field (bool = 1
+   * bit, i32/u32 = 32 bits) with the variant tag above all payload bits:
+   * ((tag << payload_bits) | packed_payload). The tag and payload must fit
+   * in one 64-bit scalar. A single-variant enum needs no tag bits and may
+   * use the full 64 payload bits; otherwise reserve ceil(log2(n_variants))
+   * tag bits. */
+  {
+    uint64_t tag_bits = 0u;
+    uint64_t nv = (uint64_t)t->n_variants;
+    while (tag_bits < 64u && (UINT64_C(1) << tag_bits) < nv) {
+      tag_bits++;
+    }
+    if (tag_bits < 64u && nv > (UINT64_C(1) << tag_bits)) {
+      tag_bits = 64u;
+    }
+    if (max_bits > 64u || (uint64_t)max_bits + tag_bits > 64u) {
+      return LANG_IR_ENUM_PACK_NONE;
+    }
+    *out_payload_bits = (uint8_t)max_bits;
+    return LANG_IR_ENUM_PACK_FIELDS;
+  }
 }
 
 static int rewrite_function(LangIrFunction *fn, const LangIrModule *mod,

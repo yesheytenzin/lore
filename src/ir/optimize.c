@@ -3394,16 +3394,90 @@ static int sra_scalar_field_type(const LangIrModule *mod, uint32_t t) {
   }
 }
 
+static int sra_const_index(const LangIrInstr *in, int64_t *out) {
+  switch (in->op) {
+    case LIR_PUSH_I32:
+      *out = (int64_t)(int32_t)in->i64;
+      return 1;
+    case LIR_PUSH_I64:
+      *out = in->i64;
+      return 1;
+    case LIR_PUSH_U32:
+      *out = (int64_t)(uint32_t)in->u64;
+      return 1;
+    case LIR_PUSH_U64:
+      if (in->u64 > (uint64_t)INT64_MAX) {
+        return 0;
+      }
+      *out = (int64_t)in->u64;
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/* Local fixed-array SRA eligibility: array of scalar elements with constant
+ * indexing, initialized by an array.new and never address-taken. */
+static int sra_array_eligible(const LangIrModule *mod,
+                              const LangIrFunction *fn, size_t li,
+                              uint32_t at, const LangIrType *aty) {
+  if (aty->len <= 0 || aty->len > 16 ||
+      !sra_scalar_field_type(mod, aty->elem)) {
+    return 0;
+  }
+  int uses = 0;
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if (in->op == LIR_LADDR_LOCAL && in->a == (uint32_t)li) {
+      return 0;
+    }
+    if (in->op == LIR_LARRAY_ADDR && in->type == at) {
+      return 0;
+    }
+    if (in->op == LIR_STORE_LOCAL && in->a == (uint32_t)li) {
+      if (in->type != at || i == 0u) {
+        return 0;
+      }
+      const LangIrInstr *prev = &fn->instrs[i - 1u];
+      if (prev->op != LIR_ARRAY_NEW || prev->type != at ||
+          (int64_t)prev->a != aty->len) {
+        return 0;
+      }
+      uses++;
+    } else if (in->op == LIR_LOAD_LOCAL && in->a == (uint32_t)li) {
+      if (in->type != at || i + 2u >= fn->n_instrs) {
+        return 0;
+      }
+      int64_t idx = 0;
+      if (!sra_const_index(&fn->instrs[i + 1u], &idx) ||
+          fn->instrs[i + 2u].op != LIR_ARRAY_GET ||
+          fn->instrs[i + 2u].type != at || idx < 0 || idx >= aty->len) {
+        return 0;
+      }
+      uses++;
+    } else if (in->op == LIR_LOAD_LOCAL || in->op == LIR_STORE_LOCAL) {
+      continue;
+    }
+  }
+  return uses > 0;
+}
+
 static int sra_local_eligible(const LangIrModule *mod,
                               const LangIrFunction *fn, size_t li) {
   if (li < fn->n_params || li >= fn->n_locals) {
     return 0;
   }
   uint32_t st = fn->locals[li].type;
-  if (st >= mod->n_types || mod->types[st].kind != LIR_T_STRUCT) {
+  if (st >= mod->n_types) {
     return 0;
   }
   const LangIrType *sty = &mod->types[st];
+  if (sty->kind == LIR_T_ARRAY) {
+    return sra_array_eligible(mod, fn, li, st, sty);
+  }
+  if (sty->kind != LIR_T_STRUCT) {
+    return 0;
+  }
   if (sty->n_fields == 0u || sty->n_fields > 16u) {
     return 0;
   }
@@ -3470,9 +3544,10 @@ static int sra_pass(const LangIrModule *mod, size_t fi, LangIrFunction *fn,
     }
     const LangIrType *sty = &mod->types[fn->locals[li].type];
     eligible[li] = 1;
-    nfields[li] = sty->n_fields;
+    nfields[li] = sty->kind == LIR_T_ARRAY ? (size_t)sty->len
+                                           : (size_t)sty->n_fields;
     base[li] = orig_locals + added;
-    added += sty->n_fields;
+    added += nfields[li];
     any = 1;
   }
   if (!any) {
@@ -3492,19 +3567,34 @@ static int sra_pass(const LangIrModule *mod, size_t fi, LangIrFunction *fn,
     }
     const LangIrType *sty = &mod->types[nl[li].type];
     const char *lname = nl[li].name != NULL ? nl[li].name : "agg";
-    for (uint32_t f = 0; f < sty->n_fields; f++) {
-      size_t dst = base[li] + f;
-      const char *fname = sty->fields[f].name != NULL
-                              ? sty->fields[f].name : "f";
-      size_t ln = strlen(lname) + strlen(fname) + 3u;
-      char *nm = (char *)malloc(ln);
-      if (nm == NULL) {
-        free(base); free(nfields); free(eligible);
-        return -1;
+    if (sty->kind == LIR_T_ARRAY) {
+      for (size_t f = 0; f < nfields[li]; f++) {
+        size_t dst = base[li] + f;
+        size_t ln = strlen(lname) + 32u;
+        char *nm = (char *)malloc(ln);
+        if (nm == NULL) {
+          free(base); free(nfields); free(eligible);
+          return -1;
+        }
+        snprintf(nm, ln, "%s$%zu", lname, f);
+        nl[dst].name = nm;
+        nl[dst].type = sty->elem;
       }
-      snprintf(nm, ln, "%s$%s", lname, fname);
-      nl[dst].name = nm;
-      nl[dst].type = sty->fields[f].type;
+    } else {
+      for (uint32_t f = 0; f < sty->n_fields; f++) {
+        size_t dst = base[li] + f;
+        const char *fname = sty->fields[f].name != NULL
+                                ? sty->fields[f].name : "f";
+        size_t ln = strlen(lname) + strlen(fname) + 3u;
+        char *nm = (char *)malloc(ln);
+        if (nm == NULL) {
+          free(base); free(nfields); free(eligible);
+          return -1;
+        }
+        snprintf(nm, ln, "%s$%s", lname, fname);
+        nl[dst].name = nm;
+        nl[dst].type = sty->fields[f].type;
+      }
     }
   }
   fn->n_locals = orig_locals + added;
@@ -3517,6 +3607,7 @@ static int sra_pass(const LangIrModule *mod, size_t fi, LangIrFunction *fn,
       cap += nfields[in->a];
     }
   }
+  cap += 8u;
   LangIrInstr *ni = (LangIrInstr *)malloc(cap * sizeof(LangIrInstr));
   if (ni == NULL) {
     free(base); free(nfields); free(eligible);
@@ -3528,6 +3619,52 @@ static int sra_pass(const LangIrModule *mod, size_t fi, LangIrFunction *fn,
     if (in->op == LIR_STORE_LOCAL && in->a < orig_locals &&
         eligible[in->a]) {
       /* Preceding STRUCT_NEW was already skipped by peeking below. */
+      continue;
+    }
+    if (in->op == LIR_ARRAY_NEW && i + 1u < fn->n_instrs &&
+        fn->instrs[i + 1u].op == LIR_STORE_LOCAL &&
+        fn->instrs[i + 1u].a < orig_locals &&
+        eligible[fn->instrs[i + 1u].a] &&
+        mod->types[fn->locals[fn->instrs[i + 1u].a].type].kind ==
+            LIR_T_ARRAY) {
+      size_t li = fn->instrs[i + 1u].a;
+      size_t nf = nfields[li];
+      uint32_t elem = mod->types[fn->locals[li].type].elem;
+      if (out + nf > cap) {
+        size_t nc = (out + nf) * 2u + 8u;
+        LangIrInstr *g = (LangIrInstr *)realloc(ni, nc * sizeof(LangIrInstr));
+        if (g == NULL) {
+          free(ni); free(base); free(nfields); free(eligible);
+          return -1;
+        }
+        ni = g;
+        cap = nc;
+      }
+      for (size_t k = nf; k > 0u; k--) {
+        LangIrInstr ins = fn->instrs[i + 1u];
+        ins.op = LIR_STORE_LOCAL;
+        ins.a = (uint32_t)(base[li] + (k - 1u));
+        ins.type = elem;
+        ni[out++] = ins;
+      }
+      i++;
+      continue;
+    }
+    if (in->op == LIR_LOAD_LOCAL && in->a < orig_locals &&
+        eligible[in->a] &&
+        mod->types[fn->locals[in->a].type].kind == LIR_T_ARRAY) {
+      int64_t idx = 0;
+      if (i + 2u >= fn->n_instrs ||
+          !sra_const_index(&fn->instrs[i + 1u], &idx) ||
+          fn->instrs[i + 2u].op != LIR_ARRAY_GET) {
+        free(ni); free(base); free(nfields); free(eligible);
+        return -1;
+      }
+      LangIrInstr ins = *in;
+      ins.a = (uint32_t)(base[in->a] + (size_t)idx);
+      ins.type = mod->types[fn->locals[in->a].type].elem;
+      ni[out++] = ins;
+      i += 2u;
       continue;
     }
     if (in->op == LIR_STRUCT_NEW) {

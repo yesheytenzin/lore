@@ -2577,34 +2577,40 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         int packing = lang_ir_enum_packing(m, in->type);
         if (packing != LANG_IR_ENUM_PACK_NONE) {
           char cur[32];
-          uint64_t base = packing == LANG_IR_ENUM_PACK_BOOL
-                              ? ((uint64_t)variant << 1)
-                              : ((uint64_t)variant << 32);
+          unsigned tshift = lang_ir_enum_tag_shift(m, in->type);
+          uint64_t base = tshift >= 64u
+                              ? 0u
+                              : ((uint64_t)variant << tshift);
           new_temp(&E, cur, sizeof(cur));
           fprintf(out, "  %s = or i64 0, %llu\n", cur,
                   (unsigned long long)base);
-          if (variant < t->n_variants && count == 1u &&
-              t->variants[variant].n_payload == 1u) {
-            uint32_t pt = t->variants[variant].payload_types[0];
-            char pv[32];
-            emit_load_slot(&E, d - (size_t)count + 1u, pt, pv, sizeof(pv));
-            char wide[32];
-            new_temp(&E, wide, sizeof(wide));
-            if (pt == LIR_T_BOOL) {
-              fprintf(out, "  %s = zext i1 %s to i64\n", wide, pv);
-            } else {
-              fprintf(out, "  %s = zext i32 %s to i64\n", wide, pv);
+          if (variant < t->n_variants) {
+            const LangIrVariant *v = &t->variants[variant];
+            for (uint32_t k = 0; k < count && k < v->n_payload; k++) {
+              uint32_t pt = v->payload_types[k];
+              unsigned pshift = lang_ir_enum_payload_shift(m, in->type,
+                                                           variant, k);
+              char pv[32];
+              emit_load_slot(&E, d - (size_t)count + 1u + (size_t)k, pt,
+                             pv, sizeof(pv));
+              char wide[32];
+              new_temp(&E, wide, sizeof(wide));
+              if (pt == LIR_T_BOOL) {
+                fprintf(out, "  %s = zext i1 %s to i64\n", wide, pv);
+              } else {
+                fprintf(out, "  %s = zext i32 %s to i64\n", wide, pv);
+              }
+              if (pshift > 0u && pshift < 64u) {
+                char sh[32];
+                new_temp(&E, sh, sizeof(sh));
+                fprintf(out, "  %s = shl i64 %s, %u\n", sh, wide, pshift);
+                snprintf(wide, sizeof(wide), "%s", sh);
+              }
+              char next[32];
+              new_temp(&E, next, sizeof(next));
+              fprintf(out, "  %s = or i64 %s, %s\n", next, cur, wide);
+              snprintf(cur, sizeof(cur), "%s", next);
             }
-            if (packing == LANG_IR_ENUM_PACK_BOOL || pt == LIR_T_BOOL) {
-              char masked[32];
-              new_temp(&E, masked, sizeof(masked));
-              fprintf(out, "  %s = and i64 %s, 1\n", masked, wide);
-              snprintf(wide, sizeof(wide), "%s", masked);
-            }
-            char next[32];
-            new_temp(&E, next, sizeof(next));
-            fprintf(out, "  %s = or i64 %s, %s\n", next, cur, wide);
-            snprintf(cur, sizeof(cur), "%s", next);
           }
           fprintf(out, "  store %s %s, ptr %s\n", ety, cur, resslot);
           break;
@@ -2646,8 +2652,14 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         fprintf(out, "  %s = load %s, ptr %s\n", agg, ety, eslot);
         new_temp(&E, tag, sizeof(tag));
         if (packing != LANG_IR_ENUM_PACK_NONE) {
-          unsigned shift = packing == LANG_IR_ENUM_PACK_BOOL ? 1u : 32u;
-          fprintf(out, "  %s = lshr i64 %s, %u\n", tag, agg, shift);
+          unsigned shift = lang_ir_enum_tag_shift(m, in->type);
+          if (shift >= 64u) {
+            fprintf(out, "  %s = or i64 0, 0\n", tag);
+          } else if (shift > 0u) {
+            fprintf(out, "  %s = lshr i64 %s, %u\n", tag, agg, shift);
+          } else {
+            fprintf(out, "  %s = or i64 %s, 0\n", tag, agg);
+          }
           char t32[32];
           new_temp(&E, t32, sizeof(t32));
           fprintf(out, "  %s = trunc i64 %s to i32\n", t32, tag);
@@ -2674,7 +2686,17 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         fprintf(out, "  %s = load %s, ptr %s\n", agg, ety, eslot);
         new_temp(&E, val, sizeof(val));
         if (packing != LANG_IR_ENUM_PACK_NONE) {
-          if (packing == LANG_IR_ENUM_PACK_BOOL || vtype == LIR_T_BOOL) {
+          unsigned pshift = lang_ir_enum_payload_shift(m, in->type, in->a,
+                                                       in->b);
+          if (pshift >= 64u) {
+            fprintf(out, "  %s = or i64 0, 0\n", agg);
+          } else if (pshift > 0u) {
+            char shifted[32];
+            new_temp(&E, shifted, sizeof(shifted));
+            fprintf(out, "  %s = lshr i64 %s, %u\n", shifted, agg, pshift);
+            snprintf(agg, sizeof(agg), "%s", shifted);
+          }
+          if (vtype == LIR_T_BOOL) {
             char masked[32];
             new_temp(&E, masked, sizeof(masked));
             fprintf(out, "  %s = and i64 %s, 1\n", masked, agg);

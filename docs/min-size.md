@@ -396,8 +396,11 @@ python3 tests/backend/test_min_size.py
   IR produced by earlier transforms/alternate consumers. It still provides
   full IR GC for consumers that hand it unfiltered IR.
 - Dead-stack cleanup removes only self-contained pure segments ending in
-  `POP`. It deliberately keeps arithmetic whose operands are unknown (it
-  could trap on overflow), division/remainder, casts, array/string bounds
+  `POP`. Known-constant integer comparisons, boolean `NOT`, integer bitwise
+  not/and/or/xor, and safe constant arithmetic extend the removable proof;
+  overflow/div-by-zero/zero-divisor cases still fail closed. It deliberately
+  keeps arithmetic whose operands are unknown (it could trap on overflow),
+  division/remainder with unknown/unsafe divisors, casts, array/string bounds
   checks, calls and all memory writes. It is not a general `-Oz` optimizer or
   constant-folding pass; non-trapping proofs beyond literal constants are left
   to earlier optimization passes.

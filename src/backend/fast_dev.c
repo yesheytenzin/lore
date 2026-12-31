@@ -270,6 +270,7 @@ typedef enum FastPatchKind {
   /* --- shifts by imm8 --- */                                               \
   X(SHL_RAX_IMM8, PATCH_IMM8, 3, 0x48, 0xC1, 0xE0, 0x00) \
   X(SHR_RAX_IMM8, PATCH_IMM8, 3, 0x48, 0xC1, 0xE8, 0x00) \
+  X(SHL_RCX_IMM8, PATCH_IMM8, 3, 0x48, 0xC1, 0xE1, 0x00) \
   X(SAR_RAX_IMM8, PATCH_IMM8, 3, 0x48, 0xC1, 0xF8, 0x00) \
   /* --- rbp-relative loads/stores --- */                                     \
   X(MOV_RBP_TO_RAX, PATCH_DISP32, 3, 0x48, 0x8B, 0x85, 0x00, 0x00, 0x00, 0x00) \
@@ -7826,18 +7827,24 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         int packing = lang_ir_enum_packing(mod, in->type);
         if (packing != LANG_IR_ENUM_PACK_NONE) {
           cache_drop(&g);
-          uint64_t base = packing == LANG_IR_ENUM_PACK_BOOL
-                              ? ((uint64_t)variant << 1)
-                              : ((uint64_t)variant << 32);
+          unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
+          uint64_t base = tshift >= 64u ? 0u
+                          : ((uint64_t)variant << tshift);
           fd_imm64(fd, TPL_MOV_IMM64_RAX, base);
-          if (payload == 1u) {
-            fd_disp(fd, TPL_MOV_RBP_TO_RCX, fn_slot_off(&g, d - 1u));
-            if (packing == LANG_IR_ENUM_PACK_BOOL ||
-                mod->types[in->type].variants[variant].payload_types[0] ==
-                    LIR_T_BOOL) {
+          for (uint32_t k = 0; k < payload; k++) {
+            uint32_t pt = mod->types[in->type]
+                              .variants[variant].payload_types[k];
+            unsigned pshift = lang_ir_enum_payload_shift(mod, in->type,
+                                                         variant, k);
+            emit_load_slot(&g, d - (size_t)payload + (size_t)k,
+                           TPL_MOV_RBP_TO_RCX);
+            if (pt == LIR_T_BOOL) {
               fd_imm32(fd, TPL_AND_RCX_IMM32, 1u);
             } else {
               fd_plain(fd, TPL_MOV_ECX_ECX);
+            }
+            if (pshift > 0u && pshift < 64u) {
+              fd_imm8(fd, TPL_SHL_RCX_IMM8, (uint8_t)pshift);
             }
             fd_plain(fd, TPL_OR_RAX_RCX);
           }
@@ -7864,10 +7871,13 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_ENUM_TAG: {
         int packing = lang_ir_enum_packing(mod, in->type);
         emit_load_slot_rax(&g, d - 1u);
-        if (packing == LANG_IR_ENUM_PACK_BOOL) {
-          fd_imm8(fd, TPL_SHR_RAX_IMM8, 1u);
-        } else if (packing == LANG_IR_ENUM_PACK_WORD32) {
-          fd_imm8(fd, TPL_SHR_RAX_IMM8, 32u);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
+          if (tshift >= 64u) {
+            fd_imm64(fd, TPL_MOV_IMM64_RAX, 0u);
+          } else if (tshift > 0u) {
+            fd_imm8(fd, TPL_SHR_RAX_IMM8, (uint8_t)tshift);
+          }
         } else {
           fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
           fd_plain(fd, TPL_MOVSXD_RAX_EAX);
@@ -7882,7 +7892,14 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           uint32_t pt = mod->types[in->type]
                             .variants[in->a]
                             .payload_types[in->b];
-          if (packing == LANG_IR_ENUM_PACK_BOOL || pt == LIR_T_BOOL) {
+          unsigned pshift = lang_ir_enum_payload_shift(mod, in->type,
+                                                       in->a, in->b);
+          if (pshift >= 64u) {
+            fd_imm64(fd, TPL_MOV_IMM64_RAX, 0u);
+          } else if (pshift > 0u) {
+            fd_imm8(fd, TPL_SHR_RAX_IMM8, (uint8_t)pshift);
+          }
+          if (pt == LIR_T_BOOL) {
             fd_imm32(fd, TPL_AND_RAX_IMM32, 1u);
           } else if (pt == LIR_T_I32) {
             fd_plain(fd, TPL_MOVSXD_RAX_EAX);
