@@ -22,6 +22,32 @@ static int alloc_stress(void) {
   enum { LIVE = 32, ROUNDS = 4000 };
   void *live[LIVE];
   uint64_t sizes[LIVE];
+  /* Coalescing check: three adjacent 4096-byte blocks free into one larger
+   * block that must satisfy a 12000-byte request at the first address. */
+  void *c0 = lang_rt_alloc(4096);
+  void *c1 = lang_rt_alloc(4096);
+  void *c2 = lang_rt_alloc(4096);
+  if (c0 == 0 || c1 == 0 || c2 == 0) {
+    return -4;
+  }
+  if ((uintptr_t)c1 != (uintptr_t)c0 + 4112u ||
+      (uintptr_t)c2 != (uintptr_t)c0 + 8224u) {
+    return -5;
+  }
+  lang_rt_free(c0);
+  lang_rt_free(c2);
+  lang_rt_free(c1);
+  void *merged = lang_rt_alloc(12000);
+  if (merged != c0) {
+    return -6;
+  }
+  ((unsigned char *)merged)[0] = 0xa5;
+  ((unsigned char *)merged)[11999] = 0x5a;
+  if (((unsigned char *)merged)[0] != 0xa5 ||
+      ((unsigned char *)merged)[11999] != 0x5a) {
+    return -7;
+  }
+  lang_rt_free(merged);
   for (int i = 0; i < LIVE; i++) {
     live[i] = 0;
     sizes[i] = 0;

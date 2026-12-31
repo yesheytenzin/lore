@@ -38,6 +38,8 @@
  * of 16 bytes); larger blocks use the first-fit overflow free list. */
 .equ HEAP_MAX_SMALL, 4096
 .equ HEAP_SMALL_CLASSES, 256
+.equ HEAP_FLAG_FREE, 1
+.equ HEAP_PREV_MASK, -16
 
 /* Linux errno values returned as negative int64 status codes. */
 .equ ERR_EINTR, 4
@@ -59,7 +61,7 @@
 /* Monotonic clock + cancellable wait polling constants. */
 .equ CLOCK_MONOTONIC, 1
 .equ TIMER_ABSTIME, 1
-.equ WAIT_POLL_NS, 1000000 /* 1 ms cancellation poll slice */
+.equ WAIT_POLL_NS, 250000 /* 250 us cancellation poll slice */
 
 /* Raw Linux clone(2) flags for a shared-VM OS thread with a private TLS. */
 .equ CLONE_VM, 0x00000100
@@ -127,20 +129,28 @@
 /* Handle tables: 65536 entries x {ptr, generation}.  Low 12 slot bits
  * keep the ABI v4/v5 encoding; upper 4 slot bits live in bits 43..46
  * above the 31-bit generation so base slots 0..4095 encode identically. */
-.equ MAX_HANDLES, 65536
+.equ INIT_HANDLES, 65536
+.equ MAX_HANDLES, 1048576
 .equ HANDLE_ENTRY_BYTES, 16
-.equ HANDLE_TABLE_BYTES, (MAX_HANDLES * HANDLE_ENTRY_BYTES)
+.equ HANDLE_DESC_BYTES, 32
+.equ HANDLE_DESC_ENTRIES, 0
+.equ HANDLE_DESC_CAP, 8
+.equ HANDLE_DESC_LOCK, 16
+.equ HANDLE_DESC_HINT, 24
 .equ HANDLE_SLOT_BITS, 12
 .equ HANDLE_BASE_SLOTS, (1 << HANDLE_SLOT_BITS)
 .equ HANDLE_SLOT_MASK, (HANDLE_BASE_SLOTS - 1)
 .equ HANDLE_EXT_SHIFT, 43
+.equ HANDLE_EXT2_SHIFT, 47
 .equ HANDLE_EXT_MASK, 15
 
-/* Bounded channel layout (allocated with lang_rt_alloc). */
+/* Bounded channel layout (allocated with lang_rt_alloc).  Lock-free Vyukov
+ * bounded MPMC ring of 32-byte {ptr,len,seq} slots; HEAD/TAIL monotonic
+ * claim counters; CHAN_ACTIVE synchronizes close with in-flight senders. */
 .equ CHAN_REF, 0
-.equ CHAN_LOCK, 8
 .equ CHAN_STATE, 12
 .equ CHAN_EPOCH, 16
+.equ CHAN_ACTIVE, 20
 .equ CHAN_COUNT, 24
 .equ CHAN_HEAD, 32
 .equ CHAN_TAIL, 40
@@ -149,7 +159,10 @@
 .equ CHAN_ELEM_SIZE, 64
 .equ CHAN_WAITERS, 72
 .equ CHAN_STRUCT_BYTES, 80
-.equ CHAN_SLOT_BYTES, 16
+.equ CHAN_SLOT_BYTES, 32
+.equ CHAN_SLOT_PTR, 0
+.equ CHAN_SLOT_LEN, 8
+.equ CHAN_SLOT_SEQ, 16
 
 /* Mutex layout (allocated with lang_rt_alloc). */
 .equ MUTEX_REF, 0
@@ -272,8 +285,6 @@
 .balign 4
 lang_rt_heap_lock:
     .zero 4
-lang_rt_handle_lock:
-    .zero 4
 lang_rt_tls_ready:
     .zero 4
 .balign 8
@@ -281,33 +292,33 @@ lang_rt_heap_cur:
     .zero 8
 lang_rt_heap_end:
     .zero 8
+lang_rt_heap_prev_total:
+    .zero 8
 lang_rt_free_head:
     .zero 8
 .balign 8
 lang_rt_free_small:
     .zero (HEAP_SMALL_CLASSES * 8)
-lang_rt_handle_hint:
-    .zero 8
 .balign 16
 lang_rt_main_tcb:
     .zero 4096
 .balign 8
 lang_rt_thread_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_task_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_chan_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_mutex_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_rwlock_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_cond_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_once_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_timer_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 .balign 4
 lang_rt_sched_lock:
     .zero 4
@@ -997,62 +1008,120 @@ ENDF lang_rt_memset
     cbnz w2, .Lref_inc
     ret
 
-/* Insert object (x1) into table (x0), caller initialized refcount = 1.
- * Returns handle >= 0 or -1 if table full. */
+/* Insert object (x1) into table descriptor (x0), caller initialized
+ * refcount = 1.  Dynamically allocates/grows the table under its own lock.
+ * Returns handle >= 0 or -1 on allocation/table-full failure. */
 .Lhandle_insert:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     stp x19, x20, [sp, #-16]!
     stp x21, x22, [sp, #-16]!
     stp x23, x24, [sp, #-16]!
-    mov x19, x0             /* table */
+    stp x25, x26, [sp, #-16]!
+    stp x27, x28, [sp, #-16]!
+    mov x19, x0             /* descriptor */
     mov x20, x1             /* object */
-    LOAD_ADDR x0, lang_rt_handle_lock
+    add x0, x19, #HANDLE_DESC_LOCK
     bl .Lspin_lock
-    LOAD_ADDR x1, lang_rt_handle_hint
-    ldr x21, [x1]
-    and x21, x21, #0xffff
-    mov x2, #0              /* scanned slots */
-.Lhi_loop:
-    cmp x2, #MAX_HANDLES
+    ldr x21, [x19, #HANDLE_DESC_ENTRIES]
+    cbnz x21, .Lhi_have_table
+    mov x22, #INIT_HANDLES
+    lsl x0, x22, #4
+    bl .Lmmap_zero
+    mov x1, #-4095
+    cmp x0, x1
     b.hs .Lhi_full
-    add x22, x19, x21, lsl #4
-    ldr x23, [x22]
-    cbz x23, .Lhi_found
-    add x21, x21, #1
-    and x21, x21, #0xffff
-    add x2, x2, #1
+    str x0, [x19, #HANDLE_DESC_ENTRIES]
+    str x22, [x19, #HANDLE_DESC_CAP]
+    str xzr, [x19, #HANDLE_DESC_HINT]
+    mov x21, x0
+.Lhi_have_table:
+    ldr x22, [x19, #HANDLE_DESC_CAP]
+    ldr x23, [x19, #HANDLE_DESC_HINT]
+    mov x24, #0
+.Lhi_loop:
+    cmp x24, x22
+    b.hs .Lhi_grow
+    add x0, x21, x23, lsl #4
+    ldr x1, [x0]
+    cbz x1, .Lhi_found
+    add x23, x23, #1
+    cmp x23, x22
+    b.lo .Lhi_next
+    mov x23, #0
+.Lhi_next:
+    add x24, x24, #1
     b .Lhi_loop
 .Lhi_found:
-    add x23, x21, #1
-    and x23, x23, #0xffff
-    LOAD_ADDR x1, lang_rt_handle_hint
-    str x23, [x1]
-    ldr x24, [x22, #8]      /* generation */
-    str x20, [x22]
-    mov x23, x24
-    lsl x23, x23, #HANDLE_SLOT_BITS
-    ubfx x24, x21, #0, #HANDLE_SLOT_BITS
-    orr x23, x23, x24       /* low 12 bits: slot[11:0] */
-    lsr x24, x21, #HANDLE_SLOT_BITS
-    lsl x24, x24, #HANDLE_EXT_SHIFT
-    orr x23, x23, x24       /* bits 43..46: slot[15:12] */
-    LOAD_ADDR x0, lang_rt_handle_lock
+    add x1, x23, #1
+    mov x2, #0
+    cmp x1, x22
+    csel x1, x1, x2, lo
+    str x1, [x19, #HANDLE_DESC_HINT]
+    ldr x2, [x0, #8]        /* generation */
+    str x20, [x0]
+    lsl x1, x2, #HANDLE_SLOT_BITS
+    and x2, x23, #HANDLE_SLOT_MASK
+    orr x1, x1, x2
+    ubfx x2, x23, #12, #4
+    lsl x2, x2, #HANDLE_EXT_SHIFT
+    orr x1, x1, x2
+    lsr x2, x23, #16
+    and x2, x2, #HANDLE_EXT_MASK
+    lsl x2, x2, #HANDLE_EXT2_SHIFT
+    orr x1, x1, x2
+    mov x25, x1
+    add x0, x19, #HANDLE_DESC_LOCK
     bl .Lspin_unlock
-    mov x0, x23
+    mov x0, x25
     b .Lhi_done
+.Lhi_grow:
+    cmp x22, #MAX_HANDLES
+    b.hs .Lhi_full
+    lsl x25, x22, #1        /* new capacity */
+    lsl x0, x25, #4
+    bl .Lmmap_zero
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Lhi_full
+    mov x26, x0             /* new entries */
+    /* copy old table (cap * 16 bytes) */
+    mov x3, x26
+    mov x4, x21
+    lsl x5, x22, #4
+    add x5, x4, x5
+.Lhi_copy:
+    ldr x6, [x4], #8
+    ldr x7, [x4], #8
+    str x6, [x3], #8
+    str x7, [x3], #8
+    cmp x4, x5
+    b.lo .Lhi_copy
+    mov x0, x21
+    lsl x1, x22, #4
+    bl .Lmunmap
+    str x26, [x19, #HANDLE_DESC_ENTRIES]
+    str x25, [x19, #HANDLE_DESC_CAP]
+    str xzr, [x19, #HANDLE_DESC_HINT]
+    mov x21, x26
+    mov x22, x25
+    mov x23, #0
+    mov x24, #0
+    b .Lhi_loop
 .Lhi_full:
-    LOAD_ADDR x0, lang_rt_handle_lock
+    add x0, x19, #HANDLE_DESC_LOCK
     bl .Lspin_unlock
     mov x0, #-1
 .Lhi_done:
+    ldp x27, x28, [sp], #16
+    ldp x25, x26, [sp], #16
     ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x19, x20, [sp], #16
     ldp x29, x30, [sp], #16
     ret
 
-/* Lookup handle (x0) in table (x1), acquire a temporary reference.
+/* Lookup handle (x0) in descriptor (x1), acquire a temporary reference.
  * Returns object pointer in x0 or 0 if invalid/stale. */
 .Lhandle_acquire:
     stp x29, x30, [sp, #-16]!
@@ -1061,32 +1130,39 @@ ENDF lang_rt_memset
     stp x21, x22, [sp, #-16]!
     stp x23, x24, [sp, #-16]!
     mov x19, x0             /* handle */
-    mov x20, x1             /* table */
+    mov x20, x1             /* descriptor */
     tbnz x19, #63, .Lha_invalid
-    lsr x24, x19, #47       /* reject tag bits above slot/gen fields */
+    lsr x24, x19, #51       /* reject tag bits above slot/gen fields */
     cbnz x24, .Lha_invalid
-    LOAD_ADDR x0, lang_rt_handle_lock
+    add x0, x20, #HANDLE_DESC_LOCK
     bl .Lspin_lock
-    ubfx x21, x19, #0, #HANDLE_SLOT_BITS
+    ldr x21, [x20, #HANDLE_DESC_ENTRIES]
+    cbz x21, .Lha_unlock_invalid
+    ubfx x23, x19, #0, #HANDLE_SLOT_BITS
     ubfx x24, x19, #HANDLE_EXT_SHIFT, #4
-    orr x21, x21, x24, lsl #HANDLE_SLOT_BITS
-    add x22, x20, x21, lsl #4
-    ldr x23, [x22]          /* object */
-    cbz x23, .Lha_unlock_invalid
-    lsr x24, x19, #HANDLE_SLOT_BITS
-    ubfx x24, x24, #0, #31  /* requested generation */
-    ldr x25, [x22, #8]
-    ubfx x25, x25, #0, #31
-    cmp x24, x25
+    orr x23, x23, x24, lsl #HANDLE_SLOT_BITS
+    ubfx x24, x19, #HANDLE_EXT2_SHIFT, #4
+    orr x23, x23, x24, lsl #16
+    ldr x24, [x20, #HANDLE_DESC_CAP]
+    cmp x23, x24
+    b.hs .Lha_unlock_invalid
+    add x0, x21, x23, lsl #4
+    ldr x22, [x0]           /* object */
+    cbz x22, .Lha_unlock_invalid
+    lsr x23, x19, #HANDLE_SLOT_BITS
+    ubfx x23, x23, #0, #31  /* requested generation */
+    ldr x24, [x0, #8]
+    ubfx x24, x24, #0, #31
+    cmp x23, x24
     b.ne .Lha_unlock_invalid
-    mov x0, x23
+    mov x0, x22
     bl .Lref_inc
-    LOAD_ADDR x0, lang_rt_handle_lock
+    add x0, x20, #HANDLE_DESC_LOCK
     bl .Lspin_unlock
-    mov x0, x23
+    mov x0, x22
     b .Lha_done
 .Lha_unlock_invalid:
-    LOAD_ADDR x0, lang_rt_handle_lock
+    add x0, x20, #HANDLE_DESC_LOCK
     bl .Lspin_unlock
 .Lha_invalid:
     mov x0, #0
@@ -1097,7 +1173,7 @@ ENDF lang_rt_memset
     ldp x29, x30, [sp], #16
     ret
 
-/* Unlink object (x2) from handle (x0) in table (x1).
+/* Unlink object (x2) from handle (x0) in descriptor (x1).
  * Returns 0 if removed, else -EINVAL. */
 .Lhandle_unlink:
     stp x29, x30, [sp, #-16]!
@@ -1109,34 +1185,41 @@ ENDF lang_rt_memset
     mov x20, x1
     mov x21, x2
     tbnz x19, #63, .Lhu_invalid
-    lsr x24, x19, #47
+    lsr x24, x19, #51
     cbnz x24, .Lhu_invalid
-    LOAD_ADDR x0, lang_rt_handle_lock
+    add x0, x20, #HANDLE_DESC_LOCK
     bl .Lspin_lock
-    ubfx x22, x19, #0, #HANDLE_SLOT_BITS
+    ldr x22, [x20, #HANDLE_DESC_ENTRIES]
+    cbz x22, .Lhu_unlock_invalid
+    ubfx x23, x19, #0, #HANDLE_SLOT_BITS
     ubfx x24, x19, #HANDLE_EXT_SHIFT, #4
-    orr x22, x22, x24, lsl #HANDLE_SLOT_BITS
-    add x22, x20, x22, lsl #4
-    ldr x23, [x22]
-    cmp x23, x21
+    orr x23, x23, x24, lsl #HANDLE_SLOT_BITS
+    ubfx x24, x19, #HANDLE_EXT2_SHIFT, #4
+    orr x23, x23, x24, lsl #16
+    ldr x24, [x20, #HANDLE_DESC_CAP]
+    cmp x23, x24
+    b.hs .Lhu_unlock_invalid
+    add x24, x22, x23, lsl #4
+    ldr x3, [x24]
+    cmp x3, x21
     b.ne .Lhu_unlock_invalid
-    lsr x24, x19, #HANDLE_SLOT_BITS
-    ubfx x24, x24, #0, #31
-    ldr x25, [x22, #8]
-    ubfx x25, x25, #0, #31
-    cmp x24, x25
-    b.ne .Lhu_unlock_invalid
-    str xzr, [x22]
-    ldr x23, [x22, #8]
-    add x23, x23, #1
+    lsr x23, x19, #HANDLE_SLOT_BITS
     ubfx x23, x23, #0, #31
-    str x23, [x22, #8]
-    LOAD_ADDR x0, lang_rt_handle_lock
+    ldr x3, [x24, #8]
+    ubfx x3, x3, #0, #31
+    cmp x23, x3
+    b.ne .Lhu_unlock_invalid
+    str xzr, [x24]
+    ldr x3, [x24, #8]
+    add x3, x3, #1
+    ubfx x3, x3, #0, #31
+    str x3, [x24, #8]
+    add x0, x20, #HANDLE_DESC_LOCK
     bl .Lspin_unlock
     mov x0, #0
     b .Lhu_done
 .Lhu_unlock_invalid:
-    LOAD_ADDR x0, lang_rt_handle_lock
+    add x0, x20, #HANDLE_DESC_LOCK
     bl .Lspin_unlock
 .Lhu_invalid:
     mov x0, #-ERR_EINVAL
@@ -1170,7 +1253,11 @@ DEFUN lang_rt_alloc
     ret
 ENDF lang_rt_alloc
 
-/* Internal unlocked allocator core; caller holds lang_rt_heap_lock. */
+/* Internal unlocked allocator core; caller holds lang_rt_heap_lock.
+ * Boundary-tagged blocks (capacity at -16; prev_total|HEAP_FLAG_FREE at -8;
+ * free links at payload+0/+8) with a 16-byte sentinel header at heap_end,
+ * mirroring the x86-64 coalescing allocator.
+ */
 .Lalloc_core:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
@@ -1178,6 +1265,7 @@ ENDF lang_rt_alloc
     stp x21, x22, [sp, #-16]!
     stp x23, x24, [sp, #-16]!
     stp x25, x26, [sp, #-16]!
+    stp x27, x28, [sp, #-16]!
     mov x19, x0
     cbnz x19, .Lalloc_nonzero
     mov x19, #16
@@ -1191,12 +1279,10 @@ ENDF lang_rt_alloc
     adds x2, x1, #16
     b.cs .Lalloc_fail
     mov x20, x2             /* total block bytes */
-    /* Small requests: exact size-class bucket, then scan upward for the
-     * nearest non-empty class and split any excess off the block. */
     cmp x19, #HEAP_MAX_SMALL
     b.hi .Lalloc_large_search
     lsr x21, x19, #4
-    sub x21, x21, #1        /* class = capacity/16 - 1 */
+    sub x21, x21, #1
     LOAD_ADDR x22, lang_rt_free_small
 .Lalloc_small_scan:
     cmp x21, #HEAP_SMALL_CLASSES
@@ -1208,20 +1294,34 @@ ENDF lang_rt_alloc
 .Lalloc_small_take:
     ldr x24, [x23]
     str x24, [x22, x21, lsl #3]
+    cbz x24, .Lsmall_take_linked
+    str xzr, [x24, #8]
+.Lsmall_take_linked:
     ldur x25, [x23, #-16]
     sub x26, x25, x19       /* excess capacity */
     cmp x26, #32
     b.lo .Lalloc_return_block
-    sub x26, x26, #16
-    str x19, [x23, #-16]
-    add x0, x23, x19        /* split remainder payload */
-    add x0, x0, #16
-    stur x26, [x0, #-16]
-    str xzr, [x0, #8]
+    sub x26, x26, #16       /* remainder capacity */
+    stur x19, [x23, #-16]
+    ldur x0, [x23, #-8]
+    and x0, x0, #-2
+    stur x0, [x23, #-8]
+    mov x27, x23
+    add x0, x23, x19        /* remainder header */
+    add x28, x0, #16        /* remainder payload */
+    str x26, [x0]
+    add x1, x19, #16
+    str x1, [x0, #8]
+    add x4, x28, x26        /* following header */
+    ldr x5, [x4, #8]
+    and x5, x5, #15
+    add x6, x26, #16
+    orr x5, x5, x6
+    str x5, [x4, #8]
+    mov x0, x28
     bl .Lfree_insert_core
-    mov x0, x23
+    mov x0, x27
     b .Lalloc_ret
-    /* Large requests: first-fit search of the overflow free list. */
 .Lalloc_large_search:
     LOAD_ADDR x21, lang_rt_free_head
     ldr x22, [x21]
@@ -1230,27 +1330,51 @@ ENDF lang_rt_alloc
     ldur x23, [x22, #-16]
     cmp x23, x19
     b.hs .Lalloc_take
-    mov x21, x22
+    mov x21, x22            /* link slot now &prev->next */
     ldr x22, [x22]
     b .Lalloc_search
 .Lalloc_take:
-    mov x23, x22
     ldr x24, [x22]
     str x24, [x21]
+    cbz x24, .Ltake_unlinked
+    LOAD_ADDR x25, lang_rt_free_head
+    cmp x21, x25
+    b.eq .Ltake_zero_prev
+    str x21, [x24, #8]
+    b .Ltake_unlinked
+.Ltake_zero_prev:
+    str xzr, [x24, #8]
+.Ltake_unlinked:
+    mov x23, x22
     ldur x25, [x23, #-16]
     sub x26, x25, x19
     cmp x26, #32
     b.lo .Lalloc_return_block
     sub x26, x26, #16
-    str x19, [x23, #-16]
+    stur x19, [x23, #-16]
+    ldur x0, [x23, #-8]
+    and x0, x0, #-2
+    stur x0, [x23, #-8]
+    mov x27, x23
     add x0, x23, x19
-    add x0, x0, #16
-    stur x26, [x0, #-16]
-    str xzr, [x0, #8]
+    add x28, x0, #16
+    str x26, [x0]
+    add x1, x19, #16
+    str x1, [x0, #8]
+    add x4, x28, x26
+    ldr x5, [x4, #8]
+    and x5, x5, #15
+    add x6, x26, #16
+    orr x5, x5, x6
+    str x5, [x4, #8]
+    mov x0, x28
     bl .Lfree_insert_core
-    mov x0, x23
+    mov x0, x27
     b .Lalloc_ret
 .Lalloc_return_block:
+    ldur x0, [x23, #-8]
+    and x0, x0, #-2
+    stur x0, [x23, #-8]
     mov x0, x23
     b .Lalloc_ret
 .Lalloc_bump:
@@ -1263,12 +1387,17 @@ ENDF lang_rt_alloc
     cmp x24, x23
     b.hi .Lalloc_newchunk
     str x24, [x21]
+    ldr x26, [x22, #8]      /* boundary sentinel prev_total */
     str x19, [x22]
-    str xzr, [x22, #8]
+    str x26, [x22, #8]
+    str xzr, [x24]          /* new zero-cap boundary sentinel */
+    str x20, [x24, #8]
     add x0, x22, #16
     b .Lalloc_ret
 .Lalloc_newchunk:
-    adds x25, x20, #(PAGE_BYTES - 1)
+    adds x25, x20, #16
+    b.cs .Lalloc_fail
+    adds x25, x25, #(PAGE_BYTES - 1)
     b.cs .Lalloc_fail
     mov x26, #-PAGE_BYTES
     and x25, x25, x26
@@ -1291,15 +1420,22 @@ ENDF lang_rt_alloc
     LOAD_ADDR x21, lang_rt_heap_cur
     str x24, [x21]
     add x24, x22, x25
+    sub x24, x24, #16       /* sentinel header */
     LOAD_ADDR x21, lang_rt_heap_end
     str x24, [x21]
     str x19, [x22]
     str xzr, [x22, #8]
+    str xzr, [x24]
+    str x20, [x24, #8]
+    add x1, x22, x20
+    str xzr, [x1]           /* boundary sentinel at new bump frontier */
+    str x20, [x1, #8]
     add x0, x22, #16
     b .Lalloc_ret
 .Lalloc_fail:
     mov x0, #0
 .Lalloc_ret:
+    ldp x27, x28, [sp], #16
     ldp x25, x26, [sp], #16
     ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16
@@ -1326,27 +1462,113 @@ DEFUN lang_rt_free
     ret
 ENDF lang_rt_free
 
-.Lfree_core:
-    cbz x0, .Lfree_ret
-/* .Lfree_insert_core: insert payload (x0) into the segregated free lists.
- * Caller holds lang_rt_heap_lock.  Clobbers x1, x2, x3 only. */
+/* .Lfree_unlink_core: remove free payload x0 from its list.  Clobbers x1-x3. */
+.Lfree_unlink_core:
+    ldur x1, [x0, #-16]
+    LOAD_ADDR x2, lang_rt_free_head
+    cmp x1, #HEAP_MAX_SMALL
+    b.hi .Lfu_have_head
+    lsr x1, x1, #4
+    sub x1, x1, #1
+    LOAD_ADDR x2, lang_rt_free_small
+    add x2, x2, x1, lsl #3
+.Lfu_have_head:
+    ldr x1, [x0, #8]        /* prev */
+    ldr x3, [x0]            /* next */
+    cbz x1, .Lfu_head
+    str x3, [x1]
+    b .Lfu_next
+.Lfu_head:
+    str x3, [x2]
+.Lfu_next:
+    cbz x3, .Lfu_done
+    str x1, [x3, #8]
+.Lfu_done:
+    str xzr, [x0]
+    str xzr, [x0, #8]
+    ret
+
+/* .Lfree_insert_core: insert payload x0 into free lists.  Clobbers x1-x3. */
 .Lfree_insert_core:
+    ldur x1, [x0, #-8]
+    orr x1, x1, #HEAP_FLAG_FREE
+    stur x1, [x0, #-8]
     ldur x1, [x0, #-16]
     cmp x1, #HEAP_MAX_SMALL
     b.hi .Lfree_insert_large
     lsr x1, x1, #4
     sub x1, x1, #1
     LOAD_ADDR x2, lang_rt_free_small
-    ldr x3, [x2, x1, lsl #3]
-    str x3, [x0]
-    str x0, [x2, x1, lsl #3]
-    ret
+    add x2, x2, x1, lsl #3
+    b .Lfi_link
 .Lfree_insert_large:
     LOAD_ADDR x2, lang_rt_free_head
+.Lfi_link:
     ldr x3, [x2]
     str x3, [x0]
+    str xzr, [x0, #8]
+    cbz x3, .Lfi_store
+    str x0, [x3, #8]
+.Lfi_store:
     str x0, [x2]
+    ret
 .Lfree_ret:
+    ret
+
+/* .Lfree_core: coalesce payload x0 with free neighbours then insert. */
+.Lfree_core:
+    cbz x0, .Lfree_ret
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    mov x19, x0             /* current payload */
+    ldur x20, [x19, #-16]   /* capacity */
+    ldur x21, [x19, #-8]    /* flags | prev_total */
+    and x22, x21, #HEAP_PREV_MASK
+    cbz x22, .Lfc_check_next
+    sub x23, x19, x22       /* prev payload */
+    ldur x24, [x23, #-8]
+    tst x24, #HEAP_FLAG_FREE
+    b.eq .Lfc_check_next
+    mov x0, x23
+    bl .Lfree_unlink_core
+    mov x19, x23
+    ldur x24, [x19, #-16]
+    add x20, x24, x20
+    add x20, x20, #16
+    ldur x21, [x19, #-8]
+.Lfc_check_next:
+    add x23, x19, x20       /* next header */
+    ldr x24, [x23]
+    cbz x24, .Lfc_finish
+    ldur x25, [x23, #8]
+    tst x25, #HEAP_FLAG_FREE
+    b.eq .Lfc_finish
+    add x0, x23, #16
+    bl .Lfree_unlink_core
+    add x20, x20, x24
+    add x20, x20, #16
+    b .Lfc_check_next
+.Lfc_finish:
+    and x21, x21, #HEAP_PREV_MASK
+    str x20, [x19, #-16]
+    str x21, [x19, #-8]
+    add x23, x19, x20       /* following header */
+    ldr x24, [x23, #8]
+    and x24, x24, #15
+    add x25, x20, #16
+    orr x24, x24, x25
+    str x24, [x23, #8]
+    mov x0, x19
+    bl .Lfree_insert_core
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
     ret
 
 /* void *lang_rt_realloc(void *ptr, uint64_t size) */
@@ -2124,6 +2346,20 @@ ENDF lang_rt_futex_wake
     mov w0, w5
     ret
 
+/* Internal 64-bit CAS helper: x0=ptr, x1=expected, x2=desired -> x0=old */
+.Lcas64:
+    mov x3, x0
+    mov x4, x1
+.Lcas64_loop:
+    ldaxr x5, [x3]
+    cmp x5, x4
+    b.ne .Lcas64_done
+    stlxr w6, x2, [x3]
+    cbnz w6, .Lcas64_loop
+.Lcas64_done:
+    mov x0, x5
+    ret
+
 /* Internal 32-bit atomic exchange: x0=ptr, w1=val -> w0=old */
 .Lxchg32:
     mov x3, x0
@@ -2435,9 +2671,9 @@ ENDF lang_rt_chan_create_typed
     mov x21, x0
     mov x1, #1
     str x1, [x21, #OBJ_REF]
-    str wzr, [x21, #CHAN_LOCK]
     str wzr, [x21, #CHAN_STATE]
     str wzr, [x21, #CHAN_EPOCH]
+    str wzr, [x21, #CHAN_ACTIVE]
     str xzr, [x21, #CHAN_COUNT]
     str xzr, [x21, #CHAN_HEAD]
     str xzr, [x21, #CHAN_TAIL]
@@ -2446,10 +2682,21 @@ ENDF lang_rt_chan_create_typed
     str x20, [x21, #CHAN_ELEM_SIZE]
     str wzr, [x21, #CHAN_WAITERS]
     mov x0, x19
-    lsl x0, x0, #4
+    lsl x0, x0, #5
     bl lang_rt_alloc
     cbz x0, .Lcc_slots_nomem
     str x0, [x21, #CHAN_SLOTS]
+    mov x1, #0
+.Lcc_init_slots:
+    cmp x1, x19
+    b.hs .Lcc_slots_ready
+    mov x2, x1
+    lsl x2, x2, #5
+    add x2, x0, x2
+    str x1, [x2, #CHAN_SLOT_SEQ]
+    add x1, x1, #1
+    b .Lcc_init_slots
+.Lcc_slots_ready:
     LOAD_ADDR x0, lang_rt_chan_handles
     mov x1, x21
     bl .Lhandle_insert
@@ -2523,6 +2770,24 @@ DEFUN lang_rt_chan_try_send
     b .Lchan_send_impl
 ENDF lang_rt_chan_try_send
 
+/* Atomic epoch bump + futex wake-all if waiters are present.
+ * x0 = chan; preserves callee-saved registers. */
+.Lchan_bump_wake:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    add x0, x19, #CHAN_EPOCH
+    bl .Latomic_inc32
+    ldr w0, [x19, #CHAN_WAITERS]
+    cbz w0, .Lcbw_done
+    add x0, x19, #CHAN_EPOCH
+    bl .Lfutex_wake_all
+.Lcbw_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
 /* Common send: x0=chan, x1=value, x2=size, w3=nonblock, x4=timeout_ns. */
 .Lchan_send_impl:
     stp x29, x30, [sp, #-16]!
@@ -2553,20 +2818,18 @@ ENDF lang_rt_chan_try_send
     tbnz x0, #63, .Lcs_badtime
     mov x23, x0
     mov x24, #0
+    mov x25, #0
 .Lcs_loop:
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_lock
     ldr w0, [x19, #CHAN_STATE]
     cbnz w0, .Lcs_closed
-    ldr x1, [x19, #CHAN_COUNT]
-    ldr x2, [x19, #CHAN_CAP]
-    cmp x1, x2
+    cbz x21, .Lcs_attempt
+    cbnz x25, .Lcs_attempt
+    ldr x26, [x19, #CHAN_HEAD]
+    ldr x27, [x19, #CHAN_TAIL]
+    sub x26, x26, x27
+    ldr x27, [x19, #CHAN_CAP]
+    cmp x26, x27
     b.hs .Lcs_full
-    /* Space available: prepare/allocate the payload outside CHAN_LOCK so
-     * the heap lock is never nested inside the channel lock. */
-    cbz x21, .Lcs_zero_msg
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
     mov x0, x21
     bl lang_rt_alloc
     cbz x0, .Lcs_nomem
@@ -2575,93 +2838,81 @@ ENDF lang_rt_chan_try_send
     mov x1, x20
     mov x2, x21
     bl lang_rt_memcpy
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_lock
+.Lcs_attempt:
+    add x0, x19, #CHAN_ACTIVE
+    bl .Latomic_inc32
+    dmb ish
     ldr w0, [x19, #CHAN_STATE]
-    cbnz w0, .Lcs_closed_msg
-    ldr x1, [x19, #CHAN_COUNT]
-    ldr x2, [x19, #CHAN_CAP]
-    cmp x1, x2
-    b.hs .Lcs_full_msg
-    b .Lcs_enqueue
-.Lcs_zero_msg:
+    cbnz w0, .Lcs_attempt_closed
+.Lcs_prod_retry:
+    add x4, x19, #CHAN_HEAD
+    ldar x26, [x4]                /* production position */
+    ldr x1, [x19, #CHAN_CAP]
+    udiv x2, x26, x1
+    msub x2, x2, x1, x26          /* pos % cap */
+    ldr x3, [x19, #CHAN_SLOTS]
+    add x27, x3, x2, lsl #5       /* slot */
+    add x4, x27, #CHAN_SLOT_SEQ
+    ldar x3, [x4]
+    subs x4, x3, x26
+    cbz x4, .Lcs_claim
+    b.mi .Lcs_claim_full
+    b .Lcs_prod_retry
+.Lcs_claim:
+    mov x1, x26
+    add x2, x26, #1
+    add x0, x19, #CHAN_HEAD
+    bl .Lcas64
+    cmp x0, x26
+    b.ne .Lcs_prod_retry
+    str x25, [x27, #CHAN_SLOT_PTR]
+    str x21, [x27, #CHAN_SLOT_LEN]
+    add x0, x26, #1
+    add x3, x27, #CHAN_SLOT_SEQ
+    stlr x0, [x3]                  /* release slot */
     mov x25, #0
-.Lcs_enqueue:
-    ldr x26, [x19, #CHAN_TAIL]
-    ldr x27, [x19, #CHAN_SLOTS]
-    add x27, x27, x26, lsl #4
-    str x25, [x27]
-    str x21, [x27, #8]
-    add x26, x26, #1
-    ldr x2, [x19, #CHAN_CAP]
-    cmp x26, x2
-    b.lo .Lcs_tail_ok
-    mov x26, #0
-.Lcs_tail_ok:
-    str x26, [x19, #CHAN_TAIL]
-    ldr x1, [x19, #CHAN_COUNT]
-    add x1, x1, #1
-    str x1, [x19, #CHAN_COUNT]
-    ldr w0, [x19, #CHAN_EPOCH]
-    add w0, w0, #1
-    str w0, [x19, #CHAN_EPOCH]
-    ldr w28, [x19, #CHAN_WAITERS]
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
-    cbz w28, .Lcs_no_wake
-    add x0, x19, #CHAN_EPOCH
-    bl .Lfutex_wake_all
-.Lcs_no_wake:
+    add x0, x19, #CHAN_ACTIVE
+    bl .Latomic_dec32
+    mov x0, x19
+    bl .Lchan_bump_wake
     mov x24, #0
     b .Lcs_release
+.Lcs_claim_full:
+    add x0, x19, #CHAN_ACTIVE
+    bl .Latomic_dec32
 .Lcs_full:
     cbz w22, .Lcs_full_block
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
     mov x24, #-ERR_EAGAIN
-    b .Lcs_release
+    b .Lcs_free_fail
 .Lcs_full_block:
-    ldr w25, [x19, #CHAN_EPOCH]
-    ldr w1, [x19, #CHAN_WAITERS]
-    add w1, w1, #1
-    str w1, [x19, #CHAN_WAITERS]
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
+    ldr w0, [x19, #CHAN_STATE]
+    cbnz w0, .Lcs_closed
+    ldr w26, [x19, #CHAN_EPOCH]
+    add x0, x19, #CHAN_WAITERS
+    bl .Latomic_inc32
     add x0, x19, #CHAN_EPOCH
-    mov w1, w25
+    mov w1, w26
     mov x2, x23
     mov w3, #1
     bl .Lwait_deadline
-    mov x24, x0
+    mov x26, x0
     add x0, x19, #CHAN_WAITERS
     bl .Latomic_dec32
-    cbz x24, .Lcs_loop
-    b .Lcs_release
-.Lcs_closed:
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
-    mov x24, #-ERR_EPIPE
-    b .Lcs_release
-.Lcs_full_msg:
-    cbz w22, .Lcs_full_msg_block
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
-    mov x0, x25
-    bl lang_rt_free
-    mov x24, #-ERR_EAGAIN
-    b .Lcs_release
-.Lcs_full_msg_block:
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
-    mov x0, x25
-    bl lang_rt_free
+    cbnz x26, .Lcs_wait_fail
     b .Lcs_loop
-.Lcs_closed_msg:
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
+.Lcs_wait_fail:
+    mov x24, x26
+    b .Lcs_free_fail
+.Lcs_attempt_closed:
+    add x0, x19, #CHAN_ACTIVE
+    bl .Latomic_dec32
+.Lcs_closed:
+    mov x24, #-ERR_EPIPE
+.Lcs_free_fail:
+    cbz x25, .Lcs_release
     mov x0, x25
     bl lang_rt_free
-    mov x24, #-ERR_EPIPE
+    mov x25, #0
     b .Lcs_release
 .Lcs_nomem:
     mov x24, #-ERR_ENOMEM
@@ -2743,37 +2994,37 @@ ENDF lang_rt_chan_try_recv
     mov x23, x0
     mov x24, #0
 .Lcr_loop:
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_lock
-    ldr x1, [x19, #CHAN_COUNT]
-    cbz x1, .Lcr_empty
-    ldr x26, [x19, #CHAN_HEAD]
-    ldr x27, [x19, #CHAN_SLOTS]
-    add x27, x27, x26, lsl #4
-    ldr x25, [x27]
-    ldr x28, [x27, #8]
+    add x4, x19, #CHAN_TAIL
+    ldar x26, [x4]                /* consumption position */
+    ldr x1, [x19, #CHAN_CAP]
+    udiv x2, x26, x1
+    msub x2, x2, x1, x26
+    ldr x3, [x19, #CHAN_SLOTS]
+    add x27, x3, x2, lsl #5
+    add x4, x27, #CHAN_SLOT_SEQ
+    ldar x3, [x4]
+    add x4, x26, #1
+    subs x5, x3, x4
+    cbz x5, .Lcr_consume
+    b.mi .Lcr_empty
+    b .Lcr_loop
+.Lcr_consume:
+    ldr x28, [x27, #CHAN_SLOT_LEN]
     cmp x28, x21
     b.ne .Lcr_mismatch
-    add x26, x26, #1
-    ldr x2, [x19, #CHAN_CAP]
-    cmp x26, x2
-    b.lo .Lcr_head_ok
-    mov x26, #0
-.Lcr_head_ok:
-    str x26, [x19, #CHAN_HEAD]
-    ldr x1, [x19, #CHAN_COUNT]
-    sub x1, x1, #1
-    str x1, [x19, #CHAN_COUNT]
-    ldr w0, [x19, #CHAN_EPOCH]
-    add w0, w0, #1
-    str w0, [x19, #CHAN_EPOCH]
-    ldr w28, [x19, #CHAN_WAITERS]
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
-    cbz w28, .Lcr_no_wake
-    add x0, x19, #CHAN_EPOCH
-    bl .Lfutex_wake_all
-.Lcr_no_wake:
+    mov x1, x26
+    add x2, x26, #1
+    add x0, x19, #CHAN_TAIL
+    bl .Lcas64
+    cmp x0, x26
+    b.ne .Lcr_loop
+    ldr x25, [x27, #CHAN_SLOT_PTR]
+    ldr x0, [x19, #CHAN_CAP]
+    add x0, x26, x0
+    add x3, x27, #CHAN_SLOT_SEQ
+    stlr x0, [x3]
+    mov x0, x19
+    bl .Lchan_bump_wake
     cbz x21, .Lcr_after_copy
     mov x0, x20
     mov x1, x25
@@ -2790,35 +3041,27 @@ ENDF lang_rt_chan_try_recv
     ldr w0, [x19, #CHAN_STATE]
     cbnz w0, .Lcr_closed_empty
     cbnz w22, .Lcr_empty_nonblock
-    ldr w25, [x19, #CHAN_EPOCH]
-    ldr w1, [x19, #CHAN_WAITERS]
-    add w1, w1, #1
-    str w1, [x19, #CHAN_WAITERS]
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
+    ldr w26, [x19, #CHAN_EPOCH]
+    add x0, x19, #CHAN_WAITERS
+    bl .Latomic_inc32
     add x0, x19, #CHAN_EPOCH
-    mov w1, w25
+    mov w1, w26
     mov x2, x23
     mov w3, #1
     bl .Lwait_deadline
-    mov x24, x0
+    mov x26, x0
     add x0, x19, #CHAN_WAITERS
     bl .Latomic_dec32
-    cbz x24, .Lcr_loop
+    cbz x26, .Lcr_loop
+    mov x24, x26
     b .Lcr_release
 .Lcr_empty_nonblock:
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
     mov x24, #-ERR_EAGAIN
     b .Lcr_release
 .Lcr_closed_empty:
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
     mov x24, #-ERR_ENODATA
     b .Lcr_release
 .Lcr_mismatch:
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
     mov x24, #-ERR_EINVAL
     b .Lcr_release
 .Lcr_badsize:
@@ -2855,20 +3098,18 @@ DEFUN lang_rt_chan_close
     bl .Lhandle_acquire
     cbz x0, .Lch_invalid
     mov x19, x0
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_lock
+    add x0, x19, #CHAN_STATE
     mov w1, #1
-    str w1, [x19, #CHAN_STATE]
-    ldr w1, [x19, #CHAN_EPOCH]
-    add w1, w1, #1
-    str w1, [x19, #CHAN_EPOCH]
-    ldr w20, [x19, #CHAN_WAITERS]
-    add x0, x19, #CHAN_LOCK
-    bl .Lspin_unlock
-    cbz w20, .Lch_no_wake
-    add x0, x19, #CHAN_EPOCH
-    bl .Lfutex_wake_all
-.Lch_no_wake:
+    bl .Lxchg32
+    dmb ish
+.Lch_wait_active:
+    ldr w0, [x19, #CHAN_ACTIVE]
+    cbz w0, .Lch_active_drained
+    yield
+    b .Lch_wait_active
+.Lch_active_drained:
+    mov x0, x19
+    bl .Lchan_bump_wake
     mov x0, x19
     LOAD_ADDR x1, .Lfree_chan_obj
     bl .Lobj_release
@@ -2895,36 +3136,44 @@ DEFUN lang_rt_chan_destroy
     bl .Lhandle_acquire
     cbz x0, .Lcd_inval
     mov x20, x0             /* object */
-    add x0, x20, #CHAN_LOCK
-    bl .Lspin_lock
     ldr w1, [x20, #CHAN_STATE]
     cmp w1, #1
     b.ne .Lcd_busy
-    ldr x22, [x20, #CHAN_COUNT]
-.Lcd_drain:
-    cbz x22, .Lcd_drained
-    ldr x23, [x20, #CHAN_HEAD]
-    ldr x24, [x20, #CHAN_SLOTS]
-    add x24, x24, x23, lsl #4
-    ldr x0, [x24]
-    add x23, x23, #1
+.Lcd_wait_active:
+    ldr w1, [x20, #CHAN_ACTIVE]
+    cbz w1, .Lcd_drain_loop
+    yield
+    b .Lcd_wait_active
+.Lcd_drain_loop:
+    add x4, x20, #CHAN_TAIL
+    ldar x22, [x4]
     ldr x1, [x20, #CHAN_CAP]
-    cmp x23, x1
-    b.lo .Lcd_head_ok
-    mov x23, #0
-.Lcd_head_ok:
-    str x23, [x20, #CHAN_HEAD]
-    ldr x1, [x20, #CHAN_COUNT]
-    sub x1, x1, #1
-    str x1, [x20, #CHAN_COUNT]
-    cbz x0, .Lcd_nofree
+    udiv x2, x22, x1
+    msub x2, x2, x1, x22
+    ldr x3, [x20, #CHAN_SLOTS]
+    add x23, x3, x2, lsl #5
+    add x4, x23, #CHAN_SLOT_SEQ
+    ldar x3, [x4]
+    add x4, x22, #1
+    sub x3, x3, x4
+    tbnz x3, #63, .Lcd_drained
+    cbnz x3, .Lcd_drain_loop
+    mov x1, x22
+    add x2, x22, #1
+    add x0, x20, #CHAN_TAIL
+    bl .Lcas64
+    cmp x0, x22
+    b.ne .Lcd_drain_loop
+    ldr x24, [x23, #CHAN_SLOT_PTR]
+    ldr x0, [x20, #CHAN_CAP]
+    add x0, x22, x0
+    add x3, x23, #CHAN_SLOT_SEQ
+    stlr x0, [x3]
+    cbz x24, .Lcd_drain_loop
+    mov x0, x24
     bl lang_rt_free
-.Lcd_nofree:
-    sub x22, x22, #1
-    b .Lcd_drain
+    b .Lcd_drain_loop
 .Lcd_drained:
-    add x0, x20, #CHAN_LOCK
-    bl .Lspin_unlock
     mov x0, x19
     LOAD_ADDR x1, lang_rt_chan_handles
     mov x2, x20
@@ -2939,8 +3188,6 @@ DEFUN lang_rt_chan_destroy
     mov x21, #0
     b .Lcd_done
 .Lcd_busy:
-    add x0, x20, #CHAN_LOCK
-    bl .Lspin_unlock
     mov x21, #-ERR_EBUSY
     b .Lcd_release_op
 .Lcd_unlink_failed:

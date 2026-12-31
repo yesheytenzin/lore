@@ -53,7 +53,8 @@
  *     bits 12..42 a 31-bit per-slot generation counter, and bits 43..46
  *     hold slot[15:12] for the extended slots 4096..65535 (base slots
  *     0..4095 encode exactly as in v4).  Stale handles never alias reused
- *     slots; negative results are Linux errno values (e.g. -22 = -EINVAL,
+ *     slots dynamically grown up to 1048576; negative results are Linux
+ *     errno values (e.g. -22 = -EINVAL,
  *     -110 = -ETIMEDOUT, -125 = -ECANCELED).
  *   - Handle-table lookups take an internal table lock and acquire a
  *     temporary reference on the object; destroy/join unlink the slot and
@@ -80,10 +81,14 @@ extern "C" {
 #define LANG_RT_ABI_VERSION_MAJOR 5u
 #define LANG_RT_ABI_VERSION_MINOR 0u
 
-/* Maximum live handles per concurrency subsystem.  The base 4096 slots keep
- * the v4 12-bit slot encoding; slots 4096..65535 extend it compatibly using
- * tag bits 43..46 above the 31-bit generation (handles are opaque). */
+/* Initial handle-table capacity per concurrency subsystem; tables grow
+ * dynamically on demand up to LANG_RT_HANDLE_MAX_SLOTS.  The base 4096 slots
+ * keep the v4 12-bit slot encoding; slots 4096..65535 use tag bits 43..46
+ * above the 31-bit generation, and slots 65536..1048575 use bits 47..50
+ * (handles remain opaque non-negative 64-bit tokens and old handles decode
+ * unchanged). */
 #define LANG_RT_HANDLE_SLOTS 65536u
+#define LANG_RT_HANDLE_MAX_SLOTS 1048576u
 #define LANG_RT_HANDLE_BASE_SLOTS 4096u
 
 /* ABI v5 bounded task scheduler defaults/limits and stats layout size. */

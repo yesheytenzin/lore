@@ -144,26 +144,33 @@ Linux errno values (e.g. `-22` = `-EINVAL`, `-110` = `-ETIMEDOUT`, `-125` =
 ## Handle tables, generations, and object lifetime
 
 Each concurrency subsystem (threads, tasks, mutexes, channels, RwLocks,
-condvars, once, timers) has a fixed 65536-entry handle table
-(`LANG_RT_HANDLE_SLOTS`; `LANG_RT_HANDLE_BASE_SLOTS` is 4096).
-Each entry is `{object pointer, generation}`. All handle-backed objects
-start with a 64-bit atomic reference count at offset 0; a live table entry
-owns one reference.
+condvars, once, timers) has its own descriptor-protected handle table
+starting at 65536 entries (`LANG_RT_HANDLE_SLOTS`;
+`LANG_RT_HANDLE_BASE_SLOTS` is 4096) and growing dynamically by doubling up
+to `LANG_RT_HANDLE_MAX_SLOTS` (1048576) when full. Each entry is
+`{object pointer, generation}`. All handle-backed objects start with a
+64-bit atomic reference count at offset 0; a live table entry owns one
+reference.
 
 - Lookup (`lock`/`trylock`/`unlock`/`send`/`recv`/`wait`/`signal`/`destroy`/
-  `join`/`cancel`/`once_call`/...) takes the internal handle-table spinlock,
-  validates the pointer and generation, atomically increments the object
-  reference count, and releases the table lock **before** performing the
-  operation. Invalid or stale handles return `-EINVAL` without touching
-  freed memory.
-- Object creation finds an empty slot under the table lock (using a shared
-  next-slot hint to avoid O(n) rescans for sequential creation), inserts the
-  pointer, and returns the encoded handle. Slots 0..4095 return
+  `join`/`cancel`/`once_call`/...) takes that subsystem's per-table
+  descriptor spinlock, validates the pointer and generation, atomically
+  increments the object reference count, and releases the table lock
+  **before** performing the operation. Invalid or stale handles return
+  `-EINVAL` without touching freed memory.
+- Object creation finds an empty slot under the table lock (using a
+  per-table next-slot hint to avoid O(n) rescans for sequential creation),
+  inserts the pointer, and returns the encoded handle. Slots 0..4095 return
   `(generation << 12) | slot` exactly as in v4; slots 4096..65535 add the
-  slot high nibble in bits 43..46. Each slot's generation starts at 0 (fresh
-  base-slot allocations therefore return plain indices) and advances when the
-  slot is unlinked, so a stale handle cannot alias a later object created in
-  the same slot (until the 31-bit generation wraps after 2^31 reuses).
+  slot high nibble in bits 43..46; slots 65536..1048575 add slot[19:16] in
+  bits 47..50. When a table is full, creation allocates a doubled entry
+  array (zero-filled via `mmap`), copies the old entries under the table
+  lock, unmaps the old array, and retries; allocation failure or the
+  1,048,576-slot ceiling returns the same `-EAGAIN`/failure result as before.
+  Each slot's generation starts at 0 (fresh base-slot allocations therefore
+  return plain indices) and advances when the slot is unlinked, so a stale
+  handle cannot alias a later object created in the same slot (until the
+  31-bit generation wraps after 2^31 reuses).
 - Destroy/join unlinks the slot (clearing the pointer and advancing the
   slot generation) under the table lock, and drops the table reference.
   Every in-flight operation holds a temporary reference across its work
@@ -234,7 +241,7 @@ noreturn; terminates all threads in the process).
   consuming/acquiring the resource.
 - Cancellation convention: every blocking mutex/RwLock/condvar/channel/once
   wait and thread/task join polls the current thread/task cancellation flag
-  at least every `WAIT_POLL_NS` (1 ms) by bounding each `futex_wait` slice.
+  at least every `WAIT_POLL_NS` (250 us) by bounding each `futex_wait` slice.
   When the flag is observed while blocked, the wait returns `-ECANCELED`.
   Cancellation is cooperative: no signals are sent and a non-blocking
   operation that completes without waiting can still succeed after a
@@ -247,21 +254,31 @@ noreturn; terminates all threads in the process).
 - Allocator is a deterministic mmap-backed bump pointer (64 KiB chunks,
   page-rounded dedicated chunks for large requests) plus segregated
   free lists, protected by an internal spinlock in ABI v2+. Blocks still
-  have the same 16-byte header (capacity at `ptr-16`, reserved at
-  `ptr-8`) and returned pointers are 16-byte aligned.
+  have the same 16-byte header shape (capacity at `ptr-16`, metadata at
+  `ptr-8`, returned pointers 16-byte aligned) and now carry boundary tags:
+  `ptr-8` stores the previous physical block's total size in bits 4..63 and
+  a free flag in bit 0. Each chunk reserves a 16-byte zero-capacity sentinel
+  at its bump frontier/end so the next physical header and its `prev_total`
+  are always valid.
 - Freed blocks with capacity `<= 4096` bytes are kept on exact 16-byte
   size-class lists (256 classes: `capacity/16 - 1`); larger blocks go on
-  a single overflow list. `alloc` pops the exact/smallest non-empty class
-  at or above the requested capacity (bounded scan up to 256 buckets), or
-  first-fit searches the overflow list for large requests / class miss.
-  When a reused block has at least 32 bytes of excess capacity, the block
-  is split: the taken block is trimmed to the requested capacity and the
-  remainder (after its own 16-byte header) is returned to the appropriate
-  class/overflow list. This bounds small-object alloc/free work and lets
-  large free blocks satisfy smaller requests. There is **no coalescing**
-  of adjacent free blocks and no per-thread arena/cache yet; the single
-  global heap spinlock is still held for the whole alloc/free/realloc
-  bookkeeping step.
+  a single overflow list. Lists are doubly linked through the first 16 bytes
+  of a free payload for O(1) unlink during coalescing. `alloc` pops the
+  exact/smallest non-empty class at or above the requested capacity
+  (bounded scan up to 256 buckets), or first-fit searches the overflow list
+  for large requests / class miss. When a reused block has at least 32 bytes
+  of excess capacity, the block is split: the taken block is trimmed to the
+  requested capacity and the remainder (after its own 16-byte header) is
+  returned to the appropriate class/overflow list.
+- `free` coalesces a block with both adjacent physical neighbours when they
+  are free (using the boundary tags and unlink from their size class), then
+  inserts the merged block into the resulting class/overflow list. This
+  allows repeated alloc/free churn to reuse adjacent space for larger
+  requests instead of growing the heap. There is still no per-thread
+  arena/cache; the single global heap spinlock is held for the whole
+  alloc/free/realloc bookkeeping step. The deterministic receipt benchmark
+  (`tests/runtime/bench_librt.c`) includes an adjacent-block coalescing
+  assertion in addition to the existing canary/realloc churn.
 - `alloc(0)` returns a unique non-NULL 16-byte block; allocation failure
   returns `NULL`.
 - `free(NULL)` is a no-op. Freed blocks go on the appropriate free list
@@ -598,30 +615,34 @@ Semantics:
 - For untyped channels, recv size mismatch against the queued message
   returns `-EINVAL` and leaves the message queued. Null value/out with
   nonzero size returns `-EFAULT` (after typed size validation).
-- Ring metadata and counts are still protected by a per-channel spinlock
-  (the bounded ring is **not** yet lock-free). To reduce contention, a
-  blocking `send` prepares/allocates and copies its message buffer
-  **outside** `CHAN_LOCK` (the heap lock is never nested inside the
-  channel lock), then re-locks, re-validates closed/full state, and only
-  publishes the `{ptr,len}` slot under the lock; if the channel filled or
-  closed meanwhile, the prepared buffer is freed outside the lock and the
-  operation waits/retries or returns the appropriate error. `recv` pops
-  the slot under the lock and copies/frees outside it.
-- Cross-thread wakeups use a 32-bit epoch word bumped under the channel
-  spinlock on every enqueue/dequeue/close, with `futex_wait(epoch)` /
-  `futex_wake(epoch, INT_MAX)`; this avoids lost-wakeup races between the
-  predicate check and the futex wait. A `CHAN_WAITERS` counter (incremented
-  under the lock before parking, decremented atomically after wake/timeout)
-  gates the `futex_wake` syscall: uncontended send/recv/close paths with no
-  parked waiters skip the wake syscall entirely.
+- The bounded ring is lock-free MPMC (Vyukov bounded queue) on both
+  architectures: each 32-byte slot is `{ptr, len, seq}`, `CHAN_HEAD`/
+  `CHAN_TAIL` are monotonic claim counters advanced by 64-bit CAS, and slot
+  sequence numbers coordinate producers/consumers. A producer prepares and
+  copies its message buffer outside any ring lock, reserves a ring position
+  with a CAS, writes the slot, then publishes it with a release store of
+  `seq = pos + 1`; a consumer validates `len` (returning `-EINVAL` without
+  consuming on mismatch), claims the position with a CAS, releases the slot
+  with `seq = pos + capacity`, then copies/frees the payload. The per-channel
+  spinlock has been removed from send/recv; handle-table lookup still uses
+  the per-subsystem table micro-lock.
+- Close linearizes against in-flight senders with a 32-bit `CHAN_ACTIVE`
+  claim counter: `close` atomically marks the channel closed, waits for
+  in-flight send claim windows to drain, bumps the futex epoch, and wakes all
+  waiters. This guarantees no producer can publish after `close` returns
+  while keeping the data path lock-free. Cross-thread wakeups use a 32-bit
+  epoch word bumped atomically (`lock incl`/LL-SC) on every enqueue/dequeue/
+  close, with `futex_wait(epoch)` / `futex_wake(epoch, INT_MAX)`; a
+  `CHAN_WAITERS` atomic counter gates the wake syscall so uncontended paths
+  with no parked waiters skip it.
 - `close` is idempotent, wakes all waiters, and allows buffered messages to
   drain: subsequent `send`/`try_send` returns `-EPIPE`, and
   `recv`/`try_recv` on closed+empty returns `-ENODATA` (try variants return
   the same closed-channel errors, not `-EAGAIN`).
-- `destroy` requires a closed channel (`-EBUSY` if still open); it
-  drains/frees any undrained messages under the channel lock, unlinks the
-  handle (validating generation and object identity), and drops the
-  table/operation references. Every operation holds a temporary object
+- `destroy` requires a closed channel (`-EBUSY` if still open); it waits for
+  any in-flight send claims, drains/frees undrained messages lock-free,
+  unlinks the handle (validating generation and object identity), and drops
+  the table/operation references. Every operation holds a temporary object
   reference across its work, including blocking futex waits, so concurrent
   operations on a handle being destroyed are memory-safe: storage is freed
   only when the last reference drops (deferred free). A wait that wakes

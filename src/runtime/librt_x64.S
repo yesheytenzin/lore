@@ -37,6 +37,8 @@
  * of 16 bytes); larger blocks use the first-fit overflow free list. */
 .equ HEAP_MAX_SMALL, 4096
 .equ HEAP_SMALL_CLASSES, 256
+.equ HEAP_FLAG_FREE, 1
+.equ HEAP_PREV_MASK, -16
 
 /* Linux errno values returned as negative int64 status codes. */
 .equ ERR_EINTR, 4
@@ -58,7 +60,7 @@
 /* Monotonic clock + cancellable wait polling constants. */
 .equ CLOCK_MONOTONIC, 1
 .equ TIMER_ABSTIME, 1
-.equ WAIT_POLL_NS, 1000000 /* 1 ms cancellation poll slice */
+.equ WAIT_POLL_NS, 250000 /* 250 us cancellation poll slice */
 .equ WAIT_DEADLINE_INFINITE, 0x7fffffffffffffff
 
 /* Raw Linux clone(2) flags for a shared-VM OS thread with a private TLS. */
@@ -125,33 +127,47 @@
 .equ TIMER_RUNNING, 2
 .equ TIMER_DESTROYED, 3
 
-/* Handle tables: 65536 entries x {ptr, generation}; base 4096 slots use
- * the ABI v4 (generation << 12) | slot encoding, extended slots store
- * slot[15:12] in bits 43..46 above the 31-bit generation. */
-.equ MAX_HANDLES, 65536
+/* Handle tables: each subsystem has a 32-byte descriptor whose entry array
+ * grows dynamically 65536 -> 1048576 slots.  Base 4096 slots use the ABI v4
+ * (generation << 12) | slot encoding; slots 4096..65535 store slot[15:12] in
+ * bits 43..46; slots 65536..1048575 store slot[19:16] in bits 47..50. */
+.equ INIT_HANDLES, 65536
+.equ MAX_HANDLES, 1048576
 .equ HANDLE_ENTRY_BYTES, 16
-.equ HANDLE_TABLE_BYTES, (MAX_HANDLES * HANDLE_ENTRY_BYTES)
+.equ HANDLE_DESC_BYTES, 32
+.equ HANDLE_DESC_ENTRIES, 0
+.equ HANDLE_DESC_CAP, 8
+.equ HANDLE_DESC_LOCK, 16
+.equ HANDLE_DESC_HINT, 24
 .equ HANDLE_SLOT_BITS, 12       /* base low slot bits (v4 compatible) */
 .equ HANDLE_BASE_SLOTS, (1 << HANDLE_SLOT_BITS)
 .equ HANDLE_SLOT_MASK, (HANDLE_BASE_SLOTS - 1)
-.equ HANDLE_EXT_SHIFT, 43       /* upper 4 slot bits above 31-bit gen */
+.equ HANDLE_EXT_SHIFT, 43       /* slot[15:12] above 31-bit gen */
+.equ HANDLE_EXT2_SHIFT, 47      /* slot[19:16] above ext1 */
 .equ HANDLE_EXT_MASK, 15
 .equ HANDLE_GEN_MASK, 0x7fffffff
 
-/* Bounded channel layout (allocated with lang_rt_alloc). */
+/* Bounded channel layout (allocated with lang_rt_alloc).  The ring is a
+ * lock-free Vyukov bounded MPMC queue: each 32-byte slot has {ptr,len,seq}.
+ * HEAD/TAIL are monotonic claim counters; CHAN_ACTIVE counts in-flight
+ * senders so close can wait for a linearization point; CHAN_EPOCH is the
+ * futex word bumped on every publish/consume/close. */
 .equ CHAN_REF, 0            /* u64 atomic reference count (OBJ_REF) */
-.equ CHAN_LOCK, 8           /* u32 spinlock */
-.equ CHAN_STATE, 12         /* u32: 0 open, 1 closed */
-.equ CHAN_EPOCH, 16         /* u32 futex word bumped on every state change */
-.equ CHAN_COUNT, 24         /* u64 queued messages */
-.equ CHAN_HEAD, 32          /* u64 ring head */
-.equ CHAN_TAIL, 40          /* u64 ring tail */
+.equ CHAN_STATE, 12         /* u32 atomic: 0 open, 1 closed */
+.equ CHAN_EPOCH, 16         /* u32 futex word bumped on state/data change */
+.equ CHAN_ACTIVE, 20        /* u32 in-flight sender claim count */
+.equ CHAN_COUNT, 24         /* u64 reserved (always 0) */
+.equ CHAN_HEAD, 32          /* u64 monotonic enqueue position */
+.equ CHAN_TAIL, 40          /* u64 monotonic dequeue position */
 .equ CHAN_CAP, 48           /* u64 capacity (messages) */
-.equ CHAN_SLOTS, 56         /* pointer to ring of {ptr,len} pairs */
+.equ CHAN_SLOTS, 56         /* pointer to ring of {ptr,len,seq} slots */
 .equ CHAN_ELEM_SIZE, 64     /* u64 fixed element size, 0 = untyped */
-.equ CHAN_WAITERS, 72       /* u32 parked waiters on CHAN_EPOCH */
+.equ CHAN_WAITERS, 72       /* u32 atomic parked waiters on CHAN_EPOCH */
 .equ CHAN_STRUCT_BYTES, 80
-.equ CHAN_SLOT_BYTES, 16
+.equ CHAN_SLOT_BYTES, 32
+.equ CHAN_SLOT_PTR, 0
+.equ CHAN_SLOT_LEN, 8
+.equ CHAN_SLOT_SEQ, 16
 
 /* Mutex layout (allocated with lang_rt_alloc). */
 .equ MUTEX_REF, 0           /* u64 atomic reference count (OBJ_REF) */
@@ -252,8 +268,6 @@
 .align 4
 lang_rt_heap_lock:
     .zero 4
-lang_rt_handle_lock:
-    .zero 4
 lang_rt_tls_ready:
     .zero 4
 .align 8
@@ -261,33 +275,33 @@ lang_rt_heap_cur:
     .zero 8
 lang_rt_heap_end:
     .zero 8
+lang_rt_heap_prev_total:
+    .zero 8
 lang_rt_free_head:
     .zero 8
 .align 8
 lang_rt_free_small:
     .zero (HEAP_SMALL_CLASSES * 8)
-lang_rt_handle_hint:
-    .zero 8
 .align 16
 lang_rt_main_tcb:
     .zero 4096
 .align 8
 lang_rt_thread_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_task_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_chan_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_mutex_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_rwlock_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_cond_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_once_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 lang_rt_timer_handles:
-    .zero HANDLE_TABLE_BYTES
+    .zero HANDLE_DESC_BYTES
 .align 4
 lang_rt_sched_lock:
     .zero 4
@@ -1041,74 +1055,142 @@ lang_rt_memset:
 .Lobj_release_free:
     jmp *%rsi
 
-/* Insert object (rsi) into table (rdi), caller initialized refcount = 1.
- * Acquires the handle lock.  Returns handle >= 0 or -1 if table full. */
+/* Insert object (rsi) into table descriptor (rdi), caller initialized
+ * refcount = 1.  Allocates/grows the table under its own lock.  Returns
+ * handle >= 0 or -1 on allocation/table-full failure. */
 .Lhandle_insert:
     pushq %rbx
     pushq %r12
     pushq %r13
-    movq %rdi, %r12           /* table base */
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12           /* descriptor */
     movq %rsi, %r13           /* object */
-    leaq lang_rt_handle_lock(%rip), %rdi
+    leaq HANDLE_DESC_LOCK(%r12), %rdi
     call .Lspin_lock
-    movq lang_rt_handle_hint(%rip), %rax
-    andq $(MAX_HANDLES - 1), %rax
-    xorl %r9d, %r9d           /* scanned slots */
-.Lhi_loop:
-    cmpq $MAX_HANDLES, %r9
+    movq HANDLE_DESC_ENTRIES(%r12), %r14
+    testq %r14, %r14
+    jnz .Lhi_have_table
+    movl $INIT_HANDLES, %r15d
+    movq %r15, %rdi
+    shlq $4, %rdi
+    call .Lmmap_zero
+    cmpq $-4095, %rax
     jae .Lhi_full
-    movq %rax, %rcx
-    shlq $4, %rcx
-    addq %r12, %rcx
-    cmpq $0, (%rcx)
+    movq %rax, HANDLE_DESC_ENTRIES(%r12)
+    movq %r15, HANDLE_DESC_CAP(%r12)
+    movq $0, HANDLE_DESC_HINT(%r12)
+    movq %rax, %r14
+.Lhi_have_table:
+    movq HANDLE_DESC_CAP(%r12), %r15
+    movq HANDLE_DESC_HINT(%r12), %rax
+    xorl %ebx, %ebx           /* scanned slots */
+.Lhi_loop:
+    cmpq %r15, %rbx
+    jae .Lhi_grow
+    movq %rax, %rdx
+    shlq $4, %rdx
+    addq %r14, %rdx
+    cmpq $0, (%rdx)
     je .Lhi_found
     incq %rax
-    andq $(MAX_HANDLES - 1), %rax
-    incq %r9
+    cmpq %r15, %rax
+    jb .Lhi_next
+    xorl %eax, %eax
+.Lhi_next:
+    incq %rbx
     jmp .Lhi_loop
 .Lhi_found:
     leaq 1(%rax), %r8
-    andq $(MAX_HANDLES - 1), %r8
-    movq %r8, lang_rt_handle_hint(%rip)
-    movq 8(%rcx), %rdx        /* generation for this reuse count */
-    movq %r13, (%rcx)
-    movq %rdx, %rbx
+    cmpq %r15, %r8
+    jb .Lhi_hint_ok
+    xorl %r8d, %r8d
+.Lhi_hint_ok:
+    movq %r8, HANDLE_DESC_HINT(%r12)
+    movq 8(%rdx), %rcx        /* generation */
+    movq %r13, (%rdx)
+    movq %rcx, %rbx
     shlq $HANDLE_SLOT_BITS, %rbx
     movq %rax, %rdx
     andq $HANDLE_SLOT_MASK, %rdx
-    orq %rdx, %rbx            /* low 12 bits: slot[11:0] */
-    shrq $HANDLE_SLOT_BITS, %rax
-    shlq $HANDLE_EXT_SHIFT, %rax
-    orq %rax, %rbx            /* bits 43..46: slot[15:12] */
-    leaq lang_rt_handle_lock(%rip), %rdi
+    orq %rdx, %rbx
+    movq %rax, %rdx
+    shrq $HANDLE_SLOT_BITS, %rdx
+    andq $HANDLE_EXT_MASK, %rdx
+    shlq $HANDLE_EXT_SHIFT, %rdx
+    orq %rdx, %rbx
+    movq %rax, %rdx
+    shrq $16, %rdx
+    andq $HANDLE_EXT_MASK, %rdx
+    shlq $HANDLE_EXT2_SHIFT, %rdx
+    orq %rdx, %rbx
+    leaq HANDLE_DESC_LOCK(%r12), %rdi
     call .Lspin_unlock
     movq %rbx, %rax
     jmp .Lhi_done
+.Lhi_grow:
+    cmpq $MAX_HANDLES, %r15
+    jae .Lhi_full
+    leaq (%r15,%r15), %rbx    /* new capacity */
+    movq %rbx, %rdi
+    shlq $4, %rdi
+    call .Lmmap_zero
+    cmpq $-4095, %rax
+    jae .Lhi_full
+    movq %rax, %rdx           /* new entries */
+    /* copy old entries (cap * 16) */
+    movq %rdx, %rdi
+    movq %r14, %rsi
+    movq %r15, %rcx
+    shlq $4, %rcx
+    cld
+    rep movsb
+    /* munmap old table */
+    movq %rdx, %r8            /* preserve new ptr */
+    movq %r14, %rdi
+    movq %r15, %rsi
+    shlq $4, %rsi
+    pushq %r8
+    call .Lmunmap
+    popq %r8
+    movq %r8, %r14
+    movq %rbx, %r15
+    movq %r14, HANDLE_DESC_ENTRIES(%r12)
+    movq %r15, HANDLE_DESC_CAP(%r12)
+    movq $0, HANDLE_DESC_HINT(%r12)
+    xorl %eax, %eax
+    xorl %ebx, %ebx
+    jmp .Lhi_loop
 .Lhi_full:
-    leaq lang_rt_handle_lock(%rip), %rdi
+    leaq HANDLE_DESC_LOCK(%r12), %rdi
     call .Lspin_unlock
     movq $-1, %rax
 .Lhi_done:
+    popq %r15
+    popq %r14
     popq %r13
     popq %r12
     popq %rbx
     ret
 
-/* Lookup handle (rdi) in table (rsi), acquire a temporary reference.
+/* Lookup handle (rdi) in descriptor (rsi), acquire a temporary reference.
  * Returns object pointer in rax or 0 if invalid/stale. */
 .Lhandle_acquire:
     pushq %rbx
     pushq %r12
     pushq %r13
     movq %rdi, %rbx           /* handle */
-    movq %rsi, %r12           /* table base */
+    movq %rsi, %r12           /* descriptor */
     testq %rbx, %rbx
     js .Lha_invalid
     movq %rbx, %rax
-    shrq $47, %rax             /* reject tag bits above slot/gen fields */
+    shrq $51, %rax            /* reject tag bits above slot/gen fields */
     jnz .Lha_invalid
-    leaq lang_rt_handle_lock(%rip), %rdi
+    leaq HANDLE_DESC_LOCK(%r12), %rdi
     call .Lspin_lock
+    movq HANDLE_DESC_ENTRIES(%r12), %r13
+    testq %r13, %r13
+    jz .Lha_unlock_invalid
     movq %rbx, %rax
     andq $HANDLE_SLOT_MASK, %rax
     movq %rbx, %rdx
@@ -1116,8 +1198,15 @@ lang_rt_memset:
     andq $HANDLE_EXT_MASK, %rdx
     shlq $HANDLE_SLOT_BITS, %rdx
     orq %rdx, %rax
+    movq %rbx, %rdx
+    shrq $HANDLE_EXT2_SHIFT, %rdx
+    andq $HANDLE_EXT_MASK, %rdx
+    shlq $16, %rdx
+    orq %rdx, %rax
+    cmpq HANDLE_DESC_CAP(%r12), %rax
+    jae .Lha_unlock_invalid
     shlq $4, %rax
-    leaq (%r12,%rax), %rcx
+    leaq (%r13,%rax), %rcx
     movq (%rcx), %r13         /* object pointer */
     testq %r13, %r13
     jz .Lha_unlock_invalid
@@ -1129,12 +1218,12 @@ lang_rt_memset:
     cmpq %rax, %rdx
     jne .Lha_unlock_invalid
     lock incq OBJ_REF(%r13)
-    leaq lang_rt_handle_lock(%rip), %rdi
+    leaq HANDLE_DESC_LOCK(%r12), %rdi
     call .Lspin_unlock
     movq %r13, %rax
     jmp .Lha_done
 .Lha_unlock_invalid:
-    leaq lang_rt_handle_lock(%rip), %rdi
+    leaq HANDLE_DESC_LOCK(%r12), %rdi
     call .Lspin_unlock
 .Lha_invalid:
     xorl %eax, %eax
@@ -1144,9 +1233,8 @@ lang_rt_memset:
     popq %rbx
     ret
 
-/* Unlink object (rdx) from handle (rdi) in table (rsi).
- * Returns 0 if this call removed the live entry, else -EINVAL.
- * Does not drop any reference; caller drops the table reference. */
+/* Unlink object (rdx) from handle (rdi) in descriptor (rsi).
+ * Returns 0 if this call removed the live entry, else -EINVAL. */
 .Lhandle_unlink:
     pushq %rbx
     pushq %r12
@@ -1157,10 +1245,13 @@ lang_rt_memset:
     testq %rbx, %rbx
     js .Lhu_invalid
     movq %rbx, %rax
-    shrq $47, %rax
+    shrq $51, %rax
     jnz .Lhu_invalid
-    leaq lang_rt_handle_lock(%rip), %rdi
+    leaq HANDLE_DESC_LOCK(%r12), %rdi
     call .Lspin_lock
+    movq HANDLE_DESC_ENTRIES(%r12), %r8
+    testq %r8, %r8
+    jz .Lhu_unlock_invalid
     movq %rbx, %rax
     andq $HANDLE_SLOT_MASK, %rax
     movq %rbx, %rdx
@@ -1168,8 +1259,15 @@ lang_rt_memset:
     andq $HANDLE_EXT_MASK, %rdx
     shlq $HANDLE_SLOT_BITS, %rdx
     orq %rdx, %rax
+    movq %rbx, %rdx
+    shrq $HANDLE_EXT2_SHIFT, %rdx
+    andq $HANDLE_EXT_MASK, %rdx
+    shlq $16, %rdx
+    orq %rdx, %rax
+    cmpq HANDLE_DESC_CAP(%r12), %rax
+    jae .Lhu_unlock_invalid
     shlq $4, %rax
-    leaq (%r12,%rax), %rcx
+    leaq (%r8,%rax), %rcx
     movq (%rcx), %rdx
     cmpq %r13, %rdx
     jne .Lhu_unlock_invalid
@@ -1181,16 +1279,16 @@ lang_rt_memset:
     cmpq %rax, %rdx
     jne .Lhu_unlock_invalid
     movq $0, (%rcx)
-    movq 8(%rcx), %rdx        /* advance generation for the next object */
+    movq 8(%rcx), %rdx
     incq %rdx
     andq $HANDLE_GEN_MASK, %rdx
     movq %rdx, 8(%rcx)
-    leaq lang_rt_handle_lock(%rip), %rdi
+    leaq HANDLE_DESC_LOCK(%r12), %rdi
     call .Lspin_unlock
     xorl %eax, %eax
     jmp .Lhu_done
 .Lhu_unlock_invalid:
-    leaq lang_rt_handle_lock(%rip), %rdi
+    leaq HANDLE_DESC_LOCK(%r12), %rdi
     call .Lspin_unlock
 .Lhu_invalid:
     movq $-ERR_EINVAL, %rax
@@ -1218,7 +1316,16 @@ lang_rt_alloc:
     ret
 .size lang_rt_alloc, .-lang_rt_alloc
 
-/* Internal unlocked allocator core; caller holds lang_rt_heap_lock. */
+/* Internal unlocked allocator core; caller holds lang_rt_heap_lock.
+ *
+ * Block layout (boundary-tagged for coalescing):
+ *   payload - 16 : capacity in bytes (multiple of 16; 0 = chunk sentinel)
+ *   payload - 8  : prev_total (previous block's 16+capacity, low 4 bits 0)
+ *                  | HEAP_FLAG_FREE (bit 0 set while on a free list)
+ *   payload      : user data; when free, [0]=next, [8]=prev free-list links
+ * Every chunk ends with a 16-byte sentinel header at lang_rt_heap_end so the
+ * next physical block header is always valid and prev_total is maintainable.
+ */
 .Lalloc_core:
     pushq %rbx
     pushq %r12
@@ -1258,6 +1365,10 @@ lang_rt_alloc:
 .Lalloc_small_take:
     movq (%rcx), %rax
     movq %rax, (%rbx,%r15,8)
+    testq %rax, %rax
+    jz .Lsmall_len_head
+    movq $0, 8(%rax)
+.Lsmall_len_head:
     movq -16(%rcx), %rdx
     movq %rdx, %rax
     subq %r12, %rax           /* excess capacity */
@@ -1265,10 +1376,19 @@ lang_rt_alloc:
     jb .Lalloc_return_block
     subq $16, %rax            /* remainder payload capacity */
     movq %r12, -16(%rcx)      /* shrink taken block to requested capacity */
+    andq $-2, -8(%rcx)        /* clear free flag on taken block */
     movq %rcx, %r14
-    leaq 16(%rcx,%r12), %rdi  /* split remainder payload */
-    movq %rax, -16(%rdi)
-    movq $0, -8(%rdi)
+    leaq (%rcx,%r12), %rdx    /* remainder header */
+    leaq 16(%rdx), %rdi       /* remainder payload */
+    movq %rax, (%rdx)
+    leaq 16(%r12), %rsi
+    movq %rsi, 8(%rdx)        /* remainder prev_total = taken total */
+    leaq (%rdi,%rax), %r8     /* following header */
+    movq 8(%r8), %r9
+    andq $15, %r9
+    leaq 16(%rax), %rsi
+    orq %rsi, %r9
+    movq %r9, 8(%r8)          /* following prev_total = remainder total */
     call .Lfree_insert_core
     movq %r14, %rax
     jmp .Lalloc_ret
@@ -1284,12 +1404,22 @@ lang_rt_alloc:
     movq -16(%rcx), %rax
     cmpq %r12, %rax
     jae .Lalloc_take
-    movq %rcx, %rbx
+    movq %rcx, %rbx           /* rbx = previous node payload */
     movq (%rcx), %rcx
     jmp .Lalloc_search
 .Lalloc_take:
-    movq (%rcx), %rax
+    movq (%rcx), %rax         /* next */
     movq %rax, (%rbx)
+    testq %rax, %rax
+    jz .Ltake_unlinked
+    leaq lang_rt_free_head(%rip), %rdx
+    cmpq %rdx, %rbx
+    je .Ltake_zero_prev
+    movq %rbx, 8(%rax)
+    jmp .Ltake_unlinked
+.Ltake_zero_prev:
+    movq $0, 8(%rax)
+.Ltake_unlinked:
     movq -16(%rcx), %rdx
     movq %rdx, %rax
     subq %r12, %rax
@@ -1297,14 +1427,24 @@ lang_rt_alloc:
     jb .Lalloc_return_block
     subq $16, %rax
     movq %r12, -16(%rcx)
+    andq $-2, -8(%rcx)
     movq %rcx, %r14
-    leaq 16(%rcx,%r12), %rdi
-    movq %rax, -16(%rdi)
-    movq $0, -8(%rdi)
+    leaq (%rcx,%r12), %rdx
+    leaq 16(%rdx), %rdi
+    movq %rax, (%rdx)
+    leaq 16(%r12), %rsi
+    movq %rsi, 8(%rdx)
+    leaq (%rdi,%rax), %r8
+    movq 8(%r8), %r9
+    andq $15, %r9
+    leaq 16(%rax), %rsi
+    orq %rsi, %r9
+    movq %r9, 8(%r8)
     call .Lfree_insert_core
     movq %r14, %rax
     jmp .Lalloc_ret
 .Lalloc_return_block:
+    andq $-2, -8(%rcx)        /* mark allocated */
     movq %rcx, %rax
     jmp .Lalloc_ret
 
@@ -1317,15 +1457,18 @@ lang_rt_alloc:
     cmpq %rdx, %r14
     ja .Lalloc_newchunk
     movq %r14, lang_rt_heap_cur(%rip)
-    movq %r12, (%rax)
-    movq $0, 8(%rax)
+    movq 8(%rax), %rcx        /* boundary sentinel prev_total */
+    movq %r12, (%rax)         /* capacity at header */
+    movq %rcx, 8(%rax)        /* prev_total, free bit clear */
+    movq $0, (%r14)           /* new zero-cap boundary sentinel */
+    movq %r13, 8(%r14)
     addq $16, %rax
     jmp .Lalloc_ret
 
 .Lalloc_newchunk:
-    /* mmap length = max(HEAP_CHUNK_BYTES, round_up(total, PAGE_BYTES)). */
+    /* mmap length = max(HEAP_CHUNK_BYTES, round_up(total + sentinel, page)). */
     movl $HEAP_CHUNK_BYTES, %ebx
-    movq %r13, %rax
+    leaq 16(%r13), %rax
     addq $(PAGE_BYTES - 1), %rax
     jc .Lalloc_fail
     andq $-PAGE_BYTES, %rax
@@ -1346,10 +1489,15 @@ lang_rt_alloc:
     movq %rax, %r14           /* chunk base */
     leaq (%r14, %r13), %rcx
     movq %rcx, lang_rt_heap_cur(%rip)
-    leaq (%r14, %rbx), %rcx
-    movq %rcx, lang_rt_heap_end(%rip)
+    leaq -16(%r14,%rbx), %r8  /* sentinel header near end of chunk */
+    movq %r8, lang_rt_heap_end(%rip)
     movq %r12, (%r14)
-    movq $0, 8(%r14)
+    movq $0, 8(%r14)          /* first block prev_total = 0 */
+    movq $0, (%r8)            /* chunk-end sentinel capacity 0 */
+    movq %r13, 8(%r8)         /* chunk-end sentinel prev_total */
+    leaq (%r14,%r13), %r9     /* boundary sentinel at bump frontier */
+    movq $0, (%r9)
+    movq %r13, 8(%r9)
     leaq 16(%r14), %rax
     jmp .Lalloc_ret
 
@@ -1382,12 +1530,40 @@ lang_rt_free:
     ret
 .size lang_rt_free, .-lang_rt_free
 
-.Lfree_core:
-    testq %rdi, %rdi
-    jz .Lfree_ret
-/* .Lfree_insert_core: insert payload (rdi) into the segregated free lists.
+/* .Lfree_unlink_core: remove free payload rdi from its class/overflow list.
  * Caller holds lang_rt_heap_lock.  Clobbers rax, rcx, rdx. */
+.Lfree_unlink_core:
+    movq -16(%rdi), %rax
+    leaq lang_rt_free_head(%rip), %rcx
+    cmpq $HEAP_MAX_SMALL, %rax
+    ja .Lfu_have_head
+    shrq $4, %rax
+    decq %rax
+    leaq lang_rt_free_small(%rip), %rcx
+    leaq (%rcx,%rax,8), %rcx
+.Lfu_have_head:
+    movq 8(%rdi), %rax        /* prev */
+    movq (%rdi), %rdx         /* next */
+    testq %rax, %rax
+    jz .Lfu_head
+    movq %rdx, (%rax)
+    jmp .Lfu_next
+.Lfu_head:
+    movq %rdx, (%rcx)
+.Lfu_next:
+    testq %rdx, %rdx
+    jz .Lfu_done
+    movq %rax, 8(%rdx)
+.Lfu_done:
+    movq $0, (%rdi)
+    movq $0, 8(%rdi)
+    ret
+
+/* .Lfree_insert_core: insert payload (rdi) into the segregated free lists.
+ * Caller holds lang_rt_heap_lock.  Header capacity and prev_total must be
+ * set.  Clobbers rax, rcx, rdx. */
 .Lfree_insert_core:
+    orq $HEAP_FLAG_FREE, -8(%rdi)
     movq -16(%rdi), %rax
     cmpq $HEAP_MAX_SMALL, %rax
     ja .Lfree_insert_large
@@ -1396,13 +1572,80 @@ lang_rt_free:
     leaq lang_rt_free_small(%rip), %rcx
     movq (%rcx,%rax,8), %rdx
     movq %rdx, (%rdi)
+    movq $0, 8(%rdi)
+    testq %rdx, %rdx
+    jz .Lfi_store
+    movq %rdi, 8(%rdx)
+.Lfi_store:
     movq %rdi, (%rcx,%rax,8)
     ret
 .Lfree_insert_large:
     leaq lang_rt_free_head(%rip), %rcx
     movq (%rcx), %rdx
     movq %rdx, (%rdi)
+    movq $0, 8(%rdi)
+    testq %rdx, %rdx
+    jz .Lfi_large_store
+    movq %rdi, 8(%rdx)
+.Lfi_large_store:
     movq %rdi, (%rcx)
+    ret
+
+/* .Lfree_core: coalesce payload rdi with adjacent free physical blocks,
+ * then insert it into the appropriate free list.  Caller holds heap lock. */
+.Lfree_core:
+    testq %rdi, %rdi
+    jz .Lfree_ret
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %rbx           /* current payload */
+    movq -16(%rbx), %r12      /* current capacity */
+    movq -8(%rbx), %r13       /* flags | prev_total */
+    movq %r13, %rax
+    andq $HEAP_PREV_MASK, %rax
+    jz .Lfc_check_next
+    movq %rbx, %r14
+    subq %rax, %r14           /* prev payload */
+    testb $HEAP_FLAG_FREE, -8(%r14)
+    jz .Lfc_check_next
+    movq %r14, %rdi
+    call .Lfree_unlink_core
+    movq %r14, %rbx           /* merged header is previous block */
+    movq -16(%rbx), %rax
+    leaq 16(%rax,%r12), %r12  /* newcap = prevcap + 16 + curcap */
+    movq -8(%rbx), %r13       /* new flags | prev_total */
+.Lfc_check_next:
+    leaq (%rbx,%r12), %r14    /* next header = payload + capacity */
+    movq (%r14), %rax         /* next capacity (0 = sentinel) */
+    testq %rax, %rax
+    jz .Lfc_finish
+    testb $HEAP_FLAG_FREE, 8(%r14)
+    jz .Lfc_finish
+    movq %rax, %r15           /* save next capacity */
+    leaq 16(%r14), %rdi
+    call .Lfree_unlink_core
+    leaq 16(%r12,%r15), %r12  /* newcap = curcap + 16 + nextcap */
+    jmp .Lfc_check_next
+.Lfc_finish:
+    andq $HEAP_PREV_MASK, %r13
+    movq %r12, -16(%rbx)      /* merged capacity */
+    movq %r13, -8(%rbx)       /* prev_total; insert sets free flag */
+    leaq (%rbx,%r12), %r14    /* following header */
+    movq 8(%r14), %rax
+    andq $15, %rax
+    leaq 16(%r12), %rdx
+    orq %rdx, %rax
+    movq %rax, 8(%r14)        /* following prev_total = merged total */
+    movq %rbx, %rdi
+    call .Lfree_insert_core
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
 .Lfree_ret:
     ret
 
@@ -2561,9 +2804,9 @@ lang_rt_chan_create_typed:
     jz .Lcc_nomem
     movq %rax, %rbx
     movq $1, OBJ_REF(%rbx)
-    movl $0, CHAN_LOCK(%rbx)
     movl $0, CHAN_STATE(%rbx)
     movl $0, CHAN_EPOCH(%rbx)
+    movl $0, CHAN_ACTIVE(%rbx)
     movq $0, CHAN_COUNT(%rbx)
     movq $0, CHAN_HEAD(%rbx)
     movq $0, CHAN_TAIL(%rbx)
@@ -2572,11 +2815,22 @@ lang_rt_chan_create_typed:
     movq %r13, CHAN_ELEM_SIZE(%rbx)
     movl $0, CHAN_WAITERS(%rbx)
     movq %r12, %rdi
-    shlq $4, %rdi
+    shlq $5, %rdi
     call lang_rt_alloc
     testq %rax, %rax
     jz .Lcc_slots_nomem
     movq %rax, CHAN_SLOTS(%rbx)
+    xorl %eax, %eax
+.Lcc_init_slots:
+    cmpq %r12, %rax
+    jae .Lcc_slots_ready
+    movq %rax, %rdx
+    shlq $5, %rdx
+    movq CHAN_SLOTS(%rbx), %rcx
+    movq %rax, CHAN_SLOT_SEQ(%rcx,%rdx)
+    incq %rax
+    jmp .Lcc_init_slots
+.Lcc_slots_ready:
     leaq lang_rt_chan_handles(%rip), %rdi
     movq %rbx, %rsi
     call .Lhandle_insert
@@ -2662,8 +2916,24 @@ lang_rt_chan_try_send:
     jmp .Lchan_send_impl
 .size lang_rt_chan_try_send, .-lang_rt_chan_try_send
 
+/* Atomic epoch bump + futex wake-all if waiters are present.
+ * rdi = chan; preserves callee-saved registers. */
+.Lchan_bump_wake:
+    pushq %rbx
+    movq %rdi, %rbx
+    lock incl CHAN_EPOCH(%rbx)
+    cmpl $0, CHAN_WAITERS(%rbx)
+    je .Lcbw_done
+    leaq CHAN_EPOCH(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+.Lcbw_done:
+    popq %rbx
+    ret
+
 /* Common send helper: rdi=chan, rsi=value, rdx=size, r8d=nonblock,
- * r9=timeout_ns. */
+ * r9=timeout_ns.  Lock-free MPMC ring enqueue with payload prepared
+ * outside the claim window; close synchronizes via CHAN_ACTIVE. */
 .Lchan_send_impl:
     pushq %rbx
     pushq %r12
@@ -2681,7 +2951,6 @@ lang_rt_chan_try_send:
     testq %rax, %rax
     jz .Lcs_inval
     movq %rax, %r12
-    /* Typed channels require the exact fixed element size. */
     movq CHAN_ELEM_SIZE(%r12), %rax
     testq %rax, %rax
     jz .Lcs_ptrcheck
@@ -2698,21 +2967,19 @@ lang_rt_chan_try_send:
     testq %rax, %rax
     js .Lcs_badtime
     movq %rax, 0(%rsp)
+    xorl %r15d, %r15d         /* prepared message payload */
 .Lcs_loop:
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_lock
     cmpl $0, CHAN_STATE(%r12)
     jne .Lcs_closed
-    movq CHAN_COUNT(%r12), %rax
+    /* Prepare payload only when the ring appears to have space. */
+    testq %r14, %r14
+    jz .Lcs_attempt
+    testq %r15, %r15
+    jnz .Lcs_attempt
+    movq CHAN_HEAD(%r12), %rax
+    subq CHAN_TAIL(%r12), %rax
     cmpq CHAN_CAP(%r12), %rax
     jae .Lcs_full
-    /* Space available: prepare/allocate the payload outside CHAN_LOCK so
-     * the heap lock is never nested inside the channel lock and the
-     * critical section only publishes the ring slot. */
-    testq %r14, %r14
-    jz .Lcs_zero_msg
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_unlock
     movq %r14, %rdi
     call lang_rt_alloc
     testq %rax, %rax
@@ -2723,53 +2990,46 @@ lang_rt_chan_try_send:
     movq %r14, %rcx
     cld
     rep movsb
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_lock
+.Lcs_attempt:
+    lock incl CHAN_ACTIVE(%r12)
     cmpl $0, CHAN_STATE(%r12)
-    jne .Lcs_closed_msg
-    movq CHAN_COUNT(%r12), %rax
-    cmpq CHAN_CAP(%r12), %rax
-    jae .Lcs_full_msg
-    jmp .Lcs_enqueue
-.Lcs_zero_msg:
-    xorl %r15d, %r15d
-.Lcs_enqueue:
-    movq CHAN_TAIL(%r12), %rbx
-    movq CHAN_SLOTS(%r12), %rax
-    movq %rbx, %rcx
-    shlq $4, %rcx
-    addq %rcx, %rax
-    movq %r15, (%rax)
-    movq %r14, 8(%rax)
-    incq %rbx
-    cmpq CHAN_CAP(%r12), %rbx
-    jb .Lcs_tail_ok
-    xorl %ebx, %ebx
-.Lcs_tail_ok:
-    movq %rbx, CHAN_TAIL(%r12)
-    incq CHAN_COUNT(%r12)
-    movl CHAN_EPOCH(%r12), %eax
-    incl %eax
-    movl %eax, CHAN_EPOCH(%r12)
-    movl CHAN_WAITERS(%r12), %eax
-    movl %eax, 16(%rsp)
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_unlock
-    cmpl $0, 16(%rsp)
-    je .Lcs_no_wake
-    leaq CHAN_EPOCH(%r12), %rdi
-    movl $0x7fffffff, %esi
-    call lang_rt_futex_wake
-.Lcs_no_wake:
+    jne .Lcs_attempt_closed
+.Lcs_prod_retry:
+    movq CHAN_HEAD(%r12), %rbx /* production position */
+    movq %rbx, %rax
+    xorl %edx, %edx
+    divq CHAN_CAP(%r12)        /* rdx = pos % capacity */
+    shlq $5, %rdx
+    addq CHAN_SLOTS(%r12), %rdx /* rdx = slot */
+    movq CHAN_SLOT_SEQ(%rdx), %rax
+    subq %rbx, %rax            /* seq - pos */
+    jz .Lcs_claim
+    js .Lcs_claim_full
+    jmp .Lcs_prod_retry
+.Lcs_claim:
+    movq %rbx, %rax
+    leaq 1(%rbx), %rcx
+    lock cmpxchgq %rcx, CHAN_HEAD(%r12)
+    jne .Lcs_prod_retry
+    movq %r15, CHAN_SLOT_PTR(%rdx)
+    movq %r14, CHAN_SLOT_LEN(%rdx)
+    leaq 1(%rbx), %rax
+    movq %rax, CHAN_SLOT_SEQ(%rdx) /* release slot (x86 TSO) */
+    xorl %r15d, %r15d          /* ownership transferred */
+    lock decl CHAN_ACTIVE(%r12)
+    movq %r12, %rdi
+    call .Lchan_bump_wake
     xorl %ebx, %ebx
     jmp .Lcs_release
+.Lcs_claim_full:
+    lock decl CHAN_ACTIVE(%r12)
 .Lcs_full:
     testl %ebp, %ebp
     jnz .Lcs_full_nonblock
+    cmpl $0, CHAN_STATE(%r12)
+    jne .Lcs_closed
     movl CHAN_EPOCH(%r12), %ebx
-    incl CHAN_WAITERS(%r12)
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_unlock
+    lock incl CHAN_WAITERS(%r12)
     leaq CHAN_EPOCH(%r12), %rdi
     movl %ebx, %esi
     movq 0(%rsp), %rdx
@@ -2779,38 +3039,20 @@ lang_rt_chan_try_send:
     testq %rax, %rax
     jz .Lcs_loop
     movq %rax, %rbx
-    jmp .Lcs_release
+    jmp .Lcs_free_fail
 .Lcs_full_nonblock:
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_unlock
     movq $-ERR_EAGAIN, %rbx
-    jmp .Lcs_release
-.Lcs_full_msg:
-    testl %ebp, %ebp
-    jnz .Lcs_full_msg_nonblock
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_unlock
-    movq %r15, %rdi
-    call lang_rt_free
-    jmp .Lcs_loop
-.Lcs_full_msg_nonblock:
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_unlock
-    movq %r15, %rdi
-    call lang_rt_free
-    movq $-ERR_EAGAIN, %rbx
-    jmp .Lcs_release
+    jmp .Lcs_free_fail
+.Lcs_attempt_closed:
+    lock decl CHAN_ACTIVE(%r12)
 .Lcs_closed:
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_unlock
     movq $-ERR_EPIPE, %rbx
-    jmp .Lcs_release
-.Lcs_closed_msg:
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_unlock
+.Lcs_free_fail:
+    testq %r15, %r15
+    jz .Lcs_release
     movq %r15, %rdi
     call lang_rt_free
-    movq $-ERR_EPIPE, %rbx
+    xorl %r15d, %r15d
     jmp .Lcs_release
 .Lcs_nomem:
     movq $-ERR_ENOMEM, %rbx
@@ -2870,7 +3112,8 @@ lang_rt_chan_try_recv:
 .size lang_rt_chan_try_recv, .-lang_rt_chan_try_recv
 
 /* Common recv helper: rdi=chan, rsi=out, rdx=size, r8d=nonblock,
- * r9=timeout_ns. */
+ * r9=timeout_ns.  Lock-free MPMC dequeue; payload copy/free occur after
+ * releasing the ring slot. */
 .Lchan_recv_impl:
     pushq %rbx
     pushq %r12
@@ -2905,39 +3148,31 @@ lang_rt_chan_try_recv:
     js .Lcr_badtime
     movq %rax, 0(%rsp)
 .Lcr_loop:
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_lock
-    movq CHAN_COUNT(%r12), %rax
-    testq %rax, %rax
-    jz .Lcr_empty
-    movq CHAN_HEAD(%r12), %rbx
-    movq CHAN_SLOTS(%r12), %rcx
-    movq %rbx, %rdx
-    shlq $4, %rdx
-    addq %rdx, %rcx
-    cmpq %r14, 8(%rcx)
+    movq CHAN_TAIL(%r12), %rbx /* consumption position */
+    movq %rbx, %rax
+    xorl %edx, %edx
+    divq CHAN_CAP(%r12)
+    shlq $5, %rdx
+    addq CHAN_SLOTS(%r12), %rdx /* rdx = slot */
+    movq CHAN_SLOT_SEQ(%rdx), %rax
+    leaq 1(%rbx), %rcx
+    subq %rcx, %rax            /* seq - (pos+1) */
+    jz .Lcr_consume
+    js .Lcr_empty
+    jmp .Lcr_loop
+.Lcr_consume:
+    cmpq CHAN_SLOT_LEN(%rdx), %r14
     jne .Lcr_mismatch
-    movq (%rcx), %r15
-    incq %rbx
-    cmpq CHAN_CAP(%r12), %rbx
-    jb .Lcr_head_ok
-    xorl %ebx, %ebx
-.Lcr_head_ok:
-    movq %rbx, CHAN_HEAD(%r12)
-    decq CHAN_COUNT(%r12)
-    movl CHAN_EPOCH(%r12), %eax
-    incl %eax
-    movl %eax, CHAN_EPOCH(%r12)
-    movl CHAN_WAITERS(%r12), %eax
-    movl %eax, 16(%rsp)
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_unlock
-    cmpl $0, 16(%rsp)
-    je .Lcr_no_wake
-    leaq CHAN_EPOCH(%r12), %rdi
-    movl $0x7fffffff, %esi
-    call lang_rt_futex_wake
-.Lcr_no_wake:
+    movq %rbx, %rax
+    leaq 1(%rbx), %rcx
+    lock cmpxchgq %rcx, CHAN_TAIL(%r12)
+    jne .Lcr_loop
+    movq CHAN_SLOT_PTR(%rdx), %r15
+    movq CHAN_CAP(%r12), %rax
+    addq %rbx, %rax
+    movq %rax, CHAN_SLOT_SEQ(%rdx) /* release slot to producers */
+    movq %r12, %rdi
+    call .Lchan_bump_wake
     testq %r14, %r14
     jz .Lcr_after_copy
     movq %r13, %rdi
@@ -2959,9 +3194,7 @@ lang_rt_chan_try_recv:
     testl %ebp, %ebp
     jnz .Lcr_empty_nonblock
     movl CHAN_EPOCH(%r12), %ebx
-    incl CHAN_WAITERS(%r12)
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_unlock
+    lock incl CHAN_WAITERS(%r12)
     leaq CHAN_EPOCH(%r12), %rdi
     movl %ebx, %esi
     movq 0(%rsp), %rdx
@@ -2973,18 +3206,12 @@ lang_rt_chan_try_recv:
     movq %rax, %rbx
     jmp .Lcr_release
 .Lcr_empty_nonblock:
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_unlock
     movq $-ERR_EAGAIN, %rbx
     jmp .Lcr_release
 .Lcr_closed_empty:
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_unlock
     movq $-ERR_ENODATA, %rbx
     jmp .Lcr_release
 .Lcr_mismatch:
-    leaq CHAN_LOCK(%r12), %rdi
-    call .Lspin_unlock
     movq $-ERR_EINVAL, %rbx
     jmp .Lcr_release
 .Lcr_badsize:
@@ -3025,21 +3252,16 @@ lang_rt_chan_close:
     testq %rax, %rax
     jz .Lch_invalid
     movq %rax, %rbx
-    leaq CHAN_LOCK(%rbx), %rdi
-    call .Lspin_lock
-    movl $1, CHAN_STATE(%rbx)
-    movl CHAN_EPOCH(%rbx), %eax
-    incl %eax
-    movl %eax, CHAN_EPOCH(%rbx)
-    movl CHAN_WAITERS(%rbx), %r12d
-    leaq CHAN_LOCK(%rbx), %rdi
-    call .Lspin_unlock
-    testl %r12d, %r12d
-    jz .Lch_no_wake
-    leaq CHAN_EPOCH(%rbx), %rdi
-    movl $0x7fffffff, %esi
-    call lang_rt_futex_wake
-.Lch_no_wake:
+    movl $1, %eax
+    xchgl %eax, CHAN_STATE(%rbx) /* seq-cst close linearization */
+.Lch_wait_active:
+    cmpl $0, CHAN_ACTIVE(%rbx)
+    je .Lch_active_drained
+    pause
+    jmp .Lch_wait_active
+.Lch_active_drained:
+    movq %rbx, %rdi
+    call .Lchan_bump_wake
     movq %rbx, %rdi
     leaq .Lfree_chan_obj(%rip), %rsi
     call .Lobj_release
@@ -3063,42 +3285,47 @@ lang_rt_chan_destroy:
     pushq %rbx
     pushq %r12
     pushq %r13
+    pushq %r14
+    pushq %r15
     movq %rdi, %r12
     leaq lang_rt_chan_handles(%rip), %rsi
     call .Lhandle_acquire
     testq %rax, %rax
     jz .Lcd_inval
     movq %rax, %rbx
-    leaq CHAN_LOCK(%rbx), %rdi
-    call .Lspin_lock
     cmpl $1, CHAN_STATE(%rbx)
     jne .Lcd_busy
-    movq CHAN_COUNT(%rbx), %r13
-.Lcd_drain:
-    testq %r13, %r13
-    jz .Lcd_drained
-    movq CHAN_HEAD(%rbx), %rax
-    movq CHAN_SLOTS(%rbx), %rcx
-    movq %rax, %rdx
-    shlq $4, %rdx
-    addq %rdx, %rcx
-    movq (%rcx), %rdi
-    incq %rax
-    cmpq CHAN_CAP(%rbx), %rax
-    jb .Lcd_head_ok
-    xorl %eax, %eax
-.Lcd_head_ok:
-    movq %rax, CHAN_HEAD(%rbx)
-    decq CHAN_COUNT(%rbx)
-    testq %rdi, %rdi
-    jz .Lcd_nofree
+.Lcd_wait_active:
+    cmpl $0, CHAN_ACTIVE(%rbx)
+    je .Lcd_drain_loop
+    pause
+    jmp .Lcd_wait_active
+.Lcd_drain_loop:
+    movq CHAN_TAIL(%rbx), %r14
+    movq %r14, %rax
+    xorl %edx, %edx
+    divq CHAN_CAP(%rbx)
+    shlq $5, %rdx
+    addq CHAN_SLOTS(%rbx), %rdx
+    movq CHAN_SLOT_SEQ(%rdx), %rax
+    leaq 1(%r14), %rcx
+    subq %rcx, %rax
+    js .Lcd_drained
+    jnz .Lcd_drain_loop
+    movq %r14, %rax
+    leaq 1(%r14), %rcx
+    lock cmpxchgq %rcx, CHAN_TAIL(%rbx)
+    jne .Lcd_drain_loop
+    movq CHAN_SLOT_PTR(%rdx), %r15
+    movq CHAN_CAP(%rbx), %rax
+    addq %r14, %rax
+    movq %rax, CHAN_SLOT_SEQ(%rdx)
+    testq %r15, %r15
+    jz .Lcd_drain_loop
+    movq %r15, %rdi
     call lang_rt_free
-.Lcd_nofree:
-    decq %r13
-    jmp .Lcd_drain
+    jmp .Lcd_drain_loop
 .Lcd_drained:
-    leaq CHAN_LOCK(%rbx), %rdi
-    call .Lspin_unlock
     movq %r12, %rdi
     leaq lang_rt_chan_handles(%rip), %rsi
     movq %rbx, %rdx
@@ -3107,15 +3334,13 @@ lang_rt_chan_destroy:
     jnz .Lcd_unlink_failed
     movq %rbx, %rdi
     leaq .Lfree_chan_obj(%rip), %rsi
-    call .Lobj_release         /* drop table reference */
+    call .Lobj_release
     movq %rbx, %rdi
     leaq .Lfree_chan_obj(%rip), %rsi
-    call .Lobj_release         /* drop operation reference */
+    call .Lobj_release
     xorl %eax, %eax
     jmp .Lcd_done
 .Lcd_busy:
-    leaq CHAN_LOCK(%rbx), %rdi
-    call .Lspin_unlock
     movq $-ERR_EBUSY, %r13
     jmp .Lcd_release_op
 .Lcd_unlink_failed:
@@ -3129,6 +3354,8 @@ lang_rt_chan_destroy:
 .Lcd_inval:
     movq $-ERR_EINVAL, %rax
 .Lcd_done:
+    popq %r15
+    popq %r14
     popq %r13
     popq %r12
     popq %rbx
