@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 LANG = ROOT / "build" / "lang"
 CORE = ROOT / "tests" / "backend" / "fast_arm64_core.lore"
 EXT = ROOT / "tests" / "backend" / "fast_arm64_ext.lore"
+MORE = ROOT / "tests" / "backend" / "fast_arm64_more.lore"
 QEMU = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
 
 
@@ -40,6 +41,40 @@ def check_elf(path: Path):
     if e_machine != 183:
         fail(f"{path}: e_machine={e_machine}, expected EM_AARCH64")
     return e_type
+
+
+def elf_sections(path: Path):
+    data = path.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        fail(f"{path}: not ELF")
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    e_shstrndx = struct.unpack_from("<H", data, 62)[0]
+    if e_shoff == 0 or e_shnum == 0:
+        return []
+    shstr_off = struct.unpack_from("<Q", data, e_shoff +
+                                   e_shstrndx * e_shentsize + 24)[0]
+    shstr_size = struct.unpack_from("<Q", data, e_shoff +
+                                    e_shstrndx * e_shentsize + 32)[0]
+    names = data[shstr_off:shstr_off + shstr_size]
+    out = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        name_off = struct.unpack_from("<I", data, off)[0]
+        end = names.find(b"\0", name_off)
+        out.append(names[name_off:end].decode("ascii", "replace"))
+    return out
+
+
+def check_debug_metadata(path: Path, executable: bool):
+    secs = set(elf_sections(path))
+    required = {".debug_line", ".debug_info", ".debug_abbrev", ".debug_str",
+                ".eh_frame"}
+    missing = required - secs
+    if missing:
+        fail(f"{path}: missing debug/unwind sections {sorted(missing)}")
+    if executable and ".eh_frame_hdr" not in secs:
+        fail(f"{path}: executable missing .eh_frame_hdr")
 
 
 def build(src, out, backend_args):
@@ -80,12 +115,14 @@ def main():
         build(CORE, core2, ["--backend=fast", "--target=aarch64"])
         if core.read_bytes() != core2.read_bytes():
             fail("fast arm64 executable is not deterministic")
+        check_debug_metadata(core, True)
 
         # Object + assembly emission.
         obj = tmp / "core.o"
         build(CORE, obj, ["--backend=fast", "--target=aarch64", "--emit=obj"])
         if check_elf(obj) != 1:
             fail("object is not ET_REL")
+        check_debug_metadata(obj, False)
         asm = tmp / "core.s"
         build(CORE, asm, ["--backend=fast", "--target=aarch64", "--emit=asm"])
         text = asm.read_text()
@@ -140,9 +177,53 @@ def main():
         if "fadd" not in exttext or "fcmp" not in exttext:
             fail("f64 lowering missing hardware FP instructions")
 
+        # Compact layout coverage across all packed enum encodings and
+        # nested fixed-size aggregates; parity with direct for decl/compact.
+        more_expect = "756\n25\nleft-right\ntrue\n250\n40\ntrue\n"
+        for label, extra in (("decl", []), ("compact", ["--layout=compact"]),
+                             ("min-size-compact",
+                              ["--min-size", "--layout=compact"])):
+            mo = tmp / f"more.{label}.fast"
+            mdo = tmp / f"more.{label}.direct"
+            build(MORE, mo, ["--backend=fast", "--target=aarch64", *extra])
+            build(MORE, mdo, ["--backend=arm64", *extra])
+            check_debug_metadata(mo, True)
+            if QEMU:
+                fr = run([QEMU, mo])
+                dr = run([QEMU, mdo])
+                if (fr.returncode, fr.stdout, fr.stderr) != \
+                        (dr.returncode, dr.stdout, dr.stderr):
+                    fail(f"qemu more/{label} parity mismatch:\nfast="
+                         f"{fr.returncode} {fr.stdout!r} {fr.stderr!r}\ndirect="
+                         f"{dr.returncode} {dr.stdout!r} {dr.stderr!r}")
+                if fr.returncode != 0 or fr.stdout != more_expect:
+                    fail(f"unexpected more/{label} output: "
+                         f"{fr.returncode} {fr.stdout!r}")
+        for label, extra in (("decl", []), ("compact", ["--layout=compact"])):
+            eo = tmp / f"ext.{label}.fast"
+            edo = tmp / f"ext.{label}.direct"
+            build(EXT, eo, ["--backend=fast", "--target=aarch64", *extra])
+            build(EXT, edo, ["--backend=arm64", *extra])
+            if QEMU:
+                fr = run([QEMU, eo])
+                dr = run([QEMU, edo])
+                if (fr.returncode, fr.stdout, fr.stderr) != \
+                        (dr.returncode, dr.stdout, dr.stderr):
+                    fail(f"qemu ext/{label} parity mismatch:\nfast="
+                         f"{fr.returncode} {fr.stdout!r} {fr.stderr!r}\ndirect="
+                         f"{dr.returncode} {dr.stdout!r} {dr.stderr!r}")
+                if fr.returncode != 0 or fr.stdout != ext_expect:
+                    fail(f"unexpected ext/{label} output: "
+                         f"{fr.returncode} {fr.stdout!r}")
+
         # VM fixtures that exercise the extended subset.
         for src_path in (ROOT / "tests" / "conformance" / "views.lore",
                          ROOT / "tests" / "conformance" / "ptr_pointer.lore",
+                         ROOT / "tests" / "conformance" / "array_returns.lore",
+                         ROOT / "tests" / "conformance" / "payload_patterns.lore",
+                         ROOT / "tests" / "conformance" / "string_patterns.lore",
+                         ROOT / "tests" / "conformance" / "string_interpolation.lore",
+                         ROOT / "tests" / "conformance" / "defer_labeled.lore",
                          ROOT / "tests" / "vm" / "ptr_null.lore",
                          ROOT / "tests" / "vm" / "box_recursive.lore",
                          ROOT / "tests" / "vm" / "generic_traits.lore"):

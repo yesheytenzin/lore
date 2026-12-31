@@ -70,7 +70,10 @@ typedef struct FastDFunc {
   char *name;
   size_t low_off;
   size_t high_off;
+  size_t body_off;
   uint32_t decl_line;
+  uint32_t ret_type;
+  uint32_t frame_size;
 } FastDFunc;
 typedef struct Cg {
   A64Code *code;
@@ -289,7 +292,10 @@ static int cg_dfunc_add(Cg *cg, const char *name, size_t low_off,
   cg->dfuncs[cg->n_dfuncs].name = copy;
   cg->dfuncs[cg->n_dfuncs].low_off = low_off;
   cg->dfuncs[cg->n_dfuncs].high_off = low_off;
+  cg->dfuncs[cg->n_dfuncs].body_off = low_off;
   cg->dfuncs[cg->n_dfuncs].decl_line = decl_line;
+  cg->dfuncs[cg->n_dfuncs].ret_type = LIR_T_VOID;
+  cg->dfuncs[cg->n_dfuncs].frame_size = 0u;
   cg->n_dfuncs++;
   return id;
 }
@@ -3637,6 +3643,11 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
   int dfunc = cg_dfunc_add(cg, fn->name, fn_low, fn->decl_line);
   TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
   emit_adjust_sp(cg, g.framesize, 1);
+  if (dfunc >= 0 && !cg->failed) {
+    cg->dfuncs[dfunc].body_off = a64_code_size(cg->code);
+    cg->dfuncs[dfunc].ret_type = fn->ret_type;
+    cg->dfuncs[dfunc].frame_size = (uint32_t)g.framesize;
+  }
   size_t gi = 0;
   size_t fpi = 0;
   size_t spill = 0;
@@ -4388,6 +4399,11 @@ static void cg_free_fast(Cg *cg) {
     free(cg->csyms[i].name);
   }
   free(cg->csyms);
+  free(cg->dline_rows);
+  for (size_t i = 0; i < cg->n_dfuncs; i++) {
+    free(cg->dfuncs[i].name);
+  }
+  free(cg->dfuncs);
   memset(cg, 0, sizeof(*cg));
 }
 
@@ -4407,6 +4423,7 @@ static int cg_build_fast(const LangIrModule *mod, LangIrIssueList *issues,
   memset(cg, 0, sizeof(*cg));
   cg->issues = issues;
   cg->shared_runtime = shared_runtime;
+  cg->source_path = mod->source_path;
   int main_idx = cg_find_main(mod);
   if ((need_main || emit_startup) && main_idx < 0) {
     if (issues != NULL) {
@@ -4499,13 +4516,190 @@ static size_t cg_collect_symbols_fast(Cg *cg, A64Symbol **out_syms) {
   return total;
 }
 
+/* Choose the deterministic logical source name shared by .debug_line and
+ * .debug_info (relative normalized path, absolute leaf, or "input.lore"). */
+static const char *cg_debug_source_name_fast(Cg *cg, char *buf, size_t cap) {
+  const char *fallback = "input.lore";
+  if (cg->source_path == NULL || cg->source_path[0] == '\0' || cap == 0u) {
+    return fallback;
+  }
+  const char *p = cg->source_path;
+  int absolute = (*p == '/' || *p == '\\') ? 1 : 0;
+  if (!absolute && strlen(p) < cap &&
+      dwarf_line_normalize_path(p, buf, cap) == DWARF_LINE_OK) {
+    return buf;
+  }
+  const char *leaf = p;
+  for (const char *q = p; *q != '\0'; q++) {
+    if (*q == '/' || *q == '\\') {
+      leaf = q + 1;
+    }
+  }
+  if (*leaf != '\0' && strlen(leaf) < cap &&
+      dwarf_line_normalize_path(leaf, buf, cap) == DWARF_LINE_OK) {
+    return buf;
+  }
+  return fallback;
+}
+
+typedef struct FastDebugSections {
+  uint8_t *line;
+  size_t line_len;
+  uint8_t *info;
+  size_t info_len;
+  uint8_t *abbrev;
+  size_t abbrev_len;
+  uint8_t *str;
+  size_t str_len;
+  uint8_t *eh_frame;
+  size_t eh_frame_len;
+} FastDebugSections;
+
+static void fast_debug_sections_free(FastDebugSections *d) {
+  dwarf_line_free_buffer(d->line);
+  dwarf_info_free_buffer(d->info);
+  dwarf_info_free_buffer(d->abbrev);
+  dwarf_info_free_buffer(d->str);
+  dwarf_info_free_buffer(d->eh_frame);
+  memset(d, 0, sizeof(*d));
+}
+
+static DwarfType fast_dwarf_type(uint32_t t) {
+  DwarfType dt;
+  memset(&dt, 0, sizeof(dt));
+  switch ((LangIrTypeKind)t) {
+    case LIR_T_VOID: dt.kind = DWARF_TYPE_VOID; break;
+    case LIR_T_BOOL: dt.kind = DWARF_TYPE_BOOL; break;
+    case LIR_T_I32: dt.kind = DWARF_TYPE_I32; break;
+    case LIR_T_I64: dt.kind = DWARF_TYPE_I64; break;
+    case LIR_T_U32: dt.kind = DWARF_TYPE_U32; break;
+    case LIR_T_U64: dt.kind = DWARF_TYPE_U64; break;
+    case LIR_T_F64: dt.kind = DWARF_TYPE_F64; break;
+    case LIR_T_STR: dt.kind = DWARF_TYPE_STR; break;
+    case LIR_T_ARRAY: dt.kind = DWARF_TYPE_ARRAY; break;
+    case LIR_T_STRUCT: dt.kind = DWARF_TYPE_STRUCT; break;
+    case LIR_T_ENUM: dt.kind = DWARF_TYPE_ENUM; break;
+    default: dt.kind = DWARF_TYPE_NONE; break;
+  }
+  return dt;
+}
+
+/* Build deterministic .debug_line/.debug_info/.debug_abbrev/.debug_str and
+ * .eh_frame images.  Objects use .text-relative offsets; executables use
+ * final virtual addresses (FAST_ARM64_BASE_VADDR + code file offset). */
+static int cg_build_debug_fast(Cg *cg, int for_exec, size_t code_file_off,
+                               FastDebugSections *out) {
+  memset(out, 0, sizeof(*out));
+  uint64_t base = for_exec
+                      ? FAST_ARM64_BASE_VADDR + (uint64_t)code_file_off
+                      : 0u;
+  size_t text_len = a64_code_size(cg->code);
+  if (text_len == 0u) {
+    return 0;
+  }
+  uint64_t text_end = base + (uint64_t)text_len;
+  char rel_buf[512];
+  const char *debug_file =
+      cg_debug_source_name_fast(cg, rel_buf, sizeof(rel_buf));
+
+  DwarfLineOptions opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.flags = DWARF_LINE_OPT_NORMALIZE_PATHS;
+  DwarfLineBuilder *builder = NULL;
+  int rc = dwarf_line_builder_new(&opts, &builder);
+  if (rc != DWARF_LINE_OK) {
+    cg_fail(cg, "failed to create DWARF line builder");
+    return 1;
+  }
+  uint32_t file = 0u;
+  rc = dwarf_line_add_file(builder, debug_file, &file);
+  if (rc == DWARF_LINE_OK) {
+    uint64_t last_addr = 0u;
+    int have_row = 0;
+    for (size_t i = 0u; i < cg->n_dline_rows; i++) {
+      const FastLineRow *row = &cg->dline_rows[i];
+      if (row->off >= text_len) {
+        continue;
+      }
+      uint64_t addr = base + (uint64_t)row->off;
+      if (have_row && addr <= last_addr) {
+        continue;
+      }
+      rc = dwarf_line_add_row(builder, file, addr, row->line, row->col);
+      if (rc != DWARF_LINE_OK) {
+        break;
+      }
+      last_addr = addr;
+      have_row = 1;
+    }
+    if (rc == DWARF_LINE_OK && have_row && text_end > last_addr) {
+      rc = dwarf_line_end_sequence(builder, text_end);
+    }
+    if (rc == DWARF_LINE_OK) {
+      rc = dwarf_line_build(builder, &out->line, &out->line_len);
+    }
+  }
+  dwarf_line_builder_free(builder);
+  if (rc != DWARF_LINE_OK) {
+    cg_fail(cg, "failed to build DWARF .debug_line section");
+    return 1;
+  }
+
+  size_t nf = cg->n_dfuncs;
+  DwarfFuncInfo *fi = NULL;
+  if (nf > 0u) {
+    fi = (DwarfFuncInfo *)calloc(nf, sizeof(DwarfFuncInfo));
+    if (fi == NULL) {
+      fast_debug_sections_free(out);
+      cg_fail(cg, "out of memory building DWARF info");
+      return 1;
+    }
+    for (size_t i = 0u; i < nf; i++) {
+      const FastDFunc *df = &cg->dfuncs[i];
+      fi[i].name = df->name;
+      fi[i].low_pc = base + (uint64_t)df->low_off;
+      fi[i].high_pc = base + (uint64_t)df->high_off;
+      fi[i].decl_file = 1u;
+      fi[i].decl_line = df->decl_line == 0u ? 1u : df->decl_line;
+      fi[i].body_pc = base + (uint64_t)df->body_off;
+      fi[i].frame_size = df->frame_size;
+      fi[i].ret_type = fast_dwarf_type(df->ret_type);
+    }
+  }
+  DwarfInfoModule dm;
+  memset(&dm, 0, sizeof(dm));
+  dm.arch = DWARF_ARCH_AARCH64;
+  dm.source_name = debug_file;
+  dm.comp_dir = ".";
+  dm.text_low = base;
+  dm.text_high = text_end;
+  dm.funcs = fi;
+  dm.n_funcs = nf;
+  rc = dwarf_info_build(&dm, &out->info, &out->info_len, &out->abbrev,
+                        &out->abbrev_len, &out->str, &out->str_len,
+                        &out->eh_frame, &out->eh_frame_len);
+  free(fi);
+  if (rc != 0) {
+    fast_debug_sections_free(out);
+    cg_fail(cg, "failed to build DWARF info/unwind sections");
+    return 1;
+  }
+  return 0;
+}
+
 static int cg_write_object_fast(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   *out_buf = NULL;
   *out_len = 0;
+  FastDebugSections dbg;
+  memset(&dbg, 0, sizeof(dbg));
+  if (cg_build_debug_fast(cg, 0, 0u, &dbg) != 0) {
+    return 1;
+  }
   A64Symbol *syms = NULL;
   size_t nsyms = cg_collect_symbols_fast(cg, &syms);
   if (cg->failed) {
     free(syms);
+    fast_debug_sections_free(&dbg);
     return 1;
   }
   A64ObjectSpec spec;
@@ -4516,8 +4710,19 @@ static int cg_write_object_fast(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   spec.bss_size = cg->bss_len;
   spec.symbols = syms;
   spec.symbol_count = nsyms;
+  spec.debug_line = dbg.line;
+  spec.debug_line_len = dbg.line_len;
+  spec.debug_info = dbg.info;
+  spec.debug_info_len = dbg.info_len;
+  spec.debug_abbrev = dbg.abbrev;
+  spec.debug_abbrev_len = dbg.abbrev_len;
+  spec.debug_str = dbg.str;
+  spec.debug_str_len = dbg.str_len;
+  spec.eh_frame = dbg.eh_frame;
+  spec.eh_frame_len = dbg.eh_frame_len;
   int rc = a64_emit_object(&spec, out_buf, out_len);
   free(syms);
+  fast_debug_sections_free(&dbg);
   if (rc != A64_OK) {
     cg_a64_fail(cg, "a64_emit_object", rc);
     return 1;
@@ -4535,10 +4740,18 @@ static int cg_write_executable_fast(Cg *cg, const LangIrModule *mod,
     cg_fail(cg, "missing _start entry symbol");
     return 1;
   }
+  size_t code_off =
+      a64_executable_code_offset(cg->data.len, cg->bss_len, 0);
+  FastDebugSections dbg;
+  memset(&dbg, 0, sizeof(dbg));
+  if (cg_build_debug_fast(cg, 1, code_off, &dbg) != 0) {
+    return 1;
+  }
   A64Symbol *syms = NULL;
   size_t nsyms = cg_collect_symbols_fast(cg, &syms);
   if (cg->failed) {
     free(syms);
+    fast_debug_sections_free(&dbg);
     return 1;
   }
   A64ExecSpec spec;
@@ -4551,8 +4764,19 @@ static int cg_write_executable_fast(Cg *cg, const LangIrModule *mod,
   spec.symbol_count = nsyms;
   spec.entry = (uint64_t)cg->csyms[start].off;
   spec.data_writable = 0;
+  spec.debug_line = dbg.line;
+  spec.debug_line_len = dbg.line_len;
+  spec.debug_info = dbg.info;
+  spec.debug_info_len = dbg.info_len;
+  spec.debug_abbrev = dbg.abbrev;
+  spec.debug_abbrev_len = dbg.abbrev_len;
+  spec.debug_str = dbg.str;
+  spec.debug_str_len = dbg.str_len;
+  spec.eh_frame = dbg.eh_frame;
+  spec.eh_frame_len = dbg.eh_frame_len;
   int rc = a64_emit_executable(&spec, out_buf, out_len);
   free(syms);
+  fast_debug_sections_free(&dbg);
   if (rc != A64_OK) {
     cg_a64_fail(cg, "a64_emit_executable", rc);
     return 1;

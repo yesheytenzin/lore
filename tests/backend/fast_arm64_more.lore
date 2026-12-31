@@ -1,0 +1,125 @@
+// Broader fast AArch64 coverage: nested fixed-size aggregates, field/index
+// access, richer pattern matching and control flow, strings, casts, builtins
+// and all compact enum layouts (bool niche, word32, bit-field FIELDS).
+extern "lang" fn assert(cond: bool);
+
+struct Pair { a: i32, b: i32 }
+struct Holder { xs: i32[3], tag: str, p: Pair }
+enum Niche { Off, On(bool) }
+enum Wordy { Num(i32), Unum(u32), Flag(bool) }
+enum Bits { Zero, One(bool), Two(bool, i32), Three(u32, bool, i32) }
+
+fn niche_code(v: Niche) -> i32 {
+  match v {
+    Niche::Off => { return 10; },
+    Niche::On(true) => { return 11; },
+    Niche::On(false) => { return 12; },
+  }
+  return -1;
+}
+fn wordy_code(w: Wordy) -> i32 {
+  match w {
+    Wordy::Num(3) => { return 1; },
+    Wordy::Num(n) => { return n; },
+    Wordy::Unum(u) => { return (u / 2u32) as i32; },
+    Wordy::Flag(true) => { return 100; },
+    Wordy::Flag(false) => { return 101; },
+  }
+  return -1;
+}
+fn bits_code(v: Bits) -> i32 {
+  match v {
+    Bits::Zero => { return 0; },
+    Bits::One(true) => { return 1; },
+    Bits::One(false) => { return 2; },
+    Bits::Two(true, 7) => { return 7; },
+    Bits::Two(false, 7) => { return 17; },
+    Bits::Two(b, n) => { if b { return n + 20; } return n + 30; },
+    Bits::Three(u, true, n) if u > 100u32 => { return n + 1; },
+    Bits::Three(u, b, n) => { return (u as i32) + n + (b as i32); },
+  }
+  return -1;
+}
+fn sum_holder(h: Holder) -> i32 {
+  return h.xs[0] + h.xs[1] + h.xs[2] + h.p.a * 10 + h.p.b * 100 +
+         (str_len(h.tag) as i32);
+}
+fn loop_sum(xs: i32[5]) -> i32 {
+  i32 total = 0;
+  for x in xs {
+    if x == 100 { continue; }
+    if x > 50 { break; }
+    total = total + x;
+  }
+  return total;
+}
+fn str_mix(a: str, b: str) -> str { return a + "-" + b; }
+fn main() -> i32 {
+  // Nested fixed-size aggregates and field/index access.
+  Holder h = Holder([1, 2, 3], "hold", Pair(4, 5));
+  assert(h.xs[1] == 2 && h.p.a == 4 && h.p.b == 5 && h.tag == "hold");
+  h.xs[2] = 9;
+  Holder h2 = h;
+  h2.xs[2] = 30;
+  assert(h.xs[2] == 9 && h2.xs[2] == 30);
+  h.p.b = 7;
+  assert(h.p.b == 7);
+  assert(sum_holder(h) == 1 + 2 + 9 + 40 + 700 + 4);
+  Holder[2] hs = [Holder([1, 1, 1], "a", Pair(1, 1)),
+                  Holder([2, 2, 2], "bb", Pair(2, 2))];
+  hs[1].xs[0] = 20;
+  assert(hs[0].tag == "a" && hs[1].xs[0] == 20 && hs[1].p.a == 2);
+  i32[2][2] grid = [[1, 2], [3, 4]];
+  grid[1][1] = 44;
+  assert(grid[0][1] == 2 && grid[1][1] == 44);
+
+  // Control flow and loops.
+  assert(loop_sum([10, 20, 100, 30, 200]) == 60);
+  i32 n = 0;
+  i32 acc = 0;
+  while n < 6 {
+    n = n + 1;
+    if n == 3 { continue; }
+    if n == 6 { break; }
+    acc = acc + n;
+  }
+  assert(acc == 12);
+
+  // Compact enum layouts: bool niche, word32 and bit-field FIELDS.
+  assert(niche_code(Niche::Off) == 10);
+  assert(niche_code(Niche::On(true)) == 11);
+  assert(niche_code(Niche::On(false)) == 12);
+  assert(wordy_code(Wordy::Num(3)) == 1);
+  assert(wordy_code(Wordy::Num(42)) == 42);
+  assert(wordy_code(Wordy::Unum(80u32)) == 40);
+  assert(wordy_code(Wordy::Flag(true)) == 100);
+  assert(wordy_code(Wordy::Flag(false)) == 101);
+  assert(bits_code(Bits::Zero) == 0);
+  assert(bits_code(Bits::One(true)) == 1);
+  assert(bits_code(Bits::One(false)) == 2);
+  assert(bits_code(Bits::Two(true, 7)) == 7);
+  assert(bits_code(Bits::Two(false, 7)) == 17);
+  assert(bits_code(Bits::Two(true, 5)) == 25);
+  assert(bits_code(Bits::Two(false, 5)) == 35);
+  assert(bits_code(Bits::Three(200u32, true, 9)) == 10);
+  assert(bits_code(Bits::Three(3u32, false, 4)) == 7);
+
+  // Strings, casts and runtime builtins.
+  str s = str_mix("left", "right");
+  assert(str_len(s) == 10usize && s[0] == 108u8);
+  assert(s == "left-right" && s < "left-z" && !(s == "left"));
+  assert((300) as u16 == 300u16);
+  assert((-1) as i8 == -1i8);
+  assert((2000000000) as i64 == 2000000000i64);
+  assert((250.75) as i64 == 250i64);
+  assert((true) as i32 == 1);
+  assert((true) as i32 == 1 && (false) as i32 == 0);
+  print_i32(sum_holder(h)); print_nl();
+  print_i32(bits_code(Bits::Two(true, 5))); print_nl();
+  print_str(s); print_nl();
+  print_bool(niche_code(Niche::On(true)) == 11); print_nl();
+  print_i64(250i64); print_nl();
+  print_u32(40u32); print_nl();
+  print_bool(s < "left-z"); print_nl();
+  return 0;
+}

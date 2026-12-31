@@ -98,7 +98,8 @@ consistently in the direct x86-64 stack and SSA emitters, direct AArch64, fast
 x86-64 and fast AArch64 (including disabling heap-specific fused
 `enum.tag`/`enum.payload` local templates for packed enums), and the LLVM
 emitter (packed enums are emitted as `type i64` with shift/mask/trunc
-operations). `fast --target=aarch64` still reports enums as unsupported.
+operations). `--backend=fast --target=aarch64` supports declaration and all
+three packed enum layouts with parity tests under `tests/backend/test_fast_arm64.py`.
 The VM executes source semantics directly and is unaffected.
 
 `LangIrLayoutStats` gains `enum_types_total`, `enum_types_packed`,

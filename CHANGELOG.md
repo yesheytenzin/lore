@@ -24,6 +24,15 @@
   timeout/cancel/close, and close waking rendezvous senders before draining
   active claims). Added `rendezvous` coverage to `tests/runtime/v5_x64.S`
   (run by `test_librt.py`) and updated the ABI docs; 147 exports unchanged.
+- fast ARM64 backend gap closure: standalone objects/executables now emit
+  deterministic DWARF v4 `.debug_line`/`.debug_info`/`.debug_abbrev`/
+  `.debug_str` and `.eh_frame` (plus `.eh_frame_hdr` for executables) with
+  function ranges, return types and AArch64 prologue CFI; added
+  `tests/backend/fast_arm64_more.lore` covering nested fixed-size aggregates,
+  field/index access, richer pattern matching/control flow, strings/casts/
+  builtins and all compact enum layouts (`PACK_BOOL`/`PACK_WORD32`/
+  `PACK_FIELDS`), with qemu parity vs direct AArch64 under decl/compact/
+  min-size and expanded conformance fixtures; docs updated.
 - `ir/layout`: enable `LANG_IR_ENUM_PACK_FIELDS` bit-field encoding for
   multi-payload `bool`/`i32`/`u32` enums when payload bits plus tag bits fit in
   64 bits; expose payload width/shift/tag-shift metadata and lower FIELDS in
