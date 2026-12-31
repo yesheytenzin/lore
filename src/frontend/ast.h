@@ -16,6 +16,14 @@ void lang_arena_init(LangArena *arena);
 void *lang_arena_alloc(LangArena *arena, size_t size);
 char *lang_arena_strndup(LangArena *arena, const char *s, size_t n);
 void lang_arena_free(LangArena *arena);
+/* Move every block of `src` into `dst`; pointers into `src` stay valid and
+ * `src` is left empty. */
+void lang_arena_adopt(LangArena *dst, LangArena *src);
+
+/* Compiler-reserved conversion the parser wraps around each `$"...{expr}..."`
+ * hole. Sema resolves it to a concrete formatter from the operand type; the
+ * VM (which also runs un-sema'd ASTs) formats the runtime value directly. */
+#define LANG_INTERP_TO_STR "__lang_to_str"
 
 typedef struct LangType LangType;
 typedef struct LangExpr LangExpr;
@@ -487,6 +495,7 @@ struct LangModule {
   const char *path;
   LangPrivateImport *private_imports;
   size_t n_private_imports;
+  int uses_interpolation; /* a hole needs the formatter helpers in sema */
 };
 
 /* Resolve a built-in primitive type name ("i32", "str", ...). Returns 1 and

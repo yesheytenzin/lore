@@ -2122,7 +2122,8 @@ static LangType *infer_expr_type(Mono *m, Env *env, LangExpr *e) {
         if (strcmp(name, "str_len") == 0) {
           return prim_type(m, LANG_TYPE_USIZE);
         }
-        if (strcmp(name, "str_concat") == 0) {
+        if (strcmp(name, "str_concat") == 0 ||
+            strcmp(name, LANG_INTERP_TO_STR) == 0) {
           return prim_type(m, LANG_TYPE_STR);
         }
         if (strncmp(name, "print_", 6) == 0 || strcmp(name, "assert") == 0 ||

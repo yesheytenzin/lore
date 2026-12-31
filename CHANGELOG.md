@@ -9,6 +9,14 @@ scaffold version and date.
 
 ### Added
 
+- String interpolation: `$"...{expr}..."` with `{{`/`}}` escapes and nested
+  literals. The parser desugars it to `str_concat`; sema selects a formatter
+  for `str`, `bool` and integer holes (other types are `E0200`) and links the
+  formatters as ordinary Lang functions, so no backend or IR change is needed.
+  Format specifiers remain deferred (`E0001`). Spec §01.5 updated;
+  `tests/conformance/string_interpolation.lore`,
+  `tests/conformance/err_interpolation_{type,spec}.lore`, and unit tests.
+
 - AArch64 `--gc-sections`: the built-in linker now keeps `__lang_rt_init`
   when its generated startup calls it and writes compacted relocation offsets
   back into the relocation table, so GC-compacted `.text` links relocate

@@ -376,6 +376,48 @@ static void test_lexer(void) {
   expect_error("fn f() { i32 x = ''; }", "E0001");
   expect_error("fn f() { i32 x = 'ab'; }", "E0001");
   expect_error("fn f() { i32 x = '\\q'; }", "E0001");
+
+  /* Interpolated strings: one STRING token, desugared by the parser. */
+  const char *interp = "$\"a{\"}\"}{'}'}{{\" x";
+  lang_diag_init(&d);
+  toks = NULL;
+  n = 0;
+  rc = lang_lex_all(interp, strlen(interp), "lex.lore", &toks, &n, &d);
+  CHECK(rc == 0);
+  if (rc == 0 && toks != NULL) {
+    CHECK_EQ_U64(n, 3);
+    CHECK(toks[0].kind == LANG_TOK_STRING);
+    CHECK(toks[0].is_interpolated == 1);
+    CHECK_EQ_U64(toks[0].length, strlen(interp) - 2u);
+  }
+  lang_tokens_free(toks);
+  CHECK(expect_ok("fn f(a: i32, b: bool, s: str) -> str {"
+                  " return $\"{a}{b}{s}{$\"{a + 1}\"}\\u{41}{{}}\"; }"));
+  CHECK(expect_ok("fn f() -> str { return $\"\"; }"));
+  CHECK(expect_ok("fn g[T](x: T) -> str { return $\"{x}\"; }"
+                  "fn f() -> str { return g(1u8); }"));
+  expect_error("fn g[T](x: T) -> str { return $\"{x}\"; }"
+               "fn f() -> str { return g(1.5); }", "E0200");
+  expect_error("fn f() -> str { return $\"{}\"; }", "E0001");
+  expect_error("fn f() -> str { return $\"{1\"; }", "E0001");
+  expect_error("fn f() -> str { return $\"1}\"; }", "E0001");
+  expect_error("fn f() -> str { return $\"{1 2}\"; }", "E0001");
+  expect_error("fn f() -> str { return $\"{1:x}\"; }", "E0001");
+  expect_error("fn f() -> str { return $\"{1 /* c */}\"; }", "E0001");
+  expect_error("fn f() -> str { return $\"{1.5}\"; }", "E0200");
+  expect_error("fn f() -> str { return $\"{[1, 2]}\"; }", "E0200");
+  expect_error("fn f() -> str { return $\"{nope}\"; }", "E0100");
+  expect_error("fn f(s: str) { match s { $\"a\" => {} _ => {} } }", "E0001");
+  expect_error("extern $\"lang\" fn f() -> i32;", "E0001");
+
+  /* Diagnostics inside a hole point at the hole, counting UTF-8 scalars. */
+  const char *bad_hole = "fn f() -> str {\n  return $\"é{nope}\";\n}";
+  lang_diag_init(&d);
+  rc = lang_check_source("interp.lore", bad_hole, strlen(bad_hole), &d);
+  CHECK(rc == 1);
+  CHECK_EQ_U64(d.span.line, 2);
+  CHECK_EQ_U64(d.span.column, 14);
+  CHECK_EQ_U64(d.span.offset, (uint64_t)(strstr(bad_hole, "nope") - bad_hole));
 }
 
 /* ---- parser / AST tests ----------------------------------------------- */

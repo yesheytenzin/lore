@@ -360,6 +360,17 @@ int main(void) {
          "}\n",
          "abcd\n4\n98\ntrue\ntrue\ntrue\ntrue\n");
 
+  /* Interpolated strings (un-sema'd AST: formatted from runtime values). */
+  run_ok("string_interpolation",
+         "fn main() -> i32 {\n"
+         "  str s = \"lore\";\n"
+         "  i32 n = -7;\n"
+         "  u64 big = 18446744073709551615u64;\n"
+         "  print_str($\"{s}:{n}{{x}} {n + 1} {n < 0} {big}\"); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "lore:-7{x} -6 true 18446744073709551615\n");
+
   /* Shadowing and nested scopes. */
   run_ok("shadowing",
          "fn main() -> i32 {\n"

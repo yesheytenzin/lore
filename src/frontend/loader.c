@@ -1992,6 +1992,9 @@ static LangModule *merge_program(Loader *L, ModuleRec *root) {
       if (rec->mod == NULL) {
         continue;
       }
+      if (rec->mod->uses_interpolation) {
+        merged->uses_interpolation = 1;
+      }
       for (size_t i = 0; i < rec->mod->n_items; i++) {
         LangItem *it = rec->mod->items[i];
         if (it == NULL) {

@@ -1,5 +1,6 @@
 #include "sema.h"
 #include "mono.h"
+#include "parser.h"
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -2477,6 +2478,140 @@ static int expr_is_int_literal(const LangExpr *e) {
   return e != NULL && e->kind == LANG_EXPR_INT;
 }
 
+/* Formatters for interpolated scalars, linked into modules that use `$"..."`.
+ * They are ordinary Lang functions, so every backend lowers them through
+ * existing IR ops. */
+static const char k_interp_helpers[] =
+    "fn __lang_fmt_digit(d: u64) -> str {\n"
+    "  if d == 1u64 { return \"1\"; }\n"
+    "  if d == 2u64 { return \"2\"; }\n"
+    "  if d == 3u64 { return \"3\"; }\n"
+    "  if d == 4u64 { return \"4\"; }\n"
+    "  if d == 5u64 { return \"5\"; }\n"
+    "  if d == 6u64 { return \"6\"; }\n"
+    "  if d == 7u64 { return \"7\"; }\n"
+    "  if d == 8u64 { return \"8\"; }\n"
+    "  if d == 9u64 { return \"9\"; }\n"
+    "  return \"0\";\n"
+    "}\n"
+    "fn __lang_fmt_u64(x: u64) -> str {\n"
+    "  str out = __lang_fmt_digit(x % 10u64);\n"
+    "  u64 n = x / 10u64;\n"
+    "  while n > 0u64 {\n"
+    "    out = str_concat(__lang_fmt_digit(n % 10u64), out);\n"
+    "    n = n / 10u64;\n"
+    "  }\n"
+    "  return out;\n"
+    "}\n"
+    "fn __lang_fmt_i64(x: i64) -> str {\n"
+    "  if x >= 0i64 { return __lang_fmt_u64(x as u64); }\n"
+    "  if x == -9223372036854775807i64 - 1i64 {\n"
+    "    return \"-9223372036854775808\";\n"
+    "  }\n"
+    "  return str_concat(\"-\", __lang_fmt_u64((0i64 - x) as u64));\n"
+    "}\n"
+    "fn __lang_fmt_bool(b: bool) -> str {\n"
+    "  if b { return \"true\"; }\n"
+    "  return \"false\";\n"
+    "}\n";
+
+/* Append the interpolation formatters to a module that needs them. Returns 0
+ * on success. */
+static int sema_link_interp_helpers(LangModule *module, LangDiag *diag) {
+  if (!module->uses_interpolation) {
+    return 0;
+  }
+  LangModule *helpers = NULL;
+  if (lang_parse_source("<interpolation>", k_interp_helpers,
+                        sizeof(k_interp_helpers) - 1u, &helpers, diag) != 0) {
+    return 1;
+  }
+  size_t total = module->n_items + helpers->n_items;
+  LangItem **items = (LangItem **)lang_arena_alloc(
+      &module->arena, total * sizeof(LangItem *));
+  if (items == NULL) {
+    lang_module_free(helpers);
+    LangSpan sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.line = 1;
+    sp.column = 1;
+    (void)lang_diag_set(diag, "E0001", module->path, sp, "out of memory");
+    return 1;
+  }
+  for (size_t i = 0; i < module->n_items; i++) {
+    items[i] = module->items[i];
+  }
+  for (size_t i = 0; i < helpers->n_items; i++) {
+    items[module->n_items + i] = helpers->items[i];
+  }
+  module->items = items;
+  module->n_items = total;
+  /* Checking the same module again must not link the helpers twice. */
+  module->uses_interpolation = 0;
+  lang_arena_adopt(&module->arena, &helpers->arena);
+  lang_module_free(helpers);
+  return 0;
+}
+
+/* Resolve the conversion around an interpolation hole from its operand type:
+ * `str` is used as is, integers and `bool` call a formatter. Operands whose
+ * type still mentions a generic parameter stay unresolved until the
+ * monomorphized instance is checked. */
+static LangType *sema_check_interp_hole(Sema *s, LangExpr *e) {
+  if (e->as.call.n_args != 1) {
+    sema_error(s, e->span, "E0201", "'%s' expects 1 argument, got %zu",
+               LANG_INTERP_TO_STR, e->as.call.n_args);
+    return NULL;
+  }
+  LangExpr *arg = e->as.call.args[0];
+  LangType *at = check_expr(s, arg, NULL);
+  if (at == NULL) {
+    return NULL;
+  }
+  LangType *str_type = sema_prim(s, LANG_TYPE_STR);
+  if (sema_type_contains_generic(s, at)) {
+    return str_type;
+  }
+  const char *formatter = NULL;
+  LangTypeKind wide = at->kind;
+  if (!at->is_view) {
+    if (at->kind == LANG_TYPE_STR) {
+      *e = *arg;
+      return str_type;
+    }
+    if (at->kind == LANG_TYPE_BOOL) {
+      formatter = "__lang_fmt_bool";
+    } else if (lang_type_is_integer(at)) {
+      int is_signed = lang_type_kind_is_signed_integer(at->kind);
+      formatter = is_signed ? "__lang_fmt_i64" : "__lang_fmt_u64";
+      wide = is_signed ? LANG_TYPE_I64 : LANG_TYPE_U64;
+    }
+  }
+  if (formatter == NULL) {
+    char tb[128];
+    lang_type_format(at, tb, sizeof(tb));
+    sema_error(s, arg->span, "E0200",
+               "cannot interpolate a value of type '%s'; expected str, bool "
+               "or an integer",
+               tb);
+    return NULL;
+  }
+  if (wide != at->kind) {
+    LangExpr *cast = (LangExpr *)sema_alloc(s, sizeof(LangExpr));
+    if (cast == NULL) {
+      return NULL;
+    }
+    cast->kind = LANG_EXPR_CAST;
+    cast->span = arg->span;
+    cast->type = sema_prim(s, wide);
+    cast->as.cast.operand = arg;
+    cast->as.cast.type = cast->type;
+    e->as.call.args[0] = cast;
+  }
+  e->as.call.callee->as.ident.name = formatter;
+  return str_type;
+}
+
 /* Check a value expression used as a function argument / initializer. */
 static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
   if (s->failed || e == NULL) {
@@ -2977,6 +3112,10 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       if (e->as.call.callee != NULL &&
           e->as.call.callee->kind == LANG_EXPR_IDENT) {
         const char *cname = e->as.call.callee->as.ident.name;
+        if (strcmp(cname, LANG_INTERP_TO_STR) == 0) {
+          result = sema_check_interp_hole(s, e);
+          break;
+        }
         if (find_value_symbol(s, cname) == NULL) {
           LangType *bb = sema_check_box_call(s, e, cname, expected);
           if (bb != NULL) {
@@ -5815,6 +5954,9 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
   }
   LangDiag local_diag;
   LangDiag *d = diag != NULL ? diag : &local_diag;
+  if (sema_link_interp_helpers(module, d) != 0) {
+    return 1;
+  }
   int rc = sema_check_once(module, d);
   if (rc != 0) {
     return rc;

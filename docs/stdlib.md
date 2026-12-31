@@ -188,9 +188,10 @@ need to distinguish absent from stored zero use `map_i32_contains` first.
 
 ## `stdlib/format.lore`
 
-The frontend has no `Display` trait, interpolated literals, or
-integer-to-string builtin, so formatting is built from `str_concat` and byte
-inspection only (no extra runtime support; VM and native outputs match):
+Interpolated strings `$"...{expr}..."` (spec §01.5) cover plain `str`, `bool`
+and decimal integer output without an import. There is no `Display` trait or
+format specifier, so this module provides the explicit conversions, built from
+`str_concat` and byte inspection only (no extra runtime support):
 
 - `u64_to_str`, `u32_to_str`, `i64_to_str`, `i32_to_str` (decimal, sign
   preserved; `i32::MIN` and `i64::MIN` are handled without overflow traps)

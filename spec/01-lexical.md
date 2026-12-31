@@ -60,8 +60,17 @@ compiler.
 - Float literals: decimal with `.` or exponent, suffixes `f32`/`f64`.
 - Bool: `true`, `false`.
 - String literals: `"..."` with escapes `\\ \" \n \r \t \0 \xNN \u{...}`.
-  Interpolated strings `$"..."` with `{expr[:spec]}` are **deferred**: the
-  lexer/parser do not accept them yet and they are rejected with `E0001`.
+- Interpolated strings `$"...{expr}..."` are expressions of type `str`. Text
+  uses the string-literal escapes, and `{{`/`}}` denote literal braces. Holes
+  are evaluated once, left to right, and must have type `str`, `bool`
+  (`true`/`false`) or an integer type (decimal); any other type is `E0200`.
+  The literal desugars to `str_concat` calls. A hole may contain any
+  expression, including string literals and nested interpolated strings (at
+  most 16 levels), but no comments or line breaks. Empty holes, unmatched
+  braces, more than 256 holes, and use where a constant string is required
+  (patterns, `extern` ABI, `unchecked` reasons, test names) are `E0001`.
+  Format specifiers `{expr:spec}` are **deferred** and rejected with `E0001`.
+  Identifiers starting with `__lang_` are reserved for the compiler.
 - Byte string literals `b"..."` for raw bytes (`view u8` / `buf[u8]`).
 - Character literals `'a'`, `'\n'`, `'\''`, `'\x41'`, `'\u{1F600}'` denote one
   Unicode scalar value and are lexed as integer literals whose value is that

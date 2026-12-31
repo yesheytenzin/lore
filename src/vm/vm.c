@@ -1518,7 +1518,8 @@ typedef enum Builtin {
   BI_EPRINT_NL,
   BI_ASSERT,
   BI_STR_LEN,
-  BI_STR_CONCAT
+  BI_STR_CONCAT,
+  BI_INTERP_TO_STR
 } Builtin;
 
 static Builtin builtin_id(const char *name) {
@@ -1560,6 +1561,9 @@ static Builtin builtin_id(const char *name) {
   }
   if (strcmp(name, "str_concat") == 0) {
     return BI_STR_CONCAT;
+  }
+  if (strcmp(name, LANG_INTERP_TO_STR) == 0) {
+    return BI_INTERP_TO_STR;
   }
   return BI_NONE;
 }
@@ -1714,6 +1718,37 @@ static int eval_builtin(LangVm *vm, Builtin bi, const LangExpr *call,
         return -1;
       }
       return 0;
+    }
+    case BI_INTERP_TO_STR: {
+      if (nargs != 1) {
+        vm_error(vm, "E0201", span, "expected 1 argument, got %zu", nargs);
+        return -1;
+      }
+      const Value *v = &args[0];
+      if (v->kind == VK_STR) {
+        *out = *v;
+        return 0;
+      }
+      char buf[32];
+      int n = 0;
+      if (v->kind == VK_BOOL) {
+        n = snprintf(buf, sizeof(buf), "%s", v->as.b ? "true" : "false");
+      } else if (vk_is_unsigned_int(v->kind)) {
+        n = snprintf(buf, sizeof(buf), "%" PRIu64, v->as.u);
+      } else if (vk_is_signed_int(v->kind)) {
+        n = snprintf(buf, sizeof(buf), "%" PRId64, (int64_t)v->as.u);
+      } else {
+        vm_error(vm, "E0200", span,
+                 "cannot interpolate a value of type '%s'; expected str, "
+                 "bool or an integer",
+                 vkind_name(v->kind));
+        return -1;
+      }
+      if (n < 0) {
+        return -1;
+      }
+      /* Concatenating with "" copies the digits into VM-owned storage. */
+      return concat_strings(vm, buf, (size_t)n, "", 0, out);
     }
     case BI_NONE:
       break;

@@ -88,6 +88,19 @@ void lang_arena_free(LangArena *arena) {
   arena->head = NULL;
 }
 
+void lang_arena_adopt(LangArena *dst, LangArena *src) {
+  if (dst == NULL || src == NULL || src->head == NULL) {
+    return;
+  }
+  /* Append at the tail so dst keeps allocating from its current block. */
+  LangArenaBlock **tail = &dst->head;
+  while (*tail != NULL) {
+    tail = &(*tail)->next;
+  }
+  *tail = src->head;
+  src->head = NULL;
+}
+
 static const LangBuiltinFnSig k_builtin_fns[] = {
     {"print_str", 1, LANG_TYPE_STR, LANG_TYPE_VOID, LANG_TYPE_VOID},
     {"print_i32", 1, LANG_TYPE_I32, LANG_TYPE_VOID, LANG_TYPE_VOID},

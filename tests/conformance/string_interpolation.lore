@@ -1,0 +1,46 @@
+// test: $"...{expr}..." formats str, bool and integer holes left to right
+// expect: plain
+// expect: lore has 3 items
+// expect: a-1b
+// expect: {3} {}
+// expect: 7 true false
+// expect: -9223372036854775808 18446744073709551615 0
+// expect: -127 255 4
+// expect: outer <inner lore> }
+// expect: 125 A
+// expect: 1:2:3
+// expect: <5> <x> <true>
+global counter: i32 = 0;
+
+fn next() -> i32 {
+  counter = counter + 1;
+  return counter;
+}
+
+fn show[T](x: T) -> str {
+  return $"<{x}>";
+}
+
+fn main() -> i32 {
+  str name = "lore";
+  i32 n = 3;
+  print_str($"plain"); print_nl();
+  print_str($"{name} has {n} items"); print_nl();
+  print_str($"a{-1}b"); print_nl();
+  print_str($"{{{n}}} {{}}"); print_nl();
+  print_str($"{n * 2 + 1} {n > 2} {!(n == 3)}"); print_nl();
+
+  i64 low = -9223372036854775807i64 - 1i64;
+  u64 high = 18446744073709551615u64;
+  print_str($"{low} {high} {0u64}"); print_nl();
+  i8 small = -127i8;
+  u8 byte = 255u8;
+  print_str($"{small} {byte} {str_len(name)}"); print_nl();
+
+  /* Holes may contain strings, nested interpolation and brace characters. */
+  print_str($"outer {$"<{"inner"} {name}>"} {"}"}"); print_nl();
+  print_str($"{'}'} \u{41}"); print_nl();
+  print_str($"{next()}:{next()}:{next()}"); print_nl();
+  print_str($"{show(5)} {show("x")} {show(true)}"); print_nl();
+  return 0;
+}

@@ -670,6 +670,9 @@ static uint32_t parse_hex_digit(unsigned char c) {
   return (uint32_t)(c - 'A') + 10u;
 }
 
+static const char *decode_string_range(Parser *p, size_t i, size_t close,
+                                       int interp, size_t *out_len);
+
 static const char *decode_string_token(Parser *p, const LangToken *tok,
                                        size_t *out_len) {
   *out_len = 0;
@@ -686,6 +689,11 @@ static const char *decode_string_token(Parser *p, const LangToken *tok,
   if (p->src[i] == 'b') {
     i++;
   }
+  if (tok->is_interpolated) {
+    parse_error_at(p, tok, "E0001",
+                   "interpolated string is only allowed as an expression");
+    return NULL;
+  }
   if (i >= end || p->src[i] != '"') {
     parse_error_at(p, tok, "E0001", "invalid string token");
     return NULL;
@@ -695,13 +703,26 @@ static const char *decode_string_token(Parser *p, const LangToken *tok,
   if (close > i && p->src[close - 1u] == '"') {
     close--;
   }
-  char *buf = (char *)p_alloc(p, (size_t)tok->length + 1u);
+  return decode_string_range(p, i, close, 0, out_len);
+}
+
+/* Decode the escapes of src[i, close). With `interp`, doubled braces also
+ * collapse to one (the range must not contain a hole). */
+static const char *decode_string_range(Parser *p, size_t i, size_t close,
+                                       int interp, size_t *out_len) {
+  *out_len = 0;
+  char *buf = (char *)p_alloc(p, close - i + 1u);
   if (buf == NULL) {
     return NULL;
   }
   size_t n = 0;
   while (i < close) {
     unsigned char c = (unsigned char)p->src[i];
+    if (interp && (c == '{' || c == '}')) {
+      buf[n++] = (char)c;
+      i += 2u;
+      continue;
+    }
     if (c != '\\') {
       buf[n++] = (char)c;
       i++;
@@ -1050,6 +1071,164 @@ static int looks_like_type_args(Parser *p) {
   return p->tokens[i].kind == LANG_TOK_LPAREN;
 }
 
+/* ---- interpolated strings --------------------------------------------- */
+
+static LangExpr *new_builtin_call(Parser *p, const char *name,
+                                  LangExpr *const *args, size_t n_args,
+                                  LangSpan span) {
+  LangExpr *callee = new_expr(p, LANG_EXPR_IDENT, span);
+  LangExpr *call = new_expr(p, LANG_EXPR_CALL, span);
+  LangExpr **stored =
+      (LangExpr **)p_copy_array(p, args, n_args, sizeof(*stored));
+  if (callee == NULL || call == NULL || stored == NULL) {
+    return NULL;
+  }
+  callee->as.ident.name = name;
+  call->as.call.callee = callee;
+  call->as.call.args = stored;
+  call->as.call.n_args = n_args;
+  return call;
+}
+
+/* Append `piece` to the left-associated concatenation chain. */
+static LangExpr *interp_append(Parser *p, LangExpr *acc, LangExpr *piece,
+                               LangSpan span) {
+  if (acc == NULL || piece == NULL) {
+    return piece;
+  }
+  LangExpr *args[2] = {acc, piece};
+  return new_builtin_call(p, "str_concat", args, 2, span);
+}
+
+static LangExpr *interp_text(Parser *p, size_t from, size_t to,
+                             LangSpan span) {
+  size_t n = 0;
+  const char *data = decode_string_range(p, from, to, 1, &n);
+  if (data == NULL) {
+    return NULL;
+  }
+  LangExpr *e = new_expr(p, LANG_EXPR_STRING, span);
+  if (e == NULL) {
+    return NULL;
+  }
+  e->as.string_lit.data = data;
+  e->as.string_lit.length = n;
+  return e;
+}
+
+/* Parse the hole whose '{' is at `start` by running the expression parser
+ * over the hole's own token stream. *out_end is set past the '}'. */
+static LangExpr *parse_interp_hole(Parser *p, const LangToken *tok,
+                                   size_t start, size_t limit,
+                                   size_t *out_end) {
+  /* The literal is single-line; columns count UTF-8 scalars. */
+  uint32_t column = tok->column;
+  for (size_t i = (size_t)tok->offset; i < start; i++) {
+    if (((unsigned char)p->src[i] & 0xC0u) != 0x80u) {
+      column++;
+    }
+  }
+  LangToken *tokens = NULL;
+  size_t n_tokens = 0;
+  if (lang_lex_interp_hole(p->src, start, limit, tok->line, column, p->path,
+                           out_end, &tokens, &n_tokens, p->diag) != 0) {
+    p->failed = 1;
+    return NULL;
+  }
+  const LangToken *saved_tokens = p->tokens;
+  size_t saved_n = p->n_tokens;
+  size_t saved_pos = p->pos;
+  p->tokens = tokens;
+  p->n_tokens = n_tokens;
+  p->pos = 0;
+  LangExpr *e = NULL;
+  if (check(p, LANG_TOK_EOF)) {
+    parse_error_at(p, tok, "E0001", "empty '{}' in interpolated string");
+  } else {
+    e = parse_expr(p);
+    if (!p->failed && check(p, LANG_TOK_COLON)) {
+      parse_error_at(p, peek(p), "E0001",
+                     "format specifiers are not supported in interpolated "
+                     "strings");
+    } else if (!p->failed && !check(p, LANG_TOK_EOF)) {
+      parse_error_at(p, peek(p), "E0001",
+                     "expected '}' after interpolated expression, found %s",
+                     lang_token_kind_name(peek(p)->kind));
+    }
+  }
+  p->tokens = saved_tokens;
+  p->n_tokens = saved_n;
+  p->pos = saved_pos;
+  lang_tokens_free(tokens);
+  if (p->failed || e == NULL) {
+    return NULL;
+  }
+  p->module->uses_interpolation = 1;
+  LangExpr *args[1] = {e};
+  return new_builtin_call(p, LANG_INTERP_TO_STR, args, 1, e->span);
+}
+
+/* Desugar `$"a{x}b"` to str_concat(str_concat("a", to_str(x)), "b"). The
+ * lexer has already validated escapes, brace doubling and hole nesting. */
+static LangExpr *parse_interpolated_string(Parser *p, const LangToken *tok) {
+  size_t i = (size_t)tok->offset + 2u; /* past `$"` */
+  size_t end = (size_t)tok->offset + (size_t)tok->length;
+  if (tok->length < 3u || end > p->src_len) {
+    parse_error_at(p, tok, "E0001", "invalid string token");
+    return NULL;
+  }
+  size_t close = end - 1u;
+  LangSpan span = tok_span(tok);
+  LangExpr *acc = NULL;
+  size_t text = i;
+  size_t holes = 0;
+  while (i < close) {
+    char c = p->src[i];
+    if (c == '\\') {
+      int braced = i + 1u < close && p->src[i + 1u] == 'u';
+      i += 2u;
+      while (braced && i < close && p->src[i] != '}') {
+        i++;
+      }
+      i += braced ? 1u : 0u;
+      continue;
+    }
+    if (c == '}' || (c == '{' && p->src[i + 1u] == '{')) {
+      i += 2u; /* doubled brace */
+      continue;
+    }
+    if (c != '{') {
+      i++;
+      continue;
+    }
+    if (++holes > LANG_MAX_INTERP_HOLES) {
+      parse_error_at(p, tok, "E0001",
+                     "interpolated string exceeds the limit of %u holes",
+                     (unsigned)LANG_MAX_INTERP_HOLES);
+      return NULL;
+    }
+    if (i > text) {
+      acc = interp_append(p, acc, interp_text(p, text, i, span), span);
+      if (acc == NULL) {
+        return NULL;
+      }
+    }
+    LangExpr *hole = parse_interp_hole(p, tok, i, close, &i);
+    if (hole == NULL) {
+      return NULL;
+    }
+    acc = interp_append(p, acc, hole, span);
+    if (acc == NULL) {
+      return NULL;
+    }
+    text = i;
+  }
+  if (acc == NULL || close > text) {
+    acc = interp_append(p, acc, interp_text(p, text, close, span), span);
+  }
+  return acc;
+}
+
 static LangExpr *parse_primary(Parser *p) {
   if (p->failed) {
     return NULL;
@@ -1099,6 +1278,9 @@ static LangExpr *parse_primary(Parser *p) {
   }
   if (tok->kind == LANG_TOK_STRING) {
     advance(p);
+    if (tok->is_interpolated) {
+      return parse_interpolated_string(p, tok);
+    }
     size_t slen = 0;
     const char *decoded = decode_string_token(p, tok, &slen);
     if (decoded == NULL) {
@@ -3120,6 +3302,11 @@ static LangItem *parse_extern_item(Parser *p, int is_pub,
   advance(p); /* extern (contextual) */
   const LangToken *str_tok = expect_tok(p, LANG_TOK_STRING, "extern ABI string");
   if (str_tok == NULL) {
+    return NULL;
+  }
+  if (str_tok->is_interpolated) {
+    parse_error_at(p, str_tok, "E0001",
+                   "interpolated string is only allowed as an expression");
     return NULL;
   }
   const char *extern_name = copy_token_text(p, str_tok);

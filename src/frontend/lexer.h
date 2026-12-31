@@ -9,6 +9,10 @@
 #define LANG_MAX_FILE_SIZE (256u * 1024u * 1024u)
 #define LANG_MAX_TOKEN_LENGTH (64u * 1024u)
 #define LANG_MAX_NESTING_DEPTH 512u
+/* Interpolated string limits: `$"..."` nested inside holes, and holes per
+ * literal (bounds the depth of the desugared concatenation chain). */
+#define LANG_MAX_INTERP_DEPTH 16u
+#define LANG_MAX_INTERP_HOLES 256u
 
 typedef enum LangTokenKind {
   LANG_TOK_EOF = 0,
@@ -136,6 +140,7 @@ typedef struct LangToken {
   LangIntSuffix int_suffix;
   LangFloatSuffix float_suffix;
   unsigned char is_byte_string;
+  unsigned char is_interpolated; /* STRING tokens spelled `$"..."` */
 } LangToken;
 
 /* Lex the whole buffer. Produces a token array terminated by LANG_TOK_EOF.
@@ -144,6 +149,16 @@ typedef struct LangToken {
 int lang_lex_buffer(const char *src, size_t len, const char *path,
                     LangToken **out_tokens, size_t *out_count,
                     LangDiag *out_diag);
+
+/* Lex one interpolation hole. `src[start]` is the opening '{' at line/column
+ * inside an already lexed `$"..."` token and `limit` bounds the scan (the
+ * offset of the closing quote). On success *out_end is the offset just past
+ * the matching '}' and the hole's tokens (EOF-terminated, with spans relative
+ * to the whole buffer) are returned; free them with lang_tokens_free. */
+int lang_lex_interp_hole(const char *src, size_t start, size_t limit,
+                         uint32_t line, uint32_t column, const char *path,
+                         size_t *out_end, LangToken **out_tokens,
+                         size_t *out_count, LangDiag *diag);
 
 void lang_tokens_free(LangToken *tokens);
 const char *lang_token_kind_name(LangTokenKind kind);

@@ -50,7 +50,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 36. Tuples, function values/closures, variadics
 - [ ] 37. Macros/derive system
 - [ ] 38. Operator overloading (if accepted)
-- [ ] 39. String interpolation `$"..."`; character literals; byte strings completeness
+- [~] 39. String interpolation `$"..."` (str/bool/integer holes; format specifiers and float holes deferred); character literals; byte strings completeness (`b"..."` still types as `str`)
 - [x] 40. `const`/global loading in IR/direct/LLVM (IR `LOAD_GLOBAL`/`STORE_GLOBAL`, data initializers, direct/ARM64/fast/LLVM/VM tests and reproducibility coverage)
 - [x] 41. `lang check` accepting struct constructors (`Point(3,4)`) and builtin prelude
 - [~] 42. Remove `extern "lang"` boilerplate; builtin prelude surface added, full print/println/assert_eq unification pending

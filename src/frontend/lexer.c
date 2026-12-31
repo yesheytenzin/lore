@@ -627,13 +627,139 @@ static int scan_number(Lexer *lx) {
   return push_token(lx, tok);
 }
 
+static int scan_interp_hole(Lexer *lx, unsigned depth);
+
+static int at_line_break(const Lexer *lx) {
+  return lx->pos < lx->len &&
+         (lx->src[lx->pos] == '\n' || lx->src[lx->pos] == '\r');
+}
+
+/* Skip a string literal nested in an interpolation hole. Only its extent
+ * matters here: the hole is lexed again (with full escape validation) when
+ * the parser desugars the enclosing literal. */
+static int skip_nested_string(Lexer *lx, unsigned depth) {
+  size_t start = lx->pos;
+  uint32_t sl = lx->line;
+  uint32_t sc = lx->column;
+  int is_interp = lx->src[lx->pos] == '$';
+  if (is_interp) {
+    lex_advance(lx);
+  }
+  lex_advance(lx); /* opening quote */
+  while (lx->pos < lx->len && !at_line_break(lx)) {
+    char c = lx->src[lx->pos];
+    if (c == '"') {
+      lex_advance(lx);
+      return 1;
+    }
+    if (c == '\\') {
+      lex_advance(lx);
+      if (lx->pos < lx->len && !at_line_break(lx)) {
+        lex_advance(lx);
+      }
+      continue;
+    }
+    if (is_interp && c == '{') {
+      if (lx->pos + 1u < lx->len && lx->src[lx->pos + 1u] == '{') {
+        lex_advance(lx);
+        lex_advance(lx);
+        continue;
+      }
+      if (!scan_interp_hole(lx, depth + 1u)) {
+        return 0;
+      }
+      continue;
+    }
+    lex_advance(lx);
+  }
+  LangSpan sp = span_from(lx, start, sl, sc);
+  return lex_diag_set(lx, "E0001", sp, "unterminated string literal");
+}
+
+/* Skip a character literal nested in a hole so `'}'` and `'"'` are not taken
+ * as delimiters. A lone label sigil advances past the quote only. */
+static void skip_nested_char(Lexer *lx) {
+  lex_advance(lx); /* opening quote */
+  if (lx->pos >= lx->len || at_line_break(lx)) {
+    return;
+  }
+  Lexer probe = *lx;
+  if (probe.src[probe.pos] == '\\') {
+    lex_advance(&probe);
+    if (probe.pos < probe.len && !at_line_break(&probe)) {
+      lex_advance(&probe);
+    }
+    while (probe.pos < probe.len && !at_line_break(&probe) &&
+           probe.src[probe.pos] != '\'') {
+      lex_advance(&probe);
+    }
+  } else {
+    lex_advance(&probe);
+  }
+  if (probe.pos < probe.len && probe.src[probe.pos] == '\'') {
+    lex_advance(&probe);
+    lx->pos = probe.pos;
+    lx->line = probe.line;
+    lx->column = probe.column;
+  }
+}
+
+/* Advance from the '{' of an interpolation hole past its matching '}'. */
+static int scan_interp_hole(Lexer *lx, unsigned depth) {
+  size_t start = lx->pos;
+  uint32_t sl = lx->line;
+  uint32_t sc = lx->column;
+  if (depth > LANG_MAX_INTERP_DEPTH) {
+    LangSpan sp = span_from(lx, start, sl, sc);
+    return lex_diag_set(lx, "E0001", sp,
+                        "interpolated string nesting exceeds limit");
+  }
+  lex_advance(lx); /* '{' */
+  size_t braces = 1;
+  while (lx->pos < lx->len && !at_line_break(lx)) {
+    char c = lx->src[lx->pos];
+    int next = lx->pos + 1u < lx->len ? lx->src[lx->pos + 1u] : 0;
+    if (c == '"' || (c == '$' && next == '"')) {
+      if (!skip_nested_string(lx, depth)) {
+        return 0;
+      }
+      continue;
+    }
+    if (c == '\'') {
+      skip_nested_char(lx);
+      continue;
+    }
+    if (c == '/' && (next == '/' || next == '*')) {
+      LangSpan sp = span_from(lx, lx->pos, lx->line, lx->column);
+      return lex_diag_set(lx, "E0001", sp,
+                          "comments are not allowed in interpolated strings");
+    }
+    lex_advance(lx);
+    if (c == '{') {
+      braces++;
+    } else if (c == '}') {
+      braces--;
+      if (braces == 0) {
+        return 1;
+      }
+    }
+  }
+  LangSpan sp = span_from(lx, start, sl, sc);
+  return lex_diag_set(lx, "E0001", sp,
+                      "unterminated '{' in interpolated string");
+}
+
 static int scan_string(Lexer *lx) {
   size_t start = lx->pos;
   uint32_t sl = lx->line;
   uint32_t sc = lx->column;
   int is_bytes = 0;
+  int is_interp = 0;
   if (lx->src[lx->pos] == 'b') {
     is_bytes = 1;
+    lex_advance(lx);
+  } else if (lx->src[lx->pos] == '$') {
+    is_interp = 1;
     lex_advance(lx);
   }
   /* current byte is the opening quote */
@@ -653,6 +779,21 @@ static int scan_string(Lexer *lx) {
     }
     if (c == '\n' || c == '\r') {
       break;
+    }
+    if (is_interp && (c == '{' || c == '}')) {
+      if (lx->pos + 1u < lx->len &&
+          (unsigned char)lx->src[lx->pos + 1u] == c) {
+        lex_advance(lx);
+        lex_advance(lx);
+      } else if (c == '}') {
+        LangSpan sp = span_from(lx, lx->pos, lx->line, lx->column);
+        return lex_diag_set(lx, "E0001", sp,
+                            "unmatched '}' in interpolated string; write "
+                            "'}}' for a literal brace");
+      } else if (!scan_interp_hole(lx, 1u)) {
+        return 0;
+      }
+      continue;
     }
     if (c == '\\') {
       size_t esc_pos = lx->pos;
@@ -733,6 +874,7 @@ static int scan_string(Lexer *lx) {
   tok.offset = (uint32_t)start;
   tok.length = sp.length;
   tok.is_byte_string = (unsigned char)is_bytes;
+  tok.is_interpolated = (unsigned char)is_interp;
   return push_token(lx, tok);
 }
 
@@ -1078,8 +1220,8 @@ static int scan_token(Lexer *lx) {
   if (is_digit(c)) {
     return scan_number(lx);
   }
-  if (c == '"' ||
-      (c == 'b' && lx->pos + 1 < lx->len && lx->src[lx->pos + 1] == '"')) {
+  if (c == '"' || ((c == 'b' || c == '$') && lx->pos + 1 < lx->len &&
+                   lx->src[lx->pos + 1] == '"')) {
     return scan_string(lx);
   }
   if (lx->pos + 1 < lx->len) {
@@ -1121,6 +1263,75 @@ static int scan_token(Lexer *lx) {
   tok.offset = (uint32_t)start;
   tok.length = sp.length;
   return push_token(lx, tok);
+}
+
+/* Scan tokens from the cursor to lx->len and append the EOF token. On failure
+ * the token array is released. */
+static int scan_all_tokens(Lexer *lx) {
+  while (lx->pos < lx->len) {
+    if (!skip_trivia(lx)) {
+      free(lx->tokens);
+      lx->tokens = NULL;
+      return 0;
+    }
+    if (lx->pos >= lx->len) {
+      break;
+    }
+    if (!scan_token(lx)) {
+      free(lx->tokens);
+      lx->tokens = NULL;
+      return 0;
+    }
+  }
+  LangToken eof;
+  memset(&eof, 0, sizeof(eof));
+  eof.kind = LANG_TOK_EOF;
+  eof.line = lx->line;
+  eof.column = lx->column;
+  eof.end_line = lx->line;
+  eof.end_column = lx->column;
+  eof.offset = (uint32_t)lx->pos;
+  eof.length = 0;
+  if (!push_token(lx, eof)) {
+    free(lx->tokens);
+    lx->tokens = NULL;
+    return 0;
+  }
+  return 1;
+}
+
+int lang_lex_interp_hole(const char *src, size_t start, size_t limit,
+                         uint32_t line, uint32_t column, const char *path,
+                         size_t *out_end, LangToken **out_tokens,
+                         size_t *out_count, LangDiag *diag) {
+  *out_end = start;
+  *out_tokens = NULL;
+  *out_count = 0;
+  Lexer lx;
+  memset(&lx, 0, sizeof(lx));
+  lx.src = src;
+  lx.len = limit;
+  lx.pos = start;
+  lx.line = line;
+  lx.column = column;
+  lx.path = path != NULL ? path : "<input>";
+  lx.diag = diag;
+  if (!scan_interp_hole(&lx, 1u)) {
+    return 1;
+  }
+  size_t end = lx.pos;
+  /* Rewind to just inside the braces and lex the hole's contents. */
+  lx.pos = start + 1u;
+  lx.line = line;
+  lx.column = column + 1u;
+  lx.len = end - 1u;
+  if (!scan_all_tokens(&lx)) {
+    return 1;
+  }
+  *out_end = end;
+  *out_tokens = lx.tokens;
+  *out_count = lx.count;
+  return 0;
 }
 
 int lang_lex_buffer(const char *src, size_t len, const char *path,
@@ -1167,30 +1378,7 @@ int lang_lex_buffer(const char *src, size_t len, const char *path,
       (unsigned char)lx.src[2] == 0xBFu) {
     lx.pos = 3;
   }
-  while (lx.pos < lx.len) {
-    if (!skip_trivia(&lx)) {
-      free(lx.tokens);
-      return 1;
-    }
-    if (lx.pos >= lx.len) {
-      break;
-    }
-    if (!scan_token(&lx)) {
-      free(lx.tokens);
-      return 1;
-    }
-  }
-  LangToken eof;
-  memset(&eof, 0, sizeof(eof));
-  eof.kind = LANG_TOK_EOF;
-  eof.line = lx.line;
-  eof.column = lx.column;
-  eof.end_line = lx.line;
-  eof.end_column = lx.column;
-  eof.offset = (uint32_t)lx.pos;
-  eof.length = 0;
-  if (!push_token(&lx, eof)) {
-    free(lx.tokens);
+  if (!scan_all_tokens(&lx)) {
     return 1;
   }
   if (out_tokens != NULL) {

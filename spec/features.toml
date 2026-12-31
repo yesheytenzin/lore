@@ -12,6 +12,9 @@ section = "§01.1"
 grammar = "grammar/grammar.ebnf"
 tests = [
   "tests/conformance/char_literals.lore",
+  "tests/conformance/string_interpolation.lore",
+  "tests/conformance/err_interpolation_type.lore",
+  "tests/conformance/err_interpolation_spec.lore",
 ]
 
 [[feature]]

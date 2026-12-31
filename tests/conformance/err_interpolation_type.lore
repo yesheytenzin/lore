@@ -1,0 +1,7 @@
+// test: float values have no interpolation formatter
+// expect-error: E0200
+fn main() -> i32 {
+  f64 x = 1.5;
+  print_str($"x = {x}");
+  return 0;
+}
